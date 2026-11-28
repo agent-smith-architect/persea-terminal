@@ -131,7 +131,6 @@
 .attachment-page__composer-header,
 .attachment-page__composer-footer,
 .attachment-page__composer-header-actions,
-.attachment-page__composer-mode,
 .attachment-page__composer-guard-actions {
   display: flex;
   align-items: center;
@@ -143,16 +142,10 @@
   font: 600 .72rem/1 ui-monospace, monospace;
   letter-spacing: .04em;
 }
-.attachment-page__composer-mode { margin-right: auto; }
-.attachment-page__composer-mode .attachment-page__button,
 .attachment-page__composer-header-actions .attachment-page__button {
   min-width: 32px;
   min-height: 32px;
   padding: .2rem .35rem;
-}
-.attachment-page__composer-mode .attachment-page__button[aria-pressed="true"] {
-  border-color: #e6edf3;
-  background: #1d3348;
 }
 .attachment-page__composer-grip {
   position: relative;
@@ -239,7 +232,6 @@
 }
 .attachment-page__composer[data-content="sent"] .attachment-page__composer-grip,
 .attachment-page__composer[data-content="sent"] .attachment-page__composer-label,
-.attachment-page__composer[data-content="sent"] .attachment-page__composer-mode,
 .attachment-page__composer[data-content="sent"] .attachment-page__composer-size,
 .attachment-page__composer[data-content="sent"] .attachment-page__composer-textarea,
 .attachment-page__composer[data-content="sent"] .attachment-page__composer-guard-actions,

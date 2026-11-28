@@ -2459,22 +2459,24 @@ test("composer_mobile_repair_structure_is_shared_bounded_and_operator_vocabulary
   "meaningful resize or N3/N4/N11 secondary repair is absent");
   assert(css.includes("html, body, #app")
     && (css.match(/overscroll-behavior: none;/g) ?? []).length >= 2
-    && composer.includes('this.button("Code", "Code input", this.onToggleMode')
-    && composer.includes('this.modeButton.textContent = prose ? "Prose" : "Code"')
-    && !css.includes(".attachment-page__composer-mode-caption")
+    && !composer.includes("modeButton")
+    && !composer.includes("armFocusZoomGuard")
+    && css.includes("font-size: max(16px, var(--persea-composer-font-size, 16px));")
+    && !css.includes(".attachment-page__composer-mode")
     && composer.includes("button.title = label")
     && css.includes(".attachment-page__composer button,\n  .attachment-page__composer output {\n    font-size: 16px;"),
-  "overscroll containment or Composer affordance labels are absent");
+  "overscroll containment, coarse 16px floor, or streamlined Composer controls drifted");
   for (const visible of [
     "Insert \\u25b8",
     "Insert into terminal without running it",
     '"Inserting" : "Inserted"',
     "${verb} ${this.lastSentLength.toLocaleString()} ch",
     "Insert anyway",
-    "Restore the last cleared or inserted draft",
+    "Write a new draft",
+    "Restore the last cleared or unconfirmed draft",
   ]) assert(composer.includes(visible), `missing Composer vocabulary: ${visible}`);
   // No "not run" qualifier, no idle instruction line, no
-  // counter, one autocorrect toggle.
+  // counter, no Code/Prose mode toggle.
   for (const retired of [
     "\\u00b7 not run",
     "· not run",
@@ -2483,6 +2485,8 @@ test("composer_mobile_repair_structure_is_shared_bounded_and_operator_vocabulary
     "composer-counter",
     "Prose autocorrect mode",
     "Code autocorrect mode",
+    "Prose writing mode",
+    "Restore the last cleared or inserted draft",
   ]) assert(!composer.includes(retired), `retired Composer chrome is back: ${retired}`);
   assert(!/\b(?:Send|Sent)\b/.test(
     [...composer.matchAll(/(["'`])((?:\\.|(?!\1).)*)\1/g)].map((match) => match[2]).join("\n"),

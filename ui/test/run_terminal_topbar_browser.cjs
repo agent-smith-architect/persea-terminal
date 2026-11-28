@@ -656,20 +656,21 @@ async function main() {
       evidence.c1.stored = { record: stored.preferences.composer_font_size, puts: stored.counters.preferencesPut - putsBefore };
       if (stored.counters.preferencesPut !== putsBefore) fail("following a stored face issued a write from the terminal", evidence.c1);
       await shot(tab, "desktop-05-composer-face");
-      // no coarse floor — the viewport meta suppresses the iOS
-      // focus zoom, so a stored 11 is 11 on a phone and on a desktop alike.
+      // coarse pointers enforce a static CSS 16px floor so real iOS Safari
+      // never auto-zooms on tap/focus (while keeping values above 16px intact
+      // and never capping manual pinch-zoom). Fine pointers still render 9–24.
       await tab.emulate(PHONE, true);
       await delay(300);
       const coarseLarge = await tab.state();
       evidence.c1.coarseAt18 = coarseLarge.composer.fontSize;
-      if (coarseLarge.composer.fontSize !== 18) fail("the stored face did not apply on a phone", evidence.c1);
+      if (coarseLarge.composer.fontSize !== 18) fail("the stored face above 16px did not apply on a phone", evidence.c1);
       await publishRecord({ composer_font_size: 11 });
-      const small = await tab.waitUntil((state) => state.composer.fontSize === 11, 4_000);
-      evidence.c1.coarseAt11 = (small.state ?? small.last).composer.fontSize;
-      if (!small.state) fail("a stored 11px face was floored or ignored on a coarse pointer", evidence.c1);
-      // page zoom is never capped; on a coarse pointer the textarea
-      // wears a 16px face for the instant of focus (iOS decides its focus zoom
-      // then) and is back at the stored 11px once focus has settled.
+      const floored = await tab.waitUntil((state) => state.composer.fontSize === 16, 4_000);
+      evidence.c1.coarseAt11 = (floored.state ?? floored.last).composer.fontSize;
+      if (!floored.state) fail("a stored 11px face did not hold the 16px coarse-pointer floor", evidence.c1);
+      // page zoom is never capped; on a coarse pointer the CSS 16px floor
+      // holds before focus, at focus, and after focus settles without any
+      // inline JS font-size swap.
       await tab.evaluate(`(() => {
         window.__composerFocusFace = null;
         document.addEventListener("focus", (event) => {
@@ -694,7 +695,7 @@ async function main() {
       evidence.c1.focusGuard = focusGuard;
       if (!focusGuard.focused) fail("the tap did not focus the composer on the phone", focusGuard);
       else if (focusGuard.atFocus !== "16px") fail("the composer took focus under 16px on a coarse pointer (iOS focus zoom)", focusGuard);
-      else if (focusGuard.settled !== "11px" || focusGuard.inline !== "") fail("the focus-time face did not return to the stored 11px", focusGuard);
+      else if (focusGuard.settled !== "16px" || focusGuard.inline !== "") fail("the 16px coarse-pointer CSS floor did not stay active after focus", focusGuard);
       await tab.emulate(DESKTOP, false);
       await delay(250);
       const fineAt11 = await tab.waitUntil((state) => state.composer.fontSize === 11, 4_000);

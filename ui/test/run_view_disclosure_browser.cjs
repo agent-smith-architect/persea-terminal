@@ -482,10 +482,14 @@ async function main() {
       const projected = { closed: beforeComposerPaint, open: await composerPaint() };
       assert(projected.open.background !== projected.closed.background && projected.open.shadow !== projected.closed.shadow,
         `${shape.name}: composer open state has no persistent highlight: ${JSON.stringify(projected)}`);
-      const mode = page.locator(".attachment-page__composer-mode-toggle");
-      assert(await mode.getAttribute("aria-label") === "Code input" && await mode.getAttribute("aria-pressed") === "false", `${shape.name}: code mode semantics are ambiguous`);
-      await mode.click();
-      assert(await mode.getAttribute("aria-label") === "Prose writing mode" && await mode.getAttribute("aria-pressed") === "true", `${shape.name}: prose mode semantics are ambiguous`);
+      assert(await page.locator(".attachment-page__composer-mode-toggle").count() === 0, `${shape.name}: retired Code/Prose toggle is still rendered`);
+      const composerInputAttrs = await page.locator(".attachment-page__composer-textarea").evaluate((node) => ({
+        autocorrect: node.getAttribute("autocorrect"),
+        autocapitalize: node.getAttribute("autocapitalize"),
+        spellcheck: node.spellcheck,
+      }));
+      assert(composerInputAttrs.autocorrect === "off" && composerInputAttrs.autocapitalize === "off" && composerInputAttrs.spellcheck === false,
+        `${shape.name}: composer textarea did not stay in raw terminal input mode: ${JSON.stringify(composerInputAttrs)}`);
       const hideComposer = page.locator(".attachment-page__composer-close");
       assert(await hideComposer.getAttribute("aria-label") === "Hide composer — draft stays here", `${shape.name}: internal Hide composer action is not explicit`);
       const hideBox = await hideComposer.boundingBox();

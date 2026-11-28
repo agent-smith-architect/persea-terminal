@@ -397,14 +397,15 @@ async function main(){
           const receipt=terminal.locator('.attachment-page__composer[data-content="sent"]');await receipt.waitFor({state:"visible"});
           // "Inserting" until the terminal reports the input written.
           await until(async()=>/Inserted.*1 image/.test(await receipt.innerText()),"Image insertion receipt is visible");
-          assert(!await receipt.locator('.attachment-page__composer-mode-toggle').isVisible(),"Receipt hides mode toggle");
+          assert(await receipt.locator('.attachment-page__composer-new').isVisible(),"Receipt offers New draft");
+          assert(!await receipt.locator('.attachment-page__composer-restore').isVisible(),"Confirmed receipt hides Restore");
           assert(!await receipt.locator('.attachment-page__composer-clear').isVisible(),"Receipt hides clear button");
           await until(async()=>(await inputs()).length===before.length+1,"Image path sent exactly once");
           assert(!(await inputs()).at(-1).includes("\n"),"Image insertion does not run the path");await shot(terminal,"image-receipt");
           await receipt.locator('.attachment-page__composer-close').click();
           await terminal.getByRole("button",{name:/^Open composer/}).click();
           await terminal.locator('.attachment-page__composer-textarea').fill("next draft");
-          assert(await terminal.locator('.attachment-page__composer-mode-toggle').isVisible(),"Draft restores mode toggle");
+          assert(!await terminal.locator('.attachment-page__composer-new').isVisible(),"Draft hides New button");
           assert(await terminal.locator('.attachment-page__composer-clear').isVisible(),"Non-empty draft shows clear button");
           await terminal.locator('.attachment-page__composer-textarea').fill("");
           assert(!await terminal.locator('.attachment-page__composer-clear').isVisible(),"Empty draft hides clear button");

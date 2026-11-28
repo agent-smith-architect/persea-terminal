@@ -154,13 +154,13 @@ export class Composer {
   readonly textarea: HTMLTextAreaElement;
 
   private readonly headerLabel: HTMLSpanElement;
-  private readonly modeButton: HTMLButtonElement;
   private readonly closeButton: HTMLButtonElement;
   private readonly grip: HTMLDivElement;
   private readonly status: HTMLOutputElement;
   private readonly fixButton: HTMLButtonElement;
   private readonly joinButton: HTMLButtonElement;
   private readonly overrideButton: HTMLButtonElement;
+  private readonly newButton: HTMLButtonElement;
   private readonly restoreButton: HTMLButtonElement;
   private readonly clearButton: HTMLButtonElement;
   private readonly sendButton: HTMLButtonElement;
@@ -242,7 +242,7 @@ export class Composer {
     this.storageDegraded = this.storageKey === undefined;
     const preferences = options.preferences();
     this.density = preferences.composer.density;
-    this.mode = preferences.composer.mode;
+    this.mode = "code";
     this.size = preferences.composer.panelSize;
 
     this.panel = document.createElement("div");
@@ -261,15 +261,6 @@ export class Composer {
     this.headerLabel.id = labelId;
     this.headerLabel.className = "attachment-page__composer-label";
     this.headerLabel.textContent = "Composer";
-    // ONE toggle showing the CURRENT mode — `Code` (autocorrect,
-    // autocapitalization and spellcheck off, the construction default);
-    // `Prose` (language assistance on). The accessible name names the current
-    // mode while aria-pressed retains the binary state.
-    const modeControl = document.createElement("div");
-    modeControl.className = "attachment-page__composer-mode";
-    this.modeButton = this.button("Code", "Code input", this.onToggleMode, () => this.restoreTextareaFocus());
-    this.modeButton.classList.add("attachment-page__composer-mode-toggle");
-    modeControl.append(this.modeButton);
     const headerActions = document.createElement("div");
     headerActions.className = "attachment-page__composer-header-actions";
     // Dismiss control kept on the far left away from Insert (➤) so a phone
@@ -278,7 +269,7 @@ export class Composer {
     this.closeButton = this.button("\u00d7", "Hide composer — draft stays here", this.onClose, options.refocusTerminal);
     this.closeButton.classList.add("attachment-page__composer-close");
     headerActions.append(this.closeButton);
-    header.append(this.headerLabel, headerActions, modeControl);
+    header.append(this.headerLabel, headerActions);
 
     this.grip = document.createElement("div");
     this.grip.className = "attachment-page__composer-grip";
@@ -346,7 +337,9 @@ export class Composer {
     this.status.setAttribute("aria-live", "polite");
     this.fixButton = this.button("Fix", "Replace smart punctuation in the draft", this.onFix, () => this.restoreTextareaFocus());
     this.fixButton.classList.add("attachment-page__composer-fix");
-    this.restoreButton = this.button("Restore", "Restore the last cleared or inserted draft", this.onRestore, () => this.restoreTextareaFocus());
+    this.newButton = this.button("New", "Write a new draft", this.onNewDraft, () => this.restoreTextareaFocus());
+    this.newButton.classList.add("attachment-page__composer-new");
+    this.restoreButton = this.button("Restore", "Restore the last cleared or unconfirmed draft", this.onRestore, () => this.restoreTextareaFocus());
     this.restoreButton.classList.add("attachment-page__composer-restore");
     this.clearButton = this.button("Clear", "Clear composer draft", this.onClear, () => this.restoreTextareaFocus());
     this.clearButton.classList.add("attachment-page__composer-clear");
@@ -392,6 +385,7 @@ export class Composer {
     actions.className = "attachment-page__composer-actions";
     actions.append(
       this.fixButton,
+      this.newButton,
       this.restoreButton,
       this.clearButton,
       ...(this.attachButton ? [this.attachButton] : []),
@@ -442,7 +436,14 @@ export class Composer {
    */
   showWithoutFocus(): boolean {
     if (this.destroyed) return false;
-    if (this.contentState === "sent") this.panel.dataset.sentReopened = "true";
+    if (this.contentState === "sent") {
+      if (this.delivery === "written" && this.pendingInsert === undefined && this.deliveryNotice === "") {
+        this.contentState = "empty";
+        delete this.panel.dataset.sentReopened;
+      } else {
+        this.panel.dataset.sentReopened = "true";
+      }
+    }
     this.setOpen(true);
     return true;
   }
@@ -450,7 +451,6 @@ export class Composer {
   openFromTrustedEvent(event: Event): boolean {
     if (!event.isTrusted || this.destroyed) return false;
     if (!this.showWithoutFocus()) return false;
-    this.armFocusZoomGuard();
     this.textarea.focus({ preventScroll: true });
     return true;
   }
@@ -700,13 +700,11 @@ export class Composer {
   applyPreferences(preferences: PreferencesV1): void {
     if (this.destroyed) return;
     const densityChanged = this.density !== preferences.composer.density;
-    const modeChanged = this.mode !== preferences.composer.mode;
     const sizeChanged = this.size !== preferences.composer.panelSize;
     this.density = preferences.composer.density;
-    this.mode = preferences.composer.mode;
+    this.mode = "code";
     this.size = preferences.composer.panelSize;
     this.syncResizeTarget(preferences);
-    if (modeChanged) this.applyMode();
     if (densityChanged || sizeChanged) this.scheduleAutoGrow();
     this.render();
   }
@@ -823,7 +821,7 @@ export class Composer {
             : "Terminal typing is not available.");
       return;
     }
-    this.lastRestore = pending.text;
+    this.lastRestore = "";
     this.lastRestoreDroppedImages = false;
     this.restoredWithoutImages = false;
     this.lastSentLength = normalized.length;
@@ -844,12 +842,15 @@ export class Composer {
   // terminal goes back into the draft, and only into the untouched empty
   // draft it left: inserting it again cannot double it. One that may have
   // arrived, whole or in part, stays in Restore so the terminal is checked
-  // first.
+  // first. A confirmed Insert never populates Restore — reloading text that
+  // is already in the terminal prompt invites accidental double insertion.
   private delivered(pending: Readonly<{ text: string; images: number }>, delivery: InputDelivery): void {
     if (this.destroyed || this.pendingInsert !== pending) return;
     this.pendingInsert = undefined;
     if (delivery === "written") {
       this.delivery = "written";
+      this.lastRestore = "";
+      this.lastRestoreDroppedImages = false;
       this.render();
       return;
     }
@@ -885,7 +886,7 @@ export class Composer {
     this.panel.dataset.mode = this.mode;
     this.panel.dataset.size = this.size;
     const storageHint = this.storageDegraded ? "Draft held in this tab only" : "";
-    const punctuationHint = this.mode === "code" && SMART_PUNCTUATION.test(text) ? "Smart punctuation found" : "";
+    const punctuationHint = SMART_PUNCTUATION.test(text) ? "Smart punctuation found" : "";
     const uploadHint = attachmentUploadBlockReason(this.attachments) ?? "";
     const failureHint = attachmentFailureStatus(this.attachments);
     const restoreHint = this.restoredWithoutImages ? "Restored text only \u2014 images were not restored" : "";
@@ -906,6 +907,10 @@ export class Composer {
     this.fixButton.hidden = punctuationHint === "";
     this.joinButton.hidden = this.contentState !== "guard";
     this.overrideButton.hidden = this.contentState !== "guard";
+    this.newButton.hidden = !(this.contentState === "sent"
+      && this.delivery === "written"
+      && this.pendingInsert === undefined
+      && this.panel.dataset.sentReopened !== "true");
     this.restoreButton.hidden = !(text.length === 0 && this.lastRestore.length > 0) || this.pendingInsert !== undefined;
     const hasClearable = text.length > 0 || this.attachments.length > 0;
     this.clearButton.hidden = !hasClearable || this.pendingInsert !== undefined;
@@ -1086,18 +1091,13 @@ export class Composer {
   }
 
   private applyMode(): void {
-    const prose = this.mode === "prose";
-    this.modeButton.textContent = prose ? "Prose" : "Code";
-    this.modeButton.setAttribute("aria-pressed", prose ? "true" : "false");
-    this.modeButton.setAttribute("aria-label", prose ? "Prose writing mode" : "Code input");
-    this.modeButton.title = prose
-      ? "Prose writing mode: autocorrect, capitalization and spellcheck on. Tap for Code input"
-      : "Code input: autocorrect, capitalization and spellcheck off. Tap for Prose writing mode";
-    this.textarea.autocapitalize = prose ? "sentences" : "off";
-    this.textarea.setAttribute("autocorrect", prose ? "on" : "off");
-    this.textarea.spellcheck = prose;
-    if (!prose) this.textarea.autocomplete = "off";
-    else this.textarea.removeAttribute("autocomplete");
+    // Raw terminal input always: never let mobile autocorrect or smart
+    // capitalization silently rewrite commands or identifiers.
+    this.mode = "code";
+    this.textarea.autocapitalize = "off";
+    this.textarea.setAttribute("autocorrect", "off");
+    this.textarea.spellcheck = false;
+    this.textarea.autocomplete = "off";
   }
 
   private scheduleAutoGrow(): void {
@@ -1250,7 +1250,7 @@ export class Composer {
         throw new Error("stored composer draft is oversized");
       }
       this.setText(parsed.text);
-      this.mode = parsed.mode;
+      this.mode = "code";
       this.size = parsed.size;
     } catch {
       try { window.sessionStorage.removeItem(this.storageKey); } catch { /* already degraded */ }
@@ -1380,6 +1380,15 @@ export class Composer {
     this.contentState = "empty";
     this.render();
   };
+  private readonly onNewDraft: EventListener = (event) => {
+    if (!event.isTrusted || this.destroyed || this.pendingInsert) return;
+    this.deliveryNotice = "";
+    this.restoredWithoutImages = false;
+    delete this.panel.dataset.sentReopened;
+    this.contentState = this.hasInsertableContent() ? "draft" : "empty";
+    this.render();
+    this.restoreTextareaFocus();
+  };
   private readonly onRestore: EventListener = (event) => {
     if (!event.isTrusted || this.destroyed || this.text().length > 0 || this.lastRestore.length === 0 || this.pendingInsert) return;
     this.setText(this.lastRestore);
@@ -1389,6 +1398,7 @@ export class Composer {
     this.restores += 1;
     this.scheduleStoredDraft();
     this.render();
+    this.restoreTextareaFocus();
   };
   private readonly onAttachClick: EventListener = () => {
     if (this.destroyed || !this.stageImage || !this.fileInput || this.attachments.length >= MAX_COMPOSER_ATTACHMENTS) return;
@@ -1452,14 +1462,6 @@ export class Composer {
     this.contentState = this.hasInsertableContent() ? "draft" : "empty";
     this.scheduleStoredDraft();
   }
-  private readonly onToggleMode: EventListener = (event) => {
-    if (!event.isTrusted || this.destroyed) return;
-    this.mode = this.mode === "prose" ? "code" : "prose";
-    this.applyMode();
-    this.persistComposer();
-    this.scheduleStoredDraft();
-    this.render();
-  };
   private readonly onVisibilityChange = (): void => {
     if (document.visibilityState === "hidden") {
       this.endTextareaGestures();
@@ -1467,38 +1469,9 @@ export class Composer {
     }
   };
   private readonly onPageHide = (): void => { this.flushStoredDraft(); };
-  // iOS zooms the page when a text field takes focus with a computed font size
-  // under 16px, and it takes that decision at the moment of focus only. So on a
-  // coarse pointer the textarea wears a 16px face for that instant — armed on
-  // the pointer that is about to focus it and before any programmatic focus —
-  // and returns to the chosen face on the frame after focus. Page zoom itself
-  // is never capped (unrestricted-zoom: a `maximum-scale` cap defeats WCAG 1.4.4).
-  private focusZoomGuardRelease?: ReturnType<typeof setTimeout>;
-  private armFocusZoomGuard(): void {
-    if (this.destroyed || !window.matchMedia("(pointer: coarse)").matches) return;
-    this.textarea.style.fontSize = "16px";
-    if (this.focusZoomGuardRelease !== undefined) clearTimeout(this.focusZoomGuardRelease);
-    // A pointer that never focuses (cancelled, or the field already focused)
-    // must not leave the 16px face behind.
-    this.focusZoomGuardRelease = setTimeout(() => this.releaseFocusZoomGuard(), 1_000);
-  }
-  private releaseFocusZoomGuard(): void {
-    if (this.focusZoomGuardRelease !== undefined) {
-      clearTimeout(this.focusZoomGuardRelease);
-      this.focusZoomGuardRelease = undefined;
-    }
-    this.textarea.style.removeProperty("font-size");
-    // Auto-grow may have measured the temporary 16px focus face. Replace
-    // any pending inset-only frame with a measurement of the chosen face;
-    // auto-grow also publishes the resulting inset.
-    if (this.measureFrame !== undefined) window.cancelAnimationFrame(this.measureFrame);
-    this.measureFrame = undefined;
-    this.scheduleAutoGrow();
-  }
   private readonly onTextareaPointerDown: EventListener = (event) => {
     this.textareaPointers.add((event as PointerEvent).pointerId);
     this.noteTypographyInteraction();
-    if (document.activeElement !== this.textarea) this.armFocusZoomGuard();
   };
   private readonly onTextareaPointerEnd: EventListener = (event) => {
     if (this.textareaPointers.delete((event as PointerEvent).pointerId)) this.noteTypographyInteraction();
@@ -1506,7 +1479,6 @@ export class Composer {
   private readonly onTextareaTouchStart: EventListener = (event) => {
     for (const touch of Array.from((event as TouchEvent).changedTouches)) this.textareaTouches.add(touch.identifier);
     this.noteTypographyInteraction();
-    if (document.activeElement !== this.textarea) this.armFocusZoomGuard();
   };
   private readonly onTextareaTouchEnd: EventListener = (event) => {
     for (const touch of Array.from((event as TouchEvent).changedTouches)) {
@@ -1535,9 +1507,6 @@ export class Composer {
     if (!this.destroyed) this.noteTypographyInteraction();
   };
   private readonly onTextareaFocus: EventListener = () => {
-    if (this.focusZoomGuardRelease !== undefined) {
-      window.requestAnimationFrame(() => this.releaseFocusZoomGuard());
-    }
     if (this.focusScrollListeners.size !== 0) {
       this.emitFocusScroll(Object.freeze({ kind: "composer-focus-trigger" }));
     }
@@ -1553,7 +1522,6 @@ export class Composer {
 
   private restoreTextareaFocus(): void {
     if (this.destroyed) return;
-    if (document.activeElement !== this.textarea) this.armFocusZoomGuard();
     this.textarea.focus({ preventScroll: true });
   }
   private noteTypographyInteraction(): void {

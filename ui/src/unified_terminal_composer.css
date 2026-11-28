@@ -151,11 +151,11 @@
     calc(var(--persea-composer-inset-budget, 100dvh) - 4rem)
   );
 }
-/* / unrestricted-zoom: no coarse floor. The composer face is the operator's
-   chosen size on every pointer. The iOS focus zoom is prevented at the
-   composer (composer.ts: a 16px face for the instant of focus on a coarse
-   pointer), never by a viewport zoom cap — `maximum-scale` / `user-scalable=no`
-   would defeat page zoom (WCAG 1.4.4). */
+/* / unrestricted-zoom: on coarse pointers (iOS Safari), a focused textarea
+   under 16px triggers automatic viewport zoom that persists after Insert. The
+   16px floor under @media (pointer: coarse) below prevents focus zoom without
+   a viewport zoom cap — `maximum-scale` / `user-scalable=no` would defeat page
+   zoom (WCAG 1.4.4). Fine pointers still render the operator's exact size. */
 
 .persea-unified-composer-dock .attachment-page__composer-guard-actions {
   grid-row: 3;
@@ -196,13 +196,14 @@
   background: var(--persea-chrome-control-bg, #282d38);
   color: var(--persea-chrome-fg, #f3f4f6);
 }
-.persea-unified-composer-dock .attachment-page__composer .attachment-page__composer-mode-toggle {
+.persea-unified-composer-dock .attachment-page__composer .attachment-page__composer-new {
+  flex: 0 0 auto;
+  min-width: 44px;
   padding-inline: .6rem;
   font: 600 .78rem/1 system-ui, sans-serif;
 }
 .persea-unified-composer-dock .attachment-page__composer .attachment-page__composer-clear {
   padding-inline: .55rem;
-  color: var(--persea-chrome-muted-fg, #aeb9cc);
   font: 600 .76rem/1 system-ui, sans-serif;
 }
 .persea-unified-composer-dock .attachment-page__composer .attachment-page__composer-clear[hidden] {
@@ -230,7 +231,6 @@
 }
 @media (pointer: coarse) {
   .persea-unified-composer-dock .attachment-page__composer .attachment-page__button,
-  .persea-unified-composer-dock .attachment-page__composer-mode .attachment-page__button,
   .persea-unified-composer-dock .attachment-page__composer-header-actions .attachment-page__button {
     min-width: 44px;
     min-height: 44px;
@@ -238,8 +238,12 @@
   .persea-unified-composer-dock .attachment-page__composer-header,
   .persea-unified-composer-dock .attachment-page__composer-footer,
   .persea-unified-composer-dock .attachment-page__composer-actions { min-height: 44px; }
-  /* The text box is a target too: tall enough to land a caret in. */
-  .persea-unified-composer-dock .attachment-page__composer-textarea { min-height: 44px; }
+  /* The text box is a target too: tall enough to land a caret in, and never
+     below iOS Safari's 16px focus-zoom threshold. */
+  .persea-unified-composer-dock .attachment-page__composer-textarea {
+    min-height: 44px;
+    font-size: max(16px, var(--persea-composer-font-size, 16px));
+  }
   /* The grip is a drag target: 24px tall, visibly, with no negative margin
      eating the box. */
   .persea-unified-composer-dock .attachment-page__composer-grip {
@@ -339,9 +343,6 @@
   .persea-unified-composer-dock .attachment-page__composer:not([data-content="sent"]) .attachment-page__composer-actions {
     gap: .2rem;
   }
-  .persea-unified-composer-dock .attachment-page__composer .attachment-page__composer-mode-toggle {
-    padding-inline: .3rem;
-  }
   .persea-unified-composer-dock .attachment-page__composer .attachment-page__composer-clear {
     padding-inline: .25rem;
   }
@@ -352,11 +353,6 @@
 .persea-unified-composer-dock .attachment-page__composer .attachment-page__composer-clear,
 .persea-unified-composer-dock .attachment-page__composer .attachment-page__composer-send {
   flex: none;
-}
-.persea-unified-composer-dock .attachment-page__composer-mode .attachment-page__button[aria-pressed="true"] {
-  border-color: var(--persea-accent, #8fc7ff);
-  background: color-mix(in srgb, var(--persea-accent, #8fc7ff) 22%, var(--persea-chrome-bg, #1b1e25));
-  color: var(--persea-chrome-fg, #f3f4f6);
 }
 .persea-unified-composer-dock .attachment-page__composer .attachment-page__composer-send {
   min-width: 2.75rem;

@@ -547,10 +547,10 @@ async function main() {
         await control({ releaseMode: true });
       }
 
-      // Composer controls: Code/Prose mode toggle (smart punctuation Fix gated
-      // to Code mode only), Clear hidden when empty, phone view-disclosure
-      // non-overflow, and live composer font preference updates preserving
-      // focus, selection, and scroll posture.
+      // Composer controls: raw terminal input (no Code/Prose toggle, smart
+      // punctuation Fix always ready), Clear hidden when empty, phone
+      // view-disclosure non-overflow, and live composer font preference updates
+      // preserving focus, selection, and scroll posture.
       await openComposer();
       const wireBeforeOpen = wire(await snapshot());
       const styleCount = (await uiState()).styleCount;
@@ -561,29 +561,41 @@ async function main() {
         overflow: node.scrollWidth > node.clientWidth + 1,
       }));
       assert(!viewButtonFit.overflow, `${shape.name}: view-disclosure geometry label overflows its button: ${JSON.stringify(viewButtonFit)}`);
-      const emptyComposerState = await page.evaluate(() => ({
-        modeText: document.querySelector(".attachment-page__composer-mode-toggle")?.textContent?.trim(),
-        clearHidden: document.querySelector(".attachment-page__composer-clear")?.hidden,
-        typographyPresent: document.querySelectorAll(".attachment-page__composer-typography-trigger, .attachment-page__composer-size").length,
-      }));
-      assert(emptyComposerState.modeText === "Code" && emptyComposerState.clearHidden === true && emptyComposerState.typographyPresent === 0,
-        `${shape.name}: streamlined composer initial state drifted: ${JSON.stringify(emptyComposerState)}`);
+      const emptyComposerState = await page.evaluate(() => {
+        const area = document.querySelector(".attachment-page__composer-textarea");
+        return {
+          modePresent: document.querySelectorAll(".attachment-page__composer-mode-toggle").length,
+          autocorrect: area?.getAttribute("autocorrect"),
+          autocapitalize: area?.getAttribute("autocapitalize"),
+          spellcheck: area?.spellcheck,
+          autocomplete: area?.getAttribute("autocomplete"),
+          clearHidden: document.querySelector(".attachment-page__composer-clear")?.hidden,
+          typographyPresent: document.querySelectorAll(".attachment-page__composer-typography-trigger, .attachment-page__composer-size").length,
+        };
+      });
+      assert(emptyComposerState.modePresent === 0
+        && emptyComposerState.autocorrect === "off"
+        && emptyComposerState.autocapitalize === "off"
+        && emptyComposerState.spellcheck === false
+        && emptyComposerState.autocomplete === "off"
+        && emptyComposerState.clearHidden === true
+        && emptyComposerState.typographyPresent === 0,
+      `${shape.name}: streamlined composer initial state drifted: ${JSON.stringify(emptyComposerState)}`);
       const textarea = page.locator(".attachment-page__composer-textarea");
       await textarea.fill("\u201cquoted\u201d");
-      const codeSmartState = await page.evaluate(() => ({
+      const smartState = await page.evaluate(() => ({
         clearHidden: document.querySelector(".attachment-page__composer-clear")?.hidden,
         fixVisible: Array.from(document.querySelectorAll(".attachment-page__composer-actions button")).some((b) => !b.hidden && b.textContent?.trim() === "Fix"),
       }));
-      assert(codeSmartState.clearHidden === false && codeSmartState.fixVisible === true,
-        `${shape.name}: Code mode did not reveal Clear and smart-punctuation Fix: ${JSON.stringify(codeSmartState)}`);
-      await page.locator(".attachment-page__composer-mode-toggle").click();
-      const proseSmartState = await page.evaluate(() => ({
-        modeText: document.querySelector(".attachment-page__composer-mode-toggle")?.textContent?.trim(),
+      assert(smartState.clearHidden === false && smartState.fixVisible === true,
+        `${shape.name}: composer did not reveal Clear and smart-punctuation Fix: ${JSON.stringify(smartState)}`);
+      await page.locator(".attachment-page__composer-fix").click();
+      const fixedSmartState = await page.evaluate(() => ({
+        value: document.querySelector(".attachment-page__composer-textarea")?.value,
         fixVisible: Array.from(document.querySelectorAll(".attachment-page__composer-actions button")).some((b) => !b.hidden && b.textContent?.trim() === "Fix"),
       }));
-      assert(proseSmartState.modeText === "Prose" && proseSmartState.fixVisible === false,
-        `${shape.name}: Prose mode did not suppress smart-punctuation Fix: ${JSON.stringify(proseSmartState)}`);
-      await page.locator(".attachment-page__composer-mode-toggle").click();
+      assert(fixedSmartState.value === '"quoted"' && fixedSmartState.fixVisible === false,
+        `${shape.name}: smart-punctuation Fix did not straighten quotes: ${JSON.stringify(fixedSmartState)}`);
 
       await textarea.fill("zero one two three four five six seven eight nine\nline two\nline three\nline four\nline five\nline six\nline seven\nline eight");
       await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
@@ -637,7 +649,7 @@ async function main() {
       await page.waitForFunction(() => document.querySelector(".persea-unified-terminal")?.dataset.composerFont === "11");
       const wireAfterComposer = wire(await snapshot());
       assert(wireAfterComposer.inputs === wireBeforeOpen.inputs && wireAfterComposer.resizes === wireBeforeOpen.resizes && wireAfterComposer.attachments === wireBeforeOpen.attachments + (observer ? 1 : 0), `${shape.name}: composer controls touched terminal wire: ${JSON.stringify({ wireBeforeOpen, wireAfterComposer })}`);
-      caseEvidence.composer = { open, changed, viewButtonFit, emptyComposerState, codeSmartState, proseSmartState, wireBeforeOpen, wireAfterComposer, crossTab: observer ? "12" : null };
+      caseEvidence.composer = { open, changed, viewButtonFit, emptyComposerState, smartState, fixedSmartState, wireBeforeOpen, wireAfterComposer, crossTab: observer ? "12" : null };
       if (observer) await observer.close();
 
       if (detailed) {
@@ -717,8 +729,8 @@ async function main() {
 
       // Every curated theme paints the open composer and toolbar cleanly at
       // every required width in both engines with no new style node or overflow.
-      // Also verify that at phone-320, the composer header fits × + Code + Fix
-      // + Clear + ⊕ + ➤ on one row without clipping Fix or violating 44px height.
+      // Also verify that at phone-320, the composer chrome fits × + Fix + Clear
+      // + ⊕ + ➤ on one row without clipping Fix or violating 44px height.
       if (shape.width <= 320) {
         const draftNode = page.locator(".attachment-page__composer-textarea");
         const prevDraft = await draftNode.inputValue();
@@ -749,7 +761,7 @@ async function main() {
         });
         const hasFix = narrowComposer.buttons.some((b) => /smart punctuation/i.test(b.label));
         const hasAttach = narrowComposer.buttons.some((b) => /attach|image/i.test(b.label));
-        assert(hasFix && narrowComposer.buttons.length >= 5
+        assert(hasFix && narrowComposer.buttons.length >= (hasAttach ? 5 : 4)
           && (hasAttach || narrowComposer.spareBetweenHeaderAndActions >= 47)
           && narrowComposer.buttons.every((b) => b.left >= narrowComposer.panel.left - 1 && b.right <= narrowComposer.panel.right + 1 && b.width >= 43.9 && b.height >= 43.9 && !b.clippedText),
         `${shape.name}: composer top row clipped or squeezed buttons with Fix visible: ${JSON.stringify(narrowComposer)}`);
@@ -763,13 +775,13 @@ async function main() {
           const dock = document.querySelector(".persea-unified-composer-dock");
           const panel = document.querySelector(".attachment-page__composer");
           const textareaNode = document.querySelector(".attachment-page__composer-textarea");
-          const modeBtn = document.querySelector(".attachment-page__composer-mode-toggle");
+          const actionBtn = document.querySelector(".attachment-page__composer-clear:not([hidden]), .attachment-page__composer-send");
           const statusNode = document.querySelector(".attachment-page__composer-status");
           const dashBtn = document.querySelector(".persea-unified-identity__dashboard");
           const dashIcon = document.querySelector(".persea-unified-identity__dashboard-icon");
           const dockStyle = getComputedStyle(dock);
           const textStyle = getComputedStyle(textareaNode);
-          const btnStyle = getComputedStyle(modeBtn);
+          const btnStyle = getComputedStyle(actionBtn);
           const normalStatusColor = getComputedStyle(statusNode).color;
           const prevContent = panel.dataset.content;
           panel.dataset.content = "guard";
