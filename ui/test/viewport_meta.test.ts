@@ -1,7 +1,7 @@
 // unrestricted-zoom (): the viewport meta must never cap page zoom. `maximum-scale`
 // below 2 or `user-scalable=no` defeats WCAG 2.2 SC 1.4.4 (200% resize) on
-// every user agent that honours them; iOS focus zoom is prevented at the
-// composer instead (a 16px face for the instant of focus on coarse pointers).
+// every user agent that honours them; iOS focus zoom is prevented in CSS via a
+// 16px coarse-pointer floor on every editable field instead.
 const fs = require("node:fs") as { readFileSync(path: string, encoding: "utf8"): string };
 const path = require("node:path") as { join(...parts: string[]): string };
 

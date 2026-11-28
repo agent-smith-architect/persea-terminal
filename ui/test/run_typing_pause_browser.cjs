@@ -392,13 +392,41 @@ async function inputResults(browser, origin) {
   checked.push("result order"); progress(checked.at(-1));
 
   // Composer: Inserting until the result, then Inserted when the terminal
-  // took it all.
+  // took it all. A confirmed Insert never offers Restore (which would reload
+  // already-inserted text and duplicate it on the next Insert); New opens a
+  // fresh empty draft so follow-up text appends cleanly.
   await call("readmit");
   await draft("HELLO");
   await insert();
   await until("Insert pending", async () => (await status()) === "Inserting 5 ch\u2026");
   await call("answer");
   await until("Insert confirmed", async () => (await status()) === "Inserted 5 ch");
+  value = await state();
+  assert(!value.composer.restoreShown && value.composer.newShown,
+    `confirmed Insert must offer New and never Restore: ${JSON.stringify(value.composer)}`);
+  const inputsBeforeMore = value.inputs.length;
+  await page.locator(".attachment-page__composer-new").click();
+  value = await state();
+  assert(value.composer.draft === "" && !value.composer.newShown && !value.composer.restoreShown
+    && value.activeClass.includes("attachment-page__composer-textarea"),
+    `New did not open a focused empty draft: ${JSON.stringify({ composer: value.composer, activeClass: value.activeClass })}`);
+  await composer.fill(" MORE");
+  await insert();
+  await until("follow-up Insert pending", async () => (await status()) === "Inserting 5 ch\u2026");
+  await call("answer");
+  await until("follow-up Insert confirmed", async () => (await status()) === "Inserted 5 ch");
+  value = await state();
+  assert(value.inputs.length === inputsBeforeMore + 1 && value.inputs.at(-1) === " MORE",
+    `follow-up Insert duplicated prior text: ${JSON.stringify(value.inputs.slice(inputsBeforeMore))}`);
+  // Clear (never sent) still populates Restore so an accidental Clear can be undone.
+  await page.locator(".attachment-page__composer-new").click();
+  await composer.fill("UNDO-ME");
+  await page.locator(".attachment-page__composer-clear").click();
+  value = await state();
+  assert(value.composer.draft === "" && value.composer.restoreShown, `Clear did not offer Restore: ${JSON.stringify(value.composer)}`);
+  await page.locator(".attachment-page__composer-restore").click();
+  assert((await state()).composer.draft === "UNDO-ME", "Restore did not undo Clear");
+  await composer.fill("");
   checked.push("Insert written"); progress(checked.at(-1));
 
   // While an Insert waits, a second Insert and Restore are held back.

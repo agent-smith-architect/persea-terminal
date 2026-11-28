@@ -964,14 +964,13 @@ async function runMobileComposerDock(cdp, report, failures) {
   if (open.keybarBottom > 509) note("key bar fell below the keyboard's top edge", open);
   if (open.viewportBottom > open.panelTop + 0.5) note("viewport does not end above the composer row", open);
   if (Math.abs(open.fontSize - before.fontSize) > 0.001) note("opening the composer refit the font", { before: before.fontSize, after: open.fontSize });
-  // / unrestricted-zoom: the composer face is the operator's chosen size on
-  // every pointer, the viewport never caps page zoom (WCAG 1.4.4), and the iOS
-  // focus zoom is prevented at the composer instead — a 16px face for the
-  // instant of focus on a coarse pointer, measured by the terminal topbar test on the phone.
+  // / unrestricted-zoom: the viewport never caps page zoom (WCAG 1.4.4), and
+  // iOS Safari focus zoom is prevented in CSS by a 16px coarse-pointer floor on
+  // the composer textarea (never a focus-time JS swap that races iOS UIKit).
   const viewportMeta = (fs.readFileSync(path.join(UI, "index.html"), "utf8").match(/<meta name="viewport" content="([^"]+)"/) || [])[1] || "";
   const zoomCap = /(^|,)\s*maximum-scale=(0|1)(\.\d+)?(\s|,|$)/.test(viewportMeta) || /user-scalable=(no|0)/.test(viewportMeta);
   if (zoomCap) note("the viewport meta caps page zoom", { viewportMeta });
-  if (open.textareaFontSize !== "11px") note("composer textarea does not show the default 11px face", open);
+  if (open.textareaFontSize !== "16px") note("composer textarea dropped below the 16px coarse-pointer iOS floor", open);
   if (!open.textareaFocused) note("composer textarea did not take focus on open", open);
   if (open.toolbarToggleExpanded !== "true") note("composer toggle does not reflect the open state", open);
   if (open.scrollTop < open.maximumTop - 1) note("live edge was not revealed above the composer", open);
@@ -1261,8 +1260,7 @@ async function runMobilePhoneChrome(cdp, report, failures) {
       if (c.status.bottom > c.footer.top + 0.5) note(`${width}: the status shares a row with the chrome`, { status: c.status, footer: c.footer });
       if (c.status.scrollWidth > c.status.clientWidth + 1) note(`${width}: the status is clipped`, c.status);
     }
-    if (!c.modeToggle || !c.modeToggle.visible) note(`${width}: the autocorrect toggle is not rendered`, c.modeToggle);
-    else target(`${width}/composer: autocorrect toggle`, c.modeToggle);
+    if (c.modeToggle && c.modeToggle.visible) note(`${width}: retired Code/Prose toggle still renders`, c.modeToggle);
     inside(`${width}/composer: ➤`, c.send, width);
     inside(`${width}/composer: ⊕`, c.attach, width);
     inside(`${width}/composer: Clear`, c.clear, width);

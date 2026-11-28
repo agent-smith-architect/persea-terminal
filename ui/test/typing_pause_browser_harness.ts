@@ -81,6 +81,7 @@ function snapshot(): Record<string, unknown> {
     composer: {
       status: composerStatus?.value ?? "", sendDisabled: composerSend?.disabled ?? null,
       draft: root.querySelector<HTMLTextAreaElement>(".attachment-page__composer-textarea")?.value ?? "",
+      newShown: shown(root.querySelector<HTMLElement>(".attachment-page__composer-new")),
       restoreShown: shown(root.querySelector<HTMLElement>(".attachment-page__composer-restore")),
     },
     finalized: finalized.slice(),
