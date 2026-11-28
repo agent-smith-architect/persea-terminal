@@ -87,6 +87,16 @@ waits for its result at a time. An Insert of which nothing was written returns
 to the empty draft. If results stop reaching the front door, the broker
 bounds the frames waiting for one and then ends the attachment.
 
+When typing is paused after `input_paused`, the page can ask the broker to
+clear the pause without sending a keystroke by sending the reserved text
+message `PERSEA-INPUT-RESUME/1 REQUEST`. The front door flushes any held-back
+consumption receipt first and forwards `resume_input` to the broker. The
+broker replies `PERSEA-INPUT-RESUME/1 RESUMED` if the page has caught up (so
+the next keystroke succeeds immediately without waiting for `inputResumeQuiet`)
+or `PERSEA-INPUT-RESUME/1 STILL_PAUSED` if the page is still behind (leaving
+the pause active without extending the quiet timer). Like input results, these
+messages are not counted for flow.
+
 Browser attachment requests remain WebSocket text JSON. INPUT uses canonical
 padded base64. Liveness, refusal, input-result and flow transport messages
 retain their reserved text namespaces. Flow ACKs count attachment frames after consumption,

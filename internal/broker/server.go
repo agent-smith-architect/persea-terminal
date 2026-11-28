@@ -71,8 +71,9 @@ type unifiedAttachmentFrameWriter struct {
 	source     string
 	epochID    uint64
 	cut        uint64
-	backlog    []unifiedjournal.Event
-	tail       *unifiedDevSubscriber
+	backlog         []unifiedjournal.Event
+	admissionTarget int64
+	tail            *unifiedDevSubscriber
 	cancel     func()
 	// delivered is the last committed event this writer has written, from the
 	// snapshot, the live queue or a catch-up read. Set at PREPARE and owned by
@@ -219,6 +220,36 @@ func (writer *unifiedAttachmentFrameWriter) writeTailEvent(tail *unifiedDevSubsc
 	}
 }
 
+// writeTailLiveBatch writes two or more already-queued adjacent RecordOutput
+// events (total payload <= unifiedLiveFrameBytes) as a single LIVE frame while
+// advancing input freshness to the last coalesced sequence.
+func (writer *unifiedAttachmentFrameWriter) writeTailLiveBatch(tail *unifiedDevSubscriber, batch []unifiedjournal.Event) error {
+	select {
+	case <-tail.verdictSignal():
+		return terminal.ErrClosed
+	default:
+	}
+	total := 0
+	for _, ev := range batch {
+		total += len(ev.Payload)
+	}
+	data := make([]byte, 0, total)
+	for _, ev := range batch {
+		data = append(data, ev.Payload...)
+	}
+	last := batch[len(batch)-1]
+	at := *positionWithin(last, 0)
+	mark := func(frames uint64) { writer.fresh.delivered(frames, last.Sequence) }
+	writer.mu.Lock()
+	if writer.closing {
+		writer.mu.Unlock()
+		return terminal.ErrClosed
+	}
+	err := writer.writeLiveMarkedLocked(data, at, mark)
+	writer.mu.Unlock()
+	return err
+}
+
 // The journal snapshot and tail are this attachment's only output source.
 // Epoch retains all input/control and exact marker/geometry authority.
 func (*unifiedAttachmentFrameWriter) OwnsTerminalOutput() {}
@@ -358,6 +389,7 @@ func (writer *unifiedAttachmentFrameWriter) WriteFrame(ctx context.Context, raw 
 			last := events[len(events)-1]
 			writer.delivered = unifiedjournal.CommittedCursor{Sequence: last.Sequence, Offset: last.End}
 		}
+		writer.admissionTarget = opening.admissionTarget
 		writer.prepared, writer.tail, writer.cancel = true, tail, opening.cancel
 		writer.ended = make(chan struct{})
 		writer.source, writer.epochID, writer.cut = frame.Source, frame.Epoch, frame.Cut
@@ -427,6 +459,34 @@ func (writer *unifiedAttachmentFrameWriter) WriteFrame(ctx context.Context, raw 
 		if err := writer.writeBacklogLocked(checkVerdict); err != nil {
 			return err
 		}
+		if writer.admissionTarget > 0 && writer.delivered.Sequence < writer.admissionTarget {
+			writer.releaseSnapshotPayloadLocked()
+			for writer.delivered.Sequence < writer.admissionTarget {
+				if checkVerdict() {
+					return terminal.ErrClosed
+				}
+				events, charge, rejoined, err := writer.provider.readCatchUpBounded(writer.tail, writer.delivered, recordingAdmissionReadBytes)
+				if err != nil {
+					checkVerdict()
+					return err
+				}
+				if rejoined {
+					break
+				}
+				writeErr := writer.writeBacklogEventsLocked(events, checkVerdict)
+				if writeErr == nil && len(events) != 0 {
+					last := events[len(events)-1]
+					writer.delivered = unifiedjournal.CommittedCursor{Sequence: last.Sequence, Offset: last.End}
+				}
+				events = nil
+				writer.tail.lease.releaseCatchUp(charge)
+				if writeErr != nil {
+					checkVerdict()
+					return writeErr
+				}
+			}
+		}
+		writer.admissionTarget = 0
 		writer.recordDelivered(writer.delivered.Sequence)
 		writer.fresh.start(writer.tail.key)
 		writer.releaseSnapshotLocked()
@@ -454,23 +514,37 @@ func (writer *unifiedAttachmentFrameWriter) streamTail() {
 			return
 		default:
 		}
-		event, state := tail.data.next()
+		batch, state := tail.data.nextBatch(unifiedLiveFrameBytes)
 		var err error
 		switch state {
 		case recordingTailClosed:
 		case recordingTailCatchUp:
 			err = writer.catchUp(tail)
 		case recordingTailEvent:
-			err = writer.writeTailEvent(tail, event)
+			if len(batch) == 1 {
+				err = writer.writeTailEvent(tail, batch[0])
+			} else {
+				err = writer.writeTailLiveBatch(tail, batch)
+			}
 			if err == nil {
-				writer.delivered = unifiedjournal.CommittedCursor{Sequence: event.Sequence, Offset: event.End}
-				writer.recordDelivered(event.Sequence)
+				last := batch[len(batch)-1]
+				writer.delivered = unifiedjournal.CommittedCursor{Sequence: last.Sequence, Offset: last.End}
+				writer.recordDelivered(last.Sequence)
 			}
 			// Receiving transfers ownership to this writer. Cancellation and
-			// eviction cannot refund the event while the actual write is parked.
-			bytes := recordingEventBytes(event)
-			event = unifiedjournal.Event{}
-			tail.lease.releaseEvent(bytes)
+			// eviction cannot refund an event while the actual write is parked;
+			// drop every event and the batch slice reference before refunding
+			// each event's lease charge so memory is unreachable first.
+			var charges [maxCoalescedTailEvents]int64
+			n := len(batch)
+			for i, ev := range batch {
+				charges[i] = recordingEventBytes(ev)
+				batch[i] = unifiedjournal.Event{}
+			}
+			batch = nil
+			for i := 0; i < n; i++ {
+				tail.lease.releaseEvent(charges[i])
+			}
 		}
 		if state == recordingTailClosed {
 			break
@@ -767,6 +841,10 @@ func (writer *unifiedAttachmentFrameWriter) writeLiveMarkedLocked(data []byte, a
 // so it keeps its exact position between output bytes. stopped reports a
 // typed verdict and is checked before every frame, as before every event.
 func (writer *unifiedAttachmentFrameWriter) writeBacklogLocked(stopped func() bool) error {
+	return writer.writeBacklogEventsLocked(writer.backlog, stopped)
+}
+
+func (writer *unifiedAttachmentFrameWriter) writeBacklogEventsLocked(events []unifiedjournal.Event, stopped func() bool) error {
 	var run liveRun
 	flush := func() error {
 		if len(run.data) == 0 {
@@ -779,7 +857,7 @@ func (writer *unifiedAttachmentFrameWriter) writeBacklogLocked(stopped func() bo
 		run.data = run.data[:0]
 		return err
 	}
-	for _, event := range writer.backlog {
+	for _, event := range events {
 		if event.Kind != unifiedjournal.RecordOutput {
 			if err := flush(); err != nil {
 				return err
@@ -834,6 +912,13 @@ func (writer *unifiedAttachmentFrameWriter) releaseSnapshotLocked() {
 	writer.backlog = nil
 	if writer.tail != nil {
 		writer.tail.releaseSnapshot()
+	}
+}
+
+func (writer *unifiedAttachmentFrameWriter) releaseSnapshotPayloadLocked() {
+	writer.backlog = nil
+	if writer.tail != nil {
+		writer.tail.lease.releaseSnapshotPayload()
 	}
 }
 
@@ -2550,6 +2635,15 @@ func (s *Server) attachValidated(conn net.Conn, writer *lockedWriter, server con
 					_ = writer.control(proto.Control{Type: "error", Code: "protocol", Msg: "consumption receipt out of range"})
 					return
 				}
+				continue
+			}
+			if e == nil && m.Type == "resume_input" {
+				if ctrl.Mode == "observe" {
+					_ = writer.control(proto.Control{Type: "error", Code: "observe_mode", Msg: "control authority denied"})
+					continue
+				}
+				resumed := unifiedWriter == nil || unifiedWriter.resumeInput()
+				inputs.setResume(resumed)
 				continue
 			}
 			_ = writer.control(proto.Control{Type: "error", Code: "protocol", Msg: "attachment frame required"})

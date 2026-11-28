@@ -20,14 +20,14 @@ func TestInputLedgerReportsSettledPrefixInRuns(t *testing.T) {
 	}
 	// Frame 2 was refused at admission while frame 1 is still in the PTY.
 	l.settle(2, inputPaused)
-	if runs := l.take(); len(runs) != 0 {
+	if runs, _ := l.take(); len(runs) != 0 {
 		t.Fatalf("reported %v ahead of an unsettled frame", runs)
 	}
 	l.settle(1, inputWritten)
 	l.settle(3, inputPaused)
 	l.settle(5, inputWritten)
 	want := []inputRun{{1, inputWritten}, {3, inputPaused}}
-	if runs := l.take(); !reflect.DeepEqual(runs, want) {
+	if runs, _ := l.take(); !reflect.DeepEqual(runs, want) {
 		t.Fatalf("runs = %v, want %v", runs, want)
 	}
 	// The first outcome stands; reported or unknown frames are ignored.
@@ -37,10 +37,10 @@ func TestInputLedgerReportsSettledPrefixInRuns(t *testing.T) {
 	l.settle(7, inputWritten)
 	l.settle(6, inputPartial)
 	want = []inputRun{{5, inputWritten}, {6, inputPartial}}
-	if runs := l.take(); !reflect.DeepEqual(runs, want) {
+	if runs, _ := l.take(); !reflect.DeepEqual(runs, want) {
 		t.Fatalf("runs = %v, want %v", runs, want)
 	}
-	if runs := l.take(); len(runs) != 0 {
+	if runs, _ := l.take(); len(runs) != 0 {
 		t.Fatalf("reported twice: %v", runs)
 	}
 }
@@ -81,7 +81,7 @@ func TestInputLedgerBoundsTheBacklog(t *testing.T) {
 		t.Fatal("backlog grew past its bound")
 	}
 	l.settle(1, inputWritten)
-	runs := l.take()
+	runs, _ := l.take()
 	if len(runs) != 2 || runs[1].through != maxInputBacklog {
 		t.Fatalf("runs = %v", runs)
 	}
@@ -165,4 +165,40 @@ func TestInputReporterWritesResultsAndEndsOnFailure(t *testing.T) {
 		t.Fatal("a result that could not be written did not end the attachment")
 	}
 	<-finished
+}
+
+// Settled input results are always reported before an explicit resume verdict,
+// including when an earlier input is still unsettled behind a gap, so a
+// trailing input_paused result can never overtake input_resumed.
+func TestInputReporterOrdersResultsBeforeResumeVerdict(t *testing.T) {
+	l := newInputLedger()
+	id1, _ := l.receive()
+	id2, _ := l.receive()
+	// id2 was refused while id1 is still unsettled; resume arrives next.
+	l.settle(id2, inputPaused)
+	l.setResume(true)
+	if runs, resume := l.take(); len(runs) != 0 || resume != inputResumeNone {
+		t.Fatalf("before id1 settles: runs=%v resume=%v, want empty/none", runs, resume)
+	}
+	// Once id1 settles, both results drain ahead of input_resumed.
+	l.settle(id1, inputWritten)
+	writes := make(chan proto.Control, 4)
+	done := make(chan struct{})
+	defer close(done)
+	go l.report(nil, done, func(c proto.Control) error {
+		writes <- c
+		return nil
+	}, func() {})
+	first := <-writes
+	second := <-writes
+	third := <-writes
+	if first.Type != "input" || first.Frames != 1 || first.Code != "" {
+		t.Fatalf("first control = %+v, want input 1 written", first)
+	}
+	if second.Type != "input" || second.Frames != 2 || second.Code != "input_paused" {
+		t.Fatalf("second control = %+v, want input 2 input_paused", second)
+	}
+	if third.Type != "input_resumed" {
+		t.Fatalf("third control = %+v, want input_resumed", third)
+	}
 }

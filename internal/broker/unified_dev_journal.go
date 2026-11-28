@@ -282,8 +282,12 @@ type unifiedOpening struct {
 	// resumed: from is the page's resume position, and the page keeps what it
 	// shows.
 	resumed bool
-	tail    *unifiedDevSubscriber
-	cancel  func()
+	// admissionTarget is non-zero when a large admission snapshot was capped
+	// to an initial bounded prefix; FrameCommit streams up to this sequence in
+	// bounded catch-up rounds before releasing MODE.
+	admissionTarget int64
+	tail            *unifiedDevSubscriber
+	cancel          func()
 }
 
 // openStream reads an attachment's snapshot and registers its tail. A resume
@@ -335,10 +339,12 @@ func (effects *UnifiedDevPaneEffects) openStream(sessionID string, attachment *r
 		var from unifiedjournal.CommittedCursor
 		var stream string
 		var err error
+		var admissionTarget int64
 		resumed := false
 		if !effects.realm.UnifiedEligible(key) {
 			err = unifiedjournal.ErrInvalidated
 		} else if stream, err = effects.realm.Stream(key); err == nil {
+			committedSeq := effects.realm.CommittedSequence(key)
 			if resume != nil && stream != "" && resume.Stream == stream {
 				position := unifiedjournal.CommittedCursor{Sequence: resume.Sequence, Offset: resume.Offset}
 				if effects.realm.ValidCursor(key, position) == nil {
@@ -351,6 +357,10 @@ func (effects *UnifiedDevPaneEffects) openStream(sessionID string, attachment *r
 			} else {
 				bytes, _, err = effects.realm.SnapshotAllocation(key)
 			}
+			streamedAdmission := err == nil && catchUp && bytes > recordingAdmissionReadBytes
+			if streamedAdmission {
+				bytes, _, err = effects.realm.SuffixAllocation(key, from, recordingAdmissionReadBytes)
+			}
 			if err == nil {
 				if attachment == nil {
 					lease, err = effects.readers.acquire(bytes)
@@ -359,21 +369,39 @@ func (effects *UnifiedDevPaneEffects) openStream(sessionID string, attachment *r
 					err = lease.reserveSnapshot(bytes)
 				}
 			}
-			if err == nil && resumed {
-				events, err = effects.realm.ReadCommittedEventsAfter(key, from, math.MaxInt64)
-				if err == nil {
-					initial, err = effects.realm.GeometryAt(key, from.Sequence)
-				}
-			} else if err == nil {
-				events, err = effects.realm.ReadCommittedEvents(key)
-				if err == nil {
-					initial, err = effects.realm.InitialGeometry(key)
+			if err == nil {
+				if streamedAdmission {
+					events, err = effects.realm.ReadCommittedEventsAfter(key, from, recordingAdmissionReadBytes)
+					if err == nil {
+						if resumed {
+							initial, err = effects.realm.GeometryAt(key, from.Sequence)
+						} else {
+							initial, err = effects.realm.InitialGeometry(key)
+						}
+					}
+					if err == nil {
+						admissionTarget = committedSeq
+					}
+				} else if resumed {
+					events, err = effects.realm.ReadCommittedEventsAfter(key, from, math.MaxInt64)
+					if err == nil {
+						initial, err = effects.realm.GeometryAt(key, from.Sequence)
+					}
+				} else {
+					events, err = effects.realm.ReadCommittedEvents(key)
+					if err == nil {
+						initial, err = effects.realm.InitialGeometry(key)
+					}
 				}
 			}
 		}
 		cursor := from.Sequence
 		if len(events) != 0 {
 			cursor = events[len(events)-1].Sequence
+		}
+		frontier := cursor
+		if admissionTarget > frontier {
+			frontier = admissionTarget
 		}
 		if edge := effects.snapshotRegisterEdge; edge != nil {
 			edge()
@@ -402,7 +430,7 @@ func (effects *UnifiedDevPaneEffects) openStream(sessionID string, attachment *r
 		}
 		// A snapshot must hold every published event, or the tail would miss
 		// the gap.
-		if activeKey != key || effects.publishedSequence[key] > cursor {
+		if activeKey != key || effects.publishedSequence[key] > frontier {
 			releaseAttempt(lease)
 			effects.subscriberMu.Unlock()
 			effects.journalMu.Unlock()
@@ -438,7 +466,7 @@ func (effects *UnifiedDevPaneEffects) openStream(sessionID string, attachment *r
 			subscriber.lease.detach()
 			effects.subscriberMu.Unlock()
 		}
-		return unifiedOpening{events: events, from: from, initial: initial, stream: stream, resumed: resumed, tail: subscriber, cancel: cancel}, nil
+		return unifiedOpening{events: events, from: from, initial: initial, stream: stream, resumed: resumed, admissionTarget: admissionTarget, tail: subscriber, cancel: cancel}, nil
 	}
 	return unifiedOpening{}, errors.New("unified snapshot registration did not stabilize")
 }
@@ -458,6 +486,10 @@ func (effects *UnifiedDevPaneEffects) openStream(sessionID string, attachment *r
 // cursor is catch_up_read. A subscriber already removed — cancelled, or closed
 // by rotation — gets ErrClosed and keeps whatever verdict it already has.
 func (effects *UnifiedDevPaneEffects) readCatchUp(subscriber *unifiedDevSubscriber, after unifiedjournal.CommittedCursor) (events []unifiedjournal.Event, charge int64, rejoined bool, err error) {
+	return effects.readCatchUpBounded(subscriber, after, recordingCatchUpReadBytes)
+}
+
+func (effects *UnifiedDevPaneEffects) readCatchUpBounded(subscriber *unifiedDevSubscriber, after unifiedjournal.CommittedCursor, maxBytes int64) (events []unifiedjournal.Event, charge int64, rejoined bool, err error) {
 	effects.journalMu.Lock()
 	defer effects.journalMu.Unlock()
 	key := subscriber.key
@@ -476,11 +508,11 @@ func (effects *UnifiedDevPaneEffects) readCatchUp(subscriber *unifiedDevSubscrib
 		return nil, 0, true, nil
 	}
 	limit := tailLimitCatchUpRead
-	charge, _, err = effects.realm.SuffixAllocation(key, after, recordingCatchUpReadBytes)
+	charge, _, err = effects.realm.SuffixAllocation(key, after, maxBytes)
 	if err == nil {
 		if !subscriber.lease.reserveCatchUp(charge) {
 			limit, err = tailLimitReaderBytes, errRecordingReaders
-		} else if events, err = effects.realm.ReadCommittedEventsAfter(key, after, recordingCatchUpReadBytes); err != nil {
+		} else if events, err = effects.realm.ReadCommittedEventsAfter(key, after, maxBytes); err != nil {
 			subscriber.lease.releaseCatchUp(charge)
 		}
 	}

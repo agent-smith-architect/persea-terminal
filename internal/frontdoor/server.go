@@ -47,6 +47,11 @@ const WSPingInterval = 20 * time.Second
 const WSWriteTimeout = 10 * time.Second
 const WSReadTimeout = 40 * time.Second
 const BrokerPingInterval = 30 * time.Second
+const BrokerPongTimeout = 60 * time.Second
+const wsCloseFlushTimeout = 2 * time.Second
+const maxPendingWSControl = 128
+
+var errControlLeaseRevoked = errors.New("control lease revoked")
 
 // websocketBufferBytes sizes each browser WebSocket's read and write I/O
 // buffers. These are per-connection allocations, separate from the message
@@ -146,6 +151,8 @@ type Server struct {
 	browserProofNow         func() time.Time
 	flowStallTimeout        time.Duration
 	receiptInterval         time.Duration
+	brokerPingInterval      time.Duration
+	brokerPongTimeout       time.Duration
 	imageTransferTimeout    time.Duration
 	brokerImageStageTimeout time.Duration
 	upgrader                websocket.Upgrader
@@ -1728,6 +1735,166 @@ func writeWS(writes chan<- wsWrite, writerDone <-chan struct{}, kind int, payloa
 	}
 }
 
+type wsOutbound struct {
+	kind     int
+	payload  []byte
+	flowSize int
+}
+
+// relayWSWriter decouples the handleWS relay select loop from slow WebSocket
+// writes so inbound flow ACKs, liveness PINGs, INPUT, control displacement,
+// and deadline timers stay responsive while wsWritePump is writing to a slow
+// or stalled peer. Owned solely by the relay loop goroutine.
+type relayWSWriter struct {
+	writes                 chan<- wsWrite
+	writerDone             <-chan struct{}
+	results                chan error
+	onAttachmentDispatched func(size int)
+	inFlight               bool
+	pendingPriority        []wsOutbound
+	pendingFrames          []wsOutbound
+}
+
+func newRelayWSWriter(writes chan<- wsWrite, writerDone <-chan struct{}, onAttachmentDispatched func(size int)) *relayWSWriter {
+	return &relayWSWriter{
+		writes:                 writes,
+		writerDone:             writerDone,
+		results:                make(chan error, 1),
+		onAttachmentDispatched: onAttachmentDispatched,
+	}
+}
+
+func (r *relayWSWriter) canAcceptAttachment() bool {
+	return len(r.pendingFrames) == 0
+}
+
+func (r *relayWSWriter) enqueuePriority(kind int, payload []byte) bool {
+	if len(r.pendingPriority) >= maxPendingWSControl {
+		return false
+	}
+	r.pendingPriority = append(r.pendingPriority, wsOutbound{kind: kind, payload: append([]byte(nil), payload...)})
+	return r.pump()
+}
+
+func (r *relayWSWriter) enqueueAttachment(kind int, payload []byte) bool {
+	r.pendingFrames = append(r.pendingFrames, wsOutbound{kind: kind, payload: append([]byte(nil), payload...), flowSize: len(payload)})
+	return r.pump()
+}
+
+func (r *relayWSWriter) onResult(err error) bool {
+	r.inFlight = false
+	if err != nil {
+		return false
+	}
+	return r.pump()
+}
+
+func (r *relayWSWriter) pump() bool {
+	if r.inFlight {
+		return true
+	}
+	var next wsOutbound
+	if len(r.pendingPriority) > 0 {
+		next = r.pendingPriority[0]
+		copy(r.pendingPriority, r.pendingPriority[1:])
+		r.pendingPriority[len(r.pendingPriority)-1] = wsOutbound{}
+		r.pendingPriority = r.pendingPriority[:len(r.pendingPriority)-1]
+	} else if len(r.pendingFrames) > 0 {
+		next = r.pendingFrames[0]
+		copy(r.pendingFrames, r.pendingFrames[1:])
+		r.pendingFrames[len(r.pendingFrames)-1] = wsOutbound{}
+		r.pendingFrames = r.pendingFrames[:len(r.pendingFrames)-1]
+	} else {
+		return true
+	}
+	select {
+	case <-r.writerDone:
+		return false
+	default:
+	}
+	// Record attachment flow accounting and arm stall detection only when the
+	// frame is actually handed to wsWritePump, never while queued behind an
+	// earlier write, so a browser cannot ACK output before it has been sent.
+	if next.flowSize > 0 && r.onAttachmentDispatched != nil {
+		r.onAttachmentDispatched(next.flowSize)
+	}
+	r.inFlight = true
+	select {
+	case r.writes <- wsWrite{kind: next.kind, payload: next.payload, result: r.results}:
+		return true
+	case <-r.writerDone:
+		r.inFlight = false
+		return false
+	}
+}
+
+func (r *relayWSWriter) closeWithFrame(code int, reason string) {
+	deadline := time.NewTimer(wsCloseFlushTimeout)
+	defer stopTimer(deadline)
+	waitWrite := func() bool {
+		select {
+		case err := <-r.results:
+			r.inFlight = false
+			return err == nil
+		case <-r.writerDone:
+			r.inFlight = false
+			return false
+		case <-deadline.C:
+			return false
+		}
+	}
+	if r.inFlight && !waitWrite() {
+		return
+	}
+	// Flush any already-queued priority transport frames (such as settled
+	// PERSEA-INPUT/1 results) within the close deadline before sending CLOSE
+	// so known input outcomes are not turned into uncertain deliveries.
+	for len(r.pendingPriority) > 0 {
+		next := r.pendingPriority[0]
+		copy(r.pendingPriority, r.pendingPriority[1:])
+		r.pendingPriority[len(r.pendingPriority)-1] = wsOutbound{}
+		r.pendingPriority = r.pendingPriority[:len(r.pendingPriority)-1]
+		select {
+		case <-r.writerDone:
+			return
+		default:
+		}
+		select {
+		case r.writes <- wsWrite{kind: next.kind, payload: next.payload, result: r.results}:
+			r.inFlight = true
+		case <-r.writerDone:
+			return
+		case <-deadline.C:
+			return
+		}
+		if !waitWrite() {
+			return
+		}
+	}
+	select {
+	case <-r.writerDone:
+		return
+	default:
+	}
+	payload := websocket.FormatCloseMessage(code, reason)
+	select {
+	case r.writes <- wsWrite{kind: websocket.CloseMessage, payload: payload, result: r.results}:
+	case <-r.writerDone:
+		return
+	case <-deadline.C:
+		return
+	}
+	select {
+	case <-r.results:
+	case <-r.writerDone:
+	case <-deadline.C:
+	}
+}
+
+func (r *relayWSWriter) closeWithReason(reason string) {
+	r.closeWithFrame(websocket.CloseInternalServerErr, reason)
+}
+
 func writeWSJSON(writes chan<- wsWrite, writerDone <-chan struct{}, value any) error {
 	payload, err := json.Marshal(value)
 	if err != nil {
@@ -2020,24 +2187,13 @@ func (s *Server) terminal(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer stopTimer(browserProofTimer)
-	closeBrowserLiveness := func() {
-		code := s.logTerminalFailure("browser_liveness", &a)
-		_ = writeWSCloseReason(writes, writerDone, code)
-	}
 	requireBrowserProof := func() (time.Time, bool) {
 		now := s.browserProofNow()
 		return now, now.Before(browserProofExpiry)
 	}
 	ws.SetPongHandler(func(string) error {
 		if mode == "control" && !s.leases.renewOwnerGated(owner) {
-			if reason, displaced := controlDisplacement(owner); displaced {
-				s.logControlDisplacement(reason, &a)
-				_ = writeWS(writes, writerDone, websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, reason))
-				return errors.New(reason)
-			}
-			code := s.logTerminalFailure("lease_lost", &a)
-			_ = writeWSCloseReason(writes, writerDone, code)
-			return errors.New("control lease lost")
+			return errControlLeaseRevoked
 		}
 		return ws.SetReadDeadline(time.Now().Add(WSReadTimeout))
 	})
@@ -2047,8 +2203,23 @@ func (s *Server) terminal(w http.ResponseWriter, r *http.Request) {
 	go wsReadPump(ws, reads, done)
 	frames := make(chan readBrokerFrame, 1)
 	go brokerReadPump(c, frames, done)
-	brokerPing := time.NewTicker(BrokerPingInterval)
+	pingInterval := s.brokerPingInterval
+	if pingInterval <= 0 {
+		pingInterval = BrokerPingInterval
+	}
+	pongTimeout := s.brokerPongTimeout
+	if pongTimeout <= 0 {
+		pongTimeout = BrokerPongTimeout
+	}
+	brokerPing := time.NewTicker(pingInterval)
 	defer brokerPing.Stop()
+	brokerPongTimer := time.NewTimer(pongTimeout)
+	stopTimer(brokerPongTimer)
+	defer stopTimer(brokerPongTimer)
+	brokerPongPending := false
+	brokerPongPaused := false
+	var brokerPongRemaining time.Duration
+	var brokerPongArmedAt time.Time
 	var flow flowWindow
 	stallTimeout := s.flowStallTimeout
 	if stallTimeout <= 0 {
@@ -2056,6 +2227,48 @@ func (s *Server) terminal(w http.ResponseWriter, r *http.Request) {
 	}
 	stall := newFlowStallClock(stallTimeout, s.browserProofNow)
 	defer stall.stop()
+	relay := newRelayWSWriter(writes, writerDone, func(size int) {
+		flow.record(size)
+		stall.outstanding()
+	})
+	closeRelayBrowserLiveness := func() {
+		code := s.logTerminalFailure("browser_liveness", &a)
+		relay.closeWithReason(code)
+	}
+	// Pause the broker pong deadline ONLY while browser backpressure has
+	// closed the flow window (and stopped broker reads). Preserve remaining
+	// budget across pauses so repeated backpressure cycles cannot extend an
+	// unanswered ping indefinitely.
+	syncBrokerPong := func() bool {
+		if !brokerPongPending {
+			stopTimer(brokerPongTimer)
+			brokerPongPaused = false
+			return true
+		}
+		if !flow.open() {
+			if !brokerPongPaused {
+				stopTimer(brokerPongTimer)
+				if !brokerPongArmedAt.IsZero() {
+					brokerPongRemaining -= time.Since(brokerPongArmedAt)
+					if brokerPongRemaining < 0 {
+						brokerPongRemaining = 0
+					}
+					brokerPongArmedAt = time.Time{}
+				}
+				brokerPongPaused = true
+			}
+			return true
+		}
+		if brokerPongPaused {
+			brokerPongPaused = false
+			if brokerPongRemaining <= 0 {
+				return false
+			}
+			brokerPongArmedAt = time.Now()
+			brokerPongTimer.Reset(brokerPongRemaining)
+		}
+		return true
+	}
 	// Every relay write to the broker is bounded; see BrokerWriteTimeout.
 	boundBrokerWrite := func() bool {
 		return c.SetWriteDeadline(time.Now().Add(BrokerWriteTimeout)) == nil
@@ -2083,7 +2296,7 @@ func (s *Server) terminal(w http.ResponseWriter, r *http.Request) {
 		if owner != nil {
 			if reason, displaced := controlDisplacement(owner); displaced {
 				s.logControlDisplacement(reason, &a)
-				_ = writeWS(writes, writerDone, websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, reason))
+				relay.closeWithFrame(websocket.CloseNormalClosure, reason)
 				return
 			}
 		}
@@ -2095,17 +2308,43 @@ func (s *Server) terminal(w http.ResponseWriter, r *http.Request) {
 			return owner.displaced
 		}():
 			s.logControlDisplacement(reason, &a)
-			_ = writeWS(writes, writerDone, websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, reason))
+			relay.closeWithFrame(websocket.CloseNormalClosure, reason)
 			return
 		case <-browserProofTimer.C:
-			closeBrowserLiveness()
+			closeRelayBrowserLiveness()
 			return
 		case <-stall.timer.C:
 			code := s.logTerminalFailure("flow_stalled", &a)
-			_ = writeWSCloseReason(writes, writerDone, code)
+			relay.closeWithReason(code)
 			return
+		case <-brokerPongTimer.C:
+			if brokerPongPending && !brokerPongPaused {
+				code := s.logTerminalFailure("broker_deadline", &a)
+				relay.closeWithReason(code)
+				return
+			}
+		case writeErr := <-relay.results:
+			if !relay.onResult(writeErr) {
+				s.logTerminalFailure("websocket_write", &a)
+				return
+			}
+			if !syncBrokerPong() {
+				code := s.logTerminalFailure("broker_deadline", &a)
+				relay.closeWithReason(code)
+				return
+			}
 		case read := <-reads:
 			if read.err != nil {
+				if errors.Is(read.err, errControlLeaseRevoked) {
+					if reason, displaced := controlDisplacement(owner); displaced {
+						s.logControlDisplacement(reason, &a)
+						relay.closeWithFrame(websocket.CloseNormalClosure, reason)
+						return
+					}
+					code := s.logTerminalFailure("lease_lost", &a)
+					relay.closeWithReason(code)
+					return
+				}
 				if orderlyWebSocketClose(read.err) {
 					if boundBrokerWrite() {
 						_ = writeControl(c, proto.Control{Type: "detach"})
@@ -2117,12 +2356,12 @@ func (s *Server) terminal(w http.ResponseWriter, r *http.Request) {
 			}
 			eventNow, validProof := requireBrowserProof()
 			if !validProof {
-				closeBrowserLiveness()
+				closeRelayBrowserLiveness()
 				return
 			}
 			if stall.expired(eventNow) {
 				code := s.logTerminalFailure("flow_stalled", &a)
-				_ = writeWSCloseReason(writes, writerDone, code)
+				relay.closeWithReason(code)
 				return
 			}
 			switch read.kind {
@@ -2131,14 +2370,19 @@ func (s *Server) terminal(w http.ResponseWriter, r *http.Request) {
 				if flowFrame {
 					if flowErr != nil || !flow.ack(count) {
 						code := s.logTerminalFailure("bad_flow", &a)
-						_ = writeWSCloseReason(writes, writerDone, code)
+						relay.closeWithReason(code)
 						return
 					}
 					stall.progressed(flow.inflight > 0)
+					if !syncBrokerPong() {
+						code := s.logTerminalFailure("broker_deadline", &a)
+						relay.closeWithReason(code)
+						return
+					}
 					acknowledged = count
 					if mode == "control" && (flow.inflight == 0 || time.Since(receiptSent) >= receiptInterval) && !sendReceipt() {
 						code := s.logTerminalFailure("broker_write", &a)
-						_ = writeWSCloseReason(writes, writerDone, code)
+						relay.closeWithReason(code)
 						return
 					}
 					continue
@@ -2147,11 +2391,11 @@ func (s *Server) terminal(w http.ResponseWriter, r *http.Request) {
 				if recognized {
 					if livenessErr != nil {
 						code := s.logTerminalFailure("bad_liveness", &a)
-						_ = writeWSCloseReason(writes, writerDone, code)
+						relay.closeWithReason(code)
 						return
 					}
 					if !advanceBrowserProof(browserProofTimer, &browserProofExpiry, eventNow, s.browserProofTimeout, s.browserProofNow) {
-						closeBrowserLiveness()
+						closeRelayBrowserLiveness()
 						return
 					}
 					pong, encodeErr := attachmentwire.EncodeTransportLiveness(attachmentwire.TransportLivenessFrame{Kind: attachmentwire.TransportLivenessPong, Nonce: liveness.Nonce}, attachmentwire.ServerToBrowser)
@@ -2160,11 +2404,48 @@ func (s *Server) terminal(w http.ResponseWriter, r *http.Request) {
 						return
 					}
 					if _, validProof = requireBrowserProof(); !validProof {
-						closeBrowserLiveness()
+						closeRelayBrowserLiveness()
 						return
 					}
-					if writeWS(writes, writerDone, websocket.TextMessage, pong) != nil {
+					if !relay.enqueuePriority(websocket.TextMessage, pong) {
 						s.logTerminalFailure("websocket_write", &a)
+						return
+					}
+					continue
+				}
+				resumeKind, resumeRecognized, resumeErr := attachmentwire.DecodeTransportInputResume(read.payload, attachmentwire.BrowserToServer)
+				if resumeRecognized {
+					if resumeErr != nil || resumeKind != attachmentwire.TransportInputResumeRequest {
+						code := s.logTerminalFailure("bad_attachment", &a)
+						relay.closeWithReason(code)
+						return
+					}
+					if mode == "observe" {
+						code := s.logTerminalFailure("observe_mode", &a)
+						relay.closeWithReason(code)
+						return
+					}
+					if acknowledged > receipted && !sendReceipt() {
+						code := s.logTerminalFailure("broker_write", &a)
+						relay.closeWithReason(code)
+						return
+					}
+					current, wrote := s.leases.useOwnerInput(owner, func() bool {
+						return boundBrokerWrite() && writeControl(c, proto.Control{Type: "resume_input"}) == nil
+					})
+					if !current {
+						if reason, displaced := controlDisplacement(owner); displaced {
+							s.logControlDisplacement(reason, &a)
+							relay.closeWithFrame(websocket.CloseNormalClosure, reason)
+							return
+						}
+						code := s.logTerminalFailure("lease_lost", &a)
+						relay.closeWithReason(code)
+						return
+					}
+					if !wrote {
+						code := s.logTerminalFailure("broker_write", &a)
+						relay.closeWithReason(code)
 						return
 					}
 					continue
@@ -2172,12 +2453,12 @@ func (s *Server) terminal(w http.ResponseWriter, r *http.Request) {
 				typed, err := attachmentwire.Decode(read.payload, attachmentwire.BrowserToServer)
 				if err != nil {
 					code := s.logTerminalFailure("bad_attachment", &a)
-					_ = writeWSCloseReason(writes, writerDone, code)
+					relay.closeWithReason(code)
 					return
 				}
 				if mode == "observe" && (typed.Type == terminal.FrameInput || typed.Type == terminal.FrameResize || (typed.Type == terminal.FrameModeRequest && typed.Mode == terminal.ModeControl)) {
 					code := s.logTerminalFailure("observe_mode", &a)
-					_ = writeWSCloseReason(writes, writerDone, code)
+					relay.closeWithReason(code)
 					return
 				}
 				// Input is judged on what the page had consumed when it typed: an
@@ -2185,7 +2466,7 @@ func (s *Server) terminal(w http.ResponseWriter, r *http.Request) {
 				// page sent before this input, goes to the broker first.
 				if mode == "control" && typed.Type == terminal.FrameInput && acknowledged > receipted && !sendReceipt() {
 					code := s.logTerminalFailure("broker_write", &a)
-					_ = writeWSCloseReason(writes, writerDone, code)
+					relay.closeWithReason(code)
 					return
 				}
 				current, wrote := true, true
@@ -2199,16 +2480,16 @@ func (s *Server) terminal(w http.ResponseWriter, r *http.Request) {
 				if !current {
 					if reason, displaced := controlDisplacement(owner); displaced {
 						s.logControlDisplacement(reason, &a)
-						_ = writeWS(writes, writerDone, websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, reason))
+						relay.closeWithFrame(websocket.CloseNormalClosure, reason)
 						return
 					}
 					code := s.logTerminalFailure("lease_lost", &a)
-					_ = writeWSCloseReason(writes, writerDone, code)
+					relay.closeWithReason(code)
 					return
 				}
 				if !wrote {
 					code := s.logTerminalFailure("broker_write", &a)
-					_ = writeWSCloseReason(writes, writerDone, code)
+					relay.closeWithReason(code)
 					return
 				}
 				if typed.Type == terminal.FrameInput {
@@ -2216,13 +2497,14 @@ func (s *Server) terminal(w http.ResponseWriter, r *http.Request) {
 				}
 			default:
 				code := s.logTerminalFailure("websocket_message_type", &a)
-				_ = writeWSCloseReason(writes, writerDone, code)
+				relay.closeWithReason(code)
 				return
 			}
 		case result := <-func() <-chan readBrokerFrame {
-			// A full window stops the relay from reading the broker; browser
-			// frames, liveness and teardown are still served meanwhile.
-			if !flow.open() {
+			// A full flow window or a queued outbound attachment frame pauses
+			// reading the broker; browser frames, liveness, displacement, and
+			// teardown remain responsive meanwhile.
+			if !flow.open() || !relay.canAcceptAttachment() {
 				return nil
 			}
 			return frames
@@ -2230,17 +2512,17 @@ func (s *Server) terminal(w http.ResponseWriter, r *http.Request) {
 			if owner != nil && s.leases.ownerFenced(owner) {
 				if reason, displaced := controlDisplacement(owner); displaced {
 					s.logControlDisplacement(reason, &a)
-					_ = writeWS(writes, writerDone, websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, reason))
+					relay.closeWithFrame(websocket.CloseNormalClosure, reason)
 				}
 				return
 			}
 			if result.err != nil {
 				code := s.logTerminalFailure("broker_read", &a)
-				_ = writeWSCloseReason(writes, writerDone, code)
+				relay.closeWithReason(code)
 				return
 			}
 			if _, validProof := requireBrowserProof(); !validProof {
-				closeBrowserLiveness()
+				closeRelayBrowserLiveness()
 				return
 			}
 			switch result.frame.Type {
@@ -2248,18 +2530,35 @@ func (s *Server) terminal(w http.ResponseWriter, r *http.Request) {
 				control, err := proto.DecodeControl(result.frame.Payload)
 				if err != nil {
 					code := s.logTerminalFailure("broker_protocol", &a)
-					_ = writeWSCloseReason(writes, writerDone, code)
+					relay.closeWithReason(code)
 					return
 				}
 				if control.Type == "input" {
-					result, encodeErr := attachmentwire.EncodeTransportInput(control.Frames, control.Code, attachmentwire.ServerToBrowser)
+					encoded, encodeErr := attachmentwire.EncodeTransportInput(control.Frames, control.Code, attachmentwire.ServerToBrowser)
 					if encodeErr != nil || control.Frames <= inputsSettled || control.Frames > inputsRelayed {
 						code := s.logTerminalFailure("broker_protocol", &a)
-						_ = writeWSCloseReason(writes, writerDone, code)
+						relay.closeWithReason(code)
 						return
 					}
 					inputsSettled = control.Frames
-					if writeWS(writes, writerDone, websocket.TextMessage, result) != nil {
+					if !relay.enqueuePriority(websocket.TextMessage, encoded) {
+						s.logTerminalFailure("websocket_write", &a)
+						return
+					}
+					continue
+				}
+				if control.Type == "input_resumed" || control.Type == "input_still_paused" {
+					kind := attachmentwire.TransportInputResumeStillPaused
+					if control.Type == "input_resumed" {
+						kind = attachmentwire.TransportInputResumeResumed
+					}
+					encoded, encodeErr := attachmentwire.EncodeTransportInputResume(kind, attachmentwire.ServerToBrowser)
+					if encodeErr != nil {
+						code := s.logTerminalFailure("broker_protocol", &a)
+						relay.closeWithReason(code)
+						return
+					}
+					if !relay.enqueuePriority(websocket.TextMessage, encoded) {
 						s.logTerminalFailure("websocket_write", &a)
 						return
 					}
@@ -2275,21 +2574,27 @@ func (s *Server) terminal(w http.ResponseWriter, r *http.Request) {
 					refusal, encodeErr := attachmentwire.EncodeTransportRefusal(control.Code, attachmentwire.ServerToBrowser)
 					if encodeErr != nil {
 						code := s.logTerminalFailure("broker_protocol", &a)
-						_ = writeWSCloseReason(writes, writerDone, code)
+						relay.closeWithReason(code)
 						return
 					}
 					s.logOperationalRefusal(control.Code, &a)
-					if writeWS(writes, writerDone, websocket.TextMessage, refusal) != nil {
+					if !relay.enqueuePriority(websocket.TextMessage, refusal) {
 						s.logTerminalFailure("websocket_write", &a)
 						return
 					}
 					continue
 				}
-				if control.Type != "pong" {
-					code := s.logTerminalFailure(control.Code, &a)
-					_ = writeWSCloseReason(writes, writerDone, code)
-					return
+				if control.Type == "pong" {
+					brokerPongPending = false
+					brokerPongPaused = false
+					brokerPongRemaining = 0
+					brokerPongArmedAt = time.Time{}
+					stopTimer(brokerPongTimer)
+					continue
 				}
+				code := s.logTerminalFailure(control.Code, &a)
+				relay.closeWithReason(code)
+				return
 			case proto.FrameAttachment:
 				if len(result.frame.Payload) > proto.MaxAttachment {
 					s.logTerminalFailure("websocket_write", &a)
@@ -2298,51 +2603,64 @@ func (s *Server) terminal(w http.ResponseWriter, r *http.Request) {
 				typed, decodeErr := attachmentwire.Decode(result.frame.Payload, attachmentwire.ServerToBrowser)
 				if decodeErr != nil {
 					code := s.logTerminalFailure("broker_protocol", &a)
-					_ = writeWSCloseReason(writes, writerDone, code)
+					relay.closeWithReason(code)
 					return
 				}
 				if retireSourceBinding == nil {
 					if typed.Type != terminal.FramePrepare || !sourceBindingRE.MatchString(typed.Source) {
 						code := s.logTerminalFailure("broker_protocol", &a)
-						_ = writeWSCloseReason(writes, writerDone, code)
+						relay.closeWithReason(code)
 						return
 					}
 					retireSourceBinding, err = s.bindings.bind(operator, typed.Source, a)
 					if err != nil {
 						code := s.logTerminalFailure("source_binding", &a)
-						_ = writeWSCloseReason(writes, writerDone, code)
+						relay.closeWithReason(code)
 						return
 					}
 					boundSource = typed.Source
 				} else if typed.Source != boundSource {
 					code := s.logTerminalFailure("broker_protocol", &a)
-					_ = writeWSCloseReason(writes, writerDone, code)
+					relay.closeWithReason(code)
 					return
 				}
-				// Arm the stall deadline before the writer can deliver the frame:
-				// writeWS returns only after the socket write, and by then the page
-				// may already have answered, so arming afterwards could start the
-				// clock late.
-				flow.record(len(result.frame.Payload))
-				stall.outstanding()
-				if writeWS(writes, writerDone, websocket.BinaryMessage, result.frame.Payload) != nil {
+				// Flow accounting and stall arming run inside relay's dispatch
+				// hook at the exact moment this frame is handed to wsWritePump.
+				if !relay.enqueueAttachment(websocket.BinaryMessage, result.frame.Payload) {
 					s.logTerminalFailure("websocket_write", &a)
+					return
+				}
+				if !syncBrokerPong() {
+					code := s.logTerminalFailure("broker_deadline", &a)
+					relay.closeWithReason(code)
 					return
 				}
 			default:
 				code := s.logTerminalFailure("broker_protocol", &a)
-				_ = writeWSCloseReason(writes, writerDone, code)
+				relay.closeWithReason(code)
 				return
 			}
 		case <-brokerPing.C:
 			if _, validProof := requireBrowserProof(); !validProof {
-				closeBrowserLiveness()
+				closeRelayBrowserLiveness()
 				return
 			}
 			if !boundBrokerWrite() || writeControl(c, proto.Control{Type: "ping"}) != nil {
 				code := s.logTerminalFailure("broker_write", &a)
-				_ = writeWSCloseReason(writes, writerDone, code)
+				relay.closeWithReason(code)
 				return
+			}
+			if !brokerPongPending {
+				brokerPongPending = true
+				brokerPongRemaining = pongTimeout
+				if flow.open() {
+					brokerPongPaused = false
+					brokerPongArmedAt = time.Now()
+					brokerPongTimer.Reset(brokerPongRemaining)
+				} else {
+					brokerPongPaused = true
+					brokerPongArmedAt = time.Time{}
+				}
 			}
 		case <-writerDone:
 			s.logTerminalFailure("websocket_write", &a)

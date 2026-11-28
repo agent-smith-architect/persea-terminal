@@ -22,6 +22,7 @@ import {
   type TransportLivenessRuntime,
 } from "../src/transport_liveness";
 import { TRANSPORT_FLOW_PREFIX } from "../src/transport_flow";
+import { TRANSPORT_INPUT_RESUME_REQUEST, decodeServerInputResumeFrame, type InputResumeOutcome } from "../src/input_results";
 import { parseCSRFCookie, refreshCSRFToken } from "../src/csrf_refresh";
 import { classifyUnifiedClose } from "../src/unified_close_policy";
 import { normalizeComposedText, serializeComposerSegments } from "../src/composer";
@@ -2506,6 +2507,52 @@ test("production_document_preserves_nonce_and_source_bound_csrf_contracts", () =
   "long-lived terminal mutation does not refresh its bounded CSRF cookie before POST");
   assert(endpoints.includes('"/api/attachment-handles"') && !app.includes("targetFromFragment") && !endpoints.includes("targetFromFragment"), "browser target metadata became a handle-minting authority");
   assert(transport.includes('if (frame.type === "PREPARE") this.recordPreparedSource(generation, frame.source)'), "transport lost server PREPARE source ownership");
+});
+
+test("input_resume_wire_codec_and_transport_relay", () => {
+  equal(decodeServerInputResumeFrame("PERSEA-INPUT-RESUME/1 RESUMED").type, "RESUME");
+  const resumed = decodeServerInputResumeFrame("PERSEA-INPUT-RESUME/1 RESUMED");
+  assert(resumed.type === "RESUME" && resumed.outcome === "resumed", "RESUMED did not decode");
+  const stillPaused = decodeServerInputResumeFrame("PERSEA-INPUT-RESUME/1 STILL_PAUSED");
+  assert(stillPaused.type === "RESUME" && stillPaused.outcome === "still_paused", "STILL_PAUSED did not decode");
+  equal(decodeServerInputResumeFrame("PERSEA-INPUT-RESUME/1 REQUEST").type, "VIOLATION");
+  equal(decodeServerInputResumeFrame("PERSEA-INPUT-RESUME/1 BAD").type, "VIOLATION");
+  equal(decodeServerInputResumeFrame("PERSEA-INPUT/1 1").type, "ORDINARY");
+
+  const sockets: TransportFakeSocket[] = [];
+  const outcomes: InputResumeOutcome[] = [];
+  const closes: string[] = [];
+  const transport = new WebSocketAttachmentTransport(
+    "ws://example.test/ws", () => {
+      const socket = new TransportFakeSocket(1);
+      sockets.push(socket);
+      return socket as unknown as AttachmentWebSocket;
+    }, ["persea-handle.h"],
+  );
+  transport.bind({
+    openTransport: () => {},
+    receiveDecoded: () => "ENQUEUED",
+    transportClosed: (_generation, reason) => { closes.push(reason); },
+    inputResumeResult: (_generation, outcome) => { outcomes.push(outcome); },
+  });
+  const gen = transport.connect();
+  equal(transport.requestInputResume(gen), "ACCEPTED", "requestInputResume should send when open");
+  assert(sockets[0].sent.includes(TRANSPORT_INPUT_RESUME_REQUEST), "requestInputResume did not send wire request");
+  sockets[0].emit("message", { data: "PERSEA-INPUT-RESUME/1 STILL_PAUSED" });
+  sockets[0].emit("message", { data: "PERSEA-INPUT-RESUME/1 RESUMED" });
+  equal(outcomes.join(","), "still_paused,resumed", "server resume replies did not reach sink in order");
+  sockets[0].emit("message", { data: "PERSEA-INPUT-RESUME/1 GARBAGE" });
+  equal(closes.join(","), "input_protocol", "malformed resume reply must close with input_protocol");
+  transport.detach();
+});
+
+test("controller_drains_writes_before_offering_resume_subprotocol", () => {
+  const controller = readWorkspaceText("src/unified_pane_controller.ts");
+  const page = readWorkspaceText("src/unified_terminal_page.ts");
+  assert(page.includes("waitForWritesToDrain(maxWaitMs = 250, signal?: AbortSignal): Promise<void>"),
+    "UnifiedTerminalPage missing bounded waitForWritesToDrain helper");
+  assert((controller.match(/waitForWritesToDrain\(250, signal\)/g) ?? []).length === 3,
+    "UnifiedPaneController must drain pending xterm writes in mintFromSource, identityEndpoint, and takeControl");
 });
 
 async function main(): Promise<void> {

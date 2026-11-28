@@ -65,6 +65,14 @@ type inputRun struct {
 	result  inputResult
 }
 
+type inputResumeReply uint8
+
+const (
+	inputResumeNone inputResumeReply = iota
+	inputResumeCleared
+	inputResumeStillPaused
+)
+
 type inputLedger struct {
 	mu       sync.Mutex
 	received uint64
@@ -73,7 +81,12 @@ type inputLedger struct {
 	reported, written uint64
 	// window[i] is the result of frame reported+1+i.
 	window []inputResult
-	wake   chan struct{}
+	// resume carries the latest explicit Resume typing verdict to report
+	// strictly after every INPUT frame received before it (resumeAfter) has
+	// settled and been reported.
+	resume      inputResumeReply
+	resumeAfter uint64
+	wake        chan struct{}
 }
 
 func newInputLedger() *inputLedger {
@@ -119,8 +132,28 @@ func (l *inputLedger) wrote(through uint64) {
 	l.written = through
 }
 
-// take removes the settled prefix and returns it as runs of one result.
-func (l *inputLedger) take() []inputRun {
+// setResume records the verdict of an explicit Resume typing request so the
+// reporter delivers it without blocking the broker's read loop, and strictly
+// after every INPUT frame received before this request has been reported.
+func (l *inputLedger) setResume(resumed bool) {
+	l.mu.Lock()
+	if resumed {
+		l.resume = inputResumeCleared
+	} else {
+		l.resume = inputResumeStillPaused
+	}
+	l.resumeAfter = l.received
+	l.mu.Unlock()
+	select {
+	case l.wake <- struct{}{}:
+	default:
+	}
+}
+
+// take removes the settled prefix and returns it as runs of one result,
+// along with any pending explicit Resume typing verdict whose input-ordinal
+// boundary has been reached.
+func (l *inputLedger) take() ([]inputRun, inputResumeReply) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	var runs []inputRun
@@ -136,13 +169,18 @@ func (l *inputLedger) take() []inputRun {
 	}
 	l.window = append(l.window[:0], l.window[n:]...)
 	l.reported += uint64(n)
-	return runs
+	resume := inputResumeNone
+	if l.resume != inputResumeNone && l.reported >= l.resumeAfter {
+		resume = l.resume
+		l.resume = inputResumeNone
+	}
+	return runs, resume
 }
 
-// report writes pongs and input results until done closes. A pong that
-// cannot be written stops it; a result that cannot be written also ends the
-// attachment, because the page could no longer learn what became of its
-// input.
+// report writes pongs, input results, and explicit resume verdicts until done
+// closes. A pong that cannot be written stops it; a result or resume verdict
+// that cannot be written also ends the attachment, because the page could no
+// longer learn what became of its input.
 func (l *inputLedger) report(pongs <-chan struct{}, done <-chan struct{}, write func(proto.Control) error, end func()) {
 	for {
 		select {
@@ -151,12 +189,23 @@ func (l *inputLedger) report(pongs <-chan struct{}, done <-chan struct{}, write 
 				return
 			}
 		case <-l.wake:
-			for _, run := range l.take() {
+			runs, resume := l.take()
+			for _, run := range runs {
 				if write(proto.Control{Type: "input", Frames: run.through, Code: run.result.code()}) != nil {
 					end()
 					return
 				}
 				l.wrote(run.through)
+			}
+			if resume != inputResumeNone {
+				controlType := "input_still_paused"
+				if resume == inputResumeCleared {
+					controlType = "input_resumed"
+				}
+				if write(proto.Control{Type: controlType}) != nil {
+					end()
+					return
+				}
 			}
 		case <-done:
 			return

@@ -38,3 +38,25 @@ export function inputDelivery(code: InputResultCode): InputDelivery {
 }
 
 export const INPUT_UNCERTAIN_NOTICE = "The connection dropped before the terminal confirmed your last input — check that it arrived";
+
+// Control-only Resume typing check (Go authority:
+// internal/attachmentwire/transport_input_resume.go). The page asks the broker
+// whether it has caught up enough to clear a typing pause without sending a
+// keystroke; the server replies RESUMED or STILL_PAUSED.
+export const TRANSPORT_INPUT_RESUME_PREFIX = "PERSEA-INPUT-RESUME/1 ";
+export const TRANSPORT_INPUT_RESUME_REQUEST = `${TRANSPORT_INPUT_RESUME_PREFIX}REQUEST`;
+
+export type InputResumeOutcome = "resumed" | "still_paused";
+
+export type ServerInputResumeFrame =
+  | Readonly<{ type: "ORDINARY" }>
+  | Readonly<{ type: "RESUME"; outcome: InputResumeOutcome }>
+  | Readonly<{ type: "VIOLATION" }>;
+
+export function decodeServerInputResumeFrame(payload: string): ServerInputResumeFrame {
+  if (!payload.startsWith(TRANSPORT_INPUT_RESUME_PREFIX)) return Object.freeze({ type: "ORDINARY" });
+  const verb = payload.slice(TRANSPORT_INPUT_RESUME_PREFIX.length);
+  if (verb === "RESUMED") return Object.freeze({ type: "RESUME", outcome: "resumed" });
+  if (verb === "STILL_PAUSED") return Object.freeze({ type: "RESUME", outcome: "still_paused" });
+  return Object.freeze({ type: "VIOLATION" });
+}

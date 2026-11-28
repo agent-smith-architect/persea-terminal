@@ -43,7 +43,9 @@ const (
 	// frames not yet receipted. When it is full the oldest mark is dropped: a
 	// receipt covering only that mark then maps to the mark before it, which
 	// under-reports consumption and can only pause input, never admit it.
-	deliveredMarks = 128
+	// 1024 slots (~16 KiB per Control attachment) accommodate bursts of small
+	// frames inside one 128 KiB flow window without prematurely dropping marks.
+	deliveredMarks = 1024
 )
 
 type frontierMark struct {
@@ -212,6 +214,28 @@ func (fresh *inputFreshness) admit(now time.Time, quiet time.Duration, required 
 	return true, false
 }
 
+// resume handles an explicit operator request to clear a typing pause without
+// sending terminal input. Unlike admit, it does not wait for inputResumeQuiet
+// and never refreshes refusedAt when the page is still behind. It always
+// verifies current consumption even if this attachment has not locally paused
+// yet (for example after a reconnect that preserved the UI pause notice).
+func (fresh *inputFreshness) resume(required func(unifiedjournal.PaneKey) (int64, bool)) bool {
+	fresh.mu.Lock()
+	live, key := fresh.live, fresh.key
+	fresh.mu.Unlock()
+	if !live {
+		return false
+	}
+	sequence, known := required(key)
+	fresh.mu.Lock()
+	defer fresh.mu.Unlock()
+	if known && fresh.consumed >= sequence {
+		fresh.paused = false
+		return true
+	}
+	return false
+}
+
 func (effects *UnifiedDevPaneEffects) freshnessClock() time.Time {
 	if effects.freshnessNow != nil {
 		return effects.freshnessNow()
@@ -302,4 +326,9 @@ func (writer *unifiedAttachmentFrameWriter) admitInput() (accepted, paused bool)
 		provider.inputRefused()
 	}
 	return accepted, paused
+}
+
+// resumeInput handles an explicit control-only Resume typing request.
+func (writer *unifiedAttachmentFrameWriter) resumeInput() bool {
+	return writer.fresh.resume(writer.provider.requiredConsumption)
 }

@@ -127,6 +127,49 @@ func (q *recordingTailQueue) next() (unifiedjournal.Event, recordingTailState) {
 	}
 }
 
+// maxCoalescedTailEvents bounds how many adjacent RecordOutput events one
+// nextBatch call packs together so the temporary batch slice never grows
+// unbounded on bursts of tiny events.
+const maxCoalescedTailEvents = 64
+
+// nextBatch is next with opportunistic coalescing of already-queued adjacent
+// RecordOutput events up to maxBytes (and maxCoalescedTailEvents). It blocks
+// for at most one event (zero added latency when idle), never crosses a
+// RecordGeometry boundary, and preserves strict FIFO order. The caller owns
+// and must release every event in the returned slice.
+func (q *recordingTailQueue) nextBatch(maxBytes int) ([]unifiedjournal.Event, recordingTailState) {
+	for {
+		q.mu.Lock()
+		if q.head != nil {
+			first := q.takeLocked()
+			if first.Kind != unifiedjournal.RecordOutput || maxBytes <= 0 || len(first.Payload) >= maxBytes ||
+				q.head == nil || q.head.event.Kind != unifiedjournal.RecordOutput ||
+				len(first.Payload)+len(q.head.event.Payload) > maxBytes {
+				q.mu.Unlock()
+				return []unifiedjournal.Event{first}, recordingTailEvent
+			}
+			batch := []unifiedjournal.Event{first}
+			total := len(first.Payload)
+			for len(batch) < maxCoalescedTailEvents && q.head != nil && q.head.event.Kind == unifiedjournal.RecordOutput && total+len(q.head.event.Payload) <= maxBytes {
+				ev := q.takeLocked()
+				total += len(ev.Payload)
+				batch = append(batch, ev)
+			}
+			q.mu.Unlock()
+			return batch, recordingTailEvent
+		}
+		closed, catchingUp := q.closed, q.catchingUp
+		q.mu.Unlock()
+		switch {
+		case closed:
+			return nil, recordingTailClosed
+		case catchingUp:
+			return nil, recordingTailCatchUp
+		}
+		<-q.wake
+	}
+}
+
 // enterCatchUp stops publication copying to this queue and wakes a consumer
 // waiting on it, which then catches up from the journal.
 func (q *recordingTailQueue) enterCatchUp() {
