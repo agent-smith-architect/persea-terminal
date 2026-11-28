@@ -21,7 +21,7 @@ import { boundedFetch } from "./bounded_fetch";
 import { ADOPTION_HISTORY_ROWS, readTerminalScrollbackRows } from "./scrollback_preferences";
 import { adoptFailureMessage, parseInventory, resolveDraftScope, unifiedBlockedMessage, type AttachmentMode, type DashboardInventory, type DashboardSession, type HistoryChoice } from "./dashboard";
 import type { ComposerStagedImage } from "./composer_attachments";
-import type { InputResultCode } from "./input_results";
+import type { InputResultCode, InputResumeOutcome } from "./input_results";
 import type { SnippetServicePort } from "./snippet_client";
 import { switcherInventory, type SessionSwitcherInventory } from "./session_switcher";
 import { sessionScopeIdentity } from "./session_memory";
@@ -90,7 +90,7 @@ export async function freshEndpoint(mode: AttachmentMode, historyRows: HistoryCh
 // claims control when its own connection has ended (most often a drop the
 // server has not noticed yet, so its lease is still held), and the socket swap
 // that follows runs in the same task, so the page can resume across it.
-export async function takeoverEndpoint(claim: Readonly<{ offer: string } | { source: string }>, historyRows: HistoryChoice, signal: AbortSignal, engine: UnifiedEngine, resume?: () => string | undefined): Promise<AttachmentEndpoint> {
+export async function takeoverEndpoint(claim: Readonly<{ offer: string } | { source: string }>, historyRows: HistoryChoice, signal: AbortSignal, engine: UnifiedEngine, resume?: () => string | undefined | Promise<string | undefined>): Promise<AttachmentEndpoint> {
   const requestID = randomRequestID();
   const csrf = await refreshCSRFToken(signal);
   const response = await boundedFetch("/api/control-takeovers", {
@@ -110,7 +110,8 @@ export async function takeoverEndpoint(claim: Readonly<{ offer: string } | { sou
     throw new Error(code);
   }
   const handle = parseFreshHandle(await response.json());
-  return Object.freeze({ url: attachmentURL(handle, "control"), protocols: Object.freeze(takeoverProtocols(handle, historyRows, engine, resume?.())) });
+  const resumeProtocol = await resume?.();
+  return Object.freeze({ url: attachmentURL(handle, "control"), protocols: Object.freeze(takeoverProtocols(handle, historyRows, engine, resumeProtocol)) });
 }
 
 // Fetches one inventory snapshot directly. The single terminal's resolver:
@@ -363,7 +364,10 @@ export class UnifiedPaneController {
         if (!claim) throw new Error("takeover_unavailable");
         this.counters.takeovers += 1;
         this.options.observer?.takeoverClaim?.(source ? "source" : "offer");
-        const endpoint = await takeoverEndpoint(claim, this.page.currentScrollbackRows(), signal, engine, () => this.page.resumeProtocol());
+        const endpoint = await takeoverEndpoint(claim, this.page.currentScrollbackRows(), signal, engine, async () => {
+          await this.page.waitForWritesToDrain(250, signal);
+          return this.page.resumeProtocol();
+        });
         this.observeAuthorityResult("takeover", "resolved", operation, identity);
         if (operation !== this.operationToken || this.disposed) {
           this.observeAuthorityResult("takeover", "discarded", operation, identity);
@@ -780,7 +784,8 @@ export class UnifiedPaneController {
     this.counters.sourceRemints += 1;
     const minted = await freshHandle(source, this.options.capabilityMode, signal);
     this.observeAuthorityResult("source_remint", "resolved", operation, identity);
-    if (operation !== this.operationToken || this.disposed) {
+    await this.page.waitForWritesToDrain(250, signal);
+    if (operation !== this.operationToken || this.disposed || signal.aborted) {
       this.observeAuthorityResult("source_remint", "discarded", operation, identity);
       throw new DOMException("endpoint superseded", "AbortError");
     }
@@ -847,7 +852,8 @@ export class UnifiedPaneController {
       if (!adopt.ok) throw new Error("adoption unavailable");
     }
     const minted = session.handles[this.options.capabilityMode];
-    if (operation !== this.operationToken || this.disposed) {
+    await this.page.waitForWritesToDrain(250, signal);
+    if (operation !== this.operationToken || this.disposed || signal.aborted) {
       this.observeAuthorityResult("identity_remint", "discarded", operation, key);
       throw new DOMException("identity superseded", "AbortError");
     }
@@ -899,6 +905,7 @@ export class UnifiedPaneController {
         observer.operationalRefusal?.(generation, code);
       },
       inputResult: (generation: number, through: number, code: InputResultCode) => page.inputResult(generation, through, code),
+      inputResumeResult: (generation: number, outcome: InputResumeOutcome) => page.inputResumeResult(generation, outcome),
       afterConsumed: (generation: number, done: () => void) => page.afterConsumed(generation, done),
     });
   }

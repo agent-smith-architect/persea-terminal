@@ -504,6 +504,9 @@ async function main(): Promise<void> {
           record.results.push({ through: Number(through), code });
           return;
         }
+        if (payload.startsWith("PERSEA-INPUT-RESUME/1 ")) {
+          return;
+        }
         if (payload.startsWith("PERSEA-")) { record.refusals.push(payload.slice(0, 120)); return; }
         record.frames += 1;
         assert(typeof event.payload !== "string", "attachment frame arrived as text");

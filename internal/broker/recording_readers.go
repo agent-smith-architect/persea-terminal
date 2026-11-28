@@ -33,6 +33,9 @@ const (
 	// to the reader's lease before the copy and released after its last write
 	// returns.
 	recordingCatchUpReadBytes = 512 << 10
+	// Large full or suffix admissions stream in bounded rounds of at most this
+	// size rather than pinning a multi-MiB snapshot in RAM through admission.
+	recordingAdmissionReadBytes = 256 << 10
 )
 
 // recordingTailLimit names the bound that refused a tail event. The browser
@@ -175,6 +178,23 @@ func (lease *recordingReaderLease) releaseSnapshot() {
 		budget.snapshots--
 	}
 	lease.releaseLocked()
+}
+
+// releaseSnapshotPayload refunds the initial snapshot event copy while keeping
+// the admission scratch reserve (recordingPrepareBytes) and snapshot ownership
+// through bounded admission streaming.
+func (lease *recordingReaderLease) releaseSnapshotPayload() {
+	if lease == nil {
+		return
+	}
+	budget := lease.budget
+	budget.mutex().Lock()
+	defer budget.mutex().Unlock()
+	if lease.snapshotBytes > recordingPrepareBytes {
+		refund := lease.snapshotBytes - recordingPrepareBytes
+		budget.charge(-refund)
+		lease.snapshotBytes = recordingPrepareBytes
+	}
 }
 
 func (lease *recordingReaderLease) detach() {

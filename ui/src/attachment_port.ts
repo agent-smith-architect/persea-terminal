@@ -17,6 +17,7 @@ export type FinalizeIntent = Readonly<{
 }>;
 export type AttachmentPagePort = Readonly<{
   trySend(generation: number, frame: BrowserFrame): PortSendResult;
+  requestInputResume?(generation: number): PortSendResult;
   retryHistoryDepth?(generation: number, frame: HistoryRequest): PortSendResult;
   onHistoryDepthOutcome?(listener: (outcome: HistoryDepthOutcome) => void): () => void;
   finalize(intent: FinalizeIntent): void;

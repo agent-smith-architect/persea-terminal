@@ -265,6 +265,78 @@ func TestUnifiedInputIsPausedUntilThePageHasConsumedRecentOutput(t *testing.T) {
 	}
 }
 
+// Explicit control-only resume_input clears a typing pause immediately once
+// the page is caught up (without waiting for inputResumeQuiet), and reports
+// input_still_paused without extending refusedAt when the page is still behind.
+func TestUnifiedExplicitResumeClearsPauseImmediatelyWhenCaughtUp(t *testing.T) {
+	const window, quiet = time.Second, 5 * time.Second
+	clock := &freshnessTestClock{now: time.Now()}
+	f := newRecordingSettlementFixture(t, func(effects *UnifiedDevPaneEffects) {
+		effects.inputFreshnessWindow, effects.inputResumeQuiet, effects.freshnessNow = window, quiet, clock.Now
+	})
+	session := f.startPaneCommand(t, "fresh-resume", "PS1='resume> ' exec /bin/sh")
+	client := openFreshnessClient(t, f, session)
+	sendResume := func() string {
+		t.Helper()
+		payload, err := proto.MarshalControl(proto.Control{Type: "resume_input"})
+		if err != nil || proto.WriteFrame(client.conn, proto.FrameControl, payload) != nil {
+			t.Fatalf("write resume_input: %v", err)
+		}
+		for {
+			raw, _ := client.read()
+			if raw.Type != proto.FrameControl {
+				continue
+			}
+			ctrl, err := proto.DecodeControl(raw.Payload)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if ctrl.Type == "input_resumed" || ctrl.Type == "input_still_paused" {
+				return ctrl.Type
+			}
+		}
+	}
+
+	// Even before any keystroke has paused this broker attachment (e.g. a
+	// reconnected attachment whose UI preserved the pause notice), explicit
+	// resume must report input_still_paused when the page is still behind.
+	clock.advance(window + time.Millisecond)
+	if reply := sendResume(); reply != "input_still_paused" {
+		t.Fatalf("resume before local pause while behind = %q, want input_still_paused", reply)
+	}
+
+	// Trigger input_paused while snapshot is unreceipted.
+	client.input("printf 'PAUSED-%s\\n' EARLY\n")
+	if through, code := client.inputResult(); through != 1 || code != "input_paused" {
+		t.Fatalf("initial refusal = %d %q, want 1 input_paused", through, code)
+	}
+
+	// Explicit resume while still behind reports input_still_paused and does
+	// not reset refusedAt.
+	clock.advance(quiet / 2)
+	if reply := sendResume(); reply != "input_still_paused" {
+		t.Fatalf("resume while behind = %q, want input_still_paused", reply)
+	}
+
+	// Receipting what was read makes the page current; explicit resume now
+	// clears the pause immediately without waiting for the remaining quiet
+	// period, so the next keystroke executes at once.
+	client.receipt(client.frames)
+	if reply := sendResume(); reply != "input_resumed" {
+		t.Fatalf("resume after catch-up = %q, want input_resumed", reply)
+	}
+	client.input("printf 'RESUMED-%s\\n' NOW\n")
+	if through, code := client.inputResult(); through != 2 || code != "" {
+		t.Fatalf("input after explicit resume = %d %q, want 2 written", through, code)
+	}
+	pollUntil(t, 10*time.Second, "resumed command executed", func() bool {
+		return strings.Contains(f.capture(t, "fresh-resume"), "RESUMED-NOW")
+	})
+	if strings.Contains(f.capture(t, "fresh-resume"), "PAUSED-EARLY") {
+		t.Fatal("refused input reached the pane")
+	}
+}
+
 // A receipt for frames the broker never wrote, or one that does not advance,
 // ends the attachment as a protocol violation.
 func TestUnifiedConsumptionReceiptOutOfRangeEndsTheAttachment(t *testing.T) {

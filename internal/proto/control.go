@@ -262,7 +262,7 @@ func DecodeClientControl(payload []byte) (Control, error) {
 		if c.V != 1 {
 			return Control{}, fmt.Errorf("invalid hello")
 		}
-	case "inventory", "detach", "ping":
+	case "inventory", "detach", "ping", "resume_input":
 	case "consumed":
 		allowed["frames"] = true
 		if c.Frames == 0 {

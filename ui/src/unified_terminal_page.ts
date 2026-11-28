@@ -29,7 +29,7 @@ import { unifiedComposerAvailability, withCompactDensity, withStoredDensity } fr
 import { syntheticCtrlReleaseEvent, syntheticKeydownEvent, unifiedKeyDescriptor, type UnifiedKeyDescriptor } from "./unified_key_bar";
 import { UNIFIED_HANDOFF_REASONS, UNIFIED_RECONNECTABLE_NOTICES, UNIFIED_TAKEOVER_REASONS, automaticClaimAllowed, boundedUnifiedReason, classifyUnifiedClose, unifiedCloseNotice } from "./unified_close_policy";
 import { REFUSAL_NOTICE_MS, refusalPausesTyping, refusalReleasesFit, unifiedRefusalNotice } from "./unified_refusal_notice";
-import { INPUT_UNCERTAIN_NOTICE, inputDelivery, type InputDelivery, type InputResultCode } from "./input_results";
+import { INPUT_UNCERTAIN_NOTICE, inputDelivery, type InputDelivery, type InputResultCode, type InputResumeOutcome } from "./input_results";
 import { UnifiedKeyboardBaseline } from "./unified_keyboard_baseline";
 import { SessionSwitcherView, type SessionSwitcherInventory } from "./session_switcher";
 import type { DashboardSession } from "./dashboard";
@@ -272,6 +272,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   private nativeInput: "wheel" | "touch" | undefined;
   private writesInFlight = 0;
   private lastQueuedWrite?: { generation: number; callbacks: Array<() => void> };
+  private writeDrainWaiters: Array<() => void> = [];
   private fitting = false;
   private replaying = false;
   private reconcileFrame: number | undefined;
@@ -381,6 +382,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   // The one refusal that is a state: typing paused after input_paused, until
   // the operator presses Resume typing (see pauseTyping).
   private typingPaused = false;
+  private typingResumePending = false;
   // What became of the INPUT frames this generation sent (input_results.ts):
   // how many the transport accepted, how many have a result, and the
   // composer Inserts waiting for theirs, by ordinal. A retired record takes
@@ -390,6 +392,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   private lastInputSend?: InputSend;
   private readonly pausedNotice: HTMLElement;
   private readonly pausedMessage: HTMLElement;
+  private readonly pausedResumeButton: HTMLButtonElement;
   private readonly noticePanel: HTMLElement;
   private readonly noticeHeadline: HTMLHeadingElement;
   private readonly noticeDetail: HTMLParagraphElement;
@@ -1165,6 +1168,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.refusalStrip = refusal;
     this.pausedNotice = paused;
     this.pausedMessage = pausedMessage;
+    this.pausedResumeButton = resumeTypingButton;
     this.noticePanel = notice;
     this.noticeHeadline = noticeHeadline;
     this.noticeDetail = noticeDetail;
@@ -3093,6 +3097,8 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.retireInput(true);
     this.generation = generation;
     this.lastQueuedWrite = undefined;
+    this.resolveWriteDrainWaiters();
+    this.resetTypingResumePending();
     this.lastLiveSyncAt = -Infinity;
     this.cancelLiveScrollSync();
     this.inputs = { generation, sent: 0, settled: 0, retired: false, waiting: new Map() };
@@ -3245,6 +3251,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     }
     if (closeClass === "transient" && this.committed && this.options.capabilityMode === "control") this.controlLostAt = Date.now();
     this.retireInput(true);
+    this.resetTypingResumePending();
     this.committed = false;
     this.controlGranted = false;
     this.fitPending = false;
@@ -3358,7 +3365,14 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       this.writesInFlight--;
       applied();
       for (const callback of slot.callbacks) callback();
+      if (this.writesInFlight === 0) this.resolveWriteDrainWaiters();
     }));
+  }
+
+  private resolveWriteDrainWaiters(): void {
+    if (this.writeDrainWaiters.length === 0) return;
+    const waiters = this.writeDrainWaiters.splice(0);
+    for (const resolve of waiters) resolve();
   }
 
   // xterm runs write callbacks inside its write loop, and a callback that
@@ -3456,13 +3470,56 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   }
 
   private resumeTyping(): void {
-    if (this.closed || !this.typingPaused) return;
-    this.setTypingPaused(false);
-    this.updateGeometryControl();
-    this.focusTerminalPreservingKeyboard();
+    if (this.closed || !this.typingPaused || this.typingResumePending) return;
+    const request = this.options.port.requestInputResume;
+    if (request === undefined) {
+      this.setTypingPaused(false);
+      this.updateGeometryControl();
+      this.focusTerminalPreservingKeyboard();
+      return;
+    }
+    if (!this.committed || !this.controlGranted) {
+      this.pausedMessage.textContent = "Still catching up — wait a moment, then press Resume typing";
+      return;
+    }
+    const result = request.call(this.options.port, this.generation);
+    if (result === "ACCEPTED") {
+      this.typingResumePending = true;
+      this.pausedResumeButton.disabled = true;
+      this.pausedResumeButton.textContent = "Checking…";
+      return;
+    }
+    if (result === "SATURATED") {
+      this.pausedMessage.textContent = "Still catching up — wait a moment, then press Resume typing";
+    }
+  }
+
+  inputResumeResult(generation: number, outcome: InputResumeOutcome): void {
+    if (this.closed || generation !== this.generation || !this.typingPaused) return;
+    this.resetTypingResumePending();
+    if (outcome === "resumed") {
+      this.setTypingPaused(false);
+      this.updateGeometryControl();
+      // Only return focus to xterm if the operator did not intentionally move
+      // focus elsewhere (e.g. composer or session switcher) while awaiting the
+      // server confirmation.
+      const active = document.activeElement;
+      if (!active || active === document.body || this.pausedNotice.contains(active) || active === this.terminal.textarea) {
+        this.focusTerminalPreservingKeyboard();
+      }
+      return;
+    }
+    this.pausedMessage.textContent = "Still catching up — wait a moment, then press Resume typing";
+  }
+
+  private resetTypingResumePending(): void {
+    this.typingResumePending = false;
+    this.pausedResumeButton.disabled = false;
+    this.pausedResumeButton.textContent = "Resume typing";
   }
 
   private setTypingPaused(paused: boolean): void {
+    this.resetTypingResumePending();
     this.typingPaused = paused;
     this.pausedMessage.textContent = paused ? unifiedRefusalNotice("input_paused") : "";
     this.pausedNotice.hidden = !paused;
@@ -3741,6 +3798,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     if (this.reconcileFrame !== undefined) cancelAnimationFrame(this.reconcileFrame);
     this.cancelLiveScrollSync();
     this.lastQueuedWrite = undefined;
+    this.resolveWriteDrainWaiters();
     this.resizeObserver.disconnect();
     for (const dispose of this.terminalDisposables.splice(0)) dispose.dispose();
     for (const cleanup of this.cleanupListeners.splice(0)) cleanup();
@@ -3958,6 +4016,32 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       && point.stream === offer.stream && point.seq === offer.seq && point.offset === offer.offset
       && frame.stream === offer.stream && frame.columns === this.committedColumns && frame.rows === this.committedRows
       && at.offset === offer.offset + frame.replay.byteLength && (frame.replay.byteLength === 0 ? at.seq === offer.seq : at.seq > offer.seq);
+  }
+
+  // Brief bounded drain before building a reconnect or takeover endpoint: if
+  // the last LIVE frame or an in-flight resumed PREPARE replay is still
+  // finishing xterm parsing, waiting briefly lets resumePoint settle so
+  // resumeProtocol() can offer the exact cursor instead of forcing a full replay.
+  waitForWritesToDrain(maxWaitMs = 250, signal?: AbortSignal): Promise<void> {
+    if (this.closed || this.writesInFlight === 0 || signal?.aborted || maxWaitMs <= 0) {
+      return Promise.resolve();
+    }
+    return new Promise<void>((resolve) => {
+      let settled = false;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        if (timer !== undefined) clearTimeout(timer);
+        signal?.removeEventListener("abort", finish);
+        const index = this.writeDrainWaiters.indexOf(finish);
+        if (index >= 0) this.writeDrainWaiters.splice(index, 1);
+        resolve();
+      };
+      this.writeDrainWaiters.push(finish);
+      signal?.addEventListener("abort", finish, { once: true });
+      timer = setTimeout(finish, maxWaitMs);
+    });
   }
 
   // The resume subprotocol for a new endpoint. It is offered only while the

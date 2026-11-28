@@ -9,7 +9,10 @@ import {
 } from "./transport_liveness";
 import { FlowAcknowledger } from "./transport_flow";
 import { UNIFIED_HANDOFF_REASONS, UNIFIED_TAKEOVER_REASONS } from "./unified_close_policy";
-import { decodeServerInputFrame, type InputResultCode } from "./input_results";
+import {
+  TRANSPORT_INPUT_RESUME_REQUEST, decodeServerInputFrame, decodeServerInputResumeFrame,
+  type InputResultCode, type InputResumeOutcome,
+} from "./input_results";
 import { decodeServerRefusalFrame } from "./unified_refusal_notice";
 
 export type AttachmentTransportSink = Readonly<{
@@ -23,6 +26,8 @@ export type AttachmentTransportSink = Readonly<{
   // What became of the INPUT frames this socket sent, through the given
   // ordinal (see input_results.ts).
   inputResult?(generation: number, through: number, code: InputResultCode): void;
+  // Server reply to a control-only Resume typing request.
+  inputResumeResult?(generation: number, outcome: InputResumeOutcome): void;
   // Calls done once everything the frame just delivered caused in the
   // terminal has been written. The transport acknowledges the frame to the
   // server only then, which is what paces output to a page that falls
@@ -313,6 +318,20 @@ export class WebSocketAttachmentTransport implements AttachmentPagePort {
     return "ACCEPTED";
   }
 
+  requestInputResume(generation: number): PortSendResult {
+    const socket = this.socket;
+    if (!socket || generation !== this.generation) return "CLOSED";
+    if (socket.readyState !== SOCKET_OPEN) {
+      return this.closeCurrent(socket, generation, "transport_send_unavailable", true) ? "TRANSPORT_LOST" : "CLOSED";
+    }
+    const bytes = new TextEncoder().encode(TRANSPORT_INPUT_RESUME_REQUEST).byteLength;
+    if (socket.bufferedAmount > MAX_ATTACHMENT_WIRE_BYTES - bytes) return "SATURATED";
+    try { socket.send(TRANSPORT_INPUT_RESUME_REQUEST); } catch {
+      return this.closeCurrent(socket, generation, "transport_send_failed", true) ? "TRANSPORT_LOST" : "CLOSED";
+    }
+    return "ACCEPTED";
+  }
+
   finalize(intent: FinalizeIntent): void {
     if (intent.generation !== this.generation) return;
     this.retryDisabled = true;
@@ -580,6 +599,15 @@ export class WebSocketAttachmentTransport implements AttachmentPagePort {
         return;
       }
       if (input.type === "VIOLATION") {
+        this.closeCurrent(socket, generation, "input_protocol", true);
+        return;
+      }
+      const resume = decodeServerInputResumeFrame(event.data);
+      if (resume.type === "RESUME") {
+        this.sink?.inputResumeResult?.(generation, resume.outcome);
+        return;
+      }
+      if (resume.type === "VIOLATION") {
         this.closeCurrent(socket, generation, "input_protocol", true);
         return;
       }
