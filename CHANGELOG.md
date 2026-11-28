@@ -4,6 +4,29 @@ Notable user-facing changes are recorded here. Releases use [Semantic Versioning
 
 ## Unreleased
 
+## 0.1.28 — 2026-11-28
+
+### Changed
+
+- **Streamlined mobile composer:** Removed the **Code** / **Prose** mode toggle (raw terminal input stays active with `autocorrect="off"`, `autocapitalize="off"`, `spellcheck="false"`, and `autocomplete="off"`, while the smart-punctuation **Fix** button still appears automatically when curly quotes or dashes are present). Replaced **Restore** on confirmed **Inserted** receipts with a one-tap **New** button that opens a focused empty draft, while keeping **Restore** strictly for undoing **Clear** or recovering failed, partial, or uncertain inserts.
+- **Confirmed "Resume typing" recovery:** Added a control-only `PERSEA-INPUT-RESUME/1` exchange (`REQUEST` / `RESUMED` / `STILL_PAUSED`) so clicking **Resume typing** waits for broker confirmation that the attached view is caught up and unpaused before re-enabling keystrokes (`Checking…`), keeping typing paused with explicit feedback if output is still catching up and preserving terminal focus only when the user did not move focus elsewhere during the round-trip. Increased `deliveredMarks` history from 128 to 1024 entries.
+- **High-RTT and congested-link resilience:**
+  - Decoupled frontdoor WebSocket relay reads (`PING`, `ACK`, `INPUT`, displacement) from blocking on an in-flight `wsWritePump` write via an ordered priority writer with dispatch-time flow-window accounting and bounded teardown flushing of settled priority replies before close.
+  - Added bounded broker `ping` / `pong` liveness (`60s` budget paused only while flow control holds the window closed, closing with transient `broker_deadline` if a broker stalls).
+  - Separated reconnect deadlines by phase (endpoint resolution, socket open, and post-open admission), added per-pane wake jitter, gated hidden-tab workspace refresh polling on document visibility, and made CSRF token refreshes single-flight across mutating clients.
+  - Coalesced queued adjacent live-tail `RecordOutput` events up to 16 KiB (stopping at geometry boundaries), streamed large full-replay admission backlogs (> 256 KiB) in bounded catch-up rounds before `MODE`, added a bounded 250 ms xterm write-drain settle window before reconnect resume checks, coalesced `LIVE` native scroll sync per animation frame while piggybacking `LIVE` flow ACKs on data writes, tolerated backward NTP clock steps in liveness checks, avoided double-buffering 10 MiB image downloads, and applied bounded per-handler transfer deadlines to `/api/session-images` and `/api/clipboard/images` (plus a 15 s broker staging deadline).
+
+### Fixed
+
+- **iOS Safari composer auto-zoom:** Enforced a static CSS `font-size: max(16px, var(--persea-composer-font-size, 16px))` floor on `.attachment-page__composer-textarea` under `@media (pointer: coarse)` and removed the focus-time JavaScript font-size swap that raced iOS UIKit's async zoom pass and left the viewport stuck zoomed after Insert, while keeping fine-pointer sizing (9–24 px) and unrestricted WCAG 1.4.4 pinch-zoom intact.
+- **Composer `Restore` double-insertion trap:** Stopped populating `lastRestore` on confirmed inserts (`delivery === "written"`) so operators cannot accidentally reload already-inserted text and append duplicate copies into the terminal prompt.
+- **Composer `Clear` light-theme contrast:** Removed the muted text color override on `.attachment-page__composer-clear` so `Clear` meets WCAG AA contrast across all eight themes including Rosé Pine Dawn.
+- **Narrow-viewport UI edge cases:** Capped `.ws-cell__mount .persea-unified-identity__details` width inside narrow workspace panes, tightened `< 360px` composer chrome spacing, fixed Rosé Pine Dawn dashboard icon contrast, and clamped `applyCanonicalScroll()` projection to `syncedBaseY` while `writesInFlight > 0` so async scroll events during live bursts cannot break tail following.
+
+### Testing notes
+
+- Verified full Go race suite (`CGO_ENABLED=1 CC=/usr/bin/clang go test -race ./internal/... ./cmd/...` under `umask 0022` and `TMPDIR=/tmp`, 2,926 tests across 13 packages), `go vet ./...`, `go build ./...`, `python3 deploy/tests/host-config-test.py` (23 tests), both UI causal mutant gates (`test:terminal-controls-mutants` 24/24 killed + 2/2 clean controls; `test:terminal-keys-mutants` 8/8 pass), full `npm run test:ci` on Batch 1 & Batch 2 across Chromium and WebKit, and full composer unit/topbar/view-disclosure/typing-pause/clipboard/controls/ergonomics/landing gates on the mobile composer fixes. Physical iPhone Safari re-verification of the 16 px coarse-pointer CSS floor requires testing the deployed build on hardware.
+
 ## 0.1.27 — 2026-11-28
 
 ### Changed
