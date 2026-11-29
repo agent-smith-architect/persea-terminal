@@ -29,9 +29,10 @@ type unifiedDevBirth struct {
 	pending          []controlmode.Observation
 	ready            chan struct{}
 	readyOnce        sync.Once
-	committed        bool
-	aborted          bool
-	rotation         *unifiedRotationPending
+	committed          bool
+	aborted            bool
+	excludedPreHistory bool
+	rotation           *unifiedRotationPending
 }
 
 func (birth *unifiedDevBirth) CreateSession(server config.TmuxServer, args []string) (string, error) {

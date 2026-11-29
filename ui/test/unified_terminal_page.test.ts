@@ -469,13 +469,15 @@ async function main(): Promise<void> {
       watch: string; watchTail: string; watchFrame: number;
       // The admission continued the page's terminal instead of replaying.
       resumed: boolean;
+      // The admission used an in-generation compacted checkpoint.
+      compacted: boolean;
     };
     const attachments: Attachment[] = [];
     page.on("websocket", (socket: any) => {
       if (new URL(socket.url()).pathname !== "/ws") return;
       const record: Attachment = {
         opened: Date.now(), closed: 0, commitAt: 0, modeAt: 0, bytesBeforeMode: 0, framesBeforeMode: 0, inputsBeforeMode: 0, acks: 0, wireBeforeMode: 0, pings: new Map(), rtts: [], refusals: [], results: [],
-        inputs: 0, lastInputAt: 0, frames: 0, acknowledgedFrames: 0, watch: "", watchTail: "", watchFrame: 0, resumed: false,
+        inputs: 0, lastInputAt: 0, frames: 0, acknowledgedFrames: 0, watch: "", watchTail: "", watchFrame: 0, resumed: false, compacted: false,
       };
       attachments.push(record);
       const text = (event: any) => typeof event.payload === "string" ? event.payload : Buffer.from(event.payload).toString("utf8");
@@ -526,7 +528,10 @@ async function main(): Promise<void> {
           record.bytesBeforeMode += length;
           record.framesBeforeMode += 1;
         }
-        if (frame.type === "PREPARE" && frame.kind !== "RESIZE" && !record.commitAt) record.resumed = frame.resumed === true;
+        if (frame.type === "PREPARE" && frame.kind !== "RESIZE" && !record.commitAt) {
+          record.resumed = frame.resumed === true;
+          record.compacted = frame.compacted === true;
+        }
         if (frame.type === "COMMIT" && !record.commitAt) record.commitAt = now;
         if (frame.type === "MODE" && frame.mode === "CONTROL" && !record.modeAt) { record.modeAt = now; record.wireBeforeMode = shapedLink.delivered; }
       });
@@ -753,12 +758,36 @@ async function main(): Promise<void> {
       return measured;
     };
 
+    // First verify that a shallow cold open (&history=0) on this >1 MiB
+    // session serves an in-generation compacted checkpoint (< 1/4 the raw
+    // journal) over the 32 KiB/s shaped link and transitions straight to live.
+    await until("operator request budget refilled (compacted)", () => operatorTokens() === OPERATOR_BURST);
+    await page.goto(base, { waitUntil: "domcontentloaded" });
+    const compactHandle = await until<string>("fresh control handle (compacted)", () => page.evaluate(async () => {
+      const inventory = await (await fetch("/api/inventory", { cache: "no-store" })).json();
+      for (const realm of inventory.realms ?? []) for (const server of realm.servers ?? []) for (const session of server.sessions ?? []) {
+        if (session.name === "unified_target") return session.handles?.control ?? "";
+      }
+      return "";
+    }));
+    shapedLink.rate = 32 << 10;
+    shapedLink.delayMs = LINK_DELAY_MS;
+    const compactIndex = attachments.length;
+    await page.goto(`${base}/terminal#handle=${encodeURIComponent(compactHandle)}&mode=control&history=0&engine=unified-dev`, { waitUntil: "domcontentloaded" });
+    const compactRecord = await until("compacted: terminal socket", () => attachments[compactIndex], 20_000);
+    await until("compacted: control grant", () => compactRecord.modeAt, 30_000);
+    assert(compactRecord.compacted && !compactRecord.resumed, `compacted open flags: compacted=${compactRecord.compacted} resumed=${compactRecord.resumed}`);
+    assert(compactRecord.bytesBeforeMode < HISTORY_BYTES / 4, `compacted open sent ${compactRecord.bytesBeforeMode} bytes (want < ${HISTORY_BYTES / 4})`);
+    await until("compacted: live", async () => (await pageState()).phase === "live");
+    emit("slow-link-compacted-open", { bytesBeforeControl: compactRecord.bytesBeforeMode, wireBytesBeforeControl: compactRecord.wireBeforeMode, toControlMs: compactRecord.modeAt - compactRecord.opened });
+
     const measurements: unknown[] = [];
     let drops = 0;
     for (const rate of [32 << 10, 256 << 10]) {
-      // A fresh page load through the link. Cold dashboard and terminal loads
-      // take most of the operator budget, and the first ones came just before
-      // this, so wait until the budget is whole again.
+      // A fresh page load through the link requesting deep history (5000 rows,
+      // above tmux's default 2000-row history-limit) so the full >1 MiB raw
+      // journal crosses the shaped link and exercises flow control,
+      // compression, input freshness, and slow-link liveness end to end.
       await until("operator request budget refilled", () => operatorTokens() === OPERATOR_BURST);
       await page.goto(base, { waitUntil: "domcontentloaded" });
       const handle = await until<string>("fresh control handle", () => page.evaluate(async () => {
@@ -772,7 +801,7 @@ async function main(): Promise<void> {
       shapedLink.delayMs = LINK_DELAY_MS;
       const openIndex = attachments.length;
       const navigatedAt = Date.now();
-      await page.goto(`${base}/terminal#handle=${encodeURIComponent(handle)}&mode=control&history=0&engine=unified-dev`, { waitUntil: "domcontentloaded" });
+      await page.goto(`${base}/terminal#handle=${encodeURIComponent(handle)}&mode=control&history=5000&engine=unified-dev`, { waitUntil: "domcontentloaded" });
       const opened = await attach("open", openIndex, navigatedAt, rate);
       await steady(`steady after open at ${rate}`, opened.record);
       measurements.push({ ...opened.measured, livenessRoundTripsMs: [...opened.record.rtts] });

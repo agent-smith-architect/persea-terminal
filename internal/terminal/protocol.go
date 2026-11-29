@@ -90,10 +90,12 @@ type Frame struct {
 	// Stream names the committed stream an admission PREPARE starts, empty
 	// when the page cannot resume from it. Resumed marks an admission that
 	// continues the page's terminal from its resume position instead of
-	// replaying the stream from its start.
-	Stream   string          `json:"stream,omitempty"`
-	Resumed  bool            `json:"resumed,omitempty"`
-	Position *StreamPosition `json:"position,omitempty"`
+	// replaying the stream from its start. Compacted marks an admission whose
+	// replay is a compacted checkpoint synthesized at a later journal cursor.
+	Stream    string          `json:"stream,omitempty"`
+	Resumed   bool            `json:"resumed,omitempty"`
+	Compacted bool            `json:"compacted,omitempty"`
+	Position  *StreamPosition `json:"position,omitempty"`
 	// InputID numbers an INPUT frame within its attachment, so the pump can
 	// report what became of it (Config.InputSettled). Never on the wire.
 	InputID uint64 `json:"-"`
@@ -232,7 +234,7 @@ func (f Frame) Validate() error {
 		return ErrMalformed
 	}
 	admission := f.Type == FramePrepare && (f.Kind == CutInitial || f.Kind == CutReconnect)
-	if f.Stream != "" && (!admission || !ValidStream(f.Stream)) || f.Resumed && f.Stream == "" {
+	if f.Stream != "" && (!admission || !ValidStream(f.Stream)) || f.Resumed && f.Stream == "" || f.Compacted && (f.Stream == "" || f.Resumed) {
 		return ErrMalformed
 	}
 	if f.Position != nil && (f.Type != FramePrepare && f.Type != FrameLive || f.Position.Offset > math.MaxInt64 || f.Position.Sequence > math.MaxInt64) {

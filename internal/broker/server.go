@@ -106,6 +106,12 @@ type unifiedAttachmentFrameWriter struct {
 	// offered one; admission honours it when it still names a position in
 	// the session's current stream.
 	resume *proto.Resume
+	// historyLimit is the client's requested scrollback depth (-1 = unbounded),
+	// used when synthesizing a compacted checkpoint on cold open.
+	historyLimit      int
+	historyLimitSet   bool
+	checkpointBacklog []byte
+	checkpointAt      unifiedjournal.CommittedCursor
 }
 
 // A committed journal geometry is not yet proof that this attachment's resize
@@ -378,7 +384,11 @@ func (writer *unifiedAttachmentFrameWriter) WriteFrame(ctx context.Context, raw 
 		if writer.closing {
 			return terminal.ErrClosed
 		}
-		opening, err := writer.provider.openStream(writer.session, writer.lease, true, writer.resume)
+		historyLimit := writer.historyLimit
+		if !writer.historyLimitSet {
+			historyLimit = -1
+		}
+		opening, err := writer.provider.openStreamWithHistory(writer.session, writer.lease, true, writer.resume, historyLimit)
 		if err != nil {
 			initialFailCode = "attach_failed"
 			return err
@@ -398,33 +408,58 @@ func (writer *unifiedAttachmentFrameWriter) WriteFrame(ctx context.Context, raw 
 		// Replay starts at the geometry in force where it starts, never at the
 		// current one: the committed events that follow re-derive the current
 		// geometry in the same order the live session produced it. A whole
-		// stream starts at the generation's birth; a resumed page keeps what it
-		// shows and receives only what follows its position.
+		// stream starts at the generation's birth; a compacted checkpoint starts
+		// at its exact journal cursor; a resumed page keeps what it shows and
+		// receives only what follows its position.
 		frame.Columns, frame.Rows = opening.initial.Columns, opening.initial.Rows
 		frame.Stream, frame.Resumed = opening.stream, opening.resumed
-		replay := make([]byte, 0, unifiedAdmissionReplayBytes)
-		at := terminal.StreamPosition{Sequence: uint64(opening.from.Sequence), Offset: uint64(opening.from.Offset)}
-		rest := events
-		for index, event := range events {
-			if event.Kind != unifiedjournal.RecordOutput {
-				rest = events[index:]
-				break
-			}
-			if len(replay)+len(event.Payload) > unifiedAdmissionReplayBytes {
-				rest = events[index:]
-				break
-			}
-			replay = append(replay, event.Payload...)
-			at = *positionWithin(event, 0)
-			rest = events[index+1:]
-		}
-		// The snapshot already owns its event index. Keeping its suffix avoids
-		// another index allocation while preserving the copied payload lifetime.
-		writer.backlog = rest
 		frame.History = []string{}
-		frame.Replay = replay
-		frame.Position = &at
 		frame.Truncated = false
+		if len(opening.checkpoint) > 0 {
+			frame.Compacted = true
+			at := terminal.StreamPosition{Sequence: uint64(opening.checkpointAt.Sequence), Offset: uint64(opening.checkpointAt.Offset)}
+			if len(opening.checkpoint) <= unifiedAdmissionReplayBytes && int64(len(opening.checkpoint)) <= opening.checkpointAt.Offset {
+				frame.Replay = opening.checkpoint
+				frame.Position = &at
+				writer.checkpointBacklog = nil
+			} else if len(opening.checkpoint) > unifiedAdmissionReplayBytes {
+				frame.Replay = opening.checkpoint[:unifiedAdmissionReplayBytes]
+				frame.Position = nil
+				writer.checkpointBacklog = opening.checkpoint[unifiedAdmissionReplayBytes:]
+				writer.checkpointAt = opening.checkpointAt
+			} else {
+				// Compacted history-trimmed checkpoint is slightly larger than
+				// the raw byte offset (tiny session); anchor on the final LIVE
+				// frame so the browser's resume-point verification stays strict.
+				frame.Replay = nil
+				frame.Position = nil
+				writer.checkpointBacklog = opening.checkpoint
+				writer.checkpointAt = opening.checkpointAt
+			}
+			writer.backlog = events
+		} else {
+			replay := make([]byte, 0, unifiedAdmissionReplayBytes)
+			at := terminal.StreamPosition{Sequence: uint64(opening.from.Sequence), Offset: uint64(opening.from.Offset)}
+			rest := events
+			for index, event := range events {
+				if event.Kind != unifiedjournal.RecordOutput {
+					rest = events[index:]
+					break
+				}
+				if len(replay)+len(event.Payload) > unifiedAdmissionReplayBytes {
+					rest = events[index:]
+					break
+				}
+				replay = append(replay, event.Payload...)
+				at = *positionWithin(event, 0)
+				rest = events[index+1:]
+			}
+			// The snapshot already owns its event index. Keeping its suffix avoids
+			// another index allocation while preserving the copied payload lifetime.
+			writer.backlog = rest
+			frame.Replay = replay
+			frame.Position = &at
+		}
 		encoded, err := attachmentwire.Encode(frame, attachmentwire.ServerToBrowser)
 		if err != nil {
 			if !checkVerdict() && !writer.closing {
@@ -456,6 +491,9 @@ func (writer *unifiedAttachmentFrameWriter) WriteFrame(ctx context.Context, raw 
 		}
 		writer.live = true
 		writer.cut = frame.Cut
+		if err := writer.writeCheckpointBacklogLocked(checkVerdict); err != nil {
+			return err
+		}
 		if err := writer.writeBacklogLocked(checkVerdict); err != nil {
 			return err
 		}
@@ -824,12 +862,46 @@ func (writer *unifiedAttachmentFrameWriter) writeLiveLocked(data []byte, at term
 }
 
 func (writer *unifiedAttachmentFrameWriter) writeLiveMarkedLocked(data []byte, at terminal.StreamPosition, onCounted func(uint64)) error {
-	frame := terminal.Frame{Version: terminal.ProtocolVersion, Type: terminal.FrameLive, Source: writer.source, Epoch: writer.epochID, Cut: writer.cut, Data: data, Position: &at}
+	return writer.writeLiveOptionalPositionLocked(data, &at, onCounted)
+}
+
+func (writer *unifiedAttachmentFrameWriter) writeLiveOptionalPositionLocked(data []byte, at *terminal.StreamPosition, onCounted func(uint64)) error {
+	frame := terminal.Frame{Version: terminal.ProtocolVersion, Type: terminal.FrameLive, Source: writer.source, Epoch: writer.epochID, Cut: writer.cut, Data: data, Position: at}
 	encoded, err := attachmentwire.Encode(frame, attachmentwire.ServerToBrowser)
 	if err != nil {
 		return err
 	}
 	return writer.downstream.wire.frameMarked(proto.FrameAttachment, encoded, onCounted)
+}
+
+// writeCheckpointBacklogLocked streams the suffix of a multi-chunk compacted
+// checkpoint in unifiedLiveFrameBytes pieces. Intermediate chunks omit
+// Position; the final chunk carries checkpointAt so the browser anchors its
+// resume cursor at the exact journal boundary once the full checkpoint is
+// parsed.
+func (writer *unifiedAttachmentFrameWriter) writeCheckpointBacklogLocked(stopped func() bool) error {
+	remaining := writer.checkpointBacklog
+	writer.checkpointBacklog = nil
+	if len(remaining) == 0 {
+		return nil
+	}
+	at := terminal.StreamPosition{Sequence: uint64(writer.checkpointAt.Sequence), Offset: uint64(writer.checkpointAt.Offset)}
+	for len(remaining) > 0 {
+		if stopped() {
+			return terminal.ErrClosed
+		}
+		take := min(len(remaining), unifiedLiveFrameBytes)
+		chunk := remaining[:take]
+		remaining = remaining[take:]
+		var pos *terminal.StreamPosition
+		if len(remaining) == 0 {
+			pos = &at
+		}
+		if err := writer.writeLiveOptionalPositionLocked(chunk, pos, nil); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // writeBacklogLocked writes the part of the snapshot that PREPARE did not
@@ -909,6 +981,7 @@ func (writer *unifiedAttachmentFrameWriter) stopOutput() {
 }
 
 func (writer *unifiedAttachmentFrameWriter) releaseSnapshotLocked() {
+	writer.checkpointBacklog = nil
 	writer.backlog = nil
 	if writer.tail != nil {
 		writer.tail.releaseSnapshot()
@@ -916,6 +989,7 @@ func (writer *unifiedAttachmentFrameWriter) releaseSnapshotLocked() {
 }
 
 func (writer *unifiedAttachmentFrameWriter) releaseSnapshotPayloadLocked() {
+	writer.checkpointBacklog = nil
 	writer.backlog = nil
 	if writer.tail != nil {
 		writer.tail.lease.releaseSnapshotPayload()
@@ -2512,6 +2586,7 @@ func (s *Server) attachValidated(conn net.Conn, writer *lockedWriter, server con
 	if ctrl.Engine == "unified-dev" {
 		unifiedWriter = &unifiedAttachmentFrameWriter{
 			downstream: &attachmentFrameWriter{wire: writer}, provider: s.unified, session: d.ID, lease: readerLease, resume: ctrl.Resume,
+			historyLimit: *ctrl.HistoryLimit, historyLimitSet: true,
 			onInitialFailure: func(code string) { logAttachment(code, ctrl.Authority, epochID) },
 			// A typed subscriber close ends the attachment from the tail
 			// goroutine: the loop below is parked in ReadFrame, and closing the

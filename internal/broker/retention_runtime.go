@@ -82,6 +82,7 @@ type retentionPaneRuntime struct {
 	timerGen  uint64
 	timerDue  time.Time
 	timerLive bool
+	modes     decModeTracker
 }
 
 type retentionGeneration struct {
@@ -147,6 +148,7 @@ const (
 type retentionCommand struct {
 	initial          *recordingInitialOperation
 	acceptedUnixNano int64
+	onBoundary       func(unifiedjournal.PaneKey, decModeSnapshot, error)
 	kind             retentionCommandKind
 	ticket           uint64
 	key              unifiedjournal.PaneKey
@@ -859,6 +861,21 @@ func (runtime *retentionTrialRuntime) submitBoundary(reservation *retentionReser
 	return done, nil
 }
 
+// startBoundaryWithCallback enqueues a non-retiring FIFO boundary whose
+// callback runs on managerLoop right after flushPane settles every earlier
+// output command and strictly before any later output command is processed.
+func (runtime *retentionTrialRuntime) startBoundaryWithCallback(key unifiedjournal.PaneKey, reason string, onBoundary func(unifiedjournal.PaneKey, decModeSnapshot, error)) (<-chan error, error) {
+	reservation, err := runtime.reserveExisting(key, 0)
+	if err != nil {
+		return nil, err
+	}
+	done := make(chan error, 1)
+	if err := runtime.enqueue(&retentionCommand{kind: retentionCommandBoundary, key: key, reason: reason, reservation: reservation, done: done, onBoundary: onBoundary}); err != nil {
+		return nil, err
+	}
+	return done, nil
+}
+
 // startDispatchFence completes after all previously accepted effects. Adjacent
 // fences and keyless rejection diagnostics share one pending control run. A
 // fence may also cover later diagnostics in that run, but never crosses an
@@ -1231,6 +1248,7 @@ func (runtime *retentionTrialRuntime) flushPane(pane *retentionPaneRuntime, reas
 }
 
 func (runtime *retentionTrialRuntime) publishFeed(pane *retentionPaneRuntime, key unifiedjournal.PaneKey, payload []byte, start, end, sequence int64) error {
+	pane.modes.feed(payload)
 	runtime.callHook("before_feed_publish", key)
 	runtime.mu.Lock()
 	generation := runtime.generations[key]
@@ -1411,6 +1429,13 @@ func (runtime *retentionTrialRuntime) processBoundary(command *retentionCommand)
 		runtime.publishObservation(command.reason, fields, []*retentionReservation{command.reservation})
 	default:
 		err = runtime.flushPane(pane, command.reason)
+		if command.onBoundary != nil {
+			cbErr := err
+			if cbErr == nil && (pane.paused || pane.failed) {
+				cbErr = errors.New("pane output is unavailable for checkpoint")
+			}
+			command.onBoundary(command.key, pane.modes.snapshot(), cbErr)
+		}
 		runtime.publishObservation("boundary_complete", map[string]int64{"reason": flushReasonCode(command.reason)}, []*retentionReservation{command.reservation})
 	}
 	// Retirement is explicit on the command. Production incarnation changes
@@ -2101,6 +2126,8 @@ func flushReasonCode(reason string) int64 {
 		return 14
 	case "terminal_gone":
 		return 15
+	case "checkpoint":
+		return 16
 	default:
 		return 0
 	}

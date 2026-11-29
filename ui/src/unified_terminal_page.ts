@@ -272,6 +272,21 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   private nativeInput: "wheel" | "touch" | undefined;
   private writesInFlight = 0;
   private lastQueuedWrite?: { generation: number; callbacks: Array<() => void> };
+  // During initial history backlog catch-up (committed && !modeReceived),
+  // adjacent LIVE frames are coalesced into larger xterm writes (up to
+  // BACKLOG_COALESCE_MAX_BYTES) and DOM scroll syncs are deferred until MODE
+  // (with a periodic fallback), cutting parse passes and layout thrash without
+  // altering resume-cursor or flow-ACK ordering.
+  private backlogCoalesce?: {
+    generation: number;
+    anchor: ScrollAnchor;
+    chunks: Uint8Array[];
+    totalBytes: number;
+    steps: Array<Readonly<{ position: StreamPosition | undefined; bytes: number }>>;
+    callbacks: Array<() => void>;
+    timer: number | undefined;
+  };
+  private backlogScrollSyncDeferred = false;
   private writeDrainWaiters: Array<() => void> = [];
   private fitting = false;
   private replaying = false;
@@ -298,6 +313,9 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   // prefix (a reset, a session switch, a history reload), which makes the
   // next admission replay the whole stream.
   private resumePoint?: Readonly<{ stream: string; seq: number; offset: number; generation: number }>;
+  // Multi-chunk compacted checkpoints omit position on PREPARE and intermediate
+  // LIVE frames, carrying the anchor position on the final checkpoint chunk.
+  private pendingResumeStream?: Readonly<{ stream: string; generation: number }>;
   // The point the last endpoint offered, frozen when it was built.
   private resumeOffer?: Readonly<{ stream: string; seq: number; offset: number }>;
   private committed = false;
@@ -3090,6 +3108,10 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
 
   openTransport(generation: number): void {
     if (this.closed) return;
+    // Flush any pending backlog frames from the ending generation into xterm's
+    // FIFO queue before advancing generation so superseded bytes stay ordered
+    // ahead of the next admission's CANCEL/reset.
+    this.flushBacklogCoalesce();
     // A newly opened transport is a fresh input authority even when the
     // visible row was already Standard. Clear held gestures and Ctrl without
     // manufacturing focus before accepting the new generation.
@@ -3100,6 +3122,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.resolveWriteDrainWaiters();
     this.resetTypingResumePending();
     this.lastLiveSyncAt = -Infinity;
+    this.backlogScrollSyncDeferred = false;
     this.cancelLiveScrollSync();
     this.inputs = { generation, sent: 0, settled: 0, retired: false, waiting: new Map() };
     this.prepared = undefined;
@@ -3119,6 +3142,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     let frame: ServerFrame;
     try { frame = validateServerFrame(value); } catch { this.options.port.finalize({ generation, cause: "MALFORMED_FRAME" }); return "CLOSED"; }
     if (frame.type === "PREPARE") {
+      this.flushBacklogCoalesce();
       this.acceptPrepare(frame);
       return "ENQUEUED";
     }
@@ -3127,6 +3151,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       return "CLOSED";
     }
     if (frame.type === "COMMIT") {
+      this.flushBacklogCoalesce();
       if (frame.cut !== this.prepared.cut) {
         this.options.port.finalize({ generation, cause: "ACTIVE_TUPLE_MISMATCH" });
         return "CLOSED";
@@ -3190,11 +3215,13 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       return "ENQUEUED";
     }
     if (frame.type === "MODE") {
+      this.flushBacklogCoalesce();
       // The control grant. Input is sealed until CONTROL is granted and sealed
       // again if it is ever revoked to OBSERVE.
       if (this.controlGranted !== (frame.mode === "CONTROL")) this.resetKeyInteractionAuthorityForLifecycle();
       this.controlGranted = frame.mode === "CONTROL";
-      if (!this.modeReceived) {
+      const firstMode = !this.modeReceived;
+      if (firstMode) {
         // The first MODE follows the whole history backlog: the view caught up.
         window.clearTimeout(this.historyNoticeTimer);
         this.historyNoticeTimer = undefined;
@@ -3203,6 +3230,24 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
         this.options.port.connectionCaughtUp?.(generation);
       }
       this.modeReceived = true;
+      if (firstMode && this.backlogScrollSyncDeferred) {
+        const anchor = this.captureAnchor();
+        const syncAfterBacklog = () => {
+          if (!this.backlogScrollSyncDeferred) return;
+          this.backlogScrollSyncDeferred = false;
+          if (this.closed || generation !== this.generation) return;
+          if (anchor.bufferType === this.terminal.buffer.active.type) {
+            this.syncNativeScroll(anchor.following, anchor);
+          } else {
+            this.scheduleReconcile();
+          }
+        };
+        if (this.lastQueuedWrite && this.lastQueuedWrite.generation === generation) {
+          this.lastQueuedWrite.callbacks.push(syncAfterBacklog);
+        } else {
+          syncAfterBacklog();
+        }
+      }
       this.updateGeometryControl();
       return "ENQUEUED";
     }
@@ -3210,6 +3255,10 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       if (!this.committed || frame.cut !== this.prepared.cut) {
         this.options.port.finalize({ generation, cause: "OUT_OF_STATE" });
         return "CLOSED";
+      }
+      if (!this.modeReceived) {
+        this.enqueueBacklogLive(generation, frame.data, frame.position);
+        return "ENQUEUED";
       }
       const anchor = this.captureAnchor();
       const position = frame.position, bytes = frame.data.byteLength;
@@ -3230,12 +3279,16 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       });
       return "ENQUEUED";
     }
-    if (frame.type === "END") this.transportClosed(generation, frame.reason);
+    if (frame.type === "END") {
+      this.flushBacklogCoalesce();
+      this.transportClosed(generation, frame.reason);
+    }
     return "ENQUEUED";
   }
 
   transportClosed(generation: number, reason: string): void {
     if (generation !== this.generation || this.closed) return;
+    this.flushBacklogCoalesce();
     // Captured before anything else resets: on a coarse pointer the next
     // COMMIT restores the keyboard only if it was OPEN (the viewport
     // classifier's verdict — focus alone is not keyboard state) AND a text
@@ -3344,6 +3397,10 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       done();
       return;
     }
+    if (this.backlogCoalesce && this.backlogCoalesce.generation === generation) {
+      this.backlogCoalesce.callbacks.push(done);
+      return;
+    }
     if (this.lastQueuedWrite && this.lastQueuedWrite.generation === generation) {
       this.lastQueuedWrite.callbacks.push(done);
       return;
@@ -3351,14 +3408,114 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.terminal.write("", this.guardedWriteCallback(generation, "LIVE_WRITE_FAILED", done));
   }
 
+  private enqueueBacklogLive(generation: number, data: Uint8Array, position: StreamPosition | undefined): void {
+    const MAX_COALESCE_BYTES = 128 << 10;
+    const COALESCE_FLUSH_MS = 4;
+    if (this.backlogCoalesce && this.backlogCoalesce.generation !== generation) {
+      this.flushBacklogCoalesce();
+    }
+    let batch = this.backlogCoalesce;
+    if (!batch) {
+      this.writesInFlight++;
+      batch = {
+        generation,
+        anchor: this.captureAnchor(),
+        chunks: [],
+        totalBytes: 0,
+        steps: [],
+        callbacks: [],
+        timer: undefined,
+      };
+      this.backlogCoalesce = batch;
+    }
+    batch.chunks.push(data);
+    batch.totalBytes += data.byteLength;
+    batch.steps.push(Object.freeze({ position, bytes: data.byteLength }));
+    if (batch.totalBytes >= MAX_COALESCE_BYTES) {
+      this.flushBacklogCoalesce();
+      return;
+    }
+    if (batch.timer === undefined) {
+      batch.timer = window.setTimeout(() => {
+        if (this.backlogCoalesce === batch) {
+          batch.timer = undefined;
+          this.flushBacklogCoalesce();
+        }
+      }, COALESCE_FLUSH_MS);
+    }
+  }
+
+  private flushBacklogCoalesce(): void {
+    const batch = this.backlogCoalesce;
+    if (!batch) return;
+    if (batch.timer !== undefined) {
+      window.clearTimeout(batch.timer);
+      batch.timer = undefined;
+    }
+    this.backlogCoalesce = undefined;
+    let payload: Uint8Array;
+    if (batch.chunks.length === 1) {
+      payload = batch.chunks[0];
+    } else {
+      payload = new Uint8Array(batch.totalBytes);
+      let offset = 0;
+      for (const chunk of batch.chunks) {
+        payload.set(chunk, offset);
+        offset += chunk.byteLength;
+      }
+    }
+    const { generation, anchor, steps, callbacks } = batch;
+    this.backlogScrollSyncDeferred = true;
+    this.inOrder(generation, "LIVE_WRITE_FAILED", payload, () => {
+      if (this.closed) return;
+      for (const step of steps) {
+        this.advanceResume(generation, step.position, step.bytes);
+      }
+      if (anchor.bufferType === this.terminal.buffer.active.type) {
+        const now = typeof performance !== "undefined" ? performance.now() : 0;
+        const syncInterval = this.modeReceived ? 16 : 150;
+        if (this.writesInFlight === 0 && now - this.lastLiveSyncAt >= syncInterval) {
+          this.lastLiveSyncAt = now;
+          this.backlogScrollSyncDeferred = false;
+          this.syncNativeScroll(anchor.following, anchor);
+        } else if (this.modeReceived || now - this.lastLiveSyncAt >= syncInterval) {
+          this.backlogScrollSyncDeferred = false;
+          this.scheduleLiveScrollSync(generation, anchor);
+        }
+      } else {
+        this.backlogScrollSyncDeferred = false;
+        this.scheduleReconcile();
+      }
+    }, callbacks);
+    // Release the coalescing placeholder after inOrder has incremented
+    // writesInFlight, keeping writesInFlight continuously > 0 until xterm
+    // finishes parsing the merged buffer.
+    this.writesInFlight--;
+    if (this.writesInFlight === 0) this.resolveWriteDrainWaiters();
+  }
+
+  private discardBacklogCoalesce(): void {
+    this.backlogScrollSyncDeferred = false;
+    const batch = this.backlogCoalesce;
+    if (!batch) return;
+    if (batch.timer !== undefined) {
+      window.clearTimeout(batch.timer);
+      batch.timer = undefined;
+    }
+    this.backlogCoalesce = undefined;
+    for (const callback of batch.callbacks) callback();
+    this.writesInFlight--;
+    if (this.writesInFlight === 0) this.resolveWriteDrainWaiters();
+  }
+
   // Every change to what the terminal shows goes through xterm's write queue.
   // xterm runs a write's callback right after parsing that write and before
   // the next one, so work done in an empty write's callback (a reset, a
   // geometry) applies exactly between the output queued before and after it.
   // writesInFlight counts what is queued.
-  private inOrder(generation: number, cause: FinalizeCause, data: string | Uint8Array, applied: () => void): void {
+  private inOrder(generation: number, cause: FinalizeCause, data: string | Uint8Array, applied: () => void, extraCallbacks?: ReadonlyArray<() => void>): void {
     this.writesInFlight++;
-    const slot = { generation, callbacks: [] as Array<() => void> };
+    const slot = { generation, callbacks: extraCallbacks ? [...extraCallbacks] : [] as Array<() => void> };
     this.lastQueuedWrite = slot;
     this.terminal.write(data, this.guardedWriteCallback(generation, cause, () => {
       if (this.lastQueuedWrite === slot) this.lastQueuedWrite = undefined;
@@ -3680,7 +3837,9 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.replaying = false;
     this.knownSource = undefined;
     this.resumePoint = undefined;
+    this.pendingResumeStream = undefined;
     this.resumeOffer = undefined;
+    this.discardBacklogCoalesce();
     this.terminal.reset();
     this.applyScrollbackRows(value.historyRows ?? readTerminalScrollbackRows(this.scrollbackScope));
     // The transcript has just been cleared and the new session has not
@@ -3770,6 +3929,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     // closed; disclosure cleanup must run before the page becomes unavailable.
     this.closePresentationOverlays();
     this.closed = true;
+    this.discardBacklogCoalesce();
     window.clearTimeout(this.historyNoticeTimer);
     this.historyNoticeTimer = undefined;
     this.endpointOperation += 1;
@@ -3903,6 +4063,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     // and with the point gone the next one replays the whole stream.
     if (frame.resumed && !this.resumeHolds(frame)) {
       this.resumePoint = undefined;
+      this.pendingResumeStream = undefined;
       this.resumeOffer = undefined;
       this.options.port.finalize({ generation: this.generation, cause: "ADMISSION_INVARIANT" });
       return;
@@ -3921,6 +4082,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.committed = false;
     this.controlGranted = false;
     this.modeReceived = false;
+    this.backlogScrollSyncDeferred = false;
     this.fitPending = false;
     this.knownSource = frame.source;
     // A fresh admission supersedes any earlier failure surface.
@@ -3938,6 +4100,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       const stream = frame.stream!, at = frame.position!;
       // Until the replay is parsed the terminal is between two positions.
       this.resumePoint = undefined;
+      this.pendingResumeStream = undefined;
       this.resumeOffer = undefined;
       this.inOrder(generation, "REPLAY_FAILED", frame.replay, () => {
         this.replaying = false;
@@ -3951,6 +4114,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     }
     // The terminal is about to be reset: nothing it shows is a position.
     this.resumePoint = undefined;
+    this.pendingResumeStream = undefined;
     this.resumeOffer = undefined;
     this.projectedRow = -1;
     this.normalAnchor = { bufferType: "normal", row: 0, fraction: 0, scalarRemainder: 0, following: true };
@@ -3971,8 +4135,17 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       this.replaying = false;
       if (this.prepared !== frame || this.closed) return;
       const at = frame.position;
-      this.resumePoint = frame.stream !== undefined && at !== undefined && at.offset === frame.replay.byteLength
-        ? Object.freeze({ stream: frame.stream, seq: at.seq, offset: at.offset, generation }) : undefined;
+      if (frame.stream !== undefined && at !== undefined
+        && (at.offset === frame.replay.byteLength || (frame.compacted === true && at.seq > 0 && at.offset >= frame.replay.byteLength))) {
+        this.resumePoint = Object.freeze({ stream: frame.stream, seq: at.seq, offset: at.offset, generation });
+        this.pendingResumeStream = undefined;
+      } else if (frame.stream !== undefined && frame.compacted === true && at === undefined) {
+        this.resumePoint = undefined;
+        this.pendingResumeStream = Object.freeze({ stream: frame.stream, generation });
+      } else {
+        this.resumePoint = undefined;
+        this.pendingResumeStream = undefined;
+      }
       this.syncNativeScroll(true);
       // The resize observer can run against the seed grid before admission.
       // Fit again with the admitted geometry after xterm has painted it.
@@ -4000,7 +4173,20 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   // what it shows is still right.
   private advanceResume(generation: number, position: StreamPosition | undefined, bytes: number): void {
     const point = this.resumePoint;
-    if (!point) return;
+    if (!point) {
+      const pending = this.pendingResumeStream;
+      if (!pending) return;
+      if (generation !== pending.generation) {
+        this.pendingResumeStream = undefined;
+        return;
+      }
+      if (position === undefined) return;
+      this.pendingResumeStream = undefined;
+      if (position.seq > 0) {
+        this.resumePoint = Object.freeze({ stream: pending.stream, seq: position.seq, offset: position.offset, generation });
+      }
+      return;
+    }
     const follows = position !== undefined && generation === point.generation && position.offset === point.offset + bytes
       && (bytes === 0 ? position.seq > point.seq : position.seq >= point.seq);
     this.resumePoint = follows ? Object.freeze({ stream: point.stream, seq: position.seq, offset: position.offset, generation }) : undefined;
@@ -4023,6 +4209,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   // finishing xterm parsing, waiting briefly lets resumePoint settle so
   // resumeProtocol() can offer the exact cursor instead of forcing a full replay.
   waitForWritesToDrain(maxWaitMs = 250, signal?: AbortSignal): Promise<void> {
+    this.flushBacklogCoalesce();
     if (this.closed || this.writesInFlight === 0 || signal?.aborted || maxWaitMs <= 0) {
       return Promise.resolve();
     }
@@ -4057,6 +4244,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   // A history reload asks for the whole stream again.
   forgetResumePoint(): void {
     this.resumePoint = undefined;
+    this.pendingResumeStream = undefined;
     this.resumeOffer = undefined;
   }
 

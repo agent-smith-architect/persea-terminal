@@ -934,6 +934,7 @@ func (unit *unifiedDevUnit) commitRotation(ctx context.Context, decoder *control
 	}
 	effects.journalMu.Lock()
 	rotation.journal.Commit()
+	effects.forgetCheckpointLocked(rotation.oldKey)
 	effects.journalMu.Unlock()
 	rotation.journalCommitted = true
 	if edge := effects.rotationEdge; edge != nil {

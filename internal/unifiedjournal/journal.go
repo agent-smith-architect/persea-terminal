@@ -2087,6 +2087,14 @@ func (realm *Realm) CommittedSequence(key PaneKey) int64 {
 	return 0
 }
 
+// CommittedCursor returns the sequence and byte offset of the committed frontier.
+func (realm *Realm) CommittedCursor(key PaneKey) CommittedCursor {
+	if pane := realm.panes[key]; pane != nil {
+		return CommittedCursor{Sequence: pane.committedSequence, Offset: pane.committed}
+	}
+	return CommittedCursor{}
+}
+
 func (realm *Realm) Append(key PaneKey, payload []byte) (Record, error) {
 	realm.retention.enter()
 	defer realm.retention.leave()

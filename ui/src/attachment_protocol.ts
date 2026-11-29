@@ -21,6 +21,7 @@ type PrepareBase = Base & Readonly<{
   // says whether it continues the page's terminal instead of replaying it.
   stream?: string;
   resumed?: true;
+  compacted?: true;
   position?: StreamPosition;
 }>;
 export type Prepare =
@@ -141,8 +142,8 @@ function streamPosition(value: unknown): StreamPosition {
 }
 
 // The optional resume fields of a server frame, validated where they may occur.
-function resumeFields(source: Record<string, unknown>, admission: boolean): { stream?: string; resumed?: true; position?: StreamPosition } {
-  const fields: { stream?: string; resumed?: true; position?: StreamPosition } = {};
+function resumeFields(source: Record<string, unknown>, admission: boolean): { stream?: string; resumed?: true; compacted?: true; position?: StreamPosition } {
+  const fields: { stream?: string; resumed?: true; compacted?: true; position?: StreamPosition } = {};
   if (Object.hasOwn(source, "stream")) {
     if (!admission || typeof source.stream !== "string" || !STREAM_PATTERN.test(source.stream)) fail("stream is invalid");
     fields.stream = source.stream;
@@ -150,6 +151,10 @@ function resumeFields(source: Record<string, unknown>, admission: boolean): { st
   if (Object.hasOwn(source, "resumed")) {
     if (source.resumed !== true || fields.stream === undefined) fail("resumed is invalid");
     fields.resumed = true;
+  }
+  if (Object.hasOwn(source, "compacted")) {
+    if (source.compacted !== true || fields.stream === undefined || fields.resumed) fail("compacted is invalid");
+    fields.compacted = true;
   }
   if (Object.hasOwn(source, "position")) fields.position = streamPosition(source.position);
   return fields;
@@ -219,7 +224,7 @@ export function validateDecodedAttachmentFrame(value: unknown, direction: FrameD
     case "PREPARE": {
       const kind = cutKind(source.kind);
       const historyFields = kind === "HISTORY" ? ["request", "effectiveHistoryRows"] : [];
-      exactKeys(source, [...common, "cut", "kind", "columns", "rows", "history", "truncated", "replay", ...historyFields], ["stream", "resumed", "position"]);
+      exactKeys(source, [...common, "cut", "kind", "columns", "rows", "history", "truncated", "replay", ...historyFields], ["stream", "resumed", "compacted", "position"]);
       if (typeof source.truncated !== "boolean") fail("truncated must be boolean");
       const commonPrepare = { ...b, type: "PREPARE" as const, cut: uint64(source.cut, "cut"), columns: geometry(source.columns, "columns"), rows: geometry(source.rows, "rows"), history: history(source.history), truncated: source.truncated, replay: bytes(source.replay, "replay", 0, MAX_REPLAY_BYTES), ...resumeFields(source, kind === "INITIAL" || kind === "RECONNECT") };
       return kind === "HISTORY"
@@ -240,7 +245,7 @@ export function validateDecodedAttachmentFrame(value: unknown, direction: FrameD
       return Object.freeze({ ...b, type: "COMMIT", cut: uint64(source.cut, "cut") });
     case "LIVE":
       exactKeys(source, [...common, "cut", "data"], ["position"]);
-      if (Object.hasOwn(source, "stream") || Object.hasOwn(source, "resumed")) fail("LIVE carries no stream");
+      if (Object.hasOwn(source, "stream") || Object.hasOwn(source, "resumed") || Object.hasOwn(source, "compacted")) fail("LIVE carries no stream");
       return Object.freeze({ ...b, type: "LIVE", cut: uint64(source.cut, "cut"), data: bytes(source.data, "data", 1, MAX_LIVE_BYTES), ...resumeFields(source, false) });
     case "MODE_REQUEST":
       exactKeys(source, [...common, "mode"]);

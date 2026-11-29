@@ -41,6 +41,10 @@ type unifiedDevCommand struct {
 	// observer unit. It owns no second decoder or control client: the unit
 	// goroutine consumes the capture boundary and every surrounding pane byte.
 	rotation *unifiedDevRotation
+	// checkpoint captures an in-generation compacted screen+scrollback snapshot
+	// on this observer unit without rotating the generation or disconnecting
+	// live subscribers.
+	checkpoint *unifiedDevCheckpoint
 	// blocks is how many %begin/%end command blocks this command occupies on the
 	// control connection. Session birth occupies one. A guarded if-shell occupies
 	// two: the submission, and the deferred success command tmux queues once the
@@ -243,6 +247,14 @@ func (unit *unifiedDevUnit) serve(ctx context.Context) error {
 				err := unit.runRotation(ctx, decoder, read, readResult, request.rotation)
 				request.done <- unifiedDevCommandResult{err: err}
 				if errors.Is(err, ErrUnifiedRotateFatal) || errors.Is(err, ErrUnifiedObserverFlowControl) {
+					return err
+				}
+				continue
+			}
+			if request.checkpoint != nil {
+				err, fatal := unit.captureCheckpoint(ctx, decoder, read, readResult, request)
+				request.done <- unifiedDevCommandResult{err: err}
+				if fatal {
 					return err
 				}
 				continue

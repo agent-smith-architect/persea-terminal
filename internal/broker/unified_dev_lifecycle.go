@@ -476,6 +476,9 @@ func (effects *UnifiedDevPaneEffects) reapFaultedUnitOnceWithReason(unit *unifie
 	}
 	effects.mu.Unlock()
 	effects.subscriberMu.Unlock()
+	for _, witness := range witnesses {
+		effects.forgetCheckpoint(journalKey(witness))
+	}
 	if active {
 		effects.logGenerationEnd(unit, reason, cause.String(), false)
 	}
@@ -714,6 +717,7 @@ func (effects *UnifiedDevPaneEffects) settleOwnerGone(unit *unifiedDevUnit, witn
 	effects.mu.Unlock()
 	effects.closeSubscribersLocked(key, proto.SubscriberClosedGenerationFailed)
 	effects.subscriberMu.Unlock()
+	effects.forgetCheckpoint(key)
 	effects.logGenerationEnd(unit, proto.SubscriberClosedGenerationFailed, "session_ended", false)
 	if production {
 		return registry.finishOwnerGone(witness, reservation)
@@ -812,6 +816,9 @@ func (effects *UnifiedDevPaneEffects) reapUnitOnceContext(ctx context.Context, u
 	}
 	effects.mu.Unlock()
 	effects.subscriberMu.Unlock()
+	if decision.disposition != observerSourceTransportLost || recoveryFailed {
+		effects.forgetCheckpoint(activeKey)
+	}
 	// Replacement retirement can perform storage I/O and therefore runs with no
 	// provider or subscriber lock held. It removes router/retention authority
 	// before the affected attachments receive their terminal provider verdict.
@@ -831,6 +838,7 @@ func (effects *UnifiedDevPaneEffects) reapUnitOnceContext(ctx context.Context, u
 			}
 			effects.mu.Unlock()
 			effects.subscriberMu.Unlock()
+			effects.forgetCheckpoint(activeKey)
 		}
 	}
 }
