@@ -41,109 +41,166 @@ jobs:
       # fails in CI rather than at install.
       - run: mkdir -p /tmp/pt.ci-tests/w/t && TMPDIR=/tmp/pt.ci-tests/w/t CGO_ENABLED=1 go test -race ./...
 
-  ui:
-    name: UI (${{ matrix.name }})
+  ui-contracts:
+    name: UI (Contracts)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: ui
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/setup-ui
+        with:
+          browsers: chromium
+          needs_go: "false"
+      - run: npm test
+
+  ui-dashboard-shards:
+    name: UI (Dashboard · ${{ matrix.name }})
     runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         include:
-          - name: Contracts
-            command: npm test
-            browsers: chromium
-            needs_go: false
-          - name: Dashboard Core
+          - name: Core
             command: npm run test:browser:dashboard:core
             browsers: chromium webkit
-            needs_go: true
-          - name: Dashboard Flows A
+            needs_go: "true"
+          - name: Flows A
             command: npm run test:browser:dashboard:flows:a
             browsers: chromium webkit
-            needs_go: false
-          - name: Dashboard Flows B
+            needs_go: "false"
+          - name: Flows B
             command: npm run test:browser:dashboard:flows:b
             browsers: chromium webkit
-            needs_go: false
-          - name: Terminal Core A
-            command: npm run test:browser:terminal:core:a
-            browsers: chromium webkit
-            needs_go: false
-          - name: Terminal Core B
-            command: npm run test:browser:terminal:core:b
-            browsers: chromium webkit
-            needs_go: false
-          - name: Terminal Slow Link Chromium
-            command: npm run test:slow-link-private-stack:chromium
-            browsers: chromium
-            needs_go: true
-          - name: Terminal Slow Link WebKit
-            command: npm run test:slow-link-private-stack:webkit
-            browsers: webkit
-            needs_go: true
-          - name: Controls Keys
-            command: npm run test:browser:controls:keys
-            browsers: chromium webkit
-            needs_go: false
-          - name: Controls Clipboard Chromium
-            command: npm run test:clipboard-browser:chromium
-            browsers: chromium
-            needs_go: false
-          - name: Controls Clipboard WebKit
-            command: npm run test:clipboard-browser:webkit
-            browsers: webkit
-            needs_go: false
-          - name: Workspace
-            command: npm run test:browser:workspace
-            browsers: chromium webkit
-            needs_go: true
+            needs_go: "false"
     defaults:
       run:
         working-directory: ui
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: ./.github/actions/setup-ui
         with:
-          node-version-file: ui/.nvmrc
-          check-latest: true
-          cache: npm
-          cache-dependency-path: ui/package-lock.json
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        if: matrix.needs_go
-        with:
-          go-version: stable
-          check-latest: true
-          cache: true
-      - if: matrix.needs_go
-        run: sudo apt-get update && sudo apt-get install -y tmux less clang
-      - name: Package manager
-        run: npm install --global npm@latest && npm --version
-      - name: CI reachability
-        run: node test/ci_reachability.cjs
-      - run: npm ci
-      - run: npx --no-install playwright install --with-deps ${{ matrix.browsers }}
-      - name: Browser versions
-        env:
-          BROWSERS: ${{ matrix.browsers }}
-        run: |
-          node <<'NODE'
-          const playwright = require('playwright');
-          console.log(`Playwright ${require('playwright/package.json').version}`);
-          const names = (process.env.BROWSERS || 'chromium webkit').trim().split(/\s+/);
-          (async () => {
-            for (const name of names) {
-              const browser = await playwright[name].launch({ headless: true });
-              try {
-                console.log(`${name} ${browser.version()}`);
-              } finally {
-                await browser.close();
-              }
-            }
-          })().catch(error => { console.error(error); process.exitCode = 1; });
-          NODE
+          browsers: ${{ matrix.browsers }}
+          needs_go: ${{ matrix.needs_go }}
       - run: ${{ matrix.command }}
+
+  ui-dashboard:
+    name: UI (Dashboard)
+    runs-on: ubuntu-latest
+    needs: [ui-dashboard-shards]
+    if: always()
+    steps:
+      - name: Verify Dashboard shards succeeded
+        env:
+          RESULT: ${{ needs.ui-dashboard-shards.result }}
+        run: test "$RESULT" = "success"
+
+  ui-terminal-shards:
+    name: UI (Terminal · ${{ matrix.name }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Core A
+            command: npm run test:browser:terminal:core:a
+            browsers: chromium webkit
+            needs_go: "false"
+          - name: Core B
+            command: npm run test:browser:terminal:core:b
+            browsers: chromium webkit
+            needs_go: "false"
+          - name: Slow Link Chromium
+            command: npm run test:slow-link-private-stack:chromium
+            browsers: chromium
+            needs_go: "true"
+          - name: Slow Link WebKit
+            command: npm run test:slow-link-private-stack:webkit
+            browsers: webkit
+            needs_go: "true"
+    defaults:
+      run:
+        working-directory: ui
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/setup-ui
+        with:
+          browsers: ${{ matrix.browsers }}
+          needs_go: ${{ matrix.needs_go }}
+      - run: ${{ matrix.command }}
+
+  ui-terminal:
+    name: UI (Terminal)
+    runs-on: ubuntu-latest
+    needs: [ui-terminal-shards]
+    if: always()
+    steps:
+      - name: Verify Terminal shards succeeded
+        env:
+          RESULT: ${{ needs.ui-terminal-shards.result }}
+        run: test "$RESULT" = "success"
+
+  ui-controls-shards:
+    name: UI (Controls · ${{ matrix.name }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Keys
+            command: npm run test:browser:controls:keys
+            browsers: chromium webkit
+            needs_go: "false"
+          - name: Clipboard Chromium
+            command: npm run test:clipboard-browser:chromium
+            browsers: chromium
+            needs_go: "false"
+          - name: Clipboard WebKit
+            command: npm run test:clipboard-browser:webkit
+            browsers: webkit
+            needs_go: "false"
+    defaults:
+      run:
+        working-directory: ui
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/setup-ui
+        with:
+          browsers: ${{ matrix.browsers }}
+          needs_go: ${{ matrix.needs_go }}
+      - run: ${{ matrix.command }}
+
+  ui-controls:
+    name: UI (Controls)
+    runs-on: ubuntu-latest
+    needs: [ui-controls-shards]
+    if: always()
+    steps:
+      - name: Verify Controls shards succeeded
+        env:
+          RESULT: ${{ needs.ui-controls-shards.result }}
+        run: test "$RESULT" = "success"
+
+  ui-workspace:
+    name: UI (Workspace)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: ui
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/setup-ui
+        with:
+          browsers: chromium webkit
+          needs_go: "true"
+      - run: npm run test:browser:workspace
       - name: Local runtime lifecycle
-        if: matrix.name == 'Workspace'
         run: bash ../scripts/local-runtime-test.sh
 
   deploy-checks:
