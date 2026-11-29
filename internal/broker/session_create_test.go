@@ -28,6 +28,7 @@ func readBrokerSource(t *testing.T, name string) string {
 // This exercises the lock directly rather than through tmux, so it stays fast and
 // deterministic; the tmux path is covered by the runtime tests.
 func TestCreateSerialisesCountThenCreate(t *testing.T) {
+	t.Parallel()
 	const cap = 20
 	var observed, created int
 	var mu sync.Mutex
@@ -63,6 +64,7 @@ func TestCreateSerialisesCountThenCreate(t *testing.T) {
 // The refusal codes are a closed set the front door maps to status codes, so an
 // unreviewed addition here silently becomes a 502 to the operator.
 func TestCreateRefusalCodesAreTheDocumentedSet(t *testing.T) {
+	t.Parallel()
 	source := readBrokerSource(t, "session_create.go")
 	for _, code := range []string{"not_permitted", "invalid_name", "at_capacity", "name_taken", "no_server", "server_unavailable", "create_failed"} {
 		if !strings.Contains(source, `refuse("`+code+`"`) && !strings.Contains(source, `"`+code+`"`) {

@@ -65,6 +65,7 @@ func admissionSmallEvents(t *testing.T, effects *UnifiedDevPaneEffects, key unif
 // admission budget, in whole events, and everything after it follows COMMIT
 // as the fewest LIVE frames the frame bound allows, not one frame per event.
 func TestUnifiedAdmissionReplayIsBoundedAndBacklogCoalesced(t *testing.T) {
+	t.Parallel()
 	effects, key := recordingReaderFixture(t, 0)
 	const count, size = 2000, 100
 	want := admissionSmallEvents(t, effects, key, "e", count, size)
@@ -104,6 +105,7 @@ func TestUnifiedAdmissionReplayIsBoundedAndBacklogCoalesced(t *testing.T) {
 // Coalescing never moves a committed geometry: the output run before it is
 // sent first, and the output after it starts a new frame.
 func TestUnifiedAdmissionBacklogKeepsGeometryBetweenOutput(t *testing.T) {
+	t.Parallel()
 	effects, key := recordingReaderFixture(t, 0)
 	const size = 100
 	// Half a frame of backlog before the geometry and a quarter frame after:
@@ -189,6 +191,7 @@ func (w *steppedWire) written() []terminal.FrameType {
 // return before the whole backlog is written, or the grant, and with it the
 // page's input, would overtake history the page has not received yet.
 func TestUnifiedAdmissionModeFollowsBacklog(t *testing.T) {
+	t.Parallel()
 	effects, key := recordingReaderFixture(t, 0)
 	admissionSmallEvents(t, effects, key, "m", 4*unifiedLiveFrameBytes/100, 100)
 	wire := &steppedWire{parked: make(chan struct{}), resume: make(chan struct{}), done: make(chan struct{})}

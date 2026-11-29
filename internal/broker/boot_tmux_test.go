@@ -166,7 +166,7 @@ func TestCreateRequiresRunningServerBeforeBirth(t *testing.T) {
 		t.Fatalf("stopped server offers creation: %+v", got)
 	}
 	d := &disposable{t: t, tmux: server, path: server.SocketPath}
-	d.run("new-session", "-d", "-s", "keeper", "sleep 600")
+	d.run("-f", "/dev/null", "new-session", "-d", "-s", "keeper", "sleep 600")
 	t.Cleanup(func() { _, _ = tmuxCombinedOutput(d.path, "kill-server") })
 	if got := s.inventoryServer(server, 10); got.Status != "ok" || !got.CanCreate {
 		t.Fatalf("running server does not offer creation: %+v", got)

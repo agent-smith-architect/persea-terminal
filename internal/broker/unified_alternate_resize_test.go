@@ -16,6 +16,7 @@ import (
 // All dimensions and coordinates here are measured against real tmux. The
 // saved display stays 80x24 while the active display takes the new geometry.
 func TestUnifiedAlternateResizedSavedScreen(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name                          string
 		columns, rows, savedX, savedY int

@@ -12,6 +12,7 @@ import (
 // Every kind of recording state keeps the supervisor at its working cadence;
 // only a provider holding none of it is idle.
 func TestRecordingSupervisionIdleCountsEveryRecordingOwner(t *testing.T) {
+	t.Parallel()
 	if !(&UnifiedDevPaneEffects{}).supervisionIdle() {
 		t.Fatal("an empty provider is not idle")
 	}
@@ -55,6 +56,7 @@ func TestRecordingSupervisionIdleCountsEveryRecordingOwner(t *testing.T) {
 // to its working interval when recording state appears, even unannounced, and
 // slows down again once that state is gone.
 func TestRecordingSupervisionSlowsWhenNothingIsRecorded(t *testing.T) {
+	t.Parallel()
 	const fast, idle = 2 * time.Millisecond, 100 * time.Millisecond
 	var ticks atomic.Int64
 	effects := &UnifiedDevPaneEffects{supervisionInterval: fast, supervisionIdleInterval: idle, supervisionTick: func() { ticks.Add(1) }}
@@ -103,6 +105,7 @@ func TestRecordingSupervisionSlowsWhenNothingIsRecorded(t *testing.T) {
 // A real provider returns to the idle cadence once its only recorded session
 // ends: every owner the supervisor watches is released.
 func TestRecordingSupervisionReturnsToIdleAfterTheSessionEnds(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("real tmux adoption lifecycle")
 	}

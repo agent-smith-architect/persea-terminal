@@ -11,6 +11,7 @@ import (
 )
 
 func TestRecordingTransientOwnerSurvivesEveryActualHolder(t *testing.T) {
+	t.Parallel()
 	budget := &recordingTransientBudget{limit: recordingUnitBytes + 1024}
 	owner, err := budget.acquire()
 	if err != nil {
@@ -42,6 +43,7 @@ func TestRecordingTransientOwnerSurvivesEveryActualHolder(t *testing.T) {
 }
 
 func TestRecordingFoundingPermitSurvivesCallerTimeout(t *testing.T) {
+	t.Parallel()
 	entered, release := make(chan struct{}), make(chan struct{})
 	fixture := newRecordingSettlementFixture(t, func(effects *UnifiedDevPaneEffects) {
 		effects.transients.limit = recordingUnitBytes + (1 << 20)
@@ -86,6 +88,7 @@ func TestRecordingFoundingPermitSurvivesCallerTimeout(t *testing.T) {
 }
 
 func TestRecordingTransientFoundingUnitsHaveIndependentCountBound(t *testing.T) {
+	t.Parallel()
 	budget := &recordingTransientBudget{}
 	owners := make([]*recordingUnitMemory, 0, recordingObserverUnitLimit)
 	for i := 0; i < recordingObserverUnitLimit; i++ {
@@ -124,6 +127,7 @@ func TestRecordingCaptureReservesBeforeBuilderGrowth(t *testing.T) {
 }
 
 func TestRecordingBirthPendingTinyReadsAndReaperSettlement(t *testing.T) {
+	t.Parallel()
 	budget := &recordingTransientBudget{}
 	owner, _ := budget.acquire()
 	birth := &unifiedDevBirth{memory: owner}
@@ -152,6 +156,7 @@ func TestRecordingBirthPendingTinyReadsAndReaperSettlement(t *testing.T) {
 }
 
 func TestRecordingRotationPendingCreditTransfersToConsumer(t *testing.T) {
+	t.Parallel()
 	budget := &recordingTransientBudget{}
 	owner, _ := budget.acquire()
 	pending := &unifiedRotationPending{memory: owner}

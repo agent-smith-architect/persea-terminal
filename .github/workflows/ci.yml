@@ -51,14 +51,44 @@ jobs:
         include:
           - name: Contracts
             command: npm test
-          - name: Dashboard
-            command: npm run test:browser:dashboard
-          - name: Terminal
-            command: npm run test:browser:terminal
-          - name: Controls
-            command: npm run test:browser:controls
+            browsers: chromium
+            needs_go: false
+          - name: Dashboard Core
+            command: npm run test:browser:dashboard:core
+            browsers: chromium webkit
+            needs_go: true
+          - name: Dashboard Flows
+            command: npm run test:browser:dashboard:flows
+            browsers: chromium webkit
+            needs_go: false
+          - name: Terminal Core
+            command: npm run test:browser:terminal:core
+            browsers: chromium webkit
+            needs_go: false
+          - name: Terminal Slow Link Chromium
+            command: npm run test:slow-link-private-stack:chromium
+            browsers: chromium
+            needs_go: true
+          - name: Terminal Slow Link WebKit
+            command: npm run test:slow-link-private-stack:webkit
+            browsers: webkit
+            needs_go: true
+          - name: Controls Keys
+            command: npm run test:browser:controls:keys
+            browsers: chromium webkit
+            needs_go: false
+          - name: Controls Clipboard Chromium
+            command: npm run test:clipboard-browser:chromium
+            browsers: chromium
+            needs_go: false
+          - name: Controls Clipboard WebKit
+            command: npm run test:clipboard-browser:webkit
+            browsers: webkit
+            needs_go: false
           - name: Workspace
             command: npm run test:browser:workspace
+            browsers: chromium webkit
+            needs_go: true
     defaults:
       run:
         working-directory: ui
@@ -71,23 +101,29 @@ jobs:
           cache: npm
           cache-dependency-path: ui/package-lock.json
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        if: matrix.needs_go
         with:
           go-version: stable
           check-latest: true
-      - run: sudo apt-get update && sudo apt-get install -y tmux less clang
+          cache: true
+      - if: matrix.needs_go
+        run: sudo apt-get update && sudo apt-get install -y tmux less clang
       - name: Package manager
         run: npm install --global npm@latest && npm --version
       - name: CI reachability
         run: node test/ci_reachability.cjs
       - run: npm ci
-      - run: npx --no-install playwright install --with-deps chromium webkit
+      - run: npx --no-install playwright install --with-deps ${{ matrix.browsers }}
       - name: Browser versions
+        env:
+          BROWSERS: ${{ matrix.browsers }}
         run: |
           node <<'NODE'
           const playwright = require('playwright');
           console.log(`Playwright ${require('playwright/package.json').version}`);
+          const names = (process.env.BROWSERS || 'chromium webkit').trim().split(/\s+/);
           (async () => {
-            for (const name of ['chromium', 'webkit']) {
+            for (const name of names) {
               const browser = await playwright[name].launch({ headless: true });
               try {
                 console.log(`${name} ${browser.version()}`);

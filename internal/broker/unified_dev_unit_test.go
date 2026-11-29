@@ -86,6 +86,7 @@ func unifiedDevTestBirth(t *testing.T, effects *UnifiedDevPaneEffects, server co
 // session from the active projection, cleans the pane routing map — and the
 // supervisor keeps running, proven by a successful rebirth on the same name.
 func TestUnifiedDevUnitDeathRunsDisconnectProtocol(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("real tmux unit lifecycle")
 	}
@@ -163,6 +164,7 @@ func TestUnifiedDevUnitDeathRunsDisconnectProtocol(t *testing.T) {
 // chunk onward before returning the error, because that remainder carries the
 // same connection's live pane bytes.
 func TestUnifiedDevCommandErrorConsumesDecodedRemainder(t *testing.T) {
+	t.Parallel()
 	chunk := []byte("%begin 100 1 0\n%error 100 1 0\n%output %7 live-after-error\n")
 	newFixture := func() (*UnifiedDevPaneEffects, *unifiedDevBirth) {
 		effects := &UnifiedDevPaneEffects{panes: map[string]*unifiedDevBirth{}}
@@ -225,6 +227,7 @@ func TestUnifiedDevCommandErrorConsumesDecodedRemainder(t *testing.T) {
 // neither waits for it nor evicts it. It stops copying to it, leaves what it
 // already owns queued, and leaves its consumer to catch up from the journal.
 func TestUnifiedDevPublishEventMovesWedgedSubscriberToCatchUp(t *testing.T) {
+	t.Parallel()
 	keyA := unifiedjournal.PaneKey{Server: "main", Session: "$1", ControlGeneration: 1, Window: "@1", Pane: "%1", Incarnation: "one"}
 	keyB := unifiedjournal.PaneKey{Server: "main", Session: "$2", ControlGeneration: 1, Window: "@2", Pane: "%2", Incarnation: "two"}
 	effects := &UnifiedDevPaneEffects{subscribers: map[unifiedjournal.PaneKey]map[*unifiedDevSubscriber]struct{}{}}

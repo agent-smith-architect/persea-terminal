@@ -59,6 +59,7 @@ func readSnapshotWire(t *testing.T, wire *bytes.Buffer) (proto.Control, []byte) 
 }
 
 func TestSnapshotActualTmuxHistoryFidelityAndDepth(t *testing.T) {
+	t.Parallel()
 	if _, err := exec.LookPath("tmux"); err != nil {
 		t.Skip("tmux unavailable")
 	}
@@ -158,6 +159,7 @@ func TestSnapshotActualTmuxHistoryFidelityAndDepth(t *testing.T) {
 }
 
 func TestSnapshotOverCapRequestIsNotTruncatedWithoutActualLoss(t *testing.T) {
+	t.Parallel()
 	if _, err := exec.LookPath("tmux"); err != nil {
 		t.Skip("tmux unavailable")
 	}
@@ -211,6 +213,7 @@ func TestSnapshotOverCapRequestIsNotTruncatedWithoutActualLoss(t *testing.T) {
 }
 
 func TestSnapshotRetainsDepthHistoryRowsPlusVisibleScreen(t *testing.T) {
+	t.Parallel()
 	if _, err := exec.LookPath("tmux"); err != nil {
 		t.Skip("tmux unavailable")
 	}
@@ -267,6 +270,7 @@ func TestSnapshotRetainsDepthHistoryRowsPlusVisibleScreen(t *testing.T) {
 }
 
 func TestSnapshotPaneMetadataMatchesCapturedPaneDuringActiveSwitches(t *testing.T) {
+	t.Parallel()
 	if _, err := exec.LookPath("tmux"); err != nil {
 		t.Skip("tmux unavailable")
 	}
@@ -334,12 +338,13 @@ func TestSnapshotPaneMetadataMatchesCapturedPaneDuringActiveSwitches(t *testing.
 }
 
 func TestGuardedSnapshotVanishedPaneFailsClosedAsStale(t *testing.T) {
+	t.Parallel()
 	if _, err := exec.LookPath("tmux"); err != nil {
 		t.Skip("tmux unavailable")
 	}
 	dir := shortTempDir(t)
 	socket := filepath.Join(dir, "vanished.sock")
-	tmuxTestCommand(t, socket, "new-session", "-d", "-s", "vanished", "exec sleep 600")
+	tmuxTestCommand(t, socket, "-f", "/dev/null", "new-session", "-d", "-s", "vanished", "exec sleep 600")
 	tmuxTestCommand(t, socket, "split-window", "-h", "-t", "=vanished:", "exec sleep 600")
 	t.Cleanup(func() { _ = exec.Command("tmux", "-S", socket, "kill-server").Run() })
 	server := config.TmuxServer{Label: "test", SocketPath: socket}

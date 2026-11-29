@@ -23,6 +23,7 @@ func setShadowOwner(t *testing.T, d *disposable, name, clientID string, ownerPID
 }
 
 func TestCleanupOrphanedShadowsRequiresExactDeadOwner(t *testing.T) {
+	t.Parallel()
 	d := newDisposable(t)
 	ownedNonce := strings.Repeat("a", attachmentNonceHexLength)
 	owned := attachmentShadowPrefix + ownedNonce
@@ -67,6 +68,7 @@ func TestCleanupOrphanedShadowsRequiresExactDeadOwner(t *testing.T) {
 }
 
 func TestCleanupOrphanedShadowsAllowsStoppedTmuxServer(t *testing.T) {
+	t.Parallel()
 	dir := shortTempDir(t)
 	cfg := config.Broker{Servers: []config.TmuxServer{{Label: "synthetic", SocketPath: dir + "/absent.sock"}}}
 	if err := cleanupOrphanedShadows(cfg); err != nil {
@@ -75,6 +77,7 @@ func TestCleanupOrphanedShadowsAllowsStoppedTmuxServer(t *testing.T) {
 }
 
 func TestOrphanOwnerLivenessUsesPIDAndStartTime(t *testing.T) {
+	t.Parallel()
 	self, err := (procProbe{}).Witness(context.Background(), os.Getpid())
 	if err != nil {
 		t.Fatal(err)
@@ -94,6 +97,7 @@ func TestOrphanOwnerLivenessUsesPIDAndStartTime(t *testing.T) {
 }
 
 func TestGuardedOrphanRemovalRejectsChangedIdentity(t *testing.T) {
+	t.Parallel()
 	for _, mutation := range []string{"marker", "window-count", "owner-pid"} {
 		t.Run(mutation, func(t *testing.T) {
 			d := newDisposable(t)
@@ -123,6 +127,7 @@ func TestGuardedOrphanRemovalRejectsChangedIdentity(t *testing.T) {
 }
 
 func TestConcurrentOrphanRemovalTreatsLostRaceAsSuccess(t *testing.T) {
+	t.Parallel()
 	d := newDisposable(t)
 	nonce := strings.Repeat("6", attachmentNonceHexLength)
 	name := attachmentShadowPrefix + nonce
@@ -155,6 +160,7 @@ func TestConcurrentOrphanRemovalTreatsLostRaceAsSuccess(t *testing.T) {
 }
 
 func TestRunReapsDeadOwnerBeforeOpeningBrokerSocket(t *testing.T) {
+	t.Parallel()
 	d := newDisposable(t)
 	nonce := strings.Repeat("9", attachmentNonceHexLength)
 	name := attachmentShadowPrefix + nonce

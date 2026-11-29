@@ -2099,11 +2099,13 @@ func indexString(values []string, want string) int {
 }
 
 func TestRetentionBatchingTwoArmNineteenWorkloadMatrix(t *testing.T) {
+	t.Parallel()
 	fixture := loadRetentionWorkloadFile(t)
 	for _, maxBytes := range []int{64 << 10, 256 << 10} {
 		for _, workload := range fixture.Workloads {
 			maxBytes, workload := maxBytes, workload
 			t.Run(fmt.Sprintf("%dk/%s", maxBytes>>10, workload.ID), func(t *testing.T) {
+				t.Parallel()
 				chunks := retentionWorkloadChunks(t, workload)
 				payload := bytes.Join(chunks, nil)
 				requireRetentionSHA(t, payload, workload.PayloadSHA256, "payload")

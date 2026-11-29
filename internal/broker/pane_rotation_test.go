@@ -326,6 +326,7 @@ func (fixture *rotationFixture) requireRetry(generation uint64) {
 }
 
 func TestPaneRotationN9FailureMatrixPreservesPredecessor(t *testing.T) {
+	t.Parallel()
 	checkpoints := []string{"provisional_creation", "bootstrap_append", "bootstrap_sync", "bootstrap_publication", "bootstrap_boundary"}
 	for _, checkpoint := range checkpoints {
 		for _, unitDeath := range []bool{false, true} {
@@ -422,6 +423,7 @@ func TestPaneRotationN9FailureMatrixPreservesPredecessor(t *testing.T) {
 }
 
 func TestPaneRotationAbortWithLiveSuccessorReferenceIsolatesFaultAndRefundsLifetime(t *testing.T) {
+	t.Parallel()
 	fixture := newRotationFixture(t)
 	next := fixture.next(2)
 	runtime := fixture.registry.retention
@@ -509,6 +511,7 @@ func TestPaneRotationAbortWithLiveSuccessorReferenceIsolatesFaultAndRefundsLifet
 }
 
 func TestPaneRotationBeginRejectsProviderSiblingWithoutAllocatingSuccessor(t *testing.T) {
+	t.Parallel()
 	fixture := newRotationFixture(t)
 	next := fixture.next(2)
 	sibling := fixture.previous
@@ -538,6 +541,7 @@ func TestPaneRotationBeginRejectsProviderSiblingWithoutAllocatingSuccessor(t *te
 }
 
 func TestPaneRotationHistoricalWitnessDoesNotBlockNextSinglePaneRotation(t *testing.T) {
+	t.Parallel()
 	fixture := newRotationFixture(t)
 	second := fixture.next(2)
 	secondReservation := fixture.materialize(second)
@@ -582,6 +586,7 @@ func TestPaneRotationHistoricalWitnessDoesNotBlockNextSinglePaneRotation(t *test
 }
 
 func TestPaneRotationN9ConsecutiveAbortsNeverStageWitnesses(t *testing.T) {
+	t.Parallel()
 	fixture := newRotationFixture(t)
 	before := append([]controlmode.PaneWitness(nil), fixture.unit.witnesses...)
 	for index := 0; index < 32; index++ {
@@ -600,6 +605,7 @@ func TestPaneRotationN9ConsecutiveAbortsNeverStageWitnesses(t *testing.T) {
 }
 
 func TestPaneRotationValidateThenInconsistencyFatallyReapsWithoutSwap(t *testing.T) {
+	t.Parallel()
 	fixture := newRotationFixture(t)
 	next := fixture.next(2)
 	reservation := fixture.materialize(next)
@@ -708,6 +714,7 @@ func (fixture *rotationFixture) assertFatalCommitEdgePreservesPredecessor(txn *p
 }
 
 func TestPaneRotationPostValidateProviderReapNeverInstallsSuccessor(t *testing.T) {
+	t.Parallel()
 	fixture := newRotationFixture(t)
 	next := fixture.next(2)
 	txn, reservation := validatedPaneRotation(t, fixture, next)
@@ -736,6 +743,7 @@ func TestPaneRotationPostValidateProviderReapNeverInstallsSuccessor(t *testing.T
 }
 
 func TestPaneRotationPostValidateSiblingDriftNeverPartiallyCommits(t *testing.T) {
+	t.Parallel()
 	fixture := newRotationFixture(t)
 	next := fixture.next(2)
 	txn, reservation := validatedPaneRotation(t, fixture, next)
@@ -776,6 +784,7 @@ func TestPaneRotationPostValidateSiblingDriftNeverPartiallyCommits(t *testing.T)
 }
 
 func TestPaneRotationFatalDispositionStopsEveryDownstreamMutation(t *testing.T) {
+	t.Parallel()
 	fixture := newRotationFixture(t)
 	next := fixture.next(2)
 	txn, reservation := validatedPaneRotation(t, fixture, next)
@@ -811,6 +820,7 @@ func TestPaneRotationFatalDispositionStopsEveryDownstreamMutation(t *testing.T) 
 }
 
 func TestPaneRotationLockContractLeavesSubscriberMutexOutsideStorageAndBoundary(t *testing.T) {
+	t.Parallel()
 	fixture := newRotationFixture(t)
 	next := fixture.next(2)
 	reservation := fixture.materialize(next)
@@ -857,6 +867,7 @@ func TestPaneRotationLockContractLeavesSubscriberMutexOutsideStorageAndBoundary(
 }
 
 func TestPaneRotationRejectsInvalidAndConcurrentTransactionsTyped(t *testing.T) {
+	t.Parallel()
 	fixture := newRotationFixture(t)
 	invalid := fixture.previous
 	invalid.Pane = "%other"

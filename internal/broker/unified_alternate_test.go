@@ -21,6 +21,7 @@ import (
 // Pin the two capture views on a real private server before using them as
 // reconstruction inputs. The pane waits on a file so no terminal input is needed.
 func TestUnifiedAlternateTmuxCaptureViews(t *testing.T) {
+	t.Parallel()
 	f := newAdoptionFixture(t, 4)
 	f.startPaneCommand(t, "capture-normal", "exec sleep 600")
 	quiet, err := tmuxCombinedOutput(f.disposable.path, "capture-pane", "-a", "-q", "-e", "-p", "-N", "-t", "capture-normal:")
@@ -66,6 +67,7 @@ func TestUnifiedAlternateTmuxCaptureViews(t *testing.T) {
 // a shrink: two distinct saved grids have identical public capture inputs.
 // Replay must still open both and restore the same explicit approximation.
 func TestUnifiedAlternateTmuxSavedGridCaptureLimit(t *testing.T) {
+	t.Parallel()
 	f := newAdoptionFixture(t, 4)
 	leave := filepath.Join(t.TempDir(), "leave")
 	var captures, restored []string
@@ -125,6 +127,7 @@ func TestUnifiedAlternateTmuxSavedGridCaptureLimit(t *testing.T) {
 }
 
 func TestUnifiedAlternateWithoutSavedCursor(t *testing.T) {
+	t.Parallel()
 	f := newAdoptionFixture(t, 4)
 	leave := filepath.Join(t.TempDir(), "leave")
 	session := f.startPaneCommand(t, "unsaved-cursor", `printf 'NORMAL\033[?1047h\033[2J\033[HALTERNATE\033[4;6H'; while [ ! -f `+shellQuote(leave)+` ]; do sleep 0.02; done; printf '\033[?1047l'; exec sleep 600`)
@@ -215,6 +218,7 @@ func assertAlternateReplay(t *testing.T, f *adoptionFixture, session string, key
 }
 
 func TestUnifiedAlternateReconstruction(t *testing.T) {
+	t.Parallel()
 	for _, operation := range []string{"adopt", "rotate", "refit", "refit-shrink"} {
 		t.Run(operation, func(t *testing.T) {
 			f := newAdoptionFixture(t, 4)
@@ -276,6 +280,7 @@ func TestUnifiedAlternateReconstruction(t *testing.T) {
 }
 
 func TestSynthesizeAdoptionAlternateState(t *testing.T) {
+	t.Parallel()
 	modes := adoptionModes{columns: 8, rows: 2, scrollBottom: 1, wrap: true, cursorVisible: true, tabs: []int{4}}
 	active := []string{"HISTORY", "ALT-TOP", "ALT-LAST"}
 	saved := adoptionAlternate{rows: []string{"NORMAL", "SAVED"}, cursorX: 2, cursorY: 1}
@@ -311,6 +316,7 @@ func TestSynthesizeAdoptionAlternateState(t *testing.T) {
 }
 
 func TestSynthesizeAdoptionAlternateCap(t *testing.T) {
+	t.Parallel()
 	modes := adoptionModes{columns: 80, rows: 2, scrollBottom: 1}
 	saved := adoptionAlternate{rows: []string{"NORMAL-TOP", "NORMAL-BOTTOM"}}
 	active := []string{strings.Repeat("h", adoptionBootstrapCapBytes), "ALT-TOP", "ALT-BOTTOM"}
@@ -357,6 +363,7 @@ func TestSynthesizeAdoptionAlternateCap(t *testing.T) {
 }
 
 func TestInitialAlternateCaptureDriftAndShape(t *testing.T) {
+	t.Parallel()
 	probe := "1 2000 3 0 1 1 1 2 1\n"
 	responses := []string{"42|control-mode\n", "", probe, "HISTORY\nALT-TOP\nALT-LAST\n", "NORMAL\nSAVED\n", "\x1b[\n", "1 0 0 0 0 1 0 0 0 0 0 0 1 8 2 4\n", probe}
 	bootstrap, geometry, _, err := parseInitialCapture(responses, 42, nil)

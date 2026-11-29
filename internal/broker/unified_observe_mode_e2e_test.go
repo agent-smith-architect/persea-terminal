@@ -20,6 +20,7 @@ import (
 // attachment's OBSERVE request must be answered with MODE OBSERVE, and it must
 // change nothing for the attachment that holds control.
 func TestUnifiedTerminalE2E1ObserveModeRequestIsAnsweredAndLeavesControl(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("real tmux unified terminal")
 	}

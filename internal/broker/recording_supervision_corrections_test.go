@@ -16,6 +16,7 @@ import (
 // its unit is still inside adoption and before process Kill reaches read EOF.
 // No process is needed: cutoff is authoritative state, independent of Wait/EOF.
 func TestRecordingSupervisionCorrectionCutoffBeforePublication(t *testing.T) {
+	t.Parallel()
 	for _, kind := range []recordingInitialKind{recordingInitialBirth, recordingInitialAdoption} {
 		for _, lateOwner := range []bool{false, true} {
 			t.Run(fmt.Sprintf("kind-%d/late-owner-%v", kind, lateOwner), func(t *testing.T) { testCutoffBeforePublication(t, kind, lateOwner) })
@@ -64,6 +65,7 @@ func testCutoffBeforePublication(t *testing.T, kind recordingInitialKind, lateOw
 }
 
 func TestRecordingSupervisionCorrectionLateRetirementAfterShutdown(t *testing.T) {
+	t.Parallel()
 	for _, stage := range []string{"classification", "admission"} {
 		t.Run(stage, func(t *testing.T) { testLateRetirementAfterShutdown(t, stage) })
 	}
@@ -161,6 +163,7 @@ func testLateRetirementAfterShutdown(t *testing.T, stage string) {
 // Initial publication is authoritative before the provider installs active[];
 // a later cutoff must find this exact generation and seal attached input.
 func TestRecordingSupervisionCorrectionPublicationBeforeRegistration(t *testing.T) {
+	t.Parallel()
 	_, registry, witness := newRecordingInitialFixture(t)
 	op := startRecordingInitialForTest(t, registry, witness, []byte("complete state"))
 	<-op.done
@@ -210,6 +213,7 @@ func TestRecordingSupervisionCorrectionPublicationBeforeRegistration(t *testing.
 }
 
 func TestRecordingSupervisionCorrectionRotationPublicationOrder(t *testing.T) {
+	t.Parallel()
 	for _, publishFirst := range []bool{false, true} {
 		t.Run(map[bool]string{false: "cutoff_first", true: "publication_first"}[publishFirst], func(t *testing.T) {
 			fixture := newRotationFixture(t)

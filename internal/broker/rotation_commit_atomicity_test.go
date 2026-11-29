@@ -106,6 +106,7 @@ func rotationAssertSuccessorOnly(t *testing.T, rotation *rotationRotation) {
 }
 
 func TestRotationDisconnectCannotReserveAcrossRotationCommit(t *testing.T) {
+	t.Parallel()
 	fixture := newRotationFixture(t)
 	rotation := rotationPrepareRotation(t, fixture)
 	var once sync.Once
@@ -133,6 +134,7 @@ func TestRotationDisconnectCannotReserveAcrossRotationCommit(t *testing.T) {
 }
 
 func TestRotationDisconnectRechecksAuthorityAfterReservation(t *testing.T) {
+	t.Parallel()
 	fixture := newRotationFixture(t)
 	rotation := rotationPrepareRotation(t, fixture)
 	var once sync.Once
@@ -150,6 +152,7 @@ func TestRotationDisconnectRechecksAuthorityAfterReservation(t *testing.T) {
 }
 
 func TestRotationCommitPublishesActiveAndClosesPredecessorSubscribers(t *testing.T) {
+	t.Parallel()
 	fixture := newRotationFixture(t)
 	oldKey := journalKey(fixture.previous)
 	subscribers := []*unifiedDevSubscriber{fixture.subscriber}
@@ -208,6 +211,7 @@ func TestRotationCommitPublishesActiveAndClosesPredecessorSubscribers(t *testing
 }
 
 func TestRotationAttachCannotObserveCommitInterior(t *testing.T) {
+	t.Parallel()
 	for _, edge := range []string{"after_install_before_close", "after_close_before_unlock"} {
 		t.Run(edge, func(t *testing.T) {
 			fixture := newRotationFixture(t)
@@ -252,6 +256,7 @@ func TestRotationAttachCannotObserveCommitInterior(t *testing.T) {
 }
 
 func TestRotationReapCannotObserveCommitInterior(t *testing.T) {
+	t.Parallel()
 	for _, edge := range []string{"after_install_before_close", "after_close_before_unlock"} {
 		t.Run(edge, func(t *testing.T) {
 			fixture := newRotationFixture(t)

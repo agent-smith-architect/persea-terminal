@@ -34,6 +34,7 @@ func closeOpeningForTest(open unifiedOpening) {
 //     journal cursor so subsequent resume requests continue seamlessly, and
 //  5. returns reader and copy accounting cleanly to baseline on close.
 func TestUnifiedCheckpointCompactsChurnAndTrimsHistory(t *testing.T) {
+	t.Parallel()
 	fixture := newAdoptionFixture(t, 4)
 	fixture.effects.checkpointMinBytes = -1 // allow checkpoint on small test journals
 	fixture.effects.checkpointTriggerBytes = 1 << 30
@@ -151,6 +152,7 @@ func TestUnifiedCheckpointCompactsChurnAndTrimsHistory(t *testing.T) {
 // open, and that DEC mode 2004 (bracketed paste) enabled before the checkpoint
 // is preserved in the synthesized checkpoint.
 func TestUnifiedCheckpointDeltaAndResumeContinuity(t *testing.T) {
+	t.Parallel()
 	fixture := newAdoptionFixture(t, 4)
 	fixture.effects.checkpointMinBytes = -1
 	fixture.effects.checkpointTriggerBytes = 1 << 30
@@ -212,6 +214,7 @@ func TestUnifiedCheckpointDeltaAndResumeContinuity(t *testing.T) {
 // automatic background checkpointing, alternate-screen fidelity, and that
 // generation rotation reclaims the predecessor checkpoint and its copy charge.
 func TestUnifiedCheckpointProactiveTriggerRotationCleanupAndAltScreen(t *testing.T) {
+	t.Parallel()
 	fixture := newAdoptionFixture(t, 4)
 	fixture.effects.checkpointMinBytes = -1
 	fixture.effects.checkpointTriggerBytes = 8 << 10
@@ -290,6 +293,7 @@ func TestUnifiedCheckpointProactiveTriggerRotationCleanupAndAltScreen(t *testing
 // session adopted with history_rows=0 never resurrects excluded pre-adoption
 // rows through a checkpoint when a cold opener requests history.
 func TestUnifiedCheckpointRespectsAdoptionExcludedHistoryBoundary(t *testing.T) {
+	t.Parallel()
 	fixture := newAdoptionFixture(t, 4)
 	fixture.effects.checkpointMinBytes = -1
 	fixture.effects.checkpointTriggerBytes = 1 << 30
@@ -348,6 +352,7 @@ func TestUnifiedCheckpointRespectsAdoptionExcludedHistoryBoundary(t *testing.T) 
 }
 
 func TestCheckpointCoversHistoryRespectsTmuxHistoryLimit(t *testing.T) {
+	t.Parallel()
 	// tmux's grid_collect_history evicts in ~10% batches, so a saturated
 	// 2000-line pane typically reports historySize=1977 (or 1800) < 2000.
 	rows2000 := make([]string, 2000+24)
@@ -376,6 +381,7 @@ func TestCheckpointCoversHistoryRespectsTmuxHistoryLimit(t *testing.T) {
 }
 
 func TestDecModeTrackerTracksSplitSequencesAndDeclinesUnsupportedModes(t *testing.T) {
+	t.Parallel()
 	var tr decModeTracker
 	// Split \x1b[?2004h across chunk boundaries.
 	tr.feed([]byte("hello\x1b[?"))
@@ -410,6 +416,7 @@ func TestDecModeTrackerTracksSplitSequencesAndDeclinesUnsupportedModes(t *testin
 }
 
 func TestParseCheckpointCaptureRejectsDriftAndFlowControlViolation(t *testing.T) {
+	t.Parallel()
 	// historySize historyLimit cursorX cursorY alternate panes windows savedX savedY
 	validProbe := "0 2000 0 0 0 1 1 0 0"
 	// 11 mode flags + scrollTop scrollBottom columns rows

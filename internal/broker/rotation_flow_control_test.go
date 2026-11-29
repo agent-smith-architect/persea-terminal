@@ -72,6 +72,7 @@ func rotationJournalDirectory(t *testing.T, root string) string {
 // after capacity has become single-use arms 4R, restores the complete pending
 // suffix once, and never retries BeginRotatedPane under a new key.
 func TestUnifiedRotationMaterializationFailureSingleAttemptAndRestoresOnce(t *testing.T) {
+	t.Parallel()
 	fixture := newAdoptionFixture(t, 4)
 	const marker = "MATERIALIZATION-FAILURE-PENDING-SUFFIX"
 	sessionID := fixture.startPaneCommand(t, "rotation-materialization-failure", `sh -c 'stty -echo; printf "MATERIALIZATION-FAILURE-PREFIX\n"; sleep 60'`)
@@ -135,6 +136,7 @@ func TestUnifiedRotationMaterializationFailureSingleAttemptAndRestoresOnce(t *te
 // be appended after the buffered flood exactly once, even when the control
 // record was split across reads.
 func TestUnifiedRotationPrePONROverflowRestoresSplitDecoderSuffixExactlyOnce(t *testing.T) {
+	t.Parallel()
 	fixture := newAdoptionFixture(t, 4)
 	sessionID := fixture.startPaneCommand(t, "rotation-split-overflow", `sh -c 'stty -echo; printf "SPLIT-OVERFLOW-PREFIX\n"; sleep 60'`)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -207,6 +209,7 @@ func TestUnifiedRotationPrePONROverflowRestoresSplitDecoderSuffixExactlyOnce(t *
 }
 
 func TestUnifiedRotationFlowControlTripwireBeforeAndAfterPONR(t *testing.T) {
+	t.Parallel()
 	signals := []controlmode.Event{
 		{Kind: controlmode.EventPause, Name: "pause"},
 		{Kind: controlmode.EventContinue, Name: "continue"},
@@ -326,6 +329,7 @@ func TestUnifiedRotationFlowControlTripwireBeforeAndAfterPONR(t *testing.T) {
 }
 
 func TestRotationBoundaryFailureDrainsPublishedEffectsBeforeRollback(t *testing.T) {
+	t.Parallel()
 	fixture := newAdoptionFixture(t, 4)
 	sessionID := fixture.startPaneCommand(t, "rotation-boundary-dispatch", `sh -c 'stty -echo; printf "ROTATION-BOUNDARY-DISPATCH\n"; sleep 60'`)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -400,6 +404,7 @@ func TestRotationBoundaryFailureDrainsPublishedEffectsBeforeRollback(t *testing.
 }
 
 func TestRotationBoundaryManagerFailureDrainsPublishedEffectsBeforeRollback(t *testing.T) {
+	t.Parallel()
 	fixture := newAdoptionFixture(t, 4)
 	sessionID := fixture.startPaneCommand(t, "rotation-boundary-manager-error", `sh -c 'stty -echo; printf "ROTATION-BOUNDARY-MANAGER-ERROR\n"; sleep 60'`)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -477,6 +482,7 @@ func TestRotationBoundaryManagerFailureDrainsPublishedEffectsBeforeRollback(t *t
 }
 
 func TestRotationDispatchFenceCloseOrdering(t *testing.T) {
+	t.Parallel()
 	for _, closeBeforeFence := range []bool{false, true} {
 		name := "accepted_fence_before_close"
 		if closeBeforeFence {
@@ -623,6 +629,7 @@ func TestRotationDispatchFenceCloseOrdering(t *testing.T) {
 }
 
 func TestRejectedOutputCloseAdmissionIsManagerOwned(t *testing.T) {
+	t.Parallel()
 	for _, closeBeforeAdmission := range []bool{false, true} {
 		name := "accepted_before_close"
 		if closeBeforeAdmission {
@@ -821,6 +828,7 @@ func exerciseRotationBoundaryDecoderPath(ctx context.Context, unit *unifiedDevUn
 }
 
 func TestRotationBoundaryFailureWaitsForSubmittedBoundary(t *testing.T) {
+	t.Parallel()
 	for _, test := range []struct {
 		name  string
 		hook  bool
@@ -860,6 +868,7 @@ func TestRotationBoundaryFailureWaitsForSubmittedBoundary(t *testing.T) {
 }
 
 func TestUnifiedRotationUnitDeathAtEverySequenceEdgeCanRestart(t *testing.T) {
+	t.Parallel()
 	edges := []string{
 		"capacity_reserved", "before_composite_write", "holder_flipped",
 		"successor_owner_held", "successor_materialized", "bootstrap_durable",
@@ -920,6 +929,7 @@ func TestUnifiedRotationUnitDeathAtEverySequenceEdgeCanRestart(t *testing.T) {
 // wedged on the triggering write, is cut once, then one re-mint reconstructs
 // that event and receives the post-reconnect sentinel once.
 func TestUnifiedRotationSixAttachmentTransportShape(t *testing.T) {
+	t.Parallel()
 	fixture := newAdoptionFixture(t, 8)
 	const sessionName = "rotation-six-attachments"
 	sessionID := fixture.startPaneCommand(t, sessionName, `sh -c 'stty -echo; while IFS= read -r line; do printf "%s\n" "$line"; done'`)

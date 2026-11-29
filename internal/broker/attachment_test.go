@@ -11,6 +11,7 @@ import (
 )
 
 func TestDelayedPTYUnexpectedEOFIsFaultAndCleanupEOFIsNot(t *testing.T) {
+	t.Parallel()
 	unexpected := newDelayedPTY()
 	faults := make(chan error, 1)
 	unexpected.setConsumer(func([]byte) error { return nil }, func(err error) { faults <- err })
@@ -51,6 +52,7 @@ func TestDelayedPTYUnexpectedEOFIsFaultAndCleanupEOFIsNot(t *testing.T) {
 }
 
 func TestCleanupWrongIDsPreservesExactOwner(t *testing.T) {
+	t.Parallel()
 	witness, err := (procProbe{}).Witness(context.Background(), os.Getpid())
 	if err != nil {
 		t.Fatal(err)
@@ -70,6 +72,7 @@ func TestCleanupWrongIDsPreservesExactOwner(t *testing.T) {
 }
 
 func TestDistinctSessionsOnOneBootHaveDistinctOpaqueSourceIDs(t *testing.T) {
+	t.Parallel()
 	d := newDisposable(t)
 	d.run("new-session", "-d", "-s", "beta", "sleep", "600")
 	inc, err := incarnation(d.tmux)
@@ -90,6 +93,7 @@ func TestDistinctSessionsOnOneBootHaveDistinctOpaqueSourceIDs(t *testing.T) {
 }
 
 func TestExplicitResizeIsExactSinglePaneAndSplitPaneFailsWithoutMutation(t *testing.T) {
+	t.Parallel()
 	d := newDisposable(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()

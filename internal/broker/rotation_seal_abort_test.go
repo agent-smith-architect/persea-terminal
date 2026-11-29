@@ -31,6 +31,7 @@ func (fixture *rotationFixture) sealPredecessor(t *testing.T) {
 // markSealed must not be able to settle the transaction as "aborted" and
 // leave the predecessor admitted-and-routable over a retired generation.
 func TestRotationAbortAfterSealIsNotARollback(t *testing.T) {
+	t.Parallel()
 	fixture := newRotationFixture(t)
 	next := fixture.next(2)
 	reservation := fixture.materialize(next)
@@ -80,6 +81,7 @@ func TestRotationAbortAfterSealIsNotARollback(t *testing.T) {
 }
 
 func TestRotationAbortImmediatelyBeforeSealSettlesOnce(t *testing.T) {
+	t.Parallel()
 	fixture := newRotationFixture(t)
 	next := fixture.next(2)
 	reservation := fixture.materialize(next)
@@ -105,6 +107,7 @@ func TestRotationAbortImmediatelyBeforeSealSettlesOnce(t *testing.T) {
 // later admission of the same key would be deleted underneath the admitted
 // pane when the held reference settles.
 func TestRotationAbandonedSuccessorCannotBeReadmitted(t *testing.T) {
+	t.Parallel()
 	fixture := newRotationFixture(t)
 	usage := func() [5]int64 {
 		fixture.registry.retention.mu.Lock()
@@ -211,6 +214,7 @@ func TestRotationAbandonedSuccessorCannotBeReadmitted(t *testing.T) {
 // predecessor still admitted, the post-seal predicate must refuse rather
 // than install over a live predecessor generation as if it were retired.
 func TestRotationMarkSealedWithoutSealDoesNotRelaxCommit(t *testing.T) {
+	t.Parallel()
 	fixture := newRotationFixture(t)
 	next := fixture.next(2)
 	reservation := fixture.materialize(next)
@@ -242,6 +246,7 @@ func TestRotationMarkSealedWithoutSealDoesNotRelaxCommit(t *testing.T) {
 // produce) re-materializes unknown old-key payload. It must fail locally
 // rather than broadening the post-seal predecessor predicate.
 func TestRotationStalePredecessorObservationAfterSeal(t *testing.T) {
+	t.Parallel()
 	fixture := newRotationFixture(t)
 	other := controlmode.PaneWitness{
 		Session: controlmode.SessionWitness{Server: "main", Session: "$rotation-other", ControlGeneration: 1},

@@ -18,6 +18,7 @@ import (
 // full socket; a pong written from the read loop would wait behind that
 // writer, and so would the next input frame.
 func TestUnifiedAttachmentPingDoesNotStallInputBehindParkedOutput(t *testing.T) {
+	t.Parallel()
 	f := newRecordingSettlementFixture(t, func(*UnifiedDevPaneEffects) {})
 	session := f.startPaneCommand(t, "ping-fence", "exec /bin/sh")
 	if _, err := f.effects.AdoptSession(context.Background(), session); err != nil {

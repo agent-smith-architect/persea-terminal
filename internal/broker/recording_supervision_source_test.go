@@ -21,6 +21,7 @@ import (
 // A completed producer receipt and captured tail marker precede each recovery
 // sample. RSS alone cannot distinguish live output from allocator retention.
 func TestRecordingSupervisionSourceStallRecovery(t *testing.T) {
+	t.Parallel()
 	if os.Getenv("PERSEA_RECORDING_SOURCE_STALL") != "1" {
 		t.Skip("private source stall/recovery memory gate")
 	}

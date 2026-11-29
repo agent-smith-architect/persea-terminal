@@ -14,6 +14,7 @@ import (
 )
 
 func TestRecordingSupervisionHeldOwnerCutoff(t *testing.T) {
+	t.Parallel()
 	for _, stage := range []string{"append", "sync", "commit", "callback"} {
 		t.Run(stage, func(t *testing.T) {
 			realm := openRetentionRealm(t, "supervise-"+stage)
@@ -88,6 +89,7 @@ func TestRecordingSupervisionHeldOwnerCutoff(t *testing.T) {
 }
 
 func TestRecordingSupervisionPressureIndependent(t *testing.T) {
+	t.Parallel()
 	realm := openRetentionRealm(t, "pressure-independent")
 	effects := &UnifiedDevPaneEffects{realm: realm}
 	effects.journalMu.publish = effects.publishPressure
@@ -113,6 +115,7 @@ func TestRecordingSupervisionPressureIndependent(t *testing.T) {
 }
 
 func TestRecordingSupervisionLifecycleSlot(t *testing.T) {
+	t.Parallel()
 	entered, release := make(chan struct{}), make(chan struct{})
 	var once sync.Once
 	effects := &UnifiedDevPaneEffects{
@@ -193,6 +196,7 @@ func TestRecordingSupervisionLifecycleSlot(t *testing.T) {
 }
 
 func TestRecordingSupervisionIdleAndProgressHealthy(t *testing.T) {
+	t.Parallel()
 	realm := openRetentionRealm(t, "healthy-progress")
 	shadow := &retentionShadowEffects{realm: realm, maxBytes: 64 << 10, maxDelay: 16 * time.Millisecond, clock: newRetentionManualClock()}
 	registry := newPaneRegistry(shadow)
@@ -224,6 +228,7 @@ func TestRecordingSupervisionIdleAndProgressHealthy(t *testing.T) {
 }
 
 func TestRecordingSupervisionReservationBound(t *testing.T) {
+	t.Parallel()
 	size := unsafe.Sizeof(retentionReservation{})
 	if size > 96 {
 		t.Fatalf("reservation shape needs worksheet requalification: size=%d", size)
@@ -241,6 +246,7 @@ func BenchmarkRecordingSupervisionReservation(b *testing.B) {
 }
 
 func TestRecordingSupervisionRetainedExitAfterOwnerRemoval(t *testing.T) {
+	t.Parallel()
 	realm := openRetentionRealm(t, "exit-dispatch-held")
 	entered, release := make(chan struct{}), make(chan struct{})
 	var enteredOnce sync.Once

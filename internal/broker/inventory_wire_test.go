@@ -31,6 +31,7 @@ func inventoryWireResult(t *testing.T, s *Server) proto.Control {
 }
 
 func TestInventoryOmitsInternalRowsOnWire(t *testing.T) {
+	t.Parallel()
 	d := newDisposable(t)
 	d.run("rename-session", "-t", "alpha", "zz-live")
 	if _, err := incarnation(d.tmux); err != nil {
@@ -50,6 +51,7 @@ func TestInventoryOmitsInternalRowsOnWire(t *testing.T) {
 }
 
 func TestInventoryWireBudgetTruncatesAffectedServers(t *testing.T) {
+	t.Parallel()
 	ordinary, first, second := newDisposable(t), newDisposable(t), newDisposable(t)
 	ordinary.tmux.Label, first.tmux.Label, second.tmux.Label = "ordinary", "first", "second"
 	for _, d := range []*disposable{first, second} {
@@ -74,6 +76,7 @@ func TestInventoryWireBudgetTruncatesAffectedServers(t *testing.T) {
 }
 
 func TestInventoryWireBudgetIncludesMetadata(t *testing.T) {
+	t.Parallel()
 	servers := make([]proto.ServerInventory, 64)
 	for i := range servers {
 		servers[i] = proto.ServerInventory{Label: fmt.Sprintf("server-%02d-%s", i, strings.Repeat("s", 54)), Status: "error", Error: strings.Repeat("<&>", 1000)}

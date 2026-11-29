@@ -48,6 +48,7 @@ func TestRecordingReaderSnapshotAdmissionPrecedesCopy(t *testing.T) {
 }
 
 func TestRecordingReaderCancellationDoesNotSettleSnapshot(t *testing.T) {
+	t.Parallel()
 	effects, key := recordingReaderFixture(t, 2<<20)
 	events, _, tail, cancel, err := effects.openSnapshotTail(key.Session)
 	if err != nil {
@@ -80,6 +81,7 @@ func TestRecordingReaderCancellationDoesNotSettleSnapshot(t *testing.T) {
 }
 
 func TestRecordingReaderFullQueuesAndInflightWritesRetainOwnership(t *testing.T) {
+	t.Parallel()
 	effects, key := recordingReaderFixture(t, 0)
 	const readers = 16
 	tails := make([]*unifiedDevSubscriber, readers)
@@ -142,6 +144,7 @@ func TestRecordingReaderFullQueuesAndInflightWritesRetainOwnership(t *testing.T)
 
 // Small records and geometry consume their allocations, including node overhead.
 func TestRecordingTailAbsorbsSmallRecordsUpToTheByteBound(t *testing.T) {
+	t.Parallel()
 	effects, key := recordingReaderFixture(t, 0)
 	_, _, tail, cancel, err := effects.openSnapshotTail(key.Session)
 	if err != nil {
@@ -175,6 +178,7 @@ func TestRecordingTailAbsorbsSmallRecordsUpToTheByteBound(t *testing.T) {
 }
 
 func TestRecordingTailSequenceGapIsNamed(t *testing.T) {
+	t.Parallel()
 	effects, key := recordingReaderFixture(t, 0)
 	_, _, tail, cancel, err := effects.openSnapshotTail(key.Session)
 	if err != nil {
@@ -190,12 +194,14 @@ func TestRecordingTailSequenceGapIsNamed(t *testing.T) {
 
 // Pointer-bearing allocations include the allocator header before rounding.
 func TestRecordingTailNodeBytesCoverAllocation(t *testing.T) {
+	t.Parallel()
 	if got := unifiedjournal.AllocationCharge(int64(unsafe.Sizeof(recordingTailNode{})) + 8); got != recordingTailNodeBytes {
 		t.Fatalf("node allocation=%d charge=%d", got, recordingTailNodeBytes)
 	}
 }
 
 func TestRecordingTailPreservesSmallRecordAndGeometryOrder(t *testing.T) {
+	t.Parallel()
 	effects, key := recordingReaderFixture(t, 0)
 	_, _, tail, cancel, err := effects.openSnapshotTail(key.Session)
 	if err != nil {
@@ -248,6 +254,7 @@ func TestRecordingTailPreservesSmallRecordAndGeometryOrder(t *testing.T) {
 }
 
 func TestRecordingReaderCountAndGuaranteedFirstEvent(t *testing.T) {
+	t.Parallel()
 	var budget recordingReaderBudget
 	leases := make([]*recordingReaderLease, 0, recordingReaderLimit)
 	for i := 0; i < recordingReaderLimit; i++ {
@@ -289,6 +296,7 @@ func (wire *recordingHeldWire) Write(p []byte) (int, error) {
 }
 
 func TestRecordingReaderBacklogChargeSurvivesBlockedWriteAndCancel(t *testing.T) {
+	t.Parallel()
 	effects, key := recordingReaderFixture(t, 512<<10)
 	wire := &recordingHeldWire{entered: make(chan struct{}), release: make(chan struct{})}
 	var releaseOnce sync.Once
@@ -330,6 +338,7 @@ func TestRecordingReaderBacklogChargeSurvivesBlockedWriteAndCancel(t *testing.T)
 }
 
 func TestRecordingReaderLiveWriteCannotRefundAtDequeue(t *testing.T) {
+	t.Parallel()
 	effects, key := recordingReaderFixture(t, 0)
 	wire := &recordingHeldWire{entered: make(chan struct{}), release: make(chan struct{})}
 	var releaseOnce sync.Once
@@ -367,6 +376,7 @@ func TestRecordingReaderLiveWriteCannotRefundAtDequeue(t *testing.T) {
 }
 
 func TestRecordingReaderZeroByteEventsStillOwnBytes(t *testing.T) {
+	t.Parallel()
 	effects, key := recordingReaderFixture(t, 0)
 	_, _, tail, cancel, err := effects.openSnapshotTail(key.Session)
 	if err != nil {
@@ -400,6 +410,7 @@ func TestRecordingReaderZeroByteEventsStillOwnBytes(t *testing.T) {
 }
 
 func TestRecordingReaderOldSnapshotOutlivesGeneration(t *testing.T) {
+	t.Parallel()
 	effects, key := recordingReaderFixture(t, 2<<20)
 	snapshot, _, tail, cancel, err := effects.openSnapshotTail(key.Session)
 	if err != nil {
@@ -427,6 +438,7 @@ func TestRecordingReaderOldSnapshotOutlivesGeneration(t *testing.T) {
 }
 
 func TestRecordingProductionWriterRequiresExactAdmittedOwner(t *testing.T) {
+	t.Parallel()
 	effects, key := recordingReaderFixture(t, 0)
 	trial := effects.initialObserver().recordingRegistry().retention
 	// Exercise the manager-owned adapter after its goroutine has settled.

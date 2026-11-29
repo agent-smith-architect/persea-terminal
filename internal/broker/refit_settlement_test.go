@@ -22,6 +22,7 @@ import (
 // possible successor generation and its charge to remain until authoritative
 // source reconciliation; transport loss alone cannot queue successor cleanup.
 func TestRefitSettlementPostRegistryTransportLossRetainsUncertainSuccessor(t *testing.T) {
+	t.Parallel()
 	fixture := newAdoptionFixture(t, 4)
 	sessionID := fixture.startPaneCommand(t, "refit-post-registry-loss", `sh -c 'stty -echo; printf "REFIT-POST-REGISTRY\n"; while :; do sleep 1; done'`)
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
@@ -98,6 +99,7 @@ func TestRefitSettlementPostRegistryTransportLossRetainsUncertainSuccessor(t *te
 // validation, even though the recomputed incarnation now describes the
 // changed-width successor.
 func TestRefitSettlementRevalidatedExactRetryFindsSettledOperation(t *testing.T) {
+	t.Parallel()
 	fixture := newAdoptionFixture(t, 4)
 	sessionID := fixture.startPaneCommand(t, "refit-revalidated-retry", `sh -c 'stty -echo; while :; do sleep 1; done'`)
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
@@ -139,6 +141,7 @@ func TestRefitSettlementRevalidatedExactRetryFindsSettledOperation(t *testing.T)
 // exact/ambiguous cases must not elect durable cleanup; proved gone/replacement
 // cases must converge through success, ENOENT and a retryable unlink failure.
 func TestRefitSettlementRealDispositionAndUnlinkMatrix(t *testing.T) {
+	t.Parallel()
 	type dispositionCase struct {
 		name       string
 		uncertain  bool
@@ -401,6 +404,7 @@ func TestRefitSettlementRealDispositionAndUnlinkMatrix(t *testing.T) {
 // owner disappearance. The late terminal callback must not recreate that
 // already-refunded runtime lifetime merely to report the same source failure.
 func TestRefitSettlementLatePredecessorFaultDoesNotRecreateRetiredLifetime(t *testing.T) {
+	t.Parallel()
 	for _, unlinkMode := range []string{"success", "eio"} {
 		t.Run(unlinkMode, func(t *testing.T) {
 
@@ -502,6 +506,7 @@ func TestRefitSettlementLatePredecessorFaultDoesNotRecreateRetiredLifetime(t *te
 // Complete the real initial cleanup before allowing the late driver Fatal to
 // run, rather than relying on a fast hosted runner to win that ordering.
 func TestRefitSettlementSettledSuccessorCannotBeFaultedAgain(t *testing.T) {
+	t.Parallel()
 	for _, site := range []string{"fatal", "commit", "committed"} {
 		for _, unlinkMode := range []string{"success", "eio"} {
 			t.Run(site+"/"+unlinkMode, func(t *testing.T) {

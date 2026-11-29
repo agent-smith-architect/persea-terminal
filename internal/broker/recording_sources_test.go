@@ -19,6 +19,7 @@ func sourceReservationRuntime() *retentionTrialRuntime {
 }
 
 func TestRecordingSourceIdentityUsesExactHostFacts(t *testing.T) {
+	t.Parallel()
 	witness := retentionWitness("%1", "opaque-a")
 	source := recordingSourceForTest(witness)
 	base, err := recordingSourceIdentity("realm", "test", source)
@@ -69,6 +70,7 @@ func TestRecordingSourceIdentityUsesExactHostFacts(t *testing.T) {
 }
 
 func TestRecordingSourceCreditsSpanHeldGenerations(t *testing.T) {
+	t.Parallel()
 	runtime := sourceReservationRuntime()
 	witness := retentionWitness("%1", "old")
 	first, source := journalKey(witness), recordingSourceForTest(witness)
@@ -115,6 +117,7 @@ func TestRecordingSourceCreditsSpanHeldGenerations(t *testing.T) {
 }
 
 func TestRecordingSourceProvisionalBindingAndReplacement(t *testing.T) {
+	t.Parallel()
 	runtime := sourceReservationRuntime()
 	witness := retentionWitness("%1", "old")
 	key, source := journalKey(witness), recordingSourceForTest(witness)
@@ -156,6 +159,7 @@ func TestRecordingSourceProvisionalBindingAndReplacement(t *testing.T) {
 }
 
 func TestRecordingSourceAccountWaitsForManagerAfterFastDispatch(t *testing.T) {
+	t.Parallel()
 	runtime := sourceReservationRuntime()
 	witness := retentionWitness("%fast", "fast-dispatch")
 	key := journalKey(witness)

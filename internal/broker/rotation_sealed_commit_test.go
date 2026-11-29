@@ -14,6 +14,7 @@ import (
 // predecessor generation; if it does, every real rotation takes the
 // fatal path.
 func TestRotationCommitSucceedsAfterPredecessorSeal(t *testing.T) {
+	t.Parallel()
 	fixture := newRotationFixture(t)
 	next := fixture.next(2)
 	reservation := fixture.materialize(next)

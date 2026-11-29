@@ -15,6 +15,7 @@ import (
 // explicitly and requires snapshot readiness authority to remain available
 // while durable retirement is waiting for journalMu.
 func TestRecordingStaleCancellationReleasesAuthorityBeforeDurableIO(t *testing.T) {
+	t.Parallel()
 	effects, registry, witness := newRecordingInitialFixture(t)
 	commitRecordingInitialForTest(t, registry, witness, nil)
 	runtime, key := registry.retention, journalKey(witness)

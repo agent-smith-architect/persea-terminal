@@ -12,6 +12,7 @@ import (
 )
 
 func TestGuardedSnapshotArgvUsesEscapesDepthAndExactID(t *testing.T) {
+	t.Parallel()
 	server := config.TmuxServer{Label: "main", SocketName: "disposable"}
 	authority := proto.Authority{BootID: "boot", ServerPID: 123, ServerStart: 456, SessionID: "$7"}
 	argv, err := guardedSnapshotArgv(server, authority, "%9", 5000, "PERSEA_nonce_META", "PERSEA_nonce_STALE")
@@ -34,6 +35,7 @@ func TestGuardedSnapshotArgvUsesEscapesDepthAndExactID(t *testing.T) {
 }
 
 func TestIncarnationConditionServerStartMismatchIsTerminal(t *testing.T) {
+	t.Parallel()
 	authority := proto.Authority{
 		BootID:      "boot",
 		ServerPID:   123,
@@ -48,6 +50,7 @@ func TestIncarnationConditionServerStartMismatchIsTerminal(t *testing.T) {
 }
 
 func TestSnapshotChunksReassembleAndRespectFrameCap(t *testing.T) {
+	t.Parallel()
 	payload := []byte(strings.Repeat("line-0123456789\n", 9000))
 	var wire bytes.Buffer
 	writer := &lockedWriter{w: &wire}
@@ -71,6 +74,7 @@ func TestSnapshotChunksReassembleAndRespectFrameCap(t *testing.T) {
 }
 
 func TestSnapshotTailBufferAndBoundsPreserveTailLineBoundary(t *testing.T) {
+	t.Parallel()
 	var tail tailLimitedBuffer
 	tail.max = 64
 	input := []byte(strings.Repeat("prefix-line\n", 20) + "FINAL\n")
@@ -84,6 +88,7 @@ func TestSnapshotTailBufferAndBoundsPreserveTailLineBoundary(t *testing.T) {
 }
 
 func TestControlInputIsByteTransparent(t *testing.T) {
+	t.Parallel()
 	payload := []byte{'x', '\r', 0x03, 0x1b, '[', 'A', '\t', 0x02, 'd'}
 	var out bytes.Buffer
 	if err := writeInput("control", &out, payload); err != nil {
@@ -95,6 +100,7 @@ func TestControlInputIsByteTransparent(t *testing.T) {
 }
 
 func TestEffectiveSnapshotDepthDefaultsAndClamps(t *testing.T) {
+	t.Parallel()
 	if SnapshotDefaultDepth == SnapshotLineLimit {
 		t.Fatal("snapshot default regressed to the line cap")
 	}
@@ -108,6 +114,7 @@ func TestEffectiveSnapshotDepthDefaultsAndClamps(t *testing.T) {
 // exec copies a non-file Stdout with io.Copy, which prefers a ReaderFrom over
 // Write. The caps must hold on that path, not only for direct Write calls.
 func TestTmuxOutputBuffersKeepTheirCapsBehindExec(t *testing.T) {
+	t.Parallel()
 	const capBytes = 1 << 20
 	// Patterned output larger than the cap, arriving in many pipe writes, so
 	// the kept bytes show which end of the output was kept.

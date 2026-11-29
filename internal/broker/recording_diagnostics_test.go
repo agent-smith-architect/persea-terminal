@@ -7,6 +7,7 @@ import (
 )
 
 func TestRecordingDiagnosticValuesAndHeldCallbackSettlement(t *testing.T) {
+	t.Parallel()
 	barrier, releaseBarrier := make(chan struct{}), make(chan struct{})
 	callback, releaseCallback := make(chan struct{}), make(chan struct{})
 	var barrierOnce, callbackOnce sync.Once

@@ -12,6 +12,7 @@ import (
 )
 
 func TestInventoryReportsPaneFactsAndNewlineTabPath(t *testing.T) {
+	t.Parallel()
 	d := newDisposable(t)
 	d.tmux.Label = "main"
 	weirdDir := filepath.Join(t.TempDir(), "dir\nwith\tnewline\tand\ttab")
@@ -58,6 +59,7 @@ func TestInventoryReportsPaneFactsAndNewlineTabPath(t *testing.T) {
 }
 
 func TestGuardedAgentInputMatchesGuardsAndDeliversBytes(t *testing.T) {
+	t.Parallel()
 	d := newDisposable(t)
 	d.tmux.Label = "main"
 	d.run("new-session", "-d", "-s", "worker", "sh")

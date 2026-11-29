@@ -4,6 +4,20 @@ Notable user-facing changes are recorded here. Releases use [Semantic Versioning
 
 ## Unreleased
 
+## 0.1.30 — 2026-11-29
+
+### Changed
+
+- **Compact TTL hint on inserted staged file/image paths:** When inserting one or more staged files or images from the composer (`⊕` picker, clipboard paste, or terminal drag-and-drop), Persea Terminal now appends a space-separated remaining-TTL tag (for example `[temp, ~6h TTL]`, `[temp, ~45m TTL]`, or `[temp, under 1m TTL]`, anchored to server time via the HTTP `Date` header and using the earliest remaining expiry in a multi-file batch) so coding agents receiving the path know the staged copy is temporary and should copy it elsewhere if they need to keep it — while preserving space-delimited path tokenization, single-line normalization, and text-only `Restore`.
+- **Faster CI and local deploy velocity:**
+  - Isolated disposable Go test tmux servers with `-f /dev/null`, replaced an O(N²) fixture marshal loop in `TestAliasByteLimitEvictsOldestDetachedOnDisk`, and enabled `t.Parallel()` across audited isolated tests in `internal/broker` and `internal/frontdoor`.
+  - Deduplicated `deploy/install.sh` to run one `go test -race ./...` pass instead of running the Go test suite twice back-to-back, preserving the clean ephemeral sandbox and full pre-activation test gate with zero persistent build caches.
+  - Balanced the CI browser matrix into parallel shards (`Dashboard Core`/`Flows`, `Terminal Core`/`Slow Link Chromium`/`WebKit`, `Controls Keys`/`Clipboard Chromium`/`WebKit`, `Contracts`, and `Workspace`), parallelized dual-engine runs inside `test:dashboard-redesign-browser`, `test:keybar-repeat-browser`, and `test:width-refit-private-stack`, and scoped per-lane Go/tmux/browser installs strictly to the lanes that use them (keeping `release.yml` and `ci_reachability.cjs` in exact parity).
+
+### Testing notes
+
+- Verified full Go race suite (`CGO_ENABLED=1 CC=/usr/bin/clang go test -race ./...`), `go vet ./...`, deploy tooling tests (`host-config-test.py`, `hermetic-deploy-test.sh`), UI contracts (`npm test` including composer TTL unit and Chromium geometry browser tests), `ci_reachability.cjs`, and parallel Chromium + WebKit browser runs.
+
 ## 0.1.29 — 2026-11-29
 
 ### Added

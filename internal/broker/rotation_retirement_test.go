@@ -25,6 +25,7 @@ func rotationRuntimeLedger(runtime *retentionTrialRuntime) rotationLedger {
 }
 
 func TestRotationAbortRefusedAfterRealSealWithoutMarkSealed(t *testing.T) {
+	t.Parallel()
 	for _, boundaryError := range []bool{false, true} {
 		t.Run(map[bool]string{false: "settled", true: "boundary_error"}[boundaryError], func(t *testing.T) {
 			fixture := newRotationFixture(t)
@@ -99,6 +100,7 @@ func TestRotationAbortRefusedAfterRealSealWithoutMarkSealed(t *testing.T) {
 }
 
 func TestRotationAbandonedSuccessorRejectsEveryIngress(t *testing.T) {
+	t.Parallel()
 	fixture := newRotationFixture(t)
 	baseline := rotationRuntimeLedger(fixture.registry.retention)
 	next := fixture.next(2)
@@ -225,6 +227,7 @@ func rotationCommitRotation(t *testing.T, fixture *rotationFixture, previous, ne
 }
 
 func TestRotationReapAfterRotationLeavesNoRetiredKeyResidue(t *testing.T) {
+	t.Parallel()
 	fixture := newRotationFixture(t)
 	first := fixture.next(2)
 	second := fixture.next(3)
@@ -298,6 +301,7 @@ func TestRotationReapAfterRotationLeavesNoRetiredKeyResidue(t *testing.T) {
 }
 
 func TestRotationExplicitFaultDisconnectsCurrentGeneration(t *testing.T) {
+	t.Parallel()
 	fixture := newRotationFixture(t)
 	baseline := rotationRuntimeLedger(fixture.registry.retention)
 	key := journalKey(fixture.previous)

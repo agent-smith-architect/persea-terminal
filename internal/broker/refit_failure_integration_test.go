@@ -75,6 +75,7 @@ func refit_failurePostRefit(t *testing.T, client *http.Client, source string, co
 // composite conservatively crosses PONR before the capture is judged, so even
 // a capture drift must retain a closed stage/class through fatal settlement.
 func TestRefitPostPONRCaptureFailureCarriesClosedMetadata(t *testing.T) {
+	t.Parallel()
 	fixture := newAdoptionFixture(t, 4)
 	sessionID := fixture.startPaneCommand(t, "refit_failure-post-ponr-capture", `sh -c 'stty -echo; while :; do sleep 1; done'`)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -181,6 +182,7 @@ func refit_failurePreparedCount(prepared terminal.Frame, marker string) int {
 // mints a distinct one-time handle, and the successor COMMIT publishes a fresh
 // source binding before the next explicit refit.
 func TestRefitFrontdoorRepeatedRefitAfterFreshController(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("real tmux/frontdoor repeated-refit regression test")
 	}
@@ -437,6 +439,7 @@ func TestRefitPostMutationRefitStageFailuresNeverRevivePredecessor(t *testing.T)
 }
 
 func TestRefitPostCommitRefitStageFailuresCarryClosedMetadata(t *testing.T) {
+	t.Parallel()
 	stages := []struct {
 		stage unifiedRefitFailureStage
 		cause error
@@ -571,6 +574,7 @@ func TestRefitBrokerNeverEmitsUntypedRefitFault(t *testing.T) {
 }
 
 func TestRefitFailureMetadataRejectsConflictingPairs(t *testing.T) {
+	t.Parallel()
 	first := &unifiedRefitStageError{stage: refitFailureCapture, class: proto.RefitFailureInternal, cause: io.EOF}
 	duplicate := &unifiedRefitStageError{stage: refitFailureCapture, class: proto.RefitFailureInternal, cause: unifiedjournal.ErrStorage}
 	if stage, class, ok := refitFailureMetadata(errors.Join(first, duplicate)); !ok || stage != refitFailureCapture || class != proto.RefitFailureInternal {

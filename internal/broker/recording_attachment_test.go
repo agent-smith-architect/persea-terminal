@@ -13,6 +13,7 @@ import (
 )
 
 func TestRecordingAttachmentLeaseSurvivesConsumerAndCallerRemoval(t *testing.T) {
+	t.Parallel()
 	var budget recordingReaderBudget
 	lease, err := budget.acquireAttachment()
 	if err != nil {
@@ -49,6 +50,7 @@ func TestRecordingAttachmentLeaseSurvivesConsumerAndCallerRemoval(t *testing.T) 
 }
 
 func TestRecordingUnifiedCutKeepsMarkerAndOmitsUnusedCapture(t *testing.T) {
+	t.Parallel()
 	for _, ownsOutput := range []bool{false, true} {
 		name := "classic"
 		if ownsOutput {
@@ -115,6 +117,7 @@ func TestRecordingUnifiedCutKeepsMarkerAndOmitsUnusedCapture(t *testing.T) {
 }
 
 func TestRecordingAttachmentAndSnapshotUseOneAdmission(t *testing.T) {
+	t.Parallel()
 	effects, key := recordingReaderFixture(t, 2<<20)
 	lease, err := effects.readers.acquireAttachment()
 	if err != nil {

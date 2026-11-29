@@ -179,6 +179,7 @@ func TestPausedShadowCreator(t *testing.T) {
 }
 
 func TestPausedCreatorProtectsShadowBeyondFormerGrace(t *testing.T) {
+	t.Parallel()
 	d := newDisposable(t)
 	inc, err := incarnation(d.tmux)
 	if err != nil {

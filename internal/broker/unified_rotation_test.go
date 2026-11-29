@@ -31,6 +31,7 @@ func rotationSnapshotBytes(events []unifiedjournal.Event) []byte {
 }
 
 func TestUnifiedExplicitWidthRefitCreatesCaptureAuthoritativeSuccessor(t *testing.T) {
+	t.Parallel()
 	fixture := newAdoptionFixture(t, 4)
 	sessionID := fixture.startPaneCommand(t, "explicit-refit", `sh -c 'stty -echo; printf "REFIT-BEFORE-UNIQUE\nabcdefghijklmnopqrstuvwxyz-abcdefghijklmnopqrstuvwxyz-abcdefghijklmnopqrstuvwxyz-abcdefghijklmnopqrstuvwxyz\nwide-界界-combining-é-end\n"; while :; do sleep 1; done'`)
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
@@ -136,6 +137,7 @@ func TestUnifiedExplicitWidthRefitCreatesCaptureAuthoritativeSuccessor(t *testin
 // birth geometry, then repeat from the landed successor without accepting a
 // stale pane/process replacement.
 func TestUnifiedExplicitWidthRefitAfterRowsChangeRepeats(t *testing.T) {
+	t.Parallel()
 	fixture := newAdoptionFixture(t, 4)
 	sessionID := fixture.startPaneCommand(t, "explicit-refit-after-rows", `sh -c 'stty -echo; printf "REFIT-ROWS-BEFORE\n"; while :; do sleep 1; done'`)
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
@@ -233,6 +235,7 @@ func TestUnifiedExplicitWidthRefitAfterRowsChangeRepeats(t *testing.T) {
 }
 
 func TestUnifiedExplicitWidthRefitAfterRowsChangeRejectsProcessReplacement(t *testing.T) {
+	t.Parallel()
 	fixture := newAdoptionFixture(t, 4)
 	sessionID := fixture.startPaneCommand(t, "explicit-refit-replacement", `sh -c 'stty -echo; while :; do sleep 1; done'`)
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
@@ -280,6 +283,7 @@ func TestUnifiedExplicitWidthRefitAfterRowsChangeRejectsProcessReplacement(t *te
 }
 
 func TestUnifiedExplicitWidthRefitAcceptsAlternateScreen(t *testing.T) {
+	t.Parallel()
 	fixture := newAdoptionFixture(t, 4)
 	sessionID := fixture.startPaneCommand(t, "refit-alt", `sh -c 'stty -echo; while IFS= read -r line; do eval "$line"; done'`)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -331,6 +335,7 @@ func TestUnifiedExplicitWidthRefitAcceptsAlternateScreen(t *testing.T) {
 }
 
 func TestUnifiedExplicitWidthRefitPostPONRFaultRetainsUncertainOwner(t *testing.T) {
+	t.Parallel()
 	fixture := newAdoptionFixture(t, 4)
 	sessionID := fixture.startPaneCommand(t, "refit-fatal", `sh -c 'stty -echo; printf "REFIT-FATAL-BEFORE\n"; while :; do sleep 1; done'`)
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
@@ -383,6 +388,7 @@ func TestUnifiedExplicitWidthRefitPostPONRFaultRetainsUncertainOwner(t *testing.
 }
 
 func TestUnifiedExplicitWidthRefitHasOneExactOperationOwner(t *testing.T) {
+	t.Parallel()
 	fixture := newAdoptionFixture(t, 4)
 	sessionID := fixture.startPaneCommand(t, "refit-owner", `sh -c 'stty -echo; printf "REFIT-OWNER-BEFORE\n"; while :; do sleep 1; done'`)
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
@@ -445,6 +451,7 @@ func TestUnifiedExplicitWidthRefitHasOneExactOperationOwner(t *testing.T) {
 }
 
 func TestUnifiedExplicitWidthRefitRefusesStaleOwnerBeforeIssue(t *testing.T) {
+	t.Parallel()
 	fixture := newAdoptionFixture(t, 4)
 	sessionID := fixture.startPaneCommand(t, "refit-stale", `sh -c 'stty -echo; printf "REFIT-STALE-BEFORE\n"; while :; do sleep 1; done'`)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -484,6 +491,7 @@ func TestUnifiedExplicitWidthRefitRefusesStaleOwnerBeforeIssue(t *testing.T) {
 }
 
 func TestUnifiedExplicitWidthRefitReservesCapacityBeforeIssue(t *testing.T) {
+	t.Parallel()
 	fixture := newAdoptionFixture(t, 3)
 	sessionID := fixture.startPaneCommand(t, "refit-capacity", `sh -c 'stty -echo; printf "REFIT-CAPACITY-BEFORE\n"; while :; do sleep 1; done'`)
 	blockerID := fixture.startPaneCommand(t, "refit-capacity-blocker", `sh -c 'stty -echo; printf "REFIT-CAPACITY-BLOCKER\n"; while :; do sleep 1; done'`)
@@ -619,6 +627,7 @@ func assertPostPONRFatalSettled(t *testing.T, fixture *adoptionFixture, sessionI
 }
 
 func TestUnifiedRotationRealTmuxMidFloodClosesPredecessorAndReplaysSuccessor(t *testing.T) {
+	t.Parallel()
 	fixture := newAdoptionFixture(t, 4)
 	const bootstrapMarker = "ROTATION-BOOTSTRAP-UNIQUE"
 	sessionID := fixture.startPaneCommand(t, "rotation-flow", `sh -c 'stty -echo; printf "ROTATION-BOOTSTRAP-UNIQUE\\n"; i=0; while :; do printf "ROT-%06d\\n" "$i"; i=$((i+1)); sleep 0.005; done'`)
@@ -687,6 +696,7 @@ func TestUnifiedRotationRealTmuxMidFloodClosesPredecessorAndReplaysSuccessor(t *
 }
 
 func TestUnifiedRotationExactSuccessEdgeOrder(t *testing.T) {
+	t.Parallel()
 	fixture := newAdoptionFixture(t, 4)
 	sessionID := fixture.startPaneCommand(t, "rotation-edge-order", `sh -c 'stty -echo; printf "ROTATION-EDGE-ORDER\\n"; sleep 60'`)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -741,6 +751,7 @@ func TestUnifiedRotationExactSuccessEdgeOrder(t *testing.T) {
 }
 
 func TestUnifiedRotationUnavailableIsTyped(t *testing.T) {
+	t.Parallel()
 	effects := &UnifiedDevPaneEffects{}
 	if err := effects.rotateSession(context.Background(), "missing"); !errors.Is(err, ErrUnifiedRotateUnavailable) {
 		t.Fatalf("rotate missing error=%v", err)
@@ -748,6 +759,7 @@ func TestUnifiedRotationUnavailableIsTyped(t *testing.T) {
 }
 
 func TestUnifiedRotationCapacityRefusesBeforeObserverCommand(t *testing.T) {
+	t.Parallel()
 	fixture := newAdoptionFixture(t, 3)
 	sessionID := fixture.startPaneCommand(t, "rotation-capacity-refusal", `sh -c 'stty -echo; printf "ROTATION-CAPACITY-REFUSAL\\n"; sleep 60'`)
 	blockerID := fixture.startPaneCommand(t, "rotation-capacity-blocker", `sh -c 'stty -echo; printf "ROTATION-CAPACITY-BLOCKER\\n"; sleep 60'`)
@@ -822,6 +834,7 @@ func TestUnifiedRotationCapacityRefusesBeforeObserverCommand(t *testing.T) {
 }
 
 func TestUnifiedRotationConsumesRefusedPostSealAbort(t *testing.T) {
+	t.Parallel()
 	fixture := newRotationFixture(t)
 	next := fixture.next(2)
 	reservation := fixture.materialize(next)
@@ -851,6 +864,7 @@ func TestUnifiedRotationConsumesRefusedPostSealAbort(t *testing.T) {
 }
 
 func TestUnifiedRotationN4AttachRaceNeverStrandsPredecessorTail(t *testing.T) {
+	t.Parallel()
 	fixture := newAdoptionFixture(t, 8)
 	const marker = "ROTATION-ATTACH-RACE-MARKER"
 	sessionID := fixture.startPaneCommand(t, "rotation-attach-race", `sh -c 'stty -echo; printf "ROTATION-ATTACH-RACE-MARKER\\n"; sleep 60'`)
@@ -952,6 +966,7 @@ func TestUnifiedRotationN4AttachRaceNeverStrandsPredecessorTail(t *testing.T) {
 }
 
 func TestUnifiedRotationN4ActiveSwapWindowBindsSuccessorSnapshotAndTail(t *testing.T) {
+	t.Parallel()
 	fixture := newAdoptionFixture(t, 4)
 	const bootstrap = "ROTATION-N4-BOOTSTRAP"
 	const pending = "ROTATION-N4-PENDING"
@@ -1098,6 +1113,7 @@ func TestUnifiedRotationN4ActiveSwapWindowBindsSuccessorSnapshotAndTail(t *testi
 }
 
 func TestUnifiedRotationN5GeometryOwnerExcludesFitAcrossBothKeys(t *testing.T) {
+	t.Parallel()
 	fixture := newAdoptionFixture(t, 4)
 	sessionID := fixture.startPaneCommand(t, "rotation-owner", `sh -c 'stty -echo; printf "ROTATION-OWNER\\n"; sleep 60'`)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -1153,6 +1169,7 @@ func TestUnifiedRotationN5GeometryOwnerExcludesFitAcrossBothKeys(t *testing.T) {
 }
 
 func TestUnifiedRotationN7NoSubscriberReopensFromSuccessorBootstrap(t *testing.T) {
+	t.Parallel()
 	fixture := newAdoptionFixture(t, 4)
 	const marker = "ROTATION-NO-SUBSCRIBER"
 	sessionID := fixture.startPaneCommand(t, "rotation-no-subscriber", `sh -c 'stty -echo; printf "ROTATION-NO-SUBSCRIBER\\n"; sleep 60'`)
@@ -1190,6 +1207,7 @@ func TestUnifiedRotationN7NoSubscriberReopensFromSuccessorBootstrap(t *testing.T
 }
 
 func TestUnifiedRotationClosesSixPredecessorsOnceAndReopensSuccessorOnce(t *testing.T) {
+	t.Parallel()
 	fixture := newAdoptionFixture(t, 8)
 	const marker = "ROTATION-SIX-SUBSCRIBERS"
 	sessionID := fixture.startPaneCommand(t, "rotation-six-subscribers", `sh -c 'stty -echo; printf "ROTATION-SIX-SUBSCRIBERS\\n"; sleep 60'`)
@@ -1288,6 +1306,7 @@ func TestUnifiedRotationClosesSixPredecessorsOnceAndReopensSuccessorOnce(t *test
 }
 
 func TestUnifiedRotationN8FiftySequentialRotationsConserveCapacity(t *testing.T) {
+	t.Parallel()
 	fixture := newAdoptionFixture(t, 4)
 	sessionID := fixture.startPaneCommand(t, "rotation-n8", `sh -c 'stty -echo; printf "ROTATION-N8\\n"; sleep 60'`)
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
@@ -1318,6 +1337,7 @@ func TestUnifiedRotationN8FiftySequentialRotationsConserveCapacity(t *testing.T)
 }
 
 func TestUnifiedRotationN8UsesSingleSourcedComposite(t *testing.T) {
+	t.Parallel()
 	source, err := os.ReadFile("unified_rotation.go")
 	if err != nil {
 		t.Fatal(err)
@@ -1333,6 +1353,7 @@ func TestUnifiedRotationN8UsesSingleSourcedComposite(t *testing.T) {
 }
 
 func TestUnifiedRotationF14StopsBeforeSwapCloseAndReservationCommit(t *testing.T) {
+	t.Parallel()
 	fixture := newAdoptionFixture(t, 4)
 	sessionID := fixture.startPaneCommand(t, "rotation-f14", `sh -c 'stty -echo; printf "ROTATION-F14\\n"; sleep 60'`)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -1385,6 +1406,7 @@ func TestUnifiedRotationF14StopsBeforeSwapCloseAndReservationCommit(t *testing.T
 }
 
 func TestUnifiedRotationF14RemovesAlreadyEmptyPredecessorBucket(t *testing.T) {
+	t.Parallel()
 	fixture := newAdoptionFixture(t, 4)
 	sessionID := fixture.startPaneCommand(t, "rotation-f14-empty", `sh -c 'stty -echo; printf "ROTATION-F14-EMPTY\n"; sleep 60'`)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -1430,6 +1452,7 @@ func TestUnifiedRotationF14RemovesAlreadyEmptyPredecessorBucket(t *testing.T) {
 }
 
 func TestUnifiedRotationSealWaitFailureNeverRollsBack(t *testing.T) {
+	t.Parallel()
 	fixture := newAdoptionFixture(t, 4)
 	var oldKey unifiedjournal.PaneKey
 	var failSeal atomic.Bool
@@ -1488,6 +1511,7 @@ func TestUnifiedRotationSealWaitFailureNeverRollsBack(t *testing.T) {
 }
 
 func TestUnifiedRotationPostPONRPendingOverflowUsesFatalSettlement(t *testing.T) {
+	t.Parallel()
 	fixture := newAdoptionFixture(t, 4)
 	sessionID := fixture.startPaneCommand(t, "rotation-post-ponr-overflow", `sh -c 'stty -echo; printf "ROTATION-POST-PONR-OVERFLOW\\n"; sleep 60'`)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -1518,6 +1542,7 @@ func TestUnifiedRotationPostPONRPendingOverflowUsesFatalSettlement(t *testing.T)
 }
 
 func TestUnifiedRotationPostPONRStorageFailureUsesFatalSettlement(t *testing.T) {
+	t.Parallel()
 	for _, unlinkMode := range []string{"success", "enoent", "eio"} {
 		for _, leaveBeforeFatal := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/leave_before_fatal_%v", unlinkMode, leaveBeforeFatal), func(t *testing.T) {
@@ -1631,6 +1656,7 @@ func TestUnifiedRotationPostPONRStorageFailureUsesFatalSettlement(t *testing.T) 
 }
 
 func TestUnifiedSnapshotReadNeverHoldsSubscriberMutex(t *testing.T) {
+	t.Parallel()
 	realm := openRetentionRealm(t, "rotation-snapshot-lock")
 	key := unifiedjournal.PaneKey{Server: "main", Session: "$1", ControlGeneration: 1, Window: "@1", Pane: "%1", Incarnation: "snapshot-lock"}
 	if err := realm.AdmitPane(key, unifiedjournal.Geometry{Columns: 80, Rows: 24}); err != nil {
@@ -1714,6 +1740,7 @@ func TestUnifiedRotationN14PublicCloseWrapperUnderLockTimesOut(t *testing.T) {
 }
 
 func TestUnifiedRotationPendingShapeCountsOneByteObservations(t *testing.T) {
+	t.Parallel()
 	var pending unifiedRotationPending
 	for index := int64(0); index < unifiedjournal.RotationPendingCapBytes; index++ {
 		if err := pending.append(controlmode.Observation{Kind: controlmode.ObservationOutput, Data: []byte{'x'}}); err != nil {
@@ -1743,6 +1770,7 @@ func TestUnifiedRotationPendingShapeCountsOneByteObservations(t *testing.T) {
 }
 
 func TestUnifiedRotationN10PrePONRRestoreWaitsForDurableReplay(t *testing.T) {
+	t.Parallel()
 	for _, materialized := range []bool{false, true} {
 		t.Run(map[bool]string{false: "pre_materialization", true: "post_materialization"}[materialized], func(t *testing.T) {
 			fixture := newAdoptionFixture(t, 4)

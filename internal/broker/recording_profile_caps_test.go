@@ -11,6 +11,7 @@ import (
 )
 
 func TestRecordingProfileFullInitialAndContinuation(t *testing.T) {
+	t.Parallel()
 	entered, release := make(chan struct{}), make(chan struct{})
 	var once, releaseOnce sync.Once
 	effects, registry, witness := newRecordingInitialFixture(t, func(effects *UnifiedDevPaneEffects) {

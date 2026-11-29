@@ -70,6 +70,7 @@ func geometryReadinessReceive[T any](t *testing.T, values <-chan T, label string
 // The same fence holds on both output paths: records copied to the live queue,
 // and records a catching-up tail reads back from the journal.
 func TestUnifiedGeometryReadinessWaitsForActualReady(t *testing.T) {
+	t.Parallel()
 	for _, path := range []string{"queue", "catch_up"} {
 		for _, outcome := range []string{"ready", "close", "ready_failure", "subscriber_verdict"} {
 			t.Run(path+"/"+outcome, func(t *testing.T) {
@@ -277,6 +278,7 @@ func testUnifiedGeometryReadinessWaitsForActualReady(t *testing.T, path, outcome
 }
 
 func TestUnifiedGeometryReadinessOwnsExactResize(t *testing.T) {
+	t.Parallel()
 	writer := &unifiedAttachmentFrameWriter{}
 	first, err := writer.beginResize()
 	if err != nil {
@@ -306,6 +308,7 @@ func TestUnifiedGeometryReadinessOwnsExactResize(t *testing.T) {
 }
 
 func TestUnifiedGeometryReadinessCancellationWakesWaiter(t *testing.T) {
+	t.Parallel()
 	for _, cancelKind := range []string{"close", "stop_output", "tail_cancel", "verdict", "end"} {
 		t.Run(cancelKind, func(t *testing.T) {
 			waiting := make(chan struct{})
@@ -337,6 +340,7 @@ func TestUnifiedGeometryReadinessCancellationWakesWaiter(t *testing.T) {
 }
 
 func TestUnifiedGeometryReadinessReplacementBeforePublication(t *testing.T) {
+	t.Parallel()
 	for _, priorFence := range []bool{false, true} {
 		name := "nil_to_resize"
 		if priorFence {

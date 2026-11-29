@@ -14,6 +14,7 @@ import (
 )
 
 func TestRecordingTailQueueNextBatchCoalescesAdjacentOutputAndStopsAtGeometry(t *testing.T) {
+	t.Parallel()
 	q := newRecordingTailQueue()
 	q.push(unifiedjournal.Event{Kind: unifiedjournal.RecordOutput, Sequence: 2, Start: 0, End: 5, Payload: []byte("hello")})
 	q.push(unifiedjournal.Event{Kind: unifiedjournal.RecordOutput, Sequence: 3, Start: 5, End: 6, Payload: []byte(" ")})
@@ -74,6 +75,7 @@ func (w *syncedTestWire) bytesCopy() []byte {
 // unifiedLiveFrameBytes, stopping at geometry boundaries and releasing every
 // event's reader lease charge cleanly.
 func TestUnifiedStreamTailCoalescesQueuedLiveOutputAndReleasesLeases(t *testing.T) {
+	t.Parallel()
 	effects, key := recordingReaderFixture(t, 0)
 	wire := &syncedTestWire{park: terminal.FrameLive, entered: make(chan struct{}), release: make(chan struct{})}
 	writer := &unifiedAttachmentFrameWriter{provider: effects, session: key.Session, downstream: &attachmentFrameWriter{wire: &lockedWriter{w: wire}}}
@@ -179,6 +181,7 @@ func TestUnifiedStreamTailCoalescesQueuedLiveOutputAndReleasesLeases(t *testing.
 // snapshot in memory, while still delivering every byte and geometry record in
 // order before FrameCommit returns (and before MODE).
 func TestUnifiedLargeAdmissionStreamsInBoundedRoundsBeforeMode(t *testing.T) {
+	t.Parallel()
 	effects, key := recordingReaderFixture(t, 0)
 	// Commit 64 × 24 KiB (= 1.5 MiB) with a mid-stream geometry change.
 	var want []byte

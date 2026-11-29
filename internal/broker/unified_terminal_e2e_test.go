@@ -31,6 +31,7 @@ import (
 )
 
 func TestUnifiedTerminalE2E1DecoderErrorsDoNotExposeControlBytes(t *testing.T) {
+	t.Parallel()
 	const canary = "E2E1-PRIVATE-CONTROL-CANARY"
 	err := (&UnifiedDevPaneEffects{}).consumeObserverEvents(controlmode.NewDecoder(), []byte(canary+"\n"))
 	if err == nil {
@@ -300,6 +301,7 @@ func unifiedE2E1Create(t *testing.T, server *Server, name string) proto.Control 
 }
 
 func TestUnifiedTerminalE2E1BirthCreatorOwnsByteZeroCreation(t *testing.T) {
+	t.Parallel()
 	disposable := newDisposable(t)
 	disposable.run("new-session", "-d", "-s", "anchor", "-x", "80", "-y", "24", "sh")
 	tmuxServer := config.TmuxServer{Label: "main", SocketPath: disposable.path}
@@ -315,6 +317,7 @@ func TestUnifiedTerminalE2E1BirthCreatorOwnsByteZeroCreation(t *testing.T) {
 }
 
 func TestUnifiedTerminalE2E1BirthCreatorFailureAborts(t *testing.T) {
+	t.Parallel()
 	disposable := newDisposable(t)
 	disposable.run("new-session", "-d", "-s", "anchor", "-x", "80", "-y", "24", "sh")
 	tmuxServer := config.TmuxServer{Label: "main", SocketPath: disposable.path}
@@ -327,6 +330,7 @@ func TestUnifiedTerminalE2E1BirthCreatorFailureAborts(t *testing.T) {
 }
 
 func TestUnifiedTerminalE2E1SelectorAbsentOrNonmatchingUsesLegacyCreation(t *testing.T) {
+	t.Parallel()
 	for _, test := range []struct {
 		name  string
 		birth sessionBirthEffect
@@ -372,6 +376,7 @@ func eligibleFacts() unifiedSessionFacts {
 }
 
 func TestUnifiedTerminalCreateProjection(t *testing.T) {
+	t.Parallel()
 	effects := newProjectionEffects(t, 0)
 	if got := effects.dashboardLaunch("other", nil); got != nil {
 		t.Fatalf("non-target server projected unified launch: %+v", got)
@@ -387,6 +392,7 @@ func TestUnifiedTerminalCreateProjection(t *testing.T) {
 }
 
 func TestUnifiedSessionProjectionStates(t *testing.T) {
+	t.Parallel()
 	effects := newProjectionEffects(t, 0)
 	expect := func(t *testing.T, got *proto.UnifiedSessionState, state, origin string) {
 		t.Helper()
@@ -433,6 +439,7 @@ func TestUnifiedSessionProjectionStates(t *testing.T) {
 }
 
 func TestUnifiedSessionProjectionKeepsAlternateScreenOpen(t *testing.T) {
+	t.Parallel()
 	effects := newProjectionEffects(t, 0)
 	key := unifiedjournal.PaneKey{Server: "main", Session: "$alternate", Window: "@1", Pane: "%1", Incarnation: "inc", ControlGeneration: 1}
 	reserveRecordingSourceForTest(t, effects, key)
@@ -449,6 +456,7 @@ func TestUnifiedSessionProjectionKeepsAlternateScreenOpen(t *testing.T) {
 }
 
 func TestCompletePaneReleaseInterruptsMaximumRotationBackoff(t *testing.T) {
+	t.Parallel()
 	effects := newProjectionEffects(t, 3)
 	target := unifiedjournal.PaneKey{Server: "main", Session: "$slot-wait", Window: "@1", Pane: "%1", Incarnation: "inc", ControlGeneration: 1}
 	reserveRecordingSourceForTest(t, effects, target)
@@ -495,6 +503,7 @@ func TestCompletePaneReleaseInterruptsMaximumRotationBackoff(t *testing.T) {
 }
 
 func TestUnifiedSessionProjectionSlotsExhausted(t *testing.T) {
+	t.Parallel()
 	// Two total slots means one ordinary admission and one rotation reserve.
 	effects := newProjectionEffects(t, 2)
 	occupant := unifiedjournal.PaneKey{Server: "main", Session: "$40", Window: "@4", Pane: "%4", Incarnation: "inc", ControlGeneration: 3}
@@ -512,6 +521,7 @@ func TestUnifiedSessionProjectionSlotsExhausted(t *testing.T) {
 }
 
 func TestUnifiedSessionProjectionConcurrentCommit(t *testing.T) {
+	t.Parallel()
 	effects := newProjectionEffects(t, 0)
 	key := unifiedjournal.PaneKey{Server: "main", Session: "$17", Window: "@1", Pane: "%1", Incarnation: "inc", ControlGeneration: 1}
 	reserveRecordingSourceForTest(t, effects, key)
@@ -546,6 +556,7 @@ func TestUnifiedSessionProjectionConcurrentCommit(t *testing.T) {
 }
 
 func TestUnifiedAllowsConsultsJournalActiveBySessionID(t *testing.T) {
+	t.Parallel()
 	effects := newProjectionEffects(t, 0)
 	if effects.allows("main", "$17", "renamed-later") {
 		t.Fatal("inactive non-target session passed the unified gate")
@@ -568,6 +579,7 @@ func TestUnifiedAllowsConsultsJournalActiveBySessionID(t *testing.T) {
 }
 
 func TestUnifiedTerminalE2E1SelectorRequiresConcreteDevProvider(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("real tmux E2E-1 regression test")
 	}
@@ -643,6 +655,7 @@ func TestUnifiedTerminalE2E1SelectorRequiresConcreteDevProvider(t *testing.T) {
 }
 
 func TestUnifiedTerminalE2E1InteractiveShellRoundTrip(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("real tmux unified terminal")
 	}
@@ -912,6 +925,7 @@ func unifiedE2E1RawFrame(t *testing.T, frame terminal.Frame) []byte {
 }
 
 func TestUnifiedTerminalE2E1SnapshotOverReplayCapReconstructsBeforeTail(t *testing.T) {
+	t.Parallel()
 	effects, key := unifiedE2E1JournalProvider(t, "e2e1-large-reload", "$0")
 	snapshot := bytes.Repeat([]byte("0123456789abcdef"), terminal.ReplayByteCap/16+4096)
 	unifiedE2E1Commit(t, effects.realm, key, snapshot)
@@ -972,6 +986,7 @@ func TestUnifiedTerminalE2E1SnapshotOverReplayCapReconstructsBeforeTail(t *testi
 }
 
 func TestUnifiedTerminalE2E1DelayedDispatcherCarriesExactFeedRanges(t *testing.T) {
+	t.Parallel()
 	effects, key := unifiedE2E1JournalProvider(t, "e2e1-delayed-feed", "$0")
 	seed := []byte("seed")
 	unifiedE2E1Commit(t, effects.realm, key, seed)
@@ -1033,6 +1048,7 @@ func TestUnifiedTerminalE2E1DelayedDispatcherCarriesExactFeedRanges(t *testing.T
 }
 
 func TestUnifiedTerminalE2E1ConcurrentSnapshotAndCommit(t *testing.T) {
+	t.Parallel()
 	effects, key := unifiedE2E1JournalProvider(t, "e2e1-concurrent-snapshot", "$0")
 	runtime := newRetentionTrialRuntime(effects)
 	if runtime == nil {
@@ -1865,6 +1881,7 @@ func unifiedE2E1AssertDecoderSplitInvariance(t *testing.T, raw []byte) int {
 // recording, and still holding every structural shape the stream contains,
 // including the ones a marker-stride sampler aliases away.
 func TestUnifiedE2E1RelevantSplitsStayWithinBudget(t *testing.T) {
+	t.Parallel()
 	small := []byte("%begin 1 2 0\nx\n%end 1 2 0\n%output %1 a\\015\\012\n")
 	cuts, candidates := unifiedE2E1RelevantSplits(small)
 	if len(cuts) != len(small)-1 || candidates != len(cuts) {
@@ -1946,6 +1963,7 @@ type unifiedE2E1BoundaryCase struct {
 
 // TestUnifiedTerminalE2E1ObserverResizeBoundary checks the observer resize boundary.
 func TestUnifiedTerminalE2E1ObserverResizeBoundary(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("real tmux observer resize boundary proof")
 	}
@@ -1955,7 +1973,11 @@ func TestUnifiedTerminalE2E1ObserverResizeBoundary(t *testing.T) {
 		{name: "normal_screen_backpressured_control_client", backpressure: true},
 		{name: "alternate_screen_backpressured_control_client", alternate: true, backpressure: true},
 	} {
-		t.Run(item.name, func(t *testing.T) { unifiedE2E1RunResizeBoundary(t, item) })
+		item := item
+		t.Run(item.name, func(t *testing.T) {
+			t.Parallel()
+			unifiedE2E1RunResizeBoundary(t, item)
+		})
 	}
 }
 
@@ -2298,6 +2320,7 @@ func unifiedE2E1RunResizeBoundary(t *testing.T, item unifiedE2E1BoundaryCase) {
 // checkpoint cannot prove a lossless byte boundary — while the continuous
 // observer stream carries both byte-exactly.
 func TestUnifiedTerminalE2E1ObserverKeepsGate1IncompleteUTF8Negative(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("real tmux Gate-1 negative re-assertion")
 	}
@@ -2517,6 +2540,7 @@ func unifiedE2E1OpenStream(t *testing.T, socket string, authority proto.Authorit
 }
 
 func TestUnifiedTerminalE2E1ExplicitVerticalFit(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("real tmux explicit vertical fit")
 	}

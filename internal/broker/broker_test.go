@@ -35,6 +35,7 @@ func (i socketDirInfo) IsDir() bool        { return true }
 func (i socketDirInfo) Sys() any           { return &syscall.Stat_t{Uid: i.uid} }
 
 func TestValidateSocketDirectoryExactProtectedModes(t *testing.T) {
+	t.Parallel()
 	const uid = uint32(1000)
 	tests := []struct {
 		name     string
@@ -68,6 +69,7 @@ func TestValidateSocketDirectoryExactProtectedModes(t *testing.T) {
 }
 
 func TestComputeGeometryStatusModes(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		s    string
 		rows int
@@ -79,12 +81,14 @@ func TestComputeGeometryStatusModes(t *testing.T) {
 	}
 }
 func TestObserveRejectsInputWithoutWriting(t *testing.T) {
+	t.Parallel()
 	var b bytes.Buffer
 	if e := writeInput("observe", &b, []byte("x")); e != errObserveMode || b.Len() != 0 {
 		t.Fatalf("input was not suppressed")
 	}
 }
 func TestGuardedAttachArgvUsesOneClientExactIDAndReadonly(t *testing.T) {
+	t.Parallel()
 	s := config.TmuxServer{Label: "main", SocketPath: "/tmp/example.sock"}
 	a := proto.Authority{BootID: "boot", ServerPID: 123, ServerStart: 456, SessionID: "$7"}
 	got, e := guardedAttachArgv(s, a, "observe", "PERSEA_nonce_STALE")
@@ -107,6 +111,7 @@ func TestGuardedAttachArgvUsesOneClientExactIDAndReadonly(t *testing.T) {
 	}
 }
 func TestBoundHistoryCaps(t *testing.T) {
+	t.Parallel()
 	in := []byte(strings.Repeat("line\n", 1200))
 	out, tr := boundHistory(in, 1000, 1024)
 	if !tr || len(out) > 1024 || bytes.Count(out, []byte("\n")) > 1000 {
@@ -115,6 +120,7 @@ func TestBoundHistoryCaps(t *testing.T) {
 }
 
 func TestBrokerSocketPathLengthBoundHasClearError(t *testing.T) {
+	t.Parallel()
 	path := "/tmp/" + strings.Repeat("socket-segment-", 9)
 	err := Run(path, config.Broker{})
 	if err == nil || !strings.Contains(err.Error(), "maximum is 107") {
@@ -123,6 +129,7 @@ func TestBrokerSocketPathLengthBoundHasClearError(t *testing.T) {
 }
 
 func TestNoDestructiveOrImplicitResizeProductCallsites(t *testing.T) {
+	t.Parallel()
 	_, here, _, _ := runtime.Caller(0)
 	root := filepath.Clean(filepath.Join(filepath.Dir(here), "..", ".."))
 	uiSourceRoot := filepath.Join(root, "ui", "src")
@@ -362,7 +369,7 @@ func newDisposable(t *testing.T) *disposable {
 	}
 	d := &disposable{t: t, tmux: config.TmuxServer{Label: "test", SocketPath: filepath.Join(dir, "tmux.sock")}}
 	d.path = d.tmux.SocketPath
-	d.run("new-session", "-d", "-s", "alpha", "-x", "80", "-y", "24", "sleep 600")
+	d.run("-f", "/dev/null", "new-session", "-d", "-s", "alpha", "-x", "80", "-y", "24", "sleep 600")
 	t.Cleanup(func() { _, _ = tmuxCombinedOutput(d.path, "kill-server") })
 	return d
 }
@@ -438,6 +445,7 @@ func waitFor(t *testing.T, f func() bool) {
 }
 
 func TestWrongFrontUIDDeniedBeforeProtocolTraffic(t *testing.T) {
+	t.Parallel()
 	dir := shortTempDir(t)
 	path := filepath.Join(dir, "denied.sock")
 	l, err := net.Listen("unix", path)
@@ -477,6 +485,7 @@ func TestWrongFrontUIDDeniedBeforeProtocolTraffic(t *testing.T) {
 }
 
 func TestDisposableRenameStaleAndLifecycle(t *testing.T) {
+	t.Parallel()
 	d := newDisposable(t)
 	cfg := config.Broker{Realm: "local", Servers: []config.TmuxServer{d.tmux}}
 	brokerPath := filepath.Join(filepath.Dir(d.path), "broker.sock")
@@ -522,6 +531,7 @@ func TestDisposableRenameStaleAndLifecycle(t *testing.T) {
 }
 
 func TestRevalidateBindsCreationUIDAndSelector(t *testing.T) {
+	t.Parallel()
 	d := newDisposable(t)
 	a, err := incarnation(d.tmux)
 	if err != nil {
@@ -561,6 +571,7 @@ func TestRevalidateBindsCreationUIDAndSelector(t *testing.T) {
 }
 
 func TestSameClientRestartInterleavingHistoryAndAttachFailClosed(t *testing.T) {
+	t.Parallel()
 	d := newDisposable(t)
 	inc, err := incarnation(d.tmux)
 	if err != nil {
@@ -637,6 +648,7 @@ func TestSameClientRestartInterleavingHistoryAndAttachFailClosed(t *testing.T) {
 }
 
 func TestTargetRemovalWithKeeperHistoryAndAttachAreStale(t *testing.T) {
+	t.Parallel()
 	d := newDisposable(t)
 	d.run("new-session", "-d", "-s", "keeper", "sleep 600")
 	inc, err := incarnation(d.tmux)
@@ -706,6 +718,7 @@ func TestTargetRemovalWithKeeperHistoryAndAttachAreStale(t *testing.T) {
 }
 
 func TestAttachHandshakeClassification(t *testing.T) {
+	t.Parallel()
 	d := newDisposable(t)
 	inc, err := incarnation(d.tmux)
 	if err != nil {
@@ -798,6 +811,7 @@ func pipeHandshakeError(t *testing.T, payload []byte, sentinel string, closeWrit
 }
 
 func TestBrokerSetupDeadlineClosesIncompleteRequest(t *testing.T) {
+	t.Parallel()
 	dir := shortTempDir(t)
 	listener, _ := startBrokerTest(t, config.Broker{Realm: "r"}, filepath.Join(dir, "broker.sock"))
 	defer listener.Close()

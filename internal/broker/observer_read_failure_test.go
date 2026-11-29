@@ -17,6 +17,7 @@ import (
 )
 
 func TestObserverReadFailureBroadcast(t *testing.T) {
+	t.Parallel()
 	input, output, err := os.Pipe()
 	if err != nil {
 		t.Fatal(err)
@@ -71,6 +72,7 @@ func TestObserverReadFailureBroadcast(t *testing.T) {
 }
 
 func TestObserverWaitersRetainReadFailure(t *testing.T) {
+	t.Parallel()
 	file, err := os.CreateTemp(t.TempDir(), "commands")
 	if err != nil {
 		t.Fatal(err)
@@ -132,6 +134,7 @@ func TestObserverWaitersRetainReadFailure(t *testing.T) {
 }
 
 func TestRecordingSettlementRetainsReadyReadFailure(t *testing.T) {
+	t.Parallel()
 	cause := errors.New("reader failed as dependency returned")
 	for _, dependency := range []string{"done", "result"} {
 		t.Run(dependency, func(t *testing.T) {
@@ -171,6 +174,7 @@ func TestRecordingSettlementRetainsReadyReadFailure(t *testing.T) {
 }
 
 func TestRecordingInitialRetainsPreviouslyObservedReadFailure(t *testing.T) {
+	t.Parallel()
 	effects, registry, witness := newRecordingInitialFixture(t)
 	entered, release := make(chan struct{}), make(chan struct{})
 	var once, releaseOnce sync.Once
@@ -225,6 +229,7 @@ func TestRecordingInitialRetainsPreviouslyObservedReadFailure(t *testing.T) {
 }
 
 func TestObserverReadFailureAfterRotationRecovers(t *testing.T) {
+	t.Parallel()
 	for _, duringRotation := range []bool{false, true} {
 		name := "ordinary_loop"
 		if duringRotation {
@@ -347,6 +352,7 @@ func scriptObserverReadFailure(effects *UnifiedDevPaneEffects) func() {
 }
 
 func TestObserverReadFailureKeepsFatalRotationPolicy(t *testing.T) {
+	t.Parallel()
 	for _, edge := range []string{"successor_materialized", "predecessor_sealed"} {
 		t.Run(edge, func(t *testing.T) {
 			fixture := newAdoptionFixture(t, 4)

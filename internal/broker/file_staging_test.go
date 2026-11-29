@@ -33,6 +33,7 @@ func exchangeFile(t *testing.T, conn net.Conn, ext string, declared int, payload
 }
 
 func TestBrokerStagesArbitraryFilesWithStrictNamingAndMode(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	if err := os.Chmod(dir, 0700); err != nil {
 		t.Fatal(err)
@@ -80,6 +81,7 @@ func TestBrokerStagesArbitraryFilesWithStrictNamingAndMode(t *testing.T) {
 }
 
 func TestBrokerFileStageRefusesBadControlsDisabledAndOversize(t *testing.T) {
+	t.Parallel()
 	t.Run("disabled_staging", func(t *testing.T) {
 		conn := dialImageBroker(t, startImageBroker(t, ""))
 		defer conn.Close()
@@ -129,6 +131,7 @@ func TestBrokerFileStageRefusesBadControlsDisabledAndOversize(t *testing.T) {
 }
 
 func TestFileStagerSharesTTLAndQuotaWithImages(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	if err := os.Chmod(dir, 0700); err != nil {
 		t.Fatal(err)
@@ -171,6 +174,7 @@ func TestFileStagerSharesTTLAndQuotaWithImages(t *testing.T) {
 }
 
 func TestFileStagerQuotaEvictionAndWriteFailurePreservesLiveFiles(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	if err := os.Chmod(dir, 0700); err != nil {
 		t.Fatal(err)
