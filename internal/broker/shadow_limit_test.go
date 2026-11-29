@@ -10,8 +10,11 @@ import (
 )
 
 func TestInternalShadowsDoNotConsumeInventoryLimit(t *testing.T) {
+	t.Parallel()
 	for _, liveOwner := range []bool{false, true} {
+		liveOwner := liveOwner
 		t.Run(fmt.Sprintf("live-owner=%t", liveOwner), func(t *testing.T) {
+			t.Parallel()
 			d := newDisposable(t)
 			d.run("rename-session", "-t", "alpha", "zz-live")
 			inc, err := readIncarnation(d.tmux)

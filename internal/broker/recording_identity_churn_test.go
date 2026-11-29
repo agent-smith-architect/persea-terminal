@@ -10,6 +10,7 @@ import (
 )
 
 func TestRecordingProductionRotationIdentityChurnWithOldOwners(t *testing.T) {
+	t.Parallel()
 	fixture := newAdoptionFixture(t, 4)
 	session := fixture.startPaneCommand(t, "identity-churn", "printf 'identity-proof\\n'; sleep 120")
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)

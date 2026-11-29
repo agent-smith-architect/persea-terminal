@@ -53,6 +53,7 @@ func (tx *supervisionInputTransaction) RunPinned(_ context.Context, request term
 }
 
 func TestRecordingSupervisionSealsEstablishedAttachment(t *testing.T) {
+	t.Parallel()
 	realm := openRetentionRealm(t, "supervision-input")
 	shadow := &retentionShadowEffects{realm: realm, maxBytes: 64 << 10, maxDelay: 16 * time.Millisecond, clock: newRetentionManualClock()}
 	registry := newPaneRegistry(shadow)

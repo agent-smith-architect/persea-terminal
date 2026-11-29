@@ -190,6 +190,7 @@ func imageNames(t *testing.T, dir string) []string {
 }
 
 func TestImageStageDisabledIsExactAndTouchesNoFilesystem(t *testing.T) {
+	t.Parallel()
 	path := startImageBroker(t, "")
 	conn := dialImageBroker(t, path)
 	defer conn.Close()
@@ -200,6 +201,7 @@ func TestImageStageDisabledIsExactAndTouchesNoFilesystem(t *testing.T) {
 }
 
 func TestImageStagerStartupProbeRunsBeforeAccept(t *testing.T) {
+	t.Parallel()
 	base := t.TempDir()
 	if err := os.Chmod(base, 0700); err != nil {
 		t.Fatal(err)
@@ -240,6 +242,7 @@ func TestImageStagerStartupProbeRunsBeforeAccept(t *testing.T) {
 }
 
 func TestImageStagingDirectoryOwnerAndModeAreExact(t *testing.T) {
+	t.Parallel()
 	uid := uint32(os.Geteuid())
 	for _, tc := range []struct {
 		name string
@@ -261,6 +264,7 @@ func TestImageStagingDirectoryOwnerAndModeAreExact(t *testing.T) {
 }
 
 func TestImageStageExchangeFailuresAreProtocolNotApplicationRefusals(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	if err := os.Chmod(dir, 0700); err != nil {
 		t.Fatal(err)
@@ -293,6 +297,7 @@ func TestImageStageExchangeFailuresAreProtocolNotApplicationRefusals(t *testing.
 }
 
 func TestImageStageOversizeDeclarationRefusesBeforeFrameRead(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	if err := os.Chmod(dir, 0700); err != nil {
 		t.Fatal(err)
@@ -310,6 +315,7 @@ func TestImageStageOversizeDeclarationRefusesBeforeFrameRead(t *testing.T) {
 }
 
 func TestImageStageInvalidFrameAndEOFResponses(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	if err := os.Chmod(dir, 0700); err != nil {
 		t.Fatal(err)
@@ -347,6 +353,7 @@ func TestImageStageInvalidFrameAndEOFResponses(t *testing.T) {
 }
 
 func TestImageStageResniffsAndNamesFromBytes(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		media, ext string
 		data       []byte
@@ -393,6 +400,7 @@ func TestImageStageResniffsAndNamesFromBytes(t *testing.T) {
 }
 
 func TestImageStagerExtensionUsesIndependentlySniffedResult(t *testing.T) {
+	t.Parallel()
 	_, testFile, _, ok := runtime.Caller(0)
 	if !ok {
 		t.Fatal("locate image staging oracle source")
@@ -508,6 +516,7 @@ func callIsSniffImageData(expression ast.Expr) bool {
 }
 
 func TestImageStagerStartupReapsOnlyOwnedExpiredNames(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	if err := os.Chmod(dir, 0700); err != nil {
 		t.Fatal(err)
@@ -538,6 +547,7 @@ func TestImageStagerStartupReapsOnlyOwnedExpiredNames(t *testing.T) {
 }
 
 func TestImageStagerTTLBoundaryAndExactSuccessResult(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	if err := os.Chmod(dir, 0700); err != nil {
 		t.Fatal(err)
@@ -567,6 +577,7 @@ func TestImageStagerTTLBoundaryAndExactSuccessResult(t *testing.T) {
 }
 
 func TestImageStagerOldestFirstFileAndByteBudgets(t *testing.T) {
+	t.Parallel()
 	now := time.Now().Truncate(time.Second)
 	t.Run("file count", func(t *testing.T) {
 		dir := t.TempDir()
@@ -623,6 +634,7 @@ func containsImageName(names []string, name string) bool {
 }
 
 func TestImageStagerProtectedEntriesCountButAreNeverDeleted(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	if err := os.Chmod(dir, 0700); err != nil {
 		t.Fatal(err)
@@ -645,6 +657,7 @@ func TestImageStagerProtectedEntriesCountButAreNeverDeleted(t *testing.T) {
 }
 
 func TestImageStagerAtomicOperationOrderAndFailureSweep(t *testing.T) {
+	t.Parallel()
 	phases := []string{"success", "open", "write", "short-write", "file-sync", "close", "rename", "directory-open", "directory-sync", "directory-close"}
 	for _, failure := range phases {
 		t.Run(failure, func(t *testing.T) {
@@ -744,6 +757,7 @@ func TestImageStagerAtomicOperationOrderAndFailureSweep(t *testing.T) {
 }
 
 func TestImageStagerAccountingFailuresAreIONotCapacity(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	if err := os.Chmod(dir, 0700); err != nil {
 		t.Fatal(err)
@@ -770,6 +784,7 @@ func TestImageStagerAccountingFailuresAreIONotCapacity(t *testing.T) {
 }
 
 func TestImageStageRepeatedPairsAndRealmIsolation(t *testing.T) {
+	t.Parallel()
 	dirA, dirB := t.TempDir(), t.TempDir()
 	for _, dir := range []string{dirA, dirB} {
 		if err := os.Chmod(dir, 0700); err != nil {
@@ -796,6 +811,7 @@ func TestImageStageRepeatedPairsAndRealmIsolation(t *testing.T) {
 }
 
 func TestImageControlStillHasNoBrowserOrFilenameSurface(t *testing.T) {
+	t.Parallel()
 	payload, err := proto.MarshalControl(proto.Control{Type: proto.ControlImageStage, MediaType: "image/png", Bytes: 8})
 	if err != nil {
 		t.Fatal(err)
@@ -809,6 +825,7 @@ func TestImageControlStillHasNoBrowserOrFilenameSurface(t *testing.T) {
 }
 
 func TestInventoryAdvertisesImageStagingCapability(t *testing.T) {
+	t.Parallel()
 	for _, enabled := range []bool{false, true} {
 		dir := shortTempDir(t)
 		cfg := config.Broker{Realm: "local", Servers: []config.TmuxServer{{Label: "main", SocketPath: filepath.Join(dir, "no-server.sock")}}}
@@ -829,6 +846,7 @@ func TestInventoryAdvertisesImageStagingCapability(t *testing.T) {
 }
 
 func TestBrokerImageStageExtendsDeadlinePastSetupTimeoutAndRestoresAfter(t *testing.T) {
+	t.Parallel()
 	dir := shortTempDir(t)
 	stagingDir := filepath.Join(dir, "img")
 	stager, err := newImageStager(stagingDir)

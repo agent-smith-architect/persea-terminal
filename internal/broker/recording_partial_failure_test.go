@@ -11,10 +11,12 @@ import (
 )
 
 func TestRecordingPartialFailureKeepsEarlierWriterCharged(t *testing.T) {
+	t.Parallel()
 	recordingPartialFailure(t, false)
 }
 
 func TestRecordingRetiredFaultsKeepBoundedCloseDiagnostic(t *testing.T) {
+	t.Parallel()
 	effects := &retentionShadowEffects{realm: openRetentionRealm(t, "fault-history"), maxBytes: 64 << 10, maxDelay: 16 * time.Millisecond, clock: newRetentionManualClock()}
 	trial := newRetentionTrialRuntime(effects)
 	defer trial.Close()
@@ -51,6 +53,7 @@ func TestRecordingRetiredFaultsKeepBoundedCloseDiagnostic(t *testing.T) {
 }
 
 func TestRecordingHeldDrainFailureDiscardsTailBeforeRefund(t *testing.T) {
+	t.Parallel()
 	recordingPartialFailure(t, true)
 }
 

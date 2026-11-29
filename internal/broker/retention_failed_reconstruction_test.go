@@ -19,6 +19,7 @@ import (
 // Full ordinary capacity must not turn an explicitly settled recording fault
 // into a permanent inability to reconstruct the same still-living source.
 func TestRetentionFailedReconstructionFullSlots(t *testing.T) {
+	t.Parallel()
 	fixture, session, key, witness, unit := failedReconstructionFixture(t)
 	facts := recordingSourceFacts(t, fixture.disposable, session)
 	failedReconstructionFill(t, fixture, key, witness)
@@ -244,6 +245,7 @@ func failedReconstructionRecover(t *testing.T, fixture *adoptionFixture, session
 }
 
 func TestRetentionFailedReconstructionCaptureRetry(t *testing.T) {
+	t.Parallel()
 	fixture, session, key, witness, unit := failedReconstructionFixture(t)
 	facts := recordingSourceFacts(t, fixture.disposable, session)
 	failedReconstructionFill(t, fixture, key, witness)
@@ -265,6 +267,7 @@ func TestRetentionFailedReconstructionCaptureRetry(t *testing.T) {
 }
 
 func TestRetentionFailedReconstructionHeldWriter(t *testing.T) {
+	t.Parallel()
 	fixture, session, key, witness, unit := failedReconstructionFixture(t)
 	facts := recordingSourceFacts(t, fixture.disposable, session)
 	entered, release := make(chan struct{}), make(chan struct{})
@@ -309,6 +312,7 @@ func TestRetentionFailedReconstructionHeldWriter(t *testing.T) {
 // Retained work must still prevent the faulted generation from becoming an
 // eligible full-slot reconstruction candidate merely because clients closed.
 func TestRetentionFailedReconstructionHeldCleanup(t *testing.T) {
+	t.Parallel()
 	fixture, session, key, witness, unit := failedReconstructionFixture(t)
 	facts := recordingSourceFacts(t, fixture.disposable, session)
 	failedReconstructionFill(t, fixture, key, witness)

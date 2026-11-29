@@ -63,6 +63,7 @@ func (w *initialAdmissionWire) decodeAll(t *testing.T) (attachments []terminal.F
 }
 
 func TestUnifiedInitialAdmissionSuppressesPrePrepareEnd(t *testing.T) {
+	t.Parallel()
 	wire := &initialAdmissionWire{}
 	endCalls := 0
 	failLogs := []string{}
@@ -106,6 +107,7 @@ func TestUnifiedInitialAdmissionSuppressesPrePrepareEnd(t *testing.T) {
 }
 
 func TestUnifiedInitialAdmissionOpenStreamFailureClosesCleanly(t *testing.T) {
+	t.Parallel()
 	effects, _ := recordingReaderFixture(t, 0)
 	wire := &initialAdmissionWire{}
 	endCalls := 0
@@ -139,6 +141,7 @@ func TestUnifiedInitialAdmissionOpenStreamFailureClosesCleanly(t *testing.T) {
 }
 
 func TestUnifiedInitialAdmissionBrokenPrepareWireClosesWithoutControl(t *testing.T) {
+	t.Parallel()
 	effects, key := recordingReaderFixture(t, 4<<10)
 	wire := &initialAdmissionWire{failWrites: 0, writeErr: errors.New("broken pipe")}
 	endCalls := 0
@@ -173,6 +176,7 @@ func TestUnifiedInitialAdmissionBrokenPrepareWireClosesWithoutControl(t *testing
 }
 
 func TestUnifiedInitialAdmissionDeliversPostPrepareEnd(t *testing.T) {
+	t.Parallel()
 	effects, key := recordingReaderFixture(t, 0)
 	wire := &initialAdmissionWire{}
 	writer := &unifiedAttachmentFrameWriter{

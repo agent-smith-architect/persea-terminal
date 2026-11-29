@@ -65,7 +65,7 @@ jobs:
           gh api "repos/$GH_REPO/actions/runs/$run_id/attempts/$(jq -r .run_attempt run.json)/jobs?per_page=100" \
             | jq '[.jobs[] | {(.name): .conclusion}] | add // {}' > jobs.json
           missing=0
-          for job in 'Go' 'UI (Contracts)' 'UI (Dashboard)' 'UI (Terminal)' 'UI (Controls)' 'UI (Workspace)' 'Deploy tooling'; do
+          for job in 'Go' 'UI (Contracts)' 'UI (Dashboard Core)' 'UI (Dashboard Flows)' 'UI (Terminal Core)' 'UI (Terminal Slow Link Chromium)' 'UI (Terminal Slow Link WebKit)' 'UI (Controls Keys)' 'UI (Controls Clipboard Chromium)' 'UI (Controls Clipboard WebKit)' 'UI (Workspace)' 'Deploy tooling'; do
             result=$(jq -r --arg j "$job" '.[$j] // "missing"' jobs.json)
             echo "$job: $result"
             [[ $result == success ]] || missing=1

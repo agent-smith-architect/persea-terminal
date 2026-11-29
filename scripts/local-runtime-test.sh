@@ -208,7 +208,7 @@ printf 'control close/reattach PASS\n'
 # Replacing the session with one of the same name, as session restore does
 # after a reboot, keeps the alias: it binds to the new incarnation.
 timeout -k 2 5 tmux -S "$RUNTIME_DIR/tmux.sock" kill-session -t persea
-timeout -k 2 5 tmux -S "$RUNTIME_DIR/tmux.sock" new-session -d -x 80 -y 24 -s persea
+timeout -k 2 5 tmux -S "$RUNTIME_DIR/tmux.sock" -f /dev/null new-session -d -x 80 -y 24 -s persea
 await_inventory 'alias did not follow the replaced session by name' "v.aliases.length === 1 && v.aliases[0].alias_id === args[0] && v.aliases[0].state === 'active' && JSON.stringify(s?.authority) !== args[1] && JSON.stringify(v.aliases[0].session_incarnation) === JSON.stringify(s.authority) && s.alias === 'Renamed Local'" "$ALIAS_ID" "$ALIAS_INCARNATION"
 printf 'source replacement rebind PASS\n'
 

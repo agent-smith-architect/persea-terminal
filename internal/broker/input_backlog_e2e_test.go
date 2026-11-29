@@ -42,6 +42,7 @@ func (c *stallingConn) Close() error {
 // closes the connection itself: teardown must not wait for the parked output
 // write.
 func TestInputBacklogOverflowClosesAStalledConnection(t *testing.T) {
+	t.Parallel()
 	clock := &freshnessTestClock{now: time.Now()}
 	f := newRecordingSettlementFixture(t, func(effects *UnifiedDevPaneEffects) {
 		effects.inputFreshnessWindow = time.Second

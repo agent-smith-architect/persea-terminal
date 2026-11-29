@@ -35,6 +35,7 @@ func captureBoundaryOwnerLedger(runtime *retentionTrialRuntime) boundaryOwnerLed
 }
 
 func TestRetentionBoundaryAbsentOrRetiredOwnerDoesNotAllocate(t *testing.T) {
+	t.Parallel()
 	for _, retired := range []bool{false, true} {
 		for _, asynchronous := range []bool{false, true} {
 			name := "absent"
@@ -85,6 +86,7 @@ func TestRetentionBoundaryAbsentOrRetiredOwnerDoesNotAllocate(t *testing.T) {
 }
 
 func TestRetentionBoundaryFaultBetweenRegistryCheckAndReserveDoesNotResurrect(t *testing.T) {
+	t.Parallel()
 	fixture := newRotationFixture(t)
 	runtime := fixture.registry.retention
 	key := journalKey(fixture.previous)

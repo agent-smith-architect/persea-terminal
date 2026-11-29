@@ -10,6 +10,7 @@ import (
 )
 
 func TestAttachRejectsRetiredEngineBeforeEffects(t *testing.T) {
+	t.Parallel()
 	for _, raw := range []string{`{"type":"attach","mode":"observe"}`, `{"type":"attach","mode":"control","engine":""}`, `{"type":"attach","mode":"control","engine":"other"}`} {
 		for _, validated := range []bool{false, true} {
 			var ctrl proto.Control

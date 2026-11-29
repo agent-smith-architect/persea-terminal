@@ -33,7 +33,7 @@ func startRealBrokerForAgentTest(t *testing.T) (string, string, config.TmuxServe
 
 	tmuxSock := filepath.Join(dir, "tmux.sock")
 	tmuxServer := config.TmuxServer{Label: "default", SocketPath: tmuxSock}
-	cmd := exec.Command("tmux", "-u", "-S", tmuxSock, "new-session", "-d", "-s", "work", "-x", "80", "-y", "24", "sh")
+	cmd := exec.Command("tmux", "-u", "-f", "/dev/null", "-S", tmuxSock, "new-session", "-d", "-s", "work", "-x", "80", "-y", "24", "sh")
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("start tmux: %v (%s)", err, string(out))
 	}

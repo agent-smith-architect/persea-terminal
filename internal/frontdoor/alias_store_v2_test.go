@@ -285,11 +285,20 @@ func TestAliasByteLimitEvictsOldestDetachedOnDisk(t *testing.T) {
 		t.Fatal(err)
 	}
 	live := mustAlias(t, s, "Live", aliasTarget(9, "$live", "live"))
+	sampleBytes := 0
 	for i := 0; ; i++ {
 		id := fmt.Sprintf("%032x", i)
 		r := AliasRecord{AliasID: id, DisplayAlias: fmt.Sprintf("Record%05d %s", i, strings.Repeat("界", 100)), Realm: "r", Server: "s", SessionName: fmt.Sprintf("tm%d", i), Incarnation: auth(7, fmt.Sprintf("$%d", i)), State: "detached", Revision: 2, CreatedAt: time.Unix(1, 0), UpdatedAt: time.Unix(int64(100+i), 0)}
 		r.NormalizedAlias, _ = normalizeAlias(r.DisplayAlias)
 		s.records[id] = r
+		if sampleBytes == 0 {
+			if raw, err := json.Marshal(r); err == nil {
+				sampleBytes = len(raw) + 1
+			}
+		}
+		if len(s.records)*sampleBytes < aliasStoreMaxBytes-32768 {
+			continue
+		}
 		if data, _ := json.Marshal(aliasStoreFile{Version: aliasStoreVersion, Aliases: s.list()}); len(data) > aliasStoreMaxBytes-600 {
 			break
 		}
@@ -316,11 +325,20 @@ func TestAliasByteLimitEvictsOldestDetachedOnDisk(t *testing.T) {
 		t.Fatalf("store over its byte limit or unreadable: %v", err)
 	}
 	full := memoryAliases(t)
+	fullSampleBytes := 0
 	for i := 0; ; i++ {
 		id := fmt.Sprintf("%032x", i)
 		r := AliasRecord{AliasID: id, DisplayAlias: fmt.Sprintf("Active%05d %s", i, strings.Repeat("界", 100)), Realm: "r", Server: "s", SessionName: fmt.Sprintf("tm%d", i), Incarnation: auth(7, fmt.Sprintf("$%d", i)), State: "active", Revision: 1, CreatedAt: time.Unix(1, 0), UpdatedAt: time.Unix(1, 0)}
 		r.NormalizedAlias, _ = normalizeAlias(r.DisplayAlias)
 		full.records[id] = r
+		if fullSampleBytes == 0 {
+			if raw, err := json.Marshal(r); err == nil {
+				fullSampleBytes = len(raw) + 1
+			}
+		}
+		if len(full.records)*fullSampleBytes < aliasStoreMaxBytes-32768 {
+			continue
+		}
 		if data, _ := json.Marshal(aliasStoreFile{Version: aliasStoreVersion, Aliases: full.list()}); len(data) > aliasStoreMaxBytes-600 {
 			break
 		}

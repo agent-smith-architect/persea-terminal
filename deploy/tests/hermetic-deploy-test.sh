@@ -715,21 +715,22 @@ env "${hermetic_env[@]}" \
   "FAKE_STAGE_PLANT=1" \
   "PERSEA_DEPLOY_ROOT=$SCRUBBED_ROOT" \
   "$DEPLOY_DIR/install.sh" >"$TMP/scrubbed-path-install.out"
-[[ $(wc -l <"$FAKE_STATE/build-uid.log") == 8 ]] || fail 'scrubbed-PATH install did not run all eight npm/Go invocations'
+[[ $(wc -l <"$FAKE_STATE/build-uid.log") == 7 ]] || fail 'scrubbed-PATH install did not run all seven npm/Go invocations'
 ! grep -q -v "real=$PT_FIXTURE_FRONT_UID effective=$PT_FIXTURE_FRONT_UID" "$FAKE_STATE/build-uid.log" || fail 'scrubbed-PATH install ran a toolchain process outside the configured build UID'
-[[ $(grep -c '^npm ' "$FAKE_STATE/build-uid.log") == 5 && $(grep -c '^go ' "$FAKE_STATE/build-uid.log") == 3 ]] || fail 'scrubbed-PATH install toolchain ledger drifted'
+[[ $(grep -c '^npm ' "$FAKE_STATE/build-uid.log") == 5 && $(grep -c '^go ' "$FAKE_STATE/build-uid.log") == 2 ]] || fail 'scrubbed-PATH install toolchain ledger drifted'
+grep -Fq ' args=test -race -timeout 30m ./...' "$FAKE_STATE/build-uid.log" || fail 'scrubbed-PATH install did not run full go test -race ./...'
 pass 'scrubbed root PATH resolves an explicit toolchain and runs every npm/Go process as the configured build UID'
 
-[[ $(grep -c ' LANG=C.UTF-8 LC_ALL=C.UTF-8 ' "$FAKE_STATE/build-uid.log") == 8 ]] || fail 'not all eight build invocations received both fixed UTF-8 locale variables'
+[[ $(grep -c ' LANG=C.UTF-8 LC_ALL=C.UTF-8 ' "$FAKE_STATE/build-uid.log") == 7 ]] || fail 'not all seven build invocations received both fixed UTF-8 locale variables'
 mapfile -t build_tmpdirs < <(sed -n 's/^.* TMPDIR=\([^ ]*\) args=.*$/\1/p' "$FAKE_STATE/build-uid.log")
-[[ ${#build_tmpdirs[@]} == 8 ]] || fail 'build TMPDIR ledger did not contain eight entries'
+[[ ${#build_tmpdirs[@]} == 7 ]] || fail 'build TMPDIR ledger did not contain seven entries'
 [[ $(printf '%s\n' "${build_tmpdirs[@]}" | sort -u | wc -l) == 1 ]] || fail 'build invocations did not share one private TMPDIR'
 short_build_tmp=${build_tmpdirs[0]}
 [[ $short_build_tmp == /tmp/pt.????????/w/t ]] || fail "build TMPDIR is not the fixed short private shape: $short_build_tmp"
 [[ $short_build_tmp != "$ambient_tmp"* ]] || fail 'installer inherited the operator TMPDIR'
 frozen_socket_suffix='/TestIngressSocketStateAndCleanupFailClosedreplacement_cleanup4294967295/001/front.sock'
 [[ $((${#short_build_tmp} + ${#frozen_socket_suffix})) == 107 ]] || fail 'frozen worst-case Unix-socket path is not exactly within the 107-byte budget'
-pass 'all eight build invocations receive fixed UTF-8 locale and one non-inherited 107-byte-safe private TMPDIR'
+pass 'all seven build invocations receive fixed UTF-8 locale and one non-inherited 107-byte-safe private TMPDIR'
 
 PATH_BUDGET_MUTANT="$DEPLOY_DIR/.install-old-build-root-mutant.$$"
 cp -- "$DEPLOY_DIR/install.sh" "$PATH_BUDGET_MUTANT"

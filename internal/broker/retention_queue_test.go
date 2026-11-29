@@ -15,6 +15,7 @@ func queuedRetentionCommands(queue *retentionCommandQueue) []*retentionCommand {
 }
 
 func TestRetentionControlRunsBoundAlternatingRejectionsAndFundedSeparators(t *testing.T) {
+	t.Parallel()
 	runtime := sourceReservationRuntime()
 	runtime.options.sourceRealm = ""
 	runtime.options.maxCommands = 16
@@ -70,6 +71,7 @@ func TestRetentionControlRunsBoundAlternatingRejectionsAndFundedSeparators(t *te
 }
 
 func TestRetentionHeldFenceChurnHasBoundedOutboxOwnership(t *testing.T) {
+	t.Parallel()
 	entered, release := make(chan struct{}), make(chan struct{})
 	var once, releaseOnce sync.Once
 	unblock := func() { releaseOnce.Do(func() { close(release) }) }

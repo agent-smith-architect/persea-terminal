@@ -78,6 +78,7 @@ func prepareRecordingProviderForTest(t *testing.T, effects *UnifiedDevPaneEffect
 // These two tests preserve the real adoption and creation witnesses from the
 // baseline regression tests. Their hold is a storage dependency, not a timing guess.
 func TestRecordingRegressionAdoptionWaitsForInitialCommit(t *testing.T) {
+	t.Parallel()
 	f := newAdoptionFixture(t, 0)
 	session := f.startPaneCommand(t, "recording-initial", "printf 'synthetic initial state\\n'; exec sleep 600")
 	entered, release := make(chan struct{}), make(chan struct{})
@@ -131,6 +132,7 @@ func TestRecordingRegressionAdoptionWaitsForInitialCommit(t *testing.T) {
 }
 
 func TestRecordingRegressionCreationWaitsForInitialCommit(t *testing.T) {
+	t.Parallel()
 	realm := openRetentionRealm(t, "initial-birth")
 	entered, release := make(chan struct{}), make(chan struct{})
 	var once, releaseOnce sync.Once
@@ -214,6 +216,7 @@ func startRecordingInitialForTest(t *testing.T, registry *paneRegistry, witness 
 }
 
 func TestRecordingRegressionLaterBoundaryIsNotInitialReceipt(t *testing.T) {
+	t.Parallel()
 	for _, stage := range []string{"append", "sync", "commit"} {
 		for failedChunk := 1; failedChunk <= 3; failedChunk++ {
 			t.Run(fmt.Sprintf("%s/chunk-%d", stage, failedChunk), func(t *testing.T) {
@@ -273,6 +276,7 @@ func TestRecordingRegressionLaterBoundaryIsNotInitialReceipt(t *testing.T) {
 }
 
 func TestRecordingInitialReceiptRechecksExactCurrentAuthority(t *testing.T) {
+	t.Parallel()
 	for _, change := range []string{"cancel", "deadline", "transport", "generation", "operation", "witness", "failure", "coverage", "source", "geometry", "sequence"} {
 		t.Run(change, func(t *testing.T) {
 			_, registry, witness := newRecordingInitialFixture(t)
@@ -344,6 +348,7 @@ func TestRecordingInitialReceiptRechecksExactCurrentAuthority(t *testing.T) {
 // before AdvanceCommitted. No stage hook supplies the error: journal readback
 // must detect it, the adapter must propagate it, and the operation must refuse.
 func TestRecordingInitialActualAdapterRejectsVerificationFailure(t *testing.T) {
+	t.Parallel()
 	effects, registry, witness := newRecordingInitialFixture(t)
 	corrupted := false
 	registry.retention.options.stage = func(stage string, _ unifiedjournal.PaneKey) error {
@@ -395,6 +400,7 @@ func TestRecordingInitialActualAdapterRejectsVerificationFailure(t *testing.T) {
 }
 
 func TestRecordingAdoptionLosesInterestOrSourceWhileInitialHeld(t *testing.T) {
+	t.Parallel()
 	for _, failure := range []string{"cancel", "deadline", "unit death", "source replacement"} {
 		t.Run(failure, func(t *testing.T) {
 			f := newAdoptionFixture(t, 0)
@@ -484,6 +490,7 @@ func TestRecordingAdoptionLosesInterestOrSourceWhileInitialHeld(t *testing.T) {
 }
 
 func TestRecordingInitialWaitDecodesWhileStorageHeld(t *testing.T) {
+	t.Parallel()
 	effects, registry, witness := newRecordingInitialFixture(t)
 	entered, release := make(chan struct{}), make(chan struct{})
 	var once, releaseOnce sync.Once
@@ -550,6 +557,7 @@ func TestRecordingInitialWaitDecodesWhileStorageHeld(t *testing.T) {
 }
 
 func TestRecordingInitialCancellationRetainsDispatcherOwnership(t *testing.T) {
+	t.Parallel()
 	for _, closing := range []bool{false, true} {
 		t.Run(fmt.Sprintf("close-wins-%v", closing), func(t *testing.T) {
 			recordingInitialCancellationRetainsDispatcherOwnership(t, closing)
@@ -558,6 +566,7 @@ func TestRecordingInitialCancellationRetainsDispatcherOwnership(t *testing.T) {
 }
 
 func TestRecordingInitialCancellationKeepsDecodingAcceptedStream(t *testing.T) {
+	t.Parallel()
 	effects, registry, witness := newRecordingInitialFixture(t)
 	entered, release := make(chan struct{}), make(chan struct{})
 	var once, releaseOnce sync.Once
@@ -683,6 +692,7 @@ func recordingInitialCancellationRetainsDispatcherOwnership(t *testing.T, closin
 }
 
 func TestRecordingInitialBlankRecordAndSnapshotGate(t *testing.T) {
+	t.Parallel()
 	effects, registry, witness := newRecordingInitialFixture(t)
 	key := journalKey(witness)
 	effects.active[witness.Session.Session] = key
@@ -709,6 +719,7 @@ func TestRecordingInitialBlankRecordAndSnapshotGate(t *testing.T) {
 }
 
 func TestRecordingSilentCreationCapturesActualBlankState(t *testing.T) {
+	t.Parallel()
 	f := newAdoptionFixture(t, 8)
 	name := f.effects.dev.Session
 	effects, err := f.effects.BeginSessionBirth(f.server.Label, name)
@@ -747,6 +758,7 @@ func TestRecordingSilentCreationCapturesActualBlankState(t *testing.T) {
 }
 
 func TestRecordingRotationCancellationBeforeAndAfterSeal(t *testing.T) {
+	t.Parallel()
 	for _, edge := range []string{"before_seal_start", "before_registry_commit"} {
 		t.Run(edge, func(t *testing.T) {
 			f := newAdoptionFixture(t, 8)

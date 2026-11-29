@@ -47,6 +47,7 @@ func generationEndLine(session string, reason proto.SubscriberCloseReason, cause
 // A flow-control violation ends the generation through the faulted reap, which
 // must state its cause like an ordinary observer exit.
 func TestFlowControlFailureLogsItsCause(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("real tmux observer flow-control test")
 	}
@@ -82,6 +83,7 @@ func TestFlowControlFailureLogsItsCause(t *testing.T) {
 // settlement owner names the cause. An owner that removes the active key logs
 // the end itself; the unit's later reap must add no second line.
 func TestFatalSettlementLogsItsCauseOnce(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("real tmux observer rotation test")
 	}

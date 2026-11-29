@@ -207,6 +207,7 @@ func openFreshnessClient(t *testing.T, f *adoptionFixture, session string) *fres
 // paused until typing has been quiet, then flows again; a page that keeps
 // consuming types freely however much time passes.
 func TestUnifiedInputIsPausedUntilThePageHasConsumedRecentOutput(t *testing.T) {
+	t.Parallel()
 	const window, quiet = time.Second, 500 * time.Millisecond
 	clock := &freshnessTestClock{now: time.Now()}
 	f := newRecordingSettlementFixture(t, func(effects *UnifiedDevPaneEffects) {
@@ -269,6 +270,7 @@ func TestUnifiedInputIsPausedUntilThePageHasConsumedRecentOutput(t *testing.T) {
 // the page is caught up (without waiting for inputResumeQuiet), and reports
 // input_still_paused without extending refusedAt when the page is still behind.
 func TestUnifiedExplicitResumeClearsPauseImmediatelyWhenCaughtUp(t *testing.T) {
+	t.Parallel()
 	const window, quiet = time.Second, 5 * time.Second
 	clock := &freshnessTestClock{now: time.Now()}
 	f := newRecordingSettlementFixture(t, func(effects *UnifiedDevPaneEffects) {
@@ -340,6 +342,7 @@ func TestUnifiedExplicitResumeClearsPauseImmediatelyWhenCaughtUp(t *testing.T) {
 // A receipt for frames the broker never wrote, or one that does not advance,
 // ends the attachment as a protocol violation.
 func TestUnifiedConsumptionReceiptOutOfRangeEndsTheAttachment(t *testing.T) {
+	t.Parallel()
 	for name, frames := range map[string]func(*freshnessClient) []uint64{
 		"beyond written":   func(c *freshnessClient) []uint64 { return []uint64{c.frames + 1_000_000} },
 		"does not advance": func(c *freshnessClient) []uint64 { return []uint64{c.frames, c.frames} },
@@ -363,6 +366,7 @@ func TestUnifiedConsumptionReceiptOutOfRangeEndsTheAttachment(t *testing.T) {
 // far behind, and the generation's clock is gone: input must be refused, not
 // judged against a record that no longer exists.
 func TestUnifiedInputFromARetiredGenerationIsPaused(t *testing.T) {
+	t.Parallel()
 	// The refusal is observed at the gate, while the page is not reading:
 	// once the page reads again, the rotation verdict and the in-band refusal
 	// race for the socket, and the verdict ends the attachment.
@@ -420,6 +424,7 @@ func (w *signalledWriter) Write(p []byte) (int, error) {
 // The broker reads receipts, pings and input in one loop. A receipt must not
 // wait for an unrelated output write parked on a slow peer.
 func TestConsumptionReceiptDoesNotWaitBehindOutput(t *testing.T) {
+	t.Parallel()
 	live := func(text string) []byte {
 		encoded, err := attachmentwire.Encode(terminal.Frame{Version: terminal.ProtocolVersion, Type: terminal.FrameLive, Source: strings.Repeat("A", 43), Epoch: 1, Cut: 1, Data: []byte(text)}, attachmentwire.ServerToBrowser)
 		if err != nil {

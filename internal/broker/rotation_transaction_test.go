@@ -89,6 +89,7 @@ func (fixture *rotationFixture) successorGeneration(next controlmode.PaneWitness
 // unit. It must not trip the realm-wide breaker, which would destroy every
 // other session's admission and refuse re-adoption of this one.
 func TestRotationFatalCommitDoesNotTripRealmBreaker(t *testing.T) {
+	t.Parallel()
 	fixture := newRotationFixture(t)
 	other := controlmode.PaneWitness{
 		Session: controlmode.SessionWitness{Server: "main", Session: "$rotation-other", ControlGeneration: 1},
@@ -140,6 +141,7 @@ func TestRotationFatalCommitDoesNotTripRealmBreaker(t *testing.T) {
 // sibling must remain routable after Commit. It must never leave the sibling
 // admitted-but-unroutable.
 func TestRotationRotationRefusesOrCarriesSiblingPane(t *testing.T) {
+	t.Parallel()
 	fixture := newRotationFixture(t)
 	sibling := fixture.previous
 	sibling.Pane = "%rotation-sibling"
@@ -199,6 +201,7 @@ func TestRotationRotationRefusesOrCarriesSiblingPane(t *testing.T) {
 // ControlGeneration", every predecessor that is not the live admitted
 // witness, and an already-admitted successor route — all without residue.
 func TestRotationBeginRejectsEveryNonRotationShapeWithoutResidue(t *testing.T) {
+	t.Parallel()
 	fixture := newRotationFixture(t)
 	before := fixture.rotationAccounting()
 	shapes := map[string]func(*controlmode.PaneWitness){
@@ -258,6 +261,7 @@ func TestRotationBeginRejectsEveryNonRotationShapeWithoutResidue(t *testing.T) {
 // condition Commit would otherwise install over: a dead unit, a drifted
 // witness set, a moved active key, and a bootstrap that was never written.
 func TestRotationValidateRefusesDeadUnitDriftedWitnessAndMissingBootstrap(t *testing.T) {
+	t.Parallel()
 	cases := map[string]func(*rotationFixture, *paneRotationTxn){
 		"missing_bootstrap": func(*rotationFixture, *paneRotationTxn) {},
 		"unit_death": func(fixture *rotationFixture, txn *paneRotationTxn) {
@@ -349,6 +353,7 @@ func (fixture *rotationFixture) writeBootstrap(txn *paneRotationTxn) {
 // generation; the generation must still be released once that reference
 // drops, or every such abort leaks a pane slot.
 func TestRotationAbortLeavesZeroResidueAtEveryStage(t *testing.T) {
+	t.Parallel()
 	for _, stage := range []string{"begin", "bootstrap_in_flight", "bootstrap_durable", "validated"} {
 		t.Run(stage, func(t *testing.T) {
 			fixture := newRotationFixture(t)
@@ -427,6 +432,7 @@ func TestRotationAbortLeavesZeroResidueAtEveryStage(t *testing.T) {
 // Commit marks the successor generation admitted, ownership is released, and
 // a settled transaction is inert on every later call.
 func TestRotationSettleSemanticsAndSuccessorAdmission(t *testing.T) {
+	t.Parallel()
 	fixture := newRotationFixture(t)
 	next := fixture.next(2)
 	reservation := fixture.materialize(next)
@@ -500,6 +506,7 @@ func TestRotationSettleSemanticsAndSuccessorAdmission(t *testing.T) {
 // Concurrent Begins for one predecessor admit exactly one transaction, and
 // every loser leaves no provisional generation, ownership, or accounting.
 func TestRotationConcurrentBeginsAdmitExactlyOne(t *testing.T) {
+	t.Parallel()
 	fixture := newRotationFixture(t)
 	before := fixture.rotationAccounting()
 	const fanout = 6
@@ -561,6 +568,7 @@ func TestRotationConcurrentBeginsAdmitExactlyOne(t *testing.T) {
 // changes; every predecessor byte accepted before Commit is journaled to the
 // predecessor; the successor accepts output only after Commit.
 func TestRotationLivePathsAcrossTransactionUnderRace(t *testing.T) {
+	t.Parallel()
 	fixture := newRotationFixture(t)
 	other := controlmode.PaneWitness{
 		Session: controlmode.SessionWitness{Server: "main", Session: "$rotation-race-other", ControlGeneration: 1},
@@ -728,6 +736,7 @@ func TestRotationLivePathsAcrossTransactionUnderRace(t *testing.T) {
 // transaction can no longer commit (Validate refuses). This is why the
 // rotation flow must buffer post-boundary bytes until after Commit.
 func TestRotationPreCommitSuccessorObservationNeverReachesSuccessorAndBlocksCommit(t *testing.T) {
+	t.Parallel()
 	fixture := newRotationFixture(t)
 	before := fixture.rotationAccounting()
 	next := fixture.next(2)

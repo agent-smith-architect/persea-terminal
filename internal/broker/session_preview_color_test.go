@@ -6,6 +6,7 @@ import (
 )
 
 func TestPreviewANSIOnlyRetainsBoundedSGR(t *testing.T) {
+	t.Parallel()
 	for _, test := range []struct{ input, want string }{
 		{"\x1b[31mred\x1b[0m", "\x1b[31mred\x1b[0m"},
 		{"\x1b[38;2;2;40;255mrgb", "\x1b[38;2;2;40;255mrgb"},
@@ -25,6 +26,7 @@ func TestPreviewANSIOnlyRetainsBoundedSGR(t *testing.T) {
 }
 
 func TestPreviewDroppedRowsKeepColorAndResets(t *testing.T) {
+	t.Parallel()
 	input := "\x1b[1;38;2;20;40;60mfirst\nsecond\n\x1b[22;39;48;5;200mthird\nfourth\n"
 	rows := strings.Split(previewRowsWithStyle(input), "\n")
 	if !strings.HasPrefix(rows[1], "\x1b[0m\x1b[1;38;2;20;40;60m") {

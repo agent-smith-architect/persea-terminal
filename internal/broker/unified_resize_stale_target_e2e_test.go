@@ -21,6 +21,7 @@ import (
 // resize gate, and the gate says so with stale_target before anything is
 // issued; tmux geometry is untouched by the refused request.
 func TestUnifiedResizeStaleTargetIsFatalNotOperational(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("real tmux stale-target resize regression tests")
 	}
@@ -106,6 +107,7 @@ func TestUnifiedResizeStaleTargetIsFatalNotOperational(t *testing.T) {
 // an UNCHANGED pane about its columns is one request's outcome, and the
 // attachment carries on to a correct Fit.
 func TestUnifiedResizeBrowserColumnMismatchStaysOperational(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("real tmux request-policy resize regression test")
 	}

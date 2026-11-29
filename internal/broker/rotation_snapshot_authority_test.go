@@ -13,6 +13,7 @@ import (
 )
 
 func TestRotationHistoricalDisconnectRequiresRouterEligibility(t *testing.T) {
+	t.Parallel()
 	fixture := newRotationFixture(t)
 	previous := fixture.previous
 	fixture.lifecycleDie()
@@ -92,6 +93,7 @@ func TestRotationHistoricalDisconnectRequiresRouterEligibility(t *testing.T) {
 }
 
 func TestRotationSnapshotReadDoesNotHoldSubscriberAuthority(t *testing.T) {
+	t.Parallel()
 	fixture := newRotationFixture(t)
 	key := journalKey(fixture.previous)
 	entered := make(chan struct{})
@@ -180,6 +182,7 @@ func TestRotationSnapshotReadDoesNotHoldSubscriberAuthority(t *testing.T) {
 }
 
 func TestRotationSnapshotRegistrationPublishesConcurrentCommitExactlyOnce(t *testing.T) {
+	t.Parallel()
 	fixture := newRotationFixture(t)
 	marker := []byte("snapshot-after-snapshot")
 	started := make(chan struct{})
@@ -254,6 +257,7 @@ func TestRotationSnapshotRegistrationPublishesConcurrentCommitExactlyOnce(t *tes
 }
 
 func TestRotationSnapshotRetriesAcrossRotationCommit(t *testing.T) {
+	t.Parallel()
 	fixture := newRotationFixture(t)
 	rotation := rotationPrepareRotation(t, fixture)
 	entered := make(chan struct{})

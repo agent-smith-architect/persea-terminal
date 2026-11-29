@@ -269,7 +269,9 @@ async function main(): Promise<void> {
 
   const binary = path.join(artifactRoot, "persea-terminal-e2e1");
   command("go", ["build", "-o", binary, "./cmd/persea-terminal"], repo, 180_000);
-  command("npm", ["run", "build"], path.join(repo, "ui"), 120_000);
+  if (process.env.PERSEA_E2E1_SKIP_UI_BUILD !== "1") {
+    command("npm", ["run", "build"], path.join(repo, "ui"), 120_000);
+  }
   start(binary, ["broker", "--socket", brokerSocket, "--config", brokerConfig], "broker.log");
   await until("broker socket", () => fs.existsSync(brokerSocket));
   start(binary, ["front", "--config", frontConfig, "--static-dir", "ui/dist"], "front.log");

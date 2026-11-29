@@ -8,6 +8,7 @@ import (
 )
 
 func TestFrontierClockAnswersTheLastSequencePublishedByAnInstant(t *testing.T) {
+	t.Parallel()
 	const window = 640 * time.Millisecond // 10 ms resolution
 	base := time.Unix(1_000_000, 0)
 	var clock frontierClock
@@ -66,6 +67,7 @@ func TestFrontierClockAnswersTheLastSequencePublishedByAnInstant(t *testing.T) {
 }
 
 func TestInputFreshnessMapsReceiptsToCompletedSequences(t *testing.T) {
+	t.Parallel()
 	var fresh inputFreshness
 	fresh.start(unifiedjournal.PaneKey{})
 	fresh.delivered(3, 10)
@@ -101,6 +103,7 @@ func TestInputFreshnessMapsReceiptsToCompletedSequences(t *testing.T) {
 // completes; the mark must still advance consumption when it lands, or a quiet
 // caught-up page stays paused with nothing left to acknowledge.
 func TestInputFreshnessAppliesAReceiptThatOvertakesItsMark(t *testing.T) {
+	t.Parallel()
 	var fresh inputFreshness
 	fresh.start(unifiedjournal.PaneKey{})
 	fresh.delivered(1, 3)
@@ -123,6 +126,7 @@ func TestInputFreshnessAppliesAReceiptThatOvertakesItsMark(t *testing.T) {
 // the publication lock; the clock itself answers a pruned instant
 // conservatively.
 func TestInputFreshnessPruningCannotEraseAnOldDebt(t *testing.T) {
+	t.Parallel()
 	const window = 10 * time.Second
 	base := time.Unix(3_000_000, 0)
 	var clock frontierClock
@@ -144,6 +148,7 @@ func TestInputFreshnessPruningCannotEraseAnOldDebt(t *testing.T) {
 // has freshness authority: a subscribed generation with no publications owes
 // nothing, and a key with no clock is refused however little it owes.
 func TestInputFreshnessRequiresGenerationAuthority(t *testing.T) {
+	t.Parallel()
 	var effects UnifiedDevPaneEffects
 	key := unifiedjournal.PaneKey{ControlGeneration: 1}
 	writer := &unifiedAttachmentFrameWriter{provider: &effects}
@@ -171,6 +176,7 @@ func TestInputFreshnessRequiresGenerationAuthority(t *testing.T) {
 // With the mark ring full, the oldest mark is dropped: a receipt covering only
 // it under-reports consumption rather than over-reporting it.
 func TestInputFreshnessDropsTheOldestMarkConservatively(t *testing.T) {
+	t.Parallel()
 	var fresh inputFreshness
 	for i := uint64(1); i <= deliveredMarks+1; i++ {
 		fresh.delivered(i, int64(i*10))
@@ -188,6 +194,7 @@ func TestInputFreshnessDropsTheOldestMarkConservatively(t *testing.T) {
 }
 
 func TestInputFreshnessPausesUntilCaughtUpAndQuiet(t *testing.T) {
+	t.Parallel()
 	const window, quiet = 10 * time.Second, 2 * time.Second
 	base := time.Unix(2_000_000, 0)
 	var published int64

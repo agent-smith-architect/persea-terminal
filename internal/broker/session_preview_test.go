@@ -30,6 +30,7 @@ func previewControl(t *testing.T, server *Server, serverLabel, sessionID string)
 // and a configured-but-absent server reports server_unavailable rather than a
 // free-text transport error.
 func TestPreviewRefusalsAreTypedWithoutFreeText(t *testing.T) {
+	t.Parallel()
 	dir := shortTempDir(t)
 	server := &Server{config: config.Broker{Realm: "local", Servers: []config.TmuxServer{{Label: "main", SocketPath: filepath.Join(dir, "absent.sock")}}}}
 	for name, tc := range map[string]struct {
@@ -55,6 +56,7 @@ func TestPreviewRefusalsAreTypedWithoutFreeText(t *testing.T) {
 }
 
 func TestStripPreviewControlBytes(t *testing.T) {
+	t.Parallel()
 	for name, tc := range map[string]struct{ in, want string }{
 		"escape_sequences": {"a\x1b[31mb\x1b[0mc", "a[31mb[0mc"},
 		"crlf":             {"one\r\ntwo\r", "one\ntwo"},
@@ -76,6 +78,7 @@ func TestStripPreviewControlBytes(t *testing.T) {
 // geometry, tabs preserved, and no escape byte surviving the strip — while the
 // pane state is left untouched (read-only: no mode, no size, no focus change).
 func TestPreviewControlOpCapturesActivePane(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("real tmux preview lifecycle")
 	}
@@ -135,6 +138,7 @@ func TestPreviewControlOpCapturesActivePane(t *testing.T) {
 // tail survives, the oldest rows fall off, and the bound is surfaced as
 // truncated rather than silently.
 func TestPreviewBoundsRowsToNewestLimit(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("real tmux preview lifecycle")
 	}

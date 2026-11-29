@@ -27,6 +27,7 @@ func rotationStartupWitness() startupPaneWitness {
 }
 
 func TestSourceStartupIdentityUsesOriginalAndChecksFinalGeometry(t *testing.T) {
+	t.Parallel()
 	live := rotationStartupWitness()
 	initial := unifiedjournal.Geometry{Columns: 80, Rows: 24}
 	final := live.geometry
@@ -68,6 +69,7 @@ func TestSourceStartupIdentityUsesOriginalAndChecksFinalGeometry(t *testing.T) {
 }
 
 func TestSourceStartupGeometryAmbiguityKeepsReconstructionAdmission(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("real tmux source inventory and recovery gate")
 	}
@@ -163,6 +165,7 @@ func TestSourceStartupGeometryAmbiguityKeepsReconstructionAdmission(t *testing.T
 }
 
 func TestSourceStartupRecoveryRecordIsTypedBoundedAndPathRedacted(t *testing.T) {
+	t.Parallel()
 	record := startupRecoveryRecord(unifiedjournal.Recovery{
 		Key:      unifiedjournal.PaneKey{Server: "main", Session: "$1", Window: "@2", Pane: "%3", ControlGeneration: 7},
 		Decision: unifiedjournal.RecoveryRetainAmbiguous, Outcome: unifiedjournal.RecoveryRetainedAmbiguous,
@@ -225,6 +228,7 @@ func rotationRecoveryAuthority(t *testing.T, cfg config.Broker, server config.Tm
 }
 
 func TestSourceFitRestartKeepsExactGenerationAndFreshInput(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("real tmux fit/restart regression test")
 	}
@@ -323,6 +327,7 @@ func TestSourceFitRestartKeepsExactGenerationAndFreshInput(t *testing.T) {
 }
 
 func TestSourceChangedPaneProcessIsReplacement(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("real tmux replacement regression test")
 	}

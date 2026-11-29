@@ -36,6 +36,7 @@ func (effects pausedDisciplineEffects) retentionTrial() retentionTrialOptions {
 }
 
 func TestRetentionPausedIsPublishedUnderRuntimeMu(t *testing.T) {
+	t.Parallel()
 	if !raceDetectorEnabled {
 		t.Skip("verdict is the race detector's; run with -race")
 	}

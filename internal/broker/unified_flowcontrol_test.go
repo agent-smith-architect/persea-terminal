@@ -18,6 +18,7 @@ import (
 // and pauses the target pane. The pane then floods unique rows before the exact
 // production adoption composite runs.
 func TestUnifiedAdoptionRejectsObserverFlowControl(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("real tmux flow-control adoption regression test")
 	}
@@ -111,6 +112,7 @@ func TestUnifiedAdoptionRejectsObserverFlowControl(t *testing.T) {
 }
 
 func TestUnifiedObserverFlowControlTripwireClosedSet(t *testing.T) {
+	t.Parallel()
 	effects := &UnifiedDevPaneEffects{}
 	for _, event := range []controlmode.Event{
 		{Kind: controlmode.EventPause, Name: "pause", Args: "%1"},
@@ -127,6 +129,7 @@ func TestUnifiedObserverFlowControlTripwireClosedSet(t *testing.T) {
 }
 
 func TestUnifiedActiveObserverFlowControlRunsDeathProtocol(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("real tmux observer death protocol")
 	}
@@ -171,6 +174,7 @@ func TestUnifiedActiveObserverFlowControlRunsDeathProtocol(t *testing.T) {
 }
 
 func TestUnifiedAdoptionReadinessRejectsSignalLessNoOutput(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("real tmux readiness interrogation")
 	}
@@ -206,6 +210,7 @@ func TestUnifiedAdoptionReadinessRejectsSignalLessNoOutput(t *testing.T) {
 }
 
 func TestUnifiedObserverReadinessRejectsDangerousClientFlags(t *testing.T) {
+	t.Parallel()
 	for _, flags := range []string{"pause-after=1", "ignore-size,pause-after=500", "no-output", "ignore-size,no-output"} {
 		if err := rejectObserverClientFlags(flags); !errors.Is(err, ErrUnifiedObserverFlowControl) {
 			t.Fatalf("flags %q error=%v", flags, err)
@@ -236,6 +241,7 @@ func TestUnifiedObserverReadinessRejectsDangerousClientFlags(t *testing.T) {
 }
 
 func TestUnifiedAdoptionCompositeInterrogatesAndNormalizesBeforeCapture(t *testing.T) {
+	t.Parallel()
 	line := adoptionCompositeLine("%42")
 	parts := strings.Split(strings.TrimSuffix(line, "\n"), " ; ")
 	if len(parts) != adoptionCompositeBlocks {

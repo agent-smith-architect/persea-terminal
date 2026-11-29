@@ -8,6 +8,7 @@ import (
 )
 
 func TestRecordingFullReadersLeaveMaximumRecordAndCaptureHeadroom(t *testing.T) {
+	t.Parallel()
 	shared := &recordingCopyBudget{}
 	readers := recordingReaderBudget{copies: shared}
 	transients := recordingTransientBudget{copies: shared}

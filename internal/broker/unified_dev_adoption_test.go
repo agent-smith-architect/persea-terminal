@@ -190,6 +190,7 @@ func splitAdoptionJournal(t *testing.T, data []byte, pending string) (bootstrap,
 // success, and the session is registered for guarded commands and
 // snapshot+tail.
 func TestUnifiedAdoptionTextEquivalence(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("real tmux adoption lifecycle")
 	}
@@ -279,6 +280,7 @@ func TestUnifiedAdoptionTextEquivalence(t *testing.T) {
 // ground truth. A marker whose bytes straddle the boundary itself is counted
 // through the seam join of the cursor row's text with the tail.
 func TestUnifiedAdoptionBoundaryMarkerConservation(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("real tmux adoption lifecycle")
 	}
@@ -382,6 +384,7 @@ func TestUnifiedAdoptionBoundaryMarkerConservation(t *testing.T) {
 // immediately after it, so the joined bytes form the complete valid sequence
 // at the seam.
 func TestUnifiedAdoptionSplitSequenceSeam(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("real tmux adoption lifecycle")
 	}
@@ -408,7 +411,9 @@ func TestUnifiedAdoptionSplitSequenceSeam(t *testing.T) {
 		},
 	}
 	for _, testCase := range cases {
+		testCase := testCase
 		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
 			fixture := newAdoptionFixture(t, 0)
 			sessionID := fixture.startPaneCommand(t, "stall", testCase.command)
 			pollUntil(t, 5*time.Second, "the pane to stall mid-sequence", func() bool {
@@ -448,6 +453,7 @@ func TestUnifiedAdoptionSplitSequenceSeam(t *testing.T) {
 // ineligible target refuses with its own typed error and leaves no journal
 // file, no active projection, no in-progress marker, and no registered unit.
 func TestUnifiedAdoptionRefusalsAreTypedAndArtifactFree(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("real tmux adoption lifecycle")
 	}
@@ -533,6 +539,7 @@ func TestUnifiedAdoptionRefusalsAreTypedAndArtifactFree(t *testing.T) {
 // test seam without real version drift. Admission may succeed or refuse the
 // unbounded source at its quota; either outcome must preserve atomicity.
 func TestUnifiedAdoptionCompositeAtomicityUnderFlood(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("real tmux adoption flood")
 	}
@@ -741,6 +748,7 @@ func assertFloodAdoptionRefused(t *testing.T, fixture *adoptionFixture, sessionI
 // origin-honest — the provider starts with no active sessions, and the same
 // session adopts again into a FRESH generation past the stale one.
 func TestUnifiedAdoptionRestartFailsClosedAndReadoptable(t *testing.T) {
+	t.Parallel()
 	runUnifiedAdoptionRestartReadoptable(t, 0)
 }
 
@@ -751,6 +759,7 @@ func TestUnifiedAdoptionRestartFailsClosedAndReadoptable(t *testing.T) {
 // on the first attempt, or adoption has regressed into "unified adoption slots are
 // exhausted".
 func TestUnifiedAdoptionRestartOneSlotReadoptable(t *testing.T) {
+	t.Parallel()
 	runUnifiedAdoptionRestartReadoptable(t, 2)
 }
 
@@ -930,6 +939,7 @@ func newTamperedAdoptionFixture(t *testing.T, adoptionSlots int) (*adoptionFixtu
 // slot returns to the ledger while the rotation reserve stays protected, no
 // journal artifact survives, and the SAME session then adopts successfully.
 func TestUnifiedAdoptionFailureReleasesSlot(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("real tmux adoption lifecycle")
 	}
@@ -993,6 +1003,7 @@ func TestUnifiedAdoptionFailureReleasesSlot(t *testing.T) {
 // set, tab stops via CHA+HTS, the cursor restored after the tab movement, and
 // the pending prefix LAST.
 func TestSynthesizeAdoptionBootstrapOrderPin(t *testing.T) {
+	t.Parallel()
 	modes := adoptionModes{
 		cursorVisible: true, insert: false, keypadCursor: true, keypad: false,
 		origin: true, wrap: false,
@@ -1023,6 +1034,7 @@ func TestSynthesizeAdoptionBootstrapOrderPin(t *testing.T) {
 // cap: oldest history rows are trimmed first, the visible screen is never
 // trimmed, and the trim is reported.
 func TestSynthesizeAdoptionBootstrapTrimsOldestHistoryFirst(t *testing.T) {
+	t.Parallel()
 	modes := adoptionModes{cursorVisible: true, wrap: true, scrollTop: 0, scrollBottom: 23, columns: 80, rows: 24}
 	rows := make([]string, 2100)
 	for index := range rows {

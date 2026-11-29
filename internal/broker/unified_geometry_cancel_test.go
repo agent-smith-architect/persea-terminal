@@ -32,6 +32,7 @@ import (
 // acknowledged: BeginGeometry must not return a typed refusal while that
 // queued command can later strand the pane in the paused state.
 func TestCanceledBeginGeometryCannotStrandPause(t *testing.T) {
+	t.Parallel()
 	harness := newGeometryBarrierHarness(t, "canceled-begin")
 	runtime := harness.registry.retention
 
@@ -165,6 +166,7 @@ func TestCanceledBeginGeometryCannotStrandPause(t *testing.T) {
 // canceled begin must enqueue its pause_end ahead of that later pause_start;
 // otherwise end1 resumes publication inside barrier2.
 func TestCanceledBeginCannotEndInsideConcurrentSamePaneBegin(t *testing.T) {
+	t.Parallel()
 	h := newGeometryBarrierHarness(t, "same-pane-cancel-interleave")
 	runtime := h.registry.retention
 
@@ -408,6 +410,7 @@ func (effects cancelStressEffects) retentionTrial() retentionTrialOptions {
 // storage verdict must still fail the generation closed, enqueue its harmless
 // unpaused pause_end, and release the per-pane owner for teardown/reopen.
 func TestCanceledBeginLateSettledFailureFailsClosedAndReleasesOwner(t *testing.T) {
+	t.Parallel()
 	realm := openRetentionRealm(t, "cancel-late-pause-failure")
 	downstream := &cancelStressDownstream{events: make(map[unifiedjournal.PaneKey][]unifiedjournal.Event)}
 	counts := &cancelStressCounts{counts: make(map[string]int)}
@@ -534,6 +537,7 @@ func TestCanceledBeginLateSettledFailureFailsClosedAndReleasesOwner(t *testing.T
 // owes no pause_end because the pause never applied, and still releases the
 // shared owner.
 func TestCanceledBeginSettledRaceFailureIsFatalAndReleasesOwner(t *testing.T) {
+	t.Parallel()
 	realm := openRetentionRealm(t, "cancel-settled-pause-failure")
 	downstream := &cancelStressDownstream{events: make(map[unifiedjournal.PaneKey][]unifiedjournal.Event)}
 	counts := &cancelStressCounts{counts: make(map[string]int)}
@@ -662,6 +666,7 @@ func waitGeometryOwnerState(t *testing.T, runtime *retentionTrialRuntime, key un
 // return a ticket, proving both paths pair start/end, preserve held output, and
 // restore the generation floor.
 func TestConcurrentSamePaneGeometryOwnerStress(t *testing.T) {
+	t.Parallel()
 	const (
 		rounds     = 18
 		contenders = 12
@@ -774,6 +779,7 @@ func TestConcurrentSamePaneGeometryOwnerStress(t *testing.T) {
 // under its barrier, applied pauses and completed releases balance, and the
 // runtime returns to its per-generation slot floor.
 func TestCanceledBeginGeometryStressKeepsPauseOwnership(t *testing.T) {
+	t.Parallel()
 	const (
 		stressPanes      = 6
 		stressIterations = 24

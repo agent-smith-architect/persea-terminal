@@ -10,6 +10,7 @@ import (
 )
 
 func TestUnifiedAdoptionSelectedHistoryRows(t *testing.T) {
+	t.Parallel()
 	for _, requested := range []int{-1, 0, 500, 5000, 10000} {
 		t.Run(strconv.Itoa(requested), func(t *testing.T) {
 			depth := requested
@@ -55,6 +56,7 @@ func TestUnifiedAdoptionSelectedHistoryRows(t *testing.T) {
 }
 
 func TestUnifiedAdoptionHistoryBoundsBeforeEffects(t *testing.T) {
+	t.Parallel()
 	fixture := newAdoptionFixture(t, 0)
 	before := fixture.journalFileCount(t)
 	for _, depth := range []int{-1, 10001} {

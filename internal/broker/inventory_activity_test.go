@@ -9,6 +9,7 @@ import (
 )
 
 func TestInventoryOutputActivityTracksOutputWithoutClientInteraction(t *testing.T) {
+	t.Parallel()
 	d := newDisposable(t)
 	d.run("new-session", "-d", "-s", "background-output", "-x", "80", "-y", "24", "sleep 2; printf 'background output\\n'; sleep 600")
 	broker := &Server{config: config.Broker{Realm: "local"}}
@@ -48,6 +49,7 @@ func TestInventoryOutputActivityTracksOutputWithoutClientInteraction(t *testing.
 }
 
 func TestInventoryOutputActivityIncludesInactiveWindows(t *testing.T) {
+	t.Parallel()
 	d := newDisposable(t)
 	d.run("new-session", "-d", "-s", "two-windows", "-x", "80", "-y", "24", "sleep 600")
 	d.run("new-window", "-d", "-t", "two-windows", "sleep 2; printf 'inactive window output\\n'; sleep 600")
@@ -81,6 +83,7 @@ func TestInventoryOutputActivityIncludesInactiveWindows(t *testing.T) {
 }
 
 func TestLatestOutputIsTheNewestWindowOrUnknown(t *testing.T) {
+	t.Parallel()
 	for input, want := range map[string]int64{"": 0, "5 ": 5, "5 9 7 ": 9, "5 x ": 0, "-3 ": 0} {
 		if got := latestOutput(input); got != want {
 			t.Fatalf("latestOutput(%q) = %d, want %d", input, got, want)

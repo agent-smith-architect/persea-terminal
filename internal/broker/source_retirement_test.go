@@ -17,6 +17,7 @@ import (
 )
 
 func TestSourceBrowserSocketClosePreservesGeneration(t *testing.T) {
+	t.Parallel()
 	effects, key := unifiedE2E1JournalProvider(t, "rotation-f2-browser-close", "$browser")
 	defer effects.realm.Close()
 	unifiedE2E1Commit(t, effects.realm, key, []byte("F2-BROWSER-CLOSE"))
@@ -51,6 +52,7 @@ func TestSourceBrowserSocketClosePreservesGeneration(t *testing.T) {
 }
 
 func TestSourceSourceClassificationMatrix(t *testing.T) {
+	t.Parallel()
 	want := controlmode.PaneWitness{Session: controlmode.SessionWitness{Server: "main", Session: "$1", ControlGeneration: 9}, Window: "@1", Pane: "%1", Incarnation: "exact"}
 	different := want
 	different.Incarnation = "replacement"
@@ -78,6 +80,7 @@ func TestSourceSourceClassificationMatrix(t *testing.T) {
 }
 
 func TestSourceSevenDeadSessionsRetireAndEighthAdmits(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("real private-tmux terminal-retirement regression test")
 	}
@@ -157,6 +160,7 @@ func TestSourceSevenDeadSessionsRetireAndEighthAdmits(t *testing.T) {
 }
 
 func TestSourceObserverTransportRecoveryCapturesGapExactlyOnce(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("real tmux observer transport regression test")
 	}
@@ -327,6 +331,7 @@ func TestSourceObserverTransportRecoveryCapturesGapExactlyOnce(t *testing.T) {
 }
 
 func TestSourceTerminalRetirementRetriesAfterRetentionSaturation(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("real tmux terminal-retirement saturation regression test")
 	}
@@ -413,6 +418,7 @@ func TestSourceTerminalRetirementRetriesAfterRetentionSaturation(t *testing.T) {
 }
 
 func TestTerminalDurableRetirementRetriesAfterUnlinkFailure(t *testing.T) {
+	t.Parallel()
 	var attempts int
 	var retry func()
 	var timers int

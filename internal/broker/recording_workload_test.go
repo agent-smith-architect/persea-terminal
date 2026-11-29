@@ -14,6 +14,7 @@ type recordingWorkloadSegment struct {
 }
 
 func TestRecordingCorrectionBurstWorkloadSchedule(t *testing.T) {
+	t.Parallel()
 	var manifest struct {
 		Execution struct {
 			DurationNS int64 `json:"quick_duration_ns"`

@@ -225,8 +225,7 @@ run_build() {
 }
 
 run_build /bin/bash -c 'cd "$1/ui" && "$2" ci && "$2" exec -- playwright install chromium && "$2" run typecheck && "$2" test && "$2" run build' persea-ui "$src" "$npm_tool"
-run_build /bin/bash -c 'cd "$1" && "$2" test ./...' persea-go-test "$src" "$go_tool"
-run_build /bin/bash -c 'cd "$1" && CGO_ENABLED=1 CC=/usr/bin/clang "$2" test -race -timeout 30m ./internal/... ./cmd/...' persea-go-race "$src" "$go_tool"
+run_build /bin/bash -c 'cd "$1" && CGO_ENABLED=1 CC=/usr/bin/clang "$2" test -race -timeout 30m ./...' persea-go-race "$src" "$go_tool"
 run_build /bin/bash -c 'cd "$1" && CGO_ENABLED=1 CC=/usr/bin/clang "$2" build -trimpath -o "$3" ./cmd/persea-terminal' persea-go-build "$src" "$go_tool" "$build_binary"
 
 # Revoke the build UID's pathname access before root validates or imports artifacts.

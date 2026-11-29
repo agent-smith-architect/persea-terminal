@@ -103,6 +103,7 @@ func admissionOutput(t *testing.T, wire *admissionWire) (output []byte, controls
 // arrived meanwhile from the journal, and joins the live queue, delivering
 // every committed byte exactly once and in order.
 func TestUnifiedAdmissionOutputDuringBacklogIsCaughtUpNotEvicted(t *testing.T) {
+	t.Parallel()
 	effects, key := recordingReaderFixture(t, 512<<10)
 	expected := bytes.Repeat([]byte{'s'}, 512<<10)
 	wire := &admissionWire{park: terminal.FrameLive, entered: make(chan struct{}), release: make(chan struct{})}
@@ -163,8 +164,11 @@ func TestUnifiedAdmissionOutputDuringBacklogIsCaughtUpNotEvicted(t *testing.T) {
 }
 
 func TestUnifiedAdmissionVerdictCutsParkedWrites(t *testing.T) {
+	t.Parallel()
 	for _, phase := range []terminal.FrameType{terminal.FramePrepare, terminal.FrameCommit, terminal.FrameLive} {
+		phase := phase
 		t.Run(string(phase), func(t *testing.T) {
+			t.Parallel()
 			effects, key := recordingReaderFixture(t, 512<<10)
 			wire := &admissionWire{park: phase, entered: make(chan struct{}), release: make(chan struct{})}
 			var releaseOnce sync.Once
@@ -210,6 +214,7 @@ func TestUnifiedAdmissionVerdictCutsParkedWrites(t *testing.T) {
 }
 
 func TestUnifiedAdmissionVerdictStopsBacklog(t *testing.T) {
+	t.Parallel()
 	effects, key := recordingReaderFixture(t, 512<<10)
 	b1Commit(t, effects, key, []byte("later backlog"))
 	wire := &admissionWire{park: terminal.FrameLive, entered: make(chan struct{}), release: make(chan struct{})}

@@ -13,6 +13,7 @@ import (
 )
 
 func TestUnifiedAdmissionKeepsPreControlOutput(t *testing.T) {
+	t.Parallel()
 	listener, err := net.Listen("unix", filepath.Join(t.TempDir(), "broker.sock"))
 	if err != nil {
 		t.Fatal(err)

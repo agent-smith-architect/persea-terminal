@@ -281,6 +281,7 @@ func b1SubscriberOf(effects *UnifiedDevPaneEffects, key unifiedjournal.PaneKey) 
 // attachment delivers every committed byte exactly once, in order: the queued
 // events, then the rest read from the journal, then the live queue again.
 func TestUnifiedWedgedSubscriberCatchesUpFromTheJournal(t *testing.T) {
+	t.Parallel()
 	const panes = 6
 	const wedgedIndex = panes - 1
 	const publishLatencyBound = 500 * time.Millisecond
@@ -419,6 +420,7 @@ func TestUnifiedWedgedSubscriberCatchesUpFromTheJournal(t *testing.T) {
 // COMMIT, not evict the attachment so that the browser re-attaches straight
 // into the same burst.
 func TestUnifiedSubscriberAdmissionAbsorbsARepaintBurst(t *testing.T) {
+	t.Parallel()
 	// This fits the byte budget but exceeds either former channel capacity.
 	const burst = 4096
 	effects, key := recordingReaderFixture(t, 0)
@@ -459,6 +461,7 @@ func TestUnifiedSubscriberAdmissionAbsorbsARepaintBurst(t *testing.T) {
 // already the attachment's own to close. A typed close must never be
 // fabricated for a cancel.
 func TestUnifiedSubscriberSelfCancelIsNotATypedClose(t *testing.T) {
+	t.Parallel()
 	realm := openRetentionRealm(t, "b1-self-cancel")
 	key := unifiedjournal.PaneKey{Server: "test", Session: "$1", ControlGeneration: 1, Window: "@1", Pane: "%1", Incarnation: "self-cancel"}
 	if err := realm.AdmitPane(key, unifiedjournal.Geometry{Columns: 80, Rows: 24}); err != nil {
@@ -506,6 +509,7 @@ func TestUnifiedSubscriberSelfCancelIsNotATypedClose(t *testing.T) {
 }
 
 func TestUnifiedSubscriberAlreadyDonePublishRemovesLastOuterBucket(t *testing.T) {
+	t.Parallel()
 	key := unifiedjournal.PaneKey{Server: "test", Session: "$1", ControlGeneration: 1, Window: "@1", Pane: "%1", Incarnation: "already-done"}
 	done := make(chan struct{})
 	close(done)
@@ -535,6 +539,7 @@ func TestUnifiedSubscriberAlreadyDonePublishRemovesLastOuterBucket(t *testing.T)
 // subscriber is never double-closed, and a reason outside the closed set is
 // never invented at the call site.
 func TestUnifiedCloseSubscribersIsTheSharedTypedPrimitive(t *testing.T) {
+	t.Parallel()
 	keyA := unifiedjournal.PaneKey{Server: "main", Session: "$1", ControlGeneration: 1, Window: "@1", Pane: "%1", Incarnation: "one"}
 	keyB := unifiedjournal.PaneKey{Server: "main", Session: "$2", ControlGeneration: 1, Window: "@2", Pane: "%2", Incarnation: "two"}
 	effects := &UnifiedDevPaneEffects{subscribers: map[unifiedjournal.PaneKey]map[*unifiedDevSubscriber]struct{}{}}
@@ -604,6 +609,7 @@ func TestUnifiedCloseSubscribersIsTheSharedTypedPrimitive(t *testing.T) {
 // attachment never delivered, and a post-reconnect sentinel must arrive on
 // the new attachment exactly once.
 func TestUnifiedSubscriberVerdictIsBoundedWhileDownstreamStaysWedged(t *testing.T) {
+	t.Parallel()
 	realm := openRetentionRealm(t, "f1-bounded-verdict")
 	key := unifiedjournal.PaneKey{Server: "test", Session: "$1", ControlGeneration: 1, Window: "@1", Pane: "%1", Incarnation: "f1-bounded"}
 	if err := realm.AdmitPane(key, unifiedjournal.Geometry{Columns: 80, Rows: 24}); err != nil {
@@ -697,6 +703,7 @@ func TestUnifiedSubscriberVerdictIsBoundedWhileDownstreamStaysWedged(t *testing.
 // without it. The verdict outranks the events still buffered on the tail:
 // nothing committed after the peer's last frame is written ahead of it.
 func TestUnifiedSubscriberVerdictReachesADrainingPeerInBand(t *testing.T) {
+	t.Parallel()
 	realm := openRetentionRealm(t, "f1-inband-verdict")
 	key := unifiedjournal.PaneKey{Server: "test", Session: "$1", ControlGeneration: 1, Window: "@1", Pane: "%1", Incarnation: "f1-inband"}
 	if err := realm.AdmitPane(key, unifiedjournal.Geometry{Columns: 80, Rows: 24}); err != nil {
@@ -745,6 +752,7 @@ func TestUnifiedSubscriberVerdictReachesADrainingPeerInBand(t *testing.T) {
 // be cut by the close grace into a bare close the browser can only treat as
 // a lost connection.
 func TestUnifiedSubscriberVerdictReachesAPeerOnASlowLink(t *testing.T) {
+	t.Parallel()
 	realm := openRetentionRealm(t, "f2-slow-verdict")
 	key := unifiedjournal.PaneKey{Server: "test", Session: "$1", ControlGeneration: 1, Window: "@1", Pane: "%1", Incarnation: "f2-slow"}
 	if err := realm.AdmitPane(key, unifiedjournal.Geometry{Columns: 80, Rows: 24}); err != nil {

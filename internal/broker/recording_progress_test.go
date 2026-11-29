@@ -13,6 +13,7 @@ import (
 )
 
 func TestRecordingProgressReadableDuringBlockedStages(t *testing.T) {
+	t.Parallel()
 	for _, block := range []string{"append", "callback", "journal_lock"} {
 		t.Run(block, func(t *testing.T) {
 			realm := openRetentionRealm(t, "progress-"+block)
@@ -98,6 +99,7 @@ func TestRecordingProgressReadableDuringBlockedStages(t *testing.T) {
 }
 
 func TestRecordingProgressClassifiesAdmissionFailure(t *testing.T) {
+	t.Parallel()
 	realm := openRetentionRealm(t, "progress-rejection")
 	effects := &retentionShadowEffects{realm: realm, maxBytes: 64 << 10, maxDelay: 16 * time.Millisecond, clock: newRetentionManualClock(), maxIngressBytes: 64 << 10}
 	registry := newPaneRegistry(effects)
@@ -119,6 +121,7 @@ func TestRecordingProgressClassifiesAdmissionFailure(t *testing.T) {
 }
 
 func TestObserverExitProgressRetainsStageAndClosedCause(t *testing.T) {
+	t.Parallel()
 	for _, test := range []struct {
 		err   error
 		cause observerFailureCause
@@ -140,6 +143,7 @@ func TestObserverExitProgressRetainsStageAndClosedCause(t *testing.T) {
 }
 
 func TestObserverExitProgressRecordedBeforeUnitDone(t *testing.T) {
+	t.Parallel()
 	fixture := newAdoptionFixture(t, 0)
 	session := fixture.startPaneCommand(t, "progress-exit", "printf 'synthetic exit fixture\\n'; exec sleep 600")
 	if _, err := fixture.effects.AdoptSession(context.Background(), session); err != nil {

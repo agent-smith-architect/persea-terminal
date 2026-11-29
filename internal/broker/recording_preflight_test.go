@@ -7,6 +7,7 @@ import (
 )
 
 func TestRecordingFoundingPreflightUsesExistingOwnerAdmission(t *testing.T) {
+	t.Parallel()
 	effects := newProjectionEffects(t, 9)
 	var owners []*recordingUnitMemory
 	for i := 0; i < recordingObserverUnitLimit; i++ {

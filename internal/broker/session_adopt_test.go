@@ -28,6 +28,7 @@ func adoptControl(t *testing.T, server *Server, serverLabel, sessionID string) p
 // every typed provider error must reach the browser as its own closed code,
 // and an untyped error must degrade to adopt_failed rather than leak text.
 func TestAdoptRefusalCodeMapsEveryTypedError(t *testing.T) {
+	t.Parallel()
 	for want, err := range map[string]error{
 		"session_gone":         ErrUnifiedAdoptSessionMissing,
 		"blocked_multi_window": ErrUnifiedAdoptMultiWindow,
@@ -47,6 +48,7 @@ func TestAdoptRefusalCodeMapsEveryTypedError(t *testing.T) {
 }
 
 func TestAdoptControlOpRefusesWithoutProviderOrForeignServer(t *testing.T) {
+	t.Parallel()
 	bare := &Server{}
 	if got := adoptControl(t, bare, "main", "$1"); got.Type != "adopt_refused" || got.Code != "unified_unavailable" {
 		t.Fatalf("providerless adopt = %+v", got)
@@ -62,6 +64,7 @@ func TestAdoptControlOpRefusesWithoutProviderOrForeignServer(t *testing.T) {
 // window and pane — pinned here against real tmux, because the projection is
 // only as honest as that measured expansion.
 func TestInventoryStampsPerSessionUnifiedStates(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("real tmux inventory lifecycle")
 	}
@@ -100,6 +103,7 @@ func TestInventoryStampsPerSessionUnifiedStates(t *testing.T) {
 }
 
 func TestAdoptControlOpAdoptsAndIsIdempotent(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("real tmux adoption lifecycle")
 	}

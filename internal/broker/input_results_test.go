@@ -12,6 +12,7 @@ import (
 // Results leave in frame order: a frame settled early waits for every frame
 // before it, and consecutive frames with one result become one run.
 func TestInputLedgerReportsSettledPrefixInRuns(t *testing.T) {
+	t.Parallel()
 	l := newInputLedger()
 	for want := uint64(1); want <= 6; want++ {
 		if id, ok := l.receive(); !ok || id != want {
@@ -48,6 +49,7 @@ func TestInputLedgerReportsSettledPrefixInRuns(t *testing.T) {
 // Each settlement wakes the reporter; a wake that is already pending covers
 // it.
 func TestInputLedgerWakesTheReporter(t *testing.T) {
+	t.Parallel()
 	l := newInputLedger()
 	id, _ := l.receive()
 	l.settle(id, inputWritten)
@@ -67,6 +69,7 @@ func TestInputLedgerWakesTheReporter(t *testing.T) {
 // Frames whose result has not reached the front door are bounded, whether
 // they wait for a PTY write or for the reporter.
 func TestInputLedgerBoundsTheBacklog(t *testing.T) {
+	t.Parallel()
 	l := newInputLedger()
 	for i := 0; i < maxInputBacklog; i++ {
 		id, ok := l.receive()
@@ -96,6 +99,7 @@ func TestInputLedgerBoundsTheBacklog(t *testing.T) {
 }
 
 func TestInputResultCodesMatchTheWire(t *testing.T) {
+	t.Parallel()
 	for result, code := range map[inputResult]string{
 		inputWritten: "", inputPaused: "input_paused", inputRefused: "input_refused",
 		inputDropped: "input_dropped", inputPartial: "input_partial",
@@ -109,6 +113,7 @@ func TestInputResultCodesMatchTheWire(t *testing.T) {
 // The reporter writes settled results in order and counts them written; a
 // result it cannot write ends the attachment.
 func TestInputReporterWritesResultsAndEndsOnFailure(t *testing.T) {
+	t.Parallel()
 	l := newInputLedger()
 	writes := make(chan proto.Control, 4)
 	fail := make(chan struct{})
@@ -171,6 +176,7 @@ func TestInputReporterWritesResultsAndEndsOnFailure(t *testing.T) {
 // including when an earlier input is still unsettled behind a gap, so a
 // trailing input_paused result can never overtake input_resumed.
 func TestInputReporterOrdersResultsBeforeResumeVerdict(t *testing.T) {
+	t.Parallel()
 	l := newInputLedger()
 	id1, _ := l.receive()
 	id2, _ := l.receive()

@@ -18,6 +18,7 @@ import (
 )
 
 func TestRecordingPublishedRotationIgnoresCallerCancellation(t *testing.T) {
+	t.Parallel()
 	for _, when := range []string{"active_swapped", "pending_held"} {
 		t.Run(when, func(t *testing.T) {
 			f := newAdoptionFixture(t, 8)
@@ -122,6 +123,7 @@ func TestRecordingPublishedRotationIgnoresCallerCancellation(t *testing.T) {
 }
 
 func TestRecordingRollbackSettlementKeepsDecoding(t *testing.T) {
+	t.Parallel()
 	for _, lost := range []bool{false, true} {
 		name := "preserved"
 		if lost {
@@ -236,6 +238,7 @@ func recordingRollbackSettlementKeepsDecoding(t *testing.T, lost bool) {
 }
 
 func TestRecordingAdoptionLateFailureSettlementKeepsDecoding(t *testing.T) {
+	t.Parallel()
 	for _, failure := range []string{"source", "provider_authority", "registry_authority"} {
 		t.Run(failure, func(t *testing.T) { recordingAdoptionLateFailureSettlementKeepsDecoding(t, failure) })
 	}

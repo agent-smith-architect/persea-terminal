@@ -36,6 +36,7 @@ func requireReleasedRecordingGauges(t *testing.T, runtime *retentionTrialRuntime
 }
 
 func TestRecordingCorrectionRetirementPublishesQuiescentGauges(t *testing.T) {
+	t.Parallel()
 	for _, transition := range []string{"immediate", "durable", "close"} {
 		t.Run(transition, func(t *testing.T) {
 			runtime, realm := correctionRuntime(t, "correction-retire-"+transition)
@@ -102,6 +103,7 @@ func TestRecordingCorrectionRetirementPublishesQuiescentGauges(t *testing.T) {
 }
 
 func TestRecordingCorrectionFaultCreationPublishesCharges(t *testing.T) {
+	t.Parallel()
 	for _, path := range []string{"classify", "commit"} {
 		t.Run(path, func(t *testing.T) {
 			runtime, _ := correctionRuntime(t, "correction-fault-"+path)
@@ -125,6 +127,7 @@ func TestRecordingCorrectionFaultCreationPublishesCharges(t *testing.T) {
 }
 
 func TestRecordingCorrectionDispatchFailureIndependentOfCleanupElection(t *testing.T) {
+	t.Parallel()
 	for _, priorStorageFault := range []bool{false, true} {
 		t.Run(fmt.Sprintf("prior_storage_%t", priorStorageFault), func(t *testing.T) {
 			realm := openRetentionRealm(t, "correction-dispatch")
@@ -199,6 +202,7 @@ func TestRecordingCorrectionDispatchFailureIndependentOfCleanupElection(t *testi
 }
 
 func TestRecordingCorrectionGeometryStorageSpans(t *testing.T) {
+	t.Parallel()
 	for _, stage := range []string{"append", "sync", "commit"} {
 		for _, fail := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/fail_%t", stage, fail), func(t *testing.T) {
@@ -290,6 +294,7 @@ func TestRecordingCorrectionGeometryStorageSpans(t *testing.T) {
 }
 
 func TestRecordingCorrectionStartupEOFClassification(t *testing.T) {
+	t.Parallel()
 	for _, readFailure := range []error{io.EOF, fmt.Errorf("wrapped read: %w", io.EOF)} {
 		unit := &unifiedDevUnit{}
 		unit.progress.stage.Store(uint32(observerStageReady))

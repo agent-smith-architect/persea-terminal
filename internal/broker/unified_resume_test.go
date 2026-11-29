@@ -91,6 +91,7 @@ func resumeView(frames []terminal.Frame) string {
 // follows that position, admitted as a snapshot, at the geometry in force
 // there.
 func TestUnifiedResumeContinuesFromEveryFramePosition(t *testing.T) {
+	t.Parallel()
 	effects, key := resumeFixture(t)
 	full := resumeAttach(t, effects, key, nil)
 	if full[0].Resumed || !terminal.ValidStream(full[0].Stream) {
@@ -138,6 +139,7 @@ func TestUnifiedResumeContinuesFromEveryFramePosition(t *testing.T) {
 // A resume that does not name a position in the current stream replays the
 // whole stream, as a first attach does.
 func TestUnifiedResumeFallsBackToTheWholeStream(t *testing.T) {
+	t.Parallel()
 	effects, key := resumeFixture(t)
 	full := resumeAttach(t, effects, key, nil)
 	want := resumeView(full)
@@ -177,6 +179,7 @@ func TestUnifiedResumeFallsBackToTheWholeStream(t *testing.T) {
 // is written, however many frames it takes. A quiet session's resume sends
 // nothing.
 func TestUnifiedResumedSuffixIsWrittenBeforeCommitReturns(t *testing.T) {
+	t.Parallel()
 	effects, key := resumeFixture(t)
 	full := resumeAttach(t, effects, key, nil)
 	effects.journalMu.Lock()

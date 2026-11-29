@@ -23,6 +23,7 @@ import (
 // and every byte/slot charge must remain until an authoritative disposition
 // owns cleanup.
 func TestRefitTransportLossAfterRefitPONRRetainsUncertainPredecessor(t *testing.T) {
+	t.Parallel()
 	fixture := newAdoptionFixture(t, 4)
 	sessionID := fixture.startPaneCommand(t, "refit-transport-loss", `sh -c 'stty -echo; printf "REFIT-TRANSPORT-LOSS\n"; while :; do sleep 1; done'`)
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
@@ -79,6 +80,7 @@ func TestRefitTransportLossAfterRefitPONRRetainsUncertainPredecessor(t *testing.
 }
 
 func TestRefitSourceDispositionUsesStableOwnerAcrossWidthChange(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name string
 		want observerSourceDisposition
@@ -127,6 +129,7 @@ func TestRefitSourceDispositionUsesStableOwnerAcrossWidthChange(t *testing.T) {
 // owner may cross the capacity/composite boundary; the follower receives the
 // owner's typed result after settlement.
 func TestRefitConcurrentExactRefitSharesOneComposite(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	authority := proto.Authority{Realm: "r", Server: "s", SessionID: "$1", SessionCreated: 1}
@@ -170,6 +173,7 @@ func TestRefitConcurrentExactRefitSharesOneComposite(t *testing.T) {
 // completed entries remain replayable at the ceiling; new ambiguity is
 // refused instead of evicting an old token and reopening execution.
 func TestRefitOperationLedgerRejectsTupleReuseAndFailsClosedAtBound(t *testing.T) {
+	t.Parallel()
 	authority := proto.Authority{Realm: "r", Server: "s", SessionID: "$1", SessionCreated: 1}
 	source := terminal.SourceWitness{Incarnation: "inc", SessionID: "$1", Columns: 80, Rows: 24}
 	effects := &UnifiedDevPaneEffects{refitOperations: make(map[unifiedRefitOperationKey]*unifiedRefitOperation)}
@@ -197,6 +201,7 @@ func TestRefitOperationLedgerRejectsTupleReuseAndFailsClosedAtBound(t *testing.T
 // request after a lost success reply
 // returns the original result and must not execute a second composite.
 func TestRefitExactRefitRetryIsIdempotent(t *testing.T) {
+	t.Parallel()
 	fixture := newAdoptionFixture(t, 4)
 	sessionID := fixture.startPaneCommand(t, "refit-idempotent", `sh -c 'stty -echo; while :; do sleep 1; done'`)
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
@@ -241,6 +246,7 @@ func TestRefitExactRefitRetryIsIdempotent(t *testing.T) {
 // current witness. The retry returns the original successor and issues no
 // second observer composite.
 func TestRefitBrokerRefitRetryPrecedesWitnessRevalidation(t *testing.T) {
+	t.Parallel()
 	fixture := newAdoptionFixture(t, 4)
 	sessionID := fixture.startPaneCommand(t, "refit-broker-idempotent", `sh -c 'stty -echo; while :; do sleep 1; done'`)
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)

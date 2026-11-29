@@ -17,6 +17,7 @@ import (
 // the explicit width band, rows either omitted or inside the closed row policy
 // the live rows-only Fit obeys. Reject, never clamp.
 func TestRefitRowsRefitGeometryPolicy(t *testing.T) {
+	t.Parallel()
 	for name, tc := range map[string]struct {
 		columns, rows int
 		want          bool
@@ -50,6 +51,7 @@ func TestRefitRowsRefitGeometryPolicy(t *testing.T) {
 // resize targets the requested columns×rows, and a rows-less request resolves
 // to the predecessor's rows before the line is built.
 func TestRefitRowsRefitCompositeLineCarriesRows(t *testing.T) {
+	t.Parallel()
 	authority := proto.Authority{Realm: "r", Server: "s", SessionID: "$1", SessionCreated: 1}
 	source := terminal.SourceWitness{Incarnation: "inc", SessionID: "$1", WindowID: "@1", PaneID: "%1", Columns: 80, Rows: 24}
 	withRows := refitCompositeLine(authority, source, 120, 45)
@@ -70,6 +72,7 @@ func TestRefitRowsRefitCompositeLineCarriesRows(t *testing.T) {
 // result; the same token with different rows is a different request and is
 // refused as malformed. No tmux is involved.
 func TestRefitRowsRefitLedgerTupleIncludesRows(t *testing.T) {
+	t.Parallel()
 	authority := proto.Authority{Realm: "r", Server: "s", SessionID: "$1", SessionCreated: 1}
 	source := terminal.SourceWitness{Incarnation: "inc", SessionID: "$1", Columns: 80, Rows: 24}
 	effects := &UnifiedDevPaneEffects{refitOperations: make(map[unifiedRefitOperationKey]*unifiedRefitOperation)}
@@ -109,6 +112,7 @@ func TestRefitRowsRefitLedgerTupleIncludesRows(t *testing.T) {
 // that names rows lands columns×rows on the real pane, echoes those rows, and a
 // following rows-less refit keeps the landed rows.
 func TestRefitRowsExplicitRefitCarriesRows(t *testing.T) {
+	t.Parallel()
 	fixture := newAdoptionFixture(t, 4)
 	sessionID := fixture.startPaneCommand(t, "terminal_layout-refit-rows", `sh -c 'stty -echo; while :; do sleep 1; done'`)
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)

@@ -18,6 +18,7 @@ import (
 // e2e suites, and this keeps a NEW code from reaching the front door
 // unclassified, where it would fail closed as a WebSocket close.
 func TestEveryBrokerAttachmentErrorCodeIsClassified(t *testing.T) {
+	t.Parallel()
 	entries, err := os.ReadDir(".")
 	if err != nil {
 		t.Fatal(err)
