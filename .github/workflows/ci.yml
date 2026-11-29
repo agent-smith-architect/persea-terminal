@@ -57,12 +57,20 @@ jobs:
             command: npm run test:browser:dashboard:core
             browsers: chromium webkit
             needs_go: true
-          - name: Dashboard Flows
-            command: npm run test:browser:dashboard:flows
+          - name: Dashboard Flows A
+            command: npm run test:browser:dashboard:flows:a
             browsers: chromium webkit
             needs_go: false
-          - name: Terminal Core
-            command: npm run test:browser:terminal:core
+          - name: Dashboard Flows B
+            command: npm run test:browser:dashboard:flows:b
+            browsers: chromium webkit
+            needs_go: false
+          - name: Terminal Core A
+            command: npm run test:browser:terminal:core:a
+            browsers: chromium webkit
+            needs_go: false
+          - name: Terminal Core B
+            command: npm run test:browser:terminal:core:b
             browsers: chromium webkit
             needs_go: false
           - name: Terminal Slow Link Chromium
