@@ -152,6 +152,29 @@ export function imageStagingFailureCopy(kind: ImageStagingFailureKind, maxBytes?
   }
 }
 
+// Compact remaining-TTL label for staged attachments inserted into a terminal
+// prompt (e.g. "~6h", "~45m", "under 1m"), using the earliest expiry in the
+// batch so coding agents know the staged path is temporary and should be copied
+// if they need it permanently.
+export function formatStagedAttachmentTTL(
+  expiresAtList: readonly (string | undefined)[],
+  nowMs = Date.now(),
+): string | undefined {
+  let minExpiryMs = Number.POSITIVE_INFINITY;
+  for (const value of expiresAtList) {
+    if (typeof value !== "string" || value.trim() === "") continue;
+    const parsed = Date.parse(value);
+    if (Number.isFinite(parsed) && parsed < minExpiryMs) {
+      minExpiryMs = parsed;
+    }
+  }
+  if (!Number.isFinite(minExpiryMs)) return undefined;
+  const remainingMs = minExpiryMs - nowMs;
+  if (remainingMs < 60_000) return "under 1m";
+  if (remainingMs < 55 * 60_000) return `~${Math.max(1, Math.round(remainingMs / 60_000))}m`;
+  return `~${Math.max(1, Math.round(remainingMs / 3_600_000))}h`;
+}
+
 // segments derivation: only STAGED attachments become artifact segments, so a
 // failed or uploading chip structurally cannot contribute to a paste.
 export function stagedArtifactSegments(attachments: readonly ComposerAttachment[]): ComposerSegment[] {
@@ -161,6 +184,7 @@ export function stagedArtifactSegments(attachments: readonly ComposerAttachment[
       kind: "artifact" as const,
       id: attachment.localId,
       label: attachment.label,
+      ...(attachment.expiresAt === undefined ? {} : { expiresAt: attachment.expiresAt }),
       resolve: () => attachment.path ?? "",
     }));
 }

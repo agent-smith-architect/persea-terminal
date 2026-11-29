@@ -1073,7 +1073,7 @@ async function runComposerImageInsert(cdp, report, failures) {
   const inputs = await evaluate(cdp, "window.__harness.settle().then(() => window.__harness.inputTexts())");
   if (!Array.isArray(inputs) || inputs.length !== 1) note("Insert did not produce exactly one INPUT frame", inputs);
   const payload = Array.isArray(inputs) ? inputs[0] ?? "" : "";
-  if (!/^look at this \/var\/lib\/persea-terminal-staging\/harness\/img-[0-9a-f]{32}\.png \/var\/lib\/persea-terminal-staging\/harness\/img-[0-9a-f]{32}\.png \/var\/lib\/persea-terminal-staging\/harness\/file-[0-9a-f]{32}\.pdf$/.test(payload)) note("inserted payload drifted", { payload });
+  if (!/^look at this \/var\/lib\/persea-terminal-staging\/harness\/img-[0-9a-f]{32}\.png \/var\/lib\/persea-terminal-staging\/harness\/img-[0-9a-f]{32}\.png \/var\/lib\/persea-terminal-staging\/harness\/file-[0-9a-f]{32}\.pdf \[temp, ~6h TTL\]$/.test(payload)) note("inserted payload drifted", { payload });
   if (/[\r\n]/.test(payload)) note("inserted payload carried a line break", { payload });
   const after = await evaluate(cdp, "window.__harness.composerImageState()");
   if (after.chipCount !== 0 || after.textareaValue !== "") note("draft did not clear after insert", after);

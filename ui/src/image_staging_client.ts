@@ -166,7 +166,23 @@ async function postStagedPayload(
   } catch {
     throw new ImageStagingError("network");
   }
-  return parse(parsed);
+  const staged = parse(parsed);
+  // Anchor server-relative remaining TTL onto the browser clock via the HTTP
+  // Date header when present so a skewed client clock neither overstates the
+  // TTL nor trips the pre-Insert expiry guard early.
+  const dateHeader = response.headers.get("Date");
+  if (typeof dateHeader === "string" && dateHeader.trim() !== "") {
+    const serverNowMs = Date.parse(dateHeader);
+    const serverExpiryMs = Date.parse(staged.expiresAt);
+    if (Number.isFinite(serverNowMs) && Number.isFinite(serverExpiryMs)) {
+      const remainingMs = Math.max(0, serverExpiryMs - serverNowMs);
+      return Object.freeze({
+        ...staged,
+        expiresAt: new Date(Date.now() + remainingMs).toISOString(),
+      });
+    }
+  }
+  return staged;
 }
 
 export async function stageSessionImage(
