@@ -201,10 +201,7 @@ func TestAgentAPIEndToEndOverTailscaleAndLocalUnixSocket(t *testing.T) {
 	}
 
 	// 3. Overview includes live pane facts, workflow members, and optional preview.
-	ovRec := doSecuredFrontRequest(h, uid, http.MethodGet, "/api/agent/v1/overview?preview=1", nil, csrfCookieObj, csrf, nil)
-	if ovRec.Code != http.StatusOK {
-		t.Fatalf("overview failed: %d %s", ovRec.Code, ovRec.Body.String())
-	}
+	// Poll briefly so tmux's freshly forked pane finishes execve("sh") on slower runners.
 	var ov struct {
 		Realms []struct {
 			Servers []struct {
@@ -213,13 +210,27 @@ func TestAgentAPIEndToEndOverTailscaleAndLocalUnixSocket(t *testing.T) {
 		} `json:"realms"`
 		Workflows []agentWorkflowOverview `json:"workflows"`
 	}
-	if err := json.Unmarshal(ovRec.Body.Bytes(), &ov); err != nil {
-		t.Fatal(err)
+	var sess agentSessionOverview
+	settleDeadline := time.Now().Add(2 * time.Second)
+	for {
+		ovRec := doSecuredFrontRequest(h, uid, http.MethodGet, "/api/agent/v1/overview?preview=1", nil, csrfCookieObj, csrf, nil)
+		if ovRec.Code != http.StatusOK {
+			t.Fatalf("overview failed: %d %s", ovRec.Code, ovRec.Body.String())
+		}
+		ov.Realms = nil
+		ov.Workflows = nil
+		if err := json.Unmarshal(ovRec.Body.Bytes(), &ov); err != nil {
+			t.Fatal(err)
+		}
+		if len(ov.Realms) != 1 || len(ov.Realms[0].Servers) != 1 || len(ov.Realms[0].Servers[0].Sessions) != 1 {
+			t.Fatalf("unexpected overview shape: %+v", ov)
+		}
+		sess = ov.Realms[0].Servers[0].Sessions[0]
+		if sess.PaneCommand == "sh" || time.Now().After(settleDeadline) {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
 	}
-	if len(ov.Realms) != 1 || len(ov.Realms[0].Servers) != 1 || len(ov.Realms[0].Servers[0].Sessions) != 1 {
-		t.Fatalf("unexpected overview shape: %+v", ov)
-	}
-	sess := ov.Realms[0].Servers[0].Sessions[0]
 	if sess.Name != "work" || sess.PaneCommand != "sh" || sess.PanePath == "" {
 		t.Fatalf("expected live pane facts on overview session, got %+v", sess)
 	}
