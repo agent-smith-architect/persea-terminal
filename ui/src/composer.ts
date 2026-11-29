@@ -7,6 +7,7 @@ import {
   attachmentFailureStatus,
   attachmentSizeLabel,
   attachmentUploadBlockReason,
+  formatStagedAttachmentTTL,
   imageStagingFailureCopy,
   stagedArtifactSegments,
   stagedCount,
@@ -40,7 +41,7 @@ export type ComposerAvailability = Readonly<{
 
 export type ComposerSegment =
   | Readonly<{ kind: "text"; value: string }>
-  | Readonly<{ kind: "artifact"; id: string; label: string; resolve(): string }>;
+  | Readonly<{ kind: "artifact"; id: string; label: string; expiresAt?: string; resolve(): string }>;
 
 export type ComposerInstrumentation = Readonly<{
   open: boolean;
@@ -118,19 +119,30 @@ let attachmentSerial = 0;
  * submit the prompt and leave the paths to be typed into whatever runs next.
  * Artifact paths join text-first with exactly one space before each path
  * (Claude Code substitutes [Image #N] positionally and splits on a space
- * followed by /), and the result is a fixed point of normalizeComposedText.
+ * followed by /). When staged attachments carry an expiry timestamp, a compact
+ * trailing `[temp, ~6h TTL]` hint is appended after a space so agents know the
+ * staged file is temporary without breaking path tokenization, and the result
+ * remains a fixed point of normalizeComposedText.
  */
-export function serializeComposerSegments(segments: readonly ComposerSegment[]): string {
+export function serializeComposerSegments(segments: readonly ComposerSegment[], nowMs = Date.now()): string {
   let text = "";
   const artifacts: string[] = [];
+  const expiresAt: Array<string | undefined> = [];
   for (const segment of segments) {
     if (segment.kind === "text") text += segment.value;
-    else artifacts.push(segment.resolve());
+    else {
+      artifacts.push(segment.resolve());
+      expiresAt.push(segment.expiresAt);
+    }
   }
   const normalized = normalizeComposedText(text);
   if (artifacts.length === 0) return normalized;
+  const ttl = formatStagedAttachmentTTL(expiresAt, nowMs);
+  const joined = ttl === undefined
+    ? artifacts.join(" ")
+    : `${artifacts.join(" ")} [temp, ${ttl} TTL]`;
   const lead = normalized.replace(/[ \t]+$/, "");
-  return lead === "" ? artifacts.join(" ") : `${lead} ${artifacts.join(" ")}`;
+  return lead === "" ? joined : `${lead} ${joined}`;
 }
 
 /**
@@ -750,12 +762,13 @@ export class Composer {
   }
 
   // The full pasteable serialization: normalized text first, then each
-  // staged path after exactly one space.
-  private composedText(): string {
+  // staged path after exactly one space, plus a compact remaining-TTL hint
+  // when staged attachments carry server expiry timestamps.
+  private composedText(nowMs = Date.now()): string {
     return serializeComposerSegments([
       Object.freeze({ kind: "text" as const, value: this.textValue }),
       ...stagedArtifactSegments(this.attachments),
-    ]);
+    ], nowMs);
   }
 
   private setOpen(open: boolean): void {
@@ -815,7 +828,7 @@ export class Composer {
     // composedText() already normalizes the text segment BEFORE appending
     // staged paths, and its result is a fixed point of normalizeComposedText,
     // so nothing here needs a second pass.
-    const normalized = this.composedText();
+    const normalized = this.composedText(now);
     if (normalized.length === 0) {
       this.contentState = "empty";
       this.render();

@@ -9,6 +9,7 @@ import {
   attachmentSizeLabel,
   attachmentUploadBlockReason,
   extractStagedFileExtension,
+  formatStagedAttachmentTTL,
   imageStagingFailureCopy,
   stagedArtifactSegments,
   triageClipboardItems,
@@ -41,8 +42,14 @@ const assert = {
 };
 
 const STAGED_PATH = `/var/lib/persea-terminal-staging/desk-a7/img-${"a".repeat(32)}.png`;
-const artifact = (path: string, id = "art"): ComposerSegment =>
-  Object.freeze({ kind: "artifact" as const, id, label: id, resolve: () => path });
+const artifact = (path: string, id = "art", expiresAt?: string): ComposerSegment =>
+  Object.freeze({
+    kind: "artifact" as const,
+    id,
+    label: id,
+    ...(expiresAt === undefined ? {} : { expiresAt }),
+    resolve: () => path,
+  });
 const text = (value: string): ComposerSegment => Object.freeze({ kind: "text" as const, value });
 
 // --- serialize(): the image serialization contract -----------------------------------
@@ -64,35 +71,75 @@ assert.equal(hazardous, "look at this /path/a.png", "trailing newlines were buri
 assert.ok(!/[\r\n]/.test(hazardous), "serialized draft with images carries a newline");
 // A trailing space on the text joins with exactly one space, never two.
 assert.equal(serializeComposerSegments([text("before "), artifact("/staged/path")]), "before /staged/path", "trailing-space text double-spaced the join");
+// Compact TTL hint: when staged attachments carry expiresAt, serialization
+// appends `[temp, ~<ttl> TTL]` after a space using the earliest remaining
+// expiry so agents know the file is temporary without breaking path splitting.
+const FIXED_NOW = Date.parse("2026-11-29T10:00:00Z");
+const plusMs = (ms: number): string => new Date(FIXED_NOW + ms).toISOString();
+assert.equal(formatStagedAttachmentTTL([undefined], FIXED_NOW), undefined, "missing expiresAt produced a TTL");
+assert.equal(formatStagedAttachmentTTL([plusMs(6 * 3_600_000)], FIXED_NOW), "~6h", "6h TTL drifted");
+assert.equal(formatStagedAttachmentTTL([plusMs(6 * 3_600_000 + 25_000)], FIXED_NOW), "~6h", "small clock skew over-reported 7h");
+assert.equal(formatStagedAttachmentTTL([plusMs(55 * 60_000)], FIXED_NOW), "~1h", "55m threshold did not round to ~1h");
+assert.equal(formatStagedAttachmentTTL([plusMs(42 * 60_000)], FIXED_NOW), "~42m", "minute-range TTL drifted");
+assert.equal(formatStagedAttachmentTTL([plusMs(30_000)], FIXED_NOW), "under 1m", "sub-minute TTL drifted");
+assert.equal(
+  serializeComposerSegments([artifact("/a.pdf", "a", plusMs(30_000))], FIXED_NOW),
+  "/a.pdf [temp, under 1m TTL]",
+  "sub-minute TTL must stay shell-inert without < redirection",
+);
+assert.equal(
+  formatStagedAttachmentTTL([plusMs(6 * 3_600_000), plusMs(2 * 3_600_000)], FIXED_NOW),
+  "~2h",
+  "multi-attachment TTL did not choose the earliest expiry",
+);
+assert.equal(
+  serializeComposerSegments([artifact("/a.pdf", "a", plusMs(6 * 3_600_000))], FIXED_NOW),
+  "/a.pdf [temp, ~6h TTL]",
+  "artifact-only TTL serialization drifted",
+);
+assert.equal(
+  serializeComposerSegments(
+    [text("review this\n\n"), artifact("/a.png", "a", plusMs(6 * 3_600_000)), artifact("/b.pdf", "b", plusMs(45 * 60_000))],
+    FIXED_NOW,
+  ),
+  "review this /a.png /b.pdf [temp, ~45m TTL]",
+  "text+multi-artifact TTL serialization drifted",
+);
 // The output is a fixed point of normalizeComposedText, so send()'s own
 // normalization pass is a no-op rather than a second transformation.
 for (const segments of [
-  [text("a\nb\n\n"), artifact("/a.png")],
-  [text(""), artifact("/a.png")],
+  [text("a\nb\n\n"), artifact("/a.png", "a", plusMs(6 * 3_600_000))],
+  [text(""), artifact("/a.png", "a", plusMs(45 * 60_000))],
   [text("plain\n")],
 ]) {
-  const serialized = serializeComposerSegments(segments);
+  const serialized = serializeComposerSegments(segments, FIXED_NOW);
   assert.equal(normalizeComposedText(serialized), serialized, "serialization is not a normalize fixed point");
 }
 
 // --- derived segments: only staged attachments contribute -------------------
 
-const attachmentFixture = (status: ComposerAttachment["status"], path?: string): ComposerAttachment => ({
+const attachmentFixture = (status: ComposerAttachment["status"], path?: string, expiresAt?: string): ComposerAttachment => ({
   localId: `local-${status}-${path ?? "none"}`,
   file: undefined,
   label: "screenshot.png",
   bytes: 1024,
   status,
   ...(path === undefined ? {} : { path }),
+  ...(expiresAt === undefined ? {} : { expiresAt }),
 });
 const derived = stagedArtifactSegments([
   attachmentFixture("uploading"),
-  attachmentFixture("staged", "/a.png"),
+  attachmentFixture("staged", "/a.png", plusMs(6 * 3_600_000)),
   attachmentFixture("failed"),
-  attachmentFixture("staged", "/b.png"),
+  attachmentFixture("staged", "/b.png", plusMs(3 * 3_600_000)),
 ]);
 assert.equal(derived.length, 2, "non-staged attachments leaked into segments");
 assert.equal(derived.map((segment) => segment.kind === "artifact" ? segment.resolve() : "?").join(" "), "/a.png /b.png", "staged paths or their order drifted");
+assert.equal(
+  serializeComposerSegments(derived, FIXED_NOW),
+  "/a.png /b.png [temp, ~3h TTL]",
+  "stagedArtifactSegments did not propagate expiresAt to serialization",
+);
 
 // --- Insert gating and aggregate failure copy -------------------------------
 
@@ -380,6 +427,19 @@ async function main(): Promise<void> {
     assert.equal(c.requests[0].input, "/api/session-images?realm=desk-a7", "standard PNG did not route to /api/session-images");
     assert.equal(c.requests[1].input, "/api/session-files?realm=desk-a7&ext=.pdf", "PDF did not route to /api/session-files");
     assert.equal(c.requests[2].input, "/api/session-files?realm=desk-a7&ext=.png", ">10 MiB PNG did not route to /api/session-files");
+  }
+  {
+    // Server Date header anchors remaining TTL onto the browser clock so a
+    // device clock skewed hours behind or ahead still computes ~6h TTL.
+    const serverNow = Date.parse("2026-08-20T12:00:00Z");
+    const serverExpires = new Date(serverNow + 6 * 3_600_000).toISOString();
+    const c = client([respond(201, { ...goodHeaders, Date: new Date(serverNow).toUTCString() }, { ...validPdfResponse, expires_at: serverExpires })]);
+    const before = Date.now();
+    const staged = await stageSessionFile("desk-a7", fakeFile("application/pdf", "skew.pdf", 128), new AbortController().signal, c.fetcher, c.csrf);
+    const after = Date.now();
+    const anchoredMs = Date.parse(staged.expiresAt);
+    assert.ok(anchoredMs >= before + 6 * 3_600_000 - 2_000 && anchoredMs <= after + 6 * 3_600_000 + 2_000, `Date-anchored expiry drifted: ${staged.expiresAt}`);
+    assert.equal(formatStagedAttachmentTTL([staged.expiresAt], after), "~6h", "Date-anchored TTL did not stay ~6h");
   }
   console.log("composer image attachment tests PASS");
 }

@@ -86,8 +86,11 @@ text (and shares storable added text in the background).
 Rows expose separate copy, paste, and delete actions; Delete is visually
 distinct. Text Paste uses the existing input boundary and adds no Enter. The
 existing unsafe multiline policy can route text to the composer for further
-review. Dragging and dropping image files onto the terminal viewport stages
-them into the composer for review without sending terminal bytes. When an
+review. Dragging and dropping files or images onto the terminal viewport stages
+them into the composer for review without sending terminal bytes. When staged
+paths are inserted into the terminal, the composer appends a compact remaining-TTL
+tag (for example `[temp, ~6h TTL]`) after a space so agents receiving the path
+know the staged copy is temporary without interfering with path splitting. When an
 unacknowledged OSC 52 terminal copy awaits local delivery, the toolbar
 clipboard button shows a subtle indicator dot without eager background polling.
 
