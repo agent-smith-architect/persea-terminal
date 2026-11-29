@@ -182,6 +182,19 @@ directory for the intended analyst group. Keep the clipboard/state directory
 0700. Diagnostics are disabled unless `diagnostic_trace_dir` is configured;
 they are not a reason to relax private state permissions.
 
+### Optional local Agent API socket
+
+The built-in `/api/agent/v1/...` HTTP API is always reachable over the existing
+Tailscale HTTPS ingress with the same operator login and CSRF checks. To also
+expose it to trusted local host accounts over an `AF_UNIX` socket with
+`SO_PEERCRED` UID checks, configure `front.agent_api` in
+`/etc/persea-terminal/host.json` (`enabled: true`, `allowed_uids`, optional
+`max_connections`). When enabled, the installer creates
+`/var/lib/persea-terminal-agent` (`front.user:front.group`, mode `2710`) so
+`/var/lib/persea-terminal` remains strictly `0700`, and adds
+`/var/lib/persea-terminal-agent` to the front unit's `ReadWritePaths`. See
+[Agent API and CLI](../docs/agent-api.md) for details.
+
 ### Build toolchain
 
 Use the latest stable Go, Node and npm releases; `go.mod` and `ui/package.json`

@@ -145,6 +145,10 @@ type Server struct {
 	clipboardPreferencesErr error
 	workspaces              *workspaceStore
 	workspaceErr            error
+	sessionMetadata         *sessionMetadataStore
+	sessionMetadataErr      error
+	agentActivity           *agentActivityTracker
+	agentLimiter            operatorLimiter
 	diagnostic              *diagnosticTraceStore
 	diagnosticErr           error
 	browserProofTimeout     time.Duration
@@ -209,14 +213,23 @@ type sessionView struct {
 	Width          int                 `json:"width"`
 	Height         int                 `json:"height"`
 	Attached       int                 `json:"attached"`
-	Activity       int64               `json:"activity"`
-	OutputActivity int64               `json:"output_activity,omitempty"`
-	Authority      proto.Authority     `json:"authority"`
-	Alias          string              `json:"alias,omitempty"`
-	AliasState     string              `json:"alias_state,omitempty"`
-	ExpiresAt      int64               `json:"expires_at"`
-	Unified        *unifiedSessionView `json:"unified,omitempty"`
-	authority      proto.Authority
+	Activity        int64               `json:"activity"`
+	OutputActivity  int64               `json:"output_activity,omitempty"`
+	PaneCommand     string              `json:"pane_command,omitempty"`
+	PanePath        string              `json:"pane_path,omitempty"`
+	AlternateScreen bool                `json:"alternate_screen,omitempty"`
+	Authority       proto.Authority     `json:"authority"`
+	Alias           string              `json:"alias,omitempty"`
+	AliasState      string              `json:"alias_state,omitempty"`
+	Role             string              `json:"role,omitempty"`
+	Note             string              `json:"note,omitempty"`
+	Protected        bool                `json:"protected,omitempty"`
+	MetadataRevision uint64              `json:"metadata_revision,omitempty"`
+	AgentActive      *AgentActivityView  `json:"agent_active,omitempty"`
+	HumanPaused      bool                `json:"human_paused,omitempty"`
+	ExpiresAt       int64               `json:"expires_at"`
+	Unified         *unifiedSessionView `json:"unified,omitempty"`
+	authority       proto.Authority
 }
 type unifiedSessionView struct {
 	State  string `json:"state"`
@@ -320,6 +333,35 @@ func Run(cfg config.Front, staticDir string) error {
 		logIngressReason("socket_state")
 		return err
 	}
+	var agentLn net.Listener
+	var agentCleanup func() error
+	var agentServer *http.Server
+	var agentServeDone chan error
+	if cfg.AgentAPI != nil && cfg.AgentAPI.Enabled {
+		agentLn, agentCleanup, err = listenAgentAPI(*cfg.AgentAPI)
+		if err != nil {
+			_ = cleanup()
+			frontLogf("component=frontdoor event=agent_api_socket_state error=%q", err.Error())
+			return fmt.Errorf("agent api listener: %w", err)
+		}
+		agentServer = &http.Server{
+			Handler:           s.agentSocketHandler(),
+			ConnContext:       agentTrustedContext,
+			ReadHeaderTimeout: 5 * time.Second,
+			ReadTimeout:       15 * time.Second,
+			WriteTimeout:      70 * time.Second,
+			IdleTimeout:       30 * time.Second,
+			MaxHeaderBytes:    32768,
+		}
+		agentServeDone = make(chan error, 1)
+		go func() {
+			serveErr := agentServer.Serve(agentLn)
+			if errors.Is(serveErr, http.ErrServerClosed) {
+				serveErr = nil
+			}
+			agentServeDone <- serveErr
+		}()
+	}
 	httpServer := &http.Server{Handler: s.handler(), ConnContext: trustedContext, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 15 * time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 32768}
 	shutdownContext, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stopSignals()
@@ -337,6 +379,9 @@ func Run(cfg config.Front, staticDir string) error {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		_ = httpServer.Shutdown(ctx)
+		if agentServer != nil {
+			_ = agentServer.Shutdown(ctx)
+		}
 	}()
 	err = httpServer.Serve(ln)
 	if errors.Is(err, http.ErrServerClosed) {
@@ -345,11 +390,18 @@ func Run(cfg config.Front, staticDir string) error {
 	stopSignals()
 	<-clipboardDone
 	<-shutdownDone
+	var agentErr, agentCleanupErr error
+	if agentServeDone != nil {
+		agentErr = <-agentServeDone
+	}
+	if agentCleanup != nil {
+		agentCleanupErr = agentCleanup()
+	}
 	cleanupErr := cleanup()
 	if cleanupErr != nil {
 		logIngressReason("socket_state")
 	}
-	return errors.Join(err, cleanupErr)
+	return errors.Join(err, cleanupErr, agentErr, agentCleanupErr)
 }
 
 // openPreferencesStore keeps an unconfigured or unopenable preferences store
@@ -405,6 +457,9 @@ func (s *Server) logUnavailableStores() {
 	if s.workspaceErr != nil {
 		frontLogf("component=frontdoor event=store_unavailable store=%q reason=%q", "workspaces", s.workspaceErr.Error())
 	}
+	if s.sessionMetadataErr != nil {
+		frontLogf("component=frontdoor event=store_unavailable store=%q reason=%q", "session_metadata", s.sessionMetadataErr.Error())
+	}
 }
 
 func validateStaticDir(staticDir string) error {
@@ -454,6 +509,8 @@ func newServer(cfg config.Front, staticDir, listen string) *Server {
 	s.dashboardPreferences, s.dashboardPreferencesErr = openDashboardPreferencesStore(cfg.PreferencesStorePath)
 	s.clipboardImages, s.clipboardImageErr = openClipboardImageStore(cfg.SnippetStorePath, cfg.ImageUploadMaxBytes)
 	s.clipboardPreferences, s.clipboardPreferencesErr = openClipboardPreferencesStore(cfg.SnippetStorePath)
+	s.sessionMetadata, s.sessionMetadataErr = openSessionMetadataStore(cfg.AliasStorePath)
+	s.agentActivity = newAgentActivityTracker(time.Now)
 	s.assets = loadAssetVersions(staticDir)
 	return s
 }
@@ -494,6 +551,10 @@ func (s *Server) handler() http.Handler {
 	mux.HandleFunc("POST /api/workspaces", s.createWorkspace)
 	mux.HandleFunc("PUT /api/workspaces/{id}", s.updateWorkspace)
 	mux.HandleFunc("DELETE /api/workspaces/{id}", s.deleteWorkspace)
+	mux.HandleFunc("GET /api/session-metadata", s.getSessionMetadata)
+	mux.HandleFunc("PUT /api/session-metadata", s.putSessionMetadata)
+	mux.HandleFunc("POST /api/agent-takeover", s.agentTakeover)
+	s.registerAgentRoutes(mux)
 	if s.cfg.DiagnosticTraceDir != "" && s.cfg.Ingress.PeerUIDConfigured && s.diagnostic != nil {
 		mux.HandleFunc("POST /api/diagnostic-traces", s.diagnosticTrace)
 	}
@@ -613,11 +674,33 @@ func hello(c net.Conn) error {
 	}
 	return nil
 }
+type ctxBoundConn struct {
+	net.Conn
+	stop func() bool
+}
+
+func (c *ctxBoundConn) Close() error {
+	if c.stop != nil {
+		c.stop()
+	}
+	return c.Conn.Close()
+}
+
 func dial(path string, brokerUID uint32) (net.Conn, error) {
-	deadline := time.Now().Add(BrokerSetupTimeout)
-	ctx, cancel := context.WithDeadline(context.Background(), deadline)
+	return dialContext(context.Background(), path, brokerUID)
+}
+
+func dialContext(ctx context.Context, path string, brokerUID uint32) (net.Conn, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	deadline, hasDeadline := ctx.Deadline()
+	if !hasDeadline {
+		deadline = time.Now().Add(BrokerSetupTimeout)
+	}
+	dialCtx, cancel := context.WithDeadline(ctx, deadline)
 	defer cancel()
-	c, err := (&net.Dialer{}).DialContext(ctx, "unix", path)
+	c, err := (&net.Dialer{}).DialContext(dialCtx, "unix", path)
 	if err != nil {
 		return nil, err
 	}
@@ -628,6 +711,12 @@ func dial(path string, brokerUID uint32) (net.Conn, error) {
 	if err := unixcred.Verify(c, brokerUID); err != nil {
 		c.Close()
 		return nil, err
+	}
+	if ctx.Done() != nil {
+		stop := context.AfterFunc(ctx, func() {
+			_ = c.SetDeadline(time.Now())
+		})
+		return &ctxBoundConn{Conn: c, stop: stop}, nil
 	}
 	return c, nil
 }
@@ -644,7 +733,11 @@ type realmInventoryResult struct {
 type realmFetch struct{ started, ended uint64 }
 
 func fetchRealmInventory(realm config.Realm) realmInventoryResult {
-	c, err := dial(realm.Socket, realm.BrokerUID)
+	return fetchRealmInventoryCtx(context.Background(), realm)
+}
+
+func fetchRealmInventoryCtx(ctx context.Context, realm config.Realm) realmInventoryResult {
+	c, err := dialContext(ctx, realm.Socket, realm.BrokerUID)
 	if err != nil {
 		return realmInventoryResult{err: err}
 	}
@@ -735,7 +828,35 @@ func (s *Server) inventory(w http.ResponseWriter, r *http.Request) {
 					valid = false
 					break
 				}
-				v := &sessionView{Handles: capabilityHandles{Alias: ha, Observe: ho, Control: hc}, Realm: realm.Name, Server: bs.Label, ServerStatus: bs.Status, SessionID: ss.Authority.SessionID, Name: ss.Name, Width: ss.Width, Height: ss.Height, Attached: ss.Attached, Activity: ss.Activity, OutputActivity: ss.OutputActivity, Authority: ss.Authority, ExpiresAt: expires, Unified: bindUnifiedSession(ss.Unified), authority: ss.Authority}
+				meta, _, _ := s.sessionMetadata.lookup(realm.Name, bs.Label, ss.Name, &ss.Authority)
+				authCopy := ss.Authority
+				act := s.sessionActivityForSession(realm.Name, bs.Label, ss.Name, &authCopy)
+				v := &sessionView{
+					Handles:          capabilityHandles{Alias: ha, Observe: ho, Control: hc},
+					Realm:            realm.Name,
+					Server:           bs.Label,
+					ServerStatus:     bs.Status,
+					SessionID:        ss.Authority.SessionID,
+					Name:             ss.Name,
+					Width:            ss.Width,
+					Height:           ss.Height,
+					Attached:         ss.Attached,
+					Activity:         ss.Activity,
+					OutputActivity:   ss.OutputActivity,
+					PaneCommand:      ss.PaneCommand,
+					PanePath:         ss.PanePath,
+					AlternateScreen:  ss.AlternateScreen,
+					Authority:        ss.Authority,
+					Role:             meta.Role,
+					Note:             meta.Note,
+					Protected:        meta.Protected,
+					MetadataRevision: meta.Revision,
+					AgentActive:      act.AgentActive,
+					HumanPaused:      act.HumanPaused,
+					ExpiresAt:        expires,
+					Unified:          bindUnifiedSession(ss.Unified),
+					authority:        ss.Authority,
+				}
 				if !s.cfg.Ingress.PeerUIDConfigured {
 					v.Handle = ha
 				}
@@ -776,6 +897,9 @@ func (s *Server) inventory(w http.ResponseWriter, r *http.Request) {
 	}
 	for _, v := range all {
 		live = append(live, aliasSession{Authority: v.authority, Name: v.Name})
+	}
+	if s.sessionMetadata != nil && s.sessionMetadataErr == nil {
+		s.sessionMetadata.reconcile(live)
 	}
 	response := map[string]any{"realms": views, "snapshot_expires_at": expires, "image_upload": s.cfg.ImageUploadMaxBytes > 0}
 	if revision, ok := s.inventoryEffects(turn, operator, live, complete, fetched); ok {
@@ -868,9 +992,31 @@ func (s *Server) inventorySessionName(scope string) string {
 	if !ok {
 		return ""
 	}
+	return s.sessionNameForAuthority(a)
+}
+
+func (s *Server) sessionNameForAuthority(a proto.Authority) string {
 	s.sessionNamesMu.Lock()
 	defer s.sessionNamesMu.Unlock()
 	return s.sessionNames[authorityKey(a)].name
+}
+
+func (s *Server) sessionIDsForName(realm, server, name string) []string {
+	serverKey := realm + "\x00" + server
+	s.sessionNamesMu.Lock()
+	defer s.sessionNamesMu.Unlock()
+	var ids []string
+	for key, entry := range s.sessionNames {
+		if entry.server != serverKey || entry.name != name {
+			continue
+		}
+		// authorityKey format: realm\x00server\x00uid\x00kind\x00val\x00boot\x00pid\x00start\x00sessionID\x00created
+		parts := strings.Split(key, "\x00")
+		if len(parts) >= 9 && parts[8] != "" {
+			ids = append(ids, parts[8])
+		}
+	}
+	return ids
 }
 
 // reconcileFavorites moves the operator's favorites with their sessions and
@@ -1500,23 +1646,32 @@ func (s *Server) realmFor(a proto.Authority) (config.Realm, error) {
 	return config.Realm{}, errInvalidHandle
 }
 func (s *Server) brokerRequest(a proto.Authority, request proto.Control) (net.Conn, error) {
+	c, _, err := s.brokerRequestCtx(context.Background(), a, request)
+	return c, err
+}
+
+// brokerRequestCtx opens a broker connection bounded by ctx, runs hello, and
+// writes request. The returned bool reports whether request bytes were written
+// (or attempted) on the socket, so callers handling non-idempotent input know
+// whether delivery may have occurred before a transport error.
+func (s *Server) brokerRequestCtx(ctx context.Context, a proto.Authority, request proto.Control) (net.Conn, bool, error) {
 	r, e := s.realmFor(a)
 	if e != nil {
-		return nil, e
+		return nil, false, e
 	}
-	c, e := dial(r.Socket, r.BrokerUID)
+	c, e := dialContext(ctx, r.Socket, r.BrokerUID)
 	if e != nil {
-		return nil, e
+		return nil, false, e
 	}
 	if e = hello(c); e != nil {
 		c.Close()
-		return nil, e
+		return nil, false, e
 	}
 	if e = writeControl(c, request); e != nil {
 		c.Close()
-		return nil, e
+		return nil, true, e
 	}
-	return c, nil
+	return c, true, nil
 }
 func parseSnapshotDepth(r *http.Request) (int, error) {
 	values, present := r.URL.Query()["depth"]
@@ -2460,6 +2615,16 @@ func (s *Server) terminal(w http.ResponseWriter, r *http.Request) {
 					code := s.logTerminalFailure("observe_mode", &a)
 					relay.closeWithReason(code)
 					return
+				}
+				// Close agent write admission IMMEDIATELY when a human browser
+				// keystroke arrives (before forwarding to the broker), so no
+				// concurrent agent write can slip in after the human typed.
+				if typed.Type == terminal.FrameInput {
+					s.agentActivity.recordHumanInputKey("inc:" + authorityKey(a))
+					s.agentActivity.recordHumanInput(a.Realm, a.Server, a.SessionID)
+					if name := s.sessionNameForAuthority(a); name != "" {
+						s.agentActivity.recordHumanInput(a.Realm, a.Server, name)
+					}
 				}
 				// Input is judged on what the page had consumed when it typed: an
 				// acknowledgement held back by the receipt interval, which the

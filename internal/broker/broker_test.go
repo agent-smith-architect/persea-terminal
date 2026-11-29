@@ -126,8 +126,10 @@ func TestNoDestructiveOrImplicitResizeProductCallsites(t *testing.T) {
 	_, here, _, _ := runtime.Caller(0)
 	root := filepath.Clean(filepath.Join(filepath.Dir(here), "..", ".."))
 	uiSourceRoot := filepath.Join(root, "ui", "src")
-	forbidden := []string{"kill" + "-pane", "kill" + "-server", "send" + "-keys", "copy" + "-mode", "respawn" + "-pane", "respawn" + "-window", "resize" + "-pane", "TIOC" + "SWINSZ", "Fit" + "Addon", "/api/" + "history"}
+	forbidden := []string{"kill" + "-pane", "kill" + "-server", "copy" + "-mode", "respawn" + "-pane", "respawn" + "-window", "resize" + "-pane", "TIOC" + "SWINSZ", "Fit" + "Addon", "/api/" + "history"}
 	captureCalls, attachCalls := 0, 0
+	agentSendKeysCalls := 0
+	agentInputShapeChecked := false
 	legacyAttachCalls, unifiedObserverAttachCalls := 0, 0
 	unifiedUnitSpawnShapeChecked := false
 	unifiedAdoptionAttachShapeChecked := false
@@ -199,6 +201,21 @@ func TestNoDestructiveOrImplicitResizeProductCallsites(t *testing.T) {
 					bytes.Contains(b, []byte(`"save-buffer"`)) &&
 					bytes.Contains(b, []byte(`"delete-buffer"`)) &&
 					!bytes.Contains(b, []byte(`capture-pane -e -p`))
+			}
+			sendKeysHere := bytes.Count(b, []byte("send"+"-keys"))
+			if sendKeysHere != 0 && base != "agent_input.go" {
+				t.Fatalf("send-keys escaped audited agent_input.go: %s", path)
+			}
+			if base == "agent_input.go" {
+				agentSendKeysCalls += sendKeysHere
+				agentInputShapeChecked = bytes.Contains(b, []byte(`sb.WriteString("send-keys -H -t ")`)) &&
+					bytes.Contains(b, []byte(`incarnationCondition(want)`)) &&
+					bytes.Contains(b, []byte(`if-shell -F -t`)) &&
+					bytes.Contains(b, []byte(`"source-file", "-"`)) &&
+					bytes.Contains(b, []byte(`#{==:#{pane_synchronized},0}`)) &&
+					bytes.Contains(b, []byte(`#{==:#{pane_in_mode},0}`)) &&
+					bytes.Contains(b, []byte(`#{==:#{pane_dead},0}`)) &&
+					bytes.Contains(b, []byte(`#{==:#{pane_input_off},0}`))
 			}
 			creates := bytes.Count(b, []byte("new"+"-session"))
 			destroys := bytes.Count(b, []byte("kill"+"-session"))
@@ -283,6 +300,9 @@ func TestNoDestructiveOrImplicitResizeProductCallsites(t *testing.T) {
 	}
 	if !checkpointCaptureShapeChecked {
 		t.Fatal("checkpoint capture lost its pinned buffer-isolated shape")
+	}
+	if agentSendKeysCalls != 1 || !agentInputShapeChecked {
+		t.Fatalf("guarded agent input callsites: send_keys=%d shape=%v", agentSendKeysCalls, agentInputShapeChecked)
 	}
 	if unifiedObserverAttachCalls != 2 || legacyAttachCalls != 2 || !unifiedUnitSpawnShapeChecked || !unifiedAdoptionAttachShapeChecked || !unifiedRecoveryAttachShapeChecked {
 		t.Fatalf("guarded tmux attach ownership: unified=%d legacy=%d unit_spawn_shape=%t adoption_attach_shape=%t recovery_attach_shape=%t",

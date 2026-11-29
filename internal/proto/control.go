@@ -81,8 +81,11 @@ type Session struct {
 	Attached  int       `json:"attached"`
 	Activity  int64     `json:"activity"`
 	// Latest output in any window of the session. Activity measures client interaction.
-	OutputActivity int64                `json:"output_activity,omitempty"`
-	Unified        *UnifiedSessionState `json:"unified,omitempty"`
+	OutputActivity  int64                `json:"output_activity,omitempty"`
+	PaneCommand     string               `json:"pane_command,omitempty"`
+	PanePath        string               `json:"pane_path,omitempty"`
+	AlternateScreen bool                 `json:"alternate_screen,omitempty"`
+	Unified         *UnifiedSessionState `json:"unified,omitempty"`
 }
 
 const (
@@ -204,7 +207,16 @@ type Control struct {
 	// ANSILines is the colored representation of those same preview
 	// rows. Only SGR styling survives the broker's sanitizer.
 	ANSILines []string `json:"ansi_lines,omitempty"`
+	// Agent guarded input fields. InputBytes is bounded to MaxAgentInputBytes so
+	// the entire request stays well inside MaxControl and tmux argv bounds.
+	InputBytes         []byte `json:"input_bytes,omitempty"`
+	ExpectCommand      string `json:"expect_command,omitempty"`
+	ExpectNormalScreen bool   `json:"expect_normal_screen,omitempty"`
+	PaneCommand        string `json:"pane_command,omitempty"`
 }
+
+// MaxAgentInputBytes bounds one broker agent_input payload.
+const MaxAgentInputBytes = 4096
 
 // PreviewRowLimit bounds the dashboard preview to roughly one screenful of
 // recent rows. It is shared wire shape, not presentation: the broker captures
@@ -320,6 +332,11 @@ func DecodeClientControl(payload []byte) (Control, error) {
 		}
 		if _, present := fields["depth"]; present && c.Depth <= 0 {
 			return Control{}, fmt.Errorf("invalid snapshot depth")
+		}
+	case "agent_input":
+		allowed["authority"], allowed["input_bytes"], allowed["expect_command"], allowed["expect_normal_screen"] = true, true, true, true
+		if c.Authority == nil || !c.Authority.Valid() || len(c.InputBytes) == 0 || len(c.InputBytes) > MaxAgentInputBytes || len(c.ExpectCommand) > 128 {
+			return Control{}, fmt.Errorf("invalid agent_input")
 		}
 	default:
 		return Control{}, fmt.Errorf("unknown control type %q", c.Type)

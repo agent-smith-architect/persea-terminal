@@ -412,6 +412,14 @@ for index in "${!PERSEA_REALM_IDS[@]}"; do
     install -d -o "${PERSEA_REALM_USERS[index]}" -g "$PERSEA_GROUP" -m 0700 "$staging_root/$realm_id"
   fi
 done
+if python3 -c 'import json,sys; d=json.load(open(sys.argv[1], encoding="utf-8")); a=d.get("agent_api"); sys.exit(0 if isinstance(a, dict) and a.get("enabled") is True else 1)' "$release_dir/config/front.json"; then
+  agent_socket_dir=$(persea_path /var/lib/persea-terminal-agent)
+  if [[ $PERSEA_HERMETIC == 1 ]]; then
+    install -d -m 2710 "$agent_socket_dir"
+  else
+    install -d -o "$PERSEA_FRONT_USER" -g "$PERSEA_GROUP" -m 2710 "$agent_socket_dir"
+  fi
+fi
 
 if ((activate_local && ${#removed_units[@]} > 0)); then
   systemctl stop persea-terminal-front.service

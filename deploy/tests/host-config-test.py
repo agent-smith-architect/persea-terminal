@@ -877,6 +877,47 @@ class HostConfigTest(unittest.TestCase):
         finally:
             self.unseal_release(release)
 
+    def test_agent_api_optional_block_and_validation(self) -> None:
+        # Absent by default: front.json omits agent_api and front unit keeps ReadWritePaths=/var/lib/persea-terminal.
+        base = fixture()
+        out_base = self.root / "out-base"
+        self.run_helper("render", self.write(base), out_base)
+        front_base = json.loads((out_base / "config/front.json").read_text(encoding="utf-8"))
+        self.assertNotIn("agent_api", front_base)
+        unit_base = (out_base / "units/persea-terminal-front.service").read_text(encoding="utf-8")
+        self.assertIn("ReadWritePaths=/var/lib/persea-terminal\n", unit_base)
+
+        # Enabled: renders derived socket_path and adds /var/lib/persea-terminal-agent to ReadWritePaths.
+        enabled = fixture()
+        enabled["front"]["agent_api"] = {"enabled": True, "allowed_uids": [42001, 42002], "max_connections": 12}
+        out_enabled = self.root / "out-enabled"
+        self.run_helper("render", self.write(enabled), out_enabled)
+        front_enabled = json.loads((out_enabled / "config/front.json").read_text(encoding="utf-8"))
+        self.assertEqual(
+            front_enabled["agent_api"],
+            {
+                "enabled": True,
+                "socket_path": "/var/lib/persea-terminal-agent/agent.sock",
+                "allowed_uids": [42001, 42002],
+                "max_connections": 12,
+            },
+        )
+        unit_enabled = (out_enabled / "units/persea-terminal-front.service").read_text(encoding="utf-8")
+        self.assertIn("ReadWritePaths=/var/lib/persea-terminal /var/lib/persea-terminal-agent\n", unit_enabled)
+        self.assertIn("StateDirectoryMode=0700\n", unit_enabled)
+        self.assertIn("RuntimeDirectoryMode=0700\n", unit_enabled)
+
+        # Invalid agent_api shapes fail closed.
+        self.assert_invalid(lambda v: v["front"].update({"agent_api": {"enabled": False, "allowed_uids": [42001]}}))
+        self.assert_invalid(lambda v: v["front"].update({"agent_api": {"enabled": True, "allowed_uids": []}}))
+        self.assert_invalid(lambda v: v["front"].update({"agent_api": {"enabled": True, "allowed_uids": [0]}}))
+        self.assert_invalid(lambda v: v["front"].update({"agent_api": {"enabled": True, "allowed_uids": [42001, 42001]}}))
+        self.assert_invalid(lambda v: v["front"].update({"agent_api": {"enabled": True, "allowed_uids": [42001], "socket_path": "/tmp/x"}}))
+        # Staging root must never overlap the agent socket directory.
+        self.assert_invalid(lambda v: v["front"].update({"staging_root": "/var/lib/persea-terminal-agent"}))
+        self.assert_invalid(lambda v: v["front"].update({"staging_root": "/var/lib/persea-terminal-agent/sub"}))
+        self.assert_invalid(lambda v: v["front"].update({"staging_root": "/var/lib"}))
+
     def test_checked_in_tests_and_example_exclude_live_host_identities(self) -> None:
         live = Path("/etc/persea-terminal/host.json")
         if not live.is_file() or live.is_symlink():

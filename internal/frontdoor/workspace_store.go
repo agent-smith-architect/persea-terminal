@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -15,12 +17,19 @@ import (
 )
 
 const workspaceStoreVersion = 1
+const workspaceMetadataVersion = 1
 const workspaceStoreMaxBytes = 256 << 10
+const workspaceMetadataMaxBytes = 256 << 10
 const workspaceStoreMaxRecords = 64
 const workspacePaneCap = 6
 const workspaceSplitMaxDepth = 3
 const workspaceSplitMaxChildren = 4
 const workspaceNameMaxRunes = 128
+const workspaceDescriptionMaxRunes = 512
+const workspaceRoleMaxRunes = 64
+const workspaceMaxTags = 16
+
+var workspaceTagRE = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,31}$`)
 
 var errWorkspaceConflict = errors.New("workspace revision conflict")
 var errWorkspaceNotFound = errors.New("workspace not found")
@@ -37,11 +46,16 @@ type WorkspaceSession struct {
 // WorkspaceNode is the closed v1 split grammar. Semantic validation enforces
 // the kind-specific field set, so a leaf cannot smuggle split fields and a
 // split cannot persist authority-shaped leaf data.
+//
+// Rollback invariant: Role is persisted in the sibling workspace-metadata.json
+// sidecar, NEVER inside workspaces.json, so older releases that strictly reject
+// unknown fields in workspaces.json remain 100% rollback-compatible.
 type WorkspaceNode struct {
 	Kind      string            `json:"kind"`
 	Session   *WorkspaceSession `json:"session,omitempty"`
 	OnMissing string            `json:"on_missing,omitempty"`
 	AliasHint string            `json:"alias_hint,omitempty"`
+	Role      string            `json:"role,omitempty"`
 	Direction string            `json:"direction,omitempty"`
 	Weights   []int             `json:"weights,omitempty"`
 	Children  []WorkspaceNode   `json:"children,omitempty"`
@@ -51,6 +65,8 @@ type WorkspaceRecord struct {
 	WorkspaceID    string        `json:"workspace_id"`
 	Name           string        `json:"name"`
 	NormalizedName string        `json:"normalized_name"`
+	Description    string        `json:"description,omitempty"`
+	Tags           []string      `json:"tags,omitempty"`
 	Revision       uint64        `json:"revision"`
 	CreatedAt      time.Time     `json:"created_at"`
 	UpdatedAt      time.Time     `json:"updated_at"`
@@ -62,13 +78,34 @@ type workspaceStoreFile struct {
 	Workspaces []WorkspaceRecord `json:"workspaces"`
 }
 
+type workspaceLeafRoleWire struct {
+	Realm  string `json:"realm"`
+	Server string `json:"server"`
+	Name   string `json:"name"`
+	Role   string `json:"role"`
+}
+
+type workspaceMetadataItem struct {
+	WorkspaceID string                  `json:"workspace_id"`
+	Description string                  `json:"description,omitempty"`
+	Tags        []string                `json:"tags,omitempty"`
+	LeafRoles   []workspaceLeafRoleWire `json:"leaf_roles,omitempty"`
+}
+
+type workspaceMetadataFile struct {
+	Version int                     `json:"version"`
+	Items   []workspaceMetadataItem `json:"items"`
+}
+
 type workspaceStore struct {
-	mu      sync.Mutex
-	file    *durableFile
-	now     func() time.Time
-	newID   func() (string, error)
-	records map[string]WorkspaceRecord
-	names   map[string]string
+	mu            sync.Mutex
+	file          *durableFile
+	metaFile      *durableFile
+	metaHasOnDisk bool
+	now           func() time.Time
+	newID         func() (string, error)
+	records       map[string]WorkspaceRecord
+	names         map[string]string
 }
 
 func newWorkspaceID() (string, error) {
@@ -103,6 +140,40 @@ func workspaceLabel(value string) (string, bool) {
 	return strings.ToLower(value), true
 }
 
+func workspaceOptionalText(value string, maxRunes int) bool {
+	if value == "" {
+		return true
+	}
+	if !utf8.ValidString(value) || strings.TrimSpace(value) != value || utf8.RuneCountInString(value) > maxRunes {
+		return false
+	}
+	for _, r := range value {
+		if unicode.IsControl(r) || unicode.In(r, unicode.Cf) {
+			return false
+		}
+	}
+	return true
+}
+
+func validateWorkspaceTags(tags []string) ([]string, bool) {
+	if len(tags) == 0 {
+		return nil, true
+	}
+	if len(tags) > workspaceMaxTags {
+		return nil, false
+	}
+	seen := make(map[string]bool, len(tags))
+	out := make([]string, 0, len(tags))
+	for _, tag := range tags {
+		if !workspaceTagRE.MatchString(tag) || seen[tag] {
+			return nil, false
+		}
+		seen[tag] = true
+		out = append(out, tag)
+	}
+	return out, true
+}
+
 func validateWorkspaceTree(root WorkspaceNode) error {
 	seen := map[string]bool{}
 	leaves := 0
@@ -126,6 +197,9 @@ func validateWorkspaceTree(root WorkspaceNode) error {
 					return errWorkspaceValidation
 				}
 			}
+			if !workspaceOptionalText(node.Role, workspaceRoleMaxRunes) {
+				return errWorkspaceValidation
+			}
 			leaves++
 			if leaves > workspacePaneCap {
 				return errWorkspaceValidation
@@ -137,7 +211,7 @@ func validateWorkspaceTree(root WorkspaceNode) error {
 			seen[key] = true
 			return nil
 		case "split":
-			if node.Session != nil || node.OnMissing != "" || node.AliasHint != "" || (node.Direction != "row" && node.Direction != "column") || depth > workspaceSplitMaxDepth {
+			if node.Session != nil || node.OnMissing != "" || node.AliasHint != "" || node.Role != "" || (node.Direction != "row" && node.Direction != "column") || depth > workspaceSplitMaxDepth {
 				return errWorkspaceValidation
 			}
 			if len(node.Children) < 2 || len(node.Children) > workspaceSplitMaxChildren || len(node.Weights) != len(node.Children) {
@@ -180,8 +254,55 @@ func cloneWorkspaceNode(node WorkspaceNode) WorkspaceNode {
 	return copy
 }
 
+// stripNodeRolesForLegacyFile returns a deep clone with leaf Role cleared so
+// workspaces.json remains strictly compatible with v1 decodeStrict readers.
+func stripNodeRolesForLegacyFile(node WorkspaceNode, rolesOut *[]workspaceLeafRoleWire) WorkspaceNode {
+	copy := node
+	if node.Session != nil {
+		session := *node.Session
+		copy.Session = &session
+		if node.Role != "" && rolesOut != nil {
+			*rolesOut = append(*rolesOut, workspaceLeafRoleWire{
+				Realm:  session.Realm,
+				Server: session.Server,
+				Name:   session.Name,
+				Role:   node.Role,
+			})
+		}
+	}
+	copy.Role = ""
+	copy.Weights = append([]int(nil), node.Weights...)
+	if node.Children != nil {
+		copy.Children = make([]WorkspaceNode, len(node.Children))
+		for i := range node.Children {
+			copy.Children[i] = stripNodeRolesForLegacyFile(node.Children[i], rolesOut)
+		}
+	}
+	return copy
+}
+
+func applyLeafRolesToTree(node *WorkspaceNode, byKey map[string]string) {
+	if node == nil || len(byKey) == 0 {
+		return
+	}
+	if node.Kind == "leaf" && node.Session != nil {
+		if role, ok := byKey[sessionMetadataKey(node.Session.Realm, node.Session.Server, node.Session.Name)]; ok && role != "" {
+			node.Role = role
+		}
+		return
+	}
+	for i := range node.Children {
+		applyLeafRolesToTree(&node.Children[i], byKey)
+	}
+}
+
 func cloneWorkspaceRecord(record WorkspaceRecord) WorkspaceRecord {
 	record.Tree = cloneWorkspaceNode(record.Tree)
+	if len(record.Tags) > 0 {
+		record.Tags = append([]string(nil), record.Tags...)
+	} else {
+		record.Tags = nil
+	}
 	return record
 }
 
@@ -190,9 +311,23 @@ func newWorkspaceStore(path string) (*workspaceStore, error) {
 	if err != nil {
 		return nil, err
 	}
-	store := &workspaceStore{file: file, now: time.Now, newID: newWorkspaceID, records: map[string]WorkspaceRecord{}, names: map[string]string{}}
+	metaPath := filepath.Join(filepath.Dir(path), "workspace-metadata.json")
+	metaFile, err := openDurableFile(metaPath, "workspace metadata", workspaceMetadataMaxBytes, errWorkspaceStoreUnavailable)
+	if err != nil {
+		_ = file.fs.(rootAliasFS).root.Close()
+		return nil, err
+	}
+	store := &workspaceStore{
+		file:     file,
+		metaFile: metaFile,
+		now:      time.Now,
+		newID:    newWorkspaceID,
+		records:  map[string]WorkspaceRecord{},
+		names:    map[string]string{},
+	}
 	if err := store.load(); err != nil {
 		_ = file.fs.(rootAliasFS).root.Close()
+		_ = metaFile.fs.(rootAliasFS).root.Close()
 		return nil, err
 	}
 	return store, nil
@@ -215,9 +350,11 @@ func (store *workspaceStore) load() error {
 	}
 	for _, record := range file.Workspaces {
 		normalized, ok := workspaceLabel(record.Name)
-		if !ok || record.NormalizedName != normalized || !validWorkspaceID(record.WorkspaceID) || record.Revision == 0 || record.CreatedAt.IsZero() || record.UpdatedAt.Before(record.CreatedAt) || validateWorkspaceTree(record.Tree) != nil {
+		tags, tagsOK := validateWorkspaceTags(record.Tags)
+		if !ok || record.NormalizedName != normalized || !validWorkspaceID(record.WorkspaceID) || record.Revision == 0 || record.CreatedAt.IsZero() || record.UpdatedAt.Before(record.CreatedAt) || !workspaceOptionalText(record.Description, workspaceDescriptionMaxRunes) || !tagsOK || validateWorkspaceTree(record.Tree) != nil {
 			return errWorkspaceStoreUnavailable
 		}
+		record.Tags = tags
 		if _, duplicate := store.records[record.WorkspaceID]; duplicate || store.names[normalized] != "" {
 			return errWorkspaceStoreUnavailable
 		}
@@ -225,18 +362,96 @@ func (store *workspaceStore) load() error {
 		store.records[record.WorkspaceID] = record
 		store.names[normalized] = record.WorkspaceID
 	}
+	if store.metaFile != nil {
+		metaBytes, metaExists, metaErr := store.metaFile.read()
+		if metaErr != nil {
+			return metaErr
+		}
+		if metaExists {
+			store.metaHasOnDisk = true
+			var mf workspaceMetadataFile
+			if err := decodeStrict(metaBytes, &mf); err != nil || mf.Version != workspaceMetadataVersion || len(mf.Items) > workspaceStoreMaxRecords {
+				return errWorkspaceStoreUnavailable
+			}
+			seenMeta := map[string]bool{}
+			for _, item := range mf.Items {
+				tags, tagsOK := validateWorkspaceTags(item.Tags)
+				if !validWorkspaceID(item.WorkspaceID) || seenMeta[item.WorkspaceID] || !workspaceOptionalText(item.Description, workspaceDescriptionMaxRunes) || !tagsOK || len(item.LeafRoles) > workspacePaneCap {
+					return errWorkspaceStoreUnavailable
+				}
+				seenMeta[item.WorkspaceID] = true
+				roleByKey := map[string]string{}
+				for _, lr := range item.LeafRoles {
+					if !validSessionMetadataTarget(lr.Realm, lr.Server, lr.Name) || lr.Role == "" || !workspaceOptionalText(lr.Role, workspaceRoleMaxRunes) {
+						return errWorkspaceStoreUnavailable
+					}
+					roleByKey[sessionMetadataKey(lr.Realm, lr.Server, lr.Name)] = lr.Role
+				}
+				rec, ok := store.records[item.WorkspaceID]
+				if !ok {
+					continue
+				}
+				if item.Description != "" {
+					rec.Description = item.Description
+				}
+				if len(tags) > 0 {
+					rec.Tags = tags
+				}
+				applyLeafRolesToTree(&rec.Tree, roleByKey)
+				store.records[item.WorkspaceID] = rec
+			}
+		}
+	}
 	return nil
 }
 
 func (store *workspaceStore) persistLocked() error {
 	list := make([]WorkspaceRecord, 0, len(store.records))
+	metaItems := make([]workspaceMetadataItem, 0, len(store.records))
 	for _, record := range store.records {
-		list = append(list, cloneWorkspaceRecord(record))
+		var leafRoles []workspaceLeafRoleWire
+		legacy := WorkspaceRecord{
+			WorkspaceID:    record.WorkspaceID,
+			Name:           record.Name,
+			NormalizedName: record.NormalizedName,
+			Revision:       record.Revision,
+			CreatedAt:      record.CreatedAt,
+			UpdatedAt:      record.UpdatedAt,
+			Tree:           stripNodeRolesForLegacyFile(record.Tree, &leafRoles),
+		}
+		list = append(list, legacy)
+		if record.Description != "" || len(record.Tags) > 0 || len(leafRoles) > 0 {
+			sort.Slice(leafRoles, func(i, j int) bool {
+				return sessionMetadataKey(leafRoles[i].Realm, leafRoles[i].Server, leafRoles[i].Name) <
+					sessionMetadataKey(leafRoles[j].Realm, leafRoles[j].Server, leafRoles[j].Name)
+			})
+			metaItems = append(metaItems, workspaceMetadataItem{
+				WorkspaceID: record.WorkspaceID,
+				Description: record.Description,
+				Tags:        append([]string(nil), record.Tags...),
+				LeafRoles:   leafRoles,
+			})
+		}
 	}
 	sort.Slice(list, func(i, j int) bool { return list[i].WorkspaceID < list[j].WorkspaceID })
+	sort.Slice(metaItems, func(i, j int) bool { return metaItems[i].WorkspaceID < metaItems[j].WorkspaceID })
+
 	data, err := json.Marshal(workspaceStoreFile{Version: workspaceStoreVersion, Workspaces: list})
 	if err != nil {
 		return err
+	}
+	if store.metaFile != nil && (len(metaItems) > 0 || store.metaHasOnDisk) {
+		metaData, err := json.Marshal(workspaceMetadataFile{Version: workspaceMetadataVersion, Items: metaItems})
+		if err != nil {
+			return err
+		}
+		if err := store.metaFile.write(metaData); err != nil {
+			if errors.Is(err, errStoreOversized) {
+				return errWorkspaceStoreFull
+			}
+			return err
+		}
+		store.metaHasOnDisk = true
 	}
 	if err := store.file.write(data); err != nil {
 		if errors.Is(err, errStoreOversized) {
@@ -247,7 +462,15 @@ func (store *workspaceStore) persistLocked() error {
 	return nil
 }
 
-func (store *workspaceStore) availableLocked() error { return store.file.fault }
+func (store *workspaceStore) availableLocked() error {
+	if store.file.fault != nil {
+		return store.file.fault
+	}
+	if store.metaFile != nil && store.metaFile.fault != nil {
+		return store.metaFile.fault
+	}
+	return nil
+}
 
 func (store *workspaceStore) list() ([]WorkspaceRecord, error) {
 	store.mu.Lock()
@@ -269,13 +492,18 @@ func (store *workspaceStore) list() ([]WorkspaceRecord, error) {
 }
 
 func (store *workspaceStore) create(name string, tree WorkspaceNode) (WorkspaceRecord, error) {
+	return store.createWithMeta(name, "", nil, tree)
+}
+
+func (store *workspaceStore) createWithMeta(name, description string, tags []string, tree WorkspaceNode) (WorkspaceRecord, error) {
 	store.mu.Lock()
 	defer store.mu.Unlock()
 	if err := store.availableLocked(); err != nil {
 		return WorkspaceRecord{}, err
 	}
 	normalized, ok := workspaceLabel(name)
-	if !ok || validateWorkspaceTree(tree) != nil {
+	cleanTags, tagsOK := validateWorkspaceTags(tags)
+	if !ok || !workspaceOptionalText(description, workspaceDescriptionMaxRunes) || !tagsOK || validateWorkspaceTree(tree) != nil {
 		return WorkspaceRecord{}, errWorkspaceValidation
 	}
 	if id := store.names[normalized]; id != "" {
@@ -299,10 +527,20 @@ func (store *workspaceStore) create(name string, tree WorkspaceNode) (WorkspaceR
 		return WorkspaceRecord{}, errWorkspaceStoreUnavailable
 	}
 	now := store.now().UTC()
-	record := WorkspaceRecord{WorkspaceID: id, Name: name, NormalizedName: normalized, Revision: 1, CreatedAt: now, UpdatedAt: now, Tree: cloneWorkspaceNode(tree)}
+	record := WorkspaceRecord{
+		WorkspaceID:    id,
+		Name:           name,
+		NormalizedName: normalized,
+		Description:    description,
+		Tags:           cleanTags,
+		Revision:       1,
+		CreatedAt:      now,
+		UpdatedAt:      now,
+		Tree:           cloneWorkspaceNode(tree),
+	}
 	store.records[id], store.names[normalized] = record, id
 	if err := store.persistLocked(); err != nil {
-		if store.file.fault == nil {
+		if store.availableLocked() == nil {
 			delete(store.records, id)
 			delete(store.names, normalized)
 		}
@@ -312,6 +550,10 @@ func (store *workspaceStore) create(name string, tree WorkspaceNode) (WorkspaceR
 }
 
 func (store *workspaceStore) update(id, name string, tree WorkspaceNode, revision uint64) (WorkspaceRecord, error) {
+	return store.updateWithMeta(id, name, nil, nil, tree, revision)
+}
+
+func (store *workspaceStore) updateWithMeta(id, name string, description *string, tags *[]string, tree WorkspaceNode, revision uint64) (WorkspaceRecord, error) {
 	store.mu.Lock()
 	defer store.mu.Unlock()
 	if err := store.availableLocked(); err != nil {
@@ -325,18 +567,27 @@ func (store *workspaceStore) update(id, name string, tree WorkspaceNode, revisio
 		return cloneWorkspaceRecord(current), errWorkspaceConflict
 	}
 	normalized, valid := workspaceLabel(name)
-	if !valid || validateWorkspaceTree(tree) != nil {
+	nextDesc := current.Description
+	if description != nil {
+		nextDesc = *description
+	}
+	nextTags := current.Tags
+	if tags != nil {
+		nextTags = *tags
+	}
+	cleanTags, tagsOK := validateWorkspaceTags(nextTags)
+	if !valid || !workspaceOptionalText(nextDesc, workspaceDescriptionMaxRunes) || !tagsOK || validateWorkspaceTree(tree) != nil {
 		return WorkspaceRecord{}, errWorkspaceValidation
 	}
 	if owner := store.names[normalized]; owner != "" && owner != id {
 		return cloneWorkspaceRecord(store.records[owner]), errWorkspaceConflict
 	}
 	next := current
-	next.Name, next.NormalizedName, next.Revision, next.UpdatedAt, next.Tree = name, normalized, revision+1, store.now().UTC(), cloneWorkspaceNode(tree)
+	next.Name, next.NormalizedName, next.Description, next.Tags, next.Revision, next.UpdatedAt, next.Tree = name, normalized, nextDesc, cleanTags, revision+1, store.now().UTC(), cloneWorkspaceNode(tree)
 	delete(store.names, current.NormalizedName)
 	store.records[id], store.names[normalized] = next, id
 	if err := store.persistLocked(); err != nil {
-		if store.file.fault == nil {
+		if store.availableLocked() == nil {
 			store.records[id] = current
 			if normalized != current.NormalizedName {
 				delete(store.names, normalized)
@@ -364,7 +615,7 @@ func (store *workspaceStore) delete(id string, revision uint64) (WorkspaceRecord
 	delete(store.records, id)
 	delete(store.names, current.NormalizedName)
 	if err := store.persistLocked(); err != nil {
-		if store.file.fault == nil {
+		if store.availableLocked() == nil {
 			store.records[id], store.names[current.NormalizedName] = current, id
 		}
 		return WorkspaceRecord{}, err

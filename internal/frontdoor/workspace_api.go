@@ -10,9 +10,11 @@ import (
 const workspaceRequestMaxBytes = 256 << 10
 
 type workspaceMutationWire struct {
-	Version *int           `json:"version"`
-	Name    *string        `json:"name"`
-	Tree    *WorkspaceNode `json:"tree"`
+	Version     *int           `json:"version"`
+	Name        *string        `json:"name"`
+	Description *string        `json:"description,omitempty"`
+	Tags        *[]string      `json:"tags,omitempty"`
+	Tree        *WorkspaceNode `json:"tree"`
 }
 
 func (s *Server) workspaceIdentity(w http.ResponseWriter, r *http.Request) bool {
@@ -79,7 +81,14 @@ func writeWorkspaceError(w http.ResponseWriter, err error, current WorkspaceReco
 	}
 }
 
-func decodeWorkspaceMutation(w http.ResponseWriter, r *http.Request) (string, WorkspaceNode, bool) {
+type workspaceMutation struct {
+	name        string
+	description *string
+	tags        *[]string
+	tree        WorkspaceNode
+}
+
+func decodeWorkspaceMutation(w http.ResponseWriter, r *http.Request) (workspaceMutation, bool) {
 	var wire workspaceMutationWire
 	if err := decodeBoundedJSON(w, r, workspaceRequestMaxBytes, &wire); err != nil {
 		if errors.Is(err, errRequestTooLarge) {
@@ -87,13 +96,18 @@ func decodeWorkspaceMutation(w http.ResponseWriter, r *http.Request) (string, Wo
 		} else {
 			http.Error(w, "invalid workspace request", http.StatusBadRequest)
 		}
-		return "", WorkspaceNode{}, false
+		return workspaceMutation{}, false
 	}
 	if wire.Version == nil || *wire.Version != workspaceStoreVersion || wire.Name == nil || wire.Tree == nil {
 		http.Error(w, "invalid workspace request", http.StatusBadRequest)
-		return "", WorkspaceNode{}, false
+		return workspaceMutation{}, false
 	}
-	return *wire.Name, *wire.Tree, true
+	return workspaceMutation{
+		name:        *wire.Name,
+		description: wire.Description,
+		tags:        wire.Tags,
+		tree:        *wire.Tree,
+	}, true
 }
 
 func (s *Server) listWorkspaces(w http.ResponseWriter, r *http.Request) {
@@ -117,11 +131,19 @@ func (s *Server) createWorkspace(w http.ResponseWriter, r *http.Request) {
 	if !s.workspaceGate(w, r, http.MethodPost, "GET, POST", true) {
 		return
 	}
-	name, tree, ok := decodeWorkspaceMutation(w, r)
+	mut, ok := decodeWorkspaceMutation(w, r)
 	if !ok || !s.workspaceStoreReady(w) {
 		return
 	}
-	record, err := s.workspaces.create(name, tree)
+	desc := ""
+	if mut.description != nil {
+		desc = *mut.description
+	}
+	var tags []string
+	if mut.tags != nil {
+		tags = *mut.tags
+	}
+	record, err := s.workspaces.createWithMeta(mut.name, desc, tags, mut.tree)
 	if err != nil {
 		writeWorkspaceError(w, err, record)
 		return
@@ -138,11 +160,11 @@ func (s *Server) updateWorkspace(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "workspace precondition required", http.StatusPreconditionRequired)
 		return
 	}
-	name, tree, ok := decodeWorkspaceMutation(w, r)
+	mut, ok := decodeWorkspaceMutation(w, r)
 	if !ok || !s.workspaceStoreReady(w) {
 		return
 	}
-	record, err := s.workspaces.update(r.PathValue("id"), name, tree, revision)
+	record, err := s.workspaces.updateWithMeta(r.PathValue("id"), mut.name, mut.description, mut.tags, mut.tree, revision)
 	if err != nil {
 		writeWorkspaceError(w, err, record)
 		return

@@ -9,8 +9,8 @@ const path = require("node:path");
 import {
   DIVIDER_NUDGE_STEP, PANE_CAP, SPLIT_MAX_CHILDREN, WEIGHT_MAX, WEIGHT_MIN, WEIGHT_SCALE, WORKSPACE_STORE_VERSION,
   addLeaf, dragDivider, leaf, leafCount, leafEntries, nodeAt, normalizeWeights, nudgeDivider, parseWorkspace, parseWorkspaceTree,
-  applySplitWeightsByMatch, arrangeWithPreset, availablePresetsForCount, removeLeaf, replaceLeafSession, serializeWorkspace, serializeWorkspaceTree, sessionLabelProblem, setLeafAliasHint, setWeights, split, splitChildSignatures, splitLeaf, swapLeaves, unsplit, validateWorkspaceTree,
-  workspaceRefusalMessage,
+  applySplitWeightsByMatch, arrangeWithPreset, availablePresetsForCount, removeLeaf, replaceLeafSession, serializeWorkspace, serializeWorkspaceTree, sessionLabelProblem, setLeafAliasHint, setLeafRole, setWeights, split, splitChildSignatures, splitLeaf, swapLeaves, unsplit, validateWorkspaceTree,
+  workspaceRefusalMessage, workspaceRoleProblem,
   type SessionSelector, type WorkspaceNode, type WorkspaceRefusal, type WorkspaceResult,
 } from "../src/workspace_model";
 import { WorkspaceAPIError, parseWorkspaceList, workspaceAPIErrorCode, workspaceAPIMessage } from "../src/workspace_api";
@@ -219,6 +219,24 @@ const six: WorkspaceNode = split("row", [
   assert.equal(nodeAt(cleared, [0])?.kind === "leaf" && (nodeAt(cleared, [0]) as { aliasHint?: string }).aliasHint, undefined);
   expectRefusal(setLeafAliasHint(five, [1], "bad"), "wrong_node_kind", "alias requires a leaf");
   expectRefusal(setLeafAliasHint(five, [0], ""), "invalid_session", "empty alias is refused");
+
+  // Optional per-pane role survives alias/session edits and round-trips through wire serialization.
+  const roled = expectOk(setLeafRole(aliased, [0], "api-server"), "set leaf role");
+  const roledLeaf = nodeAt(roled, [0]);
+  assert.equal(roledLeaf?.kind === "leaf" ? roledLeaf.role : undefined, "api-server");
+  assert.equal(roledLeaf?.kind === "leaf" ? roledLeaf.aliasHint : undefined, "primary", "role preserves aliasHint");
+  const roleWire = serializeWorkspace(roled);
+  const roleParsed = expectOk(parseWorkspace(JSON.parse(JSON.stringify(roleWire))), "role round trip parses");
+  assert.deepEqual(roleParsed, roled, "role round trip is lossless");
+  const roleCleared = expectOk(setLeafRole(roled, [0], undefined), "clear leaf role");
+  assert.equal(nodeAt(roleCleared, [0])?.kind === "leaf" && (nodeAt(roleCleared, [0]) as { role?: string }).role, undefined);
+  expectRefusal(setLeafRole(five, [1], "bad"), "wrong_node_kind", "role requires a leaf");
+  expectRefusal(setLeafRole(five, [0], ""), "invalid_session", "empty role is refused");
+  expectRefusal(setLeafRole(five, [0], " bad"), "invalid_session", "untrimmed role is refused");
+  expectRefusal(setLeafRole(five, [0], "api\u200dserver"), "invalid_session", "format char in role is refused");
+  expectRefusal(setLeafRole(five, [0], "x".repeat(65)), "invalid_session", "overlong role is refused");
+  assert.equal(workspaceRoleProblem("tests"), undefined);
+  expectRefusal(parseWorkspaceTree({ kind: "split", direction: "row", weights: [1, 1], role: "bad", children: [leaf(sel("a")), leaf(sel("b"))] }), "malformed", "role on split is refused");
 
   // setWeights validates the range.
   expectOk(setWeights(five, [], [50, 50]), "explicit weights");

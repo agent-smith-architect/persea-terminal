@@ -1,0 +1,194 @@
+package broker
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"persea-terminal/internal/config"
+	"persea-terminal/internal/proto"
+)
+
+func TestInventoryReportsPaneFactsAndNewlineTabPath(t *testing.T) {
+	d := newDisposable(t)
+	d.tmux.Label = "main"
+	weirdDir := filepath.Join(t.TempDir(), "dir\nwith\tnewline\tand\ttab")
+	if err := os.Mkdir(weirdDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	d.run("new-session", "-d", "-s", "weird", "-c", weirdDir, "sh")
+	d.run("new-session", "-d", "-s", "sibling", "sh")
+	srv := &Server{config: config.Broker{Realm: "test", Servers: []config.TmuxServer{d.tmux}}}
+	inv := srv.inventoryServer(d.tmux, 32)
+	if inv.Status != "ok" {
+		t.Fatalf("inventory failed with newline+tab directory: %+v", inv)
+	}
+	var found, sibling *proto.Session
+	for i := range inv.Sessions {
+		switch inv.Sessions[i].Name {
+		case "weird":
+			found = &inv.Sessions[i]
+		case "sibling":
+			sibling = &inv.Sessions[i]
+		}
+	}
+	if found == nil || sibling == nil {
+		t.Fatalf("expected both weird and sibling sessions intact, got: %+v", inv.Sessions)
+	}
+	if found.PaneCommand != "sh" {
+		t.Fatalf("expected pane_command sh, got %q", found.PaneCommand)
+	}
+	if !strings.Contains(found.PanePath, "dirwithnewlineandtab") || strings.ContainsAny(found.PanePath, "\t\n\r") {
+		t.Fatalf("expected sanitized pane_path without tabs/newlines, got %q", found.PanePath)
+	}
+	if found.AlternateScreen {
+		t.Fatalf("expected normal screen, got alternate_screen=true")
+	}
+}
+
+func TestGuardedAgentInputMatchesGuardsAndDeliversBytes(t *testing.T) {
+	d := newDisposable(t)
+	d.tmux.Label = "main"
+	d.run("new-session", "-d", "-s", "worker", "sh")
+	d.run("new-session", "-d", "-s", "other", "sh")
+	srv := &Server{config: config.Broker{Realm: "test", Servers: []config.TmuxServer{d.tmux}}}
+	inv := srv.inventoryServer(d.tmux, 32)
+	var target, other proto.Session
+	for _, s := range inv.Sessions {
+		if s.Name == "worker" {
+			target = s
+		} else if s.Name == "other" {
+			other = s
+		}
+	}
+	if target.Name == "" || other.Name == "" {
+		t.Fatalf("expected worker and other sessions, got %+v", inv.Sessions)
+	}
+	det, err := revalidate("test", d.tmux, target.Authority)
+	if err != nil {
+		t.Fatalf("revalidate: %v", err)
+	}
+
+	// Process arguments must never carry secret input bytes.
+	argv, script, err := guardedAgentInputScript(d.tmux, target.Authority, det.PaneID, []byte("SECRET_PAYLOAD"), "sh", true, "OK", "FAIL", "STALE")
+	if err != nil {
+		t.Fatalf("guardedAgentInputScript: %v", err)
+	}
+	joinedArgv := strings.Join(argv, " ")
+	if strings.Contains(joinedArgv, "53 45 43") || strings.Contains(joinedArgv, "SECRET") || !strings.Contains(joinedArgv, "source-file -") {
+		t.Fatalf("argv must use source-file - without input bytes, got %v", argv)
+	}
+	if !strings.Contains(script, "53 45 43") {
+		t.Fatalf("stdin script missing hex payload")
+	}
+
+	// Mismatched expect_command fails closed with precondition_failed and sends nothing.
+	res, err := runGuardedAgentInput(d.tmux, target.Authority, det.PaneID, []byte("echo SHOULD_NOT_RUN\r"), "vim", true)
+	if err != nil {
+		t.Fatalf("mismatch error: %v", err)
+	}
+	if res.code != "precondition_failed" || res.paneCommand != "sh" || res.alternate {
+		t.Fatalf("expected precondition_failed(sh, false), got %+v", res)
+	}
+
+	// Synchronized panes are refused before any bytes reach tmux.
+	d.run("set-window-option", "-t", target.Authority.SessionID, "synchronize-panes", "on")
+	res, err = runGuardedAgentInput(d.tmux, target.Authority, det.PaneID, []byte("echo NO_SYNC\r"), "sh", true)
+	if err != nil || res.code != "precondition_failed" {
+		t.Fatalf("expected synchronize-panes refusal, got outcome=%+v err=%v", res, err)
+	}
+	d.run("set-window-option", "-t", target.Authority.SessionID, "synchronize-panes", "off")
+
+	// Input-disabled pane (`select-pane -d`) is refused.
+	d.run("select-pane", "-t", det.PaneID, "-d")
+	res, err = runGuardedAgentInput(d.tmux, target.Authority, det.PaneID, []byte("echo NO_INPUT_OFF\r"), "sh", true)
+	if err != nil || res.code != "precondition_failed" {
+		t.Fatalf("expected pane_input_off refusal, got outcome=%+v err=%v", res, err)
+	}
+	d.run("select-pane", "-t", det.PaneID, "-e")
+
+	// Copy-mode pane (`pane_in_mode`) is refused.
+	d.run("copy-mode", "-t", det.PaneID)
+	res, err = runGuardedAgentInput(d.tmux, target.Authority, det.PaneID, []byte("q"), "sh", true)
+	if err != nil || res.code != "precondition_failed" {
+		t.Fatalf("expected pane_in_mode refusal, got outcome=%+v err=%v", res, err)
+	}
+	d.run("send-keys", "-t", det.PaneID, "-X", "cancel")
+
+	// Pane belonging to another session (simulating pane moved out of original session) fails as stale_target.
+	wrongSession := target.Authority
+	wrongSession.SessionID = other.Authority.SessionID
+	wrongSession.SessionCreated = other.Authority.SessionCreated
+	res, err = runGuardedAgentInput(d.tmux, wrongSession, det.PaneID, []byte("echo NO_WRONG_SESSION\r"), "", false)
+	if err != nil || res.code != "stale_target" {
+		t.Fatalf("expected stale_target for mismatched session_id, got outcome=%+v err=%v", res, err)
+	}
+
+	// Matching guards deliver exact bytes.
+	marker := "PERSEA_AGENT_DELIVERED_OK"
+	res, err = runGuardedAgentInput(d.tmux, target.Authority, det.PaneID, []byte("printf '"+marker+"\\n'\r"), "sh", true)
+	if err != nil || res.code != "" {
+		t.Fatalf("expected delivery ok, got outcome=%+v err=%v", res, err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		cap, capErr := guardedSnapshot(d.tmux, target.Authority, det.PaneID, 50)
+		if capErr == nil && strings.Contains(cap.Output, marker) {
+			for _, forbidden := range []string{"SHOULD_NOT_RUN", "NO_SYNC", "NO_INPUT_OFF", "NO_WRONG_SESSION"} {
+				if strings.Contains(cap.Output, forbidden) {
+					t.Fatalf("refused command %q leaked into pane", forbidden)
+				}
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("marker %q never appeared in pane output", marker)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+
+	// Enter alternate screen and verify expect_normal_screen refuses.
+	res, err = runGuardedAgentInput(d.tmux, target.Authority, det.PaneID, []byte("printf '\\033[?1049h'\r"), "sh", true)
+	if err != nil || res.code != "" {
+		t.Fatalf("enter alt screen failed: outcome=%+v err=%v", res, err)
+	}
+	deadline = time.Now().Add(3 * time.Second)
+	for {
+		inv2 := srv.inventoryServer(d.tmux, 32)
+		alt := false
+		for _, s := range inv2.Sessions {
+			if s.Name == "worker" {
+				alt = s.AlternateScreen
+			}
+		}
+		if alt {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("pane never entered alternate screen")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	res, err = runGuardedAgentInput(d.tmux, target.Authority, det.PaneID, []byte("echo NO_ALT\r"), "", true)
+	if err != nil {
+		t.Fatalf("alt check error: %v", err)
+	}
+	if res.code != "precondition_failed" || !res.alternate {
+		t.Fatalf("expected precondition_failed with alternate=true, got %+v", res)
+	}
+
+	// Invalid expect_command characters are refused before tmux runs.
+	if _, _, err := guardedAgentInputScript(d.tmux, target.Authority, det.PaneID, []byte("a"), "sh';touch /tmp/x", false, "OK", "FAIL", "STALE"); err == nil {
+		t.Fatalf("expected invalid expect_command to be rejected")
+	}
+
+	// Stale authority is refused with stale_target.
+	staleAuth := target.Authority
+	staleAuth.SessionCreated++
+	res, err = runGuardedAgentInput(d.tmux, staleAuth, det.PaneID, []byte("a"), "", false)
+	if err != nil || res.code != "stale_target" {
+		t.Fatalf("expected stale_target, got outcome=%+v err=%v", res, err)
+	}
+}

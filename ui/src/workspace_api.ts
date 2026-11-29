@@ -7,10 +7,17 @@ export type WorkspaceRecord = Readonly<{
   workspaceId: string;
   name: string;
   normalizedName: string;
+  description?: string;
+  tags?: readonly string[];
   revision: number;
   createdAt: string;
   updatedAt: string;
   tree: WorkspaceNode;
+}>;
+
+export type WorkspaceMetadataInput = Readonly<{
+  description?: string;
+  tags?: readonly string[];
 }>;
 
 export type WorkspaceList = Readonly<{ version: 1; items: readonly WorkspaceRecord[] }>;
@@ -53,20 +60,76 @@ function integer(value: unknown, label: string, minimum = 0): number {
   return value;
 }
 
+const WORKSPACE_TAG_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
+
+function objectWithOptional(value: unknown, required: readonly string[], optional: readonly string[], label: string): ObjectValue {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) throw new Error(`${label} must be an object`);
+  const record = value as ObjectValue;
+  const allowed = new Set([...required, ...optional]);
+  for (const key of Object.keys(record)) {
+    if (!allowed.has(key)) throw new Error(`${label} has unknown fields`);
+  }
+  for (const key of required) {
+    if (!(key in record)) throw new Error(`${label} is missing ${key}`);
+  }
+  return record;
+}
+
+function optionalDescription(value: unknown, label: string): string | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== "string" || value.trim() !== value || [...value].length > 512) throw new Error(`${label} is invalid`);
+  for (const ch of value) {
+    const cp = ch.codePointAt(0) ?? 0;
+    if (cp <= 0x1f || (cp >= 0x7f && cp <= 0x9f)) throw new Error(`${label} contains control characters`);
+  }
+  if (/\p{Cf}/u.test(value)) throw new Error(`${label} contains format characters`);
+  return value === "" ? undefined : value;
+}
+
+function optionalTags(value: unknown, label: string): readonly string[] | undefined {
+  if (value === undefined) return undefined;
+  if (!Array.isArray(value) || value.length > 16) throw new Error(`${label} is invalid`);
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of value) {
+    if (typeof item !== "string" || !WORKSPACE_TAG_RE.test(item) || seen.has(item)) throw new Error(`${label} contains invalid tag`);
+    seen.add(item);
+    out.push(item);
+  }
+  return out.length > 0 ? Object.freeze(out) : undefined;
+}
+
 function parseRecord(value: unknown, label: string): WorkspaceRecord {
-  const wire = object(value, ["workspace_id", "name", "normalized_name", "revision", "created_at", "updated_at", "tree"], label);
+  const wire = objectWithOptional(
+    value,
+    ["workspace_id", "name", "normalized_name", "revision", "created_at", "updated_at", "tree"],
+    ["description", "tags"],
+    label,
+  );
   const workspaceId = text(wire.workspace_id, `${label}.workspace_id`);
   if (!/^[0-9a-f]{32}$/.test(workspaceId)) throw new Error(`${label}.workspace_id is invalid`);
   const name = text(wire.name, `${label}.name`);
   if (boundedWorkspaceName(name) !== name) throw new Error(`${label}.name is invalid`);
   const normalizedName = text(wire.normalized_name, `${label}.normalized_name`);
   if (boundedWorkspaceName(normalizedName) !== normalizedName) throw new Error(`${label}.normalized_name is invalid`);
+  const description = optionalDescription(wire.description, `${label}.description`);
+  const tags = optionalTags(wire.tags, `${label}.tags`);
   const parsed = parseWorkspaceTree(wire.tree);
   if (!parsed.ok) throw new Error(`${label}.tree is invalid`);
   const createdAt = text(wire.created_at, `${label}.created_at`);
   const updatedAt = text(wire.updated_at, `${label}.updated_at`);
   if (!Number.isFinite(Date.parse(createdAt)) || !Number.isFinite(Date.parse(updatedAt))) throw new Error(`${label} timestamps are invalid`);
-  return Object.freeze({ workspaceId, name, normalizedName, revision: integer(wire.revision, `${label}.revision`, 1), createdAt, updatedAt, tree: parsed.value });
+  return Object.freeze({
+    workspaceId,
+    name,
+    normalizedName,
+    ...(description !== undefined ? { description } : {}),
+    ...(tags !== undefined ? { tags } : {}),
+    revision: integer(wire.revision, `${label}.revision`, 1),
+    createdAt,
+    updatedAt,
+    tree: parsed.value,
+  });
 }
 
 export function parseWorkspaceList(value: unknown): WorkspaceList {
@@ -81,9 +144,12 @@ export function parseWorkspaceList(value: unknown): WorkspaceList {
   return Object.freeze({ version: WORKSPACE_STORE_VERSION, items: Object.freeze(items) });
 }
 
-function mutationBody(name: string, tree: WorkspaceNode): string {
+function mutationBody(name: string, tree: WorkspaceNode, meta?: WorkspaceMetadataInput): string {
   if (boundedWorkspaceName(name) !== name) throw new WorkspaceAPIError("invalid", 400);
-  return JSON.stringify({ version: WORKSPACE_STORE_VERSION, name, tree: serializeWorkspace(tree).root });
+  const body: Record<string, unknown> = { version: WORKSPACE_STORE_VERSION, name, tree: serializeWorkspace(tree).root };
+  if (meta?.description !== undefined) body.description = meta.description;
+  if (meta?.tags !== undefined) body.tags = [...meta.tags];
+  return JSON.stringify(body);
 }
 
 async function failure(response: Response): Promise<WorkspaceAPIError> {
@@ -102,12 +168,18 @@ export class WorkspaceAPI {
     try { return parseWorkspaceList(await response.json()); } catch { throw new WorkspaceAPIError("unavailable", response.status); }
   }
 
-  async create(name: string, tree: WorkspaceNode, signal?: AbortSignal): Promise<WorkspaceRecord> {
-    return this.mutate("/api/workspaces", "POST", name, tree, undefined, signal);
+  async create(name: string, tree: WorkspaceNode, signalOrMeta?: AbortSignal | WorkspaceMetadataInput, signal?: AbortSignal): Promise<WorkspaceRecord> {
+    const isSignal = signalOrMeta !== undefined && typeof (signalOrMeta as AbortSignal).aborted === "boolean";
+    const meta = isSignal ? undefined : (signalOrMeta as WorkspaceMetadataInput | undefined);
+    const sig = isSignal ? (signalOrMeta as AbortSignal) : signal;
+    return this.mutate("/api/workspaces", "POST", name, tree, undefined, meta, sig);
   }
 
-  async update(record: Pick<WorkspaceRecord, "workspaceId" | "revision">, name: string, tree: WorkspaceNode, signal?: AbortSignal): Promise<WorkspaceRecord> {
-    return this.mutate(`/api/workspaces/${encodeURIComponent(record.workspaceId)}`, "PUT", name, tree, record.revision, signal);
+  async update(record: Pick<WorkspaceRecord, "workspaceId" | "revision">, name: string, tree: WorkspaceNode, signalOrMeta?: AbortSignal | WorkspaceMetadataInput, signal?: AbortSignal): Promise<WorkspaceRecord> {
+    const isSignal = signalOrMeta !== undefined && typeof (signalOrMeta as AbortSignal).aborted === "boolean";
+    const meta = isSignal ? undefined : (signalOrMeta as WorkspaceMetadataInput | undefined);
+    const sig = isSignal ? (signalOrMeta as AbortSignal) : signal;
+    return this.mutate(`/api/workspaces/${encodeURIComponent(record.workspaceId)}`, "PUT", name, tree, record.revision, meta, sig);
   }
 
   async delete(record: Pick<WorkspaceRecord, "workspaceId" | "revision">, signal?: AbortSignal): Promise<void> {
@@ -119,8 +191,8 @@ export class WorkspaceAPI {
     if (!response.ok) throw await failure(response);
   }
 
-  private async mutate(url: string, method: "POST" | "PUT", name: string, tree: WorkspaceNode, revision: number | undefined, signal?: AbortSignal): Promise<WorkspaceRecord> {
-    const body = mutationBody(name, tree);
+  private async mutate(url: string, method: "POST" | "PUT", name: string, tree: WorkspaceNode, revision: number | undefined, meta?: WorkspaceMetadataInput, signal?: AbortSignal): Promise<WorkspaceRecord> {
+    const body = mutationBody(name, tree, meta);
     const token = await refreshCSRFToken(signal, this.fetcher);
     const response = await this.fetcher(url, {
       method, cache: "no-store", credentials: "same-origin", signal,

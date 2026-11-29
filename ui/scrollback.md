@@ -58,6 +58,24 @@ non-replaying terminal outside selection mode. Normal input gating, leases and
 generation checks continue to apply. Reload never changes tmux's geometry or
 requests the legacy `HISTORY_REQUEST` protocol.
 
+## Fast history replay
+
+Cold opens and history reloads use two broker- and client-side optimizations
+without changing replay authority or losing fidelity:
+
+- **Compacted history checkpoints:** active unified sessions periodically build
+  a drift-checked, two-phase compacted VT checkpoint of the retained scrollback
+  and live screen. Cold opens trim the checkpoint to the client's scrollback
+  limit and stream only the compacted checkpoint plus the short tail since that
+  checkpoint, rather than replaying megabytes of raw intermediate output (such
+  as progress bars or noisy builds). If a checkpoint is unavailable or stale,
+  admission falls back cleanly to the normal bounded journal stream.
+- **Coalesced backlog replay and adaptive flow control:** the browser coalesces
+  initial backlog replay chunks into bounded xterm writes and defers native
+  scroll synchronization until `MODE` arrives, while the front-door flow window
+  adapts smoothly between 128 KiB and 192 KiB on fast ACKs and snaps back to
+  128 KiB on slow links.
+
 ## Preference scope
 
 The dashboard sets this browser's default in `localStorage` under

@@ -2014,6 +2014,8 @@ func (s *Server) handleConn(conn net.Conn) {
 			s.refit(writer, ctrl)
 		case "preview":
 			s.preview(writer, ctrl)
+		case "agent_input":
+			s.agentInput(writer, ctrl)
 		case "history":
 			s.history(writer, ctrl)
 			return
@@ -2135,13 +2137,34 @@ func (s *Server) readInventoryServer(server config.TmuxServer, budget int) inven
 	// sufficient for the closed eligibility class (single window, single pane,
 	// primary screen). Field 10 loops over every window instead: output in an
 	// inactive window is still the session's latest output.
-	format := "#{session_id}\t#{session_name}\t#{window_width}\t#{window_height}\t#{session_attached}\t#{session_activity}\t#{session_created}\t#{alternate_on}\t#{window_panes}\t#{session_windows}\t#{W:#{window_activity} }\t" + shadowMarkerFlags
-	args := []string{"list-sessions", "-F", format}
+	//
+	// Per-invocation random sentinels frame each row and separate free-text
+	// pane_current_command and pane_current_path from the 14 fixed tab fields,
+	// so literal newlines or tabs in directory or command names can never
+	// corrupt inventory framing, while shadow rows skip free-text expansion.
+	nonceSent, err := invocationSentinel("INV")
+	if err != nil {
+		r.Status = "error"
+		r.Error = err.Error()
+		snapshot.result = r
+		return snapshot
+	}
+	rowSent := nonceSent + "R"
+	colSent := nonceSent + "C"
+	endSent := nonceSent + "E"
+	visibleFilter := "#{==:#{m:" + attachmentShadowPrefix + strings.Repeat("[0-9a-fA-F]", attachmentNonceHexLength) + ",#{session_name}},0}"
+	fixedFormat := "#{session_id}\t#{session_name}\t#{window_width}\t#{window_height}\t#{session_attached}\t#{session_activity}\t#{session_created}\t#{alternate_on}\t#{window_panes}\t#{session_windows}\t#{W:#{window_activity} }\t" + shadowMarkerFlags
+	var format string
+	var args []string
 	if budget <= 0 {
 		// Only the selected server needs hidden-row metadata. Avoid expanding
 		// it for every configured selector while retaining every visible row.
-		filter := "#{==:#{m:" + attachmentShadowPrefix + strings.Repeat("[0-9a-fA-F]", attachmentNonceHexLength) + ",#{session_name}},0}"
-		args = append(args, "-f", filter)
+		format = rowSent + fixedFormat + colSent + "#{pane_current_command}" + colSent + "#{pane_current_path}" + endSent
+		args = []string{"list-sessions", "-F", format, "-f", visibleFilter}
+	} else {
+		// Conditional expansion skips free-text pane facts for shadow rows.
+		format = rowSent + fixedFormat + "#{?" + visibleFilter + "," + colSent + "#{pane_current_command}" + colSent + "#{pane_current_path},}" + endSent
+		args = []string{"list-sessions", "-F", format}
 	}
 	out, err := tmuxOutput(server, args...)
 	if err != nil {
@@ -2161,12 +2184,35 @@ func (s *Server) readInventoryServer(server config.TmuxServer, budget int) inven
 		return snapshot
 	}
 	snapshot.result, snapshot.inc = r, inc
-	snapshot.lines = strings.Split(strings.TrimRight(out, "\r\n"), "\n")
+	snapshot.paneFacts = map[string]sessionPaneFact{}
+	for _, chunk := range strings.Split(out, rowSent) {
+		if chunk == "" {
+			continue
+		}
+		endIdx := strings.Index(chunk, endSent)
+		if endIdx < 0 {
+			continue
+		}
+		parts := strings.SplitN(chunk[:endIdx], colSent, 3)
+		fixed := parts[0]
+		snapshot.lines = append(snapshot.lines, fixed)
+		if len(parts) == 3 {
+			if tabIdx := strings.IndexByte(fixed, '\t'); tabIdx > 0 {
+				sid := fixed[:tabIdx]
+				if validSessionID(sid) {
+					snapshot.paneFacts[sid] = sessionPaneFact{
+						command: sanitizePaneFact(parts[1], 64),
+						path:    sanitizePaneFact(parts[2], 256),
+					}
+				}
+			}
+		}
+	}
 	return snapshot
 }
 
 func (s *Server) projectInventoryServer(server config.TmuxServer, limit int, snapshot inventoryServerSnapshot) proto.ServerInventory {
-	r, inc, lines := snapshot.result, snapshot.inc, snapshot.lines
+	r, inc, lines, paneFacts := snapshot.result, snapshot.inc, snapshot.lines, snapshot.paneFacts
 	if r.Status != "ok" {
 		return r
 	}
@@ -2204,8 +2250,19 @@ func (s *Server) projectInventoryServer(server config.TmuxServer, limit int, sna
 		a.Server = server.Label
 		a.SessionID = d.ID
 		a.SessionCreated = d.Created
-		row := proto.Session{Authority: a, Name: d.Name, Width: d.Width, Height: d.Height, Attached: d.Attached, Activity: d.Activity}
-		row.OutputActivity = latestOutput(p[10])
+		fact := paneFacts[d.ID]
+		row := proto.Session{
+			Authority:       a,
+			Name:            d.Name,
+			Width:           d.Width,
+			Height:          d.Height,
+			Attached:        d.Attached,
+			Activity:        d.Activity,
+			OutputActivity:  latestOutput(p[10]),
+			PaneCommand:     fact.command,
+			PanePath:        fact.path,
+			AlternateScreen: p[7] == "1",
+		}
 		if s.unified != nil {
 			row.Unified = s.unified.projectSession(server.Label, d.ID, parseUnifiedSessionFacts(p[7], p[8], p[9]))
 		}

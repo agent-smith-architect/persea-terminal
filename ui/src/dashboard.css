@@ -144,6 +144,50 @@ body.dashboard-mode:has(.dashboard) #app { width: min(1180px, 100%); margin-inli
 .dashboard .session-alias-help { margin: .6rem 0 1rem; font-size: .8125rem; color: var(--dashboard-muted); }
 .session-facts { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 2fr); gap: .25rem .65rem; max-width: 40rem; margin: .5rem 0 .75rem; }
 .session-facts dd { margin: 0; color: var(--dashboard-fg); overflow-wrap: anywhere; }
+.session-agent-badges { display: flex; flex-wrap: wrap; align-items: center; gap: .35rem; margin-top: .25rem; }
+.session-agent-badges[hidden] { display: none; }
+.session-agent-badge { display: inline-flex; align-items: center; padding: .12rem .5rem; border: 1px solid var(--dashboard-border); border-radius: 999px; background: var(--dashboard-chrome); color: var(--dashboard-muted); font-size: .72rem; font-weight: 550; }
+.session-agent-badge--protected { color: var(--dashboard-fg); border-color: var(--dashboard-muted); }
+.session-agent-badge--active { color: var(--dashboard-accent); border-color: var(--dashboard-accent); }
+.session-agent-badge--paused { color: var(--dashboard-fg); border-style: dashed; }
+.dashboard .session-takeover-btn { min-height: 44px; padding: .2rem .65rem; font-size: .78rem; border-color: var(--dashboard-accent); }
+.session-agent-editor { display: grid; gap: .5rem; max-width: 32rem; margin: .75rem 0; padding-top: .65rem; border-top: 1px solid var(--dashboard-border); }
+.session-agent-editor label { display: grid; gap: .25rem; color: var(--dashboard-muted); font-size: .8125rem; }
+.session-agent-editor .session-agent-protect {
+  position: relative; display: inline-flex; align-items: center; gap: .55rem; justify-self: start;
+  min-height: 44px; min-width: 44px; padding: .35rem .7rem;
+  border: 1px solid var(--dashboard-border); border-radius: .6rem;
+  background: var(--dashboard-bg); color: var(--dashboard-fg); cursor: pointer;
+}
+.session-agent-editor .session-agent-protect::before {
+  content: ""; flex: 0 0 18px; width: 18px; height: 18px;
+  border: 1.5px solid var(--dashboard-muted); border-radius: .25rem;
+  background: var(--dashboard-card); display: inline-flex; align-items: center; justify-content: center;
+  font-size: 13px; font-weight: 700; line-height: 1;
+}
+.session-agent-editor .session-agent-protect:has(input:checked) {
+  border-color: var(--dashboard-accent);
+  background: color-mix(in srgb, var(--dashboard-accent) 12%, var(--dashboard-bg));
+}
+.session-agent-editor .session-agent-protect:has(input:checked)::before {
+  content: "✓"; color: var(--dashboard-bg); border-color: var(--dashboard-accent); background: var(--dashboard-accent);
+}
+.session-agent-editor .session-agent-protect:has(input:focus-visible) { outline: 2px solid var(--dashboard-accent); outline-offset: 3px; }
+.dashboard .session-agent-editor .session-agent-protect input {
+  position: absolute; inset: 0; z-index: 1; width: 100%; height: 100%;
+  min-width: 44px; min-height: 44px; margin: 0; padding: 0; border: 0; opacity: 0; cursor: inherit;
+}
+.session-agent-editor-actions { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; }
+.session-agent-status { color: var(--dashboard-muted); font-size: .8125rem; overflow-wrap: anywhere; }
+.session-agent-status:empty { display: none; }
+.workspace-panel__meta-line { font-size: .78rem; color: var(--dashboard-muted); overflow-wrap: anywhere; }
+.workspace-panel__tags { display: flex; flex-wrap: wrap; gap: .25rem; margin-top: .15rem; }
+.workspace-panel__tag { display: inline-flex; align-items: center; padding: .08rem .45rem; border: 1px solid var(--dashboard-border); border-radius: 999px; background: var(--dashboard-chrome); color: var(--dashboard-muted); font-size: .7rem; font-family: ui-monospace, monospace; }
+.workspace-panel__meta-form { display: grid; gap: .45rem; margin: .5rem 0 .65rem; }
+.workspace-panel__meta-form label { display: grid; gap: .2rem; font-size: .8rem; color: var(--dashboard-muted); }
+.workspace-panel__meta-details { font-size: .8125rem; color: var(--dashboard-muted); }
+.workspace-panel__meta-details > summary { cursor: pointer; min-height: 44px; display: inline-flex; align-items: center; }
+.workspace-panel__meta-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 14rem), 1fr)); gap: .5rem; margin-top: .4rem; }
 .session-history-origin { max-width: 48rem; font-size: .8125rem; line-height: 1.55; }
 .failure { margin: .65rem 0 !important; border-left: 2px solid var(--dashboard-accent); padding: .6rem .8rem; color: var(--dashboard-fg); background: var(--dashboard-chrome); font-size: .875rem; overflow-wrap: anywhere; }
 .empty { padding: .75rem; color: var(--dashboard-muted); font-size: .875rem; }

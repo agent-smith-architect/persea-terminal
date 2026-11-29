@@ -23,6 +23,7 @@ type inventoryServerSnapshot struct {
 	result      proto.ServerInventory
 	inc         proto.Authority
 	lines       []string
+	paneFacts   map[string]sessionPaneFact
 	ownerBudget int
 }
 

@@ -24,7 +24,7 @@ import { TERMINAL_POSITIONS, TERMINAL_POSITION_LABELS, isTerminalPosition } from
 const APPEARANCE_FONT_SIZES: readonly number[] = Object.freeze(
   Array.from({ length: COMPOSER_FONT_SIZE_MAX - COMPOSER_FONT_SIZE_MIN + 1 }, (_unused, index) => COMPOSER_FONT_SIZE_MIN + index),
 );
-import { WorkspaceAPI, WorkspaceAPIError, workspaceAPIMessage, type WorkspaceRecord } from "./workspace_api";
+import { WorkspaceAPI, WorkspaceAPIError, workspaceAPIMessage, type WorkspaceMetadataInput, type WorkspaceRecord } from "./workspace_api";
 import { workspaceURL } from "./workspace_url";
 import { PHONE_STATE_NOTICE, stablePostureEnvironment, workspacePosture } from "./workspace_posture";
 import { unifiedInventoryDetail, type UnifiedInventoryDetail } from "./unified_close_policy";
@@ -56,7 +56,8 @@ export type UnifiedSessionProjection =
 // the latest output first; it reads the same inventory as the others.
 const LIST_MODES = [["all", "All"], ["pinned", "Favorites"], ["recent", "Recent"], ["output", "Output"]] as const;
 type ListMode = typeof LIST_MODES[number][0];
-export type DashboardSession = Readonly<{ handles: Readonly<{ alias: string; observe: string; control: string }>; realm: string; uid: number; server: string; serverStatus: string; sessionId: string; name: string; width: number; height: number; attached: number; activity: number; outputActivity?: number; aliases: readonly DashboardAlias[]; draftScope: string; unified?: UnifiedSessionProjection; canStageImages?: true }>;
+export type SessionAgentActivity = Readonly<{ agentId: string; startedAt: number; lastWriteAt: number; expiresAt: number }>;
+export type DashboardSession = Readonly<{ handles: Readonly<{ alias: string; observe: string; control: string }>; realm: string; uid: number; server: string; serverStatus: string; sessionId: string; name: string; width: number; height: number; attached: number; activity: number; outputActivity?: number; paneCommand?: string; panePath?: string; alternateScreen?: boolean; role?: string; note?: string; protected?: boolean; metadataRevision?: number; agentActive?: SessionAgentActivity; humanPaused?: boolean; aliases: readonly DashboardAlias[]; draftScope: string; unified?: UnifiedSessionProjection; canStageImages?: true }>;
 export type UnifiedDevLaunch = Readonly<{ state: "create"; name: string }>;
 export type DashboardServer = Readonly<{ realm: string; label: string; status: string; error?: string; canCreate: boolean; sessions: readonly DashboardSession[]; unifiedDev?: UnifiedDevLaunch }>;
 export type DashboardRealm = Readonly<{ name: string; displayName: string; uid?: number; error?: string; servers: readonly DashboardServer[] }>;
@@ -134,6 +135,21 @@ function parseUnifiedSession(value: unknown, label: string): UnifiedSessionProje
   return undefined;
 }
 
+function parseAgentActivity(value: unknown, label: string): SessionAgentActivity | undefined {
+  if (value === undefined || value === null) return undefined;
+  try {
+    const v = object(value, label);
+    return Object.freeze({
+      agentId: string(v.agent_id, `${label}.agent_id`),
+      startedAt: integer(v.started_at, `${label}.started_at`),
+      lastWriteAt: integer(v.last_write_at, `${label}.last_write_at`),
+      expiresAt: integer(v.expires_at, `${label}.expires_at`),
+    });
+  } catch {
+    return undefined;
+  }
+}
+
 export function parseInventory(value: unknown): DashboardInventory {
   const root = object(value, "inventory");
   // Both processes consent independently: the front door's endpoint gate
@@ -166,7 +182,17 @@ const matchingAliases = aliasesByAuthority.get(authority.key) ?? [];
         // session name can lag a tmux rename while that server's inventory is
         // incomplete, so the name is display data, not identity.
         if (matchingAliases.some(alias => alias.realm !== sessionRealm || alias.server !== sessionServer)) throw new Error(`${path} alias identity does not match its session`);
-        const handles=object(session.handles,`${path}.handles`); const unified = parseUnifiedSession(session.unified, `${path}.unified`); return { handles:{alias:string(handles.alias,`${path}.handles.alias`),observe:string(handles.observe,`${path}.handles.observe`),control:string(handles.control,`${path}.handles.control`)}, realm: sessionRealm, uid: authority.uid, server: sessionServer, serverStatus: string(session.server_status, `${path}.server_status`), sessionId: string(session.session_id, `${path}.session_id`), name: sessionName, width: integer(session.width, `${path}.width`, 1), height: integer(session.height, `${path}.height`, 1), attached: integer(session.attached, `${path}.attached`), activity: integer(session.activity, `${path}.activity`), ...(session.output_activity === undefined ? {} : { outputActivity: integer(session.output_activity, `${path}.output_activity`) }), aliases: matchingAliases.map(({ incarnationKey: _key, ...alias }) => alias), draftScope: authority.key, ...(unified ? { unified } : {}), ...(canStageImages ? { canStageImages: true as const } : {}) };
+        const handles=object(session.handles,`${path}.handles`); const unified = parseUnifiedSession(session.unified, `${path}.unified`);
+        const paneCommand = optionalString(session.pane_command, `${path}.pane_command`);
+        const panePath = optionalString(session.pane_path, `${path}.pane_path`);
+        const alternateScreen = boolean(session.alternate_screen, `${path}.alternate_screen`);
+        const role = optionalString(session.role, `${path}.role`);
+        const note = optionalString(session.note, `${path}.note`);
+        const isProtected = boolean(session.protected, `${path}.protected`);
+        const metadataRevision = session.metadata_revision === undefined ? undefined : integer(session.metadata_revision, `${path}.metadata_revision`);
+        const agentActive = parseAgentActivity(session.agent_active, `${path}.agent_active`);
+        const humanPaused = boolean(session.human_paused, `${path}.human_paused`);
+        return { handles:{alias:string(handles.alias,`${path}.handles.alias`),observe:string(handles.observe,`${path}.handles.observe`),control:string(handles.control,`${path}.handles.control`)}, realm: sessionRealm, uid: authority.uid, server: sessionServer, serverStatus: string(session.server_status, `${path}.server_status`), sessionId: string(session.session_id, `${path}.session_id`), name: sessionName, width: integer(session.width, `${path}.width`, 1), height: integer(session.height, `${path}.height`, 1), attached: integer(session.attached, `${path}.attached`), activity: integer(session.activity, `${path}.activity`), ...(session.output_activity === undefined ? {} : { outputActivity: integer(session.output_activity, `${path}.output_activity`) }), ...(paneCommand ? { paneCommand } : {}), ...(panePath ? { panePath } : {}), ...(alternateScreen ? { alternateScreen: true } : {}), ...(role ? { role } : {}), ...(note ? { note } : {}), ...(isProtected ? { protected: true } : {}), ...(metadataRevision !== undefined ? { metadataRevision } : {}), ...(agentActive ? { agentActive } : {}), ...(humanPaused ? { humanPaused: true } : {}), aliases: matchingAliases.map(({ incarnationKey: _key, ...alias }) => alias), draftScope: authority.key, ...(unified ? { unified } : {}), ...(canStageImages ? { canStageImages: true as const } : {}) };
       });
       const unifiedDev = parseUnifiedDev(server.unified_dev, `${sp}.unified_dev`);
       return { realm: name, label, status, ...(serverError ? { error: serverError } : {}), canCreate: boolean(server.can_create, `${sp}.can_create`), sessions, ...(unifiedDev ? { unifiedDev } : {}) };
@@ -1042,6 +1068,18 @@ export class Dashboard {
     return `${baseName.slice(0, 120)} copy`;
   }
 
+  private parseWorkspaceTagsInput(raw: string): string[] {
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const part of raw.split(/[\s,]+/)) {
+      const tag = part.trim().toLowerCase();
+      if (!tag || seen.has(tag)) continue;
+      seen.add(tag);
+      out.push(tag);
+    }
+    return out;
+  }
+
   private renderWorkspaceRecord(record: WorkspaceRecord, status: HTMLElement): HTMLElement {
     const isPhone = workspacePosture(stablePostureEnvironment(window)) === "phone";
     const item = element("li", "workspace-panel__item"); item.dataset.workspaceId = record.workspaceId;
@@ -1049,8 +1087,11 @@ export class Dashboard {
     const info = element("div", "workspace-panel__info");
     const open = element("a", "workspace-panel__open", record.name); open.href = workspaceURL(window.location.href, record.name); open.dataset.workspaceAction = "open";
     const summary = element("span", "workspace-panel__summary");
-    info.append(open, summary);
+    const metaLine = element("span", "workspace-panel__meta-line");
+    const tagsEl = element("div", "workspace-panel__tags");
+    info.append(open, summary, metaLine, tagsEl);
 
+    const latest = (): WorkspaceRecord => this.workspaceNodes.get(record.workspaceId)?.record ?? record;
     const manage = element("details", "workspace-panel__manage"); manage.append(element("summary", undefined, "Manage"));
     const members = element("ul", "workspace-panel__members");
     const revision = element("span", "workspace-panel__revision", `r${record.revision}`); revision.title = `Saved revision ${record.revision}`;
@@ -1058,13 +1099,31 @@ export class Dashboard {
     const input = element("input"); input.name = "name"; input.value = input.defaultValue = record.name; input.setAttribute("aria-label", `Rename ${record.name}`);
     const save = element("button", undefined, "Rename"); save.type = "submit";
     rename.append(input, save);
-    rename.addEventListener("submit", (event) => { event.preventDefault(); void this.renameWorkspace(record, input, save, status); });
+    rename.addEventListener("submit", (event) => { event.preventDefault(); void this.renameWorkspace(latest(), input, save, status); });
+
+    const metaForm = element("form", "workspace-panel__meta-form");
+    const descLabel = element("label", undefined, "Description (optional)");
+    const descInput = element("input"); descInput.name = "description"; descInput.maxLength = 512; descInput.autocomplete = "off";
+    descInput.placeholder = "What this workflow is for";
+    descInput.value = descInput.defaultValue = record.description ?? "";
+    descLabel.append(descInput);
+    const tagsLabel = element("label", undefined, "Tags (comma-separated, lowercase)");
+    const tagsInput = element("input"); tagsInput.name = "tags"; tagsInput.maxLength = 600; tagsInput.autocomplete = "off";
+    tagsInput.placeholder = "e.g. backend, deploy";
+    tagsInput.value = tagsInput.defaultValue = (record.tags ?? []).join(", ");
+    tagsLabel.append(tagsInput);
+    const saveMeta = element("button", undefined, "Save details"); saveMeta.type = "submit";
+    metaForm.append(descLabel, tagsLabel, saveMeta);
+    metaForm.addEventListener("submit", (event) => {
+      event.preventDefault();
+      void this.updateWorkspaceDetails(latest(), descInput, tagsInput, saveMeta, status);
+    });
 
     const manageActions = element("div", "workspace-panel__manage-actions");
     if (!isPhone) {
       const duplicate = element("button", "workspace-panel__duplicate", "Duplicate workspace");
       duplicate.type = "button";
-      duplicate.addEventListener("click", () => void this.duplicateWorkspace(record, duplicate, status));
+      duplicate.addEventListener("click", () => void this.duplicateWorkspace(latest(), duplicate, status));
       manageActions.append(duplicate);
     }
     const remove = element("button", "workspace-panel__delete", "Delete workspace…"); remove.type = "button";
@@ -1073,13 +1132,15 @@ export class Dashboard {
     const confirmation = element("div", "workspace-panel__confirmation"); confirmation.hidden = true;
     const confirm = element("button", "workspace-panel__delete", `Delete ${record.name}`); confirm.type = "button";
     const cancel = element("button", undefined, "Cancel"); cancel.type = "button";
-    confirmation.append(element("p", undefined, `Delete workspace “${record.name}”? This removes its saved layout. Its terminal sessions stay running.`), cancel, confirm);
+    const confirmPrompt = element("p", undefined, `Delete workspace “${record.name}”? This removes its saved layout. Its terminal sessions stay running.`);
+    confirmation.append(confirmPrompt, cancel, confirm);
     remove.addEventListener("click", () => { confirmation.hidden = false; remove.hidden = true; cancel.focus(); });
     cancel.addEventListener("click", () => { confirmation.hidden = true; remove.hidden = false; remove.focus(); });
-    confirm.addEventListener("click", () => void this.deleteWorkspace(record, confirm, status));
-    const changed = element("p", "workspace-panel__changed", "Updated elsewhere. Your unsaved name is kept."); changed.hidden = true;
-    manage.append(members, revision, changed, rename, manageActions, confirmation);
+    confirm.addEventListener("click", () => void this.deleteWorkspace(latest(), confirm, status));
+    const changed = element("p", "workspace-panel__changed", "Updated elsewhere. Your unsaved edits are kept."); changed.hidden = true;
+    manage.append(members, revision, changed, rename, metaForm, manageActions, confirmation);
     item.append(diagram, info, manage);
+    this.syncWorkspaceCardDisplay(item, record);
     this.populateWorkspaceCardLiveState(record, item);
     item.addEventListener("focusout", () => queueMicrotask(() => { if (item.dataset.changedElsewhere === "true" && !item.contains(document.activeElement) && !hasDraft(item)) preserveFocus(() => this.renderWorkspaces()); }));
     return item;
@@ -1094,6 +1155,16 @@ export class Dashboard {
     const selectorWrap = element("span", "workspace-panel__selector"); selectorWrap.append(select);
     primaryRow.append(name, selectorWrap, submit);
 
+    const metaDetails = element("details", "workspace-panel__meta-details");
+    metaDetails.append(element("summary", undefined, "Description & tags (optional)"));
+    const metaFields = element("div", "workspace-panel__meta-fields");
+    const descInput = element("input"); descInput.name = "workspace_description"; descInput.maxLength = 512; descInput.autocomplete = "off";
+    descInput.placeholder = "Workflow description (optional)"; descInput.setAttribute("aria-label", "New workspace description");
+    const tagsInput = element("input"); tagsInput.name = "workspace_tags"; tagsInput.maxLength = 600; tagsInput.autocomplete = "off";
+    tagsInput.placeholder = "Tags, comma-separated (optional)"; tagsInput.setAttribute("aria-label", "New workspace tags");
+    metaFields.append(descInput, tagsInput);
+    metaDetails.append(metaFields);
+
     const extras = element("div", "workspace-panel__extras");
     extras.hidden = true;
     const extrasHeader = element("div", "workspace-panel__extras-head");
@@ -1106,7 +1177,7 @@ export class Dashboard {
     presetRow.append(element("span", "workspace-panel__presets-label", "Starter layout"), presetButtons, presetPreview);
     extras.append(extrasHeader, extrasGrid, presetRow);
 
-    form.append(primaryRow, extras);
+    form.append(primaryRow, metaDetails, extras);
     select.addEventListener("change", () => {
       try {
         const chosen = JSON.parse(select.value) as SessionSelector;
@@ -1132,7 +1203,12 @@ export class Dashboard {
         const arranged = arrangeWithPreset(selectors.map((selector) => leaf(selector)), preset);
         if (arranged.ok) tree = arranged.value;
       }
-      void this.createWorkspace(name, tree, submit, status, form);
+      const description = descInput.value.trim();
+      const tags = this.parseWorkspaceTagsInput(tagsInput.value);
+      const meta: WorkspaceMetadataInput | undefined = description || tags.length > 0
+        ? { ...(description ? { description } : {}), ...(tags.length > 0 ? { tags } : {}) }
+        : undefined;
+      void this.createWorkspace(name, tree, submit, status, form, meta, descInput, tagsInput);
     });
     this.syncWorkspaceCreateForm(form);
     return form;
@@ -1228,12 +1304,23 @@ export class Dashboard {
     }
   }
 
-  private async createWorkspace(input: HTMLInputElement, tree: WorkspaceNode, submit: HTMLButtonElement, status: HTMLElement, form: HTMLElement): Promise<void> {
+  private async createWorkspace(
+    input: HTMLInputElement,
+    tree: WorkspaceNode,
+    submit: HTMLButtonElement,
+    status: HTMLElement,
+    form: HTMLElement,
+    meta?: WorkspaceMetadataInput,
+    descInput?: HTMLInputElement,
+    tagsInput?: HTMLInputElement,
+  ): Promise<void> {
     if (submit.disabled) return;
     submit.disabled = true; this.gate.setMutating(true); status.textContent = "Saving workspace…";
     try {
-      const created = await this.workspaceAPI.create(input.value, tree);
+      const created = await this.workspaceAPI.create(input.value, tree, meta);
       this.workspaceSerial += 1; input.value = input.defaultValue = "";
+      if (descInput) descInput.value = descInput.defaultValue = "";
+      if (tagsInput) tagsInput.value = tagsInput.defaultValue = "";
       this.workspaceDraftExtras.clear();
       this.workspaceDraftPreset = undefined;
       this.workspaceRecords = Object.freeze([...this.workspaceRecords, created].sort((a, b) => a.normalizedName.localeCompare(b.normalizedName)));
@@ -1247,12 +1334,78 @@ export class Dashboard {
     } finally { this.gate.setMutating(false); submit.disabled = false; }
   }
 
+  private syncWorkspaceCardDisplay(item: HTMLElement, record: WorkspaceRecord): void {
+    const open = item.querySelector<HTMLAnchorElement>(".workspace-panel__open");
+    if (open) { open.textContent = record.name; open.href = workspaceURL(window.location.href, record.name); }
+    const rev = item.querySelector<HTMLElement>(".workspace-panel__revision");
+    if (rev) { rev.textContent = `r${record.revision}`; rev.title = `Saved revision ${record.revision}`; }
+    const metaLine = item.querySelector<HTMLElement>(".workspace-panel__meta-line");
+    if (metaLine) { metaLine.textContent = record.description ?? ""; metaLine.hidden = !record.description; }
+    const tagsEl = item.querySelector<HTMLElement>(".workspace-panel__tags");
+    if (tagsEl) {
+      const tags = record.tags ?? [];
+      tagsEl.replaceChildren(...tags.map((tag) => element("span", "workspace-panel__tag", tag)));
+      tagsEl.hidden = tags.length === 0;
+    }
+    const nameInput = item.querySelector<HTMLInputElement>('.workspace-panel__rename input[name="name"]');
+    if (nameInput) nameInput.setAttribute("aria-label", `Rename ${record.name}`);
+    const confirmPrompt = item.querySelector<HTMLElement>(".workspace-panel__confirmation p");
+    if (confirmPrompt) confirmPrompt.textContent = `Delete workspace “${record.name}”? This removes its saved layout. Its terminal sessions stay running.`;
+    const confirmBtn = item.querySelector<HTMLButtonElement>(".workspace-panel__confirmation .workspace-panel__delete");
+    if (confirmBtn) confirmBtn.textContent = `Delete ${record.name}`;
+  }
+
+  private async updateWorkspaceDetails(
+    record: WorkspaceRecord,
+    descInput: HTMLInputElement,
+    tagsInput: HTMLInputElement,
+    submit: HTMLButtonElement,
+    status: HTMLElement,
+  ): Promise<void> {
+    if (submit.disabled) return;
+    const submittedDescRaw = descInput.value;
+    const submittedTagsRaw = tagsInput.value;
+    submit.disabled = true; this.gate.setMutating(true); status.textContent = "Saving workflow details…";
+    try {
+      const description = submittedDescRaw.trim();
+      const tags = this.parseWorkspaceTagsInput(submittedTagsRaw);
+      const updated = await this.workspaceAPI.update(record, record.name, record.tree, { description, tags });
+      this.workspaceSerial += 1;
+      const ackDesc = updated.description ?? "";
+      const ackTags = (updated.tags ?? []).join(", ");
+      descInput.defaultValue = ackDesc;
+      if (descInput.value === submittedDescRaw) descInput.value = ackDesc;
+      tagsInput.defaultValue = ackTags;
+      if (tagsInput.value === submittedTagsRaw) tagsInput.value = ackTags;
+      const existing = this.workspaceNodes.get(record.workspaceId);
+      if (existing) {
+        this.workspaceNodes.set(updated.workspaceId, { record: updated, el: existing.el });
+        delete existing.el.dataset.changedElsewhere;
+        const changed = existing.el.querySelector<HTMLElement>(".workspace-panel__changed");
+        if (changed) changed.hidden = true;
+        this.syncWorkspaceCardDisplay(existing.el, updated);
+      }
+      this.workspaceRecords = Object.freeze(this.workspaceRecords.map((item) => item.workspaceId === updated.workspaceId ? updated : item));
+      this.renderWorkspaces();
+      status.textContent = `Saved details for “${updated.name}”.`;
+    } catch (error) {
+      if (error instanceof WorkspaceAPIError && error.code === "conflict") {
+        this.renderWorkspaceConflict(status, descInput);
+      } else {
+        status.textContent = workspaceAPIMessage(error, "updated").detail;
+      }
+    } finally { this.gate.setMutating(false); submit.disabled = false; }
+  }
+
   private async duplicateWorkspace(record: WorkspaceRecord, button: HTMLButtonElement, status: HTMLElement): Promise<void> {
     if (button.disabled) return;
     button.disabled = true; this.gate.setMutating(true); status.textContent = "Duplicating workspace…";
     try {
       const nextName = this.duplicateWorkspaceName(record.name);
-      const created = await this.workspaceAPI.create(nextName, record.tree);
+      const duplicateMeta: WorkspaceMetadataInput | undefined = record.description || (record.tags && record.tags.length > 0)
+        ? { ...(record.description ? { description: record.description } : {}), ...(record.tags && record.tags.length > 0 ? { tags: record.tags } : {}) }
+        : undefined;
+      const created = await this.workspaceAPI.create(nextName, record.tree, duplicateMeta);
       this.workspaceSerial += 1;
       this.workspaceRecords = Object.freeze([...this.workspaceRecords, created].sort((a, b) => a.normalizedName.localeCompare(b.normalizedName)));
       this.renderWorkspaces();
@@ -1266,11 +1419,21 @@ export class Dashboard {
 
   private async renameWorkspace(record: WorkspaceRecord, input: HTMLInputElement, submit: HTMLButtonElement, status: HTMLElement): Promise<void> {
     if (submit.disabled || input.value === record.name) return;
+    const submittedName = input.value;
     submit.disabled = true; this.gate.setMutating(true); status.textContent = "Renaming workspace…";
     try {
-      const updated = await this.workspaceAPI.update(record, input.value, record.tree);
+      const updated = await this.workspaceAPI.update(record, submittedName, record.tree);
       this.workspaceSerial += 1;
-      this.workspaceNodes.delete(record.workspaceId);
+      input.defaultValue = updated.name;
+      if (input.value === submittedName) input.value = updated.name;
+      const existing = this.workspaceNodes.get(record.workspaceId);
+      if (existing) {
+        this.workspaceNodes.set(updated.workspaceId, { record: updated, el: existing.el });
+        delete existing.el.dataset.changedElsewhere;
+        const changed = existing.el.querySelector<HTMLElement>(".workspace-panel__changed");
+        if (changed) changed.hidden = true;
+        this.syncWorkspaceCardDisplay(existing.el, updated);
+      }
       this.workspaceRecords = Object.freeze(this.workspaceRecords.map((item) => item.workspaceId === updated.workspaceId ? updated : item));
       this.renderWorkspaces();
     } catch (error) {
@@ -1866,8 +2029,10 @@ export class Dashboard {
     const editAlias = element("button", "session-alias-edit dashboard-icon-button"); editAlias.type = "button"; editAlias.append(dashboardIcon("edit"));
     editAlias.setAttribute("aria-label", `Edit alias for ${session.name}`); editAlias.title = "Edit alias"; editAlias.setAttribute("aria-haspopup", "dialog");
     const names = element("div", "session-names"); names.append(name, alias, editAlias);
+    const agentBadges = element("div", "session-agent-badges");
+    agentBadges.hidden = true;
     const metadata = element("span", "session-metadata"); metadata.title = SESSION_METADATA_HELP;
-    title.append(names);
+    title.append(names, agentBadges);
     const unifiedStatus = element("span", "session-unified-status");
     unifiedStatus.setAttribute("role", "status");
     const open = element("div", "session-actions session-open");
@@ -1892,10 +2057,30 @@ export class Dashboard {
     const rowActions = element("div", "session-row-actions"); rowActions.append(secondaryActions, open); row.append(rowActions);
     const info = element("section", "session-information");
     const infoHeading = element("h3", undefined, "Session information"); infoHeading.id = `session-info-${domId}`;
-    info.setAttribute("aria-labelledby", infoHeading.id); info.append(infoHeading, facts, history);
+    const agentEditor = element("form", "session-agent-editor");
+    const roleLabel = element("label", undefined, "Role (optional)");
+    const roleInput = element("input"); roleInput.name = "role"; roleInput.type = "text"; roleInput.maxLength = 64; roleInput.autocomplete = "off";
+    roleInput.placeholder = "e.g. api-server, tests";
+    roleLabel.append(roleInput);
+    const noteLabel = element("label", undefined, "Note (optional)");
+    const noteInput = element("input"); noteInput.name = "note"; noteInput.type = "text"; noteInput.maxLength = 512; noteInput.autocomplete = "off";
+    noteInput.placeholder = "Context for you or agents";
+    noteLabel.append(noteInput);
+    const protectLabel = element("label", "session-agent-protect");
+    const protectInput = element("input"); protectInput.name = "protected"; protectInput.type = "checkbox";
+    protectLabel.append(protectInput, element("span", undefined, "Protect from agents (read-only)"));
+    const saveAgentMeta = element("button", undefined, "Save notes"); saveAgentMeta.type = "submit";
+    const agentMetaStatus = element("output", "session-agent-status"); agentMetaStatus.setAttribute("role", "status"); agentMetaStatus.setAttribute("aria-live", "polite");
+    const agentMetaActions = element("div", "session-agent-editor-actions"); agentMetaActions.append(saveAgentMeta, agentMetaStatus);
+    agentEditor.append(roleLabel, noteLabel, protectLabel, agentMetaActions);
+    agentEditor.addEventListener("submit", (event) => {
+      event.preventDefault();
+      void this.saveSessionMetadata(session, roleInput, noteInput, protectInput, saveAgentMeta, agentMetaStatus);
+    });
+    info.setAttribute("aria-labelledby", infoHeading.id); info.append(infoHeading, facts, agentEditor, history);
     detail.id = `session-detail-${domId}`; disclosure.setAttribute("aria-controls", detail.id);
     detail.append(info, preview.el);
-    let aliasVersion = ""; let actionVersion = "";
+    let aliasVersion = ""; let actionVersion = ""; let agentMetaVersion = ""; let agentBadgeVersion = "";
     const update = (next: DashboardSession): void => {
       if (article.dataset.openPending === "true") return;
       session = next;
@@ -1905,12 +2090,51 @@ export class Dashboard {
       aliasHeading.textContent = `Alias for ${session.name}`;
       alias.className = "session-tmux-name";
       alias.textContent = session.aliases.length ? session.name : ""; alias.title = alias.textContent; alias.hidden = !alias.textContent;
+      const nextBadgeKey = JSON.stringify([session.role ?? "", !!session.protected, session.agentActive?.agentId ?? "", !!session.humanPaused]);
+      if (nextBadgeKey !== agentBadgeVersion) {
+        agentBadgeVersion = nextBadgeKey;
+        const badges: HTMLElement[] = [];
+        if (session.role) badges.push(element("span", "session-agent-badge", session.role));
+        if (session.protected) badges.push(element("span", "session-agent-badge session-agent-badge--protected", "Protected"));
+        if (session.agentActive) {
+          badges.push(element("span", "session-agent-badge session-agent-badge--active", `Agent active · ${session.agentActive.agentId}`));
+          const takeoverBtn = element("button", "session-takeover-btn", "Take over");
+          takeoverBtn.type = "button";
+          takeoverBtn.addEventListener("click", () => void this.triggerAgentTakeover(session, false, takeoverBtn));
+          badges.push(takeoverBtn);
+        } else if (session.humanPaused) {
+          badges.push(element("span", "session-agent-badge session-agent-badge--paused", "Agents paused"));
+          const resumeBtn = element("button", "session-takeover-btn", "Resume agents");
+          resumeBtn.type = "button";
+          resumeBtn.addEventListener("click", () => void this.triggerAgentTakeover(session, true, resumeBtn));
+          badges.push(resumeBtn);
+        }
+        agentBadges.replaceChildren(...badges);
+        agentBadges.hidden = badges.length === 0;
+      }
       updateSessionMetadata(metadata, session);
       const pinned = this.isFavorite(session.draftScope);
       article.dataset.pinned = String(pinned);
       this.updateFavoriteButton(pin, session);
-      const rows = [["Session", session.name], ["Session id", session.sessionId], ["Identity", `${session.realm} · UID ${session.uid} · ${session.server}`], ["Size", `${session.width} × ${session.height}`], ["Attached clients", String(session.attached)], ["Last output", session.outputActivity ? formatActivity(session.outputActivity) : "Unknown"], ["Last interaction", session.activity ? formatActivity(session.activity) : "Unknown"]];
+      const rows: Array<[string, string]> = [
+        ["Session", session.name],
+        ["Session id", session.sessionId],
+        ["Identity", `${session.realm} · UID ${session.uid} · ${session.server}`],
+        ["Size", `${session.width} × ${session.height}`],
+        ["Attached clients", String(session.attached)],
+        ...(session.paneCommand ? [["Command", session.paneCommand] as [string, string]] : []),
+        ...(session.panePath ? [["Directory", session.panePath] as [string, string]] : []),
+        ["Last output", session.outputActivity ? formatActivity(session.outputActivity) : "Unknown"],
+        ["Last interaction", session.activity ? formatActivity(session.activity) : "Unknown"],
+      ];
       facts.replaceChildren(...rows.flatMap(([term, fact]) => [element("dt", undefined, term), element("dd", undefined, fact)]));
+      const nextAgentMetaKey = JSON.stringify([session.role ?? "", session.note ?? "", !!session.protected]);
+      if (nextAgentMetaKey !== agentMetaVersion && !hasDraft(agentEditor) && !agentEditor.contains(document.activeElement)) {
+        agentMetaVersion = nextAgentMetaKey;
+        roleInput.value = roleInput.defaultValue = session.role ?? "";
+        noteInput.value = noteInput.defaultValue = session.note ?? "";
+        protectInput.checked = protectInput.defaultChecked = !!session.protected;
+      }
       history.hidden = session.unified?.state !== "open" || session.unified.origin !== "reconstructed";
       history.textContent = "Earlier output was imported from tmux when browser access began. The scrollback choice sets the import limit for newly enabled sessions and the number of rows retained in the browser. Previously discarded output cannot be recovered by increasing it. New output is recorded as it arrives.";
       const nextAliases = JSON.stringify(session.aliases);
@@ -1933,6 +2157,7 @@ export class Dashboard {
       if (action) { action.title = `Open ${session.name}`; action.setAttribute("aria-label", action.title); }
     };
     editors.addEventListener("focusout", () => queueMicrotask(() => { if (article.isConnected) update(session); }));
+    agentEditor.addEventListener("focusout", () => queueMicrotask(() => { if (article.isConnected) update(session); }));
     if (expanded) queueMicrotask(preview.load);
     disclosure.addEventListener("click", () => {
       const next = !this.expandedSessions.has(sessionKey);
@@ -2063,5 +2288,120 @@ export class Dashboard {
       row?.querySelector<HTMLDialogElement>(".session-alias-dialog")?.close();
       this.status.textContent = displayAlias === undefined ? "Alias cleared." : "Alias saved.";
     } finally { this.gate.setMutating(false); form.dataset.busy = "false"; form.querySelectorAll<HTMLInputElement | HTMLButtonElement>("input, button").forEach(control => { control.disabled = false; }); }
+  }
+
+  private async saveSessionMetadata(
+    session: DashboardSession,
+    roleInput: HTMLInputElement,
+    noteInput: HTMLInputElement,
+    protectInput: HTMLInputElement,
+    submit: HTMLButtonElement,
+    status: HTMLElement,
+  ): Promise<void> {
+    if (submit.disabled || !submit.isConnected) return;
+    const roleRaw = roleInput.value;
+    const noteRaw = noteInput.value;
+    const role = roleRaw.trim();
+    const note = noteRaw.trim();
+    const protectChecked = protectInput.checked;
+    const roleDirty = role !== roleInput.defaultValue;
+    const noteDirty = note !== noteInput.defaultValue;
+    const protectDirty = protectChecked !== protectInput.defaultChecked;
+    if (!roleDirty && !noteDirty && !protectDirty) {
+      assignText(status, "No changes to save.");
+      return;
+    }
+    const form = submit.closest<HTMLFormElement>("form");
+    if (form) form.dataset.busy = "true";
+    submit.disabled = roleInput.disabled = noteInput.disabled = protectInput.disabled = true;
+    this.gate.setMutating(true);
+    assignText(status, "Saving…");
+    try {
+      const csrf = await refreshCSRFToken(undefined, this.fetcher);
+      const body: Record<string, unknown> = {
+        realm: session.realm,
+        server: session.server,
+        name: session.name,
+        session_id: session.sessionId,
+        expected_revision: session.metadataRevision ?? 0,
+      };
+      // Send ONLY dirty fields so saving a note never submits a stale
+      // `protected: false` checkbox and accidentally unlocks a session.
+      if (roleDirty) body.role = role;
+      if (noteDirty) body.note = note;
+      if (protectDirty) body.protected = protectChecked;
+      const response = await this.fetcher("/api/session-metadata", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json", "X-Persea-CSRF": csrf },
+        body: JSON.stringify(body),
+        cache: "no-store",
+        credentials: "same-origin",
+      });
+      if (!response.ok) {
+        if (response.status === 409) {
+          assignText(status, "Notes or protection changed elsewhere. Refresh to review before saving.");
+        } else if (response.status === 400 || response.status === 413) {
+          assignText(status, "Role or note is invalid or too long.");
+        } else if (response.status === 507) {
+          assignText(status, "Session notes storage is full.");
+        } else {
+          assignText(status, "Could not save session notes.");
+        }
+        return;
+      }
+      if (roleDirty) {
+        roleInput.defaultValue = role;
+        if (roleInput.value === roleRaw) roleInput.value = role;
+      }
+      if (noteDirty) {
+        noteInput.defaultValue = note;
+        if (noteInput.value === noteRaw) noteInput.value = note;
+      }
+      if (protectDirty) {
+        protectInput.defaultChecked = protectChecked;
+      }
+      assignText(status, "Saved.");
+      await this.refresh("mutation");
+    } catch (error) {
+      assignText(status, error instanceof RequestTimeoutError ? "No reply from the server. Try again." : "Could not save session notes.");
+    } finally {
+      this.gate.setMutating(false);
+      if (form) form.dataset.busy = "false";
+      submit.disabled = roleInput.disabled = noteInput.disabled = protectInput.disabled = false;
+    }
+  }
+
+  private async triggerAgentTakeover(session: DashboardSession, resume: boolean, button: HTMLButtonElement): Promise<void> {
+    if (button.disabled || !button.isConnected) return;
+    button.disabled = true;
+    this.gate.setMutating(true);
+    try {
+      const csrf = await refreshCSRFToken(undefined, this.fetcher);
+      const response = await this.fetcher("/api/agent-takeover", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Persea-CSRF": csrf },
+        body: JSON.stringify({
+          realm: session.realm,
+          server: session.server,
+          name: session.name,
+          session_id: session.sessionId,
+          ...(resume ? { resume: true } : {}),
+        }),
+        cache: "no-store",
+        credentials: "same-origin",
+      });
+      if (!response.ok) {
+        assignText(this.status, response.status === 409 ? "Session changed; refreshing list." : resume ? "Could not resume agents for this session." : "Could not pause agents for this session.");
+        if (response.status === 409) await this.refresh("mutation");
+        return;
+      }
+      assignText(this.status, resume ? `Resumed agent access for ${session.name}.` : `Paused agent writes for ${session.name}.`);
+      await this.refresh("mutation");
+    } catch (error) {
+      assignText(this.status, error instanceof RequestTimeoutError ? "No reply from the server. Try again." : "Could not update agent access.");
+    } finally {
+      this.gate.setMutating(false);
+      button.disabled = false;
+    }
   }
 }
