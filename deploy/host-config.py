@@ -26,7 +26,11 @@ TAG_RE = re.compile(r"^tag:([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)$")
 
 TOP_KEYS = {"version", "front", "ingress", "tailscale", "realms"}
 FRONT_KEYS = {"user", "uid", "group", "gid"}
-OPTIONAL_FRONT_KEYS = {"diagnostic_trace_dir", "image_upload_max_bytes", "staging_root"}
+OPTIONAL_FRONT_KEYS = {"diagnostic_trace_dir", "image_upload_max_bytes", "staging_root", "agent_api"}
+AGENT_API_REQUIRED = {"enabled", "allowed_uids"}
+AGENT_API_OPTIONAL = {"max_connections"}
+DEFAULT_AGENT_SOCKET_DIR = "/var/lib/persea-terminal-agent"
+DEFAULT_AGENT_SOCKET_PATH = f"{DEFAULT_AGENT_SOCKET_DIR}/agent.sock"
 # The wire cap (proto.MaxImage) and the config floor the front door enforces at
 # load time; validating here makes a bad manifest fail at packaging instead.
 IMAGE_UPLOAD_MIN_BYTES = 1 << 20
@@ -42,7 +46,7 @@ DEFAULT_IMAGE_STAGING_ROOT = "/var/lib/persea-terminal-staging"
 # Subtrees a staging root may never live under (or be); mirrors the Go
 # config's forbiddenImageStagingParents so a bad manifest fails at packaging
 # instead of at broker load.
-FORBIDDEN_STAGING_PARENTS = ("/var/lib/persea-terminal", "/tmp", "/opt/persea-terminal")
+FORBIDDEN_STAGING_PARENTS = ("/var/lib/persea-terminal", DEFAULT_AGENT_SOCKET_DIR, "/tmp", "/opt/persea-terminal")
 DEPLOY_PATH_RE = re.compile(r"^[A-Za-z0-9/_.-]+$")
 DIAGNOSTIC_TRACE_ROOT = "/var/lib/persea-terminal-diagnostics"
 INGRESS_KEYS = {"canonical_host", "operator_login", "max_connections"}
@@ -337,10 +341,37 @@ def validate_manifest(value: Any) -> dict[str, Any]:
         ):
             fail("front.staging_root must be a clean absolute path")
         for forbidden in FORBIDDEN_STAGING_PARENTS:
-            if staging_root == forbidden or staging_root.startswith(forbidden + "/"):
-                fail(f"front.staging_root must not live under {forbidden}")
+            if staging_root == forbidden or staging_root.startswith(forbidden + "/") or forbidden.startswith(staging_root + "/"):
+                fail(f"front.staging_root must not overlap {forbidden}")
     if front_user == "root" or front_group == "root":
         fail("front must use an unprivileged account and non-root group")
+    agent_api = None
+    if "agent_api" in front:
+        raw_agent = front["agent_api"]
+        if not isinstance(raw_agent, dict):
+            fail("front.agent_api must be an object")
+        expected = AGENT_API_REQUIRED | (AGENT_API_OPTIONAL & set(raw_agent))
+        block = exact_keys(raw_agent, expected, "front.agent_api")
+        if block["enabled"] is not True:
+            fail("front.agent_api.enabled must be exactly true")
+        raw_uids = block["allowed_uids"]
+        if not isinstance(raw_uids, list) or not 1 <= len(raw_uids) <= 32:
+            fail("front.agent_api.allowed_uids must contain 1 to 32 entries")
+        seen_uids: set[int] = set()
+        allowed_uids: list[int] = []
+        for idx, item in enumerate(raw_uids):
+            uid = exact_int(item, f"front.agent_api.allowed_uids[{idx}]", 1, 2**32 - 2)
+            if uid in seen_uids:
+                fail(f"front.agent_api.allowed_uids[{idx}] is duplicated")
+            seen_uids.add(uid)
+            allowed_uids.append(uid)
+        agent_api = {
+            "enabled": True,
+            "socket_path": DEFAULT_AGENT_SOCKET_PATH,
+            "allowed_uids": allowed_uids,
+        }
+        if "max_connections" in block:
+            agent_api["max_connections"] = exact_int(block["max_connections"], "front.agent_api.max_connections", 1, 64)
 
     ingress = exact_keys(root["ingress"], INGRESS_KEYS, "ingress")
     canonical_host = dns_name(ingress["canonical_host"], "ingress.canonical_host")
@@ -480,6 +511,7 @@ def validate_manifest(value: Any) -> dict[str, Any]:
             **({"diagnostic_trace_dir": diagnostic_trace_dir} if diagnostic_trace_dir is not None else {}),
             **({"image_upload_max_bytes": image_upload_max_bytes} if image_upload_max_bytes is not None else {}),
             **({"staging_root": staging_root} if staging_root is not None else {}),
+            **({"agent_api": agent_api} if agent_api is not None else {}),
         },
         "ingress": {
             "canonical_host": canonical_host,
@@ -577,6 +609,8 @@ def front_unit(manifest: dict[str, Any], broker_units: list[str]) -> bytes:
     diagnostic_trace_dir = manifest["front"].get("diagnostic_trace_dir")
     if diagnostic_trace_dir is not None:
         read_write_paths += f" {diagnostic_trace_dir}"
+    if "agent_api" in manifest["front"]:
+        read_write_paths += f" {DEFAULT_AGENT_SOCKET_DIR}"
     # The state directory holds the alias store, whose startup invariant
     # requires the parent to have mode exactly 0700; image staging lives in
     # its own root (front.staging_root, default DEFAULT_IMAGE_STAGING_ROOT)
@@ -733,6 +767,8 @@ def rendered_files(manifest: dict[str, Any], raw: bytes, digest: str) -> dict[st
         front_config["image_staging_root"] = manifest["front"]["staging_root"]
     if "image_upload_max_bytes" in manifest["front"]:
         front_config["image_upload_max_bytes"] = manifest["front"]["image_upload_max_bytes"]
+    if "agent_api" in manifest["front"]:
+        front_config["agent_api"] = manifest["front"]["agent_api"]
     managed_units = broker_units + ["persea-terminal-front.service"]
     files["config/front.json"] = compact_json(front_config)
     files["units/persea-terminal-front.service"] = front_unit(manifest, broker_units)

@@ -1,0 +1,1316 @@
+package frontdoor
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+	"unicode/utf8"
+
+	"persea-terminal/internal/config"
+	"persea-terminal/internal/proto"
+)
+
+const (
+	agentAPIVersion         = 1
+	agentDefaultSnapLines   = 200
+	agentMaxSnapLines       = SnapshotLineLimit
+	agentDefaultWaitTimeout = 10 * time.Second
+	agentMaxWaitTimeout     = 60 * time.Second
+	agentMaxWaitIdle        = 30 * time.Second
+	agentWaitPollInterval   = 200 * time.Millisecond
+	agentMaxWaitRegexBytes  = 256
+	agentOverviewPreviewCap = 24
+	agentInputBrokerTimeout = 5 * time.Second
+)
+
+func (s *Server) withAgentLimit(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if !s.agentLimiter.allow() {
+			writeAgentJSON(w, http.StatusTooManyRequests, map[string]any{"error": "rate_limited"})
+			return
+		}
+		next(w, r)
+	}
+}
+
+func (s *Server) registerAgentRoutes(mux *http.ServeMux) {
+	mux.HandleFunc("GET /api/agent/v1/overview", s.withAgentLimit(s.agentOverview))
+	mux.HandleFunc("GET /api/agent/v1/workflows", s.withAgentLimit(s.agentListWorkflows))
+	mux.HandleFunc("POST /api/agent/v1/workflows", s.withAgentLimit(s.agentCreateWorkflow))
+	mux.HandleFunc("PUT /api/agent/v1/workflows/{id}", s.withAgentLimit(s.agentUpdateWorkflow))
+	mux.HandleFunc("DELETE /api/agent/v1/workflows/{id}", s.withAgentLimit(s.agentDeleteWorkflow))
+	mux.HandleFunc("GET /api/agent/v1/sessions/{realm}/{server}/{name}/snapshot", s.withAgentLimit(s.agentSnapshot))
+	mux.HandleFunc("POST /api/agent/v1/sessions/{realm}/{server}/{name}/wait", s.withAgentLimit(s.agentWait))
+	mux.HandleFunc("POST /api/agent/v1/sessions/{realm}/{server}/{name}/input", s.withAgentLimit(s.agentInput))
+	mux.HandleFunc("PUT /api/agent/v1/sessions/{realm}/{server}/{name}/metadata", s.withAgentLimit(s.agentUpdateSessionMetadata))
+	mux.HandleFunc("POST /api/agent/v1/sessions", s.withAgentLimit(s.agentCreateSession))
+	mux.HandleFunc("GET /api/agent/v1/clipboard", s.withAgentLimit(s.agentListClipboard))
+	mux.HandleFunc("POST /api/agent/v1/clipboard", s.withAgentLimit(s.agentCreateClipboard))
+}
+
+// agentSocketHandler serves ONLY /api/agent/v1/... over the optional local
+// AF_UNIX socket. Peer authentication is enforced by agentListener's
+// SO_PEERCRED UID allowlist before HTTP parsing runs.
+func (s *Server) agentSocketHandler() http.Handler {
+	mux := http.NewServeMux()
+	s.registerAgentRoutes(mux)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if _, ok := agentPeerFromContext(r.Context()); !ok {
+			w.Header().Set("Cache-Control", "no-store")
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		mux.ServeHTTP(w, r)
+	})
+}
+
+func agentCallerLabel(r *http.Request) string {
+	if peer, ok := agentPeerFromContext(r.Context()); ok {
+		return fmt.Sprintf("uid:%d", peer.uid)
+	}
+	if id, ok := identity(r); ok && id.operator != "" {
+		return "tailscale:" + id.operator
+	}
+	return "local"
+}
+
+func writeAgentJSON(w http.ResponseWriter, status int, payload any) {
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(payload)
+}
+
+func writeAgentError(w http.ResponseWriter, status int, code, detail string) {
+	body := map[string]any{"error": code}
+	if detail != "" {
+		body["detail"] = detail
+	}
+	writeAgentJSON(w, status, body)
+}
+
+type agentSessionOverview struct {
+	Realm            string              `json:"realm"`
+	Server           string              `json:"server"`
+	ServerStatus     string              `json:"server_status"`
+	SessionID        string              `json:"session_id"`
+	Name             string              `json:"name"`
+	Alias            string              `json:"alias,omitempty"`
+	Width            int                 `json:"width"`
+	Height           int                 `json:"height"`
+	Attached         int                 `json:"attached"`
+	Activity         int64               `json:"activity"`
+	OutputActivity   int64               `json:"output_activity,omitempty"`
+	PaneCommand      string              `json:"pane_command,omitempty"`
+	PanePath         string              `json:"pane_path,omitempty"`
+	AlternateScreen  bool                `json:"alternate_screen,omitempty"`
+	Unified          *unifiedSessionView `json:"unified,omitempty"`
+	Role             string              `json:"role,omitempty"`
+	Note             string              `json:"note,omitempty"`
+	Protected        bool                `json:"protected,omitempty"`
+	MetadataRevision uint64              `json:"metadata_revision,omitempty"`
+	AgentActive      *AgentActivityView  `json:"agent_active,omitempty"`
+	HumanActive      bool                `json:"human_active,omitempty"`
+	HumanPaused      bool                `json:"human_paused,omitempty"`
+	PreviewLines     []string            `json:"preview_lines,omitempty"`
+}
+
+type agentServerOverview struct {
+	Label     string                 `json:"label"`
+	Status    string                 `json:"status"`
+	Error     string                 `json:"error,omitempty"`
+	CanCreate bool                   `json:"can_create"`
+	Sessions  []agentSessionOverview `json:"sessions"`
+}
+
+type agentRealmOverview struct {
+	Name        string                `json:"name"`
+	DisplayName string                `json:"display_name"`
+	Error       string                `json:"error,omitempty"`
+	Servers     []agentServerOverview `json:"servers"`
+}
+
+type agentWorkflowMember struct {
+	Realm       string `json:"realm"`
+	Server      string `json:"server"`
+	Name        string `json:"name"`
+	Role        string `json:"role,omitempty"`
+	AliasHint   string `json:"alias_hint,omitempty"`
+	Alias       string `json:"alias,omitempty"`
+	Live        bool   `json:"live"`
+	PaneCommand string `json:"pane_command,omitempty"`
+	PanePath    string `json:"pane_path,omitempty"`
+	Protected   bool   `json:"protected,omitempty"`
+}
+
+type agentWorkflowOverview struct {
+	WorkspaceRecord
+	Members []agentWorkflowMember `json:"members"`
+}
+
+func collectWorkspaceLeaves(node WorkspaceNode, out *[]WorkspaceNode) {
+	if node.Kind == "leaf" {
+		*out = append(*out, node)
+		return
+	}
+	for _, child := range node.Children {
+		collectWorkspaceLeaves(child, out)
+	}
+}
+
+func (s *Server) fetchAllRealmInventories(ctx context.Context) []realmInventoryResult {
+	results := make([]realmInventoryResult, len(s.cfg.Realms))
+	var wg sync.WaitGroup
+	wg.Add(len(s.cfg.Realms))
+	for i, realm := range s.cfg.Realms {
+		go func() {
+			defer wg.Done()
+			results[i] = fetchRealmInventoryCtx(ctx, realm)
+		}()
+	}
+	wg.Wait()
+	return results
+}
+
+func (s *Server) agentOverview(w http.ResponseWriter, r *http.Request) {
+	query := r.URL.Query()
+	for k, vals := range query {
+		if (k != "preview" && k != "q") || len(vals) != 1 {
+			writeAgentError(w, http.StatusBadRequest, "invalid_request", "supported query parameters are preview and q")
+			return
+		}
+	}
+	wantPreview := query.Get("preview") == "1" || query.Get("preview") == "true"
+	filter := strings.ToLower(strings.TrimSpace(query.Get("q")))
+
+	results := s.fetchAllRealmInventories(r.Context())
+	aliasByAuth := map[string]string{}
+	if s.aliases != nil && s.aliasErr == nil {
+		for _, rec := range s.aliases.list() {
+			if rec.State == "active" {
+				aliasByAuth[authorityKey(rec.Incarnation)] = rec.DisplayAlias
+			}
+		}
+	}
+
+	var liveForReconcile []aliasSession
+	liveByKey := map[string]agentSessionOverview{}
+	realms := make([]agentRealmOverview, 0, len(s.cfg.Realms))
+	previewBudget := agentOverviewPreviewCap
+
+	for i, realm := range s.cfg.Realms {
+		rv := agentRealmOverview{Name: realm.Name, DisplayName: realm.DisplayLabel(), Servers: []agentServerOverview{}}
+		res := results[i]
+		if res.err != nil {
+			rv.Error = res.err.Error()
+			realms = append(realms, rv)
+			continue
+		}
+		for _, bs := range res.servers {
+			sv := agentServerOverview{
+				Label:     bs.Label,
+				Status:    bs.Status,
+				Error:     bs.Error,
+				CanCreate: bs.CanCreate,
+				Sessions:  []agentSessionOverview{},
+			}
+			for _, ss := range bs.Sessions {
+				if !ss.Authority.Valid() || ss.Authority.Realm != realm.Name || ss.Authority.Server != bs.Label || ss.Authority.UID != realm.BrokerUID {
+					continue
+				}
+				liveForReconcile = append(liveForReconcile, aliasSession{Authority: ss.Authority, Name: ss.Name})
+				alias := aliasByAuth[authorityKey(ss.Authority)]
+				meta, _, _ := s.sessionMetadata.lookup(realm.Name, bs.Label, ss.Name, &ss.Authority)
+				auth := ss.Authority
+				act := s.sessionActivityForSession(realm.Name, bs.Label, ss.Name, &auth)
+				item := agentSessionOverview{
+					Realm:            realm.Name,
+					Server:           bs.Label,
+					ServerStatus:     bs.Status,
+					SessionID:        ss.Authority.SessionID,
+					Name:             ss.Name,
+					Alias:            alias,
+					Width:            ss.Width,
+					Height:           ss.Height,
+					Attached:         ss.Attached,
+					Activity:         ss.Activity,
+					OutputActivity:   ss.OutputActivity,
+					PaneCommand:      ss.PaneCommand,
+					PanePath:         ss.PanePath,
+					AlternateScreen:  ss.AlternateScreen,
+					Unified:          bindUnifiedSession(ss.Unified),
+					Role:             meta.Role,
+					Note:             meta.Note,
+					Protected:        meta.Protected,
+					MetadataRevision: meta.Revision,
+					AgentActive:      act.AgentActive,
+					HumanActive:      act.HumanActive,
+					HumanPaused:      act.HumanPaused,
+				}
+				if filter != "" && !sessionMatchesAgentQuery(item, filter) {
+					liveByKey[sessionMetadataKey(item.Realm, item.Server, item.Name)] = item
+					continue
+				}
+				if wantPreview && previewBudget > 0 {
+					previewBudget--
+					if outcome, err := requestRealmPreview(realm, bs.Label, ss.Authority.SessionID); err == nil && outcome.code == "" {
+						item.PreviewLines = trimTrailingEmptyLines(outcome.rows)
+					}
+				}
+				liveByKey[sessionMetadataKey(item.Realm, item.Server, item.Name)] = item
+				sv.Sessions = append(sv.Sessions, item)
+			}
+			rv.Servers = append(rv.Servers, sv)
+		}
+		realms = append(realms, rv)
+	}
+	if s.sessionMetadata != nil && s.sessionMetadataErr == nil {
+		s.sessionMetadata.reconcile(liveForReconcile)
+	}
+
+	workflows := s.buildAgentWorkflows(liveByKey, filter)
+	writeAgentJSON(w, http.StatusOK, map[string]any{
+		"version":      agentAPIVersion,
+		"generated_at": time.Now().UTC().Format(time.RFC3339),
+		"realms":       realms,
+		"workflows":    workflows,
+	})
+}
+
+func sessionMatchesAgentQuery(s agentSessionOverview, q string) bool {
+	haystack := strings.ToLower(strings.Join([]string{
+		s.Realm, s.Server, s.Name, s.Alias, s.Role, s.Note, s.PaneCommand, s.PanePath,
+	}, "\n"))
+	return strings.Contains(haystack, q)
+}
+
+func workflowMatchesAgentQuery(wf agentWorkflowOverview, q string) bool {
+	parts := []string{wf.Name, wf.Description}
+	parts = append(parts, wf.Tags...)
+	for _, m := range wf.Members {
+		parts = append(parts, m.Realm, m.Server, m.Name, m.Role, m.Alias, m.AliasHint, m.PaneCommand, m.PanePath)
+	}
+	return strings.Contains(strings.ToLower(strings.Join(parts, "\n")), q)
+}
+
+func (s *Server) buildAgentWorkflows(liveByKey map[string]agentSessionOverview, filter string) []agentWorkflowOverview {
+	if s.workspaces == nil || s.workspaceErr != nil {
+		return []agentWorkflowOverview{}
+	}
+	records, err := s.workspaces.list()
+	if err != nil {
+		return []agentWorkflowOverview{}
+	}
+	out := make([]agentWorkflowOverview, 0, len(records))
+	for _, rec := range records {
+		var leaves []WorkspaceNode
+		collectWorkspaceLeaves(rec.Tree, &leaves)
+		members := make([]agentWorkflowMember, 0, len(leaves))
+		for _, leaf := range leaves {
+			if leaf.Session == nil {
+				continue
+			}
+			key := sessionMetadataKey(leaf.Session.Realm, leaf.Session.Server, leaf.Session.Name)
+			live, ok := liveByKey[key]
+			role := leaf.Role
+			if role == "" && ok {
+				role = live.Role
+			}
+			member := agentWorkflowMember{
+				Realm:       leaf.Session.Realm,
+				Server:      leaf.Session.Server,
+				Name:        leaf.Session.Name,
+				Role:        role,
+				AliasHint:   leaf.AliasHint,
+				Alias:       live.Alias,
+				Live:        ok,
+				PaneCommand: live.PaneCommand,
+				PanePath:    live.PanePath,
+				Protected:   live.Protected,
+			}
+			if !ok {
+				if meta, found, err := s.sessionMetadata.lookup(leaf.Session.Realm, leaf.Session.Server, leaf.Session.Name, nil); err == nil && found {
+					if member.Role == "" {
+						member.Role = meta.Role
+					}
+					member.Protected = meta.Protected
+				}
+			}
+			members = append(members, member)
+		}
+		wf := agentWorkflowOverview{WorkspaceRecord: rec, Members: members}
+		if filter == "" || workflowMatchesAgentQuery(wf, filter) {
+			out = append(out, wf)
+		}
+	}
+	return out
+}
+
+func (s *Server) agentListWorkflows(w http.ResponseWriter, r *http.Request) {
+	if s.workspaceErr != nil || s.workspaces == nil {
+		writeAgentError(w, http.StatusServiceUnavailable, "workspace_store_unavailable", "")
+		return
+	}
+	records, err := s.workspaces.list()
+	if err != nil {
+		writeAgentError(w, http.StatusServiceUnavailable, "workspace_store_unavailable", "")
+		return
+	}
+	writeAgentJSON(w, http.StatusOK, map[string]any{"version": workspaceStoreVersion, "items": records})
+}
+
+func (s *Server) agentCreateWorkflow(w http.ResponseWriter, r *http.Request) {
+	if !jsonContentType(r) {
+		writeAgentError(w, http.StatusBadRequest, "invalid_request", "content-type must be application/json")
+		return
+	}
+	if !s.workspaceStoreReady(w) {
+		return
+	}
+	mut, ok := decodeWorkspaceMutation(w, r)
+	if !ok {
+		return
+	}
+	desc := ""
+	if mut.description != nil {
+		desc = *mut.description
+	}
+	var tags []string
+	if mut.tags != nil {
+		tags = *mut.tags
+	}
+	record, err := s.workspaces.createWithMeta(mut.name, desc, tags, mut.tree)
+	if err != nil {
+		writeWorkspaceError(w, err, record)
+		return
+	}
+	writeWorkspace(w, http.StatusCreated, record)
+}
+
+func (s *Server) agentUpdateWorkflow(w http.ResponseWriter, r *http.Request) {
+	if !jsonContentType(r) {
+		writeAgentError(w, http.StatusBadRequest, "invalid_request", "content-type must be application/json")
+		return
+	}
+	revision, ok := parsePreferencesIfMatch(r)
+	if !ok {
+		writeAgentError(w, http.StatusPreconditionRequired, "precondition_required", "If-Match revision header required")
+		return
+	}
+	if !s.workspaceStoreReady(w) {
+		return
+	}
+	mut, ok := decodeWorkspaceMutation(w, r)
+	if !ok {
+		return
+	}
+	record, err := s.workspaces.updateWithMeta(r.PathValue("id"), mut.name, mut.description, mut.tags, mut.tree, revision)
+	if err != nil {
+		writeWorkspaceError(w, err, record)
+		return
+	}
+	writeWorkspace(w, http.StatusOK, record)
+}
+
+func (s *Server) agentDeleteWorkflow(w http.ResponseWriter, r *http.Request) {
+	revision, ok := parsePreferencesIfMatch(r)
+	if !ok {
+		writeAgentError(w, http.StatusPreconditionRequired, "precondition_required", "If-Match revision header required")
+		return
+	}
+	if !s.workspaceStoreReady(w) {
+		return
+	}
+	record, err := s.workspaces.delete(r.PathValue("id"), revision)
+	if err != nil {
+		writeWorkspaceError(w, err, record)
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusNoContent)
+}
+
+type resolvedAgentSession struct {
+	realm   config.Realm
+	session proto.Session
+}
+
+func (s *Server) resolveAgentSession(ctx context.Context, realmName, serverLabel, sessionName string) (resolvedAgentSession, int, string) {
+	return s.resolveAgentSessionByIDOrName(ctx, realmName, serverLabel, sessionName, "")
+}
+
+func (s *Server) resolveAgentSessionByIDOrName(ctx context.Context, realmName, serverLabel, sessionName, expectedSessionID string) (resolvedAgentSession, int, string) {
+	var realm config.Realm
+	found := false
+	for _, candidate := range s.cfg.Realms {
+		if candidate.Name == realmName {
+			realm, found = candidate, true
+			break
+		}
+	}
+	if !found {
+		return resolvedAgentSession{}, http.StatusNotFound, "realm_not_found"
+	}
+	if serverLabel == "" || sessionName == "" {
+		return resolvedAgentSession{}, http.StatusBadRequest, "invalid_target"
+	}
+	res := fetchRealmInventoryCtx(ctx, realm)
+	if res.err != nil {
+		return resolvedAgentSession{}, http.StatusServiceUnavailable, "broker_unavailable"
+	}
+	serverSeen := false
+	for _, bs := range res.servers {
+		if bs.Label != serverLabel {
+			continue
+		}
+		serverSeen = true
+		if bs.Status != "ok" {
+			return resolvedAgentSession{}, http.StatusServiceUnavailable, "server_unavailable"
+		}
+		if expectedSessionID != "" {
+			for _, ss := range bs.Sessions {
+				if ss.Authority.Valid() && ss.Authority.Realm == realm.Name && ss.Authority.Server == bs.Label && ss.Authority.UID == realm.BrokerUID && ss.Authority.SessionID == expectedSessionID {
+					if ss.Name != sessionName {
+						return resolvedAgentSession{}, http.StatusConflict, "session_changed"
+					}
+					return resolvedAgentSession{realm: realm, session: ss}, http.StatusOK, ""
+				}
+			}
+			for _, ss := range bs.Sessions {
+				if ss.Name == sessionName {
+					return resolvedAgentSession{}, http.StatusConflict, "session_changed"
+				}
+			}
+			return resolvedAgentSession{}, http.StatusNotFound, "session_not_found"
+		}
+		for _, ss := range bs.Sessions {
+			if ss.Name == sessionName && ss.Authority.Valid() && ss.Authority.Realm == realm.Name && ss.Authority.Server == bs.Label && ss.Authority.UID == realm.BrokerUID {
+				return resolvedAgentSession{realm: realm, session: ss}, http.StatusOK, ""
+			}
+		}
+	}
+	if !serverSeen {
+		return resolvedAgentSession{}, http.StatusNotFound, "server_not_found"
+	}
+	return resolvedAgentSession{}, http.StatusNotFound, "session_not_found"
+}
+
+func (s *Server) resolvePinnedAgentSession(ctx context.Context, realm config.Realm, pinned proto.Authority) (proto.Session, int, string) {
+	res := fetchRealmInventoryCtx(ctx, realm)
+	if res.err != nil {
+		return proto.Session{}, http.StatusServiceUnavailable, "broker_unavailable"
+	}
+	for _, bs := range res.servers {
+		if bs.Label != pinned.Server {
+			continue
+		}
+		if bs.Status != "ok" {
+			return proto.Session{}, http.StatusServiceUnavailable, "server_unavailable"
+		}
+		for _, ss := range bs.Sessions {
+			if ss.Authority == pinned {
+				return ss, http.StatusOK, ""
+			}
+		}
+		return proto.Session{}, http.StatusGone, "stale_target"
+	}
+	return proto.Session{}, http.StatusGone, "stale_target"
+}
+
+func (s *Server) fetchSessionSnapshotCtx(ctx context.Context, a proto.Authority, depth int) (proto.Control, []byte, bool, error) {
+	c, _, err := s.brokerRequestCtx(ctx, a, proto.Control{Type: "snapshot", Authority: &a, Depth: depth})
+	if err != nil {
+		return proto.Control{}, nil, false, err
+	}
+	defer c.Close()
+	return readSnapshot(c)
+}
+
+func (s *Server) agentSnapshot(w http.ResponseWriter, r *http.Request) {
+	query := r.URL.Query()
+	for k, vals := range query {
+		if (k != "lines" && k != "format") || len(vals) != 1 {
+			writeAgentError(w, http.StatusBadRequest, "invalid_request", "supported query parameters are lines and format")
+			return
+		}
+	}
+	lines := agentDefaultSnapLines
+	if raw := query.Get("lines"); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n < 1 || n > agentMaxSnapLines {
+			writeAgentError(w, http.StatusBadRequest, "invalid_lines", fmt.Sprintf("lines must be between 1 and %d", agentMaxSnapLines))
+			return
+		}
+		lines = n
+	}
+	format := query.Get("format")
+	if format == "" {
+		format = "plain"
+	}
+	if format != "plain" && format != "ansi" {
+		writeAgentError(w, http.StatusBadRequest, "invalid_format", "format must be plain or ansi")
+		return
+	}
+
+	realmName, serverLabel, sessionName := r.PathValue("realm"), r.PathValue("server"), r.PathValue("name")
+	target, status, code := s.resolveAgentSession(r.Context(), realmName, serverLabel, sessionName)
+	if code != "" {
+		writeAgentError(w, status, code, "")
+		return
+	}
+	meta, data, bounded, err := s.fetchSessionSnapshotCtx(r.Context(), target.session.Authority, lines)
+	if err != nil {
+		if meta.Code == "stale_target" {
+			writeAgentError(w, http.StatusGone, "stale_target", "")
+			return
+		}
+		writeAgentError(w, http.StatusBadGateway, "snapshot_failed", "")
+		return
+	}
+	text := string(data)
+	if format == "plain" {
+		text = stripANSIText(text)
+	}
+	historyRows := 0
+	if meta.HistoryRows != nil {
+		historyRows = *meta.HistoryRows
+	}
+	writeAgentJSON(w, http.StatusOK, map[string]any{
+		"realm":        realmName,
+		"server":       serverLabel,
+		"name":         sessionName,
+		"session_id":   target.session.Authority.SessionID,
+		"pane":         meta.Pane,
+		"width":        meta.Width,
+		"height":       meta.Height,
+		"alternate_on": meta.Alternate,
+		"pane_command": target.session.PaneCommand,
+		"pane_path":    target.session.PanePath,
+		"frozen_at":    meta.FrozenAt,
+		"lines":        lines,
+		"history_rows": historyRows,
+		"truncated":    meta.Truncated || bounded,
+		"format":       format,
+		"text":         text,
+	})
+}
+
+func (s *Server) agentWait(w http.ResponseWriter, r *http.Request) {
+	if !jsonContentType(r) {
+		writeAgentError(w, http.StatusBadRequest, "invalid_request", "content-type must be application/json")
+		return
+	}
+	var req struct {
+		Match              string `json:"match,omitempty"`
+		Regex              string `json:"regex,omitempty"`
+		ExpectCommand      string `json:"expect_command,omitempty"`
+		CommandChangedFrom string `json:"command_changed_from,omitempty"`
+		ExpectedSessionID  string `json:"expected_session_id,omitempty"`
+		IdleMS             int    `json:"idle_ms,omitempty"`
+		TimeoutMS          int    `json:"timeout_ms,omitempty"`
+		Lines              int    `json:"lines,omitempty"`
+	}
+	if err := decodeBoundedJSON(w, r, 8<<10, &req); err != nil {
+		writeAgentError(w, http.StatusBadRequest, "invalid_request", "malformed JSON body")
+		return
+	}
+	if req.Match == "" && req.Regex == "" && req.ExpectCommand == "" && req.CommandChangedFrom == "" && req.IdleMS <= 0 {
+		writeAgentError(w, http.StatusBadRequest, "invalid_request", "specify at least one wait condition (match, regex, expect_command, command_changed_from, or idle_ms)")
+		return
+	}
+	var compiled *regexp.Regexp
+	if req.Regex != "" {
+		if len(req.Regex) > agentMaxWaitRegexBytes {
+			writeAgentError(w, http.StatusBadRequest, "invalid_regex", "regex exceeds max length")
+			return
+		}
+		var err error
+		compiled, err = regexp.Compile(req.Regex)
+		if err != nil {
+			writeAgentError(w, http.StatusBadRequest, "invalid_regex", err.Error())
+			return
+		}
+	}
+	timeout := agentDefaultWaitTimeout
+	if req.TimeoutMS > 0 {
+		timeout = time.Duration(req.TimeoutMS) * time.Millisecond
+		if timeout > agentMaxWaitTimeout {
+			timeout = agentMaxWaitTimeout
+		}
+	}
+	var idleDur time.Duration
+	if req.IdleMS > 0 {
+		idleDur = time.Duration(req.IdleMS) * time.Millisecond
+		if idleDur > agentMaxWaitIdle {
+			writeAgentError(w, http.StatusBadRequest, "invalid_idle_ms", "idle_ms exceeds 30000")
+			return
+		}
+	}
+	lines := agentDefaultSnapLines
+	if req.Lines > 0 {
+		if req.Lines > 2000 {
+			writeAgentError(w, http.StatusBadRequest, "invalid_lines", "lines must be between 1 and 2000")
+			return
+		}
+		lines = req.Lines
+	}
+
+	// Extend per-request HTTP write deadline so 60s waits succeed cleanly on the
+	// main Tailscale HTTP server (whose default WriteTimeout is 15s).
+	rc := http.NewResponseController(w)
+	_ = rc.SetWriteDeadline(time.Now().Add(timeout + 5*time.Second))
+
+	realmName, serverLabel, sessionName := r.PathValue("realm"), r.PathValue("server"), r.PathValue("name")
+	started := time.Now()
+	deadline := started.Add(timeout)
+	ctx, cancel := context.WithDeadline(r.Context(), deadline)
+	defer cancel()
+
+	// Pin the initial session incarnation once so wait never silently switches
+	// to a replacement session created under the same name mid-wait.
+	initialTarget, status, code := s.resolveAgentSessionByIDOrName(ctx, realmName, serverLabel, sessionName, req.ExpectedSessionID)
+	if code != "" {
+		if ctx.Err() != nil && r.Context().Err() == nil {
+			writeAgentJSON(w, http.StatusOK, map[string]any{
+				"matched":    false,
+				"reason":     "timeout",
+				"elapsed_ms": time.Since(started).Milliseconds(),
+				"text":       "",
+			})
+			return
+		}
+		writeAgentError(w, status, code, "")
+		return
+	}
+	pinnedAuth := initialTarget.session.Authority
+	pinnedRealm := initialTarget.realm
+
+	var lastText string
+	var lastChangeAt time.Time
+	var lastSession proto.Session
+	var lastMeta proto.Control
+	var lastTruncated bool
+	haveSample := false
+	firstPoll := true
+
+	pollOnce := func() (done bool, matched bool, reason string, errStatus int, errCode string) {
+		if ctx.Err() != nil {
+			return false, false, "", 0, ""
+		}
+		var sess proto.Session
+		if firstPoll {
+			firstPoll = false
+			sess = initialTarget.session
+		} else {
+			var st int
+			var c string
+			sess, st, c = s.resolvePinnedAgentSession(ctx, pinnedRealm, pinnedAuth)
+			if c != "" {
+				if ctx.Err() != nil {
+					return false, false, "", 0, ""
+				}
+				return true, false, "", st, c
+			}
+		}
+		meta, data, bounded, err := s.fetchSessionSnapshotCtx(ctx, pinnedAuth, lines)
+		if ctx.Err() != nil {
+			return false, false, "", 0, ""
+		}
+		if err != nil {
+			if meta.Code == "stale_target" {
+				return true, false, "", http.StatusGone, "stale_target"
+			}
+			return true, false, "", http.StatusBadGateway, "snapshot_failed"
+		}
+		plain := stripANSIText(string(data))
+		now := time.Now()
+		if !haveSample || plain != lastText {
+			lastChangeAt = now
+		}
+		lastText = plain
+		lastSession = sess
+		lastMeta = meta
+		lastTruncated = meta.Truncated || bounded
+		haveSample = true
+
+		if req.Match != "" && strings.Contains(plain, req.Match) {
+			return true, true, "match", 0, ""
+		}
+		if compiled != nil && compiled.MatchString(plain) {
+			return true, true, "match", 0, ""
+		}
+		if req.ExpectCommand != "" && sess.PaneCommand == req.ExpectCommand {
+			return true, true, "command", 0, ""
+		}
+		if req.CommandChangedFrom != "" && sess.PaneCommand != req.CommandChangedFrom {
+			return true, true, "command", 0, ""
+		}
+		if idleDur > 0 && now.Sub(lastChangeAt) >= idleDur {
+			return true, true, "idle", 0, ""
+		}
+		return false, false, "", 0, ""
+	}
+
+	ticker := time.NewTicker(agentWaitPollInterval)
+	defer ticker.Stop()
+
+	for {
+		done, matched, reason, errStatus, errCode := pollOnce()
+		if ctx.Err() != nil {
+			if r.Context().Err() != nil {
+				return
+			}
+			writeAgentJSON(w, http.StatusOK, map[string]any{
+				"matched":      false,
+				"reason":       "timeout",
+				"elapsed_ms":   time.Since(started).Milliseconds(),
+				"pane_command": lastSession.PaneCommand,
+				"pane_path":    lastSession.PanePath,
+				"alternate_on": lastMeta.Alternate,
+				"truncated":    lastTruncated,
+				"text":         lastText,
+			})
+			return
+		}
+		if errCode != "" {
+			writeAgentError(w, errStatus, errCode, "")
+			return
+		}
+		if done {
+			writeAgentJSON(w, http.StatusOK, map[string]any{
+				"matched":      matched,
+				"reason":       reason,
+				"elapsed_ms":   time.Since(started).Milliseconds(),
+				"pane_command": lastSession.PaneCommand,
+				"pane_path":    lastSession.PanePath,
+				"alternate_on": lastMeta.Alternate,
+				"truncated":    lastTruncated,
+				"text":         lastText,
+			})
+			return
+		}
+		select {
+		case <-ctx.Done():
+			if r.Context().Err() != nil {
+				return
+			}
+			writeAgentJSON(w, http.StatusOK, map[string]any{
+				"matched":      false,
+				"reason":       "timeout",
+				"elapsed_ms":   time.Since(started).Milliseconds(),
+				"pane_command": lastSession.PaneCommand,
+				"pane_path":    lastSession.PanePath,
+				"alternate_on": lastMeta.Alternate,
+				"truncated":    lastTruncated,
+				"text":         lastText,
+			})
+			return
+		case <-ticker.C:
+		}
+	}
+}
+
+func (s *Server) agentInput(w http.ResponseWriter, r *http.Request) {
+	if !jsonContentType(r) {
+		writeAgentError(w, http.StatusBadRequest, "invalid_request", "content-type must be application/json")
+		return
+	}
+	var req struct {
+		Text               string   `json:"text,omitempty"`
+		Keys               []string `json:"keys,omitempty"`
+		Enter              bool     `json:"enter,omitempty"`
+		ExpectCommand      string   `json:"expect_command,omitempty"`
+		ExpectNormalScreen bool     `json:"expect_normal_screen,omitempty"`
+		ExpectedSessionID  string   `json:"expected_session_id,omitempty"`
+		AgentID            string   `json:"agent_id,omitempty"`
+	}
+	if err := decodeBoundedJSON(w, r, 16<<10, &req); err != nil {
+		if errors.Is(err, errRequestTooLarge) {
+			writeAgentError(w, http.StatusRequestEntityTooLarge, "request_too_large", "")
+		} else {
+			writeAgentError(w, http.StatusBadRequest, "invalid_request", "malformed JSON body")
+		}
+		return
+	}
+	payload, err := encodeAgentInputBytes(req.Text, req.Keys, req.Enter)
+	if err != nil {
+		writeAgentError(w, http.StatusBadRequest, "invalid_input", err.Error())
+		return
+	}
+	realmName, serverLabel, sessionName := r.PathValue("realm"), r.PathValue("server"), r.PathValue("name")
+	caller := agentCallerLabel(r)
+
+	// Fail closed whenever the session protection store is unavailable or faulted.
+	if s.sessionMetadataErr != nil || s.sessionMetadata == nil {
+		frontLogf("component=frontdoor event=agent_input peer=%q realm=%q server=%q session=%q outcome=metadata_unavailable", caller, realmName, serverLabel, sessionName)
+		writeAgentError(w, http.StatusServiceUnavailable, "session_metadata_unavailable", "session protection store is unavailable")
+		return
+	}
+
+	target, status, code := s.resolveAgentSessionByIDOrName(r.Context(), realmName, serverLabel, sessionName, req.ExpectedSessionID)
+	if code != "" {
+		writeAgentError(w, status, code, "")
+		return
+	}
+	a := target.session.Authority
+
+	// Serialize admission + broker delivery per session incarnation so Take over
+	// and Protect wait for any earlier in-flight write to settle and never race.
+	releaseWrite, epoch := s.agentActivity.acquireSessionWrite("inc:" + authorityKey(a))
+	defer releaseWrite()
+
+	// Re-check protection by full incarnation under the write gate (survives
+	// tmux renames; fails closed if the store faulted).
+	meta, ok, lookupErr := s.sessionMetadata.lookup(realmName, serverLabel, sessionName, &a)
+	if lookupErr != nil {
+		frontLogf("component=frontdoor event=agent_input peer=%q realm=%q server=%q session=%q outcome=metadata_unavailable", caller, realmName, serverLabel, sessionName)
+		writeAgentError(w, http.StatusServiceUnavailable, "session_metadata_unavailable", "session protection store is unavailable")
+		return
+	}
+	if ok && meta.Protected {
+		frontLogf("component=frontdoor event=agent_input peer=%q realm=%q server=%q session=%q outcome=session_protected", caller, realmName, serverLabel, sessionName)
+		writeAgentError(w, http.StatusForbidden, "session_protected", "session is protected (read-only for agents); unlock it from the dashboard UI")
+		return
+	}
+
+	// Human-wins gate: check incarnation, live session_id, and name keys so
+	// recent browser typing or an explicit Take over always wins.
+	actKeys := s.activityKeysForSession(realmName, serverLabel, sessionName, &a)
+	if allowed, retryMs := s.checkAgentWriteAllowedKeys(actKeys...); !allowed {
+		frontLogf("component=frontdoor event=agent_input peer=%q realm=%q server=%q session=%q outcome=human_active", caller, realmName, serverLabel, sessionName)
+		writeAgentJSON(w, http.StatusConflict, map[string]any{
+			"error":          "human_active",
+			"detail":         "operator recently typed or paused agents on this session",
+			"retry_after_ms": retryMs,
+		})
+		return
+	}
+
+	// Use a broker deadline strictly greater than the broker's 3s tmux timeout
+	// so normal broker refusals never look like transport timeouts.
+	brokerCtx, cancel := context.WithTimeout(r.Context(), agentInputBrokerTimeout)
+	defer cancel()
+	c, dispatched, err := s.brokerRequestCtx(brokerCtx, a, proto.Control{
+		Type:               "agent_input",
+		Authority:          &a,
+		InputBytes:         payload,
+		ExpectCommand:      req.ExpectCommand,
+		ExpectNormalScreen: req.ExpectNormalScreen,
+	})
+	if err != nil {
+		if dispatched {
+			frontLogf("component=frontdoor event=agent_input peer=%q realm=%q server=%q session=%q outcome=delivery_unknown", caller, realmName, serverLabel, sessionName)
+			writeAgentError(w, http.StatusGatewayTimeout, "delivery_unknown", "input was dispatched to the broker but acknowledgement was lost; inspect session output before retrying")
+			return
+		}
+		writeAgentError(w, http.StatusServiceUnavailable, "broker_unavailable", "")
+		return
+	}
+	defer c.Close()
+
+	frame, err := proto.ReadFrame(c)
+	if err != nil || frame.Type != proto.FrameControl {
+		frontLogf("component=frontdoor event=agent_input peer=%q realm=%q server=%q session=%q outcome=delivery_unknown", caller, realmName, serverLabel, sessionName)
+		writeAgentError(w, http.StatusGatewayTimeout, "delivery_unknown", "input was dispatched to the broker but confirmation timed out; inspect session output before retrying")
+		return
+	}
+	resp, err := proto.DecodeControl(frame.Payload)
+	if err != nil {
+		frontLogf("component=frontdoor event=agent_input peer=%q realm=%q server=%q session=%q outcome=delivery_unknown", caller, realmName, serverLabel, sessionName)
+		writeAgentError(w, http.StatusGatewayTimeout, "delivery_unknown", "broker confirmation could not be decoded; inspect session output before retrying")
+		return
+	}
+	switch resp.Type {
+	case "agent_input_ok":
+		agentID := req.AgentID
+		if agentID == "" {
+			agentID = caller
+		}
+		// Only show the live agent badge if no human keystroke or takeover
+		// occurred while the broker call was in flight.
+		s.agentActivity.recordAgentWriteIfUnchanged(actKeys, agentID, epoch)
+		frontLogf("component=frontdoor event=agent_input peer=%q agent=%q realm=%q server=%q session=%q bytes=%d outcome=ok", caller, sanitizeAgentID(agentID), realmName, serverLabel, sessionName, len(payload))
+		writeAgentJSON(w, http.StatusOK, map[string]any{
+			"ok":           true,
+			"bytes_sent":   resp.Bytes,
+			"pane_command": resp.PaneCommand,
+			"alternate_on": resp.Alternate,
+		})
+	case "agent_input_refused":
+		frontLogf("component=frontdoor event=agent_input peer=%q realm=%q server=%q session=%q outcome=%q", caller, realmName, serverLabel, sessionName, canonicalFailureCode(resp.Code))
+		switch resp.Code {
+		case "precondition_failed":
+			writeAgentJSON(w, http.StatusConflict, map[string]any{
+				"error":        "precondition_failed",
+				"pane_command": resp.PaneCommand,
+				"alternate_on": resp.Alternate,
+			})
+		case "stale_target":
+			writeAgentError(w, http.StatusGone, "stale_target", "")
+		case "bad_request":
+			writeAgentError(w, http.StatusBadRequest, "bad_request", "")
+		default:
+			writeAgentError(w, http.StatusBadGateway, "input_failed", "")
+		}
+	default:
+		writeAgentError(w, http.StatusGatewayTimeout, "delivery_unknown", "unexpected broker reply; inspect session output before retrying")
+	}
+}
+
+func (s *Server) agentUpdateSessionMetadata(w http.ResponseWriter, r *http.Request) {
+	if !jsonContentType(r) {
+		writeAgentError(w, http.StatusBadRequest, "invalid_request", "content-type must be application/json")
+		return
+	}
+	if s.sessionMetadataErr != nil || s.sessionMetadata == nil {
+		writeAgentError(w, http.StatusServiceUnavailable, "session_metadata_unavailable", "")
+		return
+	}
+	realmName, serverLabel, sessionName := r.PathValue("realm"), r.PathValue("server"), r.PathValue("name")
+	if !s.hasRealm(realmName) {
+		writeAgentError(w, http.StatusNotFound, "realm_not_found", "")
+		return
+	}
+	var req struct {
+		ExpectedSessionID string  `json:"expected_session_id,omitempty"`
+		ExpectedRevision  *uint64 `json:"expected_revision,omitempty"`
+		Role              *string `json:"role,omitempty"`
+		Note              *string `json:"note,omitempty"`
+		Protected         *bool   `json:"protected,omitempty"`
+	}
+	if err := decodeBoundedJSON(w, r, 8<<10, &req); err != nil {
+		writeAgentError(w, http.StatusBadRequest, "invalid_request", "malformed JSON body")
+		return
+	}
+	var auth *proto.Authority
+	if target, status, code := s.resolveAgentSessionByIDOrName(r.Context(), realmName, serverLabel, sessionName, req.ExpectedSessionID); code == "" {
+		a := target.session.Authority
+		auth = &a
+		sessionName = target.session.Name
+	} else if req.ExpectedSessionID != "" {
+		writeAgentError(w, status, code, "")
+		return
+	}
+	// Agent API passes allowUnlock=false: agents may lock a session but may
+	// never turn protected off.
+	rec, err := s.sessionMetadata.put(realmName, serverLabel, sessionName, auth, req.ExpectedRevision, req.Role, req.Note, req.Protected, false)
+	if err != nil {
+		switch {
+		case errors.Is(err, errSessionProtectedUnlockDenied):
+			writeAgentError(w, http.StatusForbidden, "session_protected", "only the browser UI can unlock a protected session")
+		case errors.Is(err, errSessionMetadataConflict):
+			writeAgentJSON(w, http.StatusConflict, map[string]any{"error": "revision_conflict", "current": rec})
+		case errors.Is(err, errSessionMetadataValidation):
+			writeAgentError(w, http.StatusBadRequest, "invalid_request", "")
+		case errors.Is(err, errSessionMetadataFull):
+			writeAgentError(w, http.StatusInsufficientStorage, "store_full", "")
+		default:
+			writeAgentError(w, http.StatusServiceUnavailable, "session_metadata_unavailable", "")
+		}
+		return
+	}
+	if req.Protected != nil && *req.Protected {
+		s.agentActivity.bumpHumanEpoch()
+		s.agentActivity.waitSessionWritesSettled(s.activityKeysForSession(realmName, serverLabel, sessionName, auth)...)
+	}
+	writeAgentJSON(w, http.StatusOK, rec)
+}
+
+func (s *Server) agentCreateSession(w http.ResponseWriter, r *http.Request) {
+	if !jsonContentType(r) {
+		writeAgentError(w, http.StatusBadRequest, "invalid_request", "content-type must be application/json")
+		return
+	}
+	var req struct {
+		Realm  string `json:"realm"`
+		Server string `json:"server"`
+		Name   string `json:"name"`
+	}
+	if err := decodeBoundedJSON(w, r, 4<<10, &req); err != nil {
+		writeAgentError(w, http.StatusBadRequest, "invalid_request", "malformed JSON body")
+		return
+	}
+	var realm config.Realm
+	found := false
+	for _, candidate := range s.cfg.Realms {
+		if candidate.Name == req.Realm {
+			realm, found = candidate, true
+			break
+		}
+	}
+	if !found || req.Server == "" || req.Name == "" {
+		writeAgentError(w, http.StatusBadRequest, "invalid_request", "realm, server, and name are required")
+		return
+	}
+	code, createdID, err := requestRealmSession(realm, req.Server, req.Name)
+	if err != nil {
+		writeAgentError(w, http.StatusServiceUnavailable, "broker_unavailable", "")
+		return
+	}
+	if code != "" {
+		writeAgentError(w, createSessionStatus(code), code, "")
+		return
+	}
+	frontLogf("component=frontdoor event=agent_create_session peer=%q realm=%q server=%q session=%q", agentCallerLabel(r), realm.Name, req.Server, req.Name)
+	writeAgentJSON(w, http.StatusCreated, map[string]string{
+		"realm":      realm.Name,
+		"server":     req.Server,
+		"name":       req.Name,
+		"session_id": createdID,
+	})
+}
+
+func (s *Server) agentListClipboard(w http.ResponseWriter, r *http.Request) {
+	if s.snippetErr != nil || s.snippets == nil {
+		writeAgentError(w, http.StatusServiceUnavailable, "clipboard_unavailable", "")
+		return
+	}
+	writeAgentJSON(w, http.StatusOK, map[string]any{
+		"version": snippetStoreVersion,
+		"items":   s.snippets.list(),
+	})
+}
+
+func (s *Server) agentCreateClipboard(w http.ResponseWriter, r *http.Request) {
+	if !jsonContentType(r) {
+		writeAgentError(w, http.StatusBadRequest, "invalid_request", "content-type must be application/json")
+		return
+	}
+	if s.snippetErr != nil || s.snippets == nil {
+		writeAgentError(w, http.StatusServiceUnavailable, "clipboard_unavailable", "")
+		return
+	}
+	var req struct {
+		Kind   string `json:"kind,omitempty"`
+		Label  string `json:"label,omitempty"`
+		Body   string `json:"body"`
+		Pinned bool   `json:"pinned,omitempty"`
+		Origin string `json:"origin,omitempty"`
+	}
+	if err := decodeBoundedJSON(w, r, snippetBodyMaxBytes+4096, &req); err != nil {
+		if errors.Is(err, errRequestTooLarge) {
+			writeAgentError(w, http.StatusRequestEntityTooLarge, "request_too_large", "")
+		} else {
+			writeAgentError(w, http.StatusBadRequest, "invalid_request", "malformed JSON body")
+		}
+		return
+	}
+	kind := req.Kind
+	if kind == "" {
+		if req.Label != "" {
+			kind = snippetKindSnippet
+		} else {
+			kind = snippetKindClip
+		}
+	}
+	origin := strings.TrimSpace(req.Origin)
+	if origin == "" {
+		origin = "agent"
+	}
+	rec, err := s.snippets.create(kind, req.Label, req.Body, req.Pinned, origin)
+	if err != nil {
+		switch {
+		case errors.Is(err, errSnippetTooLarge):
+			writeAgentError(w, http.StatusRequestEntityTooLarge, "body_too_large", "")
+		case errors.Is(err, errSnippetStoreFull):
+			writeAgentError(w, http.StatusInsufficientStorage, "store_full", "")
+		case errors.Is(err, errSnippetValidation):
+			writeAgentError(w, http.StatusBadRequest, "invalid_request", "")
+		default:
+			writeAgentError(w, http.StatusServiceUnavailable, "clipboard_unavailable", "")
+		}
+		return
+	}
+	writeAgentJSON(w, http.StatusCreated, rec)
+}
+
+func (s *Server) activityKeysForSession(realm, server, name string, auth *proto.Authority) []string {
+	keys := make([]string, 0, 3)
+	if auth != nil && auth.Valid() {
+		keys = append(keys, "inc:"+authorityKey(*auth))
+		if auth.SessionID != "" {
+			keys = append(keys, sessionMetadataKey(realm, server, auth.SessionID))
+		}
+	}
+	if name != "" {
+		keys = append(keys, sessionMetadataKey(realm, server, name))
+	}
+	return keys
+}
+
+func (s *Server) sessionActivityForSession(realm, server, name string, auth *proto.Authority) sessionActivityStatus {
+	return s.sessionActivityForKeys(s.activityKeysForSession(realm, server, name, auth)...)
+}
+
+func (s *Server) sessionActivityForKeys(keys ...string) sessionActivityStatus {
+	var merged sessionActivityStatus
+	for _, key := range keys {
+		st := s.agentActivity.statusKey(key)
+		if merged.AgentActive == nil {
+			merged.AgentActive = st.AgentActive
+		}
+		merged.HumanActive = merged.HumanActive || st.HumanActive
+		merged.HumanPaused = merged.HumanPaused || st.HumanPaused
+		if st.PausedUntil > merged.PausedUntil {
+			merged.PausedUntil = st.PausedUntil
+		}
+	}
+	return merged
+}
+
+func (s *Server) checkAgentWriteAllowedKeys(keys ...string) (bool, int64) {
+	allowed := true
+	var maxRetry int64
+	for _, key := range keys {
+		ok, retry := s.agentActivity.checkAgentWriteAllowedKey(key)
+		if !ok {
+			allowed = false
+			if retry > maxRetry {
+				maxRetry = retry
+			}
+		}
+	}
+	return allowed, maxRetry
+}
+
+var namedAgentKeys = map[string][]byte{
+	"enter":     {'\r'},
+	"return":    {'\r'},
+	"tab":       {'\t'},
+	"escape":    {0x1b},
+	"esc":       {0x1b},
+	"backspace": {0x7f},
+	"space":     {' '},
+	"up":        []byte("\x1b[A"),
+	"down":      []byte("\x1b[B"),
+	"right":     []byte("\x1b[C"),
+	"left":      []byte("\x1b[D"),
+	"home":      []byte("\x1b[H"),
+	"end":       []byte("\x1b[F"),
+	"pageup":    []byte("\x1b[5~"),
+	"pagedown":  []byte("\x1b[6~"),
+	"delete":    []byte("\x1b[3~"),
+	"ctrl-a":    {0x01},
+	"ctrl-b":    {0x02},
+	"ctrl-c":    {0x03},
+	"ctrl-d":    {0x04},
+	"ctrl-e":    {0x05},
+	"ctrl-k":    {0x0b},
+	"ctrl-l":    {0x0c},
+	"ctrl-r":    {0x12},
+	"ctrl-u":    {0x15},
+	"ctrl-w":    {0x17},
+	"ctrl-z":    {0x1a},
+}
+
+func encodeAgentInputBytes(text string, keys []string, enter bool) ([]byte, error) {
+	if !utf8.ValidString(text) {
+		return nil, errors.New("text must be valid UTF-8")
+	}
+	if len(keys) > 64 {
+		return nil, errors.New("too many keys")
+	}
+	var buf bytes.Buffer
+	if text != "" {
+		buf.WriteString(text)
+	}
+	for _, key := range keys {
+		norm := strings.ToLower(strings.TrimSpace(key))
+		seq, ok := namedAgentKeys[norm]
+		if !ok {
+			return nil, fmt.Errorf("unsupported key %q", key)
+		}
+		buf.Write(seq)
+	}
+	if enter {
+		buf.WriteByte('\r')
+	}
+	if buf.Len() == 0 {
+		return nil, errors.New("input must contain text, keys, or enter=true")
+	}
+	if buf.Len() > proto.MaxAgentInputBytes {
+		return nil, fmt.Errorf("encoded input exceeds %d bytes", proto.MaxAgentInputBytes)
+	}
+	return buf.Bytes(), nil
+}
+
+func trimTrailingEmptyLines(lines []string) []string {
+	end := len(lines)
+	for end > 0 && strings.TrimSpace(lines[end-1]) == "" {
+		end--
+	}
+	if end == 0 {
+		return []string{}
+	}
+	out := make([]string, end)
+	copy(out, lines[:end])
+	return out
+}
+
+// stripANSIText strips CSI, OSC, DCS/APC/PM/SOS, and two-byte ESC sequences
+// along with non-whitespace C0/C1 control characters, leaving clean plain text
+// suitable for LLM consumption and wait matching.
+func stripANSIText(in string) string {
+	var out strings.Builder
+	out.Grow(len(in))
+	for i := 0; i < len(in); {
+		if in[i] != 0x1b {
+			c := in[i]
+			if c >= 0x20 && c != 0x7f || c == '\n' || c == '\t' {
+				out.WriteByte(c)
+			}
+			i++
+			continue
+		}
+		i++
+		if i >= len(in) {
+			break
+		}
+		switch in[i] {
+		case '[':
+			i++
+			for i < len(in) && (in[i] < 0x40 || in[i] > 0x7e) {
+				i++
+			}
+			if i < len(in) {
+				i++
+			}
+		case ']', 'P', 'X', '^', '_':
+			i++
+			for i < len(in) {
+				if in[i] == 0x07 {
+					i++
+					break
+				}
+				if in[i] == 0x1b && i+1 < len(in) && in[i+1] == '\\' {
+					i += 2
+					break
+				}
+				i++
+			}
+		default:
+			for i < len(in) && in[i] >= 0x20 && in[i] <= 0x2f {
+				i++
+			}
+			if i < len(in) {
+				i++
+			}
+		}
+	}
+	return strings.Map(func(r rune) rune {
+		if r >= 0x80 && r <= 0x9f {
+			return -1
+		}
+		return r
+	}, strings.ToValidUTF8(out.String(), ""))
+}

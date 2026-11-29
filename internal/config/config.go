@@ -167,9 +167,25 @@ func (i *Ingress) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+// AgentAPI opts a front door in to an additional local AF_UNIX HTTP listener
+// serving /api/agent/v1/... to local processes whose kernel SO_PEERCRED UID is
+// in AllowedUIDs. Absent or disabled leaves only the Tailscale ingress active.
+type AgentAPI struct {
+	Enabled        bool     `json:"enabled"`
+	SocketPath     string   `json:"socket_path,omitempty"`
+	AllowedUIDs    []uint32 `json:"allowed_uids,omitempty"`
+	MaxConnections int      `json:"max_connections,omitempty"`
+}
+
+// DefaultAgentSocketPath is the default local AF_UNIX socket path for AgentAPI
+// when rendered from a host manifest. It lives in its own directory outside the
+// front's exact-0700 state and ingress runtime directories.
+const DefaultAgentSocketPath = "/var/lib/persea-terminal-agent/agent.sock"
+
 type Front struct {
-	Ingress        Ingress `json:"ingress"`
-	Realms         []Realm `json:"realms"`
+	Ingress        Ingress   `json:"ingress"`
+	AgentAPI       *AgentAPI `json:"agent_api,omitempty"`
+	Realms         []Realm   `json:"realms"`
 	AliasStorePath string  `json:"alias_store_path"`
 	// PreferencesStorePath holds per-operator preferences (theme, font size,
 	// default session). Optional: an absent path leaves the store unconfigured
@@ -507,6 +523,9 @@ func LoadFront(path string) (Front, error) {
 	if err := validateIngress(c.Ingress); err != nil {
 		return c, err
 	}
+	if err := validateAgentAPI(c.AgentAPI, c.Ingress, uint32(os.Geteuid())); err != nil {
+		return c, err
+	}
 	if c.AliasStorePath == "" || !filepath.IsAbs(c.AliasStorePath) || filepath.Clean(c.AliasStorePath) != c.AliasStorePath {
 		return c, fmt.Errorf("alias_store_path must be a clean absolute path")
 	}
@@ -532,6 +551,9 @@ func LoadFront(path string) (Front, error) {
 		c.ImageStagingRoot = DefaultImageStagingRoot
 	} else if !validImageStagingRoot(c.ImageStagingRoot) {
 		return c, fmt.Errorf("image_staging_root must be a clean absolute path outside %s", strings.Join(forbiddenImageStagingParents, ", "))
+	}
+	if c.AgentAPI != nil && c.AgentAPI.Enabled && pathOverlaps(filepath.Dir(c.AgentAPI.SocketPath), c.ImageStagingRoot) {
+		return c, fmt.Errorf("agent_api.socket_path must not overlap image_staging_root")
 	}
 	if c.ImageUploadMaxBytes != 0 && (c.ImageUploadMaxBytes < 1<<20 || c.ImageUploadMaxBytes > proto.MaxImage) {
 		return c, fmt.Errorf("image_upload_max_bytes must be zero or between %d and %d", 1<<20, proto.MaxImage)
@@ -571,7 +593,7 @@ const DefaultImageStagingRoot = "/var/lib/persea-terminal-staging"
 // forbiddenImageStagingParents are subtrees an image staging root may never
 // live under (or be): the front's exact-0700 state directory, the
 // world-writable ephemeral tree, and the read-only install root.
-var forbiddenImageStagingParents = []string{"/var/lib/persea-terminal", "/tmp", "/opt/persea-terminal"}
+var forbiddenImageStagingParents = []string{"/var/lib/persea-terminal", "/var/lib/persea-terminal-agent", "/tmp", "/opt/persea-terminal"}
 
 func validImageStagingRoot(root string) bool {
 	if root == "" || root == "/" || !filepath.IsAbs(root) ||
@@ -623,6 +645,58 @@ const ProductionSocketPath = "/run/persea-terminal/front.sock"
 func Hermetic(i Ingress, effectiveUID uint32) bool {
 	return effectiveUID != 0 && i.PeerUID == effectiveUID &&
 		i.SocketPath != ProductionSocketPath && isLoopbackAuthority(i.CanonicalHost)
+}
+
+func pathOverlaps(a, b string) bool {
+	if a == "" || b == "" {
+		return false
+	}
+	ca, cb := filepath.Clean(a), filepath.Clean(b)
+	if ca == cb {
+		return true
+	}
+	return strings.HasPrefix(ca, cb+string(filepath.Separator)) || strings.HasPrefix(cb, ca+string(filepath.Separator))
+}
+
+func validateAgentAPI(a *AgentAPI, ingress Ingress, effectiveUID uint32) error {
+	if a == nil {
+		return nil
+	}
+	if !a.Enabled {
+		if a.SocketPath != "" || len(a.AllowedUIDs) != 0 || a.MaxConnections != 0 {
+			return fmt.Errorf("disabled agent_api must not carry authority")
+		}
+		return nil
+	}
+	if a.SocketPath == "" || !filepath.IsAbs(a.SocketPath) || filepath.Clean(a.SocketPath) != a.SocketPath || len(a.SocketPath) > 107 {
+		return fmt.Errorf("invalid agent_api.socket_path")
+	}
+	if a.SocketPath == ProductionSocketPath || a.SocketPath == ingress.SocketPath {
+		return fmt.Errorf("agent_api.socket_path must not reuse ingress socket")
+	}
+	if strings.HasPrefix(a.SocketPath, "/var/lib/persea-terminal/") || strings.HasPrefix(a.SocketPath, "/run/persea-terminal/") {
+		return fmt.Errorf("agent_api.socket_path must live outside front 0700 directories")
+	}
+	if ingress.PeerUIDConfigured && !Hermetic(ingress, effectiveUID) && a.SocketPath != DefaultAgentSocketPath {
+		return fmt.Errorf("production agent_api.socket_path must be %s", DefaultAgentSocketPath)
+	}
+	if len(a.AllowedUIDs) == 0 || len(a.AllowedUIDs) > 32 {
+		return fmt.Errorf("agent_api.allowed_uids must contain 1 to 32 entries")
+	}
+	seen := make(map[uint32]bool, len(a.AllowedUIDs))
+	for _, uid := range a.AllowedUIDs {
+		if uid == 0 || seen[uid] {
+			return fmt.Errorf("agent_api.allowed_uids must contain unique non-root UIDs")
+		}
+		seen[uid] = true
+	}
+	if a.MaxConnections == 0 {
+		a.MaxConnections = 16
+	}
+	if a.MaxConnections < 1 || a.MaxConnections > 64 {
+		return fmt.Errorf("invalid agent_api.max_connections")
+	}
+	return nil
 }
 
 func validateIngress(i Ingress) error {

@@ -27,6 +27,7 @@ export const DIVIDER_NUDGE_STEP = 5;
 // (internal/frontdoor/alias_store.go normalizeAlias) and fragment labels
 // (ui/src/app.ts labelFromFragment).
 export const SESSION_LABEL_MAX_LENGTH = 128;
+export const WORKSPACE_ROLE_MAX_LENGTH = 64;
 
 export type SplitDirection = "row" | "column";
 export type OnMissing = "offer" | "create" | "skip";
@@ -34,7 +35,7 @@ export const ON_MISSING_DEFAULT: OnMissing = "offer";
 export const ON_MISSING_VALUES: readonly OnMissing[] = Object.freeze(["offer", "create", "skip"]);
 
 export type SessionSelector = Readonly<{ realm: string; server: string; name: string }>;
-export type WorkspaceLeaf = Readonly<{ kind: "leaf"; session: SessionSelector; onMissing: OnMissing; aliasHint?: string }>;
+export type WorkspaceLeaf = Readonly<{ kind: "leaf"; session: SessionSelector; onMissing: OnMissing; aliasHint?: string; role?: string }>;
 export type WorkspaceSplit = Readonly<{ kind: "split"; direction: SplitDirection; weights: readonly number[]; children: readonly WorkspaceNode[] }>;
 export type WorkspaceNode = WorkspaceLeaf | WorkspaceSplit;
 export type NodePath = readonly number[];
@@ -42,7 +43,7 @@ export type LeafEntry = Readonly<{ path: NodePath; leaf: WorkspaceLeaf; key: str
 
 export type WorkspaceRefusal =
   | Readonly<{ code: "malformed"; path: string; detail: string }>
-  | Readonly<{ code: "invalid_session"; path: string; field: "realm" | "server" | "name" | "alias_hint"; detail: string }>
+  | Readonly<{ code: "invalid_session"; path: string; field: "realm" | "server" | "name" | "alias_hint" | "role"; detail: string }>
   | Readonly<{ code: "split_arity"; path: string; count: number }>
   | Readonly<{ code: "weights_mismatch"; path: string }>
   | Readonly<{ code: "weight_out_of_range"; path: string; weight: number }>
@@ -99,8 +100,25 @@ export function sessionLabelProblem(value: unknown): string | undefined {
   return undefined;
 }
 
-export function leaf(session: SessionSelector, onMissing: OnMissing = ON_MISSING_DEFAULT, aliasHint?: string): WorkspaceLeaf {
-  return Object.freeze({ kind: "leaf", session: Object.freeze({ ...session }), onMissing, ...(aliasHint !== undefined ? { aliasHint } : {}) });
+export function workspaceRoleProblem(value: unknown): string | undefined {
+  if (typeof value !== "string") return "must be a string";
+  if (value.length === 0) return "must be nonempty";
+  const scalars = unicodeScalars(value);
+  if (scalars === undefined) return "must contain only Unicode scalar values";
+  if (unicodeWhitespace(scalars[0]!) || unicodeWhitespace(scalars[scalars.length - 1]!)) return "must not carry leading or trailing whitespace";
+  if (scalars.length > WORKSPACE_ROLE_MAX_LENGTH) return `must be at most ${WORKSPACE_ROLE_MAX_LENGTH} characters`;
+  if (scalars.some(unicodeControl) || /\p{Cf}/u.test(value)) return "must not contain control or format characters";
+  return undefined;
+}
+
+export function leaf(session: SessionSelector, onMissing: OnMissing = ON_MISSING_DEFAULT, aliasHint?: string, role?: string): WorkspaceLeaf {
+  return Object.freeze({
+    kind: "leaf",
+    session: Object.freeze({ ...session }),
+    onMissing,
+    ...(aliasHint !== undefined ? { aliasHint } : {}),
+    ...(role !== undefined ? { role } : {}),
+  });
 }
 export function split(direction: SplitDirection, children: readonly WorkspaceNode[], weights?: readonly number[]): WorkspaceSplit {
   return Object.freeze({ kind: "split", direction, weights: Object.freeze([...(weights ?? children.map(() => 1))]), children: Object.freeze([...children]) });
@@ -156,6 +174,10 @@ export function validateWorkspaceTree(root: WorkspaceNode): WorkspaceResult<read
       if (node.aliasHint !== undefined) {
         const problem = sessionLabelProblem(node.aliasHint);
         if (problem) return { code: "invalid_session", path: label, field: "alias_hint", detail: `alias_hint ${problem}` };
+      }
+      if (node.role !== undefined) {
+        const problem = workspaceRoleProblem(node.role);
+        if (problem) return { code: "invalid_session", path: label, field: "role", detail: `role ${problem}` };
       }
       leaves += 1;
       if (leaves > PANE_CAP) return { code: "pane_cap_exceeded", count: leaves, cap: PANE_CAP };
@@ -264,7 +286,15 @@ export function setLeafAliasHint(root: WorkspaceNode, path: NodePath, aliasHint:
   const target = nodeAt(root, path);
   if (target === undefined) return refuse({ code: "path_not_found", path: pathLabel(path) });
   if (target.kind !== "leaf") return refuse({ code: "wrong_node_kind", path: pathLabel(path), expected: "leaf" });
-  const replacement = leaf(target.session, target.onMissing, aliasHint);
+  const replacement = leaf(target.session, target.onMissing, aliasHint, target.role);
+  return validated(replaceAt(root, path, replacement));
+}
+
+export function setLeafRole(root: WorkspaceNode, path: NodePath, role: string | undefined): WorkspaceResult<WorkspaceNode> {
+  const target = nodeAt(root, path);
+  if (target === undefined) return refuse({ code: "path_not_found", path: pathLabel(path) });
+  if (target.kind !== "leaf") return refuse({ code: "wrong_node_kind", path: pathLabel(path), expected: "leaf" });
+  const replacement = leaf(target.session, target.onMissing, target.aliasHint, role);
   return validated(replaceAt(root, path, replacement));
 }
 
@@ -329,7 +359,7 @@ export function replaceLeafSession(root: WorkspaceNode, path: NodePath, session:
   const target = nodeAt(root, path);
   if (target === undefined) return refuse({ code: "path_not_found", path: pathLabel(path) });
   if (target.kind !== "leaf") return refuse({ code: "wrong_node_kind", path: pathLabel(path), expected: "leaf" });
-  return validated(replaceAt(root, path, leaf(session, target.onMissing, target.aliasHint)));
+  return validated(replaceAt(root, path, leaf(session, target.onMissing, target.aliasHint, target.role)));
 }
 
 export type WorkspaceLayoutPreset = "side-by-side" | "stacked" | "main-stack" | "grid";
@@ -436,14 +466,20 @@ export function nudgeDivider(root: WorkspaceNode, path: NodePath, divider: numbe
 // keys; strict — unknown fields and unknown kinds fail closed, mirroring the
 // alias store's DisallowUnknownFields walker).
 
-export type SerializedLeaf = Readonly<{ kind: "leaf"; session: SessionSelector; on_missing: OnMissing; alias_hint?: string }>;
+export type SerializedLeaf = Readonly<{ kind: "leaf"; session: SessionSelector; on_missing: OnMissing; alias_hint?: string; role?: string }>;
 export type SerializedSplit = Readonly<{ kind: "split"; direction: SplitDirection; weights: readonly number[]; children: readonly SerializedNode[] }>;
 export type SerializedNode = SerializedLeaf | SerializedSplit;
 export type SerializedWorkspace = Readonly<{ version: typeof WORKSPACE_STORE_VERSION; root: SerializedNode }>;
 
 export function serializeWorkspaceTree(node: WorkspaceNode): SerializedNode {
   if (node.kind === "leaf") {
-    return Object.freeze({ kind: "leaf", session: Object.freeze({ realm: node.session.realm, server: node.session.server, name: node.session.name }), on_missing: node.onMissing, ...(node.aliasHint !== undefined ? { alias_hint: node.aliasHint } : {}) });
+    return Object.freeze({
+      kind: "leaf",
+      session: Object.freeze({ realm: node.session.realm, server: node.session.server, name: node.session.name }),
+      on_missing: node.onMissing,
+      ...(node.aliasHint !== undefined ? { alias_hint: node.aliasHint } : {}),
+      ...(node.role !== undefined ? { role: node.role } : {}),
+    });
   }
   return Object.freeze({ kind: "split", direction: node.direction, weights: Object.freeze([...node.weights]), children: Object.freeze(node.children.map(serializeWorkspaceTree)) });
 }
@@ -464,7 +500,7 @@ function parseNode(value: unknown, path: NodePath): WorkspaceResult<WorkspaceNod
   if (value === null || typeof value !== "object" || Array.isArray(value)) return refuse({ code: "malformed", path: label, detail: "node must be an object" });
   const kind = (value as Record<string, unknown>).kind;
   if (kind === "leaf") {
-    const record = objectKeys(value, label, ["kind", "session", "on_missing", "alias_hint"]);
+    const record = objectKeys(value, label, ["kind", "session", "on_missing", "alias_hint", "role"]);
     if (!record.ok) return record;
     const session = objectKeys(record.value.session, `${label}.session`, ["realm", "server", "name"]);
     if (!session.ok) return session;
@@ -479,7 +515,12 @@ function parseNode(value: unknown, path: NodePath): WorkspaceResult<WorkspaceNod
       const problem = sessionLabelProblem(aliasHint);
       if (problem) return refuse({ code: "invalid_session", path: label, field: "alias_hint", detail: `alias_hint ${problem}` });
     }
-    return ok(leaf({ realm: session.value.realm as string, server: session.value.server as string, name: session.value.name as string }, onMissing as OnMissing, aliasHint as string | undefined));
+    const role = record.value.role;
+    if (role !== undefined) {
+      const problem = workspaceRoleProblem(role);
+      if (problem) return refuse({ code: "invalid_session", path: label, field: "role", detail: `role ${problem}` });
+    }
+    return ok(leaf({ realm: session.value.realm as string, server: session.value.server as string, name: session.value.name as string }, onMissing as OnMissing, aliasHint as string | undefined, role as string | undefined));
   }
   if (kind === "split") {
     const record = objectKeys(value, label, ["kind", "direction", "weights", "children"]);

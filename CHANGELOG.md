@@ -4,6 +4,24 @@ Notable user-facing changes are recorded here. Releases use [Semantic Versioning
 
 ## Unreleased
 
+## 0.1.29 — 2026-11-29
+
+### Added
+
+- **Built-in Agent API and CLI (`persea-terminal agent`):** Added a native `/api/agent/v1/...` HTTP API and matching `persea-terminal agent` CLI subcommand inside the existing `persea-terminal` binary (no extra daemon or MCP server). Supports `overview` / `find`, saved `workflows` CRUD, read-only pane `snapshot` (plain or ANSI), bounded server-side `wait` (pinned to the initial session incarnation; substring, regex, command change, or output idle), atomic guarded `input` delivered via `tmux source-file -` stdin (never exposing input bytes in process arguments, rejecting synchronized/copy-mode/dead/input-off/moved panes, honoring `expect_command` and `expect_normal_screen`, reporting `504 delivery_unknown` if confirmation is lost after dispatch, zero resize, payload-free audit logging), session metadata (`role`, `note`, `protected`), policy-gated session `create`, and shared `clipboard`. Works over the existing Tailscale HTTPS + CSRF boundary out of the box (HTTPS required for non-loopback `--url`, redirects disabled) and optionally over a local `AF_UNIX` socket (`/var/lib/persea-terminal-agent/agent.sock`, `SO_PEERCRED` UID allowlist, browser-only routes unmounted) when enabled via `front.agent_api` in `/etc/persea-terminal/host.json`.
+- **Dashboard workflow context, session protection, and human-wins takeover:**
+  - Extended saved workspaces with optional `description`, lowercase `tags`, and per-pane leaf `role` metadata stored in a rollback-safe sibling `workspace-metadata.json` sidecar (leaving `workspaces.json` strictly v1-compatible for rollback), editable on Dashboard workspace cards without discarding unrelated drafts and preserved on duplication.
+  - Surfaced live `pane_command` (`#{pane_current_command}`) and `pane_path` (`#{pane_current_path}`) via sentinel-framed reads in session inventory and Dashboard **Session information**, along with durable incarnation-bound per-session `role`, `note`, and **Protect from agents (read-only)** controls (`session-metadata.json`, surviving tmux renames, failing closed on store errors, and submitting dirty fields with revision preconditions).
+  - Added live **Agent active** badges with one-click **Take over** / **Resume agents** controls (`/api/agent-takeover`), per-session write serialization so takeover/protection waits for in-flight agent writes to settle, and immediate 10-second agent-write quiet windows on any human WebSocket keystroke (`409 human_active`).
+
+### Changed
+
+- **Faster cold-open history loading:** Added two-phase immutable named-buffer tmux checkpoints on active unified sessions (with exact FIFO retention boundaries, incremental DECSET 2004/1004 tracking, and per-client `HistoryLimit` trimming), an explicit compacted wire discriminator on admission `PREPARE`, client-side initial backlog write coalescing with deferred scroll sync until `MODE`, and smooth adaptive front-door flow windowing (`128 KiB`–`192 KiB` on fast ACKs, snapping back to `128 KiB` on slow links).
+
+### Testing notes
+
+- Verified full Go race suite (`CGO_ENABLED=1 CC=/usr/bin/clang go test -race ./internal/... ./cmd/...` under `umask 0022` and `TMPDIR=/tmp`), `go vet ./...`, deploy tooling tests (`host-config-test.py`, `systemd-unit-test.sh`), UI typecheck and unit/contract suites (`npm test`), and Chromium + WebKit browser suites (`test:browser:dashboard`, `test:browser:workspace`, `test:loading-state-browser`, `test:typing-pause-browser`, `test:resume-order-browser`, `test:slow-link-private-stack`, and UI mutant gates).
+
 ## 0.1.28 — 2026-11-28
 
 ### Changed

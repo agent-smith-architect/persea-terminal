@@ -165,6 +165,20 @@ if ((require_active)); then
     "dir:$(persea_path /run/persea-terminal):$PERSEA_FRONT_UID:$PERSEA_GROUP_GID:700"
     "socket:$(persea_path "$PERSEA_FRONT_SOCKET"):$PERSEA_FRONT_UID:$PERSEA_GROUP_GID:600"
   )
+  if python3 -c 'import json,sys; d=json.load(open(sys.argv[1], encoding="utf-8")); a=d.get("agent_api"); sys.exit(0 if isinstance(a, dict) and a.get("enabled") is True else 1)' "$release/config/front.json"; then
+    agent_socket_mode=$(python3 - "$release/config/front.json" "$PERSEA_FRONT_UID" <<'PY'
+import json, sys
+cfg = json.load(open(sys.argv[1], encoding="utf-8")).get("agent_api") or {}
+uids = cfg.get("allowed_uids") or []
+front_uid = int(sys.argv[2])
+print("600" if uids and all(u == front_uid for u in uids) else "660")
+PY
+    )
+    runtime_boundaries+=(
+      "dir:$(persea_path /var/lib/persea-terminal-agent):$PERSEA_FRONT_UID:$PERSEA_GROUP_GID:2710"
+      "socket:$(persea_path /var/lib/persea-terminal-agent/agent.sock):$PERSEA_FRONT_UID:$PERSEA_GROUP_GID:$agent_socket_mode"
+    )
+  fi
   for index in "${!PERSEA_REALM_IDS[@]}"; do
     runtime_mode=2710
     socket_mode=660

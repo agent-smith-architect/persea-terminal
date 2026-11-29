@@ -8,11 +8,13 @@ available across an operator's desktop browsers.
 
 ## Saved model and storage
 
-A saved workspace stores only its display name and a recursive split tree whose
-leaves name sessions by selector (`realm`, `server`, `name`), an optional
-`alias_hint`, and an `on_missing` policy (`offer`, `create`, or `skip`). It
-never stores capability handles, tmux session IDs, incarnation keys, or terminal
-geometry.
+A saved workspace stores its display name, optional `description` and `tags`,
+and a recursive split tree whose leaves name sessions by selector (`realm`,
+`server`, `name`), an optional `alias_hint`, an optional `role`, and an
+`on_missing` policy (`offer`, `create`, or `skip`). It never stores capability
+handles, tmux session IDs, incarnation keys, or terminal geometry. Description,
+tags, and pane roles also let the built-in [Agent API and CLI](../docs/agent-api.md)
+locate workflows and sessions by purpose.
 
 - **Store path:** `/var/lib/persea-terminal/workspaces.json` (rendered as
   `workspace_store_path` alongside the front's other owner-only `0700` stores).

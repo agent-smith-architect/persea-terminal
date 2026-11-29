@@ -83,6 +83,19 @@ Session rows share their metadata wording with the terminal's session menu:
   created. Unknown, zero or implausibly future
   values are reported as unknown. The older `activity` field still carries
   session interaction time and remains available in Details.
+- **Command and Directory** inside Session information reflect the active pane's
+  `pane_current_command` and `pane_current_path` from the same `list-sessions`
+  call.
+- **Role, Note, and Protect from agents** inside Session information persist
+  optional operator notes and a read-only agent lock in `session-metadata.json`
+  (`/api/session-metadata`). Only the browser UI can clear a protection lock;
+  agents can read protected sessions but cannot send input or unlock them.
+- **Agent activity and Take over:** while an agent is actively writing to a
+  session, the session row shows an **Agent active** pill with a one-click
+  **Take over** button (`/api/agent-takeover`) that immediately pauses agent
+  writes for that session until the operator clicks **Resume agents** or the
+  pause expires. Any human keystroke in an open terminal also pauses agent
+  writes immediately. See [Agent API and CLI](../docs/agent-api.md).
 
 There is no eight-hour limit. The old **quiet** label used `session_activity`,
 which can remain unchanged while a process continues producing output. In tmux

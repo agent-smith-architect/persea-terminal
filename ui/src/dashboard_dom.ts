@@ -31,6 +31,9 @@ export function preserveFocus(update: () => void): void {
 }
 
 export function hasDraft(root: HTMLElement): boolean {
-  return Array.from(root.querySelectorAll<HTMLInputElement>("input")).some(input => input.value !== input.defaultValue)
+  return Array.from(root.querySelectorAll<HTMLInputElement>("input")).some(input =>
+    input.type === "checkbox" || input.type === "radio"
+      ? input.checked !== input.defaultChecked
+      : input.value !== input.defaultValue)
     || root.querySelector('[data-busy="true"]') !== null;
 }

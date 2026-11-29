@@ -372,6 +372,54 @@ async function workspaceAPIContract(): Promise<void> {
   let refusal: unknown;
   try { await conflict.update({ workspaceId: wire.workspace_id, revision: 2 }, "Ops", leaf({ realm: "r", server: "s", name: "n" })); } catch (error) { refusal = error; }
   assert.ok(refusal instanceof WorkspaceAPIError && refusal.code === "conflict" && refusal.current?.revision === 3, "409 did not preserve the server record without retry");
+
+  // Optional workflow description and tags round-trip cleanly and fail closed on invalid values.
+  const withMeta = parseWorkspaceList({
+    version: 1,
+    items: [{ ...wire, description: "Backend deploy lane", tags: ["backend", "deploy"] }],
+  }).items[0];
+  assert.equal(withMeta.description, "Backend deploy lane");
+  assert.deepEqual([...(withMeta.tags ?? [])], ["backend", "deploy"]);
+  for (const bad of [
+    { ...wire, description: " leading" },
+    { ...wire, description: "bad\u200dformat" },
+    { ...wire, description: "x".repeat(513) },
+    { ...wire, tags: ["UpperCase"] },
+    { ...wire, tags: ["dup", "dup"] },
+    { ...wire, tags: Array.from({ length: 17 }, (_, i) => `t${i}`) },
+  ]) assert.throws(() => parseWorkspaceList({ version: 1, items: [bad] }));
+
+  // Live pane facts, durable session metadata, and active agent leases parse cleanly.
+  const richInventory = parseInventory({
+    realms: [{
+      name: "local",
+      servers: [{
+        label: "private",
+        status: "ok",
+        sessions: [{
+          ...session("local", "private", 1000, "api", "$2", "h2"),
+          pane_command: "node",
+          pane_path: "/srv/app",
+          alternate_screen: true,
+          role: "api-server",
+          note: "Runs local API",
+          protected: true,
+          agent_active: { agent_id: "planner", started_at: 1_700_000_000, last_write_at: 1_700_000_005, expires_at: 1_700_000_025 },
+          human_paused: true,
+        }],
+      }],
+    }],
+    aliases: [],
+  });
+  const richSession = richInventory.realms[0].servers[0].sessions[0];
+  assert.equal(richSession.paneCommand, "node");
+  assert.equal(richSession.panePath, "/srv/app");
+  assert.equal(richSession.alternateScreen, true);
+  assert.equal(richSession.role, "api-server");
+  assert.equal(richSession.note, "Runs local API");
+  assert.equal(richSession.protected, true);
+  assert.equal(richSession.agentActive?.agentId, "planner");
+  assert.equal(richSession.humanPaused, true);
 }
 
 void workspaceAPIContract().then(() => console.log("dashboard tests PASS"), (error) => queueMicrotask(() => { throw error; }));

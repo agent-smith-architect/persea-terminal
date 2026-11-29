@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -16,13 +17,17 @@ var setBrokerDumpability = processprivacy.DisableDumpability
 func main() {
 	if err := run(os.Args[1:]); err != nil {
 		fmt.Fprintln(os.Stderr, err)
+		var exitErr agentExitError
+		if errors.As(err, &exitErr) && exitErr.code > 0 {
+			os.Exit(exitErr.code)
+		}
 		os.Exit(1)
 	}
 }
 
 func run(args []string) error {
 	if len(args) == 0 {
-		return fmt.Errorf("usage: persea-terminal broker|front [flags]")
+		return fmt.Errorf("usage: persea-terminal broker|front|agent [flags]")
 	}
 	switch args[0] {
 	case "broker":
@@ -65,6 +70,8 @@ func run(args []string) error {
 			return err
 		}
 		return frontdoor.Run(cfg, *staticDir)
+	case "agent":
+		return runAgentCommand(args[1:], os.Stdout, os.Stderr)
 	default:
 		return fmt.Errorf("unknown subcommand %q", args[0])
 	}
