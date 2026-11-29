@@ -1,0 +1,70 @@
+name: Setup UI test environment
+description: Installs Node, optional Go/tmux toolchain, npm dependencies, and required Playwright browsers for Persea Terminal UI test lanes.
+
+inputs:
+  browsers:
+    description: Space-separated Playwright browsers to install (e.g. "chromium" or "chromium webkit")
+    required: true
+  needs_go:
+    description: Whether this lane builds or runs Go binaries / tmux ("true" or "false")
+    required: false
+    default: "false"
+
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      with:
+        node-version-file: ui/.nvmrc
+        check-latest: true
+        cache: npm
+        cache-dependency-path: ui/package-lock.json
+    - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+      if: inputs.needs_go == 'true'
+      with:
+        go-version: stable
+        check-latest: true
+        cache: true
+    - if: inputs.needs_go == 'true'
+      shell: bash
+      run: sudo apt-get update && sudo apt-get install -y tmux less clang
+    - name: Package manager
+      shell: bash
+      working-directory: ui
+      run: npm install --global npm@latest && npm --version
+    - name: CI reachability
+      shell: bash
+      working-directory: ui
+      run: node test/ci_reachability.cjs
+    - shell: bash
+      working-directory: ui
+      run: npm ci
+    - name: Install Playwright browsers
+      shell: bash
+      working-directory: ui
+      env:
+        BROWSERS: ${{ inputs.browsers }}
+      run: |
+        read -r -a browser_list <<< "$BROWSERS"
+        npx --no-install playwright install --with-deps "${browser_list[@]}"
+    - name: Browser versions
+      shell: bash
+      working-directory: ui
+      env:
+        BROWSERS: ${{ inputs.browsers }}
+      run: |
+        node <<'NODE'
+        const playwright = require('playwright');
+        console.log(`Playwright ${require('playwright/package.json').version}`);
+        const names = (process.env.BROWSERS || 'chromium webkit').trim().split(/\s+/);
+        (async () => {
+          for (const name of names) {
+            const browser = await playwright[name].launch({ headless: true });
+            try {
+              console.log(`${name} ${browser.version()}`);
+            } finally {
+              await browser.close();
+            }
+          }
+        })().catch(error => { console.error(error); process.exitCode = 1; });
+        NODE

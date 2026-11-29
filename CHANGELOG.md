@@ -12,7 +12,7 @@ Notable user-facing changes are recorded here. Releases use [Semantic Versioning
 - **Faster CI and local deploy velocity:**
   - Isolated disposable Go test tmux servers with `-f /dev/null`, replaced an O(N²) fixture marshal loop in `TestAliasByteLimitEvictsOldestDetachedOnDisk`, and enabled `t.Parallel()` across audited isolated tests in `internal/broker` and `internal/frontdoor`.
   - Deduplicated `deploy/install.sh` to run one `go test -race ./...` pass instead of running the Go test suite twice back-to-back, preserving the clean ephemeral sandbox and full pre-activation test gate with zero persistent build caches.
-  - Balanced the CI browser matrix into parallel shards (`Dashboard Core`/`Flows`, `Terminal Core`/`Slow Link Chromium`/`WebKit`, `Controls Keys`/`Clipboard Chromium`/`WebKit`, `Contracts`, and `Workspace`), parallelized dual-engine runs inside `test:dashboard-redesign-browser`, `test:keybar-repeat-browser`, and `test:width-refit-private-stack`, and scoped per-lane Go/tmux/browser installs strictly to the lanes that use them (keeping `release.yml` and `ci_reachability.cjs` in exact parity).
+  - Sharded the CI browser suites into balanced parallel lanes behind stable required gate jobs (`UI (Dashboard)`, `UI (Terminal)`, `UI (Controls)` plus `UI (Contracts)` and `UI (Workspace)`), parallelized dual-engine runs inside `test:dashboard-redesign-browser`, `test:keybar-repeat-browser`, and `test:width-refit-private-stack`, and scoped per-lane Go/tmux/browser installs strictly to the lanes that use them while keeping `release.yml` and branch rulesets unchanged.
 
 ### Testing notes
 
