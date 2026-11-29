@@ -123,11 +123,14 @@ Do not add `runtime_dir`, storage sizing, or memory limits
 to the host manifest, and never hand-edit generated broker configs or
 units.
 
-Composer image staging is enabled by default for every configured realm.
+Composer file and image staging is enabled by default for every configured realm.
 Set `image_staging: false` on a realm to disable it explicitly. The front's
 `image_upload_max_bytes` defaults to 10 MiB when any realm enables staging;
-an explicit limit must be between 1 MiB and 10 MiB. If every realm disables
-staging, omit the front limit as well. Normalization preserves explicit opt-outs.
+an explicit limit must be between 1 MiB and 10 MiB. An optional
+`file_upload_max_bytes` (between 1 MiB and 32 MiB) sets the maximum size for
+general file and document uploads (`POST /api/session-files`); when omitted,
+general file uploads inherit `image_upload_max_bytes`. If every realm disables
+staging, omit the front limits as well. Normalization preserves explicit opt-outs.
 The renderer derives each staging
 directory as `<staging-root>/<realm-id>` — per-realm paths are never authored
 in the manifest — emits it into the broker config and opens exactly that

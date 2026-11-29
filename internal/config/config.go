@@ -19,7 +19,7 @@ import (
 )
 
 var labelRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$`)
-var imageStagingPathRE = regexp.MustCompile(`^[A-Za-z0-9/_.-]+$`)
+var imageStagingPathRE = regexp.MustCompile(`^(?:/[A-Za-z0-9][A-Za-z0-9_.-]{0,63})+$`)
 
 // MaxConfigBytes bounds front-door and broker configuration reads before decode.
 const MaxConfigBytes = 1 << 20
@@ -211,8 +211,12 @@ type Front struct {
 	// root — it only confines broker-returned staged paths against it.
 	ImageStagingRoot    string `json:"image_staging_root,omitempty"`
 	ImageUploadMaxBytes int    `json:"image_upload_max_bytes,omitempty"`
-	HandleTTLSeconds    int    `json:"handle_ttl_seconds,omitempty"`
-	HandleCapacity      int    `json:"handle_capacity,omitempty"`
+	// FileUploadMaxBytes optionally raises or caps POST /api/session-files
+	// independently of image_upload_max_bytes (up to proto.MaxFile). Zero
+	// inherits image_upload_max_bytes when staging is enabled.
+	FileUploadMaxBytes int `json:"file_upload_max_bytes,omitempty"`
+	HandleTTLSeconds   int `json:"handle_ttl_seconds,omitempty"`
+	HandleCapacity     int `json:"handle_capacity,omitempty"`
 }
 
 func (c Broker) HasFrontUID() bool { return c.FrontUIDConfigured }
@@ -558,6 +562,14 @@ func LoadFront(path string) (Front, error) {
 	if c.ImageUploadMaxBytes != 0 && (c.ImageUploadMaxBytes < 1<<20 || c.ImageUploadMaxBytes > proto.MaxImage) {
 		return c, fmt.Errorf("image_upload_max_bytes must be zero or between %d and %d", 1<<20, proto.MaxImage)
 	}
+	if c.FileUploadMaxBytes != 0 {
+		if c.ImageUploadMaxBytes == 0 {
+			return c, fmt.Errorf("file_upload_max_bytes requires image_upload_max_bytes to be enabled")
+		}
+		if c.FileUploadMaxBytes < 1<<20 || c.FileUploadMaxBytes > proto.MaxFile {
+			return c, fmt.Errorf("file_upload_max_bytes must be zero or between %d and %d", 1<<20, proto.MaxFile)
+		}
+	}
 	seen := map[string]bool{}
 	for _, r := range c.Realms {
 		if !labelRE.MatchString(r.Name) || !validDisplayName(r.DisplayName) || seen[r.Name] || !filepath.IsAbs(r.Socket) || filepath.Clean(r.Socket) != r.Socket || !r.BrokerUIDConfigured {
@@ -596,7 +608,7 @@ const DefaultImageStagingRoot = "/var/lib/persea-terminal-staging"
 var forbiddenImageStagingParents = []string{"/var/lib/persea-terminal", "/var/lib/persea-terminal-agent", "/tmp", "/opt/persea-terminal"}
 
 func validImageStagingRoot(root string) bool {
-	if root == "" || root == "/" || !filepath.IsAbs(root) ||
+	if root == "" || root == "/" || len(root) > 256 || !filepath.IsAbs(root) ||
 		filepath.Clean(root) != root || !imageStagingPathRE.MatchString(root) {
 		return false
 	}

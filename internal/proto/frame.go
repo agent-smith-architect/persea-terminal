@@ -19,12 +19,16 @@ const (
 	// FrameImage carries exactly one staged-image payload: raw bytes, with no
 	// framing of its own.
 	FrameImage FrameType = 0x05
+	// FrameFile carries exactly one staged-file payload: raw bytes, with no
+	// framing of its own.
+	FrameFile FrameType = 0x06
 
 	MaxControl    = 64 * 1024
 	MaxData       = 32 * 1024
 	MaxInput      = 8 * 1024
 	MaxAttachment = 16 << 20
 	MaxImage      = 10 << 20
+	MaxFile       = 32 << 20
 )
 
 var ErrInvalidFrame = errors.New("invalid frame")
@@ -46,6 +50,8 @@ func limitFor(t FrameType) (uint32, bool) {
 		return MaxAttachment, true
 	case FrameImage:
 		return MaxImage, true
+	case FrameFile:
+		return MaxFile, true
 	default:
 		return 0, false
 	}

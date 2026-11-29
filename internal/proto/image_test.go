@@ -165,3 +165,44 @@ func TestImageControlFieldTypesRemainStrict(t *testing.T) {
 		}
 	}
 }
+
+func TestFileFrameContractConstantsAndValidation(t *testing.T) {
+	if FrameFile != FrameType(0x06) {
+		t.Fatalf("FrameFile = 0x%02x, want 0x06", FrameFile)
+	}
+	if MaxFile != 32<<20 {
+		t.Fatalf("MaxFile = %d, want %d", MaxFile, 32<<20)
+	}
+	limit, ok := limitFor(FrameFile)
+	if !ok || limit != uint32(MaxFile) {
+		t.Fatalf("limitFor(FrameFile) = (%d, %t), want (%d, true)", limit, ok, MaxFile)
+	}
+
+	var wire bytes.Buffer
+	payload := []byte("%PDF-1.7\nhello\n")
+	if err := WriteFrame(&wire, FrameFile, payload); err != nil {
+		t.Fatalf("WriteFrame(FrameFile): %v", err)
+	}
+	got, err := ReadFrame(&wire)
+	if err != nil || got.Type != FrameFile || !bytes.Equal(got.Payload, payload) {
+		t.Fatalf("FrameFile round trip failed: got=%+v err=%v", got, err)
+	}
+
+	var oversize [5]byte
+	oversize[0] = byte(FrameFile)
+	binary.BigEndian.PutUint32(oversize[1:], uint32(MaxFile+1))
+	if _, err := ReadFrame(bytes.NewReader(oversize[:])); !errors.Is(err, ErrInvalidFrame) {
+		t.Fatalf("ReadFrame oversize FrameFile err=%v, want ErrInvalidFrame", err)
+	}
+
+	for _, valid := range []string{"", ".pdf", ".docx", ".xlsx", ".txt", ".c", ".0", ".abcdefghijkl", ".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst", ".tar.lz4"} {
+		if !ValidStagedFileExtension(valid) {
+			t.Fatalf("ValidStagedFileExtension(%q) = false, want true", valid)
+		}
+	}
+	for _, invalid := range []string{".", "..", "pdf", ".PDF", ".a/b", ".a\\b", "../pdf", ".a b", ".pdf;id", ".abcdefghijklm", ".tar.zip", ".foo.bar", ".a-b", ".a_b", ".\x00"} {
+		if ValidStagedFileExtension(invalid) {
+			t.Fatalf("ValidStagedFileExtension(%q) = true, want false", invalid)
+		}
+	}
+}

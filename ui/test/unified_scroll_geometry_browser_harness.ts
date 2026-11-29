@@ -3,7 +3,13 @@
 // questions the shipped page answered wrongly: is everything the grid renders
 // reachable by scrolling, and does the tail still show the live screen? No
 // transcript is fabricated beyond the replay bytes the broker would have sent.
-import { ImageStagingError, type ComposerStagedImage, type ImageStagingFailureKind } from "../src/composer_attachments";
+import {
+  ALLOWED_IMAGE_TYPES,
+  ImageStagingError,
+  extractStagedFileExtension,
+  type ComposerStagedImage,
+  type ImageStagingFailureKind,
+} from "../src/composer_attachments";
 import { UnifiedTerminalPage } from "../src/unified_terminal_page";
 
 const SOURCE = "harness-source";
@@ -771,11 +777,15 @@ function dispatchPaste(text: string | undefined, files: readonly File[]): { defa
   },
   // The file-picker path: files land on the hidden input and change fires,
   // exactly the shape the picker produces.
-  async attachFiles(types: readonly string[]) {
+  async attachFiles(specs: ReadonlyArray<string | Readonly<{ type: string; name: string }>>) {
     const input = document.querySelector<HTMLInputElement>(".persea-unified-composer-dock .attachment-page__composer input[type=file]");
     if (!input) throw new Error("composer file input is absent");
     const data = new DataTransfer();
-    types.forEach((type, index) => data.items.add(syntheticImageFile(type, `picked-${index}.png`)));
+    specs.forEach((spec, index) => {
+      const type = typeof spec === "string" ? spec : spec.type;
+      const name = typeof spec === "string" ? `picked-${index}.png` : spec.name;
+      data.items.add(syntheticImageFile(type, name));
+    });
     input.files = data.files;
     input.dispatchEvent(new Event("change", { bubbles: true }));
     await settle();
@@ -786,12 +796,15 @@ function dispatchPaste(text: string | undefined, files: readonly File[]): { defa
     if (!pending) throw new Error("no pending upload to resolve");
     const serial = (stagedImageSerial += 1);
     const id = String(serial).padStart(32, "0");
+    const isImage = ALLOWED_IMAGE_TYPES.includes(pending.file.type);
+    const ext = isImage ? ".png" : extractStagedFileExtension(pending.file.name, pending.file.type);
+    const prefix = isImage ? "img" : "file";
     pending.resolve(Object.freeze({
       id,
-      path: `/var/lib/persea-terminal-staging/harness/img-${id}.png`,
+      path: `/var/lib/persea-terminal-staging/harness/${prefix}-${id}${ext}`,
       bytes: pending.file.size,
-      mediaType: pending.file.type,
-      expiresAt: "2026-08-20T18:00:00Z",
+      mediaType: pending.file.type || "application/octet-stream",
+      expiresAt: new Date(Date.now() + 6 * 60 * 60 * 1000).toISOString(),
     }));
     await settle();
     return composerImageState();

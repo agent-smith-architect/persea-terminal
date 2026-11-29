@@ -26,6 +26,8 @@ const (
 var (
 	imageFinalName = regexp.MustCompile(`^img-[0-9a-f]{32}\.(png|jpg|gif|webp)$`)
 	imageTempName  = regexp.MustCompile(`^\.img-[0-9a-f]{32}\.tmp$`)
+	fileFinalName  = regexp.MustCompile(`^file-[0-9a-f]{32}(?:\.[a-z0-9]{1,12}|\.tar\.(?:gz|bz2|xz|zst|lz4))?$`)
+	fileTempName   = regexp.MustCompile(`^\.file-[0-9a-f]{32}\.tmp$`)
 )
 
 type imageStager struct {
@@ -182,6 +184,205 @@ func (s *imageStager) stage(declared string, data []byte) proto.Control {
 	}
 }
 
+func validateFileStageControl(payload []byte, control proto.Control) error {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(payload, &fields); err != nil {
+		return err
+	}
+	for field := range fields {
+		switch field {
+		case "type", "bytes", "file_ext":
+		default:
+			return fmt.Errorf("field %q is not allowed for file_stage", field)
+		}
+	}
+	if control.Bytes < 0 || !proto.ValidStagedFileExtension(control.FileExt) {
+		return fmt.Errorf("invalid file_stage")
+	}
+	return nil
+}
+
+func (s *imageStager) reapExpired() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, _, _ = s.reapAndAccount(0, false)
+}
+
+func (s *imageStager) stageFile(ext string, data []byte) proto.Control {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if !proto.ValidStagedFileExtension(ext) {
+		return fileRefused(proto.ImageRefusalUnsupportedType)
+	}
+	incoming := int64(len(data))
+	// Phase 1: reap expired entries and confirm unmanaged files leave enough
+	// room, WITHOUT evicting live managed entries before the write succeeds.
+	if err := s.checkCapacityWithoutLiveEviction(incoming); err != nil {
+		if err == errImageCapacity {
+			return fileRefused(proto.ImageRefusalCapacity)
+		}
+		return fileRefused(proto.ImageRefusalIO)
+	}
+
+	rawID := make([]byte, 16)
+	if n, err := s.randomRead(rawID); err != nil || n != len(rawID) {
+		return fileRefused(proto.ImageRefusalIO)
+	}
+	id := hex.EncodeToString(rawID)
+	tempBase := ".file-" + id + ".tmp"
+	tempPath := filepath.Join(s.dir, tempBase)
+	finalPath := filepath.Join(s.dir, "file-"+id+ext)
+	flags := os.O_CREATE | os.O_EXCL | os.O_WRONLY | syscall.O_NOFOLLOW
+	file, err := s.openFile(tempPath, flags, 0600)
+	if err != nil {
+		return fileRefused(proto.ImageRefusalIO)
+	}
+	failed := true
+	published := false
+	defer func() {
+		if failed {
+			_ = s.removeFile(tempPath)
+			if published {
+				_ = s.removeFile(finalPath)
+			}
+		}
+	}()
+	if n, err := s.writeFile(file, data); err != nil || n != len(data) {
+		_ = s.closeFile(file)
+		return fileRefused(proto.ImageRefusalIO)
+	}
+	if err := s.fileSync(file); err != nil {
+		_ = s.closeFile(file)
+		return fileRefused(proto.ImageRefusalIO)
+	}
+	if err := s.closeFile(file); err != nil {
+		return fileRefused(proto.ImageRefusalIO)
+	}
+	// Phase 2: only after tempPath is durably written, evict oldest managed
+	// files (excluding tempBase) as needed to respect quota before publish.
+	if err := s.evictForPendingTemp(tempBase, incoming); err != nil {
+		if err == errImageCapacity {
+			return fileRefused(proto.ImageRefusalCapacity)
+		}
+		return fileRefused(proto.ImageRefusalIO)
+	}
+	if err := s.renameFile(tempPath, finalPath); err != nil {
+		return fileRefused(proto.ImageRefusalIO)
+	}
+	published = true
+	directory, err := s.openDirectory()
+	if err != nil {
+		return fileRefused(proto.ImageRefusalIO)
+	}
+	if err := s.dirSync(directory); err != nil {
+		_ = s.closeDirectory(directory)
+		return fileRefused(proto.ImageRefusalIO)
+	}
+	if err := s.closeDirectory(directory); err != nil {
+		return fileRefused(proto.ImageRefusalIO)
+	}
+	failed = false
+	return proto.Control{
+		Type: proto.ControlFileStaged, Path: finalPath, ID: id,
+		ExpiresAt: s.now().Add(imageTTL).Format(time.RFC3339Nano),
+	}
+}
+
+func (s *imageStager) checkCapacityWithoutLiveEviction(incoming int64) error {
+	entries, err := s.readDirectory()
+	if err != nil {
+		return err
+	}
+	now := s.now()
+	unmanagedCount := 0
+	var unmanagedBytes int64
+	for _, entry := range entries {
+		path := filepath.Join(s.dir, entry.Name())
+		info, err := s.lstat(path)
+		if err != nil {
+			return err
+		}
+		regular := info.Mode().IsRegular()
+		managed := regular && (imageFinalName.MatchString(entry.Name()) || imageTempName.MatchString(entry.Name()) ||
+			fileFinalName.MatchString(entry.Name()) || fileTempName.MatchString(entry.Name()))
+		if managed && info.ModTime().Before(now.Add(-imageTTL)) {
+			if err := s.removeFile(path); err != nil {
+				return err
+			}
+			continue
+		}
+		if !managed {
+			unmanagedCount++
+			unmanagedBytes += info.Size()
+		}
+	}
+	if unmanagedCount+1 > imageFileLimit || unmanagedBytes+incoming > imageByteLimit {
+		return errImageCapacity
+	}
+	return nil
+}
+
+func (s *imageStager) evictForPendingTemp(skipName string, incoming int64) error {
+	entries, err := s.readDirectory()
+	if err != nil {
+		return err
+	}
+	now := s.now()
+	accounted := make([]imageEntry, 0, len(entries))
+	for _, entry := range entries {
+		if entry.Name() == skipName {
+			continue
+		}
+		path := filepath.Join(s.dir, entry.Name())
+		info, err := s.lstat(path)
+		if err != nil {
+			return err
+		}
+		regular := info.Mode().IsRegular()
+		managed := regular && (imageFinalName.MatchString(entry.Name()) || imageTempName.MatchString(entry.Name()) ||
+			fileFinalName.MatchString(entry.Name()) || fileTempName.MatchString(entry.Name()))
+		if managed && info.ModTime().Before(now.Add(-imageTTL)) {
+			if err := s.removeFile(path); err != nil {
+				return err
+			}
+			continue
+		}
+		accounted = append(accounted, imageEntry{
+			name: entry.Name(), path: path, size: info.Size(), modified: info.ModTime(),
+			managed: managed,
+		})
+	}
+	count := len(accounted)
+	var bytes int64
+	for _, entry := range accounted {
+		bytes += entry.size
+	}
+	sort.Slice(accounted, func(i, j int) bool {
+		if accounted[i].modified.Equal(accounted[j].modified) {
+			return accounted[i].name < accounted[j].name
+		}
+		return accounted[i].modified.Before(accounted[j].modified)
+	})
+	for _, entry := range accounted {
+		if count+1 <= imageFileLimit && bytes+incoming <= imageByteLimit {
+			break
+		}
+		if !entry.managed {
+			continue
+		}
+		if err := s.removeFile(entry.path); err != nil {
+			return err
+		}
+		count--
+		bytes -= entry.size
+	}
+	if count+1 > imageFileLimit || bytes+incoming > imageByteLimit {
+		return errImageCapacity
+	}
+	return nil
+}
+
 var errImageCapacity = fmt.Errorf("image staging capacity")
 
 func (s *imageStager) reapAndAccount(incoming int64, enforceCapacity bool) (int, int64, error) {
@@ -198,7 +399,8 @@ func (s *imageStager) reapAndAccount(incoming int64, enforceCapacity bool) (int,
 			return 0, 0, err
 		}
 		regular := info.Mode().IsRegular()
-		managed := regular && (imageFinalName.MatchString(entry.Name()) || imageTempName.MatchString(entry.Name()))
+		managed := regular && (imageFinalName.MatchString(entry.Name()) || imageTempName.MatchString(entry.Name()) ||
+			fileFinalName.MatchString(entry.Name()) || fileTempName.MatchString(entry.Name()))
 		if managed && info.ModTime().Before(now.Add(-imageTTL)) {
 			if err := s.removeFile(path); err != nil {
 				return 0, 0, err
@@ -261,4 +463,8 @@ func sniffImage(data []byte) (string, string) {
 
 func imageRefused(code string) proto.Control {
 	return proto.Control{Type: proto.ControlImageRefused, Code: code}
+}
+
+func fileRefused(code string) proto.Control {
+	return proto.Control{Type: proto.ControlFileRefused, Code: code}
 }

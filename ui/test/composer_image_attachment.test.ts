@@ -8,12 +8,20 @@ import {
   attachmentFailureStatus,
   attachmentSizeLabel,
   attachmentUploadBlockReason,
+  extractStagedFileExtension,
   imageStagingFailureCopy,
   stagedArtifactSegments,
   triageClipboardItems,
   type ComposerAttachment,
 } from "../src/composer_attachments";
-import { parseStagedImageResponse, stageSessionImage, type ImageStagingResponse } from "../src/image_staging_client";
+import {
+  parseStagedFileResponse,
+  parseStagedImageResponse,
+  stageSessionAttachment,
+  stageSessionFile,
+  stageSessionImage,
+  type ImageStagingResponse,
+} from "../src/image_staging_client";
 
 const assert = {
   equal(actual: unknown, expected: unknown, message = "values differ"): void {
@@ -90,49 +98,67 @@ assert.equal(derived.map((segment) => segment.kind === "artifact" ? segment.reso
 
 assert.equal(attachmentUploadBlockReason([]), undefined, "empty list blocks Insert");
 assert.equal(attachmentUploadBlockReason([attachmentFixture("staged", "/a.png")]), undefined, "staged attachment blocks Insert");
-assert.equal(attachmentUploadBlockReason([attachmentFixture("uploading")]), "Waiting for 1 image upload", "single-upload reason drifted");
+assert.equal(attachmentUploadBlockReason([attachmentFixture("uploading")]), "Waiting for 1 file upload", "single-upload reason drifted");
 assert.equal(
   attachmentUploadBlockReason([attachmentFixture("uploading"), attachmentFixture("uploading")]),
-  "Waiting for 2 image uploads",
+  "Waiting for 2 file uploads",
   "plural upload reason drifted",
 );
 assert.equal(attachmentFailureStatus([attachmentFixture("staged", "/a.png")]), "", "failure aggregate appears without failures");
 assert.equal(
   attachmentFailureStatus([attachmentFixture("failed"), attachmentFixture("staged", "/a.png"), attachmentFixture("staged", "/b.png")]),
-  "1 of 3 images failed to upload",
+  "1 of 3 files failed to upload",
   "failure aggregate copy drifted",
 );
 assert.equal(MAX_COMPOSER_ATTACHMENTS, 8, "chip cap drifted");
-assert.equal(ATTACHMENT_LIMIT_REASON, "8 images is the limit for one insertion", "cap reason drifted");
+assert.equal(ATTACHMENT_LIMIT_REASON, "8 files is the limit for one insertion", "cap reason drifted");
 
-// --- labels, sizes, accept list ---------------------------------------------
+// --- labels, sizes, extensions ----------------------------------------------
 
-assert.equal(attachmentDisplayLabel(undefined), "pasted image", "unnamed clipboard file label drifted");
+assert.equal(attachmentDisplayLabel(undefined), "pasted file", "unnamed clipboard file label drifted");
 assert.equal(attachmentDisplayLabel("shot.png"), "shot.png", "short label was rewritten");
 const longLabel = attachmentDisplayLabel("a-very-long-screenshot-file-name-from-the-camera-roll.png");
 assert.ok(longLabel.includes("…") && longLabel.length <= 33, `long label was not middle-truncated: ${longLabel}`);
+assert.equal(attachmentSizeLabel(0), "0 B", "0-byte size label drifted");
 assert.equal(attachmentSizeLabel(421_337), "412 KB", "KB size label drifted");
 assert.equal(attachmentSizeLabel(2 * 1024 * 1024), "2.0 MB", "MB size label drifted");
-assert.equal(IMAGE_ACCEPT_ATTRIBUTE, "image/png,image/jpeg,image/gif,image/webp", "accept list drifted (image/* would invite raw HEIC)");
+assert.equal(IMAGE_ACCEPT_ATTRIBUTE, "image/png,image/jpeg,image/gif,image/webp", "image allow-list drifted");
 
-// --- clipboard triage: two-stage filter --------------------------------------
+assert.equal(extractStagedFileExtension("report.PDF"), ".pdf", "PDF extension not lowercased");
+assert.equal(extractStagedFileExtension("Q3_budget.xlsx"), ".xlsx", "xlsx extension drifted");
+assert.equal(extractStagedFileExtension("backup.TAR.GZ"), ".tar.gz", "compound tar.gz extension drifted");
+assert.equal(extractStagedFileExtension("dir/sub/notes.md"), ".md", "path prefix leaked into extension");
+assert.equal(extractStagedFileExtension("Makefile"), "", "extensionless file gained an extension");
+assert.equal(extractStagedFileExtension(".env"), "", "dotfile leaked its complete filename as extension");
+assert.equal(extractStagedFileExtension(".tar.gz"), "", "bare .tar.gz dotfile leaked its filename");
+assert.equal(extractStagedFileExtension("app.env"), ".env", "stemmed .env extension drifted");
+assert.equal(extractStagedFileExtension("bad.ex$t"), "", "unsafe extension survived");
+assert.equal(extractStagedFileExtension(undefined, "application/pdf"), ".pdf", "unnamed MIME fallback drifted");
+assert.equal(extractStagedFileExtension(undefined, "application/octet-stream"), "", "unknown MIME fallback should be empty");
+
+// --- clipboard triage: any file item captures -------------------------------
 
 const item = (kind: string, type: string, file: File | null) => ({ kind, type, getAsFile: () => file });
-const fakeFile = (type: string, name = "clip.bin"): File => ({ type, name, size: 8 } as unknown as File);
+const fakeFile = (type: string, name = "clip.bin", size = 8): File => ({ type, name, size } as unknown as File);
 assert.equal(triageClipboardItems([]).captured, false, "empty clipboard was captured");
 assert.equal(triageClipboardItems([item("string", "text/plain", null)]).captured, false, "text-only clipboard was captured");
 const allowedTriage = triageClipboardItems([item("string", "text/plain", null), item("file", "image/png", fakeFile("image/png"))]);
 assert.ok(allowedTriage.captured && allowedTriage.allowed.length === 1 && allowedTriage.refused.length === 0, "mixed clipboard triage drifted");
-const heicTriage = triageClipboardItems([item("file", "image/heic", fakeFile("image/heic"))]);
-assert.ok(heicTriage.captured && heicTriage.allowed.length === 0 && heicTriage.refused.length === 1, "disallowed image type was silently dropped");
+const docTriage = triageClipboardItems([item("file", "application/pdf", fakeFile("application/pdf", "contract.pdf"))]);
+assert.ok(docTriage.captured && docTriage.allowed.length === 1 && docTriage.refused.length === 0, "PDF clipboard file was not allowed");
+const heicTriage = triageClipboardItems([item("file", "image/heic", fakeFile("image/heic", "IMG_1.heic"))]);
+assert.ok(heicTriage.captured && heicTriage.allowed.length === 1 && heicTriage.refused.length === 0, "HEIC clipboard file should now stage via session-files");
+const unreadableTriage = triageClipboardItems([item("file", "application/pdf", null)]);
+assert.ok(unreadableTriage.captured && unreadableTriage.allowed.length === 0 && unreadableTriage.refused.length === 1, "unreadable clipboard file was silently dropped");
 
 // --- failure copy is a closed set -------------------------------------------
 
-assert.equal(imageStagingFailureCopy("too_large"), "Image is larger than the 10 MB limit", "413 copy drifted");
-assert.equal(imageStagingFailureCopy("unsupported_type"), "That file is not a PNG, JPEG, GIF or WebP", "415 copy drifted");
+assert.equal(imageStagingFailureCopy("too_large"), "File is larger than the upload limit", "413 fallback copy drifted");
+assert.equal(imageStagingFailureCopy("too_large", 32 * 1024 * 1024), "File is larger than the 32 MB limit", "413 dynamic copy drifted");
+assert.equal(imageStagingFailureCopy("unsupported_type"), "Unsupported file type", "415 copy drifted");
 assert.equal(imageStagingFailureCopy("rate_limited"), "Too many uploads at once — try again", "429 copy drifted");
-assert.equal(imageStagingFailureCopy("capacity"), "The server's image staging space is full", "507 copy drifted");
-assert.equal(imageStagingFailureCopy("unavailable"), "Image staging is unavailable", "503 copy drifted");
+assert.equal(imageStagingFailureCopy("capacity"), "The server's file staging space is full", "507 copy drifted");
+assert.equal(imageStagingFailureCopy("unavailable"), "File staging is unavailable", "503 copy drifted");
 assert.equal(imageStagingFailureCopy("network"), "Upload failed — Retry", "network copy drifted");
 
 // --- staged-image response shape --------------------------------------------
@@ -286,6 +312,74 @@ async function main(): Promise<void> {
     const c = client([bad]);
     const error = await stageSessionImage("desk-a7", uploadFile, new AbortController().signal, c.fetcher, c.csrf).then(() => undefined, (e: unknown) => e);
     assert.ok(error instanceof ImageStagingError && error.kind === "network", "malformed 201 was trusted");
+  }
+
+  // --- general file staging client & response contract ----------------------
+  const stagedPdfPath = `/var/lib/persea-terminal-staging/desk-a7/file-${"b".repeat(32)}.pdf`;
+  const validPdfResponse = Object.freeze({
+    id: "b".repeat(32),
+    path: stagedPdfPath,
+    bytes: 4096,
+    media_type: "application/pdf",
+    expires_at: "2026-08-20T18:00:00Z",
+  });
+  assert.equal(parseStagedFileResponse(validPdfResponse).path, stagedPdfPath, "valid PDF file response rejected");
+  assert.equal(
+    parseStagedFileResponse({ ...validPdfResponse, path: `/var/lib/persea-terminal-staging/desk-a7/file-${"b".repeat(32)}`, bytes: 0, media_type: "application/octet-stream" }).bytes,
+    0,
+    "0-byte extensionless file response rejected",
+  );
+  assert.equal(
+    parseStagedFileResponse({ ...validPdfResponse, path: `/var/lib/persea-terminal-staging/desk-a7/file-${"b".repeat(32)}.tar.gz` }).path.endsWith(".tar.gz"),
+    true,
+    "compound .tar.gz file response rejected",
+  );
+  for (const hostile of [
+    `/var/lib/persea-terminal-staging/desk-a7/img-${"b".repeat(32)}.pdf`,
+    `/var/lib/persea-terminal-staging/desk-a7/../file-${"b".repeat(32)}.pdf`,
+    `/var/lib/persea-terminal-staging/desk-a7/file-${"b".repeat(32)}.PDF`,
+    `/var/lib/persea-terminal-staging/desk-a7/file-${"b".repeat(32)}.pdf;rm`,
+  ]) {
+    assert.throws(() => parseStagedFileResponse({ ...validPdfResponse, path: hostile }), `file parser accepted hostile path ${hostile}`);
+  }
+  {
+    const pdfFile = fakeFile("application/pdf", "Confidential_Contract.PDF", 4096);
+    const c = client([respond(201, goodHeaders, validPdfResponse)]);
+    const staged = await stageSessionFile("desk-a7", pdfFile, new AbortController().signal, c.fetcher, c.csrf);
+    assert.equal(staged.path, stagedPdfPath, "stageSessionFile path drifted");
+    assert.equal(c.requests[0].input, "/api/session-files?realm=desk-a7&ext=.pdf", "file upload URL leaked filename or drifted");
+    const headers = c.requests[0].init.headers as Record<string, string>;
+    assert.equal(headers["Content-Type"], "application/octet-stream", "file upload Content-Type must be application/octet-stream");
+    assert.equal(Object.keys(headers).sort().join(","), "Content-Type,X-Persea-CSRF", "file upload grew an extra header");
+  }
+  {
+    // Dotfiles like ".env" never transmit their name in the query string.
+    const dotEnv = fakeFile("text/plain", ".env", 12);
+    const c = client([respond(201, goodHeaders, { ...validPdfResponse, path: `/var/lib/persea-terminal-staging/desk-a7/file-${"b".repeat(32)}`, bytes: 12, media_type: "text/plain" })]);
+    await stageSessionFile("desk-a7", dotEnv, new AbortController().signal, c.fetcher, c.csrf);
+    assert.equal(c.requests[0].input, "/api/session-files?realm=desk-a7", "dotfile name leaked into ext query param");
+  }
+  {
+    // 413 propagates X-Persea-Max-Upload-Bytes into ImageStagingError.maxBytes.
+    const bigPdf = fakeFile("application/pdf", "huge.pdf", 40 * 1024 * 1024);
+    const c = client([respond(413, { "X-Persea-Max-Upload-Bytes": String(32 * 1024 * 1024) }, null)]);
+    const error = await stageSessionFile("desk-a7", bigPdf, new AbortController().signal, c.fetcher, c.csrf).then(() => undefined, (e: unknown) => e);
+    assert.ok(error instanceof ImageStagingError && error.kind === "too_large" && error.maxBytes === 32 * 1024 * 1024, "413 maxBytes was not preserved");
+  }
+  {
+    // stageSessionAttachment routes normal images -> /api/session-images and
+    // documents / >10 MiB images / 0-byte files -> /api/session-files.
+    const c = client([
+      respond(201, goodHeaders, { ...validResponseBody }),
+      respond(201, goodHeaders, validPdfResponse),
+      respond(201, goodHeaders, { ...validPdfResponse, path: `/var/lib/persea-terminal-staging/desk-a7/file-${"b".repeat(32)}.png`, media_type: "image/png" }),
+    ]);
+    await stageSessionAttachment("desk-a7", uploadFile, new AbortController().signal, c.fetcher, c.csrf);
+    await stageSessionAttachment("desk-a7", fakeFile("application/pdf", "brief.pdf", 2048), new AbortController().signal, c.fetcher, c.csrf);
+    await stageSessionAttachment("desk-a7", fakeFile("image/png", "large.png", 15 * 1024 * 1024), new AbortController().signal, c.fetcher, c.csrf);
+    assert.equal(c.requests[0].input, "/api/session-images?realm=desk-a7", "standard PNG did not route to /api/session-images");
+    assert.equal(c.requests[1].input, "/api/session-files?realm=desk-a7&ext=.pdf", "PDF did not route to /api/session-files");
+    assert.equal(c.requests[2].input, "/api/session-files?realm=desk-a7&ext=.png", ">10 MiB PNG did not route to /api/session-files");
   }
   console.log("composer image attachment tests PASS");
 }

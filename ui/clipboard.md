@@ -3,7 +3,7 @@
 Dashboard and the terminal expose the same Clipboard dialog. The clipboard icon
 opens it when no terminal text is selected; a selected range still turns that
 control into Copy. The terminal menu (`≡`) exposes secondary controls (Keys,
-Attach image, Keyboard settings, Help, Scrollback, and Hide keyboard while a
+Attach file, Keyboard settings, Help, Scrollback, and Hide keyboard while a
 keyboard is active) without duplicating primary top-bar routes (Clipboard,
 Composer, Session switcher) or raw key buttons.
 

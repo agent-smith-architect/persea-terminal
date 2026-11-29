@@ -13,7 +13,7 @@ export { WebSocketAttachmentTransport } from "./websocket_attachment_transport";
 import { validateComposerStorageScope } from "./composer_storage_scope";
 import { UnifiedPaneController, fetchInventory, freshHandle, type ResolvedPaneIdentity, type SessionSwitchBoundState, type SessionSwitchCommitPhase, type UnifiedPaneObserver } from "./unified_pane_controller";
 import { Dashboard, parseHistoryChoice } from "./dashboard";
-import { stageSessionImage } from "./image_staging_client";
+import { stageSessionAttachment } from "./image_staging_client";
 import { createCommittedSessionRecorder, dropPendingSession, pendingIdentityFromSession, sessionScopeIdentity, takePendingSession, writeLastSession } from "./session_memory";
 import { SnippetService, deviceOrigin } from "./snippet_client";
 import { OperatorPreferencesService } from "./operator_preferences";
@@ -198,6 +198,7 @@ async function boot(): Promise<void> {
     ...(typeof navigator !== "undefined" && navigator.clipboard ? { clipboard: navigator.clipboard } : {}),
   });
   const decodedScope = draftScopeFragment ? sessionScopeIdentity(draftScopeFragment) : undefined;
+  const boundImageRealm = imageRealm && (!decodedScope || decodedScope.realm === imageRealm) ? imageRealm : undefined;
   const initialIdentity: ResolvedPaneIdentity | undefined = decodedScope ? Object.freeze({
     selector: Object.freeze({ realm: decodedScope.realm, server: decodedScope.server, name: sourceLabel ?? decodedScope.sessionId }),
     incarnationKey: draftScopeFragment!,
@@ -249,10 +250,10 @@ async function boot(): Promise<void> {
     },
     ...(sourceLabel ? { sessionName: sourceLabel } : {}),
     ...(aliasLabel ? { aliasLabel } : {}),
-    ...(imageRealm ? { imageRealm } : {}),
+    ...(boundImageRealm ? { imageRealm: boundImageRealm } : {}),
     ...(composerStorageScope ? { composerStorageScope } : {}),
-    ...(imageRealm ? { stageImage: (file: File, signal: AbortSignal) => stageSessionImage(imageRealm, file, signal) } : {}),
-    stageImageForRealm: (realm: string, file: File, signal: AbortSignal) => stageSessionImage(realm, file, signal),
+    ...(boundImageRealm ? { stageImage: (file: File, signal: AbortSignal) => stageSessionAttachment(boundImageRealm, file, signal) } : {}),
+    stageImageForRealm: (realm: string, file: File, signal: AbortSignal) => stageSessionAttachment(realm, file, signal),
     mintReloadHandle: (source: string, signal: AbortSignal) => freshHandle(source, mode, signal),
     rememberReloadHandle: (reloadHandle: string) => window.sessionStorage.setItem(UNIFIED_RELOAD_HANDLE_KEY, reloadHandle),
     forgetReloadHandle: () => window.sessionStorage.removeItem(UNIFIED_RELOAD_HANDLE_KEY),

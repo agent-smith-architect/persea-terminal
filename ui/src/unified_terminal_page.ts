@@ -1434,7 +1434,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       for (const refused of triage.refused) {
         this.composer.addClipboardRefusedImage(refused);
       }
-      if (accepted > 0) this.showToast(accepted === 1 ? "Image added to the composer for review" : `${accepted} images added to the composer for review`);
+      if (accepted > 0) this.showToast(accepted === 1 ? "File added to the composer for review" : `${accepted} files added to the composer for review`);
     };
     // xterm's paste handler clears textarea.value synchronously; reconcile
     // after it has run (same-phase listener registered after xterm's own).
@@ -1851,7 +1851,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     const close = tile("×", "Close", "Close terminal menu"); bind(close, () => this.setSheet(false)); heading.append(title, close);
     const keys = tile("⌨", "Keys", "Open Terminal Keys");
     bind(keys, () => { this.setSheet(false); this.openKeys(); return false; });
-    const imageTile = tile("⊕", "Attach image", "Attach an image in the composer");
+    const imageTile = tile("⊕", "Attach file", "Attach a file or image in the composer");
     this.cleanupListeners.push(bindGenerationFencedClickActivation(imageTile, (event) => {
       if (!event.isTrusted || this.closed || !this.composer) return;
       if (this.composer.openImagePickerFromTrustedEvent(event)) this.setSheet(false);
@@ -2197,7 +2197,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       const reasonNode = button.querySelector<HTMLElement>(".persea-unified-sheet__reason");
       if (reasonNode) reasonNode.textContent = reason;
     };
-    setAvailability(this.sheetImageTile, this.composer?.canAttachImages ? "" : "Images unavailable for this session");
+    setAvailability(this.sheetImageTile, this.composer?.canAttachImages ? "" : "Files unavailable for this session");
     const keyboardVisible = this.pageTextEntryFocused() || this.keyboardOpen;
     setAvailability(this.sheetHideKeyboardTile, keyboardVisible ? "" : "Keyboard is closed");
     this.sheetHideKeyboardTile.hidden = !keyboardVisible;
@@ -2302,14 +2302,47 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     const onDrop = (event: DragEvent): void => {
       clearDrop();
       if (!event.isTrusted || this.closed || !this.composer?.canAttachImages) return;
-      const files = Array.from(event.dataTransfer?.files ?? []).filter((file) => file.type.startsWith("image/"));
-      if (!files.length) return;
+      const rawItems = Array.from(event.dataTransfer?.items ?? []);
+      let skippedDirectories = 0;
+      const files: File[] = [];
+      if (rawItems.length > 0) {
+        for (const item of rawItems) {
+          if (item.kind !== "file") continue;
+          const entry = (item as DataTransferItem & { webkitGetAsEntry?: () => { isDirectory?: boolean } | null }).webkitGetAsEntry?.();
+          if (entry?.isDirectory) {
+            skippedDirectories += 1;
+            continue;
+          }
+          const file = item.getAsFile();
+          if (file) files.push(file);
+        }
+      } else {
+        files.push(...Array.from(event.dataTransfer?.files ?? []));
+      }
+      if (!files.length && skippedDirectories === 0) return;
       event.preventDefault();
+      if (!files.length && skippedDirectories > 0) {
+        this.showToast("Folders cannot be uploaded — archive them first");
+        return;
+      }
       let accepted = 0;
       for (const file of files) {
         if (this.composer.addClipboardImage(file)) accepted++;
       }
-      if (accepted > 0) this.showToast(accepted === 1 ? "Image added to the composer for review" : `${accepted} images added to the composer for review`);
+      const skippedOverCap = files.length - accepted;
+      const notes: string[] = [];
+      if (skippedDirectories > 0) {
+        notes.push(`${skippedDirectories} folder${skippedDirectories === 1 ? "" : "s"} skipped`);
+      }
+      if (skippedOverCap > 0) {
+        notes.push(`${skippedOverCap} skipped (8 file limit)`);
+      }
+      if (accepted > 0) {
+        const lead = accepted === 1 ? "File added to the composer for review" : `${accepted} files added to the composer for review`;
+        this.showToast(notes.length > 0 ? `${lead} (${notes.join(", ")})` : lead);
+      } else if (skippedOverCap > 0) {
+        this.showToast("8 files is the limit for one insertion");
+      }
     };
     this.shell.addEventListener("dragenter", onDragEnter);
     this.shell.addEventListener("dragover", onDragOver);

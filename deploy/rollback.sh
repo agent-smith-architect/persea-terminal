@@ -172,6 +172,51 @@ trap 'restore_source 143' TERM
 trap 'restore_source 129' HUP
 
 systemctl stop "${stop_order[@]}"
+# Clean only exact broker-managed general staged files (file-<32hex><ext> and
+# .file-<32hex>.tmp) before rolling back so an older release whose broker only
+# recognizes img-* cannot have its staging quota permanently occupied.
+python3 - "$current_release" "$target_release" <<'PY'
+import json, os, re, stat, sys
+from pathlib import Path
+
+managed = re.compile(r"^(?:file-[0-9a-f]{32}(?:\.[a-z0-9]{1,12}|\.tar\.(?:gz|bz2|xz|zst|lz4))?|\.file-[0-9a-f]{32}\.tmp)$")
+dirs: set[Path] = set()
+root_prefix = os.environ.get("PERSEA_ROOT", "")
+for rel in sys.argv[1:]:
+    cfg_dir = Path(rel) / "config"
+    if not cfg_dir.is_dir():
+        continue
+    for broker_cfg in cfg_dir.glob("broker-*.json"):
+        try:
+            data = json.loads(broker_cfg.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        staging = data.get("image_staging_dir")
+        if isinstance(staging, str) and staging.startswith("/"):
+            dirs.add(Path(root_prefix + staging))
+
+for directory in sorted(dirs):
+    try:
+        info = os.lstat(directory)
+    except OSError:
+        continue
+    if not stat.S_ISDIR(info.st_mode):
+        continue
+    try:
+        entries = os.listdir(directory)
+    except OSError:
+        continue
+    for name in entries:
+        if not managed.fullmatch(name):
+            continue
+        path = directory / name
+        try:
+            st = os.lstat(path)
+            if stat.S_ISREG(st.st_mode):
+                os.unlink(path)
+        except OSError:
+            pass
+PY
 systemctl disable "${union_units[@]}"
 persea_install_release_units "$target_release" "$unit_root"
 persea_remove_installed_units "$unit_root" "${current_only[@]}"

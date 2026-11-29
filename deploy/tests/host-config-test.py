@@ -918,6 +918,27 @@ class HostConfigTest(unittest.TestCase):
         self.assert_invalid(lambda v: v["front"].update({"staging_root": "/var/lib/persea-terminal-agent/sub"}))
         self.assert_invalid(lambda v: v["front"].update({"staging_root": "/var/lib"}))
 
+    def test_file_upload_max_bytes_renders_when_enabled_and_rejects_invalid_values(self) -> None:
+        value = fixture()
+        value["realms"][0]["image_staging"] = True
+        value["front"]["file_upload_max_bytes"] = 32 << 20
+        release = self.root / "file-upload-cap"
+        self.run_helper("render", self.write(value, "file-cap.json"), release)
+        front = json.loads((release / "config/front.json").read_text(encoding="utf-8"))
+        self.assertEqual(front["file_upload_max_bytes"], 32 << 20)
+        self.assertEqual(front["image_upload_max_bytes"], 10 << 20)
+        # Rejected when staging is disabled or outside [1 MiB, 32 MiB], and
+        # staging_root segments must start with ASCII alphanumeric to match Go & browser.
+        self.assert_invalid(lambda v: v["front"].update({"file_upload_max_bytes": 20 << 20}))
+        self.assert_invalid(lambda v: v["front"].update({"staging_root": "/srv/_staging"}))
+        for bad in (0, (1 << 20) - 1, (32 << 20) + 1, "32m", True):
+            self.assert_invalid(
+                lambda v, bad_val=bad: (
+                    v["realms"][0].update({"image_staging": True}),
+                    v["front"].update({"file_upload_max_bytes": bad_val}),
+                )
+            )
+
     def test_checked_in_tests_and_example_exclude_live_host_identities(self) -> None:
         live = Path("/etc/persea-terminal/host.json")
         if not live.is_file() or live.is_symlink():

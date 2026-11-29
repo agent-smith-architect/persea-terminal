@@ -191,4 +191,18 @@
 .persea-unified-notice__reconnect[hidden] { display: none; }
 .persea-unified-notice__dashboard { color: #9fd1ff; }
 
-.persea-unified-terminal[data-image-drop="active"] .persea-unified-scroll { outline: 2px dashed var(--persea-accent, #8fc7ff); outline-offset: -4px; }
+.persea-unified-terminal[data-image-drop="active"] .persea-unified-scroll { position: relative; outline: 2px dashed var(--persea-accent, #8fc7ff); outline-offset: -4px; }
+.persea-unified-terminal[data-image-drop="active"] .persea-unified-scroll::after {
+  content: "Drop files to upload";
+  position: absolute;
+  inset: 12px auto auto 50%;
+  transform: translateX(-50%);
+  padding: 6px 14px;
+  border-radius: 999px;
+  border: 1px solid var(--persea-accent, #8fc7ff);
+  background: var(--persea-surface-elevated, rgba(13, 22, 32, .92));
+  color: var(--persea-ink, #e6edf3);
+  font: 600 .8rem/1.2 system-ui, sans-serif;
+  pointer-events: none;
+  z-index: 4;
+}
