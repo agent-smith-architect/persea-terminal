@@ -34,7 +34,7 @@ async function startClipboardFixture(ui, options = {}) {
     }
     const collection = url.pathname === "/api/clipboard/images";
     const item = /^\/api\/clipboard\/images\/([0-9a-f]{32})$/.exec(url.pathname);
-    const stage = url.pathname === "/api/session-images";
+    const stage = url.pathname === "/api/session-images" || url.pathname === "/api/session-files";
     if (!collection && !item && !stage) return false;
     const operation = {path:url.pathname,method:request.method,csrf:request.headers["x-persea-csrf"]||"",origin:request.headers.origin||"",site:request.headers["sec-fetch-site"]||"",cookie:cookieCSRF(request)};
     state.requests.push(operation);
@@ -44,7 +44,9 @@ async function startClipboardFixture(ui, options = {}) {
     if(stage){
       if(request.method!=="POST"||url.searchParams.get("realm")!=="local"){error(response,400);return true;}
       const body=await readBody(request),id=crypto.randomBytes(16).toString("hex"),media=request.headers["content-type"];
-      const record={id,path:`/var/lib/persea-terminal-staging/local/img-${id}.png`,bytes:body.length,media_type:media,expires_at:new Date(now()+IMAGE_TTL).toISOString()};
+      const ext=url.pathname==="/api/session-files"?(url.searchParams.get("ext")||""):".png";
+      const prefix=url.pathname==="/api/session-files"?"file":"img";
+      const record={id,path:`/var/lib/persea-terminal-staging/local/${prefix}-${id}${ext}`,bytes:body.length,media_type:media,expires_at:new Date(now()+IMAGE_TTL).toISOString()};
       state.stages.push({...record,body:body.toString("base64"),at:Date.now()});
       if(state.delayStageMs)await new Promise(resolve=>setTimeout(resolve,state.delayStageMs));
       if(state.stageRefused)error(response,503);else json(response,201,record);

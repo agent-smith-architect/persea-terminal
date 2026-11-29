@@ -15,6 +15,9 @@ const (
 	ControlImageStage   = "image_stage"
 	ControlImageStaged  = "image_staged"
 	ControlImageRefused = "image_refused"
+	ControlFileStage    = "file_stage"
+	ControlFileStaged   = "file_staged"
+	ControlFileRefused  = "file_refused"
 
 	ImageRefusalImagesDisabled  = "images_disabled"
 	ImageRefusalTooLarge        = "too_large"
@@ -153,6 +156,7 @@ type ServerInventory struct {
 type Control struct {
 	Type         string            `json:"type"`
 	MediaType    string            `json:"media_type,omitempty"`
+	FileExt      string            `json:"file_ext,omitempty"`
 	Bytes        int               `json:"bytes,omitempty"`
 	Path         string            `json:"path,omitempty"`
 	ID           string            `json:"id,omitempty"`
@@ -359,4 +363,29 @@ type Resume struct {
 
 func (r Resume) Valid() bool {
 	return terminal.ValidStream(r.Stream) && r.Sequence >= 0 && r.Offset >= 0
+}
+
+// ValidStagedFileExtension validates an optional lowercase ASCII extension for
+// a staged file ("" for extensionless files, ".ext" with 1..12 ASCII
+// lowercase letters/digits, or a standard two-part tar archive suffix). This
+// guarantees the resulting basename "file-<32hex><ext>" is strictly single-
+// segment and safe to insert unquoted into a terminal prompt.
+func ValidStagedFileExtension(ext string) bool {
+	if ext == "" {
+		return true
+	}
+	switch ext {
+	case ".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst", ".tar.lz4":
+		return true
+	}
+	if len(ext) < 2 || len(ext) > 13 || ext[0] != '.' {
+		return false
+	}
+	for i := 1; i < len(ext); i++ {
+		c := ext[i]
+		if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) {
+			return false
+		}
+	}
+	return true
 }

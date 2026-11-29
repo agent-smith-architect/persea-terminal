@@ -26,15 +26,16 @@ TAG_RE = re.compile(r"^tag:([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)$")
 
 TOP_KEYS = {"version", "front", "ingress", "tailscale", "realms"}
 FRONT_KEYS = {"user", "uid", "group", "gid"}
-OPTIONAL_FRONT_KEYS = {"diagnostic_trace_dir", "image_upload_max_bytes", "staging_root", "agent_api"}
+OPTIONAL_FRONT_KEYS = {"diagnostic_trace_dir", "image_upload_max_bytes", "file_upload_max_bytes", "staging_root", "agent_api"}
 AGENT_API_REQUIRED = {"enabled", "allowed_uids"}
 AGENT_API_OPTIONAL = {"max_connections"}
 DEFAULT_AGENT_SOCKET_DIR = "/var/lib/persea-terminal-agent"
 DEFAULT_AGENT_SOCKET_PATH = f"{DEFAULT_AGENT_SOCKET_DIR}/agent.sock"
-# The wire cap (proto.MaxImage) and the config floor the front door enforces at
-# load time; validating here makes a bad manifest fail at packaging instead.
+# The wire caps (proto.MaxImage / proto.MaxFile) and the config floor the front
+# door enforces at load time; validating here makes a bad manifest fail at packaging instead.
 IMAGE_UPLOAD_MIN_BYTES = 1 << 20
 IMAGE_UPLOAD_MAX_BYTES = 10 << 20
+FILE_UPLOAD_MAX_BYTES = 32 << 20
 # Default broker-side staging root (config.DefaultImageStagingRoot). The root
 # is host-level configuration: front.staging_root overrides it, and realm
 # staging directories are derived as <root>/<realm-id> — never authored per
@@ -48,6 +49,7 @@ DEFAULT_IMAGE_STAGING_ROOT = "/var/lib/persea-terminal-staging"
 # instead of at broker load.
 FORBIDDEN_STAGING_PARENTS = ("/var/lib/persea-terminal", DEFAULT_AGENT_SOCKET_DIR, "/tmp", "/opt/persea-terminal")
 DEPLOY_PATH_RE = re.compile(r"^[A-Za-z0-9/_.-]+$")
+STAGING_ROOT_RE = re.compile(r"^(?:/[A-Za-z0-9][A-Za-z0-9_.-]{0,63})+$")
 DIAGNOSTIC_TRACE_ROOT = "/var/lib/persea-terminal-diagnostics"
 INGRESS_KEYS = {"canonical_host", "operator_login", "max_connections"}
 TAILSCALE_KEYS = {
@@ -329,15 +331,24 @@ def validate_manifest(value: Any) -> dict[str, Any]:
             IMAGE_UPLOAD_MIN_BYTES,
             IMAGE_UPLOAD_MAX_BYTES,
         )
+    file_upload_max_bytes = None
+    if "file_upload_max_bytes" in front:
+        file_upload_max_bytes = exact_int(
+            front["file_upload_max_bytes"],
+            "front.file_upload_max_bytes",
+            IMAGE_UPLOAD_MIN_BYTES,
+            FILE_UPLOAD_MAX_BYTES,
+        )
     staging_root = None
     if "staging_root" in front:
         staging_root = exact_string(front["staging_root"], "front.staging_root")
         if (
             not staging_root
             or staging_root == "/"
+            or len(staging_root) > 256
             or not posixpath.isabs(staging_root)
             or posixpath.normpath(staging_root) != staging_root
-            or not DEPLOY_PATH_RE.fullmatch(staging_root)
+            or not STAGING_ROOT_RE.fullmatch(staging_root)
         ):
             fail("front.staging_root must be a clean absolute path")
         for forbidden in FORBIDDEN_STAGING_PARENTS:
@@ -498,8 +509,8 @@ def validate_manifest(value: Any) -> dict[str, Any]:
     any_staging = any(realm["image_staging"] for realm in realms)
     if any_staging and image_upload_max_bytes is None:
         image_upload_max_bytes = 10 << 20
-    if not any_staging and image_upload_max_bytes is not None:
-        fail("front.image_upload_max_bytes and at least one realms[].image_staging must be configured together")
+    if not any_staging and (image_upload_max_bytes is not None or file_upload_max_bytes is not None):
+        fail("front.image_upload_max_bytes / front.file_upload_max_bytes and at least one realms[].image_staging must be configured together")
 
     return {
         "version": 1,
@@ -510,6 +521,7 @@ def validate_manifest(value: Any) -> dict[str, Any]:
             "gid": front_gid,
             **({"diagnostic_trace_dir": diagnostic_trace_dir} if diagnostic_trace_dir is not None else {}),
             **({"image_upload_max_bytes": image_upload_max_bytes} if image_upload_max_bytes is not None else {}),
+            **({"file_upload_max_bytes": file_upload_max_bytes} if file_upload_max_bytes is not None else {}),
             **({"staging_root": staging_root} if staging_root is not None else {}),
             **({"agent_api": agent_api} if agent_api is not None else {}),
         },
@@ -767,6 +779,8 @@ def rendered_files(manifest: dict[str, Any], raw: bytes, digest: str) -> dict[st
         front_config["image_staging_root"] = manifest["front"]["staging_root"]
     if "image_upload_max_bytes" in manifest["front"]:
         front_config["image_upload_max_bytes"] = manifest["front"]["image_upload_max_bytes"]
+    if "file_upload_max_bytes" in manifest["front"]:
+        front_config["file_upload_max_bytes"] = manifest["front"]["file_upload_max_bytes"]
     if "agent_api" in manifest["front"]:
         front_config["agent_api"] = manifest["front"]["agent_api"]
     managed_units = broker_units + ["persea-terminal-front.service"]

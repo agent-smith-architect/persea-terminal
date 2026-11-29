@@ -200,6 +200,7 @@ func TestImageStagingRootOverride(t *testing.T) {
 		"filesystem_root":   "/",
 		"space":             "/srv/has space",
 		"quote":             `/srv/has"quote`,
+		"leading_underscore": "/srv/_staging",
 	} {
 		t.Run("reject_"+name, func(t *testing.T) {
 			if _, err := LoadBroker(write(t, imageBrokerConfig("r", fmt.Sprintf(`,"image_staging_root":%q`, root)))); err == nil {
@@ -226,5 +227,36 @@ func TestImageConfigSchemaRemainsClosed(t *testing.T) {
 	}
 	if _, err := LoadBroker(write(t, imageBrokerConfig("r", `,"image_staging_roots":"/srv/x"`))); err == nil {
 		t.Fatal("broker config accepted unknown image key")
+	}
+}
+
+func TestFileUploadMaxBytesValidation(t *testing.T) {
+	for name, value := range map[string]int{
+		"minimum": 1 << 20,
+		"maximum": proto.MaxFile,
+	} {
+		t.Run(name, func(t *testing.T) {
+			got, err := LoadFront(write(t, imageFrontConfig(fmt.Sprintf(`,"image_upload_max_bytes":%d,"file_upload_max_bytes":%d`, proto.MaxImage, value))))
+			if err != nil {
+				t.Fatalf("valid file_upload_max_bytes rejected: %v", err)
+			}
+			if got.FileUploadMaxBytes != value {
+				t.Fatalf("FileUploadMaxBytes = %d, want %d", got.FileUploadMaxBytes, value)
+			}
+		})
+	}
+	if _, err := LoadFront(write(t, imageFrontConfig(fmt.Sprintf(`,"file_upload_max_bytes":%d`, proto.MaxFile)))); err == nil {
+		t.Fatal("accepted file_upload_max_bytes while image_upload_max_bytes was disabled")
+	}
+	for name, value := range map[string]int{
+		"negative":       -1,
+		"below_minimum":  (1 << 20) - 1,
+		"above_wire_cap": proto.MaxFile + 1,
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := LoadFront(write(t, imageFrontConfig(fmt.Sprintf(`,"image_upload_max_bytes":%d,"file_upload_max_bytes":%d`, proto.MaxImage, value)))); err == nil {
+				t.Fatalf("accepted invalid file_upload_max_bytes=%d", value)
+			}
+		})
 	}
 }

@@ -21,21 +21,30 @@ func TestInventoryReportsPaneFactsAndNewlineTabPath(t *testing.T) {
 	d.run("new-session", "-d", "-s", "weird", "-c", weirdDir, "sh")
 	d.run("new-session", "-d", "-s", "sibling", "sh")
 	srv := &Server{config: config.Broker{Realm: "test", Servers: []config.TmuxServer{d.tmux}}}
-	inv := srv.inventoryServer(d.tmux, 32)
-	if inv.Status != "ok" {
-		t.Fatalf("inventory failed with newline+tab directory: %+v", inv)
-	}
+	var inv proto.ServerInventory
 	var found, sibling *proto.Session
-	for i := range inv.Sessions {
-		switch inv.Sessions[i].Name {
-		case "weird":
-			found = &inv.Sessions[i]
-		case "sibling":
-			sibling = &inv.Sessions[i]
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		inv = srv.inventoryServer(d.tmux, 32)
+		if inv.Status != "ok" {
+			t.Fatalf("inventory failed with newline+tab directory: %+v", inv)
 		}
-	}
-	if found == nil || sibling == nil {
-		t.Fatalf("expected both weird and sibling sessions intact, got: %+v", inv.Sessions)
+		found, sibling = nil, nil
+		for i := range inv.Sessions {
+			switch inv.Sessions[i].Name {
+			case "weird":
+				found = &inv.Sessions[i]
+			case "sibling":
+				sibling = &inv.Sessions[i]
+			}
+		}
+		if found == nil || sibling == nil {
+			t.Fatalf("expected both weird and sibling sessions intact, got: %+v", inv.Sessions)
+		}
+		if found.PaneCommand == "sh" || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
 	}
 	if found.PaneCommand != "sh" {
 		t.Fatalf("expected pane_command sh, got %q", found.PaneCommand)
@@ -54,17 +63,28 @@ func TestGuardedAgentInputMatchesGuardsAndDeliversBytes(t *testing.T) {
 	d.run("new-session", "-d", "-s", "worker", "sh")
 	d.run("new-session", "-d", "-s", "other", "sh")
 	srv := &Server{config: config.Broker{Realm: "test", Servers: []config.TmuxServer{d.tmux}}}
-	inv := srv.inventoryServer(d.tmux, 32)
 	var target, other proto.Session
-	for _, s := range inv.Sessions {
-		if s.Name == "worker" {
-			target = s
-		} else if s.Name == "other" {
-			other = s
+	startDeadline := time.Now().Add(2 * time.Second)
+	for {
+		inv := srv.inventoryServer(d.tmux, 32)
+		target, other = proto.Session{}, proto.Session{}
+		for _, s := range inv.Sessions {
+			if s.Name == "worker" {
+				target = s
+			} else if s.Name == "other" {
+				other = s
+			}
 		}
+		if target.Name == "" || other.Name == "" {
+			t.Fatalf("expected worker and other sessions, got %+v", inv.Sessions)
+		}
+		if target.PaneCommand == "sh" || time.Now().After(startDeadline) {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
 	}
-	if target.Name == "" || other.Name == "" {
-		t.Fatalf("expected worker and other sessions, got %+v", inv.Sessions)
+	if target.PaneCommand != "sh" {
+		t.Fatalf("worker pane never settled on sh, got %q", target.PaneCommand)
 	}
 	det, err := revalidate("test", d.tmux, target.Authority)
 	if err != nil {

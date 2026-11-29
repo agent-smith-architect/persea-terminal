@@ -136,7 +136,7 @@ async function main(){
           await clipboard(terminal).waitFor({state:"hidden"});
           await until(async()=>(await get("/__clipboard/control")).stages.length===stagesBefore+1,"Direct device image paste stages into composer");
           assert((await inputs()).length===inputsBefore,"Direct image paste sends no terminal bytes automatically");
-          await terminal.getByRole("button",{name:"Remove image 1 of 1",exact:true}).click();
+          await terminal.getByRole("button",{name:"Remove file 1 of 1",exact:true}).click();
           await terminal.getByRole("button",{name:"Hide composer — draft stays here",exact:true}).click();
         });
         await check("direct native image paste in terminal stages into composer without sending",async()=>{
@@ -294,8 +294,8 @@ async function main(){
           assert((await inputs()).length===5,"Staging never sends a terminal path automatically");
           await shot(terminal,"composer-image");
           evidence.composerControls=await terminal.locator("button").evaluateAll(nodes=>nodes.filter(n=>n.getClientRects().length).map(n=>({text:n.textContent,label:n.getAttribute("aria-label")})));
-          await terminal.getByRole("button",{name:"Remove image 1 of 1",exact:true}).click();
-          assert(await terminal.getByRole("button",{name:/Remove image/}).count()===0,"Remove clears composer image");
+          await terminal.getByRole("button",{name:"Remove file 1 of 1",exact:true}).click();
+          assert(await terminal.getByRole("button",{name:/Remove file/}).count()===0,"Remove clears composer image");
           assert((await inputs()).length===5,"Removing a staged image sends no input");
         });
         await check("terminal toolbar opens the same Clipboard without duplicating it in Quick actions",async()=>{
@@ -337,7 +337,7 @@ async function main(){
           await openTerminal();await imageControl({delayReadMs:350});
           await clipboard(terminal).locator('[data-clipboard-item^="image:"]').getByRole("button",{name:"Insert image",exact:true}).click();await button(terminal,"Close clipboard").click();await pause(500);
           assert((await get("/__clipboard/control")).stages.length===stagesBefore,"Cancelled download cannot start staging");
-          assert(await terminal.getByRole("button",{name:/Remove image/}).count()===0,"Cancelled attachment stays absent");assert((await inputs()).length===inputsBefore,"Cancelled image sends no input");await imageControl({delayReadMs:0});
+          assert(await terminal.getByRole("button",{name:/Remove file/}).count()===0,"Cancelled attachment stays absent");assert((await inputs()).length===inputsBefore,"Cancelled image sends no input");await imageControl({delayReadMs:0});
         });
         await check("cached text remains locally copyable during server outage",async()=>{
           await openTerminal();await control({snippetUnavailable:true});await imageControl({unavailable:true});
@@ -349,7 +349,7 @@ async function main(){
           await clipboard(terminal).locator('[data-clipboard-item^="image:"]').getByRole("button",{name:"Insert image",exact:true}).click();await terminal.keyboard.press("Escape");
           await terminal.locator(".persea-unified-tag").click();await terminal.getByRole("button",{name:"Switch to beta",exact:true}).click();
           await until(async()=>(await get("/__fixture/control")).attachments.some(a=>a.session==="B"&&a.mode==="CONTROL"),"new session control");await pause(1700);
-          assert((await get("/__clipboard/control")).stages.length===stages,"Old image completion cannot stage for new target");assert(await terminal.getByRole("button",{name:/Remove image/}).count()===0,"New target composer has no old image");assert((await inputs()).length===5,"Switch sends no stale terminal input");await imageControl({delayReadMs:0});
+          assert((await get("/__clipboard/control")).stages.length===stages,"Old image completion cannot stage for new target");assert(await terminal.getByRole("button",{name:/Remove file/}).count()===0,"New target composer has no old image");assert((await inputs()).length===5,"Switch sends no stale terminal input");await imageControl({delayReadMs:0});
           await terminal.locator(".persea-unified-tag").click();await terminal.getByRole("button",{name:"Switch to alpha",exact:true}).click();
           await until(async()=>(await get("/__fixture/control")).attachments.at(-1)?.session==="A"&&(await get("/__fixture/control")).attachments.at(-1)?.mode==="CONTROL","return to alpha");
         });
@@ -396,7 +396,7 @@ async function main(){
           const before=await inputs();await send.click();
           const receipt=terminal.locator('.attachment-page__composer[data-content="sent"]');await receipt.waitFor({state:"visible"});
           // "Inserting" until the terminal reports the input written.
-          await until(async()=>/Inserted.*1 image/.test(await receipt.innerText()),"Image insertion receipt is visible");
+          await until(async()=>/Inserted.*1 file/.test(await receipt.innerText()),"File insertion receipt is visible");
           assert(await receipt.locator('.attachment-page__composer-new').isVisible(),"Receipt offers New draft");
           assert(!await receipt.locator('.attachment-page__composer-restore').isVisible(),"Confirmed receipt hides Restore");
           assert(!await receipt.locator('.attachment-page__composer-clear').isVisible(),"Receipt hides clear button");
@@ -421,7 +421,7 @@ async function main(){
           const staged=(await get("/__clipboard/control")).stages.length;await clipboard(imagePage).locator('[data-clipboard-item^="image:"]').getByRole("button",{name:"Insert image",exact:true}).click();
           await control({closeSession:{session:"A",reason:"clipboard stale target test"}});await pause(500);
           const paste=clipboard(terminal).locator(".persea-clipboard__item").filter({hasText:"Shared across devices"}).getByRole("button",{name:"Paste text to terminal",exact:true});if(!await paste.isDisabled())await paste.click();await pause(100);assert((await inputs()).length===beforeDisconnect,"Disconnected preview must not send bytes");
-          assert((await get("/__clipboard/control")).stages.length===staged,"Disconnected pending image cannot stage");assert(await imagePage.getByRole("button",{name:/Remove image/}).count()===0,"Disconnected image completion cannot attach");await imageControl({delayReadMs:0});await imagePage.close();
+          assert((await get("/__clipboard/control")).stages.length===staged,"Disconnected pending image cannot stage");assert(await imagePage.getByRole("button",{name:/Remove file/}).count()===0,"Disconnected image completion cannot attach");await imageControl({delayReadMs:0});await imagePage.close();
           await button(terminal,"Close clipboard").click();
         });
         if(width===390)await check("polling stops while document hidden and a held pointer preserves its row",async()=>{

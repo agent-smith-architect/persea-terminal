@@ -1005,7 +1005,7 @@ async function runComposerImageInsert(cdp, report, failures) {
   await evaluate(cdp, "window.__harness.bootWithGeometry(50, 80, 24)");
   const baseline = await evaluate(cdp, "window.__harness.composerImageState()");
   if (!baseline.attachPresent) note("attach affordance absent despite the capability", baseline);
-  if (baseline.inputAccept !== "image/png,image/jpeg,image/gif,image/webp") note("accept list drifted", baseline);
+  if (baseline.inputAccept !== null) note("file picker accept attribute restricted selectable file types", baseline);
   if (baseline.chipCount !== 0 || baseline.panelAttachments !== "") note("chips existed before any attachment", baseline);
 
   const togglePoint = await evaluate(cdp, "window.__harness.toolbarComposerTogglePoint()");
@@ -1023,7 +1023,7 @@ async function runComposerImageInsert(cdp, report, failures) {
   const uploading = await evaluate(cdp, "window.__harness.pasteImage('image/png', 'shot.png')");
   if (!uploading.defaultPrevented) note("image paste was not captured", uploading);
   if (uploading.chipCount !== 1 || uploading.chipStatuses[0] !== "uploading") note("image paste did not produce an uploading chip", uploading);
-  if (!uploading.sendDisabled || !uploading.statusText.includes("Waiting for 1 image upload")) note("Insert was not blocked during the upload", uploading);
+  if (!uploading.sendDisabled || !uploading.statusText.includes("Waiting for 1 file upload")) note("Insert was not blocked during the upload", uploading);
   if (uploading.panelAttachments !== "present") note("panel did not enter the attachments layout", uploading);
 
   const staged = await evaluate(cdp, "window.__harness.resolveUpload()");
@@ -1031,29 +1031,31 @@ async function runComposerImageInsert(cdp, report, failures) {
   if (staged.sendDisabled) note("Insert stayed blocked after the upload settled", staged);
   // This fixture mounts the composer without a storage scope, so its one
   // standing condition is the storage hint; nothing else may show for a
-  // staged image, and the line is hidden exactly when it has no text.
-  if (staged.statusHidden !== (staged.statusText === "") || (staged.statusText !== "" && staged.statusText !== "Draft held in this tab only")) note("a staged image with nothing to act on shows more than the fixture's storage condition", staged);
+  // staged file, and the line is hidden exactly when it has no text.
+  if (staged.statusHidden !== (staged.statusText === "") || (staged.statusText !== "" && staged.statusText !== "Draft held in this tab only")) note("a staged file with nothing to act on shows more than the fixture's storage condition", staged);
 
-  const refused = await evaluate(cdp, "window.__harness.pasteImage('image/heic', 'IMG_1.heic')");
-  if (!refused.defaultPrevented) note("HEIC paste escaped capture", refused);
-  if (refused.chipCount !== 2 || refused.chipStatuses[1] !== "failed") note("HEIC paste did not produce a failed chip", refused);
-  if (!String(refused.chipNotes[1]).includes("HEIC images are not supported")) note("HEIC refusal copy drifted", refused);
-  if (refused.sendDisabled) note("a failed chip blocked Insert", refused);
+  // Any document or file pasted from the clipboard stages cleanly too.
+  const pastedDoc = await evaluate(cdp, "window.__harness.pasteImage('application/pdf', 'brief.pdf')");
+  if (!pastedDoc.defaultPrevented) note("PDF paste escaped capture", pastedDoc);
+  if (pastedDoc.chipCount !== 2 || pastedDoc.chipStatuses[1] !== "uploading") note("PDF paste did not start staging", pastedDoc);
+  const failedDoc = await evaluate(cdp, "window.__harness.rejectUpload('network')");
+  if (failedDoc.chipStatuses[1] !== "failed") note("rejected PDF paste did not become a failed chip", failedDoc);
+  if (failedDoc.sendDisabled) note("a failed chip blocked Insert", failedDoc);
 
   const mixed = await evaluate(cdp, "window.__harness.pasteImage('image/png', 'both.png', ' and this')");
   if (!String(mixed.textareaValue).includes("and this")) note("mixed clipboard lost its text half", mixed);
-  if (mixed.chipCount !== 3) note("mixed clipboard lost its image half", mixed);
+  if (mixed.chipCount !== 3) note("mixed clipboard lost its file half", mixed);
   await evaluate(cdp, "window.__harness.resolveUpload()");
 
   const removed = await evaluate(cdp, "window.__harness.clickChipButton(1, '×')");
   if (removed.chipCount !== 2) note("chip removal failed", removed);
-  if (removed.chipRemoveLabels.join("|") !== "Remove image 1 of 2|Remove image 2 of 2") note("remove labels did not renumber", removed);
+  if (removed.chipRemoveLabels.join("|") !== "Remove file 1 of 2|Remove file 2 of 2") note("remove labels did not renumber", removed);
 
-  const picked = await evaluate(cdp, "window.__harness.attachFiles(['image/jpeg'])");
-  if (picked.chipCount !== 3 || picked.chipStatuses[2] !== "uploading") note("picker files did not stage", picked);
+  const picked = await evaluate(cdp, "window.__harness.attachFiles([{ type: 'application/pdf', name: 'report.pdf' }])");
+  if (picked.chipCount !== 3 || picked.chipStatuses[2] !== "uploading") note("picker document did not stage", picked);
   const failed = await evaluate(cdp, "window.__harness.rejectUpload('too_large')");
-  if (failed.chipStatuses[2] !== "failed" || !String(failed.chipNotes[2]).includes("larger than the 10 MB limit")) note("upload failure copy drifted", failed);
-  if (!String(failed.statusText).includes("1 of 3 images failed to upload")) note("aggregate failure line absent", failed);
+  if (failed.chipStatuses[2] !== "failed" || !String(failed.chipNotes[2]).includes("larger than the upload limit")) note("upload failure copy drifted", failed);
+  if (!String(failed.statusText).includes("1 of 3 files failed to upload")) note("aggregate failure line absent", failed);
   const retried = await evaluate(cdp, "window.__harness.clickChipButton(2, 'Retry')");
   if (retried.chipStatuses[2] !== "uploading") note("retry did not restart the upload", retried);
   const settled = await evaluate(cdp, "window.__harness.resolveUpload()");
@@ -1071,12 +1073,12 @@ async function runComposerImageInsert(cdp, report, failures) {
   const inputs = await evaluate(cdp, "window.__harness.settle().then(() => window.__harness.inputTexts())");
   if (!Array.isArray(inputs) || inputs.length !== 1) note("Insert did not produce exactly one INPUT frame", inputs);
   const payload = Array.isArray(inputs) ? inputs[0] ?? "" : "";
-  if (!/^look at this( \/var\/lib\/persea-terminal-staging\/harness\/img-[0-9a-f]{32}\.png){3}$/.test(payload)) note("inserted payload drifted", { payload });
+  if (!/^look at this \/var\/lib\/persea-terminal-staging\/harness\/img-[0-9a-f]{32}\.png \/var\/lib\/persea-terminal-staging\/harness\/img-[0-9a-f]{32}\.png \/var\/lib\/persea-terminal-staging\/harness\/file-[0-9a-f]{32}\.pdf$/.test(payload)) note("inserted payload drifted", { payload });
   if (/[\r\n]/.test(payload)) note("inserted payload carried a line break", { payload });
   const after = await evaluate(cdp, "window.__harness.composerImageState()");
   if (after.chipCount !== 0 || after.textareaValue !== "") note("draft did not clear after insert", after);
-  if (!String(after.statusText).includes("3 images") || String(after.statusText).includes("not run") || after.statusHidden !== false) note("receipt did not count the images, kept the 'not run' qualifier, or stayed hidden", after);
-  report.composerImageInsert = { baseline, uploading, staged, refused, removed, failed, retried, payload, after };
+  if (!String(after.statusText).includes("3 files") || String(after.statusText).includes("not run") || after.statusHidden !== false) note("receipt did not count the files, kept the 'not run' qualifier, or stayed hidden", after);
+  report.composerImageInsert = { baseline, uploading, staged, failedDoc, removed, failed, retried, payload, after };
 }
 
 // The phone chrome. A control row never scrolls: at 390 and 320 CSS pixels on
@@ -1203,7 +1205,7 @@ async function runMobilePhoneChrome(cdp, report, failures) {
     if (!menu.opener || menu.opener.expanded !== "true" || !menu.sheet || !menu.sheet.visible) note(`${width}: the opener did not reveal the sheet`, { opener: menu.opener, sheet: menu.sheet });
     if (menu.sheet && menu.sheet.layer !== "absolute") note(`${width}: the sheet is in flow`, menu.sheet);
     if (menu.sheet && (menu.sheet.left < -0.5 || menu.sheet.right > width + 0.5)) note(`${width}: the sheet lands outside the viewport`, menu.sheet);
-	for (const label of ["Keys", "Attach image", "Keyboard settings", "Help"]) {
+	for (const label of ["Keys", "Attach file", "Keyboard settings", "Help"]) {
 	  const button = menu.sheetTiles.find((candidate) => candidate && candidate.text === label);
       if (!button || !button.visible) note(`${width}/sheet: ${label} is not visible`, button);
       else if (button.left < -0.5 || button.right > width + 0.5) note(`${width}/sheet: ${label} lands outside the viewport`, { button, width });

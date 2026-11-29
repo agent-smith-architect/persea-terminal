@@ -918,7 +918,7 @@ func (s *Server) agentInput(w http.ResponseWriter, r *http.Request) {
 	}
 	defer c.Close()
 
-	frame, err := proto.ReadFrame(c)
+	frame, err := readControlFrame(c)
 	if err != nil || frame.Type != proto.FrameControl {
 		frontLogf("component=frontdoor event=agent_input peer=%q realm=%q server=%q session=%q outcome=delivery_unknown", caller, realmName, serverLabel, sessionName)
 		writeAgentError(w, http.StatusGatewayTimeout, "delivery_unknown", "input was dispatched to the broker but confirmation timed out; inspect session output before retrying")

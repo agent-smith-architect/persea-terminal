@@ -9,8 +9,8 @@ when you close the browser or lose your connection.
 - **Keep sessions together.** Arrange up to six terminals in saved multi-pane [workspaces](ui/workspaces.md) with starter layout presets, visual editing, pane maximize, and quick switching.
 - **Pick up where you left off.** Reconnect restores retained output over compressed incremental catch-up; uncertain input is never replayed.
 - **Use your existing workflow.** Native tmux clients can stay attached. Opening a browser or adjusting workspace panes never resizes your session; geometry refits happen only on explicit request.
-- **Share text and images across devices.** A built-in [shared clipboard](ui/clipboard.md) supports direct device paste, expiring text and image clips, OSC 52 copies, and composer image staging (`Cmd/Ctrl+V` or drag and drop).
-- **Work from a phone.** Touch controls, a text composer with image attachments, a customizable [terminal key bar](ui/KEYBOARD_CONTROLS.md), and eight themes keep common actions close.
+- **Share text, images, and files across devices.** A built-in [shared clipboard](ui/clipboard.md) supports direct device paste, expiring text and image clips, OSC 52 copies, and temporary composer file/document/image staging (`⊕` picker, `Cmd/Ctrl+V`, or drag and drop).
+- **Work from a phone.** Touch controls, a text composer with file and image attachments, a customizable [terminal key bar](ui/KEYBOARD_CONTROLS.md), and eight themes keep common actions close.
 - **Coordinate with agents safely.** A built-in [Agent API and CLI](docs/agent-api.md) (`persea-terminal agent`) lets coding agents inspect workflows and sessions, read snapshots, wait for prompts, and send guarded input inside your existing security boundary — with human-wins takeover and browser-only protection locks, and no extra daemon or MCP server.
 
 <img src="docs/images/workspace-desktop.png" alt="A workspace with three terminals side by side: a shell, a log tail, and an editor" width="100%">

@@ -45,7 +45,7 @@ const PHONE = { width: 390, height: 844, deviceScaleFactor: 3, mobile: true };
 const PHONE_KEYBOARD = { width: 390, height: 508, deviceScaleFactor: 3, mobile: true };
 const DESKTOP = { width: 1024, height: 768, deviceScaleFactor: 1, mobile: false };
 const TOAST_TEXT = "Control taken from another window";
-const IMAGE_TILE = "Attach image";
+const IMAGE_TILE = "Attach file";
 
 const STATE = `(() => {
   const q = (s) => document.querySelector(s);
@@ -305,7 +305,7 @@ class Tab extends BaseTab {
 
   // Center of a sheet tile by label, scrolled into the sheet's view first.
   async tilePoint(label) {
-    label = ({ Show: "Show keyboard", Hide: "Hide keyboard", Insert: "Attach image", Switch: "Switch session" })[label] || label;
+    label = ({ Show: "Show keyboard", Hide: "Hide keyboard", Insert: "Attach file", Switch: "Switch session" })[label] || label;
     const keyIDs = { Escape: "escape", Tab: "tab", Left: "arrow-left", Down: "arrow-down", Up: "arrow-up", Right: "arrow-right", Home: "home", End: "end", "Page up": "page-up", "Page down": "page-down", Delete: "delete", Backspace: "backspace", Control: "ctrl" };
     if (keyIDs[label]) {
       const opened = await this.evaluate(`!document.querySelector('.persea-terminal-keys').hidden`);
@@ -513,7 +513,7 @@ async function main() {
     evidence.qf1d.open.openerRect = open.openerRect;
     if (evidence.qf1d.open.tilesUnderOpener.length) fail("sheet-focus", "the opener covers sheet tiles while the sheet is open", { tiles: evidence.qf1d.open.tilesUnderOpener, opener: open.openerRect, sheet: open.sheetRect });
     if (open.openerRect && open.sheetRect && open.openerRect.y + open.openerRect.h > open.sheetRect.y + 0.5) fail("sheet-focus", "the opener is not above the sheet it opens", { opener: open.openerRect, sheet: open.sheetRect });
-	for (const label of ["Keys", "Attach image", "Keyboard settings", "Help"]) {
+	for (const label of ["Keys", "Attach file", "Keyboard settings", "Help"]) {
       if (!open.tiles[label] || open.tiles[label].hidden) fail("sheet-focus", `sheet tile ${label} is absent`, Object.keys(open.tiles));
     }
 	for (const duplicate of ["Clipboard", "Composer", "Dashboard", "Switch session", "Show keyboard"]) {
@@ -541,7 +541,7 @@ async function main() {
     if (open.sheetHeadings.length !== 0) fail("sheet-focus", "the streamlined Quick actions sheet should not render redundant section headings", open.sheetHeadings);
     if (["Snippets", "Clips", "Escape", "Tab", "Control"].some(label => open.tiles[label])) fail("sheet-focus", "retired storage tiles or individual key tiles remain in the task menu", Object.keys(open.tiles));
     if (open.tiles.Prev || open.tiles.Next) fail("sheet-focus", "arbitrary Prev/Next session cycling remains in Quick actions", { Prev: open.tiles.Prev, Next: open.tiles.Next });
-    if (open.tiles[IMAGE_TILE] && (!open.tiles[IMAGE_TILE].disabled || !/Images unavailable/.test(open.tiles[IMAGE_TILE].reason))) fail("sheet-focus", "Attach image is not disabled with its staging reason", open.tiles[IMAGE_TILE]);
+    if (open.tiles[IMAGE_TILE] && (!open.tiles[IMAGE_TILE].disabled || !/Files unavailable/.test(open.tiles[IMAGE_TILE].reason))) fail("sheet-focus", "Attach file is not disabled with its staging reason", open.tiles[IMAGE_TILE]);
     if (!open.tiles["Hide keyboard"]?.hidden) fail("sheet-focus", "Hide keyboard is shown with the keyboard closed", open.tiles["Hide keyboard"]);
     await shot(tabA, "phone-02-terminal-sheet-open");
     // Outside tap: the gap in the toolbar between ↕ (or its hint) and ✎.
@@ -903,10 +903,10 @@ async function main() {
       await tabA.tapTile(IMAGE_TILE);
       const withComposer = await tabA.waitUntil((state) => state.composerOpen && !state.sheetVisible, 4_000);
       const ic = withComposer.state ?? withComposer.last;
-      const attach = ic.composerButtons.find((b) => b.label === "Attach images");
+      const attach = ic.composerButtons.find((b) => b.label === "Attach files");
       evidence.image.composer = { open: ic.composerOpen, sheetVisible: ic.sheetVisible, attach: attach ? { w: attach.rect.w, h: attach.rect.h } : null, activeKind: ic.activeKind };
       if (!withComposer.state) fail("IMAGE", "the ⊕ tile did not open the composer and close the sheet", evidence.image.composer);
-      if (!attach) fail("IMAGE", "the composer renders no ⊕ (Attach images) with staging available", evidence.image.composer);
+      if (!attach) fail("IMAGE", "the composer renders no ⊕ (Attach files) with staging available", evidence.image.composer);
       else if (attach.w < 44 || attach.h < 44) fail("touch-target-size", "the composer ⊕ is under 44×44", evidence.image.composer);
       await shot(tabA, "phone-04b-terminal-composer-with-image-button");
       const imageCensus = under44(await tabA.census());

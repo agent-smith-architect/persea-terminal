@@ -1,7 +1,5 @@
 import {
-  ALLOWED_IMAGE_TYPES,
   ATTACHMENT_LIMIT_REASON,
-  IMAGE_ACCEPT_ATTRIBUTE,
   ImageStagingError,
   MAX_COMPOSER_ATTACHMENTS,
   PASTED_IMAGE_REFUSAL_COPY,
@@ -219,6 +217,8 @@ export class Composer {
   private attachmentUploads = 0;
   private attachmentFailures = 0;
   private attachmentBytesTotal = 0;
+  private scopeGeneration = 0;
+  private pickerScope: number | undefined;
   private insetPublicationCount = 0;
   private readonly focusScrollListeners = new Set<(event: ComposerFocusScrollEvent) => void>();
   private readonly activationCleanups: Array<() => void> = [];
@@ -354,10 +354,8 @@ export class Composer {
       this.fileInput.type = "file";
       this.fileInput.hidden = true;
       this.fileInput.multiple = true;
-      // Explicit enumeration, never image/*: the list excluding HEIC is what
-      // induces iOS Safari to transcode camera-roll HEIC to JPEG in the
-      // picker (hardware-verifiable HW-2).
-      this.fileInput.setAttribute("accept", IMAGE_ACCEPT_ATTRIBUTE);
+      // Leave accept unset so operators can pick any document, archive, text
+      // file, or image (including iOS Safari "Choose Files" + "Photo Library").
       this.fileInput.addEventListener("change", this.onFileInputChange);
       // A plain click listener on purpose: the native picker takes focus and
       // collapses the software keyboard regardless, so a keyboard-preserving
@@ -366,9 +364,9 @@ export class Composer {
       this.attachButton = document.createElement("button");
       this.attachButton.type = "button";
       this.attachButton.className = "attachment-page__button attachment-page__composer-attach";
-      this.attachButton.textContent = this.symbolic ? "\u2295" : "\u2295 Image";
-      this.attachButton.setAttribute("aria-label", "Attach images");
-      this.attachButton.title = "Attach images";
+      this.attachButton.textContent = this.symbolic ? "\u2295" : "\u2295 Attach";
+      this.attachButton.setAttribute("aria-label", "Attach files");
+      this.attachButton.title = "Attach files";
       this.attachButton.hidden = this.stageImage === undefined;
       this.activationCleanups.push(bindGenerationFencedClickActivation(
         this.attachButton,
@@ -467,6 +465,7 @@ export class Composer {
   // synchronous task, so an image can never cross session authority.
   rescope(storageScope: string | undefined, stageImage?: ComposerOptions["stageImage"]): void {
     if (this.destroyed) return;
+    this.scopeGeneration += 1;
     this.flushStoredDraft();
     this.clearAttachments();
     this.storageKey = storageScope === undefined ? undefined : `${DRAFT_STORAGE_PREFIX}${storageScope}`;
@@ -490,16 +489,18 @@ export class Composer {
   openImagePickerFromTrustedEvent(event: Event): boolean {
     if (!this.openFromTrustedEvent(event)) return false;
     if (!this.stageImage || !this.fileInput || this.attachments.length >= MAX_COMPOSER_ATTACHMENTS) return false;
+    this.pickerScope = this.scopeGeneration;
     this.fileInput.click();
     return true;
   }
 
-  /** Adds an explicitly chosen shared image through the same staging and
-   * cancellation path as a file-picker attachment. It never sends terminal input. */
+  /** Adds an explicitly chosen or dropped file/image through the same staging
+   * and cancellation path as a file-picker attachment. It never sends terminal input. */
   addClipboardImage(file: File): boolean {
     if (this.destroyed || !this.stageImage || this.attachments.length >= MAX_COMPOSER_ATTACHMENTS) return false;
-    if (!ALLOWED_IMAGE_TYPES.includes(file.type)) { this.addTypeRefusedFile(file); this.showWithoutFocus(); return true; }
-    this.stageFile(file); this.showWithoutFocus(); return true;
+    this.stageFile(file);
+    this.showWithoutFocus();
+    return true;
   }
 
   addClipboardRefusedImage(refused: File | undefined): boolean {
@@ -655,6 +656,7 @@ export class Composer {
     this.flushStoredDraft();
     this.removeInset(false);
     this.destroyed = true;
+    this.scopeGeneration += 1;
     this.clearAttachments();
     this.insetGeneration += 1;
     if (this.saveTimer !== undefined) window.clearTimeout(this.saveTimer);
@@ -791,6 +793,25 @@ export class Composer {
       this.render(uploadBlock);
       return;
     }
+    // Check whether any staged file outlived its server TTL before inserting
+    // a path that may already have been reaped.
+    const now = Date.now();
+    let expiredCount = 0;
+    for (const attachment of this.attachments) {
+      if (attachment.status !== "staged" || !attachment.expiresAt) continue;
+      const expiryMs = Date.parse(attachment.expiresAt);
+      if (Number.isFinite(expiryMs) && expiryMs <= now) {
+        attachment.status = "failed";
+        attachment.path = undefined;
+        attachment.error = "Staged file expired — Retry";
+        this.attachmentFailures += 1;
+        expiredCount += 1;
+      }
+    }
+    if (expiredCount > 0) {
+      this.render();
+      return;
+    }
     // composedText() already normalizes the text segment BEFORE appending
     // staged paths, and its result is a fixed point of normalizeComposedText,
     // so nothing here needs a second pass.
@@ -889,7 +910,7 @@ export class Composer {
     const punctuationHint = SMART_PUNCTUATION.test(text) ? "Smart punctuation found" : "";
     const uploadHint = attachmentUploadBlockReason(this.attachments) ?? "";
     const failureHint = attachmentFailureStatus(this.attachments);
-    const restoreHint = this.restoredWithoutImages ? "Restored text only \u2014 images were not restored" : "";
+    const restoreHint = this.restoredWithoutImages ? "Restored text only \u2014 attachments were not restored" : "";
     let stateStatus = "";
     if (forcedStatus) stateStatus = forcedStatus;
     else if (this.contentState === "guard") stateStatus = "The program in the terminal does not accept pasted line breaks safely \u2014 each line would run on arrival.";
@@ -898,7 +919,7 @@ export class Composer {
       const verb = this.delivery === "pending" ? "Inserting" : "Inserted";
       const ellipsis = this.delivery === "pending" ? "\u2026" : "";
       stateStatus = this.lastSentImages > 0
-        ? `${verb} ${this.lastSentLength.toLocaleString()} ch \u00b7 ${this.lastSentImages.toLocaleString()} image${this.lastSentImages === 1 ? "" : "s"}${ellipsis}`
+        ? `${verb} ${this.lastSentLength.toLocaleString()} ch \u00b7 ${this.lastSentImages.toLocaleString()} file${this.lastSentImages === 1 ? "" : "s"}${ellipsis}`
         : `${verb} ${this.lastSentLength.toLocaleString()} ch${ellipsis}`;
     }
     const pendingHint = this.pendingInsert && this.contentState !== "sent" ? "Waiting for the last Insert to reach the terminal" : "";
@@ -935,8 +956,8 @@ export class Composer {
     if (this.attachButton) {
       const full = this.attachments.length >= MAX_COMPOSER_ATTACHMENTS;
       this.attachButton.disabled = full;
-      this.attachButton.title = full ? ATTACHMENT_LIMIT_REASON : "Attach images";
-      this.attachButton.setAttribute("aria-label", full ? ATTACHMENT_LIMIT_REASON : "Attach images");
+      this.attachButton.title = full ? ATTACHMENT_LIMIT_REASON : "Attach files";
+      this.attachButton.setAttribute("aria-label", full ? ATTACHMENT_LIMIT_REASON : "Attach files");
     }
     if (this.attachments.length === 0) {
       delete this.panel.dataset.attachments;
@@ -975,12 +996,12 @@ export class Composer {
       note.title = note.textContent;
       chip.append(note);
       if (attachment.file) {
-        const retry = this.chipButton("Retry", `Retry image ${index + 1} of ${this.attachments.length}`);
+        const retry = this.chipButton("Retry", `Retry file ${index + 1} of ${this.attachments.length}`);
         this.renderedActivationCleanups.push(bindGenerationFencedClickActivation(retry, () => this.retryAttachment(attachment), () => !this.destroyed, this.options.interactionGeneration));
         chip.append(retry);
       }
     }
-    const remove = this.chipButton("\u00d7", `Remove image ${index + 1} of ${this.attachments.length}`);
+    const remove = this.chipButton("\u00d7", `Remove file ${index + 1} of ${this.attachments.length}`);
     this.renderedActivationCleanups.push(bindGenerationFencedClickActivation(remove, () => this.removeAttachment(attachment), () => !this.destroyed, this.options.interactionGeneration));
     chip.append(remove);
     return chip;
@@ -1078,7 +1099,10 @@ export class Composer {
     }).catch((error: unknown) => {
       if (this.destroyed || controller.signal.aborted || !this.attachments.includes(attachment)) return;
       attachment.status = "failed";
-      attachment.error = imageStagingFailureCopy(error instanceof ImageStagingError ? error.kind : "network");
+      attachment.error = imageStagingFailureCopy(
+        error instanceof ImageStagingError ? error.kind : "network",
+        error instanceof ImageStagingError ? error.maxBytes : undefined,
+      );
       attachment.abort = undefined;
       this.attachmentFailures += 1;
       this.render();
@@ -1402,42 +1426,25 @@ export class Composer {
   };
   private readonly onAttachClick: EventListener = () => {
     if (this.destroyed || !this.stageImage || !this.fileInput || this.attachments.length >= MAX_COMPOSER_ATTACHMENTS) return;
+    this.pickerScope = this.scopeGeneration;
     this.fileInput.click();
   };
   private readonly onFileInputChange: EventListener = () => {
     if (this.destroyed || !this.fileInput) return;
+    const stalePicker = this.pickerScope !== undefined && this.pickerScope !== this.scopeGeneration;
+    this.pickerScope = undefined;
     const files = Array.from(this.fileInput.files ?? []);
     this.fileInput.value = "";
+    if (stalePicker || !this.stageImage) return;
     for (const file of files) {
-      // The accept list guides the picker but guarantees nothing; a file
-      // outside the allow-list fails fast with the same closed copy the
-      // server would answer with, sparing the useless upload.
-      if (ALLOWED_IMAGE_TYPES.includes(file.type)) this.stageFile(file);
-      else this.addTypeRefusedFile(file);
+      this.stageFile(file);
     }
     // Focus returns to the textarea after the picker; on iOS this raises the
     // keyboard only on the operator's next tap, which is the stated cost of
     // the native picker (paste is the fast path).
     this.restoreTextareaFocus();
   };
-  private addTypeRefusedFile(file: File): void {
-    if (this.attachments.length >= MAX_COMPOSER_ATTACHMENTS) {
-      this.render(ATTACHMENT_LIMIT_REASON);
-      return;
-    }
-    this.attachments.push({
-      localId: `attachment-${(attachmentSerial += 1)}`,
-      file,
-      label: attachmentDisplayLabel(file.name),
-      bytes: file.size,
-      status: "failed",
-      error: imageStagingFailureCopy("unsupported_type"),
-    });
-    this.attachmentFailures += 1;
-    this.render();
-  }
-  // Paste interception, two-stage: the event is captured only
-  // when at least one image FILE item is present, so a plain text paste — the
+  // Paste interception: the event is captured only when at least one FILE item is present, so a plain text paste — the
   // phone's only clipboard route into the terminal — is never intercepted. A
   // mixed clipboard keeps both halves; an allow-listed image stages; any
   // other image kind becomes a visible failed chip, never a silent drop.

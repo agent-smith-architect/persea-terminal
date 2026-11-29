@@ -1,12 +1,19 @@
-import { ImageStagingError, type ComposerStagedImage, type ImageStagingFailureKind } from "./composer_attachments";
+import {
+  ALLOWED_IMAGE_TYPES,
+  ImageStagingError,
+  extractStagedFileExtension,
+  type ComposerStagedImage,
+  type ImageStagingFailureKind,
+} from "./composer_attachments";
 import { boundedTransfer } from "./bounded_fetch";
 import { csrfToken, refreshCSRFToken } from "./csrf_refresh";
 
-// Browser client for POST /api/session-images. Same code shape as the
-// diagnostic autosave client: raw body (no multipart, no filename field — the
-// client filename never leaves the browser), current CSRF token with exactly
-// one refresh-and-retry on 403, and full validation of status, headers, and
-// parsed shape before the returned path is trusted.
+// Browser client for POST /api/session-images and POST /api/session-files.
+// Raw body (no multipart, no filename field — the client filename never leaves
+// the browser; only an optional sanitized ASCII extension accompanies general
+// file uploads), current CSRF token with exactly one refresh-and-retry on 403,
+// and full validation of status, headers, and parsed shape before the returned
+// path is trusted.
 
 export type ImageStagingResponse = Readonly<{
   status: number;
@@ -35,9 +42,12 @@ const defaultCSRF: CSRFSource = Object.freeze({
 // remains the authority that confines the path to the exact configured root.
 // Anything else is treated as a malformed response, never inserted.
 const STAGED_IMAGE_PATH = /^(?:\/[A-Za-z0-9][A-Za-z0-9_.-]{0,63})+\/img-[0-9a-f]{32}\.(png|jpg|gif|webp)$/;
+const STAGED_FILE_PATH = /^(?:\/[A-Za-z0-9][A-Za-z0-9_.-]{0,63})+\/file-[0-9a-f]{32}(?:\.[a-z0-9]{1,12}|\.tar\.(?:gz|bz2|xz|zst|lz4))?$/;
 const STAGED_IMAGE_PATH_MAX = 512;
 const STAGED_IMAGE_ID = /^[0-9a-f]{32}$/;
 const STAGED_MEDIA_TYPES = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"]);
+const STAGED_FILE_MEDIA_TYPE = /^[a-z0-9][a-z0-9!#$&^_.+-]{0,63}\/[a-z0-9][a-z0-9!#$&^_.+-]{0,127}$/;
+const IMAGE_ROUTE_MAX_BYTES = 10 * 1024 * 1024;
 
 function refusalKind(status: number): ImageStagingFailureKind {
   switch (status) {
@@ -47,6 +57,13 @@ function refusalKind(status: number): ImageStagingFailureKind {
     case 507: return "capacity";
     default: return "unavailable";
   }
+}
+
+function parseMaxUploadBytes(response: ImageStagingResponse): number | undefined {
+  const raw = response.headers.get("X-Persea-Max-Upload-Bytes");
+  if (!raw || !/^\d+$/.test(raw)) return undefined;
+  const parsed = Number.parseInt(raw, 10);
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : undefined;
 }
 
 export function parseStagedImageResponse(value: unknown): ComposerStagedImage {
@@ -72,21 +89,46 @@ export function parseStagedImageResponse(value: unknown): ComposerStagedImage {
   });
 }
 
-export async function stageSessionImage(
-  realm: string,
+export function parseStagedFileResponse(value: unknown): ComposerStagedImage {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) {
+    throw new ImageStagingError("network");
+  }
+  const record = value as Record<string, unknown>;
+  const keys = Object.keys(record).sort().join(",");
+  if (keys !== "bytes,expires_at,id,media_type,path"
+    || typeof record.id !== "string" || !STAGED_IMAGE_ID.test(record.id)
+    || typeof record.path !== "string" || record.path.length > STAGED_IMAGE_PATH_MAX || !STAGED_FILE_PATH.test(record.path)
+    || typeof record.bytes !== "number" || !Number.isSafeInteger(record.bytes) || record.bytes < 0
+    || typeof record.media_type !== "string" || !STAGED_FILE_MEDIA_TYPE.test(record.media_type)
+    || typeof record.expires_at !== "string" || record.expires_at === "") {
+    throw new ImageStagingError("network");
+  }
+  return Object.freeze({
+    id: record.id,
+    path: record.path,
+    bytes: record.bytes,
+    mediaType: record.media_type,
+    expiresAt: record.expires_at,
+  });
+}
+
+async function postStagedPayload(
+  url: string,
+  contentType: string,
   file: File,
   signal: AbortSignal,
-  fetcher: ImageStagingFetch = boundedTransfer,
-  csrf: CSRFSource = defaultCSRF,
+  fetcher: ImageStagingFetch,
+  csrf: CSRFSource,
+  parse: (value: unknown) => ComposerStagedImage,
 ): Promise<ComposerStagedImage> {
   const post = (token: string): Promise<ImageStagingResponse> => fetcher(
-    `/api/session-images?realm=${encodeURIComponent(realm)}`,
+    url,
     {
       method: "POST",
       cache: "no-store",
       credentials: "same-origin",
       signal,
-      headers: { "Content-Type": file.type, "X-Persea-CSRF": token },
+      headers: { "Content-Type": contentType, "X-Persea-CSRF": token },
       // The raw bytes and nothing else: no multipart wrapper, no filename.
       body: file,
     },
@@ -111,7 +153,9 @@ export async function stageSessionImage(
     if (signal.aborted) throw error;
     throw new ImageStagingError("network");
   }
-  if (response.status !== 201) throw new ImageStagingError(refusalKind(response.status));
+  if (response.status !== 201) {
+    throw new ImageStagingError(refusalKind(response.status), response.status === 413 ? parseMaxUploadBytes(response) : undefined);
+  }
   if (response.headers.get("Cache-Control") !== "no-store"
     || response.headers.get("Content-Type")?.split(";", 1)[0]?.trim() !== "application/json") {
     throw new ImageStagingError("network");
@@ -122,5 +166,58 @@ export async function stageSessionImage(
   } catch {
     throw new ImageStagingError("network");
   }
-  return parseStagedImageResponse(parsed);
+  return parse(parsed);
+}
+
+export async function stageSessionImage(
+  realm: string,
+  file: File,
+  signal: AbortSignal,
+  fetcher: ImageStagingFetch = boundedTransfer,
+  csrf: CSRFSource = defaultCSRF,
+): Promise<ComposerStagedImage> {
+  return postStagedPayload(
+    `/api/session-images?realm=${encodeURIComponent(realm)}`,
+    file.type,
+    file,
+    signal,
+    fetcher,
+    csrf,
+    parseStagedImageResponse,
+  );
+}
+
+export async function stageSessionFile(
+  realm: string,
+  file: File,
+  signal: AbortSignal,
+  fetcher: ImageStagingFetch = boundedTransfer,
+  csrf: CSRFSource = defaultCSRF,
+): Promise<ComposerStagedImage> {
+  const ext = extractStagedFileExtension(file.name, file.type);
+  const query = ext
+    ? `realm=${encodeURIComponent(realm)}&ext=${encodeURIComponent(ext)}`
+    : `realm=${encodeURIComponent(realm)}`;
+  return postStagedPayload(
+    `/api/session-files?${query}`,
+    "application/octet-stream",
+    file,
+    signal,
+    fetcher,
+    csrf,
+    parseStagedFileResponse,
+  );
+}
+
+export async function stageSessionAttachment(
+  realm: string,
+  file: File,
+  signal: AbortSignal,
+  fetcher: ImageStagingFetch = boundedTransfer,
+  csrf: CSRFSource = defaultCSRF,
+): Promise<ComposerStagedImage> {
+  if (ALLOWED_IMAGE_TYPES.includes(file.type) && file.size > 0 && file.size <= IMAGE_ROUTE_MAX_BYTES) {
+    return stageSessionImage(realm, file, signal, fetcher, csrf);
+  }
+  return stageSessionFile(realm, file, signal, fetcher, csrf);
 }

@@ -159,6 +159,11 @@ type Server struct {
 	brokerPongTimeout       time.Duration
 	imageTransferTimeout    time.Duration
 	brokerImageStageTimeout time.Duration
+	uploadMu                sync.Mutex
+	uploadInFlightBytes     int64
+	uploadInFlightCount     int
+	maxUploadInFlightBytes  int64
+	maxUploadConcurrent     int
 	upgrader                websocket.Upgrader
 	limiter                 operatorLimiter
 	previews                *previewStore
@@ -560,6 +565,7 @@ func (s *Server) handler() http.Handler {
 	}
 	if s.cfg.ImageUploadMaxBytes > 0 {
 		mux.HandleFunc("POST /api/session-images", s.stageSessionImage)
+		mux.HandleFunc("POST /api/session-files", s.stageSessionFile)
 	}
 	mux.HandleFunc("GET /api/snapshot", s.snapshot)
 	mux.HandleFunc("GET /ws", s.terminal)
@@ -660,11 +666,31 @@ func writeControl(w io.Writer, c proto.Control) error {
 	}
 	return proto.WriteFrame(w, proto.FrameControl, p)
 }
+func readControlFrame(r io.Reader) (proto.Frame, error) {
+	return proto.ReadFrameWithAdmission(r, func(t proto.FrameType, n uint32) error {
+		if t != proto.FrameControl || n > proto.MaxControl {
+			return fmt.Errorf("%w: unexpected frame 0x%02x (%d bytes)", proto.ErrInvalidFrame, byte(t), n)
+		}
+		return nil
+	})
+}
+
+func readAllowedFrames(r io.Reader, allowed ...proto.FrameType) (proto.Frame, error) {
+	return proto.ReadFrameWithAdmission(r, func(t proto.FrameType, _ uint32) error {
+		for _, want := range allowed {
+			if t == want {
+				return nil
+			}
+		}
+		return fmt.Errorf("%w: unexpected frame 0x%02x", proto.ErrInvalidFrame, byte(t))
+	})
+}
+
 func hello(c net.Conn) error {
 	if e := writeControl(c, proto.Control{Type: "hello", V: 1}); e != nil {
 		return e
 	}
-	f, e := proto.ReadFrame(c)
+	f, e := readControlFrame(c)
 	if e != nil || f.Type != proto.FrameControl {
 		return fmt.Errorf("invalid broker hello")
 	}
@@ -748,7 +774,7 @@ func fetchRealmInventoryCtx(ctx context.Context, realm config.Realm) realmInvent
 	if err != nil {
 		return realmInventoryResult{err: err}
 	}
-	f, err := proto.ReadFrame(c)
+	f, err := readControlFrame(c)
 	if err != nil || f.Type != proto.FrameControl {
 		if err == nil {
 			err = fmt.Errorf("invalid inventory response")
@@ -1257,7 +1283,7 @@ func requestRealmSession(realm config.Realm, server, name string) (string, strin
 	if err = writeControl(c, proto.Control{Type: "create", ServerLabel: server, Name: name}); err != nil {
 		return "", "", err
 	}
-	f, err := proto.ReadFrame(c)
+	f, err := readControlFrame(c)
 	if err != nil {
 		return "", "", err
 	}
@@ -1360,7 +1386,7 @@ func requestRealmAdoption(realm config.Realm, server, sessionID string, historyR
 	if err = writeControl(c, proto.Control{Type: "adopt", ServerLabel: server, SessionID: sessionID, HistoryRows: historyRows}); err != nil {
 		return "", err
 	}
-	f, err := proto.ReadFrame(c)
+	f, err := readControlFrame(c)
 	if err != nil {
 		return "", err
 	}
@@ -1478,7 +1504,7 @@ func requestRealmRefit(realm config.Realm, authority proto.Authority, columns, r
 	if err = writeControl(c, proto.Control{Type: "refit", Authority: &authority, Cols: columns, Rows: rows, ID: operation}); err != nil {
 		return "", 0, "", "", "", err
 	}
-	f, err := proto.ReadFrame(c)
+	f, err := readControlFrame(c)
 	if err != nil {
 		return "", 0, "", "", "", err
 	}
@@ -1744,7 +1770,7 @@ func (s *Server) snapshot(w http.ResponseWriter, r *http.Request) {
 }
 
 func readSnapshot(r io.Reader) (proto.Control, []byte, bool, error) {
-	first, err := proto.ReadFrame(r)
+	first, err := readControlFrame(r)
 	if err != nil || first.Type != proto.FrameControl {
 		return proto.Control{}, nil, false, fmt.Errorf("invalid snapshot metadata")
 	}
@@ -1761,7 +1787,7 @@ func readSnapshot(r io.Reader) (proto.Control, []byte, bool, error) {
 	data := []byte{}
 	bounded := false
 	for {
-		frame, err := proto.ReadFrame(r)
+		frame, err := readAllowedFrames(r, proto.FrameData, proto.FrameControl)
 		if err != nil {
 			return meta, nil, bounded, err
 		}
@@ -2085,7 +2111,7 @@ func wsReadPump(ws *websocket.Conn, reads chan<- wsRead, done <-chan struct{}) {
 
 func brokerReadPump(c io.Reader, frames chan<- readBrokerFrame, done <-chan struct{}) {
 	for {
-		frame, err := proto.ReadFrame(c)
+		frame, err := readAllowedFrames(c, proto.FrameControl, proto.FrameData, proto.FrameAttachment)
 		select {
 		case frames <- readBrokerFrame{frame: frame, err: err}:
 		case <-done:
@@ -2290,7 +2316,7 @@ func (s *Server) terminal(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer c.Close()
-	first, err := proto.ReadFrame(c)
+	first, err := readControlFrame(c)
 	if err != nil || first.Type != proto.FrameControl {
 		code := s.logTerminalFailure("broker_unavailable", &a)
 		_ = writeWSCloseReason(writes, writerDone, code)

@@ -37,17 +37,66 @@ const InventorySessionLimit = 128
 const SetupTimeout = 2 * time.Second
 const AttachSetupTimeout = SetupTimeout
 const ImageStageTimeout = 15 * time.Second
+const FileStageTimeout = 30 * time.Second
 const AttachedReadTimeout = 100 * time.Second
+const (
+	defaultBrokerStageInFlightBytes = int64(64 << 20)
+	defaultBrokerStageConcurrent    = 2
+	stagingReapInterval             = 15 * time.Minute
+)
+
+var (
+	errStageFrameMismatch   = errors.New("stage frame mismatch")
+	errStageBudgetFull      = errors.New("stage budget full")
+	errControlFrameRequired = errors.New("control frame required")
+)
 
 type Server struct {
-	socketPath        string
-	config            config.Broker
-	images            *imageStager
-	panes             *paneRegistry
-	birth             sessionBirthEffect
-	unified           *UnifiedDevPaneEffects
-	inventoryTurn     atomic.Uint64
-	imageStageTimeout time.Duration
+	socketPath          string
+	config              config.Broker
+	images              *imageStager
+	panes               *paneRegistry
+	birth               sessionBirthEffect
+	unified             *UnifiedDevPaneEffects
+	inventoryTurn       atomic.Uint64
+	imageStageTimeout   time.Duration
+	stageMu             sync.Mutex
+	stageInFlightBytes  int64
+	stageInFlightCount  int
+	stageByteLimit      int64
+	stageCountLimit     int
+}
+
+func (s *Server) admitStagePayload(size int64) (func(), bool) {
+	if size < 0 {
+		return nil, false
+	}
+	s.stageMu.Lock()
+	defer s.stageMu.Unlock()
+	byteLimit := s.stageByteLimit
+	if byteLimit <= 0 {
+		byteLimit = defaultBrokerStageInFlightBytes
+	}
+	countLimit := s.stageCountLimit
+	if countLimit <= 0 {
+		countLimit = defaultBrokerStageConcurrent
+	}
+	if s.stageInFlightCount >= countLimit || s.stageInFlightBytes+size > byteLimit {
+		return nil, false
+	}
+	s.stageInFlightCount++
+	s.stageInFlightBytes += size
+	released := false
+	return func() {
+		s.stageMu.Lock()
+		defer s.stageMu.Unlock()
+		if released {
+			return
+		}
+		released = true
+		s.stageInFlightCount--
+		s.stageInFlightBytes -= size
+	}, true
 }
 
 func (s *Server) imageStageDeadline() time.Duration {
@@ -55,6 +104,13 @@ func (s *Server) imageStageDeadline() time.Duration {
 		return s.imageStageTimeout
 	}
 	return ImageStageTimeout
+}
+
+func (s *Server) fileStageDeadline() time.Duration {
+	if s.imageStageTimeout > 0 {
+		return s.imageStageTimeout
+	}
+	return FileStageTimeout
 }
 
 type unifiedAttachmentFrameWriter struct {
@@ -1825,6 +1881,22 @@ func serve(listener net.Listener, cfg config.Broker, effects PaneEffects) error 
 		}
 	}
 	s := &Server{config: cfg, images: images}
+	if images != nil {
+		reapStop := make(chan struct{})
+		defer close(reapStop)
+		go func() {
+			ticker := time.NewTicker(stagingReapInterval)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-reapStop:
+					return
+				case <-ticker.C:
+					images.reapExpired()
+				}
+			}
+		}()
+	}
 	if effects != nil {
 		s.panes = newPaneRegistry(effects)
 		s.birth = s.panes
@@ -1923,15 +1995,18 @@ func (s *Server) handleConn(conn net.Conn) {
 	writer := &lockedWriter{w: conn}
 	helloSeen := false
 	for {
-		frame, err := proto.ReadFrame(conn)
+		frame, err := proto.ReadFrameWithAdmission(conn, func(t proto.FrameType, _ uint32) error {
+			if t != proto.FrameControl {
+				return errControlFrameRequired
+			}
+			return nil
+		})
 		if err != nil {
-			if errors.Is(err, proto.ErrInvalidFrame) {
+			if errors.Is(err, errControlFrameRequired) {
+				_ = writer.control(proto.Control{Type: "error", Code: "protocol", Msg: "control message required"})
+			} else if errors.Is(err, proto.ErrInvalidFrame) {
 				_ = writer.control(proto.Control{Type: "error", Code: "bad_frame", Msg: err.Error()})
 			}
-			return
-		}
-		if frame.Type != proto.FrameControl {
-			_ = writer.control(proto.Control{Type: "error", Code: "protocol", Msg: "control message required"})
 			return
 		}
 		ctrl, err := proto.DecodeControl(frame.Payload)
@@ -1941,6 +2016,11 @@ func (s *Server) handleConn(conn net.Conn) {
 		}
 		if ctrl.Type == proto.ControlImageStage {
 			if err := validateImageStageControl(frame.Payload, ctrl); err != nil {
+				_ = writer.control(proto.Control{Type: "error", Code: "bad_control", Msg: err.Error()})
+				return
+			}
+		} else if ctrl.Type == proto.ControlFileStage {
+			if err := validateFileStageControl(frame.Payload, ctrl); err != nil {
 				_ = writer.control(proto.Control{Type: "error", Code: "bad_control", Msg: err.Error()})
 				return
 			}
@@ -1978,18 +2058,34 @@ func (s *Server) handleConn(conn net.Conn) {
 			if err := conn.SetDeadline(time.Now().Add(s.imageStageDeadline())); err != nil {
 				return
 			}
-			image, err := proto.ReadFrame(conn)
+			var releaseStage func()
+			image, err := proto.ReadFrameWithAdmission(conn, func(t proto.FrameType, n uint32) error {
+				if t != proto.FrameImage || int(n) != ctrl.Bytes {
+					return errStageFrameMismatch
+				}
+				rel, ok := s.admitStagePayload(int64(n))
+				if !ok {
+					return errStageBudgetFull
+				}
+				releaseStage = rel
+				return nil
+			})
 			if err != nil {
-				if errors.Is(err, proto.ErrInvalidFrame) {
+				if releaseStage != nil {
+					releaseStage()
+				}
+				switch {
+				case errors.Is(err, errStageFrameMismatch):
+					_ = writer.control(proto.Control{Type: "error", Code: "protocol", Msg: "image frame does not match declaration"})
+				case errors.Is(err, errStageBudgetFull):
+					_ = writer.control(proto.Control{Type: proto.ControlImageRefused, Code: proto.ImageRefusalCapacity})
+				case errors.Is(err, proto.ErrInvalidFrame):
 					_ = writer.control(proto.Control{Type: "error", Code: "bad_frame", Msg: err.Error()})
 				}
 				return
 			}
-			if image.Type != proto.FrameImage || len(image.Payload) != ctrl.Bytes {
-				_ = writer.control(proto.Control{Type: "error", Code: "protocol", Msg: "image frame does not match declaration"})
-				return
-			}
 			if s.images == nil {
+				releaseStage()
 				if writer.control(proto.Control{Type: proto.ControlImageRefused, Code: proto.ImageRefusalImagesDisabled}) != nil {
 					return
 				}
@@ -1998,7 +2094,61 @@ func (s *Server) handleConn(conn net.Conn) {
 				}
 				continue
 			}
-			if writer.control(s.images.stage(ctrl.MediaType, image.Payload)) != nil {
+			stagedResp := s.images.stage(ctrl.MediaType, image.Payload)
+			releaseStage()
+			if writer.control(stagedResp) != nil {
+				return
+			}
+			if err := conn.SetDeadline(time.Now().Add(SetupTimeout)); err != nil {
+				return
+			}
+		case proto.ControlFileStage:
+			if ctrl.Bytes > proto.MaxFile {
+				_ = writer.control(proto.Control{Type: proto.ControlFileRefused, Code: proto.ImageRefusalTooLarge})
+				continue
+			}
+			if err := conn.SetDeadline(time.Now().Add(s.fileStageDeadline())); err != nil {
+				return
+			}
+			var releaseStage func()
+			fileFrame, err := proto.ReadFrameWithAdmission(conn, func(t proto.FrameType, n uint32) error {
+				if t != proto.FrameFile || int(n) != ctrl.Bytes {
+					return errStageFrameMismatch
+				}
+				rel, ok := s.admitStagePayload(int64(n))
+				if !ok {
+					return errStageBudgetFull
+				}
+				releaseStage = rel
+				return nil
+			})
+			if err != nil {
+				if releaseStage != nil {
+					releaseStage()
+				}
+				switch {
+				case errors.Is(err, errStageFrameMismatch):
+					_ = writer.control(proto.Control{Type: "error", Code: "protocol", Msg: "file frame does not match declaration"})
+				case errors.Is(err, errStageBudgetFull):
+					_ = writer.control(proto.Control{Type: proto.ControlFileRefused, Code: proto.ImageRefusalCapacity})
+				case errors.Is(err, proto.ErrInvalidFrame):
+					_ = writer.control(proto.Control{Type: "error", Code: "bad_frame", Msg: err.Error()})
+				}
+				return
+			}
+			if s.images == nil {
+				releaseStage()
+				if writer.control(proto.Control{Type: proto.ControlFileRefused, Code: proto.ImageRefusalImagesDisabled}) != nil {
+					return
+				}
+				if err := conn.SetDeadline(time.Now().Add(SetupTimeout)); err != nil {
+					return
+				}
+				continue
+			}
+			stagedResp := s.images.stageFile(ctrl.FileExt, fileFrame.Payload)
+			releaseStage()
+			if writer.control(stagedResp) != nil {
 				return
 			}
 			if err := conn.SetDeadline(time.Now().Add(SetupTimeout)); err != nil {

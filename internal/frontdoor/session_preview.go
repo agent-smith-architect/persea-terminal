@@ -224,7 +224,7 @@ func requestRealmPreview(realm config.Realm, server, sessionID string) (previewO
 	if err = writeControl(c, proto.Control{Type: "preview", ServerLabel: server, SessionID: sessionID}); err != nil {
 		return previewOutcome{}, err
 	}
-	f, err := proto.ReadFrame(c)
+	f, err := readControlFrame(c)
 	if err != nil {
 		return previewOutcome{}, err
 	}

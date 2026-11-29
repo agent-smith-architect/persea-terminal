@@ -20,7 +20,7 @@ import "./workspace_page.css";
 import { refreshCSRFToken } from "./csrf_refresh";
 import { filterSessionList, unifiedBlockedMessage, unifiedTerminalURL, type DashboardInventory, type DashboardSession, type HistoryChoice } from "./dashboard";
 import { ADOPTION_HISTORY_ROWS, readScrollbackRows, readTerminalScrollbackRows } from "./scrollback_preferences";
-import { stageSessionImage } from "./image_staging_client";
+import { stageSessionAttachment } from "./image_staging_client";
 import { SnippetService, deviceOrigin } from "./snippet_client";
 import { pendingIdentityFromSession, writeLastSession } from "./session_memory";
 import { OperatorPreferencesService, type OperatorPreferenceSubscription } from "./operator_preferences";
@@ -1052,8 +1052,8 @@ export class WorkspacePage {
       ...(session.canStageImages ? { imageRealm: session.realm } : {}),
       preferences: this.preferences,
       workspaceCell: true,
-      ...(session.canStageImages ? { stageImage: (file: File, signal: AbortSignal) => stageSessionImage(session.realm, file, signal) } : {}),
-      stageImageForRealm: (realm: string, file: File, signal: AbortSignal) => stageSessionImage(realm, file, signal),
+      ...(session.canStageImages ? { stageImage: (file: File, signal: AbortSignal) => stageSessionAttachment(session.realm, file, signal) } : {}),
+      stageImageForRealm: (realm: string, file: File, signal: AbortSignal) => stageSessionAttachment(realm, file, signal),
       // No single-terminal reload key: one sessionStorage key cannot carry N
       // handles, and a workspace reload re-resolves at the load boundary.
       onSessionCommitted: (committed) => {
