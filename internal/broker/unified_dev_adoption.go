@@ -395,6 +395,14 @@ func (unit *unifiedDevUnit) commitAdoption(responses []string, holder *unifiedDe
 	if err != nil {
 		return nil, unifiedjournal.PaneKey{}, false, err
 	}
+	excludedPreHistory := trimmed
+	if !excludedPreHistory && unit.birth.adoption != nil {
+		if probe, probeErr := parseAdoptionProbe(strings.TrimSpace(responses[2])); probeErr == nil {
+			if probe.historySize > unit.birth.adoption.historyRows {
+				excludedPreHistory = true
+			}
+		}
+	}
 	var key unifiedjournal.PaneKey
 	var reservation *unifiedjournal.AdoptionReservation
 	for tries := 0; tries < 16 && reservation == nil; tries++ {
@@ -460,6 +468,7 @@ func (unit *unifiedDevUnit) commitAdoption(responses []string, holder *unifiedDe
 	holder.clearPendingLocked()
 	holder.initial = op
 	holder.geometry = geometry
+	holder.excludedPreHistory = excludedPreHistory
 	holder.streaming = true
 	holder.mu.Unlock()
 	return reservation, key, trimmed, nil

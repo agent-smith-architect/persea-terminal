@@ -133,6 +133,7 @@ func TestNoDestructiveOrImplicitResizeProductCallsites(t *testing.T) {
 	unifiedAdoptionAttachShapeChecked := false
 	unifiedRecoveryAttachShapeChecked := false
 	previewCaptureShapeChecked := false
+	checkpointCaptureShapeChecked := false
 	shadowCreateCalls, shadowDestroyCalls := 0, 0
 	operatorCreateCalls := 0
 	resizeWindowCalls, ptySetSizeCalls := 0, 0
@@ -186,6 +187,18 @@ func TestNoDestructiveOrImplicitResizeProductCallsites(t *testing.T) {
 				// grow flags nor migrate to a name-based or writable form, and
 				// the preview stays a stateless read that stores nothing.
 				previewCaptureShapeChecked = bytes.Contains(b, []byte(`tmuxOutput(server, "capture-pane", "-p", "-e", "-t", d.PaneID, "-S", strconv.Itoa(-proto.PreviewRowLimit), "-E", "-")`))
+			}
+			if strings.HasSuffix(path, filepath.Join("broker", "recording_checkpoint.go")) {
+				// In-generation checkpoints capture active rows, saved screen,
+				// and pending prefix into named tmux buffers saved directly to
+				// broker-private files and immediately deleted, never printing
+				// scrollback bytes onto the control-mode stream.
+				checkpointCaptureShapeChecked = bytes.Contains(b, []byte(`"capture-pane -e -N -S -"`)) &&
+					bytes.Contains(b, []byte(`"capture-pane -a -q -e -N -t "`)) &&
+					bytes.Contains(b, []byte(`"capture-pane -P -t "`)) &&
+					bytes.Contains(b, []byte(`"save-buffer"`)) &&
+					bytes.Contains(b, []byte(`"delete-buffer"`)) &&
+					!bytes.Contains(b, []byte(`capture-pane -e -p`))
 			}
 			creates := bytes.Count(b, []byte("new"+"-session"))
 			destroys := bytes.Count(b, []byte("kill"+"-session"))
@@ -255,17 +268,21 @@ func TestNoDestructiveOrImplicitResizeProductCallsites(t *testing.T) {
 			return nil
 		})
 	}
-	// Eight capture occurrences: the guarded legacy snapshot (tmux.go), the cut
+	// Eleven capture occurrences: the guarded legacy snapshot (tmux.go), the cut
 	// transaction (attachment.go), two error strings naming the verb
 	// (terminal/history.go), the adoption composite's three sub-commands —
 	// history+screen, saved normal screen, and pending-prefix -P
-	// (unified_dev_adoption.go) — and the dashboard preview's single read-only
-	// plain-text capture (session_preview.go), pinned by shape above.
-	if captureCalls != 8 || attachCalls != 4 {
+	// (unified_dev_adoption.go) — the dashboard preview's single read-only
+	// capture (session_preview.go), and the in-generation checkpoint composite's
+	// three buffer-isolated sub-commands (recording_checkpoint.go), pinned above.
+	if captureCalls != 11 || attachCalls != 4 {
 		t.Fatalf("guarded tmux callsites: capture=%d attach=%d", captureCalls, attachCalls)
 	}
 	if !previewCaptureShapeChecked {
 		t.Fatal("dashboard preview capture lost its pinned read-only shape")
+	}
+	if !checkpointCaptureShapeChecked {
+		t.Fatal("checkpoint capture lost its pinned buffer-isolated shape")
 	}
 	if unifiedObserverAttachCalls != 2 || legacyAttachCalls != 2 || !unifiedUnitSpawnShapeChecked || !unifiedAdoptionAttachShapeChecked || !unifiedRecoveryAttachShapeChecked {
 		t.Fatalf("guarded tmux attach ownership: unified=%d legacy=%d unit_spawn_shape=%t adoption_attach_shape=%t recovery_attach_shape=%t",

@@ -264,5 +264,112 @@ function whole(): Promise<Record<string, unknown>> {
     await drained();
     return state();
   },
+  // A multi-chunk compacted checkpoint omits position on PREPARE and
+  // intermediate LIVE frames, anchoring resumePoint on the final checkpoint
+  // chunk and advancing cleanly through delta frames and a subsequent resume.
+  async multiChunkCheckpointResume() {
+    mount();
+    const current = mounted();
+    open();
+    prepare({ columns: 80, rows: 24, replay: encoder.encode("CP1"), stream: STREAM, compacted: true });
+    await drained();
+    current.receiveDecoded(generation, frame({ type: "COMMIT", cut }));
+    let acks = 0;
+    live("-CP2");
+    current.afterConsumed(generation, () => { acks += 1; });
+    live("-CP3", { seq: 50, offset: 800000 });
+    current.afterConsumed(generation, () => { acks += 1; });
+    live("-DELTA", { seq: 51, offset: 800006 });
+    current.afterConsumed(generation, () => { acks += 1; });
+    current.receiveDecoded(generation, frame({ type: "MODE", mode: "CONTROL" }));
+    await drained();
+    const afterBacklog = state();
+    const offer = current.resumeProtocol();
+    close();
+    const resumed = await admit({ columns: 80, rows: 24, replay: encoder.encode("-NEXT"), stream: STREAM, resumed: true, position: { seq: 52, offset: 800011 } });
+    return { acks, afterBacklog, offer, resumed };
+  },
+  // A single-chunk compacted checkpoint carries its anchor position directly on
+  // PREPARE with offset > replay.byteLength.
+  async singleChunkCheckpointResume() {
+    mount();
+    const admitted = await admit({ columns: 80, rows: 24, replay: encoder.encode("COMPACT"), stream: STREAM, compacted: true, position: { seq: 40, offset: 500000 } });
+    live("-TAIL", { seq: 41, offset: 500005 });
+    await drained();
+    return { admitted, after: state() };
+  },
+  // Ordinary (non-compacted) admissions keep the strict byte-exact check:
+  // a short replay with a later offset or absent position must never anchor.
+  async nonCompactedPrepareRejectsGapAnchor() {
+    mount();
+    const shortGap = await admit({ columns: 80, rows: 24, replay: encoder.encode("SHORT"), stream: STREAM, position: { seq: 40, offset: 500000 } });
+    mount();
+    const current = mounted();
+    open();
+    prepare({ columns: 80, rows: 24, replay: encoder.encode("NOPOS"), stream: STREAM });
+    await drained();
+    current.receiveDecoded(generation, frame({ type: "COMMIT", cut }));
+    live("-NEXT", { seq: 50, offset: 800000 });
+    current.receiveDecoded(generation, frame({ type: "MODE", mode: "CONTROL" }));
+    await drained();
+    return { shortGapOffer: shortGap.offer, noPosOffer: state().offer };
+  },
+  // Coalesced backlog frames before MODE preserve geometry ordering, flow ACKs
+  // (including when xterm invokes a write callback synchronously), and
+  // position-gap detection.
+  async backlogCoalesceOrderingAndGap() {
+    mount();
+    const current = mounted();
+    open();
+    prepare({ columns: 80, rows: 24, replay: encoder.encode("H0"), stream: STREAM, position: { seq: 1, offset: 2 } });
+    await drained();
+    current.receiveDecoded(generation, frame({ type: "COMMIT", cut }));
+    let acks = 0;
+    live("-A", { seq: 2, offset: 4 });
+    current.afterConsumed(generation, () => { acks += 1; });
+    live("-B", { seq: 3, offset: 6 });
+    current.afterConsumed(generation, () => { acks += 1; });
+    geometry(100, 24, { seq: 4, offset: 6 });
+    live("\r\n\x1b[999CZ", { seq: 5, offset: 15 });
+    current.afterConsumed(generation, () => { acks += 1; });
+    current.receiveDecoded(generation, frame({ type: "MODE", mode: "CONTROL" }));
+    await drained();
+    const ordered = state();
+
+    // Prove synchronous terminal.write completion during flushBacklogCoalesce
+    // still fires every coalesced afterConsumed callback.
+    mount();
+    const syncPage = mounted() as any;
+    const origWrite = syncPage.terminal.write.bind(syncPage.terminal);
+    open();
+    prepare({ columns: 80, rows: 24, replay: encoder.encode("S0"), stream: STREAM, position: { seq: 1, offset: 2 } });
+    await drained();
+    syncPage.receiveDecoded(generation, frame({ type: "COMMIT", cut }));
+    let syncAcks = 0;
+    live("-S1", { seq: 2, offset: 5 });
+    syncPage.afterConsumed(generation, () => { syncAcks += 1; });
+    live("-S2", { seq: 3, offset: 8 });
+    syncPage.afterConsumed(generation, () => { syncAcks += 1; });
+    syncPage.terminal.write = (data: string | Uint8Array, cb?: () => void) => {
+      origWrite(data);
+      cb?.();
+    };
+    syncPage.receiveDecoded(generation, frame({ type: "MODE", mode: "CONTROL" }));
+    syncPage.terminal.write = origWrite;
+    await drained();
+
+    // Now prove a position gap inside a coalesced backlog burst still drops resumePoint.
+    mount();
+    const second = mounted();
+    open();
+    prepare({ columns: 80, rows: 24, replay: encoder.encode("G0"), stream: STREAM, position: { seq: 1, offset: 2 } });
+    await drained();
+    second.receiveDecoded(generation, frame({ type: "COMMIT", cut }));
+    live("-ok", { seq: 2, offset: 5 });
+    live("-gap", { seq: 3, offset: 99 });
+    second.receiveDecoded(generation, frame({ type: "MODE", mode: "CONTROL" }));
+    await drained();
+    return { acks, syncAcks, ordered, gapped: state() };
+  },
 };
 document.body.dataset.resumeReady = "true";

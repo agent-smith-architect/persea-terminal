@@ -1,6 +1,9 @@
 package frontdoor
 
-import "testing"
+import (
+	"testing"
+	"time"
+)
 
 func TestFlowWindowAccountsCumulativeAcknowledgements(t *testing.T) {
 	var w flowWindow
@@ -48,5 +51,49 @@ func TestFlowWindowQueueStaysBounded(t *testing.T) {
 		if len(w.sizes)-w.head != 1 || cap(w.sizes) > 64 {
 			t.Fatalf("round %d: %d queued of %d capacity", i, len(w.sizes)-w.head, cap(w.sizes))
 		}
+	}
+}
+
+func TestFlowWindowAdaptsOnFastAcksAndSnapsBackOnSlowAcks(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	w := flowWindow{now: func() time.Time { return now }}
+	if w.currentLimit() != FlowWindowBytes {
+		t.Fatalf("initial limit=%d want %d", w.currentLimit(), FlowWindowBytes)
+	}
+
+	// Fast full-window ACKs grow the window step-by-step up to FlowWindowMaxBytes.
+	for step := 0; step < 6; step++ {
+		for w.open() {
+			w.record(16 << 10)
+		}
+		now = now.Add(40 * time.Millisecond)
+		if !w.ack(w.sent) {
+			t.Fatalf("step %d: ack rejected", step)
+		}
+	}
+	if w.currentLimit() != FlowWindowMaxBytes {
+		t.Fatalf("grown limit=%d want %d", w.currentLimit(), FlowWindowMaxBytes)
+	}
+
+	// A single slow ACK immediately clamps the window back to FlowWindowBytes.
+	w.record(16 << 10)
+	now = now.Add(flowWindowSlowAck + 10*time.Millisecond)
+	if !w.ack(w.sent) {
+		t.Fatal("slow ack rejected")
+	}
+	if w.currentLimit() != FlowWindowBytes {
+		t.Fatalf("backed-off limit=%d want %d", w.currentLimit(), FlowWindowBytes)
+	}
+
+	// Lightly-loaded frames (< limit/2) must not grow the window.
+	for i := 0; i < 32; i++ {
+		w.record(8 << 10)
+		now = now.Add(10 * time.Millisecond)
+		if !w.ack(w.sent) {
+			t.Fatalf("light round %d: ack rejected", i)
+		}
+	}
+	if w.currentLimit() != FlowWindowBytes {
+		t.Fatalf("light-load limit=%d want %d", w.currentLimit(), FlowWindowBytes)
 	}
 }

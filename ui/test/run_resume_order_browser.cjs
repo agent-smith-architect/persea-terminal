@@ -96,9 +96,29 @@ async function main() {
     same(gap.lines, ["first-more"], "position gap");
     assert(gap.offer === null && gap.finalized.length === 0, `position gap: ${JSON.stringify(gap)}`);
 
+    const multiCp = await run("multiChunkCheckpointResume");
+    same(multiCp.afterBacklog.lines, ["CP1-CP2-CP3-DELTA"], "multi-chunk checkpoint lines");
+    assert(multiCp.acks === 3 && multiCp.offer === `persea-resume.${STREAM}.51.800006`, `multi-chunk checkpoint offer/acks: ${JSON.stringify(multiCp)}`);
+    same(multiCp.resumed.lines, ["CP1-CP2-CP3-DELTA-NEXT"], "resumed after multi-chunk checkpoint");
+    assert(multiCp.resumed.finalized.length === 0 && multiCp.resumed.ready === 1, `resumed after multi-chunk checkpoint: ${JSON.stringify(multiCp.resumed)}`);
+
+    const singleCp = await run("singleChunkCheckpointResume");
+    assert(singleCp.admitted.offer === `persea-resume.${STREAM}.40.500000`, `single-chunk checkpoint offer: ${JSON.stringify(singleCp.admitted)}`);
+    same(singleCp.after.lines, ["COMPACT-TAIL"], "single-chunk checkpoint tail");
+    assert(singleCp.after.offer === `persea-resume.${STREAM}.41.500005`, `single-chunk checkpoint after: ${JSON.stringify(singleCp.after)}`);
+
+    const nonCompacted = await run("nonCompactedPrepareRejectsGapAnchor");
+    assert(nonCompacted.shortGapOffer === null && nonCompacted.noPosOffer === null, `non-compacted prepare must reject gap/positionless anchor: ${JSON.stringify(nonCompacted)}`);
+
+    const coalesce = await run("backlogCoalesceOrderingAndGap");
+    same(coalesce.ordered.lines, ["H0-A-B", `${" ".repeat(99)}Z`], "coalesced backlog with geometry");
+    assert(coalesce.acks === 3 && coalesce.syncAcks === 2 && coalesce.ordered.columns === 100 && coalesce.ordered.offer === `persea-resume.${STREAM}.5.15`, `coalesced backlog state: ${JSON.stringify(coalesce)}`);
+    same(coalesce.gapped.lines, ["G0-ok-gap"], "coalesced backlog position gap lines");
+    assert(coalesce.gapped.offer === null && coalesce.gapped.finalized.length === 0, `coalesced backlog position gap: ${JSON.stringify(coalesce.gapped)}`);
+
     assert(errors.length === 0, `browser errors: ${JSON.stringify(errors)}`);
     await context.close();
-    console.log(`resume order ${ENGINE}: PASS (geometry between output, ordered reset, resumed admission, 7 refused resumes, superseded geometry and replay, cut-short sequences, offer timing, Fit while geometry queued, position gap)`);
+    console.log(`resume order ${ENGINE}: PASS (geometry between output, ordered reset, resumed admission, 7 refused resumes, superseded geometry and replay, cut-short sequences, offer timing, Fit while geometry queued, position gap, single/multi-chunk checkpoints, backlog coalescing)`);
   } finally {
     await browser?.close();
     await new Promise((resolve) => server.close(resolve));

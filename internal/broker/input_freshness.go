@@ -304,6 +304,9 @@ func (effects *UnifiedDevPaneEffects) requiredConsumption(key unifiedjournal.Pan
 func (effects *UnifiedDevPaneEffects) forgetPublishedLocked(key unifiedjournal.PaneKey) {
 	delete(effects.publishedSequence, key)
 	delete(effects.frontierClocks, key)
+	delete(effects.checkpointLastOffset, key)
+	delete(effects.checkpointLastAttempt, key)
+	delete(effects.checkpointInFlight, key)
 }
 
 // recordDelivered notes that every attachment frame written so far completes

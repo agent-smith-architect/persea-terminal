@@ -127,6 +127,9 @@ func Encode(frame terminal.Frame, direction Direction) ([]byte, error) {
 	if frame.Resumed {
 		value["resumed"] = true
 	}
+	if frame.Compacted {
+		value["compacted"] = true
+	}
 	if frame.Position != nil {
 		value["seq"] = strconv.FormatUint(frame.Position.Sequence, 10)
 		value["offset"] = strconv.FormatUint(frame.Position.Offset, 10)
@@ -267,6 +270,14 @@ func Decode(raw []byte, direction Direction) (terminal.Frame, error) {
 		}
 		if !frame.Resumed {
 			return terminal.Frame{}, malformed("resumed is present only when true")
+		}
+	}
+	if _, ok := object["compacted"]; ok {
+		if err = decodeField(object, "compacted", &frame.Compacted); err != nil {
+			return terminal.Frame{}, err
+		}
+		if !frame.Compacted {
+			return terminal.Frame{}, malformed("compacted is present only when true")
 		}
 	}
 	switch frameType {
@@ -437,7 +448,7 @@ func validateKeys(object map[string]json.RawMessage, frameType terminal.FrameTyp
 		if terminal.CutKind(kind) == terminal.CutHistory {
 			required = append(required, "request", "effective_history_rows")
 		}
-		optional = append(optional, "stream", "resumed")
+		optional = append(optional, "stream", "resumed", "compacted")
 	case terminal.FrameReady, terminal.FrameCommit:
 		required = append(required, "cut")
 	case terminal.FrameDefer:

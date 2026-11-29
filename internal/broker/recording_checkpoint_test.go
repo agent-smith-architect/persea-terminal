@@ -1,0 +1,455 @@
+package broker
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"persea-terminal/internal/proto"
+	"persea-terminal/internal/unifiedjournal"
+)
+
+func closeOpeningForTest(open unifiedOpening) {
+	if open.tail != nil {
+		open.tail.releaseSnapshot()
+	}
+	if open.cancel != nil {
+		open.cancel()
+	}
+}
+
+// TestUnifiedCheckpointCompactsChurnAndTrimsHistory proves against a real tmux
+// session that an in-generation checkpoint:
+//  1. captures the exact screen + scrollback without rotating or disconnecting
+//     live subscribers,
+//  2. compacts large carriage-return redraw churn down to a tiny snapshot,
+//  3. preserves literal "%begin "/"%end "/"%error " lines in scrollback without
+//     breaking control-mode framing,
+//  4. trims scrollback rows per client HistoryLimit while anchoring the exact
+//     journal cursor so subsequent resume requests continue seamlessly, and
+//  5. returns reader and copy accounting cleanly to baseline on close.
+func TestUnifiedCheckpointCompactsChurnAndTrimsHistory(t *testing.T) {
+	fixture := newAdoptionFixture(t, 4)
+	fixture.effects.checkpointMinBytes = -1 // allow checkpoint on small test journals
+	fixture.effects.checkpointTriggerBytes = 1 << 30
+	gateFile := t.TempDir() + "/churn"
+	cmd := fmt.Sprintf(`sh -c 'stty -echo; printf "READY-FOR-ADOPT\n"; while [ ! -f %q ]; do sleep 0.05; done; printf "%%s\n" "%%begin 1 2 3" "%%end 1 2 3" "%%error 9 9 9"; i=1; while [ $i -le 60 ]; do printf "SCROLL-ROW-%%03d\n" "$i"; i=$((i+1)); done; j=1; while [ $j -le 400 ]; do printf "\rCHURN-FRAME-%%04d-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" "$j"; j=$((j+1)); done; printf "\nVISIBLE-ANCHOR-LINE\n"; while :; do sleep 1; done'`, gateFile)
+	sessionID := fixture.startPaneCommand(t, "cp-churn", cmd)
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+	adoption, err := fixture.effects.AdoptSession(ctx, sessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out, err := tmuxCombinedOutput(fixture.disposable.path, "run-shell", fmt.Sprintf("touch %q", gateFile)); err != nil {
+		t.Fatalf("release churn gate: %v %s", err, out)
+	}
+	pollUntil(t, 10*time.Second, "visible anchor committed", func() bool {
+		return bytes.Contains(fixture.journalBytes(t, adoption.Key), []byte("VISIBLE-ANCHOR-LINE"))
+	})
+
+	// Keep a live subscriber attached across the checkpoint to prove zero
+	// disconnection or rotation occurs.
+	_, _, liveSub, cancelLive, err := openSnapshotTailForTest(t, fixture.effects, sessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		liveSub.releaseSnapshot()
+		cancelLive()
+	}()
+
+	if err := fixture.effects.CaptureCheckpointNow(ctx, sessionID); err != nil {
+		t.Fatalf("CaptureCheckpointNow: %v", err)
+	}
+	select {
+	case <-liveSub.verdictSignal():
+		t.Fatalf("checkpoint closed live subscriber: %q", liveSub.closeReason())
+	default:
+	}
+
+	fullBytes := int64(len(fixture.journalBytes(t, adoption.Key)))
+	openFull, err := fixture.effects.openStreamWithHistory(sessionID, nil, true, nil, -1)
+	if err != nil {
+		t.Fatalf("openStreamWithHistory(-1): %v", err)
+	}
+	if len(openFull.checkpoint) == 0 {
+		closeOpeningForTest(openFull)
+		t.Fatalf("expected compacted checkpoint on cold open (fullBytes=%d)", fullBytes)
+	}
+	if int64(len(openFull.checkpoint)) >= fullBytes {
+		closeOpeningForTest(openFull)
+		t.Fatalf("checkpoint did not compact redraw churn: checkpoint=%d fullBytes=%d", len(openFull.checkpoint), fullBytes)
+	}
+	if !bytes.Contains(openFull.checkpoint, []byte("VISIBLE-ANCHOR-LINE")) ||
+		!bytes.Contains(openFull.checkpoint, []byte("SCROLL-ROW-001")) ||
+		!bytes.Contains(openFull.checkpoint, []byte("%begin 1 2 3")) {
+		closeOpeningForTest(openFull)
+		t.Fatalf("full checkpoint missing expected history, screen, or %%begin rows")
+	}
+	fullAt := openFull.checkpointAt
+	fullLen := len(openFull.checkpoint)
+	closeOpeningForTest(openFull)
+
+	// Trimmed mobile cold open: HistoryLimit = 0 keeps only visible screen rows
+	// and drops old scrollback rows while preserving the exact same checkpointAt cursor.
+	openZero, err := fixture.effects.openStreamWithHistory(sessionID, nil, true, nil, 0)
+	if err != nil {
+		t.Fatalf("openStreamWithHistory(0): %v", err)
+	}
+	if len(openZero.checkpoint) == 0 {
+		closeOpeningForTest(openZero)
+		t.Fatal("expected checkpoint for historyLimit=0")
+	}
+	if len(openZero.checkpoint) >= fullLen {
+		closeOpeningForTest(openZero)
+		t.Fatalf("historyLimit=0 did not shrink checkpoint: zero=%d full=%d", len(openZero.checkpoint), fullLen)
+	}
+	if !bytes.Contains(openZero.checkpoint, []byte("VISIBLE-ANCHOR-LINE")) {
+		closeOpeningForTest(openZero)
+		t.Fatal("historyLimit=0 checkpoint dropped visible anchor line")
+	}
+	if bytes.Contains(openZero.checkpoint, []byte("SCROLL-ROW-001")) {
+		closeOpeningForTest(openZero)
+		t.Fatal("historyLimit=0 checkpoint retained trimmed scrollback row SCROLL-ROW-001")
+	}
+	if openZero.checkpointAt != fullAt {
+		closeOpeningForTest(openZero)
+		t.Fatalf("checkpoint cursor diverged: zero=%+v full=%+v", openZero.checkpointAt, fullAt)
+	}
+	stream := openZero.stream
+	closeOpeningForTest(openZero)
+
+	// A resumed reconnect anchored at fullAt must succeed as a resumed suffix
+	// (no checkpoint, zero delta events since nothing new arrived).
+	resume := &proto.Resume{Stream: stream, Sequence: fullAt.Sequence, Offset: fullAt.Offset}
+	openResumed, err := fixture.effects.openStreamWithHistory(sessionID, nil, true, resume, 0)
+	if err != nil {
+		t.Fatalf("resumed openStreamWithHistory: %v", err)
+	}
+	if !openResumed.resumed || len(openResumed.checkpoint) != 0 || len(openResumed.events) != 0 {
+		closeOpeningForTest(openResumed)
+		t.Fatalf("unexpected resumed opening: resumed=%t cp=%d events=%d", openResumed.resumed, len(openResumed.checkpoint), len(openResumed.events))
+	}
+	closeOpeningForTest(openResumed)
+
+	// Closing liveSub too must return reader usage to zero.
+	liveSub.releaseSnapshot()
+	cancelLive()
+	if usage := fixture.effects.readers.snapshot(); usage.Readers != 0 || usage.Snapshots != 0 || usage.Bytes != 0 {
+		t.Fatalf("reader budget leaked after closing openings: %+v", usage)
+	}
+}
+
+// TestUnifiedCheckpointDeltaAndResumeContinuity proves that output committed
+// after a checkpoint boundary is delivered exactly once as delta events on cold
+// open, and that DEC mode 2004 (bracketed paste) enabled before the checkpoint
+// is preserved in the synthesized checkpoint.
+func TestUnifiedCheckpointDeltaAndResumeContinuity(t *testing.T) {
+	fixture := newAdoptionFixture(t, 4)
+	fixture.effects.checkpointMinBytes = -1
+	fixture.effects.checkpointTriggerBytes = 1 << 30
+	gateFile := t.TempDir() + "/go"
+	cmd := fmt.Sprintf(`sh -c 'stty -echo; printf "PRE-ADOPT\n"; while [ ! -f %q.start ]; do sleep 0.05; done; printf "\033[?2004h"; j=1; while [ $j -le 300 ]; do printf "\rWARM-%%04d-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" "$j"; j=$((j+1)); done; printf "\nPRE-CP-DONE\n"; while [ ! -f %q ]; do sleep 0.05; done; printf "POST-CP-DELTA-1\nPOST-CP-DELTA-2\n"; while :; do sleep 1; done'`, gateFile, gateFile)
+	sessionID := fixture.startPaneCommand(t, "cp-delta", cmd)
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+	adoption, err := fixture.effects.AdoptSession(ctx, sessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out, err := tmuxCombinedOutput(fixture.disposable.path, "run-shell", fmt.Sprintf("touch %q", gateFile+".start")); err != nil {
+		t.Fatalf("release start gate: %v %s", err, out)
+	}
+	pollUntil(t, 10*time.Second, "pre-cp marker", func() bool {
+		return bytes.Contains(fixture.journalBytes(t, adoption.Key), []byte("PRE-CP-DONE"))
+	})
+	if err := fixture.effects.CaptureCheckpointNow(ctx, sessionID); err != nil {
+		t.Fatalf("CaptureCheckpointNow: %v", err)
+	}
+	if out, err := tmuxCombinedOutput(fixture.disposable.path, "run-shell", fmt.Sprintf("touch %q", gateFile)); err != nil {
+		t.Fatalf("release gate: %v %s", err, out)
+	}
+	pollUntil(t, 10*time.Second, "post-cp delta committed", func() bool {
+		return bytes.Contains(fixture.journalBytes(t, adoption.Key), []byte("POST-CP-DELTA-2"))
+	})
+
+	opening, err := fixture.effects.openStreamWithHistory(sessionID, nil, true, nil, 50)
+	if err != nil {
+		t.Fatalf("openStreamWithHistory: %v", err)
+	}
+	defer closeOpeningForTest(opening)
+	if len(opening.checkpoint) == 0 {
+		t.Fatal("expected checkpoint on cold open")
+	}
+	if !bytes.Contains(opening.checkpoint, []byte("PRE-CP-DONE")) {
+		t.Fatal("checkpoint missing PRE-CP-DONE")
+	}
+	if !bytes.Contains(opening.checkpoint, []byte("\x1b[?2004h")) {
+		t.Fatal("checkpoint did not preserve DECSET 2004 bracketed paste mode")
+	}
+	if bytes.Contains(opening.checkpoint, []byte("POST-CP-DELTA-1")) {
+		t.Fatal("checkpoint unexpectedly included post-boundary output")
+	}
+	delta := rotationSnapshotBytes(opening.events)
+	if !bytes.Contains(delta, []byte("POST-CP-DELTA-1")) || !bytes.Contains(delta, []byte("POST-CP-DELTA-2")) {
+		t.Fatalf("delta missing post-checkpoint output: %q", delta)
+	}
+	if bytes.Contains(delta, []byte("PRE-CP-DONE")) {
+		t.Fatalf("delta duplicated pre-checkpoint output: %q", delta)
+	}
+	if len(opening.events) == 0 || opening.events[0].Sequence != opening.checkpointAt.Sequence+1 {
+		t.Fatalf("delta sequence does not immediately follow checkpoint: cpSeq=%d firstDelta=%+v", opening.checkpointAt.Sequence, opening.events)
+	}
+}
+
+// TestUnifiedCheckpointProactiveTriggerRotationCleanupAndAltScreen verifies
+// automatic background checkpointing, alternate-screen fidelity, and that
+// generation rotation reclaims the predecessor checkpoint and its copy charge.
+func TestUnifiedCheckpointProactiveTriggerRotationCleanupAndAltScreen(t *testing.T) {
+	fixture := newAdoptionFixture(t, 4)
+	fixture.effects.checkpointMinBytes = -1
+	fixture.effects.checkpointTriggerBytes = 8 << 10
+	fixture.effects.checkpointMinInterval = -1
+
+	var mu sync.Mutex
+	installed := make(chan unifiedjournal.PaneKey, 4)
+	fixture.effects.checkpointInstalled = func(key unifiedjournal.PaneKey, seq, offset int64) {
+		mu.Lock()
+		defer mu.Unlock()
+		select {
+		case installed <- key:
+		default:
+		}
+	}
+
+	gateFile := t.TempDir() + "/alt"
+	cmd := fmt.Sprintf(`sh -c 'stty -echo; printf "READY-FOR-ALT\n"; while [ ! -f %q ]; do sleep 0.05; done; printf "NORMAL-SAVED-LINE\n"; printf "\033[?1049h"; j=1; while [ $j -le 300 ]; do printf "\033[1;1HALT-REDRAW-%%04d-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" "$j"; j=$((j+1)); done; printf "\033[2;1HALT-FINAL-SCREEN"; while :; do sleep 1; done'`, gateFile)
+	sessionID := fixture.startPaneCommand(t, "cp-auto", cmd)
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+	adoption, err := fixture.effects.AdoptSession(ctx, sessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out, err := tmuxCombinedOutput(fixture.disposable.path, "run-shell", fmt.Sprintf("touch %q", gateFile)); err != nil {
+		t.Fatalf("release alt gate: %v %s", err, out)
+	}
+	select {
+	case key := <-installed:
+		if key != adoption.Key {
+			t.Fatalf("proactive checkpoint key=%+v want %+v", key, adoption.Key)
+		}
+	case <-time.After(15 * time.Second):
+		t.Fatal("proactive background checkpoint did not install")
+	}
+
+	pollUntil(t, 10*time.Second, "alt final committed", func() bool {
+		return bytes.Contains(fixture.journalBytes(t, adoption.Key), []byte("ALT-FINAL-SCREEN"))
+	})
+	if err := fixture.effects.CaptureCheckpointNow(ctx, sessionID); err != nil {
+		t.Fatalf("CaptureCheckpointNow(alt): %v", err)
+	}
+	opening, err := fixture.effects.openStreamWithHistory(sessionID, nil, true, nil, 0)
+	if err != nil {
+		t.Fatalf("openStreamWithHistory(alt): %v", err)
+	}
+	if len(opening.checkpoint) == 0 {
+		closeOpeningForTest(opening)
+		t.Fatal("expected alternate-screen checkpoint")
+	}
+	if !bytes.Contains(opening.checkpoint, []byte("\x1b[?1049h")) {
+		closeOpeningForTest(opening)
+		t.Fatal("alternate-screen checkpoint did not enter alternate screen")
+	}
+	if !bytes.Contains(opening.checkpoint, []byte("ALT-FINAL-SCREEN")) || !bytes.Contains(opening.checkpoint, []byte("NORMAL-SAVED-LINE")) {
+		closeOpeningForTest(opening)
+		t.Fatalf("alternate-screen checkpoint missing saved or active screen text")
+	}
+	closeOpeningForTest(opening)
+
+	// Rotating the generation must drop the predecessor checkpoint and refund
+	// its copy budget charge.
+	if err := fixture.effects.rotateSession(ctx, sessionID); err != nil {
+		t.Fatalf("rotateSession: %v", err)
+	}
+	fixture.effects.journalMu.Lock()
+	_, leakedAfterRotation := fixture.effects.checkpoints[adoption.Key]
+	fixture.effects.journalMu.Unlock()
+	if leakedAfterRotation {
+		t.Fatal("rotateSession leaked predecessor checkpoint")
+	}
+}
+
+// TestUnifiedCheckpointRespectsAdoptionExcludedHistoryBoundary proves that a
+// session adopted with history_rows=0 never resurrects excluded pre-adoption
+// rows through a checkpoint when a cold opener requests history.
+func TestUnifiedCheckpointRespectsAdoptionExcludedHistoryBoundary(t *testing.T) {
+	fixture := newAdoptionFixture(t, 4)
+	fixture.effects.checkpointMinBytes = -1
+	fixture.effects.checkpointTriggerBytes = 1 << 30
+	gateFile := t.TempDir() + "/adopt0"
+	cmd := fmt.Sprintf(`sh -c 'stty -echo; i=1; while [ $i -le 40 ]; do printf "PRE-ADOPT-SECRET-%%03d\n" "$i"; i=$((i+1)); done; printf "PRE-ADOPT-READY\n"; while [ ! -f %q ]; do sleep 0.05; done; j=1; while [ $j -le 300 ]; do printf "\rCHURN-%%04d-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" "$j"; j=$((j+1)); done; printf "\nPOST-ADOPT-LINE\n"; while :; do sleep 1; done'`, gateFile)
+	sessionID := fixture.startPaneCommand(t, "cp-adopt0", cmd)
+	pollUntil(t, 10*time.Second, "pre-adopt history populated in tmux", func() bool {
+		out, err := tmuxCombinedOutput(fixture.disposable.path, "capture-pane", "-p", "-S", "-100", "-t", fixture.paneID(t, "cp-adopt0"))
+		return err == nil && bytes.Contains(out, []byte("PRE-ADOPT-READY"))
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+	adoption, err := fixture.effects.AdoptSession(ctx, sessionID, 0)
+	if err != nil {
+		t.Fatalf("AdoptSession(0): %v", err)
+	}
+	if out, err := tmuxCombinedOutput(fixture.disposable.path, "run-shell", fmt.Sprintf("touch %q", gateFile)); err != nil {
+		t.Fatalf("release adopt0 gate: %v %s", err, out)
+	}
+	pollUntil(t, 10*time.Second, "post-adopt line committed", func() bool {
+		return bytes.Contains(fixture.journalBytes(t, adoption.Key), []byte("POST-ADOPT-LINE"))
+	})
+	if err := fixture.effects.CaptureCheckpointNow(ctx, sessionID); err != nil {
+		t.Fatalf("CaptureCheckpointNow: %v", err)
+	}
+
+	// Opening with historyLimit=500 must NOT use the checkpoint (which would
+	// resurrect PRE-ADOPT-SECRET-001 from tmux scrollback) and must instead
+	// serve raw journal replay containing zero pre-adoption rows.
+	openHist, err := fixture.effects.openStreamWithHistory(sessionID, nil, true, nil, 500)
+	if err != nil {
+		t.Fatalf("openStreamWithHistory(500): %v", err)
+	}
+	defer closeOpeningForTest(openHist)
+	if len(openHist.checkpoint) != 0 {
+		t.Fatal("checkpoint unexpectedly served for historyLimit=500 on history_rows=0 adoption")
+	}
+	rawBytes := rotationSnapshotBytes(openHist.events)
+	if bytes.Contains(rawBytes, []byte("PRE-ADOPT-SECRET-001")) {
+		t.Fatal("excluded pre-adoption row leaked into raw replay")
+	}
+
+	// Opening with historyLimit=0 (visible screen only) CAN still safely use
+	// the checkpoint because zero scrollback rows are emitted.
+	openZero, err := fixture.effects.openStreamWithHistory(sessionID, nil, true, nil, 0)
+	if err != nil {
+		t.Fatalf("openStreamWithHistory(0): %v", err)
+	}
+	defer closeOpeningForTest(openZero)
+	if len(openZero.checkpoint) == 0 {
+		t.Fatal("expected checkpoint for historyLimit=0")
+	}
+	if bytes.Contains(openZero.checkpoint, []byte("PRE-ADOPT-SECRET-001")) {
+		t.Fatal("historyLimit=0 checkpoint leaked excluded pre-adoption row")
+	}
+}
+
+func TestCheckpointCoversHistoryRespectsTmuxHistoryLimit(t *testing.T) {
+	// tmux's grid_collect_history evicts in ~10% batches, so a saturated
+	// 2000-line pane typically reports historySize=1977 (or 1800) < 2000.
+	rows2000 := make([]string, 2000+24)
+	saturated := &unifiedCheckpoint{
+		activeRows: rows2000[:1977+24],
+		modes:      adoptionModes{rows: 24},
+		probe:      adoptionProbe{historySize: 1977, historyLimit: 2000},
+	}
+	if saturated.coversHistory(-1) {
+		t.Fatal("saturated tmux history must not claim to cover unbounded history")
+	}
+	if saturated.coversHistory(5000) || saturated.coversHistory(2000) {
+		t.Fatal("saturated tmux history (1977 rows) must not claim to cover 2000 or 5000 rows")
+	}
+	if !saturated.coversHistory(1000) || !saturated.coversHistory(200) || !saturated.coversHistory(0) {
+		t.Fatal("saturated tmux history should cover requested depths <= captured rows")
+	}
+	unsaturated := &unifiedCheckpoint{
+		activeRows: make([]string, 500+24),
+		modes:      adoptionModes{rows: 24},
+		probe:      adoptionProbe{historySize: 500, historyLimit: 2000},
+	}
+	if !unsaturated.coversHistory(-1) || !unsaturated.coversHistory(5000) {
+		t.Fatal("unsaturated tmux history holds all rows and should cover any depth")
+	}
+}
+
+func TestDecModeTrackerTracksSplitSequencesAndDeclinesUnsupportedModes(t *testing.T) {
+	var tr decModeTracker
+	// Split \x1b[?2004h across chunk boundaries.
+	tr.feed([]byte("hello\x1b[?"))
+	tr.feed([]byte("2004hworld"))
+	if s := tr.snapshot(); !s.bracketedPaste || s.sendFocus || s.unsupportedInputMode {
+		t.Fatalf("after split 2004h: %+v", s)
+	}
+	// Compound enable 1004 + disable 2004 separately.
+	tr.feed([]byte("\x1b[?1004h\x1b[?2004l"))
+	if s := tr.snapshot(); s.bracketedPaste || !s.sendFocus || s.unsupportedInputMode {
+		t.Fatalf("after 1004h + 2004l: %+v", s)
+	}
+	// RIS resets modes.
+	tr.feed([]byte("\x1bc"))
+	if s := tr.snapshot(); s.bracketedPaste || s.sendFocus || s.unsupportedInputMode {
+		t.Fatalf("after RIS: %+v", s)
+	}
+	// Kitty keyboard protocol marks unsupportedInputMode until DECSTR.
+	tr.feed([]byte("\x1b[>1u"))
+	if !tr.snapshot().unsupportedInputMode {
+		t.Fatal("expected kitty keyboard push to set unsupportedInputMode")
+	}
+	tr.feed([]byte("\x1b[!p"))
+	if tr.snapshot().unsupportedInputMode {
+		t.Fatal("expected DECSTR to clear unsupportedInputMode")
+	}
+	// xterm modifyOtherKeys (>4;2m) marks unsupportedInputMode.
+	tr.feed([]byte("\x1b[>4;2m"))
+	if !tr.snapshot().unsupportedInputMode {
+		t.Fatal("expected modifyOtherKeys to set unsupportedInputMode")
+	}
+}
+
+func TestParseCheckpointCaptureRejectsDriftAndFlowControlViolation(t *testing.T) {
+	// historySize historyLimit cursorX cursorY alternate panes windows savedX savedY
+	validProbe := "0 2000 0 0 0 1 1 0 0"
+	// 11 mode flags + scrollTop scrollBottom columns rows
+	validModes := "1 0 0 0 0 1 0 0 0 0 0 0 23 80 24"
+	base := []string{
+		"4242|control-mode,utf8\n",
+		"",
+		validProbe + "\n",
+		"hello\n" + strings.Repeat("\n", 23),
+		"",
+		"",
+		validModes + "\n",
+		validProbe + "\n",
+	}
+	cp, err := parseCheckpointCapture(base, 4242, nil)
+	if err != nil {
+		t.Fatalf("valid capture rejected: %v", err)
+	}
+	if cp.geometry != (unifiedjournal.Geometry{Columns: 80, Rows: 24}) {
+		t.Fatalf("unexpected geometry: %+v", cp.geometry)
+	}
+
+	// Drift (PRE != POST) must fail closed.
+	_, err = parseCheckpointCapture(base, 4242, func(post string) string { return post + " 1" })
+	if !errors.Is(err, errUnifiedAdoptDrift) {
+		t.Fatalf("expected drift rejection, got %v", err)
+	}
+
+	// Flow-control violation (pause-after flag) must fail closed with ErrUnifiedObserverFlowControl.
+	flowViolated := append([]string(nil), base...)
+	flowViolated[0] = "4242|control-mode,pause-after=5\n"
+	if _, err := parseCheckpointCapture(flowViolated, 4242, nil); !errors.Is(err, ErrUnifiedObserverFlowControl) {
+		t.Fatalf("expected flow-control rejection, got %v", err)
+	}
+
+	// Multi-window must fail closed.
+	multiWin := append([]string(nil), base...)
+	multiWin[2] = "0 2000 0 0 0 1 2 0 0\n"
+	multiWin[7] = multiWin[2]
+	if _, err := parseCheckpointCapture(multiWin, 4242, nil); !errors.Is(err, ErrUnifiedAdoptMultiWindow) {
+		t.Fatalf("expected multi-window rejection, got %v", err)
+	}
+}

@@ -133,6 +133,7 @@ func (effects *UnifiedDevPaneEffects) publishEvent(key unifiedjournal.PaneKey, e
 	if event.Sequence > effects.publishedSequence[key] {
 		effects.publishedSequence[key] = event.Sequence
 		effects.observeFrontierLocked(key, event.Sequence)
+		effects.maybeScheduleCheckpointLocked(key, event)
 	}
 	for subscriber := range effects.subscribers[key] {
 		if subscriber.data.isCatchingUp() {
@@ -286,8 +287,14 @@ type unifiedOpening struct {
 	// to an initial bounded prefix; FrameCommit streams up to this sequence in
 	// bounded catch-up rounds before releasing MODE.
 	admissionTarget int64
-	tail            *unifiedDevSubscriber
-	cancel          func()
+	// checkpoint is an optional in-generation compacted screen+scrollback
+	// snapshot replacing all committed records up through checkpointAt. When
+	// non-empty, initial is the geometry at checkpointAt, from equals
+	// checkpointAt, and events holds only the delta committed after it.
+	checkpoint   []byte
+	checkpointAt unifiedjournal.CommittedCursor
+	tail         *unifiedDevSubscriber
+	cancel       func()
 }
 
 // openStream reads an attachment's snapshot and registers its tail. A resume
@@ -296,6 +303,10 @@ type unifiedOpening struct {
 // exactly as a whole snapshot, so its COMMIT still ends the catch-up. Anything
 // else reads the whole snapshot.
 func (effects *UnifiedDevPaneEffects) openStream(sessionID string, attachment *recordingReaderLease, catchUp bool, resume *proto.Resume) (unifiedOpening, error) {
+	return effects.openStreamWithHistory(sessionID, attachment, catchUp, resume, -1)
+}
+
+func (effects *UnifiedDevPaneEffects) openStreamWithHistory(sessionID string, attachment *recordingReaderLease, catchUp bool, resume *proto.Resume, historyLimit int) (unifiedOpening, error) {
 	releaseAttempt := func(lease *recordingReaderLease) {
 		lease.releaseSnapshot()
 		if attachment == nil {
@@ -340,7 +351,10 @@ func (effects *UnifiedDevPaneEffects) openStream(sessionID string, attachment *r
 		var stream string
 		var err error
 		var admissionTarget int64
+		var checkpoint []byte
+		var checkpointAt unifiedjournal.CommittedCursor
 		resumed := false
+		useCheckpoint := false
 		if !effects.realm.UnifiedEligible(key) {
 			err = unifiedjournal.ErrInvalidated
 		} else if stream, err = effects.realm.Stream(key); err == nil {
@@ -352,16 +366,71 @@ func (effects *UnifiedDevPaneEffects) openStream(sessionID string, attachment *r
 				}
 			}
 			var bytes int64
+			var streamedAdmission bool
 			if resumed {
 				bytes, _, err = effects.realm.SuffixAllocation(key, from, math.MaxInt64)
+				streamedAdmission = err == nil && catchUp && bytes > recordingAdmissionReadBytes
+				if streamedAdmission {
+					bytes, _, err = effects.realm.SuffixAllocation(key, from, recordingAdmissionReadBytes)
+				}
 			} else {
-				bytes, _, err = effects.realm.SnapshotAllocation(key)
+				var fullBytes int64
+				fullBytes, _, err = effects.realm.SnapshotAllocation(key)
+				if err == nil {
+					if cp := effects.checkpoints[key]; cp != nil && fullBytes >= effects.effectiveCheckpointMinBytes() && cp.sequence > 0 && cp.sequence <= committedSeq && cp.coversHistory(historyLimit) {
+						cpCursor := unifiedjournal.CommittedCursor{Sequence: cp.sequence, Offset: cp.offset}
+						if effects.realm.ValidCursor(key, cpCursor) == nil {
+							if deltaFullBytes, _, deltaErr := effects.realm.SuffixAllocation(key, cpCursor, math.MaxInt64); deltaErr == nil {
+								cpEst := unifiedjournal.AllocationCharge(cp.estimatedSynthesizedBytes(historyLimit))
+								deltaCharge := deltaFullBytes
+								cpStreamed := false
+								var deltaChargeErr error
+								if catchUp && deltaFullBytes > recordingAdmissionReadBytes {
+									cpStreamed = true
+									deltaCharge, _, deltaChargeErr = effects.realm.SuffixAllocation(key, cpCursor, recordingAdmissionReadBytes)
+								}
+								if deltaChargeErr == nil && (cpEst+deltaFullBytes < fullBytes || cp.trimsHistory(historyLimit)) {
+									// Reserve synthesis + delta memory BEFORE allocating
+									// synthesized checkpoint bytes; on budget refusal, fall
+									// back cleanly to bounded raw replay.
+									reserveBytes := cpEst + deltaCharge
+									var cpLease *recordingReaderLease
+									var reserveErr error
+									if attachment == nil {
+										cpLease, reserveErr = effects.readers.acquire(reserveBytes)
+									} else {
+										cpLease = attachment
+										reserveErr = cpLease.reserveSnapshot(reserveBytes)
+									}
+									if reserveErr == nil {
+										cpBytes, trimmed, synthErr := cp.synthesize(historyLimit)
+										cpActual := unifiedjournal.AllocationCharge(int64(len(cpBytes)))
+										if synthErr == nil && !trimmed && len(cpBytes) > 0 && (cpActual+deltaFullBytes < fullBytes || cp.trimsHistory(historyLimit)) {
+											useCheckpoint = true
+											checkpoint = cpBytes
+											checkpointAt = cpCursor
+											from = cpCursor
+											initial = cp.geometry
+											streamedAdmission = cpStreamed
+											lease = cpLease
+										} else {
+											releaseAttempt(cpLease)
+										}
+									}
+								}
+							}
+						}
+					}
+				}
+				if err == nil && !useCheckpoint {
+					bytes = fullBytes
+					streamedAdmission = catchUp && bytes > recordingAdmissionReadBytes
+					if streamedAdmission {
+						bytes, _, err = effects.realm.SuffixAllocation(key, from, recordingAdmissionReadBytes)
+					}
+				}
 			}
-			streamedAdmission := err == nil && catchUp && bytes > recordingAdmissionReadBytes
-			if streamedAdmission {
-				bytes, _, err = effects.realm.SuffixAllocation(key, from, recordingAdmissionReadBytes)
-			}
-			if err == nil {
+			if err == nil && !useCheckpoint {
 				if attachment == nil {
 					lease, err = effects.readers.acquire(bytes)
 				} else {
@@ -370,7 +439,17 @@ func (effects *UnifiedDevPaneEffects) openStream(sessionID string, attachment *r
 				}
 			}
 			if err == nil {
-				if streamedAdmission {
+				switch {
+				case useCheckpoint:
+					readLimit := int64(math.MaxInt64)
+					if streamedAdmission {
+						readLimit = recordingAdmissionReadBytes
+					}
+					events, err = effects.realm.ReadCommittedEventsAfter(key, from, readLimit)
+					if err == nil && streamedAdmission {
+						admissionTarget = committedSeq
+					}
+				case streamedAdmission:
 					events, err = effects.realm.ReadCommittedEventsAfter(key, from, recordingAdmissionReadBytes)
 					if err == nil {
 						if resumed {
@@ -382,12 +461,12 @@ func (effects *UnifiedDevPaneEffects) openStream(sessionID string, attachment *r
 					if err == nil {
 						admissionTarget = committedSeq
 					}
-				} else if resumed {
+				case resumed:
 					events, err = effects.realm.ReadCommittedEventsAfter(key, from, math.MaxInt64)
 					if err == nil {
 						initial, err = effects.realm.GeometryAt(key, from.Sequence)
 					}
-				} else {
+				default:
 					events, err = effects.realm.ReadCommittedEvents(key)
 					if err == nil {
 						initial, err = effects.realm.InitialGeometry(key)
@@ -466,7 +545,11 @@ func (effects *UnifiedDevPaneEffects) openStream(sessionID string, attachment *r
 			subscriber.lease.detach()
 			effects.subscriberMu.Unlock()
 		}
-		return unifiedOpening{events: events, from: from, initial: initial, stream: stream, resumed: resumed, admissionTarget: admissionTarget, tail: subscriber, cancel: cancel}, nil
+		return unifiedOpening{
+			events: events, from: from, initial: initial, stream: stream, resumed: resumed,
+			admissionTarget: admissionTarget, checkpoint: checkpoint, checkpointAt: checkpointAt,
+			tail: subscriber, cancel: cancel,
+		}, nil
 	}
 	return unifiedOpening{}, errors.New("unified snapshot registration did not stabilize")
 }

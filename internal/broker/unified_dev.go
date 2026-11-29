@@ -110,8 +110,20 @@ type UnifiedDevPaneEffects struct {
 	// the gap between its lock-free storage read and its final subscriberMu
 	// registration, without ever doing storage I/O under subscriberMu.
 	publishedSequence map[unifiedjournal.PaneKey]int64
-	journalMu         recordingJournalLock
-	subscriberMu      sync.Mutex
+	// checkpoints holds at most one in-generation compacted snapshot checkpoint
+	// per live generation; guarded by journalMu.
+	checkpoints map[unifiedjournal.PaneKey]*unifiedCheckpoint
+	// Per-generation checkpoint scheduling state; guarded by subscriberMu.
+	checkpointLastOffset  map[unifiedjournal.PaneKey]int64
+	checkpointLastAttempt map[unifiedjournal.PaneKey]time.Time
+	checkpointInFlight    map[unifiedjournal.PaneKey]bool
+	// Checkpoint test seams; production leaves them zero to use defaults.
+	checkpointTriggerBytes int64
+	checkpointMinInterval  time.Duration
+	checkpointMinBytes     int64
+	checkpointInstalled    func(unifiedjournal.PaneKey, int64, int64)
+	journalMu              recordingJournalLock
+	subscriberMu           sync.Mutex
 
 	// adoptionSpanOutputs counts %output events classified inside an adoption
 	// composite's submission span. Measured zero on tmux 3.4 (the composite is
@@ -454,6 +466,7 @@ func (effects *UnifiedDevPaneEffects) retentionTrial() retentionTrialOptions {
 func (effects *UnifiedDevPaneEffects) retirePane(key unifiedjournal.PaneKey) bool {
 	effects.journalMu.Lock()
 	defer effects.journalMu.Unlock()
+	effects.forgetCheckpointLocked(key)
 	return effects.realm.RetirePane(key)
 }
 
