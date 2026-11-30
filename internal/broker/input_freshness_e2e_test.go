@@ -389,7 +389,15 @@ func TestUnifiedInputFromARetiredGenerationIsPaused(t *testing.T) {
 	f.effects.mu.Unlock()
 	// The page stops reading; its output writer parks on the full socket.
 	f.disposable.run("send-keys", "-t", session, "seq 1 16000 | sed 's/.*/FLOOD-&-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx/'; printf 'FLOOD-%s\\n' DONE", "Enter")
-	pollUntil(t, 10*time.Second, "flood published", func() bool { return strings.Contains(f.capture(t, "fresh-retired"), "FLOOD-DONE") })
+	pollUntil(t, 10*time.Second, "flood published", func() bool {
+		if !strings.Contains(f.capture(t, "fresh-retired"), "FLOOD-DONE") {
+			return false
+		}
+		f.effects.subscriberMu.Lock()
+		published := f.effects.publishedSequence[oldKey]
+		f.effects.subscriberMu.Unlock()
+		return published >= 2
+	})
 	clock.advance(inputFreshnessWindow + time.Second)
 	if required, known := f.effects.requiredConsumption(oldKey); !known || required < 2 {
 		t.Fatalf("no old unconsumed output before rotation: required=%d known=%v", required, known)
