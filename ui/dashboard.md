@@ -221,8 +221,19 @@ replaces the oldest detached entry; running aliases are retained.
 The terminal tag and page title use the current alias from the session list.
 Opening the tag refreshes that list and shows a compact top bar with a
 **Dashboard** link (supporting right-click / modifier-click open in new tab or
-window) and a collapsible **Session info** drawer (which holds alias
-editing and session facts; observe-only pages expand it by default). The alias
+window), a collapsible **Session info** drawer (which holds alias
+editing and session facts; observe-only pages expand it by default), and the
+in-terminal session switcher. The switcher defaults to **Sort: Output**
+(favorites first, then latest output descending with natural name tie-breaking)
+with a zero-request `⇅ Output` / `⇅ Name` toggle, shows compact freshness-tiered
+relative output times (`now`, `1m`, `2h`, `2d`) across selectable, current, and
+blocked rows, and offers an on-demand **Preview** eye button beside every
+non-current session that expands one inline ANSI-colored snapshot drawer at a
+time (fetched strictly on click via `/api/session-previews`, never prefetched
+or polled, and cleared when the popover closes). Typing a filter and pressing
+`Enter` switches immediately when a single selectable non-current session
+matches, while `Escape` unwinds search, then an open preview, then the popover.
+The alias
 leads the tag in bold alongside the muted tmux name — inline on wide screens and
 stacked compactly on narrow phones so the underlying tmux session name stays
 visible at all widths. Inside Session info, the compact Alias row shows the current name or

@@ -2,7 +2,9 @@ declare const process: { stdout: { write(value: string): void } };
 
 import {
   compactOutputActivityLabel,
+  outputFreshness,
   sessionSwitcherRows,
+  soleSelectableSwitchTarget,
   switcherInventory,
   type SessionSwitcherInventory,
 } from "../src/session_switcher";
@@ -25,14 +27,17 @@ const session = (
   unified: DashboardSession["unified"],
   activity: number,
   aliases: readonly DashboardAlias[] = [],
+  paneCommand?: string,
 ): DashboardSession => ({
   handles: { alias: `alias-${name}`, observe: `observe-${name}`, control: `control-${name}` },
   realm: "local", uid: 1000, server: "private", serverStatus: "ok", sessionId: `$${draftScope}`,
-  name, width: 80, height: 24, attached: 0, activity, outputActivity: activity, aliases, draftScope, ...(unified ? { unified } : {}),
+  name, width: 80, height: 24, attached: 0, activity, outputActivity: activity, aliases, draftScope,
+  ...(paneCommand ? { paneCommand } : {}),
+  ...(unified ? { unified } : {}),
 });
 
-const alpha = session("alpha", "scope-a", { state: "open", origin: "birth" }, 1_000, [alias("first")]);
-const beta = session("beta", "scope-b", { state: "adoptable" }, 2_000, [alias("build lane")]);
+const alpha = session("alpha", "scope-a", { state: "open", origin: "birth" }, 1_000, [alias("first")], "bash");
+const beta = session("beta", "scope-b", { state: "adoptable" }, 2_000, [alias("build lane")], "agy");
 const blocked = session("blocked", "scope-c", { state: "blocked_alt_screen" }, 3_000);
 const unavailable = session("legacy", "scope-d", undefined, 4_000);
 const inventory: SessionSwitcherInventory = Object.freeze({
@@ -41,35 +46,43 @@ const inventory: SessionSwitcherInventory = Object.freeze({
 });
 
 {
+  // Default sort is latest output descending within each group.
   const rows = sessionSwitcherRows(inventory, "scope-a", "", () => "blocked reason", 4_200_000);
   assert.deepEqual(rows.map((row) => [row.session.name, row.selectable, row.current, row.reason]), [
-    ["alpha", true, true, ""],
-    ["beta", true, false, ""],
-    ["blocked", false, false, "blocked reason"],
     ["legacy", false, false, "Unified terminal unavailable"],
-  ], "authoritative inventory order and closed eligibility");
-  assert.equal(rows[0]?.activityLabel, "Output 53m ago", "output time is honest and compact");
-  assert.equal(rows[0]?.statusLabel, "Output 53m ago", "the current row keeps its activity; the Current chip marks it");
+    ["blocked", false, false, "blocked reason"],
+    ["beta", true, false, ""],
+    ["alpha", true, true, ""],
+  ], "default output sort and closed eligibility");
+  assert.equal(rows[3]?.activityLabel, "Output 53m ago", "output time is honest and compact");
+  assert.equal(rows[3]?.statusLabel, "Output 53m ago", "the current row keeps its activity; the Current chip marks it");
+  assert.equal(rows[2]?.commandLabel, "agy", "running command is projected for tooltip context");
+  assert.equal(rows[3]?.commandLabel, "bash", "current running command is projected");
   assert.deepEqual(
     rows.map((row) => [row.realmLabel, row.serverLabel, row.primaryAlias, row.geometryLabel, row.attachmentLabel]),
     [
-      ["Local operator", "private", "first", "80×24", "0 attached"],
+      ["Local operator", "private", "", "80×24", "0 attached"],
+      ["Local operator", "private", "", "80×24", "0 attached"],
       ["Local operator", "private", "build lane", "80×24", "0 attached"],
-      ["Local operator", "private", "", "80×24", "0 attached"],
-      ["Local operator", "private", "", "80×24", "0 attached"],
+      ["Local operator", "private", "first", "80×24", "0 attached"],
     ],
     "group, alias and compact metadata projection",
   );
+  assert.equal(soleSelectableSwitchTarget(rows)?.name, "beta", "soleSelectableSwitchTarget ignores current and blocked sessions");
 }
 
 {
-  const rows = sessionSwitcherRows(inventory, "scope-c", "", () => "blocked reason", 4_200_000);
+  // Name sort orders alphabetically within each group.
+  const rows = sessionSwitcherRows(inventory, "scope-c", "", () => "blocked reason", 4_200_000, { sort: "name" });
+  assert.deepEqual(rows.map((row) => row.session.name), ["alpha", "beta", "blocked", "legacy"], "name sort orders naturally");
   assert.equal(rows[2]?.statusLabel, "blocked reason", "a blocked current row hid its refusal behind the current label");
+  assert.equal(soleSelectableSwitchTarget(rows), undefined, "multiple selectable non-current targets must return undefined");
 }
 
 {
   const filtered = sessionSwitcherRows(inventory, "scope-a", "BUILD", () => "blocked reason", 4_200_000);
   assert.deepEqual(filtered.map((row) => row.session.name), ["beta"], "name/alias search is shared with dashboard semantics");
+  assert.equal(soleSelectableSwitchTarget(filtered)?.name, "beta", "single filtered selectable match resolves cleanly");
 }
 
 {
@@ -101,27 +114,41 @@ const inventory: SessionSwitcherInventory = Object.freeze({
 }
 
 {
-  // Favorites lead within each group in default sort; output sort puts latest output first.
-  const favored = sessionSwitcherRows(inventory, "scope-a", "", () => "blocked reason", 4_200_000, {
-    favorites: new Set(["scope-b"]),
+  // Favorites lead within each group in BOTH Output (default) and Name sorts.
+  const favoredOutput = sessionSwitcherRows(inventory, "scope-a", "", () => "blocked reason", 4_200_000, {
+    favorites: new Set(["scope-a", "scope-b"]),
   });
-  assert.deepEqual(favored.map((row) => [row.session.name, row.favorite]), [
+  assert.deepEqual(favoredOutput.map((row) => [row.session.name, row.favorite]), [
+    ["beta", true],
+    ["alpha", true],
+    ["legacy", false],
+    ["blocked", false],
+  ], "favorites must sort ahead of non-favorites and order by latest output in default Output mode");
+
+  const favoredName = sessionSwitcherRows(inventory, "scope-a", "", () => "blocked reason", 4_200_000, {
+    favorites: new Set(["scope-b"]),
+    sort: "name",
+  });
+  assert.deepEqual(favoredName.map((row) => [row.session.name, row.favorite]), [
     ["beta", true],
     ["alpha", false],
     ["blocked", false],
     ["legacy", false],
-  ], "favorites must sort ahead of non-favorites in default order");
+  ], "favorites must sort ahead of non-favorites in Name mode");
 
-  const byOutput = sessionSwitcherRows(inventory, "scope-a", "", () => "blocked reason", 4_200_000, {
-    favorites: new Set(["scope-b"]),
-    sort: "output",
-  });
-  assert.deepEqual(byOutput.map((row) => row.session.name), ["legacy", "blocked", "beta", "alpha"], "output sort must order by latest output descending");
   assert.equal(compactOutputActivityLabel(undefined, 200_000_000), "");
   assert.equal(compactOutputActivityLabel(200_000 - 10, 200_000_000), "now");
   assert.equal(compactOutputActivityLabel(200_000 - 180, 200_000_000), "3m");
   assert.equal(compactOutputActivityLabel(200_000 - 7200, 200_000_000), "2h");
   assert.equal(compactOutputActivityLabel(200_000 - 2 * 86_400, 200_000_000), "2d");
+
+  assert.equal(outputFreshness(undefined, 200_000_000), "unknown");
+  assert.equal(outputFreshness(200_000 - 10, 200_000_000), "active");
+  assert.equal(outputFreshness(200_000 - 90, 200_000_000), "active");
+  assert.equal(outputFreshness(200_000 - 180, 200_000_000), "recent");
+  assert.equal(outputFreshness(200_000 - 1799, 200_000_000), "recent");
+  assert.equal(outputFreshness(200_000 - 3600, 200_000_000), "idle");
+
   const withRevision = switcherInventory({
     realms: [],
     detachedAliases: [],

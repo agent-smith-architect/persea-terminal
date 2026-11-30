@@ -36,7 +36,8 @@ import type { DashboardSession } from "./dashboard";
 import { saveAlias, type DashboardAlias } from "./alias_client";
 import { nextInventoryReadOrder } from "./inventory_read_order";
 import "./alias_editor.css";
-import { UNIFIED_THEME_IDS, unifiedTheme } from "./unified_themes";
+import { UNIFIED_THEME_IDS, unifiedTheme, type UnifiedThemeID } from "./unified_themes";
+import { fetchSessionPreview } from "./terminal_preview";
 import { DEFAULT_TERMINAL_POSITION, centersVertically, type TerminalPosition } from "./terminal_position";
 import { sessionScopeIdentity } from "./session_memory";
 import { CopyFeedback, type CopyFeedbackState } from "./copy_feedback";
@@ -315,6 +316,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   private readonly identitySessionList: HTMLElement;
   private readonly identitySessionStatus: HTMLElement;
   private identitySessionSwitcher?: SessionSwitcherView;
+  private activeThemeID: UnifiedThemeID = "default";
   private sessionFavoritesLoaded = false;
   private sessionFavoritesRevision = -1;
   private sessionFavoritesWantedRevision = -1;
@@ -917,6 +919,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       if (!this.identityDetails.hidden) {
         event.preventDefault();
         event.stopPropagation();
+        if (this.identitySessionSwitcher?.handleEscape()) return;
         this.setIdentityDetails(false);
         tag.focus({ preventScroll: true });
         return;
@@ -1237,7 +1240,10 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
         blockedMessage: (session) => this.options.sessionSwitch?.blockedMessage(session) ?? "Unified terminal unavailable",
         select: (session) => { void this.selectSession(session); },
         interactionGeneration: () => this.keyInteractionGeneration,
+        fetchPreview: (session, signal) => fetchSessionPreview(session, signal),
+        theme: () => unifiedTheme(this.activeThemeID),
       });
+      this.cleanupListeners.push(() => switcher.dispose());
       this.cleanupListeners.push(bindTapActivation(
         switcher.refresh,
         () => { void this.loadSessionInventory(true); },
@@ -1766,9 +1772,11 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
 
   private applyTheme(id: (typeof UNIFIED_THEME_IDS)[number]): void {
     const theme = unifiedTheme(id);
+    this.activeThemeID = id;
     this.shell.dataset.theme = id;
     document.body.dataset.perseaTheme = id;
     this.terminal.options.theme = theme.xterm;
+    this.identitySessionSwitcher?.setTheme();
   }
 
   // The stylesheet moves the grid sideways as soon as the attribute changes;
@@ -4427,10 +4435,11 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       this.renderIdentityDetails(this.connectionPhase());
       if (this.options.aliasSession || this.options.sessionSwitch) void this.loadSessionInventory(true);
     } else {
+      this.identitySessionSwitcher?.onClose();
       this.setIdentityInfo(this.options.sessionSwitch === undefined);
     }
     this.identityDetails.hidden = !open;
-    if (open) this.identitySessionSwitcher?.revealCurrent();
+    if (open) this.identitySessionSwitcher?.onOpen();
     this.identityTag.setAttribute("aria-expanded", open ? "true" : "false");
     if (!open && this.popoverOwner === "tag") this.popoverOwner = "none";
   }

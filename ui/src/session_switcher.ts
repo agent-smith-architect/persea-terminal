@@ -2,6 +2,14 @@ import type { DashboardInventory, DashboardSession } from "./dashboard";
 import { bindTapActivation } from "./tap_activation";
 import { compareSessionNames, knownOutputTime, outputActivityLabel } from "./session_metadata";
 import { preserveFocus, reconcileChildren } from "./dashboard_dom";
+import {
+  PREVIEW_EYE_ICON_PATH,
+  formatPreviewMeta,
+  renderTrimmedTerminalPreview,
+  type SessionPreview,
+  type SessionPreviewOutcome,
+} from "./terminal_preview";
+import { unifiedTheme, type UnifiedTheme } from "./unified_themes";
 
 export function normalizeSessionFilter(query: string): string { return query.trim().toLowerCase(); }
 
@@ -47,7 +55,8 @@ export type SessionSwitcherGroup = Readonly<{
   server: string;
   sessions: readonly DashboardSession[];
 }>;
-export type SessionSwitcherSortMode = "default" | "output";
+export type SessionSwitcherSortMode = "output" | "name";
+export type OutputFreshness = "active" | "recent" | "idle" | "unknown";
 
 export type SessionSwitcherInventory = Readonly<{
   sessions: readonly DashboardSession[];
@@ -64,6 +73,8 @@ export type SessionSwitcherRow = Readonly<{
   reason: string;
   activityLabel: string;
   compactActivityLabel: string;
+  freshness: OutputFreshness;
+  commandLabel: string;
   statusLabel: string;
   groupKey: string;
   realmLabel: string;
@@ -81,6 +92,25 @@ export function compactOutputActivityLabel(activity: number | undefined, nowMs =
   if (seconds < 3600) return `${Math.floor(seconds / 60)}m`;
   if (seconds < 86_400) return `${Math.floor(seconds / 3600)}h`;
   return `${Math.floor(seconds / 86_400)}d`;
+}
+
+export function outputFreshness(activity: number | undefined, nowMs = Date.now()): OutputFreshness {
+  const known = knownOutputTime(activity, nowMs);
+  if (known === undefined) return "unknown";
+  const seconds = Math.max(0, Math.floor(nowMs / 1000) - known);
+  if (seconds < 120) return "active";
+  if (seconds < 1800) return "recent";
+  return "idle";
+}
+
+export function soleSelectableSwitchTarget(rows: readonly SessionSwitcherRow[]): DashboardSession | undefined {
+  let match: DashboardSession | undefined;
+  for (const row of rows) {
+    if (!row.selectable || row.current) continue;
+    if (match !== undefined) return undefined;
+    match = row.session;
+  }
+  return match;
 }
 
 export function switcherInventory(inventory: DashboardInventory, readOrder: number): SessionSwitcherInventory {
@@ -108,20 +138,21 @@ export function sessionSwitcherRows(
   options?: Readonly<{ favorites?: ReadonlySet<string>; sort?: SessionSwitcherSortMode }>,
 ): readonly SessionSwitcherRow[] {
   const favorites = options?.favorites;
-  const sortMode = options?.sort ?? "default";
+  const sortMode = options?.sort ?? "output";
   const groupByScope = new Map<string, SessionSwitcherGroup>();
   for (const group of inventory.groups ?? []) for (const session of group.sessions) groupByScope.set(session.draftScope, group);
   const groupOrder = new Map<string, number>();
   const groupKey = (session: DashboardSession): string => `${session.realm}\u0000${session.server}`;
   for (const session of inventory.sessions) if (!groupOrder.has(groupKey(session))) groupOrder.set(groupKey(session), groupOrder.size);
   const compareWithinGroup = (a: DashboardSession, b: DashboardSession): number => {
+    if (favorites && favorites.size > 0) {
+      const favDiff = Number(favorites.has(b.draftScope)) - Number(favorites.has(a.draftScope));
+      if (favDiff !== 0) return favDiff;
+    }
     if (sortMode === "output") {
       const timeA = knownOutputTime(a.outputActivity, nowMs) ?? -1;
       const timeB = knownOutputTime(b.outputActivity, nowMs) ?? -1;
       if (timeA !== timeB) return timeB - timeA;
-    } else if (favorites && favorites.size > 0) {
-      const favDiff = Number(favorites.has(b.draftScope)) - Number(favorites.has(a.draftScope));
-      if (favDiff !== 0) return favDiff;
     }
     return compareSessionNames(a, b);
   };
@@ -132,6 +163,7 @@ export function sessionSwitcherRows(
     const current = session.draftScope === currentDraftScope;
     const favorite = favorites?.has(session.draftScope) === true;
     const activity = outputActivityLabel(session.outputActivity, nowMs);
+    const commandLabel = session.paneCommand?.trim() ?? "";
     return Object.freeze({
       session,
       selectable,
@@ -140,6 +172,8 @@ export function sessionSwitcherRows(
       reason,
       activityLabel: activity,
       compactActivityLabel: compactOutputActivityLabel(session.outputActivity, nowMs),
+      freshness: outputFreshness(session.outputActivity, nowMs),
+      commandLabel,
       statusLabel: reason || activity,
       groupKey: group?.key ?? `${session.realm}\u0000${session.server}`,
       realmLabel: group?.realmLabel ?? session.realm,
@@ -160,7 +194,22 @@ export type SessionSwitcherViewOptions = Readonly<{
   blockedMessage(session: DashboardSession): string;
   select(session: DashboardSession): void;
   interactionGeneration(): number;
+  fetchPreview?: (session: DashboardSession, signal: AbortSignal) => Promise<SessionPreviewOutcome>;
+  theme?: () => UnifiedTheme;
 }>;
+
+let previewPanelSerial = 0;
+
+function createPreviewEyeIcon(): SVGSVGElement {
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.setAttribute("aria-hidden", "true");
+  svg.classList.add("persea-session-switcher__preview-icon");
+  const path = document.createElementNS(svg.namespaceURI, "path");
+  path.setAttribute("d", PREVIEW_EYE_ICON_PATH);
+  svg.append(path);
+  return svg;
+}
 
 // One DOM renderer shared by single-terminal and workspace pane controllers.
 // It owns presentation only: the pane-local controller owns inventory and the
@@ -176,23 +225,51 @@ function revealRow(row: HTMLElement, list: HTMLElement, surface: HTMLElement): v
     if (box.scrollHeight <= box.clientHeight || !/auto|scroll/.test(getComputedStyle(box).overflowY)) continue;
     const bounds = box.getBoundingClientRect();
     const target = row.getBoundingClientRect();
-    if (target.top < bounds.top || target.bottom > bounds.bottom) box.scrollTop += target.top + target.height / 2 - (bounds.top + bounds.height / 2);
+    if (target.top < bounds.top || target.bottom > bounds.bottom) {
+      if (target.height >= bounds.height) box.scrollTop += target.top - bounds.top;
+      else box.scrollTop += target.top + target.height / 2 - (bounds.top + bounds.height / 2);
+    }
   }
 }
+
+type RowEntry = {
+  item: HTMLDivElement;
+  button: HTMLButtonElement;
+  previewButton: HTMLButtonElement;
+  previewPanel: HTMLDivElement;
+  previewScreen: HTMLPreElement;
+  previewMeta: HTMLSpanElement;
+  previewNotice: HTMLOutputElement;
+  previewRefresh: HTMLButtonElement;
+  paintedSnapshot?: SessionPreview;
+  paintedThemeId?: string;
+  currentRow: () => SessionSwitcherRow;
+  update(row: SessionSwitcherRow): void;
+  dispose(): void;
+};
 
 export class SessionSwitcherView {
   readonly search: HTMLInputElement;
   readonly sortButton: HTMLButtonElement;
   readonly refresh: HTMLButtonElement;
+  private readonly sortLabel: HTMLSpanElement;
   private readonly list: HTMLDivElement;
-  // Set when the panel opens. The first render that shows the current session
-  // in a visible list brings it into view, once, so the operator's own
-  // scrolling is kept.
+  // Set when the panel opens in Name sort. The first render that shows the
+  // current session in a visible list brings it into view, once, so the
+  // operator's own scrolling is kept. In Output sort, opening stays at top so
+  // favorites and latest-output sessions are immediately visible.
   private revealPending = false;
   private inventory: SessionSwitcherInventory = Object.freeze({ sessions: Object.freeze([]) });
   private favorites: ReadonlySet<string> = new Set();
-  private sortMode: SessionSwitcherSortMode = "default";
-  private readonly rowNodes = new Map<string, { button: HTMLButtonElement; update(row: SessionSwitcherRow): void }>();
+  private sortMode: SessionSwitcherSortMode = "output";
+  private openPreviewScope: string | undefined;
+  private previewAbort: AbortController | undefined;
+  private previewBusyScope: string | undefined;
+  private previewGeneration = 0;
+  private readonly previewSnapshots = new Map<string, SessionPreview>();
+  private readonly previewErrors = new Map<string, string>();
+  private readonly rowNodes = new Map<string, RowEntry>();
+  private readonly cleanup: (() => void)[] = [];
 
   constructor(private readonly options: SessionSwitcherViewOptions) {
     this.search = document.createElement("input");
@@ -203,15 +280,21 @@ export class SessionSwitcherView {
     this.sortButton = document.createElement("button");
     this.sortButton.type = "button";
     this.sortButton.className = "persea-session-switcher__sort";
-    this.sortButton.textContent = "⇅";
-    this.sortButton.setAttribute("aria-pressed", "false");
-    this.sortButton.title = "Sort by recent output";
-    this.sortButton.setAttribute("aria-label", "Sort by recent output");
-    bindTapActivation(this.sortButton, () => {
-      this.sortMode = this.sortMode === "output" ? "default" : "output";
+    const sortIcon = document.createElement("span");
+    sortIcon.className = "persea-session-switcher__sort-icon";
+    sortIcon.setAttribute("aria-hidden", "true");
+    sortIcon.textContent = "⇅";
+    this.sortLabel = document.createElement("span");
+    this.sortLabel.className = "persea-session-switcher__sort-label";
+    this.sortButton.append(sortIcon, this.sortLabel);
+    this.syncSortButton();
+    this.cleanup.push(bindTapActivation(this.sortButton, () => {
+      this.sortMode = this.sortMode === "output" ? "name" : "output";
+      this.revealPending = false;
       this.syncSortButton();
       preserveFocus(() => this.render());
-    }, () => undefined, () => this.sortButton.isConnected, this.options.interactionGeneration);
+      this.list.scrollTop = 0;
+    }, () => undefined, () => this.sortButton.isConnected, this.options.interactionGeneration));
     this.refresh = document.createElement("button");
     this.refresh.type = "button";
     this.refresh.className = "persea-session-switcher__refresh";
@@ -226,14 +309,37 @@ export class SessionSwitcherView {
     controls.append(this.search, this.sortButton, this.refresh);
     options.root.classList.add("persea-session-switcher");
     options.root.append(controls, this.list);
-    this.search.addEventListener("input", () => this.render());
+    const onSearchInput = (): void => {
+      this.render();
+    };
+    const onSearchKeydown = (event: KeyboardEvent): void => {
+      if (!event.isTrusted || event.key !== "Enter" || event.isComposing || event.keyCode === 229) return;
+      if (normalizeSessionFilter(this.search.value) === "") return;
+      const target = soleSelectableSwitchTarget(this.rows());
+      if (!target) return;
+      event.preventDefault();
+      this.options.select(target);
+    };
+    this.search.addEventListener("input", onSearchInput);
+    this.search.addEventListener("keydown", onSearchKeydown);
+    this.cleanup.push(
+      () => this.search.removeEventListener("input", onSearchInput),
+      () => this.search.removeEventListener("keydown", onSearchKeydown),
+    );
+  }
+
+  private currentTheme(): UnifiedTheme {
+    return this.options.theme ? this.options.theme() : unifiedTheme("default");
   }
 
   private syncSortButton(): void {
     const byOutput = this.sortMode === "output";
+    this.sortLabel.textContent = byOutput ? "Output" : "Name";
     this.sortButton.setAttribute("aria-pressed", String(byOutput));
-    this.sortButton.title = byOutput ? "Sorted by recent output (tap for default order)" : "Sort by recent output";
-    this.sortButton.setAttribute("aria-label", byOutput ? "Sort by default order" : "Sort by recent output");
+    this.sortButton.setAttribute("aria-label", byOutput ? "Sort: Output" : "Sort: Name");
+    this.sortButton.title = byOutput
+      ? "Sorted by latest output (favorites first). Activate to sort by name."
+      : "Sorted by name (favorites first). Activate to sort by latest output.";
   }
 
   setInventory(inventory: SessionSwitcherInventory): void {
@@ -246,8 +352,61 @@ export class SessionSwitcherView {
     preserveFocus(() => this.render());
   }
 
+  setTheme(): void {
+    if (this.openPreviewScope !== undefined) this.syncPreviewDom(this.openPreviewScope);
+  }
+
   // Call once the surface is shown. The rows already held are rendered at
-  // once, so the reveal does not wait for the network.
+  // once with fresh relative times, so the menu does not wait for the network.
+  onOpen(): void {
+    this.closePreview();
+    this.previewSnapshots.clear();
+    this.previewErrors.clear();
+    if (this.sortMode === "name") {
+      this.revealCurrent();
+      return;
+    }
+    this.revealPending = false;
+    if (this.inventory.sessions.length > 0) preserveFocus(() => this.render());
+    this.list.scrollTop = 0;
+  }
+
+  onClose(): void {
+    this.closePreview();
+    this.previewSnapshots.clear();
+    this.previewErrors.clear();
+  }
+
+  dispose(): void {
+    this.onClose();
+    for (const dispose of this.cleanup.splice(0)) dispose();
+    for (const entry of this.rowNodes.values()) entry.dispose();
+    this.rowNodes.clear();
+  }
+
+  // Graceful Escape unwinding: clear non-empty search -> collapse open preview
+  // -> return false so caller closes the popover.
+  handleEscape(): boolean {
+    if (this.search.value !== "") {
+      this.search.value = "";
+      this.render();
+      return true;
+    }
+    if (this.openPreviewScope !== undefined) {
+      const entry = this.rowNodes.get(this.openPreviewScope);
+      const restore = entry && document.activeElement instanceof HTMLElement
+        && entry.previewPanel.contains(document.activeElement)
+        ? entry.previewButton
+        : undefined;
+      this.closePreview();
+      if (restore?.isConnected) restore.focus({ preventScroll: true });
+      return true;
+    }
+    return false;
+  }
+
+  // Call once the surface is shown in Name mode. The rows already held are
+  // rendered at once, so the reveal does not wait for the network.
   revealCurrent(): void {
     this.revealPending = true;
     if (this.inventory.sessions.length > 0) preserveFocus(() => this.render());
@@ -258,6 +417,124 @@ export class SessionSwitcherView {
       favorites: this.favorites,
       sort: this.sortMode,
     });
+  }
+
+  private closePreview(): void {
+    const previous = this.openPreviewScope;
+    this.openPreviewScope = undefined;
+    this.previewGeneration += 1;
+    this.previewAbort?.abort();
+    this.previewAbort = undefined;
+    this.previewBusyScope = undefined;
+    if (previous !== undefined) this.syncPreviewDom(previous);
+  }
+
+  private togglePreview(session: DashboardSession): void {
+    if (!this.options.fetchPreview) return;
+    const scope = session.draftScope;
+    if (this.openPreviewScope === scope) {
+      this.closePreview();
+      return;
+    }
+    this.closePreview();
+    this.openPreviewScope = scope;
+    this.syncPreviewDom(scope);
+    const entry = this.rowNodes.get(scope);
+    if (entry && this.list.clientHeight > 0) revealRow(entry.item, this.list, this.options.surface);
+    if (!this.previewSnapshots.has(scope)) void this.loadPreview(session, false);
+  }
+
+  private async loadPreview(session: DashboardSession, force: boolean): Promise<void> {
+    if (!this.options.fetchPreview) return;
+    const scope = session.draftScope;
+    if (this.openPreviewScope !== scope) return;
+    if (this.previewBusyScope === scope && !force) return;
+    this.previewAbort?.abort();
+    const controller = new AbortController();
+    this.previewAbort = controller;
+    const generation = ++this.previewGeneration;
+    const scrollBeforeLoad = this.list.scrollTop;
+    this.previewBusyScope = scope;
+    this.previewErrors.delete(scope);
+    this.syncPreviewDom(scope);
+    try {
+      const outcome = await this.options.fetchPreview(session, controller.signal);
+      if (controller.signal.aborted || generation !== this.previewGeneration || this.openPreviewScope !== scope) return;
+      if (outcome.ok) {
+        this.previewSnapshots.set(scope, outcome.preview);
+        this.previewErrors.delete(scope);
+      } else {
+        this.previewErrors.set(scope, outcome.message);
+      }
+    } catch {
+      if (controller.signal.aborted || generation !== this.previewGeneration || this.openPreviewScope !== scope) return;
+      this.previewErrors.set(scope, "The preview could not be loaded. Use its Refresh button to retry.");
+    } finally {
+      if (generation === this.previewGeneration) {
+        if (this.previewAbort === controller) this.previewAbort = undefined;
+        if (this.previewBusyScope === scope) this.previewBusyScope = undefined;
+        this.syncPreviewDom(scope);
+        const entry = this.rowNodes.get(scope);
+        if (entry && this.openPreviewScope === scope && this.list.clientHeight > 0
+          && Math.abs(this.list.scrollTop - scrollBeforeLoad) <= 2) {
+          revealRow(entry.item, this.list, this.options.surface);
+        }
+      }
+    }
+  }
+
+  private syncPreviewDom(scope: string): void {
+    const entry = this.rowNodes.get(scope);
+    if (!entry) return;
+    const row = entry.currentRow();
+    const open = this.openPreviewScope === scope && !row.current && this.options.fetchPreview !== undefined;
+    const busy = open && this.previewBusyScope === scope;
+    const snapshot = this.previewSnapshots.get(scope);
+    const errorMessage = this.previewErrors.get(scope) ?? "";
+
+    entry.item.dataset.previewOpen = String(open);
+    entry.previewButton.setAttribute("aria-expanded", String(open));
+    entry.previewButton.setAttribute(
+      "aria-label",
+      `${open ? "Hide preview of " : "Preview output of "}${row.session.name}`,
+    );
+    entry.previewButton.title = open
+      ? `Hide preview of ${row.session.name}`
+      : `Preview recent output of ${row.session.name}`;
+    entry.previewPanel.hidden = !open;
+    entry.previewRefresh.setAttribute("aria-disabled", String(busy));
+    entry.previewRefresh.setAttribute("aria-busy", String(busy));
+
+    if (!open) {
+      entry.paintedSnapshot = undefined;
+      entry.paintedThemeId = undefined;
+      entry.previewScreen.replaceChildren();
+      entry.previewMeta.textContent = "";
+      entry.previewNotice.textContent = "";
+      return;
+    }
+    const palette = this.currentTheme();
+    entry.previewScreen.style.backgroundColor = palette.background;
+    entry.previewScreen.style.color = palette.foreground;
+    if (snapshot) {
+      if (entry.paintedSnapshot !== snapshot || entry.paintedThemeId !== palette.id) {
+        renderTrimmedTerminalPreview(entry.previewScreen, snapshot, palette);
+        entry.paintedSnapshot = snapshot;
+        entry.paintedThemeId = palette.id;
+      }
+      entry.previewMeta.textContent = formatPreviewMeta(snapshot);
+    } else if (busy) {
+      entry.paintedSnapshot = undefined;
+      entry.paintedThemeId = undefined;
+      entry.previewScreen.textContent = "Loading preview…";
+      entry.previewMeta.textContent = "Capturing active pane…";
+    } else {
+      entry.paintedSnapshot = undefined;
+      entry.paintedThemeId = undefined;
+      entry.previewScreen.textContent = "Preview unavailable";
+      entry.previewMeta.textContent = "";
+    }
+    entry.previewNotice.textContent = errorMessage;
   }
 
   render(): void {
@@ -300,67 +577,158 @@ export class SessionSwitcherView {
       }
       let entry = this.rowNodes.get(row.session.draftScope);
       if (!entry) {
-      const button = document.createElement("button");
-      button.type = "button";
-      button.className = "persea-session-switcher__row";
-      // An alias is the label the operator chose, so it leads; the tmux name
-      // follows it in a code face. Without an alias the tmux name leads.
-      const name = document.createElement("span");
-      name.className = "persea-session-switcher__name";
-      const star = document.createElement("span");
-      star.className = "persea-session-switcher__star";
-      star.setAttribute("aria-hidden", "true");
-      star.textContent = "★";
-      const alias = document.createElement("span");
-      alias.className = "persea-session-switcher__alias";
-      const sessionName = document.createElement("span");
-      sessionName.className = "persea-session-switcher__session-name";
-      const activity = document.createElement("span");
-      activity.className = "persea-session-switcher__activity";
-      const currentChip = document.createElement("span");
-      currentChip.className = "persea-session-switcher__current";
-      currentChip.textContent = "Current";
-      name.append(star, alias, sessionName, activity, currentChip);
-      const meta = document.createElement("span");
-      meta.className = "persea-session-switcher__meta";
-      button.append(name, meta);
-      let current = row;
-      bindTapActivation(button, () => {
-        if (!button.disabled) this.options.select(current.session);
-      }, () => undefined, () => !button.disabled && button.isConnected, this.options.interactionGeneration);
-      entry = { button, update: next => {
-        current = next;
-        button.disabled = !next.selectable || next.current;
-        button.dataset.current = String(next.current);
-        button.dataset.favorite = String(next.favorite);
-        button.setAttribute("aria-current", next.current ? "true" : "false");
-        button.dataset.state = next.session.unified?.state ?? "unavailable";
-        button.setAttribute("aria-label", `${next.current ? "Current session " : "Switch to "}${next.session.name}${next.primaryAlias ? ` · ${next.primaryAlias}` : ""}${next.favorite ? " · Favorite" : ""}`);
-        button.dataset.alias = String(next.primaryAlias !== "");
-        button.title = `${next.geometryLabel} · ${next.attachmentLabel} · ${next.statusLabel}`;
-        star.hidden = !next.favorite;
-        sessionName.textContent = next.session.name; sessionName.title = next.session.name;
-        alias.textContent = next.primaryAlias; alias.title = next.primaryAlias; alias.hidden = !next.primaryAlias;
-        activity.textContent = next.compactActivityLabel;
-        activity.hidden = next.current || !next.selectable || next.compactActivityLabel === "";
-        currentChip.hidden = !next.current;
-        meta.hidden = next.selectable;
-        meta.textContent = next.selectable ? "" : next.reason;
-      } };
-      this.rowNodes.set(row.session.draftScope, entry);
+        const item = document.createElement("div");
+        item.className = "persea-session-switcher__item";
+        item.dataset.previewOpen = "false";
+
+        const itemBar = document.createElement("div");
+        itemBar.className = "persea-session-switcher__item-bar";
+
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className = "persea-session-switcher__row";
+        // An alias is the label the operator chose, so it leads; the tmux name
+        // follows it in a code face. Without an alias the tmux name leads.
+        const name = document.createElement("span");
+        name.className = "persea-session-switcher__name";
+        const star = document.createElement("span");
+        star.className = "persea-session-switcher__star";
+        star.setAttribute("aria-hidden", "true");
+        star.textContent = "★";
+        const alias = document.createElement("span");
+        alias.className = "persea-session-switcher__alias";
+        const sessionName = document.createElement("span");
+        sessionName.className = "persea-session-switcher__session-name";
+        const badges = document.createElement("span");
+        badges.className = "persea-session-switcher__badges";
+        const activity = document.createElement("span");
+        activity.className = "persea-session-switcher__activity";
+        const currentChip = document.createElement("span");
+        currentChip.className = "persea-session-switcher__current";
+        currentChip.textContent = "Current";
+        badges.append(activity, currentChip);
+        name.append(star, alias, sessionName, badges);
+        const meta = document.createElement("span");
+        meta.className = "persea-session-switcher__meta";
+        button.append(name, meta);
+
+        const previewPanelId = `persea-switcher-preview-${++previewPanelSerial}`;
+        const previewButton = document.createElement("button");
+        previewButton.type = "button";
+        previewButton.className = "persea-session-switcher__preview-btn";
+        previewButton.setAttribute("aria-expanded", "false");
+        previewButton.setAttribute("aria-controls", previewPanelId);
+        previewButton.append(createPreviewEyeIcon());
+
+        const previewPanel = document.createElement("div");
+        previewPanel.className = "persea-session-switcher__preview";
+        previewPanel.id = previewPanelId;
+        previewPanel.hidden = true;
+        const previewScreen = document.createElement("pre");
+        previewScreen.className = "persea-session-switcher__preview-screen";
+        previewScreen.tabIndex = 0;
+        const previewFooter = document.createElement("div");
+        previewFooter.className = "persea-session-switcher__preview-footer";
+        const previewInfo = document.createElement("div");
+        previewInfo.className = "persea-session-switcher__preview-info";
+        const previewMeta = document.createElement("span");
+        previewMeta.className = "persea-session-switcher__preview-meta";
+        const previewNotice = document.createElement("output");
+        previewNotice.className = "persea-session-switcher__preview-notice";
+        previewNotice.setAttribute("role", "status");
+        previewInfo.append(previewMeta, previewNotice);
+        const previewRefresh = document.createElement("button");
+        previewRefresh.type = "button";
+        previewRefresh.className = "persea-session-switcher__preview-refresh";
+        previewRefresh.textContent = "↻";
+        previewFooter.append(previewInfo, previewRefresh);
+        previewPanel.append(previewScreen, previewFooter);
+
+        itemBar.append(button, previewButton);
+        item.append(itemBar, previewPanel);
+
+        let current = row;
+        const disposeSwitch = bindTapActivation(button, () => {
+          if (!button.disabled) this.options.select(current.session);
+        }, () => undefined, () => !button.disabled && button.isConnected, this.options.interactionGeneration);
+        const disposePreview = bindTapActivation(previewButton, () => {
+          if (!previewButton.hidden) this.togglePreview(current.session);
+        }, () => undefined, () => !previewButton.hidden && previewButton.isConnected, this.options.interactionGeneration);
+        const disposePreviewRefresh = bindTapActivation(previewRefresh, () => {
+          if (this.previewBusyScope !== current.session.draftScope) void this.loadPreview(current.session, true);
+        }, () => undefined, () => this.previewBusyScope !== current.session.draftScope && previewRefresh.isConnected, this.options.interactionGeneration);
+
+        entry = {
+          item,
+          button,
+          previewButton,
+          previewPanel,
+          previewScreen,
+          previewMeta,
+          previewNotice,
+          previewRefresh,
+          currentRow: () => current,
+          update: (next) => {
+            current = next;
+            button.disabled = !next.selectable || next.current;
+            button.dataset.current = String(next.current);
+            button.dataset.favorite = String(next.favorite);
+            button.setAttribute("aria-current", next.current ? "true" : "false");
+            button.dataset.state = next.session.unified?.state ?? "unavailable";
+            button.setAttribute("aria-label", `${next.current ? "Current session " : "Switch to "}${next.session.name}${next.primaryAlias ? ` · ${next.primaryAlias}` : ""}${next.favorite ? " · Favorite" : ""}`);
+            button.dataset.alias = String(next.primaryAlias !== "");
+            button.title = `${next.commandLabel ? `${next.commandLabel} · ` : ""}${next.geometryLabel} · ${next.attachmentLabel} · ${next.statusLabel}`;
+            star.hidden = !next.favorite;
+            sessionName.textContent = next.session.name; sessionName.title = next.session.name;
+            alias.textContent = next.primaryAlias; alias.title = next.primaryAlias; alias.hidden = !next.primaryAlias;
+            activity.textContent = next.compactActivityLabel;
+            activity.dataset.freshness = next.freshness;
+            activity.title = next.activityLabel;
+            activity.hidden = next.compactActivityLabel === "";
+            currentChip.hidden = !next.current;
+            badges.hidden = activity.hidden && currentChip.hidden;
+            meta.hidden = next.selectable;
+            meta.textContent = next.selectable ? "" : next.reason;
+            previewButton.hidden = next.current || this.options.fetchPreview === undefined;
+            previewScreen.setAttribute("aria-label", `Output preview of ${next.session.name}`);
+            previewRefresh.setAttribute("aria-label", `Refresh preview of ${next.session.name}`);
+            previewRefresh.title = `Refresh preview of ${next.session.name}`;
+          },
+          dispose: () => {
+            disposeSwitch();
+            disposePreview();
+            disposePreviewRefresh();
+          },
+        };
+        this.rowNodes.set(row.session.draftScope, entry);
       }
-      entry.update(row); children.get(server)!.push(entry.button);
+      entry.update(row);
+      this.syncPreviewDom(row.session.draftScope);
+      children.get(server)!.push(entry.item);
     }
     for (const [parent, nodes] of Array.from(children).reverse()) reconcileChildren(parent, nodes);
     reconcileChildren(this.list, Array.from(realms.values()));
     const current = rows.find(row => row.current);
-    const currentButton = current && this.rowNodes.get(current.session.draftScope)?.button;
-    if (this.revealPending && currentButton && this.list.clientHeight > 0) {
+    const currentEntry = current && this.rowNodes.get(current.session.draftScope);
+    if (this.revealPending && currentEntry && this.list.clientHeight > 0) {
       this.revealPending = false;
-      revealRow(currentButton, this.list, this.options.surface);
+      revealRow(currentEntry.item, this.list, this.options.surface);
     }
     const live = new Set(this.inventory.sessions.map(session => session.draftScope));
-    for (const [key, entry] of this.rowNodes) if (!live.has(key)) { entry.button.disabled = true; this.rowNodes.delete(key); }
+    for (const [key, entry] of this.rowNodes) {
+      if (!live.has(key)) {
+        if (this.openPreviewScope === key) this.closePreview();
+        this.previewSnapshots.delete(key);
+        this.previewErrors.delete(key);
+        entry.button.disabled = true;
+        entry.dispose();
+        this.rowNodes.delete(key);
+      }
+    }
+    if (this.openPreviewScope !== undefined) {
+      const visible = rows.some((row) => row.session.draftScope === this.openPreviewScope && !row.current);
+      if (!visible) this.closePreview();
+    }
     if (rows.length === 0) {
       const empty = document.createElement("p");
       empty.className = "persea-session-switcher__empty";

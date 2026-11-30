@@ -4,6 +4,24 @@ Notable user-facing changes are recorded here. Releases use [Semantic Versioning
 
 ## Unreleased
 
+## 0.1.32 — 2026-11-30
+
+### Added
+
+- **On-demand inline preview inside the in-terminal session switcher:** Every non-current session row (including blocked sessions) now offers a 44×44 px focus-neutral **Preview** eye button that expands a single-open inline accordion drawer below that row. Previews are fetched strictly on demand via `GET /api/session-previews` (zero passive prefetching or background polling, respecting the front-door cache and token bucket, never attaching, resizing, or sending input), render ANSI-colored tail output in the active terminal theme with dimensions/capture time and an explicit `↻` Refresh control, and automatically abort and clear when switching previews or closing the popover.
+- **Switcher keyboard shortcuts:** Pressing `Enter` in the switcher's search input immediately switches when a single selectable non-current session matches, and `Escape` unwinds cleanly (clear non-empty search → collapse open preview → close the popover).
+
+### Changed
+
+- **In-terminal session switcher default output ordering & freshness hierarchy:**
+  - Switched the terminal session menu to default-sort by latest output descending (`⇅ Output` / `⇅ Name` self-documenting toggle with favorites first and natural name tie-breaking, matching the Dashboard with zero extra requests).
+  - Opening the switcher in Output order starts at the top so pinned favorites and freshly active sessions appear immediately, while Name order continues scrolling the current session into view inside the popover without disturbing outer scroll.
+  - Surfaced compact relative time since last output (`now`, `1m`, `12m`, `2h`, `3d`) across selectable, current, and blocked rows with contrast-safe freshness tiers (`< 2m` active pill, `2m–30m` recent, `> 30m` muted idle) across all eight themes, and enriched row tooltips with the live running command (`pane_current_command`) when present.
+
+### Testing notes
+
+- Verified UI typecheck, build, unit/contract suites (`npm test`, including expanded `session_switcher.test.ts` and `dashboard.test.ts`), `ci_reachability.cjs`, and Chromium + WebKit browser suites (`run_session_menu_browser.cjs`, `run_session_switch_browser.cjs`, `run_terminal_controls_browser.cjs`, `run_terminal_interaction_browser.cjs`, `run_alias_browser.cjs`, `run_workspace_ux_browser.cjs`, `run_dashboard_cohesion_browser.cjs`, `run_dashboard_redesign_browser.cjs`).
+
 ## 0.1.31 — 2026-11-30
 
 ### Added
