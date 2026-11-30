@@ -126,7 +126,12 @@ async function main() {
       await section('Sessions'); await page.getByLabel('Filter sessions by name or alias').fill('no-such-session');
       assert((await page.locator('.dashboard-results').innerText()).startsWith('0 of 12'), 'No-results count missing');
       assert(await page.locator('.dashboard-empty-results').isVisible(), 'No-results explanation missing');
-      await page.locator('.dashboard-empty-results button').click(); assert(await page.locator('.session-card:visible').count() === 12, 'Clear did not restore sessions');
+      await page.locator('.dashboard-empty-results button').click();
+      assert(await page.locator('.session-card:visible').count() === 10 && /^12 live sessions$/.test(await page.locator('.dashboard-results').innerText()), 'Clear did not restore paginated sessions');
+      await page.locator('.server-card .dashboard-pager button', { hasText: 'Next' }).click();
+      assert(await page.locator('.session-card:visible').count() === 2, 'Second page did not render remaining sessions');
+      await page.locator('.server-card .dashboard-pager button', { hasText: 'Prev' }).click();
+      assert(await page.locator('.session-card:visible').count() === 10, 'Returning to first page did not restore 10 sessions');
     });
     await check('favorites persist per incarnation; a replacement session does not inherit them', async () => {
       await section('Sessions'); const card = page.locator('.session-card').filter({ has: page.locator('.session-name, .session-tmux-name', { hasText: /^qt1$/ }) });
@@ -189,7 +194,7 @@ async function main() {
     });
     await check('failed refresh keeps data with a clear retry and no false fresh claim', async () => {
       await section('Sessions'); fixture.state.inventoryStatus = 503; await refresh();
-      assert(await page.locator('.dashboard-content .session-card').count() === 12, 'Failure removed the last good inventory');
+      assert(await page.locator('.dashboard-content .session-card:visible').count() === 10 && /^12 live sessions$/.test(await page.locator('.dashboard-results').innerText()), 'Failure removed the last good inventory');
       const text = await page.locator('.dashboard-status').innerText(); assert(/Showing saved results/.test(text) && /Trying again automatically\./.test(text) && !/Updated just now/.test(text), 'Failure did not explain stale results and the automatic retry');
       fixture.state.inventoryStatus = 200;
     });

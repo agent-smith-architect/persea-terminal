@@ -130,10 +130,14 @@ func (e *tmuxCommandError) Error() string {
 func tmuxOutput(s config.TmuxServer, args ...string) (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
+	return tmuxOutputBounded(ctx, s, 1024*1024, args...)
+}
+
+func tmuxOutputBounded(ctx context.Context, s config.TmuxServer, maxBytes int, args ...string) (string, error) {
 	argv := tmuxArgv(s, args...)
 	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
 	var out, stderr limitedBuffer
-	out.max = 1024 * 1024
+	out.max = maxBytes
 	stderr.max = 64 * 1024
 	cmd.Stdout = &out
 	cmd.Stderr = &stderr

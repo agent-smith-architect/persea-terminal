@@ -205,6 +205,7 @@
   background: var(--persea-chrome-bg, #1b1e25);
 }
 .persea-unified-terminal[data-theme] .persea-unified-toolbar button,
+.persea-unified-terminal[data-theme] .persea-unified-toolbar a.persea-unified-identity__bar-btn,
 .persea-unified-terminal[data-theme] .persea-unified-preference__theme,
 .persea-unified-terminal[data-theme] .persea-unified-preference__composer-font {
   background: var(--persea-chrome-bg, #1b1e25);
@@ -461,6 +462,8 @@
   background: #2a303c;
   color: #f3f4f6;
   font: 600 0.82rem/1.2 system-ui, sans-serif;
+  text-decoration: none;
+  cursor: pointer;
   touch-action: manipulation;
 }
 .persea-unified-toolbar button.persea-unified-identity__info-toggle[aria-expanded="true"],

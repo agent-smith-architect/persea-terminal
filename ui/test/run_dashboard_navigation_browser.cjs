@@ -396,8 +396,11 @@ async function main() {
       request.on("end", () => {
         const parsed = JSON.parse(body);
         adoptionRequests.push(parsed);
+        const { authority, ...baseAdopt } = parsed;
+        const authorityOk = authority === undefined || JSON.stringify(authority) === JSON.stringify(ADOPTEE_AUTHORITY);
         if (request.headers["x-persea-csrf"] !== CSRF_TOKEN
-          || JSON.stringify(parsed) !== JSON.stringify({ realm: "local", server: "private", session_id: "$23", history_rows: 10000 })) {
+          || !authorityOk
+          || JSON.stringify(baseAdopt) !== JSON.stringify({ realm: "local", server: "private", session_id: "$23", history_rows: 10000 })) {
           response.writeHead(400);
           response.end("invalid");
           return;
@@ -579,7 +582,11 @@ async function main() {
     await evaluate(`(() => {
       const form = document.querySelector(".workspace-panel__create");
       const input = form?.querySelector('input[name="workspace_name"]');
-      if (!(form instanceof HTMLFormElement) || !(input instanceof HTMLInputElement)) throw new Error("workspace create form absent");
+      const checkbox = form?.querySelector('.workspace-panel__extra-chip input[type="checkbox"]');
+      if (!(form instanceof HTMLFormElement) || !(input instanceof HTMLInputElement) || !(checkbox instanceof HTMLInputElement)) {
+        throw new Error("workspace create form absent");
+      }
+      if (!checkbox.checked) checkbox.click();
       input.value = "Capacity Test";
       input.dispatchEvent(new Event("input", { bubbles: true }));
       form.requestSubmit();
@@ -960,17 +967,64 @@ async function main() {
       `a closed row kept fetching previews: ${JSON.stringify(previewRequests)}`);
     evidence.sessionPreviews = { previewRequests, previewRendering };
 
-    // One trusted click adopts the exact identity and opens this same tab.
+    // One trusted click adopts the exact identity and opens this same tab,
+    // while keeping a real anchor href so right-click "Open in new tab/window" works.
     const pagesBeforeAdoption = (await requestJSON(`http://127.0.0.1:${debugPort}/json/list`)).filter(item => item.type === "page").length;
     const adoptAction = await evaluate(`(() => {
-      const button = document.querySelector("button.action-unified-adopt");
-      if (!(button instanceof HTMLButtonElement) || button.disabled) return null;
-      button.scrollIntoView({ block: "center", inline: "center" });
-      const rect = button.getBoundingClientRect();
+      const link = document.querySelector("a.action-unified-adopt");
+      if (!(link instanceof HTMLAnchorElement) || link.dataset.busy === "true") return null;
+      link.scrollIntoView({ block: "center", inline: "center" });
+      const rect = link.getBoundingClientRect();
+      return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2, href: link.href };
+    })()`);
+    assert(adoptAction, "adoptable session did not render its one-click anchor action");
+    assert(adoptAction.href.includes("/terminal?engine=unified-dev#") && adoptAction.href.includes("adopt=1"),
+      `adoptable Open anchor missing new-tab adopt href: ${adoptAction.href}`);
+    // Visiting the new-tab adopt href directly must never passively POST adoption on load;
+    // it shows a focused 1-click confirmation card that sends exact authority and
+    // mounts the live terminal shell inside the same document after confirmation.
+    const adoptUrlObj = new URL(adoptAction.href);
+    await navigate(adoptUrlObj.pathname + adoptUrlObj.search + adoptUrlObj.hash);
+    assert(await waitFor(`document.querySelector(".adopt-launch__open") !== null`),
+      "new-tab adopt URL did not render confirmation card");
+    await delay(150);
+    assert(adoptionRequests.length === 0,
+      `new-tab adopt URL passively posted adoption on load: ${JSON.stringify(adoptionRequests)}`);
+    const confirmPoint = await evaluate(`(() => {
+      const btn = document.querySelector(".adopt-launch__open");
+      if (!(btn instanceof HTMLButtonElement)) return null;
+      const rect = btn.getBoundingClientRect();
       return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
     })()`);
-    assert(adoptAction, "adoptable session did not render its one-click action");
-    await trustedClick(adoptAction);
+    assert(confirmPoint, "adopt confirmation button not clickable");
+    await trustedClick(confirmPoint);
+    assert(await waitFor(`document.querySelector(".persea-unified-terminal") !== null && location.hash.includes(${JSON.stringify("handle=" + ADOPTEE_HANDLE.control)})`),
+      "clicking adopt confirmation card did not mount the unified terminal");
+    assert(adoptionRequests.length === 1
+      && JSON.stringify(adoptionRequests[0].authority) === JSON.stringify(ADOPTEE_AUTHORITY),
+    `confirmation card adoption lost exact authority binding: ${JSON.stringify(adoptionRequests)}`);
+    // Opening the adopt URL in a fresh document load after adoption redirects
+    // and mounts the terminal directly without re-adopting.
+    await navigate("/");
+    await waitForDashboard();
+    await cdp.send("Page.navigate", { url: origin + adoptUrlObj.pathname + adoptUrlObj.search + adoptUrlObj.hash });
+    assert(await waitFor(`document.querySelector(".persea-unified-terminal") !== null && location.hash.includes(${JSON.stringify("handle=" + ADOPTEE_HANDLE.control)})`),
+      "revisiting adopt URL for already-open session did not mount terminal directly");
+    assert(adoptionRequests.length === 1,
+      `already-open adopt URL re-posted adoption: ${JSON.stringify(adoptionRequests)}`);
+    // Reset adoptable state and verify ordinary same-tab click on Dashboard adopts in one click.
+    adopteeAdopted = false;
+    await navigate("/");
+    await waitForDashboard();
+    const adoptActionSameTab = await evaluate(`(() => {
+      const link = document.querySelector("a.action-unified-adopt");
+      if (!(link instanceof HTMLAnchorElement) || link.dataset.busy === "true") return null;
+      link.scrollIntoView({ block: "center", inline: "center" });
+      const rect = link.getBoundingClientRect();
+      return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2, href: link.href };
+    })()`);
+    assert(adoptActionSameTab, "adoptable anchor missing after returning to dashboard");
+    await trustedClick(adoptActionSameTab);
     assert(await waitFor(`location.pathname === "/terminal" && location.search === "?engine=unified-dev"`), "adoption did not navigate this tab");
     const adoptedTarget = { url: (await state()).href };
     assert((await requestJSON(`http://127.0.0.1:${debugPort}/json/list`)).filter(item => item.type === "page").length === pagesBeforeAdoption, "adoption opened a popup");
@@ -983,8 +1037,8 @@ async function main() {
       && adoptedFragment.get("mode") === "control"
       && adoptedFragment.get("name") === "adoptee",
     `adoption navigation lost selector or minted authority: ${adoptedTarget.url}`);
-    assert(adoptionRequests.length === 1
-      && JSON.stringify(adoptionRequests[0]) === JSON.stringify({ realm: "local", server: "private", session_id: "$23", history_rows: 10000 }),
+    assert(adoptionRequests.length === 2
+      && JSON.stringify(adoptionRequests[1]) === JSON.stringify({ realm: "local", server: "private", session_id: "$23", history_rows: 10000 }),
     `adoption changed its identity or selected history: ${JSON.stringify(adoptionRequests)}`);
     // The refreshed row is open now: primary action becomes a plain same-tab
     // anchor and imported-history provenance stays available in Details.
@@ -1060,7 +1114,7 @@ async function main() {
     const reopenDocuments = documentRequests
       .slice(reopenBeforeDocuments)
       .filter((item) => item.path === "/terminal" && item.query === "?engine=unified-dev").length;
-    assert(reopenDocuments === 1 && createRequests.length === 1 && adoptionRequests.length === 1,
+    assert(reopenDocuments === 1 && createRequests.length === 1 && adoptionRequests.length === 2,
       `open-row navigation reloaded wrongly or re-ran creation/adoption: ${JSON.stringify({ reopenDocuments, createRequests, adoptionRequests })}`);
 
     evidence.sessionCreationAndOpen = { createRequests, adoptionRequests, dashboardAfterUnified, blockedRow, adopted: adoptedTarget.url, reopen: reopenAnchor };

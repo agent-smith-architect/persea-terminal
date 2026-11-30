@@ -17,10 +17,11 @@
 //     on the retention manager to bind the exact committed (sequence, offset)
 //     and tracked DEC private modes.
 //  2. Off both the observer loop and retention managerLoop, the checkpoint
-//     goroutine drains the immutable tmux buffers to broker-private 0700 temp
-//     files via save-buffer/delete-buffer, validates and accounts memory under
-//     the copy budget, and installs the checkpoint under journalMu only if the
-//     generation is still UnifiedEligible.
+//     goroutine drains the immutable tmux buffers directly over stdout via
+//     bounded show-buffer/delete-buffer (no temp files and no mount-namespace
+//     crossing), validates and accounts memory under the copy budget, and
+//     installs the checkpoint under journalMu only if the generation is still
+//     UnifiedEligible.
 package broker
 
 import (
@@ -29,12 +30,11 @@ import (
 	"encoding/hex"
 	"errors"
 	"io"
-	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
 
+	"persea-terminal/internal/config"
 	"persea-terminal/internal/controlmode"
 	"persea-terminal/internal/unifiedjournal"
 )
@@ -43,7 +43,7 @@ const (
 	// defaultCheckpointTriggerBytes is how much uncompacted raw output a
 	// generation accumulates past its previous checkpoint (or byte zero)
 	// before triggering a proactive background checkpoint.
-	defaultCheckpointTriggerBytes int64 = 512 << 10
+	defaultCheckpointTriggerBytes int64 = 128 << 10
 	// defaultCheckpointMinInterval throttles proactive checkpoint captures so a
 	// continuous output flood cannot saturate tmux control mode.
 	defaultCheckpointMinInterval = 5 * time.Second
@@ -58,7 +58,7 @@ const (
 	defaultCheckpointRetryInterval = 2 * time.Second
 	// defaultCheckpointMinBytes keeps small journals on untouched raw byte-zero
 	// replay while engaging compacted checkpoints once raw replay grows large.
-	defaultCheckpointMinBytes int64 = 512 << 10
+	defaultCheckpointMinBytes int64 = 128 << 10
 	// checkpointCompositeBlocks is the exact sub-command count of
 	// checkpointCompositeLine (10 synchronous in-memory tmux sub-commands).
 	checkpointCompositeBlocks = 10
@@ -78,6 +78,8 @@ type checkpointBoundaryResult struct {
 	postProbe          string
 	observerPID        int
 	excludedPreHistory bool
+	adoptedHistoryRows int
+	adoptedGeometry    unifiedjournal.Geometry
 	err                error
 }
 
@@ -100,9 +102,9 @@ type unifiedCheckpoint struct {
 	pending            string
 	probe              adoptionProbe
 	modes              adoptionModes
-	bracketedPaste     bool
-	sendFocus          bool
+	inputModes         decModeSnapshot
 	excludedPreHistory bool
+	adoptedHistoryRows int
 	chargeBytes        int64
 	capturedAt         time.Time
 }
@@ -168,20 +170,36 @@ func checkpointCompositeLine(pane, activeBuf, savedBuf, pendBuf, sentinel string
 	}, " ; ") + "\n"
 }
 
-func readBoundedCheckpointFile(path string, maxBytes int) (string, error) {
-	file, err := os.Open(path)
+// tmuxShowAndDeleteBuffer streams one immutable named tmux buffer directly over
+// stdout with a strict byte bound and deletes the buffer on the tmux server.
+// Because no filesystem path is shared with the tmux server, this works inside
+// hardened systemd mount namespaces (PrivateTmp / RuntimeDirectory tmpfs).
+func tmuxShowAndDeleteBuffer(ctx context.Context, server config.TmuxServer, bufName string, maxBytes int) (string, error) {
+	data, err := tmuxOutputBounded(ctx, server, maxBytes,
+		"show-buffer", "-b", bufName, ";",
+		"delete-buffer", "-b", bufName,
+	)
 	if err != nil {
 		return "", err
 	}
-	defer file.Close()
-	data, err := io.ReadAll(io.LimitReader(file, int64(maxBytes)+1))
-	if err != nil {
-		return "", err
+	return data, nil
+}
+
+func formatKittyPushes(stack [kittyStackMax]uint8, n uint8) string {
+	if n == 0 {
+		return ""
 	}
-	if len(data) > maxBytes {
-		return "", errRecordingTransients
+	if int(n) > len(stack) {
+		n = uint8(len(stack))
 	}
-	return string(data), nil
+	var b strings.Builder
+	b.Grow(int(n) * 6)
+	for i := 0; i < int(n); i++ {
+		b.WriteString("\x1b[>")
+		b.WriteString(strconv.Itoa(int(stack[i])))
+		b.WriteByte('u')
+	}
+	return b.String()
 }
 
 func checkpointStoredBytes(activeRows, savedRows []string, pending string) int64 {
@@ -287,8 +305,10 @@ func (cp *unifiedCheckpoint) coversHistory(historyLimit int) bool {
 	if cp == nil {
 		return false
 	}
-	if cp.excludedPreHistory && historyLimit != 0 {
-		return false
+	if cp.excludedPreHistory {
+		if historyLimit < 0 || historyLimit > cp.adoptedHistoryRows {
+			return false
+		}
 	}
 	capturedHistory := len(cp.activeRows) - cp.modes.rows
 	if capturedHistory < 0 {
@@ -378,7 +398,10 @@ func (cp *unifiedCheckpoint) synthesize(historyLimit int) ([]byte, bool, error) 
 			}
 		}
 		out, trimmed, err = synthesizeAdoptionBootstrap(rows, cp.pending, cp.probe.cursorX, cp.probe.cursorY, cp.modes, adoptionAlternate{
-			rows: cp.savedRows, cursorX: cp.probe.savedX, cursorY: cp.probe.savedY,
+			rows:             cp.savedRows,
+			cursorX:          cp.probe.savedX,
+			cursorY:          cp.probe.savedY,
+			normalPostPrefix: formatKittyPushes(cp.inputModes.normalKittyStack, cp.inputModes.normalKittyLen),
 		})
 	default:
 		return nil, false, errRecordingInitial
@@ -386,18 +409,37 @@ func (cp *unifiedCheckpoint) synthesize(historyLimit int) ([]byte, bool, error) 
 	if err != nil {
 		return nil, false, err
 	}
-	if cp.bracketedPaste || cp.sendFocus {
-		var suffix []byte
-		if cp.bracketedPaste {
-			suffix = append(suffix, "\x1b[?2004h"...)
-		}
-		if cp.sendFocus {
-			suffix = append(suffix, "\x1b[?1004h"...)
-		}
+	var suffix []byte
+	if cp.inputModes.bracketedPaste {
+		suffix = append(suffix, "\x1b[?2004h"...)
+	}
+	if cp.inputModes.sendFocus {
+		suffix = append(suffix, "\x1b[?1004h"...)
+	}
+	if cp.inputModes.modifyOtherKeys > 0 {
+		suffix = append(suffix, "\x1b[>4;"...)
+		suffix = strconv.AppendInt(suffix, int64(cp.inputModes.modifyOtherKeys), 10)
+		suffix = append(suffix, 'm')
+	}
+	if cp.probe.alternate == 0 {
+		suffix = append(suffix, formatKittyPushes(cp.inputModes.normalKittyStack, cp.inputModes.normalKittyLen)...)
+	} else {
+		suffix = append(suffix, formatKittyPushes(cp.inputModes.altKittyStack, cp.inputModes.altKittyLen)...)
+	}
+	if len(suffix) > 0 {
 		if len(out)+len(suffix) > adoptionBootstrapCapBytes {
 			return nil, true, errRecordingTransients
 		}
-		out = append(out, suffix...)
+		if len(cp.pending) > 0 && len(out) >= len(cp.pending) {
+			split := len(out) - len(cp.pending)
+			merged := make([]byte, 0, len(out)+len(suffix))
+			merged = append(merged, out[:split]...)
+			merged = append(merged, suffix...)
+			merged = append(merged, out[split:]...)
+			out = merged
+		} else {
+			out = append(out, suffix...)
+		}
 	}
 	return out, trimmed, nil
 }
@@ -428,12 +470,21 @@ func (unit *unifiedDevUnit) captureCheckpoint(ctx context.Context, decoder *cont
 	live := unit.holder.committed && !unit.holder.aborted && unit.holder.rotation == nil
 	witness := unit.holder.witness
 	excludedPreHistory := unit.holder.excludedPreHistory
+	adoptedHistoryRows := unit.holder.adoptedHistoryRows
+	adoptedGeometry := unit.holder.geometry
 	unit.holder.mu.Unlock()
 	if !live || journalKey(witness) != cpReq.key {
 		finishSettled(checkpointBoundaryResult{err: errCheckpointSkipped})
 		return errCheckpointSkipped, false
 	}
-	line := checkpointCompositeLine(witness.Pane, cpReq.activeBuf, cpReq.savedBuf, cpReq.pendBuf, cpReq.sentinel, adoptionHistoryCapRows)
+	captureRows := adoptionHistoryCapRows
+	if excludedPreHistory && adoptedHistoryRows < captureRows {
+		captureRows = adoptedHistoryRows
+	}
+	if captureRows < 0 {
+		captureRows = 0
+	}
+	line := checkpointCompositeLine(witness.Pane, cpReq.activeBuf, cpReq.savedBuf, cpReq.pendBuf, cpReq.sentinel, captureRows)
 	if _, err := io.WriteString(unit.ptmx, line); err != nil {
 		finishSettled(checkpointBoundaryResult{err: err})
 		return err, true
@@ -516,6 +567,8 @@ func (unit *unifiedDevUnit) captureCheckpoint(ctx context.Context, decoder *cont
 								postProbe:          strings.Clone(responses[9]),
 								observerPID:        unit.process.Process.Pid,
 								excludedPreHistory: excludedPreHistory,
+								adoptedHistoryRows: adoptedHistoryRows,
+								adoptedGeometry:    adoptedGeometry,
 							}
 							boundaryErr = effects.enqueueCheckpointBoundary(cpReq.key, meta, cpReq.settled)
 						}
@@ -555,7 +608,7 @@ func (effects *UnifiedDevPaneEffects) enqueueCheckpointBoundary(key unifiedjourn
 		res.modes = modes
 		if flushErr != nil {
 			res.err = flushErr
-		} else if modes.unsupportedInputMode {
+		} else if modes.unsupportedInputMode || (meta.excludedPreHistory && modes.geometryChanged) {
 			res.err = errCheckpointSkipped
 		} else {
 			effects.journalMu.Lock()
@@ -727,14 +780,16 @@ func (effects *UnifiedDevPaneEffects) captureCheckpointForKey(ctx context.Contex
 	savedBuf := "persea_cp_s_" + nonce[:16]
 	pendBuf := "persea_cp_p_" + nonce[:16]
 	sentinel := "PERSEA_CP_EMPTY_" + nonce
-	buffersSaved := false
+	activeDrained, savedDrained, pendDrained := false, false, false
 	defer func() {
-		if !buffersSaved {
-			_, _ = tmuxOutput(effects.server,
-				"delete-buffer", "-b", activeBuf, ";",
-				"delete-buffer", "-b", savedBuf, ";",
-				"delete-buffer", "-b", pendBuf,
-			)
+		if !activeDrained {
+			_, _ = tmuxOutput(effects.server, "delete-buffer", "-b", activeBuf)
+		}
+		if !savedDrained {
+			_, _ = tmuxOutput(effects.server, "delete-buffer", "-b", savedBuf)
+		}
+		if !pendDrained {
+			_, _ = tmuxOutput(effects.server, "delete-buffer", "-b", pendBuf)
 		}
 	}()
 
@@ -780,45 +835,23 @@ func (effects *UnifiedDevPaneEffects) captureCheckpointForKey(ctx context.Contex
 		return bound.err
 	}
 
-	// Phase 2: off both the observer loop and managerLoop, save and delete the
-	// immutable tmux buffers into a private 0700 temp directory.
-	tmpBase := effects.dev.RuntimeDir
-	if tmpBase == "" {
-		tmpBase = os.TempDir()
-	}
-	tmpDir, err := os.MkdirTemp(tmpBase, ".cp-*")
+	// Phase 2: off both the observer loop and managerLoop, stream and delete
+	// each immutable tmux buffer directly over stdout with strict byte bounds.
+	activeText, err := tmuxShowAndDeleteBuffer(ctx, effects.server, activeBuf, adoptionBootstrapCapBytes)
 	if err != nil {
 		return err
 	}
-	defer os.RemoveAll(tmpDir)
-	_ = os.Chmod(tmpDir, 0o700)
-	activePath := filepath.Join(tmpDir, "active.bin")
-	savedPath := filepath.Join(tmpDir, "saved.bin")
-	pendPath := filepath.Join(tmpDir, "pending.bin")
-	if _, err := tmuxOutput(effects.server,
-		"save-buffer", "-b", activeBuf, activePath, ";",
-		"delete-buffer", "-b", activeBuf, ";",
-		"save-buffer", "-b", savedBuf, savedPath, ";",
-		"delete-buffer", "-b", savedBuf, ";",
-		"save-buffer", "-b", pendBuf, pendPath, ";",
-		"delete-buffer", "-b", pendBuf,
-	); err != nil {
-		return err
-	}
-	buffersSaved = true
-
-	activeText, err := readBoundedCheckpointFile(activePath, adoptionBootstrapCapBytes)
+	activeDrained = true
+	savedText, err := tmuxShowAndDeleteBuffer(ctx, effects.server, savedBuf, adoptionBootstrapCapBytes)
 	if err != nil {
 		return err
 	}
-	savedText, err := readBoundedCheckpointFile(savedPath, adoptionBootstrapCapBytes)
+	savedDrained = true
+	pendText, err := tmuxShowAndDeleteBuffer(ctx, effects.server, pendBuf, 64<<10)
 	if err != nil {
 		return err
 	}
-	pendText, err := readBoundedCheckpointFile(pendPath, 64<<10)
-	if err != nil {
-		return err
-	}
+	pendDrained = true
 	if savedText == sentinel {
 		savedText = ""
 	}
@@ -839,12 +872,19 @@ func (effects *UnifiedDevPaneEffects) captureCheckpointForKey(ctx context.Contex
 	if err != nil {
 		return err
 	}
+	// If adoption excluded older tmux scrollback, any geometry change since
+	// adoption can pull excluded pre-adoption rows onto the screen or shift
+	// the scrollback boundary, so fail closed rather than risk resurrecting
+	// excluded history.
+	if bound.excludedPreHistory && cp.geometry != bound.adoptedGeometry {
+		return errCheckpointSkipped
+	}
 	cp.key = key
 	cp.sequence = bound.cursor.Sequence
 	cp.offset = bound.cursor.Offset
-	cp.bracketedPaste = bound.modes.bracketedPaste
-	cp.sendFocus = bound.modes.sendFocus
+	cp.inputModes = bound.modes
 	cp.excludedPreHistory = bound.excludedPreHistory
+	cp.adoptedHistoryRows = bound.adoptedHistoryRows
 	if !effects.reserveCheckpointCopy(cp.chargeBytes) {
 		return errRecordingTransients
 	}

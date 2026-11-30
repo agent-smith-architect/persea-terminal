@@ -232,12 +232,24 @@ async function run(engine) {
       await shot('terminal-editor');
       const tag = await page.locator('.persea-unified-tag').evaluate(el => {
         const alias = el.querySelector('.persea-unified-tag__alias'), name = el.querySelector('.persea-unified-tag__name');
-        return { aliasX: alias.getBoundingClientRect().x, nameX: name.getBoundingClientRect().x, nameVisible: name.getBoundingClientRect().width > 0, separator: getComputedStyle(alias, '::before').content, aliasWeight: getComputedStyle(alias).fontWeight, nameFamily: getComputedStyle(name).fontFamily };
+        const tagRect = el.getBoundingClientRect(), aliasRect = alias.getBoundingClientRect(), nameRect = name.getBoundingClientRect();
+        return {
+          aliasX: aliasRect.x, aliasY: aliasRect.y,
+          nameX: nameRect.x, nameY: nameRect.y,
+          nameVisible: nameRect.width > 0 && nameRect.height > 0,
+          aliasVisible: aliasRect.width > 0 && aliasRect.height > 0,
+          contained: aliasRect.top >= tagRect.top - 1 && nameRect.bottom <= tagRect.bottom + 1,
+          separator: getComputedStyle(alias, '::before').content,
+          aliasWeight: getComputedStyle(alias).fontWeight,
+          nameFamily: getComputedStyle(name).fontFamily,
+          overflow: document.documentElement.scrollWidth > window.innerWidth + 1,
+        };
       });
       assert(['none', 'normal', '""'].includes(tag.separator), 'Alias tag has a leading separator');
       assert(Number(tag.aliasWeight) >= 600, 'Alias tag is not bold');
-      assert(width < 720 ? !tag.nameVisible : tag.nameVisible && tag.aliasX < tag.nameX, 'Tag does not lead with the alias or hide the tmux name on a phone');
-      assert(/mono/i.test(tag.nameFamily), 'Wide tag tmux name lost its code face');
+      assert(tag.aliasVisible && tag.nameVisible && tag.contained && !tag.overflow, `Tag must show both alias and tmux name without clipping or overflow: ${JSON.stringify(tag)}`);
+      assert(width < 720 ? tag.aliasY < tag.nameY : tag.aliasX < tag.nameX, `Tag layout wrong for width ${width}: ${JSON.stringify(tag)}`);
+      assert(/mono/i.test(tag.nameFamily), 'Tag tmux name lost its code face');
       if (name === 'desktop') {
         // A Save click that the activation fence rejects (the pointer left the
         // button while held) must not fall through to a native form submission.

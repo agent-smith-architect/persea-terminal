@@ -1120,6 +1120,7 @@ async function main() {
       // automatic OSC writes and gesture writes share the same refusal mock.
       Object.defineProperties(navigator.clipboard,{
         read:{configurable:true,value:undefined},
+        write:{configurable:true,async value(items){ const state=window.__clipboardDevice; if(state.fail)throw new Error('fixture clipboard refusal'); let plain=''; for(const item of items||[]){ if(item.types?.includes('text/plain')){ plain=await (await item.getType('text/plain')).text(); } } state.writes.push(plain); }},
         writeText:{configurable:true,value(text){ const state=window.__clipboardDevice; if(state.fail)return Promise.reject(new Error('fixture clipboard refusal')); state.writes.push(String(text));return Promise.resolve();}},
         readText:{configurable:true,value(){ const state=window.__clipboardDevice;state.reads++;return state.readFail?Promise.reject(new Error('fixture read refusal')):Promise.resolve(state.value);}}
       });

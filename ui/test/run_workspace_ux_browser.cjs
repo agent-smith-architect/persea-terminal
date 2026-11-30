@@ -130,6 +130,36 @@ async function main() {
       await page.locator(".ws-landing__open").click();
       await page.waitForFunction(() => document.querySelectorAll('.ws-cell[data-ws-state="live"] .xterm-rows').length === 2);
 
+      // Workspace header overlap regression gate: folded toolbar must stay transparent,
+      // clear the left designated-pane dot, and match peer button height (36px).
+      const headerOverlap = await page.evaluate(() => [...document.querySelectorAll(".ws-cell")].map((cell) => {
+        const hdr = cell.querySelector(".ws-cell__header");
+        const tb = cell.querySelector(".persea-unified-toolbar");
+        const tag = cell.querySelector(".persea-unified-tag");
+        const ctrl = cell.querySelector(".persea-unified-toolbar__controls > button");
+        const hr = hdr.getBoundingClientRect();
+        const tr = tb.getBoundingClientRect();
+        const gr = tag.getBoundingClientRect();
+        const cr = ctrl.getBoundingClientRect();
+        return {
+          session: cell.dataset.wsSession,
+          toolbarBg: getComputedStyle(tb).backgroundColor,
+          leftGutter: tr.left - hr.left,
+          tagHeight: gr.height,
+          ctrlHeight: cr.height,
+          tagTop: gr.top,
+          ctrlTop: cr.top,
+          tagBottom: gr.bottom,
+          headerBottom: hr.bottom,
+        };
+      }));
+      for (const h of headerOverlap) {
+        assert.equal(h.toolbarBg, "rgba(0, 0, 0, 0)", `${h.session}: workspace toolbar painted an opaque background over the cell header`);
+        assert.ok(h.leftGutter >= 20, `${h.session}: workspace toolbar overlapped left designated dot gutter (${h.leftGutter}px)`);
+        assert.ok(Math.abs(h.tagHeight - h.ctrlHeight) <= 1, `${h.session}: session tag height (${h.tagHeight}) disagreed with peer buttons (${h.ctrlHeight})`);
+        assert.ok(Math.abs(h.tagTop - h.ctrlTop) <= 1 && h.tagBottom <= h.headerBottom + 0.5, `${h.session}: session tag vertically misaligned or overflowed header`);
+      }
+
       // 3. Locked dividers outside Edit mode
       const lockedDivider = await page.evaluate(() => {
         const d = document.querySelector(".ws-divider");
@@ -442,11 +472,15 @@ async function main() {
       await page.keyboard.press("Enter");
       await page.locator(".workspace-panel:not([hidden])").waitFor();
 
-      // Multi-session builder: create a 3-pane workspace with Main + stack preset in ONE POST
+      // Checkbox-only multi-session builder (no dropdown): submit disabled until >= 1 checked,
+      // check 3 sessions -> create 3-pane workspace with Main + stack preset in ONE POST.
+      assert.equal(await page.locator('select[name="workspace_session"]').count(), 0, "workspace builder must not render a redundant first-session dropdown");
+      assert.equal(await page.getByRole("button", { name: "New workspace", exact: true }).isDisabled(), true, "New workspace must stay disabled until at least one session is checked");
       await page.getByLabel("New workspace name", { exact: true }).fill("Dev Trio");
       const extraBoxes = page.locator(".workspace-panel__extra-chip input[type='checkbox']");
       await extraBoxes.nth(0).check();
       await extraBoxes.nth(1).check();
+      await extraBoxes.nth(2).check();
       await page.locator(".workspace-panel__presets:not([hidden])").waitFor();
       await page.getByRole("button", { name: "Main + stack", exact: true }).click();
       await page.getByRole("button", { name: "New workspace", exact: true }).click();

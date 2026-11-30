@@ -4,6 +4,36 @@ Notable user-facing changes are recorded here. Releases use [Semantic Versioning
 
 ## Unreleased
 
+## 0.1.31 — 2026-11-30
+
+### Added
+
+- **Rich-text terminal copy (`text/html` + `text/plain`):** Copying from a live terminal selection (both stream and Alt-drag rectangular column selections, failing closed to plain text if cells diverge) or frozen **Select** overlay (via the toolbar **Copy** button or native `Cmd+C`/`Ctrl+C`) now writes both styled HTML (`text/html` preserving active terminal foreground/background colors, bold, dim, italic, underline, strikethrough, inverse, and monospace font styling) and plain text (`text/plain`) to the local device clipboard with automatic `writeText` fallback, while keeping shared clipboard snippets strictly plain text.
+- **Right-click / new-tab open for Dashboard and session links:** Converted the terminal session menu's **Dashboard** action and every Dashboard **Open** control (including adoptable sessions) to real links so right-click "Open link in new tab/window", middle-click, and `Cmd`/`Ctrl`-click work natively. Opening an adoptable session in a new tab lands on a themed, auto-focused confirmation card that never runs adoption passively on page load, re-verifies the exact session incarnation at both client and broker boundaries before adopting, and boots the terminal directly in place (or immediately when already open).
+
+### Changed
+
+- **Faster cold-open history loading on active sessions:**
+  - Replaced `tmux save-buffer` temp-file checkpointing with bounded direct `tmux show-buffer` / `delete-buffer` streaming so in-generation history checkpoints work reliably inside hardened private mount namespaces (`ProtectSystem=strict` / `PrivateTmp=yes`) with zero temp files.
+  - Added zero-allocation tracking of xterm `modifyOtherKeys` (`CSI > 4 ; N m`) and bounded normal/alt-screen kitty keyboard protocol stacks (`CSI >/< /= ... u`) in the broker mode tracker so sessions running modern coding CLIs stay eligible for compacted checkpoints while genuinely unknown modes continue failing closed.
+  - Enabled compacted checkpoint reuse on adopted sessions that excluded pre-adoption history whenever a connecting client's requested history fits within the adopted subset (without leaking pre-adoption lines), and lowered the checkpoint compaction trigger from `512 KiB` to `128 KiB`.
+- **Sticky-bottom scroll with free scrolling while loading/streaming:** Terminal auto-follow now tracks tail state continuously so scrolling away from the bottom during initial history backlog replay or heavy live output immediately disarms auto-follow without snapping back, and scrolling back to the bottom smoothly re-arms sticky tail following (with fractional-DPR/zoom tolerance).
+- **Dashboard default output sorting, inline pagination, and polish:**
+  - Sessions now default-sort by latest output activity first (`Sort: Output`) within each server group (favorites first, natural name tie-breaking), paired with a zero-request `Sort: Output` / `Sort: Name` toggle.
+  - Replaced the separate **Settings → Sessions** "Recent sessions on the Sessions tab" max-items dropdown with compact inline pagination (`3` per page, `‹ 1 / N ›`) on Recent and per-server pagination (`10` per page with Prev/Next controls) on the main session list, framing Recent in a matching card surface.
+- **Unified checkbox-only Workspaces builder:** Removed the redundant primary-session dropdown from **Workspaces → New workspace**; operators now pick 1 to 6 sessions directly from a single output-sorted checkbox list showing aliases, tmux names, and realms, with starter layout presets and live miniature diagram preview once 2+ sessions are selected.
+- **Mobile terminal session tag shows both alias and tmux name:** On narrow screens (`< 720px`), the terminal toolbar session button now stacks the bold display alias above the muted monospace tmux session name inside the existing 44 px button height without toolbar overflow down to 320 px.
+
+### Fixed
+
+- **Workspace-mode pane header overlap:** Restored transparent background specificity and a dedicated left indicator gutter on folded live workspace toolbars (with matching 36 px fine-pointer tag height) so the session button and toolbar no longer overlap the designated-pane indicator dot or cell header border.
+- **Touch ghost-click prevention on synchronous control teardown:** Retained a one-shot `touchend` suppressor across pointer-up activation in `bindTapActivation` so controls that re-render synchronously on touch release (such as switching tabs inside **Terminal Keys**) never let Chromium synthesize a stray click onto the newly rendered control underneath.
+- **Immediate cleanup of disposed session rows:** Cancelled pending passive thumbnail stagger timers and detached replaced/disposed alias form inputs so removed session cards (such as during Recent pagination) are released cleanly without detached-DOM retention.
+
+### Testing notes
+
+- Verified full Go race suite (`go test -race ./...`), `go vet ./...`, UI unit/contract/browser suites (`npm test`, `ci_reachability.cjs`), Chromium + WebKit Dashboard (`cohesion`, `recent`, `redesign`, `navigation`), Alias, Topbar, Terminal Controls, Workspace UX & Runtime, and Resume Order suites.
+
 ## 0.1.30 — 2026-11-29
 
 ### Changed

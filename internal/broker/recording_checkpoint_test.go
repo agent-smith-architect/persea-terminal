@@ -394,24 +394,225 @@ func TestDecModeTrackerTracksSplitSequencesAndDeclinesUnsupportedModes(t *testin
 	if s := tr.snapshot(); s.bracketedPaste || !s.sendFocus || s.unsupportedInputMode {
 		t.Fatalf("after 1004h + 2004l: %+v", s)
 	}
-	// RIS resets modes.
+	// xterm modifyOtherKeys (>4;2m) is tracked and reset by >4m, >4n, and RIS.
+	tr.feed([]byte("\x1b[>4;2m"))
+	if s := tr.snapshot(); s.modifyOtherKeys != 2 || s.unsupportedInputMode {
+		t.Fatalf("after modifyOtherKeys 2: %+v", s)
+	}
+	tr.feed([]byte("\x1b[>4n"))
+	if s := tr.snapshot(); s.modifyOtherKeys != 0 || s.unsupportedInputMode {
+		t.Fatalf("after modifyOtherKeys >4n disable: %+v", s)
+	}
+	tr.feed([]byte("\x1b[>4;1m\x1b[>4m"))
+	if s := tr.snapshot(); s.modifyOtherKeys != 0 || s.unsupportedInputMode {
+		t.Fatalf("after modifyOtherKeys >4m reset: %+v", s)
+	}
+	// Kitty keyboard protocol push/set/OR/AND-NOT/pop + separate normal/alt stacks.
+	tr.feed([]byte("\x1b[>1u\x1b[>5u\x1b[=2;2u"))     // normal stack: [1, 7]
+	tr.feed([]byte("\x1b[?1049h\x1b[>3u\x1b[=1;3u")) // alt stack: [2]
+	if s := tr.snapshot(); s.unsupportedInputMode || s.normalKittyLen != 2 || s.normalKittyStack[0] != 1 || s.normalKittyStack[1] != 7 || s.altKittyLen != 1 || s.altKittyStack[0] != 2 {
+		t.Fatalf("after kitty normal+alt stack ops: %+v", s)
+	}
+	// Exiting alt screen preserves alt stack and switches back to normal stack;
+	// popping on normal affects normal only, and re-entering alt restores alt stack.
+	tr.feed([]byte("\x1b[?1049l\x1b[<1u"))
+	if s := tr.snapshot(); s.unsupportedInputMode || s.altKittyLen != 1 || s.altKittyStack[0] != 2 || s.normalKittyLen != 1 || s.normalKittyStack[0] != 1 {
+		t.Fatalf("after alt exit + normal pop: %+v", s)
+	}
+	tr.feed([]byte("\x1b[?1049h\x1b[>4u"))
+	if s := tr.snapshot(); s.unsupportedInputMode || s.altKittyLen != 2 || s.altKittyStack[0] != 2 || s.altKittyStack[1] != 4 {
+		t.Fatalf("after alt re-entry + push: %+v", s)
+	}
+	tr.feed([]byte("\x1b[?1049l"))
+	// Read-only kitty query CSI ? u is ignored cleanly.
+	tr.feed([]byte("\x1b[?u"))
+	if tr.snapshot().unsupportedInputMode {
+		t.Fatal("kitty query CSI ? u must not mark unsupportedInputMode")
+	}
+	// RIS resets all tracked modes.
 	tr.feed([]byte("\x1bc"))
-	if s := tr.snapshot(); s.bracketedPaste || s.sendFocus || s.unsupportedInputMode {
+	if s := tr.snapshot(); s.bracketedPaste || s.sendFocus || s.modifyOtherKeys != 0 || s.normalKittyLen != 0 || s.altKittyLen != 0 || s.unsupportedInputMode {
 		t.Fatalf("after RIS: %+v", s)
 	}
-	// Kitty keyboard protocol marks unsupportedInputMode until DECSTR.
-	tr.feed([]byte("\x1b[>1u"))
+	// Unknown xterm modify* resource (e.g. modifyCursorKeys >1;2m) stays fail-closed until DECSTR.
+	tr.feed([]byte("\x1b[>1;2m"))
 	if !tr.snapshot().unsupportedInputMode {
-		t.Fatal("expected kitty keyboard push to set unsupportedInputMode")
+		t.Fatal("expected unknown modifyCursorKeys to set unsupportedInputMode")
 	}
 	tr.feed([]byte("\x1b[!p"))
 	if tr.snapshot().unsupportedInputMode {
 		t.Fatal("expected DECSTR to clear unsupportedInputMode")
 	}
-	// xterm modifyOtherKeys (>4;2m) marks unsupportedInputMode.
-	tr.feed([]byte("\x1b[>4;2m"))
+	// Out-of-range kitty flags (>31) stay fail-closed.
+	tr.feed([]byte("\x1b[>64u"))
 	if !tr.snapshot().unsupportedInputMode {
-		t.Fatal("expected modifyOtherKeys to set unsupportedInputMode")
+		t.Fatal("expected out-of-range kitty flags to set unsupportedInputMode")
+	}
+}
+
+// TestUnifiedCheckpointPreservesModifyOtherKeysAndKittyKeyboard verifies against
+// real tmux that coding-agent keyboard modes (\x1b[>4;2m and \x1b[>5u) no longer
+// disable checkpoints and are faithfully re-emitted on cold open.
+func TestUnifiedCheckpointPreservesModifyOtherKeysAndKittyKeyboard(t *testing.T) {
+	t.Parallel()
+	fixture := newAdoptionFixture(t, 4)
+	fixture.effects.checkpointMinBytes = -1
+	fixture.effects.checkpointTriggerBytes = 1 << 30
+	gateFile := t.TempDir() + "/kbd"
+	cmd := fmt.Sprintf(`sh -c 'stty -echo; printf "PRE-KBD\n"; while [ ! -f %q ]; do sleep 0.05; done; printf "\033[?2004h\033[>4;2m\033[>5u"; j=1; while [ $j -le 300 ]; do printf "\rKBD-CHURN-%%04d-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" "$j"; j=$((j+1)); done; printf "\nKBD-READY\n"; while :; do sleep 1; done'`, gateFile)
+	sessionID := fixture.startPaneCommand(t, "cp-kbd", cmd)
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+	adoption, err := fixture.effects.AdoptSession(ctx, sessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out, err := tmuxCombinedOutput(fixture.disposable.path, "run-shell", fmt.Sprintf("touch %q", gateFile)); err != nil {
+		t.Fatalf("release kbd gate: %v %s", err, out)
+	}
+	pollUntil(t, 10*time.Second, "kbd marker committed", func() bool {
+		return bytes.Contains(fixture.journalBytes(t, adoption.Key), []byte("KBD-READY"))
+	})
+	if err := fixture.effects.CaptureCheckpointNow(ctx, sessionID); err != nil {
+		t.Fatalf("CaptureCheckpointNow with modifyOtherKeys+kitty: %v", err)
+	}
+	opening, err := fixture.effects.openStreamWithHistory(sessionID, nil, true, nil, 100)
+	if err != nil {
+		t.Fatalf("openStreamWithHistory: %v", err)
+	}
+	defer closeOpeningForTest(opening)
+	if len(opening.checkpoint) == 0 {
+		t.Fatal("expected compacted checkpoint when modifyOtherKeys and kitty keyboard are active")
+	}
+	if !bytes.Contains(opening.checkpoint, []byte("\x1b[>4;2m")) {
+		t.Fatalf("checkpoint dropped modifyOtherKeys \\x1b[>4;2m")
+	}
+	if !bytes.Contains(opening.checkpoint, []byte("\x1b[>5u")) {
+		t.Fatalf("checkpoint dropped kitty keyboard \\x1b[>5u")
+	}
+	if !bytes.Contains(opening.checkpoint, []byte("\x1b[?2004h")) {
+		t.Fatalf("checkpoint dropped bracketed paste \\x1b[?2004h")
+	}
+}
+
+// TestUnifiedCheckpointCoversAdoptedHistorySubsetWithoutLeakingPreHistory proves
+// that a session adopted with a capped history depth (e.g. 5000 on a 30000-line
+// tmux pane, modeled here as 30 on an 80-line pane) STILL uses compacted
+// checkpoints for every cold-open historyLimit <= adoptedHistoryRows without
+// resurrecting excluded older pre-adoption lines, while declining deeper opens.
+func TestUnifiedCheckpointCoversAdoptedHistorySubsetWithoutLeakingPreHistory(t *testing.T) {
+	t.Parallel()
+	fixture := newAdoptionFixture(t, 4)
+	fixture.effects.checkpointMinBytes = -1
+	fixture.effects.checkpointTriggerBytes = 1 << 30
+	gateFile := t.TempDir() + "/subset"
+	cmd := fmt.Sprintf(`sh -c 'stty -echo; i=1; while [ $i -le 80 ]; do printf "HIST-LINE-%%03d\n" "$i"; i=$((i+1)); done; printf "HIST-PRE-READY\n"; while [ ! -f %q ]; do sleep 0.05; done; j=1; while [ $j -le 300 ]; do printf "\rSUBSET-CHURN-%%04d-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" "$j"; j=$((j+1)); done; printf "\nPOST-SUBSET-LINE\n"; while :; do sleep 1; done'`, gateFile)
+	sessionID := fixture.startPaneCommand(t, "cp-subset", cmd)
+	pollUntil(t, 10*time.Second, "pre-adopt lines populated", func() bool {
+		out, err := tmuxCombinedOutput(fixture.disposable.path, "capture-pane", "-p", "-S", "-120", "-t", fixture.paneID(t, "cp-subset"))
+		return err == nil && bytes.Contains(out, []byte("HIST-PRE-READY"))
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+	adoption, err := fixture.effects.AdoptSession(ctx, sessionID, 30)
+	if err != nil {
+		t.Fatalf("AdoptSession(30): %v", err)
+	}
+	if out, err := tmuxCombinedOutput(fixture.disposable.path, "run-shell", fmt.Sprintf("touch %q", gateFile)); err != nil {
+		t.Fatalf("release subset gate: %v %s", err, out)
+	}
+	pollUntil(t, 10*time.Second, "post-subset marker committed", func() bool {
+		return bytes.Contains(fixture.journalBytes(t, adoption.Key), []byte("POST-SUBSET-LINE"))
+	})
+	if err := fixture.effects.CaptureCheckpointNow(ctx, sessionID); err != nil {
+		t.Fatalf("CaptureCheckpointNow: %v", err)
+	}
+
+	// Opening with historyLimit=20 (<= adopted 30) MUST use the checkpoint and
+	// must NOT resurrect excluded older rows (HIST-LINE-001).
+	openWithin, err := fixture.effects.openStreamWithHistory(sessionID, nil, true, nil, 20)
+	if err != nil {
+		t.Fatalf("openStreamWithHistory(20): %v", err)
+	}
+	if len(openWithin.checkpoint) == 0 {
+		closeOpeningForTest(openWithin)
+		t.Fatal("expected checkpoint for historyLimit=20 <= adoptedHistoryRows=30")
+	}
+	if bytes.Contains(openWithin.checkpoint, []byte("HIST-LINE-001")) {
+		closeOpeningForTest(openWithin)
+		t.Fatal("checkpoint resurrected excluded pre-adoption line HIST-LINE-001")
+	}
+	if !bytes.Contains(openWithin.checkpoint, []byte("POST-SUBSET-LINE")) {
+		closeOpeningForTest(openWithin)
+		t.Fatal("checkpoint missing POST-SUBSET-LINE")
+	}
+	closeOpeningForTest(openWithin)
+
+	// Opening with historyLimit=100 (> adopted 30) MUST decline checkpoint so
+	// raw replay preserves exact adoption boundary semantics.
+	openBeyond, err := fixture.effects.openStreamWithHistory(sessionID, nil, true, nil, 100)
+	if err != nil {
+		t.Fatalf("openStreamWithHistory(100): %v", err)
+	}
+	if len(openBeyond.checkpoint) != 0 {
+		closeOpeningForTest(openBeyond)
+		t.Fatal("checkpoint unexpectedly served for historyLimit=100 > adoptedHistoryRows=30")
+	}
+	closeOpeningForTest(openBeyond)
+
+	// Growing pane height after a capped adoption pulls rows out of tmux's
+	// scrollback onto the screen, shifting the pre-adoption boundary. Subsequent
+	// checkpoint captures MUST fail closed rather than resurrecting excluded lines.
+	if out, err := tmuxCombinedOutput(fixture.disposable.path, "resize-window", "-t", sessionID, "-y", "36"); err != nil {
+		t.Fatalf("resize-window taller: %v %s", err, out)
+	}
+	if err := fixture.effects.CaptureCheckpointNow(ctx, sessionID); !errors.Is(err, errCheckpointSkipped) {
+		t.Fatalf("expected post-resize checkpoint on excludedPreHistory session to fail closed with errCheckpointSkipped, got %v", err)
+	}
+}
+
+func TestAdoptSessionWithAuthorityRejectsStaleIncarnation(t *testing.T) {
+	t.Parallel()
+	fixture := newAdoptionFixture(t, 4)
+	sessionID := fixture.startPaneCommand(t, "stale-auth", "sh -c 'while :; do sleep 1; done'")
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	// Build a valid authority with the wrong SessionCreated timestamp to model
+	// a tmux restart that reused the same session ID.
+	kind, value, err := selectorIdentity(fixture.effects.server)
+	if err != nil {
+		t.Fatalf("selectorIdentity: %v", err)
+	}
+	inc, err := incarnation(fixture.effects.server)
+	if err != nil {
+		t.Fatalf("incarnation: %v", err)
+	}
+	d, err := details(fixture.effects.server, sessionID)
+	if err != nil {
+		t.Fatalf("details: %v", err)
+	}
+	staleAuth := &proto.Authority{
+		Realm:          "test",
+		Server:         fixture.effects.server.Label,
+		UID:            inc.UID,
+		SelectorKind:   kind,
+		SelectorValue:  value,
+		BootID:         inc.BootID,
+		ServerPID:      inc.ServerPID,
+		ServerStart:    inc.ServerStart,
+		SessionID:      sessionID,
+		SessionCreated: d.Created - 1,
+	}
+	if _, err := fixture.effects.AdoptSessionWithAuthority(ctx, sessionID, 100, staleAuth); !errors.Is(err, ErrUnifiedAdoptSessionMissing) {
+		t.Fatalf("expected stale authority to fail closed with ErrUnifiedAdoptSessionMissing, got %v", err)
+	}
+
+	// Matching authority succeeds.
+	validAuth := *staleAuth
+	validAuth.SessionCreated = d.Created
+	if _, err := fixture.effects.AdoptSessionWithAuthority(ctx, sessionID, 100, &validAuth); err != nil {
+		t.Fatalf("AdoptSessionWithAuthority with matching authority failed: %v", err)
 	}
 }
 

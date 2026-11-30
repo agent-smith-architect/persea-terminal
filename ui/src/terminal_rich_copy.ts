@@ -1,0 +1,392 @@
+import type { IBufferCell, Terminal } from "@xterm/xterm";
+import {
+  serializeFrozenRange,
+  type FrozenTerminalCellStyle,
+  type FrozenTerminalPoint,
+  type FrozenTerminalSegment,
+  type FrozenTerminalSnapshot,
+} from "./frozen_terminal_snapshot";
+
+const ANSI_THEME_KEYS = Object.freeze([
+  "black", "red", "green", "yellow", "blue", "magenta", "cyan", "white",
+  "brightBlack", "brightRed", "brightGreen", "brightYellow", "brightBlue", "brightMagenta", "brightCyan", "brightWhite",
+] as const);
+
+const DEFAULT_THEME_BG = "#111318";
+const DEFAULT_THEME_FG = "#f3f4f6";
+const DEFAULT_FONT_FAMILY = "ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace";
+
+export function rgbColor(value: number): string {
+  return `#${(value & 0xffffff).toString(16).padStart(6, "0")}`;
+}
+
+export function paletteColor(index: number, theme: Readonly<Record<string, string | undefined>>): string | undefined {
+  if (index >= 0 && index < ANSI_THEME_KEYS.length) return theme[ANSI_THEME_KEYS[index]!];
+  if (index >= 16 && index <= 231) {
+    const value = index - 16;
+    const levels = [0, 95, 135, 175, 215, 255] as const;
+    return rgbColor((levels[Math.floor(value / 36)]! << 16) | (levels[Math.floor(value / 6) % 6]! << 8) | levels[value % 6]!);
+  }
+  if (index >= 232 && index <= 255) {
+    const shade = 8 + (index - 232) * 10;
+    return rgbColor((shade << 16) | (shade << 8) | shade);
+  }
+  return undefined;
+}
+
+export function frozenStyleKey(style: FrozenTerminalCellStyle): string {
+  return [
+    style.foreground, style.background, style.bold, style.dim, style.italic,
+    style.underline, style.inverse, style.strikethrough, style.invisible,
+    style.blink, style.overline,
+  ].join("|");
+}
+
+export function escapeHtml(text: string): string {
+  return text
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+const SAFE_CSS_COLOR = /^(?:#[0-9a-fA-F]{3,8}|rgb\(\s*\d{1,3}\s*,\s*\d{1,3}\s*,\s*\d{1,3}\s*\)|rgba\(\s*\d{1,3}\s*,\s*\d{1,3}\s*,\s*\d{1,3}\s*,\s*(?:0|1|0?\.\d+)\s*\))$/;
+
+export function sanitizeCssColor(value: string | undefined): string | undefined {
+  if (!value) return undefined;
+  const trimmed = value.trim();
+  return SAFE_CSS_COLOR.test(trimmed) ? trimmed : undefined;
+}
+
+export function sanitizeCssFontFamily(value: string | undefined): string {
+  if (!value) return DEFAULT_FONT_FAMILY;
+  // Strip characters that could break out of an inline CSS declaration or HTML attribute.
+  const cleaned = value.replace(/[;<>&\\]/g, "").replace(/"/g, "'").trim();
+  return cleaned || DEFAULT_FONT_FAMILY;
+}
+
+export type StyledCopyRow = Readonly<{
+  isWrapped: boolean;
+  segments: readonly FrozenTerminalSegment[];
+}>;
+
+export type RichCopyThemeOptions = Readonly<{
+  fontFamily?: string;
+  fontSizePixels?: number;
+  background?: string;
+  foreground?: string;
+}>;
+
+function trimTrailingUnstyledSpaces(segments: readonly FrozenTerminalSegment[], defaultBg: string): FrozenTerminalSegment[] {
+  const result = segments.map((seg) => ({ text: seg.text, style: seg.style }));
+  while (result.length > 0) {
+    const last = result[result.length - 1]!;
+    const bg = sanitizeCssColor(last.style.background);
+    // Preserve trailing spaces when they carry an explicit non-default highlight background.
+    if (bg && bg.toLowerCase() !== defaultBg.toLowerCase()) break;
+    const trimmed = last.text.replace(/[ \t]+$/u, "");
+    if (trimmed.length === 0) {
+      result.pop();
+      continue;
+    }
+    if (trimmed.length !== last.text.length) {
+      last.text = trimmed;
+    }
+    break;
+  }
+  return result;
+}
+
+function inlineCssForStyle(style: FrozenTerminalCellStyle, defaultFg: string, defaultBg: string): string {
+  const parts: string[] = [];
+  const fg = sanitizeCssColor(style.foreground);
+  const bg = sanitizeCssColor(style.background);
+  if (fg && fg.toLowerCase() !== defaultFg.toLowerCase()) parts.push(`color:${fg}`);
+  if (bg && bg.toLowerCase() !== defaultBg.toLowerCase()) parts.push(`background-color:${bg}`);
+  if (style.bold) parts.push("font-weight:700");
+  if (style.italic) parts.push("font-style:italic");
+  if (style.dim) parts.push("opacity:0.65");
+  const decorations: string[] = [];
+  if (style.underline) decorations.push("underline");
+  if (style.strikethrough) decorations.push("line-through");
+  if (style.overline) decorations.push("overline");
+  if (decorations.length > 0) parts.push(`text-decoration:${decorations.join(" ")}`);
+  return parts.join(";");
+}
+
+/**
+ * Renders styled terminal rows into a self-contained HTML `<pre>` block that
+ * preserves terminal colors, font family/size, and text attributes when pasted
+ * into rich-text editors (Notes, Docs, Mail, Slack, Notion, etc.).
+ */
+export function renderStyledRowsToHtml(rows: readonly StyledCopyRow[], options: RichCopyThemeOptions = {}): string {
+  const bg = sanitizeCssColor(options.background) ?? DEFAULT_THEME_BG;
+  const fg = sanitizeCssColor(options.foreground) ?? DEFAULT_THEME_FG;
+  const fontFamily = sanitizeCssFontFamily(options.fontFamily);
+  const rawSize = options.fontSizePixels;
+  const fontSize = typeof rawSize === "number" && Number.isFinite(rawSize) && rawSize >= 8 && rawSize <= 36
+    ? Math.round(rawSize * 10) / 10
+    : 13;
+
+  const chunks: string[] = [];
+  for (let index = 0; index < rows.length; index += 1) {
+    const row = rows[index]!;
+    const nextRow = rows[index + 1];
+    if (index > 0 && !row.isWrapped) chunks.push("\n");
+    // Only trim trailing whitespace at logical line ends (not mid-wrap).
+    const segments = nextRow?.isWrapped
+      ? row.segments
+      : trimTrailingUnstyledSpaces(row.segments, bg);
+    for (const seg of segments) {
+      const visible = seg.style.invisible ? " ".repeat(seg.text.length) : seg.text;
+      if (visible.length === 0) continue;
+      const escaped = escapeHtml(visible.replace(/\u00a0/g, " "));
+      const css = inlineCssForStyle(seg.style, fg, bg);
+      chunks.push(css ? `<span style="${css}">${escaped}</span>` : escaped);
+    }
+  }
+  const containerStyle = `margin:0;background-color:${bg};color:${fg};font-family:${escapeHtml(fontFamily)};font-size:${fontSize}px;line-height:1.35;white-space:pre;`;
+  return `<pre style="${containerStyle}">${chunks.join("")}</pre>`;
+}
+
+export function extractCellStyle(
+  cell: IBufferCell,
+  theme: Readonly<Record<string, string | undefined>>,
+  drawBoldBright: boolean,
+): FrozenTerminalCellStyle {
+  const resolveColor = (foreground: boolean): string | undefined => {
+    if (foreground ? cell.isFgRGB() : cell.isBgRGB()) {
+      return rgbColor(foreground ? cell.getFgColor() : cell.getBgColor());
+    }
+    if (foreground ? cell.isFgPalette() : cell.isBgPalette()) {
+      let index = foreground ? cell.getFgColor() : cell.getBgColor();
+      if (foreground && cell.isBold() && index < 8 && drawBoldBright) index += 8;
+      return paletteColor(index, theme);
+    }
+    return undefined;
+  };
+  let foreground = resolveColor(true);
+  let background = resolveColor(false);
+  const inverse = cell.isInverse() !== 0;
+  if (inverse) {
+    const originalForeground = foreground ?? theme.foreground ?? DEFAULT_THEME_FG;
+    foreground = background ?? theme.background ?? DEFAULT_THEME_BG;
+    background = originalForeground;
+  }
+  return Object.freeze({
+    ...(foreground ? { foreground } : {}),
+    ...(background ? { background } : {}),
+    ...(cell.isBold() ? { bold: true as const } : {}),
+    ...(cell.isDim() ? { dim: true as const } : {}),
+    ...(cell.isItalic() ? { italic: true as const } : {}),
+    ...(cell.isUnderline() ? { underline: true as const } : {}),
+    ...(inverse ? { inverse: true as const } : {}),
+    ...(cell.isStrikethrough() ? { strikethrough: true as const } : {}),
+    ...(cell.isInvisible() ? { invisible: true as const } : {}),
+    ...(cell.isBlink() ? { blink: true as const } : {}),
+    ...(cell.isOverline() ? { overline: true as const } : {}),
+  });
+}
+
+export type RichCopyPayload = Readonly<{ plain: string; html: string }>;
+
+function collectLiveStyledRows(
+  buffer: Terminal["buffer"]["active"],
+  startRow: number,
+  endRow: number,
+  cols: number,
+  rangeForRow: (rowIndex: number) => Readonly<{ colFrom: number; colTo: number }>,
+  joinWrapped: boolean,
+  theme: Readonly<Record<string, string | undefined>>,
+  drawBoldBright: boolean,
+): readonly StyledCopyRow[] {
+  const styledRows: StyledCopyRow[] = [];
+  for (let rowIndex = startRow; rowIndex <= endRow; rowIndex += 1) {
+    const line = buffer.getLine(rowIndex);
+    const { colFrom, colTo } = rangeForRow(rowIndex);
+    const clampedFrom = Math.max(0, Math.min(cols, colFrom));
+    const clampedTo = Math.max(clampedFrom, Math.min(cols, colTo));
+    const segments: FrozenTerminalSegment[] = [];
+    for (let col = clampedFrom; col < clampedTo; col += 1) {
+      const cell = line?.getCell(col);
+      if (!cell) {
+        const previous = segments.at(-1);
+        const emptyStyle: FrozenTerminalCellStyle = Object.freeze({});
+        if (previous && frozenStyleKey(previous.style) === frozenStyleKey(emptyStyle)) {
+          segments[segments.length - 1] = Object.freeze({ text: previous.text + " ", style: previous.style });
+        } else {
+          segments.push(Object.freeze({ text: " ", style: emptyStyle }));
+        }
+        continue;
+      }
+      if (cell.getWidth() === 0) {
+        const combining = cell.getChars();
+        if (combining && segments.length > 0) {
+          const previous = segments[segments.length - 1]!;
+          segments[segments.length - 1] = Object.freeze({ text: previous.text + combining, style: previous.style });
+        }
+        continue;
+      }
+      const chars = cell.getChars() || " ";
+      const style = extractCellStyle(cell, theme, drawBoldBright);
+      const previous = segments.at(-1);
+      if (previous && frozenStyleKey(previous.style) === frozenStyleKey(style)) {
+        segments[segments.length - 1] = Object.freeze({ text: previous.text + chars, style });
+      } else {
+        segments.push(Object.freeze({ text: chars, style }));
+      }
+    }
+    styledRows.push(Object.freeze({
+      isWrapped: joinWrapped && rowIndex > startRow && line?.isWrapped === true,
+      segments: Object.freeze(segments),
+    }));
+  }
+  return styledRows;
+}
+
+function styledRowsPlainForCompare(rows: readonly StyledCopyRow[]): string {
+  const logicalLines: string[] = [];
+  for (let i = 0; i < rows.length; i += 1) {
+    const row = rows[i]!;
+    const raw = row.segments.map((seg) => seg.text).join("");
+    if (row.isWrapped && logicalLines.length > 0) {
+      logicalLines[logicalLines.length - 1] += raw;
+    } else {
+      logicalLines.push(raw);
+    }
+  }
+  return logicalLines.map((line) => line.replace(/ +$/u, "")).join("\n");
+}
+
+function normalizePlainForCompare(text: string): string {
+  return text.split("\n").map((line) => line.replace(/ +$/u, "")).join("\n");
+}
+
+/**
+ * Extracts both plain text and styled rich HTML for the current live xterm
+ * selection, using xterm's active buffer cells and current theme palette.
+ * Supports both normal stream selections and Alt-drag rectangular column
+ * selections, and fails closed (returning undefined) if extracted cell text
+ * does not match xterm's exact plain-text selection so unselected terminal
+ * output can never be disclosed via HTML.
+ */
+export function extractLiveSelectionRichCopy(terminal: Terminal, fontSizePixels?: number): RichCopyPayload | undefined {
+  if (!terminal.hasSelection()) return undefined;
+  const plain = terminal.getSelection().replace(/\r\n?/g, "\n");
+  if (!plain) return undefined;
+  const pos = terminal.getSelectionPosition();
+  if (!pos) return undefined;
+  const buffer = terminal.buffer.active;
+  const theme = (terminal.options.theme ?? {}) as Readonly<Record<string, string | undefined>>;
+  const drawBoldBright = terminal.options.drawBoldTextInBrightColors !== false;
+  const forward = pos.start.y < pos.end.y || (pos.start.y === pos.end.y && pos.start.x <= pos.end.x);
+  const start = forward ? pos.start : pos.end;
+  const end = forward ? pos.end : pos.start;
+  const startRow = Math.max(0, Math.min(buffer.length - 1, start.y));
+  const endRow = Math.max(startRow, Math.min(buffer.length - 1, end.y));
+  const expectedPlain = normalizePlainForCompare(plain);
+
+  let styledRows: readonly StyledCopyRow[] | undefined = collectLiveStyledRows(
+    buffer,
+    startRow,
+    endRow,
+    terminal.cols,
+    (rowIndex) => ({
+      colFrom: rowIndex === startRow ? start.x : 0,
+      colTo: rowIndex === endRow ? end.x : terminal.cols,
+    }),
+    true,
+    theme,
+    drawBoldBright,
+  );
+  if (styledRowsPlainForCompare(styledRows) !== expectedPlain) {
+    styledRows = undefined;
+    if (endRow > startRow) {
+      const rectFrom = Math.min(start.x, end.x);
+      const rectTo = Math.max(start.x, end.x);
+      const rectRows = collectLiveStyledRows(
+        buffer,
+        startRow,
+        endRow,
+        terminal.cols,
+        () => ({ colFrom: rectFrom, colTo: rectTo }),
+        false,
+        theme,
+        drawBoldBright,
+      );
+      if (styledRowsPlainForCompare(rectRows) === expectedPlain) {
+        styledRows = rectRows;
+      }
+    }
+  }
+  if (!styledRows) return undefined;
+
+  const html = renderStyledRowsToHtml(styledRows, {
+    fontFamily: terminal.options.fontFamily,
+    fontSizePixels: fontSizePixels ?? terminal.options.fontSize,
+    background: theme.background,
+    foreground: theme.foreground,
+  });
+  return Object.freeze({ plain, html });
+}
+
+function sliceRowSegments(
+  segments: readonly FrozenTerminalSegment[],
+  from: number,
+  to: number,
+): readonly FrozenTerminalSegment[] {
+  if (to <= from) return [];
+  const sliced: FrozenTerminalSegment[] = [];
+  let cursor = 0;
+  for (const seg of segments) {
+    const segStart = cursor;
+    const segEnd = cursor + seg.text.length;
+    cursor = segEnd;
+    if (segEnd <= from) continue;
+    if (segStart >= to) break;
+    const part = seg.text.slice(Math.max(0, from - segStart), Math.min(seg.text.length, to - segStart));
+    if (part.length > 0) sliced.push(Object.freeze({ text: part, style: seg.style }));
+  }
+  return sliced;
+}
+
+/**
+ * Extracts both plain text and styled rich HTML from a frozen Select snapshot
+ * range, reusing its captured per-cell theme colors and styles.
+ */
+export function extractFrozenRangeRichCopy(
+  snapshot: FrozenTerminalSnapshot,
+  first: FrozenTerminalPoint,
+  second: FrozenTerminalPoint,
+  theme: Readonly<Record<string, string | undefined>> = {},
+): RichCopyPayload | undefined {
+  const plain = serializeFrozenRange(snapshot, first, second).replace(/\r\n?/g, "\n");
+  if (!plain) return undefined;
+  const forward = first.row < second.row || (first.row === second.row && first.offset <= second.offset);
+  const start = forward ? first : second;
+  const end = forward ? second : first;
+  if (start.row < 0 || end.row >= snapshot.lines.length) return undefined;
+
+  const styledRows: StyledCopyRow[] = [];
+  for (let rowIndex = start.row; rowIndex <= end.row; rowIndex += 1) {
+    const row = snapshot.lines[rowIndex]!;
+    const from = rowIndex === start.row ? Math.max(0, start.offset) : 0;
+    const to = rowIndex === end.row ? Math.max(from, end.offset) : row.text.length;
+    const segments = row.segments && row.segments.length > 0
+      ? sliceRowSegments(row.segments, from, to)
+      : [Object.freeze({ text: (row.copyText ?? row.text).slice(from, to), style: Object.freeze({}) })];
+    styledRows.push(Object.freeze({
+      isWrapped: rowIndex > start.row && row.isWrapped,
+      segments,
+    }));
+  }
+
+  const html = renderStyledRowsToHtml(styledRows, {
+    fontFamily: snapshot.fontFamily,
+    fontSizePixels: snapshot.fontSizePixels,
+    background: theme.background,
+    foreground: theme.foreground,
+  });
+  return Object.freeze({ plain, html });
+}

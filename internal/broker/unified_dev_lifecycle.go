@@ -70,8 +70,6 @@ func sameRefitOwner(before, after terminal.SourceWitness) bool {
 // an already-active session is an idempotent success. Every refusal is typed
 // and fails closed.
 func (effects *UnifiedDevPaneEffects) AdoptSession(ctx context.Context, sessionID string, requestedHistory ...int) (UnifiedAdoption, error) {
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
 	historyRows := adoptionHistoryCapRows
 	if len(requestedHistory) > 1 {
 		return UnifiedAdoption{}, ErrUnifiedAdoptHistory
@@ -79,11 +77,22 @@ func (effects *UnifiedDevPaneEffects) AdoptSession(ctx context.Context, sessionI
 	if len(requestedHistory) == 1 {
 		historyRows = requestedHistory[0]
 	}
+	return effects.AdoptSessionWithAuthority(ctx, sessionID, historyRows, nil)
+}
+
+func (effects *UnifiedDevPaneEffects) AdoptSessionWithAuthority(ctx context.Context, sessionID string, historyRows int, expected *proto.Authority) (UnifiedAdoption, error) {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
 	if historyRows < 0 || historyRows > adoptionHistoryCapRows {
 		return UnifiedAdoption{}, ErrUnifiedAdoptHistory
 	}
 	if !validSessionID(sessionID) {
 		return UnifiedAdoption{}, ErrUnifiedAdoptSessionMissing
+	}
+	if expected != nil {
+		if _, err := revalidate(expected.Realm, effects.server, *expected); err != nil {
+			return UnifiedAdoption{}, ErrUnifiedAdoptSessionMissing
+		}
 	}
 	effects.mu.Lock()
 	key, active := effects.active[sessionID]
@@ -128,7 +137,7 @@ func (effects *UnifiedDevPaneEffects) AdoptSession(ctx context.Context, sessionI
 		context:  ctx,
 		server:   effects.server,
 		args:     []string{"attach-session", "-f", "ignore-size", "-t", sessionID},
-		adoption: &unifiedDevAdoption{sessionID: sessionID, historyRows: historyRows},
+		adoption: &unifiedDevAdoption{sessionID: sessionID, historyRows: historyRows, expectedAuthority: expected},
 		done:     result,
 	}
 	select {

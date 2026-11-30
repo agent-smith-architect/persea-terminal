@@ -1,6 +1,6 @@
 'use strict';
 const fs = require('fs'), path = require('path');
-const { startCohesionFixture, session, scope } = require('./dashboard_cohesion_fixture.cjs');
+const { startCohesionFixture, session } = require('./dashboard_cohesion_fixture.cjs');
 const playwright = require(process.env.PERSEA_PLAYWRIGHT_MODULE || require.resolve('playwright'));
 const ENGINE = process.env.PERSEA_DASHBOARD_ENGINE || 'chromium';
 const OUT = process.env.PERSEA_DASHBOARD_EVIDENCE || path.join(require('os').tmpdir(), 'persea-terminal-tests', 'run_dashboard_recent_browser');
@@ -31,20 +31,33 @@ async function main() {
       await page.goto(`${fixture.origin}/?resume=1`);
       const recent = page.locator('.dashboard-recent-rows .session-card');
       await page.waitForFunction(() => document.querySelectorAll('.dashboard-content .session-card').length === 6);
-      assert(await recent.count() === 3, `${shape.name}: Recent must show three rows by default`);
+      assert(await recent.count() === 3, `${shape.name}: Recent must show three rows per page by default`);
       const titles = await recent.locator('.session-name').allTextContents();
-      assert(titles.join(',') === 'Build,Shell,Tasks', `${shape.name}: Recent order or alias titles changed: ${titles}`);
+      assert(titles.join(',') === 'Build,Shell,Tasks', `${shape.name}: Recent page 1 order or alias titles changed: ${titles}`);
       assert(await recent.first().locator('.session-open-action').evaluate(el => document.activeElement === el), `${shape.name}: resume launch did not focus the first Recent Open action`);
       assert(!fixture.state.requests.some(r => r.method === 'POST' && /session-adoptions|sessions$/.test(r.path)), `${shape.name}: passive Recent performed an authority action`);
-      for (const mode of ['Favorites', 'Recent', 'Output', 'All']) {
+
+      // Inline Recent pagination replaces the old Settings max-items dropdown.
+      phase = `${shape.name}:recent-pagination`;
+      const recentPager = page.locator('.dashboard-recent .dashboard-pager');
+      assert(await recentPager.isVisible(), `${shape.name}: Recent pager must appear when > 3 recent sessions exist`);
+      assert((await recentPager.locator('.dashboard-pager__status').textContent()) === '1 / 2', `${shape.name}: Recent pager page 1 status wrong`);
+      await recentPager.getByRole('button', { name: 'Next page of recent sessions', exact: true }).click();
+      assert((await recent.locator('.session-name').allTextContents()).join(',') === 'tm5,tm6,tm7', `${shape.name}: Recent page 2 did not show next 3 sessions`);
+      assert((await recentPager.locator('.dashboard-pager__status').textContent()) === '2 / 2', `${shape.name}: Recent pager page 2 status wrong`);
+      await recentPager.getByRole('button', { name: 'Previous page of recent sessions', exact: true }).click();
+      assert((await recent.locator('.session-name').allTextContents()).join(',') === 'Build,Shell,Tasks', `${shape.name}: Recent page 1 did not restore`);
+
+      for (const mode of ['Favorites', 'Recent', 'All']) {
         await page.locator('.dashboard-list-modes').getByRole('button', { name: mode, exact: true }).click();
         assert(await page.locator('.dashboard-toolbar').evaluate(el => el.getBoundingClientRect().right <= innerWidth && document.documentElement.scrollWidth <= innerWidth), `${shape.name}: ${mode} toolbar overflows`);
       }
-      phase = `${shape.name}:output`;
-      // Output lists every session, latest output first; ties by name; absent or
+
+      phase = `${shape.name}:output-default`;
+      // Default sort on All is latest output first; ties by name; absent or
       // future (shown as unknown) times last. A refresh re-sorts from the new
       // inventory, and an open alias editor stays modal while its row moves.
-      const listed = () => page.locator('.dashboard-content .session-card').evaluateAll(cards => cards.map(card => card.querySelector('.session-tmux-name')?.textContent || card.querySelector('.session-name')?.textContent));
+      const listed = () => page.locator('.dashboard-content .session-card:not([hidden])').evaluateAll(cards => cards.map(card => card.querySelector('.session-tmux-name')?.textContent || card.querySelector('.session-name')?.textContent));
       const refreshed = async () => {
         const from = fixture.state.requests.length;
         await page.evaluate(() => document.querySelector('.dashboard-refresh').click());
@@ -56,13 +69,9 @@ async function main() {
       const now = Math.floor(Date.now() / 1000);
       [60, 5, -3600, 60, undefined, 30].forEach((ago, i) => { if (ago === undefined) delete fixture.state.sessions[i].output_activity; else fixture.state.sessions[i].output_activity = now - ago; });
       await refreshed();
-      // A row moved into view still loads its one passive preview, as on scroll.
-      const reads = () => fixture.state.requests.filter(r => r.path !== '/api/session-previews').length, beforeSwitch = reads();
-      await page.locator('.dashboard-list-modes').getByRole('button', { name: 'Output', exact: true }).click();
-      await page.waitForTimeout(300);
-      assert(reads() === beforeSwitch, `${shape.name}: Output made a request of its own`);
-      assert((await listed()).join(',') === 'tm3,tm7,tm2,tm5,tm4,tm6', `${shape.name}: Output order is not latest first: ${await listed()}`);
-      assert(await page.locator('.dashboard-results').textContent() === '6 live sessions', `${shape.name}: Output is not a full list`);
+      assert((await page.locator('.dashboard-sort-toggle').textContent()) === 'Sort: Output', `${shape.name}: default sort must be Output`);
+      assert((await listed()).join(',') === 'tm3,tm7,tm2,tm5,tm4,tm6', `${shape.name}: default All order is not latest output first: ${await listed()}`);
+      assert(await page.locator('.dashboard-results').textContent() === '6 live sessions', `${shape.name}: All is not a full list`);
       // The edited row moves to the top, then (another row) down past a neighbour.
       for (const [index, name, ago, order] of [[4, 'tm6', 0, 'tm6,tm3,tm7,tm2,tm5,tm4'], [0, 'tm2', 100, 'tm6,tm3,tm7,tm5,tm2,tm4']]) {
         phase = `${shape.name}:output-alias-${name}`;
@@ -75,15 +84,39 @@ async function main() {
         await draft.fill('Moving draft');
         await moved;
         fixture.state.inventoryDelay = 0;
-        assert((await listed()).join(',') === order, `${shape.name}: Output did not re-sort after a refresh: ${await listed()}`);
+        assert((await listed()).join(',') === order, `${shape.name}: Output sort did not re-sort after a refresh: ${await listed()}`);
         assert(await row.locator('.session-alias-dialog').evaluate(el => el.open && el.matches(':modal')), `${shape.name}: moving ${name} ended the alias editor's modal state`);
         assert(await draft.inputValue() === 'Moving draft' && await draft.evaluate(el => document.activeElement === el), `${shape.name}: moving ${name} lost the alias draft or its focus`);
         await page.keyboard.press('Escape');
         assert(!await row.locator('.session-alias-dialog').evaluate(el => el.open), `${shape.name}: Escape did not close the moved alias editor of ${name}`);
       }
-      await page.locator('.dashboard-list-modes').getByRole('button', { name: 'All', exact: true }).click();
-      assert((await listed()).join(',') === 'tm2,tm3,tm4,tm5,tm6,tm7', `${shape.name}: All lost name order after Output`);
+      // Toggling Sort switches between Name order and Output order with zero extra fetches.
+      const reads = () => fixture.state.requests.filter(r => r.path !== '/api/session-previews').length, beforeSwitch = reads();
+      await page.locator('.dashboard-sort-toggle').click();
+      assert(reads() === beforeSwitch, `${shape.name}: sort toggle made a request of its own`);
+      assert((await page.locator('.dashboard-sort-toggle').textContent()) === 'Sort: Name', `${shape.name}: sort toggle did not switch to Name`);
+      assert((await listed()).join(',') === 'tm2,tm3,tm4,tm5,tm6,tm7', `${shape.name}: Name sort lost alphabetical order: ${await listed()}`);
+      await page.locator('.dashboard-sort-toggle').click();
+      assert((await page.locator('.dashboard-sort-toggle').textContent()) === 'Sort: Output', `${shape.name}: sort toggle did not return to Output`);
+
+      // Main list pagination when > 10 sessions exist on a server.
+      phase = `${shape.name}:main-pagination`;
+      const extraSessions = [7, 8, 9, 10, 11, 12].map(n => session('local', n, { name: `tm${n + 1}`, height: 24, output_activity: now - 120 - n }));
+      fixture.state.sessions = [...fixture.state.sessions, ...extraSessions];
+      await refreshed();
+      const serverPager = page.locator('.server-card .dashboard-pager').first();
+      assert(await serverPager.isVisible(), `${shape.name}: server pager must appear when > 10 sessions exist`);
+      assert((await listed()).length === 10, `${shape.name}: page 1 of server list must show 10 sessions`);
+      assert(await page.locator('.dashboard-results').textContent() === '12 live sessions', `${shape.name}: total count must reflect all 12 sessions across pages`);
+      await serverPager.getByRole('button', { name: /Next page of/, exact: false }).click();
+      assert((await listed()).length === 2, `${shape.name}: page 2 of server list must show remaining 2 sessions`);
+      await serverPager.getByRole('button', { name: /Previous page of/, exact: false }).click();
+      assert((await listed()).length === 10, `${shape.name}: returning to page 1 must show 10 sessions`);
+      fixture.state.sessions = original;
       fixture.state.sessions.forEach(s => { s.output_activity = now - 70; });
+      await refreshed();
+      assert(await serverPager.isHidden(), `${shape.name}: server pager must hide when <= 10 sessions`);
+
       const favorite = recent.first().locator('.session-pin');
       await favorite.click();
       await page.waitForFunction(() => [...document.querySelectorAll('.session-card')].filter(card => card.querySelector('.session-tmux-name')?.textContent === 'tm2').every(card => card.querySelector('.session-pin')?.getAttribute('aria-pressed') === 'true'));
@@ -121,8 +154,7 @@ async function main() {
       if (['phone', 'desktop'].includes(shape.name)) { phase = `${shape.name}:screenshot`; await page.evaluate(() => scrollTo(0, 0)); await page.waitForTimeout(400); await page.screenshot({ path: path.join(OUT, `${ENGINE}-${shape.name}-sessions.png`) }); }
       phase = `${shape.name}:settings`;
       await page.getByRole('button', { name: 'Settings', exact: true }).click();
-      const count = page.getByRole('combobox', { name: 'Recent sessions on the Sessions tab', exact: true });
-      assert(await count.inputValue() === '3', `${shape.name}: default Recent setting is not three`);
+      assert(await page.getByRole('combobox', { name: 'Recent sessions on the Sessions tab', exact: true }).count() === 0, `${shape.name}: separate Recent max-items menu should be removed`);
       const settingsContained = await page.locator('.dashboard-sessions-settings').evaluate(card => {
         const bounds = card.getBoundingClientRect();
         return [...card.querySelectorAll('select')].every(select => { const box = select.getBoundingClientRect(); return box.left >= bounds.left && box.right <= bounds.right; });
@@ -130,17 +162,13 @@ async function main() {
       assert(settingsContained, `${shape.name}: Sessions settings controls overflow their card`);
       assert(await page.locator('.dashboard-toolbar .scrollback-control').count() === 0, `${shape.name}: default scrollback stayed in the session toolbar`);
       if (['phone', 'desktop'].includes(shape.name)) { phase = `${shape.name}:screenshot`; await page.evaluate(() => scrollTo(0, 0)); await page.waitForTimeout(400); await page.screenshot({ path: path.join(OUT, `${ENGINE}-${shape.name}-settings.png`) }); }
-      await count.selectOption('0');
-      assert(await page.locator('.dashboard-recent').evaluate(el => el.hidden), `${shape.name}: Off did not hide Recent at once`);
-      await count.selectOption('5');
-      assert(await recent.count() === 5, `${shape.name}: five did not update Recent at once`);
-      await count.selectOption('3');
+      await page.getByRole('button', { name: 'Sessions', exact: true }).click();
       if (ENGINE === 'chromium' && shape.name === 'desktop') {
-        // Rows that Recent drops must be released. Cycle the count, collect
-        // garbage, and count the detached session rows the heap still holds.
+        // Rows dropped when paging Recent must be released cleanly without heap leaks.
         phase = `${shape.name}:retention`;
-        for (let i = 0; i < 20; i++) { await count.selectOption('0'); await count.selectOption('5'); }
-        await count.selectOption('3');
+        const nextBtn = recentPager.getByRole('button', { name: 'Next page of recent sessions', exact: true });
+        const prevBtn = recentPager.getByRole('button', { name: 'Previous page of recent sessions', exact: true });
+        for (let i = 0; i < 10; i++) { await nextBtn.click(); await prevBtn.click(); }
         const cdp = await context.newCDPSession(page);
         await cdp.send('HeapProfiler.collectGarbage');
         const prototype = await cdp.send('Runtime.evaluate', { expression: 'HTMLElement.prototype' });
@@ -150,7 +178,6 @@ async function main() {
         assert(!held.exceptionDetails, `${shape.name}: heap query failed: ${held.exceptionDetails?.text}`);
         assert(held.result.value === 0, `${shape.name}: ${held.result.value} removed session rows are still held after collection`);
       }
-      await page.getByRole('button', { name: 'Sessions', exact: true }).click();
       phase = `${shape.name}:restart`;
       fixture.state.sessions = original.map(s => ({ ...s, authority: { ...s.authority, boot_id: 'restarted', server_pid: 99, server_start: 999, session_created: s.authority.session_created + 1000 } }));
       fixture.state.aliases = [];
@@ -177,7 +204,7 @@ async function main() {
     assert(evidence.pageErrors.length === 0, `Page errors: ${JSON.stringify(evidence.pageErrors)}`);
     assert(evidence.console.length === 0, `Console findings: ${JSON.stringify(evidence.console)}`);
     fs.writeFileSync(path.join(OUT, `recent-${ENGINE}.json`), JSON.stringify(evidence, null, 2));
-    console.log(`Recent ${ENGINE}: PASS (${evidence.viewports.length} viewports, independent previews/dialogs, device settings, restart resolution)`);
+    console.log(`Recent ${ENGINE}: PASS (${evidence.viewports.length} viewports, default output sort, pagination, independent previews/dialogs, restart resolution)`);
   } finally { await browser.close(); await fixture.close(); }
 }
 main().catch(error => { console.error(error); process.exitCode = 1; });
