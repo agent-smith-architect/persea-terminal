@@ -1,4 +1,126 @@
+import { boundedFetch } from "./bounded_fetch";
 import type { UnifiedTheme } from "./unified_themes";
+
+export const PREVIEW_EYE_ICON_PATH = "M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12Zm13 0a3 3 0 1 0-6 0 3 3 0 0 0 6 0";
+
+export type SessionPreviewTarget = Readonly<{ realm: string; server: string; sessionId: string }>;
+export type SessionPreview = Readonly<{
+  rows: readonly string[];
+  ansiRows: readonly string[];
+  capturedAt: number;
+  width: number;
+  height: number;
+  truncated: boolean;
+}>;
+export type SessionPreviewOutcome =
+  | Readonly<{ ok: true; preview: SessionPreview }>
+  | Readonly<{ ok: false; message: string }>;
+
+function previewObject(value: unknown, label: string): Record<string, unknown> {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) throw new Error(`${label} must be an object`);
+  return value as Record<string, unknown>;
+}
+function previewArray(value: unknown, label: string): unknown[] {
+  if (!Array.isArray(value)) throw new Error(`${label} must be an array`);
+  return value;
+}
+function previewString(value: unknown, label: string): string {
+  if (typeof value !== "string") throw new Error(`${label} must be a string`);
+  return value;
+}
+function previewInteger(value: unknown, label: string, minimum = 0): number {
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < minimum) throw new Error(`${label} must be an integer >= ${minimum}`);
+  return value;
+}
+function previewBoolean(value: unknown, label: string): boolean {
+  if (value === undefined || value === null) return false;
+  if (typeof value !== "boolean") throw new Error(`${label} must be a boolean`);
+  return value;
+}
+
+/**
+ * Strict parse of one on-demand pane preview, same discipline as
+ * parseInventory: a wrong shape throws and renders as an error state, never as
+ * partially-trusted content. Plain rows are always available. Bounded SGR
+ * styling becomes text spans with bounded colors, never executable markup.
+ */
+export function parsePreview(value: unknown): SessionPreview {
+  const v = previewObject(value, "preview");
+  const rows = previewArray(v.rows, "preview.rows").map((row, i) => previewString(row, `preview.rows[${i}]`));
+  if (rows.length > 41 || rows.join("\n").length > 8192) throw new Error("Preview exceeds its bounds");
+  const ansiRows = previewArray(v.ansi_rows, "preview.ansi_rows").map((row, i) => previewString(row, `preview.ansi_rows[${i}]`));
+  if (ansiRows.length !== rows.length || ansiRows.join("\n").length > 8192) throw new Error("Preview styling exceeds its bounds");
+  return {
+    rows,
+    ansiRows,
+    capturedAt: previewInteger(v.captured_at, "preview.captured_at", 1),
+    width: previewInteger(v.width, "preview.width", 1),
+    height: previewInteger(v.height, "preview.height", 1),
+    truncated: previewBoolean(v.truncated, "preview.truncated"),
+  };
+}
+
+// The preview is an authenticated GET carrying identity only, exactly like the
+// adoption POST body: realm, server label, session ID — never depth or geometry.
+export function previewRequestPath(session: SessionPreviewTarget): string {
+  return `/api/session-previews?${new URLSearchParams({ realm: session.realm, server: session.server, session_id: session.sessionId }).toString()}`;
+}
+
+/**
+ * Operator wording for a preview failure. The server sends a code from a
+ * closed set and never free text; an unrecognised code falls back to a neutral
+ * message rather than being shown raw.
+ */
+export function previewFailureMessage(code: string, status: number): string {
+  switch (code.trim()) {
+    case "session_gone": return "This session just ended.";
+    case "server_unavailable": return "The tmux server is unavailable.";
+    default:
+      if (status === 429) return "Previews are refreshing too fast. Try again in a moment.";
+      return status === 503 ? "The realm is unreachable." : "The preview could not be loaded.";
+  }
+}
+
+export function formatPreviewMeta(preview: Pick<SessionPreview, "capturedAt" | "width" | "height" | "truncated">): string {
+  const date = new Date(preview.capturedAt);
+  const captured = Number.isNaN(date.valueOf()) ? String(preview.capturedAt) : date.toLocaleTimeString();
+  return `${preview.width}×${preview.height} · captured ${captured}${preview.truncated ? " · truncated" : ""}`;
+}
+
+export async function fetchSessionPreview(
+  session: SessionPreviewTarget,
+  signal: AbortSignal,
+  fetcher: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response> = boundedFetch,
+): Promise<SessionPreviewOutcome> {
+  try {
+    const response = await fetcher(previewRequestPath(session), {
+      cache: "no-store",
+      credentials: "same-origin",
+      signal,
+    });
+    if (signal.aborted) throw new DOMException("preview aborted", "AbortError");
+    if (!response.ok) {
+      return Object.freeze({ ok: false, message: previewFailureMessage(await response.text().catch(() => ""), response.status) });
+    }
+    const preview = parsePreview(await response.json());
+    if (signal.aborted) throw new DOMException("preview aborted", "AbortError");
+    return Object.freeze({ ok: true, preview });
+  } catch (error) {
+    if (signal.aborted || (error instanceof DOMException && error.name === "AbortError")) throw error;
+    return Object.freeze({ ok: false, message: "The preview could not be loaded. Use its Refresh button to retry." });
+  }
+}
+
+export function renderTrimmedTerminalPreview(
+  screen: HTMLElement,
+  preview: Pick<SessionPreview, "rows" | "ansiRows">,
+  palette: UnifiedTheme,
+): void {
+  let end = preview.rows.length;
+  while (end > 1 && preview.rows[end - 1]!.trim() === "") end -= 1;
+  renderTerminalPreview(screen, preview.rows.slice(0, end), preview.ansiRows.slice(0, end), palette);
+  screen.scrollTop = screen.scrollHeight;
+}
 
 type Color = number | readonly [number, number, number];
 type Style = { foreground?: Color; background?: Color; bold?: boolean; dim?: boolean; italic?: boolean; underline?: boolean; inverse?: boolean; concealed?: boolean; strike?: boolean };

@@ -244,7 +244,7 @@ async function main() {
       assert(await stillComposer(), "tag Refresh closed the software-keyboard focus owner");
       assert(await page.getByRole("link", { name: /Dashboard/i }).count() === 1,
         "tag popover does not expose its bounded Dashboard escape");
-      assert(await page.getByRole("button", { name: /Prev|Next/ }).count() === 0,
+      assert(await page.getByRole("button", { name: /\b(?:Prev(?:ious)?|Next)\b/ }).count() === 0,
         "tag popover still exposes arbitrary Prev/Next cycling");
       assert(await stillComposer(), "tag navigation census closed the software-keyboard focus owner");
       await page.locator(".persea-unified-tag").click();

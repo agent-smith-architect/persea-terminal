@@ -42,16 +42,26 @@ async function main() {
       if (!await page.locator('.persea-unified-tag').isVisible()) {
         result.visibility = await page.evaluate(() => { const nodes = []; for (let node = document.querySelector('.persea-unified-tag'); node; node = node.parentElement) { const rect = node.getBoundingClientRect(); nodes.push({ tag: node.tagName, class: node.className, hidden: node.hidden, display: getComputedStyle(node).display, width: rect.width, height: rect.height }); } return nodes; });
       }
+      let previewRequests = 0;
+      let inventoryRequests = 0;
+      page.on('request', req => {
+        if (req.url().includes('/api/session-previews')) previewRequests += 1;
+        if (req.url().endsWith('/api/inventory')) inventoryRequests += 1;
+      });
       await page.locator('.persea-unified-tag').click();
       const menu = page.locator('.persea-unified-identity__details'); await menu.locator('.persea-session-switcher__row').last().waitFor();
       const infoToggle = menu.getByRole('button', { name: 'Session info', exact: true });
       assert(await infoToggle.isVisible(), 'Session info disclosure missing');
       assert(await menu.locator('.persea-unified-identity__facts').isHidden(), 'Identity facts crowd the switcher before expansion');
+      const sortBtn = menu.locator('.persea-session-switcher__sort');
+      assert(await sortBtn.getAttribute('aria-pressed') === 'true' && (await sortBtn.innerText()).includes('Output'), 'Menu must default to Output sort');
       const names = await menu.locator('.persea-session-switcher__session-name').allTextContents();
-      assert(names.indexOf('qt2') < names.indexOf('qt10'), 'Menu must sort numbers naturally');
+      assert(names.indexOf('qt2') < names.indexOf('qt10'), 'Menu must sort equal-output ties naturally');
       assert((await menu.locator('.persea-session-switcher__row').evaluateAll(rows => rows.map(r => r.title))).some(text => text.includes('127×30 · 1 attached · Output 1m ago')), 'Menu lost the shared output metadata');
       assert((await menu.locator('.persea-session-switcher__activity:visible').allTextContents()).some(text => text.trim() === '1m'), 'Menu lost compact output time');
       assert((await menu.locator('.persea-session-switcher__meta:visible').count()) === 0, 'Selectable rows must stay compact single-line');
+      assert(await menu.locator('.persea-session-switcher__item:has(.persea-session-switcher__row[aria-current="true"]) .persea-session-switcher__preview-btn').isHidden(), 'Current session row must hide the preview eye button');
+      assert(previewRequests === 0, 'Opening the switcher must not passively prefetch previews');
       const geometry = await menu.evaluate(node => {
         const box = el => { const r = el.getBoundingClientRect(); return { top: r.top, bottom: r.bottom, left: r.left, right: r.right, width: r.width, height: r.height }; };
         const list = node.querySelector('.persea-session-switcher__list'), search = node.querySelector('.persea-session-switcher__search');
@@ -66,6 +76,68 @@ async function main() {
       assert(geometry.scroll > 0 && geometry.searchBefore.top === geometry.searchAfter.top, `Search scrolled out of reach at ${width}`);
       assert(geometry.small.length === 0, `Menu targets too small at ${width}: ${geometry.small.join(', ')}`);
       const list = menu.locator('.persea-session-switcher__list'); await list.evaluate(node => node.scrollTop = 0);
+      // On-demand eye preview: expands inline, fetches strictly once on click,
+      // swaps cleanly as a single-open accordion, and preserves 44px targets.
+      const previewQt1 = menu.getByRole('button', { name: 'Preview output of qt1', exact: true });
+      const previewReply1 = page.waitForResponse(response => response.url().includes('/api/session-previews') && response.url().includes('session_id=%24100'));
+      await previewQt1.click();
+      await previewReply1;
+      await menu.locator('.persea-session-switcher__preview:visible .persea-session-switcher__preview-screen', { hasText: 'Fixture session preview.' }).waitFor();
+      assert(previewRequests === 1, `Expected 1 on-demand preview request, got ${previewRequests}`);
+      assert(await menu.locator('.persea-session-switcher__preview:visible').count() === 1, 'Expected exactly one expanded inline preview');
+      const previewTargets = await menu.evaluate(node => [...node.querySelectorAll('.persea-session-switcher__preview:not([hidden]) button')].map(el => { const r = el.getBoundingClientRect(); return { label: el.getAttribute('aria-label'), w: r.width, h: r.height }; }));
+      assert(previewTargets.every(t => t.w >= 43.9 && t.h >= 43.9), `Preview controls below 44px at ${width}: ${JSON.stringify(previewTargets)}`);
+      const previewQt2 = menu.getByRole('button', { name: 'Preview output of qt2', exact: true });
+      const previewReply2 = page.waitForResponse(response => response.url().includes('/api/session-previews') && response.url().includes('session_id=%24101'));
+      await previewQt2.click();
+      await previewReply2;
+      assert(await menu.locator('.persea-session-switcher__preview:visible').count() === 1, 'Opening a second preview must collapse the first');
+      assert(await menu.locator('.persea-session-switcher__preview[hidden] .persea-session-switcher__preview-screen').evaluateAll(nodes => nodes.every(n => n.textContent === '')), 'Collapsing a preview must clear its rendered DOM text');
+      assert(previewRequests === 2, `Expected 2 preview requests across two peeks, got ${previewRequests}`);
+      // Explicit preview refresh via keyboard Enter issues one fresh GET without
+      // touching inventory and keeps focus on the Refresh button.
+      const inventoryBeforePreviewRefresh = inventoryRequests;
+      const previewRefreshBtn = menu.getByRole('button', { name: 'Refresh preview of qt2', exact: true });
+      await previewRefreshBtn.focus();
+      const previewReplyRefresh = page.waitForResponse(response => response.url().includes('/api/session-previews') && response.url().includes('session_id=%24101'));
+      await previewRefreshBtn.press('Enter');
+      await previewReplyRefresh;
+      await page.waitForTimeout(50);
+      assert(previewRequests === 3, `Expected 3 preview requests after explicit refresh, got ${previewRequests}`);
+      assert(inventoryRequests === inventoryBeforePreviewRefresh, 'Refreshing a preview must not issue an inventory GET');
+      assert(await page.evaluate(() => document.activeElement?.getAttribute('aria-label') === 'Refresh preview of qt2'), 'Keyboard preview refresh must retain focus on the Refresh button');
+      if (width === 390 || width === 1440) { phase = 'screenshot'; await page.screenshot({ path: path.join(OUT, `${ENGINE}-menu-preview-${width}.png`), caret: 'initial', animations: 'allow' }); }
+      // Escape closes the open preview first while keeping the switcher open,
+      // restoring focus to the eye button and clearing preview DOM content.
+      await page.keyboard.press('Escape');
+      assert(await menu.isVisible() && await menu.locator('.persea-session-switcher__preview:visible').count() === 0, 'Escape must collapse the open preview before closing the switcher');
+      assert(await page.evaluate(() => document.activeElement?.getAttribute('aria-label') === 'Preview output of qt2'), 'Escape from preview drawer must restore focus to the eye button');
+      assert(await menu.locator('.persea-session-switcher__preview-screen').evaluateAll(nodes => nodes.every(n => n.textContent === '')), 'Closing preview must clear rendered terminal output from hidden DOM');
+      // Stale-reply race: delay qt3 preview and immediately switch to qt4 before
+      // qt3 settles; qt3's late response must never overwrite qt4's preview.
+      if (width === 1440) {
+        let releaseStale;
+        const staleGate = new Promise(resolve => { releaseStale = resolve; });
+        await page.route('**/api/session-previews*session_id=%24102*', async route => {
+          await staleGate;
+          await route.fulfill({
+            status: 200,
+            contentType: 'application/json',
+            body: JSON.stringify({ realm: 'local', server: 'private', session_id: '$102', rows: ['STALE_QT3_OUTPUT'], ansi_rows: ['STALE_QT3_OUTPUT'], width: 127, height: 30, captured_at: Date.now(), truncated: false }),
+          });
+        });
+        await menu.getByRole('button', { name: 'Preview output of qt3', exact: true }).click();
+        const qt4Reply = page.waitForResponse(response => response.url().includes('/api/session-previews') && response.url().includes('session_id=%24103'));
+        await menu.getByRole('button', { name: 'Preview output of qt4', exact: true }).click();
+        await qt4Reply;
+        releaseStale();
+        await page.waitForTimeout(100);
+        const visibleText = await menu.locator('.persea-session-switcher__preview:visible .persea-session-switcher__preview-screen').innerText();
+        assert(visibleText.includes('Fixture session preview.') && !visibleText.includes('STALE_QT3_OUTPUT'), `Stale preview response overwrote active preview: ${visibleText}`);
+        await page.unroute('**/api/session-previews*session_id=%24102*');
+        await menu.getByRole('button', { name: 'Hide preview of qt4', exact: true }).click();
+      }
+      const previewCountAfterRace = previewRequests;
       const switchButton = menu.getByRole('button', { name: 'Switch to qt1', exact: true });
       await control({ holdInventoryMs: 250 });
       const refreshed = page.waitForResponse(response => response.url().endsWith('/api/inventory'));
@@ -73,6 +145,7 @@ async function main() {
       await switchButton.focus();
       await page.evaluate(() => { window.menuFocusWitness = document.activeElement; });
       await refreshed; await page.waitForTimeout(100); await control({ holdInventoryMs: 0 });
+      assert(previewRequests === previewCountAfterRace, 'Refreshing session inventory must not re-fetch previews');
       assert(await page.evaluate(() => document.activeElement === window.menuFocusWitness && window.menuFocusWitness.isConnected), 'Inventory refresh replaced the focused session button');
       await menu.locator('.persea-session-switcher__search').fill('qt20'); assert(await menu.locator('.persea-session-switcher__row').count() === 1, 'Menu search failed');
       await menu.locator('.persea-session-switcher__search').fill('');
@@ -82,9 +155,10 @@ async function main() {
       if (width === 390 || width === 1440) { phase = 'screenshot'; await page.screenshot({ path: path.join(OUT, `${ENGINE}-menu-${width}.png`), caret: 'initial', animations: 'allow' }); }
       result.checks.push({ width, height, pass: true, geometry }); await context.close();
     }
-    // Here the current session, alpha, sorts after twenty others. Opening the
-    // panel brings its row into view inside the list; a refresh keeps the
-    // operator's own scroll; opening the panel again brings the row back.
+    // In Output order (default), recently active sessions lead at scrollTop=0.
+    // Switching to Name order restores revealCurrent: opening brings alpha into
+    // view inside the list; refresh keeps the operator's scroll; reopening brings
+    // alpha back even while the network fails, and never scrolls outside the panel.
     phase = 'reveal-current';
     const revealFixture = await startFixture(UI, { tls: true, extraInventorySessions: extraSessions('aa') });
     try {
@@ -107,7 +181,17 @@ async function main() {
       await menu.locator('.persea-session-switcher__row[aria-current="true"]').waitFor();
       await page.waitForTimeout(150);
       let state = await currentInView();
-      assert(state.visible && state.scroll > 0, `Opening the panel did not show the current session: ${JSON.stringify(state)}`);
+      assert(state.scroll === 0, `Opening in default Output sort must stay at top for latest-output sessions: ${JSON.stringify(state)}`);
+      // Toggle Output -> Name sort inside the session switcher without leaving the panel.
+      const sortBtn = menu.getByRole('button', { name: 'Sort: Output', exact: true });
+      assert(await sortBtn.getAttribute('aria-pressed') === 'true', 'Sort toggle must start in Output order');
+      await sortBtn.click();
+      assert(await menu.getByRole('button', { name: 'Sort: Name', exact: true }).getAttribute('aria-pressed') === 'false', 'Sort toggle did not switch to Name order');
+      await page.locator('.persea-unified-tag').click();
+      await page.locator('.persea-unified-tag').click();
+      await page.waitForTimeout(150);
+      state = await currentInView();
+      assert(state.visible && state.scroll > 0, `Opening the panel in Name order did not show the current session: ${JSON.stringify(state)}`);
       await menu.locator('.persea-session-switcher__list').evaluate(node => { node.scrollTop = 0; });
       const refreshed = page.waitForResponse(response => response.url().endsWith('/api/inventory'));
       await menu.getByRole('button', { name: 'Refresh sessions', exact: true }).click(); await refreshed; await page.waitForTimeout(150);
@@ -128,12 +212,6 @@ async function main() {
       state = await currentInView();
       assert(state.visible && state.scroll > 0, `A reopened panel waited for the network to show the current session: ${JSON.stringify(state)}`);
       await page.unroute('**/api/inventory');
-      // Toggle Output sort inside the session switcher without leaving the panel.
-      const sortBtn = menu.getByRole('button', { name: 'Sort by recent output', exact: true });
-      assert(await sortBtn.getAttribute('aria-pressed') === 'false', 'Sort toggle must start in default order');
-      await sortBtn.click();
-      assert(await menu.getByRole('button', { name: 'Sort by default order', exact: true }).getAttribute('aria-pressed') === 'true', 'Sort toggle did not switch to output order');
-      await menu.getByRole('button', { name: 'Sort by default order', exact: true }).click();
       await page.locator('.persea-unified-tag').click();
       // Quick actions no longer duplicates the session switcher; it stays concise.
       await page.getByRole('button', { name: 'Quick actions', exact: true }).click();
@@ -141,8 +219,8 @@ async function main() {
       await page.getByRole('button', { name: 'Close terminal menu', exact: true }).click();
       await context.close();
       // On a phone in landscape the tag panel scrolls as well as its list:
-      // reopening it, from held rows while the read fails, shows the whole
-      // current row inside the panel; nothing outside the panel moves.
+      // reopening it in Name mode, from held rows while the read fails, shows
+      // the whole current row inside the panel; nothing outside the panel moves.
       const landscape = await browser.newContext({ viewport: { width: 844, height: 390 }, screen: { width: 844, height: 390 }, isMobile: true, hasTouch: true, ignoreHTTPSErrors: true });
       const wide = await landscape.newPage(); wide.setDefaultTimeout(7000);
       wide.on('console', message => result.console.push({ phase, text: message.text().slice(0,500), type: message.type() })); wide.on('pageerror', error => result.errors.push({ phase, text: error.message }));
@@ -160,6 +238,7 @@ async function main() {
       const outsidePanel = () => wide.evaluate(() => [...document.querySelectorAll('*')].filter(node => (node.scrollTop !== 0 || node.scrollLeft !== 0) && !node.closest('.persea-unified-identity__details')).map(node => [node.className, node.scrollTop, node.scrollLeft]).concat([['page', scrollX, scrollY]]));
       await wide.locator('.persea-unified-tag').click();
       await panel.locator('.persea-session-switcher__row[aria-current="true"]').waitFor();
+      await panel.getByRole('button', { name: 'Sort: Output', exact: true }).click();
       await panel.evaluate(node => { node.scrollTop = 0; node.querySelector('.persea-session-switcher__list').scrollTop = 0; });
       await wide.locator('.persea-unified-tag').click();
       await wide.route('**/api/inventory', route => route.fulfill({ status: 200, contentType: 'application/json', body: '{}' }));

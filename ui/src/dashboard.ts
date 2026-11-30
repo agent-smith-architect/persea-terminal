@@ -4,7 +4,17 @@ import { compareSessionNames, knownOutputTime, sessionMetadata, SESSION_METADATA
 import { readSessionDiscovery, type SessionDiscovery } from "./session_discovery";
 import { RECENT_PAGE_SIZE, SESSION_PAGE_SIZE, clampPage, paginateItems, recentSessionResolution, recentSessions, totalPageCount, type RecentSession } from "./dashboard_recent";
 import { DashboardFavorites } from "./dashboard_favorites";
-import { renderTerminalPreview } from "./terminal_preview";
+import {
+  PREVIEW_EYE_ICON_PATH,
+  formatPreviewMeta,
+  parsePreview,
+  previewFailureMessage,
+  previewRequestPath,
+  renderTrimmedTerminalPreview,
+  type SessionPreview,
+} from "./terminal_preview";
+export { formatPreviewMeta, parsePreview, previewFailureMessage, previewRequestPath };
+export type { SessionPreview };
 import { SCROLLBACK_CHOICES as HISTORY_CHOICES, ADOPTION_HISTORY_ROWS, SCROLLBACK_STORAGE_KEY, TERMINAL_SCROLLBACK_STORAGE_KEY, type ScrollbackRows as HistoryChoice, createScrollbackControl, readScrollbackRows, readTerminalScrollbackRows, saveScrollbackRows } from "./scrollback_preferences";
 import { defaultSessionState, landingMemoryState, parseDefaultSessionPreference, newOperationId, pendingIdentityFromSession, readLastSession, stagePendingSession, type DefaultSessionPreference, type DefaultSessionState, type LastSessionRecord } from "./session_memory";
 import { PANE_CAP, arrangeWithPreset, availablePresetsForCount, leaf, leafEntries, presetLabel, sameSession, sessionKey, type SessionSelector, type WorkspaceLayoutPreset, type WorkspaceNode } from "./workspace_model";
@@ -327,53 +337,6 @@ export function adoptFailureMessage(code: string, status: number): string {
     default: return status === 503 ? "The realm is unreachable." : "The session could not be opened.";
   }
 }
-export type SessionPreview = Readonly<{ rows: readonly string[]; ansiRows: readonly string[]; capturedAt: number; width: number; height: number; truncated: boolean }>;
-/**
- * Strict parse of one on-demand pane preview, same discipline as
- * parseInventory: a wrong shape throws and renders as an error state, never as
- * partially-trusted content. Plain rows are always available. Bounded SGR
- * styling becomes text spans with bounded colors, never executable markup.
- */
-export function parsePreview(value: unknown): SessionPreview {
-  const v = object(value, "preview");
-  const rows = array(v.rows, "preview.rows").map((row, i) => string(row, `preview.rows[${i}]`, true));
-  if (rows.length > 41 || rows.join("\n").length > 8192) throw new Error("Preview exceeds its bounds");
-  const ansiRows = array(v.ansi_rows, "preview.ansi_rows").map((row, i) => string(row, `preview.ansi_rows[${i}]`, true));
-  if (ansiRows.length !== rows.length || ansiRows.join("\n").length > 8192) throw new Error("Preview styling exceeds its bounds");
-  return {
-    rows,
-    ansiRows,
-    capturedAt: integer(v.captured_at, "preview.captured_at", 1),
-    width: integer(v.width, "preview.width", 1),
-    height: integer(v.height, "preview.height", 1),
-    truncated: boolean(v.truncated, "preview.truncated"),
-  };
-}
-// The preview is an authenticated GET carrying identity only, exactly like the
-// adoption POST body: realm, server label, session ID — never depth or geometry.
-export function previewRequestPath(session: Pick<DashboardSession, "realm" | "server" | "sessionId">): string {
-  return `/api/session-previews?${new URLSearchParams({ realm: session.realm, server: session.server, session_id: session.sessionId }).toString()}`;
-}
-/**
- * Operator wording for a preview failure. The server sends a code from a
- * closed set and never free text; an unrecognised code falls back to a neutral
- * message rather than being shown raw.
- */
-export function previewFailureMessage(code: string, status: number): string {
-  switch (code.trim()) {
-    case "session_gone": return "This session just ended.";
-    case "server_unavailable": return "The tmux server is unavailable.";
-    default:
-      if (status === 429) return "Previews are refreshing too fast. Try again in a moment.";
-      return status === 503 ? "The realm is unreachable." : "The preview could not be loaded.";
-  }
-}
-export function formatPreviewMeta(preview: Pick<SessionPreview, "capturedAt" | "width" | "height" | "truncated">): string {
-  const date = new Date(preview.capturedAt);
-  const captured = Number.isNaN(date.valueOf()) ? String(preview.capturedAt) : date.toLocaleTimeString();
-  return `${preview.width}×${preview.height} · captured ${captured}${preview.truncated ? " · truncated" : ""}`;
-}
-
 export class RefreshGate { private editing = 0; private mutating = false; beginEdit(): void { this.editing++; } endEdit(): void { this.editing = Math.max(0, this.editing - 1); } setMutating(value: boolean): void { this.mutating = value; } permitsBackgroundRefresh(): boolean { return this.editing === 0 && !this.mutating; } }
 export const COLLAPSE_STORAGE_KEY = "persea_terminal_dashboard_collapse_v1";
 export type CollapseStorage = Pick<Storage, "getItem" | "setItem">;
@@ -408,7 +371,7 @@ function dashboardIcon(kind: "info" | "edit" | "preview"): SVGSVGElement {
   path.setAttribute("d", {
     info: "M12 22a10 10 0 1 0 0-20 10 10 0 0 0 0 20M12 11v6M12 7v.1",
     edit: "m15 4 5 5M4 20l5-1L21 7a2 2 0 0 0-5-5L4 14v6Z",
-    preview: "M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12Zm13 0a3 3 0 1 0-6 0 3 3 0 0 0 6 0",
+    preview: PREVIEW_EYE_ICON_PATH,
   }[kind]); svg.append(path); return svg;
 }
 function formatActivity(seconds: number): string { const date = new Date(seconds * 1000); return Number.isNaN(date.valueOf()) ? String(seconds) : date.toLocaleString(); }
@@ -2091,10 +2054,7 @@ export class Dashboard {
     let modalRefresh: HTMLButtonElement | undefined;
     const paint = (target: HTMLElement): void => {
       if (!preview) return;
-      let end = preview.rows.length;
-      while (end > 1 && preview.rows[end - 1].trim() === "") end--;
-      renderTerminalPreview(target, preview.rows.slice(0, end), preview.ansiRows.slice(0, end), unifiedTheme(this.preferences.snapshot().preferences.theme));
-      target.scrollTop = target.scrollHeight;
+      renderTrimmedTerminalPreview(target, preview, unifiedTheme(this.preferences.snapshot().preferences.theme));
     };
     const sync = (): void => {
       refresh.disabled = busy;
