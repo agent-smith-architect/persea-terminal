@@ -42,6 +42,7 @@ import { sessionScopeIdentity } from "./session_memory";
 import { CopyFeedback, type CopyFeedbackState } from "./copy_feedback";
 import { frozenRangeAtColumn, serializeFrozenRange, serializeFrozenScreen, type FrozenTerminalCellStyle, type FrozenTerminalPoint, type FrozenTerminalSegment, type FrozenTerminalSnapshot } from "./frozen_terminal_snapshot";
 import { bindFrozenSelectionInput } from "./frozen_selection_input";
+import { extractFrozenRangeRichCopy, extractLiveSelectionRichCopy, frozenStyleKey, paletteColor, rgbColor } from "./terminal_rich_copy";
 
 // Reattach burst limiter: more than this many re-attachable refusals within the
 // window means the session is genuinely stuck, so it degrades to a terminal
@@ -72,10 +73,6 @@ const HISTORY_LOADING_NOTICE = "Loading history…";
 const HISTORY_LOADING_NOTICE_DELAY_MS = 1_000;
 const TERMINAL_LONG_PRESS_MS = 500;
 const TERMINAL_LONG_PRESS_MOVE_PX = 12;
-const ANSI_THEME_KEYS = Object.freeze([
-  "black", "red", "green", "yellow", "blue", "magenta", "cyan", "white",
-  "brightBlack", "brightRed", "brightGreen", "brightYellow", "brightBlue", "brightMagenta", "brightCyan", "brightWhite",
-] as const);
 
 const geometryUnavailable = (code: Exclude<UnifiedGeometryAvailabilityCode, "available">, message: string): UnifiedGeometryAvailability =>
   Object.freeze({ enabled: false, code, message });
@@ -211,32 +208,6 @@ function openTerminalWithStyleNonce(terminal: Terminal, host: HTMLElement, nonce
   }
 }
 
-function rgbColor(value: number): string {
-  return `#${(value & 0xffffff).toString(16).padStart(6, "0")}`;
-}
-
-function paletteColor(index: number, theme: Readonly<Record<string, string | undefined>>): string | undefined {
-  if (index >= 0 && index < ANSI_THEME_KEYS.length) return theme[ANSI_THEME_KEYS[index]!];
-  if (index >= 16 && index <= 231) {
-    const value = index - 16;
-    const levels = [0, 95, 135, 175, 215, 255] as const;
-    return rgbColor((levels[Math.floor(value / 36)]! << 16) | (levels[Math.floor(value / 6) % 6]! << 8) | levels[value % 6]!);
-  }
-  if (index >= 232 && index <= 255) {
-    const shade = 8 + (index - 232) * 10;
-    return rgbColor((shade << 16) | (shade << 8) | shade);
-  }
-  return undefined;
-}
-
-function frozenStyleKey(style: FrozenTerminalCellStyle): string {
-  return [
-    style.foreground, style.background, style.bold, style.dim, style.italic,
-    style.underline, style.inverse, style.strikethrough, style.invisible,
-    style.blink, style.overline,
-  ].join("|");
-}
-
 // Distinguishes the toolbar popover ids should two pages ever share a document.
 let toolbarSerial = 0;
 let geometrySerial = 0;
@@ -293,6 +264,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   private reconcileFrame: number | undefined;
   private liveScrollFrame: number | undefined;
   private pendingLiveScroll?: { generation: number; followTail: boolean; anchor: ScrollAnchor };
+  private followingTail = true;
   private lastLiveSyncAt = -Infinity;
   private lastSyncedScrollTop = 0;
   private syncedBaseY = 0;
@@ -569,6 +541,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   private selectContextGesture = false;
   private selectSnapshot?: FrozenTerminalSnapshot;
   private selectSelectionValue = "";
+  private selectSelectionRange?: Readonly<{ first: FrozenTerminalPoint; second: FrozenTerminalPoint }>;
   private selectRestoreFocus?: HTMLElement;
   private selectRestoreKeyboard = false;
   private selectCopiedTimer?: ReturnType<typeof setTimeout>;
@@ -653,8 +626,8 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     const identityBar = document.createElement("div");
     identityBar.className = "persea-unified-identity__bar";
     if (!options.workspaceCell) {
-      const dashboard = document.createElement("button");
-      dashboard.type = "button";
+      const dashboard = document.createElement("a");
+      dashboard.href = "/";
       dashboard.className = "persea-unified-identity__bar-btn persea-unified-identity__dashboard";
       const dashboardIcon = document.createElement("span");
       dashboardIcon.className = "persea-unified-identity__dashboard-icon";
@@ -707,12 +680,15 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     // The dot is decoration: its meaning is in the tag's accessible name, so a
     // reader is never asked to interpret a colour.
     dot.setAttribute("aria-hidden", "true");
+    const tagLabels = document.createElement("span");
+    tagLabels.className = "persea-unified-tag__labels";
     const tagName = document.createElement("span");
     tagName.className = "persea-unified-tag__name";
     const tagAlias = document.createElement("span");
     tagAlias.className = "persea-unified-tag__alias";
     tagAlias.hidden = true;
-    tag.append(dot, tagAlias, tagName);
+    tagLabels.append(tagAlias, tagName);
+    tag.append(dot, tagLabels);
     identity.append(tag, identityDetails);
     this.cleanupListeners.push(bindTapActivation(
       tag,
@@ -1477,13 +1453,18 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
         if (Math.abs(this.viewport.scrollTop - this.lastSyncedScrollTop) <= 1 && this.nativeInput === undefined) {
           return;
         }
-        if (this.liveScrollFrame !== undefined) {
-          const userAnchor = this.captureAnchor();
-          this.pendingLiveScroll = { generation: this.generation, followTail: userAnchor.following, anchor: userAnchor };
-          if (userAnchor.following) {
-            this.lastSyncedScrollTop = this.viewport.scrollTop;
-            return;
-          }
+      }
+      const atBottom = this.isFollowingTail();
+      if (this.terminal.buffer.active.type === "normal") {
+        this.followingTail = atBottom;
+      }
+      if (this.liveScrollFrame !== undefined) {
+        const userAnchor = this.captureAnchor();
+        const follow = this.followingTail && userAnchor.following;
+        this.pendingLiveScroll = { generation: this.generation, followTail: follow, anchor: { ...userAnchor, following: follow } };
+        if (follow) {
+          this.lastSyncedScrollTop = this.viewport.scrollTop;
+          return;
         }
       }
       this.lastSyncedScrollTop = this.viewport.scrollTop;
@@ -2358,23 +2339,61 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
 
   private installNativeCopySharing(): void {
     const onCopy = (event: ClipboardEvent): void => {
-      if (!event.isTrusted || this.closed || !this.options.snippets) return;
+      if (!event.isTrusted || this.closed) return;
       const target = event.target;
       let text = "";
+      let richHtml: string | undefined;
       if (target instanceof HTMLTextAreaElement && this.shell.contains(target)) {
         text = target.value.slice(target.selectionStart, target.selectionEnd);
-        if (!text && this.host.contains(target)) text = this.terminal.getSelection();
+        if (!text && this.host.contains(target)) {
+          const rich = extractLiveSelectionRichCopy(this.terminal, this.renderedFontSize());
+          text = rich?.plain ?? this.terminal.getSelection();
+          richHtml = rich?.html;
+        }
       } else {
         const selection = document.getSelection();
-        if (selection?.anchorNode && selection.focusNode && this.selectBody.contains(selection.anchorNode) && this.selectBody.contains(selection.focusNode)) text = selection.toString();
-        else if (target instanceof Node && this.host.contains(target)) text = this.terminal.getSelection();
+        if (selection?.anchorNode && selection.focusNode && this.selectBody.contains(selection.anchorNode) && this.selectBody.contains(selection.focusNode)) {
+          const rich = this.frozenSelectionRichCopy();
+          text = rich?.plain ?? selection.toString();
+          richHtml = rich?.html;
+        } else if (target instanceof Node && this.host.contains(target)) {
+          const rich = extractLiveSelectionRichCopy(this.terminal, this.renderedFontSize());
+          text = rich?.plain ?? this.terminal.getSelection();
+          richHtml = rich?.html;
+        }
+      }
+      // Populate rich text (text/html + text/plain) on terminal copies so pasting
+      // into rich-text apps preserves terminal colors, font, and text styling.
+      if (text && richHtml && event.clipboardData) {
+        event.clipboardData.setData("text/plain", text);
+        event.clipboardData.setData("text/html", richHtml);
+        event.preventDefault();
       }
       // A normal Ctrl+C without a selection remains the terminal's interrupt.
       // Only an actual browser Copy of selected text creates a shared item.
-      if (text) void this.shareCopiedText(text);
+      if (text && this.options.snippets) void this.shareCopiedText(text);
     };
     document.addEventListener("copy", onCopy);
     this.cleanupListeners.push(() => document.removeEventListener("copy", onCopy));
+  }
+
+  private frozenSelectionRichCopy(): Readonly<{ plain: string; html: string }> | undefined {
+    if (!this.selectMode || !this.selectSnapshot) return undefined;
+    const theme = (this.terminal.options.theme ?? {}) as Readonly<Record<string, string | undefined>>;
+    const range = this.selectSelectionRange;
+    if (range) {
+      return extractFrozenRangeRichCopy(this.selectSnapshot, range.first, range.second, theme);
+    }
+    const selection = window.getSelection();
+    if (selection && selection.rangeCount === 1 && !selection.isCollapsed) {
+      const domRange = selection.getRangeAt(0);
+      const start = this.frozenPoint(domRange.startContainer, domRange.startOffset);
+      const end = this.frozenPoint(domRange.endContainer, domRange.endOffset);
+      if (start !== undefined && end !== undefined) {
+        return extractFrozenRangeRichCopy(this.selectSnapshot, start, end, theme);
+      }
+    }
+    return undefined;
   }
 
   private async shareCopiedText(text: string, local?: boolean): Promise<SnippetOutcome> {
@@ -2397,11 +2416,27 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   }
 
   /** Local copying settles independently of the shared storage request. */
-  private async copyToClips(text: string): Promise<CopyToClipsResult> {
+  private async copyToClips(text: string, html?: string): Promise<CopyToClipsResult> {
     const body = text.replace(/\r\n?/g, "\n");
     if (!body) { this.showToast("Nothing to copy"); return { local: false, store: "not-attempted" }; }
     let copied = false;
-    try { await navigator.clipboard.writeText(body); copied = true; this.options.snippets?.acknowledgeClipboard(body); } catch { /* Shared storage can still accept this explicit copy. */ }
+    if (html && typeof ClipboardItem === "function" && typeof navigator.clipboard?.write === "function") {
+      try {
+        await navigator.clipboard.write([
+          new ClipboardItem({
+            "text/plain": new Blob([body], { type: "text/plain" }),
+            "text/html": new Blob([html], { type: "text/html" }),
+          }),
+        ]);
+        copied = true;
+        this.options.snippets?.acknowledgeClipboard(body);
+      } catch {
+        // Fall back to plain-text clipboard write when rich ClipboardItem is blocked or unsupported.
+      }
+    }
+    if (!copied) {
+      try { await navigator.clipboard.writeText(body); copied = true; this.options.snippets?.acknowledgeClipboard(body); } catch { /* Shared storage can still accept this explicit copy. */ }
+    }
     if (!this.options.snippets || this.options.snippets.snapshot().status === "unavailable") {
       this.showToast(copied ? CLIPS_UNAVAILABLE_COPY_TEXT : "Copy unavailable");
       return { local: copied, store: "not-attempted" };
@@ -2632,7 +2667,11 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.selectContextGesture = true;
     selection.removeAllRanges();
     selection.addRange(range);
-    this.selectSelectionValue = serializeFrozenRange(snapshot, { row: cell.row, offset: start }, { row: cell.row, offset: end });
+    this.selectSelectionRange = Object.freeze({
+      first: Object.freeze({ row: cell.row, offset: start }),
+      second: Object.freeze({ row: cell.row, offset: end }),
+    });
+    this.selectSelectionValue = serializeFrozenRange(snapshot, this.selectSelectionRange.first, this.selectSelectionRange.second);
     this.renderContextualSelectionState();
     setTimeout(() => { this.selectContextGesture = false; }, 0);
   }
@@ -2650,6 +2689,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.selectRestoreKeyboard = this.keyboardOpen && active !== undefined;
     this.selectSnapshot = this.captureFrozenSnapshot();
     this.selectSelectionValue = "";
+    this.selectSelectionRange = undefined;
     this.renderFrozenSnapshot(this.selectSnapshot);
     if (active) active.blur();
     this.setSheet(false);
@@ -2673,6 +2713,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.selectMode = false;
     this.selectSnapshot = undefined;
     this.selectSelectionValue = "";
+    this.selectSelectionRange = undefined;
     this.selectRestoreFocus = undefined;
     this.selectRestoreKeyboard = false;
     this.selectOverlay.hidden = true;
@@ -2712,15 +2753,20 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     if (!this.selectMode || !this.selectSnapshot) return;
     const selection = window.getSelection();
     let value = "";
+    let nextRange: Readonly<{ first: FrozenTerminalPoint; second: FrozenTerminalPoint }> | undefined;
     if (selection && selection.rangeCount === 1 && !selection.isCollapsed) {
       const range = selection.getRangeAt(0);
       const start = this.frozenPoint(range.startContainer, range.startOffset);
       const end = this.frozenPoint(range.endContainer, range.endOffset);
-      if (start !== undefined && end !== undefined) value = serializeFrozenRange(this.selectSnapshot, start, end);
+      if (start !== undefined && end !== undefined) {
+        value = serializeFrozenRange(this.selectSnapshot, start, end);
+        nextRange = Object.freeze({ first: start, second: end });
+      }
     }
     if (value === "" && this.selectContextGesture && this.selectSelectionValue !== "") return;
     const changed = value !== this.selectSelectionValue;
     this.selectSelectionValue = value;
+    this.selectSelectionRange = value === "" ? undefined : nextRange;
     if (changed) {
       this.selectCopyAttempt += 1;
       this.selectStatus.textContent = "";
@@ -2837,7 +2883,8 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   // stays (a later selection change retires the outcome as it always did).
   private copyLiveSelection(text: string): void {
     const attempt = (this.selectCopyAttempt += 1);
-    void this.copyToClips(text).then((result) => {
+    const rich = extractLiveSelectionRichCopy(this.terminal, this.renderedFontSize());
+    void this.copyToClips(text, rich?.html).then((result) => {
       if (this.closed || attempt !== this.selectCopyAttempt) return;
       if (result.local) {
         // the copied range is consumed, so the slot can return to
@@ -2853,9 +2900,10 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   private copyContextualSelection(): void {
     const text = this.selectSelectionValue;
     if (!this.selectMode || text === "") return;
+    const rich = this.frozenSelectionRichCopy();
     const epoch = this.selectEpoch;
     const attempt = (this.selectCopyAttempt += 1);
-    void this.copyToClips(text).then((result) => {
+    void this.copyToClips(text, rich?.html).then((result) => {
       if (!this.selectMode || epoch !== this.selectEpoch || attempt !== this.selectCopyAttempt) return;
       if (!result.local) {
         this.selectStatus.textContent = "Copy failed · selection remains frozen";
@@ -3264,13 +3312,14 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       }
       this.modeReceived = true;
       if (firstMode && this.backlogScrollSyncDeferred) {
-        const anchor = this.captureAnchor();
+        const bufferTypeAtMode = this.terminal.buffer.active.type;
         const syncAfterBacklog = () => {
           if (!this.backlogScrollSyncDeferred) return;
           this.backlogScrollSyncDeferred = false;
           if (this.closed || generation !== this.generation) return;
-          if (anchor.bufferType === this.terminal.buffer.active.type) {
-            this.syncNativeScroll(anchor.following, anchor);
+          if (bufferTypeAtMode === this.terminal.buffer.active.type) {
+            const decision = this.liveScrollDecision();
+            this.syncNativeScroll(decision.followTail, decision.anchor);
           } else {
             this.scheduleReconcile();
           }
@@ -3293,18 +3342,19 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
         this.enqueueBacklogLive(generation, frame.data, frame.position);
         return "ENQUEUED";
       }
-      const anchor = this.captureAnchor();
+      const bufferTypeAtEnqueue = this.terminal.buffer.active.type;
       const position = frame.position, bytes = frame.data.byteLength;
       this.inOrder(generation, "LIVE_WRITE_FAILED", frame.data, () => {
         if (this.closed) return;
         this.advanceResume(generation, position, bytes);
-        if (anchor.bufferType === this.terminal.buffer.active.type) {
+        if (bufferTypeAtEnqueue === this.terminal.buffer.active.type) {
+          const decision = this.liveScrollDecision();
           const now = typeof performance !== "undefined" ? performance.now() : 0;
           if (this.writesInFlight === 0 && now - this.lastLiveSyncAt >= 16) {
             this.lastLiveSyncAt = now;
-            this.syncNativeScroll(anchor.following, anchor);
+            this.syncNativeScroll(decision.followTail, decision.anchor);
           } else {
-            this.scheduleLiveScrollSync(generation, anchor);
+            this.scheduleLiveScrollSync(generation, decision.anchor);
           }
         } else {
           this.scheduleReconcile();
@@ -3505,15 +3555,16 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
         this.advanceResume(generation, step.position, step.bytes);
       }
       if (anchor.bufferType === this.terminal.buffer.active.type) {
+        const decision = this.liveScrollDecision();
         const now = typeof performance !== "undefined" ? performance.now() : 0;
-        const syncInterval = this.modeReceived ? 16 : 150;
+        const syncInterval = this.modeReceived ? 16 : 32;
         if (this.writesInFlight === 0 && now - this.lastLiveSyncAt >= syncInterval) {
           this.lastLiveSyncAt = now;
           this.backlogScrollSyncDeferred = false;
-          this.syncNativeScroll(anchor.following, anchor);
+          this.syncNativeScroll(decision.followTail, decision.anchor);
         } else if (this.modeReceived || now - this.lastLiveSyncAt >= syncInterval) {
           this.backlogScrollSyncDeferred = false;
-          this.scheduleLiveScrollSync(generation, anchor);
+          this.scheduleLiveScrollSync(generation, decision.anchor);
         }
       } else {
         this.backlogScrollSyncDeferred = false;
@@ -4129,7 +4180,6 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       // at the geometry in force there; the replay and the backlog continue
       // it. The transcript, the reader's scroll position and the selection
       // all stay.
-      const anchor = this.captureAnchor();
       const stream = frame.stream!, at = frame.position!;
       // Until the replay is parsed the terminal is between two positions.
       this.resumePoint = undefined;
@@ -4139,7 +4189,8 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
         this.replaying = false;
         if (this.prepared !== frame || this.closed) return;
         this.resumePoint = Object.freeze({ stream, seq: at.seq, offset: at.offset, generation });
-        this.syncNativeScroll(anchor.following, anchor);
+        const decision = this.liveScrollDecision();
+        this.syncNativeScroll(decision.followTail, decision.anchor);
         this.updateGeometryControl();
         this.send({ type: "READY", version: 1, source: frame.source, epoch: frame.epoch, cut: frame.cut });
       });
@@ -4150,6 +4201,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.pendingResumeStream = undefined;
     this.resumeOffer = undefined;
     this.projectedRow = -1;
+    this.followingTail = true;
     this.normalAnchor = { bufferType: "normal", row: 0, fraction: 0, scalarRemainder: 0, following: true };
     // Reset exactly once per admission, after everything queued before it
     // has been parsed, then size to the generation's birth geometry. Replay
@@ -4984,7 +5036,21 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
 
   private isFollowingTail(): boolean {
     const maximum = Math.max(0, this.viewport.scrollHeight - this.viewport.clientHeight);
-    return this.viewport.scrollTop >= maximum - 1;
+    return this.viewport.scrollTop >= maximum - 2;
+  }
+
+  private liveScrollDecision(): Readonly<{ followTail: boolean; anchor: ScrollAnchor }> {
+    const current = this.captureAnchor();
+    const followTail = this.terminal.buffer.active.type === "normal"
+      ? (this.followingTail && current.following)
+      : true;
+    if (this.terminal.buffer.active.type === "normal" && !current.following) {
+      this.followingTail = false;
+    }
+    return {
+      followTail,
+      anchor: { ...current, following: followTail },
+    };
   }
 
   private captureAnchor(
@@ -5017,7 +5083,8 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     if (this.closed || generation !== this.generation) return;
     // Always keep the latest captured anchor so a newer scrolled-up position
     // is never rewound by an earlier queued LIVE frame.
-    this.pendingLiveScroll = { generation, followTail: anchor.following, anchor };
+    const follow = this.terminal.buffer.active.type === "normal" ? (this.followingTail && anchor.following) : true;
+    this.pendingLiveScroll = { generation, followTail: follow, anchor: { ...anchor, following: follow } };
     if (this.liveScrollFrame !== undefined) return;
     this.liveScrollFrame = requestAnimationFrame(() => {
       this.liveScrollFrame = undefined;
@@ -5028,11 +5095,8 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       if (targetGeneration !== this.generation) return;
       this.guardedWriteCallback(targetGeneration, "LIVE_WRITE_FAILED", () => {
         this.lastLiveSyncAt = typeof performance !== "undefined" ? performance.now() : 0;
-        if (pending) this.syncNativeScroll(pending.followTail, pending.anchor);
-        else {
-          const current = this.captureAnchor();
-          this.syncNativeScroll(current.following, current);
-        }
+        const decision = this.liveScrollDecision();
+        this.syncNativeScroll(decision.followTail, decision.anchor);
       })();
     });
   }
@@ -5093,6 +5157,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
 
     let targetTop = 0;
     if (buffer.type === "normal") {
+      this.followingTail = followTail;
       if (followTail) {
         targetTop = maximumTop;
       } else if (anchor.bufferType === buffer.type) {

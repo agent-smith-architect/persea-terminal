@@ -199,14 +199,16 @@ func TestNoDestructiveOrImplicitResizeProductCallsites(t *testing.T) {
 			}
 			if strings.HasSuffix(path, filepath.Join("broker", "recording_checkpoint.go")) {
 				// In-generation checkpoints capture active rows, saved screen,
-				// and pending prefix into named tmux buffers saved directly to
-				// broker-private files and immediately deleted, never printing
-				// scrollback bytes onto the control-mode stream.
+				// and pending prefix into named tmux buffers drained directly
+				// over bounded tmux show-buffer stdout and immediately deleted,
+				// never printing scrollback bytes onto the control-mode stream
+				// and never crossing mount namespaces with temp files.
 				checkpointCaptureShapeChecked = bytes.Contains(b, []byte(`"capture-pane -e -N -S -"`)) &&
 					bytes.Contains(b, []byte(`"capture-pane -a -q -e -N -t "`)) &&
 					bytes.Contains(b, []byte(`"capture-pane -P -t "`)) &&
-					bytes.Contains(b, []byte(`"save-buffer"`)) &&
+					bytes.Contains(b, []byte(`"show-buffer"`)) &&
 					bytes.Contains(b, []byte(`"delete-buffer"`)) &&
+					!bytes.Contains(b, []byte(`"save-buffer"`)) &&
 					!bytes.Contains(b, []byte(`capture-pane -e -p`))
 			}
 			sendKeysHere := bytes.Count(b, []byte("send"+"-keys"))

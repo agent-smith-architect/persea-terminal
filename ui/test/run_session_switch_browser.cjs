@@ -242,7 +242,7 @@ async function main() {
       assert(await stillComposer(), "tag opener closed the software-keyboard focus owner");
       await page.getByRole("button", { name: "Refresh sessions" }).click();
       assert(await stillComposer(), "tag Refresh closed the software-keyboard focus owner");
-      assert(await page.getByRole("button", { name: "Dashboard" }).count() === 1,
+      assert(await page.getByRole("link", { name: /Dashboard/i }).count() === 1,
         "tag popover does not expose its bounded Dashboard escape");
       assert(await page.getByRole("button", { name: /Prev|Next/ }).count() === 0,
         "tag popover still exposes arbitrary Prev/Next cycling");

@@ -2,7 +2,7 @@ import "./attachment_page.css";
 import "./app.css";
 import "./dashboard.css";
 import "./scrollback_control.css";
-import { readScrollbackRows, readTerminalScrollbackRows } from "./scrollback_preferences";
+import { ADOPTION_HISTORY_ROWS, readScrollbackRows, readTerminalScrollbackRows } from "./scrollback_preferences";
 import { installTapFeedback } from "./tap_feedback";
 
 export type { AttachmentPagePort, FinalizeCause, FinalizeIntent, PortSendResult } from "./attachment_port";
@@ -12,9 +12,11 @@ export { WebSocketAttachmentTransport } from "./websocket_attachment_transport";
 
 import { validateComposerStorageScope } from "./composer_storage_scope";
 import { UnifiedPaneController, fetchInventory, freshHandle, type ResolvedPaneIdentity, type SessionSwitchBoundState, type SessionSwitchCommitPhase, type UnifiedPaneObserver } from "./unified_pane_controller";
-import { Dashboard, parseHistoryChoice } from "./dashboard";
+import { Dashboard, adoptFailureMessage, authorityFromDraftScope, parseHistoryChoice, resolveDraftScope, unifiedBlockedMessage, unifiedTerminalURL, type HistoryChoice } from "./dashboard";
+import { boundedFetch, RequestTimeoutError } from "./bounded_fetch";
+import { refreshCSRFToken } from "./csrf_refresh";
 import { stageSessionAttachment } from "./image_staging_client";
-import { createCommittedSessionRecorder, dropPendingSession, pendingIdentityFromSession, sessionScopeIdentity, takePendingSession, writeLastSession } from "./session_memory";
+import { createCommittedSessionRecorder, dropPendingSession, newOperationId, pendingIdentityFromSession, sessionScopeIdentity, stagePendingSession, takePendingSession, writeLastSession } from "./session_memory";
 import { SnippetService, deviceOrigin } from "./snippet_client";
 import { OperatorPreferencesService } from "./operator_preferences";
 import { bootWorkspace } from "./workspace_page";
@@ -75,6 +77,153 @@ function takeUnifiedReloadHandle(): string | undefined {
   return undefined;
 }
 
+async function mountAdoptEntry(
+  root: HTMLElement,
+  draftScope: string,
+  requestedHistory: HistoryChoice,
+  sourceLabel?: string,
+  aliasLabel?: string,
+): Promise<boolean> {
+  const preferences = new OperatorPreferencesService();
+  await preferences.load().catch(() => undefined);
+  document.body.dataset.perseaTheme = preferences.snapshot().preferences.theme;
+  const disposeTap = installTapFeedback(document);
+  const transitionToTerminal = (session: Parameters<typeof unifiedTerminalURL>[2]): boolean => {
+    const identity = pendingIdentityFromSession(session);
+    const openId = identity ? (() => {
+      const id = newOperationId();
+      return id && stagePendingSession(window.localStorage, id, identity) === "staged" ? id : undefined;
+    })() : undefined;
+    disposeTap();
+    // Updating only the fragment on /terminal?engine=unified-dev keeps the
+    // current document without a reload, so signal boot() to mount the terminal.
+    window.location.replace(unifiedTerminalURL(window.location.href, session.handles.control, session, openId, requestedHistory));
+    return true;
+  };
+
+  const section = document.createElement("main");
+  section.className = "adopt-launch";
+  const eyebrow = document.createElement("p");
+  eyebrow.className = "adopt-launch__eyebrow";
+  eyebrow.textContent = "PERSEA TERMINAL";
+  const heading = document.createElement("h1");
+  heading.className = "adopt-launch__title";
+  const label = aliasLabel && sourceLabel && aliasLabel !== sourceLabel
+    ? `${aliasLabel} (${sourceLabel})`
+    : aliasLabel ?? sourceLabel ?? "Terminal session";
+  heading.textContent = label;
+  const detail = document.createElement("p");
+  detail.className = "adopt-launch__detail";
+  detail.textContent = "Checking session status…";
+  const status = document.createElement("p");
+  status.className = "adopt-launch__status";
+  status.setAttribute("role", "status");
+  status.setAttribute("aria-live", "polite");
+  const actions = document.createElement("div");
+  actions.className = "adopt-launch__actions";
+  const back = document.createElement("a");
+  back.className = "adopt-launch__back";
+  back.href = "/";
+  back.textContent = "Back to Dashboard";
+  actions.append(back);
+  section.append(eyebrow, heading, detail, actions, status);
+  root.replaceChildren(section);
+
+  let inventory;
+  try {
+    inventory = await fetchInventory(new AbortController().signal);
+  } catch {
+    detail.textContent = "Could not load the live session list right now.";
+    return false;
+  }
+  const resolved = resolveDraftScope(inventory, draftScope);
+  if (resolved.kind === "missing") {
+    detail.textContent = "This session is no longer running or has restarted.";
+    return false;
+  }
+  if (resolved.kind === "ambiguous") {
+    detail.textContent = "More than one live session matched this link. Open it from the Dashboard.";
+    return false;
+  }
+  const session = resolved.session;
+  const resolvedAlias = session.aliases[0]?.displayAlias;
+  heading.textContent = resolvedAlias && resolvedAlias !== session.name
+    ? `${resolvedAlias} (${session.name})`
+    : session.name;
+  document.title = `${resolvedAlias || session.name} · Persea Terminal`;
+
+  if (session.unified?.state === "open") {
+    return transitionToTerminal(session);
+  }
+  if (session.unified?.state !== "adoptable") {
+    detail.textContent = session.unified
+      ? unifiedBlockedMessage(session.unified.state)
+      : "Browser access is unavailable for this session.";
+    return false;
+  }
+
+  detail.textContent = `${session.realm} · ${session.server} — Enable browser access to open this session in this window.`;
+  const openBtn = document.createElement("button");
+  openBtn.type = "button";
+  openBtn.className = "adopt-launch__open";
+  openBtn.textContent = `Open ${session.name}`;
+  openBtn.addEventListener("click", async (event) => {
+    if (!event.isTrusted || openBtn.disabled) return;
+    openBtn.disabled = true;
+    status.textContent = "Opening…";
+    try {
+      // Re-resolve the exact incarnation right before mutating so a stale
+      // confirmation card can never adopt a replacement session after a restart.
+      const freshInventory = await fetchInventory(new AbortController().signal);
+      const freshResolved = resolveDraftScope(freshInventory, draftScope);
+      if (freshResolved.kind === "missing") {
+        status.textContent = "This session is no longer running or has restarted.";
+        return;
+      }
+      if (freshResolved.kind === "ambiguous") {
+        status.textContent = "More than one live session matched this link. Open it from the Dashboard.";
+        return;
+      }
+      const freshSession = freshResolved.session;
+      if (freshSession.unified?.state === "open") {
+        if (transitionToTerminal(freshSession)) await boot();
+        return;
+      }
+      if (freshSession.unified?.state !== "adoptable") {
+        status.textContent = freshSession.unified
+          ? unifiedBlockedMessage(freshSession.unified.state)
+          : "Browser access is unavailable for this session.";
+        return;
+      }
+      const csrf = await refreshCSRFToken(undefined, boundedFetch);
+      const authority = authorityFromDraftScope(freshSession.draftScope);
+      const response = await boundedFetch("/api/session-adoptions", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Persea-CSRF": csrf },
+        body: JSON.stringify({
+          realm: freshSession.realm,
+          server: freshSession.server,
+          session_id: freshSession.sessionId,
+          history_rows: ADOPTION_HISTORY_ROWS,
+          ...(authority ? { authority } : {}),
+        }),
+        cache: "no-store",
+        credentials: "same-origin",
+      });
+      if (!response.ok) throw new Error(adoptFailureMessage(await response.text().catch(() => ""), response.status));
+      if (transitionToTerminal(freshSession)) await boot();
+    } catch (error) {
+      status.textContent = error instanceof RequestTimeoutError
+        ? "No reply from the server. Check your connection and try again."
+        : error instanceof Error ? error.message : "The session could not be opened.";
+      openBtn.disabled = false;
+    }
+  });
+  actions.prepend(openBtn);
+  openBtn.focus({ preventScroll: true });
+  return false;
+}
+
 async function boot(): Promise<void> {
   const root = document.querySelector<HTMLElement>("#app");
   if (!root) return;
@@ -119,6 +268,7 @@ async function boot(): Promise<void> {
   allowed.add("engine");
   allowed.add("image_realm");
   allowed.add("open_id");
+  allowed.add("adopt");
   query.forEach((_value, key) => {
     if (!allowed.has(key) || seen.has(key)) throw new Error("terminal fragment fields must be unique and known");
     seen.add(key);
@@ -126,6 +276,13 @@ async function boot(): Promise<void> {
   let handle = query.get("handle");
   const draftScopeFragment = query.get("draft_scope");
   const composerStorageScope = validateComposerStorageScope(draftScopeFragment);
+  if (handle === null && query.get("engine") === "unified-dev" && query.get("adopt") === "1" && draftScopeFragment) {
+    const requestedHistory = readTerminalScrollbackRows(draftScopeFragment, query.has("history") ? parseHistoryChoice(query.get("history")) : readScrollbackRows());
+    if (await mountAdoptEntry(root, draftScopeFragment, requestedHistory, labelFromFragment(query.get("name")), labelFromFragment(query.get("alias")))) {
+      await boot();
+    }
+    return;
+  }
   if (handle === null && query.get("engine") === "unified-dev" && wasDocumentReload()) {
     handle = takeUnifiedReloadHandle() ?? null;
   }

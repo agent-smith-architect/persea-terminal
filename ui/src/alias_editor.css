@@ -24,6 +24,7 @@
 .persea-unified-identity__alias output:empty { display: none; }
 .persea-unified-identity__alias output button { margin-inline-start: .5rem; }
 .persea-unified-identity__alias [hidden] { display: none; }
+.persea-unified-tag__labels { display: contents; }
 .persea-unified-tag[data-has-alias="true"] .persea-unified-tag__alias {
   display: block; min-width: 0; overflow: hidden; text-overflow: ellipsis;
   color: inherit; font: 600 .85rem/1.2 system-ui, sans-serif;
@@ -31,5 +32,25 @@
 .persea-unified-tag[data-has-alias="true"] .persea-unified-tag__alias::before { content: none; margin: 0; }
 .persea-unified-tag[data-has-alias="true"] .persea-unified-tag__name { color: var(--persea-chrome-muted-fg, #c5d5ec); font-weight: 400; }
 @container (max-width: 719px) {
-  .persea-unified-tag[data-has-alias="true"] .persea-unified-tag__name { display: none; }
+  .persea-unified-tag[data-has-alias="true"] .persea-unified-tag__labels {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    justify-content: center;
+    flex: 1 1 auto;
+    min-width: 0;
+    gap: 0.05rem;
+    overflow: hidden;
+  }
+  .persea-unified-tag[data-has-alias="true"] .persea-unified-tag__alias {
+    max-width: 100%;
+    font-size: 0.74rem;
+    line-height: 1.15;
+  }
+  .persea-unified-tag[data-has-alias="true"] .persea-unified-tag__name {
+    display: block;
+    max-width: 100%;
+    font-size: 0.64rem;
+    line-height: 1.1;
+  }
 }

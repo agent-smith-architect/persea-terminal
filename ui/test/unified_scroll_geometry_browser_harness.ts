@@ -919,4 +919,83 @@ function dispatchPaste(text: string | undefined, files: readonly File[]): { defa
     await settle();
     return insetState();
   },
+  // Boots a fresh admission with initial history BEFORE MODE arrives, so
+  // subsequent LIVE chunks exercise the backlog-loading scroll path.
+  async bootStreamingBacklog(initialLines: number) {
+    if (!page) await boot(20);
+    const transcript: string[] = [];
+    for (let line = 1; line <= initialLines; line++) transcript.push(`BACKLOG-INIT-${String(line).padStart(4, "0")}`);
+    tailLine = transcript[transcript.length - 1] ?? "";
+    generation += 1;
+    cut += 1n;
+    page!.openTransport(generation);
+    page!.receiveDecoded(generation, frame({
+      type: "PREPARE", cut, kind: "INITIAL", columns: 80, rows: ROWS,
+      history: [], truncated: false, replay: encoder.encode(transcript.join("\r\n")),
+    }));
+    page!.receiveDecoded(generation, frame({ type: "COMMIT", cut }));
+    await settle();
+    await settle();
+    return state();
+  },
+  pushLiveNoSettle(lines: number, prefix: string) {
+    if (!page) throw new Error("harness is not booted");
+    const out: string[] = [];
+    for (let i = 1; i <= lines; i++) out.push(`${prefix}-${String(i).padStart(4, "0")}`);
+    tailLine = out[out.length - 1] ?? tailLine;
+    page.receiveDecoded(generation, frame({ type: "LIVE", cut, data: encoder.encode("\r\n" + out.join("\r\n")) }));
+  },
+  finishBacklogMode() {
+    if (!page) throw new Error("harness is not booted");
+    page.receiveDecoded(generation, frame({ type: "MODE", mode: "CONTROL" }));
+  },
+  userScrollTo(top: number) {
+    const { outer } = nodes();
+    outer.dispatchEvent(new WheelEvent("wheel", { deltaY: top < outer.scrollTop ? -120 : 120, bubbles: true }));
+    outer.scrollTop = top;
+    outer.dispatchEvent(new Event("scroll"));
+    return { scrollTop: outer.scrollTop, verticalRange: outer.scrollHeight - outer.clientHeight };
+  },
+  async settleAndState() {
+    await settle();
+    await settle();
+    return state();
+  },
+  // Real xterm rich-text copy check: renders colored ANSI + 24-bit RGB text,
+  // selects it via xterm, triggers copyToClips through copyLiveSelection, and
+  // inspects both text/plain and text/html written to ClipboardItem.
+  async testRichCopy() {
+    await boot(10);
+    await live("\r\n\x1b[1;32mGREEN_BOLD\x1b[0m \x1b[38;2;255;128;64mRGB_ORANGE\x1b[0m");
+    const terminal = (page as any).terminal;
+    const row = terminal.buffer.active.baseY + terminal.buffer.active.cursorY;
+    terminal.select(0, row, 21);
+    let capturedPlain = "";
+    let capturedHtml = "";
+    let usedWrite = false;
+    const origWrite = navigator.clipboard?.write?.bind(navigator.clipboard);
+    const origWriteText = navigator.clipboard?.writeText?.bind(navigator.clipboard);
+    try {
+      Object.defineProperty(navigator, "clipboard", {
+        configurable: true,
+        value: {
+          write: async (items: ClipboardItem[]) => {
+            usedWrite = true;
+            const item = items[0];
+            if (item && item.types.includes("text/plain")) capturedPlain = await (await item.getType("text/plain")).text();
+            if (item && item.types.includes("text/html")) capturedHtml = await (await item.getType("text/html")).text();
+          },
+          writeText: async (text: string) => { capturedPlain = text; },
+        },
+      });
+      (page as any).copyLiveSelection(terminal.getSelection());
+      await settle();
+    } finally {
+      Object.defineProperty(navigator, "clipboard", {
+        configurable: true,
+        value: { write: origWrite, writeText: origWriteText },
+      });
+    }
+    return { usedWrite, capturedPlain, capturedHtml };
+  },
 };

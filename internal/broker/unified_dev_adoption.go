@@ -62,11 +62,12 @@ const (
 // ambiguous ("main" prefixing "main2") and subject to the measured
 // `=name` targeting gotcha.
 type unifiedDevAdoption struct {
-	sessionID   string
-	historyRows int
-	recovery    *unifiedDevRotation
-	holder      *unifiedDevBirth
-	witnesses   []controlmode.PaneWitness
+	sessionID         string
+	historyRows       int
+	expectedAuthority *proto.Authority
+	recovery          *unifiedDevRotation
+	holder            *unifiedDevBirth
+	witnesses         []controlmode.PaneWitness
 }
 
 // UnifiedAdoption is the provider-level outcome of adopting an existing
@@ -147,6 +148,11 @@ func (unit *unifiedDevUnit) runAdoption(ctx context.Context, decoder *controlmod
 	source, err := buildSourceWitness(ctx, effects.server, "", sessionID)
 	if err != nil {
 		return errors.Join(ErrUnifiedAdoptSessionMissing, err)
+	}
+	if expected := unit.birth.adoption.expectedAuthority; expected != nil {
+		if _, err := revalidate(expected.Realm, effects.server, *expected); err != nil {
+			return errors.Join(ErrUnifiedAdoptSessionMissing, err)
+		}
 	}
 	witness := controlmode.PaneWitness{
 		Session: controlmode.SessionWitness{Server: effects.server.Label, Session: sessionID, ControlGeneration: unit.generation},
@@ -396,10 +402,12 @@ func (unit *unifiedDevUnit) commitAdoption(responses []string, holder *unifiedDe
 		return nil, unifiedjournal.PaneKey{}, false, err
 	}
 	excludedPreHistory := trimmed
+	adoptedHistoryRows := 0
 	if !excludedPreHistory && unit.birth.adoption != nil {
 		if probe, probeErr := parseAdoptionProbe(strings.TrimSpace(responses[2])); probeErr == nil {
 			if probe.historySize > unit.birth.adoption.historyRows {
 				excludedPreHistory = true
+				adoptedHistoryRows = unit.birth.adoption.historyRows
 			}
 		}
 	}
@@ -469,6 +477,7 @@ func (unit *unifiedDevUnit) commitAdoption(responses []string, holder *unifiedDe
 	holder.initial = op
 	holder.geometry = geometry
 	holder.excludedPreHistory = excludedPreHistory
+	holder.adoptedHistoryRows = adoptedHistoryRows
 	holder.streaming = true
 	holder.mu.Unlock()
 	return reservation, key, trimmed, nil
@@ -611,6 +620,7 @@ func parseAdoptionCapture(response string) []string {
 type adoptionAlternate struct {
 	rows             []string
 	cursorX, cursorY int
+	normalPostPrefix string
 }
 
 // tmux keeps the saved grid at its original height until alternate exit.
@@ -671,6 +681,9 @@ func synthesizeAdoptionBootstrap(rows []string, pending string, cursorX, cursorY
 		visible := rows[len(rows)-modes.rows:]
 		var savedX, savedY int
 		rows, savedX, savedY = fitAdoptionAlternate(rows[:len(rows)-modes.rows], saved, modes)
+		if saved.normalPostPrefix != "" {
+			switchScreen.WriteString(saved.normalPostPrefix)
+		}
 		fmt.Fprintf(&switchScreen, "\x1b[%d;%dH\x1b[?1049h\x1b[0m", savedY+1, savedX+1)
 		for index, line := range visible {
 			fmt.Fprintf(&switchScreen, "\x1b[%d;1H%s", index+1, line)

@@ -343,7 +343,7 @@ async function main() {
       await page.locator(".persea-unified-tag").click();
       await page.locator(".persea-unified-identity__details").waitFor({ state: "visible" });
       await page.locator(".persea-unified-identity__details .persea-session-switcher").waitFor({ state: "visible" });
-      assert(await page.locator(".persea-unified-identity__bar").getByRole("button", { name: "Open the dashboard" }).isVisible(),
+      assert(await page.locator(".persea-unified-identity__bar").getByRole("link", { name: "Open the dashboard" }).isVisible(),
         `${shape.name}: tag popover lacks Dashboard`);
       assert(await page.locator(".persea-unified-identity__bar").getByRole("button", { name: "Session info" }).isVisible(),
         `${shape.name}: tag popover lacks Session info toggle`);

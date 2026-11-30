@@ -2,7 +2,7 @@ import { installTapFeedback } from "./tap_feedback";
 import { hasDraft, preserveFocus, reconcileChildren } from "./dashboard_dom";
 import { compareSessionNames, knownOutputTime, sessionMetadata, SESSION_METADATA_HELP } from "./session_metadata";
 import { readSessionDiscovery, type SessionDiscovery } from "./session_discovery";
-import { RECENT_SESSION_COUNT_KEY, RECENT_SESSION_COUNTS, readRecentSessionCount, saveRecentSessionCount, recentSessionResolution, recentSessions, type RecentSession, type RecentSessionCount } from "./dashboard_recent";
+import { RECENT_PAGE_SIZE, SESSION_PAGE_SIZE, clampPage, paginateItems, recentSessionResolution, recentSessions, totalPageCount, type RecentSession } from "./dashboard_recent";
 import { DashboardFavorites } from "./dashboard_favorites";
 import { renderTerminalPreview } from "./terminal_preview";
 import { SCROLLBACK_CHOICES as HISTORY_CHOICES, ADOPTION_HISTORY_ROWS, SCROLLBACK_STORAGE_KEY, TERMINAL_SCROLLBACK_STORAGE_KEY, type ScrollbackRows as HistoryChoice, createScrollbackControl, readScrollbackRows, readTerminalScrollbackRows, saveScrollbackRows } from "./scrollback_preferences";
@@ -52,10 +52,11 @@ export type UnifiedSessionProjection =
   | Readonly<{ state: "open"; origin: "birth" | "reconstructed"; detail?: UnifiedInventoryDetail }>
   | Readonly<{ state: "adoptable" }>
   | Readonly<{ state: "blocked_alt_screen" | "blocked_multi_pane" | "blocked_multi_window" | "blocked_foreign_server" | "slots_exhausted" | "unavailable" }>;
-// Presentation filters of the session list. Output shows every session with
-// the latest output first; it reads the same inventory as the others.
-const LIST_MODES = [["all", "All"], ["pinned", "Favorites"], ["recent", "Recent"], ["output", "Output"]] as const;
+// Presentation filters of the session list. Sorting defaults to latest output
+// activity first and can be toggled to alphabetical name order without refetching.
+const LIST_MODES = [["all", "All"], ["pinned", "Favorites"], ["recent", "Recent"]] as const;
 type ListMode = typeof LIST_MODES[number][0];
+type SessionSortMode = "output" | "name";
 export type SessionAgentActivity = Readonly<{ agentId: string; startedAt: number; lastWriteAt: number; expiresAt: number }>;
 export type DashboardSession = Readonly<{ handles: Readonly<{ alias: string; observe: string; control: string }>; realm: string; uid: number; server: string; serverStatus: string; sessionId: string; name: string; width: number; height: number; attached: number; activity: number; outputActivity?: number; paneCommand?: string; panePath?: string; alternateScreen?: boolean; role?: string; note?: string; protected?: boolean; metadataRevision?: number; agentActive?: SessionAgentActivity; humanPaused?: boolean; aliases: readonly DashboardAlias[]; draftScope: string; unified?: UnifiedSessionProjection; canStageImages?: true }>;
 export type UnifiedDevLaunch = Readonly<{ state: "create"; name: string }>;
@@ -84,6 +85,34 @@ function authorityKey(value: unknown, label: string): { key: string; uid: number
   const strings = fields.map((field) => string(v[field], `${label}.${field}`));
   const uid = integer(v.uid, `${label}.uid`);
   return { key: JSON.stringify([...strings, uid, integer(v.server_pid, `${label}.server_pid`, 1), integer(v.server_start, `${label}.server_start`, 1), integer(v.session_created, `${label}.session_created`, 1)]), uid };
+}
+
+export function authorityFromDraftScope(draftScope: string): Readonly<{
+  realm: string;
+  server: string;
+  uid: number;
+  selector_kind: string;
+  selector_value: string;
+  boot_id: string;
+  server_pid: number;
+  server_start: number;
+  session_id: string;
+  session_created: number;
+}> | undefined {
+  try {
+    const parsed = JSON.parse(draftScope) as unknown;
+    if (!Array.isArray(parsed) || parsed.length !== 10) return undefined;
+    const [realm, server, selector_kind, selector_value, boot_id, session_id, uid, server_pid, server_start, session_created] = parsed;
+    if (typeof realm !== "string" || typeof server !== "string" || typeof selector_kind !== "string"
+      || typeof selector_value !== "string" || typeof boot_id !== "string" || typeof session_id !== "string"
+      || !Number.isSafeInteger(uid) || uid < 0 || !Number.isSafeInteger(server_pid) || server_pid < 1
+      || !Number.isSafeInteger(server_start) || server_start < 1 || !Number.isSafeInteger(session_created) || session_created < 1) {
+      return undefined;
+    }
+    return Object.freeze({ realm, server, uid, selector_kind, selector_value, boot_id, server_pid, server_start, session_id, session_created });
+  } catch {
+    return undefined;
+  }
 }
 
 function parseAlias(value: unknown, label: string): ParsedAlias {
@@ -222,6 +251,24 @@ export function unifiedTerminalURL(base: string, handle: string, session: Dashbo
   // session's realm; display/UX-only trust — the server re-authorizes every
   // upload by exact realm name.
   if (session.canStageImages) fragment.set("image_realm", session.realm);
+  url.hash = fragment.toString();
+  return url.toString();
+}
+// Link target for opening an adoptable session in a new tab/window (right-click,
+// Cmd/Ctrl-click, middle-click). Plain left-click intercepts and adopts inline
+// in the current tab; a new tab loads /terminal in explicit adopt mode (no
+// passive POST on GET/load).
+export function unifiedAdoptURL(base: string, session: DashboardSession, history: HistoryChoice = readScrollbackRows()): string {
+  const url = new URL("/terminal", base);
+  url.search = new URLSearchParams({ engine: "unified-dev" }).toString();
+  const fragment = new URLSearchParams({
+    engine: "unified-dev",
+    adopt: "1",
+    history: String(readTerminalScrollbackRows(session.draftScope, history)),
+    name: session.name,
+    ...(session.aliases.length ? { alias: session.aliases[0].displayAlias } : {}),
+    draft_scope: session.draftScope,
+  });
   url.hash = fragment.toString();
   return url.toString();
 }
@@ -397,9 +444,15 @@ export function defaultUnavailableMessage(state: DefaultSessionState): string {
   return "";
 }
 
+function clearAliasReloadFlag(event: Event): void {
+  const target = event.currentTarget;
+  if (target instanceof HTMLInputElement && target.form) delete target.form.dataset.reload;
+}
+
+type PagerView = Readonly<{ el: HTMLElement; prev: HTMLButtonElement; next: HTMLButtonElement; status: HTMLElement }>;
 type SessionRow = Readonly<{ el: HTMLElement; update(session: DashboardSession): void; dispose(): void; current(): DashboardSession }>;
 type SessionView = Readonly<{ el: HTMLElement; session: Pick<DashboardSession, "name" | "aliases"> }>;
-type ServerView = Readonly<{ el: HTMLElement; body: HTMLElement; toggle: HTMLButtonElement; key: string; hasError: boolean; sessions: readonly SessionView[] }>;
+type ServerView = Readonly<{ el: HTMLElement; body: HTMLElement; toggle: HTMLButtonElement; pager: PagerView; key: string; label: string; hasError: boolean; sessions: readonly SessionView[] }>;
 type RealmView = Readonly<{ el: HTMLElement; hasError: boolean; servers: readonly ServerView[] }>;
 
 export class Dashboard {
@@ -422,7 +475,9 @@ export class Dashboard {
   private readonly favorites: DashboardFavorites;
   private readonly favoritesStatus = element("p", "dashboard-favorites-status");
   private listMode: ListMode = "all";
+  private sortMode: SessionSortMode = "output";
   private readonly listModes = element("div", "dashboard-list-modes");
+  private readonly sortToggle = element("button", "dashboard-sort-toggle");
   private readonly newSession = element("button", "dashboard-create-shortcut", "+ New session");
   private readonly refreshButton = element("button", "dashboard-refresh dashboard-icon-button", "↻");
   private readonly workspaceRefresh = element("button", "dashboard-workspace-refresh", "↻ Refresh");
@@ -434,9 +489,7 @@ export class Dashboard {
   private readDeviceHints(): void {
     try {
       this.lastSession = readLastSession(window.localStorage); this.discovery = readSessionDiscovery(window.localStorage);
-      if (this.recentWasSaved) this.recentLimit = readRecentSessionCount(window.localStorage);
     } catch { /* retain in-page hints if storage is unavailable */ }
-    if (this.recentSelect) this.recentSelect.value = String(this.recentLimit);
   }
   private isFavorite(scope: string): boolean { return this.favorites.snapshot().favorites.includes(scope); }
   private recentAt(scope: string): number { return this.recentTimes.get(scope) ?? 0; }
@@ -446,16 +499,18 @@ export class Dashboard {
   }
   private readonly realmNodes = new Map<string, HTMLElement>();
   private readonly serverNodes = new Map<string, ServerView>();
+  private readonly serverPages = new Map<string, number>();
+  private lastMatchedCount = 0;
+  private lastSoleMatchedScope?: string;
   private readonly sessionNodes = new Map<string, SessionRow>();
   private readonly recentNodes = new Map<string, SessionRow>();
   private recentProjection: readonly RecentSession[] = [];
   private recentTimes = new Map<string, number>();
-  private recentLimit: RecentSessionCount = 3;
-  private recentWasSaved = true;
-  private recentSelect?: HTMLSelectElement;
+  private recentPage = 0;
   private readonly recentSection = element("section", "dashboard-recent");
   private readonly recentRows = element("div", "dashboard-recent-rows session-grid");
   private readonly recentNotes = element("div", "dashboard-recent-notes");
+  private recentPager?: PagerView;
   private readonly defaultSection = element("section", "dashboard-default-session");
   private readonly defaultRows = element("div", "dashboard-default-rows session-grid");
   private readonly defaultNotes = element("div", "dashboard-default-notes");
@@ -473,7 +528,7 @@ export class Dashboard {
   private readonly workspaceAPI: WorkspaceAPI;
   private workspaceRecords: readonly WorkspaceRecord[] = [];
   private workspaceInventory?: DashboardInventory;
-  private workspaceDraftExtras = new Set<string>();
+  private workspaceDraftSelected: string[] = [];
   private workspaceDraftPreset?: WorkspaceLayoutPreset;
   private readonly searchInput = element("input", "dashboard-search-input"); private filterQuery = ""; private collapsedGroups = new Set<string>(); private readonly expandedSessions = new Set<string>(); private view: readonly RealmView[] = [];
   // Device history is a display hint. Recent resolves from the same inventory
@@ -538,27 +593,29 @@ export class Dashboard {
     const search = element("div", "dashboard-search");
     this.searchInput.type = "search"; this.searchInput.name = "session-filter"; this.searchInput.placeholder = "Filter sessions"; this.searchInput.autocomplete = "off";
     this.searchInput.setAttribute("aria-label", "Filter sessions by name or alias");
-    this.searchInput.addEventListener("input", () => { this.filterQuery = this.searchInput.value; this.applyPresentation(); });
+    this.searchInput.addEventListener("input", () => { this.filterQuery = this.searchInput.value; this.serverPages.clear(); this.applyPresentation(); });
     const clear = element("button", "dashboard-search-clear", "×"); clear.type = "button"; clear.setAttribute("aria-label", "Clear session filter");
-    clear.addEventListener("click", () => { this.searchInput.value = ""; this.filterQuery = ""; this.applyPresentation(); this.searchInput.focus(); });
+    clear.addEventListener("click", () => { this.searchInput.value = ""; this.filterQuery = ""; this.serverPages.clear(); this.applyPresentation(); this.searchInput.focus(); });
     this.searchInput.addEventListener("keydown", (event) => {
       if (!event.isTrusted) return;
       if (event.key === "Escape" && this.searchInput.value !== "") {
         event.preventDefault(); event.stopPropagation(); clear.click(); return;
       }
       if (event.key === "Enter" && normalizeSessionFilter(this.filterQuery) !== "") {
-        const visible = Array.from(this.content.querySelectorAll<HTMLElement>(".session-card")).filter((card) => !card.hidden && !card.closest("[hidden]"));
-        if (visible.length !== 1) return;
-        const action = visible[0].querySelector<HTMLAnchorElement | HTMLButtonElement>(".session-open-action");
-        if (!action || (action instanceof HTMLButtonElement && action.disabled)) return;
+        // Gate Enter on the pre-pagination matched count so a single overflow
+        // session sitting alone on page 2 never triggers sole-match open.
+        if (this.lastMatchedCount !== 1 || !this.lastSoleMatchedScope) return;
+        const soleRow = this.sessionNodes.get(this.lastSoleMatchedScope);
+        if (!soleRow || soleRow.el.hidden || soleRow.el.closest("[hidden]")) return;
+        const action = soleRow.el.querySelector<HTMLAnchorElement | HTMLButtonElement>(".session-open-action");
+        if (!action || action.dataset.busy === "true" || (action instanceof HTMLButtonElement && action.disabled)) return;
         event.preventDefault();
-        const scope = visible[0].dataset.sessionScope ?? "";
-        const match = this.sessionNodes.get(scope)?.current();
+        const match = soleRow.current();
         if (!match || !match.unified) return;
         if (match.unified.state === "open") {
           window.location.assign(unifiedTerminalURL(window.location.href, match.handles.control, match, this.stageSessionIdentity(match), this.scrollbackRows));
-        } else if (match.unified.state === "adoptable" && action instanceof HTMLButtonElement) {
-          const rowStatus = visible[0].querySelector<HTMLElement>(".session-unified-status") ?? this.status;
+        } else if (match.unified.state === "adoptable") {
+          const rowStatus = soleRow.el.querySelector<HTMLElement>(".session-unified-status") ?? this.status;
           void this.adoptAndAssign(match, action, rowStatus);
         }
       }
@@ -567,7 +624,13 @@ export class Dashboard {
     this.status.setAttribute("role", "status"); this.status.setAttribute("aria-live", "polite"); this.workspacePanel.setAttribute("aria-label", "Workspaces"); this.root.className = "dashboard"; this.root.setAttribute("aria-label", "Persea Terminal dashboard");
     this.landing.setAttribute("aria-label", "Recent and default sessions");
     const recentHeading = element("div", "dashboard-recent-heading");
-    recentHeading.append(element("h2", undefined, "Recent"), element("p", undefined, "Opened on this device"));
+    const recentTitleGroup = element("div", "dashboard-recent-title");
+    recentTitleGroup.append(element("h2", undefined, "Recent"), element("p", undefined, "Opened on this device"));
+    this.recentPager = this.createPager("recent sessions", (delta) => {
+      this.recentPage = clampPage(this.recentPage + delta, this.recentProjection.length, RECENT_PAGE_SIZE);
+      preserveFocus(() => this.renderLanding());
+    }, true);
+    recentHeading.append(recentTitleGroup, this.recentPager.el);
     this.recentSection.append(recentHeading, this.recentNotes, this.recentRows);
     this.defaultSection.append(element("h2", undefined, "Default session"), this.defaultNotes, this.defaultRows);
     this.landing.append(this.recentSection, this.defaultSection);
@@ -580,10 +643,18 @@ export class Dashboard {
     this.listModes.setAttribute("aria-label", "Session lists");
     for (const [mode, label] of LIST_MODES) {
       const button = element("button", undefined, label); button.type = "button"; button.dataset.mode = mode;
-      if (mode === "output") button.title = "All sessions, latest output first";
-      button.addEventListener("click", () => { this.listMode = mode; if (this.inventory) preserveFocus(() => this.render(this.inventory!)); });
+      button.addEventListener("click", () => { this.listMode = mode; this.serverPages.clear(); if (this.inventory) preserveFocus(() => this.render(this.inventory!)); });
       this.listModes.append(button);
     }
+    this.sortToggle.type = "button";
+    this.syncSortToggle();
+    this.sortToggle.addEventListener("click", () => {
+      this.sortMode = this.sortMode === "output" ? "name" : "output";
+      this.serverPages.clear();
+      this.syncSortToggle();
+      if (this.inventory) preserveFocus(() => this.render(this.inventory!));
+    });
+    this.listModes.append(this.sortToggle);
     this.newSession.type = "button"; this.newSession.hidden = true; this.newSession.setAttribute("aria-label", "New session"); this.newSession.title = "Create a session";
     this.creationPanel.id = "dashboard-create"; this.creationPanel.hidden = true;
     this.newSession.setAttribute("aria-controls", this.creationPanel.id); this.newSession.setAttribute("aria-expanded", "false");
@@ -608,8 +679,8 @@ export class Dashboard {
     this.scrollbackSelect = scrollback.select;
     const onStorage = (event: StorageEvent): void => {
       if (event.key === SCROLLBACK_STORAGE_KEY || event.key === TERMINAL_SCROLLBACK_STORAGE_KEY || event.key === null) { this.scrollbackWasSaved = true; this.syncScrollbackPreference(true); }
-      if (event.key === RECENT_SESSION_COUNT_KEY || event.key === "persea-terminal.session-discovery.v1" || event.key === "persea-terminal.last-session.v1" || event.key === null) {
-        this.recentWasSaved = true; this.readDeviceHints(); if (this.inventory) preserveFocus(() => this.render(this.inventory!));
+      if (event.key === "persea-terminal.session-discovery.v1" || event.key === "persea-terminal.last-session.v1" || event.key === null) {
+        this.readDeviceHints(); if (this.inventory) preserveFocus(() => this.render(this.inventory!));
       }
     };
     window.addEventListener("storage", onStorage); this.cleanup.push(() => window.removeEventListener("storage", onStorage));
@@ -686,25 +757,38 @@ export class Dashboard {
     open.addEventListener("click", () => editor.open(open));
     body.append(note, open); card.append(heading, body); return card;
   }
+  private createPager(subject: string, onStep: (delta: -1 | 1) => void, compact = false): PagerView {
+    const nav = element("nav", compact ? "dashboard-pager dashboard-pager--compact" : "dashboard-pager");
+    nav.setAttribute("aria-label", `Pagination for ${subject}`);
+    nav.hidden = true;
+    const prev = element("button", "dashboard-pager__btn", compact ? "‹" : "← Prev");
+    prev.type = "button";
+    prev.setAttribute("aria-label", `Previous page of ${subject}`);
+    prev.addEventListener("click", () => onStep(-1));
+    const status = element("span", "dashboard-pager__status");
+    const next = element("button", "dashboard-pager__btn", compact ? "›" : "Next →");
+    next.type = "button";
+    next.setAttribute("aria-label", `Next page of ${subject}`);
+    next.addEventListener("click", () => onStep(1));
+    nav.append(prev, status, next);
+    return { el: nav, prev, next, status };
+  }
+
+  private syncSortToggle(): void {
+    const byOutput = this.sortMode === "output";
+    this.sortToggle.dataset.sort = this.sortMode;
+    this.sortToggle.textContent = byOutput ? "Sort: Output" : "Sort: Name";
+    this.sortToggle.title = byOutput ? "Latest output first — click to sort by name" : "Sorted by name — click to sort by latest output";
+    this.sortToggle.setAttribute("aria-label", byOutput ? "Sort order: latest output first. Switch to name order" : "Sort order: name. Switch to latest output first");
+  }
+
   private sessionsCard(scrollback: HTMLElement): HTMLElement {
     const card = element("section", "dashboard-settings-panel dashboard-sessions-settings");
     const body = element("div", "dashboard-sessions-settings-grid");
-    const label = element("label", "dashboard-sessions-setting");
-    label.append(element("span", undefined, "Recent sessions on the Sessions tab"));
-    const select = element("select"); select.setAttribute("aria-label", "Recent sessions on the Sessions tab");
-    for (const count of RECENT_SESSION_COUNTS) { const option = element("option", undefined, count === 0 ? "Off" : String(count)); option.value = String(count); select.append(option); }
-    select.value = String(this.recentLimit); this.recentSelect = select;
-    const status = element("output", "dashboard-sessions-settings-status"); status.setAttribute("role", "status");
-    select.addEventListener("change", () => {
-      this.recentLimit = RECENT_SESSION_COUNTS.find(count => String(count) === select.value) ?? 3;
-      try { this.recentWasSaved = saveRecentSessionCount(window.localStorage, this.recentLimit); } catch { this.recentWasSaved = false; }
-      status.textContent = this.recentWasSaved ? "Saved on this device." : "Selected for this page. This browser could not save the preference.";
-      preserveFocus(() => this.renderLanding());
-    });
-    label.append(select); body.append(label, scrollback);
+    body.append(scrollback);
     const cardHead = element("div", "dashboard-settings-heading");
     cardHead.append(element("h2", undefined, "Sessions"), element("span", "dashboard-settings-scope", "This device"));
-    card.append(cardHead, body, status); return card;
+    card.append(cardHead, body); return card;
   }
 
   private appearanceCard(): HTMLElement {
@@ -921,8 +1005,10 @@ export class Dashboard {
   private openableWorkspaceSessions(): readonly DashboardSession[] {
     const inventory = this.workspaceInventory ?? this.inventory;
     if (!inventory) return [];
+    const now = Date.now();
     return inventory.realms.flatMap((realm) => realm.servers.flatMap((server) => server.sessions
-      .filter((session) => session.unified?.state === "open" || session.unified?.state === "adoptable")));
+      .filter((session) => session.unified?.state === "open" || session.unified?.state === "adoptable")))
+      .sort((a, b) => (knownOutputTime(b.outputActivity, now) ?? 0) - (knownOutputTime(a.outputActivity, now) ?? 0) || compareSessionNames(a, b));
   }
 
   private openableWorkspaceSelectors(): readonly SessionSelector[] {
@@ -1150,10 +1236,31 @@ export class Dashboard {
     const form = element("form", "workspace-panel__create");
     const primaryRow = element("div", "workspace-panel__create-row");
     const name = element("input"); name.name = "workspace_name"; name.placeholder = "Workspace name"; name.autocomplete = "off"; name.setAttribute("aria-label", "New workspace name");
-    const select = element("select"); select.name = "workspace_session"; select.setAttribute("aria-label", "First workspace session");
     const submit = element("button", undefined, "New workspace"); submit.type = "submit"; submit.disabled = true;
-    const selectorWrap = element("span", "workspace-panel__selector"); selectorWrap.append(select);
-    primaryRow.append(name, selectorWrap, submit);
+    primaryRow.append(name, submit);
+
+    const extras = element("div", "workspace-panel__extras");
+    const extrasHeader = element("div", "workspace-panel__extras-head");
+    const extrasMeta = element("div", "workspace-panel__extras-actions");
+    const extrasCount = element("span", "workspace-panel__extras-count");
+    const extrasClear = element("button", "workspace-panel__extras-clear", "Clear");
+    extrasClear.type = "button";
+    extrasClear.hidden = true;
+    extrasClear.addEventListener("click", () => {
+      this.workspaceDraftSelected = [];
+      this.workspaceDraftPreset = undefined;
+      this.syncWorkspaceCreateForm(form);
+    });
+    extrasMeta.append(extrasCount, extrasClear);
+    extrasHeader.append(element("span", "workspace-panel__extras-title", "Select sessions"), extrasMeta);
+    const extrasHint = element("p", "workspace-panel__extras-hint");
+    const extrasGrid = element("div", "workspace-panel__extras-grid");
+    const presetRow = element("div", "workspace-panel__presets");
+    presetRow.hidden = true;
+    const presetButtons = element("div", "workspace-panel__preset-buttons");
+    const presetPreview = element("div", "workspace-panel__preset-preview");
+    presetRow.append(element("span", "workspace-panel__presets-label", "Starter layout"), presetButtons, presetPreview);
+    extras.append(extrasHeader, extrasHint, extrasGrid, presetRow);
 
     const metaDetails = element("details", "workspace-panel__meta-details");
     metaDetails.append(element("summary", undefined, "Description & tags (optional)"));
@@ -1165,38 +1272,21 @@ export class Dashboard {
     metaFields.append(descInput, tagsInput);
     metaDetails.append(metaFields);
 
-    const extras = element("div", "workspace-panel__extras");
-    extras.hidden = true;
-    const extrasHeader = element("div", "workspace-panel__extras-head");
-    extrasHeader.append(element("span", "workspace-panel__extras-title", "Add more panes (optional)"), element("span", "workspace-panel__extras-count"));
-    const extrasGrid = element("div", "workspace-panel__extras-grid");
-    const presetRow = element("div", "workspace-panel__presets");
-    presetRow.hidden = true;
-    const presetButtons = element("div", "workspace-panel__preset-buttons");
-    const presetPreview = element("div", "workspace-panel__preset-preview");
-    presetRow.append(element("span", "workspace-panel__presets-label", "Starter layout"), presetButtons, presetPreview);
-    extras.append(extrasHeader, extrasGrid, presetRow);
-
-    form.append(primaryRow, metaDetails, extras);
-    select.addEventListener("change", () => {
-      try {
-        const chosen = JSON.parse(select.value) as SessionSelector;
-        this.workspaceDraftExtras.delete(sessionKey(chosen));
-      } catch { /* ignore */ }
-      this.syncWorkspaceCreateForm(form);
-    });
+    form.append(primaryRow, extras, metaDetails);
     form.addEventListener("submit", (event) => {
       event.preventDefault();
-      let first: SessionSelector;
-      try { first = JSON.parse(select.value) as SessionSelector; } catch { return; }
-      const selectors: SessionSelector[] = [first];
-      const openable = this.openableWorkspaceSelectors();
-      for (const candidate of openable) {
+      const openableByKey = new Map(this.openableWorkspaceSelectors().map((selector) => [sessionKey(selector), selector]));
+      const selectors: SessionSelector[] = [];
+      for (const key of this.workspaceDraftSelected) {
         if (selectors.length >= PANE_CAP) break;
-        if (sameSession(candidate, first)) continue;
-        if (this.workspaceDraftExtras.has(sessionKey(candidate))) selectors.push(candidate);
+        const match = openableByKey.get(key);
+        if (match && !selectors.some((existing) => sameSession(existing, match))) selectors.push(match);
       }
-      let tree: WorkspaceNode = leaf(first);
+      if (selectors.length === 0) {
+        status.textContent = "Select at least one session for this workspace.";
+        return;
+      }
+      let tree: WorkspaceNode = leaf(selectors[0]!);
       if (selectors.length > 1) {
         const presets = availablePresetsForCount(selectors.length);
         const preset = this.workspaceDraftPreset && presets.includes(this.workspaceDraftPreset) ? this.workspaceDraftPreset : presets[0]!;
@@ -1215,67 +1305,117 @@ export class Dashboard {
   }
 
   private syncWorkspaceCreateForm(form: HTMLElement): void {
-    const select = form.querySelector<HTMLSelectElement>('select[name="workspace_session"]');
-    if (!select) return;
     const sessions = this.openableWorkspaceSessions();
-    const selected = select.value;
+    const serversPerRealm = new Map<string, Set<string>>();
+    for (const realm of this.workspaceInventory?.realms ?? []) {
+      const set = serversPerRealm.get(realm.name) ?? new Set<string>();
+      for (const server of realm.servers) set.add(server.label);
+      serversPerRealm.set(realm.name, set);
+    }
+    for (const session of sessions) {
+      const set = serversPerRealm.get(session.realm) ?? new Set<string>();
+      set.add(session.server);
+      serversPerRealm.set(session.realm, set);
+    }
     const values = sessions.map((session) => {
       const selector: SessionSelector = Object.freeze({ realm: session.realm, server: session.server, name: session.name });
       const alias = session.aliases[0]?.displayAlias;
-      const label = alias && alias !== session.name
-        ? `${alias} (${session.name}) · ${session.realm} · ${session.server}`
-        : `${session.name} · ${session.realm} · ${session.server}`;
-      return { selector, key: sessionKey(selector), value: JSON.stringify(selector), label, short: alias ?? session.name };
+      const multiServer = (serversPerRealm.get(session.realm)?.size ?? 0) > 1;
+      return {
+        selector,
+        key: sessionKey(selector),
+        primary: alias ?? session.name,
+        tmuxName: alias && alias !== session.name ? session.name : undefined,
+        scopeLabel: multiServer ? `${session.realm} · ${session.server}` : session.realm,
+      };
     });
-    if (JSON.stringify(values.map(item => item.value)) !== JSON.stringify(Array.from(select.options).map(option => option.value))) {
-      select.replaceChildren(...values.map(item => { const option = element("option", undefined, item.label); option.value = item.value; return option; }));
-      if (values.some(item => item.value === selected)) select.value = selected;
-    }
-    const submit = form.querySelector<HTMLButtonElement>("button[type=submit]");
-    if (submit) submit.disabled = select.options.length === 0;
+    const liveKeys = new Set(values.map((item) => item.key));
+    this.workspaceDraftSelected = this.workspaceDraftSelected.filter((key) => liveKeys.has(key)).slice(0, PANE_CAP);
+    const selectedSet = new Set(this.workspaceDraftSelected);
+    const selectedItems = this.workspaceDraftSelected
+      .map((key) => values.find((item) => item.key === key))
+      .filter((item): item is typeof values[number] => item !== undefined);
+    const totalCount = selectedItems.length;
 
-    const extras = form.querySelector<HTMLElement>(".workspace-panel__extras");
+    const submit = form.querySelector<HTMLButtonElement>("button[type=submit]");
+    if (submit) submit.disabled = totalCount === 0;
+
     const extrasGrid = form.querySelector<HTMLElement>(".workspace-panel__extras-grid");
     const extrasCount = form.querySelector<HTMLElement>(".workspace-panel__extras-count");
+    const extrasClear = form.querySelector<HTMLButtonElement>(".workspace-panel__extras-clear");
+    const extrasHint = form.querySelector<HTMLElement>(".workspace-panel__extras-hint");
     const presetRow = form.querySelector<HTMLElement>(".workspace-panel__presets");
     const presetButtons = form.querySelector<HTMLElement>(".workspace-panel__preset-buttons");
     const presetPreview = form.querySelector<HTMLElement>(".workspace-panel__preset-preview");
-    if (!extras || !extrasGrid || !extrasCount || !presetRow || !presetButtons || !presetPreview) return;
+    if (!extrasGrid || !extrasCount || !extrasClear || !extrasHint || !presetRow || !presetButtons || !presetPreview) return;
 
-    let firstSelector: SessionSelector | undefined;
-    try { firstSelector = select.value ? JSON.parse(select.value) as SessionSelector : undefined; } catch { firstSelector = undefined; }
-    const firstKey = firstSelector ? sessionKey(firstSelector) : undefined;
-    if (firstKey) this.workspaceDraftExtras.delete(firstKey);
-    const others = values.filter((item) => item.key !== firstKey);
-    extras.hidden = others.length === 0;
-    if (others.length === 0) return;
-
-    const activeExtras = others.filter((item) => this.workspaceDraftExtras.has(item.key));
-    const totalCount = (firstSelector ? 1 : 0) + activeExtras.length;
     assignText(extrasCount, `${totalCount} of ${PANE_CAP} panes`);
+    extrasClear.hidden = totalCount === 0;
+    if (values.length === 0) {
+      extrasHint.textContent = "No openable sessions are available yet.";
+      extrasHint.hidden = false;
+      extrasGrid.replaceChildren();
+      presetRow.hidden = true;
+      return;
+    }
+    extrasHint.textContent = totalCount === 0 ? `Choose 1 to ${PANE_CAP} sessions to include.` : "";
+    extrasHint.hidden = totalCount > 0;
 
-    const chips = others.map((item) => {
-      const checked = this.workspaceDraftExtras.has(item.key);
-      const chip = element("label", "workspace-panel__extra-chip");
-      if (checked) chip.dataset.checked = "true";
-      const box = element("input");
-      box.type = "checkbox";
-      box.checked = checked;
-      box.disabled = !checked && totalCount >= PANE_CAP;
-      box.addEventListener("change", () => {
-        if (box.checked) {
-          if ((firstSelector ? 1 : 0) + this.workspaceDraftExtras.size < PANE_CAP) this.workspaceDraftExtras.add(item.key);
-        } else {
-          this.workspaceDraftExtras.delete(item.key);
+    // Update existing chips in place when the session list signature matches so
+    // keyboard users keep focus while toggling checkboxes, and restore focus by
+    // session key if an inventory refresh rebuilds the grid.
+    const focusedKey = document.activeElement instanceof HTMLInputElement && extrasGrid.contains(document.activeElement)
+      ? document.activeElement.dataset.sessionKey
+      : undefined;
+    const signature = JSON.stringify(values.map((item) => [item.key, item.primary, item.tmuxName ?? "", item.scopeLabel]));
+    const existingChips = Array.from(extrasGrid.querySelectorAll<HTMLLabelElement>(".workspace-panel__extra-chip"));
+    if (extrasGrid.dataset.signature === signature && existingChips.length === values.length) {
+      values.forEach((item, index) => {
+        const chip = existingChips[index]!;
+        const box = chip.querySelector<HTMLInputElement>("input[type=checkbox]");
+        const checked = selectedSet.has(item.key);
+        if (checked) chip.dataset.checked = "true";
+        else delete chip.dataset.checked;
+        if (box) {
+          box.checked = checked;
+          box.disabled = !checked && totalCount >= PANE_CAP;
         }
-        this.syncWorkspaceCreateForm(form);
       });
-      chip.append(box, element("span", undefined, item.short), element("span", "workspace-panel__extra-scope", item.selector.realm));
-      return chip;
-    });
-    extrasGrid.replaceChildren(...chips);
+    } else {
+      const chips = values.map((item) => {
+        const checked = selectedSet.has(item.key);
+        const chip = element("label", "workspace-panel__extra-chip");
+        if (checked) chip.dataset.checked = "true";
+        const box = element("input");
+        box.type = "checkbox";
+        box.dataset.sessionKey = item.key;
+        box.checked = checked;
+        box.disabled = !checked && totalCount >= PANE_CAP;
+        box.addEventListener("change", () => {
+          if (box.checked) {
+            if (!this.workspaceDraftSelected.includes(item.key) && this.workspaceDraftSelected.length < PANE_CAP) {
+              this.workspaceDraftSelected = [...this.workspaceDraftSelected, item.key];
+            }
+          } else {
+            this.workspaceDraftSelected = this.workspaceDraftSelected.filter((key) => key !== item.key);
+          }
+          this.syncWorkspaceCreateForm(form);
+        });
+        chip.append(box, element("span", undefined, item.primary));
+        if (item.tmuxName) chip.append(element("span", "workspace-panel__extra-tmux", item.tmuxName));
+        chip.append(element("span", "workspace-panel__extra-scope", item.scopeLabel));
+        return chip;
+      });
+      extrasGrid.dataset.signature = signature;
+      extrasGrid.replaceChildren(...chips);
+      if (focusedKey) {
+        const matchBox = Array.from(extrasGrid.querySelectorAll<HTMLInputElement>("input[type=checkbox]"))
+          .find((input) => input.dataset.sessionKey === focusedKey);
+        matchBox?.focus({ preventScroll: true });
+      }
+    }
 
-    if (!firstSelector || totalCount < 2) {
+    if (totalCount < 2) {
       presetRow.hidden = true;
       return;
     }
@@ -1283,7 +1423,7 @@ export class Dashboard {
     const presets = availablePresetsForCount(totalCount);
     const activePreset = this.workspaceDraftPreset && presets.includes(this.workspaceDraftPreset) ? this.workspaceDraftPreset : presets[0]!;
     this.workspaceDraftPreset = activePreset;
-    const previewLeaves = [leaf(firstSelector), ...activeExtras.slice(0, PANE_CAP - 1).map((item) => leaf(item.selector))];
+    const previewLeaves = selectedItems.slice(0, PANE_CAP).map((item) => leaf(item.selector));
     const previewTree = arrangeWithPreset(previewLeaves, activePreset);
     presetButtons.replaceChildren(...presets.map((preset) => {
       const btn = element("button", "workspace-panel__preset-btn", presetLabel(preset, totalCount));
@@ -1296,7 +1436,7 @@ export class Dashboard {
       return btn;
     }));
     if (previewTree.ok) {
-      const labelByKey = new Map(values.map((item) => [item.key, item.short]));
+      const labelByKey = new Map(values.map((item) => [item.key, item.primary]));
       presetPreview.replaceChildren(renderWorkspaceDiagram(previewTree.value, {
         showLabels: true,
         labelFor: (leafNode) => labelByKey.get(sessionKey(leafNode.session)) ?? leafNode.session.name,
@@ -1321,7 +1461,7 @@ export class Dashboard {
       this.workspaceSerial += 1; input.value = input.defaultValue = "";
       if (descInput) descInput.value = descInput.defaultValue = "";
       if (tagsInput) tagsInput.value = tagsInput.defaultValue = "";
-      this.workspaceDraftExtras.clear();
+      this.workspaceDraftSelected = [];
       this.workspaceDraftPreset = undefined;
       this.workspaceRecords = Object.freeze([...this.workspaceRecords, created].sort((a, b) => a.normalizedName.localeCompare(b.normalizedName)));
       this.renderWorkspaces();
@@ -1331,7 +1471,7 @@ export class Dashboard {
       status.replaceChildren(element("span", undefined, `Workspace “${created.name}” created. `), openLink);
     } catch (error) {
       status.textContent = workspaceAPIMessage(error, "created").detail;
-    } finally { this.gate.setMutating(false); submit.disabled = false; }
+    } finally { this.gate.setMutating(false); submit.disabled = this.workspaceDraftSelected.length === 0; }
   }
 
   private syncWorkspaceCardDisplay(item: HTMLElement, record: WorkspaceRecord): void {
@@ -1543,7 +1683,19 @@ export class Dashboard {
     const inventory = this.inventory;
     if (!inventory) return;
     this.updateRecentProjection();
-    const selected = this.recentLimit === 0 ? [] : this.recentProjection.slice(0, this.recentLimit).map(item => item.session);
+    const totalRecent = this.recentProjection.length;
+    const totalRecentPages = totalPageCount(totalRecent, RECENT_PAGE_SIZE);
+    this.recentPage = clampPage(this.recentPage, totalRecent, RECENT_PAGE_SIZE);
+    const selected = paginateItems(this.recentProjection, this.recentPage, RECENT_PAGE_SIZE).map(item => item.session);
+    if (this.recentPager) {
+      this.recentPager.el.hidden = totalRecentPages <= 1;
+      this.recentPager.prev.disabled = this.recentPage <= 0;
+      this.recentPager.next.disabled = this.recentPage >= totalRecentPages - 1;
+      const start = totalRecent === 0 ? 0 : this.recentPage * RECENT_PAGE_SIZE + 1;
+      const end = Math.min(totalRecent, (this.recentPage + 1) * RECENT_PAGE_SIZE);
+      assignText(this.recentPager.status, `${this.recentPage + 1} / ${totalRecentPages}`);
+      this.recentPager.status.title = `Showing ${start}–${end} of ${totalRecent} recent sessions`;
+    }
     const recentEls = selected.map(session => {
       const row = this.renderSession(session, this.recentNodes, "recent:");
       row.dataset.landingKind = "recent"; return row;
@@ -1572,7 +1724,7 @@ export class Dashboard {
     const hadFocus = this.landing.contains(document.activeElement);
     reconcileChildren(this.recentRows, recentEls); reconcileChildren(this.defaultRows, defaultEls);
     reconcileChildren(this.recentNotes, notes); reconcileChildren(this.defaultNotes, defaultNotes);
-    this.recentSection.hidden = this.recentLimit === 0 || (recentEls.length === 0 && notes.length === 0);
+    this.recentSection.hidden = recentEls.length === 0 && notes.length === 0;
     this.defaultSection.hidden = defaultEls.length === 0 && defaultNotes.length === 0;
     this.landingHasContent = !this.recentSection.hidden || !this.defaultSection.hidden;
     this.landing.hidden = this.sessionsPanel.hidden || !this.landingHasContent;
@@ -1614,10 +1766,13 @@ export class Dashboard {
     return stagePendingSession(window.localStorage, operationId, identity) === "staged" ? operationId : undefined;
   }
 
-  private async adoptAndAssign(session: DashboardSession, button: HTMLButtonElement, status: HTMLElement): Promise<void> {
-    if (button.disabled || !button.isConnected || this.landingActionPending) return;
-    button.disabled = true;
-    const row = button.closest<HTMLElement>(".session-card"); if (row) row.dataset.openPending = "true";
+  private async adoptAndAssign(session: DashboardSession, control: HTMLElement, status: HTMLElement): Promise<void> {
+    if (control.dataset.busy === "true" || (control instanceof HTMLButtonElement && control.disabled) || !control.isConnected || this.landingActionPending) return;
+    control.dataset.busy = "true";
+    control.setAttribute("aria-disabled", "true");
+    control.setAttribute("aria-busy", "true");
+    if (control instanceof HTMLButtonElement) control.disabled = true;
+    const row = control.closest<HTMLElement>(".session-card"); if (row) row.dataset.openPending = "true";
     this.landingActionPending = true;
     this.gate.setMutating(true);
     assignText(status, "Opening…");
@@ -1639,44 +1794,74 @@ export class Dashboard {
       this.landingActionPending = false;
       if (row) delete row.dataset.openPending;
       this.gate.setMutating(false);
-      button.disabled = false;
+      delete control.dataset.busy;
+      control.removeAttribute("aria-disabled");
+      control.removeAttribute("aria-busy");
+      if (control instanceof HTMLButtonElement) control.disabled = false;
     }
   }
-  // Filtering and collapsing are presentation only: they toggle visibility on the
-  // rendered inventory and never change what was fetched or parsed. Applying them
-  // to existing nodes (rather than re-rendering) preserves in-progress edits.
+  // Filtering, pagination, and collapsing are presentation only: they toggle
+  // visibility on the rendered inventory and never change what was fetched or
+  // parsed. Applying them to existing nodes preserves in-progress edits.
   private applyPresentation(): void {
-    // Favorites and Recent show a subset; All and Output show every session.
+    // Favorites and Recent show a subset; All shows every session.
     const subset = this.listMode === "pinned" || this.listMode === "recent";
     const presentation = sessionListPresentation(
       this.view.map((realm) => ({ hasError: realm.hasError, servers: realm.servers.map((server) => ({ key: server.key, hasError: server.hasError, sessions: server.sessions.map((item) => item.session) })) })),
       this.filterQuery,
       this.collapsedGroups,
     );
+    let matched = 0;
+    let soleMatchedScope: string | undefined;
     this.view.forEach((realm, ri) => {
       const realmPresentation = presentation.realms[ri];
       realm.servers.forEach((server, si) => {
         const serverPresentation = realmPresentation.servers[si];
+        const matchingIndices: number[] = [];
         server.sessions.forEach((item, xi) => {
           const scope = item.el.dataset.sessionScope ?? "";
           const included = this.listMode === "pinned" ? this.isFavorite(scope) : this.listMode === "recent" ? this.recentAt(scope) > 0 : true;
-          item.el.hidden = !serverPresentation.sessions[xi] || !included;
+          if (serverPresentation.sessions[xi] && included) {
+            matchingIndices.push(xi);
+            matched += 1;
+            soleMatchedScope = matched === 1 ? scope : undefined;
+          }
         });
-        server.el.hidden = !server.hasError && (normalizeSessionFilter(this.filterQuery) !== "" || subset) && server.sessions.every(item => item.el.hidden);
+        const totalPages = totalPageCount(matchingIndices.length, SESSION_PAGE_SIZE);
+        const page = clampPage(this.serverPages.get(server.key) ?? 0, matchingIndices.length, SESSION_PAGE_SIZE);
+        if (page === 0) this.serverPages.delete(server.key);
+        else this.serverPages.set(server.key, page);
+        const start = page * SESSION_PAGE_SIZE;
+        const end = start + SESSION_PAGE_SIZE;
+        const visibleSet = new Set(matchingIndices.slice(start, end));
+        server.sessions.forEach((item, xi) => {
+          const keepPinnedOpen = item.el.dataset.openPending === "true" || item.el.querySelector("dialog[open]") !== null;
+          item.el.hidden = !visibleSet.has(xi) && !keepPinnedOpen;
+        });
+        server.pager.el.hidden = totalPages <= 1;
+        server.pager.prev.disabled = page <= 0;
+        server.pager.next.disabled = page >= totalPages - 1;
+        if (totalPages > 1) {
+          const shownEnd = Math.min(matchingIndices.length, end);
+          assignText(server.pager.status, `${start + 1}–${shownEnd} of ${matchingIndices.length} · Page ${page + 1} / ${totalPages}`);
+        }
+        server.el.hidden = !server.hasError && (normalizeSessionFilter(this.filterQuery) !== "" || subset) && matchingIndices.length === 0;
         server.body.hidden = serverPresentation.collapsed;
         server.toggle.setAttribute("aria-expanded", String(!serverPresentation.collapsed));
         assignText(server.toggle, serverPresentation.collapsed ? "▸" : "▾");
       });
       realm.el.hidden = !realm.hasError && realm.servers.every(server => server.el.hidden);
     });
+    this.lastMatchedCount = matched;
+    this.lastSoleMatchedScope = matched === 1 ? soleMatchedScope : undefined;
     const total = this.inventory?.realms.reduce((sum, realm) => sum + realm.servers.reduce((n, server) => n + server.sessions.length, 0), 0) ?? 0;
-    const matched = this.view.reduce((sum, realm) => sum + realm.servers.reduce((n, server) => n + server.sessions.filter(item => !item.el.hidden).length, 0), 0);
     const label = normalizeSessionFilter(this.filterQuery) || subset ? `${matched} of ${total} sessions` : `${total} live session${total === 1 ? "" : "s"}`;
     if (this.resultStatus.textContent !== label) this.resultStatus.textContent = label;
     this.emptyResults.hidden = (!normalizeSessionFilter(this.filterQuery) && !subset) || matched > 0;
     const emptyText = this.emptyResults.querySelector("p");
     if (emptyText) emptyText.textContent = normalizeSessionFilter(this.filterQuery) ? "No sessions match this filter." : this.listMode === "pinned" ? "No favorites are live. Use the star beside Open to save a session across your devices." : "No recent sessions are live on this device yet.";
     for (const button of Array.from(this.listModes.children)) if ((button as HTMLElement).dataset.mode) button.setAttribute("aria-pressed", String((button as HTMLElement).dataset.mode === this.listMode));
+    this.sortToggle.hidden = this.listMode === "recent";
   }
   private renderServer(server: DashboardServer): ServerView {
     const key = collapseGroupKey(server.realm, server.label);
@@ -1686,9 +1871,15 @@ export class Dashboard {
       const toggle = element("button", "server-collapse"); toggle.type = "button"; toggle.setAttribute("aria-label", `Toggle sessions of ${server.realm} · ${server.label}`);
       toggle.addEventListener("click", () => { if (this.collapsedGroups.has(key)) this.collapsedGroups.delete(key); else this.collapsedGroups.add(key); writeCollapsedGroups(window.localStorage, this.collapsedGroups); this.applyPresentation(); });
       header.append(toggle, element("h3", undefined, server.label), element("span", "server-status"));
-      const body = element("div", "server-body"); body.append(element("div", "session-grid"));
+      const body = element("div", "server-body");
+      const pager = this.createPager(`${server.realm} · ${server.label} sessions`, (delta) => {
+        const current = this.serverPages.get(key) ?? 0;
+        this.serverPages.set(key, Math.max(0, current + delta));
+        this.applyPresentation();
+      });
+      body.append(element("div", "session-grid"), pager.el);
       section.append(header, element("p", "failure"), body);
-      previous = { el: section, body, toggle, key, hasError: false, sessions: [] };
+      previous = { el: section, body, toggle, pager, key, label: server.label, hasError: false, sessions: [] };
     }
     const status = previous.el.querySelector<HTMLElement>(".server-status")!;
     status.textContent = server.status === "ok" ? String(server.sessions.length) : "Unavailable"; status.className = `server-status status-${server.status}`;
@@ -1704,8 +1895,12 @@ export class Dashboard {
       if (this.listMode === "recent") {
         return this.recentAt(b.draftScope) - this.recentAt(a.draftScope) || compareSessionNames(a, b);
       }
-      if (this.listMode === "output") return (knownOutputTime(b.outputActivity, now) ?? 0) - (knownOutputTime(a.outputActivity, now) ?? 0) || compareSessionNames(a, b);
-      return Number(this.isFavorite(b.draftScope)) - Number(this.isFavorite(a.draftScope)) || compareSessionNames(a, b);
+      const favoriteDiff = Number(this.isFavorite(b.draftScope)) - Number(this.isFavorite(a.draftScope));
+      if (favoriteDiff !== 0) return favoriteDiff;
+      if (this.sortMode === "output") {
+        return (knownOutputTime(b.outputActivity, now) ?? 0) - (knownOutputTime(a.outputActivity, now) ?? 0) || compareSessionNames(a, b);
+      }
+      return compareSessionNames(a, b);
     }).map(session => ({ el: this.renderSession(session), session }));
     reconcileChildren(grid, sessions.length ? sessions.map(item => item.el) : [element("p", "empty", "No live sessions")]);
     const result = { ...previous, hasError: !!server.error, sessions };
@@ -1986,6 +2181,8 @@ export class Dashboard {
     if (!listeners) { listeners = new Set(); this.previewSnapshotListeners.set(session.draftScope, listeners); }
     listeners.add(onSnapshot);
     const cached = this.previewSnapshots.get(session.draftScope); if (cached) onSnapshot(cached);
+    let staggerTimer: number | undefined;
+    let resolveStagger: (() => void) | undefined;
     const observer = new IntersectionObserver(entries => {
       if (!entries.some(entry => entry.isIntersecting) || document.visibilityState !== "visible") return;
       observer.disconnect();
@@ -1995,7 +2192,11 @@ export class Dashboard {
         if (document.visibilityState !== "visible" || !bounds.width || bounds.bottom < 0 || bounds.top > window.innerHeight) { observer.observe(rowScreen); return; }
         // One passive capture at a time, and below the server's two-per-second
         // budget: on a slow link, captures never pile up behind each other.
-        await Promise.all([load(), new Promise<void>(resolve => window.setTimeout(resolve, 550))]);
+        const stagger = new Promise<void>(resolve => {
+          resolveStagger = resolve;
+          staggerTimer = window.setTimeout(() => { staggerTimer = undefined; resolveStagger = undefined; resolve(); }, 550);
+        });
+        await Promise.all([load(), stagger]);
       });
     });
     if (passive) observer.observe(rowScreen);
@@ -2007,7 +2208,19 @@ export class Dashboard {
     const paletteSubscription = this.preferences.subscribe(snapshot => {
       if (snapshot.preferences.theme !== theme) { theme = snapshot.preferences.theme; if (preview) { paint(screen); paint(rowScreen); if (modalScreen) paint(modalScreen); } }
     });
-    const dispose = (): void => { disposed = true; observer.disconnect(); listeners?.delete(onSnapshot); if (!listeners?.size) this.previewSnapshotListeners.delete(session.draftScope); document.removeEventListener("visibilitychange", resumeObservation); paletteSubscription.dispose(); controller?.abort(); dialog?.close(); dialog?.remove(); };
+    const dispose = (): void => {
+      disposed = true;
+      if (staggerTimer !== undefined) { window.clearTimeout(staggerTimer); staggerTimer = undefined; }
+      resolveStagger?.(); resolveStagger = undefined;
+      observer.disconnect();
+      listeners?.delete(onSnapshot);
+      if (!listeners?.size) this.previewSnapshotListeners.delete(session.draftScope);
+      document.removeEventListener("visibilitychange", resumeObservation);
+      paletteSubscription.dispose();
+      controller?.abort();
+      dialog?.close();
+      dialog?.remove();
+    };
     return { el: block, rowButton, load, dispose };
   }
   private renderSession(session: DashboardSession, cache = this.sessionNodes, prefix = ""): HTMLElement {
@@ -2141,6 +2354,7 @@ export class Dashboard {
       const reloadAlias = editors.querySelector('[data-reload="true"]') !== null;
       if ((nextAliases !== aliasVersion || reloadAlias) && (reloadAlias || (!hasDraft(editors) && (!editors.contains(document.activeElement) || editors.querySelector('[data-saved="true"]'))))) {
         aliasVersion = nextAliases;
+        for (const oldForm of Array.from(editors.querySelectorAll("form"))) oldForm.replaceChildren();
         editors.replaceChildren(this.renderAliasEditor(session, session.aliases[0], () => session));
       }
       const nextActions = JSON.stringify(session.unified ?? null);
@@ -2153,6 +2367,8 @@ export class Dashboard {
       }
       const primary = open.querySelector<HTMLAnchorElement>("a.action-unified-open");
       if (primary) primary.href = unifiedTerminalURL(window.location.href, session.handles.control, session, undefined, this.scrollbackRows);
+      const adoptLink = open.querySelector<HTMLAnchorElement>("a.action-unified-adopt");
+      if (adoptLink) adoptLink.href = unifiedAdoptURL(window.location.href, session, this.scrollbackRows);
       const action = open.querySelector<HTMLElement>(".session-open-action");
       if (action) { action.title = `Open ${session.name}`; action.setAttribute("aria-label", action.title); }
     };
@@ -2170,7 +2386,16 @@ export class Dashboard {
     update(session);
     // The row cache owns the disposer: a removed row is disposed and dropped
     // with its cache entry, and destroy() disposes the rows still cached.
-    const dispose = (): void => { preview.dispose(); aliasDialog.close(); aliasDialog.remove(); };
+    const dispose = (): void => {
+      preview.dispose();
+      aliasDialog.close();
+      // Detach form inputs before dropping the dialog so Chromium's AutofillAgent
+      // holding the last-edited input cannot keep this detached card alive.
+      for (const form of Array.from(editors.querySelectorAll("form"))) form.replaceChildren();
+      editors.replaceChildren();
+      aliasDialog.replaceChildren();
+      aliasDialog.remove();
+    };
     cache.set(session.draftScope, { el: article, update, dispose, current: () => session });
     return article;
   }
@@ -2199,24 +2424,32 @@ export class Dashboard {
     status.setAttribute("aria-label", reason);
   }
 
-  private createOpenAction(session: DashboardSession, state: "open" | "adoptable", status: HTMLElement, currentSession = () => session): HTMLAnchorElement | HTMLButtonElement {
-    const action = state === "open" ? element("a", "action session-open-action action-unified-open") : element("button", "action session-open-action action-unified-adopt");
+  private createOpenAction(session: DashboardSession, state: "open" | "adoptable", status: HTMLElement, currentSession = () => session): HTMLAnchorElement {
+    const action = element("a", state === "open" ? "action session-open-action action-unified-open" : "action session-open-action action-unified-adopt");
     const icon = document.createElementNS("http://www.w3.org/2000/svg", "svg");
     icon.setAttribute("viewBox", "0 0 20 20"); icon.setAttribute("aria-hidden", "true"); icon.setAttribute("focusable", "false");
     const path = document.createElementNS(icon.namespaceURI, "path");
     path.setAttribute("d", "M3 3.5h14v13H3z M6 7l3 3-3 3 M11 13h3"); icon.append(path);
     action.append(icon, element("span", undefined, "Open"));
     action.title = `Open ${session.name}`; action.setAttribute("aria-label", `Open ${session.name}`);
-    if (action instanceof HTMLAnchorElement) {
+    if (state === "open") {
       action.href = unifiedTerminalURL(window.location.href, session.handles.control, session, undefined, this.scrollbackRows);
       action.addEventListener("click", event => {
         if (!event.isTrusted || !action.isConnected || this.landingActionPending) { event.preventDefault(); return; }
         const current = currentSession();
-        action.href = unifiedTerminalURL(window.location.href, current.handles.control, current, this.stageSessionIdentity(current), this.scrollbackRows);
+        const modified = event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0;
+        action.href = unifiedTerminalURL(window.location.href, current.handles.control, current, modified ? undefined : this.stageSessionIdentity(current), this.scrollbackRows);
       });
     } else {
-      action.type = "button";
-      action.addEventListener("click", event => { if (event.isTrusted && action.isConnected) void this.adoptAndAssign(currentSession(), action, status); });
+      action.href = unifiedAdoptURL(window.location.href, session, this.scrollbackRows);
+      action.addEventListener("click", event => {
+        if (!event.isTrusted || !action.isConnected) { event.preventDefault(); return; }
+        const current = currentSession();
+        action.href = unifiedAdoptURL(window.location.href, current, this.scrollbackRows);
+        if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0) return;
+        event.preventDefault();
+        void this.adoptAndAssign(current, action, status);
+      });
     }
     return action;
   }
@@ -2250,7 +2483,7 @@ export class Dashboard {
     form.append(label, save);
     if (alias) { const clear = element("button", "alias-clear dashboard-icon-button", "×"); clear.type = "button"; clear.title = "Clear alias"; clear.setAttribute("aria-label", `Clear alias for ${session.name}`); clear.addEventListener("click", () => void this.mutate(currentSession(), alias, undefined, form)); form.append(clear); }
     form.addEventListener("submit", event => { event.preventDefault(); void this.mutate(currentSession(), alias, input.value, form); });
-    input.addEventListener("input", () => { delete form.dataset.reload; });
+    input.addEventListener("input", clearAliasReloadFlag);
     const status = element("output", "alias-status"); status.setAttribute("role", "status"); status.setAttribute("aria-live", "polite"); form.append(status);
     return form;
   }
@@ -2269,6 +2502,7 @@ export class Dashboard {
           const current = this.renderAliasEditor(session, result.current, () => this.inventory?.realms.flatMap(realm => realm.servers.flatMap(server => server.sessions)).find(item => item.draftScope === session.draftScope) ?? session);
           current.querySelector<HTMLElement>(".alias-status")!.textContent = result.message;
           form.replaceWith(current);
+          form.replaceChildren();
           await this.refresh("mutation");
           const shownStatus = row?.querySelector<HTMLElement>(".alias-status");
           if (shownStatus) shownStatus.textContent = result.message;

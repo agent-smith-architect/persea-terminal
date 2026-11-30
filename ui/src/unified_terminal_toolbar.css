@@ -299,10 +299,24 @@ button[data-copy-state="failed"] {
    controls and their constant geometry. */
 @media (pointer: fine), (pointer: none) {
   /* On live panes, the folded toolbar owns the session chip and gets the full
-     header width minus a slim left indicator slot. Non-live panes keep their
-     outer header text readable without an active toolbar competing for room. */
-  .ws-cell[data-ws-state="live"] .ws-cell__header { padding-right: calc(100% - 1.1rem); }
-  .ws-cell[data-ws-state="live"] .ws-cell__mount .persea-unified-toolbar { width: calc(100% - 1.1rem); }
+     header width minus a clean left indicator gutter for the designated dot.
+     Non-live panes keep their outer header text readable without an active
+     toolbar competing for room. */
+  .ws-cell[data-ws-state="live"] .ws-cell__header {
+    box-sizing: border-box;
+    height: 2.75rem;
+    min-height: 2.75rem;
+    padding: 0 0.55rem;
+  }
+  .ws-cell[data-ws-state="live"] .ws-cell__mount .persea-unified-terminal .persea-unified-toolbar,
+  .ws-cell[data-ws-state="live"] .ws-cell__mount .persea-unified-terminal[data-theme] .persea-unified-toolbar {
+    left: 1.35rem;
+    right: 0.25rem;
+    width: auto;
+    height: 2.75rem;
+    padding: 0 0.2rem;
+    background: transparent;
+  }
   .ws-cell .ws-cell__mount .persea-unified-toolbar button.persea-unified-tag { min-width: 0; max-width: none; }
   /* the Paste slot is a fixed box now (it has to hold "Copied ✓"), so
      a cell's bar trims both fixed boxes to what their widest word needs at
@@ -314,6 +328,14 @@ button[data-copy-state="failed"] {
   .ws-cell__mount .persea-unified-terminal .persea-unified-identity {
     position: static;
     z-index: 1;
+  }
+}
+@media (pointer: fine) {
+  .ws-cell .ws-cell__mount .persea-unified-toolbar button.persea-unified-tag {
+    box-sizing: border-box;
+    min-height: 36px;
+    height: 36px;
+    padding: 0.15rem 0.5rem;
   }
 }
 .persea-unified-toolbar button.persea-unified-explainer-info {
@@ -457,9 +479,12 @@ button[data-copy-state="failed"] {
        horizontal box width so 110x33 never clips and Copy/Copied never shift
        neighbors. */
     .persea-unified-toolbar button.persea-unified-tag {
+      box-sizing: border-box;
       min-width: 44px;
+      height: 44px;
       max-width: none;
       flex: 1 1 auto;
+      padding: 0.15rem 0.4rem;
     }
     .persea-unified-toolbar .persea-unified-toolbar__controls > button:not(.persea-unified-fit-hint) {
       box-sizing: border-box;

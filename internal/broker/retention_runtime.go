@@ -1357,6 +1357,7 @@ func (runtime *retentionTrialRuntime) processGeometry(command *retentionCommand)
 		}
 		return
 	}
+	pane.modes.noteGeometryChange()
 	runtime.publishEnvelope(&retentionEnvelope{
 		feed: &retentionFeed{
 			key: command.key, start: record.Start, end: record.End,

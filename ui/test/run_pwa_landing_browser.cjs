@@ -389,7 +389,7 @@ const STATE_EXPRESSION = `(() => {
     actionTag: action ? action.tagName : null,
     actionHref: action && action.tagName === "A" ? action.getAttribute("href") : null,
     actionAria: action ? action.getAttribute("aria-label") : null,
-    actionDisabled: action ? Boolean(action.disabled) : null,
+    actionDisabled: action ? Boolean(action.disabled || action.getAttribute("aria-disabled") === "true" || action.dataset.busy === "true") : null,
     actionBox: box ? { x: box.x, y: box.y, width: box.width, height: box.height } : null,
     interactiveCount: interactive.length,
     dedicatedLandingAction: Boolean(action && action.textContent.trim() === "Open" && action.closest(".session-row-actions")),
@@ -952,7 +952,7 @@ async function main() {
         await page.seed([[MEMORY_KEY, memoryRecord(REMEMBERED.scope, REMEMBERED.name, Date.now() - 60_000)]]);
         await page.goto(`${stack.origin}/`);
         state = await page.state();
-        assert(state.actionTag === "BUTTON", `an adoptable session's resume action is ${state.actionTag}, not a button`);
+        assert(state.actionTag === "A" && String(state.actionHref).includes("adopt=1"), `an adoptable session's resume action is ${state.actionTag}, not an adopt anchor`);
         const point = at(state.actionBox);
         const adoptTargetsBefore = await page.targetCount();
         step("F4 adoptable: first trusted tap");
@@ -982,7 +982,7 @@ async function main() {
         await page.seed([[MEMORY_KEY, memoryRecord(REMEMBERED.scope, REMEMBERED.name, Date.now() - 60_000)]]);
         await page.goto(`${stack.origin}/`);
         state = await page.state();
-        assert(state.actionTag === "BUTTON", "the mid-flight case did not render an adoptable card");
+        assert(state.actionTag === "A" && String(state.actionHref).includes("adopt=1"), "the mid-flight case did not render an adoptable card");
         const slowPoint = at(state.actionBox);
         step("F4 mid-flight refresh: tap, then refresh while the adoption is open");
         await page.tapAt(slowPoint);
@@ -1433,7 +1433,7 @@ async function main() {
           panel: true,
           createForms: panel.querySelectorAll("form.workspace-panel__create").length,
           nameFields: panel.querySelectorAll("[aria-label='New workspace name']").length,
-          sessionPickers: panel.querySelectorAll("[aria-label='First workspace session']").length,
+          sessionPickers: panel.querySelectorAll(".workspace-panel__extras-grid input[type='checkbox']").length,
           submits: panel.querySelectorAll("form.workspace-panel__create button[type='submit']").length,
           noticeText: notice ? notice.textContent.trim() : null,
           records: Array.from(panel.querySelectorAll("[data-workspace-id]")).map((item) => item.dataset.workspaceId),
@@ -1470,7 +1470,7 @@ async function main() {
         const seen = await settled(desktop);
         assert(seen && seen.panel, "the desktop dashboard rendered no Workspaces panel");
         assert(seen.noticeText === null, `the desktop path must be unchanged, saw the phone notice: ${JSON.stringify(seen.noticeText)}`);
-        assert(seen.createForms === 1 && seen.nameFields === 1 && seen.sessionPickers === 1 && seen.submits === 1,
+        assert(seen.createForms === 1 && seen.nameFields === 1 && seen.sessionPickers >= 1 && seen.submits === 1,
           `the desktop create affordance changed: ${JSON.stringify(seen)}`);
         assert(seen.records.length === 1, `the saved record must stay listed on the desktop: ${JSON.stringify(seen.records)}`);
       } finally { await desktop.close(); }

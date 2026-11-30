@@ -28,11 +28,22 @@ func (s *Server) adopt(writer *lockedWriter, ctrl proto.Control) {
 		refuse("not_permitted")
 		return
 	}
+	if ctrl.Authority != nil {
+		server, err := s.configured(ctrl.Authority)
+		if err != nil || server.Label != ctrl.ServerLabel || ctrl.Authority.SessionID != ctrl.SessionID {
+			refuse("session_gone")
+			return
+		}
+		if _, err := revalidate(s.config.Realm, server, *ctrl.Authority); err != nil {
+			refuse("session_gone")
+			return
+		}
+	}
 	historyRows := proto.AdoptionHistoryMaxRows
 	if ctrl.HistoryRows != nil {
 		historyRows = *ctrl.HistoryRows
 	}
-	adoption, err := s.unified.AdoptSession(context.Background(), ctrl.SessionID, historyRows)
+	adoption, err := s.unified.AdoptSessionWithAuthority(context.Background(), ctrl.SessionID, historyRows, ctrl.Authority)
 	if err != nil {
 		refuse(adoptRefusalCode(err))
 		return

@@ -300,10 +300,14 @@ func DecodeClientControl(payload []byte) (Control, error) {
 	case "adopt":
 		allowed["server_label"], allowed["session_id"] = true, true
 		allowed["history_rows"] = true
+		allowed["authority"] = true
 		// Whether the session exists, is eligible, or has slots is the broker's
 		// judgement and arrives as a typed refusal.
 		if c.ServerLabel == "" || c.SessionID == "" || c.HistoryRows != nil && (*c.HistoryRows < 0 || *c.HistoryRows > AdoptionHistoryMaxRows) {
 			return Control{}, fmt.Errorf("invalid adopt")
+		}
+		if c.Authority != nil && (!c.Authority.Valid() || c.Authority.Server != c.ServerLabel || c.Authority.SessionID != c.SessionID) {
+			return Control{}, fmt.Errorf("invalid adopt authority")
 		}
 	case "refit":
 		allowed["authority"], allowed["cols"], allowed["rows"], allowed["id"] = true, true, true, true

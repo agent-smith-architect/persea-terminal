@@ -2,19 +2,27 @@ import type { DashboardInventory, DashboardSession, DraftScopeResolution } from 
 import type { SessionDiscovery } from "./session_discovery";
 import { sessionScopeIdentity, type LastSessionRecord } from "./session_memory";
 
-export const RECENT_SESSION_COUNT_KEY = "persea-terminal.recent-sessions.v1";
-export const RECENT_SESSION_COUNTS = [0, 3, 5, 8] as const;
-export type RecentSessionCount = typeof RECENT_SESSION_COUNTS[number];
+export const RECENT_PAGE_SIZE = 3;
+export const SESSION_PAGE_SIZE = 10;
 
-export function readRecentSessionCount(storage: Pick<Storage, "getItem">): RecentSessionCount {
-  try {
-    const raw = storage.getItem(RECENT_SESSION_COUNT_KEY);
-    return RECENT_SESSION_COUNTS.find(count => raw === String(count)) ?? 3;
-  } catch { return 3; }
+export function totalPageCount(totalItems: number, pageSize: number): number {
+  if (!Number.isSafeInteger(totalItems) || totalItems <= 0 || !Number.isSafeInteger(pageSize) || pageSize <= 0) {
+    return 1;
+  }
+  return Math.ceil(totalItems / pageSize);
 }
 
-export function saveRecentSessionCount(storage: Pick<Storage, "setItem">, count: RecentSessionCount): boolean {
-  try { storage.setItem(RECENT_SESSION_COUNT_KEY, String(count)); return true; } catch { return false; }
+export function clampPage(page: number, totalItems: number, pageSize: number): number {
+  const pages = totalPageCount(totalItems, pageSize);
+  if (!Number.isSafeInteger(page) || page <= 0) return 0;
+  return Math.min(page, pages - 1);
+}
+
+export function paginateItems<T>(items: readonly T[], page: number, pageSize: number): readonly T[] {
+  if (items.length === 0 || !Number.isSafeInteger(pageSize) || pageSize <= 0) return [];
+  const safePage = clampPage(page, items.length, pageSize);
+  const start = safePage * pageSize;
+  return items.slice(start, start + pageSize);
 }
 
 // A remembered name is only a lookup hint. The resulting row, handle and staged
@@ -25,9 +33,9 @@ export function recentSessionResolution(inventory: DashboardInventory, scope: st
   if (exact.length === 1) return { kind: "found", session: exact[0] };
   if (exact.length > 1) return { kind: "ambiguous" };
   const identity = sessionScopeIdentity(scope);
-if (!identity || !name) return { kind: "missing" };
+  if (!identity || !name) return { kind: "missing" };
   const named = sessions.filter(session => session.realm === identity.realm && session.server === identity.server && session.name === name);
-if (named.length === 1) return { kind: "found", session: named[0] };
+  if (named.length === 1) return { kind: "found", session: named[0] };
   return { kind: named.length > 1 ? "ambiguous" : "missing" };
 }
 

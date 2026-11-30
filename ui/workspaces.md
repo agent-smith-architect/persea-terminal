@@ -33,11 +33,12 @@ Each saved workspace card on the dashboard **Workspaces** tab renders a
 miniature layout diagram, its pane count, and passive availability exceptions
 derived from the already-loaded session inventory (without extra polling).
 
-- **Multi-session builder (desktop):** choose a name, pick a primary session,
-  optionally check up to five additional sessions, select a starter layout
-  preset (such as **Main + stack**, **Side by side**, or grid arrangements),
-  and preview the labeled layout diagram before saving. After creation, an
-  inline **Open** link opens the new workspace directly.
+- **Multi-session builder (desktop):** choose a name, check 1 to 6 sessions
+  directly from the unified checkbox list (ordered by latest output first and
+  showing aliases alongside tmux names), choose a starter layout preset once
+  two or more sessions are selected (such as **Main + stack**, **Side by side**,
+  or grid arrangements), and preview the labeled layout diagram before saving.
+  After creation, an inline **Open** link opens the new workspace directly.
 - **Manage disclosure:** reveals member session details, inline rename, desktop
   duplication, and deletion. Deletion requires confirming the workspace name and
   removes only the saved layout — it never closes any tmux session.

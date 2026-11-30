@@ -32,6 +32,7 @@ type unifiedDevBirth struct {
 	committed          bool
 	aborted            bool
 	excludedPreHistory bool
+	adoptedHistoryRows int
 	rotation           *unifiedRotationPending
 }
 

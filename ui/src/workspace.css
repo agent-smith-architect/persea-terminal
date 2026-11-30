@@ -142,8 +142,8 @@ body.ws-document[data-ws-theme="catppuccin-mocha"] {
  * in the DOM for selection-preservation and semantics). Non-live panes keep
  * their full visible header text. */
 @media (pointer: fine), (pointer: none) {
-  .ws-cell__header { flex-wrap: nowrap; min-height: 2.75rem; }
-  .ws-cell[data-ws-state="live"]:has(.persea-unified-toolbar) .ws-cell__header { padding-right: calc(100% - 1.1rem); }
+  .ws-cell__header { box-sizing: border-box; flex-wrap: nowrap; min-height: 2.75rem; }
+  .ws-cell[data-ws-state="live"]:has(.persea-unified-toolbar) .ws-cell__header { height: 2.75rem; padding: 0 .55rem; }
   .ws-cell__name, .ws-cell__hint, .ws-cell__scope { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .ws-cell__scope { flex: 1 1 0; }
   .ws-cell[data-ws-state="live"]:has(.persea-unified-toolbar) .ws-cell__name,
@@ -169,7 +169,7 @@ body.ws-document[data-ws-theme="catppuccin-mocha"] {
   .ws-cell__mount .persea-unified-toolbar {
     position: absolute; top: -2.75rem; right: .25rem; z-index: 8;
     box-sizing: border-box; width: min(17.5rem, 72%); height: 2.75rem; min-height: 0;
-    gap: .25rem; padding: .1rem .2rem; border: 0; background: transparent;
+    gap: .25rem; padding: 0 .2rem; border: 0; background: transparent;
   }
   .ws-cell__mount .persea-unified-geometry { display: none; }
   .ws-cell__mount .persea-unified-toolbar button.persea-unified-fit-hint { display: none; }
@@ -183,7 +183,6 @@ body.ws-document[data-ws-theme="catppuccin-mocha"] {
     max-width: 100%;
   }
   .ws-cell__mount .persea-unified-toolbar button.persea-unified-tag { flex: 0 1 auto; min-width: 2.5rem; max-width: 7rem; }
-  .ws-cell__mount .persea-unified-tag__alias { display: none; }
   .ws-cell__mount .persea-unified-toolbar__controls { flex: 0 0 auto; justify-content: flex-end; gap: .2rem; }
   .ws-cell__mount .persea-unified-toolbar button { min-width: 36px; min-height: 44px; padding: .1rem .3rem; }
   .ws-cell__mount .persea-unified-toolbar button.persea-unified-fit-height,

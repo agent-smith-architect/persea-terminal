@@ -1344,6 +1344,62 @@ async function runMobilePhoneChrome(cdp, report, failures) {
   await emulateCoarsePointer(cdp, false);
 }
 
+async function runStickyScrollWhileStreaming(cdp, report, failures) {
+  const note = (message, detail) => failures.push(`sticky-scroll-streaming: ${message}: ${JSON.stringify(detail)}`);
+  await cdp.send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 800, deviceScaleFactor: 1, mobile: false });
+  await delay(150);
+
+  // 1. Boot with initial backlog BEFORE MODE arrives: sticks to bottom.
+  const init = await evaluate(cdp, "window.__harness.bootStreamingBacklog(120)");
+  if (init.verticalRange <= 0 || init.scrollTop < init.verticalRange - 2) {
+    note("initial backlog load did not stick to bottom", init);
+  }
+  await evaluate(cdp, `(() => { window.__harness.pushLiveNoSettle(40, "BURST-A"); })()`);
+  const afterSticky = await evaluate(cdp, "window.__harness.settleAndState()");
+  if (afterSticky.verticalRange <= init.verticalRange || afterSticky.scrollTop < afterSticky.verticalRange - 2) {
+    note("sticky-bottom did not follow incoming backlog while at bottom", { init, afterSticky });
+  }
+
+  // 2. Scroll UP while backlog chunks + MODE + LIVE chunks continue streaming:
+  // scrollTop must NOT be yanked back to the bottom!
+  const targetTop = Math.max(40, Math.round(afterSticky.verticalRange * 0.25));
+  await evaluate(cdp, `(() => {
+    window.__harness.pushLiveNoSettle(60, "BURST-B1");
+    window.__harness.userScrollTo(${targetTop});
+    window.__harness.pushLiveNoSettle(60, "BURST-B2");
+    window.__harness.pushLiveNoSettle(60, "BURST-B3");
+    window.__harness.finishBacklogMode();
+    window.__harness.pushLiveNoSettle(40, "LIVE-AFTER-MODE");
+  })()`);
+  const afterScrollUp = await evaluate(cdp, "window.__harness.settleAndState()");
+  if (afterScrollUp.verticalRange <= afterSticky.verticalRange) {
+    note("scroll range did not grow as backlog and live chunks streamed", { afterSticky, afterScrollUp });
+  }
+  if (Math.abs(afterScrollUp.scrollTop - targetTop) > 25) {
+    note("scrolling up while content was loading snapped back toward bottom", { targetTop, scrollTop: afterScrollUp.scrollTop, verticalRange: afterScrollUp.verticalRange });
+  }
+
+  // 3. Scrolling back to bottom re-arms sticky-bottom for subsequent output!
+  await evaluate(cdp, `window.__harness.userScrollTo(${afterScrollUp.verticalRange})`);
+  await evaluate(cdp, `window.__harness.pushLiveNoSettle(35, "LIVE-REARMED")`);
+  const afterRearm = await evaluate(cdp, "window.__harness.settleAndState()");
+  if (afterRearm.verticalRange <= afterScrollUp.verticalRange || afterRearm.scrollTop < afterRearm.verticalRange - 2) {
+    note("scrolling back to bottom did not re-arm sticky-bottom", { afterScrollUp, afterRearm });
+  }
+  report.stickyScrollWhileStreaming = { initRange: init.verticalRange, targetTop, keptTop: afterScrollUp.scrollTop, rearmedTop: afterRearm.scrollTop, rearmedRange: afterRearm.verticalRange };
+}
+
+async function runRichTextCopy(cdp, report, failures) {
+  const note = (message, detail) => failures.push(`rich-text-copy: ${message}: ${JSON.stringify(detail)}`);
+  const result = await evaluate(cdp, "window.__harness.testRichCopy()");
+  if (!result.usedWrite) note("copyLiveSelection did not use navigator.clipboard.write with ClipboardItem", result);
+  if (result.capturedPlain !== "GREEN_BOLD RGB_ORANGE") note("plain text mismatch", result);
+  if (!result.capturedHtml.includes("<pre style=") || !result.capturedHtml.includes("font-family:") || !result.capturedHtml.includes("font-weight:700") || !result.capturedHtml.includes("#ff8040")) {
+    note("rich HTML copy lost font, bold, or RGB color styling", result);
+  }
+  report.richTextCopy = { plain: result.capturedPlain, htmlLength: result.capturedHtml.length };
+}
+
 async function main() {
   childProcess.execFileSync(path.join(UI, "node_modules/.bin/esbuild"), [
     path.join(UI, "test/unified_scroll_geometry_browser_harness.ts"),
@@ -1438,6 +1494,8 @@ async function main() {
     await runMobileComposerDock(cdp, report, failures);
     await runComposerImageInsert(cdp, report, failures);
     await runMobilePhoneChrome(cdp, report, failures);
+    await runStickyScrollWhileStreaming(cdp, report, failures);
+    await runRichTextCopy(cdp, report, failures);
   } finally {
     cdp?.close();
     chrome.kill("SIGKILL");

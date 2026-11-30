@@ -46,12 +46,18 @@ must not make a freshly selected four-hour duration read as five hours.
 
 ## Copying and importing
 
-- Persea's terminal Copy writes to the device clipboard and independently adds
-  a recent shared item. A shared-store outage must not prevent a successful
-  local copy. Feedback distinguishes the two outcomes.
-- A trusted browser Copy of selected text in Persea's terminal, frozen
-  selection, composer, or Clipboard editor also shares that text. Ctrl+C
-  without a selection retains its terminal interrupt behavior.
+- Persea's terminal Copy writes both rich HTML (`text/html` preserving active
+  terminal foreground/background colors, bold, dim, italic, underline,
+  strikethrough, inverse, and monospace styling) and plain text (`text/plain`)
+  to the local device clipboard for live and frozen Select copies, falling back
+  to `writeText` when `ClipboardItem` is unavailable, while independently
+  storing plain text in the shared clipboard. A shared-store outage must not
+  prevent a successful local copy. Feedback distinguishes the two outcomes.
+- A trusted browser Copy (`Cmd+C`/`Ctrl+C` with a selection) in Persea's
+  terminal or frozen selection populates both `text/html` and `text/plain` on
+  the clipboard event and shares the plain text (composer and Clipboard editor
+  copies remain plain text). Ctrl+C without a selection retains its terminal
+  interrupt behavior.
 - Copying outside Persea is pasted directly into a terminal with the central
   **Paste from this device** action at the top of Clipboard (or saved to the
   shared store without pasting via **Save from device**; on the Dashboard, the

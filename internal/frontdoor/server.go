@@ -1332,10 +1332,11 @@ func adoptSessionStatus(code string) int {
 // secure() chain before this runs.
 func (s *Server) adoptSession(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Realm       string `json:"realm"`
-		Server      string `json:"server"`
-		SessionID   string `json:"session_id"`
-		HistoryRows *int   `json:"history_rows"`
+		Realm       string           `json:"realm"`
+		Server      string           `json:"server"`
+		SessionID   string           `json:"session_id"`
+		HistoryRows *int             `json:"history_rows"`
+		Authority   *proto.Authority `json:"authority"`
 	}
 	if decodeAliasRequest(r, &req) != nil {
 		http.Error(w, "invalid adoption request", http.StatusBadRequest)
@@ -1353,7 +1354,11 @@ func (s *Server) adoptSession(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid adoption request", http.StatusBadRequest)
 		return
 	}
-	code, err := requestRealmAdoption(realm, req.Server, req.SessionID, req.HistoryRows)
+	if req.Authority != nil && (!req.Authority.Valid() || req.Authority.Realm != req.Realm || req.Authority.Server != req.Server || req.Authority.SessionID != req.SessionID) {
+		http.Error(w, "invalid adoption request", http.StatusBadRequest)
+		return
+	}
+	code, err := requestRealmAdoption(realm, req.Server, req.SessionID, req.HistoryRows, req.Authority)
 	if err != nil {
 		logRequestIngress(r, "adopt_unreachable")
 		http.Error(w, "the realm broker is unreachable", http.StatusServiceUnavailable)
@@ -1374,7 +1379,7 @@ func (s *Server) adoptSession(w http.ResponseWriter, r *http.Request) {
 // requestRealmAdoption returns an empty code on success, or the broker's
 // refusal code. A transport or protocol failure is an error, never a silent
 // refusal.
-func requestRealmAdoption(realm config.Realm, server, sessionID string, historyRows *int) (string, error) {
+func requestRealmAdoption(realm config.Realm, server, sessionID string, historyRows *int, authority *proto.Authority) (string, error) {
 	c, err := dial(realm.Socket, realm.BrokerUID)
 	if err != nil {
 		return "", err
@@ -1383,7 +1388,7 @@ func requestRealmAdoption(realm config.Realm, server, sessionID string, historyR
 	if err = hello(c); err != nil {
 		return "", err
 	}
-	if err = writeControl(c, proto.Control{Type: "adopt", ServerLabel: server, SessionID: sessionID, HistoryRows: historyRows}); err != nil {
+	if err = writeControl(c, proto.Control{Type: "adopt", ServerLabel: server, SessionID: sessionID, HistoryRows: historyRows, Authority: authority}); err != nil {
 		return "", err
 	}
 	f, err := readControlFrame(c)

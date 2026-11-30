@@ -15,9 +15,12 @@ Keyboard navigation on the Sessions tab keeps common actions fast: pressing `/`
 focuses the filter input, `Enter` in the filter opens a sole matching session,
 and `Escape` clears a non-empty filter or closes the New session form.
 
-Every available session has the same terminal icon and Open control. An open
-session follows a normal same-tab link. An adoptable session performs its one
-adoption only after a trusted click, then opens in the same tab.
+Every available session has the same terminal icon and Open link. An open
+session follows a normal link (same-tab click, or right-click / modifier-click
+to open in a new tab or window). An adoptable session performs its one adoption
+only after a trusted same-tab click, and its link also supports opening in a
+new tab or window (landing on a focused confirmation card that never runs
+adoption passively on page load).
 
 Favorites and a preview are always available beside Open. A session's alias is
 its main title, with the tmux name in smaller text beside it. Without an alias,
@@ -30,25 +33,29 @@ There is no second information disclosure. A single-server user
 heading shows the user's display name; multiple servers retain their labels so
 the choice stays clear.
 
-Recent appears above the filter with the hint “Opened on this device”. It shows
-the three most recently opened sessions that are still running, newest first.
-Each uses the same row as the main list, including Preview, favorite, information,
-alias editing and Open. A session can appear in both places; each row keeps its
-own focus, open preview and alias draft during inventory refreshes. Recent uses
-the inventory and preview snapshots the list already loads.
+Recent appears above the filter with the hint “Opened on this device”. It pages
+through recently opened sessions that are still running (three per page, newest
+first) with compact inline page controls (`‹ 1 / N ›`) whenever more than three
+are live. Each uses the same row as the main list, including Preview, favorite,
+information, alias editing and Open. A session can appear in both places; each
+row keeps its own focus, open preview and alias draft during inventory refreshes.
+Recent uses the inventory and preview snapshots the list already loads.
 
-Settings has a Sessions card with “Recent sessions on the Sessions tab”: Off, 3,
-5 or 8. The choice takes effect immediately and is saved on this device. Off hides
-Recent. Default scrollback is in the same card. Refresh is the ↻ button beside the
-filter; the live count follows the All, Favorites and Recent filters.
+Settings has a Sessions card with Default scrollback (saved on this device).
+Refresh is the ↻ button beside the filter; the live count follows the All,
+Favorites and Recent filters.
 
-Output lists every live session with the latest output first in each server
-group; a session whose output time is unknown (absent, or in the future) comes
-last. It sorts the inventory the list already reads (every minute while visible,
-and on Refresh), so it adds no inventory requests or polling. A row that the new
-order brings into view loads its one preview, as when scrolling. A row whose
-alias editor is open keeps its place in the page while the other rows move
-around it, so the editor stays open and modal.
+By default (`Sort: Output`), each server group sorts favorites first, then
+sessions by latest output first (sessions whose output time is unknown — absent
+or in the future — sort last, with natural name tie-breaking). Clicking the
+inline **Sort: Output / Sort: Name** toggle switches between output order and
+natural name order (`session1`, `session2`, `session10`) without extra inventory
+requests. Server groups with more than 10 matching sessions paginate inline
+(10 per page with Prev/Next controls) while keeping any open alias dialog or
+in-flight adoption visible. A row that the new order brings into view loads its
+one preview, as when scrolling. A row whose alias editor is open keeps its
+place in the page while the other rows move around it, so the editor stays open
+and modal.
 
 Recent first looks for the exact session previously opened. After a restart, it
 can show a single running session with the same name in the same realm and server.
@@ -179,8 +186,11 @@ terminal commands. Preview reads do not attach, resize or send input.
 
 ## Shared favorites and device history
 
-All, Favorites, Recent and Output are presentation filters. In All, favorites sort first, then
-natural sorting handles names such as `session1`, `session2`, `session10`. Up to 128 favorites
+All, Favorites and Recent are presentation filters, paired with the Output/Name
+sort toggle. Favorites sort first within each server group; under Output sort
+(default), sessions order by latest output descending with natural name
+tie-breaking (`session1`, `session2`, `session10`), while Name sort orders by
+natural name directly. Up to 128 favorites
 are session identities persisted per authenticated operator through
 `/api/dashboard-preferences`, shared across that operator's devices. ETag/If-Match
 revision checks and intent rebasing preserve unrelated concurrent changes. The
@@ -209,11 +219,13 @@ entry prevents that alias from returning. At the store limit, a new alias
 replaces the oldest detached entry; running aliases are retained.
 
 The terminal tag and page title use the current alias from the session list.
-Opening the tag refreshes that list and shows a compact top bar with
-**Dashboard** and a collapsible **Session info** drawer (which holds alias
+Opening the tag refreshes that list and shows a compact top bar with a
+**Dashboard** link (supporting right-click / modifier-click open in new tab or
+window) and a collapsible **Session info** drawer (which holds alias
 editing and session facts; observe-only pages expand it by default). The alias
-leads the tag in bold; the tmux name follows on wide screens and is hidden on
-phones. Inside Session info, the compact Alias row shows the current name or
+leads the tag in bold alongside the muted tmux name — inline on wide screens and
+stacked compactly on narrow phones so the underlying tmux session name stays
+visible at all widths. Inside Session info, the compact Alias row shows the current name or
 None. Edit opens a field with Save, Clear when a name exists, and Cancel. Save
 or Cancel returns to the compact row. Revision conflicts preserve a draft and
 offer Reload saved alias. Name conflicts explain that another running session
@@ -238,8 +250,7 @@ report unavailable state and do not silently downgrade to device-only favorites.
 Recent remains device history, recorded only after an accepted terminal COMMIT.
 It keeps at most 32 records from the last 30 days. Each new history entry includes
 the session name so it can be found after a restart; earlier entries without a name
-can still match their exact identity. The section count is saved under
-`persea-terminal.recent-sessions.v1`.
+can still match their exact identity.
 Neither history nor favorites contain capability handles or terminal content;
 they grant no authority.
 

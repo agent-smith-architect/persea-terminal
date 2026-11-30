@@ -26,7 +26,7 @@ type KeyboardActivationState =
  * consumed. State retires only at an event boundary, never on a timer.
  */
 export function bindKeyboardActivationFence(
-  button: HTMLButtonElement,
+  button: HTMLElement,
   interactionGeneration: () => number,
 ): KeyboardActivationFence {
   const idle = Object.freeze({ kind: "idle" } as const);
@@ -228,7 +228,7 @@ function shown(element: Element): boolean {
  * The returned disposer retires both pointer and keyboard authority.
  */
 export function bindTapActivation(
-  button: HTMLButtonElement,
+  button: HTMLElement,
   activate: (event: Event) => void,
   restoreFocus: () => void,
   isLive: () => boolean,
@@ -236,6 +236,10 @@ export function bindTapActivation(
   repeat?: TapRepeat,
 ): () => void {
   type Capture = { generation: number; x: number; y: number; focus: Element | null; timer?: number; repeated?: boolean; again?: () => void };
+  const isAnchor = button instanceof HTMLAnchorElement;
+  const isDisabled = (): boolean => button instanceof HTMLButtonElement && button.disabled;
+  const isNativeAnchorGesture = (event: MouseEvent): boolean =>
+    isAnchor && (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey);
   const armedPointers = new Map<number, Capture>();
   const keyboardFence = bindKeyboardActivationFence(button, interactionGeneration);
   const retirePointer = (pointerId: number): void => {
@@ -246,7 +250,7 @@ export function bindTapActivation(
   };
   const cancelAll = (): void => { for (const id of armedPointers.keys()) retirePointer(id); };
   const repeatLive = (capture: Capture): boolean => {
-    return !!repeat && isLive() && repeat.isLive() && !document.hidden && button.isConnected && !button.disabled && shown(button)
+    return !!repeat && isLive() && repeat.isLive() && !document.hidden && button.isConnected && !isDisabled() && shown(button)
       && capture.generation === interactionGeneration() && document.activeElement === capture.focus;
   };
   const scheduleRepeat = (pointerId: number, capture: Capture, event: PointerEvent, delay: number): void => {
@@ -266,11 +270,11 @@ export function bindTapActivation(
     }, delay);
   };
   const onMouseDown = (event: MouseEvent): void => {
-    if (!event.isTrusted || !isLive()) return;
+    if (!event.isTrusted || !isLive() || isNativeAnchorGesture(event)) return;
     event.preventDefault();
   };
   const onPointerDown = (event: PointerEvent): void => {
-    if (!event.isTrusted || !isLive()) return;
+    if (!event.isTrusted || !isLive() || isNativeAnchorGesture(event)) return;
     if (repeat && (!event.isPrimary || event.button !== 0 || !repeat.isLive())) return;
     event.preventDefault();
     keyboardFence.revoke();
@@ -300,6 +304,9 @@ export function bindTapActivation(
     const capture = armedPointers.get(event.pointerId);
     if (capture && Math.hypot(event.clientX - capture.x, event.clientY - capture.y) > 8) cancelPointer(event);
   };
+  const suppressTouchGhostClick = (event: TouchEvent): void => {
+    if (event.isTrusted && event.cancelable) event.preventDefault();
+  };
   const onPointerUp = (event: PointerEvent): void => {
     onPointerMove(event);
     const capture = armedPointers.get(event.pointerId);
@@ -310,7 +317,15 @@ export function bindTapActivation(
     event.preventDefault();
     // A captured release reaches the pressed control even after it was
     // hidden or disabled, which a hit-tested release never did.
-    if (capture.repeated || !allowed || button.disabled || !shown(button)) return;
+    if (capture.repeated || !allowed || isDisabled() || !shown(button)) return;
+    // If activate() synchronously tears down and replaces this control (e.g.
+    // switching tabs inside TerminalKeysPanel), our normal touchend listener
+    // is disposed before the touch sequence's touchend fires, letting the
+    // browser synthesize a ghost click onto whatever control now occupies the
+    // tap coordinates. Retain a one-shot touchend suppressor across teardown.
+    if (event.pointerType === "touch") {
+      button.addEventListener("touchend", suppressTouchGhostClick, { once: true, passive: false });
+    }
     activate(event);
     restoreFocus();
   };
@@ -326,6 +341,10 @@ export function bindTapActivation(
     event.preventDefault();
   };
   const onClick = (event: MouseEvent): void => {
+    if (isAnchor) {
+      if (isNativeAnchorGesture(event)) return;
+      event.preventDefault();
+    }
     // A pointer click does not own (and must not consume) keyboard provenance.
     if (!event.isTrusted || event.detail !== 0) return;
     const keyboardAllowed = keyboardFence.acceptClick(event);
