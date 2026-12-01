@@ -14,8 +14,11 @@ export type UnifiedExplainerTopic = "copy" | "select" | "paste" | "fit" | "view"
 export type ScrollAnchor = Readonly<{
   bufferType: "normal" | "alternate";
   row: number;
+  absRow?: number;
   fraction: number;
   scalarRemainder: number;
+  inTopGutter?: boolean;
+  gutterTop?: number;
   following: boolean;
 }>;
 

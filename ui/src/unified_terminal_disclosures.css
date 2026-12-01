@@ -35,6 +35,19 @@
   font-weight: 600;
   line-height: 1;
 }
+.persea-unified-toolbar button.persea-unified-toolbar-paste,
+.persea-unified-toolbar button.persea-unified-quick-actions,
+.persea-unified-toolbar button.persea-unified-composer-toggle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.persea-unified-toolbar button > svg,
+.persea-unified-toolbar button .persea-unified-toolbar__word > svg {
+  display: block;
+  flex: none;
+  pointer-events: none;
+}
 .persea-unified-toolbar button.persea-unified-copy[data-select-state="selecting"],
 .persea-unified-toolbar button.persea-unified-view-disclosure[aria-expanded="true"],
 .persea-unified-toolbar button.persea-unified-quick-actions[aria-expanded="true"],
@@ -253,18 +266,26 @@
 }
 
 /* A workspace folds the real toolbar into the pane header. Keep its opened
-   popover above xterm's layered screen without changing either box. */
-.ws-cell:has(.persea-unified-view-popover:not([hidden])) {
-  z-index: 7;
+   popovers above xterm's layered screen without changing either box. */
+.ws-split:has(.persea-unified-view-popover:not([hidden])),
+.ws-track:has(.persea-unified-view-popover:not([hidden])),
+.ws-split:has(.persea-unified-identity__details:not([hidden])),
+.ws-track:has(.persea-unified-identity__details:not([hidden])),
+.ws-cell:has(.persea-unified-view-popover:not([hidden])),
+.ws-cell:has(.persea-unified-identity__details:not([hidden])) {
+  position: relative;
+  z-index: 25;
   overflow: visible;
 }
 .ws-cell .persea-unified-view-popover {
   width: min(22rem, calc(100% - 1rem), calc(100vw - 1rem));
 }
-.ws-cell:has(.persea-unified-view-popover:not([hidden])) .persea-unified-toolbar {
+.ws-cell:has(.persea-unified-view-popover:not([hidden])) .persea-unified-toolbar,
+.ws-cell:has(.persea-unified-identity__details:not([hidden])) .persea-unified-toolbar {
   z-index: 20 !important;
 }
-.ws-cell:has(.persea-unified-view-popover:not([hidden])) .persea-unified-xterm {
+.ws-cell:has(.persea-unified-view-popover:not([hidden])) .persea-unified-xterm,
+.ws-cell:has(.persea-unified-identity__details:not([hidden])) .persea-unified-xterm {
   z-index: 0;
 }
 

@@ -15,7 +15,11 @@ function isBlankInputPoint(body: HTMLElement, x: number, y: number): boolean {
     }
   }
   const row = target.closest<HTMLElement>(".persea-unified-select__row");
-  if (!row) return target === body;
+  if (!row) {
+    return target === body
+      || target.classList.contains("persea-unified-select__canvas")
+      || target.classList.contains("persea-unified-select__chunk");
+  }
   const walker = document.createTreeWalker(row, NodeFilter.SHOW_TEXT);
   let lastText: Text | undefined;
   for (let node = walker.nextNode(); node; node = walker.nextNode()) {

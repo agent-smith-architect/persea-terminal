@@ -115,11 +115,20 @@ export function renderTrimmedTerminalPreview(
   screen: HTMLElement,
   preview: Pick<SessionPreview, "rows" | "ansiRows">,
   palette: UnifiedTheme,
+  preserveScroll = false,
 ): void {
+  const previousTop = screen.scrollTop;
+  const previousLeft = screen.scrollLeft;
+  const wasAtBottom = !preserveScroll || screen.scrollHeight - screen.clientHeight - previousTop <= 2;
   let end = preview.rows.length;
   while (end > 1 && preview.rows[end - 1]!.trim() === "") end -= 1;
   renderTerminalPreview(screen, preview.rows.slice(0, end), preview.ansiRows.slice(0, end), palette);
-  screen.scrollTop = screen.scrollHeight;
+  if (wasAtBottom) {
+    screen.scrollTop = screen.scrollHeight;
+  } else {
+    screen.scrollTop = Math.min(previousTop, Math.max(0, screen.scrollHeight - screen.clientHeight));
+    screen.scrollLeft = previousLeft;
+  }
 }
 
 type Color = number | readonly [number, number, number];

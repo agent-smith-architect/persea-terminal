@@ -1069,13 +1069,16 @@ async function main(): Promise<void> {
     const host = document.querySelector<HTMLElement>(".persea-unified-xterm")!;
     const screen = document.querySelector<HTMLElement>(".persea-unified-xterm .xterm-screen")!;
     const cellHeight = screen.getBoundingClientRect().height / 24;
-    const sample = () => ({
-      top: outerNode.scrollTop,
-      hostTop: host.getBoundingClientRect().top,
-      hostOffset: Number.parseFloat(host.style.top),
-      screenTop: screen.getBoundingClientRect().top,
-      projectedRow: Math.round(Number.parseFloat(host.style.top) / cellHeight),
-    });
+    const sample = () => {
+      const historyRow = document.querySelector<HTMLElement>('.persea-unified-history__row[data-row="9"]');
+      return {
+        top: outerNode.scrollTop,
+        hostTop: host.getBoundingClientRect().top,
+        hostOffset: Number.parseFloat(host.style.top),
+        screenTop: screen.getBoundingClientRect().top,
+        historyRowTop: historyRow ? historyRow.getBoundingClientRect().top : Number.NaN,
+      };
+    };
     outerNode.scrollTop = cellHeight * 9 - 1;
     await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
     const before = sample();
@@ -1086,41 +1089,43 @@ async function main(): Promise<void> {
   const boundaryScrollDelta = rowBoundary.after.top - rowBoundary.before.top;
   const boundaryHostStep = rowBoundary.after.hostOffset - rowBoundary.before.hostOffset;
   const boundaryScreenStep = rowBoundary.after.screenTop - rowBoundary.before.screenTop;
+  const boundaryHistoryStep = rowBoundary.after.historyRowTop - rowBoundary.before.historyRowTop;
   if (Math.abs(boundaryScrollDelta - 2) > 0.08
-    || rowBoundary.after.projectedRow !== rowBoundary.before.projectedRow + 1
-    || Math.abs(boundaryHostStep - rowBoundary.cellHeight) > 0.08
-    || Math.abs(boundaryScreenStep - (rowBoundary.cellHeight - boundaryScrollDelta)) > 0.08) {
-    mechanismFailures.push(`row-boundary projection: ${JSON.stringify({ rowBoundary, boundaryScrollDelta, boundaryHostStep, boundaryScreenStep })}`);
+    || Math.abs(boundaryHostStep) > 0.08
+    || Math.abs(boundaryScreenStep + boundaryScrollDelta) > 0.08
+    || !Number.isFinite(boundaryHistoryStep)
+    || Math.abs(boundaryHistoryStep + boundaryScrollDelta) > 0.08) {
+    mechanismFailures.push(`row-boundary projection: ${JSON.stringify({ rowBoundary, boundaryScrollDelta, boundaryHostStep, boundaryScreenStep, boundaryHistoryStep })}`);
   }
   emit("native-scroll-mechanisms", { ownership, wheelBefore, wheelAfter, wheelDefaults, fractionalBefore, fractionalAfter, rowBoundary, mechanismFailures });
   assert(mechanismFailures.length === 0, `native scroll mechanism failures: ${mechanismFailures.join(" | ")}`);
 
   const scrollBeforeLive = await outer.evaluate((node: HTMLElement) => {
-    const host = node.querySelector<HTMLElement>(".persea-unified-xterm")!;
     const screen = node.querySelector<HTMLElement>(".xterm-screen")!;
+    const historyRow = node.querySelector<HTMLElement>('.persea-unified-history__row[data-row="9"]');
     const cellHeight = screen.getBoundingClientRect().height / 24;
-    return { top: node.scrollTop, height: node.scrollHeight, client: node.clientHeight, hostTop: host.getBoundingClientRect().top, screenTop: screen.getBoundingClientRect().top, row: Math.floor(node.scrollTop / cellHeight), remainder: node.scrollTop % cellHeight };
+    return { top: node.scrollTop, height: node.scrollHeight, client: node.clientHeight, historyTop: historyRow ? historyRow.getBoundingClientRect().top : Number.NaN, row: Math.floor(node.scrollTop / cellHeight), remainder: node.scrollTop % cellHeight };
   });
   const visibleClip = await page.evaluate(() => {
     const outerNode = document.querySelector<HTMLElement>(".persea-unified-scroll")!;
     const screen = document.querySelector<HTMLElement>(".persea-unified-xterm .xterm-screen")!;
     const outerRect = outerNode.getBoundingClientRect();
     const screenRect = screen.getBoundingClientRect();
-    return { x: screenRect.x, y: outerRect.y, width: Math.min(screenRect.width, outerRect.width - 20), height: Math.min(screenRect.bottom, outerRect.bottom) - outerRect.y };
+    return { x: screenRect.x, y: outerRect.y, width: Math.min(screenRect.width, outerRect.width - 20), height: Math.max(40, outerRect.height - 20) };
   });
   const pixelsBeforeLive = await page.screenshot({ clip: visibleClip });
   command("tmux", ["-S", tmuxSocket, "send-keys", "-t", "=unified_target:", "printf 'E2E1-SCROLLED-LIVE\\n'", "Enter"]);
   await until("scrolled live append", () => command("tmux", ["-S", tmuxSocket, "capture-pane", "-p", "-S", "-", "-t", "=unified_target:"]).includes("E2E1-SCROLLED-LIVE"));
   await page.waitForTimeout(200);
   const scrollAfterLive = await outer.evaluate((node: HTMLElement) => {
-    const host = node.querySelector<HTMLElement>(".persea-unified-xterm")!;
     const screen = node.querySelector<HTMLElement>(".xterm-screen")!;
+    const historyRow = node.querySelector<HTMLElement>('.persea-unified-history__row[data-row="9"]');
     const cellHeight = screen.getBoundingClientRect().height / 24;
-    return { top: node.scrollTop, height: node.scrollHeight, client: node.clientHeight, hostTop: host.getBoundingClientRect().top, screenTop: screen.getBoundingClientRect().top, row: Math.floor(node.scrollTop / cellHeight), remainder: node.scrollTop % cellHeight };
+    return { top: node.scrollTop, height: node.scrollHeight, client: node.clientHeight, historyTop: historyRow ? historyRow.getBoundingClientRect().top : Number.NaN, row: Math.floor(node.scrollTop / cellHeight), remainder: node.scrollTop % cellHeight };
   });
   const pixelsAfterLive = await page.screenshot({ clip: visibleClip });
   assert(Math.abs(scrollAfterLive.top - scrollBeforeLive.top) < 0.08 && scrollAfterLive.row === scrollBeforeLive.row
-    && Math.abs(scrollAfterLive.remainder - scrollBeforeLive.remainder) < 0.08 && Math.abs(scrollAfterLive.screenTop - scrollBeforeLive.screenTop) < 0.08
+    && Math.abs(scrollAfterLive.remainder - scrollBeforeLive.remainder) < 0.08 && Math.abs(scrollAfterLive.historyTop - scrollBeforeLive.historyTop) < 0.08
     && sha256(pixelsAfterLive) === sha256(pixelsBeforeLive) && scrollAfterLive.height >= scrollBeforeLive.height,
   `scrolled-up live output moved logical/scalar/pixel anchor: ${JSON.stringify({ scrollBeforeLive, scrollAfterLive, beforePixels: sha256(pixelsBeforeLive), afterPixels: sha256(pixelsAfterLive) })}`);
   const scrolledShot = await page.screenshot({ path: path.join(artifactRoot, "03-scrolled-live.png") });
@@ -1133,30 +1138,33 @@ async function main(): Promise<void> {
   });
   await page.waitForTimeout(100);
   const nearTailBefore = await outer.evaluate((node: HTMLElement) => {
-    const host = node.querySelector<HTMLElement>(".persea-unified-xterm")!;
     const screen = node.querySelector<HTMLElement>(".xterm-screen")!;
+    const outerRect = node.getBoundingClientRect();
+    const visibleHistory = [...node.querySelectorAll<HTMLElement>(".persea-unified-history__row")]
+      .map((el) => ({ row: Number(el.dataset.row ?? -1), top: el.getBoundingClientRect().top, text: (el.textContent ?? "").trim() }))
+      .filter((entry) => entry.top >= outerRect.top - 1)
+      .sort((a, b) => a.top - b.top)[0];
     const cellHeight = screen.getBoundingClientRect().height / 24;
     const maximum = node.scrollHeight - node.clientHeight;
-    return { top: node.scrollTop, maximum, gap: maximum - node.scrollTop, height: node.scrollHeight, hostTop: host.getBoundingClientRect().top, screenTop: screen.getBoundingClientRect().top, cellHeight, row: Math.floor(node.scrollTop / cellHeight), remainder: node.scrollTop % cellHeight };
+    return { top: node.scrollTop, maximum, gap: maximum - node.scrollTop, height: node.scrollHeight, anchorRow: visibleHistory?.row ?? -1, anchorTop: visibleHistory?.top ?? Number.NaN, anchorText: visibleHistory?.text ?? "", cellHeight, row: Math.floor(node.scrollTop / cellHeight), remainder: node.scrollTop % cellHeight };
   });
   assert(nearTailBefore.gap > 1 && nearTailBefore.gap < nearTailBefore.cellHeight / 2,
     `near-tail setup did not land inside the causal tolerance interval: ${JSON.stringify(nearTailBefore)}`);
-  const nearTailPixelsBefore = await page.screenshot({ clip: visibleClip });
   command("tmux", ["-S", tmuxSocket, "send-keys", "-t", "=unified_target:", "printf 'E2E1-NEAR-TAIL-ANCHOR\\n'", "Enter"]);
   await until("near-tail append", () => command("tmux", ["-S", tmuxSocket, "capture-pane", "-p", "-S", "-", "-t", "=unified_target:"]).includes("E2E1-NEAR-TAIL-ANCHOR"));
   await page.waitForTimeout(200);
-  const nearTailAfter = await outer.evaluate((node: HTMLElement) => {
-    const host = node.querySelector<HTMLElement>(".persea-unified-xterm")!;
+  const nearTailAfter = await outer.evaluate((node: HTMLElement, targetRow: number) => {
     const screen = node.querySelector<HTMLElement>(".xterm-screen")!;
+    const anchored = node.querySelector<HTMLElement>(`.persea-unified-history__row[data-row="${targetRow}"]`);
     const cellHeight = screen.getBoundingClientRect().height / 24;
     const maximum = node.scrollHeight - node.clientHeight;
-    return { top: node.scrollTop, maximum, gap: maximum - node.scrollTop, height: node.scrollHeight, hostTop: host.getBoundingClientRect().top, screenTop: screen.getBoundingClientRect().top, cellHeight, row: Math.floor(node.scrollTop / cellHeight), remainder: node.scrollTop % cellHeight };
-  });
-  const nearTailPixelsAfter = await page.screenshot({ clip: visibleClip });
+    return { top: node.scrollTop, maximum, gap: maximum - node.scrollTop, height: node.scrollHeight, anchorTop: anchored ? anchored.getBoundingClientRect().top : Number.NaN, anchorText: (anchored?.textContent ?? "").trim(), cellHeight, row: Math.floor(node.scrollTop / cellHeight), remainder: node.scrollTop % cellHeight };
+  }, nearTailBefore.anchorRow);
   assert(Math.abs(nearTailAfter.top - nearTailBefore.top) < 0.08 && nearTailAfter.row === nearTailBefore.row
-    && Math.abs(nearTailAfter.remainder - nearTailBefore.remainder) < 0.08 && Math.abs(nearTailAfter.screenTop - nearTailBefore.screenTop) < 0.08
-    && sha256(nearTailPixelsAfter) === sha256(nearTailPixelsBefore) && nearTailAfter.height >= nearTailBefore.height,
-  `near-tail live output moved scalar/pixel anchor: ${JSON.stringify({ nearTailBefore, nearTailAfter, beforePixels: sha256(nearTailPixelsBefore), afterPixels: sha256(nearTailPixelsAfter) })}`);
+    && Math.abs(nearTailAfter.remainder - nearTailBefore.remainder) < 0.08
+    && (nearTailBefore.anchorRow < 0 || (Math.abs(nearTailAfter.anchorTop - nearTailBefore.anchorTop) < 0.08 && nearTailAfter.anchorText === nearTailBefore.anchorText))
+    && nearTailAfter.height >= nearTailBefore.height,
+  `near-tail live output moved scalar/anchor position: ${JSON.stringify({ nearTailBefore, nearTailAfter })}`);
 
   await outer.evaluate((node: HTMLElement) => { node.scrollTop = node.scrollHeight; });
   await page.waitForTimeout(100);

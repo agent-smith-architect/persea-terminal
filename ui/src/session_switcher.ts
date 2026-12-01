@@ -135,16 +135,24 @@ export function sessionSwitcherRows(
   query: string,
   blockedMessage: (session: DashboardSession) => string,
   nowMs = Date.now(),
-  options?: Readonly<{ favorites?: ReadonlySet<string>; sort?: SessionSwitcherSortMode }>,
+  options?: Readonly<{ favorites?: ReadonlySet<string>; sort?: SessionSwitcherSortMode; pinnedOrder?: ReadonlyMap<string, number> }>,
 ): readonly SessionSwitcherRow[] {
   const favorites = options?.favorites;
   const sortMode = options?.sort ?? "output";
+  const pinnedOrder = options?.pinnedOrder;
   const groupByScope = new Map<string, SessionSwitcherGroup>();
   for (const group of inventory.groups ?? []) for (const session of group.sessions) groupByScope.set(session.draftScope, group);
   const groupOrder = new Map<string, number>();
   const groupKey = (session: DashboardSession): string => `${session.realm}\u0000${session.server}`;
   for (const session of inventory.sessions) if (!groupOrder.has(groupKey(session))) groupOrder.set(groupKey(session), groupOrder.size);
   const compareWithinGroup = (a: DashboardSession, b: DashboardSession): number => {
+    if (pinnedOrder && pinnedOrder.size > 0) {
+      const rankA = pinnedOrder.get(a.draftScope);
+      const rankB = pinnedOrder.get(b.draftScope);
+      if (rankA !== undefined && rankB !== undefined && rankA !== rankB) return rankA - rankB;
+      if (rankA !== undefined && rankB === undefined) return -1;
+      if (rankA === undefined && rankB !== undefined) return 1;
+    }
     if (favorites && favorites.size > 0) {
       const favDiff = Number(favorites.has(b.draftScope)) - Number(favorites.has(a.draftScope));
       if (favDiff !== 0) return favDiff;
@@ -259,6 +267,8 @@ export class SessionSwitcherView {
   // operator's own scrolling is kept. In Output sort, opening stays at top so
   // favorites and latest-output sessions are immediately visible.
   private revealPending = false;
+  private popoverOpen = false;
+  private pinnedOrder: ReadonlyMap<string, number> | undefined;
   private inventory: SessionSwitcherInventory = Object.freeze({ sessions: Object.freeze([]) });
   private favorites: ReadonlySet<string> = new Set();
   private sortMode: SessionSwitcherSortMode = "output";
@@ -291,9 +301,12 @@ export class SessionSwitcherView {
     this.cleanup.push(bindTapActivation(this.sortButton, () => {
       this.sortMode = this.sortMode === "output" ? "name" : "output";
       this.revealPending = false;
+      this.pinnedOrder = undefined;
       this.syncSortButton();
       preserveFocus(() => this.render());
+      if (this.popoverOpen) this.capturePinnedOrder();
       this.list.scrollTop = 0;
+      this.options.surface.scrollTop = 0;
     }, () => undefined, () => this.sortButton.isConnected, this.options.interactionGeneration));
     this.refresh = document.createElement("button");
     this.refresh.type = "button";
@@ -313,7 +326,17 @@ export class SessionSwitcherView {
       this.render();
     };
     const onSearchKeydown = (event: KeyboardEvent): void => {
-      if (!event.isTrusted || event.key !== "Enter" || event.isComposing || event.keyCode === 229) return;
+      if (
+        !event.isTrusted
+        || event.key !== "Enter"
+        || event.repeat
+        || event.altKey
+        || event.ctrlKey
+        || event.metaKey
+        || event.shiftKey
+        || event.isComposing
+        || event.keyCode === 229
+      ) return;
       if (normalizeSessionFilter(this.search.value) === "") return;
       const target = soleSelectableSwitchTarget(this.rows());
       if (!target) return;
@@ -332,19 +355,56 @@ export class SessionSwitcherView {
     return this.options.theme ? this.options.theme() : unifiedTheme("default");
   }
 
+  private capturePinnedOrder(): void {
+    const ordered = sessionSwitcherRows(this.inventory, this.options.currentDraftScope(), "", this.options.blockedMessage, Date.now(), {
+      favorites: this.favorites,
+      sort: this.sortMode,
+    });
+    if (ordered.length === 0) return;
+    const ranks = new Map<string, number>();
+    ordered.forEach((row, index) => ranks.set(row.session.draftScope, index));
+    this.pinnedOrder = ranks;
+  }
+
   private syncSortButton(): void {
     const byOutput = this.sortMode === "output";
     this.sortLabel.textContent = byOutput ? "Output" : "Name";
     this.sortButton.setAttribute("aria-pressed", String(byOutput));
-    this.sortButton.setAttribute("aria-label", byOutput ? "Sort: Output" : "Sort: Name");
+    this.sortButton.setAttribute("aria-label", "Sort by latest output");
     this.sortButton.title = byOutput
       ? "Sorted by latest output (favorites first). Activate to sort by name."
       : "Sorted by name (favorites first). Activate to sort by latest output.";
   }
 
+  // Explicit operator Refresh unlocks the open-session order pin and clears
+  // cached closed previews so the next peek fetches fresh output.
+  requestRefreshSort(): void {
+    this.pinnedOrder = undefined;
+    for (const scope of Array.from(this.previewSnapshots.keys())) {
+      if (scope !== this.openPreviewScope) {
+        this.previewSnapshots.delete(scope);
+        this.previewErrors.delete(scope);
+      }
+    }
+  }
+
   setInventory(inventory: SessionSwitcherInventory): void {
     this.inventory = inventory;
+    const nowMs = Date.now();
+    for (const session of inventory.sessions) {
+      if (session.draftScope === this.openPreviewScope) continue;
+      const snapshot = this.previewSnapshots.get(session.draftScope);
+      if (!snapshot) continue;
+      const activity = knownOutputTime(session.outputActivity, nowMs);
+      if (activity !== undefined && activity * 1000 > snapshot.capturedAt) {
+        this.previewSnapshots.delete(session.draftScope);
+        this.previewErrors.delete(session.draftScope);
+      }
+    }
     preserveFocus(() => this.render());
+    if (this.popoverOpen && this.pinnedOrder === undefined && inventory.sessions.length > 0) {
+      this.capturePinnedOrder();
+    }
   }
 
   setFavorites(favorites: ReadonlySet<string>): void {
@@ -359,19 +419,28 @@ export class SessionSwitcherView {
   // Call once the surface is shown. The rows already held are rendered at
   // once with fresh relative times, so the menu does not wait for the network.
   onOpen(): void {
+    this.popoverOpen = true;
+    this.pinnedOrder = undefined;
     this.closePreview();
     this.previewSnapshots.clear();
     this.previewErrors.clear();
     if (this.sortMode === "name") {
       this.revealCurrent();
+      if (this.inventory.sessions.length > 0) this.capturePinnedOrder();
       return;
     }
     this.revealPending = false;
-    if (this.inventory.sessions.length > 0) preserveFocus(() => this.render());
+    if (this.inventory.sessions.length > 0) {
+      preserveFocus(() => this.render());
+      this.capturePinnedOrder();
+    }
     this.list.scrollTop = 0;
+    this.options.surface.scrollTop = 0;
   }
 
   onClose(): void {
+    this.popoverOpen = false;
+    this.pinnedOrder = undefined;
     this.closePreview();
     this.previewSnapshots.clear();
     this.previewErrors.clear();
@@ -384,22 +453,16 @@ export class SessionSwitcherView {
     this.rowNodes.clear();
   }
 
-  // Graceful Escape unwinding: clear non-empty search -> collapse open preview
-  // -> return false so caller closes the popover.
+  // Graceful Escape unwinding innermost-first: collapse open preview -> clear
+  // non-empty search -> return false so caller closes the popover.
   handleEscape(): boolean {
+    if (this.openPreviewScope !== undefined) {
+      this.closePreview();
+      return true;
+    }
     if (this.search.value !== "") {
       this.search.value = "";
       this.render();
-      return true;
-    }
-    if (this.openPreviewScope !== undefined) {
-      const entry = this.rowNodes.get(this.openPreviewScope);
-      const restore = entry && document.activeElement instanceof HTMLElement
-        && entry.previewPanel.contains(document.activeElement)
-        ? entry.previewButton
-        : undefined;
-      this.closePreview();
-      if (restore?.isConnected) restore.focus({ preventScroll: true });
       return true;
     }
     return false;
@@ -416,17 +479,29 @@ export class SessionSwitcherView {
     return sessionSwitcherRows(this.inventory, this.options.currentDraftScope(), this.search.value, this.options.blockedMessage, Date.now(), {
       favorites: this.favorites,
       sort: this.sortMode,
+      ...(this.pinnedOrder ? { pinnedOrder: this.pinnedOrder } : {}),
     });
   }
 
   private closePreview(): void {
     const previous = this.openPreviewScope;
+    const entry = previous !== undefined ? this.rowNodes.get(previous) : undefined;
+    const focusInsidePreview = entry !== undefined
+      && document.activeElement instanceof HTMLElement
+      && entry.previewPanel.contains(document.activeElement);
     this.openPreviewScope = undefined;
     this.previewGeneration += 1;
     this.previewAbort?.abort();
     this.previewAbort = undefined;
     this.previewBusyScope = undefined;
     if (previous !== undefined) this.syncPreviewDom(previous);
+    if (focusInsidePreview && this.popoverOpen) {
+      if (entry.previewButton.isConnected && !entry.previewButton.hidden) {
+        entry.previewButton.focus({ preventScroll: true });
+      } else if (this.search.isConnected) {
+        this.search.focus({ preventScroll: true });
+      }
+    }
   }
 
   private togglePreview(session: DashboardSession): void {
@@ -454,6 +529,7 @@ export class SessionSwitcherView {
     this.previewAbort = controller;
     const generation = ++this.previewGeneration;
     const scrollBeforeLoad = this.list.scrollTop;
+    const surfaceScrollBeforeLoad = this.options.surface.scrollTop;
     this.previewBusyScope = scope;
     this.previewErrors.delete(scope);
     this.syncPreviewDom(scope);
@@ -476,7 +552,8 @@ export class SessionSwitcherView {
         this.syncPreviewDom(scope);
         const entry = this.rowNodes.get(scope);
         if (entry && this.openPreviewScope === scope && this.list.clientHeight > 0
-          && Math.abs(this.list.scrollTop - scrollBeforeLoad) <= 2) {
+          && Math.abs(this.list.scrollTop - scrollBeforeLoad) <= 2
+          && Math.abs(this.options.surface.scrollTop - surfaceScrollBeforeLoad) <= 2) {
           revealRow(entry.item, this.list, this.options.surface);
         }
       }
@@ -518,7 +595,7 @@ export class SessionSwitcherView {
     entry.previewScreen.style.color = palette.foreground;
     if (snapshot) {
       if (entry.paintedSnapshot !== snapshot || entry.paintedThemeId !== palette.id) {
-        renderTrimmedTerminalPreview(entry.previewScreen, snapshot, palette);
+        renderTrimmedTerminalPreview(entry.previewScreen, snapshot, palette, entry.paintedSnapshot !== undefined);
         entry.paintedSnapshot = snapshot;
         entry.paintedThemeId = palette.id;
       }
@@ -534,7 +611,7 @@ export class SessionSwitcherView {
       entry.previewScreen.textContent = "Preview unavailable";
       entry.previewMeta.textContent = "";
     }
-    entry.previewNotice.textContent = errorMessage;
+    entry.previewNotice.textContent = errorMessage || (busy && snapshot ? "Refreshing preview…" : "");
   }
 
   render(): void {
@@ -626,6 +703,7 @@ export class SessionSwitcherView {
         previewPanel.hidden = true;
         const previewScreen = document.createElement("pre");
         previewScreen.className = "persea-session-switcher__preview-screen";
+        previewScreen.setAttribute("role", "region");
         previewScreen.tabIndex = 0;
         const previewFooter = document.createElement("div");
         previewFooter.className = "persea-session-switcher__preview-footer";

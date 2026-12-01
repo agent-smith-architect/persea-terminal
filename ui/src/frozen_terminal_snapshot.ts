@@ -34,6 +34,8 @@ export type FrozenTerminalSnapshot = Readonly<{
   fontFamily: string;
   fontSizePixels: number;
   rowHeightPixels: number;
+  cellWidthPixels?: number;
+  letterSpacing?: string;
   lines: readonly FrozenTerminalRow[];
 }>;
 export type FrozenTerminalPoint = Readonly<{ row: number; offset: number }>;

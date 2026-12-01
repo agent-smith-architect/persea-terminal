@@ -102,8 +102,19 @@ function inlineCssForStyle(style: FrozenTerminalCellStyle, defaultFg: string, de
   const parts: string[] = [];
   const fg = sanitizeCssColor(style.foreground);
   const bg = sanitizeCssColor(style.background);
-  if (fg && fg.toLowerCase() !== defaultFg.toLowerCase()) parts.push(`color:${fg}`);
-  if (bg && bg.toLowerCase() !== defaultBg.toLowerCase()) parts.push(`background-color:${bg}`);
+  // Only emit background-color for explicit non-default highlight cells (e.g.
+  // diff tints, badges, inverse video). Never paint the terminal's canvas
+  // background onto normal text so pasted output adapts cleanly to both dark-
+  // and light-mode rich-text editors without jagged highlight stripes.
+  const hasExplicitBg = bg !== undefined && (style.inverse === true || bg.toLowerCase() !== defaultBg.toLowerCase());
+  if (hasExplicitBg) {
+    // Always pair an explicit background highlight with an explicit foreground
+    // so text inside badges/inverse blocks stays legible on any editor canvas.
+    parts.push(`color:${fg ?? defaultFg}`);
+    parts.push(`background-color:${bg}`);
+  } else if (fg && fg.toLowerCase() !== defaultFg.toLowerCase()) {
+    parts.push(`color:${fg}`);
+  }
   if (style.bold) parts.push("font-weight:700");
   if (style.italic) parts.push("font-style:italic");
   if (style.dim) parts.push("opacity:0.65");
@@ -116,18 +127,15 @@ function inlineCssForStyle(style: FrozenTerminalCellStyle, defaultFg: string, de
 }
 
 /**
- * Renders styled terminal rows into a self-contained HTML `<pre>` block that
- * preserves terminal colors, font family/size, and text attributes when pasted
- * into rich-text editors (Notes, Docs, Mail, Slack, Notion, etc.).
+ * Renders styled terminal rows into a clean HTML `<pre>` block that preserves
+ * ANSI/RGB accent colors, explicit highlights, monospace font family, and text
+ * attributes while adapting cleanly to the destination editor's canvas, default
+ * text color, font scale, and line wrapping (Notes, Mail, Docs, Notion, Slack).
  */
 export function renderStyledRowsToHtml(rows: readonly StyledCopyRow[], options: RichCopyThemeOptions = {}): string {
   const bg = sanitizeCssColor(options.background) ?? DEFAULT_THEME_BG;
   const fg = sanitizeCssColor(options.foreground) ?? DEFAULT_THEME_FG;
   const fontFamily = sanitizeCssFontFamily(options.fontFamily);
-  const rawSize = options.fontSizePixels;
-  const fontSize = typeof rawSize === "number" && Number.isFinite(rawSize) && rawSize >= 8 && rawSize <= 36
-    ? Math.round(rawSize * 10) / 10
-    : 13;
 
   const chunks: string[] = [];
   for (let index = 0; index < rows.length; index += 1) {
@@ -146,7 +154,11 @@ export function renderStyledRowsToHtml(rows: readonly StyledCopyRow[], options: 
       chunks.push(css ? `<span style="${css}">${escaped}</span>` : escaped);
     }
   }
-  const containerStyle = `margin:0;background-color:${bg};color:${fg};font-family:${escapeHtml(fontFamily)};font-size:${fontSize}px;line-height:1.35;white-space:pre;`;
+  // Omit container background-color, default foreground color, and fixed pixel
+  // font-size so rich-text apps render text on their native dark/light canvas
+  // at comfortable document size instead of jagged highlight stripes or tiny
+  // pixel-to-point shrunk text.
+  const containerStyle = `margin:0;font-family:${escapeHtml(fontFamily)};line-height:1.35;white-space:pre-wrap;`;
   return `<pre style="${containerStyle}">${chunks.join("")}</pre>`;
 }
 

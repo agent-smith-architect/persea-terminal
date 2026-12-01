@@ -232,7 +232,7 @@ const NOTICES: Readonly<Record<string, UnifiedCloseNotice>> = Object.freeze({
 // page shows Reconnect with them. Refusals a retry would only replay (the
 // session is gone, control moved, a typed broker refusal) are not listed.
 export const UNIFIED_RECONNECTABLE_NOTICES: ReadonlySet<string> = new Set([
-  "reconnect_offline", "reconnect_exhausted",
+  "reconnect_offline", "reconnect_exhausted", "unified_unavailable",
   ...UNIFIED_REATTACH_REASONS,
   "malformed_frame", "liveness_protocol", "refusal_protocol", "input_protocol", "attachment_fault",
 ]);

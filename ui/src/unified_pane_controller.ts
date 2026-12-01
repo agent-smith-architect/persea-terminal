@@ -19,7 +19,7 @@
 import { csrfToken, refreshCSRFToken } from "./csrf_refresh";
 import { boundedFetch } from "./bounded_fetch";
 import { ADOPTION_HISTORY_ROWS, readTerminalScrollbackRows } from "./scrollback_preferences";
-import { adoptFailureMessage, parseInventory, resolveDraftScope, unifiedBlockedMessage, type AttachmentMode, type DashboardInventory, type DashboardSession, type HistoryChoice } from "./dashboard";
+import { adoptFailureMessage, authorityFromDraftScope, parseInventory, resolveDraftScope, unifiedBlockedMessage, type AttachmentMode, type DashboardInventory, type DashboardSession, type HistoryChoice } from "./dashboard";
 import type { ComposerStagedImage } from "./composer_attachments";
 import type { InputResultCode, InputResumeOutcome } from "./input_results";
 import type { SnippetServicePort } from "./snippet_client";
@@ -163,7 +163,7 @@ export type UnifiedPaneObserver = Readonly<{
   takeoverClaim?(claim: "offer" | "source"): void;
   // The identity re-mint path ran: it read an inventory snapshot and either
   // minted from it or refused.
-  identityResolve?(outcome: "minted" | "session_gone" | "identity_ambiguous" | "identity_invalid"): void;
+  identityResolve?(outcome: "minted" | "session_gone" | "identity_ambiguous" | "identity_invalid" | "unified_unavailable"): void;
   authorityResult?(event: Readonly<{
     kind: "source_remint" | "identity_remint" | "takeover";
     stage: "resolved" | "discarded" | "recorded";
@@ -707,12 +707,19 @@ export class UnifiedPaneController {
     try {
       if (session.unified.state === "adoptable") {
         this.counters.adoptions += 1;
+        const authority = authorityFromDraftScope(session.draftScope);
         const csrf = await refreshCSRFToken(switchAbort.signal);
         if (operation !== this.operationToken || this.disposed) return Object.freeze({ ok: false, message: "Switch superseded" });
         const response = await boundedFetch("/api/session-adoptions", {
           method: "POST", cache: "no-store", credentials: "same-origin",
           headers: { "Content-Type": "application/json", "X-Persea-CSRF": csrf },
-          body: JSON.stringify({ realm: session.realm, server: session.server, session_id: session.sessionId, history_rows: ADOPTION_HISTORY_ROWS }),
+          body: JSON.stringify({
+            realm: session.realm,
+            server: session.server,
+            session_id: session.sessionId,
+            history_rows: ADOPTION_HISTORY_ROWS,
+            ...(authority ? { authority } : {}),
+          }),
           signal: switchAbort.signal,
         });
         if (operation !== this.operationToken || this.disposed) return Object.freeze({ ok: false, message: "Switch superseded" });
@@ -832,7 +839,17 @@ export class UnifiedPaneController {
       throw new ReconnectRefusal("identity_ambiguous");
     }
     const session = resolution.session;
-    if (session.unified?.state === "adoptable") {
+    const unifiedState = session.unified?.state;
+    if (unifiedState !== "open" && unifiedState !== "adoptable") {
+      observer?.identityResolve?.("unified_unavailable");
+      throw new ReconnectRefusal("unified_unavailable");
+    }
+    if (unifiedState === "adoptable") {
+      const authority = authorityFromDraftScope(key);
+      if (!authority) {
+        observer?.identityResolve?.("identity_invalid");
+        throw new ReconnectRefusal("identity_invalid");
+      }
       this.counters.adoptions += 1;
       const csrf = await refreshCSRFToken(signal);
       if (operation !== this.operationToken || this.disposed) {
@@ -842,14 +859,30 @@ export class UnifiedPaneController {
       const adopt = await boundedFetch("/api/session-adoptions", {
         method: "POST", cache: "no-store", credentials: "same-origin",
         headers: { "Content-Type": "application/json", "X-Persea-CSRF": csrf },
-        body: JSON.stringify({ realm: session.realm, server: session.server, session_id: session.sessionId, history_rows: ADOPTION_HISTORY_ROWS }), signal,
+        body: JSON.stringify({ realm: session.realm, server: session.server, session_id: session.sessionId, history_rows: ADOPTION_HISTORY_ROWS, authority }), signal,
       });
       this.observeAuthorityResult("identity_remint", "resolved", operation, key);
       if (operation !== this.operationToken || this.disposed) {
         this.observeAuthorityResult("identity_remint", "discarded", operation, key);
         throw new DOMException("identity superseded", "AbortError");
       }
-      if (!adopt.ok) throw new Error("adoption unavailable");
+      if (!adopt.ok) {
+        const code = (await adopt.text().catch(() => "")).trim();
+        if (code === "session_gone") {
+          observer?.identityResolve?.("session_gone");
+          throw new ReconnectRefusal("session_gone");
+        }
+        if (
+          code === "not_permitted"
+          || code === "blocked_alt_screen"
+          || code === "blocked_multi_pane"
+          || code === "blocked_multi_window"
+        ) {
+          observer?.identityResolve?.("unified_unavailable");
+          throw new ReconnectRefusal("unified_unavailable");
+        }
+        throw new Error("adoption unavailable");
+      }
     }
     const minted = session.handles[this.options.capabilityMode];
     await this.page.waitForWritesToDrain(250, signal);

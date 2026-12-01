@@ -1,0 +1,375 @@
+import type { IBuffer, IBufferLine, IBufferRange } from "@xterm/xterm";
+import type { FrozenTerminalCellStyle } from "./frozen_terminal_snapshot";
+import { extractCellStyle, frozenStyleKey } from "./terminal_rich_copy";
+
+export type HistoryCellRun = Readonly<{
+  text: string;
+  style: FrozenTerminalCellStyle;
+  /** Non-undefined when the run represents a single wide glyph (>1 cell) that needs an explicit column box. */
+  cellSpan?: number;
+}>;
+
+const DEFAULT_FG = "#f3f4f6";
+const DEFAULT_BG = "#111318";
+const OVERSCAN_ROWS = 6;
+const MAX_POOLED_ROWS = 128;
+
+export function dimForegroundColor(foreground: string | undefined, defaultForeground: string): string {
+  const base = foreground ?? (defaultForeground || DEFAULT_FG);
+  return `color-mix(in srgb, ${base} 50%, transparent)`;
+}
+
+export function extractBufferLineRuns(
+  line: IBufferLine | undefined,
+  cols: number,
+  theme: Readonly<Record<string, string | undefined>>,
+  drawBoldBright: boolean,
+): readonly HistoryCellRun[] {
+  if (!line || cols <= 0) return [];
+  const runs: HistoryCellRun[] = [];
+  let lastLeadIndex = -1;
+  for (let column = 0; column < cols; column += 1) {
+    const cell = line.getCell(column);
+    if (!cell) {
+      const emptyStyle: FrozenTerminalCellStyle = Object.freeze({});
+      const previous = runs.at(-1);
+      if (previous && previous.cellSpan === undefined && frozenStyleKey(previous.style) === frozenStyleKey(emptyStyle)) {
+        runs[runs.length - 1] = Object.freeze({ text: previous.text + " ", style: previous.style });
+      } else {
+        runs.push(Object.freeze({ text: " ", style: emptyStyle }));
+      }
+      lastLeadIndex = runs.length - 1;
+      continue;
+    }
+    const width = cell.getWidth();
+    if (width === 0) {
+      const combining = cell.getChars();
+      if (combining && lastLeadIndex >= 0 && lastLeadIndex < runs.length) {
+        const lead = runs[lastLeadIndex]!;
+        runs[lastLeadIndex] = Object.freeze({
+          text: lead.text + combining,
+          style: lead.style,
+          ...(lead.cellSpan !== undefined ? { cellSpan: lead.cellSpan } : {}),
+        });
+      }
+      continue;
+    }
+    const chars = cell.getChars() || " ";
+    const style = extractCellStyle(cell, theme, drawBoldBright);
+    if (width > 1) {
+      runs.push(Object.freeze({ text: chars, style, cellSpan: width }));
+      lastLeadIndex = runs.length - 1;
+      continue;
+    }
+    const previous = runs.at(-1);
+    if (previous && previous.cellSpan === undefined && frozenStyleKey(previous.style) === frozenStyleKey(style)) {
+      runs[runs.length - 1] = Object.freeze({ text: previous.text + chars, style });
+    } else {
+      runs.push(Object.freeze({ text: chars, style }));
+    }
+    lastLeadIndex = runs.length - 1;
+  }
+  return runs;
+}
+
+export function applyFrozenCellStyle(
+  element: HTMLElement,
+  style: FrozenTerminalCellStyle,
+  defaultForeground: string,
+): void {
+  if (style.dim) {
+    element.style.color = dimForegroundColor(style.foreground, defaultForeground);
+  } else if (style.foreground) {
+    element.style.color = style.foreground;
+  }
+  if (style.background) element.style.backgroundColor = style.background;
+  if (style.bold) element.style.fontWeight = "700";
+  if (style.italic) element.style.fontStyle = "italic";
+  if (style.invisible) {
+    element.dataset.invisible = "true";
+    element.style.visibility = "hidden";
+    element.setAttribute("aria-hidden", "true");
+  }
+  if (style.blink) {
+    element.dataset.blink = "true";
+    element.classList.add("persea-unified-select__cell--blink");
+  }
+  if (style.overline) element.dataset.overline = "true";
+  const decorations = [
+    style.underline ? "underline" : "",
+    style.strikethrough ? "line-through" : "",
+    style.overline ? "overline" : "",
+  ].filter(Boolean);
+  if (decorations.length > 0) element.style.textDecorationLine = decorations.join(" ");
+}
+
+export function renderRunsIntoRow(
+  rowElement: HTMLElement,
+  runs: readonly HistoryCellRun[],
+  defaultForeground: string,
+  cellWidthPx: number,
+  cellClassName: string,
+): void {
+  const fragment = document.createDocumentFragment();
+  for (const run of runs) {
+    const span = document.createElement("span");
+    span.className = cellClassName;
+    span.textContent = run.text;
+    applyFrozenCellStyle(span, run.style, defaultForeground);
+    if (run.cellSpan !== undefined && cellWidthPx > 0) {
+      span.style.display = "inline-block";
+      span.style.width = `${run.cellSpan * cellWidthPx}px`;
+    }
+    fragment.append(span);
+  }
+  rowElement.replaceChildren(fragment);
+}
+
+export type HistoryBackdropSyncParams = Readonly<{
+  historyRows: number;
+  cols: number;
+  cellHeight: number;
+  cellWidth: number;
+  rowZeroY: number;
+  gridWidthPx: string;
+  fontFamily: string;
+  fontSizePx: number;
+  letterSpacing: string;
+  background: string;
+  foreground: string;
+  selectionBackground: string;
+  scrollTop: number;
+  viewportHeight: number;
+  evictionOffset: number;
+  buffer: IBuffer;
+  theme: Readonly<Record<string, string | undefined>>;
+  themeKey: string;
+  drawBoldBright: boolean;
+  selection: IBufferRange | undefined;
+}>;
+
+type RenderedRow = {
+  element: HTMLDivElement;
+  bufferRow: number;
+};
+
+/**
+ * Virtualized read-only scrollback renderer positioned directly above the
+ * live xterm host inside `.persea-unified-scroll-range`. Reads exclusively
+ * from `terminal.buffer.normal` (single VT100 and transcript authority) and
+ * paints only the visible history rows `[first, end) ∩ [0, historyRows)`.
+ */
+export class TerminalHistoryBackdrop {
+  readonly element: HTMLDivElement;
+  private readonly selectionLayer: HTMLDivElement;
+  private readonly rowsLayer: HTMLDivElement;
+  private readonly rendered = new Map<number, RenderedRow>();
+  private readonly pool: HTMLDivElement[] = [];
+
+  private lastSignature = "";
+  private lastHistoryRows = 0;
+  private lastCellHeight = 0;
+  private lastCellWidth = 0;
+  private lastCols = 0;
+  private lastRowZeroY = -1;
+  private lastGridWidth = "";
+  private lastFontSize = -1;
+  private lastLetterSpacing = "";
+  private lastFontFamily = "";
+  private lastBg = "";
+  private lastFg = "";
+  private lastSelBg = "";
+  private visibleFirst = 0;
+  private visibleEnd = 0;
+  private lastSelectionKey = "";
+
+  constructor() {
+    const root = document.createElement("div");
+    root.className = "persea-unified-history";
+    root.hidden = true;
+    root.setAttribute("aria-hidden", "true");
+    const selectionLayer = document.createElement("div");
+    selectionLayer.className = "persea-unified-history__selection";
+    const rowsLayer = document.createElement("div");
+    rowsLayer.className = "persea-unified-history__rows";
+    root.append(selectionLayer, rowsLayer);
+    this.element = root;
+    this.selectionLayer = selectionLayer;
+    this.rowsLayer = rowsLayer;
+  }
+
+  invalidate(): void {
+    this.lastSignature = "";
+    this.lastSelectionKey = "";
+    for (const entry of this.rendered.values()) {
+      entry.element.remove();
+      entry.element.replaceChildren();
+      if (this.pool.length < MAX_POOLED_ROWS) this.pool.push(entry.element);
+    }
+    this.rendered.clear();
+  }
+
+  hide(): void {
+    if (!this.element.hidden) this.element.hidden = true;
+    if (this.rendered.size > 0) this.invalidate();
+    if (this.selectionLayer.childElementCount > 0) this.selectionLayer.replaceChildren();
+    this.lastHistoryRows = 0;
+    this.visibleFirst = 0;
+    this.visibleEnd = 0;
+    this.lastSelectionKey = "";
+  }
+
+  sync(params: HistoryBackdropSyncParams): void {
+    const { historyRows, cols, cellHeight, cellWidth, rowZeroY } = params;
+    if (historyRows <= 0 || cols <= 0 || !(cellHeight > 0) || !(cellWidth > 0)) {
+      this.hide();
+      return;
+    }
+
+    const signature = `${cols}|${params.themeKey}|${params.drawBoldBright ? 1 : 0}|${params.fontSizePx}|${cellWidth.toFixed(3)}|${params.letterSpacing}|${params.fontFamily}`;
+    if (signature !== this.lastSignature) {
+      this.invalidate();
+      this.lastSignature = signature;
+    }
+
+    if (this.element.hidden) this.element.hidden = false;
+
+    const topPx = `${rowZeroY}px`;
+    if (this.lastRowZeroY !== rowZeroY) {
+      this.element.style.top = topPx;
+      this.lastRowZeroY = rowZeroY;
+    }
+    const heightPx = `${historyRows * cellHeight}px`;
+    if (this.lastHistoryRows !== historyRows || this.lastCellHeight !== cellHeight) {
+      this.element.style.height = heightPx;
+      this.element.style.setProperty("--persea-history-row-height", `${cellHeight}px`);
+    }
+    if (this.lastGridWidth !== params.gridWidthPx) {
+      this.element.style.width = params.gridWidthPx;
+      this.element.style.setProperty("--persea-unified-grid-width", params.gridWidthPx);
+      this.lastGridWidth = params.gridWidthPx;
+    }
+    if (this.lastFontFamily !== params.fontFamily) {
+      this.element.style.fontFamily = params.fontFamily;
+      this.lastFontFamily = params.fontFamily;
+    }
+    if (this.lastFontSize !== params.fontSizePx) {
+      this.element.style.fontSize = `${params.fontSizePx}px`;
+      this.lastFontSize = params.fontSizePx;
+    }
+    if (this.lastLetterSpacing !== params.letterSpacing) {
+      this.element.style.letterSpacing = params.letterSpacing;
+      this.lastLetterSpacing = params.letterSpacing;
+    }
+    if (this.lastBg !== params.background) {
+      this.element.style.backgroundColor = params.background || DEFAULT_BG;
+      this.lastBg = params.background;
+    }
+    if (this.lastFg !== params.foreground) {
+      this.element.style.color = params.foreground || DEFAULT_FG;
+      this.lastFg = params.foreground;
+    }
+    if (this.lastSelBg !== params.selectionBackground) {
+      this.element.style.setProperty("--persea-history-selection-bg", params.selectionBackground);
+      this.lastSelBg = params.selectionBackground;
+    }
+
+    const heightChanged = this.lastCellHeight !== cellHeight;
+    this.lastHistoryRows = historyRows;
+    this.lastCellHeight = cellHeight;
+    this.lastCellWidth = cellWidth;
+    this.lastCols = cols;
+
+    const first = Math.max(0, Math.min(historyRows, Math.floor((params.scrollTop - rowZeroY) / cellHeight) - OVERSCAN_ROWS));
+    const end = Math.max(first, Math.min(historyRows, Math.ceil((params.scrollTop + params.viewportHeight - rowZeroY) / cellHeight) + OVERSCAN_ROWS));
+    this.visibleFirst = first;
+    this.visibleEnd = end;
+
+    const minAbs = params.evictionOffset + first;
+    const maxAbs = params.evictionOffset + end;
+
+    for (const [absId, entry] of this.rendered) {
+      if (absId < minAbs || absId >= maxAbs) {
+        entry.element.remove();
+        entry.element.replaceChildren();
+        if (this.pool.length < MAX_POOLED_ROWS) this.pool.push(entry.element);
+        this.rendered.delete(absId);
+      }
+    }
+
+    const toAppend = document.createDocumentFragment();
+    for (let row = first; row < end; row += 1) {
+      const absId = params.evictionOffset + row;
+      const existing = this.rendered.get(absId);
+      if (existing) {
+        if (existing.bufferRow !== row || heightChanged) {
+          existing.bufferRow = row;
+          existing.element.dataset.row = String(row);
+          existing.element.style.transform = `translateY(${row * cellHeight}px)`;
+          existing.element.style.height = `${cellHeight}px`;
+          existing.element.style.lineHeight = `${cellHeight}px`;
+        }
+        continue;
+      }
+      const element = this.pool.pop() ?? document.createElement("div");
+      element.className = "persea-unified-history__row";
+      element.dataset.row = String(row);
+      element.style.transform = `translateY(${row * cellHeight}px)`;
+      element.style.height = `${cellHeight}px`;
+      element.style.lineHeight = `${cellHeight}px`;
+      const runs = extractBufferLineRuns(params.buffer.getLine(row), cols, params.theme, params.drawBoldBright);
+      renderRunsIntoRow(element, runs, params.foreground || DEFAULT_FG, cellWidth, "persea-unified-history__cell");
+      this.rendered.set(absId, { element, bufferRow: row });
+      toAppend.append(element);
+    }
+    if (toAppend.childNodes.length > 0) this.rowsLayer.append(toAppend);
+
+    this.syncSelection(params.selection);
+  }
+
+  syncSelection(selection: IBufferRange | undefined): void {
+    if (this.element.hidden || this.lastHistoryRows <= 0 || !selection || !(this.lastCellHeight > 0) || !(this.lastCellWidth > 0)) {
+      if (this.lastSelectionKey !== "") {
+        this.selectionLayer.replaceChildren();
+        this.lastSelectionKey = "";
+      }
+      return;
+    }
+    const forward = selection.start.y < selection.end.y
+      || (selection.start.y === selection.end.y && selection.start.x <= selection.end.x);
+    const start = forward ? selection.start : selection.end;
+    const end = forward ? selection.end : selection.start;
+    const fromRow = Math.max(this.visibleFirst, start.y);
+    const toRow = Math.min(this.visibleEnd - 1, this.lastHistoryRows - 1, end.y);
+    if (fromRow > toRow) {
+      if (this.lastSelectionKey !== "") {
+        this.selectionLayer.replaceChildren();
+        this.lastSelectionKey = "";
+      }
+      return;
+    }
+    const key = `${start.x},${start.y}:${end.x},${end.y}|${fromRow}-${toRow}|${this.lastCellHeight.toFixed(3)}|${this.lastCellWidth.toFixed(3)}`;
+    if (key === this.lastSelectionKey) return;
+    this.lastSelectionKey = key;
+
+    const fragment = document.createDocumentFragment();
+    for (let row = fromRow; row <= toRow; row += 1) {
+      const colFrom = row === start.y ? Math.max(0, Math.min(this.lastCols, start.x)) : 0;
+      const colTo = row === end.y ? Math.max(colFrom, Math.min(this.lastCols, end.x)) : this.lastCols;
+      if (colTo <= colFrom) continue;
+      const bar = document.createElement("div");
+      bar.className = "persea-unified-history__sel";
+      bar.style.transform = `translate(${colFrom * this.lastCellWidth}px, ${row * this.lastCellHeight}px)`;
+      bar.style.width = `${(colTo - colFrom) * this.lastCellWidth}px`;
+      bar.style.height = `${this.lastCellHeight}px`;
+      fragment.append(bar);
+    }
+    this.selectionLayer.replaceChildren(fragment);
+  }
+
+  dispose(): void {
+    this.hide();
+    this.pool.length = 0;
+    this.element.remove();
+  }
+}

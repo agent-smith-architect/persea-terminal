@@ -3,7 +3,7 @@ export type { UnifiedViewportInsetSource, InsertTextResult, UnifiedTerminalPageO
 import type { WidthRefitResult, WidthRefitAttempt, PendingWidthRefit, UnifiedGeometryAction, UnifiedGeometryAvailabilityCode, UnifiedGeometryAvailability, UnifiedGeometryAvailabilityInput, GeometryFormView } from "./unified_terminal_geometry_types";
 export type { WidthRefitResult, WidthRefitAttempt, UnifiedGeometryAction, UnifiedGeometryAvailabilityCode, UnifiedGeometryAvailability, UnifiedGeometryAvailabilityInput } from "./unified_terminal_geometry_types";
 import type { CopyToClipsResult, UnifiedPopoverOwner, UnifiedExplainerTopic, ScrollAnchor, FontIntent, InputTraceEntry } from "./unified_terminal_state_types";
-import { Terminal } from "@xterm/xterm";
+import { Terminal, type IMarker } from "@xterm/xterm";
 import type { FinalizeCause, PortSendResult } from "./attachment_port";
 import type { AttachmentTransportSink, ReconnectStatus } from "./websocket_attachment_transport";
 import { MAX_FIT_CELLS, MAX_FIT_ROWS, MAX_INPUT_BYTES, MIN_FIT_ROWS, validVerticalFit, validateServerFrame, type BrowserFrame, type Prepare, type ServerFrame, type StreamPosition } from "./attachment_protocol";
@@ -44,6 +44,7 @@ import { CopyFeedback, type CopyFeedbackState } from "./copy_feedback";
 import { frozenRangeAtColumn, serializeFrozenRange, serializeFrozenScreen, type FrozenTerminalCellStyle, type FrozenTerminalPoint, type FrozenTerminalSegment, type FrozenTerminalSnapshot } from "./frozen_terminal_snapshot";
 import { bindFrozenSelectionInput } from "./frozen_selection_input";
 import { extractFrozenRangeRichCopy, extractLiveSelectionRichCopy, frozenStyleKey, paletteColor, rgbColor } from "./terminal_rich_copy";
+import { TerminalHistoryBackdrop, applyFrozenCellStyle } from "./terminal_history_backdrop";
 
 // Reattach burst limiter: more than this many re-attachable refusals within the
 // window means the session is genuinely stuck, so it degrades to a terminal
@@ -213,13 +214,16 @@ function openTerminalWithStyleNonce(terminal: Terminal, host: HTMLElement, nonce
 let toolbarSerial = 0;
 let geometrySerial = 0;
 
-// UnifiedTerminalPage deliberately has one transcript authority: xterm. The
-// page keeps only protocol coordinates and forwards journal bytes directly to
-// the renderer; it never constructs DOM history rows or a second text model.
+// UnifiedTerminalPage has one VT100 and transcript authority: xterm. The page
+// keeps only protocol coordinates and forwards journal bytes directly to the
+// emulator (pinned strictly to committedRows). Read-only history rows painted
+// above the live host and frozen Select rows are direct views of xterm's
+// buffer, never a second parser or text model.
 export class UnifiedTerminalPage implements AttachmentTransportSink {
   private readonly terminal: Terminal;
   private readonly viewport: HTMLDivElement;
   private readonly scrollRange: HTMLDivElement;
+  private readonly historyBackdrop: TerminalHistoryBackdrop;
   private readonly host: HTMLDivElement;
   private readonly resizeObserver: ResizeObserver;
   private readonly terminalDisposables: Array<{ dispose(): void }> = [];
@@ -227,15 +231,36 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   private readonly copyFeedback = new Map<HTMLButtonElement, CopyFeedback>();
   private readonly copyAnnouncementAttempts = new Map<HTMLElement, number>();
   private cellHeightPixels = 0;
+  private cellWidthPixels = 0;
+  private gridPadY = 8;
   // Terminal position. The horizontal axis is the stylesheet's, keyed by the
   // shell's data-terminal-position; the vertical offset belongs to the
   // projection and is re-derived wherever the grid is measured.
   private terminalPosition: TerminalPosition = DEFAULT_TERMINAL_POSITION;
-  // How far the projection moves the grid down into the free space under it:
-  // nonzero only for Center with a grid shorter than the viewport.
+  // Vertical band above the top padding: nonzero only for Center while total
+  // transcript height is shorter than the viewport.
   private gridOffsetY = 0;
-  // That free space at the last measurement; the frozen overlay mirrors it.
+  // Document Y coordinate of buffer row 0 inside scrollRange (gridOffsetY + gridPadY).
+  private rowZeroY = 8;
+  // Free vertical space remaining below the transcript (viewportHeight - contentHeight).
   private gridFreeHeight = 0;
+  // Monotonic count of lines evicted from the top of xterm's normal scrollback
+  // ring since the last reset, tracked via one IMarker so parked readers and
+  // cached backdrop rows never drift on ring wrap.
+  private evictionOffset = 0;
+  private evictionMarker?: IMarker;
+  private evictionMarkerRow = -1;
+  private historyDrag?: {
+    anchorAbsRow: number;
+    anchorCol: number;
+    startedInHistory: boolean;
+    active: boolean;
+    startX: number;
+    startY: number;
+    lastClientX: number;
+    lastClientY: number;
+    scrollFrame?: number;
+  };
   private projectedRow = -1;
   private projectedBuffer: "normal" | "alternate" = "normal";
   private applyingProjection = false;
@@ -585,6 +610,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.sessionDraftScope = options.composerStorageScope ?? null;
     const initialPreferences = options.preferences?.snapshot();
     const initialTheme = unifiedTheme(initialPreferences?.preferences.theme ?? "default");
+    this.activeThemeID = initialTheme.id;
     this.fontPreference = initialPreferences?.preferences.fontSize ?? null;
     this.composerFontPreference = initialPreferences?.preferences.composerFontSize ?? DEFAULT_COMPOSER_FONT_SIZE;
     this.terminalPosition = initialPreferences?.preferences.terminalPosition ?? DEFAULT_TERMINAL_POSITION;
@@ -819,7 +845,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     const quickActions = document.createElement("button");
     quickActions.type = "button";
     quickActions.className = "persea-unified-quick-actions";
-    quickActions.textContent = "\u2630";
+    quickActions.replaceChildren(clipboardIcon("menu"));
     quickActions.title = "Quick actions";
     quickActions.setAttribute("aria-label", "Quick actions");
     quickActions.setAttribute("aria-expanded", "false");
@@ -838,7 +864,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     const composerToggle = document.createElement("button");
     composerToggle.type = "button";
     composerToggle.className = "persea-unified-composer-toggle";
-    composerToggle.textContent = "✎";
+    composerToggle.replaceChildren(clipboardIcon("compose"));
     composerToggle.title = "Open composer";
     composerToggle.setAttribute("aria-label", "Open composer");
     composerToggle.setAttribute("aria-expanded", "false");
@@ -895,7 +921,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       if (!this.explainerPopover.hidden) this.closeExplainer();
     };
     const onToolbarKeydown = (event: KeyboardEvent) => {
-      if (event.key !== "Escape") return;
+      if (event.key !== "Escape" || event.isComposing || event.keyCode === 229) return;
       if (!this.explainerPopover.hidden) {
         event.preventDefault();
         event.stopPropagation();
@@ -935,13 +961,15 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     viewport.className = "persea-unified-scroll";
     const scrollRange = document.createElement("div");
     scrollRange.className = "persea-unified-scroll-range";
+    const historyBackdrop = new TerminalHistoryBackdrop();
     const host = document.createElement("div");
     host.className = "persea-unified-xterm";
     host.tabIndex = 0;
     host.setAttribute("role", "application");
     host.setAttribute("aria-label", "Unified terminal input");
-    scrollRange.append(host);
+    scrollRange.append(historyBackdrop.element, host);
     viewport.append(scrollRange);
+    this.historyBackdrop = historyBackdrop;
     const loading = document.createElement("section");
     loading.className = "persea-unified-loading";
     loading.dataset.state = "replaying";
@@ -1246,7 +1274,10 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       this.cleanupListeners.push(() => switcher.dispose());
       this.cleanupListeners.push(bindTapActivation(
         switcher.refresh,
-        () => { void this.loadSessionInventory(true); },
+        () => {
+          switcher.requestRefreshSort();
+          void this.loadSessionInventory(true);
+        },
         () => undefined,
         () => !this.closed,
         () => this.keyInteractionGeneration,
@@ -1363,6 +1394,31 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     });
     this.terminal.attachCustomKeyEventHandler((event) => {
       if (this.syntheticKeyDepth > 0) return true;
+      if (
+        !this.closed
+        && !this.selectMode
+        && event.shiftKey
+        && !event.ctrlKey
+        && !event.altKey
+        && !event.metaKey
+        && (event.key === "PageUp" || event.key === "PageDown")
+        && this.terminal.buffer.active.type === "normal"
+      ) {
+        const maxScroll = Math.max(0, this.viewport.scrollHeight - this.viewport.clientHeight);
+        if (maxScroll > 0) {
+          if (event.type === "keydown") {
+            event.preventDefault();
+            const cellHeight = this.cellHeightPixels || this.measureCellHeight() || 16;
+            const pageStep = Math.max(cellHeight, this.viewport.clientHeight - cellHeight);
+            const delta = event.key === "PageUp" ? -pageStep : pageStep;
+            this.viewport.scrollTop = Math.max(0, Math.min(maxScroll, this.viewport.scrollTop + delta));
+            this.followingTail = this.isFollowingTail();
+            this.lastSyncedScrollTop = this.viewport.scrollTop;
+            this.applyCanonicalScroll();
+          }
+          return false;
+        }
+      }
       const disposition = this.iosBackspace.handleCustomKey(event);
       if (event.type === "keydown") {
         this.traceInput("keydown", { key: event.key, code: event.code, keyCode: event.keyCode, composing: event.isComposing, repeat: event.repeat, disposition });
@@ -1535,22 +1591,118 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       this.selectionPointerActive = false;
       this.selectionEdgeActive = false;
     };
-    host.addEventListener("pointerdown", onPointerDown);
+    const onHistoryMouseDown = (event: MouseEvent) => {
+      if (this.closed || this.selectMode || event.button !== 0 || this.terminal.buffer.active.type !== "normal") return;
+      this.syncEvictionForInteractiveRead();
+      const cell = this.bufferCellAtClientPoint(event.clientX, event.clientY, true, event.detail === 2 ? "cell" : "boundary");
+      if (!cell || cell.row >= this.syncedBaseY) return;
+      event.preventDefault();
+      if (event.detail >= 3) {
+        this.selectHistoryLogicalLine(cell.row);
+        this.focusTerminalPreservingKeyboard();
+        return;
+      }
+      if (event.detail === 2) {
+        this.selectHistoryWord(cell.row, cell.column);
+        this.focusTerminalPreservingKeyboard();
+        return;
+      }
+      this.terminal.clearSelection();
+      this.stopHistoryDragScroll();
+      this.historyDrag = {
+        anchorAbsRow: this.evictionOffset + cell.row,
+        anchorCol: cell.column,
+        startedInHistory: true,
+        active: false,
+        startX: event.clientX,
+        startY: event.clientY,
+        lastClientX: event.clientX,
+        lastClientY: event.clientY,
+      };
+    };
+    const onLiveHostMouseDown = (event: MouseEvent) => {
+      if (
+        this.closed
+        || this.selectMode
+        || event.button !== 0
+        || event.altKey
+        || this.terminal.buffer.active.type !== "normal"
+        || this.terminal.modes.mouseTrackingMode !== "none"
+        || this.syncedBaseY <= 0
+      ) return;
+      this.syncEvictionForInteractiveRead();
+      const cell = this.bufferCellAtClientPoint(event.clientX, event.clientY, true, "boundary");
+      if (!cell || cell.row < this.syncedBaseY) return;
+      this.stopHistoryDragScroll();
+      this.historyDrag = {
+        anchorAbsRow: this.evictionOffset + cell.row,
+        anchorCol: cell.column,
+        startedInHistory: false,
+        active: false,
+        startX: event.clientX,
+        startY: event.clientY,
+        lastClientX: event.clientX,
+        lastClientY: event.clientY,
+      };
+    };
+    const onHistoryMouseMoveCapture = (event: MouseEvent) => {
+      const drag = this.historyDrag;
+      if (!drag) return;
+      if ((event.buttons & 1) === 0 || this.closed || this.selectMode) {
+        this.finishHistoryDrag(false);
+        return;
+      }
+      drag.lastClientX = event.clientX;
+      drag.lastClientY = event.clientY;
+      if (!drag.startedInHistory && !drag.active) {
+        if (event.altKey || this.terminal.buffer.active.type !== "normal" || this.syncedBaseY <= 0) return;
+        const screenRect = this.renderedScreen()?.getBoundingClientRect();
+        if (!screenRect || event.clientY >= screenRect.top) return;
+        drag.active = true;
+      } else if (drag.startedInHistory && !drag.active) {
+        if (Math.hypot(event.clientX - drag.startX, event.clientY - drag.startY) < 3) return;
+        drag.active = true;
+      }
+      if (!drag.active) return;
+      event.stopPropagation();
+      this.updateHistoryDragSelection(event.clientX, event.clientY);
+      this.ensureHistoryDragScroll();
+    };
+    const onHistoryMouseUpCapture = () => {
+      if (!this.historyDrag) return;
+      this.finishHistoryDrag(true);
+    };
+    const onHistoryWindowBlur = () => {
+      if (!this.historyDrag) return;
+      this.finishHistoryDrag(false);
+    };
+    viewport.addEventListener("pointerdown", onPointerDown);
     window.addEventListener("pointermove", onPointerMove, true);
     window.addEventListener("pointerup", endPointer, true);
     window.addEventListener("pointercancel", endPointer, true);
+    this.historyBackdrop.element.addEventListener("mousedown", onHistoryMouseDown);
+    host.addEventListener("mousedown", onLiveHostMouseDown, true);
+    window.addEventListener("mousemove", onHistoryMouseMoveCapture, true);
+    window.addEventListener("mouseup", onHistoryMouseUpCapture, true);
+    window.addEventListener("blur", onHistoryWindowBlur);
     this.cleanupListeners.push(
-      () => host.removeEventListener("pointerdown", onPointerDown),
+      () => viewport.removeEventListener("pointerdown", onPointerDown),
       () => window.removeEventListener("pointermove", onPointerMove, true),
       () => window.removeEventListener("pointerup", endPointer, true),
       () => window.removeEventListener("pointercancel", endPointer, true),
+      () => this.historyBackdrop.element.removeEventListener("mousedown", onHistoryMouseDown),
+      () => host.removeEventListener("mousedown", onLiveHostMouseDown, true),
+      () => window.removeEventListener("mousemove", onHistoryMouseMoveCapture, true),
+      () => window.removeEventListener("mouseup", onHistoryMouseUpCapture, true),
+      () => window.removeEventListener("blur", onHistoryWindowBlur),
+      () => this.stopHistoryDragScroll(),
       cancelTerminalLongPress,
     );
 
     this.terminalDisposables.push(
-      this.terminal.onRender(() => this.scheduleReconcile()),
+      this.terminal.onRender(() => this.handleTerminalRender()),
       this.terminal.buffer.onBufferChange((buffer) => this.bufferChanged(buffer.type)),
-      this.terminal.onScroll((line) => this.selectionEdgeScroll(line)),
+      this.terminal.onScroll((line) => this.handleXtermScroll(line)),
     );
     // Only a real container resize re-fits. A scrollbar appearing or vanishing
     // changes the content box but not the border box, and re-fitting on that
@@ -1639,6 +1791,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       // A new selection retires the previous outcome: "Selection copied" left
       // standing over a different selection is a lie.
       copyStatus.textContent = "";
+      this.historyBackdrop.syncSelection(this.terminal.getSelectionPosition());
       this.renderSheetState();
       // A mouse selection turns the Paste slot into Copy on a fine pointer too.
       this.renderContextualSelectionState();
@@ -1777,6 +1930,8 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     document.body.dataset.perseaTheme = id;
     this.terminal.options.theme = theme.xterm;
     this.identitySessionSwitcher?.setTheme();
+    this.historyBackdrop.invalidate();
+    this.renderHistoryBackdrop();
   }
 
   // The stylesheet moves the grid sideways as soon as the attribute changes;
@@ -2082,6 +2237,8 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     const anchor = this.captureAnchor();
     this.scrollbackRows = rows;
     this.terminal.options.scrollback = rows;
+    this.syncEvictionOffset();
+    this.historyBackdrop.invalidate();
     this.syncNativeScroll(anchor.following, anchor);
     this.syncScrollbackControl();
     this.options.onScrollbackChanged?.(rows);
@@ -2364,7 +2521,11 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
           const rich = this.frozenSelectionRichCopy();
           text = rich?.plain ?? selection.toString();
           richHtml = rich?.html;
-        } else if (target instanceof Node && this.host.contains(target)) {
+        } else if (
+          target instanceof Node
+          && (this.host.contains(target) || (this.viewport.contains(target) && (!selection || selection.isCollapsed)))
+          && this.terminal.hasSelection()
+        ) {
           const rich = extractLiveSelectionRichCopy(this.terminal, this.renderedFontSize());
           text = rich?.plain ?? this.terminal.getSelection();
           richHtml = rich?.html;
@@ -2457,16 +2618,55 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     return { local: copied, store: "pending" };
   }
 
+  private renderedLetterSpacing(): string {
+    const rowsEl = this.terminal.element?.querySelector<HTMLElement>(".xterm-rows");
+    if (!rowsEl) return "normal";
+    return getComputedStyle(rowsEl).letterSpacing || "normal";
+  }
+
+  private bufferCellAtClientPoint(
+    clientX: number,
+    clientY: number,
+    clamp: boolean,
+    columnRounding: "boundary" | "cell" = "boundary",
+  ): Readonly<{ row: number; column: number }> | undefined {
+    const screen = this.renderedScreen();
+    const screenBounds = screen?.getBoundingClientRect();
+    const viewportBounds = this.viewport.getBoundingClientRect();
+    const zoom = this.localZoomFactor();
+    const cellHeight = this.cellHeightPixels || this.measureCellHeight() || 0;
+    const cellWidth = screenBounds && this.terminal.cols > 0
+      ? (screenBounds.width / zoom) / this.terminal.cols
+      : this.cellWidthPixels;
+    if (!screenBounds || !(cellHeight > 0) || !(cellWidth > 0)) return undefined;
+    const buffer = this.terminal.buffer.active;
+    const historyRows = buffer.type === "normal" ? this.syncedBaseY : 0;
+    const totalRows = historyRows + this.terminal.rows;
+    if (totalRows <= 0) return undefined;
+    const originY = viewportBounds.top + this.viewport.clientTop * zoom;
+    const contentY = (clientY - originY) / zoom + this.viewport.scrollTop - this.rowZeroY;
+    const localX = (clientX - screenBounds.left) / zoom;
+    const rawRow = Math.floor(contentY / cellHeight);
+    const rawCol = Math.floor(localX / cellWidth);
+    if (!clamp) {
+      if (clientX < screenBounds.left || clientX > screenBounds.right) return undefined;
+      if (clientY < viewportBounds.top || clientY > viewportBounds.bottom) return undefined;
+      if (rawRow < 0 || rawRow >= totalRows) return undefined;
+      return Object.freeze({
+        row: rawRow,
+        column: Math.max(0, Math.min(this.terminal.cols - 1, rawCol)),
+      });
+    }
+    return Object.freeze({
+      row: Math.max(0, Math.min(totalRows - 1, rawRow)),
+      column: columnRounding === "cell"
+        ? Math.max(0, Math.min(this.terminal.cols - 1, rawCol))
+        : Math.max(0, Math.min(this.terminal.cols, Math.round(localX / cellWidth))),
+    });
+  }
+
   private frozenCellAtClientPoint(clientX: number, clientY: number): Readonly<{ row: number; column: number }> | undefined {
-    const screen = this.host.querySelector<HTMLElement>(".xterm-screen");
-    const bounds = screen?.getBoundingClientRect();
-    if (!bounds || clientX < bounds.left || clientX > bounds.right || clientY < bounds.top || clientY > bounds.bottom) return undefined;
-    const rowHeight = bounds.height / this.terminal.rows;
-    const columnWidth = bounds.width / this.terminal.cols;
-    if (!(rowHeight > 0) || !(columnWidth > 0)) return undefined;
-    const visibleRow = Math.max(0, Math.min(this.terminal.rows - 1, Math.floor((clientY - bounds.top) / rowHeight)));
-    const column = Math.max(0, Math.min(this.terminal.cols - 1, Math.floor((clientX - bounds.left) / columnWidth)));
-    return Object.freeze({ row: this.terminal.buffer.active.viewportY + visibleRow, column });
+    return this.bufferCellAtClientPoint(clientX, clientY, false);
   }
 
   private captureFrozenSnapshot(): FrozenTerminalSnapshot {
@@ -2587,6 +2787,8 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       fontFamily: this.terminal.options.fontFamily ?? "ui-monospace, monospace",
       fontSizePixels: this.renderedFontSize(),
       rowHeightPixels: this.cellHeightPixels || this.measureCellHeight() || 17,
+      cellWidthPixels: this.cellWidthPixels || undefined,
+      letterSpacing: this.renderedLetterSpacing(),
       lines: Object.freeze(lines),
     });
   }
@@ -2595,55 +2797,48 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     // Freeze the renderer's actual presentation together with its cells. The
     // live xterm may refit while this overlay is open; selection geometry must
     // continue to describe the captured grid, not a fallback 14px transcript.
+    const theme = unifiedTheme(this.activeThemeID);
     this.selectBody.style.setProperty("--persea-terminal-font-family", snapshot.fontFamily);
     this.selectBody.style.setProperty("--persea-terminal-font-size", `${snapshot.fontSizePixels}px`);
     this.selectBody.style.setProperty("--persea-terminal-row-height", `${snapshot.rowHeightPixels}px`);
-    // Placement is frozen the same way: the body mirrors the live projection —
-    // the band above the grid, the grid's width, and room below for the last
-    // screen to sit where it sat — so entering Select moves no text.
-    this.selectBody.style.setProperty("--persea-select-offset-top", `${this.gridOffsetY}px`);
-    this.selectBody.style.setProperty("--persea-select-band-bottom", `${this.gridFreeHeight - this.gridOffsetY}px`);
+    this.selectBody.style.setProperty("--persea-terminal-letter-spacing", snapshot.letterSpacing ?? "normal");
+    // Placement mirrors the live transcript's exact top origin, width, and
+    // end gutter so entering Select preserves pixel position with zero void.
+    const padBottom = Math.max(this.gridPadY, this.gridPadY + this.gridFreeHeight);
+    this.selectBody.style.setProperty("--persea-select-offset-top", `${this.rowZeroY}px`);
+    this.selectBody.style.setProperty("--persea-select-pad-bottom", `${padBottom}px`);
     this.selectBody.style.setProperty("--persea-select-grid-width", this.host.style.width);
-    const fragment = document.createDocumentFragment();
-    snapshot.lines.forEach((line, index) => {
-      const row = document.createElement("span");
-      row.className = "persea-unified-select__row";
-      row.dataset.row = String(index);
-      if (line.segments && line.segments.length > 0) {
-        for (const segment of line.segments) {
-          const cell = document.createElement("span");
-          cell.className = "persea-unified-select__cell";
-          cell.dataset.style = frozenStyleKey(segment.style);
-          cell.textContent = segment.text;
-          if (segment.style.foreground) cell.style.color = segment.style.foreground;
-          if (segment.style.background) cell.style.backgroundColor = segment.style.background;
-          if (segment.style.bold) cell.style.fontWeight = "700";
-          if (segment.style.dim) cell.style.opacity = "0.6";
-          if (segment.style.italic) cell.style.fontStyle = "italic";
-          if (segment.style.invisible) {
-            cell.dataset.invisible = "true";
-            cell.style.visibility = "hidden";
-            cell.setAttribute("aria-hidden", "true");
+    const CHUNK_ROWS = 64;
+    const canvas = document.createElement("div");
+    canvas.className = "persea-unified-select__canvas";
+    canvas.style.height = `${snapshot.lines.length * snapshot.rowHeightPixels}px`;
+    for (let start = 0; start < snapshot.lines.length; start += CHUNK_ROWS) {
+      const chunk = document.createElement("div");
+      chunk.className = "persea-unified-select__chunk";
+      chunk.style.top = `${start * snapshot.rowHeightPixels}px`;
+      const end = Math.min(snapshot.lines.length, start + CHUNK_ROWS);
+      for (let index = start; index < end; index += 1) {
+        const line = snapshot.lines[index]!;
+        const row = document.createElement("span");
+        row.className = "persea-unified-select__row";
+        row.dataset.row = String(index);
+        if (line.segments && line.segments.length > 0) {
+          for (const segment of line.segments) {
+            const cell = document.createElement("span");
+            cell.className = "persea-unified-select__cell";
+            cell.dataset.style = frozenStyleKey(segment.style);
+            cell.textContent = segment.text;
+            applyFrozenCellStyle(cell, segment.style, theme.foreground);
+            row.append(cell);
           }
-          if (segment.style.blink) {
-            cell.dataset.blink = "true";
-            cell.classList.add("persea-unified-select__cell--blink");
-          }
-          if (segment.style.overline) cell.dataset.overline = "true";
-          const decorations = [
-            segment.style.underline ? "underline" : "",
-            segment.style.strikethrough ? "line-through" : "",
-            segment.style.overline ? "overline" : "",
-          ].filter(Boolean);
-          if (decorations.length > 0) cell.style.textDecorationLine = decorations.join(" ");
-          row.append(cell);
+        } else {
+          row.textContent = line.text;
         }
-      } else {
-        row.textContent = line.text;
+        chunk.append(row);
       }
-      fragment.append(row);
-    });
-    this.selectBody.replaceChildren(fragment);
+      canvas.append(chunk);
+    }
+    this.selectBody.replaceChildren(canvas);
   }
 
   private selectFrozenCell(snapshot: FrozenTerminalSnapshot, cell: Readonly<{ row: number; column: number }>): void {
@@ -2706,7 +2901,8 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.viewport.setAttribute("aria-hidden", "true");
     this.selectOverlay.hidden = false;
     this.selectStatus.textContent = "";
-    this.selectBody.scrollTop = this.selectSnapshot.viewportY * this.selectSnapshot.rowHeightPixels;
+    this.selectBody.scrollTop = this.viewport.scrollTop;
+    this.selectBody.scrollLeft = this.viewport.scrollLeft;
     if (cell) this.selectFrozenCell(this.selectSnapshot, cell);
     this.renderContextualSelectionState();
     this.renderSheetState();
@@ -4032,6 +4228,10 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.sessionFavoritesAbort?.abort();
     this.sessionFavoritesAbort = undefined;
     this.restoreKeyboardOnCommit = false;
+    this.stopHistoryDragScroll();
+    this.historyDrag = undefined;
+    this.resetEvictionTracking();
+    this.historyBackdrop.dispose();
     this.clipboardPanel?.dispose();
     this.preferenceSubscription?.dispose();
     this.preferenceSubscription = undefined;
@@ -4221,6 +4421,8 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     // and only the byte decoder holds a cut character.
     this.inOrder(generation, "REPLAY_FAILED", CANCEL, () => {
       if (this.prepared !== frame || this.closed) return;
+      this.resetEvictionTracking();
+      this.historyBackdrop.hide();
       this.terminal.reset();
       this.applyTerminalGeometry(frame.columns, frame.rows);
     });
@@ -4344,7 +4546,11 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   private applyTerminalGeometry(columns: number, rows: number): void {
     this.committedColumns = columns;
     this.committedRows = rows;
-    if (this.terminal.cols !== columns || this.terminal.rows !== rows) this.terminal.resize(columns, rows);
+    if (this.terminal.cols !== columns || this.terminal.rows !== rows) {
+      this.terminal.resize(columns, rows);
+      this.syncEvictionOffset();
+      this.historyBackdrop.invalidate();
+    }
   }
 
   // --- explicit vertical fit ------------------------------------------------
@@ -4439,6 +4645,20 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       this.setIdentityInfo(this.options.sessionSwitch === undefined);
     }
     this.identityDetails.hidden = !open;
+    if (open && this.options.workspaceCell) {
+      const toolbarRect = this.identityTag.closest(".persea-unified-toolbar")?.getBoundingClientRect() ?? this.identityTag.getBoundingClientRect();
+      const visibleBottom = this.visualViewportHeight ?? window.innerHeight;
+      const available = Math.max(160, Math.floor(visibleBottom - toolbarRect.bottom - 16));
+      this.identityDetails.style.setProperty("--persea-identity-max-height", `${available}px`);
+      this.identityDetails.removeAttribute("data-workspace-align");
+      const detailsRect = this.identityDetails.getBoundingClientRect();
+      if (detailsRect.left < 8 && window.innerWidth - toolbarRect.left >= toolbarRect.right) {
+        this.identityDetails.dataset.workspaceAlign = "start";
+      }
+    } else if (!open) {
+      this.identityDetails.style.removeProperty("--persea-identity-max-height");
+      this.identityDetails.removeAttribute("data-workspace-align");
+    }
     if (open) this.identitySessionSwitcher?.onOpen();
     this.identityTag.setAttribute("aria-expanded", open ? "true" : "false");
     if (!open && this.popoverOwner === "tag") this.popoverOwner = "none";
@@ -4734,8 +4954,9 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     const cellHeight = this.measureCellHeight();
     if (cellHeight === undefined) return undefined;
     const style = getComputedStyle(this.host);
-    const verticalPadding = Number.parseFloat(style.paddingTop) + Number.parseFloat(style.paddingBottom);
-    const available = this.viewport.clientHeight - (Number.isFinite(verticalPadding) ? verticalPadding : 0);
+    const padX = Number.parseFloat(style.paddingLeft);
+    const verticalPadding = Number.isFinite(padX) && padX > 0 ? padX * 2 : 16;
+    const available = this.viewport.clientHeight - verticalPadding;
     if (!Number.isFinite(available) || available <= 0) return undefined;
     const rows = Math.floor(available / cellHeight);
     return Number.isFinite(rows) && rows > 0 ? rows : undefined;
@@ -4877,7 +5098,8 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   private measureFitColumns(): number | undefined {
     const bounds = this.renderedScreen()?.getBoundingClientRect();
     if (!bounds || bounds.width <= 0 || this.terminal.cols <= 0) return undefined;
-    const cellWidth = bounds.width / this.terminal.cols;
+    const zoom = this.localZoomFactor();
+    const cellWidth = (bounds.width / zoom) / this.terminal.cols;
     const style = getComputedStyle(this.host);
     const horizontalPadding = Number.parseFloat(style.paddingLeft) + Number.parseFloat(style.paddingRight);
     const available = this.viewport.clientWidth - (Number.isFinite(horizontalPadding) ? horizontalPadding : 0);
@@ -5019,28 +5241,155 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     return this.terminal.element?.querySelector<HTMLElement>(".xterm-screen") ?? undefined;
   }
 
+  // Returns the cumulative CSS zoom factor affecting viewport layout boxes.
+  // getBoundingClientRect() reports zoom-scaled viewport pixels while
+  // clientHeight / scrollHeight / scrollTop / inline style lengths operate in
+  // unzoomed local CSS pixels, so rect measurements divide by this factor.
+  private localZoomFactor(): number {
+    const el = this.viewport as HTMLElement & { currentCSSZoom?: number };
+    if (typeof el.currentCSSZoom === "number" && Number.isFinite(el.currentCSSZoom) && el.currentCSSZoom > 0.1) {
+      return el.currentCSSZoom;
+    }
+    let zoom = 1;
+    for (let node: HTMLElement | null = this.viewport; node; node = node.parentElement) {
+      const raw = (getComputedStyle(node) as CSSStyleDeclaration & { zoom?: string }).zoom;
+      const parsed = raw ? Number.parseFloat(raw) : Number.NaN;
+      if (Number.isFinite(parsed) && parsed > 0.1 && Math.abs(parsed - 1) > 1e-4) {
+        zoom *= parsed;
+      }
+    }
+    return zoom;
+  }
+
   private measureCellHeight(): number | undefined {
-    const height = this.renderedScreen()?.getBoundingClientRect().height ?? 0;
-    const measured = height / this.terminal.rows;
+    const screen = this.renderedScreen();
+    const height = screen?.getBoundingClientRect().height ?? 0;
+    const renderedRows = screen?.querySelectorAll(".xterm-rows > div").length ?? 0;
+    const rowDivisor = renderedRows > 0 ? renderedRows : this.terminal.rows;
+    const measured = (height / this.localZoomFactor()) / rowDivisor;
     return Number.isFinite(measured) && measured > 0 ? measured : undefined;
   }
 
-  // The rendered grid's own border-box footprint. Scroll geometry is derived
-  // from this, never from the viewport: the viewport is what the reader has,
-  // the grid is what there is to read.
-  private measureGrid(): { cellHeight: number; width: number; height: number } | undefined {
-    const rect = this.renderedScreen()?.getBoundingClientRect();
-    if (!rect) return undefined;
-    const cellHeight = rect.height / this.terminal.rows;
-    if (!Number.isFinite(cellHeight) || cellHeight <= 0 || !(rect.width > 0)) return undefined;
+  private measureGrid(): {
+    cellHeight: number;
+    cellWidth: number;
+    padY: number;
+    width: number;
+    hostHeight: number;
+    outerHeight: number;
+  } | undefined {
+    const screen = this.renderedScreen();
+    const rect = screen?.getBoundingClientRect();
+    if (!screen || !rect) return undefined;
+    const zoom = this.localZoomFactor();
+    const localWidth = rect.width / zoom;
+    const localHeight = rect.height / zoom;
+    const renderedRows = screen.querySelectorAll(".xterm-rows > div").length;
+    const rowDivisor = renderedRows > 0 ? renderedRows : this.terminal.rows;
+    const cellHeight = localHeight / rowDivisor;
+    const cellWidth = localWidth / this.terminal.cols;
+    if (!Number.isFinite(cellHeight) || cellHeight <= 0 || !Number.isFinite(cellWidth) || cellWidth <= 0 || !(localWidth > 0)) return undefined;
     const style = getComputedStyle(this.host);
-    const horizontal = Number.parseFloat(style.paddingLeft) + Number.parseFloat(style.paddingRight);
-    const vertical = Number.parseFloat(style.paddingTop) + Number.parseFloat(style.paddingBottom);
+    const padLeft = Number.parseFloat(style.paddingLeft);
+    const padRight = Number.parseFloat(style.paddingRight);
+    const horizontal = (Number.isFinite(padLeft) ? padLeft : 0) + (Number.isFinite(padRight) ? padRight : 0);
+    // Vertical padding lives once at the top and bottom outer edges of the
+    // transcript (matching horizontal 0.5rem) rather than on the host itself,
+    // so history row baseY-1 meets live row 0 with zero gap.
+    const padY = Number.isFinite(padLeft) && padLeft > 0 ? padLeft : 8;
+    const gridHeight = cellHeight * this.terminal.rows;
     return {
       cellHeight,
-      width: Math.ceil(rect.width + (Number.isFinite(horizontal) ? horizontal : 0)),
-      height: Math.ceil(rect.height + (Number.isFinite(vertical) ? vertical : 0)),
+      cellWidth,
+      padY,
+      width: Math.ceil(localWidth + horizontal),
+      hostHeight: Math.ceil(gridHeight),
+      outerHeight: Math.ceil(gridHeight + 2 * padY),
     };
+  }
+
+  private resetEvictionTracking(): void {
+    this.finishHistoryDrag(false);
+    this.evictionMarker?.dispose();
+    this.evictionMarker = undefined;
+    this.evictionMarkerRow = -1;
+    this.evictionOffset = 0;
+  }
+
+  private syncEvictionOffset(): number {
+    if (this.terminal.buffer.active.type !== "normal") return 0;
+    const normal = this.terminal.buffer.normal;
+    const baseY = normal.baseY;
+    let evicted = 0;
+    if (baseY <= 0) {
+      if (this.evictionMarker !== undefined) {
+        this.evictionMarker.dispose();
+        this.evictionMarker = undefined;
+        this.evictionMarkerRow = -1;
+        this.historyBackdrop.invalidate();
+      }
+      this.evictionOffset = 0;
+      return 0;
+    }
+    if (this.evictionMarker !== undefined) {
+      const currentLine = this.evictionMarker.line;
+      if (currentLine < 0) {
+        // Burst eviction past the marker or buffer clear: bump evictionOffset
+        // monotonically so cached row keys cannot collide with new lines.
+        evicted = Math.max(1, this.evictionMarkerRow + 1);
+        this.evictionOffset += evicted;
+        this.historyBackdrop.invalidate();
+        this.evictionMarker.dispose();
+        this.evictionMarker = undefined;
+        this.evictionMarkerRow = -1;
+      } else if (currentLine < this.evictionMarkerRow) {
+        evicted = this.evictionMarkerRow - currentLine;
+        this.evictionOffset += evicted;
+        this.evictionMarkerRow = currentLine;
+      }
+    }
+    const targetRow = baseY - 1;
+    if (this.evictionMarker === undefined || this.evictionMarkerRow !== targetRow) {
+      this.evictionMarker?.dispose();
+      const offset = targetRow - (baseY + normal.cursorY);
+      const next = this.terminal.registerMarker(offset);
+      this.evictionMarker = next;
+      this.evictionMarkerRow = next ? next.line : -1;
+    }
+    return evicted;
+  }
+
+  private syncEvictionForInteractiveRead(): void {
+    const evicted = this.syncEvictionOffset();
+    if (evicted <= 0) return;
+    const cellHeight = this.cellHeightPixels || this.measureCellHeight();
+    if (cellHeight !== undefined && !this.followingTail) {
+      const nextTop = Math.max(0, this.viewport.scrollTop - evicted * cellHeight);
+      if (Math.abs(nextTop - this.viewport.scrollTop) > 0.5) {
+        this.viewport.scrollTop = nextTop;
+      }
+      this.lastSyncedScrollTop = this.viewport.scrollTop;
+    }
+    if (this.pendingLiveScroll) {
+      const freshAnchor = this.captureAnchor();
+      const follow = this.followingTail && freshAnchor.following;
+      this.pendingLiveScroll = {
+        generation: this.pendingLiveScroll.generation,
+        followTail: follow,
+        anchor: { ...freshAnchor, following: follow },
+      };
+    }
+  }
+
+  private pinXtermToLiveTail(): void {
+    const buffer = this.terminal.buffer.active;
+    if (buffer.type !== "normal" || buffer.viewportY === buffer.baseY) return;
+    this.applyingProjection = true;
+    try {
+      this.terminal.scrollToBottom();
+    } finally {
+      this.applyingProjection = false;
+    }
   }
 
   private isFollowingTail(): boolean {
@@ -5066,16 +5415,34 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     bufferType = this.terminal.buffer.active.type,
     baseY = this.terminal.buffer.active.baseY,
   ): ScrollAnchor {
+    // Capture against the CURRENT laid-out evictionOffset (before syncNativeScroll
+    // advances evictionOffset for newly evicted rows), so restoring anchor.absRow
+    // after syncEvictionOffset() keeps a parked reader glued to the exact same line.
     const measured = this.cellHeightPixels || this.measureCellHeight() || 0;
     if (!(measured > 0)) {
       return { bufferType, row: 0, fraction: 0, scalarRemainder: 0, following: this.isFollowingTail() };
     }
     const top = Math.max(0, this.viewport.scrollTop);
-    const row = Math.max(0, Math.min(baseY, Math.floor((top + 0.001) / measured)));
-    const scalarRemainder = Math.max(0, top - row * measured);
+    const relY = top - this.rowZeroY;
+    if (relY < 0) {
+      return {
+        bufferType,
+        row: 0,
+        absRow: bufferType === "normal" ? this.evictionOffset : undefined,
+        fraction: 0,
+        scalarRemainder: 0,
+        inTopGutter: true,
+        gutterTop: top,
+        following: this.isFollowingTail(),
+      };
+    }
+    const maxRow = Math.max(0, (bufferType === "normal" ? baseY : 0) + this.terminal.rows - 1);
+    const row = Math.max(0, Math.min(maxRow, Math.floor((relY + 0.001) / measured)));
+    const scalarRemainder = Math.max(0, relY - row * measured);
     return {
       bufferType,
       row,
+      absRow: bufferType === "normal" ? this.evictionOffset + row : undefined,
       fraction: Math.max(0, Math.min(0.999_999, scalarRemainder / measured)),
       scalarRemainder,
       following: this.isFollowingTail(),
@@ -5118,11 +5485,17 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       this.scheduleReconcile();
       return;
     }
+    this.pinXtermToLiveTail();
+    const anchor = requestedAnchor ?? this.captureAnchor();
+    this.syncEvictionOffset();
     const measured = grid.cellHeight;
     const previousHeight = this.cellHeightPixels || measured;
-    const anchor = requestedAnchor ?? this.captureAnchor();
+    const previousWidth = this.cellWidthPixels || grid.cellWidth;
     this.cellHeightPixels = measured;
-    const hostHeight = `${grid.height}px`;
+    this.cellWidthPixels = grid.cellWidth;
+    this.gridPadY = grid.padY;
+    const metricsChanged = Math.abs(previousHeight - measured) >= 0.01 || Math.abs(previousWidth - grid.cellWidth) >= 0.01;
+    const hostHeight = `${grid.hostHeight}px`;
     const hostWidth = `${grid.width}px`;
     if (this.lastHostHeight !== hostHeight) {
       this.host.style.height = hostHeight;
@@ -5136,28 +5509,43 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       this.lastHostWidth = hostWidth;
     }
     const buffer = this.terminal.buffer.active;
+    const historyRows = buffer.type === "normal" ? buffer.baseY : 0;
+    const historyHeight = historyRows * measured;
     const viewportHeight = this.viewport.clientHeight;
-    // Sizing the last screen by grid height rather than viewport height is what
-    // keeps the final rows reachable: a grid taller than the viewport needs that
-    // surplus in the range, or the bottom of the screen has nowhere to scroll to.
-    const rangeHeight = Math.ceil(buffer.baseY * measured + Math.max(grid.height, viewportHeight));
-    // Center spends the free space under a short grid evenly above and below
-    // it. The offset only moves the grid inside the band the range already
-    // reserves below the last history row, so the range, the row mapping,
-    // anchors and the follow-tail test are the same for every position, and a
-    // grid with no free space gets no offset.
-    this.gridFreeHeight = Math.max(0, viewportHeight - grid.height);
-    this.gridOffsetY = centersVertically(this.terminalPosition) ? Math.floor(this.gridFreeHeight / 2) : 0;
+    // Center positions a short live grid at restY; as normal scrollback grows,
+    // history fills the band above it smoothly without half-row jitter. Once
+    // history + live fills the viewport, topPad reaches 0 and all three
+    // positions flush the live tail to the viewport bottom. Alternate screen
+    // uses historyRows = 0 and stays boxed exactly at restY.
+    const restY = centersVertically(this.terminalPosition)
+      ? Math.floor(Math.max(0, viewportHeight - grid.outerHeight) / 2)
+      : 0;
+    const topPad = Math.max(0, restY - historyHeight);
+    const rowZeroY = topPad + grid.padY;
+    const contentHeight = topPad + historyHeight + grid.outerHeight;
+    const rangeHeight = Math.ceil(Math.max(viewportHeight, contentHeight));
+    this.gridOffsetY = topPad;
+    this.rowZeroY = rowZeroY;
+    this.gridFreeHeight = Math.max(0, viewportHeight - contentHeight);
+    this.syncedBaseY = historyRows;
+
     const rangeHeightPx = `${rangeHeight}px`;
     if (this.lastRangeHeight !== rangeHeightPx) {
       this.scrollRange.style.height = rangeHeightPx;
       this.lastRangeHeight = rangeHeightPx;
     }
-    this.syncedBaseY = buffer.baseY;
     if (this.lastRangeWidth !== hostWidth) {
       this.scrollRange.style.width = hostWidth;
       this.lastRangeWidth = hostWidth;
     }
+    // Live xterm stays pinned at baseY; scrolling up reveals history rows in
+    // the virtualized backdrop directly above host without calling scrollToLine.
+    const hostTop = `${rowZeroY + historyHeight}px`;
+    if (this.lastHostTop !== hostTop) {
+      this.host.style.top = hostTop;
+      this.lastHostTop = hostTop;
+    }
+
     // Read the range back from layout rather than trusting the height just
     // written. clientHeight is reported as a whole number, so under page zoom
     // it understates a fractional content box and the computed maximum lands
@@ -5170,19 +5558,66 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       if (followTail) {
         targetTop = maximumTop;
       } else if (anchor.bufferType === buffer.type) {
-        const remainder = Math.abs(previousHeight - measured) < 0.01
-          ? anchor.scalarRemainder
-          : anchor.fraction * measured;
-        targetTop = anchor.row * measured + remainder;
+        if (anchor.inTopGutter) {
+          targetTop = anchor.gutterTop ?? 0;
+        } else {
+          const maxRow = Math.max(0, historyRows + this.terminal.rows - 1);
+          const resolvedRow = anchor.absRow !== undefined
+            ? Math.max(0, Math.min(maxRow, anchor.absRow - this.evictionOffset))
+            : Math.max(0, Math.min(maxRow, anchor.row));
+          const remainder = Math.abs(previousHeight - measured) < 0.01
+            ? anchor.scalarRemainder
+            : anchor.fraction * measured;
+          targetTop = rowZeroY + resolvedRow * measured + remainder;
+        }
       } else {
         targetTop = this.viewport.scrollTop;
       }
     } else if (buffer.type === this.projectedBuffer) {
       targetTop = Math.min(this.viewport.scrollTop, maximumTop);
     }
+    this.projectedBuffer = buffer.type;
+    this.projectedRow = historyRows;
     this.viewport.scrollTop = Math.max(0, Math.min(maximumTop, targetTop));
     this.lastSyncedScrollTop = this.viewport.scrollTop;
-    this.applyCanonicalScroll();
+    this.renderHistoryBackdrop();
+    if (metricsChanged) this.refreshGeometryAffordances();
+  }
+
+  private renderHistoryBackdrop(): void {
+    if (this.closed) return;
+    const buffer = this.terminal.buffer.active;
+    if (buffer.type !== "normal" || this.syncedBaseY <= 0) {
+      this.historyBackdrop.hide();
+      return;
+    }
+    const cellHeight = this.cellHeightPixels || this.measureCellHeight() || 0;
+    const cellWidth = this.cellWidthPixels;
+    if (!(cellHeight > 0) || !(cellWidth > 0)) return;
+    const theme = unifiedTheme(this.activeThemeID);
+    const xtermTheme = (this.terminal.options.theme ?? theme.xterm) as Readonly<Record<string, string | undefined>>;
+    this.historyBackdrop.sync({
+      historyRows: Math.min(this.syncedBaseY, buffer.baseY),
+      cols: this.terminal.cols,
+      cellHeight,
+      cellWidth,
+      rowZeroY: this.rowZeroY,
+      gridWidthPx: this.lastHostWidth || this.host.style.width,
+      fontFamily: this.terminal.options.fontFamily ?? "ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace",
+      fontSizePx: this.renderedFontSize(),
+      letterSpacing: this.renderedLetterSpacing(),
+      background: xtermTheme.background ?? theme.background,
+      foreground: xtermTheme.foreground ?? theme.foreground,
+      selectionBackground: xtermTheme.selectionBackground ?? theme.selectionBackground,
+      scrollTop: this.viewport.scrollTop,
+      viewportHeight: this.viewport.clientHeight,
+      evictionOffset: this.evictionOffset,
+      buffer: this.terminal.buffer.normal,
+      theme: xtermTheme,
+      themeKey: theme.id,
+      drawBoldBright: this.terminal.options.drawBoldTextInBrightColors !== false,
+      selection: this.terminal.getSelectionPosition(),
+    });
   }
 
   private applyCanonicalScroll(): void {
@@ -5192,38 +5627,156 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       return;
     }
     this.cellHeightPixels = cellHeight;
+    this.pinXtermToLiveTail();
+    this.syncEvictionForInteractiveRead();
+    this.renderHistoryBackdrop();
+  }
+
+  private handleTerminalRender(): void {
+    if (this.closed || this.replaying || this.fitting || this.applyingProjection) return;
     const buffer = this.terminal.buffer.active;
-    // At the bottom of the range the projected row is known outright: it is
-    // baseY. Deriving it from scrollTop instead costs a whole row every time the
-    // browser settles the scroll a fraction of a pixel short of the computed
-    // maximum, which page zoom makes routine, and the row it costs is the one
-    // carrying the cursor. History above the tail keeps the cell arithmetic,
-    // where landing a fraction of a row out is invisible.
-    const maximumTop = Math.max(0, this.viewport.scrollHeight - this.viewport.clientHeight);
-    // scrollRange is sized for syncedBaseY. While xterm has parsed newer LIVE
-    // output whose syncNativeScroll has not run yet, clamp projection to
-    // syncedBaseY so host.style.top cannot stretch viewport.scrollHeight past
-    // scrollRange and break isFollowingTail().
-    const maxRow = Math.min(buffer.baseY, this.syncedBaseY);
-    const target = this.viewport.scrollTop >= maximumTop - 1
-      ? maxRow
-      : Math.max(0, Math.min(maxRow, Math.floor((this.viewport.scrollTop + 0.001) / cellHeight)));
-    const hostTop = `${target * cellHeight + this.gridOffsetY}px`;
-    if (this.lastHostTop !== hostTop) {
-      this.host.style.top = hostTop;
-      this.lastHostTop = hostTop;
+    if (this.backlogCoalesce === undefined && buffer.type === "normal") {
+      const evicted = this.evictionMarker !== undefined && this.evictionMarker.line !== this.evictionMarkerRow;
+      if (buffer.baseY !== this.syncedBaseY || evicted) {
+        const decision = this.liveScrollDecision();
+        this.syncNativeScroll(decision.followTail, decision.anchor);
+        return;
+      }
     }
-    // Font measurement can make xterm reconcile its own scrollbar after our
-    // last projection. Its live viewport must agree too; the cached row alone
-    // cannot prove that the requested history is still what it is painting.
-    if (target === this.projectedRow && buffer.type === this.projectedBuffer && buffer.viewportY === target) return;
-    this.projectedRow = target;
-    this.projectedBuffer = buffer.type;
-    this.applyingProjection = true;
-    try {
-      this.terminal.scrollToLine(target);
-    } finally {
-      this.applyingProjection = false;
+    this.scheduleReconcile();
+  }
+
+  private handleXtermScroll(line: number): void {
+    if (
+      this.closed
+      || this.applyingProjection
+      || this.replaying
+      || this.fitting
+      || this.terminal.buffer.active.type !== "normal"
+    ) return;
+    const baseY = this.terminal.buffer.active.baseY;
+    if (line < baseY) {
+      const cellHeight = this.cellHeightPixels || this.measureCellHeight();
+      if (cellHeight !== undefined && !this.historyDrag?.active) {
+        const deltaRows = baseY - Math.max(0, Math.floor(line));
+        this.viewport.scrollTop = Math.max(0, this.viewport.scrollTop - deltaRows * cellHeight);
+        this.followingTail = this.isFollowingTail();
+        this.lastSyncedScrollTop = this.viewport.scrollTop;
+      }
+      this.pinXtermToLiveTail();
+      this.renderHistoryBackdrop();
+    }
+  }
+
+  private selectHistoryWord(row: number, column: number): void {
+    const line = this.terminal.buffer.normal.getLine(row);
+    if (!line) return;
+    const separators = this.terminal.options.wordSeparator ?? " ()[]{}',\"`─‘’|";
+    const isSep = (ch: string): boolean => ch === "" || separators.includes(ch);
+    const charAt = (col: number): string => line.getCell(col)?.getChars() || " ";
+    const cols = this.terminal.cols;
+    const clampedCol = Math.max(0, Math.min(cols - 1, column));
+    const clickedSep = isSep(charAt(clampedCol));
+    let start = clampedCol;
+    let end = clampedCol + 1;
+    while (start > 0 && isSep(charAt(start - 1)) === clickedSep) start -= 1;
+    while (end < cols && isSep(charAt(end)) === clickedSep) end += 1;
+    this.terminal.select(start, row, Math.max(1, end - start));
+  }
+
+  private selectHistoryLogicalLine(row: number): void {
+    const normal = this.terminal.buffer.normal;
+    let start = Math.max(0, Math.min(normal.length - 1, row));
+    let end = start;
+    while (start > 0 && normal.getLine(start)?.isWrapped) start -= 1;
+    while (end + 1 < normal.length && normal.getLine(end + 1)?.isWrapped) end += 1;
+    this.terminal.selectLines(start, end);
+  }
+
+  private updateHistoryDragSelection(clientX: number, clientY: number): void {
+    const drag = this.historyDrag;
+    if (!drag || !drag.active) return;
+    if (this.terminal.buffer.active.type !== "normal") {
+      this.finishHistoryDrag(false);
+      return;
+    }
+    this.syncEvictionForInteractiveRead();
+    const focus = this.bufferCellAtClientPoint(clientX, clientY, true, "boundary");
+    if (!focus) return;
+    const cols = this.terminal.cols;
+    const maxRow = Math.max(0, this.terminal.buffer.normal.length - 1);
+    const rawAnchorRow = drag.anchorAbsRow - this.evictionOffset;
+    const anchorRow = rawAnchorRow < 0 ? 0 : Math.min(maxRow, rawAnchorRow);
+    const anchorCol = rawAnchorRow < 0 ? 0 : drag.anchorCol;
+    const forward = anchorRow < focus.row
+      || (anchorRow === focus.row && anchorCol <= focus.column);
+    let startRow = forward ? anchorRow : focus.row;
+    let startCol = forward ? anchorCol : focus.column;
+    const endRow = forward ? focus.row : anchorRow;
+    const endCol = forward ? focus.column : anchorCol;
+    if (startCol >= cols && endRow > startRow) {
+      startRow += 1;
+      startCol = 0;
+    }
+    const length = (endRow - startRow) * cols + (endCol - startCol);
+    if (length <= 0) {
+      this.terminal.clearSelection();
+    } else {
+      this.terminal.select(Math.max(0, Math.min(cols - 1, startCol)), startRow, length);
+    }
+  }
+
+  private ensureHistoryDragScroll(): void {
+    const drag = this.historyDrag;
+    if (!drag || !drag.active || drag.scrollFrame !== undefined) return;
+    const step = () => {
+      const current = this.historyDrag;
+      if (!current || !current.active || this.closed || this.selectMode) {
+        if (current) current.scrollFrame = undefined;
+        return;
+      }
+      const bounds = this.viewport.getBoundingClientRect();
+      const edge = 24;
+      let delta = 0;
+      if (current.lastClientY < bounds.top + edge) {
+        delta = -Math.max(4, Math.min(24, Math.round((bounds.top + edge - current.lastClientY) / 2)));
+      } else if (current.lastClientY > bounds.bottom - edge) {
+        delta = Math.max(4, Math.min(24, Math.round((current.lastClientY - (bounds.bottom - edge)) / 2)));
+      }
+      if (delta === 0) {
+        current.scrollFrame = undefined;
+        return;
+      }
+      const before = this.viewport.scrollTop;
+      const maximumTop = Math.max(0, this.viewport.scrollHeight - this.viewport.clientHeight);
+      this.viewport.scrollTop = Math.max(0, Math.min(maximumTop, before + delta));
+      if (this.viewport.scrollTop !== before) {
+        this.followingTail = this.isFollowingTail();
+        this.lastSyncedScrollTop = this.viewport.scrollTop;
+        this.renderHistoryBackdrop();
+        this.updateHistoryDragSelection(current.lastClientX, current.lastClientY);
+      }
+      current.scrollFrame = requestAnimationFrame(step);
+    };
+    const bounds = this.viewport.getBoundingClientRect();
+    if (drag.lastClientY < bounds.top + 24 || drag.lastClientY > bounds.bottom - 24) {
+      drag.scrollFrame = requestAnimationFrame(step);
+    }
+  }
+
+  private stopHistoryDragScroll(): void {
+    if (this.historyDrag?.scrollFrame !== undefined) {
+      cancelAnimationFrame(this.historyDrag.scrollFrame);
+      this.historyDrag.scrollFrame = undefined;
+    }
+  }
+
+  private finishHistoryDrag(allowFocusOnClick: boolean): void {
+    const drag = this.historyDrag;
+    this.stopHistoryDragScroll();
+    this.historyDrag = undefined;
+    if (allowFocusOnClick && drag?.startedInHistory && !this.closed && !this.selectMode) {
+      this.focusTerminalPreservingKeyboard();
     }
   }
 
@@ -5244,29 +5797,14 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     }
     this.activeBufferType = type;
     this.projectedRow = -1;
-    if (type === "alternate") this.syncNativeScroll(true);
-    else this.syncNativeScroll(this.normalAnchor.following, this.normalAnchor);
+    if (type === "alternate") {
+      this.historyBackdrop.hide();
+      this.syncNativeScroll(true);
+    } else {
+      this.syncNativeScroll(this.normalAnchor.following, this.normalAnchor);
+    }
     // Width refits are refused on the alternate screen.
     this.updateGeometryControl();
-  }
-
-  private selectionEdgeScroll(line: number): void {
-    if (
-      this.closed
-      || !this.selectionPointerActive
-      || !this.selectionEdgeActive
-      || this.applyingProjection
-      || this.nativeInput !== undefined
-      || this.writesInFlight !== 0
-      || this.replaying
-      || this.fitting
-    ) return;
-    const cellHeight = this.cellHeightPixels || this.measureCellHeight();
-    if (cellHeight === undefined) return;
-    const row = Math.max(0, Math.min(this.terminal.buffer.active.baseY, Math.floor(line)));
-    this.viewport.scrollTop = row * cellHeight;
-    this.lastSyncedScrollTop = this.viewport.scrollTop;
-    this.applyCanonicalScroll();
   }
 
   private scrollToBottom(): void {
@@ -5402,10 +5940,13 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       return;
     }
     const style = getComputedStyle(this.host);
-    const horizontalPadding = Number.parseFloat(style.paddingLeft) + Number.parseFloat(style.paddingRight);
-    const verticalPadding = Number.parseFloat(style.paddingTop) + Number.parseFloat(style.paddingBottom);
+    const padLeft = Number.parseFloat(style.paddingLeft);
+    const padRight = Number.parseFloat(style.paddingRight);
+    const horizontalPadding = (Number.isFinite(padLeft) ? padLeft : 0) + (Number.isFinite(padRight) ? padRight : 0);
+    const verticalPadding = Number.isFinite(padLeft) && padLeft > 0 ? padLeft * 2 : 16;
     const availableWidth = Math.max(1, this.viewport.clientWidth - horizontalPadding);
     const availableHeight = Math.max(1, this.viewport.clientHeight - verticalPadding);
+    const zoom = this.localZoomFactor();
     const anchor = this.captureAnchor();
     // xterm rounds cell dimensions to device pixels, so scaling the current
     // grid by a ratio is neither exact nor repeatable. Its DOM renderer updates
@@ -5418,7 +5959,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       const candidate = Math.floor((lower + upper) / 2);
       this.terminal.options.fontSize = candidate / 100;
       const measured = screen!.getBoundingClientRect();
-      if (measured.width <= availableWidth && measured.height <= availableHeight) {
+      if ((measured.width / zoom) <= availableWidth && (measured.height / zoom) <= availableHeight) {
         best = candidate;
         lower = candidate + 1;
       } else {

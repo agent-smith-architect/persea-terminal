@@ -764,6 +764,7 @@ function startFixture(ui, options = {}) {
     holdResizeMs: 0,               // one-shot: the next RESIZE_REQUEST's committed RESIZE is delayed this long (the Fit seal stays up)
     bindingsExpired: false,        // /api/attachment-handles answers 410 (TTL elapsed)
     adopted: false,
+    lastAdoptAuthority: null,
     imageStaging: false,           // inventory advertises image staging (the dashboard then links image_realm)
     handles: new Map(),            // handle -> { purpose, consumed }
     offers: new Map(),             // losing handle -> { used }
@@ -833,6 +834,7 @@ function startFixture(ui, options = {}) {
 	state.refitPrepareMismatch = false;
     state.bindingsExpired = false;
     state.adopted = false;
+    state.lastAdoptAuthority = null;
     state.imageStaging = false;
     state.preferences = { version: 1, theme: "default", font_size: null, composer_font_size: 11, terminal_position: "top-center", default_session: null, revision: 0, stored: false, available: true };
     state.dashboardPreferences = { version: 1, favorites: [], revision: 0, available: true };
@@ -878,7 +880,11 @@ function startFixture(ui, options = {}) {
         attached: state.lease ? 1 : 0,
         activity: 1_700_000_007,
         authority: AUTHORITY,
-        unified: state.sessionState === "adoptable" && !state.adopted ? { state: "adoptable" } : { state: "open", origin: "birth" },
+        unified: state.sessionState === "adoptable" && !state.adopted
+          ? { state: "adoptable" }
+          : state.sessionState === "blocked_alt_screen"
+            ? { state: "blocked_alt_screen" }
+            : { state: "open", origin: "birth" },
       });
     }
     if (state.switchSessions && state.sessionBState !== "missing") {
@@ -921,6 +927,7 @@ function startFixture(ui, options = {}) {
     inventoryLedger: state.inventoryLedger.map((entry) => ({ ...entry })),
     takeoverClaims: state.takeoverClaims.map((entry) => ({ ...entry })),
     refitOperations: state.refitOperations.map((entry) => ({ ...entry })),
+    lastAdoptAuthority: state.lastAdoptAuthority ? { ...state.lastAdoptAuthority } : null,
     attachments: state.attachments.map((attachment) => ({
       id: attachment.id,
       handlePurpose: attachment.handlePurpose,
@@ -1311,6 +1318,12 @@ function startFixture(ui, options = {}) {
         response.end(state.sessionBState);
         return;
       }
+      if (body.session_id === "$7" && state.sessionState.startsWith("blocked_")) {
+        response.writeHead(409);
+        response.end(state.sessionState);
+        return;
+      }
+      state.lastAdoptAuthority = body.authority && typeof body.authority === "object" ? { ...body.authority } : null;
       if (body.session_id === "$8") state.adoptedB = true;
       else state.adopted = true;
       response.setHeader("Content-Type", "application/json");
@@ -1489,7 +1502,7 @@ function startFixture(ui, options = {}) {
     }
     const attachmentState = sessionKey === "B" ? state.sessionBState : state.sessionState;
     const attachmentAdopted = sessionKey === "B" ? state.adoptedB : state.adopted;
-    if (attachment.engine === "unified-dev" && attachmentState === "adoptable" && !attachmentAdopted) {
+    if (attachment.engine === "unified-dev" && ((attachmentState === "adoptable" && !attachmentAdopted) || attachmentState.startsWith("blocked_"))) {
       closeWith(1011, "unified_unavailable");
       return;
     }

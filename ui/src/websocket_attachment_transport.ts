@@ -233,6 +233,8 @@ export class WebSocketAttachmentTransport implements AttachmentPagePort {
   private activeFlow?: ActiveFlow;
   private preparedSource?: string;
   private preparedSourceGeneration = 0;
+  private currentSocketFromIdentity = false;
+  private unifiedRecoveryTried = false;
   private effectiveHistoryRows?: HistoryChoice;
   private desiredHistoryRows?: HistoryChoice;
   private pendingHistoryDepth = false;
@@ -360,6 +362,7 @@ export class WebSocketAttachmentTransport implements AttachmentPagePort {
 
   connectionCommitted(generation: number): void {
     if (generation !== this.generation) return;
+    this.unifiedRecoveryTried = false;
     this.cancelRetryWork();
     this.setOffline(false);
     // The episode's budget is kept until this connection proves stable; see
@@ -379,13 +382,15 @@ export class WebSocketAttachmentTransport implements AttachmentPagePort {
   }
 
   attachAgain(): void {
-    if (!this.freshEndpoint) {
+    if (!this.freshEndpoint && !this.identityEndpoint) {
       this.sink?.reconnectStatus?.(Object.freeze({ state: "EXHAUSTED", attempt: 0, reason: "reconnect_unavailable" }));
       return;
     }
     if (this.socket && !this.activeAttempt && (this.socket.readyState === SOCKET_CONNECTING || this.socket.readyState === SOCKET_OPEN)) return;
     const superseded = this.socket;
     const supersededGeneration = this.generation;
+    if (this.unifiedRecoveryTried) this.preparedSource = undefined;
+    this.unifiedRecoveryTried = false;
     this.retryDisabled = false;
     this.cancelRetryWork();
     this.setOffline(false);
@@ -413,6 +418,7 @@ export class WebSocketAttachmentTransport implements AttachmentPagePort {
   // takeover_superseded) still stops recovery in onClose.
   replaceEndpoint(endpoint: AttachmentEndpoint, reason: EndpointReplacementReason): void {
     if (!endpoint || endpoint.url.length === 0 || endpoint.protocols.length === 0) throw new Error("takeover endpoint is unavailable");
+    this.unifiedRecoveryTried = false;
     this.retryDisabled = false;
     this.cancelRetryWork();
     this.setOffline(false);
@@ -508,11 +514,17 @@ export class WebSocketAttachmentTransport implements AttachmentPagePort {
     closeSocket(socket, CLOSE_ORDERLY, reason);
   }
 
-  private openSocket(url: string, protocols?: readonly string[], attempt?: ReconnectAttempt): number {
+  private openSocket(
+    url: string,
+    protocols?: readonly string[],
+    attempt?: ReconnectAttempt,
+    fromIdentity = false,
+  ): number {
     if (!this.sink) throw new Error("attachment transport has no sink");
     if (this.socket && (this.socket.readyState === SOCKET_CONNECTING || this.socket.readyState === SOCKET_OPEN)) return this.generation;
     if (this.generation >= Number.MAX_SAFE_INTEGER) throw new Error("attachment generation exhausted");
     const generation = ++this.generation;
+    this.currentSocketFromIdentity = fromIdentity;
     const attachDepth = historyProtocolValue(protocols);
     if (attachDepth !== undefined) this.attachDepthByGeneration.set(generation, attachDepth);
     const socket = this.createSocket(url, protocols ? [...protocols] : undefined);
@@ -659,6 +671,25 @@ export class WebSocketAttachmentTransport implements AttachmentPagePort {
     this.recordHistoryDepthFailure(generation);
     this.finishSocketAttempt(socket, true);
     const reason = event.reason || `websocket_${event.code}`;
+    if (
+      reason === "unified_unavailable"
+      && this.identityEndpoint !== undefined
+      && !this.currentSocketFromIdentity
+      && !this.unifiedRecoveryTried
+    ) {
+      // A source-minted or pre-minted handle can hit unified_unavailable after
+      // a broker restart while frontdoor kept the old source binding; the
+      // session itself is typically alive and adoptable. Drop the stale source
+      // binding and let one bounded identity re-mint inspect inventory and
+      // re-adopt (or refuse terminally if genuinely unavailable).
+      this.unifiedRecoveryTried = true;
+      this.preparedSource = undefined;
+      this.preparedSourceGeneration = 0;
+      this.notifyClosed(generation, "unified_reattach");
+      this.beginLossEpisode();
+      this.scheduleReconnect();
+      return;
+    }
     this.notifyClosed(generation, reason);
     if (takeoverPolicyReasons.has(reason)) {
       this.retryDisabled = true;
@@ -970,7 +1001,9 @@ export class WebSocketAttachmentTransport implements AttachmentPagePort {
   // (an expired binding), the identity provider re-mints from the tab's session
   // identity. A ReconnectRefusal from the identity provider is a genuinely
   // unresolvable session and is rethrown so the caller exhausts terminally.
-  private async resolveReconnectEndpoint(attempt: ReconnectAttempt): Promise<AttachmentEndpoint> {
+  private async resolveReconnectEndpoint(
+    attempt: ReconnectAttempt,
+  ): Promise<Readonly<{ endpoint: AttachmentEndpoint; fromIdentity: boolean }>> {
     const source = this.preparedSource;
     if (source && this.freshEndpoint) {
       let fromSource: AttachmentEndpoint | undefined;
@@ -984,7 +1017,9 @@ export class WebSocketAttachmentTransport implements AttachmentPagePort {
         if (attempt.controller.signal.aborted || !this.identityEndpoint) throw error;
         fromSource = undefined;
       }
-      if (fromSource && fromSource.url.length !== 0 && fromSource.protocols.length !== 0) return fromSource;
+      if (fromSource && fromSource.url.length !== 0 && fromSource.protocols.length !== 0) {
+        return Object.freeze({ endpoint: fromSource, fromIdentity: false });
+      }
       // An unusable endpoint with no identity fallback is an ordinary failure.
       if (!this.identityEndpoint) throw new Error("fresh endpoint unavailable");
       // Otherwise fall through: the identity path can still recover.
@@ -992,7 +1027,7 @@ export class WebSocketAttachmentTransport implements AttachmentPagePort {
     if (!this.identityEndpoint) throw new ReconnectRefusal("source_binding_unavailable");
     const endpoint = await this.identityEndpoint(attempt.controller.signal);
     if (!endpoint || endpoint.url.length === 0 || endpoint.protocols.length === 0) throw new Error("identity endpoint unavailable");
-    return endpoint;
+    return Object.freeze({ endpoint, fromIdentity: true });
   }
 
   private async attemptReconnect(token: number): Promise<void> {
@@ -1011,12 +1046,12 @@ export class WebSocketAttachmentTransport implements AttachmentPagePort {
     this.armAttemptDeadline(attempt, MAX_RECONNECT_ATTEMPT_MS);
     this.sink?.reconnectStatus?.(Object.freeze({ state: "ATTEMPTING", attempt: attempt.attempt }));
     try {
-      const endpoint = await this.resolveReconnectEndpoint(attempt);
+      const resolved = await this.resolveReconnectEndpoint(attempt);
       if (!this.attemptIsCurrent(attempt)) return;
-      this.url = endpoint.url;
-      const protocols = withHistoryProtocol(endpoint.protocols, this.desiredHistoryRows);
+      this.url = resolved.endpoint.url;
+      const protocols = withHistoryProtocol(resolved.endpoint.protocols, this.desiredHistoryRows);
       this.protocols = [...protocols];
-      this.openSocket(endpoint.url, protocols, attempt);
+      this.openSocket(resolved.endpoint.url, protocols, attempt, resolved.fromIdentity);
     } catch (error) {
       if (!this.attemptIsCurrent(attempt)) return;
       const socket = attempt.socket;

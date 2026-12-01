@@ -377,7 +377,7 @@ export type CommittedSessionRecorder = Readonly<{
   openTransport(generation: number): void;
   transportClosed(generation: number, reason: string): void;
   operationalRefusal(generation: number, code: string): void;
-  identityResolve(outcome: "minted" | "session_gone" | "identity_ambiguous" | "identity_invalid"): void;
+  identityResolve(outcome: "minted" | "session_gone" | "identity_ambiguous" | "identity_invalid" | "unified_unavailable"): void;
   /** Navigation abandonment or controller disposal. */
   abandon(): void;
   /** Test/observability only: whether the durable record was written. */

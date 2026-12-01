@@ -50,6 +50,26 @@ async function main() {
       });
       await page.locator('.persea-unified-tag').click();
       const menu = page.locator('.persea-unified-identity__details'); await menu.locator('.persea-session-switcher__row').last().waitFor();
+      // Topbar SVG icon parity: Quick actions and Compose match Paste's 20x20 SVG icon box.
+      const topbarIcons = await page.evaluate(() => {
+        const measure = (sel) => {
+          const btn = document.querySelector(sel);
+          const svg = btn?.querySelector('svg');
+          if (!btn || !svg) return null;
+          const r = svg.getBoundingClientRect();
+          return { width: Math.round(r.width), height: Math.round(r.height), ariaHidden: svg.getAttribute('aria-hidden') };
+        };
+        return {
+          paste: measure('.persea-unified-toolbar-paste'),
+          quickActions: measure('.persea-unified-quick-actions'),
+          composer: measure('.persea-unified-composer-toggle'),
+        };
+      });
+      assert(topbarIcons.quickActions && topbarIcons.composer
+        && topbarIcons.quickActions.width === 20 && topbarIcons.quickActions.height === 20 && topbarIcons.quickActions.ariaHidden === 'true'
+        && topbarIcons.composer.width === 20 && topbarIcons.composer.height === 20 && topbarIcons.composer.ariaHidden === 'true'
+        && (!topbarIcons.paste || (topbarIcons.paste.width === topbarIcons.quickActions.width && topbarIcons.paste.height === topbarIcons.quickActions.height)),
+      `Topbar SVG icon parity broken at ${width}: ${JSON.stringify(topbarIcons)}`);
       const infoToggle = menu.getByRole('button', { name: 'Session info', exact: true });
       assert(await infoToggle.isVisible(), 'Session info disclosure missing');
       assert(await menu.locator('.persea-unified-identity__facts').isHidden(), 'Identity facts crowd the switcher before expansion');
@@ -148,7 +168,11 @@ async function main() {
       assert(previewRequests === previewCountAfterRace, 'Refreshing session inventory must not re-fetch previews');
       assert(await page.evaluate(() => document.activeElement === window.menuFocusWitness && window.menuFocusWitness.isConnected), 'Inventory refresh replaced the focused session button');
       await menu.locator('.persea-session-switcher__search').fill('qt20'); assert(await menu.locator('.persea-session-switcher__row').count() === 1, 'Menu search failed');
-      await menu.locator('.persea-session-switcher__search').fill('');
+      // Innermost-first Escape: clears non-empty search before closing the switcher.
+      await menu.locator('.persea-session-switcher__search').focus();
+      await page.keyboard.press('Escape');
+      assert(await menu.isVisible() && await menu.locator('.persea-session-switcher__search').inputValue() === '', 'Escape in non-empty search must clear query first without closing switcher');
+      assert(await menu.locator('.persea-session-switcher__row').count() > 1, 'Clearing search via Escape must restore full session list');
       const after = await requestJSON(fixture.origin + '/__fixture/control');
       assert(after.counters.adoptions === before.counters.adoptions && after.counters.refits === before.counters.refits, 'Menu interaction adopted or resized a session');
       assert(after.attachments.flatMap(item => item.inputs).length === before.attachments.flatMap(item => item.inputs).length, 'Menu interaction dispatched terminal input');
@@ -183,10 +207,10 @@ async function main() {
       let state = await currentInView();
       assert(state.scroll === 0, `Opening in default Output sort must stay at top for latest-output sessions: ${JSON.stringify(state)}`);
       // Toggle Output -> Name sort inside the session switcher without leaving the panel.
-      const sortBtn = menu.getByRole('button', { name: 'Sort: Output', exact: true });
-      assert(await sortBtn.getAttribute('aria-pressed') === 'true', 'Sort toggle must start in Output order');
+      const sortBtn = menu.getByRole('button', { name: 'Sort by latest output', exact: true });
+      assert(await sortBtn.getAttribute('aria-pressed') === 'true' && (await sortBtn.innerText()).includes('Output'), 'Sort toggle must start in Output order');
       await sortBtn.click();
-      assert(await menu.getByRole('button', { name: 'Sort: Name', exact: true }).getAttribute('aria-pressed') === 'false', 'Sort toggle did not switch to Name order');
+      assert(await sortBtn.getAttribute('aria-pressed') === 'false' && (await sortBtn.innerText()).includes('Name'), 'Sort toggle did not switch to Name order');
       await page.locator('.persea-unified-tag').click();
       await page.locator('.persea-unified-tag').click();
       await page.waitForTimeout(150);
@@ -238,7 +262,7 @@ async function main() {
       const outsidePanel = () => wide.evaluate(() => [...document.querySelectorAll('*')].filter(node => (node.scrollTop !== 0 || node.scrollLeft !== 0) && !node.closest('.persea-unified-identity__details')).map(node => [node.className, node.scrollTop, node.scrollLeft]).concat([['page', scrollX, scrollY]]));
       await wide.locator('.persea-unified-tag').click();
       await panel.locator('.persea-session-switcher__row[aria-current="true"]').waitFor();
-      await panel.getByRole('button', { name: 'Sort: Output', exact: true }).click();
+      await panel.getByRole('button', { name: 'Sort by latest output', exact: true }).click();
       await panel.evaluate(node => { node.scrollTop = 0; node.querySelector('.persea-session-switcher__list').scrollTop = 0; });
       await wide.locator('.persea-unified-tag').click();
       await wide.route('**/api/inventory', route => route.fulfill({ status: 200, contentType: 'application/json', body: '{}' }));

@@ -1,4 +1,4 @@
-export type ClipboardIcon = "clipboard" | "paste" | "copy" | "trash" | "text" | "image" | "settings" | "back" | "close" | "chevron" | "download" | "check" | "warning" | "info";
+export type ClipboardIcon = "clipboard" | "paste" | "copy" | "trash" | "text" | "image" | "settings" | "menu" | "compose" | "back" | "close" | "chevron" | "download" | "check" | "warning" | "info";
 
 const paths: Readonly<Record<ClipboardIcon, readonly string[]>> = {
   clipboard: ["M9 5H6a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2h-3", "M9 3h6v4H9z", "M8 12h8M8 16h6"],
@@ -8,6 +8,8 @@ const paths: Readonly<Record<ClipboardIcon, readonly string[]>> = {
   text: ["M3 5h12M9 5v14M5 19h8", "M19 11v8M15 15h8"],
   image: ["M3 3h18v18H3z", "m3 17 5-5 4 4 3-3 6 6", "M15 7h.01"],
   settings: ["M4 6h16M4 12h16M4 18h16", "M8 3v6M16 9v6M10 15v6"],
+  menu: ["M4 6h16", "M4 12h16", "M4 18h16"],
+  compose: ["M16.5 3.5a2.12 2.12 0 1 1 3 3L8 18l-4 1 1-4Z", "M14 6l4 4", "M4 21h16"],
   back: ["m15 5-7 7 7 7"],
   close: ["m6 6 12 12M6 18 18 6"],
   chevron: ["m9 5 7 7-7 7"],
