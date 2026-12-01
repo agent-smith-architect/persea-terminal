@@ -997,6 +997,10 @@ function startFixture(ui, options = {}) {
           // cursor-key mode xterm evaluates key-bar arrows against).
           for (const attachment of state.attachments) if (attachment.writeLive) attachment.writeLive(input.writeLive);
         }
+        if (input.emitResize && typeof input.emitResize === "object") {
+          const { columns, rows } = input.emitResize;
+          for (const attachment of state.attachments) if (attachment.emitResize) attachment.emitResize(columns, rows);
+        }
         if (typeof input.reprepareSession === "string") {
           for (const attachment of state.attachments) {
             if (attachment.session === input.reprepareSession && attachment.sendPrepare && attachment.socket && !attachment.socket.closed) attachment.sendPrepare();
@@ -1549,6 +1553,9 @@ function startFixture(ui, options = {}) {
         socket.sendAttachment(frame({ type: "LIVE", cut, data: Buffer.from("fixture-live\r\n", "binary") }));
         attachment.writeLive = (data) => {
           if (!socket.closed) socket.sendAttachment(frame({ type: "LIVE", cut, data: Buffer.from(data, liveEncoding) }));
+        };
+        attachment.emitResize = (columns, rows) => {
+          if (!socket.closed) socket.sendAttachment(frame({ type: "PREPARE", cut, kind: "RESIZE", columns, rows, history: [], truncated: false, replay: "" }));
         };
         return;
       }

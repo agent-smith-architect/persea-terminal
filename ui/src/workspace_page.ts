@@ -37,7 +37,8 @@ import {
   type PaneAffordance, type PaneState, type PhoneLeafEntry, type WorkspaceCell, type WorkspacePosture, type WorkspaceWeightChange,
 } from "./workspace_layout";
 import { renderWorkspaceDiagram } from "./workspace_diagram";
-import { WorkspaceAPI, WorkspaceAPIError, workspaceAPIMessage, type WorkspaceRecord } from "./workspace_api";
+import { WorkspaceAPI, WorkspaceAPIError, workspaceAPIMessage, type WorkspaceMetadataInput, type WorkspaceRecord } from "./workspace_api";
+import { compareSessionNames, knownOutputTime } from "./session_metadata";
 import { parseWorkspaceLocation, workspaceRouteNotice, workspaceURL } from "./workspace_url";
 import { nextInventoryReadOrder } from "./inventory_read_order";
 
@@ -358,6 +359,8 @@ export class WorkspacePage {
   private record?: WorkspaceRecord;
   private draft?: WorkspaceNode;
   private draftName?: string;
+  private draftDescription?: string;
+  private draftTags?: string;
   private selectedDraftKey?: string;
   private readonly pendingAliases = new Map<string, string>();
   private editing = false;
@@ -667,6 +670,16 @@ export class WorkspacePage {
       header.append(this.workspaceTitle, this.singlePaneLabel, picker, notice, actions);
       this.editor = element("section", "ws-editor");
       this.editor.hidden = true;
+      this.editor.tabIndex = -1;
+      this.editor.addEventListener("keydown", (event) => {
+        if (!this.editing || this.saving || event.isComposing || event.keyCode === 229) return;
+        if (event.key === "Escape") {
+          event.preventDefault();
+          event.stopPropagation();
+          this.cancelEditing();
+          this.editButton?.focus({ preventScroll: true });
+        }
+      });
       this.root.append(header, this.editor, layoutHost);
     } else {
       this.root.append(layoutHost);
@@ -675,7 +688,7 @@ export class WorkspacePage {
       onAffordance: (cell, affordance) => { void this.affordance(cell, affordance); },
       onCellRetired: (cell) => this.retire(cell),
       onTreeChange: (_next, _cause, weightChange) => {
-        if (!this.editing || !this.draft || !weightChange) return;
+        if (!this.editing || this.saving || !this.draft || !weightChange) return;
         const merged = applySplitWeightsByMatch(
           this.draft,
           weightChange.path,
@@ -1285,6 +1298,8 @@ export class WorkspacePage {
     this.editing = true;
     this.draft = this.record.tree;
     this.draftName = this.record.name;
+    this.draftDescription = this.record.description ?? "";
+    this.draftTags = (this.record.tags ?? []).join(", ");
     this.pendingAliases.clear();
     this.setHeaderNotice("");
     this.selectedDraftKey = this.designated ?? leafEntries(this.draft)[0]?.key;
@@ -1300,6 +1315,8 @@ export class WorkspacePage {
     this.editing = false;
     this.draft = undefined;
     this.draftName = undefined;
+    this.draftDescription = undefined;
+    this.draftTags = undefined;
     this.selectedDraftKey = undefined;
     this.pendingAliases.clear();
     // Divider weights are the only draft mutation reflected in the live DOM.
@@ -1350,10 +1367,11 @@ export class WorkspacePage {
     return Object.freeze({ ok: true });
   }
 
-  private applyDraft(result: WorkspaceResult<WorkspaceNode>): void {
+  private applyDraft(result: WorkspaceResult<WorkspaceNode>): boolean {
+    if (this.saving) return false;
     if (!result.ok) {
       if (this.editorStatus) this.editorStatus.textContent = workspaceRefusalMessage(result.refusal);
-      return;
+      return false;
     }
     this.draft = result.value;
     const keys = new Set(leafEntries(this.draft).map((entry) => entry.key));
@@ -1366,6 +1384,7 @@ export class WorkspacePage {
     this.syncDivergedSeams();
     this.renderEditor();
     if (this.editorStatus) this.editorStatus.textContent = "Local draft changed. Save to make it durable.";
+    return true;
   }
 
   private refreshEditorDiagram(): void {
@@ -1400,14 +1419,32 @@ export class WorkspacePage {
     }));
   }
 
-  private availableSessions(tree: WorkspaceNode): readonly SessionSelector[] {
-    const selected = leafEntries(tree).map((entry) => entry.leaf.session);
+  private openableSessionsSorted(): readonly DashboardSession[] {
     const snapshot = this.inventory.latest();
     if (!snapshot) return [];
+    const now = Date.now();
     return snapshot.inventory.realms.flatMap((realm) => realm.servers.flatMap((server) => server.sessions))
       .filter((session) => session.unified !== undefined && (session.unified.state === "open" || session.unified.state === "adoptable"))
+      .sort((a, b) => (knownOutputTime(b.outputActivity, now) ?? 0) - (knownOutputTime(a.outputActivity, now) ?? 0) || compareSessionNames(a, b));
+  }
+
+  private availableSessions(tree: WorkspaceNode): readonly SessionSelector[] {
+    const selected = leafEntries(tree).map((entry) => entry.leaf.session);
+    return this.openableSessionsSorted()
       .map((session) => Object.freeze({ realm: session.realm, server: session.server, name: session.name }))
       .filter((selector) => !selected.some((candidate) => sameSession(candidate, selector)));
+  }
+
+  private parseDraftTags(raw: string): string[] {
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const part of raw.split(/[\s,]+/)) {
+      const tag = part.trim().toLowerCase();
+      if (!tag || seen.has(tag)) continue;
+      seen.add(tag);
+      out.push(tag);
+    }
+    return out;
   }
 
   private sessionPicker(candidates: readonly SessionSelector[], label: string): HTMLSelectElement {
@@ -1429,18 +1466,36 @@ export class WorkspacePage {
     const draft = this.draft;
     const record = this.record;
     if (!editor || !draft || !record) return;
+    type FocusMemory =
+      | Readonly<{ kind: "session"; key: string }>
+      | Readonly<{ kind: "preset"; preset: string }>
+      | Readonly<{ kind: "move"; key: string; dir: "prev" | "next" }>
+      | Readonly<{ kind: "remove"; index: number }>
+      | Readonly<{ kind: "alias"; key: string; start: number | null; end: number | null }>
+      | Readonly<{ kind: "input"; name: string; start: number | null; end: number | null }>
+      | Readonly<{ kind: "editor" }>;
+    let focusMemory: FocusMemory | undefined;
+    const activeEl = document.activeElement;
+    if (activeEl instanceof HTMLElement && editor.contains(activeEl)) {
+      if (activeEl instanceof HTMLInputElement && activeEl.type === "checkbox" && activeEl.dataset.wsSessionKey) {
+        focusMemory = { kind: "session", key: activeEl.dataset.wsSessionKey };
+      } else if (activeEl instanceof HTMLButtonElement && activeEl.dataset.wsPreset) {
+        focusMemory = { kind: "preset", preset: activeEl.dataset.wsPreset };
+      } else if (activeEl instanceof HTMLButtonElement && activeEl.dataset.wsMoveKey && (activeEl.dataset.wsMoveDir === "prev" || activeEl.dataset.wsMoveDir === "next")) {
+        focusMemory = { kind: "move", key: activeEl.dataset.wsMoveKey, dir: activeEl.dataset.wsMoveDir };
+      } else if (activeEl instanceof HTMLButtonElement && activeEl.dataset.wsRemoveIndex !== undefined) {
+        focusMemory = { kind: "remove", index: Number(activeEl.dataset.wsRemoveIndex) };
+      } else if (activeEl instanceof HTMLInputElement && activeEl.dataset.wsAliasKey) {
+        focusMemory = { kind: "alias", key: activeEl.dataset.wsAliasKey, start: activeEl.selectionStart, end: activeEl.selectionEnd };
+      } else if (activeEl instanceof HTMLInputElement && activeEl.name) {
+        focusMemory = { kind: "input", name: activeEl.name, start: activeEl.selectionStart, end: activeEl.selectionEnd };
+      } else {
+        focusMemory = { kind: "editor" };
+      }
+    }
     editor.hidden = false;
     editor.setAttribute("aria-label", "Edit workspace");
     const snapshot = this.inventory.latest();
-
-    const bar = element("div", "ws-editor__bar");
-    const heading = element("h2", "ws-editor__heading", "Edit workspace");
-    const nameLabel = element("label", "ws-editor__field", "Workspace name");
-    const name = element("input", "ws-editor__input");
-    name.name = "workspace_name";
-    name.value = this.draftName ?? record.name;
-    name.addEventListener("input", () => { this.draftName = name.value; });
-    nameLabel.append(name);
 
     const save = element("button", "ws-editor__save", "Save");
     save.type = "button";
@@ -1450,6 +1505,26 @@ export class WorkspacePage {
     cancel.type = "button";
     cancel.disabled = this.saving;
     cancel.addEventListener("click", () => this.cancelEditing());
+
+    const submitOnEnter = (event: KeyboardEvent): void => {
+      if (this.saving || event.key !== "Enter" || event.isComposing || event.keyCode === 229 || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+      event.preventDefault();
+      void this.saveDraft(save);
+    };
+
+    const bar = element("div", "ws-editor__bar");
+    const heading = element("h2", "ws-editor__heading", "Edit workspace");
+    const nameLabel = element("label", "ws-editor__field", "Workspace name");
+    const name = element("input", "ws-editor__input");
+    name.name = "workspace_name";
+    name.value = this.draftName ?? record.name;
+    name.addEventListener("input", () => {
+      if (this.saving) return;
+      this.draftName = name.value;
+    });
+    name.addEventListener("keydown", submitOnEnter);
+    nameLabel.append(name);
+
     const actions = element("div", "ws-editor__actions");
     actions.append(save, cancel);
     bar.append(heading, nameLabel, actions);
@@ -1461,6 +1536,7 @@ export class WorkspacePage {
 
     const draftEntries = leafEntries(draft);
     const durableEntries = leafEntries(record.tree);
+    const durableByKey = new Map(durableEntries.map((entry) => [entry.key, entry.leaf]));
     const draftKeys = new Set(draftEntries.map((entry) => entry.key));
     const removedLeaves = durableEntries.filter((entry) => !draftKeys.has(entry.key));
 
@@ -1478,6 +1554,7 @@ export class WorkspacePage {
       for (const preset of presets) {
         const button = element("button", "ws-editor__preset", presetLabel(preset, draftEntries.length));
         button.type = "button";
+        button.dataset.wsPreset = preset;
         button.addEventListener("click", () => {
           this.flushPendingAliases(false);
           const currentDraft = this.draft ?? draft;
@@ -1500,7 +1577,10 @@ export class WorkspacePage {
         if (draftEntries.length < PANE_CAP) {
           const undo = element("button", "ws-editor__undo-remove", "Keep");
           undo.type = "button";
-          undo.addEventListener("click", () => this.applyDraft(addLeaf(this.draft ?? draft, removed.leaf, "row")));
+          undo.addEventListener("click", () => {
+            this.flushPendingAliases(false);
+            this.applyDraft(addLeaf(this.draft ?? draft, removed.leaf, "row"));
+          });
           chip.append(undo);
         }
         removedBar.append(chip);
@@ -1508,25 +1588,101 @@ export class WorkspacePage {
       diagramBox.append(removedBar);
     }
 
-    const candidates = this.availableSessions(draft);
-    const add = element("fieldset", "ws-editor__add");
-    add.append(element("legend", undefined, `Add pane (${draftEntries.length}/${PANE_CAP})`));
-    const addPicker = this.sessionPicker(candidates, "Session to add");
-    const addRow = element("button", "ws-editor__add-row", "Add beside");
-    const addColumn = element("button", "ws-editor__add-column", "Add below");
-    for (const [button, direction] of [[addRow, "row"], [addColumn, "column"]] as const) {
-      button.type = "button";
-      button.disabled = candidates.length === 0 || draftEntries.length >= PANE_CAP;
-      button.addEventListener("click", () => {
-        const selector = candidates[Number(addPicker.value)];
-        if (selector) this.applyDraft(addLeaf(this.draft ?? draft, leaf(selector), direction));
+    // One-click output-sorted session checkboxes: check to add, uncheck to remove.
+    const liveSessions = this.openableSessionsSorted();
+    const serversPerRealm = new Map<string, Set<string>>();
+    for (const realm of snapshot?.inventory.realms ?? []) {
+      const set = serversPerRealm.get(realm.name) ?? new Set<string>();
+      for (const server of realm.servers) set.add(server.label);
+      serversPerRealm.set(realm.name, set);
+    }
+    type QuickSessionOption = Readonly<{
+      selector: SessionSelector;
+      key: string;
+      primary: string;
+      tmuxName?: string;
+      scopeLabel: string;
+    }>;
+    const quickOptions: QuickSessionOption[] = liveSessions.map((session) => {
+      const selector: SessionSelector = Object.freeze({ realm: session.realm, server: session.server, name: session.name });
+      const key = sessionKey(selector);
+      const alias = session.aliases[0]?.displayAlias;
+      const multiServer = (serversPerRealm.get(session.realm)?.size ?? 0) > 1;
+      return {
+        selector,
+        key,
+        primary: alias ?? session.name,
+        tmuxName: alias && alias !== session.name ? session.name : undefined,
+        scopeLabel: multiServer ? `${session.realm} · ${session.server}` : session.realm,
+      };
+    });
+    const seenQuickKeys = new Set(quickOptions.map((opt) => opt.key));
+    for (const entry of draftEntries) {
+      if (seenQuickKeys.has(entry.key)) continue;
+      seenQuickKeys.add(entry.key);
+      const alias = entry.leaf.aliasHint ?? globalAliasForSelector(snapshot, entry.leaf.session);
+      const multiServer = (serversPerRealm.get(entry.leaf.session.realm)?.size ?? 0) > 1;
+      quickOptions.push({
+        selector: entry.leaf.session,
+        key: entry.key,
+        primary: alias ?? entry.leaf.session.name,
+        tmuxName: alias && alias !== entry.leaf.session.name ? entry.leaf.session.name : undefined,
+        scopeLabel: multiServer ? `${entry.leaf.session.realm} · ${entry.leaf.session.server}` : entry.leaf.session.realm,
       });
     }
-    add.append(addPicker, addRow, addColumn);
-    overview.append(diagramBox, add);
 
+    const sessionsField = element("fieldset", "ws-editor__sessions");
+    sessionsField.append(element("legend", undefined, `Sessions (${draftEntries.length}/${PANE_CAP})`));
+    const sessionsGrid = element("div", "ws-editor__sessions-grid");
+    for (const opt of quickOptions) {
+      const checked = draftKeys.has(opt.key);
+      const chip = element("label", "ws-editor__session-chip");
+      if (checked) chip.dataset.checked = "true";
+      chip.dataset.wsSession = opt.selector.name;
+      const box = element("input");
+      box.type = "checkbox";
+      box.dataset.wsSessionKey = opt.key;
+      box.checked = checked;
+      box.disabled = this.saving || (checked && draftEntries.length <= 1) || (!checked && draftEntries.length >= PANE_CAP);
+      box.addEventListener("change", () => {
+        if (this.saving) {
+          box.checked = checked;
+          return;
+        }
+        this.flushPendingAliases(false);
+        const currentDraft = this.draft ?? draft;
+        const currentEntries = leafEntries(currentDraft);
+        if (box.checked) {
+          if (currentEntries.length >= PANE_CAP || currentEntries.some((e) => e.key === opt.key)) {
+            box.checked = currentEntries.some((e) => e.key === opt.key);
+            return;
+          }
+          const restored = durableByKey.get(opt.key) ?? leaf(opt.selector);
+          if (!this.applyDraft(addLeaf(currentDraft, restored, "row"))) {
+            box.checked = false;
+          }
+        } else {
+          const match = currentEntries.find((e) => e.key === opt.key);
+          if (!match || currentEntries.length <= 1) {
+            box.checked = true;
+            return;
+          }
+          if (!this.applyDraft(removeLeaf(currentDraft, match.path))) {
+            box.checked = true;
+          }
+        }
+      });
+      chip.append(box, element("span", "ws-editor__session-name", opt.primary));
+      if (opt.tmuxName) chip.append(element("span", "ws-editor__session-tmux", opt.tmuxName));
+      chip.append(element("span", "ws-editor__session-scope", opt.scopeLabel));
+      sessionsGrid.append(chip);
+    }
+    sessionsField.append(sessionsGrid);
+    overview.append(diagramBox, sessionsField);
+
+    const candidates = this.availableSessions(draft);
     const panes = element("ol", "ws-editor__panes");
-    for (const entry of draftEntries) {
+    draftEntries.forEach((entry, entryIndex) => {
       const item = element("li", "ws-editor__pane");
       item.dataset.wsSession = entry.leaf.session.name;
       item.dataset.wsPaneKey = entry.key;
@@ -1539,18 +1695,64 @@ export class WorkspacePage {
       if (globalAlias && globalAlias !== entry.leaf.session.name) {
         head.append(element("span", "ws-editor__pane-sub", entry.leaf.session.name));
       }
-      const remove = element("button", "ws-editor__remove", "Remove pane");
+      if (draftEntries.length > 1) {
+        const movePrev = element("button", "ws-editor__move", "←");
+        movePrev.type = "button";
+        movePrev.dataset.wsMoveKey = entry.key;
+        movePrev.dataset.wsMoveDir = "prev";
+        movePrev.setAttribute("aria-label", `Move ${entry.leaf.session.name} earlier`);
+        movePrev.title = "Move earlier";
+        movePrev.disabled = entryIndex === 0;
+        movePrev.addEventListener("click", () => {
+          const prev = draftEntries[entryIndex - 1];
+          if (!prev) return;
+          this.flushPendingAliases(false);
+          const currentDraft = this.draft ?? draft;
+          const curEntries = leafEntries(currentDraft);
+          const cur = curEntries.find((c) => c.key === entry.key);
+          const target = curEntries.find((c) => c.key === prev.key);
+          if (cur && target) this.applyDraft(swapLeaves(currentDraft, cur.path, target.path));
+        });
+        const moveNext = element("button", "ws-editor__move", "→");
+        moveNext.type = "button";
+        moveNext.dataset.wsMoveKey = entry.key;
+        moveNext.dataset.wsMoveDir = "next";
+        moveNext.setAttribute("aria-label", `Move ${entry.leaf.session.name} later`);
+        moveNext.title = "Move later";
+        moveNext.disabled = entryIndex === draftEntries.length - 1;
+        moveNext.addEventListener("click", () => {
+          const next = draftEntries[entryIndex + 1];
+          if (!next) return;
+          this.flushPendingAliases(false);
+          const currentDraft = this.draft ?? draft;
+          const curEntries = leafEntries(currentDraft);
+          const cur = curEntries.find((c) => c.key === entry.key);
+          const target = curEntries.find((c) => c.key === next.key);
+          if (cur && target) this.applyDraft(swapLeaves(currentDraft, cur.path, target.path));
+        });
+        head.append(movePrev, moveNext);
+      }
+      const remove = element("button", "ws-editor__remove", "Remove");
       remove.type = "button";
+      remove.dataset.wsRemoveIndex = String(entryIndex);
+      remove.setAttribute("aria-label", `Remove pane ${entry.leaf.session.name}`);
       remove.disabled = draftEntries.length === 1;
-      remove.addEventListener("click", () => this.applyDraft(removeLeaf(this.draft ?? draft, entry.path)));
+      remove.addEventListener("click", () => {
+        this.flushPendingAliases(false);
+        const currentDraft = this.draft ?? draft;
+        const cur = leafEntries(currentDraft).find((c) => c.key === entry.key);
+        if (cur) this.applyDraft(removeLeaf(currentDraft, cur.path));
+      });
       head.append(remove);
       item.append(head);
 
       const aliasLabel = element("label", "ws-editor__alias", "Display label");
       const alias = element("input", "ws-editor__input");
+      alias.dataset.wsAliasKey = entry.key;
       alias.value = this.pendingAliases.get(entry.key) ?? entry.leaf.aliasHint ?? "";
       alias.placeholder = "Optional pane label";
       alias.addEventListener("input", () => {
+        if (this.saving) return;
         this.pendingAliases.set(entry.key, alias.value);
         const currentDraft = this.draft ?? draft;
         const currentEntry = leafEntries(currentDraft).find((candidate) => candidate.key === entry.key);
@@ -1562,18 +1764,12 @@ export class WorkspacePage {
           this.pendingAliases.delete(entry.key);
           this.refreshEditorDiagram();
           if (this.editorStatus) this.editorStatus.textContent = "Local draft changed. Save to make it durable.";
+        } else if (this.editorStatus) {
+          this.editorStatus.textContent = workspaceRefusalMessage(updated.refusal);
         }
       });
-      const setAlias = element("button", "ws-editor__alias-save", "Set label");
-      setAlias.type = "button";
-      setAlias.addEventListener("click", () => {
-        const currentDraft = this.draft ?? draft;
-        const currentEntry = leafEntries(currentDraft).find((candidate) => candidate.key === entry.key);
-        if (!currentEntry) return;
-        this.pendingAliases.delete(entry.key);
-        this.applyDraft(setLeafAliasHint(currentDraft, currentEntry.path, alias.value === "" ? undefined : alias.value));
-      });
-      aliasLabel.append(alias, setAlias);
+      alias.addEventListener("keydown", submitOnEnter);
+      aliasLabel.append(alias);
       item.append(aliasLabel);
 
       const livePane = this.panes.get(entry.key);
@@ -1599,29 +1795,9 @@ export class WorkspacePage {
         }
       }
 
-      if (draftEntries.length > 1) {
-        const swapRow = element("div", "ws-editor__pane-ops");
-        const others = draftEntries.filter((other) => other.key !== entry.key);
-        const swapSelect = element("select", "ws-editor__select");
-        swapSelect.setAttribute("aria-label", `Swap ${entry.leaf.session.name} with`);
-        others.forEach((other, index) => {
-          const opt = element("option");
-          opt.value = String(index);
-          const otherLabel = other.leaf.aliasHint ?? globalAliasForSelector(snapshot, other.leaf.session) ?? other.leaf.session.name;
-          opt.textContent = otherLabel;
-          swapSelect.append(opt);
-        });
-        const swapBtn = element("button", "ws-editor__swap", "Swap position");
-        swapBtn.type = "button";
-        swapBtn.addEventListener("click", () => {
-          const target = others[Number(swapSelect.value)];
-          if (target) this.applyDraft(swapLeaves(this.draft ?? draft, entry.path, target.path));
-        });
-        swapRow.append(swapSelect, swapBtn);
-        item.append(swapRow);
-      }
-
       if (candidates.length > 0) {
+        const more = element("details", "ws-editor__pane-more");
+        more.append(element("summary", undefined, "Split or replace…"));
         const opsRow = element("div", "ws-editor__pane-ops");
         const picker = this.sessionPicker(candidates, `Session to split or replace ${entry.leaf.session.name}`);
         opsRow.append(picker);
@@ -1629,7 +1805,11 @@ export class WorkspacePage {
         replaceBtn.type = "button";
         replaceBtn.addEventListener("click", () => {
           const selector = candidates[Number(picker.value)];
-          if (selector) this.applyDraft(replaceLeafSession(this.draft ?? draft, entry.path, selector));
+          if (!selector) return;
+          this.flushPendingAliases(false);
+          const currentDraft = this.draft ?? draft;
+          const cur = leafEntries(currentDraft).find((c) => c.key === entry.key);
+          if (cur) this.applyDraft(replaceLeafSession(currentDraft, cur.path, selector));
         });
         opsRow.append(replaceBtn);
         if (draftEntries.length < PANE_CAP) {
@@ -1638,15 +1818,54 @@ export class WorkspacePage {
             button.type = "button";
             button.addEventListener("click", () => {
               const selector = candidates[Number(picker.value)];
-              if (selector) this.applyDraft(splitLeaf(this.draft ?? draft, entry.path, direction, leaf(selector)));
+              if (!selector) return;
+              this.flushPendingAliases(false);
+              const currentDraft = this.draft ?? draft;
+              const cur = leafEntries(currentDraft).find((c) => c.key === entry.key);
+              if (cur) this.applyDraft(splitLeaf(currentDraft, cur.path, direction, leaf(selector)));
             });
             opsRow.append(button);
           }
         }
-        item.append(opsRow);
+        more.append(opsRow);
+        item.append(more);
       }
       panes.append(item);
-    }
+    });
+
+    const metaWasOpen = Boolean(editor.querySelector<HTMLDetailsElement>(".ws-editor__meta-details")?.open);
+    const metaDetails = element("details", "ws-editor__meta-details");
+    metaDetails.open = metaWasOpen;
+    metaDetails.append(element("summary", undefined, "Description & tags"));
+    const metaFields = element("div", "ws-editor__meta-fields");
+    const descLabel = element("label", "ws-editor__field", "Description (optional)");
+    const descInput = element("input", "ws-editor__input");
+    descInput.name = "workspace_description";
+    descInput.maxLength = 512;
+    descInput.autocomplete = "off";
+    descInput.placeholder = "What this workflow is for";
+    descInput.value = this.draftDescription ?? record.description ?? "";
+    descInput.addEventListener("input", () => {
+      if (this.saving) return;
+      this.draftDescription = descInput.value;
+    });
+    descInput.addEventListener("keydown", submitOnEnter);
+    descLabel.append(descInput);
+    const tagsLabel = element("label", "ws-editor__field", "Tags (comma-separated)");
+    const tagsInput = element("input", "ws-editor__input");
+    tagsInput.name = "workspace_tags";
+    tagsInput.maxLength = 600;
+    tagsInput.autocomplete = "off";
+    tagsInput.placeholder = "e.g. backend, deploy";
+    tagsInput.value = this.draftTags ?? (record.tags ?? []).join(", ");
+    tagsInput.addEventListener("input", () => {
+      if (this.saving) return;
+      this.draftTags = tagsInput.value;
+    });
+    tagsInput.addEventListener("keydown", submitOnEnter);
+    tagsLabel.append(tagsInput);
+    metaFields.append(descLabel, tagsLabel);
+    metaDetails.append(metaFields);
 
     const splits = element("div", "ws-editor__splits");
     let splitCount = 0;
@@ -1658,7 +1877,10 @@ export class WorkspacePage {
       node.children.forEach((child, index) => {
         const keep = element("button", "ws-editor__keep", `Keep ${splitGroupSummary(child, snapshot)}`);
         keep.type = "button";
-        keep.addEventListener("click", () => this.applyDraft(unsplit(this.draft ?? draft, path, index)));
+        keep.addEventListener("click", () => {
+          this.flushPendingAliases(false);
+          this.applyDraft(unsplit(this.draft ?? draft, path, index));
+        });
         group.append(keep);
       });
       splits.append(group);
@@ -1666,13 +1888,59 @@ export class WorkspacePage {
     };
     walk(draft, []);
 
-    const children: HTMLElement[] = [bar, status, overview, panes];
+    const children: HTMLElement[] = [bar, status, overview, panes, metaDetails];
     if (splitCount > 0) {
       const disclosure = element("details", "ws-editor__splits-disclosure");
       disclosure.append(element("summary", undefined, `Split structure (${splitCount} ${splitCount === 1 ? "split" : "splits"})`), splits);
       children.push(disclosure);
     }
     editor.replaceChildren(...children);
+    if (this.saving) {
+      for (const control of editor.querySelectorAll<HTMLInputElement | HTMLButtonElement | HTMLSelectElement>("input, button, select")) {
+        control.disabled = true;
+      }
+      return;
+    }
+    if (focusMemory) {
+      let target: HTMLElement | null = null;
+      if (focusMemory.kind === "session") {
+        target = editor.querySelector<HTMLInputElement>(`input[data-ws-session-key="${CSS.escape(focusMemory.key)}"]`);
+      } else if (focusMemory.kind === "preset") {
+        target = editor.querySelector<HTMLButtonElement>(`button[data-ws-preset="${CSS.escape(focusMemory.preset)}"]`);
+      } else if (focusMemory.kind === "move") {
+        const exact = editor.querySelector<HTMLButtonElement>(`button[data-ws-move-key="${CSS.escape(focusMemory.key)}"][data-ws-move-dir="${focusMemory.dir}"]`);
+        const otherDir = focusMemory.dir === "prev" ? "next" : "prev";
+        const alt = editor.querySelector<HTMLButtonElement>(`button[data-ws-move-key="${CSS.escape(focusMemory.key)}"][data-ws-move-dir="${otherDir}"]`);
+        target = (exact && !exact.disabled ? exact : null) ?? (alt && !alt.disabled ? alt : null)
+          ?? editor.querySelector<HTMLInputElement>(`input[data-ws-alias-key="${CSS.escape(focusMemory.key)}"]`);
+      } else if (focusMemory.kind === "remove") {
+        const removes = Array.from(editor.querySelectorAll<HTMLButtonElement>("button.ws-editor__remove")).filter((btn) => !btn.disabled);
+        target = removes[Math.min(focusMemory.index, Math.max(0, removes.length - 1))] ?? null;
+      } else if (focusMemory.kind === "alias") {
+        const input = editor.querySelector<HTMLInputElement>(`input[data-ws-alias-key="${CSS.escape(focusMemory.key)}"]`);
+        if (input) {
+          input.focus({ preventScroll: true });
+          if (focusMemory.start !== null && focusMemory.end !== null) {
+            try { input.setSelectionRange(focusMemory.start, focusMemory.end); } catch { /* ignore */ }
+          }
+          return;
+        }
+      } else if (focusMemory.kind === "input") {
+        const input = editor.querySelector<HTMLInputElement>(`input[name="${CSS.escape(focusMemory.name)}"]`);
+        if (input) {
+          input.focus({ preventScroll: true });
+          if (focusMemory.start !== null && focusMemory.end !== null) {
+            try { input.setSelectionRange(focusMemory.start, focusMemory.end); } catch { /* ignore */ }
+          }
+          return;
+        }
+      }
+      if (target && !((target as HTMLButtonElement).disabled)) {
+        target.focus({ preventScroll: true });
+      } else {
+        editor.focus({ preventScroll: true });
+      }
+    }
   }
 
   private async saveDraft(button: HTMLButtonElement): Promise<void> {
@@ -1689,7 +1957,20 @@ export class WorkspacePage {
       return;
     }
     const draft = this.draft;
+    const nextDesc = (this.draftDescription ?? record.description ?? "").trim();
+    const nextTags = this.parseDraftTags(this.draftTags ?? (record.tags ?? []).join(", "));
+    const metaChanged = nextDesc !== (record.description ?? "") || JSON.stringify(nextTags) !== JSON.stringify(record.tags ?? []);
+    const meta: WorkspaceMetadataInput | undefined = metaChanged ? { description: nextDesc, tags: nextTags } : undefined;
     this.saving = true;
+    const lockedControls: Array<HTMLInputElement | HTMLButtonElement | HTMLSelectElement> = [];
+    if (this.editor) {
+      for (const control of this.editor.querySelectorAll<HTMLInputElement | HTMLButtonElement | HTMLSelectElement>("input, button, select")) {
+        if (!control.disabled) {
+          control.disabled = true;
+          lockedControls.push(control);
+        }
+      }
+    }
     button.disabled = true;
     const cancelBtn = this.editor?.querySelector<HTMLButtonElement>(".ws-editor__cancel");
     if (cancelBtn) cancelBtn.disabled = true;
@@ -1697,12 +1978,14 @@ export class WorkspacePage {
     if (this.saveSwitchButton) this.saveSwitchButton.disabled = true;
     this.editorStatus.textContent = "Saving workspace…";
     try {
-      const next = await api.update(record, name, draft);
+      const next = await api.update(record, name, draft, meta);
       const renamed = next.name !== record.name;
       this.record = next;
       this.editing = false;
       this.draft = undefined;
       this.draftName = undefined;
+      this.draftDescription = undefined;
+      this.draftTags = undefined;
       this.selectedDraftKey = undefined;
       this.pendingAliases.clear();
       this.updateTree(next.tree);
@@ -1720,7 +2003,11 @@ export class WorkspacePage {
           if (this.editorStatus) {
             this.editorStatus.textContent = "That workspace name is already in use. Choose another name.";
           }
-          this.editor?.querySelector<HTMLInputElement>('input[name="workspace_name"]')?.focus({ preventScroll: true });
+          const nameField = this.editor?.querySelector<HTMLInputElement>('input[name="workspace_name"]');
+          if (nameField) {
+            nameField.disabled = false;
+            nameField.focus({ preventScroll: true });
+          }
           return;
         }
         const currentRecord = error.current;
@@ -1737,6 +2024,8 @@ export class WorkspacePage {
             this.record = currentRecord;
             this.draft = currentRecord.tree;
             this.draftName = currentRecord.name;
+            this.draftDescription = currentRecord.description ?? "";
+            this.draftTags = (currentRecord.tags ?? []).join(", ");
             this.pendingAliases.clear();
             this.updateTree(currentRecord.tree);
             this.view?.setDisabledSplits(new Set());
@@ -1756,6 +2045,7 @@ export class WorkspacePage {
       if (this.editorStatus) this.editorStatus.textContent = `${copy.headline}. ${copy.detail} (${copy.code})`;
     } finally {
       this.saving = false;
+      for (const control of lockedControls) control.disabled = false;
       const currentSave = this.editor?.querySelector<HTMLButtonElement>(".ws-editor__save");
       if (currentSave) currentSave.disabled = false;
       const currentCancel = this.editor?.querySelector<HTMLButtonElement>(".ws-editor__cancel");

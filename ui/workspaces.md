@@ -4,7 +4,7 @@ Workspaces group up to six tmux sessions into a single desktop browser tab using
 nested row and column splits. Saved workspaces persist on the front door and are
 available across an operator's desktop browsers.
 
-![A three-pane workspace showing a shell, a log tail, and documentation side by side](../docs/images/workspace-desktop.png)
+![A three-pane workspace showing a Go test run, live HTTP logs, and a coding-agent review side by side](../docs/images/workspace-desktop.png)
 
 ## Saved model and storage
 
@@ -39,9 +39,15 @@ derived from the already-loaded session inventory (without extra polling).
   two or more sessions are selected (such as **Main + stack**, **Side by side**,
   or grid arrangements), and preview the labeled layout diagram before saving.
   After creation, an inline **Open** link opens the new workspace directly.
-- **Manage disclosure:** reveals member session details, inline rename, desktop
-  duplication, and deletion. Deletion requires confirming the workspace name and
-  removes only the saved layout — it never closes any tmux session.
+- **Inline editing (`Edit` / `Manage`):** on desktop, opening **Edit** on any
+  saved workspace card lets you rename the workspace, check or uncheck member
+  sessions directly from the output-sorted session list (including offline saved
+  members marked `offline`), apply starter layout presets with a live labeled
+  miniature diagram preview, and update description or tags — all saved together
+  in a single **Save changes** request (with a dirty-aware **Reset** button).
+  Duplicate and Delete stay alongside the editor; deletion requires confirming
+  the workspace name and removes only the saved layout — it never closes any
+  tmux session.
 - **Draft resilience:** in-progress workspace drafts survive background,
   foreground, and manual inventory refreshes as well as `409` and `507` errors.
 
@@ -80,9 +86,13 @@ the operator starts attachments with a trusted **Open workspace** click.
 
 Clicking **Edit workspace** switches the grid into layout-edit mode:
 
-- **Unlocked layout controls:** add panes (up to the 6-pane cap), split or
-  unsplit cells, swap or replace sessions, remove panes, drag or nudge dividers,
-  and apply starter presets. Editor tiles show live session labels (current
+- **Unlocked layout controls:** add or remove sessions in one click from the
+  output-sorted `Sessions (N/6)` checkbox strip (up to the 6-pane cap), reorder
+  panes with `←` / `→` buttons, edit pane labels live with instant validation,
+  open **Split or replace…** on a pane card for targeted splits or replacements, expand
+  **Description & tags** to update workspace metadata inline, drag or nudge
+  dividers, and apply starter presets. Press `Enter` in an editor text input to
+  save or `Escape` to cancel. Editor tiles show live session labels (current
   aliases and tmux names) from the latest inventory.
 - **Switched-pane reconciliation:** switching a pane's session through its
   in-pane identity menu updates only that live pane without mutating the saved

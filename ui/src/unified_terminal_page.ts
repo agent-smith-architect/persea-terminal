@@ -4547,6 +4547,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.committedColumns = columns;
     this.committedRows = rows;
     if (this.terminal.cols !== columns || this.terminal.rows !== rows) {
+      this.finishHistoryDrag(false);
       this.terminal.resize(columns, rows);
       this.syncEvictionOffset();
       this.historyBackdrop.invalidate();

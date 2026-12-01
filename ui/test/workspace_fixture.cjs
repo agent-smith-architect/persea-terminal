@@ -159,12 +159,16 @@ function startWorkspaceFixture(ui, options = {}) {
   const snippets = createSnippetStore(CSRF_TOKEN);
   reset(options.sessions || ["ws01", "ws02", "ws03", "ws04", "ws05", "ws06"]);
 
-  function workspaceWire(name, tree, prior) {
+  function workspaceWire(name, tree, prior, meta) {
     const now = "2026-08-28T00:00:00Z";
+    const description = meta && meta.description !== undefined ? meta.description : (prior?.description ?? "");
+    const tags = meta && Array.isArray(meta.tags) ? meta.tags : (prior?.tags ?? []);
     return {
       workspace_id: prior ? prior.workspace_id : crypto.createHash("sha256").update(`workspace:${name}`).digest("hex").slice(0, 32),
       name, normalized_name: name.toLowerCase(), revision: prior ? prior.revision + 1 : 1,
       created_at: prior ? prior.created_at : now, updated_at: now, tree,
+      ...(description ? { description } : {}),
+      ...(tags.length > 0 ? { tags } : {}),
     };
   }
 
@@ -454,7 +458,7 @@ function startWorkspaceFixture(ui, options = {}) {
       const normalized = body.name.toLowerCase();
       const current = state.workspaces.get(normalized);
       if (current) { response.setHeader("Content-Type", "application/json"); response.writeHead(409); response.end(JSON.stringify(current)); return; }
-      const next = workspaceWire(body.name, body.tree);
+      const next = workspaceWire(body.name, body.tree, undefined, body);
       state.workspaces.set(next.normalized_name, next);
       response.setHeader("Content-Type", "application/json");
       response.writeHead(201);
@@ -478,7 +482,7 @@ function startWorkspaceFixture(ui, options = {}) {
       const owner = state.workspaces.get(body.name.toLowerCase());
       if (owner && owner.workspace_id !== current.workspace_id) { response.setHeader("Content-Type", "application/json"); response.writeHead(409); response.end(JSON.stringify(owner)); return; }
       state.workspaces.delete(current.normalized_name);
-      const next = workspaceWire(body.name, body.tree, current);
+      const next = workspaceWire(body.name, body.tree, current, body);
       state.workspaces.set(next.normalized_name, next);
       response.setHeader("Content-Type", "application/json");
       response.end(JSON.stringify(next));

@@ -313,7 +313,14 @@ body.dashboard-mode:has(.dashboard) #app { width: min(1180px, 100%); margin-inli
 .workspace-panel__member[data-workspace-availability="unavailable"] { border-style: dashed; opacity: .82; }
 .workspace-panel__member-name { font-weight: 600; color: var(--dashboard-fg); }
 .workspace-panel__member-scope, .workspace-panel__member-state { color: var(--dashboard-muted); font-family: ui-monospace, monospace; font-size: .7rem; }
-.workspace-panel__rename { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: .5rem; margin: .65rem 0; }
+.workspace-panel__rename { display: grid; grid-template-columns: minmax(0, 1fr); gap: .65rem; margin: .65rem 0; }
+.workspace-panel__edit-row { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; }
+.workspace-panel__edit-row > input { flex: 1 1 12rem; min-width: 0; }
+.dashboard .workspace-panel__save-btn { border-color: var(--dashboard-accent); background: color-mix(in srgb, var(--dashboard-accent) 16%, var(--dashboard-chrome)); font-weight: 600; }
+.dashboard .workspace-panel__edit-reset { background: transparent; }
+.workspace-panel__meta-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(15rem, 100%), 1fr)); gap: .55rem; }
+.workspace-panel__meta-field { display: grid; gap: .25rem; font-size: .78rem; color: var(--dashboard-muted); }
+.workspace-panel__extra-state { padding: .05rem .35rem; border-radius: 999px; border: 1px dashed var(--dashboard-border); color: var(--dashboard-muted); font-size: .68rem; font-family: ui-monospace, monospace; }
 .workspace-panel__manage-actions { display: flex; flex-wrap: wrap; gap: .5rem; }
 .workspace-panel__create { display: grid; grid-template-columns: minmax(0, 1fr); gap: .75rem; border-top: 1px solid var(--dashboard-border); padding-top: 1rem; }
 .workspace-panel__create-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: .5rem; }

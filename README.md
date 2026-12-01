@@ -6,36 +6,40 @@ Run Persea Terminal on your Linux devbox and reach your shells, editors, builds,
 and coding agents from a laptop, tablet, or phone. Your work stays on the devbox
 when you close the browser or lose your connection.
 
-- **Keep sessions together.** Arrange up to six terminals in saved multi-pane [workspaces](ui/workspaces.md) with starter layout presets, visual editing, pane maximize, and quick switching.
-- **Pick up where you left off.** Reconnect restores retained output over compressed incremental catch-up; uncertain input is never replayed.
-- **Use your existing workflow.** Native tmux clients can stay attached. Opening a browser or adjusting workspace panes never resizes your session; geometry refits happen only on explicit request.
-- **Share text, images, and files across devices.** A built-in [shared clipboard](ui/clipboard.md) supports direct device paste, expiring text and image clips, OSC 52 copies, and temporary composer file/document/image staging (`⊕` picker, `Cmd/Ctrl+V`, or drag and drop).
-- **Work from a phone.** Touch controls, a text composer with file and image attachments, a customizable [terminal key bar](ui/KEYBOARD_CONTROLS.md), and eight themes keep common actions close.
-- **Coordinate with agents safely.** A built-in [Agent API and CLI](docs/agent-api.md) (`persea-terminal agent`) lets coding agents inspect workflows and sessions, read snapshots, wait for prompts, and send guarded input inside your existing security boundary — with human-wins takeover and browser-only protection locks, and no extra daemon or MCP server.
+<img src="docs/images/workspace-desktop.png" alt="A three-pane workspace showing a Go test run, live HTTP logs, and a coding-agent review side by side" width="100%">
 
-<img src="docs/images/workspace-desktop.png" alt="A workspace with three terminals side by side: a shell, a log tail, and an editor" width="100%">
+- **Keep sessions together.** Arrange up to six terminals in saved multi-pane [workspaces](ui/workspaces.md) with one-click session checkboxes, starter layout presets, inline editing from the dashboard or live grid, pane maximize, and quick switching.
+- **Never disturb your tmux workflow.** Native tmux clients can stay attached. Opening a browser or adjusting panes never resizes tmux; shorter grids automatically fill tall desktop or phone viewports with retained normal-screen scrollback without mutating session geometry, and copying output writes adaptive rich HTML and plain text.
+- **Pick up where you left off.** Reconnect restores retained output over compressed incremental catch-up and recovers automatically from session-broker restarts; uncertain input is never replayed.
+- **Share text, images, and files across devices.** A built-in [shared clipboard](ui/clipboard.md) supports direct device paste, expiring text and image clips, OSC 52 copies, and temporary composer file/document/image staging (`⊕` picker, `Cmd/Ctrl+V`, or drag and drop) with TTL hints.
+- **Work smoothly from a phone or laptop.** A touch-ready text composer, customizable [terminal key bar](ui/KEYBOARD_CONTROLS.md), eight dark and light themes, and an in-terminal session switcher sorted by latest output with on-demand ANSI previews keep everyday work fast.
+- **Coordinate with coding agents safely.** A built-in [Agent API and CLI](docs/agent-api.md) (`persea-terminal agent`) lets coding agents inspect workflows and sessions, read snapshots, wait for prompts, and send guarded input inside your existing security boundary — with human-wins takeover and browser-only protection locks, and no extra daemon or MCP server.
 
 <table>
   <tr>
-    <td width="62%"><img src="docs/images/dashboard-desktop.png" alt="The dashboard listing tmux sessions for two Unix users, alice and build, with favorites, aliases, ANSI output previews, and Open buttons"></td>
-    <td width="38%"><img src="docs/images/terminal-phone.png" alt="A tmux session on a phone with the text composer, image-attachment button, and terminal key toggle open below the terminal"></td>
+    <td width="62%"><img src="docs/images/dashboard-desktop.png" alt="The dashboard listing tmux sessions for two Unix users, alice and build, sorted by latest output with favorites, aliases, roles, a Protected badge, ANSI output previews, and Open links"></td>
+    <td width="38%"><img src="docs/images/terminal-phone.png" alt="A tmux session on a phone filling the screen with retained scrollback above the text composer, a staged trace.log file chip, and touch controls"></td>
   </tr>
   <tr>
-    <td align="center">Sessions for each configured Unix user</td>
-    <td align="center">The same sessions from a phone</td>
+    <td align="center">Multi-user dashboard with output sorting, ANSI previews, and protection locks</td>
+    <td align="center">Phone view with full-height scrollback fill and file staging</td>
   </tr>
 </table>
 
 <details>
-<summary>More views: saved Workspaces and shared Clipboard</summary>
+<summary>More views: Light theme &amp; inline previews, Workspaces, and shared Clipboard</summary>
 <br>
+<p align="center">
+  <img src="docs/images/switcher-light-desktop.png" alt="A terminal in the Rosé Pine Dawn light theme with the session switcher open, sorted by latest output, and an inline ANSI preview expanded for Service logs" width="100%"><br>
+  <em>Rosé Pine Dawn light theme with the output-sorted session switcher and on-demand inline ANSI preview</em>
+</p>
 <table>
   <tr>
-    <td width="50%"><img src="docs/images/workspaces-dashboard.png" alt="The Workspaces tab showing saved multi-pane workspaces with miniature layout diagrams and the multi-session builder"></td>
+    <td width="50%"><img src="docs/images/workspaces-dashboard.png" alt="The Workspaces tab showing saved multi-pane workspaces with descriptions, tags, Edit disclosures, and the checkbox-only multi-session builder with starter layout preview"></td>
     <td width="50%"><img src="docs/images/clipboard-desktop.png" alt="The shared Clipboard dialog over a live terminal, showing direct device paste and shared image and text items with countdowns"></td>
   </tr>
   <tr>
-    <td align="center">Saved workspaces and layout builder</td>
+    <td align="center">Saved workspaces, inline editing, and checkbox builder</td>
     <td align="center">Shared cross-device text and image clipboard</td>
   </tr>
 </table>
