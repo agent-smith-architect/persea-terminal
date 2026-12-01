@@ -27,7 +27,11 @@ const MUTANTS = [
     name: "vertical-offset-ignored",
     summary: "Center leaves a shorter grid at the top",
     case: "placement",
-    edits: [{ file: "unified_terminal_page.ts", from: "this.gridOffsetY = centersVertically(this.terminalPosition) ? Math.floor(this.gridFreeHeight / 2) : 0;", to: "this.gridOffsetY = 0;" }],
+    edits: [{
+      file: "unified_terminal_page.ts",
+      from: "    const restY = centersVertically(this.terminalPosition)\n      ? Math.floor(Math.max(0, viewportHeight - grid.outerHeight) / 2)\n      : 0;",
+      to: "    const restY = 0;",
+    }],
     expected: "desktop small 36x10 center: grid is not placed vertically as chosen",
   },
   {
@@ -37,23 +41,33 @@ const MUTANTS = [
     name: "horizontal-offset-on-wider-grid",
     summary: "a wider grid is centred too, pushing its first columns out of reach",
     case: "placement",
-    edits: [{ file: "unified_terminal_page.ts", from: "this.scrollRange.style.width = `${grid.width}px`;", to: "this.scrollRange.style.width = \"\";" }],
+    edits: [{ file: "unified_terminal_page.ts", from: "      this.scrollRange.style.width = hostWidth;", to: "      this.scrollRange.style.width = \"\";" }],
     expected: "desktop wide 200x10 top-center: grid is not placed horizontally as chosen",
   },
   {
     name: "vertical-offset-on-taller-grid",
     summary: "a taller grid is centred too, pushing its first rows out of reach",
     case: "placement",
-    edits: [{ file: "unified_terminal_page.ts", from: "this.gridFreeHeight = Math.max(0, viewportHeight - grid.height);", to: "this.gridFreeHeight = viewportHeight - grid.height;" }],
-    expected: "desktop tall 36x80 center: grid is not placed vertically as chosen",
+    edits: [
+      {
+        file: "unified_terminal_page.ts",
+        from: "      ? Math.floor(Math.max(0, viewportHeight - grid.outerHeight) / 2)",
+        to: "      ? Math.floor((viewportHeight - grid.outerHeight) / 2)",
+      },
+      {
+        file: "unified_terminal_page.ts",
+        from: "    const topPad = Math.max(0, restY - historyHeight);",
+        to: "    const topPad = restY - historyHeight;",
+      },
+    ],
+    expected: "desktop tall 36x80 center: taller grid does not start at the top edge",
   },
   {
     name: "vertical-offset-outside-scroll-mapping",
-    summary: "the offset is placed once at measurement, but the scroll projection drops it",
+    summary: "the outer transcript padding is dropped from the pinned live host position",
     case: "history",
     edits: [
-      { file: "unified_terminal_page.ts", from: "this.host.style.top = `${target * cellHeight + this.gridOffsetY}px`;", to: "this.host.style.top = `${target * cellHeight}px`;" },
-      { file: "unified_terminal_page.ts", from: "    this.viewport.scrollTop = Math.max(0, Math.min(maximumTop, targetTop));\n    this.applyCanonicalScroll();\n", to: "    this.viewport.scrollTop = Math.max(0, Math.min(maximumTop, targetTop));\n    this.applyCanonicalScroll();\n    this.host.style.top = `${Number.parseFloat(this.host.style.top) + this.gridOffsetY}px`;\n" },
+      { file: "unified_terminal_page.ts", from: "const hostTop = `${rowZeroY + historyHeight}px`;", to: "const hostTop = `${historyHeight}px`;" },
     ],
     expected: "grid is not where the projection puts it",
   },
@@ -73,9 +87,9 @@ const MUTANTS = [
   },
   {
     name: "select-ignores-band",
-    summary: "the frozen Select surface drops Center's band above the grid",
+    summary: "the frozen Select surface drops Center's vertical offset above the grid",
     case: "select",
-    edits: [{ file: "unified_terminal_page.ts", from: "    this.selectBody.style.setProperty(\"--persea-select-offset-top\", `${this.gridOffsetY}px`);\n", to: "" }],
+    edits: [{ file: "unified_terminal_page.ts", from: "    this.selectBody.style.setProperty(\"--persea-select-offset-top\", `${this.rowZeroY}px`);\n", to: "" }],
     expected: "desktop 36x10 center: entering Select moved the text",
   },
   {

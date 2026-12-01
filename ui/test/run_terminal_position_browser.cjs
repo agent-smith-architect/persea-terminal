@@ -81,11 +81,32 @@ function placement() {
   const scroller = shell.querySelector(".persea-unified-scroll");
   const host = shell.querySelector(".persea-unified-xterm");
   const screen = host.querySelector(".xterm-screen");
+  const history = shell.querySelector(".persea-unified-history");
   const box = scroller.getBoundingClientRect();
   const originX = box.left + scroller.clientLeft;
   const originY = box.top + scroller.clientTop;
   const hostBox = host.getBoundingClientRect();
   const screenBox = screen.getBoundingClientRect();
+  const padY = Number.parseFloat(getComputedStyle(host).paddingLeft) || 8;
+  const historyVisible = Boolean(history && !history.hidden);
+  const historyRows = historyVisible
+    ? [...history.querySelectorAll(".persea-unified-history__row")].map((row) => {
+      const r = row.getBoundingClientRect();
+      return {
+        row: Number(row.dataset.row ?? -1),
+        top: r.top - originY,
+        bottom: r.bottom - originY,
+        left: r.left - originX,
+        x: r.left,
+        y: r.top,
+        width: r.width,
+        height: r.height,
+        text: (row.textContent || "").replace(/\u00a0/g, " ").trimEnd(),
+      };
+    }).sort((a, b) => a.row - b.row)
+    : [];
+  const liveRows = [...screen.querySelectorAll(".xterm-rows > div")].map((row) => (row.textContent || "").replace(/\u00a0/g, " ").trimEnd());
+  const topVisibleHistory = historyRows.find((r) => r.top >= -1) ?? historyRows.find((r) => r.bottom > 1);
   return {
     position: shell.dataset.terminalPosition,
     clientWidth: scroller.clientWidth,
@@ -94,9 +115,13 @@ function placement() {
     scrollHeight: scroller.scrollHeight,
     scrollLeft: scroller.scrollLeft,
     scrollTop: scroller.scrollTop,
+    padY,
+    historyVisible,
+    historyRows,
+    topVisibleHistory,
     host: { left: hostBox.left - originX, top: hostBox.top - originY, width: hostBox.width, height: hostBox.height },
     screen: { x: screenBox.left, y: screenBox.top, width: screenBox.width, height: screenBox.height },
-    rows: [...screen.querySelectorAll(".xterm-rows > div")].map((row) => (row.textContent || "").replace(/ /g, " ").trimEnd()),
+    rows: liveRows,
   };
 }
 const measure = (page) => page.evaluate(placement);
@@ -106,15 +131,19 @@ const scrollTo = (page, { top, left }) => page.evaluate(({ top, left }) => {
   if (left !== undefined) scroller.scrollLeft = left;
 }, { top, left });
 
-// Where the grid belongs with the scroller at rest on the tail.
+// Where the grid belongs with the scroller at rest on the tail (no scrollback history).
+// Outer transcript vertical padding (padY = 8px) sits outside host above the first row
+// and below the last row so history rows meet live row 0 with zero gap.
 function expectedRest(m, position) {
+  const padY = m.padY ?? 8;
   const freeX = m.clientWidth - m.host.width;
-  const freeY = m.clientHeight - m.host.height;
+  const outerHeight = m.host.height + 2 * padY;
+  const freeY = m.clientHeight - outerHeight;
   return {
     left: freeX > 0 ? (position === "top-left" ? 0 : freeX / 2) : -m.scrollLeft,
-    // A grid taller than the space rests on the tail with its bottom row at
-    // the bottom edge; scrolling to the top brings its first row to the top.
-    top: freeY > 0 ? (position === "center" ? Math.floor(freeY / 2) : 0) : freeY,
+    // A grid taller than the space rests on the tail with its bottom row padY above
+    // the bottom edge; scrolling to the top brings its first row padY below the top.
+    top: freeY > 0 ? (position === "center" ? Math.floor(freeY / 2) : 0) + padY : m.clientHeight - padY - m.host.height,
   };
 }
 
@@ -166,7 +195,7 @@ async function placementCase(browser, fixture, api, control) {
             return m;
           });
           const narrow = rest.host.width < rest.clientWidth;
-          const short = rest.host.height < rest.clientHeight;
+          const short = rest.host.height + 2 * rest.padY <= rest.clientHeight;
           if (narrow) check(rest.scrollWidth <= rest.clientWidth, `${label}: a narrower grid made the scroller scroll sideways`, rest);
           if (short) check(rest.scrollHeight <= rest.clientHeight, `${label}: a shorter grid made the scroller scroll`, rest);
           if (!narrow) {
@@ -184,16 +213,16 @@ async function placementCase(browser, fixture, api, control) {
             await scrollTo(page, { left: 0 });
           }
           if (!short) {
-            // A taller grid starts at the top edge and every row is reachable.
+            // A taller grid starts at the top outer margin and every row is reachable.
             await scrollTo(page, { top: 0 });
             await eventually(async () => {
               const m = await measure(page);
-              check(near(m.host.top, 0), `${label}: taller grid does not start at the top edge`, { host: m.host, scrollTop: m.scrollTop });
+              check(near(m.host.top, m.padY), `${label}: taller grid does not start at the top edge`, { host: m.host, padY: m.padY, scrollTop: m.scrollTop });
             });
             await scrollTo(page, { top: 1e6 });
             await eventually(async () => {
               const m = await measure(page);
-              check(m.scrollTop > 0 && near(m.host.top + m.host.height, m.clientHeight), `${label}: taller grid's last row is out of reach`, { host: m.host, clientHeight: m.clientHeight, scrollTop: m.scrollTop, scrollHeight: m.scrollHeight });
+              check(m.scrollTop > 0 && near(m.host.top + m.host.height, m.clientHeight - m.padY), `${label}: taller grid's last row is out of reach`, { host: m.host, padY: m.padY, clientHeight: m.clientHeight, scrollTop: m.scrollTop, scrollHeight: m.scrollHeight });
             });
           }
         }
@@ -277,22 +306,45 @@ async function historyCase(browser, fixture, api, control, snapshot) {
       const baseY = () => written + 3 - ROWS;
       const lineAt = (index) => (index === written + 2 ? "" : transcriptLine(index));
 
-      // The projection's whole contract for one scroll offset: the rows it
-      // paints, and where it paints them.
+      // The pinned-host full-height projection contract for one scroll offset:
+      // xterm stays pinned at baseY, history rows fill the taller screen directly
+      // above host with zero gap, and scrolling moves smoothly through history.
       const mapping = async (label) => eventually(async () => {
         const m = await measure(page);
         const cell = m.screen.height / ROWS;
-        const offset = Math.floor((m.clientHeight - m.host.height) / 2);
-        check(offset > cell, `${label}: Center left no band to test against`, { offset, cell });
+        const historyCount = baseY();
+        const historyHeight = historyCount * cell;
+        const restY = Math.floor(Math.max(0, m.clientHeight - (m.host.height + 2 * m.padY)) / 2);
+        const topPad = Math.max(0, restY - historyHeight);
+        const rowZeroY = topPad + m.padY;
+        check(restY > cell, `${label}: Center left no extra height to fill with history`, { restY, cell });
         const tail = m.scrollTop >= m.scrollHeight - m.clientHeight - 1;
-        const row = tail ? baseY() : Math.floor((m.scrollTop + 0.001) / cell);
-        check(m.rows[0] === lineAt(row) && m.rows[ROWS - 1] === lineAt(row + ROWS - 1),
-          `${label}: painted rows do not match the scroll offset`, { scrollTop: m.scrollTop, cell, row, want: [lineAt(row), lineAt(row + ROWS - 1)], got: [m.rows[0], m.rows[ROWS - 1]] });
-        check(near(m.host.top, row * cell + offset - m.scrollTop),
-          `${label}: grid is not where the projection puts it`, { hostTop: m.host.top, want: row * cell + offset - m.scrollTop, row, cell, offset, scrollTop: m.scrollTop });
-        check(m.host.top >= -TOLERANCE && m.host.top + m.host.height <= m.clientHeight + TOLERANCE,
-          `${label}: Center pushed part of the grid out of view`, { host: m.host, clientHeight: m.clientHeight });
-        return { ...m, cell, offset, row, tail };
+        const wantHostTop = rowZeroY + historyHeight - m.scrollTop;
+        check(near(m.host.top, wantHostTop),
+          `${label}: grid is not where the projection puts it`, { hostTop: m.host.top, want: wantHostTop, rowZeroY, historyHeight, scrollTop: m.scrollTop });
+        // Live xterm stays pinned at baseY at every scroll offset.
+        check(m.rows[0] === lineAt(historyCount) && m.rows[ROWS - 1] === lineAt(historyCount + ROWS - 1),
+          `${label}: live xterm rows drifted from baseY`, { historyCount, want: [lineAt(historyCount), lineAt(historyCount + ROWS - 1)], got: [m.rows[0], m.rows[ROWS - 1]] });
+        const topRow = Math.max(0, Math.min(historyCount, Math.floor((Math.max(0, m.scrollTop - rowZeroY) + 0.001) / cell)));
+        if (topRow < historyCount) {
+          check(m.historyVisible && m.historyRows.length > 0, `${label}: scrollback history backdrop is empty`, { topRow, historyCount, m });
+          const rendered = m.historyRows.find((r) => r.row === topRow);
+          check(rendered && rendered.text === lineAt(topRow),
+            `${label}: painted history row does not match the scroll offset`, { scrollTop: m.scrollTop, cell, topRow, want: lineAt(topRow), got: rendered });
+          check(near(rendered.top, rowZeroY + topRow * cell - m.scrollTop),
+            `${label}: history row is not positioned at its exact pixel coordinate`, { rendered, wantTop: rowZeroY + topRow * cell - m.scrollTop });
+        }
+        if (tail) {
+          // At the tail, history fills directly above the live grid with zero seam gap.
+          check(near(m.host.top + m.host.height, m.clientHeight - m.padY),
+            `${label}: tail does not sit flush at the bottom padding edge`, { host: m.host, clientHeight: m.clientHeight, padY: m.padY });
+          const seamRow = m.historyRows.find((r) => r.row === historyCount - 1);
+          check(seamRow && seamRow.text === lineAt(historyCount - 1) && near(seamRow.bottom, m.host.top),
+            `${label}: history row baseY-1 does not meet live row 0 seamlessly`, { seamRow, hostTop: m.host.top, wantText: lineAt(historyCount - 1) });
+          check(m.topVisibleHistory && m.topVisibleHistory.top <= cell + 2,
+            `${label}: taller viewport left empty space above scrollback history`, { topVisibleHistory: m.topVisibleHistory, cell });
+        }
+        return { ...m, cell, rowZeroY, topPad, historyCount, row: topRow, tail };
       });
       const scrollSettled = async () => {
         let last = "";
@@ -306,7 +358,7 @@ async function historyCase(browser, fixture, api, control, snapshot) {
       };
       const wheel = async (deltaY) => {
         const m = await measure(page);
-        await page.mouse.move(m.screen.x + m.screen.width / 2, m.screen.y + m.screen.height / 2);
+        await page.mouse.move(m.screen.x + m.screen.width / 2, m.clientHeight / 2);
         await page.mouse.wheel(0, deltaY);
         await scrollSettled();
       };
@@ -321,8 +373,7 @@ async function historyCase(browser, fixture, api, control, snapshot) {
       };
 
       let state = await mapping(`${viewport.name} tail`);
-      check(state.tail && near(state.host.top, state.offset), `${viewport.name}: Center does not rest on the tail with the grid centred`, state);
-      const restingOffset = state.offset;
+      check(state.tail && state.historyRows.length > 0, `${viewport.name}: tail did not fill the taller viewport with scrollback history`, state);
 
       // Wheel through history, landing between rows as well as on them.
       if (!viewport.touch) {
@@ -330,23 +381,22 @@ async function historyCase(browser, fixture, api, control, snapshot) {
           if (step === "top" || step === "end") await wheelToEdge(step === "top" ? -1 : 1);
           else await wheel(step);
           state = await mapping(`${viewport.name} wheel ${step}`);
-          if (step === "top") check(state.row === 0 && near(state.host.top, state.offset), `${viewport.name}: top of history is not centred`, state);
+          if (step === "top") check(state.row === 0 && near(state.historyRows[0].top, state.rowZeroY), `${viewport.name}: top of history does not start at rowZeroY`, state);
         }
         check(state.tail, `${viewport.name}: wheel to the end did not reach the tail`, state);
       } else {
         await scrollTo(page, { top: 0 });
         await scrollSettled();
         state = await mapping(`${viewport.name} top of history`);
-        check(state.row === 0 && near(state.host.top, state.offset), `${viewport.name}: top of history is not centred`, state);
+        check(state.row === 0 && near(state.historyRows[0].top, state.rowZeroY), `${viewport.name}: top of history does not start at rowZeroY`, state);
         await scrollTo(page, { top: 1e6 });
         await scrollSettled();
         state = await mapping(`${viewport.name} back to tail`);
       }
 
-      // Inside one row the projection paints the same row and must still hold
-      // the band: a scroll that keeps the row schedules no reconcile to lean on.
+      // Inside one row, subpixel scroll moves smoothly without host jitter.
       for (const within of [1, state.cell - 2]) {
-        await scrollTo(page, { top: Math.round(30 * state.cell + within) });
+        await scrollTo(page, { top: Math.round(state.rowZeroY + 30 * state.cell + within) });
         await scrollSettled();
         const inside = await mapping(`${viewport.name} within row 30 (+${within})`);
         check(inside.row === 30, `${viewport.name}: a scroll inside row 30 painted another row`, { row: inside.row, scrollTop: inside.scrollTop });
@@ -355,15 +405,15 @@ async function historyCase(browser, fixture, api, control, snapshot) {
       await scrollSettled();
       state = await mapping(`${viewport.name} tail again`);
 
-      // Follow-tail: new output keeps the tail in view, still centred.
+      // Follow-tail: new output keeps the tail flush at bottom with history above.
       written += 1;
       await control({ writeLive: `${transcriptLine(written + 1)}\r\n` });
       await page.waitForFunction((needle) => document.querySelector(".xterm-rows")?.textContent?.includes(needle), transcriptLine(written + 1).slice(0, 8));
       state = await mapping(`${viewport.name} follow-tail`);
-      check(state.tail && near(state.host.top, restingOffset), `${viewport.name}: new output did not keep the centred tail in view`, state);
+      check(state.tail, `${viewport.name}: new output did not keep the tail in view`, state);
 
-      // Away from the tail, new output leaves the rows in view alone.
-      await scrollTo(page, { top: Math.round(state.cell * 40.4) });
+      // Away from the tail, new output leaves the visible history rows alone.
+      await scrollTo(page, { top: Math.round(state.rowZeroY + state.cell * 40.4) });
       await scrollSettled();
       const reading = await mapping(`${viewport.name} reading history`);
       written += 1;
@@ -372,11 +422,11 @@ async function historyCase(browser, fixture, api, control, snapshot) {
       state = await mapping(`${viewport.name} output while reading`);
       check(state.row === reading.row && near(state.scrollTop, reading.scrollTop), `${viewport.name}: output while reading moved the rows in view`, { before: reading.row, after: state.row });
 
-      // The anchor holds across a resize that changes the band.
+      // The anchor holds across a viewport resize.
       await page.setViewportSize({ width: viewport.width, height: viewport.height - 140 });
       state = await eventually(async () => {
         const m = await mapping(`${viewport.name} shorter window`);
-        check(m.offset < restingOffset - 30, `${viewport.name}: the shorter window did not shrink the band`, { offset: m.offset, restingOffset });
+        check(m.clientHeight < reading.clientHeight - 100, `${viewport.name}: the shorter window did not resize`, { before: reading.clientHeight, after: m.clientHeight });
         return m;
       });
       check(state.row === reading.row, `${viewport.name}: a resize moved the anchored row`, { before: reading.row, after: state.row });
@@ -385,15 +435,18 @@ async function historyCase(browser, fixture, api, control, snapshot) {
       check(state.row === reading.row, `${viewport.name}: restoring the window moved the anchored row`, { before: reading.row, after: state.row });
 
       if (viewport.touch) {
-        // Touch scrolling, natively, from the grid and from the band below it.
+        // Touch scrolling natively from both the history backdrop and the live grid.
+        await scrollTo(page, { top: 1e6 });
+        await scrollSettled();
         const session = ENGINE === "chromium" ? await context.newCDPSession(page) : undefined;
-        for (const origin of ["grid", "band"]) {
+        for (const origin of ["grid", "history"]) {
           const before = await mapping(`${viewport.name} before ${origin} drag`);
           if (session) {
             const x = before.screen.x + before.screen.width / 2;
+            const visibleHist = before.historyRows.find((r) => r.top > 60 && r.bottom < before.clientHeight - 180);
             const y = origin === "grid"
               ? before.screen.y + before.screen.height * 0.3
-              : before.screen.y + before.screen.height + (before.clientHeight - before.host.top - before.host.height) / 2;
+              : (visibleHist ? visibleHist.y + visibleHist.height / 2 : 200);
             await session.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x, y, radiusX: 1, radiusY: 1, force: 1 }] });
             for (const step of [20, 50, 90, 130]) {
               await session.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ x, y: y + step, radiusX: 1, radiusY: 1, force: 1 }] });
@@ -401,9 +454,6 @@ async function historyCase(browser, fixture, api, control, snapshot) {
             }
             await session.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
           } else {
-            // WebKit has no trusted touch drag to synthesize, and mobile
-            // WebKit no wheel: move the scroller natively by script, which
-            // reaches the projection through the same scroll event.
             await page.evaluate(() => document.querySelector(".persea-unified-scroll").scrollBy(0, -130));
           }
           await scrollSettled();
@@ -412,15 +462,17 @@ async function historyCase(browser, fixture, api, control, snapshot) {
           facts.push(`${viewport.name} ${origin} drag via ${session ? "trusted touch" : "scripted scroll"}: ${before.scrollTop}->${after.scrollTop}`);
         }
 
-        // Long-press selects exactly the cell under the finger, in history,
-        // with the grid centred: the last two digits pin the row, the letters
-        // pin the column.
+        // Long-press selects exactly the cell under the finger in history rows.
         if (await page.evaluate(() => matchMedia("(pointer: coarse)").matches)) {
+          await scrollTo(page, { top: Math.round(state.rowZeroY + state.cell * 40) });
+          await scrollSettled();
           state = await mapping(`${viewport.name} before long-press`);
-          for (const [visibleRow, column] of [[3, 7], [8, 6], [5, 14]]) {
-            const expected = lineAt(state.row + visibleRow)[column];
+          for (const [offsetRow, column] of [[3, 7], [8, 6], [5, 14]]) {
+            const targetRow = state.historyRows.find((r) => r.row === state.row + offsetRow);
+            check(targetRow, `${viewport.name}: target history row ${state.row + offsetRow} not rendered`);
+            const expected = lineAt(targetRow.row)[column];
             const x = state.screen.x + (column + 0.5) * state.screen.width / 36;
-            const y = state.screen.y + (visibleRow + 0.5) * state.cell;
+            const y = targetRow.y + targetRow.height / 2;
             await page.mouse.move(x, y);
             await page.mouse.down();
             try {
@@ -429,25 +481,86 @@ async function historyCase(browser, fixture, api, control, snapshot) {
               await page.mouse.up();
             }
             const selected = await page.evaluate(() => String(getSelection()));
-            check(selected === expected, `${viewport.name}: long-press selected the wrong cell`, { visibleRow, column, selected, expected, row: state.row + visibleRow });
+            check(selected === expected, `${viewport.name}: long-press on history row selected the wrong cell`, { targetRow: targetRow.row, column, selected, expected });
             await page.keyboard.press("Escape");
             await page.locator(".persea-unified-select").waitFor({ state: "hidden" });
-            facts.push(`${viewport.name} long-press row ${state.row + visibleRow} column ${column}: ${JSON.stringify(selected)}`);
+            facts.push(`${viewport.name} long-press history row ${targetRow.row} column ${column}: ${JSON.stringify(selected)}`);
           }
         } else {
           facts.push(`${viewport.name} long-press: no coarse pointer in this engine`);
         }
+      } else {
+        // Desktop cross-boundary drag selection (history -> live and live -> history)
+        // plus double-click word and triple-click line selection in history backdrop.
+        await scrollTo(page, { top: 1e6 });
+        await scrollSettled();
+        const atTail = await mapping(`${viewport.name} before cross-boundary drag`);
+        const histRow = atTail.historyRows.find((r) => r.row === atTail.historyCount - 2);
+        check(histRow, `${viewport.name}: history row above seam missing for drag`);
+        const cellW = atTail.screen.width / 36;
+        // Drag from history row baseY-2 down into live row 1.
+        await page.mouse.move(atTail.screen.x + cellW * 0.5, histRow.y + histRow.height / 2);
+        await page.mouse.down();
+        await page.mouse.move(atTail.screen.x + cellW * 12.5, atTail.screen.y + atTail.cell * 1.5, { steps: 6 });
+        await page.mouse.up();
+        await eventually(async () => {
+          const sel = await page.evaluate(() => document.querySelectorAll(".persea-unified-history__sel").length);
+          check(sel >= 2, `${viewport.name}: cross-boundary history->live drag did not paint history selection highlight`, sel);
+        });
+        // Drag UP from live row 1 across the seam into history row baseY-2.
+        await page.mouse.move(atTail.screen.x + cellW * 12.5, atTail.screen.y + atTail.cell * 1.5);
+        await page.mouse.down();
+        await page.mouse.move(atTail.screen.x + cellW * 0.5, histRow.y + histRow.height / 2, { steps: 6 });
+        await page.mouse.up();
+        await eventually(async () => {
+          const sel = await page.evaluate(() => document.querySelectorAll(".persea-unified-history__sel").length);
+          check(sel >= 2, `${viewport.name}: cross-boundary live->history drag did not paint history selection highlight`, sel);
+        });
+        // Double-clicking the right half of the final letter of a word ("line-NNN")
+        // selects the word (not the following space) without jumping scroll.
+        const scrollBeforeDbl = atTail.scrollTop;
+        await page.mouse.dblclick(atTail.screen.x + cellW * 7.8, histRow.y + histRow.height / 2);
+        await eventually(async () => {
+          const rect = await page.evaluate(() => {
+            const nodes = [...document.querySelectorAll(".persea-unified-history__sel")];
+            if (nodes.length !== 1) return null;
+            const r = nodes[0].getBoundingClientRect();
+            return { width: r.width };
+          });
+          check(rect && rect.width >= cellW * 6.5, `${viewport.name}: double-click on right half of word end selected space instead of word`, { rect, cellW });
+        });
+        const afterDbl = await measure(page);
+        check(near(afterDbl.scrollTop, scrollBeforeDbl), `${viewport.name}: clicking history backdrop jumped scrollTop`, { before: scrollBeforeDbl, after: afterDbl.scrollTop });
+        // Click clears selection and focuses without jumping scroll, then
+        // Shift+PageUp and Shift+PageDown both page the outer viewport cleanly.
+        await page.mouse.click(atTail.screen.x + cellW * 1, histRow.y + histRow.height / 2);
+        await page.keyboard.press("Shift+PageUp");
+        await scrollSettled();
+        const afterPageUp = await measure(page);
+        check(afterPageUp.scrollTop < scrollBeforeDbl - atTail.cell * 3, `${viewport.name}: Shift+PageUp did not scroll history up`, { before: scrollBeforeDbl, after: afterPageUp.scrollTop });
+        await page.keyboard.press("Shift+PageDown");
+        await scrollSettled();
+        const afterPageDown = await measure(page);
+        check(afterPageDown.scrollTop > afterPageUp.scrollTop + atTail.cell * 3, `${viewport.name}: Shift+PageDown did not scroll back toward live output`, { up: afterPageUp.scrollTop, down: afterPageDown.scrollTop });
+        facts.push(`${viewport.name} desktop cross-boundary drag (both directions), word-edge double-click & Shift+PageUp/PageDown PASS`);
       }
 
-      // Entering Select freezes history where it is shown, band included: at
-      // the tail and on a row boundary inside history, frozen text sits on
-      // the live text.
-      for (const where of ["tail", "row 40"]) {
-        await scrollTo(page, { top: where === "tail" ? 1e6 : Math.round(40 * state.cell) });
+      // Entering Select freezes the exact scrolled pixels (tail, row boundary, AND mid-row).
+      for (const [where, topValue] of [
+        ["tail", 1e6],
+        ["row 40", Math.round(state.rowZeroY + 40 * state.cell)],
+        ["row 40.4", Math.round(state.rowZeroY + 40.4 * state.cell)],
+      ]) {
+        await scrollTo(page, { top: topValue });
         await scrollSettled();
         const live = await mapping(`${viewport.name} before Select at ${where}`);
-        const needle = lineAt(live.row + 4).slice(0, 8);
-        const livePoint = { x: live.screen.x, y: live.screen.y + 4 * live.cell };
+        const probeRow = where === "tail"
+          ? { needle: lineAt(live.historyCount + 4).slice(0, 8), x: live.screen.x, y: live.screen.y + 4 * live.cell }
+          : (() => {
+            const h = live.historyRows.find((r) => r.row === live.row + 4);
+            check(h, `${viewport.name}: probe history row missing at ${where}`);
+            return { needle: lineAt(h.row).slice(0, 8), x: live.screen.x, y: h.y };
+          })();
         await page.locator(".persea-unified-select-context").click();
         await page.locator(".persea-unified-select").waitFor({ state: "visible" });
         const frozen = await page.evaluate((needle) => {
@@ -458,19 +571,30 @@ async function historyCase(browser, fixture, api, control, snapshot) {
           range.setStart(node, 0);
           range.setEnd(node, 1);
           return { x: range.getBoundingClientRect().left, y: row.getBoundingClientRect().top };
-        }, needle);
-        check(frozen && near(frozen.x, livePoint.x) && near(frozen.y, livePoint.y), `${viewport.name}: entering Select at ${where} moved the text`, { live: livePoint, frozen, needle });
+        }, probeRow.needle);
+        check(frozen && near(frozen.x, probeRow.x, 1.5) && near(frozen.y, probeRow.y, 1.5), `${viewport.name}: entering Select at ${where} moved the text`, { live: probeRow, frozen });
         await page.keyboard.press("Escape");
         await page.locator(".persea-unified-select").waitFor({ state: "hidden" });
       }
 
-      // A click lands on the cell under the pointer: xterm reports the cell
-      // it hit once mouse reporting is on.
+      // Mouse reporting invariant: clicking a history backdrop row sends ZERO bytes
+      // to tmux; clicking a live grid row reports the exact live grid cell.
       await scrollTo(page, { top: 1e6 });
       await scrollSettled();
       state = await mapping(`${viewport.name} before click`);
       await control({ writeLive: "\u001b[?1000h\u001b[?1006h" });
       await delay(100);
+      const inputsBeforeHistory = (await snapshot()).attachments.at(-1).inputs.length;
+      const historyTarget = state.historyRows.find((r) => r.row === state.historyCount - 3);
+      check(historyTarget, `${viewport.name}: history row missing for mouse-isolation check`);
+      const histClickX = state.screen.x + state.screen.width / 2;
+      const histClickY = historyTarget.y + historyTarget.height / 2;
+      if (viewport.touch) await page.touchscreen.tap(histClickX, histClickY);
+      else await page.mouse.click(histClickX, histClickY);
+      await delay(120);
+      const inputsAfterHistory = (await snapshot()).attachments.at(-1).inputs.slice(inputsBeforeHistory).join("");
+      check(inputsAfterHistory === "", `${viewport.name}: clicking history backdrop leaked mouse bytes into tmux`, { inputsAfterHistory });
+
       const inputsBefore = (await snapshot()).attachments.at(-1).inputs.length;
       const cellWidth = state.screen.width / 36;
       const target = { column: 9, row: 4 };
@@ -480,10 +604,26 @@ async function historyCase(browser, fixture, api, control, snapshot) {
       const report = `\u001b[<0;${target.column + 1};${target.row + 1}M`;
       await eventually(async () => {
         const inputs = (await snapshot()).attachments.at(-1).inputs.slice(inputsBefore).join("");
-        check(inputs.includes(report), `${viewport.name}: a click on a centred grid reported the wrong cell`, { inputs, report });
+        check(inputs.includes(report), `${viewport.name}: a click on the live grid reported the wrong cell`, { inputs, report });
       });
-      facts.push(`${viewport.name} ${viewport.touch ? "tap" : "click"} reported ${JSON.stringify(report)}`);
+      facts.push(`${viewport.name} ${viewport.touch ? "tap" : "click"} history=0 bytes, live=${JSON.stringify(report)}`);
       await control({ writeLive: "\u001b[?1000l\u001b[?1006l" });
+
+      // Alternate screen isolation: full-screen apps hide history completely and stay
+      // boxed at Center with zero scrollback bleed-through; exiting restores history.
+      await control({ writeLive: "\u001b[?1049h\u001b[2J\u001b[HALT-FULLSCREEN-APP" });
+      await page.waitForFunction(() => document.querySelector(".xterm-rows")?.textContent?.includes("ALT-FULLSCREEN-APP"));
+      await eventually(async () => {
+        const alt = await measure(page);
+        const want = expectedRest(alt, "center");
+        check(!alt.historyVisible && alt.historyRows.length === 0, `${viewport.name}: alternate screen leaked scrollback history`, alt);
+        check(near(alt.host.top, want.top) && alt.scrollHeight <= alt.clientHeight, `${viewport.name}: alternate screen did not box at Center`, { want, alt });
+      });
+      await control({ writeLive: "\u001b[?1049l" });
+      await eventually(async () => {
+        const restored = await mapping(`${viewport.name} after leaving alt screen`);
+        check(restored.historyVisible && restored.historyRows.length > 0, `${viewport.name}: leaving alternate screen did not restore scrollback history`, restored);
+      });
       checkConsole(`history ${viewport.name}`);
     } finally {
       await context.close();
@@ -615,15 +755,16 @@ async function liveCase(browser, fixture, api, control, snapshot) {
     try {
       await control({ reset: true, geometryA: { columns: 36, rows: 10 }, preferences: { font_size: 14, terminal_position: "top-center" } });
       await openTerminal(terminal, fixture, api);
-      await control({ writeLive: Array.from({ length: 60 }, (_, index) => transcriptLine(index + 2)).join("\r\n") + "\r\n" });
-      await terminal.waitForFunction(() => document.querySelector(".xterm-rows")?.textContent?.includes("line-060"));
+      await control({ writeLive: Array.from({ length: 80 }, (_, index) => transcriptLine(index + 2)).join("\r\n") + "\r\n" });
+      await terminal.waitForFunction(() => document.querySelector(".xterm-rows")?.textContent?.includes("line-080"));
       await terminal.evaluate(() => { window.__positionDocument = "kept"; });
       // Read history while the setting changes: the rows in view must stay.
-      const cell = (await measure(terminal)).screen.height / 10;
-      await scrollTo(terminal, { top: Math.round(cell * 20) });
+      const beforeScroll = await measure(terminal);
+      const cell = beforeScroll.screen.height / 10;
+      await scrollTo(terminal, { top: Math.round(beforeScroll.padY + cell * 20) });
       const anchored = await eventually(async () => {
         const m = await measure(terminal);
-        check(m.rows[0] === transcriptLine(20), `live ${viewport.name}: could not park on history row 20`, m.rows[0]);
+        check(m.topVisibleHistory && m.topVisibleHistory.text === transcriptLine(20), `live ${viewport.name}: could not park on history row 20`, m.topVisibleHistory);
         return m;
       });
 
@@ -647,12 +788,11 @@ async function liveCase(browser, fixture, api, control, snapshot) {
         });
         await eventually(async () => {
           const m = await measure(terminal);
-          const want = expectedRest({ ...m, host: m.host }, position);
-          const offset = position === "center" ? Math.floor((m.clientHeight - m.host.height) / 2) : 0;
+          const want = expectedRest(m, position);
           check(m.position === position, `live ${viewport.name}: the open terminal did not take ${position}`, m.position);
           check(near(m.host.left, want.left), `live ${viewport.name}: the open terminal is not placed horizontally for ${position}`, { want, host: m.host, clientWidth: m.clientWidth });
-          check(near(m.host.top, 20 * cell + offset - m.scrollTop), `live ${viewport.name}: the open terminal is not placed vertically for ${position}`, { host: m.host, scrollTop: m.scrollTop, offset });
-          check(m.rows[0] === anchored.rows[0], `live ${viewport.name}: changing the position moved the rows in view`, { before: anchored.rows[0], after: m.rows[0] });
+          check(m.topVisibleHistory && m.topVisibleHistory.text === anchored.topVisibleHistory.text, `live ${viewport.name}: changing the position moved the rows in view`, { before: anchored.topVisibleHistory, after: m.topVisibleHistory });
+          check(near(m.topVisibleHistory.left, want.left + m.padY), `live ${viewport.name}: history rows did not align horizontally with ${position}`, { wantLeft: want.left + m.padY, historyLeft: m.topVisibleHistory.left });
         }, 5_000);
         check(await terminal.evaluate(() => window.__positionDocument === "kept"), `live ${viewport.name}: the terminal reloaded to apply ${position}`);
         if (SHOTS && viewport.name === "desktop" && position === "center") {

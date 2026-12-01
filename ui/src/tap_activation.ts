@@ -270,12 +270,12 @@ export function bindTapActivation(
     }, delay);
   };
   const onMouseDown = (event: MouseEvent): void => {
-    if (!event.isTrusted || !isLive() || isNativeAnchorGesture(event)) return;
+    if (!event.isTrusted || event.button !== 0 || !isLive() || isNativeAnchorGesture(event)) return;
     event.preventDefault();
   };
   const onPointerDown = (event: PointerEvent): void => {
-    if (!event.isTrusted || !isLive() || isNativeAnchorGesture(event)) return;
-    if (repeat && (!event.isPrimary || event.button !== 0 || !repeat.isLive())) return;
+    if (!event.isTrusted || event.button !== 0 || !isLive() || isNativeAnchorGesture(event)) return;
+    if (repeat && (!event.isPrimary || !repeat.isLive())) return;
     event.preventDefault();
     keyboardFence.revoke();
     const capture: Capture = { generation: interactionGeneration(), x: event.clientX, y: event.clientY, focus: document.activeElement };

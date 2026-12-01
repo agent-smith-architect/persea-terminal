@@ -132,6 +132,31 @@ function renderedRows(): HTMLElement[] {
   return Array.from(document.querySelectorAll<HTMLElement>(".xterm-rows > div"));
 }
 
+function visibleTopRow(outer: HTMLElement, screen: HTMLElement): { rowIndex: number; text: string } {
+  const outerRect = outer.getBoundingClientRect();
+  const zoom = (outer as HTMLElement & { currentCSSZoom?: number }).currentCSSZoom || 1;
+  const topEdge = outerRect.top + outer.clientTop * zoom;
+  const candidates: Array<{ top: number; rowIndex: number; text: string }> = [];
+  const active = buffer();
+  const baseY = active.type === "normal" ? active.baseY : 0;
+  for (const el of document.querySelectorAll<HTMLElement>(".persea-unified-history:not([hidden]) .persea-unified-history__row")) {
+    const r = el.getBoundingClientRect();
+    if (r.bottom > topEdge + 1) {
+      candidates.push({ top: r.top, rowIndex: Number(el.dataset.row ?? 0), text: (el.textContent ?? "").trim() });
+    }
+  }
+  const liveRows = renderedRows();
+  liveRows.forEach((el, idx) => {
+    const r = el.getBoundingClientRect();
+    if (r.bottom > topEdge + 1) {
+      candidates.push({ top: r.top, rowIndex: baseY + idx, text: (el.textContent ?? "").trim() });
+    }
+  });
+  candidates.sort((a, b) => a.top - b.top);
+  if (candidates.length > 0) return { rowIndex: candidates[0]!.rowIndex, text: candidates[0]!.text };
+  return { rowIndex: baseY, text: (liveRows[0]?.textContent ?? "").trim() };
+}
+
 function rowText(index: number): string {
   const rows = renderedRows();
   const row = index < 0 ? rows[rows.length + index] : rows[index];
@@ -142,19 +167,28 @@ function state(): Record<string, unknown> {
   const { outer, host, screen } = nodes();
   const outerRect = outer.getBoundingClientRect();
   const screenRect = screen.getBoundingClientRect();
+  const zoom = (outer as HTMLElement & { currentCSSZoom?: number }).currentCSSZoom || 1;
   const rows = renderedRows();
   const active = buffer();
+  const gridWidth = screenRect.width / zoom;
+  const gridHeight = screenRect.height / zoom;
+  const cellHeight = gridHeight / ROWS;
+  const padY = Number.parseFloat(getComputedStyle(host).paddingLeft) || 8;
+  const topVisible = visibleTopRow(outer, screen);
+  const historyRowsRendered = document.querySelectorAll(".persea-unified-history:not([hidden]) .persea-unified-history__row").length;
   return {
     baseY: active.baseY,
     viewportY: active.viewportY,
     cursorY: active.cursorY,
     bufferType: active.type,
     renderedRowCount: rows.length,
-    projectedRow: Number.parseFloat(host.style.top) / (screenRect.height / ROWS),
+    historyRowsRendered,
+    projectedRow: topVisible.rowIndex,
+    liveHostRow: Math.round((Number.parseFloat(host.style.top) - padY) / cellHeight),
     hostTop: Number.parseFloat(host.style.top),
-    cellHeight: screenRect.height / ROWS,
-    gridWidth: screenRect.width,
-    gridHeight: screenRect.height,
+    cellHeight,
+    gridWidth,
+    gridHeight,
     clientWidth: outer.clientWidth,
     clientHeight: outer.clientHeight,
     scrollWidth: outer.scrollWidth,
@@ -166,16 +200,14 @@ function state(): Record<string, unknown> {
     rightOvershoot: screenRect.right - outerRect.right,
     bottomOvershoot: screenRect.bottom - outerRect.bottom,
     overflowX: getComputedStyle(outer).overflowX,
-    topRowText: rowText(0),
+    topRowText: topVisible.text,
+    liveTopRowText: rowText(0),
     lastRowText: rowText(-1),
     tailLine,
-    // The topmost buffer row the range can still project. Every row the buffer
-    // holds must be reachable, so this has to cover baseY.
-    maxProjectableRow: Math.floor((outer.scrollHeight - outer.clientHeight) / (screenRect.height / ROWS)),
-    // Drift diagnostics: what a tail scrollTop would have to be for the
-    // top-accumulated row math to resolve to baseY, and how far short it lands.
-    tailTopForBaseY: active.baseY * (screenRect.height / ROWS),
-    tailShortfall: active.baseY * (screenRect.height / ROWS) - outer.scrollTop,
+    // Total buffer rows covered by scrollRange height (history + live rows).
+    maxProjectableRow: Math.floor((outer.scrollHeight - 2 * padY + 0.5) / cellHeight) - ROWS,
+    tailTopForBaseY: active.baseY * cellHeight,
+    tailShortfall: active.baseY * cellHeight - outer.scrollTop,
     devicePixelRatio: window.devicePixelRatio,
   };
 }

@@ -122,16 +122,23 @@ function checkReachable(shape, label, s, failures) {
   if (s.renderedRowCount !== 24) failures.push(`${where}: grid stopped rendering its full row count: ${JSON.stringify(s)}`);
 }
 
-// TAIL: the tail must show the live screen, not a window above it.
+// TAIL: the tail must show the live screen pinned at baseY, and when the
+// viewport is taller than the committed grid, fill above it with history.
 function checkTail(shape, label, s, failures) {
   const where = `${shape.name}/${label}`;
   if (s.lastRowText !== s.tailLine) {
     failures.push(`${where}: tail does not render the last written line (saw ${JSON.stringify(s.lastRowText)}, wanted ${JSON.stringify(s.tailLine)}): ${JSON.stringify(s)}`);
   }
-  if (s.projectedRow < s.baseY - 0.01) {
-    failures.push(`${where}: tail projected row ${s.projectedRow} sits above baseY ${s.baseY}: ${JSON.stringify(s)}`);
+  if (s.viewportY !== s.baseY) {
+    failures.push(`${where}: xterm viewportY ${s.viewportY} drifted from baseY ${s.baseY}: ${JSON.stringify(s)}`);
+  }
+  if (s.liveHostRow !== s.baseY) {
+    failures.push(`${where}: live host row ${s.liveHostRow} sits off baseY ${s.baseY}: ${JSON.stringify(s)}`);
   }
   if (s.bottomOvershoot > 1) failures.push(`${where}: tail hides the bottom of the grid: ${JSON.stringify(s)}`);
+  if (s.bufferType === "normal" && s.baseY > 0 && s.clientHeight > s.gridHeight + s.cellHeight * 2 && s.historyRowsRendered === 0) {
+    failures.push(`${where}: taller viewport left empty space instead of filling with scrollback history: ${JSON.stringify(s)}`);
+  }
 }
 
 // The operator's case: a normal window, no manual zoom, straight off the
@@ -1394,8 +1401,16 @@ async function runRichTextCopy(cdp, report, failures) {
   const result = await evaluate(cdp, "window.__harness.testRichCopy()");
   if (!result.usedWrite) note("copyLiveSelection did not use navigator.clipboard.write with ClipboardItem", result);
   if (result.capturedPlain !== "GREEN_BOLD RGB_ORANGE") note("plain text mismatch", result);
-  if (!result.capturedHtml.includes("<pre style=") || !result.capturedHtml.includes("font-family:") || !result.capturedHtml.includes("font-weight:700") || !result.capturedHtml.includes("#ff8040")) {
-    note("rich HTML copy lost font, bold, or RGB color styling", result);
+  if (
+    !result.capturedHtml.includes("<pre style=")
+    || !result.capturedHtml.includes("font-family:")
+    || !result.capturedHtml.includes("white-space:pre-wrap")
+    || !result.capturedHtml.includes("font-weight:700")
+    || !result.capturedHtml.includes("#ff8040")
+    || result.capturedHtml.includes("background-color:")
+    || result.capturedHtml.includes("font-size:")
+  ) {
+    note("rich HTML copy lost adaptive canvas/font/color styling", result);
   }
   report.richTextCopy = { plain: result.capturedPlain, htmlLength: result.capturedHtml.length };
 }

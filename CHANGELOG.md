@@ -4,6 +4,30 @@ Notable user-facing changes are recorded here. Releases use [Semantic Versioning
 
 ## Unreleased
 
+## 0.1.33 — 2026-12-01
+
+### Added
+
+- **Full-height normal-screen scrollback fill:** When a tmux session has fewer rows than the browser viewport (for example, a short grid viewed on a tall portrait phone or large desktop window), Persea Terminal now fills the viewport above the pinned live terminal grid with retained normal-screen scrollback automatically — without resizing tmux, changing `terminal.rows`, or duplicating VT parsing.
+  - Scrolling remains native and seamless across the history/live boundary, preserving reading anchors as older rows evict and keeping full-screen alternate-screen programs strictly boxed at `cols × rows` with zero scrollback bleed-through.
+  - Desktop mouse drag selection works across the history/live boundary in both directions alongside double- and triple-click selection and rich-text HTML/plain copy, while clicking history rows never transmits spurious SGR mouse-reporting bytes to live applications.
+  - Mobile touch scrolling and long-press **Select** entry work across history rows, and entering frozen **Select** preserves the exact visible pixel offset across tail, row-boundary, and mid-row positions.
+- **Automatic recovery from `unified_unavailable` after broker restarts:** When an open or long-inactive terminal tab loses its session-broker attachment with `unified_unavailable` (for example after a local broker restart while the front door stayed running), the transport now drops its stale source binding, re-verifies the pinned session incarnation through live inventory, and re-adopts cleanly when the session is still alive and `adoptable` — without operator intervention. If the session is genuinely blocked (e.g., multi-pane or multi-window), the notice stops retrying cleanly and now offers a manual **Reconnect** action once the block clears.
+
+### Changed
+
+- **Cleaner rich-text copy (`text/html`) matching native terminal emulators:** Removed the terminal canvas `background-color`, hardcoded default foreground `color`, and shrunk fixed pixel `font-size` from rich-text HTML `<pre>` blocks, and switched to `white-space: pre-wrap`. Pasting into dark- or light-mode rich-text apps (such as Apple Notes, Mail, Google Docs, Word, or Notion) now blends cleanly onto the destination canvas at native readable size with proper line wrapping while keeping bold, italic, underlines, ANSI/RGB accent colors, and explicit highlight/inverse backgrounds intact.
+- **Top-bar Quick actions and Composer SVG icon parity:** Replaced the tiny Unicode `☰` and `✎` glyphs in the terminal top bar with crisp 20×20 px SVGs matching the Paste icon's visual weight and alignment while preserving button height, typography, and touch targets.
+- **In-terminal session switcher & workspace overlay polish:**
+  - Pinned the switcher row order while the menu is open so background output updates cannot shuffle rows mid-pointer, re-sorting on the next open or explicit sort toggle.
+  - Preserved closed-preview scrollback/output freshness by invalidating stale cached previews whenever session metadata changes while closed, and added an inline `"Refreshing preview…"` status that preserves inner scroll position during manual refreshes.
+  - Tightened keyboard handling with innermost-first `Escape` unwinding (preview → search query → popover), IME composition guards, hardened `Enter` single-target switching, focus restoration, and stable WAI-ARIA sort button semantics.
+  - Elevated open workspace popovers above focused sibling panes (`z-index: 25`), added automatic viewport-aware horizontal alignment (`data-workspace-align="start"`) so narrow leftmost panes never clip past the viewport edge, improved Rosé Pine Dawn current-row activity contrast, and restricted tap activation mouse/pointer presses to primary buttons without breaking multi-touch controls.
+
+### Testing notes
+
+- Verified UI typecheck, build, unit/contract suites (`npm test`, `ci_reachability.cjs`), Go `vet`, and dual-engine Chromium + WebKit browser suites (`run_terminal_position_browser.cjs` + 9/9 mutation suite, `run_unified_scroll_geometry_browser.cjs`, `run_scrollback_controls_browser.cjs`, `run_unified_reopen_browser.cjs`, `run_reconnect_outage_browser.cjs`, `run_session_menu_browser.cjs`, `run_session_switch_browser.cjs`, `run_terminal_controls_browser.cjs`, `run_terminal_touch_browser.cjs`, `run_terminal_topbar_browser.cjs`, `run_terminal_interaction_browser.cjs`, `run_selection_input_browser.cjs`, `run_view_disclosure_browser.cjs`, `run_unified_ergonomics_browser.cjs`, `run_workspace_ux_browser.cjs`, `run_workspace_runtime_browser.cjs`, `run_dashboard_cohesion_browser.cjs`, `run_dashboard_redesign_browser.cjs`, `run_alias_browser.cjs`, `run_loading_state_browser.cjs`, `run_typing_pause_browser.cjs`, `run_pwa_landing_browser.cjs`, `run_dashboard_navigation_browser.cjs`, `test:alternate-screen-browser`, `test:slow-link-private-stack`, `test:width-refit-private-stack`, and `run_clipboard_browser.cjs`).
+
 ## 0.1.32 — 2026-11-30
 
 ### Added

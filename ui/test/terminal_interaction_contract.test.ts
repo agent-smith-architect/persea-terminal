@@ -152,7 +152,9 @@ assert(!terminal_interactionBrowser.includes('if (false && shape.name === "deskt
 assert(source.includes('"--persea-terminal-font-family", snapshot.fontFamily'), "frozen selection must publish xterm font family");
 assert(source.includes('"--persea-terminal-font-size", `${snapshot.fontSizePixels}px`'), "frozen selection must publish xterm font size");
 assert(source.includes('"--persea-terminal-row-height", `${snapshot.rowHeightPixels}px`'), "frozen selection must publish measured row height");
-assert(source.includes("this.selectSnapshot.viewportY * this.selectSnapshot.rowHeightPixels"), "initial frozen scroll must use the captured row metric");
+assert(source.includes("this.selectBody.scrollTop = this.viewport.scrollTop;")
+  && source.includes("this.selectBody.scrollLeft = this.viewport.scrollLeft;"),
+  "initial frozen scroll must preserve exact live viewport scroll offsets");
 assert(!source.includes('fragment.append(document.createTextNode("\\n"))'), "block-row overlay must not render separator newline nodes");
 assert(!source.includes("this.snippetCopyButton") && source.includes("private copyContextualSelection(): void"), "the contextual Copy owner must replace the retired Saved-text selection copy control");
 assert(source.includes("value !== this.selectSelectionValue") && source.includes("this.renderContextualSelectionState()"), "new frozen selections must synchronously update the contextual owner");

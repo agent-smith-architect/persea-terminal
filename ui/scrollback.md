@@ -76,6 +76,29 @@ without changing replay authority or losing fidelity:
   adapts smoothly between 128 KiB and 192 KiB on fast ACKs and snaps back to
   128 KiB on slow links.
 
+## Full-height normal-screen scrollback fill
+
+When a normal-screen tmux session has fewer rows than the browser viewport (for
+example, a short grid opened on a tall phone or large desktop window), the
+unified terminal fills the taller viewport above the pinned live grid with
+retained normal-screen scrollback automatically — without resizing tmux or
+changing `terminal.rows`.
+
+- **Single buffer authority:** xterm stays pinned at the live screen
+  (`ydisp === baseY`, height `committedRows`), while a virtualized history
+  backdrop projects only the visible slice of `terminal.buffer.normal` rows
+  immediately above it. No second VT parser or separate text store is created.
+- **Seamless scroll and selection:** Native scrolling flows continuously across
+  the history/live boundary and preserves reading anchors as older rows evict.
+  Desktop drag selection, double/triple-click selection, and rich-text HTML copy
+  span both history and live rows without transmitting mouse-reporting sequences
+  to live programs when clicking history rows. Mobile touch scroll and
+  long-press **Select** entry cover history rows and preserve the exact visible
+  scroll pixel offset when entering frozen selection mode.
+- **Alternate-screen isolation:** Full-screen alternate-screen applications
+  never display normal-screen scrollback above them; the backdrop is hidden and
+  the viewport stays strictly boxed at the committed `cols × rows` geometry.
+
 ## Preference scope
 
 The dashboard sets this browser's default in `localStorage` under

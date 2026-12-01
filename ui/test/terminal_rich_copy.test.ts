@@ -59,12 +59,33 @@ const html = renderStyledRowsToHtml([
   foreground: "#f3f4f6",
 });
 
-assertOk(html.startsWith('<pre style="margin:0;background-color:#111318;color:#f3f4f6;font-family:JetBrains Mono, monospace;font-size:14px;line-height:1.35;white-space:pre;">'));
+assertOk(html.startsWith('<pre style="margin:0;font-family:JetBrains Mono, monospace;line-height:1.35;white-space:pre-wrap;">'));
 assertOk(html.endsWith("</pre>"));
+assertOk(!html.includes("background-color:#111318"), "terminal canvas background must not be painted onto copied output");
+assertOk(!html.includes("font-size:"), "fixed terminal pixel font-size must not shrink pasted document text");
 assertOk(html.includes('<span style="color:#50fa7b;font-weight:700">PASS</span> &lt;ok&gt;\n'));
 assertOk(html.includes('<span style="font-style:italic;text-decoration:underline">wrap-start-</span><span style="color:#ff5555;text-decoration:line-through">wrap-end</span>\n'));
 assertOk(!html.includes("secret"), "invisible text must never leak into rich HTML");
 assertOk(html.includes('<span style="color:#111318;background-color:#8fc7ff">BADGE </span>'), "colored background trailing space must be preserved");
+
+// Explicit non-default background highlights with default foreground still pair
+// a contrasting foreground color, while canvas-matching backgrounds stay transparent.
+const highlightHtml = renderStyledRowsToHtml([
+  {
+    isWrapped: false,
+    segments: [
+      { text: "plain", style: { background: "#faf4ed" } },
+      { text: " ", style: {} },
+      { text: "DIFF", style: { background: "#234a2e" } },
+    ],
+  },
+], {
+  fontFamily: "monospace",
+  background: "#faf4ed",
+  foreground: "#575279",
+});
+assertOk(!highlightHtml.includes("#faf4ed"), "canvas-matching light background must not paint white stripes");
+assertOk(highlightHtml.includes('<span style="color:#575279;background-color:#234a2e">DIFF</span>'), "explicit highlight background must carry contrasting foreground");
 
 // Frozen snapshot slicing slices styled runs across line boundaries accurately.
 const snapshot: FrozenTerminalSnapshot = {
@@ -107,7 +128,7 @@ const frozen = extractFrozenRangeRichCopy(
 );
 assertOk(frozen);
 assertEqual(frozen.plain, "lo green world\nline two");
-assertOk(frozen.html.includes("background-color:#0b0f14;color:#e6edf3;"));
+assertOk(!frozen.html.includes("background-color:#0b0f14"), "frozen copy must not emit terminal canvas background");
 assertOk(frozen.html.includes('lo <span style="color:#22cc66;font-weight:700">green</span> world\n<span style="color:#6699ff">line </span>two'));
 
 // Live xterm rectangular (Alt-drag column) selection must never leak unselected

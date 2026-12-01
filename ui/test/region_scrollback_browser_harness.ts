@@ -280,19 +280,20 @@ async function projectionCoversArchivedHistory(): Promise<CaseResult> {
   const screen = document.querySelector<HTMLElement>(".persea-unified-xterm .xterm-screen");
   if (!outer || !screen) throw new Error("unified terminal geometry is not mounted");
   const cellHeight = screen.getBoundingClientRect().height / ROWS;
-  const maxProjectableRow = Math.floor((outer.scrollHeight - outer.clientHeight) / cellHeight);
   outer.scrollTop = 0;
   await settle();
   await settle();
-  const rows = () => Array.from(document.querySelectorAll<HTMLElement>(".xterm-rows > div"));
-  const topRowText = (rows()[0]?.textContent ?? "").trim();
+  const historyRow0 = document.querySelector<HTMLElement>('.persea-unified-history:not([hidden]) .persea-unified-history__row[data-row="0"]');
+  const liveRows = () => Array.from(document.querySelectorAll<HTMLElement>(".xterm-rows > div"));
+  const topRowText = (historyRow0?.textContent ?? liveRows()[0]?.textContent ?? "").trim();
+  const totalHeightCoversTranscript = outer.scrollHeight >= Math.floor((baseY + ROWS) * cellHeight);
   outer.scrollTop = outer.scrollHeight;
   await settle();
   await settle();
-  const tailText = rows().map((row) => (row.textContent ?? "").trim()).join("\n");
+  const tailText = liveRows().map((row) => (row.textContent ?? "").trim()).join("\n");
   return judge("projection_covers_archived_history", {
     archivedDelta: [baseY, 10],
-    rangeCoversBaseY: [maxProjectableRow >= baseY, true],
+    rangeCoversBaseY: [totalHeightCoversTranscript, true],
     topShowsOldestArchived: [topRowText, "S01"],
     tailShowsLiveScreen: [tailText.includes("TAIL-LIVE-MARKER"), true],
   });

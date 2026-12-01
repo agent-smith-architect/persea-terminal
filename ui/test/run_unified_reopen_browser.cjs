@@ -321,6 +321,66 @@ async function main() {
       fail("adoptable-session-reopen", "an adoptable session was not adopted and attached on reopen", evidence.r8);
     }
 
+    // --- broker-restart-live-tab-reattach broker restarted while tab stayed open ---
+    // Frontdoor keeps the old source binding while the restarted broker drops
+    // the session back to adoptable. The live tab drops with broker_read, mints
+    // a source handle that hits unified_unavailable, then drops the stale
+    // source binding, re-verifies via identity inventory, re-adopts, and
+    // returns to live CONTROL with no dead-end notice or manual click.
+    await control({ reset: true });
+    await tabA.navigate(unifiedURL(await freshControlHandle()));
+    assert((await tabA.waitUntil(isLive)).state, "R8b precondition: fresh open did not reach live control");
+    const beforeR8b = await snapshot();
+    await control({ sessionState: "adoptable", closeLive: "broker_read" });
+    await tabA.waitUntil((state) => !isLive(state) || state.connection !== "" || hasNotice(state), 5_000);
+    const r8b = await tabA.waitUntil((state) => isLive(state) || hasNotice(state), 10_000);
+    await delay(150);
+    const afterR8b = await snapshot();
+    evidence.r8b = {
+      state: r8b.state ?? r8b.last,
+      adoptions: afterR8b.counters.adoptions - beforeR8b.counters.adoptions,
+      websockets: afterR8b.counters.websockets - beforeR8b.counters.websockets,
+      authority: afterR8b.lastAdoptAuthority,
+      strips: r8b.strips,
+    };
+    if (
+      !r8b.state
+      || !isLive(r8b.state)
+      || evidence.r8b.adoptions !== 1
+      || !evidence.r8b.authority
+      || evidence.r8b.authority.session_id !== "$7"
+      || evidence.r8b.authority.realm !== "local"
+    ) {
+      fail("broker-restart-live-tab-reattach", "a live tab failed to re-adopt automatically with incarnation authority after a broker restart", evidence.r8b);
+    } else {
+      await tabA.type("b");
+      await delay(150);
+      const typed = await lastAttachment();
+      if (!typed.inputs.includes("b")) {
+        fail("broker-restart-live-tab-reattach", "input was not delivered after broker-restart re-adoption", typed);
+      }
+    }
+
+    // --- unified-unavailable-blocked-then-reconnect genuinely blocked session stops, then Reconnect recovers ---
+    await control({ sessionState: "blocked_alt_screen", closeLive: "broker_read" });
+    const r8c = await tabA.waitUntil(hasNotice, 10_000);
+    await delay(300);
+    const blockedSnap = await snapshot();
+    const reconnectVisible = await tabA.evaluate(`(() => { const b = document.querySelector(".persea-unified-notice__reconnect"); return Boolean(b && !b.hidden); })()`);
+    evidence.r8c = { state: r8c.state ?? r8c.last, reconnectVisible, websockets: blockedSnap.counters.websockets };
+    if (!r8c.state || !nonBlank(r8c.state) || !r8c.state.code.includes("unified_unavailable") || !reconnectVisible) {
+      fail("unified-unavailable-reconnect", "a genuinely blocked session did not land on unified_unavailable with Reconnect", evidence.r8c);
+    } else {
+      await control({ sessionState: "adoptable" });
+      const reconnectPt = await tabA.evaluate(`(() => { const r = document.querySelector(".persea-unified-notice__reconnect").getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; })()`);
+      await tabA.trustedClick(reconnectPt);
+      const r8cRecovered = await tabA.waitUntil((state) => isLive(state) || (hasNotice(state) && !state.code.includes("unified_unavailable")), 10_000);
+      evidence.r8c.recovered = r8cRecovered.state ?? r8cRecovered.last;
+      if (!r8cRecovered.state || !isLive(r8cRecovered.state)) {
+        fail("unified-unavailable-reconnect", "clicking Reconnect after clearing unified_unavailable did not adopt and recover", evidence.r8c);
+      }
+    }
+
     // --- resize-refusal-notice an in-band resize_failed is a passing notice, never a close -------
     // The operator's iPhone report: the explicit Fit on an adopted session
     // failed and the page showed "This terminal is unavailable ·

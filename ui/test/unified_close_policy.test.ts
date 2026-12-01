@@ -192,7 +192,7 @@ for (const reason of UNIFIED_INTERNAL_REASONS) assert.equal(classifyUnifiedClose
     transport_error: "transient", transport_send_failed: "transient",
     transport_send_unavailable: "transient",
     reconnect_attempt_failed: "transient", reconnect_attempt_timeout: "transient",
-    transport_open_timeout: "transient",
+    transport_open_timeout: "transient", unified_reattach: "transient",
     page_closed: "internal", takeover_requested: "internal", session_switch: "internal",
     attach_again_superseded: "internal",
     detached: "internal", client_disconnect: "internal", destroyed: "internal",
@@ -259,7 +259,7 @@ assert.equal(unifiedCloseNotice("generation_rotated").headline, "Refreshing term
 // Reconnect is offered exactly where a fresh attachment can clear the notice:
 // the offline state, every page-limited reattach stop, and the peer protocol
 // faults the transport stopped on. Refusals a retry would replay get none.
-for (const reason of ["reconnect_offline", "reconnect_exhausted", "subscriber_lagged", "generation_rotated", "generation_refit",
+for (const reason of ["reconnect_offline", "reconnect_exhausted", "unified_unavailable", "subscriber_lagged", "generation_rotated", "generation_refit",
   "malformed_frame", "liveness_protocol", "refusal_protocol", "input_protocol", "attachment_fault"]) {
   assert.ok(UNIFIED_RECONNECTABLE_NOTICES.has(reason), `a fresh attachment can clear ${reason}; it must offer Reconnect`);
   assert.ok(unifiedCloseNotice(reason).headline !== "This terminal is unavailable", `${reason} must carry reviewed copy`);

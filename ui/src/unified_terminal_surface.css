@@ -115,34 +115,46 @@
   box-sizing: border-box;
   overflow: auto;
   overscroll-behavior: contain;
-  /* The live grid's own placement, frozen at entry (renderFrozenSnapshot):
-     the host's 0.5rem padding plus the projection's band above the grid, and
-     below it room for the last screen to sit where it sat. The extra pixel
-     covers the grid height's rounding up to whole pixels. */
+  /* Mirrors the live transcript's exact outer padding and vertical origin
+     (renderFrozenSnapshot), so entering Select preserves both vertical and
+     horizontal pixel coordinates with zero wasted bottom void. */
   padding:
-    calc(var(--persea-select-offset-top, 0px) + 0.5rem)
+    var(--persea-select-offset-top, 0.5rem)
     0.5rem
-    max(1rem, env(safe-area-inset-bottom), calc(var(--persea-select-band-bottom, 0px) + 0.5rem + 1px));
+    var(--persea-select-pad-bottom, 0.5rem);
   white-space: pre;
   font-family: var(--persea-terminal-font-family, ui-monospace, monospace);
   font-size: var(--persea-terminal-font-size, 14px);
   line-height: var(--persea-terminal-row-height, 1.2em);
+  letter-spacing: var(--persea-terminal-letter-spacing, normal);
+  font-kerning: none;
   touch-action: pan-x pan-y;
   -webkit-overflow-scrolling: touch;
   -webkit-user-select: text;
   user-select: text;
   -webkit-touch-callout: default;
 }
+.persea-unified-select__canvas {
+  position: relative;
+  width: calc(var(--persea-select-grid-width, 100%) - 1rem);
+  min-width: 0;
+}
+.persea-unified-select__chunk {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+}
 .persea-unified-select__row {
   display: block;
-  min-height: var(--persea-terminal-row-height, 1.2em);
+  height: var(--persea-terminal-row-height, 1.2em);
   line-height: var(--persea-terminal-row-height, 1.2em);
   white-space: pre;
+  font-kerning: none;
 }
 /* Rows take the live grid's text width, so centring them reproduces the live
    grid's horizontal placement; a grid wider than the body starts at its edge. */
-.persea-unified-terminal:is([data-terminal-position="top-center"], [data-terminal-position="center"]) .persea-unified-select__row {
-  width: calc(var(--persea-select-grid-width) - 1rem);
+.persea-unified-terminal:is([data-terminal-position="top-center"], [data-terminal-position="center"]) .persea-unified-select__canvas {
   margin-inline: auto;
 }
 .persea-unified-select__cell { white-space: pre; }

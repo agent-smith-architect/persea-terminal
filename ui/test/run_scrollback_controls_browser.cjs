@@ -34,13 +34,24 @@ async function main() {
         await page.waitForFunction(() => document.querySelector('.xterm-rows')?.textContent.includes('fixture-live'));
         const top = async (expectedText) => {
           await page.locator('.persea-unified-scroll').evaluate(node => { node.scrollTop = 0; node.dispatchEvent(new Event('scroll')); });
+          const readTopText = () => {
+            const history = [...document.querySelectorAll('.persea-unified-history:not([hidden]) .persea-unified-history__row')]
+              .sort((a, b) => Number(a.dataset.row ?? 0) - Number(b.dataset.row ?? 0))
+              .map(node => node.textContent ?? '');
+            if (history.length > 0) return history.join('\n');
+            return document.querySelector('.xterm-rows')?.textContent ?? '';
+          };
           if (expectedText) {
-            await page.waitForFunction(text => document.querySelector('.persea-unified-scroll')?.scrollTop === 0
-              && document.querySelector('.xterm-rows')?.textContent.includes(text), expectedText);
+            await page.waitForFunction(({ text }) => {
+              if (document.querySelector('.persea-unified-scroll')?.scrollTop !== 0) return false;
+              const history = [...document.querySelectorAll('.persea-unified-history:not([hidden]) .persea-unified-history__row')]
+                .map(node => node.textContent ?? '').join('\n');
+              return history.includes(text) || (document.querySelector('.xterm-rows')?.textContent ?? '').includes(text);
+            }, { text: expectedText });
           } else {
             await page.waitForTimeout(120);
           }
-          return page.locator('.xterm-rows').innerText();
+          return page.evaluate(readTopText);
         };
         const initialTop = await top();
         const first = Number(initialTop.match(/SCROLL-(\d+)/)?.[1]);

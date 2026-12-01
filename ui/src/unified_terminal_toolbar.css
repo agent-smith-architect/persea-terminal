@@ -630,15 +630,62 @@ button[data-copy-state="failed"] {
   left: 0;
   box-sizing: border-box;
   overflow: hidden;
-  padding: 0.5rem;
+  padding: 0 0.5rem;
   background: var(--persea-terminal-bg, #111318);
+}
+
+/* Read-only virtualized history projection directly above the pinned live
+   xterm host. Shares horizontal width, padding, and centering with the live
+   grid; vertical outer padding lives once at the top and bottom of the
+   transcript so there is zero seam at baseY. */
+.persea-unified-history {
+  position: absolute;
+  top: 0;
+  left: 0;
+  box-sizing: border-box;
+  overflow: hidden;
+  padding: 0 0.5rem;
+  background: var(--persea-terminal-bg, #111318);
+  color: var(--persea-terminal-fg, #f3f4f6);
+  font-kerning: none;
+  white-space: pre;
+  -webkit-user-select: none;
+  user-select: none;
+  touch-action: pan-x pan-y;
+  cursor: text;
+}
+.persea-unified-history[hidden] { display: none; }
+.persea-unified-history__selection,
+.persea-unified-history__rows {
+  position: absolute;
+  inset: 0 0.5rem;
+  overflow: hidden;
+  pointer-events: none;
+}
+.persea-unified-history__rows { z-index: 1; }
+.persea-unified-history__selection { z-index: 2; }
+.persea-unified-history__row {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  white-space: pre;
+  font-kerning: none;
+}
+.persea-unified-history__cell { white-space: pre; }
+.persea-unified-history__sel {
+  position: absolute;
+  top: 0;
+  left: 0;
+  background: color-mix(in srgb, var(--persea-history-selection-bg, #46658f) 42%, transparent);
 }
 
 /* Terminal position. A grid narrower than its scroller is centred in the
    scroll range from the width the projection writes. The range is never
    narrower than the grid, so a wider grid gets no offset and keeps its whole
    scroll range. Center's vertical offset is part of the projection's top. */
-.persea-unified-terminal:is([data-terminal-position="top-center"], [data-terminal-position="center"]) .persea-unified-xterm {
+.persea-unified-terminal:is([data-terminal-position="top-center"], [data-terminal-position="center"]) .persea-unified-xterm,
+.persea-unified-terminal:is([data-terminal-position="top-center"], [data-terminal-position="center"]) .persea-unified-history {
   left: calc((100% - var(--persea-unified-grid-width, 100%)) / 2);
 }
 
