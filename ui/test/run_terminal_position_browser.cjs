@@ -516,10 +516,30 @@ async function historyCase(browser, fixture, api, control, snapshot) {
           const sel = await page.evaluate(() => document.querySelectorAll(".persea-unified-history__sel").length);
           check(sel >= 2, `${viewport.name}: cross-boundary live->history drag did not paint history selection highlight`, sel);
         });
+        // A committed RESIZE while a history drag is active must cancel the drag so
+        // subsequent pointer moves cannot extend a stale selection across geometry.
+        await page.mouse.click(atTail.screen.x + cellW * 0.5, histRow.y + histRow.height / 2);
+        await page.mouse.move(atTail.screen.x + cellW * 0.5, histRow.y + histRow.height / 2);
+        await page.mouse.down();
+        await page.mouse.move(atTail.screen.x + cellW * 4.5, histRow.y + histRow.height / 2, { steps: 3 });
+        await control({ emitResize: { columns: 36, rows: ROWS + 2 } });
+        await page.waitForFunction((want) => document.querySelector(".persea-unified-geometry")?.textContent?.includes(want), `36×${ROWS + 2}`);
+        await page.evaluate(() => { window.getSelection()?.removeAllRanges(); });
+        await page.mouse.move(atTail.screen.x + cellW * 20.5, atTail.screen.y + atTail.cell * 1.5, { steps: 5 });
+        await page.mouse.up();
+        const staleSelAfterResize = await page.evaluate(() => document.querySelectorAll(".persea-unified-history__sel").length);
+        check(staleSelAfterResize === 0, `${viewport.name}: pointer move after mid-drag RESIZE must NOT paint stale history selection`, { staleSelAfterResize });
+        await control({ emitResize: { columns: 36, rows: ROWS } });
+        await page.waitForFunction((want) => document.querySelector(".persea-unified-geometry")?.textContent?.includes(want), `36×${ROWS}`);
+        await scrollTo(page, { top: 1e6 });
+        await scrollSettled();
+        const atTailAfterResize = await mapping(`${viewport.name} after mid-drag resize restore`);
+        const histRowAfterResize = atTailAfterResize.historyRows.find((r) => r.row === atTailAfterResize.historyCount - 2);
+        check(histRowAfterResize, `${viewport.name}: history row missing after resize restore`);
         // Double-clicking the right half of the final letter of a word ("line-NNN")
         // selects the word (not the following space) without jumping scroll.
-        const scrollBeforeDbl = atTail.scrollTop;
-        await page.mouse.dblclick(atTail.screen.x + cellW * 7.8, histRow.y + histRow.height / 2);
+        const scrollBeforeDbl = atTailAfterResize.scrollTop;
+        await page.mouse.dblclick(atTailAfterResize.screen.x + cellW * 7.8, histRowAfterResize.y + histRowAfterResize.height / 2);
         await eventually(async () => {
           const rect = await page.evaluate(() => {
             const nodes = [...document.querySelectorAll(".persea-unified-history__sel")];

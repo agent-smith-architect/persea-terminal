@@ -265,19 +265,88 @@ body.ws-document {
   border-radius: 999px;
   background: var(--ws-danger-bg);
 }
-.ws-editor__add {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: .4rem;
+.ws-editor__sessions {
+  min-inline-size: 0;
+  min-width: 0;
+  max-width: 100%;
   margin: 0;
   padding: .5rem .6rem;
   border: 1px solid var(--ws-border);
   border-radius: .5rem;
   background: var(--ws-bg);
 }
-.ws-editor__add legend { padding: 0 .3rem; font-size: .76rem; color: var(--ws-muted); }
-.ws-editor__add .ws-editor__select { flex: 1 1 12rem; }
+.ws-editor__sessions legend { padding: 0 .3rem; font-size: .76rem; color: var(--ws-muted); }
+.ws-editor__sessions-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: .35rem;
+  min-width: 0;
+  max-width: 100%;
+}
+.ws-editor__session-chip {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: .35rem;
+  min-width: 0;
+  max-width: 100%;
+  min-height: 36px;
+  padding: .2rem .55rem;
+  border: 1px solid var(--ws-border);
+  border-radius: .45rem;
+  background: var(--ws-chrome);
+  color: var(--ws-fg);
+  font-size: .8rem;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+.ws-editor__session-chip[data-checked="true"] {
+  border-color: var(--ws-accent);
+  background: color-mix(in srgb, var(--ws-accent) 16%, var(--ws-chrome));
+}
+.ws-editor__session-chip input {
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  flex: 0 0 auto;
+  accent-color: var(--ws-accent);
+}
+.ws-editor__session-name,
+.ws-editor__session-tmux,
+.ws-editor__session-scope {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.ws-editor__session-tmux,
+.ws-editor__session-scope {
+  color: var(--ws-muted);
+  font: 600 .7rem/1.2 ui-monospace, monospace;
+}
+.ws-editor__move {
+  min-width: 32px;
+  padding-inline: .4rem !important;
+  font-weight: 700;
+}
+.ws-editor__pane-more {
+  flex: 1 1 100%;
+  font-size: .78rem;
+  color: var(--ws-muted);
+}
+.ws-editor__pane-more > summary { cursor: pointer; user-select: none; padding: .15rem 0; }
+.ws-editor__pane-more[open] > .ws-editor__pane-ops { margin-top: .35rem; }
+.ws-editor__meta-details {
+  border-top: 1px solid var(--ws-border);
+  padding-top: .45rem;
+  font-size: .8rem;
+  color: var(--ws-muted);
+}
+.ws-editor__meta-details > summary { cursor: pointer; user-select: none; }
+.ws-editor__meta-fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(15rem, 100%), 1fr));
+  gap: .5rem;
+  margin-top: .45rem;
+}
 .ws-editor__panes {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(min(20rem, 100%), 1fr));
@@ -291,6 +360,7 @@ body.ws-document {
   flex-wrap: wrap;
   align-items: center;
   gap: .4rem;
+  min-width: 0;
   border: 1px solid var(--ws-border);
   border-radius: .5rem;
   padding: .5rem;
@@ -303,12 +373,13 @@ body.ws-document {
 .ws-editor__pane-head {
   display: flex;
   flex: 1 1 100%;
+  flex-wrap: wrap;
   align-items: center;
   gap: .45rem;
   min-width: 0;
 }
 .ws-editor__pane-name { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; font-size: .85rem; }
-.ws-editor__pane-sub { color: var(--ws-muted); font: 500 .74rem/1.2 ui-monospace, monospace; }
+.ws-editor__pane-sub { min-width: 0; overflow-wrap: anywhere; color: var(--ws-muted); font: 500 .74rem/1.2 ui-monospace, monospace; }
 .ws-editor__alias { display: flex; flex: 1 1 100%; align-items: center; gap: .35rem; color: var(--ws-muted); font-size: .76rem; }
 .ws-editor__alias .ws-editor__input { flex: 1 1 auto; }
 .ws-editor__pane-ops { display: flex; flex-wrap: wrap; flex: 1 1 100%; align-items: center; gap: .35rem; }

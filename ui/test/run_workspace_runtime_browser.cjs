@@ -1692,15 +1692,17 @@ async function main() {
       check(id, !nameLawInputs.workspaceHasMaxLength && !nameLawInputs.aliasesHaveMaxLength, "workspace labels must not use UTF-16 maxlength as authority", nameLawInputs);
       await tab.evaluate(`(() => {
         const row = [...document.querySelectorAll(".ws-editor__pane")].find((node) => node.dataset.wsSession === "ws02");
-        row.querySelector(".ws-editor__alias input").value = " padded ";
-        row.querySelector(".ws-editor__alias-save").click();
+        const input = row.querySelector(".ws-editor__alias input");
+        input.value = " padded ";
+        input.dispatchEvent(new Event("input", { bubbles: true }));
       })()`);
       const paddedAlias = await tab.state();
       check(id, /leading or trailing whitespace/i.test(paddedAlias.editorStatus), "padded aliases must be visibly refused without rewrite", paddedAlias.editorStatus);
       await tab.evaluate(`(() => {
         const row = [...document.querySelectorAll(".ws-editor__pane")].find((node) => node.dataset.wsSession === "ws02");
-        row.querySelector(".ws-editor__alias input").value = "\ud800";
-        row.querySelector(".ws-editor__alias-save").click();
+        const input = row.querySelector(".ws-editor__alias input");
+        input.value = "\ud800";
+        input.dispatchEvent(new Event("input", { bubbles: true }));
       })()`);
       const surrogateAlias = await tab.state();
       check(id, /Unicode scalar/i.test(surrogateAlias.editorStatus), "ill-formed surrogate aliases must be visibly refused", surrogateAlias.editorStatus);
@@ -1709,7 +1711,6 @@ async function main() {
         const input = row.querySelector(".ws-editor__alias input");
         input.value = "Primary shell";
         input.dispatchEvent(new Event("input", { bubbles: true }));
-        row.querySelector(".ws-editor__alias-save").click();
       })()`);
       await tab.evaluate(`(() => {
         const row = [...document.querySelectorAll(".ws-editor__pane")].find((node) => node.dataset.wsSession === "ws01");

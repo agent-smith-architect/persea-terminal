@@ -21,9 +21,9 @@ dismissal returns focus to the dialog's Close control. Older timers cannot clear
 newer messages. The polite status region announces feedback without taking focus.
 Closing the dialog clears its message and timers. Composer insertion receipts
 show the result and hide control; composer font size is configured in Dashboard
-Settings → Appearance. In the composer itself, a **Code**/**Prose** toggle gates
-smart-punctuation detection and the **Fix** helper to Code mode, while **Clear**
-appears only when a draft or staged image is present.
+Settings → Appearance. In the composer itself, a **Fix** helper appears when
+smart punctuation is detected in a draft, while **Clear** appears only when a
+draft or staged attachment is present.
 
 The floating, dismissible message follows [Carbon's toast guidance](https://carbondesignsystem.com/components/notification/usage/).
 Announcements follow the [W3C status message guidance](https://www.w3.org/WAI/WCAG22/Understanding/status-messages.html).
@@ -46,13 +46,16 @@ must not make a freshly selected four-hour duration read as five hours.
 
 ## Copying and importing
 
-- Persea's terminal Copy writes both rich HTML (`text/html` preserving active
-  terminal foreground/background colors, bold, dim, italic, underline,
-  strikethrough, inverse, and monospace styling) and plain text (`text/plain`)
-  to the local device clipboard for live and frozen Select copies, falling back
-  to `writeText` when `ClipboardItem` is unavailable, while independently
-  storing plain text in the shared clipboard. A shared-store outage must not
-  prevent a successful local copy. Feedback distinguishes the two outcomes.
+- Persea's terminal Copy writes both rich HTML (`text/html` using monospace
+  `white-space: pre-wrap` without an opaque canvas background or fixed shrunk
+  font size so pasted text adapts cleanly to light or dark rich-text documents
+  while preserving ANSI/RGB accent colors, explicit highlight/inverse
+  backgrounds, bold, dim, italic, underline, and strikethrough) and plain text
+  (`text/plain`) to the local device clipboard for live and frozen Select
+  copies, falling back to `writeText` when `ClipboardItem` is unavailable,
+  while independently storing plain text in the shared clipboard. A
+  shared-store outage must not prevent a successful local copy. Feedback
+  distinguishes the two outcomes.
 - A trusted browser Copy (`Cmd+C`/`Ctrl+C` with a selection) in Persea's
   terminal or frozen selection populates both `text/html` and `text/plain` on
   the clipboard event and shares the plain text (composer and Clipboard editor

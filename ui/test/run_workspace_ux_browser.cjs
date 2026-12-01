@@ -242,7 +242,6 @@ async function main() {
       await page.locator(".ws-editor:not([hidden])").waitFor();
       const ws01Row = page.locator('.ws-editor__pane[data-ws-session="ws01"]');
       await ws01Row.locator(".ws-editor__alias input").fill("Primary shell");
-      await ws01Row.locator(".ws-editor__alias-save").click();
       // Now nudge live divider while alias is staged
       await page.locator(".ws-divider").first().hover();
       await page.locator('.ws-divider__nudge[data-ws-nudge="1"]').first().click();
@@ -255,9 +254,20 @@ async function main() {
       assert.equal(savedOps.tree.children[0].alias_hint, "Primary shell", "divider nudge must NOT erase staged pane alias");
       assert.equal(savedOps.tree.weights[0], 55, `divider nudge weight must persist alongside alias (got ${JSON.stringify(savedOps.tree.weights)})`);
 
-      // Structural divergence locks ambiguous live divider so it cannot clobber staged 3rd pane
+      // Structural divergence locks ambiguous live divider after 1-click keyboard Space add,
+      // focus stays on the toggled checkbox, 1-click reorder works cleanly, and immediate
+      // Escape (without manually refocusing) closes the editor without writes.
       await page.locator(".ws-workspace-edit").click();
-      await page.locator(".ws-editor__add-row").click();
+      const ws03Box = page.locator('.ws-editor__session-chip[data-ws-session="ws03"] input');
+      await ws03Box.focus();
+      await page.keyboard.press("Space");
+      await page.waitForFunction(() => document.querySelectorAll(".ws-editor__pane").length === 3);
+      const focusAfterSpace = await page.evaluate(() => ({
+        tag: document.activeElement?.tagName,
+        session: document.activeElement?.closest(".ws-editor__session-chip")?.dataset.wsSession,
+      }));
+      assert.equal(focusAfterSpace.tag, "INPUT", "Space-toggling live session checkbox must preserve focus on checkbox");
+      assert.equal(focusAfterSpace.session, "ws03", "focus must stay on ws03 checkbox after re-render");
       const divergedDivider = await page.evaluate(() => {
         const d = document.querySelector(".ws-divider");
         return { role: d?.getAttribute("role"), disabled: d?.dataset.wsDisabled, tabIndex: d?.tabIndex };
@@ -265,7 +275,13 @@ async function main() {
       assert.equal(divergedDivider.disabled, "true", "diverged live seam must disable after structural draft edit");
       assert.equal(divergedDivider.role, "presentation");
       assert.equal(divergedDivider.tabIndex, -1);
-      await page.locator(".ws-editor__cancel").click();
+      // 1-click move earlier reorders ws03 ahead of ws02 in the draft and keeps focus inside editor.
+      await page.locator('.ws-editor__pane[data-ws-session="ws03"] .ws-editor__move').first().click();
+      const reordered = await page.locator(".ws-editor__pane").evaluateAll((nodes) => nodes.map((n) => n.dataset.wsSession));
+      assert.deepEqual(reordered, ["ws01", "ws03", "ws02"], "1-click Move earlier must swap adjacent pane order");
+      // Immediate Escape right after pane edit (NO manual refocus!) cancels cleanly without writing.
+      await page.keyboard.press("Escape");
+      await page.waitForFunction(() => document.querySelector(".ws-editor")?.hidden === true);
 
       // 2. Blocker 2 regression: 409 normalized-name collision must NOT retarget to Other!
       await page.locator(".ws-workspace-edit").click();
@@ -335,10 +351,16 @@ async function main() {
         saveDisabled: document.querySelector(".ws-editor__save")?.disabled,
         cancelDisabled: document.querySelector(".ws-editor__cancel")?.disabled,
         editDisabled: document.querySelector(".ws-workspace-edit")?.disabled,
+        nameDisabled: document.querySelector('.ws-editor input[name="workspace_name"]')?.disabled,
+        descDisabled: document.querySelector('.ws-editor input[name="workspace_description"]')?.disabled,
+        checkboxDisabled: document.querySelector('.ws-editor__session-chip input')?.disabled,
       }));
       assert.equal(midSave.saveDisabled, true, "Save must disable while PUT is in flight");
       assert.equal(midSave.cancelDisabled, true, "Cancel must disable while PUT is in flight");
       assert.equal(midSave.editDisabled, true, "header Edit button must disable while PUT is in flight");
+      assert.equal(midSave.nameDisabled, true, "name input must disable while PUT is in flight so concurrent edits cannot be silently lost");
+      assert.equal(midSave.descDisabled, true, "description input must disable while PUT is in flight");
+      assert.equal(midSave.checkboxDisabled, true, "session checkboxes must disable while PUT is in flight");
       await page.waitForFunction(() => document.querySelector(".ws-editor")?.hidden === true);
       const afterMidSave = await page.evaluate(() => ({
         editDisabled: document.querySelector(".ws-workspace-edit")?.disabled,
@@ -514,8 +536,87 @@ async function main() {
       await page.getByRole("button", { name: "Workspaces", exact: true }).click();
       await page.waitForFunction(() => document.querySelector(".workspace-panel__summary")?.textContent === "3 panes · 1 missing");
 
-      // Duplicate workspace under Manage -> creates "Dev Trio copy" with same 3-pane tree
+      // Inline Dashboard Edit: uncheck offline ws02, check ws04, switch layout, set description & tags, save in ONE PUT!
       await page.locator(".workspace-panel__manage > summary").first().click();
+      const firstCard = page.locator(".workspace-panel__item").first();
+      await firstCard.locator('.workspace-panel__card-sessions .workspace-panel__extra-chip', { hasText: "ws02" }).locator("input").uncheck();
+      await firstCard.locator('.workspace-panel__card-sessions .workspace-panel__extra-chip', { hasText: "ws04" }).locator("input").check();
+      const sideBySideBtn = firstCard.locator('.workspace-panel__card-sessions .workspace-panel__preset-btn', { hasText: "Side by side" });
+      await sideBySideBtn.focus();
+      await page.keyboard.press("Enter");
+      const presetFocus = await page.evaluate(() => ({
+        tag: document.activeElement?.tagName,
+        preset: document.activeElement?.dataset?.preset,
+      }));
+      assert.equal(presetFocus.tag, "BUTTON", "activating Dashboard layout preset via keyboard must preserve focus on preset button");
+      assert.equal(presetFocus.preset, "side-by-side", "focus must remain on Side by side preset button");
+      await firstCard.locator('input[name="description"]').fill("Backend & logs");
+      await firstCard.locator('input[name="tags"]').fill("backend, api");
+      const writesBeforeCardEdit = (await snap()).counters.workspaceWrites;
+      await control({ holdWorkspaceWriteMs: 350 });
+      await firstCard.locator('.workspace-panel__save-btn').click();
+      const midCardSave = await page.evaluate(() => ({
+        boxDisabled: document.querySelector('.workspace-panel__card-sessions input[type="checkbox"]')?.disabled,
+        nameDisabled: document.querySelector('.workspace-panel__edit-form input[name="name"]')?.disabled,
+      }));
+      assert.equal(midCardSave.boxDisabled, true, "Dashboard card checkboxes must lock while PUT is in flight");
+      assert.equal(midCardSave.nameDisabled, true, "Dashboard card name input must lock while PUT is in flight");
+      await page.waitForFunction(() => document.querySelector(".workspace-panel__summary")?.textContent === "3 panes"
+        && document.querySelector(".workspace-panel__meta-line")?.textContent === "Backend & logs");
+      const afterCardEdit = await snap();
+      assert.equal(afterCardEdit.counters.workspaceWrites, writesBeforeCardEdit + 1, "Dashboard inline edit must save sessions, layout, description, and tags in 1 PUT");
+      const editedTrio = afterCardEdit.workspaces.find((w) => w.name === "Dev Trio");
+      assert.equal(editedTrio?.tree.kind, "split");
+      assert.equal(editedTrio?.tree.direction, "row");
+      assert.equal(editedTrio?.tree.children.length, 3, "Side by side 3-pane preset must persist");
+      assert.equal(editedTrio?.description, "Backend & logs");
+      assert.deepEqual(editedTrio?.tags, ["backend", "api"]);
+
+      // Depth-limit refusal reverts live checkbox + 120-char unbroken session name does not overflow live editor horizontally.
+      const longSessionName = "long-unbroken-session-name-" + "x".repeat(93);
+      await control({
+        createSession: longSessionName,
+        workspace: {
+          name: "DepthCap",
+          tree: {
+            kind: "split", direction: "column", weights: [50, 50], children: [
+              leaf("ws01"),
+              {
+                kind: "split", direction: "row", weights: [50, 50], children: [
+                  leaf("ws02"),
+                  {
+                    kind: "split", direction: "column", weights: [50, 50], children: [leaf("ws03"), leaf("ws04")],
+                  },
+                ],
+              },
+            ],
+          },
+        },
+      });
+      await page.goto(`${fixture.origin}/workspace?engine=unified-dev#name=DepthCap`);
+      await page.locator(".ws-landing__open").click();
+      await page.locator(".ws-workspace-edit").waitFor();
+      await page.locator(".ws-workspace-edit").click();
+      await page.locator(".ws-editor:not([hidden])").waitFor();
+      const longOverflow = await page.evaluate(() => {
+        const ed = document.querySelector(".ws-editor");
+        return { scrollWidth: ed.scrollWidth, clientWidth: ed.clientWidth };
+      });
+      assert.ok(longOverflow.scrollWidth <= longOverflow.clientWidth + 1, `120-char session name must not cause horizontal overflow in live editor (${JSON.stringify(longOverflow)})`);
+      const fifthBox = page.locator(`.ws-editor__session-chip[data-ws-session="${longSessionName}"] input`);
+      await fifthBox.click();
+      await page.waitForFunction(() => /depth|deep|limit/i.test(document.querySelector(".ws-editor__status")?.textContent ?? ""));
+      assert.equal(await fifthBox.isChecked(), false, "refused pane addition must revert live checkbox to unchecked");
+      await page.goto(`${fixture.origin}/`);
+      await page.locator(".session-card").first().waitFor();
+      await page.getByRole("button", { name: "Workspaces", exact: true }).click();
+      await page.locator(".workspace-panel__item").first().waitFor();
+      await control({ dropWorkspace: "DepthCap" });
+      await page.locator(".workspace-panel__heading button").first().click();
+      await page.waitForFunction(() => document.querySelectorAll(".workspace-panel__item").length === 1);
+      await page.locator(".workspace-panel__manage > summary").first().click();
+
+      // Duplicate workspace under Edit -> creates "Dev Trio copy" with same 3-pane tree
       await page.locator(".workspace-panel__duplicate").first().click();
       await page.waitForFunction(() => document.querySelectorAll(".workspace-panel__item").length === 2);
 

@@ -4,6 +4,23 @@ Notable user-facing changes are recorded here. Releases use [Semantic Versioning
 
 ## Unreleased
 
+## 0.1.34 — 2026-12-01
+
+### Changed
+
+- **Streamlined Workspaces editing on the Dashboard and inside live workspaces:**
+  - **Dashboard inline workspace card editor:** Opening **Edit** on a saved workspace card now combines workspace rename, one-click session checkboxes (output-sorted, including offline saved members marked `offline` so stale panes can be unchecked immediately), starter layout presets with a live labeled miniature diagram preview, and description/tags fields into a single form with one **Save changes** commit and a dirty-aware **Reset** control. Existing pane roles, alias hints, and `on_missing` policies are preserved on save, and background inventory refreshes preserve in-progress edits.
+  - **Live `Edit workspace` drawer:** Replaced the unsorted add-pane dropdown with a one-click, output-sorted `Sessions (N/6)` checkbox strip beside the live preview and layout presets; added one-click `←` / `→` pane reorder controls; removed the redundant `Set label` button in favor of live label editing with immediate refusal feedback; tucked targeted per-pane `Replace` / `Split beside` / `Split below` controls under a compact **Split or replace…** disclosure; added collapsible **Description & tags** editing inline; and wired `Enter` (non-IME) to save and `Escape` to cancel cleanly.
+- **Resize drag-selection hardening:** Ending an in-progress history-to-live pointer drag cleanly during terminal geometry resizes prevents stale selection state from carrying across geometry transitions.
+- **Refreshed README, screenshots, and component documentation:**
+  - Promoted the hero multi-pane workspace view above the fold in `README.md`, updated feature highlights for full-height scrollback fill, adaptive rich-text copy, inline workspace editing, broker-restart recovery, and on-demand switcher previews.
+  - Regenerated all five documentation screenshots from the current UI bundle and added a new **Rosé Pine Dawn** light-theme screenshot demonstrating the output-sorted session switcher and inline ANSI preview (`docs/images/switcher-light-desktop.png`).
+  - Updated `ui/workspaces.md` for inline Dashboard editing and the streamlined `Edit workspace` drawer, and refreshed `ui/clipboard.md` for the current composer controls and adaptive rich-text HTML copy.
+
+### Testing notes
+
+- Verified UI typecheck, production build, `npm test`, `ci_reachability.cjs`, and dual-engine Chromium + WebKit browser gates (`run_workspace_ux_browser.cjs`, `run_workspace_runtime_browser.cjs`, `run_dashboard_navigation_browser.cjs`, `run_dashboard_redesign_browser.cjs`, `run_dashboard_cohesion_browser.cjs`, `run_pwa_landing_browser.cjs`, `run_unified_ergonomics_browser.cjs`, and `run_terminal_position_browser.cjs`), including new browser tests covering Dashboard inline session/layout/metadata edits, live 1-click pane toggle and `←` reorder, and `Escape` cancel.
+
 ## 0.1.33 — 2026-12-01
 
 ### Added

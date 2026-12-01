@@ -384,7 +384,6 @@ async function main() {
       await page.click(".ws-workspace-edit");
       const aliasInput = page.locator(`.ws-editor__pane[data-ws-session="${sessions[0]}"] .ws-editor__alias input`);
       await aliasInput.fill(alias);
-      await page.locator(`.ws-editor__pane[data-ws-session="${sessions[0]}"] .ws-editor__alias-save`).click();
       await page.click(".ws-editor__save");
       await page.waitForFunction((expected) => !document.querySelector(".ws-editor:not([hidden])") && document.querySelector('.ws-cell[data-ws-session="ws01"] .ws-cell__hint')?.textContent === expected, alias, { timeout: 15_000 });
       await page.reload({ waitUntil: "load" });

@@ -17,7 +17,7 @@ export { formatPreviewMeta, parsePreview, previewFailureMessage, previewRequestP
 export type { SessionPreview };
 import { SCROLLBACK_CHOICES as HISTORY_CHOICES, ADOPTION_HISTORY_ROWS, SCROLLBACK_STORAGE_KEY, TERMINAL_SCROLLBACK_STORAGE_KEY, type ScrollbackRows as HistoryChoice, createScrollbackControl, readScrollbackRows, readTerminalScrollbackRows, saveScrollbackRows } from "./scrollback_preferences";
 import { defaultSessionState, landingMemoryState, parseDefaultSessionPreference, newOperationId, pendingIdentityFromSession, readLastSession, stagePendingSession, type DefaultSessionPreference, type DefaultSessionState, type LastSessionRecord } from "./session_memory";
-import { PANE_CAP, arrangeWithPreset, availablePresetsForCount, leaf, leafEntries, presetLabel, sameSession, sessionKey, type SessionSelector, type WorkspaceLayoutPreset, type WorkspaceNode } from "./workspace_model";
+import { PANE_CAP, addLeaf, arrangeWithPreset, availablePresetsForCount, leaf, leafEntries, presetLabel, removeLeaf, sameSession, sessionKey, type SessionSelector, type WorkspaceLayoutPreset, type WorkspaceNode } from "./workspace_model";
 import { renderWorkspaceDiagram } from "./workspace_diagram";
 import { COMPOSER_FONT_SIZE_MAX, COMPOSER_FONT_SIZE_MIN, OperatorPreferencesService, type OperatorPreferenceOutcome, type OperatorPreferencePatch, type OperatorPreferenceSnapshot } from "./operator_preferences";
 import { KeyboardSettings } from "./keyboard_settings";
@@ -479,6 +479,7 @@ export class Dashboard {
   private readonly defaultNotes = element("div", "dashboard-default-notes");
   private landingHasContent = false;
   private readonly workspaceNodes = new Map<string, { record: WorkspaceRecord; el: HTMLElement }>();
+  private readonly workspaceCardDrafts = new Map<string, { tree: WorkspaceNode; dirty: boolean; preset?: WorkspaceLayoutPreset }>();
   private readonly workspaceList = element("ul", "workspace-panel__list");
   private readonly workspaceStatus = element("output", "workspace-panel__status");
   private workspaceCreate?: HTMLElement;
@@ -1060,6 +1061,7 @@ export class Dashboard {
       });
       membersEl.replaceChildren(...chips);
     }
+    this.syncWorkspaceCardEditor(record, item);
   }
 
   private updateWorkspaceCardsAvailability(): void {
@@ -1081,7 +1083,8 @@ export class Dashboard {
     this.workspacePanel.querySelector(".workspace-panel__count")!.textContent = String(this.workspaceRecords.length);
     const rows = this.workspaceRecords.map(record => {
       const previous = this.workspaceNodes.get(record.workspaceId);
-      if (previous && (previous.record.revision === record.revision || hasDraft(previous.el) || previous.el.contains(document.activeElement))) {
+      const dirty = previous ? (hasDraft(previous.el) || previous.el.dataset.workspaceTreeDirty === "true") : false;
+      if (previous && (previous.record.revision === record.revision || dirty || previous.el.contains(document.activeElement))) {
         if (previous.record.revision !== record.revision) {
           previous.el.dataset.changedElsewhere = "true";
           const link = previous.el.querySelector<HTMLAnchorElement>(".workspace-panel__open")!; link.textContent = record.name; link.href = workspaceURL(window.location.href, record.name);
@@ -1090,11 +1093,17 @@ export class Dashboard {
         this.populateWorkspaceCardLiveState(previous.record.revision === record.revision ? record : previous.record, previous.el);
         return previous.el;
       }
+      this.workspaceCardDrafts.delete(record.workspaceId);
       const el = this.renderWorkspaceRecord(record, this.workspaceStatus);
       this.workspaceNodes.set(record.workspaceId, { record, el }); return el;
     });
     reconcileChildren(this.workspaceList, rows.length ? rows : [element("li", "workspace-panel__empty", "No saved workspaces yet. Create one to keep a group of terminals together.")]);
-    for (const key of this.workspaceNodes.keys()) if (!this.workspaceRecords.some(record => record.workspaceId === key)) this.workspaceNodes.delete(key);
+    for (const key of this.workspaceNodes.keys()) {
+      if (!this.workspaceRecords.some(record => record.workspaceId === key)) {
+        this.workspaceNodes.delete(key);
+        this.workspaceCardDrafts.delete(key);
+      }
+    }
     if (this.workspaceCreate.matches("form.workspace-panel__create")) {
       this.syncWorkspaceCreateForm(this.workspaceCreate);
     }
@@ -1141,31 +1150,84 @@ export class Dashboard {
     info.append(open, summary, metaLine, tagsEl);
 
     const latest = (): WorkspaceRecord => this.workspaceNodes.get(record.workspaceId)?.record ?? record;
-    const manage = element("details", "workspace-panel__manage"); manage.append(element("summary", undefined, "Manage"));
+    const manage = element("details", "workspace-panel__manage");
+    manage.append(element("summary", undefined, isPhone ? "Manage" : "Edit"));
     const members = element("ul", "workspace-panel__members");
     const revision = element("span", "workspace-panel__revision", `r${record.revision}`); revision.title = `Saved revision ${record.revision}`;
-    const rename = element("form", "workspace-panel__rename");
-    const input = element("input"); input.name = "name"; input.value = input.defaultValue = record.name; input.setAttribute("aria-label", `Rename ${record.name}`);
-    const save = element("button", undefined, "Rename"); save.type = "submit";
-    rename.append(input, save);
-    rename.addEventListener("submit", (event) => { event.preventDefault(); void this.renameWorkspace(latest(), input, save, status); });
 
-    const metaForm = element("form", "workspace-panel__meta-form");
-    const descLabel = element("label", undefined, "Description (optional)");
+    // One unified inline editor form: name, sessions + layout (desktop),
+    // description, and tags all submit together in a single PUT.
+    const editForm = element("form", "workspace-panel__rename workspace-panel__edit-form");
+    const nameRow = element("div", "workspace-panel__edit-row");
+    const input = element("input");
+    input.name = "name";
+    input.autocomplete = "off";
+    input.value = input.defaultValue = record.name;
+    input.setAttribute("aria-label", `Rename ${record.name}`);
+    const save = element("button", "workspace-panel__save-btn", "Save changes");
+    save.type = "submit";
+    const resetBtn = element("button", "workspace-panel__edit-reset", "Reset");
+    resetBtn.type = "button";
+    resetBtn.hidden = true;
+    nameRow.append(input, save, resetBtn);
+
+    const descLabel = element("label", "workspace-panel__meta-field", "Description (optional)");
     const descInput = element("input"); descInput.name = "description"; descInput.maxLength = 512; descInput.autocomplete = "off";
     descInput.placeholder = "What this workflow is for";
     descInput.value = descInput.defaultValue = record.description ?? "";
     descLabel.append(descInput);
-    const tagsLabel = element("label", undefined, "Tags (comma-separated, lowercase)");
+    const tagsLabel = element("label", "workspace-panel__meta-field", "Tags (comma-separated)");
     const tagsInput = element("input"); tagsInput.name = "tags"; tagsInput.maxLength = 600; tagsInput.autocomplete = "off";
     tagsInput.placeholder = "e.g. backend, deploy";
     tagsInput.value = tagsInput.defaultValue = (record.tags ?? []).join(", ");
     tagsLabel.append(tagsInput);
-    const saveMeta = element("button", undefined, "Save details"); saveMeta.type = "submit";
-    metaForm.append(descLabel, tagsLabel, saveMeta);
-    metaForm.addEventListener("submit", (event) => {
+    const metaRow = element("div", "workspace-panel__meta-row");
+    metaRow.append(descLabel, tagsLabel);
+
+    const syncDirtyButtons = (): void => {
+      const current = latest();
+      const draft = this.workspaceCardDrafts.get(current.workspaceId);
+      const isDirty = (draft?.dirty === true)
+        || input.value !== input.defaultValue
+        || descInput.value !== descInput.defaultValue
+        || tagsInput.value !== tagsInput.defaultValue;
+      resetBtn.hidden = !isDirty;
+    };
+    input.addEventListener("input", syncDirtyButtons);
+    descInput.addEventListener("input", syncDirtyButtons);
+    tagsInput.addEventListener("input", syncDirtyButtons);
+
+    if (!isPhone) {
+      const sessionsBox = element("div", "workspace-panel__extras workspace-panel__card-sessions");
+      const sessionsHead = element("div", "workspace-panel__extras-head");
+      const sessionsCount = element("span", "workspace-panel__extras-count");
+      sessionsHead.append(element("span", "workspace-panel__extras-title", "Sessions"), sessionsCount);
+      const sessionsGrid = element("div", "workspace-panel__extras-grid");
+      const presetRow = element("div", "workspace-panel__presets");
+      presetRow.hidden = true;
+      const presetButtons = element("div", "workspace-panel__preset-buttons");
+      const presetPreview = element("div", "workspace-panel__preset-preview");
+      presetRow.append(element("span", "workspace-panel__presets-label", "Layout"), presetButtons, presetPreview);
+      sessionsBox.append(sessionsHead, sessionsGrid, presetRow);
+      editForm.append(nameRow, sessionsBox, metaRow);
+    } else {
+      editForm.append(nameRow, metaRow);
+    }
+
+    resetBtn.addEventListener("click", () => {
+      const current = latest();
+      input.value = input.defaultValue = current.name;
+      descInput.value = descInput.defaultValue = current.description ?? "";
+      tagsInput.value = tagsInput.defaultValue = (current.tags ?? []).join(", ");
+      this.workspaceCardDrafts.set(current.workspaceId, { tree: current.tree, dirty: false });
+      delete item.dataset.workspaceTreeDirty;
+      this.syncWorkspaceCardEditor(current, item);
+      syncDirtyButtons();
+    });
+
+    editForm.addEventListener("submit", (event) => {
       event.preventDefault();
-      void this.updateWorkspaceDetails(latest(), descInput, tagsInput, saveMeta, status);
+      void this.saveWorkspaceCard(latest(), item, input, descInput, tagsInput, save, resetBtn, status);
     });
 
     const manageActions = element("div", "workspace-panel__manage-actions");
@@ -1187,12 +1249,243 @@ export class Dashboard {
     cancel.addEventListener("click", () => { confirmation.hidden = true; remove.hidden = false; remove.focus(); });
     confirm.addEventListener("click", () => void this.deleteWorkspace(latest(), confirm, status));
     const changed = element("p", "workspace-panel__changed", "Updated elsewhere. Your unsaved edits are kept."); changed.hidden = true;
-    manage.append(members, revision, changed, rename, metaForm, manageActions, confirmation);
+    manage.append(members, revision, changed, editForm, manageActions, confirmation);
     item.append(diagram, info, manage);
+    this.workspaceCardDrafts.set(record.workspaceId, { tree: record.tree, dirty: false });
     this.syncWorkspaceCardDisplay(item, record);
     this.populateWorkspaceCardLiveState(record, item);
-    item.addEventListener("focusout", () => queueMicrotask(() => { if (item.dataset.changedElsewhere === "true" && !item.contains(document.activeElement) && !hasDraft(item)) preserveFocus(() => this.renderWorkspaces()); }));
+    item.addEventListener("focusout", () => queueMicrotask(() => {
+      if (item.dataset.changedElsewhere === "true" && !item.contains(document.activeElement) && !hasDraft(item) && item.dataset.workspaceTreeDirty !== "true") {
+        preserveFocus(() => this.renderWorkspaces());
+      }
+    }));
     return item;
+  }
+
+  private syncWorkspaceCardEditor(record: WorkspaceRecord, item: HTMLElement): void {
+    const sessionsBox = item.querySelector<HTMLElement>(".workspace-panel__card-sessions");
+    if (!sessionsBox) return;
+    const grid = sessionsBox.querySelector<HTMLElement>(".workspace-panel__extras-grid");
+    const countEl = sessionsBox.querySelector<HTMLElement>(".workspace-panel__extras-count");
+    const presetRow = sessionsBox.querySelector<HTMLElement>(".workspace-panel__presets");
+    const presetButtons = sessionsBox.querySelector<HTMLElement>(".workspace-panel__preset-buttons");
+    const presetPreview = sessionsBox.querySelector<HTMLElement>(".workspace-panel__preset-preview");
+    const resetBtn = item.querySelector<HTMLButtonElement>(".workspace-panel__edit-reset");
+    if (!grid || !countEl || !presetRow || !presetButtons || !presetPreview) return;
+
+    let draft = this.workspaceCardDrafts.get(record.workspaceId);
+    if (!draft) {
+      draft = { tree: record.tree, dirty: false };
+      this.workspaceCardDrafts.set(record.workspaceId, draft);
+    } else if (!draft.dirty) {
+      draft.tree = record.tree;
+      draft.preset = undefined;
+    }
+
+    const latest = (): WorkspaceRecord => this.workspaceNodes.get(record.workspaceId)?.record ?? record;
+    const savedEntries = leafEntries(record.tree);
+    const savedLeafByKey = new Map(savedEntries.map((entry) => [entry.key, entry.leaf]));
+    const savedKeys = new Set(savedLeafByKey.keys());
+    const draftEntries = leafEntries(draft.tree);
+    const draftKeys = new Set(draftEntries.map((entry) => entry.key));
+    const totalCount = draftEntries.length;
+
+    const liveSessions = this.openableWorkspaceSessions();
+    const serversPerRealm = new Map<string, Set<string>>();
+    for (const realm of this.workspaceInventory?.realms ?? []) {
+      const set = serversPerRealm.get(realm.name) ?? new Set<string>();
+      for (const server of realm.servers) set.add(server.label);
+      serversPerRealm.set(realm.name, set);
+    }
+    for (const session of liveSessions) {
+      const set = serversPerRealm.get(session.realm) ?? new Set<string>();
+      set.add(session.server);
+      serversPerRealm.set(session.realm, set);
+    }
+
+    type CardSessionOption = Readonly<{
+      selector: SessionSelector;
+      key: string;
+      primary: string;
+      tmuxName?: string;
+      scopeLabel: string;
+      statusTag?: string;
+    }>;
+    const options: CardSessionOption[] = liveSessions.map((session) => {
+      const selector: SessionSelector = Object.freeze({ realm: session.realm, server: session.server, name: session.name });
+      const key = sessionKey(selector);
+      const alias = savedLeafByKey.get(key)?.aliasHint ?? session.aliases[0]?.displayAlias;
+      const multiServer = (serversPerRealm.get(session.realm)?.size ?? 0) > 1;
+      return {
+        selector,
+        key,
+        primary: alias ?? session.name,
+        tmuxName: alias && alias !== session.name ? session.name : undefined,
+        scopeLabel: multiServer ? `${session.realm} · ${session.server}` : session.realm,
+      };
+    });
+    const optionKeys = new Set(options.map((opt) => opt.key));
+    // Include any saved or currently checked sessions that are offline/blocked
+    // so the operator can uncheck stale sessions in one click.
+    for (const entry of [...draftEntries, ...savedEntries]) {
+      if (optionKeys.has(entry.key)) continue;
+      optionKeys.add(entry.key);
+      const match = this.workspaceSessionMatch(entry.leaf.session);
+      const alias = entry.leaf.aliasHint ?? match.session?.aliases[0]?.displayAlias;
+      const multiServer = (serversPerRealm.get(entry.leaf.session.realm)?.size ?? 0) > 1;
+      options.push({
+        selector: entry.leaf.session,
+        key: entry.key,
+        primary: alias ?? entry.leaf.session.name,
+        tmuxName: alias && alias !== entry.leaf.session.name ? entry.leaf.session.name : undefined,
+        scopeLabel: multiServer ? `${entry.leaf.session.realm} · ${entry.leaf.session.server}` : entry.leaf.session.realm,
+        statusTag: match.kind === "missing" ? "offline" : match.kind,
+      });
+    }
+
+    assignText(countEl, `${totalCount} of ${PANE_CAP} panes`);
+    const focusedKey = document.activeElement instanceof HTMLInputElement && grid.contains(document.activeElement)
+      ? document.activeElement.dataset.sessionKey
+      : undefined;
+    const isSaving = item.dataset.workspaceSaving === "true";
+    const signature = JSON.stringify(options.map((opt) => [opt.key, opt.primary, opt.tmuxName ?? "", opt.scopeLabel, opt.statusTag ?? ""]));
+    const existingChips = Array.from(grid.querySelectorAll<HTMLLabelElement>(".workspace-panel__extra-chip"));
+    if (grid.dataset.signature === signature && existingChips.length === options.length) {
+      options.forEach((opt, index) => {
+        const chip = existingChips[index]!;
+        const box = chip.querySelector<HTMLInputElement>("input[type=checkbox]");
+        const checked = draftKeys.has(opt.key);
+        if (checked) chip.dataset.checked = "true";
+        else delete chip.dataset.checked;
+        if (box) {
+          box.defaultChecked = savedKeys.has(opt.key);
+          box.checked = checked;
+          box.disabled = isSaving || (checked && totalCount <= 1) || (!checked && totalCount >= PANE_CAP);
+        }
+      });
+    } else {
+      const chips = options.map((opt) => {
+        const checked = draftKeys.has(opt.key);
+        const chip = element("label", "workspace-panel__extra-chip");
+        if (checked) chip.dataset.checked = "true";
+        const box = element("input");
+        box.type = "checkbox";
+        box.dataset.sessionKey = opt.key;
+        box.defaultChecked = savedKeys.has(opt.key);
+        box.checked = checked;
+        box.disabled = isSaving || (checked && totalCount <= 1) || (!checked && totalCount >= PANE_CAP);
+        box.addEventListener("change", () => {
+          const current = latest();
+          if (item.dataset.workspaceSaving === "true") {
+            this.syncWorkspaceCardEditor(current, item);
+            return;
+          }
+          const currentDraft = this.workspaceCardDrafts.get(current.workspaceId) ?? { tree: current.tree, dirty: false };
+          const currentEntries = leafEntries(currentDraft.tree);
+          const originalByKey = new Map(leafEntries(current.tree).map((e) => [e.key, e.leaf]));
+          let changed = false;
+          if (box.checked) {
+            if (currentEntries.length >= PANE_CAP || currentEntries.some((e) => e.key === opt.key)) {
+              this.syncWorkspaceCardEditor(current, item);
+              return;
+            }
+            const nextLeaf = originalByKey.get(opt.key) ?? leaf(opt.selector);
+            const result = currentDraft.preset
+              ? arrangeWithPreset(
+                  [...currentEntries.map((e) => e.leaf), nextLeaf],
+                  availablePresetsForCount(currentEntries.length + 1).includes(currentDraft.preset)
+                    ? currentDraft.preset
+                    : availablePresetsForCount(currentEntries.length + 1)[0]!,
+                )
+              : addLeaf(currentDraft.tree, nextLeaf, "row");
+            if (result.ok) {
+              currentDraft.tree = result.value;
+              currentDraft.dirty = true;
+              this.workspaceCardDrafts.set(current.workspaceId, currentDraft);
+              item.dataset.workspaceTreeDirty = "true";
+              changed = true;
+            }
+          } else {
+            const matchEntry = currentEntries.find((e) => e.key === opt.key);
+            if (!matchEntry || currentEntries.length <= 1) {
+              box.checked = true;
+              return;
+            }
+            const remaining = currentEntries.filter((e) => e.key !== opt.key).map((e) => e.leaf);
+            const result = currentDraft.preset && remaining.length >= 2
+              ? arrangeWithPreset(
+                  remaining,
+                  availablePresetsForCount(remaining.length).includes(currentDraft.preset)
+                    ? currentDraft.preset
+                    : availablePresetsForCount(remaining.length)[0]!,
+                )
+              : removeLeaf(currentDraft.tree, matchEntry.path);
+            if (result.ok) {
+              currentDraft.tree = result.value;
+              currentDraft.dirty = true;
+              this.workspaceCardDrafts.set(current.workspaceId, currentDraft);
+              item.dataset.workspaceTreeDirty = "true";
+              changed = true;
+            }
+          }
+          if (changed && resetBtn) resetBtn.hidden = false;
+          this.syncWorkspaceCardEditor(current, item);
+        });
+        chip.append(box, element("span", undefined, opt.primary));
+        if (opt.tmuxName) chip.append(element("span", "workspace-panel__extra-tmux", opt.tmuxName));
+        chip.append(element("span", "workspace-panel__extra-scope", opt.scopeLabel));
+        if (opt.statusTag) chip.append(element("span", "workspace-panel__extra-state", opt.statusTag));
+        return chip;
+      });
+      grid.dataset.signature = signature;
+      grid.replaceChildren(...chips);
+      if (focusedKey) {
+        const matchBox = Array.from(grid.querySelectorAll<HTMLInputElement>("input[type=checkbox]"))
+          .find((input) => input.dataset.sessionKey === focusedKey);
+        matchBox?.focus({ preventScroll: true });
+      }
+    }
+
+    if (totalCount < 2) {
+      presetRow.hidden = true;
+      return;
+    }
+    presetRow.hidden = false;
+    const focusedPreset = document.activeElement instanceof HTMLButtonElement && presetButtons.contains(document.activeElement)
+      ? document.activeElement.dataset.preset
+      : undefined;
+    const presets = availablePresetsForCount(totalCount);
+    presetButtons.replaceChildren(...presets.map((preset) => {
+      const btn = element("button", "workspace-panel__preset-btn", presetLabel(preset, totalCount));
+      btn.type = "button";
+      btn.dataset.preset = preset;
+      btn.disabled = isSaving;
+      btn.setAttribute("aria-pressed", String(draft!.preset === preset));
+      btn.addEventListener("click", () => {
+        const current = latest();
+        if (item.dataset.workspaceSaving === "true") return;
+        const currentDraft = this.workspaceCardDrafts.get(current.workspaceId) ?? { tree: current.tree, dirty: false };
+        const leaves = leafEntries(currentDraft.tree).map((e) => e.leaf);
+        const arranged = arrangeWithPreset(leaves, preset);
+        if (!arranged.ok) return;
+        currentDraft.tree = arranged.value;
+        currentDraft.preset = preset;
+        currentDraft.dirty = true;
+        this.workspaceCardDrafts.set(current.workspaceId, currentDraft);
+        item.dataset.workspaceTreeDirty = "true";
+        if (resetBtn) resetBtn.hidden = false;
+        this.syncWorkspaceCardEditor(current, item);
+      });
+      return btn;
+    }));
+    if (focusedPreset) {
+      presetButtons.querySelector<HTMLButtonElement>(`button[data-preset="${CSS.escape(focusedPreset)}"]`)?.focus({ preventScroll: true });
+    }
+    const labelByKey = new Map(options.map((opt) => [opt.key, opt.primary]));
+    presetPreview.replaceChildren(renderWorkspaceDiagram(draft.tree, {
+      showLabels: true,
+      labelFor: (leafNode) => leafNode.aliasHint ?? labelByKey.get(sessionKey(leafNode.session)) ?? leafNode.session.name,
+    }));
   }
 
   private renderWorkspaceCreate(status: HTMLElement): HTMLElement {
@@ -1388,9 +1681,13 @@ export class Dashboard {
     this.workspaceDraftPreset = activePreset;
     const previewLeaves = selectedItems.slice(0, PANE_CAP).map((item) => leaf(item.selector));
     const previewTree = arrangeWithPreset(previewLeaves, activePreset);
+    const focusedCreatePreset = document.activeElement instanceof HTMLButtonElement && presetButtons.contains(document.activeElement)
+      ? document.activeElement.dataset.preset
+      : undefined;
     presetButtons.replaceChildren(...presets.map((preset) => {
       const btn = element("button", "workspace-panel__preset-btn", presetLabel(preset, totalCount));
       btn.type = "button";
+      btn.dataset.preset = preset;
       btn.setAttribute("aria-pressed", String(preset === activePreset));
       btn.addEventListener("click", () => {
         this.workspaceDraftPreset = preset;
@@ -1398,6 +1695,9 @@ export class Dashboard {
       });
       return btn;
     }));
+    if (focusedCreatePreset) {
+      presetButtons.querySelector<HTMLButtonElement>(`button[data-preset="${CSS.escape(focusedCreatePreset)}"]`)?.focus({ preventScroll: true });
+    }
     if (previewTree.ok) {
       const labelByKey = new Map(values.map((item) => [item.key, item.primary]));
       presetPreview.replaceChildren(renderWorkspaceDiagram(previewTree.value, {
@@ -1458,28 +1758,58 @@ export class Dashboard {
     if (confirmBtn) confirmBtn.textContent = `Delete ${record.name}`;
   }
 
-  private async updateWorkspaceDetails(
+  private async saveWorkspaceCard(
     record: WorkspaceRecord,
+    item: HTMLElement,
+    nameInput: HTMLInputElement,
     descInput: HTMLInputElement,
     tagsInput: HTMLInputElement,
     submit: HTMLButtonElement,
+    resetBtn: HTMLButtonElement,
     status: HTMLElement,
   ): Promise<void> {
     if (submit.disabled) return;
+    const draft = this.workspaceCardDrafts.get(record.workspaceId);
+    const nextTree = draft?.dirty ? draft.tree : record.tree;
+    const submittedName = nameInput.value;
     const submittedDescRaw = descInput.value;
     const submittedTagsRaw = tagsInput.value;
-    submit.disabled = true; this.gate.setMutating(true); status.textContent = "Saving workflow details…";
+    const description = submittedDescRaw.trim();
+    const tags = this.parseWorkspaceTagsInput(submittedTagsRaw);
+    const prevDescription = record.description ?? "";
+    const prevTags = record.tags ?? [];
+    const metaChanged = description !== prevDescription || JSON.stringify(tags) !== JSON.stringify(prevTags);
+    const treeChanged = draft?.dirty === true;
+    const nameChanged = submittedName !== record.name;
+    if (!nameChanged && !treeChanged && !metaChanged) return;
+
+    const editForm = item.querySelector<HTMLFormElement>(".workspace-panel__edit-form");
+    const lockedControls: Array<HTMLInputElement | HTMLButtonElement | HTMLSelectElement> = [];
+    item.dataset.workspaceSaving = "true";
+    if (editForm) {
+      for (const control of editForm.querySelectorAll<HTMLInputElement | HTMLButtonElement | HTMLSelectElement>("input, button, select")) {
+        if (!control.disabled) {
+          control.disabled = true;
+          lockedControls.push(control);
+        }
+      }
+    }
+    submit.disabled = true; this.gate.setMutating(true); status.textContent = "Saving workspace…";
     try {
-      const description = submittedDescRaw.trim();
-      const tags = this.parseWorkspaceTagsInput(submittedTagsRaw);
-      const updated = await this.workspaceAPI.update(record, record.name, record.tree, { description, tags });
+      const meta: WorkspaceMetadataInput | undefined = metaChanged ? { description, tags } : undefined;
+      const updated = await this.workspaceAPI.update(record, submittedName, nextTree, meta);
       this.workspaceSerial += 1;
+      nameInput.defaultValue = updated.name;
+      if (nameInput.value === submittedName) nameInput.value = updated.name;
       const ackDesc = updated.description ?? "";
       const ackTags = (updated.tags ?? []).join(", ");
       descInput.defaultValue = ackDesc;
       if (descInput.value === submittedDescRaw) descInput.value = ackDesc;
       tagsInput.defaultValue = ackTags;
       if (tagsInput.value === submittedTagsRaw) tagsInput.value = ackTags;
+      this.workspaceCardDrafts.set(updated.workspaceId, { tree: updated.tree, dirty: false });
+      delete item.dataset.workspaceTreeDirty;
+      resetBtn.hidden = true;
       const existing = this.workspaceNodes.get(record.workspaceId);
       if (existing) {
         this.workspaceNodes.set(updated.workspaceId, { record: updated, el: existing.el });
@@ -1488,16 +1818,30 @@ export class Dashboard {
         if (changed) changed.hidden = true;
         this.syncWorkspaceCardDisplay(existing.el, updated);
       }
-      this.workspaceRecords = Object.freeze(this.workspaceRecords.map((item) => item.workspaceId === updated.workspaceId ? updated : item));
+      this.workspaceRecords = Object.freeze(this.workspaceRecords.map((entry) => entry.workspaceId === updated.workspaceId ? updated : entry));
       this.renderWorkspaces();
-      status.textContent = `Saved details for “${updated.name}”.`;
+      status.textContent = `Saved “${updated.name}”.`;
     } catch (error) {
       if (error instanceof WorkspaceAPIError && error.code === "conflict") {
-        this.renderWorkspaceConflict(status, descInput);
+        if (error.current && error.current.workspaceId !== record.workspaceId) {
+          status.textContent = "That workspace name is already in use. Choose another name.";
+          nameInput.disabled = false;
+          nameInput.focus();
+        } else {
+          nameInput.disabled = false;
+          this.renderWorkspaceConflict(status, nameInput);
+        }
       } else {
         status.textContent = workspaceAPIMessage(error, "updated").detail;
       }
-    } finally { this.gate.setMutating(false); submit.disabled = false; }
+    } finally {
+      delete item.dataset.workspaceSaving;
+      for (const control of lockedControls) control.disabled = false;
+      const currentRecord = this.workspaceNodes.get(record.workspaceId)?.record ?? record;
+      this.syncWorkspaceCardEditor(currentRecord, item);
+      this.gate.setMutating(false);
+      submit.disabled = false;
+    }
   }
 
   private async duplicateWorkspace(record: WorkspaceRecord, button: HTMLButtonElement, status: HTMLElement): Promise<void> {
@@ -1520,41 +1864,13 @@ export class Dashboard {
     } finally { this.gate.setMutating(false); button.disabled = false; }
   }
 
-  private async renameWorkspace(record: WorkspaceRecord, input: HTMLInputElement, submit: HTMLButtonElement, status: HTMLElement): Promise<void> {
-    if (submit.disabled || input.value === record.name) return;
-    const submittedName = input.value;
-    submit.disabled = true; this.gate.setMutating(true); status.textContent = "Renaming workspace…";
-    try {
-      const updated = await this.workspaceAPI.update(record, submittedName, record.tree);
-      this.workspaceSerial += 1;
-      input.defaultValue = updated.name;
-      if (input.value === submittedName) input.value = updated.name;
-      const existing = this.workspaceNodes.get(record.workspaceId);
-      if (existing) {
-        this.workspaceNodes.set(updated.workspaceId, { record: updated, el: existing.el });
-        delete existing.el.dataset.changedElsewhere;
-        const changed = existing.el.querySelector<HTMLElement>(".workspace-panel__changed");
-        if (changed) changed.hidden = true;
-        this.syncWorkspaceCardDisplay(existing.el, updated);
-      }
-      this.workspaceRecords = Object.freeze(this.workspaceRecords.map((item) => item.workspaceId === updated.workspaceId ? updated : item));
-      this.renderWorkspaces();
-    } catch (error) {
-      if (error instanceof WorkspaceAPIError && error.code === "conflict") {
-        if (error.current && error.current.workspaceId !== record.workspaceId) {
-          status.textContent = "That workspace name is already in use. Choose another name.";
-          input.focus();
-        } else {
-          this.renderWorkspaceConflict(status, input);
-        }
-      } else status.textContent = workspaceAPIMessage(error, "renamed").detail;
-    } finally { this.gate.setMutating(false); submit.disabled = false; }
-  }
-
   private renderWorkspaceConflict(status: HTMLElement, input: HTMLElement): void {
     const reload = element("button", undefined, "Reload saved"); reload.type = "button"; reload.addEventListener("click", () => {
       const item = input.closest<HTMLElement>("[data-workspace-id]");
-      if (item?.dataset.workspaceId) this.workspaceNodes.delete(item.dataset.workspaceId);
+      if (item?.dataset.workspaceId) {
+        this.workspaceNodes.delete(item.dataset.workspaceId);
+        this.workspaceCardDrafts.delete(item.dataset.workspaceId);
+      }
       void this.refreshWorkspaces();
     });
     const keep = element("button", undefined, "Keep editing"); keep.type = "button"; keep.addEventListener("click", () => input.focus());
