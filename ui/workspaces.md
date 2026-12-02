@@ -58,9 +58,44 @@ shows a landing card first. Navigating to a workspace URL never auto-attaches;
 the operator starts attachments with a trusted **Open workspace** click.
 
 - **Presentation-only layout:** split weights are CSS flex proportions only.
-  Dragging a divider, nudging a split, maximizing a pane, or resizing the
-  browser window never emits `RESIZE_REQUEST` to tmux. Each cell refits only its
-  own font presentation.
+  Dragging a divider, nudging a split, docking panes, toggling Reader Split,
+  maximizing a pane, or resizing the browser window never emits `RESIZE_REQUEST`
+  or `/api/session-refits` to tmux. Each cell refits only its own font
+  presentation (coalesced to one animation frame during drags). When a narrow
+  workspace cell clips horizontally at the 9 px font floor, an opt-in
+  dismissible **Fit width** chip offers an explicit width refit without ever
+  resizing automatically.
+- **Direct 5-zone docking & unlocked desktop dividers:** on fine-pointer
+  desktops, split dividers are unlocked during normal operation and persist
+  per-device sizing overrides quietly in `localStorage` without writing to the
+  server (clearable anytime via **Reset sizes** inside **Edit workspace**). Drag
+  any pane from its cell drag grip (`⋮⋮`) or header pane pill onto another cell's
+  **Left**, **Right**, **Top**, **Bottom** (split), or **Center** (swap) zone to
+  rearrange live with zero reconnects; illegal depth- or arity-exceeding drop
+  zones are excluded automatically, and `Escape` cancels an active drag. Inside
+  a workspace pane's Session Switcher, each eligible session also offers
+  **Split right** (`◫`) and **Split below** (`⬓`) buttons (shown per legal
+  direction) to split directly without opening the editor.
+- **One live working tree with Undo, Revert & bounded tombstones:** live
+  docking, switcher splits, and **Edit workspace** operate on one live working
+  tree. Unsaved structural changes reveal **Save layout**, **Undo**, and
+  **Revert** in the header without losing sockets on surviving panes. Removed
+  panes are parked in bounded hidden tombstones (strictly enforcing
+  `visible + connecting + parked <= 6`) so accidental removal followed by
+  **Undo** or **Cancel** resurrects the exact live socket with zero reconnect;
+  saving, reverting, switching workspaces, or hitting the 6-pane budget retires
+  tombstones cleanly.
+- **In-pane Reader Split (same-session dual-view):** toggle **Reader split**
+  from **Quick actions** or press `Alt+Shift+F6` then `R` to open a read-only,
+  independently scrollable full-buffer (`0 .. length - 1`) view beside or above
+  the live terminal without opening a second WebSocket, acquiring another lease,
+  or resizing tmux. Scroll back to inspect history while live output continues
+  at the tail (or press **Live** to follow), read normal-buffer history even
+  while an alternate-screen program is active, resize or flip **Top** / **Side**
+  orientation, select text by mouse, double/triple-click (including wrapped
+  words), `Shift+Click`, or keyboard (`Shift+Arrow`/`PageUp`/`PageDown`/`Home`/`End`,
+  `Cmd`/`Ctrl+A`), and copy plain + styled rich HTML (`Cmd`/`Ctrl+C` or **Copy**,
+  with ANSI SGR 8 concealed text masked).
 - **Maximize and Restore grid:** **Maximize** expands the active pane to fill
   the workspace grid in CSS while keeping sibling panes attached in the
   background (no disconnect, reconnect, or tmux resize). Click **Restore grid**,
@@ -68,12 +103,11 @@ the operator starts attachments with a trusted **Open workspace** click.
   exit maximize cleanly.
 - **Header chrome and pane focus:** the single workspace header holds the
   interactive workspace switcher (`<name> ▾`), space-permitting quick links to
-  other saved workspaces on wide screens, pane picker pills (`1`–`6`) with
-  ambient activity indicators, **Maximize**, **Edit workspace**, and
-  **Dashboard**. Pane headers omit workspace-level controls and lock dividers
-  during normal operation so terminal space stays uncluttered. A
-  designated-pane focus veto ensures background reconnects in sibling panes
-  never steal keyboard focus from the active pane.
+  other saved workspaces on wide screens, draggable pane picker pills (`1`–`6`)
+  with ambient activity indicators, **Save layout** / **Undo** / **Revert** when
+  unsaved structural edits exist, **Maximize**, **Edit workspace**, and
+  **Dashboard**. A designated-pane focus veto ensures background reconnects in
+  sibling panes never steal keyboard focus from the active pane.
 - **In-place workspace switching and navigation:** clicking the workspace
   switcher trigger (or pressing `Alt+Shift+F6` then `W`) opens a searchable
   list of saved workspaces with miniature layout diagrams and real links
@@ -86,9 +120,10 @@ the operator starts attachments with a trusted **Open workspace** click.
   destination workspace's landing card rather than auto-attaching.
 - **Keyboard pane picker:** press `Alt+Shift+F6` from a terminal pane to focus
   the header pane picker. Use `←`/`→`/`Home`/`End` to move across pills, `1`–`6`
-  to activate a pane directly, `Z` to toggle maximize on the focused pill, `W`
-  to open the workspace switcher, and `Escape` to return focus to the
-  designated pane.
+  to activate a pane directly, `S` or `Shift+←`/`→` to swap adjacent panes, `U`
+  to undo the last layout change, `R` to toggle **Reader split** on the focused
+  pane, `Z` to toggle maximize on the focused pill, `W` to open the workspace
+  switcher, and `Escape` to return focus to the designated pane.
 - **Sibling-live switcher safety:** inside a workspace pane's session switcher,
   sessions already live in another pane are marked **In pane**; clicking one
   focuses that sibling pane instead of displacing its control lease, while

@@ -146,12 +146,37 @@ export type HistoryBackdropSyncParams = Readonly<{
   themeKey: string;
   drawBoldBright: boolean;
   selection: IBufferRange | undefined;
+  /**
+   * Optional first buffer row index considered live/mutable (typically
+   * `buffer.baseY` when rendering full-buffer Reader Split over
+   * `0 .. buffer.length - 1`). Rows `< mutableFrom` remain cached as immutable
+   * scrollback; rows `>= mutableFrom` refresh on sync, and rows crossing from
+   * `[prevMutableFrom, nextMutableFrom)` are re-rendered one final time so
+   * scrolled-off rows never freeze with stale mid-frame content.
+   */
+  mutableFrom?: number;
+  /**
+   * When true, defers live-region re-renders and boundary-crossing finalization
+   * (e.g. while an operator is actively dragging a selection inside the reader)
+   * until resumed.
+   */
+  pauseMutableRefresh?: boolean;
 }>;
 
 type RenderedRow = {
   element: HTMLDivElement;
   bufferRow: number;
+  contentKey?: string;
 };
+
+function runsContentKey(runs: readonly HistoryCellRun[]): string {
+  let out = "";
+  for (let i = 0; i < runs.length; i += 1) {
+    const run = runs[i]!;
+    out += `${run.text.length}:${run.text}\u0001${frozenStyleKey(run.style)}\u0001${run.cellSpan ?? 1}\u0002`;
+  }
+  return out;
+}
 
 /**
  * Virtualized read-only scrollback renderer positioned directly above the
@@ -182,14 +207,16 @@ export class TerminalHistoryBackdrop {
   private visibleFirst = 0;
   private visibleEnd = 0;
   private lastSelectionKey = "";
+  private lastMutableFromAbs = Number.POSITIVE_INFINITY;
 
-  constructor() {
+  constructor(options?: Readonly<{ accessible?: boolean }>) {
     const root = document.createElement("div");
     root.className = "persea-unified-history";
     root.hidden = true;
-    root.setAttribute("aria-hidden", "true");
+    if (!options?.accessible) root.setAttribute("aria-hidden", "true");
     const selectionLayer = document.createElement("div");
     selectionLayer.className = "persea-unified-history__selection";
+    selectionLayer.setAttribute("aria-hidden", "true");
     const rowsLayer = document.createElement("div");
     rowsLayer.className = "persea-unified-history__rows";
     root.append(selectionLayer, rowsLayer);
@@ -201,6 +228,7 @@ export class TerminalHistoryBackdrop {
   invalidate(): void {
     this.lastSignature = "";
     this.lastSelectionKey = "";
+    this.lastMutableFromAbs = Number.POSITIVE_INFINITY;
     for (const entry of this.rendered.values()) {
       entry.element.remove();
       entry.element.replaceChildren();
@@ -217,6 +245,7 @@ export class TerminalHistoryBackdrop {
     this.visibleFirst = 0;
     this.visibleEnd = 0;
     this.lastSelectionKey = "";
+    this.lastMutableFromAbs = Number.POSITIVE_INFINITY;
   }
 
   sync(params: HistoryBackdropSyncParams): void {
@@ -297,6 +326,12 @@ export class TerminalHistoryBackdrop {
       }
     }
 
+    const mutableFrom = params.mutableFrom !== undefined
+      ? Math.max(0, Math.min(historyRows, params.mutableFrom))
+      : historyRows;
+    const nextMutableFromAbs = params.evictionOffset + mutableFrom;
+    const pauseMutable = params.pauseMutableRefresh === true;
+
     const toAppend = document.createDocumentFragment();
     for (let row = first; row < end; row += 1) {
       const absId = params.evictionOffset + row;
@@ -309,6 +344,20 @@ export class TerminalHistoryBackdrop {
           existing.element.style.height = `${cellHeight}px`;
           existing.element.style.lineHeight = `${cellHeight}px`;
         }
+        const crossedIntoHistory = absId >= this.lastMutableFromAbs && absId < nextMutableFromAbs;
+        const inLiveRegion = row >= mutableFrom;
+        if (!pauseMutable && (crossedIntoHistory || inLiveRegion)) {
+          const runs = extractBufferLineRuns(params.buffer.getLine(row), cols, params.theme, params.drawBoldBright);
+          const nextKey = runsContentKey(runs);
+          if (existing.contentKey !== nextKey) {
+            renderRunsIntoRow(existing.element, runs, params.foreground || DEFAULT_FG, cellWidth, "persea-unified-history__cell");
+            existing.contentKey = nextKey;
+          }
+          if (crossedIntoHistory && !inLiveRegion) {
+            // Now permanently immutable scrollback; drop mutable comparison key.
+            existing.contentKey = undefined;
+          }
+        }
         continue;
       }
       const element = this.pool.pop() ?? document.createElement("div");
@@ -319,10 +368,14 @@ export class TerminalHistoryBackdrop {
       element.style.lineHeight = `${cellHeight}px`;
       const runs = extractBufferLineRuns(params.buffer.getLine(row), cols, params.theme, params.drawBoldBright);
       renderRunsIntoRow(element, runs, params.foreground || DEFAULT_FG, cellWidth, "persea-unified-history__cell");
-      this.rendered.set(absId, { element, bufferRow: row });
+      const contentKey = row >= mutableFrom ? runsContentKey(runs) : undefined;
+      this.rendered.set(absId, { element, bufferRow: row, ...(contentKey !== undefined ? { contentKey } : {}) });
       toAppend.append(element);
     }
     if (toAppend.childNodes.length > 0) this.rowsLayer.append(toAppend);
+    if (!pauseMutable) {
+      this.lastMutableFromAbs = nextMutableFromAbs;
+    }
 
     this.syncSelection(params.selection);
   }

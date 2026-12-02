@@ -1723,7 +1723,7 @@ async function main() {
       })()`);
       const draftFixture = await snapshot();
       const draftState = await tab.state();
-      check(id, draftState.cells.length === 6 && liveAttachmentOf(draftFixture, "ws01")?.id === beforeAttachments.get("ws01"), "draft removal must not retire or rebuild a pane", { cells: draftState.cells.length, ws01: liveAttachmentOf(draftFixture, "ws01") });
+      check(id, draftState.cells.length === 5 && liveAttachmentOf(draftFixture, "ws01")?.id === beforeAttachments.get("ws01"), "working-tree removal must park ws01 live without retiring its socket until Save", { cells: draftState.cells.length, ws01: liveAttachmentOf(draftFixture, "ws01") });
       check(id, draftFixture.counters.workspaceWrites === beforeFixture.counters.workspaceWrites, "draft alias/remove/rename must perform zero durable writes", { before: beforeFixture.counters.workspaceWrites, draft: draftFixture.counters.workspaceWrites });
       await tab.screenshot("workspace_editor_desktop.png");
       await tab.evaluate(`document.querySelector(".ws-editor__save").click()`);

@@ -4,6 +4,28 @@ Notable user-facing changes are recorded here. Releases use [Semantic Versioning
 
 ## Unreleased
 
+## 0.1.36 — 2026-12-02
+
+### Added
+
+- **Direct 5-zone workspace pane docking & Switcher split actions:**
+  - Added atomic key-based pane relocation (`moveLeaf`, insert-before `splitLeaf`, `legalDockZones`) and pointer-driven 5-zone docking (**Left**, **Right**, **Top**, **Bottom** split and **Center** swap) from both cell drag grips (`⋮⋮`) and header pane pills on fine-pointer desktops — with legal-zone-only CSS drop previews (zero inline styles), `Escape` cancel, zero reconnects, and zero `RESIZE_REQUEST` or `/api/session-refits` traffic.
+  - Added per-direction **Split right** (`◫`) and **Split below** (`⬓`) buttons beside eligible sessions in workspace pane Session Switchers so operators can split live sessions into a workspace in one click, automatically hiding any axis that would violate the depth limit.
+  - Extended the `Alt+Shift+F6` workspace keyboard picker with `R` (toggle **Reader split**), `S` / `Shift+Arrow` (swap panes), and `U` (Undo).
+- **Unlocked desktop dividers, per-device sizing & opt-in Fit width chips:**
+  - Unlocked workspace split dividers outside Edit mode on fine-pointer desktops, coalescing high-frequency `ResizeObserver` font refits to one animation frame and persisting per-device divider weights quietly in `localStorage` (with a per-seam **Reset sizes** button in **Edit workspace** and full graceful degradation when storage is blocked).
+  - Added a strictly opt-in, dismissible **Fit width** chip on narrow workspace cells clipping horizontally at the 9 px font floor, invoking explicit width refit only on operator tap without ever auto-resizing tmux.
+- **One live working tree with Undo, Revert & bounded hidden tombstones:**
+  - Unified live workspace docking, switcher splits, and **Edit workspace** onto one live working tree with **Save layout**, **Undo**, and **Revert** controls in the header and full Undo-stack rollback on editor Cancel.
+  - Parked removed live panes in bounded hidden tombstones (strictly enforcing `visible + connecting + parked <= 6`, pausing idle detached layout loops, and tracking consumed handles across mounts, switches, and identity remints) so accidental removals followed by **Undo** or **Cancel** restore the exact live socket with zero reconnect.
+- **In-pane Reader Split (same-session dual-view):**
+  - Added a toggleable full-buffer (`0 .. length - 1`) read-only **Reader Split** inside the unified terminal (accessible via **Quick actions** or `Alt+Shift+F6` → `R`) powered by `TerminalHistoryBackdrop` with zero additional WebSocket, zero broker lease overhead, and zero tmux resize.
+  - Supports independent scrolling with live-tail preservation, boundary-crossing row finalization across `baseY`, eviction-safe scroll anchoring and burst-eviction selection invalidation, normal-buffer readability during alternate-screen programs (`Reader · normal buffer`), resizable **Top** / **Side** orientation, accessible DOM rows, mouse/wrapped-word/triple-click/`Shift+Click` and keyboard range selection (`Shift+Arrow`/`PageUp`/`PageDown`/`Home`/`End`, `Cmd`/`Ctrl+A`), and plain + styled rich-HTML copy (masking ANSI SGR 8 concealed text).
+
+### Testing notes
+
+- Verified UI typecheck, production build, `npm test` (expanded `workspace_model.test.ts` and `terminal_rich_copy.test.ts`), `ci_reachability.cjs`, `go vet ./...`, Go workspace tests, and dual-engine Chromium + WebKit browser gates (`run_workspace_ux_browser.cjs`, `run_workspace_runtime_browser.cjs`, `run_workspace_layout_browser.cjs`, `run_dashboard_contract_browser.cjs`, `run_terminal_position_browser.cjs`, `run_session_menu_browser.cjs`, `run_alias_browser.cjs`, `run_view_disclosure_browser.cjs`, `run_terminal_topbar_browser.cjs`, `run_terminal_interaction_browser.cjs`, `run_selection_input_browser.cjs`, `run_terminal_controls_browser.cjs`, `run_session_switch_browser.cjs`, and `run_unified_ergonomics_browser.cjs` across all eight themes).
+
 ## 0.1.35 — 2026-12-02
 
 ### Added

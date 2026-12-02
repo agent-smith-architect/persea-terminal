@@ -214,6 +214,11 @@ export type SessionSwitcherViewOptions = Readonly<{
   // control lease, and its href targets a read-only observe mirror.
   siblingLiveScopes?: () => ReadonlySet<string>;
   focusSibling?: (session: DashboardSession) => void;
+  // Optional in-workspace (and later desktop /terminal promotion) split actions
+  // beside each selectable non-duplicate session row, evaluated per direction
+  // so depth-limited trees never enable an impossible split axis.
+  canSplitSession?: (session: DashboardSession, direction: "row" | "column") => boolean;
+  splitSession?: (session: DashboardSession, direction: "row" | "column") => void;
   // Optional saved-workspace loader for the single-terminal Sessions |
   // Workspaces view toggle. Loaded lazily when the operator switches to
   // Workspaces so normal session switching incurs zero extra network traffic.
@@ -964,7 +969,21 @@ export class SessionSwitcherView {
         previewFooter.append(previewInfo, previewRefresh);
         previewPanel.append(previewScreen, previewFooter);
 
-        itemBar.append(button, previewButton);
+        const splitRowButton = document.createElement("button");
+        splitRowButton.type = "button";
+        splitRowButton.className = "persea-session-switcher__split-btn";
+        splitRowButton.dataset.splitDirection = "row";
+        splitRowButton.textContent = "◫";
+        splitRowButton.hidden = true;
+
+        const splitColumnButton = document.createElement("button");
+        splitColumnButton.type = "button";
+        splitColumnButton.className = "persea-session-switcher__split-btn";
+        splitColumnButton.dataset.splitDirection = "column";
+        splitColumnButton.textContent = "⬓";
+        splitColumnButton.hidden = true;
+
+        itemBar.append(button, splitRowButton, splitColumnButton, previewButton);
         item.append(itemBar, previewPanel);
 
         let current = row;
@@ -976,6 +995,12 @@ export class SessionSwitcherView {
           }
           this.options.select(current.session);
         }, () => undefined, () => current.selectable && !current.current && button.isConnected, this.options.interactionGeneration);
+        const disposeSplitRow = bindTapActivation(splitRowButton, () => {
+          if (!splitRowButton.hidden) this.options.splitSession?.(current.session, "row");
+        }, () => undefined, () => !splitRowButton.hidden && splitRowButton.isConnected, this.options.interactionGeneration);
+        const disposeSplitCol = bindTapActivation(splitColumnButton, () => {
+          if (!splitColumnButton.hidden) this.options.splitSession?.(current.session, "column");
+        }, () => undefined, () => !splitColumnButton.hidden && splitColumnButton.isConnected, this.options.interactionGeneration);
         const disposePreview = bindTapActivation(previewButton, () => {
           if (!previewButton.hidden) this.togglePreview(current.session);
         }, () => undefined, () => !previewButton.hidden && previewButton.isConnected, this.options.interactionGeneration);
@@ -1030,6 +1055,18 @@ export class SessionSwitcherView {
             badges.hidden = activity.hidden && currentChip.hidden && siblingChip.hidden;
             meta.hidden = next.selectable;
             meta.textContent = next.selectable ? "" : next.reason;
+            const splitEligible = this.options.splitSession !== undefined
+              && next.selectable
+              && !next.current
+              && !siblingLive;
+            const canSplitRow = splitEligible && (this.options.canSplitSession ? this.options.canSplitSession(next.session, "row") : true);
+            const canSplitCol = splitEligible && (this.options.canSplitSession ? this.options.canSplitSession(next.session, "column") : true);
+            splitRowButton.hidden = !canSplitRow;
+            splitRowButton.title = `Split right with ${next.session.name}`;
+            splitRowButton.setAttribute("aria-label", `Split right with ${next.session.name}`);
+            splitColumnButton.hidden = !canSplitCol;
+            splitColumnButton.title = `Split below with ${next.session.name}`;
+            splitColumnButton.setAttribute("aria-label", `Split below with ${next.session.name}`);
             previewButton.hidden = next.current || this.options.fetchPreview === undefined;
             previewScreen.setAttribute("aria-label", `Output preview of ${next.session.name}`);
             previewRefresh.setAttribute("aria-label", `Refresh preview of ${next.session.name}`);
@@ -1037,6 +1074,8 @@ export class SessionSwitcherView {
           },
           dispose: () => {
             disposeSwitch();
+            disposeSplitRow();
+            disposeSplitCol();
             disposePreview();
             disposePreviewRefresh();
           },

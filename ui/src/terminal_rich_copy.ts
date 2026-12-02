@@ -1,4 +1,4 @@
-import type { IBufferCell, Terminal } from "@xterm/xterm";
+import type { IBufferCell, IBufferRange, Terminal } from "@xterm/xterm";
 import {
   serializeFrozenRange,
   type FrozenTerminalCellStyle,
@@ -315,6 +315,22 @@ function styledRowsPlainForCompare(rows: readonly StyledCopyRow[]): string {
   return logicalLines.map((line) => line.replace(/ +$/u, "")).join("\n");
 }
 
+function styledRowsPlainVisible(rows: readonly StyledCopyRow[]): string {
+  const logicalLines: string[] = [];
+  for (let i = 0; i < rows.length; i += 1) {
+    const row = rows[i]!;
+    const raw = row.segments
+      .map((seg) => (seg.style.invisible ? " ".repeat(seg.text.length) : seg.text))
+      .join("");
+    if (row.isWrapped && logicalLines.length > 0) {
+      logicalLines[logicalLines.length - 1] += raw;
+    } else {
+      logicalLines.push(raw);
+    }
+  }
+  return logicalLines.map((line) => line.replace(/ +$/u, "")).join("\n");
+}
+
 function normalizePlainForCompare(text: string): string {
   return text.split("\n").map((line) => line.replace(/ +$/u, "")).join("\n");
 }
@@ -378,6 +394,52 @@ export function extractLiveSelectionRichCopy(terminal: Terminal, fontSizePixels?
   }
   if (!styledRows) return undefined;
 
+  const html = renderStyledRowsToHtml(styledRows, {
+    fontFamily: terminal.options.fontFamily,
+    fontSizePixels: fontSizePixels ?? terminal.options.fontSize,
+    background: theme.background,
+    foreground: theme.foreground,
+  });
+  return Object.freeze({ plain, html });
+}
+
+/**
+ * Extracts both plain text and styled rich HTML from an arbitrary cell range in
+ * `terminal.buffer.normal` (used by the in-pane Reader Split, including while
+ * an alternate-screen program owns `terminal.buffer.active`).
+ */
+export function extractNormalBufferRangeRichCopy(
+  terminal: Terminal,
+  range: IBufferRange,
+  fontSizePixels?: number,
+): RichCopyPayload | undefined {
+  const buffer = terminal.buffer.normal;
+  if (buffer.length <= 0 || terminal.cols <= 0) return undefined;
+  const forward = range.start.y < range.end.y || (range.start.y === range.end.y && range.start.x <= range.end.x);
+  const start = forward ? range.start : range.end;
+  const end = forward ? range.end : range.start;
+  const startRow = Math.max(0, Math.min(buffer.length - 1, start.y));
+  const endRow = Math.max(startRow, Math.min(buffer.length - 1, end.y));
+  const startCol = Math.max(0, Math.min(terminal.cols, start.x));
+  const endCol = Math.max(0, Math.min(terminal.cols, end.x));
+  if (startRow === endRow && endCol <= startCol) return undefined;
+  const theme = (terminal.options.theme ?? {}) as Readonly<Record<string, string | undefined>>;
+  const drawBoldBright = terminal.options.drawBoldTextInBrightColors !== false;
+  const styledRows = collectLiveStyledRows(
+    buffer,
+    startRow,
+    endRow,
+    terminal.cols,
+    (rowIndex) => ({
+      colFrom: rowIndex === startRow ? startCol : 0,
+      colTo: rowIndex === endRow ? endCol : terminal.cols,
+    }),
+    true,
+    theme,
+    drawBoldBright,
+  );
+  const plain = styledRowsPlainVisible(styledRows);
+  if (!plain) return undefined;
   const html = renderStyledRowsToHtml(styledRows, {
     fontFamily: terminal.options.fontFamily,
     fontSizePixels: fontSizePixels ?? terminal.options.fontSize,

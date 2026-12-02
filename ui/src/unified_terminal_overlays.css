@@ -448,15 +448,39 @@
   min-width: 0;
 }
 .persea-session-switcher__item-bar {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
+  display: flex;
   gap: 0.3rem;
   align-items: stretch;
   min-width: 0;
 }
-.persea-session-switcher__item-bar:has(> .persea-session-switcher__preview-btn[hidden]) {
-  grid-template-columns: minmax(0, 1fr);
-  gap: 0;
+.persea-session-switcher__item-bar > .persea-session-switcher__row {
+  flex: 1 1 auto;
+}
+.persea-unified-toolbar .persea-session-switcher button.persea-session-switcher__split-btn {
+  display: inline-flex;
+  flex: 0 0 44px;
+  align-items: center;
+  justify-content: center;
+  box-sizing: border-box;
+  width: 44px;
+  min-width: 44px;
+  min-height: 44px;
+  padding: 0;
+  border: 1px solid color-mix(in srgb, var(--persea-chrome-fg, #f3f4f6) 54%, var(--persea-chrome-bg, #1b1e25));
+  border-radius: 0.45rem;
+  background: color-mix(in srgb, var(--persea-chrome-fg, #f3f4f6) 5%, var(--persea-chrome-bg, #1b1e25));
+  color: var(--persea-chrome-fg, #f3f4f6);
+  font: 600 1rem/1 system-ui, sans-serif;
+  cursor: pointer;
+  touch-action: pan-y;
+}
+.persea-unified-toolbar .persea-session-switcher button.persea-session-switcher__split-btn[hidden] { display: none; }
+.persea-unified-toolbar .persea-session-switcher button.persea-session-switcher__split-btn:hover {
+  border-color: var(--persea-accent, #8fc7ff);
+}
+.persea-unified-toolbar .persea-session-switcher button.persea-session-switcher__split-btn:focus-visible {
+  outline: 2px solid var(--persea-chrome-fg, #e6edf3);
+  outline-offset: 2px;
 }
 .persea-session-switcher__list[hidden],
 .persea-session-switcher__workspaces[hidden] { display: none; }

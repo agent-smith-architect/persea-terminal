@@ -30,6 +30,9 @@ export const SESSION_LABEL_MAX_LENGTH = 128;
 export const WORKSPACE_ROLE_MAX_LENGTH = 64;
 
 export type SplitDirection = "row" | "column";
+export type SplitPosition = "before" | "after";
+export type DockZone = "left" | "right" | "top" | "bottom" | "center";
+export const DOCK_ZONES: readonly DockZone[] = Object.freeze(["left", "right", "top", "bottom", "center"]);
 export type OnMissing = "offer" | "create" | "skip";
 export const ON_MISSING_DEFAULT: OnMissing = "offer";
 export const ON_MISSING_VALUES: readonly OnMissing[] = Object.freeze(["offer", "create", "skip"]);
@@ -224,23 +227,31 @@ function averageWeight(weights: readonly number[]): number {
   return Math.max(WEIGHT_MIN, Math.min(WEIGHT_MAX, Math.round(sum / weights.length)));
 }
 
-// Splits the leaf at `path`, placing `addition` beside it. When the parent
-// already runs in the requested direction and has room, the addition joins as
-// a sibling (keeping depth flat, tmux-style); otherwise the leaf becomes a
-// two-child split. Refused when the result breaks the cap, depth, or the
-// duplicate-leaf rule.
-export function splitLeaf(root: WorkspaceNode, path: NodePath, direction: SplitDirection, addition: WorkspaceLeaf): WorkspaceResult<WorkspaceNode> {
+// Splits the leaf at `path`, placing `addition` before or after it. When the
+// parent already runs in the requested direction and has room, the addition
+// joins as a sibling (keeping depth flat, tmux-style); otherwise the leaf
+// becomes a two-child split. Refused when the result breaks the cap, depth, or
+// the duplicate-leaf rule.
+export function splitLeaf(
+  root: WorkspaceNode,
+  path: NodePath,
+  direction: SplitDirection,
+  addition: WorkspaceLeaf,
+  position: SplitPosition = "after",
+): WorkspaceResult<WorkspaceNode> {
   const target = nodeAt(root, path);
   if (target === undefined) return refuse({ code: "path_not_found", path: pathLabel(path) });
   if (target.kind !== "leaf") return refuse({ code: "wrong_node_kind", path: pathLabel(path), expected: "leaf" });
   const parent = parentOf(root, path);
   if (parent && parent.direction === direction && parent.children.length < SPLIT_MAX_CHILDREN) {
     const index = path[path.length - 1];
+    const insertAt = position === "before" ? index : index + 1;
     const children = [...parent.children]; const weights = [...parent.weights];
-    children.splice(index + 1, 0, addition); weights.splice(index + 1, 0, parent.weights[index]);
+    children.splice(insertAt, 0, addition); weights.splice(insertAt, 0, parent.weights[index]);
     return validated(replaceAt(root, path.slice(0, -1), split(direction, children, weights)));
   }
-  return validated(replaceAt(root, path, split(direction, [target, addition], [1, 1])));
+  const pair = position === "before" ? [addition, target] : [target, addition];
+  return validated(replaceAt(root, path, split(direction, pair, [1, 1])));
 }
 
 // Removes the leaf at `path`; a parent left with one child collapses into it.
@@ -316,6 +327,46 @@ export function splitChildSignatures(node: WorkspaceSplit): readonly string[] {
   return Object.freeze(node.children.map(subtreeSignature));
 }
 
+export function splitSeamKey(direction: SplitDirection, childSignatures: readonly string[]): string {
+  return JSON.stringify([direction, childSignatures]);
+}
+
+// Extracts every split's normalized weights indexed by its structural seam key
+// so per-seam resets (e.g. Reset sizes) restore saved server weights on every
+// surviving matching split even when unrelated panes were added or removed.
+export function extractSplitWeights(root: WorkspaceNode): ReadonlyMap<string, readonly number[]> {
+  const bySeam = new Map<string, readonly number[]>();
+  const walk = (node: WorkspaceNode): void => {
+    if (node.kind === "leaf") return;
+    bySeam.set(splitSeamKey(node.direction, splitChildSignatures(node)), normalizeWeights(node.weights));
+    for (const child of node.children) walk(child);
+  };
+  walk(root);
+  return bySeam;
+}
+
+// Overlays per-device stored divider weights onto matching splits in `root`
+// (matched by exact direction and ordered child leaf signatures). Invalid or
+// mismatched entries are ignored cleanly so structural changes never corrupt a
+// tree.
+export function applyStoredWeights(root: WorkspaceNode, bySeam: ReadonlyMap<string, readonly number[]>): WorkspaceNode {
+  if (bySeam.size === 0) return root;
+  const walk = (node: WorkspaceNode): WorkspaceNode => {
+    if (node.kind === "leaf") return node;
+    const children = node.children.map(walk);
+    const sigs = children.map(subtreeSignature);
+    const candidate = bySeam.get(splitSeamKey(node.direction, sigs));
+    const weights = candidate
+      && candidate.length === children.length
+      && candidate.every((w) => Number.isInteger(w) && w >= WEIGHT_MIN && w <= WEIGHT_MAX)
+      ? candidate
+      : node.weights;
+    return split(node.direction, children, weights);
+  };
+  const next = walk(root);
+  return validateWorkspaceTree(next).ok ? next : root;
+}
+
 // Transfers weights from a live divider adjustment into `draft` only when the
 // split at `path` still has the exact same direction and ordered child
 // identities. Never overwrites staged aliases, additions, removals, or presets.
@@ -351,6 +402,37 @@ export function swapLeaves(root: WorkspaceNode, pathA: NodePath, pathB: NodePath
   if (pathLabel(pathA) === pathLabel(pathB)) return validated(root);
   const withBAtA = replaceAt(root, pathA, nodeB);
   return validated(replaceAt(withBAtA, pathB, nodeA));
+}
+
+// Atomically relocates leaf `fromKey` onto leaf `toKey` at the requested dock
+// zone ("center" swaps the two leaves; edge zones remove `fromKey` and insert
+// it before/after `toKey`). Looked up by stable session key rather than stale
+// paths; any depth/arity refusal leaves the original tree untouched.
+export function moveLeaf(root: WorkspaceNode, fromKey: string, toKey: string, zone: DockZone): WorkspaceResult<WorkspaceNode> {
+  const entries = leafEntries(root);
+  const from = entries.find((entry) => entry.key === fromKey);
+  if (!from) return refuse({ code: "path_not_found", path: `key:${fromKey}` });
+  const to = entries.find((entry) => entry.key === toKey);
+  if (!to) return refuse({ code: "path_not_found", path: `key:${toKey}` });
+  if (fromKey === toKey) return validated(root);
+  if (zone === "center") return swapLeaves(root, from.path, to.path);
+  const removed = removeLeaf(root, from.path);
+  if (!removed.ok) return removed;
+  const target = leafEntries(removed.value).find((entry) => entry.key === toKey);
+  if (!target) return refuse({ code: "path_not_found", path: `key:${toKey}` });
+  const direction: SplitDirection = zone === "left" || zone === "right" ? "row" : "column";
+  const position: SplitPosition = zone === "left" || zone === "top" ? "before" : "after";
+  return splitLeaf(removed.value, target.path, direction, from.leaf, position);
+}
+
+export function canMoveLeaf(root: WorkspaceNode, fromKey: string, toKey: string, zone: DockZone): boolean {
+  if (fromKey === toKey) return false;
+  return moveLeaf(root, fromKey, toKey, zone).ok;
+}
+
+export function legalDockZones(root: WorkspaceNode, fromKey: string, toKey: string): readonly DockZone[] {
+  if (fromKey === toKey) return Object.freeze([]);
+  return Object.freeze(DOCK_ZONES.filter((zone) => moveLeaf(root, fromKey, toKey, zone).ok));
 }
 
 // Replaces the session selector at `path` in place while keeping position,

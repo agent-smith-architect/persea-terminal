@@ -45,6 +45,7 @@ import { frozenRangeAtColumn, serializeFrozenRange, serializeFrozenScreen, type 
 import { bindFrozenSelectionInput } from "./frozen_selection_input";
 import { extractFrozenRangeRichCopy, extractLiveSelectionRichCopy, frozenStyleKey, paletteColor, rgbColor } from "./terminal_rich_copy";
 import { TerminalHistoryBackdrop, applyFrozenCellStyle } from "./terminal_history_backdrop";
+import { TerminalReaderSplit, type ReaderSplitSyncState } from "./terminal_reader_split";
 
 // Reattach burst limiter: more than this many re-attachable refusals within the
 // window means the session is genuinely stuck, so it degrades to a terminal
@@ -224,6 +225,10 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   private readonly viewport: HTMLDivElement;
   private readonly scrollRange: HTMLDivElement;
   private readonly historyBackdrop: TerminalHistoryBackdrop;
+  private readonly readerSplit: TerminalReaderSplit;
+  private readonly fitWidthChip: HTMLDivElement;
+  private readonly fitWidthChipAction: HTMLButtonElement;
+  private fitWidthChipDismissedKey = "";
   private readonly host: HTMLDivElement;
   private readonly resizeObserver: ResizeObserver;
   private readonly terminalDisposables: Array<{ dispose(): void }> = [];
@@ -294,6 +299,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   private fitting = false;
   private replaying = false;
   private reconcileFrame: number | undefined;
+  private autoFitFrame: number | undefined;
   private liveScrollFrame: number | undefined;
   private pendingLiveScroll?: { generation: number; followTail: boolean; anchor: ScrollAnchor };
   private followingTail = true;
@@ -545,6 +551,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   private readonly sheet: HTMLElement;
   private sheetOpen = false;
   private readonly sheetImageTile: HTMLButtonElement;
+  private readonly sheetReaderSplitTile: HTMLButtonElement;
   private readonly sheetHideKeyboardTile: HTMLButtonElement;
   private readonly sheetStatus: HTMLElement;
   private readonly clipboardPanel?: ClipboardPanel;
@@ -1271,6 +1278,64 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     const stage = document.createElement("div");
     stage.className = "persea-unified-stage";
     const quick = this.buildQuickActions(quickActions);
+    const readerSplit = new TerminalReaderSplit({
+      stage,
+      interactionGeneration: () => this.keyInteractionGeneration,
+      isClosed: () => this.closed,
+      getSyncState: () => this.readerSplitSyncState(),
+      syncEviction: () => this.syncEvictionForInteractiveRead(),
+      onVisibilityChanged: (open) => {
+        this.sheetReaderSplitTile?.setAttribute("aria-pressed", String(open));
+        if (this.sheetReaderSplitTile) {
+          const label = this.sheetReaderSplitTile.querySelector(".persea-unified-sheet__label");
+          if (label) label.textContent = open ? "Close reader" : "Reader split";
+        }
+        this.scheduleAutoFitFont();
+      },
+      copyRich: async (plain, html) => {
+        const result = await this.copyToClips(plain, html);
+        return result.local;
+      },
+    });
+    this.readerSplit = readerSplit;
+
+    const fitWidthChip = document.createElement("div");
+    fitWidthChip.className = "persea-unified-fit-chip";
+    fitWidthChip.hidden = true;
+    const fitWidthChipAction = document.createElement("button");
+    fitWidthChipAction.type = "button";
+    fitWidthChipAction.className = "persea-unified-fit-chip__action";
+    fitWidthChipAction.textContent = "Fit width";
+    const fitWidthChipDismiss = document.createElement("button");
+    fitWidthChipDismiss.type = "button";
+    fitWidthChipDismiss.className = "persea-unified-fit-chip__dismiss";
+    fitWidthChipDismiss.textContent = "×";
+    fitWidthChipDismiss.setAttribute("aria-label", "Dismiss fit width suggestion");
+    fitWidthChipDismiss.title = "Dismiss";
+    fitWidthChip.append(fitWidthChipAction, fitWidthChipDismiss);
+    this.fitWidthChip = fitWidthChip;
+    this.fitWidthChipAction = fitWidthChipAction;
+    this.cleanupListeners.push(
+      bindTapActivation(
+        fitWidthChipAction,
+        () => this.requestHorizontalFit(),
+        () => undefined,
+        () => !this.closed && !fitWidthChip.hidden,
+        () => this.keyInteractionGeneration,
+      ),
+      bindTapActivation(
+        fitWidthChipDismiss,
+        () => {
+          const cols = this.measureFitColumns();
+          this.fitWidthChipDismissedKey = `${this.committedColumns}:${cols ?? 0}`;
+          fitWidthChip.hidden = true;
+        },
+        () => undefined,
+        () => !this.closed && !fitWidthChip.hidden,
+        () => this.keyInteractionGeneration,
+      ),
+    );
+
     const selectOverlay = document.createElement("section");
     selectOverlay.className = "persea-unified-select";
     selectOverlay.hidden = true;
@@ -1283,7 +1348,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     const selectBody = document.createElement("div");
     selectBody.className = "persea-unified-select__body";
     selectOverlay.append(selectStatus, selectBody);
-    stage.append(viewport, loading, quick.dock, selectOverlay);
+    stage.append(viewport, readerSplit.panel, readerSplit.divider, fitWidthChip, loading, quick.dock, selectOverlay);
     this.selectOverlay = selectOverlay;
     this.selectBody = selectBody;
     this.selectStatus = selectStatus;
@@ -1307,6 +1372,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     );
     this.sheet = quick.sheet;
     this.sheetImageTile = quick.imageTile;
+    this.sheetReaderSplitTile = quick.readerSplitTile;
     this.sheetHideKeyboardTile = quick.hideKeyboardTile;
     this.sheetStatus = quick.status;
     if (options.sessionSwitch) {
@@ -1326,6 +1392,13 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
           focusSibling: (session: DashboardSession) => {
             this.setIdentityDetails(false);
             this.options.sessionSwitch?.focusSibling?.(session);
+          },
+        } : {}),
+        ...(options.sessionSwitch.canSplitSession ? { canSplitSession: options.sessionSwitch.canSplitSession } : {}),
+        ...(options.sessionSwitch.splitSession ? {
+          splitSession: (session: DashboardSession, direction: "row" | "column") => {
+            this.setIdentityDetails(false);
+            this.options.sessionSwitch?.splitSession?.(session, direction);
           },
         } : {}),
         ...(options.sessionSwitch.loadWorkspaces ? { loadWorkspaces: options.sessionSwitch.loadWorkspaces } : {}),
@@ -1842,7 +1915,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
         this.scheduleReconcile();
         return;
       }
-      this.autoFitFont();
+      this.scheduleAutoFitFont();
     });
     this.resizeObserver.observe(viewport);
     // The iOS software keyboard overlays the layout viewport without resizing
@@ -2048,6 +2121,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.terminal.options.theme = theme.xterm;
     this.identitySessionSwitcher?.setTheme();
     this.historyBackdrop.invalidate();
+    this.readerSplit.invalidate();
     this.renderHistoryBackdrop();
   }
 
@@ -2090,7 +2164,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   // that had focus keeps it, so the keyboard state is exactly what it was.
   private buildQuickActions(opener: HTMLButtonElement): Readonly<{
     dock: HTMLElement; sheet: HTMLElement; status: HTMLElement;
-    imageTile: HTMLButtonElement; hideKeyboardTile: HTMLButtonElement;
+    imageTile: HTMLButtonElement; readerSplitTile: HTMLButtonElement; hideKeyboardTile: HTMLButtonElement;
   }> {
     const sheet = document.createElement("section");
     sheet.className = "persea-unified-sheet persea-unified-sheet--menu";
@@ -2125,12 +2199,15 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       if (active instanceof HTMLElement && this.shell.contains(active)) active.blur();
       this.renderSheetState();
     }, () => !this.closed, () => this.keyInteractionGeneration));
+    const readerSplitTile = tile("◫", "Reader split", "Toggle read-only scrollback split view");
+    readerSplitTile.setAttribute("aria-pressed", "false");
+    bind(readerSplitTile, () => { this.setSheet(false); this.toggleReaderSplit(); return false; });
     const keyboardSettings = tile("⚙", "Keyboard settings", "Keyboard settings: shared defaults and this device");
     bind(keyboardSettings, () => { this.setSheet(false); this.keysPanel.openSettings(); return false; });
     const help = tile("ⓘ", "Help", "Explain terminal controls"); bind(help, () => { this.openExplainer(undefined, help); return false; });
     const actionsGrid = document.createElement("div");
     actionsGrid.className = "persea-unified-sheet__grid";
-    actionsGrid.append(keys, imageTile, keyboardSettings, help, hideKeyboardTile);
+    actionsGrid.append(keys, imageTile, readerSplitTile, keyboardSettings, help, hideKeyboardTile);
     const scrollback = document.createElement("section"); scrollback.className = "persea-unified-sheet__scrollback";
     const scrollbackStatus = document.createElement("output"); scrollbackStatus.setAttribute("role", "status");
     const chooseHistory = (rows: ScrollbackRows, inherit: boolean): void => {
@@ -2170,7 +2247,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     document.addEventListener("pointerdown", onOutsidePointer, true); document.addEventListener("keydown", onEscape, true);
     this.cleanupListeners.push(() => document.removeEventListener("pointerdown", onOutsidePointer, true), () => document.removeEventListener("keydown", onEscape, true));
     const dock = document.createElement("div"); dock.className = "persea-unified-quick"; dock.append(sheet);
-    return Object.freeze({ dock, sheet, status, imageTile, hideKeyboardTile });
+    return Object.freeze({ dock, sheet, status, imageTile, readerSplitTile, hideKeyboardTile });
   }
 
   private createAliasEditor(): HTMLFormElement {
@@ -4217,6 +4294,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.claimIntent = true;
     this.closePresentationOverlays();
     this.exitSelectMode();
+    this.readerSplit.reset();
     this.endpointOperation += 1;
     this.takeoverController?.abort();
     this.takeoverController = undefined;
@@ -4253,6 +4331,9 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.resumeOffer = undefined;
     this.discardBacklogCoalesce();
     this.terminal.reset();
+    this.readerSplit.reset();
+    this.fitWidthChipDismissedKey = "";
+    this.fitWidthChip.hidden = true;
     this.applyScrollbackRows(value.historyRows ?? readTerminalScrollbackRows(this.scrollbackScope));
     // The transcript has just been cleared and the new session has not
     // committed anything yet, so the viewport is blank. Restore the same
@@ -4356,6 +4437,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.historyDrag = undefined;
     this.resetEvictionTracking();
     this.historyBackdrop.dispose();
+    this.readerSplit.dispose();
     this.clipboardPanel?.dispose();
     this.preferenceSubscription?.dispose();
     this.preferenceSubscription = undefined;
@@ -4372,6 +4454,8 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.setTypingPaused(false);
     if (this.toastTimer !== undefined) clearTimeout(this.toastTimer);
     if (this.reconcileFrame !== undefined) cancelAnimationFrame(this.reconcileFrame);
+    if (this.autoFitFrame !== undefined) cancelAnimationFrame(this.autoFitFrame);
+    this.autoFitFrame = undefined;
     this.cancelLiveScrollSync();
     this.lastQueuedWrite = undefined;
     this.resolveWriteDrainWaiters();
@@ -4547,6 +4631,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       if (this.prepared !== frame || this.closed) return;
       this.resetEvictionTracking();
       this.historyBackdrop.hide();
+      this.readerSplit.reset();
       this.terminal.reset();
       this.applyTerminalGeometry(frame.columns, frame.rows);
     });
@@ -5471,14 +5556,17 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     if (this.evictionMarker !== undefined) {
       const currentLine = this.evictionMarker.line;
       if (currentLine < 0) {
-        // Burst eviction past the marker or buffer clear: bump evictionOffset
-        // monotonically so cached row keys cannot collide with new lines.
+        // Burst eviction past the marker or buffer clear: exact row identity
+        // across the burst is lost, so bump evictionOffset monotonically,
+        // drop pre-burst selection anchors, and invalidate Reader cache.
         evicted = Math.max(1, this.evictionMarkerRow + 1);
         this.evictionOffset += evicted;
+        this.selectionAnchor = undefined;
         this.historyBackdrop.invalidate();
         this.evictionMarker.dispose();
         this.evictionMarker = undefined;
         this.evictionMarkerRow = -1;
+        this.readerSplit.handleEvictionOverflow();
       } else if (currentLine < this.evictionMarkerRow) {
         evicted = this.evictionMarkerRow - currentLine;
         this.evictionOffset += evicted;
@@ -5619,7 +5707,11 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     if (this.closed) return;
     const grid = this.measureGrid();
     if (grid === undefined) {
-      this.scheduleReconcile();
+      // Do not spin 60fps layout retries while detached/parked or zero-sized;
+      // ResizeObserver will reconcile once the host returns with nonzero bounds.
+      if (this.shell.isConnected && this.viewport.clientWidth > 0 && this.viewport.clientHeight > 0) {
+        this.scheduleReconcile();
+      }
       return;
     }
     this.pinXtermToLiveTail();
@@ -5718,11 +5810,82 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.viewport.scrollTop = Math.max(0, Math.min(maximumTop, targetTop));
     this.lastSyncedScrollTop = this.viewport.scrollTop;
     this.renderHistoryBackdrop();
+    this.updateFitWidthChip();
     if (metricsChanged) this.refreshGeometryAffordances();
+  }
+
+  toggleReaderSplit(): boolean {
+    return this.readerSplit.toggle();
+  }
+
+  isReaderSplitOpen(): boolean {
+    return this.readerSplit.open;
+  }
+
+  private readerSplitSyncState(): ReaderSplitSyncState | undefined {
+    if (this.closed) return undefined;
+    const cellHeight = this.cellHeightPixels || this.measureCellHeight() || 0;
+    const cellWidth = this.cellWidthPixels;
+    if (!(cellHeight > 0) || !(cellWidth > 0)) return undefined;
+    const theme = unifiedTheme(this.activeThemeID);
+    const xtermTheme = (this.terminal.options.theme ?? theme.xterm) as Readonly<Record<string, string | undefined>>;
+    return Object.freeze({
+      terminal: this.terminal,
+      cellHeight,
+      cellWidth,
+      gridWidthPx: this.lastHostWidth || this.host.style.width,
+      fontFamily: this.terminal.options.fontFamily ?? "ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace",
+      fontSizePx: this.renderedFontSize(),
+      letterSpacing: this.renderedLetterSpacing(),
+      background: xtermTheme.background ?? theme.background,
+      foreground: xtermTheme.foreground ?? theme.foreground,
+      selectionBackground: xtermTheme.selectionBackground ?? theme.selectionBackground,
+      evictionOffset: this.evictionOffset,
+      theme: xtermTheme,
+      themeKey: theme.id,
+      drawBoldBright: this.terminal.options.drawBoldTextInBrightColors !== false,
+    });
+  }
+
+  private syncReaderSplit(): void {
+    if (!this.readerSplit.open || this.closed) return;
+    const state = this.readerSplitSyncState();
+    if (state) this.readerSplit.sync(state);
+  }
+
+  // Strictly opt-in Fit width chip for narrow workspace cells clipping at the
+  // 9 px font floor. Never mutates tmux geometry automatically.
+  private updateFitWidthChip(): void {
+    if (this.closed || !this.options.workspaceCell || !this.committed || this.replaying || this.selectMode) {
+      this.fitWidthChip.hidden = true;
+      return;
+    }
+    const fontSize = this.renderedFontSize();
+    const clipsHorizontally = fontSize <= 9.05 && this.viewport.scrollWidth > this.viewport.clientWidth + 8;
+    if (!clipsHorizontally) {
+      this.fitWidthChip.hidden = true;
+      return;
+    }
+    const measuredCols = this.measureFitColumns();
+    const availability = this.geometryAvailability("fit_width", false, measuredCols);
+    if (!availability.enabled || measuredCols === undefined || measuredCols < 20 || measuredCols >= this.committedColumns) {
+      this.fitWidthChip.hidden = true;
+      return;
+    }
+    const dismissKey = `${this.committedColumns}:${measuredCols}`;
+    if (this.fitWidthChipDismissedKey === dismissKey) {
+      this.fitWidthChip.hidden = true;
+      return;
+    }
+    this.fitWidthChipAction.textContent = `Fit ${measuredCols} cols`;
+    this.fitWidthChipAction.title = `Rebuild session at ${measuredCols} columns to fit this pane (explicit resize)`;
+    this.fitWidthChipAction.setAttribute("aria-label", `Fit terminal width to ${measuredCols} columns`);
+    this.fitWidthChip.hidden = false;
   }
 
   private renderHistoryBackdrop(): void {
     if (this.closed) return;
+    this.syncReaderSplit();
     const buffer = this.terminal.buffer.active;
     if (buffer.type !== "normal" || this.syncedBaseY <= 0) {
       this.historyBackdrop.hide();
@@ -5780,6 +5943,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
         return;
       }
     }
+    this.syncReaderSplit();
     this.scheduleReconcile();
   }
 
@@ -5924,7 +6088,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.reconcileFrame = requestAnimationFrame(() => {
       this.reconcileFrame = undefined;
       if (this.closed || this.writesInFlight !== 0 || this.replaying || this.fitting) return;
-      const anchor = this.captureAnchor();
+      const anchor = this.captureResizeAnchor();
       this.syncNativeScroll(anchor.following, anchor);
     });
   }
@@ -5945,7 +6109,9 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       this.syncNativeScroll(this.normalAnchor.following, this.normalAnchor);
     }
     // Width refits are refused on the alternate screen.
+    this.syncReaderSplit();
     this.updateGeometryControl();
+    this.updateFitWidthChip();
   }
 
   private scrollToBottom(): void {
@@ -5960,16 +6126,44 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     return this.terminal.options.fontSize ?? UNIFIED_SEED_FONT_SIZE;
   }
 
+  // Coalesces high-frequency ResizeObserver deliveries (such as dragging a
+  // workspace divider across multiple panes) to at most one fitFont pass per
+  // animation frame.
+  private scheduleAutoFitFont(): void {
+    if (this.closed || !this.prepared || this.autoFitFrame !== undefined) return;
+    if (this.reconcileFrame !== undefined) {
+      cancelAnimationFrame(this.reconcileFrame);
+      this.reconcileFrame = undefined;
+    }
+    this.autoFitFrame = requestAnimationFrame(() => {
+      this.autoFitFrame = undefined;
+      this.autoFitFont();
+    });
+  }
+
+  // Captures the scroll anchor for a viewport resize (divider drag, window
+  // resize, or Reader Split toggle). When the operator was pinned to the live
+  // tail and has not scrolled away (`scrollTop` still equals our last synced
+  // position), preserve `following: true` so shrinking the viewport re-pins
+  // cleanly to the bottom instead of drifting into scrollback.
+  private captureResizeAnchor(): ScrollAnchor {
+    const captured = this.captureAnchor();
+    if (this.followingTail && Math.abs(this.viewport.scrollTop - this.lastSyncedScrollTop) <= 2) {
+      return { ...captured, following: true };
+    }
+    return captured;
+  }
+
   // The resize path. An explicit preference is not a starting point the
   // viewport may overrule, so a box change only re-anchors; auto refits.
   private autoFitFont(): void {
     if (this.closed || !this.prepared) return;
     if (this.fitting) {
-      requestAnimationFrame(() => this.autoFitFont());
+      this.scheduleAutoFitFont();
       return;
     }
     if (this.fontPreference !== null) {
-      this.applyFontSize(this.fontPreference, this.captureAnchor());
+      this.applyFontSize(this.fontPreference, this.captureResizeAnchor());
       return;
     }
     this.fitFont();
@@ -5980,6 +6174,10 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   // phone would pin 9px onto the same operator's desktop — and would leave no
   // way back from an explicit zoom.
   private requestAutoFont(): void {
+    if (this.autoFitFrame !== undefined) {
+      cancelAnimationFrame(this.autoFitFrame);
+      this.autoFitFrame = undefined;
+    }
     this.fontPreference = null;
     this.shell.dataset.fontBaseline = fontBaselineAttribute(null);
     this.autoFitFont();
@@ -5987,6 +6185,10 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   }
 
   private setFontSize(value: number): void {
+    if (this.autoFitFrame !== undefined) {
+      cancelAnimationFrame(this.autoFitFrame);
+      this.autoFitFrame = undefined;
+    }
     const next = Math.max(9, Math.min(24, Math.round(value)));
     this.fontPreference = next;
     this.shell.dataset.fontBaseline = fontBaselineAttribute(next);
@@ -6088,7 +6290,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     const availableWidth = Math.max(1, this.viewport.clientWidth - horizontalPadding);
     const availableHeight = Math.max(1, this.viewport.clientHeight - verticalPadding);
     const zoom = this.localZoomFactor();
-    const anchor = this.captureAnchor();
+    const anchor = this.captureResizeAnchor();
     // xterm rounds cell dimensions to device pixels, so scaling the current
     // grid by a ratio is neither exact nor repeatable. Its DOM renderer updates
     // dimensions synchronously on font changes. Search those actual bounds in

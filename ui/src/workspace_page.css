@@ -252,11 +252,15 @@ body.ws-document {
 .ws-workspace-header button:disabled { opacity: .48; cursor: not-allowed; }
 .ws-workspace-header button:focus-visible,
 .ws-workspace-header a:focus-visible { outline: 2px solid var(--ws-accent); outline-offset: 2px; }
-.ws-workspace-save-switch {
+.ws-workspace-save-switch,
+.ws-workspace-save-layout {
   border-color: var(--ws-ok-border);
   background: var(--ws-ok-bg);
   color: var(--ws-ok-fg);
   font-weight: 650;
+}
+.ws-workspace-revert-layout {
+  color: var(--ws-danger-fg);
 }
 .ws-workspace-notice {
   flex: 0 1 18rem;

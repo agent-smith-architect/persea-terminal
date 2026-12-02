@@ -17,8 +17,8 @@ import "./workspace.css";
 import { createFailureMessage, unifiedBlockedMessage, type UnifiedSessionProjection } from "./dashboard";
 import { UNIFIED_TAKEOVER_REASONS, boundedUnifiedReason, classifyUnifiedClose, unifiedCloseNotice, type UnifiedCloseClass, type UnifiedInventoryDetail } from "./unified_close_policy";
 import {
-  DIVIDER_NUDGE_STEP, dragDivider, leafEntries, normalizeWeights, nudgeDivider, pathLabel, splitChildSignatures, validateWorkspaceTree, workspaceRefusalMessage,
-  type NodePath, type OnMissing, type SplitDirection, type WorkspaceLeaf, type WorkspaceNode, type WorkspaceRefusal, type WorkspaceSplit,
+  DIVIDER_NUDGE_STEP, canMoveLeaf, dragDivider, leafEntries, legalDockZones, normalizeWeights, nudgeDivider, pathLabel, splitChildSignatures, validateWorkspaceTree, workspaceRefusalMessage,
+  type DockZone, type NodePath, type OnMissing, type SplitDirection, type WorkspaceLeaf, type WorkspaceNode, type WorkspaceRefusal, type WorkspaceSplit,
 } from "./workspace_model";
 
 // --- Per-pane state. Resolution states are workspace-owned;
@@ -221,8 +221,11 @@ export type WorkspaceWeightChange = Readonly<{
   weights: readonly number[];
 }>;
 
+export type WorkspaceTreeChangePhase = "move" | "commit";
+
 export type WorkspaceLayoutHandlers = Readonly<{
-  onTreeChange?: (tree: WorkspaceNode, cause: "divider_drag" | "divider_nudge" | "divider_key", change?: WorkspaceWeightChange) => void;
+  onTreeChange?: (tree: WorkspaceNode, cause: "divider_drag" | "divider_nudge" | "divider_key", change?: WorkspaceWeightChange, phase?: WorkspaceTreeChangePhase) => void;
+  onPaneDrop?: (fromKey: string, toKey: string, zone: DockZone) => void;
   onAffordance?: (cell: WorkspaceCell, affordance: PaneAffordance) => void;
   onCellRetired?: (cell: WorkspaceCell) => void;
 }>;
@@ -231,6 +234,7 @@ class CellView implements WorkspaceCell {
   readonly element = element("section", "ws-cell");
   readonly mount = element("div", "ws-cell__mount");
   private readonly header = element("div", "ws-cell__header");
+  private readonly dragGrip = element("button", "ws-cell__drag-grip", "⋮⋮");
   private readonly badge = element("span", "ws-cell__badge");
   private readonly slot = element("div", "ws-cell__state");
   private readonly headline = element("p", "ws-cell__state-headline");
@@ -240,6 +244,7 @@ class CellView implements WorkspaceCell {
   private readonly notice = element("aside", "ws-cell__notice");
   private readonly noticeBadge = element("span", "ws-cell__notice-badge");
   private readonly noticeDetail = element("p", "ws-cell__notice-detail");
+  private readonly dropOverlay = element("div", "ws-cell__drop-overlay");
   private readonly name = element("span", "ws-cell__name");
   private readonly hint = element("span", "ws-cell__hint");
   private readonly scope = element("span", "ws-cell__scope");
@@ -247,15 +252,24 @@ class CellView implements WorkspaceCell {
   private currentLeaf: WorkspaceLeaf;
   private current: PaneState = Object.freeze({ kind: "resolving" });
 
-  constructor(key: string, leaf: WorkspaceLeaf, private readonly onAffordance: (cell: WorkspaceCell, affordance: PaneAffordance) => void) {
+  constructor(
+    key: string,
+    leaf: WorkspaceLeaf,
+    private readonly onAffordance: (cell: WorkspaceCell, affordance: PaneAffordance) => void,
+    onGripPointerDown: (key: string, event: PointerEvent) => void,
+  ) {
     this.currentKey = key;
     this.currentLeaf = leaf;
     const { session } = this.currentLeaf;
     this.element.setAttribute("aria-label", `Pane ${session.name}`);
     this.element.dataset.wsSession = session.name;
+    this.dragGrip.type = "button";
+    this.dragGrip.tabIndex = -1;
+    this.dragGrip.title = "Drag to move or dock pane";
+    this.dragGrip.addEventListener("pointerdown", (event) => onGripPointerDown(this.currentKey, event));
     this.header.tabIndex = 0;
     this.header.setAttribute("aria-label", `Focus pane ${session.name}`);
-    this.header.append(this.name, this.hint, this.scope, this.badge);
+    this.header.append(this.dragGrip, this.name, this.hint, this.scope, this.badge);
     this.slot.setAttribute("role", "status");
     this.slot.setAttribute("aria-live", "polite");
     this.slot.append(this.headline, this.detail, this.code, this.actions);
@@ -265,9 +279,10 @@ class CellView implements WorkspaceCell {
     this.notice.setAttribute("aria-live", "polite");
     this.notice.hidden = true;
     this.notice.append(this.noticeBadge, this.noticeDetail);
+    this.dropOverlay.setAttribute("aria-hidden", "true");
     const body = element("div", "ws-cell__body");
     body.append(this.mount, this.slot, this.notice);
-    this.element.append(this.header, body);
+    this.element.append(this.header, body, this.dropOverlay);
     this.setLeaf(this.currentLeaf);
     this.setState(this.current);
   }
@@ -286,6 +301,7 @@ class CellView implements WorkspaceCell {
     this.element.setAttribute("aria-label", `Pane ${session.name}`);
     this.element.dataset.wsSession = session.name;
     this.header.setAttribute("aria-label", `Focus pane ${session.name}`);
+    this.dragGrip.setAttribute("aria-label", `Drag pane ${session.name} to move or dock`);
     this.name.textContent = session.name;
     this.hint.textContent = leaf.aliasHint ?? "";
     this.hint.hidden = leaf.aliasHint === undefined;
@@ -349,24 +365,51 @@ class CellView implements WorkspaceCell {
   }
 }
 
-// --- Dividers.
+// --- Dividers and pane docking drags.
 
-type DragState = Readonly<{ pointerId: number; path: NodePath; divider: number; before: HTMLElement; after: HTMLElement; size: number }>;
+type DragState = { pointerId: number; path: NodePath; divider: number; dividerElement: HTMLElement; before: HTMLElement; after: HTMLElement; size: number; moved: boolean };
+type PaneDragState = {
+  pointerId: number;
+  fromKey: string;
+  startX: number;
+  startY: number;
+  active: boolean;
+  targetKey?: string;
+  zone?: DockZone;
+};
+
+const PANE_DRAG_THRESHOLD_PX = 6;
+const DOCK_EDGE_BAND = 0.25;
 
 // --- The view.
 
 export class WorkspaceLayoutView {
   private readonly root = element("div", "ws-root");
   private readonly cells = new Map<string, CellView>();
+  private readonly parked = new Map<string, CellView>();
   private readonly splits = new Map<string, HTMLElement>();
   private current: WorkspaceNode;
   private drag: DragState | undefined;
+  private paneDrag: PaneDragState | undefined;
+  private lastPaneDragEndedAt = 0;
   // The presentation renderer stays interactive by default for its standalone
-  // harness/API. WorkspacePage explicitly seals it outside workspace edit mode.
+  // harness/API. WorkspacePage configures desktop/coarse posture explicitly.
   private editing = true;
+  private dividersInteractive = true;
+  private dockingEnabled = false;
   private disabledSplits: ReadonlySet<string> = new Set();
   private zoomed?: string;
   private readonly handlers: WorkspaceLayoutHandlers;
+  private readonly onWindowPointerMove = (event: PointerEvent): void => this.movePaneDrag(event);
+  private readonly onWindowPointerUp = (event: PointerEvent): void => this.finishPaneDrag(event, true);
+  private readonly onWindowPointerCancel = (event: PointerEvent): void => this.finishPaneDrag(event, false);
+  private readonly onWindowKeyDown = (event: KeyboardEvent): void => {
+    if (this.paneDrag && event.key === "Escape") {
+      event.preventDefault();
+      event.stopPropagation();
+      this.cancelPaneDrag();
+    }
+  };
 
   constructor(private readonly host: HTMLElement, tree: WorkspaceNode, handlers: WorkspaceLayoutHandlers = {}) {
     this.handlers = handlers;
@@ -374,6 +417,8 @@ export class WorkspaceLayoutView {
     this.root.setAttribute("role", "group");
     this.root.setAttribute("aria-label", "Workspace panes");
     this.root.dataset.wsEditing = "true";
+    this.root.dataset.wsDividers = "interactive";
+    this.root.dataset.wsDocking = "false";
     host.replaceChildren(this.root);
     this.update(tree);
   }
@@ -382,13 +427,31 @@ export class WorkspaceLayoutView {
   cell(key: string): WorkspaceCell | undefined { return this.cells.get(key); }
   allCells(): readonly WorkspaceCell[] { return [...this.cells.values()]; }
   zoomedKey(): string | undefined { return this.zoomed; }
+  hasParkedCell(key: string): boolean { return this.parked.has(key); }
+  parkedKeys(): readonly string[] { return [...this.parked.keys()]; }
+  recentlyDraggedPane(): boolean { return Date.now() - this.lastPaneDragEndedAt < 250; }
 
   setEditing(editing: boolean): void {
     this.editing = editing;
+    this.dividersInteractive = editing;
     if (editing && this.zoomed !== undefined) this.setZoomed(undefined);
     if (!editing) this.disabledSplits = new Set();
     this.root.dataset.wsEditing = editing ? "true" : "false";
+    this.root.dataset.wsDividers = this.dividersInteractive ? "interactive" : "locked";
     this.syncDividers();
+    this.syncDocking();
+  }
+
+  setDividersInteractive(interactive: boolean): void {
+    this.dividersInteractive = interactive;
+    this.root.dataset.wsDividers = interactive ? "interactive" : "locked";
+    this.syncDividers();
+  }
+
+  setDockingEnabled(enabled: boolean): void {
+    this.dockingEnabled = enabled;
+    if (!enabled) this.cancelPaneDrag();
+    this.syncDocking();
   }
 
   // Disables specific live split dividers whose structure diverged from a
@@ -404,11 +467,133 @@ export class WorkspaceLayoutView {
     const next = key !== undefined && this.cells.size > 1 && this.cells.has(key) ? key : undefined;
     if (this.zoomed === next) {
       this.applyZoom();
+      this.syncDocking();
       return this.zoomed !== undefined;
     }
+    if (next !== undefined) this.cancelPaneDrag();
     this.zoomed = next;
     this.applyZoom();
+    this.syncDocking();
     return this.zoomed !== undefined;
+  }
+
+  private syncDocking(): void {
+    const active = this.dockingEnabled && this.cells.size > 1 && this.zoomed === undefined;
+    this.root.dataset.wsDocking = active ? "true" : "false";
+  }
+
+  // Starts a pointer-driven 5-zone pane docking drag from either a cell's drag
+  // grip or a header pane pill. Captures on the stable `.ws-root` host once
+  // pointer movement crosses PANE_DRAG_THRESHOLD_PX so replaceable pills never
+  // drop capture mid-drag and plain clicks keep normal activation.
+  beginPaneDrag(fromKey: string, event: PointerEvent): void {
+    if (!this.dockingEnabled || this.cells.size <= 1 || this.zoomed !== undefined) return;
+    if (event.button !== 0 || !event.isPrimary || this.drag !== undefined || this.paneDrag !== undefined) return;
+    if (!this.cells.has(fromKey)) return;
+    this.paneDrag = {
+      pointerId: event.pointerId,
+      fromKey,
+      startX: event.clientX,
+      startY: event.clientY,
+      active: false,
+    };
+    window.addEventListener("pointermove", this.onWindowPointerMove, true);
+    window.addEventListener("pointerup", this.onWindowPointerUp, true);
+    window.addEventListener("pointercancel", this.onWindowPointerCancel, true);
+    window.addEventListener("keydown", this.onWindowKeyDown, true);
+  }
+
+  private movePaneDrag(event: PointerEvent): void {
+    const drag = this.paneDrag;
+    if (!drag || event.pointerId !== drag.pointerId) return;
+    if (!drag.active) {
+      if (Math.hypot(event.clientX - drag.startX, event.clientY - drag.startY) < PANE_DRAG_THRESHOLD_PX) return;
+      drag.active = true;
+      this.root.dataset.wsDragActive = "true";
+      const source = this.cells.get(drag.fromKey);
+      if (source) source.element.dataset.wsDragSource = "true";
+      for (const [key, cell] of this.cells) {
+        if (key === drag.fromKey) continue;
+        cell.element.dataset.wsLegalZones = legalDockZones(this.current, drag.fromKey, key).join(" ");
+      }
+      try { this.root.setPointerCapture(drag.pointerId); } catch { /* capture is best-effort for synthetic pointer streams */ }
+    }
+    event.preventDefault();
+    const hit = this.resolveDropTarget(drag.fromKey, event.clientX, event.clientY);
+    if (drag.targetKey === hit?.key && drag.zone === hit?.zone) return;
+    if (drag.targetKey) {
+      const prior = this.cells.get(drag.targetKey);
+      if (prior) delete prior.element.dataset.wsDropZone;
+    }
+    drag.targetKey = hit?.key;
+    drag.zone = hit?.zone;
+    if (hit) {
+      const target = this.cells.get(hit.key);
+      if (target) target.element.dataset.wsDropZone = hit.zone;
+    }
+  }
+
+  private resolveDropTarget(fromKey: string, clientX: number, clientY: number): Readonly<{ key: string; zone: DockZone }> | undefined {
+    for (const [key, cell] of this.cells) {
+      if (key === fromKey) continue;
+      const rect = cell.element.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) continue;
+      if (clientX < rect.left || clientX > rect.right || clientY < rect.top || clientY > rect.bottom) continue;
+      const rx = (clientX - rect.left) / rect.width;
+      const ry = (clientY - rect.top) / rect.height;
+      let preferred: DockZone;
+      if (rx >= DOCK_EDGE_BAND && rx <= 1 - DOCK_EDGE_BAND && ry >= DOCK_EDGE_BAND && ry <= 1 - DOCK_EDGE_BAND) {
+        preferred = "center";
+      } else {
+        const distances: Array<Readonly<{ zone: DockZone; dist: number }>> = [
+          { zone: "left", dist: rx },
+          { zone: "right", dist: 1 - rx },
+          { zone: "top", dist: ry },
+          { zone: "bottom", dist: 1 - ry },
+        ];
+        distances.sort((a, b) => a.dist - b.dist);
+        preferred = distances[0]!.zone;
+      }
+      if (canMoveLeaf(this.current, fromKey, key, preferred)) return { key, zone: preferred };
+      if (preferred !== "center" && canMoveLeaf(this.current, fromKey, key, "center")) return { key, zone: "center" };
+      return undefined;
+    }
+    return undefined;
+  }
+
+  private finishPaneDrag(event: PointerEvent, commit: boolean): void {
+    const drag = this.paneDrag;
+    if (!drag || event.pointerId !== drag.pointerId) return;
+    const active = drag.active;
+    const fromKey = drag.fromKey;
+    const targetKey = drag.targetKey;
+    const zone = drag.zone;
+    this.cancelPaneDrag();
+    if (active) {
+      this.lastPaneDragEndedAt = Date.now();
+      if (commit && targetKey && zone && canMoveLeaf(this.current, fromKey, targetKey, zone)) {
+        this.handlers.onPaneDrop?.(fromKey, targetKey, zone);
+      }
+    }
+  }
+
+  cancelPaneDrag(): void {
+    const drag = this.paneDrag;
+    if (!drag) return;
+    this.paneDrag = undefined;
+    window.removeEventListener("pointermove", this.onWindowPointerMove, true);
+    window.removeEventListener("pointerup", this.onWindowPointerUp, true);
+    window.removeEventListener("pointercancel", this.onWindowPointerCancel, true);
+    window.removeEventListener("keydown", this.onWindowKeyDown, true);
+    delete this.root.dataset.wsDragActive;
+    for (const cell of this.cells.values()) {
+      delete cell.element.dataset.wsDragSource;
+      delete cell.element.dataset.wsDropZone;
+      delete cell.element.dataset.wsLegalZones;
+    }
+    try {
+      if (this.root.hasPointerCapture(drag.pointerId)) this.root.releasePointerCapture(drag.pointerId);
+    } catch { /* ignore */ }
   }
 
   private applyZoom(): void {
@@ -442,7 +627,7 @@ export class WorkspaceLayoutView {
   private syncDividers(): void {
     for (const divider of Array.from(this.root.querySelectorAll<HTMLElement>(".ws-divider"))) {
       const splitPath = divider.dataset.wsSplit ?? "";
-      const interactive = this.editing && !this.disabledSplits.has(splitPath);
+      const interactive = this.dividersInteractive && !this.disabledSplits.has(splitPath);
       divider.dataset.wsDisabled = interactive ? "false" : "true";
       divider.setAttribute("role", interactive ? "separator" : "presentation");
       divider.tabIndex = interactive ? 0 : -1;
@@ -450,6 +635,33 @@ export class WorkspaceLayoutView {
         button.disabled = !interactive;
       }
     }
+  }
+
+  // Parks a live cell in a hidden tombstone map without firing onCellRetired so
+  // Undo / Revert / re-check can restore the exact cell, xterm, and WebSocket
+  // with zero reconnect. Caller enforces visible + connecting + parked <= PANE_CAP.
+  parkCell(key: string): boolean {
+    const cell = this.cells.get(key);
+    if (!cell) return false;
+    this.cells.delete(key);
+    cell.element.remove();
+    this.parked.set(key, cell);
+    if (this.zoomed === key) this.zoomed = undefined;
+    this.syncDocking();
+    return true;
+  }
+
+  retireParkedCell(key: string): boolean {
+    const cell = this.parked.get(key);
+    if (!cell) return false;
+    this.parked.delete(key);
+    this.handlers.onCellRetired?.(cell);
+    cell.element.remove();
+    return true;
+  }
+
+  retireAllParked(): void {
+    for (const key of Array.from(this.parked.keys())) this.retireParkedCell(key);
   }
 
   // Re-keys an existing mounted cell in place when a pane that already switched
@@ -514,6 +726,8 @@ export class WorkspaceLayoutView {
   update(tree: WorkspaceNode): void {
     const verdict = validateWorkspaceTree(tree);
     if (!verdict.ok) throw new Error(workspaceRefusalMessage(verdict.refusal));
+    this.cancelDividerDrag();
+    this.cancelPaneDrag();
     this.current = tree;
     const live = new Set(verdict.value.map((entry) => entry.key));
     for (const [key, cell] of this.cells) {
@@ -529,11 +743,15 @@ export class WorkspaceLayoutView {
     this.root.replaceChildren(this.build(tree, []));
     this.syncDividers();
     this.applyZoom();
+    this.syncDocking();
   }
 
   destroy(): void {
+    this.cancelDividerDrag();
+    this.cancelPaneDrag();
     for (const cell of this.cells.values()) this.handlers.onCellRetired?.(cell);
     this.cells.clear();
+    this.retireAllParked();
     this.splits.clear();
     this.root.remove();
   }
@@ -543,8 +761,20 @@ export class WorkspaceLayoutView {
       const key = JSON.stringify([node.session.realm, node.session.server, node.session.name]);
       let cell = this.cells.get(key);
       if (!cell) {
-        cell = new CellView(key, node, (target, affordance) => this.handlers.onAffordance?.(target, affordance));
-        this.cells.set(key, cell);
+        const restored = this.parked.get(key);
+        if (restored) {
+          this.parked.delete(key);
+          cell = restored;
+          this.cells.set(key, cell);
+        } else {
+          cell = new CellView(
+            key,
+            node,
+            (target, affordance) => this.handlers.onAffordance?.(target, affordance),
+            (fromKey, event) => this.beginPaneDrag(fromKey, event),
+          );
+          this.cells.set(key, cell);
+        }
       }
       cell.setLeaf(node);
       cell.element.classList.add("ws-track");
@@ -576,7 +806,7 @@ export class WorkspaceLayoutView {
   private divider(node: WorkspaceSplit, path: NodePath, index: number): HTMLElement {
     const divider = element("div", `ws-divider ws-divider--${node.direction}`);
     const splitPath = pathLabel(path);
-    const interactive = this.editing && !this.disabledSplits.has(splitPath);
+    const interactive = this.dividersInteractive && !this.disabledSplits.has(splitPath);
     divider.setAttribute("role", interactive ? "separator" : "presentation");
     divider.setAttribute("aria-orientation", node.direction === "row" ? "vertical" : "horizontal");
     divider.setAttribute("aria-valuemin", "1");
@@ -602,8 +832,9 @@ export class WorkspaceLayoutView {
     divider.addEventListener("pointermove", (event) => this.moveDrag(event));
     divider.addEventListener("pointerup", (event) => this.endDrag(event, divider));
     divider.addEventListener("pointercancel", (event) => this.endDrag(event, divider));
+    divider.addEventListener("lostpointercapture", (event) => this.endDrag(event, divider));
     divider.addEventListener("keydown", (event) => {
-      if (!this.editing || this.disabledSplits.has(splitPath)) return;
+      if (!this.dividersInteractive || this.disabledSplits.has(splitPath)) return;
       const backward = node.direction === "row" ? "ArrowLeft" : "ArrowUp";
       const forward = node.direction === "row" ? "ArrowRight" : "ArrowDown";
       if (event.key !== backward && event.key !== forward) return;
@@ -614,7 +845,7 @@ export class WorkspaceLayoutView {
   }
 
   private startDrag(event: PointerEvent, divider: HTMLElement, path: NodePath, index: number): void {
-    if (!this.editing || this.disabledSplits.has(pathLabel(path)) || event.button !== 0 || this.drag !== undefined) return;
+    if (!this.dividersInteractive || this.disabledSplits.has(pathLabel(path)) || event.button !== 0 || this.drag !== undefined) return;
     if (event.target instanceof HTMLElement && event.target.closest(".ws-divider__nudge")) return;
     const container = this.splits.get(pathLabel(path));
     if (!container) return;
@@ -624,7 +855,19 @@ export class WorkspaceLayoutView {
     event.preventDefault();
     divider.setPointerCapture(event.pointerId);
     divider.dataset.wsDragging = "true";
-    this.drag = Object.freeze({ pointerId: event.pointerId, path, divider: index, before, after, size: 8 });
+    this.drag = { pointerId: event.pointerId, path, divider: index, dividerElement: divider, before, after, size: 8, moved: false };
+  }
+
+  private cancelDividerDrag(): void {
+    const drag = this.drag;
+    if (!drag) return;
+    this.drag = undefined;
+    delete drag.dividerElement.dataset.wsDragging;
+    try {
+      if (drag.dividerElement.hasPointerCapture(drag.pointerId)) {
+        drag.dividerElement.releasePointerCapture(drag.pointerId);
+      }
+    } catch { /* ignore */ }
   }
 
   private moveDrag(event: PointerEvent): void {
@@ -641,7 +884,8 @@ export class WorkspaceLayoutView {
     const fraction = (position - start - drag.size / 2) / extent;
     const next = dragDivider(this.current, drag.path, drag.divider, fraction);
     if (!next.ok) return;
-    this.commit(next.value, drag.path, "divider_drag");
+    drag.moved = true;
+    this.commit(next.value, drag.path, "divider_drag", "move");
   }
 
   private endDrag(event: PointerEvent, divider: HTMLElement): void {
@@ -650,13 +894,25 @@ export class WorkspaceLayoutView {
     this.drag = undefined;
     delete divider.dataset.wsDragging;
     if (divider.hasPointerCapture(event.pointerId)) divider.releasePointerCapture(event.pointerId);
+    if (drag.moved) {
+      const split = this.findSplit(drag.path);
+      const change: WorkspaceWeightChange | undefined = split
+        ? Object.freeze({
+          path: Object.freeze([...drag.path]),
+          direction: split.direction,
+          childSignatures: splitChildSignatures(split),
+          weights: Object.freeze([...split.weights]),
+        })
+        : undefined;
+      this.handlers.onTreeChange?.(this.current, "divider_drag", change, "commit");
+    }
   }
 
   private nudge(path: NodePath, index: number, delta: number, cause: "divider_nudge" | "divider_key"): void {
-    if (!this.editing || this.disabledSplits.has(pathLabel(path))) return;
+    if (!this.dividersInteractive || this.disabledSplits.has(pathLabel(path))) return;
     const next = nudgeDivider(this.current, path, index, delta);
     if (!next.ok) return;
-    this.commit(next.value, path, cause);
+    this.commit(next.value, path, cause, "commit");
   }
 
   private findSplit(path: NodePath): WorkspaceSplit | undefined {
@@ -667,7 +923,7 @@ export class WorkspaceLayoutView {
 
   // Weight changes are applied in place (class swap on the split's tracks); no
   // cell is rebuilt, so a mounted terminal only sees its cell's box change.
-  private commit(tree: WorkspaceNode, path: NodePath, cause: "divider_drag" | "divider_nudge" | "divider_key"): void {
+  private commit(tree: WorkspaceNode, path: NodePath, cause: "divider_drag" | "divider_nudge" | "divider_key", phase: WorkspaceTreeChangePhase): void {
     this.current = tree;
     const split = this.findSplit(path);
     const container = this.splits.get(pathLabel(path));
@@ -680,7 +936,7 @@ export class WorkspaceLayoutView {
         weights: Object.freeze([...split.weights]),
       })
       : undefined;
-    this.handlers.onTreeChange?.(tree, cause, change);
+    this.handlers.onTreeChange?.(tree, cause, change, phase);
   }
 }
 
