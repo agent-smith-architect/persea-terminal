@@ -10,6 +10,11 @@ import {
   type SessionPreviewOutcome,
 } from "./terminal_preview";
 import { unifiedTheme, type UnifiedTheme } from "./unified_themes";
+import { unifiedAdoptURL } from "./terminal_adopt_url";
+import { workspaceURL } from "./workspace_url";
+import { renderWorkspaceDiagram } from "./workspace_diagram";
+import { leafEntries } from "./workspace_model";
+import type { WorkspaceRecord } from "./workspace_api";
 
 export function normalizeSessionFilter(query: string): string { return query.trim().toLowerCase(); }
 
@@ -204,6 +209,15 @@ export type SessionSwitcherViewOptions = Readonly<{
   interactionGeneration(): number;
   fetchPreview?: (session: DashboardSession, signal: AbortSignal) => Promise<SessionPreviewOutcome>;
   theme?: () => UnifiedTheme;
+  // Live incarnation keys currently open in sibling panes of the same
+  // workspace. Clicking one focuses the sibling pane rather than displacing its
+  // control lease, and its href targets a read-only observe mirror.
+  siblingLiveScopes?: () => ReadonlySet<string>;
+  focusSibling?: (session: DashboardSession) => void;
+  // Optional saved-workspace loader for the single-terminal Sessions |
+  // Workspaces view toggle. Loaded lazily when the operator switches to
+  // Workspaces so normal session switching incurs zero extra network traffic.
+  loadWorkspaces?: (signal: AbortSignal) => Promise<readonly WorkspaceRecord[]>;
 }>;
 
 let previewPanelSerial = 0;
@@ -242,7 +256,7 @@ function revealRow(row: HTMLElement, list: HTMLElement, surface: HTMLElement): v
 
 type RowEntry = {
   item: HTMLDivElement;
-  button: HTMLButtonElement;
+  button: HTMLAnchorElement;
   previewButton: HTMLButtonElement;
   previewPanel: HTMLDivElement;
   previewScreen: HTMLPreElement;
@@ -256,12 +270,50 @@ type RowEntry = {
   dispose(): void;
 };
 
+type WorkspaceItemEntry = {
+  link: HTMLAnchorElement;
+  dispose(): void;
+};
+
+function workspaceFreshness(record: WorkspaceRecord, inventory: SessionSwitcherInventory, nowMs: number): OutputFreshness {
+  let latest: number | undefined;
+  for (const entry of leafEntries(record.tree)) {
+    const match = inventory.sessions.find(
+      (session) => session.realm === entry.leaf.session.realm
+        && session.server === entry.leaf.session.server
+        && session.name === entry.leaf.session.name,
+    );
+    const known = knownOutputTime(match?.outputActivity, nowMs);
+    if (known !== undefined && (latest === undefined || known > latest)) latest = known;
+  }
+  return outputFreshness(latest, nowMs);
+}
+
+function workspaceMatchesFilter(record: WorkspaceRecord, query: string): boolean {
+  const normalized = normalizeSessionFilter(query);
+  if (normalized === "") return true;
+  if (record.name.toLowerCase().includes(normalized)) return true;
+  if (record.description && record.description.toLowerCase().includes(normalized)) return true;
+  return (record.tags ?? []).some((tag) => tag.toLowerCase().includes(normalized));
+}
+
 export class SessionSwitcherView {
   readonly search: HTMLInputElement;
   readonly sortButton: HTMLButtonElement;
   readonly refresh: HTMLButtonElement;
   private readonly sortLabel: HTMLSpanElement;
   private readonly list: HTMLDivElement;
+  private readonly workspaceList?: HTMLDivElement;
+  private readonly sessionsTab?: HTMLButtonElement;
+  private readonly workspacesTab?: HTMLButtonElement;
+  private viewMode: "sessions" | "workspaces" = "sessions";
+  private workspaces: readonly WorkspaceRecord[] = [];
+  private workspacesLoaded = false;
+  private workspacesLoading = false;
+  private workspacesError = "";
+  private workspacesAbort?: AbortController;
+  private workspacesGeneration = 0;
+  private readonly workspaceItemDisposers: (() => void)[] = [];
   // Set when the panel opens in Name sort. The first render that shows the
   // current session in a visible list brings it into view, once, so the
   // operator's own scrolling is kept. In Output sort, opening stays at top so
@@ -321,9 +373,42 @@ export class SessionSwitcherView {
     controls.className = "persea-session-switcher__controls";
     controls.append(this.search, this.sortButton, this.refresh);
     options.root.classList.add("persea-session-switcher");
-    options.root.append(controls, this.list);
+    if (options.loadWorkspaces) {
+      const modes = document.createElement("div");
+      modes.className = "persea-session-switcher__modes";
+      modes.setAttribute("role", "tablist");
+      modes.setAttribute("aria-label", "Switch list");
+      const sessionsTab = document.createElement("button");
+      sessionsTab.type = "button";
+      sessionsTab.className = "persea-session-switcher__mode";
+      sessionsTab.setAttribute("role", "tab");
+      sessionsTab.setAttribute("aria-selected", "true");
+      sessionsTab.textContent = "Sessions";
+      const workspacesTab = document.createElement("button");
+      workspacesTab.type = "button";
+      workspacesTab.className = "persea-session-switcher__mode";
+      workspacesTab.setAttribute("role", "tab");
+      workspacesTab.setAttribute("aria-selected", "false");
+      workspacesTab.textContent = "Workspaces";
+      modes.append(sessionsTab, workspacesTab);
+      this.sessionsTab = sessionsTab;
+      this.workspacesTab = workspacesTab;
+      const wsList = document.createElement("div");
+      wsList.className = "persea-session-switcher__workspaces";
+      wsList.setAttribute("aria-label", "Saved workspaces");
+      wsList.hidden = true;
+      this.workspaceList = wsList;
+      this.cleanup.push(
+        bindTapActivation(sessionsTab, () => this.setViewMode("sessions"), () => undefined, () => sessionsTab.isConnected, this.options.interactionGeneration),
+        bindTapActivation(workspacesTab, () => this.setViewMode("workspaces"), () => undefined, () => workspacesTab.isConnected, this.options.interactionGeneration),
+      );
+      options.root.append(modes, controls, this.list, wsList);
+    } else {
+      options.root.append(controls, this.list);
+    }
     const onSearchInput = (): void => {
-      this.render();
+      if (this.viewMode === "workspaces") this.renderWorkspaces();
+      else this.render();
     };
     const onSearchKeydown = (event: KeyboardEvent): void => {
       if (
@@ -338,10 +423,21 @@ export class SessionSwitcherView {
         || event.keyCode === 229
       ) return;
       if (normalizeSessionFilter(this.search.value) === "") return;
+      if (this.viewMode === "workspaces") {
+        const matches = this.workspaces.filter((record) => workspaceMatchesFilter(record, this.search.value));
+        if (matches.length !== 1) return;
+        event.preventDefault();
+        window.location.assign(workspaceURL(window.location.href, matches[0]!.name));
+        return;
+      }
       const target = soleSelectableSwitchTarget(this.rows());
       if (!target) return;
       event.preventDefault();
-      this.options.select(target);
+      if (this.options.siblingLiveScopes?.().has(target.draftScope) && this.options.focusSibling) {
+        this.options.focusSibling(target);
+      } else {
+        this.options.select(target);
+      }
     };
     this.search.addEventListener("input", onSearchInput);
     this.search.addEventListener("keydown", onSearchKeydown);
@@ -349,6 +445,140 @@ export class SessionSwitcherView {
       () => this.search.removeEventListener("input", onSearchInput),
       () => this.search.removeEventListener("keydown", onSearchKeydown),
     );
+  }
+
+  setViewMode(mode: "sessions" | "workspaces"): void {
+    if (!this.workspaceList || !this.sessionsTab || !this.workspacesTab) return;
+    if (this.viewMode === mode) return;
+    this.viewMode = mode;
+    const isWorkspaces = mode === "workspaces";
+    this.sessionsTab.setAttribute("aria-selected", String(!isWorkspaces));
+    this.workspacesTab.setAttribute("aria-selected", String(isWorkspaces));
+    this.list.hidden = isWorkspaces;
+    this.workspaceList.hidden = !isWorkspaces;
+    this.sortButton.hidden = isWorkspaces;
+    this.search.placeholder = isWorkspaces ? "Search workspaces" : "Search sessions";
+    this.search.setAttribute("aria-label", isWorkspaces ? "Search workspaces" : "Search sessions");
+    this.refresh.title = isWorkspaces ? "Refresh workspaces" : "Refresh sessions";
+    this.refresh.setAttribute("aria-label", isWorkspaces ? "Refresh workspaces" : "Refresh sessions");
+    if (isWorkspaces) {
+      this.closePreview();
+      if (!this.workspacesLoaded && !this.workspacesLoading) void this.loadWorkspaces(false);
+      else this.renderWorkspaces();
+    } else {
+      this.render();
+    }
+  }
+
+  refreshWorkspacesIfVisible(): boolean {
+    if (this.viewMode !== "workspaces" || !this.options.loadWorkspaces) return false;
+    void this.loadWorkspaces(true);
+    return true;
+  }
+
+  private async loadWorkspaces(force: boolean): Promise<void> {
+    if (!this.options.loadWorkspaces) return;
+    if (this.workspacesLoading && !force) return;
+    this.workspacesAbort?.abort();
+    const controller = new AbortController();
+    this.workspacesAbort = controller;
+    const generation = ++this.workspacesGeneration;
+    this.workspacesLoading = true;
+    this.workspacesError = "";
+    this.renderWorkspaces();
+    try {
+      const records = await this.options.loadWorkspaces(controller.signal);
+      if (controller.signal.aborted || generation !== this.workspacesGeneration) return;
+      this.workspaces = records;
+      this.workspacesLoaded = true;
+      this.workspacesError = "";
+    } catch {
+      if (controller.signal.aborted || generation !== this.workspacesGeneration) return;
+      this.workspacesError = "Workspaces could not be loaded right now.";
+    } finally {
+      if (generation === this.workspacesGeneration) {
+        if (this.workspacesAbort === controller) this.workspacesAbort = undefined;
+        this.workspacesLoading = false;
+        this.renderWorkspaces();
+      }
+    }
+  }
+
+  private renderWorkspaces(): void {
+    const container = this.workspaceList;
+    if (!container) return;
+    for (const dispose of this.workspaceItemDisposers.splice(0)) dispose();
+    if (this.workspacesLoading && !this.workspacesLoaded) {
+      const loading = document.createElement("p");
+      loading.className = "persea-session-switcher__empty";
+      loading.setAttribute("role", "status");
+      loading.textContent = "Loading workspaces…";
+      container.replaceChildren(loading);
+      return;
+    }
+    if (this.workspacesError !== "" && !this.workspacesLoaded) {
+      const err = document.createElement("p");
+      err.className = "persea-session-switcher__empty";
+      err.setAttribute("role", "status");
+      err.textContent = this.workspacesError;
+      container.replaceChildren(err);
+      return;
+    }
+    const filtered = this.workspaces.filter((record) => workspaceMatchesFilter(record, this.search.value));
+    if (filtered.length === 0) {
+      const empty = document.createElement("p");
+      empty.className = "persea-session-switcher__empty";
+      empty.setAttribute("role", "status");
+      empty.textContent = this.workspaces.length === 0 ? "No saved workspaces yet" : "No matching workspaces";
+      container.replaceChildren(empty);
+      return;
+    }
+    const nowMs = Date.now();
+    const nodes: HTMLElement[] = [];
+    for (const record of filtered) {
+      let href: string;
+      try {
+        href = workspaceURL(window.location.href, record.name);
+      } catch {
+        continue;
+      }
+      const link = document.createElement("a");
+      link.className = "persea-session-switcher__workspace";
+      link.href = href;
+      const paneCount = leafEntries(record.tree).length;
+      const freshness = workspaceFreshness(record, this.inventory, nowMs);
+      link.setAttribute("aria-label", `Open workspace ${record.name} (${paneCount} ${paneCount === 1 ? "pane" : "panes"})`);
+      const diagramWrap = document.createElement("span");
+      diagramWrap.className = "persea-session-switcher__workspace-diagram";
+      diagramWrap.append(renderWorkspaceDiagram(record.tree));
+      const body = document.createElement("span");
+      body.className = "persea-session-switcher__workspace-body";
+      const heading = document.createElement("span");
+      heading.className = "persea-session-switcher__workspace-name";
+      const dot = document.createElement("span");
+      dot.className = "persea-session-switcher__workspace-dot";
+      dot.dataset.freshness = freshness;
+      dot.setAttribute("aria-hidden", "true");
+      const title = document.createElement("span");
+      title.className = "persea-session-switcher__workspace-title";
+      title.textContent = record.name;
+      heading.append(dot, title);
+      const meta = document.createElement("span");
+      meta.className = "persea-session-switcher__workspace-meta";
+      const tagSummary = record.tags && record.tags.length > 0 ? ` · ${record.tags.join(", ")}` : "";
+      meta.textContent = `${paneCount} ${paneCount === 1 ? "pane" : "panes"}${tagSummary}`;
+      body.append(heading, meta);
+      link.append(diagramWrap, body);
+      const item: WorkspaceItemEntry = {
+        link,
+        dispose: bindTapActivation(link, (event) => {
+          if (event.isTrusted) window.location.assign(href);
+        }, () => undefined, () => link.isConnected, this.options.interactionGeneration),
+      };
+      this.workspaceItemDisposers.push(item.dispose);
+      nodes.push(link);
+    }
+    container.replaceChildren(...nodes);
   }
 
   private currentTheme(): UnifiedTheme {
@@ -401,7 +631,10 @@ export class SessionSwitcherView {
         this.previewErrors.delete(session.draftScope);
       }
     }
-    preserveFocus(() => this.render());
+    preserveFocus(() => {
+      this.render();
+      if (this.viewMode === "workspaces") this.renderWorkspaces();
+    });
     if (this.popoverOpen && this.pinnedOrder === undefined && inventory.sessions.length > 0) {
       this.capturePinnedOrder();
     }
@@ -444,10 +677,15 @@ export class SessionSwitcherView {
     this.closePreview();
     this.previewSnapshots.clear();
     this.previewErrors.clear();
+    this.workspacesAbort?.abort();
+    this.workspacesAbort = undefined;
+    this.workspacesLoading = false;
+    if (this.viewMode === "workspaces") this.setViewMode("sessions");
   }
 
   dispose(): void {
     this.onClose();
+    for (const dispose of this.workspaceItemDisposers.splice(0)) dispose();
     for (const dispose of this.cleanup.splice(0)) dispose();
     for (const entry of this.rowNodes.values()) entry.dispose();
     this.rowNodes.clear();
@@ -462,7 +700,8 @@ export class SessionSwitcherView {
     }
     if (this.search.value !== "") {
       this.search.value = "";
-      this.render();
+      if (this.viewMode === "workspaces") this.renderWorkspaces();
+      else this.render();
       return true;
     }
     return false;
@@ -661,8 +900,7 @@ export class SessionSwitcherView {
         const itemBar = document.createElement("div");
         itemBar.className = "persea-session-switcher__item-bar";
 
-        const button = document.createElement("button");
-        button.type = "button";
+        const button = document.createElement("a");
         button.className = "persea-session-switcher__row";
         // An alias is the label the operator chose, so it leads; the tmux name
         // follows it in a code face. Without an alias the tmux name leads.
@@ -683,7 +921,11 @@ export class SessionSwitcherView {
         const currentChip = document.createElement("span");
         currentChip.className = "persea-session-switcher__current";
         currentChip.textContent = "Current";
-        badges.append(activity, currentChip);
+        const siblingChip = document.createElement("span");
+        siblingChip.className = "persea-session-switcher__sibling";
+        siblingChip.textContent = "In pane";
+        siblingChip.hidden = true;
+        badges.append(activity, currentChip, siblingChip);
         name.append(star, alias, sessionName, badges);
         const meta = document.createElement("span");
         meta.className = "persea-session-switcher__meta";
@@ -727,8 +969,13 @@ export class SessionSwitcherView {
 
         let current = row;
         const disposeSwitch = bindTapActivation(button, () => {
-          if (!button.disabled) this.options.select(current.session);
-        }, () => undefined, () => !button.disabled && button.isConnected, this.options.interactionGeneration);
+          if (!current.selectable || current.current) return;
+          if (this.options.siblingLiveScopes?.().has(current.session.draftScope) && this.options.focusSibling) {
+            this.options.focusSibling(current.session);
+            return;
+          }
+          this.options.select(current.session);
+        }, () => undefined, () => current.selectable && !current.current && button.isConnected, this.options.interactionGeneration);
         const disposePreview = bindTapActivation(previewButton, () => {
           if (!previewButton.hidden) this.togglePreview(current.session);
         }, () => undefined, () => !previewButton.hidden && previewButton.isConnected, this.options.interactionGeneration);
@@ -748,14 +995,29 @@ export class SessionSwitcherView {
           currentRow: () => current,
           update: (next) => {
             current = next;
-            button.disabled = !next.selectable || next.current;
+            const siblingLive = !next.current && this.options.siblingLiveScopes?.().has(next.session.draftScope) === true;
+            const blocked = !next.selectable;
+            if (blocked) {
+              button.removeAttribute("href");
+              button.setAttribute("aria-disabled", "true");
+            } else {
+              button.href = unifiedAdoptURL(
+                window.location.href,
+                next.session,
+                undefined,
+                next.current || siblingLive ? "observe" : "control",
+              );
+              button.removeAttribute("aria-disabled");
+            }
             button.dataset.current = String(next.current);
+            button.dataset.siblingLive = String(siblingLive);
             button.dataset.favorite = String(next.favorite);
             button.setAttribute("aria-current", next.current ? "true" : "false");
             button.dataset.state = next.session.unified?.state ?? "unavailable";
-            button.setAttribute("aria-label", `${next.current ? "Current session " : "Switch to "}${next.session.name}${next.primaryAlias ? ` · ${next.primaryAlias}` : ""}${next.favorite ? " · Favorite" : ""}`);
+            button.setAttribute("aria-label", `${next.current ? "Current session " : siblingLive ? "Focus pane " : "Switch to "}${next.session.name}${next.primaryAlias ? ` · ${next.primaryAlias}` : ""}${next.favorite ? " · Favorite" : ""}`);
             button.dataset.alias = String(next.primaryAlias !== "");
-            button.title = `${next.commandLabel ? `${next.commandLabel} · ` : ""}${next.geometryLabel} · ${next.attachmentLabel} · ${next.statusLabel}`;
+            const linkHint = blocked ? "" : next.current || siblingLive ? " · Right-click to open read-only mirror" : " · Right-click to open in new window";
+            button.title = `${next.commandLabel ? `${next.commandLabel} · ` : ""}${next.geometryLabel} · ${next.attachmentLabel} · ${next.statusLabel}${linkHint}`;
             star.hidden = !next.favorite;
             sessionName.textContent = next.session.name; sessionName.title = next.session.name;
             alias.textContent = next.primaryAlias; alias.title = next.primaryAlias; alias.hidden = !next.primaryAlias;
@@ -764,7 +1026,8 @@ export class SessionSwitcherView {
             activity.title = next.activityLabel;
             activity.hidden = next.compactActivityLabel === "";
             currentChip.hidden = !next.current;
-            badges.hidden = activity.hidden && currentChip.hidden;
+            siblingChip.hidden = !siblingLive;
+            badges.hidden = activity.hidden && currentChip.hidden && siblingChip.hidden;
             meta.hidden = next.selectable;
             meta.textContent = next.selectable ? "" : next.reason;
             previewButton.hidden = next.current || this.options.fetchPreview === undefined;
@@ -798,7 +1061,8 @@ export class SessionSwitcherView {
         if (this.openPreviewScope === key) this.closePreview();
         this.previewSnapshots.delete(key);
         this.previewErrors.delete(key);
-        entry.button.disabled = true;
+        entry.button.removeAttribute("href");
+        entry.button.setAttribute("aria-disabled", "true");
         entry.dispose();
         this.rowNodes.delete(key);
       }

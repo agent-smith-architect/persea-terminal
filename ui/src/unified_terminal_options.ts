@@ -7,6 +7,7 @@ import type { OperatorPreferencePort } from "./operator_preferences";
 import type { CommitFocusContext } from "./unified_focus_claim";
 import type { SessionSwitcherInventory } from "./session_switcher";
 import type { DashboardSession } from "./dashboard";
+import type { WorkspaceRecord } from "./workspace_api";
 import type { WidthRefitAttempt } from "./unified_terminal_geometry_types";
 
 // The slice of VisualViewport the page consumes. Injected so a harness can
@@ -63,6 +64,24 @@ export type UnifiedTerminalPageOptions = Readonly<{
   // session (given the last prepared source when one exists) which the page
   // hands to its port. Present only in control mode.
   takeControl?(source: string | undefined, signal: AbortSignal): Promise<Readonly<{ url: string; protocols: readonly string[] }>>;
+  // Whether initial attachment carries explicit operator intent to auto-claim
+  // an active lease held elsewhere. Defaults to true for trusted in-document
+  // opens; passive handle-free arrivals pass false so an active controller is
+  // never displaced without an explicit confirmation.
+  initialClaimIntent?: boolean;
+  // Transition from a lease_held / control_displaced notice into a fresh
+  // read-only observe attachment (minting a fresh observe handle from
+  // inventory rather than reusing a consumed control handle).
+  watchReadOnly?: Readonly<{
+    href(): string;
+    activate(): Promise<void> | void;
+  }>;
+  // Transition from a read-only observe page into an explicit control
+  // attachment (minting a fresh control handle with claimIntent = true).
+  switchToControl?: Readonly<{
+    href(): string;
+    activate(): Promise<void> | void;
+  }>;
   // First COMMIT of this page's lifetime; the app clears its one-shot
   // takeover offer here, mirroring the legacy page.
   onFirstCommit?(): void;
@@ -81,6 +100,9 @@ export type UnifiedTerminalPageOptions = Readonly<{
     inventory(refresh: boolean, signal: AbortSignal, readAfter?: number): Promise<SessionSwitcherInventory>;
     blockedMessage(session: DashboardSession): string;
     select(session: DashboardSession): Promise<Readonly<{ ok: boolean; message: string }>>;
+    siblingLiveScopes?(): ReadonlySet<string>;
+    focusSibling?(session: DashboardSession): void;
+    loadWorkspaces?(signal: AbortSignal): Promise<readonly WorkspaceRecord[]>;
   }>;
   // Focus-claim policy consulted on every COMMIT, AFTER the MODE_REQUEST has
   // been sent (that order is load-bearing, abd2dce) and only for the one

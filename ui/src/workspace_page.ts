@@ -18,7 +18,8 @@ import { installTapFeedback } from "./tap_feedback";
 import { boundedFetch, RequestTimeoutError } from "./bounded_fetch";
 import "./workspace_page.css";
 import { refreshCSRFToken } from "./csrf_refresh";
-import { filterSessionList, unifiedBlockedMessage, unifiedTerminalURL, type DashboardInventory, type DashboardSession, type HistoryChoice } from "./dashboard";
+import { authorityFromDraftScope, filterSessionList, unifiedBlockedMessage, unifiedTerminalURL, type DashboardInventory, type DashboardSession, type HistoryChoice } from "./dashboard";
+import { outputFreshness, type OutputFreshness } from "./session_switcher";
 import { ADOPTION_HISTORY_ROWS, readScrollbackRows, readTerminalScrollbackRows } from "./scrollback_preferences";
 import { stageSessionAttachment } from "./image_staging_client";
 import { SnippetService, deviceOrigin } from "./snippet_client";
@@ -230,58 +231,116 @@ export async function bootWorkspace(options: WorkspaceBootOptions): Promise<void
   const win = options.win ?? window;
   const { root, styleNonce } = options;
   document.body.classList.add("ws-document");
-  const verdict = parseWorkspaceLocation(win.location);
-  if (!verdict.ok) {
-    // A typed refusal, rendered in place. Never a redirect and never the
-    // terminal self-heal (FW-R cases c/d). Zero preference or inventory reads.
-    renderWorkspaceUnavailable(root, workspaceRouteNotice(verdict.refusal));
-    return;
-  }
-  const name = verdict.name;
-  const posture = workspacePosture(stablePostureEnvironment(win));
-  const inventory = new WorkspaceInventory();
-  const workspaceAPI = new WorkspaceAPI();
-  // The saved workspaces, the session list and the appearance preferences are
-  // independent reads: start them together, so a slow link pays one round trip
-  // instead of three. On phone posture, apply the cached theme synchronously
-  // without issuing an extra network request.
-  const listing = workspaceAPI.list();
-  const reading = inventory.snapshot(undefined, -1);
-  reading.catch(() => undefined);
-  const preferences = new OperatorPreferencesService();
-  applyWorkspaceTheme(preferences.snapshot().preferences.theme);
+
+  let hostGeneration = 0;
+  let activePage: WorkspacePage | undefined;
   let bootPrefSub: OperatorPreferenceSubscription | undefined;
-  if (posture !== "phone") {
-    bootPrefSub = preferences.subscribe((snap) => applyWorkspaceTheme(snap.preferences.theme));
-    void preferences.load();
-  }
-  let record: WorkspaceRecord;
-  try {
-    const list = await listing;
-    const match = list.items.filter((candidate) => candidate.name === name);
-    if (match.length !== 1) throw new WorkspaceAPIError(match.length === 0 ? "not_found" : "unavailable", match.length === 0 ? 404 : 503);
-    record = match[0]!;
-  } catch (error) {
-    renderWorkspaceUnavailable(root, workspaceAPIMessage(error));
-    return;
-  }
-  // The durable record is the sole workspace authority. A same-name ephemeral
-  // arrangement is deliberately not read, merged or deleted here.
-  const arrangement = record.tree;
-  let snapshot: InventorySnapshot;
-  try {
-    snapshot = await reading;
-  } catch {
-    renderWorkspaceUnavailable(root, Object.freeze({ headline: "This workspace cannot be opened", detail: "The current sessions could not be read. Retry from the dashboard.", code: "inventory_unavailable" }));
-    return;
-  }
-  if (posture === "phone") {
-    renderPhone(root, record.name, arrangement, snapshot, win);
-    return;
-  }
-  bootPrefSub?.dispose();
-  const page = new WorkspacePage({ root, styleNonce, name: record.name, win, inventory, preferences, historyRows: options.historyRows ?? readScrollbackRows(), record, workspaceAPI });
-  page.landing(arrangement, snapshot);
+  let lastHandledHref = win.location.href;
+
+  const updateLocation = (url: string, mode: "push" | "replace"): void => {
+    if (mode === "push") win.history.pushState(win.history.state, "", url);
+    else win.history.replaceState(win.history.state, "", url);
+    lastHandledHref = win.location.href;
+  };
+
+  const loadCurrentLocation = async (): Promise<void> => {
+    const gen = ++hostGeneration;
+    bootPrefSub?.dispose();
+    bootPrefSub = undefined;
+    if (activePage) {
+      activePage.teardown("destroyed");
+      activePage = undefined;
+    }
+    root.classList.remove("ws-document__root");
+    const verdict = parseWorkspaceLocation(win.location);
+    if (!verdict.ok) {
+      // A typed refusal, rendered in place. Never a redirect and never the
+      // terminal self-heal (FW-R cases c/d). Zero preference or inventory reads.
+      renderWorkspaceUnavailable(root, workspaceRouteNotice(verdict.refusal));
+      return;
+    }
+    const name = verdict.name;
+    const posture = workspacePosture(stablePostureEnvironment(win));
+    const inventory = new WorkspaceInventory();
+    const workspaceAPI = new WorkspaceAPI();
+    // The saved workspaces, the session list and the appearance preferences are
+    // independent reads: start them together, so a slow link pays one round trip
+    // instead of three. On phone posture, apply the cached theme synchronously
+    // without issuing an extra network request.
+    const listing = workspaceAPI.list();
+    const reading = inventory.snapshot(undefined, -1);
+    reading.catch(() => undefined);
+    const preferences = new OperatorPreferencesService();
+    applyWorkspaceTheme(preferences.snapshot().preferences.theme);
+    if (posture !== "phone") {
+      bootPrefSub = preferences.subscribe((snap) => applyWorkspaceTheme(snap.preferences.theme));
+      void preferences.load();
+    }
+    let allWorkspaces: readonly WorkspaceRecord[];
+    let record: WorkspaceRecord;
+    try {
+      const list = await listing;
+      if (gen !== hostGeneration) return;
+      allWorkspaces = list.items;
+      const match = list.items.filter((candidate) => candidate.name === name);
+      if (match.length !== 1) throw new WorkspaceAPIError(match.length === 0 ? "not_found" : "unavailable", match.length === 0 ? 404 : 503);
+      record = match[0]!;
+    } catch (error) {
+      if (gen !== hostGeneration) return;
+      bootPrefSub?.dispose();
+      bootPrefSub = undefined;
+      renderWorkspaceUnavailable(root, workspaceAPIMessage(error));
+      return;
+    }
+    // The durable record is the sole workspace authority. A same-name ephemeral
+    // arrangement is deliberately not read, merged or deleted here.
+    const arrangement = record.tree;
+    let snapshot: InventorySnapshot;
+    try {
+      snapshot = await reading;
+      if (gen !== hostGeneration) return;
+    } catch {
+      if (gen !== hostGeneration) return;
+      bootPrefSub?.dispose();
+      bootPrefSub = undefined;
+      renderWorkspaceUnavailable(root, Object.freeze({ headline: "This workspace cannot be opened", detail: "The current sessions could not be read. Retry from the dashboard.", code: "inventory_unavailable" }));
+      return;
+    }
+    if (posture === "phone") {
+      renderPhone(root, record.name, arrangement, snapshot, win);
+      return;
+    }
+    bootPrefSub?.dispose();
+    bootPrefSub = undefined;
+    const page = new WorkspacePage({
+      root,
+      styleNonce,
+      name: record.name,
+      win,
+      inventory,
+      preferences,
+      historyRows: options.historyRows ?? readScrollbackRows(),
+      record,
+      workspaceAPI,
+      initialWorkspaces: allWorkspaces,
+      onNavigateURL: updateLocation,
+    });
+    activePage = page;
+    page.landing(arrangement, snapshot);
+  };
+
+  // Bare URL hash edits and browser Back/Forward always cancel any in-flight
+  // workspace transition, tear down departed panes cleanly, and render the
+  // destination workspace's honest landing card (never auto-attaching).
+  const onExternalLocation = (): void => {
+    if (win.location.href === lastHandledHref) return;
+    lastHandledHref = win.location.href;
+    void loadCurrentLocation();
+  };
+  win.addEventListener("hashchange", onExternalLocation);
+  win.addEventListener("popstate", onExternalLocation);
+
+  await loadCurrentLocation();
 }
 
 // The honest phone-class state: the workspace name, the
@@ -333,6 +392,8 @@ export type WorkspacePageOptions = Readonly<{
   record?: WorkspaceRecord;
   workspaceAPI?: WorkspaceAPI;
   preferences?: OperatorPreferencesService;
+  initialWorkspaces?: readonly WorkspaceRecord[];
+  onNavigateURL?: (url: string, mode: "push" | "replace") => void;
 }>;
 
 const ADOPT_MAX_ATTEMPTS = 6;
@@ -357,6 +418,15 @@ export class WorkspacePage {
   // Construction is inert — nothing is read until a pane opens a list.
   private readonly snippets: SnippetService;
   private record?: WorkspaceRecord;
+  private workspaceName: string;
+  private workspacesList: readonly WorkspaceRecord[];
+  private navigationGeneration = 0;
+  private switcherOpen = false;
+  private switcherTrigger?: HTMLButtonElement;
+  private switcherMenu?: HTMLElement;
+  private switcherSearch?: HTMLInputElement;
+  private switcherList?: HTMLElement;
+  private quickLinks?: HTMLElement;
   private draft?: WorkspaceNode;
   private draftName?: string;
   private draftDescription?: string;
@@ -383,6 +453,16 @@ export class WorkspacePage {
   private shortcutActive = false;
   private readonly onWindowKeyDown = (event: KeyboardEvent): void => this.handleCaptureKeyDown(event);
   private readonly onWindowKeyUp = (event: KeyboardEvent): void => this.handleCaptureKeyUp(event);
+  private readonly onDocumentPointerDown = (event: PointerEvent): void => this.handleOutsidePointerDown(event);
+  private readonly onDocumentEscapeKeyDown = (event: KeyboardEvent): void => this.handleSwitcherEscapeKeyDown(event);
+  private readonly onRootFocusIn = (event: FocusEvent): void => this.onFocusIn(event);
+  private readonly onWindowPageHide = (event: PageTransitionEvent): void => {
+    if (event.persisted) this.suspend();
+    else this.teardown("page_hidden");
+  };
+  private readonly onWindowPageShow = (event: PageTransitionEvent): void => {
+    if (event.persisted) this.resume();
+  };
   private readonly onVisibilityChange = (): void => {
     if (!this.torndown && this.win.document.visibilityState === "visible") void this.refreshPresentation();
   };
@@ -391,6 +471,8 @@ export class WorkspacePage {
     this.root = options.root;
     this.win = options.win;
     this.inventory = options.inventory;
+    this.workspaceName = options.name;
+    this.workspacesList = options.initialWorkspaces ?? (options.record ? [options.record] : []);
     this.snippets = new SnippetService({
       origin: deviceOrigin(options.win),
       ...(typeof navigator !== "undefined" && navigator.clipboard ? { clipboard: navigator.clipboard } : {}),
@@ -624,8 +706,30 @@ export class WorkspacePage {
     this.root.classList.add("ws-document__root");
     const layoutHost = element("main", "ws-layout-host");
     if (this.record && this.options.workspaceAPI) {
+      this.win.document.title = `${this.record.name} · Persea Terminal`;
       const header = element("header", "ws-workspace-header");
-      this.workspaceTitle = element("h1", "ws-workspace-title", this.record.name);
+      const heading = element("h1", "ws-workspace-heading");
+      const switcherTrigger = element("button", "ws-workspace-switcher__trigger");
+      switcherTrigger.type = "button";
+      switcherTrigger.setAttribute("aria-haspopup", "dialog");
+      switcherTrigger.setAttribute("aria-expanded", "false");
+      switcherTrigger.title = "Switch workspace (Alt+Shift+F6, then W)";
+      this.workspaceTitle = element("span", "ws-workspace-title", this.record.name);
+      const chevron = element("span", "ws-workspace-switcher__chevron", "▾");
+      chevron.setAttribute("aria-hidden", "true");
+      switcherTrigger.append(this.workspaceTitle, chevron);
+      switcherTrigger.addEventListener("click", (event) => {
+        if (!event.isTrusted || this.torndown) return;
+        this.setWorkspaceSwitcherOpen(!this.switcherOpen, true);
+      });
+      heading.append(switcherTrigger);
+      this.switcherTrigger = switcherTrigger;
+
+      const quickLinks = element("nav", "ws-workspace-quick-links");
+      quickLinks.setAttribute("aria-label", "Other workspaces");
+      quickLinks.hidden = true;
+      this.quickLinks = quickLinks;
+
       this.singlePaneLabel = element("span", "ws-pane-single-label");
       this.singlePaneLabel.hidden = true;
       const picker = element("div", "ws-pane-picker");
@@ -667,7 +771,38 @@ export class WorkspacePage {
       const dashboard = element("a", "ws-workspace-dashboard", "Dashboard");
       dashboard.href = "/";
       actions.append(saveSwitch, zoom, edit, dashboard);
-      header.append(this.workspaceTitle, this.singlePaneLabel, picker, notice, actions);
+      header.append(heading, quickLinks, this.singlePaneLabel, picker, notice, actions);
+
+      const switcherMenu = element("section", "ws-workspace-switcher__menu");
+      switcherMenu.setAttribute("role", "dialog");
+      switcherMenu.setAttribute("aria-label", "Switch workspace");
+      switcherMenu.hidden = true;
+      const switcherBar = element("div", "ws-workspace-switcher__bar");
+      const switcherSearch = element("input", "ws-workspace-switcher__search");
+      switcherSearch.type = "search";
+      switcherSearch.placeholder = "Filter workspaces";
+      switcherSearch.autocomplete = "off";
+      switcherSearch.setAttribute("aria-label", "Filter workspaces");
+      switcherSearch.addEventListener("input", () => this.renderWorkspaceSwitcherList());
+      switcherSearch.addEventListener("keydown", (event) => {
+        if (!event.isTrusted || event.key !== "Enter" || event.isComposing || event.keyCode === 229) return;
+        const filtered = this.filteredWorkspaces(switcherSearch.value);
+        if (filtered.length !== 1) return;
+        event.preventDefault();
+        void this.switchToWorkspace(filtered[0]!);
+      });
+      const switcherRefresh = element("button", "ws-workspace-switcher__refresh", "↻");
+      switcherRefresh.type = "button";
+      switcherRefresh.title = "Refresh workspaces";
+      switcherRefresh.setAttribute("aria-label", "Refresh workspaces");
+      switcherRefresh.addEventListener("click", () => { void this.refreshWorkspaceList(); });
+      switcherBar.append(switcherSearch, switcherRefresh);
+      const switcherList = element("div", "ws-workspace-switcher__list");
+      switcherMenu.append(switcherBar, switcherList);
+      this.switcherMenu = switcherMenu;
+      this.switcherSearch = switcherSearch;
+      this.switcherList = switcherList;
+
       this.editor = element("section", "ws-editor");
       this.editor.hidden = true;
       this.editor.tabIndex = -1;
@@ -680,7 +815,9 @@ export class WorkspacePage {
           this.editButton?.focus({ preventScroll: true });
         }
       });
-      this.root.append(header, this.editor, layoutHost);
+      this.root.append(header, switcherMenu, this.editor, layoutHost);
+      this.win.document.addEventListener("pointerdown", this.onDocumentPointerDown, true);
+      this.win.document.addEventListener("keydown", this.onDocumentEscapeKeyDown, true);
     } else {
       this.root.append(layoutHost);
     }
@@ -705,17 +842,14 @@ export class WorkspacePage {
     view.setEditing(false);
     this.view = view;
     this.designated = entries[0]?.key;
-    this.root.addEventListener("focusin", (event) => this.onFocusIn(event));
+    this.root.addEventListener("focusin", this.onRootFocusIn);
     this.win.addEventListener("keydown", this.onWindowKeyDown, { capture: true });
     this.win.addEventListener("keyup", this.onWindowKeyUp, { capture: true });
     // A page entering the back/forward cache only suspends its panes, so a
     // restored page can reattach them; a page that is really unloading tears
     // everything down.
-    this.win.addEventListener("pagehide", (event) => {
-      if (event.persisted) this.suspend();
-      else this.teardown("page_hidden");
-    });
-    this.win.addEventListener("pageshow", (event) => { if (event.persisted) this.resume(); });
+    this.win.addEventListener("pagehide", this.onWindowPageHide);
+    this.win.addEventListener("pageshow", this.onWindowPageShow);
     for (const entry of entries) {
       const cell = view.cell(entry.key);
       if (!cell) continue;
@@ -724,11 +858,17 @@ export class WorkspacePage {
       cell.setState(Object.freeze({ kind: "resolving" }));
     }
     this.applyFocusMarks();
+    this.renderQuickLinks();
     this.renderPanePicker();
     await this.preferences.load();
+    if (this.torndown) return;
+    const navGen = this.navigationGeneration;
     const snapshot = this.inventory.latest() ?? await this.inventory.snapshot(undefined, -1);
+    if (this.torndown || navGen !== this.navigationGeneration) return;
     this.presentationGeneration = snapshot.generation;
-    await Promise.all(entries.map((entry) => this.attachLeaf(entry, snapshot)));
+    await Promise.all(entries.map((entry) => this.attachLeaf(entry, snapshot, navGen)));
+    if (this.torndown || navGen !== this.navigationGeneration) return;
+    this.renderQuickLinks();
     this.renderPanePicker();
     if (!this.torndown) {
       this.win.document.addEventListener("visibilitychange", this.onVisibilityChange);
@@ -743,7 +883,7 @@ export class WorkspacePage {
     if (!event.isTrusted || this.torndown || event.isComposing || this.editing) return;
     if (event.code !== "F6" || !event.altKey || !event.shiftKey || event.ctrlKey || event.metaKey) return;
     if (typeof event.getModifierState === "function" && event.getModifierState("AltGraph")) return;
-    if (this.panes.size <= 1 && this.view?.zoomedKey() === undefined) return;
+    if (this.panes.size <= 1 && this.view?.zoomedKey() === undefined && !this.switcherTrigger) return;
     if (this.win.document.querySelector("dialog[open], .persea-unified-view-popover:not([hidden]), .persea-unified-identity__details:not([hidden]), .persea-unified-sheet:not([hidden])")) return;
     const target = event.target;
     if (target instanceof HTMLElement) {
@@ -755,9 +895,12 @@ export class WorkspacePage {
     event.stopImmediatePropagation();
     this.shortcutActive = true;
     if (event.repeat) return;
-    const activePill = this.panePicker?.querySelector<HTMLButtonElement>('button[tabindex="0"]')
-      ?? this.panePicker?.querySelector<HTMLButtonElement>("button");
-    activePill?.focus({ preventScroll: true });
+    const activePill = this.panePicker && !this.panePicker.hidden
+      ? (this.panePicker.querySelector<HTMLButtonElement>('button[tabindex="0"]')
+        ?? this.panePicker.querySelector<HTMLButtonElement>("button"))
+      : null;
+    if (activePill) activePill.focus({ preventScroll: true });
+    else this.switcherTrigger?.focus({ preventScroll: true });
   }
 
   private handleCaptureKeyUp(event: KeyboardEvent): void {
@@ -786,6 +929,11 @@ export class WorkspacePage {
     if (event.key === "z" || event.key === "Z") {
       event.preventDefault();
       this.toggleZoom(pills[activeIndex]);
+      return;
+    }
+    if ((event.key === "w" || event.key === "W") && this.switcherTrigger) {
+      event.preventDefault();
+      this.setWorkspaceSwitcherOpen(true, true);
       return;
     }
     if (event.key === "Escape") {
@@ -878,6 +1026,10 @@ export class WorkspacePage {
       const state = pane?.cell.state() ?? Object.freeze({ kind: "resolving" as const });
       const copy = paneStateCopy(state);
       pill.dataset.wsTone = copy.tone;
+      if (state.kind === "live") {
+        const freshness = this.paneActivityFreshness(pane);
+        if (freshness !== "unknown") pill.dataset.wsActivity = freshness;
+      }
       const dot = element("span", "ws-pane-pill__dot");
       dot.setAttribute("aria-hidden", "true");
       const label = pane ? this.paneDisplayLabel(pane) : (entry.leaf.aliasHint ?? entry.leaf.session.name);
@@ -976,17 +1128,364 @@ export class WorkspacePage {
       controller.updateProjectionDetail(identity.incarnationKey, resolved.session.unified?.state === "open" ? resolved.session.unified.detail : undefined);
     }
     this.renderPanePicker();
+    this.renderQuickLinks();
+    if (this.switcherOpen) this.renderWorkspaceSwitcherList();
   }
 
-  private paneIsActive(pane: PaneRuntime): boolean {
-    return !this.torndown && this.panes.get(pane.cell.key) === pane;
+  private paneActivityFreshness(pane: PaneRuntime | undefined): OutputFreshness {
+    const snapshot = this.inventory.latest();
+    if (!pane || !snapshot) return "unknown";
+    const selector = pane.identity?.selector ?? pane.leaf.session;
+    const resolved = resolveLeaf(snapshot, selector);
+    if (resolved.kind !== "resolved") return "unknown";
+    return outputFreshness(resolved.session.outputActivity);
+  }
+
+  private workspaceRecordFreshness(record: WorkspaceRecord): OutputFreshness {
+    const snapshot = this.inventory.latest();
+    if (!snapshot) return "unknown";
+    const nowMs = Date.now();
+    let latest: number | undefined;
+    for (const entry of leafEntries(record.tree)) {
+      const resolved = resolveLeaf(snapshot, entry.leaf.session);
+      if (resolved.kind !== "resolved") continue;
+      const known = knownOutputTime(resolved.session.outputActivity, nowMs);
+      if (known !== undefined && (latest === undefined || known > latest)) latest = known;
+    }
+    return outputFreshness(latest, nowMs);
+  }
+
+  private siblingLiveScopesFor(self: PaneRuntime): ReadonlySet<string> {
+    const scopes = new Set<string>();
+    for (const other of this.panes.values()) {
+      if (other === self || !other.live || !other.identity) continue;
+      scopes.add(other.identity.incarnationKey);
+    }
+    return scopes;
+  }
+
+  private focusSiblingByScope(incarnationKey: string): void {
+    for (const pane of this.panes.values()) {
+      if (pane.identity?.incarnationKey === incarnationKey) {
+        this.activatePaneFromHeader(pane.cell.key);
+        return;
+      }
+    }
+  }
+
+  private updateWorkspaceLocation(name: string, mode: "push" | "replace"): void {
+    const url = workspaceURL(this.win.location.href, name);
+    if (this.options.onNavigateURL) {
+      this.options.onNavigateURL(url, mode);
+    } else if (mode === "push") {
+      this.win.history.pushState(this.win.history.state, "", url);
+    } else {
+      this.win.history.replaceState(this.win.history.state, "", url);
+    }
+  }
+
+  private upsertWorkspaceRecord(record: WorkspaceRecord): void {
+    const existingIdx = this.workspacesList.findIndex((item) => item.workspaceId === record.workspaceId);
+    if (existingIdx >= 0) {
+      const next = [...this.workspacesList];
+      next[existingIdx] = record;
+      this.workspacesList = next;
+    } else {
+      this.workspacesList = [...this.workspacesList, record];
+    }
+  }
+
+  private filteredWorkspaces(query: string): readonly WorkspaceRecord[] {
+    const normalized = query.trim().toLowerCase();
+    if (normalized === "") return this.workspacesList;
+    return this.workspacesList.filter((item) =>
+      item.name.toLowerCase().includes(normalized)
+      || (item.description?.toLowerCase().includes(normalized) ?? false)
+      || (item.tags ?? []).some((tag) => tag.toLowerCase().includes(normalized)));
+  }
+
+  private handleOutsidePointerDown(event: PointerEvent): void {
+    if (!this.switcherOpen || this.torndown) return;
+    const target = event.target;
+    if (!(target instanceof Node)) return;
+    if (this.switcherMenu?.contains(target) || this.switcherTrigger?.contains(target)) return;
+    this.setWorkspaceSwitcherOpen(false);
+  }
+
+  private handleSwitcherEscapeKeyDown(event: KeyboardEvent): void {
+    if (!this.switcherOpen || this.torndown || event.key !== "Escape" || event.isComposing || event.keyCode === 229) return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (this.switcherSearch && this.switcherSearch.value !== "") {
+      this.switcherSearch.value = "";
+      this.renderWorkspaceSwitcherList();
+      return;
+    }
+    this.setWorkspaceSwitcherOpen(false);
+    this.switcherTrigger?.focus({ preventScroll: true });
+  }
+
+  private setWorkspaceSwitcherOpen(open: boolean, focusSearch = false): void {
+    if (!this.switcherMenu || !this.switcherTrigger || this.torndown) return;
+    if (open && this.editing) this.cancelEditing();
+    this.switcherOpen = open;
+    this.switcherMenu.hidden = !open;
+    this.switcherTrigger.setAttribute("aria-expanded", String(open));
+    if (open) {
+      if (this.switcherSearch) this.switcherSearch.value = "";
+      this.renderWorkspaceSwitcherList();
+      void this.refreshWorkspaceList();
+      if (focusSearch) this.switcherSearch?.focus({ preventScroll: true });
+    }
+  }
+
+  private async refreshWorkspaceList(): Promise<void> {
+    const api = this.options.workspaceAPI;
+    if (!api || this.torndown) return;
+    const navGen = this.navigationGeneration;
+    try {
+      const list = await api.list();
+      if (this.torndown || navGen !== this.navigationGeneration) return;
+      this.workspacesList = list.items;
+      this.renderQuickLinks();
+      if (this.switcherOpen) this.renderWorkspaceSwitcherList();
+    } catch {
+      /* keep cached workspace list on transient failure */
+    }
+  }
+
+  private renderQuickLinks(): void {
+    const container = this.quickLinks;
+    if (!container || !this.record) return;
+    const others = this.workspacesList
+      .filter((item) => item.workspaceId !== this.record?.workspaceId)
+      .slice(0, 2);
+    if (others.length === 0) {
+      container.hidden = true;
+      container.replaceChildren();
+      return;
+    }
+    container.hidden = false;
+    const links: HTMLAnchorElement[] = [];
+    for (const item of others) {
+      let href: string;
+      try { href = workspaceURL(this.win.location.href, item.name); } catch { continue; }
+      const link = element("a", "ws-workspace-quick-link");
+      link.href = href;
+      link.dataset.wsQuickWorkspace = item.name;
+      link.title = `Switch to workspace ${item.name} · Right-click to open in new tab`;
+      const dot = element("span", "ws-workspace-quick-link__dot");
+      dot.dataset.wsActivity = this.workspaceRecordFreshness(item);
+      dot.setAttribute("aria-hidden", "true");
+      const label = element("span", "ws-workspace-quick-link__label", item.name);
+      link.append(dot, label);
+      link.addEventListener("click", (event) => {
+        if (!event.isTrusted || this.torndown) { event.preventDefault(); return; }
+        if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0) return;
+        event.preventDefault();
+        void this.switchToWorkspace(item);
+      });
+      links.push(link);
+    }
+    container.replaceChildren(...links);
+  }
+
+  private renderWorkspaceSwitcherList(): void {
+    const container = this.switcherList;
+    if (!container) return;
+    const query = this.switcherSearch?.value ?? "";
+    const items = this.filteredWorkspaces(query);
+    if (items.length === 0) {
+      const empty = element("p", "ws-workspace-switcher__empty", "No matching workspaces");
+      empty.setAttribute("role", "status");
+      container.replaceChildren(empty);
+      return;
+    }
+    const nodes: HTMLAnchorElement[] = [];
+    for (const item of items) {
+      let href: string;
+      try { href = workspaceURL(this.win.location.href, item.name); } catch { continue; }
+      const isCurrent = item.workspaceId === this.record?.workspaceId;
+      const link = element("a", "ws-workspace-switcher__item");
+      link.href = href;
+      link.dataset.wsWorkspace = item.name;
+      if (isCurrent) {
+        link.dataset.wsCurrent = "true";
+        link.setAttribute("aria-current", "page");
+      }
+      const paneCount = leafEntries(item.tree).length;
+      link.setAttribute("aria-label", `${isCurrent ? "Current workspace " : "Switch to workspace "}${item.name} (${paneCount} ${paneCount === 1 ? "pane" : "panes"})`);
+      const diagramHost = element("span", "ws-workspace-switcher__diagram");
+      diagramHost.append(renderWorkspaceDiagram(item.tree));
+      const body = element("span", "ws-workspace-switcher__body");
+      const titleRow = element("span", "ws-workspace-switcher__name-row");
+      const dot = element("span", "ws-workspace-switcher__dot");
+      dot.dataset.wsActivity = this.workspaceRecordFreshness(item);
+      dot.setAttribute("aria-hidden", "true");
+      const nameSpan = element("span", "ws-workspace-switcher__name", item.name);
+      titleRow.append(dot, nameSpan);
+      if (isCurrent) titleRow.append(element("span", "ws-workspace-switcher__current-tag", "Current"));
+      const tagSummary = item.tags && item.tags.length > 0 ? ` · ${item.tags.join(", ")}` : "";
+      const meta = element("span", "ws-workspace-switcher__meta", `${paneCount} ${paneCount === 1 ? "pane" : "panes"}${tagSummary}`);
+      body.append(titleRow, meta);
+      link.append(diagramHost, body);
+      link.addEventListener("click", (event) => {
+        if (!event.isTrusted || this.torndown) { event.preventDefault(); return; }
+        if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0) return;
+        event.preventDefault();
+        if (isCurrent) {
+          this.setWorkspaceSwitcherOpen(false);
+          return;
+        }
+        void this.switchToWorkspace(item);
+      });
+      nodes.push(link);
+    }
+    container.replaceChildren(...nodes);
+  }
+
+  // Single generation-guarded navigation owner for in-place workspace
+  // switching. Resolves all destination selectors against one fresh inventory
+  // snapshot, matches reusable live controllers AT MOST ONCE by exact
+  // (incarnationKey, capabilityMode), retires departed panes cleanly, re-keys
+  // surviving cells without reconnect or resize, reserves new panes before
+  // async adoption, and discards any stale transition if a newer switch or
+  // external hashchange overtakes it.
+  async switchToWorkspace(target: WorkspaceRecord): Promise<void> {
+    if (this.torndown || this.saving || !this.opened || !this.view || !this.options.workspaceAPI) return;
+    if (this.editing) this.cancelEditing();
+    this.setWorkspaceSwitcherOpen(false);
+    if (target.workspaceId === this.record?.workspaceId) return;
+
+    const api = this.options.workspaceAPI;
+    const view = this.view;
+    const navGen = ++this.navigationGeneration;
+    this.setHeaderNotice(`Switching to ${target.name}…`);
+
+    let freshSnapshot: InventorySnapshot;
+    let destRecord: WorkspaceRecord = target;
+    try {
+      const [listResult, snap] = await Promise.all([
+        api.list().catch(() => undefined),
+        this.inventory.snapshot(undefined, this.inventory.latest()?.generation ?? -1),
+      ]);
+      if (this.torndown || navGen !== this.navigationGeneration) return;
+      freshSnapshot = snap;
+      if (listResult) {
+        this.workspacesList = listResult.items;
+        const authoritative = listResult.items.find((candidate) => candidate.workspaceId === target.workspaceId);
+        if (!authoritative) {
+          this.setHeaderNotice("That workspace is no longer available.");
+          this.renderQuickLinks();
+          return;
+        }
+        destRecord = authoritative;
+      }
+    } catch {
+      if (this.torndown || navGen !== this.navigationGeneration) return;
+      this.setHeaderNotice("Could not load sessions to switch workspace.");
+      return;
+    }
+
+    const verdict = validateWorkspaceTree(destRecord.tree);
+    if (!verdict.ok) {
+      if (this.torndown || navGen !== this.navigationGeneration) return;
+      this.setHeaderNotice(workspaceRefusalMessage(verdict.refusal));
+      return;
+    }
+    const destEntries = verdict.value;
+    const destResolutions = new Map<string, LeafResolution>();
+    for (const entry of destEntries) {
+      destResolutions.set(entry.key, resolveLeaf(freshSnapshot, entry.leaf.session));
+    }
+
+    // Match each destination slot at most once against an existing live
+    // controller holding the EXACT same (incarnationKey, capabilityMode).
+    const claimedOldKeys = new Set<string>();
+    const matches: Array<{ oldKey: string; newKey: string; pane: PaneRuntime; nextLeaf: WorkspaceLeaf }> = [];
+    const matchedDestKeys = new Set<string>();
+    for (const entry of destEntries) {
+      const res = destResolutions.get(entry.key);
+      if (!res || res.kind !== "resolved") continue;
+      const targetIncarnation = res.identity.incarnationKey;
+      for (const [oldKey, pane] of this.panes) {
+        if (claimedOldKeys.has(oldKey)) continue;
+        if (!pane.controller || !pane.identity) continue;
+        if (pane.controller.state().disposed) continue;
+        if (pane.identity.incarnationKey !== targetIncarnation) continue;
+        if (pane.controller.capabilityMode() !== "control") continue;
+        claimedOldKeys.add(oldKey);
+        matchedDestKeys.add(entry.key);
+        matches.push({ oldKey, newKey: entry.key, pane, nextLeaf: entry.leaf });
+        break;
+      }
+    }
+
+    // Phase 1: Retire every non-surviving pane before re-keying so no old key
+    // can collide with an incoming destination key and departed sockets close.
+    for (const oldKey of Array.from(this.panes.keys())) {
+      if (claimedOldKeys.has(oldKey)) continue;
+      view.retireCell(oldKey);
+      this.panes.delete(oldKey);
+    }
+
+    // Phase 2: Cycle-safe two-phase re-key of surviving panes on both view and
+    // runtime map. Zero reconnect, zero DOM recreation, zero resize/refit.
+    view.setZoomed(undefined);
+    view.rekeyCells(matches.map(({ oldKey, newKey, nextLeaf }) => ({ oldKey, newKey, nextLeaf })));
+    const previousDesignated = this.designated;
+    let nextDesignated: string | undefined;
+    for (const { oldKey } of matches) this.panes.delete(oldKey);
+    for (const { oldKey, newKey, pane, nextLeaf } of matches) {
+      pane.leaf = nextLeaf;
+      this.panes.set(newKey, pane);
+      if (previousDesignated === oldKey) nextDesignated = newKey;
+    }
+
+    // Phase 3: Commit destination layout, metadata, and URL before spawning
+    // new pane attachments concurrently.
+    view.update(destRecord.tree);
+    this.record = destRecord;
+    this.workspaceName = destRecord.name;
+    this.upsertWorkspaceRecord(destRecord);
+    if (this.workspaceTitle) this.workspaceTitle.textContent = destRecord.name;
+    this.win.document.title = `${destRecord.name} · Persea Terminal`;
+    this.updateWorkspaceLocation(destRecord.name, "push");
+
+    // Reserve every unmatched destination slot synchronously before async work.
+    const newEntries: LeafEntry[] = [];
+    for (const entry of destEntries) {
+      if (matchedDestKeys.has(entry.key)) continue;
+      const cell = view.cell(entry.key);
+      if (!cell) continue;
+      const pane: PaneRuntime = { cell, leaf: entry.leaf, columns: 0, rows: 0, live: false, adoptAttempts: 0, transportGeneration: 0 };
+      this.panes.set(entry.key, pane);
+      cell.setState(Object.freeze({ kind: "resolving" }));
+      newEntries.push(entry);
+    }
+    this.designated = nextDesignated ?? destEntries[0]?.key;
+    this.presentationGeneration = Math.max(this.presentationGeneration, freshSnapshot.generation);
+    this.setHeaderNotice("");
+    this.applyFocusMarks();
+    this.renderQuickLinks();
+    this.renderPanePicker();
+
+    await Promise.all(newEntries.map((entry) => this.attachLeaf(entry, freshSnapshot, navGen)));
+    if (this.torndown || navGen !== this.navigationGeneration) return;
+    this.renderQuickLinks();
+    this.renderPanePicker();
+  }
+
+  private paneIsActive(pane: PaneRuntime, navGen?: number): boolean {
+    if (this.torndown || this.panes.get(pane.cell.key) !== pane) return false;
+    return navGen === undefined || navGen === this.navigationGeneration;
   }
 
   // Per-leaf admission: resolve → adopt if adoptable → mount own controller.
   // Every outcome renders in the cell; a sibling is never touched.
-  private async attachLeaf(entry: LeafEntry, snapshot: InventorySnapshot): Promise<void> {
+  private async attachLeaf(entry: LeafEntry, snapshot: InventorySnapshot, navGen = this.navigationGeneration): Promise<void> {
     const pane = this.panes.get(entry.key);
-    if (!pane || !this.paneIsActive(pane)) return;
+    if (!pane || !this.paneIsActive(pane, navGen)) return;
     const resolution = resolveLeaf(snapshot, entry.leaf.session);
     pane.cell.setState(resolutionPaneState(resolution, entry.leaf));
     this.renderPanePicker();
@@ -996,33 +1495,41 @@ export class WorkspacePage {
     if (!projection || (projection.state !== "open" && projection.state !== "adoptable")) return;
     pane.identity = resolution.identity;
     if (projection.state === "adoptable") {
-      const adopted = await this.adopt(pane, resolution.identity);
-      if (!adopted || !this.paneIsActive(pane)) return;
+      const adopted = await this.adopt(pane, resolution.identity, navGen);
+      if (!adopted || !this.paneIsActive(pane, navGen)) return;
     }
     this.mountController(entry.key, pane, resolution);
   }
 
   // Adoption is the one pre-attach mutation a leaf may perform, and it is per
-  // pane: a 429 or a refusal delays or fails THIS pane only.
-  private async adopt(pane: PaneRuntime, identity: ResolvedPaneIdentity): Promise<boolean> {
-    while (this.paneIsActive(pane)) {
+  // pane: a 429 or a refusal delays or fails THIS pane only. Carries full
+  // incarnation authority so a replacement session can never be adopted.
+  private async adopt(pane: PaneRuntime, identity: ResolvedPaneIdentity, navGen = this.navigationGeneration): Promise<boolean> {
+    const authority = authorityFromDraftScope(identity.incarnationKey);
+    while (this.paneIsActive(pane, navGen)) {
       pane.adoptAttempts += 1;
       let status = 0;
       try {
         const csrf = await refreshCSRFToken();
-        if (!this.paneIsActive(pane)) return false;
+        if (!this.paneIsActive(pane, navGen)) return false;
         const response = await boundedFetch("/api/session-adoptions", {
           method: "POST", cache: "no-store", credentials: "same-origin",
           headers: { "Content-Type": "application/json", "X-Persea-CSRF": csrf },
-          body: JSON.stringify({ realm: identity.selector.realm, server: identity.selector.server, session_id: identity.sessionId, history_rows: ADOPTION_HISTORY_ROWS }),
+          body: JSON.stringify({
+            realm: identity.selector.realm,
+            server: identity.selector.server,
+            session_id: identity.sessionId,
+            history_rows: ADOPTION_HISTORY_ROWS,
+            ...(authority ? { authority } : {}),
+          }),
         });
-        if (!this.paneIsActive(pane)) return false;
+        if (!this.paneIsActive(pane, navGen)) return false;
         status = response.status;
         if (response.ok) return true;
       } catch {
         status = 0;
       }
-      if (!this.paneIsActive(pane)) return false;
+      if (!this.paneIsActive(pane, navGen)) return false;
       if (status === 429 && pane.adoptAttempts < ADOPT_MAX_ATTEMPTS) {
         pane.cell.setState(Object.freeze({ kind: "rate_limited" }));
         this.renderPanePicker();
@@ -1065,6 +1572,8 @@ export class WorkspacePage {
       ...(session.canStageImages ? { imageRealm: session.realm } : {}),
       preferences: this.preferences,
       workspaceCell: true,
+      siblingLiveScopes: () => this.siblingLiveScopesFor(pane),
+      focusSibling: (target) => this.focusSiblingByScope(target.draftScope),
       ...(session.canStageImages ? { stageImage: (file: File, signal: AbortSignal) => stageSessionAttachment(session.realm, file, signal) } : {}),
       stageImageForRealm: (realm: string, file: File, signal: AbortSignal) => stageSessionAttachment(realm, file, signal),
       // No single-terminal reload key: one sessionStorage key cannot carry N
@@ -1275,21 +1784,28 @@ export class WorkspacePage {
       return;
     }
     this.saving = true;
+    const navGen = this.navigationGeneration;
+    const recordId = record.workspaceId;
     this.setHeaderNotice("");
     if (this.editButton) this.editButton.disabled = true;
     if (this.saveSwitchButton) this.saveSwitchButton.disabled = true;
     try {
       const next = await api.update(record, record.name, replaced.value);
+      if (this.torndown || navGen !== this.navigationGeneration || this.record?.workspaceId !== recordId) return;
       this.record = next;
+      this.upsertWorkspaceRecord(next);
       this.updateTree(next.tree);
       this.setHeaderNotice("");
     } catch (error) {
+      if (this.torndown || navGen !== this.navigationGeneration || this.record?.workspaceId !== recordId) return;
       const copy = workspaceAPIMessage(error, "saved");
       this.setHeaderNotice(`${copy.headline}. ${copy.detail} (${copy.code})`);
     } finally {
-      this.saving = false;
-      if (this.editButton) this.editButton.disabled = false;
-      this.renderPanePicker();
+      if (navGen === this.navigationGeneration) {
+        this.saving = false;
+        if (this.editButton) this.editButton.disabled = false;
+        this.renderPanePicker();
+      }
     }
   }
 
@@ -1962,6 +2478,8 @@ export class WorkspacePage {
     const metaChanged = nextDesc !== (record.description ?? "") || JSON.stringify(nextTags) !== JSON.stringify(record.tags ?? []);
     const meta: WorkspaceMetadataInput | undefined = metaChanged ? { description: nextDesc, tags: nextTags } : undefined;
     this.saving = true;
+    const navGen = this.navigationGeneration;
+    const recordId = record.workspaceId;
     const lockedControls: Array<HTMLInputElement | HTMLButtonElement | HTMLSelectElement> = [];
     if (this.editor) {
       for (const control of this.editor.querySelectorAll<HTMLInputElement | HTMLButtonElement | HTMLSelectElement>("input, button, select")) {
@@ -1979,8 +2497,11 @@ export class WorkspacePage {
     this.editorStatus.textContent = "Saving workspace…";
     try {
       const next = await api.update(record, name, draft, meta);
+      if (this.torndown || navGen !== this.navigationGeneration || this.record?.workspaceId !== recordId) return;
       const renamed = next.name !== record.name;
       this.record = next;
+      this.workspaceName = next.name;
+      this.upsertWorkspaceRecord(next);
       this.editing = false;
       this.draft = undefined;
       this.draftName = undefined;
@@ -1992,10 +2513,13 @@ export class WorkspacePage {
       this.view?.setEditing(false);
       this.editButton?.setAttribute("aria-expanded", "false");
       if (this.workspaceTitle) this.workspaceTitle.textContent = next.name;
+      this.win.document.title = `${next.name} · Persea Terminal`;
       if (this.editor) this.editor.hidden = true;
-      if (renamed) this.win.history.replaceState(this.win.history.state, "", workspaceURL(this.win.location.href, next.name));
+      if (renamed) this.updateWorkspaceLocation(next.name, "replace");
+      this.renderQuickLinks();
       this.renderPanePicker();
     } catch (error) {
+      if (this.torndown || navGen !== this.navigationGeneration || this.record?.workspaceId !== recordId) return;
       if (error instanceof WorkspaceAPIError && error.code === "conflict" && error.current) {
         if (error.current.workspaceId !== record.workspaceId) {
           // Normalized-name collision with a DIFFERENT saved workspace. Never
@@ -2022,6 +2546,8 @@ export class WorkspacePage {
           reload.addEventListener("click", () => {
             const renamedElsewhere = currentRecord.name !== this.record?.name;
             this.record = currentRecord;
+            this.workspaceName = currentRecord.name;
+            this.upsertWorkspaceRecord(currentRecord);
             this.draft = currentRecord.tree;
             this.draftName = currentRecord.name;
             this.draftDescription = currentRecord.description ?? "";
@@ -2030,8 +2556,10 @@ export class WorkspacePage {
             this.updateTree(currentRecord.tree);
             this.view?.setDisabledSplits(new Set());
             if (this.workspaceTitle) this.workspaceTitle.textContent = currentRecord.name;
-            if (renamedElsewhere) this.win.history.replaceState(this.win.history.state, "", workspaceURL(this.win.location.href, currentRecord.name));
+            this.win.document.title = `${currentRecord.name} · Persea Terminal`;
+            if (renamedElsewhere) this.updateWorkspaceLocation(currentRecord.name, "replace");
             this.renderEditor();
+            this.renderQuickLinks();
             this.renderPanePicker();
             if (this.editorStatus) this.editorStatus.textContent = "Reloaded the saved version. Your previous draft was not submitted.";
           });
@@ -2044,16 +2572,18 @@ export class WorkspacePage {
       const copy = workspaceAPIMessage(error, "saved");
       if (this.editorStatus) this.editorStatus.textContent = `${copy.headline}. ${copy.detail} (${copy.code})`;
     } finally {
-      this.saving = false;
-      for (const control of lockedControls) control.disabled = false;
-      const currentSave = this.editor?.querySelector<HTMLButtonElement>(".ws-editor__save");
-      if (currentSave) currentSave.disabled = false;
-      const currentCancel = this.editor?.querySelector<HTMLButtonElement>(".ws-editor__cancel");
-      if (currentCancel) currentCancel.disabled = false;
-      if (cancelBtn) cancelBtn.disabled = false;
-      if (this.editButton) this.editButton.disabled = false;
-      button.disabled = false;
-      this.renderPanePicker();
+      if (navGen === this.navigationGeneration) {
+        this.saving = false;
+        for (const control of lockedControls) control.disabled = false;
+        const currentSave = this.editor?.querySelector<HTMLButtonElement>(".ws-editor__save");
+        if (currentSave) currentSave.disabled = false;
+        const currentCancel = this.editor?.querySelector<HTMLButtonElement>(".ws-editor__cancel");
+        if (currentCancel) currentCancel.disabled = false;
+        if (cancelBtn) cancelBtn.disabled = false;
+        if (this.editButton) this.editButton.disabled = false;
+        button.disabled = false;
+        this.renderPanePicker();
+      }
     }
   }
 
@@ -2157,8 +2687,15 @@ export class WorkspacePage {
   teardown(reason: string): void {
     if (this.torndown) return;
     this.torndown = true;
+    this.navigationGeneration += 1;
+    this.switcherOpen = false;
+    this.root.removeEventListener("focusin", this.onRootFocusIn);
     this.win.removeEventListener("keydown", this.onWindowKeyDown, { capture: true });
     this.win.removeEventListener("keyup", this.onWindowKeyUp, { capture: true });
+    this.win.removeEventListener("pagehide", this.onWindowPageHide);
+    this.win.removeEventListener("pageshow", this.onWindowPageShow);
+    this.win.document.removeEventListener("pointerdown", this.onDocumentPointerDown, true);
+    this.win.document.removeEventListener("keydown", this.onDocumentEscapeKeyDown, true);
     this.win.document.removeEventListener("visibilitychange", this.onVisibilityChange);
     if (this.presentationTimer !== undefined) this.win.clearInterval(this.presentationTimer);
     this.presentationTimer = undefined;
@@ -2166,7 +2703,8 @@ export class WorkspacePage {
     this.preferenceSub = undefined;
     this.stopWatchingPreferences?.();
     this.stopWatchingPreferences = undefined;
-    for (const pane of this.panes.values()) pane.controller?.detach(reason);
+    for (const pane of this.panes.values()) pane.controller?.dispose(reason);
+    this.panes.clear();
     this.snippets.dispose();
   }
 }

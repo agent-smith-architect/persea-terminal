@@ -188,7 +188,7 @@
 .persea-unified-notice__headline { margin: 0 0 0.4rem; font-size: 1.05rem; }
 .persea-unified-notice__detail { margin: 0 0 0.5rem; color: #c9cedd; }
 .persea-unified-notice__code { margin: 0 0 0.8rem; color: #8b93a7; font: 0.78rem/1.4 ui-monospace, monospace; }
-.persea-unified-notice__actions { display: flex; align-items: center; gap: 0.6rem; }
+.persea-unified-notice__actions { display: flex; flex-wrap: wrap; align-items: center; gap: 0.6rem; }
 
 .persea-unified-notice__take-control,
 .persea-unified-notice__reconnect {
@@ -198,8 +198,21 @@
   border-radius: 0.35rem;
   padding: 0.45rem 0.75rem;
 }
+.persea-unified-notice__observe {
+  display: inline-flex;
+  align-items: center;
+  color: #e6edf3;
+  background: #232b3a;
+  border: 1px solid #596883;
+  border-radius: 0.35rem;
+  padding: 0.45rem 0.75rem;
+  text-decoration: none;
+}
+.persea-unified-notice__observe:hover { border-color: #9fd1ff; }
+.persea-unified-notice__observe:focus-visible { outline: 2px solid #9fd1ff; outline-offset: 2px; }
 
 .persea-unified-notice__take-control[hidden],
+.persea-unified-notice__observe[hidden],
 .persea-unified-notice__reconnect[hidden] { display: none; }
 .persea-unified-notice__dashboard { color: #9fd1ff; }
 

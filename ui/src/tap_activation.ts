@@ -237,9 +237,11 @@ export function bindTapActivation(
 ): () => void {
   type Capture = { generation: number; x: number; y: number; focus: Element | null; timer?: number; repeated?: boolean; again?: () => void };
   const isAnchor = button instanceof HTMLAnchorElement;
-  const isDisabled = (): boolean => button instanceof HTMLButtonElement && button.disabled;
+  const isDisabled = (): boolean =>
+    (button instanceof HTMLButtonElement && button.disabled)
+    || button.getAttribute("aria-disabled") === "true";
   const isNativeAnchorGesture = (event: MouseEvent): boolean =>
-    isAnchor && (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey);
+    isAnchor && !isDisabled() && (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey);
   const armedPointers = new Map<number, Capture>();
   const keyboardFence = bindKeyboardActivationFence(button, interactionGeneration);
   const retirePointer = (pointerId: number): void => {
@@ -346,7 +348,7 @@ export function bindTapActivation(
       event.preventDefault();
     }
     // A pointer click does not own (and must not consume) keyboard provenance.
-    if (!event.isTrusted || event.detail !== 0) return;
+    if (!event.isTrusted || event.detail !== 0 || isDisabled()) return;
     const keyboardAllowed = keyboardFence.acceptClick(event);
     if (!isLive() || !keyboardAllowed) return;
     activate(event);

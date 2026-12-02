@@ -347,10 +347,10 @@ async function main(){
         if(width===390)await check("session switch during pending image download never attaches to the new target",async()=>{
           await openTerminal();await imageControl({delayReadMs:1500});const stages=(await get("/__clipboard/control")).stages.length;
           await clipboard(terminal).locator('[data-clipboard-item^="image:"]').getByRole("button",{name:"Insert image",exact:true}).click();await terminal.keyboard.press("Escape");
-          await terminal.locator(".persea-unified-tag").click();await terminal.getByRole("button",{name:"Switch to beta",exact:true}).click();
+          await terminal.locator(".persea-unified-tag").click();await terminal.getByRole("link",{name:"Switch to beta",exact:true}).click();
           await until(async()=>(await get("/__fixture/control")).attachments.some(a=>a.session==="B"&&a.mode==="CONTROL"),"new session control");await pause(1700);
           assert((await get("/__clipboard/control")).stages.length===stages,"Old image completion cannot stage for new target");assert(await terminal.getByRole("button",{name:/Remove file/}).count()===0,"New target composer has no old image");assert((await inputs()).length===5,"Switch sends no stale terminal input");await imageControl({delayReadMs:0});
-          await terminal.locator(".persea-unified-tag").click();await terminal.getByRole("button",{name:"Switch to alpha",exact:true}).click();
+          await terminal.locator(".persea-unified-tag").click();await terminal.getByRole("link",{name:"Switch to alpha",exact:true}).click();
           await until(async()=>(await get("/__fixture/control")).attachments.at(-1)?.session==="A"&&(await get("/__fixture/control")).attachments.at(-1)?.mode==="CONTROL","return to alpha");
         });
         await check("retention preferences persist across devices and duplicates keep identity",async()=>{

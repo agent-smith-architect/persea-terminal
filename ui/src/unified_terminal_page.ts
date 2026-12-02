@@ -261,6 +261,12 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     lastClientY: number;
     scrollFrame?: number;
   };
+  // Persistent directional start boundary for Shift+Click selection extension
+  // across history and live rows (clamped on eviction, cleared on reflow/reset).
+  private selectionAnchor?: {
+    absRow: number;
+    col: number;
+  };
   private projectedRow = -1;
   private projectedBuffer: "normal" | "alternate" = "normal";
   private applyingProjection = false;
@@ -415,6 +421,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   private readonly noticeDetail: HTMLParagraphElement;
   private readonly noticeCode: HTMLParagraphElement;
   private readonly takeControlButton: HTMLButtonElement;
+  private readonly watchReadOnlyLink: HTMLAnchorElement;
   private readonly reconnectButton: HTMLButtonElement;
   private takeoverPending = false;
   private firstCommitPublished = false;
@@ -603,6 +610,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   private fitHintPending = false;
 
   constructor(private readonly options: UnifiedTerminalPageOptions) {
+    this.claimIntent = options.initialClaimIntent ?? true;
     this.scrollbackScope = options.scrollbackScope ?? options.composerStorageScope;
     this.scrollbackRows = readTerminalScrollbackRows(this.scrollbackScope, options.historyRows ?? readScrollbackRows());
     this.sessionName = options.sessionName;
@@ -616,6 +624,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.terminalPosition = initialPreferences?.preferences.terminalPosition ?? DEFAULT_TERMINAL_POSITION;
     const shell = document.createElement("section");
     shell.className = "persea-unified-terminal";
+    shell.dataset.capabilityMode = options.capabilityMode;
     shell.dataset.theme = initialTheme.id;
     shell.dataset.terminalPosition = this.terminalPosition;
     shell.dataset.fontBaseline = fontBaselineAttribute(this.fontPreference);
@@ -896,6 +905,32 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     // composer header. This popover keeps what is about THIS terminal's view —
     // zoom and size.
     viewPopover.append(viewZoom, viewSize);
+    if (options.capabilityMode === "observe") {
+      composerToggle.hidden = true;
+      const modeBadge = document.createElement("span");
+      modeBadge.className = "persea-unified-mode-badge";
+      modeBadge.textContent = "Read-only";
+      controls.append(modeBadge);
+      if (options.switchToControl) {
+        const switchToControl = options.switchToControl;
+        const takeControlLink = document.createElement("a");
+        takeControlLink.className = "persea-unified-take-control-link";
+        takeControlLink.href = switchToControl.href();
+        takeControlLink.textContent = "Take control";
+        takeControlLink.title = "Open this session in control mode";
+        this.cleanupListeners.push(bindTapActivation(
+          takeControlLink,
+          (event) => {
+            takeControlLink.href = switchToControl.href();
+            if (event.isTrusted) void switchToControl.activate();
+          },
+          () => undefined,
+          () => !this.closed && takeControlLink.isConnected,
+          () => this.keyInteractionGeneration,
+        ));
+        controls.append(takeControlLink);
+      }
+    }
     controls.append(selectContext, paste, geometryReadout, quickActions, composerToggle);
     const explainer = document.createElement("div");
     explainer.className = "persea-unified-explainer";
@@ -1163,6 +1198,21 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       () => !this.closed,
       () => this.keyInteractionGeneration,
     ));
+    const watchReadOnlyLink = document.createElement("a");
+    watchReadOnlyLink.className = "persea-unified-notice__observe";
+    watchReadOnlyLink.textContent = "Watch read-only";
+    watchReadOnlyLink.hidden = true;
+    this.cleanupListeners.push(bindTapActivation(
+      watchReadOnlyLink,
+      (event) => {
+        if (!event.isTrusted || watchReadOnlyLink.hidden || !this.options.watchReadOnly) return;
+        watchReadOnlyLink.href = this.options.watchReadOnly.href();
+        void this.options.watchReadOnly.activate();
+      },
+      () => undefined,
+      () => !this.closed && !watchReadOnlyLink.hidden && this.options.watchReadOnly !== undefined,
+      () => this.keyInteractionGeneration,
+    ));
     const reconnectButton = document.createElement("button");
     reconnectButton.type = "button";
     reconnectButton.className = "persea-unified-notice__reconnect";
@@ -1187,7 +1237,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     noticeDashboard.className = "persea-unified-notice__dashboard";
     noticeDashboard.textContent = "Dashboard";
     noticeDashboard.href = "/";
-    noticeActions.append(takeControlButton, reconnectButton, noticeDashboard);
+    noticeActions.append(takeControlButton, watchReadOnlyLink, reconnectButton, noticeDashboard);
     notice.append(noticeHeadline, noticeDetail, noticeCode, noticeActions);
     this.connectionStatus = connectionStatus;
     this.refusalStrip = refusal;
@@ -1199,6 +1249,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.noticeDetail = noticeDetail;
     this.noticeCode = noticeCode;
     this.takeControlButton = takeControlButton;
+    this.watchReadOnlyLink = watchReadOnlyLink;
     this.reconnectButton = reconnectButton;
 
     // The composer dock: an in-flow grid row directly above the key bar. Its
@@ -1270,11 +1321,20 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
         interactionGeneration: () => this.keyInteractionGeneration,
         fetchPreview: (session, signal) => fetchSessionPreview(session, signal),
         theme: () => unifiedTheme(this.activeThemeID),
+        ...(options.sessionSwitch.siblingLiveScopes ? { siblingLiveScopes: options.sessionSwitch.siblingLiveScopes } : {}),
+        ...(options.sessionSwitch.focusSibling ? {
+          focusSibling: (session: DashboardSession) => {
+            this.setIdentityDetails(false);
+            this.options.sessionSwitch?.focusSibling?.(session);
+          },
+        } : {}),
+        ...(options.sessionSwitch.loadWorkspaces ? { loadWorkspaces: options.sessionSwitch.loadWorkspaces } : {}),
       });
       this.cleanupListeners.push(() => switcher.dispose());
       this.cleanupListeners.push(bindTapActivation(
         switcher.refresh,
         () => {
+          if (switcher.refreshWorkspacesIfVisible()) return;
           switcher.requestRefreshSort();
           void this.loadSessionInventory(true);
         },
@@ -1594,24 +1654,46 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     const onHistoryMouseDown = (event: MouseEvent) => {
       if (this.closed || this.selectMode || event.button !== 0 || this.terminal.buffer.active.type !== "normal") return;
       this.syncEvictionForInteractiveRead();
-      const cell = this.bufferCellAtClientPoint(event.clientX, event.clientY, true, event.detail === 2 ? "cell" : "boundary");
+      const cell = this.bufferCellAtClientPoint(event.clientX, event.clientY, true, !event.shiftKey && event.detail === 2 ? "cell" : "boundary");
       if (!cell || cell.row >= this.syncedBaseY) return;
       event.preventDefault();
-      if (event.detail >= 3) {
-        this.selectHistoryLogicalLine(cell.row);
-        this.focusTerminalPreservingKeyboard();
-        return;
-      }
-      if (event.detail === 2) {
-        this.selectHistoryWord(cell.row, cell.column);
-        this.focusTerminalPreservingKeyboard();
-        return;
+      if (!event.shiftKey) {
+        if (event.detail >= 3) {
+          this.selectHistoryLogicalLine(cell.row);
+          this.focusTerminalPreservingKeyboard();
+          return;
+        }
+        if (event.detail === 2) {
+          this.selectHistoryWord(cell.row, cell.column);
+          this.focusTerminalPreservingKeyboard();
+          return;
+        }
+      } else if (!event.altKey) {
+        const anchor = this.resolveSelectionAnchor();
+        if (anchor) {
+          this.stopHistoryDragScroll();
+          this.selectionAnchor = anchor;
+          this.historyDrag = {
+            anchorAbsRow: anchor.absRow,
+            anchorCol: anchor.col,
+            startedInHistory: true,
+            active: true,
+            startX: event.clientX,
+            startY: event.clientY,
+            lastClientX: event.clientX,
+            lastClientY: event.clientY,
+          };
+          this.updateHistoryDragSelection(event.clientX, event.clientY);
+          return;
+        }
       }
       this.terminal.clearSelection();
       this.stopHistoryDragScroll();
+      const anchor = { absRow: this.evictionOffset + cell.row, col: cell.column };
+      this.selectionAnchor = anchor;
       this.historyDrag = {
-        anchorAbsRow: this.evictionOffset + cell.row,
-        anchorCol: cell.column,
+        anchorAbsRow: anchor.absRow,
+        anchorCol: anchor.col,
         startedInHistory: true,
         active: false,
         startX: event.clientX,
@@ -1627,16 +1709,49 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
         || event.button !== 0
         || event.altKey
         || this.terminal.buffer.active.type !== "normal"
-        || this.terminal.modes.mouseTrackingMode !== "none"
-        || this.syncedBaseY <= 0
       ) return;
       this.syncEvictionForInteractiveRead();
       const cell = this.bufferCellAtClientPoint(event.clientX, event.clientY, true, "boundary");
       if (!cell || cell.row < this.syncedBaseY) return;
+      if (event.shiftKey && this.syncedBaseY > 0) {
+        const anchor = this.resolveSelectionAnchor();
+        const anchorRow = anchor ? anchor.absRow - this.evictionOffset : -1;
+        if (anchor && anchorRow < this.syncedBaseY) {
+          // Extending a history-anchored selection into the live screen: handle
+          // cleanly in capture phase so xterm's pinned viewport cannot drop the
+          // history portion or transmit spurious mouse-reporting bytes.
+          event.preventDefault();
+          event.stopPropagation();
+          this.stopHistoryDragScroll();
+          this.selectionAnchor = anchor;
+          this.historyDrag = {
+            anchorAbsRow: anchor.absRow,
+            anchorCol: anchor.col,
+            startedInHistory: false,
+            active: true,
+            startX: event.clientX,
+            startY: event.clientY,
+            lastClientX: event.clientX,
+            lastClientY: event.clientY,
+          };
+          this.updateHistoryDragSelection(event.clientX, event.clientY);
+          return;
+        }
+      }
+      const mouseReporting = this.terminal.modes.mouseTrackingMode !== "none";
+      if (!event.shiftKey && mouseReporting) return;
+      if (!event.shiftKey) {
+        this.selectionAnchor = { absRow: this.evictionOffset + cell.row, col: cell.column };
+      }
+      if (mouseReporting || this.syncedBaseY <= 0) return;
       this.stopHistoryDragScroll();
+      const anchor = event.shiftKey
+        ? (this.resolveSelectionAnchor() ?? { absRow: this.evictionOffset + cell.row, col: cell.column })
+        : { absRow: this.evictionOffset + cell.row, col: cell.column };
+      this.selectionAnchor = anchor;
       this.historyDrag = {
-        anchorAbsRow: this.evictionOffset + cell.row,
-        anchorCol: cell.column,
+        anchorAbsRow: anchor.absRow,
+        anchorCol: anchor.col,
         startedInHistory: false,
         active: false,
         startX: event.clientX,
@@ -1797,10 +1912,12 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       this.renderContextualSelectionState();
     }));
     this.terminalDisposables.push(this.terminal.onData((value) => {
+      if (this.options.capabilityMode === "observe") return;
       this.scrollToBottom();
       this.sendInput(new TextEncoder().encode(value));
     }));
     this.terminalDisposables.push(this.terminal.onBinary((value) => {
+      if (this.options.capabilityMode === "observe") return;
       this.scrollToBottom();
       const bytes = Uint8Array.from(value, (character) => character.charCodeAt(0) & 0xff);
       this.sendInput(bytes);
@@ -3915,7 +4032,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   }
 
   private resumeTyping(): void {
-    if (this.closed || !this.typingPaused || this.typingResumePending) return;
+    if (this.closed || this.options.capabilityMode !== "control" || !this.typingPaused || this.typingResumePending) return;
     const request = this.options.port.requestInputResume;
     if (request === undefined) {
       this.setTypingPaused(false);
@@ -4051,6 +4168,13 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.takeControlButton.hidden = !claimable;
     this.takeControlButton.disabled = false;
     this.takeControlButton.textContent = "Take control here";
+    const canObserve = claimable && this.options.watchReadOnly !== undefined;
+    this.watchReadOnlyLink.hidden = !canObserve;
+    if (canObserve && this.options.watchReadOnly) {
+      this.watchReadOnlyLink.href = this.options.watchReadOnly.href();
+    } else {
+      this.watchReadOnlyLink.removeAttribute("href");
+    }
     this.noticePanel.hidden = false;
     this.shownNotice = code;
     this.connectionStatus.textContent = "";
@@ -4548,6 +4672,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.committedRows = rows;
     if (this.terminal.cols !== columns || this.terminal.rows !== rows) {
       this.finishHistoryDrag(false);
+      this.selectionAnchor = undefined;
       this.terminal.resize(columns, rows);
       this.syncEvictionOffset();
       this.historyBackdrop.invalidate();
@@ -5311,10 +5436,21 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
 
   private resetEvictionTracking(): void {
     this.finishHistoryDrag(false);
+    this.selectionAnchor = undefined;
     this.evictionMarker?.dispose();
     this.evictionMarker = undefined;
     this.evictionMarkerRow = -1;
     this.evictionOffset = 0;
+  }
+
+  private resolveSelectionAnchor(): { absRow: number; col: number } | undefined {
+    if (this.selectionAnchor) return this.selectionAnchor;
+    if (!this.terminal.hasSelection()) return undefined;
+    const pos = this.terminal.getSelectionPosition();
+    if (!pos) return undefined;
+    const forward = pos.start.y < pos.end.y || (pos.start.y === pos.end.y && pos.start.x <= pos.end.x);
+    const start = forward ? pos.start : pos.end;
+    return { absRow: this.evictionOffset + start.y, col: start.x };
   }
 
   private syncEvictionOffset(): number {
@@ -5682,6 +5818,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     let end = clampedCol + 1;
     while (start > 0 && isSep(charAt(start - 1)) === clickedSep) start -= 1;
     while (end < cols && isSep(charAt(end)) === clickedSep) end += 1;
+    this.selectionAnchor = { absRow: this.evictionOffset + row, col: start };
     this.terminal.select(start, row, Math.max(1, end - start));
   }
 
@@ -5691,6 +5828,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     let end = start;
     while (start > 0 && normal.getLine(start)?.isWrapped) start -= 1;
     while (end + 1 < normal.length && normal.getLine(end + 1)?.isWrapped) end += 1;
+    this.selectionAnchor = { absRow: this.evictionOffset + start, col: 0 };
     this.terminal.selectLines(start, end);
   }
 
@@ -5776,7 +5914,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     const drag = this.historyDrag;
     this.stopHistoryDragScroll();
     this.historyDrag = undefined;
-    if (allowFocusOnClick && drag?.startedInHistory && !this.closed && !this.selectMode) {
+    if (allowFocusOnClick && (drag?.startedInHistory || drag?.active) && !this.closed && !this.selectMode) {
       this.focusTerminalPreservingKeyboard();
     }
   }
@@ -5799,6 +5937,8 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.activeBufferType = type;
     this.projectedRow = -1;
     if (type === "alternate") {
+      this.finishHistoryDrag(false);
+      this.selectionAnchor = undefined;
       this.historyBackdrop.hide();
       this.syncNativeScroll(true);
     } else {
@@ -6372,7 +6512,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   }
 
   private toggleComposer(event: Event): void {
-    if (this.closed || !this.composer) return;
+    if (this.closed || this.options.capabilityMode === "observe" || !this.composer) return;
     if (this.composerIsOpen()) this.composer.closeFromTrustedEvent(event);
     else this.composer.openFromTrustedEvent(event);
   }

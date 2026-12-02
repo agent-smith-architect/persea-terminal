@@ -3,6 +3,7 @@ import {
   extractFrozenRangeRichCopy,
   extractLiveSelectionRichCopy,
   renderStyledRowsToHtml,
+  richCopyFontFamily,
   sanitizeCssColor,
   sanitizeCssFontFamily,
 } from "../src/terminal_rich_copy";
@@ -22,6 +23,15 @@ assertEqual(sanitizeCssColor("#00ff88"), "#00ff88");
 assertEqual(sanitizeCssColor("rgb(10, 20, 30)"), "rgb(10, 20, 30)");
 assertEqual(sanitizeCssColor("red; background:url(javascript:alert(1))"), undefined);
 assertEqual(sanitizeCssFontFamily(`"JetBrains Mono"; background:red`), "'JetBrains Mono' background:red");
+assertEqual(
+  richCopyFontFamily("ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace"),
+  "Menlo, Monaco, Consolas, monospace",
+);
+assertEqual(
+  richCopyFontFamily("ui-monospace, monospace"),
+  "Menlo, Consolas, DejaVu Sans Mono, Liberation Mono, Monaco, monospace",
+);
+assertEqual(richCopyFontFamily("JetBrains Mono, monospace"), "JetBrains Mono, monospace");
 
 // Styled HTML preserves colors, bold/italic/underline/strikethrough, trims unstyled tails,
 // joins wrapped lines, and keeps colored background trailing spaces intact.
@@ -129,6 +139,7 @@ const frozen = extractFrozenRangeRichCopy(
 assertOk(frozen);
 assertEqual(frozen.plain, "lo green world\nline two");
 assertOk(!frozen.html.includes("background-color:#0b0f14"), "frozen copy must not emit terminal canvas background");
+assertOk(frozen.html.includes("font-family:Menlo, Consolas, DejaVu Sans Mono, Liberation Mono, Monaco, monospace;"), "frozen copy must replace unportable ui-monospace with concrete portable monospace stack");
 assertOk(frozen.html.includes('lo <span style="color:#22cc66;font-weight:700">green</span> world\n<span style="color:#6699ff">line </span>two'));
 
 // Live xterm rectangular (Alt-drag column) selection must never leak unselected
@@ -178,8 +189,10 @@ const rectTerminal = {
 const rectRich = extractLiveSelectionRichCopy(rectTerminal, 14);
 assertOk(rectRich, "rectangular column selection should produce rich HTML");
 assertEqual(rectRich.plain, "1\n2\n3");
+assertOk(rectRich.html.includes("font-family:Menlo, Consolas, DejaVu Sans Mono, Liberation Mono, Monaco, monospace;"));
 assertOk(rectRich.html.includes("#22cc66") && rectRich.html.includes("#6699ff") && rectRich.html.includes("#ff5555"));
-assertOk(!rectRich.html.includes("first") && !rectRich.html.includes("other") && !rectRich.html.includes("third") && !rectRich.html.includes("A") && !rectRich.html.includes("B") && !rectRich.html.includes("C"), "rectangular rich HTML disclosed unselected adjacent characters");
+const rectBody = rectRich.html.replace(/^<pre[^>]*>|<\/pre>$/g, "");
+assertOk(!rectBody.includes("first") && !rectBody.includes("other") && !rectBody.includes("third") && !rectBody.includes("A") && !rectBody.includes("B") && !rectBody.includes("C"), "rectangular rich HTML disclosed unselected adjacent characters");
 
 const mismatchTerminal = {
   ...rectTerminal,

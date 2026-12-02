@@ -46,16 +46,23 @@ must not make a freshly selected four-hour duration read as five hours.
 
 ## Copying and importing
 
-- Persea's terminal Copy writes both rich HTML (`text/html` using monospace
-  `white-space: pre-wrap` without an opaque canvas background or fixed shrunk
-  font size so pasted text adapts cleanly to light or dark rich-text documents
-  while preserving ANSI/RGB accent colors, explicit highlight/inverse
-  backgrounds, bold, dim, italic, underline, and strikethrough) and plain text
-  (`text/plain`) to the local device clipboard for live and frozen Select
-  copies, falling back to `writeText` when `ClipboardItem` is unavailable,
-  while independently storing plain text in the shared clipboard. A
-  shared-store outage must not prevent a successful local copy. Feedback
-  distinguishes the two outcomes.
+- Persea's terminal Copy writes both rich HTML (`text/html` using a concrete,
+  cross-platform monospace font stack — `Menlo, Consolas, DejaVu Sans Mono,
+  Liberation Mono, Monaco, monospace` — and `white-space: pre-wrap` without an
+  opaque canvas background or fixed shrunk font size so pasted text preserves
+  monospace alignment and adapts cleanly to light or dark rich-text documents
+  such as Apple Notes, Mail, or Word while preserving ANSI/RGB accent colors,
+  explicit highlight/inverse backgrounds, bold, dim, italic, underline, and
+  strikethrough) and plain text (`text/plain`) to the local device clipboard
+  for live, history, and frozen Select copies, falling back to `writeText`
+  when `ClipboardItem` is unavailable, while independently storing plain text
+  in the shared clipboard. A shared-store outage must not prevent a successful
+  local copy. Feedback distinguishes the two outcomes.
+- Desktop mouse selection supports `Shift+Click` selection extension across
+  normal-screen scrollback history rows and across the history/live boundary in
+  both directions (in addition to live-screen selection and cross-boundary drag)
+  without jumping scroll or emitting mouse-reporting bytes when mouse tracking
+  is active.
 - A trusted browser Copy (`Cmd+C`/`Ctrl+C` with a selection) in Persea's
   terminal or frozen selection populates both `text/html` and `text/plain` on
   the clipboard event and shares the plain text (composer and Clipboard editor

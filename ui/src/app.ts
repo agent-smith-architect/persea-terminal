@@ -11,14 +11,15 @@ export { decodeBrowserFrame, decodeServerFrame, encodeBrowserFrame, encodeServer
 export { WebSocketAttachmentTransport } from "./websocket_attachment_transport";
 
 import { validateComposerStorageScope } from "./composer_storage_scope";
-import { UnifiedPaneController, fetchInventory, freshHandle, type ResolvedPaneIdentity, type SessionSwitchBoundState, type SessionSwitchCommitPhase, type UnifiedPaneObserver } from "./unified_pane_controller";
-import { Dashboard, adoptFailureMessage, authorityFromDraftScope, parseHistoryChoice, resolveDraftScope, unifiedBlockedMessage, unifiedTerminalURL, type HistoryChoice } from "./dashboard";
+import { UnifiedPaneController, fetchInventory, freshHandle, type ResolvedPaneIdentity, type SessionSwitchBoundState, type SessionSwitchCommitPhase, type UnifiedEngine, type UnifiedPaneObserver } from "./unified_pane_controller";
+import { Dashboard, adoptFailureMessage, authorityFromDraftScope, parseHistoryChoice, resolveDraftScope, unifiedAdoptURL, unifiedBlockedMessage, type AttachmentMode, type DashboardSession, type HistoryChoice } from "./dashboard";
 import { boundedFetch, RequestTimeoutError } from "./bounded_fetch";
 import { refreshCSRFToken } from "./csrf_refresh";
 import { stageSessionAttachment } from "./image_staging_client";
-import { createCommittedSessionRecorder, dropPendingSession, newOperationId, pendingIdentityFromSession, sessionScopeIdentity, stagePendingSession, takePendingSession, writeLastSession } from "./session_memory";
+import { createCommittedSessionRecorder, dropPendingSession, pendingIdentityFromSession, sessionScopeIdentity, takePendingSession, writeLastSession, type PendingSessionIdentity } from "./session_memory";
 import { SnippetService, deviceOrigin } from "./snippet_client";
 import { OperatorPreferencesService } from "./operator_preferences";
+import { WorkspaceAPI } from "./workspace_api";
 import { bootWorkspace } from "./workspace_page";
 import { nextInventoryReadOrder } from "./inventory_read_order";
 
@@ -77,28 +78,278 @@ function takeUnifiedReloadHandle(): string | undefined {
   return undefined;
 }
 
+type ActiveTerminalMount = Readonly<{
+  generation: number;
+  cleanup(): void;
+}>;
+
+let activeTerminalMount: ActiveTerminalMount | undefined;
+let terminalMountGeneration = 0;
+
+type MountUnifiedTerminalOptions = Readonly<{
+  root: HTMLElement;
+  styleNonce: string;
+  mode: AttachmentMode;
+  engine: UnifiedEngine;
+  handle: string;
+  historyRows: HistoryChoice;
+  draftScopeFragment: string | null;
+  sourceLabel?: string;
+  aliasLabel?: string;
+  imageRealm?: string;
+  claimIntent: boolean;
+  stagedCandidate?: PendingSessionIdentity;
+  preferences?: OperatorPreferencesService;
+}>;
+
+async function mountUnifiedTerminal(params: MountUnifiedTerminalOptions): Promise<void> {
+  const mountGen = ++terminalMountGeneration;
+  activeTerminalMount?.cleanup();
+  activeTerminalMount = undefined;
+
+  const { root, styleNonce, mode, engine, handle, draftScopeFragment, claimIntent } = params;
+  let historyRows = params.historyRows;
+  let currentScope = draftScopeFragment;
+  let currentName = params.sourceLabel;
+  let currentAlias = params.aliasLabel;
+
+  const composerStorageScope = validateComposerStorageScope(draftScopeFragment);
+  const committedSession = createCommittedSessionRecorder({
+    mode: "navigation",
+    storage: window.localStorage,
+    identity: mode === "control" ? params.stagedCandidate : undefined,
+    pageDraftScope: draftScopeFragment,
+  });
+  const snippets = new SnippetService({
+    origin: deviceOrigin(window),
+    ...(typeof navigator !== "undefined" && navigator.clipboard ? { clipboard: navigator.clipboard } : {}),
+  });
+  const decodedScope = draftScopeFragment ? sessionScopeIdentity(draftScopeFragment) : undefined;
+  const boundImageRealm = params.imageRealm && (!decodedScope || decodedScope.realm === params.imageRealm) ? params.imageRealm : undefined;
+  const initialIdentity: ResolvedPaneIdentity | undefined = decodedScope ? Object.freeze({
+    selector: Object.freeze({ realm: decodedScope.realm, server: decodedScope.server, name: params.sourceLabel ?? decodedScope.sessionId }),
+    incarnationKey: draftScopeFragment!,
+    sessionId: decodedScope.sessionId,
+  }) : undefined;
+  const switchProbe = (window as unknown as Readonly<{
+    __perseaSessionSwitchSwitchProbe?: (phase: SessionSwitchCommitPhase, sample: () => SessionSwitchBoundState) => void;
+    __perseaSessionSwitchAuthorityProbe?: NonNullable<UnifiedPaneObserver["authorityResult"]>;
+  }>).__perseaSessionSwitchSwitchProbe;
+  const authorityProbe = (window as unknown as Readonly<{
+    __perseaSessionSwitchAuthorityProbe?: NonNullable<UnifiedPaneObserver["authorityResult"]>;
+  }>).__perseaSessionSwitchAuthorityProbe;
+
+  // One server preference read per document, completed before xterm
+  // construction so the authoritative font baseline precedes the first fit.
+  // Failure resolves to bounded defaults; it never blocks attachment use.
+  const preferences = params.preferences ?? new OperatorPreferencesService();
+  if (!params.preferences) await preferences.load();
+  if (mountGen !== terminalMountGeneration) {
+    snippets.dispose();
+    committedSession.abandon();
+    return;
+  }
+  const stopWatchingPreferences = preferences.watchExternalChanges({ refetchOnForeground: true });
+  const disposeTap = installTapFeedback(document);
+  const workspaceAPI = new WorkspaceAPI();
+  let modeSwitchAbort: AbortController | undefined;
+
+  const linkForMode = (targetMode: AttachmentMode): string => {
+    if (!currentScope) return "/";
+    return unifiedAdoptURL(
+      window.location.href,
+      {
+        name: currentName ?? sessionScopeIdentity(currentScope)?.sessionId ?? "session",
+        draftScope: currentScope,
+        aliases: currentAlias ? [{ displayAlias: currentAlias }] : [],
+      },
+      historyRows,
+      targetMode,
+    );
+  };
+
+  const transitionMode = async (targetMode: AttachmentMode): Promise<void> => {
+    if (mountGen !== terminalMountGeneration || !currentScope) return;
+    const scope = currentScope;
+    modeSwitchAbort?.abort();
+    const abort = new AbortController();
+    modeSwitchAbort = abort;
+    try {
+      const inventory = await fetchInventory(abort.signal);
+      if (abort.signal.aborted || mountGen !== terminalMountGeneration) return;
+      const resolved = resolveDraftScope(inventory, scope);
+      if (resolved.kind !== "found" || resolved.session.unified?.state !== "open") {
+        window.location.assign(linkForMode(targetMode));
+        return;
+      }
+      const session = resolved.session;
+      const nextHistory = readTerminalScrollbackRows(session.draftScope, historyRows);
+      const nextURL = unifiedAdoptURL(window.location.href, session, nextHistory, targetMode);
+      window.history.replaceState(window.history.state, "", nextURL);
+      await mountUnifiedTerminal({
+        root,
+        styleNonce,
+        mode: targetMode,
+        engine,
+        handle: session.handles[targetMode],
+        historyRows: nextHistory,
+        draftScopeFragment: session.draftScope,
+        sourceLabel: session.name,
+        ...(session.aliases[0]?.displayAlias ? { aliasLabel: session.aliases[0].displayAlias } : {}),
+        ...(session.canStageImages ? { imageRealm: session.realm } : {}),
+        // Explicit "Take control" from read-only carries operator intent;
+        // "Watch read-only" never claims control.
+        claimIntent: targetMode === "control",
+        ...(targetMode === "control" ? { stagedCandidate: pendingIdentityFromSession(session) } : {}),
+        preferences,
+      });
+    } catch {
+      if (abort.signal.aborted || mountGen !== terminalMountGeneration) return;
+      window.location.assign(linkForMode(targetMode));
+    }
+  };
+
+  const controller = new UnifiedPaneController({
+    root, styleNonce, capabilityMode: mode, engine, historyRows, initialHandle: handle,
+    initialClaimIntent: claimIntent,
+    ...(mode === "control" && currentScope ? {
+      watchReadOnly: Object.freeze({
+        href: () => linkForMode("observe"),
+        activate: () => transitionMode("observe"),
+      }),
+    } : {}),
+    ...(mode === "observe" && currentScope ? {
+      switchToControl: Object.freeze({
+        href: () => linkForMode("control"),
+        activate: () => transitionMode("control"),
+      }),
+    } : {}),
+    onScrollbackChanged: rows => {
+      historyRows = rows;
+      const current = new URL(window.location.href);
+      const fragment = new URLSearchParams(current.hash.slice(1));
+      fragment.set("history", String(rows));
+      current.hash = fragment.toString();
+      window.history.replaceState(window.history.state, "", current);
+    },
+    incarnationKey: draftScopeFragment,
+    snippets,
+    ...(initialIdentity ? { initialIdentity } : {}),
+    preferences,
+    loadWorkspaces: async (signal: AbortSignal) => (await workspaceAPI.list(signal)).items,
+    observer: Object.freeze({
+      ...committedSession,
+      openTransport: (generation: number): void => { committedSession.arm(generation); },
+      ...(typeof switchProbe === "function" ? { sessionSwitchPhase: switchProbe } : {}),
+      ...(typeof authorityProbe === "function" ? { authorityResult: authorityProbe } : {}),
+    }),
+    // Every call is a new read, so it always starts after any earlier save.
+    resolveInventory: async (signal) => {
+      const readOrder = nextInventoryReadOrder();
+      return Object.freeze({ generation: 0, readOrder, inventory: await fetchInventory(signal) });
+    },
+    ...(params.sourceLabel ? { sessionName: params.sourceLabel } : {}),
+    ...(params.aliasLabel ? { aliasLabel: params.aliasLabel } : {}),
+    ...(boundImageRealm ? { imageRealm: boundImageRealm } : {}),
+    ...(composerStorageScope ? { composerStorageScope } : {}),
+    ...(boundImageRealm ? { stageImage: (file: File, signal: AbortSignal) => stageSessionAttachment(boundImageRealm, file, signal) } : {}),
+    stageImageForRealm: (realm: string, file: File, signal: AbortSignal) => stageSessionAttachment(realm, file, signal),
+    mintReloadHandle: (source: string, signal: AbortSignal) => freshHandle(source, mode, signal),
+    rememberReloadHandle: (reloadHandle: string) => window.sessionStorage.setItem(UNIFIED_RELOAD_HANDLE_KEY, reloadHandle),
+    forgetReloadHandle: () => window.sessionStorage.removeItem(UNIFIED_RELOAD_HANDLE_KEY),
+    prepareLocation: (session) => {
+      const clean = new URL("/terminal", window.location.href);
+      clean.searchParams.set("engine", "unified-dev");
+      clean.hash = new URLSearchParams({
+        mode: "control", history: String(readTerminalScrollbackRows(session.draftScope)), engine: "unified-dev",
+        name: session.name,
+        ...(session.aliases[0]?.displayAlias ? { alias: session.aliases[0].displayAlias } : {}),
+        draft_scope: session.draftScope,
+        ...(session.canStageImages ? { image_realm: session.realm } : {}),
+      }).toString();
+      return () => window.history.replaceState(window.history.state, "", clean);
+    },
+    onIdentityReplaced: (next, session) => {
+      currentScope = next.incarnationKey;
+      currentName = session.name;
+      currentAlias = session.aliases[0]?.displayAlias;
+    },
+    onSessionCommitted: (session: DashboardSession) => {
+      if (mode !== "control") return;
+      const identity = pendingIdentityFromSession(session);
+      if (identity) writeLastSession(window.localStorage, Object.freeze({ ...identity, at: Date.now() }));
+    },
+  });
+
+  const onPageHide = (event: PageTransitionEvent): void => {
+    committedSession.abandon();
+    if (event.persisted) controller.suspend();
+    else controller.detach("page_hidden");
+  };
+  const onPageShow = (event: PageTransitionEvent): void => {
+    if (event.persisted) controller.resume();
+  };
+  window.addEventListener("pagehide", onPageHide);
+  window.addEventListener("pageshow", onPageShow);
+
+  activeTerminalMount = Object.freeze({
+    generation: mountGen,
+    cleanup: () => {
+      modeSwitchAbort?.abort();
+      modeSwitchAbort = undefined;
+      committedSession.abandon();
+      window.removeEventListener("pagehide", onPageHide);
+      window.removeEventListener("pageshow", onPageShow);
+      stopWatchingPreferences();
+      disposeTap();
+      controller.dispose("destroyed");
+      snippets.dispose();
+    },
+  });
+  controller.connect();
+}
+
 async function mountAdoptEntry(
   root: HTMLElement,
+  styleNonce: string,
   draftScope: string,
+  mode: AttachmentMode,
   requestedHistory: HistoryChoice,
   sourceLabel?: string,
   aliasLabel?: string,
-): Promise<boolean> {
+): Promise<void> {
   const preferences = new OperatorPreferencesService();
   await preferences.load().catch(() => undefined);
   document.body.dataset.perseaTheme = preferences.snapshot().preferences.theme;
   const disposeTap = installTapFeedback(document);
-  const transitionToTerminal = (session: Parameters<typeof unifiedTerminalURL>[2]): boolean => {
-    const identity = pendingIdentityFromSession(session);
-    const openId = identity ? (() => {
-      const id = newOperationId();
-      return id && stagePendingSession(window.localStorage, id, identity) === "staged" ? id : undefined;
-    })() : undefined;
+  // Hand off directly to mountUnifiedTerminal without rewriting #handle=... or
+  // recursing through boot(): a reload cannot clobber the freshly resolved
+  // handle with a stale sessionStorage reload token, observe links keep
+  // handles.observe, and passive arrivals start with claimIntent = false and
+  // never overwrite last-session memory.
+  const mountResolved = async (session: DashboardSession, explicitAction: boolean): Promise<void> => {
     disposeTap();
-    // Updating only the fragment on /terminal?engine=unified-dev keeps the
-    // current document without a reload, so signal boot() to mount the terminal.
-    window.location.replace(unifiedTerminalURL(window.location.href, session.handles.control, session, openId, requestedHistory));
-    return true;
+    const resolvedHistory = readTerminalScrollbackRows(session.draftScope, requestedHistory);
+    window.history.replaceState(
+      window.history.state,
+      "",
+      unifiedAdoptURL(window.location.href, session, resolvedHistory, mode),
+    );
+    await mountUnifiedTerminal({
+      root,
+      styleNonce,
+      mode,
+      engine: "unified-dev",
+      handle: session.handles[mode],
+      historyRows: resolvedHistory,
+      draftScopeFragment: session.draftScope,
+      sourceLabel: session.name,
+      ...(session.aliases[0]?.displayAlias ? { aliasLabel: session.aliases[0].displayAlias } : {}),
+      ...(session.canStageImages ? { imageRealm: session.realm } : {}),
+      claimIntent: explicitAction && mode === "control",
+      ...(explicitAction && mode === "control" ? { stagedCandidate: pendingIdentityFromSession(session) } : {}),
+      preferences,
+    });
   };
 
   const section = document.createElement("main");
@@ -134,16 +385,16 @@ async function mountAdoptEntry(
     inventory = await fetchInventory(new AbortController().signal);
   } catch {
     detail.textContent = "Could not load the live session list right now.";
-    return false;
+    return;
   }
   const resolved = resolveDraftScope(inventory, draftScope);
   if (resolved.kind === "missing") {
     detail.textContent = "This session is no longer running or has restarted.";
-    return false;
+    return;
   }
   if (resolved.kind === "ambiguous") {
     detail.textContent = "More than one live session matched this link. Open it from the Dashboard.";
-    return false;
+    return;
   }
   const session = resolved.session;
   const resolvedAlias = session.aliases[0]?.displayAlias;
@@ -153,20 +404,23 @@ async function mountAdoptEntry(
   document.title = `${resolvedAlias || session.name} · Persea Terminal`;
 
   if (session.unified?.state === "open") {
-    return transitionToTerminal(session);
+    await mountResolved(session, false);
+    return;
   }
   if (session.unified?.state !== "adoptable") {
     detail.textContent = session.unified
       ? unifiedBlockedMessage(session.unified.state)
       : "Browser access is unavailable for this session.";
-    return false;
+    return;
   }
 
-  detail.textContent = `${session.realm} · ${session.server} — Enable browser access to open this session in this window.`;
+  detail.textContent = mode === "observe"
+    ? `${session.realm} · ${session.server} — Enable browser access to watch this session read-only.`
+    : `${session.realm} · ${session.server} — Enable browser access to open this session in this window.`;
   const openBtn = document.createElement("button");
   openBtn.type = "button";
   openBtn.className = "adopt-launch__open";
-  openBtn.textContent = `Open ${session.name}`;
+  openBtn.textContent = mode === "observe" ? `Watch ${session.name} (read-only)` : `Open ${session.name}`;
   openBtn.addEventListener("click", async (event) => {
     if (!event.isTrusted || openBtn.disabled) return;
     openBtn.disabled = true;
@@ -186,7 +440,7 @@ async function mountAdoptEntry(
       }
       const freshSession = freshResolved.session;
       if (freshSession.unified?.state === "open") {
-        if (transitionToTerminal(freshSession)) await boot();
+        await mountResolved(freshSession, true);
         return;
       }
       if (freshSession.unified?.state !== "adoptable") {
@@ -211,7 +465,7 @@ async function mountAdoptEntry(
         credentials: "same-origin",
       });
       if (!response.ok) throw new Error(adoptFailureMessage(await response.text().catch(() => ""), response.status));
-      if (transitionToTerminal(freshSession)) await boot();
+      await mountResolved(freshSession, true);
     } catch (error) {
       status.textContent = error instanceof RequestTimeoutError
         ? "No reply from the server. Check your connection and try again."
@@ -221,7 +475,6 @@ async function mountAdoptEntry(
   });
   actions.prepend(openBtn);
   openBtn.focus({ preventScroll: true });
-  return false;
 }
 
 async function boot(): Promise<void> {
@@ -273,14 +526,16 @@ async function boot(): Promise<void> {
     if (!allowed.has(key) || seen.has(key)) throw new Error("terminal fragment fields must be unique and known");
     seen.add(key);
   });
+  const requestedMode = query.get("mode");
+  if (requestedMode !== null && requestedMode !== "observe" && requestedMode !== "control") {
+    throw new Error("mode must be observe or control");
+  }
+  const mode: AttachmentMode = requestedMode ?? "control";
   let handle = query.get("handle");
   const draftScopeFragment = query.get("draft_scope");
-  const composerStorageScope = validateComposerStorageScope(draftScopeFragment);
   if (handle === null && query.get("engine") === "unified-dev" && query.get("adopt") === "1" && draftScopeFragment) {
     const requestedHistory = readTerminalScrollbackRows(draftScopeFragment, query.has("history") ? parseHistoryChoice(query.get("history")) : readScrollbackRows());
-    if (await mountAdoptEntry(root, draftScopeFragment, requestedHistory, labelFromFragment(query.get("name")), labelFromFragment(query.get("alias")))) {
-      await boot();
-    }
+    await mountAdoptEntry(root, styleNonce, draftScopeFragment, mode, requestedHistory, labelFromFragment(query.get("name")), labelFromFragment(query.get("alias")));
     return;
   }
   if (handle === null && query.get("engine") === "unified-dev" && wasDocumentReload()) {
@@ -291,18 +546,13 @@ async function boot(): Promise<void> {
     return;
   }
   if (handle.length === 0) throw new Error("handle must be nonempty");
-  const requestedMode = query.get("mode");
-  if (requestedMode !== null && requestedMode !== "observe" && requestedMode !== "control") {
-    throw new Error("mode must be observe or control");
-  }
-  const mode = requestedMode ?? "control";
   const engineValue = query.get("engine");
   if (engineValue !== "unified-dev") throw new Error("engine must be unified-dev");
   const engine = engineValue;
   if (wasDocumentReload()) {
     handle = takeUnifiedReloadHandle() ?? handle;
   }
-  let historyRows = readTerminalScrollbackRows(draftScopeFragment, query.has("history") ? parseHistoryChoice(query.get("history")) : readScrollbackRows());
+  const historyRows = readTerminalScrollbackRows(draftScopeFragment, query.has("history") ? parseHistoryChoice(query.get("history")) : readScrollbackRows());
   // Display-only labelling. These come from the fragment, so they are
   // client-supplied and carry no authority whatsoever: the session that is
   // actually attached is fixed by the handle. They are rendered as text so a
@@ -310,133 +560,27 @@ async function boot(): Promise<void> {
   const sourceLabel = labelFromFragment(query.get("name"));
   const aliasLabel = labelFromFragment(query.get("alias"));
   const imageRealm = imageRealmFromFragment(query.get("image_realm"));
-  // One unified pane: the single-terminal page is one consumer of the
-  // per-pane controller (a workspace is N). Page-level behaviour — the
-  // one-shot reload handle in sessionStorage — stays here as callbacks;
-  // the controller owns the
-  // per-pane claim state, re-mint paths, transport, and page.
-  // The device remembers this
-  // session only after a real first COMMIT, AND only the identity that the
-  // trusted dashboard action staged from the authoritative inventory.
-  //
-  // Nothing here is read out of the fragment. A COMMIT proves that *a* handle
-  // attached; it does not prove that the fragment's `draft_scope` names that
-  // attachment, so a URL pairing a valid handle with another live
-  // incarnation's scope must not be able to rename "last session". The
-  // fragment scope is passed only as a cross-check: it must agree with the
-  // candidate, or nothing is recorded. A hand-edited or directly typed
-  // terminal URL has no candidate at all — it attaches normally and simply
-  // never rewrites the memory.
-  //
-  // The candidate is consumed here (single use) and tied to this one
-  // controller operation; every other outcome drops it without replay.
-  // This page may claim ONLY the candidate staged for its own navigation. A
-  // page with no scope drops the candidate instead of consuming it, so a
-  // hand-edited scope-less URL can neither use nor keep someone else's.
   const openId = query.get("open_id");
-  let staged;
+  let staged: PendingSessionIdentity | undefined;
   if (typeof draftScopeFragment === "string" && draftScopeFragment !== "") {
     staged = takePendingSession(window.localStorage, openId);
   } else {
     dropPendingSession(window.localStorage, openId);
   }
-  const committedSession = createCommittedSessionRecorder({
-    mode: "navigation",
-    storage: window.localStorage,
-    identity: staged,
-    pageDraftScope: draftScopeFragment,
-  });
-  window.addEventListener("pagehide", () => committedSession.abandon());
-  // ONE snippets/clips service per document (clipboard). Constructing it makes
-  // no request: it reads the store only once a pane's sheet puts a list on
-  // screen, and every pane in this document shares that one poll loop.
-  const snippets = new SnippetService({
-    origin: deviceOrigin(window),
-    ...(typeof navigator !== "undefined" && navigator.clipboard ? { clipboard: navigator.clipboard } : {}),
-  });
-  const decodedScope = draftScopeFragment ? sessionScopeIdentity(draftScopeFragment) : undefined;
-  const boundImageRealm = imageRealm && (!decodedScope || decodedScope.realm === imageRealm) ? imageRealm : undefined;
-  const initialIdentity: ResolvedPaneIdentity | undefined = decodedScope ? Object.freeze({
-    selector: Object.freeze({ realm: decodedScope.realm, server: decodedScope.server, name: sourceLabel ?? decodedScope.sessionId }),
-    incarnationKey: draftScopeFragment!,
-    sessionId: decodedScope.sessionId,
-  }) : undefined;
-  const switchProbe = (window as unknown as Readonly<{
-    __perseaSessionSwitchSwitchProbe?: (phase: SessionSwitchCommitPhase, sample: () => SessionSwitchBoundState) => void;
-    __perseaSessionSwitchAuthorityProbe?: NonNullable<UnifiedPaneObserver["authorityResult"]>;
-  }>).__perseaSessionSwitchSwitchProbe;
-  const authorityProbe = (window as unknown as Readonly<{
-    __perseaSessionSwitchAuthorityProbe?: NonNullable<UnifiedPaneObserver["authorityResult"]>;
-  }>).__perseaSessionSwitchAuthorityProbe;
-  // one server preference read per document, completed before xterm
-  // construction so the authoritative font baseline precedes the first fit.
-  // Failure resolves to bounded defaults; it never blocks attachment use.
-  const preferences = new OperatorPreferencesService();
-  await preferences.load();
-  // Other tabs (the dashboard's Appearance card) may change the record
-  // while this terminal is open; it follows without a reload.
-  preferences.watchExternalChanges({ refetchOnForeground: true });
-  installTapFeedback(document);
-  const controller = new UnifiedPaneController({
-    root, styleNonce, capabilityMode: mode, engine, historyRows, initialHandle: handle,
-    onScrollbackChanged: rows => {
-      historyRows = rows;
-      const current = new URL(window.location.href);
-      const fragment = new URLSearchParams(current.hash.slice(1));
-      fragment.set("history", String(rows));
-      current.hash = fragment.toString();
-      window.history.replaceState(window.history.state, "", current);
-    },
-    incarnationKey: draftScopeFragment,
-    snippets,
-    ...(initialIdentity ? { initialIdentity } : {}),
-    preferences,
-    // This page owns exactly one controller, so its first transport open is
-    // the operation the trusted action started; the recorder is armed from it
-    // rather than latching whichever generation happens to call first.
-    observer: Object.freeze({
-      ...committedSession,
-      openTransport: (generation: number): void => { committedSession.arm(generation); },
-      ...(typeof switchProbe === "function" ? { sessionSwitchPhase: switchProbe } : {}),
-      ...(typeof authorityProbe === "function" ? { authorityResult: authorityProbe } : {}),
-    }),
-    // Every call is a new read, so it always starts after any earlier save.
-    resolveInventory: async (signal) => {
-      const readOrder = nextInventoryReadOrder();
-      return Object.freeze({ generation: 0, readOrder, inventory: await fetchInventory(signal) });
-    },
-    ...(sourceLabel ? { sessionName: sourceLabel } : {}),
+  await mountUnifiedTerminal({
+    root,
+    styleNonce,
+    mode,
+    engine,
+    handle,
+    historyRows,
+    draftScopeFragment,
+    ...(sourceLabel ? { sourceLabel } : {}),
     ...(aliasLabel ? { aliasLabel } : {}),
-    ...(boundImageRealm ? { imageRealm: boundImageRealm } : {}),
-    ...(composerStorageScope ? { composerStorageScope } : {}),
-    ...(boundImageRealm ? { stageImage: (file: File, signal: AbortSignal) => stageSessionAttachment(boundImageRealm, file, signal) } : {}),
-    stageImageForRealm: (realm: string, file: File, signal: AbortSignal) => stageSessionAttachment(realm, file, signal),
-    mintReloadHandle: (source: string, signal: AbortSignal) => freshHandle(source, mode, signal),
-    rememberReloadHandle: (reloadHandle: string) => window.sessionStorage.setItem(UNIFIED_RELOAD_HANDLE_KEY, reloadHandle),
-    forgetReloadHandle: () => window.sessionStorage.removeItem(UNIFIED_RELOAD_HANDLE_KEY),
-    prepareLocation: (session) => {
-      const clean = new URL("/terminal", window.location.href);
-      clean.searchParams.set("engine", "unified-dev");
-      clean.hash = new URLSearchParams({
-        mode: "control", history: String(readTerminalScrollbackRows(session.draftScope)), engine: "unified-dev",
-        name: session.name,
-        ...(session.aliases[0]?.displayAlias ? { alias: session.aliases[0].displayAlias } : {}),
-        draft_scope: session.draftScope,
-        ...(session.canStageImages ? { image_realm: session.realm } : {}),
-      }).toString();
-      return () => window.history.replaceState(window.history.state, "", clean);
-    },
-    onSessionCommitted: (session) => {
-      const identity = pendingIdentityFromSession(session);
-      if (identity) writeLastSession(window.localStorage, Object.freeze({ ...identity, at: Date.now() }));
-    },
+    ...(imageRealm ? { imageRealm } : {}),
+    claimIntent: mode === "control",
+    ...(staged ? { stagedCandidate: staged } : {}),
   });
-  controller.connect();
-  window.addEventListener("pagehide", (event) => {
-    if (event.persisted) controller.suspend();
-    else controller.detach("page_hidden");
-  });
-  window.addEventListener("pageshow", (event) => { if (event.persisted) controller.resume(); });
 }
 
 void boot().catch((error: unknown) => {

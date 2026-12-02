@@ -158,7 +158,7 @@ async function main() {
         await menu.getByRole('button', { name: 'Hide preview of qt4', exact: true }).click();
       }
       const previewCountAfterRace = previewRequests;
-      const switchButton = menu.getByRole('button', { name: 'Switch to qt1', exact: true });
+      const switchButton = menu.getByRole('link', { name: 'Switch to qt1', exact: true });
       await control({ holdInventoryMs: 250 });
       const refreshed = page.waitForResponse(response => response.url().endsWith('/api/inventory'));
       await menu.getByRole('button', { name: 'Refresh sessions', exact: true }).click();

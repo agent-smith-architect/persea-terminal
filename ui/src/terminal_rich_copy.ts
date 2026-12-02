@@ -14,7 +14,25 @@ const ANSI_THEME_KEYS = Object.freeze([
 
 const DEFAULT_THEME_BG = "#111318";
 const DEFAULT_THEME_FG = "#f3f4f6";
-const DEFAULT_FONT_FAMILY = "ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace";
+const PORTABLE_MONOSPACE_FALLBACKS = Object.freeze([
+  "Menlo",
+  "Consolas",
+  "DejaVu Sans Mono",
+  "Liberation Mono",
+  "Monaco",
+  "monospace",
+]);
+const DEFAULT_FONT_FAMILY = PORTABLE_MONOSPACE_FALLBACKS.join(", ");
+const UNPORTABLE_RICH_COPY_FAMILIES = new Set([
+  "ui-monospace",
+  "sfmono-regular",
+  "system-ui",
+  "-apple-system",
+  "blinkmacsystemfont",
+  "ui-sans-serif",
+  "ui-serif",
+  "ui-rounded",
+]);
 
 export function rgbColor(value: number): string {
   return `#${(value & 0xffffff).toString(16).padStart(6, "0")}`;
@@ -64,6 +82,32 @@ export function sanitizeCssFontFamily(value: string | undefined): string {
   // Strip characters that could break out of an inline CSS declaration or HTML attribute.
   const cleaned = value.replace(/[;<>&\\]/g, "").replace(/"/g, "'").trim();
   return cleaned || DEFAULT_FONT_FAMILY;
+}
+
+/**
+ * Normalizes a terminal CSS font stack for pasted HTML so rich-text importers
+ * (such as Apple Notes, Mail, and Word) resolve a real installed monospace
+ * typeface instead of falling back to proportional body text when CSS-only
+ * keywords (`ui-monospace`) or PostScript names (`SFMono-Regular`) appear first.
+ */
+export function richCopyFontFamily(value: string | undefined): string {
+  const sanitized = sanitizeCssFontFamily(value);
+  const kept: string[] = [];
+  const seen = new Set<string>();
+  let hasConcrete = false;
+  for (const raw of sanitized.split(",")) {
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    const unquoted = trimmed.replace(/^'+|'+$/g, "").trim();
+    const key = unquoted.toLowerCase();
+    if (!unquoted || UNPORTABLE_RICH_COPY_FAMILIES.has(key) || seen.has(key)) continue;
+    seen.add(key);
+    kept.push(unquoted);
+    if (key !== "monospace") hasConcrete = true;
+  }
+  if (!hasConcrete) return DEFAULT_FONT_FAMILY;
+  if (!seen.has("monospace")) kept.push("monospace");
+  return kept.join(", ");
 }
 
 export type StyledCopyRow = Readonly<{
@@ -135,7 +179,7 @@ function inlineCssForStyle(style: FrozenTerminalCellStyle, defaultFg: string, de
 export function renderStyledRowsToHtml(rows: readonly StyledCopyRow[], options: RichCopyThemeOptions = {}): string {
   const bg = sanitizeCssColor(options.background) ?? DEFAULT_THEME_BG;
   const fg = sanitizeCssColor(options.foreground) ?? DEFAULT_THEME_FG;
-  const fontFamily = sanitizeCssFontFamily(options.fontFamily);
+  const fontFamily = richCopyFontFamily(options.fontFamily);
 
   const chunks: string[] = [];
   for (let index = 0; index < rows.length; index += 1) {

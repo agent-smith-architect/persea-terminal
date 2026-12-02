@@ -545,7 +545,7 @@ async function main() {
         await control({ sessionBState: "adoptable", holdAdoptionMs: 1_500 });
         await replacementPage.locator(".persea-unified-tag").click();
         await replacementPage.getByRole("button", { name: "Refresh sessions" }).click();
-        const beta = replacementPage.getByRole("button", { name: "Switch to beta" });
+        const beta = replacementPage.getByRole("link", { name: "Switch to beta" });
         await beta.waitFor();
         await beta.click();
         const replacementView = replacementPage.locator(".persea-unified-view-disclosure");

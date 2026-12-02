@@ -551,6 +551,69 @@ async function historyCase(browser, fixture, api, control, snapshot) {
         });
         const afterDbl = await measure(page);
         check(near(afterDbl.scrollTop, scrollBeforeDbl), `${viewport.name}: clicking history backdrop jumped scrollTop`, { before: scrollBeforeDbl, after: afterDbl.scrollTop });
+        // Shift+Click selection extension across all four quadrants (history->history
+        // forward & backward, history->live, live->history) plus mouse-reporting bypass.
+        const hRow5 = atTailAfterResize.historyRows.find((r) => r.row === atTailAfterResize.historyCount - 5);
+        const hRow4 = atTailAfterResize.historyRows.find((r) => r.row === atTailAfterResize.historyCount - 4);
+        const hRow2 = histRowAfterResize;
+        check(hRow5 && hRow4 && hRow2, `${viewport.name}: history rows missing for Shift+Click test`);
+        const scrollBeforeShift = atTailAfterResize.scrollTop;
+        // 1. History -> History forward, then backward around persistent anchor.
+        await page.mouse.click(atTailAfterResize.screen.x + cellW * 2.5, hRow4.y + hRow4.height / 2);
+        await page.keyboard.down("Shift");
+        await page.mouse.click(atTailAfterResize.screen.x + cellW * 10.5, hRow2.y + hRow2.height / 2);
+        await page.keyboard.up("Shift");
+        await eventually(async () => {
+          const sel = await page.evaluate(() => document.querySelectorAll(".persea-unified-history__sel").length);
+          check(sel === 3, `${viewport.name}: history->history Shift+Click must highlight 3 rows`, { sel });
+        });
+        await page.keyboard.down("Shift");
+        await page.mouse.click(atTailAfterResize.screen.x + cellW * 1.5, hRow5.y + hRow5.height / 2);
+        await page.keyboard.up("Shift");
+        await eventually(async () => {
+          const sel = await page.evaluate(() => document.querySelectorAll(".persea-unified-history__sel").length);
+          check(sel === 2, `${viewport.name}: backward history Shift+Click must pivot around original anchor (2 rows)`, { sel });
+        });
+        const afterShiftHist = await measure(page);
+        check(near(afterShiftHist.scrollTop, scrollBeforeShift), `${viewport.name}: Shift+Click in history jumped scrollTop`, { before: scrollBeforeShift, after: afterShiftHist.scrollTop });
+        // 2. History -> Live cross-boundary Shift+Click.
+        await page.mouse.click(atTailAfterResize.screen.x + cellW * 1.5, hRow2.y + hRow2.height / 2);
+        await page.keyboard.down("Shift");
+        await page.mouse.click(atTailAfterResize.screen.x + cellW * 10.5, atTailAfterResize.screen.y + atTailAfterResize.cell * 1.5);
+        await page.keyboard.up("Shift");
+        await eventually(async () => {
+          const info = await page.evaluate(() => ({
+            histSel: document.querySelectorAll(".persea-unified-history__sel").length,
+            pasteState: document.querySelector(".persea-unified-toolbar-paste")?.dataset.pasteState,
+          }));
+          check(info.histSel === 2 && info.pasteState === "copy", `${viewport.name}: history->live Shift+Click did not span both regions`, info);
+        });
+        // 3. Live -> History cross-boundary Shift+Click.
+        await page.mouse.click(atTailAfterResize.screen.x + cellW * 10.5, atTailAfterResize.screen.y + atTailAfterResize.cell * 1.5);
+        await page.keyboard.down("Shift");
+        await page.mouse.click(atTailAfterResize.screen.x + cellW * 1.5, hRow2.y + hRow2.height / 2);
+        await page.keyboard.up("Shift");
+        await eventually(async () => {
+          const info = await page.evaluate(() => ({
+            histSel: document.querySelectorAll(".persea-unified-history__sel").length,
+            pasteState: document.querySelector(".persea-unified-toolbar-paste")?.dataset.pasteState,
+          }));
+          check(info.histSel === 2 && info.pasteState === "copy", `${viewport.name}: live->history Shift+Click did not span both regions`, info);
+        });
+        // 4. Mouse-reporting bypass: history->live Shift+Click sends ZERO bytes to tmux.
+        await control({ writeLive: "\u001b[?1000h\u001b[?1006h" });
+        await delay(80);
+        const shiftInputsBefore = (await snapshot()).attachments.at(-1).inputs.length;
+        await page.mouse.click(atTailAfterResize.screen.x + cellW * 1.5, hRow2.y + hRow2.height / 2);
+        await page.keyboard.down("Shift");
+        await page.mouse.click(atTailAfterResize.screen.x + cellW * 10.5, atTailAfterResize.screen.y + atTailAfterResize.cell * 1.5);
+        await page.keyboard.up("Shift");
+        await delay(80);
+        const shiftInputsAfter = (await snapshot()).attachments.at(-1).inputs.slice(shiftInputsBefore).join("");
+        check(shiftInputsAfter === "", `${viewport.name}: history->live Shift+Click leaked mouse-reporting bytes`, { shiftInputsAfter });
+        await control({ writeLive: "\u001b[?1000l\u001b[?1006l" });
+        await delay(60);
+
         // Click clears selection and focuses without jumping scroll, then
         // Shift+PageUp and Shift+PageDown both page the outer viewport cleanly.
         await page.mouse.click(atTail.screen.x + cellW * 1, histRow.y + histRow.height / 2);
@@ -562,7 +625,7 @@ async function historyCase(browser, fixture, api, control, snapshot) {
         await scrollSettled();
         const afterPageDown = await measure(page);
         check(afterPageDown.scrollTop > afterPageUp.scrollTop + atTail.cell * 3, `${viewport.name}: Shift+PageDown did not scroll back toward live output`, { up: afterPageUp.scrollTop, down: afterPageDown.scrollTop });
-        facts.push(`${viewport.name} desktop cross-boundary drag (both directions), word-edge double-click & Shift+PageUp/PageDown PASS`);
+        facts.push(`${viewport.name} desktop cross-boundary drag, 4-quadrant Shift+Click, word-edge double-click & Shift+PageUp/PageDown PASS`);
       }
 
       // Entering Select freezes the exact scrolled pixels (tail, row boundary, AND mid-row).

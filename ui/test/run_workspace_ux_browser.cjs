@@ -411,14 +411,21 @@ async function main() {
       assert.equal(savedSwitchWs.tree.children[0].session.name, "ws03", "durable workspace must now reference ws03");
       assert.equal(savedSwitchWs.tree.children[0].alias_hint, "Live typed label", "Save switch must preserve pane label");
 
-      // Duplicate target (switching pane 1 to ws02 which is already pane 2) -> Save switch disabled, zero PUT
-      await switchPane("ws03", "ws02");
-      const dupSwitchState = await page.evaluate(() => ({
-        hidden: document.querySelector(".ws-workspace-save-switch")?.hidden,
-        disabled: document.querySelector(".ws-workspace-save-switch")?.disabled,
-      }));
-      assert.equal(dupSwitchState.hidden, false, "Save switch button should explain why duplicate cannot be saved");
-      assert.equal(dupSwitchState.disabled, true, "Save switch must be disabled when target is already another pane");
+      // Sibling-live target (ws02 is already live in pane 2) -> switcher link
+      // carries a read-only observe mirror href and plain click focuses pane 2
+      // without displacing its control lease or opening another socket.
+      const beforeSiblingFocus = await snap();
+      await page.locator('.ws-cell[data-ws-session="ws03"] .persea-unified-tag').click();
+      const siblingRow = page.locator('.ws-cell[data-ws-session="ws03"] .persea-unified-identity__details:not([hidden]) .persea-session-switcher__row[aria-label="Focus pane ws02"]');
+      await siblingRow.waitFor({ state: "visible" });
+      const siblingHref = await siblingRow.getAttribute("href");
+      assert.ok(siblingHref && siblingHref.includes("mode=observe") && siblingHref.includes("adopt=1") && !siblingHref.includes("handle="),
+        `sibling-live switcher link must target a handle-free observe mirror (got ${siblingHref})`);
+      await siblingRow.click();
+      await page.waitForFunction(() => document.querySelector('.ws-cell[data-ws-session="ws02"]')?.dataset.wsDesignated === "true");
+      const afterSiblingFocus = await snap();
+      assert.equal(afterSiblingFocus.attachments.length, beforeSiblingFocus.attachments.length,
+        "clicking a sibling-live session in the switcher must focus that pane without creating or displacing attachments");
 
       // Switch pane 1 to ws04 -> open Edit -> "Use current" stages ws04 -> Save keeps live ws04 socket!
       await switchPane("ws03", "ws04");
@@ -640,6 +647,243 @@ async function main() {
       assert.equal(phoneCheck.duplicates, 0, "phone must omit workspace duplicate button");
       assert.equal(phoneCheck.items, 2, "phone must still list saved workspaces");
       await phoneCtx.close();
+    }
+
+    // --- 10. Workspace Switcher, shared-socket reuse (including switched-pane),
+    // generation-guarded switch race, Alt+Shift+F6 -> W, full adoption authority,
+    // and bare hashchange honest landing card ---
+    {
+      await control({
+        reset: true,
+        sessions: ["ws01", "ws02", "ws03", "ws04", "ws05", "ws06"],
+        preferences: { theme: "tokyo-night", revision: 1, stored: true, available: true },
+        workspace: {
+          name: "Alpha",
+          tree: { kind: "split", direction: "row", weights: [50, 50], children: [leaf("ws01"), leaf("ws02")] },
+        },
+      });
+      await control({
+        workspace: {
+          name: "Beta",
+          tree: { kind: "split", direction: "row", weights: [50, 50], children: [leaf("ws03"), leaf("ws05")] },
+        },
+      });
+      await control({
+        workspace: {
+          name: "Gamma",
+          tree: { kind: "split", direction: "row", weights: [50, 50], children: [leaf("ws05"), leaf("ws06")] },
+        },
+      });
+      await control({ session: "ws05", projection: "adoptable", adopted: false });
+
+      const context = await browser.newContext(contextOptions({ viewport: { width: 1440, height: 900 } }));
+      const page = await context.newPage();
+      const errors = [];
+      page.on("pageerror", (e) => errors.push(String(e)));
+      page.on("console", (m) => { if (m.type() === "error") errors.push(m.text()); });
+
+      await page.goto(`${fixture.origin}/workspace?engine=unified-dev#name=Alpha`);
+      await page.locator(".ws-landing__open").click();
+      await page.waitForFunction(() => document.querySelectorAll('.ws-cell[data-ws-state="live"] .xterm-rows').length === 2);
+
+      // Switch pane 1 (ws01) in-place to ws03 so ws03 is live under ws01's cell key!
+      await page.locator('.ws-cell[data-ws-session="ws01"] .persea-unified-tag').click();
+      const ws03Row = page.locator('.ws-cell[data-ws-session="ws01"] .persea-unified-identity__details:not([hidden]) .persea-session-switcher__row[aria-label="Switch to ws03"]');
+      await ws03Row.waitFor({ state: "visible" });
+      await ws03Row.click();
+      await page.waitForFunction(() => (document.querySelector('.ws-cell[data-ws-session="ws01"]')?.textContent ?? "").includes("fixture-live ws03"));
+
+      const beforeWsSwitch = await snap();
+      const ws03AttBefore = beforeWsSwitch.attachments.find((a) => a.session === "ws03" && a.live);
+      const ws02AttBefore = beforeWsSwitch.attachments.find((a) => a.session === "ws02" && a.live);
+      assert.ok(ws03AttBefore && ws02AttBefore, "Alpha must have live ws03 (switched) and ws02 before switching workspace");
+
+      // Alt+Shift+F6 -> W opens the Workspace Switcher and focuses its search box!
+      await page.locator('.ws-cell[data-ws-session="ws02"] .xterm-helper-textarea').focus();
+      await page.keyboard.press("Alt+Shift+F6");
+      await page.keyboard.press("w");
+      await page.locator(".ws-workspace-switcher__menu:not([hidden])").waitFor();
+      const switcherState = await page.evaluate(() => ({
+        searchFocused: document.activeElement?.classList.contains("ws-workspace-switcher__search"),
+        items: [...document.querySelectorAll(".ws-workspace-switcher__item")].map((a) => ({
+          name: a.dataset.wsWorkspace,
+          href: a.getAttribute("href"),
+          hasDiagram: !!a.querySelector(".ws-mini"),
+        })),
+      }));
+      assert.equal(switcherState.searchFocused, true, "Alt+Shift+F6 then W must focus workspace switcher search");
+      assert.equal(switcherState.items.length, 3, `switcher must list all 3 workspaces (${JSON.stringify(switcherState.items)})`);
+      assert.ok(switcherState.items.every((item) => item.href && item.href.includes("/workspace?engine=unified-dev#name=") && item.hasDiagram),
+        `every workspace item must be a real link with a miniature diagram (${JSON.stringify(switcherState.items)})`);
+
+      // Switch Alpha -> Beta in-place: ws03 (previously switched under ws01!) MUST reuse its exact socket!
+      await page.locator('.ws-workspace-switcher__item[data-ws-workspace="Beta"]').click();
+      await page.waitForFunction(() => document.querySelector(".ws-workspace-title")?.textContent === "Beta"
+        && document.querySelectorAll('.ws-cell[data-ws-state="live"] .xterm-rows').length === 2);
+      const afterWsSwitch = await snap();
+      const ws03AttAfter = afterWsSwitch.attachments.find((a) => a.session === "ws03" && a.live);
+      const ws02AttAfter = afterWsSwitch.attachments.find((a) => a.id === ws02AttBefore.id);
+      const ws05AttAfter = afterWsSwitch.attachments.find((a) => a.session === "ws05" && a.live);
+      assert.equal(ws03AttAfter?.id, ws03AttBefore.id, "switching Alpha -> Beta must reuse ws03's EXACT live socket even when it was switched under ws01");
+      assert.equal(ws02AttAfter?.live, false, "departed ws02 socket must be closed cleanly");
+      assert.ok(ws05AttAfter, "new adoptable session ws05 must attach live in Beta");
+      const ws05Adoption = afterWsSwitch.adoptionBodies.find((b) => b.session_id === afterWsSwitch.sessions.find((s) => s.name === "ws05")?.sessionId);
+      assert.ok(ws05Adoption?.authority && ws05Adoption.authority.session_id === ws05Adoption.session_id,
+        `workspace adoption must carry full incarnation authority (${JSON.stringify(ws05Adoption)})`);
+      assert.ok(afterWsSwitch.attachments.every((a) => a.resizes === 0), "workspace switch must emit zero RESIZE_REQUEST");
+      assert.equal(afterWsSwitch.counters.refits, 0, "workspace switch must emit zero /api/session-refits");
+      assert.ok(page.url().includes("#name=Beta"), `URL must update to Beta (${page.url()})`);
+
+      // Generation-guarded switch race: hold inventory so Alpha finishes late while Gamma wins cleanly!
+      await control({ holdInventoryMs: 450 });
+      await page.locator(".ws-workspace-switcher__trigger").click();
+      await page.locator('.ws-workspace-switcher__item[data-ws-workspace="Alpha"]').click();
+      await page.locator(".ws-workspace-switcher__trigger").click();
+      await page.locator('.ws-workspace-switcher__item[data-ws-workspace="Gamma"]').click();
+      await page.waitForFunction(() => document.querySelector(".ws-workspace-title")?.textContent === "Gamma"
+        && document.querySelectorAll('.ws-cell[data-ws-state="live"] .xterm-rows').length === 2);
+      await page.waitForTimeout(600);
+      const afterRace = await snap();
+      assert.equal(await page.locator(".ws-workspace-title").textContent(), "Gamma", "late superseded Alpha switch must never repaint Gamma");
+      assert.ok(page.url().includes("#name=Gamma"), `late superseded Alpha switch must never rewrite Gamma URL (${page.url()})`);
+      assert.equal(afterRace.attachments.find((a) => a.session === "ws05" && a.live)?.id, ws05AttAfter.id, "Beta -> Gamma must reuse ws05's exact socket");
+      assert.ok(afterRace.attachments.every((a) => a.resizes === 0) && afterRace.counters.refits === 0, "raced workspace switch must emit zero resize/refit");
+
+      // Bare hashchange / browser Back tears down active panes and shows destination's honest landing card (zero auto-attach!).
+      const socketsBeforeBack = (await snap()).counters.websockets;
+      await page.evaluate(() => { window.location.hash = "name=Alpha"; });
+      await page.locator(".ws-landing__open").waitFor({ state: "visible" });
+      await page.waitForTimeout(250);
+      const afterHashChange = await snap();
+      assert.equal(afterHashChange.counters.websockets, socketsBeforeBack, "bare hashchange must NEVER auto-attach WebSockets");
+      assert.equal(afterHashChange.attachments.filter((a) => a.live).length, 0, "bare hashchange must close all departed workspace panes");
+      assert.equal(await page.locator(".ws-landing__title").textContent(), "Alpha", "bare hashchange must render destination workspace landing card");
+
+      assert.deepEqual(errors, [], `Workspace switcher browser errors: ${JSON.stringify(errors)}`);
+      await context.close();
+    }
+
+    // --- 11. Handle-free passive #adopt=1 arrival (claimIntent=false), mode=observe
+    // read-only mirror (zero INPUT / RESIZE_REQUEST / MODE_REQUEST(CONTROL) /
+    // INPUT_RESUME / refits + scroll stability), Watch read-only fresh handle,
+    // Take control explicit promotion, invalid mode refusal, & Switcher Workspaces tab ---
+    {
+      await control({
+        reset: true,
+        sessions: ["ws01", "ws02"],
+        preferences: { theme: "default", revision: 1, stored: true, available: true },
+        workspace: {
+          name: "Ops Desk",
+          tree: { kind: "split", direction: "row", weights: [50, 50], children: [leaf("ws01"), leaf("ws02")] },
+        },
+      });
+      await control({ session: "ws01", replayFocusReporting: true });
+      const context = await browser.newContext(contextOptions({ viewport: { width: 1280, height: 800 } }));
+      const controllerPage = await context.newPage();
+      const mirrorPage = await context.newPage();
+      const errors = [];
+      for (const p of [controllerPage, mirrorPage]) {
+        p.on("pageerror", (e) => errors.push(String(e)));
+        p.on("console", (m) => { if (m.type() === "error" && !m.text().includes("404")) errors.push(m.text()); });
+      }
+
+      // 11a. Open ws01 via Dashboard plain click (inline control open -> incumbent controller).
+      await controllerPage.goto(`${fixture.origin}/`);
+      const ws01OpenLink = controllerPage.locator('.session-card', { hasText: 'ws01' }).locator('a.action-unified-open');
+      await ws01OpenLink.waitFor({ state: "visible" });
+      const dashHref = await ws01OpenLink.getAttribute("href");
+      assert.ok(dashHref && dashHref.includes("adopt=1") && !dashHref.includes("handle="),
+        `Dashboard Open link href must be handle-free (got ${dashHref})`);
+      await ws01OpenLink.click();
+      await controllerPage.waitForFunction(() => document.querySelector(".xterm-rows")?.textContent?.includes("fixture-live ws01"));
+
+      // Verify single-terminal Switcher Sessions | Workspaces tab lazily loads /api/workspaces only on click.
+      const wsReadsBeforeMenu = (await snap()).counters.workspaceReads;
+      await controllerPage.locator(".persea-unified-tag").click();
+      await controllerPage.locator('.persea-session-switcher__row[aria-label="Switch to ws02"]').waitFor({ state: "visible" });
+      assert.equal((await snap()).counters.workspaceReads, wsReadsBeforeMenu, "opening Session Switcher in Sessions tab must make zero /api/workspaces reads");
+      await controllerPage.getByRole("tab", { name: "Workspaces", exact: true }).click();
+      const wsLink = controllerPage.locator('.persea-session-switcher__workspace');
+      await wsLink.first().waitFor({ state: "visible" });
+      assert.ok((await wsLink.first().getAttribute("href"))?.includes("/workspace?engine=unified-dev#name=Ops"), "Workspaces tab must render real workspace links");
+      await controllerPage.keyboard.press("Escape");
+
+      const incumbentSnap = await snap();
+      const incumbentAtt = incumbentSnap.attachments.find((a) => a.session === "ws01" && a.live && a.mode === "CONTROL");
+      assert.ok(incumbentAtt, "controllerPage must hold live CONTROL lease on ws01");
+
+      // 11b. Open the handle-free Dashboard link in a second tab (passive #adopt=1 arrival).
+      // Because claimIntent === false, it must NOT auto-take control!
+      const takeoversBefore = incumbentSnap.counters.takeovers;
+      await mirrorPage.goto(new URL(dashHref, fixture.origin).toString());
+      await mirrorPage.locator(".persea-unified-notice:not([hidden])").waitFor({ state: "visible" });
+      await mirrorPage.waitForTimeout(200);
+      const afterPassiveArrival = await snap();
+      assert.equal(afterPassiveArrival.counters.takeovers, takeoversBefore, "passive #adopt=1 arrival must NOT auto-issue /api/control-takeovers");
+      assert.equal(afterPassiveArrival.attachments.find((a) => a.id === incumbentAtt.id)?.live, true, "incumbent controller must stay live and undisplaced");
+      assert.equal(await mirrorPage.locator(".persea-unified-notice__take-control").isVisible(), true, "lease_held notice must offer Take control here");
+      assert.equal(await mirrorPage.locator(".persea-unified-notice__observe").isVisible(), true, "lease_held notice must offer Watch read-only");
+      const losingControlHandle = afterPassiveArrival.attachments.find((a) => a.closeReason === "lease_held")?.offeredHandle;
+
+      // 11c. Click "Watch read-only" -> mints a FRESH observe handle from inventory,
+      // displays replay + live output while incumbent keeps Control, emits ZERO write frames!
+      await mirrorPage.locator(".persea-unified-notice__observe").click();
+      await mirrorPage.waitForFunction(() => document.querySelector(".persea-unified-mode-badge")?.textContent === "Read-only"
+        && document.querySelector(".xterm-rows")?.textContent?.includes("fixture-live ws01"));
+      await control({ session: "ws01", writeLive: "MIRROR_LIVE_LINE_1" });
+      await mirrorPage.waitForFunction(() => document.querySelector(".xterm-rows")?.textContent?.includes("MIRROR_LIVE_LINE_1"));
+
+      // Scroll up with plenty of history, then type & trigger focus-in (DECSET 1004):
+      // observe mode must emit ZERO INPUT/RESIZE/CONTROL/RESUME frames AND never jump scroll!
+      const filler = Array.from({ length: 60 }, (_, i) => `mirror-scroll-${i}`).join("\r\n");
+      await control({ session: "ws01", writeLive: filler });
+      await mirrorPage.waitForFunction(() => document.querySelector(".xterm-rows")?.textContent?.includes("mirror-scroll-59"));
+      await mirrorPage.evaluate(() => { const s = document.querySelector(".persea-unified-scroll"); s.scrollTop = 20; });
+      await mirrorPage.waitForTimeout(100);
+      const scrollBeforeObserveInput = await mirrorPage.evaluate(() => document.querySelector(".persea-unified-scroll").scrollTop);
+      await mirrorPage.locator(".xterm-helper-textarea").focus();
+      await mirrorPage.keyboard.type("should-not-send-or-scroll");
+      await mirrorPage.waitForTimeout(120);
+      const scrollAfterObserveInput = await mirrorPage.evaluate(() => document.querySelector(".persea-unified-scroll").scrollTop);
+      assert.ok(Math.abs(scrollAfterObserveInput - scrollBeforeObserveInput) <= 2,
+        `observe mode must not jump scroll on keystrokes/queries (before=${scrollBeforeObserveInput}, after=${scrollAfterObserveInput})`);
+
+      const observeSnap = await snap();
+      const observeAtt = observeSnap.attachments.find((a) => a.session === "ws01" && a.live && a.handlePurpose === "observe");
+      assert.ok(observeAtt, "mirrorPage must have a live observe attachment");
+      assert.notEqual(observeAtt.offeredHandle, losingControlHandle, "Watch read-only must mint a FRESH observe handle, never reuse the consumed control handle");
+      assert.equal(observeAtt.mode, "OBSERVE", "mirror attachment must receive MODE OBSERVE");
+      assert.deepEqual(observeAtt.modeRequests, ["OBSERVE"], `observe attachment must only send MODE_REQUEST(OBSERVE), got ${JSON.stringify(observeAtt.modeRequests)}`);
+      assert.equal(observeAtt.inputs.length, 0, "observe attachment must send ZERO INPUT frames");
+      assert.ok(!observeAtt.frames.some((f) => f.startsWith("INPUT:") || f.startsWith("RESIZE_REQUEST:")),
+        `observe attachment emitted forbidden frames: ${JSON.stringify(observeAtt.frames)}`);
+      assert.equal(observeAtt.inputResumes, 0, "observe attachment must send ZERO PERSEA-INPUT-RESUME frames");
+      assert.equal(observeSnap.counters.refits, 0, "observe flow must send ZERO /api/session-refits");
+      assert.equal(observeSnap.attachments.find((a) => a.id === incumbentAtt.id)?.live, true, "incumbent controller must STILL hold Control uninterrupted");
+
+      // 11d. Clicking explicit "Take control" from read-only toolbar opens fresh control with claimIntent=true!
+      await mirrorPage.locator(".persea-unified-take-control-link").click();
+      await mirrorPage.waitForFunction(() => document.querySelector(".persea-unified-terminal")?.dataset.capabilityMode === "control"
+        && document.querySelector(".xterm-rows")?.textContent?.includes("fixture-live ws01"));
+      const afterPromote = await snap();
+      assert.equal(afterPromote.attachments.find((a) => a.id === incumbentAtt.id)?.live, false, "explicit Take control must displace the prior controller");
+      assert.equal(afterPromote.attachments.find((a) => a.id === observeAtt.id)?.live, false, "prior observe socket must be closed cleanly on Take control");
+      assert.ok(afterPromote.attachments.some((a) => a.session === "ws01" && a.live && a.mode === "CONTROL"), "promoted tab must hold live CONTROL");
+
+      // 11e. Malformed mode in #adopt=1 fragment fails closed before entering adopt flow!
+      const badPage = await context.newPage();
+      const badUrl = new URL(dashHref, fixture.origin);
+      const badFrag = new URLSearchParams(badUrl.hash.slice(1));
+      badFrag.set("mode", "bogus");
+      badUrl.hash = badFrag.toString();
+      await badPage.goto(badUrl.toString());
+      await badPage.locator(".persea-terminal-fatal").waitFor({ state: "visible" });
+      assert.ok((await badPage.locator(".persea-terminal-fatal").textContent()).includes("mode must be observe or control"),
+        "invalid mode on #adopt=1 must fail closed before mountAdoptEntry");
+      await badPage.close();
+
+      assert.deepEqual(errors, [], `Observe/arrival browser errors: ${JSON.stringify(errors)}`);
+      await context.close();
     }
 
     console.log(`workspace UX & dashboard polish browser tests (${ENGINE}): PASS`);
