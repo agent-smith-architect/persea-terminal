@@ -251,6 +251,40 @@ export function terminalURL(base: string, handle: string, mode: AttachmentMode, 
 // names a local storage entry, and the target still needs a valid handle, a
 // matching draft scope and a real COMMIT before anything is recorded. Omitted
 // by callers that only render a link and stage nothing.
+const VERIFIED_TERMINAL_HANDLE_KEY = "persea-verified-terminal-handle-v1";
+
+function safeTabSessionStorage(): Storage | undefined {
+  try { return typeof window !== "undefined" ? window.sessionStorage : undefined; } catch { return undefined; }
+}
+
+// Records a same-tab inventory-verified (handle, incarnationKey) pair right
+// before navigating from Dashboard into /terminal, so single-terminal → scratch
+// promotion only trusts handles whose incarnation binding came from live inventory.
+export function recordVerifiedTerminalHandle(storage: Pick<Storage, "setItem"> | undefined, handle: string, draftScope: string): void {
+  if (!storage || !handle || !draftScope) return;
+  try {
+    storage.setItem(VERIFIED_TERMINAL_HANDLE_KEY, JSON.stringify({ handle, incarnationKey: draftScope }));
+  } catch { /* degraded storage falls back safely to unverified */ }
+}
+
+export function takeVerifiedTerminalHandle(storage: Pick<Storage, "getItem" | "removeItem"> | undefined, handle: string, draftScope: string | null): boolean {
+  if (!storage) return false;
+  let raw: string | null;
+  try {
+    raw = storage.getItem(VERIFIED_TERMINAL_HANDLE_KEY);
+    storage.removeItem(VERIFIED_TERMINAL_HANDLE_KEY);
+  } catch {
+    return false;
+  }
+  if (!raw || !draftScope) return false;
+  try {
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    return parsed.handle === handle && parsed.incarnationKey === draftScope;
+  } catch {
+    return false;
+  }
+}
+
 export function unifiedTerminalURL(base: string, handle: string, session: DashboardSession, openId?: string, history: HistoryChoice = readScrollbackRows()): string {
   const labels = { name: session.name, ...(session.aliases.length ? { alias: session.aliases[0].displayAlias } : {}) };
   const url = new URL(terminalURL(base, handle, "control", readTerminalScrollbackRows(session.draftScope, history), labels, session.draftScope));
@@ -565,6 +599,7 @@ export class Dashboard {
         const match = soleRow.current();
         if (!match || !match.unified) return;
         if (match.unified.state === "open") {
+          recordVerifiedTerminalHandle(safeTabSessionStorage(), match.handles.control, match.draftScope);
           window.location.assign(unifiedTerminalURL(window.location.href, match.handles.control, match, this.stageSessionIdentity(match), this.scrollbackRows));
         } else if (match.unified.state === "adoptable") {
           const rowStatus = soleRow.el.querySelector<HTMLElement>(".session-unified-status") ?? this.status;
@@ -2055,6 +2090,7 @@ export class Dashboard {
       if (!response.ok) throw new Error(adoptFailureMessage(await response.text().catch(() => ""), response.status));
       assignText(status, "");
       const openId = this.stageSessionIdentity(session);
+      recordVerifiedTerminalHandle(safeTabSessionStorage(), session.handles.control, session.draftScope);
       window.location.assign(unifiedTerminalURL(window.location.href, session.handles.control, session, openId, this.scrollbackRows));
     } catch (error) {
       assignText(status, error instanceof RequestTimeoutError ? "No reply from the server. Check your connection and try again." : error instanceof Error ? error.message : "The session could not be opened.");
@@ -2705,6 +2741,7 @@ export class Dashboard {
         const modified = event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0;
         if (modified) return;
         event.preventDefault();
+        recordVerifiedTerminalHandle(safeTabSessionStorage(), current.handles.control, current.draftScope);
         window.location.assign(unifiedTerminalURL(window.location.href, current.handles.control, current, this.stageSessionIdentity(current), this.scrollbackRows));
       });
     } else {

@@ -302,15 +302,25 @@ function workspaceMatchesFilter(record: WorkspaceRecord, query: string): boolean
   return (record.tags ?? []).some((tag) => tag.toLowerCase().includes(normalized));
 }
 
+export type SessionSwitcherHostCallbacks = Readonly<{
+  siblingLiveScopes?: () => ReadonlySet<string>;
+  focusSibling?: (session: DashboardSession) => void;
+  canSplitSession?: (session: DashboardSession, direction: "row" | "column") => boolean;
+  splitSession?: (session: DashboardSession, direction: "row" | "column") => void;
+  loadWorkspaces?: (signal: AbortSignal) => Promise<readonly WorkspaceRecord[]>;
+}>;
+
 export class SessionSwitcherView {
   readonly search: HTMLInputElement;
   readonly sortButton: HTMLButtonElement;
   readonly refresh: HTMLButtonElement;
   private readonly sortLabel: HTMLSpanElement;
   private readonly list: HTMLDivElement;
+  private readonly modesBar?: HTMLDivElement;
   private readonly workspaceList?: HTMLDivElement;
   private readonly sessionsTab?: HTMLButtonElement;
   private readonly workspacesTab?: HTMLButtonElement;
+  private hostCallbacks: SessionSwitcherHostCallbacks;
   private viewMode: "sessions" | "workspaces" = "sessions";
   private workspaces: readonly WorkspaceRecord[] = [];
   private workspacesLoaded = false;
@@ -339,6 +349,13 @@ export class SessionSwitcherView {
   private readonly cleanup: (() => void)[] = [];
 
   constructor(private readonly options: SessionSwitcherViewOptions) {
+    this.hostCallbacks = Object.freeze({
+      ...(options.siblingLiveScopes ? { siblingLiveScopes: options.siblingLiveScopes } : {}),
+      ...(options.focusSibling ? { focusSibling: options.focusSibling } : {}),
+      ...(options.canSplitSession ? { canSplitSession: options.canSplitSession } : {}),
+      ...(options.splitSession ? { splitSession: options.splitSession } : {}),
+      ...(options.loadWorkspaces ? { loadWorkspaces: options.loadWorkspaces } : {}),
+    });
     this.search = document.createElement("input");
     this.search.type = "search";
     this.search.className = "persea-session-switcher__search";
@@ -396,6 +413,7 @@ export class SessionSwitcherView {
       workspacesTab.setAttribute("aria-selected", "false");
       workspacesTab.textContent = "Workspaces";
       modes.append(sessionsTab, workspacesTab);
+      this.modesBar = modes;
       this.sessionsTab = sessionsTab;
       this.workspacesTab = workspacesTab;
       const wsList = document.createElement("div");
@@ -438,8 +456,8 @@ export class SessionSwitcherView {
       const target = soleSelectableSwitchTarget(this.rows());
       if (!target) return;
       event.preventDefault();
-      if (this.options.siblingLiveScopes?.().has(target.draftScope) && this.options.focusSibling) {
-        this.options.focusSibling(target);
+      if (this.hostCallbacks.siblingLiveScopes?.().has(target.draftScope) && this.hostCallbacks.focusSibling) {
+        this.hostCallbacks.focusSibling(target);
       } else {
         this.options.select(target);
       }
@@ -475,14 +493,28 @@ export class SessionSwitcherView {
     }
   }
 
+  setHostCallbacks(next: SessionSwitcherHostCallbacks): void {
+    this.hostCallbacks = next;
+    if (!next.loadWorkspaces) {
+      this.workspacesAbort?.abort();
+      this.workspacesAbort = undefined;
+      if (this.modesBar) this.modesBar.hidden = true;
+      if (this.viewMode === "workspaces") this.setViewMode("sessions");
+      if (this.workspaceList) this.workspaceList.hidden = true;
+    } else if (this.modesBar) {
+      this.modesBar.hidden = false;
+    }
+    this.render();
+  }
+
   refreshWorkspacesIfVisible(): boolean {
-    if (this.viewMode !== "workspaces" || !this.options.loadWorkspaces) return false;
+    if (this.viewMode !== "workspaces" || !this.hostCallbacks.loadWorkspaces) return false;
     void this.loadWorkspaces(true);
     return true;
   }
 
   private async loadWorkspaces(force: boolean): Promise<void> {
-    if (!this.options.loadWorkspaces) return;
+    if (!this.hostCallbacks.loadWorkspaces) return;
     if (this.workspacesLoading && !force) return;
     this.workspacesAbort?.abort();
     const controller = new AbortController();
@@ -492,7 +524,7 @@ export class SessionSwitcherView {
     this.workspacesError = "";
     this.renderWorkspaces();
     try {
-      const records = await this.options.loadWorkspaces(controller.signal);
+      const records = await this.hostCallbacks.loadWorkspaces(controller.signal);
       if (controller.signal.aborted || generation !== this.workspacesGeneration) return;
       this.workspaces = records;
       this.workspacesLoaded = true;
@@ -989,17 +1021,17 @@ export class SessionSwitcherView {
         let current = row;
         const disposeSwitch = bindTapActivation(button, () => {
           if (!current.selectable || current.current) return;
-          if (this.options.siblingLiveScopes?.().has(current.session.draftScope) && this.options.focusSibling) {
-            this.options.focusSibling(current.session);
+          if (this.hostCallbacks.siblingLiveScopes?.().has(current.session.draftScope) && this.hostCallbacks.focusSibling) {
+            this.hostCallbacks.focusSibling(current.session);
             return;
           }
           this.options.select(current.session);
         }, () => undefined, () => current.selectable && !current.current && button.isConnected, this.options.interactionGeneration);
         const disposeSplitRow = bindTapActivation(splitRowButton, () => {
-          if (!splitRowButton.hidden) this.options.splitSession?.(current.session, "row");
+          if (!splitRowButton.hidden) this.hostCallbacks.splitSession?.(current.session, "row");
         }, () => undefined, () => !splitRowButton.hidden && splitRowButton.isConnected, this.options.interactionGeneration);
         const disposeSplitCol = bindTapActivation(splitColumnButton, () => {
-          if (!splitColumnButton.hidden) this.options.splitSession?.(current.session, "column");
+          if (!splitColumnButton.hidden) this.hostCallbacks.splitSession?.(current.session, "column");
         }, () => undefined, () => !splitColumnButton.hidden && splitColumnButton.isConnected, this.options.interactionGeneration);
         const disposePreview = bindTapActivation(previewButton, () => {
           if (!previewButton.hidden) this.togglePreview(current.session);
@@ -1020,7 +1052,7 @@ export class SessionSwitcherView {
           currentRow: () => current,
           update: (next) => {
             current = next;
-            const siblingLive = !next.current && this.options.siblingLiveScopes?.().has(next.session.draftScope) === true;
+            const siblingLive = !next.current && this.hostCallbacks.siblingLiveScopes?.().has(next.session.draftScope) === true;
             const blocked = !next.selectable;
             if (blocked) {
               button.removeAttribute("href");
@@ -1055,12 +1087,12 @@ export class SessionSwitcherView {
             badges.hidden = activity.hidden && currentChip.hidden && siblingChip.hidden;
             meta.hidden = next.selectable;
             meta.textContent = next.selectable ? "" : next.reason;
-            const splitEligible = this.options.splitSession !== undefined
+            const splitEligible = this.hostCallbacks.splitSession !== undefined
               && next.selectable
               && !next.current
               && !siblingLive;
-            const canSplitRow = splitEligible && (this.options.canSplitSession ? this.options.canSplitSession(next.session, "row") : true);
-            const canSplitCol = splitEligible && (this.options.canSplitSession ? this.options.canSplitSession(next.session, "column") : true);
+            const canSplitRow = splitEligible && (this.hostCallbacks.canSplitSession ? this.hostCallbacks.canSplitSession(next.session, "row") : true);
+            const canSplitCol = splitEligible && (this.hostCallbacks.canSplitSession ? this.hostCallbacks.canSplitSession(next.session, "column") : true);
             splitRowButton.hidden = !canSplitRow;
             splitRowButton.title = `Split right with ${next.session.name}`;
             splitRowButton.setAttribute("aria-label", `Split right with ${next.session.name}`);

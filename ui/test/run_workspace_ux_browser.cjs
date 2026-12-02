@@ -1344,6 +1344,398 @@ async function main() {
       await context.close();
     }
 
+    // --- 14. Desktop /terminal → #scratch=<id> zero-reconnect promotion,
+    // single pagehide/pageshow ownership, live docking/undo/storage,
+    // honest scratch reload landing card, 1-click Save as workspace (zero
+    // reconnect/resize), + New scratch, missing scratch refusal, Discard, and
+    // phone posture gating ---
+    {
+      await control({
+        reset: true,
+        sessions: ["ws01", "ws02", "ws03"],
+        preferences: { theme: "default", revision: 1, stored: true, available: true },
+        workspace: {
+          name: "ExistingDesk",
+          tree: { kind: "split", direction: "row", weights: [50, 50], children: [leaf("ws01"), leaf("ws03")] },
+        },
+      });
+
+      const context = await browser.newContext(contextOptions({ viewport: { width: 1280, height: 800 } }));
+      const page = await context.newPage();
+      const errors = [];
+      page.on("pageerror", (e) => errors.push(String(e)));
+      page.on("console", (m) => { if (m.type() === "error" && !/409 \(Conflict\)/.test(m.text())) errors.push(m.text()); });
+
+      // 14a. Open ws01 on desktop /terminal via Dashboard click.
+      await page.goto(`${fixture.origin}/`);
+      await page.locator('#dashboard-sessions .session-card', { hasText: "ws01" }).locator("a.action-unified-open").click();
+      await page.waitForFunction(() => window.location.pathname === "/terminal"
+        && (document.querySelector(".xterm-rows")?.textContent ?? "").includes("fixture-live ws01"));
+
+      // Write distinctive output into ws01 before promotion to confirm zero xterm recreate.
+      await control({ session: "ws01", writeLive: "PROMOTED_ZERO_RECONNECT_OK\r\n" });
+      await page.waitForFunction(() => (document.querySelector(".xterm-rows")?.textContent ?? "").includes("PROMOTED_ZERO_RECONNECT_OK"));
+
+      const beforePromote = await snap();
+      const ws01AttBefore = beforePromote.attachments.find((a) => a.session === "ws01" && a.live);
+      assert.ok(ws01AttBefore, "ws01 must be live on /terminal before promotion");
+      const wsCountBeforePromote = beforePromote.counters.websockets;
+      const writesBeforePromote = beforePromote.counters.workspaceWrites;
+
+      // Open single-terminal switcher: verify Dashboard link, Workspaces tab, and Split Right on ws02.
+      await page.locator(".persea-unified-tag").click();
+      await page.locator('.persea-unified-identity__details:not([hidden]) .persea-session-switcher__row[aria-label="Switch to ws02"]').waitFor({ state: "visible" });
+      const prePromoteUI = await page.evaluate(() => ({
+        hasDashboard: !!document.querySelector(".persea-unified-identity__dashboard"),
+        hasModesBar: !!document.querySelector(".persea-session-switcher__modes:not([hidden])"),
+        ws02SplitRowVisible: !document.querySelector('button[aria-label="Split right with ws02"]')?.hidden,
+        ws01SplitRowVisible: !!document.querySelector('button[aria-label="Split right with ws01"]:not([hidden])'),
+      }));
+      assert.equal(prePromoteUI.hasDashboard, true, "standalone /terminal switcher must show Dashboard link");
+      assert.equal(prePromoteUI.hasModesBar, true, "standalone /terminal switcher must show Sessions | Workspaces tabs");
+      assert.equal(prePromoteUI.ws02SplitRowVisible, true, "desktop /terminal switcher must offer Split Right on other sessions");
+      assert.equal(prePromoteUI.ws01SplitRowVisible, false, "desktop /terminal switcher must hide Split Right on the current session");
+
+      // Click Split Right on ws02 -> promotes live into /workspace?engine=unified-dev#scratch=<id> with ZERO reconnect on ws01!
+      await page.locator('button[aria-label="Split right with ws02"]').click();
+      await page.waitForFunction(() => window.location.pathname === "/workspace"
+        && window.location.hash.startsWith("#scratch=")
+        && document.querySelectorAll('.ws-cell[data-ws-state="live"] .xterm-rows').length === 2
+        && (document.querySelector('.ws-cell[data-ws-session="ws02"] .xterm-rows')?.textContent ?? "").includes("fixture-live ws02"));
+
+      const scratchMatch = page.url().match(/#scratch=([a-z0-9]{8,32})$/);
+      assert.ok(scratchMatch, `promoted URL must be strict #scratch=<id> (got ${page.url()})`);
+      const scratchId = scratchMatch[1];
+
+      const afterPromote = await snap();
+      const ws01AttAfter = afterPromote.attachments.find((a) => a.session === "ws01" && a.live);
+      const ws02AttAfter = afterPromote.attachments.find((a) => a.session === "ws02" && a.live);
+      assert.equal(ws01AttAfter?.id, ws01AttBefore.id, "desktop /terminal → scratch promotion must preserve ws01's EXACT live WebSocket (zero reconnect)");
+      assert.ok(ws02AttAfter, "promoted scratch workspace must attach ws02 live");
+      assert.equal(afterPromote.counters.websockets, wsCountBeforePromote + 1, "promotion must open exactly 1 new WebSocket (ws02 only)");
+      assert.equal(afterPromote.counters.workspaceWrites, writesBeforePromote, "scratch promotion must issue zero server workspace writes");
+      assert.equal(afterPromote.counters.refits, 0, "scratch promotion must issue zero /api/session-refits");
+      assert.ok(afterPromote.attachments.every((a) => a.resizes === 0), "scratch promotion must emit zero RESIZE_REQUEST");
+
+      const promotedState = await page.evaluate((id) => ({
+        ws01HasMarker: (document.querySelector('.ws-cell[data-ws-session="ws01"] .xterm-rows')?.textContent ?? "").includes("PROMOTED_ZERO_RECONNECT_OK"),
+        title: document.querySelector(".ws-workspace-title")?.textContent,
+        badgeVisible: !document.querySelector(".ws-workspace-scratch-badge")?.hidden,
+        saveAsVisible: !document.querySelector(".ws-workspace-save-as")?.hidden,
+        editHidden: document.querySelector(".ws-workspace-edit")?.hidden,
+        storedScratch: sessionStorage.getItem(`persea-workspace-scratch-v1:${id}`),
+        reloadHandleCleared: sessionStorage.getItem("persea-unified-terminal-reload-handle-v1"),
+      }), scratchId);
+      assert.equal(promotedState.ws01HasMarker, true, "ws01 terminal buffer must survive reparenting untouched");
+      assert.equal(promotedState.title, "Scratch workspace");
+      assert.equal(promotedState.badgeVisible, true, "scratch header must show Unsaved badge");
+      assert.equal(promotedState.saveAsVisible, true, "scratch header must show Save as workspace action");
+      assert.equal(promotedState.editHidden, true, "scratch header must hide Edit workspace until saved");
+      assert.ok(promotedState.storedScratch && promotedState.storedScratch.includes("ws01") && promotedState.storedScratch.includes("ws02"),
+        `scratch tree must be persisted in sessionStorage (${promotedState.storedScratch})`);
+      assert.equal(promotedState.reloadHandleCleared, null, "promotion must clear single-terminal reload handle from sessionStorage");
+
+      // Open ws01's per-pane switcher after promotion: Dashboard removed, Workspaces tab hidden, ws02 marked sibling-live!
+      await page.locator('.ws-cell[data-ws-session="ws01"] .persea-unified-tag').click();
+      await page.locator('.ws-cell[data-ws-session="ws01"] .persea-unified-identity__details:not([hidden]) .persea-session-switcher__row').first().waitFor({ state: "visible" });
+      const postPromoteSwitcher = await page.evaluate(() => {
+        const cell = document.querySelector('.ws-cell[data-ws-session="ws01"]');
+        const rows = [...(cell?.querySelectorAll(".persea-session-switcher__row") ?? [])];
+        const ws02Row = rows.find((r) => (r.getAttribute("aria-label") ?? "").includes("ws02"));
+        return {
+          hasDashboard: !!cell?.querySelector(".persea-unified-identity__dashboard"),
+          modesHidden: cell?.querySelector(".persea-session-switcher__modes")?.hidden ?? true,
+          ws02Aria: ws02Row?.getAttribute("aria-label") ?? "",
+        };
+      });
+      assert.equal(postPromoteSwitcher.hasDashboard, false, "promoted workspace cell must remove single-terminal Dashboard button");
+      assert.equal(postPromoteSwitcher.modesHidden, true, "promoted workspace cell must hide single-terminal Workspaces tab");
+      assert.ok(postPromoteSwitcher.ws02Aria.includes("Focus pane ws02"), `promoted pane must recognize ws02 as a live sibling (${postPromoteSwitcher.ws02Aria})`);
+      await page.locator('.ws-cell[data-ws-session="ws01"] .persea-unified-tag').click();
+
+      // Verify single pagehide/pageshow lifecycle owner: a persisted bfcache suspend+resume
+      // detaches ws01 once and reattaches it cleanly (double suspend from stale app.ts listener
+      // would overwrite resumeOnRestore=false and leave ws01 permanently detached!).
+      const wsBeforeBfcache = (await snap()).counters.websockets;
+      await page.evaluate(() => {
+        window.dispatchEvent(new PageTransitionEvent("pagehide", { persisted: true }));
+      });
+      await page.waitForFunction(() => document.querySelectorAll('.ws-cell[data-ws-state="live"]').length === 0);
+      await page.evaluate(() => {
+        window.dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true }));
+      });
+      await page.waitForFunction(() => document.querySelectorAll('.ws-cell[data-ws-state="live"] .xterm-rows').length === 2);
+      const afterBfcache = await snap();
+      assert.equal(afterBfcache.counters.websockets, wsBeforeBfcache + 2,
+        "persisted pagehide/pageshow must suspend and resume each promoted/sibling pane cleanly once");
+
+      // 14b. Live split + Undo inside #scratch=<id> updates sessionStorage with zero server writes,
+      // and a delayed pane COMMIT never steals focus from an active Save as workspace input.
+      await control({ holdInventoryMs: 400 });
+      await page.locator('.ws-cell[data-ws-session="ws02"] .persea-unified-tag').click();
+      await page.locator('.ws-cell[data-ws-session="ws02"] button[aria-label="Split below with ws03"]').click();
+      await page.locator(".ws-workspace-save-as").click();
+      const delayedSaveInput = page.locator('.ws-editor input[name="workspace_name"]');
+      await delayedSaveInput.waitFor({ state: "visible" });
+      await delayedSaveInput.fill("Draft");
+      await page.waitForFunction(() => document.querySelectorAll('.ws-cell[data-ws-state="live"] .xterm-rows').length === 3);
+      await page.keyboard.type("XYZ");
+      await page.waitForTimeout(80);
+      const focusAfterCommit = await page.evaluate(() => ({
+        isNameInput: document.activeElement?.getAttribute("name") === "workspace_name",
+        value: document.querySelector('.ws-editor input[name="workspace_name"]')?.value ?? "",
+      }));
+      const snapAfterDelayedCommit = await snap();
+      const ws03Inputs = snapAfterDelayedCommit.attachments.filter((a) => a.session === "ws03").reduce((sum, a) => sum + a.inputs.length, 0);
+      assert.equal(focusAfterCommit.isNameInput, true, "delayed sibling COMMIT must never steal focus from Save as workspace input");
+      assert.equal(focusAfterCommit.value, "DraftXYZ", "keystrokes typed after delayed sibling COMMIT must stay in Save as workspace input");
+      assert.equal(ws03Inputs, 0, "delayed sibling COMMIT must receive zero leaked keystrokes intended for workspace name");
+      await page.locator(".ws-editor__cancel").click();
+      await page.waitForFunction(() => document.querySelector(".ws-editor")?.hidden === true);
+      const storedAfter3rd = await page.evaluate((id) => sessionStorage.getItem(`persea-workspace-scratch-v1:${id}`), scratchId);
+      assert.ok(storedAfter3rd && storedAfter3rd.includes("ws03"), "adding a pane in scratch must update sessionStorage");
+      await page.locator(".ws-workspace-undo-layout").click();
+      await page.waitForFunction(() => document.querySelectorAll('.ws-cell[data-ws-state="live"] .xterm-rows').length === 2);
+      const storedAfterUndo = await page.evaluate((id) => sessionStorage.getItem(`persea-workspace-scratch-v1:${id}`), scratchId);
+      assert.ok(storedAfterUndo && !storedAfterUndo.includes("ws03"), "Undo in scratch must persist reverted tree to sessionStorage");
+
+      // 14c. Reload #scratch=<id> -> honest landing card with ZERO auto-attach, then Reopen works.
+      const wsBeforeScratchReload = (await snap()).counters.websockets;
+      await page.reload();
+      await page.locator('.ws-landing[data-ws-landing="scratch"] .ws-landing__open').waitFor({ state: "visible" });
+      await page.waitForTimeout(250);
+      const afterScratchReload = await snap();
+      assert.equal(afterScratchReload.counters.websockets, wsBeforeScratchReload, "reloading #scratch=<id> must NEVER auto-attach WebSockets");
+      assert.equal(afterScratchReload.attachments.filter((a) => a.live).length, 0, "reloading #scratch=<id> must leave zero live attachments");
+      const landingActions = await page.evaluate(() => ({
+        reopen: document.querySelector(".ws-landing__open")?.textContent ?? "",
+        saveAs: document.querySelector(".ws-landing__save-as")?.textContent ?? "",
+        discard: document.querySelector(".ws-landing__discard")?.textContent ?? "",
+      }));
+      assert.ok(landingActions.reopen.includes("Reopen"), `scratch landing must offer Reopen (${JSON.stringify(landingActions)})`);
+      assert.equal(landingActions.saveAs, "Save as workspace");
+      assert.equal(landingActions.discard, "Discard");
+
+      await page.locator(".ws-landing__open").click();
+      await page.waitForFunction(() => document.querySelectorAll('.ws-cell[data-ws-state="live"] .xterm-rows').length === 2);
+
+      // 14d. 1-click live Save as workspace: conflict refusal keeps scratch, valid save transitions
+      // to durable #name=... via 1 POST with ZERO reconnects and ZERO resize!
+      const beforeSaveAs = await snap();
+      const ws01LiveId = beforeSaveAs.attachments.find((a) => a.session === "ws01" && a.live)?.id;
+      const ws02LiveId = beforeSaveAs.attachments.find((a) => a.session === "ws02" && a.live)?.id;
+      assert.ok(ws01LiveId && ws02LiveId, "both panes must be live before Save as workspace");
+      const wsCountBeforeSaveAs = beforeSaveAs.counters.websockets;
+      const writesBeforeSaveAs = beforeSaveAs.counters.workspaceWrites;
+
+      await page.locator(".ws-workspace-save-as").click();
+      const saveAsInput = page.locator('.ws-editor input[name="workspace_name"]');
+      await saveAsInput.waitFor({ state: "visible" });
+      assert.ok((await saveAsInput.inputValue()).includes("ws01"), "Save as workspace must prefill suggested name");
+
+      // Test duplicate-name 409 conflict stays on scratch cleanly.
+      await saveAsInput.fill("ExistingDesk");
+      await page.locator(".ws-editor__save").click();
+      await page.waitForFunction(() => (document.querySelector(".ws-editor__status")?.textContent ?? "").includes("already in use"));
+      assert.ok(page.url().includes(`#scratch=${scratchId}`), "409 conflict must keep scratch URL intact");
+      const writesAfterConflict = (await snap()).counters.workspaceWrites;
+      assert.equal(writesAfterConflict, writesBeforeSaveAs + 1, "409 conflict test must issue 1 rejected POST");
+
+      // Now save under a unique name with Enter.
+      await saveAsInput.fill("Promoted Desk");
+      await saveAsInput.press("Enter");
+      await page.waitForFunction(() => window.location.hash.includes("name=Promoted")
+        && document.querySelector(".ws-workspace-title")?.textContent === "Promoted Desk");
+
+      const afterSaveAs = await snap();
+      assert.equal(afterSaveAs.counters.workspaceWrites, writesAfterConflict + 1, "Save as workspace must issue exactly 1 POST /api/workspaces");
+      assert.equal(afterSaveAs.counters.websockets, wsCountBeforeSaveAs, "Save as workspace must preserve ALL live WebSockets with zero reconnect");
+      assert.equal(afterSaveAs.attachments.find((a) => a.session === "ws01" && a.live)?.id, ws01LiveId, "ws01 socket ID must be unchanged after Save as workspace");
+      assert.equal(afterSaveAs.attachments.find((a) => a.session === "ws02" && a.live)?.id, ws02LiveId, "ws02 socket ID must be unchanged after Save as workspace");
+      assert.equal(afterSaveAs.counters.refits, 0, "Save as workspace must emit zero /api/session-refits");
+      assert.ok(afterSaveAs.attachments.every((a) => a.resizes === 0), "Save as workspace must emit zero RESIZE_REQUEST");
+
+      const durableAfterSaveAs = await page.evaluate((id) => ({
+        scratchDeleted: sessionStorage.getItem(`persea-workspace-scratch-v1:${id}`) === null,
+        badgeHidden: document.querySelector(".ws-workspace-scratch-badge")?.hidden,
+        saveAsHidden: document.querySelector(".ws-workspace-save-as")?.hidden,
+        editVisible: !document.querySelector(".ws-workspace-edit")?.hidden,
+      }), scratchId);
+      assert.equal(durableAfterSaveAs.scratchDeleted, true, "Save as workspace must delete the tab scratch entry");
+      assert.equal(durableAfterSaveAs.badgeHidden, true, "durable header must hide Unsaved badge");
+      assert.equal(durableAfterSaveAs.saveAsHidden, true, "durable header must hide Save as workspace button");
+      assert.equal(durableAfterSaveAs.editVisible, true, "durable header must show Edit workspace button");
+
+      // 14e. In-place switch inside scratch reconciles working tree, cell key &
+      // sessionStorage; saving from scratch landing renders durable landing;
+      // Back/Forward across saved -> /terminal -> saved preserves passive
+      // arrival and disposes outgoing terminal cleanly; "+ New scratch",
+      // QuotaExceededError handling, missing scratch ID, and Discard behave honestly.
+      await page.locator('.ws-cell[data-ws-session="ws01"] .xterm-screen').click();
+      await page.locator(".ws-workspace-switcher__trigger").click();
+      await page.locator(".ws-workspace-switcher__new-scratch").click();
+      await page.waitForFunction(() => window.location.hash.startsWith("#scratch=")
+        && document.querySelector(".ws-workspace-title")?.textContent === "Scratch workspace"
+        && document.querySelectorAll('.ws-cell[data-ws-state="live"]').length === 1);
+      const newScratchId = page.url().match(/#scratch=([a-z0-9]{8,32})$/)?.[1];
+      assert.ok(newScratchId && newScratchId !== scratchId, "+ New scratch must allocate a fresh scratch ID");
+      const afterNewScratch = await snap();
+      assert.equal(afterNewScratch.attachments.find((a) => a.session === "ws01" && a.live)?.id, ws01LiveId,
+        "+ New scratch must keep the active pane's exact live socket with zero reconnect");
+      assert.equal(afterNewScratch.attachments.find((a) => a.id === ws02LiveId)?.live, false,
+        "+ New scratch must close non-active sibling sockets cleanly");
+
+      // Split ws02 into this new scratch, then switch pane 1 in-place from ws01 -> ws03:
+      // scratch sessionStorage AND live cell key must reconcile to ws03 + ws02!
+      await page.locator('.ws-cell[data-ws-session="ws01"] .persea-unified-tag').click();
+      await page.locator('.ws-cell[data-ws-session="ws01"] button[aria-label="Split right with ws02"]').click();
+      await page.waitForFunction(() => document.querySelectorAll('.ws-cell[data-ws-state="live"] .xterm-rows').length === 2);
+      await page.locator('.ws-cell[data-ws-session="ws01"] .persea-unified-tag').click();
+      await page.locator('.ws-cell[data-ws-session="ws01"] .persea-session-switcher__row[aria-label="Switch to ws03"]').click();
+      await page.waitForFunction(() => !!document.querySelector('.ws-cell[data-ws-session="ws03"]')
+        && (document.querySelector('.ws-cell[data-ws-session="ws03"] .xterm-rows')?.textContent ?? "").includes("fixture-live ws03"));
+      const switchedScratchStored = await page.evaluate((id) => sessionStorage.getItem(`persea-workspace-scratch-v1:${id}`), newScratchId);
+      assert.ok(switchedScratchStored && switchedScratchStored.includes("ws03") && switchedScratchStored.includes("ws02") && !switchedScratchStored.includes("ws01"),
+        `switching pane in scratch must reconcile sessionStorage to live sessions (${switchedScratchStored})`);
+
+      // Reload the switched scratch and save from the scratch landing card -> must render
+      // focused durable landing card with the new name and only its 2 member panes.
+      await page.reload();
+      await page.locator('.ws-landing[data-ws-landing="scratch"] .ws-landing__save-as').waitFor({ state: "visible" });
+      await page.locator(".ws-landing__save-as").click();
+      const landingNameInput = page.locator(".ws-landing__save-input");
+      await landingNameInput.fill("Landing Desk");
+      await page.locator(".ws-landing__save-submit").click();
+      await page.waitForFunction(() => window.location.hash.includes("name=Landing")
+        && document.querySelector(".ws-landing__title")?.textContent === "Landing Desk");
+      const savedLandingCheck = await page.evaluate(() => ({
+        landingMode: document.querySelector(".ws-landing")?.dataset.wsLanding,
+        hasFilter: !!document.querySelector(".ws-landing__filter"),
+        sessions: [...document.querySelectorAll(".ws-landing__session")].map((n) => n.dataset.wsSession),
+      }));
+      assert.equal(savedLandingCheck.landingMode, "resume", "saving from scratch landing must transition to durable resume landing");
+      assert.equal(savedLandingCheck.hasFilter, false, "durable landing after scratch save must not show all-sessions filter");
+      assert.deepEqual(savedLandingCheck.sessions, ["ws03", "ws02"], "saved scratch must persist switched live sessions ws03 + ws02");
+
+      // Missing/expired scratch ID shows honest unavailable state with zero sockets.
+      const wsBeforeMissing = (await snap()).counters.websockets;
+      await page.goto(`${fixture.origin}/workspace?engine=unified-dev#scratch=deadbeef1234`);
+      await page.locator(".ws-unavailable").waitFor({ state: "visible" });
+      const missingText = await page.locator(".ws-unavailable").textContent();
+      assert.ok(missingText.includes("scratch_unavailable"), `missing scratch must render scratch_unavailable (${missingText})`);
+      assert.equal((await snap()).counters.websockets, wsBeforeMissing, "missing scratch ID must open zero WebSockets");
+
+      // Create one more scratch via /terminal -> Split Right, verify Save -> Back -> Forward
+      // (Back arrives passively via #adopt=1 without stealing control; Forward disposes
+      // the live terminal and shows the saved workspace landing card).
+      await page.goto(`${fixture.origin}/`);
+      await page.locator('#dashboard-sessions .session-card', { hasText: "ws01" }).locator("a.action-unified-open").click();
+      await page.waitForFunction(() => window.location.pathname === "/terminal"
+        && (document.querySelector(".xterm-rows")?.textContent ?? "").includes("fixture-live ws01"));
+      await page.locator(".persea-unified-tag").click();
+      await page.locator('button[aria-label="Split right with ws02"]').click();
+      await page.waitForFunction(() => window.location.pathname === "/workspace"
+        && window.location.hash.startsWith("#scratch=")
+        && document.querySelectorAll('.ws-cell[data-ws-state="live"] .xterm-rows').length === 2);
+      const backTestScratchId = page.url().match(/#scratch=([a-z0-9]{8,32})$/)?.[1];
+      assert.ok(backTestScratchId, "back/forward test must produce a scratch URL");
+
+      // Test QuotaExceededError on scratch update: warning shown & stale key invalidated.
+      await page.evaluate(() => {
+        const orig = Storage.prototype.setItem;
+        window.__restoreSetItem = () => { Storage.prototype.setItem = orig; };
+        Storage.prototype.setItem = function (k, v) {
+          if (this === sessionStorage && String(k).startsWith("persea-workspace-scratch-v1:")) {
+            throw new DOMException("quota exceeded", "QuotaExceededError");
+          }
+          return orig.call(this, k, v);
+        };
+      });
+      await page.locator('.ws-cell[data-ws-session="ws02"] .persea-unified-tag').click();
+      await page.locator('.ws-cell[data-ws-session="ws02"] button[aria-label="Split below with ws03"]').click();
+      await page.waitForFunction(() => document.querySelectorAll('.ws-cell[data-ws-state="live"] .xterm-rows').length === 3);
+      const quotaCheck = await page.evaluate((id) => {
+        window.__restoreSetItem?.();
+        return {
+          notice: document.querySelector(".ws-workspace-notice")?.textContent ?? "",
+          stored: sessionStorage.getItem(`persea-workspace-scratch-v1:${id}`),
+        };
+      }, backTestScratchId);
+      assert.ok(quotaCheck.notice.includes("could not be saved in this tab"), `QuotaExceededError must surface header notice (${quotaCheck.notice})`);
+      assert.equal(quotaCheck.stored, null, "QuotaExceededError must invalidate obsolete stored scratch arrangement");
+
+      // Save as "History Desk", then Back -> passive /terminal (#adopt=1), then Forward -> clean landing card!
+      await page.locator(".ws-workspace-save-as").click();
+      await page.locator('.ws-editor input[name="workspace_name"]').fill("History Desk");
+      await page.locator('.ws-editor input[name="workspace_name"]').press("Enter");
+      await page.waitForFunction(() => window.location.hash.includes("name=History")
+        && document.querySelector(".ws-workspace-title")?.textContent === "History Desk");
+
+      await page.goBack();
+      await page.waitForFunction(() => window.location.pathname === "/terminal"
+        && window.location.hash.includes("adopt=1")
+        && !window.location.hash.includes("handle=")
+        && (document.querySelector(".xterm-rows")?.textContent ?? "").includes("fixture-live ws01"));
+
+      const wsBeforeForward = (await snap()).counters.websockets;
+      await page.goForward();
+      await page.locator(".ws-landing__open").waitFor({ state: "visible" });
+      await page.waitForTimeout(200);
+      const afterForward = await snap();
+      assert.equal(await page.locator(".ws-landing__title").textContent(), "History Desk",
+        "Forward from /terminal into saved workspace must render the destination landing card");
+      assert.equal(afterForward.counters.websockets, wsBeforeForward,
+        "Forward into workspace must NEVER auto-attach WebSockets");
+      assert.equal(afterForward.attachments.filter((a) => a.live).length, 0,
+        "Forward from /terminal into /workspace must dispose the outgoing live terminal cleanly");
+
+      // Test Discard on a fresh scratch landing card -> deletes storage and returns to Dashboard.
+      await page.locator(".ws-landing__open").click();
+      await page.waitForFunction(() => document.querySelectorAll('.ws-cell[data-ws-state="live"] .xterm-rows').length === 3);
+      await page.locator(".ws-workspace-switcher__trigger").click();
+      await page.locator(".ws-workspace-switcher__new-scratch").click();
+      await page.waitForFunction(() => window.location.hash.startsWith("#scratch="));
+      const discardId = page.url().match(/#scratch=([a-z0-9]{8,32})$/)?.[1];
+      assert.ok(discardId, "discard test scratch ID must exist");
+      await page.reload();
+      await page.locator(".ws-landing__discard").waitFor({ state: "visible" });
+      await page.locator(".ws-landing__discard").click();
+      await page.waitForFunction(() => window.location.pathname === "/");
+      assert.equal(await page.evaluate((id) => sessionStorage.getItem(`persea-workspace-scratch-v1:${id}`), discardId), null,
+        "Discard must remove scratch arrangement from sessionStorage");
+
+      assert.deepEqual(errors, [], `Desktop scratch promotion errors: ${JSON.stringify(errors)}`);
+      await context.close();
+
+      // 14f. Phone posture on /terminal must NOT expose Split Right / Split Below promotion actions.
+      const phoneContext = await browser.newContext(contextOptions({
+        viewport: { width: 390, height: 844 },
+        hasTouch: true,
+        isMobile: ENGINE === "chromium",
+      }));
+      const phonePage = await phoneContext.newPage();
+      const phoneErrors = [];
+      phonePage.on("pageerror", (e) => phoneErrors.push(String(e)));
+      await phonePage.goto(`${fixture.origin}/`);
+      await phonePage.locator('.session-card', { hasText: "ws01" }).locator("a.action-unified-open").click();
+      await phonePage.waitForFunction(() => window.location.pathname === "/terminal"
+        && (document.querySelector(".xterm-rows")?.textContent ?? "").includes("fixture-live ws01"));
+      await phonePage.locator(".persea-unified-tag").click();
+      await phonePage.locator('.persea-unified-identity__details:not([hidden]) .persea-session-switcher__row[aria-label="Switch to ws02"]').waitFor({ state: "visible" });
+      const phoneSplits = await phonePage.evaluate(() => {
+        const right = document.querySelector('button.persea-session-switcher__split-btn[aria-label="Split right with ws02"]');
+        const below = document.querySelector('button.persea-session-switcher__split-btn[aria-label="Split below with ws02"]');
+        const visibleCount = [...document.querySelectorAll(".persea-session-switcher__split-btn")].filter((btn) => !btn.hidden).length;
+        return { hasRight: !!right, hasBelow: !!below, rightHidden: right?.hidden, belowHidden: below?.hidden, visibleCount };
+      });
+      assert.equal(phoneSplits.hasRight && phoneSplits.hasBelow, true, `phone switcher must still mount hidden split buttons to make assertion causal (${JSON.stringify(phoneSplits)})`);
+      assert.equal(phoneSplits.rightHidden, true, "phone posture must hide Split right button");
+      assert.equal(phoneSplits.belowHidden, true, "phone posture must hide Split below button");
+      assert.equal(phoneSplits.visibleCount, 0, "phone posture on /terminal must show zero Split Right/Below promotion buttons");
+      assert.deepEqual(phoneErrors, [], `Phone promotion gating errors: ${JSON.stringify(phoneErrors)}`);
+      await phoneContext.close();
+    }
+
     console.log(`workspace UX & dashboard polish browser tests (${ENGINE}): PASS`);
   } finally {
     await browser.close();

@@ -6,7 +6,7 @@
 // (e) the /terminal self-heal ordering guard lives in app.ts.
 declare const process: { stdout: { write(value: string): void } };
 import {
-  WORKSPACE_ENGINE_SEARCH, WORKSPACE_NAME_MAX_LENGTH, WORKSPACE_PATH, boundedWorkspaceName, parseWorkspaceLocation, workspaceRouteNotice, workspaceURL,
+  WORKSPACE_ENGINE_SEARCH, WORKSPACE_NAME_MAX_LENGTH, WORKSPACE_PATH, boundedScratchId, boundedWorkspaceName, parseWorkspaceLocation, scratchWorkspaceURL, workspaceRouteNotice, workspaceURL,
   type WorkspaceRouteRefusal,
 } from "../src/workspace_url";
 import { workspaceURL as dashboardWorkspaceURL } from "../src/dashboard";
@@ -19,7 +19,7 @@ const assert = {
 
 function refusalOf(location: { pathname: string; search: string; hash: string }, message: string): WorkspaceRouteRefusal {
   const verdict = parseWorkspaceLocation(location);
-  if (verdict.ok) throw new Error(`${message}: accepted ${verdict.name}`);
+  if (verdict.ok) throw new Error(`${message}: accepted ${verdict.kind === "named" ? verdict.name : verdict.scratchId}`);
   return verdict.refusal;
 }
 
@@ -55,14 +55,27 @@ function spiedLocation(pathname: string, search: string, hash: string): { pathna
     const url = new URL(workspaceURL("https://terminal.example/", name));
     const location = spiedLocation(url.pathname, url.search, url.hash);
     const verdict = parseWorkspaceLocation(location);
-    assert.ok(verdict.ok && verdict.name === name, `FW-R (b) reload round trip for ${JSON.stringify(name)}`);
+    assert.ok(verdict.ok && verdict.kind === "named" && verdict.name === name, `FW-R (b) reload round trip for ${JSON.stringify(name)}`);
     assert.equal(location.navigations.length, 0, "parsing never navigates");
   }
   // Both `+` and `%20` spell a space in the fragment; the parser accepts what URLSearchParams accepts.
   const legacy = parseWorkspaceLocation({ pathname: "/workspace", search: "?engine=unified-dev", hash: "#name=ops%20wall" });
-  assert.ok(legacy.ok && legacy.name === "ops wall", "percent-encoded space");
+  assert.ok(legacy.ok && legacy.kind === "named" && legacy.name === "ops wall", "percent-encoded space");
   const bare = parseWorkspaceLocation({ pathname: "/workspace", search: "?engine=unified-dev", hash: "name=x" });
-  assert.ok(bare.ok && bare.name === "x", "hash without the leading # is accepted");
+  assert.ok(bare.ok && bare.kind === "named" && bare.name === "x", "hash without the leading # is accepted");
+
+  // Scratch workspace URL round-trip, mutual exclusion, and strict ID bounds.
+  const scratchUrl = scratchWorkspaceURL("https://terminal.example/terminal?engine=unified-dev#handle=abc", "a1b2c3d4e5f60708");
+  assert.equal(scratchUrl, "https://terminal.example/workspace?engine=unified-dev#scratch=a1b2c3d4e5f60708");
+  const parsedScratch = new URL(scratchUrl);
+  const scratchVerdict = parseWorkspaceLocation({ pathname: parsedScratch.pathname, search: parsedScratch.search, hash: parsedScratch.hash });
+  assert.ok(scratchVerdict.ok && scratchVerdict.kind === "scratch" && scratchVerdict.scratchId === "a1b2c3d4e5f60708");
+  assert.equal(refusalOf({ pathname: "/workspace", search: "?engine=unified-dev", hash: "#name=ops&scratch=a1b2c3d4" }, "mutually exclusive keys").code, "fragment_conflicting_keys");
+  for (const badId of ["", "short", "UPPER1234", "bad-dash1", "a".repeat(33)]) {
+    assert.equal(boundedScratchId(badId), undefined);
+    assert.throws(() => scratchWorkspaceURL("https://terminal.example/", badId), `invalid scratch id ${badId} must throw`);
+    assert.equal(refusalOf({ pathname: "/workspace", search: "?engine=unified-dev", hash: `#scratch=${encodeURIComponent(badId)}` }, `bad scratch ${badId}`).code, "scratch_invalid");
+  }
 }
 
 // (c) missing, different, extra, or duplicated query field → typed refusal, no navigation.
@@ -121,7 +134,8 @@ function spiedLocation(pathname: string, search: string, hash: string): { pathna
 {
   const refusals: WorkspaceRouteRefusal[] = [
     { code: "wrong_path", pathname: "/x" }, { code: "query_missing" }, { code: "query_mismatch", search: "?x" }, { code: "fragment_engine_rejected" },
-    { code: "fragment_unknown_key", key: "k" }, { code: "fragment_duplicate_key", key: "name" }, { code: "name_missing" }, { code: "name_unbounded" },
+    { code: "fragment_unknown_key", key: "k" }, { code: "fragment_duplicate_key", key: "name" }, { code: "fragment_conflicting_keys" },
+    { code: "name_missing" }, { code: "name_unbounded" }, { code: "scratch_invalid" },
   ];
   for (const refusal of refusals) {
     const notice = workspaceRouteNotice(refusal);

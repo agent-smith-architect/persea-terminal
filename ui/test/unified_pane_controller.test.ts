@@ -83,6 +83,7 @@ const harness = (initial: DashboardSession, observer: UnifiedPaneObserver): Harn
   };
   const fields = {
     options: Object.freeze({ incarnationKey: initial.draftScope, observer: recordingObserver }),
+    host: Object.freeze({ observer: recordingObserver }),
     page, transport,
     currentIdentity: runtimeIdentity(initial),
     projectionDetail: undefined as UnifiedInventoryDetail | undefined,
@@ -219,15 +220,131 @@ const beta = dashboardSession("beta", "scope-b");
     transportClosed: (_generation: number, reason: string) => { sink?.reconnectStatus(Object.freeze({ state: "DETACHED", attempt: 0, reason })); },
     reconnectStatus: () => {},
   };
-  const fields = { page, reconnecting: false };
-  Object.setPrototypeOf(fields, UnifiedPaneController.prototype);
   const observer: UnifiedPaneObserver = Object.freeze({
     transportClosed: (_generation: number, reason: string) => { events.push(`closed:${reason}`); },
     reconnectStatus: (status) => { events.push(`status:${status.state}`); },
   });
-  sink = (fields as unknown as { observingSink(value: UnifiedPaneObserver): Sink }).observingSink(observer);
+  const fields = { page, reconnecting: false, host: Object.freeze({ observer }) };
+  Object.setPrototypeOf(fields, UnifiedPaneController.prototype);
+  sink = (fields as unknown as { observingSink(): Sink }).observingSink();
   sink.transportClosed(1, "subscriber_lagged");
   assert.equal(events.join(","), "closed:subscriber_lagged,status:DETACHED", "the observer heard the page's stop before the close that caused it");
+}
+
+// --- Swappable host policy & reparenting (desktop /terminal → scratch promotion seam).
+{
+  type Sink = Readonly<{ transportClosed(generation: number, reason: string): void; openTransport(generation: number): void }>;
+  const oldEvents: string[] = [];
+  const newEvents: string[] = [];
+  const pageCalls: string[] = [];
+  let forgotReload = 0;
+  const inflightReload = new AbortController();
+  const page = {
+    openTransport: () => {},
+    transportClosed: () => {},
+    updateHostPolicy: (next: Readonly<{ loadWorkspaces?: unknown; watchReadOnly?: unknown }>) => {
+      pageCalls.push(`policy:ws=${next.loadWorkspaces ? "yes" : "no"}:watch=${next.watchReadOnly ? "yes" : "no"}`);
+    },
+    reparentTo: (_root: unknown, workspaceCell: boolean) => {
+      pageCalls.push(`reparent:${workspaceCell}`);
+    },
+  };
+  const fields = {
+    page,
+    disposed: false,
+    reconnecting: false,
+    snapshotGeneration: 0,
+    reloadMintAbort: inflightReload as AbortController | undefined,
+    host: Object.freeze({
+      resolveInventory: async () => { throw new Error("unused"); },
+      forgetReloadHandle: () => { forgotReload += 1; },
+      observer: Object.freeze({
+        openTransport: (gen: number) => { oldEvents.push(`open:${gen}`); },
+        transportClosed: (gen: number, reason: string) => { oldEvents.push(`closed:${gen}:${reason}`); },
+      }),
+    }),
+  };
+  Object.setPrototypeOf(fields, UnifiedPaneController.prototype);
+  const controller = fields as unknown as UnifiedPaneController;
+  const sink = (fields as unknown as { observingSink(): Sink }).observingSink();
+  sink.openTransport(1);
+  assert.equal(oldEvents.join(","), "open:1", "initial observer must receive pre-promotion events");
+
+  controller.setHostPolicy(Object.freeze({
+    resolveInventory: async () => { throw new Error("unused"); },
+    observer: Object.freeze({
+      openTransport: (gen: number) => { newEvents.push(`open:${gen}`); },
+      transportClosed: (gen: number, reason: string) => { newEvents.push(`closed:${gen}:${reason}`); },
+    }),
+  }), 7);
+
+  assert.equal(inflightReload.signal.aborted, true, "setHostPolicy must abort in-flight single-terminal reload mint");
+  assert.equal(forgotReload, 1, "setHostPolicy must clear the outgoing single-terminal reload handle");
+  assert.equal(fields.snapshotGeneration, 7, "setHostPolicy must synchronize workspace snapshot generation");
+  assert.equal(pageCalls.join(","), "policy:ws=no:watch=no", "setHostPolicy must propagate cleared single-terminal policies to page");
+
+  controller.reparentTo({} as HTMLElement, true);
+  assert.equal(pageCalls.join(","), "policy:ws=no:watch=no,reparent:true", "reparentTo must forward to page");
+
+  sink.transportClosed(1, "control_displaced");
+  assert.equal(oldEvents.join(","), "open:1", "old observer must receive zero events after promotion");
+  assert.equal(newEvents.join(","), "closed:1:control_displaced", "new workspace observer must receive events on the existing sink");
+}
+
+// --- Promotion arbitration & verified-identity gate.
+{
+  const makePromoController = (overrides: Record<string, unknown> = {}) => {
+    const fields = {
+      options: Object.freeze({ capabilityMode: "control" }),
+      page: {
+        committedGeometry: () => Object.freeze({ columns: 80, rows: 24, committed: true }),
+      },
+      transport: {
+        sessionSwitchState: () => Object.freeze({ retryToken: 0, generation: 1, socketState: "open" as const }),
+        endpointReplacementBusy: () => false,
+      },
+      currentIdentity: runtimeIdentity(alpha),
+      connected: true,
+      disposed: false,
+      reconnecting: false,
+      switchPending: false,
+      refitPending: false,
+      promotionPending: false,
+      identityVerified: true,
+      operationToken: 3,
+      ...overrides,
+    };
+    Object.setPrototypeOf(fields, UnifiedPaneController.prototype);
+    return fields as unknown as UnifiedPaneController;
+  };
+
+  // Unverified handle-only attachment must decline promotion.
+  assert.equal(makePromoController({ identityVerified: false }).tryLockForPromotion(), undefined, "unverified attachment must refuse promotion lock");
+  // In-flight session switch must decline promotion.
+  assert.equal(makePromoController({ switchPending: true }).tryLockForPromotion(), undefined, "in-flight switch must refuse promotion lock");
+  // Displaced / non-open socket must decline promotion.
+  assert.equal(makePromoController({
+    transport: {
+      sessionSwitchState: () => Object.freeze({ retryToken: 0, generation: 1, socketState: "closed" as const }),
+      endpointReplacementBusy: () => false,
+    },
+  }).tryLockForPromotion(), undefined, "closed/displaced socket must refuse promotion lock");
+
+  // Acquiring the lock blocks concurrent switchSession and re-locking until released.
+  const c = makePromoController();
+  const lock = c.tryLockForPromotion();
+  assert.equal(lock !== undefined, true, "verified live controller must grant promotion lock");
+  assert.equal(lock!.operationToken, 3);
+  assert.equal(lock!.incarnationKey, "scope-a");
+  assert.equal(c.tryLockForPromotion(), undefined, "concurrent promotion lock must be refused");
+  void (c as unknown as { switchSession(s: DashboardSession): Promise<Readonly<{ ok: boolean; message: string }>> }).switchSession(beta).then((res) => {
+    assert.equal(res.ok, false, "switchSession must be refused while promotion lock is held");
+    assert.equal(res.message, "Opening workspace…");
+  });
+  lock!.release();
+  const lock2 = c.tryLockForPromotion();
+  assert.equal(lock2 !== undefined, true, "releasing promotion lock must allow a subsequent lock");
+  lock2!.release();
 }
 
 // --- A restored page reattaches only a pane that was live or recovering on its
@@ -258,11 +375,13 @@ for (const [recovering, expected] of [[true, 1], [false, 0]] as const) {
 async function consumedGenerationNeverMovesBack(): Promise<void> {
   const asked: number[] = [];
   let generation = 1;
+  const resolveInventory = async (_signal: AbortSignal, newerThan: number) => {
+    asked.push(newerThan);
+    return Object.freeze({ generation, readOrder: generation, inventory: Object.freeze({ realms: [], detachedAliases: [] }) });
+  };
   const fields = {
-    options: Object.freeze({ resolveInventory: async (_signal: AbortSignal, newerThan: number) => {
-      asked.push(newerThan);
-      return Object.freeze({ generation, readOrder: generation, inventory: Object.freeze({ realms: [], detachedAliases: [] }) });
-    } }),
+    options: Object.freeze({ resolveInventory }),
+    host: Object.freeze({ resolveInventory }),
     snapshotGeneration: 2,
     disposed: false,
   };

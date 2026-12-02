@@ -28,7 +28,7 @@ import { OperatorPreferencesService, type OperatorPreferenceSubscription } from 
 import type { UnifiedThemeID } from "./unified_themes";
 import type { CommitFocusContext } from "./unified_focus_claim";
 import { classifyUnifiedClose, type UnifiedInventoryDetail } from "./unified_close_policy";
-import { UnifiedPaneController, fetchInventory, type InventoryResolver, type InventorySnapshot, type ResolvedPaneIdentity, type UnifiedPaneControllerState } from "./unified_pane_controller";
+import { UnifiedPaneController, fetchInventory, type InventoryResolver, type InventorySnapshot, type ResolvedPaneIdentity, type UnifiedPaneControllerState, type UnifiedPaneHostPolicy } from "./unified_pane_controller";
 import {
   PANE_CAP, addLeaf, applyStoredWeights, arrangeWithPreset, availablePresetsForCount, extractSplitWeights, leaf, leafEntries, moveLeaf, parseWorkspace, presetLabel, removeLeaf, replaceLeafSession, sameSession, serializeWorkspace, sessionKey, setLeafAliasHint, split, splitLeaf, splitSeamKey, swapLeaves, unsplit, validateWorkspaceTree, workspaceRefusalMessage,
   type DockZone, type LeafEntry, type NodePath, type SessionSelector, type SplitDirection, type WorkspaceLeaf, type WorkspaceNode, type WorkspaceResult,
@@ -40,7 +40,7 @@ import {
 import { renderWorkspaceDiagram } from "./workspace_diagram";
 import { WorkspaceAPI, WorkspaceAPIError, workspaceAPIMessage, type WorkspaceMetadataInput, type WorkspaceRecord } from "./workspace_api";
 import { compareSessionNames, knownOutputTime } from "./session_metadata";
-import { parseWorkspaceLocation, workspaceRouteNotice, workspaceURL } from "./workspace_url";
+import { WORKSPACE_NAME_MAX_LENGTH, WORKSPACE_PATH, boundedWorkspaceName, parseWorkspaceLocation, scratchWorkspaceURL, workspaceRouteNotice, workspaceURL } from "./workspace_url";
 import { nextInventoryReadOrder } from "./inventory_read_order";
 
 // --- Posture. Authored in workspace_posture.ts, which
@@ -56,6 +56,11 @@ function applyWorkspaceTheme(theme: UnifiedThemeID): void {
 
 // --- The ephemeral arrangement. Written once at the trusted open.
 const EPHEMERAL_PREFIX = "persea-workspace-ephemeral-v1:";
+// --- Tab-scoped scratch workspaces (created by desktop /terminal split
+// promotion or "+ New scratch"). Lives in sessionStorage only — zero server
+// persistence until the operator clicks "Save as workspace".
+const SCRATCH_PREFIX = "persea-workspace-scratch-v1:";
+const SCRATCH_ALPHABET = "abcdefghijklmnopqrstuvwxyz0123456789";
 // --- Per-device divider weights. Stored per workspaceId and seam signature so
 // desktop divider drags never mutate the server record silently and never break
 // when the workspace's pane structure changes.
@@ -65,6 +70,45 @@ const UNDO_STACK_LIMIT = 20;
 
 function safeLocalStorage(win: Window): Storage | undefined {
   try { return win.localStorage; } catch { return undefined; }
+}
+
+export function safeSessionStorage(win: Window): Storage | undefined {
+  try { return win.sessionStorage; } catch { return undefined; }
+}
+
+export function generateScratchId(win: Window = window): string {
+  const bytes = new Uint8Array(12);
+  win.crypto.getRandomValues(bytes);
+  let out = "";
+  for (const byte of bytes) out += SCRATCH_ALPHABET[byte % SCRATCH_ALPHABET.length]!;
+  return out;
+}
+
+export function readScratchArrangement(storage: Pick<Storage, "getItem"> | undefined, scratchId: string): WorkspaceNode | undefined {
+  if (!storage) return undefined;
+  let raw: string | null;
+  try { raw = storage.getItem(SCRATCH_PREFIX + scratchId); } catch { return undefined; }
+  if (raw === null) return undefined;
+  let value: unknown;
+  try { value = JSON.parse(raw); } catch { return undefined; }
+  const parsed = parseWorkspace(value);
+  return parsed.ok ? parsed.value : undefined;
+}
+
+export function writeScratchArrangement(storage: Pick<Storage, "setItem" | "removeItem"> | undefined, scratchId: string, tree: WorkspaceNode | undefined): boolean {
+  if (!storage) return false;
+  try {
+    if (tree === undefined) storage.removeItem(SCRATCH_PREFIX + scratchId);
+    else storage.setItem(SCRATCH_PREFIX + scratchId, JSON.stringify(serializeWorkspace(tree)));
+    return true;
+  } catch {
+    // Never leave an obsolete older arrangement behind when an update fails
+    // (e.g. QuotaExceededError), so reload cannot silently resurrect stale panes.
+    if (tree !== undefined) {
+      try { storage.removeItem(SCRATCH_PREFIX + scratchId); } catch { /* ignore */ }
+    }
+    return false;
+  }
 }
 
 export function readDeviceWeights(storage: Pick<Storage, "getItem"> | undefined, workspaceId: string): Map<string, readonly number[]> {
@@ -170,7 +214,15 @@ export class WorkspaceInventory {
   private inflight?: Readonly<{ readOrder: number; promise: Promise<InventorySnapshot> }>;
   private requests = 0;
 
-  constructor(private readonly fetch: (signal: AbortSignal) => Promise<DashboardInventory> = fetchInventory) {}
+  constructor(
+    private readonly fetch: (signal: AbortSignal) => Promise<DashboardInventory> = fetchInventory,
+    initial?: Readonly<{ readOrder: number; inventory: DashboardInventory }>,
+  ) {
+    if (initial) {
+      this.generation = 1;
+      this.current = Object.freeze({ generation: 1, readOrder: initial.readOrder, inventory: initial.inventory });
+    }
+  }
 
   requestCount(): number { return this.requests; }
   latest(): InventorySnapshot | undefined { return this.current; }
@@ -295,22 +347,52 @@ function element<K extends keyof HTMLElementTagNameMap>(tag: K, className?: stri
 
 // --- Boot.
 
+export type PromotedTerminalHandoff = Readonly<{
+  scratchId: string;
+  tree: WorkspaceNode;
+  paneKey: string;
+  controller: UnifiedPaneController;
+  identity: ResolvedPaneIdentity;
+  preferences: OperatorPreferencesService;
+  snippets: SnippetService;
+  initialInventory: Readonly<{ readOrder: number; inventory: DashboardInventory }>;
+  initialWorkspaces?: readonly WorkspaceRecord[];
+  targetKey: string;
+}>;
+
 export type WorkspaceBootOptions = Readonly<{
   root: HTMLElement;
   styleNonce: string;
   win?: Window;
   historyRows?: HistoryChoice;
+  promoted?: PromotedTerminalHandoff;
+  // False when app.ts owns the document-level popstate router across
+  // /, /terminal, and /workspace; true (default) for standalone callers.
+  managePopState?: boolean;
 }>;
 
-export async function bootWorkspace(options: WorkspaceBootOptions): Promise<void> {
+export type WorkspaceBootHandle = Readonly<{
+  syncLocation(): void;
+  dispose(): void;
+}>;
+
+export async function bootWorkspace(options: WorkspaceBootOptions): Promise<WorkspaceBootHandle> {
+  // Capture scalar boot settings separately and consume `promoted` outside
+  // the long-lived route listeners so a retired promoted controller and its
+  // detached DOM can never be retained by router closures.
   const win = options.win ?? window;
-  const { root, styleNonce } = options;
+  const root = options.root;
+  const styleNonce = options.styleNonce;
+  const bootHistoryRows = options.historyRows;
+  const managePopState = options.managePopState ?? true;
+  let pendingPromoted: PromotedTerminalHandoff | undefined = options.promoted;
   document.body.classList.add("ws-document");
 
   let hostGeneration = 0;
   let activePage: WorkspacePage | undefined;
   let bootPrefSub: OperatorPreferenceSubscription | undefined;
   let lastHandledHref = win.location.href;
+  let disposed = false;
 
   const updateLocation = (url: string, mode: "push" | "replace"): void => {
     if (mode === "push") win.history.pushState(win.history.state, "", url);
@@ -319,6 +401,7 @@ export async function bootWorkspace(options: WorkspaceBootOptions): Promise<void
   };
 
   const loadCurrentLocation = async (): Promise<void> => {
+    if (disposed) return;
     const gen = ++hostGeneration;
     bootPrefSub?.dispose();
     bootPrefSub = undefined;
@@ -334,10 +417,67 @@ export async function bootWorkspace(options: WorkspaceBootOptions): Promise<void
       renderWorkspaceUnavailable(root, workspaceRouteNotice(verdict.refusal));
       return;
     }
-    const name = verdict.name;
     const posture = workspacePosture(stablePostureEnvironment(win));
     const inventory = new WorkspaceInventory();
     const workspaceAPI = new WorkspaceAPI();
+
+    if (verdict.kind === "scratch") {
+      const arrangement = readScratchArrangement(safeSessionStorage(win), verdict.scratchId);
+      if (!arrangement) {
+        renderWorkspaceUnavailable(root, Object.freeze({
+          headline: "This temporary workspace is no longer available",
+          detail: "Temporary scratch workspaces live only in the browser tab where they were created. Start from the dashboard or open a saved workspace.",
+          code: "scratch_unavailable",
+        }));
+        return;
+      }
+      const listing = workspaceAPI.list().catch(() => Object.freeze({ version: 1 as const, items: Object.freeze([]) }));
+      const reading = inventory.snapshot(undefined, -1);
+      reading.catch(() => undefined);
+      const preferences = new OperatorPreferencesService();
+      applyWorkspaceTheme(preferences.snapshot().preferences.theme);
+      if (posture !== "phone") {
+        bootPrefSub = preferences.subscribe((snap) => applyWorkspaceTheme(snap.preferences.theme));
+        void preferences.load();
+      }
+      let snapshot: InventorySnapshot;
+      try {
+        snapshot = await reading;
+        if (disposed || gen !== hostGeneration) return;
+      } catch {
+        if (disposed || gen !== hostGeneration) return;
+        bootPrefSub?.dispose();
+        bootPrefSub = undefined;
+        renderWorkspaceUnavailable(root, Object.freeze({ headline: "This workspace cannot be opened", detail: "The current sessions could not be read. Retry from the dashboard.", code: "inventory_unavailable" }));
+        return;
+      }
+      const list = await listing;
+      if (disposed || gen !== hostGeneration) return;
+      if (posture === "phone") {
+        renderPhone(root, "Scratch workspace", arrangement, snapshot, win);
+        return;
+      }
+      bootPrefSub?.dispose();
+      bootPrefSub = undefined;
+      const page = new WorkspacePage({
+        root,
+        styleNonce,
+        name: "Scratch workspace",
+        scratchId: verdict.scratchId,
+        win,
+        inventory,
+        preferences,
+        historyRows: bootHistoryRows ?? readScrollbackRows(),
+        workspaceAPI,
+        initialWorkspaces: list.items,
+        onNavigateURL: updateLocation,
+      });
+      activePage = page;
+      page.landingScratch(arrangement, snapshot);
+      return;
+    }
+
+    const name = verdict.name;
     // The saved workspaces, the session list and the appearance preferences are
     // independent reads: start them together, so a slow link pays one round trip
     // instead of three. On phone posture, apply the cached theme synchronously
@@ -355,13 +495,13 @@ export async function bootWorkspace(options: WorkspaceBootOptions): Promise<void
     let record: WorkspaceRecord;
     try {
       const list = await listing;
-      if (gen !== hostGeneration) return;
+      if (disposed || gen !== hostGeneration) return;
       allWorkspaces = list.items;
       const match = list.items.filter((candidate) => candidate.name === name);
       if (match.length !== 1) throw new WorkspaceAPIError(match.length === 0 ? "not_found" : "unavailable", match.length === 0 ? 404 : 503);
       record = match[0]!;
     } catch (error) {
-      if (gen !== hostGeneration) return;
+      if (disposed || gen !== hostGeneration) return;
       bootPrefSub?.dispose();
       bootPrefSub = undefined;
       renderWorkspaceUnavailable(root, workspaceAPIMessage(error));
@@ -373,9 +513,9 @@ export async function bootWorkspace(options: WorkspaceBootOptions): Promise<void
     let snapshot: InventorySnapshot;
     try {
       snapshot = await reading;
-      if (gen !== hostGeneration) return;
+      if (disposed || gen !== hostGeneration) return;
     } catch {
-      if (gen !== hostGeneration) return;
+      if (disposed || gen !== hostGeneration) return;
       bootPrefSub?.dispose();
       bootPrefSub = undefined;
       renderWorkspaceUnavailable(root, Object.freeze({ headline: "This workspace cannot be opened", detail: "The current sessions could not be read. Retry from the dashboard.", code: "inventory_unavailable" }));
@@ -394,7 +534,7 @@ export async function bootWorkspace(options: WorkspaceBootOptions): Promise<void
       win,
       inventory,
       preferences,
-      historyRows: options.historyRows ?? readScrollbackRows(),
+      historyRows: bootHistoryRows ?? readScrollbackRows(),
       record,
       workspaceAPI,
       initialWorkspaces: allWorkspaces,
@@ -404,18 +544,74 @@ export async function bootWorkspace(options: WorkspaceBootOptions): Promise<void
     page.landing(arrangement, snapshot);
   };
 
+  const dispose = (): void => {
+    if (disposed) return;
+    disposed = true;
+    hostGeneration += 1;
+    bootPrefSub?.dispose();
+    bootPrefSub = undefined;
+    if (activePage) {
+      activePage.teardown("destroyed");
+      activePage = undefined;
+    }
+    win.removeEventListener("hashchange", onExternalLocation);
+    if (managePopState) win.removeEventListener("popstate", onExternalLocation);
+    document.body.classList.remove("ws-document");
+    root.classList.remove("ws-document__root");
+  };
+
   // Bare URL hash edits and browser Back/Forward always cancel any in-flight
   // workspace transition, tear down departed panes cleanly, and render the
   // destination workspace's honest landing card (never auto-attaching).
   const onExternalLocation = (): void => {
-    if (win.location.href === lastHandledHref) return;
+    if (disposed || win.location.href === lastHandledHref) return;
     lastHandledHref = win.location.href;
+    if (win.location.pathname !== WORKSPACE_PATH) {
+      dispose();
+      win.location.reload();
+      return;
+    }
     void loadCurrentLocation();
   };
   win.addEventListener("hashchange", onExternalLocation);
-  win.addEventListener("popstate", onExternalLocation);
+  if (managePopState) win.addEventListener("popstate", onExternalLocation);
+
+  const handle: WorkspaceBootHandle = Object.freeze({
+    syncLocation: onExternalLocation,
+    dispose,
+  });
+
+  const promoted = pendingPromoted;
+  pendingPromoted = undefined;
+  if (promoted) {
+    const verdict = parseWorkspaceLocation(win.location);
+    if (verdict.ok && verdict.kind === "scratch" && verdict.scratchId === promoted.scratchId) {
+      const inventory = new WorkspaceInventory(fetchInventory, promoted.initialInventory);
+      const workspaceAPI = new WorkspaceAPI();
+      applyWorkspaceTheme(promoted.preferences.snapshot().preferences.theme);
+      const persisted = writeScratchArrangement(safeSessionStorage(win), promoted.scratchId, promoted.tree);
+      const page = new WorkspacePage({
+        root,
+        styleNonce,
+        name: "Scratch workspace",
+        scratchId: promoted.scratchId,
+        win,
+        inventory,
+        preferences: promoted.preferences,
+        snippets: promoted.snippets,
+        historyRows: bootHistoryRows ?? readScrollbackRows(),
+        workspaceAPI,
+        initialWorkspaces: promoted.initialWorkspaces ?? [],
+        onNavigateURL: updateLocation,
+      });
+      activePage = page;
+      await page.openPromoted(promoted, persisted);
+      return handle;
+    }
+  }
 
   await loadCurrentLocation();
+  return handle;
 }
 
 // The honest phone-class state: the workspace name, the
@@ -461,12 +657,14 @@ export type WorkspacePageOptions = Readonly<{
   root: HTMLElement;
   styleNonce: string;
   name: string;
+  scratchId?: string;
   win: Window;
   inventory: WorkspaceInventory;
   historyRows: HistoryChoice;
   record?: WorkspaceRecord;
   workspaceAPI?: WorkspaceAPI;
   preferences?: OperatorPreferencesService;
+  snippets?: SnippetService;
   initialWorkspaces?: readonly WorkspaceRecord[];
   onNavigateURL?: (url: string, mode: "push" | "replace") => void;
 }>;
@@ -504,9 +702,14 @@ export class WorkspacePage {
   // Construction is inert — nothing is read until a pane opens a list.
   private readonly snippets: SnippetService;
   private record?: WorkspaceRecord;
+  private scratchId?: string;
   private workspaceName: string;
   private workspacesList: readonly WorkspaceRecord[];
+  // Committed layout generation (invalidates departed pane adoptions/attaches)
+  // vs pending workspace-switch request generation (allows a failed or
+  // superseded switch attempt to abort without stranding in-flight adoptions).
   private navigationGeneration = 0;
+  private switchRequestGeneration = 0;
   private switcherOpen = false;
   private switcherTrigger?: HTMLButtonElement;
   private switcherMenu?: HTMLElement;
@@ -520,11 +723,15 @@ export class WorkspacePage {
   private selectedDraftKey?: string;
   private readonly pendingAliases = new Map<string, string>();
   private editing = false;
+  private savingAs = false;
+  private saveAsName?: string;
   private saving = false;
   private workspaceTitle?: HTMLElement;
+  private scratchBadge?: HTMLElement;
   private singlePaneLabel?: HTMLElement;
   private panePicker?: HTMLElement;
   private headerNotice?: HTMLElement;
+  private saveAsButton?: HTMLButtonElement;
   private saveSwitchButton?: HTMLButtonElement;
   private saveLayoutButton?: HTMLButtonElement;
   private undoLayoutButton?: HTMLButtonElement;
@@ -536,9 +743,11 @@ export class WorkspacePage {
   private editorStatus?: HTMLElement;
   private presentationGeneration = 0;
   private presentationTimer?: number;
+  private presentationHooksInstalled = false;
   private readonly preferences: OperatorPreferencesService;
   private preferenceSub?: OperatorPreferenceSubscription;
   private stopWatchingPreferences?: () => void;
+  private disposeTap?: () => void;
   private shortcutActive = false;
   private readonly onWindowKeyDown = (event: KeyboardEvent): void => this.handleCaptureKeyDown(event);
   private readonly onWindowKeyUp = (event: KeyboardEvent): void => this.handleCaptureKeyUp(event);
@@ -560,9 +769,10 @@ export class WorkspacePage {
     this.root = options.root;
     this.win = options.win;
     this.inventory = options.inventory;
+    this.scratchId = options.scratchId;
     this.workspaceName = options.name;
     this.workspacesList = options.initialWorkspaces ?? (options.record ? [options.record] : []);
-    this.snippets = new SnippetService({
+    this.snippets = options.snippets ?? new SnippetService({
       origin: deviceOrigin(options.win),
       ...(typeof navigator !== "undefined" && navigator.clipboard ? { clipboard: navigator.clipboard } : {}),
     });
@@ -575,15 +785,63 @@ export class WorkspacePage {
     // Preferences saved in another tab (the dashboard's Appearance card)
     // reach every pane of this workspace without a reload.
     this.stopWatchingPreferences = this.preferences.watchExternalChanges({ refetchOnForeground: true });
-    installTapFeedback(document);
+    this.disposeTap = installTapFeedback(document);
+  }
+
+  private isScratch(): boolean {
+    return this.scratchId !== undefined && this.record === undefined;
+  }
+
+  private persistScratchIfActive(tree?: WorkspaceNode): boolean {
+    if (!this.isScratch() || !this.scratchId) return true;
+    const current = tree ?? this.workingTree ?? this.view?.tree();
+    if (!current) return true;
+    const ok = writeScratchArrangement(safeSessionStorage(this.win), this.scratchId, current);
+    if (!ok) {
+      this.setHeaderNotice("Temporary layout could not be saved in this tab; use Save as workspace to keep it.");
+    }
+    return ok;
+  }
+
+  private setSavingInteractionLock(locked: boolean): void {
+    if (!this.view) return;
+    if (locked) {
+      this.view.setDividersInteractive(false);
+      this.view.setDockingEnabled(false);
+    } else {
+      const coarse = this.win.matchMedia?.("(pointer: coarse)").matches === true;
+      this.view.setDividersInteractive(this.editing || !coarse);
+      this.view.setDockingEnabled(!coarse);
+    }
+  }
+
+  private chromeOwnsFocus(): boolean {
+    if (this.editing || this.savingAs || this.switcherOpen) return true;
+    const active = this.win.document.activeElement;
+    if (!(active instanceof HTMLElement)) return false;
+    return Boolean(
+      this.editor?.contains(active)
+      || this.switcherMenu?.contains(active)
+      || active.closest(".ws-workspace-header"),
+    );
+  }
+
+  private suggestScratchWorkspaceName(tree: WorkspaceNode, snapshot = this.inventory.latest()): string {
+    const entries = leafEntries(tree);
+    const labels = entries.map((entry) => entry.leaf.aliasHint ?? globalAliasForSelector(snapshot, entry.leaf.session) ?? entry.leaf.session.name);
+    const head = labels.slice(0, 2).join(" + ");
+    const raw = labels.length > 2 ? `${head} (+${labels.length - 2})` : head;
+    const cleaned = raw.replace(/[\u0000-\u001f\u007f-\u009f]/g, "").replace(/\s+/g, " ").trim();
+    const bounded = [...cleaned].slice(0, WORKSPACE_NAME_MAX_LENGTH).join("").trim();
+    return boundedWorkspaceName(bounded) ?? "Workspace";
   }
 
   // The landing card (B3): the arrangement's leaves with their resolution
   // states and one primary action. Nothing attaches, adopts, mints, or
   // upgrades until a TRUSTED tap on that action.
   landing(arrangement: WorkspaceNode | undefined, snapshot: InventorySnapshot): void {
-    const { name } = this.options;
-    const durable = this.options.record !== undefined;
+    const name = this.workspaceName;
+    const durable = this.record !== undefined;
     const panel = element("section", "ws-landing");
     panel.setAttribute("aria-label", `Workspace ${name}`);
     panel.dataset.wsLanding = arrangement === undefined ? "pick" : "resume";
@@ -784,23 +1042,217 @@ export class WorkspacePage {
     if (durable && !open.disabled) open.focus({ preventScroll: true });
   }
 
-  // The trusted open: render every cell in a visible resolving state at
-  // once, then attach every leaf independently and concurrently (no
-  // staggering).
-  async open(tree: WorkspaceNode): Promise<void> {
-    if (this.opened || this.torndown) return;
-    this.opened = true;
-    const initialTree = this.record
-      ? applyStoredWeights(tree, readDeviceWeights(safeLocalStorage(this.win), this.record.workspaceId))
-      : tree;
+  // Honest landing card for a reloaded or navigated #scratch=<id> workspace:
+  // never auto-attaches. Offers explicit Reopen, Save as workspace, or Discard.
+  landingScratch(arrangement: WorkspaceNode, snapshot: InventorySnapshot): void {
+    const scratchId = this.scratchId;
+    const panel = element("section", "ws-landing");
+    panel.setAttribute("aria-label", "Scratch workspace");
+    panel.dataset.wsLanding = "scratch";
+
+    const head = element("div", "ws-landing__head");
+    const titles = element("div", "ws-landing__titles");
+    titles.append(element("p", "ws-landing__eyebrow", "Temporary workspace"), element("h1", "ws-landing__title", "Scratch workspace"));
+    head.append(titles);
+
+    const diagramHost = element("div", "ws-landing__diagram");
+    diagramHost.append(renderWorkspaceDiagram(arrangement, {
+      showLabels: false,
+      availabilityFor: (leafNode) => {
+        const res = resolveLeaf(snapshot, leafNode.session);
+        if (res.kind !== "resolved") return "missing";
+        const st = res.session.unified?.state;
+        return st === "open" || st === "adoptable" ? "ready" : "blocked";
+      },
+    }));
+    head.append(diagramHost);
+    panel.append(head);
+
+    const entries = leafEntries(arrangement);
+    let readyCount = 0;
+    let missingCount = 0;
+    let blockedCount = 0;
+    const list = element("ul", "ws-landing__sessions");
+    for (const entry of entries) {
+      const resolution = resolveLeaf(snapshot, entry.leaf.session);
+      if (resolution.kind === "resolved") {
+        const session = resolution.session;
+        const openable = session.unified !== undefined && (session.unified.state === "open" || session.unified.state === "adoptable");
+        if (openable) readyCount += 1;
+        else blockedCount += 1;
+        const item = element("li", "ws-landing__session");
+        item.dataset.wsSession = session.name;
+        const label = element("label", "ws-landing__session-label");
+        const box = element("input", "ws-landing__session-box");
+        box.type = "checkbox";
+        box.checked = true;
+        box.disabled = true;
+        const alias = entry.leaf.aliasHint ?? globalAliasForSession(session);
+        label.append(box, element("span", "ws-landing__session-name", alias ?? session.name));
+        if (alias && alias !== session.name) label.append(element("span", "ws-landing__session-tmux", session.name));
+        label.append(element("span", "ws-landing__session-scope", `${session.realm} · ${session.server}`));
+        const stateText = session.unified === undefined
+          ? "unified terminal unavailable"
+          : session.unified.state === "open"
+            ? "ready to open"
+            : session.unified.state === "adoptable"
+              ? "can be enabled"
+              : unifiedBlockedMessage(session.unified.state);
+        const badge = element("span", "ws-landing__session-state", stateText);
+        badge.dataset.wsTone = openable ? "ready" : "warn";
+        label.append(badge);
+        item.append(label);
+        list.append(item);
+      } else {
+        if (resolution.kind === "missing") missingCount += 1;
+        else blockedCount += 1;
+        const item = element("li", "ws-landing__session ws-landing__session--unresolved");
+        item.dataset.wsSession = entry.leaf.session.name;
+        const copy = paneStateCopy(resolutionPaneState(resolution, entry.leaf));
+        item.append(
+          element("span", "ws-landing__session-name", entry.leaf.aliasHint ?? entry.leaf.session.name),
+          element("span", "ws-landing__session-scope", `${entry.leaf.session.realm} · ${entry.leaf.session.server}`),
+        );
+        const badge = element("span", "ws-landing__session-state", copy.badge);
+        badge.dataset.wsTone = "warn";
+        item.append(badge);
+        list.append(item);
+      }
+    }
+
+    const parts = [`${entries.length} ${entries.length === 1 ? "pane" : "panes"}`, `${readyCount} ready to open`];
+    if (missingCount > 0) parts.push(`${missingCount} missing`);
+    if (blockedCount > 0) parts.push(`${blockedCount} unavailable`);
+    panel.append(element("p", "ws-landing__notice", `${parts.join(" · ")}. Lives only in this browser tab until saved. Nothing attaches until you reopen it.`));
+
+    const status = element("p", "ws-landing__status");
+    status.setAttribute("role", "status");
+    status.setAttribute("aria-live", "polite");
+
+    const actions = element("div", "ws-landing__actions");
+    const reopen = element("button", "ws-landing__open", `Reopen (${entries.length} ${entries.length === 1 ? "pane" : "panes"})`);
+    reopen.type = "button";
+    reopen.addEventListener("click", (event) => {
+      if (!event.isTrusted || reopen.disabled) return;
+      const verdict = validateWorkspaceTree(arrangement);
+      if (!verdict.ok) {
+        renderWorkspaceUnavailable(this.root, workspaceRefusalNotice(verdict.refusal));
+        return;
+      }
+      reopen.disabled = true;
+      void this.open(arrangement);
+    });
+    actions.append(reopen);
+
+    const saveForm = element("form", "ws-landing__save-form");
+    saveForm.hidden = true;
+    const saveInput = element("input", "ws-landing__save-input");
+    saveInput.type = "text";
+    saveInput.name = "workspace_name";
+    saveInput.maxLength = WORKSPACE_NAME_MAX_LENGTH;
+    saveInput.autocomplete = "off";
+    saveInput.placeholder = "Workspace name";
+    saveInput.setAttribute("aria-label", "Workspace name");
+    saveInput.value = this.suggestScratchWorkspaceName(arrangement, snapshot);
+    const saveSubmit = element("button", "ws-landing__save-submit", "Save");
+    saveSubmit.type = "submit";
+    const saveCancel = element("button", "ws-landing__save-cancel", "Cancel");
+    saveCancel.type = "button";
+    saveForm.append(saveInput, saveSubmit, saveCancel);
+
+    if (this.options.workspaceAPI) {
+      const api = this.options.workspaceAPI;
+      const saveToggle = element("button", "ws-landing__save-as", "Save as workspace");
+      saveToggle.type = "button";
+      saveToggle.addEventListener("click", (event) => {
+        if (!event.isTrusted || this.saving) return;
+        saveForm.hidden = false;
+        saveToggle.hidden = true;
+        status.textContent = "";
+        saveInput.focus({ preventScroll: true });
+        saveInput.select();
+      });
+      saveCancel.addEventListener("click", () => {
+        if (this.saving) return;
+        saveForm.hidden = true;
+        saveToggle.hidden = false;
+        status.textContent = "";
+        saveToggle.focus({ preventScroll: true });
+      });
+      saveForm.addEventListener("submit", async (event) => {
+        event.preventDefault();
+        if (!event.isTrusted || this.saving || this.torndown) return;
+        const trimmed = saveInput.value.trim();
+        if (boundedWorkspaceName(trimmed) !== trimmed) {
+          status.textContent = "Enter a valid workspace name.";
+          saveInput.focus({ preventScroll: true });
+          return;
+        }
+        this.saving = true;
+        saveInput.disabled = true;
+        saveSubmit.disabled = true;
+        saveCancel.disabled = true;
+        reopen.disabled = true;
+        status.textContent = "Saving workspace…";
+        try {
+          const created = await api.create(trimmed, arrangement);
+          if (this.torndown) return;
+          if (scratchId) writeScratchArrangement(safeSessionStorage(this.win), scratchId, undefined);
+          this.scratchId = undefined;
+          this.record = created;
+          this.workspaceName = created.name;
+          this.upsertWorkspaceRecord(created);
+          this.updateWorkspaceLocation(created.name, "replace");
+          this.saving = false;
+          this.landing(created.tree, snapshot);
+          return;
+        } catch (error) {
+          if (this.torndown) return;
+          if (error instanceof WorkspaceAPIError && error.code === "conflict") {
+            status.textContent = "That workspace name is already in use. Choose another name.";
+          } else {
+            const copy = workspaceAPIMessage(error, "saved");
+            status.textContent = `${copy.headline}. ${copy.detail} (${copy.code})`;
+          }
+          saveInput.disabled = false;
+          saveSubmit.disabled = false;
+          saveCancel.disabled = false;
+          reopen.disabled = false;
+          saveInput.focus({ preventScroll: true });
+        } finally {
+          this.saving = false;
+        }
+      });
+      actions.append(saveToggle);
+    }
+
+    const discard = element("button", "ws-landing__discard", "Discard");
+    discard.type = "button";
+    discard.addEventListener("click", (event) => {
+      if (!event.isTrusted || this.saving) return;
+      if (scratchId) writeScratchArrangement(safeSessionStorage(this.win), scratchId, undefined);
+      this.win.location.assign("/");
+    });
+    actions.append(discard);
+
+    const dashboard = element("a", "ws-landing__dashboard", "Dashboard");
+    dashboard.href = "/";
+    actions.append(dashboard);
+
+    panel.append(list, saveForm, status, actions);
+    this.root.replaceChildren(panel);
+    reopen.focus({ preventScroll: true });
+  }
+
+  private mountWorkspaceShell(initialTree: WorkspaceNode): WorkspaceLayoutView {
     this.workingTree = initialTree;
     this.undoStack.length = 0;
-    const entries = leafEntries(initialTree);
     this.root.replaceChildren();
     this.root.classList.add("ws-document__root");
     const layoutHost = element("main", "ws-layout-host");
-    if (this.record && this.options.workspaceAPI) {
-      this.win.document.title = `${this.record.name} · Persea Terminal`;
+    if ((this.record || this.scratchId) && this.options.workspaceAPI) {
+      const displayTitle = this.record?.name ?? "Scratch workspace";
+      this.win.document.title = `${displayTitle} · Persea Terminal`;
       const header = element("header", "ws-workspace-header");
       const heading = element("h1", "ws-workspace-heading");
       const switcherTrigger = element("button", "ws-workspace-switcher__trigger");
@@ -808,10 +1260,13 @@ export class WorkspacePage {
       switcherTrigger.setAttribute("aria-haspopup", "dialog");
       switcherTrigger.setAttribute("aria-expanded", "false");
       switcherTrigger.title = "Switch workspace (Alt+Shift+F6, then W)";
-      this.workspaceTitle = element("span", "ws-workspace-title", this.record.name);
+      this.workspaceTitle = element("span", "ws-workspace-title", displayTitle);
+      const scratchBadge = element("span", "ws-workspace-scratch-badge", "Unsaved");
+      scratchBadge.hidden = !this.isScratch();
+      this.scratchBadge = scratchBadge;
       const chevron = element("span", "ws-workspace-switcher__chevron", "▾");
       chevron.setAttribute("aria-hidden", "true");
-      switcherTrigger.append(this.workspaceTitle, chevron);
+      switcherTrigger.append(this.workspaceTitle, scratchBadge, chevron);
       switcherTrigger.addEventListener("click", (event) => {
         if (!event.isTrusted || this.torndown) return;
         this.setWorkspaceSwitcherOpen(!this.switcherOpen, true);
@@ -839,6 +1294,17 @@ export class WorkspacePage {
       this.headerNotice = notice;
 
       const actions = element("div", "ws-workspace-header__actions");
+      const saveAs = element("button", "ws-workspace-save-as", "Save as workspace");
+      saveAs.type = "button";
+      saveAs.hidden = !this.isScratch();
+      saveAs.setAttribute("aria-expanded", "false");
+      saveAs.addEventListener("click", () => {
+        if (this.saving) return;
+        if (this.savingAs) this.cancelSavingAs();
+        else this.beginSavingAs();
+      });
+      this.saveAsButton = saveAs;
+
       const saveLayout = element("button", "ws-workspace-save-layout", "Save layout");
       saveLayout.type = "button";
       saveLayout.hidden = true;
@@ -874,6 +1340,7 @@ export class WorkspacePage {
 
       const edit = element("button", "ws-workspace-edit", "Edit workspace");
       edit.type = "button";
+      edit.hidden = this.isScratch();
       edit.setAttribute("aria-expanded", "false");
       edit.addEventListener("click", () => {
         if (this.saving) return;
@@ -884,7 +1351,7 @@ export class WorkspacePage {
 
       const dashboard = element("a", "ws-workspace-dashboard", "Dashboard");
       dashboard.href = "/";
-      actions.append(saveLayout, undoLayout, revertLayout, saveSwitch, zoom, edit, dashboard);
+      actions.append(saveAs, saveLayout, undoLayout, revertLayout, saveSwitch, zoom, edit, dashboard);
       header.append(heading, quickLinks, this.singlePaneLabel, picker, notice, actions);
 
       const switcherMenu = element("section", "ws-workspace-switcher__menu");
@@ -912,7 +1379,16 @@ export class WorkspacePage {
       switcherRefresh.addEventListener("click", () => { void this.refreshWorkspaceList(); });
       switcherBar.append(switcherSearch, switcherRefresh);
       const switcherList = element("div", "ws-workspace-switcher__list");
-      switcherMenu.append(switcherBar, switcherList);
+      const switcherFoot = element("div", "ws-workspace-switcher__foot");
+      const newScratchBtn = element("button", "ws-workspace-switcher__new-scratch", "+ New scratch");
+      newScratchBtn.type = "button";
+      newScratchBtn.title = "Start a temporary scratch workspace from the active pane";
+      newScratchBtn.addEventListener("click", (event) => {
+        if (!event.isTrusted || this.torndown || this.saving) return;
+        this.startNewScratch();
+      });
+      switcherFoot.append(newScratchBtn);
+      switcherMenu.append(switcherBar, switcherList, switcherFoot);
       this.switcherMenu = switcherMenu;
       this.switcherSearch = switcherSearch;
       this.switcherList = switcherList;
@@ -921,12 +1397,19 @@ export class WorkspacePage {
       this.editor.hidden = true;
       this.editor.tabIndex = -1;
       this.editor.addEventListener("keydown", (event) => {
-        if (!this.editing || this.saving || event.isComposing || event.keyCode === 229) return;
+        if (this.saving || event.isComposing || event.keyCode === 229) return;
         if (event.key === "Escape") {
-          event.preventDefault();
-          event.stopPropagation();
-          this.cancelEditing();
-          this.editButton?.focus({ preventScroll: true });
+          if (this.editing) {
+            event.preventDefault();
+            event.stopPropagation();
+            this.cancelEditing();
+            this.editButton?.focus({ preventScroll: true });
+          } else if (this.savingAs) {
+            event.preventDefault();
+            event.stopPropagation();
+            this.cancelSavingAs();
+            this.saveAsButton?.focus({ preventScroll: true });
+          }
         }
       });
       this.root.append(header, switcherMenu, this.editor, layoutHost);
@@ -950,7 +1433,6 @@ export class WorkspacePage {
     view.setDividersInteractive(!coarse);
     view.setDockingEnabled(!coarse);
     this.view = view;
-    this.designated = entries[0]?.key;
     this.root.addEventListener("focusin", this.onRootFocusIn);
     this.win.addEventListener("keydown", this.onWindowKeyDown, { capture: true });
     this.win.addEventListener("keyup", this.onWindowKeyUp, { capture: true });
@@ -959,6 +1441,32 @@ export class WorkspacePage {
     // everything down.
     this.win.addEventListener("pagehide", this.onWindowPageHide);
     this.win.addEventListener("pageshow", this.onWindowPageShow);
+    // Install foreground/periodic presentation refresh hooks once at shell
+    // mount so an early switch or "+ New scratch" during adoption can never
+    // leave the surviving workspace without inventory presentation updates.
+    if (!this.presentationHooksInstalled && !this.torndown) {
+      this.presentationHooksInstalled = true;
+      this.win.document.addEventListener("visibilitychange", this.onVisibilityChange);
+      this.presentationTimer = this.win.setInterval(() => {
+        if (this.win.document.visibilityState !== "visible") return;
+        void this.refreshPresentation();
+      }, PRESENTATION_REFRESH_MS);
+    }
+    return view;
+  }
+
+  // The trusted open: render every cell in a visible resolving state at
+  // once, then attach every leaf independently and concurrently (no
+  // staggering).
+  async open(tree: WorkspaceNode): Promise<void> {
+    if (this.opened || this.torndown) return;
+    this.opened = true;
+    const initialTree = this.record
+      ? applyStoredWeights(tree, readDeviceWeights(safeLocalStorage(this.win), this.record.workspaceId))
+      : tree;
+    const entries = leafEntries(initialTree);
+    const view = this.mountWorkspaceShell(initialTree);
+    this.designated = entries[0]?.key;
     const initialTargets: Array<{ entry: LeafEntry; pane: PaneRuntime }> = [];
     for (const entry of entries) {
       const cell = view.cell(entry.key);
@@ -968,6 +1476,7 @@ export class WorkspacePage {
       cell.setState(Object.freeze({ kind: "resolving" }));
       initialTargets.push({ entry, pane });
     }
+    this.persistScratchIfActive(initialTree);
     this.applyFocusMarks();
     this.renderQuickLinks();
     this.renderPanePicker();
@@ -981,17 +1490,74 @@ export class WorkspacePage {
     if (this.torndown || navGen !== this.navigationGeneration) return;
     this.renderQuickLinks();
     this.renderPanePicker();
-    if (!this.torndown) {
-      this.win.document.addEventListener("visibilitychange", this.onVisibilityChange);
-      this.presentationTimer = this.win.setInterval(() => {
-        if (this.win.document.visibilityState !== "visible") return;
-        void this.refreshPresentation();
-      }, PRESENTATION_REFRESH_MS);
+  }
+
+  // Zero-reconnect promotion from a live desktop /terminal page into a
+  // #scratch=<id> workspace: reparents the existing UnifiedPaneController into
+  // cell A, swaps its host policy onto this workspace (so there is ONE
+  // lifecycle/pagehide/inventory owner), and attaches cell B concurrently.
+  async openPromoted(handoff: PromotedTerminalHandoff, persisted = true): Promise<void> {
+    if (this.opened || this.torndown) return;
+    this.opened = true;
+    const entries = leafEntries(handoff.tree);
+    const view = this.mountWorkspaceShell(handoff.tree);
+    const snapshot = this.inventory.latest() ?? await this.inventory.snapshot(undefined, -1);
+    if (this.torndown) return;
+    const navGen = this.navigationGeneration;
+    const newTargets: Array<{ entry: LeafEntry; pane: PaneRuntime }> = [];
+    for (const entry of entries) {
+      const cell = view.cell(entry.key);
+      if (!cell) continue;
+      if (entry.key === handoff.paneKey) {
+        const liveSnap = handoff.controller.liveAttachmentSnapshot();
+        const resolvedA = resolveLeaf(snapshot, entry.leaf.session);
+        const detail = resolvedA.kind === "resolved" && resolvedA.session.unified?.state === "open"
+          ? resolvedA.session.unified.detail
+          : undefined;
+        const pane: PaneRuntime = {
+          cell,
+          leaf: entry.leaf,
+          controller: handoff.controller,
+          identity: handoff.identity,
+          columns: liveSnap.columns,
+          rows: liveSnap.rows,
+          live: liveSnap.live,
+          adoptAttempts: 0,
+          transportGeneration: liveSnap.transportGeneration,
+          ...(detail ? { projectionDetail: detail } : {}),
+        };
+        this.panes.set(entry.key, pane);
+        handoff.controller.reparentTo(cell.mount, true);
+        handoff.controller.setHostPolicy(this.paneHostPolicy(pane), snapshot.generation);
+        handoff.controller.updateProjectionDetail(handoff.identity.incarnationKey, pane.projectionDetail);
+        if (pane.live) {
+          cell.setState(Object.freeze({ kind: "live" as const, columns: pane.columns, rows: pane.rows, ...(pane.projectionDetail ? { detail: pane.projectionDetail } : {}) }));
+        } else {
+          cell.setState(Object.freeze({ kind: "connecting" as const, ...(pane.projectionDetail ? { detail: pane.projectionDetail } : {}) }));
+        }
+        continue;
+      }
+      const pane: PaneRuntime = { cell, leaf: entry.leaf, columns: 0, rows: 0, live: false, adoptAttempts: 0, transportGeneration: 0 };
+      this.panes.set(entry.key, pane);
+      cell.setState(Object.freeze({ kind: "resolving" }));
+      newTargets.push({ entry, pane });
     }
+    this.designated = this.panes.has(handoff.targetKey) ? handoff.targetKey : (this.panes.has(handoff.paneKey) ? handoff.paneKey : entries[0]?.key);
+    if (!persisted) {
+      this.setHeaderNotice("Temporary layout could not be saved in this tab; use Save as workspace to keep it.");
+    }
+    this.applyFocusMarks();
+    this.renderQuickLinks();
+    this.renderPanePicker();
+    this.presentationGeneration = snapshot.generation;
+    await Promise.all(newTargets.map(({ entry, pane }) => this.attachLeaf(entry, snapshot, navGen, pane)));
+    if (this.torndown || navGen !== this.navigationGeneration) return;
+    this.renderQuickLinks();
+    this.renderPanePicker();
   }
 
   private handleCaptureKeyDown(event: KeyboardEvent): void {
-    if (!event.isTrusted || this.torndown || event.isComposing || this.editing) return;
+    if (!event.isTrusted || this.torndown || event.isComposing || this.editing || this.savingAs) return;
     if (event.code !== "F6" || !event.altKey || !event.shiftKey || event.ctrlKey || event.metaKey) return;
     if (typeof event.getModifierState === "function" && event.getModifierState("AltGraph")) return;
     if (this.panes.size <= 1 && this.view?.zoomedKey() === undefined && !this.switcherTrigger) return;
@@ -1112,14 +1678,28 @@ export class WorkspacePage {
   private renderPanePicker(): void {
     const entries = this.view ? leafEntries(this.view.tree()) : [];
     const zoomedKey = this.view?.zoomedKey();
-    const layoutDirty = !this.editing && this.hasUnsavedStructuralChanges();
+    const scratch = this.isScratch();
+    const layoutDirty = !this.editing && !scratch && this.hasUnsavedStructuralChanges();
+    if (this.scratchBadge) {
+      this.scratchBadge.hidden = !scratch;
+    }
+    if (this.saveAsButton) {
+      const canSaveAs = scratch && this.options.workspaceAPI !== undefined;
+      this.saveAsButton.hidden = !canSaveAs;
+      this.saveAsButton.disabled = this.saving || !canSaveAs;
+      this.saveAsButton.setAttribute("aria-expanded", String(this.savingAs));
+    }
+    if (this.editButton) {
+      this.editButton.hidden = scratch || this.record === undefined;
+      this.editButton.disabled = this.saving || scratch || this.record === undefined;
+    }
     if (this.saveLayoutButton) {
       const canSaveLayout = layoutDirty && this.record !== undefined && this.options.workspaceAPI !== undefined;
       this.saveLayoutButton.hidden = !canSaveLayout;
       this.saveLayoutButton.disabled = this.saving || !canSaveLayout;
     }
     if (this.undoLayoutButton) {
-      const canUndo = !this.editing && this.undoStack.length > 0;
+      const canUndo = !this.editing && !this.savingAs && this.undoStack.length > 0;
       this.undoLayoutButton.hidden = !canUndo;
       this.undoLayoutButton.disabled = this.saving || !canUndo;
     }
@@ -1242,6 +1822,7 @@ export class WorkspacePage {
   private toggleZoom(invoker?: HTMLElement): void {
     if (!this.view || this.panes.size <= 1 || this.saving) return;
     if (this.editing) this.cancelEditing();
+    if (this.savingAs) this.cancelSavingAs();
     const currentlyZoomed = this.view.zoomedKey();
     if (currentlyZoomed !== undefined) {
       this.view.setZoomed(undefined);
@@ -1347,6 +1928,17 @@ export class WorkspacePage {
     }
   }
 
+  private updateScratchLocation(scratchId: string, mode: "push" | "replace"): void {
+    const url = scratchWorkspaceURL(this.win.location.href, scratchId);
+    if (this.options.onNavigateURL) {
+      this.options.onNavigateURL(url, mode);
+    } else if (mode === "push") {
+      this.win.history.pushState(this.win.history.state, "", url);
+    } else {
+      this.win.history.replaceState(this.win.history.state, "", url);
+    }
+  }
+
   private upsertWorkspaceRecord(record: WorkspaceRecord): void {
     const existingIdx = this.workspacesList.findIndex((item) => item.workspaceId === record.workspaceId);
     if (existingIdx >= 0) {
@@ -1391,6 +1983,7 @@ export class WorkspacePage {
   private setWorkspaceSwitcherOpen(open: boolean, focusSearch = false): void {
     if (!this.switcherMenu || !this.switcherTrigger || this.torndown) return;
     if (open && this.editing) this.cancelEditing();
+    if (open && this.savingAs) this.cancelSavingAs();
     this.switcherOpen = open;
     this.switcherMenu.hidden = !open;
     this.switcherTrigger.setAttribute("aria-expanded", String(open));
@@ -1419,7 +2012,7 @@ export class WorkspacePage {
 
   private renderQuickLinks(): void {
     const container = this.quickLinks;
-    if (!container || !this.record) return;
+    if (!container || (!this.record && !this.scratchId)) return;
     const others = this.workspacesList
       .filter((item) => item.workspaceId !== this.record?.workspaceId)
       .slice(0, 2);
@@ -1517,12 +2110,13 @@ export class WorkspacePage {
   async switchToWorkspace(target: WorkspaceRecord): Promise<void> {
     if (this.torndown || this.saving || !this.opened || !this.view || !this.options.workspaceAPI) return;
     if (this.editing) this.cancelEditing();
+    if (this.savingAs) this.cancelSavingAs();
     this.setWorkspaceSwitcherOpen(false);
-    if (target.workspaceId === this.record?.workspaceId) return;
+    if (this.record && target.workspaceId === this.record.workspaceId) return;
 
     const api = this.options.workspaceAPI;
     const view = this.view;
-    const navGen = ++this.navigationGeneration;
+    const reqGen = ++this.switchRequestGeneration;
     this.setHeaderNotice(`Switching to ${target.name}…`);
 
     let freshSnapshot: InventorySnapshot;
@@ -1532,7 +2126,7 @@ export class WorkspacePage {
         api.list().catch(() => undefined),
         this.inventory.snapshot(undefined, this.inventory.latest()?.generation ?? -1),
       ]);
-      if (this.torndown || navGen !== this.navigationGeneration) return;
+      if (this.torndown || reqGen !== this.switchRequestGeneration || this.saving || this.savingAs) return;
       freshSnapshot = snap;
       if (listResult) {
         this.workspacesList = listResult.items;
@@ -1545,17 +2139,19 @@ export class WorkspacePage {
         destRecord = authoritative;
       }
     } catch {
-      if (this.torndown || navGen !== this.navigationGeneration) return;
+      if (this.torndown || reqGen !== this.switchRequestGeneration) return;
       this.setHeaderNotice("Could not load sessions to switch workspace.");
       return;
     }
 
     const verdict = validateWorkspaceTree(destRecord.tree);
     if (!verdict.ok) {
-      if (this.torndown || navGen !== this.navigationGeneration) return;
+      if (this.torndown || reqGen !== this.switchRequestGeneration) return;
       this.setHeaderNotice(workspaceRefusalMessage(verdict.refusal));
       return;
     }
+    if (this.torndown || reqGen !== this.switchRequestGeneration || this.saving || this.savingAs) return;
+    const navGen = ++this.navigationGeneration;
     const destTree = applyStoredWeights(destRecord.tree, readDeviceWeights(safeLocalStorage(this.win), destRecord.workspaceId));
     const destEntries = leafEntries(destTree);
     const destResolutions = new Map<string, LeafResolution>();
@@ -1616,6 +2212,7 @@ export class WorkspacePage {
     // new pane attachments concurrently.
     view.update(destTree);
     this.workingTree = destTree;
+    this.scratchId = undefined;
     this.record = destRecord;
     this.workspaceName = destRecord.name;
     this.upsertWorkspaceRecord(destRecord);
@@ -1645,6 +2242,220 @@ export class WorkspacePage {
     if (this.torndown || navGen !== this.navigationGeneration) return;
     this.renderQuickLinks();
     this.renderPanePicker();
+  }
+
+  // Starts a new tab-scoped #scratch=<id> workspace from the active pane
+  // without reconnecting its WebSocket or emitting any resize.
+  private startNewScratch(): void {
+    if (this.torndown || this.saving || !this.opened || !this.view || !this.options.workspaceAPI) return;
+    if (this.editing) this.cancelEditing();
+    if (this.savingAs) this.cancelSavingAs();
+    this.setWorkspaceSwitcherOpen(false);
+    const view = this.view;
+    const activePane = (this.designated ? this.panes.get(this.designated) : undefined)
+      ?? [...this.panes.values()].find((pane) => pane.controller && !pane.controller.state().disposed)
+      ?? this.panes.values().next().value;
+    if (!activePane) return;
+    const selector = activePane.identity?.selector ?? activePane.leaf.session;
+    const nextLeaf = leaf(selector);
+    const nextKey = sessionKey(selector);
+    const nextTree: WorkspaceNode = nextLeaf;
+    const nextScratchId = generateScratchId(this.win);
+    this.switchRequestGeneration += 1;
+    this.navigationGeneration += 1;
+    this.flushParkedPanes();
+    this.undoStack.length = 0;
+    this.editEntryUndoStack = undefined;
+
+    const surviving = activePane.controller && !activePane.controller.state().disposed;
+    const oldKey = activePane.cell.key;
+    for (const key of Array.from(this.panes.keys())) {
+      if (surviving && key === oldKey) continue;
+      view.retireCell(key);
+      this.panes.delete(key);
+    }
+    view.setZoomed(undefined);
+    if (surviving) {
+      view.rekeyCells([{ oldKey, newKey: nextKey, nextLeaf }]);
+      this.panes.delete(oldKey);
+      activePane.leaf = nextLeaf;
+      this.panes.set(nextKey, activePane);
+    }
+    view.update(nextTree);
+    this.workingTree = nextTree;
+    this.record = undefined;
+    this.scratchId = nextScratchId;
+    this.workspaceName = "Scratch workspace";
+    const persisted = writeScratchArrangement(safeSessionStorage(this.win), nextScratchId, nextTree);
+    if (this.workspaceTitle) this.workspaceTitle.textContent = "Scratch workspace";
+    this.win.document.title = "Scratch workspace · Persea Terminal";
+    this.updateScratchLocation(nextScratchId, "push");
+    if (!surviving) {
+      const cell = view.cell(nextKey);
+      if (cell) {
+        const pane: PaneRuntime = { cell, leaf: nextLeaf, columns: 0, rows: 0, live: false, adoptAttempts: 0, transportGeneration: 0 };
+        this.panes.set(nextKey, pane);
+        cell.setState(Object.freeze({ kind: "resolving" }));
+        void this.attachAddedEntries([{ entry: leafEntries(nextTree)[0]!, pane }], this.navigationGeneration);
+      }
+    }
+    this.designated = nextKey;
+    this.setHeaderNotice(persisted ? "" : "Temporary layout could not be saved in this tab; use Save as workspace to keep it.");
+    this.applyFocusMarks();
+    this.renderQuickLinks();
+    this.renderPanePicker();
+    this.switcherTrigger?.focus({ preventScroll: true });
+  }
+
+  private beginSavingAs(): void {
+    if (!this.isScratch() || this.saving || this.savingAs || !this.options.workspaceAPI || !this.editor) return;
+    const tree = this.workingTree ?? this.view?.tree();
+    if (!tree) return;
+    // Cancel any pending workspace switch so a slow navigation response can
+    // never race or paint over the Save as workspace drawer.
+    this.switchRequestGeneration += 1;
+    this.setWorkspaceSwitcherOpen(false);
+    this.savingAs = true;
+    this.saveAsName = this.suggestScratchWorkspaceName(tree);
+    this.setHeaderNotice("");
+    this.renderPanePicker();
+    this.renderSaveAsBar();
+  }
+
+  private cancelSavingAs(): void {
+    if (!this.savingAs || this.saving) return;
+    this.savingAs = false;
+    this.saveAsName = undefined;
+    if (this.editor) {
+      this.editor.hidden = true;
+      this.editor.replaceChildren();
+    }
+    this.renderPanePicker();
+  }
+
+  private renderSaveAsBar(): void {
+    const editor = this.editor;
+    const tree = this.workingTree ?? this.view?.tree();
+    if (!editor || !tree || !this.isScratch()) return;
+    editor.hidden = false;
+    editor.setAttribute("aria-label", "Save scratch as workspace");
+
+    const bar = element("div", "ws-editor__bar");
+    const heading = element("h2", "ws-editor__heading", "Save scratch as workspace");
+    const nameLabel = element("label", "ws-editor__field", "Workspace name");
+    const nameInput = element("input", "ws-editor__input");
+    nameInput.name = "workspace_name";
+    nameInput.maxLength = WORKSPACE_NAME_MAX_LENGTH;
+    nameInput.autocomplete = "off";
+    nameInput.placeholder = "Workspace name";
+    nameInput.value = this.saveAsName ?? this.suggestScratchWorkspaceName(tree);
+    nameInput.addEventListener("input", () => {
+      if (this.saving) return;
+      this.saveAsName = nameInput.value;
+    });
+    nameLabel.append(nameInput);
+
+    const status = element("output", "ws-editor__status");
+    status.setAttribute("role", "status");
+    status.setAttribute("aria-live", "polite");
+    this.editorStatus = status;
+
+    const saveBtn = element("button", "ws-editor__save", "Save");
+    saveBtn.type = "button";
+    saveBtn.disabled = this.saving;
+    saveBtn.addEventListener("click", () => { void this.commitSaveAs(nameInput, saveBtn, cancelBtn, status); });
+
+    const cancelBtn = element("button", "ws-editor__cancel", "Cancel");
+    cancelBtn.type = "button";
+    cancelBtn.disabled = this.saving;
+    cancelBtn.addEventListener("click", () => this.cancelSavingAs());
+
+    nameInput.addEventListener("keydown", (event) => {
+      if (this.saving || event.key !== "Enter" || event.isComposing || event.keyCode === 229 || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+      event.preventDefault();
+      void this.commitSaveAs(nameInput, saveBtn, cancelBtn, status);
+    });
+
+    const actions = element("div", "ws-editor__actions");
+    actions.append(saveBtn, cancelBtn);
+    bar.append(heading, nameLabel, actions);
+    editor.replaceChildren(bar, status);
+    nameInput.focus({ preventScroll: true });
+    nameInput.select();
+  }
+
+  private async commitSaveAs(
+    nameInput: HTMLInputElement,
+    saveBtn: HTMLButtonElement,
+    cancelBtn: HTMLButtonElement,
+    status: HTMLElement,
+  ): Promise<void> {
+    if (this.saving || !this.isScratch() || this.torndown) return;
+    const api = this.options.workspaceAPI;
+    const tree = this.workingTree ?? this.view?.tree();
+    const scratchId = this.scratchId;
+    if (!api || !tree || !scratchId) return;
+    const trimmed = nameInput.value.trim();
+    if (boundedWorkspaceName(trimmed) !== trimmed) {
+      status.textContent = "Enter a valid workspace name.";
+      nameInput.focus({ preventScroll: true });
+      return;
+    }
+    this.saving = true;
+    this.switchRequestGeneration += 1;
+    this.setSavingInteractionLock(true);
+    const navGen = this.navigationGeneration;
+    nameInput.disabled = true;
+    saveBtn.disabled = true;
+    cancelBtn.disabled = true;
+    if (this.saveAsButton) this.saveAsButton.disabled = true;
+    status.textContent = "Saving workspace…";
+    let saved = false;
+    try {
+      const created = await api.create(trimmed, tree);
+      if (this.torndown || navGen !== this.navigationGeneration || this.scratchId !== scratchId) return;
+      writeScratchArrangement(safeSessionStorage(this.win), scratchId, undefined);
+      this.scratchId = undefined;
+      this.record = created;
+      this.workspaceName = created.name;
+      this.upsertWorkspaceRecord(created);
+      this.savingAs = false;
+      this.saveAsName = undefined;
+      this.undoStack.length = 0;
+      this.editEntryUndoStack = undefined;
+      this.flushParkedPanes();
+      if (this.editor) {
+        this.editor.hidden = true;
+        this.editor.replaceChildren();
+      }
+      if (this.workspaceTitle) this.workspaceTitle.textContent = created.name;
+      this.win.document.title = `${created.name} · Persea Terminal`;
+      this.updateWorkspaceLocation(created.name, "replace");
+      this.setHeaderNotice("");
+      this.renderQuickLinks();
+      this.renderPanePicker();
+      saved = true;
+    } catch (error) {
+      if (this.torndown || navGen !== this.navigationGeneration || this.scratchId !== scratchId) return;
+      if (error instanceof WorkspaceAPIError && error.code === "conflict") {
+        status.textContent = "That workspace name is already in use. Choose another name.";
+      } else {
+        const copy = workspaceAPIMessage(error, "saved");
+        status.textContent = `${copy.headline}. ${copy.detail} (${copy.code})`;
+      }
+      nameInput.disabled = false;
+      saveBtn.disabled = false;
+      cancelBtn.disabled = false;
+      nameInput.focus({ preventScroll: true });
+    } finally {
+      if (navGen === this.navigationGeneration) {
+        this.saving = false;
+        this.setSavingInteractionLock(false);
+        if (this.saveAsButton) this.saveAsButton.disabled = false;
+        this.renderPanePicker();
+        if (saved) this.switcherTrigger?.focus({ preventScroll: true });
+      }
+    }
   }
 
   private paneIsActive(pane: PaneRuntime, navGen?: number): boolean {
@@ -1723,11 +2534,9 @@ export class WorkspacePage {
     return false;
   }
 
-  private mountController(key: string, pane: PaneRuntime, resolution: Extract<LeafResolution, { kind: "resolved" }>): void {
-    const { session, identity } = resolution;
-    const { styleNonce } = this.options;
-    let historyRows = readTerminalScrollbackRows(identity.incarnationKey, this.options.historyRows);
-    pane.projectionDetail = session.unified?.state === "open" ? session.unified.detail : undefined;
+  // One canonical host policy shared by newly mounted panes and promoted
+  // single-terminal controllers so both observe identical workspace behavior.
+  private paneHostPolicy(pane: PaneRuntime): UnifiedPaneHostPolicy {
     const connecting = () => {
       pane.cell.setState(Object.freeze({ kind: "connecting" as const, ...(pane.projectionDetail ? { detail: pane.projectionDetail } : {}) }));
       this.renderPanePicker();
@@ -1736,57 +2545,44 @@ export class WorkspacePage {
       pane.cell.setState(Object.freeze({ kind: "live" as const, columns: pane.columns, rows: pane.rows, ...(pane.projectionDetail ? { detail: pane.projectionDetail } : {}) }));
       this.renderPanePicker();
     };
-    connecting();
-    this.inventory.markHandleConsumed(session.handles.control, resolution.snapshotGeneration);
-    const controller = new UnifiedPaneController({
-      root: pane.cell.mount, styleNonce, capabilityMode: "control", engine: "unified-dev", historyRows,
-      onScrollbackChanged: rows => { historyRows = rows; },
-      initialHandle: session.handles.control,
-      incarnationKey: identity.incarnationKey,
-      initialIdentity: identity,
+    return Object.freeze({
       resolveInventory: this.inventory.resolver(),
-      initialSnapshotGeneration: resolution.snapshotGeneration,
-      sessionName: session.name,
-      snippets: this.snippets,
-      ...(session.aliases[0]?.displayAlias ? { aliasLabel: session.aliases[0].displayAlias } : {}),
-      ...(session.canStageImages ? { imageRealm: session.realm } : {}),
-      preferences: this.preferences,
-      workspaceCell: true,
+      onScrollbackChanged: () => undefined,
       siblingLiveScopes: () => this.siblingLiveScopesFor(pane),
-      focusSibling: (target) => this.focusSiblingByScope(target.draftScope),
-      canSplitSession: (target, direction) => this.canSplitPaneWithSession(pane, target, direction),
-      splitSession: (target, direction) => this.splitPaneWithSession(pane, target, direction),
-      beforeSessionSwitch: (target) => {
+      focusSibling: (target: DashboardSession) => this.focusSiblingByScope(target.draftScope),
+      canSplitSession: (target: DashboardSession, direction: SplitDirection) => this.canSplitPaneWithSession(pane, target, direction),
+      splitSession: (target: DashboardSession, direction: SplitDirection) => this.splitPaneWithSession(pane, target, direction),
+      beforeSessionSwitch: (target: DashboardSession) => {
         this.retireParkedMatching((_parkedKey, parked) => parked.identity?.incarnationKey === target.draftScope);
       },
-      onHandleConsumed: (handle, generation) => this.inventory.markHandleConsumed(handle, generation),
-      ...(session.canStageImages ? { stageImage: (file: File, signal: AbortSignal) => stageSessionAttachment(session.realm, file, signal) } : {}),
-      stageImageForRealm: (realm: string, file: File, signal: AbortSignal) => stageSessionAttachment(realm, file, signal),
-      // No single-terminal reload key: one sessionStorage key cannot carry N
-      // handles, and a workspace reload re-resolves at the load boundary.
-      onSessionCommitted: (committed) => {
+      onHandleConsumed: (handle: string, generation: number) => this.inventory.markHandleConsumed(handle, generation),
+      // No single-terminal reload key, URL writer, watchReadOnly, or Workspaces
+      // switcher tab: the workspace header owns navigation and reload re-resolves.
+      onSessionCommitted: (committed: DashboardSession) => {
         const remembered = pendingIdentityFromSession(committed);
         const storage = safeLocalStorage(this.win);
         if (remembered && storage) writeLastSession(storage, Object.freeze({ ...remembered, at: Date.now() }));
       },
-      onIdentityReplaced: (next) => {
+      onIdentityReplaced: (next: ResolvedPaneIdentity) => {
         pane.identity = next;
+        if (this.isScratch()) this.reconcileScratchSwitchedPane(pane, next);
         this.designated = pane.cell.key;
         this.applyFocusMarks();
         this.renderPanePicker();
       },
       // terminal's hook is a VETO: the page's pointer rule decides whether a
       // COMMIT may claim focus at all; this policy only withholds it from
-      // every pane but the designated one. Read pane.cell.key dynamically so
-      // in-place key reconciliation keeps the veto aligned with designated.
-      claimFocusOnCommit: (context: CommitFocusContext) => context.pointerRuleClaims && pane.cell.key === this.designated,
+      // non-designated panes and whenever workspace chrome (editor, Save as
+      // workspace, switcher, header) currently owns focus.
+      claimFocusOnCommit: (context: CommitFocusContext) =>
+        context.pointerRuleClaims && pane.cell.key === this.designated && !this.chromeOwnsFocus(),
       observer: {
-        openTransport: (generation) => {
+        openTransport: (generation: number) => {
           pane.transportGeneration = generation;
           pane.live = false;
           connecting();
         },
-        frame: (_generation, frame, verdict) => {
+        frame: (_generation: number, frame, verdict) => {
           if (verdict !== "ENQUEUED") return;
           if (frame.type === "PREPARE" && frame.columns !== undefined && frame.rows !== undefined) {
             pane.columns = frame.columns;
@@ -1802,7 +2598,7 @@ export class WorkspacePage {
             this.renderPanePicker();
           }
         },
-        transportClosed: (_generation, reason) => {
+        transportClosed: (_generation: number, reason: string) => {
           pane.live = false;
           pane.lastClose = reason;
           pane.cell.setState(paneStateFromClose(reason));
@@ -1823,6 +2619,62 @@ export class WorkspacePage {
           else if (state.kind === "connecting") connecting();
         },
       },
+    });
+  }
+
+  // In a scratch workspace, an in-place session switch immediately reconciles
+  // the working tree, cell key, and tab sessionStorage so reload and "Save as
+  // workspace" always record the exact live sessions (without touching any
+  // WebSocket or emitting resize). Saved workspaces keep explicit "Save switch".
+  private reconcileScratchSwitchedPane(pane: PaneRuntime, next: ResolvedPaneIdentity): void {
+    const view = this.view;
+    const base = this.workingTree ?? view?.tree();
+    if (!view || !base || !this.isScratch()) return;
+    const oldKey = pane.cell.key;
+    const newKey = sessionKey(next.selector);
+    if (oldKey === newKey) return;
+    // Retire any parked tombstone occupying the incoming selector key so the
+    // switched live pane owns that key cleanly.
+    this.retireParkedMatching((parkedKey) => parkedKey === newKey);
+    if (this.panes.has(newKey)) return;
+    const entry = leafEntries(base).find((candidate) => candidate.key === oldKey);
+    if (!entry) return;
+    const replaced = replaceLeafSession(base, entry.path, next.selector);
+    if (!replaced.ok) return;
+    const nextEntry = leafEntries(replaced.value).find((candidate) => candidate.key === newKey);
+    if (!nextEntry) return;
+    if (!view.rekeyCell(oldKey, newKey, nextEntry.leaf)) return;
+    this.panes.delete(oldKey);
+    pane.leaf = nextEntry.leaf;
+    this.panes.set(newKey, pane);
+    this.workingTree = replaced.value;
+    view.update(replaced.value);
+    this.persistScratchIfActive(replaced.value);
+  }
+
+  private mountController(_key: string, pane: PaneRuntime, resolution: Extract<LeafResolution, { kind: "resolved" }>): void {
+    const { session, identity } = resolution;
+    const { styleNonce } = this.options;
+    const historyRows = readTerminalScrollbackRows(identity.incarnationKey, this.options.historyRows);
+    pane.projectionDetail = session.unified?.state === "open" ? session.unified.detail : undefined;
+    pane.cell.setState(Object.freeze({ kind: "connecting" as const, ...(pane.projectionDetail ? { detail: pane.projectionDetail } : {}) }));
+    this.renderPanePicker();
+    this.inventory.markHandleConsumed(session.handles.control, resolution.snapshotGeneration);
+    const controller = new UnifiedPaneController({
+      root: pane.cell.mount, styleNonce, capabilityMode: "control", engine: "unified-dev", historyRows,
+      initialHandle: session.handles.control,
+      incarnationKey: identity.incarnationKey,
+      initialIdentity: identity,
+      initialSnapshotGeneration: resolution.snapshotGeneration,
+      sessionName: session.name,
+      snippets: this.snippets,
+      ...(session.aliases[0]?.displayAlias ? { aliasLabel: session.aliases[0].displayAlias } : {}),
+      ...(session.canStageImages ? { imageRealm: session.realm } : {}),
+      preferences: this.preferences,
+      workspaceCell: true,
+      ...(session.canStageImages ? { stageImage: (file: File, signal: AbortSignal) => stageSessionAttachment(session.realm, file, signal) } : {}),
+      stageImageForRealm: (realm: string, file: File, signal: AbortSignal) => stageSessionAttachment(realm, file, signal),
+      ...this.paneHostPolicy(pane),
     });
     pane.controller = controller;
     controller.updateProjectionDetail(identity.incarnationKey, pane.projectionDetail);
@@ -1957,6 +2809,8 @@ export class WorkspacePage {
         splitSeamKey(weightChange.direction, weightChange.childSignatures),
         weightChange.weights,
       );
+    } else if (phase === "commit" && this.isScratch()) {
+      this.persistScratchIfActive(next);
     }
   }
 
@@ -2053,6 +2907,8 @@ export class WorkspacePage {
     const tree = this.workingTree ?? this.view?.tree();
     if (!api || !record || !tree) return;
     this.saving = true;
+    this.switchRequestGeneration += 1;
+    this.setSavingInteractionLock(true);
     const navGen = this.navigationGeneration;
     const recordId = record.workspaceId;
     this.setHeaderNotice("Saving layout…");
@@ -2079,6 +2935,7 @@ export class WorkspacePage {
     } finally {
       if (navGen === this.navigationGeneration) {
         this.saving = false;
+        this.setSavingInteractionLock(false);
         if (this.editButton) this.editButton.disabled = false;
         this.renderPanePicker();
       }
@@ -2160,6 +3017,8 @@ export class WorkspacePage {
       return;
     }
     this.saving = true;
+    this.switchRequestGeneration += 1;
+    this.setSavingInteractionLock(true);
     const navGen = this.navigationGeneration;
     const recordId = record.workspaceId;
     this.setHeaderNotice("");
@@ -2180,6 +3039,7 @@ export class WorkspacePage {
     } finally {
       if (navGen === this.navigationGeneration) {
         this.saving = false;
+        this.setSavingInteractionLock(false);
         if (this.editButton) this.editButton.disabled = false;
         this.renderPanePicker();
       }
@@ -2904,6 +3764,8 @@ export class WorkspacePage {
     const metaChanged = nextDesc !== (record.description ?? "") || JSON.stringify(nextTags) !== JSON.stringify(record.tags ?? []);
     const meta: WorkspaceMetadataInput | undefined = metaChanged ? { description: nextDesc, tags: nextTags } : undefined;
     this.saving = true;
+    this.switchRequestGeneration += 1;
+    this.setSavingInteractionLock(true);
     const navGen = this.navigationGeneration;
     const recordId = record.workspaceId;
     const lockedControls: Array<HTMLInputElement | HTMLButtonElement | HTMLSelectElement> = [];
@@ -3008,6 +3870,7 @@ export class WorkspacePage {
     } finally {
       if (navGen === this.navigationGeneration) {
         this.saving = false;
+        this.setSavingInteractionLock(false);
         for (const control of lockedControls) control.disabled = false;
         const currentSave = this.editor?.querySelector<HTMLButtonElement>(".ws-editor__save");
         if (currentSave) currentSave.disabled = false;
@@ -3108,6 +3971,7 @@ export class WorkspacePage {
     this.enforceTombstoneCap(verdict.value.length);
 
     this.workingTree = tree;
+    this.persistScratchIfActive(tree);
     view.update(tree);
     const addedTargets: Array<{ entry: LeafEntry; pane: PaneRuntime }> = [];
     for (const entry of verdict.value) {
@@ -3204,7 +4068,9 @@ export class WorkspacePage {
   teardown(reason: string): void {
     if (this.torndown) return;
     this.torndown = true;
+    this.switchRequestGeneration += 1;
     this.navigationGeneration += 1;
+    this.presentationHooksInstalled = false;
     this.switcherOpen = false;
     this.root.removeEventListener("focusin", this.onRootFocusIn);
     this.win.removeEventListener("keydown", this.onWindowKeyDown, { capture: true });
@@ -3220,6 +4086,8 @@ export class WorkspacePage {
     this.preferenceSub = undefined;
     this.stopWatchingPreferences?.();
     this.stopWatchingPreferences = undefined;
+    this.disposeTap?.();
+    this.disposeTap = undefined;
     this.flushParkedPanes();
     for (const pane of this.panes.values()) pane.controller?.dispose(reason);
     this.panes.clear();

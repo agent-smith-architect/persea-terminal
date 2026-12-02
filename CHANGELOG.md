@@ -4,6 +4,22 @@ Notable user-facing changes are recorded here. Releases use [Semantic Versioning
 
 ## Unreleased
 
+## 0.1.37 — 2026-12-02
+
+### Added
+
+- **Seamless desktop `/terminal` → scratch workspace promotion (`#scratch=<id>`):**
+  - Added a swappable `UnifiedPaneHostPolicy` seam, in-document DOM reparenting (`reparentTo`), and exclusive promotion arbitration (`tryLockForPromotion`) across `UnifiedPaneController`, `UnifiedTerminalPage`, and `SessionSwitcherView` so splitting another session from a desktop `/terminal` Session Switcher (**Split right** `◫` or **Split below** `⬓`) promotes directly into `/workspace?engine=unified-dev#scratch=<id>` while preserving the original terminal's exact live WebSocket, buffer, and `SnippetService` with zero reconnect, zero tmux resize (`RESIZE_REQUEST` / `/api/session-refits`), and single `pagehide`/`pageshow` lifecycle ownership.
+  - Added strict `#scratch=<id>` route parsing and typed refusals (`fragment_conflicting_keys`, `scratch_invalid`, `scratch_unavailable`), tab-scoped `sessionStorage` persistence (`persea-workspace-scratch-v1:<id>`) with honest quota-failure notices, and an honest reload landing card (**Reopen**, **Save as workspace**, **Discard**) that never auto-attaches.
+  - Added one-click live **Save as workspace** in scratch workspace headers (with suggested name, conflict handling, divider/docking lock during save, and chrome focus veto so committing siblings never steal typing), converting `#scratch=<id>` into durable `#name=<name>` via a single `POST /api/workspaces` and removing the tab scratch entry with zero reconnect and zero resize.
+  - Added **+ New scratch** to the `/workspace` Workspace Switcher to spin off a temporary scratch workspace from the active pane with zero reconnect, plus automatic in-place switched-pane reconciliation inside scratch workspaces.
+  - Added a single document-level `popstate` route owner across `/`, `/terminal`, and `/workspace` and replaced outgoing `/terminal` history entries with handle-free passive `unifiedAdoptURL` links before pushing scratch, ensuring browser Back and Forward never steal control leases or strand live terminals under another route.
+  - Kept multi-pane promotion gated strictly to desktop posture (hidden on phones) and verified handle-to-incarnation bindings before promoting.
+
+### Testing notes
+
+- Verified UI typecheck, production build, `npm test` (including expanded `workspace_url.test.ts` and `unified_pane_controller.test.ts`), `ci_reachability.cjs`, `go vet ./...`, Go workspace tests, and dual-engine Chromium + WebKit browser gates (`run_workspace_ux_browser.cjs` including Section 14 promotion/scratch/Save-as/Back-Forward/quota/focus/phone-gating coverage, `run_workspace_layout_browser.cjs`, `run_workspace_runtime_browser.cjs`, `run_dashboard_contract_browser.cjs`, `run_terminal_position_browser.cjs`, `run_session_menu_browser.cjs`, `run_alias_browser.cjs`, `run_view_disclosure_browser.cjs`, `run_terminal_topbar_browser.cjs`, `run_terminal_interaction_browser.cjs`, `test:selection-input-browser`, `test:terminal-controls-browser`, `run_session_switch_browser.cjs`, `run_unified_reopen_browser.cjs`, and `run_unified_ergonomics_browser.cjs` across all eight themes).
+
 ## 0.1.36 — 2026-12-02
 
 ### Added

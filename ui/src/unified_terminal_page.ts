@@ -21,7 +21,7 @@ import { createScrollbackControl, readScrollbackRows, readTerminalScrollbackRows
 import { DEFAULT_COMPOSER_FONT_SIZE, type OperatorPreferenceOutcome, type OperatorPreferenceSnapshot, type OperatorPreferenceSubscription } from "./operator_preferences";
 import { boundedFetch } from "./bounded_fetch";
 import { parseDashboardFavorites } from "./dashboard_favorites";
-import { commitFocusClaim, pointerRuleClaims, type CommitFocusContext } from "./unified_focus_claim";
+import { commitFocusClaim, pointerRuleClaims, type CommitFocusContext, type CommitFocusPolicy } from "./unified_focus_claim";
 import { createPreferencesStore } from "./preferences";
 import { TerminalKeysPanel } from "./terminal_keys_panel";
 import { actionGlyph, keyAction, keyEncodingNote, planKey, resolveAction, type KeyChord, type KeyModifiers, type TerminalActionEntry } from "./terminal_actions";
@@ -31,7 +31,7 @@ import { UNIFIED_HANDOFF_REASONS, UNIFIED_RECONNECTABLE_NOTICES, UNIFIED_TAKEOVE
 import { REFUSAL_NOTICE_MS, refusalPausesTyping, refusalReleasesFit, unifiedRefusalNotice } from "./unified_refusal_notice";
 import { INPUT_UNCERTAIN_NOTICE, inputDelivery, type InputDelivery, type InputResultCode, type InputResumeOutcome } from "./input_results";
 import { UnifiedKeyboardBaseline } from "./unified_keyboard_baseline";
-import { SessionSwitcherView, type SessionSwitcherInventory } from "./session_switcher";
+import { SessionSwitcherView, type SessionSwitcherHostCallbacks, type SessionSwitcherInventory } from "./session_switcher";
 import type { DashboardSession } from "./dashboard";
 import { saveAlias, type DashboardAlias } from "./alias_client";
 import { nextInventoryReadOrder } from "./inventory_read_order";
@@ -615,8 +615,27 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   private readonly fitHint: HTMLButtonElement;
   private fitHintState: "unseen" | "shown" | "done" = "unseen";
   private fitHintPending = false;
+  // Swappable host-owned policy so a live single-terminal page can be
+  // reparented into a workspace cell with zero reconnect and zero resize.
+  private workspaceCellMode: boolean;
+  private claimFocusPolicy?: CommitFocusPolicy;
+  private onScrollbackChangedCb?: (rows: ScrollbackRows) => void;
+  private watchReadOnlyPolicy?: UnifiedTerminalPageOptions["watchReadOnly"];
+  private identityDashboardLink?: HTMLAnchorElement;
+  private sessionSwitchHostCallbacks: SessionSwitcherHostCallbacks;
 
   constructor(private readonly options: UnifiedTerminalPageOptions) {
+    this.workspaceCellMode = Boolean(options.workspaceCell);
+    this.claimFocusPolicy = options.claimFocusOnCommit;
+    this.onScrollbackChangedCb = options.onScrollbackChanged;
+    this.watchReadOnlyPolicy = options.watchReadOnly;
+    this.sessionSwitchHostCallbacks = Object.freeze({
+      ...(options.sessionSwitch?.siblingLiveScopes ? { siblingLiveScopes: options.sessionSwitch.siblingLiveScopes } : {}),
+      ...(options.sessionSwitch?.focusSibling ? { focusSibling: options.sessionSwitch.focusSibling } : {}),
+      ...(options.sessionSwitch?.canSplitSession ? { canSplitSession: options.sessionSwitch.canSplitSession } : {}),
+      ...(options.sessionSwitch?.splitSession ? { splitSession: options.sessionSwitch.splitSession } : {}),
+      ...(options.sessionSwitch?.loadWorkspaces ? { loadWorkspaces: options.sessionSwitch.loadWorkspaces } : {}),
+    });
     this.claimIntent = options.initialClaimIntent ?? true;
     this.scrollbackScope = options.scrollbackScope ?? options.composerStorageScope;
     this.scrollbackRows = readTerminalScrollbackRows(this.scrollbackScope, options.historyRows ?? readScrollbackRows());
@@ -683,6 +702,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       this.cleanupListeners.push(bindTapActivation(dashboard, (event) => {
         if (event.isTrusted) window.location.assign("/");
       }, () => undefined, () => !this.closed, () => this.keyInteractionGeneration));
+      this.identityDashboardLink = dashboard;
       identityBar.append(dashboard);
     }
     const identityInfoDrawer = document.createElement("div");
@@ -1212,12 +1232,12 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.cleanupListeners.push(bindTapActivation(
       watchReadOnlyLink,
       (event) => {
-        if (!event.isTrusted || watchReadOnlyLink.hidden || !this.options.watchReadOnly) return;
-        watchReadOnlyLink.href = this.options.watchReadOnly.href();
-        void this.options.watchReadOnly.activate();
+        if (!event.isTrusted || watchReadOnlyLink.hidden || !this.watchReadOnlyPolicy) return;
+        watchReadOnlyLink.href = this.watchReadOnlyPolicy.href();
+        void this.watchReadOnlyPolicy.activate();
       },
       () => undefined,
-      () => !this.closed && !watchReadOnlyLink.hidden && this.options.watchReadOnly !== undefined,
+      () => !this.closed && !watchReadOnlyLink.hidden && this.watchReadOnlyPolicy !== undefined,
       () => this.keyInteractionGeneration,
     ));
     const reconnectButton = document.createElement("button");
@@ -1387,21 +1407,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
         interactionGeneration: () => this.keyInteractionGeneration,
         fetchPreview: (session, signal) => fetchSessionPreview(session, signal),
         theme: () => unifiedTheme(this.activeThemeID),
-        ...(options.sessionSwitch.siblingLiveScopes ? { siblingLiveScopes: options.sessionSwitch.siblingLiveScopes } : {}),
-        ...(options.sessionSwitch.focusSibling ? {
-          focusSibling: (session: DashboardSession) => {
-            this.setIdentityDetails(false);
-            this.options.sessionSwitch?.focusSibling?.(session);
-          },
-        } : {}),
-        ...(options.sessionSwitch.canSplitSession ? { canSplitSession: options.sessionSwitch.canSplitSession } : {}),
-        ...(options.sessionSwitch.splitSession ? {
-          splitSession: (session: DashboardSession, direction: "row" | "column") => {
-            this.setIdentityDetails(false);
-            this.options.sessionSwitch?.splitSession?.(session, direction);
-          },
-        } : {}),
-        ...(options.sessionSwitch.loadWorkspaces ? { loadWorkspaces: options.sessionSwitch.loadWorkspaces } : {}),
+        ...this.buildSwitcherHostCallbacks(),
       });
       this.cleanupListeners.push(() => switcher.dispose());
       this.cleanupListeners.push(bindTapActivation(
@@ -2435,7 +2441,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.historyBackdrop.invalidate();
     this.syncNativeScroll(anchor.following, anchor);
     this.syncScrollbackControl();
-    this.options.onScrollbackChanged?.(rows);
+    this.onScrollbackChangedCb?.(rows);
   }
 
   private async loadSessionInventory(refresh: boolean): Promise<void> {
@@ -3406,7 +3412,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       coarsePointer, restoreKeyboardOnCommit, pointerRuleClaims: pointerRuleClaims(coarsePointer, restoreKeyboardOnCommit),
     });
     // Monotone: the hook can veto the page's claim, never promote one.
-    return commitFocusClaim(context, this.options.claimFocusOnCommit);
+    return commitFocusClaim(context, this.claimFocusPolicy);
   }
 
   // --- keyboard state machine ------------------------------------------------
@@ -4245,10 +4251,10 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.takeControlButton.hidden = !claimable;
     this.takeControlButton.disabled = false;
     this.takeControlButton.textContent = "Take control here";
-    const canObserve = claimable && this.options.watchReadOnly !== undefined;
+    const canObserve = claimable && this.watchReadOnlyPolicy !== undefined;
     this.watchReadOnlyLink.hidden = !canObserve;
-    if (canObserve && this.options.watchReadOnly) {
-      this.watchReadOnlyLink.href = this.options.watchReadOnly.href();
+    if (canObserve && this.watchReadOnlyPolicy) {
+      this.watchReadOnlyLink.href = this.watchReadOnlyPolicy.href();
     } else {
       this.watchReadOnlyLink.removeAttribute("href");
     }
@@ -4856,7 +4862,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       this.setIdentityInfo(this.options.sessionSwitch === undefined);
     }
     this.identityDetails.hidden = !open;
-    if (open && this.options.workspaceCell) {
+    if (open && this.workspaceCellMode) {
       const toolbarRect = this.identityTag.closest(".persea-unified-toolbar")?.getBoundingClientRect() ?? this.identityTag.getBoundingClientRect();
       const visibleBottom = this.visualViewportHeight ?? window.innerHeight;
       const available = Math.max(160, Math.floor(visibleBottom - toolbarRect.bottom - 16));
@@ -5822,6 +5828,82 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     return this.readerSplit.open;
   }
 
+  committedGeometry(): Readonly<{ columns: number; rows: number; committed: boolean }> {
+    return Object.freeze({ columns: this.committedColumns, rows: this.committedRows, committed: this.committed });
+  }
+
+  showNoticeToast(message: string): void {
+    this.showToast(message);
+  }
+
+  private buildSwitcherHostCallbacks(): SessionSwitcherHostCallbacks {
+    const callbacks = this.sessionSwitchHostCallbacks;
+    return Object.freeze({
+      ...(callbacks.siblingLiveScopes ? { siblingLiveScopes: callbacks.siblingLiveScopes } : {}),
+      ...(callbacks.focusSibling ? {
+        focusSibling: (session: DashboardSession) => {
+          this.setIdentityDetails(false);
+          this.sessionSwitchHostCallbacks.focusSibling?.(session);
+        },
+      } : {}),
+      ...(callbacks.canSplitSession ? { canSplitSession: callbacks.canSplitSession } : {}),
+      ...(callbacks.splitSession ? {
+        splitSession: (session: DashboardSession, direction: "row" | "column") => {
+          this.setIdentityDetails(false);
+          this.sessionSwitchHostCallbacks.splitSession?.(session, direction);
+        },
+      } : {}),
+      ...(callbacks.loadWorkspaces ? { loadWorkspaces: callbacks.loadWorkspaces } : {}),
+    });
+  }
+
+  // Moves the live terminal shell into another container inside the same
+  // document (single-terminal → workspace cell promotion) without touching
+  // xterm, the buffer, or the WebSocket transport and without emitting resize.
+  reparentTo(nextRoot: HTMLElement, workspaceCell: boolean): void {
+    if (this.closed) return;
+    this.setIdentityDetails(false);
+    this.setSheet(false);
+    this.workspaceCellMode = workspaceCell;
+    if (workspaceCell && this.identityDashboardLink) {
+      this.identityDashboardLink.hidden = true;
+      this.identityDashboardLink.remove();
+    }
+    if (this.shell.parentElement !== nextRoot) {
+      nextRoot.replaceChildren(this.shell);
+    }
+    this.scheduleAutoFitFont();
+    this.updateFitWidthChip();
+  }
+
+  updateHostPolicy(next: Readonly<{
+    claimFocusOnCommit?: CommitFocusPolicy;
+    onScrollbackChanged?: (rows: ScrollbackRows) => void;
+    watchReadOnly?: UnifiedTerminalPageOptions["watchReadOnly"];
+    siblingLiveScopes?: SessionSwitcherHostCallbacks["siblingLiveScopes"];
+    focusSibling?: SessionSwitcherHostCallbacks["focusSibling"];
+    canSplitSession?: SessionSwitcherHostCallbacks["canSplitSession"];
+    splitSession?: SessionSwitcherHostCallbacks["splitSession"];
+    loadWorkspaces?: SessionSwitcherHostCallbacks["loadWorkspaces"];
+  }>): void {
+    if (this.closed) return;
+    this.claimFocusPolicy = next.claimFocusOnCommit;
+    this.onScrollbackChangedCb = next.onScrollbackChanged;
+    this.watchReadOnlyPolicy = next.watchReadOnly;
+    if (!next.watchReadOnly) {
+      this.watchReadOnlyLink.hidden = true;
+      this.watchReadOnlyLink.removeAttribute("href");
+    }
+    this.sessionSwitchHostCallbacks = Object.freeze({
+      ...(next.siblingLiveScopes ? { siblingLiveScopes: next.siblingLiveScopes } : {}),
+      ...(next.focusSibling ? { focusSibling: next.focusSibling } : {}),
+      ...(next.canSplitSession ? { canSplitSession: next.canSplitSession } : {}),
+      ...(next.splitSession ? { splitSession: next.splitSession } : {}),
+      ...(next.loadWorkspaces ? { loadWorkspaces: next.loadWorkspaces } : {}),
+    });
+    this.identitySessionSwitcher?.setHostCallbacks(this.buildSwitcherHostCallbacks());
+  }
+
   private readerSplitSyncState(): ReaderSplitSyncState | undefined {
     if (this.closed) return undefined;
     const cellHeight = this.cellHeightPixels || this.measureCellHeight() || 0;
@@ -5856,7 +5938,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   // Strictly opt-in Fit width chip for narrow workspace cells clipping at the
   // 9 px font floor. Never mutates tmux geometry automatically.
   private updateFitWidthChip(): void {
-    if (this.closed || !this.options.workspaceCell || !this.committed || this.replaying || this.selectMode) {
+    if (this.closed || !this.workspaceCellMode || !this.committed || this.replaying || this.selectMode) {
       this.fitWidthChip.hidden = true;
       return;
     }

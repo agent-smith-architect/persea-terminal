@@ -18,16 +18,22 @@ import { sessionLabelProblem } from "./workspace_model";
 
 export const WORKSPACE_PATH = "/workspace";
 export const WORKSPACE_ENGINE_SEARCH = "?engine=unified-dev";
-export const WORKSPACE_FRAGMENT_KEYS: ReadonlySet<string> = new Set(["name"]);
+export const WORKSPACE_FRAGMENT_KEYS: ReadonlySet<string> = new Set(["name", "scratch"]);
 // Bounded exactly like display labels (app.ts labelFromFragment): trimmed,
 // nonempty, at most 128 characters, no control characters. Refused, never
 // rewritten.
 export const WORKSPACE_NAME_MAX_LENGTH = 128;
+const SCRATCH_ID_RE = /^[a-z0-9]{8,32}$/;
 
 export function boundedWorkspaceName(value: string | null | undefined): string | undefined {
   if (value === null || value === undefined) return undefined;
   if (sessionLabelProblem(value) !== undefined) return undefined;
   return value;
+}
+
+export function boundedScratchId(value: string | null | undefined): string | undefined {
+  if (value === null || value === undefined) return undefined;
+  return SCRATCH_ID_RE.test(value) ? value : undefined;
 }
 
 // Builds `/workspace?engine=unified-dev#name=…` against `base`. Throws on an
@@ -42,6 +48,16 @@ export function workspaceURL(base: string, name: string): string {
   return url.toString();
 }
 
+// Builds `/workspace?engine=unified-dev#scratch=<id>` against `base`.
+export function scratchWorkspaceURL(base: string, scratchId: string): string {
+  const bounded = boundedScratchId(scratchId);
+  if (bounded === undefined) throw new Error("scratch workspace id must be 8-32 lowercase alphanumeric characters");
+  const url = new URL(WORKSPACE_PATH, base);
+  url.search = WORKSPACE_ENGINE_SEARCH;
+  url.hash = new URLSearchParams({ scratch: bounded }).toString();
+  return url.toString();
+}
+
 export type WorkspaceRouteRefusal =
   | Readonly<{ code: "wrong_path"; pathname: string }>
   | Readonly<{ code: "query_missing" }>
@@ -49,11 +65,14 @@ export type WorkspaceRouteRefusal =
   | Readonly<{ code: "fragment_engine_rejected" }>
   | Readonly<{ code: "fragment_unknown_key"; key: string }>
   | Readonly<{ code: "fragment_duplicate_key"; key: string }>
+  | Readonly<{ code: "fragment_conflicting_keys" }>
   | Readonly<{ code: "name_missing" }>
-  | Readonly<{ code: "name_unbounded" }>;
+  | Readonly<{ code: "name_unbounded" }>
+  | Readonly<{ code: "scratch_invalid" }>;
 
 export type WorkspaceRouteVerdict =
-  | Readonly<{ ok: true; name: string }>
+  | Readonly<{ ok: true; kind: "named"; name: string }>
+  | Readonly<{ ok: true; kind: "scratch"; scratchId: string }>
   | Readonly<{ ok: false; refusal: WorkspaceRouteRefusal }>;
 
 export type LocationLike = Readonly<{ pathname: string; search: string; hash: string }>;
@@ -79,11 +98,18 @@ export function parseWorkspaceLocation(location: LocationLike): WorkspaceRouteVe
     seen.add(key);
   });
   if (problem) return refuse(problem);
-  const raw = fragment.get("name");
-  if (raw === null) return refuse({ code: "name_missing" });
-  const name = boundedWorkspaceName(raw);
+  const rawName = fragment.get("name");
+  const rawScratch = fragment.get("scratch");
+  if (rawName !== null && rawScratch !== null) return refuse({ code: "fragment_conflicting_keys" });
+  if (rawScratch !== null) {
+    const scratchId = boundedScratchId(rawScratch);
+    if (scratchId === undefined) return refuse({ code: "scratch_invalid" });
+    return Object.freeze({ ok: true, kind: "scratch", scratchId });
+  }
+  if (rawName === null) return refuse({ code: "name_missing" });
+  const name = boundedWorkspaceName(rawName);
   if (name === undefined) return refuse({ code: "name_unbounded" });
-  return Object.freeze({ ok: true, name });
+  return Object.freeze({ ok: true, kind: "named", name });
 }
 
 export type WorkspaceRouteNotice = Readonly<{ headline: string; detail: string; code: string }>;
@@ -99,7 +125,9 @@ export function workspaceRouteNotice(refusal: WorkspaceRouteRefusal): WorkspaceR
     case "fragment_engine_rejected": return { headline: "This workspace link is not valid", detail: "The address carries an engine selector where only the workspace name belongs. Open the workspace from the dashboard.", code: refusal.code };
     case "fragment_unknown_key": return { headline: "This workspace link is not valid", detail: `The address carries an unknown field (${refusal.key}). Open the workspace from the dashboard.`, code: refusal.code };
     case "fragment_duplicate_key": return { headline: "This workspace link is not valid", detail: `The address repeats a field (${refusal.key}). Open the workspace from the dashboard.`, code: refusal.code };
+    case "fragment_conflicting_keys": return { headline: "This workspace link is not valid", detail: "The address cannot name both a saved workspace and a scratch workspace. Open one from the dashboard.", code: refusal.code };
     case "name_missing": return { headline: "This workspace link names no workspace", detail: "The address has no workspace name. Pick a workspace from the dashboard.", code: refusal.code };
     case "name_unbounded": return { headline: "This workspace name is not allowed", detail: "The name is empty, too long, or carries control characters. Pick a workspace from the dashboard.", code: refusal.code };
+    case "scratch_invalid": return { headline: "This scratch workspace link is not valid", detail: "The temporary workspace identifier is malformed. Open a workspace or session from the dashboard.", code: refusal.code };
   }
 }
