@@ -317,6 +317,10 @@ button[data-copy-state="failed"] {
     padding: 0 0.2rem;
     background: transparent;
   }
+  .ws-root[data-ws-docking="true"] .ws-cell[data-ws-state="live"] .ws-cell__mount .persea-unified-terminal .persea-unified-toolbar,
+  .ws-root[data-ws-docking="true"] .ws-cell[data-ws-state="live"] .ws-cell__mount .persea-unified-terminal[data-theme] .persea-unified-toolbar {
+    left: 2.35rem;
+  }
   .ws-cell .ws-cell__mount .persea-unified-toolbar button.persea-unified-tag { min-width: 0; max-width: none; }
   /* the Paste slot is a fixed box now (it has to hold "Copied ✓"), so
      a cell's bar trims both fixed boxes to what their widest word needs at

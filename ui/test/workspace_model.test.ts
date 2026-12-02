@@ -8,8 +8,8 @@ const fs = require("node:fs");
 const path = require("node:path");
 import {
   DIVIDER_NUDGE_STEP, PANE_CAP, SPLIT_MAX_CHILDREN, WEIGHT_MAX, WEIGHT_MIN, WEIGHT_SCALE, WORKSPACE_STORE_VERSION,
-  addLeaf, dragDivider, leaf, leafCount, leafEntries, nodeAt, normalizeWeights, nudgeDivider, parseWorkspace, parseWorkspaceTree,
-  applySplitWeightsByMatch, arrangeWithPreset, availablePresetsForCount, removeLeaf, replaceLeafSession, serializeWorkspace, serializeWorkspaceTree, sessionLabelProblem, setLeafAliasHint, setLeafRole, setWeights, split, splitChildSignatures, splitLeaf, swapLeaves, unsplit, validateWorkspaceTree,
+  addLeaf, applySplitWeightsByMatch, applyStoredWeights, arrangeWithPreset, availablePresetsForCount, canMoveLeaf, dragDivider, extractSplitWeights, leaf, leafCount, leafEntries, legalDockZones, moveLeaf, nodeAt, normalizeWeights, nudgeDivider, parseWorkspace, parseWorkspaceTree,
+  removeLeaf, replaceLeafSession, serializeWorkspace, serializeWorkspaceTree, sessionKey, sessionLabelProblem, setLeafAliasHint, setLeafRole, setWeights, split, splitChildSignatures, splitLeaf, splitSeamKey, swapLeaves, unsplit, validateWorkspaceTree,
   workspaceRefusalMessage, workspaceRoleProblem,
   type SessionSelector, type WorkspaceNode, type WorkspaceRefusal, type WorkspaceResult,
 } from "../src/workspace_model";
@@ -436,6 +436,93 @@ const six: WorkspaceNode = split("row", [
       );
     }
   }
+}
+
+// --- splitLeaf(position="before"), moveLeaf, legalDockZones, applyStoredWeights ---
+{
+  const two = split("row", [leaf(sel("a"), "offer", "Alpha"), leaf(sel("b"), "create", "Beta")], [40, 60]);
+  const beforeRow = expectOk(splitLeaf(two, [0], "row", leaf(sel("c")), "before"), "split before in same-direction parent");
+  assert.deepEqual(leafEntries(beforeRow).map((e) => e.leaf.session.name), ["c", "a", "b"]);
+  assert.deepEqual(beforeRow.kind === "split" ? beforeRow.weights : [], [40, 40, 60]);
+  const beforeCol = expectOk(splitLeaf(two, [1], "column", leaf(sel("c")), "before"), "split before wrapping into new split");
+  assert.deepEqual(leafEntries(beforeCol).map((e) => e.leaf.session.name), ["a", "c", "b"]);
+  const wrapped = nodeAt(beforeCol, [1]);
+  assert.ok(wrapped?.kind === "split" && wrapped.direction === "column" && wrapped.children[0]!.kind === "leaf" && wrapped.children[0]!.session.name === "c");
+
+  const ka = sessionKey(sel("a"));
+  const kb = sessionKey(sel("b"));
+  const kc = sessionKey(sel("c"));
+  const three = split("row", [leaf(sel("a"), "offer", "Alpha"), leaf(sel("b"), "create", "Beta"), leaf(sel("c"), "skip", "Gamma")], [30, 30, 40]);
+
+  // Center swaps in place preserving structure & metadata
+  const swapped = expectOk(moveLeaf(three, ka, kc, "center"), "moveLeaf center swaps");
+  assert.deepEqual(leafEntries(swapped).map((e) => [e.leaf.session.name, e.leaf.aliasHint, e.leaf.onMissing]), [
+    ["c", "Gamma", "skip"],
+    ["b", "Beta", "create"],
+    ["a", "Alpha", "offer"],
+  ]);
+  assert.deepEqual(swapped.kind === "split" ? swapped.weights : [], [30, 30, 40]);
+
+  // Left / right relocate cleanly within row
+  const movedLeft = expectOk(moveLeaf(three, kc, ka, "left"), "moveLeaf left");
+  assert.deepEqual(leafEntries(movedLeft).map((e) => e.leaf.session.name), ["c", "a", "b"]);
+  const movedRight = expectOk(moveLeaf(three, ka, kc, "right"), "moveLeaf right");
+  assert.deepEqual(leafEntries(movedRight).map((e) => e.leaf.session.name), ["b", "c", "a"]);
+
+  // Top / bottom create column split at target and preserve metadata
+  const movedTop = expectOk(moveLeaf(three, ka, kb, "top"), "moveLeaf top");
+  assert.deepEqual(leafEntries(movedTop).map((e) => [e.leaf.session.name, e.leaf.aliasHint]), [["a", "Alpha"], ["b", "Beta"], ["c", "Gamma"]]);
+  assert.ok(movedTop.kind === "split" && movedTop.children[0]!.kind === "split" && movedTop.children[0]!.direction === "column");
+  const movedBottom = expectOk(moveLeaf(three, ka, kb, "bottom"), "moveLeaf bottom");
+  assert.deepEqual(leafEntries(movedBottom).map((e) => e.leaf.session.name), ["b", "a", "c"]);
+
+  // Self-drop is a safe no-op; missing key refuses; canMoveLeaf is false for self
+  assert.equal(canMoveLeaf(three, ka, ka, "center"), false);
+  assert.deepEqual(legalDockZones(three, ka, ka), []);
+  expectOk(moveLeaf(three, ka, ka, "left"), "self move is no-op");
+  expectRefusal(moveLeaf(three, sessionKey(sel("missing")), kb, "left"), "path_not_found", "missing source key");
+  expectRefusal(moveLeaf(three, ka, sessionKey(sel("missing")), "right"), "path_not_found", "missing target key");
+
+  // Removing a leaf from a 2-child column collapses depth (3 -> 2), so nesting back to depth 3 succeeds.
+  const threeDeep = split("row", [leaf(sel("a")), split("column", [leaf(sel("b")), split("row", [leaf(sel("c")), leaf(sel("d"))])])]);
+  expectOk(moveLeaf(threeDeep, sessionKey(sel("b")), sessionKey(sel("c")), "top"), "collapsing column frees depth 3");
+
+  // When removal does NOT collapse depth, nesting under a depth-3 row refuses with depth_exceeded
+  // while center/left/right remain legal and original tree is untouched.
+  const lockedDeep = split("row", [leaf(sel("a")), leaf(sel("x")), split("column", [leaf(sel("b")), split("row", [leaf(sel("c")), leaf(sel("d"))])])]);
+  expectRefusal(moveLeaf(lockedDeep, sessionKey(sel("a")), sessionKey(sel("c")), "top"), "depth_exceeded", "cannot nest depth 4 on top");
+  assert.equal(canMoveLeaf(lockedDeep, sessionKey(sel("a")), sessionKey(sel("c")), "top"), false);
+  assert.equal(canMoveLeaf(lockedDeep, sessionKey(sel("a")), sessionKey(sel("c")), "bottom"), false);
+  assert.equal(canMoveLeaf(lockedDeep, sessionKey(sel("a")), sessionKey(sel("c")), "center"), true);
+  assert.equal(canMoveLeaf(lockedDeep, sessionKey(sel("a")), sessionKey(sel("c")), "left"), true);
+  assert.deepEqual(legalDockZones(lockedDeep, sessionKey(sel("a")), sessionKey(sel("c"))), ["left", "right", "center"]);
+
+  // applyStoredWeights overlays matching seams and ignores stale/invalid ones
+  const seamMap = new Map<string, readonly number[]>([
+    [splitSeamKey("row", splitChildSignatures(three)), [20, 50, 30]],
+    [splitSeamKey("column", splitChildSignatures(three)), [90, 5, 5]], // direction mismatch -> ignored
+    [splitSeamKey("row", ["stale"]), [10, 90]], // signature mismatch -> ignored
+  ]);
+  const weighted = applyStoredWeights(three, seamMap);
+  assert.deepEqual(weighted.kind === "split" ? weighted.weights : [], [20, 50, 30]);
+  const invalidWeights = new Map<string, readonly number[]>([
+    [splitSeamKey("row", splitChildSignatures(three)), [0, 50, 50]], // out-of-range -> ignored
+  ]);
+  const untouched = applyStoredWeights(three, invalidWeights);
+  assert.deepEqual(untouched.kind === "split" ? untouched.weights : [], [30, 30, 40]);
+
+  // extractSplitWeights + applyStoredWeights resets surviving matching seams even after unrelated edits.
+  const nestedSaved = split("column", [
+    split("row", [leaf(sel("a")), leaf(sel("b"))], [50, 50]),
+    split("row", [leaf(sel("c")), leaf(sel("d"))], [40, 60]),
+  ], [50, 50]);
+  const nestedOverridden = split("column", [
+    split("row", [leaf(sel("a")), leaf(sel("b"))], [65, 35]),
+    leaf(sel("c")),
+  ], [50, 50]);
+  const resetPartial = applyStoredWeights(nestedOverridden, extractSplitWeights(nestedSaved));
+  const topLeftReset = nodeAt(resetPartial, [0]);
+  assert.deepEqual(topLeftReset?.kind === "split" ? topLeftReset.weights : [], [50, 50], "surviving seam must restore saved 50/50 weights even when sibling subtree changed");
 }
 
 process.stdout.write("workspace_model.test: PASS\n");

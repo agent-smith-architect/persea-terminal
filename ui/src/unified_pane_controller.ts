@@ -251,6 +251,10 @@ export type UnifiedPaneControllerOptions = Readonly<{
   switchToControl?: UnifiedTerminalPageOptions["switchToControl"];
   siblingLiveScopes?: () => ReadonlySet<string>;
   focusSibling?: (session: DashboardSession) => void;
+  canSplitSession?: (session: DashboardSession, direction: "row" | "column") => boolean;
+  splitSession?: (session: DashboardSession, direction: "row" | "column") => void;
+  beforeSessionSwitch?: (session: DashboardSession) => void;
+  onHandleConsumed?: (handle: string, snapshotGeneration: number) => void;
   loadWorkspaces?: (signal: AbortSignal) => Promise<readonly WorkspaceRecord[]>;
   observer?: UnifiedPaneObserver;
 }>;
@@ -364,6 +368,8 @@ export class UnifiedPaneController {
         select: (session: DashboardSession) => this.switchSession(session),
         ...(options.siblingLiveScopes ? { siblingLiveScopes: options.siblingLiveScopes } : {}),
         ...(options.focusSibling ? { focusSibling: options.focusSibling } : {}),
+        ...(options.canSplitSession ? { canSplitSession: options.canSplitSession } : {}),
+        ...(options.splitSession ? { splitSession: options.splitSession } : {}),
         ...(options.loadWorkspaces ? { loadWorkspaces: options.loadWorkspaces } : {}),
       }) } : {}),
       ...(options.initialClaimIntent !== undefined ? { initialClaimIntent: options.initialClaimIntent } : {}),
@@ -539,6 +545,16 @@ export class UnifiedPaneController {
     return this.options.capabilityMode;
   }
 
+  toggleReaderSplit(): boolean {
+    if (this.disposed) return false;
+    return this.page.toggleReaderSplit();
+  }
+
+  isReaderSplitOpen(): boolean {
+    if (this.disposed) return false;
+    return this.page.isReaderSplitOpen();
+  }
+
   state(): UnifiedPaneControllerState {
     return Object.freeze({
       connected: this.connected, disposed: this.disposed, incarnationKey: this.currentIdentity.incarnationKey, snapshotGeneration: this.snapshotGeneration,
@@ -689,6 +705,7 @@ export class UnifiedPaneController {
       this.committedOnce = false;
       this.lastControlHandle = prepared.session.handles.control;
       this.lastControlHandleIdentity = prepared.identity.incarnationKey;
+      this.options.onHandleConsumed?.(prepared.session.handles.control, this.snapshotGeneration);
       this.counters.switches += 1;
       this.page.replaceSessionPresentation(prepared.presentation);
       this.observeSessionSwitch("presentation_replaced");
@@ -749,6 +766,7 @@ export class UnifiedPaneController {
       if (operation !== this.operationToken || this.disposed) return Object.freeze({ ok: false, message: "Switch superseded" });
 
       const prepared = this.prepareSessionSwitch(session, switchAbort);
+      this.options.beforeSessionSwitch?.(session);
       this.observeSessionSwitch("precomputed");
       this.commitSessionSwitch(prepared);
       return Object.freeze({ ok: true, message: "" });
@@ -908,6 +926,7 @@ export class UnifiedPaneController {
       throw new DOMException("identity superseded", "AbortError");
     }
     this.recordControlHandle(minted, key);
+    this.options.onHandleConsumed?.(minted, snapshot.generation);
     this.observeAuthorityResult("identity_remint", "recorded", operation, key);
     observer?.identityResolve?.("minted");
     return this.buildEndpoint(minted);

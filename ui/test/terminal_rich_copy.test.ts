@@ -2,6 +2,7 @@ import {
   escapeHtml,
   extractFrozenRangeRichCopy,
   extractLiveSelectionRichCopy,
+  extractNormalBufferRangeRichCopy,
   renderStyledRowsToHtml,
   richCopyFontFamily,
   sanitizeCssColor,
@@ -199,5 +200,57 @@ const mismatchTerminal = {
   getSelection: () => "completely-different",
 } as unknown as Terminal;
 assertEqual(extractLiveSelectionRichCopy(mismatchTerminal, 14), undefined, "mismatched selection must fail closed without emitting HTML");
+
+// Reader Split normal-buffer range extraction: reads terminal.buffer.normal
+// directly (even while alternate screen owns buffer.active), joins wrapped
+// lines cleanly, normalizes reversed ranges, and preserves portable monospace
+// font and ANSI/RGB colors.
+const normalLines = [
+  fakeLine("prefix-RED", 0xff5555, false),
+  fakeLine("wrappedEnd", 0x50fa7b, true),
+  fakeLine("afterLine ", 0x6699ff, false),
+];
+const altLines = [fakeLine("ALT_SCREEN", 0xffffff, false)];
+const readerTerminal = {
+  cols: 10,
+  options: { fontFamily: "ui-monospace, monospace", fontSize: 14, theme: { background: "#0b0f14", foreground: "#e6edf3" } },
+  buffer: {
+    active: { type: "alternate", length: altLines.length, getLine: (row: number) => altLines[row] },
+    normal: { type: "normal", length: normalLines.length, getLine: (row: number) => normalLines[row] },
+  },
+} as unknown as Terminal;
+const readerForward = extractNormalBufferRangeRichCopy(readerTerminal, { start: { x: 7, y: 0 }, end: { x: 5, y: 2 } }, 14);
+assertOk(readerForward, "normal-buffer range extraction must work while alt-screen is active");
+assertEqual(readerForward.plain, "REDwrappedEnd\nafter");
+assertOk(readerForward.html.includes("font-family:Menlo, Consolas, DejaVu Sans Mono, Liberation Mono, Monaco, monospace;"));
+assertOk(readerForward.html.includes("#ff5555") && readerForward.html.includes("#50fa7b") && readerForward.html.includes("#6699ff"));
+assertOk(!readerForward.html.includes("ALT_SCREEN"), "normal-buffer copy must never leak alternate-screen content");
+const readerReversed = extractNormalBufferRangeRichCopy(readerTerminal, { start: { x: 5, y: 2 }, end: { x: 7, y: 0 } }, 14);
+assertEqual(readerReversed?.plain, readerForward.plain, "reversed reader range must normalize cleanly");
+assertEqual(extractNormalBufferRangeRichCopy(readerTerminal, { start: { x: 3, y: 1 }, end: { x: 3, y: 1 } }), undefined, "empty range must return undefined");
+
+// ANSI SGR 8 concealed (invisible) cells must be masked in BOTH plain text and rich HTML.
+const concealedLine = {
+  isWrapped: false,
+  getCell: (col: number) => {
+    const text = "pub SECRET end";
+    if (col < 0 || col >= text.length) return fakeCell(" ");
+    const base = fakeCell(text[col]!);
+    if (col >= 4 && col < 10) return { ...base, isInvisible: () => true };
+    return base;
+  },
+};
+const concealedTerminal = {
+  cols: 14,
+  options: { fontFamily: "monospace", fontSize: 14, theme: { background: "#0b0f14", foreground: "#e6edf3" } },
+  buffer: {
+    active: { type: "normal", length: 1, getLine: () => concealedLine },
+    normal: { type: "normal", length: 1, getLine: () => concealedLine },
+  },
+} as unknown as Terminal;
+const concealedCopy = extractNormalBufferRangeRichCopy(concealedTerminal, { start: { x: 0, y: 0 }, end: { x: 14, y: 0 } }, 14);
+assertOk(concealedCopy);
+assertEqual(concealedCopy.plain, "pub        end", "SGR 8 concealed text must be masked to spaces in plain text");
+assertOk(!concealedCopy.plain.includes("SECRET") && !concealedCopy.html.includes("SECRET"), "SGR 8 concealed text must never leak into plain or HTML");
 
 console.log("terminal_rich_copy: PASS");

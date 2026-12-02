@@ -102,6 +102,8 @@ export type UnifiedTerminalPageOptions = Readonly<{
     select(session: DashboardSession): Promise<Readonly<{ ok: boolean; message: string }>>;
     siblingLiveScopes?(): ReadonlySet<string>;
     focusSibling?(session: DashboardSession): void;
+    canSplitSession?(session: DashboardSession, direction: "row" | "column"): boolean;
+    splitSession?(session: DashboardSession, direction: "row" | "column"): void;
     loadWorkspaces?(signal: AbortSignal): Promise<readonly WorkspaceRecord[]>;
   }>;
   // Focus-claim policy consulted on every COMMIT, AFTER the MODE_REQUEST has

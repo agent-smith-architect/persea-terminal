@@ -160,12 +160,15 @@ async function main() {
         assert.ok(Math.abs(h.tagTop - h.ctrlTop) <= 1 && h.tagBottom <= h.headerBottom + 0.5, `${h.session}: session tag vertically misaligned or overflowed header`);
       }
 
-      // 3. Locked dividers outside Edit mode
-      const lockedDivider = await page.evaluate(() => {
+      // 3. Desktop dividers are unlocked outside Edit mode with per-device
+      //    localStorage persistence, zero PUT, zero RESIZE_REQUEST, and quiet
+      //    Reset sizes inside Edit mode.
+      const unlockedDivider = await page.evaluate(() => {
         const d = document.querySelector(".ws-divider");
         const grip = d?.querySelector(".ws-divider__grip");
         return {
           editing: document.querySelector(".ws-root")?.dataset.wsEditing,
+          dividers: document.querySelector(".ws-root")?.dataset.wsDividers,
           role: d?.getAttribute("role"),
           disabled: d?.dataset.wsDisabled,
           tabIndex: d?.tabIndex,
@@ -173,12 +176,50 @@ async function main() {
           cursor: d ? getComputedStyle(d).cursor : null,
         };
       });
-      assert.equal(lockedDivider.editing, "false");
-      assert.equal(lockedDivider.role, "presentation");
-      assert.equal(lockedDivider.disabled, "true");
-      assert.equal(lockedDivider.tabIndex, -1);
-      assert.equal(lockedDivider.gripDisplay, "none");
-      assert.equal(lockedDivider.cursor, "default");
+      assert.equal(unlockedDivider.editing, "false");
+      assert.equal(unlockedDivider.dividers, "interactive");
+      assert.equal(unlockedDivider.role, "separator");
+      assert.equal(unlockedDivider.disabled, "false");
+      assert.equal(unlockedDivider.tabIndex, 0);
+      assert.notEqual(unlockedDivider.gripDisplay, "none");
+      assert.equal(unlockedDivider.cursor, "col-resize");
+
+      const writesBeforeDeviceResize = (await snap()).counters.workspaceWrites;
+      const dividerLoc = page.locator(".ws-divider").first();
+      await dividerLoc.focus();
+      await page.keyboard.press("ArrowRight");
+      await page.waitForFunction(() => Number(document.querySelector(".ws-divider")?.getAttribute("aria-valuenow")) === 55);
+      const afterDeviceResize = await page.evaluate((wsId) => ({
+        stored: localStorage.getItem(`persea-ws-weights-v1:${wsId}`),
+        saveLayoutHidden: document.querySelector(".ws-workspace-save-layout")?.hidden,
+      }), opsRecord.workspace_id);
+      assert.ok(afterDeviceResize.stored && afterDeviceResize.stored.includes("[55,45]"),
+        `desktop divider commit must persist per-device weights in localStorage (got ${afterDeviceResize.stored})`);
+      assert.equal(afterDeviceResize.saveLayoutHidden, true,
+        "local divider weight adjustment must stay quiet with no nagging Save layout button");
+      const snapAfterDeviceResize = await snap();
+      assert.equal(snapAfterDeviceResize.counters.workspaceWrites, writesBeforeDeviceResize,
+        "desktop divider adjustment outside Edit mode must issue zero PUT");
+      assert.ok(snapAfterDeviceResize.attachments.every((a) => a.resizes === 0) && snapAfterDeviceResize.counters.refits === 0,
+        "desktop divider adjustment must emit zero RESIZE_REQUEST and zero refits");
+
+      // Reload workspace -> per-device divider weight restores cleanly on this device.
+      await page.reload();
+      await page.locator(".ws-landing__open").click();
+      await page.waitForFunction(() => document.querySelectorAll('.ws-cell[data-ws-state="live"] .xterm-rows').length === 2);
+      const restoredWeight = await page.locator(".ws-divider").first().getAttribute("aria-valuenow");
+      assert.equal(restoredWeight, "55", "reloading workspace must restore per-device divider weight");
+
+      // Reset sizes in Edit clears localStorage and restores saved 50/50 cleanly across Cancel.
+      await page.locator(".ws-workspace-edit").click();
+      await page.locator(".ws-editor__reset-weights").click();
+      await page.waitForFunction(() => Number(document.querySelector(".ws-divider")?.getAttribute("aria-valuenow")) === 50);
+      await page.locator(".ws-editor__cancel").click();
+      await page.waitForFunction(() => document.querySelector(".ws-editor")?.hidden === true);
+      assert.equal(await page.locator(".ws-divider").first().getAttribute("aria-valuenow"), "50",
+        "Reset sizes + Cancel must keep saved 50/50 weights");
+      assert.equal(await page.evaluate((wsId) => localStorage.getItem(`persea-ws-weights-v1:${wsId}`), opsRecord.workspace_id), null,
+        "Reset sizes must clear per-device localStorage entry");
 
       // 4. Capture shortcut Alt+Shift+F6 from active xterm -> zero INPUT leaked, switches panes & maximizes cleanly
       await page.locator('.ws-cell[data-ws-session="ws01"] .xterm-screen').click();
@@ -254,34 +295,42 @@ async function main() {
       assert.equal(savedOps.tree.children[0].alias_hint, "Primary shell", "divider nudge must NOT erase staged pane alias");
       assert.equal(savedOps.tree.weights[0], 55, `divider nudge weight must persist alongside alias (got ${JSON.stringify(savedOps.tree.weights)})`);
 
-      // Structural divergence locks ambiguous live divider after 1-click keyboard Space add,
-      // focus stays on the toggled checkbox, 1-click reorder works cleanly, and immediate
-      // Escape (without manually refocusing) closes the editor without writes.
+      // One live working tree: 1-click keyboard Space add opens ws03 live without
+      // locking dividers, focus stays on the toggled checkbox, 1-click reorder works
+      // live, and immediate Escape reverts cleanly without writes or reconnecting ws01/ws02.
+      const socketsBeforeEditCancel = (await snap()).attachments.filter((a) => a.live).map((a) => [a.session, a.id]);
+      const writesBeforeEditCancel = (await snap()).counters.workspaceWrites;
       await page.locator(".ws-workspace-edit").click();
       const ws03Box = page.locator('.ws-editor__session-chip[data-ws-session="ws03"] input');
       await ws03Box.focus();
       await page.keyboard.press("Space");
-      await page.waitForFunction(() => document.querySelectorAll(".ws-editor__pane").length === 3);
+      await page.waitForFunction(() => document.querySelectorAll(".ws-editor__pane").length === 3
+        && document.querySelectorAll(".ws-cell").length === 3);
       const focusAfterSpace = await page.evaluate(() => ({
         tag: document.activeElement?.tagName,
         session: document.activeElement?.closest(".ws-editor__session-chip")?.dataset.wsSession,
       }));
       assert.equal(focusAfterSpace.tag, "INPUT", "Space-toggling live session checkbox must preserve focus on checkbox");
       assert.equal(focusAfterSpace.session, "ws03", "focus must stay on ws03 checkbox after re-render");
-      const divergedDivider = await page.evaluate(() => {
+      const liveDividerAfterAdd = await page.evaluate(() => {
         const d = document.querySelector(".ws-divider");
         return { role: d?.getAttribute("role"), disabled: d?.dataset.wsDisabled, tabIndex: d?.tabIndex };
       });
-      assert.equal(divergedDivider.disabled, "true", "diverged live seam must disable after structural draft edit");
-      assert.equal(divergedDivider.role, "presentation");
-      assert.equal(divergedDivider.tabIndex, -1);
-      // 1-click move earlier reorders ws03 ahead of ws02 in the draft and keeps focus inside editor.
+      assert.equal(liveDividerAfterAdd.disabled, "false", "one live working tree must keep dividers active after adding a pane");
+      assert.equal(liveDividerAfterAdd.role, "separator");
+      assert.equal(liveDividerAfterAdd.tabIndex, 0);
+      // 1-click move earlier reorders ws03 ahead of ws02 in the live tree and keeps focus inside editor.
       await page.locator('.ws-editor__pane[data-ws-session="ws03"] .ws-editor__move').first().click();
       const reordered = await page.locator(".ws-editor__pane").evaluateAll((nodes) => nodes.map((n) => n.dataset.wsSession));
       assert.deepEqual(reordered, ["ws01", "ws03", "ws02"], "1-click Move earlier must swap adjacent pane order");
-      // Immediate Escape right after pane edit (NO manual refocus!) cancels cleanly without writing.
+      // Immediate Escape right after pane edit (NO manual refocus!) reverts cleanly without writing.
       await page.keyboard.press("Escape");
-      await page.waitForFunction(() => document.querySelector(".ws-editor")?.hidden === true);
+      await page.waitForFunction(() => document.querySelector(".ws-editor")?.hidden === true
+        && document.querySelectorAll(".ws-cell").length === 2);
+      const afterEditCancel = await snap();
+      assert.equal(afterEditCancel.counters.workspaceWrites, writesBeforeEditCancel, "cancelled Edit must issue zero PUT");
+      assert.deepEqual(afterEditCancel.attachments.filter((a) => a.live).map((a) => [a.session, a.id]), socketsBeforeEditCancel,
+        "cancelled Edit must keep surviving ws01 & ws02 sockets intact with zero reconnect");
 
       // 2. Blocker 2 regression: 409 normalized-name collision must NOT retarget to Other!
       await page.locator(".ws-workspace-edit").click();
@@ -883,6 +932,415 @@ async function main() {
       await badPage.close();
 
       assert.deepEqual(errors, [], `Observe/arrival browser errors: ${JSON.stringify(errors)}`);
+      await context.close();
+    }
+
+    // --- 12. Direct 5-zone pane docking (grip & header pill), depth-cap refusal,
+    // Switcher Split Right/Below, Undo/Revert/Save layout, and bounded hidden
+    // tombstones (zero-reconnect resurrection + <= PANE_CAP eviction) ---
+    {
+      await control({
+        reset: true,
+        sessions: ["ws01", "ws02", "ws03", "ws04", "ws05", "ws06", "ws07"],
+        preferences: { theme: "tokyo-night", revision: 1, stored: true, available: true },
+        workspace: {
+          name: "DockDesk",
+          tree: { kind: "split", direction: "row", weights: [50, 50], children: [leaf("ws01"), leaf("ws02")] },
+        },
+      });
+      await control({
+        workspace: {
+          name: "LockedDeep",
+          tree: {
+            kind: "split", direction: "row", weights: [20, 20, 60], children: [
+              leaf("ws01"),
+              leaf("ws02"),
+              {
+                kind: "split", direction: "column", weights: [50, 50], children: [
+                  leaf("ws03"),
+                  { kind: "split", direction: "row", weights: [50, 50], children: [leaf("ws04"), leaf("ws05")] },
+                ],
+              },
+            ],
+          },
+        },
+      });
+
+      const context = await browser.newContext(contextOptions({ viewport: { width: 1400, height: 860 } }));
+      const page = await context.newPage();
+      const errors = [];
+      page.on("pageerror", (e) => errors.push(String(e)));
+      page.on("console", (m) => { if (m.type() === "error") errors.push(m.text()); });
+
+      await page.goto(`${fixture.origin}/workspace?engine=unified-dev#name=DockDesk`);
+      await page.locator(".ws-landing__open").click();
+      await page.waitForFunction(() => document.querySelectorAll('.ws-cell[data-ws-state="live"] .xterm-rows').length === 2);
+
+      const liveIds = (s) => new Map(s.attachments.filter((a) => a.live).map((a) => [a.session, a.id]));
+      const ids0 = liveIds(await snap());
+      const writes0 = (await snap()).counters.workspaceWrites;
+
+      // Helper: pointer-drag from source locator to a relative point inside target cell.
+      const dragToZone = async (sourceLocator, targetSession, relX, relY, opts = {}) => {
+        const srcBox = await sourceLocator.boundingBox();
+        const dstBox = await page.locator(`.ws-cell[data-ws-session="${targetSession}"]`).boundingBox();
+        assert.ok(srcBox && dstBox, "drag source and target cell must have bounding boxes");
+        await page.mouse.move(srcBox.x + srcBox.width / 2, srcBox.y + srcBox.height / 2);
+        await page.mouse.down();
+        // Move past the 6px drag threshold first.
+        await page.mouse.move(srcBox.x + srcBox.width / 2 + 12, srcBox.y + srcBox.height / 2 + 4, { steps: 3 });
+        await page.mouse.move(dstBox.x + dstBox.width * relX, dstBox.y + dstBox.height * relY, { steps: 6 });
+        if (opts.inspect) await opts.inspect();
+        if (opts.cancelWithEscape) {
+          await page.keyboard.press("Escape");
+          await page.mouse.up();
+          return;
+        }
+        await page.mouse.up();
+      };
+
+      // 12a. Drag ws01 cell grip to center of ws02 -> swaps ws01 and ws02 live with ZERO reconnect!
+      await dragToZone(page.locator('.ws-cell[data-ws-session="ws01"] .ws-cell__drag-grip'), "ws02", 0.5, 0.5);
+      await page.waitForFunction(() => [...document.querySelectorAll(".ws-cell")].map((c) => c.dataset.wsSession).join(",") === "ws02,ws01");
+      const afterSwapSnap = await snap();
+      assert.equal(afterSwapSnap.counters.workspaceWrites, writes0, "live docking must NOT write to server until Save layout");
+      assert.equal(liveIds(afterSwapSnap).get("ws01"), ids0.get("ws01"), "docking swap must preserve ws01 socket");
+      assert.equal(liveIds(afterSwapSnap).get("ws02"), ids0.get("ws02"), "docking swap must preserve ws02 socket");
+      assert.ok(afterSwapSnap.attachments.every((a) => a.resizes === 0) && afterSwapSnap.counters.refits === 0,
+        "docking swap must emit zero RESIZE_REQUEST and zero refits");
+      assert.equal(await page.locator(".ws-workspace-save-layout").isVisible(), true, "Save layout must appear after structural dock");
+      assert.equal(await page.locator(".ws-workspace-undo-layout").isVisible(), true, "Undo must appear after structural dock");
+      assert.equal(await page.locator(".ws-workspace-revert-layout").isVisible(), true, "Revert must appear after structural dock");
+
+      // 12b. Drag ws02 header pane pill to bottom zone of ws01 -> stacks vertically (column) with ZERO reconnect!
+      await dragToZone(page.locator('.ws-pane-pill[data-ws-session="ws02"]'), "ws01", 0.5, 0.88);
+      await page.waitForFunction(() => document.querySelector(".ws-root > .ws-split")?.classList.contains("ws-split--column") === true);
+      const afterPillDock = await snap();
+      assert.equal(liveIds(afterPillDock).get("ws01"), ids0.get("ws01"), "header pill dock must preserve ws01 socket");
+      assert.equal(liveIds(afterPillDock).get("ws02"), ids0.get("ws02"), "header pill dock must preserve ws02 socket");
+      assert.ok(afterPillDock.attachments.every((a) => a.resizes === 0), "header pill dock must emit zero RESIZE_REQUEST");
+
+      // 12c. Undo restores horizontal swapped row cleanly!
+      await page.locator(".ws-workspace-undo-layout").click();
+      await page.waitForFunction(() => document.querySelector(".ws-root > .ws-split")?.classList.contains("ws-split--row") === true
+        && [...document.querySelectorAll(".ws-cell")].map((c) => c.dataset.wsSession).join(",") === "ws02,ws01");
+
+      // 12d. Switcher Split Right + Split Below inside workspace pane!
+      await page.locator('.ws-cell[data-ws-session="ws01"] .persea-unified-tag').click();
+      const splitRightBtn = page.locator('.ws-cell[data-ws-session="ws01"] .persea-unified-identity__details:not([hidden]) button[aria-label="Split right with ws03"]');
+      await splitRightBtn.waitFor({ state: "visible" });
+      await splitRightBtn.click();
+      await page.waitForFunction(() => document.querySelectorAll('.ws-cell[data-ws-state="live"] .xterm-rows').length === 3
+        && !!document.querySelector('.ws-cell[data-ws-session="ws03"]'));
+
+      await page.locator('.ws-cell[data-ws-session="ws03"] .persea-unified-tag').click();
+      const splitBelowBtn = page.locator('.ws-cell[data-ws-session="ws03"] .persea-unified-identity__details:not([hidden]) button[aria-label="Split below with ws04"]');
+      await splitBelowBtn.waitFor({ state: "visible" });
+      await splitBelowBtn.click();
+      await page.waitForFunction(() => document.querySelectorAll('.ws-cell[data-ws-state="live"] .xterm-rows').length === 4
+        && !!document.querySelector('.ws-cell[data-ws-session="ws04"]'));
+
+      const afterSplitsSnap = await snap();
+      assert.equal(liveIds(afterSplitsSnap).get("ws01"), ids0.get("ws01"), "Switcher splits must preserve ws01 socket");
+      assert.equal(liveIds(afterSplitsSnap).get("ws02"), ids0.get("ws02"), "Switcher splits must preserve ws02 socket");
+      assert.ok(afterSplitsSnap.attachments.every((a) => a.resizes === 0) && afterSplitsSnap.counters.refits === 0,
+        "Switcher splits must emit zero RESIZE_REQUEST and zero refits");
+
+      // 12e. Save layout persists the 4-pane tree in 1 PUT with zero reconnect!
+      const idsBeforeSave = liveIds(afterSplitsSnap);
+      await page.locator(".ws-workspace-save-layout").click();
+      await page.waitForFunction(() => document.querySelector(".ws-workspace-save-layout")?.hidden === true);
+      const afterSaveSnap = await snap();
+      assert.equal(afterSaveSnap.counters.workspaceWrites, writes0 + 1, "Save layout must issue exactly 1 PUT");
+      for (const name of ["ws01", "ws02", "ws03", "ws04"]) {
+        assert.equal(liveIds(afterSaveSnap).get(name), idsBeforeSave.get(name), `Save layout must preserve ${name} socket`);
+      }
+
+      // 12f. Bounded hidden tombstones: uncheck ws04 in Edit -> socket stays parked,
+      //      Undo resurrects EXACT SAME ws04 socket (zero reconnect)!
+      //      Then uncheck ws04 + add ws05, ws06, ws07 -> total live sockets NEVER exceed PANE_CAP (6)!
+      const ws04IdBeforePark = liveIds(afterSaveSnap).get("ws04");
+      await page.locator(".ws-workspace-edit").click();
+      await page.locator(".ws-editor:not([hidden])").waitFor();
+      await page.locator('.ws-editor__session-chip[data-ws-session="ws04"] input').uncheck();
+      await page.waitForFunction(() => document.querySelectorAll(".ws-cell").length === 3);
+      const parkedSnap = await snap();
+      assert.equal(parkedSnap.attachments.find((a) => a.id === ws04IdBeforePark)?.live, true,
+        "removing ws04 in live working tree must park its socket in a hidden tombstone");
+
+      await page.locator(".ws-editor__undo").click();
+      await page.waitForFunction(() => document.querySelectorAll(".ws-cell").length === 4);
+      const resurrectedSnap = await snap();
+      assert.equal(liveIds(resurrectedSnap).get("ws04"), ws04IdBeforePark,
+        "Undo must resurrect parked ws04 with the EXACT same live WebSocket (zero reconnect)");
+
+      // Uncheck ws04 again (1 parked + 3 visible = 4), then check ws05, ws06, ws07 -> reaches 6 visible!
+      await page.locator('.ws-editor__session-chip[data-ws-session="ws04"] input').uncheck();
+      await page.waitForFunction(() => document.querySelectorAll(".ws-cell").length === 3);
+      for (const extra of ["ws05", "ws06", "ws07"]) {
+        await page.locator(`.ws-editor__session-chip[data-ws-session="${extra}"] input`).check();
+      }
+      await page.waitForFunction(() => document.querySelectorAll('.ws-cell[data-ws-state="live"] .xterm-rows').length === 6);
+      const capSnap = await snap();
+      assert.equal(capSnap.attachments.find((a) => a.id === ws04IdBeforePark)?.live, false,
+        "reaching PANE_CAP (6) must evict parked ws04 tombstone before exceeding 6 live sockets");
+      assert.ok(capSnap.attachments.filter((a) => a.live).length <= 6,
+        `live sockets must NEVER exceed PANE_CAP=6 (got ${capSnap.attachments.filter((a) => a.live).length})`);
+      await page.locator(".ws-editor__cancel").click();
+      await page.waitForFunction(() => document.querySelector(".ws-editor")?.hidden === true);
+      assert.equal(await page.locator(".ws-workspace-undo-layout").isHidden(), true,
+        "cancelling Edit must restore pre-edit Undo stack and never leak discarded edits onto header Undo");
+
+      // 12g. Depth-cap legal-zone-only overlay during drag + per-direction Switcher split buttons + Escape cancel!
+      await page.locator(".ws-workspace-switcher__trigger").click();
+      await page.locator('.ws-workspace-switcher__item[data-ws-workspace="LockedDeep"]').click();
+      await page.waitForFunction(() => document.querySelector(".ws-workspace-title")?.textContent === "LockedDeep"
+        && document.querySelectorAll('.ws-cell[data-ws-state="live"] .xterm-rows').length === 5);
+
+      // At max depth (ws04 sits inside depth-3 row), Split right is legal (arity 2->3) while Split below would exceed depth 3 and must be hidden!
+      await page.locator('.ws-cell[data-ws-session="ws04"] .persea-unified-tag').click();
+      const ws04Menu = page.locator('.ws-cell[data-ws-session="ws04"] .persea-unified-identity__details:not([hidden])');
+      await ws04Menu.locator('button[aria-label="Split right with ws06"]').waitFor({ state: "visible" });
+      assert.equal(await ws04Menu.locator('button[aria-label="Split below with ws06"]').isHidden(), true,
+        "depth-limited pane switcher must hide impossible Split below direction while keeping legal Split right");
+      await page.keyboard.press("Escape");
+
+      let observedDrag;
+      await dragToZone(
+        page.locator('.ws-cell[data-ws-session="ws01"] .ws-cell__drag-grip'),
+        "ws04",
+        0.5,
+        0.08,
+        {
+          cancelWithEscape: true,
+          inspect: async () => {
+            observedDrag = await page.evaluate(() => {
+              const cell = document.querySelector('.ws-cell[data-ws-session="ws04"]');
+              return {
+                legalZones: (cell?.dataset.wsLegalZones ?? "").split(/\s+/).filter(Boolean).sort(),
+                activeZone: cell?.dataset.wsDropZone ?? "",
+              };
+            });
+          },
+        },
+      );
+      assert.ok(observedDrag, "drop overlay must inspect zones during drag");
+      assert.deepEqual(observedDrag.legalZones, ["center", "left", "right"],
+        `depth-exceeding top/bottom zones must be excluded from legalZones (got ${JSON.stringify(observedDrag)})`);
+      assert.equal(observedDrag.activeZone, "center",
+        `hovering over depth-exceeding top edge must fall back to legal center swap instead of illegal top split (got ${JSON.stringify(observedDrag)})`);
+      assert.equal(await page.locator(".ws-workspace-save-layout").isHidden(), true, "Escape-cancelled drag must leave layout clean");
+      assert.equal(await page.evaluate(() => [...document.querySelectorAll(".ws-root [style]")].filter((el) => !el.closest(".persea-unified-terminal")).length), 0,
+        "workspace docking chrome must leave zero inline [style] attributes");
+
+      assert.deepEqual(errors, [], `Docking/tombstones browser errors: ${JSON.stringify(errors)}`);
+      await context.close();
+    }
+
+    // --- 13. In-pane Reader Split (full-buffer independent scroll, boundary-crossing
+    // finalization, alt-screen normal-buffer readability, logical cell-range selection
+    // + rich HTML copy, divider resize & orientation flip, Escape clear/close, zero WS/resize)
+    // AND opt-in Fit width chip on clipped workspace cell ---
+    {
+      await control({
+        reset: true,
+        sessions: ["ws01", "ws02"],
+        preferences: { theme: "tokyo-night", revision: 1, stored: true, available: true },
+        workspace: {
+          name: "ReaderDesk",
+          tree: { kind: "split", direction: "row", weights: [50, 50], children: [leaf("ws01"), leaf("ws02")] },
+        },
+      });
+      // Make ws02 wide (180 cols) so inside a 50% cell at 1024px it hits the 9px floor and clips horizontally.
+      await control({ session: "ws02", columns: 180, rows: 24 });
+
+      const context = await browser.newContext(contextOptions({ viewport: { width: 1024, height: 768 } }));
+      const page = await context.newPage();
+      const errors = [];
+      page.on("pageerror", (e) => errors.push(String(e)));
+      page.on("console", (m) => { if (m.type() === "error" && !m.text().includes("400")) errors.push(m.text()); });
+
+      // Stub clipboard capture before page load so rich+plain Reader Copy works deterministically in Chromium & WebKit.
+      await page.addInitScript(() => {
+        window.__copiedItems = [];
+        const stubClipboard = {
+          write: async (items) => {
+            const captured = [];
+            for (const item of items) {
+              const entry = {};
+              for (const type of item.types) {
+                const blob = await item.getType(type);
+                entry[type] = await blob.text();
+              }
+              captured.push(entry);
+            }
+            window.__copiedItems.push(...captured);
+          },
+          writeText: async (text) => {
+            window.__copiedItems.push({ "text/plain": text });
+          },
+        };
+        try {
+          Object.defineProperty(navigator, "clipboard", { value: stubClipboard, configurable: true });
+        } catch {
+          /* ignore */
+        }
+      });
+
+      await page.goto(`${fixture.origin}/workspace?engine=unified-dev#name=ReaderDesk`);
+      await page.locator(".ws-landing__open").click();
+      await page.waitForFunction(() => document.querySelectorAll('.ws-cell[data-ws-state="live"] .xterm-rows').length === 2);
+
+      // 13a. Opt-in Fit width chip appears on horizontally clipped ws02 with ZERO silent refit,
+      //      and clicking it explicitly triggers POST /api/session-refits!
+      const ws02FitChip = page.locator('.ws-cell[data-ws-session="ws02"] .persea-unified-fit-chip');
+      await ws02FitChip.waitFor({ state: "visible" });
+      const beforeFitClick = await snap();
+      assert.equal(beforeFitClick.counters.refits, 0, "clipped narrow pane must NEVER auto-refit tmux width");
+      assert.ok(beforeFitClick.attachments.every((a) => a.resizes === 0), "clipped narrow pane must emit zero RESIZE_REQUEST");
+      await page.locator('.ws-cell[data-ws-session="ws02"] .persea-unified-fit-chip__action').click();
+      await page.waitForFunction(() => true);
+      await page.waitForTimeout(150);
+      const afterFitClick = await snap();
+      assert.equal(afterFitClick.counters.refits, 1, "explicit click on Fit width chip must trigger POST /api/session-refits");
+
+      // 13b. Write 75 lines (with colored ANSI tokens) to ws01 so normal buffer has real scrollback.
+      const lines = Array.from({ length: 75 }, (_, i) => `READER_LINE_${String(i).padStart(2, "0")} \x1b[31mRED_TOKEN_${String(i).padStart(2, "0")}\x1b[0m`);
+      await control({ session: "ws01", writeLive: lines.join("\r\n") + "\r\n" });
+      await page.waitForFunction(() => (document.querySelector('.ws-cell[data-ws-session="ws01"] .xterm-rows')?.textContent ?? "").includes("READER_LINE_74"));
+
+      const wsBeforeReader = (await snap()).counters.websockets;
+      const refitsBeforeReader = (await snap()).counters.refits;
+
+      // Focus ws01 and open Reader Split via Alt+Shift+F6 -> R!
+      await page.locator('.ws-cell[data-ws-session="ws01"] .xterm-screen').click();
+      await page.keyboard.press("Alt+Shift+F6");
+      await page.keyboard.press("r");
+      const readerPanel = page.locator('.ws-cell[data-ws-session="ws01"] .persea-unified-reader');
+      await readerPanel.waitFor({ state: "visible" });
+
+      // Zero extra WebSocket and zero resize/refit!
+      const afterReaderOpen = await snap();
+      assert.equal(afterReaderOpen.counters.websockets, wsBeforeReader, "Reader Split must open zero additional WebSockets");
+      assert.equal(afterReaderOpen.counters.refits, refitsBeforeReader, "Reader Split must trigger zero refits");
+      assert.ok(afterReaderOpen.attachments.every((a) => a.resizes === 0), "Reader Split must emit zero RESIZE_REQUEST");
+
+      // Scroll reader independently to top -> READER_LINE_00 visible in reader while live xterm keeps READER_LINE_74 pinned at tail!
+      await page.evaluate(() => {
+        const scroller = document.querySelector('.ws-cell[data-ws-session="ws01"] .persea-unified-reader__scroll');
+        scroller.scrollTop = 0;
+      });
+      await page.waitForFunction(() => (document.querySelector('.ws-cell[data-ws-session="ws01"] .persea-unified-reader')?.textContent ?? "").includes("READER_LINE_00"));
+      await page.waitForFunction(() => {
+        const rows = document.querySelector('.ws-cell[data-ws-session="ws01"] .xterm-rows')?.textContent ?? "";
+        const vp = document.querySelector('.ws-cell[data-ws-session="ws01"] .persea-unified-scroll');
+        const maxTop = vp ? Math.max(0, vp.scrollHeight - vp.clientHeight) : 0;
+        return rows.includes("READER_LINE_74") && vp && Math.abs(vp.scrollTop - maxTop) <= 4;
+      });
+
+      // Double-click colored token RED_TOKEN_00 inside reader -> Copy enables, selection bar renders,
+      // and clicking Copy writes BOTH plain text AND styled rich HTML (<pre + monospace + color)!
+      const tokenBox = await page.evaluate(() => {
+        const rows = [...document.querySelectorAll('.ws-cell[data-ws-session="ws01"] .persea-unified-reader .persea-unified-history__row')];
+        for (const row of rows) {
+          for (const span of row.querySelectorAll("span")) {
+            if (span.textContent && span.textContent.includes("RED_TOKEN_00")) {
+              const r = span.getBoundingClientRect();
+              return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+            }
+          }
+        }
+        return null;
+      });
+      assert.ok(tokenBox, "RED_TOKEN_00 must be rendered in reader history");
+      await page.mouse.dblclick(tokenBox.x, tokenBox.y);
+      await page.waitForFunction(() => {
+        const btn = document.querySelector('.ws-cell[data-ws-session="ws01"] .persea-unified-reader__copy');
+        const sels = document.querySelectorAll('.ws-cell[data-ws-session="ws01"] .persea-unified-reader .persea-unified-history__sel');
+        return btn && !btn.disabled && sels.length > 0;
+      });
+      await page.locator('.ws-cell[data-ws-session="ws01"] .persea-unified-reader__copy').click();
+      await page.waitForFunction(() => window.__copiedItems.length > 0);
+      const copied = await page.evaluate(() => window.__copiedItems[window.__copiedItems.length - 1]);
+      assert.ok((copied["text/plain"] ?? "").includes("RED_TOKEN_00"), `Reader Copy plain text must contain RED_TOKEN_00 (got ${JSON.stringify(copied)})`);
+      assert.ok((copied["text/html"] ?? "").includes("<pre") && (copied["text/html"] ?? "").includes("color:"),
+        `Reader Copy HTML must preserve rich ANSI color inside <pre> (got ${JSON.stringify(copied)})`);
+
+      // Boundary-crossing finalization: jump reader to Live, write an updated line that scrolls across baseY,
+      // then scroll back up to verify the finalized content is preserved cleanly.
+      await page.locator('.ws-cell[data-ws-session="ws01"] .persea-unified-reader__live').click();
+      await control({ session: "ws01", writeLive: "BOUNDARY_BEFORE\rBOUNDARY_FINALIZED_OK\r\n" + Array.from({ length: 30 }, (_, i) => `PUSH_${i}`).join("\r\n") + "\r\n" });
+      await page.waitForFunction(() => (document.querySelector('.ws-cell[data-ws-session="ws01"] .xterm-rows')?.textContent ?? "").includes("PUSH_29"));
+      const finalizedFound = await page.evaluate(() => {
+        const scroller = document.querySelector('.ws-cell[data-ws-session="ws01"] .persea-unified-reader__scroll');
+        const maxTop = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+        // Step upwards to scan the newly scrolled-off boundary region.
+        for (let top = maxTop; top >= 0; top -= Math.max(80, Math.floor(scroller.clientHeight * 0.6))) {
+          scroller.scrollTop = top;
+          scroller.dispatchEvent(new Event("scroll"));
+          const text = document.querySelector('.ws-cell[data-ws-session="ws01"] .persea-unified-reader')?.textContent ?? "";
+          if (text.includes("BOUNDARY_FINALIZED_OK") && !text.includes("BOUNDARY_BEFORE")) return true;
+        }
+        return false;
+      });
+      assert.equal(finalizedFound, true, "rows rewritten before scrolling across baseY must finalize cleanly in Reader Split");
+
+      // Alt-screen normal-buffer readability: enter alt-screen -> reader shows "Reader · normal buffer"
+      // and keeps normal-buffer lines readable while live xterm shows the alt-screen app!
+      await control({ session: "ws01", writeLive: "\x1b[?1049hALT_APP_SCREEN_99" });
+      await page.waitForFunction(() => (document.querySelector('.ws-cell[data-ws-session="ws01"] .xterm-rows')?.textContent ?? "").includes("ALT_APP_SCREEN_99")
+        && document.querySelector('.ws-cell[data-ws-session="ws01"] .persea-unified-reader')?.dataset.altScreen === "true");
+      assert.equal(
+        await page.locator('.ws-cell[data-ws-session="ws01"] .persea-unified-reader__title').textContent(),
+        "Reader · normal buffer",
+        "alt-screen must label reader as normal buffer",
+      );
+      await page.evaluate(() => {
+        const scroller = document.querySelector('.ws-cell[data-ws-session="ws01"] .persea-unified-reader__scroll');
+        scroller.scrollTop = 0;
+        scroller.dispatchEvent(new Event("scroll"));
+      });
+      await page.waitForFunction(() => (document.querySelector('.ws-cell[data-ws-session="ws01"] .persea-unified-reader')?.textContent ?? "").includes("READER_LINE_00"));
+      await control({ session: "ws01", writeLive: "\x1b[?1049l" });
+
+      // Orientation flip + divider keyboard resize with ZERO RESIZE_REQUEST!
+      const orientBefore = await page.locator('.ws-cell[data-ws-session="ws01"] .persea-unified-stage').getAttribute("data-reader-split");
+      await page.locator('.ws-cell[data-ws-session="ws01"] .persea-unified-reader__orient').click();
+      const orientAfter = await page.locator('.ws-cell[data-ws-session="ws01"] .persea-unified-stage').getAttribute("data-reader-split");
+      assert.notEqual(orientAfter, orientBefore, "orientation button must flip top <-> left");
+      const readerDivider = page.locator('.ws-cell[data-ws-session="ws01"] .persea-unified-reader__divider');
+      await readerDivider.focus();
+      const shareBefore = Number(await readerDivider.getAttribute("aria-valuenow"));
+      await page.keyboard.press(orientAfter === "left" ? "ArrowRight" : "ArrowDown");
+      const shareAfter = Number(await readerDivider.getAttribute("aria-valuenow"));
+      assert.equal(shareAfter, shareBefore + 5, "reader divider keyboard resize must adjust share by 5%");
+
+      // Escape once clears selection; verify reader rows are accessible (no aria-hidden),
+      // keyboard Shift+ArrowDown creates a selectable range, then Escape clears and closes cleanly!
+      assert.equal(
+        await page.locator('.ws-cell[data-ws-session="ws01"] .persea-unified-reader .persea-unified-history').getAttribute("aria-hidden"),
+        null,
+        "Reader Split history rows must remain exposed to assistive technology",
+      );
+      await page.locator('.ws-cell[data-ws-session="ws01"] .persea-unified-reader__scroll').focus();
+      await page.keyboard.press("Escape");
+      assert.equal(await page.locator('.ws-cell[data-ws-session="ws01"] .persea-unified-reader__copy').isDisabled(), true,
+        "first Escape must clear reader selection");
+      assert.equal(await readerPanel.isVisible(), true, "first Escape with selection must keep reader open");
+      await page.keyboard.press("Shift+ArrowDown");
+      assert.equal(await page.locator('.ws-cell[data-ws-session="ws01"] .persea-unified-reader__copy').isDisabled(), false,
+        "keyboard Shift+ArrowDown in focused reader must create a copyable selection");
+      await page.keyboard.press("Escape");
+      assert.equal(await page.locator('.ws-cell[data-ws-session="ws01"] .persea-unified-reader__copy').isDisabled(), true,
+        "Escape must clear keyboard reader selection");
+      await page.keyboard.press("Escape");
+      await page.waitForFunction(() => document.querySelector('.ws-cell[data-ws-session="ws01"] .persea-unified-reader')?.hidden === true);
+
+      const finalReaderSnap = await snap();
+      assert.equal(finalReaderSnap.counters.websockets, wsBeforeReader, "Reader Split lifecycle must never open extra sockets");
+      assert.ok(finalReaderSnap.attachments.every((a) => a.resizes === 0), "Reader Split lifecycle must emit zero RESIZE_REQUEST");
+
+      assert.deepEqual(errors, [], `Reader Split browser errors: ${JSON.stringify(errors)}`);
       await context.close();
     }
 
