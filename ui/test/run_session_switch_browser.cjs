@@ -263,10 +263,11 @@ async function main() {
     // Blocked rows are visible but inert; opening consumes exactly one shared
     // inventory request, and the current exact identity is marked.
     await openSessions();
-    const alpha = page.getByRole("button", { name: "Current session alpha" });
-    const beta = page.getByRole("button", { name: "Switch to beta" });
-    assert(await alpha.isDisabled(), "current alpha row must be inert");
-    assert(await beta.isDisabled(), "blocked beta row must be inert");
+    const alpha = page.locator('.persea-session-switcher__row[aria-label="Current session alpha"]');
+    const beta = page.locator('.persea-session-switcher__row[aria-label="Switch to beta"]');
+    const alphaHref = await alpha.getAttribute("href");
+    assert(alphaHref && alphaHref.includes("mode=observe") && alphaHref.includes("adopt=1") && !alphaHref.includes("handle="), `current alpha row must carry a handle-free observe mirror link: ${alphaHref}`);
+    assert(await beta.getAttribute("aria-disabled") === "true" && await beta.getAttribute("href") === null, "blocked beta row must be aria-disabled with no href");
     assert((await beta.innerText()).includes("full-screen app"), "blocked beta reason is not visible");
     phase("blocked-row");
     let server = await snapshot();
@@ -276,12 +277,17 @@ async function main() {
     // live; a second tap cannot spend a second adoption or capability.
     await control({ sessionBState: "adoptable", holdAdoptionMs: 1500 });
     await page.getByRole("button", { name: "Refresh sessions" }).click();
-    await page.waitForFunction(() => !document.querySelector('.persea-session-switcher__row[aria-label="Switch to beta"]')?.hasAttribute("disabled"));
+    await page.waitForFunction(() => {
+      const row = document.querySelector('.persea-session-switcher__row[aria-label="Switch to beta"]');
+      return row !== null && row.getAttribute("aria-disabled") !== "true" && row.hasAttribute("href");
+    });
     server = await snapshot();
     assert(await listFetches() === listFetchesBeforeSwitcher + 2, "manual refresh must add exactly one inventory GET");
     phase("adoptable-refresh");
 
-    const betaButton = page.getByRole("button", { name: "Switch to beta" });
+    const betaButton = page.getByRole("link", { name: "Switch to beta" });
+    const betaHref = await betaButton.getAttribute("href");
+    assert(betaHref && betaHref.includes("adopt=1") && !betaHref.includes("handle="), `switch row href must be handle-free: ${betaHref}`);
     await betaButton.click();
     await betaButton.click({ force: true });
     phase("adoption-started");
@@ -337,7 +343,7 @@ async function main() {
     await openSessions();
     const listFetchesAfterReopen = await listFetches();
     assert(listFetchesAfterReopen === listFetchesBeforeReopen + 1, `reopened list must add exactly one inventory GET: before=${listFetchesBeforeReopen} after=${listFetchesAfterReopen}`);
-    await page.getByRole("button", { name: "Switch to alpha" }).click();
+    await page.getByRole("link", { name: "Switch to alpha" }).click();
     await waitSession("fixture-replay");
     assert(await page.locator(".attachment-page__composer-textarea").inputValue() === "alpha draft", "A draft did not restore after A→B→A");
     assert((await page.locator(".persea-unified-geometry:not(.persea-unified-geometry--phone)").innerText()) === "80×24", "A geometry did not restore after A→B→A");
@@ -352,7 +358,7 @@ async function main() {
     await openSessions();
     const beforeScroll = await snapshot();
     await page.locator(".persea-session-switcher:visible .persea-session-switcher__list").evaluate((list) => {
-      const row = list.querySelector(".persea-session-switcher__row:not([disabled])");
+      const row = list.querySelector('.persea-session-switcher__row[href]:not([data-current="true"])');
       if (!(row instanceof HTMLElement)) throw new Error("switch row unavailable");
       const rect = row.getBoundingClientRect();
       const init = { bubbles: true, cancelable: true, pointerId: 1, pointerType: "touch", isPrimary: true, clientX: rect.left + 10, clientY: rect.top + 10 };
@@ -414,7 +420,7 @@ async function main() {
       await scenarioPage.waitForFunction(() => document.querySelector(".xterm-rows")?.textContent?.includes("fixture-live"), null, { timeout: 10_000 });
       const openList = async (target = "beta") => {
         await scenarioPage.locator(".persea-unified-tag").click();
-        await scenarioPage.locator(".persea-session-switcher:visible").getByRole("button", { name: `Switch to ${target}` }).waitFor();
+        await scenarioPage.locator(".persea-session-switcher:visible").getByRole("link", { name: `Switch to ${target}` }).waitFor();
       };
       return { scenarioContext, scenarioPage, scenarioErrors, openList };
     };
@@ -426,7 +432,7 @@ async function main() {
     await refused.openList();
     const refusalBefore = await snapshot();
     await control({ sessionBState: "blocked_alt_screen" });
-    await refused.scenarioPage.getByRole("button", { name: "Switch to beta" }).click();
+    await refused.scenarioPage.getByRole("link", { name: "Switch to beta" }).click();
     await refused.scenarioPage.waitForFunction(() => document.querySelector(".persea-unified-identity__session-status")?.textContent?.includes("full-screen"), null, { timeout: 5_000 });
     const refusalAfter = await snapshot();
     assert(refusalAfter.counters.websockets === refusalBefore.counters.websockets, "pre-commit refusal opened a B socket");
@@ -444,7 +450,7 @@ async function main() {
     ]) {
       const scenario = await openScenario({ sessionBState: "adoptable", holdAdoptionMs: timing.holdAdoptionMs, holdHandleMs: timing.holdHandleMs });
       await scenario.openList();
-      await scenario.scenarioPage.getByRole("button", { name: "Switch to beta" }).click();
+      await scenario.scenarioPage.getByRole("link", { name: "Switch to beta" }).click();
       await delay(35);
       await control({ closeSession: { session: "A", reason: "generation_rotated" } });
       await scenario.scenarioPage.waitForFunction(() => document.querySelector(".xterm-rows")?.textContent?.includes("beta-replay"), null, { timeout: 10_000 });
@@ -474,7 +480,7 @@ async function main() {
     assert(reloadMintStarted, "reload-authority: A reload mint never reached its held request edge");
     await reloadAuthority.scenarioPage.waitForFunction(() => document.querySelector(".persea-unified-identity__details")?.hidden
       && document.querySelector(".persea-unified-sheet")?.hidden, undefined, { timeout: 2_000 });
-    const reloadBeta = reloadAuthority.scenarioPage.getByRole("button", { name: "Switch to beta" });
+    const reloadBeta = reloadAuthority.scenarioPage.getByRole("link", { name: "Switch to beta" });
     // A reprepare is a presentation replacement and therefore owns closing
     // every pane-local disclosure. Reopen the one switch surface explicitly;
     // do not rely on the pre-reprepare sheet remaining above the new surface.
@@ -522,7 +528,7 @@ async function main() {
         holdLeaseRefusalMs: race.holdLeaseRefusalMs,
         bindingsExpired: race.bindingsExpired,
       });
-      await scenario.scenarioPage.getByRole("button", { name: "Switch to beta" }).click();
+      await scenario.scenarioPage.getByRole("link", { name: "Switch to beta" }).click();
       await delay(35);
       await control({ closeSession: { session: "A", reason: "generation_rotated" } });
       const authorityKind = race.name === "source-remint-authority" ? "source_remint" : "identity_remint";
@@ -578,12 +584,12 @@ async function main() {
     await staleTakeover.openList();
     await staleTakeover.scenarioPage.evaluate(() => { window.__session_switchIgnoreTakeoverAbort = true; });
     await control({ holdLeaseB: true, holdTakeoverMs: 650 });
-    await staleTakeover.scenarioPage.getByRole("button", { name: "Switch to beta" }).click();
+    await staleTakeover.scenarioPage.getByRole("link", { name: "Switch to beta" }).click();
     const takeoverIssued = await waitSnapshot((value) => value.counters.takeovers === 1 && value.handles.some((entry) => entry.purpose === "control-takeover" && entry.session === "B"), 8_000);
     assert(takeoverIssued, "takeover race never issued B's held promise");
     await staleTakeover.openList("alpha");
     await control({ holdPrepareMs: 1_200 });
-    await staleTakeover.scenarioPage.getByRole("button", { name: "Switch to alpha" }).click();
+    await staleTakeover.scenarioPage.getByRole("link", { name: "Switch to alpha" }).click();
     await staleTakeover.scenarioPage.waitForFunction((scope) => location.hash.includes(encodeURIComponent(scope)), fixture.draftScope, { timeout: 5_000 });
     await staleTakeover.scenarioPage.waitForFunction(() => window.__session_switchAuthorityResults.some((event) => event.kind === "takeover"
       && (event.stage === "discarded" || event.stage === "recorded") && event.operation !== event.currentOperation), null, { timeout: 5_000 });
@@ -617,7 +623,7 @@ async function main() {
     // no B COMMIT occurred.
     const failed = await openScenario({ sessionBState: "open", failSessionBConnections: 100 });
     await failed.openList();
-    await failed.scenarioPage.getByRole("button", { name: "Switch to beta" }).click();
+    await failed.scenarioPage.getByRole("link", { name: "Switch to beta" }).click();
     await failed.scenarioPage.waitForFunction((scope) => location.hash.includes(encodeURIComponent(scope)), fixture.draftScopeB, { timeout: 5_000 });
     try {
       await failed.scenarioPage.locator(".persea-unified-notice").waitFor({ state: "visible", timeout: 55_000 });
@@ -640,10 +646,10 @@ async function main() {
     // lease_held/takeover loop while the displaced B holder settles.
     const leased = await openScenario({ sessionBState: "open", holdLeaseB: true });
     await leased.openList();
-    await leased.scenarioPage.getByRole("button", { name: "Switch to beta" }).click();
+    await leased.scenarioPage.getByRole("link", { name: "Switch to beta" }).click();
     await leased.scenarioPage.waitForFunction(() => document.querySelector(".xterm-rows")?.textContent?.includes("beta-replay"), null, { timeout: 10_000 });
     await leased.openList("alpha");
-    await leased.scenarioPage.getByRole("button", { name: "Switch to alpha" }).click();
+    await leased.scenarioPage.getByRole("link", { name: "Switch to alpha" }).click();
     await leased.scenarioPage.waitForFunction(() => document.querySelector(".xterm-rows")?.textContent?.includes("fixture-replay"), null, { timeout: 10_000 });
     await delay(250);
     const leaseRace = await snapshot();

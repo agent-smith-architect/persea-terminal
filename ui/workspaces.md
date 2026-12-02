@@ -67,15 +67,33 @@ the operator starts attachments with a trusted **Open workspace** click.
   press `Alt+Shift+F6` then `Z`, or select another pane in the header picker to
   exit maximize cleanly.
 - **Header chrome and pane focus:** the single workspace header holds the
-  workspace name, pane picker pills (`1`–`6`), **Maximize**, **Edit workspace**,
-  and **Dashboard**. Pane headers omit workspace-level controls and lock
-  dividers during normal operation so terminal space stays uncluttered. A
+  interactive workspace switcher (`<name> ▾`), space-permitting quick links to
+  other saved workspaces on wide screens, pane picker pills (`1`–`6`) with
+  ambient activity indicators, **Maximize**, **Edit workspace**, and
+  **Dashboard**. Pane headers omit workspace-level controls and lock dividers
+  during normal operation so terminal space stays uncluttered. A
   designated-pane focus veto ensures background reconnects in sibling panes
   never steal keyboard focus from the active pane.
+- **In-place workspace switching and navigation:** clicking the workspace
+  switcher trigger (or pressing `Alt+Shift+F6` then `W`) opens a searchable
+  list of saved workspaces with miniature layout diagrams and real links
+  (right-click or `Cmd`/`Ctrl`-click opens in a new tab). Selecting another
+  workspace in place resolves all destination leaves against one fresh
+  inventory snapshot, reuses matching live sockets seamlessly without
+  reconnecting or resizing tmux (including sessions previously switched inside
+  a pane), and closes departed panes cleanly. Editing the URL hash directly or
+  using browser Back/Forward tears down departed panes and renders the
+  destination workspace's landing card rather than auto-attaching.
 - **Keyboard pane picker:** press `Alt+Shift+F6` from a terminal pane to focus
   the header pane picker. Use `←`/`→`/`Home`/`End` to move across pills, `1`–`6`
-  to activate a pane directly, `Z` to toggle maximize on the focused pill, and
-  `Escape` to return focus to the designated pane.
+  to activate a pane directly, `Z` to toggle maximize on the focused pill, `W`
+  to open the workspace switcher, and `Escape` to return focus to the
+  designated pane.
+- **Sibling-live switcher safety:** inside a workspace pane's session switcher,
+  sessions already live in another pane are marked **In pane**; clicking one
+  focuses that sibling pane instead of displacing its control lease, while
+  right-click or `Cmd`/`Ctrl`-click opens a handle-free read-only mirror in a
+  new tab.
 - **Single-flight inventory and honest pane states:** all panes in a workspace
   share one single-flight `/api/inventory` fetch at a time. Every cell renders
   an explicit visible state (live, connecting, missing with create/skip,

@@ -83,7 +83,11 @@ async function main() {
       assert(await page.locator('.session-card').first().locator('.session-information > summary').count() === 0, 'Session information has a redundant disclosure');
       assert((await page.locator('.session-card').first().locator('.session-history-origin').innerText()).includes('Earlier output was imported from tmux'), 'Plain-language history explanation missing');
       const href = await page.locator('.session-card').first().locator('.action-unified-open').getAttribute('href');
-      const current = fixture.state.sessions.find(s => s.name === 'qt1'); assert(href.includes(current.handles.control), 'Stable row kept an expired capability instead of the refreshed one');
+      const current = fixture.state.sessions.find(s => s.name === 'qt1');
+      const a = current.authority;
+      const expectedScope = JSON.stringify([a.realm, a.server, a.selector_kind, a.selector_value, a.boot_id, a.session_id, a.uid, a.server_pid, a.server_start, a.session_created]);
+      const openFrag = new URLSearchParams(new URL(href, fixture.origin).hash.slice(1));
+      assert(openFrag.get('adopt') === '1' && !openFrag.has('handle') && openFrag.get('draft_scope') === expectedScope, 'Open anchor must stay handle-free and target the current incarnation');
     });
     await check('alias conflict preserves a draft and offers an explicit reload of the saved alias', async () => {
       fixture.state.aliases = [{ alias_id: 'fixture-alias', display_alias: 'Saved alias', revision: 1, realm: 'local', server: 'private', session_name: 'qt1', state: 'active', session_incarnation: authority(1) }];

@@ -36,6 +36,7 @@ const APPEARANCE_FONT_SIZES: readonly number[] = Object.freeze(
 );
 import { WorkspaceAPI, WorkspaceAPIError, workspaceAPIMessage, type WorkspaceMetadataInput, type WorkspaceRecord } from "./workspace_api";
 import { workspaceURL } from "./workspace_url";
+import { unifiedAdoptURL } from "./terminal_adopt_url";
 import { PHONE_STATE_NOTICE, stablePostureEnvironment, workspacePosture } from "./workspace_posture";
 import { unifiedInventoryDetail, type UnifiedInventoryDetail } from "./unified_close_policy";
 import { effectiveCollapse, filterSessionList, normalizeSessionFilter, sessionListPresentation, sessionMatchesFilter, type SessionListPresentation, type SessionListRealm, type SessionListServer } from "./session_switcher";
@@ -264,24 +265,11 @@ export function unifiedTerminalURL(base: string, handle: string, session: Dashbo
   url.hash = fragment.toString();
   return url.toString();
 }
-// Link target for opening an adoptable session in a new tab/window (right-click,
-// Cmd/Ctrl-click, middle-click). Plain left-click intercepts and adopts inline
-// in the current tab; a new tab loads /terminal in explicit adopt mode (no
-// passive POST on GET/load).
-export function unifiedAdoptURL(base: string, session: DashboardSession, history: HistoryChoice = readScrollbackRows()): string {
-  const url = new URL("/terminal", base);
-  url.search = new URLSearchParams({ engine: "unified-dev" }).toString();
-  const fragment = new URLSearchParams({
-    engine: "unified-dev",
-    adopt: "1",
-    history: String(readTerminalScrollbackRows(session.draftScope, history)),
-    name: session.name,
-    ...(session.aliases.length ? { alias: session.aliases[0].displayAlias } : {}),
-    draft_scope: session.draftScope,
-  });
-  url.hash = fragment.toString();
-  return url.toString();
-}
+// Link target for opening a session in a new tab/window or copying a link
+// (right-click, Cmd/Ctrl-click, middle-click). Authored once in
+// terminal_adopt_url.ts and re-exported here so Dashboard, Switcher, and app
+// share one handle-free URL contract.
+export { unifiedAdoptURL };
 // The workspace route constructor is authored once in
 // workspace_url.ts beside its parser; the dashboard re-exports it so every
 // dashboard entry point composes workspace URLs through the same function.
@@ -2642,7 +2630,7 @@ export class Dashboard {
         if (hadFocus) (open.querySelector<HTMLElement>(".session-open-action") ?? disclosure).focus({ preventScroll: true });
       }
       const primary = open.querySelector<HTMLAnchorElement>("a.action-unified-open");
-      if (primary) primary.href = unifiedTerminalURL(window.location.href, session.handles.control, session, undefined, this.scrollbackRows);
+      if (primary) primary.href = unifiedAdoptURL(window.location.href, session, this.scrollbackRows);
       const adoptLink = open.querySelector<HTMLAnchorElement>("a.action-unified-adopt");
       if (adoptLink) adoptLink.href = unifiedAdoptURL(window.location.href, session, this.scrollbackRows);
       const action = open.querySelector<HTMLElement>(".session-open-action");
@@ -2709,12 +2697,15 @@ export class Dashboard {
     action.append(icon, element("span", undefined, "Open"));
     action.title = `Open ${session.name}`; action.setAttribute("aria-label", `Open ${session.name}`);
     if (state === "open") {
-      action.href = unifiedTerminalURL(window.location.href, session.handles.control, session, undefined, this.scrollbackRows);
+      action.href = unifiedAdoptURL(window.location.href, session, this.scrollbackRows);
       action.addEventListener("click", event => {
         if (!event.isTrusted || !action.isConnected || this.landingActionPending) { event.preventDefault(); return; }
         const current = currentSession();
+        action.href = unifiedAdoptURL(window.location.href, current, this.scrollbackRows);
         const modified = event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0;
-        action.href = unifiedTerminalURL(window.location.href, current.handles.control, current, modified ? undefined : this.stageSessionIdentity(current), this.scrollbackRows);
+        if (modified) return;
+        event.preventDefault();
+        window.location.assign(unifiedTerminalURL(window.location.href, current.handles.control, current, this.stageSessionIdentity(current), this.scrollbackRows));
       });
     } else {
       action.href = unifiedAdoptURL(window.location.href, session, this.scrollbackRows);

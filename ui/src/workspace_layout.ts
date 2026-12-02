@@ -467,6 +467,48 @@ export class WorkspaceLayoutView {
     return true;
   }
 
+  // Retires a single mounted cell immediately (disposing its controller via
+  // onCellRetired and removing its DOM element) before a workspace transition
+  // re-keys surviving cells into destination slots.
+  retireCell(key: string): boolean {
+    const cell = this.cells.get(key);
+    if (!cell) return false;
+    this.handlers.onCellRetired?.(cell);
+    cell.element.remove();
+    this.cells.delete(key);
+    if (this.zoomed === key) this.zoomed = undefined;
+    return true;
+  }
+
+  // Cycle-safe two-phase batch re-key for whole-destination workspace switches:
+  // removes all moving old keys first, updates each cell's key and durable
+  // leaf, then inserts all new keys. Keeps every surviving cell DOM, xterm
+  // instance, and live WebSocket untouched across the subsequent update().
+  rekeyCells(moves: readonly Readonly<{ oldKey: string; newKey: string; nextLeaf: WorkspaceLeaf }>[]): void {
+    if (moves.length === 0) return;
+    const movingOld = new Set(moves.map((move) => move.oldKey));
+    const claimedNew = new Set<string>();
+    const resolved: Array<{ move: Readonly<{ oldKey: string; newKey: string; nextLeaf: WorkspaceLeaf }>; cell: CellView }> = [];
+    for (const move of moves) {
+      const cell = this.cells.get(move.oldKey);
+      if (!cell) throw new Error(`cannot rekey missing cell ${move.oldKey}`);
+      if (claimedNew.has(move.newKey)) throw new Error(`duplicate target cell key ${move.newKey}`);
+      if (this.cells.has(move.newKey) && !movingOld.has(move.newKey)) throw new Error(`target cell key ${move.newKey} is occupied`);
+      claimedNew.add(move.newKey);
+      resolved.push({ move, cell });
+    }
+    const previousZoomed = this.zoomed;
+    let nextZoomed = previousZoomed;
+    for (const { move } of resolved) this.cells.delete(move.oldKey);
+    for (const { move, cell } of resolved) {
+      if (move.oldKey !== move.newKey) cell.setKey(move.newKey);
+      cell.setLeaf(move.nextLeaf);
+      this.cells.set(move.newKey, cell);
+      if (previousZoomed === move.oldKey) nextZoomed = move.newKey;
+    }
+    this.zoomed = nextZoomed;
+  }
+
   // Keyed reconciliation: a cell whose leaf survives keeps its element (and
   // whatever is mounted in it); split containers and dividers are rebuilt.
   update(tree: WorkspaceNode): void {

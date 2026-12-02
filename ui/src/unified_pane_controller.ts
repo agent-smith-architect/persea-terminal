@@ -28,7 +28,8 @@ import { sessionScopeIdentity } from "./session_memory";
 import type { OperatorPreferencePort } from "./operator_preferences";
 import type { CommitFocusPolicy } from "./unified_focus_claim";
 import type { UnifiedInventoryDetail } from "./unified_close_policy";
-import { UnifiedTerminalPage, type WidthRefitAttempt, type WidthRefitResult } from "./unified_terminal_page";
+import type { WorkspaceRecord } from "./workspace_api";
+import { UnifiedTerminalPage, type UnifiedTerminalPageOptions, type WidthRefitAttempt, type WidthRefitResult } from "./unified_terminal_page";
 import { ReconnectRefusal, WebSocketAttachmentTransport, type AttachmentEndpoint, type AttachmentTransportSink, type ReconnectStatus } from "./websocket_attachment_transport";
 
 export type UnifiedEngine = "unified-dev";
@@ -245,6 +246,12 @@ export type UnifiedPaneControllerOptions = Readonly<{
   snippets?: SnippetServicePort;
   preferences?: OperatorPreferencePort;
   workspaceCell?: boolean;
+  initialClaimIntent?: boolean;
+  watchReadOnly?: UnifiedTerminalPageOptions["watchReadOnly"];
+  switchToControl?: UnifiedTerminalPageOptions["switchToControl"];
+  siblingLiveScopes?: () => ReadonlySet<string>;
+  focusSibling?: (session: DashboardSession) => void;
+  loadWorkspaces?: (signal: AbortSignal) => Promise<readonly WorkspaceRecord[]>;
   observer?: UnifiedPaneObserver;
 }>;
 
@@ -355,7 +362,13 @@ export class UnifiedPaneController {
         inventory: (refresh: boolean, signal: AbortSignal, readAfter?: number) => this.sessionInventory(refresh, signal, readAfter),
         blockedMessage: (session: DashboardSession) => this.blockedSessionMessage(session),
         select: (session: DashboardSession) => this.switchSession(session),
+        ...(options.siblingLiveScopes ? { siblingLiveScopes: options.siblingLiveScopes } : {}),
+        ...(options.focusSibling ? { focusSibling: options.focusSibling } : {}),
+        ...(options.loadWorkspaces ? { loadWorkspaces: options.loadWorkspaces } : {}),
       }) } : {}),
+      ...(options.initialClaimIntent !== undefined ? { initialClaimIntent: options.initialClaimIntent } : {}),
+      ...(options.watchReadOnly ? { watchReadOnly: options.watchReadOnly } : {}),
+      ...(options.switchToControl ? { switchToControl: options.switchToControl } : {}),
       ...(mode === "control" ? { takeControl: async (source: string | undefined, signal: AbortSignal) => {
 		if (this.refitPending) throw new Error("refit_in_progress");
         const operation = this.operationToken;
@@ -520,6 +533,10 @@ export class UnifiedPaneController {
     this.refitAbort = undefined;
     this.transport.detach(reason);
     this.page.destroy();
+  }
+
+  capabilityMode(): AttachmentMode {
+    return this.options.capabilityMode;
   }
 
   state(): UnifiedPaneControllerState {

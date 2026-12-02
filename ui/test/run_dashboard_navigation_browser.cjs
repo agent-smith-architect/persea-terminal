@@ -998,18 +998,18 @@ async function main() {
     })()`);
     assert(confirmPoint, "adopt confirmation button not clickable");
     await trustedClick(confirmPoint);
-    assert(await waitFor(`document.querySelector(".persea-unified-terminal") !== null && location.hash.includes(${JSON.stringify("handle=" + ADOPTEE_HANDLE.control)})`),
-      "clicking adopt confirmation card did not mount the unified terminal");
+    assert(await waitFor(`document.querySelector(".persea-unified-terminal")?.dataset.capabilityMode === "control" && location.hash.includes("adopt=1") && !location.hash.includes("handle=")`),
+      "clicking adopt confirmation card did not mount the unified terminal with a handle-free URL");
     assert(adoptionRequests.length === 1
       && JSON.stringify(adoptionRequests[0].authority) === JSON.stringify(ADOPTEE_AUTHORITY),
     `confirmation card adoption lost exact authority binding: ${JSON.stringify(adoptionRequests)}`);
-    // Opening the adopt URL in a fresh document load after adoption redirects
-    // and mounts the terminal directly without re-adopting.
+    // Opening the adopt URL in a fresh document load after adoption mounts
+    // the terminal directly without re-adopting or leaking a handle into the URL.
     await navigate("/");
     await waitForDashboard();
     await cdp.send("Page.navigate", { url: origin + adoptUrlObj.pathname + adoptUrlObj.search + adoptUrlObj.hash });
-    assert(await waitFor(`document.querySelector(".persea-unified-terminal") !== null && location.hash.includes(${JSON.stringify("handle=" + ADOPTEE_HANDLE.control)})`),
-      "revisiting adopt URL for already-open session did not mount terminal directly");
+    assert(await waitFor(`document.querySelector(".persea-unified-terminal")?.dataset.capabilityMode === "control" && location.hash.includes("adopt=1") && !location.hash.includes("handle=")`),
+      "revisiting adopt URL for already-open session did not mount terminal directly with a handle-free URL");
     assert(adoptionRequests.length === 1,
       `already-open adopt URL re-posted adoption: ${JSON.stringify(adoptionRequests)}`);
     // Reset adoptable state and verify ordinary same-tab click on Dashboard adopts in one click.
@@ -1102,14 +1102,19 @@ async function main() {
     const reopenFragment = new URLSearchParams(reopenURL.hash.slice(1));
     assert(reopenURL.pathname === "/terminal"
       && reopenURL.search === "?engine=unified-dev"
-      && reopenFragment.get("handle") === UNIFIED_HANDLE.control
-      && reopenFragment.get("mode") === "control"
+      && reopenFragment.get("handle") === null
+      && reopenFragment.get("adopt") === "1"
       && reopenFragment.get("engine") === "unified-dev",
-    `open row anchor lost the unified URL invariants: ${JSON.stringify(reopenAnchor)}`);
+    `open row anchor must carry a handle-free unified arrival URL: ${JSON.stringify(reopenAnchor)}`);
     const reopenBeforeDocuments = documentRequests.length;
     await trustedClick(reopenAnchor);
     assert(await waitFor(`location.pathname === "/terminal" && location.search === "?engine=unified-dev"`),
       "clicking the open row did not navigate this tab to the unified page");
+    const navigatedFragment = new URLSearchParams((await evaluate("location.hash")).slice(1));
+    assert(navigatedFragment.get("handle") === UNIFIED_HANDLE.control
+      && navigatedFragment.get("mode") === "control"
+      && navigatedFragment.get("engine") === "unified-dev",
+    `plain click on open row did not navigate inline with minted handle: ${navigatedFragment.toString()}`);
     await delay(250);
     const reopenDocuments = documentRequests
       .slice(reopenBeforeDocuments)

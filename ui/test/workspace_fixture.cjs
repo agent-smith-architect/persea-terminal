@@ -93,11 +93,12 @@ function startWorkspaceFixture(ui, options = {}) {
     handles: new Map(),         // handle -> { purpose, consumed, session }
     offers: new Map(),          // losing handle -> { used, session }
     takeoverClaims: [],         // exact offer/source presented to takeover
+    adoptionBodies: [],         // exact /api/session-adoptions JSON bodies
     attachments: [],            // per WebSocket attachment
     rateLimits: [],             // one-shot 429s: { path, session?, remaining }
     preferences: { version: 1, theme: "default", font_size: null, composer_font_size: 11, terminal_position: "top-center", default_session: null, revision: 0, stored: false, available: true },
     preferencesCorrupt: false,
-    counters: { documents: 0, inventory: 0, csrf: 0, workspaceReads: 0, workspaceWrites: 0, handleRequests: 0, takeovers: 0, adoptions: 0, websockets: 0, replays: 0, sessionsCreated: 0, favicon: 0, requests: 0, preferencesGet: 0, preferencesPut: 0 },
+    counters: { documents: 0, inventory: 0, csrf: 0, workspaceReads: 0, workspaceWrites: 0, handleRequests: 0, takeovers: 0, adoptions: 0, refits: 0, websockets: 0, replays: 0, sessionsCreated: 0, favicon: 0, requests: 0, preferencesGet: 0, preferencesPut: 0 },
     requestsByPath: {},
     holdInventoryMs: 0,
     holdWorkspaceWriteMs: 0,
@@ -143,6 +144,7 @@ function startWorkspaceFixture(ui, options = {}) {
     state.offers.clear();
     state.workspaces.clear();
     state.takeoverClaims = [];
+    state.adoptionBodies = [];
     state.attachments = [];
     state.rateLimits = [];
     for (const key of Object.keys(state.counters)) state.counters[key] = 0;
@@ -215,6 +217,7 @@ function startWorkspaceFixture(ui, options = {}) {
     preferences: { ...state.preferences },
     requestsByPath: { ...state.requestsByPath },
     workspaces: [...state.workspaces.values()].map((record) => ({ ...record })),
+    adoptionBodies: state.adoptionBodies.slice(),
     sessions: [...state.sessions.values()].map((session) => ({
       name: session.name, sessionId: session.sessionId, draftScope: draftScopeFor(session.authority), projection: session.projection, detail: session.detail, adopted: session.adopted,
       leaseHeld: session.lease !== null, leaseAttachment: session.lease && session.lease.attachment ? session.lease.attachment : null, foreignHolder: session.foreignHolder,
@@ -228,7 +231,7 @@ function startWorkspaceFixture(ui, options = {}) {
     })),
     attachments: state.attachments.map((attachment) => ({
       id: attachment.id, session: attachment.session, sessionId: attachment.sessionId, handlePurpose: attachment.handlePurpose, takeover: attachment.takeover, engine: attachment.engine,
-      mode: attachment.mode, mintedBy: attachment.mintedBy, source: attachment.source, frames: attachment.frames.slice(), inputs: attachment.inputs.slice(), closeReason: attachment.closeReason,
+      mode: attachment.mode, modeRequests: attachment.modeRequests.slice(), inputResumes: attachment.inputResumes || 0, mintedBy: attachment.mintedBy, source: attachment.source, frames: attachment.frames.slice(), inputs: attachment.inputs.slice(), closeReason: attachment.closeReason,
       live: attachment.socket ? !attachment.socket.closed : false, resizes: attachment.resizes || 0, refusals: attachment.refusals || 0,
       committed: attachment.committed, replayLines: attachment.replayLines,
       offeredHandle: attachment.offeredHandle,
@@ -546,6 +549,7 @@ function startWorkspaceFixture(ui, options = {}) {
     if (request.method === "POST" && url.pathname === "/api/session-adoptions") {
       state.counters.adoptions += 1;
       const body = await readJSON(request);
+      if (body) state.adoptionBodies.push(body);
       const session = body && [...state.sessions.values()].find((candidate) => candidate.sessionId === body.session_id);
       if (request.headers["x-persea-csrf"] !== CSRF_TOKEN || !session) { response.writeHead(400); response.end("invalid"); return; }
       if (chargeRateLimit("/api/session-adoptions", session.name)) { response.writeHead(429); response.end("too many requests"); return; }
@@ -558,6 +562,12 @@ function startWorkspaceFixture(ui, options = {}) {
       session.adopted = true;
       response.setHeader("Content-Type", "application/json");
       response.end(JSON.stringify(body));
+      return;
+    }
+    if (request.method === "POST" && url.pathname === "/api/session-refits") {
+      state.counters.refits += 1;
+      response.writeHead(400);
+      response.end("refit_not_expected");
       return;
     }
     if (request.method === "POST" && url.pathname === "/api/sessions") {
@@ -639,6 +649,8 @@ function startWorkspaceFixture(ui, options = {}) {
       takeover: offered.takeover,
       engine: offered.engine || "",
       mode: "OBSERVE",
+      modeRequests: [],
+      inputResumes: 0,
       frames: [],
       inputs: [],
       closeReason: null,
@@ -733,6 +745,13 @@ function startWorkspaceFixture(ui, options = {}) {
         socket.sendText(`${LIVENESS_PREFIX}PONG ${nonce}`);
         return;
       }
+      if (text.startsWith("PERSEA-INPUT-RESUME/1")) {
+        attachment.inputResumes += 1;
+        attachment.frames.push("INPUT_RESUME");
+        if (attachment.mode !== "CONTROL") { closeWith(1011, "observe_mode"); return; }
+        socket.sendText("PERSEA-INPUT-RESUME/1 resumed");
+        return;
+      }
       let value;
       try { value = JSON.parse(text); } catch { closeWith(1011, "bad_attachment"); return; }
       attachment.frames.push(value.type === "INPUT" ? `INPUT:${JSON.stringify(Buffer.from(value.data, "base64").toString("binary"))}` : value.type === "RESIZE_REQUEST" ? `RESIZE_REQUEST:${value.columns}x${value.rows}` : value.type);
@@ -751,6 +770,7 @@ function startWorkspaceFixture(ui, options = {}) {
       }
       if (!live) { closeWith(1011, "attachment_failed"); return; }
       if (value.type === "MODE_REQUEST") {
+        attachment.modeRequests.push(value.mode);
         if (offered.mode === "observe" && value.mode === "CONTROL") { closeWith(1011, "observe_mode"); return; }
         attachment.mode = value.mode;
         socket.sendAttachment(frame({ type: "MODE", mode: value.mode }));

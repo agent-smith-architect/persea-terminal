@@ -4,6 +4,31 @@ Notable user-facing changes are recorded here. Releases use [Semantic Versioning
 
 ## Unreleased
 
+## 0.1.35 — 2026-12-02
+
+### Added
+
+- **Handle-free session links & read-only mirror (`mode=observe`):**
+  - Converted every row in the in-terminal **Session Switcher** and every **Open** action on the Dashboard into a real handle-free `<a href>` link (`/terminal?engine=unified-dev#engine=unified-dev&adopt=1&...`), so right-click **Open in new tab/window**, middle-click, `Cmd`/`Ctrl`-click, and **Copy link** work natively without embedding expiring one-time handles. Plain left-click and keyboard `Enter` continue to switch in place or open inline in one step.
+  - Passive handle-free arrivals no longer auto-displace an active controller on `lease_held`: instead they stop cleanly and offer **Take control here** and **Watch read-only** (which mints a fresh `observe` handle from live inventory).
+  - Read-only mirror tabs (`mode=observe`) render a **Read-only** badge and an explicit **Take control** link in the toolbar, stream replay and live output without disturbing the active controller, emit zero `INPUT`, `RESIZE_REQUEST`, `MODE_REQUEST(CONTROL)`, `PERSEA-INPUT-RESUME`, or `/api/session-refits` traffic, and stay scroll-stable when receiving terminal queries or local keystrokes.
+  - Right-clicking the **Current** row or a sibling-live **In pane** row in the Session Switcher targets a read-only mirror; plain-clicking a sibling-live row inside a workspace focuses that pane instead of displacing its control lease.
+- **In-place Workspace Switcher & cross-workspace navigation:**
+  - Upgraded the workspace header title into an interactive **Workspace Switcher** (`<name> ▾`) with search, miniature layout diagrams, real `<a href>` links for every saved workspace, space-permitting quick-switch links on wide screens, and ambient activity indicators derived from the existing inventory refresh.
+  - Switching workspaces in place resolves destination leaves against one fresh inventory snapshot, reuses matching live sockets by exact `(incarnation, mode)` without reconnecting or resizing tmux (including panes switched in place earlier), tears down departed panes cleanly, carries full incarnation authority on adoptions, and guards transitions with a monotone navigation generation so late responses never overwrite a newer workspace.
+  - Bare URL hash edits and browser Back/Forward on `/workspace` now tear down departed panes and render the destination workspace's landing card without auto-attaching.
+  - Added a lazy-loaded **Sessions | Workspaces** toggle to the single-terminal Session Switcher and wired `W` inside the `Alt+Shift+F6` workspace header picker to open the Workspace Switcher directly.
+- **History & cross-boundary `Shift+Click` selection extension:**
+  - Desktop `Shift+Click` (and `Shift+Click+Drag`) now extends terminal selections across normal-screen scrollback history rows and across the history/live boundary in both directions while keeping a persistent directional anchor across backward/forward extensions, respecting Alt-column and double/triple-click precedence, clamping on ring eviction, and emitting zero mouse-reporting bytes when mouse tracking is active.
+
+### Changed
+
+- **Portable monospace font stack in rich-text copy (`text/html`):** Replaced unportable CSS system font aliases (`ui-monospace`, `SFMono-Regular`) in rich-text clipboard HTML with a concrete cross-platform monospace stack (`Menlo, Consolas, DejaVu Sans Mono, Liberation Mono, Monaco, monospace`) while preserving concrete caller fonts, fixing proportional sans-serif fallback when pasting into rich-text editors such as Apple Notes.
+
+### Testing notes
+
+- Verified UI typecheck, production build, `npm test` (including expanded `terminal_rich_copy.test.ts` and `terminal_interaction_contract.test.ts`), `ci_reachability.cjs`, `go vet ./...`, and dual-engine Chromium + WebKit browser gates (`run_workspace_ux_browser.cjs`, `run_terminal_position_browser.cjs`, `run_session_menu_browser.cjs`, `run_session_switch_browser.cjs`, `run_dashboard_navigation_browser.cjs`, `run_dashboard_redesign_browser.cjs`, `run_dashboard_cohesion_browser.cjs`, `run_pwa_landing_browser.cjs`, `run_clipboard_browser.cjs`, `run_scrollback_controls_browser.cjs`, `run_view_disclosure_browser.cjs`, `run_terminal_controls_browser.cjs`, `run_terminal_touch_browser.cjs`, `run_workspace_runtime_browser.cjs`, and `run_unified_ergonomics_browser.cjs` across all eight themes).
+
 ## 0.1.34 — 2026-12-01
 
 ### Changed
