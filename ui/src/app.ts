@@ -12,7 +12,7 @@ export { WebSocketAttachmentTransport } from "./websocket_attachment_transport";
 
 import { validateComposerStorageScope } from "./composer_storage_scope";
 import { UnifiedPaneController, fetchInventory, freshHandle, type ResolvedPaneIdentity, type SessionSwitchBoundState, type SessionSwitchCommitPhase, type UnifiedEngine, type UnifiedPaneObserver } from "./unified_pane_controller";
-import { Dashboard, adoptFailureMessage, authorityFromDraftScope, parseHistoryChoice, resolveDraftScope, unifiedAdoptURL, unifiedBlockedMessage, type AttachmentMode, type DashboardSession, type HistoryChoice } from "./dashboard";
+import { Dashboard, adoptFailureMessage, authorityFromDraftScope, parseHistoryChoice, resolveDraftScope, takeVerifiedTerminalHandle, unifiedAdoptURL, unifiedBlockedMessage, type AttachmentMode, type DashboardSession, type HistoryChoice } from "./dashboard";
 import { boundedFetch, RequestTimeoutError } from "./bounded_fetch";
 import { refreshCSRFToken } from "./csrf_refresh";
 import { stageSessionAttachment } from "./image_staging_client";
@@ -20,7 +20,11 @@ import { createCommittedSessionRecorder, dropPendingSession, pendingIdentityFrom
 import { SnippetService, deviceOrigin } from "./snippet_client";
 import { OperatorPreferencesService } from "./operator_preferences";
 import { WorkspaceAPI } from "./workspace_api";
-import { bootWorkspace } from "./workspace_page";
+import { workspacePosture } from "./workspace_layout";
+import { leaf, sameSession, sessionKey, split, validateWorkspaceTree, type SessionSelector, type SplitDirection } from "./workspace_model";
+import { stablePostureEnvironment } from "./workspace_posture";
+import { bootWorkspace, generateScratchId, safeSessionStorage, writeScratchArrangement, type WorkspaceBootHandle } from "./workspace_page";
+import { scratchWorkspaceURL } from "./workspace_url";
 import { nextInventoryReadOrder } from "./inventory_read_order";
 
 /**
@@ -70,21 +74,56 @@ function wasDocumentReload(): boolean {
 }
 
 const UNIFIED_RELOAD_HANDLE_KEY = "persea-unified-terminal-reload-handle-v1";
+const UNIFIED_RELOAD_SCOPE_KEY = "persea-unified-terminal-reload-scope-v1";
 
-function takeUnifiedReloadHandle(): string | undefined {
-  const handle = window.sessionStorage.getItem(UNIFIED_RELOAD_HANDLE_KEY) ?? "";
-  window.sessionStorage.removeItem(UNIFIED_RELOAD_HANDLE_KEY);
-  if (/^[A-Za-z0-9_-]{43}$/.test(handle)) return handle;
-  return undefined;
+function takeUnifiedReloadHandle(expectedDraftScope: string | null): Readonly<{ handle: string; verified: boolean }> | undefined {
+  const storage = safeSessionStorage(window);
+  if (!storage) return undefined;
+  let handle = "";
+  let scopeRaw: string | null = null;
+  try {
+    handle = storage.getItem(UNIFIED_RELOAD_HANDLE_KEY) ?? "";
+    scopeRaw = storage.getItem(UNIFIED_RELOAD_SCOPE_KEY);
+    storage.removeItem(UNIFIED_RELOAD_HANDLE_KEY);
+    storage.removeItem(UNIFIED_RELOAD_SCOPE_KEY);
+  } catch {
+    return undefined;
+  }
+  if (!/^[A-Za-z0-9_-]{43}$/.test(handle)) return undefined;
+  if (scopeRaw !== null) {
+    try {
+      const parsed = JSON.parse(scopeRaw) as Record<string, unknown>;
+      const storedScope = typeof parsed.incarnationKey === "string" ? parsed.incarnationKey : null;
+      if (expectedDraftScope !== null && storedScope !== expectedDraftScope) return undefined;
+      return Object.freeze({ handle, verified: parsed.verified === true });
+    } catch {
+      return undefined;
+    }
+  }
+  return Object.freeze({ handle, verified: false });
 }
 
 type ActiveTerminalMount = Readonly<{
   generation: number;
   cleanup(): void;
+  detachForPromotion(): void;
 }>;
 
 let activeTerminalMount: ActiveTerminalMount | undefined;
+let activeWorkspaceRouter: WorkspaceBootHandle | undefined;
+let activeRouteCleanup: (() => void) | undefined;
 let terminalMountGeneration = 0;
+let routeBootGeneration = 0;
+let popStateInstalled = false;
+
+function disposeAllRouteMounts(): void {
+  activeWorkspaceRouter?.dispose();
+  activeWorkspaceRouter = undefined;
+  activeTerminalMount?.cleanup();
+  activeTerminalMount = undefined;
+  activeRouteCleanup?.();
+  activeRouteCleanup = undefined;
+}
 
 type MountUnifiedTerminalOptions = Readonly<{
   root: HTMLElement;
@@ -94,6 +133,7 @@ type MountUnifiedTerminalOptions = Readonly<{
   handle: string;
   historyRows: HistoryChoice;
   draftScopeFragment: string | null;
+  identityVerified: boolean;
   sourceLabel?: string;
   aliasLabel?: string;
   imageRealm?: string;
@@ -152,7 +192,10 @@ async function mountUnifiedTerminal(params: MountUnifiedTerminalOptions): Promis
   const stopWatchingPreferences = preferences.watchExternalChanges({ refetchOnForeground: true });
   const disposeTap = installTapFeedback(document);
   const workspaceAPI = new WorkspaceAPI();
+  const desktopWorkspaceCapable = mode === "control" && workspacePosture(stablePostureEnvironment(window)) === "desktop";
   let modeSwitchAbort: AbortController | undefined;
+  let promoteAbort: AbortController | undefined;
+  let promoting = false;
 
   const linkForMode = (targetMode: AttachmentMode): string => {
     if (!currentScope) return "/";
@@ -169,14 +212,14 @@ async function mountUnifiedTerminal(params: MountUnifiedTerminalOptions): Promis
   };
 
   const transitionMode = async (targetMode: AttachmentMode): Promise<void> => {
-    if (mountGen !== terminalMountGeneration || !currentScope) return;
+    if (promoting || mountGen !== terminalMountGeneration || !currentScope) return;
     const scope = currentScope;
     modeSwitchAbort?.abort();
     const abort = new AbortController();
     modeSwitchAbort = abort;
     try {
       const inventory = await fetchInventory(abort.signal);
-      if (abort.signal.aborted || mountGen !== terminalMountGeneration) return;
+      if (promoting || abort.signal.aborted || mountGen !== terminalMountGeneration) return;
       const resolved = resolveDraftScope(inventory, scope);
       if (resolved.kind !== "found" || resolved.session.unified?.state !== "open") {
         window.location.assign(linkForMode(targetMode));
@@ -194,6 +237,7 @@ async function mountUnifiedTerminal(params: MountUnifiedTerminalOptions): Promis
         handle: session.handles[targetMode],
         historyRows: nextHistory,
         draftScopeFragment: session.draftScope,
+        identityVerified: true,
         sourceLabel: session.name,
         ...(session.aliases[0]?.displayAlias ? { aliasLabel: session.aliases[0].displayAlias } : {}),
         ...(session.canStageImages ? { imageRealm: session.realm } : {}),
@@ -204,7 +248,7 @@ async function mountUnifiedTerminal(params: MountUnifiedTerminalOptions): Promis
         preferences,
       });
     } catch {
-      if (abort.signal.aborted || mountGen !== terminalMountGeneration) return;
+      if (promoting || abort.signal.aborted || mountGen !== terminalMountGeneration) return;
       window.location.assign(linkForMode(targetMode));
     }
   };
@@ -212,6 +256,7 @@ async function mountUnifiedTerminal(params: MountUnifiedTerminalOptions): Promis
   const controller = new UnifiedPaneController({
     root, styleNonce, capabilityMode: mode, engine, historyRows, initialHandle: handle,
     initialClaimIntent: claimIntent,
+    identityVerified: params.identityVerified,
     ...(mode === "control" && currentScope ? {
       watchReadOnly: Object.freeze({
         href: () => linkForMode("observe"),
@@ -237,6 +282,17 @@ async function mountUnifiedTerminal(params: MountUnifiedTerminalOptions): Promis
     ...(initialIdentity ? { initialIdentity } : {}),
     preferences,
     loadWorkspaces: async (signal: AbortSignal) => (await workspaceAPI.list(signal)).items,
+    ...(desktopWorkspaceCapable ? {
+      canSplitSession: (target: DashboardSession, _direction: SplitDirection) => {
+        if (promoting || currentScope === null || target.draftScope === currentScope) return false;
+        if (target.unified?.state !== "open" && target.unified?.state !== "adoptable") return false;
+        const snap = controller.liveAttachmentSnapshot();
+        return snap.live && !snap.busy && snap.identityVerified;
+      },
+      splitSession: (target: DashboardSession, direction: SplitDirection) => {
+        void promoteToScratchWorkspace(target, direction);
+      },
+    } : {}),
     observer: Object.freeze({
       ...committedSession,
       openTransport: (generation: number): void => { committedSession.arm(generation); },
@@ -255,8 +311,25 @@ async function mountUnifiedTerminal(params: MountUnifiedTerminalOptions): Promis
     ...(boundImageRealm ? { stageImage: (file: File, signal: AbortSignal) => stageSessionAttachment(boundImageRealm, file, signal) } : {}),
     stageImageForRealm: (realm: string, file: File, signal: AbortSignal) => stageSessionAttachment(realm, file, signal),
     mintReloadHandle: (source: string, signal: AbortSignal) => freshHandle(source, mode, signal),
-    rememberReloadHandle: (reloadHandle: string) => window.sessionStorage.setItem(UNIFIED_RELOAD_HANDLE_KEY, reloadHandle),
-    forgetReloadHandle: () => window.sessionStorage.removeItem(UNIFIED_RELOAD_HANDLE_KEY),
+    rememberReloadHandle: (reloadHandle: string, meta?: Readonly<{ incarnationKey: string | null; verified: boolean }>) => {
+      const storage = safeSessionStorage(window);
+      if (!storage) return;
+      try {
+        storage.setItem(UNIFIED_RELOAD_HANDLE_KEY, reloadHandle);
+        storage.setItem(UNIFIED_RELOAD_SCOPE_KEY, JSON.stringify({
+          incarnationKey: meta?.incarnationKey ?? currentScope,
+          verified: meta?.verified === true,
+        }));
+      } catch { /* reload recovery is best-effort */ }
+    },
+    forgetReloadHandle: () => {
+      const storage = safeSessionStorage(window);
+      if (!storage) return;
+      try {
+        storage.removeItem(UNIFIED_RELOAD_HANDLE_KEY);
+        storage.removeItem(UNIFIED_RELOAD_SCOPE_KEY);
+      } catch { /* reload recovery is best-effort */ }
+    },
     prepareLocation: (session) => {
       const clean = new URL("/terminal", window.location.href);
       clean.searchParams.set("engine", "unified-dev");
@@ -292,20 +365,168 @@ async function mountUnifiedTerminal(params: MountUnifiedTerminalOptions): Promis
   window.addEventListener("pagehide", onPageHide);
   window.addEventListener("pageshow", onPageShow);
 
+  const detachHostLifecycle = (): void => {
+    modeSwitchAbort?.abort();
+    modeSwitchAbort = undefined;
+    committedSession.abandon();
+    window.removeEventListener("pagehide", onPageHide);
+    window.removeEventListener("pageshow", onPageShow);
+    stopWatchingPreferences();
+    disposeTap();
+  };
+
   activeTerminalMount = Object.freeze({
     generation: mountGen,
     cleanup: () => {
-      modeSwitchAbort?.abort();
-      modeSwitchAbort = undefined;
-      committedSession.abandon();
-      window.removeEventListener("pagehide", onPageHide);
-      window.removeEventListener("pageshow", onPageShow);
-      stopWatchingPreferences();
-      disposeTap();
+      promoteAbort?.abort();
+      promoteAbort = undefined;
+      detachHostLifecycle();
       controller.dispose("destroyed");
       snippets.dispose();
     },
+    detachForPromotion: () => {
+      terminalMountGeneration += 1;
+      promoteAbort = undefined;
+      detachHostLifecycle();
+      activeTerminalMount = undefined;
+    },
   });
+
+  async function promoteToScratchWorkspace(target: DashboardSession, direction: SplitDirection): Promise<void> {
+    if (promoting || mountGen !== terminalMountGeneration || mode !== "control") return;
+    const lock = controller.tryLockForPromotion();
+    if (!lock) {
+      controller.showNoticeToast("Cannot split while this terminal is busy or disconnected.");
+      return;
+    }
+    promoting = true;
+    const abort = new AbortController();
+    promoteAbort = abort;
+    let handedOff = false;
+    try {
+      const readOrder = nextInventoryReadOrder();
+      const [inventory, listResult] = await Promise.all([
+        fetchInventory(abort.signal),
+        workspaceAPI.list(abort.signal).catch(() => undefined),
+      ]);
+      if (abort.signal.aborted || mountGen !== terminalMountGeneration) return;
+      // Re-verify the controller is STILL live, verified, uncommitted to any
+      // intervening switch/refit, and matches the exact incarnation resolved
+      // from fresh inventory before handing it off into a scratch workspace.
+      const liveSnap = controller.liveAttachmentSnapshot();
+      if (
+        !liveSnap.live
+        || liveSnap.disposed
+        || liveSnap.busy
+        || !liveSnap.identityVerified
+        || liveSnap.operationToken !== lock.operationToken
+        || liveSnap.incarnationKey !== lock.incarnationKey
+      ) {
+        controller.showNoticeToast("Cannot split while this terminal is changing.");
+        return;
+      }
+      const resolvedA = resolveDraftScope(inventory, liveSnap.incarnationKey);
+      if (resolvedA.kind !== "found") {
+        controller.showNoticeToast("Could not verify this session before splitting.");
+        return;
+      }
+      const sessionA = resolvedA.session;
+      if (sessionA.unified?.state !== "open" && sessionA.unified?.state !== "adoptable") {
+        controller.showNoticeToast("This session cannot be split right now.");
+        return;
+      }
+      const resolvedB = resolveDraftScope(inventory, target.draftScope);
+      if (resolvedB.kind !== "found") {
+        controller.showNoticeToast("That session is no longer available to split.");
+        return;
+      }
+      const sessionB = resolvedB.session;
+      if (sessionB.unified?.state !== "open" && sessionB.unified?.state !== "adoptable") {
+        controller.showNoticeToast("That session cannot be opened in a split right now.");
+        return;
+      }
+      const selectorA: SessionSelector = Object.freeze({ realm: sessionA.realm, server: sessionA.server, name: sessionA.name });
+      const selectorB: SessionSelector = Object.freeze({ realm: sessionB.realm, server: sessionB.server, name: sessionB.name });
+      if (sameSession(selectorA, selectorB)) {
+        controller.showNoticeToast("That session is already open in this pane.");
+        return;
+      }
+      const tree = split(direction, [leaf(selectorA), leaf(selectorB)]);
+      if (!validateWorkspaceTree(tree).ok) {
+        controller.showNoticeToast("Could not build that split layout.");
+        return;
+      }
+      const identityA: ResolvedPaneIdentity = Object.freeze({
+        selector: selectorA,
+        incarnationKey: sessionA.draftScope,
+        sessionId: sessionA.sessionId,
+      });
+      const scratchId = generateScratchId(window);
+      const passiveTerminalURL = unifiedAdoptURL(
+        window.location.href,
+        sessionA,
+        readTerminalScrollbackRows(sessionA.draftScope, historyRows),
+        "control",
+      );
+      const scratchURL = scratchWorkspaceURL(window.location.href, scratchId);
+      if (activeTerminalMount?.generation !== mountGen) return;
+      // Perform all fallible history updates BEFORE relinquishing single-terminal
+      // lifecycle ownership: if pushState fails (e.g. SecurityError), the live
+      // terminal retains its pagehide/pageshow and preferences handlers intact.
+      // Replacing the outgoing /terminal entry with handle-free unifiedAdoptURL
+      // guarantees browser Back arrives passively (claimIntent=false) and never
+      // reclaims Control or falls through to Dashboard after an in-place switch.
+      window.history.replaceState(window.history.state, "", passiveTerminalURL);
+      window.history.pushState(window.history.state, "", scratchURL);
+
+      // Relinquish single-terminal lifecycle ownership (pagehide/pageshow,
+      // preferences watcher, tap feedback) WITHOUT disposing controller or
+      // snippets, so WorkspacePage becomes the sole lifecycle owner.
+      activeTerminalMount.detachForPromotion();
+      lock.release();
+      handedOff = true;
+      const routeGen = ++routeBootGeneration;
+      // Omit A's terminal-specific historyRows so sibling B resolves its own
+      // scrollback override against the device default (A keeps its own).
+      const wsHandle = await bootWorkspace({
+        root,
+        styleNonce,
+        managePopState: false,
+        promoted: Object.freeze({
+          scratchId,
+          tree,
+          paneKey: sessionKey(selectorA),
+          controller,
+          identity: identityA,
+          preferences,
+          snippets,
+          initialInventory: Object.freeze({ readOrder, inventory }),
+          ...(listResult ? { initialWorkspaces: listResult.items } : {}),
+          targetKey: sessionKey(selectorB),
+        }),
+      });
+      if (routeGen !== routeBootGeneration) {
+        wsHandle.dispose();
+        return;
+      }
+      activeWorkspaceRouter = wsHandle;
+    } catch (error) {
+      if (handedOff) {
+        controller.dispose("destroyed");
+        snippets.dispose();
+        renderFatal(root, error);
+      } else if (!abort.signal.aborted && mountGen === terminalMountGeneration) {
+        controller.showNoticeToast("Could not open split workspace right now.");
+      }
+    } finally {
+      lock.release();
+      if (!handedOff) {
+        promoting = false;
+        if (promoteAbort === abort) promoteAbort = undefined;
+      }
+    }
+  }
+
   controller.connect();
 }
 
@@ -315,19 +536,28 @@ async function mountAdoptEntry(
   draftScope: string,
   mode: AttachmentMode,
   requestedHistory: HistoryChoice,
+  routeGen: number,
   sourceLabel?: string,
   aliasLabel?: string,
 ): Promise<void> {
+  const abort = new AbortController();
   const preferences = new OperatorPreferencesService();
   await preferences.load().catch(() => undefined);
+  if (abort.signal.aborted || routeGen !== routeBootGeneration) return;
   document.body.dataset.perseaTheme = preferences.snapshot().preferences.theme;
   const disposeTap = installTapFeedback(document);
+  activeRouteCleanup = () => {
+    abort.abort();
+    disposeTap();
+  };
   // Hand off directly to mountUnifiedTerminal without rewriting #handle=... or
   // recursing through boot(): a reload cannot clobber the freshly resolved
   // handle with a stale sessionStorage reload token, observe links keep
   // handles.observe, and passive arrivals start with claimIntent = false and
   // never overwrite last-session memory.
   const mountResolved = async (session: DashboardSession, explicitAction: boolean): Promise<void> => {
+    if (abort.signal.aborted || routeGen !== routeBootGeneration) return;
+    activeRouteCleanup = undefined;
     disposeTap();
     const resolvedHistory = readTerminalScrollbackRows(session.draftScope, requestedHistory);
     window.history.replaceState(
@@ -343,6 +573,7 @@ async function mountAdoptEntry(
       handle: session.handles[mode],
       historyRows: resolvedHistory,
       draftScopeFragment: session.draftScope,
+      identityVerified: true,
       sourceLabel: session.name,
       ...(session.aliases[0]?.displayAlias ? { aliasLabel: session.aliases[0].displayAlias } : {}),
       ...(session.canStageImages ? { imageRealm: session.realm } : {}),
@@ -382,8 +613,10 @@ async function mountAdoptEntry(
 
   let inventory;
   try {
-    inventory = await fetchInventory(new AbortController().signal);
+    inventory = await fetchInventory(abort.signal);
+    if (abort.signal.aborted || routeGen !== routeBootGeneration) return;
   } catch {
+    if (abort.signal.aborted || routeGen !== routeBootGeneration) return;
     detail.textContent = "Could not load the live session list right now.";
     return;
   }
@@ -477,16 +710,24 @@ async function mountAdoptEntry(
   openBtn.focus({ preventScroll: true });
 }
 
-async function boot(): Promise<void> {
+async function bootCurrentRoute(): Promise<void> {
   const root = document.querySelector<HTMLElement>("#app");
   if (!root) return;
+  const routeGen = ++routeBootGeneration;
+  const initialLoad = routeGen === 1;
+  disposeAllRouteMounts();
   const styleNonce = documentStyleNonce();
   // The workspace document is decided BEFORE the terminal fragment
-  // self-heal below: its fragment contract is {name} only, `engine` in a
-  // workspace fragment is a typed refusal, and a workspace is never redirected
-  // to /terminal.
+  // self-heal below: its fragment contract is {name} or {scratch} only,
+  // `engine` in a workspace fragment is a typed refusal, and a workspace is
+  // never redirected to /terminal.
   if (window.location.pathname === "/workspace") {
-    await bootWorkspace({ root, styleNonce });
+    const wsHandle = await bootWorkspace({ root, styleNonce, managePopState: false });
+    if (routeGen !== routeBootGeneration) {
+      wsHandle.dispose();
+      return;
+    }
+    activeWorkspaceRouter = wsHandle;
     return;
   }
   const fragment = new URLSearchParams(window.location.hash.slice(1));
@@ -535,22 +776,35 @@ async function boot(): Promise<void> {
   const draftScopeFragment = query.get("draft_scope");
   if (handle === null && query.get("engine") === "unified-dev" && query.get("adopt") === "1" && draftScopeFragment) {
     const requestedHistory = readTerminalScrollbackRows(draftScopeFragment, query.has("history") ? parseHistoryChoice(query.get("history")) : readScrollbackRows());
-    await mountAdoptEntry(root, styleNonce, draftScopeFragment, mode, requestedHistory, labelFromFragment(query.get("name")), labelFromFragment(query.get("alias")));
+    await mountAdoptEntry(root, styleNonce, draftScopeFragment, mode, requestedHistory, routeGen, labelFromFragment(query.get("name")), labelFromFragment(query.get("alias")));
     return;
   }
-  if (handle === null && query.get("engine") === "unified-dev" && wasDocumentReload()) {
-    handle = takeUnifiedReloadHandle() ?? null;
+  let identityVerified = false;
+  if (handle === null && query.get("engine") === "unified-dev" && initialLoad && wasDocumentReload()) {
+    const reloaded = takeUnifiedReloadHandle(draftScopeFragment);
+    if (reloaded) {
+      handle = reloaded.handle;
+      identityVerified = reloaded.verified;
+    }
   }
   if (handle === null) {
-    new Dashboard(root).mount();
+    const dashboard = new Dashboard(root);
+    dashboard.mount();
+    activeRouteCleanup = () => dashboard.destroy();
     return;
   }
   if (handle.length === 0) throw new Error("handle must be nonempty");
   const engineValue = query.get("engine");
   if (engineValue !== "unified-dev") throw new Error("engine must be unified-dev");
   const engine = engineValue;
-  if (wasDocumentReload()) {
-    handle = takeUnifiedReloadHandle() ?? handle;
+  if (initialLoad && wasDocumentReload()) {
+    const reloaded = takeUnifiedReloadHandle(draftScopeFragment);
+    if (reloaded) {
+      handle = reloaded.handle;
+      identityVerified = reloaded.verified;
+    }
+  } else {
+    identityVerified = takeVerifiedTerminalHandle(safeSessionStorage(window), handle, draftScopeFragment);
   }
   const historyRows = readTerminalScrollbackRows(draftScopeFragment, query.has("history") ? parseHistoryChoice(query.get("history")) : readScrollbackRows());
   // Display-only labelling. These come from the fragment, so they are
@@ -575,12 +829,33 @@ async function boot(): Promise<void> {
     handle,
     historyRows,
     draftScopeFragment,
+    identityVerified,
     ...(sourceLabel ? { sourceLabel } : {}),
     ...(aliasLabel ? { aliasLabel } : {}),
     ...(imageRealm ? { imageRealm } : {}),
     claimIntent: mode === "control",
     ...(staged ? { stagedCandidate: staged } : {}),
   });
+}
+
+async function boot(): Promise<void> {
+  // One document-level popstate owner across /, /terminal, and /workspace so
+  // browser Back and Forward always dispose the outgoing mount cleanly before
+  // rendering the destination route.
+  if (!popStateInstalled) {
+    popStateInstalled = true;
+    window.addEventListener("popstate", () => {
+      if (window.location.pathname === "/workspace" && activeWorkspaceRouter) {
+        activeWorkspaceRouter.syncLocation();
+        return;
+      }
+      void bootCurrentRoute().catch((error: unknown) => {
+        const root = document.querySelector<HTMLElement>("#app");
+        if (root) renderFatal(root, error);
+      });
+    });
+  }
+  await bootCurrentRoute();
 }
 
 void boot().catch((error: unknown) => {

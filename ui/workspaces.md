@@ -53,9 +53,28 @@ derived from the already-loaded session inventory (without extra polling).
 
 ## Runtime behavior and invariants
 
-Opening a workspace navigates to `/workspace?engine=unified-dev#name=<name>` and
+Opening a saved workspace navigates to `/workspace?engine=unified-dev#name=<name>` and
 shows a landing card first. Navigating to a workspace URL never auto-attaches;
 the operator starts attachments with a trusted **Open workspace** click.
+
+- **Seamless desktop `/terminal` → scratch promotion (`#scratch=<id>`):** on
+  desktop, opening a single terminal's Session Switcher shows **Split right**
+  (`◫`) and **Split below** (`⬓`) buttons beside eligible sessions. Clicking
+  either verifies the live attachment identity against fresh inventory and
+  promotes directly into `/workspace?engine=unified-dev#scratch=<id>`,
+  reparenting the active terminal into pane 1 with **zero WebSocket reconnect**,
+  zero tmux resize, and single `pagehide`/`pageshow` lifecycle ownership while
+  attaching the split session concurrently. Scratch workspaces live only in the
+  current tab's `sessionStorage` (`persea-workspace-scratch-v1:<id>`) with zero
+  server writes until you click **Save as workspace**, which commits the layout
+  via a single `POST /api/workspaces`, removes the tab scratch entry, and
+  switches the URL to `#name=<name>` without reconnecting or resizing any pane.
+  Reloading or navigating back to `#scratch=<id>` renders an honest landing card
+  (**Reopen**, **Save as workspace**, **Discard**) that never auto-attaches;
+  in-place session switches inside a scratch workspace reconcile immediately so
+  reload and **Save as workspace** record the live sessions. From any saved
+  workspace, the Workspace Switcher also offers **+ New scratch** to branch a
+  temporary scratch workspace from the active pane with zero reconnect.
 
 - **Presentation-only layout:** split weights are CSS flex proportions only.
   Dragging a divider, nudging a split, docking panes, toggling Reader Split,

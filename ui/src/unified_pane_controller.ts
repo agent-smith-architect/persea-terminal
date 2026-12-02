@@ -202,6 +202,47 @@ export type SessionSwitchBoundState = Readonly<{
   admission: Readonly<{ prepared: boolean; committed: boolean; controlGranted: boolean }>;
 }>;
 
+export type UnifiedPaneHostPolicy = Readonly<{
+  resolveInventory: InventoryResolver;
+  onScrollbackChanged?(rows: HistoryChoice): void;
+  mintReloadHandle?(source: string, signal: AbortSignal): Promise<string>;
+  rememberReloadHandle?(handle: string, meta?: Readonly<{ incarnationKey: string | null; verified: boolean }>): void;
+  forgetReloadHandle?(): void;
+  prepareLocation?(session: DashboardSession): () => void;
+  onIdentityReplaced?(identity: ResolvedPaneIdentity, session: DashboardSession): void;
+  onSessionCommitted?(session: DashboardSession): void;
+  claimFocusOnCommit?: CommitFocusPolicy;
+  watchReadOnly?: UnifiedTerminalPageOptions["watchReadOnly"];
+  siblingLiveScopes?: () => ReadonlySet<string>;
+  focusSibling?: (session: DashboardSession) => void;
+  canSplitSession?: (session: DashboardSession, direction: "row" | "column") => boolean;
+  splitSession?: (session: DashboardSession, direction: "row" | "column") => void;
+  beforeSessionSwitch?: (session: DashboardSession) => void;
+  onHandleConsumed?: (handle: string, snapshotGeneration: number) => void;
+  loadWorkspaces?: (signal: AbortSignal) => Promise<readonly WorkspaceRecord[]>;
+  observer?: UnifiedPaneObserver;
+}>;
+
+export type UnifiedPanePromotionLock = Readonly<{
+  operationToken: number;
+  incarnationKey: string;
+  release(): void;
+}>;
+
+export type UnifiedPaneLiveSnapshot = Readonly<{
+  connected: boolean;
+  disposed: boolean;
+  live: boolean;
+  busy: boolean;
+  identityVerified: boolean;
+  operationToken: number;
+  incarnationKey: string | null;
+  identity?: ResolvedPaneIdentity;
+  columns: number;
+  rows: number;
+  transportGeneration: number;
+}>;
+
 export type UnifiedPaneControllerOptions = Readonly<{
   root: HTMLElement;
   styleNonce: string;
@@ -217,6 +258,9 @@ export type UnifiedPaneControllerOptions = Readonly<{
   // identity re-mint refuses with `identity_invalid`.
   incarnationKey: string | null;
   initialIdentity?: ResolvedPaneIdentity;
+  // True when the initial handle and incarnationKey came from the same live
+  // inventory resolution (adopt arrival, Dashboard open, or verified reload).
+  identityVerified?: boolean;
   // Inventory access for the identity re-mint. See InventoryResolver.
   resolveInventory: InventoryResolver;
   // The snapshot generation the initial handle came from; the first identity
@@ -230,7 +274,7 @@ export type UnifiedPaneControllerOptions = Readonly<{
   stageImage?(file: File, signal: AbortSignal): Promise<ComposerStagedImage>;
   stageImageForRealm?(realm: string, file: File, signal: AbortSignal): Promise<ComposerStagedImage>;
   mintReloadHandle?(source: string, signal: AbortSignal): Promise<string>;
-  rememberReloadHandle?(handle: string): void;
+  rememberReloadHandle?(handle: string, meta?: Readonly<{ incarnationKey: string | null; verified: boolean }>): void;
   forgetReloadHandle?(): void;
   // Construct all fallible URL data before the switch point of no return.
   // The returned closure performs only the already-prepared history write.
@@ -320,11 +364,35 @@ export class UnifiedPaneController {
   private refitAbort?: AbortController;
   private reconnecting = false;
   private refitPending = false;
+  private promotionPending = false;
+  private identityVerified: boolean;
 	private refitResult?: Promise<WidthRefitResult>;
 	private refitResultSource: string | null = null;
+  private host: UnifiedPaneHostPolicy;
 
   constructor(private readonly options: UnifiedPaneControllerOptions) {
     const { capabilityMode: mode, engine, root, styleNonce } = options;
+    this.identityVerified = Boolean(options.identityVerified);
+    this.host = Object.freeze({
+      resolveInventory: options.resolveInventory,
+      ...(options.onScrollbackChanged ? { onScrollbackChanged: options.onScrollbackChanged } : {}),
+      ...(options.mintReloadHandle ? { mintReloadHandle: options.mintReloadHandle } : {}),
+      ...(options.rememberReloadHandle ? { rememberReloadHandle: options.rememberReloadHandle } : {}),
+      ...(options.forgetReloadHandle ? { forgetReloadHandle: options.forgetReloadHandle } : {}),
+      ...(options.prepareLocation ? { prepareLocation: options.prepareLocation } : {}),
+      ...(options.onIdentityReplaced ? { onIdentityReplaced: options.onIdentityReplaced } : {}),
+      ...(options.onSessionCommitted ? { onSessionCommitted: options.onSessionCommitted } : {}),
+      ...(options.claimFocusOnCommit ? { claimFocusOnCommit: options.claimFocusOnCommit } : {}),
+      ...(options.watchReadOnly ? { watchReadOnly: options.watchReadOnly } : {}),
+      ...(options.siblingLiveScopes ? { siblingLiveScopes: options.siblingLiveScopes } : {}),
+      ...(options.focusSibling ? { focusSibling: options.focusSibling } : {}),
+      ...(options.canSplitSession ? { canSplitSession: options.canSplitSession } : {}),
+      ...(options.splitSession ? { splitSession: options.splitSession } : {}),
+      ...(options.beforeSessionSwitch ? { beforeSessionSwitch: options.beforeSessionSwitch } : {}),
+      ...(options.onHandleConsumed ? { onHandleConsumed: options.onHandleConsumed } : {}),
+      ...(options.loadWorkspaces ? { loadWorkspaces: options.loadWorkspaces } : {}),
+      ...(options.observer ? { observer: options.observer } : {}),
+    });
     const historyRows = readTerminalScrollbackRows(options.incarnationKey, options.historyRows);
     this.lastControlHandle = mode === "control" ? options.initialHandle : undefined;
     this.lastControlHandleIdentity = mode === "control" ? options.incarnationKey : null;
@@ -382,7 +450,7 @@ export class UnifiedPaneController {
         const claim = source ? Object.freeze({ source }) : this.lastControlHandle ? Object.freeze({ offer: this.lastControlHandle }) : undefined;
         if (!claim) throw new Error("takeover_unavailable");
         this.counters.takeovers += 1;
-        this.options.observer?.takeoverClaim?.(source ? "source" : "offer");
+        this.host.observer?.takeoverClaim?.(source ? "source" : "offer");
         const endpoint = await takeoverEndpoint(claim, this.page.currentScrollbackRows(), signal, engine, async () => {
           await this.page.waitForWritesToDrain(250, signal);
           return this.page.resumeProtocol();
@@ -408,14 +476,14 @@ export class UnifiedPaneController {
         this.committedOnce = true;
         this.lastControlHandle = undefined;
         this.lastControlHandleIdentity = null;
-        if (this.currentIdentity.session) options.onSessionCommitted?.(this.currentIdentity.session);
+        if (this.currentIdentity.session) this.host.onSessionCommitted?.(this.currentIdentity.session);
       },
       ...(options.claimFocusOnCommit ? { claimFocusOnCommit: options.claimFocusOnCommit } : {}),
       ...(options.snippets ? { snippets: options.snippets } : {}),
       ...(options.preferences ? { preferences: options.preferences } : {}),
       ...(options.workspaceCell ? { workspaceCell: true } : {}),
     });
-    this.transport.bind(options.observer ? this.observingSink(options.observer) : this.page);
+    this.transport.bind(this.observingSink());
   }
 
   // Non-async commit primitive: the exact operation/source identity and the
@@ -426,7 +494,7 @@ export class UnifiedPaneController {
     const source = this.currentSource;
     const identity = this.currentIdentity.incarnationKey;
     const operation = randomRequestID();
-    if (source === null || this.disposed || this.options.capabilityMode !== "control" || this.refitPending || this.switchPending || this.reconnecting) {
+    if (source === null || this.disposed || this.options.capabilityMode !== "control" || this.refitPending || this.switchPending || this.promotionPending || this.reconnecting) {
       return Object.freeze({
         operation,
         predecessorSource: source ?? "",
@@ -555,6 +623,79 @@ export class UnifiedPaneController {
     return this.page.isReaderSplitOpen();
   }
 
+  // Swaps host-owned callbacks when a live single-terminal controller is
+  // promoted into a workspace cell without closing its WebSocket or xterm.
+  setHostPolicy(next: UnifiedPaneHostPolicy, snapshotGeneration?: number): void {
+    if (this.disposed) return;
+    this.reloadMintAbort?.abort();
+    this.reloadMintAbort = undefined;
+    this.forgetReloadHandle();
+    this.host = Object.freeze({ ...next });
+    if (snapshotGeneration !== undefined) {
+      this.snapshotGeneration = snapshotGeneration;
+    }
+    this.page.updateHostPolicy(Object.freeze({
+      ...(next.claimFocusOnCommit ? { claimFocusOnCommit: next.claimFocusOnCommit } : {}),
+      ...(next.onScrollbackChanged ? { onScrollbackChanged: next.onScrollbackChanged } : {}),
+      ...(next.watchReadOnly ? { watchReadOnly: next.watchReadOnly } : {}),
+      ...(next.siblingLiveScopes ? { siblingLiveScopes: next.siblingLiveScopes } : {}),
+      ...(next.focusSibling ? { focusSibling: next.focusSibling } : {}),
+      ...(next.canSplitSession ? { canSplitSession: next.canSplitSession } : {}),
+      ...(next.splitSession ? { splitSession: next.splitSession } : {}),
+      ...(next.loadWorkspaces ? { loadWorkspaces: next.loadWorkspaces } : {}),
+    }));
+  }
+
+  reparentTo(nextRoot: HTMLElement, workspaceCell: boolean): void {
+    if (this.disposed) return;
+    this.page.reparentTo(nextRoot, workspaceCell);
+  }
+
+  showNoticeToast(message: string): void {
+    if (this.disposed) return;
+    this.page.showNoticeToast(message);
+  }
+
+  // Acquires an exclusive arbitration lock for desktop /terminal → scratch
+  // promotion. Refuses if the attachment is not live, committed, verified, or
+  // if a session switch / width refit / reconnect is already in flight.
+  tryLockForPromotion(): UnifiedPanePromotionLock | undefined {
+    const snap = this.liveAttachmentSnapshot();
+    if (!snap.live || snap.busy || !snap.identityVerified || snap.incarnationKey === null || this.promotionPending) {
+      return undefined;
+    }
+    this.promotionPending = true;
+    let released = false;
+    return Object.freeze({
+      operationToken: snap.operationToken,
+      incarnationKey: snap.incarnationKey,
+      release: () => {
+        if (released) return;
+        released = true;
+        this.promotionPending = false;
+      },
+    });
+  }
+
+  liveAttachmentSnapshot(): UnifiedPaneLiveSnapshot {
+    const geometry = this.page.committedGeometry();
+    const transport = this.transport.sessionSwitchState();
+    const busy = this.switchPending || this.refitPending || this.reconnecting || this.transport.endpointReplacementBusy();
+    return Object.freeze({
+      connected: this.connected,
+      disposed: this.disposed,
+      live: this.connected && !this.disposed && !this.reconnecting && geometry.committed && transport.socketState === "open",
+      busy,
+      identityVerified: this.identityVerified,
+      operationToken: this.operationToken,
+      incarnationKey: this.currentIdentity.incarnationKey,
+      ...(this.currentIdentity.resolved ? { identity: this.currentIdentity.resolved } : {}),
+      columns: geometry.columns,
+      rows: geometry.rows,
+      transportGeneration: transport.generation,
+    });
+  }
+
   state(): UnifiedPaneControllerState {
     return Object.freeze({
       connected: this.connected, disposed: this.disposed, incarnationKey: this.currentIdentity.incarnationKey, snapshotGeneration: this.snapshotGeneration,
@@ -584,11 +725,11 @@ export class UnifiedPaneController {
   // a terminal `attachment_failed` verdict over a healthy session, and inside
   // the shared presentation refresh it would strand every later pane.
   private notifyProjectionDetail(detail: UnifiedInventoryDetail | undefined): void {
-    try { this.options.observer?.projectionDetail?.(detail); } catch { /* observation has no product authority */ }
+    try { this.host.observer?.projectionDetail?.(detail); } catch { /* observation has no product authority */ }
   }
 
   private async sessionInventory(_refresh: boolean, signal: AbortSignal, readAfter?: number): Promise<SessionSwitcherInventory> {
-    const snapshot = await this.options.resolveInventory(signal, this.snapshotGeneration, readAfter);
+    const snapshot = await this.host.resolveInventory(signal, this.snapshotGeneration, readAfter);
     if (signal.aborted || this.disposed) throw new DOMException("session inventory superseded", "AbortError");
     // Reads can resume out of order; the consumed generation never moves back.
     this.snapshotGeneration = Math.max(this.snapshotGeneration, snapshot.generation);
@@ -635,7 +776,7 @@ export class UnifiedPaneController {
         stageImage: (file: File, signal: AbortSignal) => this.options.stageImageForRealm!(identity.imageRealm!, file, signal),
       } : {}),
     });
-    const replaceLocation = this.options.prepareLocation?.(session);
+    const replaceLocation = this.host.prepareLocation?.(session);
     return Object.freeze({ abort, session, identity, endpoint, presentation, ...(replaceLocation ? { replaceLocation } : {}) });
   }
 
@@ -660,14 +801,14 @@ export class UnifiedPaneController {
   }
 
   private observeSessionSwitch(phase: SessionSwitchCommitPhase): void {
-    const observer = this.options.observer?.sessionSwitchPhase;
+    const observer = this.host.observer?.sessionSwitchPhase;
     if (!observer) return;
     try { observer(phase, () => this.sessionSwitchState()); } catch { /* observation has no product authority */ }
   }
 
   private observeAuthorityResult(kind: "source_remint" | "identity_remint" | "takeover", stage: "resolved" | "discarded" | "recorded", operation: number, identity: string | null): void {
     try {
-      this.options.observer?.authorityResult?.(Object.freeze({
+      this.host.observer?.authorityResult?.(Object.freeze({
         kind, stage, operation, currentOperation: this.operationToken,
         identity, currentIdentity: this.currentIdentity.incarnationKey,
       }));
@@ -690,10 +831,11 @@ export class UnifiedPaneController {
       this.observeSessionSwitch("operation_invalidated");
 
       this.currentIdentity = prepared.identity;
+      this.identityVerified = true;
       this.currentSource = null;
       crossedPointOfNoReturn = true;
       this.observeSessionSwitch("identity_replaced");
-      this.options.onIdentityReplaced?.(prepared.identity.resolved!, prepared.session);
+      this.host.onIdentityReplaced?.(prepared.identity.resolved!, prepared.session);
       // A's inventory detail is presentation-only and named A's incarnation, so
       // it does not describe B. Clear it inside the same commit: otherwise a
       // pane that switched away from a rotation-deferred session would keep
@@ -705,7 +847,7 @@ export class UnifiedPaneController {
       this.committedOnce = false;
       this.lastControlHandle = prepared.session.handles.control;
       this.lastControlHandleIdentity = prepared.identity.incarnationKey;
-      this.options.onHandleConsumed?.(prepared.session.handles.control, this.snapshotGeneration);
+      this.host.onHandleConsumed?.(prepared.session.handles.control, this.snapshotGeneration);
       this.counters.switches += 1;
       this.page.replaceSessionPresentation(prepared.presentation);
       this.observeSessionSwitch("presentation_replaced");
@@ -724,6 +866,7 @@ export class UnifiedPaneController {
 
   private async switchSession(session: DashboardSession): Promise<Readonly<{ ok: boolean; message: string }>> {
     if (this.disposed || this.options.capabilityMode !== "control") return Object.freeze({ ok: false, message: "Switch unavailable" });
+    if (this.promotionPending) return Object.freeze({ ok: false, message: "Opening workspace…" });
     if (this.refitPending) return Object.freeze({ ok: false, message: "Width refit is still finishing" });
     if (this.switchPending) return Object.freeze({ ok: false, message: "Switching…" });
     if (this.reconnecting || this.transport.endpointReplacementBusy()) return Object.freeze({ ok: false, message: "Reconnecting — try again" });
@@ -766,7 +909,7 @@ export class UnifiedPaneController {
       if (operation !== this.operationToken || this.disposed) return Object.freeze({ ok: false, message: "Switch superseded" });
 
       const prepared = this.prepareSessionSwitch(session, switchAbort);
-      this.options.beforeSessionSwitch?.(session);
+      this.host.beforeSessionSwitch?.(session);
       this.observeSessionSwitch("precomputed");
       this.commitSessionSwitch(prepared);
       return Object.freeze({ ok: true, message: "" });
@@ -789,15 +932,17 @@ export class UnifiedPaneController {
 
   private rememberSource(source: string): void {
     this.currentSource = source;
-    if (!this.options.mintReloadHandle || !this.options.rememberReloadHandle) return;
+    const mintReloadHandle = this.host.mintReloadHandle;
+    const rememberReloadHandle = this.host.rememberReloadHandle;
+    if (!mintReloadHandle || !rememberReloadHandle) return;
     const operation = this.operationToken;
     const identity = this.currentIdentity.incarnationKey;
     this.reloadMintAbort?.abort();
     const abort = new AbortController();
     this.reloadMintAbort = abort;
-    void this.options.mintReloadHandle(source, abort.signal).then((handle) => {
+    void mintReloadHandle(source, abort.signal).then((handle) => {
       if (abort.signal.aborted || operation !== this.operationToken || this.disposed || identity !== this.currentIdentity.incarnationKey) return;
-      this.options.rememberReloadHandle!(handle);
+      this.host.rememberReloadHandle?.(handle, Object.freeze({ incarnationKey: identity, verified: this.identityVerified }));
     }).catch(() => {
       if (operation === this.operationToken && identity === this.currentIdentity.incarnationKey) this.forgetReloadHandle();
     }).finally(() => {
@@ -806,7 +951,7 @@ export class UnifiedPaneController {
   }
 
   private forgetReloadHandle(): void {
-    try { this.options.forgetReloadHandle?.(); } catch { /* reload recovery is best-effort */ }
+    try { this.host.forgetReloadHandle?.(); } catch { /* reload recovery is best-effort */ }
   }
 
   private buildEndpoint(minted: string, historyRows = this.page.currentScrollbackRows(), resume = true): AttachmentEndpoint {
@@ -844,14 +989,13 @@ export class UnifiedPaneController {
   // unresolvable identities reject terminally. It never resolves by name.
   private async identityEndpoint(signal: AbortSignal): Promise<AttachmentEndpoint> {
     const operation = this.operationToken;
-    const observer = this.options.observer;
     this.counters.identityRemints += 1;
     const key = this.currentIdentity.incarnationKey;
     if (key === null) {
-      observer?.identityResolve?.("identity_invalid");
+      this.host.observer?.identityResolve?.("identity_invalid");
       throw new ReconnectRefusal("identity_invalid");
     }
-    const snapshot = await this.options.resolveInventory(signal, this.snapshotGeneration);
+    const snapshot = await this.host.resolveInventory(signal, this.snapshotGeneration);
     this.observeAuthorityResult("identity_remint", "resolved", operation, key);
     if (operation !== this.operationToken || this.disposed) {
       this.observeAuthorityResult("identity_remint", "discarded", operation, key);
@@ -866,23 +1010,23 @@ export class UnifiedPaneController {
       const server = realm?.servers.find((server) => server.label === identity?.server);
       // Only a complete inventory from a healthy server establishes absence.
       if (!realm || realm.error || server?.status !== "ok" || server.error) throw new Error("session inventory unavailable");
-      observer?.identityResolve?.("session_gone");
+      this.host.observer?.identityResolve?.("session_gone");
       throw new ReconnectRefusal("session_gone");
     }
     if (resolution.kind === "ambiguous") {
-      observer?.identityResolve?.("identity_ambiguous");
+      this.host.observer?.identityResolve?.("identity_ambiguous");
       throw new ReconnectRefusal("identity_ambiguous");
     }
     const session = resolution.session;
     const unifiedState = session.unified?.state;
     if (unifiedState !== "open" && unifiedState !== "adoptable") {
-      observer?.identityResolve?.("unified_unavailable");
+      this.host.observer?.identityResolve?.("unified_unavailable");
       throw new ReconnectRefusal("unified_unavailable");
     }
     if (unifiedState === "adoptable") {
       const authority = authorityFromDraftScope(key);
       if (!authority) {
-        observer?.identityResolve?.("identity_invalid");
+        this.host.observer?.identityResolve?.("identity_invalid");
         throw new ReconnectRefusal("identity_invalid");
       }
       this.counters.adoptions += 1;
@@ -904,7 +1048,7 @@ export class UnifiedPaneController {
       if (!adopt.ok) {
         const code = (await adopt.text().catch(() => "")).trim();
         if (code === "session_gone") {
-          observer?.identityResolve?.("session_gone");
+          this.host.observer?.identityResolve?.("session_gone");
           throw new ReconnectRefusal("session_gone");
         }
         if (
@@ -913,7 +1057,7 @@ export class UnifiedPaneController {
           || code === "blocked_multi_pane"
           || code === "blocked_multi_window"
         ) {
-          observer?.identityResolve?.("unified_unavailable");
+          this.host.observer?.identityResolve?.("unified_unavailable");
           throw new ReconnectRefusal("unified_unavailable");
         }
         throw new Error("adoption unavailable");
@@ -925,27 +1069,30 @@ export class UnifiedPaneController {
       this.observeAuthorityResult("identity_remint", "discarded", operation, key);
       throw new DOMException("identity superseded", "AbortError");
     }
+    this.identityVerified = true;
     this.recordControlHandle(minted, key);
-    this.options.onHandleConsumed?.(minted, snapshot.generation);
+    this.host.onHandleConsumed?.(minted, snapshot.generation);
     this.observeAuthorityResult("identity_remint", "recorded", operation, key);
-    observer?.identityResolve?.("minted");
+    this.host.observer?.identityResolve?.("minted");
     return this.buildEndpoint(minted);
   }
 
   // A forwarding sink: every transport callback reaches the page unchanged
-  // and its verdict is returned unchanged; the observer only watches.
-  private observingSink(observer: UnifiedPaneObserver): AttachmentTransportSink {
+  // and its verdict is returned unchanged; the observer is read dynamically
+  // from this.host so promoting a pane into a workspace swaps observation cleanly.
+  private observingSink(): AttachmentTransportSink {
     const page = this.page;
     return Object.freeze({
       openTransport: (generation: number) => {
         page.openTransport(generation);
-        observer.openTransport?.(generation);
+        this.host.observer?.openTransport?.(generation);
       },
       receiveDecoded: (generation: number, value: unknown) => {
         const verdict = page.receiveDecoded(generation, value);
-        if (observer.frame && value !== null && typeof value === "object") {
+        const frameObserver = this.host.observer?.frame;
+        if (frameObserver && value !== null && typeof value === "object") {
           const record = value as Record<string, unknown>;
-          observer.frame(generation, Object.freeze({
+          frameObserver(generation, Object.freeze({
             type: String(record.type),
             ...(typeof record.kind === "string" ? { kind: record.kind } : {}),
             ...(typeof record.columns === "number" ? { columns: record.columns } : {}),
@@ -961,17 +1108,17 @@ export class UnifiedPaneController {
         // once (a burst stop detaches, a lease_held claim reopens), and those
         // reactions must reach the observer after the close that caused them,
         // not be overwritten by it.
-        observer.transportClosed?.(generation, reason);
+        this.host.observer?.transportClosed?.(generation, reason);
         page.transportClosed(generation, reason);
       },
       reconnectStatus: (status: ReconnectStatus) => {
         this.reconnecting = status.state === "WAITING" || status.state === "ATTEMPTING";
         page.reconnectStatus(status);
-        observer.reconnectStatus?.(status);
+        this.host.observer?.reconnectStatus?.(status);
       },
       operationalRefusal: (generation: number, code: string) => {
         page.operationalRefusal(generation, code);
-        observer.operationalRefusal?.(generation, code);
+        this.host.observer?.operationalRefusal?.(generation, code);
       },
       inputResult: (generation: number, through: number, code: InputResultCode) => page.inputResult(generation, through, code),
       inputResumeResult: (generation: number, outcome: InputResumeOutcome) => page.inputResumeResult(generation, outcome),

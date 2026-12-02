@@ -52,6 +52,18 @@ body.ws-document {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.ws-workspace-scratch-badge {
+  flex: 0 0 auto;
+  padding: .05rem .38rem;
+  border: 1px solid var(--ws-warn-border);
+  border-radius: 999px;
+  background: var(--ws-warn-bg);
+  color: var(--ws-warn-fg);
+  font-size: .66rem;
+  font-weight: 650;
+  letter-spacing: .02em;
+}
+.ws-workspace-scratch-badge[hidden] { display: none; }
 .ws-workspace-switcher__chevron {
   flex: 0 0 auto;
   color: var(--ws-muted);
@@ -119,7 +131,7 @@ body.ws-document {
   width: min(23rem, calc(100vw - 1.3rem));
   max-height: min(65dvh, 28rem);
   display: grid;
-  grid-template-rows: auto minmax(0, 1fr);
+  grid-template-rows: auto minmax(0, 1fr) auto;
   gap: .45rem;
   padding: .55rem;
   border: 1px solid var(--ws-border-strong);
@@ -223,6 +235,29 @@ body.ws-document {
   color: var(--ws-muted);
   font-size: .82rem;
 }
+.ws-workspace-switcher__foot {
+  display: flex;
+  align-items: center;
+  padding-top: .35rem;
+  border-top: 1px solid var(--ws-border);
+}
+.ws-workspace-switcher__new-scratch {
+  width: 100%;
+  box-sizing: border-box;
+  min-height: 34px;
+  padding: .28rem .55rem;
+  border: 1px dashed var(--ws-border-strong);
+  border-radius: .45rem;
+  background: var(--ws-bg);
+  color: var(--ws-fg);
+  font: inherit;
+  font-size: .82rem;
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+}
+.ws-workspace-switcher__new-scratch:hover { border-color: var(--ws-accent); color: var(--ws-accent); }
+.ws-workspace-switcher__new-scratch:focus-visible { outline: 2px solid var(--ws-accent); outline-offset: 2px; }
 .ws-workspace-header__spacer { flex: 1 1 auto; min-width: .25rem; }
 .ws-workspace-header__actions { display: flex; flex: 0 0 auto; align-items: center; gap: .4rem; }
 .ws-workspace-header button,
@@ -252,6 +287,7 @@ body.ws-document {
 .ws-workspace-header button:disabled { opacity: .48; cursor: not-allowed; }
 .ws-workspace-header button:focus-visible,
 .ws-workspace-header a:focus-visible { outline: 2px solid var(--ws-accent); outline-offset: 2px; }
+.ws-workspace-save-as,
 .ws-workspace-save-switch,
 .ws-workspace-save-layout {
   border-color: var(--ws-ok-border);
@@ -682,7 +718,55 @@ body.ws-document {
   cursor: pointer;
 }
 .ws-landing__open:disabled { color: var(--ws-muted); background: var(--ws-chrome); border-color: var(--ws-border); cursor: default; }
-.ws-landing__open:focus-visible, .ws-landing__dashboard:focus-visible { outline: 3px solid var(--ws-accent); outline-offset: 2px; }
+.ws-landing__open:focus-visible,
+.ws-landing__save-as:focus-visible,
+.ws-landing__discard:focus-visible,
+.ws-landing__save-input:focus-visible,
+.ws-landing__save-submit:focus-visible,
+.ws-landing__save-cancel:focus-visible,
+.ws-landing__dashboard:focus-visible { outline: 3px solid var(--ws-accent); outline-offset: 2px; }
+.ws-landing__save-as,
+.ws-landing__discard,
+.ws-landing__save-submit,
+.ws-landing__save-cancel {
+  box-sizing: border-box;
+  min-height: 44px;
+  padding: .5rem 1rem;
+  border: 1px solid var(--ws-border-strong);
+  border-radius: .6rem;
+  background: var(--ws-chrome);
+  color: var(--ws-fg);
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+}
+.ws-landing__save-as,
+.ws-landing__save-submit {
+  border-color: var(--ws-ok-border);
+  background: var(--ws-ok-bg);
+  color: var(--ws-ok-fg);
+}
+.ws-landing__discard { color: var(--ws-danger-fg); }
+.ws-landing__save-as[hidden],
+.ws-landing__save-form[hidden] { display: none; }
+.ws-landing__save-form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: .5rem;
+}
+.ws-landing__save-input {
+  box-sizing: border-box;
+  flex: 1 1 14rem;
+  min-width: 0;
+  min-height: 44px;
+  padding: .4rem .7rem;
+  border: 1px solid var(--ws-border-strong);
+  border-radius: .55rem;
+  background: var(--ws-surface);
+  color: var(--ws-fg);
+  font: inherit;
+}
 .ws-landing__dashboard { display: inline-flex; align-items: center; min-height: 44px; padding-inline: .4rem; color: var(--ws-accent); text-decoration: none; }
 
 @media (max-width: 720px) {
@@ -693,6 +777,7 @@ body.ws-document {
 @media (pointer: coarse) {
   .ws-workspace-header button,
   .ws-workspace-header a,
+  .ws-workspace-switcher__new-scratch,
   .ws-editor button,
   .ws-editor__input,
   .ws-editor__select { min-height: 44px; }
