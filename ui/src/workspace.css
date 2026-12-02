@@ -124,6 +124,7 @@ body.ws-document[data-ws-theme="catppuccin-mocha"] {
   user-select: none;
 }
 .ws-root[data-ws-docking="true"] .ws-cell__drag-grip { display: inline-flex; }
+.ws-cell[data-ws-designated="true"] .ws-cell__drag-grip { margin-inline-start: 0; }
 @media (pointer: coarse) {
   .ws-root[data-ws-docking="true"] .ws-cell__drag-grip { display: none; }
 }
@@ -210,6 +211,11 @@ body.ws-document[data-ws-theme="catppuccin-mocha"] {
   }
   .ws-cell__mount, .ws-cell__mount .persea-unified-terminal { overflow: visible; }
   .ws-cell__mount .persea-unified-terminal { position: relative; grid-template-rows: 0 auto auto minmax(0, 1fr) auto auto; }
+  /* In workspace cells the toolbar is folded above the cell header, so tuck
+   * transient toasts near the top of the cell rather than mid-output. */
+  .ws-cell__mount .persea-unified-terminal .persea-unified-toast {
+    top: calc(0.5rem + var(--persea-unified-paused-offset, 0px));
+  }
   .ws-cell__mount .persea-unified-toolbar {
     position: absolute; top: -2.75rem; right: .25rem; z-index: 8;
     box-sizing: border-box; width: min(17.5rem, 72%); height: 2.75rem; min-height: 0;

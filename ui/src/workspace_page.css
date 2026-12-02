@@ -32,7 +32,7 @@ body.ws-document {
   align-items: center;
 }
 .ws-workspace-header button.ws-workspace-switcher__trigger {
-  max-width: 16rem;
+  max-width: min(20rem, 36vw);
   padding: .2rem .55rem;
   border-color: transparent;
   background: transparent;

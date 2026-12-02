@@ -319,7 +319,7 @@ button[data-copy-state="failed"] {
   }
   .ws-root[data-ws-docking="true"] .ws-cell[data-ws-state="live"] .ws-cell__mount .persea-unified-terminal .persea-unified-toolbar,
   .ws-root[data-ws-docking="true"] .ws-cell[data-ws-state="live"] .ws-cell__mount .persea-unified-terminal[data-theme] .persea-unified-toolbar {
-    left: 2.35rem;
+    left: 2.55rem;
   }
   .ws-cell .ws-cell__mount .persea-unified-toolbar button.persea-unified-tag { min-width: 0; max-width: none; }
   /* the Paste slot is a fixed box now (it has to hold "Copied ✓"), so
@@ -616,6 +616,7 @@ button[data-copy-state="failed"] {
   position: relative;
   min-height: 0;
   overflow: auto;
+  overflow-anchor: none;
   overscroll-behavior: contain;
   touch-action: pan-x pan-y;
 }

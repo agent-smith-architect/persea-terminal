@@ -46,6 +46,7 @@ import { bindFrozenSelectionInput } from "./frozen_selection_input";
 import { extractFrozenRangeRichCopy, extractLiveSelectionRichCopy, frozenStyleKey, paletteColor, rgbColor } from "./terminal_rich_copy";
 import { TerminalHistoryBackdrop, applyFrozenCellStyle } from "./terminal_history_backdrop";
 import { TerminalReaderSplit, type ReaderSplitSyncState } from "./terminal_reader_split";
+import { shouldScrollToBottomOnTerminalData } from "./terminal_input_scroll";
 
 // Reattach burst limiter: more than this many re-attachable refusals within the
 // window means the session is genuinely stuck, so it degrades to a terminal
@@ -377,6 +378,11 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   // custom key handler waves these through: the router must never classify
   // our own dispatches as operator keydowns.
   private syntheticKeyDepth = 0;
+  // Set synchronously by xterm's onKey listener right before onData fires for a
+  // physical keystroke, so real user keys (including modified F3 sequences)
+  // snap back to the live prompt while automated protocol/focus/mouse replies
+  // never disturb a scrolled-up viewport.
+  private inUserKeyEvent = false;
   // The committed geometry is the server's, never this page's guess. It moves
   // only when a committed geometry event says so.
   private committedColumns = 0;
@@ -1536,6 +1542,24 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       if (
         !this.closed
         && !this.selectMode
+        && event.ctrlKey
+        && event.shiftKey
+        && !event.altKey
+        && !event.metaKey
+        && (event.key === "c" || event.key === "C")
+        && this.terminal.hasSelection()
+      ) {
+        if (event.type === "keydown") {
+          event.preventDefault();
+          const rich = extractLiveSelectionRichCopy(this.terminal, this.renderedFontSize());
+          const text = rich?.plain ?? this.terminal.getSelection();
+          if (text) void this.copyToClips(text, rich?.html);
+        }
+        return false;
+      }
+      if (
+        !this.closed
+        && !this.selectMode
         && event.shiftKey
         && !event.ctrlKey
         && !event.altKey
@@ -1642,7 +1666,13 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       () => routerPasteTarget?.removeEventListener("paste", onRouterPaste),
     );
     // Enter and Ctrl+C clear xterm's textarea synchronously; reseed after.
-    this.terminalDisposables.push(this.terminal.onKey(({ key, domEvent }) => this.iosBackspace.onXtermKeyHandled(domEvent, key)));
+    // Also mark synchronous physical keystrokes before xterm emits onData so
+    // scroll-to-bottom distinguishes real typing from focus/protocol replies.
+    this.terminalDisposables.push(this.terminal.onKey(({ key, domEvent }) => {
+      this.inUserKeyEvent = true;
+      queueMicrotask(() => { this.inUserKeyEvent = false; });
+      this.iosBackspace.onXtermKeyHandled(domEvent, key);
+    }));
 
     const onViewportScroll = () => {
       if (this.liveScrollFrame !== undefined || this.writesInFlight > 0) {
@@ -1795,10 +1825,13 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       if (event.shiftKey && this.syncedBaseY > 0) {
         const anchor = this.resolveSelectionAnchor();
         const anchorRow = anchor ? anchor.absRow - this.evictionOffset : -1;
-        if (anchor && anchorRow < this.syncedBaseY) {
-          // Extending a history-anchored selection into the live screen: handle
-          // cleanly in capture phase so xterm's pinned viewport cannot drop the
-          // history portion or transmit spurious mouse-reporting bytes.
+        const selPos = this.terminal.hasSelection() ? this.terminal.getSelectionPosition() : undefined;
+        const selectionTouchesHistory = selPos !== undefined && (selPos.start.y < this.syncedBaseY || selPos.end.y < this.syncedBaseY);
+        if (anchor && (anchorRow < this.syncedBaseY || selectionTouchesHistory)) {
+          // Extending a history-anchored or cross-boundary selection into the
+          // live screen: handle cleanly in capture phase so xterm's pinned
+          // viewport cannot drop the history portion or transmit spurious
+          // mouse-reporting bytes.
           event.preventDefault();
           event.stopPropagation();
           this.stopHistoryDragScroll();
@@ -1991,13 +2024,26 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       this.renderContextualSelectionState();
     }));
     this.terminalDisposables.push(this.terminal.onData((value) => {
+      const fromUserKey = this.inUserKeyEvent;
+      this.inUserKeyEvent = false;
       if (this.options.capabilityMode === "observe") return;
-      this.scrollToBottom();
+      if (
+        shouldScrollToBottomOnTerminalData(value, fromUserKey)
+        && this.controlGranted
+        && !this.typingPaused
+        && !this.fitPending
+        && !this.refitPending
+        && !this.pendingRefit
+        && !this.selectMode
+      ) {
+        this.scrollToBottom();
+      }
       this.sendInput(new TextEncoder().encode(value));
     }));
     this.terminalDisposables.push(this.terminal.onBinary((value) => {
       if (this.options.capabilityMode === "observe") return;
-      this.scrollToBottom();
+      // onBinary carries legacy binary mouse-tracking reports, never typing;
+      // sending it must never yank a scrolled-up viewport back to the bottom.
       const bytes = Uint8Array.from(value, (character) => character.charCodeAt(0) & 0xff);
       this.sendInput(bytes);
     }));
@@ -2708,34 +2754,50 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       const target = event.target;
       let text = "";
       let richHtml: string | undefined;
+      let terminalOwnedCopy = false;
       if (target instanceof HTMLTextAreaElement && this.shell.contains(target)) {
         text = target.value.slice(target.selectionStart, target.selectionEnd);
         if (!text && this.host.contains(target)) {
           const rich = extractLiveSelectionRichCopy(this.terminal, this.renderedFontSize());
           text = rich?.plain ?? this.terminal.getSelection();
           richHtml = rich?.html;
+          terminalOwnedCopy = text.length > 0;
+        }
+      } else if (this.readerSplit.open && target instanceof Node && this.readerSplit.panel.contains(target) && this.readerSplit.hasSelection()) {
+        const rich = this.readerSplit.extractSelectionRichCopy();
+        if (rich) {
+          text = rich.plain;
+          richHtml = rich.html;
+          terminalOwnedCopy = true;
         }
       } else {
         const selection = document.getSelection();
+        const domSelectionEmpty = !selection || selection.isCollapsed;
+        const targetIsEditable = target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement || (target instanceof HTMLElement && target.isContentEditable);
         if (selection?.anchorNode && selection.focusNode && this.selectBody.contains(selection.anchorNode) && this.selectBody.contains(selection.focusNode)) {
           const rich = this.frozenSelectionRichCopy();
           text = rich?.plain ?? selection.toString();
           richHtml = rich?.html;
+          terminalOwnedCopy = text.length > 0;
         } else if (
-          target instanceof Node
-          && (this.host.contains(target) || (this.viewport.contains(target) && (!selection || selection.isCollapsed)))
-          && this.terminal.hasSelection()
+          this.terminal.hasSelection()
+          && !targetIsEditable
+          && (
+            (target instanceof Node && (this.host.contains(target) || (this.viewport.contains(target) && domSelectionEmpty)))
+            || (!this.workspaceCellMode && domSelectionEmpty && (target === document.body || target === document.documentElement || (target instanceof Node && this.shell.contains(target))))
+          )
         ) {
           const rich = extractLiveSelectionRichCopy(this.terminal, this.renderedFontSize());
           text = rich?.plain ?? this.terminal.getSelection();
           richHtml = rich?.html;
+          terminalOwnedCopy = text.length > 0;
         }
       }
       // Populate rich text (text/html + text/plain) on terminal copies so pasting
       // into rich-text apps preserves terminal colors, font, and text styling.
-      if (text && richHtml && event.clipboardData) {
+      if (text && terminalOwnedCopy && event.clipboardData) {
         event.clipboardData.setData("text/plain", text);
-        event.clipboardData.setData("text/html", richHtml);
+        if (richHtml) event.clipboardData.setData("text/html", richHtml);
         event.preventDefault();
       }
       // A normal Ctrl+C without a selection remains the terminal's interrupt.
@@ -3111,6 +3173,10 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   private exitSelectMode(resumeInput = false): void {
     if (!this.selectMode) return;
     const epoch = this.selectEpoch;
+    const savedScrollTop = this.selectBody.scrollTop;
+    const selectMaxTop = Math.max(0, this.selectBody.scrollHeight - this.selectBody.clientHeight);
+    const wasAtSelectBottom = selectMaxTop <= 2 || savedScrollTop >= selectMaxTop - 2;
+    const keepFollowingTail = this.followingTail && wasAtSelectBottom;
     const helper = this.host.querySelector(".xterm-helper-textarea");
     const restore = resumeInput ? this.terminal.textarea
       : this.selectRestoreKeyboard || this.selectRestoreFocus === helper ? this.selectRestoreFocus : undefined;
@@ -3124,6 +3190,18 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.selectBody.replaceChildren();
     this.viewport.inert = false;
     this.viewport.removeAttribute("aria-hidden");
+    // Preserve vertical scrollback position across Select exit without
+    // stranding the live viewport horizontally after wide-line panning.
+    const maxTop = Math.max(0, this.viewport.scrollHeight - this.viewport.clientHeight);
+    if (keepFollowingTail) {
+      this.viewport.scrollTop = maxTop;
+      if (this.terminal.buffer.active.type === "normal") this.followingTail = true;
+    } else {
+      this.viewport.scrollTop = Math.max(0, Math.min(maxTop, savedScrollTop));
+      if (this.terminal.buffer.active.type === "normal") this.followingTail = this.isFollowingTail();
+    }
+    this.lastSyncedScrollTop = this.viewport.scrollTop;
+    this.applyCanonicalScroll();
     if (restore?.isConnected && epoch === this.selectEpoch) {
       restore.focus({ preventScroll: true });
       // Selection/copy changes document selection and may make WebKit clear or

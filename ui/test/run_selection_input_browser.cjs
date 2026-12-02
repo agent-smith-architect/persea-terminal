@@ -2,7 +2,7 @@
 
 const assert = require("node:assert/strict");
 const path = require("node:path");
-const { startClipboardFixture } = require("./clipboard_fixture.cjs");
+const { startClipboardFixture, installClipboardMock } = require("./clipboard_fixture.cjs");
 const playwright = require("playwright");
 
 const engine = process.env.PERSEA_SELECTION_ENGINE || "chromium";
@@ -29,6 +29,7 @@ async function main() {
       const session = inventory.realms[0].servers[0].sessions[0];
       const context = await browser.newContext({ viewport: { width: shape.width, height: shape.height },
         isMobile: shape.touch, hasTouch: shape.touch, ignoreHTTPSErrors: true });
+      if (!shape.touch) await context.addInitScript(installClipboardMock);
       const page = await context.newPage();
       const consoleMessages = [];
       page.on("console", message => consoleMessages.push(`${message.type()}: ${message.text()}`));
@@ -164,6 +165,161 @@ async function main() {
           assert.equal(await overlay.isVisible(), true, "long-press release dismissed its new selection");
           await select.click(); await overlay.waitFor({ state: "hidden" });
         }
+
+        // Scroll-stability on copy, DECSET 1004 focus/blur, DSR query, mouse
+        // tracking, Ctrl+Shift+C, and Select-mode exit (zero silent resize).
+        if (!shape.touch) {
+          const historyLines = [];
+          for (let i = 1; i <= 140; i++) {
+            historyLines.push(`SCROLL_GUARD_${String(i).padStart(3, "0")} alpha beta gamma delta`);
+          }
+          await control({ writeLive: `\u001b[?1004h\u001b[?1000h\u001b[?1006h\r\n${historyLines.join("\r\n")}\r\n` });
+          await page.waitForFunction(() => {
+            const vp = document.querySelector(".persea-unified-scroll");
+            return vp && vp.scrollHeight - vp.clientHeight > 1000;
+          });
+          await page.waitForTimeout(150);
+
+          const scrollState = () => page.evaluate(() => {
+            const vp = document.querySelector(".persea-unified-scroll");
+            return { top: Math.round(vp.scrollTop), max: Math.round(vp.scrollHeight - vp.clientHeight) };
+          });
+          const wireSummary = async () => {
+            const att = (await snapshot()).attachments.at(-1);
+            return { inputs: att.inputs.join(""), inputCount: att.inputs.length, resizes: att.resizes };
+          };
+          const resizesBefore = (await wireSummary()).resizes;
+
+          // Scroll up into history.
+          await page.evaluate(() => { document.querySelector(".persea-unified-scroll").scrollTop = 260; });
+          await page.waitForTimeout(120);
+          assert.ok(Math.abs((await scrollState()).top - 260) <= 4, "viewport scrolled into history");
+
+          // 1. DECSET 1004 blur (\x1b[O]) must NOT snap back to bottom.
+          const beforeBlur = await wireSummary();
+          await page.evaluate(() => document.querySelector(".xterm-helper-textarea")?.blur());
+          await page.waitForTimeout(120);
+          const afterBlur = await wireSummary();
+          assert.ok(afterBlur.inputs.slice(beforeBlur.inputs.length).includes("\u001b[O"), "DECSET 1004 blur sent focus-out");
+          assert.ok(Math.abs((await scrollState()).top - 260) <= 4, `DECSET 1004 blur must not scroll to bottom: ${JSON.stringify(await scrollState())}`);
+
+          // 2. Selecting a history row while unfocused triggers DECSET 1004 focus-in (\x1b[I]);
+          // must NOT snap back to bottom.
+          const selectVisibleHistory = async () => {
+            const pt = await page.evaluate(() => {
+              const vp = document.querySelector(".persea-unified-scroll").getBoundingClientRect();
+              for (const row of document.querySelectorAll(".persea-unified-history__row")) {
+                const b = row.getBoundingClientRect();
+                if (b.height > 0 && b.top >= vp.top + 60 && b.bottom <= vp.bottom - 60) {
+                  return { x: b.left + 16, y: b.top + b.height / 2 };
+                }
+              }
+              return null;
+            });
+            assert.ok(pt, "visible history row exists");
+            await page.mouse.move(pt.x, pt.y);
+            await page.mouse.down();
+            await page.mouse.move(pt.x + 240, pt.y, { steps: 5 });
+            await page.mouse.up();
+            await page.waitForTimeout(120);
+          };
+          const beforeFocusIn = await wireSummary();
+          await selectVisibleHistory();
+          const afterFocusIn = await wireSummary();
+          assert.ok(afterFocusIn.inputs.slice(beforeFocusIn.inputs.length).includes("\u001b[I"), "history select focused terminal (DECSET 1004 focus-in)");
+          assert.ok(Math.abs((await scrollState()).top - 260) <= 4, `DECSET 1004 focus-in must not scroll to bottom: ${JSON.stringify(await scrollState())}`);
+
+          // 3. Toolbar Copy button copies plain + rich HTML, shows toast, and keeps scroll at 260.
+          const writesBefore = await page.evaluate(() => window.__clipboardMock.writes.length);
+          await page.locator('[data-paste-state="copy"]').click();
+          await page.waitForFunction((n) => window.__clipboardMock.writes.length > n, writesBefore);
+          await page.waitForTimeout(150);
+          assert.ok(Math.abs((await scrollState()).top - 260) <= 4, `toolbar Copy must not scroll to bottom: ${JSON.stringify(await scrollState())}`);
+
+          // 4. Ctrl+Shift+C copies selected history text with zero terminal input and zero scroll jump.
+          await selectVisibleHistory();
+          const beforeCtrlShiftC = await wireSummary();
+          const writesBeforeKey = await page.evaluate(() => window.__clipboardMock.writes.length);
+          await page.keyboard.press("Control+Shift+C");
+          await page.waitForFunction((n) => window.__clipboardMock.writes.length > n, writesBeforeKey);
+          await page.waitForTimeout(120);
+          const afterCtrlShiftC = await wireSummary();
+          assert.equal(afterCtrlShiftC.inputs, beforeCtrlShiftC.inputs, "Ctrl+Shift+C must not send terminal input");
+          assert.ok(Math.abs((await scrollState()).top - 260) <= 4, `Ctrl+Shift+C must not scroll to bottom: ${JSON.stringify(await scrollState())}`);
+
+          // 5. Terminal DSR query reply (\x1b[6n -> CPR) while scrolled up must NOT scroll to bottom.
+          const beforeDSR = await wireSummary();
+          await control({ writeLive: "\u001b[6n" });
+          const dsrDeadline = Date.now() + 5000;
+          let afterDSR = beforeDSR;
+          while (Date.now() < dsrDeadline) {
+            afterDSR = await wireSummary();
+            if (/\u001b\[\d+;\d+R/.test(afterDSR.inputs.slice(beforeDSR.inputs.length))) break;
+            await page.waitForTimeout(25);
+          }
+          assert.match(afterDSR.inputs.slice(beforeDSR.inputs.length), /\u001b\[\d+;\d+R/, "DSR CPR reply emitted");
+          assert.ok(Math.abs((await scrollState()).top - 260) <= 4, `DSR CPR reply must not scroll to bottom: ${JSON.stringify(await scrollState())}`);
+
+          // 6. Mouse tracking click on partially visible live screen while scrolled up must NOT jump to bottom.
+          const scrolledNearTail = await page.evaluate(() => {
+            const vp = document.querySelector(".persea-unified-scroll");
+            const target = Math.max(0, Math.round(vp.scrollHeight - vp.clientHeight - 240));
+            vp.scrollTop = target;
+            return target;
+          });
+          await page.waitForTimeout(120);
+          const hostBox = await page.locator(".persea-unified-xterm").boundingBox();
+          const beforeMouse = await wireSummary();
+          await page.mouse.click(hostBox.x + 50, hostBox.y + 30);
+          await page.waitForTimeout(120);
+          const afterMouse = await wireSummary();
+          assert.match(afterMouse.inputs.slice(beforeMouse.inputs.length), /\u001b\[<\d+;\d+;\d+[Mm]/, "SGR mouse click emitted");
+          assert.ok(Math.abs((await scrollState()).top - scrolledNearTail) <= 4, `mouse tracking click must not scroll to bottom: ${JSON.stringify(await scrollState())}`);
+
+          // 7. Scrolling up inside Select overlay and clicking Copy preserves the scrolled position on exit.
+          await page.evaluate(() => {
+            const vp = document.querySelector(".persea-unified-scroll");
+            vp.scrollTop = vp.scrollHeight;
+          });
+          await page.waitForTimeout(120);
+          await enter();
+          await page.evaluate(() => {
+            const sb = document.querySelector(".persea-unified-select__body");
+            sb.scrollTop = 240;
+            const rows = [...sb.querySelectorAll(".persea-unified-select__row")];
+            const visibleRow = rows.find((r) => {
+              const b = r.getBoundingClientRect();
+              const s = sb.getBoundingClientRect();
+              return b.top >= s.top + 20 && b.bottom <= s.bottom - 20 && r.textContent.trim().length > 0;
+            }) || rows[0];
+            const range = document.createRange();
+            range.selectNodeContents(visibleRow);
+            const sel = window.getSelection();
+            sel.removeAllRanges();
+            sel.addRange(range);
+            document.dispatchEvent(new Event("selectionchange"));
+          });
+          await page.waitForTimeout(120);
+          await page.locator('[data-paste-state="copy"]').click();
+          await overlay.waitFor({ state: "hidden" });
+          await page.waitForTimeout(150);
+          assert.ok(Math.abs((await scrollState()).top - 240) <= 6, `Select-mode Copy must preserve scrolled position: ${JSON.stringify(await scrollState())}`);
+
+          // 8. Genuine keyboard typing while scrolled up still snaps back to the live prompt.
+          const beforeKey = await wireSummary();
+          await page.locator(".xterm-helper-textarea").focus();
+          await page.keyboard.type("z");
+          const keyDeadline = Date.now() + 5000;
+          while (Date.now() < keyDeadline) {
+            if ((await wireSummary()).inputs.slice(beforeKey.inputs.length).includes("z")) break;
+            await page.waitForTimeout(25);
+          }
+          await page.waitForTimeout(120);
+          const afterTypeState = await scrollState();
+          assert.ok(afterTypeState.max - afterTypeState.top <= 4, `genuine typing must snap to live tail: ${JSON.stringify(afterTypeState)}`);
+          assert.equal((await wireSummary()).resizes, resizesBefore, "copy/focus/select scroll checks emitted zero RESIZE_REQUEST");
+        }
+
         assert.deepEqual(consoleMessages, [], "browser console was not clean");
         console.log(`PASS selection input ${engine}/${shape.name}`);
       } finally { await context.close(); }

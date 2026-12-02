@@ -90,11 +90,15 @@ changing `terminal.rows`.
   immediately above it. No second VT parser or separate text store is created.
 - **Seamless scroll and selection:** Native scrolling flows continuously across
   the history/live boundary and preserves reading anchors as older rows evict.
-  Desktop drag selection, double/triple-click selection, and rich-text HTML copy
-  span both history and live rows without transmitting mouse-reporting sequences
-  to live programs when clicking history rows. Mobile touch scroll and
-  long-press **Select** entry cover history rows and preserve the exact visible
-  scroll pixel offset when entering frozen selection mode.
+  Desktop drag selection, double/triple-click selection, 4-quadrant `Shift+Click`
+  selection extension, `Ctrl+Shift+C`, and rich-text HTML copy span both history
+  and live rows without transmitting mouse-reporting sequences to live programs
+  when clicking history rows. Copying, switching focus (`DECSET 1004` focus
+  in/out), mouse tracking reports, and automated terminal query replies never
+  yank a scrolled-up viewport back to the bottom; genuine keyboard input still
+  snaps back to the live prompt. Mobile touch scroll and long-press **Select**
+  entry cover history rows and preserve the exact visible scroll offset both
+  when entering and when exiting frozen selection mode.
 - **Alternate-screen isolation:** Full-screen alternate-screen applications
   never display normal-screen scrollback above them; the backdrop is hidden and
   the viewport stays strictly boxed at the committed `cols × rows` geometry.

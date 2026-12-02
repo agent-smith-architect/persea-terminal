@@ -266,6 +266,7 @@ class CellView implements WorkspaceCell {
     this.dragGrip.type = "button";
     this.dragGrip.tabIndex = -1;
     this.dragGrip.title = "Drag to move or dock pane";
+    this.dragGrip.setAttribute("aria-label", "Drag to move or dock pane");
     this.dragGrip.addEventListener("pointerdown", (event) => onGripPointerDown(this.currentKey, event));
     this.header.tabIndex = 0;
     this.header.setAttribute("aria-label", `Focus pane ${session.name}`);

@@ -4,6 +4,23 @@ Notable user-facing changes are recorded here. Releases use [Semantic Versioning
 
 ## Unreleased
 
+## 0.1.38 — 2026-12-02
+
+### Fixed
+
+- **Scroll-stable copy, focus, protocol replies, and Select-mode exit:**
+  - Stopped `xterm.onData` and `xterm.onBinary` from unconditionally snapping a scrolled-up viewport back to the bottom on non-typing terminal traffic (`DECSET 1004` focus-in/focus-out `\x1b[I`/`\x1b[O`, SGR/X10/URXVT/binary mouse tracking reports, and automated terminal query replies such as DA1/DA2, DSR/CPR, DECRQM, XTWINOPS, OSC color replies, and DECRQSS) or on refused/sealed input, while keeping synchronous physical keystrokes (`onKey`) and user paste/typing snapping cleanly to the live prompt. Copying scrolled-up text and switching windows, menus, or workspace panes no longer jumps back to the bottom.
+  - Preserved `Select` overlay scroll position back onto the live terminal viewport when exiting frozen selection mode after copying or dismissing (while continuing to follow the live tail when the operator started and stayed at the bottom).
+  - Added desktop `Ctrl+Shift+C` rich+plain copy when a terminal selection is active (with zero scroll jump and zero terminal input), wired native `copy` events for Reader Split selections and standalone non-editable focus targets, hardened cross-boundary `Shift+Click` extension after live→history drags, and set `overflow-anchor: none` on `.persea-unified-scroll` and `.persea-unified-reader__scroll`.
+- **Workspace UI polish:**
+  - Tucked transient toasts inside workspace cells near the top edge of the pane rather than floating mid-output below the folded cell header.
+  - Widened `.ws-workspace-switcher__trigger` so `Scratch workspace [Unsaved] ▾` displays untruncated on desktop screens.
+  - Refined spacing between the active-pane indicator dot and the docking drag grip (`⋮⋮`) and added an explicit `aria-label` on the grip.
+
+### Documentation
+
+- Updated `README.md`, `ui/scrollback.md`, and refreshed `docs/images/workspace-desktop.png` and `docs/images/switcher-light-desktop.png` to reflect fluid workspaces, scratch promotion, docking, Reader Split, and scroll-stable copy ergonomics.
+
 ## 0.1.37 — 2026-12-02
 
 ### Added
