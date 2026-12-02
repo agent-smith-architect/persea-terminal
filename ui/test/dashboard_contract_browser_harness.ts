@@ -44,6 +44,7 @@ async function dashboardRefreshPersistence(): Promise<Record<string, unknown>> {
     initial.dispatchEvent(new Event("input"));
     initial.focus(); initial.setSelectionRange(2, 8);
     const originalScope = new URLSearchParams(new URL(initialLink.href).hash.slice(1)).get("draft_scope");
+    inventory.realms[0].servers[0].sessions[0].name = "renamed-session";
     inventory.realms[0].servers[0].sessions[0].handles.control = "refreshed-control-handle";
     await dashboard.refresh("manual");
     const refreshed = host.querySelector<HTMLInputElement>('.alias-editor input[name="display_alias"]');
@@ -56,6 +57,8 @@ async function dashboardRefreshPersistence(): Promise<Record<string, unknown>> {
       sameOpenAction: links[0] === initialLink, originalScope,
       linkScopes: fragments.map(fragment => fragment.get("draft_scope")),
       linkHandles: fragments.map(fragment => fragment.get("handle")),
+      linkAdopts: fragments.map(fragment => fragment.get("adopt")),
+      linkNames: fragments.map(fragment => fragment.get("name")),
       linkHistories: fragments.map(fragment => fragment.get("history")),
       legacyControls: host.querySelectorAll('select[name="history"], .session-legacy, .session-detail-actions').length,
     };

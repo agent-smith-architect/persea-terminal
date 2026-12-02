@@ -35,7 +35,12 @@ async function main() {
       assert((await tab.waitUntil(state => state.harness)).state, "Dashboard harness unavailable");
       const dashboard = await tab.evaluate("window.dashboard_contract.dashboardRefreshPersistence()");
       assert(dashboard.inventoryReads === 2 && dashboard.aliasDraft === "Unsaved dashboard alias" && dashboard.sameEditor && dashboard.focused && dashboard.selection.join(",") === "2,8", "dashboard refresh lost the alias draft, focus, or text selection");
-      assert(dashboard.sameOpenAction && dashboard.originalScope && dashboard.linkScopes.length === 1 && dashboard.linkScopes[0] === dashboard.originalScope && dashboard.linkHandles[0] === "refreshed-control-handle", "dashboard refresh lost its session identity or retained a stale Open handle");
+      assert(
+        dashboard.sameOpenAction && dashboard.originalScope && dashboard.linkScopes.length === 1
+        && dashboard.linkScopes[0] === dashboard.originalScope
+        && dashboard.linkHandles[0] === null && dashboard.linkAdopts[0] === "1" && dashboard.linkNames[0] === "renamed-session",
+        "dashboard refresh lost its session identity, leaked a capability handle, or failed to refresh the handle-free Open link",
+      );
       assert(dashboard.linkHistories.length === 1 && dashboard.linkHistories[0] === "1000" && dashboard.legacyControls === 0, "dashboard unified scrollback default was lost or removed legacy controls reappeared");
       assert(tab.console.length === 0, "browser console not clean: " + JSON.stringify(tab.console));
     }

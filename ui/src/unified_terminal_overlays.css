@@ -362,6 +362,7 @@
   gap: 0.3rem;
   margin-bottom: 0.35rem;
 }
+.persea-session-switcher__modes[hidden] { display: none; }
 .persea-unified-toolbar .persea-session-switcher button.persea-session-switcher__mode {
   box-sizing: border-box;
   min-height: 44px;
@@ -809,11 +810,14 @@
 .persea-unified-identity__facts { padding-top: 0.35rem; max-height: 25dvh; overflow: auto; }
 .persea-unified-identity__session-status:empty { display: none; }
 .persea-unified-identity__sessions { display: flex; flex-direction: column; min-height: 9rem; }
+.persea-unified-identity__sessions:has(.persea-session-switcher__modes:not([hidden])) { min-height: 12.5rem; }
 .persea-unified-identity__sessions > div { display: flex; flex-direction: column; min-height: 0; }
 .persea-unified-identity__dashboard-icon { color: var(--persea-accent, #9cc9f2); font-size: 1rem; line-height: 1; }
 .persea-unified-identity__sessions .persea-session-switcher { display: flex; flex-direction: column; min-height: 0; }
+.persea-unified-identity__sessions .persea-session-switcher__modes { flex: 0 0 auto; }
 .persea-unified-identity__sessions .persea-session-switcher__controls { flex: 0 0 auto; }
-.persea-unified-identity__sessions .persea-session-switcher__list { min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
+.persea-unified-identity__sessions .persea-session-switcher__list,
+.persea-unified-identity__sessions .persea-session-switcher__workspaces { min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
 
 /* Transient, non-blocking notices — same posture as the refusal strip,
    including its place below a typing-paused notice. */
