@@ -1,6 +1,6 @@
 import type { IBufferRange, Terminal } from "@xterm/xterm";
 import { TerminalHistoryBackdrop } from "./terminal_history_backdrop";
-import { extractNormalBufferRangeRichCopy } from "./terminal_rich_copy";
+import { extractNormalBufferRangeRichCopy, type RichCopyPayload } from "./terminal_rich_copy";
 import { bindTapActivation } from "./tap_activation";
 
 export type ReaderSplitOrientation = "top" | "left";
@@ -411,12 +411,16 @@ export class TerminalReaderSplit {
     this.syncCopyButton();
   }
 
-  async copySelection(): Promise<boolean> {
-    if (!this.openState || this.options.isClosed()) return false;
+  extractSelectionRichCopy(): RichCopyPayload | undefined {
+    if (!this.openState || this.options.isClosed()) return undefined;
     const state = this.options.getSyncState() ?? this.lastSyncState;
     const range = this.currentBufferRange();
-    if (!state || !range) return false;
-    const payload = extractNormalBufferRangeRichCopy(state.terminal, range, state.fontSizePx);
+    if (!state || !range) return undefined;
+    return extractNormalBufferRangeRichCopy(state.terminal, range, state.fontSizePx);
+  }
+
+  async copySelection(): Promise<boolean> {
+    const payload = this.extractSelectionRichCopy();
     if (!payload) return false;
     const copied = await this.options.copyRich(payload.plain, payload.html);
     if (copied && !this.options.isClosed()) {

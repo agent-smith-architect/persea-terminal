@@ -6,13 +6,13 @@ Run Persea Terminal on your Linux devbox and reach your shells, editors, builds,
 and coding agents from a laptop, tablet, or phone. Your work stays on the devbox
 when you close the browser or lose your connection.
 
-<img src="docs/images/workspace-desktop.png" alt="A three-pane workspace showing a Go test run, live HTTP logs, and a coding-agent review side by side" width="100%">
+<img src="docs/images/workspace-desktop.png" alt="A three-pane workspace with header workspace switcher, drag-to-dock pane grips, and unlocked dividers showing a Go test run, live HTTP logs, and a coding-agent review side by side" width="100%">
 
-- **Keep sessions together.** Arrange up to six terminals in saved multi-pane [workspaces](ui/workspaces.md) with one-click session checkboxes, starter layout presets, inline editing from the dashboard or live grid, pane maximize, and quick switching.
-- **Never disturb your tmux workflow.** Native tmux clients can stay attached. Opening a browser or adjusting panes never resizes tmux; shorter grids automatically fill tall desktop or phone viewports with retained normal-screen scrollback without mutating session geometry, and copying output writes adaptive rich HTML and plain text.
+- **Keep sessions together.** Arrange up to six terminals in saved or instant scratch multi-pane [workspaces](ui/workspaces.md): split straight out of any desktop terminal with zero reconnect and save with one click, drag panes into 5-zone splits or swaps, resize unlocked desktop dividers with per-device weights and Undo, switch workspaces without dropping shared sockets, or open an in-pane **Reader Split** to read scrollback alongside live output with no extra connection.
+- **Never disturb your tmux workflow.** Native tmux clients can stay attached. Opening a browser, dragging dividers, docking panes, or toggling Reader Split never resizes tmux (opt-in **Fit width** chips let you refit only when you ask); shorter grids fill tall viewports with retained normal-screen scrollback, copying stays scroll-stable across focus and protocol events and writes portable monospace rich HTML and plain text, and `Shift+Click` selection spans history and live rows.
 - **Pick up where you left off.** Reconnect restores retained output over compressed incremental catch-up and recovers automatically from session-broker restarts; uncertain input is never replayed.
 - **Share text, images, and files across devices.** A built-in [shared clipboard](ui/clipboard.md) supports direct device paste, expiring text and image clips, OSC 52 copies, and temporary composer file/document/image staging (`⊕` picker, `Cmd/Ctrl+V`, or drag and drop) with TTL hints.
-- **Work smoothly from a phone or laptop.** A touch-ready text composer, customizable [terminal key bar](ui/KEYBOARD_CONTROLS.md), eight dark and light themes, and an in-terminal session switcher sorted by latest output with on-demand ANSI previews keep everyday work fast.
+- **Work smoothly from a phone or laptop.** A touch-ready text composer, customizable [terminal key bar](ui/KEYBOARD_CONTROLS.md), eight dark and light themes, an output-sorted `Sessions | Workspaces` switcher with inline ANSI previews and instant split buttons, handle-free new-tab links with safe read-only `observe` mirrors, and `Alt+Shift+F6` keyboard pane navigation keep everyday work fast.
 - **Coordinate with coding agents safely.** A built-in [Agent API and CLI](docs/agent-api.md) (`persea-terminal agent`) lets coding agents inspect workflows and sessions, read snapshots, wait for prompts, and send guarded input inside your existing security boundary — with human-wins takeover and browser-only protection locks, and no extra daemon or MCP server.
 
 <table>
@@ -30,8 +30,8 @@ when you close the browser or lose your connection.
 <summary>More views: Light theme &amp; inline previews, Workspaces, and shared Clipboard</summary>
 <br>
 <p align="center">
-  <img src="docs/images/switcher-light-desktop.png" alt="A terminal in the Rosé Pine Dawn light theme with the session switcher open, sorted by latest output, and an inline ANSI preview expanded for Service logs" width="100%"><br>
-  <em>Rosé Pine Dawn light theme with the output-sorted session switcher and on-demand inline ANSI preview</em>
+  <img src="docs/images/switcher-light-desktop.png" alt="A terminal in the Rosé Pine Dawn light theme with the Sessions and Workspaces switcher open, sorted by latest output, showing one-click Split right and Split below buttons and an inline ANSI preview expanded for Service logs" width="100%"><br>
+  <em>Rosé Pine Dawn light theme with the output-sorted Sessions | Workspaces switcher, one-click split promotion, and inline ANSI preview</em>
 </p>
 <table>
   <tr>
