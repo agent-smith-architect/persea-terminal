@@ -362,9 +362,12 @@ for (const [recovering, expected] of [[true, 1], [false, 0]] as const) {
   Object.setPrototypeOf(fields, UnifiedPaneController.prototype);
   const controller = fields as unknown as UnifiedPaneController;
   controller.suspend();
-  assert.equal(detaches.join(","), "page_hidden", "entering the back/forward cache did not detach the pane");
+  if (recovering) controller.suspend();
+  assert.equal(detaches.join(","), "page_hidden", "idempotent suspend must detach once when already suspended");
+  assert.equal(controller.isSuspended(), recovering, "isSuspended must reflect whether resume will reattach");
   controller.resume();
   controller.resume();
+  assert.equal(controller.isSuspended(), false, "resume must clear suspended state");
   assert.equal(attaches, expected, recovering ? "a recovering pane was not reattached exactly once" : "a pane stopped with a notice was reattached on restore");
 }
 

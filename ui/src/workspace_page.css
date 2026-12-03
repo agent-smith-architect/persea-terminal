@@ -11,18 +11,25 @@ body.ws-document {
 .ws-layout-host { grid-row: 3; min-width: 0; min-height: 0; overflow: hidden; }
 .ws-layout-host:only-child { grid-row: 1 / -1; }
 
-/* Workspace top bar: workspace switcher trigger, space-permitting quick links,
- * compact pane switcher pills, Maximize, Edit, Dashboard. */
+/* Workspace top bar: workspace identity cluster (switcher + Edit / Save),
+ * space-permitting quick links, compact pane switcher pills, contextual actions, Dashboard. */
 .ws-workspace-header {
   grid-row: 1;
   box-sizing: border-box;
   display: flex;
   align-items: center;
-  gap: .5rem;
-  min-height: 44px;
-  padding: .3rem .65rem;
+  gap: .4rem;
+  min-height: var(--ws-bar-h, 36px);
+  padding: .18rem .55rem;
   border-bottom: 1px solid var(--ws-border);
   background: var(--ws-surface);
+}
+.ws-workspace-identity {
+  flex: 0 1 auto;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: .25rem;
 }
 .ws-workspace-heading {
   flex: 0 1 auto;
@@ -32,17 +39,44 @@ body.ws-document {
   align-items: center;
 }
 .ws-workspace-header button.ws-workspace-switcher__trigger {
-  max-width: min(20rem, 36vw);
-  padding: .2rem .55rem;
+  max-width: min(18rem, 32vw);
+  min-height: 28px;
+  padding: .12rem .45rem;
   border-color: transparent;
   background: transparent;
-  font-size: .92rem;
+  font-size: .84rem;
   font-weight: 650;
 }
 .ws-workspace-header button.ws-workspace-switcher__trigger:hover,
 .ws-workspace-header button.ws-workspace-switcher__trigger[aria-expanded="true"] {
   border-color: var(--ws-border-strong);
   background: var(--ws-chrome);
+}
+.ws-workspace-header button.ws-workspace-edit {
+  min-height: 26px;
+  padding: .12rem .45rem;
+  border-color: transparent;
+  background: transparent;
+  color: var(--ws-muted);
+  font-size: .76rem;
+  font-weight: 550;
+}
+.ws-workspace-header button.ws-workspace-edit:hover:not(:disabled) {
+  color: var(--ws-fg);
+  border-color: var(--ws-border-strong);
+  background: var(--ws-chrome);
+}
+.ws-workspace-header button.ws-workspace-edit[aria-expanded="true"] {
+  color: var(--ws-fg);
+  border-color: var(--ws-accent);
+  background: color-mix(in srgb, var(--ws-accent) 16%, var(--ws-chrome));
+}
+.ws-workspace-edit__icon {
+  display: block;
+  flex: 0 0 auto;
+}
+@media (max-width: 1020px) {
+  .ws-workspace-edit__label { display: none; }
 }
 .ws-workspace-title {
   flex: 0 1 auto;
@@ -85,12 +119,12 @@ body.ws-document {
 }
 .ws-workspace-header a.ws-workspace-quick-link {
   max-width: 8.5rem;
-  min-height: 28px;
-  padding: .15rem .5rem;
+  min-height: 26px;
+  padding: .1rem .45rem;
   border-color: var(--ws-border);
   background: var(--ws-bg);
   color: var(--ws-muted);
-  font-size: .76rem;
+  font-size: .74rem;
   font-weight: 550;
 }
 .ws-workspace-header a.ws-workspace-quick-link:hover {
@@ -124,8 +158,8 @@ body.ws-document {
 /* Workspace switcher popover: positioned below the header without shifting layout. */
 .ws-workspace-switcher__menu {
   position: absolute;
-  top: calc(44px + 4px);
-  left: .65rem;
+  top: calc(var(--ws-bar-h, 36px) + 4px);
+  left: .55rem;
   z-index: 25;
   box-sizing: border-box;
   width: min(23rem, calc(100vw - 1.3rem));
@@ -212,7 +246,8 @@ body.ws-document {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.ws-workspace-switcher__current-tag {
+.ws-workspace-switcher__current-tag,
+.ws-workspace-switcher__warm-tag {
   flex: 0 0 auto;
   margin-left: auto;
   padding: .05rem .38rem;
@@ -222,6 +257,44 @@ body.ws-document {
   font-size: .66rem;
   font-weight: 650;
 }
+.ws-workspace-switcher__warm-tag {
+  background: var(--ws-ok-bg);
+  color: var(--ws-ok-fg);
+  border: 1px solid var(--ws-ok-border);
+}
+.ws-workspace-switcher__warm-tag[data-ws-pool="cool"] {
+  background: var(--ws-chrome);
+  color: var(--ws-muted);
+  border-color: var(--ws-border-strong);
+}
+.ws-workspace-switcher__row {
+  display: flex;
+  align-items: stretch;
+  gap: .25rem;
+}
+.ws-workspace-switcher__row > .ws-workspace-switcher__item {
+  flex: 1 1 auto;
+}
+.ws-workspace-switcher__sleep {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 28px;
+  padding: 0 .35rem;
+  border: 1px solid var(--ws-border);
+  border-radius: .45rem;
+  background: var(--ws-bg);
+  color: var(--ws-muted);
+  font: 600 .8rem/1 system-ui, sans-serif;
+  cursor: pointer;
+}
+.ws-workspace-switcher__sleep:hover {
+  border-color: var(--ws-danger-border);
+  color: var(--ws-danger-fg);
+  background: var(--ws-danger-bg);
+}
+.ws-workspace-switcher__sleep:focus-visible { outline: 2px solid var(--ws-accent); outline-offset: 2px; }
 .ws-workspace-switcher__meta {
   min-width: 0;
   overflow: hidden;
@@ -259,22 +332,22 @@ body.ws-document {
 .ws-workspace-switcher__new-scratch:hover { border-color: var(--ws-accent); color: var(--ws-accent); }
 .ws-workspace-switcher__new-scratch:focus-visible { outline: 2px solid var(--ws-accent); outline-offset: 2px; }
 .ws-workspace-header__spacer { flex: 1 1 auto; min-width: .25rem; }
-.ws-workspace-header__actions { display: flex; flex: 0 0 auto; align-items: center; gap: .4rem; }
+.ws-workspace-header__actions { display: flex; flex: 0 0 auto; align-items: center; gap: .35rem; }
 .ws-workspace-header button,
 .ws-workspace-header a {
   box-sizing: border-box;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: .35rem;
-  min-height: 32px;
+  gap: .3rem;
+  min-height: 28px;
   border: 1px solid var(--ws-border-strong);
-  border-radius: .45rem;
-  padding: .25rem .65rem;
+  border-radius: .38rem;
+  padding: .15rem .5rem;
   color: var(--ws-fg);
   background: var(--ws-chrome);
   font: inherit;
-  font-size: .82rem;
+  font-size: .78rem;
   font-weight: 550;
   text-decoration: none;
   cursor: pointer;
@@ -333,14 +406,14 @@ body.ws-document {
 .ws-pane-picker[hidden] { display: none; }
 .ws-pane-pill {
   flex: 0 1 auto;
-  max-width: 13rem;
-  min-height: 30px;
-  padding: .2rem .55rem;
+  max-width: 12.5rem;
+  min-height: 26px;
+  padding: .12rem .5rem;
   border: 1px solid var(--ws-border);
   border-radius: 999px;
   background: var(--ws-bg);
   color: var(--ws-muted);
-  font-size: .78rem;
+  font-size: .75rem;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -350,6 +423,9 @@ body.ws-document {
   background: color-mix(in srgb, var(--ws-accent) 15%, var(--ws-chrome));
   color: var(--ws-fg);
   font-weight: 650;
+}
+.ws-pane-pill[data-ws-zoomed="true"] {
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--ws-accent) 55%, transparent);
 }
 .ws-pane-pill__dot {
   flex: 0 0 6px;
@@ -393,20 +469,34 @@ body.ws-document {
 }
 .ws-pane-single-label[hidden] { display: none; }
 
-/* Compact non-modal visual workspace editor drawer. */
+/* Non-modal floating workspace editor overlay on desktop (zero terminal refit
+ * on open/close; leaves ~70% of live panes visible and interactive for divider
+ * drags); switches back to an in-flow top drawer on coarse touch devices. */
 .ws-editor {
-  grid-row: 2;
+  position: absolute;
+  top: calc(var(--ws-bar-h, 36px) + 4px);
+  left: .55rem;
+  z-index: 24;
   box-sizing: border-box;
   display: grid;
   grid-template-columns: minmax(0, 1fr);
-  gap: .65rem;
-  max-height: min(44dvh, 27rem);
-  padding: .75rem .85rem;
+  gap: .6rem;
+  width: min(25rem, calc(100vw - 1.1rem));
+  max-height: min(72dvh, 38rem);
+  padding: .7rem .8rem;
   overflow: auto;
-  border-bottom: 1px solid var(--ws-border-strong);
+  border: 1px solid var(--ws-border-strong);
+  border-radius: .6rem;
   background: var(--ws-surface);
+  box-shadow: 0 14px 36px rgb(0 0 0 / 45%);
 }
 .ws-editor[hidden] { display: none; }
+.ws-editor__overview {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: .6rem;
+  align-items: start;
+}
 .ws-editor__bar {
   display: flex;
   flex-wrap: wrap;
@@ -454,12 +544,6 @@ body.ws-document {
 }
 .ws-editor__cancel,
 .ws-editor__remove { color: var(--ws-danger-fg) !important; }
-.ws-editor__overview {
-  display: grid;
-  grid-template-columns: minmax(12rem, 18rem) minmax(0, 1fr);
-  gap: .65rem;
-  align-items: start;
-}
 .ws-editor__diagram-box {
   display: grid;
   gap: .35rem;
@@ -775,10 +859,25 @@ body.ws-document {
 }
 
 @media (pointer: coarse) {
+  .ws-editor {
+    position: static;
+    grid-row: 2;
+    width: auto;
+    max-height: min(44dvh, 27rem);
+    border: 0;
+    border-bottom: 1px solid var(--ws-border-strong);
+    border-radius: 0;
+    box-shadow: none;
+  }
+  .ws-editor__overview {
+    grid-template-columns: minmax(12rem, 18rem) minmax(0, 1fr);
+  }
   .ws-workspace-header button,
   .ws-workspace-header a,
+  .ws-workspace-header button.ws-workspace-switcher__trigger,
+  .ws-workspace-header button.ws-workspace-edit,
   .ws-workspace-switcher__new-scratch,
   .ws-editor button,
   .ws-editor__input,
-  .ws-editor__select { min-height: 44px; }
+  .ws-editor__select { height: auto; min-height: 44px; min-width: 44px; }
 }

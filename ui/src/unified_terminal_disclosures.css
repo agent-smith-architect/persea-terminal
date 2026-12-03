@@ -200,11 +200,31 @@
   margin: 0;
 }
 
-@media (pointer: fine) {
+@media (pointer: fine), (pointer: none) {
+  .persea-unified-toolbar {
+    padding: 0.25rem 0.55rem;
+  }
+  .persea-unified-toolbar button.persea-unified-tag {
+    min-height: 30px;
+    height: 30px;
+    padding: 0.15rem 0.5rem;
+  }
   .persea-unified-toolbar__controls > button {
-    min-height: 36px !important;
-    height: 36px;
-    padding-block: 0.25rem;
+    min-height: 30px !important;
+    height: 30px;
+    padding-block: 0.15rem;
+  }
+  .ws-cell .ws-cell__mount .persea-unified-toolbar__controls > button {
+    min-height: 24px !important;
+    height: 24px;
+    min-width: 28px;
+    padding-block: 0.08rem;
+    font-size: 0.72rem;
+  }
+  .ws-cell .ws-cell__mount .persea-unified-toolbar button.persea-unified-tag {
+    min-height: 24px;
+    height: 24px;
+    padding: 0.08rem 0.42rem;
   }
 }
 

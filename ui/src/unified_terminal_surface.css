@@ -171,6 +171,8 @@
   font: 600 0.74rem/1.1 system-ui, sans-serif;
   cursor: pointer;
 }
+.persea-unified-fit-chip__action { padding: 0.15rem 0.35rem; }
+.persea-unified-fit-chip__dismiss { min-width: 24px; padding: 0.1rem 0.3rem; opacity: 0.78; }
 @media (pointer: coarse) {
   .persea-unified-fit-chip__action,
   .persea-unified-fit-chip__dismiss,
@@ -179,8 +181,6 @@
     min-width: 44px;
   }
 }
-.persea-unified-fit-chip__action { padding: 0.15rem 0.35rem; }
-.persea-unified-fit-chip__dismiss { min-width: 24px; padding: 0.1rem 0.3rem; opacity: 0.78; }
 .persea-unified-fit-chip__action:hover,
 .persea-unified-fit-chip__dismiss:hover { background: color-mix(in srgb, var(--persea-accent, #8fc7ff) 22%, transparent); opacity: 1; }
 .persea-unified-fit-chip__action:focus-visible,

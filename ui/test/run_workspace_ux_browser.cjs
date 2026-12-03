@@ -250,20 +250,27 @@ async function main() {
       assert.ok(ws02Combined.includes("hello-ws02"), `ws02 did not receive typed text: ${JSON.stringify(ws02Combined)}`);
       assert.ok(ws02Combined.includes("\x1b[1;4D"), "unreserved Alt+Shift+ArrowLeft must still reach terminal");
 
-      // Maximize ws02 -> ws01 hidden, zero RESIZE_REQUEST, zero workspace chrome [style]
+      // Maximize ws02 via its per-pane .ws-cell__zoom button -> ws01 hidden, top-bar Restore grid appears contextually, zero RESIZE_REQUEST, zero workspace chrome [style]
       const beforeZoomAtts = afterTyping.attachments.filter((a) => a.live).map((a) => [a.session, a.id]);
-      await page.locator(".ws-workspace-zoom").click();
+      assert.equal(await page.locator(".ws-workspace-zoom").isHidden(), true, "desktop top-bar Maximize must be hidden when unzoomed");
+      await page.locator('.ws-cell[data-ws-session="ws02"] .ws-cell__zoom').click();
       const zoomedState = await page.evaluate(() => ({
         rootZoomed: document.querySelector(".ws-root")?.dataset.wsZoomed,
+        btnHidden: document.querySelector(".ws-workspace-zoom")?.hidden,
         btnText: document.querySelector(".ws-workspace-zoom")?.textContent,
         btnPressed: document.querySelector(".ws-workspace-zoom")?.getAttribute("aria-pressed"),
+        cellBtnPressed: document.querySelector('.ws-cell[data-ws-session="ws02"] .ws-cell__zoom')?.getAttribute("aria-pressed"),
+        pillZoomed: document.querySelector('.ws-pane-pill[data-ws-session="ws02"]')?.dataset.wsZoomed,
         ws01Display: getComputedStyle(document.querySelector('.ws-cell[data-ws-session="ws01"]')).display,
         ws02Display: getComputedStyle(document.querySelector('.ws-cell[data-ws-session="ws02"]')).display,
-        wsChromeStyles: [...document.querySelectorAll(".ws-workspace-header, .ws-workspace-header *, .ws-root > .ws-split, .ws-divider, .ws-cell, .ws-cell__header")].filter((n) => n.hasAttribute("style")).length,
+        wsChromeStyles: [...document.querySelectorAll(".ws-workspace-header, .ws-workspace-header *, .ws-root > .ws-split, .ws-divider, .ws-cell, .ws-cell__header, .ws-cell__zoom")].filter((n) => n.hasAttribute("style")).length,
       }));
       assert.equal(zoomedState.rootZoomed, "true");
+      assert.equal(zoomedState.btnHidden, false);
       assert.equal(zoomedState.btnText, "Restore grid");
       assert.equal(zoomedState.btnPressed, "true");
+      assert.equal(zoomedState.cellBtnPressed, "true");
+      assert.equal(zoomedState.pillZoomed, "true");
       assert.equal(zoomedState.ws01Display, "none");
       assert.notEqual(zoomedState.ws02Display, "none");
       assert.equal(zoomedState.wsChromeStyles, 0);
@@ -273,6 +280,7 @@ async function main() {
       await page.waitForTimeout(120);
       await page.locator(".ws-workspace-zoom").click();
       await page.waitForFunction(() => (document.querySelector('.ws-cell[data-ws-session="ws01"]')?.textContent ?? "").includes("HIDDEN_SIBLING_MARKER_0125"));
+      assert.equal(await page.locator(".ws-workspace-zoom").isHidden(), true, "desktop top-bar Restore grid must hide again after restoring");
       const afterRestore = await snap();
       assert.ok(afterRestore.attachments.every((a) => a.resizes === 0), "Maximize/Restore must emit zero RESIZE_REQUEST");
       const afterZoomAtts = afterRestore.attachments.filter((a) => a.live).map((a) => [a.session, a.id]);
@@ -783,10 +791,19 @@ async function main() {
       assert.equal(afterWsSwitch.counters.refits, 0, "workspace switch must emit zero /api/session-refits");
       assert.ok(page.url().includes("#name=Beta"), `URL must update to Beta (${page.url()})`);
 
-      // Generation-guarded switch race: hold inventory so Alpha finishes late while Gamma wins cleanly!
+      // Generation-guarded non-blocking switch race: hold inventory for 450ms,
+      // switch Beta -> Alpha (renders Alpha synchronously from Cool Pool without
+      // waiting on the held inventory!), then immediately switch to Gamma:
+      // Gamma wins cleanly, ws05 restores from Cool Pool with its exact .xterm
+      // DOM node, and late superseded Alpha inventory never repaints or leaks sockets.
+      await page.evaluate(() => {
+        const x = document.querySelector('.ws-cell[data-ws-session="ws05"] .xterm');
+        if (x) x.dataset.wsPoolStamp = "ws05-pool";
+      });
       await control({ holdInventoryMs: 450 });
       await page.locator(".ws-workspace-switcher__trigger").click();
       await page.locator('.ws-workspace-switcher__item[data-ws-workspace="Alpha"]').click();
+      assert.equal(await page.locator(".ws-workspace-title").textContent(), "Alpha", "non-blocking switch must commit Alpha immediately without waiting for held inventory");
       await page.locator(".ws-workspace-switcher__trigger").click();
       await page.locator('.ws-workspace-switcher__item[data-ws-workspace="Gamma"]').click();
       await page.waitForFunction(() => document.querySelector(".ws-workspace-title")?.textContent === "Gamma"
@@ -795,8 +812,20 @@ async function main() {
       const afterRace = await snap();
       assert.equal(await page.locator(".ws-workspace-title").textContent(), "Gamma", "late superseded Alpha switch must never repaint Gamma");
       assert.ok(page.url().includes("#name=Gamma"), `late superseded Alpha switch must never rewrite Gamma URL (${page.url()})`);
-      assert.equal(afterRace.attachments.find((a) => a.session === "ws05" && a.live)?.id, ws05AttAfter.id, "Beta -> Gamma must reuse ws05's exact socket");
+      const ws05PoolStamp = await page.evaluate(() => document.querySelector('.ws-cell[data-ws-session="ws05"] .xterm')?.dataset.wsPoolStamp ?? "");
+      assert.equal(ws05PoolStamp, "ws05-pool", "Beta -> Alpha -> Gamma must restore ws05 from the Cool Pool with its exact xterm DOM");
+      const gammaWs05Id = afterRace.attachments.find((a) => a.session === "ws05" && a.live)?.id;
+      assert.ok(gammaWs05Id, "ws05 must be live in Gamma");
+      assert.equal(afterRace.attachments.filter((a) => a.live).length, 2, "superseded Alpha attach must never leak an extra live socket");
       assert.ok(afterRace.attachments.every((a) => a.resizes === 0) && afterRace.counters.refits === 0, "raced workspace switch must emit zero resize/refit");
+
+      // Direct overlapping switch Gamma -> Beta reuses ws05's EXACT live socket!
+      await page.locator(".ws-workspace-switcher__trigger").click();
+      await page.locator('.ws-workspace-switcher__item[data-ws-workspace="Beta"]').click();
+      await page.waitForFunction(() => document.querySelector(".ws-workspace-title")?.textContent === "Beta"
+        && document.querySelectorAll('.ws-cell[data-ws-state="live"] .xterm-rows').length === 2);
+      const afterDirectOverlap = await snap();
+      assert.equal(afterDirectOverlap.attachments.find((a) => a.session === "ws05" && a.live)?.id, gammaWs05Id, "direct Gamma -> Beta switch must reuse ws05's exact live socket");
 
       // Bare hashchange / browser Back tears down active panes and shows destination's honest landing card (zero auto-attach!).
       const socketsBeforeBack = (await snap()).counters.websockets;
@@ -1734,6 +1763,294 @@ async function main() {
       assert.equal(phoneSplits.visibleCount, 0, "phone posture on /terminal must show zero Split Right/Below promotion buttons");
       assert.deepEqual(phoneErrors, [], `Phone promotion gating errors: ${JSON.stringify(phoneErrors)}`);
       await phoneContext.close();
+    }
+
+    // --- 15. Desktop chrome tightening, LHS floating Edit (zero refit), per-pane
+    // maximize + pill double-click + 1-pane/coarse gating, and non-blocking Cool
+    // Pool workspace switching with real persea-resume. delta catch-up & scroll
+    // anchor preservation ---
+    {
+      await control({
+        reset: true,
+        sessions: ["ws01", "ws02", "ws03", "ws04"],
+        preferences: { theme: "tokyo-night", revision: 1, stored: true, available: true },
+        workspace: {
+          name: "AlphaPool",
+          tree: { kind: "split", direction: "row", weights: [50, 50], children: [leaf("ws01"), leaf("ws02")] },
+        },
+      });
+      await control({
+        workspace: {
+          name: "BetaPool",
+          tree: { kind: "split", direction: "row", weights: [50, 50], children: [leaf("ws03"), leaf("ws04")] },
+        },
+      });
+      await control({
+        workspace: {
+          name: "SoloPool",
+          tree: leaf("ws01"),
+        },
+      });
+      for (const name of ["ws01", "ws02", "ws03", "ws04"]) {
+        await control({ session: name, resumeSupported: true });
+      }
+      // Seed 120 lines on ws01 so it has substantial scrollback history.
+      const seedLines = Array.from({ length: 120 }, (_, i) => `ALPHA_HIST_LINE_${String(i + 1).padStart(3, "0")}`).join("\r\n");
+      await control({ session: "ws01", writeLive: seedLines });
+
+      const context = await browser.newContext(contextOptions({ viewport: { width: 1280, height: 800 } }));
+      const page = await context.newPage();
+      const errors = [];
+      page.on("pageerror", (e) => errors.push(String(e)));
+      page.on("console", (m) => { if (m.type() === "error") errors.push(m.text()); });
+
+      // 15a. Standalone desktop toolbar height check (<= 42px)
+      await page.goto(`${fixture.origin}/`);
+      await page.locator('#dashboard-sessions .session-card', { hasText: "ws01" }).locator("a.action-unified-open").click();
+      await page.waitForFunction(() => window.location.pathname === "/terminal"
+        && (document.querySelector(".xterm-rows")?.textContent ?? "").includes("fixture-live ws01"));
+      const standaloneBarH = await page.evaluate(() => document.querySelector(".persea-unified-toolbar")?.getBoundingClientRect().height ?? 999);
+      assert.ok(standaloneBarH <= 42.5, `desktop standalone toolbar must be <= 42px (got ${standaloneBarH}px)`);
+
+      // 15b. Open AlphaPool: check tightened header heights, LHS Edit placement, and non-refitting floating Edit overlay!
+      await page.goto(`${fixture.origin}/workspace?engine=unified-dev#name=AlphaPool`);
+      await page.locator(".ws-landing__open").click();
+      await page.waitForFunction(() => document.querySelectorAll('.ws-cell[data-ws-state="live"] .xterm-rows').length === 2
+        && (document.querySelector('.ws-cell[data-ws-session="ws01"]')?.textContent ?? "").includes("fixture-live ws01"));
+
+      const chromeMetrics = await page.evaluate(() => {
+        const header = document.querySelector(".ws-workspace-header");
+        const cellHeader = document.querySelector('.ws-cell[data-ws-state="live"] .ws-cell__header');
+        const identity = document.querySelector(".ws-workspace-identity");
+        const trigger = document.querySelector(".ws-workspace-switcher__trigger");
+        const edit = document.querySelector(".ws-workspace-edit");
+        return {
+          headerH: header?.getBoundingClientRect().height ?? 999,
+          cellHeaderH: cellHeader?.getBoundingClientRect().height ?? 999,
+          editInIdentity: Boolean(identity && edit && identity.contains(edit)),
+          triggerRight: trigger?.getBoundingClientRect().right ?? 0,
+          editLeft: edit?.getBoundingClientRect().left ?? 0,
+        };
+      });
+      assert.ok(chromeMetrics.headerH <= 38.5, `desktop workspace header must be <= 38px (got ${chromeMetrics.headerH}px)`);
+      assert.ok(chromeMetrics.cellHeaderH <= 34.5, `desktop pane header must be <= 34px (got ${chromeMetrics.cellHeaderH}px)`);
+      assert.equal(chromeMetrics.editInIdentity, true, "Edit button must live inside LHS .ws-workspace-identity cluster");
+      assert.ok(chromeMetrics.editLeft >= chromeMetrics.triggerRight - 1, `Edit button must sit beside switcher trigger on LHS (${JSON.stringify(chromeMetrics)})`);
+
+      // Measure terminal viewport & font before opening floating Edit overlay.
+      const beforeEditGeo = await page.evaluate(() => ({
+        hostH: document.querySelector(".ws-layout-host")?.getBoundingClientRect().height ?? 0,
+        ws01VpH: document.querySelector('.ws-cell[data-ws-session="ws01"] .persea-unified-scroll')?.clientHeight ?? 0,
+        ws01Font: getComputedStyle(document.querySelector('.ws-cell[data-ws-session="ws01"] .xterm')).fontSize,
+      }));
+      await page.locator(".ws-workspace-edit").click();
+      await page.locator(".ws-editor:not([hidden])").waitFor();
+      await page.waitForTimeout(80);
+      const duringEditGeo = await page.evaluate(() => ({
+        editorPos: getComputedStyle(document.querySelector(".ws-editor")).position,
+        hostH: document.querySelector(".ws-layout-host")?.getBoundingClientRect().height ?? 0,
+        ws01VpH: document.querySelector('.ws-cell[data-ws-session="ws01"] .persea-unified-scroll')?.clientHeight ?? 0,
+        ws01Font: getComputedStyle(document.querySelector('.ws-cell[data-ws-session="ws01"] .xterm')).fontSize,
+        zoomHiddenInEdit: getComputedStyle(document.querySelector('.ws-cell[data-ws-session="ws01"] .ws-cell__zoom')).display === "none",
+      }));
+      assert.equal(duringEditGeo.editorPos, "absolute", "desktop Edit overlay must float via position: absolute");
+      assert.equal(duringEditGeo.hostH, beforeEditGeo.hostH, "floating Edit overlay must not shrink .ws-layout-host");
+      assert.equal(duringEditGeo.ws01VpH, beforeEditGeo.ws01VpH, "floating Edit overlay must not change terminal scroll viewport height");
+      assert.equal(duringEditGeo.ws01Font, beforeEditGeo.ws01Font, "floating Edit overlay must not trigger terminal font refit");
+      assert.equal(duringEditGeo.zoomHiddenInEdit, true, "per-pane maximize icon must hide while Edit overlay is open");
+      // Clicking outside Edit (on ws02 pane) must NOT close the non-modal Edit overlay, so live dividers stay usable!
+      await page.locator('.ws-cell[data-ws-session="ws02"] .persea-unified-stage').click();
+      assert.equal(await page.locator(".ws-editor").isHidden(), false, "clicking outside floating Edit must keep it open for live divider interaction");
+      await page.locator(".ws-editor__cancel").click();
+      await page.waitForFunction(() => document.querySelector(".ws-editor")?.hidden === true);
+
+      // 15c. Per-pane maximize from UNFOCUSED pane (1 click focuses + maximizes), pane restore, and pill double-click!
+      await page.locator('.ws-pane-pill[data-ws-session="ws02"]').click();
+      assert.equal(await page.evaluate(() => document.querySelector('.ws-cell[data-ws-designated="true"]')?.dataset.wsSession), "ws02");
+      await page.locator('.ws-cell[data-ws-session="ws01"] .ws-cell__zoom').click();
+      const unfocusedZoom = await page.evaluate(() => ({
+        designated: document.querySelector('.ws-cell[data-ws-designated="true"]')?.dataset.wsSession,
+        rootZoomed: document.querySelector(".ws-root")?.dataset.wsZoomed,
+        ws02Display: getComputedStyle(document.querySelector('.ws-cell[data-ws-session="ws02"]')).display,
+        topRestoreVisible: document.querySelector(".ws-workspace-zoom")?.hidden === false,
+      }));
+      assert.equal(unfocusedZoom.designated, "ws01", "clicking unfocused pane maximize must designate ws01");
+      assert.equal(unfocusedZoom.rootZoomed, "true", "clicking unfocused pane maximize must zoom ws01");
+      assert.equal(unfocusedZoom.ws02Display, "none", "sibling ws02 must be hidden when ws01 is maximized");
+      assert.equal(unfocusedZoom.topRestoreVisible, true, "contextual top-bar Restore grid must appear while zoomed");
+      await page.locator('.ws-cell[data-ws-session="ws01"] .ws-cell__zoom').click();
+      assert.equal(await page.evaluate(() => document.querySelector(".ws-root")?.dataset.wsZoomed ?? ""), "", "clicking pane zoom button again must restore grid");
+      await page.locator('.ws-pane-pill[data-ws-session="ws02"]').dblclick();
+      assert.equal(await page.evaluate(() => document.querySelector(".ws-root")?.dataset.wsZoomed), "true", "double-clicking pane pill must maximize pane");
+      await page.locator('.ws-pane-pill[data-ws-session="ws02"]').dblclick();
+      assert.equal(await page.evaluate(() => document.querySelector(".ws-root")?.dataset.wsZoomed ?? ""), "", "double-clicking zoomed pane pill must restore grid");
+
+      // 15d. Scroll ws01 UP into history, stamp its .xterm DOM, swap panes (unsaved layout),
+      // switch AlphaPool -> BetaPool -> AlphaPool via Cool Pool with real persea-resume. delta catch-up!
+      await page.locator('.ws-pane-pill[data-ws-session="ws01"]').click();
+      const scrollBeforePark = await page.evaluate(() => {
+        const scroller = document.querySelector('.ws-cell[data-ws-session="ws01"] .persea-unified-scroll');
+        const xterm = document.querySelector('.ws-cell[data-ws-session="ws01"] .xterm');
+        if (!scroller || !xterm) return null;
+        xterm.dataset.wsCoolStamp = "alpha-ws01-cool";
+        const maxTop = scroller.scrollHeight - scroller.clientHeight;
+        const targetTop = Math.floor(maxTop * 0.45);
+        scroller.scrollTop = targetTop;
+        scroller.dispatchEvent(new Event("scroll"));
+        return { scrollTop: scroller.scrollTop, maxTop, targetTop };
+      });
+      assert.ok(scrollBeforePark && scrollBeforePark.maxTop > 200 && scrollBeforePark.scrollTop > 50,
+        `ws01 must have scrollable history positioned mid-scrollback (${JSON.stringify(scrollBeforePark)})`);
+      await page.waitForTimeout(80);
+
+      // Swap panes in AlphaPool via Alt+Shift+F6 -> S so AlphaPool has an unsaved layout [ws02, ws01].
+      await page.keyboard.press("Alt+Shift+F6");
+      await page.keyboard.press("s");
+      await page.waitForFunction(() => [...document.querySelectorAll(".ws-pane-pill")].map((p) => p.dataset.wsSession).join(",") === "ws02,ws01");
+
+      // Switch AlphaPool -> BetaPool: AlphaPool panes suspend immediately (releasing control leases!).
+      await page.locator(".ws-workspace-switcher__trigger").click();
+      await page.locator('.ws-workspace-switcher__item[data-ws-workspace="BetaPool"]').click();
+      await page.waitForFunction(() => document.querySelector(".ws-workspace-title")?.textContent === "BetaPool"
+        && document.querySelectorAll('.ws-cell[data-ws-state="live"] .xterm-rows').length === 2);
+
+      const onBetaSnap = await snap();
+      assert.equal(onBetaSnap.attachments.filter((a) => a.session === "ws01" && a.live).length, 0, "departed ws01 must close socket immediately (lease released)");
+      assert.equal(onBetaSnap.attachments.filter((a) => a.session === "ws02" && a.live).length, 0, "departed ws02 must close socket immediately (lease released)");
+      assert.equal(onBetaSnap.attachments.filter((a) => a.live).length, 2, "live sockets must never exceed active pane count while AlphaPool is cooled");
+
+      // Write delta output to ws01 while on BetaPool.
+      await control({ session: "ws01", writeLive: "COOL_POOL_DELTA_LINE_999" });
+
+      // Workspace Switcher must advertise AlphaPool as Ready with a release (×) control.
+      await page.locator(".ws-workspace-switcher__trigger").click();
+      await page.locator(".ws-workspace-switcher__menu:not([hidden])").waitFor();
+      const poolBadgeCheck = await page.evaluate(() => ({
+        pooledAttr: document.querySelector('.ws-workspace-switcher__item[data-ws-workspace="AlphaPool"]')?.dataset.wsPooled ?? "",
+        badgeText: document.querySelector('.ws-workspace-switcher__item[data-ws-workspace="AlphaPool"] .ws-workspace-switcher__warm-tag')?.textContent ?? "",
+        hasReleaseBtn: Boolean(document.querySelector('button.ws-workspace-switcher__sleep[aria-label="Release cached panes for AlphaPool"]')),
+      }));
+      assert.equal(poolBadgeCheck.pooledAttr, "cool");
+      assert.equal(poolBadgeCheck.badgeText, "Ready");
+      assert.equal(poolBadgeCheck.hasReleaseBtn, true);
+
+      // Hold inventory for 2500ms and flip BetaPool -> AlphaPool: must paint SYNCHRONOUSLY
+      // BEFORE held inventory returns, with zero "Attaching" loading overlay, preserving
+      // xterm DOM, unsaved layout, and scrolled-up position, then resume via persea-resume.!
+      await control({ holdInventoryMs: 2500 });
+      await page.locator('.ws-workspace-switcher__item[data-ws-workspace="AlphaPool"]').click();
+      const instantState = await page.evaluate(() => ({
+        title: document.querySelector(".ws-workspace-title")?.textContent ?? "",
+        stamp: document.querySelector('.ws-cell[data-ws-session="ws01"] .xterm')?.dataset.wsCoolStamp ?? "",
+        pills: [...document.querySelectorAll(".ws-pane-pill")].map((p) => p.dataset.wsSession).join(","),
+        loadingHidden: document.querySelector('.ws-cell[data-ws-session="ws01"] .persea-unified-loading')?.hidden ?? false,
+      }));
+      const midHoldSnap = await snap();
+      assert.equal(instantState.title, "AlphaPool");
+      assert.equal(instantState.stamp, "alpha-ws01-cool", "Cool Pool return must reuse ws01's exact .xterm DOM");
+      assert.equal(instantState.pills, "ws02,ws01", "Cool Pool return must preserve unsaved working layout order");
+      assert.equal(instantState.loadingHidden, true, "Cool Pool return must not flash the Attaching loading panel");
+      assert.equal(midHoldSnap.attachments.some((a) => a.session === "ws01" && a.live), false,
+        "Cool Pool must paint destination buffer synchronously while held inventory is still pending");
+
+      // Wait for persea-resume. delta reconnect to settle & verify real resumed=true + scroll position + delta line!
+      await page.waitForFunction(async () => {
+        const res = await fetch("/__fixture/control");
+        const data = await res.json();
+        return data.attachments.some((a) => a.session === "ws01" && a.live && a.resumed === true);
+      }, { timeout: 8000 });
+      await page.waitForTimeout(150);
+
+      const afterResume = await page.evaluate(() => {
+        const scroller = document.querySelector('.ws-cell[data-ws-session="ws01"] .persea-unified-scroll');
+        const maxTop = scroller ? scroller.scrollHeight - scroller.clientHeight : 0;
+        return {
+          scrollTop: scroller?.scrollTop ?? -1,
+          maxTop,
+          stillAtTopZero: (scroller?.scrollTop ?? -1) <= 5,
+          snappedToBottom: maxTop > 0 && Math.abs((scroller?.scrollTop ?? 0) - maxTop) <= 10,
+        };
+      });
+      assert.equal(afterResume.stillAtTopZero, false, `Cool Pool resume must not reset scrollTop to 0 (${JSON.stringify(afterResume)})`);
+      assert.equal(afterResume.snappedToBottom, false, `Cool Pool resume must preserve mid-history scroll anchor instead of snapping to bottom (${JSON.stringify(afterResume)})`);
+      assert.ok(Math.abs(afterResume.scrollTop - scrollBeforePark.scrollTop) <= 60,
+        `Cool Pool resume scrollTop must stay anchored near ${scrollBeforePark.scrollTop} (got ${afterResume.scrollTop})`);
+
+      // Scroll to bottom and verify delta output written while away arrived seamlessly!
+      await page.evaluate(() => {
+        const scroller = document.querySelector('.ws-cell[data-ws-session="ws01"] .persea-unified-scroll');
+        if (scroller) scroller.scrollTop = scroller.scrollHeight;
+      });
+      await page.waitForFunction(() => (document.querySelector('.ws-cell[data-ws-session="ws01"]')?.textContent ?? "").includes("COOL_POOL_DELTA_LINE_999"));
+
+      // Typing goes directly to the active pane on AlphaPool without extra clicks.
+      const ws01InputsBefore = (await snap()).attachments.filter((a) => a.session === "ws01").flatMap((a) => a.inputs).join("").length;
+      await page.locator('.ws-cell[data-ws-session="ws01"] .xterm-helper-textarea').focus();
+      await page.keyboard.type("cool-ok");
+      await page.waitForTimeout(100);
+      const afterTypeSnap = await snap();
+      const ws01InputsAfter = afterTypeSnap.attachments.filter((a) => a.session === "ws01").flatMap((a) => a.inputs).join("");
+      assert.ok(ws01InputsAfter.length > ws01InputsBefore && ws01InputsAfter.includes("cool-ok"), "resumed Cool Pool pane must accept keyboard input cleanly");
+      assert.ok(afterTypeSnap.attachments.every((a) => a.resizes === 0) && afterTypeSnap.counters.refits === 0, "Cool Pool switching must emit zero resize/refit");
+
+      // 15e. Switch to BetaPool and click AlphaPool's × release button in switcher -> evicts pool cleanly!
+      await page.locator(".ws-workspace-switcher__trigger").click();
+      await page.locator('.ws-workspace-switcher__item[data-ws-workspace="BetaPool"]').click();
+      await page.waitForFunction(() => document.querySelector(".ws-workspace-title")?.textContent === "BetaPool");
+      await page.locator(".ws-workspace-switcher__trigger").click();
+      await page.locator('button.ws-workspace-switcher__sleep[aria-label="Release cached panes for AlphaPool"]').click();
+      const afterRelease = await page.evaluate(() => ({
+        pooledAttr: document.querySelector('.ws-workspace-switcher__item[data-ws-workspace="AlphaPool"]')?.dataset.wsPooled ?? "",
+        hasReleaseBtn: Boolean(document.querySelector('button.ws-workspace-switcher__sleep[aria-label="Release cached panes for AlphaPool"]')),
+      }));
+      assert.equal(afterRelease.pooledAttr, "", "clicking × release button must evict AlphaPool from Cool Pool");
+      assert.equal(afterRelease.hasReleaseBtn, false, "× release button must disappear once AlphaPool is evicted");
+
+      // 15f. Single-pane workspace hides per-pane maximize icon cleanly.
+      await page.locator('.ws-workspace-switcher__item[data-ws-workspace="SoloPool"]').click();
+      await page.waitForFunction(() => document.querySelector(".ws-workspace-title")?.textContent === "SoloPool"
+        && document.querySelectorAll(".ws-cell").length === 1);
+      const soloCheck = await page.evaluate(() => ({
+        multiPaneAttr: document.querySelector(".ws-root")?.dataset.wsMultiPane ?? "",
+        zoomDisplay: getComputedStyle(document.querySelector(".ws-cell__zoom")).display,
+      }));
+      assert.equal(soloCheck.multiPaneAttr, "false", "1-pane workspace must set data-ws-multi-pane=false");
+      assert.equal(soloCheck.zoomDisplay, "none", "1-pane workspace must hide .ws-cell__zoom");
+
+      assert.deepEqual(errors, [], `v0.1.39 desktop polish & Cool Pool errors: ${JSON.stringify(errors)}`);
+      await context.close();
+
+      // 15g. Coarse tablet posture (Chromium touch): hides .ws-cell__zoom, keeps top-bar Maximize (>= 44px), docks Edit in flow.
+      if (ENGINE === "chromium") {
+        const tabletContext = await browser.newContext(contextOptions({
+          viewport: { width: 1024, height: 768 },
+          hasTouch: true,
+          isMobile: true,
+        }));
+        const tabletPage = await tabletContext.newPage();
+        const tabletErrors = [];
+        tabletPage.on("pageerror", (e) => tabletErrors.push(String(e)));
+        await tabletPage.goto(`${fixture.origin}/workspace?engine=unified-dev#name=AlphaPool`);
+        await tabletPage.locator(".ws-landing__open").click();
+        await tabletPage.waitForFunction(() => document.querySelectorAll('.ws-cell[data-ws-state="live"] .xterm-rows').length === 2);
+        const tabletMetrics = await tabletPage.evaluate(() => ({
+          coarse: matchMedia("(pointer: coarse)").matches,
+          cellZoomDisplay: getComputedStyle(document.querySelector(".ws-cell__zoom")).display,
+          topZoomHidden: document.querySelector(".ws-workspace-zoom")?.hidden ?? true,
+          topZoomH: document.querySelector(".ws-workspace-zoom")?.getBoundingClientRect().height ?? 0,
+          editH: document.querySelector(".ws-workspace-edit")?.getBoundingClientRect().height ?? 0,
+        }));
+        assert.equal(tabletMetrics.coarse, true, "tablet test context must evaluate pointer: coarse");
+        assert.equal(tabletMetrics.cellZoomDisplay, "none", "coarse tablet must hide per-pane .ws-cell__zoom");
+        assert.equal(tabletMetrics.topZoomHidden, false, "coarse tablet must keep top-bar Maximize visible");
+        assert.ok(tabletMetrics.topZoomH >= 43.5 && tabletMetrics.editH >= 43.5, `coarse tablet header buttons must stay >= 44px (${JSON.stringify(tabletMetrics)})`);
+        await tabletPage.locator(".ws-workspace-edit").click();
+        await tabletPage.locator(".ws-editor:not([hidden])").waitFor();
+        const tabletEditorPos = await tabletPage.evaluate(() => getComputedStyle(document.querySelector(".ws-editor")).position);
+        assert.equal(tabletEditorPos, "static", "coarse tablet Edit drawer must remain docked in-flow (position: static)");
+        assert.deepEqual(tabletErrors, [], `Coarse tablet workspace errors: ${JSON.stringify(tabletErrors)}`);
+        await tabletContext.close();
+      }
     }
 
     console.log(`workspace UX & dashboard polish browser tests (${ENGINE}): PASS`);

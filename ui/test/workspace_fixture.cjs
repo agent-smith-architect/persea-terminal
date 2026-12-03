@@ -131,6 +131,11 @@ function startWorkspaceFixture(ui, options = {}) {
       closeOnAttach: "",       // one-shot: close the next attachment right after upgrade with this reason
       displacedForeign: 0,
       created: false,
+      resumeSupported: false,
+      stream: `AAAAAAAAAAAAAAAAAAAAAAAAA${String.fromCharCode(65 + (nextSessionSerial % 26))}`,
+      streamLog: [],           // [{ seq, startOffset, endOffset, data: Buffer }]
+      streamSeq: 0,
+      streamOffset: 0,
       ...patch,
     };
     state.sessions.set(name, session);
@@ -234,6 +239,7 @@ function startWorkspaceFixture(ui, options = {}) {
       mode: attachment.mode, modeRequests: attachment.modeRequests.slice(), inputResumes: attachment.inputResumes || 0, mintedBy: attachment.mintedBy, source: attachment.source, frames: attachment.frames.slice(), inputs: attachment.inputs.slice(), closeReason: attachment.closeReason,
       live: attachment.socket ? !attachment.socket.closed : false, resizes: attachment.resizes || 0, refusals: attachment.refusals || 0,
       committed: attachment.committed, replayLines: attachment.replayLines,
+      resumed: Boolean(attachment.resumed), resumeOffer: attachment.resumeOffer || null,
       offeredHandle: attachment.offeredHandle,
     })),
     handles: [...state.handles.entries()].map(([handle, entry]) => ({ handle, ...entry })),
@@ -248,10 +254,39 @@ function startWorkspaceFixture(ui, options = {}) {
     return true;
   };
 
+  const appendStreamChunk = (session, buf) => {
+    const startOffset = session.streamOffset;
+    const endOffset = startOffset + buf.byteLength;
+    session.streamSeq += 1;
+    session.streamOffset = endOffset;
+    const entry = { seq: session.streamSeq, startOffset, endOffset, data: buf };
+    session.streamLog.push(entry);
+    return entry;
+  };
+
+  const ensureSessionStreamInit = (session) => {
+    if (session.streamSeq > 0) return;
+    const initial = Buffer.from(
+      (session.replayFocusReporting ? "\x1b[?1004h" : "")
+      + `fixture-replay ${session.name}\r\n`
+      + session.output.map((line) => `${line}\r\n`).join(""),
+      "binary",
+    );
+    appendStreamChunk(session, initial);
+  };
+
   const writeLive = (session, text) => {
+    let seq;
+    let offset;
+    if (session.resumeSupported) {
+      ensureSessionStreamInit(session);
+      const entry = appendStreamChunk(session, Buffer.from(`${text}\r\n`, "binary"));
+      seq = String(entry.seq);
+      offset = String(entry.endOffset);
+    }
     session.output.push(text);
     for (const attachment of state.attachments) {
-      if (attachment.session === session.name && attachment.writeLive) attachment.writeLive(text);
+      if (attachment.session === session.name && attachment.writeLive) attachment.writeLive(text, seq !== undefined ? { seq, offset } : undefined);
     }
   };
 
@@ -269,7 +304,7 @@ function startWorkspaceFixture(ui, options = {}) {
         if (input.session) {
           const session = state.sessions.get(input.session);
           if (session) {
-            for (const key of ["projection", "detail", "adopted", "foreignHolder", "holdPrepareMs", "holdHandleMs", "holdAdoptionMs", "holdLeaseRefusalMs", "replayFocusReporting", "closeOnAttach", "columns", "rows"]) {
+            for (const key of ["projection", "detail", "adopted", "foreignHolder", "holdPrepareMs", "holdHandleMs", "holdAdoptionMs", "holdLeaseRefusalMs", "replayFocusReporting", "closeOnAttach", "columns", "rows", "resumeSupported"]) {
               if (input[key] !== undefined) session[key] = input[key];
             }
             if (session.foreignHolder && !session.lease) session.lease = { foreign: true };
@@ -725,12 +760,58 @@ function startWorkspaceFixture(ui, options = {}) {
     const cut = "1";
     const frame = (value) => ({ version: 1, source: session.source, epoch, ...value });
     state.counters.replays += 1;
-    // Snapshot+tail: the whole journal so far, so a reattach after a typed
-    // subscriber close carries the event that triggered it.
-    const replayText = (session.replayFocusReporting ? "\x1b[?1004h" : "") + `fixture-replay ${session.name}\r\n` + session.output.map((line) => `${line}\r\n`).join("");
-    attachment.replayLines = session.output.length;
-    const replay = Buffer.from(replayText, "binary");
-    const sendPrepare = () => socket.sendAttachment(frame({ type: "PREPARE", cut, kind: "INITIAL", columns: session.columns, rows: session.rows, history: [], truncated: false, replay }));
+    const offeredResumeRaw = offered.values.find((v) => v.startsWith("persea-resume."));
+    attachment.resumeOffer = offeredResumeRaw || null;
+    attachment.resumed = false;
+    let prepareFrame;
+    if (session.resumeSupported) {
+      ensureSessionStreamInit(session);
+      let matchedResume = false;
+      if (offeredResumeRaw) {
+        const parts = offeredResumeRaw.slice("persea-resume.".length).split(".");
+        if (parts.length === 3 && parts[0] === session.stream) {
+          const offerSeq = Number(parts[1]);
+          const offerOffset = Number(parts[2]);
+          if (Number.isSafeInteger(offerSeq) && Number.isSafeInteger(offerOffset)
+            && offerSeq >= 1 && offerSeq <= session.streamSeq
+            && offerOffset >= 0 && offerOffset <= session.streamOffset) {
+            const deltaChunks = session.streamLog
+              .filter((chunk) => chunk.seq > offerSeq)
+              .map((chunk) => chunk.data);
+            const delta = deltaChunks.length > 0 ? Buffer.concat(deltaChunks) : Buffer.alloc(0);
+            if (offerOffset + delta.byteLength === session.streamOffset) {
+              matchedResume = true;
+              attachment.resumed = true;
+              attachment.replayLines = deltaChunks.length;
+              prepareFrame = frame({
+                type: "PREPARE", cut, kind: "INITIAL", columns: session.columns, rows: session.rows,
+                history: [], truncated: false, replay: delta,
+                stream: session.stream, resumed: true,
+                seq: String(session.streamSeq), offset: String(session.streamOffset),
+              });
+            }
+          }
+        }
+      }
+      if (!matchedResume) {
+        const fullReplay = Buffer.concat(session.streamLog.map((chunk) => chunk.data));
+        attachment.replayLines = session.output.length;
+        prepareFrame = frame({
+          type: "PREPARE", cut, kind: "INITIAL", columns: session.columns, rows: session.rows,
+          history: [], truncated: false, replay: fullReplay,
+          stream: session.stream,
+          seq: String(session.streamSeq), offset: String(session.streamOffset),
+        });
+      }
+    } else {
+      // Snapshot+tail: the whole journal so far, so a reattach after a typed
+      // subscriber close carries the event that triggered it.
+      const replayText = (session.replayFocusReporting ? "\x1b[?1004h" : "") + `fixture-replay ${session.name}\r\n` + session.output.map((line) => `${line}\r\n`).join("");
+      attachment.replayLines = session.output.length;
+      const replay = Buffer.from(replayText, "binary");
+      prepareFrame = frame({ type: "PREPARE", cut, kind: "INITIAL", columns: session.columns, rows: session.rows, history: [], truncated: false, replay });
+    }
+    const sendPrepare = () => socket.sendAttachment(prepareFrame);
     if (session.holdPrepareMs > 0) {
       const hold = session.holdPrepareMs;
       setTimeout(() => { if (!socket.closed) sendPrepare(); }, hold);
@@ -760,10 +841,21 @@ function startWorkspaceFixture(ui, options = {}) {
         live = true;
         attachment.committed = true;
         socket.sendAttachment(frame({ type: "COMMIT", cut }));
-        socket.sendAttachment(frame({ type: "LIVE", cut, data: Buffer.from(`fixture-live ${session.name}\r\n`, "binary") }));
-        attachment.writeLive = (data) => {
-          if (!socket.closed) socket.sendAttachment(frame({ type: "LIVE", cut, data: Buffer.from(`${data}\r\n`, "binary") }));
-        };
+        if (session.resumeSupported) {
+          if (!attachment.resumed) {
+            const liveBuf = Buffer.from(`fixture-live ${session.name}\r\n`, "binary");
+            const entry = appendStreamChunk(session, liveBuf);
+            socket.sendAttachment(frame({ type: "LIVE", cut, data: liveBuf, seq: String(entry.seq), offset: String(entry.endOffset) }));
+          }
+          attachment.writeLive = (data, pos) => {
+            if (!socket.closed) socket.sendAttachment(frame({ type: "LIVE", cut, data: Buffer.from(`${data}\r\n`, "binary"), ...(pos ? { seq: pos.seq, offset: pos.offset } : {}) }));
+          };
+        } else {
+          socket.sendAttachment(frame({ type: "LIVE", cut, data: Buffer.from(`fixture-live ${session.name}\r\n`, "binary") }));
+          attachment.writeLive = (data) => {
+            if (!socket.closed) socket.sendAttachment(frame({ type: "LIVE", cut, data: Buffer.from(`${data}\r\n`, "binary") }));
+          };
+        }
         // The front's in-band END: the epoch ended; the socket stays open.
         attachment.endLive = (reason) => { if (!socket.closed) socket.sendAttachment(frame({ type: "END", reason })); };
         return;

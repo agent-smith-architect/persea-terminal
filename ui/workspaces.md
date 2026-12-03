@@ -115,28 +115,44 @@ the operator starts attachments with a trusted **Open workspace** click.
   words), `Shift+Click`, or keyboard (`Shift+Arrow`/`PageUp`/`PageDown`/`Home`/`End`,
   `Cmd`/`Ctrl+A`), and copy plain + styled rich HTML (`Cmd`/`Ctrl+C` or **Copy**,
   with ANSI SGR 8 concealed text masked).
-- **Maximize and Restore grid:** **Maximize** expands the active pane to fill
-  the workspace grid in CSS while keeping sibling panes attached in the
-  background (no disconnect, reconnect, or tmux resize). Click **Restore grid**,
-  press `Alt+Shift+F6` then `Z`, or select another pane in the header picker to
-  exit maximize cleanly.
-- **Header chrome and pane focus:** the single workspace header holds the
-  interactive workspace switcher (`<name> ▾`), space-permitting quick links to
-  other saved workspaces on wide screens, draggable pane picker pills (`1`–`6`)
-  with ambient activity indicators, **Save layout** / **Undo** / **Revert** when
-  unsaved structural edits exist, **Maximize**, **Edit workspace**, and
-  **Dashboard**. A designated-pane focus veto ensures background reconnects in
-  sibling panes never steal keyboard focus from the active pane.
-- **In-place workspace switching and navigation:** clicking the workspace
+- **Maximize and Restore grid:** on multi-pane desktops, every pane header
+  carries a trailing expand/compress icon button (hidden on single-pane layouts,
+  in Edit mode, and on coarse touch pointers). Clicking it on any pane focuses
+  and maximizes that pane in one step in CSS while keeping sibling panes
+  attached in the background (no disconnect, reconnect, or tmux resize);
+  double-clicking a header pane pill toggles maximize as well. While a pane is
+  maximized, the top bar reveals a contextual **Restore grid** button (coarse
+  touch tablets keep the top-bar **Maximize** / **Restore grid** button at
+  `>= 44px`). Click the pane icon again, click **Restore grid**, press
+  `Alt+Shift+F6` then `Z`, or select another pane in the header picker to exit
+  maximize cleanly.
+- **Header chrome and pane focus:** the compact desktop workspace header
+  (`36px`, with `32px` pane headers; `@media (pointer: coarse)` expands targets
+  to `>= 44px`) groups the interactive workspace switcher (`<name> ▾`) with the
+  left-hand **Edit** button (`✎ Edit`, or **Save as workspace** on scratch
+  workspaces), followed by space-permitting quick links to other saved
+  workspaces on wide screens, draggable pane picker pills (`1`–`6`) with ambient
+  activity indicators, contextual right-hand actions (**Save layout** / **Undo**
+  / **Revert** / **Save switch** / **Restore grid**), and **Dashboard**. A
+  designated-pane focus veto ensures background reconnects in sibling panes
+  never steal keyboard focus from the active pane.
+- **Instant in-place workspace switching & Cool Pool:** clicking the workspace
   switcher trigger (or pressing `Alt+Shift+F6` then `W`) opens a searchable
   list of saved workspaces with miniature layout diagrams and real links
   (right-click or `Cmd`/`Ctrl`-click opens in a new tab). Selecting another
-  workspace in place resolves all destination leaves against one fresh
-  inventory snapshot, reuses matching live sockets seamlessly without
-  reconnecting or resizing tmux (including sessions previously switched inside
-  a pane), and closes departed panes cleanly. Editing the URL hash directly or
-  using browser Back/Forward tears down departed panes and renders the
-  destination workspace's landing card rather than auto-attaching.
+  saved workspace commits the destination layout, URL, title, and keyboard focus
+  synchronously while reconciling workspace metadata quietly in the background:
+  overlapping panes reuse their exact live sockets with zero reconnect or tmux
+  resize (including sessions switched in place earlier), and departing desktop
+  saved-workspace panes suspend cleanly into a bounded session-identity Cool
+  Pool (up to 1 previous workspace / 6 panes) that releases server `control`
+  leases immediately while keeping the rendered xterm buffer, scroll anchor,
+  unsaved working layout, and `resumePoint` ready. Pooled workspaces appear in
+  the switcher with a **Ready** pill and a one-click `×` release control;
+  flipping back paints the buffer at 0 ms with zero `"Attaching"` overlay flash
+  and catches up over `persea-resume.` delta streaming. Editing the URL hash
+  directly or using browser Back/Forward tears down departed panes and renders
+  the destination workspace's landing card rather than auto-attaching.
 - **Keyboard pane picker:** press `Alt+Shift+F6` from a terminal pane to focus
   the header pane picker. Use `←`/`→`/`Home`/`End` to move across pills, `1`–`6`
   to activate a pane directly, `S` or `Shift+←`/`→` to swap adjacent panes, `U`
@@ -156,7 +172,10 @@ the operator starts attachments with a trusted **Open workspace** click.
 
 ## Visual layout editor and switched panes
 
-Clicking **Edit workspace** switches the grid into layout-edit mode:
+Clicking **Edit** beside the workspace switcher opens the layout editor (as a
+non-modal floating overlay below the left-hand header on desktop so live
+terminal viewports never shrink or refit while dividers remain draggable beside
+it, and as a docked drawer on coarse touch devices):
 
 - **Unlocked layout controls:** add or remove sessions in one click from the
   output-sorted `Sessions (N/6)` checkbox strip (up to the 6-pane cap), reorder
