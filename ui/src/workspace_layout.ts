@@ -226,15 +226,41 @@ export type WorkspaceTreeChangePhase = "move" | "commit";
 export type WorkspaceLayoutHandlers = Readonly<{
   onTreeChange?: (tree: WorkspaceNode, cause: "divider_drag" | "divider_nudge" | "divider_key", change?: WorkspaceWeightChange, phase?: WorkspaceTreeChangePhase) => void;
   onPaneDrop?: (fromKey: string, toKey: string, zone: DockZone) => void;
+  onPaneZoom?: (key: string) => void;
   onAffordance?: (cell: WorkspaceCell, affordance: PaneAffordance) => void;
   onCellRetired?: (cell: WorkspaceCell) => void;
 }>;
+
+const SVG_NS = "http://www.w3.org/2000/svg";
+
+function buildZoomSvg(restoring: boolean): SVGSVGElement {
+  const svg = document.createElementNS(SVG_NS, "svg");
+  svg.setAttribute("viewBox", "0 0 16 16");
+  svg.setAttribute("width", "13");
+  svg.setAttribute("height", "13");
+  svg.setAttribute("fill", "none");
+  svg.setAttribute("stroke", "currentColor");
+  svg.setAttribute("stroke-width", "1.6");
+  svg.setAttribute("stroke-linecap", "round");
+  svg.setAttribute("stroke-linejoin", "round");
+  svg.setAttribute("aria-hidden", "true");
+  const path = document.createElementNS(SVG_NS, "path");
+  path.setAttribute(
+    "d",
+    restoring
+      ? "M6 2.5V6H2.5M10 13.5V10h3.5M13.5 6H10V2.5M2.5 10H6v3.5"
+      : "M10 2.5h3.5V6M6 13.5H2.5V10M13.5 2.5L9.5 6.5M2.5 13.5L6.5 9.5",
+  );
+  svg.append(path);
+  return svg;
+}
 
 class CellView implements WorkspaceCell {
   readonly element = element("section", "ws-cell");
   readonly mount = element("div", "ws-cell__mount");
   private readonly header = element("div", "ws-cell__header");
   private readonly dragGrip = element("button", "ws-cell__drag-grip", "⋮⋮");
+  private readonly zoomBtn = element("button", "ws-cell__zoom");
   private readonly badge = element("span", "ws-cell__badge");
   private readonly slot = element("div", "ws-cell__state");
   private readonly headline = element("p", "ws-cell__state-headline");
@@ -251,12 +277,14 @@ class CellView implements WorkspaceCell {
   private currentKey: string;
   private currentLeaf: WorkspaceLeaf;
   private current: PaneState = Object.freeze({ kind: "resolving" });
+  private zoomed = false;
 
   constructor(
     key: string,
     leaf: WorkspaceLeaf,
     private readonly onAffordance: (cell: WorkspaceCell, affordance: PaneAffordance) => void,
     onGripPointerDown: (key: string, event: PointerEvent) => void,
+    onZoomClick: (key: string) => void,
   ) {
     this.currentKey = key;
     this.currentLeaf = leaf;
@@ -268,9 +296,17 @@ class CellView implements WorkspaceCell {
     this.dragGrip.title = "Drag to move or dock pane";
     this.dragGrip.setAttribute("aria-label", "Drag to move or dock pane");
     this.dragGrip.addEventListener("pointerdown", (event) => onGripPointerDown(this.currentKey, event));
+    this.zoomBtn.type = "button";
+    this.zoomBtn.tabIndex = -1;
+    this.zoomBtn.setAttribute("aria-pressed", "false");
+    this.zoomBtn.addEventListener("click", (event) => {
+      event.stopPropagation();
+      onZoomClick(this.currentKey);
+    });
+    this.renderZoomButton();
     this.header.tabIndex = 0;
     this.header.setAttribute("aria-label", `Focus pane ${session.name}`);
-    this.header.append(this.dragGrip, this.name, this.hint, this.scope, this.badge);
+    this.header.append(this.dragGrip, this.name, this.hint, this.scope, this.badge, this.zoomBtn);
     this.slot.setAttribute("role", "status");
     this.slot.setAttribute("aria-live", "polite");
     this.slot.append(this.headline, this.detail, this.code, this.actions);
@@ -296,6 +332,22 @@ class CellView implements WorkspaceCell {
     this.currentKey = nextKey;
   }
 
+  setZoomedState(zoomed: boolean): void {
+    if (this.zoomed === zoomed) return;
+    this.zoomed = zoomed;
+    this.renderZoomButton();
+  }
+
+  private renderZoomButton(): void {
+    const label = this.zoomed
+      ? `Restore pane grid (${this.currentLeaf.session.name})`
+      : `Maximize pane ${this.currentLeaf.session.name}`;
+    this.zoomBtn.setAttribute("aria-label", label);
+    this.zoomBtn.setAttribute("aria-pressed", String(this.zoomed));
+    this.zoomBtn.title = this.zoomed ? "Restore pane grid (Alt+Shift+F6, then Z)" : "Maximize pane (Alt+Shift+F6, then Z)";
+    this.zoomBtn.replaceChildren(buildZoomSvg(this.zoomed));
+  }
+
   setLeaf(leaf: WorkspaceLeaf): void {
     this.currentLeaf = leaf;
     const { session } = leaf;
@@ -307,6 +359,7 @@ class CellView implements WorkspaceCell {
     this.hint.textContent = leaf.aliasHint ?? "";
     this.hint.hidden = leaf.aliasHint === undefined;
     this.scope.textContent = `${session.realm} · ${session.server}`;
+    this.renderZoomButton();
   }
 
   setState(state: PaneState): void {
@@ -420,6 +473,7 @@ export class WorkspaceLayoutView {
     this.root.dataset.wsEditing = "true";
     this.root.dataset.wsDividers = "interactive";
     this.root.dataset.wsDocking = "false";
+    this.root.dataset.wsMultiPane = "false";
     host.replaceChildren(this.root);
     this.update(tree);
   }
@@ -479,8 +533,10 @@ export class WorkspaceLayoutView {
   }
 
   private syncDocking(): void {
-    const active = this.dockingEnabled && this.cells.size > 1 && this.zoomed === undefined;
+    const multiPane = this.cells.size > 1;
+    const active = this.dockingEnabled && multiPane && this.zoomed === undefined;
     this.root.dataset.wsDocking = active ? "true" : "false";
+    this.root.dataset.wsMultiPane = multiPane ? "true" : "false";
   }
 
   // Starts a pointer-driven 5-zone pane docking drag from either a cell's drag
@@ -601,7 +657,10 @@ export class WorkspaceLayoutView {
     for (const track of Array.from(this.root.querySelectorAll<HTMLElement>(".ws-zoom-hidden"))) {
       track.classList.remove("ws-zoom-hidden");
     }
-    for (const cell of this.cells.values()) delete cell.element.dataset.wsZoomed;
+    for (const cell of this.cells.values()) {
+      delete cell.element.dataset.wsZoomed;
+      cell.setZoomedState(false);
+    }
     const activeKey = this.zoomed;
     const target = activeKey !== undefined && this.cells.size > 1 ? this.cells.get(activeKey) : undefined;
     if (!target) {
@@ -611,6 +670,7 @@ export class WorkspaceLayoutView {
     }
     this.root.dataset.wsZoomed = "true";
     target.element.dataset.wsZoomed = "true";
+    target.setZoomedState(true);
     let cursor: HTMLElement | null = target.element;
     while (cursor && cursor !== this.root) {
       const parent: HTMLElement | null = cursor.parentElement;
@@ -639,17 +699,30 @@ export class WorkspaceLayoutView {
   }
 
   // Parks a live cell in a hidden tombstone map without firing onCellRetired so
-  // Undo / Revert / re-check can restore the exact cell, xterm, and WebSocket
-  // with zero reconnect. Caller enforces visible + connecting + parked <= PANE_CAP.
-  parkCell(key: string): boolean {
+  // Undo / Revert / workspace switching can restore the exact cell, xterm, and
+  // controller with zero recreation. Optional poolKey decouples pool identity
+  // (e.g. live incarnationKey) from the departing leaf key.
+  parkCell(key: string, poolKey = key): boolean {
     const cell = this.cells.get(key);
     if (!cell) return false;
     this.cells.delete(key);
     cell.element.remove();
-    this.parked.set(key, cell);
+    this.parked.set(poolKey, cell);
     if (this.zoomed === key) this.zoomed = undefined;
     this.syncDocking();
     return true;
+  }
+
+  // Restores a previously parked cell into the active cells map under nextKey
+  // and updates its leaf metadata before update() mounts it back into the tree.
+  restoreParkedCell(poolKey: string, nextKey: string, nextLeaf: WorkspaceLeaf): WorkspaceCell | undefined {
+    const cell = this.parked.get(poolKey);
+    if (!cell || this.cells.has(nextKey)) return undefined;
+    this.parked.delete(poolKey);
+    cell.setKey(nextKey);
+    cell.setLeaf(nextLeaf);
+    this.cells.set(nextKey, cell);
+    return cell;
   }
 
   retireParkedCell(key: string): boolean {
@@ -773,6 +846,7 @@ export class WorkspaceLayoutView {
             node,
             (target, affordance) => this.handlers.onAffordance?.(target, affordance),
             (fromKey, event) => this.beginPaneDrag(fromKey, event),
+            (targetKey) => this.handlers.onPaneZoom?.(targetKey),
           );
           this.cells.set(key, cell);
         }

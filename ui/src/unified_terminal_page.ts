@@ -276,6 +276,8 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   private projectedRow = -1;
   private projectedBuffer: "normal" | "alternate" = "normal";
   private applyingProjection = false;
+  private presented = true;
+  private parkedAnchor?: ScrollAnchor;
   private selectionPointerActive = false;
   private selectionEdgeActive = false;
   private nativeInput: "wheel" | "touch" | undefined;
@@ -1937,9 +1939,11 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     let observedInline = -1;
     let observedBlock = -1;
     this.resizeObserver = new ResizeObserver((entries) => {
+      if (!this.presented) return;
       const box = entries[entries.length - 1]?.borderBoxSize?.[0];
       let heightOnly = false;
       if (box) {
+        if (box.inlineSize === 0 && box.blockSize === 0) return;
         if (box.inlineSize === observedInline && box.blockSize === observedBlock) return;
         heightOnly = observedInline !== -1 && box.inlineSize === observedInline;
         observedInline = box.inlineSize;
@@ -3829,6 +3833,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       this.inOrder(generation, "LIVE_WRITE_FAILED", frame.data, () => {
         if (this.closed) return;
         this.advanceResume(generation, position, bytes);
+        if (!this.presented) return;
         if (bufferTypeAtEnqueue === this.terminal.buffer.active.type) {
           const decision = this.liveScrollDecision();
           const now = typeof performance !== "undefined" ? performance.now() : 0;
@@ -3867,7 +3872,10 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       this.admittedViaTakeover = false;
       this.closePresentationOverlays(true);
     }
-    if (closeClass === "transient" && this.committed && this.options.capabilityMode === "control") this.controlLostAt = Date.now();
+    if (closeClass === "transient" && this.committed && this.options.capabilityMode === "control"
+      && this.presented && document.visibilityState === "visible") {
+      this.controlLostAt = Date.now();
+    }
     this.retireInput(true);
     this.resetTypingResumePending();
     this.committed = false;
@@ -3929,7 +3937,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
           && this.options.takeControl !== undefined
           && this.options.port.takeControl !== undefined
           && this.autoTakeoverAttempts < MAX_AUTO_TAKEOVERS
-          && automaticClaimAllowed({ operatorIntent: this.claimIntent, visible: document.visibilityState === "visible", controlLostAt: this.controlLostAt, now: Date.now() })) {
+          && automaticClaimAllowed({ operatorIntent: this.claimIntent, visible: this.presented && document.visibilityState === "visible", controlLostAt: this.controlLostAt, now: Date.now() })) {
           this.autoTakeoverAttempts += 1;
           this.claimControl(true);
           return;
@@ -5707,6 +5715,14 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   }
 
   private liveScrollDecision(): Readonly<{ followTail: boolean; anchor: ScrollAnchor }> {
+    if (this.parkedAnchor !== undefined) {
+      const parked = this.parkedAnchor;
+      const followTail = this.terminal.buffer.active.type === "normal" ? parked.following : true;
+      return {
+        followTail,
+        anchor: { ...parked, following: followTail },
+      };
+    }
     const current = this.captureAnchor();
     const followTail = this.terminal.buffer.active.type === "normal"
       ? (this.followingTail && current.following)
@@ -5765,7 +5781,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   }
 
   private scheduleLiveScrollSync(generation: number, anchor: ScrollAnchor): void {
-    if (this.closed || generation !== this.generation) return;
+    if (this.closed || !this.presented || generation !== this.generation) return;
     // Always keep the latest captured anchor so a newer scrolled-up position
     // is never rewound by an earlier queued LIVE frame.
     const follow = this.terminal.buffer.active.type === "normal" ? (this.followingTail && anchor.following) : true;
@@ -5788,7 +5804,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
 
   private syncNativeScroll(followTail: boolean, requestedAnchor?: ScrollAnchor): void {
     this.cancelLiveScrollSync();
-    if (this.closed) return;
+    if (this.closed || !this.presented) return;
     const grid = this.measureGrid();
     if (grid === undefined) {
       // Do not spin 60fps layout retries while detached/parked or zero-sized;
@@ -5935,11 +5951,62 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     });
   }
 
+  // Saves the current scroll anchor ahead of a DOM reparenting move (split,
+  // swap, dock, or promotion) so browser scrollTop=0 resets never lose reading
+  // position or tail-following.
+  saveScrollAnchor(): void {
+    if (this.closed || !this.presented) return;
+    if (this.viewport.clientWidth > 0 && this.viewport.clientHeight > 0) {
+      this.parkedAnchor = this.captureResizeAnchor();
+    }
+  }
+
+  restoreScrollAnchor(): void {
+    if (this.closed || !this.presented || this.parkedAnchor === undefined) return;
+    if (this.viewport.clientWidth > 0 && this.viewport.clientHeight > 0) {
+      const restored = this.parkedAnchor;
+      this.parkedAnchor = undefined;
+      this.syncNativeScroll(restored.following, restored);
+    }
+  }
+
+  // Suspends DOM/layout/rAF projection and auto-claim eligibility while a pane
+  // is detached in the workspace pool, saving its scroll anchor beforehand and
+  // restoring it cleanly on re-presentation without resizing tmux.
+  setPresented(presented: boolean): void {
+    if (this.closed || this.presented === presented) return;
+    if (!presented) {
+      this.saveScrollAnchor();
+      this.presented = false;
+      this.cancelLiveScrollSync();
+      if (this.autoFitFrame !== undefined) {
+        cancelAnimationFrame(this.autoFitFrame);
+        this.autoFitFrame = undefined;
+      }
+      if (this.reconcileFrame !== undefined) {
+        cancelAnimationFrame(this.reconcileFrame);
+        this.reconcileFrame = undefined;
+      }
+      this.setIdentityDetails(false);
+      this.setSheet(false);
+      return;
+    }
+    this.presented = true;
+    this.restoreScrollAnchor();
+    if (this.prepared) this.scheduleAutoFitFont();
+    else this.scheduleReconcile();
+  }
+
+  isPresented(): boolean {
+    return this.presented;
+  }
+
   // Moves the live terminal shell into another container inside the same
   // document (single-terminal → workspace cell promotion) without touching
   // xterm, the buffer, or the WebSocket transport and without emitting resize.
   reparentTo(nextRoot: HTMLElement, workspaceCell: boolean): void {
     if (this.closed) return;
+    this.saveScrollAnchor();
     this.setIdentityDetails(false);
     this.setSheet(false);
     this.workspaceCellMode = workspaceCell;
@@ -5950,6 +6017,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     if (this.shell.parentElement !== nextRoot) {
       nextRoot.replaceChildren(this.shell);
     }
+    this.restoreScrollAnchor();
     this.scheduleAutoFitFont();
     this.updateFitWidthChip();
   }
@@ -6044,7 +6112,8 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   }
 
   private renderHistoryBackdrop(): void {
-    if (this.closed) return;
+    if (this.closed || !this.presented) return;
+    this.syncEvictionOffset();
     this.syncReaderSplit();
     const buffer = this.terminal.buffer.active;
     if (buffer.type !== "normal" || this.syncedBaseY <= 0) {
@@ -6093,7 +6162,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   }
 
   private handleTerminalRender(): void {
-    if (this.closed || this.replaying || this.fitting || this.applyingProjection) return;
+    if (this.closed || !this.presented || this.replaying || this.fitting || this.applyingProjection) return;
     const buffer = this.terminal.buffer.active;
     if (this.backlogCoalesce === undefined && buffer.type === "normal") {
       const evicted = this.evictionMarker !== undefined && this.evictionMarker.line !== this.evictionMarkerRow;
@@ -6244,10 +6313,10 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   }
 
   private scheduleReconcile(): void {
-    if (this.closed || this.reconcileFrame !== undefined || this.writesInFlight !== 0 || this.replaying || this.fitting) return;
+    if (this.closed || !this.presented || this.reconcileFrame !== undefined || this.writesInFlight !== 0 || this.replaying || this.fitting) return;
     this.reconcileFrame = requestAnimationFrame(() => {
       this.reconcileFrame = undefined;
-      if (this.closed || this.writesInFlight !== 0 || this.replaying || this.fitting) return;
+      if (this.closed || !this.presented || this.writesInFlight !== 0 || this.replaying || this.fitting) return;
       const anchor = this.captureResizeAnchor();
       this.syncNativeScroll(anchor.following, anchor);
     });
@@ -6290,7 +6359,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   // workspace divider across multiple panes) to at most one fitFont pass per
   // animation frame.
   private scheduleAutoFitFont(): void {
-    if (this.closed || !this.prepared || this.autoFitFrame !== undefined) return;
+    if (this.closed || !this.presented || !this.prepared || this.autoFitFrame !== undefined) return;
     if (this.reconcileFrame !== undefined) {
       cancelAnimationFrame(this.reconcileFrame);
       this.reconcileFrame = undefined;
@@ -6307,6 +6376,11 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   // position), preserve `following: true` so shrinking the viewport re-pins
   // cleanly to the bottom instead of drifting into scrollback.
   private captureResizeAnchor(): ScrollAnchor {
+    if (this.parkedAnchor !== undefined) {
+      const restored = this.parkedAnchor;
+      this.parkedAnchor = undefined;
+      return restored;
+    }
     const captured = this.captureAnchor();
     if (this.followingTail && Math.abs(this.viewport.scrollTop - this.lastSyncedScrollTop) <= 2) {
       return { ...captured, following: true };
@@ -6317,12 +6391,16 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   // The resize path. An explicit preference is not a starting point the
   // viewport may overrule, so a box change only re-anchors; auto refits.
   private autoFitFont(): void {
-    if (this.closed || !this.prepared) return;
+    if (this.closed || !this.presented || !this.prepared) return;
     if (this.fitting) {
       this.scheduleAutoFitFont();
       return;
     }
     if (this.fontPreference !== null) {
+      if (this.viewport.clientWidth <= 0 || this.viewport.clientHeight <= 0) {
+        this.scheduleAutoFitFont();
+        return;
+      }
       this.applyFontSize(this.fontPreference, this.captureResizeAnchor());
       return;
     }

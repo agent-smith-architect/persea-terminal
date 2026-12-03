@@ -153,6 +153,14 @@ const STATE = `(() => {
           covered: others.filter((r) => r.left < box.right - 0.5 && r.right > box.left + 0.5 && r.top < box.bottom - 0.5 && r.bottom > box.top + 0.5).length,
         };
       })(),
+      zoomHit: (() => {
+        const z = c.querySelector(".ws-cell__zoom");
+        if (!z) return { present: false, hit: false, at: null, w: 0, h: 0 };
+        const r = z.getBoundingClientRect();
+        if (r.width === 0 || r.height === 0) return { present: true, hit: false, at: "hidden", w: r.width, h: r.height };
+        const hit = document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2);
+        return { present: true, hit: Boolean(hit && (hit === z || z.contains(hit))), at: hit ? (hit.className || hit.tagName) : null, w: r.width, h: r.height };
+      })(),
       cell: rect(c),
     };
   });
@@ -1576,6 +1584,9 @@ async function main() {
         && cell.tag.hit && cell.tag.dotHit && cell.tag.covered === 0),
       "every pane must name its own session in its floating bar, on one line, inside the bar, with nothing painted over it",
       beforeState.cells.map((cell) => [cell.session, cell.tag]));
+      check(id, beforeState.cells.every((cell) => cell.zoomHit && cell.zoomHit.present && cell.zoomHit.hit),
+      "every pane's trailing maximize icon must be directly hit-testable (not covered by the folded toolbar) even in a 6-pane layout",
+      beforeState.cells.map((cell) => [cell.session, cell.zoomHit]));
       await tab.evaluate(`(() => {
         const cell = document.querySelector(".ws-cell");
         const toolbar = cell.querySelector(".persea-unified-toolbar");

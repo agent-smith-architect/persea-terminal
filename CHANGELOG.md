@@ -4,6 +4,37 @@ Notable user-facing changes are recorded here. Releases use [Semantic Versioning
 
 ## Unreleased
 
+## 0.1.39 — 2026-12-03
+
+### Added
+
+- **Instant non-blocking workspace switching with bounded Cool Pool:**
+  - Switching between saved workspaces on desktop now commits the destination layout, URL, title, and keyboard focus synchronously without waiting on `/api/workspaces` or `/api/inventory` round-trips (which reconcile quietly in the background with generation guards).
+  - Non-overlapping panes from the departing saved workspace park in a bounded, session-identity-keyed Cool Pool (up to 1 previous workspace / 6 panes, desktop-only): controllers suspend immediately to release server `control` leases (keeping live sockets strictly within the 6-pane cap and avoiding cross-device `lease_held` conflicts) while retaining the rendered xterm DOM, scrollback buffer, saved scroll anchor, unsaved working layout, and `resumePoint`.
+  - Returning to a pooled workspace paints the terminal buffer at 0 ms with zero `"Attaching"` overlay flash, restores the exact scrolled-up reading position, and catches up over `persea-resume.` delta streaming without resizing tmux.
+  - The Workspace Switcher marks cached workspaces with a **Ready** pill and a one-click `×` button to release cached panes on demand.
+- **Per-pane Maximize icon button & contextual top-bar Restore:**
+  - Added a trailing expand/compress icon button inside each pane header on multi-pane desktops (hidden on single-pane workspaces, in Edit mode, and on coarse touch pointers): clicking it on any pane focuses and maximizes that pane in one click, and clicking again restores the grid. Double-clicking a header pane pill also toggles maximize.
+  - On desktop, the top-bar **Maximize** button now stays hidden while unzoomed and appears contextually as **Restore grid** while a pane is maximized (coarse touch tablets keep the top-bar **Maximize** button at `>= 44px`).
+
+### Changed
+
+- **Tighter desktop chrome vertical density:**
+  - Unified workspace chrome height and gutter tokens (`--ws-bar-h: 36px`, `--ws-pane-bar-h: 32px`, `--ws-pane-lead`, `--ws-pane-trail`) so desktop workspace headers tighten from `44px` to `36px`, pane headers tighten from `44px` to `32px` with compact `24px` controls and single-line session pills, and standalone desktop `/terminal` toolbars tighten to `~40px` (`30px` controls), reclaiming vertical terminal space while keeping `@media (pointer: coarse)` touch targets at `>= 44px`.
+- **Left-hand `Edit` placement & non-refitting floating Edit overlay:**
+  - Moved the workspace **Edit** button (`✎ Edit`, collapsing its label below `1020px`) and scratch **Save as workspace** button directly beside the workspace switcher trigger on the left-hand side of the workspace bar.
+  - Converted the desktop **Edit workspace** panel into a non-modal floating overlay anchored below the left-hand header so opening or closing Edit never shrinks live terminal viewports or triggers font refits, while keeping live split dividers interactive alongside it (coarse touch devices retain the docked in-flow drawer).
+
+### Fixed
+
+- **Scroll-anchor preservation across DOM reparenting:** Saved and synchronously restored terminal scroll anchors around DOM moves (pane swaps, 5-zone docking, splits, `/terminal` → scratch promotion, overlapping workspace switches, and Cool Pool returns) so browser `scrollTop = 0` resets on reparented elements never lose a scrolled-up reading position.
+- **History-backdrop eviction synchronization:** Ensured `renderHistoryBackdrop()` runs `syncEvictionOffset()` before synchronizing rows so theme updates, scroll callbacks, and history drag selections cannot pin rows under a stale `evictionOffset` during full-buffer streaming.
+- **Coarse-pointer fit-chip & header button touch targets:** Fixed CSS cascade ordering so `.persea-unified-fit-chip__dismiss` and workspace header buttons stay `>= 44×44px` on `@media (pointer: coarse)` devices.
+
+### Documentation
+
+- Updated `README.md`, `ui/workspaces.md`, and refreshed `docs/images/workspace-desktop.png` and `docs/images/switcher-light-desktop.png` for the tighter desktop chrome, left-hand `Edit` button, per-pane maximize control, and instant Cool Pool workspace switching.
+
 ## 0.1.38 — 2026-12-02
 
 ### Fixed

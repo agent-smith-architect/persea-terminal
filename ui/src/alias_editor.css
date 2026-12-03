@@ -53,4 +53,21 @@
     font-size: 0.64rem;
     line-height: 1.1;
   }
+  @media (pointer: fine), (pointer: none) {
+    .ws-cell .persea-unified-tag[data-has-alias="true"] .persea-unified-tag__labels {
+      flex-direction: row;
+      align-items: baseline;
+      gap: 0.3rem;
+    }
+    .ws-cell .persea-unified-tag[data-has-alias="true"] .persea-unified-tag__alias {
+      flex: 0 1 auto;
+      font-size: 0.74rem;
+      line-height: 1.1;
+    }
+    .ws-cell .persea-unified-tag[data-has-alias="true"] .persea-unified-tag__name {
+      flex: 0 1 auto;
+      font-size: 0.7rem;
+      line-height: 1.1;
+    }
+  }
 }

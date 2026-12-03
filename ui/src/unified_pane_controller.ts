@@ -575,7 +575,7 @@ export class UnifiedPaneController {
   // keeps it, since reattaching would replay the refusal or take control back
   // from wherever the operator moved it.
   suspend(): void {
-    if (this.disposed) return;
+    if (this.disposed || this.resumeOnRestore) return;
     this.resumeOnRestore = this.transport.recoveryActive();
     this.transport.detach("page_hidden");
   }
@@ -585,6 +585,29 @@ export class UnifiedPaneController {
     if (this.disposed || !this.connected || !this.resumeOnRestore) return;
     this.resumeOnRestore = false;
     this.transport.attachAgain();
+  }
+
+  isSuspended(): boolean {
+    return this.resumeOnRestore;
+  }
+
+  setPresented(presented: boolean): void {
+    if (this.disposed) return;
+    this.page.setPresented(presented);
+  }
+
+  isPresented(): boolean {
+    return !this.disposed && this.page.isPresented();
+  }
+
+  saveScrollAnchor(): void {
+    if (this.disposed) return;
+    this.page.saveScrollAnchor();
+  }
+
+  restoreScrollAnchor(): void {
+    if (this.disposed) return;
+    this.page.restoreScrollAnchor();
   }
 
   // A manual control-takeover claim from the pane's host (the workspace
