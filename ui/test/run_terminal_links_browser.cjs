@@ -613,6 +613,108 @@ async function touchFlowCase(browser, fixture, api, control) {
   }
 }
 
+async function fileLinksCase(browser, fixture, api, control) {
+  const previewBase = `${fixture.origin}/__fixture/file-preview`;
+  const cols = 64;
+  const rows = 14;
+  await control({ reset: true, adopted: true, sessionState: "open", geometryA: { columns: cols, rows }, filePreviewUrl: previewBase });
+  const context = await browser.newContext({ viewport: { width: 1280, height: 820 }, ignoreHTTPSErrors: true });
+  const page = await context.newPage();
+  watch(page, `file-links-${ENGINE}`);
+  const modifier = process.platform === "darwin" ? "Meta" : "Control";
+  try {
+    await openTerminal(page, fixture, api);
+    const originalUrl = page.url();
+
+    const wrappedPath = "/srv/workspace/packages/core/src/long_module_name_for_wrap_test.ts:42:7";
+    const oscFileUri = "file:///srv/workspace/docs/notes.md#L10-L20";
+    const boxUrl = `${fixture.origin}/__fixture/link-target?kind=boxed`;
+    const payload = [
+      `path │${wrappedPath}│`,
+      `osc \x1b]8;;${oscFileUri}\x1b\\notes.md\x1b]8;;\x1b\\`,
+      `box │${boxUrl}│`,
+    ].join("\r\n") + "\r\n";
+    await control({ writeLive: payload });
+    await page.waitForFunction(() => (document.querySelector(".xterm-rows")?.textContent || "").includes("kind=boxed"));
+    await delay(100);
+
+    const grid = await measureTerminalGrid(page, cols, rows);
+    const pointForText = (needle) => {
+      const hit = grid.liveRows.find((r) => r.text.includes(needle));
+      if (!hit) return null;
+      const colIdx = hit.text.indexOf(needle) + Math.floor(needle.length / 2);
+      return {
+        x: grid.screen.left + (colIdx + 0.5) * grid.cellW,
+        y: grid.screen.top + (hit.idx + 0.5) * grid.cellH,
+      };
+    };
+
+    // 1. Soft-wrapped Unix path opens configured file previewer with path/line/col params.
+    const pathPt = pointForText("long_module_name");
+    check(pathPt, `${ENGINE}: could not locate wrapped Unix path`, grid.liveRows);
+    await page.mouse.move(pathPt.x, pathPt.y);
+    await page.locator(".persea-unified-link-tooltip:not([hidden])").waitFor({ state: "visible", timeout: 2_000 });
+    const tipText = await page.locator(".persea-unified-link-tooltip").textContent();
+    check(tipText.includes(wrappedPath) && tipText.includes("preview file"), `${ENGINE}: file tooltip mismatch`, { tipText });
+
+    const expectedPathPreview = `${previewBase}?path=%2Fsrv%2Fworkspace%2Fpackages%2Fcore%2Fsrc%2Flong_module_name_for_wrap_test.ts&line=42&col=7`;
+    const [previewTab] = await Promise.all([
+      context.waitForEvent("page", { timeout: 5_000 }),
+      (async () => {
+        await page.keyboard.down(modifier);
+        try {
+          await page.mouse.click(pathPt.x, pathPt.y);
+        } finally {
+          await page.keyboard.up(modifier);
+        }
+      })(),
+    ]);
+    await verifyOpenedTab(previewTab, expectedPathPreview, page, originalUrl, `${ENGINE} wrapped Unix path`);
+
+    // 2. OSC 8 file:// hyperlink opens previewer with path + line + end_line.
+    const oscPt = pointForText("notes.md");
+    check(oscPt, `${ENGINE}: could not locate OSC 8 file link`, grid.liveRows);
+    await page.mouse.move(oscPt.x, oscPt.y);
+    await page.locator(".persea-unified-link-tooltip:not([hidden])").waitFor({ state: "visible", timeout: 2_000 });
+    const expectedOscPreview = `${previewBase}?path=%2Fsrv%2Fworkspace%2Fdocs%2Fnotes.md&line=10&end_line=20`;
+    const [oscTab] = await Promise.all([
+      context.waitForEvent("page", { timeout: 5_000 }),
+      (async () => {
+        await page.keyboard.down(modifier);
+        try {
+          await page.mouse.click(oscPt.x, oscPt.y);
+        } finally {
+          await page.keyboard.up(modifier);
+        }
+      })(),
+    ]);
+    await verifyOpenedTab(oscTab, expectedOscPreview, page, originalUrl, `${ENGINE} OSC 8 file://`);
+
+    // 3. Box-bordered URL opens cleanly without swallowing '│'.
+    const boxPt = pointForText("kind=boxed");
+    check(boxPt, `${ENGINE}: could not locate box-bordered URL`, grid.liveRows);
+    await page.mouse.move(boxPt.x, boxPt.y);
+    await page.locator(".persea-unified-link-tooltip:not([hidden])").waitFor({ state: "visible", timeout: 2_000 });
+    const [boxTab] = await Promise.all([
+      context.waitForEvent("page", { timeout: 5_000 }),
+      (async () => {
+        await page.keyboard.down(modifier);
+        try {
+          await page.mouse.click(boxPt.x, boxPt.y);
+        } finally {
+          await page.keyboard.up(modifier);
+        }
+      })(),
+    ]);
+    await verifyOpenedTab(boxTab, boxUrl, page, originalUrl, `${ENGINE} box-bordered URL`);
+
+    checkConsole(`file links ${ENGINE}`);
+    console.log(`terminal links ${ENGINE}: file links PASS`);
+  } finally {
+    await context.close();
+  }
+}
+
 async function main() {
   const fixture = await startFixture(UI, { tls: true });
   const browser = await launch();
@@ -625,6 +727,7 @@ async function main() {
         await desktopSingleTerminalCase(browser, fixture, api, control, snapshot);
         await workspaceReaderAndFrozenSelectCase(browser);
       }
+      await fileLinksCase(browser, fixture, api, control);
       await touchFlowCase(browser, fixture, api, control);
       console.log(`TERMINAL_LINKS_BROWSER_PASS engine=${ENGINE}`);
     } finally {

@@ -939,6 +939,23 @@ class HostConfigTest(unittest.TestCase):
                 )
             )
 
+    def test_file_preview_url_renders_and_validates(self) -> None:
+        value = fixture()
+        value["front"]["file_preview_url"] = "https://files.sample-tailnet.ts.net:8384/browse/open"
+        release = self.root / "file-preview-url"
+        self.run_helper("render", self.write(value, "file-preview.json"), release)
+        front = json.loads((release / "config/front.json").read_text(encoding="utf-8"))
+        self.assertEqual(front["file_preview_url"], "https://files.sample-tailnet.ts.net:8384/browse/open")
+        for bad in (
+            "",
+            "http://files.sample-tailnet.ts.net/open",
+            "https://user:pass@files.sample-tailnet.ts.net/open",
+            "https://files.sample-tailnet.ts.net/open#frag",
+            "javascript:alert(1)",
+            123,
+        ):
+            self.assert_invalid(lambda v, bad_val=bad: v["front"].update({"file_preview_url": bad_val}))
+
     def test_checked_in_tests_and_example_exclude_live_host_identities(self) -> None:
         live = Path("/etc/persea-terminal/host.json")
         if not live.is_file() or live.is_symlink():

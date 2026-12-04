@@ -12,6 +12,7 @@ import re
 import stat
 import sys
 import unicodedata
+import urllib.parse
 from pathlib import Path
 from typing import Any
 
@@ -26,7 +27,7 @@ TAG_RE = re.compile(r"^tag:([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)$")
 
 TOP_KEYS = {"version", "front", "ingress", "tailscale", "realms"}
 FRONT_KEYS = {"user", "uid", "group", "gid"}
-OPTIONAL_FRONT_KEYS = {"diagnostic_trace_dir", "image_upload_max_bytes", "file_upload_max_bytes", "staging_root", "agent_api"}
+OPTIONAL_FRONT_KEYS = {"diagnostic_trace_dir", "image_upload_max_bytes", "file_upload_max_bytes", "staging_root", "agent_api", "file_preview_url"}
 AGENT_API_REQUIRED = {"enabled", "allowed_uids"}
 AGENT_API_OPTIONAL = {"max_connections"}
 DEFAULT_AGENT_SOCKET_DIR = "/var/lib/persea-terminal-agent"
@@ -354,6 +355,26 @@ def validate_manifest(value: Any) -> dict[str, Any]:
         for forbidden in FORBIDDEN_STAGING_PARENTS:
             if staging_root == forbidden or staging_root.startswith(forbidden + "/") or forbidden.startswith(staging_root + "/"):
                 fail(f"front.staging_root must not overlap {forbidden}")
+    file_preview_url = None
+    if "file_preview_url" in front:
+        file_preview_url = exact_string(front["file_preview_url"], "front.file_preview_url")
+        if (
+            not file_preview_url
+            or len(file_preview_url.encode()) > 512
+            or file_preview_url != file_preview_url.strip()
+            or "\\" in file_preview_url
+            or any(ch.isspace() or unicodedata.category(ch) in {"Cc", "Cf"} for ch in file_preview_url)
+        ):
+            fail("front.file_preview_url must be a clean https URL up to 512 bytes")
+        parsed_preview = urllib.parse.urlsplit(file_preview_url)
+        if (
+            parsed_preview.scheme != "https"
+            or not parsed_preview.hostname
+            or parsed_preview.username is not None
+            or parsed_preview.password is not None
+            or parsed_preview.fragment
+        ):
+            fail("front.file_preview_url must be an https URL without userinfo or fragment")
     if front_user == "root" or front_group == "root":
         fail("front must use an unprivileged account and non-root group")
     agent_api = None
@@ -524,6 +545,7 @@ def validate_manifest(value: Any) -> dict[str, Any]:
             **({"file_upload_max_bytes": file_upload_max_bytes} if file_upload_max_bytes is not None else {}),
             **({"staging_root": staging_root} if staging_root is not None else {}),
             **({"agent_api": agent_api} if agent_api is not None else {}),
+            **({"file_preview_url": file_preview_url} if file_preview_url is not None else {}),
         },
         "ingress": {
             "canonical_host": canonical_host,
@@ -783,6 +805,8 @@ def rendered_files(manifest: dict[str, Any], raw: bytes, digest: str) -> dict[st
         front_config["file_upload_max_bytes"] = manifest["front"]["file_upload_max_bytes"]
     if "agent_api" in manifest["front"]:
         front_config["agent_api"] = manifest["front"]["agent_api"]
+    if "file_preview_url" in manifest["front"]:
+        front_config["file_preview_url"] = manifest["front"]["file_preview_url"]
     managed_units = broker_units + ["persea-terminal-front.service"]
     files["config/front.json"] = compact_json(front_config)
     files["units/persea-terminal-front.service"] = front_unit(manifest, broker_units)

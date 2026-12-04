@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"io"
 	"log"
 	"mime"
@@ -536,6 +537,7 @@ func (s *Server) handler() http.Handler {
 	mux.HandleFunc("DELETE /api/aliases/{id}", s.deleteAlias)
 	mux.HandleFunc("GET /api/preferences", s.getPreferences)
 	mux.HandleFunc("PUT /api/preferences", s.putPreferences)
+	mux.HandleFunc("GET /api/capabilities", s.getCapabilities)
 	mux.HandleFunc("GET /api/keyboard-preferences", s.getKeyboardPreferences)
 	mux.HandleFunc("PUT /api/keyboard-preferences", s.putKeyboardPreferences)
 	mux.HandleFunc("GET /api/dashboard-preferences", s.dashboardPreferencesAPI)
@@ -595,6 +597,10 @@ func (s *Server) index(w http.ResponseWriter, r *http.Request) {
 	}
 	nonce := base64.RawStdEncoding.EncodeToString(nonceBytes)
 	body := s.assets.versionedDocument(bytes.Replace(template, []byte(styleNoncePlaceholder), []byte(nonce), 1))
+	if s.cfg.FilePreviewURL != "" {
+		metaTag := []byte(`<meta name="persea-file-preview-url" content="` + html.EscapeString(s.cfg.FilePreviewURL) + `">`)
+		body = bytes.Replace(body, []byte("</head>"), append(metaTag, []byte("</head>")...), 1)
+	}
 	csp := strings.Replace(baseContentSecurityPolicy, "style-src 'self'", "style-src 'self' 'nonce-"+nonce+"'", 1)
 	// The query string is the CSP capability key and must stay byte-exact. A
 	// workspace document hosts N unified xterm instances and needs exactly

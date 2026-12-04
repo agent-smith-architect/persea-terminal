@@ -1,6 +1,6 @@
 import type { IBufferRange, Terminal } from "@xterm/xterm";
 import { TerminalHistoryBackdrop } from "./terminal_history_backdrop";
-import { resolveSingleSelectedUrl, type LinkSegment } from "./terminal_links";
+import { resolveSingleSelectedLink, type LinkSegment } from "./terminal_links";
 import { openSafeExternalUrl, type LinkAnchorRect } from "./terminal_links_ui";
 import { extractNormalBufferRangeRichCopy, type RichCopyPayload } from "./terminal_rich_copy";
 import { bindTapActivation } from "./tap_activation";
@@ -32,6 +32,7 @@ export type TerminalReaderSplitOptions = Readonly<{
   syncEviction: () => void;
   onVisibilityChanged: (open: boolean) => void;
   copyRich: (plain: string, html: string | undefined) => Promise<boolean>;
+  getFilePreviewUrl?: () => string | undefined;
 }>;
 
 type ReaderSelection = {
@@ -494,13 +495,27 @@ export class TerminalReaderSplit {
     const hasSel = this.hasSelection();
     this.copyBtn.disabled = !hasSel;
     let url = "";
+    let label = "";
+    let kind: "url" | "file" = "url";
     if (hasSel) {
       const payload = this.extractSelectionRichCopy();
-      if (payload) url = resolveSingleSelectedUrl(payload.plain) ?? "";
+      if (payload) {
+        const previewUrl = this.options.getFilePreviewUrl?.();
+        const resolved = resolveSingleSelectedLink(payload.plain, previewUrl ? { filePreviewUrl: previewUrl } : undefined);
+        if (resolved) {
+          url = resolved.url;
+          label = resolved.raw;
+          kind = resolved.kind;
+        }
+      }
     }
     this.selectedLinkUrl = url;
     this.openLinkBtn.hidden = url === "";
-    this.openLinkBtn.title = url ? `Open ${url} in new tab` : "Open selected link in new tab";
+    this.openLinkBtn.textContent = kind === "file" ? "Preview file \u2197" : "Open link \u2197";
+    this.openLinkBtn.setAttribute("aria-label", kind === "file" ? "Preview selected file in new tab" : "Open selected link in new tab");
+    this.openLinkBtn.title = url
+      ? (kind === "file" ? `Preview ${label} in new tab` : `Open ${label} in new tab`)
+      : "Open selected link in new tab";
   }
 
   isDraggingSelection(): boolean {

@@ -26,6 +26,7 @@ import { stablePostureEnvironment } from "./workspace_posture";
 import { bootWorkspace, generateScratchId, safeSessionStorage, writeScratchArrangement, type WorkspaceBootHandle } from "./workspace_page";
 import { scratchWorkspaceURL } from "./workspace_url";
 import { nextInventoryReadOrder } from "./inventory_read_order";
+import { readDocumentCapabilities } from "./capabilities";
 
 /**
  * Bounds a fragment-supplied label before it is displayed. Control characters are
@@ -183,6 +184,7 @@ async function mountUnifiedTerminal(params: MountUnifiedTerminalOptions): Promis
   // construction so the authoritative font baseline precedes the first fit.
   // Failure resolves to bounded defaults; it never blocks attachment use.
   const preferences = params.preferences ?? new OperatorPreferencesService();
+  const capabilities = readDocumentCapabilities(document);
   if (!params.preferences) await preferences.load();
   if (mountGen !== terminalMountGeneration) {
     snippets.dispose();
@@ -281,6 +283,7 @@ async function mountUnifiedTerminal(params: MountUnifiedTerminalOptions): Promis
     snippets,
     ...(initialIdentity ? { initialIdentity } : {}),
     preferences,
+    ...(capabilities.filePreviewUrl ? { filePreviewUrl: capabilities.filePreviewUrl } : {}),
     loadWorkspaces: async (signal: AbortSignal) => (await workspaceAPI.list(signal)).items,
     ...(desktopWorkspaceCapable ? {
       canSplitSession: (target: DashboardSession, _direction: SplitDirection) => {

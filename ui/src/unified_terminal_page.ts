@@ -47,7 +47,7 @@ import { extractFrozenRangeRichCopy, extractLiveSelectionRichCopy, frozenStyleKe
 import { TerminalHistoryBackdrop, applyFrozenCellStyle } from "./terminal_history_backdrop";
 import { TerminalReaderSplit, type ReaderSplitSyncState } from "./terminal_reader_split";
 import { shouldScrollToBottomOnTerminalData } from "./terminal_input_scroll";
-import { bufferLineSource, frozenLineSource, parseSafeHttpUrl, resolveLinkAt, resolveSingleSelectedUrl, type LinkSegment, type ResolvedTerminalLink } from "./terminal_links";
+import { bufferLineSource, frozenLineSource, parseSafeHttpUrl, resolveLinkAt, resolveOscLinkUri, resolveSingleSelectedLink, type LinkResolveOptions, type LinkSegment, type ResolvedTerminalLink } from "./terminal_links";
 import { TerminalLinkUI, isLinkActivationModifier, openSafeExternalUrl, type LinkAnchorRect } from "./terminal_links_ui";
 
 // Reattach burst limiter: more than this many re-attachable refusals within the
@@ -232,7 +232,11 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   private readonly liveLinkLayer: HTMLDivElement;
   private readonly linkUI: TerminalLinkUI;
   private selectLinkLayer?: HTMLDivElement;
-  private activeOscLink?: Readonly<{ url: string; range: IBufferRange; snapshotText: string; generation: number }>;
+  private filePreviewUrl?: string;
+  private activeOscLink?: Readonly<{ url: string; raw: string; copyText: string; kind: "url" | "file"; range: IBufferRange; snapshotText: string; generation: number }>;
+  private quietResumeActive = false;
+  private quietResumeTimer?: number;
+  private quietResumePendingStatus?: string;
   private pendingDesktopLink?: Readonly<{
     surface: "terminal" | "reader" | "select";
     url: string;
@@ -1368,8 +1372,10 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
         const result = await this.copyToClips(plain, html);
         return result.local;
       },
+      getFilePreviewUrl: () => this.filePreviewUrl,
     });
     this.readerSplit = readerSplit;
+    this.filePreviewUrl = options.filePreviewUrl ? parseSafeHttpUrl(options.filePreviewUrl) : undefined;
 
     const fitWidthChip = document.createElement("div");
     fitWidthChip.className = "persea-unified-fit-chip";
@@ -1542,7 +1548,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       fontSize: this.fontPreference ?? UNIFIED_SEED_FONT_SIZE,
       theme: initialTheme.xterm,
       linkHandler: {
-        allowNonHttpProtocols: false,
+        allowNonHttpProtocols: true,
         activate: () => {
           // Handled exclusively by the unified capture-phase modifier-click
           // controller so OSC 8 and literal links share one gesture, never
@@ -1550,17 +1556,27 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
         },
         hover: (_event, uri, range) => {
           if (this.closed || !this.presented || this.selectMode || this.historyDrag?.active) return;
-          const safe = parseSafeHttpUrl(uri);
-          if (!safe) {
+          const resolved = resolveOscLinkUri(uri, this.linkResolveOptions());
+          if (!resolved) {
             this.clearActiveOscLink();
             return;
           }
           const snapshotText = this.readBufferRangeText(range);
-          this.activeOscLink = Object.freeze({ url: safe, range, snapshotText, generation: this.generation });
+          this.activeOscLink = Object.freeze({
+            url: resolved.url,
+            raw: resolved.raw,
+            copyText: resolved.copyText,
+            kind: resolved.kind,
+            range,
+            snapshotText,
+            generation: this.generation,
+          });
           this.clearLiteralLinkHighlights();
           this.shell.dataset.linkHover = "true";
           const anchor = this.oscLinkAnchorRect(range);
-          if (anchor) this.linkUI.showTooltip(safe, anchor);
+          if (anchor) {
+            this.linkUI.showTooltip({ url: resolved.url, label: resolved.raw, copyText: resolved.copyText, kind: resolved.kind }, anchor);
+          }
         },
         leave: () => {
           this.clearActiveOscLink();
@@ -2355,10 +2371,10 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       openLinkTile,
       (event) => {
         if (!event.isTrusted || this.closed || openLinkTile.disabled) return;
-        const url = resolveSingleSelectedUrl(this.contextualSelectionText());
-        if (!url) return;
+        const selected = resolveSingleSelectedLink(this.contextualSelectionText(), this.linkResolveOptions());
+        if (!selected) return;
         this.setSheet(false);
-        openSafeExternalUrl(url);
+        openSafeExternalUrl(selected.url);
       },
       () => !this.closed && !openLinkTile.disabled,
       () => this.keyInteractionGeneration,
@@ -2699,10 +2715,17 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     const keyboardVisible = this.pageTextEntryFocused() || this.keyboardOpen;
     setAvailability(this.sheetHideKeyboardTile, keyboardVisible ? "" : "Keyboard is closed");
     this.sheetHideKeyboardTile.hidden = !keyboardVisible;
-    const selectedUrl = resolveSingleSelectedUrl(this.contextualSelectionText());
-    setAvailability(this.sheetOpenLinkTile, selectedUrl ? "" : "Select a single HTTP(S) URL");
-    this.sheetOpenLinkTile.hidden = !selectedUrl;
-    if (selectedUrl) this.sheetOpenLinkTile.title = `Open ${selectedUrl} in new tab`;
+    const selectedLink = resolveSingleSelectedLink(this.contextualSelectionText(), this.linkResolveOptions());
+    const linkUnavailableReason = this.filePreviewUrl ? "Select a single HTTP(S) URL or file path" : "Select a single HTTP(S) URL";
+    setAvailability(this.sheetOpenLinkTile, selectedLink ? "" : linkUnavailableReason);
+    this.sheetOpenLinkTile.hidden = !selectedLink;
+    if (selectedLink) {
+      const labelNode = this.sheetOpenLinkTile.querySelector<HTMLElement>(".persea-unified-sheet__label");
+      if (labelNode) labelNode.textContent = selectedLink.kind === "file" ? "Preview file" : "Open link";
+      this.sheetOpenLinkTile.title = selectedLink.kind === "file"
+        ? `Preview ${selectedLink.raw} in new tab`
+        : `Open ${selectedLink.raw} in new tab`;
+    }
   }
 
   // The state that makes an explicit Fit unavailable, for the tile's reason.
@@ -3879,6 +3902,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
         this.options.onFirstCommit?.();
       }
       this.options.onCommit?.(generation);
+      this.endQuietResume(false);
       this.hideFailureNotice();
       this.connectionStatus.textContent = "";
       window.clearTimeout(this.historyNoticeTimer);
@@ -4431,6 +4455,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   private applyReconnectStatus(status: ReconnectStatus): void {
     switch (status.state) {
       case "CONNECTED":
+        this.endQuietResume(false);
         this.connectionStatus.textContent = "";
         return;
       case "WAITING":
@@ -4441,10 +4466,17 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
         if (this.shownNotice !== "reconnect_offline") this.closePresentationOverlays();
         const name = this.sessionName;
         const base = name ? `Reconnecting to ${name}…` : "Reconnecting…";
-        this.connectionStatus.textContent = `${base} (attempt ${status.attempt})`;
+        const message = `${base} (attempt ${status.attempt})`;
+        if (this.quietResumeActive && status.attempt <= 1) {
+          this.quietResumePendingStatus = message;
+          return;
+        }
+        this.endQuietResume(false);
+        this.connectionStatus.textContent = message;
         return;
       }
       case "OFFLINE":
+        this.endQuietResume(false);
         // Automatic attempts continue; the notice says so and offers an
         // immediate one. A probe that failed again only clears its strip.
         if (this.shownNotice === "reconnect_offline") {
@@ -4454,9 +4486,11 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
         this.showFailureNotice("reconnect_offline");
         return;
       case "EXHAUSTED":
+        this.endQuietResume(false);
         this.showFailureNotice(status.reason ?? "reconnect_exhausted");
         return;
       case "DETACHED":
+        this.endQuietResume(false);
         // Either this page asked for the detach (the notice is already up) or
         // the app is unmounting; nothing to render.
         return;
@@ -4678,6 +4712,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.resetEvictionTracking();
     this.historyBackdrop.dispose();
     this.readerSplit.dispose();
+    this.endQuietResume(false);
     this.linkUI.dispose();
     this.liveLinkLayer.remove();
     this.clipboardPanel?.dispose();
@@ -5019,9 +5054,54 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   private connectionPhase(): "live" | "pending" | "down" {
     if (this.closed) return "down";
     if (!this.noticePanel.hidden) return "down";
+    if (this.quietResumeActive) return "live";
     if (this.connectionStatus.textContent !== "") return "pending";
     if (this.prepared !== undefined && this.committed && !this.replaying && this.modeReceived) return "live";
     return "pending";
+  }
+
+  /**
+   * Suppresses transient "Reconnecting… (attempt 1)" chrome for a bounded grace
+   * window during an intentional Cool Pool workspace restore. If catch-up takes
+   * longer than `graceMs` or falls through to attempt 2+, the honest status
+   * surfaces automatically.
+   */
+  beginQuietResume(graceMs = 800): void {
+    if (this.closed) return;
+    this.endQuietResume(false);
+    this.quietResumeActive = true;
+    this.quietResumePendingStatus = undefined;
+    this.quietResumeTimer = window.setTimeout(() => {
+      this.quietResumeTimer = undefined;
+      if (!this.closed && this.quietResumeActive) {
+        this.endQuietResume(true);
+      }
+    }, Math.max(0, graceMs));
+    this.renderSessionTag();
+  }
+
+  private endQuietResume(flushPending: boolean): void {
+    if (this.quietResumeTimer !== undefined) {
+      window.clearTimeout(this.quietResumeTimer);
+      this.quietResumeTimer = undefined;
+    }
+    const pending = this.quietResumePendingStatus;
+    this.quietResumePendingStatus = undefined;
+    if (!this.quietResumeActive) return;
+    this.quietResumeActive = false;
+    if (flushPending && pending && !this.closed && !this.committed) {
+      this.connectionStatus.textContent = pending;
+    }
+    if (!this.closed) this.renderSessionTag();
+  }
+
+  setFilePreviewUrl(rawUrl: string | undefined): void {
+    if (this.closed) return;
+    this.filePreviewUrl = rawUrl ? parseSafeHttpUrl(rawUrl) : undefined;
+  }
+
+  private linkResolveOptions(): LinkResolveOptions | undefined {
+    return this.filePreviewUrl ? Object.freeze({ filePreviewUrl: this.filePreviewUrl }) : undefined;
   }
 
   private renderSessionTag(): void {
@@ -7384,7 +7464,9 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       return Object.freeze({
         link: Object.freeze({
           url: this.activeOscLink.url,
-          raw: this.activeOscLink.url,
+          raw: this.activeOscLink.raw,
+          copyText: this.activeOscLink.copyText,
+          kind: this.activeOscLink.kind,
           source: "osc8" as const,
           segments: Object.freeze([]),
         }),
@@ -7394,7 +7476,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       });
     }
 
-    const link = resolveLinkAt(bufferLineSource(buffer, this.terminal.cols), bufferRow, cell.column);
+    const link = resolveLinkAt(bufferLineSource(buffer, this.terminal.cols), bufferRow, cell.column, this.linkResolveOptions());
     if (!link) return undefined;
     return Object.freeze({
       link,
@@ -7412,7 +7494,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     const zoom = this.localZoomFactor();
     const cell = this.readerSplit.linkCellAtClientPoint(clientX, clientY, zoom);
     if (!cell) return undefined;
-    const link = resolveLinkAt(bufferLineSource(this.terminal.buffer.normal, this.terminal.cols), cell.row, cell.col);
+    const link = resolveLinkAt(bufferLineSource(this.terminal.buffer.normal, this.terminal.cols), cell.row, cell.col, this.linkResolveOptions());
     if (!link) return undefined;
     return Object.freeze({
       link,
@@ -7445,7 +7527,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     if (relX < 0) return undefined;
     const col = Math.floor(relX / cellWidth);
     if (col < 0 || col >= snapshot.columns) return undefined;
-    const link = resolveLinkAt(frozenLineSource(snapshot), rowIndex, col);
+    const link = resolveLinkAt(frozenLineSource(snapshot), rowIndex, col, this.linkResolveOptions());
     if (!link) return undefined;
     const seg = link.segments.find((s) => s.row === rowIndex) ?? link.segments[0];
     const anchor: LinkAnchorRect | undefined = seg
@@ -7481,9 +7563,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       ) return;
       const hit = this.resolveLinkOnSurface(surface, event.clientX, event.clientY);
       if (!hit) {
-        if (surface !== "terminal" || !this.activeOscLink) {
-          this.clearLinkHoverState();
-        }
+        this.clearLinkHoverState();
         return;
       }
       if (hit.link.source === "osc8") {
@@ -7511,7 +7591,14 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
         this.syncSelectLinkHighlight(hit.link.segments);
       }
       this.shell.dataset.linkHover = "true";
-      if (hit.anchor) this.linkUI.showTooltip(hit.link.url, hit.anchor);
+      if (hit.anchor) {
+        this.linkUI.showTooltip({
+          url: hit.link.url,
+          label: hit.link.raw,
+          copyText: hit.link.copyText,
+          kind: hit.link.kind,
+        }, hit.anchor);
+      }
     };
 
     const onMouseDownCapture = (surface: "terminal" | "reader" | "select") => (event: MouseEvent): void => {
@@ -7618,7 +7705,12 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       if (pending.surface === "terminal" && this.selectMode) return;
       const current = this.resolveLinkOnSurface(pending.surface, event.clientX, event.clientY);
       if (!current || current.link.url !== pending.url) return;
-      this.linkUI.showPill(current.link.url, Object.freeze({ x: event.clientX, y: event.clientY }));
+      this.linkUI.showPill({
+        url: current.link.url,
+        label: current.link.raw,
+        copyText: current.link.copyText,
+        kind: current.link.kind,
+      }, Object.freeze({ x: event.clientX, y: event.clientY }));
     };
 
     const onTouchCancel = (): void => {
