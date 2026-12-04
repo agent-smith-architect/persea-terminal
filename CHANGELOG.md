@@ -32,6 +32,8 @@ Notable user-facing changes are recorded here. Releases use [Semantic Versioning
   - Stopped `keydown` propagation on handled keys inside `handlePickerKeyDown` so replacing pill DOM nodes during `Z` (zoom focused pill), `U` (undo), `W` (open switcher), or `Escape` can never bubble to the header handler and double-toggle, and enabled `Alt+Shift+F6` → `W` on single-pane workspaces.
 - **Pane-pill CSS specificity:**
   - Raised `.ws-workspace-header button.ws-pane-pill` selector specificity so generic header button resets no longer flatten pane pills into rectangular buttons.
+- **Broker inventory selector deduplication:**
+  - Deduplicated configured labels pointing to the exact same tmux server selector within a single broker `inventory` RPC so alias labels read the tmux server once while still projecting each label's visibility, authority, and shared hidden-shadow probe budget independently (eliminating 64-selector RPC budget overruns under `tmux 3.8` and CI CPU contention).
 
 ### Documentation
 
