@@ -4,6 +4,14 @@ Notable user-facing changes are recorded here. Releases use [Semantic Versioning
 
 ## Unreleased
 
+## 0.1.43 — 2026-12-04
+
+### Added
+
+- **Optional minimalistic agent usage gauge (`GET /api/usage`):**
+  - Operators can point `front.usage_gauge_dir` at a read-only directory of `<provider>_current.json` snapshots (supporting both flat `session`/`weekly` and extensible multi-window schemas). The front door enforces regular-file-only bounded reads (refusing symlinks and oversized files), computes staleness honestly, maps errors to a closed safe vocabulary without leaking internal paths/details, and advertises availability via `GET /api/capabilities` plus a server-injected `<meta name="persea-usage-gauge" content="1">` tag. Unconfigured deployments hide the gauge completely and issue zero requests.
+  - Added a compact, CSP-clean header pill and top-layer native `popover="auto"` breakdown panel (using progressive CSS Anchor Positioning and native `<progress>` meters with zero inline styles) in both the Dashboard and Desktop Workspace headers, with per-device customization (show/hide providers, reorder, and highest-usage vs. pinned summary mode) persisted in `localStorage`.
+
 ## 0.1.42 — 2026-12-04
 
 ### Added

@@ -27,7 +27,7 @@ TAG_RE = re.compile(r"^tag:([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)$")
 
 TOP_KEYS = {"version", "front", "ingress", "tailscale", "realms"}
 FRONT_KEYS = {"user", "uid", "group", "gid"}
-OPTIONAL_FRONT_KEYS = {"diagnostic_trace_dir", "image_upload_max_bytes", "file_upload_max_bytes", "staging_root", "agent_api", "file_preview_url"}
+OPTIONAL_FRONT_KEYS = {"diagnostic_trace_dir", "image_upload_max_bytes", "file_upload_max_bytes", "staging_root", "agent_api", "file_preview_url", "usage_gauge_dir"}
 AGENT_API_REQUIRED = {"enabled", "allowed_uids"}
 AGENT_API_OPTIONAL = {"max_connections"}
 DEFAULT_AGENT_SOCKET_DIR = "/var/lib/persea-terminal-agent"
@@ -375,6 +375,21 @@ def validate_manifest(value: Any) -> dict[str, Any]:
             or parsed_preview.fragment
         ):
             fail("front.file_preview_url must be an https URL without userinfo or fragment")
+    usage_gauge_dir = None
+    if "usage_gauge_dir" in front:
+        usage_gauge_dir = exact_string(front["usage_gauge_dir"], "front.usage_gauge_dir")
+        if (
+            not usage_gauge_dir
+            or usage_gauge_dir == "/"
+            or len(usage_gauge_dir) > 256
+            or not posixpath.isabs(usage_gauge_dir)
+            or posixpath.normpath(usage_gauge_dir) != usage_gauge_dir
+            or not STAGING_ROOT_RE.fullmatch(usage_gauge_dir)
+        ):
+            fail("front.usage_gauge_dir must be a clean absolute path")
+        for forbidden in FORBIDDEN_STAGING_PARENTS:
+            if usage_gauge_dir == forbidden or usage_gauge_dir.startswith(forbidden + "/") or forbidden.startswith(usage_gauge_dir + "/"):
+                fail(f"front.usage_gauge_dir must not overlap {forbidden}")
     if front_user == "root" or front_group == "root":
         fail("front must use an unprivileged account and non-root group")
     agent_api = None
@@ -546,6 +561,7 @@ def validate_manifest(value: Any) -> dict[str, Any]:
             **({"staging_root": staging_root} if staging_root is not None else {}),
             **({"agent_api": agent_api} if agent_api is not None else {}),
             **({"file_preview_url": file_preview_url} if file_preview_url is not None else {}),
+            **({"usage_gauge_dir": usage_gauge_dir} if usage_gauge_dir is not None else {}),
         },
         "ingress": {
             "canonical_host": canonical_host,
@@ -807,6 +823,8 @@ def rendered_files(manifest: dict[str, Any], raw: bytes, digest: str) -> dict[st
         front_config["agent_api"] = manifest["front"]["agent_api"]
     if "file_preview_url" in manifest["front"]:
         front_config["file_preview_url"] = manifest["front"]["file_preview_url"]
+    if "usage_gauge_dir" in manifest["front"]:
+        front_config["usage_gauge_dir"] = manifest["front"]["usage_gauge_dir"]
     managed_units = broker_units + ["persea-terminal-front.service"]
     files["config/front.json"] = compact_json(front_config)
     files["units/persea-terminal-front.service"] = front_unit(manifest, broker_units)

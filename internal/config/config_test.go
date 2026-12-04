@@ -523,3 +523,21 @@ func TestFrontFilePreviewURLValidation(t *testing.T) {
 		t.Fatal("non-loopback http accepted on hermetic ingress")
 	}
 }
+
+func TestFrontUsageGaugeDirValidation(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("hermetic load test runs as non-root")
+	}
+	base := fmt.Sprintf(`{"ingress":{"socket_path":"/tmp/front.sock","peer_uid":%d,"canonical_host":"127.0.0.1:43210","operator_login":"operator@example.com","max_connections":64},"realms":[{"name":"r","socket":"/tmp/b.sock","broker_uid":%d}],"alias_store_path":"/tmp/aliases.json"`, os.Geteuid(), os.Geteuid())
+	valid := base + `,"usage_gauge_dir":"/srv/agent/usage"}`
+	loaded, err := LoadFront(write(t, valid))
+	if err != nil || loaded.UsageGaugeDir != "/srv/agent/usage" {
+		t.Fatalf("valid usage_gauge_dir rejected: %+v %v", loaded.UsageGaugeDir, err)
+	}
+	for _, bad := range []string{"/", "/tmp/usage", "/var/lib/persea-terminal/usage", "/opt/persea-terminal/usage", "relative/dir", "/srv/usage/../other"} {
+		body := base + fmt.Sprintf(`,"usage_gauge_dir":%q}`, bad)
+		if _, err := LoadFront(write(t, body)); err == nil {
+			t.Fatalf("expected usage_gauge_dir %q to be rejected", bad)
+		}
+	}
+}

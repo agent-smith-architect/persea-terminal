@@ -38,6 +38,8 @@ import { WorkspaceAPI, WorkspaceAPIError, workspaceAPIMessage, type WorkspaceMet
 import { workspaceURL } from "./workspace_url";
 import { stageWorkspaceOpenIntent } from "./workspace_navigation";
 import { unifiedAdoptURL } from "./terminal_adopt_url";
+import { readDocumentCapabilities } from "./capabilities";
+import { UsageGaugeWidget } from "./usage_gauge";
 import { PHONE_STATE_NOTICE, stablePostureEnvironment, workspacePosture } from "./workspace_posture";
 import { unifiedInventoryDetail, type UnifiedInventoryDetail } from "./unified_close_policy";
 import { effectiveCollapse, filterSessionList, normalizeSessionFilter, sessionListPresentation, sessionMatchesFilter, type SessionListPresentation, type SessionListRealm, type SessionListServer } from "./session_switcher";
@@ -574,7 +576,14 @@ export class Dashboard {
     this.refreshButton.type = "button"; this.refreshButton.title = "Refresh sessions"; this.refreshButton.setAttribute("aria-label", "Refresh sessions"); this.refreshButton.addEventListener("click", () => void this.refresh("manual"));
     this.workspaceRefresh.type = "button"; this.workspaceRefresh.setAttribute("aria-label", "Refresh workspaces"); this.workspaceRefresh.addEventListener("click", () => void this.refresh("manual"));
     const clipboard = element("button", "dashboard-clipboard"); clipboard.type = "button"; clipboard.setAttribute("aria-label", "Open shared clipboard"); clipboard.append(clipboardIcon("clipboard"), element("span", undefined, "Clipboard")); clipboard.addEventListener("click", () => this.clipboard.open(clipboard));
-    const headerActions = element("div", "dashboard-header-actions"); headerActions.append(this.newSession, clipboard); header.append(titles, headerActions);
+    const headerActions = element("div", "dashboard-header-actions");
+    if (readDocumentCapabilities(document).usageGauge) {
+      const usageGauge = new UsageGaugeWidget({ variant: "dashboard", win: window, fetch: this.fetcher });
+      headerActions.append(usageGauge.element);
+      this.cleanup.push(() => usageGauge.dispose());
+    }
+    headerActions.append(this.newSession, clipboard);
+    header.append(titles, headerActions);
     try { this.collapsedGroups = readCollapsedGroups(window.localStorage); } catch { /* collapse is only a device hint */ }
     this.readDeviceHints();
     const search = element("div", "dashboard-search");

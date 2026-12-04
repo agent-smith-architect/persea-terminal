@@ -220,7 +220,11 @@ type Front struct {
 	// and absolute Unix paths) by pointing the browser at an external HTTPS
 	// file preview endpoint (query parameters path, line, end_line, col).
 	// Absent leaves file links disabled.
-	FilePreviewURL   string `json:"file_preview_url,omitempty"`
+	FilePreviewURL string `json:"file_preview_url,omitempty"`
+	// UsageGaugeDir optionally points at a read-only directory containing
+	// per-provider `<id>_current.json` usage snapshots served by GET /api/usage.
+	// Absent leaves the usage gauge completely disabled.
+	UsageGaugeDir    string `json:"usage_gauge_dir,omitempty"`
 	HandleTTLSeconds int    `json:"handle_ttl_seconds,omitempty"`
 	HandleCapacity   int    `json:"handle_capacity,omitempty"`
 }
@@ -578,6 +582,9 @@ func LoadFront(path string) (Front, error) {
 	}
 	if err := validateFilePreviewURL(c.FilePreviewURL, c.Ingress, uint32(os.Geteuid())); err != nil {
 		return c, err
+	}
+	if c.UsageGaugeDir != "" && !validImageStagingRoot(c.UsageGaugeDir) {
+		return c, fmt.Errorf("usage_gauge_dir must be a clean absolute path outside %s", strings.Join(forbiddenImageStagingParents, ", "))
 	}
 	seen := map[string]bool{}
 	for _, r := range c.Realms {

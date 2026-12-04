@@ -46,6 +46,7 @@ import { WORKSPACE_NAME_MAX_LENGTH, WORKSPACE_PATH, boundedWorkspaceName, parseW
 import { compareWorkspaceRecords, consumeWorkspaceAutoOpen, readWorkspaceOrder, sortWorkspacesByOrder, writeWorkspaceOrder, writeWorkspaceReloadMarker } from "./workspace_navigation";
 import { nextInventoryReadOrder } from "./inventory_read_order";
 import { readDocumentCapabilities } from "./capabilities";
+import { UsageGaugeWidget } from "./usage_gauge";
 
 // --- Posture. Authored in workspace_posture.ts, which
 // the dashboard reads too so that its create affordance and this document's
@@ -854,6 +855,7 @@ export class WorkspacePage {
   private presentationHooksInstalled = false;
   private readonly preferences: OperatorPreferencesService;
   private filePreviewUrl?: string;
+  private usageGauge?: UsageGaugeWidget;
   private preferenceSub?: OperatorPreferenceSubscription;
   private stopWatchingPreferences?: () => void;
   private disposeTap?: () => void;
@@ -1485,7 +1487,18 @@ export class WorkspacePage {
 
       const dashboard = element("a", "ws-workspace-dashboard", "Dashboard");
       dashboard.href = "/";
-      actions.append(saveLayout, undoLayout, revertLayout, saveSwitch, zoom, dashboard);
+      if (readDocumentCapabilities(this.win.document).usageGauge) {
+        this.usageGauge?.dispose();
+        const usageGauge = new UsageGaugeWidget({
+          variant: "workspace",
+          win: this.win,
+          onLayoutChanged: () => this.updateWorkspaceStripOverflow(),
+        });
+        this.usageGauge = usageGauge;
+        actions.append(saveLayout, undoLayout, revertLayout, saveSwitch, zoom, usageGauge.element, dashboard);
+      } else {
+        actions.append(saveLayout, undoLayout, revertLayout, saveSwitch, zoom, dashboard);
+      }
       header.append(srHeading, navCluster, picker, notice, spacer, actions);
 
       if (typeof ResizeObserver !== "undefined") {
@@ -1723,6 +1736,7 @@ export class WorkspacePage {
     if (event.code !== "F6" || !event.altKey || !event.shiftKey || event.ctrlKey || event.metaKey) return;
     if (typeof event.getModifierState === "function" && event.getModifierState("AltGraph")) return;
     if (this.panes.size <= 1 && this.view?.zoomedKey() === undefined && !this.switcherTrigger) return;
+    if (this.usageGauge?.isOpen()) return;
     if (this.win.document.querySelector("dialog[open], .persea-unified-view-popover:not([hidden]), .persea-unified-identity__details:not([hidden]), .persea-unified-sheet:not([hidden])")) return;
     const target = event.target;
     if (target instanceof HTMLElement) {
@@ -1755,6 +1769,7 @@ export class WorkspacePage {
 
   private handleHeaderKeyDown(event: KeyboardEvent): void {
     if (this.torndown || event.isComposing || event.keyCode === 229 || this.editing || this.savingAs) return;
+    if (this.usageGauge?.isOpen()) return;
     const target = event.target;
     if (target instanceof HTMLElement && target.matches("input, textarea, select")) return;
     if (this.panePicker && target instanceof Node && this.panePicker.contains(target)) return;
@@ -4920,6 +4935,8 @@ export class WorkspacePage {
     this.stopWatchingPreferences = undefined;
     this.disposeTap?.();
     this.disposeTap = undefined;
+    this.usageGauge?.dispose();
+    this.usageGauge = undefined;
     this.flushParkedPanes();
     for (const pane of this.panes.values()) pane.controller?.dispose(reason);
     this.panes.clear();

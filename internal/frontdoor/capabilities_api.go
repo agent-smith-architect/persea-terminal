@@ -13,6 +13,7 @@ import (
 
 type capabilitiesResponse struct {
 	FilePreviewURL string `json:"file_preview_url,omitempty"`
+	UsageGauge     bool   `json:"usage_gauge,omitempty"`
 }
 
 func (s *Server) getCapabilities(w http.ResponseWriter, r *http.Request) {
@@ -33,5 +34,6 @@ func (s *Server) getCapabilities(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK)
 	_ = json.NewEncoder(w).Encode(capabilitiesResponse{
 		FilePreviewURL: s.cfg.FilePreviewURL,
+		UsageGauge:     s.cfg.UsageGaugeDir != "",
 	})
 }
