@@ -4,6 +4,20 @@ Notable user-facing changes are recorded here. Releases use [Semantic Versioning
 
 ## Unreleased
 
+## 0.1.46 — 2026-12-04
+
+### Added
+
+- **Non-disturbing resizable file preview & mini-browser drawer:**
+  - Clicking a built-in realm file path (`⌘`/`Ctrl+Click` on desktop, **Preview** on touch, **Preview file** in Reader Split or Quick Actions) inside Single Terminal or Desktop Workspace now opens a lightweight top-layer `popover="manual"` overlay drawer (`FilePreviewDrawer`) anchored below the top header bar — leaving header controls, live terminals, control leases, and terminal geometry (`RESIZE_REQUEST` count = 0) completely undisturbed.
+  - Supports half-and-half and custom side-by-side workflows with **45% / 50% / 70%** width presets, a smooth pointer/keyboard drag resize handle (`30%`–`85%`), a **Flip** side toggle (`left` / `right`), per-device preference persistence in `localStorage`, automatic full-screen sheet layout below `720px`, and an **Open ↗** link that opens the live location in a new `/file` tab.
+  - In multi-pane Workspaces, clicking a file path automatically docks the drawer on the opposite horizontal half from the triggering pane until the operator explicitly flips sides; a shared **Files** button in the Workspace header (and Single Terminal toolbar when built-in file browsing is enabled for the active realm) toggles browsing anytime.
+  - Strict focus & `Escape` isolation: opening from a terminal click does not steal terminal focus, keys typed inside the drawer never leak to xterm, and pressing `Escape` closes the drawer only when focus is inside the drawer (otherwise reaching terminal applications such as Vim untouched).
+
+### Deprecated
+
+- `front.file_preview_url` (external file-previewer redirect) is deprecated in favor of built-in per-realm `file_browser` configuration; it remains supported as a fallback when a realm does not enable `file_browser`.
+
 ## 0.1.45 — 2026-12-04
 
 ### Added

@@ -9,6 +9,7 @@ import type { SessionSwitcherInventory } from "./session_switcher";
 import type { DashboardSession } from "./dashboard";
 import type { WorkspaceRecord } from "./workspace_api";
 import type { WidthRefitAttempt } from "./unified_terminal_geometry_types";
+import type { FileLinkTarget } from "./terminal_links";
 
 // The slice of VisualViewport the page consumes. Injected so a harness can
 // drive keyboard open/close; production passes nothing and the page reads
@@ -132,4 +133,10 @@ export type UnifiedTerminalPageOptions = Readonly<{
   fileBrowserRealms?: readonly string[];
   // Fallback realm name when composerStorageScope is absent (tests/mock panes).
   paneRealm?: string;
+  // Optional in-place file preview drawer opener supplied by the document host
+  // (Single Terminal or Workspace). Returning true handles the click in-place.
+  onOpenFile?(target: FileLinkTarget, anchor?: Readonly<{ clientX?: number }>): boolean;
+  // Optional toggle for opening the document host's file browser drawer on the
+  // active realm (used by the Single Terminal toolbar button).
+  onBrowseFiles?(realm: string): void;
 }>;

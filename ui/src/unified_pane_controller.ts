@@ -220,6 +220,8 @@ export type UnifiedPaneHostPolicy = Readonly<{
   beforeSessionSwitch?: (session: DashboardSession) => void;
   onHandleConsumed?: (handle: string, snapshotGeneration: number) => void;
   loadWorkspaces?: (signal: AbortSignal) => Promise<readonly WorkspaceRecord[]>;
+  onOpenFile?: UnifiedTerminalPageOptions["onOpenFile"];
+  onBrowseFiles?: UnifiedTerminalPageOptions["onBrowseFiles"];
   observer?: UnifiedPaneObserver;
 }>;
 
@@ -303,6 +305,8 @@ export type UnifiedPaneControllerOptions = Readonly<{
   beforeSessionSwitch?: (session: DashboardSession) => void;
   onHandleConsumed?: (handle: string, snapshotGeneration: number) => void;
   loadWorkspaces?: (signal: AbortSignal) => Promise<readonly WorkspaceRecord[]>;
+  onOpenFile?: UnifiedTerminalPageOptions["onOpenFile"];
+  onBrowseFiles?: UnifiedTerminalPageOptions["onBrowseFiles"];
   observer?: UnifiedPaneObserver;
 }>;
 
@@ -488,6 +492,8 @@ export class UnifiedPaneController {
       ...(options.filePreviewUrl ? { filePreviewUrl: options.filePreviewUrl } : {}),
       ...(options.fileBrowserRealms && options.fileBrowserRealms.length > 0 ? { fileBrowserRealms: options.fileBrowserRealms } : {}),
       ...(options.paneRealm ? { paneRealm: options.paneRealm } : {}),
+      ...(options.onOpenFile ? { onOpenFile: options.onOpenFile } : {}),
+      ...(options.onBrowseFiles ? { onBrowseFiles: options.onBrowseFiles } : {}),
     });
     this.transport.bind(this.observingSink());
   }
@@ -678,6 +684,8 @@ export class UnifiedPaneController {
       ...(next.canSplitSession ? { canSplitSession: next.canSplitSession } : {}),
       ...(next.splitSession ? { splitSession: next.splitSession } : {}),
       ...(next.loadWorkspaces ? { loadWorkspaces: next.loadWorkspaces } : {}),
+      ...(next.onOpenFile ? { onOpenFile: next.onOpenFile } : {}),
+      ...(next.onBrowseFiles ? { onBrowseFiles: next.onBrowseFiles } : {}),
     }));
   }
 

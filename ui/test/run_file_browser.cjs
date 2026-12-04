@@ -233,6 +233,239 @@ async function main() {
       await context.close();
     }
 
+    // 4. Single Terminal in-place resizable file preview drawer:
+    //    - Ctrl+Click on Unix path opens drawer in-place (zero popups, zero RESIZE_REQUEST, zero lease drop)
+    //    - Preserves terminal focus & lets Escape reach terminal when terminal has focus
+    //    - Escape closes drawer ONLY when focus is inside the drawer
+    //    - Width presets, drag resize, Flip side, localStorage persistence, Open ↗ link, breadcrumb browsing
+    {
+      await control({
+        reset: true,
+        sessions: ["ws01", "ws02"],
+        fileBrowserRealms: ["local"],
+        fileBrowserData: buildMockFiles(),
+      });
+      const inv = await (await api.get("/api/inventory")).json();
+      const s0 = inv.realms[0].servers[0].sessions[0];
+      const snap0 = await snap();
+      const termHash = new URLSearchParams({
+        handle: s0.handles.control,
+        mode: "control",
+        history: "1000",
+        name: s0.name,
+        draft_scope: snap0.sessions[0].draftScope,
+        engine: "unified-dev",
+      });
+
+      const context = await browser.newContext({ viewport: { width: 1280, height: 800 }, ignoreHTTPSErrors: true });
+      const page = await context.newPage();
+      const errors = [];
+      let popups = 0;
+      page.on("popup", () => { popups += 1; });
+      attachConsoleGate(page, errors);
+
+      await page.goto(`${fixture.origin}/terminal?engine=unified-dev#${termHash}`);
+      await page.waitForSelector(".xterm-rows");
+      await page.locator(".persea-unified-files").waitFor({ state: "visible" });
+
+      // Emit a Unix path with :2 line anchor into the live terminal.
+      await control({ session: "ws01", writeLive: "open /srv/repo/src/app.ts:2 now\r\n" });
+      await page.waitForFunction(() => document.querySelector(".xterm-rows")?.textContent?.includes("/srv/repo/src/app.ts:2"));
+
+      const beforeSnap = await snap();
+      const beforeResizes = beforeSnap.attachments.reduce((acc, a) => acc + a.resizes, 0);
+      const beforeRect = await page.locator(".xterm-screen").boundingBox();
+
+      // Locate exact coordinates of "/srv/repo/src/app.ts:2" inside .xterm-rows
+      const clickPt = await page.evaluate(() => {
+        const rows = [...document.querySelectorAll(".xterm-rows > div")];
+        const rowEl = rows.find((el) => (el.textContent || "").includes("/srv/repo/src/app.ts:2"));
+        if (!rowEl) return null;
+        const r = rowEl.getBoundingClientRect();
+        const screen = document.querySelector(".xterm-screen").getBoundingClientRect();
+        const cellW = screen.width / 80;
+        const idx = (rowEl.textContent || "").indexOf("/srv/repo/src/app.ts:2");
+        return { x: r.left + (idx + 6) * cellW, y: r.top + r.height / 2 };
+      });
+      assert.ok(clickPt, "expected printed Unix path row in xterm");
+
+      await page.keyboard.down("Control");
+      await page.mouse.move(clickPt.x, clickPt.y);
+      await page.mouse.down();
+      await page.mouse.up();
+      await page.keyboard.up("Control");
+
+      const drawer = page.locator(".persea-file-drawer");
+      await drawer.waitFor({ state: "visible" });
+      await page.waitForSelector('.persea-file-drawer .persea-fb__line--target[data-line="2"]');
+      assert.equal(popups, 0, "built-in realm path must open in-place drawer, not a popup");
+      assert.equal(
+        await page.locator(".persea-file-drawer__ext").getAttribute("href"),
+        "/file?realm=local&path=%2Fsrv%2Frepo%2Fsrc%2Fapp.ts#L2",
+      );
+
+      // Zero terminal resize, zero DOM containment inside terminal shell, live lease untouched.
+      const afterOpenRect = await page.locator(".xterm-screen").boundingBox();
+      assert.equal(Math.round(afterOpenRect.width), Math.round(beforeRect.width), "terminal width must not change when drawer opens");
+      assert.equal(Math.round(afterOpenRect.height), Math.round(beforeRect.height), "terminal height must not change when drawer opens");
+      assert.equal(
+        await page.evaluate(() => Boolean(document.querySelector(".persea-file-drawer")?.parentElement === document.body)),
+        true,
+        "drawer must mount on document.body, never inside terminal shell",
+      );
+
+      // Focus & Escape discipline: focus terminal -> press Escape -> drawer stays OPEN and terminal receives \x1b!
+      await page.locator(".xterm-helper-textarea").focus();
+      const inputsBeforeEsc = (await snap()).attachments[0].inputs.length;
+      await page.keyboard.press("Escape");
+      await page.waitForFunction(() => document.querySelector(".persea-file-drawer")?.dataset.open === "true");
+      await page.waitForTimeout(100);
+      const afterEscSnap = await snap();
+      assert.equal(await drawer.isVisible(), true, "Escape while terminal focused must NOT close drawer");
+      assert.ok(afterEscSnap.attachments[0].inputs.length > inputsBeforeEsc, "Escape must reach terminal when terminal focused");
+
+      // Width presets (70% -> 45%) & Flip side (right -> left)
+      await page.locator('.persea-file-drawer__preset[data-width-pct="70"]').click();
+      const box70 = await drawer.boundingBox();
+      assert.ok(Math.abs(box70.width - 1280 * 0.7) <= 6, `70% width preset expected ~896px, got ${box70.width}`);
+
+      await page.locator(".persea-file-drawer__flip").click();
+      assert.equal(await drawer.getAttribute("data-side"), "left");
+      const boxLeft = await drawer.boundingBox();
+      assert.ok(boxLeft.x <= 2, `flipped left drawer should dock at x=0, got ${boxLeft.x}`);
+
+      // Drag resize handle from left-docked drawer to ~50% (x = 640)
+      const handleBox = await page.locator(".persea-file-drawer__resize").boundingBox();
+      await page.mouse.move(handleBox.x + handleBox.width / 2, handleBox.y + 120);
+      await page.mouse.down();
+      await page.mouse.move(640, handleBox.y + 120, { steps: 4 });
+      await page.mouse.up();
+      const boxDragged = await drawer.boundingBox();
+      assert.ok(Math.abs(boxDragged.width - 640) <= 24, `dragged drawer width expected ~640px, got ${boxDragged.width}`);
+
+      // Breadcrumb browsing inside drawer updates Open ↗ link dynamically
+      await page.locator(".persea-file-drawer .persea-fb__crumb-btn", { hasText: "repo" }).click();
+      await page.waitForSelector(".persea-file-drawer .persea-fb__dir-row");
+      await page.locator(".persea-file-drawer .persea-fb__dir-row", { hasText: "README.md" }).click();
+      await page.waitForSelector(".persea-file-drawer .persea-fb__markdown h1");
+      assert.equal(
+        await page.locator(".persea-file-drawer__ext").getAttribute("href"),
+        "/file?realm=local&path=%2Fsrv%2Frepo%2FREADME.md",
+      );
+
+      // Escape while focused INSIDE drawer closes it cleanly
+      await page.locator(".persea-file-drawer .persea-fb__body").focus();
+      await page.keyboard.press("Escape");
+      await drawer.waitFor({ state: "hidden" });
+
+      // Zero RESIZE_REQUEST across the entire open/resize/flip/browse/close cycle!
+      const finalSnap = await snap();
+      const afterResizes = finalSnap.attachments.reduce((acc, a) => acc + a.resizes, 0);
+      assert.equal(afterResizes, beforeResizes, "drawer must cause ZERO RESIZE_REQUEST frames");
+      assert.equal(finalSnap.attachments.filter((a) => a.live).length, 1, "terminal attachment must stay live");
+      assert.deepEqual(errors, [], `${ENGINE} single-terminal drawer errors`);
+      await context.close();
+    }
+
+    // 5. 2-pane Desktop Workspace auto-docking opposite clicked pane + header Files toggle + phone full-screen sheet.
+    {
+      await control({
+        reset: true,
+        sessions: ["ws01", "ws02"],
+        fileBrowserRealms: ["local"],
+        fileBrowserData: buildMockFiles(),
+        workspace: {
+          name: "Pair",
+          tree: {
+            kind: "split",
+            direction: "row",
+            weights: [50, 50],
+            children: [
+              { kind: "leaf", session: { realm: "local", server: "private", name: "ws01" }, on_missing: "offer" },
+              { kind: "leaf", session: { realm: "local", server: "private", name: "ws02" }, on_missing: "offer" },
+            ],
+          },
+        },
+      });
+      const context = await browser.newContext({ viewport: { width: 1280, height: 800 }, ignoreHTTPSErrors: true });
+      const page = await context.newPage();
+      const errors = [];
+      attachConsoleGate(page, errors);
+
+      await page.goto(`${fixture.origin}/workspace?engine=unified-dev#name=Pair`);
+      await page.locator(".ws-landing__open").click();
+      await page.waitForFunction(() => document.querySelectorAll('.ws-cell[data-ws-state="live"] .xterm-rows').length === 2);
+      await page.locator(".ws-workspace-files").waitFor({ state: "visible" });
+
+      await control({ session: "ws01", writeLive: "left /srv/repo/src/app.ts:3\r\n" });
+      await control({ session: "ws02", writeLive: "right /srv/repo/README.md\r\n" });
+      await page.waitForFunction(() => {
+        const rows = [...document.querySelectorAll(".ws-cell .xterm-rows")].map((el) => el.textContent || "");
+        return rows.some((t) => t.includes("/srv/repo/src/app.ts:3")) && rows.some((t) => t.includes("/srv/repo/README.md"));
+      });
+
+      const beforeWsResizes = (await snap()).attachments.reduce((acc, a) => acc + a.resizes, 0);
+
+      // Click path in LEFT pane -> auto-docks RIGHT
+      const leftPt = await page.evaluate(() => {
+        const cell = document.querySelectorAll(".ws-cell")[0];
+        const rowEl = [...cell.querySelectorAll(".xterm-rows > div")].find((el) => (el.textContent || "").includes("/srv/repo/src/app.ts:3"));
+        if (!rowEl) return null;
+        const r = rowEl.getBoundingClientRect();
+        const screen = cell.querySelector(".xterm-screen").getBoundingClientRect();
+        const cellW = screen.width / 80;
+        const idx = (rowEl.textContent || "").indexOf("/srv/repo/src/app.ts:3");
+        return { x: r.left + (idx + 6) * cellW, y: r.top + r.height / 2 };
+      });
+      assert.ok(leftPt, "expected path in left workspace pane");
+      await page.keyboard.down("Control");
+      await page.mouse.move(leftPt.x, leftPt.y);
+      await page.mouse.down();
+      await page.mouse.up();
+      await page.keyboard.up("Control");
+
+      const drawer = page.locator(".persea-file-drawer");
+      await drawer.waitFor({ state: "visible" });
+      assert.equal(await drawer.getAttribute("data-side"), "right", "clicking left pane should auto-dock drawer on right");
+      assert.equal(await page.locator(".ws-workspace-files").getAttribute("aria-pressed"), "true");
+      assert.equal(await page.locator(".ws-cell .persea-file-drawer").count(), 0, "drawer must NEVER mount inside .ws-cell");
+      assert.equal(await page.locator(".ws-cell .persea-unified-files").count(), 0, "workspace cells must not duplicate per-pane Files button");
+
+      // Close via header Files button, then click path in RIGHT pane -> auto-docks LEFT!
+      await page.locator(".ws-workspace-files").click();
+      await drawer.waitFor({ state: "hidden" });
+
+      const rightPt = await page.evaluate(() => {
+        const cell = document.querySelectorAll(".ws-cell")[1];
+        const rowEl = [...cell.querySelectorAll(".xterm-rows > div")].find((el) => (el.textContent || "").includes("/srv/repo/README.md"));
+        if (!rowEl) return null;
+        const r = rowEl.getBoundingClientRect();
+        const screen = cell.querySelector(".xterm-screen").getBoundingClientRect();
+        const cellW = screen.width / 80;
+        const idx = (rowEl.textContent || "").indexOf("/srv/repo/README.md");
+        return { x: r.left + (idx + 6) * cellW, y: r.top + r.height / 2 };
+      });
+      assert.ok(rightPt, "expected path in right workspace pane");
+      await page.keyboard.down("Control");
+      await page.mouse.move(rightPt.x, rightPt.y);
+      await page.mouse.down();
+      await page.mouse.up();
+      await page.keyboard.up("Control");
+
+      await drawer.waitFor({ state: "visible" });
+      assert.equal(await drawer.getAttribute("data-side"), "left", "clicking right pane should auto-dock drawer on left");
+
+      // Narrow phone viewport switches drawer cleanly to full-screen width.
+      await page.setViewportSize({ width: 390, height: 844 });
+      const phoneBox = await drawer.boundingBox();
+      assert.equal(Math.round(phoneBox.width), 390, "mobile viewport must render full-width drawer sheet");
+
+      const afterWsResizes = (await snap()).attachments.reduce((acc, a) => acc + a.resizes, 0);
+      assert.equal(afterWsResizes, beforeWsResizes, "workspace drawer must cause ZERO RESIZE_REQUEST frames");
+      assert.deepEqual(errors, [], `${ENGINE} workspace drawer errors`);
+      await context.close();
+    }
+
     console.log(`FILE_BROWSER_UI_PASS (${ENGINE})`);
   } finally {
     await browser.close();

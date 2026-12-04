@@ -28,6 +28,7 @@ import { scratchWorkspaceURL } from "./workspace_url";
 import { nextInventoryReadOrder } from "./inventory_read_order";
 import { readDocumentCapabilities } from "./capabilities";
 import { mountFilePage } from "./file_page";
+import { FilePreviewDrawer } from "./file_preview_drawer";
 
 /**
  * Bounds a fragment-supplied label before it is displayed. Control characters are
@@ -195,6 +196,13 @@ async function mountUnifiedTerminal(params: MountUnifiedTerminalOptions): Promis
   const stopWatchingPreferences = preferences.watchExternalChanges({ refetchOnForeground: true });
   const disposeTap = installTapFeedback(document);
   const workspaceAPI = new WorkspaceAPI();
+  const fileDrawer = capabilities.fileBrowserRealms.length > 0
+    ? new FilePreviewDrawer({
+      realms: capabilities.fileBrowserRealms,
+      win: window,
+      topAnchor: () => root.querySelector<HTMLElement>(".persea-unified-toolbar"),
+    })
+    : undefined;
   const desktopWorkspaceCapable = mode === "control" && workspacePosture(stablePostureEnvironment(window)) === "desktop";
   let modeSwitchAbort: AbortController | undefined;
   let promoteAbort: AbortController | undefined;
@@ -287,6 +295,21 @@ async function mountUnifiedTerminal(params: MountUnifiedTerminalOptions): Promis
     ...(capabilities.filePreviewUrl ? { filePreviewUrl: capabilities.filePreviewUrl } : {}),
     ...(capabilities.fileBrowserRealms.length > 0 ? { fileBrowserRealms: capabilities.fileBrowserRealms } : {}),
     ...(decodedScope?.realm || boundImageRealm ? { paneRealm: decodedScope?.realm ?? boundImageRealm } : {}),
+    ...(fileDrawer ? {
+      onOpenFile: (target) => {
+        if (!target.realm || !capabilities.fileBrowserRealms.includes(target.realm)) return false;
+        fileDrawer.open({
+          realm: target.realm,
+          path: target.path,
+          ...(target.line !== undefined ? { line: target.line } : {}),
+          ...(target.endLine !== undefined ? { endLine: target.endLine } : {}),
+        });
+        return true;
+      },
+      onBrowseFiles: (realm: string) => {
+        fileDrawer.toggle(realm);
+      },
+    } : {}),
     loadWorkspaces: async (signal: AbortSignal) => (await workspaceAPI.list(signal)).items,
     ...(desktopWorkspaceCapable ? {
       canSplitSession: (target: DashboardSession, _direction: SplitDirection) => {
@@ -379,6 +402,7 @@ async function mountUnifiedTerminal(params: MountUnifiedTerminalOptions): Promis
     window.removeEventListener("pageshow", onPageShow);
     stopWatchingPreferences();
     disposeTap();
+    fileDrawer?.dispose();
   };
 
   activeTerminalMount = Object.freeze({
