@@ -667,6 +667,7 @@ button[data-copy-state="failed"] {
 }
 .persea-unified-history[hidden] { display: none; }
 .persea-unified-history__selection,
+.persea-unified-history__links,
 .persea-unified-history__rows {
   position: absolute;
   inset: 0 0.5rem;
@@ -675,6 +676,7 @@ button[data-copy-state="failed"] {
 }
 .persea-unified-history__rows { z-index: 1; }
 .persea-unified-history__selection { z-index: 2; }
+.persea-unified-history__links { z-index: 3; }
 .persea-unified-history__row {
   position: absolute;
   top: 0;
@@ -689,6 +691,14 @@ button[data-copy-state="failed"] {
   top: 0;
   left: 0;
   background: color-mix(in srgb, var(--persea-history-selection-bg, #46658f) 42%, transparent);
+}
+.persea-unified-history__link-bar {
+  position: absolute;
+  top: 0;
+  left: 0;
+  box-sizing: border-box;
+  border-bottom: 1.5px solid var(--persea-accent, #8fc7ff);
+  pointer-events: none;
 }
 
 /* Terminal position. A grid narrower than its scroller is centred in the

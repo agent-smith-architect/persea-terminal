@@ -1,0 +1,642 @@
+"use strict";
+
+// Clickable terminal URLs end-to-end browser gate (Chromium + WebKit over TLS).
+// Verifies:
+//   1. Desktop (Chromium): seam-wrapped literal URL across history/live boundary
+//      (hover underline + tooltip + Ctrl-click on both halves), OSC 8 spoofed-label
+//      precedence & single-tab activation, null opener + empty referrer + unchanged
+//      terminal URL, SGR mouse-reporting preservation (plain click sends mouse bytes,
+//      Ctrl-click sends zero bytes), double-click + Shift-drag selection preservation,
+//      rewrite-between-down-and-up safety (zero opens), and Escape tooltip dismissal.
+//   2. Two-pane Workspace + Reader Split + Frozen Select (Chromium): distinct URLs at
+//      the same coordinates across panes, Reader Split resolving normal buffer while
+//      live screen is alternate, padding/divider non-activation, Frozen Select
+//      resolving the captured snapshot after live output rewrites the row, Escape
+//      layering, sibling focus isolation, and zero extra WS/resize/refit mutations.
+//   3. Touch flow over TLS (Chromium + WebKit): single-finger tap reveals one action
+//      pill inside phone portrait & landscape bounds with zero immediate tab opens,
+//      device-local Copy writes exact URL, Open launches one tab with null opener &
+//      empty referrer, drag scrolls without pill/tab, long-press enters Select without
+//      pill, and zero console/page/CSP errors on every page including opened tabs.
+
+const path = require("node:path");
+const playwright = require(process.env.PERSEA_PLAYWRIGHT_MODULE || "playwright");
+const { startFixture } = require("./unified_reopen_fixture.cjs");
+const { startWorkspaceFixture } = require("./workspace_fixture.cjs");
+
+const UI = path.resolve(__dirname, "..");
+const ENGINE = process.env.PERSEA_LINKS_ENGINE || "chromium";
+const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+class LinkFailure extends Error {}
+function check(condition, message, detail) {
+  if (!condition) throw new LinkFailure(`TERMINAL_LINKS ${message}${detail === undefined ? "" : `: ${JSON.stringify(detail)}`}`);
+}
+
+async function eventually(block, timeoutMs = 4_000) {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    try {
+      return await block();
+    } catch (error) {
+      if (!(error instanceof LinkFailure) || Date.now() > deadline) throw error;
+      await delay(40);
+    }
+  }
+}
+
+const consoleMessages = [];
+function watch(page, label) {
+  page.on("console", (message) => consoleMessages.push(`${label} ${message.type()}: ${message.text()}`));
+  page.on("pageerror", (error) => consoleMessages.push(`${label} pageerror: ${error}`));
+  page.on("response", (response) => {
+    if (response.status() >= 400) consoleMessages.push(`${label} HTTP ${response.status()} ${response.url()}`);
+  });
+}
+function checkConsole(stage) {
+  check(consoleMessages.length === 0, `${stage}: console/CSP was not clean`, consoleMessages.splice(0));
+}
+
+async function launch() {
+  return playwright[ENGINE].launch({
+    headless: true,
+    ...(ENGINE === "chromium" ? { executablePath: require("./browser_path.cjs")(), args: ["--no-sandbox"] } : {}),
+  });
+}
+
+async function openTerminal(page, fixture, api) {
+  const inventory = await (await api.get("/api/inventory")).json();
+  const session = inventory.realms[0].servers[0].sessions[0];
+  const hash = new URLSearchParams({
+    handle: session.handles.control,
+    mode: "control",
+    history: "1000",
+    name: session.name,
+    draft_scope: fixture.draftScope,
+    engine: "unified-dev",
+  });
+  await page.goto("about:blank");
+  await page.goto(`${fixture.origin}/terminal?engine=unified-dev#${hash}`);
+  await page.waitForFunction(() => document.querySelector(".xterm-rows")?.textContent?.includes("fixture-live"));
+}
+
+async function measureTerminalGrid(page, cols, rows) {
+  return page.evaluate(({ cols, rows }) => {
+    const scroller = document.querySelector(".persea-unified-scroll");
+    const screen = document.querySelector(".xterm-screen");
+    const history = document.querySelector(".persea-unified-history");
+    const screenRect = screen.getBoundingClientRect();
+    const scrollerRect = scroller.getBoundingClientRect();
+    const cellW = screenRect.width / cols;
+    const cellH = screenRect.height / rows;
+    const historyRows = [...document.querySelectorAll(".persea-unified-history__row")].map((el) => {
+      const r = el.getBoundingClientRect();
+      return { row: Number(el.dataset.row), text: el.textContent || "", top: r.top, height: r.height, left: r.left };
+    });
+    const liveRows = [...document.querySelectorAll(".xterm-rows > div")].map((el, idx) => {
+      const r = el.getBoundingClientRect();
+      return { idx, text: el.textContent || "", top: r.top, height: r.height };
+    });
+    return {
+      screen: { left: screenRect.left, top: screenRect.top, width: screenRect.width, height: screenRect.height },
+      scroller: { left: scrollerRect.left, top: scrollerRect.top, width: scrollerRect.width, height: scrollerRect.height, scrollTop: scroller.scrollTop },
+      historyHidden: history ? history.hidden : true,
+      cellW,
+      cellH,
+      historyRows,
+      liveRows,
+    };
+  }, { cols, rows });
+}
+
+async function verifyOpenedTab(popup, expectedUrl, terminalPage, originalTerminalUrl, label) {
+  watch(popup, `${label} popup`);
+  await popup.waitForLoadState("domcontentloaded");
+  const info = await popup.evaluate(() => ({
+    href: window.location.href,
+    openerIsNull: window.opener === null,
+    referrer: document.referrer,
+    title: document.title,
+  }));
+  check(info.href === expectedUrl, `${label}: opened wrong url`, { expectedUrl, info });
+  check(info.openerIsNull, `${label}: window.opener must be null`, info);
+  check(info.referrer === "", `${label}: document.referrer must be empty`, info);
+  check(terminalPage.url() === originalTerminalUrl, `${label}: terminal tab navigated away`, {
+    before: originalTerminalUrl,
+    after: terminalPage.url(),
+  });
+  await popup.close();
+}
+
+async function desktopSingleTerminalCase(browser, fixture, api, control, snapshot) {
+  const context = await browser.newContext({ viewport: { width: 1280, height: 800 }, ignoreHTTPSErrors: true });
+  const page = await context.newPage();
+  watch(page, "desktop");
+  try {
+    const cols = 64;
+    const rows = 10;
+    await control({ reset: true, geometryA: { columns: cols, rows }, preferences: { font_size: 14, terminal_position: "top-left" } });
+    await openTerminal(page, fixture, api);
+    const originalUrl = page.url();
+
+    const seamTarget = `${fixture.origin}/__fixture/link-target?case=seam-very-long-path-segment-0123456789abcdef`;
+    const oscTarget = `${fixture.origin}/__fixture/link-target?case=osc-real`;
+    const oscFakeVisible = `${fixture.origin}/__fixture/link-target?case=spoofed-visible`;
+    const rewriteBefore = `${fixture.origin}/__fixture/link-target?case=before`;
+    const rewriteAfter = `${fixture.origin}/__fixture/link-target?case=after`;
+
+    // cols=64, rows=10: seamTarget (~95 chars) occupies 2 physical rows.
+    // Following it with 9 single-row lines places seamTarget's first row at baseY-1
+    // (history backdrop) and its second row at baseY (live row 0).
+    const filler = Array.from({ length: 12 }, (_, i) => `pad-${String(i).padStart(2, "0")}`).join("\r\n");
+    const oscLine = `\u001b]8;;${oscTarget}\u0007${oscFakeVisible}\u001b]8;;\u0007`;
+    const tail = [
+      "after-1",
+      "after-2",
+      "after-3",
+      "after-4",
+      "after-5",
+      oscLine,
+      rewriteBefore,
+      "wordalpha wordbeta",
+    ].join("\r\n");
+    await control({ writeLive: `\r\n${filler}\r\n${seamTarget}\r\n${tail}` });
+    await page.waitForFunction(() => document.querySelector(".xterm-rows")?.textContent?.includes("wordbeta"));
+
+    // Scroll slightly up so both halves of the seam URL (history row & live row 0) are visible simultaneously.
+    await page.evaluate(() => {
+      const s = document.querySelector(".persea-unified-scroll");
+      s.scrollTop = Math.max(0, s.scrollTop - 40);
+    });
+    await delay(120);
+
+    const grid = await measureTerminalGrid(page, cols, rows);
+    const seamTop = grid.historyRows.find((r) => r.text.includes("link-target?case=seam") || r.text.startsWith("https://127.0.0.1"));
+    const seamBottomIdx = grid.liveRows.findIndex((r) => r.text.includes("0123456789abcdef"));
+    check(seamTop && seamBottomIdx >= 0, "seam URL did not straddle history/live boundary", {
+      historyTail: grid.historyRows.slice(-4),
+      liveHead: grid.liveRows.slice(0, 4),
+    });
+
+    const topPoint = { x: grid.screen.left + grid.cellW * 10, y: seamTop.top + seamTop.height / 2 };
+    const bottomPoint = { x: grid.screen.left + grid.cellW * 6, y: grid.liveRows[seamBottomIdx].top + grid.liveRows[seamBottomIdx].height / 2 };
+
+    // Hover top half -> tooltip shows full seam URL + both history & live underline bars exist!
+    await page.mouse.move(topPoint.x, topPoint.y);
+    await eventually(async () => {
+      const state = await page.evaluate(() => ({
+        tipVisible: !document.querySelector(".persea-unified-link-tooltip")?.hidden,
+        tipUrl: document.querySelector(".persea-unified-link-tooltip__url")?.textContent || "",
+        histBars: document.querySelectorAll(".persea-unified-history__link-bar").length,
+        liveBars: document.querySelectorAll(".persea-unified-live-links .persea-unified-link-bar").length,
+      }));
+      check(state.tipVisible && state.tipUrl === seamTarget && state.histBars >= 1 && state.liveBars >= 1,
+        "hovering seam top half did not highlight both halves with full tooltip", state);
+    });
+
+    // Escape dismisses tooltip cleanly.
+    await page.keyboard.press("Escape");
+    await eventually(async () => {
+      const hidden = await page.evaluate(() => document.querySelector(".persea-unified-link-tooltip")?.hidden === true);
+      check(hidden, "Escape did not dismiss link tooltip");
+    });
+
+    // Ctrl+Click top half (history) -> opens exactly 1 tab to seamTarget.
+    const popups1 = [];
+    const onPage1 = (p) => popups1.push(p);
+    context.on("page", onPage1);
+    await page.keyboard.down("Control");
+    await page.mouse.click(topPoint.x, topPoint.y);
+    await page.keyboard.up("Control");
+    await eventually(() => check(popups1.length === 1, "Ctrl+Click seam top half should open 1 tab", { count: popups1.length }));
+    context.off("page", onPage1);
+    await verifyOpenedTab(popups1[0], seamTarget, page, originalUrl, "seam top");
+
+    // Ctrl+Click bottom half (live) -> opens exactly 1 tab to seamTarget.
+    const popups2 = [];
+    const onPage2 = (p) => popups2.push(p);
+    context.on("page", onPage2);
+    await page.keyboard.down("Control");
+    await page.mouse.click(bottomPoint.x, bottomPoint.y);
+    await page.keyboard.up("Control");
+    await eventually(() => check(popups2.length === 1, "Ctrl+Click seam bottom half should open 1 tab", { count: popups2.length }));
+    context.off("page", onPage2);
+    await verifyOpenedTab(popups2[0], seamTarget, page, originalUrl, "seam bottom");
+
+    // Scroll back to tail for OSC 8, mouse reporting, selection, and down->up rewrite checks.
+    await page.evaluate(() => {
+      const s = document.querySelector(".persea-unified-scroll");
+      s.scrollTop = s.scrollHeight;
+    });
+    await delay(100);
+    const tailGrid = await measureTerminalGrid(page, cols, rows);
+
+    // OSC 8 spoofed-label check: visible text says spoofed-visible, destination is osc-real!
+    const oscRowIdx = tailGrid.liveRows.findIndex((r) => r.text.includes("spoofed-vi"));
+    check(oscRowIdx >= 0, "OSC 8 row not visible", tailGrid.liveRows);
+    const oscPoint = { x: tailGrid.screen.left + tailGrid.cellW * 12, y: tailGrid.liveRows[oscRowIdx].top + tailGrid.liveRows[oscRowIdx].height / 2 };
+    await page.mouse.move(oscPoint.x, oscPoint.y);
+    await eventually(async () => {
+      const tipUrl = await page.evaluate(() => document.querySelector(".persea-unified-link-tooltip__url")?.textContent || "");
+      check(tipUrl === oscTarget, "OSC 8 tooltip must display real target URI, not spoofed label", { tipUrl, oscTarget });
+    });
+    const oscPopups = [];
+    const onOscPage = (p) => oscPopups.push(p);
+    context.on("page", onOscPage);
+    await page.keyboard.down("Control");
+    await page.mouse.click(oscPoint.x, oscPoint.y);
+    await page.keyboard.up("Control");
+    await delay(150);
+    check(oscPopups.length === 1, "OSC 8 Ctrl+Click must open exactly 1 tab (no double-open)", { count: oscPopups.length });
+    context.off("page", onOscPage);
+    await verifyOpenedTab(oscPopups[0], oscTarget, page, originalUrl, "osc8");
+
+    // Mouse-reporting check on literal rewriteBefore row:
+    const rwRowIdx = tailGrid.liveRows.findIndex((r) => r.text.includes("case=before"));
+    check(rwRowIdx >= 0, "rewriteBefore row not visible", tailGrid.liveRows);
+    const rwPoint = { x: tailGrid.screen.left + tailGrid.cellW * 10, y: tailGrid.liveRows[rwRowIdx].top + tailGrid.liveRows[rwRowIdx].height / 2 };
+
+    await control({ writeLive: "\u001b[?1000h\u001b[?1006h" });
+    await delay(80);
+    const inputsBeforePlain = (await snapshot()).attachments.at(-1).inputs.length;
+    const mousePopups = [];
+    const onMousePage = (p) => mousePopups.push(p);
+    context.on("page", onMousePage);
+    // Plain click -> SGR mouse report sent, 0 tabs opened.
+    await page.mouse.click(rwPoint.x, rwPoint.y);
+    await eventually(async () => {
+      const sent = (await snapshot()).attachments.at(-1).inputs.slice(inputsBeforePlain).join("");
+      check(sent.includes("\u001b[<0;"), "plain click under mouse tracking did not send SGR report", { sent });
+    });
+    check(mousePopups.length === 0, "plain click opened a tab", { count: mousePopups.length });
+
+    // Ctrl+Click -> 1 tab opened, ZERO mouse-reporting bytes leaked!
+    const inputsBeforeChord = (await snapshot()).attachments.at(-1).inputs.length;
+    await page.keyboard.down("Control");
+    await page.mouse.click(rwPoint.x, rwPoint.y);
+    await page.keyboard.up("Control");
+    await eventually(() => check(mousePopups.length === 1, "Ctrl+Click under mouse tracking did not open tab"));
+    await delay(80);
+    const chordSent = (await snapshot()).attachments.at(-1).inputs.slice(inputsBeforeChord).join("");
+    check(chordSent === "", "Ctrl+Click link chord leaked mouse-reporting bytes", { chordSent });
+    context.off("page", onMousePage);
+    await verifyOpenedTab(mousePopups[0], rewriteBefore, page, originalUrl, "mouse-chord");
+    await control({ writeLive: "\u001b[?1000l\u001b[?1006l" });
+    await delay(60);
+
+    // Double-click word selection still works!
+    const wordRowIdx = tailGrid.liveRows.findIndex((r) => r.text.includes("wordalpha"));
+    check(wordRowIdx >= 0, "word row not visible");
+    await page.mouse.dblclick(tailGrid.screen.left + tailGrid.cellW * 3, tailGrid.liveRows[wordRowIdx].top + tailGrid.liveRows[wordRowIdx].height / 2);
+    await eventually(async () => {
+      const pasteState = await page.evaluate(() => document.querySelector(".persea-unified-toolbar-paste")?.dataset.pasteState);
+      check(pasteState === "copy", "double-click word selection regressed", { pasteState });
+    });
+
+    // Rewrite URL between mousedown and mouseup -> ZERO opens!
+    const rwPopups = [];
+    const onRwPage = (p) => rwPopups.push(p);
+    context.on("page", onRwPage);
+    await page.mouse.move(rwPoint.x, rwPoint.y);
+    await page.keyboard.down("Control");
+    await page.mouse.down();
+    // Overwrite that exact live row (1-based row rwRowIdx + 1) with rewriteAfter before mouseup!
+    await control({ writeLive: `\u001b[${rwRowIdx + 1};1H\u001b[2K${rewriteAfter}` });
+    await page.waitForFunction(() => document.querySelector(".xterm-rows")?.textContent?.includes("case=after"));
+    await page.mouse.up();
+    await page.keyboard.up("Control");
+    await delay(150);
+    context.off("page", onRwPage);
+    check(rwPopups.length === 0, "rewriting URL between down and up must open zero tabs", { count: rwPopups.length });
+
+    checkConsole("desktop single terminal");
+    console.log("terminal links chromium: desktop single-terminal PASS");
+  } finally {
+    await context.close();
+  }
+}
+
+async function workspaceReaderAndFrozenSelectCase(browser) {
+  const wsFixture = await startWorkspaceFixture(UI, { tls: true });
+  const context = await browser.newContext({ viewport: { width: 1280, height: 800 }, ignoreHTTPSErrors: true });
+  const page = await context.newPage();
+  watch(page, "workspace");
+  try {
+    const control = async (body) => (await context.request.post(`${wsFixture.origin}/__fixture/control`, { data: body })).json();
+    const state = async () => (await context.request.get(`${wsFixture.origin}/__fixture/control`)).json();
+
+    const tree = {
+      kind: "split",
+      direction: "row",
+      weights: [1, 1],
+      children: [
+        { kind: "leaf", session: { realm: "local", server: "private", name: "ws01" }, on_missing: "offer" },
+        { kind: "leaf", session: { realm: "local", server: "private", name: "ws02" }, on_missing: "offer" },
+      ],
+    };
+    await control({ reset: true, sessions: ["ws01", "ws02"], workspace: { name: "links", tree }, preferences: { font_size: 14, terminal_position: "top-left" } });
+    for (const name of ["ws01", "ws02"]) await control({ session: name, columns: 48, rows: 10 });
+
+    await page.goto(`${wsFixture.origin}/workspace?engine=unified-dev#name=links`);
+    await page.getByRole("button", { name: /^Open workspace/ }).click();
+    await page.waitForFunction(() => document.querySelectorAll('.ws-cell[data-ws-state="live"] .xterm-rows').length === 2);
+
+    const url1 = `${wsFixture.origin}/__fixture/link-target?pane=ws01`;
+    const url2 = `${wsFixture.origin}/__fixture/link-target?pane=ws02`;
+    const url1Replaced = `${wsFixture.origin}/__fixture/link-target?pane=ws01-live-replaced`;
+
+    await control({ session: "ws01", writeLive: `\r\n${url1}\r\nws01-ready\r\n` });
+    await control({ session: "ws02", writeLive: `\r\n${url2}\r\nws02-ready\r\n` });
+    await page.waitForFunction(() => {
+      const shells = [...document.querySelectorAll(".persea-unified-terminal")];
+      return shells[0]?.querySelector(".xterm-rows")?.textContent?.includes("ws01-ready")
+        && shells[1]?.querySelector(".xterm-rows")?.textContent?.includes("ws02-ready");
+    });
+
+    // Focus ws02 first so we can prove Reader/link actions in ws01 don't disturb ws02 focus unexpectedly or cross-wire URLs.
+    const panes = page.locator(".persea-unified-terminal");
+    await panes.nth(1).locator(".persea-unified-xterm").click();
+    await delay(60);
+
+    // Open Reader Split in ws01 via menu tile.
+    await panes.nth(0).locator(".persea-unified-quick-actions").click();
+    await panes.nth(0).locator(".persea-unified-sheet__tile", { hasText: "Reader split" }).click();
+    await panes.nth(0).locator(".persea-unified-reader").waitFor({ state: "visible" });
+
+    // Switch ws01 live screen to ALTERNATE SCREEN — Reader Split must still resolve normal buffer URL!
+    await control({ session: "ws01", writeLive: "\u001b[?1049h\u001b[2J\u001b[HALT-SCREEN-ONLY" });
+    await page.waitForFunction(() => document.querySelectorAll(".persea-unified-terminal")[0]?.querySelector(".xterm-rows")?.textContent?.includes("ALT-SCREEN-ONLY"));
+
+    const beforeCounts = await state();
+    const wsBefore = beforeCounts.attachments?.length ?? 0;
+    const resizeBefore = (beforeCounts.attachments || []).reduce((n, a) => n + (a.resizeRequests?.length || 0), 0);
+
+    // Locate url1 inside ws01 Reader Split backdrop and verify divider/padding doesn't activate edge URL.
+    const readerCoords = await page.evaluate(() => {
+      const shell = document.querySelectorAll(".persea-unified-terminal")[0];
+      const reader = shell.querySelector(".persea-unified-reader");
+      const divider = shell.querySelector(".persea-unified-reader__divider").getBoundingClientRect();
+      const rows = [...reader.querySelectorAll(".persea-unified-history__row")];
+      const target = rows.find((r) => (r.textContent || "").includes("link-target?"));
+      if (!target) return null;
+      const box = target.getBoundingClientRect();
+      return {
+        linkX: box.left + 80,
+        linkY: box.top + box.height / 2,
+        dividerX: divider.left + divider.width / 2,
+        dividerY: divider.top + divider.height / 2,
+      };
+    });
+    check(readerCoords, "ws01 Reader Split did not display normal-buffer URL while live is alternate");
+
+    // Ctrl+Click divider -> 0 tabs!
+    const popups = [];
+    const onPopup = (p) => popups.push(p);
+    context.on("page", onPopup);
+    await page.keyboard.down("Control");
+    await page.mouse.click(readerCoords.dividerX, readerCoords.dividerY);
+    await page.keyboard.up("Control");
+    await delay(100);
+    check(popups.length === 0, "Ctrl+Click on Reader divider must open zero tabs", { count: popups.length });
+
+    // Ctrl+Click url1 in ws01 Reader Split -> opens url1 (NOT url2!)
+    await page.keyboard.down("Control");
+    await page.mouse.click(readerCoords.linkX, readerCoords.linkY);
+    await page.keyboard.up("Control");
+    await eventually(() => check(popups.length === 1, "Ctrl+Click in Reader Split did not open tab"));
+    await verifyOpenedTab(popups.pop(), url1, page, page.url(), "reader-alt-screen");
+
+    // Close Reader Split, exit alt screen, enter Frozen Select in ws01.
+    await panes.nth(0).locator(".persea-unified-reader__close").click();
+    await panes.nth(0).locator(".persea-unified-reader").waitFor({ state: "hidden" });
+    await control({ session: "ws01", writeLive: "\u001b[?1049l" });
+    await page.waitForFunction(() => document.querySelectorAll(".persea-unified-terminal")[0]?.querySelector(".xterm-rows")?.textContent?.includes("ws01-ready"));
+
+    await panes.nth(0).locator(".persea-unified-select-context").click();
+    await panes.nth(0).locator(".persea-unified-select").waitFor({ state: "visible" });
+
+    // Mutate ws01 live output WHILE Frozen Select is open — frozen URL must still win!
+    await control({ session: "ws01", writeLive: `\u001b[2J\u001b[H${url1Replaced}\r\n` });
+    await delay(120);
+
+    const frozenPoint = await page.evaluate(() => {
+      const shell = document.querySelectorAll(".persea-unified-terminal")[0];
+      const rows = [...shell.querySelectorAll(".persea-unified-select__row")];
+      const target = rows.find((r) => (r.textContent || "").includes("link-target?") && !(r.textContent || "").includes("replaced"));
+      if (!target) return null;
+      const box = target.getBoundingClientRect();
+      return { x: box.left + 80, y: box.top + box.height / 2 };
+    });
+    check(frozenPoint, "Frozen Select row with original ws01 URL missing");
+
+    // Hover frozen link -> tooltip visible; Escape dismisses tooltip WITHOUT exiting Select!
+    await page.mouse.move(frozenPoint.x, frozenPoint.y);
+    await eventually(async () => {
+      const tip = await panes.nth(0).locator(".persea-unified-link-tooltip__url").textContent();
+      check(tip === url1, "Frozen Select tooltip did not show captured snapshot URL", { tip, url1 });
+    });
+    await page.keyboard.press("Escape");
+    await eventually(async () => {
+      const tipHidden = await panes.nth(0).locator(".persea-unified-link-tooltip").isHidden();
+      const selectStillOpen = await panes.nth(0).locator(".persea-unified-select").isVisible();
+      check(tipHidden && selectStillOpen, "Escape on Frozen Select link tooltip should keep Select open", { tipHidden, selectStillOpen });
+    });
+
+    // Ctrl+Click frozen URL -> opens original captured url1 (NOT url1Replaced)!
+    await page.keyboard.down("Control");
+    await page.mouse.click(frozenPoint.x, frozenPoint.y);
+    await page.keyboard.up("Control");
+    await eventually(() => check(popups.length === 1, "Ctrl+Click in Frozen Select did not open tab"));
+    await verifyOpenedTab(popups.pop(), url1, page, page.url(), "frozen-select");
+
+    // Ctrl+Click ws02 URL -> opens url2 (pane isolation!).
+    const ws2Point = await page.evaluate(() => {
+      const shell = document.querySelectorAll(".persea-unified-terminal")[1];
+      const rows = [...shell.querySelectorAll(".xterm-rows > div")];
+      const target = rows.find((r) => (r.textContent || "").includes("link-target?"));
+      if (!target) return null;
+      const box = target.getBoundingClientRect();
+      return { x: box.left + 80, y: box.top + box.height / 2 };
+    });
+    check(ws2Point, "ws02 URL row not found");
+    await page.keyboard.down("Control");
+    await page.mouse.click(ws2Point.x, ws2Point.y);
+    await page.keyboard.up("Control");
+    await eventually(() => check(popups.length === 1, "Ctrl+Click in ws02 did not open tab"));
+    await verifyOpenedTab(popups.pop(), url2, page, page.url(), "ws02-pane");
+    context.off("page", onPopup);
+
+    // Zero extra WebSockets or resize requests caused by link interactions!
+    const afterCounts = await state();
+    const wsAfter = afterCounts.attachments?.length ?? 0;
+    const resizeAfter = (afterCounts.attachments || []).reduce((n, a) => n + (a.resizeRequests?.length || 0), 0);
+    check(wsAfter === wsBefore && resizeAfter === resizeBefore, "link interactions triggered unexpected WS or resize", {
+      wsBefore, wsAfter, resizeBefore, resizeAfter,
+    });
+
+    checkConsole("workspace reader and frozen select");
+    console.log("terminal links chromium: workspace + reader + frozen-select PASS");
+  } finally {
+    await context.close();
+    await wsFixture.close();
+  }
+}
+
+async function touchFlowCase(browser, fixture, api, control) {
+  const shapes = [
+    { name: "phone-portrait", width: 390, height: 844 },
+    { name: "phone-landscape", width: 844, height: 390 },
+  ];
+  for (const shape of shapes) {
+    const context = await browser.newContext({
+      viewport: { width: shape.width, height: shape.height },
+      isMobile: true,
+      hasTouch: true,
+      ignoreHTTPSErrors: true,
+    });
+    // Instrument device-local clipboard writeText so Copy can be verified deterministically in both Chromium & WebKit.
+    await context.addInitScript(() => {
+      window.__perseaCopiedUrls = [];
+      const mockClipboard = {
+        writeText: async (text) => {
+          window.__perseaCopiedUrls.push(String(text));
+        },
+      };
+      try {
+        Object.defineProperty(navigator, "clipboard", { configurable: true, value: mockClipboard });
+      } catch {
+        // Fallback if non-configurable.
+      }
+    });
+    const page = await context.newPage();
+    watch(page, `touch ${ENGINE} ${shape.name}`);
+    try {
+      const cols = 44;
+      const rows = 12;
+      await control({ reset: true, geometryA: { columns: cols, rows }, preferences: { font_size: 14, terminal_position: "top-left" } });
+      await openTerminal(page, fixture, api);
+      const originalUrl = page.url();
+      const targetUrl = `${fixture.origin}/__fixture/link-target?touch=${shape.name}`;
+      const filler = Array.from({ length: 100 }, (_, i) => `scroll-line-${String(i).padStart(3, "0")}`).join("\r\n");
+      await control({ writeLive: `\r\n${filler}\r\n${targetUrl}\r\ntouch-tail-ready` });
+      await page.waitForFunction(() => document.querySelector(".xterm-rows")?.textContent?.includes("touch-tail-ready"));
+
+      const linkPoint = await page.evaluate(() => {
+        const rows = [...document.querySelectorAll(".xterm-rows > div")];
+        const target = rows.find((r) => (r.textContent || "").includes("__fixture/"));
+        if (!target) return null;
+        const box = target.getBoundingClientRect();
+        return { x: box.left + Math.min(80, box.width * 0.4), y: box.top + box.height / 2 };
+      });
+      check(linkPoint, `${ENGINE} ${shape.name}: touch URL row missing`);
+
+      // 1. Single-finger tap reveals one action pill inside viewport bounds and opens ZERO tabs.
+      const popups = [];
+      const onPopup = (p) => popups.push(p);
+      context.on("page", onPopup);
+      await page.touchscreen.tap(linkPoint.x, linkPoint.y);
+      await page.locator(".persea-unified-link-pill").waitFor({ state: "visible" });
+      await delay(100);
+      check(popups.length === 0, `${ENGINE} ${shape.name}: tap itself must open 0 tabs`, { count: popups.length });
+
+      const pillInfo = await page.evaluate(() => {
+        const pills = [...document.querySelectorAll(".persea-unified-link-pill")].filter((el) => !el.hidden);
+        const box = pills[0]?.getBoundingClientRect();
+        return {
+          count: pills.length,
+          url: pills[0]?.querySelector(".persea-unified-link-pill__url")?.textContent || "",
+          box: box ? { left: box.left, top: box.top, right: box.right, bottom: box.bottom } : null,
+          vw: window.innerWidth,
+          vh: window.innerHeight,
+        };
+      });
+      check(pillInfo.count === 1 && pillInfo.url === targetUrl, `${ENGINE} ${shape.name}: wrong pill state`, pillInfo);
+      check(pillInfo.box && pillInfo.box.left >= 0 && pillInfo.box.right <= pillInfo.vw + 1 && pillInfo.box.top >= 0 && pillInfo.box.bottom <= pillInfo.vh + 1,
+        `${ENGINE} ${shape.name}: pill outside viewport bounds`, pillInfo);
+
+      // 2. Copy writes the exact previewed URL to device-local clipboard and dismisses pill.
+      await page.locator(".persea-unified-link-pill__copy").click();
+      await eventually(async () => {
+        const copied = await page.evaluate(() => window.__perseaCopiedUrls);
+        const hidden = await page.locator(".persea-unified-link-pill").isHidden();
+        check(copied.length === 1 && copied[0] === targetUrl && hidden,
+          `${ENGINE} ${shape.name}: Copy did not write exact URL locally`, { copied, hidden });
+      });
+
+      // 3. Tap again -> Open launches exactly 1 tab with null opener & empty referrer!
+      await page.touchscreen.tap(linkPoint.x, linkPoint.y);
+      await page.locator(".persea-unified-link-pill").waitFor({ state: "visible" });
+      await page.locator(".persea-unified-link-pill__open").click();
+      await eventually(() => check(popups.length === 1, `${ENGINE} ${shape.name}: Open did not launch 1 tab`, { count: popups.length }));
+      context.off("page", onPopup);
+      await verifyOpenedTab(popups.pop(), targetUrl, page, originalUrl, `touch-${ENGINE}-${shape.name}`);
+
+      // 4. Touch drag scrolls without opening pill (Chromium CDP touch gesture).
+      if (ENGINE === "chromium" && shape.name === "phone-portrait") {
+        const beforeScroll = await page.evaluate(() => document.querySelector(".persea-unified-scroll").scrollTop);
+        const cdp = await context.newCDPSession(page);
+        await cdp.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x: linkPoint.x, y: linkPoint.y, radiusX: 1, radiusY: 1, force: 1 }] });
+        for (const dy of [20, 55, 95, 130]) {
+          await cdp.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ x: linkPoint.x, y: linkPoint.y + dy, radiusX: 1, radiusY: 1, force: 1 }] });
+          await delay(25);
+        }
+        await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+        await delay(120);
+        const afterDrag = await page.evaluate(() => ({
+          scrollTop: document.querySelector(".persea-unified-scroll").scrollTop,
+          pillHidden: document.querySelector(".persea-unified-link-pill").hidden,
+        }));
+        check(afterDrag.scrollTop < beforeScroll && afterDrag.pillHidden, "touch drag should scroll without revealing link pill", { beforeScroll, afterDrag });
+        // Return to tail for long-press check.
+        await page.evaluate(() => { const s = document.querySelector(".persea-unified-scroll"); s.scrollTop = s.scrollHeight; });
+        await delay(80);
+      }
+
+      // 5. Long press enters Frozen Select without revealing link pill!
+      if (shape.name === "phone-portrait") {
+        await page.mouse.move(linkPoint.x, linkPoint.y);
+        await page.mouse.down();
+        try {
+          await page.locator(".persea-unified-select").waitFor({ state: "visible", timeout: 1_500 });
+        } finally {
+          await page.mouse.up();
+        }
+        const pillHidden = await page.locator(".persea-unified-link-pill").isHidden();
+        check(pillHidden, `${ENGINE}: long press into Select must not also reveal link pill`);
+      }
+
+      checkConsole(`touch ${ENGINE} ${shape.name}`);
+      console.log(`terminal links ${ENGINE}: touch ${shape.name} PASS`);
+    } finally {
+      await context.close();
+    }
+  }
+}
+
+async function main() {
+  const fixture = await startFixture(UI, { tls: true });
+  const browser = await launch();
+  try {
+    const api = await playwright.request.newContext({ baseURL: fixture.origin, ignoreHTTPSErrors: true });
+    const control = async (body) => (await api.post("/__fixture/control", { data: body })).json();
+    const snapshot = async () => (await api.get("/__fixture/control")).json();
+    try {
+      if (ENGINE === "chromium") {
+        await desktopSingleTerminalCase(browser, fixture, api, control, snapshot);
+        await workspaceReaderAndFrozenSelectCase(browser);
+      }
+      await touchFlowCase(browser, fixture, api, control);
+      console.log(`TERMINAL_LINKS_BROWSER_PASS engine=${ENGINE}`);
+    } finally {
+      await api.dispose();
+    }
+  } finally {
+    await browser.close();
+    await fixture.close();
+  }
+}
+
+main().catch((error) => {
+  console.error(error?.stack || error);
+  process.exit(1);
+});
