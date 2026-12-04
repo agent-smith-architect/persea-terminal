@@ -8,7 +8,7 @@ when you close the browser or lose your connection.
 
 <img src="docs/images/workspace-desktop.png" alt="A three-pane workspace with compact desktop header chrome, left-hand Edit control, workspace switcher, drag-to-dock pane grips, per-pane maximize icons, and unlocked dividers showing a Go test run, live HTTP logs, and a coding-agent review side by side" width="100%">
 
-- **Keep sessions together.** Arrange up to six terminals in saved or instant scratch multi-pane [workspaces](ui/workspaces.md): split straight out of any desktop terminal with zero reconnect and save with one click, drag panes into 5-zone splits or swaps, resize unlocked desktop dividers with per-device weights and Undo, maximize any pane right from its header, edit layouts in a non-refitting floating overlay, flip between saved workspaces instantaneously via a lease-safe Cool Pool with `persea-resume.` delta catch-up, or open an in-pane **Reader Split** to read scrollback alongside live output with no extra connection.
+- **Keep sessions together.** Arrange up to six terminals in saved or instant scratch multi-pane [workspaces](ui/workspaces.md): switch directly from a stable, reorderable top workspace tab strip with miniature layout glyphs and `+N` overflow, reopen directly on Dashboard clicks or same-tab reloads (while keeping cold URLs and unadopted sessions gated), split straight out of any desktop terminal with zero reconnect and save with one click, drag panes into 5-zone splits or swaps, resize unlocked desktop dividers with per-device weights and Undo, maximize any pane right from its header (revealing contextual pane capsules), edit layouts in a non-refitting floating overlay, flip between saved workspaces instantaneously via a lease-safe Cool Pool with `persea-resume.` delta catch-up, or open an in-pane **Reader Split** to read scrollback alongside live output with no extra connection.
 - **Never disturb your tmux workflow.** Native tmux clients can stay attached. Opening a browser, dragging dividers, docking panes, or toggling Reader Split never resizes tmux (opt-in **Fit width** chips let you refit only when you ask); shorter grids fill tall viewports with retained normal-screen scrollback, copying stays scroll-stable across focus and protocol events and writes portable monospace rich HTML and plain text, and `Shift+Click` selection spans history and live rows.
 - **Pick up where you left off.** Reconnect restores retained output over compressed incremental catch-up and recovers automatically from session-broker restarts; uncertain input is never replayed.
 - **Share text, images, and files across devices.** A built-in [shared clipboard](ui/clipboard.md) supports direct device paste, expiring text and image clips, OSC 52 copies, and temporary composer file/document/image staging (`⊕` picker, `Cmd/Ctrl+V`, or drag and drop) with TTL hints.
@@ -100,7 +100,9 @@ lifecycle, and capture details.
 
 ### Requirements
 
-- **Server:** Linux and tmux. Production installation also uses systemd, Tailscale,
+- **Server:** Linux and tmux (tmux 3.4+ supported; tmux 3.7+/3.8 with upstream
+  `send-keys` read-only fix recommended for DEC Mode 2026 synchronized output
+  with inline TUI agents). Production installation also uses systemd, Tailscale,
   and administrator access.
 - **Build from source:** Go, Node.js, and npm at the versions specified in
   [go.mod](go.mod), [ui/.nvmrc](ui/.nvmrc), and [ui/package.json](ui/package.json);

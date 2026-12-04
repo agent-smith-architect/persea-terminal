@@ -722,7 +722,7 @@ async function bootCurrentRoute(): Promise<void> {
   // `engine` in a workspace fragment is a typed refusal, and a workspace is
   // never redirected to /terminal.
   if (window.location.pathname === "/workspace") {
-    const wsHandle = await bootWorkspace({ root, styleNonce, managePopState: false });
+    const wsHandle = await bootWorkspace({ root, styleNonce, managePopState: false, initialLoad });
     if (routeGen !== routeBootGeneration) {
       wsHandle.dispose();
       return;

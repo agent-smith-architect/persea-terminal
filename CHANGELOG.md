@@ -4,6 +4,39 @@ Notable user-facing changes are recorded here. Releases use [Semantic Versioning
 
 ## Unreleased
 
+## 0.1.40 — 2026-12-04
+
+### Added
+
+- **Multi-workspace top tab strip with visual distinction & custom ordering:**
+  - Replaced the fixed two-item quick-link cap with a diffed, responsive workspace tab strip (`<nav class="ws-workspace-strip">`) displaying as many saved workspaces as fit cleanly in stable order, highlighting the active workspace in-place (`aria-current="page"` and bottom accent bar) with a synthetic leading tab for `#scratch` workspaces and an rAF-coalesced `ResizeObserver` that folds overflow tabs into a `+N ▾` switcher badge while keeping the active tab visible.
+  - Visually separated workspaces from terminal sessions: workspace tabs render as architectural flat tabs with miniature layout wireframe glyphs (no circular green session dots), while pane controls retain distinct `999px` capsule styling with live status dots.
+  - Added per-browser custom workspace ordering (`localStorage` `persea-ws-order-v1`) via `↑`/`↓` reorder controls, **Reset order**, and polite status announcements in the Workspace Switcher popover, and fixed `upsertWorkspaceRecord` to preserve canonical server sort order.
+- **Direct workspace open on Dashboard click & same-tab reload (Option C):**
+  - Clicking a saved workspace from the Dashboard or reloading a live saved workspace in the same visible tab now opens panes directly without stopping at the landing card (`claimIntent: true`, `allowAdopt: false`).
+  - Unadopted (`adoptable`) sessions are never auto-adopted on direct open; instead they render an explicit in-pane **Enable session** affordance (`adopt_required`). Cold URLs, new tabs, `Ctrl`/`Cmd`-clicks, bare hash edits, Back/Forward navigations, hidden tabs, and `#scratch` reloads remain on the landing card with zero WebSockets.
+- **Pane-header `Switched` badge:**
+  - Switched panes now display a `Switched` badge directly inside `.ws-cell__header` so `Save switch` stays grounded even when the top-bar pane picker is hidden.
+
+### Changed
+
+- **Contextual desktop pane capsules:**
+  - Hidden the redundant top-bar pane picker while unzoomed on fine-pointer desktops (since panes are directly visible below). Maximizing a pane collapses inactive workspace tabs and reveals rounded pane capsules (`1`–`6`) inline beside **Restore grid**; coarse touch devices keep inline capsules (`>= 44px`), and `Alt+Shift+F6` opens a transient quick-picker overlay with `1`–`6` index badges and safe focus restoration.
+
+### Fixed
+
+- **DEC Mode 2026 synchronized output scroll-backdrop deferral & `DECRQM` reply suppression:**
+  - Deferred `syncNativeScroll`, `scheduleLiveScrollSync`, and `handleXtermScroll` while `@xterm/xterm`'s `synchronizedOutputMode` is active (flushing on `CSI ? 2026 l` or xterm's 1 s `onRender` fallback) so `TerminalHistoryBackdrop` and the native scroll range never shift mid-frame against a frozen live grid.
+  - Consumed `DECRQM` (`CSI ? Ps $ p` / `CSI Ps $ p`) in xterm's parser so browser terminals attached over tmux control mode do not emit duplicate or late `$y` replies into the pane's stdin alongside tmux's own replies (leaving `DSR`, focus, and mouse reporting untouched).
+- **Keyboard pane-picker event handling:**
+  - Stopped `keydown` propagation on handled keys inside `handlePickerKeyDown` so replacing pill DOM nodes during `Z` (zoom focused pill), `U` (undo), `W` (open switcher), or `Escape` can never bubble to the header handler and double-toggle, and enabled `Alt+Shift+F6` → `W` on single-pane workspaces.
+- **Pane-pill CSS specificity:**
+  - Raised `.ws-workspace-header button.ws-pane-pill` selector specificity so generic header button resets no longer flatten pane pills into rectangular buttons.
+
+### Documentation
+
+- Updated `README.md` and `ui/workspaces.md` for the multi-workspace tab strip, custom ordering, contextual pane capsules, direct reload/Dashboard open, and tmux 3.7+/3.8 Mode 2026 guidance.
+
 ## 0.1.39 — 2026-12-03
 
 ### Added

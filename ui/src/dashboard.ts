@@ -36,6 +36,7 @@ const APPEARANCE_FONT_SIZES: readonly number[] = Object.freeze(
 );
 import { WorkspaceAPI, WorkspaceAPIError, workspaceAPIMessage, type WorkspaceMetadataInput, type WorkspaceRecord } from "./workspace_api";
 import { workspaceURL } from "./workspace_url";
+import { stageWorkspaceOpenIntent } from "./workspace_navigation";
 import { unifiedAdoptURL } from "./terminal_adopt_url";
 import { PHONE_STATE_NOTICE, stablePostureEnvironment, workspacePosture } from "./workspace_posture";
 import { unifiedInventoryDetail, type UnifiedInventoryDetail } from "./unified_close_policy";
@@ -1167,6 +1168,10 @@ export class Dashboard {
     const diagram = element("div", "workspace-panel__diagram");
     const info = element("div", "workspace-panel__info");
     const open = element("a", "workspace-panel__open", record.name); open.href = workspaceURL(window.location.href, record.name); open.dataset.workspaceAction = "open";
+    open.addEventListener("click", (event) => {
+      if (!event.isTrusted || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+      try { stageWorkspaceOpenIntent(window.sessionStorage, latest().workspaceId); } catch { /* best-effort direct open */ }
+    });
     const summary = element("span", "workspace-panel__summary");
     const metaLine = element("span", "workspace-panel__meta-line");
     const tagsEl = element("div", "workspace-panel__tags");
@@ -1754,6 +1759,10 @@ export class Dashboard {
       this.syncWorkspaceCreateForm(form);
       const openLink = element("a", "action workspace-panel__created-open", `Open ${created.name}`);
       openLink.href = workspaceURL(window.location.href, created.name);
+      openLink.addEventListener("click", (event) => {
+        if (!event.isTrusted || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+        try { stageWorkspaceOpenIntent(window.sessionStorage, created.workspaceId); } catch { /* best-effort direct open */ }
+      });
       status.replaceChildren(element("span", undefined, `Workspace “${created.name}” created. `), openLink);
     } catch (error) {
       status.textContent = workspaceAPIMessage(error, "created").detail;
@@ -1881,6 +1890,10 @@ export class Dashboard {
       this.renderWorkspaces();
       const openLink = element("a", "action workspace-panel__created-open", `Open ${created.name}`);
       openLink.href = workspaceURL(window.location.href, created.name);
+      openLink.addEventListener("click", (event) => {
+        if (!event.isTrusted || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+        try { stageWorkspaceOpenIntent(window.sessionStorage, created.workspaceId); } catch { /* best-effort direct open */ }
+      });
       status.replaceChildren(element("span", undefined, `Duplicated as “${created.name}”. `), openLink);
     } catch (error) {
       status.textContent = workspaceAPIMessage(error, "duplicated").detail;

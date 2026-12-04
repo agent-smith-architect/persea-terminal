@@ -387,18 +387,14 @@ async function main() {
       await page.click(".ws-editor__save");
       await page.waitForFunction((expected) => !document.querySelector(".ws-editor:not([hidden])") && document.querySelector('.ws-cell[data-ws-session="ws01"] .ws-cell__hint')?.textContent === expected, alias, { timeout: 15_000 });
       await page.reload({ waitUntil: "load" });
-      await page.waitForSelector(".ws-landing__open", { timeout: 15_000 });
-      const beforeOpen = await page.evaluate(() => ({ cells: document.querySelectorAll(".ws-cell").length, xterms: document.querySelectorAll(".xterm").length }));
-      await page.click(".ws-landing__open");
       await page.waitForFunction((expected) => document.querySelectorAll(".ws-cell").length === 6 && document.querySelector('.ws-cell[data-ws-session="ws01"] .ws-cell__hint')?.textContent === expected, alias, { timeout: 60_000 }).catch(() => null);
       const restored = await page.evaluate(() => ({
         cells: document.querySelectorAll(".ws-cell").length,
         toolbars: document.querySelectorAll(".persea-unified-toolbar").length,
         alias: document.querySelector('.ws-cell[data-ws-session="ws01"] .ws-cell__hint')?.textContent || null,
       }));
-      evidence.results.editSaveRestore = { alias, beforeOpen, restored };
-      check("F4", beforeOpen.cells === 0 && beforeOpen.xterms === 0, "durable reload remains attachment-free until trusted Open", beforeOpen);
-      check("F4", restored.cells === SESSION_COUNT && restored.toolbars === SESSION_COUNT && restored.alias === alias, "explicit Save survives reload and trusted reopen", restored);
+      evidence.results.editSaveRestore = { alias, restored };
+      check("F4", restored.cells === SESSION_COUNT && restored.toolbars === SESSION_COUNT && restored.alias === alias, "explicit Save survives same-tab reload with direct reopen", restored);
     }
 
     // Single-terminal control: obtain the product-generated link from the same

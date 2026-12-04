@@ -182,7 +182,11 @@ async function main() {
 
           const scrollState = () => page.evaluate(() => {
             const vp = document.querySelector(".persea-unified-scroll");
-            return { top: Math.round(vp.scrollTop), max: Math.round(vp.scrollHeight - vp.clientHeight) };
+            return {
+              top: Math.round(vp.scrollTop),
+              max: Math.round(vp.scrollHeight - vp.clientHeight),
+              height: Math.round(vp.scrollHeight),
+            };
           });
           const wireSummary = async () => {
             const att = (await snapshot()).attachments.at(-1);
@@ -317,7 +321,44 @@ async function main() {
           await page.waitForTimeout(120);
           const afterTypeState = await scrollState();
           assert.ok(afterTypeState.max - afterTypeState.top <= 4, `genuine typing must snap to live tail: ${JSON.stringify(afterTypeState)}`);
-          assert.equal((await wireSummary()).resizes, resizesBefore, "copy/focus/select scroll checks emitted zero RESIZE_REQUEST");
+
+          // 9. DECRQM ($p) queries forwarded over tmux -CC %output must NEVER trigger
+          // duplicate/late DECRPM ($y) replies through xterm.js onData -> INPUT.
+          const beforeDecrqm = await wireSummary();
+          await control({ writeLive: "\u001b[?2026$p\u001b[?2027$p\u001b[20$p" });
+          await page.waitForTimeout(150);
+          const afterDecrqm = await wireSummary();
+          assert.equal(
+            afterDecrqm.inputs.slice(beforeDecrqm.inputs.length),
+            "",
+            `DECRQM queries must emit zero browser-side $y replies: ${JSON.stringify(afterDecrqm.inputs.slice(beforeDecrqm.inputs.length))}`,
+          );
+
+          // 10. DEC Mode 2026 (CSI ? 2026 h ... CSI ? 2026 l): scroll-backdrop sync
+          // stays deferred while synchronizedOutputMode is active and catches up cleanly on exit.
+          const beforeSync = await scrollState();
+          assert.ok(beforeSync.height > 1000, `expected valid scrollHeight before Mode 2026 check: ${JSON.stringify(beforeSync)}`);
+          const syncLines = Array.from({ length: 30 }, (_, idx) => `SYNC_2026_LINE_${String(idx + 1).padStart(2, "0")}`).join("\r\n") + "\r\n";
+          await control({ writeLive: `\u001b[?2026h${syncLines}` });
+          await page.waitForTimeout(140);
+          const duringSync = await scrollState();
+          assert.equal(
+            duringSync.height,
+            beforeSync.height,
+            `Mode 2026 must defer history-backdrop scrollHeight growth until CSI ? 2026 l (before=${beforeSync.height}, during=${duringSync.height})`,
+          );
+          await control({ writeLive: "\u001b[?2026l" });
+          await page.waitForFunction(
+            (prevH) => Math.round(document.querySelector(".persea-unified-scroll")?.scrollHeight ?? 0) > prevH,
+            beforeSync.height,
+            { timeout: 5000 },
+          );
+          await page.waitForTimeout(80);
+          const afterSync = await scrollState();
+          assert.ok(afterSync.height > beforeSync.height, `Mode 2026 exit must flush deferred scroll sync: ${JSON.stringify(afterSync)}`);
+          assert.ok(afterSync.max - afterSync.top <= 4, `Mode 2026 exit must keep live tail pinned: ${JSON.stringify(afterSync)}`);
+
+          assert.equal((await wireSummary()).resizes, resizesBefore, "copy/focus/select/sync scroll checks emitted zero RESIZE_REQUEST");
         }
 
         assert.deepEqual(consoleMessages, [], "browser console was not clean");

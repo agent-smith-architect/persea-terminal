@@ -40,6 +40,9 @@ export type PaneState =
   | Readonly<{ kind: "duplicate_refused" }>
   | Readonly<{ kind: "realm_unavailable" }>
   | Readonly<{ kind: "projection"; state: ProjectionPaneState }>
+  // Explicit opt-in gate when a workspace opened without adoption authority
+  // (same-tab reload or Dashboard click) encounters an adoptable session.
+  | Readonly<{ kind: "adopt_required" }>
   | Readonly<{ kind: "reconnecting"; reason: string }>
   | Readonly<{ kind: "reattaching"; reason: string }>
   | Readonly<{ kind: "takeover_pending"; reason: string }>
@@ -55,7 +58,7 @@ export type PaneState =
 export type PaneStateKind = PaneState["kind"];
 export const PANE_STATE_KINDS: readonly PaneStateKind[] = Object.freeze([
   "resolving", "connecting", "live", "missing", "ambiguous", "create_failed", "duplicate_refused", "realm_unavailable",
-  "projection", "reconnecting", "reattaching", "takeover_pending", "displaced", "failed", "rate_limited", "closed", "not_opened",
+  "projection", "reconnecting", "reattaching", "takeover_pending", "displaced", "failed", "rate_limited", "closed", "not_opened", "adopt_required",
 ]);
 // Derived from a record the compiler checks against the shared projection
 // type: a projection state added in dashboard.ts without an entry here fails
@@ -66,7 +69,7 @@ const PROJECTION_PANE_STATE_SET = {
 } satisfies Record<ProjectionPaneState, true>;
 export const PROJECTION_PANE_STATES: readonly ProjectionPaneState[] = Object.freeze(Object.keys(PROJECTION_PANE_STATE_SET) as ProjectionPaneState[]);
 
-export type PaneAffordance = "create" | "skip" | "retry" | "take_control" | "dashboard";
+export type PaneAffordance = "adopt" | "create" | "skip" | "retry" | "take_control" | "dashboard";
 export type PaneTone = "neutral" | "waiting" | "live" | "blocked" | "failed";
 export type PaneStateCopy = Readonly<{ tone: PaneTone; badge: string; headline: string; detail: string; code?: string; affordances: readonly PaneAffordance[] }>;
 
@@ -162,6 +165,8 @@ export function paneStateCopy(state: PaneState): PaneStateCopy {
         ? copy("waiting", "adopting", "Adopting", detail)
         : copy("blocked", state.state.replace(/_/g, " "), "Cannot open here", detail, ["retry", "dashboard"], state.state);
     }
+    case "adopt_required":
+      return copy("blocked", "not enabled", "Browser access not enabled", "Enable browser access to open this session in this pane.", ["adopt", "dashboard"]);
     case "reconnecting": return copy("waiting", "reconnecting", "Reconnecting", "The connection dropped; this pane is reconnecting on its own.", [], state.reason);
     case "reattaching": return copy("waiting", "reattaching", "Reattaching", "The session refused a frame while attaching; this pane is reattaching with a fresh handle.", [], state.reason);
     case "takeover_pending": { const notice = unifiedCloseNotice(state.reason); return copy("blocked", "controlled elsewhere", notice.headline, notice.detail, ["take_control", "dashboard"], state.reason); }
@@ -199,7 +204,7 @@ function setWeightClass(node: HTMLElement, weight: number): void {
 }
 
 const AFFORDANCE_LABEL: Readonly<Record<PaneAffordance, string>> = Object.freeze({
-  create: "Create session", skip: "Skip this pane", retry: "Retry", take_control: "Take control", dashboard: "Dashboard",
+  adopt: "Enable session", create: "Create session", skip: "Skip this pane", retry: "Retry", take_control: "Take control", dashboard: "Dashboard",
 });
 
 // --- Cells.
@@ -211,6 +216,7 @@ export type WorkspaceCell = Readonly<{
   mount: HTMLElement;
   setLeaf(leaf: WorkspaceLeaf): void;
   setState(state: PaneState): void;
+  setSwitched(switched: boolean, viewingName?: string): void;
   state(): PaneState;
 }>;
 
@@ -260,6 +266,7 @@ class CellView implements WorkspaceCell {
   readonly mount = element("div", "ws-cell__mount");
   private readonly header = element("div", "ws-cell__header");
   private readonly dragGrip = element("button", "ws-cell__drag-grip", "⋮⋮");
+  private readonly switchedTag = element("span", "ws-cell__switched", "Switched");
   private readonly zoomBtn = element("button", "ws-cell__zoom");
   private readonly badge = element("span", "ws-cell__badge");
   private readonly slot = element("div", "ws-cell__state");
@@ -304,9 +311,10 @@ class CellView implements WorkspaceCell {
       onZoomClick(this.currentKey);
     });
     this.renderZoomButton();
+    this.switchedTag.hidden = true;
     this.header.tabIndex = 0;
     this.header.setAttribute("aria-label", `Focus pane ${session.name}`);
-    this.header.append(this.dragGrip, this.name, this.hint, this.scope, this.badge, this.zoomBtn);
+    this.header.append(this.dragGrip, this.name, this.hint, this.scope, this.badge, this.switchedTag, this.zoomBtn);
     this.slot.setAttribute("role", "status");
     this.slot.setAttribute("aria-live", "polite");
     this.slot.append(this.headline, this.detail, this.code, this.actions);
@@ -336,6 +344,19 @@ class CellView implements WorkspaceCell {
     if (this.zoomed === zoomed) return;
     this.zoomed = zoomed;
     this.renderZoomButton();
+  }
+
+  setSwitched(switched: boolean, viewingName?: string): void {
+    this.switchedTag.hidden = !switched;
+    if (switched) {
+      this.element.dataset.wsSwitched = "true";
+      this.switchedTag.title = viewingName
+        ? `Viewing ${viewingName} instead of saved ${this.currentLeaf.session.name}`
+        : `Viewing a different session than saved ${this.currentLeaf.session.name}`;
+    } else {
+      delete this.element.dataset.wsSwitched;
+      this.switchedTag.removeAttribute("title");
+    }
   }
 
   private renderZoomButton(): void {
@@ -414,7 +435,10 @@ class CellView implements WorkspaceCell {
     const button = element("button", "ws-cell__action", AFFORDANCE_LABEL[affordance]);
     button.type = "button";
     button.dataset.wsAffordance = affordance;
-    button.addEventListener("click", () => this.onAffordance(this, affordance));
+    button.addEventListener("click", (event) => {
+      if ((affordance === "adopt" || affordance === "create") && !event.isTrusted) return;
+      this.onAffordance(this, affordance);
+    });
     return button;
   }
 }

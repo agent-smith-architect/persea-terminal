@@ -203,10 +203,11 @@ async function main() {
       assert.ok(snapAfterDeviceResize.attachments.every((a) => a.resizes === 0) && snapAfterDeviceResize.counters.refits === 0,
         "desktop divider adjustment must emit zero RESIZE_REQUEST and zero refits");
 
-      // Reload workspace -> per-device divider weight restores cleanly on this device.
+      // Reload live saved workspace -> Option C direct reopen restores panes
+      // automatically without stopping at .ws-landing, preserving per-device weight.
       await page.reload();
-      await page.locator(".ws-landing__open").click();
       await page.waitForFunction(() => document.querySelectorAll('.ws-cell[data-ws-state="live"] .xterm-rows').length === 2);
+      assert.equal(await page.locator(".ws-landing").count(), 0, "same-tab reload of live saved workspace must open directly without landing card");
       const restoredWeight = await page.locator(".ws-divider").first().getAttribute("aria-valuenow");
       assert.equal(restoredWeight, "55", "reloading workspace must restore per-device divider weight");
 
@@ -444,8 +445,11 @@ async function main() {
       const switchHeaderState = await page.evaluate(() => {
         const btn = document.querySelector(".ws-workspace-save-switch");
         const pillTag = document.querySelector('.ws-pane-pill[data-ws-session="ws01"] .ws-pane-pill__tag');
+        const cellTag = document.querySelector('.ws-cell[data-ws-session="ws01"] .ws-cell__switched');
         return {
           pillTag: pillTag?.textContent ?? "",
+          cellTag: cellTag?.textContent ?? "",
+          cellTagHidden: cellTag?.hidden ?? true,
           btnHidden: btn?.hidden,
           btnDisabled: btn?.disabled,
           btnLabel: btn?.getAttribute("aria-label") ?? "",
@@ -453,6 +457,8 @@ async function main() {
         };
       });
       assert.equal(switchHeaderState.pillTag, "Switched");
+      assert.equal(switchHeaderState.cellTag, "Switched", "switched pane must show Switched badge right in its pane header");
+      assert.equal(switchHeaderState.cellTagHidden, false, "pane header Switched badge must be visible when switched");
       assert.equal(switchHeaderState.btnHidden, false, "Save switch button must appear when designated pane is switched");
       assert.equal(switchHeaderState.btnDisabled, false, "Save switch must be enabled for a non-duplicate target");
       assert.ok(switchHeaderState.btnLabel.includes("ws03"), `Save switch aria-label must name ws03 (got ${switchHeaderState.btnLabel})`);
@@ -1041,7 +1047,10 @@ async function main() {
       assert.equal(await page.locator(".ws-workspace-undo-layout").isVisible(), true, "Undo must appear after structural dock");
       assert.equal(await page.locator(".ws-workspace-revert-layout").isVisible(), true, "Revert must appear after structural dock");
 
-      // 12b. Drag ws02 header pane pill to bottom zone of ws01 -> stacks vertically (column) with ZERO reconnect!
+      // 12b. Open transient Alt+Shift+F6 pane overlay and drag ws02 pill to bottom zone of ws01 -> stacks vertically (column) with ZERO reconnect!
+      await page.locator('.ws-cell[data-ws-session="ws01"] .xterm-screen').click();
+      await page.keyboard.press("Alt+Shift+F6");
+      await page.locator('.ws-pane-picker[data-ws-picker-mode="overlay"]').waitFor({ state: "visible" });
       await dragToZone(page.locator('.ws-pane-pill[data-ws-session="ws02"]'), "ws01", 0.5, 0.88);
       await page.waitForFunction(() => document.querySelector(".ws-root > .ws-split")?.classList.contains("ws-split--column") === true);
       const afterPillDock = await snap();
@@ -1586,12 +1595,12 @@ async function main() {
 
       const durableAfterSaveAs = await page.evaluate((id) => ({
         scratchDeleted: sessionStorage.getItem(`persea-workspace-scratch-v1:${id}`) === null,
-        badgeHidden: document.querySelector(".ws-workspace-scratch-badge")?.hidden,
+        badgeAbsent: document.querySelector(".ws-workspace-scratch-badge") === null,
         saveAsHidden: document.querySelector(".ws-workspace-save-as")?.hidden,
         editVisible: !document.querySelector(".ws-workspace-edit")?.hidden,
       }), scratchId);
       assert.equal(durableAfterSaveAs.scratchDeleted, true, "Save as workspace must delete the tab scratch entry");
-      assert.equal(durableAfterSaveAs.badgeHidden, true, "durable header must hide Unsaved badge");
+      assert.equal(durableAfterSaveAs.badgeAbsent, true, "durable header must remove Unsaved scratch tab badge");
       assert.equal(durableAfterSaveAs.saveAsHidden, true, "durable header must hide Save as workspace button");
       assert.equal(durableAfterSaveAs.editVisible, true, "durable header must show Edit workspace button");
 
@@ -1821,21 +1830,24 @@ async function main() {
       const chromeMetrics = await page.evaluate(() => {
         const header = document.querySelector(".ws-workspace-header");
         const cellHeader = document.querySelector('.ws-cell[data-ws-state="live"] .ws-cell__header');
-        const identity = document.querySelector(".ws-workspace-identity");
+        const nav = document.querySelector(".ws-workspace-nav");
         const trigger = document.querySelector(".ws-workspace-switcher__trigger");
         const edit = document.querySelector(".ws-workspace-edit");
+        const picker = document.querySelector(".ws-pane-picker");
         return {
           headerH: header?.getBoundingClientRect().height ?? 999,
           cellHeaderH: cellHeader?.getBoundingClientRect().height ?? 999,
-          editInIdentity: Boolean(identity && edit && identity.contains(edit)),
+          editInNav: Boolean(nav && edit && nav.contains(edit)),
           triggerRight: trigger?.getBoundingClientRect().right ?? 0,
           editLeft: edit?.getBoundingClientRect().left ?? 0,
+          pickerHiddenUnzoomed: picker?.hidden ?? false,
         };
       });
       assert.ok(chromeMetrics.headerH <= 38.5, `desktop workspace header must be <= 38px (got ${chromeMetrics.headerH}px)`);
       assert.ok(chromeMetrics.cellHeaderH <= 34.5, `desktop pane header must be <= 34px (got ${chromeMetrics.cellHeaderH}px)`);
-      assert.equal(chromeMetrics.editInIdentity, true, "Edit button must live inside LHS .ws-workspace-identity cluster");
+      assert.equal(chromeMetrics.editInNav, true, "Edit button must live inside LHS .ws-workspace-nav cluster");
       assert.ok(chromeMetrics.editLeft >= chromeMetrics.triggerRight - 1, `Edit button must sit beside switcher trigger on LHS (${JSON.stringify(chromeMetrics)})`);
+      assert.equal(chromeMetrics.pickerHiddenUnzoomed, true, "unzoomed desktop must hide redundant top-bar pane picker");
 
       // Measure terminal viewport & font before opening floating Edit overlay.
       const beforeEditGeo = await page.evaluate(() => ({
@@ -1864,30 +1876,45 @@ async function main() {
       await page.locator(".ws-editor__cancel").click();
       await page.waitForFunction(() => document.querySelector(".ws-editor")?.hidden === true);
 
-      // 15c. Per-pane maximize from UNFOCUSED pane (1 click focuses + maximizes), pane restore, and pill double-click!
-      await page.locator('.ws-pane-pill[data-ws-session="ws02"]').click();
+      // 15c. Per-pane maximize from UNFOCUSED pane (1 click focuses + maximizes,
+      // reveals inline pane pills, collapses inactive workspace tabs), pane switch
+      // via zoomed pill, and double-click zoomed pill to restore grid!
+      await page.locator('.ws-cell[data-ws-session="ws02"] .xterm-screen').click();
       assert.equal(await page.evaluate(() => document.querySelector('.ws-cell[data-ws-designated="true"]')?.dataset.wsSession), "ws02");
       await page.locator('.ws-cell[data-ws-session="ws01"] .ws-cell__zoom').click();
-      const unfocusedZoom = await page.evaluate(() => ({
-        designated: document.querySelector('.ws-cell[data-ws-designated="true"]')?.dataset.wsSession,
-        rootZoomed: document.querySelector(".ws-root")?.dataset.wsZoomed,
-        ws02Display: getComputedStyle(document.querySelector('.ws-cell[data-ws-session="ws02"]')).display,
-        topRestoreVisible: document.querySelector(".ws-workspace-zoom")?.hidden === false,
-      }));
+      const unfocusedZoom = await page.evaluate(() => {
+        const picker = document.querySelector(".ws-pane-picker");
+        const pill = document.querySelector('.ws-pane-pill[data-ws-session="ws01"]');
+        return {
+          designated: document.querySelector('.ws-cell[data-ws-designated="true"]')?.dataset.wsSession,
+          rootZoomed: document.querySelector(".ws-root")?.dataset.wsZoomed,
+          ws02Display: getComputedStyle(document.querySelector('.ws-cell[data-ws-session="ws02"]')).display,
+          topRestoreVisible: document.querySelector(".ws-workspace-zoom")?.hidden === false,
+          pickerMode: picker?.dataset.wsPickerMode ?? "",
+          pickerHidden: picker?.hidden ?? true,
+          pillRadius: pill ? parseFloat(getComputedStyle(pill).borderTopLeftRadius) : 0,
+          inactiveTabDisplays: [...document.querySelectorAll('.ws-workspace-tab:not([data-ws-current="true"])')].map((t) => getComputedStyle(t).display),
+        };
+      });
       assert.equal(unfocusedZoom.designated, "ws01", "clicking unfocused pane maximize must designate ws01");
       assert.equal(unfocusedZoom.rootZoomed, "true", "clicking unfocused pane maximize must zoom ws01");
       assert.equal(unfocusedZoom.ws02Display, "none", "sibling ws02 must be hidden when ws01 is maximized");
       assert.equal(unfocusedZoom.topRestoreVisible, true, "contextual top-bar Restore grid must appear while zoomed");
-      await page.locator('.ws-cell[data-ws-session="ws01"] .ws-cell__zoom').click();
-      assert.equal(await page.evaluate(() => document.querySelector(".ws-root")?.dataset.wsZoomed ?? ""), "", "clicking pane zoom button again must restore grid");
-      await page.locator('.ws-pane-pill[data-ws-session="ws02"]').dblclick();
-      assert.equal(await page.evaluate(() => document.querySelector(".ws-root")?.dataset.wsZoomed), "true", "double-clicking pane pill must maximize pane");
+      assert.equal(unfocusedZoom.pickerMode, "inline", "zoomed mode must show pane capsules inline in top bar");
+      assert.equal(unfocusedZoom.pickerHidden, false, "zoomed mode must unhide pane picker");
+      assert.ok(unfocusedZoom.pillRadius >= 100, `pane pills must retain capsule border-radius (999px) over header button reset (got ${unfocusedZoom.pillRadius}px)`);
+      assert.ok(unfocusedZoom.inactiveTabDisplays.length > 0 && unfocusedZoom.inactiveTabDisplays.every((d) => d === "none"),
+        `zoomed mode must collapse inactive workspace tabs (${JSON.stringify(unfocusedZoom.inactiveTabDisplays)})`);
+      await page.locator('.ws-pane-pill[data-ws-session="ws02"]').click();
+      assert.equal(await page.evaluate(() => document.querySelector('.ws-cell[data-ws-designated="true"]')?.dataset.wsSession), "ws02",
+        "clicking zoomed pane pill must switch the maximized pane to ws02");
       await page.locator('.ws-pane-pill[data-ws-session="ws02"]').dblclick();
       assert.equal(await page.evaluate(() => document.querySelector(".ws-root")?.dataset.wsZoomed ?? ""), "", "double-clicking zoomed pane pill must restore grid");
+      assert.equal(await page.evaluate(() => document.querySelector(".ws-pane-picker")?.hidden), true, "restoring grid on desktop must hide pane picker again");
 
       // 15d. Scroll ws01 UP into history, stamp its .xterm DOM, swap panes (unsaved layout),
       // switch AlphaPool -> BetaPool -> AlphaPool via Cool Pool with real persea-resume. delta catch-up!
-      await page.locator('.ws-pane-pill[data-ws-session="ws01"]').click();
+      await page.locator('.ws-cell[data-ws-session="ws01"] .xterm-screen').click();
       const scrollBeforePark = await page.evaluate(() => {
         const scroller = document.querySelector('.ws-cell[data-ws-session="ws01"] .persea-unified-scroll');
         const xterm = document.querySelector('.ws-cell[data-ws-session="ws01"] .xterm');
@@ -2051,6 +2078,219 @@ async function main() {
         assert.deepEqual(tabletErrors, [], `Coarse tablet workspace errors: ${JSON.stringify(tabletErrors)}`);
         await tabletContext.close();
       }
+    }
+
+    // --- 16. Multi-workspace top tab strip (fit + +N overflow, visual distinction,
+    // custom order + Reset), contextual F6 pane overlay (focused-pill Z, 1-pane W,
+    // focus restoration), and Option C direct-open security/UX matrix ---
+    {
+      await control({
+        reset: true,
+        sessions: ["ws01", "ws02", "ws03", "ws04", "ws05", "ws06"],
+        preferences: { theme: "tokyo-night", revision: 1, stored: true, available: true },
+        workspace: {
+          name: "AlphaNav",
+          tree: { kind: "split", direction: "row", weights: [50, 50], children: [leaf("ws01"), leaf("ws02")] },
+        },
+      });
+      for (const [name, a, b] of [
+        ["BetaNav", "ws03", "ws04"],
+        ["GammaNav", "ws01", "ws03"],
+        ["DeltaNav", "ws02", "ws04"],
+        ["EpsilonNav", "ws01", "ws04"],
+        ["ZetaNav", "ws02", "ws03"],
+      ]) {
+        await control({
+          workspace: {
+            name,
+            tree: { kind: "split", direction: "row", weights: [50, 50], children: [leaf(a), leaf(b)] },
+          },
+        });
+      }
+      await control({
+        workspace: {
+          name: "SoloNav",
+          tree: leaf("ws01"),
+        },
+      });
+      await control({
+        workspace: {
+          name: "AdoptGuardNav",
+          tree: { kind: "split", direction: "row", weights: [50, 50], children: [leaf("ws01"), leaf("ws05")] },
+        },
+      });
+      await control({ session: "ws05", projection: "adoptable", adopted: false });
+
+      const context = await browser.newContext(contextOptions({ viewport: { width: 1440, height: 860 } }));
+      const page = await context.newPage();
+      const errors = [];
+      page.on("pageerror", (e) => errors.push(String(e)));
+      page.on("console", (m) => { if (m.type() === "error") errors.push(m.text()); });
+
+      // 16a. Dashboard plain click opens BetaNav DIRECTLY (Option C, no landing card!).
+      await page.goto(`${fixture.origin}/`);
+      await page.locator(".session-card").first().waitFor();
+      await page.getByRole("button", { name: "Workspaces", exact: true }).click();
+      const betaCard = page.locator(".workspace-panel__item", { hasText: "BetaNav" });
+      await betaCard.waitFor({ state: "visible" });
+      await betaCard.locator("a.workspace-panel__open").click();
+      await page.waitForFunction(() => window.location.pathname === "/workspace"
+        && document.querySelector(".ws-workspace-title")?.textContent === "BetaNav"
+        && document.querySelectorAll('.ws-cell[data-ws-state="live"] .xterm-rows').length === 2);
+      assert.equal(await page.locator(".ws-landing").count(), 0, "plain Dashboard workspace click must open directly without landing card");
+
+      // 16b. Workspace tab strip: >2 workspaces visible in stable alphabetical order,
+      // active highlighted in-place, miniature layout glyphs, zero session green dots,
+      // and unzoomed pane picker hidden!
+      const stripInfo = await page.evaluate(() => {
+        const tabs = [...document.querySelectorAll(".ws-workspace-strip .ws-workspace-tab")];
+        const visibleTabs = tabs.filter((t) => !t.hidden);
+        const currentTab = document.querySelector('.ws-workspace-tab[data-ws-current="true"]');
+        return {
+          total: tabs.length,
+          visibleNames: visibleTabs.map((t) => t.dataset.wsWorkspace),
+          allNames: tabs.map((t) => t.dataset.wsWorkspace),
+          currentName: currentTab?.dataset.wsWorkspace ?? "",
+          ariaCurrent: currentTab?.getAttribute("aria-current") ?? "",
+          allHaveMiniGlyph: visibleTabs.every((t) => Boolean(t.querySelector(".ws-workspace-tab__glyph .ws-mini"))),
+          dotCountInTabs: document.querySelectorAll(".ws-workspace-strip .ws-pane-pill__dot, .ws-workspace-strip .ws-workspace-quick-link__dot").length,
+          pickerHidden: document.querySelector(".ws-pane-picker")?.hidden ?? false,
+        };
+      });
+      assert.ok(stripInfo.visibleNames.length >= 4, `1440px top bar must show >2 workspaces directly (saw ${JSON.stringify(stripInfo.visibleNames)})`);
+      assert.equal(stripInfo.currentName, "BetaNav");
+      assert.equal(stripInfo.ariaCurrent, "page");
+      assert.equal(stripInfo.allHaveMiniGlyph, true, "workspace tabs must render miniature layout SVG glyphs");
+      assert.equal(stripInfo.dotCountInTabs, 0, "workspace tabs must not share green circular session dots");
+      assert.equal(stripInfo.pickerHidden, true, "unzoomed desktop must hide redundant pane picker");
+
+      // 16c. Responsive overflow (+N badge) when viewport narrows: active BetaNav stays visible!
+      await page.setViewportSize({ width: 820, height: 860 });
+      await page.waitForFunction(() => document.querySelector(".ws-workspace-switcher__overflow")?.hidden === false);
+      const narrowInfo = await page.evaluate(() => {
+        const tabs = [...document.querySelectorAll(".ws-workspace-strip .ws-workspace-tab")];
+        const hiddenCount = tabs.filter((t) => t.hidden).length;
+        const activeHidden = document.querySelector('.ws-workspace-tab[data-ws-current="true"]')?.hidden ?? true;
+        const badgeText = document.querySelector(".ws-workspace-switcher__overflow")?.textContent ?? "";
+        return { hiddenCount, activeHidden, badgeText };
+      });
+      assert.equal(narrowInfo.activeHidden, false, "active workspace tab must remain visible when strip overflows");
+      assert.equal(narrowInfo.badgeText, `+${narrowInfo.hiddenCount}`, `overflow badge must match hidden count (${JSON.stringify(narrowInfo)})`);
+      await page.setViewportSize({ width: 1440, height: 860 });
+
+      // 16d. Custom ordering in switcher popover (↑ button) reorders live tab strip,
+      // persists across reload in localStorage, and Reset order restores alphabetical!
+      await page.locator(".ws-workspace-switcher__trigger").click();
+      await page.locator(".ws-workspace-switcher__menu:not([hidden])").waitFor();
+      const moveZetaUp = page.locator('button.ws-workspace-switcher__move[aria-label="Move ZetaNav earlier"]');
+      await moveZetaUp.click();
+      await moveZetaUp.click();
+      const orderAfterMove = await page.evaluate(() => ({
+        stored: localStorage.getItem("persea-ws-order-v1"),
+        stripNames: [...document.querySelectorAll(".ws-workspace-strip .ws-workspace-tab")].map((t) => t.dataset.wsWorkspace),
+        statusText: document.querySelector(".ws-workspace-switcher__status")?.textContent ?? "",
+        resetVisible: document.querySelector(".ws-workspace-switcher__reset-order")?.hidden === false,
+      }));
+      assert.ok(orderAfterMove.stored && orderAfterMove.stored.startsWith("["), "custom workspace order must persist in localStorage");
+      assert.ok(orderAfterMove.stripNames.indexOf("ZetaNav") < stripInfo.allNames.indexOf("ZetaNav"),
+        `moving ZetaNav earlier must update strip order immediately (${JSON.stringify(orderAfterMove.stripNames)})`);
+      assert.ok(orderAfterMove.statusText.includes("Moved ZetaNav"), `status live region must announce move (${orderAfterMove.statusText})`);
+      assert.equal(orderAfterMove.resetVisible, true, "Reset order button must appear when custom order is active");
+
+      // Reload BetaNav -> opens directly AND preserves custom workspace tab order!
+      await page.reload();
+      await page.waitForFunction(() => document.querySelector(".ws-workspace-title")?.textContent === "BetaNav"
+        && document.querySelectorAll('.ws-cell[data-ws-state="live"] .xterm-rows').length === 2);
+      const orderAfterReload = await page.evaluate(() =>
+        [...document.querySelectorAll(".ws-workspace-strip .ws-workspace-tab")].map((t) => t.dataset.wsWorkspace));
+      assert.deepEqual(orderAfterReload, orderAfterMove.stripNames, "custom workspace order must survive reload");
+
+      // Reset order clears localStorage and restores canonical alphabetical order.
+      await page.locator(".ws-workspace-switcher__trigger").click();
+      await page.locator(".ws-workspace-switcher__reset-order").click();
+      const afterReset = await page.evaluate(() => ({
+        stored: localStorage.getItem("persea-ws-order-v1"),
+        stripNames: [...document.querySelectorAll(".ws-workspace-strip .ws-workspace-tab")].map((t) => t.dataset.wsWorkspace),
+      }));
+      assert.equal(afterReset.stored, null, "Reset order must clear localStorage");
+      assert.deepEqual(afterReset.stripNames, stripInfo.allNames, "Reset order must restore alphabetical order");
+      await page.keyboard.press("Escape");
+
+      // 16e. Alt+Shift+F6 transient overlay: ArrowRight + Z zooms FOCUSED pill (ws04),
+      // Escape/restore never drops focus to <body>, and single-pane W opens switcher!
+      await page.locator('.ws-cell[data-ws-session="ws03"] .xterm-screen').click();
+      await page.keyboard.press("Alt+Shift+F6");
+      await page.locator('.ws-pane-picker[data-ws-picker-mode="overlay"]').waitFor({ state: "visible" });
+      const overlayIndices = await page.evaluate(() => [...document.querySelectorAll(".ws-pane-pill__index")].map((n) => n.textContent));
+      assert.deepEqual(overlayIndices, ["1", "2"], "F6 overlay pills must show 1-N index badges");
+      await page.keyboard.press("ArrowRight");
+      await page.keyboard.press("z");
+      const zoomedFocusCheck = await page.evaluate(() => ({
+        zoomedRoot: document.querySelector(".ws-root")?.dataset.wsZoomed ?? "",
+        designated: document.querySelector('.ws-cell[data-ws-designated="true"]')?.dataset.wsSession ?? "",
+        pickerMode: document.querySelector(".ws-pane-picker")?.dataset.wsPickerMode ?? "",
+        activeTag: document.activeElement?.tagName ?? "",
+      }));
+      assert.equal(zoomedFocusCheck.zoomedRoot, "true", "Z in F6 overlay must zoom");
+      assert.equal(zoomedFocusCheck.designated, "ws04", "Z in F6 overlay must zoom the FOCUSED pill (ws04), not previous designated ws03");
+      assert.equal(zoomedFocusCheck.pickerMode, "inline", "zooming transitions F6 overlay into inline zoomed pane strip");
+      assert.notEqual(zoomedFocusCheck.activeTag, "BODY", "focus must never drop to <body> on zoom");
+
+      // Unzoom via Restore grid -> picker hides and focus stays off <body>.
+      await page.locator(".ws-workspace-zoom").click();
+      const unzoomedFocus = await page.evaluate(() => ({
+        pickerHidden: document.querySelector(".ws-pane-picker")?.hidden ?? false,
+        activeTag: document.activeElement?.tagName ?? "",
+      }));
+      assert.equal(unzoomedFocus.pickerHidden, true);
+      assert.notEqual(unzoomedFocus.activeTag, "BODY", "restoring grid must restore focus instead of dropping to <body>");
+
+      // Switch to SoloNav (1-pane) via tab strip click -> Alt+Shift+F6 then W opens switcher!
+      await page.locator('.ws-workspace-tab[data-ws-workspace="SoloNav"]').click();
+      await page.waitForFunction(() => document.querySelector(".ws-workspace-title")?.textContent === "SoloNav"
+        && document.querySelectorAll(".ws-cell").length === 1);
+      await page.locator('.ws-cell[data-ws-session="ws01"] .xterm-screen').click();
+      await page.keyboard.press("Alt+Shift+F6");
+      await page.keyboard.press("w");
+      await page.locator(".ws-workspace-switcher__menu:not([hidden])").waitFor({ state: "visible" });
+      await page.keyboard.press("Escape");
+
+      // 16f. Direct-open reload with an adoptable pane (AdoptGuardNav):
+      // MUST issue ZERO POST /api/session-adoptions on auto-open and offer explicit
+      // in-pane "Enable session" button; clicking it adopts ws05 and attaches live!
+      await page.locator('.ws-workspace-tab[data-ws-workspace="AdoptGuardNav"]').click();
+      // First explicit switch from live tab adopts ws05; reset ws05 back to adoptable before reload!
+      await page.waitForFunction(() => document.querySelector(".ws-workspace-title")?.textContent === "AdoptGuardNav"
+        && document.querySelectorAll('.ws-cell[data-ws-state="live"] .xterm-rows').length === 2);
+      await control({ session: "ws05", projection: "adoptable", adopted: false });
+      const adoptionsBeforeReload = (await snap()).adoptionBodies.length;
+      await page.reload();
+      await page.waitForFunction(() => document.querySelector('.ws-cell[data-ws-session="ws01"][data-ws-state="live"] .xterm-rows') !== null
+        && document.querySelector('.ws-cell[data-ws-session="ws05"][data-ws-state="adopt_required"]') !== null);
+      await page.waitForTimeout(200);
+      const afterAdoptGuardReload = await snap();
+      assert.equal(afterAdoptGuardReload.adoptionBodies.length, adoptionsBeforeReload,
+        "direct-open reload must NEVER silently POST /api/session-adoptions for adoptable panes");
+      const enableBtn = page.locator('.ws-cell[data-ws-session="ws05"] button[data-ws-affordance="adopt"]');
+      await enableBtn.waitFor({ state: "visible" });
+      assert.equal(await enableBtn.textContent(), "Enable session");
+      await enableBtn.click();
+      await page.waitForFunction(() => document.querySelectorAll('.ws-cell[data-ws-state="live"] .xterm-rows').length === 2);
+      const afterManualEnable = await snap();
+      assert.equal(afterManualEnable.adoptionBodies.length, adoptionsBeforeReload + 1,
+        "explicit Enable session click must adopt ws05 exactly once");
+
+      // 16g. Cold URL arrival in a fresh tab MUST still stop on .ws-landing with 0 WebSockets!
+      const coldSocketsBefore = (await snap()).counters.websockets;
+      const coldPage = await context.newPage();
+      await coldPage.goto(`${fixture.origin}/workspace?engine=unified-dev#name=BetaNav`);
+      await coldPage.locator(".ws-landing__open").waitFor({ state: "visible" });
+      await coldPage.waitForTimeout(200);
+      assert.equal((await snap()).counters.websockets, coldSocketsBefore, "cold URL in fresh tab must NEVER auto-attach WebSockets");
+      await coldPage.close();
+
+      assert.deepEqual(errors, [], `Workspace nav/reload UX errors: ${JSON.stringify(errors)}`);
+      await context.close();
     }
 
     console.log(`workspace UX & dashboard polish browser tests (${ENGINE}): PASS`);
