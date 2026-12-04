@@ -176,11 +176,11 @@ body.ws-document[data-ws-theme="catppuccin-mocha"] {
   white-space: nowrap;
 }
 .ws-cell__switched[hidden] { display: none; }
-.ws-cell[data-ws-state="live"] .ws-cell__switched { margin-left: auto; }
-.ws-cell[data-ws-state="live"][data-ws-switched="true"] .ws-cell__zoom { margin-left: .25rem; }
+.ws-cell[data-ws-surface="live"] .ws-cell__switched { margin-left: auto; }
+.ws-cell[data-ws-surface="live"][data-ws-switched="true"] .ws-cell__zoom { margin-left: .25rem; }
 .ws-root[data-ws-multi-pane="true"]:not([data-ws-editing="true"]) .ws-cell__zoom { display: inline-flex; }
 .ws-cell__badge + .ws-cell__zoom { margin-left: .25rem; }
-.ws-cell[data-ws-state="live"]:not([data-ws-switched="true"]) .ws-cell__zoom { margin-left: auto; }
+.ws-cell[data-ws-surface="live"]:not([data-ws-switched="true"]) .ws-cell__zoom { margin-left: auto; }
 .ws-cell[data-ws-switched="true"] { --ws-pane-trail: 4.35rem; }
 .ws-root[data-ws-multi-pane="true"]:not([data-ws-editing="true"]) .ws-cell[data-ws-switched="true"] { --ws-pane-trail: 6.1rem; }
 @media (pointer: coarse) {
@@ -217,13 +217,18 @@ body.ws-document[data-ws-theme="catppuccin-mocha"] {
 .ws-cell__scope { color: var(--ws-muted); font: 600 .7rem/1.3 ui-monospace, monospace; overflow-wrap: anywhere; }
 .ws-cell__badge { margin-left: auto; border-radius: 999px; padding: .1rem .5rem; background: var(--ws-bg); color: var(--ws-muted); font: 700 .68rem/1.4 ui-monospace, monospace; text-transform: uppercase; white-space: nowrap; }
 .ws-cell[data-ws-tone="live"] .ws-cell__badge { background: var(--ws-ok-bg); color: var(--ws-ok-fg); }
-.ws-cell[data-ws-state="live"] .ws-cell__badge { display: none; }
+.ws-cell[data-ws-surface="live"] .ws-cell__badge { display: none; }
 .ws-cell[data-ws-tone="waiting"] .ws-cell__badge { background: var(--ws-warn-bg); color: var(--ws-warn-fg); }
 .ws-cell[data-ws-tone="blocked"] .ws-cell__badge { background: var(--ws-warn-bg); color: var(--ws-warn-fg); }
 .ws-cell[data-ws-tone="failed"] .ws-cell__badge { background: var(--ws-danger-bg); color: var(--ws-danger-fg); }
 .ws-cell__body { position: relative; display: flex; flex: 1 1 0; min-width: 0; min-height: 0; }
 .ws-cell__mount { position: relative; flex: 1 1 0; min-width: 0; min-height: 0; overflow: auto; overscroll-behavior: contain; }
 .ws-cell__state { position: absolute; inset: 0; display: flex; flex-direction: column; justify-content: center; gap: .45rem; padding: .85rem 1.05rem; overflow: auto; background: var(--ws-overlay); }
+/* Workspace cells own stopped/displaced recovery actions whenever their state
+ * card is showing, so a pane never exposes competing Take control buttons or
+ * floating pills behind/above the cell card. */
+.ws-cell[data-ws-surface="state"] .ws-cell__mount .persea-unified-notice,
+.ws-cell[data-ws-surface="state"] .ws-cell__mount .persea-unified-connection { display: none; }
 .ws-cell__state[hidden] { display: none; }
 .ws-cell__state-headline { margin: 0; font-size: 1rem; font-weight: 650; color: var(--ws-fg); overflow-wrap: anywhere; }
 .ws-cell__state-detail { margin: 0; max-width: 34rem; font-size: .85rem; line-height: 1.45; color: var(--ws-muted); overflow-wrap: anywhere; }
@@ -248,12 +253,12 @@ body.ws-document[data-ws-theme="catppuccin-mocha"] {
  * (headless) pointers; coarse touch devices override to >=44px below. */
 @media (pointer: fine), (pointer: none) {
   .ws-cell__header { box-sizing: border-box; flex-wrap: nowrap; min-height: var(--ws-pane-bar-h); }
-  .ws-cell[data-ws-state="live"]:has(.persea-unified-toolbar) .ws-cell__header { height: var(--ws-pane-bar-h); padding: 0 .35rem 0 .45rem; }
+  .ws-cell[data-ws-surface="live"]:has(.persea-unified-toolbar) .ws-cell__header { height: var(--ws-pane-bar-h); padding: 0 .35rem 0 .45rem; }
   .ws-cell__name, .ws-cell__hint, .ws-cell__scope { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .ws-cell__scope { flex: 1 1 0; }
-  .ws-cell[data-ws-state="live"]:has(.persea-unified-toolbar) .ws-cell__name,
-  .ws-cell[data-ws-state="live"]:has(.persea-unified-toolbar) .ws-cell__hint,
-  .ws-cell[data-ws-state="live"]:has(.persea-unified-toolbar) .ws-cell__scope {
+  .ws-cell[data-ws-surface="live"]:has(.persea-unified-toolbar) .ws-cell__name,
+  .ws-cell[data-ws-surface="live"]:has(.persea-unified-toolbar) .ws-cell__hint,
+  .ws-cell[data-ws-surface="live"]:has(.persea-unified-toolbar) .ws-cell__scope {
     position: absolute;
     left: 0;
     top: 0;
@@ -265,17 +270,12 @@ body.ws-document[data-ws-theme="catppuccin-mocha"] {
     clip-path: inset(50%);
     white-space: nowrap;
   }
-  .ws-cell:not([data-ws-state="live"]) .ws-cell__mount .persea-unified-toolbar {
+  .ws-cell:not([data-ws-surface="live"]) .ws-cell__mount .persea-unified-toolbar {
     visibility: hidden;
     pointer-events: none;
   }
   .ws-cell__mount, .ws-cell__mount .persea-unified-terminal { overflow: visible; }
-  .ws-cell__mount .persea-unified-terminal { position: relative; grid-template-rows: 0 auto auto minmax(0, 1fr) auto auto; }
-  /* In workspace cells the toolbar is folded above the cell header, so tuck
-   * transient toasts near the top of the cell rather than mid-output. */
-  .ws-cell__mount .persea-unified-terminal .persea-unified-toast {
-    top: calc(0.5rem + var(--persea-unified-paused-offset, 0px));
-  }
+  .ws-cell__mount .persea-unified-terminal { position: relative; grid-template-rows: 0 0 0 minmax(0, 1fr) auto auto auto; }
   .ws-cell__mount .persea-unified-toolbar {
     position: absolute; top: calc(-1 * var(--ws-pane-bar-h)); left: var(--ws-pane-lead); right: var(--ws-pane-trail); z-index: 8;
     box-sizing: border-box; width: auto; height: var(--ws-pane-bar-h); min-height: 0;

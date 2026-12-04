@@ -4,8 +4,8 @@
    closed is byte-for-byte the old two-row grid. */
 .persea-unified-terminal {
   display: grid;
-  /* toolbar, connection strip, failure notice, viewport, composer dock, key bar */
-  grid-template-rows: auto auto auto minmax(0, 1fr) auto auto auto;
+  /* toolbar, (connection pill is absolute), (failure notice is absolute), viewport, composer dock, keys panel, key bar */
+  grid-template-rows: auto 0 0 minmax(0, 1fr) auto auto auto;
   /* The explicit column caps the track at the container. Left implicit, the
      auto track sizes to the toolbar's min-content width, and on a phone every
      row — the key bar included — stretches past the viewport and is clipped. */
@@ -23,8 +23,9 @@
    order would slide the later rows forward — dropping the viewport into an
    auto track and crushing whichever row inherits the 1fr track to nothing. */
 .persea-unified-toolbar { grid-row: 1; }
-.persea-unified-connection { grid-row: 2; }
-.persea-unified-notice { grid-row: 3; }
+/* Connection status and failure notices are out of grid flow so showing or
+   clearing them never shrinks the stage, triggers ResizeObserver, or shifts
+   the terminal font/outline. */
 .persea-unified-stage { grid-row: 4; }
 .persea-unified-composer-dock { grid-row: 5; }
 .persea-terminal-keys { grid-row: 6; }
@@ -308,26 +309,110 @@
 }
 @keyframes persea-frozen-cell-blink { 50% { opacity: 0; } }
 
+/* Out of grid flow, anchored to row 4 (.persea-unified-stage's exact grid
+   area): a calm, unobtrusive floating status pill over the top-right corner of
+   the stage so reconnecting or loading history never shrinks the viewport,
+   triggers ResizeObserver, overlaps any toolbar height, or shifts the outline. */
 .persea-unified-connection {
-  padding: 0.4rem 0.75rem;
-  background: #3a2d12;
-  border-bottom: 1px solid #5c4a1e;
-  color: #ffd9a0;
-  font-size: 0.85rem;
+  grid-row: 4;
+  grid-column: 1;
+  position: absolute;
+  top: 0.45rem;
+  right: 0.65rem;
+  z-index: 6;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.42rem;
+  max-width: calc(100% - 1.3rem);
+  box-sizing: border-box;
+  padding: 0.24rem 0.68rem 0.24rem 0.56rem;
+  border: 1px solid color-mix(in srgb, #f5b95b 42%, var(--persea-chrome-bg, #1b1e25));
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--persea-chrome-bg, #1b1e25) 88%, #2e2412);
+  color: #fde3b4;
+  font: 500 0.76rem/1.25 system-ui, -apple-system, sans-serif;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  box-shadow: 0 6px 18px rgb(0 0 0 / 32%);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  pointer-events: none;
+}
+/* Input warnings and transient toasts take visual priority over the passive
+   connection pill so narrow viewports never stack two overlapping banners. */
+.persea-unified-terminal:has(> .persea-unified-refusal:not([hidden]), > .persea-unified-toast:not([hidden])) > .persea-unified-connection {
+  display: none;
+}
+.persea-unified-connection::before {
+  content: "";
+  flex: 0 0 auto;
+  width: 0.45rem;
+  height: 0.45rem;
+  border-radius: 50%;
+  background: #f5b95b;
+  animation: persea-connection-pulse 1.5s ease-in-out infinite;
+}
+@keyframes persea-connection-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.35; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .persea-unified-connection::before { animation: none; }
+}
+.persea-unified-connection:empty { display: none; }
+.persea-unified-terminal[data-theme="rose-pine-dawn"] .persea-unified-connection {
+  border-color: rgba(180, 120, 28, 0.42);
+  background: rgba(255, 250, 243, 0.92);
+  color: #7c4d0e;
+  box-shadow: 0 6px 18px rgba(87, 82, 121, 0.14);
+}
+.persea-unified-terminal[data-theme="rose-pine-dawn"] .persea-unified-connection::before {
+  background: #d48c28;
 }
 
-.persea-unified-connection:empty { display: none; }
-
 .persea-unified-notice {
-  margin: 1.2rem auto 0;
+  grid-row: 4;
+  grid-column: 1;
+  position: absolute;
+  top: 0.75rem;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 7;
+  margin: 0;
   max-width: 34rem;
   width: calc(100% - 2rem);
+  max-height: calc(100% - 1.5rem);
+  overflow: auto;
   box-sizing: border-box;
   padding: 1rem 1.25rem;
   border: 1px solid #4a3d57;
-  border-radius: 0.5rem;
-  background: #1d1a24;
+  border-radius: 0.55rem;
+  background: color-mix(in srgb, #1d1a24 94%, transparent);
+  box-shadow: 0 14px 36px rgb(0 0 0 / 52%);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
 }
+.persea-unified-terminal[data-theme="rose-pine-dawn"] .persea-unified-notice {
+  border-color: rgba(87, 82, 121, 0.28);
+  background: rgba(255, 250, 243, 0.96);
+  color: #575279;
+  box-shadow: 0 14px 36px rgba(87, 82, 121, 0.18);
+}
+.persea-unified-terminal[data-theme="rose-pine-dawn"] .persea-unified-notice__detail { color: #575279; }
+.persea-unified-terminal[data-theme="rose-pine-dawn"] .persea-unified-notice__code { color: #575279; }
+.persea-unified-terminal[data-theme="rose-pine-dawn"] .persea-unified-notice__take-control,
+.persea-unified-terminal[data-theme="rose-pine-dawn"] .persea-unified-notice__reconnect {
+  color: #fffaf3;
+  background: #286983;
+  border-color: #286983;
+}
+.persea-unified-terminal[data-theme="rose-pine-dawn"] .persea-unified-notice__observe {
+  color: #575279;
+  background: #f2e9e1;
+  border-color: rgba(87, 82, 121, 0.34);
+}
+.persea-unified-terminal[data-theme="rose-pine-dawn"] .persea-unified-notice__dashboard { color: #286983; }
 
 .persea-unified-notice[hidden] { display: none; }
 .persea-unified-notice__headline { margin: 0 0 0.4rem; font-size: 1.05rem; }

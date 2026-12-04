@@ -85,10 +85,11 @@ if [[ ${1:-} == run && ${2:-} == build ]]; then
   mkdir -p dist
   printf '<div id="app"></div>\n' >dist/index.html
   printf 'console.log("fresh build")\n' >dist/app.js
+  printf '/* liveness worker */\n' >dist/liveness-worker.js
   printf 'body{}\n' >dist/app.css
   printf '.xterm{}\n' >dist/xterm.css
   printf 'synthetic license notice\n' >dist/THIRD_PARTY_NOTICES.txt
-  for asset in app.js app.css xterm.css; do gzip -n -c "dist/$asset" >"dist/$asset.gz"; done
+  for asset in app.js liveness-worker.js app.css xterm.css; do gzip -n -c "dist/$asset" >"dist/$asset.gz"; done
   # Installable browser shell. The fake build emits them because install.sh
   # requires the current tree's UI payload to be complete and regular.
   printf '{"start_url":"/?resume=1"}\n' >dist/manifest.webmanifest
@@ -953,10 +954,10 @@ assert front["workspace_store_path"] == home + "/workspaces.json", front
 assert front["keyboard_preferences_store_path"] == home + "/keyboard-v1.json", front
 PY
 pass 'rendered front config places the preferences and snippet stores beside the alias store'
-[[ $(wc -l <"$ROOT/opt/persea-terminal/$current_before/MANIFEST.sha256") == 25 ]] || fail 'immutable release manifest does not cover the exact portable payload inventory'
-# The installable shell is release payload, not a runtime download. Each
-# asset must be a regular file whose bytes the release manifest covers.
-for pwa_asset in ui/manifest.webmanifest ui/icon-192.png ui/icon-512.png ui/apple-touch-icon.png; do
+[[ $(wc -l <"$ROOT/opt/persea-terminal/$current_before/MANIFEST.sha256") == 27 ]] || fail 'immutable release manifest does not cover the exact portable payload inventory'
+# The installable shell and liveness worker are release payload, not runtime
+# downloads. Each asset must be a regular file whose bytes the manifest covers.
+for pwa_asset in ui/liveness-worker.js ui/liveness-worker.js.gz ui/manifest.webmanifest ui/icon-192.png ui/icon-512.png ui/apple-touch-icon.png; do
   [[ -f "$ROOT/opt/persea-terminal/$current_before/$pwa_asset" && ! -L "$ROOT/opt/persea-terminal/$current_before/$pwa_asset" ]] ||
     fail "release is missing a regular $pwa_asset"
   grep -qE "^[0-9a-f]{64}  $pwa_asset\$" "$ROOT/opt/persea-terminal/$current_before/MANIFEST.sha256" ||

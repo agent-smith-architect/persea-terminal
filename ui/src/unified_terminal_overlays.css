@@ -4,13 +4,16 @@
    flow so it never changes the viewport height the Fit measures. */
 .persea-unified-terminal { position: relative; }
 .persea-unified-refusal {
+  grid-row: 4;
+  grid-column: 1;
   position: absolute;
-  /* The offset is the typing-paused notice's height while it is shown, so a
+  /* Anchored to the stage grid area so it always clears any toolbar height;
+     the offset is the typing-paused notice's height while it is shown, so a
      passing notice lands below it instead of covering its button. */
-  top: calc(3.25rem + var(--persea-unified-paused-offset, 0px));
+  top: calc(0.5rem + var(--persea-unified-paused-offset, 0px));
   left: 50%;
   transform: translateX(-50%);
-  z-index: 5;
+  z-index: 6;
   max-width: calc(100% - 1.5rem);
   box-sizing: border-box;
   padding: 0.45rem 0.8rem;
@@ -33,11 +36,13 @@
    on every theme. It stands aside while the reconnect strip or a failure
    notice is up: both sit where it would, and typing is off then anyway. */
 .persea-unified-paused {
+  grid-row: 4;
+  grid-column: 1;
   position: absolute;
-  top: 3.25rem;
+  top: 0.5rem;
   left: 50%;
   transform: translateX(-50%);
-  z-index: 5;
+  z-index: 6;
   display: flex;
   align-items: center;
   gap: 0.6rem;
@@ -846,11 +851,13 @@
 /* Transient, non-blocking notices — same posture as the refusal strip,
    including its place below a typing-paused notice. */
 .persea-unified-toast {
+  grid-row: 4;
+  grid-column: 1;
   position: absolute;
-  top: calc(3.25rem + var(--persea-unified-paused-offset, 0px));
+  top: calc(0.5rem + var(--persea-unified-paused-offset, 0px));
   left: 50%;
   transform: translateX(-50%);
-  z-index: 5;
+  z-index: 6;
   max-width: calc(100% - 1.5rem);
   box-sizing: border-box;
   padding: 0.45rem 0.8rem;

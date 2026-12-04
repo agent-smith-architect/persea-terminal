@@ -4,6 +4,22 @@ Notable user-facing changes are recorded here. Releases use [Semantic Versioning
 
 ## Unreleased
 
+## 0.1.52 — 2026-12-04
+
+### Improved
+
+- **Zero-reflow connection status pill & non-blanking workspace reconnects (`unified_terminal_surface.css`, `unified_terminal_overlays.css`, `workspace_layout.ts`, `workspace.css`, `workspace_page.ts`):**
+  - Moved `.persea-unified-connection`, `.persea-unified-notice`, `.persea-unified-paused`, `.persea-unified-refusal`, and `.persea-unified-toast` out of grid flow and anchored them to row 4 (`.persea-unified-stage`'s grid area) so transient `"Reconnecting to …"` / `"Loading history…"` status pills and notices never shrink `.persea-unified-stage`, trigger `ResizeObserver` / `fitFont()`, shift the terminal font/outline, or overlap tall coarse-touch toolbars.
+  - Restyled `.persea-unified-connection` as a calm, non-blocking frosted top-right floating capsule with a subtle pulsing status dot (respecting `prefers-reduced-motion`, Dark themes, and Rosé Pine Dawn light mode with AA-compliant notice contrast), deferred cleanly whenever input refusals or toasts need priority on narrow viewports.
+  - Tied pane surface retention strictly to committed incarnations (`data-ws-retained="true"`, `data-ws-surface="live"`), keeping already-rendered workspace panes visible with their folded toolbar intact throughout transient `reconnecting`, `reattaching`, and retry `connecting` admission (never flashing the opaque state curtain), while clearing retention on session switches and exposing a single unambiguous recovery action owner on stopped/displaced cells.
+- **Background-tab liveness stability (`liveness_worker.ts`, `transport_liveness.ts`, `build.cjs`, `static_assets.go`, `server.go`, `install.sh`):**
+  - Added a same-origin Dedicated Web Worker timer (`/liveness-worker.js`, content-versioned, gzipped, and validated for exact origin and pathname) with a `ready` handshake and cancellable `Window.setTimeout` fallback that transfers only remaining time on slow script loads, plus document-level `pagehide` idle cleanup — keeping main-thread `PERSEA-LIVENESS/1 PING` proofs on schedule in background/occluded tabs instead of hitting 60 s Window throttling and churning `browser_liveness` disconnects.
+  - Scheduled immediate (`0 ms`) attempt-1 recovery for a fresh `liveness_timeout` wake from OS sleep while preserving jittered exponential backoff and OFFLINE probe spacing on repeated failures.
+- **Faster, quieter, safer Cool Pool workspace switching (`workspace_page.ts`, `unified_pane_controller.ts`, `websocket_attachment_transport.ts`, `unified_terminal_page.ts`, `server.go`, `dashboard.ts`):**
+  - Routed the 0-HTTP-RTT cached-handle Cool Pool fast path through the standard counted `attemptReconnect` flow at `t = 0` with `csrfTokenOrRefresh` (preserving the 10 s admission deadline, retry budget, and atomic workspace switches even if the CSRF cookie expired), and derived cached-handle / source-binding cutoffs from server `handle_ttl_seconds` (with `snapshot_expires_at` fallback).
+  - Kept session status honestly `pending` during quiet restore until `MODE(CONTROL)` and paused typing on the first user keystroke dropped before Control arrives (while ignoring automated terminal protocol replies like focus-in reports) so partial commands are never sent truncated.
+  - Retained fresh pre-`PREPARE` control admission handles as takeover offers even after a prior commit (so clicking **Take control** after a parked pane's old source expired succeeds cleanly instead of repeating `410`), enabled per-target unconsumed-handle reuse in `WorkspaceInventory` (preserving single-flight inventory across simultaneously waking panes), forced a shared fresh inventory read when skipping expired source bindings (so long-parked panes recover cleanly across broker restarts), raised Cool Pool capacity from 4 to 6 workspaces (36 suspended panes), and skipped the `"Finding this session"` flash on cold switches when cached inventory resolves the leaf.
+
 ## 0.1.51 — 2026-12-04
 
 ### Added

@@ -2061,6 +2061,221 @@ async function main() {
       assert.ok(ws01InputsAfter.length > ws01InputsBefore && ws01InputsAfter.includes("cool-ok"), "resumed Cool Pool pane must accept keyboard input cleanly");
       assert.ok(afterTypeSnap.attachments.every((a) => a.resizes === 0) && afterTypeSnap.counters.refits === 0, "Cool Pool switching must emit zero resize/refit");
 
+      // 15d-ii. Zero-reflow floating connection pill + non-blanking retained pane reconnect!
+      // Inject a transient browser_liveness close with PREPARE held 350 ms so we
+      // observe BOTH backoff ("reconnecting") AND retry socket admission ("connecting")
+      // before COMMIT, verifying the opaque card NEVER flashes and stage moves 0 px.
+      const stageBeforeDrop = await page.evaluate(() => {
+        const cell = document.querySelector('.ws-cell[data-ws-session="ws01"]');
+        const stage = cell?.querySelector(".persea-unified-stage");
+        const r = stage?.getBoundingClientRect();
+        return r ? { top: r.top, height: r.height, width: r.width } : null;
+      });
+      assert.ok(stageBeforeDrop && stageBeforeDrop.height > 100, `ws01 stage geometry missing: ${JSON.stringify(stageBeforeDrop)}`);
+      await control({ session: "ws01", holdPrepareMs: 350 });
+      await control({ session: "ws01", closeLive: "browser_liveness" });
+      const midDrop = await page.waitForFunction(() => {
+        const cell = document.querySelector('.ws-cell[data-ws-session="ws01"]');
+        if (!cell || cell.dataset.wsState === "live") return null;
+        const slot = cell.querySelector(".ws-cell__state");
+        const conn = cell.querySelector(".persea-unified-connection");
+        const toolbar = cell.querySelector(".persea-unified-toolbar");
+        const stage = cell.querySelector(".persea-unified-stage")?.getBoundingClientRect();
+        return {
+          state: cell.dataset.wsState,
+          surface: cell.dataset.wsSurface,
+          retained: cell.dataset.wsRetained,
+          slotHidden: slot ? slot.hidden : null,
+          toolbarVis: toolbar ? getComputedStyle(toolbar).visibility : "",
+          connText: conn?.textContent ?? "",
+          connPos: conn ? getComputedStyle(conn).position : "",
+          stage: stage ? { top: stage.top, height: stage.height, width: stage.width } : null,
+        };
+      }, { timeout: 5000 }).then((h) => h.jsonValue());
+      assert.ok(midDrop.state === "reconnecting" || midDrop.state === "connecting",
+        `expected reconnecting/connecting state after browser_liveness (${JSON.stringify(midDrop)})`);
+      assert.equal(midDrop.surface, "live", "retained pane must keep live surface visible without blanking overlay during transient reconnect");
+      assert.equal(midDrop.retained, "true", "committed pane must retain surface across transient reconnect");
+      assert.equal(midDrop.slotHidden, true, "ws-cell__state curtain must stay hidden during transient reconnect of a retained pane");
+      assert.equal(midDrop.toolbarVis, "visible", "toolbar must remain visible during transient reconnect of a retained pane");
+      assert.equal(midDrop.connPos, "absolute", "connection status pill must be out-of-flow (position: absolute)");
+      assert.ok(
+        midDrop.stage
+          && Math.abs(midDrop.stage.top - stageBeforeDrop.top) <= 0.5
+          && Math.abs(midDrop.stage.height - stageBeforeDrop.height) <= 0.5
+          && Math.abs(midDrop.stage.width - stageBeforeDrop.width) <= 0.5,
+        `reconnecting pill must never shift stage geometry (before=${JSON.stringify(stageBeforeDrop)} during=${JSON.stringify(midDrop.stage)})`,
+      );
+      // Wait for retry socket admission ("connecting" while PREPARE is held) and
+      // confirm the opaque card STILL stays hidden and the toolbar STILL stays visible.
+      const duringConnecting = await page.waitForFunction(() => {
+        const cell = document.querySelector('.ws-cell[data-ws-session="ws01"]');
+        if (!cell || cell.dataset.wsState !== "connecting") return null;
+        const slot = cell.querySelector(".ws-cell__state");
+        const toolbar = cell.querySelector(".persea-unified-toolbar");
+        const stage = cell.querySelector(".persea-unified-stage")?.getBoundingClientRect();
+        return {
+          surface: cell.dataset.wsSurface,
+          slotHidden: slot ? slot.hidden : null,
+          toolbarVis: toolbar ? getComputedStyle(toolbar).visibility : "",
+          stage: stage ? { top: stage.top, height: stage.height, width: stage.width } : null,
+        };
+      }, { timeout: 5000 }).then((h) => h.jsonValue());
+      assert.equal(duringConnecting.surface, "live", "retry socket open (connecting) must NOT blank a retained committed pane");
+      assert.equal(duringConnecting.slotHidden, true, "ws-cell__state curtain must stay hidden while retry socket awaits PREPARE/COMMIT");
+      assert.equal(duringConnecting.toolbarVis, "visible", "toolbar must stay visible while retry socket awaits PREPARE/COMMIT");
+      assert.ok(
+        duringConnecting.stage
+          && Math.abs(duringConnecting.stage.top - stageBeforeDrop.top) <= 0.5
+          && Math.abs(duringConnecting.stage.height - stageBeforeDrop.height) <= 0.5,
+        `stage shifted during retry admission: ${JSON.stringify(duringConnecting.stage)}`,
+      );
+      await control({ session: "ws01", holdPrepareMs: 0 });
+      await page.waitForFunction(() => document.querySelector('.ws-cell[data-ws-session="ws01"]')?.dataset.wsState === "live", { timeout: 8000 });
+
+      // 15d-iii. 0-HTTP-RTT cached-handle Cool Pool resume: flip to BetaPool, refresh
+      // presentation inventory (simulating the 30s background refresh on visibilitychange),
+      // then flip back to AlphaPool -> must open WebSocket directly with ZERO /api/attachment-handles
+      // round trips and ZERO "Reconnecting" strip flash!
+      await page.locator(".ws-workspace-switcher__trigger").click();
+      await page.locator('.ws-workspace-switcher__item[data-ws-workspace="BetaPool"]').click();
+      await page.waitForFunction(() => document.querySelector(".ws-workspace-title")?.textContent === "BetaPool"
+        && document.querySelectorAll('.ws-cell[data-ws-state="live"] .xterm-rows').length === 2);
+      await control({ holdInventoryMs: 0 });
+      const invBeforeWake = (await snap()).counters.inventoryResponses;
+      await page.evaluate(() => { document.dispatchEvent(new Event("visibilitychange")); });
+      await page.waitForFunction(async (before) => {
+        const res = await fetch("/__fixture/control");
+        const data = await res.json();
+        return data.counters.inventoryResponses > before;
+      }, invBeforeWake, { timeout: 5000 });
+      // Allow the browser's fetch("/api/inventory").json() microtask to store the snapshot.
+      await page.waitForTimeout(80);
+      const beforeCachedResume = await snap();
+      await page.locator(".ws-workspace-switcher__trigger").click();
+      await page.locator('.ws-workspace-switcher__item[data-ws-workspace="AlphaPool"]').click();
+      await page.waitForFunction(async (prevCount) => {
+        const res = await fetch("/__fixture/control");
+        const data = await res.json();
+        return data.attachments.length >= prevCount + 2
+          && data.attachments.some((a) => a.session === "ws01" && a.live && a.resumed === true)
+          && data.attachments.some((a) => a.session === "ws02" && a.live && a.resumed === true);
+      }, beforeCachedResume.attachments.length, { timeout: 8000 });
+      const afterCachedResume = await snap();
+      const connAfterCachedResume = await page.evaluate(() =>
+        [...document.querySelectorAll(".persea-unified-connection")].map((el) => el.textContent ?? "").join("|"));
+      assert.equal(
+        afterCachedResume.counters.handleRequests,
+        beforeCachedResume.counters.handleRequests,
+        `cached-handle Cool Pool resume must make 0 /api/attachment-handles round trips (before=${beforeCachedResume.counters.handleRequests}, after=${afterCachedResume.counters.handleRequests})`,
+      );
+      assert.equal(connAfterCachedResume, "|", `cached-handle Cool Pool resume must not flash Reconnecting strip (got ${JSON.stringify(connAfterCachedResume)})`);
+
+      // 15d-iv. Quiet restore partial-command guard + honest pending phase:
+      // Flip to BetaPool, delay ws01 PREPARE by 600 ms, flip back to AlphaPool.
+      // Verify ws01's session tag honestly reads "pending" (not "live") before
+      // COMMIT, typing "ab" pauses typing, typing "cd" after Control is still
+      // blocked, and clicking "Resume typing" lets "abcd" go through cleanly.
+      await page.locator(".ws-workspace-switcher__trigger").click();
+      await page.locator('.ws-workspace-switcher__item[data-ws-workspace="BetaPool"]').click();
+      await page.waitForFunction(() => document.querySelector(".ws-workspace-title")?.textContent === "BetaPool"
+        && document.querySelectorAll('.ws-cell[data-ws-state="live"] .xterm-rows').length === 2);
+      await control({ session: "ws01", holdPrepareMs: 600 });
+      const ws01InputsBeforeGuard = (await snap()).attachments.filter((a) => a.session === "ws01").flatMap((a) => a.inputs).join("");
+      await page.locator(".ws-workspace-switcher__trigger").click();
+      await page.locator('.ws-workspace-switcher__item[data-ws-workspace="AlphaPool"]').click();
+      await page.waitForFunction(() => document.querySelector(".ws-workspace-title")?.textContent === "AlphaPool");
+      const phaseDuringQuietResume = await page.evaluate(() =>
+        document.querySelector('.ws-cell[data-ws-session="ws01"] .persea-unified-tag__dot')?.dataset.state ?? "");
+      assert.equal(phaseDuringQuietResume, "pending", `quiet restore must report session tag dot state=pending before MODE(CONTROL) (got ${phaseDuringQuietResume})`);
+      await page.locator('.ws-cell[data-ws-session="ws01"] .xterm-helper-textarea').focus();
+      await page.keyboard.type("ab");
+      await page.waitForFunction(() => {
+        const paused = document.querySelector('.ws-cell[data-ws-session="ws01"] .persea-unified-paused');
+        return Boolean(paused && !paused.hidden && getComputedStyle(paused).display !== "none");
+      }, { timeout: 3000 });
+      await control({ session: "ws01", holdPrepareMs: 0 });
+      await page.waitForFunction(() =>
+        document.querySelector('.ws-cell[data-ws-session="ws01"] .persea-unified-tag__dot')?.dataset.state === "live", { timeout: 8000 });
+      await page.keyboard.type("cd");
+      await page.waitForTimeout(120);
+      const ws01InputsWhilePaused = (await snap()).attachments.filter((a) => a.session === "ws01").flatMap((a) => a.inputs).join("");
+      assert.equal(ws01InputsWhilePaused, ws01InputsBeforeGuard,
+        `neither pre-commit "ab" nor post-control "cd" may go over the wire while typing is paused (delta=${JSON.stringify(ws01InputsWhilePaused.slice(ws01InputsBeforeGuard.length))})`);
+      await page.locator('.ws-cell[data-ws-session="ws01"] .persea-unified-paused__resume').click();
+      await page.waitForFunction(() => document.querySelector('.ws-cell[data-ws-session="ws01"] .persea-unified-paused')?.hidden === true, { timeout: 5000 });
+      await page.keyboard.type("abcd");
+      await page.waitForTimeout(120);
+      const ws01InputsAfterResume = (await snap()).attachments.filter((a) => a.session === "ws01").flatMap((a) => a.inputs).join("");
+      assert.equal(ws01InputsAfterResume.slice(ws01InputsBeforeGuard.length), "abcd",
+        `retyped command after Resume typing did not arrive intact (got ${JSON.stringify(ws01InputsAfterResume.slice(ws01InputsBeforeGuard.length))})`);
+
+      // 15d-v. Expired CSRF cookie during cached-handle Cool Pool switch:
+      // Flip to BetaPool, refresh presentation inventory so cached handles are fresh,
+      // expire the CSRF cookie, then switch back to AlphaPool -> workspace title,
+      // URL, and panes must commit cleanly and reconnect after /api/csrf refresh.
+      await page.locator(".ws-workspace-switcher__trigger").click();
+      await page.locator('.ws-workspace-switcher__item[data-ws-workspace="BetaPool"]').click();
+      await page.waitForFunction(() => document.querySelector(".ws-workspace-title")?.textContent === "BetaPool"
+        && document.querySelectorAll('.ws-cell[data-ws-state="live"] .xterm-rows').length === 2);
+      const invBeforeCsrf = (await snap()).counters.inventoryResponses;
+      await page.evaluate(() => { document.dispatchEvent(new Event("visibilitychange")); });
+      await page.waitForFunction(async (before) => {
+        const res = await fetch("/__fixture/control");
+        const data = await res.json();
+        return data.counters.inventoryResponses > before;
+      }, invBeforeCsrf, { timeout: 5000 });
+      await page.waitForTimeout(80);
+      await context.clearCookies();
+      await page.locator(".ws-workspace-switcher__trigger").click();
+      await page.locator('.ws-workspace-switcher__item[data-ws-workspace="AlphaPool"]').click();
+      await page.waitForFunction(() => document.querySelector(".ws-workspace-title")?.textContent === "AlphaPool"
+        && document.title.startsWith("AlphaPool")
+        && location.hash.includes("AlphaPool")
+        && document.querySelectorAll('.ws-cell[data-ws-state="live"] .xterm-rows').length === 2, { timeout: 8000 });
+
+      // 15d-vi. Pre-PREPARE lease_held takeover on Cool Pool resume with expired
+      // source binding + single workspace recovery owner (no duplicate Take control).
+      assert.deepEqual(errors, [], `unexpected errors before 15d-vi: ${JSON.stringify(errors)}`);
+      await page.locator(".ws-workspace-switcher__trigger").click();
+      await page.locator('.ws-workspace-switcher__item[data-ws-workspace="BetaPool"]').click();
+      await page.waitForFunction(() => document.querySelector(".ws-workspace-title")?.textContent === "BetaPool"
+        && document.querySelectorAll('.ws-cell[data-ws-state="live"] .xterm-rows').length === 2);
+      await control({ session: "ws01", expireBindings: true, foreignHolder: true });
+      const claimsBefore = (await snap()).takeoverClaims.length;
+      await page.locator(".ws-workspace-switcher__trigger").click();
+      await page.locator('.ws-workspace-switcher__item[data-ws-workspace="AlphaPool"]').click();
+      await page.waitForFunction(() =>
+        document.querySelector('.ws-cell[data-ws-session="ws01"]')?.dataset.wsState === "takeover_pending", null, { timeout: 8000 });
+      const displacedButtons = await page.evaluate(() => {
+        const cell = document.querySelector('.ws-cell[data-ws-session="ws01"]');
+        const isVisible = (el) => Boolean(el && !el.closest("[hidden]") && getComputedStyle(el).display !== "none" && el.getBoundingClientRect().width > 0);
+        return {
+          surface: cell?.dataset.wsSurface ?? "",
+          cellTakeVisible: isVisible(cell?.querySelector('.ws-cell__action[data-ws-affordance="take_control"]')),
+          pageNoticeVisible: isVisible(cell?.querySelector(".persea-unified-notice")),
+          pageTakeVisible: isVisible(cell?.querySelector(".persea-unified-notice__take-control")),
+        };
+      });
+      assert.equal(displacedButtons.surface, "state", "lease_held cell must switch to data-ws-surface=state");
+      assert.equal(displacedButtons.cellTakeVisible, true, "lease_held cell must show workspace Take control action");
+      assert.equal(displacedButtons.pageNoticeVisible, false, "lease_held cell must hide duplicate inner .persea-unified-notice");
+      assert.equal(displacedButtons.pageTakeVisible, false, "lease_held cell must NOT expose two competing Take control buttons");
+      await page.locator('.ws-cell[data-ws-session="ws01"] .ws-cell__action[data-ws-affordance="take_control"]').click();
+      await page.waitForFunction(() =>
+        document.querySelector('.ws-cell[data-ws-session="ws01"]')?.dataset.wsState === "live", null, { timeout: 8000 });
+      const afterTakeoverSnap = await snap();
+      const newClaim = afterTakeoverSnap.takeoverClaims.slice(claimsBefore).at(-1);
+      assert.equal(newClaim?.kind, "offer",
+        `explicit Take control after pre-PREPARE lease_held on expired source must claim fresh offer (got ${JSON.stringify(newClaim)})`);
+      await control({ session: "ws01", foreignHolder: false });
+      // Allow only the single expected HTTP 410 console log from the injected
+      // expireBindings source-remint probe; any other error or 410 on takeover fails.
+      const unexpectedTakeoverErrors = errors.filter((msg) => !/410/.test(msg));
+      assert.deepEqual(unexpectedTakeoverErrors, [], `unexpected errors during 15d-vi: ${JSON.stringify(errors)}`);
+      assert.ok(errors.length <= 1, `expected at most 1 HTTP 410 from expired source binding (takeover must NOT 410): ${JSON.stringify(errors)}`);
+      errors.length = 0;
+
       // 15e. Switch to BetaPool and click AlphaPool's × release button in switcher -> evicts pool cleanly!
       await page.locator(".ws-workspace-switcher__trigger").click();
       await page.locator('.ws-workspace-switcher__item[data-ws-workspace="BetaPool"]').click();

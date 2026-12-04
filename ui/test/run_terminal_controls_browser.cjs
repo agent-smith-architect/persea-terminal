@@ -502,14 +502,41 @@ async function main() {
         await delay(100);
         caseEvidence.preControlInputDelta = after - before;
 
-        // A status line that appears while a menu tile is held moves the tile,
-        // not the pointer. The press keeps its release and Keys opens. The
-        // history notice fills this line one second after COMMIT while MODE is
-        // late; MODE is granted here, so no product writer races the fill.
+        // 1. Out-of-flow connection pill: displaying "Loading history…" must
+        // preserve Keys tile geometry (0 px reflow) and deliver the click.
         await page.waitForFunction(() => document.querySelector('[aria-label="Fit rows"]')?.dataset.availability !== "no_control");
         assert(await page.locator(".persea-unified-connection").textContent() === "", `${shape.name}: connection status is not empty after MODE(CONTROL)`);
         await page.locator(".persea-unified-quick-actions").click();
         const keysTile = page.getByRole("button", { name: "Open Terminal Keys", exact: true });
+        await keysTile.scrollIntoViewIfNeeded();
+        const pillTileBefore = await keysTile.boundingBox();
+        const pillStageBefore = await page.locator(".persea-unified-stage").boundingBox();
+        const pillPress = { x: pillTileBefore.x + pillTileBefore.width / 2, y: pillTileBefore.y + pillTileBefore.height / 2 };
+        await page.mouse.move(pillPress.x, pillPress.y);
+        await page.mouse.down();
+        // Capture pressed tile box after active tap-feedback transform settles.
+        await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+        const pillTilePressed = await keysTile.boundingBox();
+        await page.evaluate(() => new Promise((resolve) => {
+          document.querySelector(".persea-unified-connection").textContent = "Loading history…";
+          requestAnimationFrame(() => requestAnimationFrame(resolve));
+        }));
+        const pillTileAfter = await keysTile.boundingBox();
+        const pillStageAfter = await page.locator(".persea-unified-stage").boundingBox();
+        await page.mouse.up();
+        const keysOpenedWithPill = await page.locator(".persea-terminal-keys").waitFor({ state: "visible", timeout: 2_000 }).then(() => true, () => false);
+        await page.evaluate(() => { document.querySelector(".persea-unified-connection").textContent = ""; });
+        assert(Math.abs(pillTileAfter.y - pillTilePressed.y) <= 0.5 && Math.abs(pillTileAfter.height - pillTilePressed.height) <= 0.5
+          && Math.abs(pillStageAfter.y - pillStageBefore.y) <= 0.5 && Math.abs(pillStageAfter.height - pillStageBefore.height) <= 0.5,
+          `${shape.name}: floating connection pill shifted Keys tile or stage geometry: ${JSON.stringify({ pillTilePressed, pillTileAfter, pillStageBefore, pillStageAfter })}`);
+        assert(keysOpenedWithPill, `${shape.name}: displaying the floating connection pill lost the Keys tile click`);
+        await page.getByRole("button", { name: "Terminal Keys" }).click();
+        await page.locator(".persea-terminal-keys").waitFor({ state: "hidden" });
+
+        // 2. Genuine in-sheet layout shift under a held pointer: the press
+        // still keeps its release and Keys opens even when the tile moves out
+        // from under the stationary pointer.
+        await page.locator(".persea-unified-quick-actions").click();
         await keysTile.scrollIntoViewIfNeeded();
         const sheetCapped = await page.evaluate(() => {
           const sheet = document.querySelector(".persea-unified-sheet");
@@ -522,8 +549,10 @@ async function main() {
         await page.mouse.move(press.x, press.y);
         await page.mouse.down();
         await page.evaluate((capped) => new Promise((resolve) => {
-          if (capped) document.querySelector(".persea-unified-connection").textContent = "Loading history…";
-          else {
+          if (capped) {
+            const heading = document.querySelector(".persea-unified-sheet__menu-heading h2");
+            if (heading) heading.textContent = "Terminal quick actions and session controls panel";
+          } else {
             const output = document.querySelector(".persea-unified-sheet__scrollback output");
             if (output) output.textContent = "Reloading available recorded history from the session…";
           }
@@ -533,16 +562,17 @@ async function main() {
         await page.mouse.up();
         const keysOpened = await page.locator(".persea-terminal-keys").waitFor({ state: "visible", timeout: 2_000 }).then(() => true, () => false);
         await page.evaluate(() => {
-          document.querySelector(".persea-unified-connection").textContent = "";
+          const heading = document.querySelector(".persea-unified-sheet__menu-heading h2");
+          if (heading) heading.textContent = "Terminal";
           const output = document.querySelector(".persea-unified-sheet__scrollback output");
           if (output) output.textContent = "";
         });
         const movedOffPointer = sheetCapped ? press.y < tileMoved.y : press.y > tileMoved.y + tileMoved.height;
-        assert(movedOffPointer, `${shape.name}: status line did not move the Keys tile from under the pointer: ${JSON.stringify({ sheetCapped, tileBefore, tileMoved, press })}`);
-        assert(keysOpened, `${shape.name}: a still press on Keys was lost when a status line moved the tile`);
+        assert(movedOffPointer, `${shape.name}: in-sheet layout change did not move the Keys tile from under the pointer: ${JSON.stringify({ sheetCapped, tileBefore, tileMoved, press })}`);
+        assert(keysOpened, `${shape.name}: a still press on Keys was lost when an in-sheet layout change moved the tile`);
         await page.getByRole("button", { name: "Terminal Keys" }).click();
         await page.locator(".persea-terminal-keys").waitFor({ state: "hidden" });
-        caseEvidence.keysTileLayoutShift = { tileBefore, tileMoved, press };
+        caseEvidence.keysTileLayoutShift = { pillTileBefore, pillTileAfter, tileBefore, tileMoved, press };
       } else if (detailed) {
         await control({ releaseMode: true });
       }

@@ -216,6 +216,7 @@ export type WorkspaceCell = Readonly<{
   mount: HTMLElement;
   setLeaf(leaf: WorkspaceLeaf): void;
   setState(state: PaneState): void;
+  setRetainedSurface(retained: boolean): void;
   setSwitched(switched: boolean, viewingName?: string): void;
   state(): PaneState;
 }>;
@@ -284,6 +285,7 @@ class CellView implements WorkspaceCell {
   private currentKey: string;
   private currentLeaf: WorkspaceLeaf;
   private current: PaneState = Object.freeze({ kind: "resolving" });
+  private retainedSurface = false;
   private zoomed = false;
 
   constructor(
@@ -383,6 +385,29 @@ class CellView implements WorkspaceCell {
     this.renderZoomButton();
   }
 
+  setRetainedSurface(retained: boolean): void {
+    if (this.retainedSurface === retained) return;
+    this.retainedSurface = retained;
+    if (retained) this.element.dataset.wsRetained = "true";
+    else delete this.element.dataset.wsRetained;
+    this.syncSurfaceVisibility();
+  }
+
+  private showsLiveSurface(): boolean {
+    return this.current.kind === "live"
+      || (this.retainedSurface && (
+        this.current.kind === "connecting"
+        || this.current.kind === "reconnecting"
+        || this.current.kind === "reattaching"
+      ));
+  }
+
+  private syncSurfaceVisibility(): void {
+    const liveSurface = this.showsLiveSurface();
+    this.element.dataset.wsSurface = liveSurface ? "live" : "state";
+    this.slot.hidden = liveSurface;
+  }
+
   setState(state: PaneState): void {
     this.current = state;
     const rendered = paneStateCopy(state);
@@ -395,9 +420,10 @@ class CellView implements WorkspaceCell {
     this.code.hidden = rendered.code === undefined;
     this.actions.replaceChildren(...rendered.affordances.map((affordance) => this.action(affordance)));
     this.actions.hidden = rendered.affordances.length === 0;
-    // Live panes show the mounted terminal; every other state overlays its
-    // copy on the mount so the cell reads as its state, never as empty.
-    this.slot.hidden = state.kind === "live";
+    // Live panes (and already-rendered panes recovering transiently) keep the
+    // mounted terminal visible so reconnects never blank output with an opaque
+    // overlay; cold/stopped/actionable states show their explicit state card.
+    this.syncSurfaceVisibility();
     // A live pane is the one state whose copy has nowhere to go: the overlay
     // is hidden here and the header badge is hidden in CSS, so the reviewed
     // words for a rotation-deferred live session reached the DOM and reached

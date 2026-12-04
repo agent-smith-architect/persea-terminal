@@ -229,6 +229,7 @@ export class WebSocketAttachmentTransport implements AttachmentPagePort {
   private caughtUpAt?: number;
   private unsubscribeWake?: () => void;
   private activeAttempt?: ReconnectAttempt;
+  private pendingDirectEndpoint?: (signal: AbortSignal) => AttachmentEndpoint | Promise<AttachmentEndpoint>;
   private activeLiveness?: ActiveLiveness;
   private activeFlow?: ActiveFlow;
   private preparedSource?: string;
@@ -381,15 +382,22 @@ export class WebSocketAttachmentTransport implements AttachmentPagePort {
     this.caughtUpAt = this.retryRuntime.now();
   }
 
-  attachAgain(): void {
-    if (!this.freshEndpoint && !this.identityEndpoint) {
+  attachAgain(options?: Readonly<{
+    directEndpoint?: (signal: AbortSignal) => AttachmentEndpoint | Promise<AttachmentEndpoint>;
+    skipSourceRemint?: boolean;
+  }>): void {
+    const directEndpoint = options?.directEndpoint;
+    if (!directEndpoint && !this.freshEndpoint && !this.identityEndpoint) {
       this.sink?.reconnectStatus?.(Object.freeze({ state: "EXHAUSTED", attempt: 0, reason: "reconnect_unavailable" }));
       return;
     }
     if (this.socket && !this.activeAttempt && (this.socket.readyState === SOCKET_CONNECTING || this.socket.readyState === SOCKET_OPEN)) return;
     const superseded = this.socket;
     const supersededGeneration = this.generation;
-    if (this.unifiedRecoveryTried) this.preparedSource = undefined;
+    if (this.unifiedRecoveryTried || (options?.skipSourceRemint && this.identityEndpoint !== undefined)) {
+      this.preparedSource = undefined;
+      this.preparedSourceGeneration = 0;
+    }
     this.unifiedRecoveryTried = false;
     this.retryDisabled = false;
     this.cancelRetryWork();
@@ -403,6 +411,15 @@ export class WebSocketAttachmentTransport implements AttachmentPagePort {
     this.committedAt = undefined;
     this.caughtUpAt = undefined;
     this.startEpisode();
+    if (directEndpoint) {
+      // Feed the cached-handle direct endpoint into the standard counted
+      // ReconnectAttempt machinery at t=0 so it preserves the 0-HTTP-RTT fast
+      // path while keeping OPEN_DEADLINE_MS, ADMISSION_DEADLINE_MS, status
+      // emission, CSRF refresh handling, and retry budget completely intact.
+      this.pendingDirectEndpoint = directEndpoint;
+      void this.attemptReconnect(this.retryToken);
+      return;
+    }
     this.scheduleReconnect(0);
   }
 
@@ -732,7 +749,11 @@ export class WebSocketAttachmentTransport implements AttachmentPagePort {
     closeSocket(socket, protocolFaultReasons.has(reason) ? CLOSE_CLIENT_PROTOCOL_FAULT : CLOSE_CLIENT_FAULT, reason);
     if (retryable) {
       this.beginLossEpisode();
-      this.scheduleReconnect();
+      // Waking from sleep or a throttled tab after liveness expiry should
+      // reconnect immediately on the first retry of a fresh loss episode, while
+      // subsequent retries and OFFLINE probes keep full jittered backoff.
+      const immediateFirstRetry = reason === "liveness_timeout" && this.retryAttempt === 0 && !this.offline;
+      this.scheduleReconnect(immediateFirstRetry ? 0 : undefined);
     }
     return true;
   }
@@ -930,6 +951,7 @@ export class WebSocketAttachmentTransport implements AttachmentPagePort {
 
   private cancelRetryWork(): void {
     this.retryToken++;
+    this.pendingDirectEndpoint = undefined;
     this.clearRetryTimer();
     if (this.activeAttempt) this.finishAttempt(this.activeAttempt, true);
   }
@@ -1004,6 +1026,15 @@ export class WebSocketAttachmentTransport implements AttachmentPagePort {
   private async resolveReconnectEndpoint(
     attempt: ReconnectAttempt,
   ): Promise<Readonly<{ endpoint: AttachmentEndpoint; fromIdentity: boolean }>> {
+    const direct = this.pendingDirectEndpoint;
+    if (direct) {
+      this.pendingDirectEndpoint = undefined;
+      const endpoint = await direct(attempt.controller.signal);
+      if (!endpoint || endpoint.url.length === 0 || endpoint.protocols.length === 0) {
+        throw new Error("direct endpoint unavailable");
+      }
+      return Object.freeze({ endpoint, fromIdentity: false });
+    }
     const source = this.preparedSource;
     if (source && this.freshEndpoint) {
       let fromSource: AttachmentEndpoint | undefined;
@@ -1031,7 +1062,7 @@ export class WebSocketAttachmentTransport implements AttachmentPagePort {
   }
 
   private async attemptReconnect(token: number): Promise<void> {
-    if (this.retryDisabled || token !== this.retryToken || (!this.freshEndpoint && !this.identityEndpoint)) return;
+    if (this.retryDisabled || token !== this.retryToken || (!this.pendingDirectEndpoint && !this.freshEndpoint && !this.identityEndpoint)) return;
     if (!this.offline && this.fastPhaseSpent()) {
       this.scheduleReconnect();
       return;

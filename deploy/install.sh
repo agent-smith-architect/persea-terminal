@@ -230,7 +230,7 @@ run_build /bin/bash -c 'cd "$1" && CGO_ENABLED=1 CC=/usr/bin/clang "$2" build -t
 
 # Revoke the build UID's pathname access before root validates or imports artifacts.
 chmod 0700 -- "$build_root"
-new_release_ui_assets=(index.html app.js app.css xterm.css app.js.gz app.css.gz xterm.css.gz THIRD_PARTY_NOTICES.txt manifest.webmanifest icon-192.png icon-512.png apple-touch-icon.png)
+new_release_ui_assets=(index.html app.js liveness-worker.js app.css xterm.css app.js.gz liveness-worker.js.gz app.css.gz xterm.css.gz THIRD_PARTY_NOTICES.txt manifest.webmanifest icon-192.png icon-512.png apple-touch-icon.png)
 for asset in "${new_release_ui_assets[@]}"; do
   [[ -f $src/ui/dist/$asset && ! -L $src/ui/dist/$asset ]] || persea_die "fresh UI build is missing regular $asset"
 done
