@@ -1,12 +1,28 @@
 import { parseSafeHttpUrl } from "./terminal_links";
+import { detectSyntaxLanguage, renderHighlightedBlock } from "./syntax_highlight";
+
+export type MarkdownRenderOptions = Readonly<{
+  doc?: Document;
+  /** Optional handler invoked when clicking a relative file link inside Markdown. */
+  onRelativeLink?: (href: string) => void;
+}>;
 
 /**
  * Lightweight, zero-dependency, XSS-safe Markdown DOM renderer.
  * Builds DOM nodes strictly via createElement/createTextNode: every text run
- * becomes a DOM Text node, raw HTML stays literal text, and hyperlink targets
- * are validated via parseSafeHttpUrl before creating an anchor element.
+ * becomes a DOM Text node, raw HTML stays literal text, fenced code blocks
+ * reuse the zero-dep syntax highlighter, external URLs are validated via
+ * parseSafeHttpUrl, and relative file links optionally delegate to the host
+ * file browser.
  */
-export function renderSafeMarkdown(source: string, doc: Document = document): DocumentFragment {
+export function renderSafeMarkdown(
+  source: string,
+  docOrOptions?: Document | MarkdownRenderOptions,
+): DocumentFragment {
+  const opts: MarkdownRenderOptions = docOrOptions && "createElement" in docOrOptions
+    ? { doc: docOrOptions }
+    : (docOrOptions ?? {});
+  const doc = opts.doc ?? document;
   const frag = doc.createDocumentFragment();
   const lines = source.replace(/\r\n?/g, "\n").split("\n");
   let i = 0;
@@ -23,6 +39,7 @@ export function renderSafeMarkdown(source: string, doc: Document = document): Do
     if (fenceMatch) {
       const fenceChar = fenceMatch[1]![0]!;
       const fenceLen = fenceMatch[1]!.length;
+      const langHint = (fenceMatch[2] ?? "").trim().split(/\s+/)[0] ?? "";
       const codeLines: string[] = [];
       i++;
       while (i < lines.length) {
@@ -37,7 +54,13 @@ export function renderSafeMarkdown(source: string, doc: Document = document): Do
       const pre = doc.createElement("pre");
       pre.className = "persea-md-pre";
       const code = doc.createElement("code");
-      code.textContent = codeLines.join("\n");
+      const joined = codeLines.join("\n");
+      const lang = langHint ? detectSyntaxLanguage(langHint) : undefined;
+      if (lang && codeLines.length <= 400 && joined.length <= 32_768) {
+        renderHighlightedBlock(code, joined, lang, doc);
+      } else {
+        code.textContent = joined;
+      }
       pre.append(code);
       frag.append(pre);
       continue;
@@ -56,7 +79,7 @@ export function renderSafeMarkdown(source: string, doc: Document = document): Do
       const level = headingMatch[1]!.length;
       const tag = `h${Math.min(6, Math.max(1, level))}` as "h1" | "h2" | "h3" | "h4" | "h5" | "h6";
       const h = doc.createElement(tag);
-      appendInline(h, headingMatch[2]!, doc);
+      appendInline(h, headingMatch[2]!, doc, opts.onRelativeLink);
       frag.append(h);
       i++;
       continue;
@@ -70,7 +93,7 @@ export function renderSafeMarkdown(source: string, doc: Document = document): Do
         i++;
       }
       const bq = doc.createElement("blockquote");
-      bq.append(renderSafeMarkdown(quoteLines.join("\n"), doc));
+      bq.append(renderSafeMarkdown(quoteLines.join("\n"), opts));
       frag.append(bq);
       continue;
     }
@@ -83,7 +106,7 @@ export function renderSafeMarkdown(source: string, doc: Document = document): Do
       const headRow = doc.createElement("tr");
       for (const cellText of splitTableRow(line)) {
         const th = doc.createElement("th");
-        appendInline(th, cellText, doc);
+        appendInline(th, cellText, doc, opts.onRelativeLink);
         headRow.append(th);
       }
       thead.append(headRow);
@@ -94,7 +117,7 @@ export function renderSafeMarkdown(source: string, doc: Document = document): Do
         const tr = doc.createElement("tr");
         for (const cellText of splitTableRow(lines[i]!)) {
           const td = doc.createElement("td");
-          appendInline(td, cellText, doc);
+          appendInline(td, cellText, doc, opts.onRelativeLink);
           tr.append(td);
         }
         tbody.append(tr);
@@ -110,7 +133,7 @@ export function renderSafeMarkdown(source: string, doc: Document = document): Do
       const ul = doc.createElement("ul");
       while (i < lines.length && /^ {0,3}[-*+]\s+/.test(lines[i]!)) {
         const li = doc.createElement("li");
-        appendInline(li, lines[i]!.replace(/^ {0,3}[-*+]\s+/, ""), doc);
+        appendInline(li, lines[i]!.replace(/^ {0,3}[-*+]\s+/, ""), doc, opts.onRelativeLink);
         ul.append(li);
         i++;
       }
@@ -123,7 +146,7 @@ export function renderSafeMarkdown(source: string, doc: Document = document): Do
       const ol = doc.createElement("ol");
       while (i < lines.length && /^ {0,3}\d+[.)]\s+/.test(lines[i]!)) {
         const li = doc.createElement("li");
-        appendInline(li, lines[i]!.replace(/^ {0,3}\d+[.)]\s+/, ""), doc);
+        appendInline(li, lines[i]!.replace(/^ {0,3}\d+[.)]\s+/, ""), doc, opts.onRelativeLink);
         ol.append(li);
         i++;
       }
@@ -143,7 +166,7 @@ export function renderSafeMarkdown(source: string, doc: Document = document): Do
       i++;
     }
     const p = doc.createElement("p");
-    appendInline(p, paraLines.join(" "), doc);
+    appendInline(p, paraLines.join(" "), doc, opts.onRelativeLink);
     frag.append(p);
   }
 
@@ -155,9 +178,23 @@ function splitTableRow(raw: string): string[] {
   return trimmed.split("|").map((c) => c.trim());
 }
 
+function isSafeRelativeFileHref(href: string): boolean {
+  if (!href || href.length > 1024) return false;
+  if (/[\u0000-\u0020\u007f\\]/.test(href)) return false;
+  if (href.startsWith("//") || href.startsWith("#")) return false;
+  // Reject any explicit URI scheme (javascript:, data:, mailto:, file:, etc.)
+  if (/^[A-Za-z][A-Za-z0-9+.-]*:/.test(href)) return false;
+  return true;
+}
+
 const INLINE_TOKEN_RE = /(`[^`\n]+`|\[[^\]]+\]\([^)\s]+\)|\*\*[^*\n]+\*\*|__[^_\n]+__|(?<!\*)\*[^*\n]+\*(?!\*))/g;
 
-function appendInline(parent: HTMLElement, text: string, doc: Document): void {
+function appendInline(
+  parent: HTMLElement,
+  text: string,
+  doc: Document,
+  onRelativeLink?: (href: string) => void,
+): void {
   INLINE_TOKEN_RE.lastIndex = 0;
   let last = 0;
   let match: RegExpExecArray | null;
@@ -182,6 +219,14 @@ function appendInline(parent: HTMLElement, text: string, doc: Document): void {
         a.rel = "noopener noreferrer";
         a.textContent = label;
         parent.append(a);
+      } else if (onRelativeLink && isSafeRelativeFileHref(href)) {
+        const btn = doc.createElement("button");
+        btn.type = "button";
+        btn.className = "persea-md-rel-link";
+        btn.textContent = label;
+        btn.title = href;
+        btn.addEventListener("click", () => onRelativeLink(href));
+        parent.append(btn);
       } else {
         parent.append(doc.createTextNode(token));
       }

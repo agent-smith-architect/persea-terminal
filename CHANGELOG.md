@@ -4,6 +4,20 @@ Notable user-facing changes are recorded here. Releases use [Semantic Versioning
 
 ## Unreleased
 
+## 0.1.48 — 2026-12-04
+
+### Added
+
+- **Rich file preview, syntax highlighting, media/PDF support, navigation & mobile ergonomics (`GET /api/files/*`, `/file`, `FilePreviewDrawer`):**
+  - **Zero-dependency, strict-CSP syntax highlighting (`syntax_highlight.ts`):** Highlights Go, TypeScript/JavaScript, Python (including stateful multi-line triple quotes), Shell, JSON, YAML, TOML, HTML/XML, CSS, SQL, Diff/Patch, Rust, C/C++, INI/systemd, Dockerfile, Makefile, and Markdown code/fences using pure DOM spans and CSS token variables (zero external dependencies, zero inline styles, complete Dark and Rosé Pine Dawn light palettes).
+  - **Rich media & structured previews:**
+    - `/api/files/stat` performs a 512-byte magic sniff returning `sniffed_mime`, `is_binary`, and `max_inline_bytes` so images, PDFs, and binaries dispatch immediately without a wasted preview fetch.
+    - Extended safe inline raster image allowlist (`png`, `jpeg`, `gif`, `webp`, `bmp`, `x-icon`, `avif`) streamed intact up to `min(max_download_bytes, 25 MiB)` with natural dimension readout (`W × H`) and **Fit / 100%** zoom toggle.
+    - Safe inline **PDF** preview (`GET /api/files/raw?inline_pdf=1`) strictly gated on `%PDF-` magic bytes (`Content-Security-Policy: default-src 'none'; frame-ancestors 'self'; object-src 'self'`), rendering an inline desktop viewer alongside an **Open PDF ↗** native-viewer button (and a mobile-native card on coarse touch phones).
+    - **CSV/TSV** sticky-header **Table / Raw** toggle and valid **JSON Pretty / Raw** toggle.
+  - **Navigation & in-file search:** Added Back (`←`), Forward (`→`), and root-clamped Parent (`↑`) navigation, an editable path jump bar (`✎` supporting `:line` and `#Lstart-Lend`), in-file **Find** (`Ctrl`/`⌘+F` with Prev/Next navigation and drawer-preserving `Escape`), and clickable root-confined relative links inside rendered Markdown.
+  - **Mobile polish:** Preserved the 320px Single Terminal toolbar budget on coarse phone viewports by exposing **Browse files** inside Quick Actions (`⋯`), enlarged file browser touch targets to `>= 44px`, raised mobile inputs to `16px` (preventing iOS Safari auto-zoom), added safe-area insets, and corrected touch file-pill labels to **Preview** when opening the in-place drawer.
+
 ## 0.1.47 — 2026-12-04
 
 ### Changed

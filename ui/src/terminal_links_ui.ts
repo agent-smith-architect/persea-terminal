@@ -309,8 +309,16 @@ export class TerminalLinkUI {
     this.pillUrl.title = item.label;
     this.pill.dataset.linkUrl = item.url;
     this.pill.dataset.linkKind = item.kind;
-    this.pillOpen.textContent = item.kind === "file" ? "Preview \u2197" : "Open \u2197";
-    this.pillOpen.setAttribute("aria-label", item.kind === "file" ? "Preview file in new tab" : "Open link in new tab");
+    const opensInPlace = item.kind === "file" && Boolean(item.file?.realm && this.options.onActivateLink);
+    this.pillOpen.textContent = item.kind === "file"
+      ? (opensInPlace ? "Preview" : "Preview \u2197")
+      : "Open \u2197";
+    this.pillOpen.setAttribute(
+      "aria-label",
+      item.kind === "file"
+        ? (opensInPlace ? "Preview file" : "Preview file in new tab")
+        : "Open link in new tab",
+    );
     this.pillCopy.textContent = item.kind === "file" ? "Copy path" : "Copy";
     this.pillCopy.setAttribute("aria-label", item.kind === "file" ? "Copy file path to this device" : "Copy link to this device");
     this.pill.hidden = false;

@@ -469,14 +469,24 @@ function startWorkspaceFixture(ui, options = {}) {
         }
         const download = url.searchParams.get("download") === "1";
         const inlineText = url.searchParams.get("inline_text") === "1";
+        const inlinePdf = url.searchParams.get("inline_pdf") === "1";
         const buf = entry.base64 ? Buffer.from(entry.base64, "base64") : Buffer.from(entry.content || "", "utf8");
+        const isPdf = !download && inlinePdf && (entry.pdfMime === "application/pdf" || entry.stat.sniffed_mime === "application/pdf");
         const contentType = download
           ? "application/octet-stream"
-          : entry.imageMime
-            ? entry.imageMime
-            : (entry.binary ? "application/octet-stream" : (inlineText ? "text/plain; charset=utf-8" : "application/octet-stream"));
-        response.setHeader("Content-Security-Policy", "default-src 'none'; sandbox");
+          : isPdf
+            ? "application/pdf"
+            : entry.imageMime
+              ? entry.imageMime
+              : (entry.binary ? "application/octet-stream" : (inlineText ? "text/plain; charset=utf-8" : "application/octet-stream"));
+        response.setHeader(
+          "Content-Security-Policy",
+          isPdf ? "default-src 'none'; frame-ancestors 'self'; object-src 'self'" : "default-src 'none'; sandbox",
+        );
         response.setHeader("Content-Type", contentType);
+        if (isPdf) {
+          response.setHeader("Content-Disposition", `inline; filename="${entry.stat.name}"`);
+        }
         response.setHeader("X-Persea-File-Truncated", entry.truncated ? "true" : "false");
         response.setHeader("X-Persea-File-Binary", entry.binary ? "true" : "false");
         response.setHeader("X-Persea-File-Total-Bytes", String(entry.totalBytes ?? buf.length));

@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -151,9 +150,18 @@ func contentDispositionAttachment(name string) string {
 	return fmt.Sprintf(`attachment; filename="%s"`, ascii)
 }
 
+func contentDispositionInline(name string) string {
+	ascii := safeAttachmentFilename(name)
+	encoded := url.PathEscape(path.Base(name))
+	if encoded != "" && encoded != ascii {
+		return fmt.Sprintf(`inline; filename="%s"; filename*=UTF-8''%s`, ascii, encoded)
+	}
+	return fmt.Sprintf(`inline; filename="%s"`, ascii)
+}
+
 func allowedInlineImageMIME(mimeType string) bool {
 	switch mimeType {
-	case "image/png", "image/jpeg", "image/gif", "image/webp":
+	case "image/png", "image/jpeg", "image/gif", "image/webp", "image/bmp", "image/x-icon", "image/avif":
 		return true
 	default:
 		return false
@@ -361,7 +369,7 @@ func (s *Server) getFileRaw(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !singleAllowedQuery(r, map[string]bool{
-		"realm": true, "path": true, "offset": true, "limit": true, "download": true, "inline_text": true,
+		"realm": true, "path": true, "offset": true, "limit": true, "download": true, "inline_text": true, "inline_pdf": true,
 	}) {
 		writeFileAPIError(w, proto.FileErrorInvalidPath)
 		return
@@ -392,6 +400,14 @@ func (s *Server) getFileRaw(w http.ResponseWriter, r *http.Request) {
 		}
 		inlineText = true
 	}
+	inlinePDF := false
+	if rawPDF := r.URL.Query().Get("inline_pdf"); rawPDF != "" {
+		if rawPDF != "1" {
+			writeFileAPIError(w, proto.FileErrorInvalidPath)
+			return
+		}
+		inlinePDF = true
+	}
 	var offset, limit int64
 	if rawOff := r.URL.Query().Get("offset"); rawOff != "" {
 		v, err := strconv.ParseInt(rawOff, 10, 64)
@@ -411,7 +427,7 @@ func (s *Server) getFileRaw(w http.ResponseWriter, r *http.Request) {
 	}
 
 	timeout := fileBrowserRPCTimeout
-	if download {
+	if download || inlinePDF {
 		timeout = fileBrowserDownloadTimeout
 		rc := http.NewResponseController(w)
 		_ = rc.SetWriteDeadline(time.Now().Add(timeout))
@@ -459,12 +475,17 @@ func (s *Server) getFileRaw(w http.ResponseWriter, r *http.Request) {
 	if download {
 		w.Header().Set("Content-Type", "application/octet-stream")
 		w.Header().Set("Content-Disposition", contentDispositionAttachment(meta.FileStat.Name))
-	} else if allowedInlineImageMIME(meta.SniffedMIME) {
+	} else if allowedInlineImageMIME(meta.SniffedMIME) && !meta.Truncated {
 		w.Header().Set("Content-Type", meta.SniffedMIME)
+	} else if inlinePDF && meta.SniffedMIME == "application/pdf" && !meta.Truncated {
+		// Verified %PDF- magic bytes served strictly same-origin for native PDF viewers.
+		w.Header().Set("Content-Security-Policy", "default-src 'none'; frame-ancestors 'self'; object-src 'self'")
+		w.Header().Set("Content-Type", "application/pdf")
+		w.Header().Set("Content-Disposition", contentDispositionInline(meta.FileStat.Name))
 	} else if inlineText && !meta.IsBinary {
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	} else {
-		// Never serve HTML, SVG, PDF, or unknown content inline in this origin.
+		// Never serve HTML, SVG, or unknown/truncated binary content inline in this origin.
 		w.Header().Set("Content-Type", "application/octet-stream")
 		w.Header().Set("Content-Disposition", contentDispositionAttachment(meta.FileStat.Name))
 	}
@@ -483,7 +504,7 @@ func (s *Server) getFileRaw(w http.ResponseWriter, r *http.Request) {
 		}
 		if frame.Type == proto.FrameControl {
 			ctrl, derr := proto.DecodeControl(frame.Payload)
-			if derr != nil || ctrl.Type == proto.ControlFileReadDone || errors.Is(derr, nil) {
+			if derr != nil || ctrl.Type == proto.ControlFileReadDone {
 				return
 			}
 		}

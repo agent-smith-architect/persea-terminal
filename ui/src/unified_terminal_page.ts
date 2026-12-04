@@ -238,6 +238,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   private onOpenFileCb?: UnifiedTerminalPageOptions["onOpenFile"];
   private onBrowseFilesCb?: UnifiedTerminalPageOptions["onBrowseFiles"];
   private filesToolbarBtn?: HTMLButtonElement;
+  private browseFilesTile?: HTMLButtonElement;
   private activeOscLink?: Readonly<{ url: string; raw: string; copyText: string; kind: "url" | "file"; file?: FileLinkTarget; range: IBufferRange; snapshotText: string; generation: number }>;
   private lastLinkPointer?: Readonly<{ surface: "terminal" | "reader" | "select"; clientX: number; clientY: number }>;
   private quietResumeActive = false;
@@ -2420,9 +2421,26 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       () => !this.closed && !openLinkTile.disabled,
       () => this.keyInteractionGeneration,
     ));
+    const browseFilesTile = tile("\uD83D\uDCC2", "Browse files", "Open file browser drawer");
+    browseFilesTile.hidden = true;
+    browseFilesTile.classList.add("persea-unified-sheet__browse-files");
+    this.cleanupListeners.push(bindGenerationFencedClickActivation(
+      browseFilesTile,
+      (event) => {
+        if (!event.isTrusted || this.closed || browseFilesTile.hidden) return;
+        const realm = this.currentPaneRealm();
+        if (!realm || !this.fileBrowserRealms.includes(realm)) return;
+        this.setSheet(false);
+        this.onBrowseFilesCb?.(realm);
+      },
+      () => !this.closed && !browseFilesTile.hidden,
+      () => this.keyInteractionGeneration,
+    ));
+    this.browseFilesTile = browseFilesTile;
+    this.syncFilesToolbarButton();
     const actionsGrid = document.createElement("div");
     actionsGrid.className = "persea-unified-sheet__grid";
-    actionsGrid.append(keys, imageTile, readerSplitTile, keyboardSettings, help, hideKeyboardTile, openLinkTile);
+    actionsGrid.append(keys, imageTile, readerSplitTile, browseFilesTile, keyboardSettings, help, hideKeyboardTile, openLinkTile);
     const scrollback = document.createElement("section"); scrollback.className = "persea-unified-sheet__scrollback";
     const scrollbackStatus = document.createElement("output"); scrollbackStatus.setAttribute("role", "status");
     const chooseHistory = (rows: ScrollbackRows, inherit: boolean): void => {
@@ -5151,9 +5169,12 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   }
 
   private syncFilesToolbarButton(): void {
-    if (!this.filesToolbarBtn) return;
     const realm = this.currentPaneRealm();
-    this.filesToolbarBtn.hidden = this.workspaceCellMode || !this.onBrowseFilesCb || !realm || !this.fileBrowserRealms.includes(realm);
+    const available = !this.workspaceCellMode
+      && Boolean(this.onBrowseFilesCb)
+      && Boolean(realm && this.fileBrowserRealms.includes(realm));
+    if (this.filesToolbarBtn) this.filesToolbarBtn.hidden = !available;
+    if (this.browseFilesTile) this.browseFilesTile.hidden = !available;
   }
 
   private activateResolvedLink(
