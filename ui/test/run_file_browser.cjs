@@ -550,6 +550,31 @@ async function main() {
       assert.ok(mobileMetrics.closeH >= 43.5 && mobileMetrics.closeW >= 43.5, `mobile close button must be >=44px, got ${mobileMetrics.closeW}x${mobileMetrics.closeH}`);
       assert.ok(mobileMetrics.rowH >= 43.5, `mobile dir row must be >=44px tall, got ${mobileMetrics.rowH}`);
       assert.ok(mobileMetrics.filterFontPx >= 16, `mobile filter input must be >=16px to prevent iOS zoom, got ${mobileMetrics.filterFontPx}`);
+
+      // Open README.md on mobile -> verify horizontally scrollable action strip NEVER clips or overlaps button text!
+      await page.locator(".persea-file-drawer .persea-fb__dir-row", { hasText: "README.md" }).click();
+      await page.waitForSelector(".persea-file-drawer .persea-fb__markdown h1");
+      const actionLayout = await page.evaluate(() => {
+        const items = [...document.querySelectorAll(".persea-file-drawer .persea-fb__actions > *")]
+          .filter((el) => getComputedStyle(el).display !== "none");
+        const clipped = [];
+        const overlaps = [];
+        let prevRight = -Infinity;
+        for (const el of items) {
+          const r = el.getBoundingClientRect();
+          if (el.scrollWidth > el.clientWidth + 2) {
+            clipped.push({ text: el.textContent, scrollW: el.scrollWidth, clientW: el.clientWidth });
+          }
+          if (r.left < prevRight - 1) {
+            overlaps.push({ text: el.textContent, left: r.left, prevRight });
+          }
+          prevRight = r.right;
+        }
+        return { count: items.length, clipped, overlaps };
+      });
+      assert.ok(actionLayout.count >= 5, `expected file action buttons on mobile, got ${actionLayout.count}`);
+      assert.deepEqual(actionLayout.clipped, [], `mobile action strip buttons must not clip text: ${JSON.stringify(actionLayout.clipped)}`);
+      assert.deepEqual(actionLayout.overlaps, [], `mobile action strip buttons must not overlap: ${JSON.stringify(actionLayout.overlaps)}`);
       assert.deepEqual(errors, [], `${ENGINE} mobile drawer errors`);
       await context.close();
     }

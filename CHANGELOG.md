@@ -4,6 +4,13 @@ Notable user-facing changes are recorded here. Releases use [Semantic Versioning
 
 ## Unreleased
 
+## 0.1.50 — 2026-12-04
+
+### Fixed
+
+- **Mobile file-preview action strip flex sizing (`file_browser.css`):**
+  - Added `flex: 0 0 auto` to `.persea-fb__btn` and mobile top/action strip children so horizontally scrollable mobile toolbars preserve natural button widths without shrinking or overlapping button labels, with a 320px Chromium/WebKit non-clip/non-overlap regression test.
+
 ## 0.1.49 — 2026-12-04
 
 ### Fixed

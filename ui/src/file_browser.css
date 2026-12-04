@@ -236,6 +236,7 @@
 }
 
 .persea-fb__btn {
+  flex: 0 0 auto;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -862,11 +863,17 @@ body[data-persea-theme="rose-pine-dawn"] .persea-file-drawer[data-side="left"] .
     gap: 6px;
   }
   .persea-fb__actions {
+    display: flex;
     flex-wrap: nowrap;
     overflow-x: auto;
     scrollbar-width: none;
     width: 100%;
     padding-bottom: 1px;
+  }
+  .persea-fb__actions > *,
+  .persea-fb__left > *,
+  .persea-fb__slot > * {
+    flex: 0 0 auto;
   }
   .persea-file-drawer {
     top: 0;
