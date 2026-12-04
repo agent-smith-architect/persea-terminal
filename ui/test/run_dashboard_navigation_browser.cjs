@@ -414,6 +414,7 @@ async function main() {
     }
     const files = {
       "/app.js": path.join(UI, "dist/app.js"),
+      "/liveness-worker.js": path.join(UI, "dist/liveness-worker.js"),
       "/app.css": path.join(UI, "dist/app.css"),
       "/xterm.css": path.join(UI, "dist/xterm.css"),
       // session memory installable shell. index.html links these, so a fixture that does not

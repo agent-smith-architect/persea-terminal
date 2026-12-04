@@ -16,7 +16,7 @@
 // resolves the pinned key it was constructed with (`resolveDraftScope`), and a
 // pinned key that no longer resolves is `session_gone`, never a same-name
 // substitute (B2).
-import { csrfToken, refreshCSRFToken } from "./csrf_refresh";
+import { csrfToken, csrfTokenOrRefresh, refreshCSRFToken } from "./csrf_refresh";
 import { boundedFetch } from "./bounded_fetch";
 import { ADOPTION_HISTORY_ROWS, readTerminalScrollbackRows } from "./scrollback_preferences";
 import { adoptFailureMessage, authorityFromDraftScope, parseInventory, resolveDraftScope, unifiedBlockedMessage, type AttachmentMode, type DashboardInventory, type DashboardSession, type HistoryChoice } from "./dashboard";
@@ -46,8 +46,8 @@ export function attachmentURL(handle: string, mode: "observe" | "control"): stri
 
 // resume is the page's resume subprotocol (UnifiedTerminalPage.resumeProtocol)
 // when it reconnects with a terminal that already holds part of the stream.
-export function attachmentProtocols(handle: string, mode: AttachmentMode, historyRows: number, engine: UnifiedEngine, resume?: string): string[] {
-  return ["persea-terminal.v3", `persea-handle.${handle}`, `persea-mode.${mode}`, `persea-csrf.${csrfToken()}`, `persea-history.${historyRows}`, `persea-engine.${engine}`, ...(resume ? [resume] : [])];
+export function attachmentProtocols(handle: string, mode: AttachmentMode, historyRows: number, engine: UnifiedEngine, resume?: string, csrf = csrfToken()): string[] {
+  return ["persea-terminal.v3", `persea-handle.${handle}`, `persea-mode.${mode}`, `persea-csrf.${csrf}`, `persea-history.${historyRows}`, `persea-engine.${engine}`, ...(resume ? [resume] : [])];
 }
 
 function takeoverProtocols(handle: string, historyRows: number, engine: UnifiedEngine, resume?: string): string[] {
@@ -146,7 +146,8 @@ export type ResolvedPaneIdentity = Readonly<{
 // inventory_read_order.ts). With readAfter, a resolver returns only a snapshot
 // whose read started after that number, so it cannot predate an alias save.
 export type InventorySnapshot = Readonly<{ generation: number; readOrder: number; inventory: DashboardInventory }>;
-export type InventoryResolver = (signal: AbortSignal, newerThan: number, readAfter?: number) => Promise<InventorySnapshot>;
+export type InventorySnapshotTarget = Readonly<{ incarnationKey: string; mode: AttachmentMode }>;
+export type InventoryResolver = (signal: AbortSignal, newerThan: number, readAfter?: number, target?: InventorySnapshotTarget) => Promise<InventorySnapshot>;
 
 // Per-pane observability for a consumer that renders pane state outside the
 // page (the workspace cell). Every hook is optional and purely observational:
@@ -454,10 +455,21 @@ export class UnifiedPaneController {
 		if (this.refitPending) throw new Error("refit_in_progress");
         const operation = this.operationToken;
         const identity = this.currentIdentity.incarnationKey;
-        const claim = source ? Object.freeze({ source }) : this.lastControlHandle ? Object.freeze({ offer: this.lastControlHandle }) : undefined;
+        // A pre-PREPARE lease_held refusal on the current admission records its
+        // losing control handle as a fresh server takeover offer (even after a
+        // prior commit whose earlier source binding may have expired while
+        // parked). Prefer that fresh offer while it is still pending; once
+        // PREPARE/COMMIT clears lastControlHandle, post-commit displacements
+        // use the live source binding.
+        const useOffer = this.lastControlHandle !== undefined && this.lastControlHandleIdentity === identity;
+        const claim = useOffer
+          ? Object.freeze({ offer: this.lastControlHandle! })
+          : source
+            ? Object.freeze({ source })
+            : undefined;
         if (!claim) throw new Error("takeover_unavailable");
         this.counters.takeovers += 1;
-        this.host.observer?.takeoverClaim?.(source ? "source" : "offer");
+        this.host.observer?.takeoverClaim?.(useOffer ? "offer" : "source");
         const endpoint = await takeoverEndpoint(claim, this.page.currentScrollbackRows(), signal, engine, async () => {
           await this.page.waitForWritesToDrain(250, signal);
           return this.page.resumeProtocol();
@@ -467,7 +479,7 @@ export class UnifiedPaneController {
           this.observeAuthorityResult("takeover", "discarded", operation, identity);
           throw new DOMException("takeover superseded", "AbortError");
         }
-        if (!source) {
+        if (useOffer) {
           this.lastControlHandle = undefined;
           this.lastControlHandleIdentity = null;
         }
@@ -592,12 +604,54 @@ export class UnifiedPaneController {
     this.transport.detach("page_hidden");
   }
 
+  canResumeDirectly(): boolean {
+    return !this.disposed && this.connected && this.resumeOnRestore && this.page.flushAndHasIdleWrites();
+  }
+
   // Reattach with fresh authority, exactly as the notice's Reconnect does.
-  resume(options?: Readonly<{ quiet?: boolean }>): void {
+  // When the workspace already holds a fresh, unconsumed control handle for
+  // this incarnation, passing it enters attempt 1 at t=0 with persea-resume.
+  // delta streaming and zero extra HTTP round trips when the CSRF cookie is
+  // fresh (or routes through the single-flight /api/csrf refresh if expired).
+  resume(options?: Readonly<{
+    quiet?: boolean;
+    handle?: string;
+    snapshotGeneration?: number;
+    minInventoryGeneration?: number;
+    skipSourceRemint?: boolean;
+  }>): void {
     if (this.disposed || !this.connected || !this.resumeOnRestore) return;
     this.resumeOnRestore = false;
+    if (options?.minInventoryGeneration !== undefined) {
+      this.snapshotGeneration = Math.max(this.snapshotGeneration, options.minInventoryGeneration);
+    }
     if (options?.quiet) this.page.beginQuietResume();
-    this.transport.attachAgain();
+    if (options?.handle && options.snapshotGeneration !== undefined) {
+      const handle = options.handle;
+      const operation = this.operationToken;
+      const identity = this.currentIdentity.incarnationKey;
+      this.snapshotGeneration = Math.max(this.snapshotGeneration, options.snapshotGeneration);
+      this.transport.attachAgain({
+        directEndpoint: async (signal) => {
+          const tokenOrPromise = csrfTokenOrRefresh(signal);
+          let csrf: string;
+          if (typeof tokenOrPromise === "string") {
+            csrf = tokenOrPromise;
+          } else {
+            csrf = await tokenOrPromise;
+            await this.page.waitForWritesToDrain(250, signal);
+          }
+          if (operation !== this.operationToken || this.disposed || signal.aborted) {
+            throw new DOMException("endpoint superseded", "AbortError");
+          }
+          this.recordControlHandle(handle, identity);
+          return this.buildEndpoint(handle, this.page.currentScrollbackRows(), true, csrf);
+        },
+        ...(options.skipSourceRemint ? { skipSourceRemint: true } : {}),
+      });
+      return;
+    }
+    this.transport.attachAgain(options?.skipSourceRemint ? { skipSourceRemint: true } : undefined);
   }
 
   setFilePreviewUrl(rawUrl: string | undefined): void {
@@ -967,7 +1021,7 @@ export class UnifiedPaneController {
   }
 
   private recordControlHandle(minted: string, identity: string | null): void {
-    if (this.options.capabilityMode === "control" && !this.committedOnce) {
+    if (this.options.capabilityMode === "control") {
       this.lastControlHandle = minted;
       this.lastControlHandleIdentity = identity;
     }
@@ -975,6 +1029,10 @@ export class UnifiedPaneController {
 
   private rememberSource(source: string): void {
     this.currentSource = source;
+    // PREPARE proves this attachment acquired the lease and received a fresh
+    // live source binding; any pre-PREPARE offer handle is now superseded.
+    this.lastControlHandle = undefined;
+    this.lastControlHandleIdentity = null;
     const mintReloadHandle = this.host.mintReloadHandle;
     const rememberReloadHandle = this.host.rememberReloadHandle;
     if (!mintReloadHandle || !rememberReloadHandle) return;
@@ -997,9 +1055,9 @@ export class UnifiedPaneController {
     try { this.host.forgetReloadHandle?.(); } catch { /* reload recovery is best-effort */ }
   }
 
-  private buildEndpoint(minted: string, historyRows = this.page.currentScrollbackRows(), resume = true): AttachmentEndpoint {
+  private buildEndpoint(minted: string, historyRows = this.page.currentScrollbackRows(), resume = true, csrf = csrfToken()): AttachmentEndpoint {
     const { capabilityMode: mode, engine } = this.options;
-    return Object.freeze({ url: attachmentURL(minted, mode), protocols: Object.freeze(attachmentProtocols(minted, mode, historyRows, engine, resume ? this.page.resumeProtocol() : undefined)) });
+    return Object.freeze({ url: attachmentURL(minted, mode), protocols: Object.freeze(attachmentProtocols(minted, mode, historyRows, engine, resume ? this.page.resumeProtocol() : undefined, csrf)) });
   }
 
   // Source-binding re-mint (the fast reconnect path), capturing the handle so
@@ -1038,7 +1096,12 @@ export class UnifiedPaneController {
       this.host.observer?.identityResolve?.("identity_invalid");
       throw new ReconnectRefusal("identity_invalid");
     }
-    const snapshot = await this.host.resolveInventory(signal, this.snapshotGeneration);
+    const snapshot = await this.host.resolveInventory(
+      signal,
+      this.snapshotGeneration,
+      undefined,
+      Object.freeze({ incarnationKey: key, mode: this.options.capabilityMode }),
+    );
     this.observeAuthorityResult("identity_remint", "resolved", operation, key);
     if (operation !== this.operationToken || this.disposed) {
       this.observeAuthorityResult("identity_remint", "discarded", operation, key);

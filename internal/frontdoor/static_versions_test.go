@@ -32,13 +32,15 @@ func contentVersion(data []byte) string {
 func TestStaticAssetsAreCachedOnlyUnderTheirContentVersion(t *testing.T) {
 	dir := t.TempDir()
 	script := []byte("console.log('release');")
+	worker := []byte("self.onmessage=()=>{};")
 	style := []byte("body{color:red}")
 	xterm := []byte(".xterm{}")
 	files := map[string][]byte{
-		"app.js": script, "app.js.gz": gzipped(t, script),
-		"app.css":   style,
-		"xterm.css": xterm, "xterm.css.gz": gzipped(t, []byte(".other{}")),
-		"index.html": []byte(`<meta content="__PERSEA_STYLE_NONCE__"><link href="/xterm.css"><link href="/app.css"><script src="/app.js"></script>`),
+		"app.js":             script, "app.js.gz": gzipped(t, script),
+		"liveness-worker.js": worker, "liveness-worker.js.gz": gzipped(t, worker),
+		"app.css":            style,
+		"xterm.css":          xterm, "xterm.css.gz": gzipped(t, []byte(".other{}")),
+		"index.html":         []byte(`<meta content="__PERSEA_STYLE_NONCE__"><meta name="persea-liveness-worker" content="/liveness-worker.js"><link href="/xterm.css"><link href="/app.css"><script src="/app.js"></script>`),
 	}
 	for name, data := range files {
 		if err := os.WriteFile(filepath.Join(dir, name), data, 0o600); err != nil {
@@ -62,7 +64,7 @@ func TestStaticAssetsAreCachedOnlyUnderTheirContentVersion(t *testing.T) {
 	if document.Code != http.StatusOK || document.Header().Get("Cache-Control") != "no-store" {
 		t.Fatalf("document status=%d headers=%v", document.Code, document.Header())
 	}
-	if !strings.Contains(html, `"/app.js?v=`+contentVersion(script)+`"`) || !strings.Contains(html, `"/app.css?v=`+contentVersion(style)+`"`) {
+	if !strings.Contains(html, `"/app.js?v=`+contentVersion(script)+`"`) || !strings.Contains(html, `"/liveness-worker.js?v=`+contentVersion(worker)+`"`) || !strings.Contains(html, `"/app.css?v=`+contentVersion(style)+`"`) {
 		t.Fatalf("document does not name its assets by content: %s", html)
 	}
 	if !strings.Contains(html, `href="/xterm.css"`) {
@@ -82,6 +84,11 @@ func TestStaticAssetsAreCachedOnlyUnderTheirContentVersion(t *testing.T) {
 	}
 	if got, err := io.ReadAll(reader); err != nil || !bytes.Equal(got, script) {
 		t.Fatalf("versioned asset body=%q err=%v", got, err)
+	}
+
+	cachedWorker := ergoRequest(t, s, http.MethodGet, "http://localhost/liveness-worker.js?v="+contentVersion(worker), "", nil, withoutCookie)
+	if cachedWorker.Code != http.StatusOK || cachedWorker.Header().Get("Cache-Control") != immutableAssetCacheControl || cachedWorker.Header().Get("Content-Encoding") != "gzip" || cachedWorker.Header().Get("Content-Type") != "text/javascript; charset=utf-8" {
+		t.Fatalf("versioned worker asset status=%d headers=%v", cachedWorker.Code, cachedWorker.Header())
 	}
 
 	for _, target := range []string{"/app.js", "/app.js?v=" + strings.Repeat("0", 32), "/app.js?v=" + contentVersion(script) + "&x=1", "/xterm.css?v=" + contentVersion(xterm)} {

@@ -71,6 +71,7 @@ function startWorkspaceFixture(ui, options = {}) {
   const index = fs.readFileSync(path.join(ui, "dist/index.html"), "utf8").replace("__PERSEA_STYLE_NONCE__", STYLE_NONCE);
   const files = {
     "/app.js": { file: path.join(ui, "dist/app.js"), type: "text/javascript" },
+    "/liveness-worker.js": { file: path.join(ui, "dist/liveness-worker.js"), type: "text/javascript" },
     "/app.css": { file: path.join(ui, "dist/app.css"), type: "text/css" },
     "/xterm.css": { file: path.join(ui, "dist/xterm.css"), type: "text/css" },
     // session memory installable shell. index.html links these, so a fixture that does not
@@ -215,6 +216,7 @@ function startWorkspaceFixture(ui, options = {}) {
     }
     return {
       image_upload: false,
+      handle_ttl_seconds: 120,
       realms: [{ name: REALM, display_name: "Local realm", servers: [{ label: SERVER, status: "ok", can_create: true, can_stage_images: false, sessions }] }],
       aliases: [],
     };
@@ -938,7 +940,7 @@ function startWorkspaceFixture(ui, options = {}) {
         attachment.inputResumes += 1;
         attachment.frames.push("INPUT_RESUME");
         if (attachment.mode !== "CONTROL") { closeWith(1011, "observe_mode"); return; }
-        socket.sendText("PERSEA-INPUT-RESUME/1 resumed");
+        socket.sendText("PERSEA-INPUT-RESUME/1 RESUMED");
         return;
       }
       let value;

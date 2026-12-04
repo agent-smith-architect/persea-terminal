@@ -78,7 +78,7 @@ export type DashboardServer = Readonly<{ realm: string; label: string; status: s
 export type DashboardRealm = Readonly<{ name: string; displayName: string; uid?: number; error?: string; servers: readonly DashboardServer[] }>;
 // favoritesRevision is the revision of this operator's favorites after the
 // inventory moved them with their sessions (absent when favorites are unavailable).
-export type DashboardInventory = Readonly<{ realms: readonly DashboardRealm[]; detachedAliases: readonly DashboardAlias[]; favoritesRevision?: number }>;
+export type DashboardInventory = Readonly<{ realms: readonly DashboardRealm[]; detachedAliases: readonly DashboardAlias[]; favoritesRevision?: number; handleTtlSeconds?: number; snapshotExpiresAt?: number }>;
 type ObjectValue = Record<string, unknown>;
 type FetchLike = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
 
@@ -243,7 +243,9 @@ const matchingAliases = aliasesByAuthority.get(authority.key) ?? [];
     return { name, displayName, ...(realmUID === undefined ? {} : { uid: realmUID }), ...(error ? { error } : {}), servers };
   });
   const favoritesRevision = root.favorites_revision === undefined ? undefined : integer(root.favorites_revision, "inventory.favorites_revision");
-  return { realms, detachedAliases: aliases.filter((alias) => alias.state === "detached").map(({ incarnationKey: _key, ...alias }) => alias), ...(favoritesRevision === undefined ? {} : { favoritesRevision }) };
+  const handleTtlSeconds = root.handle_ttl_seconds === undefined ? undefined : integer(root.handle_ttl_seconds, "inventory.handle_ttl_seconds", 1);
+  const snapshotExpiresAt = root.snapshot_expires_at === undefined ? undefined : integer(root.snapshot_expires_at, "inventory.snapshot_expires_at", 1);
+  return { realms, detachedAliases: aliases.filter((alias) => alias.state === "detached").map(({ incarnationKey: _key, ...alias }) => alias), ...(favoritesRevision === undefined ? {} : { favoritesRevision }), ...(handleTtlSeconds === undefined ? {} : { handleTtlSeconds }), ...(snapshotExpiresAt === undefined ? {} : { snapshotExpiresAt }) };
 }
 
 // labels are display-only: they name the session on the page and carry no

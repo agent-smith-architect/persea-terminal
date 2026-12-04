@@ -242,6 +242,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   private activeOscLink?: Readonly<{ url: string; raw: string; copyText: string; kind: "url" | "file"; file?: FileLinkTarget; range: IBufferRange; snapshotText: string; generation: number }>;
   private lastLinkPointer?: Readonly<{ surface: "terminal" | "reader" | "select"; clientX: number; clientY: number }>;
   private quietResumeActive = false;
+  private pauseOnPreControlDrop = false;
   private quietResumeTimer?: number;
   private quietResumePendingStatus?: string;
   private pendingDesktopLink?: Readonly<{
@@ -1342,6 +1343,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
         reconnectButton.disabled = true;
         this.hideFailureNotice();
         this.claimIntent = true;
+        this.controlLostAt = undefined;
         this.catchUpFailures = 0;
         // A trusted retry starts the existing finite recovery cycle. It never
         // reuses a capability or replays input from the disconnected socket.
@@ -2176,8 +2178,9 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       const fromUserKey = this.inUserKeyEvent;
       this.inUserKeyEvent = false;
       if (this.options.capabilityMode === "observe") return;
+      const userInitiated = shouldScrollToBottomOnTerminalData(value, fromUserKey);
       if (
-        shouldScrollToBottomOnTerminalData(value, fromUserKey)
+        userInitiated
         && this.controlGranted
         && !this.typingPaused
         && !this.fitPending
@@ -2187,14 +2190,14 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       ) {
         this.scrollToBottom();
       }
-      this.sendInput(new TextEncoder().encode(value));
+      this.sendInput(new TextEncoder().encode(value), userInitiated);
     }));
     this.terminalDisposables.push(this.terminal.onBinary((value) => {
       if (this.options.capabilityMode === "observe") return;
       // onBinary carries legacy binary mouse-tracking reports, never typing;
       // sending it must never yank a scrolled-up viewport back to the bottom.
       const bytes = Uint8Array.from(value, (character) => character.charCodeAt(0) & 0xff);
-      this.sendInput(bytes);
+      this.sendInput(bytes, false);
     }));
     // The composer, reused whole from the legacy page and adapted at this
     // boundary. The legacy overlay-inset machinery (a panel floating over the
@@ -3957,6 +3960,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       // attempts. The operator intent that opened this connection is spent.
       this.autoTakeoverAttempts = 0;
       this.claimIntent = false;
+      this.controlLostAt = undefined;
       if (!this.firstCommitPublished) {
         this.firstCommitPublished = true;
         this.options.onFirstCommit?.();
@@ -4011,6 +4015,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
         this.options.port.connectionCaughtUp?.(generation);
       }
       this.modeReceived = true;
+      this.pauseOnPreControlDrop = false;
       if (firstMode && this.backlogScrollSyncDeferred) {
         const bufferTypeAtMode = this.terminal.buffer.active.type;
         const syncAfterBacklog = () => {
@@ -4099,6 +4104,10 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     if (closeClass === "transient" && this.committed && this.options.capabilityMode === "control"
       && this.presented && document.visibilityState === "visible") {
       this.controlLostAt = Date.now();
+    } else if (reason === "page_hidden") {
+      // Deliberate suspension (Cool Pool park / bfcache) released our own
+      // lease cleanly; any lease_held on restore belongs to another holder.
+      this.controlLostAt = undefined;
     }
     this.retireInput(true);
     this.resetTypingResumePending();
@@ -4121,9 +4130,10 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
         // The page inflicted this close on itself; nothing to render.
         return;
       case "transient":
-        // The transport keeps its bounded auto-retry; render it visibly.
+        // The transport keeps its bounded auto-retry; render it visibly unless
+        // suppressed by an intentional Cool Pool quiet-resume grace window.
         // Exhaustion arrives through reconnectStatus and is terminal there.
-        this.connectionStatus.textContent = this.reconnectingText();
+        this.setTransientConnectionStatus(this.reconnectingText());
         return;
       case "reattach": {
         // A recoverable broker close (UNIFIED_REATTACH_REASONS): the
@@ -4146,7 +4156,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
           this.showFailureNotice(reason);
           return;
         }
-        this.connectionStatus.textContent = this.reconnectingText();
+        this.setTransientConnectionStatus(this.reconnectingText());
         return;
       }
       case "terminal":
@@ -4588,6 +4598,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     }
     this.noticePanel.hidden = false;
     this.shownNotice = code;
+    this.pauseOnPreControlDrop = false;
     this.connectionStatus.textContent = "";
     this.renderSessionTag();
   }
@@ -4626,6 +4637,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   }>): void {
     if (this.closed) return;
     this.claimIntent = true;
+    this.controlLostAt = undefined;
     this.closePresentationOverlays();
     this.exitSelectMode();
     this.readerSplit.reset();
@@ -4653,6 +4665,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     // Catch-up failures describe the previous session's history, and so does
     // a typing pause: the typing it reported was lost in that session.
     this.catchUpFailures = 0;
+    this.pauseOnPreControlDrop = false;
     this.setTypingPaused(false);
     this.fitPending = false;
     // A session identity commit is the terminal owner for a pending refit on
@@ -4712,7 +4725,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.takeoverPending = true;
     if (auto) {
       this.hideFailureNotice();
-      this.connectionStatus.textContent = this.reconnectingText();
+      this.setTransientConnectionStatus(this.reconnectingText());
     } else {
       this.takeControlButton.disabled = true;
       this.takeControlButton.textContent = "Taking control…";
@@ -4774,6 +4787,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.historyBackdrop.dispose();
     this.readerSplit.dispose();
     this.endQuietResume(false);
+    this.pauseOnPreControlDrop = false;
     this.linkUI.dispose();
     this.liveLinkLayer.remove();
     this.clipboardPanel?.dispose();
@@ -5051,6 +5065,11 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   // the last LIVE frame or an in-flight resumed PREPARE replay is still
   // finishing xterm parsing, waiting briefly lets resumePoint settle so
   // resumeProtocol() can offer the exact cursor instead of forcing a full replay.
+  flushAndHasIdleWrites(): boolean {
+    this.flushBacklogCoalesce();
+    return !this.closed && this.writesInFlight === 0;
+  }
+
   waitForWritesToDrain(maxWaitMs = 250, signal?: AbortSignal): Promise<void> {
     this.flushBacklogCoalesce();
     if (this.closed || this.writesInFlight === 0 || signal?.aborted || maxWaitMs <= 0) {
@@ -5115,7 +5134,6 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   private connectionPhase(): "live" | "pending" | "down" {
     if (this.closed) return "down";
     if (!this.noticePanel.hidden) return "down";
-    if (this.quietResumeActive) return "live";
     if (this.connectionStatus.textContent !== "") return "pending";
     if (this.prepared !== undefined && this.committed && !this.replaying && this.modeReceived) return "live";
     return "pending";
@@ -5125,12 +5143,13 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
    * Suppresses transient "Reconnecting… (attempt 1)" chrome for a bounded grace
    * window during an intentional Cool Pool workspace restore. If catch-up takes
    * longer than `graceMs` or falls through to attempt 2+, the honest status
-   * surfaces automatically.
+   * surfaces automatically. Input remains honestly pending until MODE(CONTROL).
    */
-  beginQuietResume(graceMs = 800): void {
+  beginQuietResume(graceMs = 1_500): void {
     if (this.closed) return;
     this.endQuietResume(false);
     this.quietResumeActive = true;
+    this.pauseOnPreControlDrop = true;
     this.quietResumePendingStatus = undefined;
     this.quietResumeTimer = window.setTimeout(() => {
       this.quietResumeTimer = undefined;
@@ -5139,6 +5158,14 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       }
     }, Math.max(0, graceMs));
     this.renderSessionTag();
+  }
+
+  private setTransientConnectionStatus(message: string): void {
+    if (this.quietResumeActive) {
+      this.quietResumePendingStatus = message;
+      return;
+    }
+    this.connectionStatus.textContent = message;
   }
 
   private endQuietResume(flushPending: boolean): void {
@@ -6929,7 +6956,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   // The seal opens again when the committed geometry event has been applied,
   // which is the first moment the page knows the resize the click asked for is
   // durable truth.
-  private sendInput(data: Uint8Array): void {
+  private sendInput(data: Uint8Array, userInitiated = true): void {
     if (data.byteLength === 0) return;
     this.traceInput("send", { bytes: data.byteLength, text: traceText(INPUT_TRACE_DECODER.decode(data)) });
 	// The refit operation owns attempted input across the transport gap too.
@@ -6941,8 +6968,20 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
 	  this.pendingRefit.droppedBytes += data.byteLength;
       return;
     }
-	if (this.selectMode || !this.prepared || !this.committed || this.options.capabilityMode !== "control") return;
+	if (this.selectMode || this.options.capabilityMode !== "control") return;
+	if (!this.prepared || !this.committed) {
+	  // A retained terminal keeps output visible and may hold keyboard focus
+	  // before the restored socket reaches COMMIT. Pause typing on the first
+	  // user keystroke dropped during catch-up so subsequent characters typed
+	  // after Control arrives cannot send a truncated command silently.
+	  if (userInitiated && this.firstCommitPublished && this.noticePanel.hidden) this.pauseTyping();
+	  return;
+	}
 	if (!this.controlGranted) {
+	  if (userInitiated && this.pauseOnPreControlDrop) {
+	    this.pauseTyping();
+	    return;
+	  }
 	  // Control follows the history backlog, which a slow link can take a
 	  // while to deliver. A keystroke typed before it is dropped, and the
 	  // operator is told why.

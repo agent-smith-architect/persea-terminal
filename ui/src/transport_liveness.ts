@@ -42,11 +42,213 @@ export const secureTransportLivenessNonce: TransportLivenessNonceSource = () => 
   return nonce;
 };
 
+type LivenessWorkerFactory = (url: string) => Pick<Worker, "postMessage" | "terminate" | "addEventListener">;
+type TimerEntry = { fn: () => void; dueAt: number; fallback?: ReturnType<typeof setTimeout> };
+
+export function resolveLivenessWorkerURL(
+  rawOverride?: string | null,
+  baseHref?: string,
+): string | undefined {
+  if (rawOverride === undefined) {
+    if (typeof document === "undefined" || typeof window === "undefined" || typeof Worker !== "function") return undefined;
+  }
+  const raw = (rawOverride !== undefined
+    ? rawOverride
+    : document.querySelector('meta[name="persea-liveness-worker"]')?.getAttribute("content")
+  )?.trim();
+  if (!raw || /[\s\r\n]/.test(raw)) return undefined;
+  const base = baseHref ?? (typeof window !== "undefined" ? window.location.href : undefined);
+  if (!base) return undefined;
+  try {
+    const origin = new URL(base).origin;
+    const parsed = new URL(raw, base);
+    if (parsed.origin !== origin || parsed.pathname !== "/liveness-worker.js") return undefined;
+    return `${parsed.pathname}${parsed.search}`;
+  } catch {
+    return undefined;
+  }
+}
+
+export class LivenessWorkerTimerPool {
+  private worker?: Pick<Worker, "postMessage" | "terminate" | "addEventListener">;
+  private workerReady = false;
+  private disabled = false;
+  private nextId = 1;
+  private readonly entries = new Map<number, TimerEntry>();
+  private idleTimer?: ReturnType<typeof setTimeout>;
+
+  constructor(
+    private readonly resolveURL: () => string | undefined = () => resolveLivenessWorkerURL(),
+    private readonly createWorker: LivenessWorkerFactory = (url) => new Worker(url),
+    private readonly nowMs: () => number = () => Date.now(),
+    private readonly idleGraceMs = 2_000,
+  ) {}
+
+  setTimeout(callback: () => void, delayMs: number): number {
+    const id = this.nextId++;
+    const delay = Number.isFinite(delayMs) ? Math.max(0, Math.floor(delayMs)) : 0;
+    const dueAt = this.nowMs() + delay;
+    if (!this.disabled) this.ensureWorker();
+    if (this.worker && this.workerReady) {
+      this.clearIdleTimer();
+      this.entries.set(id, { fn: callback, dueAt });
+      try {
+        this.worker.postMessage({ type: "set", id, delayMs: delay });
+        return id;
+      } catch {
+        this.fallbackAllToWindow();
+        return id;
+      }
+    }
+    if (this.worker) this.clearIdleTimer();
+    const entry: TimerEntry = { fn: callback, dueAt };
+    this.entries.set(id, entry);
+    this.armWindowFallback(id, entry, delay);
+    return id;
+  }
+
+  clearTimeout(handle: unknown): void {
+    if (typeof handle !== "number") return;
+    const entry = this.entries.get(handle);
+    if (!entry) return;
+    this.entries.delete(handle);
+    if (entry.fallback !== undefined) {
+      globalThis.clearTimeout(entry.fallback);
+      entry.fallback = undefined;
+    }
+    if (this.worker && this.workerReady) {
+      try { this.worker.postMessage({ type: "clear", id: handle }); } catch { this.fallbackAllToWindow(); }
+    }
+    if (this.entries.size === 0) this.scheduleIdleTerminate();
+  }
+
+  terminateIfIdle(): void {
+    if (this.entries.size > 0) return;
+    this.clearIdleTimer();
+    if (!this.worker) return;
+    const old = this.worker;
+    this.worker = undefined;
+    this.workerReady = false;
+    try { old.terminate(); } catch { /* already closed */ }
+  }
+
+  private armWindowFallback(id: number, entry: TimerEntry, delayMs: number): void {
+    entry.fallback = globalThis.setTimeout(() => {
+      const current = this.entries.get(id);
+      if (current !== entry) return;
+      entry.fallback = undefined;
+      this.entries.delete(id);
+      if (this.entries.size === 0) this.scheduleIdleTerminate();
+      entry.fn();
+    }, Math.max(0, Math.floor(delayMs)));
+  }
+
+  private ensureWorker(): void {
+    if (this.worker || this.disabled) return;
+    const url = this.resolveURL();
+    if (!url) {
+      this.disabled = true;
+      return;
+    }
+    try {
+      const worker = this.createWorker(url);
+      this.workerReady = false;
+      worker.addEventListener("message", (event: MessageEvent<{ type?: string; id?: number }>) => {
+        if (this.worker !== worker) return;
+        const msg = event.data;
+        if (!msg || typeof msg !== "object") return;
+        if (msg.type === "ready") {
+          this.handleWorkerReady(worker);
+          return;
+        }
+        if (msg.type !== "fire" || typeof msg.id !== "number") return;
+        const entry = this.entries.get(msg.id);
+        if (!entry) return;
+        if (entry.fallback !== undefined) {
+          globalThis.clearTimeout(entry.fallback);
+          entry.fallback = undefined;
+        }
+        this.entries.delete(msg.id);
+        if (this.entries.size === 0) this.scheduleIdleTerminate();
+        entry.fn();
+      });
+      worker.addEventListener("error", (event: Event) => {
+        if (this.worker !== worker) return;
+        event.preventDefault?.();
+        this.fallbackAllToWindow();
+      });
+      this.worker = worker;
+    } catch {
+      this.disabled = true;
+    }
+  }
+
+  private handleWorkerReady(worker: Pick<Worker, "postMessage" | "terminate" | "addEventListener">): void {
+    if (this.worker !== worker || this.workerReady) return;
+    this.workerReady = true;
+    if (this.entries.size === 0) {
+      this.scheduleIdleTerminate();
+      return;
+    }
+    const now = this.nowMs();
+    for (const [id, entry] of this.entries.entries()) {
+      if (entry.fallback !== undefined) {
+        globalThis.clearTimeout(entry.fallback);
+        entry.fallback = undefined;
+      }
+      const remaining = Math.max(0, Math.floor(entry.dueAt - now));
+      try {
+        worker.postMessage({ type: "set", id, delayMs: remaining });
+      } catch {
+        this.fallbackAllToWindow();
+        return;
+      }
+    }
+  }
+
+  private fallbackAllToWindow(): void {
+    this.disabled = true;
+    this.workerReady = false;
+    this.clearIdleTimer();
+    const old = this.worker;
+    this.worker = undefined;
+    if (old) {
+      try { old.terminate(); } catch { /* already closed */ }
+    }
+    const now = this.nowMs();
+    for (const [id, entry] of this.entries.entries()) {
+      if (entry.fallback !== undefined) continue;
+      this.armWindowFallback(id, entry, Math.max(0, entry.dueAt - now));
+    }
+  }
+
+  private scheduleIdleTerminate(): void {
+    if (!this.worker || this.idleTimer !== undefined) return;
+    this.idleTimer = globalThis.setTimeout(() => {
+      this.idleTimer = undefined;
+      this.terminateIfIdle();
+    }, this.idleGraceMs);
+  }
+
+  private clearIdleTimer(): void {
+    if (this.idleTimer === undefined) return;
+    globalThis.clearTimeout(this.idleTimer);
+    this.idleTimer = undefined;
+  }
+}
+
+const sharedLivenessTimerPool = new LivenessWorkerTimerPool();
+if (typeof globalThis.addEventListener === "function") {
+  globalThis.addEventListener("pagehide", () => {
+    globalThis.queueMicrotask?.(() => sharedLivenessTimerPool.terminateIfIdle());
+  });
+}
+
 export const browserTransportLivenessRuntime: TransportLivenessRuntime = Object.freeze({
   now: () => globalThis.performance.now(),
   wallNow: () => Date.now(),
-  setTimeout: (callback: () => void, delayMs: number) => globalThis.setTimeout(callback, delayMs),
-  clearTimeout: (handle: unknown) => globalThis.clearTimeout(handle as ReturnType<typeof setTimeout>),
+  setTimeout: (callback: () => void, delayMs: number) => sharedLivenessTimerPool.setTimeout(callback, delayMs),
+  clearTimeout: (handle: unknown) => sharedLivenessTimerPool.clearTimeout(handle),
   subscribeWake: (callback: () => void) => {
     const focus = () => callback();
     const online = () => callback();

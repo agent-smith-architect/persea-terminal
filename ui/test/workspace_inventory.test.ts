@@ -71,6 +71,50 @@ async function main(): Promise<void> {
     reads[0]!.resolve(inventory("shared"));
     assert(label(await other) === "shared", "the other caller lost the shared read");
   }
+  {
+    // Per-target handle reuse: consuming pane A's handle from generation 2 must
+    // still let sibling pane B claim its untouched handle from generation 2
+    // without triggering an extra /api/inventory fetch, while re-requesting A's
+    // already-spent handle forces generation 3.
+    const { reads, fetch } = heldReads();
+    const shared = new WorkspaceInventory(fetch);
+    const invWith = (gen: number, handleTtlSeconds?: number): DashboardInventory => ({
+      realms: [{
+        name: "local",
+        displayName: "Local",
+        uid: 1000,
+        servers: [{
+          realm: "local",
+          label: "private",
+          status: "ok",
+          canCreate: true,
+          sessions: [
+            { handles: { alias: `a-${gen}`, observe: `o1-${gen}`, control: `c1-${gen}` }, realm: "local", uid: 1000, server: "private", serverStatus: "ok", sessionId: "$1", name: "ws01", width: 80, height: 24, attached: 0, activity: 1, aliases: [], draftScope: "scope-1" },
+            { handles: { alias: `b-${gen}`, observe: `o2-${gen}`, control: `c2-${gen}` }, realm: "local", uid: 1000, server: "private", serverStatus: "ok", sessionId: "$2", name: "ws02", width: 80, height: 24, attached: 0, activity: 1, aliases: [], draftScope: "scope-2" },
+          ],
+        }],
+      }],
+      detachedAliases: [],
+      ...(handleTtlSeconds !== undefined ? { handleTtlSeconds } : {}),
+    });
+    const p1 = shared.snapshot(undefined, 0, 0, { incarnationKey: "scope-1", mode: "control" });
+    reads[0]!.resolve(invWith(1, 30));
+    const snap1 = await p1;
+    shared.markHandleConsumed("c1-1", snap1.generation);
+    assert(shared.handleTtlMs() === 30_000, "handleTtlMs did not derive from handleTtlSeconds");
+    assert(shared.cachedHandleMaxAgeMs() === 15_000, "cachedHandleMaxAgeMs did not scale with 30 s server TTL");
+    assert(shared.sourceBindingSkipAfterMs() === 25_500, "sourceBindingSkipAfterMs did not scale with 30 s server TTL");
+
+    const snapForSibling = await shared.snapshot(undefined, 0, 0, { incarnationKey: "scope-2", mode: "control" });
+    assert(reads.length === 1 && snapForSibling === snap1, "sibling pane with unconsumed handle triggered an extra inventory fetch");
+
+    const p3 = shared.snapshot(undefined, 0, 0, { incarnationKey: "scope-1", mode: "control" });
+    assert(reads.length === 2, "requesting an already-consumed target handle did not force a fresh fetch");
+    reads[1]!.resolve(invWith(2, 1));
+    await p3;
+    assert(shared.cachedHandleMaxAgeMs() === 0, "1 s server TTL must disable cached handle reuse");
+    assert(shared.sourceBindingSkipAfterMs() === 1_000, "1 s server TTL must skip source binding after 1 s");
+  }
   console.log("workspace inventory read order tests passed");
 }
 

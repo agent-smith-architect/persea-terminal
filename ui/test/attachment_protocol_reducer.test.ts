@@ -18,7 +18,7 @@ import {
   type AttachmentWebSocket, type HistoryDepthOutcome, type ReconnectRuntime,
 } from "../src/websocket_attachment_transport";
 import {
-  TRANSPORT_LIVENESS_PREFIX, decodeServerLivenessFrame, encodeBrowserLivenessPing,
+  LivenessWorkerTimerPool, TRANSPORT_LIVENESS_PREFIX, decodeServerLivenessFrame, encodeBrowserLivenessPing, resolveLivenessWorkerURL,
   type TransportLivenessRuntime,
 } from "../src/transport_liveness";
 import { TRANSPORT_FLOW_PREFIX } from "../src/transport_flow";
@@ -2555,8 +2555,243 @@ test("controller_drains_writes_before_offering_resume_subprotocol", () => {
   const page = readWorkspaceText("src/unified_terminal_page.ts");
   assert(page.includes("waitForWritesToDrain(maxWaitMs = 250, signal?: AbortSignal): Promise<void>"),
     "UnifiedTerminalPage missing bounded waitForWritesToDrain helper");
-  assert((controller.match(/waitForWritesToDrain\(250, signal\)/g) ?? []).length === 3,
-    "UnifiedPaneController must drain pending xterm writes in mintFromSource, identityEndpoint, and takeControl");
+  assert((controller.match(/waitForWritesToDrain\(250, signal\)/g) ?? []).length === 4,
+    "UnifiedPaneController must drain pending xterm writes in mintFromSource, identityEndpoint, takeControl, and async CSRF resume");
+});
+
+test("liveness_worker_timer_pool_routes_and_falls_back_on_error", async () => {
+  // URL validation: only same-origin normalized /liveness-worker.js paths are accepted.
+  equal(resolveLivenessWorkerURL("/liveness-worker.js?v=abc", "https://term.example/workspace"), "/liveness-worker.js?v=abc", "valid versioned worker URL rejected");
+  equal(resolveLivenessWorkerURL("/sub/../liveness-worker.js?v=1", "https://term.example/workspace"), "/liveness-worker.js?v=1", "normalized same-origin worker URL rejected");
+  equal(resolveLivenessWorkerURL("//evil.example/liveness-worker.js", "https://term.example/workspace"), undefined, "protocol-relative cross-origin worker URL accepted");
+  equal(resolveLivenessWorkerURL("https://evil.example/liveness-worker.js", "https://term.example/workspace"), undefined, "cross-origin worker URL accepted");
+  equal(resolveLivenessWorkerURL("/other.js", "https://term.example/workspace"), undefined, "unexpected worker pathname accepted");
+
+  const makeFakeWorker = () => {
+    const posted: Array<Record<string, unknown>> = [];
+    let terminated = 0;
+    const listeners = new Map<string, Array<(event: unknown) => void>>();
+    const worker = {
+      postMessage: (msg: unknown) => { posted.push(msg as Record<string, unknown>); },
+      terminate: () => { terminated += 1; },
+      addEventListener: (type: string, fn: (event: unknown) => void) => {
+        const list = listeners.get(type) ?? [];
+        list.push(fn);
+        listeners.set(type, list);
+      },
+    };
+    const emit = (type: string, event: unknown) => {
+      for (const fn of listeners.get(type) ?? []) fn(event);
+    };
+    return { worker, posted, emit, terminated: () => terminated };
+  };
+
+  let now = 1_000;
+  const w1 = makeFakeWorker();
+  const pool = new LivenessWorkerTimerPool(
+    () => "/liveness-worker.js?v=abc",
+    () => w1.worker as unknown as Pick<Worker, "postMessage" | "terminate" | "addEventListener">,
+    () => now,
+    5_000,
+  );
+  let firedA = 0;
+  let firedB = 0;
+  const idA = pool.setTimeout(() => { firedA += 1; }, 10_000);
+  const idB = pool.setTimeout(() => { firedB += 1; }, 5_000);
+  // Before worker posts ready, nothing is posted yet and timers run on Window fallback.
+  equal(w1.posted.length, 0, "pool posted before worker ready handshake");
+  // Simulate slow worker startup: 2 s elapsed before ready arrives -> transfers remaining time only.
+  now += 2_000;
+  w1.emit("message", { data: { type: "ready" } });
+  equal(w1.posted.length, 2, "worker ready did not transfer pending timers");
+  equal(w1.posted[0]?.delayMs, 8_000, "ready transfer did not subtract elapsed startup time for idA");
+  equal(w1.posted[1]?.delayMs, 3_000, "ready transfer did not subtract elapsed startup time for idB");
+  pool.clearTimeout(idA);
+  equal(w1.posted.length, 3, "clearTimeout did not notify ready worker");
+  w1.emit("message", { data: { type: "fire", id: idB } });
+  equal(firedA, 0, "cleared timer fired");
+  equal(firedB, 1, "worker timer did not fire callback");
+  pool.terminateIfIdle();
+  equal(w1.terminated(), 1, "idle worker was not terminated");
+
+  // Slow worker startup: Window fallback must still fire on schedule if ready has not arrived.
+  const wSlow = makeFakeWorker();
+  let firedBeforeReady = 0;
+  const slowPool = new LivenessWorkerTimerPool(
+    () => "/liveness-worker.js",
+    () => wSlow.worker as unknown as Pick<Worker, "postMessage" | "terminate" | "addEventListener">,
+    () => now,
+    5_000,
+  );
+  slowPool.setTimeout(() => { firedBeforeReady += 1; }, 15);
+  await new Promise((resolve) => setTimeout(resolve, 45));
+  equal(firedBeforeReady, 1, "Window fallback did not fire while worker script was still loading");
+  wSlow.emit("message", { data: { type: "ready" } });
+  equal(wSlow.posted.length, 0, "already-fired timer was re-posted after late worker ready");
+  slowPool.terminateIfIdle();
+
+  // Worker error after ready must migrate in-flight timer to Window fallback without dropping it.
+  const w2 = makeFakeWorker();
+  let firedAfterError = 0;
+  const pool2 = new LivenessWorkerTimerPool(
+    () => "/liveness-worker.js",
+    () => w2.worker as unknown as Pick<Worker, "postMessage" | "terminate" | "addEventListener">,
+    () => now,
+    5_000,
+  );
+  pool2.setTimeout(() => { firedAfterError += 1; }, 15);
+  w2.emit("message", { data: { type: "ready" } });
+  w2.emit("error", { preventDefault: () => {} });
+  await new Promise((resolve) => setTimeout(resolve, 45));
+  equal(firedAfterError, 1, "in-flight timer was dropped after worker error");
+});
+
+test("attach_again_direct_endpoint_and_skip_source_remint_and_liveness_immediate", async () => {
+  const sockets: TransportFakeSocket[] = [];
+  const reconnect = new FakeReconnectClock();
+  const liveness = new FakeLivenessClock();
+  let freshCalls = 0;
+  let identityCalls = 0;
+  const statuses: Array<{ state: string; attempt: number; delayMs?: number }> = [];
+  const transport = new WebSocketAttachmentTransport(
+    "ws://example.test/ws",
+    (_url, protocols) => {
+      const socket = new TransportFakeSocket(0);
+      (socket as unknown as { protocols?: readonly string[] }).protocols = protocols;
+      sockets.push(socket);
+      return socket as unknown as AttachmentWebSocket;
+    },
+    ["persea-terminal.v3", "persea-handle.initial"],
+    async () => {
+      freshCalls += 1;
+      return { url: "ws://example.test/ws", protocols: ["persea-terminal.v3", "persea-handle.fresh"] };
+    },
+    () => 0.5,
+    reconnect.runtime,
+    liveness.runtime,
+    () => livenessNonce,
+    async () => {
+      identityCalls += 1;
+      return { url: "ws://example.test/ws", protocols: ["persea-terminal.v3", "persea-handle.identity"] };
+    },
+  );
+  transport.bind({
+    openTransport: () => {},
+    receiveDecoded: () => "ENQUEUED",
+    transportClosed: () => {},
+    reconnectStatus: (status) => { statuses.push(status); },
+  });
+
+  // 1. Connect and record PREPARE source binding.
+  transport.connect();
+  sockets[0].readyState = 1;
+  sockets[0].emit("open", {});
+  sockets[0].emit("message", { data: livenessPong() });
+  sockets[0].emit("message", { data: encodeServerFrame(prepare()) });
+  transport.connectionCommitted(1);
+
+  // 2. Suspend (detach), then attachAgain with a direct cached endpoint -> opens at t=0
+  //    through counted attempt 1 with 0 HTTP calls AND enforces the 10 s ADMISSION_DEADLINE_MS!
+  transport.detach("page_hidden");
+  transport.attachAgain({
+    directEndpoint: () => ({ url: "ws://example.test/ws", protocols: ["persea-terminal.v3", "persea-handle.cached", "persea-resume.S.1.2"] }),
+  });
+  await Promise.resolve();
+  await Promise.resolve();
+  equal(sockets.length, 2, "direct cached endpoint did not open WebSocket at t=0");
+  equal(freshCalls, 0, "direct cached endpoint must not call freshEndpoint");
+  equal(identityCalls, 0, "direct cached endpoint must not call identityEndpoint");
+
+  // Socket 2 opens and answers liveness PONGs, but server withholds PREPARE past 10 s ->
+  // ADMISSION_DEADLINE_MS must expire the attempt and schedule fallback retry!
+  sockets[1].readyState = 1;
+  sockets[1].emit("open", {});
+  sockets[1].emit("message", { data: livenessPong() });
+  statuses.length = 0;
+  reconnect.advance(10_000);
+  const afterAdmissionTimeout = statuses.find((s) => s.state === "WAITING");
+  assert(afterAdmissionTimeout !== undefined, "cached direct endpoint bypassed the 10 s ADMISSION_DEADLINE_MS");
+  equal(afterAdmissionTimeout.attempt, 2, "timed-out direct endpoint must advance to attempt 2");
+
+  // 3. Reconnect cleanly and commit, then test repeated liveness_timeout backoff:
+  //    attempt 1 of a fresh episode uses 0 ms, attempt 2+ keeps exponential backoff (> 0 ms)!
+  transport.detach("page_hidden");
+  freshCalls = 0;
+  transport.attachAgain({
+    directEndpoint: () => ({ url: "ws://example.test/ws", protocols: ["persea-terminal.v3", "persea-handle.cached2"] }),
+  });
+  await Promise.resolve();
+  await Promise.resolve();
+  const s3 = sockets[sockets.length - 1]!;
+  s3.readyState = 1;
+  s3.emit("open", {});
+  s3.emit("message", { data: livenessPong() });
+  s3.emit("message", { data: encodeServerFrame(prepare()) });
+  transport.connectionCommitted(sockets.length);
+  transport.connectionCaughtUp(sockets.length);
+  reconnect.advance(20_000); // stable connection so next loss is a fresh episode
+
+  statuses.length = 0;
+  liveness.elapseWithoutTimers(20_000);
+  liveness.wake();
+  const waiting1 = statuses.find((s) => s.state === "WAITING");
+  assert(waiting1 !== undefined, "first liveness_timeout did not schedule reconnect");
+  equal(waiting1.delayMs, 0, "first liveness_timeout of a fresh episode must schedule 0 ms reconnect");
+
+  // Attempt 1 opens a new socket, then hits liveness_timeout AGAIN before stabilizing -> must NOT get 0 ms!
+  reconnect.advance(0);
+  await Promise.resolve();
+  await Promise.resolve();
+  const s4 = sockets[sockets.length - 1]!;
+  s4.readyState = 1;
+  s4.emit("open", {});
+  statuses.length = 0;
+  liveness.elapseWithoutTimers(20_000);
+  liveness.wake();
+  const waiting2 = statuses.find((s) => s.state === "WAITING");
+  assert(waiting2 !== undefined, "second liveness_timeout did not schedule reconnect");
+  assert((waiting2.delayMs ?? 0) > 0, `repeated liveness_timeout bypassed exponential backoff (delayMs=${waiting2.delayMs})`);
+
+  // 4. Suspend again, then attachAgain({ skipSourceRemint: true }) -> bypasses freshEndpoint and goes straight to identityEndpoint!
+  transport.detach("page_hidden");
+  freshCalls = 0;
+  identityCalls = 0;
+  transport.attachAgain({ skipSourceRemint: true });
+  reconnect.advance(0);
+  await Promise.resolve();
+  await Promise.resolve();
+  equal(freshCalls, 0, "skipSourceRemint must bypass stale freshEndpoint");
+  equal(identityCalls, 1, "skipSourceRemint must go directly to identityEndpoint");
+  transport.detach();
+
+  // 5. Without an identityEndpoint, skipSourceRemint must NOT wipe preparedSource.
+  const socketsNoId: TransportFakeSocket[] = [];
+  let freshNoIdCalls = 0;
+  const rcNoId = new FakeReconnectClock();
+  const lvNoId = new FakeLivenessClock();
+  const transportNoId = new WebSocketAttachmentTransport(
+    "ws://example.test/ws",
+    () => { const s = new TransportFakeSocket(0); socketsNoId.push(s); return s as unknown as AttachmentWebSocket; },
+    ["persea-terminal.v3", "persea-handle.initial"],
+    async () => { freshNoIdCalls += 1; return { url: "ws://example.test/ws", protocols: ["persea-terminal.v3", "persea-handle.fresh"] }; },
+    () => 0.5,
+    rcNoId.runtime,
+    lvNoId.runtime,
+    () => livenessNonce,
+  );
+  transportNoId.bind({ openTransport: () => {}, receiveDecoded: () => "ENQUEUED", transportClosed: () => {} });
+  transportNoId.connect();
+  socketsNoId[0]!.readyState = 1;
+  socketsNoId[0]!.emit("open", {});
+  socketsNoId[0]!.emit("message", { data: encodeServerFrame(prepare()) });
+  transportNoId.connectionCommitted(1);
+  transportNoId.detach("page_hidden");
+  transportNoId.attachAgain({ skipSourceRemint: true });
+  rcNoId.advance(0);
+  await Promise.resolve();
+  await Promise.resolve();
+  equal(freshNoIdCalls, 1, "skipSourceRemint wiped preparedSource when no identityEndpoint existed");
+  transportNoId.detach();
 });
 
 async function main(): Promise<void> {

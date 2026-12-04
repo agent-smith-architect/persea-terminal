@@ -120,7 +120,6 @@ async function main() {
       };
       // Trusted activation as the shape's pointer makes it.
       const press = (locator, options = {}) => shape.touch ? locator.tap(options) : locator.click(options);
-      const slotTop = await page.evaluate(() => 3.25 * parseFloat(getComputedStyle(document.documentElement).fontSize));
       const caseEvidence = { shape: shape.name };
       const expectPaused = (value, label) => {
         assert(value.paused.shown && value.paused.hidden === false, `${shape.name}: ${label}: the paused notice is not shown: ${JSON.stringify(value.paused)}`);
@@ -140,6 +139,12 @@ async function main() {
 
       await page.evaluate(() => window.__typing_pause.reset());
       await page.evaluate(() => window.__typing_pause.admit());
+      const slotTop = await page.evaluate(() => {
+        const shell = document.querySelector("#typing-host .persea-unified-terminal");
+        const stage = document.querySelector("#typing-host .persea-unified-stage");
+        const rem = parseFloat(getComputedStyle(document.documentElement).fontSize);
+        return (stage.getBoundingClientRect().top - shell.getBoundingClientRect().top) + 0.5 * rem;
+      });
       await focusTerminal();
       await page.keyboard.type("aw");
       assert(JSON.stringify(await inputs()) === '["a","w"]', `${shape.name}: an admitted page did not send keystrokes: ${JSON.stringify(await inputs())}`);
