@@ -15,6 +15,7 @@ export type LinkSegment = Readonly<{
 }>;
 
 export type FileLinkTarget = Readonly<{
+  realm?: string;
   path: string;
   line?: number;
   endLine?: number;
@@ -22,7 +23,7 @@ export type FileLinkTarget = Readonly<{
 }>;
 
 export type ResolvedTerminalLink = Readonly<{
-  /** Canonical normalized HTTP(S) URL to open (direct URL or previewer target). */
+  /** Canonical normalized HTTP(S) URL or same-origin `/file` route to open. */
   url: string;
   /** Matched visible text (e.g. URL or Unix path with line anchor) or OSC 8 display label. */
   raw: string;
@@ -35,7 +36,11 @@ export type ResolvedTerminalLink = Readonly<{
 }>;
 
 export type LinkResolveOptions = Readonly<{
-  /** Optional validated HTTP(S) base URL of an external file previewer. */
+  /** Active pane realm, used to route built-in file links when enabled. */
+  realm?: string;
+  /** Realms advertising built-in `/api/files/*` file-browser support. */
+  fileBrowserRealms?: readonly string[];
+  /** Optional deprecated HTTP(S) base URL of an external file previewer. */
   filePreviewUrl?: string;
 }>;
 
@@ -54,6 +59,8 @@ export type LinkLineSource = Readonly<{
 
 const CONTROL_ONLY_RE = /[\u0000-\u001f\u007f]/u;
 const CONTROL_OR_SPACE_RE = /[\u0000-\u0020\u007f]/u;
+const REALM_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/;
+const SAME_ORIGIN_FILE_ROUTE_RE = /^\/file(?:[?#][^\s\\]*)?$/;
 const HTTP_SCHEME_PREFIX_RE = /^https?:\/\//i;
 const FILE_SCHEME_PREFIX_RE = /^file:\/\//i;
 // Exclude whitespace, common prose/HTML wrappers, and Unicode box-drawing chars
@@ -87,6 +94,68 @@ export function parseSafeHttpUrl(raw: string): string | undefined {
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return undefined;
   if (parsed.hostname.length === 0 || parsed.hostname.replace(/\./g, "").length === 0) return undefined;
   return parsed.href;
+}
+
+/**
+ * Validates either an absolute HTTP(S) URL or a same-origin built-in `/file`
+ * preview route (`/file?...[#Lstart[-Lend]]`). Rejects all other relative paths
+ * and schemes so link openers can never navigate to arbitrary endpoints.
+ */
+export function parseSafeLinkTarget(raw: string): string | undefined {
+  const http = parseSafeHttpUrl(raw);
+  if (http) return http;
+  if (raw.length === 0 || raw.length > MAX_LINK_CHARS) return undefined;
+  if (CONTROL_OR_SPACE_RE.test(raw) || raw.includes("\\")) return undefined;
+  if (!SAME_ORIGIN_FILE_ROUTE_RE.test(raw)) return undefined;
+  return raw;
+}
+
+/**
+ * Builds the canonical same-origin `/file` route for a realm-scoped file link.
+ */
+export function buildBuiltInFileUrl(realm: string | undefined, target: FileLinkTarget): string | undefined {
+  if (!realm || !REALM_NAME_RE.test(realm)) return undefined;
+  const params = new URLSearchParams();
+  params.set("realm", realm);
+  params.set("path", target.path);
+  let hash = "";
+  if (target.line !== undefined) {
+    hash = target.endLine !== undefined && target.endLine > target.line
+      ? `#L${target.line}-L${target.endLine}`
+      : `#L${target.line}`;
+  }
+  return `/file?${params.toString()}${hash}`;
+}
+
+function resolveFileDestination(
+  target: FileLinkTarget,
+  options?: LinkResolveOptions,
+): Readonly<{ url: string; file: FileLinkTarget }> | undefined {
+  if (options?.realm && options.fileBrowserRealms?.includes(options.realm)) {
+    const builtIn = buildBuiltInFileUrl(options.realm, target);
+    if (builtIn) {
+      return Object.freeze({
+        url: builtIn,
+        file: Object.freeze({ ...target, realm: options.realm }),
+      });
+    }
+  }
+  if (options?.filePreviewUrl) {
+    const previewUrl = buildFilePreviewUrl(options.filePreviewUrl, target);
+    if (previewUrl) {
+      return Object.freeze({ url: previewUrl, file: target });
+    }
+  }
+  return undefined;
+}
+
+/** Returns true when `options` enables built-in or external file link resolution. */
+export function hasFileLinkDestination(options?: LinkResolveOptions): boolean {
+  if (!options) return false;
+  if (options.realm && REALM_NAME_RE.test(options.realm) && options.fileBrowserRealms?.includes(options.realm)) {
+    return true;
+  }
+  return Boolean(options.filePreviewUrl && parseSafeHttpUrl(options.filePreviewUrl));
 }
 
 function parsePositiveLine(value: string): number | undefined {
@@ -245,17 +314,17 @@ export function resolveOscLinkUri(
   if (safeHttp) {
     return Object.freeze({ url: safeHttp, raw: safeHttp, copyText: safeHttp, kind: "url" as const });
   }
-  if (options?.filePreviewUrl) {
+  if (hasFileLinkDestination(options)) {
     const file = parseSafeFileUri(uri);
     if (file) {
-      const previewUrl = buildFilePreviewUrl(options.filePreviewUrl, file);
-      if (previewUrl) {
+      const dest = resolveFileDestination(file, options);
+      if (dest) {
         return Object.freeze({
-          url: previewUrl,
-          raw: formatFileLinkLabel(file),
-          copyText: file.path,
+          url: dest.url,
+          raw: formatFileLinkLabel(dest.file),
+          copyText: dest.file.path,
           kind: "file" as const,
-          file,
+          file: dest.file,
         });
       }
     }
@@ -557,8 +626,7 @@ export function resolveLinkAt(
     }
   }
 
-  const previewBase = options?.filePreviewUrl ? parseSafeHttpUrl(options.filePreviewUrl) : undefined;
-  if (!previewBase) return undefined;
+  if (!hasFileLinkDestination(options)) return undefined;
 
   const fileSpans: Array<readonly [number, number]> = [];
   LITERAL_FILE_URI_RE.lastIndex = 0;
@@ -573,19 +641,19 @@ export function resolveLinkAt(
     const trimmed = trimLiteralUrlCandidate(rawMatch);
     const file = parseSafeFileUri(trimmed);
     if (!file) continue;
-    const previewUrl = buildFilePreviewUrl(previewBase, file);
-    if (!previewUrl) continue;
+    const dest = resolveFileDestination(file, options);
+    if (!dest) continue;
     const matchEnd = rawStart + trimmed.length;
     const segments = buildSegments(rawStart, matchEnd, charRow, charStartCol, charEndCol);
     if (segments.some((seg) => seg.row === row && col >= seg.startCol && col < seg.endCol)) {
       return Object.freeze({
-        url: previewUrl,
-        raw: formatFileLinkLabel(file),
-        copyText: file.path,
+        url: dest.url,
+        raw: formatFileLinkLabel(dest.file),
+        copyText: dest.file.path,
         kind: "file" as const,
         source: "literal" as const,
         segments,
-        file,
+        file: dest.file,
       });
     }
   }
@@ -609,19 +677,19 @@ export function resolveLinkAt(
     const trimmed = trimLiteralUrlCandidate(rawMatch);
     const file = parseSafeUnixPathCandidate(trimmed);
     if (!file) continue;
-    const previewUrl = buildFilePreviewUrl(previewBase, file);
-    if (!previewUrl) continue;
+    const dest = resolveFileDestination(file, options);
+    if (!dest) continue;
     const matchEnd = rawStart + trimmed.length;
     const segments = buildSegments(rawStart, matchEnd, charRow, charStartCol, charEndCol);
     if (segments.some((seg) => seg.row === row && col >= seg.startCol && col < seg.endCol)) {
       return Object.freeze({
-        url: previewUrl,
-        raw: formatFileLinkLabel(file),
-        copyText: file.path,
+        url: dest.url,
+        raw: formatFileLinkLabel(dest.file),
+        copyText: dest.file.path,
         kind: "file" as const,
         source: "literal" as const,
         segments,
-        file,
+        file: dest.file,
       });
     }
   }
@@ -684,18 +752,18 @@ export function resolveSingleSelectedLink(
   if (safeHttp) {
     return Object.freeze({ url: safeHttp, raw: safeHttp, copyText: safeHttp, kind: "url" as const });
   }
-  if (!options?.filePreviewUrl) return undefined;
+  if (!hasFileLinkDestination(options)) return undefined;
   const file = FILE_SCHEME_PREFIX_RE.test(candidate)
     ? parseSafeFileUri(candidate)
     : parseSafeUnixPathCandidate(candidate);
   if (!file) return undefined;
-  const previewUrl = buildFilePreviewUrl(options.filePreviewUrl, file);
-  if (!previewUrl) return undefined;
+  const dest = resolveFileDestination(file, options);
+  if (!dest) return undefined;
   return Object.freeze({
-    url: previewUrl,
-    raw: formatFileLinkLabel(file),
-    copyText: file.path,
+    url: dest.url,
+    raw: formatFileLinkLabel(dest.file),
+    copyText: dest.file.path,
     kind: "file" as const,
-    file,
+    file: dest.file,
   });
 }

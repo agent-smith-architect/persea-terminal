@@ -19,6 +19,28 @@ const (
 	ControlFileStaged   = "file_staged"
 	ControlFileRefused  = "file_refused"
 
+	// Read-only realm-confined file browser RPCs.
+	ControlFileRoots       = "file_roots"
+	ControlFileRootsResult = "file_roots_result"
+	ControlFileStat        = "file_stat"
+	ControlFileStatResult  = "file_stat_result"
+	ControlFileList        = "file_list"
+	ControlFileListDone    = "file_list_done"
+	ControlFileRead        = "file_read"
+	ControlFileReadMeta    = "file_read_meta"
+	ControlFileReadDone    = "file_read_done"
+	ControlFileError       = "file_error"
+
+	FileErrorDisabled         = "disabled"
+	FileErrorOutsideRoots     = "outside_roots"
+	FileErrorNotFound         = "not_found"
+	FileErrorNotAFile         = "not_a_file"
+	FileErrorNotADirectory    = "not_a_directory"
+	FileErrorPermissionDenied = "permission_denied"
+	FileErrorTooLarge         = "too_large"
+	FileErrorInvalidPath      = "invalid_path"
+	FileErrorIO               = "io"
+
 	ImageRefusalImagesDisabled  = "images_disabled"
 	ImageRefusalTooLarge        = "too_large"
 	ImageRefusalUnsupportedType = "unsupported_type"
@@ -153,6 +175,39 @@ type ServerInventory struct {
 	UnifiedDev     *UnifiedDevLaunch `json:"unified_dev,omitempty"`
 }
 
+type FileRootInfo struct {
+	Label string `json:"label"`
+	Path  string `json:"path"`
+}
+
+type FileStatInfo struct {
+	RootLabel string `json:"root_label"`
+	RootPath  string `json:"root_path"`
+	Path      string `json:"path"`
+	RelPath   string `json:"rel_path"`
+	Name      string `json:"name"`
+	Kind      string `json:"kind"`
+	Size      int64  `json:"size"`
+	ModTime   string `json:"mod_time,omitempty"`
+}
+
+type FileListEntry struct {
+	Name    string `json:"name"`
+	Path    string `json:"path"`
+	Kind    string `json:"kind"`
+	Size    int64  `json:"size"`
+	ModTime string `json:"mod_time,omitempty"`
+}
+
+type FileListPayload struct {
+	RootLabel  string          `json:"root_label"`
+	RootPath   string          `json:"root_path"`
+	Path       string          `json:"path"`
+	ParentPath string          `json:"parent_path,omitempty"`
+	Truncated  bool            `json:"truncated"`
+	Entries    []FileListEntry `json:"entries"`
+}
+
 type Control struct {
 	Type         string            `json:"type"`
 	MediaType    string            `json:"media_type,omitempty"`
@@ -217,6 +272,16 @@ type Control struct {
 	ExpectCommand      string `json:"expect_command,omitempty"`
 	ExpectNormalScreen bool   `json:"expect_normal_screen,omitempty"`
 	PaneCommand        string `json:"pane_command,omitempty"`
+	// Read-only file browser RPC fields.
+	FilePath    string         `json:"file_path,omitempty"`
+	Offset      int64          `json:"offset,omitempty"`
+	Limit       int64          `json:"limit,omitempty"`
+	Download    bool           `json:"download,omitempty"`
+	FileRoots   []FileRootInfo `json:"file_roots,omitempty"`
+	FileStat    *FileStatInfo  `json:"file_stat,omitempty"`
+	TotalBytes  int64          `json:"total_bytes,omitempty"`
+	IsBinary    bool           `json:"is_binary,omitempty"`
+	SniffedMIME string         `json:"sniffed_mime,omitempty"`
 }
 
 // MaxAgentInputBytes bounds one broker agent_input payload.
@@ -345,6 +410,17 @@ func DecodeClientControl(payload []byte) (Control, error) {
 		allowed["authority"], allowed["input_bytes"], allowed["expect_command"], allowed["expect_normal_screen"] = true, true, true, true
 		if c.Authority == nil || !c.Authority.Valid() || len(c.InputBytes) == 0 || len(c.InputBytes) > MaxAgentInputBytes || len(c.ExpectCommand) > 128 {
 			return Control{}, fmt.Errorf("invalid agent_input")
+		}
+	case ControlFileRoots:
+	case ControlFileStat, ControlFileList:
+		allowed["file_path"] = true
+		if c.FilePath == "" || len(c.FilePath) > 4096 {
+			return Control{}, fmt.Errorf("invalid %s", c.Type)
+		}
+	case ControlFileRead:
+		allowed["file_path"], allowed["offset"], allowed["limit"], allowed["download"] = true, true, true, true
+		if c.FilePath == "" || len(c.FilePath) > 4096 || c.Offset < 0 || c.Limit < 0 {
+			return Control{}, fmt.Errorf("invalid file_read")
 		}
 	default:
 		return Control{}, fmt.Errorf("unknown control type %q", c.Type)

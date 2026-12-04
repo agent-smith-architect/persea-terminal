@@ -55,6 +55,7 @@ type Server struct {
 	socketPath          string
 	config              config.Broker
 	images              *imageStager
+	files               *fileBrowser
 	panes               *paneRegistry
 	birth               sessionBirthEffect
 	unified             *UnifiedDevPaneEffects
@@ -1880,7 +1881,9 @@ func serve(listener net.Listener, cfg config.Broker, effects PaneEffects) error 
 			return fmt.Errorf("image staging: %w", err)
 		}
 	}
-	s := &Server{config: cfg, images: images}
+	files := newFileBrowser(cfg.FileBrowser)
+	defer func() { _ = files.Close() }()
+	s := &Server{config: cfg, images: images, files: files}
 	if images != nil {
 		reapStop := make(chan struct{})
 		defer close(reapStop)
@@ -2166,6 +2169,18 @@ func (s *Server) handleConn(conn net.Conn) {
 			s.preview(writer, ctrl)
 		case "agent_input":
 			s.agentInput(writer, ctrl)
+		case proto.ControlFileRoots:
+			s.fileRoots(writer)
+			return
+		case proto.ControlFileStat:
+			s.fileStat(writer, ctrl)
+			return
+		case proto.ControlFileList:
+			s.fileList(writer, ctrl)
+			return
+		case proto.ControlFileRead:
+			s.fileRead(writer, ctrl)
+			return
 		case "history":
 			s.history(writer, ctrl)
 			return

@@ -539,6 +539,10 @@ func (s *Server) handler() http.Handler {
 	mux.HandleFunc("PUT /api/preferences", s.putPreferences)
 	mux.HandleFunc("GET /api/capabilities", s.getCapabilities)
 	mux.HandleFunc("GET /api/usage", s.getUsage)
+	mux.HandleFunc("GET /api/files/roots", s.getFileRoots)
+	mux.HandleFunc("GET /api/files/stat", s.getFileStat)
+	mux.HandleFunc("GET /api/files/list", s.getFileList)
+	mux.HandleFunc("GET /api/files/raw", s.getFileRaw)
 	mux.HandleFunc("GET /api/keyboard-preferences", s.getKeyboardPreferences)
 	mux.HandleFunc("PUT /api/keyboard-preferences", s.putKeyboardPreferences)
 	mux.HandleFunc("GET /api/dashboard-preferences", s.dashboardPreferencesAPI)
@@ -574,6 +578,7 @@ func (s *Server) handler() http.Handler {
 	mux.HandleFunc("GET /ws", s.terminal)
 	mux.HandleFunc("GET /terminal", s.index)
 	mux.HandleFunc("GET /workspace", s.index)
+	mux.HandleFunc("GET /file", s.index)
 	mux.HandleFunc("GET /{$}", s.index)
 	mux.HandleFunc("GET /index.html", s.index)
 	mux.HandleFunc("GET /favicon.ico", func(w http.ResponseWriter, _ *http.Request) {
@@ -604,6 +609,10 @@ func (s *Server) index(w http.ResponseWriter, r *http.Request) {
 	}
 	if s.cfg.UsageGaugeDir != "" {
 		metaTag := []byte(`<meta name="persea-usage-gauge" content="1">`)
+		body = bytes.Replace(body, []byte("</head>"), append(metaTag, []byte("</head>")...), 1)
+	}
+	if fbRealms := s.fileBrowserRealms(); len(fbRealms) > 0 {
+		metaTag := []byte(`<meta name="persea-file-browser-realms" content="` + html.EscapeString(strings.Join(fbRealms, ",")) + `">`)
 		body = bytes.Replace(body, []byte("</head>"), append(metaTag, []byte("</head>")...), 1)
 	}
 	csp := strings.Replace(baseContentSecurityPolicy, "style-src 'self'", "style-src 'self' 'nonce-"+nonce+"'", 1)
