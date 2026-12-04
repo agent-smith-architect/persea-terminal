@@ -61,7 +61,8 @@ async function main() {
 
     const nowIso = new Date().toISOString();
     const staleIso = new Date(Date.now() - 90 * 60 * 1000).toISOString();
-    const resetIso = new Date(Date.now() + 2 * 3600 * 1000).toISOString();
+    const resetWeeklyIso = new Date(Date.now() + 84 * 3600 * 1000).toISOString();
+    const reset5hIso = new Date(Date.now() + 2 * 3600 * 1000).toISOString();
     const sampleUsage = {
       enabled: true,
       generated_at: nowIso,
@@ -73,7 +74,7 @@ async function main() {
           plan: "pro",
           updated_at: nowIso,
           stale: false,
-          windows: [{ id: "weekly", label: "Weekly", used_pct: 45, resets_at: resetIso }],
+          windows: [{ id: "weekly", label: "Weekly", used_pct: 45, remaining_pct: 55, window_seconds: 604800, resets_at: resetWeeklyIso }],
         },
         {
           id: "antigravity",
@@ -82,8 +83,8 @@ async function main() {
           updated_at: nowIso,
           stale: false,
           windows: [
-            { id: "gemini-5h", label: "Gemini 5h", used_pct: 18, resets_at: resetIso },
-            { id: "gemini-weekly", label: "Gemini Weekly", used_pct: 76, resets_at: resetIso },
+            { id: "gemini-5h", label: "Gemini 5h", used_pct: 18, remaining_pct: 82, window_seconds: 18000, resets_at: reset5hIso },
+            { id: "gemini-weekly", label: "Gemini Weekly", used_pct: 76, remaining_pct: 24, window_seconds: 604800, resets_at: resetWeeklyIso },
           ],
         },
         {
@@ -94,7 +95,7 @@ async function main() {
           updated_at: staleIso,
           stale: true,
           reason: "awaiting_refresh",
-          windows: [{ id: "session", label: "5h", used_pct: 92, resets_at: resetIso }],
+          windows: [{ id: "session", label: "5h", used_pct: 92, remaining_pct: 8, window_seconds: 18000, resets_at: reset5hIso }],
         },
         {
           id: "cursor",
@@ -108,7 +109,7 @@ async function main() {
       ],
     };
 
-    // 2. Dashboard (strict baseCSP without inline style attributes) + Customize persistence.
+    // 2. Dashboard (strict baseCSP without inline style attributes) + Pace line + Remaining default + Customize persistence.
     {
       await control({
         reset: true,
@@ -125,28 +126,32 @@ async function main() {
       await page.goto(`${fixture.origin}/`);
       const pill = page.locator(".persea-usage-pill");
       await pill.waitFor({ state: "visible" });
-      await page.waitForFunction(() => document.querySelector(".persea-usage-pill__label")?.textContent === "76%");
-      assert.equal(await pill.getAttribute("data-usage-tone"), "warn", "76% peak must use warn tone");
+      // Default displayMode is "remaining": tightest fresh window is Antigravity Gemini Weekly (24% left).
+      await page.waitForFunction(() => document.querySelector(".persea-usage-pill__label")?.textContent === "24%");
+      assert.equal(await pill.getAttribute("data-usage-tone"), "warn", "24% remaining (76% used) must use warn tone");
 
-      // Open popover and verify cards + stale + unauthenticated states.
+      // Open popover and verify remaining labels, CSP-safe SVG pace marker lines, stale & unauthenticated states.
       await pill.click();
       const popover = page.locator(".persea-usage-popover");
       await popover.waitFor({ state: "visible" });
       const cardsText = await popover.textContent();
       assert.ok(cardsText.includes("Antigravity") && cardsText.includes("Codex") && cardsText.includes("Claude") && cardsText.includes("Cursor"),
         `popover missing providers: ${cardsText}`);
+      assert.ok(cardsText.includes("24% left") && cardsText.includes("55% left"), `popover must show remaining quota by default: ${cardsText}`);
       assert.ok(cardsText.includes("Not signed in"), `popover missing honest unauthenticated label: ${cardsText}`);
       assert.ok(cardsText.includes("stale") && cardsText.includes("awaiting refresh"), `popover missing stale reason tag: ${cardsText}`);
+      assert.ok(await page.locator(".persea-usage-pace-line").count() >= 3, "fresh windows with resets_at must render SVG pace marker lines");
+      assert.ok(await page.locator('.persea-usage-pace-line[data-pace-status="behind"]').count() >= 1, "behind-pace window must mark pace line behind");
 
-      // Customize: pin Codex + hide Cursor, then reload and verify persistence.
+      // Customize: pin Codex + hide Cursor, then reload and verify persistence (Codex 55% remaining).
       await page.locator('.persea-usage-popover__icon-btn[aria-label="Customize visible agents"]').click();
-      await page.locator(".persea-usage-config__select").selectOption("codex");
+      await page.locator(".persea-usage-config__select").first().selectOption("codex");
       const cursorBox = page.locator('.persea-usage-config__check:has-text("Cursor") input[type="checkbox"]');
       await cursorBox.uncheck();
       await page.locator(".persea-usage-config__done").click();
 
-      await page.waitForFunction(() => document.querySelector(".persea-usage-pill__label")?.textContent === "Codex 45%");
-      assert.equal(await pill.getAttribute("data-usage-tone"), "ok", "pinned Codex 45% must use ok tone");
+      await page.waitForFunction(() => document.querySelector(".persea-usage-pill__label")?.textContent === "Codex 55%");
+      assert.equal(await pill.getAttribute("data-usage-tone"), "ok", "pinned Codex 55% left must use ok tone");
       assert.equal(await page.locator('.persea-usage-card[data-usage-provider="cursor"]').count(), 0, "hidden Cursor must be omitted");
 
       // Escape dismisses popover cleanly.
@@ -155,7 +160,7 @@ async function main() {
 
       // Reload verifies localStorage persistence.
       await page.reload();
-      await page.waitForFunction(() => document.querySelector(".persea-usage-pill__label")?.textContent === "Codex 45%");
+      await page.waitForFunction(() => document.querySelector(".persea-usage-pill__label")?.textContent === "Codex 55%");
 
       // 3. Workspace header integration.
       await page.goto(`${fixture.origin}/workspace?engine=unified-dev#name=Desk`);
@@ -163,7 +168,7 @@ async function main() {
       await page.waitForFunction(() => document.querySelectorAll('.ws-cell[data-ws-state="live"] .xterm-rows').length === 1);
       const wsPill = page.locator(".ws-workspace-header .persea-usage-pill");
       await wsPill.waitFor({ state: "visible" });
-      await page.waitForFunction(() => document.querySelector(".ws-workspace-header .persea-usage-pill__label")?.textContent === "Codex 45%");
+      await page.waitForFunction(() => document.querySelector(".ws-workspace-header .persea-usage-pill__label")?.textContent === "Codex 55%");
       await wsPill.click();
       await page.locator(".ws-workspace-header .persea-usage-popover").waitFor({ state: "visible" });
       await page.keyboard.press("Escape");

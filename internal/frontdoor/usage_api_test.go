@@ -138,10 +138,10 @@ func TestUsageAPIContract(t *testing.T) {
 	if _, leaked := byID["escape"]; leaked {
 		t.Fatal("symlink provider was read")
 	}
-	if codex := byID["codex"]; codex.Status != "ok" || codex.Stale || codex.Plan != "pro" || len(codex.Windows) != 1 || codex.Windows[0].UsedPct != 45 {
+	if codex := byID["codex"]; codex.Status != "ok" || codex.Stale || codex.Plan != "pro" || len(codex.Windows) != 1 || codex.Windows[0].UsedPct != 45 || codex.Windows[0].RemainingPct != 55 || codex.Windows[0].WindowSeconds != 7*24*3600 {
 		t.Fatalf("unexpected codex: %+v", codex)
 	}
-	if agy := byID["antigravity"]; agy.Status != "ok" || agy.Stale || len(agy.Windows) != 2 || agy.Windows[1].UsedPct != 65.9 {
+	if agy := byID["antigravity"]; agy.Status != "ok" || agy.Stale || len(agy.Windows) != 2 || agy.Windows[0].WindowSeconds != 5*3600 || agy.Windows[1].UsedPct != 65.9 || agy.Windows[1].RemainingPct != 34.1 || agy.Windows[1].WindowSeconds != 7*24*3600 {
 		t.Fatalf("unexpected antigravity: %+v", agy)
 	}
 	if cur := byID["cursor"]; cur.Status != "unauthenticated" || cur.Reason != "not_signed_in" {

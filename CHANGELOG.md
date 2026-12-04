@@ -4,6 +4,15 @@ Notable user-facing changes are recorded here. Releases use [Semantic Versioning
 
 ## Unreleased
 
+## 0.1.47 — 2026-12-04
+
+### Changed
+
+- **Remaining-first agent quota gauge and steady-pace marker (`GET /api/usage`):**
+  - `GET /api/usage` now includes `remaining_pct` and `window_seconds` (honoring explicit collector durations and inferring standard 5h / daily / weekly / monthly window lengths when omitted) alongside `used_pct`.
+  - The usage gauge pill and breakdown popover now default to showing **quota remaining** (e.g., `24% left`, header pill summarizing the tightest remaining quota across fresh visible providers), with a per-device **Display** selector (`Quota remaining` / `Quota used`) in the Customize panel.
+  - Added a strict-CSP-clean (zero inline styles) vertical red steady-pace marker across each active quota bar plus a signed delta readout (`−26%` vs pace / `+15%` reserve) and explanatory hover tooltip so over-pace burn is immediately visible relative to time remaining in the window.
+
 ## 0.1.46 — 2026-12-04
 
 ### Added

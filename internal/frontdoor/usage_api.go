@@ -28,12 +28,14 @@ const (
 var usageProviderIDRE = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,31}$`)
 
 type usageWindowResponse struct {
-	ID       string  `json:"id"`
-	Label    string  `json:"label"`
-	Group    string  `json:"group,omitempty"`
-	UsedPct  float64 `json:"used_pct"`
-	ResetsAt string  `json:"resets_at,omitempty"`
-	ResetsIn string  `json:"resets_in,omitempty"`
+	ID            string  `json:"id"`
+	Label         string  `json:"label"`
+	Group         string  `json:"group,omitempty"`
+	UsedPct       float64 `json:"used_pct"`
+	RemainingPct  float64 `json:"remaining_pct"`
+	WindowSeconds int     `json:"window_seconds,omitempty"`
+	ResetsAt      string  `json:"resets_at,omitempty"`
+	ResetsIn      string  `json:"resets_in,omitempty"`
 }
 
 type usageProviderResponse struct {
@@ -55,13 +57,14 @@ type usageAPIResponse struct {
 }
 
 type rawUsageWindow struct {
-	ID        string   `json:"id"`
-	Label     string   `json:"label"`
-	Group     string   `json:"group"`
-	Available *bool    `json:"available"`
-	UsedPct   *float64 `json:"used_pct"`
-	ResetsAt  string   `json:"resets_at"`
-	ResetsIn  string   `json:"resets_in"`
+	ID            string   `json:"id"`
+	Label         string   `json:"label"`
+	Group         string   `json:"group"`
+	Available     *bool    `json:"available"`
+	UsedPct       *float64 `json:"used_pct"`
+	WindowSeconds int      `json:"window_seconds"`
+	ResetsAt      string   `json:"resets_at"`
+	ResetsIn      string   `json:"resets_in"`
 }
 
 type rawUsageFile struct {
@@ -145,6 +148,27 @@ func clampPct(value float64) (float64, bool) {
 	return math.Round(value*10) / 10, true
 }
 
+func inferUsageWindowSeconds(explicit int, id, label string) int {
+	if explicit >= 300 && explicit <= 31622400 {
+		return explicit
+	}
+	lowID := strings.ToLower(strings.TrimSpace(id))
+	lowLabel := strings.ToLower(strings.TrimSpace(label))
+	combined := lowID + " " + lowLabel
+	switch {
+	case lowID == "session" || strings.Contains(combined, "5h"):
+		return 5 * 3600
+	case strings.Contains(combined, "weekly") || strings.Contains(combined, "7d"):
+		return 7 * 24 * 3600
+	case strings.Contains(combined, "daily") || strings.Contains(combined, "24h"):
+		return 24 * 3600
+	case strings.Contains(combined, "monthly") || strings.Contains(combined, "30d"):
+		return 30 * 24 * 3600
+	default:
+		return 0
+	}
+}
+
 func normalizeUsageWindow(raw rawUsageWindow, fallbackID, fallbackLabel string) (usageWindowResponse, bool) {
 	if raw.Available != nil && !*raw.Available {
 		return usageWindowResponse{}, false
@@ -156,6 +180,7 @@ func normalizeUsageWindow(raw rawUsageWindow, fallbackID, fallbackLabel string) 
 	if !ok {
 		return usageWindowResponse{}, false
 	}
+	rem, _ := clampPct(100 - pct)
 	id := sanitizeUsageText(raw.ID, 32)
 	if id == "" {
 		id = fallbackID
@@ -170,12 +195,14 @@ func normalizeUsageWindow(raw rawUsageWindow, fallbackID, fallbackLabel string) 
 		resetsIn = ""
 	}
 	return usageWindowResponse{
-		ID:       id,
-		Label:    label,
-		Group:    sanitizeUsageText(raw.Group, 40),
-		UsedPct:  pct,
-		ResetsAt: resetsAt,
-		ResetsIn: resetsIn,
+		ID:            id,
+		Label:         label,
+		Group:         sanitizeUsageText(raw.Group, 40),
+		UsedPct:       pct,
+		RemainingPct:  rem,
+		WindowSeconds: inferUsageWindowSeconds(raw.WindowSeconds, id, label),
+		ResetsAt:      resetsAt,
+		ResetsIn:      resetsIn,
 	}, true
 }
 

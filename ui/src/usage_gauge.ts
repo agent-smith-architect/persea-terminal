@@ -6,8 +6,22 @@ export type UsageWindow = Readonly<{
   label: string;
   group?: string;
   usedPct: number;
+  remainingPct: number;
+  windowSeconds?: number;
   resetsAt?: string;
   resetsIn?: string;
+}>;
+
+export type UsageDisplayMode = "remaining" | "used";
+
+export type UsagePaceInfo = Readonly<{
+  /** Expected bar position (0..100) for uniform burn across the window. */
+  markerPct: number;
+  /** Expected remaining % at steady burn (0..100). */
+  expectedRemainingPct: number;
+  /** Signed difference `remainingPct - expectedRemainingPct` (negative = burning faster than steady pace). */
+  deltaPct: number;
+  status: "behind" | "on_pace" | "ahead";
 }>;
 
 export type UsageProviderStatus = "ok" | "unauthenticated" | "unavailable" | "error";
@@ -33,23 +47,63 @@ export type UsageSnapshot = Readonly<{
 export type UsageGaugePrefs = Readonly<{
   hiddenIds: readonly string[];
   order: readonly string[];
-  /** `"peak"` shows the highest active usage across visible providers; otherwise a provider id. */
+  /** `"peak"` shows the tightest quota across visible providers; otherwise a provider id. */
   summaryMode: string;
+  /** Display remaining quota (default) or consumed quota. */
+  displayMode?: UsageDisplayMode;
 }>;
 
 export const USAGE_GAUGE_STORAGE_KEY = "persea-usage-gauge-prefs-v1";
 const POLL_INTERVAL_MS = 120_000;
 const OPEN_STALE_REFRESH_MS = 30_000;
+const SVG_NS = "http://www.w3.org/2000/svg";
 let widgetSerial = 0;
 
 const DEFAULT_PREFS: UsageGaugePrefs = Object.freeze({
   hiddenIds: Object.freeze([]),
   order: Object.freeze([]),
   summaryMode: "peak",
+  displayMode: "remaining",
 });
 
 function isSafeId(value: unknown): value is string {
   return typeof value === "string" && /^[a-z0-9][a-z0-9_-]{0,31}$/.test(value);
+}
+
+export function inferWindowSeconds(explicit: unknown, id: string, label: string): number | undefined {
+  if (typeof explicit === "number" && Number.isFinite(explicit) && explicit >= 300 && explicit <= 31_622_400) {
+    return Math.round(explicit);
+  }
+  const lowId = id.trim().toLowerCase();
+  const combined = `${lowId} ${label.trim().toLowerCase()}`;
+  if (lowId === "session" || combined.includes("5h")) return 5 * 3600;
+  if (combined.includes("weekly") || combined.includes("7d")) return 7 * 24 * 3600;
+  if (combined.includes("daily") || combined.includes("24h")) return 24 * 3600;
+  if (combined.includes("monthly") || combined.includes("30d")) return 30 * 24 * 3600;
+  return undefined;
+}
+
+export function computeWindowPace(
+  win: Pick<UsageWindow, "usedPct" | "remainingPct" | "resetsAt" | "windowSeconds" | "id" | "label">,
+  displayMode: UsageDisplayMode = "remaining",
+  nowMs = Date.now(),
+): UsagePaceInfo | undefined {
+  if (!win.resetsAt) return undefined;
+  const durationSec = inferWindowSeconds(win.windowSeconds, win.id, win.label);
+  if (!durationSec) return undefined;
+  const resetMs = Date.parse(win.resetsAt);
+  if (!Number.isFinite(resetMs)) return undefined;
+  const durationMs = durationSec * 1000;
+  const timeLeftMs = resetMs - nowMs;
+  if (timeLeftMs <= 0 || timeLeftMs > durationMs * 1.05) return undefined;
+  const timeLeftFrac = Math.max(0, Math.min(1, timeLeftMs / durationMs));
+  const expectedRemainingPct = Math.round(timeLeftFrac * 1000) / 10;
+  const expectedUsedPct = Math.round((1 - timeLeftFrac) * 1000) / 10;
+  const remaining = Number.isFinite(win.remainingPct) ? win.remainingPct : Math.max(0, Math.min(100, 100 - win.usedPct));
+  const deltaPct = Math.round((remaining - expectedRemainingPct) * 10) / 10;
+  const status: UsagePaceInfo["status"] = deltaPct <= -3 ? "behind" : deltaPct >= 3 ? "ahead" : "on_pace";
+  const markerPct = displayMode === "remaining" ? expectedRemainingPct : expectedUsedPct;
+  return Object.freeze({ markerPct, expectedRemainingPct, deltaPct, status });
 }
 
 export function readUsageGaugePrefs(storage: Pick<Storage, "getItem"> | undefined): UsageGaugePrefs {
@@ -68,10 +122,12 @@ export function readUsageGaugePrefs(storage: Pick<Storage, "getItem"> | undefine
     ? Array.from(new Set(obj.order.filter(isSafeId))).slice(0, 32)
     : [];
   const summaryMode = obj.summaryMode === "peak" || isSafeId(obj.summaryMode) ? obj.summaryMode : "peak";
+  const displayMode: UsageDisplayMode = obj.displayMode === "used" ? "used" : "remaining";
   return Object.freeze({
     hiddenIds: Object.freeze(hiddenIds),
     order: Object.freeze(order),
     summaryMode,
+    displayMode,
   });
 }
 
@@ -82,6 +138,7 @@ export function writeUsageGaugePrefs(storage: Pick<Storage, "setItem" | "removeI
       hiddenIds: prefs.hiddenIds,
       order: prefs.order,
       summaryMode: prefs.summaryMode,
+      displayMode: prefs.displayMode === "used" ? "used" : "remaining",
     }));
   } catch { /* degrade cleanly when storage is unavailable */ }
 }
@@ -108,11 +165,19 @@ export function parseUsageSnapshot(raw: unknown): UsageSnapshot | undefined {
         const wRec = w as Record<string, unknown>;
         if (typeof wRec.used_pct !== "number" || !Number.isFinite(wRec.used_pct)) continue;
         const clamped = Math.max(0, Math.min(100, Math.round(wRec.used_pct * 10) / 10));
+        const remainingPct = typeof wRec.remaining_pct === "number" && Number.isFinite(wRec.remaining_pct)
+          ? Math.max(0, Math.min(100, Math.round(wRec.remaining_pct * 10) / 10))
+          : Math.max(0, Math.min(100, Math.round((100 - clamped) * 10) / 10));
+        const winId = typeof wRec.id === "string" && wRec.id ? wRec.id.slice(0, 32) : "window";
+        const winLabel = typeof wRec.label === "string" && wRec.label.trim() ? wRec.label.trim().slice(0, 40) : "Quota";
+        const winSeconds = inferWindowSeconds(wRec.window_seconds, winId, winLabel);
         windows.push(Object.freeze({
-          id: typeof wRec.id === "string" && wRec.id ? wRec.id.slice(0, 32) : "window",
-          label: typeof wRec.label === "string" && wRec.label.trim() ? wRec.label.trim().slice(0, 40) : "Quota",
+          id: winId,
+          label: winLabel,
           ...(typeof wRec.group === "string" && wRec.group.trim() ? { group: wRec.group.trim().slice(0, 40) } : {}),
           usedPct: clamped,
+          remainingPct,
+          ...(winSeconds !== undefined ? { windowSeconds: winSeconds } : {}),
           ...(typeof wRec.resets_at === "string" && wRec.resets_at.trim() ? { resetsAt: wRec.resets_at.trim() } : {}),
           ...(typeof wRec.resets_in === "string" && wRec.resets_in.trim() ? { resetsIn: wRec.resets_in.trim().slice(0, 24) } : {}),
         }));
@@ -223,31 +288,40 @@ export type PillSummary = Readonly<{
 }>;
 
 export function computePillSummary(providers: readonly UsageProvider[], prefs: UsageGaugePrefs): PillSummary {
+  const displayMode: UsageDisplayMode = prefs.displayMode === "used" ? "used" : "remaining";
   const hidden = new Set(prefs.hiddenIds);
   const visible = orderUsageProviders(providers, prefs.order).filter((p) => !hidden.has(p.id));
   const okWithWindows = visible.filter((p) => p.status === "ok" && p.windows.length > 0);
   if (okWithWindows.length === 0) {
     return Object.freeze({
-      label: "Usage",
+      label: "Quota",
       tone: "muted",
-      ariaLabel: "Agent usage — no active readings. Open usage details",
+      ariaLabel: "Agent quota — no active readings. Open usage details",
     });
   }
 
-  const peakWindowOf = (p: UsageProvider): UsageWindow =>
+  // Tightest window = highest usedPct === lowest remainingPct.
+  const tightestWindowOf = (p: UsageProvider): UsageWindow =>
     p.windows.reduce((best, cur) => (cur.usedPct > best.usedPct ? cur : best), p.windows[0]!);
+
+  const shownPct = (win: UsageWindow): number =>
+    displayMode === "remaining"
+      ? (Number.isFinite(win.remainingPct) ? win.remainingPct : Math.max(0, Math.min(100, Math.round((100 - win.usedPct) * 10) / 10)))
+      : win.usedPct;
+  const word = displayMode === "remaining" ? "remaining" : "used";
 
   if (prefs.summaryMode !== "peak") {
     const pinned = okWithWindows.find((p) => p.id === prefs.summaryMode);
     if (pinned) {
-      const top = peakWindowOf(pinned);
+      const top = tightestWindowOf(pinned);
+      const pct = shownPct(top);
       const tone = pinned.stale ? "muted" : usageTone(top.usedPct);
       const short = pinned.label.length > 6 ? pinned.label.slice(0, 6) : pinned.label;
       return Object.freeze({
-        label: `${short} ${formatPct(top.usedPct)}`,
-        pct: top.usedPct,
+        label: `${short} ${formatPct(pct)}`,
+        pct,
         tone,
-        ariaLabel: `Agent usage — ${pinned.label} ${top.label} ${formatPct(top.usedPct)} used${pinned.stale ? " (stale)" : ""}. Open usage details`,
+        ariaLabel: `Agent quota — ${pinned.label} ${top.label} ${formatPct(pct)} ${word}${pinned.stale ? " (stale)" : ""}. Open usage details`,
       });
     }
   }
@@ -255,20 +329,22 @@ export function computePillSummary(providers: readonly UsageProvider[], prefs: U
   const freshPool = okWithWindows.filter((p) => !p.stale);
   const candidates = freshPool.length > 0 ? freshPool : okWithWindows;
   let bestProvider = candidates[0]!;
-  let bestWindow = peakWindowOf(bestProvider);
+  let bestWindow = tightestWindowOf(bestProvider);
   for (const candidate of candidates.slice(1)) {
-    const win = peakWindowOf(candidate);
+    const win = tightestWindowOf(candidate);
     if (win.usedPct > bestWindow.usedPct) {
       bestProvider = candidate;
       bestWindow = win;
     }
   }
+  const pct = shownPct(bestWindow);
   const tone = bestProvider.stale ? "muted" : usageTone(bestWindow.usedPct);
+  const prefix = displayMode === "remaining" ? "lowest" : "highest";
   return Object.freeze({
-    label: formatPct(bestWindow.usedPct),
-    pct: bestWindow.usedPct,
+    label: formatPct(pct),
+    pct,
     tone,
-    ariaLabel: `Agent usage — highest ${bestProvider.label} ${bestWindow.label} ${formatPct(bestWindow.usedPct)} used${bestProvider.stale ? " (stale)" : ""}. Open usage details`,
+    ariaLabel: `Agent quota — ${prefix} ${bestProvider.label} ${bestWindow.label} ${formatPct(pct)} ${word}${bestProvider.stale ? " (stale)" : ""}. Open usage details`,
   });
 }
 
@@ -628,24 +704,69 @@ export class UsageGaugeWidget {
         card.append(el("p", "persea-usage-card__status", statusCopy(provider)));
       } else {
         const list = el("div", "persea-usage-windows");
+        const displayMode: UsageDisplayMode = this.prefs.displayMode === "used" ? "used" : "remaining";
         for (const win of provider.windows) {
+          const shownPct = displayMode === "remaining" ? win.remainingPct : win.usedPct;
+          const suffix = displayMode === "remaining" ? " left" : " used";
+          const pace = !provider.stale ? computeWindowPace(win, displayMode, nowMs) : undefined;
           const item = el("div", "persea-usage-win");
           const meta = el("div", "persea-usage-win__meta");
           meta.append(el("span", "persea-usage-win__label", win.label));
           const right = el("span", "persea-usage-win__values");
-          right.append(el("strong", "persea-usage-win__pct", formatPct(win.usedPct)));
+          right.append(el("strong", "persea-usage-win__pct", `${formatPct(shownPct)}${suffix}`));
+          if (pace && Math.abs(pace.deltaPct) >= 3) {
+            const roundedDelta = Math.round(pace.deltaPct);
+            const deltaText = roundedDelta > 0 ? `+${roundedDelta}%` : `${roundedDelta}%`;
+            const paceTag = el("span", "persea-usage-win__pace", ` ${deltaText}`);
+            paceTag.dataset.paceStatus = pace.status;
+            paceTag.title = pace.status === "behind"
+              ? `Burning faster than steady pace (${formatPct(win.remainingPct)} left vs ${formatPct(pace.expectedRemainingPct)} expected)`
+              : `Reserve vs steady pace (${formatPct(win.remainingPct)} left vs ${formatPct(pace.expectedRemainingPct)} expected)`;
+            right.append(paceTag);
+          }
           const resetText = formatResetCountdown(win.resetsAt, win.resetsIn, nowMs);
           if (resetText) {
             right.append(el("span", "persea-usage-win__reset", ` · ${resetText}`));
           }
           meta.append(right);
+
+          const track = el("div", "persea-usage-win__track");
           const bar = document.createElement("progress");
           bar.className = "persea-usage-win__bar";
           bar.dataset.usageTone = provider.stale ? "muted" : usageTone(win.usedPct);
           bar.max = 100;
-          bar.value = win.usedPct;
-          bar.setAttribute("aria-label", `${provider.label} ${win.label}: ${formatPct(win.usedPct)} used`);
-          item.append(meta, bar);
+          bar.value = shownPct;
+          bar.setAttribute(
+            "aria-label",
+            `${provider.label} ${win.label}: ${formatPct(shownPct)} ${displayMode === "remaining" ? "remaining" : "used"}`,
+          );
+          track.append(bar);
+
+          if (pace) {
+            // Strict-CSP-safe pace tick line (SVG geometry attributes need zero inline CSS).
+            const svg = document.createElementNS(SVG_NS, "svg");
+            svg.setAttribute("class", "persea-usage-pace-svg");
+            svg.setAttribute("viewBox", "0 0 100 12");
+            svg.setAttribute("preserveAspectRatio", "none");
+            svg.setAttribute("aria-hidden", "true");
+            const line = document.createElementNS(SVG_NS, "line");
+            line.setAttribute("class", "persea-usage-pace-line");
+            line.setAttribute("x1", String(pace.markerPct));
+            line.setAttribute("x2", String(pace.markerPct));
+            line.setAttribute("y1", "0");
+            line.setAttribute("y2", "12");
+            line.setAttribute("data-pace-status", pace.status);
+            svg.append(line);
+            track.append(svg);
+            track.dataset.paceStatus = pace.status;
+            track.title = pace.status === "behind"
+              ? `Pace marker: ${formatPct(pace.expectedRemainingPct)} expected left · ${formatPct(win.remainingPct)} actual (${Math.round(pace.deltaPct)}% vs steady pace)`
+              : pace.status === "ahead"
+                ? `Pace marker: ${formatPct(pace.expectedRemainingPct)} expected left · ${formatPct(win.remainingPct)} actual (+${Math.round(pace.deltaPct)}% reserve)`
+                : `On steady pace (${formatPct(pace.expectedRemainingPct)} expected left)`;
+          }
+
+          item.append(meta, track);
           list.append(item);
         }
         card.append(list);
@@ -664,7 +785,7 @@ export class UsageGaugeWidget {
     select.className = "persea-usage-config__select";
     const peakOpt = document.createElement("option");
     peakOpt.value = "peak";
-    peakOpt.textContent = "Highest usage";
+    peakOpt.textContent = (this.prefs.displayMode ?? "remaining") === "remaining" ? "Lowest remaining" : "Highest usage";
     select.append(peakOpt);
     for (const p of ordered) {
       const opt = document.createElement("option");
@@ -678,6 +799,25 @@ export class UsageGaugeWidget {
     });
     modeField.append(select);
     wrap.append(modeField);
+
+    const displayField = el("label", "persea-usage-config__field");
+    displayField.append(el("span", "persea-usage-config__label", "Display"));
+    const displaySelect = document.createElement("select");
+    displaySelect.className = "persea-usage-config__select persea-usage-config__display";
+    const remOpt = document.createElement("option");
+    remOpt.value = "remaining";
+    remOpt.textContent = "Quota remaining";
+    const usedOpt = document.createElement("option");
+    usedOpt.value = "used";
+    usedOpt.textContent = "Quota used";
+    displaySelect.append(remOpt, usedOpt);
+    displaySelect.value = this.prefs.displayMode === "used" ? "used" : "remaining";
+    displaySelect.addEventListener("change", () => {
+      const nextMode: UsageDisplayMode = displaySelect.value === "used" ? "used" : "remaining";
+      this.updatePrefs(Object.freeze({ ...this.prefs, displayMode: nextMode }));
+    });
+    displayField.append(displaySelect);
+    wrap.append(displayField);
 
     const list = el("div", "persea-usage-config__list");
     const hidden = new Set(this.prefs.hiddenIds);
