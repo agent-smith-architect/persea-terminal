@@ -585,13 +585,14 @@ async function runFailureSurface(cdp, report, failures) {
   const readmitted = await evaluate(cdp, "window.__harness.failureState()");
   if (!readmitted.noticeHidden) note("a fresh admission left the failure notice up", readmitted);
 
-  // Control-held: reopening is explicit operator intent and the operator is
-  // singular, so a lease held by another live attachment (the operator's own
-  // other tab/device) is claimed AUTOMATICALLY — no dead-end notice, no click.
-  // A reconnecting strip shows while the claim resolves and the endpoint
-  // reaches the port on its own. (control_displaced/takeover_superseded keep
-  // the manual button; those are covered by the reopen browser gate.)
+  // Control-held: after a transient loss of a visible control attachment (or on
+  // a fresh reopen), a lease held by another live attachment is claimed
+  // AUTOMATICALLY — no dead-end notice, no click. A reconnecting strip shows
+  // while the claim resolves and the endpoint reaches the port on its own.
+  // (control_displaced/takeover_superseded keep the manual button; those are
+  // covered by the reopen browser gate.)
   await evaluate(cdp, "window.__harness.clearFailureRecords()");
+  await evaluate(cdp, "window.__harness.closeTransport('websocket_1006')");
   await evaluate(cdp, "window.__harness.closeTransport('lease_held')");
   let claimed;
   for (let attempt = 0; attempt < 100; attempt++) {

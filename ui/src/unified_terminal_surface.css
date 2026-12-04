@@ -339,10 +339,12 @@
   -webkit-backdrop-filter: blur(8px);
   pointer-events: none;
 }
-/* Input warnings and transient toasts take visual priority over the passive
-   connection pill so narrow viewports never stack two overlapping banners. */
-.persea-unified-terminal:has(> .persea-unified-refusal:not([hidden]), > .persea-unified-toast:not([hidden])) > .persea-unified-connection {
-  display: none;
+/* On narrow viewports where top-center input warnings/toasts would overlap
+   the top-right connection pill, defer the passive pill until they clear. */
+@media (max-width: 600px) {
+  .persea-unified-terminal:has(> .persea-unified-refusal:not([hidden]), > .persea-unified-toast:not([hidden])) > .persea-unified-connection {
+    display: none;
+  }
 }
 .persea-unified-connection::before {
   content: "";
@@ -378,7 +380,7 @@
   top: 0.75rem;
   left: 50%;
   transform: translateX(-50%);
-  z-index: 7;
+  z-index: 8;
   margin: 0;
   max-width: 34rem;
   width: calc(100% - 2rem);
