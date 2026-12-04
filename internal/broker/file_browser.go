@@ -20,9 +20,11 @@ import (
 )
 
 const (
-	fileReadChunkBytes = 32 * 1024
-	fileListMaxJSON    = 4 << 20
-	fileSniffBytes     = 8 * 1024
+	fileReadChunkBytes      = 32 * 1024
+	fileListMaxJSON         = 4 << 20
+	fileSniffBytes          = 8 * 1024
+	fileStatSniffBytes      = 512
+	fileInlineMediaMaxBytes = 25 << 20
 )
 
 type browserRoot struct {
@@ -204,7 +206,7 @@ func openConfined(root *os.Root, rel string) (*os.File, os.FileInfo, string) {
 	return f, info, ""
 }
 
-func sniffInlineImageMIME(sample []byte) string {
+func sniffInlineMediaMIME(sample []byte) string {
 	switch {
 	case len(sample) >= 8 && bytes.Equal(sample[:8], []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'}):
 		return "image/png"
@@ -214,9 +216,21 @@ func sniffInlineImageMIME(sample []byte) string {
 		return "image/gif"
 	case len(sample) >= 12 && bytes.Equal(sample[:4], []byte("RIFF")) && bytes.Equal(sample[8:12], []byte("WEBP")):
 		return "image/webp"
+	case len(sample) >= 14 && sample[0] == 'B' && sample[1] == 'M' && sample[6] == 0 && sample[7] == 0 && sample[8] == 0 && sample[9] == 0:
+		return "image/bmp"
+	case len(sample) >= 6 && sample[0] == 0 && sample[1] == 0 && sample[2] == 1 && sample[3] == 0:
+		return "image/x-icon"
+	case len(sample) >= 12 && bytes.Equal(sample[4:8], []byte("ftyp")) && (bytes.Equal(sample[8:12], []byte("avif")) || bytes.Equal(sample[8:12], []byte("avis"))):
+		return "image/avif"
+	case len(sample) >= 5 && bytes.Equal(sample[:5], []byte("%PDF-")):
+		return "application/pdf"
 	default:
 		return ""
 	}
+}
+
+func (fb *fileBrowser) inlineMediaLimit() int64 {
+	return min(fb.maxDownloadBytes, fileInlineMediaMaxBytes)
 }
 
 func isBinarySample(sample []byte, fullFile bool) bool {
@@ -299,10 +313,23 @@ func (s *Server) fileStat(writer *lockedWriter, ctrl proto.Control) {
 		_ = writer.control(proto.Control{Type: proto.ControlFileError, Code: code, Msg: "stat failed"})
 		return
 	}
+	stat := statInfoFromFile(r, absPath, rel, info)
+	if info.Mode().IsRegular() {
+		buf := make([]byte, fileStatSniffBytes)
+		n, _ := f.Read(buf)
+		sample := buf[:n]
+		stat.SniffedMIME = sniffInlineMediaMIME(sample)
+		stat.IsBinary = stat.SniffedMIME != "" || isBinarySample(sample, int64(n) >= info.Size())
+		if stat.SniffedMIME != "" {
+			stat.MaxInlineBytes = s.files.inlineMediaLimit()
+		} else {
+			stat.MaxInlineBytes = s.files.maxPreviewBytes
+		}
+	}
 	_ = f.Close()
 	_ = writer.control(proto.Control{
 		Type:     proto.ControlFileStatResult,
-		FileStat: statInfoFromFile(r, absPath, rel, info),
+		FileStat: stat,
 	})
 }
 
@@ -509,7 +536,13 @@ func (s *Server) fileRead(writer *lockedWriter, ctrl proto.Control) {
 		}
 	}
 	sniff := sniffBuf[:sniffN]
-	sniffedMIME := sniffInlineImageMIME(sniff)
+	sniffedMIME := sniffInlineMediaMIME(sniff)
+	if !ctrl.Download && sniffedMIME != "" && ctrl.Offset == 0 && ctrl.Limit == 0 {
+		mediaLimit := s.files.inlineMediaLimit()
+		if info.Size() <= mediaLimit && info.Size() > readLimit {
+			readLimit = info.Size()
+		}
+	}
 	remainingFromOffset := max(int64(0), info.Size()-ctrl.Offset)
 	truncated := remainingFromOffset > readLimit
 	isBinary := sniffedMIME != "" || isBinarySample(sniff, int64(sniffN) >= remainingFromOffset)

@@ -525,6 +525,7 @@ button[data-copy-state="failed"] {
       max-width: 53px;
     }
     .persea-unified-toolbar button.persea-unified-fit-hint { display: none; }
+    .persea-unified-toolbar button.persea-unified-files { display: none; }
     .persea-unified-toolbar > .persea-unified-toolbar__controls > .persea-unified-geometry:not(.persea-unified-geometry--phone) {
       display: none;
     }

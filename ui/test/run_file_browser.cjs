@@ -4,14 +4,20 @@
 // Verifies:
 //   1. Standalone `/file` runs under strict `baseCSP` (NO `style-src-attr`, `img-src 'self'`)
 //      with zero console/page/CSP errors and opens ZERO WebSockets.
-//   2. Root list, flat directory listing + filter, clickable root-clamped breadcrumbs.
-//   3. Text file preview with `#L2-L4` line range highlight, interactive click-line hash update,
-//      Copy path, Copy contents, and Download link.
+//   2. Root list, flat directory listing + filter, clickable root-clamped breadcrumbs,
+//      Back / Forward / Up navigation, and editable path bar jump (`:line`).
+//   3. Syntax-highlighted code preview with `#L2-L4` range highlight, click-line hash update,
+//      in-file Find (`Find`, Prev/Next, Escape without closing drawer), Copy path/contents, Download.
 //   4. Markdown preview renders safely with raw `<script>` / `javascript:` inert as text,
-//      and Raw/Rendered toggle works even on truncated previews (while Copy contents is disabled).
-//   5. Inline raster PNG renders via same-origin `/api/files/raw` under strict `img-src 'self'`.
-//   6. Binary file shows explicit download fallback; outside-root paths show notice + root chips.
-//   7. Dashboard renders a `Files` entry link only when `fileBrowserRealms` is configured.
+//      syntax-highlighted fenced code blocks, clickable relative file links, and Raw/Rendered toggle.
+//   5. CSV table toggle (`Table` / `Raw`), minified JSON `Pretty` / `Raw` toggle.
+//   6. Inline raster PNG renders via same-origin `/api/files/raw` with dimensions + 100%/Fit zoom,
+//      and inline PDF renders via `/api/files/raw?inline_pdf=1` + `Open PDF ↗` with zero CSP errors.
+//   7. Binary file shows explicit download fallback immediately from `/api/files/stat` (zero raw fetch);
+//      outside-root paths show notice + root chips.
+//   8. Single Terminal & Desktop Workspace drawer isolation (zero RESIZE_REQUEST, zero lease drop,
+//      focus/Escape discipline, opposite-half auto-docking) plus mobile touch targets (`>= 44px`),
+//      16px inputs, Quick Actions `Browse files` tile, and 320px phone toolbar non-overflow.
 
 const assert = require("node:assert/strict");
 const path = require("node:path");
@@ -23,6 +29,12 @@ const ENGINE = process.env.PERSEA_FILE_BROWSER_ENGINE || "chromium";
 
 // Minimal valid 1x1 transparent PNG.
 const TINY_PNG_B64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+
+// Minimal valid single-page PDF (%PDF-1.4).
+const TINY_PDF_B64 = Buffer.from(
+  "%PDF-1.4\n1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >> endobj\nxref\n0 4\n0000000000 65535 f \n0000000009 00000 n \n0000000058 00000 n \n0000000115 00000 n \ntrailer << /Size 4 /Root 1 0 R >>\nstartxref\n190\n%%EOF\n",
+  "utf8",
+).toString("base64");
 
 async function launch() {
   return playwright[ENGINE].launch({
@@ -43,6 +55,16 @@ function attachConsoleGate(page, errors, allowStatuses = []) {
 
 function buildMockFiles() {
   const now = new Date().toISOString();
+  const tsCode = [
+    "// Greeting helper",
+    'export function greet(name: string): string {',
+    '  const count = 42;',
+    '  return `Hello ${name} (${count})`;',
+    "}",
+    "",
+  ].join("\n");
+  const csvData = 'name,role,score\n"Alice, A.",engineer,98\nBob,reviewer,91\n';
+  const jsonData = '{"service":"preview","enabled":true,"limits":{"maxBytes":2097152,"formats":["png","webp","pdf","csv","json"]},"tags":["fast","safe","lightweight"]}';
   return {
     local: {
       roots: [
@@ -59,8 +81,11 @@ function buildMockFiles() {
             truncated: false,
             entries: [
               { name: "src", path: "/srv/repo/src", kind: "dir", size: 0, mod_time: now },
-              { name: "README.md", path: "/srv/repo/README.md", kind: "file", size: 220, mod_time: now },
+              { name: "README.md", path: "/srv/repo/README.md", kind: "file", size: 280, mod_time: now },
+              { name: "metrics.csv", path: "/srv/repo/metrics.csv", kind: "file", size: csvData.length, mod_time: now },
+              { name: "config.json", path: "/srv/repo/config.json", kind: "file", size: jsonData.length, mod_time: now },
               { name: "logo.png", path: "/srv/repo/logo.png", kind: "file", size: 68, mod_time: now },
+              { name: "spec.pdf", path: "/srv/repo/spec.pdf", kind: "file", size: 280, mod_time: now },
               { name: "archive.bin", path: "/srv/repo/archive.bin", kind: "file", size: 128, mod_time: now },
             ],
           },
@@ -74,28 +99,42 @@ function buildMockFiles() {
             parent_path: "/srv/repo",
             truncated: false,
             entries: [
-              { name: "app.ts", path: "/srv/repo/src/app.ts", kind: "file", size: 112, mod_time: now },
+              { name: "app.ts", path: "/srv/repo/src/app.ts", kind: "file", size: tsCode.length, mod_time: now },
             ],
           },
         },
         "/srv/repo/src/app.ts": {
-          stat: { root_label: "repo", root_path: "/srv/repo", path: "/srv/repo/src/app.ts", rel_path: "src/app.ts", name: "app.ts", kind: "file", size: 112, mod_time: now },
-          content: "line one\nline two\nline three\nline four\nline five\n",
+          stat: { root_label: "repo", root_path: "/srv/repo", path: "/srv/repo/src/app.ts", rel_path: "src/app.ts", name: "app.ts", kind: "file", size: tsCode.length, mod_time: now, sniffed_mime: "text/plain; charset=utf-8", is_binary: false },
+          content: tsCode,
         },
         "/srv/repo/README.md": {
-          stat: { root_label: "repo", root_path: "/srv/repo", path: "/srv/repo/README.md", rel_path: "README.md", name: "README.md", kind: "file", size: 4096, mod_time: now },
-          content: "# Project Guide\n\n<script>window.__mdXss = true</script>\n\n[safe](https://example.com) [bad](javascript:alert(1))\n",
+          stat: { root_label: "repo", root_path: "/srv/repo", path: "/srv/repo/README.md", rel_path: "README.md", name: "README.md", kind: "file", size: 4096, mod_time: now, sniffed_mime: "text/plain; charset=utf-8", is_binary: false },
+          content: "# Project Guide\n\nSee [app source](./src/app.ts#L3) for details.\n\n<script>window.__mdXss = true</script>\n\n[safe](https://example.com) [bad](javascript:alert(1))\n\n```ts\nconst ok = true;\n```\n",
           truncated: true,
           totalBytes: 4096,
         },
+        "/srv/repo/metrics.csv": {
+          stat: { root_label: "repo", root_path: "/srv/repo", path: "/srv/repo/metrics.csv", rel_path: "metrics.csv", name: "metrics.csv", kind: "file", size: csvData.length, mod_time: now, sniffed_mime: "text/plain; charset=utf-8", is_binary: false },
+          content: csvData,
+        },
+        "/srv/repo/config.json": {
+          stat: { root_label: "repo", root_path: "/srv/repo", path: "/srv/repo/config.json", rel_path: "config.json", name: "config.json", kind: "file", size: jsonData.length, mod_time: now, sniffed_mime: "text/plain; charset=utf-8", is_binary: false },
+          content: jsonData,
+        },
         "/srv/repo/logo.png": {
-          stat: { root_label: "repo", root_path: "/srv/repo", path: "/srv/repo/logo.png", rel_path: "logo.png", name: "logo.png", kind: "file", size: 68, mod_time: now },
+          stat: { root_label: "repo", root_path: "/srv/repo", path: "/srv/repo/logo.png", rel_path: "logo.png", name: "logo.png", kind: "file", size: 68, mod_time: now, sniffed_mime: "image/png", is_binary: true, max_inline_bytes: 25 * 1024 * 1024 },
           base64: TINY_PNG_B64,
           imageMime: "image/png",
           binary: true,
         },
+        "/srv/repo/spec.pdf": {
+          stat: { root_label: "repo", root_path: "/srv/repo", path: "/srv/repo/spec.pdf", rel_path: "spec.pdf", name: "spec.pdf", kind: "file", size: 280, mod_time: now, sniffed_mime: "application/pdf", is_binary: true, max_inline_bytes: 25 * 1024 * 1024 },
+          base64: TINY_PDF_B64,
+          pdfMime: "application/pdf",
+          binary: true,
+        },
         "/srv/repo/archive.bin": {
-          stat: { root_label: "repo", root_path: "/srv/repo", path: "/srv/repo/archive.bin", rel_path: "archive.bin", name: "archive.bin", kind: "file", size: 128, mod_time: now },
+          stat: { root_label: "repo", root_path: "/srv/repo", path: "/srv/repo/archive.bin", rel_path: "archive.bin", name: "archive.bin", kind: "file", size: 128, mod_time: now, sniffed_mime: "application/octet-stream", is_binary: true },
           base64: Buffer.from([0x7f, 0x45, 0x4c, 0x46, 0x00, 0x01]).toString("base64"),
           binary: true,
         },
@@ -126,9 +165,9 @@ async function main() {
       await context.close();
     }
 
-    // 2. Configured realm: Dashboard shows Files link; /file loads roots, dir filter, text lines,
-    //    Markdown XSS safety + truncated toggle, inline PNG under img-src 'self', binary fallback,
-    //    and outside-roots recovery chips — all with ZERO terminal WebSockets.
+    // 2. Configured realm: rich previews (syntax highlighting, Markdown relative links, CSV table,
+    //    JSON pretty toggle, PNG dimensions + zoom, PDF inline + Open PDF, single-fetch binary),
+    //    navigation (Back / Forward / Up / editable path jump), and in-file Find — ZERO WebSockets.
     {
       await control({
         reset: true,
@@ -157,33 +196,88 @@ async function main() {
       // Click `repo` root -> shows directory entries + filter
       await page.locator(".persea-fb__root-card").first().click();
       await page.waitForSelector(".persea-fb__dir-row");
-      assert.equal(await page.locator(".persea-fb__dir-row").count(), 4);
+      assert.equal(await page.locator(".persea-fb__dir-row").count(), 7);
+      assert.equal(await page.locator(".persea-fb__nav-up").isDisabled(), true, "Up disabled at root");
 
       await page.locator(".persea-fb__filter").fill("logo");
       assert.equal(await page.locator(".persea-fb__dir-row").count(), 1);
       await page.locator(".persea-fb__filter").fill("");
 
-      // Open README.md (truncated markdown with <script> and javascript: link)
+      // Open README.md -> XSS safety, highlighted code fence, relative link click -> app.ts#L3!
       await page.locator(".persea-fb__dir-row", { hasText: "README.md" }).click();
       await page.waitForSelector(".persea-fb__markdown h1");
       assert.equal(await page.locator(".persea-fb__markdown h1").textContent(), "Project Guide");
       assert.equal(await page.evaluate(() => window.__mdXss === true), false, "XSS script must not execute");
       assert.equal(await page.locator(".persea-fb__markdown a").count(), 1, "only safe https link renders as <a>");
+      assert.ok(await page.locator(".persea-md-pre .persea-tok-kw").count() >= 1, "fenced ts block should be syntax-highlighted");
       assert.equal(await page.locator(".persea-fb__banner").isVisible(), true, "truncation banner must show");
-      // Copy contents must be disabled when truncated
       const copyContentBtn = page.locator("button", { hasText: "Copy contents" });
       assert.equal(await copyContentBtn.isDisabled(), true);
-      // Toggle to Raw even though truncated!
-      const mdToggle = page.locator(".persea-fb__actions button", { hasText: "Raw" });
-      await mdToggle.click();
-      await page.waitForSelector(".persea-fb__code .persea-fb__line");
-      assert.equal(await page.locator(".persea-fb__actions button", { hasText: "Rendered" }).isVisible(), true);
 
-      // Click breadcrumb `repo` -> back to directory
+      // Toggle Raw / Rendered on truncated markdown
+      await page.locator(".persea-fb__view-toggle", { hasText: "Raw" }).click();
+      await page.waitForSelector(".persea-fb__code .persea-fb__line");
+      await page.locator(".persea-fb__view-toggle", { hasText: "Rendered" }).click();
+      await page.waitForSelector(".persea-md-rel-link");
+
+      // Click relative link `./src/app.ts#L3` -> navigates to app.ts with syntax highlighting + L3 highlighted!
+      await page.locator(".persea-md-rel-link", { hasText: "app source" }).click();
+      await page.waitForSelector('.persea-fb__line--target[data-line="3"]');
+      assert.equal(await page.locator(".persea-fb__lang-badge").textContent(), "TypeScript");
+      assert.ok(await page.locator(".persea-fb__code .persea-tok-kw").count() >= 3, "TypeScript keywords must highlight");
+      assert.ok(await page.locator(".persea-fb__code .persea-tok-cmt").count() >= 1, "TypeScript comment must highlight");
+      assert.ok(await page.locator(".persea-fb__code .persea-tok-num").count() >= 1, "TypeScript number must highlight");
+
+      // Back -> README.md, Forward -> app.ts, Up -> /srv/repo/src
+      await page.locator(".persea-fb__nav-back").click();
+      await page.waitForSelector(".persea-fb__markdown h1");
+      await page.locator(".persea-fb__nav-fwd").click();
+      await page.waitForSelector('.persea-fb__line--target[data-line="3"]');
+      await page.locator(".persea-fb__nav-up").click();
+      await page.waitForSelector(".persea-fb__dir-row");
+      assert.equal(await page.locator(".persea-fb__crumb-current").textContent(), "src");
+
+      // Editable path jump bar: jump to /srv/repo/src/app.ts:4
+      await page.locator(".persea-fb__edit-path-btn").click();
+      const pathInput = page.locator(".persea-fb__path-input");
+      await pathInput.waitFor({ state: "visible" });
+      await pathInput.fill("/srv/repo/src/app.ts:4");
+      await pathInput.press("Enter");
+      await page.waitForSelector('.persea-fb__line--target[data-line="4"]');
+
+      // In-file Find bar: search "count" -> finds 2 matches, Next steps to 2 / 2, Escape closes bar
+      await page.locator(".persea-fb__find-btn").click();
+      const findInput = page.locator(".persea-fb__find-input");
+      await findInput.waitFor({ state: "visible" });
+      await findInput.fill("count");
+      assert.equal(await page.locator(".persea-fb__find-count").textContent(), "1 / 2");
+      await page.locator(".persea-fb__find-next").click();
+      assert.equal(await page.locator(".persea-fb__find-count").textContent(), "2 / 2");
+      await findInput.press("Escape");
+      assert.equal(await page.locator(".persea-fb__findbar").isVisible(), false);
+
+      // CSV Table preview + Raw toggle
       await page.locator(".persea-fb__crumb-btn", { hasText: "repo" }).click();
       await page.waitForSelector(".persea-fb__dir-row");
+      await page.locator(".persea-fb__dir-row", { hasText: "metrics.csv" }).click();
+      await page.waitForSelector(".persea-fb__csv-table");
+      assert.equal(await page.locator(".persea-fb__csv-table tbody tr").count(), 2);
+      assert.equal(await page.locator(".persea-fb__csv-table tbody td").first().textContent(), "Alice, A.");
+      await page.locator(".persea-fb__view-toggle", { hasText: "Raw" }).click();
+      await page.waitForSelector(".persea-fb__code .persea-fb__line");
 
-      // Open inline PNG under strict img-src 'self'
+      // Minified JSON auto-pretty + Raw toggle + JSON property syntax highlighting
+      await page.locator(".persea-fb__crumb-btn", { hasText: "repo" }).click();
+      await page.waitForSelector(".persea-fb__dir-row");
+      await page.locator(".persea-fb__dir-row", { hasText: "config.json" }).click();
+      await page.waitForSelector(".persea-fb__code .persea-tok-prop");
+      assert.ok(await page.locator(".persea-fb__code .persea-fb__line").count() > 5, "minified JSON should open pretty-printed");
+      await page.locator(".persea-fb__view-toggle", { hasText: "Raw" }).click();
+      assert.equal(await page.locator(".persea-fb__code .persea-fb__line").count(), 1, "Raw toggle should show single-line JSON");
+
+      // Inline PNG: natural dimensions readout + 100% / Fit zoom toggle under strict img-src 'self'
+      await page.locator(".persea-fb__crumb-btn", { hasText: "repo" }).click();
+      await page.waitForSelector(".persea-fb__dir-row");
       await page.locator(".persea-fb__dir-row", { hasText: "logo.png" }).click();
       const img = page.locator(".persea-fb__image");
       await img.waitFor({ state: "visible" });
@@ -191,23 +285,38 @@ async function main() {
         const el = document.querySelector(".persea-fb__image");
         return Boolean(el && el.complete && el.naturalWidth === 1);
       });
+      assert.match(await page.locator(".persea-fb__image-meta").textContent(), /1 × 1/);
+      await page.locator(".persea-fb__view-toggle", { hasText: "100%" }).click();
+      assert.equal(await img.evaluate((el) => el.classList.contains("persea-fb__image--actual")), true);
+      await page.locator(".persea-fb__view-toggle", { hasText: "Fit" }).click();
+      assert.equal(await img.evaluate((el) => el.classList.contains("persea-fb__image--actual")), false);
 
-      // Back to repo -> open binary file -> shows fallback + download
+      // Inline PDF: desktop mounts <iframe> + Open PDF ↗ with inline_pdf=1 and zero CSP errors
       await page.locator(".persea-fb__crumb-btn", { hasText: "repo" }).click();
       await page.waitForSelector(".persea-fb__dir-row");
+      await page.locator(".persea-fb__dir-row", { hasText: "spec.pdf" }).click();
+      await page.waitForSelector(".persea-fb__pdf-open");
+      assert.match(await page.locator(".persea-fb__pdf-open").getAttribute("href"), /inline_pdf=1/);
+      assert.equal(await page.locator(".persea-fb__pdf").count(), 1, "desktop PDF preview must mount inline iframe");
+      assert.match(await page.locator(".persea-fb__pdf").getAttribute("src"), /inline_pdf=1/);
+
+      // Single-fetch binary: archive.bin renders Binary notice without hitting /api/files/raw!
+      await page.locator(".persea-fb__crumb-btn", { hasText: "repo" }).click();
+      await page.waitForSelector(".persea-fb__dir-row");
+      const rawCallsBeforeBin = (await snap()).requestsByPath["/api/files/raw"] || 0;
       await page.locator(".persea-fb__dir-row", { hasText: "archive.bin" }).click();
       await page.waitForSelector(".persea-fb__notice-title");
       assert.match(await page.locator(".persea-fb__notice-title").textContent(), /Binary file/);
+      const rawCallsAfterBin = (await snap()).requestsByPath["/api/files/raw"] || 0;
+      assert.equal(rawCallsAfterBin, rawCallsBeforeBin, "binary file stat must skip wasted /api/files/raw fetch");
 
-      // Direct deep-link with #L2-L4 highlight
+      // Direct deep-link with #L2-L4 highlight + click line 5 gutter
       await page.goto(`${fixture.origin}/file?realm=local&path=${encodeURIComponent("/srv/repo/src/app.ts")}#L2-L4`);
       await page.waitForSelector(".persea-fb__line--target");
       const highlighted = await page.locator(".persea-fb__line--target").evaluateAll((els) => els.map((e) => e.dataset.line));
       assert.deepEqual(highlighted, ["2", "3", "4"]);
       assert.equal(await copyContentBtn.isDisabled(), false, "complete text preview enables Copy contents");
       assert.match(await page.locator(".persea-fb__download").getAttribute("href"), /download=1/);
-
-      // Click line 5 gutter -> highlights line 5 and updates URL hash
       await page.locator('.persea-fb__line[data-line="5"] .persea-fb__gutter').click();
       assert.equal(new URL(page.url()).hash, "#L5");
 
@@ -233,11 +342,7 @@ async function main() {
       await context.close();
     }
 
-    // 4. Single Terminal in-place resizable file preview drawer:
-    //    - Ctrl+Click on Unix path opens drawer in-place (zero popups, zero RESIZE_REQUEST, zero lease drop)
-    //    - Preserves terminal focus & lets Escape reach terminal when terminal has focus
-    //    - Escape closes drawer ONLY when focus is inside the drawer
-    //    - Width presets, drag resize, Flip side, localStorage persistence, Open ↗ link, breadcrumb browsing
+    // 4. Single Terminal in-place resizable file preview drawer + Find Escape isolation.
     {
       await control({
         reset: true,
@@ -268,7 +373,6 @@ async function main() {
       await page.waitForSelector(".xterm-rows");
       await page.locator(".persea-unified-files").waitFor({ state: "visible" });
 
-      // Emit a Unix path with :2 line anchor into the live terminal.
       await control({ session: "ws01", writeLive: "open /srv/repo/src/app.ts:2 now\r\n" });
       await page.waitForFunction(() => document.querySelector(".xterm-rows")?.textContent?.includes("/srv/repo/src/app.ts:2"));
 
@@ -276,7 +380,6 @@ async function main() {
       const beforeResizes = beforeSnap.attachments.reduce((acc, a) => acc + a.resizes, 0);
       const beforeRect = await page.locator(".xterm-screen").boundingBox();
 
-      // Locate exact coordinates of "/srv/repo/src/app.ts:2" inside .xterm-rows
       const clickPt = await page.evaluate(() => {
         const rows = [...document.querySelectorAll(".xterm-rows > div")];
         const rowEl = rows.find((el) => (el.textContent || "").includes("/srv/repo/src/app.ts:2"));
@@ -304,7 +407,6 @@ async function main() {
         "/file?realm=local&path=%2Fsrv%2Frepo%2Fsrc%2Fapp.ts#L2",
       );
 
-      // Zero terminal resize, zero DOM containment inside terminal shell, live lease untouched.
       const afterOpenRect = await page.locator(".xterm-screen").boundingBox();
       assert.equal(Math.round(afterOpenRect.width), Math.round(beforeRect.width), "terminal width must not change when drawer opens");
       assert.equal(Math.round(afterOpenRect.height), Math.round(beforeRect.height), "terminal height must not change when drawer opens");
@@ -314,7 +416,14 @@ async function main() {
         "drawer must mount on document.body, never inside terminal shell",
       );
 
-      // Focus & Escape discipline: focus terminal -> press Escape -> drawer stays OPEN and terminal receives \x1b!
+      // Escape while Find bar is open closes ONLY the Find bar, keeping drawer open!
+      await page.locator(".persea-file-drawer .persea-fb__find-btn").click();
+      await page.locator(".persea-file-drawer .persea-fb__find-input").fill("greet");
+      await page.keyboard.press("Escape");
+      assert.equal(await page.locator(".persea-file-drawer .persea-fb__findbar").isVisible(), false, "first Escape closes Find bar");
+      assert.equal(await drawer.isVisible(), true, "drawer stays open when Escape dismisses Find bar");
+
+      // Escape while terminal focused reaches terminal and keeps drawer open!
       await page.locator(".xterm-helper-textarea").focus();
       const inputsBeforeEsc = (await snap()).attachments[0].inputs.length;
       await page.keyboard.press("Escape");
@@ -324,7 +433,7 @@ async function main() {
       assert.equal(await drawer.isVisible(), true, "Escape while terminal focused must NOT close drawer");
       assert.ok(afterEscSnap.attachments[0].inputs.length > inputsBeforeEsc, "Escape must reach terminal when terminal focused");
 
-      // Width presets (70% -> 45%) & Flip side (right -> left)
+      // Width presets (70%) & Flip side (right -> left) & Drag resize
       await page.locator('.persea-file-drawer__preset[data-width-pct="70"]').click();
       const box70 = await drawer.boundingBox();
       assert.ok(Math.abs(box70.width - 1280 * 0.7) <= 6, `70% width preset expected ~896px, got ${box70.width}`);
@@ -334,7 +443,6 @@ async function main() {
       const boxLeft = await drawer.boundingBox();
       assert.ok(boxLeft.x <= 2, `flipped left drawer should dock at x=0, got ${boxLeft.x}`);
 
-      // Drag resize handle from left-docked drawer to ~50% (x = 640)
       const handleBox = await page.locator(".persea-file-drawer__resize").boundingBox();
       await page.mouse.move(handleBox.x + handleBox.width / 2, handleBox.y + 120);
       await page.mouse.down();
@@ -353,12 +461,11 @@ async function main() {
         "/file?realm=local&path=%2Fsrv%2Frepo%2FREADME.md",
       );
 
-      // Escape while focused INSIDE drawer closes it cleanly
+      // Escape while focused INSIDE drawer (with Find closed) closes drawer cleanly
       await page.locator(".persea-file-drawer .persea-fb__body").focus();
       await page.keyboard.press("Escape");
       await drawer.waitFor({ state: "hidden" });
 
-      // Zero RESIZE_REQUEST across the entire open/resize/flip/browse/close cycle!
       const finalSnap = await snap();
       const afterResizes = finalSnap.attachments.reduce((acc, a) => acc + a.resizes, 0);
       assert.equal(afterResizes, beforeResizes, "drawer must cause ZERO RESIZE_REQUEST frames");
@@ -367,7 +474,87 @@ async function main() {
       await context.close();
     }
 
-    // 5. 2-pane Desktop Workspace auto-docking opposite clicked pane + header Files toggle + phone full-screen sheet.
+    // 5. Mobile phone ergonomics (320px toolbar non-overflow + Quick Actions Browse files tile +
+    //    >= 44px touch targets + 16px input font-size preventing iOS Safari zoom).
+    {
+      await control({
+        reset: true,
+        sessions: ["ws01"],
+        fileBrowserRealms: ["local"],
+        fileBrowserData: buildMockFiles(),
+      });
+      const inv = await (await api.get("/api/inventory")).json();
+      const s0 = inv.realms[0].servers[0].sessions[0];
+      const snap0 = await snap();
+      const termHash = new URLSearchParams({
+        handle: s0.handles.control,
+        mode: "control",
+        history: "1000",
+        name: s0.name,
+        draft_scope: snap0.sessions[0].draftScope,
+        engine: "unified-dev",
+      });
+
+      const context = await browser.newContext({
+        viewport: { width: 320, height: 640 },
+        hasTouch: true,
+        isMobile: true,
+        ignoreHTTPSErrors: true,
+      });
+      const page = await context.newPage();
+      const errors = [];
+      attachConsoleGate(page, errors);
+
+      await page.goto(`${fixture.origin}/terminal?engine=unified-dev#${termHash}`);
+      await page.waitForSelector(".xterm-rows");
+
+      // At 320px coarse phone width, toolbar must NOT overflow horizontally!
+      const overflow320 = await page.evaluate(() => {
+        const tb = document.querySelector(".persea-unified-toolbar");
+        return {
+          docOverflow: document.documentElement.scrollWidth > window.innerWidth,
+          tbOverflow: tb ? tb.scrollWidth > tb.clientWidth + 1 : false,
+        };
+      });
+      assert.equal(overflow320.docOverflow, false, "320px phone terminal page must not overflow horizontally");
+      assert.equal(overflow320.tbOverflow, false, "320px phone toolbar must stay within budget");
+
+      // Open Quick Actions (⋯) -> Browse files tile opens full-screen drawer!
+      await page.locator(".persea-unified-quick-actions").click();
+      const browseTile = page.locator(".persea-unified-sheet__browse-files");
+      await browseTile.waitFor({ state: "visible" });
+      await browseTile.click();
+
+      const drawer = page.locator(".persea-file-drawer");
+      await drawer.waitFor({ state: "visible" });
+      await page.waitForSelector(".persea-file-drawer .persea-fb__root-card");
+      await page.locator(".persea-file-drawer .persea-fb__root-card").first().click();
+      await page.waitForSelector(".persea-file-drawer .persea-fb__dir-row");
+
+      // Verify full-width mobile sheet, >= 44px touch targets, and 16px filter input (no iOS zoom).
+      const mobileMetrics = await page.evaluate(() => {
+        const drawerBox = document.querySelector(".persea-file-drawer").getBoundingClientRect();
+        const closeBox = document.querySelector(".persea-file-drawer__close").getBoundingClientRect();
+        const rowBox = document.querySelector(".persea-file-drawer .persea-fb__dir-row").getBoundingClientRect();
+        const filterEl = document.querySelector(".persea-file-drawer .persea-fb__filter");
+        const filterFontPx = Number.parseFloat(getComputedStyle(filterEl).fontSize);
+        return {
+          drawerW: Math.round(drawerBox.width),
+          closeH: closeBox.height,
+          closeW: closeBox.width,
+          rowH: rowBox.height,
+          filterFontPx,
+        };
+      });
+      assert.equal(mobileMetrics.drawerW, 320, "mobile drawer must fill phone width");
+      assert.ok(mobileMetrics.closeH >= 43.5 && mobileMetrics.closeW >= 43.5, `mobile close button must be >=44px, got ${mobileMetrics.closeW}x${mobileMetrics.closeH}`);
+      assert.ok(mobileMetrics.rowH >= 43.5, `mobile dir row must be >=44px tall, got ${mobileMetrics.rowH}`);
+      assert.ok(mobileMetrics.filterFontPx >= 16, `mobile filter input must be >=16px to prevent iOS zoom, got ${mobileMetrics.filterFontPx}`);
+      assert.deepEqual(errors, [], `${ENGINE} mobile drawer errors`);
+      await context.close();
+    }
+
+    // 6. 2-pane Desktop Workspace auto-docking opposite clicked pane + header Files toggle + phone full-screen sheet.
     {
       await control({
         reset: true,
@@ -406,7 +593,6 @@ async function main() {
 
       const beforeWsResizes = (await snap()).attachments.reduce((acc, a) => acc + a.resizes, 0);
 
-      // Click path in LEFT pane -> auto-docks RIGHT
       const leftPt = await page.evaluate(() => {
         const cell = document.querySelectorAll(".ws-cell")[0];
         const rowEl = [...cell.querySelectorAll(".xterm-rows > div")].find((el) => (el.textContent || "").includes("/srv/repo/src/app.ts:3"));
@@ -431,7 +617,6 @@ async function main() {
       assert.equal(await page.locator(".ws-cell .persea-file-drawer").count(), 0, "drawer must NEVER mount inside .ws-cell");
       assert.equal(await page.locator(".ws-cell .persea-unified-files").count(), 0, "workspace cells must not duplicate per-pane Files button");
 
-      // Close via header Files button, then click path in RIGHT pane -> auto-docks LEFT!
       await page.locator(".ws-workspace-files").click();
       await drawer.waitFor({ state: "hidden" });
 
@@ -455,7 +640,6 @@ async function main() {
       await drawer.waitFor({ state: "visible" });
       assert.equal(await drawer.getAttribute("data-side"), "left", "clicking right pane should auto-dock drawer on left");
 
-      // Narrow phone viewport switches drawer cleanly to full-screen width.
       await page.setViewportSize({ width: 390, height: 844 });
       const phoneBox = await drawer.boundingBox();
       assert.equal(Math.round(phoneBox.width), 390, "mobile viewport must render full-width drawer sheet");

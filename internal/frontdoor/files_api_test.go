@@ -153,6 +153,39 @@ func TestFilesAPIEndToEndSecurityAndStreaming(t *testing.T) {
 		t.Fatalf("png raw=%d ct=%s", pngResp.Code, pngResp.Header().Get("Content-Type"))
 	}
 
+	// Verified %PDF- supports inline_pdf=1 with strict frame-ancestors 'self';
+	// non-PDF (e.g. HTML) requesting inline_pdf=1 MUST still force attachment!
+	pdfPath := filepath.Join(rootDir, "spec.pdf")
+	pdfBytes := []byte("%PDF-1.4\n1 0 obj<<>>endobj\n%%EOF\n")
+	if err := os.WriteFile(pdfPath, pdfBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	pdfStatResp := ergoRequest(t, s, http.MethodGet, "http://localhost/api/files/stat?realm=r&path="+url.QueryEscape(pdfPath), "", nil, func(r *http.Request) {
+		r.Header.Set("Sec-Fetch-Site", "same-origin")
+	})
+	if pdfStatResp.Code != http.StatusOK || !strings.Contains(pdfStatResp.Body.String(), `"sniffed_mime":"application/pdf"`) {
+		t.Fatalf("pdf stat=%d body=%s", pdfStatResp.Code, pdfStatResp.Body.String())
+	}
+	pdfResp := ergoRequest(t, s, http.MethodGet, "http://localhost/api/files/raw?realm=r&inline_pdf=1&path="+url.QueryEscape(pdfPath), "", nil, func(r *http.Request) {
+		r.Header.Set("Sec-Fetch-Site", "same-origin")
+	})
+	if pdfResp.Code != http.StatusOK ||
+		pdfResp.Header().Get("Content-Type") != "application/pdf" ||
+		!strings.HasPrefix(pdfResp.Header().Get("Content-Disposition"), "inline;") ||
+		pdfResp.Header().Get("Content-Security-Policy") != "default-src 'none'; frame-ancestors 'self'; object-src 'self'" ||
+		!bytes.Equal(pdfResp.Body.Bytes(), pdfBytes) {
+		t.Fatalf("pdf inline=%d headers=%v", pdfResp.Code, pdfResp.Header())
+	}
+	htmlSpoofPDF := ergoRequest(t, s, http.MethodGet, "http://localhost/api/files/raw?realm=r&inline_pdf=1&path="+url.QueryEscape(htmlPath), "", nil, func(r *http.Request) {
+		r.Header.Set("Sec-Fetch-Site", "same-origin")
+	})
+	if htmlSpoofPDF.Code != http.StatusOK ||
+		htmlSpoofPDF.Header().Get("Content-Type") != "application/octet-stream" ||
+		!strings.HasPrefix(htmlSpoofPDF.Header().Get("Content-Disposition"), "attachment;") ||
+		htmlSpoofPDF.Header().Get("Content-Security-Policy") != "default-src 'none'; sandbox" {
+		t.Fatalf("html with inline_pdf=1 must stay sandboxed attachment: code=%d headers=%v", htmlSpoofPDF.Code, htmlSpoofPDF.Header())
+	}
+
 	for _, activePath := range []string{svgPath, htmlPath} {
 		// Direct /raw visit without inline_text=1 MUST force octet-stream + attachment + sandbox CSP!
 		res := ergoRequest(t, s, http.MethodGet, "http://localhost/api/files/raw?realm=r&path="+url.QueryEscape(activePath), "", nil, func(r *http.Request) {

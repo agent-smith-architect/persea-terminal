@@ -181,14 +181,17 @@ type FileRootInfo struct {
 }
 
 type FileStatInfo struct {
-	RootLabel string `json:"root_label"`
-	RootPath  string `json:"root_path"`
-	Path      string `json:"path"`
-	RelPath   string `json:"rel_path"`
-	Name      string `json:"name"`
-	Kind      string `json:"kind"`
-	Size      int64  `json:"size"`
-	ModTime   string `json:"mod_time,omitempty"`
+	RootLabel      string `json:"root_label"`
+	RootPath       string `json:"root_path"`
+	Path           string `json:"path"`
+	RelPath        string `json:"rel_path"`
+	Name           string `json:"name"`
+	Kind           string `json:"kind"`
+	Size           int64  `json:"size"`
+	ModTime        string `json:"mod_time,omitempty"`
+	SniffedMIME    string `json:"sniffed_mime,omitempty"`
+	IsBinary       bool   `json:"is_binary,omitempty"`
+	MaxInlineBytes int64  `json:"max_inline_bytes,omitempty"`
 }
 
 type FileListEntry struct {
