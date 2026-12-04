@@ -418,7 +418,7 @@ export class UsageGaugeWidget {
     meter.value = 0;
     meter.setAttribute("aria-hidden", "true");
 
-    const pillLabel = el("span", "persea-usage-pill__label", "Usage");
+    const pillLabel = el("span", "persea-usage-pill__label", "Quota");
     trigger.append(meter, pillLabel);
 
     const popover = el("section", "persea-usage-popover");
@@ -715,13 +715,15 @@ export class UsageGaugeWidget {
           const right = el("span", "persea-usage-win__values");
           right.append(el("strong", "persea-usage-win__pct", `${formatPct(shownPct)}${suffix}`));
           if (pace && Math.abs(pace.deltaPct) >= 3) {
-            const roundedDelta = Math.round(pace.deltaPct);
-            const deltaText = roundedDelta > 0 ? `+${roundedDelta}%` : `${roundedDelta}%`;
+            const signedDelta = Math.round(displayMode === "remaining" ? pace.deltaPct : -pace.deltaPct);
+            const deltaText = signedDelta > 0 ? `+${signedDelta}%` : `${signedDelta}%`;
+            const expectedVal = displayMode === "remaining" ? pace.expectedRemainingPct : (100 - pace.expectedRemainingPct);
+            const metricWord = displayMode === "remaining" ? "left" : "used";
             const paceTag = el("span", "persea-usage-win__pace", ` ${deltaText}`);
             paceTag.dataset.paceStatus = pace.status;
             paceTag.title = pace.status === "behind"
-              ? `Burning faster than steady pace (${formatPct(win.remainingPct)} left vs ${formatPct(pace.expectedRemainingPct)} expected)`
-              : `Reserve vs steady pace (${formatPct(win.remainingPct)} left vs ${formatPct(pace.expectedRemainingPct)} expected)`;
+              ? `Burning faster than steady pace (${formatPct(shownPct)} ${metricWord} vs ${formatPct(expectedVal)} expected)`
+              : `Reserve vs steady pace (${formatPct(shownPct)} ${metricWord} vs ${formatPct(expectedVal)} expected)`;
             right.append(paceTag);
           }
           const resetText = formatResetCountdown(win.resetsAt, win.resetsIn, nowMs);
@@ -759,11 +761,15 @@ export class UsageGaugeWidget {
             svg.append(line);
             track.append(svg);
             track.dataset.paceStatus = pace.status;
+            const expectedVal = displayMode === "remaining" ? pace.expectedRemainingPct : (100 - pace.expectedRemainingPct);
+            const metricWord = displayMode === "remaining" ? "left" : "used";
+            const signedDelta = Math.round(displayMode === "remaining" ? pace.deltaPct : -pace.deltaPct);
+            const signedStr = signedDelta > 0 ? `+${signedDelta}%` : `${signedDelta}%`;
             track.title = pace.status === "behind"
-              ? `Pace marker: ${formatPct(pace.expectedRemainingPct)} expected left · ${formatPct(win.remainingPct)} actual (${Math.round(pace.deltaPct)}% vs steady pace)`
+              ? `Pace marker: ${formatPct(expectedVal)} expected ${metricWord} · ${formatPct(shownPct)} actual (${signedStr} vs steady pace)`
               : pace.status === "ahead"
-                ? `Pace marker: ${formatPct(pace.expectedRemainingPct)} expected left · ${formatPct(win.remainingPct)} actual (+${Math.round(pace.deltaPct)}% reserve)`
-                : `On steady pace (${formatPct(pace.expectedRemainingPct)} expected left)`;
+                ? `Pace marker: ${formatPct(expectedVal)} expected ${metricWord} · ${formatPct(shownPct)} actual (${signedStr} reserve)`
+                : `On steady pace (${formatPct(expectedVal)} expected ${metricWord})`;
           }
 
           item.append(meta, track);

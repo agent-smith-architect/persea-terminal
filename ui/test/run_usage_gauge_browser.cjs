@@ -142,9 +142,43 @@ async function main() {
       assert.ok(cardsText.includes("stale") && cardsText.includes("awaiting refresh"), `popover missing stale reason tag: ${cardsText}`);
       assert.ok(await page.locator(".persea-usage-pace-line").count() >= 3, "fresh windows with resets_at must render SVG pace marker lines");
       assert.ok(await page.locator('.persea-usage-pace-line[data-pace-status="behind"]').count() >= 1, "behind-pace window must mark pace line behind");
+      // Verify vendor progress-bar tone selectors are parsed (never dropped by combined vendor selectors) in Chromium & WebKit!
+      const parsedProgressRules = await page.evaluate(() => {
+        const rules = [];
+        for (const sheet of document.styleSheets) {
+          let list;
+          try { list = sheet.cssRules; } catch { continue; }
+          for (const rule of list) {
+            const text = rule.cssText || "";
+            if (text.includes("webkit-progress-value")) rules.push(text);
+          }
+        }
+        return rules;
+      });
+      assert.ok(
+        parsedProgressRules.some((r) => r.includes('persea-usage-win__bar[data-usage-tone="warn"]') && r.includes("webkit-progress-value")),
+        `warn window progress rule must be parsed by ${ENGINE}, got: ${JSON.stringify(parsedProgressRules)}`,
+      );
+      assert.ok(
+        parsedProgressRules.some((r) => r.includes('persea-usage-win__bar[data-usage-tone="high"]') && r.includes("webkit-progress-value")),
+        `high window progress rule must be parsed by ${ENGINE}, got: ${JSON.stringify(parsedProgressRules)}`,
+      );
+      assert.ok(
+        parsedProgressRules.some((r) => r.includes('persea-usage-pill[data-usage-tone="warn"]') && r.includes("webkit-progress-value")),
+        `warn pill progress rule must be parsed by ${ENGINE}, got: ${JSON.stringify(parsedProgressRules)}`,
+      );
+
+      // Switch to Quota used mode briefly -> verify delta sign flips to positive over-pace (+26%) and revert to remaining.
+      await page.locator('.persea-usage-popover__icon-btn[aria-label="Customize visible agents"]').click();
+      await page.locator(".persea-usage-config__display").selectOption("used");
+      await page.locator(".persea-usage-config__done").click();
+      await page.waitForFunction(() => document.querySelector(".persea-usage-pill__label")?.textContent === "76%");
+      const usedText = await popover.textContent();
+      assert.ok(usedText.includes("76% used") && usedText.includes("+26%"), `used mode must show +26% over-pace delta: ${usedText}`);
+      await page.locator('.persea-usage-popover__icon-btn[aria-label="Customize visible agents"]').click();
+      await page.locator(".persea-usage-config__display").selectOption("remaining");
 
       // Customize: pin Codex + hide Cursor, then reload and verify persistence (Codex 55% remaining).
-      await page.locator('.persea-usage-popover__icon-btn[aria-label="Customize visible agents"]').click();
       await page.locator(".persea-usage-config__select").first().selectOption("codex");
       const cursorBox = page.locator('.persea-usage-config__check:has-text("Cursor") input[type="checkbox"]');
       await cursorBox.uncheck();

@@ -52,6 +52,21 @@ func requireSameOriginFetchSite(w http.ResponseWriter, r *http.Request) bool {
 	return true
 }
 
+func requireFileRawFetchSite(w http.ResponseWriter, r *http.Request) bool {
+	sfs := strings.TrimSpace(r.Header.Get("Sec-Fetch-Site"))
+	if sfs == "" || sfs == "same-origin" {
+		return true
+	}
+	// Allow direct user-initiated top-level navigation (e.g., reloading an
+	// opened PDF tab or bookmarking a download URL) while still refusing
+	// cross-site, same-site, and non-navigate subresource requests.
+	if sfs == "none" && strings.TrimSpace(r.Header.Get("Sec-Fetch-Mode")) == "navigate" {
+		return true
+	}
+	http.Error(w, "cross-site file request refused", http.StatusForbidden)
+	return false
+}
+
 func (s *Server) dialFileBroker(ctx context.Context, realm config.Realm, req proto.Control) (net.Conn, error) {
 	conn, err := dialContext(ctx, realm.Socket, realm.BrokerUID)
 	if err != nil {
@@ -173,7 +188,7 @@ func (s *Server) getFileRoots(w http.ResponseWriter, r *http.Request) {
 	if _, ok := s.preferencesIdentity(w, r); !ok {
 		return
 	}
-	if !requireSameOriginFetchSite(w, r) {
+	if !requireFileRawFetchSite(w, r) {
 		return
 	}
 	if !singleAllowedQuery(r, map[string]bool{"realm": true}) {
@@ -230,7 +245,7 @@ func (s *Server) getFileStat(w http.ResponseWriter, r *http.Request) {
 	if _, ok := s.preferencesIdentity(w, r); !ok {
 		return
 	}
-	if !requireSameOriginFetchSite(w, r) {
+	if !requireFileRawFetchSite(w, r) {
 		return
 	}
 	if !singleAllowedQuery(r, map[string]bool{"realm": true, "path": true}) {
@@ -284,7 +299,7 @@ func (s *Server) getFileList(w http.ResponseWriter, r *http.Request) {
 	if _, ok := s.preferencesIdentity(w, r); !ok {
 		return
 	}
-	if !requireSameOriginFetchSite(w, r) {
+	if !requireFileRawFetchSite(w, r) {
 		return
 	}
 	if !singleAllowedQuery(r, map[string]bool{"realm": true, "path": true}) {
@@ -365,7 +380,7 @@ func (s *Server) getFileRaw(w http.ResponseWriter, r *http.Request) {
 	if _, ok := s.preferencesIdentity(w, r); !ok {
 		return
 	}
-	if !requireSameOriginFetchSite(w, r) {
+	if !requireFileRawFetchSite(w, r) {
 		return
 	}
 	if !singleAllowedQuery(r, map[string]bool{
@@ -427,7 +442,7 @@ func (s *Server) getFileRaw(w http.ResponseWriter, r *http.Request) {
 	}
 
 	timeout := fileBrowserRPCTimeout
-	if download || inlinePDF {
+	if download || inlinePDF || !inlineText {
 		timeout = fileBrowserDownloadTimeout
 		rc := http.NewResponseController(w)
 		_ = rc.SetWriteDeadline(time.Now().Add(timeout))

@@ -4,6 +4,19 @@ Notable user-facing changes are recorded here. Releases use [Semantic Versioning
 
 ## Unreleased
 
+## 0.1.49 — 2026-12-04
+
+### Fixed
+
+- **Usage gauge tone bars, pace-delta sign in Used mode, and popover layout (`usage_gauge.css`, `usage_gauge.ts`):**
+  - Split combined `::-webkit-progress-value, ::-moz-progress-bar` selectors into separate rules so Chromium and WebKit reliably render `ok` (emerald), `warn` (amber), `high` (red), and `muted` tones on both the header pill meter and window bars.
+  - Corrected the signed pace delta and hover tooltip when Display is switched to **Quota used** (`+26%` over-pace vs `expected used`, matching `-26%` vs `expected left` in the default **Quota remaining** mode).
+  - Increased popover height headroom (`620px` max, compact card spacing) and completed Rosé Pine Dawn light-theme contrast (`color-scheme`, plan/stale badges, and Customize controls).
+- **File preview direct-tab PDF reloads, large-image write deadlines, and mobile header height (`files_api.go`, `file_browser.css`):**
+  - Allowed direct user-initiated top-level navigation (`Sec-Fetch-Site: none` with `Sec-Fetch-Mode: navigate`) on `GET /api/files/raw` so refreshing an opened **Open PDF ↗** tab or download link succeeds while still blocking cross-site, same-site, and non-navigate requests.
+  - Extended RPC and HTTP write deadlines on `GET /api/files/raw` for inline raster images (up to `25 MiB`) so large images stream cleanly over slow links.
+  - Kept the mobile (`< 720px`) file preview top bar and action strip single-row horizontally scrollable (preserving `>= 44px` touch targets while cutting mobile header height in half) and set explicit `color-scheme` for light/dark native controls.
+
 ## 0.1.48 — 2026-12-04
 
 ### Added
