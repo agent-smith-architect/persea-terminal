@@ -1,0 +1,736 @@
+import "./usage_gauge.css";
+import { boundedFetch } from "./bounded_fetch";
+
+export type UsageWindow = Readonly<{
+  id: string;
+  label: string;
+  group?: string;
+  usedPct: number;
+  resetsAt?: string;
+  resetsIn?: string;
+}>;
+
+export type UsageProviderStatus = "ok" | "unauthenticated" | "unavailable" | "error";
+
+export type UsageProvider = Readonly<{
+  id: string;
+  label: string;
+  status: UsageProviderStatus;
+  plan?: string;
+  updatedAt?: string;
+  stale: boolean;
+  limitReached?: boolean;
+  reason?: string;
+  windows: readonly UsageWindow[];
+}>;
+
+export type UsageSnapshot = Readonly<{
+  enabled: boolean;
+  generatedAt?: string;
+  providers: readonly UsageProvider[];
+}>;
+
+export type UsageGaugePrefs = Readonly<{
+  hiddenIds: readonly string[];
+  order: readonly string[];
+  /** `"peak"` shows the highest active usage across visible providers; otherwise a provider id. */
+  summaryMode: string;
+}>;
+
+export const USAGE_GAUGE_STORAGE_KEY = "persea-usage-gauge-prefs-v1";
+const POLL_INTERVAL_MS = 120_000;
+const OPEN_STALE_REFRESH_MS = 30_000;
+let widgetSerial = 0;
+
+const DEFAULT_PREFS: UsageGaugePrefs = Object.freeze({
+  hiddenIds: Object.freeze([]),
+  order: Object.freeze([]),
+  summaryMode: "peak",
+});
+
+function isSafeId(value: unknown): value is string {
+  return typeof value === "string" && /^[a-z0-9][a-z0-9_-]{0,31}$/.test(value);
+}
+
+export function readUsageGaugePrefs(storage: Pick<Storage, "getItem"> | undefined): UsageGaugePrefs {
+  if (!storage) return DEFAULT_PREFS;
+  let raw: string | null;
+  try { raw = storage.getItem(USAGE_GAUGE_STORAGE_KEY); } catch { return DEFAULT_PREFS; }
+  if (!raw) return DEFAULT_PREFS;
+  let parsed: unknown;
+  try { parsed = JSON.parse(raw); } catch { return DEFAULT_PREFS; }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return DEFAULT_PREFS;
+  const obj = parsed as Record<string, unknown>;
+  const hiddenIds = Array.isArray(obj.hiddenIds)
+    ? Array.from(new Set(obj.hiddenIds.filter(isSafeId))).slice(0, 32)
+    : [];
+  const order = Array.isArray(obj.order)
+    ? Array.from(new Set(obj.order.filter(isSafeId))).slice(0, 32)
+    : [];
+  const summaryMode = obj.summaryMode === "peak" || isSafeId(obj.summaryMode) ? obj.summaryMode : "peak";
+  return Object.freeze({
+    hiddenIds: Object.freeze(hiddenIds),
+    order: Object.freeze(order),
+    summaryMode,
+  });
+}
+
+export function writeUsageGaugePrefs(storage: Pick<Storage, "setItem" | "removeItem"> | undefined, prefs: UsageGaugePrefs): void {
+  if (!storage) return;
+  try {
+    storage.setItem(USAGE_GAUGE_STORAGE_KEY, JSON.stringify({
+      hiddenIds: prefs.hiddenIds,
+      order: prefs.order,
+      summaryMode: prefs.summaryMode,
+    }));
+  } catch { /* degrade cleanly when storage is unavailable */ }
+}
+
+export function parseUsageSnapshot(raw: unknown): UsageSnapshot | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const obj = raw as Record<string, unknown>;
+  if (typeof obj.enabled !== "boolean") return undefined;
+  const rawProviders = Array.isArray(obj.providers) ? obj.providers : [];
+  const providers: UsageProvider[] = [];
+  for (const item of rawProviders) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const rec = item as Record<string, unknown>;
+    if (!isSafeId(rec.id)) continue;
+    const label = typeof rec.label === "string" && rec.label.trim() ? rec.label.trim().slice(0, 32) : rec.id;
+    const rawStatus = rec.status;
+    const status: UsageProviderStatus = rawStatus === "ok" || rawStatus === "unauthenticated" || rawStatus === "unavailable" || rawStatus === "error"
+      ? rawStatus
+      : "error";
+    const windows: UsageWindow[] = [];
+    if (Array.isArray(rec.windows)) {
+      for (const w of rec.windows) {
+        if (!w || typeof w !== "object" || Array.isArray(w)) continue;
+        const wRec = w as Record<string, unknown>;
+        if (typeof wRec.used_pct !== "number" || !Number.isFinite(wRec.used_pct)) continue;
+        const clamped = Math.max(0, Math.min(100, Math.round(wRec.used_pct * 10) / 10));
+        windows.push(Object.freeze({
+          id: typeof wRec.id === "string" && wRec.id ? wRec.id.slice(0, 32) : "window",
+          label: typeof wRec.label === "string" && wRec.label.trim() ? wRec.label.trim().slice(0, 40) : "Quota",
+          ...(typeof wRec.group === "string" && wRec.group.trim() ? { group: wRec.group.trim().slice(0, 40) } : {}),
+          usedPct: clamped,
+          ...(typeof wRec.resets_at === "string" && wRec.resets_at.trim() ? { resetsAt: wRec.resets_at.trim() } : {}),
+          ...(typeof wRec.resets_in === "string" && wRec.resets_in.trim() ? { resetsIn: wRec.resets_in.trim().slice(0, 24) } : {}),
+        }));
+      }
+    }
+    providers.push(Object.freeze({
+      id: rec.id,
+      label,
+      status,
+      ...(typeof rec.plan === "string" && rec.plan.trim() ? { plan: rec.plan.trim().slice(0, 24) } : {}),
+      ...(typeof rec.updated_at === "string" && rec.updated_at.trim() ? { updatedAt: rec.updated_at.trim() } : {}),
+      stale: rec.stale === true,
+      ...(rec.limit_reached === true ? { limitReached: true } : {}),
+      ...(typeof rec.reason === "string" && rec.reason.trim() ? { reason: rec.reason.trim().slice(0, 32) } : {}),
+      windows: Object.freeze(windows),
+    }));
+  }
+  return Object.freeze({
+    enabled: obj.enabled,
+    ...(typeof obj.generated_at === "string" ? { generatedAt: obj.generated_at } : {}),
+    providers: Object.freeze(providers),
+  });
+}
+
+export function orderUsageProviders(providers: readonly UsageProvider[], order: readonly string[]): readonly UsageProvider[] {
+  const rank = new Map<string, number>();
+  order.forEach((id, index) => rank.set(id, index));
+  return Object.freeze([...providers].sort((a, b) => {
+    const ra = rank.get(a.id);
+    const rb = rank.get(b.id);
+    if (ra !== undefined && rb !== undefined) return ra - rb;
+    if (ra !== undefined) return -1;
+    if (rb !== undefined) return 1;
+    return a.label.localeCompare(b.label);
+  }));
+}
+
+export function usageTone(pct: number): "ok" | "warn" | "high" {
+  if (pct >= 90) return "high";
+  if (pct >= 70) return "warn";
+  return "ok";
+}
+
+export function formatPct(pct: number): string {
+  const rounded = Math.round(pct);
+  return `${Math.max(0, Math.min(100, rounded))}%`;
+}
+
+export function formatResetCountdown(resetsAt: string | undefined, fallbackResetsIn: string | undefined, nowMs = Date.now()): string {
+  if (resetsAt) {
+    const targetMs = Date.parse(resetsAt);
+    if (Number.isFinite(targetMs)) {
+      const diffSec = Math.floor((targetMs - nowMs) / 1000);
+      if (diffSec <= 0) return "resets soon";
+      const days = Math.floor(diffSec / 86400);
+      const hours = Math.floor((diffSec % 86400) / 3600);
+      const mins = Math.floor((diffSec % 3600) / 60);
+      if (days > 0) return `${days}d ${hours}h`;
+      if (hours > 0) return `${hours}h ${String(mins).padStart(2, "0")}m`;
+      return `${Math.max(1, mins)}m`;
+    }
+  }
+  return fallbackResetsIn || "";
+}
+
+export function formatRelativeAge(iso: string | undefined, nowMs = Date.now()): string {
+  if (!iso) return "";
+  const ts = Date.parse(iso);
+  if (!Number.isFinite(ts)) return "";
+  const diffSec = Math.max(0, Math.floor((nowMs - ts) / 1000));
+  if (diffSec < 60) return "just now";
+  const mins = Math.floor(diffSec / 60);
+  if (mins < 60) return `${mins}m ago`;
+  const hours = Math.floor(mins / 60);
+  if (hours < 24) return `${hours}h ago`;
+  return `${Math.floor(hours / 24)}d ago`;
+}
+
+function statusCopy(provider: UsageProvider): string {
+  if (provider.status === "unauthenticated") {
+    return provider.reason === "session_expired" ? "Session expired" : "Not signed in";
+  }
+  if (provider.status === "unavailable") {
+    return provider.reason === "cli_not_found" ? "CLI unavailable" : "Unavailable";
+  }
+  if (provider.reason === "rate_limited") return "Rate limited";
+  return "Unavailable";
+}
+
+export type PillSummary = Readonly<{
+  label: string;
+  pct?: number;
+  tone: "ok" | "warn" | "high" | "muted";
+  ariaLabel: string;
+}>;
+
+export function computePillSummary(providers: readonly UsageProvider[], prefs: UsageGaugePrefs): PillSummary {
+  const hidden = new Set(prefs.hiddenIds);
+  const visible = orderUsageProviders(providers, prefs.order).filter((p) => !hidden.has(p.id));
+  const okWithWindows = visible.filter((p) => p.status === "ok" && p.windows.length > 0);
+  if (okWithWindows.length === 0) {
+    return Object.freeze({
+      label: "Usage",
+      tone: "muted",
+      ariaLabel: "Agent usage — no active readings. Open usage details",
+    });
+  }
+
+  const peakWindowOf = (p: UsageProvider): UsageWindow =>
+    p.windows.reduce((best, cur) => (cur.usedPct > best.usedPct ? cur : best), p.windows[0]!);
+
+  if (prefs.summaryMode !== "peak") {
+    const pinned = okWithWindows.find((p) => p.id === prefs.summaryMode);
+    if (pinned) {
+      const top = peakWindowOf(pinned);
+      const tone = pinned.stale ? "muted" : usageTone(top.usedPct);
+      const short = pinned.label.length > 6 ? pinned.label.slice(0, 6) : pinned.label;
+      return Object.freeze({
+        label: `${short} ${formatPct(top.usedPct)}`,
+        pct: top.usedPct,
+        tone,
+        ariaLabel: `Agent usage — ${pinned.label} ${top.label} ${formatPct(top.usedPct)} used${pinned.stale ? " (stale)" : ""}. Open usage details`,
+      });
+    }
+  }
+
+  let bestProvider = okWithWindows[0]!;
+  let bestWindow = peakWindowOf(bestProvider);
+  for (const candidate of okWithWindows.slice(1)) {
+    const win = peakWindowOf(candidate);
+    if (win.usedPct > bestWindow.usedPct) {
+      bestProvider = candidate;
+      bestWindow = win;
+    }
+  }
+  const tone = bestProvider.stale ? "muted" : usageTone(bestWindow.usedPct);
+  return Object.freeze({
+    label: formatPct(bestWindow.usedPct),
+    pct: bestWindow.usedPct,
+    tone,
+    ariaLabel: `Agent usage — highest ${bestProvider.label} ${bestWindow.label} ${formatPct(bestWindow.usedPct)} used${bestProvider.stale ? " (stale)" : ""}. Open usage details`,
+  });
+}
+
+function el<K extends keyof HTMLElementTagNameMap>(tag: K, className?: string, text?: string): HTMLElementTagNameMap[K] {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined) node.textContent = text;
+  return node;
+}
+
+export type UsageGaugeWidgetOptions = Readonly<{
+  variant: "dashboard" | "workspace";
+  win?: Window;
+  fetch?: typeof boundedFetch;
+  onLayoutChanged?: () => void;
+}>;
+
+/**
+ * Minimalistic, provider-agnostic agent usage gauge pill + top-layer popover.
+ * Uses native `popover="auto"` and CSS Anchor Positioning (progressively
+ * enhanced with clean fixed fallback when anchor positioning is absent) plus
+ * native `<progress>` bars so zero inline styles are ever emitted (CSP-safe).
+ */
+export class UsageGaugeWidget {
+  readonly element: HTMLDivElement;
+  readonly trigger: HTMLButtonElement;
+  readonly popover: HTMLElement;
+
+  private readonly win: Window;
+  private readonly fetchImpl: typeof boundedFetch;
+  private readonly meter: HTMLProgressElement;
+  private readonly pillLabel: HTMLSpanElement;
+  private readonly subtitle: HTMLSpanElement;
+  private readonly refreshBtn: HTMLButtonElement;
+  private readonly customizeBtn: HTMLButtonElement;
+  private readonly body: HTMLDivElement;
+  private readonly nativePopover: boolean;
+
+  private snapshot?: UsageSnapshot;
+  private prefs: UsageGaugePrefs;
+  private customizing = false;
+  private loading = false;
+  private lastFetchAt = 0;
+  private disposed = false;
+  private fallbackOpen = false;
+  private pollTimer?: number;
+  private readonly cleanup: Array<() => void> = [];
+
+  constructor(private readonly options: UsageGaugeWidgetOptions) {
+    const win = options.win ?? window;
+    this.win = win;
+    this.fetchImpl = options.fetch ?? boundedFetch;
+    this.prefs = readUsageGaugePrefs(this.storage());
+    this.nativePopover = typeof HTMLElement !== "undefined" && Object.hasOwn(HTMLElement.prototype, "popover");
+
+    const id = `persea-usage-popover-${++widgetSerial}`;
+    const wrapper = el("div", `persea-usage-gauge persea-usage-gauge--${options.variant}`);
+
+    const trigger = el("button", "persea-usage-pill");
+    trigger.type = "button";
+    trigger.dataset.usageTone = "muted";
+    trigger.setAttribute("aria-expanded", "false");
+    trigger.setAttribute("aria-controls", id);
+    if (this.nativePopover) {
+      trigger.setAttribute("popovertarget", id);
+    }
+
+    const meter = document.createElement("progress");
+    meter.className = "persea-usage-pill__meter";
+    meter.max = 100;
+    meter.value = 0;
+    meter.setAttribute("aria-hidden", "true");
+
+    const pillLabel = el("span", "persea-usage-pill__label", "Usage");
+    trigger.append(meter, pillLabel);
+
+    const popover = el("section", "persea-usage-popover");
+    popover.id = id;
+    popover.tabIndex = -1;
+    popover.setAttribute("aria-label", "Agent usage");
+    if (this.nativePopover) {
+      popover.setAttribute("popover", "auto");
+    } else {
+      popover.hidden = true;
+    }
+
+    const head = el("header", "persea-usage-popover__head");
+    const titleGroup = el("div", "persea-usage-popover__titles");
+    const heading = el("h2", "persea-usage-popover__title", "Agent usage");
+    const subtitle = el("span", "persea-usage-popover__sub", "Loading…");
+    titleGroup.append(heading, subtitle);
+
+    const headActions = el("div", "persea-usage-popover__actions");
+    const refreshBtn = el("button", "persea-usage-popover__icon-btn", "↻");
+    refreshBtn.type = "button";
+    refreshBtn.title = "Refresh usage";
+    refreshBtn.setAttribute("aria-label", "Refresh agent usage");
+
+    const customizeBtn = el("button", "persea-usage-popover__icon-btn", "⚙");
+    customizeBtn.type = "button";
+    customizeBtn.title = "Customize visible agents";
+    customizeBtn.setAttribute("aria-label", "Customize visible agents");
+    customizeBtn.setAttribute("aria-pressed", "false");
+
+    headActions.append(refreshBtn, customizeBtn);
+    head.append(titleGroup, headActions);
+
+    const body = el("div", "persea-usage-popover__body");
+    popover.append(head, body);
+    wrapper.append(trigger, popover);
+
+    this.element = wrapper;
+    this.trigger = trigger;
+    this.popover = popover;
+    this.meter = meter;
+    this.pillLabel = pillLabel;
+    this.subtitle = subtitle;
+    this.refreshBtn = refreshBtn;
+    this.customizeBtn = customizeBtn;
+    this.body = body;
+
+    const onRefreshClick = (event: MouseEvent) => {
+      if (!event.isTrusted || this.disposed) return;
+      event.stopPropagation();
+      void this.refresh(true);
+    };
+    const onCustomizeClick = (event: MouseEvent) => {
+      if (!event.isTrusted || this.disposed) return;
+      event.stopPropagation();
+      this.customizing = !this.customizing;
+      this.customizeBtn.setAttribute("aria-pressed", String(this.customizing));
+      this.renderBody();
+    };
+    refreshBtn.addEventListener("click", onRefreshClick);
+    customizeBtn.addEventListener("click", onCustomizeClick);
+    this.cleanup.push(
+      () => refreshBtn.removeEventListener("click", onRefreshClick),
+      () => customizeBtn.removeEventListener("click", onCustomizeClick),
+    );
+
+    if (this.nativePopover) {
+      const onToggle = (event: Event) => {
+        const nextOpen = (event as Event & { newState?: string }).newState === "open";
+        this.trigger.setAttribute("aria-expanded", String(nextOpen));
+        if (nextOpen) {
+          this.renderBody();
+          const active = this.win.document.activeElement;
+          if (!active || !this.element.contains(active)) {
+            this.popover.focus({ preventScroll: true });
+          }
+          if (Date.now() - this.lastFetchAt >= OPEN_STALE_REFRESH_MS) {
+            void this.refresh(false);
+          }
+        } else {
+          this.customizing = false;
+          this.customizeBtn.setAttribute("aria-pressed", "false");
+        }
+      };
+      popover.addEventListener("toggle", onToggle);
+      this.cleanup.push(() => popover.removeEventListener("toggle", onToggle));
+    } else {
+      const onTriggerClick = (event: MouseEvent) => {
+        if (!event.isTrusted || this.disposed) return;
+        event.stopPropagation();
+        this.setFallbackOpen(!this.fallbackOpen);
+      };
+      const onDocPointerDown = (event: PointerEvent) => {
+        if (!this.fallbackOpen) return;
+        const target = event.target;
+        if (target instanceof Node && (this.popover.contains(target) || this.trigger.contains(target))) return;
+        this.setFallbackOpen(false);
+      };
+      const onKeyDown = (event: KeyboardEvent) => {
+        if (this.fallbackOpen && event.key === "Escape") {
+          event.stopPropagation();
+          this.setFallbackOpen(false);
+          this.trigger.focus({ preventScroll: true });
+        }
+      };
+      trigger.addEventListener("click", onTriggerClick);
+      win.document.addEventListener("pointerdown", onDocPointerDown, true);
+      win.document.addEventListener("keydown", onKeyDown, true);
+      this.cleanup.push(
+        () => trigger.removeEventListener("click", onTriggerClick),
+        () => win.document.removeEventListener("pointerdown", onDocPointerDown, true),
+        () => win.document.removeEventListener("keydown", onKeyDown, true),
+      );
+    }
+
+    const onVisibility = () => {
+      if (!this.disposed && win.document.visibilityState === "visible" && Date.now() - this.lastFetchAt >= POLL_INTERVAL_MS) {
+        void this.refresh(false);
+      }
+    };
+    win.document.addEventListener("visibilitychange", onVisibility);
+    this.cleanup.push(() => win.document.removeEventListener("visibilitychange", onVisibility));
+
+    this.pollTimer = win.setInterval(() => {
+      if (!this.disposed && win.document.visibilityState === "visible") {
+        void this.refresh(false);
+      }
+    }, POLL_INTERVAL_MS);
+
+    this.render();
+    void this.refresh(false);
+  }
+
+  private storage(): Storage | undefined {
+    try { return this.win.localStorage; } catch { return undefined; }
+  }
+
+  private setFallbackOpen(open: boolean): void {
+    this.fallbackOpen = open;
+    this.popover.hidden = !open;
+    this.trigger.setAttribute("aria-expanded", String(open));
+    if (open) {
+      this.renderBody();
+      const active = this.win.document.activeElement;
+      if (!active || !this.element.contains(active)) {
+        this.popover.focus({ preventScroll: true });
+      }
+      if (Date.now() - this.lastFetchAt >= OPEN_STALE_REFRESH_MS) {
+        void this.refresh(false);
+      }
+    } else {
+      this.customizing = false;
+      this.customizeBtn.setAttribute("aria-pressed", "false");
+    }
+  }
+
+  isOpen(): boolean {
+    if (this.disposed) return false;
+    if (this.nativePopover) {
+      try { return this.popover.matches(":popover-open"); } catch { return false; }
+    }
+    return this.fallbackOpen;
+  }
+
+  async refresh(manual: boolean): Promise<void> {
+    if (this.disposed || this.loading) return;
+    this.loading = true;
+    this.refreshBtn.disabled = true;
+    if (manual) this.subtitle.textContent = "Refreshing…";
+    try {
+      const resp = await this.fetchImpl("/api/usage", {
+        method: "GET",
+        cache: "no-store",
+        credentials: "same-origin",
+      });
+      if (this.disposed || !resp.ok) return;
+      const body: unknown = await resp.json();
+      const parsed = parseUsageSnapshot(body);
+      if (!parsed) return;
+      this.snapshot = parsed;
+      this.lastFetchAt = Date.now();
+      this.render();
+      this.options.onLayoutChanged?.();
+    } catch {
+      if (!this.disposed && !this.snapshot) {
+        this.subtitle.textContent = "Unavailable";
+      }
+    } finally {
+      this.loading = false;
+      if (!this.disposed) this.refreshBtn.disabled = false;
+    }
+  }
+
+  private updatePrefs(next: UsageGaugePrefs): void {
+    this.prefs = next;
+    writeUsageGaugePrefs(this.storage(), next);
+    this.render();
+    this.options.onLayoutChanged?.();
+  }
+
+  private render(): void {
+    const snap = this.snapshot;
+    if (snap && !snap.enabled) {
+      this.element.hidden = true;
+      return;
+    }
+    this.element.hidden = false;
+    const providers = snap?.providers ?? [];
+    const summary = computePillSummary(providers, this.prefs);
+    this.trigger.dataset.usageTone = summary.tone;
+    this.trigger.setAttribute("aria-label", summary.ariaLabel);
+    this.trigger.title = summary.ariaLabel;
+    this.pillLabel.textContent = summary.label;
+    this.meter.hidden = summary.pct === undefined;
+    if (summary.pct !== undefined) {
+      this.meter.value = summary.pct;
+    }
+    if (this.isOpen() || !snap) {
+      this.renderBody();
+    }
+  }
+
+  private renderBody(): void {
+    const snap = this.snapshot;
+    if (!snap) {
+      this.subtitle.textContent = this.loading ? "Loading…" : "Unavailable";
+      this.body.replaceChildren(el("p", "persea-usage-empty", this.loading ? "Checking agent usage…" : "Usage data unavailable right now."));
+      return;
+    }
+
+    const ordered = orderUsageProviders(snap.providers, this.prefs.order);
+    const freshest = ordered
+      .map((p) => p.updatedAt)
+      .filter((ts): ts is string => Boolean(ts))
+      .sort()
+      .at(-1);
+    this.subtitle.textContent = freshest ? `Updated ${formatRelativeAge(freshest)}` : "No recent snapshots";
+
+    if (this.customizing) {
+      this.renderCustomize(ordered);
+      return;
+    }
+
+    const hidden = new Set(this.prefs.hiddenIds);
+    const visible = ordered.filter((p) => !hidden.has(p.id));
+    if (visible.length === 0) {
+      const msg = ordered.length === 0
+        ? "No agent usage snapshots found yet."
+        : "All agents are hidden. Open ⚙ to choose which agents to show.";
+      this.body.replaceChildren(el("p", "persea-usage-empty", msg));
+      return;
+    }
+
+    const rows: HTMLElement[] = [];
+    const nowMs = Date.now();
+    for (const provider of visible) {
+      const card = el("div", "persea-usage-card");
+      card.dataset.usageProvider = provider.id;
+      card.dataset.usageStatus = provider.status;
+      if (provider.stale) card.dataset.usageStale = "true";
+
+      const top = el("div", "persea-usage-card__head");
+      const nameWrap = el("div", "persea-usage-card__name-wrap");
+      nameWrap.append(el("span", "persea-usage-card__name", provider.label));
+      if (provider.plan) {
+        nameWrap.append(el("span", "persea-usage-card__plan", provider.plan));
+      }
+      top.append(nameWrap);
+      if (provider.stale) {
+        const staleTag = el("span", "persea-usage-card__stale", provider.updatedAt ? `stale · ${formatRelativeAge(provider.updatedAt, nowMs)}` : "stale");
+        top.append(staleTag);
+      } else if (provider.updatedAt) {
+        top.append(el("span", "persea-usage-card__age", formatRelativeAge(provider.updatedAt, nowMs)));
+      }
+      card.append(top);
+
+      if (provider.status !== "ok" || provider.windows.length === 0) {
+        card.append(el("p", "persea-usage-card__status", statusCopy(provider)));
+      } else {
+        const list = el("div", "persea-usage-windows");
+        for (const win of provider.windows) {
+          const item = el("div", "persea-usage-win");
+          const meta = el("div", "persea-usage-win__meta");
+          meta.append(el("span", "persea-usage-win__label", win.label));
+          const right = el("span", "persea-usage-win__values");
+          right.append(el("strong", "persea-usage-win__pct", formatPct(win.usedPct)));
+          const resetText = formatResetCountdown(win.resetsAt, win.resetsIn, nowMs);
+          if (resetText) {
+            right.append(el("span", "persea-usage-win__reset", ` · ${resetText}`));
+          }
+          meta.append(right);
+          const bar = document.createElement("progress");
+          bar.className = "persea-usage-win__bar";
+          bar.dataset.usageTone = provider.stale ? "muted" : usageTone(win.usedPct);
+          bar.max = 100;
+          bar.value = win.usedPct;
+          bar.setAttribute("aria-label", `${provider.label} ${win.label}: ${formatPct(win.usedPct)} used`);
+          item.append(meta, bar);
+          list.append(item);
+        }
+        card.append(list);
+      }
+      rows.push(card);
+    }
+    this.body.replaceChildren(...rows);
+  }
+
+  private renderCustomize(ordered: readonly UsageProvider[]): void {
+    const wrap = el("div", "persea-usage-config");
+
+    const modeField = el("label", "persea-usage-config__field");
+    modeField.append(el("span", "persea-usage-config__label", "Header pill"));
+    const select = document.createElement("select");
+    select.className = "persea-usage-config__select";
+    const peakOpt = document.createElement("option");
+    peakOpt.value = "peak";
+    peakOpt.textContent = "Highest usage";
+    select.append(peakOpt);
+    for (const p of ordered) {
+      const opt = document.createElement("option");
+      opt.value = p.id;
+      opt.textContent = `Pin ${p.label}`;
+      select.append(opt);
+    }
+    select.value = ordered.some((p) => p.id === this.prefs.summaryMode) ? this.prefs.summaryMode : "peak";
+    select.addEventListener("change", () => {
+      this.updatePrefs(Object.freeze({ ...this.prefs, summaryMode: select.value }));
+    });
+    modeField.append(select);
+    wrap.append(modeField);
+
+    const list = el("div", "persea-usage-config__list");
+    const hidden = new Set(this.prefs.hiddenIds);
+    const currentOrder = ordered.map((p) => p.id);
+    ordered.forEach((p, idx) => {
+      const row = el("div", "persea-usage-config__row");
+      const checkLabel = el("label", "persea-usage-config__check");
+      const box = document.createElement("input");
+      box.type = "checkbox";
+      box.checked = !hidden.has(p.id);
+      box.addEventListener("change", () => {
+        const nextHidden = new Set(this.prefs.hiddenIds);
+        if (box.checked) nextHidden.delete(p.id);
+        else nextHidden.add(p.id);
+        this.updatePrefs(Object.freeze({ ...this.prefs, hiddenIds: Object.freeze([...nextHidden]) }));
+      });
+      checkLabel.append(box, el("span", undefined, p.label));
+
+      const moveWrap = el("div", "persea-usage-config__move");
+      const move = (delta: -1 | 1) => {
+        const swapIdx = idx + delta;
+        if (swapIdx < 0 || swapIdx >= currentOrder.length) return;
+        const nextOrder = [...currentOrder];
+        const tmp = nextOrder[idx]!;
+        nextOrder[idx] = nextOrder[swapIdx]!;
+        nextOrder[swapIdx] = tmp;
+        this.updatePrefs(Object.freeze({ ...this.prefs, order: Object.freeze(nextOrder) }));
+        this.renderBody();
+      };
+      const upBtn = el("button", "persea-usage-config__move-btn", "↑");
+      upBtn.type = "button";
+      upBtn.disabled = idx === 0;
+      upBtn.setAttribute("aria-label", `Move ${p.label} up`);
+      upBtn.addEventListener("click", () => move(-1));
+      const downBtn = el("button", "persea-usage-config__move-btn", "↓");
+      downBtn.type = "button";
+      downBtn.disabled = idx === ordered.length - 1;
+      downBtn.setAttribute("aria-label", `Move ${p.label} down`);
+      downBtn.addEventListener("click", () => move(1));
+      moveWrap.append(upBtn, downBtn);
+
+      row.append(checkLabel, moveWrap);
+      list.append(row);
+    });
+    wrap.append(list);
+
+    const footer = el("div", "persea-usage-config__footer");
+    const resetBtn = el("button", "persea-usage-config__reset", "Reset defaults");
+    resetBtn.type = "button";
+    resetBtn.addEventListener("click", () => {
+      this.updatePrefs(DEFAULT_PREFS);
+      this.renderBody();
+    });
+    const doneBtn = el("button", "persea-usage-config__done", "Done");
+    doneBtn.type = "button";
+    doneBtn.addEventListener("click", () => {
+      this.customizing = false;
+      this.customizeBtn.setAttribute("aria-pressed", "false");
+      this.renderBody();
+    });
+    footer.append(resetBtn, doneBtn);
+    wrap.append(footer);
+    this.body.replaceChildren(wrap);
+  }
+
+  dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    if (this.pollTimer !== undefined) {
+      this.win.clearInterval(this.pollTimer);
+      this.pollTimer = undefined;
+    }
+    for (const fn of this.cleanup.splice(0)) fn();
+    this.element.remove();
+  }
+}

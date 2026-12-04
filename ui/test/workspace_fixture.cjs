@@ -156,6 +156,8 @@ function startWorkspaceFixture(ui, options = {}) {
     state.requestsByPath = {};
     state.preferences = { version: 1, theme: "default", font_size: null, composer_font_size: 11, terminal_position: "top-center", default_session: null, revision: 0, stored: false, available: true };
     state.preferencesCorrupt = false;
+    state.usageGauge = false;
+    state.usagePayload = { enabled: false, generated_at: new Date().toISOString(), providers: [] };
     snippets.reset();
     state.holdInventoryMs = 0;
     state.holdWorkspaceWriteMs = 0;
@@ -308,6 +310,8 @@ function startWorkspaceFixture(ui, options = {}) {
         if (typeof input.dropWorkspace === "string") state.workspaces.delete(input.dropWorkspace.toLowerCase());
         if (typeof input.holdInventoryMs === "number") state.holdInventoryMs = input.holdInventoryMs;
         if (typeof input.holdWorkspaceWriteMs === "number") state.holdWorkspaceWriteMs = input.holdWorkspaceWriteMs;
+        if (typeof input.usageGauge === "boolean") state.usageGauge = input.usageGauge;
+        if (input.usagePayload && typeof input.usagePayload === "object") state.usagePayload = input.usagePayload;
         if (input.session) {
           const session = state.sessions.get(input.session);
           if (session) {
@@ -403,6 +407,13 @@ function startWorkspaceFixture(ui, options = {}) {
     // `available` flag of the preferencesResponse wrapper, under the same
     // Cache-Control/Content-Type/ETag headers. preferences adds the exact strong-CAS
     // mutation path used by all pane controllers through one shared service.
+    if (request.method === "GET" && url.pathname === "/api/usage") {
+      state.requestsByPath[url.pathname] = (state.requestsByPath[url.pathname] || 0) + 1;
+      response.setHeader("Cache-Control", "no-store");
+      response.setHeader("Content-Type", "application/json");
+      response.end(JSON.stringify(state.usagePayload));
+      return;
+    }
     if (request.method === "GET" && url.pathname === "/api/preferences") {
       state.counters.preferencesGet += 1;
       response.setHeader("Cache-Control", "no-store");
@@ -633,7 +644,11 @@ function startWorkspaceFixture(ui, options = {}) {
       const exact = (url.pathname === "/terminal" || url.pathname === "/workspace") && url.search === "?engine=unified-dev";
       response.setHeader("Content-Security-Policy", exact ? attributeCSP : baseCSP);
       response.setHeader("Set-Cookie", `__Host-persea-terminal-csrf=${CSRF_TOKEN}; Path=/; Secure; SameSite=Strict`);
-      response.end(index);
+      let htmlDoc = index;
+      if (state.usageGauge) {
+        htmlDoc = htmlDoc.replace("</head>", '<meta name="persea-usage-gauge" content="1"></head>');
+      }
+      response.end(htmlDoc);
       return;
     }
     const extra = extraDocuments[url.pathname];

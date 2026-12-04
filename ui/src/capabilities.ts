@@ -2,6 +2,7 @@ import { parseSafeHttpUrl } from "./terminal_links";
 
 export type ClientCapabilities = Readonly<{
   filePreviewUrl?: string;
+  usageGauge?: boolean;
 }>;
 
 /**
@@ -14,7 +15,10 @@ export function readDocumentCapabilities(doc: Document | undefined = typeof docu
   const previewMeta = doc.querySelector<HTMLMetaElement>('meta[name="persea-file-preview-url"]');
   const rawPreview = previewMeta?.content?.trim() ?? "";
   const filePreviewUrl = rawPreview ? parseSafeHttpUrl(rawPreview) : undefined;
+  const usageMeta = doc.querySelector<HTMLMetaElement>('meta[name="persea-usage-gauge"]');
+  const usageGauge = usageMeta?.content?.trim() === "1";
   return Object.freeze({
     ...(filePreviewUrl ? { filePreviewUrl } : {}),
+    ...(usageGauge ? { usageGauge: true } : {}),
   });
 }

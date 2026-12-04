@@ -956,6 +956,24 @@ class HostConfigTest(unittest.TestCase):
         ):
             self.assert_invalid(lambda v, bad_val=bad: v["front"].update({"file_preview_url": bad_val}))
 
+    def test_usage_gauge_dir_renders_and_validates(self) -> None:
+        value = fixture()
+        value["front"]["usage_gauge_dir"] = "/srv/metrics/usage"
+        release = self.root / "usage-gauge-dir"
+        self.run_helper("render", self.write(value, "usage-dir.json"), release)
+        front = json.loads((release / "config/front.json").read_text(encoding="utf-8"))
+        self.assertEqual(front["usage_gauge_dir"], "/srv/metrics/usage")
+        for bad in (
+            "",
+            "/",
+            "/tmp/usage",
+            "/var/lib/persea-terminal/usage",
+            "/opt/persea-terminal/usage",
+            "relative/path",
+            123,
+        ):
+            self.assert_invalid(lambda v, bad_val=bad: v["front"].update({"usage_gauge_dir": bad_val}))
+
     def test_checked_in_tests_and_example_exclude_live_host_identities(self) -> None:
         live = Path("/etc/persea-terminal/host.json")
         if not live.is_file() or live.is_symlink():
