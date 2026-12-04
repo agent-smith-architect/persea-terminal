@@ -953,6 +953,13 @@ function startFixture(ui, options = {}) {
     // Optional clipboard/image double; other fixture consumers keep their
     // original routing and state. It also witnesses shared clipboard headers.
     if (options.clipboardHTTP && await options.clipboardHTTP(request, response, url)) return;
+    if (url.pathname === "/__fixture/link-target" && request.method === "GET") {
+      response.setHeader("Content-Type", "text/html; charset=utf-8");
+      response.setHeader("Content-Security-Policy", "default-src 'none'");
+      response.writeHead(200);
+      response.end("<!doctype html><meta charset=\"utf-8\"><title>Link Target</title><main id=\"target\">ok</main>");
+      return;
+    }
     if (url.pathname === "/__fixture/control") {
       if (request.method === "POST") {
         const input = (await readJSON(request)) || {};

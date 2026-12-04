@@ -4,6 +4,15 @@ Notable user-facing changes are recorded here. Releases use [Semantic Versioning
 
 ## Unreleased
 
+## 0.1.41 — 2026-12-04
+
+### Added
+
+- **Clickable terminal URLs across live viewport, history backdrop, Reader Split, and Frozen Select:**
+  - Added a shared, pure HTTP(S) URL resolver (`ui/src/terminal_links.ts`) operating across xterm's buffer and frozen Select snapshots that stitches soft-wrapped multi-line URLs (`isWrapped === true`, including across the history-to-live `baseY` seam and trailing empty margin cells before wrapped wide glyphs), respects wide/combining/concealed cells, trims unbalanced trailing punctuation while preserving balanced parentheses and IPv6 literals, rejects over-budget truncated candidates, and strictly allows only validated `http:`/`https:` URLs (no control chars, backslashes, or non-HTTP schemes).
+  - Added live OSC 8 hyperlink support (`linkHandler` with `allowNonHttpProtocols: false`), giving explicit OSC 8 destinations precedence over literal text while showing the actual validated destination in the hover tooltip.
+  - Added per-pane pointer-transparent underline highlights across all four views, a viewport-clamped hover tooltip (`role="tooltip"`, dismissible via `Escape` without exiting Select or Reader Split), desktop `⌘+Click` (macOS) / `Ctrl+Click` (Linux/Windows) activation owned cleanly across press and release (verifying the same destination on release, cancelling on drag, sending zero mouse-reporting bytes, and always opening in a new tab with `noopener,noreferrer`), an out-of-flow mobile touch action pill (**Open ↗**, device-local **Copy**, **Dismiss** with compatibility-click guarding), and keyboard-reachable **Open link ↗** actions when a selection resolves to a single HTTP(S) URL.
+
 ## 0.1.40 — 2026-12-04
 
 ### Added

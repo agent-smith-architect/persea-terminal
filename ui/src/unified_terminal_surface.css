@@ -109,6 +109,10 @@
 }
 .persea-unified-reader__btn:hover:not(:disabled) { border-color: var(--persea-accent, #8fc7ff); }
 .persea-unified-reader__btn:disabled { opacity: 0.45; cursor: not-allowed; }
+.persea-unified-reader__open-link[hidden] { display: none; }
+.persea-unified-reader__open-link {
+  border-color: color-mix(in srgb, var(--persea-accent, #8fc7ff) 65%, var(--persea-chrome-bg, #1b1e25));
+}
 .persea-unified-reader__btn[aria-pressed="true"] {
   border-color: var(--persea-accent, #8fc7ff);
   background: color-mix(in srgb, var(--persea-accent, #8fc7ff) 24%, var(--persea-chrome-bg, #1b1e25));

@@ -1,5 +1,6 @@
 import type { IBuffer, IBufferLine, IBufferRange } from "@xterm/xterm";
 import type { FrozenTerminalCellStyle } from "./frozen_terminal_snapshot";
+import type { LinkSegment } from "./terminal_links";
 import { extractCellStyle, frozenStyleKey } from "./terminal_rich_copy";
 
 export type HistoryCellRun = Readonly<{
@@ -187,6 +188,7 @@ function runsContentKey(runs: readonly HistoryCellRun[]): string {
 export class TerminalHistoryBackdrop {
   readonly element: HTMLDivElement;
   private readonly selectionLayer: HTMLDivElement;
+  private readonly linkLayer: HTMLDivElement;
   private readonly rowsLayer: HTMLDivElement;
   private readonly rendered = new Map<number, RenderedRow>();
   private readonly pool: HTMLDivElement[] = [];
@@ -207,6 +209,8 @@ export class TerminalHistoryBackdrop {
   private visibleFirst = 0;
   private visibleEnd = 0;
   private lastSelectionKey = "";
+  private lastLinkKey = "";
+  private activeLinkSegments?: readonly LinkSegment[];
   private lastMutableFromAbs = Number.POSITIVE_INFINITY;
 
   constructor(options?: Readonly<{ accessible?: boolean }>) {
@@ -217,17 +221,22 @@ export class TerminalHistoryBackdrop {
     const selectionLayer = document.createElement("div");
     selectionLayer.className = "persea-unified-history__selection";
     selectionLayer.setAttribute("aria-hidden", "true");
+    const linkLayer = document.createElement("div");
+    linkLayer.className = "persea-unified-history__links";
+    linkLayer.setAttribute("aria-hidden", "true");
     const rowsLayer = document.createElement("div");
     rowsLayer.className = "persea-unified-history__rows";
-    root.append(selectionLayer, rowsLayer);
+    root.append(selectionLayer, linkLayer, rowsLayer);
     this.element = root;
     this.selectionLayer = selectionLayer;
+    this.linkLayer = linkLayer;
     this.rowsLayer = rowsLayer;
   }
 
   invalidate(): void {
     this.lastSignature = "";
     this.lastSelectionKey = "";
+    this.lastLinkKey = "";
     this.lastMutableFromAbs = Number.POSITIVE_INFINITY;
     for (const entry of this.rendered.values()) {
       entry.element.remove();
@@ -241,10 +250,13 @@ export class TerminalHistoryBackdrop {
     if (!this.element.hidden) this.element.hidden = true;
     if (this.rendered.size > 0) this.invalidate();
     if (this.selectionLayer.childElementCount > 0) this.selectionLayer.replaceChildren();
+    if (this.linkLayer.childElementCount > 0) this.linkLayer.replaceChildren();
     this.lastHistoryRows = 0;
     this.visibleFirst = 0;
     this.visibleEnd = 0;
     this.lastSelectionKey = "";
+    this.lastLinkKey = "";
+    this.activeLinkSegments = undefined;
     this.lastMutableFromAbs = Number.POSITIVE_INFINITY;
   }
 
@@ -378,6 +390,52 @@ export class TerminalHistoryBackdrop {
     }
 
     this.syncSelection(params.selection);
+    this.syncLinkHighlight(this.activeLinkSegments);
+  }
+
+  syncLinkHighlight(segments: readonly LinkSegment[] | undefined): void {
+    this.activeLinkSegments = segments && segments.length > 0 ? segments : undefined;
+    if (
+      this.element.hidden
+      || this.lastHistoryRows <= 0
+      || !this.activeLinkSegments
+      || !(this.lastCellHeight > 0)
+      || !(this.lastCellWidth > 0)
+    ) {
+      if (this.lastLinkKey !== "") {
+        this.linkLayer.replaceChildren();
+        this.lastLinkKey = "";
+      }
+      return;
+    }
+    const visible: LinkSegment[] = [];
+    for (const seg of this.activeLinkSegments) {
+      if (seg.row < this.visibleFirst || seg.row >= this.visibleEnd || seg.row >= this.lastHistoryRows) continue;
+      const startCol = Math.max(0, Math.min(this.lastCols, seg.startCol));
+      const endCol = Math.max(startCol, Math.min(this.lastCols, seg.endCol));
+      if (endCol > startCol) visible.push({ row: seg.row, startCol, endCol });
+    }
+    if (visible.length === 0) {
+      if (this.lastLinkKey !== "") {
+        this.linkLayer.replaceChildren();
+        this.lastLinkKey = "";
+      }
+      return;
+    }
+    const key = `${visible.map((s) => `${s.row}:${s.startCol}-${s.endCol}`).join(",")}|${this.lastCellHeight.toFixed(3)}|${this.lastCellWidth.toFixed(3)}`;
+    if (key === this.lastLinkKey) return;
+    this.lastLinkKey = key;
+
+    const fragment = document.createDocumentFragment();
+    for (const seg of visible) {
+      const bar = document.createElement("div");
+      bar.className = "persea-unified-history__link-bar";
+      bar.style.transform = `translate(${seg.startCol * this.lastCellWidth}px, ${seg.row * this.lastCellHeight}px)`;
+      bar.style.width = `${(seg.endCol - seg.startCol) * this.lastCellWidth}px`;
+      bar.style.height = `${this.lastCellHeight}px`;
+      fragment.append(bar);
+    }
+    this.linkLayer.replaceChildren(fragment);
   }
 
   syncSelection(selection: IBufferRange | undefined): void {

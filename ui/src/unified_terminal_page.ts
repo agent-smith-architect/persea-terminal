@@ -3,7 +3,7 @@ export type { UnifiedViewportInsetSource, InsertTextResult, UnifiedTerminalPageO
 import type { WidthRefitResult, WidthRefitAttempt, PendingWidthRefit, UnifiedGeometryAction, UnifiedGeometryAvailabilityCode, UnifiedGeometryAvailability, UnifiedGeometryAvailabilityInput, GeometryFormView } from "./unified_terminal_geometry_types";
 export type { WidthRefitResult, WidthRefitAttempt, UnifiedGeometryAction, UnifiedGeometryAvailabilityCode, UnifiedGeometryAvailability, UnifiedGeometryAvailabilityInput } from "./unified_terminal_geometry_types";
 import type { CopyToClipsResult, UnifiedPopoverOwner, UnifiedExplainerTopic, ScrollAnchor, FontIntent, InputTraceEntry } from "./unified_terminal_state_types";
-import { Terminal, type IMarker } from "@xterm/xterm";
+import { Terminal, type IBufferRange, type IMarker } from "@xterm/xterm";
 import type { FinalizeCause, PortSendResult } from "./attachment_port";
 import type { AttachmentTransportSink, ReconnectStatus } from "./websocket_attachment_transport";
 import { MAX_FIT_CELLS, MAX_FIT_ROWS, MAX_INPUT_BYTES, MIN_FIT_ROWS, validVerticalFit, validateServerFrame, type BrowserFrame, type Prepare, type ServerFrame, type StreamPosition } from "./attachment_protocol";
@@ -47,6 +47,8 @@ import { extractFrozenRangeRichCopy, extractLiveSelectionRichCopy, frozenStyleKe
 import { TerminalHistoryBackdrop, applyFrozenCellStyle } from "./terminal_history_backdrop";
 import { TerminalReaderSplit, type ReaderSplitSyncState } from "./terminal_reader_split";
 import { shouldScrollToBottomOnTerminalData } from "./terminal_input_scroll";
+import { bufferLineSource, frozenLineSource, parseSafeHttpUrl, resolveLinkAt, resolveSingleSelectedUrl, type LinkSegment, type ResolvedTerminalLink } from "./terminal_links";
+import { TerminalLinkUI, isLinkActivationModifier, openSafeExternalUrl, type LinkAnchorRect } from "./terminal_links_ui";
 
 // Reattach burst limiter: more than this many re-attachable refusals within the
 // window means the session is genuinely stuck, so it degrades to a terminal
@@ -227,6 +229,31 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   private readonly scrollRange: HTMLDivElement;
   private readonly historyBackdrop: TerminalHistoryBackdrop;
   private readonly readerSplit: TerminalReaderSplit;
+  private readonly liveLinkLayer: HTMLDivElement;
+  private readonly linkUI: TerminalLinkUI;
+  private selectLinkLayer?: HTMLDivElement;
+  private activeOscLink?: Readonly<{ url: string; range: IBufferRange; snapshotText: string; generation: number }>;
+  private pendingDesktopLink?: Readonly<{
+    surface: "terminal" | "reader" | "select";
+    url: string;
+    startX: number;
+    startY: number;
+    generation: number;
+    selectEpoch: number;
+    oscSnapshotText?: string;
+  }>;
+  private pendingTouchLink?: Readonly<{
+    pointerId: number;
+    surface: "terminal" | "reader" | "select";
+    url: string;
+    startX: number;
+    startY: number;
+    startedAt: number;
+    generation: number;
+    selectEpoch: number;
+  }>;
+  private lastLiveLinkKey = "";
+  private lastSelectLinkKey = "";
   private readonly fitWidthChip: HTMLDivElement;
   private readonly fitWidthChipAction: HTMLButtonElement;
   private fitWidthChipDismissedKey = "";
@@ -566,6 +593,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   private readonly sheetImageTile: HTMLButtonElement;
   private readonly sheetReaderSplitTile: HTMLButtonElement;
   private readonly sheetHideKeyboardTile: HTMLButtonElement;
+  private readonly sheetOpenLinkTile: HTMLButtonElement;
   private readonly sheetStatus: HTMLElement;
   private readonly clipboardPanel?: ClipboardPanel;
   private clipboardRestoreTerminalFocus = false;
@@ -997,6 +1025,12 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     };
     const onToolbarKeydown = (event: KeyboardEvent) => {
       if (event.key !== "Escape" || event.isComposing || event.keyCode === 229) return;
+      if (event.isTrusted && this.linkUI?.handleEscape()) {
+        event.preventDefault();
+        event.stopPropagation();
+        event.stopImmediatePropagation();
+        return;
+      }
       if (!this.explainerPopover.hidden) {
         event.preventDefault();
         event.stopPropagation();
@@ -1042,9 +1076,13 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     host.tabIndex = 0;
     host.setAttribute("role", "application");
     host.setAttribute("aria-label", "Unified terminal input");
-    scrollRange.append(historyBackdrop.element, host);
+    const liveLinkLayer = document.createElement("div");
+    liveLinkLayer.className = "persea-unified-live-links";
+    liveLinkLayer.setAttribute("aria-hidden", "true");
+    scrollRange.append(historyBackdrop.element, host, liveLinkLayer);
     viewport.append(scrollRange);
     this.historyBackdrop = historyBackdrop;
+    this.liveLinkLayer = liveLinkLayer;
     const loading = document.createElement("section");
     loading.className = "persea-unified-loading";
     loading.dataset.state = "replaying";
@@ -1318,6 +1356,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       getSyncState: () => this.readerSplitSyncState(),
       syncEviction: () => this.syncEvictionForInteractiveRead(),
       onVisibilityChanged: (open) => {
+        if (!open) this.clearLinkInteractions();
         this.sheetReaderSplitTile?.setAttribute("aria-pressed", String(open));
         if (this.sheetReaderSplitTile) {
           const label = this.sheetReaderSplitTile.querySelector(".persea-unified-sheet__label");
@@ -1382,6 +1421,13 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     selectBody.className = "persea-unified-select__body";
     selectOverlay.append(selectStatus, selectBody);
     stage.append(viewport, readerSplit.panel, readerSplit.divider, fitWidthChip, loading, quick.dock, selectOverlay);
+    this.linkUI = new TerminalLinkUI({
+      stage,
+      isClosed: () => this.closed,
+      onToast: (message) => this.showToast(message),
+      onHideHover: () => this.clearLinkHoverState(),
+      zoom: () => this.localZoomFactor(),
+    });
     this.selectOverlay = selectOverlay;
     this.selectBody = selectBody;
     this.selectStatus = selectStatus;
@@ -1407,6 +1453,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.sheetImageTile = quick.imageTile;
     this.sheetReaderSplitTile = quick.readerSplitTile;
     this.sheetHideKeyboardTile = quick.hideKeyboardTile;
+    this.sheetOpenLinkTile = quick.openLinkTile;
     this.sheetStatus = quick.status;
     if (options.sessionSwitch) {
       const list = document.createElement("div");
@@ -1494,6 +1541,31 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       fontFamily: "ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace",
       fontSize: this.fontPreference ?? UNIFIED_SEED_FONT_SIZE,
       theme: initialTheme.xterm,
+      linkHandler: {
+        allowNonHttpProtocols: false,
+        activate: () => {
+          // Handled exclusively by the unified capture-phase modifier-click
+          // controller so OSC 8 and literal links share one gesture, never
+          // invoke window.confirm, and never double-open tabs.
+        },
+        hover: (_event, uri, range) => {
+          if (this.closed || !this.presented || this.selectMode || this.historyDrag?.active) return;
+          const safe = parseSafeHttpUrl(uri);
+          if (!safe) {
+            this.clearActiveOscLink();
+            return;
+          }
+          const snapshotText = this.readBufferRangeText(range);
+          this.activeOscLink = Object.freeze({ url: safe, range, snapshotText, generation: this.generation });
+          this.clearLiteralLinkHighlights();
+          this.shell.dataset.linkHover = "true";
+          const anchor = this.oscLinkAnchorRect(range);
+          if (anchor) this.linkUI.showTooltip(safe, anchor);
+        },
+        leave: () => {
+          this.clearActiveOscLink();
+        },
+      },
     });
     openTerminalWithStyleNonce(this.terminal, host, options.styleNonce);
     // OSC 52 clipboard capture: exactly ONE handler per xterm instance, disposed
@@ -1941,6 +2013,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       () => this.stopHistoryDragScroll(),
       cancelTerminalLongPress,
     );
+    this.installLinkInteractions();
 
     this.terminalDisposables.push(
       this.terminal.onRender(() => this.handleTerminalRender()),
@@ -2235,6 +2308,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   private buildQuickActions(opener: HTMLButtonElement): Readonly<{
     dock: HTMLElement; sheet: HTMLElement; status: HTMLElement;
     imageTile: HTMLButtonElement; readerSplitTile: HTMLButtonElement; hideKeyboardTile: HTMLButtonElement;
+    openLinkTile: HTMLButtonElement;
   }> {
     const sheet = document.createElement("section");
     sheet.className = "persea-unified-sheet persea-unified-sheet--menu";
@@ -2275,9 +2349,23 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     const keyboardSettings = tile("⚙", "Keyboard settings", "Keyboard settings: shared defaults and this device");
     bind(keyboardSettings, () => { this.setSheet(false); this.keysPanel.openSettings(); return false; });
     const help = tile("ⓘ", "Help", "Explain terminal controls"); bind(help, () => { this.openExplainer(undefined, help); return false; });
+    const openLinkTile = tile("\u2197", "Open link", "Open selected link in new tab");
+    openLinkTile.hidden = true;
+    this.cleanupListeners.push(bindGenerationFencedClickActivation(
+      openLinkTile,
+      (event) => {
+        if (!event.isTrusted || this.closed || openLinkTile.disabled) return;
+        const url = resolveSingleSelectedUrl(this.contextualSelectionText());
+        if (!url) return;
+        this.setSheet(false);
+        openSafeExternalUrl(url);
+      },
+      () => !this.closed && !openLinkTile.disabled,
+      () => this.keyInteractionGeneration,
+    ));
     const actionsGrid = document.createElement("div");
     actionsGrid.className = "persea-unified-sheet__grid";
-    actionsGrid.append(keys, imageTile, readerSplitTile, keyboardSettings, help, hideKeyboardTile);
+    actionsGrid.append(keys, imageTile, readerSplitTile, keyboardSettings, help, hideKeyboardTile, openLinkTile);
     const scrollback = document.createElement("section"); scrollback.className = "persea-unified-sheet__scrollback";
     const scrollbackStatus = document.createElement("output"); scrollbackStatus.setAttribute("role", "status");
     const chooseHistory = (rows: ScrollbackRows, inherit: boolean): void => {
@@ -2317,7 +2405,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     document.addEventListener("pointerdown", onOutsidePointer, true); document.addEventListener("keydown", onEscape, true);
     this.cleanupListeners.push(() => document.removeEventListener("pointerdown", onOutsidePointer, true), () => document.removeEventListener("keydown", onEscape, true));
     const dock = document.createElement("div"); dock.className = "persea-unified-quick"; dock.append(sheet);
-    return Object.freeze({ dock, sheet, status, imageTile, readerSplitTile, hideKeyboardTile });
+    return Object.freeze({ dock, sheet, status, imageTile, readerSplitTile, hideKeyboardTile, openLinkTile });
   }
 
   private createAliasEditor(): HTMLFormElement {
@@ -2611,6 +2699,10 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     const keyboardVisible = this.pageTextEntryFocused() || this.keyboardOpen;
     setAvailability(this.sheetHideKeyboardTile, keyboardVisible ? "" : "Keyboard is closed");
     this.sheetHideKeyboardTile.hidden = !keyboardVisible;
+    const selectedUrl = resolveSingleSelectedUrl(this.contextualSelectionText());
+    setAvailability(this.sheetOpenLinkTile, selectedUrl ? "" : "Select a single HTTP(S) URL");
+    this.sheetOpenLinkTile.hidden = !selectedUrl;
+    if (selectedUrl) this.sheetOpenLinkTile.title = `Open ${selectedUrl} in new tab`;
   }
 
   // The state that makes an explicit Fit unavailable, for the tile's reason.
@@ -3049,10 +3141,23 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
           }
         }
       }
+      let wrappedMarginCols = 0;
+      const nextWrapped = index + 1 < lineCount && buffer.getLine(index + 1)?.isWrapped === true;
+      if (nextWrapped && line) {
+        for (let column = this.terminal.cols - 1; column >= 0; column -= 1) {
+          const tail = line.getCell(column);
+          if (tail && tail.getWidth() === 1 && tail.getChars() === "" && tail.isInvisible() === 0) {
+            wrappedMarginCols += 1;
+            continue;
+          }
+          break;
+        }
+      }
       lines.push(Object.freeze({
         text,
         copyText,
         isWrapped: line?.isWrapped === true,
+        ...(wrappedMarginCols > 0 ? { wrappedMarginCols } : {}),
         segments: Object.freeze(segments),
         columnOffsets: Object.freeze(columnOffsets),
         columnRanges: Object.freeze(columnRanges),
@@ -3118,6 +3223,12 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       }
       canvas.append(chunk);
     }
+    const selectLinks = document.createElement("div");
+    selectLinks.className = "persea-unified-select__links";
+    selectLinks.setAttribute("aria-hidden", "true");
+    canvas.append(selectLinks);
+    this.selectLinkLayer = selectLinks;
+    this.lastSelectLinkKey = "";
     this.selectBody.replaceChildren(canvas);
   }
 
@@ -3161,6 +3272,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
 
   private enterSelectMode(cell?: Readonly<{ row: number; column: number }>): void {
     if (this.closed || this.selectMode || !this.committed || this.replaying) return;
+    this.clearLinkInteractions();
     const active = document.activeElement instanceof HTMLElement && this.shell.contains(document.activeElement)
       ? document.activeElement
       : undefined;
@@ -3190,6 +3302,8 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
 
   private exitSelectMode(resumeInput = false): void {
     if (!this.selectMode) return;
+    this.clearLinkInteractions();
+    this.selectLinkLayer = undefined;
     const epoch = this.selectEpoch;
     const savedScrollTop = this.selectBody.scrollTop;
     const selectMaxTop = Math.max(0, this.selectBody.scrollHeight - this.selectBody.clientHeight);
@@ -3272,6 +3386,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       this.selectStatus.textContent = "";
     }
     this.renderContextualSelectionState();
+    this.renderSheetState();
   }
 
   // Select is a toggle: the second tap always leaves the frozen overlay, with
@@ -4563,6 +4678,8 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.resetEvictionTracking();
     this.historyBackdrop.dispose();
     this.readerSplit.dispose();
+    this.linkUI.dispose();
+    this.liveLinkLayer.remove();
     this.clipboardPanel?.dispose();
     this.preferenceSubscription?.dispose();
     this.preferenceSubscription = undefined;
@@ -6027,6 +6144,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       }
       this.setIdentityDetails(false);
       this.setSheet(false);
+      this.clearLinkInteractions();
       return;
     }
     this.presented = true;
@@ -6047,6 +6165,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.saveScrollAnchor();
     this.setIdentityDetails(false);
     this.setSheet(false);
+    this.clearLinkInteractions();
     this.workspaceCellMode = workspaceCell;
     if (workspaceCell && this.identityDashboardLink) {
       this.identityDashboardLink.hidden = true;
@@ -6383,6 +6502,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     }
     this.activeBufferType = type;
     this.projectedRow = -1;
+    this.clearLinkInteractions();
     if (type === "alternate") {
       this.finishHistoryDrag(false);
       this.selectionAnchor = undefined;
@@ -7023,5 +7143,554 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     if (this.closed || this.selectMode) return;
     if (this.composerIsOpen() && this.composer) this.composer.textarea.focus({ preventScroll: true });
     else this.focusTerminalPreservingKeyboard();
+  }
+
+  // --- clickable terminal links ----------------------------------------------
+
+  private readBufferRangeText(range: IBufferRange): string {
+    const buffer = this.terminal.buffer.active;
+    const cols = this.terminal.cols;
+    const startRow = Math.max(0, range.start.y - 1);
+    const endRow = Math.min(buffer.length - 1, range.end.y - 1);
+    if (startRow > endRow || cols <= 0) return "";
+    let out = "";
+    for (let row = startRow; row <= endRow; row += 1) {
+      const line = buffer.getLine(row);
+      if (!line) continue;
+      const fromCol = row === startRow ? Math.max(0, range.start.x - 1) : 0;
+      const toCol = row === endRow ? Math.min(cols, range.end.x) : cols;
+      for (let col = fromCol; col < toCol; col += 1) {
+        const cell = line.getCell(col);
+        if (!cell || cell.getWidth() === 0) continue;
+        out += cell.isInvisible() !== 0 ? " " : (cell.getChars() || " ");
+      }
+      if (row < endRow) out += "\n";
+    }
+    return out;
+  }
+
+  private pointInOscRange(bufferRow: number, col: number, range: IBufferRange): boolean {
+    const startRow = range.start.y - 1;
+    const endRow = range.end.y - 1;
+    if (bufferRow < startRow || bufferRow > endRow) return false;
+    if (bufferRow === startRow && col < range.start.x - 1) return false;
+    if (bufferRow === endRow && col >= range.end.x) return false;
+    return true;
+  }
+
+  private oscLinkAnchorRect(range: IBufferRange): LinkAnchorRect | undefined {
+    const screenBounds = this.renderedScreen()?.getBoundingClientRect();
+    const viewportBounds = this.viewport.getBoundingClientRect();
+    const zoom = this.localZoomFactor();
+    const cellHeight = this.cellHeightPixels || this.measureCellHeight() || 0;
+    const cellWidth = screenBounds && this.terminal.cols > 0
+      ? (screenBounds.width / zoom) / this.terminal.cols
+      : this.cellWidthPixels;
+    if (!screenBounds || !(cellHeight > 0) || !(cellWidth > 0)) return undefined;
+    const buffer = this.terminal.buffer.active;
+    const liveRow = (range.start.y - 1) - (buffer.type === "normal" ? buffer.viewportY : 0);
+    if (liveRow < 0 || liveRow >= this.terminal.rows) return undefined;
+    const startCol = Math.max(0, Math.min(this.terminal.cols, range.start.x - 1));
+    const endCol = range.end.y === range.start.y
+      ? Math.max(startCol + 1, Math.min(this.terminal.cols, range.end.x))
+      : this.terminal.cols;
+    const top = screenBounds.top + liveRow * cellHeight * zoom;
+    const bottom = top + cellHeight * zoom;
+    const left = screenBounds.left + startCol * cellWidth * zoom;
+    const right = screenBounds.left + endCol * cellWidth * zoom;
+    return Object.freeze({
+      left: Math.max(viewportBounds.left, left),
+      top: Math.max(viewportBounds.top, top),
+      right: Math.min(viewportBounds.right, right),
+      bottom: Math.min(viewportBounds.bottom, bottom),
+    });
+  }
+
+  private terminalLinkAnchorRect(segments: readonly LinkSegment[], preferRow: number): LinkAnchorRect | undefined {
+    const screenBounds = this.renderedScreen()?.getBoundingClientRect();
+    const viewportBounds = this.viewport.getBoundingClientRect();
+    const zoom = this.localZoomFactor();
+    const cellHeight = this.cellHeightPixels || this.measureCellHeight() || 0;
+    const cellWidth = screenBounds && this.terminal.cols > 0
+      ? (screenBounds.width / zoom) / this.terminal.cols
+      : this.cellWidthPixels;
+    if (!screenBounds || !(cellHeight > 0) || !(cellWidth > 0)) return undefined;
+    const buffer = this.terminal.buffer.active;
+    const historyRows = buffer.type === "normal" ? this.syncedBaseY : 0;
+    const ordered = [
+      ...segments.filter((s) => s.row === preferRow),
+      ...segments.filter((s) => s.row !== preferRow),
+    ];
+    for (const seg of ordered) {
+      let top: number;
+      if (buffer.type === "normal" && seg.row < historyRows) {
+        const originY = viewportBounds.top + this.viewport.clientTop * zoom;
+        top = originY + (this.rowZeroY + seg.row * cellHeight - this.viewport.scrollTop) * zoom;
+      } else {
+        const liveRow = buffer.type === "normal" ? seg.row - buffer.viewportY : seg.row;
+        if (liveRow < 0 || liveRow >= this.terminal.rows) continue;
+        top = screenBounds.top + liveRow * cellHeight * zoom;
+      }
+      const bottom = top + cellHeight * zoom;
+      if (bottom < viewportBounds.top || top > viewportBounds.bottom) continue;
+      const left = screenBounds.left + seg.startCol * cellWidth * zoom;
+      const right = screenBounds.left + seg.endCol * cellWidth * zoom;
+      return Object.freeze({
+        left: Math.max(viewportBounds.left, left),
+        top: Math.max(viewportBounds.top, top),
+        right: Math.min(viewportBounds.right, right),
+        bottom: Math.min(viewportBounds.bottom, bottom),
+      });
+    }
+    return undefined;
+  }
+
+  private syncLiveLinkHighlight(segments: readonly LinkSegment[] | undefined): void {
+    const buffer = this.terminal.buffer.active;
+    const screenBounds = this.renderedScreen()?.getBoundingClientRect();
+    const rangeBounds = this.scrollRange.getBoundingClientRect();
+    const zoom = this.localZoomFactor();
+    const cellHeight = this.cellHeightPixels || this.measureCellHeight() || 0;
+    const cellWidth = screenBounds && this.terminal.cols > 0
+      ? (screenBounds.width / zoom) / this.terminal.cols
+      : this.cellWidthPixels;
+    if (!segments || segments.length === 0 || !screenBounds || !(cellHeight > 0) || !(cellWidth > 0)) {
+      if (this.lastLiveLinkKey !== "") {
+        this.liveLinkLayer.replaceChildren();
+        this.lastLiveLinkKey = "";
+      }
+      return;
+    }
+    const baseRow = buffer.type === "normal" ? buffer.viewportY : 0;
+    const visible: Array<Readonly<{ liveRow: number; startCol: number; endCol: number }>> = [];
+    for (const seg of segments) {
+      const liveRow = seg.row - baseRow;
+      if (liveRow < 0 || liveRow >= this.terminal.rows) continue;
+      const startCol = Math.max(0, Math.min(this.terminal.cols, seg.startCol));
+      const endCol = Math.max(startCol, Math.min(this.terminal.cols, seg.endCol));
+      if (endCol > startCol) visible.push({ liveRow, startCol, endCol });
+    }
+    if (visible.length === 0) {
+      if (this.lastLiveLinkKey !== "") {
+        this.liveLinkLayer.replaceChildren();
+        this.lastLiveLinkKey = "";
+      }
+      return;
+    }
+    const originLeft = (screenBounds.left - rangeBounds.left) / zoom;
+    const originTop = (screenBounds.top - rangeBounds.top) / zoom;
+    const key = `${originLeft.toFixed(1)},${originTop.toFixed(1)}|${cellWidth.toFixed(3)},${cellHeight.toFixed(3)}|${visible.map((v) => `${v.liveRow}:${v.startCol}-${v.endCol}`).join(",")}`;
+    if (key === this.lastLiveLinkKey) return;
+    this.lastLiveLinkKey = key;
+
+    const fragment = document.createDocumentFragment();
+    for (const seg of visible) {
+      const bar = document.createElement("div");
+      bar.className = "persea-unified-link-bar";
+      bar.style.transform = `translate(${originLeft + seg.startCol * cellWidth}px, ${originTop + seg.liveRow * cellHeight}px)`;
+      bar.style.width = `${(seg.endCol - seg.startCol) * cellWidth}px`;
+      bar.style.height = `${cellHeight}px`;
+      fragment.append(bar);
+    }
+    this.liveLinkLayer.replaceChildren(fragment);
+  }
+
+  private syncSelectLinkHighlight(segments: readonly LinkSegment[] | undefined): void {
+    const layer = this.selectLinkLayer;
+    const snapshot = this.selectSnapshot;
+    if (!layer || !snapshot || !segments || segments.length === 0) {
+      if (this.lastSelectLinkKey !== "" && layer) {
+        layer.replaceChildren();
+      }
+      this.lastSelectLinkKey = "";
+      return;
+    }
+    const cellWidth = snapshot.cellWidthPixels || this.cellWidthPixels;
+    const rowHeight = snapshot.rowHeightPixels;
+    if (!(cellWidth > 0) || !(rowHeight > 0)) return;
+    const key = `${this.selectEpoch}|${cellWidth.toFixed(3)},${rowHeight.toFixed(3)}|${segments.map((s) => `${s.row}:${s.startCol}-${s.endCol}`).join(",")}`;
+    if (key === this.lastSelectLinkKey) return;
+    this.lastSelectLinkKey = key;
+
+    const fragment = document.createDocumentFragment();
+    for (const seg of segments) {
+      const bar = document.createElement("div");
+      bar.className = "persea-unified-link-bar";
+      bar.style.transform = `translate(${seg.startCol * cellWidth}px, ${seg.row * rowHeight}px)`;
+      bar.style.width = `${(seg.endCol - seg.startCol) * cellWidth}px`;
+      bar.style.height = `${rowHeight}px`;
+      fragment.append(bar);
+    }
+    layer.replaceChildren(fragment);
+  }
+
+  private clearLiteralLinkHighlights(): void {
+    this.historyBackdrop.syncLinkHighlight(undefined);
+    this.readerSplit.setLinkHighlight(undefined);
+    this.syncLiveLinkHighlight(undefined);
+    this.syncSelectLinkHighlight(undefined);
+  }
+
+  private clearActiveOscLink(): void {
+    if (!this.activeOscLink) return;
+    this.activeOscLink = undefined;
+    this.linkUI.hideTooltip();
+    delete this.shell.dataset.linkHover;
+  }
+
+  private clearLinkHoverState(): void {
+    this.activeOscLink = undefined;
+    this.clearLiteralLinkHighlights();
+    this.linkUI.hideTooltip();
+    delete this.shell.dataset.linkHover;
+  }
+
+  private clearHoverAndPending(): void {
+    this.pendingDesktopLink = undefined;
+    this.pendingTouchLink = undefined;
+    this.linkUI.clearWindowClickSuppression();
+    this.clearLinkHoverState();
+  }
+
+  private clearLinkInteractions(): void {
+    this.clearHoverAndPending();
+    this.linkUI.hidePill();
+  }
+
+  private resolveTerminalLinkAtClientPoint(clientX: number, clientY: number): Readonly<{
+    link: ResolvedTerminalLink;
+    anchor?: LinkAnchorRect;
+    isLiveCell: boolean;
+    oscSnapshotText?: string;
+  }> | undefined {
+    if (this.closed || !this.presented || this.selectMode) return undefined;
+    this.syncEvictionForInteractiveRead();
+    const cell = this.bufferCellAtClientPoint(clientX, clientY, false, "cell");
+    if (!cell) return undefined;
+    const buffer = this.terminal.buffer.active;
+    const historyRows = buffer.type === "normal" ? this.syncedBaseY : 0;
+    const isLiveCell = buffer.type === "alternate" || cell.row >= historyRows;
+    const bufferRow = buffer.type === "normal" && cell.row >= historyRows
+      ? buffer.viewportY + (cell.row - historyRows)
+      : cell.row;
+
+    if (isLiveCell && this.activeOscLink && this.activeOscLink.generation === this.generation
+      && this.pointInOscRange(bufferRow, cell.column, this.activeOscLink.range)) {
+      const currentText = this.readBufferRangeText(this.activeOscLink.range);
+      if (currentText !== this.activeOscLink.snapshotText) {
+        this.clearActiveOscLink();
+        return undefined;
+      }
+      return Object.freeze({
+        link: Object.freeze({
+          url: this.activeOscLink.url,
+          raw: this.activeOscLink.url,
+          source: "osc8" as const,
+          segments: Object.freeze([]),
+        }),
+        anchor: this.oscLinkAnchorRect(this.activeOscLink.range),
+        isLiveCell: true,
+        oscSnapshotText: currentText,
+      });
+    }
+
+    const link = resolveLinkAt(bufferLineSource(buffer, this.terminal.cols), bufferRow, cell.column);
+    if (!link) return undefined;
+    return Object.freeze({
+      link,
+      anchor: this.terminalLinkAnchorRect(link.segments, bufferRow),
+      isLiveCell,
+    });
+  }
+
+  private resolveReaderLinkAtClientPoint(clientX: number, clientY: number): Readonly<{
+    link: ResolvedTerminalLink;
+    anchor?: LinkAnchorRect;
+  }> | undefined {
+    if (this.closed || !this.presented || !this.readerSplit.open) return undefined;
+    this.syncEvictionForInteractiveRead();
+    const zoom = this.localZoomFactor();
+    const cell = this.readerSplit.linkCellAtClientPoint(clientX, clientY, zoom);
+    if (!cell) return undefined;
+    const link = resolveLinkAt(bufferLineSource(this.terminal.buffer.normal, this.terminal.cols), cell.row, cell.col);
+    if (!link) return undefined;
+    return Object.freeze({
+      link,
+      anchor: this.readerSplit.linkAnchorRect(link.segments, zoom),
+    });
+  }
+
+  private resolveFrozenLinkAtClientPoint(clientX: number, clientY: number): Readonly<{
+    link: ResolvedTerminalLink;
+    anchor?: LinkAnchorRect;
+  }> | undefined {
+    const snapshot = this.selectSnapshot;
+    if (this.closed || !this.presented || !this.selectMode || !snapshot) return undefined;
+    const zoom = this.localZoomFactor();
+    const bodyRect = this.selectBody.getBoundingClientRect();
+    const visibleRight = bodyRect.left + this.selectBody.clientWidth * zoom;
+    const visibleBottom = bodyRect.top + this.selectBody.clientHeight * zoom;
+    if (clientX < bodyRect.left || clientX >= visibleRight || clientY < bodyRect.top || clientY >= visibleBottom) {
+      return undefined;
+    }
+    const target = document.elementFromPoint(clientX, clientY);
+    const rowEl = target instanceof Element ? target.closest<HTMLElement>(".persea-unified-select__row") : null;
+    if (!rowEl || !this.selectBody.contains(rowEl)) return undefined;
+    const rowIndex = Number(rowEl.dataset.row);
+    if (!Number.isSafeInteger(rowIndex) || rowIndex < 0 || rowIndex >= snapshot.lines.length) return undefined;
+    const cellWidth = snapshot.cellWidthPixels || this.cellWidthPixels;
+    if (!(cellWidth > 0)) return undefined;
+    const rowRect = rowEl.getBoundingClientRect();
+    const relX = (clientX - rowRect.left) / zoom;
+    if (relX < 0) return undefined;
+    const col = Math.floor(relX / cellWidth);
+    if (col < 0 || col >= snapshot.columns) return undefined;
+    const link = resolveLinkAt(frozenLineSource(snapshot), rowIndex, col);
+    if (!link) return undefined;
+    const seg = link.segments.find((s) => s.row === rowIndex) ?? link.segments[0];
+    const anchor: LinkAnchorRect | undefined = seg
+      ? Object.freeze({
+        left: Math.max(bodyRect.left, rowRect.left + seg.startCol * cellWidth * zoom),
+        top: Math.max(bodyRect.top, rowRect.top),
+        right: Math.min(visibleRight, rowRect.left + seg.endCol * cellWidth * zoom),
+        bottom: Math.min(visibleBottom, rowRect.bottom),
+      })
+      : undefined;
+    return Object.freeze({ link, anchor });
+  }
+
+  private resolveLinkOnSurface(surface: "terminal" | "reader" | "select", clientX: number, clientY: number): Readonly<{
+    link: ResolvedTerminalLink;
+    anchor?: LinkAnchorRect;
+    isLiveCell?: boolean;
+    oscSnapshotText?: string;
+  }> | undefined {
+    if (surface === "terminal") return this.resolveTerminalLinkAtClientPoint(clientX, clientY);
+    if (surface === "reader") return this.resolveReaderLinkAtClientPoint(clientX, clientY);
+    return this.resolveFrozenLinkAtClientPoint(clientX, clientY);
+  }
+
+  private installLinkInteractions(): void {
+    const updateHover = (surface: "terminal" | "reader" | "select", event: MouseEvent): void => {
+      if (
+        this.closed
+        || !this.presented
+        || (event.buttons & 1) !== 0
+        || this.historyDrag?.active
+        || this.readerSplit.isDraggingSelection()
+      ) return;
+      const hit = this.resolveLinkOnSurface(surface, event.clientX, event.clientY);
+      if (!hit) {
+        if (surface !== "terminal" || !this.activeOscLink) {
+          this.clearLinkHoverState();
+        }
+        return;
+      }
+      if (hit.link.source === "osc8") {
+        // xterm paints the native OSC 8 underline; keep our tooltip synchronized.
+        this.clearLiteralLinkHighlights();
+      } else if (surface === "terminal") {
+        this.activeOscLink = undefined;
+        const historyRows = this.terminal.buffer.active.type === "normal" ? this.syncedBaseY : 0;
+        const historySegs = hit.link.segments.filter((s) => s.row < historyRows);
+        this.historyBackdrop.syncLinkHighlight(historySegs);
+        this.syncLiveLinkHighlight(hit.link.segments);
+        this.readerSplit.setLinkHighlight(undefined);
+        this.syncSelectLinkHighlight(undefined);
+      } else if (surface === "reader") {
+        this.activeOscLink = undefined;
+        this.historyBackdrop.syncLinkHighlight(undefined);
+        this.syncLiveLinkHighlight(undefined);
+        this.syncSelectLinkHighlight(undefined);
+        this.readerSplit.setLinkHighlight(hit.link.segments);
+      } else {
+        this.activeOscLink = undefined;
+        this.historyBackdrop.syncLinkHighlight(undefined);
+        this.syncLiveLinkHighlight(undefined);
+        this.readerSplit.setLinkHighlight(undefined);
+        this.syncSelectLinkHighlight(hit.link.segments);
+      }
+      this.shell.dataset.linkHover = "true";
+      if (hit.anchor) this.linkUI.showTooltip(hit.link.url, hit.anchor);
+    };
+
+    const onMouseDownCapture = (surface: "terminal" | "reader" | "select") => (event: MouseEvent): void => {
+      if (!event.isTrusted || event.button !== 0 || !isLinkActivationModifier(event)) return;
+      if (this.closed || !this.presented) return;
+      const hit = this.resolveLinkOnSurface(surface, event.clientX, event.clientY);
+      if (!hit) return;
+      event.preventDefault();
+      event.stopPropagation();
+      event.stopImmediatePropagation();
+      this.pendingDesktopLink = Object.freeze({
+        surface,
+        url: hit.link.url,
+        startX: event.clientX,
+        startY: event.clientY,
+        generation: this.generation,
+        selectEpoch: this.selectEpoch,
+        ...(hit.oscSnapshotText !== undefined ? { oscSnapshotText: hit.oscSnapshotText } : {}),
+      });
+    };
+
+    const onWindowMouseMoveCapture = (event: MouseEvent): void => {
+      const pending = this.pendingDesktopLink;
+      if (pending && Math.hypot(event.clientX - pending.startX, event.clientY - pending.startY) > 4) {
+        this.pendingDesktopLink = undefined;
+      }
+    };
+
+    const onWindowMouseUpCapture = (event: MouseEvent): void => {
+      const pending = this.pendingDesktopLink;
+      if (!pending) return;
+      this.pendingDesktopLink = undefined;
+      if (
+        !event.isTrusted
+        || event.button !== 0
+        || !isLinkActivationModifier(event)
+        || this.closed
+        || !this.presented
+        || pending.generation !== this.generation
+        || pending.selectEpoch !== this.selectEpoch
+        || Math.hypot(event.clientX - pending.startX, event.clientY - pending.startY) > 4
+      ) return;
+      const current = this.resolveLinkOnSurface(pending.surface, event.clientX, event.clientY);
+      if (!current || current.link.url !== pending.url) return;
+      if (pending.oscSnapshotText !== undefined && current.oscSnapshotText !== pending.oscSnapshotText) return;
+      event.preventDefault();
+      event.stopPropagation();
+      event.stopImmediatePropagation();
+      this.linkUI.suppressNextWindowClick(250);
+      openSafeExternalUrl(pending.url);
+    };
+
+    const onTouchPointerDown = (surface: "terminal" | "reader" | "select") => (event: PointerEvent): void => {
+      if (!event.isTrusted || event.pointerType !== "touch") return;
+      if (!event.isPrimary) {
+        this.pendingTouchLink = undefined;
+        return;
+      }
+      if (event.button !== 0 || this.closed || !this.presented) return;
+      const hit = this.resolveLinkOnSurface(surface, event.clientX, event.clientY);
+      if (!hit) {
+        this.pendingTouchLink = undefined;
+        return;
+      }
+      // Give live mouse-reporting TUIs their ordinary finger taps; history,
+      // Reader Split, and Frozen Select still expose the tap action pill.
+      if (surface === "terminal" && hit.isLiveCell && this.terminal.modes.mouseTrackingMode !== "none") {
+        this.pendingTouchLink = undefined;
+        return;
+      }
+      this.pendingTouchLink = Object.freeze({
+        pointerId: event.pointerId,
+        surface,
+        url: hit.link.url,
+        startX: event.clientX,
+        startY: event.clientY,
+        startedAt: event.timeStamp,
+        generation: this.generation,
+        selectEpoch: this.selectEpoch,
+      });
+    };
+
+    const onWindowPointerMove = (event: PointerEvent): void => {
+      const pending = this.pendingTouchLink;
+      if (!pending || event.pointerId !== pending.pointerId) return;
+      if (Math.hypot(event.clientX - pending.startX, event.clientY - pending.startY) > 10) {
+        this.pendingTouchLink = undefined;
+      }
+    };
+
+    const onWindowPointerUp = (event: PointerEvent): void => {
+      const pending = this.pendingTouchLink;
+      if (!pending || event.pointerId !== pending.pointerId) return;
+      this.pendingTouchLink = undefined;
+      if (
+        !event.isTrusted
+        || this.closed
+        || !this.presented
+        || pending.generation !== this.generation
+        || pending.selectEpoch !== this.selectEpoch
+        || event.timeStamp - pending.startedAt > 400
+        || Math.hypot(event.clientX - pending.startX, event.clientY - pending.startY) > 10
+      ) return;
+      if (pending.surface === "terminal" && this.selectMode) return;
+      const current = this.resolveLinkOnSurface(pending.surface, event.clientX, event.clientY);
+      if (!current || current.link.url !== pending.url) return;
+      this.linkUI.showPill(current.link.url, Object.freeze({ x: event.clientX, y: event.clientY }));
+    };
+
+    const onTouchCancel = (): void => {
+      this.pendingTouchLink = undefined;
+    };
+
+    const onSurfaceScroll = (): void => {
+      this.clearHoverAndPending();
+    };
+
+    const onTerminalHover = (event: MouseEvent) => updateHover("terminal", event);
+    const onReaderHover = (event: MouseEvent) => updateHover("reader", event);
+    const onSelectHover = (event: MouseEvent) => updateHover("select", event);
+    const onSurfaceLeave = () => this.clearLinkHoverState();
+    const onTerminalMouseDown = onMouseDownCapture("terminal");
+    const onReaderMouseDown = onMouseDownCapture("reader");
+    const onSelectMouseDown = onMouseDownCapture("select");
+    const onTerminalTouchDown = onTouchPointerDown("terminal");
+    const onReaderTouchDown = onTouchPointerDown("reader");
+    const onSelectTouchDown = onTouchPointerDown("select");
+    const onWindowBlur = () => this.clearHoverAndPending();
+    const onVisibility = () => { if (document.hidden) this.clearHoverAndPending(); };
+
+    this.viewport.addEventListener("mousemove", onTerminalHover);
+    this.viewport.addEventListener("mouseleave", onSurfaceLeave);
+    this.viewport.addEventListener("mousedown", onTerminalMouseDown, true);
+    this.viewport.addEventListener("pointerdown", onTerminalTouchDown, true);
+    this.viewport.addEventListener("scroll", onSurfaceScroll, { passive: true });
+
+    this.readerSplit.scroller.addEventListener("mousemove", onReaderHover);
+    this.readerSplit.scroller.addEventListener("mouseleave", onSurfaceLeave);
+    this.readerSplit.scroller.addEventListener("mousedown", onReaderMouseDown, true);
+    this.readerSplit.scroller.addEventListener("pointerdown", onReaderTouchDown, true);
+    this.readerSplit.scroller.addEventListener("scroll", onSurfaceScroll, { passive: true });
+
+    this.selectBody.addEventListener("mousemove", onSelectHover);
+    this.selectBody.addEventListener("mouseleave", onSurfaceLeave);
+    this.selectBody.addEventListener("mousedown", onSelectMouseDown, true);
+    this.selectBody.addEventListener("pointerdown", onSelectTouchDown, true);
+    this.selectBody.addEventListener("scroll", onSurfaceScroll, { passive: true });
+
+    window.addEventListener("mousemove", onWindowMouseMoveCapture, true);
+    window.addEventListener("mouseup", onWindowMouseUpCapture, true);
+    window.addEventListener("pointermove", onWindowPointerMove, true);
+    window.addEventListener("pointerup", onWindowPointerUp, true);
+    window.addEventListener("pointercancel", onTouchCancel, true);
+    window.addEventListener("blur", onWindowBlur);
+    document.addEventListener("visibilitychange", onVisibility);
+
+    this.cleanupListeners.push(
+      () => this.viewport.removeEventListener("mousemove", onTerminalHover),
+      () => this.viewport.removeEventListener("mouseleave", onSurfaceLeave),
+      () => this.viewport.removeEventListener("mousedown", onTerminalMouseDown, true),
+      () => this.viewport.removeEventListener("pointerdown", onTerminalTouchDown, true),
+      () => this.viewport.removeEventListener("scroll", onSurfaceScroll),
+      () => this.readerSplit.scroller.removeEventListener("mousemove", onReaderHover),
+      () => this.readerSplit.scroller.removeEventListener("mouseleave", onSurfaceLeave),
+      () => this.readerSplit.scroller.removeEventListener("mousedown", onReaderMouseDown, true),
+      () => this.readerSplit.scroller.removeEventListener("pointerdown", onReaderTouchDown, true),
+      () => this.readerSplit.scroller.removeEventListener("scroll", onSurfaceScroll),
+      () => this.selectBody.removeEventListener("mousemove", onSelectHover),
+      () => this.selectBody.removeEventListener("mouseleave", onSurfaceLeave),
+      () => this.selectBody.removeEventListener("mousedown", onSelectMouseDown, true),
+      () => this.selectBody.removeEventListener("pointerdown", onSelectTouchDown, true),
+      () => this.selectBody.removeEventListener("scroll", onSurfaceScroll),
+      () => window.removeEventListener("mousemove", onWindowMouseMoveCapture, true),
+      () => window.removeEventListener("mouseup", onWindowMouseUpCapture, true),
+      () => window.removeEventListener("pointermove", onWindowPointerMove, true),
+      () => window.removeEventListener("pointerup", onWindowPointerUp, true),
+      () => window.removeEventListener("pointercancel", onTouchCancel, true),
+      () => window.removeEventListener("blur", onWindowBlur),
+      () => document.removeEventListener("visibilitychange", onVisibility),
+    );
   }
 }

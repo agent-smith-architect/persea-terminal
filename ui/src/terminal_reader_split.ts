@@ -1,5 +1,7 @@
 import type { IBufferRange, Terminal } from "@xterm/xterm";
 import { TerminalHistoryBackdrop } from "./terminal_history_backdrop";
+import { resolveSingleSelectedUrl, type LinkSegment } from "./terminal_links";
+import { openSafeExternalUrl, type LinkAnchorRect } from "./terminal_links_ui";
 import { extractNormalBufferRangeRichCopy, type RichCopyPayload } from "./terminal_rich_copy";
 import { bindTapActivation } from "./tap_activation";
 
@@ -67,15 +69,17 @@ const DEFAULT_READER_SHARE = 45;
 export class TerminalReaderSplit {
   readonly panel: HTMLElement;
   readonly divider: HTMLDivElement;
+  readonly scroller: HTMLDivElement;
   private readonly titleEl: HTMLSpanElement;
   private readonly orientBtn: HTMLButtonElement;
   private readonly liveBtn: HTMLButtonElement;
+  private readonly openLinkBtn: HTMLButtonElement;
   private readonly copyBtn: HTMLButtonElement;
   private readonly closeBtn: HTMLButtonElement;
-  private readonly scroller: HTMLDivElement;
   private readonly range: HTMLDivElement;
   private readonly backdrop: TerminalHistoryBackdrop;
   private readonly cleanup: Array<() => void> = [];
+  private selectedLinkUrl = "";
 
   private openState = false;
   private orientation: ReaderSplitOrientation = "top";
@@ -109,6 +113,14 @@ export class TerminalReaderSplit {
     const controls = document.createElement("div");
     controls.className = "persea-unified-reader__controls";
 
+    const openLinkBtn = document.createElement("button");
+    openLinkBtn.type = "button";
+    openLinkBtn.className = "persea-unified-reader__btn persea-unified-reader__open-link";
+    openLinkBtn.textContent = "Open link \u2197";
+    openLinkBtn.hidden = true;
+    openLinkBtn.title = "Open selected link in new tab";
+    openLinkBtn.setAttribute("aria-label", "Open selected link in new tab");
+
     const copyBtn = document.createElement("button");
     copyBtn.type = "button";
     copyBtn.className = "persea-unified-reader__btn persea-unified-reader__copy";
@@ -139,7 +151,7 @@ export class TerminalReaderSplit {
     closeBtn.title = "Close reader split";
     closeBtn.setAttribute("aria-label", "Close reader split");
 
-    controls.append(copyBtn, liveBtn, orientBtn, closeBtn);
+    controls.append(openLinkBtn, copyBtn, liveBtn, orientBtn, closeBtn);
     bar.append(title, controls);
 
     const scroller = document.createElement("div");
@@ -168,6 +180,7 @@ export class TerminalReaderSplit {
     this.titleEl = title;
     this.orientBtn = orientBtn;
     this.liveBtn = liveBtn;
+    this.openLinkBtn = openLinkBtn;
     this.copyBtn = copyBtn;
     this.closeBtn = closeBtn;
     this.scroller = scroller;
@@ -176,6 +189,15 @@ export class TerminalReaderSplit {
 
     const gen = options.interactionGeneration;
     const alive = () => !options.isClosed() && this.openState;
+
+    const onOpenSelectedLink = (event: MouseEvent) => {
+      if (!event.isTrusted || !alive() || !this.selectedLinkUrl) return;
+      event.preventDefault();
+      event.stopPropagation();
+      openSafeExternalUrl(this.selectedLinkUrl);
+    };
+    openLinkBtn.addEventListener("click", onOpenSelectedLink);
+    this.cleanup.push(() => openLinkBtn.removeEventListener("click", onOpenSelectedLink));
 
     this.cleanup.push(
       bindTapActivation(copyBtn, () => { void this.copySelection(); }, () => undefined, () => alive() && !copyBtn.disabled, gen),
@@ -469,7 +491,82 @@ export class TerminalReaderSplit {
   }
 
   private syncCopyButton(): void {
-    this.copyBtn.disabled = !this.hasSelection();
+    const hasSel = this.hasSelection();
+    this.copyBtn.disabled = !hasSel;
+    let url = "";
+    if (hasSel) {
+      const payload = this.extractSelectionRichCopy();
+      if (payload) url = resolveSingleSelectedUrl(payload.plain) ?? "";
+    }
+    this.selectedLinkUrl = url;
+    this.openLinkBtn.hidden = url === "";
+    this.openLinkBtn.title = url ? `Open ${url} in new tab` : "Open selected link in new tab";
+  }
+
+  isDraggingSelection(): boolean {
+    return this.drag?.active === true;
+  }
+
+  setLinkHighlight(segments: readonly LinkSegment[] | undefined): void {
+    this.backdrop.syncLinkHighlight(segments);
+  }
+
+  /**
+   * Unclamped, bounds-checked, zoom-aware cell hit test for clickable links in
+   * Reader Split. Rejects points in scroller padding, scrollbars, header bar,
+   * or the resize divider so edge URLs cannot be activated from outside text.
+   */
+  linkCellAtClientPoint(clientX: number, clientY: number, zoom = 1): Readonly<{ row: number; col: number }> | undefined {
+    if (!this.openState || this.options.isClosed()) return undefined;
+    const state = this.lastSyncState;
+    if (!state || !(this.lastCellHeight > 0) || !(this.lastCellWidth > 0)) return undefined;
+    const total = state.terminal.buffer.normal.length;
+    const cols = state.terminal.cols;
+    if (total <= 0 || cols <= 0) return undefined;
+    const z = zoom > 0 && Number.isFinite(zoom) ? zoom : 1;
+    const scrollerRect = this.scroller.getBoundingClientRect();
+    const visibleRight = scrollerRect.left + this.scroller.clientWidth * z;
+    const visibleBottom = scrollerRect.top + this.scroller.clientHeight * z;
+    if (clientX < scrollerRect.left || clientX >= visibleRight || clientY < scrollerRect.top || clientY >= visibleBottom) {
+      return undefined;
+    }
+    const rect = this.backdrop.element.getBoundingClientRect();
+    const style = getComputedStyle(this.backdrop.element);
+    const padLeft = Number.parseFloat(style.paddingLeft);
+    const padX = Number.isFinite(padLeft) ? padLeft : READER_PAD_X_FALLBACK;
+    const leftEdge = rect.left + padX * z;
+    const relY = (clientY - rect.top) / z;
+    const relX = (clientX - leftEdge) / z;
+    if (relY < 0 || relX < 0) return undefined;
+    const row = Math.floor(relY / this.lastCellHeight);
+    const col = Math.floor(relX / this.lastCellWidth);
+    if (row < 0 || row >= total || col < 0 || col >= cols) return undefined;
+    return Object.freeze({ row, col });
+  }
+
+  linkAnchorRect(segments: readonly LinkSegment[], zoom = 1): LinkAnchorRect | undefined {
+    if (!this.openState || segments.length === 0 || !(this.lastCellHeight > 0) || !(this.lastCellWidth > 0)) return undefined;
+    const z = zoom > 0 && Number.isFinite(zoom) ? zoom : 1;
+    const scrollerRect = this.scroller.getBoundingClientRect();
+    const rect = this.backdrop.element.getBoundingClientRect();
+    const style = getComputedStyle(this.backdrop.element);
+    const padLeft = Number.parseFloat(style.paddingLeft);
+    const padX = Number.isFinite(padLeft) ? padLeft : READER_PAD_X_FALLBACK;
+    const leftEdge = rect.left + padX * z;
+    for (const seg of segments) {
+      const top = rect.top + seg.row * this.lastCellHeight * z;
+      const bottom = top + this.lastCellHeight * z;
+      if (bottom < scrollerRect.top || top > scrollerRect.bottom) continue;
+      const left = Math.max(scrollerRect.left, leftEdge + seg.startCol * this.lastCellWidth * z);
+      const right = Math.min(scrollerRect.right, leftEdge + seg.endCol * this.lastCellWidth * z);
+      return Object.freeze({
+        left,
+        top: Math.max(scrollerRect.top, top),
+        right: Math.max(left, right),
+        bottom: Math.min(scrollerRect.bottom, bottom),
+      });
+    }
+    return undefined;
   }
 
   private currentBufferRange(): IBufferRange | undefined {

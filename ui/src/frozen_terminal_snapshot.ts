@@ -18,6 +18,8 @@ export type FrozenTerminalRow = Readonly<{
   /** Same UTF-16 shape as `text`, with concealed glyphs replaced by spaces. */
   copyText?: string;
   isWrapped: boolean;
+  /** Trailing empty unwritten cells omitted when the next row soft-wraps (e.g. before a wide glyph). */
+  wrappedMarginCols?: number;
   /** Run-length encoded renderer presentation; text concatenates to `text`. */
   segments?: readonly FrozenTerminalSegment[];
   /** UTF-16 text offset at each captured terminal column. */
