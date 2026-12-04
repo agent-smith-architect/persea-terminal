@@ -2182,6 +2182,19 @@ func (s *Server) handleConn(conn net.Conn) {
 	}
 }
 
+// inventorySelectorKey identifies duplicate configured labels that target the
+// exact same tmux server selector so one inventory RPC reads each selector at
+// most once while still projecting every configured label independently.
+func inventorySelectorKey(server config.TmuxServer) string {
+	if server.SocketPath != "" && server.SocketName == "" {
+		return "path:" + filepath.Clean(server.SocketPath)
+	}
+	if server.SocketName != "" && server.SocketPath == "" {
+		return "name:" + server.SocketName
+	}
+	return ""
+}
+
 func (s *Server) inventory(writer *lockedWriter) {
 	result := make([]proto.ServerInventory, 0, len(s.config.Servers))
 	remaining := InventorySessionLimit
@@ -2189,19 +2202,53 @@ func (s *Server) inventory(writer *lockedWriter) {
 	if len(s.config.Servers) != 0 {
 		turn = int((s.inventoryTurn.Add(1) - 1) % uint64(len(s.config.Servers)))
 	}
+	type serverReadGroup struct {
+		representative config.TmuxServer
+		indices        []int
+		ownerTurn      bool
+	}
+	groups := make([]serverReadGroup, 0, len(s.config.Servers))
+	groupByKey := make(map[string]int, len(s.config.Servers))
+	for i, server := range s.config.Servers {
+		key := inventorySelectorKey(server)
+		if key != "" {
+			if idx, ok := groupByKey[key]; ok {
+				groups[idx].indices = append(groups[idx].indices, i)
+				if i == turn {
+					groups[idx].ownerTurn = true
+				}
+				continue
+			}
+			groupByKey[key] = len(groups)
+		}
+		groups = append(groups, serverReadGroup{
+			representative: server,
+			indices:        []int{i},
+			ownerTurn:      i == turn,
+		})
+	}
 	snapshots := make([]inventoryServerSnapshot, len(s.config.Servers))
-	workers := min(inventoryServerReadConcurrency, len(s.config.Servers))
+	workers := min(inventoryServerReadConcurrency, len(groups))
 	var reads sync.WaitGroup
 	reads.Add(workers)
 	for worker := range workers {
 		go func() {
 			defer reads.Done()
-			for i := worker; i < len(s.config.Servers); i += workers {
+			for g := worker; g < len(groups); g += workers {
+				group := groups[g]
 				budget := 0
-				if i == turn {
+				if group.ownerTurn {
 					budget = inventoryOwnerReadBudget
 				}
-				snapshots[i] = s.readInventoryServer(s.config.Servers[i], budget)
+				base := s.readInventoryServer(group.representative, budget)
+				for _, idx := range group.indices {
+					snap := base
+					snap.result.Label = s.config.Servers[idx].Label
+					if idx != turn {
+						snap.ownerBudget = 0
+					}
+					snapshots[idx] = snap
+				}
 			}
 		}()
 	}
@@ -2363,6 +2410,7 @@ func (s *Server) readInventoryServer(server config.TmuxServer, budget int) inven
 
 func (s *Server) projectInventoryServer(server config.TmuxServer, limit int, snapshot inventoryServerSnapshot) proto.ServerInventory {
 	r, inc, lines, paneFacts := snapshot.result, snapshot.inc, snapshot.lines, snapshot.paneFacts
+	r.Label = server.Label
 	if r.Status != "ok" {
 		return r
 	}

@@ -430,3 +430,50 @@ func TestInventoryOwnerBudgetVisibleRows(t *testing.T) {
 		f.requirePresent(t, partial, true)
 	}
 }
+
+func TestInventoryDeduplicatesIdenticalSelectors(t *testing.T) {
+	dir := shortTempDir(t)
+	a, b := newInventoryBudgetFixture(t, dir), newInventoryBudgetFixture(t, dir)
+	for _, f := range []*inventoryBudgetFixture{a, b} {
+		if _, err := incarnation(f.server); err != nil {
+			t.Fatal(err)
+		}
+	}
+	listLog := filepath.Join(dir, "list-sessions")
+	installShadowTmuxWrapper(t, fmt.Sprintf(`if 'list-sessions' in args:
+    with open(%q, 'a') as f:
+        f.write('list\n')
+`, listLog))
+	var servers []config.TmuxServer
+	for i := range 4 {
+		srv := a.server
+		srv.Label = fmt.Sprintf("alpha-%d", i)
+		servers = append(servers, srv)
+	}
+	bSrv := b.server
+	bSrv.Label = "beta"
+	servers = append(servers, bSrv)
+	s := &Server{config: config.Broker{
+		Realm:   "dedup",
+		Servers: servers,
+	}}
+	result := inventoryWireResult(t, s)
+	requireBudgetInventory(t, result, 5)
+	for i, wantLabel := range []string{"alpha-0", "alpha-1", "alpha-2", "alpha-3", "beta"} {
+		got := result.Servers[i]
+		if got.Label != wantLabel {
+			t.Fatalf("server[%d] label=%q want=%q", i, got.Label, wantLabel)
+		}
+		if got.Sessions[0].Authority.Server != wantLabel {
+			t.Fatalf("server[%d] authority server=%q want=%q", i, got.Sessions[0].Authority.Server, wantLabel)
+		}
+	}
+	raw, err := os.ReadFile(listLog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	calls := len(strings.Fields(string(raw)))
+	if calls != 2 {
+		t.Fatalf("expected 2 tmux list-sessions calls (one per unique selector), got %d", calls)
+	}
+}
