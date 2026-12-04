@@ -235,6 +235,9 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   private filePreviewUrl?: string;
   private fileBrowserRealms: readonly string[] = Object.freeze([]);
   private paneRealm?: string;
+  private onOpenFileCb?: UnifiedTerminalPageOptions["onOpenFile"];
+  private onBrowseFilesCb?: UnifiedTerminalPageOptions["onBrowseFiles"];
+  private filesToolbarBtn?: HTMLButtonElement;
   private activeOscLink?: Readonly<{ url: string; raw: string; copyText: string; kind: "url" | "file"; file?: FileLinkTarget; range: IBufferRange; snapshotText: string; generation: number }>;
   private lastLinkPointer?: Readonly<{ surface: "terminal" | "reader" | "select"; clientX: number; clientY: number }>;
   private quietResumeActive = false;
@@ -243,6 +246,8 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   private pendingDesktopLink?: Readonly<{
     surface: "terminal" | "reader" | "select";
     url: string;
+    kind: "url" | "file";
+    file?: FileLinkTarget;
     startX: number;
     startY: number;
     generation: number;
@@ -1006,7 +1011,33 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
         controls.append(takeControlLink);
       }
     }
-    controls.append(selectContext, paste, geometryReadout, quickActions, composerToggle);
+    this.onOpenFileCb = options.onOpenFile;
+    this.onBrowseFilesCb = options.onBrowseFiles;
+    if (!options.workspaceCell && options.onBrowseFiles) {
+      const filesBtn = document.createElement("button");
+      filesBtn.type = "button";
+      filesBtn.className = "persea-unified-files";
+      filesBtn.textContent = "Files";
+      filesBtn.title = "Open file browser drawer";
+      filesBtn.setAttribute("aria-label", "Open file browser drawer");
+      filesBtn.hidden = true;
+      this.cleanupListeners.push(bindTapActivation(
+        filesBtn,
+        () => {
+          const realm = this.currentPaneRealm();
+          if (realm && this.fileBrowserRealms.includes(realm)) {
+            this.onBrowseFilesCb?.(realm);
+          }
+        },
+        () => undefined,
+        () => !this.closed && !filesBtn.hidden,
+        () => this.keyInteractionGeneration,
+      ));
+      this.filesToolbarBtn = filesBtn;
+      controls.append(selectContext, paste, filesBtn, geometryReadout, quickActions, composerToggle);
+    } else {
+      controls.append(selectContext, paste, geometryReadout, quickActions, composerToggle);
+    }
     const explainer = document.createElement("div");
     explainer.className = "persea-unified-explainer";
     explainer.hidden = true;
@@ -1376,11 +1407,13 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
         return result.local;
       },
       getLinkResolveOptions: () => this.linkResolveOptions(),
+      onActivateLink: (item, clientX) => this.activateResolvedLink(item, clientX),
     });
     this.readerSplit = readerSplit;
     this.filePreviewUrl = options.filePreviewUrl ? parseSafeHttpUrl(options.filePreviewUrl) : undefined;
     this.fileBrowserRealms = options.fileBrowserRealms ? Object.freeze([...options.fileBrowserRealms]) : Object.freeze([]);
     this.paneRealm = options.paneRealm;
+    this.syncFilesToolbarButton();
 
     const fitWidthChip = document.createElement("div");
     fitWidthChip.className = "persea-unified-fit-chip";
@@ -1438,6 +1471,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       statusBefore: geometryReadout,
       isClosed: () => this.closed,
       onToast: (message) => this.showToast(message),
+      onActivateLink: (item) => this.activateResolvedLink(item),
     });
     this.selectOverlay = selectOverlay;
     this.selectBody = selectBody;
@@ -2381,7 +2415,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
         const selected = resolveSingleSelectedLink(this.contextualSelectionText(), this.linkResolveOptions());
         if (!selected) return;
         this.setSheet(false);
-        openSafeExternalUrl(selected.url);
+        this.activateResolvedLink(selected);
       },
       () => !this.closed && !openLinkTile.disabled,
       () => this.keyInteractionGeneration,
@@ -4591,6 +4625,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.renderAliasControls();
     this.sessionDraftScope = value.composerStorageScope;
     this.scrollbackScope = value.composerStorageScope;
+    this.syncFilesToolbarButton();
     // The old session's input is settled before the composer changes scope.
     this.retireInput(true);
     this.composer?.rescope(value.composerStorageScope, value.stageImage);
@@ -5112,6 +5147,26 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     if (this.closed) return;
     this.fileBrowserRealms = realms ? Object.freeze([...realms]) : Object.freeze([]);
     if (paneRealm !== undefined) this.paneRealm = paneRealm;
+    this.syncFilesToolbarButton();
+  }
+
+  private syncFilesToolbarButton(): void {
+    if (!this.filesToolbarBtn) return;
+    const realm = this.currentPaneRealm();
+    this.filesToolbarBtn.hidden = this.workspaceCellMode || !this.onBrowseFilesCb || !realm || !this.fileBrowserRealms.includes(realm);
+  }
+
+  private activateResolvedLink(
+    item: Readonly<{ url: string; kind: "url" | "file"; file?: FileLinkTarget }>,
+    clientX?: number,
+  ): boolean {
+    if (item.kind === "file" && item.file?.realm && this.onOpenFileCb) {
+      if (this.onOpenFileCb(item.file, clientX !== undefined ? { clientX } : undefined)) {
+        return true;
+      }
+    }
+    openSafeExternalUrl(item.url);
+    return true;
   }
 
   private currentPaneRealm(): string | undefined {
@@ -6276,6 +6331,10 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       this.identityDashboardLink.hidden = true;
       this.identityDashboardLink.remove();
     }
+    if (workspaceCell && this.filesToolbarBtn) {
+      this.filesToolbarBtn.hidden = true;
+      this.filesToolbarBtn.remove();
+    }
     if (this.shell.parentElement !== nextRoot) {
       nextRoot.replaceChildren(this.shell);
     }
@@ -6293,11 +6352,16 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     canSplitSession?: SessionSwitcherHostCallbacks["canSplitSession"];
     splitSession?: SessionSwitcherHostCallbacks["splitSession"];
     loadWorkspaces?: SessionSwitcherHostCallbacks["loadWorkspaces"];
+    onOpenFile?: UnifiedTerminalPageOptions["onOpenFile"];
+    onBrowseFiles?: UnifiedTerminalPageOptions["onBrowseFiles"];
   }>): void {
     if (this.closed) return;
     this.claimFocusPolicy = next.claimFocusOnCommit;
     this.onScrollbackChangedCb = next.onScrollbackChanged;
     this.watchReadOnlyPolicy = next.watchReadOnly;
+    this.onOpenFileCb = next.onOpenFile;
+    this.onBrowseFilesCb = next.onBrowseFiles;
+    this.syncFilesToolbarButton();
     if (!next.watchReadOnly) {
       this.watchReadOnlyLink.hidden = true;
       this.watchReadOnlyLink.removeAttribute("href");
@@ -7664,6 +7728,8 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       this.pendingDesktopLink = Object.freeze({
         surface,
         url: hit.link.url,
+        kind: hit.link.kind,
+        ...(hit.link.file ? { file: hit.link.file } : {}),
         startX: event.clientX,
         startY: event.clientY,
         generation: this.generation,
@@ -7699,7 +7765,11 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       event.stopPropagation();
       event.stopImmediatePropagation();
       this.linkUI.suppressNextWindowClick(250);
-      openSafeExternalUrl(pending.url);
+      this.activateResolvedLink({
+        url: pending.url,
+        kind: pending.kind,
+        ...(pending.file ? { file: pending.file } : {}),
+      }, event.clientX);
     };
 
     const onTouchPointerDown = (surface: "terminal" | "reader" | "select") => (event: PointerEvent): void => {

@@ -7,6 +7,7 @@ import {
   parseFileLineHash,
 } from "../src/file_browser_view";
 import { renderSafeMarkdown } from "../src/markdown_render";
+import { clampDrawerWidthPct, DRAWER_DEFAULT_WIDTH_PCT, parseDrawerPrefs } from "../src/file_preview_drawer";
 
 function assertEqual<T>(actual: T, expected: T, message?: string): void {
   if (actual !== expected) throw new Error(message ?? `expected ${JSON.stringify(expected)}, got ${JSON.stringify(actual)}`);
@@ -140,5 +141,21 @@ assertOk(frag.textAll().includes("bad"), "blocked link label should remain reada
 assertEqual(frag.findAll("pre").length, 1);
 assertEqual(frag.findAll("blockquote").length, 1);
 assertEqual(frag.findAll("li").length, 2);
+
+// 4. Drawer preference parsing & width clamping
+assertEqual(clampDrawerWidthPct(10), 30);
+assertEqual(clampDrawerWidthPct(50), 50);
+assertEqual(clampDrawerWidthPct(99), 85);
+assertEqual(clampDrawerWidthPct(Number.NaN), DRAWER_DEFAULT_WIDTH_PCT);
+assertDeepEqual(parseDrawerPrefs(null), { widthPct: 50, side: "right", userChoseSide: false });
+assertDeepEqual(parseDrawerPrefs("bad-json"), { widthPct: 50, side: "right", userChoseSide: false });
+assertDeepEqual(
+  parseDrawerPrefs(JSON.stringify({ widthPct: 70, side: "left", userChoseSide: true })),
+  { widthPct: 70, side: "left", userChoseSide: true },
+);
+assertDeepEqual(
+  parseDrawerPrefs(JSON.stringify({ widthPct: 5, side: "top", userChoseSide: "yes" })),
+  { widthPct: 30, side: "right", userChoseSide: false },
+);
 
 console.log("FILE_BROWSER_UNIT_PASS");

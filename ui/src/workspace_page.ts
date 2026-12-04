@@ -47,6 +47,8 @@ import { compareWorkspaceRecords, consumeWorkspaceAutoOpen, readWorkspaceOrder, 
 import { nextInventoryReadOrder } from "./inventory_read_order";
 import { readDocumentCapabilities } from "./capabilities";
 import { UsageGaugeWidget } from "./usage_gauge";
+import { FilePreviewDrawer, type DrawerSide } from "./file_preview_drawer";
+import type { FileLinkTarget } from "./terminal_links";
 
 // --- Posture. Authored in workspace_posture.ts, which
 // the dashboard reads too so that its create affordance and this document's
@@ -856,6 +858,8 @@ export class WorkspacePage {
   private readonly preferences: OperatorPreferencesService;
   private filePreviewUrl?: string;
   private fileBrowserRealms: readonly string[] = Object.freeze([]);
+  private fileDrawer?: FilePreviewDrawer;
+  private filesButton?: HTMLButtonElement;
   private usageGauge?: UsageGaugeWidget;
   private preferenceSub?: OperatorPreferenceSubscription;
   private stopWatchingPreferences?: () => void;
@@ -1490,6 +1494,16 @@ export class WorkspacePage {
 
       const dashboard = element("a", "ws-workspace-dashboard", "Dashboard");
       dashboard.href = "/";
+      const trailing: HTMLElement[] = [saveLayout, undoLayout, revertLayout, saveSwitch, zoom];
+      if (this.fileBrowserRealms.length > 0) {
+        const filesBtn = element("button", "ws-workspace-files", "Files");
+        filesBtn.type = "button";
+        filesBtn.setAttribute("aria-pressed", String(this.fileDrawer?.isOpen === true));
+        filesBtn.title = "Open file browser drawer";
+        filesBtn.addEventListener("click", () => this.toggleFileDrawer());
+        this.filesButton = filesBtn;
+        trailing.push(filesBtn);
+      }
       if (readDocumentCapabilities(this.win.document).usageGauge) {
         this.usageGauge?.dispose();
         const usageGauge = new UsageGaugeWidget({
@@ -1498,10 +1512,10 @@ export class WorkspacePage {
           onLayoutChanged: () => this.updateWorkspaceStripOverflow(),
         });
         this.usageGauge = usageGauge;
-        actions.append(saveLayout, undoLayout, revertLayout, saveSwitch, zoom, usageGauge.element, dashboard);
-      } else {
-        actions.append(saveLayout, undoLayout, revertLayout, saveSwitch, zoom, dashboard);
+        trailing.push(usageGauge.element);
       }
+      trailing.push(dashboard);
+      actions.append(...trailing);
       header.append(srHeading, navCluster, picker, notice, spacer, actions);
 
       if (typeof ResizeObserver !== "undefined") {
@@ -3316,6 +3330,9 @@ export class WorkspacePage {
         this.retireParkedMatching((entry) => entry.pane.identity?.incarnationKey === target.draftScope);
       },
       onHandleConsumed: (handle: string, generation: number) => this.inventory.markHandleConsumed(handle, generation),
+      ...(this.fileBrowserRealms.length > 0 ? {
+        onOpenFile: (target: FileLinkTarget, anchor?: Readonly<{ clientX?: number }>) => this.openFileInDrawer(pane, target, anchor),
+      } : {}),
       // No single-terminal reload key, URL writer, watchReadOnly, or Workspaces
       // switcher tab: the workspace header owns navigation and reload re-resolves.
       onSessionCommitted: (committed: DashboardSession) => {
@@ -3448,6 +3465,9 @@ export class WorkspacePage {
       ...(this.filePreviewUrl ? { filePreviewUrl: this.filePreviewUrl } : {}),
       ...(this.fileBrowserRealms.length > 0 ? { fileBrowserRealms: this.fileBrowserRealms } : {}),
       paneRealm: session.realm,
+      ...(this.fileBrowserRealms.length > 0 ? {
+        onOpenFile: (target: FileLinkTarget, anchor?: Readonly<{ clientX?: number }>) => this.openFileInDrawer(pane, target, anchor),
+      } : {}),
       ...(session.canStageImages ? { stageImage: (file: File, signal: AbortSignal) => stageSessionAttachment(session.realm, file, signal) } : {}),
       stageImageForRealm: (realm: string, file: File, signal: AbortSignal) => stageSessionAttachment(realm, file, signal),
       ...this.paneHostPolicy(pane),
@@ -4908,6 +4928,52 @@ export class WorkspacePage {
     for (const pane of this.panes.values()) pane.controller?.resume();
   }
 
+  private ensureFileDrawer(): FilePreviewDrawer | undefined {
+    if (this.torndown || this.fileBrowserRealms.length === 0) return undefined;
+    if (!this.fileDrawer) {
+      this.fileDrawer = new FilePreviewDrawer({
+        realms: this.fileBrowserRealms,
+        win: this.win,
+        topAnchor: () => this.root.querySelector<HTMLElement>(".ws-workspace-header"),
+        onOpenChange: (open) => {
+          this.filesButton?.setAttribute("aria-pressed", String(open));
+        },
+      });
+    }
+    return this.fileDrawer;
+  }
+
+  private toggleFileDrawer(): void {
+    const drawer = this.ensureFileDrawer();
+    if (!drawer) return;
+    const activePane = this.designated ? this.panes.get(this.designated) : undefined;
+    const activeRealm = activePane?.identity?.selector.realm ?? activePane?.leaf.session.realm;
+    drawer.toggle(activeRealm);
+  }
+
+  private openFileInDrawer(
+    pane: PaneRuntime,
+    target: FileLinkTarget,
+    anchor?: Readonly<{ clientX?: number }>,
+  ): boolean {
+    if (!target.realm || !this.fileBrowserRealms.includes(target.realm)) return false;
+    const drawer = this.ensureFileDrawer();
+    if (!drawer) return false;
+    // Auto-dock opposite the triggering pane's horizontal half so the clicked
+    // terminal stays visible side-by-side by default.
+    const vw = this.win.innerWidth || 1280;
+    const rect = pane.cell.element.getBoundingClientRect();
+    const refX = anchor?.clientX ?? (rect.width > 0 ? rect.left + rect.width / 2 : 0);
+    const preferredSide: DrawerSide = refX < vw / 2 ? "right" : "left";
+    drawer.open({
+      realm: target.realm,
+      path: target.path,
+      ...(target.line !== undefined ? { line: target.line } : {}),
+      ...(target.endLine !== undefined ? { endLine: target.endLine } : {}),
+    }, { preferredSide });
+    return true;
+  }
+
   teardown(reason: string): void {
     if (this.torndown) return;
     this.torndown = true;
@@ -4942,6 +5008,9 @@ export class WorkspacePage {
     this.disposeTap = undefined;
     this.usageGauge?.dispose();
     this.usageGauge = undefined;
+    this.fileDrawer?.dispose();
+    this.fileDrawer = undefined;
+    this.filesButton = undefined;
     this.flushParkedPanes();
     for (const pane of this.panes.values()) pane.controller?.dispose(reason);
     this.panes.clear();

@@ -491,7 +491,8 @@ body.ws-document {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.ws-workspace-zoom[aria-pressed="true"] {
+.ws-workspace-zoom[aria-pressed="true"],
+.ws-workspace-files[aria-pressed="true"] {
   border-color: var(--ws-accent);
   background: color-mix(in srgb, var(--ws-accent) 18%, var(--ws-chrome));
   color: var(--ws-fg);

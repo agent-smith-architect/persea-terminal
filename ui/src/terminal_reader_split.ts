@@ -1,6 +1,6 @@
 import type { IBufferRange, Terminal } from "@xterm/xterm";
 import { TerminalHistoryBackdrop } from "./terminal_history_backdrop";
-import { resolveSingleSelectedLink, type LinkResolveOptions, type LinkSegment } from "./terminal_links";
+import { resolveSingleSelectedLink, type FileLinkTarget, type LinkResolveOptions, type LinkSegment } from "./terminal_links";
 import { openSafeExternalUrl, type LinkAnchorRect } from "./terminal_links_ui";
 import { extractNormalBufferRangeRichCopy, type RichCopyPayload } from "./terminal_rich_copy";
 import { bindTapActivation } from "./tap_activation";
@@ -33,6 +33,7 @@ export type TerminalReaderSplitOptions = Readonly<{
   onVisibilityChanged: (open: boolean) => void;
   copyRich: (plain: string, html: string | undefined) => Promise<boolean>;
   getLinkResolveOptions?: () => LinkResolveOptions | undefined;
+  onActivateLink?: (item: Readonly<{ url: string; kind: "url" | "file"; file?: FileLinkTarget }>, clientX?: number) => boolean;
 }>;
 
 type ReaderSelection = {
@@ -81,6 +82,8 @@ export class TerminalReaderSplit {
   private readonly backdrop: TerminalHistoryBackdrop;
   private readonly cleanup: Array<() => void> = [];
   private selectedLinkUrl = "";
+  private selectedLinkKind: "url" | "file" = "url";
+  private selectedLinkFile?: FileLinkTarget;
 
   private openState = false;
   private orientation: ReaderSplitOrientation = "top";
@@ -195,6 +198,13 @@ export class TerminalReaderSplit {
       if (!event.isTrusted || !alive() || !this.selectedLinkUrl) return;
       event.preventDefault();
       event.stopPropagation();
+      if (this.options.onActivateLink?.({
+        url: this.selectedLinkUrl,
+        kind: this.selectedLinkKind,
+        ...(this.selectedLinkFile ? { file: this.selectedLinkFile } : {}),
+      }, event.clientX)) {
+        return;
+      }
       openSafeExternalUrl(this.selectedLinkUrl);
     };
     openLinkBtn.addEventListener("click", onOpenSelectedLink);
@@ -497,6 +507,7 @@ export class TerminalReaderSplit {
     let url = "";
     let label = "";
     let kind: "url" | "file" = "url";
+    let file: FileLinkTarget | undefined;
     if (hasSel) {
       const payload = this.extractSelectionRichCopy();
       if (payload) {
@@ -505,10 +516,13 @@ export class TerminalReaderSplit {
           url = resolved.url;
           label = resolved.raw;
           kind = resolved.kind;
+          file = resolved.file;
         }
       }
     }
     this.selectedLinkUrl = url;
+    this.selectedLinkKind = kind;
+    this.selectedLinkFile = file;
     this.openLinkBtn.hidden = url === "";
     this.openLinkBtn.textContent = kind === "file" ? "Preview file \u2197" : "Open link \u2197";
     this.openLinkBtn.setAttribute("aria-label", kind === "file" ? "Preview selected file in new tab" : "Open selected link in new tab");
