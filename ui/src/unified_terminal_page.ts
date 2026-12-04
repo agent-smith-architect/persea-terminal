@@ -48,7 +48,7 @@ import { TerminalHistoryBackdrop, applyFrozenCellStyle } from "./terminal_histor
 import { TerminalReaderSplit, type ReaderSplitSyncState } from "./terminal_reader_split";
 import { shouldScrollToBottomOnTerminalData } from "./terminal_input_scroll";
 import { bufferLineSource, frozenLineSource, parseSafeHttpUrl, resolveLinkAt, resolveOscLinkUri, resolveSingleSelectedLink, type LinkResolveOptions, type LinkSegment, type ResolvedTerminalLink } from "./terminal_links";
-import { TerminalLinkUI, isLinkActivationModifier, openSafeExternalUrl, type LinkAnchorRect } from "./terminal_links_ui";
+import { TerminalLinkUI, isLinkActivationModifier, isLinkActivationModifierKey, openSafeExternalUrl, type LinkAnchorRect } from "./terminal_links_ui";
 
 // Reattach burst limiter: more than this many re-attachable refusals within the
 // window means the session is genuinely stuck, so it degrades to a terminal
@@ -234,6 +234,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   private selectLinkLayer?: HTMLDivElement;
   private filePreviewUrl?: string;
   private activeOscLink?: Readonly<{ url: string; raw: string; copyText: string; kind: "url" | "file"; range: IBufferRange; snapshotText: string; generation: number }>;
+  private lastLinkPointer?: Readonly<{ surface: "terminal" | "reader" | "select"; clientX: number; clientY: number }>;
   private quietResumeActive = false;
   private quietResumeTimer?: number;
   private quietResumePendingStatus?: string;
@@ -1429,10 +1430,10 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     stage.append(viewport, readerSplit.panel, readerSplit.divider, fitWidthChip, loading, quick.dock, selectOverlay);
     this.linkUI = new TerminalLinkUI({
       stage,
+      statusHost: controls,
+      statusBefore: geometryReadout,
       isClosed: () => this.closed,
       onToast: (message) => this.showToast(message),
-      onHideHover: () => this.clearLinkHoverState(),
-      zoom: () => this.localZoomFactor(),
     });
     this.selectOverlay = selectOverlay;
     this.selectBody = selectBody;
@@ -1554,7 +1555,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
           // controller so OSC 8 and literal links share one gesture, never
           // invoke window.confirm, and never double-open tabs.
         },
-        hover: (_event, uri, range) => {
+        hover: (event, uri, range) => {
           if (this.closed || !this.presented || this.selectMode || this.historyDrag?.active) return;
           const resolved = resolveOscLinkUri(uri, this.linkResolveOptions());
           if (!resolved) {
@@ -1571,12 +1572,13 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
             snapshotText,
             generation: this.generation,
           });
+          if (!isLinkActivationModifier(event)) {
+            this.clearLinkHoverVisuals();
+            return;
+          }
           this.clearLiteralLinkHighlights();
           this.shell.dataset.linkHover = "true";
-          const anchor = this.oscLinkAnchorRect(range);
-          if (anchor) {
-            this.linkUI.showTooltip({ url: resolved.url, label: resolved.raw, copyText: resolved.copyText, kind: resolved.kind }, anchor);
-          }
+          this.linkUI.showStatus({ url: resolved.url, label: resolved.raw, copyText: resolved.copyText, kind: resolved.kind });
         },
         leave: () => {
           this.clearActiveOscLink();
@@ -7411,21 +7413,26 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.syncSelectLinkHighlight(undefined);
   }
 
+  private clearLinkHoverVisuals(): void {
+    this.clearLiteralLinkHighlights();
+    this.linkUI.hideStatus();
+    delete this.shell.dataset.linkHover;
+  }
+
   private clearActiveOscLink(): void {
     if (!this.activeOscLink) return;
     this.activeOscLink = undefined;
-    this.linkUI.hideTooltip();
+    this.linkUI.hideStatus();
     delete this.shell.dataset.linkHover;
   }
 
   private clearLinkHoverState(): void {
     this.activeOscLink = undefined;
-    this.clearLiteralLinkHighlights();
-    this.linkUI.hideTooltip();
-    delete this.shell.dataset.linkHover;
+    this.clearLinkHoverVisuals();
   }
 
   private clearHoverAndPending(): void {
+    this.lastLinkPointer = undefined;
     this.pendingDesktopLink = undefined;
     this.pendingTouchLink = undefined;
     this.linkUI.clearWindowClickSuppression();
@@ -7553,21 +7560,15 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   }
 
   private installLinkInteractions(): void {
-    const updateHover = (surface: "terminal" | "reader" | "select", event: MouseEvent): void => {
-      if (
-        this.closed
-        || !this.presented
-        || (event.buttons & 1) !== 0
-        || this.historyDrag?.active
-        || this.readerSplit.isDraggingSelection()
-      ) return;
-      const hit = this.resolveLinkOnSurface(surface, event.clientX, event.clientY);
+    const evaluateHoverAt = (surface: "terminal" | "reader" | "select", clientX: number, clientY: number): void => {
+      if (this.closed || !this.presented || this.historyDrag?.active || this.readerSplit.isDraggingSelection()) return;
+      const hit = this.resolveLinkOnSurface(surface, clientX, clientY);
       if (!hit) {
         this.clearLinkHoverState();
         return;
       }
       if (hit.link.source === "osc8") {
-        // xterm paints the native OSC 8 underline; keep our tooltip synchronized.
+        // xterm paints the native OSC 8 underline; keep our toolbar readout synchronized.
         this.clearLiteralLinkHighlights();
       } else if (surface === "terminal") {
         this.activeOscLink = undefined;
@@ -7591,14 +7592,41 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
         this.syncSelectLinkHighlight(hit.link.segments);
       }
       this.shell.dataset.linkHover = "true";
-      if (hit.anchor) {
-        this.linkUI.showTooltip({
-          url: hit.link.url,
-          label: hit.link.raw,
-          copyText: hit.link.copyText,
-          kind: hit.link.kind,
-        }, hit.anchor);
+      this.linkUI.showStatus({
+        url: hit.link.url,
+        label: hit.link.raw,
+        copyText: hit.link.copyText,
+        kind: hit.link.kind,
+      });
+    };
+
+    const updateHover = (surface: "terminal" | "reader" | "select", event: MouseEvent): void => {
+      if (
+        this.closed
+        || !this.presented
+        || (event.buttons & 1) !== 0
+        || this.historyDrag?.active
+        || this.readerSplit.isDraggingSelection()
+      ) return;
+      this.lastLinkPointer = Object.freeze({ surface, clientX: event.clientX, clientY: event.clientY });
+      if (!isLinkActivationModifier(event)) {
+        this.clearLinkHoverVisuals();
+        return;
       }
+      evaluateHoverAt(surface, event.clientX, event.clientY);
+    };
+
+    const onModifierKeyDown = (event: KeyboardEvent): void => {
+      if (event.repeat || this.closed || !this.presented) return;
+      if (!isLinkActivationModifierKey(event.key) || event.altKey) return;
+      const pointer = this.lastLinkPointer;
+      if (!pointer) return;
+      evaluateHoverAt(pointer.surface, pointer.clientX, pointer.clientY);
+    };
+
+    const onModifierKeyUp = (event: KeyboardEvent): void => {
+      if (!isLinkActivationModifierKey(event.key)) return;
+      this.clearLinkHoverVisuals();
     };
 
     const onMouseDownCapture = (surface: "terminal" | "reader" | "select") => (event: MouseEvent): void => {
@@ -7634,7 +7662,6 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       if (
         !event.isTrusted
         || event.button !== 0
-        || !isLinkActivationModifier(event)
         || this.closed
         || !this.presented
         || pending.generation !== this.generation
@@ -7724,7 +7751,10 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     const onTerminalHover = (event: MouseEvent) => updateHover("terminal", event);
     const onReaderHover = (event: MouseEvent) => updateHover("reader", event);
     const onSelectHover = (event: MouseEvent) => updateHover("select", event);
-    const onSurfaceLeave = () => this.clearLinkHoverState();
+    const onSurfaceLeave = () => {
+      this.lastLinkPointer = undefined;
+      this.clearLinkHoverState();
+    };
     const onTerminalMouseDown = onMouseDownCapture("terminal");
     const onReaderMouseDown = onMouseDownCapture("reader");
     const onSelectMouseDown = onMouseDownCapture("select");
@@ -7754,6 +7784,8 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
 
     window.addEventListener("mousemove", onWindowMouseMoveCapture, true);
     window.addEventListener("mouseup", onWindowMouseUpCapture, true);
+    window.addEventListener("keydown", onModifierKeyDown);
+    window.addEventListener("keyup", onModifierKeyUp);
     window.addEventListener("pointermove", onWindowPointerMove, true);
     window.addEventListener("pointerup", onWindowPointerUp, true);
     window.addEventListener("pointercancel", onTouchCancel, true);
@@ -7778,6 +7810,8 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       () => this.selectBody.removeEventListener("scroll", onSurfaceScroll),
       () => window.removeEventListener("mousemove", onWindowMouseMoveCapture, true),
       () => window.removeEventListener("mouseup", onWindowMouseUpCapture, true),
+      () => window.removeEventListener("keydown", onModifierKeyDown),
+      () => window.removeEventListener("keyup", onModifierKeyUp),
       () => window.removeEventListener("pointermove", onWindowPointerMove, true),
       () => window.removeEventListener("pointerup", onWindowPointerUp, true),
       () => window.removeEventListener("pointercancel", onTouchCancel, true),

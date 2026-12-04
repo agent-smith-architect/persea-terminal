@@ -93,7 +93,8 @@ async function main() {
           plan: "team",
           updated_at: staleIso,
           stale: true,
-          windows: [{ id: "session", label: "5h", used_pct: 12, resets_at: resetIso }],
+          reason: "awaiting_refresh",
+          windows: [{ id: "session", label: "5h", used_pct: 92, resets_at: resetIso }],
         },
         {
           id: "cursor",
@@ -135,7 +136,7 @@ async function main() {
       assert.ok(cardsText.includes("Antigravity") && cardsText.includes("Codex") && cardsText.includes("Claude") && cardsText.includes("Cursor"),
         `popover missing providers: ${cardsText}`);
       assert.ok(cardsText.includes("Not signed in"), `popover missing honest unauthenticated label: ${cardsText}`);
-      assert.ok(cardsText.includes("stale"), `popover missing stale tag: ${cardsText}`);
+      assert.ok(cardsText.includes("stale") && cardsText.includes("awaiting refresh"), `popover missing stale reason tag: ${cardsText}`);
 
       // Customize: pin Codex + hide Cursor, then reload and verify persistence.
       await page.locator('.persea-usage-popover__icon-btn[aria-label="Customize visible agents"]').click();

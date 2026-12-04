@@ -895,36 +895,23 @@
 .persea-unified-terminal[data-link-hover="true"] .persea-unified-select__body {
   cursor: pointer;
 }
-.persea-unified-link-tooltip {
-  position: absolute;
-  z-index: 12;
-  display: flex;
-  flex-direction: column;
-  gap: 0.15rem;
-  max-width: min(36rem, calc(100% - 16px));
-  box-sizing: border-box;
-  padding: 0.35rem 0.55rem;
-  border: 1px solid color-mix(in srgb, var(--persea-accent, #8fc7ff) 55%, var(--persea-chrome-bg, #1b1e25));
-  border-radius: 0.4rem;
-  background: color-mix(in srgb, var(--persea-chrome-bg, #1b1e25) 96%, #000);
-  color: var(--persea-chrome-fg, #f3f4f6);
-  box-shadow: 0 8px 24px rgb(0 0 0 / 45%);
+.persea-unified-link-status {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: min(26rem, 42vw);
+  align-self: center;
+  padding: 0.16rem 0.5rem;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--persea-accent, #8fc7ff) 40%, var(--persea-chrome-border, #303642));
+  background: color-mix(in srgb, var(--persea-chrome-bg, #1b1e25) 90%, transparent);
+  color: var(--persea-accent, #8fc7ff);
+  font: 500 0.72rem/1.2 ui-monospace, SFMono-Regular, Menlo, monospace;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
   pointer-events: none;
 }
-.persea-unified-link-tooltip[hidden] { display: none; }
-.persea-unified-link-tooltip__url {
-  font: 500 0.74rem/1.3 ui-monospace, SFMono-Regular, Menlo, monospace;
-  color: var(--persea-accent, #8fc7ff);
-  overflow-wrap: anywhere;
-  display: -webkit-box;
-  -webkit-line-clamp: 3;
-  -webkit-box-orient: vertical;
-  overflow: hidden;
-}
-.persea-unified-link-tooltip__hint {
-  font: 500 0.68rem/1.2 system-ui, sans-serif;
-  color: var(--persea-chrome-muted-fg, #c5d5ec);
-}
+.persea-unified-link-status[hidden] { display: none; }
 .persea-unified-link-pill {
   position: absolute;
   left: 50%;

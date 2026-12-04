@@ -71,11 +71,22 @@ func TestUsageAPIContract(t *testing.T) {
 			"error": "secret-internal-path /home/x/cookie"
 		}`,
 		"claude_current.json": `{
-			"ts": "` + staleTS + `",
+			"ts": "` + freshTS + `",
+			"_usage_updated_at": "` + staleTS + `",
 			"provider": "claude",
-			"status": "error",
+			"status": "ok",
+			"stale": true,
+			"reason": "awaiting_refresh",
 			"plan": "team",
-			"error": "HTTP 429: rate_limit_error internal detail"
+			"session": {"used_pct": 12.0, "resets_at": "` + resetTS + `"},
+			"error": "Access token expired; awaiting CLI refresh (internal detail)"
+		}`,
+		"claude-work_current.json": `{
+			"ts": "` + freshTS + `",
+			"provider": "claude",
+			"label": "Claude Work",
+			"status": "error",
+			"error": "Token expired 5m ago (deferring to running CLI)"
 		}`,
 		"ignored.json": `{"provider":"ignored","status":"ok"}`,
 	}
@@ -117,8 +128,8 @@ func TestUsageAPIContract(t *testing.T) {
 	if err := json.Unmarshal(onResp.Body.Bytes(), &got); err != nil {
 		t.Fatalf("decode on: %v", err)
 	}
-	if !got.Enabled || len(got.Providers) != 4 {
-		t.Fatalf("expected 4 regular providers (symlink excluded), got %+v", got)
+	if !got.Enabled || len(got.Providers) != 5 {
+		t.Fatalf("expected 5 regular providers (multi-account preserved, symlink excluded), got %+v", got)
 	}
 	byID := map[string]usageProviderResponse{}
 	for _, p := range got.Providers {
@@ -136,8 +147,11 @@ func TestUsageAPIContract(t *testing.T) {
 	if cur := byID["cursor"]; cur.Status != "unauthenticated" || cur.Reason != "not_signed_in" {
 		t.Fatalf("unexpected cursor: %+v", cur)
 	}
-	if claude := byID["claude"]; claude.Status != "error" || !claude.Stale || claude.Reason != "rate_limited" {
-		t.Fatalf("unexpected claude: %+v", claude)
+	if claude := byID["claude"]; claude.Status != "ok" || !claude.Stale || claude.Reason != "awaiting_refresh" || claude.UpdatedAt != staleTS || len(claude.Windows) != 1 || claude.Windows[0].UsedPct != 12 {
+		t.Fatalf("unexpected claude last-known-good stale snapshot: %+v", claude)
+	}
+	if cw := byID["claude-work"]; cw.Label != "Claude Work" || cw.Status != "error" || cw.Reason != "error" {
+		t.Fatalf("unexpected claude-work (must not coerce substring 'expired' into session_expired): %+v", cw)
 	}
 
 	// Reject query params and unauthorized users.

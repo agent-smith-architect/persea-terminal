@@ -181,34 +181,63 @@ async function desktopSingleTerminalCase(browser, fixture, api, control, snapsho
     const topPoint = { x: grid.screen.left + grid.cellW * 10, y: seamTop.top + seamTop.height / 2 };
     const bottomPoint = { x: grid.screen.left + grid.cellW * 6, y: grid.liveRows[seamBottomIdx].top + grid.liveRows[seamBottomIdx].height / 2 };
 
-    // Hover top half -> tooltip shows full seam URL + both history & live underline bars exist!
+    // Plain hover without modifier shows ZERO popup/tooltip, zero underline bars,
+    // and leaves Escape completely unobstructed for terminal apps (e.g. Vim).
     await page.mouse.move(topPoint.x, topPoint.y);
+    await delay(80);
+    const plainHoverState = await page.evaluate(() => ({
+      tooltipExists: document.querySelector(".persea-unified-link-tooltip") !== null,
+      statusVisible: !document.querySelector(".persea-unified-link-status")?.hidden,
+      linkHover: document.querySelector(".persea-unified-terminal")?.dataset.linkHover || "",
+      histBars: document.querySelectorAll(".persea-unified-history__link-bar").length,
+      liveBars: document.querySelectorAll(".persea-unified-live-links .persea-unified-link-bar").length,
+    }));
+    check(
+      !plainHoverState.tooltipExists
+      && !plainHoverState.statusVisible
+      && plainHoverState.linkHover === ""
+      && plainHoverState.histBars === 0
+      && plainHoverState.liveBars === 0,
+      "plain hover without modifier must stay completely quiet",
+      plainHoverState,
+    );
+
+    // Holding Control while pointing at the link immediately reveals both halves'
+    // underlines and the non-obstructive toolbar destination readout; releasing clears it.
+    await page.keyboard.down("Control");
+    try {
+      await eventually(async () => {
+        const state = await page.evaluate(() => ({
+          statusVisible: !document.querySelector(".persea-unified-link-status")?.hidden,
+          statusTarget: document.querySelector(".persea-unified-link-status")?.dataset.linkTarget || "",
+          linkHover: document.querySelector(".persea-unified-terminal")?.dataset.linkHover || "",
+          histBars: document.querySelectorAll(".persea-unified-history__link-bar").length,
+          liveBars: document.querySelectorAll(".persea-unified-live-links .persea-unified-link-bar").length,
+        }));
+        check(
+          state.statusVisible && state.statusTarget === seamTarget && state.linkHover === "true" && state.histBars >= 1 && state.liveBars >= 1,
+          "holding Control over seam top half did not highlight both halves with toolbar readout",
+          state,
+        );
+      });
+    } finally {
+      await page.keyboard.up("Control");
+    }
     await eventually(async () => {
-      const state = await page.evaluate(() => ({
-        tipVisible: !document.querySelector(".persea-unified-link-tooltip")?.hidden,
-        tipUrl: document.querySelector(".persea-unified-link-tooltip__url")?.textContent || "",
-        histBars: document.querySelectorAll(".persea-unified-history__link-bar").length,
-        liveBars: document.querySelectorAll(".persea-unified-live-links .persea-unified-link-bar").length,
-      }));
-      check(state.tipVisible && state.tipUrl === seamTarget && state.histBars >= 1 && state.liveBars >= 1,
-        "hovering seam top half did not highlight both halves with full tooltip", state);
+      const hidden = await page.evaluate(() => document.querySelector(".persea-unified-link-status")?.hidden === true);
+      check(hidden, "releasing Control did not hide link toolbar readout");
     });
 
-    // Escape dismisses tooltip cleanly.
-    await page.keyboard.press("Escape");
-    await eventually(async () => {
-      const hidden = await page.evaluate(() => document.querySelector(".persea-unified-link-tooltip")?.hidden === true);
-      check(hidden, "Escape did not dismiss link tooltip");
-    });
-
-    // Ctrl+Click top half (history) -> opens exactly 1 tab to seamTarget.
+    // Ctrl+Click top half (history) — including releasing Ctrl right before mouseup!
     const popups1 = [];
     const onPage1 = (p) => popups1.push(p);
     context.on("page", onPage1);
     await page.keyboard.down("Control");
-    await page.mouse.click(topPoint.x, topPoint.y);
+    await page.mouse.move(topPoint.x, topPoint.y);
+    await page.mouse.down();
     await page.keyboard.up("Control");
-    await eventually(() => check(popups1.length === 1, "Ctrl+Click seam top half should open 1 tab", { count: popups1.length }));
+    await page.mouse.up();
+    await eventually(() => check(popups1.length === 1, "Ctrl+mousedown -> release Ctrl -> mouseup seam top half should open 1 tab", { count: popups1.length }));
     context.off("page", onPage1);
     await verifyOpenedTab(popups1[0], seamTarget, page, originalUrl, "seam top");
 
@@ -236,10 +265,15 @@ async function desktopSingleTerminalCase(browser, fixture, api, control, snapsho
     check(oscRowIdx >= 0, "OSC 8 row not visible", tailGrid.liveRows);
     const oscPoint = { x: tailGrid.screen.left + tailGrid.cellW * 12, y: tailGrid.liveRows[oscRowIdx].top + tailGrid.liveRows[oscRowIdx].height / 2 };
     await page.mouse.move(oscPoint.x, oscPoint.y);
-    await eventually(async () => {
-      const tipUrl = await page.evaluate(() => document.querySelector(".persea-unified-link-tooltip__url")?.textContent || "");
-      check(tipUrl === oscTarget, "OSC 8 tooltip must display real target URI, not spoofed label", { tipUrl, oscTarget });
-    });
+    await page.keyboard.down("Control");
+    try {
+      await eventually(async () => {
+        const statusTarget = await page.evaluate(() => document.querySelector(".persea-unified-link-status")?.dataset.linkTarget || "");
+        check(statusTarget === oscTarget, "OSC 8 toolbar readout must display real target URI, not spoofed label", { statusTarget, oscTarget });
+      });
+    } finally {
+      await page.keyboard.up("Control");
+    }
     const oscPopups = [];
     const onOscPage = (p) => oscPopups.push(p);
     context.on("page", onOscPage);
@@ -429,17 +463,21 @@ async function workspaceReaderAndFrozenSelectCase(browser) {
     });
     check(frozenPoint, "Frozen Select row with original ws01 URL missing");
 
-    // Hover frozen link -> tooltip visible; Escape dismisses tooltip WITHOUT exiting Select!
+    // Modifier-hover frozen link -> toolbar readout shows captured snapshot URL; releasing hides it.
     await page.mouse.move(frozenPoint.x, frozenPoint.y);
+    await page.keyboard.down("Control");
+    try {
+      await eventually(async () => {
+        const target = await panes.nth(0).locator(".persea-unified-link-status").getAttribute("data-link-target");
+        check(target === url1, "Frozen Select toolbar readout did not show captured snapshot URL", { target, url1 });
+      });
+    } finally {
+      await page.keyboard.up("Control");
+    }
     await eventually(async () => {
-      const tip = await panes.nth(0).locator(".persea-unified-link-tooltip__url").textContent();
-      check(tip === url1, "Frozen Select tooltip did not show captured snapshot URL", { tip, url1 });
-    });
-    await page.keyboard.press("Escape");
-    await eventually(async () => {
-      const tipHidden = await panes.nth(0).locator(".persea-unified-link-tooltip").isHidden();
+      const statusHidden = await panes.nth(0).locator(".persea-unified-link-status").isHidden();
       const selectStillOpen = await panes.nth(0).locator(".persea-unified-select").isVisible();
-      check(tipHidden && selectStillOpen, "Escape on Frozen Select link tooltip should keep Select open", { tipHidden, selectStillOpen });
+      check(statusHidden && selectStillOpen, "releasing Control on Frozen Select link should keep Select open", { statusHidden, selectStillOpen });
     });
 
     // Ctrl+Click frozen URL -> opens original captured url1 (NOT url1Replaced)!
@@ -653,9 +691,18 @@ async function fileLinksCase(browser, fixture, api, control) {
     const pathPt = pointForText("long_module_name");
     check(pathPt, `${ENGINE}: could not locate wrapped Unix path`, grid.liveRows);
     await page.mouse.move(pathPt.x, pathPt.y);
-    await page.locator(".persea-unified-link-tooltip:not([hidden])").waitFor({ state: "visible", timeout: 2_000 });
-    const tipText = await page.locator(".persea-unified-link-tooltip").textContent();
-    check(tipText.includes(wrappedPath) && tipText.includes("preview file"), `${ENGINE}: file tooltip mismatch`, { tipText });
+    // Plain hover must NOT show status or tooltip.
+    await delay(60);
+    check(await page.locator(".persea-unified-link-status").isHidden(), `${ENGINE}: plain hover must stay hidden on file path`);
+    await page.keyboard.down(modifier);
+    try {
+      await page.locator(".persea-unified-link-status:not([hidden])").waitFor({ state: "visible", timeout: 2_000 });
+      const statusTarget = await page.locator(".persea-unified-link-status").getAttribute("data-link-target");
+      const statusKind = await page.locator(".persea-unified-link-status").getAttribute("data-link-kind");
+      check(statusTarget === wrappedPath && statusKind === "file", `${ENGINE}: file link toolbar readout mismatch`, { statusTarget, statusKind });
+    } finally {
+      await page.keyboard.up(modifier);
+    }
 
     const expectedPathPreview = `${previewBase}?path=%2Fsrv%2Fworkspace%2Fpackages%2Fcore%2Fsrc%2Flong_module_name_for_wrap_test.ts&line=42&col=7`;
     const [previewTab] = await Promise.all([
@@ -675,7 +722,12 @@ async function fileLinksCase(browser, fixture, api, control) {
     const oscPt = pointForText("notes.md");
     check(oscPt, `${ENGINE}: could not locate OSC 8 file link`, grid.liveRows);
     await page.mouse.move(oscPt.x, oscPt.y);
-    await page.locator(".persea-unified-link-tooltip:not([hidden])").waitFor({ state: "visible", timeout: 2_000 });
+    await page.keyboard.down(modifier);
+    try {
+      await page.locator(".persea-unified-link-status:not([hidden])").waitFor({ state: "visible", timeout: 2_000 });
+    } finally {
+      await page.keyboard.up(modifier);
+    }
     const expectedOscPreview = `${previewBase}?path=%2Fsrv%2Fworkspace%2Fdocs%2Fnotes.md&line=10&end_line=20`;
     const [oscTab] = await Promise.all([
       context.waitForEvent("page", { timeout: 5_000 }),
@@ -694,7 +746,12 @@ async function fileLinksCase(browser, fixture, api, control) {
     const boxPt = pointForText("kind=boxed");
     check(boxPt, `${ENGINE}: could not locate box-bordered URL`, grid.liveRows);
     await page.mouse.move(boxPt.x, boxPt.y);
-    await page.locator(".persea-unified-link-tooltip:not([hidden])").waitFor({ state: "visible", timeout: 2_000 });
+    await page.keyboard.down(modifier);
+    try {
+      await page.locator(".persea-unified-link-status:not([hidden])").waitFor({ state: "visible", timeout: 2_000 });
+    } finally {
+      await page.keyboard.up(modifier);
+    }
     const [boxTab] = await Promise.all([
       context.waitForEvent("page", { timeout: 5_000 }),
       (async () => {

@@ -65,18 +65,19 @@ type rawUsageWindow struct {
 }
 
 type rawUsageFile struct {
-	TS            string           `json:"ts"`
-	UsageUpdated  string           `json:"_usage_updated_at"`
-	Provider      string           `json:"provider"`
-	Label         string           `json:"label"`
-	Status        string           `json:"status"`
-	Plan          string           `json:"plan"`
-	Reason        string           `json:"reason"`
-	Error         string           `json:"error"`
-	LimitReached  bool             `json:"limit_reached"`
-	Session       *rawUsageWindow  `json:"session"`
-	Weekly        *rawUsageWindow  `json:"weekly"`
-	Windows       []rawUsageWindow `json:"windows"`
+	TS           string           `json:"ts"`
+	UsageUpdated string           `json:"_usage_updated_at"`
+	Provider     string           `json:"provider"`
+	Label        string           `json:"label"`
+	Status       string           `json:"status"`
+	Plan         string           `json:"plan"`
+	Stale        bool             `json:"stale"`
+	Reason       string           `json:"reason"`
+	Error        string           `json:"error"`
+	LimitReached bool             `json:"limit_reached"`
+	Session      *rawUsageWindow  `json:"session"`
+	Weekly       *rawUsageWindow  `json:"weekly"`
+	Windows      []rawUsageWindow `json:"windows"`
 }
 
 func defaultProviderLabel(id string) string {
@@ -181,10 +182,14 @@ func normalizeUsageWindow(raw rawUsageWindow, fallbackID, fallbackLabel string) 
 func normalizeUsageStatusAndReason(raw rawUsageFile) (string, string) {
 	status := strings.ToLower(strings.TrimSpace(raw.Status))
 	reason := strings.ToLower(strings.TrimSpace(raw.Reason))
-	errLower := strings.ToLower(raw.Error)
 	switch status {
 	case "ok":
-		return "ok", ""
+		switch reason {
+		case "rate_limited", "awaiting_refresh", "refresh_failed", "network":
+			return "ok", reason
+		default:
+			return "ok", ""
+		}
 	case "unauthenticated":
 		if reason == "session_expired" {
 			return "unauthenticated", "session_expired"
@@ -196,13 +201,16 @@ func normalizeUsageStatusAndReason(raw rawUsageFile) (string, string) {
 		}
 		return "unavailable", "unavailable"
 	default:
-		if strings.Contains(errLower, "429") || strings.Contains(errLower, "rate_limit") || reason == "rate_limited" {
-			return "error", "rate_limited"
-		}
-		if strings.Contains(errLower, "expired") || strings.Contains(errLower, "401") || strings.Contains(errLower, "403") {
+		switch reason {
+		case "rate_limited", "awaiting_refresh", "refresh_failed", "network":
+			return "error", reason
+		case "session_expired":
 			return "unauthenticated", "session_expired"
+		case "not_signed_in":
+			return "unauthenticated", "not_signed_in"
+		default:
+			return "error", "error"
 		}
-		return "error", "error"
 	}
 }
 
@@ -230,10 +238,10 @@ func parseUsageSnapshotFile(dir, fileName string, now time.Time) (usageProviderR
 		return usageProviderResponse{}, false
 	}
 
-	id := strings.ToLower(strings.TrimSpace(raw.Provider))
-	if !usageProviderIDRE.MatchString(id) {
-		id = fallbackID
-	}
+	// Canonical provider ID comes from the filename stem (<id>_current.json)
+	// so multi-account collectors (e.g. claude-work_current.json,
+	// claude-personal_current.json) never collide on raw.Provider.
+	id := fallbackID
 	label := sanitizeUsageText(raw.Label, 32)
 	if label == "" {
 		label = defaultProviderLabel(id)
@@ -242,16 +250,18 @@ func parseUsageSnapshotFile(dir, fileName string, now time.Time) (usageProviderR
 	if strings.EqualFold(plan, "unknown") {
 		plan = ""
 	}
-	updatedISO, updatedTime, hasTime := sanitizeUsageTimestamp(raw.TS)
+	// Prefer _usage_updated_at (last successful reading) over ts (last poll
+	// attempt) so preserved last-known-good snapshots keep their true age.
+	updatedISO, updatedTime, hasTime := sanitizeUsageTimestamp(raw.UsageUpdated)
 	if !hasTime {
-		updatedISO, updatedTime, hasTime = sanitizeUsageTimestamp(raw.UsageUpdated)
+		updatedISO, updatedTime, hasTime = sanitizeUsageTimestamp(raw.TS)
 	}
 	if !hasTime {
 		updatedTime = info.ModTime().UTC()
 		updatedISO = updatedTime.Format(time.RFC3339)
 		hasTime = true
 	}
-	stale := !hasTime || now.Sub(updatedTime) > usageStaleAfter
+	stale := raw.Stale || !hasTime || now.Sub(updatedTime) > usageStaleAfter
 
 	status, reason := normalizeUsageStatusAndReason(raw)
 	windows := make([]usageWindowResponse, 0, 4)

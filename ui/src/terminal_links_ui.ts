@@ -25,10 +25,22 @@ export function linkActivationModifierLabel(): string {
   return isApplePlatform() ? "\u2318" : "Ctrl";
 }
 
+export function isLinkActivationModifierKey(key: string): boolean {
+  return isApplePlatform() ? key === "Meta" : key === "Control";
+}
+
 export function isLinkActivationModifier(event: MouseEvent): boolean {
   if (event.altKey) return false;
   if (isApplePlatform()) return event.metaKey && !event.ctrlKey;
   return event.ctrlKey && !event.metaKey;
+}
+
+/** Middle-truncates long URLs or paths for compact single-line toolbar readouts. */
+export function formatMiddleEllipsis(text: string, maxChars = 64): string {
+  if (text.length <= maxChars || maxChars < 12) return text;
+  const keepStart = Math.ceil((maxChars - 1) * 0.55);
+  const keepEnd = Math.floor((maxChars - 1) * 0.45);
+  return `${text.slice(0, keepStart)}\u2026${text.slice(text.length - keepEnd)}`;
 }
 
 /**
@@ -66,10 +78,10 @@ export async function copyUrlDeviceLocal(rawUrl: string): Promise<boolean> {
 
 export type TerminalLinkUIOptions = Readonly<{
   stage: HTMLElement;
+  statusHost?: HTMLElement;
+  statusBefore?: Node | null;
   isClosed: () => boolean;
   onToast: (message: string) => void;
-  onHideHover?: () => void;
-  zoom?: () => number;
 }>;
 
 function normalizePresentation(input: string | LinkPresentation): Readonly<{
@@ -89,24 +101,24 @@ function normalizePresentation(input: string | LinkPresentation): Readonly<{
 
 /**
  * Per-pane presentation controller for clickable terminal links:
- * - Floating hover tooltip showing full validated destination + modifier hint
+ * - Quiet single-line destination readout inside pane toolbar chrome (shown
+ *   only while Cmd/Ctrl is held over a link; never overlays terminal rows)
  * - Compact out-of-flow touch action pill (Open/Preview in new tab / Copy locally / Dismiss)
  *
- * Mounted inside `.persea-unified-stage` out of grid flow so showing or hiding
- * never perturbs the viewport dimensions watched by ResizeObserver.
+ * Mounted out of terminal grid flow so showing or hiding never perturbs the
+ * viewport dimensions watched by ResizeObserver.
  */
 export class TerminalLinkUI {
-  readonly tooltip: HTMLDivElement;
+  readonly statusEl: HTMLSpanElement;
   readonly pill: HTMLDivElement;
 
-  private readonly tooltipUrl: HTMLSpanElement;
-  private readonly tooltipHint: HTMLSpanElement;
   private readonly pillUrl: HTMLSpanElement;
   private readonly pillOpen: HTMLButtonElement;
   private readonly pillCopy: HTMLButtonElement;
   private readonly pillDismiss: HTMLButtonElement;
 
-  private activeTooltipKey = "";
+  private activeStatusKey = "";
+  private activeStatusRaw = "";
   private activePillUrl = "";
   private activePillCopyText = "";
   private activePillKind: "url" | "file" = "url";
@@ -115,15 +127,10 @@ export class TerminalLinkUI {
   private readonly cleanup: Array<() => void> = [];
 
   constructor(private readonly options: TerminalLinkUIOptions) {
-    const tooltip = document.createElement("div");
-    tooltip.className = "persea-unified-link-tooltip";
-    tooltip.setAttribute("role", "tooltip");
-    tooltip.hidden = true;
-    const tooltipUrl = document.createElement("span");
-    tooltipUrl.className = "persea-unified-link-tooltip__url";
-    const tooltipHint = document.createElement("span");
-    tooltipHint.className = "persea-unified-link-tooltip__hint";
-    tooltip.append(tooltipUrl, tooltipHint);
+    const statusEl = document.createElement("span");
+    statusEl.className = "persea-unified-link-status";
+    statusEl.setAttribute("aria-live", "off");
+    statusEl.hidden = true;
 
     const pill = document.createElement("div");
     pill.className = "persea-unified-link-pill";
@@ -157,11 +164,14 @@ export class TerminalLinkUI {
 
     actions.append(pillOpen, pillCopy, pillDismiss);
     pill.append(pillUrl, actions);
-    options.stage.append(tooltip, pill);
+    if (options.statusHost) {
+      options.statusHost.insertBefore(statusEl, options.statusBefore ?? null);
+    } else {
+      options.stage.append(statusEl);
+    }
+    options.stage.append(pill);
 
-    this.tooltip = tooltip;
-    this.tooltipUrl = tooltipUrl;
-    this.tooltipHint = tooltipHint;
+    this.statusEl = statusEl;
     this.pill = pill;
     this.pillUrl = pillUrl;
     this.pillOpen = pillOpen;
@@ -244,39 +254,43 @@ export class TerminalLinkUI {
     );
   }
 
-  get tooltipVisible(): boolean { return !this.tooltip.hidden; }
+  get statusVisible(): boolean { return !this.statusEl.hidden; }
+  get statusDestination(): string { return this.activeStatusRaw; }
   get pillVisible(): boolean { return !this.pill.hidden; }
   get pillUrlValue(): string { return this.activePillUrl; }
 
-  showTooltip(input: string | LinkPresentation, anchor: LinkAnchorRect): void {
+  showStatus(input: string | LinkPresentation): void {
     if (this.options.isClosed()) return;
     const item = normalizePresentation(input);
     if (!item) {
-      this.hideTooltip();
+      this.hideStatus();
       return;
     }
     const key = `${item.kind}:${item.url}:${item.label}`;
-    if (this.activeTooltipKey !== key || this.tooltip.hidden) {
-      this.activeTooltipKey = key;
-      this.tooltipUrl.textContent = item.label;
-      this.tooltipHint.textContent = item.kind === "file"
-        ? `${linkActivationModifierLabel()}+Click to preview file`
-        : `${linkActivationModifierLabel()}+Click to open in new tab`;
-      this.tooltip.hidden = false;
+    if (this.activeStatusKey !== key || this.statusEl.hidden) {
+      this.activeStatusKey = key;
+      this.activeStatusRaw = item.label;
+      this.statusEl.textContent = formatMiddleEllipsis(item.label, 64);
+      this.statusEl.title = item.label;
+      this.statusEl.dataset.linkKind = item.kind;
+      this.statusEl.dataset.linkTarget = item.label;
+      this.statusEl.hidden = false;
     }
-    this.positionTooltip(anchor);
   }
 
-  hideTooltip(): void {
-    if (!this.tooltip.hidden) this.tooltip.hidden = true;
-    this.activeTooltipKey = "";
+  hideStatus(): void {
+    if (!this.statusEl.hidden) this.statusEl.hidden = true;
+    this.activeStatusKey = "";
+    this.activeStatusRaw = "";
+    delete this.statusEl.dataset.linkKind;
+    delete this.statusEl.dataset.linkTarget;
   }
 
   showPill(input: string | LinkPresentation, tapClientPoint?: Readonly<{ x: number; y: number }>): void {
     if (this.options.isClosed()) return;
     const item = normalizePresentation(input);
     if (!item) return;
-    this.hideTooltip();
+    this.hideStatus();
     this.activePillUrl = item.url;
     this.activePillCopyText = item.copyText;
     this.activePillKind = item.kind;
@@ -311,7 +325,7 @@ export class TerminalLinkUI {
   }
 
   hideAll(): void {
-    this.hideTooltip();
+    this.hideStatus();
     this.hidePill();
     this.pendingWindowClickSuppress = undefined;
   }
@@ -329,46 +343,13 @@ export class TerminalLinkUI {
       this.hidePill();
       return true;
     }
-    if (!this.tooltip.hidden) {
-      this.hideTooltip();
-      this.options.onHideHover?.();
-      return true;
-    }
     return false;
   }
 
   dispose(): void {
     this.hideAll();
     for (const fn of this.cleanup.splice(0)) fn();
-    this.tooltip.remove();
+    this.statusEl.remove();
     this.pill.remove();
-  }
-
-  private positionTooltip(anchor: LinkAnchorRect): void {
-    const stageRect = this.options.stage.getBoundingClientRect();
-    const z = this.options.zoom?.() || 1;
-    const zoom = z > 0 && Number.isFinite(z) ? z : 1;
-    const stageWidth = stageRect.width / zoom;
-    const stageHeight = stageRect.height / zoom;
-    if (!(stageWidth > 0) || !(stageHeight > 0)) return;
-    const tipRect = this.tooltip.getBoundingClientRect();
-    const pad = 8;
-    const gap = 6;
-    const tipWidth = (tipRect.width / zoom) || 240;
-    const tipHeight = (tipRect.height / zoom) || 36;
-
-    const relTop = (anchor.top - stageRect.top) / zoom;
-    const relBottom = (anchor.bottom - stageRect.top) / zoom;
-    const relLeft = (anchor.left - stageRect.left) / zoom;
-
-    const placeAbove = relTop - gap - tipHeight >= pad;
-    const top = placeAbove
-      ? Math.max(pad, relTop - gap - tipHeight)
-      : Math.min(Math.max(pad, stageHeight - tipHeight - pad), relBottom + gap);
-    const maxLeft = Math.max(pad, stageWidth - tipWidth - pad);
-    const left = Math.max(pad, Math.min(maxLeft, relLeft));
-
-    this.tooltip.style.left = `${Math.round(left)}px`;
-    this.tooltip.style.top = `${Math.round(top)}px`;
   }
 }
