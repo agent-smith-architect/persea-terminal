@@ -784,6 +784,10 @@ async function loadingCase(browser, fixture, api, control) {
     try {
       for (const position of POSITIONS) {
         const label = `${viewport.name} ${position}`;
+        // Unload the prior terminal document before resetting fixture handles so
+        // an in-flight WebSocket upgrade from the previous position cannot race
+        // with reset and draw an HTTP 410 console error.
+        await page.goto("about:blank");
         // The hold outlasts the bounded retry below, so a misplaced notice is
         // reported as misplaced rather than as gone.
         await control({ reset: true, holdPrepareMs: 4_000, preferences: { font_size: 14, terminal_position: position } });
@@ -791,7 +795,6 @@ async function loadingCase(browser, fixture, api, control) {
         const session = inventory.realms[0].servers[0].sessions[0];
         const hash = new URLSearchParams({ handle: session.handles.control, mode: "control", history: "1000",
           name: session.name, draft_scope: fixture.draftScope, engine: "unified-dev" });
-        await page.goto("about:blank");
         await page.goto(`${fixture.origin}/terminal?engine=unified-dev#${hash}`);
         await page.locator(".persea-unified-loading").waitFor({ state: "visible" });
         const box = await eventually(async () => {
