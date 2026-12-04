@@ -191,6 +191,16 @@ export function formatRelativeAge(iso: string | undefined, nowMs = Date.now()): 
   return `${Math.floor(hours / 24)}d ago`;
 }
 
+function staleReasonCopy(reason: string | undefined): string {
+  switch (reason) {
+    case "awaiting_refresh": return "awaiting refresh";
+    case "rate_limited": return "rate limited";
+    case "refresh_failed": return "refresh failed";
+    case "network": return "offline";
+    default: return "";
+  }
+}
+
 function statusCopy(provider: UsageProvider): string {
   if (provider.status === "unauthenticated") {
     return provider.reason === "session_expired" ? "Session expired" : "Not signed in";
@@ -199,6 +209,9 @@ function statusCopy(provider: UsageProvider): string {
     return provider.reason === "cli_not_found" ? "CLI unavailable" : "Unavailable";
   }
   if (provider.reason === "rate_limited") return "Rate limited";
+  if (provider.reason === "awaiting_refresh") return "Awaiting refresh";
+  if (provider.reason === "refresh_failed") return "Refresh failed";
+  if (provider.reason === "network") return "Offline";
   return "Unavailable";
 }
 
@@ -239,9 +252,11 @@ export function computePillSummary(providers: readonly UsageProvider[], prefs: U
     }
   }
 
-  let bestProvider = okWithWindows[0]!;
+  const freshPool = okWithWindows.filter((p) => !p.stale);
+  const candidates = freshPool.length > 0 ? freshPool : okWithWindows;
+  let bestProvider = candidates[0]!;
   let bestWindow = peakWindowOf(bestProvider);
-  for (const candidate of okWithWindows.slice(1)) {
+  for (const candidate of candidates.slice(1)) {
     const win = peakWindowOf(candidate);
     if (win.usedPct > bestWindow.usedPct) {
       bestProvider = candidate;
@@ -597,7 +612,14 @@ export class UsageGaugeWidget {
       }
       top.append(nameWrap);
       if (provider.stale) {
-        const staleTag = el("span", "persea-usage-card__stale", provider.updatedAt ? `stale · ${formatRelativeAge(provider.updatedAt, nowMs)}` : "stale");
+        const parts = ["stale"];
+        if (provider.updatedAt) {
+          const age = formatRelativeAge(provider.updatedAt, nowMs);
+          if (age) parts.push(age);
+        }
+        const note = staleReasonCopy(provider.reason);
+        if (note) parts.push(note);
+        const staleTag = el("span", "persea-usage-card__stale", parts.join(" · "));
         top.append(staleTag);
       } else if (provider.updatedAt) {
         top.append(el("span", "persea-usage-card__age", formatRelativeAge(provider.updatedAt, nowMs)));

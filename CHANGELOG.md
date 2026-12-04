@@ -4,6 +4,20 @@ Notable user-facing changes are recorded here. Releases use [Semantic Versioning
 
 ## Unreleased
 
+## 0.1.44 — 2026-12-04
+
+### Changed
+
+- **Quiet modifier-gated terminal link hover:** Removed the floating hover tooltip that overlaid terminal rows on ordinary mouse movement. Plain mouse hover now stays completely quiet and never intercepts `Escape` from terminal applications. Holding `⌘` (macOS) or `Ctrl` (Linux/Windows) activates link underlines, pointer cursor, and a non-obstructive single-line destination readout in the pane toolbar chrome (updated live on modifier key press/release without moving the pointer).
+- **Multi-account & stale-resilient agent usage gauge (`GET /api/usage`):**
+  - Provider IDs now derive from the `<id>_current.json` filename stem so multi-account snapshot files (e.g. `claude-work_current.json` alongside `claude_current.json`) coexist without colliding on `provider`.
+  - Staleness prefers `_usage_updated_at` (last successful reading) over `ts` (last poll attempt) and honors explicit `stale: true` with closed refresh-status reasons (`awaiting_refresh`, `rate_limited`, `refresh_failed`, `network`) on `status: "ok"` snapshots, removing brittle error-string substring heuristics that could mislabel rate-limited or deferred refreshes as `"Session expired"`.
+  - The header pill's peak-usage summary now prefers fresh providers over stale providers so a stale reading never hides an active provider's utilization.
+
+### Fixed
+
+- **Desktop link click modifier release:** Checking `⌘`/`Ctrl` on `mousedown` only (rather than also requiring it held through `mouseup`) ensures releasing the modifier slightly before releasing the mouse button still opens the clicked link.
+
 ## 0.1.43 — 2026-12-04
 
 ### Added

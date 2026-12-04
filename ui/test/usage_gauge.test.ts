@@ -73,6 +73,21 @@ assertEqual(allHidden.label, "Usage");
 assertEqual(allHidden.tone, "muted");
 assertEqual(allHidden.pct, undefined);
 
+// Fresh provider wins over a higher stale provider in peak summary mode
+const freshVsStale = computePillSummary([
+  { id: "stale-high", label: "Old", status: "ok", stale: true, reason: "awaiting_refresh", windows: [{ id: "w", label: "Weekly", usedPct: 88 }] },
+  { id: "fresh-mid", label: "Fresh", status: "ok", stale: false, windows: [{ id: "w", label: "Weekly", usedPct: 54 }] },
+], { hiddenIds: [], order: [], summaryMode: "peak" });
+assertEqual(freshVsStale.label, "54%");
+assertEqual(freshVsStale.tone, "ok");
+
+// Falls back to stale provider cleanly when all providers are stale
+const allStale = computePillSummary([
+  { id: "stale-high", label: "Old", status: "ok", stale: true, reason: "rate_limited", windows: [{ id: "w", label: "Weekly", usedPct: 88 }] },
+], { hiddenIds: [], order: [], summaryMode: "peak" });
+assertEqual(allStale.label, "88%");
+assertEqual(allStale.tone, "muted");
+
 assertEqual(usageTone(69.9), "ok");
 assertEqual(usageTone(70), "warn");
 assertEqual(usageTone(89.9), "warn");
