@@ -1,6 +1,6 @@
 import type { IBufferRange, Terminal } from "@xterm/xterm";
 import { TerminalHistoryBackdrop } from "./terminal_history_backdrop";
-import { resolveSingleSelectedLink, type LinkSegment } from "./terminal_links";
+import { resolveSingleSelectedLink, type LinkResolveOptions, type LinkSegment } from "./terminal_links";
 import { openSafeExternalUrl, type LinkAnchorRect } from "./terminal_links_ui";
 import { extractNormalBufferRangeRichCopy, type RichCopyPayload } from "./terminal_rich_copy";
 import { bindTapActivation } from "./tap_activation";
@@ -32,7 +32,7 @@ export type TerminalReaderSplitOptions = Readonly<{
   syncEviction: () => void;
   onVisibilityChanged: (open: boolean) => void;
   copyRich: (plain: string, html: string | undefined) => Promise<boolean>;
-  getFilePreviewUrl?: () => string | undefined;
+  getLinkResolveOptions?: () => LinkResolveOptions | undefined;
 }>;
 
 type ReaderSelection = {
@@ -500,8 +500,7 @@ export class TerminalReaderSplit {
     if (hasSel) {
       const payload = this.extractSelectionRichCopy();
       if (payload) {
-        const previewUrl = this.options.getFilePreviewUrl?.();
-        const resolved = resolveSingleSelectedLink(payload.plain, previewUrl ? { filePreviewUrl: previewUrl } : undefined);
+        const resolved = resolveSingleSelectedLink(payload.plain, this.options.getLinkResolveOptions?.());
         if (resolved) {
           url = resolved.url;
           label = resolved.raw;

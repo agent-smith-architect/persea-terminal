@@ -855,6 +855,7 @@ export class WorkspacePage {
   private presentationHooksInstalled = false;
   private readonly preferences: OperatorPreferencesService;
   private filePreviewUrl?: string;
+  private fileBrowserRealms: readonly string[] = Object.freeze([]);
   private usageGauge?: UsageGaugeWidget;
   private preferenceSub?: OperatorPreferenceSubscription;
   private stopWatchingPreferences?: () => void;
@@ -904,7 +905,9 @@ export class WorkspacePage {
     // reach every pane of this workspace without a reload.
     this.stopWatchingPreferences = this.preferences.watchExternalChanges({ refetchOnForeground: true });
     this.disposeTap = installTapFeedback(document);
-    this.filePreviewUrl = readDocumentCapabilities(options.win.document).filePreviewUrl;
+    const caps = readDocumentCapabilities(options.win.document);
+    this.filePreviewUrl = caps.filePreviewUrl;
+    this.fileBrowserRealms = caps.fileBrowserRealms;
   }
 
   private isScratch(): boolean {
@@ -3443,6 +3446,8 @@ export class WorkspacePage {
       preferences: this.preferences,
       workspaceCell: true,
       ...(this.filePreviewUrl ? { filePreviewUrl: this.filePreviewUrl } : {}),
+      ...(this.fileBrowserRealms.length > 0 ? { fileBrowserRealms: this.fileBrowserRealms } : {}),
+      paneRealm: session.realm,
       ...(session.canStageImages ? { stageImage: (file: File, signal: AbortSignal) => stageSessionAttachment(session.realm, file, signal) } : {}),
       stageImageForRealm: (realm: string, file: File, signal: AbortSignal) => stageSessionAttachment(realm, file, signal),
       ...this.paneHostPolicy(pane),

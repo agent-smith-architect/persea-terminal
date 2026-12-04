@@ -47,7 +47,7 @@ import { extractFrozenRangeRichCopy, extractLiveSelectionRichCopy, frozenStyleKe
 import { TerminalHistoryBackdrop, applyFrozenCellStyle } from "./terminal_history_backdrop";
 import { TerminalReaderSplit, type ReaderSplitSyncState } from "./terminal_reader_split";
 import { shouldScrollToBottomOnTerminalData } from "./terminal_input_scroll";
-import { bufferLineSource, frozenLineSource, parseSafeHttpUrl, resolveLinkAt, resolveOscLinkUri, resolveSingleSelectedLink, type LinkResolveOptions, type LinkSegment, type ResolvedTerminalLink } from "./terminal_links";
+import { bufferLineSource, frozenLineSource, hasFileLinkDestination, parseSafeHttpUrl, resolveLinkAt, resolveOscLinkUri, resolveSingleSelectedLink, type FileLinkTarget, type LinkResolveOptions, type LinkSegment, type ResolvedTerminalLink } from "./terminal_links";
 import { TerminalLinkUI, isLinkActivationModifier, isLinkActivationModifierKey, openSafeExternalUrl, type LinkAnchorRect } from "./terminal_links_ui";
 
 // Reattach burst limiter: more than this many re-attachable refusals within the
@@ -233,7 +233,9 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   private readonly linkUI: TerminalLinkUI;
   private selectLinkLayer?: HTMLDivElement;
   private filePreviewUrl?: string;
-  private activeOscLink?: Readonly<{ url: string; raw: string; copyText: string; kind: "url" | "file"; range: IBufferRange; snapshotText: string; generation: number }>;
+  private fileBrowserRealms: readonly string[] = Object.freeze([]);
+  private paneRealm?: string;
+  private activeOscLink?: Readonly<{ url: string; raw: string; copyText: string; kind: "url" | "file"; file?: FileLinkTarget; range: IBufferRange; snapshotText: string; generation: number }>;
   private lastLinkPointer?: Readonly<{ surface: "terminal" | "reader" | "select"; clientX: number; clientY: number }>;
   private quietResumeActive = false;
   private quietResumeTimer?: number;
@@ -1373,10 +1375,12 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
         const result = await this.copyToClips(plain, html);
         return result.local;
       },
-      getFilePreviewUrl: () => this.filePreviewUrl,
+      getLinkResolveOptions: () => this.linkResolveOptions(),
     });
     this.readerSplit = readerSplit;
     this.filePreviewUrl = options.filePreviewUrl ? parseSafeHttpUrl(options.filePreviewUrl) : undefined;
+    this.fileBrowserRealms = options.fileBrowserRealms ? Object.freeze([...options.fileBrowserRealms]) : Object.freeze([]);
+    this.paneRealm = options.paneRealm;
 
     const fitWidthChip = document.createElement("div");
     fitWidthChip.className = "persea-unified-fit-chip";
@@ -1568,6 +1572,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
             raw: resolved.raw,
             copyText: resolved.copyText,
             kind: resolved.kind,
+            ...(resolved.file ? { file: resolved.file } : {}),
             range,
             snapshotText,
             generation: this.generation,
@@ -2717,8 +2722,9 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     const keyboardVisible = this.pageTextEntryFocused() || this.keyboardOpen;
     setAvailability(this.sheetHideKeyboardTile, keyboardVisible ? "" : "Keyboard is closed");
     this.sheetHideKeyboardTile.hidden = !keyboardVisible;
-    const selectedLink = resolveSingleSelectedLink(this.contextualSelectionText(), this.linkResolveOptions());
-    const linkUnavailableReason = this.filePreviewUrl ? "Select a single HTTP(S) URL or file path" : "Select a single HTTP(S) URL";
+    const linkOpts = this.linkResolveOptions();
+    const selectedLink = resolveSingleSelectedLink(this.contextualSelectionText(), linkOpts);
+    const linkUnavailableReason = hasFileLinkDestination(linkOpts) ? "Select a single HTTP(S) URL or file path" : "Select a single HTTP(S) URL";
     setAvailability(this.sheetOpenLinkTile, selectedLink ? "" : linkUnavailableReason);
     this.sheetOpenLinkTile.hidden = !selectedLink;
     if (selectedLink) {
@@ -5102,8 +5108,25 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.filePreviewUrl = rawUrl ? parseSafeHttpUrl(rawUrl) : undefined;
   }
 
+  setFileBrowserCapabilities(realms: readonly string[] | undefined, paneRealm?: string): void {
+    if (this.closed) return;
+    this.fileBrowserRealms = realms ? Object.freeze([...realms]) : Object.freeze([]);
+    if (paneRealm !== undefined) this.paneRealm = paneRealm;
+  }
+
+  private currentPaneRealm(): string | undefined {
+    const scopeRealm = this.sessionDraftScope ? sessionScopeIdentity(this.sessionDraftScope)?.realm : undefined;
+    return scopeRealm ?? this.paneRealm;
+  }
+
   private linkResolveOptions(): LinkResolveOptions | undefined {
-    return this.filePreviewUrl ? Object.freeze({ filePreviewUrl: this.filePreviewUrl }) : undefined;
+    const realm = this.currentPaneRealm();
+    const hasBuiltIn = Boolean(realm && this.fileBrowserRealms.includes(realm));
+    if (!hasBuiltIn && !this.filePreviewUrl) return undefined;
+    return Object.freeze({
+      ...(hasBuiltIn && realm ? { realm, fileBrowserRealms: this.fileBrowserRealms } : {}),
+      ...(this.filePreviewUrl ? { filePreviewUrl: this.filePreviewUrl } : {}),
+    });
   }
 
   private renderSessionTag(): void {
@@ -7474,6 +7497,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
           raw: this.activeOscLink.raw,
           copyText: this.activeOscLink.copyText,
           kind: this.activeOscLink.kind,
+          ...(this.activeOscLink.file ? { file: this.activeOscLink.file } : {}),
           source: "osc8" as const,
           segments: Object.freeze([]),
         }),
@@ -7737,6 +7761,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
         label: current.link.raw,
         copyText: current.link.copyText,
         kind: current.link.kind,
+        ...(current.link.file ? { file: current.link.file } : {}),
       }, Object.freeze({ x: event.clientX, y: event.clientY }));
     };
 

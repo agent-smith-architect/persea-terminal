@@ -291,6 +291,8 @@ export type UnifiedPaneControllerOptions = Readonly<{
   preferences?: OperatorPreferencePort;
   workspaceCell?: boolean;
   filePreviewUrl?: string;
+  fileBrowserRealms?: readonly string[];
+  paneRealm?: string;
   initialClaimIntent?: boolean;
   watchReadOnly?: UnifiedTerminalPageOptions["watchReadOnly"];
   switchToControl?: UnifiedTerminalPageOptions["switchToControl"];
@@ -484,6 +486,8 @@ export class UnifiedPaneController {
       ...(options.preferences ? { preferences: options.preferences } : {}),
       ...(options.workspaceCell ? { workspaceCell: true } : {}),
       ...(options.filePreviewUrl ? { filePreviewUrl: options.filePreviewUrl } : {}),
+      ...(options.fileBrowserRealms && options.fileBrowserRealms.length > 0 ? { fileBrowserRealms: options.fileBrowserRealms } : {}),
+      ...(options.paneRealm ? { paneRealm: options.paneRealm } : {}),
     });
     this.transport.bind(this.observingSink());
   }

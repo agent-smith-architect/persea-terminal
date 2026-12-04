@@ -974,6 +974,41 @@ class HostConfigTest(unittest.TestCase):
         ):
             self.assert_invalid(lambda v, bad_val=bad: v["front"].update({"usage_gauge_dir": bad_val}))
 
+    def test_realm_file_browser_renders_and_validates(self) -> None:
+        value = fixture()
+        value["realms"][0]["file_browser"] = {
+            "enabled": True,
+            "roots": [
+                {"label": "work", "path": "/srv/work"},
+                {"label": "docs", "path": "/srv/docs"},
+            ],
+            "max_preview_bytes": 4 << 20,
+            "max_download_bytes": 64 << 20,
+            "max_entries": 1000,
+        }
+        release = self.root / "file-browser-cfg"
+        self.run_helper("render", self.write(value, "fb.json"), release)
+        broker = json.loads((release / "config/broker-desk-a7.json").read_text(encoding="utf-8"))
+        self.assertEqual(broker["file_browser"]["enabled"], True)
+        self.assertEqual(len(broker["file_browser"]["roots"]), 2)
+        self.assertEqual(broker["file_browser"]["max_entries"], 1000)
+        front = json.loads((release / "config/front.json").read_text(encoding="utf-8"))
+        self.assertEqual(front["realms"][0].get("file_browser"), True)
+        self.assertNotIn("file_browser", front["realms"][1])
+        for bad in (
+            {"enabled": False, "roots": [{"label": "w", "path": "/srv/w"}]},
+            {"enabled": True, "roots": []},
+            {"enabled": True, "roots": [{"label": "w", "path": "/"}]},
+            {"enabled": True, "roots": [{"label": "w", "path": "/proc/1"}]},
+            {"enabled": True, "roots": [{"label": "w", "path": "/sys"}]},
+            {"enabled": True, "roots": [{"label": "w", "path": "/dev"}]},
+            {"enabled": True, "roots": [{"label": "w", "path": "relative"}]},
+            {"enabled": True, "roots": [{"label": "a", "path": "/srv/x"}, {"label": "a", "path": "/srv/y"}]},
+            {"enabled": True, "roots": [{"label": "a", "path": "/srv/x"}, {"label": "b", "path": "/srv/x"}]},
+            {"enabled": True, "roots": [{"label": "w", "path": "/srv/w"}], "max_preview_bytes": 100},
+        ):
+            self.assert_invalid(lambda v, bad_val=bad: v["realms"][0].update({"file_browser": bad_val}))
+
     def test_checked_in_tests_and_example_exclude_live_host_identities(self) -> None:
         live = Path("/etc/persea-terminal/host.json")
         if not live.is_file() or live.is_symlink():

@@ -126,6 +126,10 @@ export type UnifiedTerminalPageOptions = Readonly<{
   // Dashboard action that would tear down its siblings.
   workspaceCell?: boolean;
   // Optional operator-configured external file preview endpoint advertised by
-  // GET /api/capabilities. Absent leaves file:// and Unix path links disabled.
+  // GET /api/capabilities. Absent leaves external preview fallback disabled.
   filePreviewUrl?: string;
+  // Realms advertising built-in `/api/files/*` file-browser support.
+  fileBrowserRealms?: readonly string[];
+  // Fallback realm name when composerStorageScope is absent (tests/mock panes).
+  paneRealm?: string;
 }>;

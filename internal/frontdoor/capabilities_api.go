@@ -12,8 +12,9 @@ import (
 // capabilities so default deployments stay silent.
 
 type capabilitiesResponse struct {
-	FilePreviewURL string `json:"file_preview_url,omitempty"`
-	UsageGauge     bool   `json:"usage_gauge,omitempty"`
+	FilePreviewURL    string   `json:"file_preview_url,omitempty"`
+	FileBrowserRealms []string `json:"file_browser_realms,omitempty"`
+	UsageGauge        bool     `json:"usage_gauge,omitempty"`
 }
 
 func (s *Server) getCapabilities(w http.ResponseWriter, r *http.Request) {
@@ -30,10 +31,12 @@ func (s *Server) getCapabilities(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid capabilities request", http.StatusBadRequest)
 		return
 	}
+	fbRealms := s.fileBrowserRealms()
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 	_ = json.NewEncoder(w).Encode(capabilitiesResponse{
-		FilePreviewURL: s.cfg.FilePreviewURL,
-		UsageGauge:     s.cfg.UsageGaugeDir != "",
+		FilePreviewURL:    s.cfg.FilePreviewURL,
+		FileBrowserRealms: fbRealms,
+		UsageGauge:        s.cfg.UsageGaugeDir != "",
 	})
 }

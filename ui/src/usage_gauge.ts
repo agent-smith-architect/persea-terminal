@@ -560,9 +560,7 @@ export class UsageGaugeWidget {
     if (summary.pct !== undefined) {
       this.meter.value = summary.pct;
     }
-    if (this.isOpen() || !snap) {
-      this.renderBody();
-    }
+    this.renderBody();
   }
 
   private renderBody(): void {

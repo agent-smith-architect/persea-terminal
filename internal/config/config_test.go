@@ -541,3 +541,37 @@ func TestFrontUsageGaugeDirValidation(t *testing.T) {
 		}
 	}
 }
+
+func TestBrokerFileBrowserValidation(t *testing.T) {
+	base := `{"realm":"local","front_uid":1000,"servers":[{"label":"default","socket_name":"default"}]`
+	valid := base + `,"file_browser":{"enabled":true,"roots":[{"label":"work","path":"/srv/work"},{"label":"docs","path":"/srv/docs"}]}}`
+	b, err := LoadBroker(write(t, valid))
+	if err != nil {
+		t.Fatalf("valid file_browser rejected: %v", err)
+	}
+	if b.FileBrowser == nil || !b.FileBrowser.Enabled || len(b.FileBrowser.Roots) != 2 ||
+		b.FileBrowser.MaxPreviewBytes != DefaultFileBrowserMaxPreviewBytes ||
+		b.FileBrowser.MaxDownloadBytes != DefaultFileBrowserMaxDownloadBytes ||
+		b.FileBrowser.MaxEntries != DefaultFileBrowserMaxEntries {
+		t.Fatalf("unexpected normalized file_browser: %+v", b.FileBrowser)
+	}
+	for _, bad := range []string{
+		`{"enabled":false,"roots":[{"label":"w","path":"/srv/work"}]}`,
+		`{"enabled":true,"roots":[]}`,
+		`{"enabled":true,"roots":[{"label":"w","path":"/"}]}`,
+		`{"enabled":true,"roots":[{"label":"w","path":"/proc"}]}`,
+		`{"enabled":true,"roots":[{"label":"w","path":"/proc/self"}]}`,
+		`{"enabled":true,"roots":[{"label":"w","path":"/sys/fs"}]}`,
+		`{"enabled":true,"roots":[{"label":"w","path":"/dev"}]}`,
+		`{"enabled":true,"roots":[{"label":"w","path":"relative"}]}`,
+		`{"enabled":true,"roots":[{"label":"w","path":"/srv/../etc"}]}`,
+		`{"enabled":true,"roots":[{"label":"dup","path":"/srv/a"},{"label":"dup","path":"/srv/b"}]}`,
+		`{"enabled":true,"roots":[{"label":"a","path":"/srv/same"},{"label":"b","path":"/srv/same"}]}`,
+		`{"enabled":true,"roots":[{"label":"w","path":"/srv/work"}],"max_preview_bytes":512}`,
+		`{"enabled":true,"roots":[{"label":"w","path":"/srv/work"}],"max_entries":20000}`,
+	} {
+		if _, err := LoadBroker(write(t, base+`,"file_browser":`+bad+`}`)); err == nil {
+			t.Fatalf("expected invalid file_browser %s to fail", bad)
+		}
+	}
+}

@@ -4,6 +4,17 @@ Notable user-facing changes are recorded here. Releases use [Semantic Versioning
 
 ## Unreleased
 
+## 0.1.45 — 2026-12-04
+
+### Added
+
+- **Built-in realm-scoped read-only file browser and preview (`GET /api/files/*`, `/file`):**
+  - Operators can opt each realm into built-in file browsing via `file_browser: { enabled: true, roots: [{ label, path }] }` in host/broker config (rejecting `/` and virtual kernel filesystems such as `/proc`, `/sys`, and `/dev`, with configurable `max_preview_bytes`, `max_download_bytes`, and `max_entries`).
+  - Each realm broker enforces filesystem confinement through Go's `os.OpenRoot` (`openat2` / `RESOLVE_IN_ROOT` semantics), refusing symlinks escaping configured roots, FIFOs/device nodes (`O_NONBLOCK` + `fstat` checks), and oversized reads, streaming bounded 32 KiB frames over the existing broker AF_UNIX socket.
+  - The front door exposes authenticated, same-origin-guarded `GET /api/files/{roots,stat,list,raw}` endpoints with `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`, `Cross-Origin-Resource-Policy: same-origin`, `Content-Security-Policy: default-src 'none'; sandbox`, magic-byte raster image detection (`image/png`, `image/jpeg`, `image/gif`, `image/webp` only), and forced `application/octet-stream` downloads for HTML, SVG, binary files, and explicit downloads.
+  - Added the standalone `/file` route (CSP-strict, zero terminal WebSockets or control leases) with realm selection, root-clamped clickable breadcrumbs, filterable flat directory listings, line-numbered text/code preview with `#Lstart[-Lend]` highlighting, a zero-dependency XSS-safe Markdown rendered/raw toggle, inline raster image preview under `img-src 'self'`, binary download fallback, Copy path, Copy contents (disabled when truncated), and Download.
+  - Realms advertising `file_browser` automatically route terminal Unix paths and `file://` links to same-origin `/file?realm=...` (taking precedence over `front.file_preview_url`, which remains as a fallback when built-in file browsing is not enabled for a realm) and expose a `Files` entry link in the Dashboard header.
+
 ## 0.1.44 — 2026-12-04
 
 ### Changed

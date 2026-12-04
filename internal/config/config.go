@@ -111,12 +111,41 @@ func (s *SessionCreate) AllowsName(name string) bool {
 	return s.pattern != nil && s.pattern.MatchString(name)
 }
 
+const (
+	DefaultFileBrowserMaxPreviewBytes  int64 = 2 << 20
+	MaxFileBrowserPreviewBytes         int64 = 16 << 20
+	DefaultFileBrowserMaxDownloadBytes int64 = 100 << 20
+	MaxFileBrowserDownloadBytes        int64 = 512 << 20
+	DefaultFileBrowserMaxEntries       int   = 2000
+	MaxFileBrowserEntries              int   = 10000
+)
+
+var forbiddenFileBrowserRoots = []string{"/proc", "/sys", "/dev"}
+
+// FileBrowserRoot names one read-only filesystem root exposed by a realm broker.
+type FileBrowserRoot struct {
+	Label string `json:"label"`
+	Path  string `json:"path"`
+}
+
+// FileBrowser opts a realm broker into read-only, root-confined file preview,
+// directory listing, and download RPCs using its own Unix UID. Absent means
+// disabled so existing realms keep zero filesystem browsing exposure.
+type FileBrowser struct {
+	Enabled          bool              `json:"enabled"`
+	Roots            []FileBrowserRoot `json:"roots,omitempty"`
+	MaxPreviewBytes  int64             `json:"max_preview_bytes,omitempty"`
+	MaxDownloadBytes int64             `json:"max_download_bytes,omitempty"`
+	MaxEntries       int               `json:"max_entries,omitempty"`
+}
+
 type Broker struct {
 	Realm              string              `json:"realm"`
 	FrontUID           uint32              `json:"front_uid"`
 	Servers            []TmuxServer        `json:"servers"`
 	SessionCreate      *SessionCreate      `json:"session_create,omitempty"`
 	UnifiedTerminalDev *UnifiedTerminalDev `json:"unified_terminal_dev,omitempty"`
+	FileBrowser        *FileBrowser        `json:"file_browser,omitempty"`
 	// ImageStagingRoot overrides DefaultImageStagingRoot for this host; empty
 	// means the default. Loading normalizes it, so validated configs always
 	// carry the effective root.
@@ -129,6 +158,7 @@ type Realm struct {
 	DisplayName         string `json:"display_name,omitempty"`
 	Socket              string `json:"socket"`
 	BrokerUID           uint32 `json:"broker_uid"`
+	FileBrowser         bool   `json:"file_browser,omitempty"`
 	BrokerUIDConfigured bool   `json:"-"`
 }
 type Ingress struct {
@@ -333,6 +363,7 @@ func (c *Broker) UnmarshalJSON(data []byte) error {
 		Servers            []TmuxServer        `json:"servers"`
 		SessionCreate      *SessionCreate      `json:"session_create"`
 		UnifiedTerminalDev *UnifiedTerminalDev `json:"unified_terminal_dev"`
+		FileBrowser        *FileBrowser        `json:"file_browser"`
 		ImageStagingRoot   string              `json:"image_staging_root"`
 		ImageStagingDir    string              `json:"image_staging_dir"`
 	}
@@ -340,7 +371,7 @@ func (c *Broker) UnmarshalJSON(data []byte) error {
 	if err := strictObject(data, &v); err != nil {
 		return err
 	}
-	c.Realm, c.Servers, c.SessionCreate, c.UnifiedTerminalDev, c.ImageStagingRoot, c.ImageStagingDir = v.Realm, v.Servers, v.SessionCreate, v.UnifiedTerminalDev, v.ImageStagingRoot, v.ImageStagingDir
+	c.Realm, c.Servers, c.SessionCreate, c.UnifiedTerminalDev, c.FileBrowser, c.ImageStagingRoot, c.ImageStagingDir = v.Realm, v.Servers, v.SessionCreate, v.UnifiedTerminalDev, v.FileBrowser, v.ImageStagingRoot, v.ImageStagingDir
 	if v.FrontUID != nil {
 		c.FrontUID, c.FrontUIDConfigured = *v.FrontUID, true
 	}
@@ -353,12 +384,13 @@ func (r *Realm) UnmarshalJSON(data []byte) error {
 		DisplayName string  `json:"display_name,omitempty"`
 		Socket      string  `json:"socket"`
 		BrokerUID   *uint32 `json:"broker_uid"`
+		FileBrowser bool    `json:"file_browser"`
 	}
 	var v wire
 	if err := strictObject(data, &v); err != nil {
 		return err
 	}
-	r.Name, r.DisplayName, r.Socket = v.Name, v.DisplayName, v.Socket
+	r.Name, r.DisplayName, r.Socket, r.FileBrowser = v.Name, v.DisplayName, v.Socket, v.FileBrowser
 	if v.BrokerUID != nil {
 		r.BrokerUID, r.BrokerUIDConfigured = *v.BrokerUID, true
 	}
@@ -434,7 +466,76 @@ func LoadBroker(path string) (Broker, error) {
 	if err := validateUnifiedTerminalDev(c.UnifiedTerminalDev, c.SessionCreate, seen); err != nil {
 		return c, err
 	}
+	if err := validateFileBrowser(c.FileBrowser); err != nil {
+		return c, err
+	}
 	return c, nil
+}
+
+func validFileBrowserRootPath(path string) bool {
+	if path == "" || path == "/" || len(path) > 512 || !utf8.ValidString(path) {
+		return false
+	}
+	for _, r := range path {
+		if r < 0x20 || r == 0x7f {
+			return false
+		}
+	}
+	if !filepath.IsAbs(path) || filepath.Clean(path) != path {
+		return false
+	}
+	for _, forbidden := range forbiddenFileBrowserRoots {
+		if path == forbidden || strings.HasPrefix(path, forbidden+"/") {
+			return false
+		}
+	}
+	return true
+}
+
+func validateFileBrowser(fb *FileBrowser) error {
+	if fb == nil {
+		return nil
+	}
+	if !fb.Enabled {
+		if len(fb.Roots) > 0 || fb.MaxPreviewBytes != 0 || fb.MaxDownloadBytes != 0 || fb.MaxEntries != 0 {
+			return fmt.Errorf("disabled file_browser must not carry roots or limits")
+		}
+		return nil
+	}
+	if len(fb.Roots) == 0 || len(fb.Roots) > 16 {
+		return fmt.Errorf("file_browser.roots must contain 1 to 16 entries")
+	}
+	seenLabels := map[string]bool{}
+	seenPaths := map[string]bool{}
+	for _, root := range fb.Roots {
+		if !labelRE.MatchString(root.Label) || seenLabels[root.Label] {
+			return fmt.Errorf("invalid or duplicate file_browser root label %q", root.Label)
+		}
+		if !validFileBrowserRootPath(root.Path) || seenPaths[root.Path] {
+			return fmt.Errorf("invalid or duplicate file_browser root path %q", root.Path)
+		}
+		seenLabels[root.Label] = true
+		seenPaths[root.Path] = true
+	}
+	if fb.MaxPreviewBytes == 0 {
+		fb.MaxPreviewBytes = DefaultFileBrowserMaxPreviewBytes
+	}
+	if fb.MaxPreviewBytes < 1024 || fb.MaxPreviewBytes > MaxFileBrowserPreviewBytes {
+		return fmt.Errorf("file_browser.max_preview_bytes must be between 1024 and %d", MaxFileBrowserPreviewBytes)
+	}
+	if fb.MaxDownloadBytes == 0 {
+		fb.MaxDownloadBytes = DefaultFileBrowserMaxDownloadBytes
+	}
+	if fb.MaxDownloadBytes < 1024 || fb.MaxDownloadBytes > MaxFileBrowserDownloadBytes {
+		return fmt.Errorf("file_browser.max_download_bytes must be between 1024 and %d", MaxFileBrowserDownloadBytes)
+	}
+	if fb.MaxEntries == 0 {
+		fb.MaxEntries = DefaultFileBrowserMaxEntries
+	}
+	if fb.MaxEntries < 1 || fb.MaxEntries > MaxFileBrowserEntries {
+		return fmt.Errorf("file_browser.max_entries must be between 1 and %d", MaxFileBrowserEntries)
+	}
+	return nil
 }
 
 func validateUnifiedTerminalDev(dev *UnifiedTerminalDev, create *SessionCreate, servers map[string]bool) error {

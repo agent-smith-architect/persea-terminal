@@ -27,6 +27,7 @@ import { bootWorkspace, generateScratchId, safeSessionStorage, writeScratchArran
 import { scratchWorkspaceURL } from "./workspace_url";
 import { nextInventoryReadOrder } from "./inventory_read_order";
 import { readDocumentCapabilities } from "./capabilities";
+import { mountFilePage } from "./file_page";
 
 /**
  * Bounds a fragment-supplied label before it is displayed. Control characters are
@@ -284,6 +285,8 @@ async function mountUnifiedTerminal(params: MountUnifiedTerminalOptions): Promis
     ...(initialIdentity ? { initialIdentity } : {}),
     preferences,
     ...(capabilities.filePreviewUrl ? { filePreviewUrl: capabilities.filePreviewUrl } : {}),
+    ...(capabilities.fileBrowserRealms.length > 0 ? { fileBrowserRealms: capabilities.fileBrowserRealms } : {}),
+    ...(decodedScope?.realm || boundImageRealm ? { paneRealm: decodedScope?.realm ?? boundImageRealm } : {}),
     loadWorkspaces: async (signal: AbortSignal) => (await workspaceAPI.list(signal)).items,
     ...(desktopWorkspaceCapable ? {
       canSplitSession: (target: DashboardSession, _direction: SplitDirection) => {
@@ -719,6 +722,12 @@ async function bootCurrentRoute(): Promise<void> {
   const routeGen = ++routeBootGeneration;
   const initialLoad = routeGen === 1;
   disposeAllRouteMounts();
+  // Standalone built-in file preview & mini-browser route: never opens a
+  // terminal WebSocket, acquires a control lease, or needs terminal style nonces.
+  if (window.location.pathname === "/file") {
+    activeRouteCleanup = mountFilePage(root);
+    return;
+  }
   const styleNonce = documentStyleNonce();
   // The workspace document is decided BEFORE the terminal fragment
   // self-heal below: its fragment contract is {name} or {scratch} only,

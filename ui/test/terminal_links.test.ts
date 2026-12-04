@@ -4,10 +4,12 @@ import {
   MAX_LINK_CHARS,
   MAX_LINK_WRAP_ROWS,
   bufferLineSource,
+  buildBuiltInFileUrl,
   buildFilePreviewUrl,
   frozenLineSource,
   parseSafeFileUri,
   parseSafeHttpUrl,
+  parseSafeLinkTarget,
   parseSafeUnixPathCandidate,
   resolveLinkAt,
   resolveOscLinkUri,
@@ -418,6 +420,36 @@ assertEqual(resolveSingleSelectedUrl("javascript:alert(1)"), undefined);
   assertEqual(selFile?.kind, "file");
   assertEqual(selFile?.copyText, "/srv/repo/app.ts");
   assertEqual(selFile?.url, "https://files.example.ts.net:8384/browse/open?path=%2Fsrv%2Frepo%2Fapp.ts&line=42");
+
+  // Built-in realm file browser takes precedence over deprecated filePreviewUrl.
+  assertEqual(parseSafeLinkTarget("/file?realm=local&path=%2Fsrv%2Fapp.ts#L4"), "/file?realm=local&path=%2Fsrv%2Fapp.ts#L4");
+  assertEqual(parseSafeLinkTarget("/api/files/raw?realm=local"), undefined);
+  assertEqual(parseSafeLinkTarget("//evil.example/file"), undefined);
+  assertEqual(buildBuiltInFileUrl("local", { path: "/srv/app.ts", line: 10, endLine: 20 }), "/file?realm=local&path=%2Fsrv%2Fapp.ts#L10-L20");
+  assertEqual(buildBuiltInFileUrl("../bad", { path: "/srv/app.ts" }), undefined);
+
+  const builtInResolved = resolveLinkAt(src, 0, 8, {
+    realm: "local",
+    fileBrowserRealms: ["local"],
+    filePreviewUrl: previewBase,
+  });
+  assertEqual(builtInResolved?.kind, "file");
+  assertEqual(builtInResolved?.file?.realm, "local");
+  assertEqual(builtInResolved?.url, "/file?realm=local&path=%2Fsrv%2Fproject%2Fsub%2Ffile_name.ts#L42");
+
+  // Realm without file_browser falls back to external previewer if configured, or stays disabled.
+  const otherRealmFallback = resolveLinkAt(src, 0, 8, {
+    realm: "other",
+    fileBrowserRealms: ["local"],
+    filePreviewUrl: previewBase,
+  });
+  assertEqual(otherRealmFallback?.url, "https://files.example.ts.net:8384/browse/open?path=%2Fsrv%2Fproject%2Fsub%2Ffile_name.ts&line=42&col=5");
+  assertEqual(otherRealmFallback?.file?.realm, undefined);
+  assertEqual(resolveLinkAt(src, 0, 8, { realm: "other", fileBrowserRealms: ["local"] }), undefined);
+
+  const builtInOsc = resolveOscLinkUri("file:///srv/repo/app.ts#L5-L9", { realm: "local", fileBrowserRealms: ["local"] });
+  assertEqual(builtInOsc?.url, "/file?realm=local&path=%2Fsrv%2Frepo%2Fapp.ts#L5-L9");
+  assertEqual(builtInOsc?.file?.realm, "local");
 }
 
 console.log("TERMINAL_LINKS_UNIT_PASS");

@@ -63,7 +63,12 @@ TAILSCALE_KEYS = {
 REALM_KEYS = {"id", "display_name", "user", "uid", "servers"}
 # Optional keys are permitted but not required, so an existing manifest stays
 # valid and an absent block keeps that realm attach-only.
-OPTIONAL_REALM_KEYS = {"session_create", "unified_terminal_dev", "image_staging"}
+OPTIONAL_REALM_KEYS = {"session_create", "unified_terminal_dev", "image_staging", "file_browser"}
+FILE_BROWSER_REQUIRED = {"enabled", "roots"}
+FILE_BROWSER_OPTIONAL = {"max_preview_bytes", "max_download_bytes", "max_entries"}
+FILE_BROWSER_ROOT_KEYS = {"label", "path"}
+FORBIDDEN_FILE_BROWSER_ROOTS = ("/proc", "/sys", "/dev")
+FILE_BROWSER_LABEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 SESSION_CREATE_REQUIRED = {"enabled"}
 SESSION_CREATE_OPTIONAL = {"servers", "name_pattern", "max_sessions", "start_directory", "columns", "rows"}
 UNIFIED_TERMINAL_DEV_KEYS = {"enabled", "server", "session", "observer_session"}
@@ -296,6 +301,55 @@ def unified_terminal_dev(
     }
 
 
+def file_browser_config(value: Any, where: str) -> dict[str, Any] | None:
+    if value is None:
+        return None
+    if not isinstance(value, dict):
+        fail(f"{where} must be an object")
+    optional = FILE_BROWSER_OPTIONAL & set(value)
+    block = exact_keys(value, FILE_BROWSER_REQUIRED | optional, where)
+    if block["enabled"] is not True:
+        fail(f"{where}.enabled must be exactly true")
+    raw_roots = block["roots"]
+    if not isinstance(raw_roots, list) or not 1 <= len(raw_roots) <= 16:
+        fail(f"{where}.roots must contain 1 to 16 entries")
+    seen_labels: set[str] = set()
+    seen_paths: set[str] = set()
+    roots: list[dict[str, str]] = []
+    for idx, raw_root in enumerate(raw_roots):
+        rw = f"{where}.roots[{idx}]"
+        entry = exact_keys(raw_root, FILE_BROWSER_ROOT_KEYS, rw)
+        label = exact_string(entry["label"], f"{rw}.label")
+        if not FILE_BROWSER_LABEL_RE.fullmatch(label) or label in seen_labels:
+            fail(f"{rw}.label is invalid or duplicated")
+        path = exact_string(entry["path"], f"{rw}.path")
+        if (
+            not path
+            or path == "/"
+            or len(path.encode()) > 512
+            or not posixpath.isabs(path)
+            or posixpath.normpath(path) != path
+            or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in path)
+        ):
+            fail(f"{rw}.path must be a clean absolute path")
+        for forbidden in FORBIDDEN_FILE_BROWSER_ROOTS:
+            if path == forbidden or path.startswith(forbidden + "/"):
+                fail(f"{rw}.path must not be inside {forbidden}")
+        if path in seen_paths:
+            fail(f"{rw}.path is duplicated")
+        seen_labels.add(label)
+        seen_paths.add(path)
+        roots.append({"label": label, "path": path})
+    rendered: dict[str, Any] = {"enabled": True, "roots": roots}
+    if "max_preview_bytes" in block:
+        rendered["max_preview_bytes"] = exact_int(block["max_preview_bytes"], f"{where}.max_preview_bytes", 1024, 16 << 20)
+    if "max_download_bytes" in block:
+        rendered["max_download_bytes"] = exact_int(block["max_download_bytes"], f"{where}.max_download_bytes", 1024, 512 << 20)
+    if "max_entries" in block:
+        rendered["max_entries"] = exact_int(block["max_entries"], f"{where}.max_entries", 1, 10000)
+    return rendered
+
+
 def validate_manifest(value: Any) -> dict[str, Any]:
     root = exact_keys(value, TOP_KEYS, "manifest")
     if root["version"] != 1 or isinstance(root["version"], bool):
@@ -526,6 +580,7 @@ def validate_manifest(value: Any) -> dict[str, Any]:
         image_staging = realm.get("image_staging", True)
         if not isinstance(image_staging, bool):
             fail(f"{where}.image_staging must be a boolean")
+        fb = file_browser_config(realm.get("file_browser"), f"{where}.file_browser")
         realms.append(
             {
                 "id": realm_id,
@@ -535,6 +590,7 @@ def validate_manifest(value: Any) -> dict[str, Any]:
                 "servers": servers,
                 **({"session_create": creation} if creation is not None else {}),
                 **({"unified_terminal_dev": unified_dev} if unified_dev is not None else {}),
+                **({"file_browser": fb} if fb is not None else {}),
                 "image_staging": image_staging,
             }
         )
@@ -766,6 +822,8 @@ def rendered_files(manifest: dict[str, Any], raw: bytes, digest: str) -> dict[st
             broker_config["session_create"] = realm["session_create"]
         if "unified_terminal_dev" in realm:
             broker_config["unified_terminal_dev"] = realm["unified_terminal_dev"]
+        if "file_browser" in realm:
+            broker_config["file_browser"] = realm["file_browser"]
         if realm["image_staging"]:
             staging_root = manifest["front"].get("staging_root", DEFAULT_IMAGE_STAGING_ROOT)
             # The override travels explicitly so the broker validates its
@@ -777,9 +835,15 @@ def rendered_files(manifest: dict[str, Any], raw: bytes, digest: str) -> dict[st
         files[config_path] = compact_json(broker_config)
         files[unit_path] = broker_unit(manifest, realm)
         broker_units.append(unit)
-        front_realms.append(
-            {"name": realm_id, "display_name": realm["display_name"], "socket": socket, "broker_uid": realm["uid"]}
-        )
+        front_realm_entry: dict[str, Any] = {
+            "name": realm_id,
+            "display_name": realm["display_name"],
+            "socket": socket,
+            "broker_uid": realm["uid"],
+        }
+        if "file_browser" in realm:
+            front_realm_entry["file_browser"] = True
+        front_realms.append(front_realm_entry)
         resolved_realms.append(
             {
                 "id": realm_id,

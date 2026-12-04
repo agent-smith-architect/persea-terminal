@@ -577,10 +577,17 @@ export class Dashboard {
     this.workspaceRefresh.type = "button"; this.workspaceRefresh.setAttribute("aria-label", "Refresh workspaces"); this.workspaceRefresh.addEventListener("click", () => void this.refresh("manual"));
     const clipboard = element("button", "dashboard-clipboard"); clipboard.type = "button"; clipboard.setAttribute("aria-label", "Open shared clipboard"); clipboard.append(clipboardIcon("clipboard"), element("span", undefined, "Clipboard")); clipboard.addEventListener("click", () => this.clipboard.open(clipboard));
     const headerActions = element("div", "dashboard-header-actions");
-    if (readDocumentCapabilities(document).usageGauge) {
+    const caps = readDocumentCapabilities(document);
+    if (caps.usageGauge) {
       const usageGauge = new UsageGaugeWidget({ variant: "dashboard", win: window, fetch: this.fetcher });
       headerActions.append(usageGauge.element);
       this.cleanup.push(() => usageGauge.dispose());
+    }
+    if (caps.fileBrowserRealms.length > 0) {
+      const filesLink = element("a", "action dashboard-files-link", "Files");
+      filesLink.href = `/file?realm=${encodeURIComponent(caps.fileBrowserRealms[0]!)}`;
+      filesLink.setAttribute("aria-label", "Browse files");
+      headerActions.append(filesLink);
     }
     headerActions.append(this.newSession, clipboard);
     header.append(titles, headerActions);

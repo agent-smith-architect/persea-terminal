@@ -1,4 +1,4 @@
-import { parseSafeHttpUrl } from "./terminal_links";
+import { parseSafeHttpUrl, parseSafeLinkTarget, type FileLinkTarget } from "./terminal_links";
 
 export type LinkAnchorRect = Readonly<{
   left: number;
@@ -12,6 +12,7 @@ export type LinkPresentation = Readonly<{
   label?: string;
   copyText?: string;
   kind?: "url" | "file";
+  file?: FileLinkTarget;
 }>;
 
 export function isApplePlatform(): boolean {
@@ -49,7 +50,7 @@ export function formatMiddleEllipsis(text: string, maxChars = 64): string {
  * the opened tab receives null `opener` and an empty referrer.
  */
 export function openSafeExternalUrl(rawUrl: string): Window | null {
-  const safe = parseSafeHttpUrl(rawUrl);
+  const safe = parseSafeLinkTarget(rawUrl);
   if (!safe || typeof window === "undefined") return null;
   return window.open(safe, "_blank", "noopener,noreferrer");
 }
@@ -82,6 +83,7 @@ export type TerminalLinkUIOptions = Readonly<{
   statusBefore?: Node | null;
   isClosed: () => boolean;
   onToast: (message: string) => void;
+  onActivateLink?: (item: Readonly<{ url: string; kind: "url" | "file"; file?: FileLinkTarget }>) => boolean;
 }>;
 
 function normalizePresentation(input: string | LinkPresentation): Readonly<{
@@ -89,14 +91,16 @@ function normalizePresentation(input: string | LinkPresentation): Readonly<{
   label: string;
   copyText: string;
   kind: "url" | "file";
+  file?: FileLinkTarget;
 }> | undefined {
   const rawUrl = typeof input === "string" ? input : input.url;
-  const safe = parseSafeHttpUrl(rawUrl);
+  const safe = parseSafeLinkTarget(rawUrl);
   if (!safe) return undefined;
   const kind = typeof input === "string" ? "url" : (input.kind ?? "url");
   const label = typeof input === "string" ? safe : (input.label || safe);
   const copyText = typeof input === "string" ? safe : (input.copyText || safe);
-  return Object.freeze({ url: safe, label, copyText, kind });
+  const file = typeof input === "string" ? undefined : input.file;
+  return Object.freeze({ url: safe, label, copyText, kind, ...(file ? { file } : {}) });
 }
 
 /**
@@ -122,6 +126,7 @@ export class TerminalLinkUI {
   private activePillUrl = "";
   private activePillCopyText = "";
   private activePillKind: "url" | "file" = "url";
+  private activePillFile?: FileLinkTarget;
   private pendingCompatClick?: Readonly<{ x: number; y: number; expiresAt: number }>;
   private pendingWindowClickSuppress?: Readonly<{ expiresAt: number }>;
   private readonly cleanup: Array<() => void> = [];
@@ -197,7 +202,12 @@ export class TerminalLinkUI {
       event.preventDefault();
       event.stopPropagation();
       const target = this.activePillUrl;
+      const kind = this.activePillKind;
+      const file = this.activePillFile;
       this.hidePill();
+      if (this.options.onActivateLink?.({ url: target, kind, ...(file ? { file } : {}) })) {
+        return;
+      }
       openSafeExternalUrl(target);
     };
     const onCopyClick = (event: MouseEvent) => {
@@ -294,6 +304,7 @@ export class TerminalLinkUI {
     this.activePillUrl = item.url;
     this.activePillCopyText = item.copyText;
     this.activePillKind = item.kind;
+    this.activePillFile = item.file;
     this.pillUrl.textContent = item.label;
     this.pillUrl.title = item.label;
     this.pill.dataset.linkUrl = item.url;
@@ -319,6 +330,7 @@ export class TerminalLinkUI {
     this.activePillUrl = "";
     this.activePillCopyText = "";
     this.activePillKind = "url";
+    this.activePillFile = undefined;
     delete this.pill.dataset.linkUrl;
     delete this.pill.dataset.linkKind;
     this.pendingCompatClick = undefined;

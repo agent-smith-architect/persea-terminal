@@ -158,6 +158,8 @@ function startWorkspaceFixture(ui, options = {}) {
     state.preferencesCorrupt = false;
     state.usageGauge = false;
     state.usagePayload = { enabled: false, generated_at: new Date().toISOString(), providers: [] };
+    state.fileBrowserRealms = [];
+    state.fileBrowserData = null;
     snippets.reset();
     state.holdInventoryMs = 0;
     state.holdWorkspaceWriteMs = 0;
@@ -312,6 +314,8 @@ function startWorkspaceFixture(ui, options = {}) {
         if (typeof input.holdWorkspaceWriteMs === "number") state.holdWorkspaceWriteMs = input.holdWorkspaceWriteMs;
         if (typeof input.usageGauge === "boolean") state.usageGauge = input.usageGauge;
         if (input.usagePayload && typeof input.usagePayload === "object") state.usagePayload = input.usagePayload;
+        if (Array.isArray(input.fileBrowserRealms)) state.fileBrowserRealms = input.fileBrowserRealms.map(String);
+        if (input.fileBrowserData && typeof input.fileBrowserData === "object") state.fileBrowserData = input.fileBrowserData;
         if (input.session) {
           const session = state.sessions.get(input.session);
           if (session) {
@@ -413,6 +417,75 @@ function startWorkspaceFixture(ui, options = {}) {
       response.setHeader("Content-Type", "application/json");
       response.end(JSON.stringify(state.usagePayload));
       return;
+    }
+    if (request.method === "GET" && url.pathname.startsWith("/api/files/")) {
+      state.requestsByPath[url.pathname] = (state.requestsByPath[url.pathname] || 0) + 1;
+      response.setHeader("Cache-Control", "no-store");
+      response.setHeader("X-Content-Type-Options", "nosniff");
+      response.setHeader("Cross-Origin-Resource-Policy", "same-origin");
+      const realm = url.searchParams.get("realm") || "";
+      const reqPath = url.searchParams.get("path") || "";
+      const realmData = state.fileBrowserData && state.fileBrowserData[realm];
+      if (!realmData) {
+        response.writeHead(404, { "Content-Type": "application/json" });
+        response.end(JSON.stringify({ code: "disabled", error: "file browser is disabled for this realm" }));
+        return;
+      }
+      if (url.pathname === "/api/files/roots") {
+        response.setHeader("Content-Type", "application/json");
+        response.end(JSON.stringify({ realm, roots: realmData.roots || [] }));
+        return;
+      }
+      const entry = realmData.entries && realmData.entries[reqPath];
+      if (!entry) {
+        const insideRoot = (realmData.roots || []).some((r) => reqPath === r.path || reqPath.startsWith(`${r.path}/`));
+        response.writeHead(insideRoot ? 404 : 403, { "Content-Type": "application/json" });
+        response.end(JSON.stringify({
+          code: insideRoot ? "not_found" : "outside_roots",
+          error: insideRoot ? "file not found" : "path is outside configured file-browser roots",
+        }));
+        return;
+      }
+      if (url.pathname === "/api/files/stat") {
+        response.setHeader("Content-Type", "application/json");
+        response.end(JSON.stringify(entry.stat));
+        return;
+      }
+      if (url.pathname === "/api/files/list") {
+        if (entry.stat.kind !== "dir") {
+          response.writeHead(400, { "Content-Type": "application/json" });
+          response.end(JSON.stringify({ code: "not_a_dir", error: "not a directory" }));
+          return;
+        }
+        response.setHeader("Content-Type", "application/json");
+        response.end(JSON.stringify(entry.list));
+        return;
+      }
+      if (url.pathname === "/api/files/raw") {
+        if (entry.stat.kind !== "file") {
+          response.writeHead(400, { "Content-Type": "application/json" });
+          response.end(JSON.stringify({ code: "is_a_dir", error: "cannot read directory" }));
+          return;
+        }
+        const download = url.searchParams.get("download") === "1";
+        const inlineText = url.searchParams.get("inline_text") === "1";
+        const buf = entry.base64 ? Buffer.from(entry.base64, "base64") : Buffer.from(entry.content || "", "utf8");
+        const contentType = download
+          ? "application/octet-stream"
+          : entry.imageMime
+            ? entry.imageMime
+            : (entry.binary ? "application/octet-stream" : (inlineText ? "text/plain; charset=utf-8" : "application/octet-stream"));
+        response.setHeader("Content-Security-Policy", "default-src 'none'; sandbox");
+        response.setHeader("Content-Type", contentType);
+        response.setHeader("X-Persea-File-Truncated", entry.truncated ? "true" : "false");
+        response.setHeader("X-Persea-File-Binary", entry.binary ? "true" : "false");
+        response.setHeader("X-Persea-File-Total-Bytes", String(entry.totalBytes ?? buf.length));
+        if (download || contentType === "application/octet-stream") {
+          response.setHeader("Content-Disposition", `attachment; filename="${entry.stat.name}"`);
+        }
+        response.end(buf);
+        return;
+      }
     }
     if (request.method === "GET" && url.pathname === "/api/preferences") {
       state.counters.preferencesGet += 1;
@@ -638,7 +711,7 @@ function startWorkspaceFixture(ui, options = {}) {
       state.counters.favicon += 1;
       response.writeHead(204); response.end(); return;
     }
-    if (request.method === "GET" && (url.pathname === "/" || url.pathname === "/terminal" || url.pathname === "/workspace")) {
+    if (request.method === "GET" && (url.pathname === "/" || url.pathname === "/terminal" || url.pathname === "/workspace" || url.pathname === "/file")) {
       state.counters.documents += 1;
       response.setHeader("Content-Type", "text/html");
       const exact = (url.pathname === "/terminal" || url.pathname === "/workspace") && url.search === "?engine=unified-dev";
@@ -647,6 +720,9 @@ function startWorkspaceFixture(ui, options = {}) {
       let htmlDoc = index;
       if (state.usageGauge) {
         htmlDoc = htmlDoc.replace("</head>", '<meta name="persea-usage-gauge" content="1"></head>');
+      }
+      if (state.fileBrowserRealms.length > 0) {
+        htmlDoc = htmlDoc.replace("</head>", `<meta name="persea-file-browser-realms" content="${state.fileBrowserRealms.join(",")}"></head>`);
       }
       response.end(htmlDoc);
       return;
