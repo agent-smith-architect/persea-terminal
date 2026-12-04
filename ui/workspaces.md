@@ -158,12 +158,13 @@ trusted **Open workspace** click.
   overlapping panes reuse their exact live sockets with zero reconnect or tmux
   resize (including sessions switched in place earlier), and departing desktop
   saved-workspace panes suspend cleanly into a bounded session-identity Cool
-  Pool (up to 1 previous workspace / 6 panes) that releases server `control`
-  leases immediately while keeping the rendered xterm buffer, scroll anchor,
-  unsaved working layout, and `resumePoint` ready. Pooled workspaces appear in
-  the switcher with a **Ready** pill and a one-click `×` release control;
-  flipping back paints the buffer at 0 ms with zero `"Attaching"` overlay flash
-  and catches up over `persea-resume.` delta streaming. Editing the URL hash
+  Pool (up to 4 recently visited workspaces / 24 panes, LRU-evicted) that
+  releases server `control` leases immediately while keeping the rendered xterm
+  buffer, scroll anchor, unsaved working layout, and `resumePoint` ready. Pooled
+  workspaces appear in the switcher with a **Ready** pill and a one-click `×`
+  release control; flipping back paints the buffer at 0 ms with zero
+  `"Attaching"` or transient `"Reconnecting…"` flash and catches up quietly over
+  `persea-resume.` delta streaming. Editing the URL hash
   directly or using browser Back/Forward tears down departed panes and renders
   the destination workspace's landing card rather than auto-attaching.
 - **Keyboard pane picker:** press `Alt+Shift+F6` from a terminal pane to focus

@@ -836,6 +836,7 @@ function startFixture(ui, options = {}) {
     state.adopted = false;
     state.lastAdoptAuthority = null;
     state.imageStaging = false;
+    state.filePreviewUrl = "";
     state.preferences = { version: 1, theme: "default", font_size: null, composer_font_size: 11, terminal_position: "top-center", default_session: null, revision: 0, stored: false, available: true };
     state.dashboardPreferences = { version: 1, favorites: [], revision: 0, available: true };
     state.preferenceOperations = [];
@@ -960,6 +961,13 @@ function startFixture(ui, options = {}) {
       response.end("<!doctype html><meta charset=\"utf-8\"><title>Link Target</title><main id=\"target\">ok</main>");
       return;
     }
+    if (url.pathname === "/__fixture/file-preview" && request.method === "GET") {
+      response.setHeader("Content-Type", "text/html; charset=utf-8");
+      response.setHeader("Content-Security-Policy", "default-src 'none'");
+      response.writeHead(200);
+      response.end("<!doctype html><meta charset=\"utf-8\"><title>File Preview</title><main id=\"preview\">ok</main>");
+      return;
+    }
     if (url.pathname === "/__fixture/control") {
       if (request.method === "POST") {
         const input = (await readJSON(request)) || {};
@@ -978,6 +986,7 @@ function startFixture(ui, options = {}) {
         if (typeof input.failSessionBConnections === "number") state.failSessionBConnections = input.failSessionBConnections;
         if (typeof input.adopted === "boolean") state.adopted = input.adopted;
         if (typeof input.imageStaging === "boolean") state.imageStaging = input.imageStaging;
+        if (typeof input.filePreviewUrl === "string") state.filePreviewUrl = input.filePreviewUrl;
         if (input.preferences && typeof input.preferences === "object") state.preferences = { ...state.preferences, ...input.preferences };
         if (input.geometryA) state.geometryA = { ...input.geometryA };
         if (typeof input.preferencesAvailable === "boolean") state.preferences.available = input.preferencesAvailable;
@@ -1411,7 +1420,12 @@ function startFixture(ui, options = {}) {
         ? `${documentCSP}; style-src-attr 'unsafe-inline'`
         : documentCSP);
       response.setHeader("Set-Cookie", `__Host-persea-terminal-csrf=${CSRF_TOKEN}; Path=/; Secure; SameSite=Strict`);
-      response.end(index);
+      let htmlDoc = index;
+      if (state.filePreviewUrl) {
+        const escaped = state.filePreviewUrl.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+        htmlDoc = htmlDoc.replace("</head>", `<meta name="persea-file-preview-url" content="${escaped}"></head>`);
+      }
+      response.end(htmlDoc);
       return;
     }
     const file = files[url.pathname];

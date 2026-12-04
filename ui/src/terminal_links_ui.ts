@@ -7,6 +7,13 @@ export type LinkAnchorRect = Readonly<{
   bottom: number;
 }>;
 
+export type LinkPresentation = Readonly<{
+  url: string;
+  label?: string;
+  copyText?: string;
+  kind?: "url" | "file";
+}>;
+
 export function isApplePlatform(): boolean {
   if (typeof navigator === "undefined") return false;
   const nav = navigator as Navigator & { userAgentData?: { platform?: string } };
@@ -36,20 +43,25 @@ export function openSafeExternalUrl(rawUrl: string): Window | null {
 }
 
 /**
- * Copies a URL strictly to the device-local clipboard (never shared clips
- * storage, because terminal URLs can embed tokens or private links).
+ * Copies text strictly to the device-local clipboard (never shared clips
+ * storage, because terminal URLs or paths can embed private details).
  */
-export async function copyUrlDeviceLocal(rawUrl: string): Promise<boolean> {
-  const safe = parseSafeHttpUrl(rawUrl);
-  if (!safe || typeof navigator === "undefined" || typeof navigator.clipboard?.writeText !== "function") {
+export async function copyTextDeviceLocal(text: string): Promise<boolean> {
+  if (!text || typeof navigator === "undefined" || typeof navigator.clipboard?.writeText !== "function") {
     return false;
   }
   try {
-    await navigator.clipboard.writeText(safe);
+    await navigator.clipboard.writeText(text);
     return true;
   } catch {
     return false;
   }
+}
+
+/** Copies a validated URL strictly to the device-local clipboard. */
+export async function copyUrlDeviceLocal(rawUrl: string): Promise<boolean> {
+  const safe = parseSafeHttpUrl(rawUrl);
+  return safe ? copyTextDeviceLocal(safe) : false;
 }
 
 export type TerminalLinkUIOptions = Readonly<{
@@ -60,10 +72,25 @@ export type TerminalLinkUIOptions = Readonly<{
   zoom?: () => number;
 }>;
 
+function normalizePresentation(input: string | LinkPresentation): Readonly<{
+  url: string;
+  label: string;
+  copyText: string;
+  kind: "url" | "file";
+}> | undefined {
+  const rawUrl = typeof input === "string" ? input : input.url;
+  const safe = parseSafeHttpUrl(rawUrl);
+  if (!safe) return undefined;
+  const kind = typeof input === "string" ? "url" : (input.kind ?? "url");
+  const label = typeof input === "string" ? safe : (input.label || safe);
+  const copyText = typeof input === "string" ? safe : (input.copyText || safe);
+  return Object.freeze({ url: safe, label, copyText, kind });
+}
+
 /**
  * Per-pane presentation controller for clickable terminal links:
  * - Floating hover tooltip showing full validated destination + modifier hint
- * - Compact out-of-flow touch action pill (Open in new tab / Copy locally / Dismiss)
+ * - Compact out-of-flow touch action pill (Open/Preview in new tab / Copy locally / Dismiss)
  *
  * Mounted inside `.persea-unified-stage` out of grid flow so showing or hiding
  * never perturbs the viewport dimensions watched by ResizeObserver.
@@ -79,8 +106,10 @@ export class TerminalLinkUI {
   private readonly pillCopy: HTMLButtonElement;
   private readonly pillDismiss: HTMLButtonElement;
 
-  private activeTooltipUrl = "";
+  private activeTooltipKey = "";
   private activePillUrl = "";
+  private activePillCopyText = "";
+  private activePillKind: "url" | "file" = "url";
   private pendingCompatClick?: Readonly<{ x: number; y: number; expiresAt: number }>;
   private pendingWindowClickSuppress?: Readonly<{ expiresAt: number }>;
   private readonly cleanup: Array<() => void> = [];
@@ -140,8 +169,6 @@ export class TerminalLinkUI {
     this.pillDismiss = pillDismiss;
 
     const onPillPointerDown = () => {
-      // A fresh pointer press on the pill is a deliberate user gesture, never
-      // the trailing compatibility click from the finger lift that opened it.
       this.pendingCompatClick = undefined;
     };
     const onPillClickCapture = (event: MouseEvent) => {
@@ -164,13 +191,14 @@ export class TerminalLinkUI {
       openSafeExternalUrl(target);
     };
     const onCopyClick = (event: MouseEvent) => {
-      if (!event.isTrusted || this.options.isClosed() || !this.activePillUrl) return;
+      if (!event.isTrusted || this.options.isClosed() || !this.activePillCopyText) return;
       event.preventDefault();
       event.stopPropagation();
-      const target = this.activePillUrl;
-      void copyUrlDeviceLocal(target).then((ok) => {
+      const copyTarget = this.activePillCopyText;
+      const isFile = this.activePillKind === "file";
+      void copyTextDeviceLocal(copyTarget).then((ok) => {
         if (this.options.isClosed()) return;
-        this.options.onToast(ok ? "Link copied to this device" : "Copy unavailable");
+        this.options.onToast(ok ? (isFile ? "Path copied to this device" : "Link copied to this device") : "Copy unavailable");
         if (ok) this.hidePill();
       });
     };
@@ -220,17 +248,20 @@ export class TerminalLinkUI {
   get pillVisible(): boolean { return !this.pill.hidden; }
   get pillUrlValue(): string { return this.activePillUrl; }
 
-  showTooltip(rawUrl: string, anchor: LinkAnchorRect): void {
+  showTooltip(input: string | LinkPresentation, anchor: LinkAnchorRect): void {
     if (this.options.isClosed()) return;
-    const safe = parseSafeHttpUrl(rawUrl);
-    if (!safe) {
+    const item = normalizePresentation(input);
+    if (!item) {
       this.hideTooltip();
       return;
     }
-    if (this.activeTooltipUrl !== safe || this.tooltip.hidden) {
-      this.activeTooltipUrl = safe;
-      this.tooltipUrl.textContent = safe;
-      this.tooltipHint.textContent = `${linkActivationModifierLabel()}+Click to open in new tab`;
+    const key = `${item.kind}:${item.url}:${item.label}`;
+    if (this.activeTooltipKey !== key || this.tooltip.hidden) {
+      this.activeTooltipKey = key;
+      this.tooltipUrl.textContent = item.label;
+      this.tooltipHint.textContent = item.kind === "file"
+        ? `${linkActivationModifierLabel()}+Click to preview file`
+        : `${linkActivationModifierLabel()}+Click to open in new tab`;
       this.tooltip.hidden = false;
     }
     this.positionTooltip(anchor);
@@ -238,18 +269,25 @@ export class TerminalLinkUI {
 
   hideTooltip(): void {
     if (!this.tooltip.hidden) this.tooltip.hidden = true;
-    this.activeTooltipUrl = "";
+    this.activeTooltipKey = "";
   }
 
-  showPill(rawUrl: string, tapClientPoint?: Readonly<{ x: number; y: number }>): void {
+  showPill(input: string | LinkPresentation, tapClientPoint?: Readonly<{ x: number; y: number }>): void {
     if (this.options.isClosed()) return;
-    const safe = parseSafeHttpUrl(rawUrl);
-    if (!safe) return;
+    const item = normalizePresentation(input);
+    if (!item) return;
     this.hideTooltip();
-    this.activePillUrl = safe;
-    this.pillUrl.textContent = safe;
-    this.pillUrl.title = safe;
-    this.pill.dataset.linkUrl = safe;
+    this.activePillUrl = item.url;
+    this.activePillCopyText = item.copyText;
+    this.activePillKind = item.kind;
+    this.pillUrl.textContent = item.label;
+    this.pillUrl.title = item.label;
+    this.pill.dataset.linkUrl = item.url;
+    this.pill.dataset.linkKind = item.kind;
+    this.pillOpen.textContent = item.kind === "file" ? "Preview \u2197" : "Open \u2197";
+    this.pillOpen.setAttribute("aria-label", item.kind === "file" ? "Preview file in new tab" : "Open link in new tab");
+    this.pillCopy.textContent = item.kind === "file" ? "Copy path" : "Copy";
+    this.pillCopy.setAttribute("aria-label", item.kind === "file" ? "Copy file path to this device" : "Copy link to this device");
     this.pill.hidden = false;
     if (tapClientPoint) {
       this.pendingCompatClick = Object.freeze({
@@ -265,7 +303,10 @@ export class TerminalLinkUI {
   hidePill(): void {
     if (!this.pill.hidden) this.pill.hidden = true;
     this.activePillUrl = "";
+    this.activePillCopyText = "";
+    this.activePillKind = "url";
     delete this.pill.dataset.linkUrl;
+    delete this.pill.dataset.linkKind;
     this.pendingCompatClick = undefined;
   }
 
@@ -283,10 +324,6 @@ export class TerminalLinkUI {
     this.pendingWindowClickSuppress = undefined;
   }
 
-  /**
-   * Dismisses the active link pill or tooltip on Escape without propagating to
-   * Select mode or Reader Split Escape handlers.
-   */
   handleEscape(): boolean {
     if (!this.pill.hidden) {
       this.hidePill();

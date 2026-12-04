@@ -290,6 +290,7 @@ export type UnifiedPaneControllerOptions = Readonly<{
   snippets?: SnippetServicePort;
   preferences?: OperatorPreferencePort;
   workspaceCell?: boolean;
+  filePreviewUrl?: string;
   initialClaimIntent?: boolean;
   watchReadOnly?: UnifiedTerminalPageOptions["watchReadOnly"];
   switchToControl?: UnifiedTerminalPageOptions["switchToControl"];
@@ -482,6 +483,7 @@ export class UnifiedPaneController {
       ...(options.snippets ? { snippets: options.snippets } : {}),
       ...(options.preferences ? { preferences: options.preferences } : {}),
       ...(options.workspaceCell ? { workspaceCell: true } : {}),
+      ...(options.filePreviewUrl ? { filePreviewUrl: options.filePreviewUrl } : {}),
     });
     this.transport.bind(this.observingSink());
   }
@@ -581,10 +583,16 @@ export class UnifiedPaneController {
   }
 
   // Reattach with fresh authority, exactly as the notice's Reconnect does.
-  resume(): void {
+  resume(options?: Readonly<{ quiet?: boolean }>): void {
     if (this.disposed || !this.connected || !this.resumeOnRestore) return;
     this.resumeOnRestore = false;
+    if (options?.quiet) this.page.beginQuietResume();
     this.transport.attachAgain();
+  }
+
+  setFilePreviewUrl(rawUrl: string | undefined): void {
+    if (this.disposed) return;
+    this.page.setFilePreviewUrl(rawUrl);
   }
 
   isSuspended(): boolean {

@@ -4,6 +4,20 @@ Notable user-facing changes are recorded here. Releases use [Semantic Versioning
 
 ## Unreleased
 
+## 0.1.42 — 2026-12-04
+
+### Added
+
+- **Optional external file-previewer links (`file://` and absolute Unix paths):** Operators can configure `front.file_preview_url` (strictly validated as an `https://` endpoint and advertised via `GET /api/capabilities` plus a server-injected document `<meta>` tag with zero extra boot requests) to make `file://` OSC 8 hyperlinks, literal `file://` URIs, and absolute Unix file paths (including `:line`, `:line:col`, `#Lstart-Lend`, and soft-wrapped multi-line paths) previewable in a new tab across the live terminal, history backdrop, Reader Split, Frozen Select, and Quick Actions. On touch devices, **Copy path** copies the raw Unix path to the local device clipboard. Unconfigured deployments leave file links completely disabled.
+
+### Changed
+
+- **Lighter, seamless multi-workspace switching:** Expanded the workspace Cool Pool LRU budget from 1 to 4 recently visited workspaces (up to 24 parked panes, still releasing server control leases immediately on departure and manually releasable via `×`), suppressed transient `"Reconnecting… (attempt 1)"` chrome during fast Cool Pool delta catch-up (falling back cleanly to honest reconnecting status after 800 ms or on attempt 2+), and added a cached-inventory freshness guard before reusing unconsumed handles on cold workspace switches.
+
+### Fixed
+
+- **TUI box-border URLs and OSC 8 hover cleanup:** Excluded Unicode box-drawing characters (`U+2500`–`U+257F`) from literal URL matching so URLs adjacent to TUI borders (`│https://…│`) never swallow border glyphs, and cleared stale OSC 8 hover tooltips immediately when the pointer moves outside the link range.
+
 ## 0.1.41 — 2026-12-04
 
 ### Added

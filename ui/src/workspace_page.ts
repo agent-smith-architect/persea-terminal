@@ -45,6 +45,7 @@ import { compareSessionNames, knownOutputTime } from "./session_metadata";
 import { WORKSPACE_NAME_MAX_LENGTH, WORKSPACE_PATH, boundedWorkspaceName, parseWorkspaceLocation, scratchWorkspaceURL, workspaceRouteNotice, workspaceURL } from "./workspace_url";
 import { compareWorkspaceRecords, consumeWorkspaceAutoOpen, readWorkspaceOrder, sortWorkspacesByOrder, writeWorkspaceOrder, writeWorkspaceReloadMarker } from "./workspace_navigation";
 import { nextInventoryReadOrder } from "./inventory_read_order";
+import { readDocumentCapabilities } from "./capabilities";
 
 // --- Posture. Authored in workspace_posture.ts, which
 // the dashboard reads too so that its create affordance and this document's
@@ -214,6 +215,7 @@ export class WorkspaceInventory {
   private handleConsumedGeneration = 0;
   private readonly consumedHandles = new Set<string>();
   private current?: InventorySnapshot;
+  private currentFetchedAtMs = 0;
   private inflight?: Readonly<{ readOrder: number; promise: Promise<InventorySnapshot> }>;
   private requests = 0;
 
@@ -224,11 +226,13 @@ export class WorkspaceInventory {
     if (initial) {
       this.generation = 1;
       this.current = Object.freeze({ generation: 1, readOrder: initial.readOrder, inventory: initial.inventory });
+      this.currentFetchedAtMs = Date.now();
     }
   }
 
   requestCount(): number { return this.requests; }
   latest(): InventorySnapshot | undefined { return this.current; }
+  latestAgeMs(): number { return this.current ? Math.max(0, Date.now() - this.currentFetchedAtMs) : Number.POSITIVE_INFINITY; }
 
   // Records that a one-time attach handle from `generation` has been consumed
   // (by initial mount, session switch, or identity remint), so later callers
@@ -264,6 +268,7 @@ export class WorkspaceInventory {
         if (!this.current || readOrder > this.current.readOrder) {
           this.consumedHandles.clear();
           this.current = Object.freeze({ generation: ++this.generation, readOrder, inventory });
+          this.currentFetchedAtMs = Date.now();
         }
         return this.current;
       }).finally(() => { if (this.inflight?.promise === promise) this.inflight = undefined; });
@@ -719,8 +724,9 @@ type SavedWorkspaceViewState = {
   readonly undoStack: readonly WorkspaceNode[];
 };
 
-const WORKSPACE_POOL_MAX_WORKSPACES = 1;
-const WORKSPACE_POOL_MAX_PANES = PANE_CAP;
+const WORKSPACE_POOL_MAX_WORKSPACES = 4;
+const WORKSPACE_POOL_MAX_PANES = PANE_CAP * WORKSPACE_POOL_MAX_WORKSPACES;
+const CACHED_HANDLE_REUSE_MAX_AGE_MS = 60_000;
 const SVG_NS = "http://www.w3.org/2000/svg";
 
 function buildEditPencilSvg(): SVGSVGElement {
@@ -847,6 +853,7 @@ export class WorkspacePage {
   private presentationTimer?: number;
   private presentationHooksInstalled = false;
   private readonly preferences: OperatorPreferencesService;
+  private filePreviewUrl?: string;
   private preferenceSub?: OperatorPreferenceSubscription;
   private stopWatchingPreferences?: () => void;
   private disposeTap?: () => void;
@@ -895,6 +902,7 @@ export class WorkspacePage {
     // reach every pane of this workspace without a reload.
     this.stopWatchingPreferences = this.preferences.watchExternalChanges({ refetchOnForeground: true });
     this.disposeTap = installTapFeedback(document);
+    this.filePreviewUrl = readDocumentCapabilities(options.win.document).filePreviewUrl;
   }
 
   private isScratch(): boolean {
@@ -2903,7 +2911,7 @@ export class WorkspacePage {
         const cols = pane.columns > 0 ? pane.columns : 80;
         const rows = pane.rows > 0 ? pane.rows : 24;
         pane.cell.setState(Object.freeze({ kind: "live" as const, columns: cols, rows, ...(pane.projectionDetail ? { detail: pane.projectionDetail } : {}) }));
-        pane.controller.resume();
+        pane.controller.resume({ quiet: true });
       }
     }
     this.workingTree = destTree;
@@ -3419,6 +3427,7 @@ export class WorkspacePage {
       ...(session.canStageImages ? { imageRealm: session.realm } : {}),
       preferences: this.preferences,
       workspaceCell: true,
+      ...(this.filePreviewUrl ? { filePreviewUrl: this.filePreviewUrl } : {}),
       ...(session.canStageImages ? { stageImage: (file: File, signal: AbortSignal) => stageSessionAttachment(session.realm, file, signal) } : {}),
       stageImageForRealm: (realm: string, file: File, signal: AbortSignal) => stageSessionAttachment(realm, file, signal),
       ...this.paneHostPolicy(pane),
@@ -4824,11 +4833,13 @@ export class WorkspacePage {
   private async attachAddedEntries(targets: readonly Readonly<{ entry: LeafEntry; pane: PaneRuntime }>[], navGen: number): Promise<void> {
     if (targets.length === 0 || this.torndown || navGen !== this.navigationGeneration) return;
     const cached = this.inventory.latest();
-    const canReuseCached = cached !== undefined && targets.every(({ entry }) => {
-      const resolved = resolveLeaf(cached, entry.leaf.session);
-      if (resolved.kind !== "resolved") return false;
-      return !this.inventory.isHandleConsumed(resolved.session.handles.control);
-    });
+    const canReuseCached = cached !== undefined
+      && this.inventory.latestAgeMs() < CACHED_HANDLE_REUSE_MAX_AGE_MS
+      && targets.every(({ entry }) => {
+        const resolved = resolveLeaf(cached, entry.leaf.session);
+        if (resolved.kind !== "resolved") return false;
+        return !this.inventory.isHandleConsumed(resolved.session.handles.control);
+      });
     let snapshot: InventorySnapshot | undefined = canReuseCached ? cached : undefined;
     if (!snapshot) {
       try {

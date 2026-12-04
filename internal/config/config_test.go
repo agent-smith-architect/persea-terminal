@@ -479,3 +479,47 @@ func TestIngressHermeticTLSDefaultsOffAndParses(t *testing.T) {
 		t.Fatal("non-loopback authority accepted hermetic_tls")
 	}
 }
+
+func TestFrontFilePreviewURLValidation(t *testing.T) {
+	prodIngress := Ingress{
+		SocketPath:        ProductionSocketPath,
+		PeerUID:           0,
+		PeerUIDConfigured: true,
+		CanonicalHost:     "terminal.example.ts.net",
+		OperatorLogin:     "operator@example.com",
+		MaxConnections:    64,
+	}
+	hermeticIngress := Ingress{
+		SocketPath:        "/tmp/front.sock",
+		PeerUID:           1000,
+		PeerUIDConfigured: true,
+		CanonicalHost:     "127.0.0.1:43210",
+		OperatorLogin:     "operator@example.com",
+		MaxConnections:    64,
+	}
+	if err := validateFilePreviewURL("", prodIngress, 0); err != nil {
+		t.Fatalf("empty url rejected: %v", err)
+	}
+	if err := validateFilePreviewURL("https://files.example.ts.net:8384/browse/open", prodIngress, 0); err != nil {
+		t.Fatalf("valid https url rejected: %v", err)
+	}
+	if err := validateFilePreviewURL("http://127.0.0.1:8384/open", hermeticIngress, 1000); err != nil {
+		t.Fatalf("hermetic loopback http url rejected: %v", err)
+	}
+	for _, bad := range []string{
+		"http://files.example.ts.net/open",
+		"javascript:alert(1)",
+		"file:///etc/passwd",
+		"https://user:pass@files.example.ts.net/open",
+		"https://files.example.ts.net/open#frag",
+		"https://files.example.ts.net/open\\evil",
+		"https://files.example.ts.net/open with space",
+	} {
+		if err := validateFilePreviewURL(bad, prodIngress, 0); err == nil {
+			t.Fatalf("expected %q to be rejected on production ingress", bad)
+		}
+	}
+	if err := validateFilePreviewURL("http://files.example.ts.net/open", hermeticIngress, 1000); err == nil {
+		t.Fatal("non-loopback http accepted on hermetic ingress")
+	}
+}

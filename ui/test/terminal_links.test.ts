@@ -4,9 +4,14 @@ import {
   MAX_LINK_CHARS,
   MAX_LINK_WRAP_ROWS,
   bufferLineSource,
+  buildFilePreviewUrl,
   frozenLineSource,
+  parseSafeFileUri,
   parseSafeHttpUrl,
+  parseSafeUnixPathCandidate,
   resolveLinkAt,
+  resolveOscLinkUri,
+  resolveSingleSelectedLink,
   resolveSingleSelectedUrl,
   type LinkSegment,
 } from "../src/terminal_links";
@@ -334,5 +339,85 @@ assertEqual(resolveSingleSelectedUrl("(http://[::1]:3000/test)"), "http://[::1]:
 assertEqual(resolveSingleSelectedUrl("https://a.example https://b.example"), undefined);
 assertEqual(resolveSingleSelectedUrl("file:///etc/hosts"), undefined);
 assertEqual(resolveSingleSelectedUrl("javascript:alert(1)"), undefined);
+
+// 9. Box-drawing borders directly adjacent to URLs must not be swallowed
+{
+  const cols = 40;
+  const line = "│https://example.com/runs/7│            ";
+  assertBothAdapters("tight box-bordered url", cols, [asciiRow(line, cols)], 0, 10, "https://example.com/runs/7", [
+    { row: 0, startCol: 1, endCol: 27 },
+  ]);
+}
+
+// 10. File URI & Unix path validation + previewer URL construction
+{
+  const previewBase = "https://files.example.ts.net:8384/browse/open";
+  assertDeepEqual(parseSafeFileUri("file:///srv/repo/src/app.ts"), { path: "/srv/repo/src/app.ts" });
+  assertDeepEqual(parseSafeFileUri("file://localhost/srv/repo/notes.md#L10-L25"), { path: "/srv/repo/notes.md", line: 10, endLine: 25 });
+  assertDeepEqual(parseSafeFileUri("file:///srv/repo/my%20file.ts:42:5"), { path: "/srv/repo/my file.ts", line: 42, col: 5 });
+  assertEqual(parseSafeFileUri("file://evil.example/srv/repo/app.ts"), undefined);
+  assertEqual(parseSafeFileUri("file:///srv/../etc/passwd"), undefined);
+  assertEqual(parseSafeFileUri("file:///single"), undefined);
+
+  assertDeepEqual(parseSafeUnixPathCandidate("/srv/repo/src/app.ts:42:9"), { path: "/srv/repo/src/app.ts", line: 42, col: 9 });
+  assertDeepEqual(parseSafeUnixPathCandidate("/srv/repo/notes.md#L12-L18"), { path: "/srv/repo/notes.md", line: 12, endLine: 18 });
+  assertEqual(parseSafeUnixPathCandidate("/api"), undefined);
+  assertEqual(parseSafeUnixPathCandidate("//comment/line"), undefined);
+  assertEqual(parseSafeUnixPathCandidate("/srv/repo/../secret.txt"), undefined);
+
+  assertEqual(
+    buildFilePreviewUrl(previewBase, { path: "/srv/repo/app.ts", line: 42, endLine: 50 }),
+    "https://files.example.ts.net:8384/browse/open?path=%2Fsrv%2Frepo%2Fapp.ts&line=42&end_line=50",
+  );
+  assertEqual(buildFilePreviewUrl("javascript:alert(1)", { path: "/srv/repo/app.ts" }), undefined);
+
+  // OSC 8 resolver accepts HTTP(S) always, file:// only when previewer is configured.
+  assertEqual(resolveOscLinkUri("file:///srv/repo/app.ts#L5")?.url, undefined);
+  const oscFile = resolveOscLinkUri("file:///srv/repo/app.ts#L5-L9", { filePreviewUrl: previewBase });
+  assertEqual(oscFile?.kind, "file");
+  assertEqual(oscFile?.raw, "/srv/repo/app.ts#L5-L9");
+  assertEqual(oscFile?.copyText, "/srv/repo/app.ts");
+  assertEqual(oscFile?.url, "https://files.example.ts.net:8384/browse/open?path=%2Fsrv%2Frepo%2Fapp.ts&line=5&end_line=9");
+  assertEqual(resolveOscLinkUri("javascript:alert(1)", { filePreviewUrl: previewBase }), undefined);
+  assertEqual(resolveOscLinkUri("file://evil.example/etc/passwd", { filePreviewUrl: previewBase }), undefined);
+
+  // Soft-wrapped Unix path & box-bordered path resolve ONLY when filePreviewUrl is configured.
+  const cols = 22;
+  const wrappedPathRows = [
+    asciiRow("see │/srv/project/sub/", cols, false),
+    asciiRow("file_name.ts:42:5│ ok ", cols, true),
+  ];
+  const src = bufferLineSource(makeMockBuffer(cols, wrappedPathRows), cols);
+  assertEqual(resolveLinkAt(src, 0, 8), undefined, "unix path must stay inactive when filePreviewUrl is unconfigured");
+  const resolved = resolveLinkAt(src, 0, 8, { filePreviewUrl: previewBase });
+  assertEqual(resolved?.kind, "file");
+  assertEqual(resolved?.raw, "/srv/project/sub/file_name.ts:42:5");
+  assertEqual(resolved?.copyText, "/srv/project/sub/file_name.ts");
+  assertEqual(
+    resolved?.url,
+    "https://files.example.ts.net:8384/browse/open?path=%2Fsrv%2Fproject%2Fsub%2Ffile_name.ts&line=42&col=5",
+  );
+  assertDeepEqual(resolved?.segments, [
+    { row: 0, startCol: 5, endCol: 22 },
+    { row: 1, startCol: 0, endCol: 17 },
+  ]);
+
+  // False positives: relative word/path, HTTP(S) URLs, single segments must not mis-classify as file links.
+  const fpCols = 64;
+  const fpRow = asciiRow("rel foo/bar/baz.ts and https://example.com/a/b and /api end", fpCols);
+  const fpSrc = bufferLineSource(makeMockBuffer(fpCols, [fpRow]), fpCols);
+  assertEqual(resolveLinkAt(fpSrc, 0, 8, { filePreviewUrl: previewBase }), undefined, "word/path must not match /bar/baz.ts");
+  const httpHit = resolveLinkAt(fpSrc, 0, 35, { filePreviewUrl: previewBase });
+  assertEqual(httpHit?.kind, "url");
+  assertEqual(httpHit?.url, "https://example.com/a/b");
+  assertEqual(resolveLinkAt(fpSrc, 0, 52, { filePreviewUrl: previewBase }), undefined, "single segment /api must not match");
+
+  // resolveSingleSelectedLink supports wrapped Unix paths & file:// URIs when configured.
+  assertEqual(resolveSingleSelectedLink("(/srv/repo/app.ts:42)"), undefined);
+  const selFile = resolveSingleSelectedLink("(/srv/repo/app.ts:42).", { filePreviewUrl: previewBase });
+  assertEqual(selFile?.kind, "file");
+  assertEqual(selFile?.copyText, "/srv/repo/app.ts");
+  assertEqual(selFile?.url, "https://files.example.ts.net:8384/browse/open?path=%2Fsrv%2Frepo%2Fapp.ts&line=42");
+}
 
 console.log("TERMINAL_LINKS_UNIT_PASS");

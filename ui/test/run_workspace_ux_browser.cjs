@@ -833,6 +833,47 @@ async function main() {
       const afterDirectOverlap = await snap();
       assert.equal(afterDirectOverlap.attachments.find((a) => a.session === "ws05" && a.live)?.id, gammaWs05Id, "direct Gamma -> Beta switch must reuse ws05's exact live socket");
 
+      // Multi-workspace Cool Pool (up to 4 workspaces) + quiet resume:
+      // Stamp ws02 in Alpha, switch Alpha -> Beta -> Gamma -> Alpha; Alpha must
+      // NOT be evicted after visiting Gamma, restores ws02's exact .xterm DOM
+      // node, and suppresses any "Reconnecting… (attempt 1)" flash on restore.
+      await page.locator('.ws-workspace-tab[data-ws-workspace="Alpha"]').click();
+      await page.waitForFunction(() => document.querySelector(".ws-workspace-title")?.textContent === "Alpha"
+        && document.querySelectorAll('.ws-cell[data-ws-state="live"] .xterm-rows').length === 2);
+      await page.evaluate(() => {
+        const x = document.querySelector('.ws-cell[data-ws-session="ws02"] .xterm');
+        if (x) x.dataset.wsMultiPoolStamp = "ws02-multi-pool";
+      });
+      await page.locator('.ws-workspace-tab[data-ws-workspace="Beta"]').click();
+      await page.waitForFunction(() => document.querySelector(".ws-workspace-title")?.textContent === "Beta"
+        && document.querySelectorAll('.ws-cell[data-ws-state="live"] .xterm-rows').length === 2);
+      await page.locator('.ws-workspace-tab[data-ws-workspace="Gamma"]').click();
+      await page.waitForFunction(() => document.querySelector(".ws-workspace-title")?.textContent === "Gamma"
+        && document.querySelectorAll('.ws-cell[data-ws-state="live"] .xterm-rows').length === 2);
+      await page.locator('.ws-workspace-tab[data-ws-workspace="Alpha"]').click();
+      const immediateRestore = await page.evaluate(() => ({
+        title: document.querySelector(".ws-workspace-title")?.textContent ?? "",
+        ws02Stamp: document.querySelector('.ws-cell[data-ws-session="ws02"] .xterm')?.dataset.wsMultiPoolStamp ?? "",
+        reconnectingTexts: [...document.querySelectorAll(".persea-unified-status")].map((el) => el.textContent?.trim() ?? "").filter(Boolean),
+      }));
+      assert.equal(immediateRestore.title, "Alpha", "multi-workspace return switch must paint Alpha synchronously");
+      assert.equal(immediateRestore.ws02Stamp, "ws02-multi-pool", "Alpha -> Beta -> Gamma -> Alpha must keep Alpha pooled with its exact xterm DOM");
+      assert.equal(
+        immediateRestore.reconnectingTexts.some((t) => /reconnecting/i.test(t)),
+        false,
+        `quiet Cool Pool resume must not flash Reconnecting status (${JSON.stringify(immediateRestore.reconnectingTexts)})`,
+      );
+      await page.waitForFunction(() => document.querySelectorAll('.ws-cell[data-ws-state="live"] .xterm-rows').length === 2);
+      // Leave on Beta so the following bare hashchange to #name=Alpha actually changes the hash.
+      await page.locator('.ws-workspace-tab[data-ws-workspace="Beta"]').click();
+      await page.waitForFunction(() => document.querySelector(".ws-workspace-title")?.textContent === "Beta"
+        && document.querySelectorAll('.ws-cell[data-ws-state="live"] .xterm-rows').length === 2);
+      // Wait for Beta's Cool Pool delta-resume WebSockets to finish connecting before snapshotting socketsBeforeBack.
+      for (let i = 0; i < 60; i += 1) {
+        if ((await snap()).attachments.filter((a) => a.live).length === 2) break;
+        await page.waitForTimeout(50);
+      }
+
       // Bare hashchange / browser Back tears down active panes and shows destination's honest landing card (zero auto-attach!).
       const socketsBeforeBack = (await snap()).counters.websockets;
       await page.evaluate(() => { window.location.hash = "name=Alpha"; });

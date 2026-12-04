@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -215,8 +216,13 @@ type Front struct {
 	// independently of image_upload_max_bytes (up to proto.MaxFile). Zero
 	// inherits image_upload_max_bytes when staging is enabled.
 	FileUploadMaxBytes int `json:"file_upload_max_bytes,omitempty"`
-	HandleTTLSeconds   int `json:"handle_ttl_seconds,omitempty"`
-	HandleCapacity     int `json:"handle_capacity,omitempty"`
+	// FilePreviewURL optionally enables clickable terminal file links (file://
+	// and absolute Unix paths) by pointing the browser at an external HTTPS
+	// file preview endpoint (query parameters path, line, end_line, col).
+	// Absent leaves file links disabled.
+	FilePreviewURL   string `json:"file_preview_url,omitempty"`
+	HandleTTLSeconds int    `json:"handle_ttl_seconds,omitempty"`
+	HandleCapacity   int    `json:"handle_capacity,omitempty"`
 }
 
 func (c Broker) HasFrontUID() bool { return c.FrontUIDConfigured }
@@ -570,6 +576,9 @@ func LoadFront(path string) (Front, error) {
 			return c, fmt.Errorf("file_upload_max_bytes must be zero or between %d and %d", 1<<20, proto.MaxFile)
 		}
 	}
+	if err := validateFilePreviewURL(c.FilePreviewURL, c.Ingress, uint32(os.Geteuid())); err != nil {
+		return c, err
+	}
 	seen := map[string]bool{}
 	for _, r := range c.Realms {
 		if !labelRE.MatchString(r.Name) || !validDisplayName(r.DisplayName) || seen[r.Name] || !filepath.IsAbs(r.Socket) || filepath.Clean(r.Socket) != r.Socket || !r.BrokerUIDConfigured {
@@ -709,6 +718,39 @@ func validateAgentAPI(a *AgentAPI, ingress Ingress, effectiveUID uint32) error {
 		return fmt.Errorf("invalid agent_api.max_connections")
 	}
 	return nil
+}
+
+func validateFilePreviewURL(raw string, ingress Ingress, effectiveUID uint32) error {
+	if raw == "" {
+		return nil
+	}
+	if len(raw) > 512 || strings.TrimSpace(raw) != raw {
+		return fmt.Errorf("file_preview_url must be a clean URL up to 512 bytes")
+	}
+	for _, r := range raw {
+		if unicode.IsControl(r) || unicode.IsSpace(r) || r == '\\' {
+			return fmt.Errorf("file_preview_url contains invalid characters")
+		}
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" || u.Hostname() == "" || u.User != nil || u.Fragment != "" {
+		return fmt.Errorf("file_preview_url must be an absolute URL without userinfo or fragment")
+	}
+	if u.Scheme == "https" {
+		return nil
+	}
+	if u.Scheme == "http" && ingress.PeerUIDConfigured && Hermetic(ingress, effectiveUID) && isLoopbackHost(u.Hostname()) {
+		return nil
+	}
+	return fmt.Errorf("file_preview_url must use https")
+}
+
+func isLoopbackHost(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 func validateIngress(i Ingress) error {

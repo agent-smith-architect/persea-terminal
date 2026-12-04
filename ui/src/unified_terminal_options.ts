@@ -125,4 +125,7 @@ export type UnifiedTerminalPageOptions = Readonly<{
   // Workspace owns document navigation; a pane-local sheet must not offer a
   // Dashboard action that would tear down its siblings.
   workspaceCell?: boolean;
+  // Optional operator-configured external file preview endpoint advertised by
+  // GET /api/capabilities. Absent leaves file:// and Unix path links disabled.
+  filePreviewUrl?: string;
 }>;
