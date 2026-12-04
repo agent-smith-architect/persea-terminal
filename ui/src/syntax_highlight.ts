@@ -45,6 +45,7 @@ export type SyntaxToken = Readonly<{
 export type HighlightState = Readonly<{
   inBlockComment: boolean;
   pyTripleQuote?: "\"\"\"" | "'''";
+  inBacktickString?: boolean;
 }>;
 
 export const INITIAL_HIGHLIGHT_STATE: HighlightState = Object.freeze({
@@ -425,6 +426,7 @@ export function tokenizeLine(
   const out: SyntaxToken[] = [];
   let inBlockComment = state.inBlockComment;
   let pyTripleQuote = state.pyTripleQuote;
+  let inBacktickString = state.inBacktickString === true;
   let i = 0;
 
   while (i < line.length) {
@@ -449,6 +451,30 @@ export function tokenizeLine(
       pushTok(out, "str", line.slice(i, end + 3));
       i = end + 3;
       pyTripleQuote = undefined;
+      continue;
+    }
+
+    if (inBacktickString) {
+      let j = i;
+      let closed = false;
+      while (j < line.length) {
+        if (lang === "ts" && line[j] === "\\") {
+          j += 2;
+          continue;
+        }
+        if (line[j] === "`") {
+          j++;
+          closed = true;
+          break;
+        }
+        j++;
+      }
+      pushTok(out, "str", line.slice(i, j));
+      if (!closed) {
+        return { tokens: out, nextState: { inBlockComment: false, inBacktickString: true } };
+      }
+      i = j;
+      inBacktickString = false;
       continue;
     }
 
@@ -490,8 +516,32 @@ export function tokenizeLine(
       continue;
     }
 
+    // Multiline backtick raw/template strings (Go & TypeScript/JS)
+    if (ch === "`" && (lang === "go" || lang === "ts")) {
+      let j = i + 1;
+      let closed = false;
+      while (j < line.length) {
+        if (lang === "ts" && line[j] === "\\") {
+          j += 2;
+          continue;
+        }
+        if (line[j] === "`") {
+          j++;
+          closed = true;
+          break;
+        }
+        j++;
+      }
+      pushTok(out, "str", line.slice(i, j));
+      if (!closed) {
+        return { tokens: out, nextState: { inBlockComment: false, inBacktickString: true } };
+      }
+      i = j;
+      continue;
+    }
+
     // Quoted strings (and JSON property keys)
-    if (ch === "\"" || ch === "'" || (ch === "`" && (lang === "ts" || lang === "go" || lang === "bash"))) {
+    if (ch === "\"" || ch === "'" || (ch === "`" && lang === "bash")) {
       const end = scanQuoted(line, i, ch);
       const raw = line.slice(i, end);
       if (lang === "json" && ch === "\"" && /^\s*:/.test(line.slice(end))) {
@@ -572,6 +622,7 @@ export function tokenizeLine(
     nextState: Object.freeze({
       inBlockComment,
       ...(pyTripleQuote ? { pyTripleQuote } : {}),
+      ...(inBacktickString ? { inBacktickString: true } : {}),
     }),
   };
 }

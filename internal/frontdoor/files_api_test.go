@@ -2,7 +2,9 @@ package frontdoor
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -11,6 +13,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 
 	"persea-terminal/internal/broker"
 	"persea-terminal/internal/config"
@@ -179,9 +182,18 @@ func TestFilesAPIEndToEndSecurityAndStreaming(t *testing.T) {
 	pdfReloadResp := ergoRequest(t, s, http.MethodGet, "http://localhost/api/files/raw?realm=r&inline_pdf=1&path="+url.QueryEscape(pdfPath), "", nil, func(r *http.Request) {
 		r.Header.Set("Sec-Fetch-Site", "none")
 		r.Header.Set("Sec-Fetch-Mode", "navigate")
+		r.Header.Set("Sec-Fetch-Dest", "document")
 	})
 	if pdfReloadResp.Code != http.StatusOK || pdfReloadResp.Header().Get("Content-Type") != "application/pdf" {
-		t.Fatalf("direct navigate reload on inline_pdf=1 should succeed: code=%d", pdfReloadResp.Code)
+		t.Fatalf("direct document navigate reload on inline_pdf=1 should succeed: code=%d", pdfReloadResp.Code)
+	}
+	iframeNone := ergoRequest(t, s, http.MethodGet, "http://localhost/api/files/raw?realm=r&inline_pdf=1&path="+url.QueryEscape(pdfPath), "", nil, func(r *http.Request) {
+		r.Header.Set("Sec-Fetch-Site", "none")
+		r.Header.Set("Sec-Fetch-Mode", "navigate")
+		r.Header.Set("Sec-Fetch-Dest", "iframe")
+	})
+	if iframeNone.Code != http.StatusForbidden {
+		t.Fatalf("iframe Sec-Fetch-Site=none must be rejected: code=%d", iframeNone.Code)
 	}
 	nonNavigateNone := ergoRequest(t, s, http.MethodGet, "http://localhost/api/files/raw?realm=r&inline_pdf=1&path="+url.QueryEscape(pdfPath), "", nil, func(r *http.Request) {
 		r.Header.Set("Sec-Fetch-Site", "none")
@@ -189,6 +201,21 @@ func TestFilesAPIEndToEndSecurityAndStreaming(t *testing.T) {
 	})
 	if nonNavigateNone.Code != http.StatusForbidden {
 		t.Fatalf("non-navigate Sec-Fetch-Site=none must be rejected: code=%d", nonNavigateNone.Code)
+	}
+	// Metadata JSON endpoints MUST still reject Sec-Fetch-Site: none even on navigate!
+	for _, metaURL := range []string{
+		"http://localhost/api/files/roots?realm=r",
+		"http://localhost/api/files/stat?realm=r&path=" + url.QueryEscape(notePath),
+		"http://localhost/api/files/list?realm=r&path=" + url.QueryEscape(rootDir),
+	} {
+		mr := ergoRequest(t, s, http.MethodGet, metaURL, "", nil, func(r *http.Request) {
+			r.Header.Set("Sec-Fetch-Site", "none")
+			r.Header.Set("Sec-Fetch-Mode", "navigate")
+			r.Header.Set("Sec-Fetch-Dest", "document")
+		})
+		if mr.Code != http.StatusForbidden {
+			t.Fatalf("metadata route %s must reject Sec-Fetch-Site=none: code=%d", metaURL, mr.Code)
+		}
 	}
 	htmlSpoofPDF := ergoRequest(t, s, http.MethodGet, "http://localhost/api/files/raw?realm=r&inline_pdf=1&path="+url.QueryEscape(htmlPath), "", nil, func(r *http.Request) {
 		r.Header.Set("Sec-Fetch-Site", "same-origin")
@@ -250,5 +277,111 @@ func TestFilesAPIEndToEndSecurityAndStreaming(t *testing.T) {
 		if res.Code != bad.want || strings.Contains(res.Body.String(), "SECRET") {
 			t.Fatalf("%s: status=%d want=%d body=%q", bad.name, res.Code, bad.want, res.Body.String())
 		}
+	}
+}
+
+func TestFilesAPISlowThrottledDownloadSurvivesPastSetupTimeout(t *testing.T) {
+	staticDir := t.TempDir()
+	rootDir := t.TempDir()
+	// Create a 4 MiB payload that exceeds socket buffer size so a throttled client
+	// exercises broker write backpressure past broker.SetupTimeout (2s).
+	payload := make([]byte, 4<<20)
+	for i := range payload {
+		payload[i] = byte(i % 251)
+	}
+	bigPath := filepath.Join(rootDir, "large.bin")
+	if err := os.WriteFile(bigPath, payload, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	sockDir, err := os.MkdirTemp("", "pfb-slow")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	sockPath := filepath.Join(sockDir, "b.sock")
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+
+	go func() {
+		_ = broker.Serve(ln, config.Broker{
+			Realm:              "r",
+			FrontUID:           uint32(os.Getuid()),
+			FrontUIDConfigured: true,
+			Servers:            []config.TmuxServer{{Label: "s", SocketName: "s"}},
+			FileBrowser: &config.FileBrowser{
+				Enabled:          true,
+				Roots:            []config.FileBrowserRoot{{Label: "work", Path: rootDir}},
+				MaxPreviewBytes:  2 << 20,
+				MaxDownloadBytes: 10 << 20,
+				MaxEntries:       50,
+			},
+		})
+	}()
+
+	cfg := ergoFrontConfig(t)
+	cfg.Realms = []config.Realm{{
+		Name:                "r",
+		Socket:              sockPath,
+		BrokerUID:           uint32(os.Getuid()),
+		BrokerUIDConfigured: true,
+		FileBrowser:         true,
+	}}
+	s := newServer(cfg, staticDir, cfg.Ingress.CanonicalHost)
+	httpLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &http.Server{
+		Handler: s.handler(),
+		ConnContext: func(ctx context.Context, _ net.Conn) context.Context {
+			return context.WithValue(ctx, ingressKey{}, ingressIdentity{uid: cfg.Ingress.PeerUID})
+		},
+		ReadHeaderTimeout: 500 * time.Millisecond,
+		ReadTimeout:       500 * time.Millisecond,
+		WriteTimeout:      500 * time.Millisecond,
+	}
+	go func() { _ = srv.Serve(httpLn) }()
+	t.Cleanup(func() { _ = srv.Close() })
+
+	req, err := http.NewRequest(http.MethodGet, "http://"+httpLn.Addr().String()+"/api/files/raw?realm=r&download=1&path="+url.QueryEscape(bigPath), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Host = "localhost"
+	req.Header.Set("X-Forwarded-Host", cfg.Ingress.CanonicalHost)
+	req.Header.Set("X-Forwarded-Proto", "http")
+	req.Header.Set("Tailscale-User-Login", cfg.Ingress.OperatorLogin)
+	req.Header.Set("Sec-Fetch-Site", "same-origin")
+	resp, err := (&http.Client{}).Do(req)
+	if err != nil {
+		t.Fatalf("do slow download: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || resp.ContentLength != int64(len(payload)) {
+		t.Fatalf("status=%d content-length=%d want %d", resp.StatusCode, resp.ContentLength, len(payload))
+	}
+
+	// Read slowly across >2.3s (exceeding broker.SetupTimeout = 2s).
+	var got bytes.Buffer
+	chunk := make([]byte, 256*1024)
+	for {
+		n, rerr := resp.Body.Read(chunk)
+		if n > 0 {
+			got.Write(chunk[:n])
+			time.Sleep(160 * time.Millisecond)
+		}
+		if rerr == io.EOF {
+			break
+		}
+		if rerr != nil {
+			t.Fatalf("throttled download read failed after %d bytes: %v", got.Len(), rerr)
+		}
+	}
+	if !bytes.Equal(got.Bytes(), payload) {
+		t.Fatalf("throttled download mismatch: got %d bytes, want %d", got.Len(), len(payload))
 	}
 }

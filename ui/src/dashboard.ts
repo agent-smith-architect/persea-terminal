@@ -578,10 +578,11 @@ export class Dashboard {
     const clipboard = element("button", "dashboard-clipboard"); clipboard.type = "button"; clipboard.setAttribute("aria-label", "Open shared clipboard"); clipboard.append(clipboardIcon("clipboard"), element("span", undefined, "Clipboard")); clipboard.addEventListener("click", () => this.clipboard.open(clipboard));
     const headerActions = element("div", "dashboard-header-actions");
     const caps = readDocumentCapabilities(document);
+    let usageGauge: UsageGaugeWidget | undefined;
     if (caps.usageGauge) {
-      const usageGauge = new UsageGaugeWidget({ variant: "dashboard", win: window, fetch: this.fetcher });
+      usageGauge = new UsageGaugeWidget({ variant: "dashboard", win: window, fetch: this.fetcher });
       headerActions.append(usageGauge.element);
-      this.cleanup.push(() => usageGauge.dispose());
+      this.cleanup.push(() => usageGauge!.dispose());
     }
     if (caps.fileBrowserRealms.length > 0) {
       const filesLink = element("a", "action dashboard-files-link", "Files");
@@ -691,6 +692,7 @@ export class Dashboard {
     const onKeydown = (event: KeyboardEvent): void => {
       if (!event.isTrusted || this.destroyed || event.defaultPrevented) return;
       if (document.querySelector("dialog[open]")) return;
+      if (usageGauge?.isOpen()) return;
       if (event.key === "Escape" && !this.creationPanel.hidden) {
         event.preventDefault(); closeCreate.click(); return;
       }

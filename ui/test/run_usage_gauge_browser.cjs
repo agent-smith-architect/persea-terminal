@@ -168,6 +168,50 @@ async function main() {
         `warn pill progress rule must be parsed by ${ENGINE}, got: ${JSON.stringify(parsedProgressRules)}`,
       );
 
+      // 1-click provider pinning directly from the main popover (zero Customize clicks):
+      // Click Antigravity -> pins Antigravity 24%; click Codex -> switches to Codex 55%;
+      // click Codex again -> unpins back to Auto (24%); click Codex then Auto button -> Auto (24%).
+      assert.equal(await page.locator(".persea-usage-popover__auto-btn").isVisible(), false, "Auto button hidden in default automatic mode");
+      assert.equal(await page.locator('.persea-usage-card__head--pin[data-usage-pin-provider="cursor"]').count(), 0, "unauthenticated provider must not expose pin toggle");
+      await page.locator('.persea-usage-card__head--pin[data-usage-pin-provider="antigravity"]').click();
+      await page.waitForFunction(() => document.querySelector(".persea-usage-pill__label")?.textContent === "Antigravity 24%");
+      assert.equal(await popover.isVisible(), true, "1-click pin must keep popover open for immediate feedback");
+      assert.equal(await page.locator('.persea-usage-card[data-usage-provider="antigravity"]').getAttribute("data-usage-pinned"), "true");
+      assert.equal(await page.locator(".persea-usage-popover__auto-btn").isVisible(), true, "Auto button appears while pinned");
+      await page.locator('.persea-usage-card__head--pin[data-usage-pin-provider="codex"]').click();
+      await page.waitForFunction(() => document.querySelector(".persea-usage-pill__label")?.textContent === "Codex 55%");
+      await page.locator('.persea-usage-card__head--pin[data-usage-pin-provider="codex"]').click();
+      await page.waitForFunction(() => document.querySelector(".persea-usage-pill__label")?.textContent === "24%");
+      assert.equal(await page.locator(".persea-usage-popover__auto-btn").isVisible(), false, "clicking pinned provider returns to Auto");
+      await page.locator('.persea-usage-card__head--pin[data-usage-pin-provider="codex"]').click();
+      await page.waitForFunction(() => document.querySelector(".persea-usage-pill__label")?.textContent === "Codex 55%");
+
+      // Dashboard `/` shortcut must NOT steal focus behind the open usage popover!
+      await page.keyboard.press("/");
+      assert.equal(
+        await page.evaluate(() => document.activeElement?.matches?.("input.search-input, input[type='search']") ?? false),
+        false,
+        "`/` must not focus Dashboard search input while usage popover is open",
+      );
+
+      // Refreshing while a pin button has focus must NOT drop focus to document.body.
+      await page.locator('.persea-usage-popover__icon-btn[aria-label="Refresh agent usage"]').click();
+      await page.locator('.persea-usage-card__head--pin[data-usage-pin-provider="codex"]').focus();
+      await page.evaluate(() => window.dispatchEvent(new StorageEvent("storage", { key: "persea-usage-gauge-prefs-v1" })));
+      assert.equal(
+        await page.evaluate(() => document.activeElement?.getAttribute?.("data-usage-pin-provider")),
+        "codex",
+        "re-rendering popover must preserve focus on the active pin button",
+      );
+
+      await page.locator(".persea-usage-popover__auto-btn").click();
+      await page.waitForFunction(() => document.querySelector(".persea-usage-pill__label")?.textContent === "24%");
+      assert.equal(
+        await page.evaluate(() => document.querySelector(".persea-usage-popover")?.contains(document.activeElement) ?? false),
+        true,
+        "clicking Auto must keep focus inside the popover instead of dropping to body",
+      );
+
       // Switch to Quota used mode briefly -> verify delta sign flips to positive over-pace (+26%) and revert to remaining.
       await page.locator('.persea-usage-popover__icon-btn[aria-label="Customize visible agents"]').click();
       await page.locator(".persea-usage-config__display").selectOption("used");

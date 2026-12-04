@@ -236,4 +236,60 @@ func TestFileBrowserSecurityAndOperations(t *testing.T) {
 			t.Fatalf("unexpected entry kinds: %+v", kinds)
 		}
 	}
+
+	// 7. AVIF compatible-brand sniff (mif1 major + avif compatible brand) & offset>0 never sniffs inline media.
+	{
+		avifBytes := []byte{
+			0, 0, 0, 24, 'f', 't', 'y', 'p',
+			'm', 'i', 'f', '1', 0, 0, 0, 0,
+			'm', 'i', 'a', 'f', 'a', 'v', 'i', 'f',
+		}
+		avifPath := filepath.Join(rootDir, "compat.avif")
+		if err := os.WriteFile(avifPath, avifBytes, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		var statBuf bytes.Buffer
+		srv.fileStat(&lockedWriter{w: &statBuf}, proto.Control{Type: proto.ControlFileStat, FilePath: avifPath})
+		statCtrls, _ := readBrokerFrames(t, &statBuf)
+		if statCtrls[0].FileStat.SniffedMIME != "image/avif" || statCtrls[0].FileStat.MaxDownloadBytes != 4096 {
+			t.Fatalf("expected compatible-brand image/avif + max_download_bytes=4096, got %+v", statCtrls[0].FileStat)
+		}
+
+		// A file containing %PDF- at offset 5 must NOT sniff application/pdf when read from offset=5.
+		embeddedPDF := filepath.Join(rootDir, "suffix.bin")
+		if err := os.WriteFile(embeddedPDF, []byte("hello%PDF-1.4\n%%EOF\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		var readBuf bytes.Buffer
+		srv.fileRead(&lockedWriter{w: &readBuf}, proto.Control{Type: proto.ControlFileRead, FilePath: embeddedPDF, Offset: 5})
+		readCtrls, _ := readBrokerFrames(t, &readBuf)
+		if readCtrls[0].SniffedMIME != "" {
+			t.Fatalf("offset>0 read must never sniff whole-document media MIME, got %q", readCtrls[0].SniffedMIME)
+		}
+	}
+}
+
+func TestBrokerFileBrowserMediaCapRespectsSmallerDownloadLimit(t *testing.T) {
+	rootDir := t.TempDir()
+	pdfPath := filepath.Join(rootDir, "over.pdf")
+	pdfBytes := append([]byte("%PDF-1.4\n"), bytes.Repeat([]byte("A"), 1500)...)
+	if err := os.WriteFile(pdfPath, pdfBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fb := newFileBrowser(&config.FileBrowser{
+		Enabled:          true,
+		Roots:            []config.FileBrowserRoot{{Label: "work", Path: rootDir}},
+		MaxPreviewBytes:  2048,
+		MaxDownloadBytes: 1024,
+		MaxEntries:       50,
+	})
+	defer fb.Close()
+	srv := &Server{files: fb}
+
+	var buf bytes.Buffer
+	srv.fileRead(&lockedWriter{w: &buf}, proto.Control{Type: proto.ControlFileRead, FilePath: pdfPath})
+	ctrls, data := readBrokerFrames(t, &buf)
+	if !ctrls[0].Truncated || len(data) != 1024 {
+		t.Fatalf("expected PDF > smaller download cap (1024) to truncate at 1024, got truncated=%v len=%d", ctrls[0].Truncated, len(data))
+	}
 }

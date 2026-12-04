@@ -3,6 +3,7 @@ import {
   computePillSummary,
   computeWindowPace,
   formatPct,
+  formatPillProviderName,
   formatRelativeAge,
   formatResetCountdown,
   inferWindowSeconds,
@@ -78,6 +79,12 @@ assertEqual(peakUsed.tone, "high");
 const pinnedRemaining = computePillSummary(parsed!.providers, { hiddenIds: [], order: [], summaryMode: "codex" });
 assertEqual(pinnedRemaining.label, "Codex 55%");
 assertEqual(pinnedRemaining.tone, "ok");
+assertEqual(pinnedRemaining.pinnedProviderId, "codex");
+
+const pinnedLong = computePillSummary(parsed!.providers, { hiddenIds: [], order: [], summaryMode: "antigravity" });
+assertEqual(pinnedLong.label, "Antigravity 0%");
+assertEqual(pinnedLong.pinnedProviderId, "antigravity");
+assertEqual(formatPillProviderName("VeryLongProviderName"), "VeryLongPro\u2026");
 
 const pinnedUsed = computePillSummary(parsed!.providers, { hiddenIds: [], order: [], summaryMode: "codex", displayMode: "used" });
 assertEqual(pinnedUsed.label, "Codex 45%");
@@ -140,6 +147,22 @@ const usedModePace = computeWindowPace(
 assertEqual(usedModePace?.markerPct, 50);
 assertEqual(usedModePace?.status, "behind");
 assertEqual(inferWindowSeconds(undefined, "custom", "Quota"), undefined);
+assertEqual(inferWindowSeconds(undefined, "custom-15h", "Burst 15h"), undefined, "15h must not match 5h");
+
+// Provider literally named "peak" does not collide with automatic lowest-remaining mode.
+const peakProvider = [{
+  id: "peak",
+  label: "Peak",
+  status: "ok" as const,
+  stale: false,
+  windows: [{ id: "weekly", label: "Weekly", usedPct: 30, remainingPct: 70 }],
+}];
+const autoWithPeakProvider = computePillSummary(peakProvider, { hiddenIds: [], order: [], summaryMode: "peak", pinnedProviderId: "" });
+assertEqual(autoWithPeakProvider.label, "70%");
+assertEqual(autoWithPeakProvider.pinnedProviderId, undefined);
+const pinnedPeakProvider = computePillSummary(peakProvider, { hiddenIds: [], order: [], summaryMode: "peak", pinnedProviderId: "peak" });
+assertEqual(pinnedPeakProvider.label, "Peak 70%");
+assertEqual(pinnedPeakProvider.pinnedProviderId, "peak");
 
 // 4. Countdown and relative age formatting
 const nowMs = Date.parse("2026-12-04T08:00:00Z");
@@ -156,9 +179,9 @@ const memStorage: Pick<Storage, "getItem" | "setItem" | "removeItem"> = {
   setItem: (k, v) => { map.set(k, v); },
   removeItem: (k) => { map.delete(k); },
 };
-writeUsageGaugePrefs(memStorage, { hiddenIds: ["cursor"], order: ["codex", "antigravity"], summaryMode: "codex", displayMode: "used" });
-assertDeepEqual(readUsageGaugePrefs(memStorage), { hiddenIds: ["cursor"], order: ["codex", "antigravity"], summaryMode: "codex", displayMode: "used" });
+writeUsageGaugePrefs(memStorage, { hiddenIds: ["cursor"], order: ["codex", "antigravity"], summaryMode: "codex", pinnedProviderId: "codex", displayMode: "used" });
+assertDeepEqual(readUsageGaugePrefs(memStorage), { hiddenIds: ["cursor"], order: ["codex", "antigravity"], summaryMode: "codex", pinnedProviderId: "codex", displayMode: "used" });
 map.set(USAGE_GAUGE_STORAGE_KEY, "{broken json");
-assertDeepEqual(readUsageGaugePrefs(memStorage), { hiddenIds: [], order: [], summaryMode: "peak", displayMode: "remaining" });
+assertDeepEqual(readUsageGaugePrefs(memStorage), { hiddenIds: [], order: [], summaryMode: "peak", pinnedProviderId: "", displayMode: "remaining" });
 
 console.log("USAGE_GAUGE_UNIT_PASS");

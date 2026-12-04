@@ -4,6 +4,23 @@ Notable user-facing changes are recorded here. Releases use [Semantic Versioning
 
 ## Unreleased
 
+## 0.1.51 — 2026-12-04
+
+### Added
+
+- **1-click provider pinning in the Agent Usage popover (`usage_gauge.ts`, `usage_gauge.css`, `dashboard.ts`):**
+  - Clicking any active provider's header directly inside the usage popover immediately pins that provider to the top header pill (without opening Customize or closing the popover), highlighting the pinned card with a `Pinned` badge and surfacing an inline `Auto` button to return to automatic lowest-remaining mode (clicking the pinned provider again also toggles back to `Auto`).
+  - Unified pin state across card, pill, and Customize (including clearing hidden/unavailable pins and supporting a provider named `peak`), merged cross-tab `localStorage` edits with live `storage` sync, preserved focus across refreshes, guarded Dashboard `/` and `Escape` shortcuts while the popover is open, moved stale status onto a non-overlapping wrapped sub-row, separated pill name/percent spans with responsive ellipsis, and ensured `44px` touch targets.
+
+### Fixed
+
+- **Large file streaming & security hardening (`file_browser.go`, `files_api.go`, `usage_api.go`):**
+  - Granted explicit transfer deadlines (`2m` for `fileRead`, `10s` for `fileList`) on the broker after admission so slow downloads/media transfers are never cut short by the 2-second handshake timeout, emitted exact `Content-Length` on full-file responses, and aborted incomplete streams (`http.ErrAbortHandler`) instead of returning silent truncated `200 OK`.
+  - Required byte-zero signature + full-file + media cap (`min(max_download_bytes, 25 MiB)`) before serving inline images/PDFs, exposed `max_download_bytes` in `/api/files/stat`, added AVIF compatible-brand (`mif1` + `avif`) sniffing, restored strict `same-origin` fetch-site checks on `/api/files/{roots,stat,list}`, restricted direct `Sec-Fetch-Site: none` raw navigation to top-level `document` loads, parsed optional float-integral `window_seconds` and whole-word duration tokens (`15h` no longer matches `5h`), and eliminated `Lstat`/`Open` TOCTOU in `/api/usage` using `os.Root` + `O_NOFOLLOW|O_NONBLOCK`.
+- **File preview fidelity & mobile drawer ergonomics (`file_browser_view.ts`, `file_browser.css`, `syntax_highlight.ts`):**
+  - Replaced `JSON.parse`/`JSON.stringify` formatting with a lossless token-preserving JSON pretty-printer (`formatJsonPreservingTokens`) capped at 4,000 lines / 256 KiB so 64-bit integer IDs and duplicate keys stay exact and large compact arrays never freeze the terminal tab.
+  - Pinned the mobile drawer `Close` (`×`) button inside the 320px viewport while keeping navigation controls horizontally scrollable, fixed CSV sticky table headers and independent column-truncation reporting, preserved literal `#` filenames in the path jump bar, disabled bogus `#L` links in Pretty JSON while syncing Raw gutter clicks into Back history, added document-scope `Ctrl/⌘+F` on standalone `/file` (closing Find when switching to non-code views), re-evaluated PDF desktop/mobile layout on orientation change, and carried Go/TypeScript multiline backtick strings across lines in `syntax_highlight.ts`.
+
 ## 0.1.50 — 2026-12-04
 
 ### Fixed
