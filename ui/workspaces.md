@@ -53,9 +53,14 @@ derived from the already-loaded session inventory (without extra polling).
 
 ## Runtime behavior and invariants
 
-Opening a saved workspace navigates to `/workspace?engine=unified-dev#name=<name>` and
-shows a landing card first. Navigating to a workspace URL never auto-attaches;
-the operator starts attachments with a trusted **Open workspace** click.
+Opening a saved workspace navigates to `/workspace?engine=unified-dev#name=<name>`.
+Clicking a saved workspace directly from the **Dashboard** or reloading an already-open
+saved workspace in the same visible tab opens its panes directly without stopping at the
+landing card — while still never auto-adopting unadopted sessions (an unadopted pane
+shows an explicit in-pane **Enable session** button). Opening a bare/shared workspace URL
+in a new tab, editing the URL hash directly, reloading a `#scratch=<id>` tab, or using
+browser Back/Forward renders the landing card first and never auto-attaches until a
+trusted **Open workspace** click.
 
 - **Seamless desktop `/terminal` → scratch promotion (`#scratch=<id>`):** on
   desktop, opening a single terminal's Session Switcher shows **Split right**
@@ -126,16 +131,24 @@ the operator starts attachments with a trusted **Open workspace** click.
   `>= 44px`). Click the pane icon again, click **Restore grid**, press
   `Alt+Shift+F6` then `Z`, or select another pane in the header picker to exit
   maximize cleanly.
-- **Header chrome and pane focus:** the compact desktop workspace header
-  (`36px`, with `32px` pane headers; `@media (pointer: coarse)` expands targets
-  to `>= 44px`) groups the interactive workspace switcher (`<name> ▾`) with the
-  left-hand **Edit** button (`✎ Edit`, or **Save as workspace** on scratch
-  workspaces), followed by space-permitting quick links to other saved
-  workspaces on wide screens, draggable pane picker pills (`1`–`6`) with ambient
-  activity indicators, contextual right-hand actions (**Save layout** / **Undo**
-  / **Revert** / **Save switch** / **Restore grid**), and **Dashboard**. A
-  designated-pane focus veto ensures background reconnects in sibling panes
-  never steal keyboard focus from the active pane.
+- **Header chrome, workspace tabs, and contextual pane capsules:** the compact
+  desktop workspace header (`36px`, with `32px` pane headers; `@media (pointer: coarse)`
+  expands targets to `>= 44px`) leads with a stable **workspace tab strip** that
+  displays as many saved workspaces as fit cleanly in stable order (alphabetical by
+  default, or customizable per browser via `↑`/`↓` reorder controls and **Reset order**
+  in the switcher popover, persisted in `localStorage`). Each workspace tab carries a
+  miniature layout glyph and highlights the active workspace in-place with an accent
+  bottom indicator so workspaces are visually distinct from terminal sessions; hidden
+  workspaces fold into a `+N ▾` switcher trigger beside **Edit** (`✎ Edit`, or
+  **Save as workspace** on scratch workspaces). On unzoomed desktops, panes already
+  appear directly below with their own headers (including an in-header **Switched**
+  badge when switched in place), so the top-bar pane capsule strip stays hidden until
+  needed: maximizing a pane collapses inactive workspace tabs and reveals rounded pane
+  capsules (`1`–`6` with live status dots) inline beside **Restore grid**, coarse touch
+  tablets keep pane capsules inline, and `Alt+Shift+F6` opens a transient quick-picker
+  overlay for keyboard pane switching, docking, or zoom. A designated-pane focus veto
+  ensures background reconnects in sibling panes never steal keyboard focus from the
+  active pane.
 - **Instant in-place workspace switching & Cool Pool:** clicking the workspace
   switcher trigger (or pressing `Alt+Shift+F6` then `W`) opens a searchable
   list of saved workspaces with miniature layout diagrams and real links

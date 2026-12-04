@@ -84,7 +84,7 @@ function sampleStates(): readonly PaneState[] {
   const states: PaneState[] = [];
   for (const kind of PANE_STATE_KINDS) {
     switch (kind) {
-      case "resolving": case "connecting": case "ambiguous": case "duplicate_refused": case "realm_unavailable": case "rate_limited": case "closed": case "not_opened": states.push({ kind }); break;
+      case "resolving": case "connecting": case "ambiguous": case "duplicate_refused": case "realm_unavailable": case "rate_limited": case "closed": case "not_opened": case "adopt_required": states.push({ kind }); break;
       case "live": states.push({ kind, columns: 80, rows: 24 }); break;
       case "missing": states.push({ kind, onMissing: "offer" }, { kind, onMissing: "create" }, { kind, onMissing: "skip" }); break;
       case "create_failed": states.push({ kind, code: "name_taken", status: 409 }, { kind, code: "weird", status: 503 }); break;

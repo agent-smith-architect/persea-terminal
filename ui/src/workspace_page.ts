@@ -1,9 +1,11 @@
-// The /workspace document: the strict route branch, the landing card
-// that never auto-attaches, the honest phone-class state,
-// and the desktop runtime — one per-pane controller per
-// leaf, one single-flight inventory per workspace, pinned identities, a
-// designated-pane focus veto composed over terminal's hook, presentation-only
-// maximize, keyboard pane picker, and the visual workspace layout editor.
+// The /workspace document: the strict route branch, the landing card for bare
+// or cold URLs (with direct open on verified same-tab reload or Dashboard
+// click, never silently adopting unadopted sessions), the honest phone-class
+// state, and the desktop runtime — one per-pane controller per leaf, one
+// single-flight inventory per workspace, pinned identities, a designated-pane
+// focus veto composed over terminal's hook, presentation-only maximize,
+// contextual keyboard pane picker, stable workspace navigation strip, and the
+// visual workspace layout editor.
 //
 // An ephemeral arrangement lives in this tab
 // (sessionStorage, keyed by the workspace name) and is written exactly once,
@@ -41,6 +43,7 @@ import { renderWorkspaceDiagram } from "./workspace_diagram";
 import { WorkspaceAPI, WorkspaceAPIError, workspaceAPIMessage, type WorkspaceMetadataInput, type WorkspaceRecord } from "./workspace_api";
 import { compareSessionNames, knownOutputTime } from "./session_metadata";
 import { WORKSPACE_NAME_MAX_LENGTH, WORKSPACE_PATH, boundedWorkspaceName, parseWorkspaceLocation, scratchWorkspaceURL, workspaceRouteNotice, workspaceURL } from "./workspace_url";
+import { compareWorkspaceRecords, consumeWorkspaceAutoOpen, readWorkspaceOrder, sortWorkspacesByOrder, writeWorkspaceOrder, writeWorkspaceReloadMarker } from "./workspace_navigation";
 import { nextInventoryReadOrder } from "./inventory_read_order";
 
 // --- Posture. Authored in workspace_posture.ts, which
@@ -369,6 +372,9 @@ export type WorkspaceBootOptions = Readonly<{
   // False when app.ts owns the document-level popstate router across
   // /, /terminal, and /workspace; true (default) for standalone callers.
   managePopState?: boolean;
+  // True only on the document's first route boot so a sticky navigation type
+  // ("reload") can never trigger auto-open after in-document navigation.
+  initialLoad?: boolean;
 }>;
 
 export type WorkspaceBootHandle = Readonly<{
@@ -385,8 +391,18 @@ export async function bootWorkspace(options: WorkspaceBootOptions): Promise<Work
   const styleNonce = options.styleNonce;
   const bootHistoryRows = options.historyRows;
   const managePopState = options.managePopState ?? true;
+  let firstRouteBoot = options.initialLoad ?? true;
   let pendingPromoted: PromotedTerminalHandoff | undefined = options.promoted;
   document.body.classList.add("ws-document");
+
+  const currentNavigationType = (): string | undefined => {
+    try {
+      const entries = win.performance?.getEntriesByType?.("navigation") as PerformanceNavigationTiming[] | undefined;
+      return entries?.[0]?.type;
+    } catch {
+      return undefined;
+    }
+  };
 
   let hostGeneration = 0;
   let activePage: WorkspacePage | undefined;
@@ -402,6 +418,8 @@ export async function bootWorkspace(options: WorkspaceBootOptions): Promise<Work
 
   const loadCurrentLocation = async (): Promise<void> => {
     if (disposed) return;
+    const isInitialBoot = firstRouteBoot;
+    firstRouteBoot = false;
     const gen = ++hostGeneration;
     bootPrefSub?.dispose();
     bootPrefSub = undefined;
@@ -412,6 +430,15 @@ export async function bootWorkspace(options: WorkspaceBootOptions): Promise<Work
     root.classList.remove("ws-document__root");
     const verdict = parseWorkspaceLocation(win.location);
     if (!verdict.ok) {
+      consumeWorkspaceAutoOpen({
+        storage: safeSessionStorage(win),
+        workspaceId: "",
+        initialLoad: false,
+        navigationType: currentNavigationType(),
+        visible: false,
+        timeOriginMs: 0,
+        nowMs: Date.now(),
+      });
       // A typed refusal, rendered in place. Never a redirect and never the
       // terminal self-heal (FW-R cases c/d). Zero preference or inventory reads.
       renderWorkspaceUnavailable(root, workspaceRouteNotice(verdict.refusal));
@@ -422,6 +449,15 @@ export async function bootWorkspace(options: WorkspaceBootOptions): Promise<Work
     const workspaceAPI = new WorkspaceAPI();
 
     if (verdict.kind === "scratch") {
+      consumeWorkspaceAutoOpen({
+        storage: safeSessionStorage(win),
+        workspaceId: "",
+        initialLoad: false,
+        navigationType: currentNavigationType(),
+        visible: false,
+        timeOriginMs: 0,
+        nowMs: Date.now(),
+      });
       const arrangement = readScratchArrangement(safeSessionStorage(win), verdict.scratchId);
       if (!arrangement) {
         renderWorkspaceUnavailable(root, Object.freeze({
@@ -541,6 +577,19 @@ export async function bootWorkspace(options: WorkspaceBootOptions): Promise<Work
       onNavigateURL: updateLocation,
     });
     activePage = page;
+    const autoOpen = consumeWorkspaceAutoOpen({
+      storage: safeSessionStorage(win),
+      workspaceId: record.workspaceId,
+      initialLoad: isInitialBoot,
+      navigationType: currentNavigationType(),
+      visible: win.document.visibilityState === "visible",
+      timeOriginMs: typeof win.performance?.timeOrigin === "number" ? win.performance.timeOrigin : 0,
+      nowMs: Date.now(),
+    });
+    if (autoOpen !== undefined) {
+      await page.open(arrangement, { allowAdopt: false });
+      return;
+    }
     page.landing(arrangement, snapshot);
   };
 
@@ -562,7 +611,8 @@ export async function bootWorkspace(options: WorkspaceBootOptions): Promise<Work
 
   // Bare URL hash edits and browser Back/Forward always cancel any in-flight
   // workspace transition, tear down departed panes cleanly, and render the
-  // destination workspace's honest landing card (never auto-attaching).
+  // destination workspace's honest landing card (initialLoad is already false,
+  // so bare hash changes and Back/Forward never auto-attach).
   const onExternalLocation = (): void => {
     if (disposed || win.location.href === lastHandledHref) return;
     lastHandledHref = win.location.href;
@@ -756,10 +806,21 @@ export class WorkspacePage {
   private switchRequestGeneration = 0;
   private switcherOpen = false;
   private switcherTrigger?: HTMLButtonElement;
+  private switcherOverflowBadge?: HTMLElement;
   private switcherMenu?: HTMLElement;
   private switcherSearch?: HTMLInputElement;
   private switcherList?: HTMLElement;
-  private quickLinks?: HTMLElement;
+  private switcherStatus?: HTMLElement;
+  private switcherResetOrderBtn?: HTMLButtonElement;
+  private headerEl?: HTMLElement;
+  private srHeading?: HTMLElement;
+  private workspaceStrip?: HTMLElement;
+  private readonly workspaceTabNodes = new Map<string, HTMLAnchorElement>();
+  private scratchTabNode?: HTMLElement;
+  private customWorkspaceOrder: readonly string[] = [];
+  private headerResizeObserver?: ResizeObserver;
+  private stripOverflowFrame?: number;
+  private pickerOverlayOpen = false;
   private draft?: WorkspaceNode;
   private draftName?: string;
   private draftDescription?: string;
@@ -770,9 +831,6 @@ export class WorkspacePage {
   private savingAs = false;
   private saveAsName?: string;
   private saving = false;
-  private workspaceTitle?: HTMLElement;
-  private scratchBadge?: HTMLElement;
-  private singlePaneLabel?: HTMLElement;
   private panePicker?: HTMLElement;
   private headerNotice?: HTMLElement;
   private saveAsButton?: HTMLButtonElement;
@@ -799,8 +857,14 @@ export class WorkspacePage {
   private readonly onDocumentEscapeKeyDown = (event: KeyboardEvent): void => this.handleSwitcherEscapeKeyDown(event);
   private readonly onRootFocusIn = (event: FocusEvent): void => this.onFocusIn(event);
   private readonly onWindowPageHide = (event: PageTransitionEvent): void => {
-    if (event.persisted) this.suspend();
-    else this.teardown("page_hidden");
+    if (event.persisted) {
+      this.suspend();
+      return;
+    }
+    if (this.opened && !this.torndown && !this.isScratch() && this.record) {
+      writeWorkspaceReloadMarker(safeSessionStorage(this.win), this.record.workspaceId);
+    }
+    this.teardown("page_hidden");
   };
   private readonly onWindowPageShow = (event: PageTransitionEvent): void => {
     if (event.persisted) this.resume();
@@ -815,7 +879,8 @@ export class WorkspacePage {
     this.inventory = options.inventory;
     this.scratchId = options.scratchId;
     this.workspaceName = options.name;
-    this.workspacesList = options.initialWorkspaces ?? (options.record ? [options.record] : []);
+    this.workspacesList = [...(options.initialWorkspaces ?? (options.record ? [options.record] : []))].sort(compareWorkspaceRecords);
+    this.customWorkspaceOrder = readWorkspaceOrder(safeLocalStorage(options.win));
     this.snippets = options.snippets ?? new SnippetService({
       origin: deviceOrigin(options.win),
       ...(typeof navigator !== "undefined" && navigator.clipboard ? { clipboard: navigator.clipboard } : {}),
@@ -1064,8 +1129,8 @@ export class WorkspacePage {
     }
 
     open.addEventListener("click", (event) => {
-      // Only a trusted in-page tap opens the workspace: a restored or
-      // scripted document never attaches by itself (B3).
+      // Only a trusted in-page tap on the landing card grants full open +
+      // adoption authority; cold or scripted documents never attach by themselves.
       if (!event.isTrusted || open.disabled) return;
       const selectors = [...selected.values()];
       if (selectors.length === 0) return;
@@ -1298,25 +1363,31 @@ export class WorkspacePage {
       const displayTitle = this.record?.name ?? "Scratch workspace";
       this.win.document.title = `${displayTitle} · Persea Terminal`;
       const header = element("header", "ws-workspace-header");
-      const identityCluster = element("div", "ws-workspace-identity");
-      const heading = element("h1", "ws-workspace-heading");
+      this.headerEl = header;
+      const srHeading = element("h1", "ws-workspace-sr-heading", displayTitle);
+      this.srHeading = srHeading;
+
+      const navCluster = element("div", "ws-workspace-nav");
+      const workspaceStrip = element("nav", "ws-workspace-strip");
+      workspaceStrip.setAttribute("aria-label", "Workspaces");
+      this.workspaceStrip = workspaceStrip;
+
       const switcherTrigger = element("button", "ws-workspace-switcher__trigger");
       switcherTrigger.type = "button";
       switcherTrigger.setAttribute("aria-haspopup", "dialog");
       switcherTrigger.setAttribute("aria-expanded", "false");
-      switcherTrigger.title = "Switch workspace (Alt+Shift+F6, then W)";
-      this.workspaceTitle = element("span", "ws-workspace-title", displayTitle);
-      const scratchBadge = element("span", "ws-workspace-scratch-badge", "Unsaved");
-      scratchBadge.hidden = !this.isScratch();
-      this.scratchBadge = scratchBadge;
+      switcherTrigger.setAttribute("aria-label", "Switch or reorder workspaces");
+      switcherTrigger.title = "All workspaces & order (Alt+Shift+F6, then W)";
+      const overflowBadge = element("span", "ws-workspace-switcher__overflow");
+      overflowBadge.hidden = true;
+      this.switcherOverflowBadge = overflowBadge;
       const chevron = element("span", "ws-workspace-switcher__chevron", "▾");
       chevron.setAttribute("aria-hidden", "true");
-      switcherTrigger.append(this.workspaceTitle, scratchBadge, chevron);
+      switcherTrigger.append(overflowBadge, chevron);
       switcherTrigger.addEventListener("click", (event) => {
         if (!event.isTrusted || this.torndown) return;
         this.setWorkspaceSwitcherOpen(!this.switcherOpen, true);
       });
-      heading.append(switcherTrigger);
       this.switcherTrigger = switcherTrigger;
 
       const edit = element("button", "ws-workspace-edit");
@@ -1344,20 +1415,23 @@ export class WorkspacePage {
       });
       this.saveAsButton = saveAs;
 
-      identityCluster.append(heading, edit, saveAs);
+      navCluster.append(workspaceStrip, switcherTrigger, edit, saveAs);
 
-      const quickLinks = element("nav", "ws-workspace-quick-links");
-      quickLinks.setAttribute("aria-label", "Other workspaces");
-      quickLinks.hidden = true;
-      this.quickLinks = quickLinks;
-
-      this.singlePaneLabel = element("span", "ws-pane-single-label");
-      this.singlePaneLabel.hidden = true;
       const picker = element("div", "ws-pane-picker");
       picker.setAttribute("role", "toolbar");
       picker.setAttribute("aria-label", "Workspace panes");
+      picker.hidden = true;
       picker.addEventListener("keydown", (event) => this.handlePickerKeyDown(event));
+      picker.addEventListener("focusout", (event) => {
+        if (!this.pickerOverlayOpen || this.torndown) return;
+        const next = event.relatedTarget;
+        if (next instanceof Node && picker.contains(next)) return;
+        this.pickerOverlayOpen = false;
+        this.syncPanePickerVisibility();
+      });
       this.panePicker = picker;
+
+      header.addEventListener("keydown", (event) => this.handleHeaderKeyDown(event));
 
       const notice = element("output", "ws-workspace-notice");
       notice.setAttribute("role", "status");
@@ -1365,6 +1439,7 @@ export class WorkspacePage {
       notice.hidden = true;
       this.headerNotice = notice;
 
+      const spacer = element("div", "ws-workspace-header__spacer");
       const actions = element("div", "ws-workspace-header__actions");
 
       const saveLayout = element("button", "ws-workspace-save-layout", "Save layout");
@@ -1403,7 +1478,18 @@ export class WorkspacePage {
       const dashboard = element("a", "ws-workspace-dashboard", "Dashboard");
       dashboard.href = "/";
       actions.append(saveLayout, undoLayout, revertLayout, saveSwitch, zoom, dashboard);
-      header.append(identityCluster, quickLinks, this.singlePaneLabel, picker, notice, actions);
+      header.append(srHeading, navCluster, picker, notice, spacer, actions);
+
+      if (typeof ResizeObserver !== "undefined") {
+        this.headerResizeObserver = new ResizeObserver(() => {
+          if (this.torndown || this.stripOverflowFrame !== undefined) return;
+          this.stripOverflowFrame = this.win.requestAnimationFrame(() => {
+            this.stripOverflowFrame = undefined;
+            if (!this.torndown) this.updateWorkspaceStripOverflow();
+          });
+        });
+        this.headerResizeObserver.observe(header);
+      }
 
       const switcherMenu = element("section", "ws-workspace-switcher__menu");
       switcherMenu.setAttribute("role", "dialog");
@@ -1429,6 +1515,11 @@ export class WorkspacePage {
       switcherRefresh.setAttribute("aria-label", "Refresh workspaces");
       switcherRefresh.addEventListener("click", () => { void this.refreshWorkspaceList(); });
       switcherBar.append(switcherSearch, switcherRefresh);
+      const switcherStatus = element("p", "ws-workspace-switcher__status");
+      switcherStatus.setAttribute("role", "status");
+      switcherStatus.setAttribute("aria-live", "polite");
+      switcherStatus.hidden = true;
+      this.switcherStatus = switcherStatus;
       const switcherList = element("div", "ws-workspace-switcher__list");
       const switcherFoot = element("div", "ws-workspace-switcher__foot");
       const newScratchBtn = element("button", "ws-workspace-switcher__new-scratch", "+ New scratch");
@@ -1438,8 +1529,17 @@ export class WorkspacePage {
         if (!event.isTrusted || this.torndown || this.saving) return;
         this.startNewScratch();
       });
-      switcherFoot.append(newScratchBtn);
-      switcherMenu.append(switcherBar, switcherList, switcherFoot);
+      const resetOrderBtn = element("button", "ws-workspace-switcher__reset-order", "Reset order");
+      resetOrderBtn.type = "button";
+      resetOrderBtn.hidden = this.customWorkspaceOrder.length === 0;
+      resetOrderBtn.title = "Restore alphabetical workspace order";
+      resetOrderBtn.addEventListener("click", (event) => {
+        if (!event.isTrusted || this.torndown) return;
+        this.resetWorkspaceOrder();
+      });
+      this.switcherResetOrderBtn = resetOrderBtn;
+      switcherFoot.append(newScratchBtn, resetOrderBtn);
+      switcherMenu.append(switcherBar, switcherStatus, switcherList, switcherFoot);
       this.switcherMenu = switcherMenu;
       this.switcherSearch = switcherSearch;
       this.switcherList = switcherList;
@@ -1507,12 +1607,14 @@ export class WorkspacePage {
     return view;
   }
 
-  // The trusted open: render every cell in a visible resolving state at
-  // once, then attach every leaf independently and concurrently (no
-  // staggering).
-  async open(tree: WorkspaceNode): Promise<void> {
+  // Opens the workspace: renders every cell in a visible resolving state at
+  // once, then attaches every leaf independently and concurrently (no
+  // staggering). Direct-open arrivals (reload / Dashboard click) pass
+  // allowAdopt=false so unadopted sessions require an explicit per-pane click.
+  async open(tree: WorkspaceNode, options?: Readonly<{ allowAdopt?: boolean }>): Promise<void> {
     if (this.opened || this.torndown) return;
     this.opened = true;
+    const allowAdopt = options?.allowAdopt ?? true;
     const initialTree = this.record
       ? applyStoredWeights(tree, readDeviceWeights(safeLocalStorage(this.win), this.record.workspaceId))
       : tree;
@@ -1530,7 +1632,7 @@ export class WorkspacePage {
     }
     this.persistScratchIfActive(initialTree);
     this.applyFocusMarks();
-    this.renderQuickLinks();
+    this.renderWorkspaceStrip();
     this.renderPanePicker();
     await this.preferences.load();
     if (this.torndown) return;
@@ -1538,9 +1640,9 @@ export class WorkspacePage {
     const snapshot = this.inventory.latest() ?? await this.inventory.snapshot(undefined, -1);
     if (this.torndown || navGen !== this.navigationGeneration) return;
     this.presentationGeneration = snapshot.generation;
-    await Promise.all(initialTargets.map(({ entry, pane }) => this.attachLeaf(entry, snapshot, navGen, pane)));
+    await Promise.all(initialTargets.map(({ entry, pane }) => this.attachLeaf(entry, snapshot, navGen, pane, allowAdopt)));
     if (this.torndown || navGen !== this.navigationGeneration) return;
-    this.renderQuickLinks();
+    this.renderWorkspaceStrip();
     this.renderPanePicker();
   }
 
@@ -1599,12 +1701,12 @@ export class WorkspacePage {
       this.setHeaderNotice("Temporary layout could not be saved in this tab; use Save as workspace to keep it.");
     }
     this.applyFocusMarks();
-    this.renderQuickLinks();
+    this.renderWorkspaceStrip();
     this.renderPanePicker();
     this.presentationGeneration = snapshot.generation;
     await Promise.all(newTargets.map(({ entry, pane }) => this.attachLeaf(entry, snapshot, navGen, pane)));
     if (this.torndown || navGen !== this.navigationGeneration) return;
-    this.renderQuickLinks();
+    this.renderWorkspaceStrip();
     this.renderPanePicker();
   }
 
@@ -1624,12 +1726,51 @@ export class WorkspacePage {
     event.stopImmediatePropagation();
     this.shortcutActive = true;
     if (event.repeat) return;
-    const activePill = this.panePicker && !this.panePicker.hidden
-      ? (this.panePicker.querySelector<HTMLButtonElement>('button[tabindex="0"]')
-        ?? this.panePicker.querySelector<HTMLButtonElement>("button"))
-      : null;
-    if (activePill) activePill.focus({ preventScroll: true });
-    else this.switcherTrigger?.focus({ preventScroll: true });
+    const picker = this.panePicker;
+    const multiPane = this.panes.size > 1;
+    if (picker && multiPane) {
+      const coarse = this.win.matchMedia?.("(pointer: coarse)").matches === true;
+      const zoomed = this.view?.zoomedKey() !== undefined;
+      if (!coarse && !zoomed) {
+        this.pickerOverlayOpen = true;
+        this.syncPanePickerVisibility();
+      }
+      const activePill = picker.querySelector<HTMLButtonElement>('button[tabindex="0"]')
+        ?? picker.querySelector<HTMLButtonElement>("button");
+      if (activePill) {
+        activePill.focus({ preventScroll: true });
+        return;
+      }
+    }
+    this.switcherTrigger?.focus({ preventScroll: true });
+  }
+
+  private handleHeaderKeyDown(event: KeyboardEvent): void {
+    if (this.torndown || event.isComposing || event.keyCode === 229 || this.editing || this.savingAs) return;
+    const target = event.target;
+    if (target instanceof HTMLElement && target.matches("input, textarea, select")) return;
+    if (this.panePicker && target instanceof Node && this.panePicker.contains(target)) return;
+    if (event.ctrlKey || event.metaKey || event.altKey) return;
+    if ((event.key === "w" || event.key === "W") && this.switcherTrigger) {
+      event.preventDefault();
+      this.setWorkspaceSwitcherOpen(true, true);
+      return;
+    }
+    if ((event.key === "z" || event.key === "Z") && this.panes.size > 1) {
+      event.preventDefault();
+      this.toggleZoom();
+      return;
+    }
+    if ((event.key === "u" || event.key === "U") && this.undoStack.length > 0) {
+      event.preventDefault();
+      this.undoLiveLayout();
+      return;
+    }
+    if (event.key === "Escape") {
+      event.preventDefault();
+      const targetKey = this.designated;
+      if (targetKey) this.focusPane(targetKey, true);
+    }
   }
 
   private handleCaptureKeyUp(event: KeyboardEvent): void {
@@ -1653,6 +1794,7 @@ export class WorkspacePage {
     };
     if (event.shiftKey && (event.key === "ArrowRight" || event.key === "ArrowLeft")) {
       event.preventDefault();
+      event.stopPropagation();
       const delta = event.key === "ArrowRight" ? 1 : -1;
       const neighborIndex = ((activeIndex + delta) % pills.length + pills.length) % pills.length;
       const fromKey = pills[activeIndex]?.dataset.wsPaneKey;
@@ -1660,24 +1802,31 @@ export class WorkspacePage {
       if (fromKey && toKey && fromKey !== toKey) this.dockPane(fromKey, toKey, "center");
       return;
     }
-    if (event.key === "ArrowRight") { event.preventDefault(); moveTo(activeIndex + 1); return; }
-    if (event.key === "ArrowLeft") { event.preventDefault(); moveTo(activeIndex - 1); return; }
-    if (event.key === "Home") { event.preventDefault(); moveTo(0); return; }
-    if (event.key === "End") { event.preventDefault(); moveTo(pills.length - 1); return; }
+    if (event.key === "ArrowRight") { event.preventDefault(); event.stopPropagation(); moveTo(activeIndex + 1); return; }
+    if (event.key === "ArrowLeft") { event.preventDefault(); event.stopPropagation(); moveTo(activeIndex - 1); return; }
+    if (event.key === "Home") { event.preventDefault(); event.stopPropagation(); moveTo(0); return; }
+    if (event.key === "End") { event.preventDefault(); event.stopPropagation(); moveTo(pills.length - 1); return; }
     if (event.key === "z" || event.key === "Z") {
       event.preventDefault();
-      this.toggleZoom(pills[activeIndex]);
+      event.stopPropagation();
+      const key = pills[activeIndex]?.dataset.wsPaneKey;
+      this.pickerOverlayOpen = false;
+      if (key) this.togglePaneZoom(key);
+      else this.toggleZoom(pills[activeIndex]);
       return;
     }
     if (event.key === "r" || event.key === "R") {
       event.preventDefault();
+      event.stopPropagation();
       const key = pills[activeIndex]?.dataset.wsPaneKey ?? this.designated;
       const pane = key ? this.panes.get(key) : undefined;
+      this.closePickerOverlayAndRestoreFocus();
       pane?.controller?.toggleReaderSplit();
       return;
     }
     if ((event.key === "s" || event.key === "S") && pills.length > 1) {
       event.preventDefault();
+      event.stopPropagation();
       const neighborIndex = (activeIndex + 1) % pills.length;
       const fromKey = pills[activeIndex]?.dataset.wsPaneKey;
       const toKey = pills[neighborIndex]?.dataset.wsPaneKey;
@@ -1686,28 +1835,40 @@ export class WorkspacePage {
     }
     if ((event.key === "u" || event.key === "U") && this.undoStack.length > 0) {
       event.preventDefault();
+      event.stopPropagation();
       this.undoLiveLayout();
       return;
     }
     if ((event.key === "w" || event.key === "W") && this.switcherTrigger) {
       event.preventDefault();
+      event.stopPropagation();
+      this.pickerOverlayOpen = false;
+      this.syncPanePickerVisibility();
       this.setWorkspaceSwitcherOpen(true, true);
       return;
     }
     if (event.key === "Escape") {
       event.preventDefault();
-      const targetKey = this.designated;
-      if (targetKey) this.focusPane(targetKey, true);
+      event.stopPropagation();
+      this.closePickerOverlayAndRestoreFocus();
       return;
     }
     if (/^[1-6]$/.test(event.key)) {
       const idx = Number(event.key) - 1;
       if (idx < pills.length) {
         event.preventDefault();
+        event.stopPropagation();
         const key = pills[idx]!.dataset.wsPaneKey;
         if (key) this.activatePaneFromHeader(key);
       }
     }
+  }
+
+  private closePickerOverlayAndRestoreFocus(): void {
+    const targetKey = this.designated;
+    this.pickerOverlayOpen = false;
+    if (targetKey) this.focusPane(targetKey, true);
+    this.syncPanePickerVisibility();
   }
 
   private paneDisplayLabel(pane: PaneRuntime): string {
@@ -1732,8 +1893,15 @@ export class WorkspacePage {
     const zoomedKey = this.view?.zoomedKey();
     const scratch = this.isScratch();
     const layoutDirty = !this.editing && !scratch && this.hasUnsavedStructuralChanges();
-    if (this.scratchBadge) {
-      this.scratchBadge.hidden = !scratch;
+    const wasHeaderZoomed = this.headerEl?.dataset.wsZoomed === "true";
+    const isHeaderZoomed = zoomedKey !== undefined;
+    if (this.headerEl) {
+      if (isHeaderZoomed) this.headerEl.dataset.wsZoomed = "true";
+      else delete this.headerEl.dataset.wsZoomed;
+    }
+    for (const pane of this.panes.values()) {
+      const switched = this.paneIsSwitched(pane);
+      pane.cell.setSwitched(switched, switched ? pane.identity?.selector.name : undefined);
     }
     if (this.saveAsButton) {
       const canSaveAs = scratch && this.options.workspaceAPI !== undefined;
@@ -1789,20 +1957,18 @@ export class WorkspacePage {
       this.zoomButton.setAttribute("aria-pressed", String(zoomedKey !== undefined));
       this.zoomButton.textContent = zoomedKey !== undefined ? "Restore grid" : "Maximize";
     }
-    if (this.singlePaneLabel) {
-      const only = entries.length === 1 ? this.panes.get(entries[0]!.key) : undefined;
-      const customHint = only?.leaf.aliasHint;
-      this.singlePaneLabel.textContent = customHint ?? "";
-      this.singlePaneLabel.hidden = !customHint;
-    }
     const picker = this.panePicker;
-    if (!picker) return;
-    if (entries.length <= 1) {
-      picker.hidden = true;
-      picker.replaceChildren();
+    if (!picker) {
+      if (wasHeaderZoomed !== isHeaderZoomed) this.updateWorkspaceStripOverflow();
       return;
     }
-    picker.hidden = false;
+    if (entries.length <= 1) {
+      this.pickerOverlayOpen = false;
+      this.syncPanePickerVisibility(0);
+      picker.replaceChildren();
+      if (wasHeaderZoomed !== isHeaderZoomed) this.updateWorkspaceStripOverflow();
+      return;
+    }
     const focusedKey = this.win.document.activeElement instanceof HTMLElement
       ? this.win.document.activeElement.closest<HTMLElement>(".ws-pane-pill")?.dataset.wsPaneKey
       : undefined;
@@ -1823,11 +1989,13 @@ export class WorkspacePage {
         const freshness = this.paneActivityFreshness(pane);
         if (freshness !== "unknown") pill.dataset.wsActivity = freshness;
       }
+      const keyNum = element("span", "ws-pane-pill__index", String(index + 1));
+      keyNum.setAttribute("aria-hidden", "true");
       const dot = element("span", "ws-pane-pill__dot");
       dot.setAttribute("aria-hidden", "true");
       const label = pane ? this.paneDisplayLabel(pane) : (entry.leaf.aliasHint ?? entry.leaf.session.name);
       const text = element("span", "ws-pane-pill__label", label);
-      pill.append(dot, text);
+      pill.append(keyNum, dot, text);
       if (pane && this.paneIsSwitched(pane)) {
         pill.append(element("span", "ws-pane-pill__tag", "Switched"));
         pill.title = `${label} (viewing ${pane.identity!.selector.name})`;
@@ -1850,15 +2018,49 @@ export class WorkspacePage {
       return pill;
     });
     picker.replaceChildren(...pills);
-    if (focusedKey !== undefined) {
+    this.syncPanePickerVisibility(entries.length);
+    if (focusedKey !== undefined && !picker.hidden) {
       const restore = pills.find((pill) => pill.dataset.wsPaneKey === focusedKey);
       restore?.focus({ preventScroll: true });
+    }
+    this.updateWorkspaceStripOverflow();
+  }
+
+  private syncPanePickerVisibility(paneCount = this.panes.size): void {
+    const picker = this.panePicker;
+    if (!picker) return;
+    const coarse = this.win.matchMedia?.("(pointer: coarse)").matches === true;
+    const zoomed = this.view?.zoomedKey() !== undefined;
+    const multiPane = paneCount > 1;
+    let mode: "inline" | "overlay" | "hidden" = "hidden";
+    if (multiPane) {
+      if (zoomed || coarse) {
+        mode = "inline";
+        this.pickerOverlayOpen = false;
+      } else if (this.pickerOverlayOpen) {
+        mode = "overlay";
+      }
+    } else {
+      this.pickerOverlayOpen = false;
+    }
+    if (mode === "hidden") {
+      // Never hide a focused pill without moving focus first, or focus drops to <body>.
+      const active = this.win.document.activeElement;
+      if (active instanceof Node && picker.contains(active) && this.designated) {
+        this.focusPane(this.designated, !coarse);
+      }
+      picker.hidden = true;
+      delete picker.dataset.wsPickerMode;
+    } else {
+      picker.hidden = false;
+      picker.dataset.wsPickerMode = mode;
     }
   }
 
   private activatePaneFromHeader(key: string): void {
     if (!this.panes.has(key)) return;
     this.designated = key;
+    this.pickerOverlayOpen = false;
     if (this.view?.zoomedKey() !== undefined) {
       this.view.setZoomed(key);
     }
@@ -1954,7 +2156,7 @@ export class WorkspacePage {
       controller.updateProjectionDetail(identity.incarnationKey, resolved.session.unified?.state === "open" ? resolved.session.unified.detail : undefined);
     }
     this.renderPanePicker();
-    this.renderQuickLinks();
+    this.renderWorkspaceStrip();
     if (this.switcherOpen) this.renderWorkspaceSwitcherList();
   }
 
@@ -1965,20 +2167,6 @@ export class WorkspacePage {
     const resolved = resolveLeaf(snapshot, selector);
     if (resolved.kind !== "resolved") return "unknown";
     return outputFreshness(resolved.session.outputActivity);
-  }
-
-  private workspaceRecordFreshness(record: WorkspaceRecord): OutputFreshness {
-    const snapshot = this.inventory.latest();
-    if (!snapshot) return "unknown";
-    const nowMs = Date.now();
-    let latest: number | undefined;
-    for (const entry of leafEntries(record.tree)) {
-      const resolved = resolveLeaf(snapshot, entry.leaf.session);
-      if (resolved.kind !== "resolved") continue;
-      const known = knownOutputTime(resolved.session.outputActivity, nowMs);
-      if (known !== undefined && (latest === undefined || known > latest)) latest = known;
-    }
-    return outputFreshness(latest, nowMs);
   }
 
   private siblingLiveScopesFor(self: PaneRuntime): ReadonlySet<string> {
@@ -2023,28 +2211,86 @@ export class WorkspacePage {
 
   private upsertWorkspaceRecord(record: WorkspaceRecord): void {
     const existingIdx = this.workspacesList.findIndex((item) => item.workspaceId === record.workspaceId);
-    if (existingIdx >= 0) {
-      const next = [...this.workspacesList];
-      next[existingIdx] = record;
-      this.workspacesList = next;
-    } else {
-      this.workspacesList = [...this.workspacesList, record];
+    const next = existingIdx >= 0
+      ? this.workspacesList.map((item, idx) => idx === existingIdx ? record : item)
+      : [...this.workspacesList, record];
+    next.sort(compareWorkspaceRecords);
+    this.workspacesList = next;
+  }
+
+  private orderedWorkspaces(): readonly WorkspaceRecord[] {
+    let base = this.workspacesList;
+    if (this.record && !base.some((item) => item.workspaceId === this.record!.workspaceId)) {
+      base = [...base, this.record];
     }
+    return sortWorkspacesByOrder(base, this.customWorkspaceOrder);
   }
 
   private filteredWorkspaces(query: string): readonly WorkspaceRecord[] {
+    const ordered = this.orderedWorkspaces();
     const normalized = query.trim().toLowerCase();
-    if (normalized === "") return this.workspacesList;
-    return this.workspacesList.filter((item) =>
+    if (normalized === "") return ordered;
+    return ordered.filter((item) =>
       item.name.toLowerCase().includes(normalized)
       || (item.description?.toLowerCase().includes(normalized) ?? false)
       || (item.tags ?? []).some((tag) => tag.toLowerCase().includes(normalized)));
   }
 
+  private announceSwitcherStatus(message: string): void {
+    const status = this.switcherStatus;
+    if (!status) return;
+    status.textContent = "";
+    status.hidden = message === "";
+    if (message !== "") status.textContent = message;
+  }
+
+  private moveWorkspaceOrder(workspaceId: string, delta: -1 | 1): void {
+    const ordered = this.orderedWorkspaces();
+    const ids = ordered.map((item) => item.workspaceId);
+    const index = ids.indexOf(workspaceId);
+    const targetIndex = index + delta;
+    if (index < 0 || targetIndex < 0 || targetIndex >= ids.length) return;
+    const swapped = [...ids];
+    const [moved] = swapped.splice(index, 1);
+    swapped.splice(targetIndex, 0, moved!);
+    this.customWorkspaceOrder = Object.freeze(swapped);
+    writeWorkspaceOrder(safeLocalStorage(this.win), this.customWorkspaceOrder);
+    if (this.switcherResetOrderBtn) this.switcherResetOrderBtn.hidden = false;
+    this.renderWorkspaceStrip();
+    this.renderWorkspaceSwitcherList();
+    const movedRecord = ordered[index];
+    if (movedRecord) {
+      this.announceSwitcherStatus(`Moved ${movedRecord.name} to position ${targetIndex + 1} of ${ids.length}.`);
+    }
+    // Keep keyboard focus on the moved workspace's control (or its opposite
+    // direction button if the activated direction reached the boundary).
+    const movedRow = this.switcherList?.querySelector<HTMLElement>(`.ws-workspace-switcher__row[data-ws-workspace-id="${workspaceId}"]`);
+    const preferredDir = delta < 0 ? "up" : "down";
+    const fallbackDir = delta < 0 ? "down" : "up";
+    const preferredBtn = movedRow?.querySelector<HTMLButtonElement>(`button[data-ws-move="${preferredDir}"]:not(:disabled)`);
+    const fallbackBtn = movedRow?.querySelector<HTMLButtonElement>(`button[data-ws-move="${fallbackDir}"]:not(:disabled)`);
+    (preferredBtn ?? fallbackBtn)?.focus({ preventScroll: true });
+  }
+
+  private resetWorkspaceOrder(): void {
+    this.customWorkspaceOrder = Object.freeze([]);
+    writeWorkspaceOrder(safeLocalStorage(this.win), []);
+    if (this.switcherResetOrderBtn) this.switcherResetOrderBtn.hidden = true;
+    this.renderWorkspaceStrip();
+    this.renderWorkspaceSwitcherList();
+    this.announceSwitcherStatus("Workspace order reset to alphabetical.");
+    this.switcherSearch?.focus({ preventScroll: true });
+  }
+
   private handleOutsidePointerDown(event: PointerEvent): void {
-    if (!this.switcherOpen || this.torndown) return;
+    if (this.torndown) return;
     const target = event.target;
     if (!(target instanceof Node)) return;
+    if (this.pickerOverlayOpen && this.panePicker && !this.panePicker.contains(target)) {
+      this.pickerOverlayOpen = false;
+      this.syncPanePickerVisibility();
+    }
+    if (!this.switcherOpen) return;
     if (this.switcherMenu?.contains(target) || this.switcherTrigger?.contains(target)) return;
     this.setWorkspaceSwitcherOpen(false);
   }
@@ -2066,11 +2312,17 @@ export class WorkspacePage {
     if (!this.switcherMenu || !this.switcherTrigger || this.torndown) return;
     if (open && this.editing) this.cancelEditing();
     if (open && this.savingAs) this.cancelSavingAs();
+    if (open && this.pickerOverlayOpen) {
+      this.pickerOverlayOpen = false;
+      this.syncPanePickerVisibility();
+    }
     this.switcherOpen = open;
     this.switcherMenu.hidden = !open;
     this.switcherTrigger.setAttribute("aria-expanded", String(open));
     if (open) {
+      this.announceSwitcherStatus("");
       if (this.switcherSearch) this.switcherSearch.value = "";
+      if (this.switcherResetOrderBtn) this.switcherResetOrderBtn.hidden = this.customWorkspaceOrder.length === 0;
       this.renderWorkspaceSwitcherList();
       void this.refreshWorkspaceList();
       if (focusSearch) this.switcherSearch?.focus({ preventScroll: true });
@@ -2084,48 +2336,228 @@ export class WorkspacePage {
     try {
       const list = await api.list();
       if (this.torndown || navGen !== this.navigationGeneration) return;
-      this.workspacesList = list.items;
-      this.renderQuickLinks();
+      this.workspacesList = [...list.items].sort(compareWorkspaceRecords);
+      this.renderWorkspaceStrip();
       if (this.switcherOpen) this.renderWorkspaceSwitcherList();
     } catch {
       /* keep cached workspace list on transient failure */
     }
   }
 
-  private renderQuickLinks(): void {
-    const container = this.quickLinks;
+  // Diffed stable workspace tab strip: shows saved workspaces in stable/custom
+  // order with the active workspace highlighted in-place, mini layout glyphs
+  // (no green session dots), and a synthetic leading tab for #scratch.
+  private renderWorkspaceStrip(): void {
+    const container = this.workspaceStrip;
     if (!container || (!this.record && !this.scratchId)) return;
-    const others = this.workspacesList
-      .filter((item) => item.workspaceId !== this.record?.workspaceId)
-      .slice(0, 2);
-    if (others.length === 0) {
-      container.hidden = true;
-      container.replaceChildren();
-      return;
+    const displayTitle = this.record?.name ?? "Scratch workspace";
+    if (this.srHeading) this.srHeading.textContent = displayTitle;
+
+    const ordered = this.orderedWorkspaces();
+    const desiredNodes: HTMLElement[] = [];
+    const seenIds = new Set<string>();
+
+    if (this.isScratch()) {
+      let scratchNode = this.scratchTabNode;
+      if (!scratchNode) {
+        scratchNode = element("span", "ws-workspace-tab ws-workspace-tab--scratch");
+        const glyph = element("span", "ws-workspace-tab__glyph");
+        const label = element("span", "ws-workspace-tab__label ws-workspace-title", "Scratch workspace");
+        const badge = element("span", "ws-workspace-scratch-badge", "Unsaved");
+        scratchNode.append(glyph, label, badge);
+        this.scratchTabNode = scratchNode;
+      }
+      scratchNode.dataset.wsCurrent = "true";
+      const glyph = scratchNode.querySelector<HTMLElement>(".ws-workspace-tab__glyph");
+      const tree = this.workingTree ?? this.view?.tree();
+      if (glyph && tree) {
+        const treeSig = JSON.stringify(serializeWorkspace(tree));
+        if (glyph.dataset.wsTreeSig !== treeSig) {
+          glyph.dataset.wsTreeSig = treeSig;
+          glyph.replaceChildren(renderWorkspaceDiagram(tree));
+        }
+      }
+      desiredNodes.push(scratchNode);
     }
-    container.hidden = false;
-    const links: HTMLAnchorElement[] = [];
-    for (const item of others) {
+
+    for (const item of ordered) {
       let href: string;
       try { href = workspaceURL(this.win.location.href, item.name); } catch { continue; }
-      const link = element("a", "ws-workspace-quick-link");
-      link.href = href;
-      link.dataset.wsQuickWorkspace = item.name;
-      link.title = `Switch to workspace ${item.name} · Right-click to open in new tab`;
-      const dot = element("span", "ws-workspace-quick-link__dot");
-      dot.dataset.wsActivity = this.workspaceRecordFreshness(item);
-      dot.setAttribute("aria-hidden", "true");
-      const label = element("span", "ws-workspace-quick-link__label", item.name);
-      link.append(dot, label);
-      link.addEventListener("click", (event) => {
-        if (!event.isTrusted || this.torndown) { event.preventDefault(); return; }
-        if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0) return;
-        event.preventDefault();
-        void this.switchToWorkspace(item);
-      });
-      links.push(link);
+      seenIds.add(item.workspaceId);
+      const isCurrent = !this.isScratch() && item.workspaceId === this.record?.workspaceId;
+      const pooled = !isCurrent && this.hasWorkspacePool(item.workspaceId);
+
+      let tab = this.workspaceTabNodes.get(item.workspaceId);
+      if (!tab) {
+        tab = element("a", "ws-workspace-tab");
+        const glyph = element("span", "ws-workspace-tab__glyph");
+        const label = element("span", "ws-workspace-tab__label");
+        tab.append(glyph, label);
+        const workspaceId = item.workspaceId;
+        tab.addEventListener("click", (event) => {
+          if (!event.isTrusted || this.torndown) { event.preventDefault(); return; }
+          if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0) return;
+          event.preventDefault();
+          const currentTarget = this.workspacesList.find((candidate) => candidate.workspaceId === workspaceId)
+            ?? (this.record?.workspaceId === workspaceId ? this.record : undefined);
+          if (!currentTarget) return;
+          if (!this.isScratch() && currentTarget.workspaceId === this.record?.workspaceId) return;
+          void this.switchToWorkspace(currentTarget);
+        });
+        this.workspaceTabNodes.set(item.workspaceId, tab);
+      }
+
+      if (tab.getAttribute("href") !== href) tab.href = href;
+      tab.dataset.wsWorkspace = item.name;
+      tab.dataset.wsWorkspaceId = item.workspaceId;
+      const paneCount = leafEntries(item.tree).length;
+      const nextTitle = isCurrent
+        ? `Current workspace: ${item.name} (${paneCount} ${paneCount === 1 ? "pane" : "panes"})`
+        : `Switch to workspace ${item.name} (${paneCount} ${paneCount === 1 ? "pane" : "panes"}${pooled ? ", ready for instant switch" : ""}) · Right-click for new tab`;
+      if (tab.title !== nextTitle) tab.title = nextTitle;
+
+      if (isCurrent) {
+        tab.dataset.wsCurrent = "true";
+        tab.setAttribute("aria-current", "page");
+      } else {
+        delete tab.dataset.wsCurrent;
+        tab.removeAttribute("aria-current");
+      }
+      if (pooled) tab.dataset.wsPooled = "cool";
+      else delete tab.dataset.wsPooled;
+
+      const label = tab.querySelector<HTMLElement>(".ws-workspace-tab__label");
+      if (label) {
+        if (label.textContent !== item.name) label.textContent = item.name;
+        label.classList.toggle("ws-workspace-title", isCurrent);
+      }
+      const glyph = tab.querySelector<HTMLElement>(".ws-workspace-tab__glyph");
+      const glyphSig = `${item.revision}:${paneCount}`;
+      if (glyph && glyph.dataset.wsGlyphSig !== glyphSig) {
+        glyph.dataset.wsGlyphSig = glyphSig;
+        glyph.replaceChildren(renderWorkspaceDiagram(item.tree));
+      }
+      desiredNodes.push(tab);
     }
-    container.replaceChildren(...links);
+
+    for (const [id, node] of Array.from(this.workspaceTabNodes.entries())) {
+      if (!seenIds.has(id)) {
+        node.remove();
+        this.workspaceTabNodes.delete(id);
+      }
+    }
+
+    // Reconcile DOM order in-place so focused/hovered tabs are never destroyed
+    // on periodic inventory refreshes.
+    let orderChanged = container.children.length !== desiredNodes.length;
+    if (!orderChanged) {
+      for (let i = 0; i < desiredNodes.length; i++) {
+        if (container.children[i] !== desiredNodes[i]) { orderChanged = true; break; }
+      }
+    }
+    if (orderChanged) {
+      const activeEl = this.win.document.activeElement;
+      const focusInsideStrip = activeEl instanceof HTMLElement && container.contains(activeEl);
+      for (let i = 0; i < desiredNodes.length; i++) {
+        const wanted = desiredNodes[i]!;
+        const currentAtPos = container.children[i];
+        if (currentAtPos !== wanted) {
+          container.insertBefore(wanted, currentAtPos ?? null);
+        }
+      }
+      while (container.children.length > desiredNodes.length) {
+        container.lastElementChild?.remove();
+      }
+      if (focusInsideStrip && activeEl instanceof HTMLElement && this.win.document.activeElement !== activeEl) {
+        activeEl.focus({ preventScroll: true });
+      }
+    }
+
+    this.updateWorkspaceStripOverflow();
+  }
+
+  private updateWorkspaceStripOverflow(): void {
+    const strip = this.workspaceStrip;
+    const header = this.headerEl;
+    const overflowBadge = this.switcherOverflowBadge;
+    const trigger = this.switcherTrigger;
+    if (!strip || !header || !overflowBadge || !trigger) return;
+
+    const tabs = Array.from(strip.children).filter((child): child is HTMLElement => child instanceof HTMLElement);
+    if (tabs.length === 0) {
+      overflowBadge.hidden = true;
+      return;
+    }
+
+    // While zoomed, CSS collapses the strip to the active workspace tab alone so
+    // zoomed pane pills + Restore grid have clear room.
+    if (header.dataset.wsZoomed === "true") {
+      for (const tab of tabs) tab.hidden = false;
+      const otherCount = tabs.filter((tab) => tab.dataset.wsCurrent !== "true").length;
+      overflowBadge.hidden = otherCount === 0;
+      if (otherCount > 0) overflowBadge.textContent = `+${otherCount}`;
+      trigger.setAttribute("aria-label", otherCount > 0 ? `Switch workspace (${otherCount} more)` : "Switch or reorder workspaces");
+      return;
+    }
+
+    // Unhide all tabs transiently during synchronous width measurement so we can
+    // fit as many workspaces as possible while always keeping the active tab.
+    strip.classList.add("ws-workspace-strip--measuring");
+    for (const tab of tabs) tab.hidden = false;
+
+    const headerWidth = header.clientWidth;
+    if (headerWidth <= 0) {
+      strip.classList.remove("ws-workspace-strip--measuring");
+      overflowBadge.hidden = true;
+      return;
+    }
+
+    const actions = header.querySelector<HTMLElement>(".ws-workspace-header__actions");
+    const picker = this.panePicker;
+    const pickerInlineWidth = picker && !picker.hidden && picker.dataset.wsPickerMode === "inline" ? picker.offsetWidth + 8 : 0;
+    const noticeWidth = this.headerNotice && !this.headerNotice.hidden ? Math.min(this.headerNotice.offsetWidth, 200) + 8 : 0;
+    const editWidth = this.editButton && !this.editButton.hidden ? this.editButton.offsetWidth + 6 : 0;
+    const saveAsWidth = this.saveAsButton && !this.saveAsButton.hidden ? this.saveAsButton.offsetWidth + 6 : 0;
+    const actionsWidth = actions ? actions.offsetWidth + 12 : 0;
+    // Reserve space for the "+NN ▾" trigger + header padding so overflow never clips.
+    const triggerReserve = Math.max(trigger.offsetWidth, 54) + 12;
+    const budget = Math.max(120, headerWidth - actionsWidth - pickerInlineWidth - noticeWidth - editWidth - saveAsWidth - triggerReserve - 24);
+
+    const gap = 4;
+    const widths = tabs.map((tab) => Math.ceil(tab.getBoundingClientRect().width || tab.offsetWidth || 80));
+    const activeIndex = tabs.findIndex((tab) => tab.dataset.wsCurrent === "true");
+    const keep = new Set<number>();
+    let used = 0;
+    if (activeIndex >= 0) {
+      keep.add(activeIndex);
+      used += widths[activeIndex]!;
+    }
+    for (let i = 0; i < tabs.length; i++) {
+      if (keep.has(i)) continue;
+      const needed = (used > 0 ? gap : 0) + widths[i]!;
+      if (used + needed <= budget) {
+        keep.add(i);
+        used += needed;
+      }
+    }
+
+    let hiddenCount = 0;
+    for (let i = 0; i < tabs.length; i++) {
+      const shouldHide = !keep.has(i);
+      tabs[i]!.hidden = shouldHide;
+      if (shouldHide) hiddenCount += 1;
+    }
+    strip.classList.remove("ws-workspace-strip--measuring");
+
+    if (hiddenCount > 0) {
+      overflowBadge.textContent = `+${hiddenCount}`;
+      overflowBadge.hidden = false;
+      trigger.setAttribute("aria-label", `Switch workspace (${hiddenCount} more)`);
+    } else {
+      overflowBadge.textContent = "";
+      overflowBadge.hidden = true;
+      trigger.setAttribute("aria-label", "Switch or reorder workspaces");
+    }
   }
 
   private renderWorkspaceSwitcherList(): void {
@@ -2139,8 +2571,10 @@ export class WorkspacePage {
       container.replaceChildren(empty);
       return;
     }
+    const canReorder = query.trim() === "" && items.length > 1;
     const nodes: HTMLElement[] = [];
-    for (const item of items) {
+    for (let index = 0; index < items.length; index++) {
+      const item = items[index]!;
       let href: string;
       try { href = workspaceURL(this.win.location.href, item.name); } catch { continue; }
       const isCurrent = item.workspaceId === this.record?.workspaceId;
@@ -2159,11 +2593,8 @@ export class WorkspacePage {
       diagramHost.append(renderWorkspaceDiagram(item.tree));
       const body = element("span", "ws-workspace-switcher__body");
       const titleRow = element("span", "ws-workspace-switcher__name-row");
-      const dot = element("span", "ws-workspace-switcher__dot");
-      dot.dataset.wsActivity = this.workspaceRecordFreshness(item);
-      dot.setAttribute("aria-hidden", "true");
       const nameSpan = element("span", "ws-workspace-switcher__name", item.name);
-      titleRow.append(dot, nameSpan);
+      titleRow.append(nameSpan);
       if (isCurrent) {
         titleRow.append(element("span", "ws-workspace-switcher__current-tag", "Current"));
       } else if (pooled) {
@@ -2185,8 +2616,36 @@ export class WorkspacePage {
         }
         void this.switchToWorkspace(item);
       });
+
+      const row = element("div", "ws-workspace-switcher__row");
+      row.dataset.wsWorkspaceId = item.workspaceId;
+      row.append(link);
+      if (canReorder) {
+        const reorder = element("div", "ws-workspace-switcher__reorder");
+        const upBtn = element("button", "ws-workspace-switcher__move", "↑");
+        upBtn.type = "button";
+        upBtn.dataset.wsMove = "up";
+        upBtn.disabled = index === 0;
+        upBtn.title = `Move ${item.name} earlier`;
+        upBtn.setAttribute("aria-label", `Move ${item.name} earlier`);
+        upBtn.addEventListener("click", (event) => {
+          event.stopPropagation();
+          this.moveWorkspaceOrder(item.workspaceId, -1);
+        });
+        const downBtn = element("button", "ws-workspace-switcher__move", "↓");
+        downBtn.type = "button";
+        downBtn.dataset.wsMove = "down";
+        downBtn.disabled = index === items.length - 1;
+        downBtn.title = `Move ${item.name} later`;
+        downBtn.setAttribute("aria-label", `Move ${item.name} later`);
+        downBtn.addEventListener("click", (event) => {
+          event.stopPropagation();
+          this.moveWorkspaceOrder(item.workspaceId, 1);
+        });
+        reorder.append(upBtn, downBtn);
+        row.append(reorder);
+      }
       if (pooled) {
-        const row = element("div", "ws-workspace-switcher__row");
         const releaseBtn = element("button", "ws-workspace-switcher__sleep", "×");
         releaseBtn.type = "button";
         releaseBtn.title = `Release cached panes for ${item.name}`;
@@ -2194,13 +2653,12 @@ export class WorkspacePage {
         releaseBtn.addEventListener("click", (event) => {
           event.stopPropagation();
           this.evictWorkspacePool(item.workspaceId);
+          this.renderWorkspaceStrip();
           this.renderWorkspaceSwitcherList();
         });
-        row.append(link, releaseBtn);
-        nodes.push(row);
-      } else {
-        nodes.push(link);
+        row.append(releaseBtn);
       }
+      nodes.push(row);
     }
     container.replaceChildren(...nodes);
   }
@@ -2453,7 +2911,6 @@ export class WorkspacePage {
     this.record = target;
     this.workspaceName = target.name;
     this.upsertWorkspaceRecord(target);
-    if (this.workspaceTitle) this.workspaceTitle.textContent = target.name;
     this.win.document.title = `${target.name} · Persea Terminal`;
     this.updateWorkspaceLocation(target.name, "push");
 
@@ -2474,7 +2931,7 @@ export class WorkspacePage {
     this.designated = preferredDesignated ?? nextDesignated ?? destEntries[0]?.key;
     this.setHeaderNotice("");
     this.applyFocusMarks();
-    this.renderQuickLinks();
+    this.renderWorkspaceStrip();
     this.renderPanePicker();
     if (this.designated) this.focusPane(this.designated, !coarse);
 
@@ -2485,11 +2942,11 @@ export class WorkspacePage {
       : Promise.resolve();
     const listReconcile = api.list().then((listResult) => {
       if (this.torndown || reqGen !== this.switchRequestGeneration || navGen !== this.navigationGeneration || this.saving || this.savingAs) return;
-      this.workspacesList = listResult.items;
+      this.workspacesList = [...listResult.items].sort(compareWorkspaceRecords);
       const authoritative = listResult.items.find((candidate) => candidate.workspaceId === target.workspaceId);
       if (!authoritative) {
         this.setHeaderNotice("That workspace is no longer available.");
-        this.renderQuickLinks();
+        this.renderWorkspaceStrip();
         return;
       }
       const hadLocalUnsaved = this.hasUnsavedStructuralChanges();
@@ -2497,7 +2954,6 @@ export class WorkspacePage {
       const renamedRemotely = authoritative.name !== this.record?.name;
       this.record = authoritative;
       this.workspaceName = authoritative.name;
-      if (this.workspaceTitle) this.workspaceTitle.textContent = authoritative.name;
       this.win.document.title = `${authoritative.name} · Persea Terminal`;
       if (renamedRemotely) this.updateWorkspaceLocation(authoritative.name, "replace");
       if (changedRemotely && !hadLocalUnsaved && !this.editing) {
@@ -2506,14 +2962,14 @@ export class WorkspacePage {
           this.applyLiveTree(reconciledTree, false);
         }
       }
-      this.renderQuickLinks();
+      this.renderWorkspaceStrip();
       this.renderPanePicker();
       if (this.switcherOpen) this.renderWorkspaceSwitcherList();
     }).catch(() => { /* keep cached workspace list on transient failure */ });
 
     await Promise.all([attachWork, listReconcile]);
     if (this.torndown || navGen !== this.navigationGeneration) return;
-    this.renderQuickLinks();
+    this.renderWorkspaceStrip();
     this.renderPanePicker();
   }
 
@@ -2560,7 +3016,6 @@ export class WorkspacePage {
     this.scratchId = nextScratchId;
     this.workspaceName = "Scratch workspace";
     const persisted = writeScratchArrangement(safeSessionStorage(this.win), nextScratchId, nextTree);
-    if (this.workspaceTitle) this.workspaceTitle.textContent = "Scratch workspace";
     this.win.document.title = "Scratch workspace · Persea Terminal";
     this.updateScratchLocation(nextScratchId, "push");
     if (!surviving) {
@@ -2575,7 +3030,7 @@ export class WorkspacePage {
     this.designated = nextKey;
     this.setHeaderNotice(persisted ? "" : "Temporary layout could not be saved in this tab; use Save as workspace to keep it.");
     this.applyFocusMarks();
-    this.renderQuickLinks();
+    this.renderWorkspaceStrip();
     this.renderPanePicker();
     this.switcherTrigger?.focus({ preventScroll: true });
   }
@@ -2701,11 +3156,10 @@ export class WorkspacePage {
         this.editor.hidden = true;
         this.editor.replaceChildren();
       }
-      if (this.workspaceTitle) this.workspaceTitle.textContent = created.name;
       this.win.document.title = `${created.name} · Persea Terminal`;
       this.updateWorkspaceLocation(created.name, "replace");
       this.setHeaderNotice("");
-      this.renderQuickLinks();
+      this.renderWorkspaceStrip();
       this.renderPanePicker();
       saved = true;
     } catch (error) {
@@ -2745,10 +3199,17 @@ export class WorkspacePage {
     snapshot: InventorySnapshot,
     navGen = this.navigationGeneration,
     expectedPane?: PaneRuntime,
+    allowAdopt = true,
   ): Promise<void> {
     const pane = expectedPane ?? this.panes.get(entry.key);
     if (!pane || pane.controller !== undefined || !this.paneIsActive(pane, navGen)) return;
     const resolution = resolveLeaf(snapshot, entry.leaf.session);
+    if (resolution.kind === "resolved" && resolution.session.unified?.state === "adoptable" && !allowAdopt) {
+      pane.identity = resolution.identity;
+      pane.cell.setState(Object.freeze({ kind: "adopt_required" }));
+      this.renderPanePicker();
+      return;
+    }
     pane.cell.setState(resolutionPaneState(resolution, entry.leaf));
     this.renderPanePicker();
     if (resolution.kind !== "resolved") return;
@@ -2971,6 +3432,14 @@ export class WorkspacePage {
     const pane = this.panes.get(cell.key);
     if (!pane || this.torndown) return;
     switch (affordance) {
+      case "adopt": {
+        pane.cell.setState(Object.freeze({ kind: "resolving" }));
+        this.renderPanePicker();
+        const snapshot = await this.paneSnapshot(pane);
+        const entry = leafEntries(this.view?.tree() ?? pane.leaf).find((candidate) => candidate.key === cell.key);
+        if (snapshot && entry) await this.attachLeaf(entry, snapshot, this.navigationGeneration, pane, true);
+        return;
+      }
       case "create": {
         await this.createSession(pane);
         return;
@@ -3221,6 +3690,7 @@ export class WorkspacePage {
       this.editEntryUndoStack = undefined;
       this.flushParkedPanes("undo");
       this.applyLiveTree(next.tree, false);
+      this.renderWorkspaceStrip();
       this.setHeaderNotice("");
     } catch (error) {
       if (this.torndown || navGen !== this.navigationGeneration || this.record?.workspaceId !== recordId) return;
@@ -4109,11 +4579,10 @@ export class WorkspacePage {
       this.view?.setDividersInteractive(!coarse);
       this.view?.setDockingEnabled(!coarse);
       this.editButton?.setAttribute("aria-expanded", "false");
-      if (this.workspaceTitle) this.workspaceTitle.textContent = next.name;
       this.win.document.title = `${next.name} · Persea Terminal`;
       if (this.editor) this.editor.hidden = true;
       if (renamed) this.updateWorkspaceLocation(next.name, "replace");
-      this.renderQuickLinks();
+      this.renderWorkspaceStrip();
       this.renderPanePicker();
     } catch (error) {
       if (this.torndown || navGen !== this.navigationGeneration || this.record?.workspaceId !== recordId) return;
@@ -4152,11 +4621,10 @@ export class WorkspacePage {
             this.pendingAliases.clear();
             this.updateTree(currentRecord.tree);
             this.view?.setDisabledSplits(new Set());
-            if (this.workspaceTitle) this.workspaceTitle.textContent = currentRecord.name;
             this.win.document.title = `${currentRecord.name} · Persea Terminal`;
             if (renamedElsewhere) this.updateWorkspaceLocation(currentRecord.name, "replace");
             this.renderEditor();
-            this.renderQuickLinks();
+            this.renderWorkspaceStrip();
             this.renderPanePicker();
             if (this.editorStatus) this.editorStatus.textContent = "Reloaded the saved version. Your previous draft was not submitted.";
           });
@@ -4416,6 +4884,15 @@ export class WorkspacePage {
     this.navigationGeneration += 1;
     this.presentationHooksInstalled = false;
     this.switcherOpen = false;
+    this.pickerOverlayOpen = false;
+    this.headerResizeObserver?.disconnect();
+    this.headerResizeObserver = undefined;
+    if (this.stripOverflowFrame !== undefined) {
+      this.win.cancelAnimationFrame(this.stripOverflowFrame);
+      this.stripOverflowFrame = undefined;
+    }
+    this.workspaceTabNodes.clear();
+    this.scratchTabNode = undefined;
     this.root.removeEventListener("focusin", this.onRootFocusIn);
     this.win.removeEventListener("keydown", this.onWindowKeyDown, { capture: true });
     this.win.removeEventListener("keyup", this.onWindowKeyUp, { capture: true });

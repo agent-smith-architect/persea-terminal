@@ -298,6 +298,11 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     timer: number | undefined;
   };
   private backlogScrollSyncDeferred = false;
+  // Set whenever xterm.js parses output while DEC mode 2026 (synchronized output)
+  // is holding canvas/DOM rendering. Deferring backdrop & scroll-range sync until
+  // mode 2026 exits (or xterm's 1 s safety flush fires onRender) prevents the
+  // history backdrop from shifting mid-frame against a frozen live grid.
+  private syncOutputScrollDeferred = false;
   private writeDrainWaiters: Array<() => void> = [];
   private fitting = false;
   private replaying = false;
@@ -1504,6 +1509,15 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       }
       return true;
     }));
+    // DECRQM (CSI ? Ps $ p / CSI Ps $ p) suppression: tmux is the authoritative
+    // PTY terminal that answers mode queries directly to the pane (e.g. Mode
+    // 2026 on tmux 3.7+), yet still forwards the raw query bytes over -CC
+    // %output. Consuming DECRQM here prevents xterm.js from emitting duplicate
+    // or late DECRPM ($y) replies back through INPUT into the pane's stdin.
+    this.terminalDisposables.push(
+      this.terminal.parser.registerCsiHandler({ prefix: "?", intermediates: "$", final: "p" }, () => true),
+      this.terminal.parser.registerCsiHandler({ intermediates: "$", final: "p" }, () => true),
+    );
     host.addEventListener("focus", () => { if (!this.selectMode) this.terminal.focus(); });
     this.viewport = viewport;
     this.scrollRange = scrollRange;
@@ -3690,6 +3704,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.resetTypingResumePending();
     this.lastLiveSyncAt = -Infinity;
     this.backlogScrollSyncDeferred = false;
+    this.syncOutputScrollDeferred = false;
     this.cancelLiveScrollSync();
     this.inputs = { generation, sent: 0, settled: 0, retired: false, waiting: new Map() };
     this.prepared = undefined;
@@ -3803,6 +3818,10 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
           if (!this.backlogScrollSyncDeferred) return;
           this.backlogScrollSyncDeferred = false;
           if (this.closed || generation !== this.generation) return;
+          if (this.terminal.modes.synchronizedOutputMode) {
+            this.syncOutputScrollDeferred = true;
+            return;
+          }
           if (bufferTypeAtMode === this.terminal.buffer.active.type) {
             const decision = this.liveScrollDecision();
             this.syncNativeScroll(decision.followTail, decision.anchor);
@@ -3834,10 +3853,16 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
         if (this.closed) return;
         this.advanceResume(generation, position, bytes);
         if (!this.presented) return;
+        if (this.terminal.modes.synchronizedOutputMode) {
+          this.syncOutputScrollDeferred = true;
+          return;
+        }
+        const flushingSyncFrame = this.syncOutputScrollDeferred;
+        this.syncOutputScrollDeferred = false;
         if (bufferTypeAtEnqueue === this.terminal.buffer.active.type) {
           const decision = this.liveScrollDecision();
           const now = typeof performance !== "undefined" ? performance.now() : 0;
-          if (this.writesInFlight === 0 && now - this.lastLiveSyncAt >= 16) {
+          if (this.writesInFlight === 0 && (flushingSyncFrame || now - this.lastLiveSyncAt >= 16)) {
             this.lastLiveSyncAt = now;
             this.syncNativeScroll(decision.followTail, decision.anchor);
           } else {
@@ -4044,11 +4069,18 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       for (const step of steps) {
         this.advanceResume(generation, step.position, step.bytes);
       }
+      if (this.terminal.modes.synchronizedOutputMode) {
+        this.backlogScrollSyncDeferred = false;
+        this.syncOutputScrollDeferred = true;
+        return;
+      }
+      const flushingSyncFrame = this.syncOutputScrollDeferred;
+      this.syncOutputScrollDeferred = false;
       if (anchor.bufferType === this.terminal.buffer.active.type) {
         const decision = this.liveScrollDecision();
         const now = typeof performance !== "undefined" ? performance.now() : 0;
         const syncInterval = this.modeReceived ? 16 : 32;
-        if (this.writesInFlight === 0 && now - this.lastLiveSyncAt >= syncInterval) {
+        if (this.writesInFlight === 0 && (flushingSyncFrame || now - this.lastLiveSyncAt >= syncInterval)) {
           this.lastLiveSyncAt = now;
           this.backlogScrollSyncDeferred = false;
           this.syncNativeScroll(decision.followTail, decision.anchor);
@@ -4070,6 +4102,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
 
   private discardBacklogCoalesce(): void {
     this.backlogScrollSyncDeferred = false;
+    this.syncOutputScrollDeferred = false;
     const batch = this.backlogCoalesce;
     if (!batch) return;
     if (batch.timer !== undefined) {
@@ -4675,6 +4708,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.controlGranted = false;
     this.modeReceived = false;
     this.backlogScrollSyncDeferred = false;
+    this.syncOutputScrollDeferred = false;
     this.fitPending = false;
     this.knownSource = frame.source;
     // A fresh admission supersedes any earlier failure surface.
@@ -5792,6 +5826,10 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       const pending = this.pendingLiveScroll;
       this.pendingLiveScroll = undefined;
       if (this.closed || this.replaying || this.fitting) return;
+      if (this.terminal.modes.synchronizedOutputMode) {
+        this.syncOutputScrollDeferred = true;
+        return;
+      }
       const targetGeneration = pending?.generation ?? this.generation;
       if (targetGeneration !== this.generation) return;
       this.guardedWriteCallback(targetGeneration, "LIVE_WRITE_FAILED", () => {
@@ -6163,7 +6201,19 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
 
   private handleTerminalRender(): void {
     if (this.closed || !this.presented || this.replaying || this.fitting || this.applyingProjection) return;
+    if (this.terminal.modes.synchronizedOutputMode) return;
     const buffer = this.terminal.buffer.active;
+    if (this.syncOutputScrollDeferred) {
+      this.syncOutputScrollDeferred = false;
+      if (this.backlogCoalesce === undefined && buffer.type === "normal") {
+        const decision = this.liveScrollDecision();
+        this.syncNativeScroll(decision.followTail, decision.anchor);
+        return;
+      }
+      this.syncReaderSplit();
+      this.scheduleReconcile();
+      return;
+    }
     if (this.backlogCoalesce === undefined && buffer.type === "normal") {
       const evicted = this.evictionMarker !== undefined && this.evictionMarker.line !== this.evictionMarkerRow;
       if (buffer.baseY !== this.syncedBaseY || evicted) {
@@ -6184,6 +6234,10 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       || this.fitting
       || this.terminal.buffer.active.type !== "normal"
     ) return;
+    if (this.terminal.modes.synchronizedOutputMode) {
+      this.syncOutputScrollDeferred = true;
+      return;
+    }
     const baseY = this.terminal.buffer.active.baseY;
     if (line < baseY) {
       const cellHeight = this.cellHeightPixels || this.measureCellHeight();
