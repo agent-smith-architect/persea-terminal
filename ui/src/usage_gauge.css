@@ -77,17 +77,26 @@
   background: #34d399;
 }
 
-.persea-usage-pill[data-usage-tone="warn"] .persea-usage-pill__meter::-webkit-progress-value,
+.persea-usage-pill[data-usage-tone="warn"] .persea-usage-pill__meter::-webkit-progress-value {
+  background: #fbbf24;
+}
+
 .persea-usage-pill[data-usage-tone="warn"] .persea-usage-pill__meter::-moz-progress-bar {
   background: #fbbf24;
 }
 
-.persea-usage-pill[data-usage-tone="high"] .persea-usage-pill__meter::-webkit-progress-value,
+.persea-usage-pill[data-usage-tone="high"] .persea-usage-pill__meter::-webkit-progress-value {
+  background: #f87171;
+}
+
 .persea-usage-pill[data-usage-tone="high"] .persea-usage-pill__meter::-moz-progress-bar {
   background: #f87171;
 }
 
-.persea-usage-pill[data-usage-tone="muted"] .persea-usage-pill__meter::-webkit-progress-value,
+.persea-usage-pill[data-usage-tone="muted"] .persea-usage-pill__meter::-webkit-progress-value {
+  background: #94a3b8;
+}
+
 .persea-usage-pill[data-usage-tone="muted"] .persea-usage-pill__meter::-moz-progress-bar {
   background: #94a3b8;
 }
@@ -103,14 +112,15 @@
 /* Native top-layer popover + progressive CSS Anchor Positioning */
 .persea-usage-popover {
   box-sizing: border-box;
-  width: min(320px, calc(100vw - 24px));
-  max-height: min(460px, calc(100dvh - 64px));
+  width: min(328px, calc(100vw - 24px));
+  max-height: min(620px, calc(100dvh - 72px));
   overflow-y: auto;
-  padding: 12px;
+  padding: 10px 12px;
   border-radius: 10px;
   border: 1px solid rgba(148, 163, 184, 0.28);
   background: #0f172a;
   color: #e2e8f0;
+  color-scheme: dark;
   box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
   font: 400 12.5px/1.4 ui-sans-serif, system-ui, -apple-system, sans-serif;
 }
@@ -219,7 +229,7 @@
 .persea-usage-popover__body {
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 8px;
 }
 
 .persea-usage-empty {
@@ -229,7 +239,7 @@
 }
 
 .persea-usage-card {
-  padding: 8px 10px;
+  padding: 7px 9px;
   border-radius: 8px;
   background: rgba(30, 41, 59, 0.55);
   border: 1px solid rgba(148, 163, 184, 0.14);
@@ -290,7 +300,7 @@
 .persea-usage-windows {
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 5px;
 }
 
 .persea-usage-win {
@@ -390,23 +400,37 @@
   border-radius: 999px;
 }
 
-.persea-usage-win__bar::-webkit-progress-value,
+/* Separate vendor pseudo-element rules so Chromium/WebKit never drop them. */
+.persea-usage-win__bar::-webkit-progress-value {
+  border-radius: 999px;
+  background: #34d399;
+}
+
 .persea-usage-win__bar::-moz-progress-bar {
   border-radius: 999px;
   background: #34d399;
 }
 
-.persea-usage-win__bar[data-usage-tone="warn"]::-webkit-progress-value,
+.persea-usage-win__bar[data-usage-tone="warn"]::-webkit-progress-value {
+  background: #fbbf24;
+}
+
 .persea-usage-win__bar[data-usage-tone="warn"]::-moz-progress-bar {
   background: #fbbf24;
 }
 
-.persea-usage-win__bar[data-usage-tone="high"]::-webkit-progress-value,
+.persea-usage-win__bar[data-usage-tone="high"]::-webkit-progress-value {
+  background: #f87171;
+}
+
 .persea-usage-win__bar[data-usage-tone="high"]::-moz-progress-bar {
   background: #f87171;
 }
 
-.persea-usage-win__bar[data-usage-tone="muted"]::-webkit-progress-value,
+.persea-usage-win__bar[data-usage-tone="muted"]::-webkit-progress-value {
+  background: #94a3b8;
+}
+
 .persea-usage-win__bar[data-usage-tone="muted"]::-moz-progress-bar {
   background: #94a3b8;
 }
@@ -560,6 +584,7 @@ body[data-ws-theme="rose-pine-dawn"] .persea-usage-popover,
 body[data-persea-theme="rose-pine-dawn"] .persea-usage-popover {
   background: #faf4ed;
   color: #575279;
+  color-scheme: light;
   border-color: rgba(87, 82, 121, 0.2);
   box-shadow: 0 12px 32px rgba(87, 82, 121, 0.16);
 }
@@ -583,19 +608,54 @@ body[data-persea-theme="rose-pine-dawn"] .persea-usage-config__row {
   border-color: rgba(87, 82, 121, 0.14);
 }
 
+body[data-ws-theme="rose-pine-dawn"] .persea-usage-popover__sub,
+body[data-persea-theme="rose-pine-dawn"] .persea-usage-popover__sub,
+body[data-ws-theme="rose-pine-dawn"] .persea-usage-card__age,
+body[data-persea-theme="rose-pine-dawn"] .persea-usage-card__age,
+body[data-ws-theme="rose-pine-dawn"] .persea-usage-card__status,
+body[data-persea-theme="rose-pine-dawn"] .persea-usage-card__status,
+body[data-ws-theme="rose-pine-dawn"] .persea-usage-win__reset,
+body[data-persea-theme="rose-pine-dawn"] .persea-usage-win__reset,
+body[data-ws-theme="rose-pine-dawn"] .persea-usage-popover .persea-usage-config__reset,
+body[data-persea-theme="rose-pine-dawn"] .persea-usage-popover .persea-usage-config__reset {
+  color: #797593;
+}
+
+body[data-ws-theme="rose-pine-dawn"] .persea-usage-card__plan,
+body[data-persea-theme="rose-pine-dawn"] .persea-usage-card__plan {
+  background: rgba(87, 82, 121, 0.12);
+  color: #575279;
+}
+
+body[data-ws-theme="rose-pine-dawn"] .persea-usage-card__stale,
+body[data-persea-theme="rose-pine-dawn"] .persea-usage-card__stale {
+  color: #b46310;
+}
+
 body[data-ws-theme="rose-pine-dawn"] .persea-usage-win__label,
 body[data-persea-theme="rose-pine-dawn"] .persea-usage-win__label,
 body[data-ws-theme="rose-pine-dawn"] .persea-usage-config__label,
 body[data-persea-theme="rose-pine-dawn"] .persea-usage-config__label,
 body[data-ws-theme="rose-pine-dawn"] .persea-usage-popover .persea-usage-popover__icon-btn,
-body[data-persea-theme="rose-pine-dawn"] .persea-usage-popover .persea-usage-popover__icon-btn {
+body[data-persea-theme="rose-pine-dawn"] .persea-usage-popover .persea-usage-popover__icon-btn,
+body[data-ws-theme="rose-pine-dawn"] .persea-usage-popover .persea-usage-config__move-btn,
+body[data-persea-theme="rose-pine-dawn"] .persea-usage-popover .persea-usage-config__move-btn {
   color: #575279;
+  border-color: rgba(87, 82, 121, 0.24);
+}
+
+body[data-ws-theme="rose-pine-dawn"] .persea-usage-popover .persea-usage-config__done,
+body[data-persea-theme="rose-pine-dawn"] .persea-usage-popover .persea-usage-config__done {
+  border-color: rgba(40, 105, 131, 0.48);
+  background: rgba(40, 105, 131, 0.14);
+  color: #286983;
 }
 
 body[data-ws-theme="rose-pine-dawn"] .persea-usage-popover .persea-usage-config__select,
 body[data-persea-theme="rose-pine-dawn"] .persea-usage-popover .persea-usage-config__select {
   background: #fffaf3;
   color: #575279;
+  border-color: rgba(87, 82, 121, 0.28);
 }
 
 body[data-ws-theme="rose-pine-dawn"] .persea-usage-pace-line[data-pace-status="on_pace"],

@@ -43,6 +43,7 @@
   min-height: 0;
   background: var(--fb-bg);
   color: var(--fb-fg);
+  color-scheme: dark;
   font: 400 13px/1.45 ui-sans-serif, system-ui, -apple-system, sans-serif;
 }
 
@@ -677,6 +678,7 @@
 /* Complete Light theme (Rosé Pine Dawn) */
 body[data-ws-theme="rose-pine-dawn"] .persea-fb,
 body[data-persea-theme="rose-pine-dawn"] .persea-fb {
+  color-scheme: light;
   --fb-bg: #faf4ed;
   --fb-surface: #fffaf3;
   --fb-surface-sub: #f4ede8;
@@ -843,6 +845,29 @@ body[data-persea-theme="rose-pine-dawn"] .persea-file-drawer[data-side="left"] .
 }
 
 @media (max-width: 719px) {
+  .persea-fb__top {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    scrollbar-width: none;
+    padding: 6px 8px;
+    gap: 6px;
+  }
+  .persea-fb__left,
+  .persea-fb__slot {
+    flex-wrap: nowrap;
+    flex: 0 0 auto;
+  }
+  .persea-fb__sub {
+    padding: 6px 8px;
+    gap: 6px;
+  }
+  .persea-fb__actions {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    scrollbar-width: none;
+    width: 100%;
+    padding-bottom: 1px;
+  }
   .persea-file-drawer {
     top: 0;
     width: 100vw;

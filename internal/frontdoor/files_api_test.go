@@ -176,6 +176,20 @@ func TestFilesAPIEndToEndSecurityAndStreaming(t *testing.T) {
 		!bytes.Equal(pdfResp.Body.Bytes(), pdfBytes) {
 		t.Fatalf("pdf inline=%d headers=%v", pdfResp.Code, pdfResp.Header())
 	}
+	pdfReloadResp := ergoRequest(t, s, http.MethodGet, "http://localhost/api/files/raw?realm=r&inline_pdf=1&path="+url.QueryEscape(pdfPath), "", nil, func(r *http.Request) {
+		r.Header.Set("Sec-Fetch-Site", "none")
+		r.Header.Set("Sec-Fetch-Mode", "navigate")
+	})
+	if pdfReloadResp.Code != http.StatusOK || pdfReloadResp.Header().Get("Content-Type") != "application/pdf" {
+		t.Fatalf("direct navigate reload on inline_pdf=1 should succeed: code=%d", pdfReloadResp.Code)
+	}
+	nonNavigateNone := ergoRequest(t, s, http.MethodGet, "http://localhost/api/files/raw?realm=r&inline_pdf=1&path="+url.QueryEscape(pdfPath), "", nil, func(r *http.Request) {
+		r.Header.Set("Sec-Fetch-Site", "none")
+		r.Header.Set("Sec-Fetch-Mode", "cors")
+	})
+	if nonNavigateNone.Code != http.StatusForbidden {
+		t.Fatalf("non-navigate Sec-Fetch-Site=none must be rejected: code=%d", nonNavigateNone.Code)
+	}
 	htmlSpoofPDF := ergoRequest(t, s, http.MethodGet, "http://localhost/api/files/raw?realm=r&inline_pdf=1&path="+url.QueryEscape(htmlPath), "", nil, func(r *http.Request) {
 		r.Header.Set("Sec-Fetch-Site", "same-origin")
 	})
