@@ -2176,9 +2176,11 @@ func (s *Server) handleConn(conn net.Conn) {
 			s.fileStat(writer, ctrl)
 			return
 		case proto.ControlFileList:
+			_ = conn.SetDeadline(time.Now().Add(fileListTransferTimeout))
 			s.fileList(writer, ctrl)
 			return
 		case proto.ControlFileRead:
+			_ = conn.SetDeadline(time.Now().Add(fileReadTransferTimeout))
 			s.fileRead(writer, ctrl)
 			return
 		case "history":

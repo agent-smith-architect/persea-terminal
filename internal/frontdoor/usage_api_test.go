@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -58,8 +59,9 @@ func TestUsageAPIContract(t *testing.T) {
 			"label": "Antigravity",
 			"status": "ok",
 			"windows": [
-				{"id": "gemini-5h", "label": "Gemini 5h", "used_pct": 17.6, "resets_at": "` + resetTS + `"},
-				{"id": "gemini-weekly", "label": "Gemini Weekly", "used_pct": 65.9, "resets_at": "` + resetTS + `"}
+				{"id": "gemini-5h", "label": "Gemini 5h", "used_pct": 17.6, "window_seconds": 18000.0, "resets_at": "` + resetTS + `"},
+				{"id": "gemini-weekly", "label": "Gemini Weekly", "used_pct": 65.9, "resets_at": "` + resetTS + `"},
+				{"id": "custom-15h", "label": "Burst 15h", "used_pct": 20.0, "resets_at": "` + resetTS + `"}
 			]
 		}`,
 		"cursor_current.json": `{
@@ -102,6 +104,9 @@ func TestUsageAPIContract(t *testing.T) {
 	if err := os.Symlink(outsideFile, filepath.Join(usageDir, "escape_current.json")); err != nil {
 		t.Fatal(err)
 	}
+	if err := syscall.Mkfifo(filepath.Join(usageDir, "pipe_current.json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 
 	cfgOn := ergoFrontConfig(t)
 	cfgOn.UsageGaugeDir = usageDir
@@ -141,8 +146,8 @@ func TestUsageAPIContract(t *testing.T) {
 	if codex := byID["codex"]; codex.Status != "ok" || codex.Stale || codex.Plan != "pro" || len(codex.Windows) != 1 || codex.Windows[0].UsedPct != 45 || codex.Windows[0].RemainingPct != 55 || codex.Windows[0].WindowSeconds != 7*24*3600 {
 		t.Fatalf("unexpected codex: %+v", codex)
 	}
-	if agy := byID["antigravity"]; agy.Status != "ok" || agy.Stale || len(agy.Windows) != 2 || agy.Windows[0].WindowSeconds != 5*3600 || agy.Windows[1].UsedPct != 65.9 || agy.Windows[1].RemainingPct != 34.1 || agy.Windows[1].WindowSeconds != 7*24*3600 {
-		t.Fatalf("unexpected antigravity: %+v", agy)
+	if agy := byID["antigravity"]; agy.Status != "ok" || agy.Stale || len(agy.Windows) != 3 || agy.Windows[0].WindowSeconds != 5*3600 || agy.Windows[1].UsedPct != 65.9 || agy.Windows[1].RemainingPct != 34.1 || agy.Windows[1].WindowSeconds != 7*24*3600 || agy.Windows[2].WindowSeconds != 0 {
+		t.Fatalf("unexpected antigravity (18000.0 float-int should parse; 15h must not match 5h): %+v", agy)
 	}
 	if cur := byID["cursor"]; cur.Status != "unauthenticated" || cur.Reason != "not_signed_in" {
 		t.Fatalf("unexpected cursor: %+v", cur)

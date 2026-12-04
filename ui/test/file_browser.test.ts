@@ -4,6 +4,7 @@ import {
   buildFileViewerUrl,
   computeParentWithinRoot,
   formatByteSize,
+  formatJsonPreservingTokens,
   isCsvOrTsvFilename,
   isJsonFilename,
   isMarkdownFilename,
@@ -109,6 +110,7 @@ assertDeepEqual(parsePathJumpInput("/srv/repo/src/app.ts:4:12"), { path: "/srv/r
 assertDeepEqual(parsePathJumpInput("/srv/repo/src/app.ts:4-9"), { path: "/srv/repo/src/app.ts", line: 4, endLine: 9 });
 assertDeepEqual(parsePathJumpInput("/srv/repo/src/app.ts#L2-L5"), { path: "/srv/repo/src/app.ts", line: 2, endLine: 5 });
 assertDeepEqual(parsePathJumpInput("/srv/repo/src"), { path: "/srv/repo/src" });
+assertDeepEqual(parsePathJumpInput("/srv/repo/report#final.csv"), { path: "/srv/repo/report#final.csv" }, "literal # in filename must not be stripped");
 assertEqual(parsePathJumpInput("   "), undefined);
 
 assertDeepEqual(resolveRelativeFilePath("/srv/repo/README.md", "./src/app.ts#L2-L4"), { path: "/srv/repo/src/app.ts", line: 2, endLine: 4 });
@@ -146,6 +148,20 @@ assertEqual(csv.truncated, false);
 const truncatedCsv = parseDelimitedTable("a,b\n1,2\n3,4\n5,6\n", ",", 2);
 assertEqual(truncatedCsv.rows.length, 2);
 assertEqual(truncatedCsv.truncated, true);
+assertEqual(truncatedCsv.truncatedRows, true);
+assertEqual(truncatedCsv.truncatedCols, false);
+const wideCols = Array.from({ length: 65 }, (_, i) => `c${i}`).join(",");
+const wideCsv = parseDelimitedTable(`${wideCols}\n${wideCols}\n`, ",");
+assertEqual(wideCsv.headers.length, 64);
+assertEqual(wideCsv.truncated, true);
+assertEqual(wideCsv.truncatedCols, true);
+
+// Lossless token-preserving JSON pretty-printer: keeps 64-bit IDs & duplicate keys, bounds output rows.
+const losslessJson = formatJsonPreservingTokens('{"id":9007199254740993,"k":1,"k":2,"empty":{}}');
+assertOk(losslessJson?.includes("9007199254740993"), "64-bit integer literal must not round to 9007199254740992");
+assertOk(losslessJson?.includes('"k": 1') && losslessJson?.includes('"k": 2'), "duplicate keys must be preserved");
+const hugeArray = `[${Array.from({ length: 5000 }, (_, i) => i).join(",")}]`;
+assertEqual(formatJsonPreservingTokens(hugeArray, 4000), undefined, "pretty JSON must refuse unbounded line expansion");
 
 assertDeepEqual(
   breadcrumbSegments("repo", "/srv/repo", "/srv/repo/src/ui/app.ts"),
@@ -179,6 +195,14 @@ const goLine = tokenizeLine('func main() { return 42 } // ok', "go");
 assertOk(goLine.tokens.some((t) => t.kind === "kw" && t.text === "func"));
 assertOk(goLine.tokens.some((t) => t.kind === "num" && t.text === "42"));
 assertOk(goLine.tokens.some((t) => t.kind === "cmt" && t.text === "// ok"));
+
+// Go multiline raw backtick string keeps `//` as string, not comment
+const goRaw1 = tokenizeLine("s := `line one", "go", INITIAL_HIGHLIGHT_STATE);
+assertEqual(goRaw1.nextState.inBacktickString, true);
+const goRaw2 = tokenizeLine("// still inside raw string` // real comment", "go", goRaw1.nextState);
+assertEqual(goRaw2.nextState.inBacktickString, undefined);
+assertOk(goRaw2.tokens.some((t) => t.kind === "str" && t.text.includes("// still inside raw string`")));
+assertOk(goRaw2.tokens.some((t) => t.kind === "cmt" && t.text === "// real comment"));
 
 // Stateful multi-line Python triple-quoted string
 const py1 = tokenizeLine('doc = """hello', "python", INITIAL_HIGHLIGHT_STATE);

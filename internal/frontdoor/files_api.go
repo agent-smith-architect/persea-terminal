@@ -57,11 +57,14 @@ func requireFileRawFetchSite(w http.ResponseWriter, r *http.Request) bool {
 	if sfs == "" || sfs == "same-origin" {
 		return true
 	}
-	// Allow direct user-initiated top-level navigation (e.g., reloading an
-	// opened PDF tab or bookmarking a download URL) while still refusing
-	// cross-site, same-site, and non-navigate subresource requests.
+	// Allow direct user-initiated top-level document navigation (e.g., reloading
+	// an opened PDF tab or bookmarking a download URL) while still refusing
+	// cross-site, same-site, iframe/subframe, and non-navigate requests.
 	if sfs == "none" && strings.TrimSpace(r.Header.Get("Sec-Fetch-Mode")) == "navigate" {
-		return true
+		dest := strings.TrimSpace(r.Header.Get("Sec-Fetch-Dest"))
+		if dest == "" || dest == "document" {
+			return true
+		}
 	}
 	http.Error(w, "cross-site file request refused", http.StatusForbidden)
 	return false
@@ -188,7 +191,7 @@ func (s *Server) getFileRoots(w http.ResponseWriter, r *http.Request) {
 	if _, ok := s.preferencesIdentity(w, r); !ok {
 		return
 	}
-	if !requireFileRawFetchSite(w, r) {
+	if !requireSameOriginFetchSite(w, r) {
 		return
 	}
 	if !singleAllowedQuery(r, map[string]bool{"realm": true}) {
@@ -245,7 +248,7 @@ func (s *Server) getFileStat(w http.ResponseWriter, r *http.Request) {
 	if _, ok := s.preferencesIdentity(w, r); !ok {
 		return
 	}
-	if !requireFileRawFetchSite(w, r) {
+	if !requireSameOriginFetchSite(w, r) {
 		return
 	}
 	if !singleAllowedQuery(r, map[string]bool{"realm": true, "path": true}) {
@@ -299,7 +302,7 @@ func (s *Server) getFileList(w http.ResponseWriter, r *http.Request) {
 	if _, ok := s.preferencesIdentity(w, r); !ok {
 		return
 	}
-	if !requireFileRawFetchSite(w, r) {
+	if !requireSameOriginFetchSite(w, r) {
 		return
 	}
 	if !singleAllowedQuery(r, map[string]bool{"realm": true, "path": true}) {
@@ -487,12 +490,13 @@ func (s *Server) getFileRaw(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Persea-File-Truncated", strconv.FormatBool(meta.Truncated))
 	w.Header().Set("X-Persea-File-Binary", strconv.FormatBool(meta.IsBinary))
 
+	fullFile := !meta.Truncated && offset == 0 && limit == 0
 	if download {
 		w.Header().Set("Content-Type", "application/octet-stream")
 		w.Header().Set("Content-Disposition", contentDispositionAttachment(meta.FileStat.Name))
-	} else if allowedInlineImageMIME(meta.SniffedMIME) && !meta.Truncated {
+	} else if fullFile && allowedInlineImageMIME(meta.SniffedMIME) {
 		w.Header().Set("Content-Type", meta.SniffedMIME)
-	} else if inlinePDF && meta.SniffedMIME == "application/pdf" && !meta.Truncated {
+	} else if fullFile && inlinePDF && meta.SniffedMIME == "application/pdf" {
 		// Verified %PDF- magic bytes served strictly same-origin for native PDF viewers.
 		w.Header().Set("Content-Security-Policy", "default-src 'none'; frame-ancestors 'self'; object-src 'self'")
 		w.Header().Set("Content-Type", "application/pdf")
@@ -504,25 +508,36 @@ func (s *Server) getFileRaw(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/octet-stream")
 		w.Header().Set("Content-Disposition", contentDispositionAttachment(meta.FileStat.Name))
 	}
+	if fullFile && meta.TotalBytes >= 0 {
+		w.Header().Set("Content-Length", strconv.FormatInt(meta.TotalBytes, 10))
+	}
 	w.WriteHeader(http.StatusOK)
 
+	var written int64
+	completed := false
 	for {
 		frame, err := proto.ReadFrame(conn)
 		if err != nil {
-			return
+			break
 		}
 		if frame.Type == proto.FrameData {
-			if _, werr := w.Write(frame.Payload); werr != nil {
+			n, werr := w.Write(frame.Payload)
+			written += int64(n)
+			if werr != nil {
 				return
 			}
 			continue
 		}
 		if frame.Type == proto.FrameControl {
 			ctrl, derr := proto.DecodeControl(frame.Payload)
-			if derr != nil || ctrl.Type == proto.ControlFileReadDone {
-				return
+			if derr == nil && ctrl.Type == proto.ControlFileReadDone {
+				completed = true
 			}
 		}
-		return
+		break
+	}
+	// Never return a clean HTTP 200 EOF when the broker stopped mid-transfer.
+	if !completed || (fullFile && meta.TotalBytes >= 0 && written != meta.TotalBytes) {
+		panic(http.ErrAbortHandler)
 	}
 }

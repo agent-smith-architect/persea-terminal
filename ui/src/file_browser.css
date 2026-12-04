@@ -582,7 +582,9 @@
 }
 
 .persea-fb__csv-wrap {
-  padding: 12px;
+  height: 100%;
+  box-sizing: border-box;
+  padding: 0 12px 12px;
   overflow: auto;
 }
 
@@ -848,12 +850,17 @@ body[data-persea-theme="rose-pine-dawn"] .persea-file-drawer[data-side="left"] .
 @media (max-width: 719px) {
   .persea-fb__top {
     flex-wrap: nowrap;
-    overflow-x: auto;
-    scrollbar-width: none;
+    overflow: visible;
     padding: 6px 8px;
     gap: 6px;
   }
-  .persea-fb__left,
+  .persea-fb__left {
+    flex-wrap: nowrap;
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
   .persea-fb__slot {
     flex-wrap: nowrap;
     flex: 0 0 auto;

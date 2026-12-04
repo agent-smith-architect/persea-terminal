@@ -6,10 +6,10 @@ import (
 	"math"
 	"net/http"
 	"os"
-	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -25,7 +25,13 @@ const (
 	usageStaleAfter   = 45 * time.Minute
 )
 
-var usageProviderIDRE = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,31}$`)
+var (
+	usageProviderIDRE = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,31}$`)
+	usage5hTokenRE    = regexp.MustCompile(`(^|[^a-z0-9])5h([^a-z0-9]|$)`)
+	usage7dTokenRE    = regexp.MustCompile(`(^|[^a-z0-9])(weekly|7d)([^a-z0-9]|$)`)
+	usage24hTokenRE   = regexp.MustCompile(`(^|[^a-z0-9])(daily|24h)([^a-z0-9]|$)`)
+	usage30dTokenRE   = regexp.MustCompile(`(^|[^a-z0-9])(monthly|30d)([^a-z0-9]|$)`)
+)
 
 type usageWindowResponse struct {
 	ID            string  `json:"id"`
@@ -57,14 +63,14 @@ type usageAPIResponse struct {
 }
 
 type rawUsageWindow struct {
-	ID            string   `json:"id"`
-	Label         string   `json:"label"`
-	Group         string   `json:"group"`
-	Available     *bool    `json:"available"`
-	UsedPct       *float64 `json:"used_pct"`
-	WindowSeconds int      `json:"window_seconds"`
-	ResetsAt      string   `json:"resets_at"`
-	ResetsIn      string   `json:"resets_in"`
+	ID            string          `json:"id"`
+	Label         string          `json:"label"`
+	Group         string          `json:"group"`
+	Available     *bool           `json:"available"`
+	UsedPct       *float64        `json:"used_pct"`
+	WindowSeconds json.RawMessage `json:"window_seconds"`
+	ResetsAt      string          `json:"resets_at"`
+	ResetsIn      string          `json:"resets_in"`
 }
 
 type rawUsageFile struct {
@@ -148,6 +154,23 @@ func clampPct(value float64) (float64, bool) {
 	return math.Round(value*10) / 10, true
 }
 
+func parseOptionalWindowSeconds(raw json.RawMessage) int {
+	if len(raw) == 0 {
+		return 0
+	}
+	var f float64
+	if err := json.Unmarshal(raw, &f); err != nil {
+		return 0
+	}
+	if math.IsNaN(f) || math.IsInf(f, 0) || math.Trunc(f) != f {
+		return 0
+	}
+	if f < 300 || f > 31622400 {
+		return 0
+	}
+	return int(f)
+}
+
 func inferUsageWindowSeconds(explicit int, id, label string) int {
 	if explicit >= 300 && explicit <= 31622400 {
 		return explicit
@@ -156,13 +179,13 @@ func inferUsageWindowSeconds(explicit int, id, label string) int {
 	lowLabel := strings.ToLower(strings.TrimSpace(label))
 	combined := lowID + " " + lowLabel
 	switch {
-	case lowID == "session" || strings.Contains(combined, "5h"):
+	case lowID == "session" || usage5hTokenRE.MatchString(combined):
 		return 5 * 3600
-	case strings.Contains(combined, "weekly") || strings.Contains(combined, "7d"):
+	case usage7dTokenRE.MatchString(combined):
 		return 7 * 24 * 3600
-	case strings.Contains(combined, "daily") || strings.Contains(combined, "24h"):
+	case usage24hTokenRE.MatchString(combined):
 		return 24 * 3600
-	case strings.Contains(combined, "monthly") || strings.Contains(combined, "30d"):
+	case usage30dTokenRE.MatchString(combined):
 		return 30 * 24 * 3600
 	default:
 		return 0
@@ -200,7 +223,7 @@ func normalizeUsageWindow(raw rawUsageWindow, fallbackID, fallbackLabel string) 
 		Group:         sanitizeUsageText(raw.Group, 40),
 		UsedPct:       pct,
 		RemainingPct:  rem,
-		WindowSeconds: inferUsageWindowSeconds(raw.WindowSeconds, id, label),
+		WindowSeconds: inferUsageWindowSeconds(parseOptionalWindowSeconds(raw.WindowSeconds), id, label),
 		ResetsAt:      resetsAt,
 		ResetsIn:      resetsIn,
 	}, true
@@ -241,21 +264,23 @@ func normalizeUsageStatusAndReason(raw rawUsageFile) (string, string) {
 	}
 }
 
-func parseUsageSnapshotFile(dir, fileName string, now time.Time) (usageProviderResponse, bool) {
+func parseUsageSnapshotFile(root *os.Root, fileName string, now time.Time) (usageProviderResponse, bool) {
 	fallbackID := strings.TrimSuffix(fileName, "_current.json")
 	if !usageProviderIDRE.MatchString(fallbackID) {
 		return usageProviderResponse{}, false
 	}
-	fullPath := filepath.Join(dir, fileName)
-	info, err := os.Lstat(fullPath)
-	if err != nil || !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > usageMaxFileBytes {
-		return usageProviderResponse{}, false
-	}
-	f, err := os.Open(fullPath)
+	// Open strictly relative to the configured directory with O_NOFOLLOW|O_NONBLOCK
+	// and validate the opened file descriptor directly to avoid Lstat/Open TOCTOU
+	// or FIFO blocking.
+	f, err := root.OpenFile(fileName, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return usageProviderResponse{}, false
 	}
 	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > usageMaxFileBytes {
+		return usageProviderResponse{}, false
+	}
 	data, err := io.ReadAll(io.LimitReader(f, usageMaxFileBytes+1))
 	if err != nil || len(data) == 0 || len(data) > usageMaxFileBytes {
 		return usageProviderResponse{}, false
@@ -328,6 +353,11 @@ func parseUsageSnapshotFile(dir, fileName string, now time.Time) (usageProviderR
 }
 
 func readUsageGaugeDir(dir string, now time.Time) []usageProviderResponse {
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return []usageProviderResponse{}
+	}
+	defer root.Close()
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return []usageProviderResponse{}
@@ -346,7 +376,7 @@ func readUsageGaugeDir(dir string, now time.Time) []usageProviderResponse {
 	providers := make([]usageProviderResponse, 0, len(names))
 	seen := make(map[string]bool, len(names))
 	for _, name := range names {
-		item, ok := parseUsageSnapshotFile(dir, name, now)
+		item, ok := parseUsageSnapshotFile(root, name, now)
 		if !ok || seen[item.ID] {
 			continue
 		}

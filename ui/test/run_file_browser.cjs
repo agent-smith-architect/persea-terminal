@@ -64,7 +64,7 @@ function buildMockFiles() {
     "",
   ].join("\n");
   const csvData = 'name,role,score\n"Alice, A.",engineer,98\nBob,reviewer,91\n';
-  const jsonData = '{"service":"preview","enabled":true,"limits":{"maxBytes":2097152,"formats":["png","webp","pdf","csv","json"]},"tags":["fast","safe","lightweight"]}';
+  const jsonData = '{"service":"preview","id":9007199254740993,"enabled":true,"limits":{"maxBytes":2097152,"formats":["png","webp","pdf","csv","json"]},"tags":["fast","safe","lightweight"]}';
   return {
     local: {
       roots: [
@@ -266,12 +266,15 @@ async function main() {
       await page.locator(".persea-fb__view-toggle", { hasText: "Raw" }).click();
       await page.waitForSelector(".persea-fb__code .persea-fb__line");
 
-      // Minified JSON auto-pretty + Raw toggle + JSON property syntax highlighting
+      // Minified JSON auto-pretty + lossless 64-bit ID + no bogus #L hash in Pretty + Raw toggle
       await page.locator(".persea-fb__crumb-btn", { hasText: "repo" }).click();
       await page.waitForSelector(".persea-fb__dir-row");
       await page.locator(".persea-fb__dir-row", { hasText: "config.json" }).click();
       await page.waitForSelector(".persea-fb__code .persea-tok-prop");
       assert.ok(await page.locator(".persea-fb__code .persea-fb__line").count() > 5, "minified JSON should open pretty-printed");
+      assert.ok((await page.locator(".persea-fb__code").textContent()).includes("9007199254740993"), "Pretty JSON must preserve 64-bit IDs verbatim");
+      await page.locator('.persea-fb__line[data-line="3"] .persea-fb__gutter').click();
+      assert.equal(new URL(page.url()).hash, "", "clicking a Pretty JSON line must not emit a bogus raw #L hash");
       await page.locator(".persea-fb__view-toggle", { hasText: "Raw" }).click();
       assert.equal(await page.locator(".persea-fb__code .persea-fb__line").count(), 1, "Raw toggle should show single-line JSON");
 
@@ -310,15 +313,23 @@ async function main() {
       const rawCallsAfterBin = (await snap()).requestsByPath["/api/files/raw"] || 0;
       assert.equal(rawCallsAfterBin, rawCallsBeforeBin, "binary file stat must skip wasted /api/files/raw fetch");
 
-      // Direct deep-link with #L2-L4 highlight + click line 5 gutter
+      // Direct deep-link with #L2-L4 highlight + document-level Ctrl+F + click line 5 gutter + Up -> Back restores L5!
       await page.goto(`${fixture.origin}/file?realm=local&path=${encodeURIComponent("/srv/repo/src/app.ts")}#L2-L4`);
       await page.waitForSelector(".persea-fb__line--target");
       const highlighted = await page.locator(".persea-fb__line--target").evaluateAll((els) => els.map((e) => e.dataset.line));
       assert.deepEqual(highlighted, ["2", "3", "4"]);
       assert.equal(await copyContentBtn.isDisabled(), false, "complete text preview enables Copy contents");
       assert.match(await page.locator(".persea-fb__download").getAttribute("href"), /download=1/);
+      await page.keyboard.press("Control+f");
+      assert.equal(await page.locator(".persea-fb__findbar").isVisible(), true, "Ctrl+F on standalone /file must open Find even when focus is on body");
+      await page.keyboard.press("Escape");
+      assert.equal(await page.locator(".persea-fb__findbar").isVisible(), false);
       await page.locator('.persea-fb__line[data-line="5"] .persea-fb__gutter').click();
       assert.equal(new URL(page.url()).hash, "#L5");
+      await page.locator(".persea-fb__nav-up").click();
+      await page.waitForSelector(".persea-fb__dir-row");
+      await page.locator(".persea-fb__nav-back").click();
+      await page.waitForSelector('.persea-fb__line--target[data-line="5"]');
 
       assert.equal(wsCount, 0, "/file route must open zero WebSockets");
       const stateSnap = await snap();
@@ -542,12 +553,15 @@ async function main() {
           drawerW: Math.round(drawerBox.width),
           closeH: closeBox.height,
           closeW: closeBox.width,
+          closeLeft: closeBox.left,
+          closeRight: closeBox.right,
           rowH: rowBox.height,
           filterFontPx,
         };
       });
       assert.equal(mobileMetrics.drawerW, 320, "mobile drawer must fill phone width");
       assert.ok(mobileMetrics.closeH >= 43.5 && mobileMetrics.closeW >= 43.5, `mobile close button must be >=44px, got ${mobileMetrics.closeW}x${mobileMetrics.closeH}`);
+      assert.ok(mobileMetrics.closeLeft >= 0 && mobileMetrics.closeRight <= 320.5, `mobile close button must stay visible inside 320px viewport, got [${mobileMetrics.closeLeft}, ${mobileMetrics.closeRight}]`);
       assert.ok(mobileMetrics.rowH >= 43.5, `mobile dir row must be >=44px tall, got ${mobileMetrics.rowH}`);
       assert.ok(mobileMetrics.filterFontPx >= 16, `mobile filter input must be >=16px to prevent iOS zoom, got ${mobileMetrics.filterFontPx}`);
 

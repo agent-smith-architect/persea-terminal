@@ -34,6 +34,7 @@ export type FileStat = Readonly<{
   sniffed_mime?: string;
   is_binary?: boolean;
   max_inline_bytes?: number;
+  max_download_bytes?: number;
 }>;
 
 export type FileListEntry = Readonly<{
@@ -74,6 +75,8 @@ export type DelimitedTable = Readonly<{
   headers: readonly string[];
   rows: readonly (readonly string[])[];
   truncated: boolean;
+  truncatedRows: boolean;
+  truncatedCols: boolean;
 }>;
 
 type OpenNavOptions = Readonly<{
@@ -124,14 +127,18 @@ export function parsePathJumpInput(
 ): Readonly<{ path: string; line?: number; endLine?: number }> | undefined {
   const trimmed = rawInput.trim();
   if (!trimmed) return undefined;
-  const hashIdx = trimmed.indexOf("#");
+  // Only strip a trailing `#...` fragment when it is a recognized `#Lstart[-Lend]`
+  // line anchor so literal filenames containing `#` (e.g. `/repo/report#final.csv`)
+  // remain intact.
+  const hashIdx = trimmed.lastIndexOf("#");
   if (hashIdx > 0) {
     const lineRange = parseFileLineHash(trimmed.slice(hashIdx));
     const basePath = trimmed.slice(0, hashIdx).trim();
-    if (basePath) {
+    if (lineRange && basePath) {
       return Object.freeze({
         path: basePath,
-        ...(lineRange ? { line: lineRange.start, endLine: lineRange.end } : {}),
+        line: lineRange.start,
+        endLine: lineRange.end,
       });
     }
   }
@@ -237,6 +244,104 @@ export function isJsonFilename(name: string): boolean {
   return /\.json$/i.test(name);
 }
 
+/**
+ * Token-preserving JSON pretty-printer with strict output row & character
+ * budgets. Validates syntax via `JSON.parse`, then formats whitespace around
+ * the raw source tokens so 64-bit integer literals, key order, and duplicate
+ * keys are preserved byte-for-byte, and falls back (`undefined`) if output
+ * would exceed DOM rendering budgets.
+ */
+export function formatJsonPreservingTokens(
+  text: string,
+  maxLines = MAX_HIGHLIGHT_LINES,
+  maxChars = MAX_HIGHLIGHT_CHARS,
+): string | undefined {
+  if (!text || text.length > maxChars) return undefined;
+  try {
+    JSON.parse(text);
+  } catch {
+    return undefined;
+  }
+  const out: string[] = [];
+  let outLen = 0;
+  let lineCount = 1;
+  let depth = 0;
+  let i = 0;
+  const n = text.length;
+
+  const push = (chunk: string): boolean => {
+    outLen += chunk.length;
+    if (outLen > maxChars) return false;
+    out.push(chunk);
+    return true;
+  };
+  const pushNewline = (): boolean => {
+    lineCount++;
+    if (lineCount > maxLines) return false;
+    return push(`\n${"  ".repeat(depth)}`);
+  };
+  const skipWs = (pos: number): number => {
+    while (pos < n) {
+      const c = text[pos]!;
+      if (c === " " || c === "\t" || c === "\r" || c === "\n") pos++;
+      else break;
+    }
+    return pos;
+  };
+
+  while (i < n) {
+    i = skipWs(i);
+    if (i >= n) break;
+    const ch = text[i]!;
+    if (ch === "\"") {
+      let j = i + 1;
+      while (j < n) {
+        const c = text[j]!;
+        if (c === "\\") { j += 2; continue; }
+        if (c === "\"") { j++; break; }
+        j++;
+      }
+      if (!push(text.slice(i, j))) return undefined;
+      i = j;
+      continue;
+    }
+    if (ch === "{" || ch === "[") {
+      const close = ch === "{" ? "}" : "]";
+      const next = skipWs(i + 1);
+      if (next < n && text[next] === close) {
+        if (!push(ch + close)) return undefined;
+        i = next + 1;
+        continue;
+      }
+      depth++;
+      if (!push(ch) || !pushNewline()) return undefined;
+      i++;
+      continue;
+    }
+    if (ch === "}" || ch === "]") {
+      depth = Math.max(0, depth - 1);
+      if (!pushNewline() || !push(ch)) return undefined;
+      i++;
+      continue;
+    }
+    if (ch === ",") {
+      if (!push(",") || !pushNewline()) return undefined;
+      i++;
+      continue;
+    }
+    if (ch === ":") {
+      if (!push(": ")) return undefined;
+      i++;
+      continue;
+    }
+    let j = i;
+    while (j < n && !/[\s{}\[\],:]/.test(text[j]!)) j++;
+    if (!push(text.slice(i, j))) return undefined;
+    i = j;
+  }
+  return out.join("");
+}
+
 export function parseDelimitedTable(
   text: string,
   delimiter: "," | "\t",
@@ -246,7 +351,8 @@ export function parseDelimitedTable(
   let row: string[] = [];
   let field = "";
   let inQuotes = false;
-  let truncated = false;
+  let truncatedRows = false;
+  let truncatedCols = false;
   const limitRows = Math.max(1, maxRows) + 1;
 
   for (let i = 0; i < text.length; i++) {
@@ -271,17 +377,19 @@ export function parseDelimitedTable(
     }
     if (ch === delimiter) {
       if (row.length < MAX_CSV_TABLE_COLS) row.push(field);
+      else truncatedCols = true;
       field = "";
       continue;
     }
     if (ch === "\r" || ch === "\n") {
       if (ch === "\r" && text[i + 1] === "\n") i++;
       if (row.length < MAX_CSV_TABLE_COLS) row.push(field);
+      else truncatedCols = true;
       field = "";
       if (row.length > 1 || row[0] !== "") {
         rows.push(row);
         if (rows.length >= limitRows) {
-          truncated = i + 1 < text.length;
+          truncatedRows = i + 1 < text.length;
           row = [];
           break;
         }
@@ -292,13 +400,20 @@ export function parseDelimitedTable(
     field += ch;
   }
 
-  if (!truncated && (field.length > 0 || row.length > 0)) {
+  if (!truncatedRows && (field.length > 0 || row.length > 0)) {
     if (row.length < MAX_CSV_TABLE_COLS) row.push(field);
+    else truncatedCols = true;
     if (row.length > 1 || row[0] !== "") rows.push(row);
   }
 
   if (rows.length === 0) {
-    return Object.freeze({ headers: Object.freeze([]), rows: Object.freeze([]), truncated: false });
+    return Object.freeze({
+      headers: Object.freeze([]),
+      rows: Object.freeze([]),
+      truncated: false,
+      truncatedRows: false,
+      truncatedCols: false,
+    });
   }
 
   let colCount = 0;
@@ -312,7 +427,13 @@ export function parseDelimitedTable(
   };
   const headers = pad(rows[0]!);
   const bodyRows = Object.freeze(rows.slice(1).map(pad));
-  return Object.freeze({ headers, rows: bodyRows, truncated });
+  return Object.freeze({
+    headers,
+    rows: bodyRows,
+    truncated: truncatedRows || truncatedCols,
+    truncatedRows,
+    truncatedCols,
+  });
 }
 
 export function breadcrumbSegments(
@@ -424,6 +545,7 @@ export class FileBrowserView {
   private activeViewMode: ActiveViewMode = "plain";
   private activeImageEl?: HTMLImageElement;
   private activeImageWrapEl?: HTMLDivElement;
+  private activePdfState?: Readonly<{ realm: string; stat: FileStat; totalBytes: number; coarseMobile: boolean }>;
   private activeCodeLines: string[] = [];
   private activeCodeRowEls: HTMLElement[] = [];
   private findOpen = false;
@@ -436,6 +558,7 @@ export class FileBrowserView {
   private rootsCache = new Map<string, readonly FileRoot[]>();
   private requestSeq = 0;
   private abortController?: AbortController;
+  private readonly cleanup: Array<() => void> = [];
   private disposed = false;
 
   constructor(private readonly options: FileBrowserViewOptions) {
@@ -663,8 +786,10 @@ export class FileBrowserView {
 
     rootEl.append(topBar, subBar, findBar, statusBanner, body);
 
-    // Local keyboard shortcuts (Ctrl/Cmd+F for Find, Escape closes Find/path edit without closing drawer)
-    rootEl.addEventListener("keydown", (event) => {
+    // Keyboard shortcuts: standalone `/file` binds at document scope so Ctrl/Cmd+F
+    // works right after load even when focus is on body; drawer stays rootEl-scoped
+    // so terminal shortcuts beside the drawer are never hijacked.
+    const onShortcutKeyDown = (event: KeyboardEvent) => {
       if ((event.ctrlKey || event.metaKey) && !event.altKey && event.key.toLowerCase() === "f") {
         if (!this.findBtn.hidden) {
           event.preventDefault();
@@ -686,7 +811,32 @@ export class FileBrowserView {
           this.body.focus({ preventScroll: true });
         }
       }
-    });
+    };
+    if (options.mode === "page") {
+      this.doc.addEventListener("keydown", onShortcutKeyDown);
+      this.cleanup.push(() => this.doc.removeEventListener("keydown", onShortcutKeyDown));
+    } else {
+      rootEl.addEventListener("keydown", onShortcutKeyDown);
+      this.cleanup.push(() => rootEl.removeEventListener("keydown", onShortcutKeyDown));
+    }
+
+    // Re-evaluate PDF desktop iframe vs mobile native-viewer card on orientation/width change.
+    const onViewportChange = () => {
+      if (this.disposed || this.activeFileKind !== "pdf" || !this.activePdfState) return;
+      const nextCoarse = this.isCoarseMobileViewport();
+      if (nextCoarse !== this.activePdfState.coarseMobile) {
+        const cur = this.activePdfState;
+        this.renderPdfPreview(cur.realm, cur.stat, cur.totalBytes);
+      }
+    };
+    const mqlNarrow = this.win.matchMedia?.("(max-width: 719px)");
+    const mqlCoarse = this.win.matchMedia?.("(pointer: coarse)");
+    mqlNarrow?.addEventListener?.("change", onViewportChange);
+    mqlCoarse?.addEventListener?.("change", onViewportChange);
+    this.cleanup.push(
+      () => mqlNarrow?.removeEventListener?.("change", onViewportChange),
+      () => mqlCoarse?.removeEventListener?.("change", onViewportChange),
+    );
 
     this.element = rootEl;
     this.headerActionsSlot = headerActionsSlot;
@@ -758,6 +908,7 @@ export class FileBrowserView {
     this.activeViewMode = "plain";
     this.activeImageEl = undefined;
     this.activeImageWrapEl = undefined;
+    this.activePdfState = undefined;
     this.activeCodeLines = [];
     this.activeCodeRowEls = [];
     this.resetFileButtons();
@@ -836,6 +987,7 @@ export class FileBrowserView {
   dispose(): void {
     this.disposed = true;
     this.abortController?.abort();
+    for (const fn of this.cleanup.splice(0)) fn();
     this.element.remove();
   }
 
@@ -1296,6 +1448,8 @@ export class FileBrowserView {
       return;
     }
 
+    const coarseMobile = this.isCoarseMobileViewport();
+    this.activePdfState = Object.freeze({ realm, stat, totalBytes, coarseMobile });
     const pdfUrl = buildFileRawUrl(realm, stat.path, { inlinePdf: true });
     const wrap = el("div", "persea-fb__pdf-wrap", undefined, this.doc);
     const bar = el("div", "persea-fb__pdf-bar", undefined, this.doc);
@@ -1307,7 +1461,7 @@ export class FileBrowserView {
     bar.append(openPdfLink);
     wrap.append(bar);
 
-    if (this.isCoarseMobileViewport()) {
+    if (coarseMobile) {
       const card = el("div", "persea-fb__notice", undefined, this.doc);
       card.append(
         el("p", "persea-fb__notice-title", "PDF document ready", this.doc),
@@ -1323,10 +1477,13 @@ export class FileBrowserView {
       nativeOpen.href = pdfUrl;
       nativeOpen.target = "_blank";
       nativeOpen.rel = "noopener noreferrer";
-      const dl = el("a", "persea-fb__btn persea-fb__download", "Download PDF", this.doc);
-      dl.href = buildFileRawUrl(realm, stat.path, { download: true });
-      dl.setAttribute("download", stat.name);
-      actions.append(nativeOpen, dl);
+      actions.append(nativeOpen);
+      if (!stat.max_download_bytes || totalBytes <= stat.max_download_bytes) {
+        const dl = el("a", "persea-fb__btn persea-fb__download", "Download PDF", this.doc);
+        dl.href = buildFileRawUrl(realm, stat.path, { download: true });
+        dl.setAttribute("download", stat.name);
+        actions.append(dl);
+      }
       card.append(actions);
       wrap.append(card);
     } else {
@@ -1346,10 +1503,21 @@ export class FileBrowserView {
       el("p", "persea-fb__notice-title", title, this.doc),
       el("p", "persea-fb__notice-sub", `${stat.name} \u00b7 ${formatByteSize(totalBytes)}`, this.doc),
     );
-    const dl = el("a", "persea-fb__btn persea-fb__download", "Download file", this.doc);
-    dl.href = buildFileRawUrl(realm, stat.path, { download: true });
-    dl.setAttribute("download", stat.name);
-    box.append(dl);
+    if (stat.max_download_bytes && totalBytes > stat.max_download_bytes) {
+      box.append(
+        el(
+          "p",
+          "persea-fb__notice-sub",
+          `File also exceeds the configured download limit (${formatByteSize(stat.max_download_bytes)}).`,
+          this.doc,
+        ),
+      );
+    } else {
+      const dl = el("a", "persea-fb__btn persea-fb__download", "Download file", this.doc);
+      dl.href = buildFileRawUrl(realm, stat.path, { download: true });
+      dl.setAttribute("download", stat.name);
+      box.append(dl);
+    }
     this.body.replaceChildren(box);
   }
 
@@ -1360,17 +1528,29 @@ export class FileBrowserView {
       el("p", "persea-fb__notice-title", "Binary file \u2014 inline preview is disabled", this.doc),
       el("p", "persea-fb__notice-sub", `${stat.name} \u00b7 ${formatByteSize(totalBytes)}`, this.doc),
     );
-    const dl = el("a", "persea-fb__btn persea-fb__download", "Download file", this.doc);
-    dl.href = buildFileRawUrl(realm, stat.path, { download: true });
-    dl.setAttribute("download", stat.name);
-    box.append(dl);
+    if (stat.max_download_bytes && totalBytes > stat.max_download_bytes) {
+      box.append(
+        el(
+          "p",
+          "persea-fb__notice-sub",
+          `File exceeds the configured download limit (${formatByteSize(stat.max_download_bytes)}).`,
+          this.doc,
+        ),
+      );
+    } else {
+      const dl = el("a", "persea-fb__btn persea-fb__download", "Download file", this.doc);
+      dl.href = buildFileRawUrl(realm, stat.path, { download: true });
+      dl.setAttribute("download", stat.name);
+      box.append(dl);
+    }
     this.body.replaceChildren(box);
   }
 
   private async loadFile(realm: string, stat: FileStat, seq: number, signal: AbortSignal): Promise<void> {
+    const canDownload = !stat.max_download_bytes || stat.size <= stat.max_download_bytes;
     this.downloadLink.href = buildFileRawUrl(realm, stat.path, { download: true });
     this.downloadLink.setAttribute("download", stat.name);
-    this.downloadLink.hidden = false;
+    this.downloadLink.hidden = !canDownload;
 
     // Fast single-fetch path using server-side 512-byte magic sniff from /api/files/stat.
     const sniffed = (stat.sniffed_mime ?? "").toLowerCase();
@@ -1459,18 +1639,13 @@ export class FileBrowserView {
       this.viewToggleBtn.hidden = false;
     } else if (isJsonFilename(stat.name) && !truncated && text.length <= MAX_HIGHLIGHT_CHARS) {
       this.activeFileKind = "json";
-      try {
-        const parsed = JSON.parse(text);
-        const pretty = JSON.stringify(parsed, null, 2);
-        if (pretty && pretty !== text.trim()) {
-          this.activePrettyJsonText = pretty;
-          const lineCount = text.split("\n").length;
-          this.activeViewMode = !this.activeLine && lineCount <= 2 && text.length > 120 ? "pretty" : "plain";
-          this.viewToggleBtn.hidden = false;
-        } else {
-          this.activeViewMode = "plain";
-        }
-      } catch {
+      const pretty = formatJsonPreservingTokens(text, MAX_HIGHLIGHT_LINES, MAX_HIGHLIGHT_CHARS);
+      if (pretty && pretty !== text.trim()) {
+        this.activePrettyJsonText = pretty;
+        const lineCount = text.split("\n").length;
+        this.activeViewMode = !this.activeLine && lineCount <= 2 && text.length > 120 ? "pretty" : "plain";
+        this.viewToggleBtn.hidden = false;
+      } else {
         this.activeViewMode = "plain";
       }
     } else {
@@ -1500,6 +1675,9 @@ export class FileBrowserView {
       this.activeViewMode = this.activeViewMode === "pretty" ? "plain" : "pretty";
     } else {
       return;
+    }
+    if (this.activeViewMode === "rendered" || this.activeViewMode === "table") {
+      this.closeFindBar(false);
     }
     this.syncViewToggleButton();
     this.renderCurrentText();
@@ -1565,7 +1743,10 @@ export class FileBrowserView {
     table.append(tbody);
     wrap.append(table);
     if (parsed.truncated) {
-      wrap.append(el("p", "persea-fb__csv-note", `Showing first ${MAX_CSV_TABLE_ROWS} data rows. Switch to Raw or Download for the full file.`, this.doc));
+      const limits: string[] = [];
+      if (parsed.truncatedRows) limits.push(`first ${MAX_CSV_TABLE_ROWS} data rows`);
+      if (parsed.truncatedCols) limits.push(`first ${MAX_CSV_TABLE_COLS} columns`);
+      wrap.append(el("p", "persea-fb__csv-note", `Showing ${limits.join(" and ")}. Switch to Raw or Download for the full file.`, this.doc));
     }
     this.activeCodeLines = [];
     this.activeCodeRowEls = [];
@@ -1630,13 +1811,17 @@ export class FileBrowserView {
       gutter.type = "button";
       gutter.setAttribute("aria-label", `Highlight line ${lineNum}`);
       gutter.addEventListener("click", () => {
-        this.activeLine = lineNum;
-        this.activeEndLine = lineNum;
         for (const elRow of pre.querySelectorAll(".persea-fb__line--target")) {
           elRow.classList.remove("persea-fb__line--target");
         }
         row.classList.add("persea-fb__line--target");
-        this.options.onLocationChanged?.(this.currentLocation);
+        // Pretty-printed JSON line numbers do not map to raw disk lines; keep highlight visual-only.
+        if (this.activeViewMode !== "pretty") {
+          this.activeLine = lineNum;
+          this.activeEndLine = lineNum;
+          this.replaceCurrentHistoryEntry(this.currentLocation);
+          this.options.onLocationChanged?.(this.currentLocation);
+        }
       });
       const content = el("span", "persea-fb__code-text", undefined, this.doc);
       if (useHighlight && lang) {

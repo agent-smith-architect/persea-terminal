@@ -2,6 +2,7 @@ package broker
 
 import (
 	"bytes"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"io"
@@ -25,6 +26,8 @@ const (
 	fileSniffBytes          = 8 * 1024
 	fileStatSniffBytes      = 512
 	fileInlineMediaMaxBytes = 25 << 20
+	fileListTransferTimeout = 10 * time.Second
+	fileReadTransferTimeout = 2 * time.Minute
 )
 
 type browserRoot struct {
@@ -206,6 +209,29 @@ func openConfined(root *os.Root, rel string) (*os.File, os.FileInfo, string) {
 	return f, info, ""
 }
 
+func isAVIFFtyp(sample []byte) bool {
+	if len(sample) < 16 || !bytes.Equal(sample[4:8], []byte("ftyp")) {
+		return false
+	}
+	boxSize := binary.BigEndian.Uint32(sample[:4])
+	if boxSize < 16 {
+		return false
+	}
+	end := len(sample)
+	if int64(boxSize) < int64(end) {
+		end = int(boxSize)
+	}
+	if bytes.Equal(sample[8:12], []byte("avif")) || bytes.Equal(sample[8:12], []byte("avis")) {
+		return true
+	}
+	for off := 16; off+4 <= end; off += 4 {
+		if bytes.Equal(sample[off:off+4], []byte("avif")) || bytes.Equal(sample[off:off+4], []byte("avis")) {
+			return true
+		}
+	}
+	return false
+}
+
 func sniffInlineMediaMIME(sample []byte) string {
 	switch {
 	case len(sample) >= 8 && bytes.Equal(sample[:8], []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'}):
@@ -220,7 +246,7 @@ func sniffInlineMediaMIME(sample []byte) string {
 		return "image/bmp"
 	case len(sample) >= 6 && sample[0] == 0 && sample[1] == 0 && sample[2] == 1 && sample[3] == 0:
 		return "image/x-icon"
-	case len(sample) >= 12 && bytes.Equal(sample[4:8], []byte("ftyp")) && (bytes.Equal(sample[8:12], []byte("avif")) || bytes.Equal(sample[8:12], []byte("avis"))):
+	case isAVIFFtyp(sample):
 		return "image/avif"
 	case len(sample) >= 5 && bytes.Equal(sample[:5], []byte("%PDF-")):
 		return "application/pdf"
@@ -325,6 +351,7 @@ func (s *Server) fileStat(writer *lockedWriter, ctrl proto.Control) {
 		} else {
 			stat.MaxInlineBytes = s.files.maxPreviewBytes
 		}
+		stat.MaxDownloadBytes = s.files.maxDownloadBytes
 	}
 	_ = f.Close()
 	_ = writer.control(proto.Control{
@@ -536,16 +563,22 @@ func (s *Server) fileRead(writer *lockedWriter, ctrl proto.Control) {
 		}
 	}
 	sniff := sniffBuf[:sniffN]
-	sniffedMIME := sniffInlineMediaMIME(sniff)
+	sniffedMIME := ""
+	if ctrl.Offset == 0 {
+		sniffedMIME = sniffInlineMediaMIME(sniff)
+	}
 	if !ctrl.Download && sniffedMIME != "" && ctrl.Offset == 0 && ctrl.Limit == 0 {
-		mediaLimit := s.files.inlineMediaLimit()
-		if info.Size() <= mediaLimit && info.Size() > readLimit {
-			readLimit = info.Size()
-		}
+		// Enforce the media cap in both directions (never raise beyond mediaLimit,
+		// and never serve inline above mediaLimit even when maxPreviewBytes > maxDownloadBytes).
+		readLimit = s.files.inlineMediaLimit()
 	}
 	remainingFromOffset := max(int64(0), info.Size()-ctrl.Offset)
-	truncated := remainingFromOffset > readLimit
-	isBinary := sniffedMIME != "" || isBinarySample(sniff, int64(sniffN) >= remainingFromOffset)
+	effectiveLimit := min(readLimit, remainingFromOffset)
+	truncated := remainingFromOffset > effectiveLimit
+	if int64(len(sniff)) > effectiveLimit {
+		sniff = sniff[:effectiveLimit]
+	}
+	isBinary := sniffedMIME != "" || isBinarySample(sniff, int64(len(sniff)) >= remainingFromOffset)
 
 	if err := writer.control(proto.Control{
 		Type:        proto.ControlFileReadMeta,
@@ -564,7 +597,7 @@ func (s *Server) fileRead(writer *lockedWriter, ctrl proto.Control) {
 		}
 	}
 
-	left := readLimit - int64(len(sniff))
+	left := effectiveLimit - int64(len(sniff))
 	if left > 0 {
 		lr := io.LimitReader(f, left)
 		chunk := make([]byte, fileReadChunkBytes)

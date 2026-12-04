@@ -189,9 +189,10 @@ type FileStatInfo struct {
 	Kind           string `json:"kind"`
 	Size           int64  `json:"size"`
 	ModTime        string `json:"mod_time,omitempty"`
-	SniffedMIME    string `json:"sniffed_mime,omitempty"`
-	IsBinary       bool   `json:"is_binary,omitempty"`
-	MaxInlineBytes int64  `json:"max_inline_bytes,omitempty"`
+	SniffedMIME      string `json:"sniffed_mime,omitempty"`
+	IsBinary         bool   `json:"is_binary,omitempty"`
+	MaxInlineBytes   int64  `json:"max_inline_bytes,omitempty"`
+	MaxDownloadBytes int64  `json:"max_download_bytes,omitempty"`
 }
 
 type FileListEntry struct {

@@ -47,8 +47,10 @@ export type UsageSnapshot = Readonly<{
 export type UsageGaugePrefs = Readonly<{
   hiddenIds: readonly string[];
   order: readonly string[];
-  /** `"peak"` shows the tightest quota across visible providers; otherwise a provider id. */
+  /** Legacy field (`"peak"` = auto, otherwise a provider id). Superseded by `pinnedProviderId` when set. */
   summaryMode: string;
+  /** Explicit pinned provider ID (`""` = automatic lowest remaining; supports even a provider named `"peak"`). */
+  pinnedProviderId?: string;
   /** Display remaining quota (default) or consumed quota. */
   displayMode?: UsageDisplayMode;
 }>;
@@ -63,11 +65,24 @@ const DEFAULT_PREFS: UsageGaugePrefs = Object.freeze({
   hiddenIds: Object.freeze([]),
   order: Object.freeze([]),
   summaryMode: "peak",
+  pinnedProviderId: "",
   displayMode: "remaining",
 });
 
+const TOKEN_5H_RE = /(?:^|[^a-z0-9])5h(?:[^a-z0-9]|$)/;
+const TOKEN_7D_RE = /(?:^|[^a-z0-9])(?:weekly|7d)(?:[^a-z0-9]|$)/;
+const TOKEN_24H_RE = /(?:^|[^a-z0-9])(?:daily|24h)(?:[^a-z0-9]|$)/;
+const TOKEN_30D_RE = /(?:^|[^a-z0-9])(?:monthly|30d)(?:[^a-z0-9]|$)/;
+
 function isSafeId(value: unknown): value is string {
   return typeof value === "string" && /^[a-z0-9][a-z0-9_-]{0,31}$/.test(value);
+}
+
+export function requestedPinIdFromPrefs(prefs: UsageGaugePrefs): string | undefined {
+  if (prefs.pinnedProviderId !== undefined) {
+    return isSafeId(prefs.pinnedProviderId) ? prefs.pinnedProviderId : undefined;
+  }
+  return prefs.summaryMode !== "peak" && isSafeId(prefs.summaryMode) ? prefs.summaryMode : undefined;
 }
 
 export function inferWindowSeconds(explicit: unknown, id: string, label: string): number | undefined {
@@ -76,10 +91,10 @@ export function inferWindowSeconds(explicit: unknown, id: string, label: string)
   }
   const lowId = id.trim().toLowerCase();
   const combined = `${lowId} ${label.trim().toLowerCase()}`;
-  if (lowId === "session" || combined.includes("5h")) return 5 * 3600;
-  if (combined.includes("weekly") || combined.includes("7d")) return 7 * 24 * 3600;
-  if (combined.includes("daily") || combined.includes("24h")) return 24 * 3600;
-  if (combined.includes("monthly") || combined.includes("30d")) return 30 * 24 * 3600;
+  if (lowId === "session" || TOKEN_5H_RE.test(combined)) return 5 * 3600;
+  if (TOKEN_7D_RE.test(combined)) return 7 * 24 * 3600;
+  if (TOKEN_24H_RE.test(combined)) return 24 * 3600;
+  if (TOKEN_30D_RE.test(combined)) return 30 * 24 * 3600;
   return undefined;
 }
 
@@ -122,22 +137,30 @@ export function readUsageGaugePrefs(storage: Pick<Storage, "getItem"> | undefine
     ? Array.from(new Set(obj.order.filter(isSafeId))).slice(0, 32)
     : [];
   const summaryMode = obj.summaryMode === "peak" || isSafeId(obj.summaryMode) ? obj.summaryMode : "peak";
+  const pinnedProviderId = obj.pinnedProviderId === ""
+    ? ""
+    : isSafeId(obj.pinnedProviderId)
+      ? obj.pinnedProviderId
+      : (summaryMode !== "peak" ? summaryMode : "");
   const displayMode: UsageDisplayMode = obj.displayMode === "used" ? "used" : "remaining";
   return Object.freeze({
     hiddenIds: Object.freeze(hiddenIds),
     order: Object.freeze(order),
     summaryMode,
+    pinnedProviderId,
     displayMode,
   });
 }
 
 export function writeUsageGaugePrefs(storage: Pick<Storage, "setItem" | "removeItem"> | undefined, prefs: UsageGaugePrefs): void {
   if (!storage) return;
+  const pinned = requestedPinIdFromPrefs(prefs) ?? "";
   try {
     storage.setItem(USAGE_GAUGE_STORAGE_KEY, JSON.stringify({
       hiddenIds: prefs.hiddenIds,
       order: prefs.order,
-      summaryMode: prefs.summaryMode,
+      summaryMode: pinned || "peak",
+      pinnedProviderId: pinned,
       displayMode: prefs.displayMode === "used" ? "used" : "remaining",
     }));
   } catch { /* degrade cleanly when storage is unavailable */ }
@@ -282,13 +305,25 @@ function statusCopy(provider: UsageProvider): string {
 
 export type PillSummary = Readonly<{
   label: string;
+  providerName?: string;
+  pctText?: string;
   pct?: number;
   tone: "ok" | "warn" | "high" | "muted";
   ariaLabel: string;
+  pinnedProviderId?: string;
+  requestedPinId?: string;
 }>;
+
+export function formatPillProviderName(label: string): string {
+  const trimmed = label.trim();
+  const chars = Array.from(trimmed);
+  if (chars.length <= 12) return trimmed;
+  return `${chars.slice(0, 11).join("").trimEnd()}\u2026`;
+}
 
 export function computePillSummary(providers: readonly UsageProvider[], prefs: UsageGaugePrefs): PillSummary {
   const displayMode: UsageDisplayMode = prefs.displayMode === "used" ? "used" : "remaining";
+  const requestedPinId = requestedPinIdFromPrefs(prefs);
   const hidden = new Set(prefs.hiddenIds);
   const visible = orderUsageProviders(providers, prefs.order).filter((p) => !hidden.has(p.id));
   const okWithWindows = visible.filter((p) => p.status === "ok" && p.windows.length > 0);
@@ -296,6 +331,7 @@ export function computePillSummary(providers: readonly UsageProvider[], prefs: U
     return Object.freeze({
       label: "Quota",
       tone: "muted",
+      ...(requestedPinId ? { requestedPinId } : {}),
       ariaLabel: "Agent quota — no active readings. Open usage details",
     });
   }
@@ -310,18 +346,23 @@ export function computePillSummary(providers: readonly UsageProvider[], prefs: U
       : win.usedPct;
   const word = displayMode === "remaining" ? "remaining" : "used";
 
-  if (prefs.summaryMode !== "peak") {
-    const pinned = okWithWindows.find((p) => p.id === prefs.summaryMode);
+  if (requestedPinId) {
+    const pinned = okWithWindows.find((p) => p.id === requestedPinId);
     if (pinned) {
       const top = tightestWindowOf(pinned);
       const pct = shownPct(top);
+      const pctText = formatPct(pct);
       const tone = pinned.stale ? "muted" : usageTone(top.usedPct);
-      const short = pinned.label.length > 6 ? pinned.label.slice(0, 6) : pinned.label;
+      const short = formatPillProviderName(pinned.label);
       return Object.freeze({
-        label: `${short} ${formatPct(pct)}`,
+        label: `${short} ${pctText}`,
+        providerName: short,
+        pctText,
         pct,
         tone,
-        ariaLabel: `Agent quota — ${pinned.label} ${top.label} ${formatPct(pct)} ${word}${pinned.stale ? " (stale)" : ""}. Open usage details`,
+        pinnedProviderId: pinned.id,
+        requestedPinId,
+        ariaLabel: `Agent quota — ${pinned.label} ${top.label} ${pctText} ${word}${pinned.stale ? " (stale)" : ""}. Open usage details`,
       });
     }
   }
@@ -338,13 +379,16 @@ export function computePillSummary(providers: readonly UsageProvider[], prefs: U
     }
   }
   const pct = shownPct(bestWindow);
+  const pctText = formatPct(pct);
   const tone = bestProvider.stale ? "muted" : usageTone(bestWindow.usedPct);
   const prefix = displayMode === "remaining" ? "lowest" : "highest";
   return Object.freeze({
-    label: formatPct(pct),
+    label: pctText,
+    pctText,
     pct,
     tone,
-    ariaLabel: `Agent quota — ${prefix} ${bestProvider.label} ${bestWindow.label} ${formatPct(pct)} ${word}${bestProvider.stale ? " (stale)" : ""}. Open usage details`,
+    ...(requestedPinId ? { requestedPinId } : {}),
+    ariaLabel: `Agent quota — ${prefix} ${bestProvider.label} ${bestWindow.label} ${pctText} ${word}${bestProvider.stale ? " (stale)" : ""}. Open usage details`,
   });
 }
 
@@ -353,6 +397,29 @@ function el<K extends keyof HTMLElementTagNameMap>(tag: K, className?: string, t
   if (className) node.className = className;
   if (text !== undefined) node.textContent = text;
   return node;
+}
+
+function createPinIconSvg(filled: boolean): SVGSVGElement {
+  const svg = document.createElementNS(SVG_NS, "svg");
+  svg.setAttribute("class", "persea-usage-pin-svg");
+  svg.setAttribute("viewBox", "0 0 16 16");
+  svg.setAttribute("width", "12");
+  svg.setAttribute("height", "12");
+  svg.setAttribute("aria-hidden", "true");
+  const path = document.createElementNS(SVG_NS, "path");
+  if (filled) {
+    path.setAttribute("d", "M9.8 1.7a1 1 0 0 1 1.4 0l3.1 3.1a1 1 0 0 1-.2 1.6l-2.3 1.2-.8 2.8a.9.9 0 0 1-1.5.4L7.4 8.7 3.2 13a.75.75 0 0 1-1.06-1.06L6.3 7.6 4.2 5.5a.9.9 0 0 1 .4-1.5l2.8-.8 1.2-2.3a1 1 0 0 1 1.2-.2Z");
+    path.setAttribute("fill", "currentColor");
+  } else {
+    path.setAttribute("d", "M10.2 2.4 13.6 5.8l-2 1.1-.8 2.7-1.6-1.6-1.6-1.6 2.7-.8 1.1-2Zm-3.1 6.5-4 4");
+    path.setAttribute("fill", "none");
+    path.setAttribute("stroke", "currentColor");
+    path.setAttribute("stroke-width", "1.4");
+    path.setAttribute("stroke-linecap", "round");
+    path.setAttribute("stroke-linejoin", "round");
+  }
+  svg.append(path);
+  return svg;
 }
 
 export type UsageGaugeWidgetOptions = Readonly<{
@@ -378,6 +445,7 @@ export class UsageGaugeWidget {
   private readonly meter: HTMLProgressElement;
   private readonly pillLabel: HTMLSpanElement;
   private readonly subtitle: HTMLSpanElement;
+  private readonly autoBtn: HTMLButtonElement;
   private readonly refreshBtn: HTMLButtonElement;
   private readonly customizeBtn: HTMLButtonElement;
   private readonly body: HTMLDivElement;
@@ -438,6 +506,12 @@ export class UsageGaugeWidget {
     titleGroup.append(heading, subtitle);
 
     const headActions = el("div", "persea-usage-popover__actions");
+    const autoBtn = el("button", "persea-usage-popover__auto-btn", "Auto");
+    autoBtn.type = "button";
+    autoBtn.hidden = true;
+    autoBtn.title = "Switch header pill back to lowest remaining across all agents";
+    autoBtn.setAttribute("aria-label", "Switch header pill to automatic lowest remaining");
+
     const refreshBtn = el("button", "persea-usage-popover__icon-btn", "↻");
     refreshBtn.type = "button";
     refreshBtn.title = "Refresh usage";
@@ -449,7 +523,7 @@ export class UsageGaugeWidget {
     customizeBtn.setAttribute("aria-label", "Customize visible agents");
     customizeBtn.setAttribute("aria-pressed", "false");
 
-    headActions.append(refreshBtn, customizeBtn);
+    headActions.append(autoBtn, refreshBtn, customizeBtn);
     head.append(titleGroup, headActions);
 
     const body = el("div", "persea-usage-popover__body");
@@ -462,10 +536,18 @@ export class UsageGaugeWidget {
     this.meter = meter;
     this.pillLabel = pillLabel;
     this.subtitle = subtitle;
+    this.autoBtn = autoBtn;
     this.refreshBtn = refreshBtn;
     this.customizeBtn = customizeBtn;
     this.body = body;
 
+    const onAutoClick = (event: MouseEvent) => {
+      if (this.disposed) return;
+      event.stopPropagation();
+      this.patchPrefs({ summaryMode: "peak", pinnedProviderId: "" });
+      // Auto button hides immediately on click; keep keyboard focus inside popover.
+      this.popover.focus({ preventScroll: true });
+    };
     const onRefreshClick = (event: MouseEvent) => {
       if (!event.isTrusted || this.disposed) return;
       event.stopPropagation();
@@ -478,9 +560,11 @@ export class UsageGaugeWidget {
       this.customizeBtn.setAttribute("aria-pressed", String(this.customizing));
       this.renderBody();
     };
+    autoBtn.addEventListener("click", onAutoClick);
     refreshBtn.addEventListener("click", onRefreshClick);
     customizeBtn.addEventListener("click", onCustomizeClick);
     this.cleanup.push(
+      () => autoBtn.removeEventListener("click", onAutoClick),
       () => refreshBtn.removeEventListener("click", onRefreshClick),
       () => customizeBtn.removeEventListener("click", onCustomizeClick),
     );
@@ -539,8 +623,19 @@ export class UsageGaugeWidget {
         void this.refresh(false);
       }
     };
+    const onStorage = (event: StorageEvent) => {
+      if (this.disposed) return;
+      if (event.key !== null && event.key !== USAGE_GAUGE_STORAGE_KEY) return;
+      this.prefs = readUsageGaugePrefs(this.storage());
+      this.render();
+      this.options.onLayoutChanged?.();
+    };
     win.document.addEventListener("visibilitychange", onVisibility);
-    this.cleanup.push(() => win.document.removeEventListener("visibilitychange", onVisibility));
+    win.addEventListener("storage", onStorage);
+    this.cleanup.push(
+      () => win.document.removeEventListener("visibilitychange", onVisibility),
+      () => win.removeEventListener("storage", onStorage),
+    );
 
     this.pollTimer = win.setInterval(() => {
       if (!this.disposed && win.document.visibilityState === "visible") {
@@ -612,7 +707,9 @@ export class UsageGaugeWidget {
     }
   }
 
-  private updatePrefs(next: UsageGaugePrefs): void {
+  private patchPrefs(patch: Partial<UsageGaugePrefs>): void {
+    const latest = readUsageGaugePrefs(this.storage());
+    const next = Object.freeze({ ...latest, ...patch });
     this.prefs = next;
     writeUsageGaugePrefs(this.storage(), next);
     this.render();
@@ -629,9 +726,21 @@ export class UsageGaugeWidget {
     const providers = snap?.providers ?? [];
     const summary = computePillSummary(providers, this.prefs);
     this.trigger.dataset.usageTone = summary.tone;
+    if (summary.pinnedProviderId) {
+      this.trigger.dataset.usagePinned = summary.pinnedProviderId;
+    } else {
+      delete this.trigger.dataset.usagePinned;
+    }
+    this.autoBtn.hidden = !summary.requestedPinId || this.customizing;
     this.trigger.setAttribute("aria-label", summary.ariaLabel);
     this.trigger.title = summary.ariaLabel;
-    this.pillLabel.textContent = summary.label;
+    if (summary.providerName && summary.pctText) {
+      const nameEl = el("span", "persea-usage-pill__name", summary.providerName);
+      const pctEl = el("span", "persea-usage-pill__pct", ` ${summary.pctText}`);
+      this.pillLabel.replaceChildren(nameEl, pctEl);
+    } else {
+      this.pillLabel.textContent = summary.label;
+    }
     this.meter.hidden = summary.pct === undefined;
     if (summary.pct !== undefined) {
       this.meter.value = summary.pct;
@@ -639,11 +748,40 @@ export class UsageGaugeWidget {
     this.renderBody();
   }
 
+  private captureFocusInsideBody(): { pinProvider?: string; configKey?: string; hadFocus: boolean } {
+    const active = this.win.document.activeElement;
+    if (!(active instanceof HTMLElement) || !this.body.contains(active)) {
+      return { hadFocus: false };
+    }
+    const pinProvider = active.dataset.usagePinProvider;
+    const configKey = active.dataset.usageFocusKey;
+    return { hadFocus: true, ...(pinProvider ? { pinProvider } : {}), ...(configKey ? { configKey } : {}) };
+  }
+
+  private restoreFocusInsideBody(saved: { pinProvider?: string; configKey?: string; hadFocus: boolean }): void {
+    if (!saved.hadFocus || !this.isOpen()) return;
+    if (saved.pinProvider) {
+      const target = this.body.querySelector<HTMLElement>(
+        `[data-usage-pin-provider="${CSS.escape(saved.pinProvider)}"]`,
+      );
+      if (target) { target.focus({ preventScroll: true }); return; }
+    }
+    if (saved.configKey) {
+      const target = this.body.querySelector<HTMLElement>(
+        `[data-usage-focus-key="${CSS.escape(saved.configKey)}"]`,
+      );
+      if (target) { target.focus({ preventScroll: true }); return; }
+    }
+    this.popover.focus({ preventScroll: true });
+  }
+
   private renderBody(): void {
+    const savedFocus = this.captureFocusInsideBody();
     const snap = this.snapshot;
     if (!snap) {
       this.subtitle.textContent = this.loading ? "Loading…" : "Unavailable";
       this.body.replaceChildren(el("p", "persea-usage-empty", this.loading ? "Checking agent usage…" : "Usage data unavailable right now."));
+      this.restoreFocusInsideBody(savedFocus);
       return;
     }
 
@@ -656,35 +794,92 @@ export class UsageGaugeWidget {
     this.subtitle.textContent = freshest ? `Updated ${formatRelativeAge(freshest)}` : "No recent snapshots";
 
     if (this.customizing) {
+      this.autoBtn.hidden = true;
       this.renderCustomize(ordered);
+      this.restoreFocusInsideBody(savedFocus);
       return;
     }
 
+    const requestedPinId = requestedPinIdFromPrefs(this.prefs);
     const hidden = new Set(this.prefs.hiddenIds);
     const visible = ordered.filter((p) => !hidden.has(p.id));
+    const activePinnedId = requestedPinId && visible.some((p) => p.id === requestedPinId && p.status === "ok" && p.windows.length > 0)
+      ? requestedPinId
+      : undefined;
+    // Keep Auto visible even when a saved pin is temporarily hidden/unavailable so the operator can clear it in 1 click.
+    this.autoBtn.hidden = !requestedPinId;
+    this.autoBtn.title = requestedPinId && !activePinnedId
+      ? `Clear inactive pin (${requestedPinId}) and use automatic lowest remaining`
+      : "Switch header pill back to lowest remaining across all agents";
     if (visible.length === 0) {
       const msg = ordered.length === 0
         ? "No agent usage snapshots found yet."
         : "All agents are hidden. Open ⚙ to choose which agents to show.";
       this.body.replaceChildren(el("p", "persea-usage-empty", msg));
+      this.restoreFocusInsideBody(savedFocus);
       return;
     }
 
     const rows: HTMLElement[] = [];
     const nowMs = Date.now();
     for (const provider of visible) {
+      const canPin = provider.status === "ok" && provider.windows.length > 0;
+      const isPinned = canPin && activePinnedId === provider.id;
       const card = el("div", "persea-usage-card");
       card.dataset.usageProvider = provider.id;
       card.dataset.usageStatus = provider.status;
       if (provider.stale) card.dataset.usageStale = "true";
+      if (isPinned) card.dataset.usagePinned = "true";
 
-      const top = el("div", "persea-usage-card__head");
-      const nameWrap = el("div", "persea-usage-card__name-wrap");
+      const nameWrap = el("span", "persea-usage-card__name-wrap");
       nameWrap.append(el("span", "persea-usage-card__name", provider.label));
       if (provider.plan) {
         nameWrap.append(el("span", "persea-usage-card__plan", provider.plan));
       }
-      top.append(nameWrap);
+
+      const rightWrap = el("span", "persea-usage-card__head-right");
+      if (!provider.stale && provider.updatedAt) {
+        rightWrap.append(el("span", "persea-usage-card__age", formatRelativeAge(provider.updatedAt, nowMs)));
+      }
+
+      if (canPin) {
+        const pinBadge = el("span", "persea-usage-card__pin");
+        pinBadge.append(createPinIconSvg(isPinned));
+        pinBadge.append(el("span", "persea-usage-card__pin-label", isPinned ? "Pinned" : "Pin"));
+        rightWrap.append(pinBadge);
+
+        const headBtn = el("button", "persea-usage-card__head persea-usage-card__head--pin");
+        headBtn.type = "button";
+        headBtn.dataset.usagePinProvider = provider.id;
+        headBtn.setAttribute("aria-pressed", String(isPinned));
+        headBtn.title = isPinned
+          ? `${provider.label} is pinned to the header pill — click to return to automatic`
+          : `Show ${provider.label} in the header pill`;
+        headBtn.setAttribute(
+          "aria-label",
+          isPinned
+            ? `Unpin ${provider.label} from header pill`
+            : `Pin ${provider.label} to header pill`,
+        );
+        headBtn.append(nameWrap, rightWrap);
+        headBtn.addEventListener("click", (event) => {
+          if (this.disposed) return;
+          event.stopPropagation();
+          const currentPin = requestedPinIdFromPrefs(this.prefs);
+          const nextPin = currentPin === provider.id ? "" : provider.id;
+          this.patchPrefs({ summaryMode: nextPin || "peak", pinnedProviderId: nextPin });
+          const nextBtn = this.body.querySelector<HTMLButtonElement>(
+            `.persea-usage-card__head--pin[data-usage-pin-provider="${CSS.escape(provider.id)}"]`,
+          );
+          nextBtn?.focus({ preventScroll: true });
+        });
+        card.append(headBtn);
+      } else {
+        const top = el("div", "persea-usage-card__head");
+        top.append(nameWrap, rightWrap);
+        card.append(top);
+      }
+
       if (provider.stale) {
         const parts = ["stale"];
         if (provider.updatedAt) {
@@ -693,12 +888,8 @@ export class UsageGaugeWidget {
         }
         const note = staleReasonCopy(provider.reason);
         if (note) parts.push(note);
-        const staleTag = el("span", "persea-usage-card__stale", parts.join(" · "));
-        top.append(staleTag);
-      } else if (provider.updatedAt) {
-        top.append(el("span", "persea-usage-card__age", formatRelativeAge(provider.updatedAt, nowMs)));
+        card.append(el("div", "persea-usage-card__stale-row", parts.join(" · ")));
       }
-      card.append(top);
 
       if (provider.status !== "ok" || provider.windows.length === 0) {
         card.append(el("p", "persea-usage-card__status", statusCopy(provider)));
@@ -780,28 +971,42 @@ export class UsageGaugeWidget {
       rows.push(card);
     }
     this.body.replaceChildren(...rows);
+    this.restoreFocusInsideBody(savedFocus);
   }
 
   private renderCustomize(ordered: readonly UsageProvider[]): void {
     const wrap = el("div", "persea-usage-config");
+    const requestedPinId = requestedPinIdFromPrefs(this.prefs);
+    const hidden = new Set(this.prefs.hiddenIds);
 
     const modeField = el("label", "persea-usage-config__field");
     modeField.append(el("span", "persea-usage-config__label", "Header pill"));
     const select = document.createElement("select");
     select.className = "persea-usage-config__select";
+    select.dataset.usageFocusKey = "header-pill";
     const peakOpt = document.createElement("option");
-    peakOpt.value = "peak";
+    peakOpt.value = "";
     peakOpt.textContent = (this.prefs.displayMode ?? "remaining") === "remaining" ? "Lowest remaining" : "Highest usage";
     select.append(peakOpt);
+    let matchedSaved = false;
     for (const p of ordered) {
       const opt = document.createElement("option");
       opt.value = p.id;
-      opt.textContent = `Pin ${p.label}`;
+      const isHidden = hidden.has(p.id);
+      opt.textContent = isHidden ? `Pin ${p.label} (hidden)` : `Pin ${p.label}`;
+      if (requestedPinId === p.id) matchedSaved = true;
       select.append(opt);
     }
-    select.value = ordered.some((p) => p.id === this.prefs.summaryMode) ? this.prefs.summaryMode : "peak";
+    if (requestedPinId && !matchedSaved) {
+      const inactiveOpt = document.createElement("option");
+      inactiveOpt.value = requestedPinId;
+      inactiveOpt.textContent = `Pin ${requestedPinId} (unavailable)`;
+      select.append(inactiveOpt);
+    }
+    select.value = requestedPinId ?? "";
     select.addEventListener("change", () => {
-      this.updatePrefs(Object.freeze({ ...this.prefs, summaryMode: select.value }));
+      const nextPin = select.value;
+      this.patchPrefs({ summaryMode: nextPin || "peak", pinnedProviderId: nextPin });
     });
     modeField.append(select);
     wrap.append(modeField);
@@ -810,6 +1015,7 @@ export class UsageGaugeWidget {
     displayField.append(el("span", "persea-usage-config__label", "Display"));
     const displaySelect = document.createElement("select");
     displaySelect.className = "persea-usage-config__select persea-usage-config__display";
+    displaySelect.dataset.usageFocusKey = "display-mode";
     const remOpt = document.createElement("option");
     remOpt.value = "remaining";
     remOpt.textContent = "Quota remaining";
@@ -820,13 +1026,12 @@ export class UsageGaugeWidget {
     displaySelect.value = this.prefs.displayMode === "used" ? "used" : "remaining";
     displaySelect.addEventListener("change", () => {
       const nextMode: UsageDisplayMode = displaySelect.value === "used" ? "used" : "remaining";
-      this.updatePrefs(Object.freeze({ ...this.prefs, displayMode: nextMode }));
+      this.patchPrefs({ displayMode: nextMode });
     });
     displayField.append(displaySelect);
     wrap.append(displayField);
 
     const list = el("div", "persea-usage-config__list");
-    const hidden = new Set(this.prefs.hiddenIds);
     const currentOrder = ordered.map((p) => p.id);
     ordered.forEach((p, idx) => {
       const row = el("div", "persea-usage-config__row");
@@ -834,11 +1039,13 @@ export class UsageGaugeWidget {
       const box = document.createElement("input");
       box.type = "checkbox";
       box.checked = !hidden.has(p.id);
+      box.dataset.usageFocusKey = `vis-${p.id}`;
       box.addEventListener("change", () => {
-        const nextHidden = new Set(this.prefs.hiddenIds);
+        const latest = readUsageGaugePrefs(this.storage());
+        const nextHidden = new Set(latest.hiddenIds);
         if (box.checked) nextHidden.delete(p.id);
         else nextHidden.add(p.id);
-        this.updatePrefs(Object.freeze({ ...this.prefs, hiddenIds: Object.freeze([...nextHidden]) }));
+        this.patchPrefs({ hiddenIds: Object.freeze([...nextHidden]) });
       });
       checkLabel.append(box, el("span", undefined, p.label));
 
@@ -850,17 +1057,18 @@ export class UsageGaugeWidget {
         const tmp = nextOrder[idx]!;
         nextOrder[idx] = nextOrder[swapIdx]!;
         nextOrder[swapIdx] = tmp;
-        this.updatePrefs(Object.freeze({ ...this.prefs, order: Object.freeze(nextOrder) }));
-        this.renderBody();
+        this.patchPrefs({ order: Object.freeze(nextOrder) });
       };
       const upBtn = el("button", "persea-usage-config__move-btn", "↑");
       upBtn.type = "button";
       upBtn.disabled = idx === 0;
+      upBtn.dataset.usageFocusKey = `up-${p.id}`;
       upBtn.setAttribute("aria-label", `Move ${p.label} up`);
       upBtn.addEventListener("click", () => move(-1));
       const downBtn = el("button", "persea-usage-config__move-btn", "↓");
       downBtn.type = "button";
       downBtn.disabled = idx === ordered.length - 1;
+      downBtn.dataset.usageFocusKey = `down-${p.id}`;
       downBtn.setAttribute("aria-label", `Move ${p.label} down`);
       downBtn.addEventListener("click", () => move(1));
       moveWrap.append(upBtn, downBtn);
@@ -873,9 +1081,9 @@ export class UsageGaugeWidget {
     const footer = el("div", "persea-usage-config__footer");
     const resetBtn = el("button", "persea-usage-config__reset", "Reset defaults");
     resetBtn.type = "button";
+    resetBtn.dataset.usageFocusKey = "reset";
     resetBtn.addEventListener("click", () => {
-      this.updatePrefs(DEFAULT_PREFS);
-      this.renderBody();
+      this.patchPrefs(DEFAULT_PREFS);
     });
     const doneBtn = el("button", "persea-usage-config__done", "Done");
     doneBtn.type = "button";
@@ -883,6 +1091,7 @@ export class UsageGaugeWidget {
       this.customizing = false;
       this.customizeBtn.setAttribute("aria-pressed", "false");
       this.renderBody();
+      this.customizeBtn.focus({ preventScroll: true });
     });
     footer.append(resetBtn, doneBtn);
     wrap.append(footer);
