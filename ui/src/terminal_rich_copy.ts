@@ -6,7 +6,16 @@ import {
   type FrozenTerminalSegment,
   type FrozenTerminalSnapshot,
 } from "./frozen_terminal_snapshot";
-import { parseSafeHttpUrl, unwrapHardWrappedLinkSelection } from "./terminal_links";
+import {
+  HARD_WRAP_CLOSING_TAIL_CHARS,
+  HARD_WRAP_NEXT_BULLET_RE,
+  HARD_WRAP_STRICT_JOINER_CHARS,
+  HARD_WRAP_TOKEN_STOP_RE,
+  MAX_HARD_WRAP_ROWS,
+  parseSafeHttpUrl,
+  stripLeadingOpenWrappers,
+  unwrapHardWrappedLinkSelection,
+} from "./terminal_links";
 
 const ANSI_THEME_KEYS = Object.freeze([
   "black", "red", "green", "yellow", "blue", "magenta", "cyan", "white",
@@ -336,11 +345,7 @@ function normalizePlainForCompare(text: string): string {
   return text.split("\n").map((line) => line.replace(/ +$/u, "")).join("\n");
 }
 
-const UNDERLINED_WRAP_STOP_RE = /[\s<>"'`\u2500-\u257f]/u;
-const UNDERLINED_WRAP_BULLET_RE = /^(?:[\u2022\u25e6\u25aa\u25b8\u25cf\u2023\u2043]|[*+-](?:\s|$)|>\s|[\u2500-\u257f])/u;
-const UNDERLINED_WRAP_CLOSING_TAIL = new Set([",", ";", ">", "\"", "'", "`", "!", "\u2026", ")", "]", "}"]);
-const UNDERLINED_WRAP_JOINERS = new Set(["/", "-", "_", ".", "?", "&", "=", "#", "%", "+", "~", ":"]);
-const MAX_COPY_UNDERLINED_CONTINUATIONS = 4;
+const UNDERLINED_WRAP_CLOSING_BRACKETS = new Set([")", "]", "}"]);
 
 function segmentsVisibleChars(segments: readonly FrozenTerminalSegment[]): Readonly<{
   text: string;
@@ -439,23 +444,27 @@ function unwrapUnderlinedWrappedUrlsInStyledRows(
     while (trimEnd > 0 && firstInfo.text[trimEnd - 1] === " ") trimEnd -= 1;
 
     let trailStart = trimEnd;
-    while (trailStart > 0 && !UNDERLINED_WRAP_STOP_RE.test(firstInfo.text[trailStart - 1]!)) {
+    while (trailStart > 0 && !HARD_WRAP_TOKEN_STOP_RE.test(firstInfo.text[trailStart - 1]!)) {
       trailStart -= 1;
     }
-    const trailToken = firstInfo.text.slice(trailStart, trimEnd);
+    const rawTrailToken = firstInfo.text.slice(trailStart, trimEnd);
+    const trailToken = stripLeadingOpenWrappers(rawTrailToken);
+    const trailLastChar = trailToken[trailToken.length - 1] ?? "";
     const trailUnderlined = trailToken.length > 0
       && /^https?:\/\//i.test(trailToken)
       && firstInfo.underline[trimEnd - 1] === true
-      && !UNDERLINED_WRAP_CLOSING_TAIL.has(trailToken[trailToken.length - 1]!);
+      && !HARD_WRAP_CLOSING_TAIL_CHARS.has(trailLastChar)
+      && !UNDERLINED_WRAP_CLOSING_BRACKETS.has(trailLastChar);
 
     if (trailUnderlined) {
       let joinedToken = trailToken;
+      let prevLineTrimEnd = trimEnd;
       let consumed = 0;
       const pendingContinuations: FrozenTerminalSegment[][] = [];
 
       while (
         i + 1 + consumed < logicalLines.length
-        && consumed < MAX_COPY_UNDERLINED_CONTINUATIONS
+        && consumed < MAX_HARD_WRAP_ROWS
       ) {
         const nextSegs = logicalLines[i + 1 + consumed]!;
         const nextInfo = segmentsVisibleChars(nextSegs);
@@ -466,12 +475,12 @@ function unwrapUnderlinedWrappedUrlsInStyledRows(
         if (nextLeadStart >= nextTrimEnd || nextLeadStart > 16) break;
 
         let nextLeadEnd = nextLeadStart;
-        while (nextLeadEnd < nextTrimEnd && !UNDERLINED_WRAP_STOP_RE.test(nextInfo.text[nextLeadEnd]!)) {
+        while (nextLeadEnd < nextTrimEnd && !HARD_WRAP_TOKEN_STOP_RE.test(nextInfo.text[nextLeadEnd]!)) {
           nextLeadEnd += 1;
         }
         const nextToken = nextInfo.text.slice(nextLeadStart, nextLeadEnd);
         if (!nextToken) break;
-        if (UNDERLINED_WRAP_BULLET_RE.test(nextInfo.text.slice(nextLeadStart, nextTrimEnd))) break;
+        if (HARD_WRAP_NEXT_BULLET_RE.test(nextInfo.text.slice(nextLeadStart, nextTrimEnd))) break;
         if (/^(?:https?|file):\/\//i.test(nextToken)) break;
         if (nextInfo.underline[nextLeadStart] !== true) break;
         // Reject underlined multi-word headings/phrases where underline crosses spaces.
@@ -480,20 +489,24 @@ function unwrapUnderlinedWrappedUrlsInStyledRows(
         // Guard against a short standalone underlined URL followed by a single-word
         // underlined heading on the next line (e.g. "https://example.org/a\nOverview").
         const prevLastChar = joinedToken[joinedToken.length - 1]!;
-        const prevLooksBroken = UNDERLINED_WRAP_JOINERS.has(prevLastChar)
+        const prevLooksBroken = HARD_WRAP_STRICT_JOINER_CHARS.has(prevLastChar)
+          || prevLastChar === "."
           || /^https?:\/\/[^/?#.]*\.?$/i.test(joinedToken);
-        const nextLooksLikeContinuation = UNDERLINED_WRAP_JOINERS.has(nextToken[0]!)
+        const nextLooksLikeContinuation = HARD_WRAP_STRICT_JOINER_CHARS.has(nextToken[0]!)
+          || nextToken[0] === "."
           || /[/?#&=.]/.test(nextToken);
-        const prevLineReachedWrapWidth = (consumed === 0 ? trimEnd : nextTrimEnd) >= 50
+        const prevLineReachedWrapWidth = prevLineTrimEnd >= 50
           && !/^[A-Z][a-z]+$/.test(nextToken);
         if (!prevLooksBroken && !nextLooksLikeContinuation && !prevLineReachedWrapWidth) break;
 
         joinedToken += nextToken;
+        prevLineTrimEnd = nextTrimEnd;
         pendingContinuations.push(nextSegs);
         consumed += 1;
         // Stop if the continuation line had trailing text after the URL token.
         if (nextLeadEnd < nextTrimEnd) break;
-        if (UNDERLINED_WRAP_CLOSING_TAIL.has(nextToken[nextToken.length - 1]!)) break;
+        const nextLastChar = nextToken[nextToken.length - 1]!;
+        if (HARD_WRAP_CLOSING_TAIL_CHARS.has(nextLastChar) || UNDERLINED_WRAP_CLOSING_BRACKETS.has(nextLastChar)) break;
       }
 
       const candidateForValidation = joinedToken.replace(/[),.;:!?]+$/u, "");

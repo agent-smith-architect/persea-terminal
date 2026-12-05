@@ -4,6 +4,16 @@ Notable user-facing changes are recorded here. Releases use [Semantic Versioning
 
 ## Unreleased
 
+## 0.1.55 — 2026-12-05
+
+### Fixed
+
+- **Warm-pool lifecycle edge cases (`unified_pane_controller.ts`, `workspace_page.ts`):**
+  - Transitioned `page.transportClosed()` cleanly as an internal `page_hidden` suspension whenever the workspace host cools a Warm-parked pane in `observer.transportClosed`, preventing hidden cooled cells from accumulating stale `"Reconnecting…"` banners, `reattachEvents` burst counts, or spurious failure notices.
+  - Pruned Warm workspace panes whose wall-clock `warmIdleMs` TTL elapsed while timers were paused across OS sleep or heavy tab throttling on `visibilitychange`, evicted pooled panes belonging to workspaces deleted remotely during workspace-list reconciliation, and preserved Warm/Cool control panes for zero-reconnect resurrection when splitting a pooled session into another workspace via the pane switcher.
+- **Hard-wrapped link reassembly & copy parity (`terminal_links.ts`, `terminal_rich_copy.ts`):**
+  - Recognized parenthesized and bracketed TUI hard-wrapped URLs (such as `(https://…)` across lines) while keeping closed parenthesized URLs cleanly bounded, fixed backward walks for 3-line HTTP(S) URLs wrapping directly before `/`, measured exact terminal display column widths in overflow checks, tracked the prior line's length across 3+ continuation lines in underlined rich copy, preserved verbatim `text/plain` and `text/html` parity when copying wrapped parenthesized links while still stripping wrappers on link activation, and unified shared hard-wrap constants/helpers in `terminal_links.ts`.
+
 ## 0.1.54 — 2026-12-05
 
 ### Improved

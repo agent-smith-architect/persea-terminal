@@ -375,6 +375,53 @@ for (const [recovering, expected] of [[true, 1], [false, 0]] as const) {
   assert.equal(attaches, expected, recovering ? "a recovering pane was not reattached exactly once" : "a pane stopped with a notice was reattached on restore");
 }
 
+// --- When the host cools/suspends a Warm-parked pane inside observer.transportClosed,
+// observingSink must transition the page with "page_hidden" so hidden cooled cells
+// never accumulate stale connection banners, reattach burst counts, or notices.
+{
+  for (const [suspendInObserver, incomingReason, expectedPageReason] of [
+    [true, "browser_liveness", "page_hidden"],
+    [true, "subscriber_lagged", "page_hidden"],
+    [false, "browser_liveness", "browser_liveness"],
+    [false, "control_displaced", "control_displaced"],
+  ] as const) {
+    const pageReasons: string[] = [];
+    const transport = {
+      recoveryActive: () => true,
+      detach: () => undefined,
+    };
+    const page = {
+      cancelPendingTakeover: () => undefined,
+      transportClosed: (_gen: number, reason: string) => { pageReasons.push(reason); },
+    };
+    const fields: Record<string, unknown> = {
+      transport,
+      page,
+      operationToken: 0,
+      disposed: false,
+      connected: true,
+      resumeOnRestore: false,
+      minIdentityReadOrder: 0,
+    };
+    Object.setPrototypeOf(fields, UnifiedPaneController.prototype);
+    const controller = fields as unknown as UnifiedPaneController;
+    fields.host = Object.freeze({
+      observer: {
+        transportClosed: () => {
+          if (suspendInObserver) controller.suspend();
+        },
+      },
+    });
+    const sink = (fields as unknown as { observingSink(): { transportClosed(g: number, r: string): void } }).observingSink();
+    sink.transportClosed(1, incomingReason);
+    assert.equal(
+      pageReasons.join(","),
+      expectedPageReason,
+      `suspendInObserver=${suspendInObserver} incoming=${incomingReason} expected page reason ${expectedPageReason}`,
+    );
+  }
+}
+
 
 // Inventory reads can resume out of order. A consumer that resumes with an
 // older snapshot must not move the consumed generation back: the next refresh

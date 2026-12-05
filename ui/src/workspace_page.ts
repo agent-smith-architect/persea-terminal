@@ -950,7 +950,9 @@ export class WorkspacePage {
     if (event.persisted) this.resume();
   };
   private readonly onVisibilityChange = (): void => {
-    if (!this.torndown && this.win.document.visibilityState === "visible") void this.refreshPresentation();
+    if (this.torndown || this.win.document.visibilityState !== "visible") return;
+    this.pruneExpiredWarmPanes();
+    void this.refreshPresentation();
   };
 
   constructor(private readonly options: WorkspacePageOptions) {
@@ -2447,6 +2449,7 @@ export class WorkspacePage {
       const list = await api.list();
       if (this.torndown || navGen !== this.navigationGeneration) return;
       this.workspacesList = [...list.items].sort(compareWorkspaceRecords);
+      this.evictDeletedWorkspaces(list.items);
       this.renderWorkspaceStrip();
       if (this.switcherOpen) this.renderWorkspaceSwitcherList();
     } catch {
@@ -2829,6 +2832,37 @@ export class WorkspacePage {
     }
   }
 
+  // Demotes any Warm workspace panes whose wall-clock idle TTL elapsed while
+  // timers were paused (for example across OS sleep or heavy tab throttling).
+  private pruneExpiredWarmPanes(): void {
+    if (this.warmIdleMs <= 0) return;
+    const now = Date.now();
+    let demoted = false;
+    for (const [poolKey, entry] of Array.from(this.parkedPanes.entries())) {
+      if (entry.origin !== "workspace" || !entry.warm) continue;
+      if (now - entry.lastUsedAt < this.warmIdleMs) continue;
+      this.demoteWarmEntry(poolKey, false);
+      demoted = true;
+    }
+    if (demoted && !this.torndown) {
+      this.renderWorkspaceStrip();
+      if (this.switcherOpen) this.renderWorkspaceSwitcherList();
+    }
+  }
+
+  // Evicts pooled panes belonging to workspaces deleted remotely so removed
+  // workspaces never retain invisible open sockets or orphaned view states.
+  private evictDeletedWorkspaces(authoritative: readonly WorkspaceRecord[]): void {
+    const knownIds = new Set(authoritative.map((item) => item.workspaceId));
+    for (const workspaceId of Array.from(this.workspaceViewStates.keys())) {
+      if (!knownIds.has(workspaceId)) this.workspaceViewStates.delete(workspaceId);
+    }
+    for (const [poolKey, entry] of Array.from(this.parkedPanes.entries())) {
+      if (entry.origin !== "workspace" || !entry.workspaceId) continue;
+      if (!knownIds.has(entry.workspaceId)) this.retireParkedEntry(poolKey, entry);
+    }
+  }
+
   private evictWorkspacePool(workspaceId: string): void {
     this.workspaceViewStates.delete(workspaceId);
     for (const [poolKey, entry] of Array.from(this.parkedPanes.entries())) {
@@ -3194,6 +3228,7 @@ export class WorkspacePage {
     const listReconcile = api.list().then((listResult) => {
       if (this.torndown || reqGen !== this.switchRequestGeneration || navGen !== this.navigationGeneration || this.saving || this.savingAs) return;
       this.workspacesList = [...listResult.items].sort(compareWorkspaceRecords);
+      this.evictDeletedWorkspaces(listResult.items);
       const authoritative = listResult.items.find((candidate) => candidate.workspaceId === target.workspaceId);
       if (!authoritative) {
         this.setHeaderNotice("That workspace is no longer available.");
@@ -3933,10 +3968,12 @@ export class WorkspacePage {
     const targetKey = sessionKey(selector);
     // An explicit split names a specific session incarnation: never resurrect a
     // parked switched pane controlling some other session under targetKey, and
-    // retire any parked tombstone under another key already holding target's lease.
+    // retire any non-reusable parked entry holding target's incarnation while
+    // allowing applyLiveTree() to resurrect Warm/Cool control panes in place.
     this.retireParkedMatching((entry) =>
       (entry.poolKey === targetKey && entry.pane.identity?.incarnationKey !== target.draftScope)
-      || (entry.poolKey !== targetKey && entry.pane.identity?.incarnationKey === target.draftScope));
+      || (entry.pane.identity?.incarnationKey === target.draftScope
+        && (!entry.pane.controller || entry.pane.controller.state().disposed || entry.pane.controller.capabilityMode() !== "control")));
     this.pushUndo(base);
     this.setHeaderNotice("");
     this.applyLiveTree(result.value, true);

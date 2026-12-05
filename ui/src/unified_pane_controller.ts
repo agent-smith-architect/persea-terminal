@@ -1278,9 +1278,14 @@ export class UnifiedPaneController {
         // The observer hears the close first: the page may react to it at
         // once (a burst stop detaches, a lease_held claim reopens), and those
         // reactions must reach the observer after the close that caused them,
-        // not be overwritten by it.
+        // not be overwritten by it. If the host intentionally suspended/cooled
+        // a Warm-parked pane in response to this close, transition the page
+        // cleanly as an internal page_hidden suspension so hidden cells never
+        // accumulate stale connection banners, burst counters, or notices.
+        const wasSuspended = this.resumeOnRestore;
         this.host.observer?.transportClosed?.(generation, reason);
-        page.transportClosed(generation, reason);
+        const pageReason = !wasSuspended && this.resumeOnRestore ? "page_hidden" : reason;
+        page.transportClosed(generation, pageReason);
       },
       reconnectStatus: (status: ReconnectStatus) => {
         this.reconnecting = status.state === "WAITING" || status.state === "ATTEMPTING";

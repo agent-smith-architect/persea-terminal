@@ -401,6 +401,77 @@ assertOk(!concealedCopy.plain.includes("SECRET") && !concealedCopy.html.includes
   assertOk(frozenRich);
   assertEqual(frozenRich.plain, "  \u2022 Link: https://reports.example.org/demo/index.html");
   assertOk(frozenRich.html.includes("https://reports.example.org/demo/index.html"));
+
+  // Parenthesized underlined URL + 3-line underlined URL (line 2 >= 50 chars without
+  // trailing joiner, short line 3) unwrap cleanly in multi-line rich copy, and
+  // parenthesized standalone selection keeps exact plain/HTML parity!
+  const parenAndThreeLines = [
+    makeUnderlinedLine([
+      { text: "  See (" },
+      { text: "https://reports.example.", underline: true },
+    ], cols),
+    makeUnderlinedLine([
+      { text: "  " },
+      { text: "org/app/index.html", underline: true },
+      { text: ") ok" },
+    ], cols),
+    makeUnderlinedLine([
+      { text: "  " },
+      { text: "https://reports.example.org/segment-one-reaching-wrap-column", underline: true },
+    ], cols),
+    makeUnderlinedLine([
+      { text: "  " },
+      { text: "middle-segment-also-reaching-over-fifty-characters-long", underline: true },
+    ], cols),
+    makeUnderlinedLine([
+      { text: "  " },
+      { text: "part3", underline: true },
+    ], cols),
+  ];
+  const rawParenAndThree = [
+    "  See (https://reports.example.",
+    "  org/app/index.html) ok",
+    "  https://reports.example.org/segment-one-reaching-wrap-column",
+    "  middle-segment-also-reaching-over-fifty-characters-long",
+    "  part3",
+  ].join("\n");
+  const parenAndThreeTerm = {
+    cols,
+    options: { fontFamily: "monospace", fontSize: 14, theme: { background: "#0b0f14", foreground: "#e6edf3" } },
+    hasSelection: () => true,
+    getSelection: () => rawParenAndThree,
+    getSelectionPosition: () => ({ start: { x: 0, y: 0 }, end: { x: 7, y: 4 } }),
+    buffer: { active: { length: parenAndThreeLines.length, getLine: (row: number) => parenAndThreeLines[row] } },
+  } as unknown as Terminal;
+  const parenAndThreeRich = extractLiveSelectionRichCopy(parenAndThreeTerm, 14);
+  assertOk(parenAndThreeRich);
+  assertEqual(
+    parenAndThreeRich.plain,
+    [
+      "  See (https://reports.example.org/app/index.html) ok",
+      "  https://reports.example.org/segment-one-reaching-wrap-columnmiddle-segment-also-reaching-over-fifty-characters-longpart3",
+    ].join("\n"),
+    "parenthesized underlined URL and 3-line wrapped URL must both unwrap cleanly",
+  );
+  assertOk(parenAndThreeRich.html.includes("https://reports.example.org/app/index.html"));
+  assertOk(parenAndThreeRich.html.includes("https://reports.example.org/segment-one-reaching-wrap-columnmiddle-segment-also-reaching-over-fifty-characters-longpart3"));
+
+  const parenSingleLines = [
+    makeUnderlinedLine([{ text: "  (https://docs.example.org/guides/very-long-" }], unstyledCols),
+    makeUnderlinedLine([{ text: "  section/index.html)" }], unstyledCols),
+  ];
+  const parenSingleTerm = {
+    cols: unstyledCols,
+    options: { fontFamily: "monospace", fontSize: 14, theme: { background: "#0b0f14", foreground: "#e6edf3" } },
+    hasSelection: () => true,
+    getSelection: () => "(https://docs.example.org/guides/very-long-\n  section/index.html)",
+    getSelectionPosition: () => ({ start: { x: 2, y: 0 }, end: { x: 21, y: 1 } }),
+    buffer: { active: { length: parenSingleLines.length, getLine: (row: number) => parenSingleLines[row] } },
+  } as unknown as Terminal;
+  const parenSingleRich = extractLiveSelectionRichCopy(parenSingleTerm, 14);
+  assertOk(parenSingleRich);
+  assertEqual(parenSingleRich.plain, "(https://docs.example.org/guides/very-long-section/index.html)");
+  assertOk(parenSingleRich.html.includes("(https://docs.example.org/guides/very-long-section/index.html)"));
 }
 
 console.log("terminal_rich_copy: PASS");
