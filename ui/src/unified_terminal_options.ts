@@ -27,6 +27,11 @@ export type UnifiedViewportInsetSource = Readonly<{
 // sentence for each: nothing is ever dropped silently.
 export type InsertTextResult = "SENT" | "COMPOSER" | "REFUSED_NO_CONTROL" | "REFUSED_EMPTY" | "REFUSED_DESTROYED";
 
+// Progress and failure state for a manual control-takeover claim so a host
+// surface that owns the Take control button (such as a workspace cell card)
+// renders the exact pending state and closed refusal code.
+export type TakeoverUIState = Readonly<{ status: "idle" | "pending" | "failed"; code?: string }>;
+
 export type UnifiedTerminalPageOptions = Readonly<{
   root: HTMLElement;
   port: AttachmentPagePort;
@@ -65,6 +70,9 @@ export type UnifiedTerminalPageOptions = Readonly<{
   // session (given the last prepared source when one exists) which the page
   // hands to its port. Present only in control mode.
   takeControl?(source: string | undefined, signal: AbortSignal): Promise<Readonly<{ url: string; protocols: readonly string[] }>>;
+  // Observes manual takeover pending/failed/idle transitions for hosts that
+  // render their own Take control button above the terminal.
+  onTakeoverState?(state: TakeoverUIState): void;
   // Whether initial attachment carries explicit operator intent to auto-claim
   // an active lease held elsewhere. Defaults to true for trusted in-document
   // opens; passive handle-free arrivals pass false so an active controller is

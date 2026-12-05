@@ -4,6 +4,23 @@ Notable user-facing changes are recorded here. Releases use [Semantic Versioning
 
 ## Unreleased
 
+## 0.1.53 — 2026-12-05
+
+### Fixed
+
+- **Pre-Control input truncation & parked-pane lease authority (`unified_terminal_page.ts`, `unified_pane_controller.ts`):**
+  - Armed typing-pause protection across every recovery admission of a previously committed session (ordinary reconnects, reattaches, quiet Cool Pool restores, and manual reconnects/takeovers) through `MODE(CONTROL)` while silently dropping terminal-generated protocol replies (such as focus-in reports), so human typing dropped before Control arrives can never leave a truncated command tail to execute.
+  - Cleared stale-lease auto-takeover eligibility (`controlLostAt`, `claimIntent`, `autoTakeoverAttempts`) on the guaranteed `DETACHED/page_hidden` transition even when a pane is parked mid-backoff without an open socket, preventing a restored workspace from silently displacing another tab's Control lease.
+  - Cancelled any in-flight manual takeover claim and invalidated its operation token on `suspend()` so a delayed takeover response can never reopen a socket for a parked pane, and fell back once to a valid same-incarnation source binding when a one-shot takeover offer returns HTTP `410` (`takeover_unavailable`).
+- **Workspace recovery cards, cold CSRF refresh & broker-restart inventory fencing (`workspace_page.ts`, `workspace_layout.ts`, `workspace.css`, `unified_pane_controller.ts`):**
+  - Forwarded manual takeover progress (`Taking control…`, disabled) and closed refusal codes (`Takeover unavailable · <code>`) onto the workspace cell's owning **Take control** button, and hid all inner terminal stage overlays (`.persea-unified-{paused,refusal,toast}`) whenever a cell shows its state card.
+  - Awaited the shared `csrfTokenOrRefresh()` before marking a cold pane's handle consumed or constructing `UnifiedPaneController`, rechecking active navigation ownership and surfacing a retryable `attach_failed` card on refresh failure instead of stranding cold open panes at **Attaching**, and added a brief abort-safe `document.cookie` settle check in `refreshCSRFToken()` so WebKit/Safari never drops a freshly minted `204 /api/csrf` cookie when NetworkProcess IPC lags by a tick.
+  - Fenced `unified_unavailable` broker-restart recovery, non-cached Cool Pool restores, and bfcache `pageshow` restores with a shared `nextInventoryReadOrder()` barrier so waking panes never reuse a pre-restart snapshot or join a pre-restart in-flight `/api/inventory` read while sibling panes still share one post-trigger read.
+  - Measured `WorkspaceInventory` freshness from request start rather than response receipt, treated expiry-only snapshots with `< 1 s` left as spent (`0 ms` TTL) rather than falling back to the 120 s default, enforced freshness inside per-target snapshot reuse, kept pooled restoring cells honestly `connecting` until `COMMIT` (with `data-ws-surface="live"` keeping retained Rosé Pine Dawn toolbars transparent), deferred `applyLiveTree` pooled pane resume until after DOM mount, and restored bfcache panes with elapsed-time `skipSourceRemint` and non-blanking `connecting` state.
+- **Stage overlay grid bounds, non-overlap & dual-clock liveness (`unified_terminal_surface.css`, `unified_terminal_overlays.css`, `unified_terminal_toolbar.css`, `transport_liveness.ts`):**
+  - Constrained all five stage-anchored overlays to `grid-row: 4 / 5; grid-column: 1 / 2;` so `.persea-unified-notice` never spills into the composer dock or key bar on short landscape viewports, cleared stale passing refusals on non-internal transport closes, and placed passing refusals/toasts in a dedicated vertical lane below `.persea-unified-connection` when the connection pill is active so the two never overlap at any window or split-pane width.
+  - Tracked both monotonic (`performance.now()`) and wall-clock (`Date.now()`) deadlines in `LivenessWorkerTimerPool` (transferring the shorter remaining delay on Worker `ready` handoff and Window error fallback so backward clock steps cannot postpone heartbeats past the 20 s proof window), and terminated the idle liveness Worker immediately when the final timer clears during `pagehide` suspension.
+
 ## 0.1.52 — 2026-12-04
 
 ### Improved

@@ -16,6 +16,7 @@
 import "./workspace.css";
 import { createFailureMessage, unifiedBlockedMessage, type UnifiedSessionProjection } from "./dashboard";
 import { UNIFIED_TAKEOVER_REASONS, boundedUnifiedReason, classifyUnifiedClose, unifiedCloseNotice, type UnifiedCloseClass, type UnifiedInventoryDetail } from "./unified_close_policy";
+import type { TakeoverUIState } from "./unified_terminal_options";
 import {
   DIVIDER_NUDGE_STEP, canMoveLeaf, dragDivider, leafEntries, legalDockZones, normalizeWeights, nudgeDivider, pathLabel, splitChildSignatures, validateWorkspaceTree, workspaceRefusalMessage,
   type DockZone, type NodePath, type OnMissing, type SplitDirection, type WorkspaceLeaf, type WorkspaceNode, type WorkspaceRefusal, type WorkspaceSplit,
@@ -216,6 +217,7 @@ export type WorkspaceCell = Readonly<{
   mount: HTMLElement;
   setLeaf(leaf: WorkspaceLeaf): void;
   setState(state: PaneState): void;
+  setTakeoverStatus(state: TakeoverUIState): void;
   setRetainedSurface(retained: boolean): void;
   setSwitched(switched: boolean, viewingName?: string): void;
   state(): PaneState;
@@ -449,6 +451,26 @@ class CellView implements WorkspaceCell {
       this.notice.setAttribute("aria-label", spoken);
     }
     this.notice.hidden = inlineDetail === undefined;
+  }
+
+  setTakeoverStatus(state: TakeoverUIState): void {
+    const button = this.actions.querySelector<HTMLButtonElement>('.ws-cell__action[data-ws-affordance="take_control"]');
+    if (!button) return;
+    if (state.status === "pending") {
+      button.disabled = true;
+      button.textContent = "Taking control…";
+      button.dataset.wsTakeoverState = "pending";
+      return;
+    }
+    button.disabled = false;
+    if (state.status === "failed") {
+      const code = boundedUnifiedReason(state.code ?? "takeover_unavailable");
+      button.textContent = `Takeover unavailable · ${code}`;
+      button.dataset.wsTakeoverState = "failed";
+      return;
+    }
+    button.textContent = AFFORDANCE_LABEL.take_control;
+    delete button.dataset.wsTakeoverState;
   }
 
   private action(affordance: PaneAffordance): HTMLElement {

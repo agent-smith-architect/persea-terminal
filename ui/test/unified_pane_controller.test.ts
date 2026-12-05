@@ -352,18 +352,22 @@ const beta = dashboardSession("beta", "scope-b");
 // refusal nor take control back from where the operator moved it.
 for (const [recovering, expected] of [[true, 1], [false, 0]] as const) {
   let attaches = 0;
+  let cancelledTakeovers = 0;
   const detaches: string[] = [];
   const transport = {
     recoveryActive: () => recovering,
     detach: (reason: string) => { detaches.push(reason); },
     attachAgain: () => { attaches += 1; },
   };
-  const fields = { transport, disposed: false, connected: true, resumeOnRestore: false };
+  const page = { cancelPendingTakeover: () => { cancelledTakeovers += 1; } };
+  const fields = { transport, page, operationToken: 0, disposed: false, connected: true, resumeOnRestore: false };
   Object.setPrototypeOf(fields, UnifiedPaneController.prototype);
   const controller = fields as unknown as UnifiedPaneController;
   controller.suspend();
   if (recovering) controller.suspend();
   assert.equal(detaches.join(","), "page_hidden", "idempotent suspend must detach once when already suspended");
+  assert.equal(cancelledTakeovers >= 1, true, "suspend must cancel any pending takeover");
+  assert.equal(fields.operationToken >= 1, true, "suspend must invalidate in-flight operation tokens");
   assert.equal(controller.isSuspended(), recovering, "isSuspended must reflect whether resume will reattach");
   controller.resume();
   controller.resume();

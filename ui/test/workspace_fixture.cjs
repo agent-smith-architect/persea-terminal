@@ -125,6 +125,8 @@ function startWorkspaceFixture(ui, options = {}) {
       rows: 24,
       output: [],              // journal: every LIVE payload, so a reattach replays snapshot+tail
       holdPrepareMs: 0,
+      holdModeMs: 0,
+      holdTakeoverMs: 0,
       holdHandleMs: 0,
       holdAdoptionMs: 0,
       holdLeaseRefusalMs: 0,
@@ -321,11 +323,16 @@ function startWorkspaceFixture(ui, options = {}) {
         if (input.session) {
           const session = state.sessions.get(input.session);
           if (session) {
-            for (const key of ["projection", "detail", "adopted", "foreignHolder", "holdPrepareMs", "holdHandleMs", "holdAdoptionMs", "holdLeaseRefusalMs", "replayFocusReporting", "closeOnAttach", "columns", "rows", "resumeSupported"]) {
+            for (const key of ["projection", "detail", "adopted", "foreignHolder", "holdPrepareMs", "holdModeMs", "holdTakeoverMs", "holdHandleMs", "holdAdoptionMs", "holdLeaseRefusalMs", "replayFocusReporting", "closeOnAttach", "columns", "rows", "resumeSupported"]) {
               if (input[key] !== undefined) session[key] = input[key];
             }
             if (session.foreignHolder && !session.lease) session.lease = { foreign: true };
             if (input.expireBindings) session.bindings.clear();
+            if (input.expireOffers) {
+              for (const [h, entry] of state.offers.entries()) {
+                if (entry.session === session.name) state.offers.delete(h);
+              }
+            }
             if (typeof input.writeLive === "string") writeLive(session, input.writeLive);
             if (typeof input.endLive === "string") {
               // The front's in-band END: the epoch ended, the socket stays open.
@@ -679,6 +686,12 @@ function startWorkspaceFixture(ui, options = {}) {
         if (chargeRateLimit("/api/control-takeovers", session && session.name)) { code(429, "rate_limited"); return; }
         if (!session) { code(410, "takeover_unavailable"); return; }
       }
+      if (session && session.holdTakeoverMs > 0) {
+        const hold = session.holdTakeoverMs;
+        session.holdTakeoverMs = 0;
+        await new Promise((done) => setTimeout(done, hold));
+        if (response.destroyed) return;
+      }
       response.setHeader("Content-Type", "application/json");
       response.writeHead(201);
       response.end(JSON.stringify({ handle: mint("control-takeover", session, "control-takeovers") }));
@@ -974,8 +987,18 @@ function startWorkspaceFixture(ui, options = {}) {
       if (value.type === "MODE_REQUEST") {
         attachment.modeRequests.push(value.mode);
         if (offered.mode === "observe" && value.mode === "CONTROL") { closeWith(1011, "observe_mode"); return; }
-        attachment.mode = value.mode;
-        socket.sendAttachment(frame({ type: "MODE", mode: value.mode }));
+        const grantMode = () => {
+          if (socket.closed) return;
+          attachment.mode = value.mode;
+          socket.sendAttachment(frame({ type: "MODE", mode: value.mode }));
+        };
+        if (session.holdModeMs > 0) {
+          const hold = session.holdModeMs;
+          session.holdModeMs = 0;
+          setTimeout(grantMode, hold);
+        } else {
+          grantMode();
+        }
         return;
       }
       if (value.type === "INPUT") {

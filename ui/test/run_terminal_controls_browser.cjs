@@ -533,6 +533,47 @@ async function main() {
         await page.getByRole("button", { name: "Terminal Keys" }).click();
         await page.locator(".persea-terminal-keys").waitFor({ state: "hidden" });
 
+        // 1b. Stage overlay bounds (grid-row: 4 / 5) & universal toast/pill non-overlap:
+        // notice must never spill into the composer dock (even at 568x320), and
+        // toast must sit cleanly below the active connection pill with 0 px overlap.
+        const overlayBounds = await page.evaluate(() => {
+          const stage = document.querySelector(".persea-unified-stage");
+          const notice = document.querySelector(".persea-unified-notice");
+          const conn = document.querySelector(".persea-unified-connection");
+          const toast = document.querySelector(".persea-unified-toast");
+          if (!stage || !notice || !conn || !toast) return null;
+          const prevNoticeHidden = notice.hidden;
+          const prevConnText = conn.textContent ?? "";
+          const prevToastHidden = toast.hidden;
+          const prevToastText = toast.textContent ?? "";
+          notice.hidden = false;
+          const stageRect = stage.getBoundingClientRect();
+          const noticeRect = notice.getBoundingClientRect();
+          notice.hidden = prevNoticeHidden;
+          conn.textContent = "Reconnecting to session… (attempt 1)";
+          toast.textContent = "Control taken from another window";
+          toast.hidden = false;
+          const connRect = conn.getBoundingClientRect();
+          const toastRect = toast.getBoundingClientRect();
+          toast.hidden = prevToastHidden;
+          toast.textContent = prevToastText;
+          conn.textContent = prevConnText;
+          return {
+            stageBottom: stageRect.bottom,
+            noticeBottom: noticeRect.bottom,
+            noticeTop: noticeRect.top,
+            stageTop: stageRect.top,
+            connBottom: connRect.bottom,
+            connHeight: connRect.height,
+            toastTop: toastRect.top,
+            toastHeight: toastRect.height,
+          };
+        });
+        assert(overlayBounds && overlayBounds.noticeBottom <= overlayBounds.stageBottom + 1 && overlayBounds.noticeTop >= overlayBounds.stageTop - 1,
+          `${shape.name}: failure notice spilled outside row-4 stage bounds: ${JSON.stringify(overlayBounds)}`);
+        assert(overlayBounds.connHeight > 0 && overlayBounds.toastHeight > 0 && overlayBounds.toastTop >= overlayBounds.connBottom - 0.5,
+          `${shape.name}: connection pill and active toast overlapped instead of occupying separate lanes: ${JSON.stringify(overlayBounds)}`);
+
         // 2. Genuine in-sheet layout shift under a held pointer: the press
         // still keeps its release and Keys opens even when the tile moves out
         // from under the stationary pointer.

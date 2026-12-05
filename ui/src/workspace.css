@@ -226,9 +226,12 @@ body.ws-document[data-ws-theme="catppuccin-mocha"] {
 .ws-cell__state { position: absolute; inset: 0; display: flex; flex-direction: column; justify-content: center; gap: .45rem; padding: .85rem 1.05rem; overflow: auto; background: var(--ws-overlay); }
 /* Workspace cells own stopped/displaced recovery actions whenever their state
  * card is showing, so a pane never exposes competing Take control buttons or
- * floating pills behind/above the cell card. */
+ * floating stage pills/notices behind or above the cell card. */
 .ws-cell[data-ws-surface="state"] .ws-cell__mount .persea-unified-notice,
-.ws-cell[data-ws-surface="state"] .ws-cell__mount .persea-unified-connection { display: none; }
+.ws-cell[data-ws-surface="state"] .ws-cell__mount .persea-unified-connection,
+.ws-cell[data-ws-surface="state"] .ws-cell__mount .persea-unified-paused,
+.ws-cell[data-ws-surface="state"] .ws-cell__mount .persea-unified-refusal,
+.ws-cell[data-ws-surface="state"] .ws-cell__mount .persea-unified-toast { display: none; }
 .ws-cell__state[hidden] { display: none; }
 .ws-cell__state-headline { margin: 0; font-size: 1rem; font-weight: 650; color: var(--ws-fg); overflow-wrap: anywhere; }
 .ws-cell__state-detail { margin: 0; max-width: 34rem; font-size: .85rem; line-height: 1.45; color: var(--ws-muted); overflow-wrap: anywhere; }
@@ -243,6 +246,7 @@ body.ws-document[data-ws-theme="catppuccin-mocha"] {
 .ws-cell__notice-detail { flex: 0 1 auto; margin: 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .ws-cell__action { box-sizing: border-box; min-height: 34px; border: 1px solid var(--ws-border-strong); border-radius: .5rem; padding: .35rem .8rem; color: var(--ws-fg); background: var(--ws-chrome); font: inherit; font-size: .85rem; text-decoration: none; cursor: pointer; }
 .ws-cell__action:hover { border-color: var(--ws-accent); }
+.ws-cell__action:disabled { opacity: .65; cursor: progress; }
 .ws-cell__action:focus-visible { outline: 3px solid var(--ws-accent); outline-offset: 2px; }
 
 /* Desktop compaction folds the actual UnifiedTerminalPage toolbar over

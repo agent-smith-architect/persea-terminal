@@ -115,6 +115,70 @@ async function main(): Promise<void> {
     assert(shared.cachedHandleMaxAgeMs() === 0, "1 s server TTL must disable cached handle reuse");
     assert(shared.sourceBindingSkipAfterMs() === 1_000, "1 s server TTL must skip source binding after 1 s");
   }
+  {
+    // Inventory freshness must be measured from request start, treat near-expiry
+    // snapshotExpiresAt (< 1 s) as spent (0 ms, never default 120 s), and enforce
+    // handle freshness inside per-target snapshot reuse.
+    const origNow = Date.now;
+    let fakeNow = 100_000;
+    Date.now = () => fakeNow;
+    try {
+      const { reads, fetch } = heldReads();
+      const shared = new WorkspaceInventory(fetch);
+      const mkInv = (gen: number, extra: Readonly<{ handleTtlSeconds?: number; snapshotExpiresAt?: number }>): DashboardInventory => ({
+        realms: [{
+          name: "local",
+          displayName: "Local",
+          uid: 1000,
+          servers: [{
+            realm: "local",
+            label: "private",
+            status: "ok",
+            canCreate: true,
+            sessions: [
+              { handles: { alias: `a-${gen}`, observe: `o1-${gen}`, control: `c1-${gen}` }, realm: "local", uid: 1000, server: "private", serverStatus: "ok", sessionId: "$1", name: "ws01", width: 80, height: 24, attached: 0, activity: 1, aliases: [], draftScope: "scope-1" },
+              { handles: { alias: `b-${gen}`, observe: `o2-${gen}`, control: `c2-${gen}` }, realm: "local", uid: 1000, server: "private", serverStatus: "ok", sessionId: "$2", name: "ws02", width: 80, height: 24, attached: 0, activity: 1, aliases: [], draftScope: "scope-2" },
+            ],
+          }],
+        }],
+        detachedAliases: [],
+        ...extra,
+      });
+
+      // 4 s handle delivered after 5 s in flight -> already spent on arrival!
+      const pSlow = shared.snapshot(undefined, 0, 0, { incarnationKey: "scope-1", mode: "control" });
+      fakeNow += 5_000;
+      reads[0]!.resolve(mkInv(1, { handleTtlSeconds: 4 }));
+      await pSlow;
+      assert(shared.latestAgeMs() === 5_000, `expected age 5000 ms accounting for in-flight latency, got ${shared.latestAgeMs()}`);
+      assert(!shared.isCurrentFreshForHandles(), "4 s handle delivered after 5 s in flight must not be treated as fresh");
+      const pAfterSlow = shared.snapshot(undefined, 0, 0, { incarnationKey: "scope-2", mode: "control" });
+      assert(reads.length === 2, "per-target snapshot reused an expired handle delivered after a slow fetch");
+
+      // Expiry-only fallback with 800 ms remaining must yield 0 ms TTL (not 120 s default).
+      reads[1]!.resolve(mkInv(2, { snapshotExpiresAt: fakeNow + 800 }));
+      await pAfterSlow;
+      assert(shared.handleTtlMs() === 0, `expected 0 ms TTL for 800 ms remaining expiry-only snapshot, got ${shared.handleTtlMs()}`);
+      assert(shared.cachedHandleMaxAgeMs() === 0, "near-expiry snapshot must disable cached handle reuse");
+      assert(!shared.isCurrentFreshForHandles(), "near-expiry snapshot must not be fresh for handles");
+
+      // Fresh 4 s handle reused immediately, then rejected after 30 s even if target handle is unconsumed.
+      const pFresh = shared.snapshot(undefined, 0, 0, { incarnationKey: "scope-1", mode: "control" });
+      assert(reads.length === 3, "near-expiry snapshot did not force a fresh read");
+      reads[2]!.resolve(mkInv(3, { handleTtlSeconds: 4 }));
+      const snap3 = await pFresh;
+      assert(shared.isCurrentFreshForHandles(), "fresh 4 s handle should be reusable immediately");
+      const siblingImmediate = await shared.snapshot(undefined, 0, 0, { incarnationKey: "scope-2", mode: "control" });
+      assert(reads.length === 3 && siblingImmediate === snap3, "immediate sibling should share fresh 4 s snapshot");
+      fakeNow += 30_000;
+      const pAged = shared.snapshot(undefined, 0, 0, { incarnationKey: "scope-2", mode: "control" });
+      assert(reads.length === 4, "30 s aged 4 s-TTL snapshot was reused for an unconsumed handle");
+      reads[3]!.resolve(mkInv(4, { handleTtlSeconds: 120 }));
+      await pAged;
+    } finally {
+      Date.now = origNow;
+    }
+  }
   console.log("workspace inventory read order tests passed");
 }
 

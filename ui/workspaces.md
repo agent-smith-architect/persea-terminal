@@ -165,7 +165,8 @@ trusted **Open workspace** click.
   release control; flipping back paints the buffer at 0 ms with zero
   `"Attaching"` or transient `"Reconnecting…"` flash, opens the resumed
   WebSocket at 0 HTTP round trips whenever fresh presentation inventory already
-  holds an unconsumed handle, and catches up quietly over `persea-resume.` delta
+  holds an unconsumed handle, the CSRF cookie is valid, and terminal writes are
+  drained, and catches up quietly over `persea-resume.` delta
   streaming. Transient reconnects on already-rendered panes keep the terminal
   visible with an out-of-flow floating status pill instead of blanking or
   resizing the pane. Editing the URL hash

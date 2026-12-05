@@ -1,5 +1,5 @@
-import type { UnifiedViewportInsetSource, InsertTextResult, UnifiedTerminalPageOptions } from "./unified_terminal_options";
-export type { UnifiedViewportInsetSource, InsertTextResult, UnifiedTerminalPageOptions } from "./unified_terminal_options";
+import type { UnifiedViewportInsetSource, InsertTextResult, TakeoverUIState, UnifiedTerminalPageOptions } from "./unified_terminal_options";
+export type { UnifiedViewportInsetSource, InsertTextResult, TakeoverUIState, UnifiedTerminalPageOptions } from "./unified_terminal_options";
 import type { WidthRefitResult, WidthRefitAttempt, PendingWidthRefit, UnifiedGeometryAction, UnifiedGeometryAvailabilityCode, UnifiedGeometryAvailability, UnifiedGeometryAvailabilityInput, GeometryFormView } from "./unified_terminal_geometry_types";
 export type { WidthRefitResult, WidthRefitAttempt, UnifiedGeometryAction, UnifiedGeometryAvailabilityCode, UnifiedGeometryAvailability, UnifiedGeometryAvailabilityInput } from "./unified_terminal_geometry_types";
 import type { CopyToClipsResult, UnifiedPopoverOwner, UnifiedExplainerTopic, ScrollAnchor, FontIntent, InputTraceEntry } from "./unified_terminal_state_types";
@@ -485,6 +485,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   private readonly reconnectButton: HTMLButtonElement;
   private takeoverPending = false;
   private firstCommitPublished = false;
+  private sessionCommittedOnce = false;
   // The control grant, mirroring the legacy page: input is refused by the
   // broker until a MODE_REQUEST → MODE(CONTROL) round-trip completes, and the
   // front door turns that refusal into a socket close. sendInput, the composer,
@@ -3911,6 +3912,10 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.prepared = undefined;
     this.committed = false;
     this.controlGranted = false;
+    // Any transport opened after the current session has already committed is
+    // a recovery admission: guard human typing between COMMIT and MODE(CONTROL)
+    // so a dropped prefix can never leave a truncated command tail to execute.
+    if (this.sessionCommittedOnce) this.pauseOnPreControlDrop = true;
     // The ordinary vertical Fit is socket-local and never resent. An explicit
     // width refit is different: transportClosed classified whether this is its
     // typed generation_refit handoff or a terminal/unrelated close, so its
@@ -3961,6 +3966,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       this.autoTakeoverAttempts = 0;
       this.claimIntent = false;
       this.controlLostAt = undefined;
+      this.sessionCommittedOnce = true;
       if (!this.firstCommitPublished) {
         this.firstCommitPublished = true;
         this.options.onFirstCommit?.();
@@ -4099,7 +4105,9 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     const closeClass = classifyUnifiedClose(reason);
     if (closeClass !== "internal") {
       this.admittedViaTakeover = false;
+      this.hideRefusalNotice();
       this.closePresentationOverlays(true);
+      if (this.sessionCommittedOnce) this.pauseOnPreControlDrop = true;
     }
     if (closeClass === "transient" && this.committed && this.options.capabilityMode === "control"
       && this.presented && document.visibilityState === "visible") {
@@ -4511,6 +4519,15 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     }, REFUSAL_NOTICE_MS);
   }
 
+  private hideRefusalNotice(): void {
+    if (this.refusalTimer !== undefined) {
+      clearTimeout(this.refusalTimer);
+      this.refusalTimer = undefined;
+    }
+    this.refusalStrip.hidden = true;
+    this.refusalStrip.textContent = "";
+  }
+
   reconnectStatus(status: ReconnectStatus): void {
     if (this.closed) return;
     // The strip this method writes is one of the dot's three inputs, so the
@@ -4561,6 +4578,14 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
         return;
       case "DETACHED":
         this.endQuietResume(false);
+        if (status.reason === "page_hidden") {
+          // Deliberate suspension (Cool Pool park / bfcache) released our own
+          // lease or abandoned an in-progress reconnect cleanly; never carry
+          // stale auto-takeover eligibility or prior claim intent into restore.
+          this.controlLostAt = undefined;
+          this.claimIntent = false;
+          this.autoTakeoverAttempts = 0;
+        }
         // Either this page asked for the detach (the notice is already up) or
         // the app is unmounting; nothing to render.
         return;
@@ -4589,6 +4614,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.takeControlButton.hidden = !claimable;
     this.takeControlButton.disabled = false;
     this.takeControlButton.textContent = "Take control here";
+    if (!this.takeoverPending) this.emitTakeoverState(Object.freeze({ status: "idle" }));
     const canObserve = claimable && this.watchReadOnlyPolicy !== undefined;
     this.watchReadOnlyLink.hidden = !canObserve;
     if (canObserve && this.watchReadOnlyPolicy) {
@@ -4624,6 +4650,25 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.claimControl(false);
   }
 
+  // Cancels any in-flight takeover claim when the pane suspends or parks so a
+  // delayed takeover reply can never reopen a parked socket in the background.
+  cancelPendingTakeover(): void {
+    if (!this.takeoverPending && !this.takeoverController) return;
+    this.endpointOperation += 1;
+    this.takeoverController?.abort();
+    this.takeoverController = undefined;
+    this.takeoverPending = false;
+    if (!this.closed) {
+      this.takeControlButton.disabled = false;
+      this.takeControlButton.textContent = "Take control here";
+      this.emitTakeoverState(Object.freeze({ status: "idle" }));
+    }
+  }
+
+  private emitTakeoverState(state: TakeoverUIState): void {
+    try { this.options.onTakeoverState?.(state); } catch { /* observation has no product authority */ }
+  }
+
   // The controller calls this inside its one synchronous identity commit,
   // before it opens the target endpoint. It seals A input immediately,
   // cancels A-only takeover work, flushes/rescopes the draft and image
@@ -4639,12 +4684,14 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.claimIntent = true;
     this.controlLostAt = undefined;
     this.closePresentationOverlays();
+    this.hideRefusalNotice();
     this.exitSelectMode();
     this.readerSplit.reset();
     this.endpointOperation += 1;
     this.takeoverController?.abort();
     this.takeoverController = undefined;
     this.takeoverPending = false;
+    this.emitTakeoverState(Object.freeze({ status: "idle" }));
     this.sessionName = value.sessionName;
     this.sessionAlias = value.aliasLabel;
     this.aliasEditing = false;
@@ -4661,6 +4708,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.composer?.rescope(value.composerStorageScope, value.stageImage);
     this.prepared = undefined;
     this.committed = false;
+    this.sessionCommittedOnce = false;
     this.controlGranted = false;
     // Catch-up failures describe the previous session's history, and so does
     // a typing pause: the typing it reported was lost in that session.
@@ -4729,6 +4777,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     } else {
       this.takeControlButton.disabled = true;
       this.takeControlButton.textContent = "Taking control…";
+      this.emitTakeoverState(Object.freeze({ status: "pending" }));
     }
     const controller = new AbortController();
     const operation = this.endpointOperation;
@@ -4738,6 +4787,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       this.takeoverController = undefined;
       this.takeoverPending = false;
       if (this.closed) return;
+      this.emitTakeoverState(Object.freeze({ status: "idle" }));
       this.hideFailureNotice();
       // The COMMIT this claim leads to displaced whoever held the lease.
       this.admittedViaTakeover = true;
@@ -4751,11 +4801,13 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       if (auto) {
         // The automatic claim could not be made; offer the manual affordance
         // rather than loop or dead-end silently.
+        this.emitTakeoverState(Object.freeze({ status: "idle" }));
         this.connectionStatus.textContent = "";
         this.showFailureNotice("lease_held");
       } else {
         this.takeControlButton.textContent = `Takeover unavailable · ${code}`;
         this.takeControlButton.disabled = false;
+        this.emitTakeoverState(Object.freeze({ status: "failed", code }));
       }
     });
   }
@@ -4770,6 +4822,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     // closed; disclosure cleanup must run before the page becomes unavailable.
     this.closePresentationOverlays();
     this.closed = true;
+    this.hideRefusalNotice();
     this.discardBacklogCoalesce();
     window.clearTimeout(this.historyNoticeTimer);
     this.historyNoticeTimer = undefined;
@@ -6974,11 +7027,12 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
 	  // before the restored socket reaches COMMIT. Pause typing on the first
 	  // user keystroke dropped during catch-up so subsequent characters typed
 	  // after Control arrives cannot send a truncated command silently.
-	  if (userInitiated && this.firstCommitPublished && this.noticePanel.hidden) this.pauseTyping();
+	  if (userInitiated && this.sessionCommittedOnce && this.noticePanel.hidden) this.pauseTyping();
 	  return;
 	}
 	if (!this.controlGranted) {
-	  if (userInitiated && this.pauseOnPreControlDrop) {
+	  if (!userInitiated) return;
+	  if (this.pauseOnPreControlDrop) {
 	    this.pauseTyping();
 	    return;
 	  }

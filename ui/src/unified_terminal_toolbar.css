@@ -302,14 +302,14 @@ button[data-copy-state="failed"] {
      header width minus leading indicator/grip and trailing maximize gutters.
      Non-live panes keep their outer header text readable without an active
      toolbar competing for room. */
-  .ws-cell[data-ws-state="live"] .ws-cell__header {
+  .ws-cell[data-ws-surface="live"] .ws-cell__header {
     box-sizing: border-box;
     height: var(--ws-pane-bar-h, 32px);
     min-height: var(--ws-pane-bar-h, 32px);
     padding: 0 0.35rem 0 0.45rem;
   }
-  .ws-cell[data-ws-state="live"] .ws-cell__mount .persea-unified-terminal .persea-unified-toolbar,
-  .ws-cell[data-ws-state="live"] .ws-cell__mount .persea-unified-terminal[data-theme] .persea-unified-toolbar {
+  .ws-cell[data-ws-surface="live"] .ws-cell__mount .persea-unified-terminal .persea-unified-toolbar,
+  .ws-cell[data-ws-surface="live"] .ws-cell__mount .persea-unified-terminal[data-theme] .persea-unified-toolbar {
     left: var(--ws-pane-lead, 1.25rem);
     right: var(--ws-pane-trail, 0.25rem);
     width: auto;

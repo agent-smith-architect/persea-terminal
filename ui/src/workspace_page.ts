@@ -19,7 +19,7 @@
 import { installTapFeedback } from "./tap_feedback";
 import { boundedFetch, RequestTimeoutError } from "./bounded_fetch";
 import "./workspace_page.css";
-import { refreshCSRFToken } from "./csrf_refresh";
+import { csrfTokenOrRefresh, refreshCSRFToken } from "./csrf_refresh";
 import { authorityFromDraftScope, filterSessionList, resolveDraftScope, unifiedBlockedMessage, unifiedTerminalURL, type DashboardInventory, type DashboardSession, type HistoryChoice } from "./dashboard";
 import { outputFreshness, type OutputFreshness } from "./session_switcher";
 import { ADOPTION_HISTORY_ROWS, readScrollbackRows, readTerminalScrollbackRows } from "./scrollback_preferences";
@@ -224,12 +224,12 @@ export class WorkspaceInventory {
 
   constructor(
     private readonly fetch: (signal: AbortSignal) => Promise<DashboardInventory> = fetchInventory,
-    initial?: Readonly<{ readOrder: number; inventory: DashboardInventory }>,
+    initial?: Readonly<{ readOrder: number; inventory: DashboardInventory; fetchedAtMs?: number }>,
   ) {
     if (initial) {
       this.generation = 1;
       this.current = Object.freeze({ generation: 1, readOrder: initial.readOrder, inventory: initial.inventory });
-      this.currentFetchedAtMs = Date.now();
+      this.currentFetchedAtMs = initial.fetchedAtMs ?? Date.now();
     }
   }
 
@@ -244,7 +244,8 @@ export class WorkspaceInventory {
     }
     if (inv?.snapshotExpiresAt !== undefined && this.currentFetchedAtMs > 0) {
       const derived = inv.snapshotExpiresAt - this.currentFetchedAtMs;
-      if (derived >= 1_000 && derived <= 3_600_000) return derived;
+      if (derived < 1_000) return 0;
+      return Math.min(3_600_000, derived);
     }
     return DEFAULT_HANDLE_TTL_MS;
   }
@@ -253,6 +254,19 @@ export class WorkspaceInventory {
     const ttl = this.handleTtlMs();
     if (ttl <= 2_000) return 0;
     return Math.min(CACHED_HANDLE_REUSE_CAP_MS, Math.floor(ttl * 0.5));
+  }
+
+  isCurrentFreshForHandles(): boolean {
+    if (!this.current) return false;
+    const maxAge = this.cachedHandleMaxAgeMs();
+    if (maxAge <= 0) return false;
+    const now = Date.now();
+    if (Math.max(0, now - this.currentFetchedAtMs) >= maxAge) return false;
+    const inv = this.current.inventory;
+    if (inv.handleTtlSeconds === undefined && inv.snapshotExpiresAt !== undefined && inv.snapshotExpiresAt - now < 1_000) {
+      return false;
+    }
+    return true;
   }
 
   sourceBindingSkipAfterMs(): number {
@@ -277,9 +291,9 @@ export class WorkspaceInventory {
   }
 
   // Panes share one read at a time. A caller that needs a read started after
-  // readAfter (an alias save) neither reuses an older snapshot nor joins an
-  // older read; it starts a new one, and the older read still serves its
-  // other callers.
+  // readAfter (an alias save or broker-restart recovery) neither reuses an
+  // older snapshot nor joins an older read; it starts a new one, and the older
+  // read still serves its other callers.
   snapshot(
     signal: AbortSignal | undefined,
     newerThan: number,
@@ -288,12 +302,14 @@ export class WorkspaceInventory {
   ): Promise<InventorySnapshot> {
     if (this.current && this.current.generation > newerThan && this.current.readOrder > readAfter) {
       if (target) {
-        const resolved = resolveDraftScope(this.current.inventory, target.incarnationKey);
-        const targetHandle = resolved.kind === "found" ? resolved.session.handles[target.mode] : undefined;
-        const reusable = targetHandle !== undefined
-          ? !this.consumedHandles.has(targetHandle)
-          : this.current.generation > this.handleConsumedGeneration;
-        if (reusable) return this.detachable(Promise.resolve(this.current), signal);
+        if (this.isCurrentFreshForHandles()) {
+          const resolved = resolveDraftScope(this.current.inventory, target.incarnationKey);
+          const targetHandle = resolved.kind === "found" ? resolved.session.handles[target.mode] : undefined;
+          const reusable = targetHandle !== undefined
+            ? !this.consumedHandles.has(targetHandle)
+            : this.current.generation > this.handleConsumedGeneration;
+          if (reusable) return this.detachable(Promise.resolve(this.current), signal);
+        }
       } else if (this.current.generation > this.handleConsumedGeneration) {
         return this.detachable(Promise.resolve(this.current), signal);
       }
@@ -301,6 +317,7 @@ export class WorkspaceInventory {
     if (!this.inflight || this.inflight.readOrder <= readAfter) {
       this.requests += 1;
       const readOrder = nextInventoryReadOrder();
+      const startedAtMs = Date.now();
       const shared = new AbortController();
       const promise: Promise<InventorySnapshot> = this.fetch(shared.signal).then((inventory) => {
         // A read that started earlier never replaces a later read's result;
@@ -308,7 +325,7 @@ export class WorkspaceInventory {
         if (!this.current || readOrder > this.current.readOrder) {
           this.consumedHandles.clear();
           this.current = Object.freeze({ generation: ++this.generation, readOrder, inventory });
-          this.currentFetchedAtMs = Date.now();
+          this.currentFetchedAtMs = startedAtMs;
         }
         return this.current;
       }).finally(() => { if (this.inflight?.promise === promise) this.inflight = undefined; });
@@ -741,7 +758,6 @@ type PaneRuntime = {
   columns: number;
   rows: number;
   live: boolean;
-  resumingFromPool?: boolean;
   adoptAttempts: number;
   lastClose?: string;
   transportGeneration: number;
@@ -838,6 +854,7 @@ export class WorkspacePage {
   private designated?: string;
   private opened = false;
   private torndown = false;
+  private suspendedAt?: number;
   // ONE snippets/clips service for the whole workspace document (clipboard): six
   // panes subscribe to it and share its single poll loop, and each pane's own
   // controller is what routes a snippet action to that pane's terminal.
@@ -2799,27 +2816,22 @@ export class WorkspacePage {
       && pane.committedIncarnation === pane.identity.incarnationKey;
   }
 
-  private resumePooledPane(pane: PaneRuntime, parkedAt?: number): void {
+  private resumePooledPane(pane: PaneRuntime, parkedAt?: number, batchReadAfter?: () => number): void {
     if (!pane.controller) return;
     pane.controller.setPresented(true);
     if (!pane.controller.isSuspended()) return;
     const retained = this.hasRetainedSurface(pane);
-    pane.resumingFromPool = retained;
     pane.cell.setRetainedSurface(retained);
-    if (retained) {
-      const cols = pane.columns > 0 ? pane.columns : 80;
-      const rows = pane.rows > 0 ? pane.rows : 24;
-      pane.cell.setState(Object.freeze({ kind: "live" as const, columns: cols, rows, ...(pane.projectionDetail ? { detail: pane.projectionDetail } : {}) }));
-    } else {
-      pane.cell.setState(Object.freeze({ kind: "connecting" as const, ...(pane.projectionDetail ? { detail: pane.projectionDetail } : {}) }));
-    }
+    // Stay honestly connecting until COMMIT so the header picker never shows a
+    // green live dot before admission, while data-ws-surface="live" keeps the
+    // retained terminal and folded toolbar visible with zero blanking.
+    pane.cell.setState(Object.freeze({ kind: "connecting" as const, ...(pane.projectionDetail ? { detail: pane.projectionDetail } : {}) }));
     // 0-HTTP-RTT fast path: if periodic presentation refresh already holds a
     // fresh, unconsumed control handle for this exact incarnation and xterm has
     // no queued writes ahead of resumePoint, enter attempt 1 at t=0 with
     // persea-resume. delta streaming (and single-flight CSRF refresh if needed).
     const cached = this.inventory.latest();
-    const cachedMaxAge = this.inventory.cachedHandleMaxAgeMs();
-    if (pane.identity && pane.controller.canResumeDirectly() && cached && cachedMaxAge > 0 && this.inventory.latestAgeMs() < cachedMaxAge) {
+    if (pane.identity && pane.controller.canResumeDirectly() && cached && this.inventory.isCurrentFreshForHandles()) {
       const resolved = resolveLeaf(cached, pane.identity.selector);
       if (
         resolved.kind === "resolved"
@@ -2835,9 +2847,11 @@ export class WorkspacePage {
     }
     const skipSourceRemint = parkedAt !== undefined && Date.now() - parkedAt >= this.inventory.sourceBindingSkipAfterMs();
     const minInventoryGeneration = cached?.generation;
+    const minInventoryReadOrder = batchReadAfter ? batchReadAfter() : nextInventoryReadOrder();
     pane.controller.resume({
       quiet: retained,
       skipSourceRemint,
+      minInventoryReadOrder,
       ...(minInventoryGeneration !== undefined ? { minInventoryGeneration } : {}),
     });
   }
@@ -2974,7 +2988,6 @@ export class WorkspacePage {
         pane.controller.setPresented(false);
         pane.controller.suspend();
         pane.live = false;
-        pane.resumingFromPool = false;
         if (view.parkCell(oldKey, poolKey)) {
           this.parkedPanes.set(poolKey, {
             poolKey,
@@ -3032,18 +3045,18 @@ export class WorkspacePage {
     this.upsertWorkspaceRecord(target);
     this.win.document.title = `${target.name} · Persea Terminal`;
     this.updateWorkspaceLocation(target.name, "push");
+    let switchBatchReadAfter: number | undefined;
+    const sharedBatchReadAfter = (): number => (switchBatchReadAfter ??= nextInventoryReadOrder());
     for (const { pane, parkedAt } of restoredPooledPanes) {
       try {
-        this.resumePooledPane(pane, parkedAt);
+        this.resumePooledPane(pane, parkedAt, sharedBatchReadAfter);
       } catch {
-        pane.resumingFromPool = false;
         pane.cell.setState(Object.freeze({ kind: "failed", reason: "attach_failed" }));
       }
     }
 
     // Reserve every unmatched cold destination slot synchronously before async attach.
-    const cachedMaxAge = this.inventory.cachedHandleMaxAgeMs();
-    const freshCached = cachedSnapshot && cachedMaxAge > 0 && this.inventory.latestAgeMs() < cachedMaxAge
+    const freshCached = cachedSnapshot && this.inventory.isCurrentFreshForHandles()
       ? cachedSnapshot
       : undefined;
     const newTargets: Array<{ entry: LeafEntry; pane: PaneRuntime }> = [];
@@ -3358,7 +3371,23 @@ export class WorkspacePage {
       if (!adopted || pane.controller !== undefined || !this.paneIsActive(pane, navGen)) return;
     }
     if (pane.controller !== undefined || !this.paneIsActive(pane, navGen)) return;
-    this.mountController(entry.key, pane, resolution);
+    const tokenOrPromise = csrfTokenOrRefresh();
+    let initialCSRF: string;
+    if (typeof tokenOrPromise === "string") {
+      initialCSRF = tokenOrPromise;
+    } else {
+      try {
+        initialCSRF = await tokenOrPromise;
+      } catch {
+        if (pane.controller === undefined && this.paneIsActive(pane, navGen)) {
+          pane.cell.setState(Object.freeze({ kind: "failed", reason: "attach_failed" }));
+          this.renderPanePicker();
+        }
+        return;
+      }
+      if (pane.controller !== undefined || !this.paneIsActive(pane, navGen)) return;
+    }
+    this.mountController(entry.key, pane, resolution, initialCSRF);
   }
 
   // Adoption is the one pre-attach mutation a leaf may perform, and it is per
@@ -3439,7 +3468,6 @@ export class WorkspacePage {
       onIdentityReplaced: (next: ResolvedPaneIdentity) => {
         pane.identity = next;
         pane.committedIncarnation = undefined;
-        pane.resumingFromPool = false;
         pane.cell.setRetainedSurface(false);
         if (this.isScratch()) this.reconcileScratchSwitchedPane(pane, next);
         this.designated = pane.cell.key;
@@ -3456,7 +3484,7 @@ export class WorkspacePage {
         openTransport: (generation: number) => {
           pane.transportGeneration = generation;
           pane.live = false;
-          if (!pane.resumingFromPool) connecting();
+          connecting();
         },
         frame: (_generation: number, frame, verdict) => {
           if (verdict !== "ENQUEUED") return;
@@ -3465,13 +3493,11 @@ export class WorkspacePage {
             pane.rows = frame.rows;
             if (pane.live) live();
           } else if (frame.type === "COMMIT") {
-            pane.resumingFromPool = false;
             pane.live = true;
             pane.committedIncarnation = pane.identity?.incarnationKey;
             pane.cell.setRetainedSurface(this.hasRetainedSurface(pane));
             live();
           } else if (frame.type === "END") {
-            pane.resumingFromPool = false;
             pane.live = false;
             pane.lastClose = frame.reason ?? "attachment_failed";
             pane.cell.setState(paneStateFromClose(frame.reason ?? "attachment_failed"));
@@ -3483,25 +3509,25 @@ export class WorkspacePage {
           pane.live = false;
           pane.lastClose = reason;
           if (isParked && classifyUnifiedClose(reason) === "internal") return;
-          pane.resumingFromPool = false;
           pane.cell.setState(paneStateFromClose(reason));
           if (!isParked) this.renderPanePicker();
         },
         reconnectStatus: (status) => {
           if (this.panes.get(pane.cell.key) !== pane) return;
           if (status.state === "OFFLINE") {
-            pane.resumingFromPool = false;
             pane.cell.setState(Object.freeze({ kind: "failed", reason: "reconnect_offline" }));
           }
           if (status.state === "DETACHED" && status.reason !== undefined && classifyUnifiedClose(status.reason) === "reattach") {
-            pane.resumingFromPool = false;
             pane.cell.setState(Object.freeze({ kind: "failed", reason: status.reason }));
           }
           if (status.state === "EXHAUSTED") {
-            pane.resumingFromPool = false;
             pane.cell.setState(Object.freeze({ kind: "failed", reason: status.reason ?? "reconnect_exhausted" }));
           }
           this.renderPanePicker();
+        },
+        takeoverState: (state) => {
+          if (this.panes.get(pane.cell.key) !== pane) return;
+          pane.cell.setTakeoverStatus(state);
         },
         projectionDetail: (detail) => {
           pane.projectionDetail = detail;
@@ -3543,7 +3569,7 @@ export class WorkspacePage {
     this.persistScratchIfActive(replaced.value);
   }
 
-  private mountController(_key: string, pane: PaneRuntime, resolution: Extract<LeafResolution, { kind: "resolved" }>): void {
+  private mountController(_key: string, pane: PaneRuntime, resolution: Extract<LeafResolution, { kind: "resolved" }>, initialCSRF?: string): void {
     const { session, identity } = resolution;
     const { styleNonce } = this.options;
     const historyRows = readTerminalScrollbackRows(identity.incarnationKey, this.options.historyRows);
@@ -3554,6 +3580,7 @@ export class WorkspacePage {
     const controller = new UnifiedPaneController({
       root: pane.cell.mount, styleNonce, capabilityMode: "control", engine: "unified-dev", historyRows,
       initialHandle: session.handles.control,
+      ...(initialCSRF !== undefined ? { initialCSRF } : {}),
       incarnationKey: identity.incarnationKey,
       initialIdentity: identity,
       initialSnapshotGeneration: resolution.snapshotGeneration,
@@ -3607,7 +3634,6 @@ export class WorkspacePage {
         pane.identity = undefined;
         pane.committedIncarnation = undefined;
         pane.live = false;
-        pane.resumingFromPool = false;
         pane.cell.setRetainedSurface(false);
         pane.cell.setState(Object.freeze({ kind: "resolving" }));
         this.renderPanePicker();
@@ -4877,6 +4903,7 @@ export class WorkspacePage {
     // target tree BEFORE checking cap so they reuse their exact cell and buffer.
     const cachedSnapshot = this.inventory.latest();
     const claimedPool = new Set<string>();
+    const restoredPooledPanes: Array<{ pane: PaneRuntime; parkedAt: number }> = [];
     for (const entry of verdict.value) {
       if (this.panes.has(entry.key)) continue;
       const resolved = cachedSnapshot ? resolveLeaf(cachedSnapshot, entry.leaf.session) : undefined;
@@ -4896,7 +4923,7 @@ export class WorkspacePage {
       const pane = matched.pane;
       pane.leaf = entry.leaf;
       this.panes.set(entry.key, pane);
-      this.resumePooledPane(pane, matched.lastUsedAt);
+      restoredPooledPanes.push({ pane, parkedAt: matched.lastUsedAt });
     }
 
     // Park removed live panes as hidden Undo tombstones (up to the strict
@@ -4929,6 +4956,15 @@ export class WorkspacePage {
     this.workingTree = tree;
     this.persistScratchIfActive(tree);
     this.updateViewPreservingScroll(tree);
+    let treeBatchReadAfter: number | undefined;
+    const sharedTreeBatchReadAfter = (): number => (treeBatchReadAfter ??= nextInventoryReadOrder());
+    for (const { pane, parkedAt } of restoredPooledPanes) {
+      try {
+        this.resumePooledPane(pane, parkedAt, sharedTreeBatchReadAfter);
+      } catch {
+        pane.cell.setState(Object.freeze({ kind: "failed", reason: "attach_failed" }));
+      }
+    }
     const addedTargets: Array<{ entry: LeafEntry; pane: PaneRuntime }> = [];
     for (const entry of verdict.value) {
       const existing = this.panes.get(entry.key);
@@ -4968,10 +5004,8 @@ export class WorkspacePage {
   private async attachAddedEntries(targets: readonly Readonly<{ entry: LeafEntry; pane: PaneRuntime }>[], navGen: number): Promise<void> {
     if (targets.length === 0 || this.torndown || navGen !== this.navigationGeneration) return;
     const cached = this.inventory.latest();
-    const cachedMaxAge = this.inventory.cachedHandleMaxAgeMs();
     const canReuseCached = cached !== undefined
-      && cachedMaxAge > 0
-      && this.inventory.latestAgeMs() < cachedMaxAge
+      && this.inventory.isCurrentFreshForHandles()
       && targets.every(({ entry }) => {
         const resolved = resolveLeaf(cached, entry.leaf.session);
         if (resolved.kind !== "resolved") return false;
@@ -5016,13 +5050,35 @@ export class WorkspacePage {
 
   private suspend(): void {
     if (this.torndown) return;
+    this.suspendedAt = Date.now();
     this.flushParkedPanes();
     for (const pane of this.panes.values()) pane.controller?.suspend();
   }
 
   private resume(): void {
     if (this.torndown) return;
-    for (const pane of this.panes.values()) pane.controller?.resume({ quiet: true });
+    const parkedAt = this.suspendedAt;
+    this.suspendedAt = undefined;
+    const skipSourceRemint = parkedAt !== undefined && Date.now() - parkedAt >= this.inventory.sourceBindingSkipAfterMs();
+    const cached = this.inventory.latest();
+    const minInventoryGeneration = cached?.generation;
+    let batchReadAfter: number | undefined;
+    let resumedAny = false;
+    for (const pane of this.panes.values()) {
+      if (!pane.controller || !pane.controller.isSuspended()) continue;
+      resumedAny = true;
+      const retained = this.hasRetainedSurface(pane);
+      pane.cell.setRetainedSurface(retained);
+      pane.cell.setState(Object.freeze({ kind: "connecting" as const, ...(pane.projectionDetail ? { detail: pane.projectionDetail } : {}) }));
+      batchReadAfter ??= nextInventoryReadOrder();
+      pane.controller.resume({
+        quiet: retained,
+        skipSourceRemint,
+        minInventoryReadOrder: batchReadAfter,
+        ...(minInventoryGeneration !== undefined ? { minInventoryGeneration } : {}),
+      });
+    }
+    if (resumedAny) this.renderPanePicker();
   }
 
   private ensureFileDrawer(): FilePreviewDrawer | undefined {
