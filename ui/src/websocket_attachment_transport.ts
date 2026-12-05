@@ -312,6 +312,9 @@ export class WebSocketAttachmentTransport implements AttachmentPagePort {
     if (socket.readyState !== SOCKET_OPEN) {
       return this.closeCurrent(socket, generation, "transport_send_unavailable", true) ? "TRANSPORT_LOST" : "CLOSED";
     }
+    if (validated.type === "INPUT" && !this.flushFlowBeforeControlSend(socket, generation)) {
+      return this.retryDisabled ? "CLOSED" : "TRANSPORT_LOST";
+    }
     const bytes = new TextEncoder().encode(payload).byteLength;
     if (socket.bufferedAmount > MAX_ATTACHMENT_WIRE_BYTES - bytes) return "SATURATED";
     try { socket.send(payload); } catch {
@@ -327,12 +330,23 @@ export class WebSocketAttachmentTransport implements AttachmentPagePort {
     if (socket.readyState !== SOCKET_OPEN) {
       return this.closeCurrent(socket, generation, "transport_send_unavailable", true) ? "TRANSPORT_LOST" : "CLOSED";
     }
+    if (!this.flushFlowBeforeControlSend(socket, generation)) {
+      return this.retryDisabled ? "CLOSED" : "TRANSPORT_LOST";
+    }
     const bytes = new TextEncoder().encode(TRANSPORT_INPUT_RESUME_REQUEST).byteLength;
     if (socket.bufferedAmount > MAX_ATTACHMENT_WIRE_BYTES - bytes) return "SATURATED";
     try { socket.send(TRANSPORT_INPUT_RESUME_REQUEST); } catch {
       return this.closeCurrent(socket, generation, "transport_send_failed", true) ? "TRANSPORT_LOST" : "CLOSED";
     }
     return "ACCEPTED";
+  }
+
+  private flushFlowBeforeControlSend(socket: AttachmentWebSocket, generation: number): boolean {
+    const flow = this.activeFlow;
+    if (flow && flow.socket === socket && flow.generation === generation) {
+      flow.acks.flush();
+    }
+    return this.socket === socket && generation === this.generation && socket.readyState === SOCKET_OPEN;
   }
 
   finalize(intent: FinalizeIntent): void {

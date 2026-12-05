@@ -21,7 +21,7 @@ import {
   LivenessWorkerTimerPool, TRANSPORT_LIVENESS_PREFIX, decodeServerLivenessFrame, encodeBrowserLivenessPing, resolveLivenessWorkerURL,
   type TransportLivenessRuntime,
 } from "../src/transport_liveness";
-import { TRANSPORT_FLOW_PREFIX } from "../src/transport_flow";
+import { FlowAcknowledger, TRANSPORT_FLOW_PREFIX } from "../src/transport_flow";
 import { TRANSPORT_INPUT_RESUME_REQUEST, decodeServerInputResumeFrame, type InputResumeOutcome } from "../src/input_results";
 import { parseCSRFCookie, refreshCSRFToken } from "../src/csrf_refresh";
 import { classifyUnifiedClose } from "../src/unified_close_policy";
@@ -2547,6 +2547,70 @@ test("input_resume_wire_codec_and_transport_relay", () => {
   equal(outcomes.join(","), "still_paused,resumed", "server resume replies did not reach sink in order");
   sockets[0].emit("message", { data: "PERSEA-INPUT-RESUME/1 GARBAGE" });
   equal(closes.join(","), "input_protocol", "malformed resume reply must close with input_protocol");
+  transport.detach();
+});
+
+test("flow_ack_flushes_synchronously_before_input_and_resume_request", async () => {
+  // FlowAcknowledger.flush() must deliver a microtask-queued ACK immediately
+  // and remain idempotent when the scheduled microtask subsequently fires.
+  const acks: string[] = [];
+  const microtasks: Array<() => void> = [];
+  const flow = new FlowAcknowledger((payload) => { acks.push(payload); return true; }, (cb) => { microtasks.push(cb); });
+  const seq1 = flow.receive();
+  flow.consume(seq1);
+  equal(acks.length, 0, "consume should coalesce into scheduled callback before flush");
+  flow.flush();
+  equal(acks.join(","), "PERSEA-FLOW/1 ACK 1", "flush must send consumed ACK synchronously");
+  while (microtasks.length > 0) microtasks.shift()!();
+  equal(acks.join(","), "PERSEA-FLOW/1 ACK 1", "scheduled microtask after flush must not double-send");
+
+  // WebSocketAttachmentTransport must flush any consumed-but-unflushed flow
+  // ACK synchronously ahead of both INPUT and PERSEA-INPUT-RESUME/1 REQUEST so
+  // neither frame can leapfrog its consumption receipt on the wire.
+  const sockets: TransportFakeSocket[] = [];
+  const fakeLiveness: TransportLivenessRuntime = {
+    now: () => 0,
+    wallNow: () => 0,
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+    subscribeWake: () => () => {},
+  };
+  const transport = new WebSocketAttachmentTransport(
+    "ws://example.test/ws", () => {
+      const socket = new TransportFakeSocket(1);
+      sockets.push(socket);
+      return socket as unknown as AttachmentWebSocket;
+    }, ["persea-handle.h"], undefined, undefined, undefined, fakeLiveness, () => "0123456789abcdef0123456789abcdef",
+  );
+  transport.bind({
+    openTransport: () => {},
+    receiveDecoded: () => "ENQUEUED",
+    afterConsumed: (_generation, done) => { done(); },
+    transportClosed: () => {},
+  });
+  const gen = transport.connect();
+  sockets[0].emit("open", {});
+  sockets[0].sent.length = 0;
+
+  // Incoming attachment frame triggers synchronous afterConsumed -> microtask
+  // ACK. Sending INPUT in the same synchronous turn must flush ACK 1 first.
+  sockets[0].emit("message", { data: encodeServerFrame({ type: "COMMIT", version: 1, source: "src-1", epoch: 1n, cut: 1n }) });
+  equal(
+    transport.trySend(gen, { type: "INPUT", version: 1, source: "src-1", epoch: 1n, data: new TextEncoder().encode("a") }),
+    "ACCEPTED",
+    "INPUT send should succeed",
+  );
+  equal(sockets[0].sent[0], "PERSEA-FLOW/1 ACK 1", "ACK 1 must precede INPUT on the wire");
+  assert(sockets[0].sent[1]?.includes('"type":"INPUT"'), `expected INPUT after ACK 1, got ${JSON.stringify(sockets[0].sent)}`);
+
+  // Same invariant for PERSEA-INPUT-RESUME/1 REQUEST.
+  sockets[0].sent.length = 0;
+  sockets[0].emit("message", { data: encodeServerFrame({ type: "MODE", version: 1, source: "src-1", epoch: 1n, mode: "CONTROL" }) });
+  equal(transport.requestInputResume(gen), "ACCEPTED", "requestInputResume should succeed");
+  equal(sockets[0].sent[0], "PERSEA-FLOW/1 ACK 2", "ACK 2 must precede PERSEA-INPUT-RESUME/1 REQUEST on the wire");
+  equal(sockets[0].sent[1], TRANSPORT_INPUT_RESUME_REQUEST, "resume request must follow ACK 2");
+  await Promise.resolve();
+  equal(sockets[0].sent.length, 2, "microtask turn must not duplicate already-flushed ACK");
   transport.detach();
 });
 

@@ -559,7 +559,8 @@ async function main(): Promise<void> {
       const notice = document.querySelector<HTMLElement>(".persea-unified-paused");
       const resume = notice?.querySelector<HTMLElement>(".persea-unified-paused__resume");
       return !!notice && !notice.hidden && getComputedStyle(notice).display !== "none" && !!resume && resume.getClientRects().length > 0
-        && notice.querySelector(".persea-unified-paused__message")?.textContent === "Catching up — what you typed was not sent (input_paused)";
+        && notice.dataset.refusalCode === "input_paused"
+        && notice.querySelector(".persea-unified-paused__message")?.textContent === "Catching up — what you typed was not sent";
     });
     const caughtUp = async () => steadyIn((await pageState()).rows) + 25 >= steadyIn(capture());
     // Resume typing once the broker must admit the next key. Its quiet period
@@ -599,7 +600,8 @@ async function main(): Promise<void> {
             await until(`${stage}: dropped key paused typing`, () => page.evaluate(() => {
               const notice = document.querySelector<HTMLElement>(".persea-unified-paused");
               return !!notice && !notice.hidden
-                && notice.querySelector(".persea-unified-paused__message")?.textContent === "Catching up — what you typed was not sent (input_paused)";
+                && notice.dataset.refusalCode === "input_paused"
+                && notice.querySelector(".persea-unified-paused__message")?.textContent === "Catching up — what you typed was not sent";
             }), 2_000);
           } else {
             await until(`${stage}: dropped key explained`, () => page.evaluate(() => document.querySelector(".persea-unified-refusal:not([hidden])")?.textContent === "Input not sent — history is still loading"), 2_000);

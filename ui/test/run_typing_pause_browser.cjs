@@ -15,7 +15,7 @@ const MODULE = process.env.PERSEA_PLAYWRIGHT_MODULE || require.resolve("playwrig
 const EVIDENCE = path.resolve(process.env.PERSEA_TYPING_PAUSE_EVIDENCE_DIR || path.join(process.env.TMPDIR || "/tmp", `persea-typing_pause-${ENGINE}`));
 const NONCE = "AAAAAAAAAAAAAAAAAAAAAA";
 const CSP = `default-src 'self'; script-src 'self' 'nonce-${NONCE}'; style-src 'self' 'nonce-${NONCE}'; connect-src 'self'; img-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'`;
-const PAUSED_MESSAGE = "Catching up — what you typed was not sent (input_paused)";
+const PAUSED_MESSAGE = "Catching up — what you typed was not sent";
 const PAUSED_REASON = "Typing is paused. Press Resume typing first.";
 // The passing-notice lifetime, read from the source so the check cannot drift.
 const REFUSAL_NOTICE_MS = Number(fs.readFileSync(path.join(UI, "src/unified_refusal_notice.ts"), "utf8").match(/REFUSAL_NOTICE_MS = ([\d_]+);/)[1].replaceAll("_", ""));
@@ -124,6 +124,7 @@ async function main() {
       const expectPaused = (value, label) => {
         assert(value.paused.shown && value.paused.hidden === false, `${shape.name}: ${label}: the paused notice is not shown: ${JSON.stringify(value.paused)}`);
         assert(value.paused.message === PAUSED_MESSAGE, `${shape.name}: ${label}: paused message ${JSON.stringify(value.paused.message)}`);
+        assert(value.paused.refusalCode === "input_paused", `${shape.name}: ${label}: refusalCode ${JSON.stringify(value.paused.refusalCode)}`);
         assert(value.paused.buttonText === "Resume typing" && value.paused.buttonType === "button", `${shape.name}: ${label}: Resume button ${JSON.stringify(value.paused.buttonText)}`);
       };
       // A passing notice shown while paused lands below the paused notice and
@@ -165,7 +166,11 @@ async function main() {
       // message that wraps rather than clips.
       assert(Math.abs(paused.paused.box.top - paused.shell.top - slotTop) < 1, `${shape.name}: the paused notice left the strip's slot: ${JSON.stringify({ box: paused.paused.box, shell: paused.shell, slotTop })}`);
       assert(paused.paused.box.left >= 0 && paused.paused.box.right <= shape.width, `${shape.name}: the paused notice leaves the page: ${JSON.stringify(paused.paused.box)}`);
-      assert(paused.paused.buttonBox.width >= 44 && paused.paused.buttonBox.height >= 44, `${shape.name}: Resume typing is below a 44 px touch target: ${JSON.stringify(paused.paused.buttonBox)}`);
+      if (shape.touch) {
+        assert(paused.paused.buttonBox.width >= 44 && paused.paused.buttonBox.height >= 44, `${shape.name}: Resume typing is below a 44 px touch target: ${JSON.stringify(paused.paused.buttonBox)}`);
+      } else {
+        assert(paused.paused.buttonBox.width >= 44 && paused.paused.buttonBox.height >= 28 && paused.paused.buttonBox.height <= 42, `${shape.name}: desktop Resume typing height out of compact range: ${JSON.stringify(paused.paused.buttonBox)}`);
+      }
       assert(paused.paused.messageClipped === false, `${shape.name}: the paused message is clipped`);
       assert(paused.paused.colors.pointerEvents !== "none", `${shape.name}: the paused notice does not take pointer events`);
       caseEvidence.pausedLayout = { box: paused.paused.box, buttonBox: paused.paused.buttonBox, slotTop };
@@ -557,6 +562,78 @@ async function inputResults(browser, origin) {
   assert(value.composer.draft === "" && !value.composer.restoreShown && !value.composer.status.includes("connection dropped"),
     `Insert pending across a session switch: ${JSON.stringify(value.composer)}`);
   checked.push("session switch"); progress(checked.at(-1));
+
+  // Background-tab timer clamping: WriteBuffer must parse and fire
+  // afterConsumed promptly via MessageChannel even if window.setTimeout is
+  // clamped to 60 s (Chrome/Safari Intensive Wake Up Throttling).
+  await call("reset", "results-throttled", { resumeGate: true });
+  await call("admit");
+  const clamped = await call("testLiveUnderClampedSetTimeout", "BACKGROUND-OUTPUT-OK\r\n");
+  assert(clamped.acked === true && clamped.elapsedMs < 1_000,
+    `WriteBuffer stalled under clamped setTimeout: ${JSON.stringify(clamped)}`);
+  checked.push("clamped setTimeout write"); progress(checked.at(-1));
+
+  // COMMIT -> backlog -> MODE(CONTROL): historical CPR query (\x1b[6n) inside
+  // the backlog must NOT emit a reply onto the live prompt, and backlog + MODE
+  // flow ACKs must run before control is granted (caught_up).
+  await call("reset", "results-backlog", { resumeGate: true });
+  value = await call("admitWithBacklog", "BACKLOG-LINE\x1b[6n\r\n");
+  assert(value.inputs.length === 0, `historical backlog CPR leaked input: ${JSON.stringify(value.inputs)}`);
+  const ackCommitIdx = value.timeline.indexOf("ack:commit");
+  const ackBacklogIdx = value.timeline.indexOf("ack:backlog");
+  const ackModeIdx = value.timeline.indexOf("ack:mode");
+  const caughtUpIdx = value.timeline.indexOf("caught_up");
+  assert(ackCommitIdx >= 0 && ackBacklogIdx > ackCommitIdx && ackModeIdx > ackBacklogIdx && caughtUpIdx > ackModeIdx,
+    `backlog/MODE ACK did not precede control grant: ${JSON.stringify(value.timeline)}`);
+  checked.push("backlog CPR suppression & MODE ACK order"); progress(checked.at(-1));
+
+  // Live automated CPR reply (\x1b[6n) emitted synchronously inside xterm
+  // WriteBuffer must be deferred until after its chunk's afterConsumed ACK
+  // fires, and an input_paused answer to ONLY non-user protocol frames must
+  // never pause operator typing or show the paused banner — instead quietly
+  // sending requestInputResume. Moreover, an in-flight silent resume reply
+  // must NEVER clear a subsequent real human typing pause.
+  await call("clearTimeline");
+  await call("live", "\x1b[6n", "cpr-chunk");
+  await until("deferred live CPR sent", async () => (await state()).inputs.some((item) => /^\x1b\[\d+;\d+R$/.test(item)));
+  value = await state();
+  const cprAckIdx = value.timeline.indexOf("ack:cpr-chunk");
+  const cprInputIdx = value.timeline.findIndex((item) => item.startsWith("input:\x1b[") && item.endsWith("R"));
+  assert(cprAckIdx >= 0 && cprInputIdx > cprAckIdx,
+    `live CPR reply jumped ahead of chunk ACK: ${JSON.stringify(value.timeline)}`);
+  value = await call("refuse", "input_paused");
+  assert(!value.paused.shown && value.paused.hidden === true,
+    `non-user CPR input_paused locked out the operator: ${JSON.stringify(value.paused)}`);
+  assert(value.resumeRequests === 1,
+    `non-user input_paused did not quietly send requestInputResume: ${JSON.stringify({ resumeRequests: value.resumeRequests, timeline: value.timeline })}`);
+  // Before the silent resume reply arrives, real human typing gets refused
+  // with input_paused: the human pause MUST stay latched even when the stale
+  // silent "resumed" reply arrives immediately afterward.
+  await focusTerminal();
+  await page.keyboard.type("z");
+  value = await call("refuse", "input_paused");
+  assert(value.paused.shown && value.paused.hidden === false,
+    `human input_paused did not pause typing: ${JSON.stringify(value.paused)}`);
+  value = await call("sendInputResumeResult", "resumed");
+  assert(value.paused.shown && value.paused.hidden === false,
+    `stale silent resume cleared a real human typing pause: ${JSON.stringify(value.paused)}`);
+  // Only an explicit operator Resume click clears it.
+  await page.getByRole("button", { name: "Resume typing", exact: true }).click();
+  value = await call("sendInputResumeResult", "resumed");
+  assert(!value.paused.shown && value.paused.hidden === true,
+    `explicit Resume typing did not clear the pause: ${JSON.stringify(value.paused)}`);
+  checked.push("automated reply deferral & silent resume"); progress(checked.at(-1));
+
+  // Unanswered non-user focus report at socket close must NOT show the
+  // uncertain-input notice (only unanswered human input should).
+  await call("reset", "results-nonuser-close", { resumeGate: true });
+  await call("admit");
+  await call("live", "\x1b[?1004h");
+  await focusTerminal();
+  await until("focus-in sent", async () => (await state()).inputs.includes("\x1b[I"));
+  value = await call("closeTransport", "transport_error");
+  assert(!value.strip.shown, `unanswered non-user focus-in drew uncertain-input notice: ${JSON.stringify(value.strip)}`);
+  checked.push("non-user close silent"); progress(checked.at(-1));
 
   assert(errors.length === 0, `browser errors: ${JSON.stringify(errors)}`);
   await context.close();

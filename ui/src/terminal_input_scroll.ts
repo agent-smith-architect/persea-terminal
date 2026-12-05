@@ -36,18 +36,23 @@ const OSC_COLOR_REPLY_RE = /^\x1b\](?:4;\d+|1[012]);rgb:[^\x07\x1b]*(?:\x07|\x1b
 // DECRQSS status string reply: ESC P 0|1 $ r ... ESC \
 const DECRQSS_REPLY_RE = /^\x1bP[01]\$r[\s\S]*?\x1b\\$/;
 
-export function isNonUserTerminalProtocolData(data: string): boolean {
+export function isAutomatedTerminalReply(data: string): boolean {
   if (!data || data.charCodeAt(0) !== 0x1b) return false;
   return FOCUS_REPORT_RE.test(data)
-    || SGR_MOUSE_RE.test(data)
-    || X10_MOUSE_RE.test(data)
-    || URXVT_MOUSE_RE.test(data)
     || DEVICE_ATTRIBUTES_RE.test(data)
     || DSR_CPR_RE.test(data)
     || DECRQM_REPLY_RE.test(data)
     || XTWINOPS_REPLY_RE.test(data)
     || OSC_COLOR_REPLY_RE.test(data)
     || DECRQSS_REPLY_RE.test(data);
+}
+
+export function isNonUserTerminalProtocolData(data: string): boolean {
+  if (!data || data.charCodeAt(0) !== 0x1b) return false;
+  return isAutomatedTerminalReply(data)
+    || SGR_MOUSE_RE.test(data)
+    || X10_MOUSE_RE.test(data)
+    || URXVT_MOUSE_RE.test(data);
 }
 
 /**
