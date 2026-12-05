@@ -3,6 +3,8 @@ import type { FrozenTerminalSnapshot } from "./frozen_terminal_snapshot";
 
 /** Maximum physical rows walked in either direction when joining soft wraps. */
 export const MAX_LINK_WRAP_ROWS = 16;
+/** Maximum hard-wrapped logical rows walked in either direction for TUI-broken links. */
+export const MAX_HARD_WRAP_ROWS = 4;
 /** Maximum allowed URL or path length in UTF-16 code units. */
 export const MAX_LINK_CHARS = 2048;
 
@@ -48,6 +50,10 @@ export type ExtractedLinkRow = Readonly<{
   text: string;
   charStartCol: readonly number[];
   charEndCol: readonly number[];
+  /** Optional per-character ANSI underline state (for TUI hard-wrapped links). */
+  charUnderline?: readonly boolean[];
+  /** Optional per-character explicit non-default foreground color key (`""` for default fg). */
+  charFgKey?: readonly string[];
 }>;
 
 export type LinkLineSource = Readonly<{
@@ -69,6 +75,11 @@ const LITERAL_URL_RE = /https?:\/\/[^\s<>"'`\u2500-\u257f]+/giu;
 const LITERAL_FILE_URI_RE = /file:\/\/[^\s<>"'`\u2500-\u257f]+/giu;
 const LITERAL_UNIX_PATH_RE = /\/[^\s<>"'`\u2500-\u257f]+/gu;
 const PRECEDING_PATH_WORD_RE = /[A-Za-z0-9._-]/u;
+const HARD_WRAP_TOKEN_STOP_RE = /[\s<>"'`\u2500-\u257f]/u;
+const HARD_WRAP_NEXT_BULLET_RE = /^(?:[\u2022\u25e6\u25aa\u25b8\u25cf\u2023\u2043]|[*+-](?:\s|$)|>\s|[\u2500-\u257f])/u;
+const HARD_WRAP_CLOSING_TAIL_CHARS = new Set([",", ";", ">", "\"", "'", "`", "!", "\u2026"]);
+const HARD_WRAP_STRICT_JOINER_CHARS = new Set(["/", "-", "_", "?", "&", "=", "#", "%", "+", "~", ":"]);
+const HARD_WRAP_KNOWN_EXT_RE = /^(?:html?|php|aspx?|jsp|json|xml|ya?ml|toml|pdf|png|jpe?g|gif|svg|webp|md|txt|csv|tsv|m?js|cjs|tsx?|jsx|css|scss|py|go|rs|sh|bash|zsh|sql|zip|tar|gz|tgz|log|ini|conf|cfg|env)$/i;
 const SIMPLE_TRAILING_PUNCT = new Set([".", ",", ";", ":", "!", "?", "'", "\"", "\u2026", "\u00b7", "\u2022", "\u00bb", "\u201d", "\u2019", "\u200b"]);
 const CLOSING_BRACKETS: Readonly<Record<string, string>> = Object.freeze({
   ")": "(",
@@ -366,12 +377,25 @@ export function trimLiteralUrlCandidate(candidate: string): string {
  * Extracts one physical xterm buffer row into visible text plus per-UTF-16-offset
  * terminal column bounds.
  */
+function cellFgStyleKey(cell: ReturnType<IBufferLine["getCell"]>): string {
+  if (!cell) return "";
+  if (typeof cell.isFgRGB === "function" && cell.isFgRGB()) {
+    return `r:${typeof cell.getFgColor === "function" ? cell.getFgColor() : 0}`;
+  }
+  if (typeof cell.isFgPalette === "function" && cell.isFgPalette()) {
+    return `p:${typeof cell.getFgColor === "function" ? cell.getFgColor() : 0}`;
+  }
+  return "";
+}
+
 export function extractBufferLineForLinks(
   line: IBufferLine | undefined,
   cols: number,
   nextLineWrapped: boolean,
 ): ExtractedLinkRow {
-  if (!line || cols <= 0) return Object.freeze({ text: "", charStartCol: [], charEndCol: [] });
+  if (!line || cols <= 0) {
+    return Object.freeze({ text: "", charStartCol: [], charEndCol: [], charUnderline: [], charFgKey: [] });
+  }
 
   let effectiveCols = cols;
   if (nextLineWrapped) {
@@ -388,8 +412,12 @@ export function extractBufferLineForLinks(
   let text = "";
   const charStartCol: number[] = [];
   const charEndCol: number[] = [];
+  const charUnderline: boolean[] = [];
+  const charFgKey: string[] = [];
   let lastStartCol = 0;
   let lastEndCol = 0;
+  let lastUnderline = false;
+  let lastFgKey = "";
   let hasLead = false;
 
   for (let col = 0; col < effectiveCols; col += 1) {
@@ -398,8 +426,12 @@ export function extractBufferLineForLinks(
       text += " ";
       charStartCol.push(col);
       charEndCol.push(col + 1);
+      charUnderline.push(false);
+      charFgKey.push("");
       lastStartCol = col;
       lastEndCol = col + 1;
+      lastUnderline = false;
+      lastFgKey = "";
       hasLead = true;
       continue;
     }
@@ -412,6 +444,8 @@ export function extractBufferLineForLinks(
         for (let i = 0; i < piece.length; i += 1) {
           charStartCol.push(lastStartCol);
           charEndCol.push(lastEndCol);
+          charUnderline.push(lastUnderline);
+          charFgKey.push(lastFgKey);
         }
       }
       continue;
@@ -421,17 +455,23 @@ export function extractBufferLineForLinks(
     const invisible = cell.isInvisible() !== 0;
     const isWhitespaceBoundary = invisible || rawChars === "" || rawChars === " " || rawChars === "\u00a0" || rawChars === "\t";
     const piece = isWhitespaceBoundary ? " " : rawChars;
+    const underline = !invisible && typeof cell.isUnderline === "function" && cell.isUnderline() !== 0;
+    const fgKey = invisible ? "" : cellFgStyleKey(cell);
     text += piece;
     for (let i = 0; i < piece.length; i += 1) {
       charStartCol.push(col);
       charEndCol.push(endCol);
+      charUnderline.push(underline);
+      charFgKey.push(fgKey);
     }
     lastStartCol = col;
     lastEndCol = endCol;
+    lastUnderline = underline;
+    lastFgKey = fgKey;
     hasLead = true;
   }
 
-  return Object.freeze({ text, charStartCol, charEndCol });
+  return Object.freeze({ text, charStartCol, charEndCol, charUnderline, charFgKey });
 }
 
 /** Creates a `LinkLineSource` backed directly by an xterm `IBuffer`. */
@@ -508,10 +548,28 @@ export function frozenLineSource(snapshot: FrozenTerminalSnapshot): LinkLineSour
       }
 
       const text = sourceText.slice(0, effectiveLen).replace(/\u00a0/g, " ");
+      const charUnderline = new Array<boolean>(effectiveLen).fill(false);
+      const charFgKey = new Array<string>(effectiveLen).fill("");
+      if (line.segments && line.segments.length > 0) {
+        let offset = 0;
+        for (const seg of line.segments) {
+          if (offset >= effectiveLen) break;
+          const end = Math.min(effectiveLen, offset + seg.text.length);
+          const underlined = seg.style.underline === true && seg.style.invisible !== true;
+          const fg = seg.style.invisible === true ? "" : (seg.style.foreground ?? "");
+          for (let i = offset; i < end; i += 1) {
+            charUnderline[i] = underlined;
+            charFgKey[i] = fg;
+          }
+          offset = end;
+        }
+      }
       return Object.freeze({
         text,
         charStartCol: charStartCol.slice(0, effectiveLen),
         charEndCol: charEndCol.slice(0, effectiveLen),
+        charUnderline,
+        charFgKey,
       });
     },
   });
@@ -544,29 +602,38 @@ function buildSegments(
   return Object.freeze(segments);
 }
 
-/**
- * Resolves a literal HTTP(S) URL (or, when `options.filePreviewUrl` is
- * configured, a local `file://` URI or absolute Unix path) at exact 0-based
- * `(row, col)` within `source`, joining soft-wrapped rows (`isWrapped === true`)
- * up to `MAX_LINK_WRAP_ROWS` in each direction while treating hard newlines as
- * strict boundaries.
- */
-export function resolveLinkAt(
-  source: LinkLineSource,
-  row: number,
-  col: number,
-  options?: LinkResolveOptions,
-): ResolvedTerminalLink | undefined {
-  if (!Number.isSafeInteger(row) || !Number.isSafeInteger(col)) return undefined;
-  if (row < 0 || row >= source.rowCount || col < 0 || col >= source.cols) return undefined;
+type LogicalSoftLine = Readonly<{
+  firstRow: number;
+  lastRow: number;
+  truncatedBefore: boolean;
+  truncatedAfter: boolean;
+  text: string;
+  charRow: readonly number[];
+  charStartCol: readonly number[];
+  charEndCol: readonly number[];
+  charUnderline: readonly boolean[];
+  charFgKey: readonly string[];
+}>;
 
-  let firstRow = row;
+type EdgeTokens = Readonly<{
+  leadingSpaces: number;
+  trimEndLen: number;
+  leadStart: number;
+  leadEnd: number;
+  leadToken: string;
+  trailStart: number;
+  trailEnd: number;
+  trailToken: string;
+}>;
+
+function extractLogicalSoftLine(source: LinkLineSource, anchorRow: number): LogicalSoftLine {
+  let firstRow = anchorRow;
   let stepsBack = 0;
   while (firstRow > 0 && source.isWrapped(firstRow) && stepsBack < MAX_LINK_WRAP_ROWS) {
     firstRow -= 1;
     stepsBack += 1;
   }
-  let lastRow = row;
+  let lastRow = anchorRow;
   let stepsForward = 0;
   while (lastRow + 1 < source.rowCount && source.isWrapped(lastRow + 1) && stepsForward < MAX_LINK_WRAP_ROWS) {
     lastRow += 1;
@@ -576,22 +643,215 @@ export function resolveLinkAt(
   const truncatedBefore = firstRow > 0 && source.isWrapped(firstRow);
   const truncatedAfter = lastRow + 1 < source.rowCount && source.isWrapped(lastRow + 1);
 
-  let logicalText = "";
+  let text = "";
   const charRow: number[] = [];
   const charStartCol: number[] = [];
   const charEndCol: number[] = [];
+  const charUnderline: boolean[] = [];
+  const charFgKey: string[] = [];
 
   for (let r = firstRow; r <= lastRow; r += 1) {
     const extracted = source.extractRow(r);
     if (!extracted) continue;
-    logicalText += extracted.text;
+    text += extracted.text;
     for (let i = 0; i < extracted.text.length; i += 1) {
       charRow.push(r);
       charStartCol.push(extracted.charStartCol[i]!);
       charEndCol.push(extracted.charEndCol[i]!);
+      charUnderline.push(extracted.charUnderline?.[i] === true);
+      charFgKey.push(extracted.charFgKey?.[i] ?? "");
     }
   }
 
+  return Object.freeze({
+    firstRow,
+    lastRow,
+    truncatedBefore,
+    truncatedAfter,
+    text,
+    charRow,
+    charStartCol,
+    charEndCol,
+    charUnderline,
+    charFgKey,
+  });
+}
+
+function inspectLineEdgeTokens(text: string): EdgeTokens | undefined {
+  let trimEndLen = text.length;
+  while (trimEndLen > 0 && text[trimEndLen - 1] === " ") trimEndLen -= 1;
+  if (trimEndLen === 0) return undefined;
+
+  let leadingSpaces = 0;
+  while (leadingSpaces < trimEndLen && text[leadingSpaces] === " ") leadingSpaces += 1;
+
+  let leadEnd = leadingSpaces;
+  while (leadEnd < trimEndLen && !HARD_WRAP_TOKEN_STOP_RE.test(text[leadEnd]!)) leadEnd += 1;
+
+  let trailStart = trimEndLen;
+  while (trailStart > leadingSpaces && !HARD_WRAP_TOKEN_STOP_RE.test(text[trailStart - 1]!)) trailStart -= 1;
+
+  return Object.freeze({
+    leadingSpaces,
+    trimEndLen,
+    leadStart: leadingSpaces,
+    leadEnd,
+    leadToken: text.slice(leadingSpaces, leadEnd),
+    trailStart,
+    trailEnd: trimEndLen,
+    trailToken: text.slice(trailStart, trimEndLen),
+  });
+}
+
+function hasUnbalancedClosingBracket(prefix: string, closingChar: string): boolean {
+  const opener = CLOSING_BRACKETS[closingChar];
+  if (!opener) return false;
+  let opens = 0;
+  let closes = 0;
+  for (const ch of prefix) {
+    if (ch === opener) opens += 1;
+    else if (ch === closingChar) closes += 1;
+  }
+  return closes >= opens;
+}
+
+function canHardWrapSeamJoin(
+  prevLine: LogicalSoftLine,
+  prevEdges: EdgeTokens,
+  nextLine: LogicalSoftLine,
+  nextEdges: EdgeTokens,
+  cols: number,
+  accumulatedPrefix: string,
+  allowFileLinks: boolean,
+  requireLinkPrefix: boolean,
+): boolean {
+  const prevToken = prevEdges.trailToken;
+  const nextToken = nextEdges.leadToken;
+  if (!prevToken || !nextToken) return false;
+
+  const nextIndentCol = nextLine.charStartCol[nextEdges.leadStart] ?? 0;
+  if (nextIndentCol > 16) return false;
+
+  // Reject list bullets, blockquotes, box borders, and brand-new URL schemes.
+  if (HARD_WRAP_NEXT_BULLET_RE.test(nextLine.text.slice(nextEdges.leadStart, nextEdges.trimEndLen))) return false;
+  if (HTTP_SCHEME_PREFIX_RE.test(nextToken) || FILE_SCHEME_PREFIX_RE.test(nextToken)) return false;
+
+  // Reject trailing sentence/list closing delimiters on the previous line.
+  const prevLastChar = prevToken[prevToken.length - 1]!;
+  if (HARD_WRAP_CLOSING_TAIL_CHARS.has(prevLastChar)) return false;
+  if (prevLastChar in CLOSING_BRACKETS && hasUnbalancedClosingBracket(accumulatedPrefix, prevLastChar)) return false;
+
+  const prefixIsHttp = HTTP_SCHEME_PREFIX_RE.test(accumulatedPrefix);
+  const prefixIsFile = FILE_SCHEME_PREFIX_RE.test(accumulatedPrefix);
+  const prefixIsPath = !prefixIsHttp && !prefixIsFile && accumulatedPrefix.startsWith("/") && !accumulatedPrefix.startsWith("//");
+
+  if (requireLinkPrefix && !prefixIsHttp && !(allowFileLinks && (prefixIsFile || prefixIsPath))) {
+    return false;
+  }
+
+  const prevEndCol = prevLine.charEndCol[prevEdges.trailEnd - 1] ?? 0;
+
+  // Prevent adjacent path lines (e.g. `rg --files` / `ls -1`) from merging
+  // unless the prior path literally filled the right margin.
+  if ((prefixIsPath || !prefixIsHttp) && nextToken.startsWith("/") && prevEndCol < cols - 4) {
+    return false;
+  }
+
+  const prevLastIdx = prevEdges.trailEnd - 1;
+  const nextFirstIdx = nextEdges.leadStart;
+  const prevUnderlined = prevLine.charUnderline[prevLastIdx] === true;
+  const nextUnderlined = nextLine.charUnderline[nextFirstIdx] === true;
+  const underlineContinuesPastNext = nextEdges.leadEnd < nextEdges.trimEndLen
+    && nextLine.charUnderline[nextEdges.leadEnd] === true;
+  const bothUnderlined = prevUnderlined && nextUnderlined && !underlineContinuesPastNext;
+
+  const prevFg = prevLine.charFgKey[prevLastIdx] ?? "";
+  const nextFg = nextLine.charFgKey[nextFirstIdx] ?? "";
+  const fgContinuesPastNext = nextFg !== ""
+    && nextEdges.leadEnd < nextEdges.trimEndLen
+    && nextLine.charFgKey[nextEdges.leadEnd] === nextFg;
+  const sameExplicitFg = prevFg !== "" && prevFg === nextFg && !fgContinuesPastNext;
+
+  const prevEndsWithJoiner = HARD_WRAP_STRICT_JOINER_CHARS.has(prevLastChar);
+  const prevEndsWithDot = prevLastChar === ".";
+  const prevHasIncompleteHost = prefixIsHttp && /^https?:\/\/[^/?#.]*\.?$/i.test(accumulatedPrefix);
+  const overflowsMargin = prevEndCol + nextToken.length >= cols - 10;
+
+  const cleanNextForExt = nextToken.replace(/[),.;:!?]+$/u, "");
+  const dotContinuationValid = prevHasIncompleteHost
+    || /[/?#&=.]/.test(nextToken)
+    || HARD_WRAP_KNOWN_EXT_RE.test(cleanNextForExt);
+
+  // Gate 1: Explicit ANSI underline continuity across the wrap (e.g. TUI link styling).
+  if (bothUnderlined) {
+    return overflowsMargin || prevEndsWithJoiner || prevEndsWithDot || prevHasIncompleteHost;
+  }
+
+  // Gate 2: Explicit non-default foreground color continuity across a broken or overflowing wrap.
+  if (sameExplicitFg) {
+    return prevEndsWithJoiner
+      || prevHasIncompleteHost
+      || (prevEndsWithDot && dotContinuationValid)
+      || (overflowsMargin && prevEndCol >= cols - 6);
+  }
+
+  // Gate 3: Unstyled TUI hard-wrap where the continuation token overflowed
+  // either the terminal width or a TUI's fixed prose wrap column (~76-80 cols).
+  const unstyledWrapThreshold = Math.min(cols - 8, 72);
+  if (prevEndCol + nextToken.length <= unstyledWrapThreshold) return false;
+  if (prevHasIncompleteHost || prevEndsWithJoiner) return true;
+  if (prevEndsWithDot) return dotContinuationValid;
+  return prevEndCol >= cols - 4 && nextIndentCol <= 8 && !/^[A-Z][a-z]+$/.test(cleanNextForExt);
+}
+
+function stitchHardWrappedChain(
+  chain: readonly Readonly<{ line: LogicalSoftLine; edges: EdgeTokens }>[],
+): Readonly<{
+  text: string;
+  charRow: readonly number[];
+  charStartCol: readonly number[];
+  charEndCol: readonly number[];
+  truncatedBefore: boolean;
+  truncatedAfter: boolean;
+}> {
+  let text = "";
+  const charRow: number[] = [];
+  const charStartCol: number[] = [];
+  const charEndCol: number[] = [];
+
+  for (let idx = 0; idx < chain.length; idx += 1) {
+    const { line, edges } = chain[idx]!;
+    const sliceStart = idx === 0 ? 0 : edges.leadStart;
+    const sliceEnd = idx === chain.length - 1 ? line.text.length : edges.trailEnd;
+    text += line.text.slice(sliceStart, sliceEnd);
+    for (let i = sliceStart; i < sliceEnd; i += 1) {
+      charRow.push(line.charRow[i]!);
+      charStartCol.push(line.charStartCol[i]!);
+      charEndCol.push(line.charEndCol[i]!);
+    }
+  }
+
+  return Object.freeze({
+    text,
+    charRow,
+    charStartCol,
+    charEndCol,
+    truncatedBefore: chain[0]!.line.truncatedBefore,
+    truncatedAfter: chain[chain.length - 1]!.line.truncatedAfter,
+  });
+}
+
+function resolveLinkInLogicalText(
+  logicalText: string,
+  charRow: readonly number[],
+  charStartCol: readonly number[],
+  charEndCol: readonly number[],
+  truncatedBefore: boolean,
+  truncatedAfter: boolean,
+  row: number,
+  col: number,
+  options?: LinkResolveOptions,
+): ResolvedTerminalLink | undefined {
   if (logicalText.length === 0) return undefined;
 
   const urlSpans: Array<readonly [number, number]> = [];
@@ -697,6 +957,141 @@ export function resolveLinkAt(
   return undefined;
 }
 
+/**
+ * Resolves a literal HTTP(S) URL (or, when file links are enabled, a local
+ * `file://` URI or absolute Unix path) at exact 0-based `(row, col)` within
+ * `source`, joining both terminal soft wraps (`isWrapped === true`, up to
+ * `MAX_LINK_WRAP_ROWS`) and bounded TUI hard-wrapped URL/path continuations
+ * (up to `MAX_HARD_WRAP_ROWS`) with strict style/overflow validation.
+ */
+export function resolveLinkAt(
+  source: LinkLineSource,
+  row: number,
+  col: number,
+  options?: LinkResolveOptions,
+): ResolvedTerminalLink | undefined {
+  if (!Number.isSafeInteger(row) || !Number.isSafeInteger(col)) return undefined;
+  if (row < 0 || row >= source.rowCount || col < 0 || col >= source.cols) return undefined;
+
+  const anchor = extractLogicalSoftLine(source, row);
+  if (anchor.text.length === 0) return undefined;
+
+  const anchorEdges = inspectLineEdgeTokens(anchor.text);
+  const allowFileLinks = hasFileLinkDestination(options);
+
+  if (anchorEdges) {
+    const colInTokenRange = (startIdx: number, endIdx: number): boolean => {
+      for (let i = startIdx; i < endIdx; i += 1) {
+        if (anchor.charRow[i] === row && col >= anchor.charStartCol[i]! && col < anchor.charEndCol[i]!) {
+          return true;
+        }
+      }
+      return false;
+    };
+    const inLeadToken = colInTokenRange(anchorEdges.leadStart, anchorEdges.leadEnd);
+    const inTrailToken = colInTokenRange(anchorEdges.trailStart, anchorEdges.trailEnd);
+
+    if (inLeadToken || inTrailToken) {
+      // Walk backward up to MAX_HARD_WRAP_ROWS only when pointing at the row's
+      // leading token (which may continue a hard-wrapped link from prior rows).
+      const chain: Array<{ line: LogicalSoftLine; edges: EdgeTokens }> = [{ line: anchor, edges: anchorEdges }];
+      if (inLeadToken) {
+        let stepsBack = 0;
+        while (stepsBack < MAX_HARD_WRAP_ROWS) {
+          const head = chain[0]!;
+          if (head.line.firstRow <= 0 || head.line.truncatedBefore) break;
+          const prevLine = extractLogicalSoftLine(source, head.line.firstRow - 1);
+          const prevEdges = inspectLineEdgeTokens(prevLine.text);
+          if (!prevEdges) break;
+          if (!canHardWrapSeamJoin(prevLine, prevEdges, head.line, head.edges, source.cols, prevEdges.trailToken, allowFileLinks, false)) {
+            break;
+          }
+          chain.unshift({ line: prevLine, edges: prevEdges });
+          stepsBack += 1;
+          // Stop walking backward once the trailing token starts mid-line (it has
+          // preceding text on that line, so it cannot be a continuation of earlier rows).
+          if (prevEdges.trailStart > prevEdges.leadingSpaces) break;
+        }
+      }
+
+      // Re-validate seams from the start of the gathered prefix with full link
+      // prefix awareness, trimming any leading rows that do not start a link.
+      let validStart = 0;
+      while (validStart < chain.length - 1) {
+        let acc = chain[validStart]!.edges.trailToken;
+        let ok = true;
+        for (let i = validStart; i < chain.length - 1; i += 1) {
+          const cur = chain[i]!;
+          const next = chain[i + 1]!;
+          if (!canHardWrapSeamJoin(cur.line, cur.edges, next.line, next.edges, source.cols, acc, allowFileLinks, true)) {
+            ok = false;
+            break;
+          }
+          acc += next.edges.leadToken;
+        }
+        if (ok) break;
+        validStart += 1;
+      }
+      const validated: Array<{ line: LogicalSoftLine; edges: EdgeTokens }> = chain.slice(validStart);
+
+      // Walk forward up to MAX_HARD_WRAP_ROWS only when pointing at the row's
+      // trailing token (which may continue onto subsequent hard-wrapped rows).
+      if (inTrailToken) {
+        let accumulatedPrefix = validated[0]!.edges.trailToken;
+        for (let i = 1; i < validated.length; i += 1) {
+          accumulatedPrefix += validated[i]!.edges.leadToken;
+        }
+        let stepsForward = 0;
+        while (stepsForward < MAX_HARD_WRAP_ROWS) {
+          const tail = validated[validated.length - 1]!;
+          // If a continuation line already had trailing prose after its leading
+          // token, that link ended on this line and cannot continue further.
+          if (validated.length > 1 && tail.edges.leadEnd < tail.edges.trimEndLen) break;
+          if (tail.line.lastRow + 1 >= source.rowCount || tail.line.truncatedAfter) break;
+          const nextLine = extractLogicalSoftLine(source, tail.line.lastRow + 1);
+          const nextEdges = inspectLineEdgeTokens(nextLine.text);
+          if (!nextEdges) break;
+          if (!canHardWrapSeamJoin(tail.line, tail.edges, nextLine, nextEdges, source.cols, accumulatedPrefix, allowFileLinks, true)) {
+            break;
+          }
+          validated.push({ line: nextLine, edges: nextEdges });
+          accumulatedPrefix += nextEdges.leadToken;
+          stepsForward += 1;
+          if (nextEdges.leadEnd < nextEdges.trimEndLen) break;
+        }
+      }
+
+      if (validated.length > 1) {
+        const stitched = stitchHardWrappedChain(validated);
+        const stitchedResult = resolveLinkInLogicalText(
+          stitched.text,
+          stitched.charRow,
+          stitched.charStartCol,
+          stitched.charEndCol,
+          stitched.truncatedBefore,
+          stitched.truncatedAfter,
+          row,
+          col,
+          options,
+        );
+        if (stitchedResult) return stitchedResult;
+      }
+    }
+  }
+
+  return resolveLinkInLogicalText(
+    anchor.text,
+    anchor.charRow,
+    anchor.charStartCol,
+    anchor.charEndCol,
+    anchor.truncatedBefore,
+    anchor.truncatedAfter,
+    row,
+    col,
+    options,
+  );
+}
+
 function unwrapSelectedCandidate(selectedText: string): string {
   let candidate = selectedText.trim();
   if (candidate.length === 0 || candidate.length > MAX_LINK_CHARS + 16) return "";
@@ -730,23 +1125,88 @@ function unwrapSelectedCandidate(selectedText: string): string {
 }
 
 /**
+ * If a multi-line terminal selection consists solely of a single hard-wrapped
+ * HTTP(S) URL, `file://` URI, or long wrapped absolute Unix path (with zero
+ * blank intermediate lines and zero internal whitespace on any line), returns
+ * the cleanly joined unwrapped link string. Otherwise returns `undefined` so
+ * code blocks, prose, tables, and multi-item lists are never modified.
+ */
+export function unwrapHardWrappedLinkSelection(selectedText: string): string | undefined {
+  if (!/[\r\n]/.test(selectedText)) return undefined;
+  const rawLines = selectedText.replace(/\r\n?/g, "\n").split("\n");
+  let start = 0;
+  let end = rawLines.length;
+  while (start < end && rawLines[start]!.trim() === "") start += 1;
+  while (end > start && rawLines[end - 1]!.trim() === "") end -= 1;
+  const lines = rawLines.slice(start, end);
+  if (lines.length < 2 || lines.length > 6) return undefined;
+
+  const trimmedLines: string[] = [];
+  for (let i = 0; i < lines.length; i += 1) {
+    const trimmed = lines[i]!.trim();
+    if (trimmed.length === 0) return undefined; // blank intermediate line
+    if (/\s/.test(trimmed) || /[\u2500-\u257f]/u.test(trimmed)) return undefined;
+    if (i > 0) {
+      if (HTTP_SCHEME_PREFIX_RE.test(trimmed) || FILE_SCHEME_PREFIX_RE.test(trimmed)) return undefined;
+      if (HARD_WRAP_NEXT_BULLET_RE.test(trimmed)) return undefined;
+    }
+    trimmedLines.push(trimmed);
+  }
+
+  const joined = trimmedLines.join("");
+  const candidate = unwrapSelectedCandidate(joined);
+  if (!candidate) return undefined;
+
+  if (HTTP_SCHEME_PREFIX_RE.test(candidate)) {
+    const first = trimmedLines[0]!;
+    if (first.endsWith(".") && !/^https?:\/\/[^/?#.]+\.$/i.test(first) && /^[A-Z][a-z]+$/.test(trimmedLines[1]!)) {
+      return undefined;
+    }
+    return parseSafeHttpUrl(candidate) ? candidate : undefined;
+  }
+
+  if (FILE_SCHEME_PREFIX_RE.test(candidate)) {
+    return parseSafeFileUri(candidate) ? candidate : undefined;
+  }
+
+  if (candidate.startsWith("/") && !candidate.startsWith("//")) {
+    // Reject adjacent separate paths like "/etc/hosts\n/etc/passwd" or short
+    // unrelated lines like "/opt/foo\nbar".
+    for (let i = 1; i < trimmedLines.length; i += 1) {
+      if (trimmedLines[i]!.startsWith("/")) return undefined;
+      const prev = trimmedLines[i - 1]!;
+      const prevLast = prev[prev.length - 1]!;
+      if (!HARD_WRAP_STRICT_JOINER_CHARS.has(prevLast) && prevLast !== "." && prev.length < 40) {
+        return undefined;
+      }
+    }
+    return parseSafeUnixPathCandidate(candidate) ? candidate : undefined;
+  }
+
+  return undefined;
+}
+
+/**
  * Resolves a terminal selection into a single safe HTTP(S) URL when the
- * selection contains one standalone URL.
+ * selection contains one standalone URL (including TUI hard-wrapped URLs).
  */
 export function resolveSingleSelectedUrl(selectedText: string): string | undefined {
-  const candidate = unwrapSelectedCandidate(selectedText);
+  const unwrapped = unwrapHardWrappedLinkSelection(selectedText);
+  const candidate = unwrapped ?? unwrapSelectedCandidate(selectedText);
   return candidate ? parseSafeHttpUrl(candidate) : undefined;
 }
 
 /**
  * Resolves a terminal selection into either a safe HTTP(S) URL or (when
- * `filePreviewUrl` is configured) a previewable Unix path / `file://` URI.
+ * file links are enabled) a previewable Unix path / `file://` URI, including
+ * TUI hard-wrapped multi-line selections.
  */
 export function resolveSingleSelectedLink(
   selectedText: string,
   options?: LinkResolveOptions,
 ): Readonly<{ url: string; raw: string; copyText: string; kind: "url" | "file"; file?: FileLinkTarget }> | undefined {
-  const candidate = unwrapSelectedCandidate(selectedText);
+  const unwrapped = unwrapHardWrappedLinkSelection(selectedText);
+  const candidate = unwrapped ?? unwrapSelectedCandidate(selectedText);
   if (!candidate) return undefined;
   const safeHttp = parseSafeHttpUrl(candidate);
   if (safeHttp) {

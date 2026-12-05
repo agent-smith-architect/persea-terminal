@@ -149,21 +149,28 @@ trusted **Open workspace** click.
   overlay for keyboard pane switching, docking, or zoom. A designated-pane focus veto
   ensures background reconnects in sibling panes never steal keyboard focus from the
   active pane.
-- **Instant in-place workspace switching & Cool Pool:** clicking the workspace
+- **Instant in-place workspace switching & Warm → Cool Pool:** clicking the workspace
   switcher trigger (or pressing `Alt+Shift+F6` then `W`) opens a searchable
   list of saved workspaces with miniature layout diagrams and real links
   (right-click or `Cmd`/`Ctrl`-click opens in a new tab). Selecting another
   saved workspace commits the destination layout, URL, title, and keyboard focus
   synchronously while reconciling workspace metadata quietly in the background:
   overlapping panes reuse their exact live sockets with zero reconnect or tmux
-  resize (including sessions switched in place earlier), and departing desktop
-  saved-workspace panes suspend cleanly into a bounded session-identity Cool
-  Pool (up to 6 recently visited workspaces / 36 panes, LRU-evicted) that
-  releases server `control` leases immediately while keeping the rendered xterm
-  buffer, scroll anchor, unsaved working layout, and `resumePoint` ready. Pooled
-  workspaces appear in the switcher with a **Ready** pill and a one-click `×`
-  release control; flipping back paints the buffer at 0 ms with zero
-  `"Attaching"` or transient `"Reconnecting…"` flash, opens the resumed
+  resize (including sessions switched in place earlier), and departing healthy
+  desktop saved-workspace panes park **Warm** (detached DOM via `setPresented(false)`
+  with live WebSockets, xterm writes, and Web Worker liveness kept alive up to
+  12 warm panes / 5 minutes idle) so quick workspace peeks return at 0 ms with
+  zero reconnects, live output already rendered, and immediate typing. On idle
+  expiry, warm-cap LRU overflow, or a transient disconnect while parked, Warm
+  panes automatically demote into the bounded session-identity **Cool Pool**
+  (up to 6 recently visited workspaces / 36 panes, LRU-evicted), releasing
+  server `control` leases while keeping the rendered xterm buffer, scroll
+  anchor, unsaved working layout, and `resumePoint` ready (never running hidden
+  background reconnect storms or fighting another device that takes control
+  while parked). Warm workspaces appear in the switcher with a green **Live**
+  pill and cooled workspaces with a **Ready** pill, both with a one-click `×`
+  release control; flipping back to a Cool workspace paints the buffer at 0 ms
+  with zero `"Attaching"` or transient `"Reconnecting…"` flash, opens the resumed
   WebSocket at 0 HTTP round trips whenever fresh presentation inventory already
   holds an unconsumed handle, the CSRF cookie is valid, and terminal writes are
   drained, and catches up quietly over `persea-resume.` delta

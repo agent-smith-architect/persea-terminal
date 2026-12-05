@@ -6,6 +6,7 @@ import {
   type FrozenTerminalSegment,
   type FrozenTerminalSnapshot,
 } from "./frozen_terminal_snapshot";
+import { parseSafeHttpUrl, unwrapHardWrappedLinkSelection } from "./terminal_links";
 
 const ANSI_THEME_KEYS = Object.freeze([
   "black", "red", "green", "yellow", "blue", "magenta", "cyan", "white",
@@ -335,6 +336,224 @@ function normalizePlainForCompare(text: string): string {
   return text.split("\n").map((line) => line.replace(/ +$/u, "")).join("\n");
 }
 
+const UNDERLINED_WRAP_STOP_RE = /[\s<>"'`\u2500-\u257f]/u;
+const UNDERLINED_WRAP_BULLET_RE = /^(?:[\u2022\u25e6\u25aa\u25b8\u25cf\u2023\u2043]|[*+-](?:\s|$)|>\s|[\u2500-\u257f])/u;
+const UNDERLINED_WRAP_CLOSING_TAIL = new Set([",", ";", ">", "\"", "'", "`", "!", "\u2026", ")", "]", "}"]);
+const UNDERLINED_WRAP_JOINERS = new Set(["/", "-", "_", ".", "?", "&", "=", "#", "%", "+", "~", ":"]);
+const MAX_COPY_UNDERLINED_CONTINUATIONS = 4;
+
+function segmentsVisibleChars(segments: readonly FrozenTerminalSegment[]): Readonly<{
+  text: string;
+  underline: readonly boolean[];
+}> {
+  let text = "";
+  const underline: boolean[] = [];
+  for (const seg of segments) {
+    const visible = seg.style.invisible ? " ".repeat(seg.text.length) : seg.text.replace(/\u00a0/g, " ");
+    const isUnderlined = seg.style.underline === true && seg.style.invisible !== true;
+    text += visible;
+    for (let i = 0; i < visible.length; i += 1) {
+      underline.push(isUnderlined);
+    }
+  }
+  return { text, underline };
+}
+
+function trimSegmentsTrailingSpaces(segments: readonly FrozenTerminalSegment[]): FrozenTerminalSegment[] {
+  const out = segments.map((seg) => ({ text: seg.text, style: seg.style }));
+  while (out.length > 0) {
+    const last = out[out.length - 1]!;
+    if (last.style.invisible) break;
+    const trimmed = last.text.replace(/ +$/u, "");
+    if (trimmed.length === 0) {
+      out.pop();
+      continue;
+    }
+    if (trimmed.length !== last.text.length) {
+      out[out.length - 1] = { text: trimmed, style: last.style };
+    }
+    break;
+  }
+  return out.map((seg) => Object.freeze(seg));
+}
+
+function trimSegmentsLeadingSpaces(segments: readonly FrozenTerminalSegment[]): FrozenTerminalSegment[] {
+  const out = segments.map((seg) => ({ text: seg.text, style: seg.style }));
+  while (out.length > 0) {
+    const first = out[0]!;
+    if (first.style.invisible) break;
+    const trimmed = first.text.replace(/^ +/u, "");
+    if (trimmed.length === 0) {
+      out.shift();
+      continue;
+    }
+    if (trimmed.length !== first.text.length) {
+      out[0] = { text: trimmed, style: first.style };
+    }
+    break;
+  }
+  return out.map((seg) => Object.freeze(seg));
+}
+
+function appendMergedSegments(
+  target: FrozenTerminalSegment[],
+  addition: readonly FrozenTerminalSegment[],
+): void {
+  for (const seg of addition) {
+    if (seg.text.length === 0) continue;
+    const prev = target.at(-1);
+    if (prev && frozenStyleKey(prev.style) === frozenStyleKey(seg.style)) {
+      target[target.length - 1] = Object.freeze({ text: prev.text + seg.text, style: prev.style });
+    } else {
+      target.push(seg);
+    }
+  }
+}
+
+function unwrapUnderlinedWrappedUrlsInStyledRows(
+  rows: readonly StyledCopyRow[],
+): Readonly<{ rows: readonly StyledCopyRow[]; changed: boolean }> {
+  if (rows.length < 2) return { rows, changed: false };
+
+  // Group already-soft-wrapped physical rows into logical lines first.
+  const logicalLines: FrozenTerminalSegment[][] = [];
+  for (const row of rows) {
+    if (row.isWrapped && logicalLines.length > 0) {
+      appendMergedSegments(logicalLines[logicalLines.length - 1]!, row.segments);
+    } else {
+      const next: FrozenTerminalSegment[] = [];
+      appendMergedSegments(next, row.segments);
+      logicalLines.push(next);
+    }
+  }
+  if (logicalLines.length < 2) return { rows, changed: false };
+
+  const outLines: FrozenTerminalSegment[][] = [];
+  let changed = false;
+  let i = 0;
+
+  while (i < logicalLines.length) {
+    let current = logicalLines[i]!;
+    const firstInfo = segmentsVisibleChars(current);
+    let trimEnd = firstInfo.text.length;
+    while (trimEnd > 0 && firstInfo.text[trimEnd - 1] === " ") trimEnd -= 1;
+
+    let trailStart = trimEnd;
+    while (trailStart > 0 && !UNDERLINED_WRAP_STOP_RE.test(firstInfo.text[trailStart - 1]!)) {
+      trailStart -= 1;
+    }
+    const trailToken = firstInfo.text.slice(trailStart, trimEnd);
+    const trailUnderlined = trailToken.length > 0
+      && /^https?:\/\//i.test(trailToken)
+      && firstInfo.underline[trimEnd - 1] === true
+      && !UNDERLINED_WRAP_CLOSING_TAIL.has(trailToken[trailToken.length - 1]!);
+
+    if (trailUnderlined) {
+      let joinedToken = trailToken;
+      let consumed = 0;
+      const pendingContinuations: FrozenTerminalSegment[][] = [];
+
+      while (
+        i + 1 + consumed < logicalLines.length
+        && consumed < MAX_COPY_UNDERLINED_CONTINUATIONS
+      ) {
+        const nextSegs = logicalLines[i + 1 + consumed]!;
+        const nextInfo = segmentsVisibleChars(nextSegs);
+        let nextTrimEnd = nextInfo.text.length;
+        while (nextTrimEnd > 0 && nextInfo.text[nextTrimEnd - 1] === " ") nextTrimEnd -= 1;
+        let nextLeadStart = 0;
+        while (nextLeadStart < nextTrimEnd && nextInfo.text[nextLeadStart] === " ") nextLeadStart += 1;
+        if (nextLeadStart >= nextTrimEnd || nextLeadStart > 16) break;
+
+        let nextLeadEnd = nextLeadStart;
+        while (nextLeadEnd < nextTrimEnd && !UNDERLINED_WRAP_STOP_RE.test(nextInfo.text[nextLeadEnd]!)) {
+          nextLeadEnd += 1;
+        }
+        const nextToken = nextInfo.text.slice(nextLeadStart, nextLeadEnd);
+        if (!nextToken) break;
+        if (UNDERLINED_WRAP_BULLET_RE.test(nextInfo.text.slice(nextLeadStart, nextTrimEnd))) break;
+        if (/^(?:https?|file):\/\//i.test(nextToken)) break;
+        if (nextInfo.underline[nextLeadStart] !== true) break;
+        // Reject underlined multi-word headings/phrases where underline crosses spaces.
+        if (nextLeadEnd < nextTrimEnd && nextInfo.underline[nextLeadEnd] === true) break;
+
+        // Guard against a short standalone underlined URL followed by a single-word
+        // underlined heading on the next line (e.g. "https://example.org/a\nOverview").
+        const prevLastChar = joinedToken[joinedToken.length - 1]!;
+        const prevLooksBroken = UNDERLINED_WRAP_JOINERS.has(prevLastChar)
+          || /^https?:\/\/[^/?#.]*\.?$/i.test(joinedToken);
+        const nextLooksLikeContinuation = UNDERLINED_WRAP_JOINERS.has(nextToken[0]!)
+          || /[/?#&=.]/.test(nextToken);
+        const prevLineReachedWrapWidth = (consumed === 0 ? trimEnd : nextTrimEnd) >= 50
+          && !/^[A-Z][a-z]+$/.test(nextToken);
+        if (!prevLooksBroken && !nextLooksLikeContinuation && !prevLineReachedWrapWidth) break;
+
+        joinedToken += nextToken;
+        pendingContinuations.push(nextSegs);
+        consumed += 1;
+        // Stop if the continuation line had trailing text after the URL token.
+        if (nextLeadEnd < nextTrimEnd) break;
+        if (UNDERLINED_WRAP_CLOSING_TAIL.has(nextToken[nextToken.length - 1]!)) break;
+      }
+
+      const candidateForValidation = joinedToken.replace(/[),.;:!?]+$/u, "");
+      if (consumed > 0 && parseSafeHttpUrl(candidateForValidation)) {
+        const merged = trimSegmentsTrailingSpaces(current);
+        for (let k = 0; k < pendingContinuations.length; k += 1) {
+          const piece = k < pendingContinuations.length - 1
+            ? trimSegmentsTrailingSpaces(trimSegmentsLeadingSpaces(pendingContinuations[k]!))
+            : trimSegmentsLeadingSpaces(pendingContinuations[k]!);
+          appendMergedSegments(merged, piece);
+        }
+        current = merged;
+        changed = true;
+        i += 1 + consumed;
+        outLines.push(current);
+        continue;
+      }
+    }
+
+    outLines.push(current);
+    i += 1;
+  }
+
+  if (!changed) return { rows, changed: false };
+  return {
+    rows: outLines.map((segments) => Object.freeze({ isWrapped: false, segments: Object.freeze(segments) })),
+    changed: true,
+  };
+}
+
+function unwrapRichCopyWrappedLinks(
+  styledRows: readonly StyledCopyRow[],
+  rawPlain: string,
+): Readonly<{ rows: readonly StyledCopyRow[]; plain: string }> {
+  const underlined = unwrapUnderlinedWrappedUrlsInStyledRows(styledRows);
+  if (underlined.changed) {
+    return {
+      rows: underlined.rows,
+      plain: styledRowsPlainVisible(underlined.rows),
+    };
+  }
+
+  const singleUnwrapped = unwrapHardWrappedLinkSelection(rawPlain);
+  if (singleUnwrapped) {
+    const joinedSegments: FrozenTerminalSegment[] = [];
+    for (const row of styledRows) {
+      const piece = trimSegmentsTrailingSpaces(trimSegmentsLeadingSpaces(row.segments));
+      appendMergedSegments(joinedSegments, piece);
+    }
+    if (joinedSegments.length > 0) {
+      return {
+        rows: [Object.freeze({ isWrapped: false, segments: Object.freeze(joinedSegments) })],
+        plain: singleUnwrapped,
+      };
+    }
+  }
+
+  return { rows: styledRows, plain: rawPlain };
+}
+
 /**
  * Extracts both plain text and styled rich HTML for the current live xterm
  * selection, using xterm's active buffer cells and current theme palette.
@@ -359,6 +578,7 @@ export function extractLiveSelectionRichCopy(terminal: Terminal, fontSizePixels?
   const endRow = Math.max(startRow, Math.min(buffer.length - 1, end.y));
   const expectedPlain = normalizePlainForCompare(plain);
 
+  let isRectangular = false;
   let styledRows: readonly StyledCopyRow[] | undefined = collectLiveStyledRows(
     buffer,
     startRow,
@@ -389,18 +609,22 @@ export function extractLiveSelectionRichCopy(terminal: Terminal, fontSizePixels?
       );
       if (styledRowsPlainForCompare(rectRows) === expectedPlain) {
         styledRows = rectRows;
+        isRectangular = true;
       }
     }
   }
   if (!styledRows) return undefined;
 
-  const html = renderStyledRowsToHtml(styledRows, {
+  const unwrapped = isRectangular
+    ? { rows: styledRows, plain }
+    : unwrapRichCopyWrappedLinks(styledRows, plain);
+  const html = renderStyledRowsToHtml(unwrapped.rows, {
     fontFamily: terminal.options.fontFamily,
     fontSizePixels: fontSizePixels ?? terminal.options.fontSize,
     background: theme.background,
     foreground: theme.foreground,
   });
-  return Object.freeze({ plain, html });
+  return Object.freeze({ plain: unwrapped.plain, html });
 }
 
 /**
@@ -438,15 +662,16 @@ export function extractNormalBufferRangeRichCopy(
     theme,
     drawBoldBright,
   );
-  const plain = styledRowsPlainVisible(styledRows);
-  if (!plain) return undefined;
-  const html = renderStyledRowsToHtml(styledRows, {
+  const rawPlain = styledRowsPlainVisible(styledRows);
+  if (!rawPlain) return undefined;
+  const unwrapped = unwrapRichCopyWrappedLinks(styledRows, rawPlain);
+  const html = renderStyledRowsToHtml(unwrapped.rows, {
     fontFamily: terminal.options.fontFamily,
     fontSizePixels: fontSizePixels ?? terminal.options.fontSize,
     background: theme.background,
     foreground: theme.foreground,
   });
-  return Object.freeze({ plain, html });
+  return Object.freeze({ plain: unwrapped.plain, html });
 }
 
 function sliceRowSegments(
@@ -500,11 +725,12 @@ export function extractFrozenRangeRichCopy(
     }));
   }
 
-  const html = renderStyledRowsToHtml(styledRows, {
+  const unwrapped = unwrapRichCopyWrappedLinks(styledRows, plain);
+  const html = renderStyledRowsToHtml(unwrapped.rows, {
     fontFamily: snapshot.fontFamily,
     fontSizePixels: snapshot.fontSizePixels,
     background: theme.background,
     foreground: theme.foreground,
   });
-  return Object.freeze({ plain, html });
+  return Object.freeze({ plain: unwrapped.plain, html });
 }

@@ -343,6 +343,109 @@ async function desktopSingleTerminalCase(browser, fixture, api, control, snapsho
     context.off("page", onRwPage);
     check(rwPopups.length === 0, "rewriting URL between down and up must open zero tabs", { count: rwPopups.length });
 
+    // TUI hard-wrapped underlined URL across two hard-newline rows (e.g. CLI agent output):
+    // Both rows must highlight together on Ctrl-hover, Ctrl+Click on the continuation row
+    // must open the complete unbroken URL, and copying both rows must unwrap cleanly.
+    const tuiPrefix = `${fixture.origin}/__fixture/link-target?case=tw-`;
+    const tuiSuffix = "continued-part";
+    const tuiFullTarget = `${tuiPrefix}${tuiSuffix}`;
+    await control({
+      writeLive: `\r\n\r\n  - \u001b[4m${tuiPrefix}\u001b[0m\r\n  \u001b[4m${tuiSuffix}\u001b[0m\r\n`,
+    });
+    await page.waitForFunction(() => document.querySelector(".xterm-rows")?.textContent?.includes("continued-part"));
+    await delay(80);
+    const tuiGrid = await measureTerminalGrid(page, cols, rows);
+    const tuiTopIdx = tuiGrid.liveRows.findIndex((r) => r.text.includes("case=tw-"));
+    const tuiBotIdx = tuiGrid.liveRows.findIndex((r) => r.text.includes("continued-part"));
+    check(tuiTopIdx >= 0 && tuiBotIdx === tuiTopIdx + 1, "TUI hard-wrapped rows not aligned", tuiGrid.liveRows);
+
+    const tuiTopPoint = {
+      x: tuiGrid.screen.left + tuiGrid.cellW * 12,
+      y: tuiGrid.liveRows[tuiTopIdx].top + tuiGrid.liveRows[tuiTopIdx].height / 2,
+    };
+    const tuiBotPoint = {
+      x: tuiGrid.screen.left + tuiGrid.cellW * 5,
+      y: tuiGrid.liveRows[tuiBotIdx].top + tuiGrid.liveRows[tuiBotIdx].height / 2,
+    };
+
+    await page.mouse.move(tuiBotPoint.x, tuiBotPoint.y);
+    await page.keyboard.down("Control");
+    try {
+      await eventually(async () => {
+        const state = await page.evaluate(() => ({
+          statusVisible: !document.querySelector(".persea-unified-link-status")?.hidden,
+          statusTarget: document.querySelector(".persea-unified-link-status")?.dataset.linkTarget || "",
+          liveBars: document.querySelectorAll(".persea-unified-live-links .persea-unified-link-bar").length,
+        }));
+        check(
+          state.statusVisible && state.statusTarget === tuiFullTarget && state.liveBars === 2,
+          "Ctrl-hover on TUI hard-wrapped continuation row must highlight both rows and show full URL",
+          { state, tuiFullTarget },
+        );
+      });
+    } finally {
+      await page.keyboard.up("Control");
+    }
+
+    const tuiPopups = [];
+    const onTuiPage = (p) => tuiPopups.push(p);
+    context.on("page", onTuiPage);
+    await page.keyboard.down("Control");
+    await page.mouse.click(tuiBotPoint.x, tuiBotPoint.y);
+    await page.keyboard.up("Control");
+    await eventually(() => check(tuiPopups.length === 1, "Ctrl+Click on TUI hard-wrapped continuation row must open 1 tab", { count: tuiPopups.length }));
+    context.off("page", onTuiPage);
+    await verifyOpenedTab(tuiPopups[0], tuiFullTarget, page, originalUrl, "tui-hard-wrap");
+
+    // Drag across both TUI hard-wrapped rows and verify toolbar Copy unwraps the URL cleanly!
+    const dragStart = {
+      x: tuiGrid.screen.left + tuiGrid.cellW * 2,
+      y: tuiGrid.liveRows[tuiTopIdx].top + tuiGrid.liveRows[tuiTopIdx].height / 2,
+    };
+    const dragEnd = {
+      x: tuiGrid.screen.left + tuiGrid.cellW * 20,
+      y: tuiGrid.liveRows[tuiBotIdx].top + tuiGrid.liveRows[tuiBotIdx].height / 2,
+    };
+    await page.evaluate(() => {
+      window.__copiedPayload = null;
+      const clip = navigator.clipboard;
+      if (clip) {
+        Object.defineProperty(navigator, "clipboard", {
+          configurable: true,
+          value: {
+            writeText: async (text) => { window.__copiedPayload = { plain: text }; },
+            write: async (items) => {
+              const out = {};
+              for (const item of items) {
+                for (const type of item.types) {
+                  out[type] = await (await item.getType(type)).text();
+                }
+              }
+              window.__copiedPayload = out;
+            },
+          },
+        });
+      }
+    });
+    await page.mouse.move(dragStart.x, dragStart.y);
+    await page.mouse.down();
+    await page.mouse.move(dragEnd.x, dragEnd.y, { steps: 6 });
+    await page.mouse.up();
+    await eventually(async () => {
+      const pasteState = await page.evaluate(() => document.querySelector(".persea-unified-toolbar-paste")?.dataset.pasteState);
+      check(pasteState === "copy", "dragging across TUI hard-wrapped rows must enter Copy state", { pasteState });
+    });
+    await page.locator(".persea-unified-toolbar-paste").click();
+    await eventually(async () => {
+      const copied = await page.evaluate(() => window.__copiedPayload);
+      const plain = copied?.["text/plain"] ?? copied?.plain ?? "";
+      check(
+        plain.includes(tuiFullTarget) && !plain.includes(`${tuiPrefix}\n`),
+        "copying TUI hard-wrapped bullet rows must unwrap the URL cleanly without newline or indent spaces",
+        { copied, tuiFullTarget },
+      );
+    });
+
     checkConsole("desktop single terminal");
     console.log("terminal links chromium: desktop single-terminal PASS");
   } finally {

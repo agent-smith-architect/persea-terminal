@@ -15,6 +15,7 @@ import {
   resolveOscLinkUri,
   resolveSingleSelectedLink,
   resolveSingleSelectedUrl,
+  unwrapHardWrappedLinkSelection,
   type LinkSegment,
 } from "../src/terminal_links";
 
@@ -32,6 +33,8 @@ type MockCellSpec = Readonly<{
   chars?: string;
   width?: number;
   invisible?: boolean;
+  underline?: boolean;
+  fgPalette?: number;
 }>;
 
 type MockRowSpec = Readonly<{
@@ -43,18 +46,21 @@ function makeBufferCell(spec: MockCellSpec | undefined): IBufferCell {
   const chars = spec?.chars ?? "";
   const width = spec?.width ?? 1;
   const inv = spec?.invisible ? 1 : 0;
+  const underline = spec?.underline ? 1 : 0;
+  const hasFgPalette = spec?.fgPalette !== undefined;
+  const fgColor = spec?.fgPalette ?? 0;
   return {
     getWidth: () => width,
     getChars: () => chars,
     getCode: () => (chars ? chars.codePointAt(0) ?? 0 : 0),
-    getFgColorMode: () => 0,
+    getFgColorMode: () => (hasFgPalette ? 1 : 0),
     getBgColorMode: () => 0,
-    getFgColor: () => 0,
+    getFgColor: () => fgColor,
     getBgColor: () => 0,
     isBold: () => 0,
     isItalic: () => 0,
     isDim: () => 0,
-    isUnderline: () => 0,
+    isUnderline: () => underline,
     isBlink: () => 0,
     isInverse: () => 0,
     isInvisible: () => inv,
@@ -62,11 +68,11 @@ function makeBufferCell(spec: MockCellSpec | undefined): IBufferCell {
     isOverline: () => 0,
     isFgRGB: () => false,
     isBgRGB: () => false,
-    isFgPalette: () => false,
+    isFgPalette: () => hasFgPalette,
     isBgPalette: () => false,
-    isFgDefault: () => true,
+    isFgDefault: () => !hasFgPalette,
     isBgDefault: () => true,
-    isAttributeDefault: () => true,
+    isAttributeDefault: () => !underline && !hasFgPalette && !inv,
   };
 }
 
@@ -450,6 +456,232 @@ assertEqual(resolveSingleSelectedUrl("javascript:alert(1)"), undefined);
   const builtInOsc = resolveOscLinkUri("file:///srv/repo/app.ts#L5-L9", { realm: "local", fileBrowserRealms: ["local"] });
   assertEqual(builtInOsc?.url, "/file?realm=local&path=%2Fsrv%2Frepo%2Fapp.ts#L5-L9");
   assertEqual(builtInOsc?.file?.realm, "local");
+}
+
+// 13. TUI hard-wrapped URLs and Unix paths (styled & unstyled) + anti-false-positive guards.
+{
+  function styledRow(
+    parts: ReadonlyArray<Readonly<{ text: string; underline?: boolean; fgPalette?: number }>>,
+    cols: number,
+    isWrapped = false,
+  ): MockRowSpec {
+    const cells: MockCellSpec[] = [];
+    for (const part of parts) {
+      for (const ch of part.text) {
+        cells.push({
+          chars: ch,
+          width: 1,
+          ...(part.underline ? { underline: true } : {}),
+          ...(part.fgPalette !== undefined ? { fgPalette: part.fgPalette } : {}),
+        });
+      }
+    }
+    while (cells.length < cols) cells.push({ chars: "", width: 1 });
+    return { isWrapped, cells: cells.slice(0, cols) };
+  }
+
+  // 13a. Underlined TUI hard-wraps: host-dot break, hyphen-slug break, extension-dot break.
+  const tuiCols = 117;
+  const tuiRows: MockRowSpec[] = [
+    styledRow([
+      { text: "  \u2022 Master Index (start here): " },
+      { text: "https://reports.example.", underline: true },
+    ], tuiCols),
+    styledRow([
+      { text: "  " },
+      { text: "org/app/project_demo/reports/index.html", underline: true },
+    ], tuiCols),
+    styledRow([
+      { text: "  \u2022 Topic Models Explainer: " },
+      { text: "https://reports.example.org/app/project_demo/reports/2026-12-02_very-long-topic-models-", underline: true },
+    ], tuiCols),
+    styledRow([
+      { text: "  " },
+      { text: "explainer/index.html", underline: true },
+    ], tuiCols),
+    styledRow([
+      { text: "  \u2022 Deep Dive Analysis: " },
+      { text: "https://reports.example.org/app/project_demo/reports/2026-12-01_deep-dive-walkthrough/index.", underline: true },
+    ], tuiCols),
+    styledRow([
+      { text: "  " },
+      { text: "html", underline: true },
+    ], tuiCols),
+  ];
+  const tuiBufSrc = bufferLineSource(makeMockBuffer(tuiCols, tuiRows), tuiCols);
+
+  const expected1 = "https://reports.example.org/app/project_demo/reports/index.html";
+  const hit1Top = resolveLinkAt(tuiBufSrc, 0, 35);
+  const hit1Bot = resolveLinkAt(tuiBufSrc, 1, 10);
+  assertEqual(hit1Top?.url, expected1, "host-dot break top row must resolve full URL");
+  assertEqual(hit1Bot?.url, expected1, "host-dot break continuation row must resolve full URL");
+  assertDeepEqual(hit1Top?.segments, [
+    { row: 0, startCol: 31, endCol: 55 },
+    { row: 1, startCol: 2, endCol: 41 },
+  ]);
+  assertDeepEqual(hit1Bot?.segments, hit1Top?.segments);
+  // Leading 2-space indent on continuation row must NOT activate the link.
+  assertEqual(resolveLinkAt(tuiBufSrc, 1, 0), undefined);
+
+  const expected2 = "https://reports.example.org/app/project_demo/reports/2026-12-02_very-long-topic-models-explainer/index.html";
+  assertEqual(resolveLinkAt(tuiBufSrc, 2, 40)?.url, expected2, "hyphen break top row must resolve full URL");
+  assertEqual(resolveLinkAt(tuiBufSrc, 3, 5)?.url, expected2, "hyphen break bottom row must resolve full URL");
+
+  const expected3 = "https://reports.example.org/app/project_demo/reports/2026-12-01_deep-dive-walkthrough/index.html";
+  assertEqual(resolveLinkAt(tuiBufSrc, 4, 40)?.url, expected3, "extension-dot break top row must resolve full URL");
+  assertEqual(resolveLinkAt(tuiBufSrc, 5, 3)?.url, expected3, "extension-dot break bottom row must resolve full URL");
+
+  // Frozen snapshot carries segment styles and resolves identical multi-row TUI hard wraps.
+  const frozenTuiSnap: FrozenTerminalSnapshot = {
+    bufferType: "normal",
+    columns: tuiCols,
+    rows: 2,
+    baseY: 0,
+    viewportY: 0,
+    fontFamily: "monospace",
+    fontSizePixels: 14,
+    rowHeightPixels: 18,
+    lines: [
+      {
+        text: "  \u2022 Master Index (start here): https://reports.example.",
+        isWrapped: false,
+        segments: [
+          { text: "  \u2022 Master Index (start here): ", style: {} },
+          { text: "https://reports.example.", style: { underline: true } },
+        ],
+      },
+      {
+        text: "  org/app/project_demo/reports/index.html",
+        isWrapped: false,
+        segments: [
+          { text: "  ", style: {} },
+          { text: "org/app/project_demo/reports/index.html", style: { underline: true } },
+        ],
+      },
+    ],
+  };
+  const frozenTuiSrc = frozenLineSource(frozenTuiSnap);
+  assertEqual(resolveLinkAt(frozenTuiSrc, 0, 35)?.url, expected1, "frozenLineSource must resolve underlined TUI hard-wrap top row");
+  assertEqual(resolveLinkAt(frozenTuiSrc, 1, 12)?.url, expected1, "frozenLineSource must resolve underlined TUI hard-wrap bottom row");
+
+  // 13b. 3-line hard-wrapped underlined URL resolves from row 0, row 1, AND row 2.
+  const threeCols = 60;
+  const threeRows: MockRowSpec[] = [
+    styledRow([{ text: "  " }, { text: "https://reports.example.org/api/v1/exports?token=0123456-", underline: true }], threeCols),
+    styledRow([{ text: "  " }, { text: "789abcdef&filter=active&sort=desc&cursor=xyz9876543210-", underline: true }], threeCols),
+    styledRow([{ text: "  " }, { text: "final&limit=50", underline: true }], threeCols),
+  ];
+  const threeSrc = bufferLineSource(makeMockBuffer(threeCols, threeRows), threeCols);
+  const expectedThree = "https://reports.example.org/api/v1/exports?token=0123456-789abcdef&filter=active&sort=desc&cursor=xyz9876543210-final&limit=50";
+  assertEqual(resolveLinkAt(threeSrc, 0, 10)?.url, expectedThree);
+  assertEqual(resolveLinkAt(threeSrc, 1, 10)?.url, expectedThree);
+  assertEqual(resolveLinkAt(threeSrc, 2, 10)?.url, expectedThree);
+
+  // 13c. Colored hard-wrapped bare Unix path with trailing prose after continuation token.
+  const pathCols = 90;
+  const pathRows: MockRowSpec[] = [
+    styledRow([{ text: "  " }, { text: "/opt/app/releases/d018501a1417f1b7c79f4c8fad6d73a6e59df5f2-", fgPalette: 12 }], pathCols),
+    styledRow([
+      { text: "  " },
+      { text: "beb7bb5cced22eaf", fgPalette: 12 },
+      { text: " activated and verified" },
+    ], pathCols),
+  ];
+  const pathSrc = bufferLineSource(makeMockBuffer(pathCols, pathRows), pathCols);
+  const fileOpts = { realm: "local", fileBrowserRealms: ["local"] };
+  const pathTop = resolveLinkAt(pathSrc, 0, 10, fileOpts);
+  const pathBot = resolveLinkAt(pathSrc, 1, 6, fileOpts);
+  assertEqual(pathTop?.kind, "file");
+  assertEqual(pathTop?.copyText, "/opt/app/releases/d018501a1417f1b7c79f4c8fad6d73a6e59df5f2-beb7bb5cced22eaf");
+  assertEqual(pathBot?.copyText, pathTop?.copyText);
+  assertEqual(resolveLinkAt(pathSrc, 1, 22, fileOpts), undefined, "trailing prose after wrapped path must not become part of the link");
+
+  // 13d. Unstyled TUI hard-wrap (Claude Code / plain text overflow after hyphen or flush right edge).
+  const plainCols = 60;
+  const plainRows: MockRowSpec[] = [
+    asciiRow("  See https://docs.example.org/guides/very-long-section-", plainCols, false),
+    asciiRow("  overview/index.html for details.", plainCols, false),
+  ];
+  const plainSrc = bufferLineSource(makeMockBuffer(plainCols, plainRows), plainCols);
+  assertEqual(resolveLinkAt(plainSrc, 0, 15)?.url, "https://docs.example.org/guides/very-long-section-overview/index.html");
+  assertEqual(resolveLinkAt(plainSrc, 1, 8)?.url, "https://docs.example.org/guides/very-long-section-overview/index.html");
+
+  // 13e. Two separate wrapped URLs touching the same middle line resolve independently.
+  const dualCols = 42;
+  const dualRows: MockRowSpec[] = [
+    styledRow([{ text: "  " }, { text: "https://first.example.org/part-one-", underline: true }], dualCols),
+    styledRow([
+      { text: "  " },
+      { text: "tail", underline: true },
+      { text: " and " },
+      { text: "https://second.example.org/x-", underline: true },
+    ], dualCols),
+    styledRow([{ text: "  " }, { text: "end", underline: true }], dualCols),
+  ];
+  const dualSrc = bufferLineSource(makeMockBuffer(dualCols, dualRows), dualCols);
+  assertEqual(resolveLinkAt(dualSrc, 1, 3)?.url, "https://first.example.org/part-one-tail");
+  assertEqual(resolveLinkAt(dualSrc, 1, 20)?.url, "https://second.example.org/x-end");
+
+  // 13f. Anti-false-positive guards: must NEVER merge unrelated consecutive lines!
+  const guardCols = 80;
+  const sentenceRows: MockRowSpec[] = [
+    asciiRow("  Read the complete architecture specification at https://example.org/spec.", guardCols, false),
+    asciiRow("  Next we configure the worker pool.", guardCols, false),
+    asciiRow("  Check the deployment guide at https://example.org/guide.", guardCols, false),
+    asciiRow("  and then restart the daemon.", guardCols, false),
+  ];
+  const sentenceSrc = bufferLineSource(makeMockBuffer(guardCols, sentenceRows), guardCols);
+  assertEqual(resolveLinkAt(sentenceSrc, 0, 55)?.url, "https://example.org/spec", "sentence period + capitalized prose must NOT join");
+  assertEqual(resolveLinkAt(sentenceSrc, 2, 40)?.url, "https://example.org/guide", "sentence period + lowercase prose must NOT join");
+
+  const headingRows: MockRowSpec[] = [
+    styledRow([{ text: "  " }, { text: "https://example.org/first", underline: true }], guardCols),
+    styledRow([{ text: "  " }, { text: "Next Section Title", underline: true }], guardCols),
+    styledRow([{ text: "  " }, { text: "https://example.org/second", underline: true }], guardCols),
+    styledRow([{ text: "  " }, { text: "Overview", underline: true }], guardCols),
+    styledRow([{ text: "  " }, { text: "https://example.org/third", underline: true }], guardCols),
+    styledRow([{ text: "  " }, { text: "https://example.org/fourth", underline: true }], guardCols),
+  ];
+  const headingSrc = bufferLineSource(makeMockBuffer(guardCols, headingRows), guardCols);
+  assertEqual(resolveLinkAt(headingSrc, 0, 10)?.url, "https://example.org/first", "underlined multi-word heading must NOT merge");
+  assertEqual(resolveLinkAt(headingSrc, 2, 10)?.url, "https://example.org/second", "short underlined URL + short heading must NOT merge");
+  assertEqual(resolveLinkAt(headingSrc, 4, 10)?.url, "https://example.org/third", "adjacent underlined URLs must NOT merge");
+
+  const coloredPathList: MockRowSpec[] = [
+    styledRow([{ text: "  " }, { text: "/etc/hosts", fgPalette: 12 }], guardCols),
+    styledRow([{ text: "  " }, { text: "/etc/passwd", fgPalette: 12 }], guardCols),
+  ];
+  const coloredListSrc = bufferLineSource(makeMockBuffer(guardCols, coloredPathList), guardCols);
+  assertEqual(resolveLinkAt(coloredListSrc, 0, 5, fileOpts)?.copyText, "/etc/hosts", "adjacent colored paths must NOT merge");
+
+  // 13g. Smart copy unwrapping helper for multi-line single-link selections.
+  assertEqual(
+    unwrapHardWrappedLinkSelection("https://reports.example.\n  org/app/project_demo/reports/index.html"),
+    "https://reports.example.org/app/project_demo/reports/index.html",
+  );
+  assertEqual(
+    unwrapHardWrappedLinkSelection("(https://reports.example.org/path-\n  part/index.html)"),
+    "https://reports.example.org/path-part/index.html",
+  );
+  assertEqual(
+    resolveSingleSelectedUrl("https://reports.example.\n  org/app/index.html"),
+    "https://reports.example.org/app/index.html",
+  );
+  assertEqual(
+    unwrapHardWrappedLinkSelection("/opt/app/releases/d018501a1417f1b7c79f4c8fad6d73a6e59df5f2-\n  beb7bb5cced22eaf"),
+    "/opt/app/releases/d018501a1417f1b7c79f4c8fad6d73a6e59df5f2-beb7bb5cced22eaf",
+  );
+  assertEqual(
+    resolveSingleSelectedLink("/opt/app/releases/d018501a1417f1b7c79f4c8fad6d73a6e59df5f2-\n  beb7bb5cced22eaf", fileOpts)?.copyText,
+    "/opt/app/releases/d018501a1417f1b7c79f4c8fad6d73a6e59df5f2-beb7bb5cced22eaf",
+  );
+  // Negative unwrapHardWrappedLinkSelection cases: must return undefined.
+  assertEqual(unwrapHardWrappedLinkSelection("https://example.org/a"), undefined, "single line returns undefined");
+  assertEqual(unwrapHardWrappedLinkSelection("https://example.org/a\nhttps://example.org/b"), undefined, "two separate URLs must not merge");
+  assertEqual(unwrapHardWrappedLinkSelection("https://example.org/a\n\n  b"), undefined, "blank intermediate line must not merge");
+  assertEqual(unwrapHardWrappedLinkSelection("/etc/hosts\n/etc/passwd"), undefined, "two separate paths must not merge");
+  assertEqual(unwrapHardWrappedLinkSelection("/opt/foo\nbar"), undefined, "short non-wrapped path + word must not merge");
+  assertEqual(unwrapHardWrappedLinkSelection("const x = 1;\nconst y = 2;"), undefined, "code lines must not unwrap");
 }
 
 console.log("TERMINAL_LINKS_UNIT_PASS");
