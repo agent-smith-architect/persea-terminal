@@ -50,6 +50,7 @@ import { TerminalReaderSplit, type ReaderSplitSyncState } from "./terminal_reade
 import { isAutomatedTerminalReply, shouldScrollToBottomOnTerminalData } from "./terminal_input_scroll";
 import { bufferLineSource, frozenLineSource, hasFileLinkDestination, parseSafeHttpUrl, resolveLinkAt, resolveOscLinkUri, resolveSingleSelectedLink, unwrapHardWrappedLinkSelection, type FileLinkTarget, type LinkResolveOptions, type LinkSegment, type ResolvedTerminalLink } from "./terminal_links";
 import { TerminalLinkUI, isLinkActivationModifier, isLinkActivationModifierKey, openSafeExternalUrl, type LinkAnchorRect } from "./terminal_links_ui";
+import { flattenSearchSegments, formatSearchCountLabel, pickInitialMatchIndex, searchTerminalBuffer, stepSearchMatchIndex, type SearchHighlightSegment, type TerminalSearchMatch } from "./terminal_search";
 
 // Reattach burst limiter: more than this many re-attachable refusals within the
 // window means the session is genuinely stuck, so it degrades to a terminal
@@ -231,7 +232,25 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   private readonly historyBackdrop: TerminalHistoryBackdrop;
   private readonly readerSplit: TerminalReaderSplit;
   private readonly liveLinkLayer: HTMLDivElement;
+  private readonly liveSearchLayer: HTMLDivElement;
   private readonly linkUI: TerminalLinkUI;
+  private readonly searchBar: HTMLDivElement;
+  private readonly searchInput: HTMLInputElement;
+  private readonly searchCount: HTMLSpanElement;
+  private readonly searchCaseButton: HTMLButtonElement;
+  private readonly searchRegexButton: HTMLButtonElement;
+  private readonly searchPrevButton: HTMLButtonElement;
+  private readonly searchNextButton: HTMLButtonElement;
+  private searchOpen = false;
+  private searchCaseSensitive = false;
+  private searchRegex = false;
+  private searchMatches: readonly TerminalSearchMatch[] = Object.freeze([]);
+  private searchActiveIndex = -1;
+  private searchTruncated = false;
+  private searchInvalidRegex?: string;
+  private searchSegments?: readonly SearchHighlightSegment[];
+  private lastLiveSearchKey = "";
+  private searchRefreshTimer?: number;
   private selectLinkLayer?: HTMLDivElement;
   private filePreviewUrl?: string;
   private fileBrowserRealms: readonly string[] = Object.freeze([]);
@@ -1140,10 +1159,14 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     const liveLinkLayer = document.createElement("div");
     liveLinkLayer.className = "persea-unified-live-links";
     liveLinkLayer.setAttribute("aria-hidden", "true");
-    scrollRange.append(historyBackdrop.element, host, liveLinkLayer);
+    const liveSearchLayer = document.createElement("div");
+    liveSearchLayer.className = "persea-unified-live-search";
+    liveSearchLayer.setAttribute("aria-hidden", "true");
+    scrollRange.append(historyBackdrop.element, host, liveSearchLayer, liveLinkLayer);
     viewport.append(scrollRange);
     this.historyBackdrop = historyBackdrop;
     this.liveLinkLayer = liveLinkLayer;
+    this.liveSearchLayer = liveSearchLayer;
     const loading = document.createElement("section");
     loading.className = "persea-unified-loading";
     loading.dataset.state = "replaying";
@@ -1562,7 +1585,119 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     toast.hidden = true;
     this.toast = toast;
 
-    shell.append(toolbar, connectionStatus, notice, stage, composerDock, this.keysPanel.element, keyBar, paused, refusal, toast, copyStatus);
+    // Terminal output Find capsule: floats out of grid flow inside the stage so
+    // opening/closing never alters viewport height or triggers tmux resize.
+    const searchBar = document.createElement("div");
+    searchBar.className = "persea-unified-search";
+    searchBar.setAttribute("role", "search");
+    searchBar.setAttribute("aria-label", "Find in terminal");
+    searchBar.hidden = true;
+    const searchInput = document.createElement("input");
+    searchInput.type = "search";
+    searchInput.className = "persea-unified-search__input";
+    searchInput.placeholder = "Find in terminal…";
+    searchInput.setAttribute("aria-label", "Find in terminal");
+    searchInput.setAttribute("autocomplete", "off");
+    searchInput.setAttribute("autocorrect", "off");
+    searchInput.setAttribute("autocapitalize", "off");
+    searchInput.spellcheck = false;
+    const searchCount = document.createElement("span");
+    searchCount.className = "persea-unified-search__count";
+    searchCount.setAttribute("aria-live", "polite");
+    const makeSearchBtn = (cls: string, label: string, title: string): HTMLButtonElement => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = `persea-unified-search__btn ${cls}`;
+      btn.textContent = label;
+      btn.title = title;
+      btn.setAttribute("aria-label", title);
+      return btn;
+    };
+    const searchCaseButton = makeSearchBtn("persea-unified-search__toggle", "Aa", "Match case");
+    searchCaseButton.setAttribute("aria-pressed", "false");
+    const searchRegexButton = makeSearchBtn("persea-unified-search__toggle", ".*", "Use regular expression");
+    searchRegexButton.setAttribute("aria-pressed", "false");
+    const searchPrevButton = makeSearchBtn("persea-unified-search__step", "↑", "Previous match (Shift+Enter)");
+    const searchNextButton = makeSearchBtn("persea-unified-search__step", "↓", "Next match (Enter)");
+    const searchCloseButton = makeSearchBtn("persea-unified-search__close", "×", "Close find (Escape)");
+    const searchControls = document.createElement("div");
+    searchControls.className = "persea-unified-search__controls";
+    searchControls.append(searchCaseButton, searchRegexButton, searchPrevButton, searchNextButton, searchCloseButton);
+    searchBar.append(searchInput, searchCount, searchControls);
+    this.searchBar = searchBar;
+    this.searchInput = searchInput;
+    this.searchCount = searchCount;
+    this.searchCaseButton = searchCaseButton;
+    this.searchRegexButton = searchRegexButton;
+    this.searchPrevButton = searchPrevButton;
+    this.searchNextButton = searchNextButton;
+
+    const onSearchInput = () => {
+      if (this.closed || !this.searchOpen) return;
+      this.runSearch(true);
+    };
+    const onSearchKeyDown = (event: KeyboardEvent) => {
+      if (event.isComposing) return;
+      if (event.key === "Enter") {
+        event.preventDefault();
+        event.stopPropagation();
+        this.stepSearch(event.shiftKey ? -1 : 1);
+      } else if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        this.closeSearch(true);
+      }
+    };
+    searchInput.addEventListener("input", onSearchInput);
+    searchInput.addEventListener("keydown", onSearchKeyDown);
+    const onShellSearchKeyDown = (event: KeyboardEvent) => {
+      if (this.closed || this.selectMode || event.isComposing) return;
+      if (this.isTerminalSearchShortcut(event)) {
+        event.preventDefault();
+        event.stopPropagation();
+        this.openSearch();
+        return;
+      }
+      if (event.key === "Escape" && this.searchOpen && this.searchBar.contains(event.target as Node | null)) {
+        event.preventDefault();
+        event.stopPropagation();
+        this.closeSearch(true);
+      }
+    };
+    shell.addEventListener("keydown", onShellSearchKeyDown);
+    this.cleanupListeners.push(
+      () => searchInput.removeEventListener("input", onSearchInput),
+      () => searchInput.removeEventListener("keydown", onSearchKeyDown),
+      () => shell.removeEventListener("keydown", onShellSearchKeyDown),
+      bindGenerationFencedClickActivation(searchCaseButton, () => {
+        if (this.closed) return;
+        this.searchCaseSensitive = !this.searchCaseSensitive;
+        this.searchCaseButton.setAttribute("aria-pressed", String(this.searchCaseSensitive));
+        this.runSearch(true);
+        this.searchInput.focus({ preventScroll: true });
+      }, () => !this.closed, () => this.keyInteractionGeneration),
+      bindGenerationFencedClickActivation(searchRegexButton, () => {
+        if (this.closed) return;
+        this.searchRegex = !this.searchRegex;
+        this.searchRegexButton.setAttribute("aria-pressed", String(this.searchRegex));
+        this.runSearch(true);
+        this.searchInput.focus({ preventScroll: true });
+      }, () => !this.closed, () => this.keyInteractionGeneration),
+      bindGenerationFencedClickActivation(searchPrevButton, () => {
+        if (this.closed) return;
+        this.stepSearch(-1);
+      }, () => !this.closed, () => this.keyInteractionGeneration),
+      bindGenerationFencedClickActivation(searchNextButton, () => {
+        if (this.closed) return;
+        this.stepSearch(1);
+      }, () => !this.closed, () => this.keyInteractionGeneration),
+      bindGenerationFencedClickActivation(searchCloseButton, () => {
+        if (this.closed) return;
+        this.closeSearch(true);
+      }, () => !this.closed, () => this.keyInteractionGeneration),
+    );
+
+    shell.append(toolbar, connectionStatus, notice, stage, composerDock, this.keysPanel.element, keyBar, paused, refusal, toast, searchBar, copyStatus);
     // A passing notice shown while typing is paused goes below the paused
     // notice instead of covering its button: the strip and the toast read
     // this offset, which is zero while the paused notice is not shown.
@@ -1708,6 +1843,14 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     });
     this.terminal.attachCustomKeyEventHandler((event) => {
       if (this.syntheticKeyDepth > 0) return true;
+      if (!this.closed && !this.selectMode && !event.isComposing && this.isTerminalSearchShortcut(event)) {
+        if (event.type === "keydown") {
+          event.preventDefault();
+          event.stopPropagation();
+          this.openSearch();
+        }
+        return false;
+      }
       if (
         !this.closed
         && !this.selectMode
@@ -2107,23 +2250,34 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     // would revert a manual zoom the moment its own scrollbar showed up.
     let observedInline = -1;
     let observedBlock = -1;
+    let observedShellBlock = -1;
     this.resizeObserver = new ResizeObserver((entries) => {
       if (!this.presented) return;
       const box = entries[entries.length - 1]?.borderBoxSize?.[0];
+      const shellBlock = this.shell.getBoundingClientRect().height;
       let heightOnly = false;
+      let internalHeightOnly = false;
       if (box) {
         if (box.inlineSize === 0 && box.blockSize === 0) return;
         if (box.inlineSize === observedInline && box.blockSize === observedBlock) return;
         heightOnly = observedInline !== -1 && box.inlineSize === observedInline;
+        internalHeightOnly = heightOnly
+          && observedShellBlock > 0
+          && shellBlock > 0
+          && Math.abs(shellBlock - observedShellBlock) <= 0.5;
         observedInline = box.inlineSize;
         observedBlock = box.blockSize;
+        if (!internalHeightOnly && shellBlock > 0) observedShellBlock = shellBlock;
       }
-      // On a coarse-pointer device a height-only box change is the software
-      // keyboard or the browser chrome coming and going. The fit ratio takes
-      // the smaller of the width and height ratios, so refitting here would
-      // flap the font on every keyboard open and close; the projection
-      // reconciles and the font stays put. Width remains the refit trigger.
-      if (heightOnly && this.coarsePointerQuery?.matches === true) {
+      // A height-only viewport change whose outer shell height did not change
+      // comes from in-flow chrome inside the pane (composer dock, keys panel,
+      // or mobile key bar) growing or shrinking; on a coarse pointer, software
+      // keyboard and browser chrome height changes behave the same way.
+      // Refitting here would flap the terminal font and shift scrollback while
+      // typing in the composer or toggling keys; reconcile the scroll anchor
+      // and keep the font steady. Outer shell resizes and width changes remain
+      // refit triggers.
+      if (internalHeightOnly || (heightOnly && this.coarsePointerQuery?.matches === true)) {
         this.scheduleReconcile();
         return;
       }
@@ -2251,9 +2405,13 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       // publication bookkeeping settled (false would make it retry forever).
       commitOverlayInset: async () => true,
       // "Reveal the live edge" survives as its invariant: after the panel
-      // takes or releases height, the operator who was at the prompt stays
-      // at the prompt.
-      revealLiveEdgeForOverlay: () => this.syncNativeScroll(true),
+      // takes or releases height, an operator who was at the prompt stays at
+      // the prompt, while an operator scrolled up in history stays pinned to
+      // their reading anchor instead of being yanked to the bottom.
+      revealLiveEdgeForOverlay: () => {
+        const anchor = this.captureResizeAnchor();
+        this.syncNativeScroll(anchor.following, anchor);
+      },
       // No reveal scheduler exists on this page; there is nothing to cancel.
       cancelPendingOverlayReveal: () => undefined,
       // Compact IS the unified design: reads force compact density, writes
@@ -2430,6 +2588,8 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     const readerSplitTile = tile("◫", "Reader split", "Toggle read-only scrollback split view");
     readerSplitTile.setAttribute("aria-pressed", "false");
     bind(readerSplitTile, () => { this.setSheet(false); this.toggleReaderSplit(); return false; });
+    const findTile = tile("⌕", "Find", "Find in terminal (Ctrl+Shift+F)");
+    bind(findTile, () => { this.setSheet(false); this.openSearch(); return false; });
     const keyboardSettings = tile("⚙", "Keyboard settings", "Keyboard settings: shared defaults and this device");
     bind(keyboardSettings, () => { this.setSheet(false); this.keysPanel.openSettings(); return false; });
     const help = tile("ⓘ", "Help", "Explain terminal controls"); bind(help, () => { this.openExplainer(undefined, help); return false; });
@@ -2466,7 +2626,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.syncFilesToolbarButton();
     const actionsGrid = document.createElement("div");
     actionsGrid.className = "persea-unified-sheet__grid";
-    actionsGrid.append(keys, imageTile, readerSplitTile, browseFilesTile, keyboardSettings, help, hideKeyboardTile, openLinkTile);
+    actionsGrid.append(keys, imageTile, findTile, readerSplitTile, browseFilesTile, keyboardSettings, help, hideKeyboardTile, openLinkTile);
     const scrollback = document.createElement("section"); scrollback.className = "persea-unified-sheet__scrollback";
     const scrollbackStatus = document.createElement("output"); scrollbackStatus.setAttribute("role", "status");
     const chooseHistory = (rows: ScrollbackRows, inherit: boolean): void => {
@@ -3384,6 +3544,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
 
   private enterSelectMode(cell?: Readonly<{ row: number; column: number }>): void {
     if (this.closed || this.selectMode || !this.committed || this.replaying) return;
+    if (this.searchOpen) this.closeSearch(false);
     this.clearLinkInteractions();
     const active = document.activeElement instanceof HTMLElement && this.shell.contains(document.activeElement)
       ? document.activeElement
@@ -4035,6 +4196,9 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       // The fit hint is judged once the Fit is actually available (the
       // grant arrives after this frame); see updateGeometryControl.
       this.fitHintPending = true;
+      if (this.searchOpen && this.searchInput.value.length > 0) {
+        this.scheduleSearchRefresh();
+      }
       return "ENQUEUED";
     }
     if (frame.type === "MODE") {
@@ -4875,6 +5039,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.modeOrderSerial++;
     this.pendingProtocolReplies.length = 0;
     this.clearSilentInputResume();
+    if (this.searchOpen) this.closeSearch(false);
     // Catch-up failures describe the previous session's history, and so does
     // a typing pause: the typing it reported was lost in that session.
     this.catchUpFailures = 0;
@@ -5010,6 +5175,8 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.clearSilentInputResume();
     this.modeOrderSerial++;
     this.linkUI.dispose();
+    this.closeSearch(false);
+    this.liveSearchLayer.remove();
     this.liveLinkLayer.remove();
     this.clipboardPanel?.dispose();
     this.preferenceSubscription?.dispose();
@@ -6499,6 +6666,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.viewport.scrollTop = Math.max(0, Math.min(maximumTop, targetTop));
     this.lastSyncedScrollTop = this.viewport.scrollTop;
     this.renderHistoryBackdrop();
+    if (this.searchOpen) this.syncLiveSearchHighlight(this.searchSegments);
     this.updateFitWidthChip();
     if (metricsChanged) this.refreshGeometryAffordances();
   }
@@ -6568,6 +6736,10 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       this.saveScrollAnchor();
       this.presented = false;
       this.cancelLiveScrollSync();
+      if (this.searchRefreshTimer !== undefined) {
+        window.clearTimeout(this.searchRefreshTimer);
+        this.searchRefreshTimer = undefined;
+      }
       if (this.autoFitFrame !== undefined) {
         cancelAnimationFrame(this.autoFitFrame);
         this.autoFitFrame = undefined;
@@ -6716,6 +6888,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.syncEvictionOffset();
     this.syncReaderSplit();
     const buffer = this.terminal.buffer.active;
+    this.syncLiveSearchHighlight(this.searchSegments);
     if (buffer.type !== "normal" || this.syncedBaseY <= 0) {
       this.historyBackdrop.hide();
       return;
@@ -6764,6 +6937,9 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   private handleTerminalRender(): void {
     if (this.closed || !this.presented || this.replaying || this.fitting || this.applyingProjection) return;
     if (this.terminal.modes.synchronizedOutputMode) return;
+    if (this.searchOpen && this.searchInput.value.length > 0) {
+      this.scheduleSearchRefresh();
+    }
     const buffer = this.terminal.buffer.active;
     if (this.syncOutputScrollDeferred) {
       this.syncOutputScrollDeferred = false;
@@ -6956,6 +7132,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     }
     // Width refits are refused on the alternate screen.
     this.syncReaderSplit();
+    if (this.searchOpen) this.runSearch(false);
     this.updateGeometryControl();
     this.updateFitWidthChip();
   }
@@ -7820,6 +7997,202 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       fragment.append(bar);
     }
     this.liveLinkLayer.replaceChildren(fragment);
+  }
+
+  private isTerminalSearchShortcut(event: KeyboardEvent): boolean {
+    if (event.altKey || event.key.toLowerCase() !== "f") return false;
+    // Ctrl+Shift+F works across every OS without colliding with plain Ctrl+F (0x06).
+    if (event.ctrlKey && event.shiftKey && !event.metaKey) return true;
+    // Cmd+F on macOS never reaches the PTY, so bind it naturally too.
+    const isMac = typeof navigator !== "undefined" && /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent);
+    return isMac && event.metaKey && !event.ctrlKey && !event.shiftKey;
+  }
+
+  openSearch(): void {
+    if (this.closed || this.selectMode) return;
+    const wasClosed = !this.searchOpen;
+    this.searchOpen = true;
+    this.searchBar.hidden = false;
+    if (wasClosed && this.terminal.hasSelection()) {
+      const selected = this.terminal.getSelection().trim();
+      if (selected.length > 0 && selected.length <= 120 && !/[\r\n]/.test(selected)) {
+        this.searchInput.value = selected;
+      }
+    }
+    this.searchInput.focus({ preventScroll: true });
+    this.searchInput.select();
+    this.runSearch(true);
+  }
+
+  closeSearch(returnFocus: boolean): void {
+    if (this.searchRefreshTimer !== undefined) {
+      window.clearTimeout(this.searchRefreshTimer);
+      this.searchRefreshTimer = undefined;
+    }
+    const wasOpen = this.searchOpen;
+    this.searchOpen = false;
+    this.searchBar.hidden = true;
+    this.searchMatches = Object.freeze([]);
+    this.searchActiveIndex = -1;
+    this.searchTruncated = false;
+    this.searchInvalidRegex = undefined;
+    this.searchSegments = undefined;
+    this.searchCount.textContent = "";
+    this.searchBar.dataset.searchInvalid = "false";
+    this.historyBackdrop.syncSearchHighlights(undefined);
+    this.syncLiveSearchHighlight(undefined);
+    if (wasOpen && returnFocus && !this.closed && this.presented) {
+      this.focusTerminalPreservingKeyboard();
+    }
+  }
+
+  private scheduleSearchRefresh(): void {
+    if (this.searchRefreshTimer !== undefined) return;
+    this.searchRefreshTimer = window.setTimeout(() => {
+      this.searchRefreshTimer = undefined;
+      if (this.closed || !this.presented || !this.searchOpen || !this.searchInput.value) return;
+      this.runSearch(false);
+    }, 180);
+  }
+
+  private visibleBufferRowRange(): Readonly<{ top: number; bottom: number }> {
+    const buffer = this.terminal.buffer.active;
+    if (buffer.type !== "normal") {
+      return Object.freeze({ top: 0, bottom: Math.max(0, this.terminal.rows - 1) });
+    }
+    const cellHeight = this.cellHeightPixels || this.measureCellHeight() || 16;
+    const top = Math.max(0, Math.floor((this.viewport.scrollTop - this.rowZeroY) / cellHeight));
+    const bottom = Math.max(top, Math.min(
+      Math.max(0, buffer.length - 1),
+      Math.ceil((this.viewport.scrollTop + this.viewport.clientHeight - this.rowZeroY) / cellHeight) - 1,
+    ));
+    return Object.freeze({ top, bottom });
+  }
+
+  private runSearch(jumpToMatch: boolean): void {
+    const query = this.searchInput.value;
+    const buffer = this.terminal.buffer.active;
+    const result = searchTerminalBuffer(buffer, query, {
+      caseSensitive: this.searchCaseSensitive,
+      regex: this.searchRegex,
+    });
+    this.searchMatches = result.matches;
+    this.searchTruncated = result.truncated;
+    this.searchInvalidRegex = result.invalidRegex;
+    if (result.matches.length === 0) {
+      this.searchActiveIndex = -1;
+    } else if (jumpToMatch || this.searchActiveIndex < 0 || this.searchActiveIndex >= result.matches.length) {
+      const range = this.visibleBufferRowRange();
+      this.searchActiveIndex = pickInitialMatchIndex(result.matches, range.top, range.bottom);
+    }
+    this.renderSearchState();
+    if (jumpToMatch && this.searchActiveIndex >= 0) {
+      this.scrollToSearchMatch(this.searchMatches[this.searchActiveIndex]!);
+    }
+  }
+
+  private stepSearch(delta: 1 | -1): void {
+    if (!this.searchOpen) return;
+    if (this.searchMatches.length === 0) {
+      if (this.searchInput.value.length > 0) this.runSearch(true);
+      return;
+    }
+    this.searchActiveIndex = stepSearchMatchIndex(this.searchActiveIndex, this.searchMatches.length, delta);
+    this.renderSearchState();
+    if (this.searchActiveIndex >= 0) {
+      this.scrollToSearchMatch(this.searchMatches[this.searchActiveIndex]!);
+    }
+  }
+
+  private renderSearchState(): void {
+    const hasQuery = this.searchInput.value.length > 0;
+    this.searchCount.textContent = formatSearchCountLabel(
+      this.searchActiveIndex,
+      this.searchMatches.length,
+      this.searchTruncated,
+      hasQuery,
+      this.searchInvalidRegex,
+    );
+    this.searchBar.dataset.searchInvalid = String(Boolean(this.searchInvalidRegex));
+    this.searchBar.dataset.searchEmpty = String(hasQuery && !this.searchInvalidRegex && this.searchMatches.length === 0);
+    const hasMatches = this.searchMatches.length > 0;
+    this.searchPrevButton.disabled = !hasMatches;
+    this.searchNextButton.disabled = !hasMatches;
+    this.searchSegments = hasMatches
+      ? flattenSearchSegments(this.searchMatches, this.searchActiveIndex)
+      : undefined;
+    this.historyBackdrop.syncSearchHighlights(this.searchSegments);
+    this.syncLiveSearchHighlight(this.searchSegments);
+  }
+
+  private scrollToSearchMatch(match: TerminalSearchMatch): void {
+    const buffer = this.terminal.buffer.active;
+    if (buffer.type !== "normal") return;
+    const cellHeight = this.cellHeightPixels || this.measureCellHeight() || 16;
+    const maxScroll = Math.max(0, this.viewport.scrollHeight - this.viewport.clientHeight);
+    const targetTop = this.rowZeroY + match.firstRow * cellHeight - Math.max(0, (this.viewport.clientHeight - cellHeight) / 2);
+    const clamped = Math.max(0, Math.min(maxScroll, targetTop));
+    if (Math.abs(this.viewport.scrollTop - clamped) > 0.5) {
+      this.viewport.scrollTop = clamped;
+      this.followingTail = this.isFollowingTail();
+      this.lastSyncedScrollTop = this.viewport.scrollTop;
+      this.applyCanonicalScroll();
+    } else {
+      this.historyBackdrop.syncSearchHighlights(this.searchSegments);
+      this.syncLiveSearchHighlight(this.searchSegments);
+    }
+  }
+
+  private syncLiveSearchHighlight(segments: readonly SearchHighlightSegment[] | undefined): void {
+    const buffer = this.terminal.buffer.active;
+    const screenBounds = this.renderedScreen()?.getBoundingClientRect();
+    const rangeBounds = this.scrollRange.getBoundingClientRect();
+    const zoom = this.localZoomFactor();
+    const cellHeight = this.cellHeightPixels || this.measureCellHeight() || 0;
+    const cellWidth = screenBounds && this.terminal.cols > 0
+      ? (screenBounds.width / zoom) / this.terminal.cols
+      : this.cellWidthPixels;
+    if (!segments || segments.length === 0 || !screenBounds || !(cellHeight > 0) || !(cellWidth > 0)) {
+      if (this.lastLiveSearchKey !== "") {
+        this.liveSearchLayer.replaceChildren();
+        this.lastLiveSearchKey = "";
+      }
+      return;
+    }
+    const baseRow = buffer.type === "normal" ? buffer.viewportY : 0;
+    const visible: Array<Readonly<{ liveRow: number; startCol: number; endCol: number; active: boolean }>> = [];
+    for (const seg of segments) {
+      const liveRow = seg.row - baseRow;
+      if (liveRow < 0 || liveRow >= this.terminal.rows) continue;
+      const startCol = Math.max(0, Math.min(this.terminal.cols, seg.startCol));
+      const endCol = Math.max(startCol, Math.min(this.terminal.cols, seg.endCol));
+      if (endCol > startCol) visible.push({ liveRow, startCol, endCol, active: seg.active });
+    }
+    if (visible.length === 0) {
+      if (this.lastLiveSearchKey !== "") {
+        this.liveSearchLayer.replaceChildren();
+        this.lastLiveSearchKey = "";
+      }
+      return;
+    }
+    const originLeft = (screenBounds.left - rangeBounds.left) / zoom;
+    const originTop = (screenBounds.top - rangeBounds.top) / zoom;
+    const key = `${originLeft.toFixed(1)},${originTop.toFixed(1)}|${cellWidth.toFixed(3)},${cellHeight.toFixed(3)}|${visible.map((v) => `${v.liveRow}:${v.startCol}-${v.endCol}:${v.active ? 1 : 0}`).join(",")}`;
+    if (key === this.lastLiveSearchKey) return;
+    this.lastLiveSearchKey = key;
+
+    const fragment = document.createDocumentFragment();
+    for (const seg of visible) {
+      const mark = document.createElement("div");
+      mark.className = seg.active
+        ? "persea-unified-search-mark persea-unified-search-mark--active"
+        : "persea-unified-search-mark";
+      mark.style.transform = `translate(${originLeft + seg.startCol * cellWidth}px, ${originTop + seg.liveRow * cellHeight}px)`;
+      mark.style.width = `${(seg.endCol - seg.startCol) * cellWidth}px`;
+      mark.style.height = `${cellHeight}px`;
+      fragment.append(mark);
+    }
+    this.liveSearchLayer.replaceChildren(fragment);
   }
 
   private syncSelectLinkHighlight(segments: readonly LinkSegment[] | undefined): void {

@@ -231,7 +231,8 @@ body.ws-document[data-ws-theme="catppuccin-mocha"] {
 .ws-cell[data-ws-surface="state"] .ws-cell__mount .persea-unified-connection,
 .ws-cell[data-ws-surface="state"] .ws-cell__mount .persea-unified-paused,
 .ws-cell[data-ws-surface="state"] .ws-cell__mount .persea-unified-refusal,
-.ws-cell[data-ws-surface="state"] .ws-cell__mount .persea-unified-toast { display: none; }
+.ws-cell[data-ws-surface="state"] .ws-cell__mount .persea-unified-toast,
+.ws-cell[data-ws-surface="state"] .ws-cell__mount .persea-unified-search { display: none; }
 .ws-cell__state[hidden] { display: none; }
 .ws-cell__state-headline { margin: 0; font-size: 1rem; font-weight: 650; color: var(--ws-fg); overflow-wrap: anywhere; }
 .ws-cell__state-detail { margin: 0; max-width: 34rem; font-size: .85rem; line-height: 1.45; color: var(--ws-muted); overflow-wrap: anywhere; }
