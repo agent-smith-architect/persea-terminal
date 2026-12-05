@@ -4278,7 +4278,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     // writesInFlight is zero, so control frames (COMMIT, MODE) can acknowledge
     // immediately instead of paying an extra empty terminal.write("") turn.
     if (this.writesInFlight === 0) {
-      done();
+      this.guardedWriteCallback(generation, "LIVE_WRITE_FAILED", done)();
       return;
     }
     this.inOrder(generation, "LIVE_WRITE_FAILED", "", done);
