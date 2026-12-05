@@ -100,6 +100,9 @@ body.ws-document {
   background: color-mix(in srgb, var(--ws-chrome) 75%, transparent);
   color: var(--ws-fg);
 }
+.ws-workspace-header a.ws-workspace-tab[data-ws-pooled="warm"] {
+  color: color-mix(in srgb, var(--ws-fg) 92%, var(--ws-muted));
+}
 .ws-workspace-header a.ws-workspace-tab[data-ws-pooled="cool"] {
   color: color-mix(in srgb, var(--ws-fg) 84%, var(--ws-muted));
 }
@@ -113,6 +116,7 @@ body.ws-document {
   opacity: .72;
 }
 .ws-workspace-tab[data-ws-current="true"] .ws-workspace-tab__glyph,
+.ws-workspace-tab[data-ws-pooled="warm"] .ws-workspace-tab__glyph,
 .ws-workspace-tab[data-ws-pooled="cool"] .ws-workspace-tab__glyph {
   opacity: 1;
 }

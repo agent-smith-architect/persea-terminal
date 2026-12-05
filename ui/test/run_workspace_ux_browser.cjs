@@ -798,7 +798,7 @@ async function main() {
       const ws02AttAfter = afterWsSwitch.attachments.find((a) => a.id === ws02AttBefore.id);
       const ws05AttAfter = afterWsSwitch.attachments.find((a) => a.session === "ws05" && a.live);
       assert.equal(ws03AttAfter?.id, ws03AttBefore.id, "switching Alpha -> Beta must reuse ws03's EXACT live socket even when it was switched under ws01");
-      assert.equal(ws02AttAfter?.live, false, "departed ws02 socket must be closed cleanly");
+      assert.equal(ws02AttAfter?.live, true, "departed live ws02 socket must stay live in Warm Pool for instant return");
       assert.ok(ws05AttAfter, "new adoptable session ws05 must attach live in Beta");
       const ws05Adoption = afterWsSwitch.adoptionBodies.find((b) => b.session_id === afterWsSwitch.sessions.find((s) => s.name === "ws05")?.sessionId);
       assert.ok(ws05Adoption?.authority && ws05Adoption.authority.session_id === ws05Adoption.session_id,
@@ -816,7 +816,7 @@ async function main() {
         const x = document.querySelector('.ws-cell[data-ws-session="ws05"] .xterm');
         if (x) x.dataset.wsPoolStamp = "ws05-pool";
       });
-      await control({ holdInventoryMs: 450 });
+      await control({ holdInventoryMs: 450, session: "ws01", holdPrepareMs: 500 });
       await page.locator(".ws-workspace-switcher__trigger").click();
       await page.locator('.ws-workspace-switcher__item[data-ws-workspace="Alpha"]').click();
       assert.equal(await page.locator(".ws-workspace-title").textContent(), "Alpha", "non-blocking switch must commit Alpha immediately without waiting for held inventory");
@@ -825,14 +825,15 @@ async function main() {
       await page.waitForFunction(() => document.querySelector(".ws-workspace-title")?.textContent === "Gamma"
         && document.querySelectorAll('.ws-cell[data-ws-state="live"] .xterm-rows').length === 2);
       await page.waitForTimeout(600);
+      await control({ holdInventoryMs: 0, session: "ws01", holdPrepareMs: 0 });
       const afterRace = await snap();
       assert.equal(await page.locator(".ws-workspace-title").textContent(), "Gamma", "late superseded Alpha switch must never repaint Gamma");
       assert.ok(page.url().includes("#name=Gamma"), `late superseded Alpha switch must never rewrite Gamma URL (${page.url()})`);
       const ws05PoolStamp = await page.evaluate(() => document.querySelector('.ws-cell[data-ws-session="ws05"] .xterm')?.dataset.wsPoolStamp ?? "");
-      assert.equal(ws05PoolStamp, "ws05-pool", "Beta -> Alpha -> Gamma must restore ws05 from the Cool Pool with its exact xterm DOM");
+      assert.equal(ws05PoolStamp, "ws05-pool", "Beta -> Alpha -> Gamma must restore ws05 from the Warm Pool with its exact xterm DOM");
       const gammaWs05Id = afterRace.attachments.find((a) => a.session === "ws05" && a.live)?.id;
-      assert.ok(gammaWs05Id, "ws05 must be live in Gamma");
-      assert.equal(afterRace.attachments.filter((a) => a.live).length, 2, "superseded Alpha attach must never leak an extra live socket");
+      assert.equal(gammaWs05Id, ws05AttAfter.id, "Beta -> Alpha -> Gamma must restore ws05 with its EXACT live socket");
+      assert.equal(afterRace.attachments.filter((a) => a.session === "ws01" && a.live).length, 0, "superseded Alpha attach must never leak a live ws01 socket");
       assert.ok(afterRace.attachments.every((a) => a.resizes === 0) && afterRace.counters.refits === 0, "raced workspace switch must emit zero resize/refit");
 
       // Direct overlapping switch Gamma -> Beta reuses ws05's EXACT live socket!
@@ -878,11 +879,10 @@ async function main() {
       await page.locator('.ws-workspace-tab[data-ws-workspace="Beta"]').click();
       await page.waitForFunction(() => document.querySelector(".ws-workspace-title")?.textContent === "Beta"
         && document.querySelectorAll('.ws-cell[data-ws-state="live"] .xterm-rows').length === 2);
-      // Wait for Beta's Cool Pool delta-resume WebSockets to finish connecting before snapshotting socketsBeforeBack.
-      for (let i = 0; i < 60; i += 1) {
-        if ((await snap()).attachments.filter((a) => a.live).length === 2) break;
-        await page.waitForTimeout(50);
-      }
+      // Wait for Beta's active panes to be live before snapshotting socketsBeforeBack.
+      await waitFixture("Beta active panes live before hashchange", (data) =>
+        data.attachments.some((a) => a.session === "ws03" && a.live)
+        && data.attachments.some((a) => a.session === "ws05" && a.live), 5000);
 
       // Bare hashchange / browser Back tears down active panes and shows destination's honest landing card (zero auto-attach!).
       const socketsBeforeBack = (await snap()).counters.websockets;
@@ -1992,21 +1992,132 @@ async function main() {
       await page.keyboard.press("s");
       await page.waitForFunction(() => [...document.querySelectorAll(".ws-pane-pill")].map((p) => p.dataset.wsSession).join(",") === "ws02,ws01");
 
-      // Switch AlphaPool -> BetaPool: AlphaPool panes suspend immediately (releasing control leases!).
+      // Switch AlphaPool -> BetaPool: healthy live AlphaPool panes park Warm
+      // (detached DOM, live sockets stay open for 0 ms instant switch & typing!).
+      const beforeWarmPeekSnap = await snap();
+      const alphaWs01IdBeforeWarm = beforeWarmPeekSnap.attachments.find((a) => a.session === "ws01" && a.live)?.id;
+      const alphaWs02IdBeforeWarm = beforeWarmPeekSnap.attachments.find((a) => a.session === "ws02" && a.live)?.id;
+      assert.ok(alphaWs01IdBeforeWarm && alphaWs02IdBeforeWarm, "AlphaPool ws01/ws02 must be live before warm peek");
+
       await page.locator(".ws-workspace-switcher__trigger").click();
       await page.locator('.ws-workspace-switcher__item[data-ws-workspace="BetaPool"]').click();
       await page.waitForFunction(() => document.querySelector(".ws-workspace-title")?.textContent === "BetaPool"
         && document.querySelectorAll('.ws-cell[data-ws-state="live"] .xterm-rows').length === 2);
 
-      const onBetaSnap = await snap();
-      assert.equal(onBetaSnap.attachments.filter((a) => a.session === "ws01" && a.live).length, 0, "departed ws01 must close socket immediately (lease released)");
-      assert.equal(onBetaSnap.attachments.filter((a) => a.session === "ws02" && a.live).length, 0, "departed ws02 must close socket immediately (lease released)");
-      assert.equal(onBetaSnap.attachments.filter((a) => a.live).length, 2, "live sockets must never exceed active pane count while AlphaPool is cooled");
+      const onBetaWarmSnap = await snap();
+      assert.equal(onBetaWarmSnap.attachments.find((a) => a.id === alphaWs01IdBeforeWarm)?.live, true, "departed ws01 must stay live in Warm Pool");
+      assert.equal(onBetaWarmSnap.attachments.find((a) => a.id === alphaWs02IdBeforeWarm)?.live, true, "departed ws02 must stay live in Warm Pool");
+      assert.equal(onBetaWarmSnap.attachments.filter((a) => a.live).length, 4, "active (2) + warm (2) live sockets must equal 4");
 
-      // Write delta output to ws01 while on BetaPool.
+      // Stream live output into Warm-parked ws01 while viewing BetaPool.
+      await control({ session: "ws01", writeLive: "\r\nWARM_POOL_LIVE_LINE_777\r\n" });
+
+      // Workspace Switcher must advertise AlphaPool as Live (green warm pill) with release control.
+      await page.locator(".ws-workspace-switcher__trigger").click();
+      await page.locator(".ws-workspace-switcher__menu:not([hidden])").waitFor();
+      const warmBadgeCheck = await page.evaluate(() => ({
+        pooledAttr: document.querySelector('.ws-workspace-switcher__item[data-ws-workspace="AlphaPool"]')?.dataset.wsPooled ?? "",
+        badgeText: document.querySelector('.ws-workspace-switcher__item[data-ws-workspace="AlphaPool"] .ws-workspace-switcher__warm-tag')?.textContent ?? "",
+        badgeTier: document.querySelector('.ws-workspace-switcher__item[data-ws-workspace="AlphaPool"] .ws-workspace-switcher__warm-tag')?.dataset.wsPool ?? "",
+        hasReleaseBtn: Boolean(document.querySelector('button.ws-workspace-switcher__sleep[aria-label="Release live panes for AlphaPool"]')),
+      }));
+      assert.equal(warmBadgeCheck.pooledAttr, "warm");
+      assert.equal(warmBadgeCheck.badgeText, "Live");
+      assert.equal(warmBadgeCheck.badgeTier, "warm");
+      assert.equal(warmBadgeCheck.hasReleaseBtn, true);
+
+      // Hold inventory for 2500ms and flip BetaPool -> AlphaPool: Warm Pool return
+      // paints at 0 ms with ZERO new WebSockets, ZERO HTTP, ZERO reconnect pill,
+      // preserved scroll anchor + unsaved layout + .xterm DOM, and IMMEDIATE t=0 typing!
+      const beforeWarmReturnSnap = await snap();
+      const ws01InputsBeforeWarmType = beforeWarmReturnSnap.attachments.filter((a) => a.session === "ws01").flatMap((a) => a.inputs).join("");
+      await control({ holdInventoryMs: 2500 });
+      await page.locator('.ws-workspace-switcher__item[data-ws-workspace="AlphaPool"]').click();
+      // Capture synchronous 0 ms return state BEFORE typing (typing intentionally
+      // scrolls xterm to the bottom on user input).
+      const warmReturnState = await page.evaluate(() => {
+        const scroller = document.querySelector('.ws-cell[data-ws-session="ws01"] .persea-unified-scroll');
+        return {
+          title: document.querySelector(".ws-workspace-title")?.textContent ?? "",
+          stamp: document.querySelector('.ws-cell[data-ws-session="ws01"] .xterm')?.dataset.wsCoolStamp ?? "",
+          pills: [...document.querySelectorAll(".ws-pane-pill")].map((p) => p.dataset.wsSession).join(","),
+          loadingHidden: document.querySelector('.ws-cell[data-ws-session="ws01"] .persea-unified-loading')?.hidden ?? false,
+          cellState: document.querySelector('.ws-cell[data-ws-session="ws01"]')?.dataset.wsState ?? "",
+          connText: [...document.querySelectorAll(".persea-unified-connection")].map((el) => el.textContent ?? "").join("|"),
+          scrollTop: scroller?.scrollTop ?? -1,
+        };
+      });
+      // Type IMMEDIATELY without waiting for any reconnect or held inventory!
+      await page.keyboard.type("warm-ok");
+      await page.waitForTimeout(120);
+      const warmPausedVisible = await page.evaluate(() => {
+        const paused = document.querySelector('.ws-cell[data-ws-session="ws01"] .persea-unified-paused');
+        return Boolean(paused && !paused.hidden && getComputedStyle(paused).display !== "none");
+      });
+      const afterWarmReturnSnap = await snap();
+      assert.equal(warmReturnState.title, "AlphaPool");
+      assert.equal(warmReturnState.stamp, "alpha-ws01-cool", "Warm Pool return must reuse ws01's exact .xterm DOM");
+      assert.equal(warmReturnState.pills, "ws02,ws01", "Warm Pool return must preserve unsaved working layout order");
+      assert.equal(warmReturnState.loadingHidden, true, "Warm Pool return must never flash Attaching");
+      assert.equal(warmReturnState.cellState, "live", "Warm Pool return must be immediately live at t=0");
+      assert.equal(warmReturnState.connText, "|", `Warm Pool return must never show Reconnecting pill (got ${JSON.stringify(warmReturnState.connText)})`);
+      assert.equal(warmPausedVisible, false, "Warm Pool return must never trigger Typing paused on immediate keystrokes");
+      assert.ok(Math.abs(warmReturnState.scrollTop - scrollBeforePark.scrollTop) <= 60,
+        `Warm Pool return must preserve mid-scrollback anchor near ${scrollBeforePark.scrollTop} (got ${warmReturnState.scrollTop})`);
+      assert.equal(afterWarmReturnSnap.attachments.length, beforeWarmReturnSnap.attachments.length,
+        "Warm Pool return must open ZERO new WebSockets");
+      assert.equal(afterWarmReturnSnap.counters.handleRequests, beforeWarmReturnSnap.counters.handleRequests,
+        "Warm Pool return must make ZERO /api/attachment-handles requests");
+      const ws01InputsAfterWarmType = afterWarmReturnSnap.attachments.find((a) => a.id === alphaWs01IdBeforeWarm)?.inputs.join("") ?? "";
+      assert.ok(ws01InputsAfterWarmType.length > ws01InputsBeforeWarmType.length && ws01InputsAfterWarmType.includes("warm-ok"),
+        `immediate t=0 typing after Warm Pool return must land directly on the original live socket (got ${JSON.stringify(ws01InputsAfterWarmType)})`);
+
+      // Scroll to bottom and verify live output streamed while Warm-parked is ALREADY painted!
+      await page.evaluate(() => {
+        const scroller = document.querySelector('.ws-cell[data-ws-session="ws01"] .persea-unified-scroll');
+        if (scroller) scroller.scrollTop = scroller.scrollHeight;
+      });
+      await page.waitForFunction(() => (document.querySelector('.ws-cell[data-ws-session="ws01"]')?.textContent ?? "").includes("WARM_POOL_LIVE_LINE_777"));
+
+      // Re-scroll ws01 mid-history before testing automatic Warm -> Cool demotion!
+      await page.evaluate((targetTop) => {
+        const scroller = document.querySelector('.ws-cell[data-ws-session="ws01"] .persea-unified-scroll');
+        if (scroller) {
+          scroller.scrollTop = targetTop;
+          scroller.dispatchEvent(new Event("scroll"));
+        }
+      }, scrollBeforePark.targetTop);
+      await page.waitForTimeout(80);
+      await control({ holdInventoryMs: 0 });
+
+      // Helper to switch to BetaPool and demote Warm-parked AlphaPool panes into
+      // Cool Pool (via transient browser_liveness while parked), confirming zero
+      // hidden background reconnect storm while on BetaPool.
+      const coolAlphaWhileOnBeta = async () => {
+        await page.locator('.ws-workspace-tab[data-ws-workspace="BetaPool"]').click();
+        await page.waitForFunction(() => document.querySelector(".ws-workspace-title")?.textContent === "BetaPool"
+          && document.querySelectorAll('.ws-cell[data-ws-state="live"] .xterm-rows').length === 2);
+        await control({ session: "ws01", closeLive: "browser_liveness" });
+        await control({ session: "ws02", closeLive: "browser_liveness" });
+        await waitFixture("AlphaPool warm->cool demotion", (data) =>
+          data.attachments.filter((a) => (a.session === "ws01" || a.session === "ws02") && a.live).length === 0, 5000);
+        await page.waitForTimeout(120);
+      };
+
+      // 15d-i. Automatic Warm -> Cool demotion on transient disconnect while parked:
+      // must stop hidden retry loops, flip switcher badge Live -> Ready, preserve
+      // DOM/scroll/layout on return with zero stale Reconnecting flash, and catch
+      // up via persea-resume. delta streaming!
+      await coolAlphaWhileOnBeta();
+      const onBetaSnap = await snap();
+      assert.equal(onBetaSnap.attachments.filter((a) => a.session === "ws01" && a.live).length, 0, "cooled ws01 must not reconnect while hidden");
+      assert.equal(onBetaSnap.attachments.filter((a) => a.session === "ws02" && a.live).length, 0, "cooled ws02 must not reconnect while hidden");
+      assert.equal(onBetaSnap.attachments.filter((a) => a.live).length, 2, "only active BetaPool sockets should remain live after AlphaPool cools");
+
+      // Write delta output to ws01 while AlphaPool is cooled on BetaPool.
       await control({ session: "ws01", writeLive: "COOL_POOL_DELTA_LINE_999" });
 
-      // Workspace Switcher must advertise AlphaPool as Ready with a release (×) control.
+      // Workspace Switcher must advertise cooled AlphaPool as Ready with release (×) control.
       await page.locator(".ws-workspace-switcher__trigger").click();
       await page.locator(".ws-workspace-switcher__menu:not([hidden])").waitFor();
       const poolBadgeCheck = await page.evaluate(() => ({
@@ -2019,8 +2130,9 @@ async function main() {
       assert.equal(poolBadgeCheck.hasReleaseBtn, true);
 
       // Hold inventory for 2500ms and flip BetaPool -> AlphaPool: must paint SYNCHRONOUSLY
-      // BEFORE held inventory returns, with zero "Attaching" loading overlay, preserving
-      // xterm DOM, unsaved layout, and scrolled-up position, then resume via persea-resume.!
+      // BEFORE held inventory returns, with zero "Attaching" loading overlay, zero stale
+      // "Reconnecting…" pill flash, preserving xterm DOM, unsaved layout, and scroll anchor,
+      // then resume via persea-resume.!
       await control({ holdInventoryMs: 2500 });
       await page.locator('.ws-workspace-switcher__item[data-ws-workspace="AlphaPool"]').click();
       const instantState = await page.evaluate(() => ({
@@ -2028,12 +2140,14 @@ async function main() {
         stamp: document.querySelector('.ws-cell[data-ws-session="ws01"] .xterm')?.dataset.wsCoolStamp ?? "",
         pills: [...document.querySelectorAll(".ws-pane-pill")].map((p) => p.dataset.wsSession).join(","),
         loadingHidden: document.querySelector('.ws-cell[data-ws-session="ws01"] .persea-unified-loading')?.hidden ?? false,
+        connText: [...document.querySelectorAll(".persea-unified-connection")].map((el) => el.textContent ?? "").join("|"),
       }));
       const midHoldSnap = await snap();
       assert.equal(instantState.title, "AlphaPool");
       assert.equal(instantState.stamp, "alpha-ws01-cool", "Cool Pool return must reuse ws01's exact .xterm DOM");
       assert.equal(instantState.pills, "ws02,ws01", "Cool Pool return must preserve unsaved working layout order");
       assert.equal(instantState.loadingHidden, true, "Cool Pool return must not flash the Attaching loading panel");
+      assert.equal(instantState.connText, "|", `Cool Pool return after warm->cool demotion must not flash stale Reconnecting pill (got ${JSON.stringify(instantState.connText)})`);
       assert.equal(midHoldSnap.attachments.some((a) => a.session === "ws01" && a.live), false,
         "Cool Pool must paint destination buffer synchronously while held inventory is still pending");
 
@@ -2072,7 +2186,29 @@ async function main() {
       const afterTypeSnap = await snap();
       const ws01InputsAfter = afterTypeSnap.attachments.filter((a) => a.session === "ws01").flatMap((a) => a.inputs).join("");
       assert.ok(ws01InputsAfter.length > ws01InputsBefore && ws01InputsAfter.includes("cool-ok"), "resumed Cool Pool pane must accept keyboard input cleanly");
-      assert.ok(afterTypeSnap.attachments.every((a) => a.resizes === 0) && afterTypeSnap.counters.refits === 0, "Cool Pool switching must emit zero resize/refit");
+      assert.ok(afterTypeSnap.attachments.every((a) => a.resizes === 0) && afterTypeSnap.counters.refits === 0, "Warm/Cool Pool switching must emit zero resize/refit");
+
+      // 15d-ia. Foreign takeover (control_displaced) while Warm-parked must NEVER
+      // fight/auto-reconnect while hidden, and returning immediately shows honest
+      // displaced state until operator explicitly clicks Take control!
+      await control({ holdInventoryMs: 0 });
+      await page.locator('.ws-workspace-tab[data-ws-workspace="BetaPool"]').click();
+      await page.waitForFunction(() => document.querySelector(".ws-workspace-title")?.textContent === "BetaPool"
+        && document.querySelectorAll('.ws-cell[data-ws-state="live"] .xterm-rows').length === 2);
+      const displacedBeforeWarmDisplace = (await snap()).sessions.find((s) => s.name === "ws01").displacedForeign;
+      await control({ session: "ws01", foreignHolder: true, closeLive: "control_displaced" });
+      await page.waitForTimeout(150);
+      assert.equal((await snap()).attachments.filter((a) => a.session === "ws01" && a.live).length, 0,
+        "control_displaced Warm-parked ws01 must stay detached without fighting");
+      await page.locator('.ws-workspace-tab[data-ws-workspace="AlphaPool"]').click();
+      await page.waitForFunction(() => document.querySelector(".ws-workspace-title")?.textContent === "AlphaPool"
+        && document.querySelector('.ws-cell[data-ws-session="ws01"]')?.dataset.wsState === "displaced", null, { timeout: 5000 });
+      assert.equal((await snap()).sessions.find((s) => s.name === "ws01").displacedForeign, displacedBeforeWarmDisplace,
+        "returning to a control_displaced Warm-parked pane must never auto-displace the other holder");
+      await page.locator('.ws-cell[data-ws-session="ws01"] .ws-cell__action[data-ws-affordance="take_control"]').click();
+      await page.waitForFunction(() => document.querySelector('.ws-cell[data-ws-session="ws01"]')?.dataset.wsState === "live", null, { timeout: 8000 });
+      await control({ session: "ws01", foreignHolder: false });
+      errors.length = 0;
 
       // 15d-ii. Zero-reflow floating connection pill + non-blanking retained pane reconnect!
       // Inject a transient browser_liveness close with PREPARE held 350 ms so we
@@ -2157,14 +2293,12 @@ async function main() {
         await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
       };
 
-      // 15d-iii. 0-HTTP-RTT cached-handle Cool Pool resume: flip to BetaPool, refresh
-      // presentation inventory (simulating the 30s background refresh on visibilitychange),
-      // then click the AlphaPool workspace tab directly -> must open resumed WebSockets
-      // through server-confirmed COMMIT + MODE(CONTROL) with ZERO handle, inventory, or
-      // CSRF round trips and ZERO "Reconnecting" strip flash!
-      await page.locator('.ws-workspace-tab[data-ws-workspace="BetaPool"]').click();
-      await page.waitForFunction(() => document.querySelector(".ws-workspace-title")?.textContent === "BetaPool"
-        && document.querySelectorAll('.ws-cell[data-ws-state="live"] .xterm-rows').length === 2);
+      // 15d-iii. 0-HTTP-RTT cached-handle Cool Pool resume: flip to BetaPool, cool
+      // AlphaPool, refresh presentation inventory (simulating the 30s background
+      // refresh on visibilitychange), then click the AlphaPool workspace tab directly
+      // -> must open resumed WebSockets through server-confirmed COMMIT + MODE(CONTROL)
+      // with ZERO handle, inventory, or CSRF round trips and ZERO "Reconnecting" strip flash!
+      await coolAlphaWhileOnBeta();
       await control({ holdInventoryMs: 0 });
       await refreshPresentationAndWait();
       const beforeCachedResume = await snap();
@@ -2195,14 +2329,12 @@ async function main() {
       assert.equal(connAfterCachedResume, "|", `cached-handle Cool Pool resume must not flash Reconnecting strip (got ${JSON.stringify(connAfterCachedResume)})`);
 
       // 15d-iv. Quiet restore partial-command guard + honest pending phase & picker:
-      // Flip to BetaPool, delay ws01 PREPARE by 600 ms, flip back to AlphaPool.
+      // Flip to BetaPool, cool AlphaPool, delay ws01 PREPARE by 600 ms, flip back to AlphaPool.
       // Verify ws01 cell honestly reports state=connecting (while surface=live keeps
       // retained output visible) and session tag reads "pending" before COMMIT, typing
       // "ab" pauses typing, typing "cd" after Control is still blocked, and clicking
       // "Resume typing" lets "abcd" go through cleanly.
-      await page.locator('.ws-workspace-tab[data-ws-workspace="BetaPool"]').click();
-      await page.waitForFunction(() => document.querySelector(".ws-workspace-title")?.textContent === "BetaPool"
-        && document.querySelectorAll('.ws-cell[data-ws-state="live"] .xterm-rows').length === 2);
+      await coolAlphaWhileOnBeta();
       await control({ session: "ws01", holdPrepareMs: 600 });
       const ws01InputsBeforeGuard = (await snap()).attachments.filter((a) => a.session === "ws01").flatMap((a) => a.inputs).join("");
       await page.locator('.ws-workspace-tab[data-ws-workspace="AlphaPool"]').click();
@@ -2240,9 +2372,7 @@ async function main() {
       // 15d-v. Expired CSRF cookie during cached-handle Cool Pool switch via workspace
       // tab (without opening the switcher menu): must refresh /api/csrf and reach
       // server-confirmed COMMIT + MODE(CONTROL) on both panes with 0 handle POSTs.
-      await page.locator('.ws-workspace-tab[data-ws-workspace="BetaPool"]').click();
-      await page.waitForFunction(() => document.querySelector(".ws-workspace-title")?.textContent === "BetaPool"
-        && document.querySelectorAll('.ws-cell[data-ws-state="live"] .xterm-rows').length === 2);
+      await coolAlphaWhileOnBeta();
       await refreshPresentationAndWait();
       const beforeCsrfResume = await snap();
       await context.clearCookies();
@@ -2264,9 +2394,7 @@ async function main() {
       // 15d-vi. Pre-PREPARE lease_held takeover on Cool Pool resume with expired
       // source binding + single workspace recovery owner (no duplicate Take control).
       assert.deepEqual(errors, [], `unexpected errors before 15d-vi: ${JSON.stringify(errors)}`);
-      await page.locator('.ws-workspace-tab[data-ws-workspace="BetaPool"]').click();
-      await page.waitForFunction(() => document.querySelector(".ws-workspace-title")?.textContent === "BetaPool"
-        && document.querySelectorAll('.ws-cell[data-ws-state="live"] .xterm-rows').length === 2);
+      await coolAlphaWhileOnBeta();
       await control({ session: "ws01", expireBindings: true, foreignHolder: true });
       const claimsBefore = (await snap()).takeoverClaims.length;
       await page.locator('.ws-workspace-tab[data-ws-workspace="AlphaPool"]').click();
@@ -2421,12 +2549,10 @@ async function main() {
       assert.ok(afterRestartSnap.counters.adoptions > adoptionsBeforeRestart,
         `unified_unavailable recovery must fetch post-trigger inventory and adopt (before=${adoptionsBeforeRestart}, after=${afterRestartSnap.counters.adoptions})`);
 
-      // 15d-xii. Mixed workspace switch (pooled ws01 + cold open ws05) with expired
+      // 15d-xii. Mixed workspace switch (cooled ws01 + cold open ws05) with expired
       // CSRF cookie via workspace tab: both panes must refresh CSRF and reach live
       // (cold ws05 must never strand at Attaching!).
-      await page.locator('.ws-workspace-tab[data-ws-workspace="BetaPool"]').click();
-      await page.waitForFunction(() => document.querySelector(".ws-workspace-title")?.textContent === "BetaPool"
-        && document.querySelectorAll('.ws-cell[data-ws-state="live"] .xterm-rows').length === 2);
+      await coolAlphaWhileOnBeta();
       await refreshPresentationAndWait();
       const beforeMixedSnap = await snap();
       await context.clearCookies();
@@ -2439,22 +2565,27 @@ async function main() {
         "mixed pooled+cold switch with expired CSRF cookie must refresh /api/csrf cleanly");
       assert.deepEqual(errors, [], `unexpected errors in 15d-xii: ${JSON.stringify(errors)}`);
 
-      // Return to AlphaPool so 15e release test checks AlphaPool in Cool Pool cleanly.
+      // Return to AlphaPool so 15e release test checks releasing a Warm workspace cleanly.
       await page.locator('.ws-workspace-tab[data-ws-workspace="AlphaPool"]').click();
       await page.waitForFunction(() => document.querySelector(".ws-workspace-title")?.textContent === "AlphaPool"
         && document.querySelectorAll('.ws-cell[data-ws-state="live"] .xterm-rows').length === 2, { timeout: 8000 });
 
-      // 15e. Switch to BetaPool and click AlphaPool's × release button in switcher -> evicts pool cleanly!
+      // 15e. Switch to BetaPool (AlphaPool parks Warm) and click AlphaPool's × release
+      // button in switcher -> immediately closes live sockets & evicts pool cleanly!
       await page.locator(".ws-workspace-switcher__trigger").click();
       await page.locator('.ws-workspace-switcher__item[data-ws-workspace="BetaPool"]').click();
       await page.waitForFunction(() => document.querySelector(".ws-workspace-title")?.textContent === "BetaPool");
+      assert.equal((await snap()).attachments.filter((a) => (a.session === "ws01" || a.session === "ws02") && a.live).length, 2,
+        "AlphaPool panes must stay live in Warm Pool before explicit × release");
       await page.locator(".ws-workspace-switcher__trigger").click();
-      await page.locator('button.ws-workspace-switcher__sleep[aria-label="Release cached panes for AlphaPool"]').click();
+      await page.locator('button.ws-workspace-switcher__sleep[aria-label="Release live panes for AlphaPool"]').click();
+      await waitFixture("AlphaPool warm × release closes live sockets", (data) =>
+        data.attachments.filter((a) => (a.session === "ws01" || a.session === "ws02") && a.live).length === 0, 5000);
       const afterRelease = await page.evaluate(() => ({
         pooledAttr: document.querySelector('.ws-workspace-switcher__item[data-ws-workspace="AlphaPool"]')?.dataset.wsPooled ?? "",
-        hasReleaseBtn: Boolean(document.querySelector('button.ws-workspace-switcher__sleep[aria-label="Release cached panes for AlphaPool"]')),
+        hasReleaseBtn: Boolean(document.querySelector('button.ws-workspace-switcher__sleep[aria-label="Release live panes for AlphaPool"]')),
       }));
-      assert.equal(afterRelease.pooledAttr, "", "clicking × release button must evict AlphaPool from Cool Pool");
+      assert.equal(afterRelease.pooledAttr, "", "clicking × release button must evict AlphaPool from Warm Pool");
       assert.equal(afterRelease.hasReleaseBtn, false, "× release button must disappear once AlphaPool is evicted");
 
       // 15f. Single-pane workspace hides per-pane maximize icon cleanly.

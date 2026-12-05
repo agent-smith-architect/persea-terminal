@@ -253,4 +253,154 @@ assertOk(concealedCopy);
 assertEqual(concealedCopy.plain, "pub        end", "SGR 8 concealed text must be masked to spaces in plain text");
 assertOk(!concealedCopy.plain.includes("SECRET") && !concealedCopy.html.includes("SECRET"), "SGR 8 concealed text must never leak into plain or HTML");
 
+// TUI hard-wrapped underlined URLs inside multi-line bullet lists unwrap cleanly
+// in BOTH plain text and rich HTML across live xterm and frozen snapshots,
+// while leaving non-link lines, code blocks, rectangular selections, and
+// underlined headings untouched.
+{
+  function makeUnderlinedLine(
+    parts: ReadonlyArray<Readonly<{ text: string; underline?: boolean }>>,
+    cols: number,
+  ) {
+    const cells: Array<ReturnType<typeof fakeCell>> = [];
+    for (const part of parts) {
+      for (const ch of part.text) {
+        const base = fakeCell(ch);
+        cells.push(part.underline ? { ...base, isUnderline: () => true } : base);
+      }
+    }
+    while (cells.length < cols) cells.push(fakeCell(" "));
+    return {
+      isWrapped: false,
+      getCell: (col: number) => cells[col] ?? fakeCell(" "),
+    };
+  }
+
+  const cols = 100;
+  const bulletLines = [
+    makeUnderlinedLine([
+      { text: "  \u2022 Master Index: " },
+      { text: "https://reports.example.", underline: true },
+    ], cols),
+    makeUnderlinedLine([
+      { text: "  " },
+      { text: "org/app/demo/reports/index.html", underline: true },
+    ], cols),
+    makeUnderlinedLine([
+      { text: "  \u2022 Deep Dive: " },
+      { text: "https://reports.example.org/app/demo/reports/2026-12-02_long-topic-", underline: true },
+    ], cols),
+    makeUnderlinedLine([
+      { text: "  " },
+      { text: "explainer/index.html", underline: true },
+    ], cols),
+    makeUnderlinedLine([{ text: "  Next steps: review findings." }], cols),
+  ];
+  const rawBulletSelection = [
+    "  \u2022 Master Index: https://reports.example.",
+    "  org/app/demo/reports/index.html",
+    "  \u2022 Deep Dive: https://reports.example.org/app/demo/reports/2026-12-02_long-topic-",
+    "  explainer/index.html",
+    "  Next steps: review findings.",
+  ].join("\n");
+  const bulletTerm = {
+    cols,
+    options: { fontFamily: "monospace", fontSize: 14, theme: { background: "#0b0f14", foreground: "#e6edf3" } },
+    hasSelection: () => true,
+    getSelection: () => rawBulletSelection,
+    getSelectionPosition: () => ({ start: { x: 0, y: 0 }, end: { x: 30, y: 4 } }),
+    buffer: { active: { length: bulletLines.length, getLine: (row: number) => bulletLines[row] } },
+  } as unknown as Terminal;
+
+  const bulletRich = extractLiveSelectionRichCopy(bulletTerm, 14);
+  assertOk(bulletRich, "bullet list with underlined wrapped URLs must extract cleanly");
+  assertEqual(
+    bulletRich.plain,
+    [
+      "  \u2022 Master Index: https://reports.example.org/app/demo/reports/index.html",
+      "  \u2022 Deep Dive: https://reports.example.org/app/demo/reports/2026-12-02_long-topic-explainer/index.html",
+      "  Next steps: review findings.",
+    ].join("\n"),
+    "underlined wrapped URLs in multi-line paragraph must unwrap cleanly without disturbing bullets",
+  );
+  assertOk(
+    bulletRich.html.includes("https://reports.example.org/app/demo/reports/index.html")
+      && bulletRich.html.includes("https://reports.example.org/app/demo/reports/2026-12-02_long-topic-explainer/index.html"),
+    "rich HTML must also keep unwrapped underlined URLs contiguous",
+  );
+
+  // Single unstyled wrapped URL selection unwraps in both plain text and HTML.
+  const unstyledCols = 70;
+  const unstyledLines = [
+    makeUnderlinedLine([{ text: "  https://docs.example.org/guides/very-long-" }], unstyledCols),
+    makeUnderlinedLine([{ text: "  section/index.html" }], unstyledCols),
+  ];
+  const unstyledTerm = {
+    cols: unstyledCols,
+    options: { fontFamily: "monospace", fontSize: 14, theme: { background: "#0b0f14", foreground: "#e6edf3" } },
+    hasSelection: () => true,
+    getSelection: () => "https://docs.example.org/guides/very-long-\n  section/index.html",
+    getSelectionPosition: () => ({ start: { x: 2, y: 0 }, end: { x: 20, y: 1 } }),
+    buffer: { active: { length: unstyledLines.length, getLine: (row: number) => unstyledLines[row] } },
+  } as unknown as Terminal;
+  const unstyledRich = extractLiveSelectionRichCopy(unstyledTerm, 14);
+  assertOk(unstyledRich);
+  assertEqual(unstyledRich.plain, "https://docs.example.org/guides/very-long-section/index.html");
+  assertOk(unstyledRich.html.includes("https://docs.example.org/guides/very-long-section/index.html"));
+
+  // Underlined short URL followed by underlined heading MUST NOT merge.
+  const headingLines = [
+    makeUnderlinedLine([{ text: "  " }, { text: "https://example.org/first", underline: true }], cols),
+    makeUnderlinedLine([{ text: "  " }, { text: "Next Section", underline: true }], cols),
+    makeUnderlinedLine([{ text: "  " }, { text: "https://example.org/second", underline: true }], cols),
+    makeUnderlinedLine([{ text: "  " }, { text: "Overview", underline: true }], cols),
+  ];
+  const rawHeading = "  https://example.org/first\n  Next Section\n  https://example.org/second\n  Overview";
+  const headingTerm = {
+    cols,
+    options: { fontFamily: "monospace", fontSize: 14, theme: { background: "#0b0f14", foreground: "#e6edf3" } },
+    hasSelection: () => true,
+    getSelection: () => rawHeading,
+    getSelectionPosition: () => ({ start: { x: 0, y: 0 }, end: { x: 10, y: 3 } }),
+    buffer: { active: { length: headingLines.length, getLine: (row: number) => headingLines[row] } },
+  } as unknown as Terminal;
+  const headingRich = extractLiveSelectionRichCopy(headingTerm, 14);
+  assertOk(headingRich);
+  assertEqual(headingRich.plain, rawHeading, "underlined headings must never merge onto preceding short URLs");
+
+  // Frozen Select snapshot unwraps underlined wrapped URLs identically.
+  const frozenWrapped: FrozenTerminalSnapshot = {
+    bufferType: "normal",
+    columns: cols,
+    rows: 2,
+    baseY: 0,
+    viewportY: 0,
+    fontFamily: "monospace",
+    fontSizePixels: 14,
+    rowHeightPixels: 18,
+    lines: [
+      {
+        text: "  \u2022 Link: https://reports.example.",
+        isWrapped: false,
+        segments: [
+          { text: "  \u2022 Link: ", style: {} },
+          { text: "https://reports.example.", style: { underline: true } },
+        ],
+      },
+      {
+        text: "  org/demo/index.html",
+        isWrapped: false,
+        segments: [
+          { text: "  ", style: {} },
+          { text: "org/demo/index.html", style: { underline: true } },
+        ],
+      },
+    ],
+  };
+  const frozenRich = extractFrozenRangeRichCopy(frozenWrapped, { row: 0, offset: 0 }, { row: 1, offset: 21 });
+  assertOk(frozenRich);
+  assertEqual(frozenRich.plain, "  \u2022 Link: https://reports.example.org/demo/index.html");
+  assertOk(frozenRich.html.includes("https://reports.example.org/demo/index.html"));
+}
+
 console.log("terminal_rich_copy: PASS");

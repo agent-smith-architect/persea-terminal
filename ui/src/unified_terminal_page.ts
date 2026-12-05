@@ -47,7 +47,7 @@ import { extractFrozenRangeRichCopy, extractLiveSelectionRichCopy, frozenStyleKe
 import { TerminalHistoryBackdrop, applyFrozenCellStyle } from "./terminal_history_backdrop";
 import { TerminalReaderSplit, type ReaderSplitSyncState } from "./terminal_reader_split";
 import { shouldScrollToBottomOnTerminalData } from "./terminal_input_scroll";
-import { bufferLineSource, frozenLineSource, hasFileLinkDestination, parseSafeHttpUrl, resolveLinkAt, resolveOscLinkUri, resolveSingleSelectedLink, type FileLinkTarget, type LinkResolveOptions, type LinkSegment, type ResolvedTerminalLink } from "./terminal_links";
+import { bufferLineSource, frozenLineSource, hasFileLinkDestination, parseSafeHttpUrl, resolveLinkAt, resolveOscLinkUri, resolveSingleSelectedLink, unwrapHardWrappedLinkSelection, type FileLinkTarget, type LinkResolveOptions, type LinkSegment, type ResolvedTerminalLink } from "./terminal_links";
 import { TerminalLinkUI, isLinkActivationModifier, isLinkActivationModifierKey, openSafeExternalUrl, type LinkAnchorRect } from "./terminal_links_ui";
 
 // Reattach burst limiter: more than this many re-attachable refusals within the
@@ -1701,7 +1701,8 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
         if (event.type === "keydown") {
           event.preventDefault();
           const rich = extractLiveSelectionRichCopy(this.terminal, this.renderedFontSize());
-          const text = rich?.plain ?? this.terminal.getSelection();
+          const raw = this.terminal.getSelection();
+          const text = rich?.plain ?? unwrapHardWrappedLinkSelection(raw) ?? raw;
           if (text) void this.copyToClips(text, rich?.html);
         }
         return false;
@@ -2956,7 +2957,8 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
         text = target.value.slice(target.selectionStart, target.selectionEnd);
         if (!text && this.host.contains(target)) {
           const rich = extractLiveSelectionRichCopy(this.terminal, this.renderedFontSize());
-          text = rich?.plain ?? this.terminal.getSelection();
+          const raw = this.terminal.getSelection();
+          text = rich?.plain ?? unwrapHardWrappedLinkSelection(raw) ?? raw;
           richHtml = rich?.html;
           terminalOwnedCopy = text.length > 0;
         }
@@ -2973,7 +2975,8 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
         const targetIsEditable = target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement || (target instanceof HTMLElement && target.isContentEditable);
         if (selection?.anchorNode && selection.focusNode && this.selectBody.contains(selection.anchorNode) && this.selectBody.contains(selection.focusNode)) {
           const rich = this.frozenSelectionRichCopy();
-          text = rich?.plain ?? selection.toString();
+          const raw = selection.toString();
+          text = rich?.plain ?? unwrapHardWrappedLinkSelection(raw) ?? raw;
           richHtml = rich?.html;
           terminalOwnedCopy = text.length > 0;
         } else if (
@@ -2985,7 +2988,8 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
           )
         ) {
           const rich = extractLiveSelectionRichCopy(this.terminal, this.renderedFontSize());
-          text = rich?.plain ?? this.terminal.getSelection();
+          const raw = this.terminal.getSelection();
+          text = rich?.plain ?? unwrapHardWrappedLinkSelection(raw) ?? raw;
           richHtml = rich?.html;
           terminalOwnedCopy = text.length > 0;
         }
@@ -3586,7 +3590,8 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   private copyLiveSelection(text: string): void {
     const attempt = (this.selectCopyAttempt += 1);
     const rich = extractLiveSelectionRichCopy(this.terminal, this.renderedFontSize());
-    void this.copyToClips(text, rich?.html).then((result) => {
+    const copyText = rich?.plain ?? unwrapHardWrappedLinkSelection(text) ?? text;
+    void this.copyToClips(copyText, rich?.html).then((result) => {
       if (this.closed || attempt !== this.selectCopyAttempt) return;
       if (result.local) {
         // the copied range is consumed, so the slot can return to
@@ -3603,9 +3608,10 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     const text = this.selectSelectionValue;
     if (!this.selectMode || text === "") return;
     const rich = this.frozenSelectionRichCopy();
+    const copyText = rich?.plain ?? unwrapHardWrappedLinkSelection(text) ?? text;
     const epoch = this.selectEpoch;
     const attempt = (this.selectCopyAttempt += 1);
-    void this.copyToClips(text, rich?.html).then((result) => {
+    void this.copyToClips(copyText, rich?.html).then((result) => {
       if (!this.selectMode || epoch !== this.selectEpoch || attempt !== this.selectCopyAttempt) return;
       if (!result.local) {
         this.selectStatus.textContent = "Copy failed · selection remains frozen";
@@ -5204,6 +5210,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.quietResumeActive = true;
     this.pauseOnPreControlDrop = true;
     this.quietResumePendingStatus = undefined;
+    this.connectionStatus.textContent = "";
     this.quietResumeTimer = window.setTimeout(() => {
       this.quietResumeTimer = undefined;
       if (!this.closed && this.quietResumeActive) {

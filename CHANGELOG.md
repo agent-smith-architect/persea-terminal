@@ -4,6 +4,18 @@ Notable user-facing changes are recorded here. Releases use [Semantic Versioning
 
 ## Unreleased
 
+## 0.1.54 — 2026-12-05
+
+### Improved
+
+- **Two-tier Warm → Cool desktop workspace pool (`workspace_page.ts`, `workspace_page.css`, `unified_terminal_page.ts`):**
+  - Kept healthy live desktop saved-workspace panes **Warm** (detached DOM via `setPresented(false)` with live WebSockets, silent xterm writes, and Web Worker liveness active) for up to 5 minutes idle and 12 warm panes across recently visited workspaces, so peeking into another workspace and switching back paints at `0 ms` with zero new WebSockets, zero HTTP round trips, zero `"Reconnecting…"` pill, live output already rendered, and immediate `t = 0` typing without triggering `"Typing paused"`.
+  - Automatically demoted Warm panes cleanly into the existing **Cool Pool** (up to 6 workspaces / 36 suspended panes) on 5-minute idle expiry, LRU warm-pane overflow, or any transient/reattach disconnect while parked — stopping hidden background retry loops, clearing any stale connection pill text on `beginQuietResume()`, preserving broker-restart inventory fencing (`unified_reattach`), and surfacing honest `takeover_pending` without fighting if another device takes control (`control_displaced`) while Warm-parked.
+  - Distinguished Warm (**Live** green badge, one-click `×` disconnect) vs Cool (**Ready** muted badge) workspaces in the Workspace Switcher and tab strip while keeping `pagehide` / teardown cleanup and coarse-touch behavior unchanged.
+- **TUI hard-wrapped URL/path detection & smart copy unwrapping (`terminal_links.ts`, `terminal_rich_copy.ts`, `unified_terminal_page.ts`):**
+  - Reassembled multi-line URLs and absolute Unix file paths broken across hard newlines with leading indentation by TUI agents and CLI formatters (matching ANSI underline continuity, explicit non-default color continuity, and bounded overflow/joiner wraps across up to 4 continuation lines in live xterm, Frozen Select, and Reader Split), while strictly rejecting false positives such as sentence-ending periods followed by prose, underlined headings, adjacent links/paths, and bullet items.
+  - Unwrapped TUI hard-wrapped underlined URLs cleanly in both `text/plain` and `text/html` across multi-line selections (and unwrapped single multi-line wrapped URL/path selections across `Ctrl+Shift+C`, native `copy`, toolbar Copy, Frozen Select Copy, and Reader Split Copy) without altering code blocks, rectangular selections, tables, or normal prose.
+
 ## 0.1.53 — 2026-12-05
 
 ### Fixed
