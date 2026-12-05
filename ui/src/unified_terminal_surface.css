@@ -314,8 +314,8 @@
    the stage so reconnecting or loading history never shrinks the viewport,
    triggers ResizeObserver, overlaps any toolbar height, or shifts the outline. */
 .persea-unified-connection {
-  grid-row: 4;
-  grid-column: 1;
+  grid-row: 4 / 5;
+  grid-column: 1 / 2;
   position: absolute;
   top: 0.45rem;
   right: 0.65rem;
@@ -339,12 +339,12 @@
   -webkit-backdrop-filter: blur(8px);
   pointer-events: none;
 }
-/* On narrow viewports where top-center input warnings/toasts would overlap
-   the top-right connection pill, defer the passive pill until they clear. */
-@media (max-width: 600px) {
-  .persea-unified-terminal:has(> .persea-unified-refusal:not([hidden]), > .persea-unified-toast:not([hidden])) > .persea-unified-connection {
-    display: none;
-  }
+/* When the top-right connection pill is active, position passing refusals and
+   toasts in a dedicated lower lane so both remain readable with zero overlap
+   at any window or split-pane width. */
+.persea-unified-connection:not(:empty) ~ .persea-unified-refusal,
+.persea-unified-connection:not(:empty) ~ .persea-unified-toast {
+  top: calc(2.4rem + var(--persea-unified-paused-offset, 0px));
 }
 .persea-unified-connection::before {
   content: "";
@@ -374,8 +374,8 @@
 }
 
 .persea-unified-notice {
-  grid-row: 4;
-  grid-column: 1;
+  grid-row: 4 / 5;
+  grid-column: 1 / 2;
   position: absolute;
   top: 0.75rem;
   left: 50%;

@@ -29,7 +29,8 @@ import type { OperatorPreferencePort } from "./operator_preferences";
 import type { CommitFocusPolicy } from "./unified_focus_claim";
 import type { UnifiedInventoryDetail } from "./unified_close_policy";
 import type { WorkspaceRecord } from "./workspace_api";
-import { UnifiedTerminalPage, type UnifiedTerminalPageOptions, type WidthRefitAttempt, type WidthRefitResult } from "./unified_terminal_page";
+import { UnifiedTerminalPage, type TakeoverUIState, type UnifiedTerminalPageOptions, type WidthRefitAttempt, type WidthRefitResult } from "./unified_terminal_page";
+import { nextInventoryReadOrder } from "./inventory_read_order";
 import { ReconnectRefusal, WebSocketAttachmentTransport, type AttachmentEndpoint, type AttachmentTransportSink, type ReconnectStatus } from "./websocket_attachment_transport";
 
 export type UnifiedEngine = "unified-dev";
@@ -87,6 +88,13 @@ export async function freshEndpoint(mode: AttachmentMode, historyRows: HistoryCh
   return Object.freeze({ url: attachmentURL(handle, mode), protocols: Object.freeze(attachmentProtocols(handle, mode, historyRows, engine)) });
 }
 
+class TakeoverRequestError extends Error {
+  constructor(public readonly code: string, public readonly status: number) {
+    super(code);
+    this.name = "TakeoverRequestError";
+  }
+}
+
 // resume is read once the claim is granted, as the endpoint is built: a page
 // claims control when its own connection has ended (most often a drop the
 // server has not noticed yet, so its lease is still held), and the socket swap
@@ -108,7 +116,7 @@ export async function takeoverEndpoint(claim: Readonly<{ offer: string } | { sou
         if (Object.keys(fields).length === 1 && typeof fields.code === "string" && /^[a-z][a-z0-9_]{0,63}$/.test(fields.code)) code = fields.code;
       }
     } catch { /* the UI exposes only its closed fallback code */ }
-    throw new Error(code);
+    throw new TakeoverRequestError(code, response.status);
   }
   const handle = parseFreshHandle(await response.json());
   const resumeProtocol = await resume?.();
@@ -163,6 +171,8 @@ export type UnifiedPaneObserver = Readonly<{
   projectionDetail?(detail: UnifiedInventoryDetail | undefined): void;
   // A takeover claim this pane made (automatic or manual), before the request.
   takeoverClaim?(claim: "offer" | "source"): void;
+  // Manual takeover progress and refusal state for host recovery cards.
+  takeoverState?(state: TakeoverUIState): void;
   // The identity re-mint path ran: it read an inventory snapshot and either
   // minted from it or refused.
   identityResolve?(outcome: "minted" | "session_gone" | "identity_ambiguous" | "identity_invalid" | "unified_unavailable"): void;
@@ -255,6 +265,8 @@ export type UnifiedPaneControllerOptions = Readonly<{
   onScrollbackChanged?(rows: HistoryChoice): void;
   // The one-time handle this pane opens with.
   initialHandle: string;
+  // Pre-validated CSRF token when the caller already ensured the cookie is live.
+  initialCSRF?: string;
   // The pinned incarnation key the identity re-mint resolves — the single
   // terminal's fragment `draft_scope`, or a workspace leaf's
   // ResolvedPaneIdentity.incarnationKey. Null: the pane has no identity and an
@@ -358,6 +370,7 @@ export class UnifiedPaneController {
   private disposed = false;
   private resumeOnRestore = false;
   private snapshotGeneration: number;
+  private minIdentityReadOrder = 0;
   private projectionDetail?: UnifiedInventoryDetail;
   private readonly counters = { sourceRemints: 0, identityRemints: 0, takeovers: 0, adoptions: 0, switches: 0 };
   private currentIdentity: RuntimePaneIdentity;
@@ -413,7 +426,7 @@ export class UnifiedPaneController {
       ...(options.imageRealm ? { imageRealm: options.imageRealm } : {}),
     });
     this.transport = new WebSocketAttachmentTransport(
-      attachmentURL(options.initialHandle, mode), undefined, attachmentProtocols(options.initialHandle, mode, historyRows, engine),
+      attachmentURL(options.initialHandle, mode), undefined, attachmentProtocols(options.initialHandle, mode, historyRows, engine, undefined, options.initialCSRF),
       (signal, source) => this.mintFromSource(signal, source), undefined, undefined, undefined, undefined, (signal) => this.identityEndpoint(signal),
     );
     this.page = new UnifiedTerminalPage({
@@ -451,41 +464,73 @@ export class UnifiedPaneController {
       ...(options.initialClaimIntent !== undefined ? { initialClaimIntent: options.initialClaimIntent } : {}),
       ...(options.watchReadOnly ? { watchReadOnly: options.watchReadOnly } : {}),
       ...(options.switchToControl ? { switchToControl: options.switchToControl } : {}),
-      ...(mode === "control" ? { takeControl: async (source: string | undefined, signal: AbortSignal) => {
-		if (this.refitPending) throw new Error("refit_in_progress");
-        const operation = this.operationToken;
-        const identity = this.currentIdentity.incarnationKey;
-        // A pre-PREPARE lease_held refusal on the current admission records its
-        // losing control handle as a fresh server takeover offer (even after a
-        // prior commit whose earlier source binding may have expired while
-        // parked). Prefer that fresh offer while it is still pending; once
-        // PREPARE/COMMIT clears lastControlHandle, post-commit displacements
-        // use the live source binding.
-        const useOffer = this.lastControlHandle !== undefined && this.lastControlHandleIdentity === identity;
-        const claim = useOffer
-          ? Object.freeze({ offer: this.lastControlHandle! })
-          : source
-            ? Object.freeze({ source })
+      ...(mode === "control" ? {
+        onTakeoverState: (state: TakeoverUIState) => {
+          try { this.host.observer?.takeoverState?.(state); } catch { /* observation has no product authority */ }
+        },
+        takeControl: async (source: string | undefined, signal: AbortSignal) => {
+          if (this.refitPending) throw new Error("refit_in_progress");
+          const operation = this.operationToken;
+          const identity = this.currentIdentity.incarnationKey;
+          // A pre-PREPARE lease_held refusal on the current admission records its
+          // losing control handle as a fresh server takeover offer (even after a
+          // prior commit whose earlier source binding may have expired while
+          // parked). Prefer that fresh offer while it is still pending; once
+          // PREPARE/COMMIT clears lastControlHandle, post-commit displacements
+          // use the live source binding.
+          const offerHandle = this.lastControlHandle !== undefined && this.lastControlHandleIdentity === identity
+            ? this.lastControlHandle
             : undefined;
-        if (!claim) throw new Error("takeover_unavailable");
-        this.counters.takeovers += 1;
-        this.host.observer?.takeoverClaim?.(useOffer ? "offer" : "source");
-        const endpoint = await takeoverEndpoint(claim, this.page.currentScrollbackRows(), signal, engine, async () => {
-          await this.page.waitForWritesToDrain(250, signal);
-          return this.page.resumeProtocol();
-        });
-        this.observeAuthorityResult("takeover", "resolved", operation, identity);
-        if (operation !== this.operationToken || this.disposed) {
-          this.observeAuthorityResult("takeover", "discarded", operation, identity);
-          throw new DOMException("takeover superseded", "AbortError");
-        }
-        if (useOffer) {
-          this.lastControlHandle = undefined;
-          this.lastControlHandleIdentity = null;
-        }
-        this.observeAuthorityResult("takeover", "recorded", operation, identity);
-        return endpoint;
-      } } : {}),
+          const resumeProvider = async () => {
+            await this.page.waitForWritesToDrain(250, signal);
+            return this.page.resumeProtocol();
+          };
+          const attemptClaim = async (claim: Readonly<{ offer: string } | { source: string }>, kind: "offer" | "source"): Promise<AttachmentEndpoint> => {
+            this.counters.takeovers += 1;
+            this.host.observer?.takeoverClaim?.(kind);
+            const endpoint = await takeoverEndpoint(claim, this.page.currentScrollbackRows(), signal, engine, resumeProvider);
+            this.observeAuthorityResult("takeover", "resolved", operation, identity);
+            if (operation !== this.operationToken || this.disposed || signal.aborted || identity !== this.currentIdentity.incarnationKey) {
+              this.observeAuthorityResult("takeover", "discarded", operation, identity);
+              throw new DOMException("takeover superseded", "AbortError");
+            }
+            return endpoint;
+          };
+          if (offerHandle !== undefined) {
+            try {
+              const endpoint = await attemptClaim(Object.freeze({ offer: offerHandle }), "offer");
+              if (this.lastControlHandle === offerHandle && this.lastControlHandleIdentity === identity) {
+                this.lastControlHandle = undefined;
+                this.lastControlHandleIdentity = null;
+              }
+              this.observeAuthorityResult("takeover", "recorded", operation, identity);
+              return endpoint;
+            } catch (error) {
+              const offerGone = error instanceof TakeoverRequestError && error.status === 410 && error.code === "takeover_unavailable";
+              if (!offerGone) throw error;
+              // The one-shot offer expired (LeaseTTL) or was already retired on
+              // the front door. Drop it so it cannot mask a still-valid
+              // same-incarnation source binding, and fall back to source once
+              // under the exact same cancellation and identity checks.
+              if (this.lastControlHandle === offerHandle && this.lastControlHandleIdentity === identity) {
+                this.lastControlHandle = undefined;
+                this.lastControlHandleIdentity = null;
+              }
+              if (operation !== this.operationToken || this.disposed || signal.aborted || identity !== this.currentIdentity.incarnationKey) {
+                throw new DOMException("takeover superseded", "AbortError");
+              }
+              if (!source) throw error;
+              const endpoint = await attemptClaim(Object.freeze({ source }), "source");
+              this.observeAuthorityResult("takeover", "recorded", operation, identity);
+              return endpoint;
+            }
+          }
+          if (!source) throw new Error("takeover_unavailable");
+          const endpoint = await attemptClaim(Object.freeze({ source }), "source");
+          this.observeAuthorityResult("takeover", "recorded", operation, identity);
+          return endpoint;
+        },
+      } : {}),
       onFirstCommit: () => {
         this.committedOnce = true;
         this.lastControlHandle = undefined;
@@ -493,6 +538,7 @@ export class UnifiedPaneController {
       },
       onCommit: () => {
         this.committedOnce = true;
+        this.minIdentityReadOrder = 0;
         this.lastControlHandle = undefined;
         this.lastControlHandleIdentity = null;
         if (this.currentIdentity.session) this.host.onSessionCommitted?.(this.currentIdentity.session);
@@ -599,7 +645,14 @@ export class UnifiedPaneController {
   // keeps it, since reattaching would replay the refusal or take control back
   // from wherever the operator moved it.
   suspend(): void {
-    if (this.disposed || this.resumeOnRestore) return;
+    if (this.disposed) return;
+    // Invalidate any in-flight takeover or reload-mint work immediately so a
+    // late response can never reopen a socket for a parked/suspended pane.
+    this.operationToken = (this.operationToken ?? 0) + 1;
+    this.reloadMintAbort?.abort();
+    this.reloadMintAbort = undefined;
+    this.page?.cancelPendingTakeover?.();
+    if (this.resumeOnRestore) return;
     this.resumeOnRestore = this.transport.recoveryActive();
     this.transport.detach("page_hidden");
   }
@@ -618,12 +671,16 @@ export class UnifiedPaneController {
     handle?: string;
     snapshotGeneration?: number;
     minInventoryGeneration?: number;
+    minInventoryReadOrder?: number;
     skipSourceRemint?: boolean;
   }>): void {
     if (this.disposed || !this.connected || !this.resumeOnRestore) return;
     this.resumeOnRestore = false;
     if (options?.minInventoryGeneration !== undefined) {
       this.snapshotGeneration = Math.max(this.snapshotGeneration, options.minInventoryGeneration);
+    }
+    if (options?.minInventoryReadOrder !== undefined) {
+      this.minIdentityReadOrder = Math.max(this.minIdentityReadOrder, options.minInventoryReadOrder);
     }
     if (options?.quiet) this.page.beginQuietResume();
     if (options?.handle && options.snapshotGeneration !== undefined) {
@@ -942,6 +999,7 @@ export class UnifiedPaneController {
         this.notifyProjectionDetail(undefined);
       }
       this.committedOnce = false;
+      this.minIdentityReadOrder = 0;
       this.lastControlHandle = prepared.session.handles.control;
       this.lastControlHandleIdentity = prepared.identity.incarnationKey;
       this.host.onHandleConsumed?.(prepared.session.handles.control, this.snapshotGeneration);
@@ -1096,10 +1154,11 @@ export class UnifiedPaneController {
       this.host.observer?.identityResolve?.("identity_invalid");
       throw new ReconnectRefusal("identity_invalid");
     }
+    const readAfter = this.minIdentityReadOrder > 0 ? this.minIdentityReadOrder : undefined;
     const snapshot = await this.host.resolveInventory(
       signal,
       this.snapshotGeneration,
-      undefined,
+      readAfter,
       Object.freeze({ incarnationKey: key, mode: this.options.capabilityMode }),
     );
     this.observeAuthorityResult("identity_remint", "resolved", operation, key);
@@ -1210,6 +1269,12 @@ export class UnifiedPaneController {
         return verdict;
       },
       transportClosed: (generation: number, reason: string) => {
+        if (reason === "unified_reattach") {
+          // Broker restart / unified_unavailable recovery must inspect an
+          // inventory read started AFTER this close, never a cached pre-restart
+          // snapshot or an in-flight read started before the restart.
+          this.minIdentityReadOrder = Math.max(this.minIdentityReadOrder, nextInventoryReadOrder());
+        }
         // The observer hears the close first: the page may react to it at
         // once (a burst stop detaches, a lease_held claim reopens), and those
         // reactions must reach the observer after the close that caused them,

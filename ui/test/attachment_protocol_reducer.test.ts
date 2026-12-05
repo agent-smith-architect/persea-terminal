@@ -2708,7 +2708,7 @@ test("attach_again_direct_endpoint_and_skip_source_remint_and_liveness_immediate
   sockets[1].emit("open", {});
   sockets[1].emit("message", { data: livenessPong() });
   statuses.length = 0;
-  reconnect.advance(10_000);
+  await reconnect.advance(10_000);
   const afterAdmissionTimeout = statuses.find((s) => s.state === "WAITING");
   assert(afterAdmissionTimeout !== undefined, "cached direct endpoint bypassed the 10 s ADMISSION_DEADLINE_MS");
   equal(afterAdmissionTimeout.attempt, 2, "timed-out direct endpoint must advance to attempt 2");
@@ -2729,7 +2729,7 @@ test("attach_again_direct_endpoint_and_skip_source_remint_and_liveness_immediate
   s3.emit("message", { data: encodeServerFrame(prepare()) });
   transport.connectionCommitted(sockets.length);
   transport.connectionCaughtUp(sockets.length);
-  reconnect.advance(20_000); // stable connection so next loss is a fresh episode
+  await reconnect.advance(20_000); // stable connection so next loss is a fresh episode
 
   statuses.length = 0;
   liveness.elapseWithoutTimers(20_000);
@@ -2739,7 +2739,7 @@ test("attach_again_direct_endpoint_and_skip_source_remint_and_liveness_immediate
   equal(waiting1.delayMs, 0, "first liveness_timeout of a fresh episode must schedule 0 ms reconnect");
 
   // Attempt 1 opens a new socket, then hits liveness_timeout AGAIN before stabilizing -> must NOT get 0 ms!
-  reconnect.advance(0);
+  await reconnect.advance(0);
   await Promise.resolve();
   await Promise.resolve();
   const s4 = sockets[sockets.length - 1]!;
@@ -2757,7 +2757,7 @@ test("attach_again_direct_endpoint_and_skip_source_remint_and_liveness_immediate
   freshCalls = 0;
   identityCalls = 0;
   transport.attachAgain({ skipSourceRemint: true });
-  reconnect.advance(0);
+  await reconnect.advance(0);
   await Promise.resolve();
   await Promise.resolve();
   equal(freshCalls, 0, "skipSourceRemint must bypass stale freshEndpoint");
@@ -2787,11 +2787,114 @@ test("attach_again_direct_endpoint_and_skip_source_remint_and_liveness_immediate
   transportNoId.connectionCommitted(1);
   transportNoId.detach("page_hidden");
   transportNoId.attachAgain({ skipSourceRemint: true });
-  rcNoId.advance(0);
+  await rcNoId.advance(0);
   await Promise.resolve();
   await Promise.resolve();
   equal(freshNoIdCalls, 1, "skipSourceRemint wiped preparedSource when no identityEndpoint existed");
   transportNoId.detach();
+});
+
+test("liveness worker pool bounds handoff by monotonic clock on backward NTP jump and terminates idle worker on pagehide clear", async () => {
+  let wallClock = 1_000_000;
+  let monoClock = 5_000;
+  const posted: Array<{ type: string; id: number; delayMs?: number }> = [];
+  const listeners = new Map<string, Array<(e: unknown) => void>>();
+  let terminated = 0;
+  const fakeWorker = {
+    postMessage: (msg: { type: string; id: number; delayMs?: number }) => { posted.push(msg); },
+    terminate: () => { terminated += 1; },
+    addEventListener: (type: string, fn: (e: unknown) => void) => {
+      const list = listeners.get(type) ?? [];
+      list.push(fn);
+      listeners.set(type, list);
+    },
+  };
+  const pool = new LivenessWorkerTimerPool(
+    () => "/liveness-worker.js?v=test",
+    () => fakeWorker as unknown as Pick<Worker, "postMessage" | "terminate" | "addEventListener">,
+    () => wallClock,
+    5_000,
+    () => monoClock,
+  );
+
+  // Schedule a 10 s timer before Worker ready, advance 1 s, then jump wall clock
+  // backward by 60 s (NTP step): Worker handoff must still schedule 9_000 ms, not 69_000 ms.
+  const id = pool.setTimeout(() => {}, 10_000);
+  monoClock += 1_000;
+  wallClock += 1_000 - 60_000;
+  for (const fn of listeners.get("message") ?? []) fn({ data: { type: "ready" } });
+  equal(posted.length, 1, "ready handoff did not post timer to Worker");
+  equal(posted[0]!.delayMs, 9_000, `backward wall-clock step postponed Worker handoff (got ${posted[0]!.delayMs} ms)`);
+
+  // Now simulate Worker error 1 s later while wall clock is still 60 s behind:
+  // fallback to Window must bound delay to 8_000 ms (and clean up without leaking).
+  const origSetTimeout = globalThis.setTimeout;
+  const origClearTimeout = globalThis.clearTimeout;
+  const fallbackDelays: number[] = [];
+  let fallbackHandle = 900;
+  const activeFallbacks = new Set<number>();
+  globalThis.setTimeout = ((_fn: () => void, ms?: number) => {
+    fallbackDelays.push(ms ?? 0);
+    const h = ++fallbackHandle;
+    activeFallbacks.add(h);
+    return h as unknown as ReturnType<typeof setTimeout>;
+  }) as typeof setTimeout;
+  globalThis.clearTimeout = ((h?: unknown) => {
+    if (typeof h === "number") activeFallbacks.delete(h);
+  }) as typeof clearTimeout;
+  try {
+    monoClock += 1_000;
+    wallClock += 1_000;
+    for (const fn of listeners.get("error") ?? []) fn({ preventDefault: () => {} });
+    equal(terminated, 1, "Worker error did not terminate the Worker");
+    equal(fallbackDelays.at(-1), 8_000, `backward wall-clock step postponed Window fallback (got ${fallbackDelays.at(-1)} ms)`);
+    pool.clearTimeout(id);
+  } finally {
+    globalThis.setTimeout = origSetTimeout;
+    globalThis.clearTimeout = origClearTimeout;
+  }
+
+  // Page suspension: if pagehide fires while 1 timer is still active, clearing
+  // that final timer must terminate the Worker synchronously (zero idle wait).
+  let terminated2 = 0;
+  const listeners2 = new Map<string, Array<(e: unknown) => void>>();
+  const fakeWorker2 = {
+    postMessage: () => {},
+    terminate: () => { terminated2 += 1; },
+    addEventListener: (type: string, fn: (e: unknown) => void) => {
+      const list = listeners2.get(type) ?? [];
+      list.push(fn);
+      listeners2.set(type, list);
+    },
+  };
+  const pool2 = new LivenessWorkerTimerPool(
+    () => "/liveness-worker.js?v=test2",
+    () => fakeWorker2 as unknown as Pick<Worker, "postMessage" | "terminate" | "addEventListener">,
+    () => wallClock,
+    60_000,
+    () => monoClock,
+  );
+  const h2 = pool2.setTimeout(() => {}, 10_000);
+  for (const fn of listeners2.get("message") ?? []) fn({ data: { type: "ready" } });
+  pool2.suspendPage();
+  equal(terminated2, 0, "Worker terminated while an active timer was still armed");
+  pool2.clearTimeout(h2);
+  equal(terminated2, 1, "clearing final timer during page suspension did not terminate idle Worker immediately");
+  pool2.resumePage();
+});
+
+test("refreshCSRFToken waits briefly for WebKit asynchronous Set-Cookie visibility after 204 /api/csrf", async () => {
+  const token = "a".repeat(43);
+  let cookie = "";
+  let fetches = 0;
+  const delayedFetcher = async () => {
+    fetches += 1;
+    setTimeout(() => { cookie = `__Host-persea-terminal-csrf=${token}`; }, 12);
+    return Object.freeze({ ok: true });
+  };
+  const got = await refreshCSRFToken(new AbortController().signal, delayedFetcher, () => cookie);
+  equal(got, token, "refreshCSRFToken did not observe delayed Set-Cookie commit");
+  equal(fetches, 1, "refreshCSRFToken should succeed within a single /api/csrf fetch");
 });
 
 async function main(): Promise<void> {

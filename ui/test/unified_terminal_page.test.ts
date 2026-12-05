@@ -595,7 +595,15 @@ async function main(): Promise<void> {
         await xterm.focus();
         await page.keyboard.type("z");
         if (!record.modeAt) {
-          await until(`${stage}: dropped key explained`, () => page.evaluate(() => document.querySelector(".persea-unified-refusal:not([hidden])")?.textContent === "Input not sent — history is still loading"), 2_000);
+          if (resumes) {
+            await until(`${stage}: dropped key paused typing`, () => page.evaluate(() => {
+              const notice = document.querySelector<HTMLElement>(".persea-unified-paused");
+              return !!notice && !notice.hidden
+                && notice.querySelector(".persea-unified-paused__message")?.textContent === "Catching up — what you typed was not sent (input_paused)";
+            }), 2_000);
+          } else {
+            await until(`${stage}: dropped key explained`, () => page.evaluate(() => document.querySelector(".persea-unified-refusal:not([hidden])")?.textContent === "Input not sent — history is still loading"), 2_000);
+          }
         }
       }
       await until(`${stage}: control grant`, () => record.modeAt, Math.ceil(2 * HISTORY_BYTES / rate * 1000) + 60_000);

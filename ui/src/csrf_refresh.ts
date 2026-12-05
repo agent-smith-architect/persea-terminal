@@ -22,6 +22,35 @@ function defaultCookieReader(): string {
   return document.cookie;
 }
 
+// WebKit's NetworkProcess can resolve a 204 No Content /api/csrf fetch one IPC
+// tick before Set-Cookie is visible in document.cookie. Give a successful
+// /api/csrf response a brief abort-safe settle window before throwing.
+const COOKIE_SETTLE_DELAYS_MS = [0, 10, 25, 50, 100] as const;
+
+async function readRefreshedCSRFCookie(cookieReader: () => string, signal: AbortSignal): Promise<string> {
+  let lastError: unknown;
+  for (let i = 0; i <= COOKIE_SETTLE_DELAYS_MS.length; i += 1) {
+    try {
+      return parseCSRFCookie(cookieReader());
+    } catch (error) {
+      lastError = error;
+    }
+    if (i === COOKIE_SETTLE_DELAYS_MS.length || signal.aborted) break;
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        signal.removeEventListener("abort", onAbort);
+        resolve();
+      }, COOKIE_SETTLE_DELAYS_MS[i]!);
+      const onAbort = (): void => {
+        clearTimeout(timer);
+        reject(abortError(signal));
+      };
+      signal.addEventListener("abort", onAbort, { once: true });
+    });
+  }
+  throw lastError instanceof Error ? lastError : new Error("CSRF cookie unavailable");
+}
+
 export function parseCSRFCookie(cookie: string): string {
   const values = cookie.split(";").map((value) => value.trim()).filter((value) => value.startsWith("__Host-persea-terminal-csrf="));
   if (values.length !== 1) throw new Error("CSRF cookie unavailable");
@@ -73,7 +102,7 @@ export async function refreshCSRFToken(
           signal: controller.signal,
         });
         if (!response.ok) throw new Error("CSRF refresh is unavailable");
-        return parseCSRFCookie(cookieReader());
+        return await readRefreshedCSRFCookie(cookieReader, controller.signal);
       })().finally(() => {
         if (inFlightByFetcher.get(fetcher) === created) inFlightByFetcher.delete(fetcher);
       }),

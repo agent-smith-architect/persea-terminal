@@ -72,6 +72,16 @@ async function main() {
   const contextOptions = (extra = {}) => ({ ...(useTLS ? { ignoreHTTPSErrors: true } : {}), ...extra });
   const control = (body) => postJSON(`${fixture.origin}/__fixture/control`, body);
   const snap = () => getJSON(`${fixture.origin}/__fixture/control`);
+  const waitFixture = async (label, predicate, timeoutMs = 8000) => {
+    const deadline = Date.now() + timeoutMs;
+    let last;
+    while (Date.now() < deadline) {
+      last = await snap();
+      if (predicate(last)) return last;
+      await new Promise((r) => setTimeout(r, 30));
+    }
+    throw new Error(`waitFixture timeout (${timeoutMs}ms): ${label}; counters=${JSON.stringify(last?.counters)}`);
+  };
 
   try {
     // --- 1 & 2 & 3 & 4 & 5: Workspace runtime UX, editor safety, zoom, capture shortcut, landing & theme ---
@@ -1822,7 +1832,7 @@ async function main() {
     {
       await control({
         reset: true,
-        sessions: ["ws01", "ws02", "ws03", "ws04"],
+        sessions: ["ws01", "ws02", "ws03", "ws04", "ws05"],
         preferences: { theme: "tokyo-night", revision: 1, stored: true, available: true },
         workspace: {
           name: "AlphaPool",
@@ -1841,7 +1851,13 @@ async function main() {
           tree: leaf("ws01"),
         },
       });
-      for (const name of ["ws01", "ws02", "ws03", "ws04"]) {
+      await control({
+        workspace: {
+          name: "MixedPool",
+          tree: { kind: "split", direction: "row", weights: [50, 50], children: [leaf("ws01"), leaf("ws05")] },
+        },
+      });
+      for (const name of ["ws01", "ws02", "ws03", "ws04", "ws05"]) {
         await control({ session: name, resumeSupported: true });
       }
       // Seed 120 lines on ws01 so it has substantial scrollback history.
@@ -2022,11 +2038,8 @@ async function main() {
         "Cool Pool must paint destination buffer synchronously while held inventory is still pending");
 
       // Wait for persea-resume. delta reconnect to settle & verify real resumed=true + scroll position + delta line!
-      await page.waitForFunction(async () => {
-        const res = await fetch("/__fixture/control");
-        const data = await res.json();
-        return data.attachments.some((a) => a.session === "ws01" && a.live && a.resumed === true);
-      }, { timeout: 8000 });
+      await waitFixture("ws01 persea-resume live", (data) =>
+        data.attachments.some((a) => a.session === "ws01" && a.live && a.committed && a.mode === "CONTROL" && a.resumed === true), 8000);
       await page.waitForTimeout(150);
 
       const afterResume = await page.evaluate(() => {
@@ -2133,34 +2146,34 @@ async function main() {
       await control({ session: "ws01", holdPrepareMs: 0 });
       await page.waitForFunction(() => document.querySelector('.ws-cell[data-ws-session="ws01"]')?.dataset.wsState === "live", { timeout: 8000 });
 
+      const refreshPresentationAndWait = async () => {
+        const responsePromise = page.waitForResponse(
+          (res) => new URL(res.url()).pathname === "/api/inventory" && res.status() === 200,
+          { timeout: 5000 },
+        );
+        await page.evaluate(() => { document.dispatchEvent(new Event("visibilitychange")); });
+        const res = await responsePromise;
+        await res.finished();
+        await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+      };
+
       // 15d-iii. 0-HTTP-RTT cached-handle Cool Pool resume: flip to BetaPool, refresh
       // presentation inventory (simulating the 30s background refresh on visibilitychange),
-      // then flip back to AlphaPool -> must open WebSocket directly with ZERO /api/attachment-handles
-      // round trips and ZERO "Reconnecting" strip flash!
-      await page.locator(".ws-workspace-switcher__trigger").click();
-      await page.locator('.ws-workspace-switcher__item[data-ws-workspace="BetaPool"]').click();
+      // then click the AlphaPool workspace tab directly -> must open resumed WebSockets
+      // through server-confirmed COMMIT + MODE(CONTROL) with ZERO handle, inventory, or
+      // CSRF round trips and ZERO "Reconnecting" strip flash!
+      await page.locator('.ws-workspace-tab[data-ws-workspace="BetaPool"]').click();
       await page.waitForFunction(() => document.querySelector(".ws-workspace-title")?.textContent === "BetaPool"
         && document.querySelectorAll('.ws-cell[data-ws-state="live"] .xterm-rows').length === 2);
       await control({ holdInventoryMs: 0 });
-      const invBeforeWake = (await snap()).counters.inventoryResponses;
-      await page.evaluate(() => { document.dispatchEvent(new Event("visibilitychange")); });
-      await page.waitForFunction(async (before) => {
-        const res = await fetch("/__fixture/control");
-        const data = await res.json();
-        return data.counters.inventoryResponses > before;
-      }, invBeforeWake, { timeout: 5000 });
-      // Allow the browser's fetch("/api/inventory").json() microtask to store the snapshot.
-      await page.waitForTimeout(80);
+      await refreshPresentationAndWait();
       const beforeCachedResume = await snap();
-      await page.locator(".ws-workspace-switcher__trigger").click();
-      await page.locator('.ws-workspace-switcher__item[data-ws-workspace="AlphaPool"]').click();
-      await page.waitForFunction(async (prevCount) => {
-        const res = await fetch("/__fixture/control");
-        const data = await res.json();
-        return data.attachments.length >= prevCount + 2
-          && data.attachments.some((a) => a.session === "ws01" && a.live && a.resumed === true)
-          && data.attachments.some((a) => a.session === "ws02" && a.live && a.resumed === true);
-      }, beforeCachedResume.attachments.length, { timeout: 8000 });
+      await page.locator('.ws-workspace-tab[data-ws-workspace="AlphaPool"]').click();
+      await waitFixture("cached-handle AlphaPool resume COMMIT+CONTROL", (data) =>
+        data.attachments.length >= beforeCachedResume.attachments.length + 2
+        && data.attachments.some((a) => a.session === "ws01" && a.live && a.committed && a.mode === "CONTROL" && a.resumed === true)
+        && data.attachments.some((a) => a.session === "ws02" && a.live && a.committed && a.mode === "CONTROL" && a.resumed === true), 8000);
+      await page.waitForFunction(() => document.querySelectorAll('.ws-cell[data-ws-state="live"]').length === 2, { timeout: 5000 });
       const afterCachedResume = await snap();
       const connAfterCachedResume = await page.evaluate(() =>
         [...document.querySelectorAll(".persea-unified-connection")].map((el) => el.textContent ?? "").join("|"));
@@ -2169,25 +2182,39 @@ async function main() {
         beforeCachedResume.counters.handleRequests,
         `cached-handle Cool Pool resume must make 0 /api/attachment-handles round trips (before=${beforeCachedResume.counters.handleRequests}, after=${afterCachedResume.counters.handleRequests})`,
       );
+      assert.equal(
+        afterCachedResume.counters.inventory,
+        beforeCachedResume.counters.inventory,
+        `cached-handle Cool Pool resume must make 0 /api/inventory round trips (before=${beforeCachedResume.counters.inventory}, after=${afterCachedResume.counters.inventory})`,
+      );
+      assert.equal(
+        afterCachedResume.counters.csrf,
+        beforeCachedResume.counters.csrf,
+        `cached-handle Cool Pool resume must make 0 /api/csrf round trips when cookie is fresh (before=${beforeCachedResume.counters.csrf}, after=${afterCachedResume.counters.csrf})`,
+      );
       assert.equal(connAfterCachedResume, "|", `cached-handle Cool Pool resume must not flash Reconnecting strip (got ${JSON.stringify(connAfterCachedResume)})`);
 
-      // 15d-iv. Quiet restore partial-command guard + honest pending phase:
+      // 15d-iv. Quiet restore partial-command guard + honest pending phase & picker:
       // Flip to BetaPool, delay ws01 PREPARE by 600 ms, flip back to AlphaPool.
-      // Verify ws01's session tag honestly reads "pending" (not "live") before
-      // COMMIT, typing "ab" pauses typing, typing "cd" after Control is still
-      // blocked, and clicking "Resume typing" lets "abcd" go through cleanly.
-      await page.locator(".ws-workspace-switcher__trigger").click();
-      await page.locator('.ws-workspace-switcher__item[data-ws-workspace="BetaPool"]').click();
+      // Verify ws01 cell honestly reports state=connecting (while surface=live keeps
+      // retained output visible) and session tag reads "pending" before COMMIT, typing
+      // "ab" pauses typing, typing "cd" after Control is still blocked, and clicking
+      // "Resume typing" lets "abcd" go through cleanly.
+      await page.locator('.ws-workspace-tab[data-ws-workspace="BetaPool"]').click();
       await page.waitForFunction(() => document.querySelector(".ws-workspace-title")?.textContent === "BetaPool"
         && document.querySelectorAll('.ws-cell[data-ws-state="live"] .xterm-rows').length === 2);
       await control({ session: "ws01", holdPrepareMs: 600 });
       const ws01InputsBeforeGuard = (await snap()).attachments.filter((a) => a.session === "ws01").flatMap((a) => a.inputs).join("");
-      await page.locator(".ws-workspace-switcher__trigger").click();
-      await page.locator('.ws-workspace-switcher__item[data-ws-workspace="AlphaPool"]').click();
+      await page.locator('.ws-workspace-tab[data-ws-workspace="AlphaPool"]').click();
       await page.waitForFunction(() => document.querySelector(".ws-workspace-title")?.textContent === "AlphaPool");
-      const phaseDuringQuietResume = await page.evaluate(() =>
-        document.querySelector('.ws-cell[data-ws-session="ws01"] .persea-unified-tag__dot')?.dataset.state ?? "");
-      assert.equal(phaseDuringQuietResume, "pending", `quiet restore must report session tag dot state=pending before MODE(CONTROL) (got ${phaseDuringQuietResume})`);
+      const quietRestoreHonesty = await page.evaluate(() => ({
+        tagDot: document.querySelector('.ws-cell[data-ws-session="ws01"] .persea-unified-tag__dot')?.dataset.state ?? "",
+        cellState: document.querySelector('.ws-cell[data-ws-session="ws01"]')?.dataset.wsState ?? "",
+        cellSurface: document.querySelector('.ws-cell[data-ws-session="ws01"]')?.dataset.wsSurface ?? "",
+      }));
+      assert.equal(quietRestoreHonesty.tagDot, "pending", `quiet restore must report session tag dot state=pending before MODE(CONTROL) (${JSON.stringify(quietRestoreHonesty)})`);
+      assert.equal(quietRestoreHonesty.cellState, "connecting", `quiet restore must keep cell state=connecting (not fake live) before COMMIT (${JSON.stringify(quietRestoreHonesty)})`);
+      assert.equal(quietRestoreHonesty.cellSurface, "live", `quiet restore must keep retained surface=live visible (${JSON.stringify(quietRestoreHonesty)})`);
       await page.locator('.ws-cell[data-ws-session="ws01"] .xterm-helper-textarea').focus();
       await page.keyboard.type("ab");
       await page.waitForFunction(() => {
@@ -2210,41 +2237,39 @@ async function main() {
       assert.equal(ws01InputsAfterResume.slice(ws01InputsBeforeGuard.length), "abcd",
         `retyped command after Resume typing did not arrive intact (got ${JSON.stringify(ws01InputsAfterResume.slice(ws01InputsBeforeGuard.length))})`);
 
-      // 15d-v. Expired CSRF cookie during cached-handle Cool Pool switch:
-      // Flip to BetaPool, refresh presentation inventory so cached handles are fresh,
-      // expire the CSRF cookie, then switch back to AlphaPool -> workspace title,
-      // URL, and panes must commit cleanly and reconnect after /api/csrf refresh.
-      await page.locator(".ws-workspace-switcher__trigger").click();
-      await page.locator('.ws-workspace-switcher__item[data-ws-workspace="BetaPool"]').click();
+      // 15d-v. Expired CSRF cookie during cached-handle Cool Pool switch via workspace
+      // tab (without opening the switcher menu): must refresh /api/csrf and reach
+      // server-confirmed COMMIT + MODE(CONTROL) on both panes with 0 handle POSTs.
+      await page.locator('.ws-workspace-tab[data-ws-workspace="BetaPool"]').click();
       await page.waitForFunction(() => document.querySelector(".ws-workspace-title")?.textContent === "BetaPool"
         && document.querySelectorAll('.ws-cell[data-ws-state="live"] .xterm-rows').length === 2);
-      const invBeforeCsrf = (await snap()).counters.inventoryResponses;
-      await page.evaluate(() => { document.dispatchEvent(new Event("visibilitychange")); });
-      await page.waitForFunction(async (before) => {
-        const res = await fetch("/__fixture/control");
-        const data = await res.json();
-        return data.counters.inventoryResponses > before;
-      }, invBeforeCsrf, { timeout: 5000 });
-      await page.waitForTimeout(80);
+      await refreshPresentationAndWait();
+      const beforeCsrfResume = await snap();
       await context.clearCookies();
-      await page.locator(".ws-workspace-switcher__trigger").click();
-      await page.locator('.ws-workspace-switcher__item[data-ws-workspace="AlphaPool"]').click();
+      await page.locator('.ws-workspace-tab[data-ws-workspace="AlphaPool"]').click();
+      await waitFixture("expired-CSRF AlphaPool resume COMMIT+CONTROL", (data) =>
+        data.attachments.length >= beforeCsrfResume.attachments.length + 2
+        && data.attachments.some((a) => a.session === "ws01" && a.live && a.committed && a.mode === "CONTROL" && a.resumed === true)
+        && data.attachments.some((a) => a.session === "ws02" && a.live && a.committed && a.mode === "CONTROL" && a.resumed === true), 8000);
       await page.waitForFunction(() => document.querySelector(".ws-workspace-title")?.textContent === "AlphaPool"
         && document.title.startsWith("AlphaPool")
         && location.hash.includes("AlphaPool")
         && document.querySelectorAll('.ws-cell[data-ws-state="live"] .xterm-rows').length === 2, { timeout: 8000 });
+      const afterCsrfResume = await snap();
+      assert.ok(afterCsrfResume.counters.csrf > beforeCsrfResume.counters.csrf,
+        `expired CSRF cookie switch must refresh /api/csrf (before=${beforeCsrfResume.counters.csrf}, after=${afterCsrfResume.counters.csrf})`);
+      assert.equal(afterCsrfResume.counters.handleRequests, beforeCsrfResume.counters.handleRequests,
+        `expired CSRF cached-handle resume must still reuse cached handles (before=${beforeCsrfResume.counters.handleRequests}, after=${afterCsrfResume.counters.handleRequests})`);
 
       // 15d-vi. Pre-PREPARE lease_held takeover on Cool Pool resume with expired
       // source binding + single workspace recovery owner (no duplicate Take control).
       assert.deepEqual(errors, [], `unexpected errors before 15d-vi: ${JSON.stringify(errors)}`);
-      await page.locator(".ws-workspace-switcher__trigger").click();
-      await page.locator('.ws-workspace-switcher__item[data-ws-workspace="BetaPool"]').click();
+      await page.locator('.ws-workspace-tab[data-ws-workspace="BetaPool"]').click();
       await page.waitForFunction(() => document.querySelector(".ws-workspace-title")?.textContent === "BetaPool"
         && document.querySelectorAll('.ws-cell[data-ws-state="live"] .xterm-rows').length === 2);
       await control({ session: "ws01", expireBindings: true, foreignHolder: true });
       const claimsBefore = (await snap()).takeoverClaims.length;
-      await page.locator(".ws-workspace-switcher__trigger").click();
-      await page.locator('.ws-workspace-switcher__item[data-ws-workspace="AlphaPool"]').click();
+      await page.locator('.ws-workspace-tab[data-ws-workspace="AlphaPool"]').click();
       await page.waitForFunction(() =>
         document.querySelector('.ws-cell[data-ws-session="ws01"]')?.dataset.wsState === "takeover_pending", null, { timeout: 8000 });
       const displacedButtons = await page.evaluate(() => {
@@ -2269,12 +2294,155 @@ async function main() {
       assert.equal(newClaim?.kind, "offer",
         `explicit Take control after pre-PREPARE lease_held on expired source must claim fresh offer (got ${JSON.stringify(newClaim)})`);
       await control({ session: "ws01", foreignHolder: false });
-      // Allow only the single expected HTTP 410 console log from the injected
-      // expireBindings source-remint probe; any other error or 410 on takeover fails.
       const unexpectedTakeoverErrors = errors.filter((msg) => !/410/.test(msg));
       assert.deepEqual(unexpectedTakeoverErrors, [], `unexpected errors during 15d-vi: ${JSON.stringify(errors)}`);
       assert.ok(errors.length <= 1, `expected at most 1 HTTP 410 from expired source binding (takeover must NOT 410): ${JSON.stringify(errors)}`);
       errors.length = 0;
+
+      // 15d-vii. Ordinary reconnect post-COMMIT / pre-MODE(CONTROL) typing guard:
+      // holding MODE(CONTROL) after a transient disconnect, typing "ab" must pause
+      // typing so "cd" after MODE(CONTROL) cannot execute as a truncated command.
+      await control({ session: "ws01", holdModeMs: 700 });
+      const ws01BeforeOrd = (await snap()).attachments.filter((a) => a.session === "ws01").flatMap((a) => a.inputs).join("");
+      const ws01CountBeforeOrd = (await snap()).attachments.filter((a) => a.session === "ws01").length;
+      await control({ session: "ws01", closeLive: "browser_liveness" });
+      await waitFixture("ws01 ordinary reconnect COMMIT before MODE(CONTROL)", (data) => {
+        const ws01 = data.attachments.filter((a) => a.session === "ws01");
+        const latest = ws01.at(-1);
+        return ws01.length > ws01CountBeforeOrd && Boolean(latest && latest.committed === true && latest.mode !== "CONTROL");
+      }, 8000);
+      await page.locator('.ws-cell[data-ws-session="ws01"] .xterm-helper-textarea').focus();
+      await page.keyboard.type("ab");
+      await page.waitForFunction(() => {
+        const paused = document.querySelector('.ws-cell[data-ws-session="ws01"] .persea-unified-paused');
+        return Boolean(paused && !paused.hidden);
+      }, { timeout: 3000 });
+      await page.waitForFunction(() =>
+        document.querySelector('.ws-cell[data-ws-session="ws01"] .persea-unified-tag__dot')?.dataset.state === "live", { timeout: 8000 });
+      await page.keyboard.type("cd");
+      await page.waitForTimeout(120);
+      const ws01AfterOrdTail = (await snap()).attachments.filter((a) => a.session === "ws01").flatMap((a) => a.inputs).join("");
+      assert.equal(ws01AfterOrdTail, ws01BeforeOrd,
+        `ordinary reconnect must pause on pre-CONTROL "ab" and block post-CONTROL "cd" (delta=${JSON.stringify(ws01AfterOrdTail.slice(ws01BeforeOrd.length))})`);
+      await page.locator('.ws-cell[data-ws-session="ws01"] .persea-unified-paused__resume').click();
+      await page.waitForFunction(() => document.querySelector('.ws-cell[data-ws-session="ws01"] .persea-unified-paused')?.hidden === true, { timeout: 5000 });
+      await page.keyboard.type("ef");
+      await page.waitForTimeout(120);
+      const ws01AfterOrdResume = (await snap()).attachments.filter((a) => a.session === "ws01").flatMap((a) => a.inputs).join("");
+      assert.equal(ws01AfterOrdResume.slice(ws01BeforeOrd.length), "ef",
+        `input after Resume typing on ordinary reconnect failed (got ${JSON.stringify(ws01AfterOrdResume.slice(ws01BeforeOrd.length))})`);
+
+      // 15d-viii. Parking during reconnect backoff must clear stale controlLostAt:
+      // disconnecting ws01, switching AlphaPool -> BetaPool during backoff, adding
+      // a foreign holder, and returning within 30 s must NOT auto-displace the holder!
+      await control({ session: "ws01", holdHandleMs: 2500 });
+      await control({ session: "ws01", closeLive: "browser_liveness" });
+      await page.waitForFunction(() => {
+        const st = document.querySelector('.ws-cell[data-ws-session="ws01"]')?.dataset.wsState;
+        return st === "reconnecting" || st === "connecting";
+      }, { timeout: 5000 });
+      await page.locator('.ws-workspace-tab[data-ws-workspace="BetaPool"]').click();
+      await page.waitForFunction(() => document.querySelector(".ws-workspace-title")?.textContent === "BetaPool"
+        && document.querySelectorAll('.ws-cell[data-ws-state="live"] .xterm-rows').length === 2);
+      await control({ session: "ws01", holdHandleMs: 0, foreignHolder: true });
+      const displacedBeforeBackoffReturn = (await snap()).sessions.find((s) => s.name === "ws01").displacedForeign;
+      await page.locator('.ws-workspace-tab[data-ws-workspace="AlphaPool"]').click();
+      await page.waitForFunction(() =>
+        document.querySelector('.ws-cell[data-ws-session="ws01"]')?.dataset.wsState === "takeover_pending", null, { timeout: 8000 });
+      const displacedAfterBackoffReturn = (await snap()).sessions.find((s) => s.name === "ws01").displacedForeign;
+      assert.equal(displacedAfterBackoffReturn, displacedBeforeBackoffReturn,
+        "parking during reconnect backoff must clear stale controlLostAt and never auto-displace another holder on return");
+
+      // 15d-ix. Workspace Take control pending + HTTP 429 feedback on cell button,
+      // AND cancelling a pending Take control when parking AlphaPool -> BetaPool.
+      await control({ rateLimit: { path: "/api/control-takeovers", session: "ws01", count: 1 } });
+      await control({ session: "ws01", holdTakeoverMs: 350 });
+      const takeBtn = page.locator('.ws-cell[data-ws-session="ws01"] .ws-cell__action[data-ws-affordance="take_control"]');
+      await takeBtn.click();
+      const pendingBtnState = await page.evaluate(() => {
+        const b = document.querySelector('.ws-cell[data-ws-session="ws01"] .ws-cell__action[data-ws-affordance="take_control"]');
+        return { disabled: Boolean(b?.disabled), text: b?.textContent ?? "", state: b?.dataset.wsTakeoverState ?? "" };
+      });
+      assert.equal(pendingBtnState.disabled, true, "workspace Take control button must disable while pending");
+      assert.equal(pendingBtnState.text, "Taking control…", "workspace Take control button must show pending label");
+      assert.equal(pendingBtnState.state, "pending");
+      await page.waitForFunction(() => {
+        const b = document.querySelector('.ws-cell[data-ws-session="ws01"] .ws-cell__action[data-ws-affordance="take_control"]');
+        return Boolean(b && !b.disabled && b.dataset.wsTakeoverState === "failed");
+      }, { timeout: 5000 });
+      const failedBtnText = await takeBtn.textContent();
+      assert.equal(failedBtnText, "Takeover unavailable · rate_limited",
+        `workspace Take control button must surface 429 closed code (got ${JSON.stringify(failedBtnText)})`);
+      // Pending takeover held 700 ms while switching AlphaPool -> BetaPool must NEVER reopen parked ws01!
+      await control({ session: "ws01", holdTakeoverMs: 700 });
+      await takeBtn.click();
+      await page.locator('.ws-workspace-tab[data-ws-workspace="BetaPool"]').click();
+      await page.waitForFunction(() => document.querySelector(".ws-workspace-title")?.textContent === "BetaPool");
+      await page.waitForTimeout(900);
+      const parkedAfterHeldTakeover = await snap();
+      assert.equal(parkedAfterHeldTakeover.attachments.filter((a) => a.session === "ws01" && a.live).length, 0,
+        "a delayed Take control response must never reopen a parked pane after switching workspaces");
+      errors.length = 0;
+
+      // 15d-x. Expired 410 takeover offer must automatically fall back ONCE to valid
+      // same-incarnation source binding on a single Take control click!
+      await control({ session: "ws01", foreignHolder: true, holdTakeoverMs: 0 });
+      await page.locator('.ws-workspace-tab[data-ws-workspace="AlphaPool"]').click();
+      await page.waitForFunction(() =>
+        document.querySelector('.ws-cell[data-ws-session="ws01"]')?.dataset.wsState === "takeover_pending", null, { timeout: 8000 });
+      await control({ session: "ws01", expireOffers: true });
+      const claimsBeforeFallback = (await snap()).takeoverClaims.length;
+      await page.locator('.ws-cell[data-ws-session="ws01"] .ws-cell__action[data-ws-affordance="take_control"]').click();
+      await page.waitForFunction(() =>
+        document.querySelector('.ws-cell[data-ws-session="ws01"]')?.dataset.wsState === "live", null, { timeout: 8000 });
+      const fallbackClaims = (await snap()).takeoverClaims.slice(claimsBeforeFallback).map((c) => c.kind);
+      assert.deepEqual(fallbackClaims, ["offer", "source"],
+        `expired 410 offer must fall back once to valid same-incarnation source (got ${JSON.stringify(fallbackClaims)})`);
+      await control({ session: "ws01", foreignHolder: false });
+      errors.length = 0;
+
+      // 15d-xi. Broker-restart unified_unavailable recovery must ignore stale
+      // pre-restart cached inventory (open) and fetch post-trigger inventory (adoptable).
+      await refreshPresentationAndWait();
+      const beforeRestartSnap = await snap();
+      const adoptionsBeforeRestart = beforeRestartSnap.counters.adoptions;
+      const ws01AttachmentsBeforeRestart = beforeRestartSnap.attachments.filter((a) => a.session === "ws01").length;
+      await control({ session: "ws01", projection: "adoptable", adopted: false, closeLive: "unified_unavailable" });
+      await waitFixture("ws01 unified_unavailable recovery + adoption", (data) => {
+        const ws01 = data.attachments.filter((a) => a.session === "ws01");
+        const latest = ws01.at(-1);
+        return data.counters.adoptions > adoptionsBeforeRestart
+          && ws01.length > ws01AttachmentsBeforeRestart
+          && Boolean(latest && latest.live && latest.committed && latest.mode === "CONTROL");
+      }, 8000);
+      await page.waitForFunction(() =>
+        document.querySelector('.ws-cell[data-ws-session="ws01"]')?.dataset.wsState === "live", null, { timeout: 5000 });
+      const afterRestartSnap = await snap();
+      assert.ok(afterRestartSnap.counters.adoptions > adoptionsBeforeRestart,
+        `unified_unavailable recovery must fetch post-trigger inventory and adopt (before=${adoptionsBeforeRestart}, after=${afterRestartSnap.counters.adoptions})`);
+
+      // 15d-xii. Mixed workspace switch (pooled ws01 + cold open ws05) with expired
+      // CSRF cookie via workspace tab: both panes must refresh CSRF and reach live
+      // (cold ws05 must never strand at Attaching!).
+      await page.locator('.ws-workspace-tab[data-ws-workspace="BetaPool"]').click();
+      await page.waitForFunction(() => document.querySelector(".ws-workspace-title")?.textContent === "BetaPool"
+        && document.querySelectorAll('.ws-cell[data-ws-state="live"] .xterm-rows').length === 2);
+      await refreshPresentationAndWait();
+      const beforeMixedSnap = await snap();
+      await context.clearCookies();
+      await page.locator('.ws-workspace-tab[data-ws-workspace="MixedPool"]').click();
+      await page.waitForFunction(() => document.querySelector(".ws-workspace-title")?.textContent === "MixedPool"
+        && document.querySelector('.ws-cell[data-ws-session="ws01"]')?.dataset.wsState === "live"
+        && document.querySelector('.ws-cell[data-ws-session="ws05"]')?.dataset.wsState === "live", null, { timeout: 8000 });
+      const afterMixedSnap = await snap();
+      assert.ok(afterMixedSnap.counters.csrf > beforeMixedSnap.counters.csrf,
+        "mixed pooled+cold switch with expired CSRF cookie must refresh /api/csrf cleanly");
+      assert.deepEqual(errors, [], `unexpected errors in 15d-xii: ${JSON.stringify(errors)}`);
+
+      // Return to AlphaPool so 15e release test checks AlphaPool in Cool Pool cleanly.
+      await page.locator('.ws-workspace-tab[data-ws-workspace="AlphaPool"]').click();
+      await page.waitForFunction(() => document.querySelector(".ws-workspace-title")?.textContent === "AlphaPool"
+        && document.querySelectorAll('.ws-cell[data-ws-state="live"] .xterm-rows').length === 2, { timeout: 8000 });
 
       // 15e. Switch to BetaPool and click AlphaPool's × release button in switcher -> evicts pool cleanly!
       await page.locator(".ws-workspace-switcher__trigger").click();
