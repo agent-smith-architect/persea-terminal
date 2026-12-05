@@ -668,6 +668,7 @@ button[data-copy-state="failed"] {
 }
 .persea-unified-history[hidden] { display: none; }
 .persea-unified-history__selection,
+.persea-unified-history__search,
 .persea-unified-history__links,
 .persea-unified-history__rows {
   position: absolute;
@@ -677,6 +678,7 @@ button[data-copy-state="failed"] {
 }
 .persea-unified-history__rows { z-index: 1; }
 .persea-unified-history__selection { z-index: 2; }
+.persea-unified-history__search { z-index: 2; }
 .persea-unified-history__links { z-index: 3; }
 .persea-unified-history__row {
   position: absolute;

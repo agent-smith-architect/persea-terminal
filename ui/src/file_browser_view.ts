@@ -549,6 +549,7 @@ export class FileBrowserView {
   private activeCodeLines: string[] = [];
   private activeCodeRowEls: HTMLElement[] = [];
   private findOpen = false;
+  private dirFilterInput?: HTMLInputElement;
   private findMatches: number[] = [];
   private findMatchCursor = -1;
   private pathEditing = false;
@@ -795,6 +796,11 @@ export class FileBrowserView {
           event.preventDefault();
           event.stopPropagation();
           this.openFindBar();
+        } else if (this.dirFilterInput && this.dirFilterInput.isConnected) {
+          event.preventDefault();
+          event.stopPropagation();
+          this.dirFilterInput.focus({ preventScroll: true });
+          this.dirFilterInput.select();
         }
         return;
       }
@@ -881,6 +887,7 @@ export class FileBrowserView {
 
   async open(target: FileLocation, navOpts?: OpenNavOptions): Promise<void> {
     if (this.disposed) return;
+    this.dirFilterInput = undefined;
     const seq = ++this.requestSeq;
     this.abortController?.abort();
     const controller = new AbortController();
@@ -986,6 +993,7 @@ export class FileBrowserView {
 
   dispose(): void {
     this.disposed = true;
+    this.dirFilterInput = undefined;
     this.abortController?.abort();
     for (const fn of this.cleanup.splice(0)) fn();
     this.element.remove();
@@ -1379,6 +1387,19 @@ export class FileBrowserView {
     };
 
     filterInput.addEventListener("input", () => renderEntries(filterInput.value));
+    filterInput.addEventListener("keydown", (event) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        if (filterInput.value) {
+          filterInput.value = "";
+          renderEntries("");
+        } else {
+          this.body.focus({ preventScroll: true });
+        }
+      }
+    });
+    this.dirFilterInput = filterInput;
     renderEntries("");
     this.body.replaceChildren(wrap);
   }

@@ -199,9 +199,15 @@ async function main() {
       assert.equal(await page.locator(".persea-fb__dir-row").count(), 7);
       assert.equal(await page.locator(".persea-fb__nav-up").isDisabled(), true, "Up disabled at root");
 
+      // Ctrl+F in directory view focuses the folder filter; Escape clears & blurs it.
+      await page.locator(".persea-fb__body").focus();
+      await page.keyboard.press("Control+f");
+      assert.equal(await page.evaluate(() => document.activeElement?.classList.contains("persea-fb__filter")), true, "Ctrl+F in directory view should focus filter input");
       await page.locator(".persea-fb__filter").fill("logo");
       assert.equal(await page.locator(".persea-fb__dir-row").count(), 1);
-      await page.locator(".persea-fb__filter").fill("");
+      await page.keyboard.press("Escape");
+      assert.equal(await page.locator(".persea-fb__filter").inputValue(), "", "Escape should clear non-empty directory filter");
+      assert.equal(await page.locator(".persea-fb__dir-row").count(), 7);
 
       // Open README.md -> XSS safety, highlighted code fence, relative link click -> app.ts#L3!
       await page.locator(".persea-fb__dir-row", { hasText: "README.md" }).click();

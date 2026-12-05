@@ -1,6 +1,7 @@
 import type { IBuffer, IBufferLine, IBufferRange } from "@xterm/xterm";
 import type { FrozenTerminalCellStyle } from "./frozen_terminal_snapshot";
 import type { LinkSegment } from "./terminal_links";
+import type { SearchHighlightSegment } from "./terminal_search";
 import { extractCellStyle, frozenStyleKey } from "./terminal_rich_copy";
 
 export type HistoryCellRun = Readonly<{
@@ -188,6 +189,7 @@ function runsContentKey(runs: readonly HistoryCellRun[]): string {
 export class TerminalHistoryBackdrop {
   readonly element: HTMLDivElement;
   private readonly selectionLayer: HTMLDivElement;
+  private readonly searchLayer: HTMLDivElement;
   private readonly linkLayer: HTMLDivElement;
   private readonly rowsLayer: HTMLDivElement;
   private readonly rendered = new Map<number, RenderedRow>();
@@ -209,6 +211,8 @@ export class TerminalHistoryBackdrop {
   private visibleFirst = 0;
   private visibleEnd = 0;
   private lastSelectionKey = "";
+  private lastSearchKey = "";
+  private activeSearchSegments?: readonly SearchHighlightSegment[];
   private lastLinkKey = "";
   private activeLinkSegments?: readonly LinkSegment[];
   private lastMutableFromAbs = Number.POSITIVE_INFINITY;
@@ -221,14 +225,18 @@ export class TerminalHistoryBackdrop {
     const selectionLayer = document.createElement("div");
     selectionLayer.className = "persea-unified-history__selection";
     selectionLayer.setAttribute("aria-hidden", "true");
+    const searchLayer = document.createElement("div");
+    searchLayer.className = "persea-unified-history__search";
+    searchLayer.setAttribute("aria-hidden", "true");
     const linkLayer = document.createElement("div");
     linkLayer.className = "persea-unified-history__links";
     linkLayer.setAttribute("aria-hidden", "true");
     const rowsLayer = document.createElement("div");
     rowsLayer.className = "persea-unified-history__rows";
-    root.append(selectionLayer, linkLayer, rowsLayer);
+    root.append(selectionLayer, searchLayer, linkLayer, rowsLayer);
     this.element = root;
     this.selectionLayer = selectionLayer;
+    this.searchLayer = searchLayer;
     this.linkLayer = linkLayer;
     this.rowsLayer = rowsLayer;
   }
@@ -236,6 +244,7 @@ export class TerminalHistoryBackdrop {
   invalidate(): void {
     this.lastSignature = "";
     this.lastSelectionKey = "";
+    this.lastSearchKey = "";
     this.lastLinkKey = "";
     this.lastMutableFromAbs = Number.POSITIVE_INFINITY;
     for (const entry of this.rendered.values()) {
@@ -250,12 +259,15 @@ export class TerminalHistoryBackdrop {
     if (!this.element.hidden) this.element.hidden = true;
     if (this.rendered.size > 0) this.invalidate();
     if (this.selectionLayer.childElementCount > 0) this.selectionLayer.replaceChildren();
+    if (this.searchLayer.childElementCount > 0) this.searchLayer.replaceChildren();
     if (this.linkLayer.childElementCount > 0) this.linkLayer.replaceChildren();
     this.lastHistoryRows = 0;
     this.visibleFirst = 0;
     this.visibleEnd = 0;
     this.lastSelectionKey = "";
+    this.lastSearchKey = "";
     this.lastLinkKey = "";
+    this.activeSearchSegments = undefined;
     this.activeLinkSegments = undefined;
     this.lastMutableFromAbs = Number.POSITIVE_INFINITY;
   }
@@ -390,7 +402,55 @@ export class TerminalHistoryBackdrop {
     }
 
     this.syncSelection(params.selection);
+    this.syncSearchHighlights(this.activeSearchSegments);
     this.syncLinkHighlight(this.activeLinkSegments);
+  }
+
+  syncSearchHighlights(segments: readonly SearchHighlightSegment[] | undefined): void {
+    this.activeSearchSegments = segments && segments.length > 0 ? segments : undefined;
+    if (
+      this.element.hidden
+      || this.lastHistoryRows <= 0
+      || !this.activeSearchSegments
+      || !(this.lastCellHeight > 0)
+      || !(this.lastCellWidth > 0)
+    ) {
+      if (this.lastSearchKey !== "") {
+        this.searchLayer.replaceChildren();
+        this.lastSearchKey = "";
+      }
+      return;
+    }
+    const visible: SearchHighlightSegment[] = [];
+    for (const seg of this.activeSearchSegments) {
+      if (seg.row < this.visibleFirst || seg.row >= this.visibleEnd || seg.row >= this.lastHistoryRows) continue;
+      const startCol = Math.max(0, Math.min(this.lastCols, seg.startCol));
+      const endCol = Math.max(startCol, Math.min(this.lastCols, seg.endCol));
+      if (endCol > startCol) visible.push({ row: seg.row, startCol, endCol, active: seg.active });
+    }
+    if (visible.length === 0) {
+      if (this.lastSearchKey !== "") {
+        this.searchLayer.replaceChildren();
+        this.lastSearchKey = "";
+      }
+      return;
+    }
+    const key = `${visible.map((s) => `${s.row}:${s.startCol}-${s.endCol}:${s.active ? 1 : 0}`).join(",")}|${this.lastCellHeight.toFixed(3)}|${this.lastCellWidth.toFixed(3)}`;
+    if (key === this.lastSearchKey) return;
+    this.lastSearchKey = key;
+
+    const fragment = document.createDocumentFragment();
+    for (const seg of visible) {
+      const mark = document.createElement("div");
+      mark.className = seg.active
+        ? "persea-unified-search-mark persea-unified-search-mark--active"
+        : "persea-unified-search-mark";
+      mark.style.transform = `translate(${seg.startCol * this.lastCellWidth}px, ${seg.row * this.lastCellHeight}px)`;
+      mark.style.width = `${(seg.endCol - seg.startCol) * this.lastCellWidth}px`;
+      mark.style.height = `${this.lastCellHeight}px`;
+      fragment.append(mark);
+    }
+    this.searchLayer.replaceChildren(fragment);
   }
 
   syncLinkHighlight(segments: readonly LinkSegment[] | undefined): void {

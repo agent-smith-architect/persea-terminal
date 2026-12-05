@@ -1147,36 +1147,48 @@ export class Composer {
       if (this.destroyed || !this.openState) return;
       const insetBudget = Math.max(0, Math.floor(this.options.insetBudget()));
       this.panel.style.setProperty("--persea-composer-inset-budget", `${insetBudget}px`);
-      // Measuring at auto height can move the browser's internal scroll anchor.
-      // Preserve the current reading position, including an interaction that
-      // occurred after a typography change scheduled this measurement.
-      const scrollTop = this.textarea.scrollTop;
-      const scrollLeft = this.textarea.scrollLeft;
-      this.textarea.style.height = "auto";
-      // The percentage the operator dragged the grip to, and the height the
-      // panel is actually allowed. The second is not optional: a percentage of
-      // the page is a percentage of a box that may extend under the software
-      // keyboard, and "Taller" then grows the panel past the screen and takes
-      // the chrome row — ⊕ ⌫ ➤ — with it. The budget is measured off the
-      // visible band by the page that supplies it.
-      //
-      // The budget bounds the WHOLE panel, so the textarea may have only what
-      // is left after the panel's own chrome. That chrome is measured here,
-      // with the textarea at its auto height, rather than assumed: it differs
-      // between the two presentations and grows with an attachment strip or a
-      // guard row.
-      const chrome = Math.max(0, Math.round(
-        this.panel.getBoundingClientRect().height - this.textarea.getBoundingClientRect().height,
-      ));
-      const budgetCap = Math.max(24, insetBudget - chrome);
-      const percentCap = this.resizePercent > 0
-        ? Math.max(24, Math.round(this.options.page.clientHeight * this.resizePercent / 100))
-        : Number.POSITIVE_INFINITY;
-      const cap = Math.min(percentCap, budgetCap);
-      const height = this.resizePercent > 0 ? cap : Math.min(this.textarea.scrollHeight, cap);
-      this.textarea.style.height = `${Math.max(24, height)}px`;
-      this.textarea.scrollTop = scrollTop;
-      this.textarea.scrollLeft = scrollLeft;
+      // Hold the dock's outer height steady while probing textarea `height: auto`.
+      // Without this pin, forcing layout at `auto` momentarily shrinks an in-flow
+      // dock row on every keystroke in a multi-line draft, expanding the terminal
+      // viewport and letting the browser clamp terminal scrollTop upward.
+      const dock = this.options.dock;
+      const previousDockHeight = dock.getBoundingClientRect().height;
+      const previousDockMinHeight = dock.style.minHeight;
+      if (previousDockHeight > 0) dock.style.minHeight = `${previousDockHeight}px`;
+      try {
+        // Measuring at auto height can move the browser's internal scroll anchor.
+        // Preserve the current reading position, including an interaction that
+        // occurred after a typography change scheduled this measurement.
+        const scrollTop = this.textarea.scrollTop;
+        const scrollLeft = this.textarea.scrollLeft;
+        this.textarea.style.height = "auto";
+        // The percentage the operator dragged the grip to, and the height the
+        // panel is actually allowed. The second is not optional: a percentage of
+        // the page is a percentage of a box that may extend under the software
+        // keyboard, and "Taller" then grows the panel past the screen and takes
+        // the chrome row — ⊕ ⌫ ➤ — with it. The budget is measured off the
+        // visible band by the page that supplies it.
+        //
+        // The budget bounds the WHOLE panel, so the textarea may have only what
+        // is left after the panel's own chrome. That chrome is measured here,
+        // with the textarea at its auto height, rather than assumed: it differs
+        // between the two presentations and grows with an attachment strip or a
+        // guard row.
+        const chrome = Math.max(0, Math.round(
+          this.panel.getBoundingClientRect().height - this.textarea.getBoundingClientRect().height,
+        ));
+        const budgetCap = Math.max(24, insetBudget - chrome);
+        const percentCap = this.resizePercent > 0
+          ? Math.max(24, Math.round(this.options.page.clientHeight * this.resizePercent / 100))
+          : Number.POSITIVE_INFINITY;
+        const cap = Math.min(percentCap, budgetCap);
+        const height = this.resizePercent > 0 ? cap : Math.min(this.textarea.scrollHeight, cap);
+        this.textarea.style.height = `${Math.max(24, height)}px`;
+        this.textarea.scrollTop = scrollTop;
+        this.textarea.scrollLeft = scrollLeft;
+      } finally {
+        dock.style.minHeight = previousDockMinHeight;
+      }
       void this.publishInset();
     });
   }

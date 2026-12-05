@@ -4,6 +4,24 @@ Notable user-facing changes are recorded here. Releases use [Semantic Versioning
 
 ## Unreleased
 
+## 0.1.57 — 2026-12-05
+
+### Added
+
+- **Terminal output search (`terminal_search.ts`, `terminal_history_backdrop.ts`, `unified_terminal_page.ts`, `unified_terminal_overlays.css`):**
+  - Added zero-dependency buffer-level text search across full terminal scrollback, live screen, and alternate screen — matching across soft-wrapped logical lines and mapping wide Unicode/CJK/emoji cells to exact display columns, with `Aa` (case-sensitive) and `.*` (regex) toggles, match counter (`current / total`, bounded at `5000+`), graceful invalid-regex feedback, and debounced live refresh as new output arrives without yanking the operator's scroll position.
+  - Bound `Ctrl+Shift+F` (all OSes) and `Cmd+F` (macOS) to open the floating top-right frosted-glass Find capsule (pre-filling single-line terminal selection when present) while leaving plain `Ctrl+F` (`0x06`) completely untouched for shells, Vim, tmux, and CLI agents; added `Enter` / `Shift+Enter` stepping, `Escape` dismissal returning focus to the terminal, and a **Find** tile in Quick Actions for touch/mouse ergonomics.
+  - Rendered virtualized match highlights across both `TerminalHistoryBackdrop` (scrollback) and `liveSearchLayer` (live/alternate screen) distinguishing active vs inactive matches across all dark themes and Rosé Pine Dawn without clobbering text selection or triggering layout/tmux resizes.
+- **File Browser folder filter shortcut (`file_browser_view.ts`):**
+  - Bound `Ctrl/Cmd+F` in File Browser directory views to focus and select the existing directory entry filter input (and `Escape` to clear or exit), matching the existing in-file `Ctrl/Cmd+F` Find workflow.
+
+### Fixed
+
+- **Composer typing and focus no longer shift terminal scroll position (`unified_terminal_page.ts`, `composer.ts`):**
+  - Preserved the operator's reading anchor in `revealLiveEdgeForOverlay` via `captureResizeAnchor()` instead of unconditionally calling `syncNativeScroll(true)`, so focusing, opening, closing, or auto-growing the composer while scrolled up in history keeps the exact scrollback view locked while operators following the live tail still keep the prompt revealed above the composer.
+  - Guarded desktop `ResizeObserver` so internal in-flow dock height changes (`composerDock`, `keysPanel`, `keyBar`) that leave the outer shell height unchanged reconcile scroll instead of re-running `fitFont()`.
+  - Pinned the composer dock's `min-height` around `Composer.scheduleAutoGrow()`'s transient `height: auto` measurement so typing in a multi-line draft cannot momentarily expand the terminal viewport and clamp `scrollTop` upward.
+
 ## 0.1.56 — 2026-12-05
 
 ### Fixed
