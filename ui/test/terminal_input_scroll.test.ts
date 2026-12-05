@@ -1,4 +1,5 @@
 import {
+  isAutomatedTerminalReply,
   isNonUserTerminalProtocolData,
   shouldScrollToBottomOnTerminalData,
 } from "../src/terminal_input_scroll";
@@ -8,12 +9,15 @@ function assertEqual<T>(actual: T, expected: T, message?: string): void {
 }
 
 // Automated DECSET 1004 focus reports must never yank a scrolled-up viewport.
+assertEqual(isAutomatedTerminalReply("\x1b[I"), true, "focus-in is an automated terminal reply");
+assertEqual(isAutomatedTerminalReply("\x1b[O"), true, "focus-out is an automated terminal reply");
 assertEqual(isNonUserTerminalProtocolData("\x1b[I"), true, "focus-in is protocol data");
 assertEqual(isNonUserTerminalProtocolData("\x1b[O"), true, "focus-out is protocol data");
 assertEqual(shouldScrollToBottomOnTerminalData("\x1b[I"), false, "focus-in does not scroll");
 assertEqual(shouldScrollToBottomOnTerminalData("\x1b[O"), false, "focus-out does not scroll");
 
-// Mouse tracking reports (SGR, SGR-Pixels, X10/UTF-8, URXVT) must never scroll.
+// Mouse tracking reports (SGR, SGR-Pixels, X10/UTF-8, URXVT) must never scroll,
+// and are interactive pointer traffic rather than automated query replies.
 for (const seq of [
   "\x1b[<0;12;34M",
   "\x1b[<0;12;34m",
@@ -22,6 +26,7 @@ for (const seq of [
   "\x1b[M !\"",
   "\x1b[32;12;34M",
 ]) {
+  assertEqual(isAutomatedTerminalReply(seq), false, `mouse sequence is not automated query reply ${JSON.stringify(seq)}`);
   assertEqual(isNonUserTerminalProtocolData(seq), true, `mouse sequence ${JSON.stringify(seq)}`);
   assertEqual(shouldScrollToBottomOnTerminalData(seq), false, `mouse does not scroll ${JSON.stringify(seq)}`);
 }
@@ -46,6 +51,7 @@ for (const seq of [
   "\x1bP1$r0m\x1b\\",
   "\x1bP0$r\x1b\\",
 ]) {
+  assertEqual(isAutomatedTerminalReply(seq), true, `query reply is automated ${JSON.stringify(seq)}`);
   assertEqual(isNonUserTerminalProtocolData(seq), true, `query reply ${JSON.stringify(seq)}`);
   assertEqual(shouldScrollToBottomOnTerminalData(seq), false, `query reply does not scroll ${JSON.stringify(seq)}`);
 }

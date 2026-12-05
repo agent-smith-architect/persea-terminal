@@ -28,8 +28,9 @@ import { actionGlyph, keyAction, keyEncodingNote, planKey, resolveAction, type K
 import { unifiedComposerAvailability, withCompactDensity, withStoredDensity } from "./unified_composer_adapter";
 import { syntheticCtrlReleaseEvent, syntheticKeydownEvent, unifiedKeyDescriptor, type UnifiedKeyDescriptor } from "./unified_key_bar";
 import { UNIFIED_HANDOFF_REASONS, UNIFIED_RECONNECTABLE_NOTICES, UNIFIED_TAKEOVER_REASONS, automaticClaimAllowed, boundedUnifiedReason, classifyUnifiedClose, unifiedCloseNotice } from "./unified_close_policy";
-import { REFUSAL_NOTICE_MS, refusalPausesTyping, refusalReleasesFit, unifiedRefusalNotice } from "./unified_refusal_notice";
+import { REFUSAL_NOTICE_MS, refusalPausesTyping, refusalReleasesFit, unifiedPausedNotice, unifiedRefusalNotice } from "./unified_refusal_notice";
 import { INPUT_UNCERTAIN_NOTICE, inputDelivery, type InputDelivery, type InputResultCode, type InputResumeOutcome } from "./input_results";
+import { browserTransportLivenessRuntime } from "./transport_liveness";
 import { UnifiedKeyboardBaseline } from "./unified_keyboard_baseline";
 import { SessionSwitcherView, type SessionSwitcherHostCallbacks, type SessionSwitcherInventory } from "./session_switcher";
 import type { DashboardSession } from "./dashboard";
@@ -46,7 +47,7 @@ import { bindFrozenSelectionInput } from "./frozen_selection_input";
 import { extractFrozenRangeRichCopy, extractLiveSelectionRichCopy, frozenStyleKey, paletteColor, rgbColor } from "./terminal_rich_copy";
 import { TerminalHistoryBackdrop, applyFrozenCellStyle } from "./terminal_history_backdrop";
 import { TerminalReaderSplit, type ReaderSplitSyncState } from "./terminal_reader_split";
-import { shouldScrollToBottomOnTerminalData } from "./terminal_input_scroll";
+import { isAutomatedTerminalReply, shouldScrollToBottomOnTerminalData } from "./terminal_input_scroll";
 import { bufferLineSource, frozenLineSource, hasFileLinkDestination, parseSafeHttpUrl, resolveLinkAt, resolveOscLinkUri, resolveSingleSelectedLink, unwrapHardWrappedLinkSelection, type FileLinkTarget, type LinkResolveOptions, type LinkSegment, type ResolvedTerminalLink } from "./terminal_links";
 import { TerminalLinkUI, isLinkActivationModifier, isLinkActivationModifierKey, openSafeExternalUrl, type LinkAnchorRect } from "./terminal_links_ui";
 
@@ -323,8 +324,8 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   private selectionEdgeActive = false;
   private nativeInput: "wheel" | "touch" | undefined;
   private writesInFlight = 0;
-  private lastQueuedWrite?: { generation: number; callbacks: Array<() => void> };
-  // During initial history backlog catch-up (committed && !modeReceived),
+  private lastQueuedWrite?: { generation: number; callbacks: Array<() => void>; afterAckCallbacks: Array<() => void> };
+  // During initial history backlog catch-up (committed && !modeFrameSeen),
   // adjacent LIVE frames are coalesced into larger xterm writes (up to
   // BACKLOG_COALESCE_MAX_BYTES) and DOM scroll syncs are deferred until MODE
   // (with a periodic fallback), cutting parse passes and layout thrash without
@@ -336,8 +337,13 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     totalBytes: number;
     steps: Array<Readonly<{ position: StreamPosition | undefined; bytes: number }>>;
     callbacks: Array<() => void>;
-    timer: number | undefined;
+    timer: unknown | undefined;
   };
+  // Automated terminal protocol replies (focus reports, CPR/DA/DECRQM/OSC
+  // query answers) emitted while xterm writes are still in flight wait until
+  // those writes finish and send their PERSEA-FLOW/1 ACK first, preventing an
+  // automated reply from leaping ahead of its own chunk's ACK on the wire.
+  private readonly pendingProtocolReplies: Array<Readonly<{ generation: number; source: string; epoch: bigint; data: Uint8Array; isFocus: boolean }>> = [];
   private backlogScrollSyncDeferred = false;
   // Set whenever xterm.js parses output while DEC mode 2026 (synchronized output)
   // is holding canvas/DOM rendering. Deferring backdrop & scroll-range sync until
@@ -466,11 +472,17 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   // the operator presses Resume typing (see pauseTyping).
   private typingPaused = false;
   private typingResumePending = false;
+  // Background auto-resume state used only when a non-user terminal protocol
+  // reply (never human typing) was refused with input_paused by the broker.
+  private silentResumePending = false;
+  private silentResumeAttempts = 0;
+  private silentResumeGeneration = 0;
+  private silentResumeTimer?: unknown;
   // What became of the INPUT frames this generation sent (input_results.ts):
-  // how many the transport accepted, how many have a result, and the
-  // composer Inserts waiting for theirs, by ordinal. A retired record takes
-  // no more input and ignores late results (retireInput).
-  private inputs = { generation: 0, sent: 0, settled: 0, retired: false, waiting: new Map<number, (delivery: InputDelivery) => void>() };
+  // how many the transport accepted, how many have a result, which ordinals
+  // carried genuine user input, and the composer Inserts waiting for theirs.
+  // A retired record takes no more input and ignores late results (retireInput).
+  private inputs = { generation: 0, sent: 0, settled: 0, retired: false, waiting: new Map<number, (delivery: InputDelivery) => void>(), userOrdinals: new Set<number>() };
   // The last INPUT send, read back by deliverText.
   private lastInputSend?: InputSend;
   private readonly pausedNotice: HTMLElement;
@@ -492,10 +504,18 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   // and the vertical fit all gate on this, and no INPUT — a keystroke or
   // xterm's own focus-in report — is emitted before it. Reset per admission.
   private controlGranted = false;
-  // Whether this admission has received its first MODE. Until then a missing
-  // grant means the history backlog is still arriving, not that control was
-  // taken away.
+  // Whether this admission has applied its first MODE (after any queued
+  // backlog writes finished parsing and queued their flow ACKs). Until then a
+  // missing grant means the history backlog is still arriving, not that
+  // control was taken away.
   private modeReceived = false;
+  // Whether a MODE frame has arrived on the wire for this admission, used to
+  // route subsequent LIVE frames straight to inOrder instead of backlog
+  // coalescing while a deferred MODE(CONTROL) waits for backlog drain.
+  private modeFrameSeen = false;
+  // Monotonic fence so a deferred MODE(CONTROL) callback can never apply after
+  // a newer MODE frame, reconnect, prepare, or transport close.
+  private modeOrderSerial = 0;
   private historyNoticeTimer?: number;
   // Consecutive evictions before a first MODE; see MAX_CATCH_UP_FAILURES.
   private catchUpFailures = 0;
@@ -2181,6 +2201,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       this.inUserKeyEvent = false;
       if (this.options.capabilityMode === "observe") return;
       const userInitiated = shouldScrollToBottomOnTerminalData(value, fromUserKey);
+      const automatedReply = !userInitiated && isAutomatedTerminalReply(value);
       if (
         userInitiated
         && this.controlGranted
@@ -2192,14 +2213,14 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       ) {
         this.scrollToBottom();
       }
-      this.sendInput(new TextEncoder().encode(value), userInitiated);
+      this.sendInput(new TextEncoder().encode(value), userInitiated, automatedReply);
     }));
     this.terminalDisposables.push(this.terminal.onBinary((value) => {
       if (this.options.capabilityMode === "observe") return;
       // onBinary carries legacy binary mouse-tracking reports, never typing;
       // sending it must never yank a scrolled-up viewport back to the bottom.
       const bytes = Uint8Array.from(value, (character) => character.charCodeAt(0) & 0xff);
-      this.sendInput(bytes, false);
+      this.sendInput(bytes, false, false);
     }));
     // The composer, reused whole from the legacy page and adapted at this
     // boundary. The legacy overlay-inset machinery (a panel floating over the
@@ -3908,16 +3929,21 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.retireInput(true);
     this.generation = generation;
     this.lastQueuedWrite = undefined;
+    this.pendingProtocolReplies.length = 0;
+    this.clearSilentInputResume();
     this.resolveWriteDrainWaiters();
     this.resetTypingResumePending();
     this.lastLiveSyncAt = -Infinity;
     this.backlogScrollSyncDeferred = false;
     this.syncOutputScrollDeferred = false;
     this.cancelLiveScrollSync();
-    this.inputs = { generation, sent: 0, settled: 0, retired: false, waiting: new Map() };
+    this.inputs = { generation, sent: 0, settled: 0, retired: false, waiting: new Map(), userOrdinals: new Set() };
     this.prepared = undefined;
     this.committed = false;
     this.controlGranted = false;
+    this.modeReceived = false;
+    this.modeFrameSeen = false;
+    this.modeOrderSerial++;
     // Any transport opened after the current session has already committed is
     // a recovery admission: guard human typing between COMMIT and MODE(CONTROL)
     // so a dropped prefix can never leave a truncated command tail to execute.
@@ -4013,45 +4039,63 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     }
     if (frame.type === "MODE") {
       this.flushBacklogCoalesce();
-      // The control grant. Input is sealed until CONTROL is granted and sealed
-      // again if it is ever revoked to OBSERVE.
-      if (this.controlGranted !== (frame.mode === "CONTROL")) this.resetKeyInteractionAuthorityForLifecycle();
-      this.controlGranted = frame.mode === "CONTROL";
-      const firstMode = !this.modeReceived;
-      if (firstMode) {
-        // The first MODE follows the whole history backlog: the view caught up.
-        window.clearTimeout(this.historyNoticeTimer);
-        this.historyNoticeTimer = undefined;
-        if (this.connectionStatus.textContent === HISTORY_LOADING_NOTICE) this.connectionStatus.textContent = "";
-        this.catchUpFailures = 0;
-        this.options.port.connectionCaughtUp?.(generation);
-      }
-      this.modeReceived = true;
-      this.pauseOnPreControlDrop = false;
-      if (firstMode && this.backlogScrollSyncDeferred) {
-        const bufferTypeAtMode = this.terminal.buffer.active.type;
-        const syncAfterBacklog = () => {
-          if (!this.backlogScrollSyncDeferred) return;
-          this.backlogScrollSyncDeferred = false;
-          if (this.closed || generation !== this.generation) return;
-          if (this.terminal.modes.synchronizedOutputMode) {
-            this.syncOutputScrollDeferred = true;
-            return;
-          }
-          if (bufferTypeAtMode === this.terminal.buffer.active.type) {
-            const decision = this.liveScrollDecision();
-            this.syncNativeScroll(decision.followTail, decision.anchor);
-          } else {
-            this.scheduleReconcile();
-          }
-        };
-        if (this.lastQueuedWrite && this.lastQueuedWrite.generation === generation) {
-          this.lastQueuedWrite.callbacks.push(syncAfterBacklog);
-        } else {
-          syncAfterBacklog();
+      this.modeFrameSeen = true;
+      const modeSerial = ++this.modeOrderSerial;
+      const applyMode = (): void => {
+        if (this.closed || generation !== this.generation || modeSerial !== this.modeOrderSerial || !this.committed) return;
+        // The control grant. Input is sealed until CONTROL is granted and sealed
+        // again if it is ever revoked to OBSERVE.
+        if (this.controlGranted !== (frame.mode === "CONTROL")) this.resetKeyInteractionAuthorityForLifecycle();
+        this.controlGranted = frame.mode === "CONTROL";
+        if (!this.controlGranted) this.pendingProtocolReplies.length = 0;
+        const firstMode = !this.modeReceived;
+        if (firstMode) {
+          // The first MODE follows the whole history backlog: the view caught up.
+          window.clearTimeout(this.historyNoticeTimer);
+          this.historyNoticeTimer = undefined;
+          if (this.connectionStatus.textContent === HISTORY_LOADING_NOTICE) this.connectionStatus.textContent = "";
+          this.catchUpFailures = 0;
+          this.options.port.connectionCaughtUp?.(generation);
         }
+        this.modeReceived = true;
+        this.pauseOnPreControlDrop = false;
+        if (firstMode && this.backlogScrollSyncDeferred) {
+          const bufferTypeAtMode = this.terminal.buffer.active.type;
+          const syncAfterBacklog = () => {
+            if (!this.backlogScrollSyncDeferred) return;
+            this.backlogScrollSyncDeferred = false;
+            if (this.closed || generation !== this.generation) return;
+            if (this.terminal.modes.synchronizedOutputMode) {
+              this.syncOutputScrollDeferred = true;
+              return;
+            }
+            if (bufferTypeAtMode === this.terminal.buffer.active.type) {
+              const decision = this.liveScrollDecision();
+              this.syncNativeScroll(decision.followTail, decision.anchor);
+            } else {
+              this.scheduleReconcile();
+            }
+          };
+          if (this.lastQueuedWrite && this.lastQueuedWrite.generation === generation) {
+            this.lastQueuedWrite.callbacks.push(syncAfterBacklog);
+          } else {
+            syncAfterBacklog();
+          }
+        }
+        this.updateGeometryControl();
+      };
+      // Revoking control (OBSERVE) applies immediately so input seals without
+      // waiting behind queued output. Granting CONTROL waits until every queued
+      // backlog write has parsed and queued its flow ACK so historical queries
+      // in the backlog (e.g. CPR/DA) cannot leak replies onto the live prompt
+      // or arrive at the broker ahead of the backlog's consumption receipt.
+      if (frame.mode !== "CONTROL" || this.writesInFlight === 0) {
+        applyMode();
+      } else if (this.lastQueuedWrite && this.lastQueuedWrite.generation === generation) {
+        this.lastQueuedWrite.afterAckCallbacks.push(applyMode);
+      } else {
+        this.inOrder(generation, "LIVE_WRITE_FAILED", "", applyMode);
       }
-      this.updateGeometryControl();
       return "ENQUEUED";
     }
     if (frame.type === "LIVE") {
@@ -4059,7 +4103,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
         this.options.port.finalize({ generation, cause: "OUT_OF_STATE" });
         return "CLOSED";
       }
-      if (!this.modeReceived) {
+      if (!this.modeFrameSeen) {
         this.enqueueBacklogLive(generation, frame.data, frame.position);
         return "ENQUEUED";
       }
@@ -4124,9 +4168,13 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       this.controlLostAt = undefined;
     }
     this.retireInput(true);
+    this.pendingProtocolReplies.length = 0;
+    this.clearSilentInputResume();
     this.resetTypingResumePending();
     this.committed = false;
     this.controlGranted = false;
+    this.modeFrameSeen = false;
+    this.modeOrderSerial++;
     this.fitPending = false;
 	if (reason === "generation_refit") {
 	  const pending = this.pendingRefit;
@@ -4226,7 +4274,14 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       this.lastQueuedWrite.callbacks.push(done);
       return;
     }
-    this.terminal.write("", this.guardedWriteCallback(generation, "LIVE_WRITE_FAILED", done));
+    // Every earlier inOrder write has already parsed into xterm when
+    // writesInFlight is zero, so control frames (COMMIT, MODE) can acknowledge
+    // immediately instead of paying an extra empty terminal.write("") turn.
+    if (this.writesInFlight === 0) {
+      done();
+      return;
+    }
+    this.inOrder(generation, "LIVE_WRITE_FAILED", "", done);
   }
 
   private enqueueBacklogLive(generation: number, data: Uint8Array, position: StreamPosition | undefined): void {
@@ -4257,7 +4312,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       return;
     }
     if (batch.timer === undefined) {
-      batch.timer = window.setTimeout(() => {
+      batch.timer = browserTransportLivenessRuntime.setTimeout(() => {
         if (this.backlogCoalesce === batch) {
           batch.timer = undefined;
           this.flushBacklogCoalesce();
@@ -4270,7 +4325,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     const batch = this.backlogCoalesce;
     if (!batch) return;
     if (batch.timer !== undefined) {
-      window.clearTimeout(batch.timer);
+      browserTransportLivenessRuntime.clearTimeout(batch.timer);
       batch.timer = undefined;
     }
     this.backlogCoalesce = undefined;
@@ -4329,13 +4384,16 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     const batch = this.backlogCoalesce;
     if (!batch) return;
     if (batch.timer !== undefined) {
-      window.clearTimeout(batch.timer);
+      browserTransportLivenessRuntime.clearTimeout(batch.timer);
       batch.timer = undefined;
     }
     this.backlogCoalesce = undefined;
     for (const callback of batch.callbacks) callback();
     this.writesInFlight--;
-    if (this.writesInFlight === 0) this.resolveWriteDrainWaiters();
+    if (this.writesInFlight === 0) {
+      this.resolveWriteDrainWaiters();
+      this.flushPendingProtocolReplies();
+    }
   }
 
   // Every change to what the terminal shows goes through xterm's write queue.
@@ -4345,14 +4403,18 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   // writesInFlight counts what is queued.
   private inOrder(generation: number, cause: FinalizeCause, data: string | Uint8Array, applied: () => void, extraCallbacks?: ReadonlyArray<() => void>): void {
     this.writesInFlight++;
-    const slot = { generation, callbacks: extraCallbacks ? [...extraCallbacks] : [] as Array<() => void> };
+    const slot = { generation, callbacks: extraCallbacks ? [...extraCallbacks] : [] as Array<() => void>, afterAckCallbacks: [] as Array<() => void> };
     this.lastQueuedWrite = slot;
     this.terminal.write(data, this.guardedWriteCallback(generation, cause, () => {
       if (this.lastQueuedWrite === slot) this.lastQueuedWrite = undefined;
       this.writesInFlight--;
       applied();
       for (const callback of slot.callbacks) callback();
-      if (this.writesInFlight === 0) this.resolveWriteDrainWaiters();
+      for (const callback of slot.afterAckCallbacks) callback();
+      if (this.writesInFlight === 0) {
+        this.resolveWriteDrainWaiters();
+        this.flushPendingProtocolReplies();
+      }
     }));
   }
 
@@ -4404,6 +4466,13 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       return;
     }
     inputs.settled = through;
+    let includesUserInput = false;
+    for (const ordinal of inputs.userOrdinals) {
+      if (ordinal <= through) {
+        includesUserInput = true;
+        inputs.userOrdinals.delete(ordinal);
+      }
+    }
     const delivery = inputDelivery(code);
     for (const [ordinal, deliver] of inputs.waiting) {
       if (ordinal > through) break;
@@ -4412,9 +4481,18 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     }
     if (code === "") return;
     if (refusalPausesTyping(code)) {
-      this.pauseTyping();
+      if (includesUserInput) {
+        this.pauseTyping();
+      } else {
+        // Only automated non-user protocol replies (focus reports, CPR/DA
+        // queries, mouse reports) were refused: zero operator typing was lost.
+        // Do not lock out typing; quietly clear the broker's pause state once
+        // pending terminal writes finish and flush their flow ACK.
+        this.scheduleSilentInputResume(generation);
+      }
       return;
     }
+    if (!includesUserInput && code === "input_refused") return;
     this.showRefusalNotice(unifiedRefusalNotice(code));
   }
 
@@ -4426,12 +4504,16 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     const inputs = this.inputs;
     if (inputs.retired) return;
     inputs.retired = true;
-    const unanswered = inputs.sent - inputs.settled;
     inputs.settled = inputs.sent;
     const waiting = [...inputs.waiting.values()];
+    let unansweredUserOutsideComposer = 0;
+    for (const ordinal of inputs.userOrdinals) {
+      if (!inputs.waiting.has(ordinal)) unansweredUserOutsideComposer++;
+    }
+    inputs.userOrdinals.clear();
     inputs.waiting.clear();
     for (const deliver of waiting) deliver("uncertain");
-    if (notify && unanswered > waiting.length) this.showRefusalNotice(INPUT_UNCERTAIN_NOTICE);
+    if (notify && unansweredUserOutsideComposer > 0) this.showRefusalNotice(INPUT_UNCERTAIN_NOTICE);
   }
 
   // Typing paused. The broker refused a keystroke because this page was far
@@ -4451,13 +4533,60 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   // (see the stylesheet). Only Resume typing, a session switch
   // (replaceSessionPresentation) or closing the page (destroy) clears it.
   private pauseTyping(): void {
+    this.pendingProtocolReplies.length = 0;
+    this.clearSilentInputResume();
     if (this.typingPaused) return;
     this.setTypingPaused(true);
     this.updateGeometryControl();
   }
 
+  private clearSilentInputResume(): void {
+    this.silentResumePending = false;
+    this.silentResumeAttempts = 0;
+    this.silentResumeGeneration = 0;
+    if (this.silentResumeTimer !== undefined) {
+      browserTransportLivenessRuntime.clearTimeout(this.silentResumeTimer);
+      this.silentResumeTimer = undefined;
+    }
+  }
+
+  private scheduleSilentInputResume(generation: number): void {
+    if (this.closed || this.typingPaused || this.options.capabilityMode !== "control") return;
+    if (generation !== this.generation || !this.committed || !this.controlGranted) return;
+    const request = this.options.port.requestInputResume;
+    if (request === undefined) return;
+    if (this.silentResumeGeneration !== generation) {
+      this.clearSilentInputResume();
+      this.silentResumeGeneration = generation;
+    }
+    if (this.silentResumePending || this.silentResumeTimer !== undefined) return;
+    const attempt = (): void => {
+      if (this.closed || this.typingPaused || generation !== this.generation || !this.committed || !this.controlGranted) return;
+      if (this.writesInFlight > 0) {
+        this.writeDrainWaiters.push(() => {
+          if (!this.closed && !this.typingPaused && generation === this.generation) attempt();
+        });
+        return;
+      }
+      if (this.silentResumePending) return;
+      const result = request.call(this.options.port, generation);
+      if (result === "ACCEPTED") {
+        this.silentResumePending = true;
+        this.silentResumeAttempts += 1;
+      } else if (result === "SATURATED" && this.silentResumeAttempts < 4) {
+        this.silentResumeAttempts += 1;
+        this.silentResumeTimer = browserTransportLivenessRuntime.setTimeout(() => {
+          this.silentResumeTimer = undefined;
+          attempt();
+        }, 250);
+      }
+    };
+    attempt();
+  }
+
   private resumeTyping(): void {
     if (this.closed || this.options.capabilityMode !== "control" || !this.typingPaused || this.typingResumePending) return;
+    this.clearSilentInputResume();
     const request = this.options.port.requestInputResume;
     if (request === undefined) {
       this.setTypingPaused(false);
@@ -4482,7 +4611,25 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   }
 
   inputResumeResult(generation: number, outcome: InputResumeOutcome): void {
-    if (this.closed || generation !== this.generation || !this.typingPaused) return;
+    if (this.closed || generation !== this.generation) return;
+    if (!this.typingPaused) {
+      if (!this.silentResumePending || generation !== this.silentResumeGeneration) return;
+      this.silentResumePending = false;
+      if (outcome === "resumed") {
+        this.clearSilentInputResume();
+        return;
+      }
+      if (this.silentResumeAttempts < 4 && this.silentResumeTimer === undefined) {
+        this.silentResumeTimer = browserTransportLivenessRuntime.setTimeout(() => {
+          this.silentResumeTimer = undefined;
+          this.scheduleSilentInputResume(generation);
+        }, 500);
+      }
+      return;
+    }
+    // Only clear a human typing pause in response to an explicit operator
+    // Resume press — never from a stale in-flight silent auto-resume reply.
+    if (!this.typingResumePending) return;
     this.resetTypingResumePending();
     if (outcome === "resumed") {
       this.setTypingPaused(false);
@@ -4508,7 +4655,14 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   private setTypingPaused(paused: boolean): void {
     this.resetTypingResumePending();
     this.typingPaused = paused;
-    this.pausedMessage.textContent = paused ? unifiedRefusalNotice("input_paused") : "";
+    this.pausedMessage.textContent = paused ? unifiedPausedNotice() : "";
+    if (paused) {
+      this.pausedNotice.dataset.refusalCode = "input_paused";
+      this.pausedNotice.title = "input_paused";
+    } else {
+      delete this.pausedNotice.dataset.refusalCode;
+      this.pausedNotice.removeAttribute("title");
+    }
     this.pausedNotice.hidden = !paused;
   }
 
@@ -4716,6 +4870,11 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.committed = false;
     this.sessionCommittedOnce = false;
     this.controlGranted = false;
+    this.modeReceived = false;
+    this.modeFrameSeen = false;
+    this.modeOrderSerial++;
+    this.pendingProtocolReplies.length = 0;
+    this.clearSilentInputResume();
     // Catch-up failures describe the previous session's history, and so does
     // a typing pause: the typing it reported was lost in that session.
     this.catchUpFailures = 0;
@@ -4847,6 +5006,9 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.readerSplit.dispose();
     this.endQuietResume(false);
     this.pauseOnPreControlDrop = false;
+    this.pendingProtocolReplies.length = 0;
+    this.clearSilentInputResume();
+    this.modeOrderSerial++;
     this.linkUI.dispose();
     this.liveLinkLayer.remove();
     this.clipboardPanel?.dispose();
@@ -4993,6 +5155,10 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.committed = false;
     this.controlGranted = false;
     this.modeReceived = false;
+    this.modeFrameSeen = false;
+    this.modeOrderSerial++;
+    this.pendingProtocolReplies.length = 0;
+    this.clearSilentInputResume();
     this.backlogScrollSyncDeferred = false;
     this.syncOutputScrollDeferred = false;
     this.fitPending = false;
@@ -7016,7 +7182,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   // The seal opens again when the committed geometry event has been applied,
   // which is the first moment the page knows the resize the click asked for is
   // durable truth.
-  private sendInput(data: Uint8Array, userInitiated = true): void {
+  private sendInput(data: Uint8Array, userInitiated = true, automatedReply = false): void {
     if (data.byteLength === 0) return;
     this.traceInput("send", { bytes: data.byteLength, text: traceText(INPUT_TRACE_DECODER.decode(data)) });
 	// The refit operation owns attempted input across the transport gap too.
@@ -7056,15 +7222,80 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
 	  this.sealedInputBytes += data.byteLength;
 	  return;
 	}
+    const inputs = this.inputs;
+    if (inputs.retired || inputs.generation !== this.generation) return;
+    if (automatedReply && this.writesInFlight > 0) {
+      // Defer automated protocol replies (e.g. CPR/DA emitted synchronously
+      // during xterm._innerWrite, or focus-in during a drain) until the
+      // in-flight write finishes and queues its PERSEA-FLOW/1 ACK first.
+      this.enqueuePendingProtocolReply(data);
+      return;
+    }
+    if (userInitiated && this.pendingProtocolReplies.length > 0) {
+      // Drop any superseded queued focus report once genuine human input is
+      // sent so a stale focus event is never reordered after typing.
+      for (let i = this.pendingProtocolReplies.length - 1; i >= 0; i--) {
+        if (this.pendingProtocolReplies[i].isFocus) this.pendingProtocolReplies.splice(i, 1);
+      }
+    }
     // Input is never queued for later, so a send the transport could not
     // accept is lost: say so rather than let the keystroke vanish. An
     // accepted send is numbered for its result (inputResult).
-    const inputs = this.inputs;
-    if (inputs.retired || inputs.generation !== this.generation) return;
     const result = this.send({ type: "INPUT", version: 1, source: this.prepared.source, epoch: this.prepared.epoch, data });
-    if (result === "ACCEPTED") inputs.sent += 1;
+    if (result === "ACCEPTED") {
+      inputs.sent += 1;
+      if (userInitiated) inputs.userOrdinals.add(inputs.sent);
+    }
     this.lastInputSend = Object.freeze({ result, ordinal: inputs.sent });
     if (result === "SATURATED") this.showRefusalNotice(INPUT_SATURATED_NOTICE);
+  }
+
+  private enqueuePendingProtocolReply(data: Uint8Array): void {
+    if (!this.prepared) return;
+    const isFocus = data.byteLength === 3 && data[0] === 0x1b && data[1] === 0x5b && (data[2] === 0x49 || data[2] === 0x4f);
+    if (isFocus) {
+      for (let i = this.pendingProtocolReplies.length - 1; i >= 0; i--) {
+        if (this.pendingProtocolReplies[i].isFocus) this.pendingProtocolReplies.splice(i, 1);
+      }
+    }
+    if (this.pendingProtocolReplies.length >= 16) this.pendingProtocolReplies.shift();
+    this.pendingProtocolReplies.push(Object.freeze({
+      generation: this.generation,
+      source: this.prepared.source,
+      epoch: this.prepared.epoch,
+      data: new Uint8Array(data),
+      isFocus,
+    }));
+  }
+
+  private flushPendingProtocolReplies(): void {
+    if (this.pendingProtocolReplies.length === 0) return;
+    const queued = this.pendingProtocolReplies.splice(0);
+    if (
+      this.closed
+      || this.selectMode
+      || this.options.capabilityMode !== "control"
+      || !this.prepared
+      || !this.committed
+      || !this.controlGranted
+      || this.typingPaused
+      || this.fitPending
+      || this.refitPending
+      || this.pendingRefit
+    ) {
+      return;
+    }
+    for (const entry of queued) {
+      if (
+        entry.generation !== this.generation
+        || !this.prepared
+        || entry.source !== this.prepared.source
+        || entry.epoch !== this.prepared.epoch
+      ) {
+        continue;
+      }
+      this.sendInput(entry.data, false, false);
+    }
   }
 
   private send(frame: BrowserFrame): PortSendResult {
@@ -7367,8 +7598,14 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     // sends synchronously through sendInput, which records the send.
     if (focusFirst) this.terminal.focus();
     this.lastInputSend = undefined;
+    const prevUserKey = this.inUserKeyEvent;
+    this.inUserKeyEvent = true;
+    try {
     this.terminal.paste(text);
     this.iosBackspace.onXtermOperationComplete();
+    } finally {
+      this.inUserKeyEvent = prevUserKey;
+    }
     const sent = this.lastInputSend as InputSend | undefined;
     this.lastInputSend = undefined;
     if (sent?.result !== "ACCEPTED") return "NOT_SENT";

@@ -4,6 +4,20 @@ Notable user-facing changes are recorded here. Releases use [Semantic Versioning
 
 ## Unreleased
 
+## 0.1.56 — 2026-12-05
+
+### Fixed
+
+- **Eliminated false `input_paused` typing lockouts & backlog query leaks (`@xterm/xterm` patch, `transport_flow.ts`, `websocket_attachment_transport.ts`, `terminal_input_scroll.ts`, `unified_terminal_page.ts`):**
+  - Scheduled `@xterm/xterm` `WriteBuffer._innerWrite()` via an exception-resilient `MessageChannel` macrotask queue (with `setTimeout` fallback) and routed backlog-coalesce flushing through the Web Worker liveness timer runtime, so Chromium/WebKit background-tab timer throttling (1–60 s) can no longer starve terminal parsing and `PERSEA-FLOW/1 ACK` consumption receipts while Web Worker liveness keeps the WebSocket open.
+  - Added synchronous `FlowAcknowledger.flush()` ahead of outbound `INPUT` and `PERSEA-INPUT-RESUME/1 REQUEST` frames in `WebSocketAttachmentTransport`, completed `afterConsumed()` synchronously when no terminal writes are in flight, and gated `MODE(CONTROL)` activation behind queued backlog parsing and flow ACKs so historical terminal queries (such as CPR `\x1b[6n`) in the backlog cannot leak stale replies onto live prompts or race ahead of consumption receipts.
+  - Deferred automated terminal protocol replies (focus reports, CPR/DA/DECRQM/XTWINOPS/OSC color/DECRQSS answers) until in-flight xterm writes complete and send their flow ACK first, tracked user-initiated input ordinals separately so an `input_paused` refusal covering only non-user protocol traffic never locks out the operator (instead quietly clearing broker pause state via `PERSEA-INPUT-RESUME/1 REQUEST` once writes drain, while never letting an in-flight silent resume clear a genuine human typing pause), and suppressed false uncertain-input close notices when only non-user protocol frames were unanswered.
+
+### Improved
+
+- **Typing-paused & refusal overlay UI (`unified_terminal_overlays.css`, `unified_refusal_notice.ts`):**
+  - Redesigned `.persea-unified-paused` and `.persea-unified-refusal` into theme-aware frosted-glass floating capsules matching the connection pill across all dark themes and Rosé Pine Dawn light mode, with a pulsing amber indicator dot, high-contrast primary `Resume typing` button, compact pill sizing on fine pointers (`@media (pointer: fine)`), full 44 px touch targets on coarse pointers, and clean human-readable copy (`data-refusal-code="input_paused"` retained for diagnostics).
+
 ## 0.1.55 — 2026-12-05
 
 ### Fixed

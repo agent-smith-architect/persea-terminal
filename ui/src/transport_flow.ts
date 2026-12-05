@@ -47,7 +47,10 @@ export class FlowAcknowledger {
     }
   }
 
-  private flush(): void {
+  // Flushes any consumed-but-not-yet-sent acknowledgement synchronously so an
+  // outbound INPUT or input-resume control frame never leapfrogs an already-
+  // consumed flow acknowledgement that was waiting for its microtask turn.
+  flush(): void {
     this.scheduled = false;
     if (this.consumed <= this.acknowledged) return;
     if (this.send(encodeBrowserFlowAck(this.consumed))) this.acknowledged = this.consumed;

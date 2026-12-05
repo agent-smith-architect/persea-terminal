@@ -1,4 +1,4 @@
-import { REFUSAL_NOTICE_MS, TRANSPORT_REFUSAL_PREFIX, UNIFIED_OPERATIONAL_CODES, decodeServerRefusalFrame, refusalPausesTyping, refusalReleasesFit, unifiedRefusalNotice } from "../src/unified_refusal_notice";
+import { REFUSAL_NOTICE_MS, TRANSPORT_REFUSAL_PREFIX, UNIFIED_OPERATIONAL_CODES, decodeServerRefusalFrame, refusalPausesTyping, refusalReleasesFit, unifiedPausedNotice, unifiedRefusalNotice } from "../src/unified_refusal_notice";
 import * as closePolicy from "../src/unified_close_policy";
 
 declare const require: (name: string) => unknown;
@@ -25,6 +25,7 @@ assert.equal(unifiedRefusalNotice("resize_failed"), "Fit didn't apply (resize_fa
 assert.equal(unifiedRefusalNotice("resize_rejected"), "Fit was refused (resize_rejected)");
 assert.equal(unifiedRefusalNotice("input_refused"), "Input was refused — try again (input_refused)");
 assert.equal(unifiedRefusalNotice("input_paused"), "Catching up — what you typed was not sent (input_paused)");
+assert.equal(unifiedPausedNotice(), "Catching up — what you typed was not sent");
 assert.equal(unifiedRefusalNotice("input_dropped"), "Input was not sent — control changed (input_dropped)");
 assert.equal(unifiedRefusalNotice("input_partial"), "Only part of the input reached the terminal (input_partial)");
 assert.ok(!refusalReleasesFit("input_paused"));

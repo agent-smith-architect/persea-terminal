@@ -63,6 +63,13 @@ const NOTICES: Readonly<Record<string, string>> = Object.freeze({
   input_partial: "Only part of the input reached the terminal",
 });
 
+// Human-facing copy for the persistent typing-paused banner; the raw protocol
+// code ("input_paused") lives in data-refusal-code / title for diagnostics so
+// operators see clear language instead of raw snake_case identifiers.
+export function unifiedPausedNotice(): string {
+  return NOTICES.input_paused;
+}
+
 // One sentence with the code beside it, so a report stays diagnosable. A
 // code outside the canonical shape is never put on the page.
 export function unifiedRefusalNotice(code: string): string {

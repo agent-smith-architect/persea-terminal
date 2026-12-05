@@ -12,6 +12,9 @@ const decoder = new TextDecoder();
 type Sent = { generation: number; type: string; data?: string };
 const sent: Sent[] = [];
 const finalized: string[] = [];
+const timeline: string[] = [];
+let resumeRequests = 0;
+let resumeGateEnabled = false;
 // What the fake port answers a send with, and how many of each generation's
 // INPUT frames have been given a result.
 let portResult: "ACCEPTED" | "SATURATED" = "ACCEPTED";
@@ -57,6 +60,7 @@ function snapshot(): Record<string, unknown> {
       shown: shown(paused),
       text: paused?.textContent ?? "",
       message: message?.textContent ?? "",
+      refusalCode: paused?.dataset.refusalCode ?? null,
       messageRole: message?.getAttribute("role") ?? null,
       messageLive: message?.getAttribute("aria-live") ?? null,
       messageClipped: message ? message.scrollWidth > message.clientWidth + 1 || message.scrollHeight > message.clientHeight + 1 : null,
@@ -85,16 +89,21 @@ function snapshot(): Record<string, unknown> {
       restoreShown: shown(root.querySelector<HTMLElement>(".attachment-page__composer-restore")),
     },
     finalized: finalized.slice(),
+    timeline: timeline.slice(),
+    resumeRequests,
     activeIsTerminal: textarea !== null && document.activeElement === textarea,
     activeClass: (document.activeElement as HTMLElement | null)?.className ?? "",
     viewport: { width: window.innerWidth, height: window.innerHeight },
   };
 }
 
-function reset(name = "pause-one"): Record<string, unknown> {
+function reset(name = "pause-one", options?: { resumeGate?: boolean }): Record<string, unknown> {
   page?.destroy();
   sent.splice(0);
   finalized.splice(0);
+  timeline.splice(0);
+  resumeRequests = 0;
+  resumeGateEnabled = Boolean(options?.resumeGate);
   answered.clear();
   portResult = "ACCEPTED";
   sessionName = name;
@@ -108,8 +117,20 @@ function reset(name = "pause-one"): Record<string, unknown> {
     port: {
       trySend: (frameGeneration, value) => {
         if (value.type === "INPUT" && portResult !== "ACCEPTED") return portResult;
-        sent.push({ generation: frameGeneration, type: value.type, ...(value.type === "INPUT" ? { data: decoder.decode(value.data) } : {}) });
+        const text = value.type === "INPUT" ? decoder.decode(value.data) : undefined;
+        sent.push({ generation: frameGeneration, type: value.type, ...(text !== undefined ? { data: text } : {}) });
+        if (value.type === "INPUT") timeline.push(`input:${text}`);
         return "ACCEPTED";
+      },
+      ...(resumeGateEnabled ? {
+        requestInputResume: (_frameGeneration: number) => {
+          resumeRequests += 1;
+          timeline.push("resume_request");
+          return "ACCEPTED" as const;
+        },
+      } : {}),
+      connectionCaughtUp: () => {
+        timeline.push("caught_up");
       },
       finalize: (intent) => { finalized.push(intent.cause); },
       detach: () => undefined,
@@ -185,10 +206,77 @@ function setPortResult(value: "ACCEPTED" | "SATURATED"): void {
   portResult = value;
 }
 
-// Terminal output on the live attachment.
-function live(text: string): Record<string, unknown> {
-  mounted().receiveDecoded(generation, frame({ type: "LIVE", cut, data: encoder.encode(text) }));
+// Terminal output on the live attachment, optionally registering an
+// afterConsumed callback onto timeline so tests can assert ACK ordering.
+function live(text: string, trackAckLabel?: string): Record<string, unknown> {
+  const current = mounted();
+  current.receiveDecoded(generation, frame({ type: "LIVE", cut, data: encoder.encode(text) }));
+  if (trackAckLabel) {
+    current.afterConsumed(generation, () => { timeline.push(`ack:${trackAckLabel}`); });
+  }
   return snapshot();
+}
+
+// Admission with a backlog chunk between COMMIT and MODE(CONTROL) to verify
+// that backlog queries (e.g. CPR) are dropped and backlog ACK runs before
+// control is granted.
+async function admitWithBacklog(backlogText: string): Promise<Record<string, unknown>> {
+  const current = mounted();
+  const readyBefore = sent.filter((entry) => entry.type === "READY").length;
+  current.receiveDecoded(generation, frame({ type: "PREPARE", cut, kind: "INITIAL", columns: 80, rows: 24, history: [], truncated: false, replay: encoder.encode(`TYPING-PAUSE-REPLAY-${sessionName}\r\n$ `) }));
+  const deadline = performance.now() + 5_000;
+  while (sent.filter((entry) => entry.type === "READY").length === readyBefore) {
+    if (performance.now() > deadline) throw new Error("replay write did not settle");
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  current.receiveDecoded(generation, frame({ type: "COMMIT", cut }));
+  current.afterConsumed(generation, () => { timeline.push("ack:commit"); });
+  current.receiveDecoded(generation, frame({ type: "LIVE", cut, data: encoder.encode(backlogText) }));
+  current.afterConsumed(generation, () => { timeline.push("ack:backlog"); });
+  current.receiveDecoded(generation, frame({ type: "MODE", mode: "CONTROL" }));
+  current.afterConsumed(generation, () => { timeline.push("ack:mode"); });
+  const modeDeadline = performance.now() + 5_000;
+  while (!timeline.includes("caught_up")) {
+    if (performance.now() > modeDeadline) throw new Error("deferred MODE(CONTROL) did not settle");
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  return snapshot();
+}
+
+// Verifies xterm WriteBuffer parses and fires afterConsumed without depending
+// on window.setTimeout (simulating Chromium/WebKit background timer clamping).
+async function testLiveUnderClampedSetTimeout(text: string): Promise<{ elapsedMs: number; acked: boolean }> {
+  const current = mounted();
+  const origSetTimeout = window.setTimeout;
+  const start = performance.now();
+  let acked = false;
+  let resolveAck!: () => void;
+  const ackPromise = new Promise<void>((resolve) => { resolveAck = resolve; });
+  // Clamp any window.setTimeout call to 60 seconds during this write.
+  window.setTimeout = ((handler: TimerHandler, _delay?: number, ...args: unknown[]) => origSetTimeout.call(window, handler, 60_000, ...args)) as typeof window.setTimeout;
+  try {
+    current.receiveDecoded(generation, frame({ type: "LIVE", cut, data: encoder.encode(text) }));
+    current.afterConsumed(generation, () => {
+      acked = true;
+      resolveAck();
+    });
+    await Promise.race([
+      ackPromise,
+      new Promise<void>((resolve) => origSetTimeout.call(window, resolve, 2_000)),
+    ]);
+  } finally {
+    window.setTimeout = origSetTimeout;
+  }
+  return { elapsedMs: performance.now() - start, acked };
+}
+
+function sendInputResumeResult(outcome: "resumed" | "still_paused"): Record<string, unknown> {
+  mounted().inputResumeResult(generation, outcome);
+  return snapshot();
+}
+
+function clearTimeline(): void {
+  timeline.splice(0);
 }
 
 function closeTransport(reason: string): Record<string, unknown> {
@@ -263,13 +351,17 @@ function destroy(): Record<string, unknown> {
 declare global {
   interface Window {
     __typing_pause: {
-      reset(name?: string): Record<string, unknown>;
+      reset(name?: string, options?: { resumeGate?: boolean }): Record<string, unknown>;
       admit(): Promise<Record<string, unknown>>;
+      admitWithBacklog(backlogText: string): Promise<Record<string, unknown>>;
+      testLiveUnderClampedSetTimeout(text: string): Promise<{ elapsedMs: number; acked: boolean }>;
+      sendInputResumeResult(outcome: "resumed" | "still_paused"): Record<string, unknown>;
+      clearTimeline(): void;
       refuse(code: string, generationOffset?: number): Record<string, unknown>;
       answer(code?: string, keep?: number): Record<string, unknown>;
       rawResult(through: number, code?: string): Record<string, unknown>;
       setPortResult(value: "ACCEPTED" | "SATURATED"): void;
-      live(text: string): Record<string, unknown>;
+      live(text: string, trackAckLabel?: string): Record<string, unknown>;
       closeTransport(reason: string): Record<string, unknown>;
       readmit(): Promise<Record<string, unknown>>;
       switchSession(name: string): Promise<Record<string, unknown>>;
@@ -284,5 +376,5 @@ declare global {
   }
 }
 
-window.__typing_pause = { reset, admit, refuse, answer, rawResult, setPortResult, live, closeTransport, readmit, switchSession, paste, insertText, composerAvailability, injectComposer, setTheme, destroy, snapshot };
+window.__typing_pause = { reset, admit, admitWithBacklog, testLiveUnderClampedSetTimeout, sendInputResumeResult, clearTimeline, refuse, answer, rawResult, setPortResult, live, closeTransport, readmit, switchSession, paste, insertText, composerAvailability, injectComposer, setTheme, destroy, snapshot };
 document.body.dataset.typingPauseReady = "true";
