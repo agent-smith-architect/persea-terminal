@@ -75,10 +75,10 @@ const LITERAL_URL_RE = /https?:\/\/[^\s<>"'`\u2500-\u257f]+/giu;
 const LITERAL_FILE_URI_RE = /file:\/\/[^\s<>"'`\u2500-\u257f]+/giu;
 const LITERAL_UNIX_PATH_RE = /\/[^\s<>"'`\u2500-\u257f]+/gu;
 const PRECEDING_PATH_WORD_RE = /[A-Za-z0-9._-]/u;
-const HARD_WRAP_TOKEN_STOP_RE = /[\s<>"'`\u2500-\u257f]/u;
-const HARD_WRAP_NEXT_BULLET_RE = /^(?:[\u2022\u25e6\u25aa\u25b8\u25cf\u2023\u2043]|[*+-](?:\s|$)|>\s|[\u2500-\u257f])/u;
-const HARD_WRAP_CLOSING_TAIL_CHARS = new Set([",", ";", ">", "\"", "'", "`", "!", "\u2026"]);
-const HARD_WRAP_STRICT_JOINER_CHARS = new Set(["/", "-", "_", "?", "&", "=", "#", "%", "+", "~", ":"]);
+export const HARD_WRAP_TOKEN_STOP_RE = /[\s<>"'`\u2500-\u257f]/u;
+export const HARD_WRAP_NEXT_BULLET_RE = /^(?:[\u2022\u25e6\u25aa\u25b8\u25cf\u2023\u2043]|[*+-](?:\s|$)|>\s|[\u2500-\u257f])/u;
+export const HARD_WRAP_CLOSING_TAIL_CHARS: ReadonlySet<string> = new Set([",", ";", ">", "\"", "'", "`", "!", "\u2026"]);
+export const HARD_WRAP_STRICT_JOINER_CHARS: ReadonlySet<string> = new Set(["/", "-", "_", "?", "&", "=", "#", "%", "+", "~", ":"]);
 const HARD_WRAP_KNOWN_EXT_RE = /^(?:html?|php|aspx?|jsp|json|xml|ya?ml|toml|pdf|png|jpe?g|gif|svg|webp|md|txt|csv|tsv|m?js|cjs|tsx?|jsx|css|scss|py|go|rs|sh|bash|zsh|sql|zip|tar|gz|tgz|log|ini|conf|cfg|env)$/i;
 const SIMPLE_TRAILING_PUNCT = new Set([".", ",", ";", ":", "!", "?", "'", "\"", "\u2026", "\u00b7", "\u2022", "\u00bb", "\u201d", "\u2019", "\u200b"]);
 const CLOSING_BRACKETS: Readonly<Record<string, string>> = Object.freeze({
@@ -86,6 +86,15 @@ const CLOSING_BRACKETS: Readonly<Record<string, string>> = Object.freeze({
   "]": "[",
   "}": "{",
 });
+
+/** Strips leading open delimiters (`(`, `[`, `{`) before classifying a wrapped link prefix. */
+export function stripLeadingOpenWrappers(token: string): string {
+  let idx = 0;
+  while (idx < token.length && (token[idx] === "(" || token[idx] === "[" || token[idx] === "{")) {
+    idx += 1;
+  }
+  return idx > 0 ? token.slice(idx) : token;
+}
 
 /**
  * Validates and normalizes an explicit absolute HTTP(S) URL.
@@ -741,19 +750,23 @@ function canHardWrapSeamJoin(
   if (HARD_WRAP_CLOSING_TAIL_CHARS.has(prevLastChar)) return false;
   if (prevLastChar in CLOSING_BRACKETS && hasUnbalancedClosingBracket(accumulatedPrefix, prevLastChar)) return false;
 
-  const prefixIsHttp = HTTP_SCHEME_PREFIX_RE.test(accumulatedPrefix);
-  const prefixIsFile = FILE_SCHEME_PREFIX_RE.test(accumulatedPrefix);
-  const prefixIsPath = !prefixIsHttp && !prefixIsFile && accumulatedPrefix.startsWith("/") && !accumulatedPrefix.startsWith("//");
+  const cleanPrefix = stripLeadingOpenWrappers(accumulatedPrefix);
+  const prefixIsHttp = HTTP_SCHEME_PREFIX_RE.test(cleanPrefix);
+  const prefixIsFile = FILE_SCHEME_PREFIX_RE.test(cleanPrefix);
+  const prefixIsPath = !prefixIsHttp && !prefixIsFile && cleanPrefix.startsWith("/") && !cleanPrefix.startsWith("//");
 
   if (requireLinkPrefix && !prefixIsHttp && !(allowFileLinks && (prefixIsFile || prefixIsPath))) {
     return false;
   }
 
   const prevEndCol = prevLine.charEndCol[prevEdges.trailEnd - 1] ?? 0;
+  const nextTokenEndCol = nextLine.charEndCol[nextEdges.leadEnd - 1] ?? nextIndentCol;
+  const nextTokenCols = Math.max(nextToken.length, nextTokenEndCol - nextIndentCol);
 
   // Prevent adjacent path lines (e.g. `rg --files` / `ls -1`) from merging
-  // unless the prior path literally filled the right margin.
-  if ((prefixIsPath || !prefixIsHttp) && nextToken.startsWith("/") && prevEndCol < cols - 4) {
+  // unless the prior path literally filled the right margin, while still
+  // allowing backward walks of a multi-line HTTP(S) URL that wrapped before `/`.
+  if ((prefixIsPath || (requireLinkPrefix && !prefixIsHttp)) && nextToken.startsWith("/") && prevEndCol < cols - 4) {
     return false;
   }
 
@@ -774,8 +787,8 @@ function canHardWrapSeamJoin(
 
   const prevEndsWithJoiner = HARD_WRAP_STRICT_JOINER_CHARS.has(prevLastChar);
   const prevEndsWithDot = prevLastChar === ".";
-  const prevHasIncompleteHost = prefixIsHttp && /^https?:\/\/[^/?#.]*\.?$/i.test(accumulatedPrefix);
-  const overflowsMargin = prevEndCol + nextToken.length >= cols - 10;
+  const prevHasIncompleteHost = prefixIsHttp && /^https?:\/\/[^/?#.]*\.?$/i.test(cleanPrefix);
+  const overflowsMargin = prevEndCol + nextTokenCols >= cols - 10;
 
   const cleanNextForExt = nextToken.replace(/[),.;:!?]+$/u, "");
   const dotContinuationValid = prevHasIncompleteHost
@@ -798,7 +811,7 @@ function canHardWrapSeamJoin(
   // Gate 3: Unstyled TUI hard-wrap where the continuation token overflowed
   // either the terminal width or a TUI's fixed prose wrap column (~76-80 cols).
   const unstyledWrapThreshold = Math.min(cols - 8, 72);
-  if (prevEndCol + nextToken.length <= unstyledWrapThreshold) return false;
+  if (prevEndCol + nextTokenCols <= unstyledWrapThreshold) return false;
   if (prevHasIncompleteHost || prevEndsWithJoiner) return true;
   if (prevEndsWithDot) return dotContinuationValid;
   return prevEndCol >= cols - 4 && nextIndentCol <= 8 && !/^[A-Z][a-z]+$/.test(cleanNextForExt);
@@ -1158,15 +1171,15 @@ export function unwrapHardWrappedLinkSelection(selectedText: string): string | u
   if (!candidate) return undefined;
 
   if (HTTP_SCHEME_PREFIX_RE.test(candidate)) {
-    const first = trimmedLines[0]!;
+    const first = stripLeadingOpenWrappers(trimmedLines[0]!);
     if (first.endsWith(".") && !/^https?:\/\/[^/?#.]+\.$/i.test(first) && /^[A-Z][a-z]+$/.test(trimmedLines[1]!)) {
       return undefined;
     }
-    return parseSafeHttpUrl(candidate) ? candidate : undefined;
+    return parseSafeHttpUrl(candidate) ? joined : undefined;
   }
 
   if (FILE_SCHEME_PREFIX_RE.test(candidate)) {
-    return parseSafeFileUri(candidate) ? candidate : undefined;
+    return parseSafeFileUri(candidate) ? joined : undefined;
   }
 
   if (candidate.startsWith("/") && !candidate.startsWith("//")) {
@@ -1180,7 +1193,7 @@ export function unwrapHardWrappedLinkSelection(selectedText: string): string | u
         return undefined;
       }
     }
-    return parseSafeUnixPathCandidate(candidate) ? candidate : undefined;
+    return parseSafeUnixPathCandidate(candidate) ? joined : undefined;
   }
 
   return undefined;
@@ -1192,7 +1205,7 @@ export function unwrapHardWrappedLinkSelection(selectedText: string): string | u
  */
 export function resolveSingleSelectedUrl(selectedText: string): string | undefined {
   const unwrapped = unwrapHardWrappedLinkSelection(selectedText);
-  const candidate = unwrapped ?? unwrapSelectedCandidate(selectedText);
+  const candidate = unwrapSelectedCandidate(unwrapped ?? selectedText);
   return candidate ? parseSafeHttpUrl(candidate) : undefined;
 }
 
@@ -1206,7 +1219,7 @@ export function resolveSingleSelectedLink(
   options?: LinkResolveOptions,
 ): Readonly<{ url: string; raw: string; copyText: string; kind: "url" | "file"; file?: FileLinkTarget }> | undefined {
   const unwrapped = unwrapHardWrappedLinkSelection(selectedText);
-  const candidate = unwrapped ?? unwrapSelectedCandidate(selectedText);
+  const candidate = unwrapSelectedCandidate(unwrapped ?? selectedText);
   if (!candidate) return undefined;
   const safeHttp = parseSafeHttpUrl(candidate);
   if (safeHttp) {

@@ -564,7 +564,8 @@ assertEqual(resolveSingleSelectedUrl("javascript:alert(1)"), undefined);
   assertEqual(resolveLinkAt(frozenTuiSrc, 0, 35)?.url, expected1, "frozenLineSource must resolve underlined TUI hard-wrap top row");
   assertEqual(resolveLinkAt(frozenTuiSrc, 1, 12)?.url, expected1, "frozenLineSource must resolve underlined TUI hard-wrap bottom row");
 
-  // 13b. 3-line hard-wrapped underlined URL resolves from row 0, row 1, AND row 2.
+  // 13b. 3-line hard-wrapped underlined URL resolves from row 0, row 1, AND row 2,
+  // including when line 3 wraps right before a leading slash `/`.
   const threeCols = 60;
   const threeRows: MockRowSpec[] = [
     styledRow([{ text: "  " }, { text: "https://reports.example.org/api/v1/exports?token=0123456-", underline: true }], threeCols),
@@ -576,6 +577,52 @@ assertEqual(resolveSingleSelectedUrl("javascript:alert(1)"), undefined);
   assertEqual(resolveLinkAt(threeSrc, 0, 10)?.url, expectedThree);
   assertEqual(resolveLinkAt(threeSrc, 1, 10)?.url, expectedThree);
   assertEqual(resolveLinkAt(threeSrc, 2, 10)?.url, expectedThree);
+
+  const slashWrapRows: MockRowSpec[] = [
+    styledRow([{ text: "  " }, { text: "https://reports.example.org/very-long-segment-alpha", underline: true }], threeCols),
+    styledRow([{ text: "  " }, { text: "middle-continuation-segment-beta", underline: true }], threeCols),
+    styledRow([{ text: "  " }, { text: "/tail/index.html", underline: true }], threeCols),
+  ];
+  const slashWrapSrc = bufferLineSource(makeMockBuffer(threeCols, slashWrapRows), threeCols);
+  const expectedSlashWrap = "https://reports.example.org/very-long-segment-alphamiddle-continuation-segment-beta/tail/index.html";
+  assertEqual(resolveLinkAt(slashWrapSrc, 0, 10)?.url, expectedSlashWrap);
+  assertEqual(resolveLinkAt(slashWrapSrc, 2, 5)?.url, expectedSlashWrap, "3-line URL wrapping before `/` must walk backward cleanly");
+
+  // Parenthesized & balanced-paren hard-wrapped URLs (e.g. Markdown/prose "(https://...)").
+  const parenRows: MockRowSpec[] = [
+    styledRow([
+      { text: "  See (" },
+      { text: "https://reports.example.", underline: true },
+    ], tuiCols),
+    styledRow([
+      { text: "  " },
+      { text: "org/app/index.html", underline: true },
+      { text: ") for details" },
+    ], tuiCols),
+    styledRow([
+      { text: "  Wiki " },
+      { text: "https://en.wikipedia.org/wiki/Foo_(bar-", underline: true },
+    ], tuiCols),
+    styledRow([
+      { text: "  " },
+      { text: "baz)", underline: true },
+    ], tuiCols),
+    styledRow([
+      { text: "  Done (" },
+      { text: "https://example.org/finished", underline: true },
+      { text: ")" },
+    ], tuiCols),
+    styledRow([
+      { text: "  " },
+      { text: "next", underline: true },
+    ], tuiCols),
+  ];
+  const parenSrc = bufferLineSource(makeMockBuffer(tuiCols, parenRows), tuiCols);
+  assertEqual(resolveLinkAt(parenSrc, 0, 12)?.url, "https://reports.example.org/app/index.html", "parenthesized hard-wrapped URL top row");
+  assertEqual(resolveLinkAt(parenSrc, 1, 6)?.url, "https://reports.example.org/app/index.html", "parenthesized hard-wrapped URL bottom row");
+  assertEqual(resolveLinkAt(parenSrc, 2, 12)?.url, "https://en.wikipedia.org/wiki/Foo_(bar-baz)", "balanced paren hard-wrapped URL");
+  assertEqual(resolveLinkAt(parenSrc, 3, 3)?.url, "https://en.wikipedia.org/wiki/Foo_(bar-baz)", "balanced paren hard-wrapped URL bottom row");
+  assertEqual(resolveLinkAt(parenSrc, 4, 12)?.url, "https://example.org/finished", "closed parenthesized URL must NOT swallow next line");
 
   // 13c. Colored hard-wrapped bare Unix path with trailing prose after continuation token.
   const pathCols = 90;
@@ -661,7 +708,13 @@ assertEqual(resolveSingleSelectedUrl("javascript:alert(1)"), undefined);
   );
   assertEqual(
     unwrapHardWrappedLinkSelection("(https://reports.example.org/path-\n  part/index.html)"),
+    "(https://reports.example.org/path-part/index.html)",
+    "clipboard unwrap must preserve outer selected parens verbatim for plain/HTML parity",
+  );
+  assertEqual(
+    resolveSingleSelectedUrl("(https://reports.example.org/path-\n  part/index.html)"),
     "https://reports.example.org/path-part/index.html",
+    "resolveSingleSelectedUrl must still strip outer parens when opening wrapped URL",
   );
   assertEqual(
     resolveSingleSelectedUrl("https://reports.example.\n  org/app/index.html"),

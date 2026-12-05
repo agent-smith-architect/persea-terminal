@@ -2570,8 +2570,34 @@ async function main() {
       await page.waitForFunction(() => document.querySelector(".ws-workspace-title")?.textContent === "AlphaPool"
         && document.querySelectorAll('.ws-cell[data-ws-state="live"] .xterm-rows').length === 2, { timeout: 8000 });
 
-      // 15e. Switch to BetaPool (AlphaPool parks Warm) and click AlphaPool's × release
-      // button in switcher -> immediately closes live sockets & evicts pool cleanly!
+      // 15e. Switch to BetaPool (AlphaPool parks Warm):
+      //   (a) Splitting Warm-parked ws01 into BetaPool must resurrect ws01's EXACT
+      //       same live socket (zero disconnect/reconnect!), then Undo returns to 2 panes.
+      //   (b) Clicking AlphaPool's × release button immediately closes remaining live
+      //       sockets & evicts AlphaPool from Warm Pool cleanly!
+      await page.locator(".ws-workspace-switcher__trigger").click();
+      await page.locator('.ws-workspace-switcher__item[data-ws-workspace="BetaPool"]').click();
+      await page.waitForFunction(() => document.querySelector(".ws-workspace-title")?.textContent === "BetaPool");
+      const warmBeforeSplitSnap = await snap();
+      const warmWs01Id = warmBeforeSplitSnap.attachments.find((a) => a.session === "ws01" && a.live)?.id;
+      assert.ok(warmWs01Id, "AlphaPool ws01 must be live in Warm Pool before split");
+      assert.equal(warmBeforeSplitSnap.attachments.filter((a) => (a.session === "ws01" || a.session === "ws02") && a.live).length, 2,
+        "AlphaPool panes must stay live in Warm Pool before split/release");
+      await page.locator('.ws-cell[data-ws-session="ws03"] .persea-unified-tag').click();
+      const splitWarmWs01Btn = page.locator('.ws-cell[data-ws-session="ws03"] .persea-unified-identity__details:not([hidden]) button[aria-label="Split right with ws01"]');
+      await splitWarmWs01Btn.waitFor({ state: "visible" });
+      await splitWarmWs01Btn.click();
+      await page.waitForFunction(() => document.querySelectorAll('.ws-cell[data-ws-state="live"] .xterm-rows').length === 3
+        && Boolean(document.querySelector('.ws-cell[data-ws-session="ws01"]')));
+      assert.equal((await snap()).attachments.find((a) => a.session === "ws01" && a.live)?.id, warmWs01Id,
+        "splitting a Warm-parked session into another workspace must resurrect its EXACT live socket");
+      await page.locator(".ws-workspace-undo-layout").click();
+      await page.waitForFunction(() => document.querySelectorAll(".ws-cell").length === 2);
+
+      // Revisit AlphaPool -> BetaPool so both ws01 & ws02 are Warm under AlphaPool before testing × release.
+      await page.locator('.ws-workspace-tab[data-ws-workspace="AlphaPool"]').click();
+      await page.waitForFunction(() => document.querySelector(".ws-workspace-title")?.textContent === "AlphaPool"
+        && document.querySelectorAll('.ws-cell[data-ws-state="live"] .xterm-rows').length === 2);
       await page.locator(".ws-workspace-switcher__trigger").click();
       await page.locator('.ws-workspace-switcher__item[data-ws-workspace="BetaPool"]').click();
       await page.waitForFunction(() => document.querySelector(".ws-workspace-title")?.textContent === "BetaPool");
