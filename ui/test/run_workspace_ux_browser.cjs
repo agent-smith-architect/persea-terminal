@@ -2874,6 +2874,276 @@ async function main() {
       await context.close();
     }
 
+    // --- 17. Workspace-switch scroll preservation, zoom siblings, detached WidthCache/HistoryBackdrop spacing, and FilePreviewDrawer focus ---
+    {
+      await control({
+        reset: true,
+        sessions: ["ws01", "ws02", "ws03", "ws04"],
+        preferences: { theme: "tokyo-night", revision: 1, stored: true, available: true },
+        fileBrowserRealms: ["local"],
+        fileBrowserData: {
+          local: {
+            roots: [{ name: "workspace", path: "/srv/workspace" }],
+            entries: {
+              "/srv/workspace": [{ name: "notes.md", path: "/srv/workspace/notes.md", is_dir: false, size: 32 }],
+            },
+            files: {
+              "/srv/workspace/notes.md": { content: "# Notes\n\nKeep drawer focus.\n", content_type: "text/markdown" },
+            },
+          },
+        },
+        workspace: {
+          name: "AlphaRel",
+          tree: { kind: "split", direction: "row", weights: [50, 50], children: [leaf("ws01"), leaf("ws02")] },
+        },
+      });
+      await control({
+        workspace: {
+          name: "BetaRel",
+          tree: { kind: "split", direction: "row", weights: [50, 50], children: [leaf("ws03"), leaf("ws04")] },
+        },
+      });
+
+      const context = await browser.newContext(contextOptions({ viewport: { width: 1440, height: 900 } }));
+      const page = await context.newPage();
+      const errors = [];
+      page.on("pageerror", (e) => errors.push(`pageerror: ${e.message}`));
+      page.on("console", (m) => { if (m.type() === "error") errors.push(`console: ${m.text()}`); });
+
+      await page.goto(`${fixture.origin}/workspace?engine=unified-dev#name=AlphaRel`);
+      await page.locator(".ws-landing__open").click();
+      await page.waitForFunction(() => document.querySelectorAll('.ws-cell[data-ws-state="live"] .xterm-rows').length === 2);
+
+      const bulk = Array.from({ length: 120 }, (_, i) => `REL_HISTORY_${String(i).padStart(3, "0")}_1234567890_ABCDEFGHIJ\r\n`).join("");
+      await control({ session: "ws01", writeLive: bulk });
+      await control({ session: "ws02", writeLive: bulk });
+      await page.waitForTimeout(250);
+
+      const readScroll = (session) => page.evaluate((name) => {
+        const scroller = document.querySelector(`.ws-cell[data-ws-session="${name}"] .persea-unified-scroll`);
+        if (!scroller) return null;
+        return {
+          scrollTop: Math.round(scroller.scrollTop),
+          maxTop: Math.max(0, Math.round(scroller.scrollHeight - scroller.clientHeight)),
+        };
+      }, session);
+
+      // 17a. Open Composer (both idle and active typing right before switch) must
+      // never consume parkedAnchor while detached or jump terminal or composer scrollTop to 0!
+      await page.locator('.ws-cell[data-ws-session="ws01"] button[aria-label="Open composer"]').first().click();
+      const compTextarea = page.locator('.ws-cell[data-ws-session="ws01"] textarea:not(.xterm-helper-textarea)').first();
+      const longDraft = Array.from({ length: 24 }, (_, i) => `draft line ${i + 1} with text`).join("\n");
+      await compTextarea.fill(longDraft);
+      await page.waitForTimeout(150);
+
+      await page.evaluate(() => {
+        const s1 = document.querySelector('.ws-cell[data-ws-session="ws01"] .persea-unified-scroll');
+        if (s1) {
+          s1.scrollTop = Math.floor((s1.scrollHeight - s1.clientHeight) * 0.5);
+          s1.dispatchEvent(new Event("scroll"));
+        }
+        const ta = document.querySelector('.ws-cell[data-ws-session="ws01"] textarea:not(.xterm-helper-textarea)');
+        if (ta && ta.scrollHeight > ta.clientHeight) {
+          ta.scrollTop = Math.floor((ta.scrollHeight - ta.clientHeight) * 0.6);
+        }
+      });
+      await page.waitForTimeout(120);
+      const beforeComposerIdle = await readScroll("ws01");
+      const beforeDraftScroll = await page.evaluate(() => {
+        const ta = document.querySelector('.ws-cell[data-ws-session="ws01"] textarea:not(.xterm-helper-textarea)');
+        return ta ? Math.round(ta.scrollTop) : 0;
+      });
+      assert.ok(beforeComposerIdle && beforeComposerIdle.scrollTop > 100, `ws01 must be mid-scrollback (${JSON.stringify(beforeComposerIdle)})`);
+      assert.ok(beforeDraftScroll > 20, `composer textarea must be scrolled before switch (${beforeDraftScroll})`);
+
+      // Switch AlphaRel -> BetaRel -> AlphaRel with IDLE open Composer.
+      await page.locator('.ws-workspace-strip [data-ws-workspace="BetaRel"]').click();
+      await page.waitForFunction(() => document.querySelector(".ws-workspace-title")?.textContent === "BetaRel"
+        && document.querySelectorAll('.ws-cell[data-ws-state="live"] .xterm-rows').length === 2);
+      await page.waitForTimeout(200);
+      await page.locator('.ws-workspace-strip [data-ws-workspace="AlphaRel"]').click();
+      await page.waitForFunction(() => document.querySelector(".ws-workspace-title")?.textContent === "AlphaRel");
+      await page.waitForTimeout(250);
+      const afterComposerIdle = await readScroll("ws01");
+      const afterDraftScroll = await page.evaluate(() => {
+        const ta = document.querySelector('.ws-cell[data-ws-session="ws01"] textarea:not(.xterm-helper-textarea)');
+        return ta ? Math.round(ta.scrollTop) : 0;
+      });
+      assert.ok(
+        afterComposerIdle && Math.abs(afterComposerIdle.scrollTop - beforeComposerIdle.scrollTop) <= 40,
+        `idle open Composer must preserve mid-history scrollTop across workspace switch (before=${JSON.stringify(beforeComposerIdle)}, after=${JSON.stringify(afterComposerIdle)})`,
+      );
+      assert.ok(
+        Math.abs(afterDraftScroll - beforeDraftScroll) <= 10,
+        `composer multiline textarea scrollTop must survive workspace switch (before=${beforeDraftScroll}, after=${afterDraftScroll})`,
+      );
+
+      // Active input in Composer immediately followed by workspace switch (at tail).
+      await page.evaluate(() => {
+        const s1 = document.querySelector('.ws-cell[data-ws-session="ws01"] .persea-unified-scroll');
+        if (s1) {
+          s1.scrollTop = s1.scrollHeight;
+          s1.dispatchEvent(new Event("scroll"));
+        }
+      });
+      await page.waitForTimeout(100);
+      await page.evaluate(() => {
+        const ta = document.querySelector('.ws-cell[data-ws-session="ws01"] textarea:not(.xterm-helper-textarea)');
+        if (ta) {
+          ta.focus();
+          ta.value += "\ndraft line 4\ndraft line 5";
+          ta.dispatchEvent(new Event("input", { bubbles: true }));
+        }
+      });
+      await page.locator('.ws-workspace-strip [data-ws-workspace="BetaRel"]').click();
+      await page.waitForFunction(() => document.querySelector(".ws-workspace-title")?.textContent === "BetaRel");
+      await page.waitForTimeout(200);
+      await page.locator('.ws-workspace-strip [data-ws-workspace="AlphaRel"]').click();
+      await page.waitForFunction(() => document.querySelector(".ws-workspace-title")?.textContent === "AlphaRel");
+      await page.waitForTimeout(250);
+      const afterComposerTypedTail = await readScroll("ws01");
+      assert.ok(
+        afterComposerTypedTail && afterComposerTypedTail.maxTop > 100 && Math.abs(afterComposerTypedTail.scrollTop - afterComposerTypedTail.maxTop) <= 30,
+        `typed open Composer must stay pinned at tail across workspace switch (${JSON.stringify(afterComposerTypedTail)})`,
+      );
+
+      // 17b. Zooming ws01 (hiding ws02 via display:none) then switching workspaces
+      // must preserve ws02's scroll position instead of jumping to scrollTop=0!
+      await page.evaluate(() => {
+        const s2 = document.querySelector('.ws-cell[data-ws-session="ws02"] .persea-unified-scroll');
+        if (s2) {
+          s2.scrollTop = Math.floor((s2.scrollHeight - s2.clientHeight) * 0.55);
+          s2.dispatchEvent(new Event("scroll"));
+        }
+      });
+      await page.waitForTimeout(100);
+      const ws02BeforeZoom = await readScroll("ws02");
+      assert.ok(ws02BeforeZoom && ws02BeforeZoom.scrollTop > 100, `ws02 must be mid-scrollback before zoom (${JSON.stringify(ws02BeforeZoom)})`);
+      await page.locator('.ws-cell[data-ws-session="ws01"] .ws-cell__zoom').click();
+      await page.waitForTimeout(150);
+      await page.locator(".ws-workspace-switcher__trigger").click();
+      await page.locator('.ws-workspace-switcher__item[data-ws-workspace="BetaRel"]').click();
+      await page.waitForFunction(() => document.querySelector(".ws-workspace-title")?.textContent === "BetaRel");
+      await page.waitForTimeout(150);
+      await page.locator(".ws-workspace-switcher__trigger").click();
+      await page.locator('.ws-workspace-switcher__item[data-ws-workspace="AlphaRel"]').click();
+      await page.waitForFunction(() => document.querySelector(".ws-workspace-title")?.textContent === "AlphaRel");
+      await page.waitForTimeout(250);
+      const ws02AfterZoomSwitch = await readScroll("ws02");
+      assert.ok(
+        ws02AfterZoomSwitch && Math.abs(ws02AfterZoomSwitch.scrollTop - ws02BeforeZoom.scrollTop) <= 40,
+        `zoom-hidden sibling ws02 must preserve scrollTop across workspace switch (before=${JSON.stringify(ws02BeforeZoom)}, after=${JSON.stringify(ws02AfterZoomSwitch)})`,
+      );
+
+      // Zoom -> Edit -> Cancel must restore presented=true on ws02 so live output
+      // immediately extends ws02's scroll range without needing another zoom toggle!
+      await page.locator('.ws-cell[data-ws-session="ws01"] .ws-cell__zoom').click();
+      await page.waitForTimeout(120);
+      await page.locator('.ws-workspace-header button:has-text("Edit")').click();
+      await page.locator('.ws-editor button:has-text("Cancel")').click();
+      await page.waitForTimeout(150);
+      const ws02RangeBefore = await readScroll("ws02");
+      const extraLines = Array.from({ length: 40 }, (_, i) => `POST_EDIT_LINE_${String(i).padStart(2, "0")}`).join("\r\n") + "\r\n";
+      await control({ session: "ws02", writeLive: extraLines });
+      await page.waitForFunction(() => document.querySelector('.ws-cell[data-ws-session="ws02"] .xterm-rows')?.textContent?.includes("POST_EDIT_LINE_39"));
+      await page.waitForTimeout(150);
+      const ws02RangeAfter = await readScroll("ws02");
+      assert.ok(
+        ws02RangeBefore && ws02RangeAfter && ws02RangeAfter.maxTop > ws02RangeBefore.maxTop + 200,
+        `Zoom->Edit->Cancel must restore ws02 presentation so scroll range grows (before=${JSON.stringify(ws02RangeBefore)}, after=${JSON.stringify(ws02RangeAfter)})`,
+      );
+
+      // 17c. Detached-DOM WidthCache / HistoryBackdrop stretched letter-spacing cure
+      // MUST also preserve application-defined OSC 4 runtime palette colors!
+      await control({ session: "ws01", writeLive: "\x1b]4;1;rgb:12/ab/34\x07\x1b[31mOSC4_COLOR_PROBE\x1b[0m\r\n" });
+      await page.waitForFunction(() => document.querySelector('.ws-cell[data-ws-session="ws01"] .xterm-rows')?.textContent?.includes("OSC4_COLOR_PROBE"));
+      await page.waitForTimeout(100);
+      const osc4ColorBefore = await page.evaluate(() => {
+        const spans = [...document.querySelectorAll('.ws-cell[data-ws-session="ws01"] .xterm-rows span')];
+        const hit = spans.find((sp) => (sp.textContent || "").includes("OSC4_COLOR_PROBE"));
+        return hit ? getComputedStyle(hit).color : "";
+      });
+      assert.equal(osc4ColorBefore, "rgb(18, 171, 52)", `OSC 4 color should apply before park (got ${osc4ColorBefore})`);
+
+      // Change shared fontSize ("Zoom in") while ws01 is Warm-parked on BetaRel,
+      // return to AlphaRel, scroll into HistoryBackdrop, and verify normal letter-spacing + preserved OSC 4!
+      await page.locator('.ws-workspace-strip [data-ws-workspace="BetaRel"]').click();
+      await page.waitForFunction(() => document.querySelector(".ws-workspace-title")?.textContent === "BetaRel");
+      await page.locator('.ws-cell[data-ws-session="ws03"] .persea-unified-geometry').click();
+      await page.locator('.ws-cell[data-ws-session="ws03"] button[aria-label="Zoom in"]').click();
+      await page.waitForTimeout(700);
+      await page.locator('.ws-workspace-strip [data-ws-workspace="AlphaRel"]').click();
+      await page.waitForFunction(() => document.querySelector(".ws-workspace-title")?.textContent === "AlphaRel");
+      await page.waitForTimeout(250);
+      const osc4ColorAfter = await page.evaluate(() => {
+        const spans = [...document.querySelectorAll('.ws-cell[data-ws-session="ws01"] .xterm-rows span')];
+        const hit = spans.find((sp) => (sp.textContent || "").includes("OSC4_COLOR_PROBE"));
+        return hit ? getComputedStyle(hit).color : "";
+      });
+      assert.equal(osc4ColorAfter, "rgb(18, 171, 52)", `renderer refresh must preserve OSC 4 runtime color (got ${osc4ColorAfter})`);
+      await control({ session: "ws01", writeLive: "FRESH_VISIBLE_POST_ZOOM_1234567890\r\n" });
+      await page.waitForTimeout(150);
+      await page.evaluate(() => {
+        const s1 = document.querySelector('.ws-cell[data-ws-session="ws01"] .persea-unified-scroll');
+        if (s1) {
+          s1.scrollTop = Math.max(0, s1.scrollHeight - s1.clientHeight - 220);
+          s1.dispatchEvent(new Event("scroll"));
+        }
+      });
+      await page.waitForTimeout(200);
+      const spacingCheck = await page.evaluate(() => {
+        const cell = document.querySelector('.ws-cell[data-ws-session="ws01"]');
+        const rowsEl = cell?.querySelector(".xterm-rows");
+        const backdropEl = cell?.querySelector(".persea-unified-history");
+        const parseLS = (el) => {
+          if (!el) return 0;
+          const v = Number.parseFloat(getComputedStyle(el).letterSpacing);
+          return Number.isFinite(v) ? v : 0;
+        };
+        const inflatedSpans = rowsEl
+          ? [...rowsEl.querySelectorAll("span")].filter((sp) => Math.abs(Number.parseFloat(sp.style.letterSpacing || "0") || 0) > 1.5).length
+          : -1;
+        return {
+          rowsLS: parseLS(rowsEl),
+          backdropLS: parseLS(backdropEl),
+          inflatedSpans,
+        };
+      });
+      assert.ok(Math.abs(spacingCheck.rowsLS) < 1.5, `returned .xterm-rows letterSpacing must be normal (${JSON.stringify(spacingCheck)})`);
+      assert.ok(Math.abs(spacingCheck.backdropLS) < 1.5, `returned HistoryBackdrop letterSpacing must be normal (${JSON.stringify(spacingCheck)})`);
+      assert.equal(spacingCheck.inflatedSpans, 0, `returned .xterm-rows must have zero inflated spans (${JSON.stringify(spacingCheck)})`);
+
+      // 17d. Open FilePreviewDrawer holding focus must not have focus stolen when
+      // a Cool Pool workspace switch finishes COMMIT while the operator is in the drawer!
+      await page.locator('.ws-workspace-header button[aria-label="Files"], .ws-workspace-header button:has-text("Files")').first().click();
+      await page.locator(".persea-file-drawer:not([hidden])").waitFor({ state: "visible" });
+      await control({ session: "ws03", closeLive: "browser_liveness" });
+      await waitFixture("BetaRel ws03 cooled", (data) =>
+        data.attachments.filter((a) => a.session === "ws03" && a.live).length === 0, 5000);
+      await control({ session: "ws03", holdPrepareMs: 300 });
+      await page.locator(".ws-workspace-switcher__trigger").click();
+      await page.locator('.ws-workspace-switcher__item[data-ws-workspace="BetaRel"]').click();
+      await page.waitForFunction(() => document.querySelector(".ws-workspace-title")?.textContent === "BetaRel");
+      await page.locator('.persea-file-drawer button[aria-label="Close file preview"]').focus();
+      const focusedInDrawerBefore = await page.evaluate(() => {
+        const drawer = document.querySelector(".persea-file-drawer");
+        return Boolean(drawer && document.activeElement && drawer.contains(document.activeElement));
+      });
+      assert.equal(focusedInDrawerBefore, true, "drawer must hold focus before ws03 COMMIT");
+      await waitFixture("BetaRel ws03 committed after drawer focus", (data) =>
+        data.attachments.some((a) => a.session === "ws03" && a.live && a.committed), 8000);
+      await page.waitForTimeout(150);
+      const focusedInDrawerAfter = await page.evaluate(() => {
+        const drawer = document.querySelector(".persea-file-drawer");
+        return Boolean(drawer && document.activeElement && drawer.contains(document.activeElement));
+      });
+      assert.equal(focusedInDrawerAfter, true, "Cool Pool COMMIT must not steal keyboard focus from open FilePreviewDrawer");
+      await control({ session: "ws03", holdPrepareMs: 0 });
+
+      assert.deepEqual(errors, [], `Workspace reliability regression errors: ${JSON.stringify(errors)}`);
+      await context.close();
+    }
+
     console.log(`workspace UX & dashboard polish browser tests (${ENGINE}): PASS`);
   } finally {
     await browser.close();

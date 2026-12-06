@@ -620,10 +620,15 @@ export class UnifiedPaneController {
 		|| typeof fields.successor_source !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(fields.successor_source)) throw new Error("malformed refit response");
       return Object.freeze({ ok: true, message: "", disposition: "success", successorSource: fields.successor_source });
     } catch {
+      if (this.disposed || operationToken !== this.operationToken || abort.signal.aborted) {
+        return Object.freeze({ ok: false, message: "Width refit was superseded", disposition: "refused", successorSource: "" });
+      }
       return Object.freeze({ ok: false, message: "Width refit could not be completed", disposition: "uncertain", successorSource: "" });
     } finally {
-      if (this.refitAbort === abort) this.refitAbort = undefined;
-      if (operationToken === this.operationToken) this.refitPending = false;
+      if (this.refitAbort === abort) {
+        this.refitAbort = undefined;
+        this.refitPending = false;
+      }
     }
   }
 
@@ -639,6 +644,25 @@ export class UnifiedPaneController {
     this.transport.detach(reason);
   }
 
+  // Invalidates any in-flight authority work (takeover claim, reload-mint,
+  // pending session switch, or width refit) without closing an admitted live
+  // socket. Used by Warm parking, Cool suspension, and workspace switches so
+  // hidden or relocated panes never settle stale authority mutations behind
+  // the operator's back and never leave pending gates stuck on return.
+  cancelPendingAuthority(): void {
+    if (this.disposed) return;
+    this.operationToken = (this.operationToken ?? 0) + 1;
+    this.reloadMintAbort?.abort();
+    this.reloadMintAbort = undefined;
+    this.switchAbort?.abort();
+    this.switchAbort = undefined;
+    this.switchPending = false;
+    this.refitAbort?.abort();
+    this.refitAbort = undefined;
+    this.refitPending = false;
+    this.page?.cancelPendingTakeover?.();
+  }
+
   // A page entering the back/forward cache detaches. Only a pane that was live
   // or still recovering on its own reattaches when the page is restored: one
   // stopped with a notice (a control refusal, a typed stop, the burst limit)
@@ -646,12 +670,7 @@ export class UnifiedPaneController {
   // from wherever the operator moved it.
   suspend(): void {
     if (this.disposed) return;
-    // Invalidate any in-flight takeover or reload-mint work immediately so a
-    // late response can never reopen a socket for a parked/suspended pane.
-    this.operationToken = (this.operationToken ?? 0) + 1;
-    this.reloadMintAbort?.abort();
-    this.reloadMintAbort = undefined;
-    this.page?.cancelPendingTakeover?.();
+    this.cancelPendingAuthority();
     if (this.resumeOnRestore) return;
     this.resumeOnRestore = this.transport.recoveryActive();
     this.transport.detach("page_hidden");
@@ -670,6 +689,7 @@ export class UnifiedPaneController {
     quiet?: boolean;
     handle?: string;
     snapshotGeneration?: number;
+    consumeHandle?: () => boolean;
     minInventoryGeneration?: number;
     minInventoryReadOrder?: number;
     skipSourceRemint?: boolean;
@@ -687,19 +707,20 @@ export class UnifiedPaneController {
       const handle = options.handle;
       const operation = this.operationToken;
       const identity = this.currentIdentity.incarnationKey;
+      const consumeHandle = options.consumeHandle;
       this.snapshotGeneration = Math.max(this.snapshotGeneration, options.snapshotGeneration);
       this.transport.attachAgain({
         directEndpoint: async (signal) => {
           const tokenOrPromise = csrfTokenOrRefresh(signal);
-          let csrf: string;
-          if (typeof tokenOrPromise === "string") {
-            csrf = tokenOrPromise;
-          } else {
-            csrf = await tokenOrPromise;
+          const csrf = typeof tokenOrPromise === "string" ? tokenOrPromise : await tokenOrPromise;
+          if (!this.page.flushAndHasIdleWrites()) {
             await this.page.waitForWritesToDrain(250, signal);
           }
           if (operation !== this.operationToken || this.disposed || signal.aborted) {
             throw new DOMException("endpoint superseded", "AbortError");
+          }
+          if (consumeHandle && !consumeHandle()) {
+            throw new Error("cached_handle_consumed");
           }
           this.recordControlHandle(handle, identity);
           return this.buildEndpoint(handle, this.page.currentScrollbackRows(), true, csrf);

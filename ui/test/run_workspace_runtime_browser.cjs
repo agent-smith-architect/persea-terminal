@@ -572,6 +572,7 @@ async function main() {
         await trustedOpen(tab);
         const live = await waitLive(tab);
         await delay(200);
+        const settled = await tab.state();
         const snap = await snapshot();
         const perPane = SESSIONS.map((name) => {
           const attachments = attachmentsOf(snap, name);
@@ -582,14 +583,14 @@ async function main() {
           const resizeIndex = firstIndex(frames, "RESIZE_REQUEST");
           return { session: name, attachments: attachments.length, mode: a && a.mode, modeIndex, inputIndex, resizeIndex, frames: frames.slice(0, 6) };
         });
-        const cell = live.cells.map((c) => ({ session: c.session, state: c.state, xterm: c.xterm, pages: c.pages }));
-        const designated = live.cells.find((c) => c.designated);
-        runs.push({ order: order.map((i) => SESSIONS[i]), perPane, activeCell: live.activeCell, activeTag: live.activeTag, designated: designated && designated.session });
+        const cell = settled.cells.map((c) => ({ session: c.session, state: c.state, xterm: c.xterm, pages: c.pages }));
+        const designated = settled.cells.find((c) => c.designated);
+        runs.push({ order: order.map((i) => SESSIONS[i]), perPane, activeCell: settled.activeCell, activeTag: settled.activeTag, designated: designated && designated.session });
         check("pane-controller-isolation", perPane.every((p) => p.attachments === 1 && p.mode === "CONTROL" && p.modeIndex >= 0 && (p.inputIndex === -1 || p.inputIndex > p.modeIndex) && p.resizeIndex === -1),
           "every pane must hold exactly one attachment with its own CONTROL grant and no INPUT/RESIZE before its MODE_REQUEST", perPane);
-        check("pane-controller-isolation", live.xtermCount === 6 && live.pageCount === 6 && cell.every((c) => c.xterm && c.pages === 1), "six distinct page/xterm instances, one per cell", { xterms: live.xtermCount, pages: live.pageCount, cell });
-        check("designated-focus-policy", live.activeCell === SESSIONS[0] && live.activeTag === "TEXTAREA" && designated && designated.session === SESSIONS[0],
-          `designated pane ${SESSIONS[0]} must hold focus after every COMMIT order`, { order: order.map((i) => SESSIONS[i]), activeCell: live.activeCell, designated: designated && designated.session });
+        check("pane-controller-isolation", settled.xtermCount === 6 && settled.pageCount === 6 && cell.every((c) => c.xterm && c.pages === 1), "six distinct page/xterm instances, one per cell", { xterms: settled.xtermCount, pages: settled.pageCount, cell });
+        check("designated-focus-policy", settled.activeCell === SESSIONS[0] && settled.activeTag === "TEXTAREA" && designated && designated.session === SESSIONS[0],
+          `designated pane ${SESSIONS[0]} must hold focus after every COMMIT order`, { order: order.map((i) => SESSIONS[i]), activeCell: settled.activeCell, designated: designated && designated.session });
         await tab.close(debugPort);
       }
       await clearHolds();

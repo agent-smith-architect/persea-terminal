@@ -17,6 +17,7 @@ export type ScrollAnchor = Readonly<{
   absRow?: number;
   fraction: number;
   scalarRemainder: number;
+  scrollTop?: number;
   inTopGutter?: boolean;
   gutterTop?: number;
   following: boolean;

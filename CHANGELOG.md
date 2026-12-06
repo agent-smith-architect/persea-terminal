@@ -4,6 +4,20 @@ Notable user-facing changes are recorded here. Releases use [Semantic Versioning
 
 ## Unreleased
 
+## 0.1.58 — 2026-12-06
+
+### Fixed
+
+- **Workspace-switch & zoom scroll-position preservation (`unified_terminal_page.ts`, `unified_terminal_state_types.ts`, `composer.ts`, `workspace_page.ts`):**
+  - Added `Composer.setPresented(boolean)` and guarded detached `Composer` (`ResizeObserver`, `scheduleAutoGrow`, `scheduleInsetPublication`, `publishInset`, `onTextareaFocus`) plus `keysResize` / `pausedResize` / `revealLiveEdgeForOverlay` against disconnected/parked DOM so open composers never consume `parkedAnchor` or reset terminal or composer textarea scroll offsets to `0` across workspace switches.
+  - Preserved `parkedAnchor` non-destructively until `syncNativeScroll()` applies against measurable live layout (ignoring browser `scrollTop = 0` detach resets while immediately honoring real wheel, touch, keyboard `PageUp`/`PageDown`/`Home`/`End`, and scrollbar drag input), preserved alternate-screen `viewport.scrollTop`, guarded detached `bufferChanged` and `applyFontSize` callbacks against stale presentation epochs, and wrapped workspace zoom/edit transitions (`setWorkspaceZoom`, `beginEditing`, `syncPresentedFromZoom`) so zoom-hidden siblings always save and restore their scroll anchors and presentation state.
+- **Detached-DOM xterm glyph spacing & `HistoryBackdrop` repair (`unified_terminal_page.ts`):**
+  - Repaired `@xterm/xterm` `DomRenderer` `WidthCache` / default `.xterm-rows` letter-spacing drift caused when font-size or metric updates run while a pane is Warm-parked or hidden by zoom: on the first measurable presented frame, toggling `fontWeight` across equivalent CSS weights (`"normal"` ↔ `"400"`) forces `DomRenderer._handleOptionsChanged()` → `_updateDimensions()` + `_widthCache.setFont()` + `_setDefaultSpacing()` against live connected probes without touching `ThemeService` (preserving OSC 4/10/11/12 runtime palette colors), without creating `<style>` elements, and without resizing tmux, followed by full row refresh and `TerminalHistoryBackdrop.invalidate()`.
+- **Workspace pooling, reconnect authority & focus isolation (`unified_pane_controller.ts`, `unified_terminal_page.ts`, `workspace_page.ts`, `file_preview_drawer.ts`):**
+  - Deferred automatic Control-pane typing focus (`claimFocusOnCommit`) until `MODE(CONTROL)` is actually granted (and guarded `!presented`), eliminating cold-admission command prefix drops and using `{ preventScroll: true }` on focus restoration.
+  - Added `UnifiedPaneController.cancelPendingAuthority()` (cancelling pending session switches, width refits, reload-mints, and takeover claims while cleanly clearing `switchPending` / `refitPending`) on Warm parking, Undo parking, and surviving workspace-switch pane reuse (`activeMatches` / `startNewScratch`).
+  - Checked transport generation and internal closes before mutating `pane.live` / `pane.lastClose`, unified `END` frame and `transportClosed` handling so Warm/Undo panes receiving transient/reattach `END` demote/suspend cleanly, updated parked `COMMIT` / `PREPARE` / `reconnectStatus` cell states accurately, cleared `pane.lastClose` on `COMMIT`, atomically validated generation + freshness + unconsumed status in `WorkspaceInventory.tryConsumeHandle()` across the unified 250 ms write-drain and `skipSourceRemint` direct-resume path, respected `FilePreviewDrawer.containsFocus()` in `chromeOwnsFocus()`, and demoted Warm-pool panes one pane at a time on budget overflow.
+
 ## 0.1.57 — 2026-12-05
 
 ### Added
