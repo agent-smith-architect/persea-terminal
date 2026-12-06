@@ -5392,6 +5392,11 @@ export class WorkspacePage {
   private ensureFileDrawer(): FilePreviewDrawer | undefined {
     if (this.torndown || this.fileBrowserRealms.length === 0) return undefined;
     if (!this.fileDrawer) {
+      const targetIdForPane = (paneKey: string, pane: PaneRuntime): string | undefined => {
+        const incarnation = pane.identity?.incarnationKey ?? pane.committedIncarnation;
+        if (!incarnation) return undefined;
+        return `${paneKey}\0${incarnation}`;
+      };
       this.fileDrawer = new FilePreviewDrawer({
         realms: this.fileBrowserRealms,
         win: this.win,
@@ -5399,6 +5404,61 @@ export class WorkspacePage {
         onOpenChange: (open) => {
           this.filesButton?.setAttribute("aria-pressed", String(open));
         },
+        composerBridge: Object.freeze({
+          listTargets: () => {
+            const out: Array<Readonly<{ id: string; label: string; realm?: string }>> = [];
+            for (const [paneKey, pane] of this.panes) {
+              if (!pane.controller || pane.controller.state().disposed) continue;
+              if (pane.controller.capabilityMode() !== "control") continue;
+              const id = targetIdForPane(paneKey, pane);
+              if (!id) continue;
+              const realm = pane.identity?.selector.realm ?? pane.leaf.session.realm;
+              const name = pane.leaf.aliasHint || pane.identity?.selector.name || pane.leaf.session.name || paneKey;
+              const label = realm ? `${name} (${realm})` : name;
+              out.push(Object.freeze({ id, label, ...(realm ? { realm } : {}) }));
+            }
+            return Object.freeze(out);
+          },
+          getDefaultTargetId: () => {
+            if (this.designated) {
+              const p = this.panes.get(this.designated);
+              if (p?.controller && !p.controller.state().disposed && p.controller.capabilityMode() === "control") {
+                return targetIdForPane(this.designated, p);
+              }
+            }
+            return undefined;
+          },
+          insertIntoComposer: (text: string, targetId?: string) => {
+            if (!targetId) return "unavailable";
+            const sep = targetId.indexOf("\0");
+            if (sep <= 0) return "unavailable";
+            const paneKey = targetId.slice(0, sep);
+            const expectedIncarnation = targetId.slice(sep + 1);
+            const pane = this.panes.get(paneKey);
+            if (!pane?.controller || pane.controller.state().disposed || pane.controller.capabilityMode() !== "control") {
+              return "unavailable";
+            }
+            const actualIncarnation = pane.identity?.incarnationKey ?? pane.committedIncarnation;
+            if (!actualIncarnation || actualIncarnation !== expectedIncarnation) {
+              return "unavailable";
+            }
+            const covering = this.fileDrawer?.isCoveringViewport() ?? false;
+            return pane.controller.stageComposerText(text, {
+              focus: true,
+              beforeFocus: () => {
+                if (covering) this.fileDrawer?.close();
+                if (this.view?.zoomedKey() && this.view.zoomedKey() !== paneKey) {
+                  this.setWorkspaceZoom(paneKey);
+                }
+                if (this.designated !== paneKey) {
+                  this.designated = paneKey;
+                  this.applyFocusMarks();
+                  this.renderPanePicker();
+                }
+              },
+            });
+          },
+        }),
       });
     }
     return this.fileDrawer;

@@ -1,5 +1,6 @@
 import { boundedFetch } from "./bounded_fetch";
 import { buildFileViewerUrl, FileBrowserView, type FileLocation } from "./file_browser_view";
+import type { ReviewComposerBridge } from "./file_review_notes";
 
 export type DrawerSide = "left" | "right";
 export const DRAWER_WIDTH_PRESETS = Object.freeze([45, 50, 70] as const);
@@ -46,6 +47,7 @@ export type FilePreviewDrawerOptions = Readonly<{
   topAnchor?: () => HTMLElement | null;
   onOpenChange?: (open: boolean) => void;
   onToast?: (message: string) => void;
+  composerBridge?: ReviewComposerBridge;
 }>;
 
 export type DrawerOpenOptions = Readonly<{
@@ -130,6 +132,7 @@ export class FilePreviewDrawer {
         this.syncOpenTabLink(loc);
       },
       ...(options.onToast ? { onToast: options.onToast } : {}),
+      ...(options.composerBridge ? { composerBridge: options.composerBridge } : {}),
     });
 
     const presetGroup = this.win.document.createElement("div");
@@ -247,6 +250,15 @@ export class FilePreviewDrawer {
   get isOpen(): boolean { return this.openState; }
   get side(): DrawerSide { return this.prefs.side; }
   get widthPct(): number { return this.prefs.widthPct; }
+
+  /** True when the drawer overlays almost the entire viewport (e.g. phones). */
+  isCoveringViewport(): boolean {
+    if (!this.openState) return false;
+    const vw = this.win.innerWidth || 0;
+    if (vw <= 719) return true;
+    const rect = this.element.getBoundingClientRect();
+    return vw > 0 && rect.width >= vw * 0.85;
+  }
 
   containsFocus(): boolean {
     if (!this.openState) return false;

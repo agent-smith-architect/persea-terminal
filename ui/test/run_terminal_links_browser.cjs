@@ -623,7 +623,7 @@ async function workspaceReaderAndFrozenSelectCase(browser) {
   }
 }
 
-async function touchFlowCase(browser, fixture, api, control) {
+async function touchFlowCase(browser, fixture, api, control, snapshot) {
   const shapes = [
     { name: "phone-portrait", width: 390, height: 844 },
     { name: "phone-landscape", width: 844, height: 390 },
@@ -671,7 +671,12 @@ async function touchFlowCase(browser, fixture, api, control) {
       });
       check(linkPoint, `${ENGINE} ${shape.name}: touch URL row missing`);
 
-      // 1. Single-finger tap reveals one action pill inside viewport bounds and opens ZERO tabs.
+      // 1. Single-finger tap reveals one action pill inside viewport bounds,
+      //    opens ZERO tabs, highlights the tapped link, and does NOT focus
+      //    xterm's helper textarea (so the mobile keyboard never spawns).
+      await page.evaluate(() => {
+        if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+      });
       const popups = [];
       const onPopup = (p) => popups.push(p);
       context.on("page", onPopup);
@@ -683,26 +688,88 @@ async function touchFlowCase(browser, fixture, api, control) {
       const pillInfo = await page.evaluate(() => {
         const pills = [...document.querySelectorAll(".persea-unified-link-pill")].filter((el) => !el.hidden);
         const box = pills[0]?.getBoundingClientRect();
+        const active = document.activeElement;
         return {
           count: pills.length,
           url: pills[0]?.querySelector(".persea-unified-link-pill__url")?.textContent || "",
           box: box ? { left: box.left, top: box.top, right: box.right, bottom: box.bottom } : null,
           vw: window.innerWidth,
           vh: window.innerHeight,
+          focusedHelper: Boolean(active && active.classList.contains("xterm-helper-textarea")),
+          liveBars: document.querySelectorAll(".persea-unified-live-links .persea-unified-link-bar").length,
         };
       });
       check(pillInfo.count === 1 && pillInfo.url === targetUrl, `${ENGINE} ${shape.name}: wrong pill state`, pillInfo);
+      check(!pillInfo.focusedHelper, `${ENGINE} ${shape.name}: tapping a link must not focus xterm textarea / spawn keyboard`, pillInfo);
+      check(pillInfo.liveBars >= 1, `${ENGINE} ${shape.name}: tapped link should stay highlighted while pill is open`, pillInfo);
       check(pillInfo.box && pillInfo.box.left >= 0 && pillInfo.box.right <= pillInfo.vw + 1 && pillInfo.box.top >= 0 && pillInfo.box.bottom <= pillInfo.vh + 1,
         `${ENGINE} ${shape.name}: pill outside viewport bounds`, pillInfo);
 
-      // 2. Copy writes the exact previewed URL to device-local clipboard and dismisses pill.
+      // 2. Copy writes the exact previewed URL to device-local clipboard, dismisses pill, and clears link underline.
       await page.locator(".persea-unified-link-pill__copy").click();
       await eventually(async () => {
         const copied = await page.evaluate(() => window.__perseaCopiedUrls);
         const hidden = await page.locator(".persea-unified-link-pill").isHidden();
-        check(copied.length === 1 && copied[0] === targetUrl && hidden,
-          `${ENGINE} ${shape.name}: Copy did not write exact URL locally`, { copied, hidden });
+        const liveBars = await page.evaluate(() => document.querySelectorAll(".persea-unified-live-links .persea-unified-link-bar").length);
+        check(copied.length === 1 && copied[0] === targetUrl && hidden && liveBars === 0,
+          `${ENGINE} ${shape.name}: Copy did not write exact URL locally and clear highlight`, { copied, hidden, liveBars });
       });
+
+      // 2b. Under SGR button tracking (1000+1006) AND any-motion tracking (1003+1006),
+      //     tapping directly on a literal URL or OSC 8 link reveals the action pill with
+      //     ZERO leaked SGR mouse bytes (including code 35 motion) and ZERO keyboard focus,
+      //     while tapping non-link text continues delivering SGR mouse clicks to the TUI.
+      const oscTouchUrl = `${fixture.origin}/__fixture/link-target?osc-touch=${shape.name}`;
+      await control({ writeLive: `\r\n\u001b]8;;${oscTouchUrl}\u0007osc-link-label\u001b]8;;\u0007\r\ntouch-tail-ready` });
+      await page.waitForFunction(() => (document.querySelector(".xterm-rows")?.textContent || "").includes("osc-link-label"));
+      const touchTargets = await page.evaluate(() => {
+        const rows = [...document.querySelectorAll(".xterm-rows > div")];
+        const findPt = (needle) => {
+          const target = rows.find((r) => (r.textContent || "").includes(needle));
+          if (!target) return null;
+          const box = target.getBoundingClientRect();
+          return { x: box.left + Math.min(60, box.width * 0.35), y: box.top + box.height / 2 };
+        };
+        return {
+          literal: findPt("__fixture/"),
+          osc: findPt("osc-link-label"),
+          plain: findPt("touch-tail-ready"),
+        };
+      });
+      check(touchTargets.literal && touchTargets.osc && touchTargets.plain, `${ENGINE} ${shape.name}: touch tracking targets missing`, touchTargets);
+
+      for (const modeSeq of ["\u001b[?1000h\u001b[?1006h", "\u001b[?1003h\u001b[?1006h"]) {
+        await control({ writeLive: modeSeq });
+        await delay(80);
+        for (const [label, pt] of [["literal", touchTargets.literal], ["osc8", touchTargets.osc]]) {
+          await page.evaluate(() => {
+            if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+          });
+          const inputsBefore = (await snapshot()).attachments.at(-1).inputs.length;
+          await page.touchscreen.tap(pt.x, pt.y);
+          await page.locator(".persea-unified-link-pill").waitFor({ state: "visible" });
+          await delay(100);
+          const sent = (await snapshot()).attachments.at(-1).inputs.slice(inputsBefore).join("");
+          const focusedHelper = await page.evaluate(() => Boolean(document.activeElement?.classList.contains("xterm-helper-textarea")));
+          check(sent === "", `${ENGINE} ${shape.name}: ${label} touch tap under tracking leaked PTY bytes`, { modeSeq, sent });
+          check(!focusedHelper, `${ENGINE} ${shape.name}: ${label} touch tap under tracking focused xterm textarea`);
+          await page.locator(".persea-unified-link-pill__dismiss").click();
+          await page.locator(".persea-unified-link-pill").waitFor({ state: "hidden" });
+        }
+
+        const inputsBeforePlainTap = (await snapshot()).attachments.at(-1).inputs.length;
+        await page.touchscreen.tap(touchTargets.plain.x, touchTargets.plain.y);
+        await eventually(async () => {
+          const sent = (await snapshot()).attachments.at(-1).inputs.slice(inputsBeforePlainTap).join("");
+          check(sent.includes("\u001b[<0;"), `${ENGINE} ${shape.name}: tapping non-link cell under tracking did not forward SGR report`, { modeSeq, sent });
+        });
+        await control({ writeLive: "\u001b[?1000l\u001b[?1003l\u001b[?1006l" });
+        await delay(60);
+      }
+      // Refresh linkPoint after writing the OSC line above.
+      const refreshedLinkPt = touchTargets.literal;
+      linkPoint.x = refreshedLinkPt.x;
+      linkPoint.y = refreshedLinkPt.y;
 
       // 3. Tap again -> Open launches exactly 1 tab with null opener & empty referrer!
       await page.touchscreen.tap(linkPoint.x, linkPoint.y);
@@ -888,7 +955,7 @@ async function main() {
         await workspaceReaderAndFrozenSelectCase(browser);
       }
       await fileLinksCase(browser, fixture, api, control);
-      await touchFlowCase(browser, fixture, api, control);
+      await touchFlowCase(browser, fixture, api, control, snapshot);
       console.log(`TERMINAL_LINKS_BROWSER_PASS engine=${ENGINE}`);
     } finally {
       await api.dispose();

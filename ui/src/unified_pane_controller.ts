@@ -30,6 +30,7 @@ import type { CommitFocusPolicy } from "./unified_focus_claim";
 import type { UnifiedInventoryDetail } from "./unified_close_policy";
 import type { WorkspaceRecord } from "./workspace_api";
 import { UnifiedTerminalPage, type TakeoverUIState, type UnifiedTerminalPageOptions, type WidthRefitAttempt, type WidthRefitResult } from "./unified_terminal_page";
+import type { ReviewComposerStageResult } from "./file_review_notes";
 import { nextInventoryReadOrder } from "./inventory_read_order";
 import { ReconnectRefusal, WebSocketAttachmentTransport, type AttachmentEndpoint, type AttachmentTransportSink, type ReconnectStatus } from "./websocket_attachment_transport";
 
@@ -804,6 +805,14 @@ export class UnifiedPaneController {
   isReaderSplitOpen(): boolean {
     if (this.disposed) return false;
     return this.page.isReaderSplitOpen();
+  }
+
+  stageComposerText(
+    text: string,
+    opts?: Readonly<{ focus?: boolean; beforeFocus?: () => void }>,
+  ): ReviewComposerStageResult {
+    if (this.disposed || this.options.capabilityMode !== "control") return "unavailable";
+    return this.page.stageComposerText(text, opts);
   }
 
   // Swaps host-owned callbacks when a live single-terminal controller is

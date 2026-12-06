@@ -942,6 +942,245 @@ async function main() {
       await context.close();
     }
 
+    // 8. Selection-based Review Notes: exact text selection in Rendered Markdown +
+    //    Roughdraft-style suggested edit + CSS Custom Highlight API + Raw toggle
+    //    persistence + Shift-click gutter line-range + Composer draft handoff (zero PTY send!)
+    //    + standalone `/file` Copy Markdown.
+    {
+      await control({ session: "ws01", panePath: "/srv/repo" });
+      const context = await browser.newContext({ viewport: { width: 1280, height: 820 }, ignoreHTTPSErrors: true });
+      await context.addInitScript(() => {
+        window.__copiedReview = [];
+        const mockClip = { writeText: async (text) => { window.__copiedReview.push(String(text)); } };
+        try { Object.defineProperty(navigator, "clipboard", { configurable: true, value: mockClip }); } catch {}
+      });
+      const page = await context.newPage();
+      const errors = [];
+      page.on("pageerror", (e) => errors.push(`pageerror: ${e}`));
+      page.on("console", (m) => { if (m.type() === "error" || m.type() === "warning") errors.push(`console.${m.type()}: ${m.text()}`); });
+      page.on("response", (r) => { if (r.status() >= 400) errors.push(`HTTP ${r.status()} ${r.url()}`); });
+
+      await page.goto(`${fixture.origin}/`);
+      await page.locator(".session-open-action").first().click();
+      await page.waitForSelector(".persea-unified-xterm .xterm-rows");
+      await page.waitForFunction(() => document.querySelector(".persea-unified-tag")?.querySelector("[data-state='live']") !== null);
+      await control({ session: "ws01", writeLive: "\r\nOpen /srv/repo/README.md now\r\n" });
+      await page.waitForFunction(() => (document.querySelector(".xterm-rows")?.textContent || "").includes("/srv/repo/README.md"));
+
+      // Open README.md in the in-place FilePreviewDrawer via Cmd/Ctrl+Click.
+      const reviewModifier = process.platform === "darwin" ? "Meta" : "Control";
+      const mdLinkPt = await page.evaluate(() => {
+        const rows = [...document.querySelectorAll(".xterm-rows > div")];
+        const rowEl = rows.find((el) => (el.textContent || "").includes("/srv/repo/README.md"));
+        if (!rowEl) return null;
+        const r = rowEl.getBoundingClientRect();
+        const screen = document.querySelector(".xterm-screen").getBoundingClientRect();
+        const cellW = screen.width / 80;
+        const idx = (rowEl.textContent || "").indexOf("/srv/repo/README.md");
+        return { x: r.left + (idx + 6) * cellW, y: r.top + r.height / 2 };
+      });
+      assert.ok(mdLinkPt, "missing /srv/repo/README.md in terminal");
+      await page.mouse.move(mdLinkPt.x, mdLinkPt.y);
+      await page.keyboard.down(reviewModifier);
+      await page.mouse.click(mdLinkPt.x, mdLinkPt.y);
+      await page.keyboard.up(reviewModifier);
+
+      const drawer = page.locator(".persea-file-drawer");
+      await drawer.waitFor({ state: "visible" });
+      await drawer.locator(".persea-fb__markdown h1").waitFor({ state: "visible" });
+
+      // Notes badge stays hidden at 0 notes (zero chrome bloat).
+      assert.equal(await drawer.locator(".persea-fb__notes-toggle-btn").isHidden(), true, "Notes badge must stay hidden when 0 notes");
+
+      // Select an exact phrase ("for details") inside Rendered Markdown.
+      const selectedOk = await page.evaluate(() => {
+        const md = document.querySelector(".persea-file-drawer .persea-fb__markdown");
+        const walker = document.createTreeWalker(md, NodeFilter.SHOW_TEXT);
+        for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+          const idx = (n.nodeValue || "").indexOf("for details");
+          if (idx >= 0) {
+            const range = document.createRange();
+            range.setStart(n, idx);
+            range.setEnd(n, idx + "for details".length);
+            const sel = window.getSelection();
+            sel.removeAllRanges();
+            sel.addRange(range);
+            document.dispatchEvent(new Event("selectionchange"));
+            return true;
+          }
+        }
+        return false;
+      });
+      assert.equal(selectedOk, true, "failed to select phrase in Rendered Markdown");
+      await page.waitForFunction(() => document.querySelector(".persea-file-drawer .persea-fb__note-add-btn")?.dataset.selection === "ready");
+
+      // Click + Note -> editor opens anchored to "for details" + heading "Project Guide" + line 3.
+      await drawer.locator(".persea-fb__note-add-btn").click();
+      await drawer.locator(".persea-fb__review-editor").waitFor({ state: "visible" });
+      const targetText = await drawer.locator(".persea-fb__review-target").textContent();
+      assert.ok(targetText.includes("L3") && targetText.includes("Project Guide") && targetText.includes("for details"),
+        `unexpected review target header: ${targetText}`);
+
+      // Add comment + Roughdraft-style suggested replacement.
+      await drawer.locator(".persea-fb__review-textarea").first().fill("Make this link text more specific.");
+      await drawer.locator(".persea-fb__review-suggest-toggle").click();
+      await drawer.locator(".persea-fb__review-suggest-input").fill("for implementation details");
+      await drawer.locator(".persea-fb__review-save").click();
+
+      // Badge reads Notes (1) and CSS Custom Highlight API registered the range without mutating DOM.
+      await page.waitForFunction(() => document.querySelector(".persea-file-drawer .persea-fb__notes-toggle-btn")?.textContent === "Notes (1)");
+      const highlightCheck = await page.evaluate(() => ({
+        supported: Boolean(window.CSS && CSS.highlights),
+        hasHighlight: Boolean(window.CSS && CSS.highlights && (CSS.highlights.has("persea-review-note") || CSS.highlights.has("persea-review-note-active"))),
+        markTags: document.querySelectorAll(".persea-file-drawer .persea-fb__markdown mark").length,
+      }));
+      assert.equal(highlightCheck.markTags, 0, "CSS Custom Highlight must not mutate rendered Markdown DOM with <mark> tags");
+      if (highlightCheck.supported) {
+        assert.equal(highlightCheck.hasHighlight, true, "expected active CSS Custom Highlight range");
+      }
+
+      // Toggle Raw view -> note stays anchored, repeated Shift+click gutter preserves anchor,
+      // and collapsing the tray preserves an unfinished note draft!
+      await drawer.locator(".persea-fb__view-toggle").click();
+      await drawer.locator('.persea-fb__line[data-line="3"]').waitFor({ state: "visible" });
+      await drawer.locator('.persea-fb__line[data-line="3"] .persea-fb__gutter').click();
+      await drawer.locator('.persea-fb__line[data-line="1"] .persea-fb__gutter').click({ modifiers: ["Shift"] });
+      await drawer.locator('.persea-fb__line[data-line="2"] .persea-fb__gutter').click({ modifiers: ["Shift"] });
+      // Original anchor was line 3, so second Shift-click on line 2 selects L2-L3 (not L1-L2)!
+      await drawer.locator(".persea-fb__note-add-btn").click();
+      await drawer.locator(".persea-fb__review-textarea").first().fill("Tighten this intro block.");
+      // Collapse and reopen tray -> unfinished draft is preserved!
+      await drawer.locator(".persea-fb__review-close").click();
+      await drawer.locator(".persea-fb__review-tray").waitFor({ state: "hidden" });
+      await drawer.locator(".persea-fb__notes-toggle-btn").click();
+      await drawer.locator(".persea-fb__review-editor").waitFor({ state: "visible" });
+      assert.equal(await drawer.locator(".persea-fb__review-textarea").first().inputValue(), "Tighten this intro block.", "collapsing tray must preserve unfinished note draft");
+      await drawer.locator(".persea-fb__review-save").click();
+      await page.waitForFunction(() => document.querySelector(".persea-file-drawer .persea-fb__notes-toggle-btn")?.textContent === "Notes (2)");
+
+      // Insert into Composer -> populates Composer draft without sending any PTY bytes!
+      const beforeInputs = (await snap()).attachments.at(-1).inputs.length;
+      await drawer.locator(".persea-fb__review-insert").click();
+      await page.locator('.persea-unified-composer-dock[data-composer="open"] textarea').waitFor({ state: "visible" });
+      const draftVal = await page.locator('.persea-unified-composer-dock[data-composer="open"] textarea').inputValue();
+      assert.ok(draftVal.includes("Review notes for `/srv/repo/README.md`:"), `missing header in composer draft: ${draftVal}`);
+      assert.ok(draftVal.includes("{~~for details~>for implementation details~~}"), `missing suggested edit in composer draft: ${draftVal}`);
+      assert.ok(draftVal.includes("Make this link text more specific."), "missing first comment in composer draft");
+      assert.ok(draftVal.includes("`L2-L3`") && draftVal.includes("Tighten this intro block."), `missing L2-L3 line-range note in composer draft: ${draftVal}`);
+      await page.waitForTimeout(120);
+      const afterInputs = (await snap()).attachments.at(-1).inputs.length;
+      assert.equal(afterInputs, beforeInputs, "Insert into Composer must NEVER auto-send bytes to the terminal PTY");
+
+      // Standalone `/file` page persists the same notes from localStorage, hides Clear after insert, and exposes Copy review Markdown.
+      await page.goto(`${fixture.origin}/file?realm=local&path=%2Fsrv%2Frepo%2FREADME.md`);
+      await page.locator(".persea-fb__notes-toggle-btn").waitFor({ state: "visible" });
+      assert.equal(await page.locator(".persea-fb__notes-toggle-btn").textContent(), "Notes (2)");
+      await page.locator(".persea-fb__notes-toggle-btn").click();
+      assert.equal(await page.locator(".persea-fb__review-insert").isHidden(), true, "standalone /file must not show Insert into Composer");
+      assert.equal(await page.locator(".persea-fb__review-clear-after").isHidden(), true, "standalone /file must hide Clear after insert");
+      await page.locator(".persea-fb__review-copy").click();
+      await page.waitForFunction(() => window.__copiedReview.length === 1);
+      const copiedText = await page.evaluate(() => window.__copiedReview[0]);
+      assert.ok(copiedText.includes("{~~for details~>for implementation details~~}"), "standalone copy must contain formatted review");
+
+      assert.deepEqual(errors, [], `${ENGINE} review notes errors`);
+      await context.close();
+    }
+
+    // 9. Mobile touch tap on relative file path under SGR mouse tracking:
+    //    tapping `src/app.ts:2` inside a mouse-tracking TUI (Claude Code / Codex /
+    //    Antigravity / tmux mouse mode) verifies via /api/files/stat, reveals the
+    //    touch action pill with ZERO leaked SGR mouse bytes and ZERO keyboard focus,
+    //    and tapping Preview opens the in-place FilePreviewDrawer at line 2.
+    {
+      await control({ session: "ws01", panePath: "/srv/repo" });
+      const context = await browser.newContext({
+        viewport: { width: 390, height: 844 },
+        isMobile: true,
+        hasTouch: true,
+        ignoreHTTPSErrors: true,
+      });
+      const page = await context.newPage();
+      const errors = [];
+      page.on("pageerror", (e) => errors.push(`pageerror: ${e}`));
+      page.on("console", (m) => { if (m.type() === "error" || m.type() === "warning") errors.push(`console.${m.type()}: ${m.text()}`); });
+      page.on("response", (r) => { if (r.status() >= 400) errors.push(`HTTP ${r.status()} ${r.url()}`); });
+
+      await page.goto(`${fixture.origin}/`);
+      await page.locator(".session-open-action").first().click();
+      await page.waitForSelector(".persea-unified-xterm .xterm-rows");
+      await page.waitForFunction(() => document.querySelector(".persea-unified-tag")?.querySelector("[data-state='live']") !== null);
+      await control({
+        session: "ws01",
+        writeLive: "\u001b[?1000h\u001b[?1006h\r\nEdit src/app.ts:2 next\r\n",
+      });
+      await page.waitForFunction(() => (document.querySelector(".xterm-rows")?.textContent || "").includes("src/app.ts:2"));
+      await page.waitForTimeout(120);
+      await page.evaluate(() => {
+        if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+      });
+
+      const relTapPt = await page.evaluate(() => {
+        const rows = [...document.querySelectorAll(".xterm-rows > div")];
+        const rowEl = rows.find((el) => (el.textContent || "").includes("src/app.ts:2"));
+        if (!rowEl) return null;
+        const geomText = document.querySelector(".persea-unified-geometry")?.textContent || "";
+        const m = /(\d+)\s*[×x]\s*(\d+)/.exec(geomText);
+        const cols = m ? Number(m[1]) : 80;
+        const r = rowEl.getBoundingClientRect();
+        const screen = document.querySelector(".xterm-screen").getBoundingClientRect();
+        const cellW = screen.width / cols;
+        const idx = (rowEl.textContent || "").indexOf("src/app.ts:2");
+        return { x: r.left + (idx + 5) * cellW, y: r.top + r.height / 2 };
+      });
+      assert.ok(relTapPt, `${ENGINE}: missing mobile relative path row`);
+
+      // First tap verifies via /api/files/stat and opens the pill; dismiss & tap again
+      // (cached verified hit under SGR mouse tracking) to confirm ZERO leaked SGR bytes
+      // and ZERO keyboard focus when tapping a verified relative path in a TUI.
+      await page.touchscreen.tap(relTapPt.x, relTapPt.y);
+      await page.locator(".persea-unified-link-pill").waitFor({ state: "visible", timeout: 3_000 });
+      await page.locator(".persea-unified-link-pill__dismiss").click();
+      await page.locator(".persea-unified-link-pill").waitFor({ state: "hidden" });
+      await page.evaluate(() => {
+        if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+      });
+
+      const inputsBefore = (await snap()).attachments.at(-1).inputs.length;
+      await page.touchscreen.tap(relTapPt.x, relTapPt.y);
+      await page.locator(".persea-unified-link-pill").waitFor({ state: "visible", timeout: 3_000 });
+      await page.waitForTimeout(100);
+
+      const tapState = await page.evaluate(() => ({
+        pillLabel: document.querySelector(".persea-unified-link-pill__url")?.textContent || "",
+        openText: document.querySelector(".persea-unified-link-pill__open")?.textContent || "",
+        focusedHelper: Boolean(document.activeElement?.classList.contains("xterm-helper-textarea")),
+      }));
+      const sent = (await snap()).attachments.at(-1).inputs.slice(inputsBefore).join("");
+      assert.equal(tapState.pillLabel, "/srv/repo/src/app.ts:2", `${ENGINE}: mobile relative pill label mismatch`);
+      assert.equal(tapState.openText, "Preview", `${ENGINE}: mobile relative pill should offer in-place Preview`);
+      assert.equal(tapState.focusedHelper, false, `${ENGINE}: mobile relative tap must not spawn keyboard`);
+      assert.equal(sent.includes("\u001b[<"), false, `${ENGINE}: mobile relative tap under mouse tracking leaked SGR bytes`);
+
+      await page.locator(".persea-unified-link-pill__open").click();
+      await page.locator(".persea-file-drawer").waitFor({ state: "visible" });
+      await page.waitForSelector('.persea-file-drawer .persea-fb__line--target[data-line="2"]');
+
+      // Mobile handoff: inserting a review note closes the covering drawer before focusing Composer!
+      await page.locator(".persea-file-drawer .persea-fb__note-add-btn").click();
+      await page.locator(".persea-file-drawer .persea-fb__review-textarea").first().fill("Mobile note");
+      await page.locator(".persea-file-drawer .persea-fb__review-save").click();
+      await page.locator(".persea-file-drawer .persea-fb__review-insert").click();
+      await page.locator(".persea-file-drawer").waitFor({ state: "hidden" });
+      await page.locator('.persea-unified-composer-dock[data-composer="open"] textarea').waitFor({ state: "visible" });
+      const mobileActive = await page.evaluate(() => document.activeElement?.tagName === "TEXTAREA" && document.activeElement.closest(".persea-unified-composer-dock") !== null);
+      assert.equal(mobileActive, true, `${ENGINE}: mobile Insert should close drawer and focus visible Composer`);
+
+      await control({ session: "ws01", writeLive: "\u001b[?1000l\u001b[?1006l" });
+      assert.deepEqual(errors, [], `${ENGINE} mobile relative file path errors`);
+      await context.close();
+    }
+
     console.log(`FILE_BROWSER_UI_PASS (${ENGINE})`);
   } finally {
     await browser.close();

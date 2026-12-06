@@ -55,20 +55,44 @@ export function openSafeExternalUrl(rawUrl: string): Window | null {
   return window.open(safe, "_blank", "noopener,noreferrer");
 }
 
+function copyTextLegacyFallback(text: string): boolean {
+  if (typeof document === "undefined" || !document.body) return false;
+  const previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  const field = document.createElement("textarea");
+  field.value = text;
+  field.setAttribute("readonly", "");
+  field.setAttribute("aria-hidden", "true");
+  field.style.position = "fixed";
+  field.style.top = "0";
+  field.style.left = "-9999px";
+  field.style.opacity = "0";
+  document.body.append(field);
+  field.select();
+  try {
+    return typeof document.execCommand === "function" && document.execCommand("copy");
+  } catch {
+    return false;
+  } finally {
+    field.remove();
+    previousFocus?.focus?.({ preventScroll: true });
+  }
+}
+
 /**
  * Copies text strictly to the device-local clipboard (never shared clips
  * storage, because terminal URLs or paths can embed private details).
  */
 export async function copyTextDeviceLocal(text: string): Promise<boolean> {
-  if (!text || typeof navigator === "undefined" || typeof navigator.clipboard?.writeText !== "function") {
-    return false;
+  if (!text) return false;
+  if (typeof navigator !== "undefined" && typeof navigator.clipboard?.writeText === "function") {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      // Fall through to synchronous legacy copy fallback only when Async Clipboard rejects.
+    }
   }
-  try {
-    await navigator.clipboard.writeText(text);
-    return true;
-  } catch {
-    return false;
-  }
+  return copyTextLegacyFallback(text);
 }
 
 /** Copies a validated URL strictly to the device-local clipboard. */
@@ -84,6 +108,7 @@ export type TerminalLinkUIOptions = Readonly<{
   isClosed: () => boolean;
   onToast: (message: string) => void;
   onActivateLink?: (item: Readonly<{ url: string; kind: "url" | "file"; file?: FileLinkTarget }>) => boolean;
+  onPillHide?: () => void;
 }>;
 
 function normalizePresentation(input: string | LinkPresentation): Readonly<{
@@ -185,6 +210,7 @@ export class TerminalLinkUI {
 
     const onPillPointerDown = () => {
       this.pendingCompatClick = undefined;
+      this.pendingWindowClickSuppress = undefined;
     };
     const onPillClickCapture = (event: MouseEvent) => {
       const guard = this.pendingCompatClick;
@@ -229,6 +255,7 @@ export class TerminalLinkUI {
       this.hidePill();
     };
     const onDocPointerDown = (event: PointerEvent) => {
+      this.pendingWindowClickSuppress = undefined;
       if (this.pill.hidden) return;
       const target = event.target;
       if (target instanceof Node && this.pill.contains(target)) return;
@@ -334,7 +361,8 @@ export class TerminalLinkUI {
   }
 
   hidePill(): void {
-    if (!this.pill.hidden) this.pill.hidden = true;
+    const wasVisible = !this.pill.hidden;
+    if (wasVisible) this.pill.hidden = true;
     this.activePillUrl = "";
     this.activePillCopyText = "";
     this.activePillKind = "url";
@@ -342,6 +370,7 @@ export class TerminalLinkUI {
     delete this.pill.dataset.linkUrl;
     delete this.pill.dataset.linkKind;
     this.pendingCompatClick = undefined;
+    if (wasVisible) this.options.onPillHide?.();
   }
 
   hideAll(): void {

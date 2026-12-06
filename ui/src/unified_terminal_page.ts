@@ -43,6 +43,7 @@ import { DEFAULT_TERMINAL_POSITION, centersVertically, type TerminalPosition } f
 import { sessionScopeIdentity } from "./session_memory";
 import { CopyFeedback, type CopyFeedbackState } from "./copy_feedback";
 import { frozenRangeAtColumn, serializeFrozenRange, serializeFrozenScreen, type FrozenTerminalCellStyle, type FrozenTerminalPoint, type FrozenTerminalSegment, type FrozenTerminalSnapshot } from "./frozen_terminal_snapshot";
+import type { ReviewComposerStageResult } from "./file_review_notes";
 import { bindFrozenSelectionInput } from "./frozen_selection_input";
 import { extractFrozenRangeRichCopy, extractLiveSelectionRichCopy, frozenStyleKey, paletteColor, rgbColor } from "./terminal_rich_copy";
 import { TerminalHistoryBackdrop, applyFrozenCellStyle } from "./terminal_history_backdrop";
@@ -307,6 +308,17 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     startedAt: number;
     generation: number;
     selectEpoch: number;
+  }>;
+  private touchLinkCompatSuppress?: Readonly<{
+    x: number;
+    y: number;
+    expiresAt: number;
+  }>;
+  private claimedTouchEnd?: Readonly<{
+    surface: "terminal" | "reader" | "select";
+    x: number;
+    y: number;
+    expiresAt: number;
   }>;
   private lastLiveLinkKey = "";
   private lastSelectLinkKey = "";
@@ -1563,6 +1575,9 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       isClosed: () => this.closed,
       onToast: (message) => this.showToast(message),
       onActivateLink: (item) => this.activateResolvedLink(item),
+      onPillHide: () => {
+        if (!this.linkModifierHeld) this.clearLiteralLinkHighlights();
+      },
     });
     this.selectOverlay = selectOverlay;
     this.selectBody = selectBody;
@@ -7188,6 +7203,15 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     return this.readerSplit.open;
   }
 
+  /** Appends text into the pane's Composer draft without auto-sending to the PTY. */
+  stageComposerText(
+    text: string,
+    opts?: Readonly<{ focus?: boolean; beforeFocus?: () => void }>,
+  ): ReviewComposerStageResult {
+    if (this.closed || !this.composer) return "unavailable";
+    return this.composer.appendDraftText(text, opts);
+  }
+
   committedGeometry(): Readonly<{ columns: number; rows: number; committed: boolean }> {
     return Object.freeze({ columns: this.committedColumns, rows: this.committedRows, committed: this.committed });
   }
@@ -8829,9 +8853,11 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.relativeStatVerifier.cancelQueuedHovers();
   }
 
-  private clearLinkHoverVisuals(): void {
+  private clearLinkHoverVisuals(forceHighlights = false): void {
     this.cancelRelativeHover();
-    this.clearLiteralLinkHighlights();
+    if (forceHighlights || !this.linkUI.pillVisible) {
+      this.clearLiteralLinkHighlights();
+    }
     this.linkUI.hideStatus();
     delete this.shell.dataset.linkHover;
   }
@@ -8853,14 +8879,17 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.lastLinkPointer = undefined;
     this.pendingDesktopLink = undefined;
     this.pendingTouchLink = undefined;
+    this.touchLinkCompatSuppress = undefined;
+    this.claimedTouchEnd = undefined;
     this.relativeActionToken += 1;
     this.linkUI.clearWindowClickSuppression();
     this.clearLinkHoverState();
   }
 
   private clearLinkInteractions(): void {
-    this.clearHoverAndPending();
     this.linkUI.hidePill();
+    this.clearHoverAndPending();
+    this.clearLiteralLinkHighlights();
   }
 
   private osc8UriForCell(cell: unknown): string | undefined {
@@ -9083,19 +9112,20 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   }
 
   private installLinkInteractions(): void {
-    const applyHoverVisuals = (
+    const paintSurfaceLinkHighlight = (
       surface: "terminal" | "reader" | "select",
-      hit: Readonly<{ link: ResolvedTerminalLink; anchor?: LinkAnchorRect; isLiveCell?: boolean; oscSnapshotText?: string }>,
+      link: ResolvedTerminalLink,
     ): void => {
-      if (hit.link.source === "osc8") {
-        // xterm paints the native OSC 8 underline; keep our toolbar readout synchronized.
+      if (link.source === "osc8") {
         this.clearLiteralLinkHighlights();
-      } else if (surface === "terminal") {
+        return;
+      }
+      if (surface === "terminal") {
         this.activeOscLink = undefined;
         const historyRows = this.terminal.buffer.active.type === "normal" ? this.syncedBaseY : 0;
-        const historySegs = hit.link.segments.filter((s) => s.row < historyRows);
+        const historySegs = link.segments.filter((s) => s.row < historyRows);
         this.historyBackdrop.syncLinkHighlight(historySegs);
-        this.syncLiveLinkHighlight(hit.link.segments);
+        this.syncLiveLinkHighlight(link.segments);
         this.readerSplit.setLinkHighlight(undefined);
         this.syncSelectLinkHighlight(undefined);
       } else if (surface === "reader") {
@@ -9103,14 +9133,21 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
         this.historyBackdrop.syncLinkHighlight(undefined);
         this.syncLiveLinkHighlight(undefined);
         this.syncSelectLinkHighlight(undefined);
-        this.readerSplit.setLinkHighlight(hit.link.segments);
+        this.readerSplit.setLinkHighlight(link.segments);
       } else {
         this.activeOscLink = undefined;
         this.historyBackdrop.syncLinkHighlight(undefined);
         this.syncLiveLinkHighlight(undefined);
         this.readerSplit.setLinkHighlight(undefined);
-        this.syncSelectLinkHighlight(hit.link.segments);
+        this.syncSelectLinkHighlight(link.segments);
       }
+    };
+
+    const applyHoverVisuals = (
+      surface: "terminal" | "reader" | "select",
+      hit: Readonly<{ link: ResolvedTerminalLink; anchor?: LinkAnchorRect; isLiveCell?: boolean; oscSnapshotText?: string }>,
+    ): void => {
+      paintSurfaceLinkHighlight(surface, hit.link);
       this.shell.dataset.linkHover = "true";
       this.linkUI.showStatus({
         url: hit.link.url,
@@ -9206,8 +9243,8 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
 
     const onMouseDownCapture = (surface: "terminal" | "reader" | "select") => (event: MouseEvent): void => {
       if (!event.isTrusted || event.button !== 0) return;
-      this.relativeActionToken += 1;
       if (!isLinkActivationModifier(event)) return;
+      this.relativeActionToken += 1;
       if (this.closed || !this.presented) return;
       const hit = this.resolveLinkOnSurface(surface, event.clientX, event.clientY);
       if (!hit) return;
@@ -9283,9 +9320,91 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       }, event.clientX);
     };
 
+    const armTouchCompatSuppression = (x: number, y: number): void => {
+      this.touchLinkCompatSuppress = Object.freeze({
+        x,
+        y,
+        expiresAt: performance.now() + 450,
+      });
+      this.linkUI.suppressNextWindowClick(450);
+    };
+
+    const onSurfaceTouchEnd = (surface: "terminal" | "reader" | "select") => (event: TouchEvent): void => {
+      if (!event.isTrusted || this.closed || !this.presented) return;
+      if (event.touches.length !== 0 || event.changedTouches.length !== 1) return;
+      const touch = event.changedTouches[0];
+      if (!touch) return;
+      const now = performance.now();
+
+      // Path A: Chromium/WebKit dispatched `pointerup` BEFORE `touchend` and
+      // already claimed the touch link tap. Cancel `touchend` here so no
+      // compatibility mousemove/mousedown/mouseup/click reaches xterm.
+      const claimed = this.claimedTouchEnd;
+      if (claimed) {
+        this.claimedTouchEnd = undefined;
+        if (
+          claimed.surface === surface
+          && now <= claimed.expiresAt
+          && Math.hypot(touch.clientX - claimed.x, touch.clientY - claimed.y) <= 24
+        ) {
+          if (event.cancelable) event.preventDefault();
+          armTouchCompatSuppression(touch.clientX, touch.clientY);
+          return;
+        }
+      }
+
+      // Path B: Engine dispatched `touchend` BEFORE `pointerup` (classic iOS WebKit).
+      const pending = this.pendingTouchLink;
+      if (!pending || pending.surface !== surface) return;
+      if (
+        pending.generation !== this.generation
+        || pending.selectEpoch !== this.selectEpoch
+        || (surface === "terminal" && this.selectMode)
+      ) return;
+      if (
+        event.timeStamp - pending.startedAt > TERMINAL_LONG_PRESS_MS
+        || Math.hypot(touch.clientX - pending.startX, touch.clientY - pending.startY) > TERMINAL_LONG_PRESS_MOVE_PX
+      ) return;
+      const current = this.resolveLinkOnSurface(surface, touch.clientX, touch.clientY);
+      if (!current || current.link.url !== pending.url) return;
+      if (current.link.relative && current.link.file?.realm) {
+        const freshBase = Date.now() - this.panePathUpdatedAtMs < PANE_PATH_ACTIVATION_MAX_AGE_MS;
+        const cached = this.relativeStatVerifier.peek(current.link.file.realm, current.link.file.path);
+        const verifiedHit = freshBase && cached !== undefined && statMatchesTarget(cached, current.link.file.expectDir);
+        const verifiedMiss = freshBase && cached !== undefined && !verifiedHit;
+        if (verifiedMiss) return;
+        // Under live mouse tracking, never swallow a tap on an unverified
+        // relative-path candidate whose stat has not resolved positively yet.
+        if (surface === "terminal" && current.isLiveCell && this.terminal.modes.mouseTrackingMode !== "none" && !verifiedHit) {
+          return;
+        }
+      }
+      if (event.cancelable) event.preventDefault();
+      armTouchCompatSuppression(touch.clientX, touch.clientY);
+    };
+
+    const onSurfaceTouchCompatMouse = (event: MouseEvent): void => {
+      const guard = this.touchLinkCompatSuppress;
+      if (!guard) return;
+      if (performance.now() > guard.expiresAt) {
+        this.touchLinkCompatSuppress = undefined;
+        return;
+      }
+      if (Math.hypot(event.clientX - guard.x, event.clientY - guard.y) > 24) return;
+      event.preventDefault();
+      event.stopPropagation();
+      event.stopImmediatePropagation();
+    };
+
     const onTouchPointerDown = (surface: "terminal" | "reader" | "select") => (event: PointerEvent): void => {
-      if (!event.isTrusted || event.pointerType !== "touch") return;
+      if (!event.isTrusted) return;
+      // A fresh pointer sequence always retires any previous tap's compat
+      // suppression and cancels any superseded in-flight relative verification
+      // without being self-canceled by a touch tap's own compatibility mousedown.
+      this.touchLinkCompatSuppress = undefined;
+      this.claimedTouchEnd = undefined;
       this.relativeActionToken += 1;
+      if (event.pointerType !== "touch") return;
       if (!event.isPrimary) {
         this.pendingTouchLink = undefined;
         return;
@@ -9296,11 +9415,23 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
         this.pendingTouchLink = undefined;
         return;
       }
-      // Give live mouse-reporting TUIs their ordinary finger taps; history,
-      // Reader Split, and Frozen Select still expose the tap action pill.
-      if (surface === "terminal" && hit.isLiveCell && this.terminal.modes.mouseTrackingMode !== "none") {
-        this.pendingTouchLink = undefined;
-        return;
+      // On touchscreens there is no Cmd/Ctrl click modifier, so tapping directly
+      // on a resolved URL, OSC 8 link, or verified file path opens the
+      // non-destructive action pill even inside mouse-tracking TUIs (Claude Code,
+      // Codex, Antigravity, tmux mouse mode). Taps on non-link cells still pass
+      // through untouched.
+      if (hit.link.relative && hit.link.file?.realm) {
+        const freshBase = Date.now() - this.panePathUpdatedAtMs < PANE_PATH_ACTIVATION_MAX_AGE_MS;
+        const cached = this.relativeStatVerifier.peek(hit.link.file.realm, hit.link.file.path);
+        if (freshBase && cached !== undefined && !statMatchesTarget(cached, hit.link.file.expectDir)) {
+          this.pendingTouchLink = undefined;
+          return;
+        }
+        // Pre-warm /api/file-stat during the finger-down dwell so the action
+        // pill can open synchronously on finger lift.
+        if (freshBase && cached === undefined) {
+          void this.relativeStatVerifier.verify(hit.link.file.realm, hit.link.file.path, { priority: "action" });
+        }
       }
       this.pendingTouchLink = Object.freeze({
         pointerId: event.pointerId,
@@ -9317,7 +9448,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     const onWindowPointerMove = (event: PointerEvent): void => {
       const pending = this.pendingTouchLink;
       if (!pending || event.pointerId !== pending.pointerId) return;
-      if (Math.hypot(event.clientX - pending.startX, event.clientY - pending.startY) > 10) {
+      if (Math.hypot(event.clientX - pending.startX, event.clientY - pending.startY) > TERMINAL_LONG_PRESS_MOVE_PX) {
         this.pendingTouchLink = undefined;
       }
     };
@@ -9332,18 +9463,31 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
         || !this.presented
         || pending.generation !== this.generation
         || pending.selectEpoch !== this.selectEpoch
-        || event.timeStamp - pending.startedAt > 400
-        || Math.hypot(event.clientX - pending.startX, event.clientY - pending.startY) > 10
+        || event.timeStamp - pending.startedAt > TERMINAL_LONG_PRESS_MS
+        || Math.hypot(event.clientX - pending.startX, event.clientY - pending.startY) > TERMINAL_LONG_PRESS_MOVE_PX
       ) return;
       if (pending.surface === "terminal" && this.selectMode) return;
       const current = this.resolveLinkOnSurface(pending.surface, event.clientX, event.clientY);
       if (!current || current.link.url !== pending.url) return;
       const anchorPt = Object.freeze({ x: event.clientX, y: event.clientY });
+      const claimTouchRelease = (): void => {
+        this.claimedTouchEnd = Object.freeze({
+          surface: pending.surface,
+          x: event.clientX,
+          y: event.clientY,
+          expiresAt: performance.now() + 450,
+        });
+        armTouchCompatSuppression(event.clientX, event.clientY);
+      };
       if (current.link.relative && current.link.file?.realm) {
         const cached = this.relativeStatVerifier.peek(current.link.file.realm, current.link.file.path);
         const freshBase = Date.now() - this.panePathUpdatedAtMs < PANE_PATH_ACTIVATION_MAX_AGE_MS;
-        if (freshBase && cached !== undefined && statMatchesTarget(cached, current.link.file.expectDir)) {
+        const verifiedHit = freshBase && cached !== undefined && statMatchesTarget(cached, current.link.file.expectDir);
+        const verifiedMiss = freshBase && cached !== undefined && !verifiedHit;
+        if (verifiedHit) {
+          claimTouchRelease();
           this.relativeActionToken += 1;
+          paintSurfaceLinkHighlight(pending.surface, current.link);
           this.linkUI.showPill({
             url: current.link.url,
             label: current.link.raw,
@@ -9353,12 +9497,29 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
           }, anchorPt);
           return;
         }
+        if (verifiedMiss) return;
+        const liveMouseTracking = pending.surface === "terminal"
+          && current.isLiveCell === true
+          && this.terminal.modes.mouseTrackingMode !== "none";
+        // Under active mouse tracking, let an unverified relative-path candidate
+        // pass through as an ordinary TUI tap (while still verifying asynchronously
+        // so a verified file opens cleanly without eating non-file taps).
+        if (!liveMouseTracking) {
+          claimTouchRelease();
+        }
         const token = ++this.relativeActionToken;
         const gen = this.generation;
         const selEpoch = this.selectEpoch;
+        const surface = pending.surface;
+        const expectedUrl = current.link.url;
+        const expectedRaw = current.link.raw;
         void this.verifyAndResolveRelativeLink(current.link, true).then((outcome) => {
           if (this.closed || !this.presented || token !== this.relativeActionToken || gen !== this.generation || selEpoch !== this.selectEpoch) return;
           if (outcome.kind !== "ok") return;
+          // Re-verify the terminal cell was not repainted to unrelated text while stat was in flight.
+          const latest = this.resolveLinkOnSurface(surface, anchorPt.x, anchorPt.y);
+          if (!latest || (latest.link.url !== expectedUrl && latest.link.raw !== expectedRaw)) return;
+          paintSurfaceLinkHighlight(surface, latest.link);
           this.linkUI.showPill({
             url: outcome.resolved.url,
             label: outcome.resolved.raw,
@@ -9369,7 +9530,9 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
         });
         return;
       }
+      claimTouchRelease();
       this.relativeActionToken += 1;
+      paintSurfaceLinkHighlight(pending.surface, current.link);
       this.linkUI.showPill({
         url: current.link.url,
         label: current.link.raw,
@@ -9400,25 +9563,40 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     const onTerminalTouchDown = onTouchPointerDown("terminal");
     const onReaderTouchDown = onTouchPointerDown("reader");
     const onSelectTouchDown = onTouchPointerDown("select");
+    const onTerminalTouchEnd = onSurfaceTouchEnd("terminal");
+    const onReaderTouchEnd = onSurfaceTouchEnd("reader");
+    const onSelectTouchEnd = onSurfaceTouchEnd("select");
     const onWindowBlur = () => this.clearHoverAndPending();
     const onVisibility = () => { if (document.hidden) this.clearHoverAndPending(); };
 
+    this.viewport.addEventListener("mousemove", onSurfaceTouchCompatMouse, true);
     this.viewport.addEventListener("mousemove", onTerminalHover);
     this.viewport.addEventListener("mouseleave", onSurfaceLeave);
+    this.viewport.addEventListener("mousedown", onSurfaceTouchCompatMouse, true);
+    this.viewport.addEventListener("mouseup", onSurfaceTouchCompatMouse, true);
     this.viewport.addEventListener("mousedown", onTerminalMouseDown, true);
     this.viewport.addEventListener("pointerdown", onTerminalTouchDown, true);
+    this.viewport.addEventListener("touchend", onTerminalTouchEnd, { passive: false, capture: true });
     this.viewport.addEventListener("scroll", onSurfaceScroll, { passive: true });
 
+    this.readerSplit.scroller.addEventListener("mousemove", onSurfaceTouchCompatMouse, true);
     this.readerSplit.scroller.addEventListener("mousemove", onReaderHover);
     this.readerSplit.scroller.addEventListener("mouseleave", onSurfaceLeave);
+    this.readerSplit.scroller.addEventListener("mousedown", onSurfaceTouchCompatMouse, true);
+    this.readerSplit.scroller.addEventListener("mouseup", onSurfaceTouchCompatMouse, true);
     this.readerSplit.scroller.addEventListener("mousedown", onReaderMouseDown, true);
     this.readerSplit.scroller.addEventListener("pointerdown", onReaderTouchDown, true);
+    this.readerSplit.scroller.addEventListener("touchend", onReaderTouchEnd, { passive: false, capture: true });
     this.readerSplit.scroller.addEventListener("scroll", onSurfaceScroll, { passive: true });
 
+    this.selectBody.addEventListener("mousemove", onSurfaceTouchCompatMouse, true);
     this.selectBody.addEventListener("mousemove", onSelectHover);
     this.selectBody.addEventListener("mouseleave", onSurfaceLeave);
+    this.selectBody.addEventListener("mousedown", onSurfaceTouchCompatMouse, true);
+    this.selectBody.addEventListener("mouseup", onSurfaceTouchCompatMouse, true);
     this.selectBody.addEventListener("mousedown", onSelectMouseDown, true);
     this.selectBody.addEventListener("pointerdown", onSelectTouchDown, true);
+    this.selectBody.addEventListener("touchend", onSelectTouchEnd, { passive: false, capture: true });
     this.selectBody.addEventListener("scroll", onSurfaceScroll, { passive: true });
 
     window.addEventListener("mousemove", onWindowMouseMoveCapture, true);
@@ -9432,20 +9610,32 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     document.addEventListener("visibilitychange", onVisibility);
 
     this.cleanupListeners.push(
+      () => this.viewport.removeEventListener("mousemove", onSurfaceTouchCompatMouse, true),
       () => this.viewport.removeEventListener("mousemove", onTerminalHover),
       () => this.viewport.removeEventListener("mouseleave", onSurfaceLeave),
+      () => this.viewport.removeEventListener("mousedown", onSurfaceTouchCompatMouse, true),
+      () => this.viewport.removeEventListener("mouseup", onSurfaceTouchCompatMouse, true),
       () => this.viewport.removeEventListener("mousedown", onTerminalMouseDown, true),
       () => this.viewport.removeEventListener("pointerdown", onTerminalTouchDown, true),
+      () => this.viewport.removeEventListener("touchend", onTerminalTouchEnd, true),
       () => this.viewport.removeEventListener("scroll", onSurfaceScroll),
+      () => this.readerSplit.scroller.removeEventListener("mousemove", onSurfaceTouchCompatMouse, true),
       () => this.readerSplit.scroller.removeEventListener("mousemove", onReaderHover),
       () => this.readerSplit.scroller.removeEventListener("mouseleave", onSurfaceLeave),
+      () => this.readerSplit.scroller.removeEventListener("mousedown", onSurfaceTouchCompatMouse, true),
+      () => this.readerSplit.scroller.removeEventListener("mouseup", onSurfaceTouchCompatMouse, true),
       () => this.readerSplit.scroller.removeEventListener("mousedown", onReaderMouseDown, true),
       () => this.readerSplit.scroller.removeEventListener("pointerdown", onReaderTouchDown, true),
+      () => this.readerSplit.scroller.removeEventListener("touchend", onReaderTouchEnd, true),
       () => this.readerSplit.scroller.removeEventListener("scroll", onSurfaceScroll),
+      () => this.selectBody.removeEventListener("mousemove", onSurfaceTouchCompatMouse, true),
       () => this.selectBody.removeEventListener("mousemove", onSelectHover),
       () => this.selectBody.removeEventListener("mouseleave", onSurfaceLeave),
+      () => this.selectBody.removeEventListener("mousedown", onSurfaceTouchCompatMouse, true),
+      () => this.selectBody.removeEventListener("mouseup", onSurfaceTouchCompatMouse, true),
       () => this.selectBody.removeEventListener("mousedown", onSelectMouseDown, true),
       () => this.selectBody.removeEventListener("pointerdown", onSelectTouchDown, true),
+      () => this.selectBody.removeEventListener("touchend", onSelectTouchEnd, true),
       () => this.selectBody.removeEventListener("scroll", onSurfaceScroll),
       () => window.removeEventListener("mousemove", onWindowMouseMoveCapture, true),
       () => window.removeEventListener("mouseup", onWindowMouseUpCapture, true),
