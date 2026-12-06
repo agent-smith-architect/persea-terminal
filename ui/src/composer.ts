@@ -1,4 +1,3 @@
-import { MAX_INPUT_BYTES } from "./attachment_protocol";
 import {
   ATTACHMENT_LIMIT_REASON,
   ImageStagingError,
@@ -105,6 +104,9 @@ type StoredDraft = Readonly<{
 }>;
 
 const DRAFT_STORAGE_PREFIX = "persea-terminal.composer.draft.v1.";
+// Must match attachment_protocol.MAX_INPUT_BYTES (kept local so Composer stays
+// CSS-free for standalone esbuild test harnesses).
+const MAX_COMPOSER_INPUT_BYTES = 262_144;
 const MAX_STORED_BYTES = 128 * 1024;
 const MAX_STORED_AGE_MS = 24 * 60 * 60 * 1000;
 const SAVE_DEBOUNCE_MS = 400;
@@ -547,7 +549,7 @@ export class Composer {
     const normalizedCombined = normalizeComposedText(combinedSerialized);
     const framedBytes = new TextEncoder().encode(normalizedCombined.replace(/\r?\n/g, "\r")).byteLength
       + (availability.bracketedPasteMode ? 12 : 0);
-    if (framedBytes > MAX_INPUT_BYTES) {
+    if (framedBytes > MAX_COMPOSER_INPUT_BYTES) {
       return "too_large";
     }
 
