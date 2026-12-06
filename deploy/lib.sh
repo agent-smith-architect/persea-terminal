@@ -66,6 +66,7 @@ PERSEA_INSTALL_ROOT=/opt/persea-terminal
 PERSEA_STATE_ROOT=/var/lib/persea-terminal
 PERSEA_EVIDENCE_ROOT=/var/lib/persea-terminal-deployments
 PERSEA_IMAGE_STAGING_ROOT_DEFAULT=/var/lib/persea-terminal-staging
+PERSEA_REVIEW_ROOT_DEFAULT=/var/lib/persea-terminal-reviews
 PERSEA_UNIT_ROOT=/etc/systemd/system
 PERSEA_PROBE_HELPER=libexec/probe-unix.py
 
@@ -279,6 +280,30 @@ if not root:
     root = parents.pop() if parents else sys.argv[2]
 if not root.startswith("/") or root == "/" or root.endswith("/"):
     raise SystemExit("invalid image staging root")
+print(root)
+PY
+}
+
+persea_release_review_root() {
+  local release=$1
+  [[ -f $release/config/front.json ]] || persea_die "release front config missing: $release"
+  python3 - "$release/config/front.json" "$PERSEA_REVIEW_ROOT_DEFAULT" "$release"/config/broker-*.json <<'PY'
+import json, os, sys
+front = json.load(open(sys.argv[1], encoding="utf-8"))
+root = front.get("review_root")
+if not root:
+    parents = set()
+    for path in sys.argv[3:]:
+        if not os.path.isfile(path):
+            continue
+        review_dir = json.load(open(path, encoding="utf-8")).get("review_dir")
+        if review_dir is not None:
+            parents.add(os.path.dirname(review_dir))
+    if len(parents) > 1:
+        raise SystemExit("ambiguous review root across broker configs")
+    root = parents.pop() if parents else sys.argv[2]
+if not root.startswith("/") or root == "/" or root.endswith("/"):
+    raise SystemExit("invalid review root")
 print(root)
 PY
 }

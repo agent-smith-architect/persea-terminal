@@ -21,11 +21,23 @@ import {
 } from "../src/file_review_notes";
 import { clampDrawerWidthPct, DRAWER_DEFAULT_WIDTH_PCT, parseDrawerPrefs } from "../src/file_preview_drawer";
 import {
+  computeChunkHighlightStates,
+  detectHighlightLanguage,
   detectSyntaxLanguage,
+  highlightLanguageLabel,
   INITIAL_HIGHLIGHT_STATE,
   syntaxLanguageLabel,
+  toFastSyntaxLanguage,
   tokenizeLine,
 } from "../src/syntax_highlight";
+import { resolveSyntaxWorkerURL } from "../src/syntax_worker_client";
+import {
+  extractRawSourceSpan,
+  formatAgentHandoffMarkdown,
+  formatDiskStateBadge,
+  sha256HexUtf8,
+  type HostReviewThread,
+} from "../src/file_review_host";
 
 function assertEqual<T>(actual: T, expected: T, message?: string): void {
   if (actual !== expected) throw new Error(message ?? `expected ${JSON.stringify(expected)}, got ${JSON.stringify(actual)}`);
@@ -446,4 +458,139 @@ assertDeepEqual(
   assertEqual(store.list("local", "/srv/repo/README.md").length, 0);
 }
 
-console.log("FILE_BROWSER_UNIT_PASS");
+// 7. Expanded syntax detection, chunk highlight state tracking & same-origin worker URL guard
+assertEqual(detectHighlightLanguage("Cargo.toml"), "ini");
+assertEqual(highlightLanguageLabel("ini", "Cargo.toml"), "TOML");
+assertEqual(detectHighlightLanguage("CMakeLists.txt"), "cmake");
+assertEqual(detectHighlightLanguage("main.kt"), "kotlin");
+assertEqual(detectHighlightLanguage("tool", "#!/usr/bin/env python3\nprint(1)\n"), "python");
+assertEqual(detectHighlightLanguage("tool", "plain text", "rust"), "rust");
+assertEqual(detectHighlightLanguage("tool", "plain text", "../evil"), undefined);
+assertEqual(toFastSyntaxLanguage("typescript"), "ts");
+assertEqual(toFastSyntaxLanguage("kotlin"), undefined);
+
+{
+  // Multiline block comment state must propagate cleanly across chunk boundaries.
+  const lines = [
+    "const a = 1;",
+    "/* start comment",
+    "still inside comment",
+    "still inside comment 2",
+    "end comment */",
+    "const b = 2;",
+  ];
+  const states = computeChunkHighlightStates(lines, "ts", 2);
+  assertEqual(states.length, 3);
+  assertEqual(states[0]!.inBlockComment, false);
+  assertEqual(states[1]!.inBlockComment, true, "chunk 1 starts inside multiline block comment");
+  assertEqual(states[2]!.inBlockComment, true, "chunk 2 still starts inside multiline block comment");
+  const afterClose = tokenizeLine(lines[4]!, "ts", states[2]!);
+  assertEqual(afterClose.nextState.inBlockComment, false);
+}
+
+assertEqual(resolveSyntaxWorkerURL("/syntax-worker.js?v=abc", "https://terminal.example/file"), "/syntax-worker.js?v=abc");
+assertEqual(resolveSyntaxWorkerURL("https://evil.example/syntax-worker.js", "https://terminal.example/file"), undefined);
+assertEqual(resolveSyntaxWorkerURL("/other.js", "https://terminal.example/file"), undefined);
+assertEqual(resolveSyntaxWorkerURL("", "https://terminal.example/file"), undefined);
+
+// 8. Host Review v2: UTF-8 exact byte-span mapping, SHA-256, disk state badges & handoff Markdown
+async function runAsyncReviewV2Tests(): Promise<void> {
+  // Verify SHA-256 against known OpenSSL digests for empty string and UTF-8 multibyte text ("héllo").
+  assertEqual(await sha256HexUtf8(""), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+  assertEqual(await sha256HexUtf8("héllo"), "3c48591d8d098a4538f5e013dfcf406e948eac4d3277b10bf614e295d6068179");
+
+  // Multibyte UTF-8 + CRLF exact byte offsets
+  const utf8Src = "const café = 1;\r\nconst alpha = 10;\r\nconst alpha = 20;\r\n";
+  const baseSha = await sha256HexUtf8(utf8Src);
+  const exactRes = extractRawSourceSpan(
+    utf8Src,
+    { kind: "quote", exact: "alpha", prefix: "const ", suffix: " = 20;", startLine: 3, endLine: 3 },
+    baseSha,
+    "code",
+  );
+  assertOk(exactRes, "expected exact UTF-8 source span");
+  assertEqual(exactRes!.expandedToRawLines, false);
+  const rawBytes = new TextEncoder().encode(utf8Src);
+  const sliced = new TextDecoder().decode(rawBytes.slice(exactRes!.span.start_byte, exactRes!.span.end_byte));
+  assertEqual(sliced, "alpha", "byte offsets must slice exact UTF-8 passage after multibyte char");
+  assertEqual(exactRes!.span.line_start, 3);
+  assertEqual(exactRes!.span.line_end, 3);
+
+  // Rendered Markdown selection crossing formatting (`**strict** mode`) expands cleanly to raw lines
+  const mdSrc = "# Spec\n\nAlways enable **strict** mode here.\n";
+  const mdSha = await sha256HexUtf8(mdSrc);
+  const mdRes = extractRawSourceSpan(
+    mdSrc,
+    { kind: "quote", exact: "enable strict mode", startLine: 3, endLine: 3 },
+    mdSha,
+    "markdown",
+  );
+  assertOk(mdRes, "rendered Markdown crossing formatting should expand to raw lines");
+  assertEqual(mdRes!.expandedToRawLines, true);
+  assertEqual(mdRes!.span.original_text, "Always enable **strict** mode here.");
+  assertEqual(mdRes!.span.line_start, 3);
+  assertEqual(mdRes!.span.line_end, 3);
+
+  // Disk-state badge labels
+  assertDeepEqual(formatDiskStateBadge("applied_exact"), { label: "Matches disk", tone: "ok" });
+  assertDeepEqual(formatDiskStateBadge("likely_applied"), { label: "Likely on disk", tone: "ok" });
+  assertDeepEqual(formatDiskStateBadge("file_changed"), { label: "File changed", tone: "warn" });
+  assertEqual(formatDiskStateBadge("unchanged"), undefined);
+
+  // Agent handoff Markdown includes POSIX single-quoted CLI commands, editable source path, & replies
+  const thread: HostReviewThread = {
+    id: "t1",
+    kind: "suggestion",
+    status: "open",
+    created_by: { actor_type: "operator", actor_id: "op" },
+    created_at: "2026-12-06T12:00:00Z",
+    updated_at: "2026-12-06T12:00:00Z",
+    anchor: { kind: "lines", start_line: 3, end_line: 3 },
+    source_span: {
+      base_sha256: baseSha,
+      start_byte: 0,
+      end_byte: 4,
+      original_text: "50ms",
+      line_start: 3,
+      line_end: 3,
+    },
+    comment: "Tighten target",
+    suggestion: "25ms",
+    replies: [{ id: "r1", author: { actor_type: "agent", actor_id: "uid:42002", display_name: "codex" }, body: "Applied", created_at: "2026-12-06T12:01:00Z" }],
+    disk_state: "unchanged",
+  };
+  const trickyPath = "/srv/repo/plan_$(id)_$HOME.md";
+  const handoff = formatAgentHandoffMarkdown(trickyPath, "local", [thread], {
+    reviewMdPath: "/var/lib/persea-terminal-reviews/local/docs/abc.review.md",
+  });
+  assertOk(handoff.includes(`Editable source file:** \`${trickyPath}\``), "handoff must name editable source file");
+  assertOk(handoff.includes(`--path '${trickyPath}'`), "handoff CLI path must use POSIX single quotes to block shell expansion");
+  assertOk(handoff.includes("--thread 't1'"), "single-thread handoff should prefill single-quoted thread id");
+  assertOk(handoff.includes("{~~50ms~>25ms~~}"), "v2 handoff must include line-anchored suggestion via source_span.original_text");
+  assertOk(handoff.includes("codex (uid:42002): Applied"), "v2 handoff must include verified agent ID alongside display_name");
+  assertOk(handoff.includes("Generated summary (read-only)"), "handoff should label review.md read-only");
+
+  // Regression: rendered Markdown `**one** two` on L1 must NOT bind to literal `one two` on L3!
+  const paraMd = "**one** two\n\nliteral one two here\n";
+  const paraSha = await sha256HexUtf8(paraMd);
+  const paraRes = extractRawSourceSpan(
+    paraMd,
+    { kind: "quote", exact: "one two", startLine: 1, endLine: 1 },
+    paraSha,
+    "markdown",
+  );
+  assertOk(paraRes, "expected raw-line expansion on L1");
+  assertEqual(paraRes!.expandedToRawLines, true, "formatted L1 must expand to L1 raw line instead of binding L3");
+  assertEqual(paraRes!.span.line_start, 1);
+  assertEqual(paraRes!.span.original_text, "**one** two");
+
+  // Regression: BOM byteOffsetBase shifts exact byte offsets by 3 bytes!
+  const bomRes = extractRawSourceSpan("alpha\n", { kind: "quote", exact: "alpha", startLine: 1, endLine: 1 }, paraSha, "code", 3);
+  assertOk(bomRes, "expected BOM-shifted span");
+  assertEqual(bomRes!.span.start_byte, 3);
+  assertEqual(bomRes!.span.end_byte, 8);
+}
+
+void runAsyncReviewV2Tests().then(() => {
+  console.log("FILE_BROWSER_UNIT_PASS");
+});

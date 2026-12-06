@@ -374,6 +374,84 @@ func (s *Server) getFileList(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(buf.Bytes())
 }
 
+func validSyntaxLangHeader(lang string) bool {
+	if lang == "" || len(lang) > 32 {
+		return false
+	}
+	for i := 0; i < len(lang); i++ {
+		c := lang[i]
+		if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-') {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *Server) getFileDetect(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	if _, ok := s.preferencesIdentity(w, r); !ok {
+		return
+	}
+	if !requireSameOriginFetchSite(w, r) {
+		return
+	}
+	if !singleAllowedQuery(r, map[string]bool{"realm": true, "path": true}) {
+		writeFileAPIError(w, proto.FileErrorInvalidPath)
+		return
+	}
+	realm, ok := s.fileBrowserRealmByName(r.URL.Query().Get("realm"))
+	if !ok {
+		writeFileAPIError(w, proto.FileErrorDisabled)
+		return
+	}
+	reqPath := r.URL.Query().Get("path")
+	if reqPath == "" {
+		writeFileAPIError(w, proto.FileErrorInvalidPath)
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), fileBrowserRPCTimeout)
+	defer cancel()
+	conn, err := s.dialFileBroker(ctx, realm, proto.Control{Type: proto.ControlFileDetect, FilePath: reqPath})
+	if err != nil {
+		writeFileAPIError(w, proto.FileErrorIO)
+		return
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(fileBrowserRPCTimeout))
+	frame, err := proto.ReadFrame(conn)
+	if err != nil || frame.Type != proto.FrameControl {
+		writeFileAPIError(w, proto.FileErrorIO)
+		return
+	}
+	ctrl, err := proto.DecodeControl(frame.Payload)
+	if err != nil {
+		writeFileAPIError(w, proto.FileErrorIO)
+		return
+	}
+	if ctrl.Type == proto.ControlFileError {
+		writeFileAPIError(w, ctrl.Code)
+		return
+	}
+	if ctrl.Type != proto.ControlFileDetectResult {
+		writeFileAPIError(w, proto.FileErrorIO)
+		return
+	}
+	lang := ""
+	if validSyntaxLangHeader(ctrl.SyntaxLanguage) {
+		lang = ctrl.SyntaxLanguage
+	}
+	source := ""
+	if ctrl.DetectSource == "fast" || ctrl.DetectSource == "magika" {
+		source = ctrl.DetectSource
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"syntax_language": lang,
+		"source":          source,
+	})
+}
+
 func (s *Server) getFileRaw(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
@@ -489,6 +567,12 @@ func (s *Server) getFileRaw(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Persea-File-Total-Bytes", strconv.FormatInt(meta.TotalBytes, 10))
 	w.Header().Set("X-Persea-File-Truncated", strconv.FormatBool(meta.Truncated))
 	w.Header().Set("X-Persea-File-Binary", strconv.FormatBool(meta.IsBinary))
+	if validSyntaxLangHeader(meta.SyntaxLanguage) {
+		w.Header().Set("X-Persea-File-Syntax-Lang", meta.SyntaxLanguage)
+	}
+	if meta.DetectAvailable {
+		w.Header().Set("X-Persea-File-Detect-Available", "true")
+	}
 
 	fullFile := !meta.Truncated && offset == 0 && limit == 0
 	if download {

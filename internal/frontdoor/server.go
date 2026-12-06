@@ -83,7 +83,7 @@ const BrokerWriteTimeout = 2 * time.Second
 // shell: a manifest and three icons, all REGULAR files in the release, all
 // hash-covered by the release MANIFEST. A release is judged by its own
 // binary, so an older release keeps its own (shorter) list.
-var requiredBundleFiles = []string{"index.html", "app.js", "liveness-worker.js", "app.css", "xterm.css", "manifest.webmanifest", "icon-192.png", "icon-512.png", "apple-touch-icon.png"}
+var requiredBundleFiles = []string{"index.html", "app.js", "liveness-worker.js", "syntax-worker.js", "app.css", "xterm.css", "manifest.webmanifest", "icon-192.png", "icon-512.png", "apple-touch-icon.png"}
 
 // Go has no built-in media type for .webmanifest, and an unmapped extension is
 // content-sniffed — a JSON manifest would be served as text/plain. Registering
@@ -544,6 +544,10 @@ func (s *Server) handler() http.Handler {
 	mux.HandleFunc("GET /api/files/stat", s.getFileStat)
 	mux.HandleFunc("GET /api/files/list", s.getFileList)
 	mux.HandleFunc("GET /api/files/raw", s.getFileRaw)
+	mux.HandleFunc("GET /api/files/detect", s.getFileDetect)
+	mux.HandleFunc("GET /api/files/reviews", s.getFileReviews)
+	mux.HandleFunc("GET /api/files/reviews/list", s.listFileReviews)
+	mux.HandleFunc("POST /api/files/reviews/mutate", s.mutateFileReviews)
 	mux.HandleFunc("GET /api/keyboard-preferences", s.getKeyboardPreferences)
 	mux.HandleFunc("PUT /api/keyboard-preferences", s.putKeyboardPreferences)
 	mux.HandleFunc("GET /api/dashboard-preferences", s.dashboardPreferencesAPI)
@@ -614,6 +618,10 @@ func (s *Server) index(w http.ResponseWriter, r *http.Request) {
 	}
 	if fbRealms := s.fileBrowserRealms(); len(fbRealms) > 0 {
 		metaTag := []byte(`<meta name="persea-file-browser-realms" content="` + html.EscapeString(strings.Join(fbRealms, ",")) + `">`)
+		body = bytes.Replace(body, []byte("</head>"), append(metaTag, []byte("</head>")...), 1)
+	}
+	if revRealms := s.reviewRealms(); len(revRealms) > 0 {
+		metaTag := []byte(`<meta name="persea-review-realms" content="` + html.EscapeString(strings.Join(revRealms, ",")) + `">`)
 		body = bytes.Replace(body, []byte("</head>"), append(metaTag, []byte("</head>")...), 1)
 	}
 	csp := strings.Replace(baseContentSecurityPolicy, "style-src 'self'", "style-src 'self' 'nonce-"+nonce+"'", 1)

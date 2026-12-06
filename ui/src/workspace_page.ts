@@ -937,6 +937,7 @@ export class WorkspacePage {
   private readonly preferences: OperatorPreferencesService;
   private filePreviewUrl?: string;
   private fileBrowserRealms: readonly string[] = Object.freeze([]);
+  private reviewRealms: readonly string[] = Object.freeze([]);
   private fileDrawer?: FilePreviewDrawer;
   private filesButton?: HTMLButtonElement;
   private usageGauge?: UsageGaugeWidget;
@@ -995,6 +996,7 @@ export class WorkspacePage {
     const caps = readDocumentCapabilities(options.win.document);
     this.filePreviewUrl = caps.filePreviewUrl;
     this.fileBrowserRealms = caps.fileBrowserRealms;
+    this.reviewRealms = caps.reviewRealms;
   }
 
   private isScratch(): boolean {
@@ -5399,6 +5401,7 @@ export class WorkspacePage {
       };
       this.fileDrawer = new FilePreviewDrawer({
         realms: this.fileBrowserRealms,
+        reviewRealms: this.reviewRealms,
         win: this.win,
         topAnchor: () => this.root.querySelector<HTMLElement>(".ws-workspace-header"),
         onOpenChange: (open) => {

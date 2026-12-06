@@ -976,6 +976,206 @@ func runAgentCommand(args []string, stdout, stderr io.Writer) error {
 			return fmt.Errorf("unknown clipboard action %q (use list or add)", action)
 		}
 
+	case "review":
+		action := "list"
+		rvArgs := subArgs
+		if len(subArgs) > 0 && !strings.HasPrefix(subArgs[0], "-") {
+			action = subArgs[0]
+			rvArgs = subArgs[1:]
+		}
+		switch action {
+		case "list":
+			fs := flag.NewFlagSet("review list", flag.ContinueOnError)
+			fs.SetOutput(stderr)
+			realm := fs.String("realm", "", "filter to one realm")
+			forPath := fs.String("for", "", "filter to one absolute file path")
+			pathFlag := fs.String("path", "", "alias for --for")
+			openOnly := fs.Bool("open", false, "only files with open review threads")
+			subJSON := fs.Bool("json", *jsonOut, "output raw JSON")
+			if err := fs.Parse(rvArgs); err != nil {
+				return err
+			}
+			targetPath := *forPath
+			if targetPath == "" {
+				targetPath = *pathFlag
+			}
+			q := url.Values{}
+			if *realm != "" {
+				q.Set("realm", *realm)
+			}
+			if targetPath != "" {
+				q.Set("path", targetPath)
+			}
+			if *openOnly {
+				q.Set("open", "1")
+			}
+			endpoint := "/api/agent/v1/reviews"
+			if encoded := q.Encode(); encoded != "" {
+				endpoint += "?" + encoded
+			}
+			status, body, err := client.do(ctx, http.MethodGet, endpoint, nil, nil)
+			if err != nil {
+				return err
+			}
+			if status != http.StatusOK {
+				return fmt.Errorf("review list failed (HTTP %d): %s", status, strings.TrimSpace(string(body)))
+			}
+			if *subJSON {
+				_, _ = stdout.Write(body)
+				return nil
+			}
+			var res struct {
+				Items []struct {
+					Realm         string `json:"realm"`
+					CanonicalPath string `json:"canonical_path"`
+					Revision      uint64 `json:"revision"`
+					OpenCount     int    `json:"open_count"`
+					ResolvedCount int    `json:"resolved_count"`
+					UpdatedAt     string `json:"updated_at"`
+				} `json:"items"`
+				Partial bool     `json:"partial"`
+				Errors  []string `json:"errors"`
+			}
+			if err := json.Unmarshal(body, &res); err != nil {
+				return err
+			}
+			for _, item := range res.Items {
+				fmt.Fprintf(stdout, "%s  r%d  open=%d resolved=%d  %s\n", item.Realm, item.Revision, item.OpenCount, item.ResolvedCount, item.CanonicalPath)
+			}
+			if res.Partial || len(res.Errors) > 0 {
+				for _, e := range res.Errors {
+					fmt.Fprintf(stderr, "warning: %s\n", e)
+				}
+				return fmt.Errorf("review list returned partial results (%d warning(s))", max(1, len(res.Errors)))
+			}
+			if len(res.Items) == 0 {
+				fmt.Fprintln(stdout, "no review threads")
+				return nil
+			}
+			return nil
+
+		case "show":
+			fs := flag.NewFlagSet("review show", flag.ContinueOnError)
+			fs.SetOutput(stderr)
+			realm := fs.String("realm", "", "realm name (auto-detected if omitted)")
+			filePath := fs.String("path", "", "absolute path of reviewed file")
+			format := fs.String("format", "md", "output format: md, json, or critic")
+			subJSON := fs.Bool("json", *jsonOut, "output raw JSON")
+			pos, err := parseInterspersedFlags(fs, rvArgs)
+			if err != nil {
+				return err
+			}
+			target := *filePath
+			if target == "" && len(pos) == 1 {
+				target = pos[0]
+			}
+			if target == "" {
+				return errors.New("usage: persea-terminal agent review show --path <abs-path> [--realm <r>] [--format md|json|critic]")
+			}
+			q := url.Values{}
+			q.Set("path", target)
+			if *realm != "" {
+				q.Set("realm", *realm)
+			}
+			if *format == "critic" {
+				q.Set("format", "critic")
+			}
+			status, body, err := client.do(ctx, http.MethodGet, "/api/agent/v1/reviews/doc?"+q.Encode(), nil, nil)
+			if err != nil {
+				return err
+			}
+			if status != http.StatusOK {
+				return fmt.Errorf("review show failed (HTTP %d): %s", status, strings.TrimSpace(string(body)))
+			}
+			if *subJSON || *format == "json" {
+				_, _ = stdout.Write(body)
+				return nil
+			}
+			var res struct {
+				ReviewMD     string `json:"review_md"`
+				CriticMD     string `json:"critic_md"`
+				CriticReason string `json:"critic_reason"`
+				Document     *struct {
+					Threads []any `json:"threads"`
+				} `json:"document"`
+			}
+			if err := json.Unmarshal(body, &res); err != nil {
+				return err
+			}
+			if *format == "critic" {
+				if res.CriticMD != "" {
+					fmt.Fprint(stdout, res.CriticMD)
+					return nil
+				}
+				return fmt.Errorf("critic export unavailable: %s", res.CriticReason)
+			}
+			if res.ReviewMD == "" {
+				fmt.Fprintln(stdout, "no review threads for this file")
+				return nil
+			}
+			fmt.Fprint(stdout, res.ReviewMD)
+			return nil
+
+		case "reply", "resolve", "reopen":
+			fs := flag.NewFlagSet("review "+action, flag.ContinueOnError)
+			fs.SetOutput(stderr)
+			realm := fs.String("realm", "", "realm name (auto-detected if omitted)")
+			filePath := fs.String("path", "", "absolute path of reviewed file")
+			threadID := fs.String("thread", "", "thread ID (e.g. c_a1b2c3d4)")
+			bodyText := fs.String("body", "", "reply or resolution note text")
+			useStdin := fs.Bool("stdin", false, "read body text from stdin")
+			name := fs.String("name", client.agentID, "agent display label")
+			rev := fs.Uint64("revision", 0, "optional expected review revision")
+			opID := fs.String("op-id", "", "optional idempotency key")
+			subJSON := fs.Bool("json", *jsonOut, "output raw JSON")
+			if err := fs.Parse(rvArgs); err != nil {
+				return err
+			}
+			msgBody := *bodyText
+			if *useStdin {
+				rawIn, rerr := io.ReadAll(io.LimitReader(os.Stdin, 32*1024))
+				if rerr != nil {
+					return rerr
+				}
+				msgBody = string(rawIn)
+			}
+			if *filePath == "" || *threadID == "" || (action == "reply" && strings.TrimSpace(msgBody) == "") {
+				return fmt.Errorf("usage: persea-terminal agent review %s --path <abs-path> --thread <id> [--body <text> | --stdin] [--realm <r>]", action)
+			}
+			payload := map[string]any{
+				"path":         *filePath,
+				"thread_id":    *threadID,
+				"body":         msgBody,
+				"display_name": *name,
+			}
+			if *realm != "" {
+				payload["realm"] = *realm
+			}
+			if *rev > 0 {
+				payload["expected_revision"] = *rev
+			}
+			if *opID != "" {
+				payload["op_id"] = *opID
+			}
+			status, respBody, err := client.do(ctx, http.MethodPost, "/api/agent/v1/reviews/"+action, payload, nil)
+			if err != nil {
+				return err
+			}
+			if *subJSON {
+				_, _ = stdout.Write(respBody)
+			}
+			if status != http.StatusOK {
+				return fmt.Errorf("review %s failed (HTTP %d): %s", action, status, strings.TrimSpace(string(respBody)))
+			}
+			if !*subJSON {
+				fmt.Fprintf(stdout, "%s %s\n", action, *threadID)
+			}
+			return nil
+
+		default:
+			return fmt.Errorf("unknown review action %q (use list, show, reply, resolve, or reopen)", action)
+		}
+
 	default:
 		return fmt.Errorf("unknown agent subcommand %q", sub)
 	}

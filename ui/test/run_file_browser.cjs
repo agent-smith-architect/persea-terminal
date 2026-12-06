@@ -63,6 +63,22 @@ function buildMockFiles() {
     "}",
     "",
   ].join("\n");
+  const largeLines = [
+    "export const header = true;",
+    "/* multi-line",
+    "   block comment body",
+    "*/",
+  ];
+  for (let i = 5; i <= 5000; i += 1) {
+    if (i === 4995) {
+      largeLines.push("export const marker4995 = 4995;");
+    } else {
+      largeLines.push(`export function fn${i}(x: number): number { return x + ${i}; }`);
+    }
+  }
+  const largeTs = largeLines.join("\n") + "\n";
+  const toolPy = "#!/usr/bin/env python3\ndef run_tool(x):\n    return x + 1\n";
+  const rubyCode = "class Greeter\n  def greet(name)\n    \"Hello #{name}\"\n  end\nend\n";
   const csvData = 'name,role,score\n"Alice, A.",engineer,98\nBob,reviewer,91\n';
   const jsonData = '{"service":"preview","id":9007199254740993,"enabled":true,"limits":{"maxBytes":2097152,"formats":["png","webp","pdf","csv","json"]},"tags":["fast","safe","lightweight"]}';
   return {
@@ -106,6 +122,19 @@ function buildMockFiles() {
         "/srv/repo/src/app.ts": {
           stat: { root_label: "repo", root_path: "/srv/repo", path: "/srv/repo/src/app.ts", rel_path: "src/app.ts", name: "app.ts", kind: "file", size: tsCode.length, mod_time: now, sniffed_mime: "text/plain; charset=utf-8", is_binary: false },
           content: tsCode,
+        },
+        "/srv/repo/src/large.ts": {
+          stat: { root_label: "repo", root_path: "/srv/repo", path: "/srv/repo/src/large.ts", rel_path: "src/large.ts", name: "large.ts", kind: "file", size: largeTs.length, mod_time: now, sniffed_mime: "text/plain; charset=utf-8", is_binary: false },
+          content: largeTs,
+        },
+        "/srv/repo/tool": {
+          stat: { root_label: "repo", root_path: "/srv/repo", path: "/srv/repo/tool", rel_path: "tool", name: "tool", kind: "file", size: toolPy.length, mod_time: now, sniffed_mime: "text/plain; charset=utf-8", is_binary: false },
+          content: toolPy,
+          syntaxLang: "python",
+        },
+        "/srv/repo/greeter.rb": {
+          stat: { root_label: "repo", root_path: "/srv/repo", path: "/srv/repo/greeter.rb", rel_path: "greeter.rb", name: "greeter.rb", kind: "file", size: rubyCode.length, mod_time: now, sniffed_mime: "text/plain; charset=utf-8", is_binary: false },
+          content: rubyCode,
         },
         "/srv/repo/README.md": {
           stat: { root_label: "repo", root_path: "/srv/repo", path: "/srv/repo/README.md", rel_path: "README.md", name: "README.md", kind: "file", size: 4096, mod_time: now, sniffed_mime: "text/plain; charset=utf-8", is_binary: false },
@@ -1178,6 +1207,243 @@ async function main() {
 
       await control({ session: "ws01", writeLive: "\u001b[?1000l\u001b[?1006l" });
       assert.deepEqual(errors, [], `${ENGINE} mobile relative file path errors`);
+      await context.close();
+    }
+
+    // 10. Zero-CLS Copy path + persistent truncation banner separation.
+    {
+      await control({
+        reset: true,
+        sessions: ["ws01"],
+        fileBrowserRealms: ["local"],
+        fileBrowserData: buildMockFiles(),
+      });
+      const context = await browser.newContext({ viewport: { width: 1280, height: 800 }, ignoreHTTPSErrors: true });
+      await context.addInitScript(() => {
+        window.__copiedZeroCls = [];
+        const mockClip = { writeText: async (text) => { window.__copiedZeroCls.push(String(text)); } };
+        try { Object.defineProperty(navigator, "clipboard", { configurable: true, value: mockClip }); } catch {}
+      });
+      const page = await context.newPage();
+      const errors = [];
+      attachConsoleGate(page, errors);
+
+      await page.goto(`${fixture.origin}/file?realm=local&path=%2Fsrv%2Frepo%2FREADME.md`);
+      await page.locator(".persea-fb__banner").waitFor({ state: "visible" });
+      await page.locator(".persea-fb__view-toggle", { hasText: "Raw" }).click();
+      await page.locator('.persea-fb__line[data-line="1"]').waitFor({ state: "visible" });
+
+      const before = await page.evaluate(() => {
+        const btn = document.querySelector(".persea-fb__copy-btn");
+        const line1 = document.querySelector('.persea-fb__line[data-line="1"]');
+        const banner = document.querySelector(".persea-fb__banner");
+        return {
+          btnW: btn.getBoundingClientRect().width,
+          lineTop: line1.getBoundingClientRect().top,
+          bannerText: banner.textContent || "",
+        };
+      });
+
+      await page.locator(".persea-fb__copy-btn").first().click();
+      await page.waitForFunction(() => document.querySelector(".persea-fb__copy-btn")?.dataset.copied === "true");
+
+      const after = await page.evaluate(() => {
+        const btn = document.querySelector(".persea-fb__copy-btn");
+        const line1 = document.querySelector('.persea-fb__line[data-line="1"]');
+        const banner = document.querySelector(".persea-fb__banner");
+        return {
+          btnW: btn.getBoundingClientRect().width,
+          lineTop: line1.getBoundingClientRect().top,
+          bannerVisible: !banner.hidden,
+          bannerText: banner.textContent || "",
+          copied: window.__copiedZeroCls.slice(),
+        };
+      });
+
+      assert.equal(Math.abs(after.lineTop - before.lineTop), 0, `${ENGINE}: Copy path shifted code line vertically (${before.lineTop} -> ${after.lineTop})`);
+      assert.equal(Math.abs(after.btnW - before.btnW), 0, `${ENGINE}: Copy path button changed width (${before.btnW} -> ${after.btnW})`);
+      assert.equal(after.bannerVisible, true, `${ENGINE}: Copy path clobbered persistent truncation banner`);
+      assert.equal(after.bannerText, before.bannerText, `${ENGINE}: persistent truncation banner text was overwritten`);
+      assert.deepEqual(after.copied, ["/srv/repo/README.md"]);
+      assert.equal(await page.locator(".persea-fb__copy-btn").first().getAttribute("aria-label"), "Copy path", `${ENGINE}: Copy path button must keep permanent aria-label`);
+      // Also exercise clipboard rejection fallback under strict `/file` CSP (zero style-src-attr violations!).
+      await page.evaluate(() => {
+        Object.defineProperty(navigator, "clipboard", {
+          configurable: true,
+          value: { writeText: async () => { throw new Error("denied"); } },
+        });
+      });
+      await page.locator(".persea-fb__copy-btn").first().click();
+      await page.waitForTimeout(80);
+      assert.deepEqual(errors, [], `${ENGINE} zero-CLS copy errors`);
+      await context.close();
+    }
+
+    // 11. Large-file progressive syntax highlighting (5,000-line TS file, no 4k cliff)
+    //     + server-hinted extensionless shebang file + zero syntax-worker.js fetch on `/`.
+    {
+      await control({
+        reset: true,
+        sessions: ["ws01"],
+        fileBrowserRealms: ["local"],
+        fileBrowserData: buildMockFiles(),
+      });
+      const context = await browser.newContext({ viewport: { width: 1280, height: 800 }, ignoreHTTPSErrors: true });
+      const page = await context.newPage();
+      const errors = [];
+      attachConsoleGate(page, errors);
+
+      await page.goto(`${fixture.origin}/`);
+      await page.waitForSelector(".dashboard-header");
+      assert.equal((await snap()).requestsByPath["/syntax-worker.js"] || 0, 0, `${ENGINE}: dashboard must not load syntax-worker.js`);
+
+      await page.goto(`${fixture.origin}/file?realm=local&path=%2Fsrv%2Frepo%2Fsrc%2Flarge.ts`);
+      await page.waitForSelector('.persea-fb__line[data-line="1"] .persea-tok-kw');
+      assert.equal(await page.locator(".persea-fb__lang-badge").textContent(), "TypeScript");
+      await page.waitForSelector('.persea-fb__line[data-line="3"] .persea-tok-cmt');
+
+      // Jump via Find to line 4,995 and confirm progressive highlighting paints deep lines.
+      await page.locator(".persea-fb__find-btn").click();
+      await page.locator(".persea-fb__find-input").fill("marker4995");
+      await page.waitForSelector('.persea-fb__line[data-line="4995"] .persea-tok-kw');
+      await page.waitForSelector('.persea-fb__line[data-line="4995"] .persea-tok-num');
+
+      // Extensionless file using server X-Persea-File-Syntax-Lang: python header.
+      await page.goto(`${fixture.origin}/file?realm=local&path=%2Fsrv%2Frepo%2Ftool`);
+      await page.waitForSelector('.persea-fb__line[data-line="2"] .persea-tok-kw');
+      assert.equal(await page.locator(".persea-fb__lang-badge").textContent(), "Python");
+
+      // Worker-only grammar (Ruby — NOT in the 17-lang fast tokenizer!) MUST highlight via syntax-worker.js!
+      await page.goto(`${fixture.origin}/file?realm=local&path=%2Fsrv%2Frepo%2Fgreeter.rb`);
+      await page.waitForSelector('.persea-fb__line[data-line="1"] .persea-tok-kw', { timeout: 5_000 });
+      await page.waitForSelector('.persea-fb__line[data-line="2"] .persea-tok-kw', { timeout: 5_000 });
+      assert.equal(await page.locator(".persea-fb__lang-badge").textContent(), "Ruby");
+      assert.ok(((await snap()).requestsByPath["/syntax-worker.js"] || 0) >= 1, `${ENGINE}: worker-only Ruby must load syntax-worker.js`);
+
+      assert.deepEqual(errors, [], `${ENGINE} progressive syntax highlighting errors`);
+      await context.close();
+    }
+
+    // 12. Durable Host Review v2: desktop floating selection pill (Comment | Suggest edit),
+    //     in-document anchored redline editor, host persistence, inline thread replies,
+    //     live disk-state badge (`Matches disk`) separate from `open`/`resolved` status,
+    //     all under strict `/file` CSP with zero DOM corruption inside `.persea-fb__doc-content`.
+    {
+      await control({
+        reset: true,
+        sessions: ["ws01"],
+        fileBrowserRealms: ["local"],
+        reviewRealms: ["local"],
+        fileBrowserData: buildMockFiles(),
+      });
+      const context = await browser.newContext({ viewport: { width: 1280, height: 840 }, ignoreHTTPSErrors: true });
+      const page = await context.newPage();
+      const errors = [];
+      attachConsoleGate(page, errors);
+
+      await page.goto(`${fixture.origin}/file?realm=local&path=%2Fsrv%2Frepo%2Fsrc%2Fapp.ts`);
+      await page.waitForSelector('.persea-fb__line[data-line="3"] .persea-tok-num');
+
+      // Select `count = 42` in line 3 inside `.persea-fb__doc-content`.
+      const selected = await page.evaluate(() => {
+        const line = document.querySelector('.persea-fb__line[data-line="3"] .persea-fb__code-text');
+        if (!line) return false;
+        const walker = document.createTreeWalker(line, NodeFilter.SHOW_TEXT);
+        const nodes = [];
+        let acc = "";
+        for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+          const text = n.nodeValue || "";
+          nodes.push({ node: n, start: acc.length, end: acc.length + text.length });
+          acc += text;
+        }
+        const idx = acc.indexOf("count = 42");
+        if (idx < 0) return false;
+        const endIdx = idx + "count = 42".length;
+        const startEntry = nodes.find((e) => idx >= e.start && idx < e.end);
+        const endEntry = nodes.find((e) => endIdx > e.start && endIdx <= e.end);
+        if (!startEntry || !endEntry) return false;
+        const range = document.createRange();
+        range.setStart(startEntry.node, idx - startEntry.start);
+        range.setEnd(endEntry.node, endIdx - endEntry.start);
+        const sel = window.getSelection();
+        sel.removeAllRanges();
+        sel.addRange(range);
+        document.dispatchEvent(new Event("selectionchange"));
+        return true;
+      });
+      assert.equal(selected, true, `${ENGINE}: failed to select "count = 42" in app.ts`);
+
+      // Floating selection pill appears with Comment | Suggest edit.
+      await page.locator(".persea-fb__sel-pill").waitFor({ state: "visible" });
+      await page.locator(".persea-fb__sel-pill-suggest").click();
+
+      // In-document anchored redline editor opens in sibling `.persea-fb__review-layer`.
+      await page.locator(".persea-fb__inline-dock .persea-fb__inline-card").waitFor({ state: "visible" });
+      assert.equal(await page.locator(".persea-fb__doc-content .persea-fb__inline-card").count(), 0, `${ENGINE}: inline editor must live in sibling overlay, not mutate docContent`);
+      assert.equal(await page.locator(".persea-fb__inline-orig-text").textContent(), "count = 42");
+      assert.equal(await page.locator(".persea-fb__inline-suggest-input").inputValue(), "count = 42");
+
+      await page.locator(".persea-fb__inline-suggest-input").fill("count = 99");
+      await page.locator(".persea-fb__inline-comment-input").fill("Bump default count");
+      await page.locator(".persea-fb__inline-save").click();
+
+      // Inline marker & Notes (1) badge appear.
+      await page.locator(".persea-fb__inline-marker").waitFor({ state: "visible" });
+      await page.waitForFunction(() => document.querySelector(".persea-fb__notes-toggle-btn")?.textContent === "Notes (1)");
+
+      // Click inline marker -> anchored thread popover opens with red/green diff & reply box.
+      await page.locator(".persea-fb__inline-marker").first().click();
+      await page.locator(".persea-fb__inline-thread").waitFor({ state: "visible" });
+      assert.equal(await page.locator(".persea-fb__inline-thread .persea-fb__review-del").textContent(), "count = 42");
+      assert.equal(await page.locator(".persea-fb__inline-thread .persea-fb__review-ins").textContent(), "count = 99");
+
+      await page.locator(".persea-fb__inline-thread .persea-fb__reply-input").fill("Checking perf impact");
+      await page.locator(".persea-fb__inline-thread button", { hasText: "Reply" }).click();
+      await page.locator(".persea-fb__inline-thread .persea-fb__reply-body", { hasText: "Checking perf impact" }).waitFor({ state: "visible" });
+
+      // Simulate agent applying the exact edit to disk -> Refresh -> `Matches disk` badge shows while thread stays `open`.
+      const updatedTs = [
+        "// Greeting helper",
+        'export function greet(name: string): string {',
+        '  const count = 99;',
+        '  return `Hello ${name} (${count})`;',
+        "}",
+        "",
+      ].join("\n");
+      await control({ updateFileContent: { realm: "local", path: "/srv/repo/src/app.ts", content: updatedTs } });
+      await page.locator(".persea-fb__notes-toggle-btn").click();
+      await page.locator(".persea-fb__review-refresh").click();
+      await page.locator(".persea-fb__disk-badge", { hasText: "Matches disk" }).first().waitFor({ state: "visible" });
+
+      // Explicit Resolve -> Reopen works cleanly.
+      await page.locator(".persea-fb__inline-thread button", { hasText: "Resolve" }).click();
+      await page.locator(".persea-fb__inline-thread button", { hasText: "Reopen" }).waitFor({ state: "visible" });
+
+      // Regression guard: Rosé Pine Dawn light theme must keep .persea-fb visible on-screen
+      // (never accidentally inheriting .persea-copy-offscreen's left:-9999px/opacity:0),
+      // while default dark theme keeps dark color-scheme.
+      const themeChecks = await page.evaluate(() => {
+        const fb = document.querySelector(".persea-fb");
+        const darkCS = getComputedStyle(fb).colorScheme;
+        document.body.dataset.wsTheme = "rose-pine-dawn";
+        const dawnStyle = getComputedStyle(fb);
+        const dawnRect = fb.getBoundingClientRect();
+        return {
+          darkCS,
+          dawnCS: dawnStyle.colorScheme,
+          dawnOpacity: Number(dawnStyle.opacity),
+          dawnLeft: dawnRect.left,
+          dawnWidth: dawnRect.width,
+          dawnPointer: dawnStyle.pointerEvents,
+        };
+      });
+      assert.equal(themeChecks.darkCS, "dark", `${ENGINE}: default theme must stay dark`);
+      assert.equal(themeChecks.dawnCS, "light", `${ENGINE}: rose-pine-dawn must apply light color-scheme`);
+      assert.equal(themeChecks.dawnOpacity, 1, `${ENGINE}: rose-pine-dawn must not hide .persea-fb`);
+      assert.ok(themeChecks.dawnLeft >= -1 && themeChecks.dawnWidth > 300, `${ENGINE}: rose-pine-dawn .persea-fb must remain on-screen, got ${JSON.stringify(themeChecks)}`);
+      assert.notEqual(themeChecks.dawnPointer, "none", `${ENGINE}: rose-pine-dawn .persea-fb must keep pointer events`);
+
+      assert.deepEqual(errors, [], `${ENGINE} Review v2 host inline UX errors`);
       await context.close();
     }
 

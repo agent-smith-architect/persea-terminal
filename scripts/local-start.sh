@@ -117,7 +117,7 @@ trap rollback ERR INT TERM
 (cd "$PROJECT_DIR" && go build -o "$ADAPTER_BIN" ./cmd/persea-terminal-ingress-test)
 chmod 0700 "$BIN" "$ADAPTER_BIN"
 mkdir -m 0700 "$RUNTIME_DIR/ui"
-for bundle_file in index.html app.js liveness-worker.js app.css xterm.css app.js.gz liveness-worker.js.gz app.css.gz xterm.css.gz THIRD_PARTY_NOTICES.txt manifest.webmanifest icon-192.png icon-512.png apple-touch-icon.png; do
+for bundle_file in index.html app.js liveness-worker.js syntax-worker.js app.css xterm.css app.js.gz liveness-worker.js.gz syntax-worker.js.gz app.css.gz xterm.css.gz THIRD_PARTY_NOTICES.txt manifest.webmanifest icon-192.png icon-512.png apple-touch-icon.png; do
   cp -- "$PROJECT_DIR/ui/dist/$bundle_file" "$RUNTIME_DIR/ui/$bundle_file"
 done
 chmod 0600 "$RUNTIME_DIR/ui/"*

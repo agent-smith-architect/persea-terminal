@@ -59,13 +59,10 @@ function copyTextLegacyFallback(text: string): boolean {
   if (typeof document === "undefined" || !document.body) return false;
   const previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
   const field = document.createElement("textarea");
+  field.className = "persea-copy-offscreen";
   field.value = text;
   field.setAttribute("readonly", "");
   field.setAttribute("aria-hidden", "true");
-  field.style.position = "fixed";
-  field.style.top = "0";
-  field.style.left = "-9999px";
-  field.style.opacity = "0";
   document.body.append(field);
   field.select();
   try {

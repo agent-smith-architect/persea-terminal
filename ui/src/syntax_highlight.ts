@@ -162,6 +162,446 @@ export function syntaxLanguageLabel(lang: SyntaxLanguage): string {
   return LANG_LABELS[lang];
 }
 
+const HLJS_LABELS: Readonly<Record<string, string>> = Object.freeze({
+  ada: "Ada",
+  asciidoc: "AsciiDoc",
+  awk: "AWK",
+  bash: "Shell",
+  c: "C",
+  clojure: "Clojure",
+  cmake: "CMake",
+  cpp: "C++",
+  crystal: "Crystal",
+  csharp: "C#",
+  css: "CSS",
+  d: "D",
+  dart: "Dart",
+  delphi: "Pascal",
+  diff: "Diff",
+  django: "Jinja",
+  dns: "DNS Zone",
+  dockerfile: "Dockerfile",
+  dos: "Batch",
+  elixir: "Elixir",
+  erb: "ERB",
+  erlang: "Erlang",
+  fortran: "Fortran",
+  fsharp: "F#",
+  glsl: "GLSL",
+  go: "Go",
+  gradle: "Gradle",
+  graphql: "GraphQL",
+  groovy: "Groovy",
+  handlebars: "Handlebars",
+  haskell: "Haskell",
+  http: "HTTP",
+  ini: "Config",
+  java: "Java",
+  javascript: "JavaScript",
+  json: "JSON",
+  julia: "Julia",
+  kotlin: "Kotlin",
+  latex: "LaTeX",
+  ldif: "LDIF",
+  less: "Less",
+  lisp: "Lisp",
+  llvm: "LLVM IR",
+  lua: "Lua",
+  makefile: "Makefile",
+  markdown: "Markdown",
+  matlab: "MATLAB",
+  nginx: "Nginx",
+  nim: "Nim",
+  nix: "Nix",
+  objectivec: "Objective-C",
+  ocaml: "OCaml",
+  perl: "Perl",
+  php: "PHP",
+  powershell: "PowerShell",
+  prolog: "Prolog",
+  properties: "Properties",
+  protobuf: "Protobuf",
+  python: "Python",
+  r: "R",
+  ruby: "Ruby",
+  rust: "Rust",
+  scala: "Scala",
+  scheme: "Scheme",
+  scss: "SCSS",
+  sql: "SQL",
+  swift: "Swift",
+  tcl: "Tcl",
+  thrift: "Thrift",
+  toml: "TOML",
+  twig: "Twig",
+  typescript: "TypeScript",
+  verilog: "Verilog",
+  vhdl: "VHDL",
+  vim: "Vimscript",
+  wasm: "WebAssembly",
+  x86asm: "Assembly",
+  xml: "HTML/XML",
+  yaml: "YAML",
+});
+
+const HLJS_EXT_TO_LANG: Readonly<Record<string, string>> = Object.freeze({
+  ts: "typescript",
+  tsx: "typescript",
+  mts: "typescript",
+  cts: "typescript",
+  js: "javascript",
+  jsx: "javascript",
+  mjs: "javascript",
+  cjs: "javascript",
+  go: "go",
+  py: "python",
+  pyi: "python",
+  pyw: "python",
+  rs: "rust",
+  c: "c",
+  h: "c",
+  cc: "cpp",
+  cpp: "cpp",
+  cxx: "cpp",
+  hpp: "cpp",
+  hh: "cpp",
+  hxx: "cpp",
+  cs: "csharp",
+  java: "java",
+  kt: "kotlin",
+  kts: "kotlin",
+  swift: "swift",
+  m: "objectivec",
+  mm: "objectivec",
+  rb: "ruby",
+  php: "php",
+  pl: "perl",
+  pm: "perl",
+  lua: "lua",
+  r: "r",
+  jl: "julia",
+  scala: "scala",
+  sc: "scala",
+  clj: "clojure",
+  cljs: "clojure",
+  cljc: "clojure",
+  ex: "elixir",
+  exs: "elixir",
+  erl: "erlang",
+  hrl: "erlang",
+  hs: "haskell",
+  lhs: "haskell",
+  ml: "ocaml",
+  mli: "ocaml",
+  fs: "fsharp",
+  fsx: "fsharp",
+  dart: "dart",
+  nim: "nim",
+  cr: "crystal",
+  v: "verilog",
+  sv: "verilog",
+  vhd: "vhdl",
+  vhdl: "vhdl",
+  sh: "bash",
+  bash: "bash",
+  zsh: "bash",
+  fish: "bash",
+  ksh: "bash",
+  ps1: "powershell",
+  psm1: "powershell",
+  psd1: "powershell",
+  bat: "dos",
+  cmd: "dos",
+  awk: "awk",
+  sql: "sql",
+  graphql: "graphql",
+  gql: "graphql",
+  proto: "protobuf",
+  thrift: "thrift",
+  json: "json",
+  json5: "json",
+  jsonc: "json",
+  jsonl: "json",
+  webmanifest: "json",
+  yml: "yaml",
+  yaml: "yaml",
+  toml: "ini",
+  ini: "ini",
+  cfg: "ini",
+  conf: "ini",
+  properties: "properties",
+  env: "ini",
+  service: "ini",
+  timer: "ini",
+  socket: "ini",
+  mount: "ini",
+  target: "ini",
+  xml: "xml",
+  xhtml: "xml",
+  xsl: "xml",
+  xslt: "xml",
+  plist: "xml",
+  svg: "xml",
+  html: "xml",
+  htm: "xml",
+  css: "css",
+  scss: "scss",
+  sass: "scss",
+  less: "less",
+  md: "markdown",
+  markdown: "markdown",
+  mkd: "markdown",
+  tex: "latex",
+  latex: "latex",
+  bib: "latex",
+  cls: "latex",
+  sty: "latex",
+  adoc: "asciidoc",
+  asciidoc: "asciidoc",
+  diff: "diff",
+  patch: "diff",
+  dockerfile: "dockerfile",
+  mk: "makefile",
+  cmake: "cmake",
+  nix: "nix",
+  vim: "vim",
+  vimrc: "vim",
+  el: "lisp",
+  lisp: "lisp",
+  lsp: "lisp",
+  scm: "scheme",
+  ss: "scheme",
+  asm: "x86asm",
+  s: "x86asm",
+  ll: "llvm",
+  wat: "wasm",
+  glsl: "glsl",
+  vert: "glsl",
+  frag: "glsl",
+  http: "http",
+  nginx: "nginx",
+  groovy: "groovy",
+  gradle: "gradle",
+  tcl: "tcl",
+  f: "fortran",
+  f90: "fortran",
+  f95: "fortran",
+  for: "fortran",
+  pas: "delphi",
+  d: "d",
+  ada: "ada",
+  adb: "ada",
+  ads: "ada",
+  pro: "prolog",
+  hbs: "handlebars",
+  handlebars: "handlebars",
+  ejs: "erb",
+  erb: "erb",
+  twig: "twig",
+  jinja: "django",
+  jinja2: "django",
+  j2: "django",
+  star: "python",
+  bzl: "python",
+  bazel: "python",
+  tf: "ini",
+  tfvars: "ini",
+  hcl: "ini",
+  vue: "xml",
+  svelte: "xml",
+  astro: "xml",
+  dns: "dns",
+  zone: "dns",
+  ldif: "ldif",
+});
+
+const SHEBANG_TO_HLJS: Readonly<Record<string, string>> = Object.freeze({
+  sh: "bash",
+  bash: "bash",
+  zsh: "bash",
+  dash: "bash",
+  ash: "bash",
+  ksh: "bash",
+  fish: "bash",
+  python: "python",
+  python3: "python",
+  python2: "python",
+  pypy: "python",
+  pypy3: "python",
+  node: "javascript",
+  nodejs: "javascript",
+  deno: "typescript",
+  bun: "typescript",
+  "ts-node": "typescript",
+  tsx: "typescript",
+  ruby: "ruby",
+  perl: "perl",
+  php: "php",
+  lua: "lua",
+  luajit: "lua",
+  awk: "awk",
+  gawk: "awk",
+  mawk: "awk",
+  rscript: "r",
+  julia: "julia",
+  pwsh: "powershell",
+  powershell: "powershell",
+  tclsh: "tcl",
+  wish: "tcl",
+  elixir: "elixir",
+  escript: "erlang",
+  runhaskell: "haskell",
+  ocaml: "ocaml",
+  guile: "scheme",
+  sbcl: "lisp",
+  groovy: "groovy",
+  swift: "swift",
+  make: "makefile",
+});
+
+const VALID_LANG_ID_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
+
+function detectHighlightFromContent(contentSample?: string): string | undefined {
+  if (!contentSample) return undefined;
+  const trimmed = contentSample.replace(/^\uFEFF/, "").slice(0, 512);
+  const firstLine = (trimmed.split(/\r?\n/, 1)[0] ?? "").trim();
+  if (firstLine.startsWith("#!")) {
+    const tokens = firstLine.slice(2).trim().split(/\s+/).filter(Boolean);
+    if (tokens.length > 0) {
+      let interp = (tokens[0]!.split("/").at(-1) ?? "").toLowerCase();
+      if (interp === "env") {
+        for (const tok of tokens.slice(1)) {
+          if (tok.startsWith("-") || tok.includes("=")) continue;
+          interp = (tok.split("/").at(-1) ?? "").toLowerCase();
+          break;
+        }
+      }
+      if (SHEBANG_TO_HLJS[interp]) return SHEBANG_TO_HLJS[interp];
+      if (interp.startsWith("python")) return "python";
+      if (interp.startsWith("perl")) return "perl";
+      if (interp.startsWith("ruby")) return "ruby";
+      if (interp.startsWith("lua")) return "lua";
+      if (interp.startsWith("php")) return "php";
+    }
+  }
+  const lower = trimmed.trimStart().toLowerCase();
+  if (lower.startsWith("<?xml") || lower.startsWith("<!doctype html") || lower.startsWith("<html")) return "xml";
+  if (lower.startsWith("<?php")) return "php";
+  if (trimmed.startsWith("diff --git ") || (trimmed.startsWith("--- ") && trimmed.includes("\n+++ "))) return "diff";
+  return undefined;
+}
+
+/**
+ * Resolves a canonical Highlight.js language identifier using (in order):
+ * 1. Verified server hint (e.g. broker fast sniff or optional Magika)
+ * 2. Exact special filename / comprehensive extension table
+ * 3. Bounded shebang / header content sniff
+ */
+export function detectHighlightLanguage(
+  filenameOrHint: string,
+  contentSample?: string,
+  serverHint?: string,
+): string | undefined {
+  const cleanedServer = (serverHint ?? "").trim().toLowerCase();
+  if (cleanedServer && VALID_LANG_ID_RE.test(cleanedServer)) {
+    return cleanedServer;
+  }
+  const cleaned = filenameOrHint.trim().toLowerCase();
+  if (cleaned) {
+    const base = cleaned.split("/").at(-1) ?? cleaned;
+    if (base === "dockerfile" || base.startsWith("dockerfile.")) return "dockerfile";
+    if (base === "makefile" || base === "gnumakefile" || base === "bsdmakefile" || base === "justfile") return "makefile";
+    if (base === "cmakelists.txt") return "cmake";
+    if (base === "vagrantfile" || base === "gemfile" || base === "rakefile" || base === "podfile" || base === "fastfile") return "ruby";
+    if (base === "jenkinsfile") return "groovy";
+    if (base === "cargo.toml" || base === "pyproject.toml" || base === "pipfile") return "ini";
+    if (base === "go.mod" || base === "go.work") return "go";
+    if (base === ".env" || base.startsWith(".env.") || base === ".editorconfig" || base === ".gitconfig" || base === ".npmrc") return "ini";
+    if (base === ".bashrc" || base === ".bash_profile" || base === ".bash_logout" || base === ".profile" || base === ".zshrc" || base === ".zshenv" || base === ".zprofile" || base === ".envrc") return "bash";
+    if (base === ".vimrc" || base === ".gvimrc") return "vim";
+    if (base === "nginx.conf") return "nginx";
+    if (base === "build" || base === "workspace" || base === "module.bazel") return "python";
+    const dot = base.lastIndexOf(".");
+    if (dot > 0 && dot + 1 < base.length) {
+      const ext = base.slice(dot + 1);
+      if (HLJS_EXT_TO_LANG[ext]) return HLJS_EXT_TO_LANG[ext];
+    }
+  }
+  return detectHighlightFromContent(contentSample);
+}
+
+export function highlightLanguageLabel(lang: string, filename?: string): string {
+  const lower = lang.trim().toLowerCase();
+  const base = (filename ?? "").trim().toLowerCase().split("/").at(-1) ?? "";
+  if (lower === "ini" && (base.endsWith(".toml") || base === "cargo.toml" || base === "pyproject.toml")) {
+    return "TOML";
+  }
+  if (lower === "xml" && (base.endsWith(".html") || base.endsWith(".htm") || base.endsWith(".xhtml"))) {
+    return "HTML";
+  }
+  if (lower === "xml" && base.endsWith(".svg")) {
+    return "SVG";
+  }
+  if (HLJS_LABELS[lower]) return HLJS_LABELS[lower]!;
+  return lower ? lower.charAt(0).toUpperCase() + lower.slice(1) : "";
+}
+
+export function toFastSyntaxLanguage(hljsLang: string | undefined): SyntaxLanguage | undefined {
+  switch ((hljsLang ?? "").trim().toLowerCase()) {
+    case "go": return "go";
+    case "ts":
+    case "typescript":
+    case "javascript":
+    case "js": return "ts";
+    case "python": return "python";
+    case "bash":
+    case "shell": return "bash";
+    case "json": return "json";
+    case "yaml": return "yaml";
+    case "toml": return "toml";
+    case "xml":
+    case "html": return "html";
+    case "css":
+    case "scss":
+    case "less": return "css";
+    case "sql": return "sql";
+    case "diff": return "diff";
+    case "rust": return "rust";
+    case "c":
+    case "cpp":
+    case "csharp":
+    case "java":
+    case "objectivec": return "c";
+    case "ini":
+    case "properties": return "ini";
+    case "dockerfile": return "dockerfile";
+    case "makefile": return "makefile";
+    case "markdown": return "markdown";
+    default: return undefined;
+  }
+}
+
+/**
+ * Computes lexical state at the start of every `chunkSize`-line block so
+ * progressive viewport highlighting can start accurately at any chunk.
+ */
+export function computeChunkHighlightStates(
+  lines: readonly string[],
+  lang: SyntaxLanguage,
+  chunkSize: number,
+): readonly HighlightState[] {
+  const states: HighlightState[] = [];
+  const step = Math.max(1, chunkSize);
+  let state = INITIAL_HIGHLIGHT_STATE;
+  for (let i = 0; i < lines.length; i++) {
+    if (i % step === 0) states.push(state);
+    if (lines[i]!.length <= 16_384) {
+      state = tokenizeLine(lines[i]!, lang, state).nextState;
+    }
+  }
+  return states;
+}
+
 const KEYWORDS: Readonly<Record<string, ReadonlySet<string>>> = Object.freeze({
   go: new Set([
     "break", "case", "chan", "const", "continue", "default", "defer", "else", "fallthrough",

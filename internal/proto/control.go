@@ -29,6 +29,8 @@ const (
 	ControlFileRead        = "file_read"
 	ControlFileReadMeta    = "file_read_meta"
 	ControlFileReadDone    = "file_read_done"
+	ControlFileDetect      = "file_detect"
+	ControlFileDetectResult = "file_detect_result"
 	ControlFileError       = "file_error"
 
 	FileErrorDisabled         = "disabled"
@@ -284,9 +286,12 @@ type Control struct {
 	Download    bool           `json:"download,omitempty"`
 	FileRoots   []FileRootInfo `json:"file_roots,omitempty"`
 	FileStat    *FileStatInfo  `json:"file_stat,omitempty"`
-	TotalBytes  int64          `json:"total_bytes,omitempty"`
-	IsBinary    bool           `json:"is_binary,omitempty"`
-	SniffedMIME string         `json:"sniffed_mime,omitempty"`
+	TotalBytes      int64          `json:"total_bytes,omitempty"`
+	IsBinary        bool           `json:"is_binary,omitempty"`
+	SniffedMIME     string         `json:"sniffed_mime,omitempty"`
+	SyntaxLanguage  string         `json:"syntax_language,omitempty"`
+	DetectAvailable bool           `json:"detect_available,omitempty"`
+	DetectSource    string         `json:"detect_source,omitempty"`
 }
 
 // MaxAgentInputBytes bounds one broker agent_input payload.
@@ -417,7 +422,7 @@ func DecodeClientControl(payload []byte) (Control, error) {
 			return Control{}, fmt.Errorf("invalid agent_input")
 		}
 	case ControlFileRoots:
-	case ControlFileStat, ControlFileList:
+	case ControlFileStat, ControlFileList, ControlFileDetect:
 		allowed["file_path"] = true
 		if c.FilePath == "" || len(c.FilePath) > 4096 {
 			return Control{}, fmt.Errorf("invalid %s", c.Type)
@@ -427,6 +432,22 @@ func DecodeClientControl(payload []byte) (Control, error) {
 		if c.FilePath == "" || len(c.FilePath) > 4096 || c.Offset < 0 || c.Limit < 0 {
 			return Control{}, fmt.Errorf("invalid file_read")
 		}
+	case ControlReviewList:
+		allowed["file_path"], allowed["mode"] = true, true
+		if len(c.FilePath) > 4096 || (c.Mode != "" && c.Mode != "open" && c.Mode != "all") {
+			return Control{}, fmt.Errorf("invalid review_list")
+		}
+	case ControlReviewGet:
+		allowed["file_path"], allowed["mode"] = true, true
+		if c.FilePath == "" || len(c.FilePath) > 4096 || (c.Mode != "" && c.Mode != "critic") {
+			return Control{}, fmt.Errorf("invalid review_get")
+		}
+	case ControlReviewMutate:
+		allowed["bytes"] = true
+		if c.Bytes <= 0 || c.Bytes > 512*1024 {
+			return Control{}, fmt.Errorf("invalid review_mutate")
+		}
+	case ControlReviewMutateEnd:
 	default:
 		return Control{}, fmt.Errorf("unknown control type %q", c.Type)
 	}

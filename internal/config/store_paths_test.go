@@ -55,3 +55,48 @@ func TestLoadFrontOptionalStorePaths(t *testing.T) {
 		t.Fatalf("valid keyboard path: %+v %v", c, err)
 	}
 }
+
+func TestLoadBrokerReviewsAndMagikaValidation(t *testing.T) {
+	// Valid broker config with reviews enabled & non-overlapping review_dir.
+	valid := `{
+		"realm":"local",
+		"front_uid":1000,
+		"servers":[{"label":"s","socket_name":"s"}],
+		"review_dir":"/var/lib/persea-terminal-reviews/local",
+		"file_browser":{
+			"enabled":true,
+			"reviews":true,
+			"magika_bin":"/usr/local/bin/magika",
+			"roots":[{"label":"work","path":"/srv/work"}]
+		}
+	}`
+	b, err := LoadBroker(write(t, valid))
+	if err != nil {
+		t.Fatalf("expected valid broker config, got %v", err)
+	}
+	if !b.FileBrowser.Reviews || b.ReviewDir != "/var/lib/persea-terminal-reviews/local" || b.FileBrowser.MagikaBin != "/usr/local/bin/magika" {
+		t.Fatalf("unexpected parsed broker fields: %+v", b)
+	}
+
+	// Refusal cases: overlap in both directions, image staging overlap, reviews without file_browser.enabled, relative magika_bin.
+	badCases := map[string]string{
+		"reviews_inside_root": `{"realm":"local","front_uid":1000,"servers":[{"label":"s","socket_name":"s"}],"review_dir":"/srv/work/reviews","file_browser":{"enabled":true,"reviews":true,"roots":[{"label":"work","path":"/srv/work"}]}}`,
+		"root_inside_reviews": `{"realm":"local","front_uid":1000,"servers":[{"label":"s","socket_name":"s"}],"review_dir":"/srv","file_browser":{"enabled":true,"reviews":true,"roots":[{"label":"work","path":"/srv/work"}]}}`,
+		"reviews_equals_root": `{"realm":"local","front_uid":1000,"servers":[{"label":"s","socket_name":"s"}],"review_dir":"/srv/work","file_browser":{"enabled":true,"reviews":true,"roots":[{"label":"work","path":"/srv/work"}]}}`,
+		"reviews_overlaps_staging": `{"realm":"local","front_uid":1000,"servers":[{"label":"s","socket_name":"s"}],"image_staging_root":"/var/lib/shared","review_dir":"/var/lib/shared/reviews","file_browser":{"enabled":true,"reviews":true,"roots":[{"label":"work","path":"/srv/work"}]}}`,
+		"reviews_without_fb": `{"realm":"local","front_uid":1000,"servers":[{"label":"s","socket_name":"s"}],"file_browser":{"enabled":false,"reviews":true,"roots":[{"label":"work","path":"/srv/work"}]}}`,
+		"relative_magika_bin": `{"realm":"local","front_uid":1000,"servers":[{"label":"s","socket_name":"s"}],"file_browser":{"enabled":true,"magika_bin":"magika","roots":[{"label":"work","path":"/srv/work"}]}}`,
+		"unclean_review_dir": `{"realm":"local","front_uid":1000,"servers":[{"label":"s","socket_name":"s"}],"review_dir":"/var/lib/../tmp/reviews","file_browser":{"enabled":true,"reviews":true,"roots":[{"label":"work","path":"/srv/work"}]}}`,
+	}
+	for name, raw := range badCases {
+		if _, err := LoadBroker(write(t, raw)); err == nil {
+			t.Fatalf("%s: expected config refusal, got nil", name)
+		}
+	}
+
+	// Front refusal: realm reviews:true without file_browser:true.
+	badFront := `{"realms":[{"name":"r","socket":"/tmp/b.sock","broker_uid":0,"reviews":true}]}`
+	if _, err := LoadFront(write(t, badFront)); err == nil {
+		t.Fatalf("expected front refusal when reviews=true without file_browser=true")
+	}
+}

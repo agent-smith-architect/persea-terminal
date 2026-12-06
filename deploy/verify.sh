@@ -66,46 +66,72 @@ PY
   unified_realm_indexes+=("$index")
   unified_runtime_dirs+=("$runtime_dir")
 done
-# Image staging coherence: a staging-enabled broker config and its unit's
-# ReadWritePaths must agree on the realm directory under the release's
-# staging root (front.staging_root override or the default), because a fresh
-# deploy is only sufficient when both were rendered together. Existence of the
-# directories themselves is enforced fail-closed at runtime: a missing
-# ReadWritePaths target fails broker unit start, and the broker's startup
-# probe refuses a directory with the wrong owner or mode.
+# Broker ReadWritePaths coherence: verify the EXACT set of ReadWritePaths on
+# every broker unit for staging-only, reviews-only, both, and neither. A fresh
+# deploy is only sufficient when broker configs and units agree on every path,
+# and review_dir never overlaps any file_browser root.
 release_staging_root=$(persea_release_staging_root "$release")
+release_review_root=$(persea_release_review_root "$release")
 for index in "${!PERSEA_REALM_IDS[@]}"; do
   realm_id=${PERSEA_REALM_IDS[index]}
   unit=${PERSEA_BROKER_UNITS[index]}
   config="$release/config/broker-$realm_id.json"
-  mapfile -t staging_fields < <(python3 - "$config" <<'PY'
-import json, sys
-value = json.load(open(sys.argv[1], encoding="utf-8"))
-staging = value.get("image_staging_dir")
+  python3 - "$config" "$release/units/$unit" "$realm_id" "$release_staging_root" "$release_review_root" <<'PY' || persea_die "broker ReadWritePaths drift: $unit"
+import json, os, sys
+cfg = json.load(open(sys.argv[1], encoding="utf-8"))
+unit_lines = open(sys.argv[2], encoding="utf-8").read().splitlines()
+realm_id, staging_root, review_root = sys.argv[3], sys.argv[4], sys.argv[5]
+expected = []
+staging = cfg.get("image_staging_dir")
 if staging is not None:
-    print(staging)
+    if staging != f"{staging_root}/{realm_id}":
+        raise SystemExit("image_staging_dir not derived from realm")
+    expected.append(staging)
+review_dir = cfg.get("review_dir")
+if review_dir is not None:
+    if review_dir != f"{review_root}/{realm_id}":
+        raise SystemExit("review_dir not derived from realm")
+    fb = cfg.get("file_browser") or {}
+    if fb.get("enabled") is not True or fb.get("reviews") is not True:
+        raise SystemExit("review_dir present without enabled file_browser.reviews")
+    for root_entry in fb.get("roots") or []:
+        rp = root_entry.get("path") or ""
+        if review_dir == rp or review_dir.startswith(rp + "/") or rp.startswith(review_dir + "/"):
+            raise SystemExit("review_dir overlaps file_browser root")
+    expected.append(review_dir)
+actual = [line[len("ReadWritePaths="):] for line in unit_lines if line.startswith("ReadWritePaths=")]
+if actual != expected:
+    raise SystemExit(f"ReadWritePaths mismatch: actual={actual!r} expected={expected!r}")
 PY
-  )
-  if ((${#staging_fields[@]} == 0)); then
-    ! grep -q -E '^ReadWritePaths=' "$release/units/$unit" ||
-      persea_die "unconfigured broker opens ReadWritePaths: $unit"
-    continue
-  fi
-  ((${#staging_fields[@]} == 1)) || persea_die "ambiguous image staging config: $unit"
-  staging_dir=${staging_fields[0]}
-  [[ $staging_dir == "$release_staging_root/$realm_id" ]] ||
-    persea_die "image staging path is not derived from its realm: $unit"
-  grep -Fxq "ReadWritePaths=$staging_dir" "$release/units/$unit" ||
-    persea_die "image staging ReadWritePaths drift: $unit"
 done
-# The front never touches staged files; brokers own them. The front's state
-# directory keeps the alias store's exact-0700 invariant regardless of image
-# staging, and the front unit must carry no image directives at all — a 0711
-# rendering here is the 2026-08-20 activation failure.
+# The front never touches staged files or review stores; brokers own them. The
+# front's state directory keeps the alias store's exact-0700 invariant regardless
+# of staging/reviews, and the front unit must carry no staging or review paths.
 grep -Fxq 'StateDirectoryMode=0700' "$release/units/persea-terminal-front.service" ||
   persea_die 'front StateDirectoryMode must stay exactly 0700'
 ! grep -qF -- "$release_staging_root" "$release/units/persea-terminal-front.service" ||
   persea_die 'front unit must not reference the image staging root'
+python3 - "$release/units/persea-terminal-front.service" "$release_review_root" "$release"/config/broker-*.json <<'PY' || persea_die 'front unit violates review_root isolation'
+import json, sys
+unit_lines = open(sys.argv[1], encoding="utf-8").read().splitlines()
+review_root = sys.argv[2]
+broker_cfgs = sys.argv[3:]
+any_reviews = any(bool(json.load(open(p, encoding="utf-8")).get("review_dir")) for p in broker_cfgs)
+def overlap(a, b):
+    return a == b or a.startswith(b + "/") or b.startswith(a + "/")
+for line in unit_lines:
+    if line.startswith("ReadWritePaths="):
+        for p in line[len("ReadWritePaths="):].split():
+            if overlap(p, review_root):
+                raise SystemExit(f"front ReadWritePaths {p!r} overlaps review_root {review_root!r}")
+inaccessible = [line[len("InaccessiblePaths="):] for line in unit_lines if line.startswith("InaccessiblePaths=")]
+if any_reviews:
+    if review_root not in inaccessible:
+        raise SystemExit(f"front unit missing InaccessiblePaths={review_root}")
+else:
+    if any(overlap(p, review_root) for p in inaccessible):
+        raise SystemExit("front unit unexpectedly references review_root when reviews are disabled")
+PY
 # The preferences and snippet stores (optional in older releases) must sit
 # beside the alias store inside that same 0700 state directory.
 persea_verify_front_store_paths "$release" "$release_staging_root"

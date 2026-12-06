@@ -19,7 +19,7 @@ import (
 // the browser for a year, because those bytes can never change under that
 // URL. The document itself is never cached, so the next page load after a
 // release asks for the new versions. Any other request is served as before.
-var versionedAssets = []string{"app.js", "liveness-worker.js", "app.css", "xterm.css"}
+var versionedAssets = []string{"app.js", "liveness-worker.js", "syntax-worker.js", "app.css", "xterm.css"}
 
 const immutableAssetCacheControl = "private, max-age=31536000, immutable"
 
@@ -70,7 +70,7 @@ func staticAssets(directory string, versions assetVersions) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var mediaType string
 		switch r.URL.Path {
-		case "/app.js", "/liveness-worker.js":
+		case "/app.js", "/liveness-worker.js", "/syntax-worker.js":
 			mediaType = "text/javascript; charset=utf-8"
 		case "/app.css", "/xterm.css":
 			mediaType = "text/css; charset=utf-8"

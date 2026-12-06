@@ -1009,6 +1009,65 @@ class HostConfigTest(unittest.TestCase):
         ):
             self.assert_invalid(lambda v, bad_val=bad: v["realms"][0].update({"file_browser": bad_val}))
 
+    def test_realm_reviews_readwrite_paths_and_overlap(self) -> None:
+        # Verify all 4 combinations of (image_staging, reviews) produce exact ReadWritePaths sets,
+        # and front unit NEVER references review_root.
+        combos = [
+            ("none", False, False, []),
+            ("staging_only", True, False, ["/var/lib/persea-terminal-staging/desk-a7"]),
+            ("reviews_only", False, True, ["/var/lib/persea-terminal-reviews/desk-a7"]),
+            ("both", True, True, ["/var/lib/persea-terminal-staging/desk-a7", "/var/lib/persea-terminal-reviews/desk-a7"]),
+        ]
+        for label, staging, reviews, expected_rw in combos:
+            value = fixture()
+            if staging:
+                value["front"]["image_upload_max_bytes"] = 4 << 20
+                value["realms"][0]["image_staging"] = True
+            value["realms"][0]["file_browser"] = {
+                "enabled": True,
+                "reviews": reviews,
+                "roots": [{"label": "work", "path": "/srv/work"}],
+            }
+            release = self.root / f"reviews-matrix-{label}"
+            self.run_helper("render", self.write(value, f"reviews-{label}.json"), release)
+            unit_text = (release / "units/persea-terminal-broker-desk-a7.service").read_text(encoding="utf-8")
+            rw_lines = [line.split("=", 1)[1] for line in unit_text.splitlines() if line.startswith("ReadWritePaths=")]
+            self.assertEqual(rw_lines, expected_rw, f"combo={label}")
+            front_unit = (release / "units/persea-terminal-front.service").read_text(encoding="utf-8")
+            front_rw = [line for line in front_unit.splitlines() if line.startswith("ReadWritePaths=")]
+            self.assertFalse(any("persea-terminal-reviews" in l for l in front_rw), f"front ReadWritePaths must never include review_root ({label})")
+            if reviews:
+                self.assertIn("InaccessiblePaths=/var/lib/persea-terminal-reviews", front_unit, f"front must mask review_root ({label})")
+            else:
+                self.assertNotIn("persea-terminal-reviews", front_unit, f"front must not mention review_root when disabled ({label})")
+            broker_cfg = json.loads((release / "config/broker-desk-a7.json").read_text(encoding="utf-8"))
+            front_cfg = json.loads((release / "config/front.json").read_text(encoding="utf-8"))
+            if reviews:
+                self.assertEqual(broker_cfg["file_browser"]["reviews"], True)
+                self.assertEqual(broker_cfg["review_dir"], "/var/lib/persea-terminal-reviews/desk-a7")
+                self.assertEqual(front_cfg["realms"][0]["reviews"], True)
+            else:
+                self.assertNotIn("review_dir", broker_cfg)
+                self.assertNotIn("reviews", front_cfg["realms"][0])
+
+        # Refuse review_root overlapping file_browser.roots in either direction,
+        # front diagnostic_trace_dir overlap, and invalid magika_bin.
+        self.assert_invalid(lambda v: (
+            v["front"].update({"review_root": "/srv/work/reviews"}),
+            v["realms"][0].update({"file_browser": {"enabled": True, "reviews": True, "roots": [{"label": "w", "path": "/srv/work"}]}}),
+        ))
+        self.assert_invalid(lambda v: (
+            v["front"].update({"review_root": "/srv"}),
+            v["realms"][0].update({"file_browser": {"enabled": True, "reviews": True, "roots": [{"label": "w", "path": "/srv/work"}]}}),
+        ))
+        self.assert_invalid(lambda v: (
+            v["front"].update({"diagnostic_trace_dir": "/var/lib/persea-terminal-reviews/diag", "review_root": "/var/lib/persea-terminal-reviews"}),
+            v["realms"][0].update({"file_browser": {"enabled": True, "reviews": True, "roots": [{"label": "w", "path": "/srv/work"}]}}),
+        ))
+        self.assert_invalid(lambda v: v["realms"][0].update({
+            "file_browser": {"enabled": True, "magika_bin": "magika", "roots": [{"label": "w", "path": "/srv/work"}]},
+        }))
+
     def test_checked_in_tests_and_example_exclude_live_host_identities(self) -> None:
         live = Path("/etc/persea-terminal/host.json")
         if not live.is_file() or live.is_symlink():
