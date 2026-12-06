@@ -3,7 +3,7 @@ export type { UnifiedViewportInsetSource, InsertTextResult, TakeoverUIState, Uni
 import type { WidthRefitResult, WidthRefitAttempt, PendingWidthRefit, UnifiedGeometryAction, UnifiedGeometryAvailabilityCode, UnifiedGeometryAvailability, UnifiedGeometryAvailabilityInput, GeometryFormView } from "./unified_terminal_geometry_types";
 export type { WidthRefitResult, WidthRefitAttempt, UnifiedGeometryAction, UnifiedGeometryAvailabilityCode, UnifiedGeometryAvailability, UnifiedGeometryAvailabilityInput } from "./unified_terminal_geometry_types";
 import type { CopyToClipsResult, UnifiedPopoverOwner, UnifiedExplainerTopic, ScrollAnchor, FontIntent, InputTraceEntry } from "./unified_terminal_state_types";
-import { Terminal, type IBufferRange, type IMarker } from "@xterm/xterm";
+import { Terminal, type IBuffer, type IBufferRange, type IMarker } from "@xterm/xterm";
 import type { FinalizeCause, PortSendResult } from "./attachment_port";
 import type { AttachmentTransportSink, ReconnectStatus } from "./websocket_attachment_transport";
 import { MAX_FIT_CELLS, MAX_FIT_ROWS, MAX_INPUT_BYTES, MIN_FIT_ROWS, validVerticalFit, validateServerFrame, type BrowserFrame, type Prepare, type ServerFrame, type StreamPosition } from "./attachment_protocol";
@@ -12,7 +12,7 @@ import { triageClipboardItems, type ComposerStagedImage } from "./composer_attac
 import { IOSBackspaceRouter, syntheticInsertTextEvent } from "./continuous_surface/ios_backspace_router";
 import type { LogicalKey } from "./continuous_surface/types";
 import { bindExplainedTapActivation, bindGenerationFencedClickActivation, bindTapActivation } from "./tap_activation";
-import { isStorableSnippetBody, parseOSC52, type SnippetOutcome } from "./snippet_client";
+import { classifySnippetBody, isStorableSnippetBody, parseOSC52, type SnippetOutcome } from "./snippet_client";
 import { ClipboardPanel } from "./clipboard_panel";
 import { clipboardIcon } from "./clipboard_icons";
 import "./terminal_menu.css";
@@ -48,8 +48,9 @@ import { extractFrozenRangeRichCopy, extractLiveSelectionRichCopy, frozenStyleKe
 import { TerminalHistoryBackdrop, applyFrozenCellStyle } from "./terminal_history_backdrop";
 import { TerminalReaderSplit, type ReaderSplitSyncState } from "./terminal_reader_split";
 import { isAutomatedTerminalReply, shouldScrollToBottomOnTerminalData } from "./terminal_input_scroll";
-import { bufferLineSource, frozenLineSource, hasFileLinkDestination, parseSafeHttpUrl, resolveLinkAt, resolveOscLinkUri, resolveSingleSelectedLink, unwrapHardWrappedLinkSelection, type FileLinkTarget, type LinkResolveOptions, type LinkSegment, type ResolvedTerminalLink } from "./terminal_links";
-import { TerminalLinkUI, isLinkActivationModifier, isLinkActivationModifierKey, openSafeExternalUrl, type LinkAnchorRect } from "./terminal_links_ui";
+import { bufferLineSource, buildBuiltInFileUrl, formatFileLinkLabel, frozenLineSource, hasFileLinkDestination, normalizeAbsoluteDirPath, parseRelativePathCandidate, parseSafeHttpUrl, resolveLinkAt, resolveOscLinkUri, resolveSingleSelectedLink, unwrapHardWrappedLinkSelection, type FileLinkTarget, type LinkResolveOptions, type LinkSegment, type ResolvedTerminalLink } from "./terminal_links";
+import { TerminalLinkUI, isApplePlatform, isLinkActivationModifier, isLinkActivationModifierKey, openSafeExternalUrl, type LinkAnchorRect } from "./terminal_links_ui";
+import { RelativeFileStatVerifier, statMatchesTarget, type StatVerifyResult } from "./terminal_links_stat";
 import { flattenSearchSegments, formatSearchCountLabel, pickInitialMatchIndex, searchTerminalBuffer, stepSearchMatchIndex, type SearchHighlightSegment, type TerminalSearchMatch } from "./terminal_search";
 
 // Reattach burst limiter: more than this many re-attachable refusals within the
@@ -147,6 +148,11 @@ const SNIPPET_REFUSALS: Readonly<Record<SnippetOutcome, string>> = Object.freeze
 
 // the local copy landed and only the STORE half was out of grammar.
 const CLIPS_TOO_LARGE_COPY_TEXT = "Copied to this device; too large for the shared clipboard";
+const CLIPS_UNSUPPORTED_COPY_TEXT = "Copied to this device; unsupported characters for the shared clipboard";
+
+// Relative-link working-directory freshness and retry throttle bounds.
+const PANE_PATH_ACTIVATION_MAX_AGE_MS = 3_000;
+const PANE_PATH_REFRESH_MIN_INTERVAL_MS = 5_000;
 
 // copying to THIS DEVICE never depends on the shared store. When the
 // store is known unavailable the local copy still happens, no snippet mutation
@@ -255,6 +261,20 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   private filePreviewUrl?: string;
   private fileBrowserRealms: readonly string[] = Object.freeze([]);
   private paneRealm?: string;
+  private panePath?: string;
+  private panePathUpdatedAtMs = 0;
+  private panePathLastAttemptMs = 0;
+  private panePathStatus: "unknown" | "known" | "transient_error" = "unknown";
+  private panePathRefreshAbort?: AbortController;
+  private panePathRefreshInFlight?: Promise<Readonly<{ status: "ok"; panePath: string | undefined } | { status: "missing" } | { status: "error" }>>;
+  private readonly relativeStatVerifier = new RelativeFileStatVerifier();
+  private relativeHoverTimer?: number;
+  private relativeHoverToken = 0;
+  private relativeHoverKey = "";
+  private relativeActionToken = 0;
+  private linkModifierHeld = false;
+  private selectionEpoch = 0;
+  private beginFileActivationCb?: UnifiedTerminalPageOptions["beginFileActivation"];
   private onOpenFileCb?: UnifiedTerminalPageOptions["onOpenFile"];
   private onBrowseFilesCb?: UnifiedTerminalPageOptions["onBrowseFiles"];
   private filesToolbarBtn?: HTMLButtonElement;
@@ -270,6 +290,8 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     url: string;
     kind: "url" | "file";
     file?: FileLinkTarget;
+    relative?: true;
+    relativeText?: string;
     startX: number;
     startY: number;
     generation: number;
@@ -1460,12 +1482,28 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
         return result.local;
       },
       getLinkResolveOptions: () => this.linkResolveOptions(),
-      onActivateLink: (item, clientX) => this.activateResolvedLink(item, clientX),
+      onActivateLink: (item, clientX) => {
+        if (item.relative) {
+          this.activateRelativeLinkAsync(item, clientX);
+          return true;
+        }
+        return this.activateResolvedLink(item, clientX);
+      },
     });
     this.readerSplit = readerSplit;
     this.filePreviewUrl = options.filePreviewUrl ? parseSafeHttpUrl(options.filePreviewUrl) : undefined;
     this.fileBrowserRealms = options.fileBrowserRealms ? Object.freeze([...options.fileBrowserRealms]) : Object.freeze([]);
     this.paneRealm = options.paneRealm;
+    this.beginFileActivationCb = options.beginFileActivation;
+    const initialPanePath = normalizeAbsoluteDirPath(options.panePath);
+    if (initialPanePath) {
+      this.panePath = initialPanePath;
+      this.panePathUpdatedAtMs = Date.now();
+      this.panePathStatus = "known";
+    } else if (options.panePathKnown) {
+      this.panePathUpdatedAtMs = Date.now();
+      this.panePathStatus = "known";
+    }
     this.syncFilesToolbarButton();
 
     const fitWidthChip = document.createElement("div");
@@ -1796,7 +1834,10 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     // browser-to-pane byte; only a valid `c`/`p` write reaches the
     // device-local coalescer.
     this.terminalDisposables.push(this.terminal.parser.registerOscHandler(52, (data) => {
-      if (!this.closed) {
+      // Only live output on a currently presented pane may update the device
+      // clipboard via OSC 52; historical replay bytes and hidden Warm/Undo
+      // parked panes must never clobber what the operator copied in a visible pane.
+      if (!this.closed && this.presented && !this.replaying && this.committed) {
         const verdict = parseOSC52(data);
         if (verdict.kind === "write") this.options.snippets?.publishOSC(verdict.body);
       }
@@ -1871,9 +1912,72 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
           const rich = extractLiveSelectionRichCopy(this.terminal, this.renderedFontSize());
           const raw = this.terminal.getSelection();
           const text = rich?.plain ?? unwrapHardWrappedLinkSelection(raw) ?? raw;
-          if (text) void this.copyToClips(text, rich?.html);
+          if (text) {
+            const attempt = ++this.selectCopyAttempt;
+            const selEpoch = this.selectionEpoch;
+            const gen = this.generation;
+            void this.copyToClips(text, rich?.html).then((result) => {
+              if (
+                !this.closed
+                && this.presented
+                && result.local
+                && attempt === this.selectCopyAttempt
+                && selEpoch === this.selectionEpoch
+                && gen === this.generation
+              ) {
+                this.showPasteSlotCopied(false);
+              }
+            });
+          }
         }
         return false;
+      }
+      // On Apple browsers (especially Safari/WebKit), selecting scrollback in
+      // HistoryBackdrop creates an xterm buffer selection with a collapsed DOM
+      // selection and an empty helper textarea, where native Cmd+C may not
+      // dispatch a `copy` event. Intercept Cmd+C directly only when neither a
+      // DOM selection nor a focused textarea selection exists.
+      if (
+        !this.closed
+        && !this.selectMode
+        && isApplePlatform()
+        && event.metaKey
+        && !event.ctrlKey
+        && !event.shiftKey
+        && !event.altKey
+        && (event.key === "c" || event.key === "C")
+        && this.terminal.hasSelection()
+      ) {
+        const domSel = document.getSelection();
+        const hasDomSelection = Boolean(domSel && !domSel.isCollapsed && domSel.toString().length > 0);
+        const activeEl = document.activeElement;
+        const hasTextareaSelection = activeEl instanceof HTMLTextAreaElement && activeEl.selectionStart !== activeEl.selectionEnd;
+        if (!hasDomSelection && !hasTextareaSelection) {
+          if (event.type === "keydown") {
+            event.preventDefault();
+            const rich = extractLiveSelectionRichCopy(this.terminal, this.renderedFontSize());
+            const raw = this.terminal.getSelection();
+            const text = rich?.plain ?? unwrapHardWrappedLinkSelection(raw) ?? raw;
+            if (text) {
+              const attempt = ++this.selectCopyAttempt;
+              const selEpoch = this.selectionEpoch;
+              const gen = this.generation;
+              void this.copyToClips(text, rich?.html).then((result) => {
+                if (
+                  !this.closed
+                  && this.presented
+                  && result.local
+                  && attempt === this.selectCopyAttempt
+                  && selEpoch === this.selectionEpoch
+                  && gen === this.generation
+                ) {
+                  this.showPasteSlotCopied(false);
+                }
+              });
+            }
+          }
+          return false;
+        }
       }
       if (
         !this.closed
@@ -2394,8 +2498,20 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     );
     this.terminalDisposables.push(this.terminal.onSelectionChange(() => {
       // A new selection retires the previous outcome: "Selection copied" left
-      // standing over a different selection is a lie.
+      // standing over a different selection is a lie, and an active dwell must
+      // never block copying a newly chosen selection.
+      this.selectionEpoch += 1;
       copyStatus.textContent = "";
+      if (this.selectCopied && this.terminal.hasSelection()) {
+        if (this.selectCopiedTimer !== undefined) clearTimeout(this.selectCopiedTimer);
+        this.selectCopiedTimer = undefined;
+        this.selectCopied = false;
+      }
+      if (this.pasteCopyFailed && this.terminal.hasSelection()) {
+        if (this.pasteCopyFailedTimer !== undefined) clearTimeout(this.pasteCopyFailedTimer);
+        this.pasteCopyFailedTimer = undefined;
+        this.pasteCopyFailed = false;
+      }
       this.historyBackdrop.syncSelection(this.terminal.getSelectionPosition());
       this.renderSheetState();
       // A mouse selection turns the Paste slot into Copy on a fine pointer too.
@@ -2654,7 +2770,11 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
         const selected = resolveSingleSelectedLink(this.contextualSelectionText(), this.linkResolveOptions());
         if (!selected) return;
         this.setSheet(false);
-        this.activateResolvedLink(selected);
+        if (selected.relative) {
+          this.activateRelativeLinkAsync(selected);
+        } else {
+          this.activateResolvedLink(selected);
+        }
       },
       () => !this.closed && !openLinkTile.disabled,
       () => this.keyInteractionGeneration,
@@ -3181,17 +3301,52 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
 
   private installNativeCopySharing(): void {
     const onCopy = (event: ClipboardEvent): void => {
-      if (!event.isTrusted || this.closed) return;
+      if (!event.isTrusted || event.defaultPrevented || this.closed || !this.presented) return;
       const target = event.target;
+      const isDocumentRootTarget = target === null || target === document || target === document.body || target === document.documentElement;
+      const targetInShell = target instanceof Node && this.shell.contains(target);
+      // Strict single-pane ownership: if the copy target belongs to another
+      // workspace pane, drawer, or dialog outside this pane's shell, ignore it
+      // completely even if this pane still holds a frozen DOM range or selection.
+      if (!targetInShell && !isDocumentRootTarget) return;
+
       let text = "";
       let richHtml: string | undefined;
       let terminalOwnedCopy = false;
-      if (target instanceof HTMLTextAreaElement && this.shell.contains(target)) {
-        text = target.value.slice(target.selectionStart, target.selectionEnd);
-        if (!text && this.host.contains(target)) {
+      const isHelperTextarea = target instanceof HTMLTextAreaElement && this.host.contains(target);
+      const targetIsNonTerminalEditable = !isHelperTextarea && (
+        target instanceof HTMLInputElement
+        || target instanceof HTMLTextAreaElement
+        || (target instanceof HTMLElement && target.isContentEditable)
+      );
+
+      if (targetIsNonTerminalEditable) {
+        if (target instanceof HTMLTextAreaElement || target instanceof HTMLInputElement) {
+          const start = target.selectionStart ?? 0;
+          const end = target.selectionEnd ?? 0;
+          if (end > start) text = target.value.slice(start, end);
+        } else {
+          const selection = document.getSelection();
+          if (selection && !selection.isCollapsed) text = selection.toString();
+        }
+      } else if (isHelperTextarea) {
+        // Xterm mirrors live selections into its helper textarea on Linux/X11 and
+        // some browsers; recognize both populated and empty helper textareas as
+        // terminal-owned copies while preserving exact helper substrings.
+        const helperSel = target.value.slice(target.selectionStart, target.selectionEnd);
+        const liveRaw = this.terminal.getSelection();
+        if (helperSel) {
+          if (helperSel === liveRaw) {
+            const rich = extractLiveSelectionRichCopy(this.terminal, this.renderedFontSize());
+            text = rich?.plain ?? unwrapHardWrappedLinkSelection(liveRaw) ?? helperSel;
+            richHtml = rich?.html;
+          } else {
+            text = helperSel;
+          }
+          terminalOwnedCopy = true;
+        } else if (this.terminal.hasSelection()) {
           const rich = extractLiveSelectionRichCopy(this.terminal, this.renderedFontSize());
-          const raw = this.terminal.getSelection();
-          text = rich?.plain ?? unwrapHardWrappedLinkSelection(raw) ?? raw;
+          text = rich?.plain ?? unwrapHardWrappedLinkSelection(liveRaw) ?? liveRaw;
           richHtml = rich?.html;
           terminalOwnedCopy = text.length > 0;
         }
@@ -3205,19 +3360,24 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       } else {
         const selection = document.getSelection();
         const domSelectionEmpty = !selection || selection.isCollapsed;
-        const targetIsEditable = target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement || (target instanceof HTMLElement && target.isContentEditable);
-        if (selection?.anchorNode && selection.focusNode && this.selectBody.contains(selection.anchorNode) && this.selectBody.contains(selection.focusNode)) {
+        const frozenOwnsSelection = this.selectMode
+          && Boolean(
+            selection?.anchorNode
+            && selection.focusNode
+            && this.selectBody.contains(selection.anchorNode)
+            && this.selectBody.contains(selection.focusNode),
+          );
+        if (frozenOwnsSelection && (targetInShell || (!this.workspaceCellMode && isDocumentRootTarget))) {
           const rich = this.frozenSelectionRichCopy();
-          const raw = selection.toString();
+          const raw = selection!.toString();
           text = rich?.plain ?? unwrapHardWrappedLinkSelection(raw) ?? raw;
           richHtml = rich?.html;
           terminalOwnedCopy = text.length > 0;
         } else if (
           this.terminal.hasSelection()
-          && !targetIsEditable
           && (
-            (target instanceof Node && (this.host.contains(target) || (this.viewport.contains(target) && domSelectionEmpty)))
-            || (!this.workspaceCellMode && domSelectionEmpty && (target === document.body || target === document.documentElement || (target instanceof Node && this.shell.contains(target))))
+            (target instanceof Node && (this.host.contains(target) || (targetInShell && domSelectionEmpty)))
+            || (!this.workspaceCellMode && domSelectionEmpty && isDocumentRootTarget)
           )
         ) {
           const rich = extractLiveSelectionRichCopy(this.terminal, this.renderedFontSize());
@@ -3233,13 +3393,49 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
         event.clipboardData.setData("text/plain", text);
         if (richHtml) event.clipboardData.setData("text/html", richHtml);
         event.preventDefault();
+        // Device-local copy is complete synchronously at t = 0 ms: acknowledge
+        // any matching OSC handoff and confirm immediately without waiting for
+        // the background shared-clipboard sync.
+        const normalized = text.replace(/\r\n?/g, "\n");
+        this.options.snippets?.acknowledgeClipboard(normalized);
+        const toastImmediately = !this.options.snippets
+          || (this.options.snippets.snapshot().status !== "unavailable" && isStorableSnippetBody(normalized));
+        this.showPasteSlotCopied(!toastImmediately);
+        if (toastImmediately) {
+          this.showToast("Copied", 1_200);
+        }
       }
       // A normal Ctrl+C without a selection remains the terminal's interrupt.
       // Only an actual browser Copy of selected text creates a shared item.
-      if (text && this.options.snippets) void this.shareCopiedText(text);
+      if (text && this.options.snippets) void this.shareCopiedText(text, terminalOwnedCopy ? true : undefined);
     };
     document.addEventListener("copy", onCopy);
     this.cleanupListeners.push(() => document.removeEventListener("copy", onCopy));
+  }
+
+  private copyViaSynchronousFallback(body: string): boolean {
+    if (typeof document.execCommand !== "function" || !document.body) return false;
+    const prevFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const ta = document.createElement("textarea");
+    ta.value = body;
+    ta.setAttribute("readonly", "");
+    ta.setAttribute("aria-hidden", "true");
+    ta.className = "persea-sr-only";
+    document.body.append(ta);
+    let ok = false;
+    try {
+      ta.select();
+      ta.setSelectionRange(0, body.length);
+      ok = document.execCommand("copy");
+    } catch {
+      ok = false;
+    } finally {
+      ta.remove();
+      if (prevFocus && prevFocus.isConnected) {
+        try { prevFocus.focus({ preventScroll: true }); } catch { /* ignore */ }
+      }
+    }
+    return ok;
   }
 
   private frozenSelectionRichCopy(): Readonly<{ plain: string; html: string }> | undefined {
@@ -3268,15 +3464,26 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       this.showToast(local ? CLIPS_UNAVAILABLE_COPY_TEXT : "Shared clipboard unavailable");
       return "unavailable";
     }
-    if (!isStorableSnippetBody(body)) {
-      this.showToast(local ? CLIPS_TOO_LARGE_COPY_TEXT : "This copy cannot be added to the shared clipboard (16 KB text limit).");
-      return "too_large";
+    const bodyClass = classifySnippetBody(body);
+    if (bodyClass !== "ok") {
+      if (bodyClass === "too_large") {
+        this.showToast(local ? CLIPS_TOO_LARGE_COPY_TEXT : "This copy cannot be added to the shared clipboard (16 KB text limit).");
+        return "too_large";
+      }
+      this.showToast(local ? CLIPS_UNSUPPORTED_COPY_TEXT : "This copy contains unsupported characters for the shared clipboard.");
+      return "refused";
     }
     let outcome: SnippetOutcome;
     try { outcome = await service.createClip(body); } catch { outcome = "unreachable"; }
     if (this.closed) return outcome;
-    if (outcome === "ok") this.showToast(local === true ? "Copied · shared clipboard updated" : "Shared clipboard updated");
-    else this.showToast(local ? "Copied to this device; " + SNIPPET_REFUSALS[outcome].toLocaleLowerCase() : SNIPPET_REFUSALS[outcome]);
+    // Background shared-clipboard sync stays silent on success when local copy
+    // already succeeded at t = 0 ms, avoiding a delayed secondary toast. Surface
+    // a notice only when shared storage refused/failed or local copy failed.
+    if (outcome === "ok") {
+      if (local === false) this.showToast("Saved to shared clipboard");
+    } else {
+      this.showToast(local ? "Copied to this device; " + SNIPPET_REFUSALS[outcome].toLocaleLowerCase() : SNIPPET_REFUSALS[outcome]);
+    }
     return outcome;
   }
 
@@ -3299,17 +3506,33 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
         // Fall back to plain-text clipboard write when rich ClipboardItem is blocked or unsupported.
       }
     }
-    if (!copied) {
-      try { await navigator.clipboard.writeText(body); copied = true; this.options.snippets?.acknowledgeClipboard(body); } catch { /* Shared storage can still accept this explicit copy. */ }
+    if (!copied && typeof navigator.clipboard?.writeText === "function") {
+      try {
+        await navigator.clipboard.writeText(body);
+        copied = true;
+        this.options.snippets?.acknowledgeClipboard(body);
+      } catch {
+        // Fall through to synchronous fallback below when async API is denied.
+      }
+    }
+    if (!copied && typeof navigator.clipboard?.writeText !== "function") {
+      copied = this.copyViaSynchronousFallback(body);
+      if (copied) this.options.snippets?.acknowledgeClipboard(body);
     }
     if (!this.options.snippets || this.options.snippets.snapshot().status === "unavailable") {
       this.showToast(copied ? CLIPS_UNAVAILABLE_COPY_TEXT : "Copy unavailable");
       return { local: copied, store: "not-attempted" };
     }
-    if (!isStorableSnippetBody(body)) {
-      this.showToast(copied ? CLIPS_TOO_LARGE_COPY_TEXT : "This text is too large for the shared clipboard");
+    const bodyClass = classifySnippetBody(body);
+    if (bodyClass !== "ok") {
+      if (bodyClass === "too_large") {
+        this.showToast(copied ? CLIPS_TOO_LARGE_COPY_TEXT : "This text is too large for the shared clipboard");
+        return { local: copied, store: "too-large" };
+      }
+      this.showToast(copied ? CLIPS_UNSUPPORTED_COPY_TEXT : "This text contains unsupported characters for the shared clipboard");
       return { local: copied, store: "too-large" };
     }
+    if (copied) this.showToast("Copied", 1_200);
     void this.shareCopiedText(body, copied);
     return { local: copied, store: "pending" };
   }
@@ -3385,6 +3608,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       const segments: FrozenTerminalSegment[] = [];
       const columnOffsets: number[] = [];
       const columnRanges: Array<Readonly<{ start: number; end: number }>> = [];
+      let oscLinks: Array<string | undefined> | undefined;
       let text = "";
       let copyText = "";
       let leadColumns: number[] = [];
@@ -3449,6 +3673,13 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
         copyText += style.invisible ? " ".repeat(chars.length) : chars;
         leadColumns = [];
         const width = Math.max(1, cell.getWidth());
+        const cellOscUri = this.osc8UriForCell(cell);
+        if (cellOscUri !== undefined) {
+          if (!oscLinks) oscLinks = new Array<string | undefined>(this.terminal.cols);
+          for (let offset = 0; offset < width && column + offset < this.terminal.cols; offset += 1) {
+            oscLinks[column + offset] = cellOscUri;
+          }
+        }
         for (let offset = 0; offset < width && column + offset < this.terminal.cols; offset += 1) {
           leadColumns.push(column + offset);
           columnRanges[column + offset] = Object.freeze({ start: leadStart, end: text.length });
@@ -3485,6 +3716,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
         segments: Object.freeze(segments),
         columnOffsets: Object.freeze(columnOffsets),
         columnRanges: Object.freeze(columnRanges),
+        ...(oscLinks ? { oscLinks: Object.freeze(oscLinks) } : {}),
       }));
     }
     return Object.freeze({
@@ -3795,11 +4027,11 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     else this.copyLiveSelection(text);
   }
 
-  private showPasteSlotCopied(): void {
+  private showPasteSlotCopied(announce = true): void {
     if (this.selectCopiedTimer !== undefined) clearTimeout(this.selectCopiedTimer);
     this.selectCopied = true;
     this.renderContextualSelectionState();
-    this.announceCopy(this.selectAnnouncement, "Selection copied");
+    if (announce) this.announceCopy(this.selectAnnouncement, "Selection copied");
     this.selectCopiedTimer = setTimeout(() => {
       this.selectCopiedTimer = undefined;
       this.selectCopied = false;
@@ -3831,7 +4063,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
         // the copied range is consumed, so the slot can return to
         // Paste after the dwell; a failed copy keeps the range for a retry.
         this.terminal.clearSelection();
-        this.showPasteSlotCopied();
+        this.showPasteSlotCopied(false);
       } else {
         this.showPasteSlotCopyFailed();
       }
@@ -3853,7 +4085,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
         return;
       }
       this.exitSelectMode();
-      this.showPasteSlotCopied();
+      this.showPasteSlotCopied(false);
     });
   }
 
@@ -3923,7 +4155,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     composer.showWithoutFocus();
   }
 
-  private showToast(text: string): void {
+  private showToast(text: string, durationMs = TOAST_MS): void {
     if (this.closed) return;
     if (this.toastTimer !== undefined) clearTimeout(this.toastTimer);
     this.toast.textContent = text;
@@ -3933,7 +4165,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       if (this.closed) return;
       this.toast.hidden = true;
       this.toast.textContent = "";
-    }, TOAST_MS);
+    }, durationMs);
   }
 
   // --- COMMIT focus claim -------------------------------------------------------
@@ -4252,6 +4484,16 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       this.fitHintPending = true;
       if (this.searchOpen && this.searchInput.value.length > 0) {
         this.scheduleSearchRefresh();
+      }
+      if (this.panePathStatus !== "known" && this.options.refreshPanePath) {
+        const realm = this.currentPaneRealm();
+        if (realm && this.fileBrowserRealms.includes(realm)) {
+          const canRetry = this.panePathStatus === "unknown"
+            || Date.now() - this.panePathLastAttemptMs >= PANE_PATH_REFRESH_MIN_INTERVAL_MS;
+          if (canRetry) {
+            void this.runCoalescedPanePathRefresh();
+          }
+        }
       }
       return "ENQUEUED";
     }
@@ -5062,6 +5304,8 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     aliasLabel?: string;
     composerStorageScope: string;
     historyRows?: ScrollbackRows;
+    panePath?: string;
+    panePathKnown?: boolean;
     stageImage?: (file: File, signal: AbortSignal) => Promise<ComposerStagedImage>;
   }>): void {
     if (this.closed) return;
@@ -5086,6 +5330,11 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.renderAliasControls();
     this.sessionDraftScope = value.composerStorageScope;
     this.scrollbackScope = value.composerStorageScope;
+    this.abortPanePathRefresh();
+    this.panePathLastAttemptMs = 0;
+    this.panePathStatus = value.panePathKnown || value.panePath !== undefined ? "known" : "unknown";
+    this.relativeStatVerifier.clear();
+    this.setPanePath(value.panePath);
     this.syncFilesToolbarButton();
     // The old session's input is settled before the composer changes scope.
     this.retireInput(true);
@@ -5235,6 +5484,10 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.clearSilentInputResume();
     this.modeOrderSerial++;
     this.linkUI.dispose();
+    this.cancelRelativeHover();
+    this.relativeActionToken += 1;
+    this.abortPanePathRefresh();
+    this.relativeStatVerifier.clear();
     this.closeSearch(false);
     this.liveSearchLayer.remove();
     this.liveLinkLayer.remove();
@@ -5655,6 +5908,63 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.syncFilesToolbarButton();
   }
 
+  setPanePath(panePath: string | undefined): void {
+    if (this.closed) return;
+    const normalized = normalizeAbsoluteDirPath(panePath);
+    this.panePathUpdatedAtMs = Date.now();
+    this.panePathStatus = "known";
+    if (this.panePath === normalized) return;
+    this.panePath = normalized;
+    if (!this.panePathRefreshInFlight) {
+      this.relativeActionToken += 1;
+      this.linkUI.hidePill();
+    }
+    this.cancelRelativeHover();
+    this.clearLinkHoverState();
+  }
+
+  abortPanePathRefresh(): void {
+    this.panePathRefreshAbort?.abort();
+    this.panePathRefreshAbort = undefined;
+    this.panePathRefreshInFlight = undefined;
+  }
+
+  private runCoalescedPanePathRefresh(): Promise<
+    Readonly<{ status: "ok"; panePath: string | undefined } | { status: "missing" } | { status: "error" }>
+  > {
+    if (this.closed || !this.options.refreshPanePath) {
+      return Promise.resolve(Object.freeze({ status: "missing" as const }));
+    }
+    if (this.panePathRefreshInFlight) return this.panePathRefreshInFlight;
+    this.panePathLastAttemptMs = Date.now();
+    const abort = new AbortController();
+    this.panePathRefreshAbort = abort;
+    const promise = this.options.refreshPanePath(abort.signal)
+      .then((res) => {
+        if (this.closed || abort.signal.aborted) {
+          return Object.freeze({ status: "error" as const });
+        }
+        if (res.status === "ok" || res.status === "missing") {
+          this.panePathStatus = "known";
+        } else if (this.panePathStatus !== "known") {
+          this.panePathStatus = "transient_error";
+        }
+        return res;
+      })
+      .catch(() => {
+        if (!this.closed && this.panePathStatus !== "known") {
+          this.panePathStatus = "transient_error";
+        }
+        return Object.freeze({ status: "error" as const });
+      })
+      .finally(() => {
+        if (this.panePathRefreshAbort === abort) this.panePathRefreshAbort = undefined;
+        if (this.panePathRefreshInFlight === promise) this.panePathRefreshInFlight = undefined;
+      });
+    this.panePathRefreshInFlight = promise;
+    return promise;
+  }
+
   private syncFilesToolbarButton(): void {
     const realm = this.currentPaneRealm();
     const available = !this.workspaceCellMode
@@ -5667,9 +5977,19 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   private activateResolvedLink(
     item: Readonly<{ url: string; kind: "url" | "file"; file?: FileLinkTarget }>,
     clientX?: number,
+    activationToken?: number,
   ): boolean {
+    if (activationToken === undefined) {
+      this.relativeActionToken += 1;
+    }
     if (item.kind === "file" && item.file?.realm && this.onOpenFileCb) {
-      if (this.onOpenFileCb(item.file, clientX !== undefined ? { clientX } : undefined)) {
+      const anchor = clientX !== undefined || activationToken !== undefined
+        ? Object.freeze({
+          ...(clientX !== undefined ? { clientX } : {}),
+          ...(activationToken !== undefined ? { activationToken } : {}),
+        })
+        : undefined;
+      if (this.onOpenFileCb(item.file, anchor)) {
         return true;
       }
     }
@@ -5688,7 +6008,121 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     if (!hasBuiltIn && !this.filePreviewUrl) return undefined;
     return Object.freeze({
       ...(hasBuiltIn && realm ? { realm, fileBrowserRealms: this.fileBrowserRealms } : {}),
+      ...(hasBuiltIn && this.panePath ? { panePath: this.panePath } : {}),
       ...(this.filePreviewUrl ? { filePreviewUrl: this.filePreviewUrl } : {}),
+    });
+  }
+
+  private buildResolvedRelativeTarget(
+    realm: string,
+    target: FileLinkTarget,
+  ): Readonly<{ url: string; raw: string; copyText: string; kind: "file"; file: FileLinkTarget }> | undefined {
+    const { col: _omittedCol, ...lineOnly } = target;
+    const boundTarget: FileLinkTarget = Object.freeze({ ...lineOnly, realm });
+    const builtInUrl = buildBuiltInFileUrl(realm, boundTarget);
+    if (!builtInUrl) return undefined;
+    return Object.freeze({
+      url: builtInUrl,
+      raw: formatFileLinkLabel(boundTarget),
+      copyText: boundTarget.path,
+      kind: "file" as const,
+      file: boundTarget,
+    });
+  }
+
+  private async verifyAndResolveRelativeLink(
+    item: Readonly<{ url: string; raw?: string; copyText?: string; kind: "url" | "file"; file?: FileLinkTarget; relative?: true; relativeText?: string }>,
+    allowRefresh: boolean,
+  ): Promise<
+    Readonly<
+      | { kind: "ok"; resolved: Readonly<{ url: string; raw: string; copyText: string; kind: "file"; file: FileLinkTarget }> }
+      | { kind: "missing" }
+      | { kind: "forbidden" }
+      | { kind: "error" }
+      | { kind: "aborted" }
+    >
+  > {
+    if (this.closed || item.kind !== "file" || !item.file?.realm) return Object.freeze({ kind: "missing" as const });
+    const realm = item.file.realm;
+    if (!this.fileBrowserRealms.includes(realm)) return Object.freeze({ kind: "missing" as const });
+
+    let activeFile: FileLinkTarget = item.file;
+    let refreshedThisCall = false;
+
+    const tryRefreshPanePath = async (minIntervalMs: number): Promise<boolean> => {
+      if (!allowRefresh || !item.relativeText || !this.options.refreshPanePath) return false;
+      if (Date.now() - this.panePathLastAttemptMs < minIntervalMs && !this.panePathRefreshInFlight) return false;
+      refreshedThisCall = true;
+      const res = await this.runCoalescedPanePathRefresh();
+      if (this.closed || res.status !== "ok" || !res.panePath) return false;
+      const rebased = parseRelativePathCandidate(item.relativeText, res.panePath);
+      if (!rebased) return false;
+      const changed = rebased.path !== activeFile.path;
+      activeFile = Object.freeze({ ...rebased, realm });
+      return changed;
+    };
+
+    // On explicit activation, refresh an aged working-directory observation
+    // BEFORE accepting a positive stat so a routine `cd` between two folders
+    // that both contain `README.md` opens the current directory's file.
+    if (allowRefresh && Date.now() - this.panePathUpdatedAtMs >= PANE_PATH_ACTIVATION_MAX_AGE_MS) {
+      await tryRefreshPanePath(PANE_PATH_REFRESH_MIN_INTERVAL_MS);
+      if (this.closed) return Object.freeze({ kind: "aborted" as const });
+    }
+
+    const verifyOnce = (target: FileLinkTarget): Promise<StatVerifyResult> =>
+      this.relativeStatVerifier.verify(realm, target.path, {
+        bypassMissCache: allowRefresh,
+        priority: allowRefresh ? "action" : "hover",
+      });
+
+    let statResult = await verifyOnce(activeFile);
+    if (this.closed || statResult === "aborted") return Object.freeze({ kind: "aborted" as const });
+    if (statMatchesTarget(statResult, activeFile.expectDir)) {
+      const resolved = this.buildResolvedRelativeTarget(realm, activeFile);
+      return resolved ? Object.freeze({ kind: "ok" as const, resolved }) : Object.freeze({ kind: "missing" as const });
+    }
+    if (statResult === "error") return Object.freeze({ kind: "error" as const });
+    if (statResult === "forbidden") return Object.freeze({ kind: "forbidden" as const });
+
+    // Only retry directory refresh on an actual miss (or file-vs-dir mismatch),
+    // never on 403/5xx outages, and honor the refresh throttle.
+    if (allowRefresh && !refreshedThisCall) {
+      const changedDir = await tryRefreshPanePath(PANE_PATH_REFRESH_MIN_INTERVAL_MS);
+      if (this.closed) return Object.freeze({ kind: "aborted" as const });
+      if (changedDir) {
+        statResult = await verifyOnce(activeFile);
+        if (this.closed || statResult === "aborted") return Object.freeze({ kind: "aborted" as const });
+        if (statMatchesTarget(statResult, activeFile.expectDir)) {
+          const resolved = this.buildResolvedRelativeTarget(realm, activeFile);
+          return resolved ? Object.freeze({ kind: "ok" as const, resolved }) : Object.freeze({ kind: "missing" as const });
+        }
+        if (statResult === "error") return Object.freeze({ kind: "error" as const });
+        if (statResult === "forbidden") return Object.freeze({ kind: "forbidden" as const });
+      }
+    }
+    return Object.freeze({ kind: "missing" as const });
+  }
+
+  private activateRelativeLinkAsync(
+    item: Readonly<{ url: string; raw?: string; copyText?: string; kind: "url" | "file"; file?: FileLinkTarget; relative?: true; relativeText?: string }>,
+    clientX?: number,
+  ): void {
+    const token = ++this.relativeActionToken;
+    const drawerToken = this.beginFileActivationCb?.();
+    const gen = this.generation;
+    const selEpoch = this.selectEpoch;
+    void this.verifyAndResolveRelativeLink(item, true).then((outcome) => {
+      if (this.closed || !this.presented || token !== this.relativeActionToken || gen !== this.generation || selEpoch !== this.selectEpoch) return;
+      if (outcome.kind === "ok") {
+        this.activateResolvedLink(outcome.resolved, clientX, drawerToken);
+      } else if (outcome.kind === "missing") {
+        this.showToast("File not found in working directory", 2_000);
+      } else if (outcome.kind === "forbidden") {
+        this.showToast("Path is outside configured file-browser roots", 2_200);
+      } else if (outcome.kind === "error") {
+        this.showToast("Could not check file right now", 2_000);
+      }
     });
   }
 
@@ -6919,6 +7353,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     canSplitSession?: SessionSwitcherHostCallbacks["canSplitSession"];
     splitSession?: SessionSwitcherHostCallbacks["splitSession"];
     loadWorkspaces?: SessionSwitcherHostCallbacks["loadWorkspaces"];
+    beginFileActivation?: UnifiedTerminalPageOptions["beginFileActivation"];
     onOpenFile?: UnifiedTerminalPageOptions["onOpenFile"];
     onBrowseFiles?: UnifiedTerminalPageOptions["onBrowseFiles"];
   }>): void {
@@ -6926,6 +7361,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.claimFocusPolicy = next.claimFocusOnCommit;
     this.onScrollbackChangedCb = next.onScrollbackChanged;
     this.watchReadOnlyPolicy = next.watchReadOnly;
+    this.beginFileActivationCb = next.beginFileActivation;
     this.onOpenFileCb = next.onOpenFile;
     this.onBrowseFilesCb = next.onBrowseFiles;
     this.syncFilesToolbarButton();
@@ -8383,7 +8819,18 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.syncSelectLinkHighlight(undefined);
   }
 
+  private cancelRelativeHover(): void {
+    if (this.relativeHoverTimer !== undefined) {
+      window.clearTimeout(this.relativeHoverTimer);
+      this.relativeHoverTimer = undefined;
+    }
+    this.relativeHoverToken += 1;
+    this.relativeHoverKey = "";
+    this.relativeStatVerifier.cancelQueuedHovers();
+  }
+
   private clearLinkHoverVisuals(): void {
+    this.cancelRelativeHover();
     this.clearLiteralLinkHighlights();
     this.linkUI.hideStatus();
     delete this.shell.dataset.linkHover;
@@ -8402,9 +8849,11 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   }
 
   private clearHoverAndPending(): void {
+    this.linkModifierHeld = false;
     this.lastLinkPointer = undefined;
     this.pendingDesktopLink = undefined;
     this.pendingTouchLink = undefined;
+    this.relativeActionToken += 1;
     this.linkUI.clearWindowClickSuppression();
     this.clearLinkHoverState();
   }
@@ -8412,6 +8861,60 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   private clearLinkInteractions(): void {
     this.clearHoverAndPending();
     this.linkUI.hidePill();
+  }
+
+  private osc8UriForCell(cell: unknown): string | undefined {
+    const ext = (cell as { extended?: { urlId?: number } } | undefined)?.extended;
+    const urlId = typeof ext?.urlId === "number" ? ext.urlId : 0;
+    if (urlId <= 0) return undefined;
+    const service = (this.terminal as unknown as {
+      _core?: { _oscLinkService?: { getLinkData?(id: number): { uri?: string } | undefined } };
+    })._core?._oscLinkService;
+    const uri = service?.getLinkData?.(urlId)?.uri;
+    return typeof uri === "string" && uri.length > 0 ? uri : "";
+  }
+
+  private resolveOsc8AtBufferCell(
+    buffer: IBuffer,
+    row: number,
+    col: number,
+  ): Readonly<{ present: true; link?: ResolvedTerminalLink }> | undefined {
+    const line = buffer.getLine(row);
+    const cell = line?.getCell(col);
+    const ext = (cell as { extended?: { urlId?: number } } | undefined)?.extended;
+    const urlId = typeof ext?.urlId === "number" ? ext.urlId : 0;
+    if (urlId <= 0) return undefined;
+    const uri = this.osc8UriForCell(cell);
+    if (!uri) return Object.freeze({ present: true as const });
+    const resolved = resolveOscLinkUri(uri, this.linkResolveOptions());
+    if (!resolved) return Object.freeze({ present: true as const });
+    const cols = this.terminal.cols;
+    let startCol = col;
+    while (startCol > 0) {
+      const prev = line?.getCell(startCol - 1);
+      const prevId = (prev as { extended?: { urlId?: number } } | undefined)?.extended?.urlId ?? 0;
+      if (prevId !== urlId) break;
+      startCol -= 1;
+    }
+    let endCol = col + Math.max(1, cell?.getWidth() ?? 1);
+    while (endCol < cols) {
+      const next = line?.getCell(endCol);
+      const nextId = (next as { extended?: { urlId?: number } } | undefined)?.extended?.urlId ?? 0;
+      if (nextId !== urlId) break;
+      endCol += Math.max(1, next?.getWidth() ?? 1);
+    }
+    return Object.freeze({
+      present: true as const,
+      link: Object.freeze({
+        url: resolved.url,
+        raw: resolved.raw,
+        copyText: resolved.copyText,
+        kind: resolved.kind,
+        ...(resolved.file ? { file: resolved.file } : {}),
+        source: "osc8" as const,
+        segments: Object.freeze([Object.freeze({ row, startCol, endCol })]),
+      }),
+    });
   }
 
   private resolveTerminalLinkAtClientPoint(clientX: number, clientY: number): Readonly<{
@@ -8454,6 +8957,19 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       });
     }
 
+    // Check explicit OSC 8 cell metadata directly so first touch taps and
+    // scrollback rows honor explicit OSC 8 destinations without prior hover,
+    // and never fall back to relative-path guesses on an explicit OSC 8 cell.
+    const cellOsc = this.resolveOsc8AtBufferCell(buffer, bufferRow, cell.column);
+    if (cellOsc) {
+      if (!cellOsc.link) return undefined;
+      return Object.freeze({
+        link: cellOsc.link,
+        anchor: this.terminalLinkAnchorRect(cellOsc.link.segments, bufferRow),
+        isLiveCell,
+      });
+    }
+
     const link = resolveLinkAt(bufferLineSource(buffer, this.terminal.cols), bufferRow, cell.column, this.linkResolveOptions());
     if (!link) return undefined;
     return Object.freeze({
@@ -8472,6 +8988,14 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     const zoom = this.localZoomFactor();
     const cell = this.readerSplit.linkCellAtClientPoint(clientX, clientY, zoom);
     if (!cell) return undefined;
+    const cellOsc = this.resolveOsc8AtBufferCell(this.terminal.buffer.normal, cell.row, cell.col);
+    if (cellOsc) {
+      if (!cellOsc.link) return undefined;
+      return Object.freeze({
+        link: cellOsc.link,
+        anchor: this.readerSplit.linkAnchorRect(cellOsc.link.segments, zoom),
+      });
+    }
     const link = resolveLinkAt(bufferLineSource(this.terminal.buffer.normal, this.terminal.cols), cell.row, cell.col, this.linkResolveOptions());
     if (!link) return undefined;
     return Object.freeze({
@@ -8505,6 +9029,34 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     if (relX < 0) return undefined;
     const col = Math.floor(relX / cellWidth);
     if (col < 0 || col >= snapshot.columns) return undefined;
+    const frozenRow = snapshot.lines[rowIndex];
+    const frozenOscUri = frozenRow?.oscLinks?.[col];
+    if (frozenOscUri !== undefined) {
+      if (!frozenOscUri) return undefined;
+      const resolved = resolveOscLinkUri(frozenOscUri, this.linkResolveOptions());
+      if (!resolved) return undefined;
+      let startCol = col;
+      while (startCol > 0 && frozenRow?.oscLinks?.[startCol - 1] === frozenOscUri) startCol -= 1;
+      let endCol = col + 1;
+      while (endCol < snapshot.columns && frozenRow?.oscLinks?.[endCol] === frozenOscUri) endCol += 1;
+      const seg: LinkSegment = Object.freeze({ row: rowIndex, startCol, endCol });
+      const link: ResolvedTerminalLink = Object.freeze({
+        url: resolved.url,
+        raw: resolved.raw,
+        copyText: resolved.copyText,
+        kind: resolved.kind,
+        ...(resolved.file ? { file: resolved.file } : {}),
+        source: "osc8" as const,
+        segments: Object.freeze([seg]),
+      });
+      const anchor: LinkAnchorRect = Object.freeze({
+        left: Math.max(bodyRect.left, rowRect.left + startCol * cellWidth * zoom),
+        top: Math.max(bodyRect.top, rowRect.top),
+        right: Math.min(visibleRight, rowRect.left + endCol * cellWidth * zoom),
+        bottom: Math.min(visibleBottom, rowRect.bottom),
+      });
+      return Object.freeze({ link, anchor });
+    }
     const link = resolveLinkAt(frozenLineSource(snapshot), rowIndex, col, this.linkResolveOptions());
     if (!link) return undefined;
     const seg = link.segments.find((s) => s.row === rowIndex) ?? link.segments[0];
@@ -8531,13 +9083,10 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   }
 
   private installLinkInteractions(): void {
-    const evaluateHoverAt = (surface: "terminal" | "reader" | "select", clientX: number, clientY: number): void => {
-      if (this.closed || !this.presented || this.historyDrag?.active || this.readerSplit.isDraggingSelection()) return;
-      const hit = this.resolveLinkOnSurface(surface, clientX, clientY);
-      if (!hit) {
-        this.clearLinkHoverState();
-        return;
-      }
+    const applyHoverVisuals = (
+      surface: "terminal" | "reader" | "select",
+      hit: Readonly<{ link: ResolvedTerminalLink; anchor?: LinkAnchorRect; isLiveCell?: boolean; oscSnapshotText?: string }>,
+    ): void => {
       if (hit.link.source === "osc8") {
         // xterm paints the native OSC 8 underline; keep our toolbar readout synchronized.
         this.clearLiteralLinkHighlights();
@@ -8571,6 +9120,57 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       });
     };
 
+    const evaluateHoverAt = (surface: "terminal" | "reader" | "select", clientX: number, clientY: number): void => {
+      if (this.closed || !this.presented || this.historyDrag?.active || this.readerSplit.isDraggingSelection()) return;
+      const hit = this.resolveLinkOnSurface(surface, clientX, clientY);
+      if (!hit) {
+        this.clearLinkHoverState();
+        return;
+      }
+      if (hit.link.relative && hit.link.file?.realm) {
+        const realm = hit.link.file.realm;
+        const targetPath = hit.link.file.path;
+        const expectDir = hit.link.file.expectDir;
+        const cached = this.relativeStatVerifier.peek(realm, targetPath);
+        if (cached !== undefined) {
+          if (statMatchesTarget(cached, expectDir)) {
+            this.cancelRelativeHover();
+            applyHoverVisuals(surface, hit);
+          } else {
+            this.clearLinkHoverState();
+          }
+          return;
+        }
+        const hoverKey = `${surface}\0${hit.link.url}`;
+        if (this.relativeHoverKey === hoverKey) return;
+        this.clearLinkHoverState();
+        this.relativeHoverKey = hoverKey;
+        const token = ++this.relativeHoverToken;
+        const gen = this.generation;
+        const selEpoch = this.selectEpoch;
+        const expectedUrl = hit.link.url;
+        this.relativeHoverTimer = window.setTimeout(() => {
+          this.relativeHoverTimer = undefined;
+          if (this.closed || !this.presented || !this.linkModifierHeld || token !== this.relativeHoverToken || gen !== this.generation || selEpoch !== this.selectEpoch) return;
+          void this.relativeStatVerifier.verify(realm, targetPath, { priority: "hover" }).then((statRes) => {
+            if (this.closed || !this.presented || !this.linkModifierHeld || token !== this.relativeHoverToken || gen !== this.generation || selEpoch !== this.selectEpoch) return;
+            if (!statMatchesTarget(statRes, expectDir)) {
+              this.clearLinkHoverState();
+              return;
+            }
+            const pointer = this.lastLinkPointer;
+            if (!pointer || pointer.surface !== surface) return;
+            const current = this.resolveLinkOnSurface(pointer.surface, pointer.clientX, pointer.clientY);
+            if (!current || current.link.url !== expectedUrl) return;
+            applyHoverVisuals(pointer.surface, current);
+          });
+        }, 90);
+        return;
+      }
+      this.cancelRelativeHover();
+      applyHoverVisuals(surface, hit);
+    };
+
     const updateHover = (surface: "terminal" | "reader" | "select", event: MouseEvent): void => {
       if (
         this.closed
@@ -8581,15 +9181,18 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       ) return;
       this.lastLinkPointer = Object.freeze({ surface, clientX: event.clientX, clientY: event.clientY });
       if (!isLinkActivationModifier(event)) {
+        this.linkModifierHeld = false;
         this.clearLinkHoverVisuals();
         return;
       }
+      this.linkModifierHeld = true;
       evaluateHoverAt(surface, event.clientX, event.clientY);
     };
 
     const onModifierKeyDown = (event: KeyboardEvent): void => {
       if (event.repeat || this.closed || !this.presented) return;
       if (!isLinkActivationModifierKey(event.key) || event.altKey) return;
+      this.linkModifierHeld = true;
       const pointer = this.lastLinkPointer;
       if (!pointer) return;
       evaluateHoverAt(pointer.surface, pointer.clientX, pointer.clientY);
@@ -8597,11 +9200,14 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
 
     const onModifierKeyUp = (event: KeyboardEvent): void => {
       if (!isLinkActivationModifierKey(event.key)) return;
+      this.linkModifierHeld = false;
       this.clearLinkHoverVisuals();
     };
 
     const onMouseDownCapture = (surface: "terminal" | "reader" | "select") => (event: MouseEvent): void => {
-      if (!event.isTrusted || event.button !== 0 || !isLinkActivationModifier(event)) return;
+      if (!event.isTrusted || event.button !== 0) return;
+      this.relativeActionToken += 1;
+      if (!isLinkActivationModifier(event)) return;
       if (this.closed || !this.presented) return;
       const hit = this.resolveLinkOnSurface(surface, event.clientX, event.clientY);
       if (!hit) return;
@@ -8613,6 +9219,8 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
         url: hit.link.url,
         kind: hit.link.kind,
         ...(hit.link.file ? { file: hit.link.file } : {}),
+        ...(hit.link.relative ? { relative: true as const } : {}),
+        ...(hit.link.relativeText ? { relativeText: hit.link.relativeText } : {}),
         startX: event.clientX,
         startY: event.clientY,
         generation: this.generation,
@@ -8648,6 +9256,26 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       event.stopPropagation();
       event.stopImmediatePropagation();
       this.linkUI.suppressNextWindowClick(250);
+      if (pending.relative && pending.file?.realm) {
+        const cached = this.relativeStatVerifier.peek(pending.file.realm, pending.file.path);
+        const freshBase = Date.now() - this.panePathUpdatedAtMs < PANE_PATH_ACTIVATION_MAX_AGE_MS;
+        if (freshBase && cached !== undefined && statMatchesTarget(cached, pending.file.expectDir)) {
+          this.activateResolvedLink({
+            url: pending.url,
+            kind: pending.kind,
+            file: pending.file,
+          }, event.clientX);
+        } else {
+          this.activateRelativeLinkAsync({
+            url: pending.url,
+            kind: pending.kind,
+            file: pending.file,
+            relative: true,
+            ...(pending.relativeText ? { relativeText: pending.relativeText } : {}),
+          }, event.clientX);
+        }
+        return;
+      }
       this.activateResolvedLink({
         url: pending.url,
         kind: pending.kind,
@@ -8657,6 +9285,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
 
     const onTouchPointerDown = (surface: "terminal" | "reader" | "select") => (event: PointerEvent): void => {
       if (!event.isTrusted || event.pointerType !== "touch") return;
+      this.relativeActionToken += 1;
       if (!event.isPrimary) {
         this.pendingTouchLink = undefined;
         return;
@@ -8709,13 +9338,45 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       if (pending.surface === "terminal" && this.selectMode) return;
       const current = this.resolveLinkOnSurface(pending.surface, event.clientX, event.clientY);
       if (!current || current.link.url !== pending.url) return;
+      const anchorPt = Object.freeze({ x: event.clientX, y: event.clientY });
+      if (current.link.relative && current.link.file?.realm) {
+        const cached = this.relativeStatVerifier.peek(current.link.file.realm, current.link.file.path);
+        const freshBase = Date.now() - this.panePathUpdatedAtMs < PANE_PATH_ACTIVATION_MAX_AGE_MS;
+        if (freshBase && cached !== undefined && statMatchesTarget(cached, current.link.file.expectDir)) {
+          this.relativeActionToken += 1;
+          this.linkUI.showPill({
+            url: current.link.url,
+            label: current.link.raw,
+            copyText: current.link.copyText,
+            kind: current.link.kind,
+            file: current.link.file,
+          }, anchorPt);
+          return;
+        }
+        const token = ++this.relativeActionToken;
+        const gen = this.generation;
+        const selEpoch = this.selectEpoch;
+        void this.verifyAndResolveRelativeLink(current.link, true).then((outcome) => {
+          if (this.closed || !this.presented || token !== this.relativeActionToken || gen !== this.generation || selEpoch !== this.selectEpoch) return;
+          if (outcome.kind !== "ok") return;
+          this.linkUI.showPill({
+            url: outcome.resolved.url,
+            label: outcome.resolved.raw,
+            copyText: outcome.resolved.copyText,
+            kind: outcome.resolved.kind,
+            file: outcome.resolved.file,
+          }, anchorPt);
+        });
+        return;
+      }
+      this.relativeActionToken += 1;
       this.linkUI.showPill({
         url: current.link.url,
         label: current.link.raw,
         copyText: current.link.copyText,
         kind: current.link.kind,
         ...(current.link.file ? { file: current.link.file } : {}),
-      }, Object.freeze({ x: event.clientX, y: event.clientY }));
+      }, anchorPt);
     };
 
     const onTouchCancel = (): void => {

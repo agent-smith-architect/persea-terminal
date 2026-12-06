@@ -111,7 +111,7 @@ function installClipboardMock() {
     read(){state.reads.push(snapshot("read"));const result=()=>[{types:[...(state.text?["text/plain"]:[]),...(state.image?["image/png"]:[])],getType:async type=>type==="image/png"?imageBlob():new Blob([state.text],{type:"text/plain"})}];return state.hold?new Promise(resolve=>state.pending.push(()=>resolve(result()))):Promise.resolve(result());},
     readText(){state.reads.push(snapshot("readText"));return Promise.resolve(state.text);},
     writeText(text){state.writes.push({...snapshot("writeText"),text});return Promise.resolve();},
-    write(items){const entry={...snapshot("write"),types:items.flatMap(item=>item.types),resolved:false};state.writes.push(entry);return Promise.all(items.map(async item=>{for(const type of item.types){const blob=await item.getType(type);state.items.push({type,size:blob.size});}})).then(()=>{entry.resolved=true;});}
+    write(items){const entry={...snapshot("write"),types:items.flatMap(item=>item.types),resolved:false};state.writes.push(entry);return Promise.all(items.map(async item=>{for(const type of item.types){const blob=await item.getType(type);if(type==="text/plain")entry.text=await blob.text();state.items.push({type,size:blob.size});}})).then(()=>{entry.resolved=true;});}
   }});
 }
 

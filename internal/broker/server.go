@@ -2414,9 +2414,11 @@ func (s *Server) readInventoryServer(server config.TmuxServer, budget int) inven
 			if tabIdx := strings.IndexByte(fixed, '\t'); tabIdx > 0 {
 				sid := fixed[:tabIdx]
 				if validSessionID(sid) {
+					sanitizedPath := sanitizePaneFact(parts[2], 256)
 					snapshot.paneFacts[sid] = sessionPaneFact{
-						command: sanitizePaneFact(parts[1], 64),
-						path:    sanitizePaneFact(parts[2], 256),
+						command:   sanitizePaneFact(parts[1], 64),
+						path:      sanitizedPath,
+						pathLossy: sanitizedPath != parts[2],
 					}
 				}
 			}
@@ -2476,6 +2478,7 @@ func (s *Server) projectInventoryServer(server config.TmuxServer, limit int, sna
 			OutputActivity:  latestOutput(p[10]),
 			PaneCommand:     fact.command,
 			PanePath:        fact.path,
+			PanePathLossy:   fact.pathLossy,
 			AlternateScreen: p[7] == "1",
 		}
 		if s.unified != nil {

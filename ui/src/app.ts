@@ -12,7 +12,7 @@ export { WebSocketAttachmentTransport } from "./websocket_attachment_transport";
 
 import { validateComposerStorageScope } from "./composer_storage_scope";
 import { UnifiedPaneController, fetchInventory, freshHandle, type ResolvedPaneIdentity, type SessionSwitchBoundState, type SessionSwitchCommitPhase, type UnifiedEngine, type UnifiedPaneObserver } from "./unified_pane_controller";
-import { Dashboard, adoptFailureMessage, authorityFromDraftScope, parseHistoryChoice, resolveDraftScope, takeVerifiedTerminalHandle, unifiedAdoptURL, unifiedBlockedMessage, type AttachmentMode, type DashboardSession, type HistoryChoice } from "./dashboard";
+import { Dashboard, adoptFailureMessage, authorityFromDraftScope, parseHistoryChoice, resolvablePanePath, resolveDraftScope, takeVerifiedTerminalHandle, unifiedAdoptURL, unifiedBlockedMessage, type AttachmentMode, type DashboardSession, type HistoryChoice } from "./dashboard";
 import { boundedFetch, RequestTimeoutError } from "./bounded_fetch";
 import { refreshCSRFToken } from "./csrf_refresh";
 import { stageSessionAttachment } from "./image_staging_client";
@@ -140,6 +140,8 @@ type MountUnifiedTerminalOptions = Readonly<{
   sourceLabel?: string;
   aliasLabel?: string;
   imageRealm?: string;
+  panePath?: string;
+  panePathKnown?: boolean;
   claimIntent: boolean;
   stagedCandidate?: PendingSessionIdentity;
   preferences?: OperatorPreferencesService;
@@ -252,6 +254,8 @@ async function mountUnifiedTerminal(params: MountUnifiedTerminalOptions): Promis
         sourceLabel: session.name,
         ...(session.aliases[0]?.displayAlias ? { aliasLabel: session.aliases[0].displayAlias } : {}),
         ...(session.canStageImages ? { imageRealm: session.realm } : {}),
+        ...(resolvablePanePath(session) ? { panePath: resolvablePanePath(session) } : {}),
+        panePathKnown: true,
         // Explicit "Take control" from read-only carries operator intent;
         // "Watch read-only" never claims control.
         claimIntent: targetMode === "control",
@@ -295,15 +299,18 @@ async function mountUnifiedTerminal(params: MountUnifiedTerminalOptions): Promis
     ...(capabilities.filePreviewUrl ? { filePreviewUrl: capabilities.filePreviewUrl } : {}),
     ...(capabilities.fileBrowserRealms.length > 0 ? { fileBrowserRealms: capabilities.fileBrowserRealms } : {}),
     ...(decodedScope?.realm || boundImageRealm ? { paneRealm: decodedScope?.realm ?? boundImageRealm } : {}),
+    ...(params.identityVerified && params.panePath ? { panePath: params.panePath } : {}),
+    ...(params.identityVerified && params.panePathKnown ? { panePathKnown: true } : {}),
     ...(fileDrawer ? {
-      onOpenFile: (target) => {
+      beginFileActivation: () => fileDrawer.beginActivation(),
+      onOpenFile: (target, anchor) => {
         if (!target.realm || !capabilities.fileBrowserRealms.includes(target.realm)) return false;
         fileDrawer.open({
           realm: target.realm,
           path: target.path,
           ...(target.line !== undefined ? { line: target.line } : {}),
           ...(target.endLine !== undefined ? { endLine: target.endLine } : {}),
-        });
+        }, anchor?.activationToken !== undefined ? { activationToken: anchor.activationToken } : undefined);
         return true;
       },
       onBrowseFiles: (realm: string) => {
@@ -607,6 +614,8 @@ async function mountAdoptEntry(
       sourceLabel: session.name,
       ...(session.aliases[0]?.displayAlias ? { aliasLabel: session.aliases[0].displayAlias } : {}),
       ...(session.canStageImages ? { imageRealm: session.realm } : {}),
+      ...(resolvablePanePath(session) ? { panePath: resolvablePanePath(session) } : {}),
+      panePathKnown: true,
       claimIntent: explicitAction && mode === "control",
       ...(explicitAction && mode === "control" ? { stagedCandidate: pendingIdentityFromSession(session) } : {}),
       preferences,

@@ -138,6 +138,22 @@ function buildMockFiles() {
           base64: Buffer.from([0x7f, 0x45, 0x4c, 0x46, 0x00, 0x01]).toString("base64"),
           binary: true,
         },
+        "/srv/docs": {
+          stat: { root_label: "docs", root_path: "/srv/docs", path: "/srv/docs", rel_path: ".", name: "docs", kind: "dir", size: 0, mod_time: now },
+          list: {
+            root_label: "docs",
+            root_path: "/srv/docs",
+            path: "/srv/docs",
+            truncated: false,
+            entries: [
+              { name: "README.md", path: "/srv/docs/README.md", kind: "file", size: 64, mod_time: now },
+            ],
+          },
+        },
+        "/srv/docs/README.md": {
+          stat: { root_label: "docs", root_path: "/srv/docs", path: "/srv/docs/README.md", rel_path: "README.md", name: "README.md", kind: "file", size: 64, mod_time: now, sniffed_mime: "text/plain; charset=utf-8", is_binary: false },
+          content: "# Second Directory Guide\n\nLoaded after cd.\n",
+        },
       },
     },
   };
@@ -692,6 +708,237 @@ async function main() {
       const afterWsResizes = (await snap()).attachments.reduce((acc, a) => acc + a.resizes, 0);
       assert.equal(afterWsResizes, beforeWsResizes, "workspace drawer must cause ZERO RESIZE_REQUEST frames");
       assert.deepEqual(errors, [], `${ENGINE} workspace drawer errors`);
+      await context.close();
+    }
+
+    // 7. Stat-verified relative file paths in terminal output:
+    //    - Unverified direct `/terminal` fragment CANNOT install a relative-link base;
+    //    - Verified Dashboard -> `/terminal` arrival resolves relative paths (src/app.ts:2, README.md) via /api/files/stat;
+    //    - Missing relative paths (src/missing.ts) stay unhighlighted after 404 and cache the miss;
+    //    - Prose/domain false positives (example.io, and/or, HTTP/1.1, yes/no/maybe) make ZERO /api/files/stat requests;
+    //    - Explicit click after `cd` (/srv/repo -> /srv/docs) refreshes aged panePath even when README.md exists in both directories;
+    //    - Explicit OSC 8 hyperlink labelled `README.md` wins over relative-path matching.
+    {
+      await control({
+        reset: true,
+        sessions: ["ws01"],
+        fileBrowserRealms: ["local"],
+        fileBrowserData: buildMockFiles(),
+      });
+      await control({ session: "ws01", panePath: "/srv/repo" });
+      const inv = await (await api.get("/api/inventory")).json();
+      const s0 = inv.realms[0].servers[0].sessions[0];
+      const snap0 = await snap();
+      const modifier = process.platform === "darwin" ? "Meta" : "Control";
+
+      // 7.0 Unverified direct /terminal fragment must NOT install relative-link base from draft_scope.
+      {
+        const unverifiedHash = new URLSearchParams({
+          handle: s0.handles.control,
+          mode: "control",
+          history: "1000",
+          name: s0.name,
+          draft_scope: snap0.sessions[0].draftScope,
+          engine: "unified-dev",
+        });
+        const ctxUnv = await browser.newContext({ viewport: { width: 1280, height: 820 }, ignoreHTTPSErrors: true });
+        const pageUnv = await ctxUnv.newPage();
+        const unvStats = [];
+        pageUnv.on("request", (req) => { if (req.url().includes("/api/files/stat")) unvStats.push(req.url()); });
+        await pageUnv.goto(`${fixture.origin}/terminal?engine=unified-dev#${unverifiedHash}`);
+        await pageUnv.waitForSelector(".persea-unified-xterm .xterm-rows");
+        await control({ session: "ws01", writeLive: "\r\nUnverified README.md check\r\n" });
+        await pageUnv.waitForFunction(() => (document.querySelector(".xterm-rows")?.textContent || "").includes("Unverified README.md"));
+        await pageUnv.waitForTimeout(200);
+        const pt = await pageUnv.evaluate(() => {
+          const rows = [...document.querySelectorAll(".xterm-rows > div")];
+          const rowEl = rows.find((el) => (el.textContent || "").includes("Unverified README.md"));
+          if (!rowEl) return null;
+          const r = rowEl.getBoundingClientRect();
+          const screen = document.querySelector(".xterm-screen").getBoundingClientRect();
+          const cellW = screen.width / 80;
+          const idx = (rowEl.textContent || "").indexOf("README.md");
+          return { x: r.left + (idx + 4) * cellW, y: r.top + r.height / 2 };
+        });
+        assert.ok(pt, "missing unverified README.md");
+        await pageUnv.mouse.move(pt.x, pt.y);
+        await pageUnv.keyboard.down(modifier);
+        await pageUnv.waitForTimeout(200);
+        assert.equal(await pageUnv.locator(".persea-unified-link-status").isHidden(), true, "unverified fragment must not resolve relative links");
+        assert.equal(unvStats.length, 0, "unverified fragment must issue 0 /api/files/stat calls");
+        await pageUnv.keyboard.up(modifier);
+        await ctxUnv.close();
+      }
+
+      // Open verified /terminal via real Dashboard click so handle <-> incarnation is verified.
+      await control({
+        reset: true,
+        sessions: ["ws01"],
+        fileBrowserRealms: ["local"],
+        fileBrowserData: buildMockFiles(),
+      });
+      await control({ session: "ws01", panePath: "/srv/repo" });
+      const context = await browser.newContext({ viewport: { width: 1280, height: 820 }, ignoreHTTPSErrors: true });
+      const page = await context.newPage();
+      const errors = [];
+      page.on("pageerror", (e) => errors.push(`pageerror: ${e}`));
+      page.on("console", (m) => {
+        if (m.type() !== "error" && m.type() !== "warning") return;
+        const text = m.text();
+        // Probing `src/missing.ts` intentionally returns HTTP 404 from /api/files/stat.
+        if (m.type() === "error" && /Failed to load resource:.*404\b/.test(text)) return;
+        errors.push(`console.${m.type()}: ${text}`);
+      });
+      page.on("response", (r) => {
+        if (r.status() >= 400 && !(r.status() === 404 && r.url().includes("/api/files/stat") && r.url().includes("missing.ts"))) {
+          errors.push(`HTTP ${r.status()} ${r.url()}`);
+        }
+      });
+
+      const statCalls = [];
+      page.on("request", (req) => {
+        if (req.url().includes("/api/files/stat")) {
+          const u = new URL(req.url());
+          statCalls.push(u.searchParams.get("path") || "");
+        }
+      });
+
+      await page.goto(`${fixture.origin}/`);
+      const openBtn = page.locator(".session-open-action").first();
+      await openBtn.waitFor({ state: "visible" });
+      await openBtn.click();
+      await page.waitForSelector(".persea-unified-xterm .xterm-rows");
+      await page.waitForFunction(() => document.querySelector(".persea-unified-tag")?.querySelector("[data-state='live']") !== null);
+      await control({
+        session: "ws01",
+        writeLive: "\r\nCheck (src/app.ts:2, README.md) vs src/missing.ts\r\nProse example.io and/or HTTP/1.1 yes/no/maybe\r\n",
+      });
+      await page.waitForFunction(() => (document.querySelector(".xterm-rows")?.textContent || "").includes("yes/no/maybe"));
+      await page.waitForTimeout(200);
+
+      const pointForNeedle = (needle) => page.evaluate((text) => {
+        const rows = [...document.querySelectorAll(".xterm-rows > div")];
+        const rowEl = rows.find((el) => (el.textContent || "").includes(text));
+        if (!rowEl) return null;
+        const r = rowEl.getBoundingClientRect();
+        const screen = document.querySelector(".xterm-screen").getBoundingClientRect();
+        const cellW = screen.width / 80;
+        const idx = (rowEl.textContent || "").indexOf(text);
+        return { x: r.left + (idx + Math.floor(text.length / 2)) * cellW, y: r.top + r.height / 2 };
+      }, needle);
+
+      // 7a. Non-file tokens trigger ZERO stat requests & zero highlights.
+      for (const nonFile of ["example.io", "and/or", "HTTP/1.1", "yes/no/maybe"]) {
+        const pt = await pointForNeedle(nonFile);
+        assert.ok(pt, `missing non-file token ${nonFile}`);
+        await page.mouse.move(pt.x, pt.y);
+        await page.keyboard.down(modifier);
+        await page.waitForTimeout(160);
+        assert.equal(await page.locator(".persea-unified-link-status").isHidden(), true, `${nonFile} must stay unhighlighted`);
+        await page.keyboard.up(modifier);
+      }
+      assert.equal(statCalls.length, 0, `false-positive prose/domains must trigger 0 stat calls (got ${JSON.stringify(statCalls)})`);
+
+      // 7b. Missing relative file calls stat once (404), stays unhighlighted, and caches the miss for hover.
+      const missingPt = await pointForNeedle("src/missing.ts");
+      assert.ok(missingPt, "missing src/missing.ts token");
+      await page.mouse.move(missingPt.x, missingPt.y);
+      await page.keyboard.down(modifier);
+      await page.waitForTimeout(220);
+      assert.equal(await page.locator(".persea-unified-link-status").isHidden(), true, "missing relative file must stay unhighlighted");
+      await page.keyboard.up(modifier);
+      const missingCount1 = statCalls.filter((p) => p === "/srv/repo/src/missing.ts").length;
+      assert.equal(missingCount1, 1, `missing relative file should stat once (got ${missingCount1})`);
+      await page.mouse.move(missingPt.x + 2, missingPt.y);
+      await page.keyboard.down(modifier);
+      await page.waitForTimeout(180);
+      await page.keyboard.up(modifier);
+      const missingCount2 = statCalls.filter((p) => p === "/srv/repo/src/missing.ts").length;
+      assert.equal(missingCount2, 1, `cached miss should not re-stat immediately on hover (got ${missingCount2})`);
+
+      // 7c. Existing relative file with line anchor highlights with resolved absolute path and opens drawer at line 2!
+      const appPt = await pointForNeedle("src/app.ts:2");
+      assert.ok(appPt, "missing src/app.ts:2 token");
+      await page.mouse.move(appPt.x, appPt.y);
+      await page.keyboard.down(modifier);
+      await page.locator(".persea-unified-link-status:not([hidden])").waitFor({ state: "visible", timeout: 2_500 });
+      const statusTarget = await page.locator(".persea-unified-link-status").getAttribute("data-link-target");
+      assert.equal(statusTarget, "/srv/repo/src/app.ts:2", `relative hover must display resolved absolute path (got ${statusTarget})`);
+      await page.mouse.down();
+      await page.mouse.up();
+      await page.keyboard.up(modifier);
+
+      const drawer = page.locator(".persea-file-drawer");
+      await drawer.waitFor({ state: "visible" });
+      await page.waitForSelector('.persea-file-drawer .persea-fb__line--target[data-line="2"]');
+      assert.equal(
+        await page.locator(".persea-file-drawer__ext").getAttribute("href"),
+        "/file?realm=local&path=%2Fsrv%2Frepo%2Fsrc%2Fapp.ts#L2",
+      );
+
+      // 7d. Single-segment README.md verifies and opens cleanly, AND after `cd /srv/docs`
+      // + aged base, clicking README.md refreshes panePath and opens /srv/docs/README.md!
+      await page.locator('.persea-file-drawer button[aria-label="Close file preview"]').click();
+      await drawer.waitFor({ state: "hidden" });
+      const readmePt = await pointForNeedle("README.md");
+      assert.ok(readmePt, "missing README.md token");
+      await page.mouse.move(readmePt.x, readmePt.y);
+      await page.keyboard.down(modifier);
+      await page.locator(".persea-unified-link-status:not([hidden])").waitFor({ state: "visible", timeout: 2_500 });
+      await page.mouse.down();
+      await page.mouse.up();
+      await page.keyboard.up(modifier);
+      await drawer.waitFor({ state: "visible" });
+      assert.equal(
+        await page.locator(".persea-file-drawer__ext").getAttribute("href"),
+        "/file?realm=local&path=%2Fsrv%2Frepo%2FREADME.md",
+      );
+      await page.locator('.persea-file-drawer button[aria-label="Close file preview"]').click();
+      await drawer.waitFor({ state: "hidden" });
+
+      // Simulate `cd /srv/docs` where README.md ALSO exists, wait >5.1s so activation
+      // refreshes the aged working directory before accepting a positive stat.
+      await control({ session: "ws01", panePath: "/srv/docs" });
+      await page.waitForTimeout(5_200);
+      await page.mouse.move(readmePt.x, readmePt.y);
+      await page.keyboard.down(modifier);
+      await page.mouse.down();
+      await page.mouse.up();
+      await page.keyboard.up(modifier);
+      await drawer.waitFor({ state: "visible" });
+      await page.waitForFunction(() => (document.querySelector(".persea-file-drawer .persea-fb__markdown h1")?.textContent || "").includes("Second Directory Guide"));
+      assert.equal(
+        await page.locator(".persea-file-drawer__ext").getAttribute("href"),
+        "/file?realm=local&path=%2Fsrv%2Fdocs%2FREADME.md",
+      );
+      await page.locator('.persea-file-drawer button[aria-label="Close file preview"]').click();
+      await drawer.waitFor({ state: "hidden" });
+
+      // 7e. Explicit OSC 8 hyperlink labelled `README.md` wins over relative-path matching!
+      await control({
+        session: "ws01",
+        writeLive: "\r\nOSC8: \x1b]8;;https://example.org/docs\x07README.md\x1b]8;;\x07 end\r\n",
+      });
+      await page.waitForFunction(() => (document.querySelector(".xterm-rows")?.textContent || "").includes("OSC8: README.md"));
+      const oscPt = await page.evaluate(() => {
+        const rows = [...document.querySelectorAll(".xterm-rows > div")];
+        const rowEl = rows.find((el) => (el.textContent || "").includes("OSC8: README.md"));
+        if (!rowEl) return null;
+        const r = rowEl.getBoundingClientRect();
+        const screen = document.querySelector(".xterm-screen").getBoundingClientRect();
+        const cellW = screen.width / 80;
+        const idx = (rowEl.textContent || "").indexOf("README.md");
+        return { x: r.left + (idx + 4) * cellW, y: r.top + r.height / 2 };
+      });
+      assert.ok(oscPt, "missing OSC 8 README.md");
+      await page.mouse.move(oscPt.x, oscPt.y);
+      await page.keyboard.down(modifier);
+      await page.locator(".persea-unified-link-status:not([hidden])").waitFor({ state: "visible", timeout: 2_500 });
+      const oscTarget = await page.locator(".persea-unified-link-status").getAttribute("data-link-target");
+      assert.equal(oscTarget, "https://example.org/docs", `explicit OSC 8 must win over relative README.md (got ${oscTarget})`);
+      await page.keyboard.up(modifier);
+
+      assert.deepEqual(errors, [], `${ENGINE} relative file links errors`);
       await context.close();
     }
 

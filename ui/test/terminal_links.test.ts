@@ -7,6 +7,8 @@ import {
   buildBuiltInFileUrl,
   buildFilePreviewUrl,
   frozenLineSource,
+  normalizeAbsoluteDirPath,
+  parseRelativePathCandidate,
   parseSafeFileUri,
   parseSafeHttpUrl,
   parseSafeLinkTarget,
@@ -18,6 +20,8 @@ import {
   unwrapHardWrappedLinkSelection,
   type LinkSegment,
 } from "../src/terminal_links";
+
+import { RelativeFileStatVerifier, statMatchesTarget } from "../src/terminal_links_stat";
 
 function assertEqual<T>(actual: T, expected: T, message?: string): void {
   if (actual !== expected) throw new Error(message ?? `expected ${JSON.stringify(expected)}, got ${JSON.stringify(actual)}`);
@@ -737,4 +741,332 @@ assertEqual(resolveSingleSelectedUrl("javascript:alert(1)"), undefined);
   assertEqual(unwrapHardWrappedLinkSelection("const x = 1;\nconst y = 2;"), undefined, "code lines must not unwrap");
 }
 
-console.log("TERMINAL_LINKS_UNIT_PASS");
+// 14. Relative file path candidate parsing, priority, and bounded stat verifier.
+{
+  assertEqual(normalizeAbsoluteDirPath("/srv/repo/"), "/srv/repo");
+  assertEqual(normalizeAbsoluteDirPath("/srv/my repo"), "/srv/my repo");
+  assertEqual(normalizeAbsoluteDirPath("/"), "/");
+  assertEqual(normalizeAbsoluteDirPath("relative/dir"), undefined);
+  assertEqual(normalizeAbsoluteDirPath("/srv/../etc"), undefined);
+  assertEqual(normalizeAbsoluteDirPath("//host/share"), undefined);
+
+  // Positive relative path shapes against /srv/repo
+  assertDeepEqual(
+    parseRelativePathCandidate("docs/guide/example.md", "/srv/repo"),
+    { path: "/srv/repo/docs/guide/example.md" },
+  );
+  assertDeepEqual(
+    parseRelativePathCandidate("AGENTS.md", "/srv/repo"),
+    { path: "/srv/repo/AGENTS.md" },
+  );
+  assertDeepEqual(
+    parseRelativePathCandidate("Makefile", "/srv/repo"),
+    { path: "/srv/repo/Makefile" },
+  );
+  assertDeepEqual(
+    parseRelativePathCandidate("Makefile", "/"),
+    { path: "/Makefile" },
+  );
+  assertDeepEqual(
+    parseRelativePathCandidate(".gitignore", "/srv/repo"),
+    { path: "/srv/repo/.gitignore" },
+  );
+  assertDeepEqual(
+    parseRelativePathCandidate("ui/src/workspace_page.ts:42:7", "/srv/repo"),
+    { path: "/srv/repo/ui/src/workspace_page.ts", line: 42, col: 7 },
+  );
+  assertDeepEqual(
+    parseRelativePathCandidate("ui/src/app.ts#L10-L20", "/srv/repo"),
+    { path: "/srv/repo/ui/src/app.ts", line: 10, endLine: 20 },
+  );
+  assertDeepEqual(
+    parseRelativePathCandidate("ui/src/", "/srv/repo"),
+    { path: "/srv/repo/ui/src", expectDir: true },
+  );
+  assertDeepEqual(
+    parseRelativePathCandidate("src/", "/srv/repo"),
+    { path: "/srv/repo/src", expectDir: true },
+  );
+  assertDeepEqual(
+    parseRelativePathCandidate("src/app.ts/", "/srv/repo"),
+    { path: "/srv/repo/src/app.ts", expectDir: true },
+  );
+  assertDeepEqual(
+    parseRelativePathCandidate("dir/sub/..", "/srv/repo"),
+    { path: "/srv/repo/dir" },
+  );
+  assertDeepEqual(
+    parseRelativePathCandidate("./notes.md", "/srv/repo"),
+    { path: "/srv/repo/notes.md" },
+  );
+  assertDeepEqual(
+    parseRelativePathCandidate("../README", "/srv/repo/ui"),
+    { path: "/srv/repo/README" },
+  );
+  assertDeepEqual(
+    parseRelativePathCandidate("src/app.ts", "/srv/my repo"),
+    { path: "/srv/my repo/src/app.ts" },
+  );
+
+  // Negative cases: domains, prose pairs/triples, protocols, dates, ratios, semvers, escapes, invalid anchors
+  for (const rejected of [
+    "example.io",
+    "example.com",
+    "docs.example.org",
+    "example.com/docs/app.ts",
+    "www.example.org/readme.md",
+    "and/or",
+    "ui/ux",
+    "ci/cd",
+    "read/write",
+    "true/false",
+    "yes/no/maybe",
+    "HTTP/1.1",
+    "TLS/1.3",
+    "2026/12/06",
+    "17/17",
+    "v0.1.57",
+    "0.1.58",
+    "1.2.3",
+    "./",
+    "../",
+    "../..",
+    "../../../escape.txt",
+    "a.md:1000001",
+    "a.md:10:1000001",
+    "src/:10",
+    "FOO=bar/baz.ts",
+    "user@host.md",
+    "-flag.ts",
+    "plainword",
+    ".hidden",
+    "/abs/path.ts",
+    "https://example.org/docs/spec.md",
+  ]) {
+    assertEqual(parseRelativePathCandidate(rejected, "/srv/repo"), undefined, `must reject non-relative token: ${rejected}`);
+  }
+
+  // Buffer-level resolution with wrappers, priority, non-ASCII/special-char boundaries, and non-stitching
+  const relOpts = {
+    realm: "local",
+    fileBrowserRealms: ["local"],
+    panePath: "/srv/repo",
+  };
+  const proseLine = "Missing spec (docs/guide/spec.md, routed from AGENTS.md) in ui/src/ & example.io and/or HTTP/1.1";
+  const edgeLine = "Check c++/src/main.cc and café/src/app.ts and dir/sub/.., plus ui/src/app.ts:42:7 and yes/no/maybe";
+  const cols = Math.max(proseLine.length, edgeLine.length) + 4;
+  const proseBuf = makeMockBuffer(cols, [
+    { cells: [...proseLine].map((ch) => ({ chars: ch })) },
+    { cells: [..."https://example.org/docs/spec.md /srv/other/app.ts"].map((ch) => ({ chars: ch })) },
+    { cells: [..."docs/first.md"].map((ch) => ({ chars: ch })) },
+    { cells: [..."docs/second.md"].map((ch) => ({ chars: ch })) },
+    { cells: [...edgeLine].map((ch) => ({ chars: ch })) },
+  ]);
+  const proseSrc = bufferLineSource(proseBuf, cols);
+
+  const specHit = resolveLinkAt(proseSrc, 0, proseLine.indexOf("guide"), relOpts);
+  assertEqual(specHit?.kind, "file");
+  assertEqual(specHit?.relative, true);
+  assertEqual(specHit?.relativeText, "docs/guide/spec.md");
+  assertEqual(specHit?.file?.path, "/srv/repo/docs/guide/spec.md");
+  assertEqual(specHit?.raw, "/srv/repo/docs/guide/spec.md");
+  assertEqual(specHit?.segments[0]?.startCol, proseLine.indexOf("docs/guide/spec.md"), "must exclude leading paren");
+  assertEqual(specHit?.segments[0]?.endCol, proseLine.indexOf("docs/guide/spec.md") + "docs/guide/spec.md".length, "must exclude trailing comma");
+
+  const agentsHit = resolveLinkAt(proseSrc, 0, proseLine.indexOf("AGENTS.md") + 2, relOpts);
+  assertEqual(agentsHit?.file?.path, "/srv/repo/AGENTS.md");
+  assertEqual(agentsHit?.relative, true);
+
+  const dirHit = resolveLinkAt(proseSrc, 0, proseLine.indexOf("ui/src/") + 3, relOpts);
+  assertEqual(dirHit?.file?.path, "/srv/repo/ui/src");
+  assertEqual(dirHit?.file?.expectDir, true);
+  assertEqual(dirHit?.relative, true);
+
+  // Absolute-path recognizer must not steal `/src/...` out of `c++/src/main.cc` or `café/src/app.ts`
+  const cppHit = resolveLinkAt(proseSrc, 4, edgeLine.indexOf("main.cc"), relOpts);
+  assertEqual(cppHit?.relative, true);
+  assertEqual(cppHit?.file?.path, "/srv/repo/c++/src/main.cc");
+  const cafeHit = resolveLinkAt(proseSrc, 4, edgeLine.indexOf("app.ts"), relOpts);
+  assertEqual(cafeHit?.relative, true);
+  assertEqual(cafeHit?.file?.path, "/srv/repo/café/src/app.ts");
+  // Terminal `/..` preserved through punctuation trimming
+  const dotDotHit = resolveLinkAt(proseSrc, 4, edgeLine.indexOf("dir/sub/..") + 4, relOpts);
+  assertEqual(dotDotHit?.relative, true);
+  assertEqual(dotDotHit?.file?.path, "/srv/repo/dir");
+  // Built-in file link label aligns with line-only drawer navigation (no misleading `:col`)
+  const lineColHit = resolveLinkAt(proseSrc, 4, edgeLine.indexOf("ui/src/app.ts:42:7") + 8, relOpts);
+  assertEqual(lineColHit?.raw, "/srv/repo/ui/src/app.ts:42");
+  assertEqual(lineColHit?.file?.col, undefined);
+  // Multi-word prose slash chains rejected
+  assertEqual(resolveLinkAt(proseSrc, 4, edgeLine.indexOf("yes/no/maybe") + 4, relOpts), undefined);
+
+  // Zero false positives in prose
+  assertEqual(resolveLinkAt(proseSrc, 0, proseLine.indexOf("example.io") + 3, relOpts), undefined, "example.io must not resolve");
+  assertEqual(resolveLinkAt(proseSrc, 0, proseLine.indexOf("and/or") + 2, relOpts), undefined, "and/or must not resolve");
+  assertEqual(resolveLinkAt(proseSrc, 0, proseLine.indexOf("HTTP/1.1") + 3, relOpts), undefined, "HTTP/1.1 must not resolve");
+
+  // Strict priority: URL and absolute path beat relative matching
+  const urlHit = resolveLinkAt(proseSrc, 1, 25, relOpts);
+  assertEqual(urlHit?.kind, "url");
+  assertEqual(urlHit?.relative, undefined);
+  const absHit = resolveLinkAt(proseSrc, 1, 40, relOpts);
+  assertEqual(absHit?.kind, "file");
+  assertEqual(absHit?.file?.path, "/srv/other/app.ts");
+  assertEqual(absHit?.relative, undefined);
+
+  // Adjacent lines must never stitch relative paths
+  assertEqual(resolveLinkAt(proseSrc, 2, 5, relOpts)?.file?.path, "/srv/repo/docs/first.md");
+  assertEqual(resolveLinkAt(proseSrc, 3, 5, relOpts)?.file?.path, "/srv/repo/docs/second.md");
+
+  // Without built-in fileBrowserRealms or panePath, relative paths stay disabled
+  assertEqual(resolveLinkAt(proseSrc, 0, proseLine.indexOf("AGENTS.md") + 2, { realm: "local", fileBrowserRealms: ["local"] }), undefined);
+  assertEqual(resolveLinkAt(proseSrc, 0, proseLine.indexOf("AGENTS.md") + 2, { filePreviewUrl: "https://preview.example/open", panePath: "/srv/repo" }), undefined);
+
+  // Selected relative path resolution (including matched single quotes and trailing comma)
+  const selRel = resolveSingleSelectedLink("`ui/src/app.ts:15`", relOpts);
+  assertEqual(selRel?.kind, "file");
+  assertEqual(selRel?.relative, true);
+  assertEqual(selRel?.file?.path, "/srv/repo/ui/src/app.ts");
+  assertEqual(selRel?.file?.line, 15);
+  assertEqual(resolveSingleSelectedLink("'src/app.ts'", relOpts)?.file?.path, "/srv/repo/src/app.ts");
+  assertEqual(resolveSingleSelectedLink("'src/app.ts',", relOpts)?.file?.path, "/srv/repo/src/app.ts");
+  assertEqual(resolveSingleSelectedLink("dir/sub/..", relOpts)?.file?.path, "/srv/repo/dir");
+}
+
+// 15. RelativeFileStatVerifier: typed results, bounded LRU cache, single-flight,
+// concurrency cap, action priority, 429/5xx non-cached, and non-stranding clear().
+async function runStatVerifierTests(): Promise<void> {
+  let now = 1_000;
+  let calls = 0;
+  let active = 0;
+  let maxActive = 0;
+  const startedUrls: string[] = [];
+  const pending: Array<{ url: string; resolve: () => void }> = [];
+  const verifier = new RelativeFileStatVerifier({
+    maxEntries: 2,
+    hitTtlMs: 1_000,
+    missTtlMs: 500,
+    maxConcurrent: 2,
+    now: () => now,
+    fetcher: async (url, init) => {
+      calls += 1;
+      active += 1;
+      startedUrls.push(url);
+      maxActive = Math.max(maxActive, active);
+      await new Promise<void>((resolve) => {
+        const entry = { url, resolve };
+        pending.push(entry);
+        init.signal?.addEventListener("abort", () => resolve(), { once: true });
+      });
+      active -= 1;
+      if (init.signal?.aborted) throw new DOMException("aborted", "AbortError");
+      if (url.includes("missing")) return { ok: false, status: 404 };
+      if (url.includes("forbidden")) return { ok: false, status: 403 };
+      if (url.includes("ratelimit")) return { ok: false, status: 429 };
+      if (url.includes("outage")) return { ok: false, status: 503 };
+      if (url.includes("folder")) return { ok: true, status: 200, json: async () => ({ kind: "dir" }) };
+      return { ok: true, status: 200, json: async () => ({ kind: "file" }) };
+    },
+  });
+
+  // Single-flight dedupe + concurrency cap <= 2
+  const p1 = verifier.verify("local", "/srv/repo/a.md", { priority: "action" });
+  const p1Dup = verifier.verify("local", "/srv/repo/a.md", { priority: "hover" });
+  const p2 = verifier.verify("local", "/srv/repo/missing.md", { priority: "action" });
+  const p3 = verifier.verify("local", "/srv/repo/folder", { priority: "action" });
+  assertEqual(calls, 2, "concurrency cap must hold 3rd distinct stat queued");
+  assertEqual(maxActive, 2);
+  pending.shift()!.resolve();
+  assertEqual(await p1, "file");
+  assertEqual(await p1Dup, "file");
+  pending.shift()!.resolve();
+  assertEqual(await p2, "missing");
+  await new Promise((r) => setTimeout(r, 0));
+  assertEqual(calls, 3, "queued 3rd request runs once slot frees");
+  pending.shift()!.resolve();
+  assertEqual(await p3, "dir");
+
+  // Directory-intent matching
+  assertEqual(statMatchesTarget("file", true), false, "trailing-slash dir candidate must not match regular file");
+  assertEqual(statMatchesTarget("dir", true), true);
+  assertEqual(statMatchesTarget("file", false), true);
+
+  // Cache hit + LRU eviction (maxEntries=2 evicted a.md when folder landed)
+  assertEqual(verifier.peek("local", "/srv/repo/folder"), "dir");
+  assertEqual(verifier.peek("local", "/srv/repo/missing.md"), "missing");
+  assertEqual(verifier.peek("local", "/srv/repo/a.md"), undefined, "oldest entry must be LRU evicted");
+
+  // Ordinary caller joins an in-flight forced verification instead of reading stale cached miss
+  let missingCallsBefore = calls;
+  const pForced = verifier.verify("local", "/srv/repo/missing.md", { bypassMissCache: true, priority: "action" });
+  const pJoiner = verifier.verify("local", "/srv/repo/missing.md", { priority: "hover" });
+  assertEqual(calls, missingCallsBefore + 1, "bypassMissCache starts one fresh stat; hover joins it");
+  pending.shift()!.resolve();
+  assertEqual(await pForced, "missing");
+  assertEqual(await pJoiner, "missing");
+
+  // Miss TTL expiry
+  now += 600;
+  assertEqual(verifier.peek("local", "/srv/repo/missing.md"), undefined, "miss TTL expired");
+  assertEqual(verifier.peek("local", "/srv/repo/folder"), "dir", "hit TTL still valid");
+
+  // 429 and 503 outages must NOT cache as misses, whereas 403 caches forbidden
+  const pRate = verifier.verify("local", "/srv/repo/ratelimit.md");
+  const pOut = verifier.verify("local", "/srv/repo/outage.md");
+  await new Promise((r) => setTimeout(r, 0));
+  pending.shift()!.resolve();
+  pending.shift()!.resolve();
+  assertEqual(await pRate, "error");
+  assertEqual(await pOut, "error");
+  assertEqual(verifier.peek("local", "/srv/repo/ratelimit.md"), undefined, "429 must not be cached as miss");
+  assertEqual(verifier.peek("local", "/srv/repo/outage.md"), undefined, "5xx must not be cached as miss");
+
+  const pForb = verifier.verify("local", "/srv/repo/forbidden.md");
+  await new Promise((r) => setTimeout(r, 0));
+  pending.shift()!.resolve();
+  assertEqual(await pForb, "forbidden");
+  assertEqual(verifier.peek("local", "/srv/repo/forbidden.md"), "forbidden");
+
+  // clear() while active AND queued requests exist settles EVERY promise to "aborted" (zero stranded promises)
+  const pAct1 = verifier.verify("local", "/srv/repo/active1.md", { priority: "action" });
+  const pAct2 = verifier.verify("local", "/srv/repo/active2.md", { priority: "action" });
+  const pQueued = verifier.verify("local", "/srv/repo/queued.md", { priority: "action" });
+  verifier.clear();
+  const [rAct1, rAct2, rQueued] = await Promise.all([pAct1, pAct2, pQueued]);
+  assertEqual(rAct1, "aborted");
+  assertEqual(rAct2, "aborted");
+  assertEqual(rQueued, "aborted");
+  assertEqual(verifier.peek("local", "/srv/repo/folder"), undefined);
+  pending.length = 0;
+
+  // Explicit action priority jumps ahead of queued hover probe
+  const seqVerifier = new RelativeFileStatVerifier({
+    maxConcurrent: 1,
+    now: () => now,
+    fetcher: async (url) => {
+      startedUrls.push(url);
+      await new Promise<void>((resolve) => pending.push({ url, resolve }));
+      return { ok: true, status: 200, json: async () => ({ kind: "file" }) };
+    },
+  });
+  startedUrls.length = 0;
+  const pHold = seqVerifier.verify("local", "/srv/repo/hold.md", { priority: "hover" });
+  const pHoverQueued = seqVerifier.verify("local", "/srv/repo/hover-wait.md", { priority: "hover" });
+  const pActionPriority = seqVerifier.verify("local", "/srv/repo/click-now.md", { priority: "action" });
+  pending.shift()!.resolve();
+  assertEqual(await pHold, "file");
+  await new Promise((r) => setTimeout(r, 0));
+  assertEqual(startedUrls[1]?.includes("click-now.md"), true, "explicit action must start ahead of queued hover");
+  pending.shift()!.resolve();
+  assertEqual(await pActionPriority, "file");
+  await new Promise((r) => setTimeout(r, 0));
+  pending.shift()!.resolve();
+  assertEqual(await pHoverQueued, "file");
+
+  console.log("TERMINAL_LINKS_UNIT_PASS");
+}
+
+void runStatVerifierTests().catch((err) => {
+  console.error(err);
+  throw err;
+});

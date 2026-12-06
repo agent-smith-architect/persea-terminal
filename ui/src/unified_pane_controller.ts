@@ -19,7 +19,7 @@
 import { csrfToken, csrfTokenOrRefresh, refreshCSRFToken } from "./csrf_refresh";
 import { boundedFetch } from "./bounded_fetch";
 import { ADOPTION_HISTORY_ROWS, readTerminalScrollbackRows } from "./scrollback_preferences";
-import { adoptFailureMessage, authorityFromDraftScope, parseInventory, resolveDraftScope, unifiedBlockedMessage, type AttachmentMode, type DashboardInventory, type DashboardSession, type HistoryChoice } from "./dashboard";
+import { adoptFailureMessage, authorityFromDraftScope, parseInventory, resolvablePanePath, resolveDraftScope, unifiedBlockedMessage, type AttachmentMode, type DashboardInventory, type DashboardSession, type HistoryChoice } from "./dashboard";
 import type { ComposerStagedImage } from "./composer_attachments";
 import type { InputResultCode, InputResumeOutcome } from "./input_results";
 import type { SnippetServicePort } from "./snippet_client";
@@ -231,6 +231,7 @@ export type UnifiedPaneHostPolicy = Readonly<{
   beforeSessionSwitch?: (session: DashboardSession) => void;
   onHandleConsumed?: (handle: string, snapshotGeneration: number) => void;
   loadWorkspaces?: (signal: AbortSignal) => Promise<readonly WorkspaceRecord[]>;
+  beginFileActivation?: UnifiedTerminalPageOptions["beginFileActivation"];
   onOpenFile?: UnifiedTerminalPageOptions["onOpenFile"];
   onBrowseFiles?: UnifiedTerminalPageOptions["onBrowseFiles"];
   observer?: UnifiedPaneObserver;
@@ -308,6 +309,8 @@ export type UnifiedPaneControllerOptions = Readonly<{
   filePreviewUrl?: string;
   fileBrowserRealms?: readonly string[];
   paneRealm?: string;
+  panePath?: string;
+  panePathKnown?: boolean;
   initialClaimIntent?: boolean;
   watchReadOnly?: UnifiedTerminalPageOptions["watchReadOnly"];
   switchToControl?: UnifiedTerminalPageOptions["switchToControl"];
@@ -318,6 +321,7 @@ export type UnifiedPaneControllerOptions = Readonly<{
   beforeSessionSwitch?: (session: DashboardSession) => void;
   onHandleConsumed?: (handle: string, snapshotGeneration: number) => void;
   loadWorkspaces?: (signal: AbortSignal) => Promise<readonly WorkspaceRecord[]>;
+  beginFileActivation?: UnifiedTerminalPageOptions["beginFileActivation"];
   onOpenFile?: UnifiedTerminalPageOptions["onOpenFile"];
   onBrowseFiles?: UnifiedTerminalPageOptions["onBrowseFiles"];
   observer?: UnifiedPaneObserver;
@@ -387,6 +391,8 @@ export class UnifiedPaneController {
   private refitPending = false;
   private promotionPending = false;
   private identityVerified: boolean;
+  private panePathHostEpoch = 0;
+  private panePathReadOrder = 0;
 	private refitResult?: Promise<WidthRefitResult>;
 	private refitResultSource: string | null = null;
   private host: UnifiedPaneHostPolicy;
@@ -550,6 +556,10 @@ export class UnifiedPaneController {
       ...(options.filePreviewUrl ? { filePreviewUrl: options.filePreviewUrl } : {}),
       ...(options.fileBrowserRealms && options.fileBrowserRealms.length > 0 ? { fileBrowserRealms: options.fileBrowserRealms } : {}),
       ...(options.paneRealm ? { paneRealm: options.paneRealm } : {}),
+      ...(this.identityVerified && options.panePath ? { panePath: options.panePath } : {}),
+      ...(this.identityVerified && options.panePathKnown ? { panePathKnown: true } : {}),
+      refreshPanePath: (signal: AbortSignal) => this.refreshPanePath(signal),
+      ...(options.beginFileActivation ? { beginFileActivation: options.beginFileActivation } : {}),
       ...(options.onOpenFile ? { onOpenFile: options.onOpenFile } : {}),
       ...(options.onBrowseFiles ? { onBrowseFiles: options.onBrowseFiles } : {}),
     });
@@ -802,6 +812,9 @@ export class UnifiedPaneController {
     if (this.disposed) return;
     this.reloadMintAbort?.abort();
     this.reloadMintAbort = undefined;
+    this.panePathHostEpoch += 1;
+    this.panePathReadOrder = 0;
+    this.page.abortPanePathRefresh?.();
     this.forgetReloadHandle();
     this.host = Object.freeze({ ...next });
     if (snapshotGeneration !== undefined) {
@@ -816,6 +829,7 @@ export class UnifiedPaneController {
       ...(next.canSplitSession ? { canSplitSession: next.canSplitSession } : {}),
       ...(next.splitSession ? { splitSession: next.splitSession } : {}),
       ...(next.loadWorkspaces ? { loadWorkspaces: next.loadWorkspaces } : {}),
+      ...(next.beginFileActivation ? { beginFileActivation: next.beginFileActivation } : {}),
       ...(next.onOpenFile ? { onOpenFile: next.onOpenFile } : {}),
       ...(next.onBrowseFiles ? { onBrowseFiles: next.onBrowseFiles } : {}),
     }));
@@ -893,6 +907,62 @@ export class UnifiedPaneController {
     return true;
   }
 
+  updatePanePath(incarnationKey: string, panePath: string | undefined, readOrder?: number): boolean {
+    if (this.disposed || !this.identityVerified || incarnationKey !== this.currentIdentity.incarnationKey) return false;
+    if (readOrder !== undefined) {
+      if (readOrder < this.panePathReadOrder) return false;
+      this.panePathReadOrder = readOrder;
+    }
+    this.page.setPanePath(panePath);
+    return true;
+  }
+
+  private async refreshPanePath(
+    signal: AbortSignal,
+  ): Promise<Readonly<{ status: "ok"; panePath: string | undefined } | { status: "missing" } | { status: "error" }>> {
+    const key = this.currentIdentity.incarnationKey;
+    if (this.disposed || !this.identityVerified || key === null) {
+      return Object.freeze({ status: "missing" as const });
+    }
+    const hostEpoch = this.panePathHostEpoch;
+    try {
+      const snapshot = await this.host.resolveInventory(signal, this.snapshotGeneration);
+      if (
+        signal.aborted
+        || this.disposed
+        || !this.identityVerified
+        || hostEpoch !== this.panePathHostEpoch
+        || key !== this.currentIdentity.incarnationKey
+      ) {
+        return Object.freeze({ status: "error" as const });
+      }
+      this.snapshotGeneration = Math.max(this.snapshotGeneration, snapshot.generation);
+      if (snapshot.readOrder < this.panePathReadOrder) {
+        return Object.freeze({ status: "error" as const });
+      }
+      this.panePathReadOrder = snapshot.readOrder;
+      const resolution = resolveDraftScope(snapshot.inventory, key);
+      if (resolution.kind !== "found") {
+        if (resolution.kind === "missing") {
+          const identity = sessionScopeIdentity(key);
+          const realm = snapshot.inventory.realms.find((candidate) => candidate.name === identity?.realm);
+          const server = realm?.servers.find((candidate) => candidate.label === identity?.server);
+          if (!realm || realm.error || server?.status !== "ok" || server.error) {
+            return Object.freeze({ status: "error" as const });
+          }
+          this.page.setPanePath(undefined);
+          return Object.freeze({ status: "missing" as const });
+        }
+        return Object.freeze({ status: "error" as const });
+      }
+      const resolvedPath = resolvablePanePath(resolution.session);
+      this.page.setPanePath(resolvedPath);
+      return Object.freeze({ status: "ok" as const, panePath: resolvedPath });
+    } catch {
+      return Object.freeze({ status: "error" as const });
+    }
+  }
+
   // The projection observer renders a badge and nothing else. Like every
   // other observation on this controller it carries no product authority, so
   // its exception must never be read as a failure of the work that ran it:
@@ -947,6 +1017,8 @@ export class UnifiedPaneController {
       ...(identity.aliasLabel ? { aliasLabel: identity.aliasLabel } : {}),
       composerStorageScope: session.draftScope,
       historyRows,
+      panePath: resolvablePanePath(session),
+      panePathKnown: true,
       ...(identity.imageRealm && this.options.stageImageForRealm ? {
         stageImage: (file: File, signal: AbortSignal) => this.options.stageImageForRealm!(identity.imageRealm!, file, signal),
       } : {}),
@@ -1256,6 +1328,8 @@ export class UnifiedPaneController {
       throw new DOMException("identity superseded", "AbortError");
     }
     this.identityVerified = true;
+    this.panePathReadOrder = Math.max(this.panePathReadOrder, snapshot.readOrder);
+    this.page.setPanePath(resolvablePanePath(session));
     this.recordControlHandle(minted, key);
     this.host.onHandleConsumed?.(minted, snapshot.generation);
     this.observeAuthorityResult("identity_remint", "recorded", operation, key);

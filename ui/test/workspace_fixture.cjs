@@ -213,6 +213,7 @@ function startWorkspaceFixture(ui, options = {}) {
         handles: { alias: mint("alias", session, mintedBy), observe: mint("observe", session, mintedBy), control: mint("control", session, mintedBy) },
         realm: REALM, server: SERVER, server_status: "ok", session_id: session.sessionId, name: session.name,
         width: session.columns, height: session.rows, attached: session.lease ? 1 : 0, activity: 1_700_000_000 + nextSessionSerial,
+        ...(session.panePath ? { pane_path: session.panePath } : {}),
         authority: session.authority, unified,
       });
     }
@@ -323,7 +324,7 @@ function startWorkspaceFixture(ui, options = {}) {
         if (input.session) {
           const session = state.sessions.get(input.session);
           if (session) {
-            for (const key of ["projection", "detail", "adopted", "foreignHolder", "holdPrepareMs", "holdModeMs", "holdTakeoverMs", "holdHandleMs", "holdAdoptionMs", "holdLeaseRefusalMs", "replayFocusReporting", "closeOnAttach", "columns", "rows", "resumeSupported"]) {
+            for (const key of ["projection", "detail", "adopted", "foreignHolder", "holdPrepareMs", "holdModeMs", "holdTakeoverMs", "holdHandleMs", "holdAdoptionMs", "holdLeaseRefusalMs", "replayFocusReporting", "closeOnAttach", "columns", "rows", "resumeSupported", "panePath"]) {
               if (input[key] !== undefined) session[key] = input[key];
             }
             if (session.foreignHolder && !session.lease) session.lease = { foreign: true };

@@ -53,6 +53,12 @@ func TestInventoryReportsPaneFactsAndNewlineTabPath(t *testing.T) {
 	if !strings.Contains(found.PanePath, "dirwithnewlineandtab") || strings.ContainsAny(found.PanePath, "\t\n\r") {
 		t.Fatalf("expected sanitized pane_path without tabs/newlines, got %q", found.PanePath)
 	}
+	if !found.PanePathLossy {
+		t.Fatalf("expected pane_path_lossy=true when sanitization modified directory, got false")
+	}
+	if sibling.PanePathLossy {
+		t.Fatalf("expected pane_path_lossy=false for ordinary directory %q", sibling.PanePath)
+	}
 	if found.AlternateScreen {
 		t.Fatalf("expected normal screen, got alternate_screen=true")
 	}
