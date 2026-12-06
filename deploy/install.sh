@@ -480,7 +480,16 @@ for index in "${!PERSEA_REALM_IDS[@]}"; do
   else
     install -d -o "${PERSEA_REALM_USERS[index]}" -g "$PERSEA_GROUP" -m 0700 "$realm_review_leaf"
   fi
-  persea_require_safe_directory "$realm_review_leaf"
+  if [[ -L $realm_review_leaf || ! -d $realm_review_leaf ]]; then
+    persea_die "realm review directory is unsafe: $realm_review_leaf"
+  fi
+  read -r leaf_uid leaf_mode < <(stat -c '%u %a' -- "$realm_review_leaf")
+  if [[ $leaf_mode != 700 ]]; then
+    persea_die "realm review directory must have mode 0700: $realm_review_leaf (got $leaf_mode)"
+  fi
+  if [[ $PERSEA_HERMETIC != 1 && $leaf_uid != "${PERSEA_REALM_UIDS[index]}" ]]; then
+    persea_die "realm review directory owner mismatch: $realm_review_leaf (expected uid ${PERSEA_REALM_UIDS[index]}, got $leaf_uid)"
+  fi
 done
 if python3 -c 'import json,sys; d=json.load(open(sys.argv[1], encoding="utf-8")); a=d.get("agent_api"); sys.exit(0 if isinstance(a, dict) and a.get("enabled") is True else 1)' "$release_dir/config/front.json"; then
   agent_socket_dir=$(persea_path /var/lib/persea-terminal-agent)
