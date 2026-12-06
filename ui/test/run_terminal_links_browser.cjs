@@ -779,6 +779,138 @@ async function touchFlowCase(browser, fixture, api, control, snapshot) {
       context.off("page", onPopup);
       await verifyOpenedTab(popups.pop(), targetUrl, page, originalUrl, `touch-${ENGINE}-${shape.name}`);
 
+      // 3b. Mobile tap ergonomics: forgiving link hit-slop + input-zone keyboard gating.
+      //     Write a full 12-row live screen with read-only output at top, a short OSC 8
+      //     link in the middle, and the cursor/prompt at the bottom row.
+      const slopUrl = `${fixture.origin}/__fixture/link-target?slop=${shape.name}`;
+      await control({
+        writeLive: [
+          "",
+          "upper-output-row-01",
+          "upper-output-row-02",
+          "upper-output-row-03",
+          "upper-output-row-04",
+          "plain-above-slop-link",
+          `\u001b]8;;${slopUrl}\u0007short-link\u001b]8;;\u0007`,
+          "plain-below-slop-link",
+          "lower-output-row-08",
+          "lower-output-row-09",
+          "lower-output-row-10",
+          "prompt-input-row $ ",
+        ].join("\r\n"),
+      });
+      await page.waitForFunction(() => (document.querySelector(".xterm-rows")?.textContent || "").includes("prompt-input-row"));
+      await delay(80);
+
+      const tapZones = await page.evaluate(() => {
+        const rows = [...document.querySelectorAll(".xterm-rows > div")];
+        const findRow = (needle) => {
+          const el = rows.find((r) => (r.textContent || "").includes(needle));
+          if (!el) return null;
+          const b = el.getBoundingClientRect();
+          return { left: b.left, top: b.top, right: b.right, bottom: b.bottom, width: b.width, height: b.height };
+        };
+        const upper = findRow("upper-output-row-02");
+        const link = findRow("short-link");
+        const prompt = findRow("prompt-input-row");
+        const charWidth = link ? link.width / 44 : 8;
+        return {
+          upperPt: upper ? { x: upper.left + 40, y: upper.top + upper.height / 2 } : null,
+          // Tap 3px above the top edge of the link row (inside fingertip slop, well below
+          // the center of the plain row above).
+          linkTopMarginPt: link ? { x: link.left + charWidth * 4, y: link.top - 3 } : null,
+          // Tap 5px past the horizontal end of "short-link" (10 chars) on the same row.
+          linkRightMarginPt: link ? { x: link.left + charWidth * 10 + 5, y: link.top + link.height / 2 } : null,
+          promptPt: prompt ? { x: prompt.left + 40, y: prompt.top + prompt.height / 2 } : null,
+        };
+      });
+      check(
+        tapZones.upperPt && tapZones.linkTopMarginPt && tapZones.linkRightMarginPt && tapZones.promptPt,
+        `${ENGINE} ${shape.name}: mobile tap zones missing`,
+        tapZones,
+      );
+
+      // 3b-i. Fingertip hit-slop catches edge-of-link taps (top margin + right edge) with 0 keyboard focus.
+      for (const [edgeName, edgePt] of [["top-margin", tapZones.linkTopMarginPt], ["right-margin", tapZones.linkRightMarginPt]]) {
+        await page.evaluate(() => {
+          if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+        });
+        await page.touchscreen.tap(edgePt.x, edgePt.y);
+        await page.locator(".persea-unified-link-pill").waitFor({ state: "visible" });
+        const edgeState = await page.evaluate(() => ({
+          url: document.querySelector(".persea-unified-link-pill__url")?.textContent || "",
+          focusedHelper: Boolean(document.activeElement?.classList.contains("xterm-helper-textarea")),
+        }));
+        check(edgeState.url === slopUrl, `${ENGINE} ${shape.name}: ${edgeName} hit-slop opened wrong link`, edgeState);
+        check(!edgeState.focusedHelper, `${ENGINE} ${shape.name}: ${edgeName} hit-slop must not focus xterm textarea`, edgeState);
+        await page.locator(".persea-unified-link-pill__dismiss").click();
+        await page.locator(".persea-unified-link-pill").waitFor({ state: "hidden" });
+      }
+
+      // 3b-ii. Single tap in upper read-only output does NOT summon keyboard.
+      await page.evaluate(() => {
+        if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+      });
+      await page.touchscreen.tap(tapZones.upperPt.x, tapZones.upperPt.y);
+      await delay(120);
+      const focusedAfterUpperTap = await page.evaluate(() => Boolean(document.activeElement?.classList.contains("xterm-helper-textarea")));
+      check(!focusedAfterUpperTap, `${ENGINE} ${shape.name}: single tap on upper read-only output must not focus xterm textarea`);
+
+      // 3b-iii. Quick double-tap on upper live screen acts as escape hatch and summons keyboard.
+      await page.touchscreen.tap(tapZones.upperPt.x, tapZones.upperPt.y);
+      await delay(80);
+      await page.touchscreen.tap(tapZones.upperPt.x + 2, tapZones.upperPt.y + 1);
+      await eventually(async () => {
+        const focused = await page.evaluate(() => Boolean(document.activeElement?.classList.contains("xterm-helper-textarea")));
+        check(focused, `${ENGINE} ${shape.name}: double-tap escape hatch on live output did not focus xterm textarea`);
+      });
+
+      // 3b-iv. Single tap in the bottom/cursor prompt input zone DOES summon keyboard.
+      await page.evaluate(() => {
+        if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+      });
+      await delay(60);
+      await page.touchscreen.tap(tapZones.promptPt.x, tapZones.promptPt.y);
+      await eventually(async () => {
+        const focused = await page.evaluate(() => Boolean(document.activeElement?.classList.contains("xterm-helper-textarea")));
+        check(focused, `${ENGINE} ${shape.name}: single tap on bottom prompt input zone did not focus xterm textarea`);
+      });
+
+      // 3b-v. Single tap while scrolled up in scrollback history does NOT summon keyboard.
+      await page.evaluate(() => {
+        if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+        const scroller = document.querySelector(".persea-unified-scroll");
+        if (scroller) scroller.scrollTop = 120;
+      });
+      await delay(120);
+      const historyPt = await page.evaluate(() => {
+        const scroller = document.querySelector(".persea-unified-scroll");
+        const box = scroller?.getBoundingClientRect();
+        return box ? { x: box.left + 40, y: box.top + Math.min(120, box.height * 0.4) } : null;
+      });
+      check(historyPt, `${ENGINE} ${shape.name}: history viewport missing`);
+      await page.touchscreen.tap(historyPt.x, historyPt.y);
+      await delay(120);
+      const focusedAfterHistoryTap = await page.evaluate(() => Boolean(document.activeElement?.classList.contains("xterm-helper-textarea")));
+      check(!focusedAfterHistoryTap, `${ENGINE} ${shape.name}: tapping scrollback history must not focus xterm textarea`);
+      await page.evaluate(() => {
+        const scroller = document.querySelector(".persea-unified-scroll");
+        if (scroller) scroller.scrollTop = scroller.scrollHeight;
+      });
+      await delay(100);
+
+      // Refresh linkPoint to the live OSC link row for drag & long-press checks below.
+      const refreshedSlopPt = await page.evaluate(() => {
+        const rows = [...document.querySelectorAll(".xterm-rows > div")];
+        const el = rows.find((r) => (r.textContent || "").includes("short-link"));
+        if (!el) return null;
+        const b = el.getBoundingClientRect();
+        return { x: b.left + 20, y: b.top + b.height / 2 };
+      });
+      check(refreshedSlopPt, `${ENGINE} ${shape.name}: refreshed live link point missing`);
+      linkPoint.x = refreshedSlopPt.x;
+      linkPoint.y = refreshedSlopPt.y;
+
       // 4. Touch drag scrolls without opening pill (Chromium CDP touch gesture).
       if (ENGINE === "chromium" && shape.name === "phone-portrait") {
         const beforeScroll = await page.evaluate(() => document.querySelector(".persea-unified-scroll").scrollTop);
