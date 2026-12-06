@@ -230,7 +230,7 @@ run_build /bin/bash -c 'cd "$1" && CGO_ENABLED=1 CC=/usr/bin/clang "$2" build -t
 
 # Revoke the build UID's pathname access before root validates or imports artifacts.
 chmod 0700 -- "$build_root"
-new_release_ui_assets=(index.html app.js liveness-worker.js app.css xterm.css app.js.gz liveness-worker.js.gz app.css.gz xterm.css.gz THIRD_PARTY_NOTICES.txt manifest.webmanifest icon-192.png icon-512.png apple-touch-icon.png)
+new_release_ui_assets=(index.html app.js liveness-worker.js syntax-worker.js app.css xterm.css app.js.gz liveness-worker.js.gz syntax-worker.js.gz app.css.gz xterm.css.gz THIRD_PARTY_NOTICES.txt manifest.webmanifest icon-192.png icon-512.png apple-touch-icon.png)
 for asset in "${new_release_ui_assets[@]}"; do
   [[ -f $src/ui/dist/$asset && ! -L $src/ui/dist/$asset ]] || persea_die "fresh UI build is missing regular $asset"
 done
@@ -410,6 +410,77 @@ for index in "${!PERSEA_REALM_IDS[@]}"; do
   else
     install -d -o "${PERSEA_REALM_USERS[index]}" -g "$PERSEA_GROUP" -m 0700 "$staging_root/$realm_id"
   fi
+done
+review_root=$(persea_path "$(persea_release_review_root "$release_dir")")
+has_any_reviews=0
+for index in "${!PERSEA_REALM_IDS[@]}"; do
+  realm_id=${PERSEA_REALM_IDS[index]}
+  if grep -q '"review_dir"' "$release_dir/config/broker-$realm_id.json"; then
+    has_any_reviews=1
+    break
+  fi
+done
+if ((has_any_reviews)); then
+  # Validate trusted ancestor chain and resolved non-overlap with ALL browse roots
+  # BEFORE creating or changing ownership on review_root.
+  python3 - "$review_root" "$PERSEA_HERMETIC" "$release_dir"/config/broker-*.json <<'PY' || persea_die 'unsafe review_root ancestor or browse-root overlap'
+import json, os, stat, sys
+review_root = sys.argv[1]
+hermetic = sys.argv[2] == "1"
+broker_cfgs = sys.argv[3:]
+cursor = review_root
+while True:
+    if os.path.lexists(cursor):
+        st = os.lstat(cursor)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            raise SystemExit(f"unsafe review ancestor (not real dir): {cursor}")
+        if not hermetic and st.st_uid != 0:
+            raise SystemExit(f"review ancestor not root-owned: {cursor}")
+        if not (st.st_mode & stat.S_ISVTX) and (stat.S_IMODE(st.st_mode) & 0o022):
+            raise SystemExit(f"review ancestor group/other writable: {cursor}")
+    if cursor == "/":
+        break
+    parent = os.path.dirname(cursor)
+    if parent == cursor:
+        break
+    cursor = parent
+resolved_review = os.path.realpath(review_root)
+def overlap(a, b):
+    return a == b or a.startswith(b + "/") or b.startswith(a + "/")
+for cfg_path in broker_cfgs:
+    cfg = json.load(open(cfg_path, encoding="utf-8"))
+    fb = cfg.get("file_browser") or {}
+    for root_entry in fb.get("roots") or []:
+        rp = root_entry.get("path") or ""
+        if not rp:
+            continue
+        rrp = os.path.realpath(rp)
+        if overlap(resolved_review, rp) or overlap(resolved_review, rrp):
+            raise SystemExit(f"resolved review_root {resolved_review} overlaps browse root {rp} ({rrp})")
+PY
+fi
+for index in "${!PERSEA_REALM_IDS[@]}"; do
+  realm_id=${PERSEA_REALM_IDS[index]}
+  grep -q '"review_dir"' "$release_dir/config/broker-$realm_id.json" || continue
+  if [[ ! -d $review_root ]]; then
+    if [[ $PERSEA_HERMETIC == 1 ]]; then install -d -m 0711 "$review_root"; else install -d -o root -g root -m 0711 "$review_root"; fi
+  fi
+  persea_require_safe_directory "$review_root"
+  realm_review_leaf="$review_root/$realm_id"
+  if [[ -L $realm_review_leaf ]]; then
+    echo "Refusing symlinked realm review directory: $realm_review_leaf" >&2
+    exit 1
+  fi
+  if [[ -e $realm_review_leaf && ! -d $realm_review_leaf ]]; then
+    echo "Refusing non-directory realm review path: $realm_review_leaf" >&2
+    exit 1
+  fi
+  if [[ $PERSEA_HERMETIC == 1 ]]; then
+    install -d -m 0700 "$realm_review_leaf"
+  else
+    install -d -o "${PERSEA_REALM_USERS[index]}" -g "$PERSEA_GROUP" -m 0700 "$realm_review_leaf"
+  fi
+  persea_require_safe_directory "$realm_review_leaf"
 done
 if python3 -c 'import json,sys; d=json.load(open(sys.argv[1], encoding="utf-8")); a=d.get("agent_api"); sys.exit(0 if isinstance(a, dict) and a.get("enabled") is True else 1)' "$release_dir/config/front.json"; then
   agent_socket_dir=$(persea_path /var/lib/persea-terminal-agent)

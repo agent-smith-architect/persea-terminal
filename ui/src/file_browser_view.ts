@@ -20,21 +20,48 @@ import {
   type ReviewStoreError,
   type SelectionCaptureResult,
 } from "./file_review_notes";
+import {
+  extractRawSourceSpan,
+  formatActorDisplay,
+  formatAgentHandoffMarkdown,
+  formatDiskStateBadge,
+  fromWireAnchor,
+  HostReviewClient,
+  hostThreadToReviewNote,
+  newReviewOpId,
+  sha256HexBytes,
+  sha256HexUtf8,
+  toWireAnchor,
+  type HostReviewDocument,
+  type HostReviewMutateResponse,
+  type HostReviewSourceSpan,
+  type HostReviewThread,
+} from "./file_review_host";
 import { renderSafeMarkdown } from "./markdown_render";
 import {
-  detectSyntaxLanguage,
+  computeChunkHighlightStates,
+  detectHighlightLanguage,
+  highlightLanguageLabel,
   INITIAL_HIGHLIGHT_STATE,
   renderHighlightedLine,
-  syntaxLanguageLabel,
+  toFastSyntaxLanguage,
+  type HighlightState,
   type SyntaxLanguage,
 } from "./syntax_highlight";
+import {
+  renderWorkerLineSpans,
+  SyntaxWorkerClient,
+  type WorkerLineSpan,
+} from "./syntax_worker_client";
 import { copyTextDeviceLocal } from "./terminal_links_ui";
 import "./file_browser.css";
 
 const REALM_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/;
 const MAX_HISTORY_ENTRIES = 64;
-const MAX_HIGHLIGHT_LINES = 4000;
-const MAX_HIGHLIGHT_CHARS = 262_144;
+const MAX_PRETTY_JSON_LINES = 4000;
+const MAX_PRETTY_JSON_CHARS = 262_144;
+const CODE_CHUNK_LINES = 100;
+const MAX_HIGHLIGHT_LINE_CHARS = 16_384;
 const MAX_CSV_TABLE_ROWS = 500;
 const MAX_CSV_TABLE_COLS = 64;
 
@@ -84,6 +111,7 @@ export type FileLocation = Readonly<{
 
 export type FileBrowserViewOptions = Readonly<{
   realms: readonly string[];
+  reviewRealms?: readonly string[];
   mode: "page" | "drawer";
   initial?: FileLocation;
   win?: Window;
@@ -92,6 +120,8 @@ export type FileBrowserViewOptions = Readonly<{
   onToast?: (message: string) => void;
   composerBridge?: ReviewComposerBridge;
 }>;
+
+let viewerStyleSerial = 0;
 
 export type DelimitedTable = Readonly<{
   headers: readonly string[];
@@ -275,8 +305,8 @@ export function isJsonFilename(name: string): boolean {
  */
 export function formatJsonPreservingTokens(
   text: string,
-  maxLines = MAX_HIGHLIGHT_LINES,
-  maxChars = MAX_HIGHLIGHT_CHARS,
+  maxLines = MAX_PRETTY_JSON_LINES,
+  maxChars = MAX_PRETTY_JSON_CHARS,
 ): string | undefined {
   if (!text || text.length > maxChars) return undefined;
   try {
@@ -531,6 +561,9 @@ export class FileBrowserView {
   private readonly doc: Document;
   private readonly fetchImpl: typeof boundedFetch;
   private readonly realms: readonly string[];
+  private readonly reviewRealms: readonly string[];
+  private readonly viewerId: string;
+  private readonly dynamicStyleEl: HTMLStyleElement;
   private readonly backBtn: HTMLButtonElement;
   private readonly fwdBtn: HTMLButtonElement;
   private readonly upBtn: HTMLButtonElement;
@@ -554,9 +587,24 @@ export class FileBrowserView {
   private readonly findPrevBtn: HTMLButtonElement;
   private readonly findNextBtn: HTMLButtonElement;
   private readonly statusBanner: HTMLDivElement;
+  private readonly toastEl: HTMLDivElement;
+  private readonly toastNativePopover: boolean;
+  private readonly srStatusEl: HTMLDivElement;
   private readonly body: HTMLDivElement;
+  private readonly docStage: HTMLDivElement;
+  private readonly docContent: HTMLDivElement;
+  private readonly reviewLayer: HTMLDivElement;
+  private readonly selPill: HTMLDivElement;
+  private readonly inlineMarkers: HTMLDivElement;
+  private readonly inlineDock: HTMLDivElement;
+  private readonly syntaxWorker: SyntaxWorkerClient;
+  private readonly hostReviewClient: HostReviewClient;
   private readonly reviewTray: HTMLElement;
   private readonly reviewTrayTitle: HTMLSpanElement;
+  private readonly reviewModeBadge: HTMLSpanElement;
+  private readonly reviewRefreshBtn: HTMLButtonElement;
+  private readonly reviewFilterBar: HTMLDivElement;
+  private readonly reviewImportBar: HTMLDivElement;
   private readonly reviewClearBtn: HTMLButtonElement;
   private readonly reviewEditor: HTMLFormElement;
   private readonly reviewEditorTarget: HTMLDivElement;
@@ -564,14 +612,17 @@ export class FileBrowserView {
   private readonly reviewCommentCounter: HTMLSpanElement;
   private readonly reviewSuggestToggle: HTMLButtonElement;
   private readonly reviewSuggestWrap: HTMLDivElement;
+  private readonly reviewSuggestOriginal: HTMLDivElement;
   private readonly reviewSuggestInput: HTMLTextAreaElement;
   private readonly reviewSuggestCounter: HTMLSpanElement;
+  private readonly reviewDeletePassageBtn: HTMLButtonElement;
   private readonly reviewSaveBtn: HTMLButtonElement;
   private readonly reviewList: HTMLDivElement;
   private readonly reviewFooter: HTMLDivElement;
   private readonly reviewTargetSelect: HTMLSelectElement;
   private readonly reviewInsertBtn: HTMLButtonElement;
   private readonly reviewCopyBtn: HTMLButtonElement;
+  private readonly reviewCriticBtn: HTMLButtonElement;
   private readonly reviewClearAfterInput: HTMLInputElement;
   private readonly reviewStore: FileReviewNoteStore;
 
@@ -585,14 +636,47 @@ export class FileBrowserView {
   private activePrettyJsonText?: string;
   private activeTextTruncated = false;
   private activeFileKind: "none" | "dir" | "text" | "markdown" | "csv" | "tsv" | "json" | "image" | "pdf" | "binary" = "none";
-  private activeSyntaxLang?: SyntaxLanguage;
+  private activeFileName = "";
+  private activeHighlightLang?: string;
   private activeViewMode: ActiveViewMode = "plain";
   private activeImageEl?: HTMLImageElement;
   private activeImageWrapEl?: HTMLDivElement;
   private activePdfState?: Readonly<{ realm: string; stat: FileStat; totalBytes: number; coarseMobile: boolean }>;
   private activeCodeLines: string[] = [];
   private activeCodeRowEls: HTMLElement[] = [];
+  private activeCodeContentEls: HTMLElement[] = [];
+  private activeCodeChunkEls: HTMLElement[] = [];
+  private chunkFastPainted = new Set<number>();
+  private chunkWorkerPainted = new Set<number>();
+  private visibleCodeChunks = new Set<number>();
+  private fastChunkStates: readonly HighlightState[] = [];
+  private activeFastLang?: SyntaxLanguage;
+  private activeWorkerTokens?: readonly (readonly WorkerLineSpan[] | null)[];
+  private deferredSelectionRows = new Set<number>();
+  private chunkObserver?: IntersectionObserver;
+  private highlightGen = 0;
+  private highlightAbort?: AbortController;
+  private reviewRefreshRafId?: number;
+  private toastSeq = 0;
+  private toastTimer?: ReturnType<typeof setTimeout>;
+  private readonly copyTimers = new Map<HTMLButtonElement, ReturnType<typeof setTimeout>>();
   private indexedSurface?: IndexedTextSurface;
+  private activeFileSha256?: string;
+  private activeFileBomBytes = 0;
+  private hostLatestDiskSha256?: string;
+  private hostReviewEnabled = false;
+  private hostReviewUnavailable = false;
+  private hostReviewDoc?: HostReviewDocument;
+  private hostReviewMdPath?: string;
+  private hostReviewMd?: string;
+  private reviewFilter: "open" | "resolved" | "all" = "open";
+  private reviewMutating = false;
+  private reviewDraftBaseRevision?: number;
+  private reviewDraftOpId?: string;
+  private reviewDraftOpFingerprint?: string;
+  private reviewDraftToken = 0;
+  private inlineDockToken = 0;
+  private readonly trayReplyDrafts = new Map<string, { text: string; opId: string; fp: string }>();
   private activeReviewNotes: readonly ReviewNote[] = [];
   private resolvedReviewAnchors = new Map<string, ResolvedAnchor>();
   private activeReviewNoteId?: string;
@@ -600,7 +684,16 @@ export class FileBrowserView {
   private reviewEditorOpen = false;
   private reviewEditingId?: string;
   private reviewDraftAnchor?: ReviewAnchor;
+  private reviewDraftSourceSpan?: HostReviewSourceSpan;
+  private reviewDraftRawLineNote?: string;
   private reviewSuggestEnabled = false;
+  private reviewDeletePassage = false;
+  private inlineDockMode: "none" | "compose" | "thread" = "none";
+  private inlineDockTopPx = 0;
+  private inlineDockThreadId?: string;
+  private selPillPos?: Readonly<{ top: number; left: number }>;
+  private selPillCapture?: SelectionCaptureResult;
+  private inlineMarkerTops = new Map<string, number>();
   private pendingPointerSelection?: SelectionCaptureResult;
   private selectedComposerTargetId?: string;
   private hasBodySelection = false;
@@ -623,12 +716,24 @@ export class FileBrowserView {
     this.doc = this.win.document;
     this.fetchImpl = options.fetch ?? boundedFetch;
     this.realms = options.realms.filter((r) => REALM_RE.test(r));
+    this.reviewRealms = (options.reviewRealms ?? []).filter((r) => REALM_RE.test(r));
+    this.viewerId = `fb${++viewerStyleSerial}`;
     this.reviewStore = new FileReviewNoteStore(safeBrowserStorage(this.win));
+    this.hostReviewClient = new HostReviewClient(this.fetchImpl, this.win);
     this.activeRealm = options.initial?.realm && this.realms.includes(options.initial.realm)
       ? options.initial.realm
       : (this.realms[0] ?? "");
 
+    const dynamicStyleEl = this.doc.createElement("style");
+    const pageNonce = this.doc.querySelector<HTMLMetaElement>('meta[name="persea-style-nonce"]')?.content?.trim() ?? "";
+    if (/^[A-Za-z0-9+/=_-]{16,64}$/.test(pageNonce)) {
+      dynamicStyleEl.setAttribute("nonce", pageNonce);
+    }
+    this.doc.head?.append(dynamicStyleEl);
+    this.dynamicStyleEl = dynamicStyleEl;
+
     const rootEl = el("div", `persea-fb persea-fb--${options.mode}`, undefined, this.doc);
+    rootEl.dataset.fbId = this.viewerId;
 
     // Top bar: Back/Forward/Up + realm picker + Roots + custom drawer slot
     const topBar = el("header", "persea-fb__top", undefined, this.doc);
@@ -795,23 +900,42 @@ export class FileBrowserView {
       this.setReviewTrayOpen(!this.reviewTrayOpen);
     });
 
-    const copyPathBtn = el("button", "persea-fb__btn", "Copy path", this.doc);
-    copyPathBtn.type = "button";
+    const makeCopyBtn = (idleLabel: string, doneLabel = "\u2713 Copied"): HTMLButtonElement => {
+      const btn = el("button", "persea-fb__btn persea-fb__copy-btn", undefined, this.doc);
+      btn.type = "button";
+      btn.setAttribute("aria-label", idleLabel);
+      const idle = el("span", "persea-fb__copy-slot persea-fb__copy-idle", idleLabel, this.doc);
+      const done = el("span", "persea-fb__copy-slot persea-fb__copy-done", doneLabel, this.doc);
+      done.setAttribute("aria-hidden", "true");
+      btn.append(idle, done);
+      return btn;
+    };
+
+    const copyPathBtn = makeCopyBtn("Copy path");
     copyPathBtn.disabled = true;
     copyPathBtn.addEventListener("click", () => {
       if (!this.activePath) return;
       void copyTextDeviceLocal(this.activePath).then((ok) => {
-        this.notify(ok ? "Path copied to this device" : "Copy unavailable");
+        if (this.disposed) return;
+        if (ok) {
+          this.flashCopyButton(copyPathBtn, "Path copied to this device");
+        } else {
+          this.notify("Copy unavailable");
+        }
       });
     });
 
-    const copyContentBtn = el("button", "persea-fb__btn", "Copy contents", this.doc);
-    copyContentBtn.type = "button";
+    const copyContentBtn = makeCopyBtn("Copy contents");
     copyContentBtn.hidden = true;
     copyContentBtn.addEventListener("click", () => {
       if (this.activeTextTruncated || this.activePreviewText === undefined) return;
       void copyTextDeviceLocal(this.activePreviewText).then((ok) => {
-        this.notify(ok ? "File contents copied" : "Copy unavailable");
+        if (this.disposed) return;
+        if (ok) {
+          this.flashCopyButton(copyContentBtn, "File contents copied");
+        } else {
+          this.notify("Copy unavailable");
+        }
       });
     });
 
@@ -865,8 +989,64 @@ export class FileBrowserView {
     const statusBanner = el("div", "persea-fb__banner", undefined, this.doc);
     statusBanner.hidden = true;
 
+    const toastEl = el("div", "persea-fb__toast", undefined, this.doc);
+    toastEl.setAttribute("role", "status");
+    toastEl.setAttribute("aria-live", "polite");
+    toastEl.setAttribute("aria-atomic", "true");
+    const toastNativePopover = typeof (toastEl as HTMLElement & { showPopover?: () => void }).showPopover === "function";
+    if (toastNativePopover) {
+      toastEl.setAttribute("popover", "manual");
+    } else {
+      toastEl.hidden = true;
+    }
+
+    const srStatusEl = el("div", "persea-fb__sr-status", "", this.doc);
+    srStatusEl.setAttribute("role", "status");
+    srStatusEl.setAttribute("aria-live", "polite");
+    srStatusEl.setAttribute("aria-atomic", "true");
+
     const body = el("div", "persea-fb__body", undefined, this.doc);
     body.tabIndex = 0;
+
+    // Pure document surface + sibling review interaction layer (never mutates text nodes).
+    const docStage = el("div", "persea-fb__doc-stage", undefined, this.doc);
+    const docContent = el("div", "persea-fb__doc-content", undefined, this.doc);
+    const reviewLayer = el("div", "persea-fb__review-layer", undefined, this.doc);
+
+    const selPill = el("div", "persea-fb__sel-pill", undefined, this.doc);
+    selPill.hidden = true;
+    selPill.setAttribute("role", "toolbar");
+    selPill.setAttribute("aria-label", "Review selection actions");
+    const selCommentBtn = el("button", "persea-fb__sel-pill-btn persea-fb__sel-pill-comment", "Comment", this.doc);
+    selCommentBtn.type = "button";
+    const selSuggestBtn = el("button", "persea-fb__sel-pill-btn persea-fb__sel-pill-suggest", "Suggest edit", this.doc);
+    selSuggestBtn.type = "button";
+    const preserveSelPointerDown = (event: PointerEvent) => {
+      event.preventDefault();
+      event.stopPropagation();
+    };
+    selCommentBtn.addEventListener("pointerdown", preserveSelPointerDown);
+    selSuggestBtn.addEventListener("pointerdown", preserveSelPointerDown);
+    selCommentBtn.addEventListener("click", () => {
+      const cap = this.selPillCapture ?? this.captureLiveBodySelection();
+      const top = this.selPillPos ? this.selPillPos.top + 38 : 32;
+      this.hideSelectionPill();
+      if (cap) this.openInlineReviewComposer(cap.anchor, false, top, cap.rawLineCharStart);
+    });
+    selSuggestBtn.addEventListener("click", () => {
+      const cap = this.selPillCapture ?? this.captureLiveBodySelection();
+      const top = this.selPillPos ? this.selPillPos.top + 38 : 32;
+      this.hideSelectionPill();
+      if (cap) this.openInlineReviewComposer(cap.anchor, true, top, cap.rawLineCharStart);
+    });
+    selPill.append(selCommentBtn, selSuggestBtn);
+
+    const inlineMarkers = el("div", "persea-fb__inline-markers", undefined, this.doc);
+    const inlineDock = el("div", "persea-fb__inline-dock", undefined, this.doc);
+    inlineDock.hidden = true;
+    reviewLayer.append(selPill, inlineMarkers, inlineDock);
+    docStage.append(docContent, reviewLayer);
+    body.append(docStage);
 
     // Collapsible selection-based Review Notes tray (zero footprint when hidden)
     const reviewTray = el("section", "persea-fb__review-tray", undefined, this.doc);
@@ -874,8 +1054,18 @@ export class FileBrowserView {
     reviewTray.setAttribute("aria-label", "Review notes");
 
     const reviewHead = el("div", "persea-fb__review-head", undefined, this.doc);
+    const reviewHeadLeft = el("div", "persea-fb__review-head-left", undefined, this.doc);
     const reviewTrayTitle = el("span", "persea-fb__review-title", "Review notes", this.doc);
+    const reviewModeBadge = el("span", "persea-fb__review-mode-badge", "Local only", this.doc);
+    reviewHeadLeft.append(reviewTrayTitle, reviewModeBadge);
     const reviewHeadActions = el("div", "persea-fb__review-head-actions", undefined, this.doc);
+    const reviewRefreshBtn = el("button", "persea-fb__btn persea-fb__review-refresh", "\u21bb Refresh", this.doc);
+    reviewRefreshBtn.type = "button";
+    reviewRefreshBtn.hidden = true;
+    reviewRefreshBtn.title = "Reload latest review threads and agent replies from host";
+    reviewRefreshBtn.addEventListener("click", () => {
+      void this.refreshHostReviews(true);
+    });
     const reviewClearBtn = el("button", "persea-fb__btn persea-fb__review-clear", "Clear all", this.doc);
     reviewClearBtn.type = "button";
     reviewClearBtn.hidden = true;
@@ -885,8 +1075,13 @@ export class FileBrowserView {
     reviewCloseBtn.title = "Close review notes";
     reviewCloseBtn.setAttribute("aria-label", "Close review notes");
     reviewCloseBtn.addEventListener("click", () => this.setReviewTrayOpen(false));
-    reviewHeadActions.append(reviewClearBtn, reviewCloseBtn);
-    reviewHead.append(reviewTrayTitle, reviewHeadActions);
+    reviewHeadActions.append(reviewRefreshBtn, reviewClearBtn, reviewCloseBtn);
+    reviewHead.append(reviewHeadLeft, reviewHeadActions);
+
+    const reviewFilterBar = el("div", "persea-fb__review-filters", undefined, this.doc);
+    reviewFilterBar.hidden = true;
+    const reviewImportBar = el("div", "persea-fb__review-import", undefined, this.doc);
+    reviewImportBar.hidden = true;
 
     const reviewEditor = el("form", "persea-fb__review-editor", undefined, this.doc);
     reviewEditor.hidden = true;
@@ -903,16 +1098,39 @@ export class FileBrowserView {
     const reviewSuggestWrap = el("div", "persea-fb__review-suggest-wrap", undefined, this.doc);
     reviewSuggestWrap.hidden = true;
     const reviewSuggestHeader = el("div", "persea-fb__review-suggest-head", undefined, this.doc);
-    const reviewSuggestLabel = el("label", "persea-fb__review-suggest-label", "Suggested replacement:", this.doc);
+    const reviewSuggestLabel = el("label", "persea-fb__review-suggest-label", "Suggested edit:", this.doc);
+    const reviewSuggestRight = el("div", "persea-fb__review-suggest-tools", undefined, this.doc);
+    const reviewDeletePassageBtn = el("button", "persea-fb__btn persea-fb__review-mini-btn persea-fb__review-delete-passage", "Delete passage", this.doc);
+    reviewDeletePassageBtn.type = "button";
+    reviewDeletePassageBtn.setAttribute("aria-pressed", "false");
+    reviewDeletePassageBtn.addEventListener("click", () => {
+      this.reviewDeletePassage = !this.reviewDeletePassage;
+      if (this.reviewDeletePassage) {
+        this.reviewSuggestInput.value = "";
+      } else {
+        this.reviewSuggestInput.value = this.reviewDraftSourceSpan?.original_text ?? this.reviewDraftAnchor?.exact ?? "";
+      }
+      this.syncEditorCharCounters();
+      this.renderReviewEditorHeader();
+    });
     const reviewSuggestCounter = el("span", "persea-fb__review-counter", "", this.doc);
     reviewSuggestCounter.hidden = true;
-    reviewSuggestHeader.append(reviewSuggestLabel, reviewSuggestCounter);
+    reviewSuggestRight.append(reviewDeletePassageBtn, reviewSuggestCounter);
+    reviewSuggestHeader.append(reviewSuggestLabel, reviewSuggestRight);
+    const reviewSuggestOriginal = el("div", "persea-fb__review-suggest-orig", undefined, this.doc);
+    reviewSuggestOriginal.hidden = true;
     const reviewSuggestInput = this.doc.createElement("textarea");
     reviewSuggestInput.className = "persea-fb__review-textarea persea-fb__review-suggest-input";
     reviewSuggestInput.rows = 2;
     reviewSuggestInput.maxLength = MAX_REVIEW_SUGGESTION_CHARS;
     reviewSuggestInput.setAttribute("aria-label", "Suggested replacement text");
-    reviewSuggestWrap.append(reviewSuggestHeader, reviewSuggestInput);
+    reviewSuggestInput.addEventListener("input", () => {
+      if (this.reviewDeletePassage && this.reviewSuggestInput.value !== "") {
+        this.reviewDeletePassage = false;
+        this.renderReviewEditorHeader();
+      }
+    });
+    reviewSuggestWrap.append(reviewSuggestHeader, reviewSuggestOriginal, reviewSuggestInput);
 
     const reviewEditorBar = el("div", "persea-fb__review-editor-bar", undefined, this.doc);
     const reviewSuggestToggle = el("button", "persea-fb__btn persea-fb__review-suggest-toggle", "+ Suggest edit", this.doc);
@@ -934,7 +1152,7 @@ export class FileBrowserView {
       if ((event.ctrlKey || event.metaKey) && event.key === "Enter") {
         event.preventDefault();
         event.stopPropagation();
-        this.saveReviewEditor();
+        void this.saveReviewEditor();
       } else if (event.key === "Escape") {
         event.preventDefault();
         event.stopPropagation();
@@ -947,7 +1165,7 @@ export class FileBrowserView {
     reviewSuggestInput.addEventListener("input", () => this.syncEditorCharCounters());
     reviewEditor.addEventListener("submit", (event) => {
       event.preventDefault();
-      this.saveReviewEditor();
+      void this.saveReviewEditor();
     });
     reviewEditor.append(reviewEditorTarget, reviewCommentInput, reviewSuggestWrap, reviewEditorBar);
 
@@ -969,17 +1187,24 @@ export class FileBrowserView {
     const reviewCopyBtn = el("button", "persea-fb__btn persea-fb__review-copy", "Copy Markdown", this.doc);
     reviewCopyBtn.type = "button";
     reviewCopyBtn.addEventListener("click", () => this.copyReviewNotesMarkdown());
+    const reviewCriticBtn = el("button", "persea-fb__btn persea-fb__review-critic", "CriticMarkup", this.doc);
+    reviewCriticBtn.type = "button";
+    reviewCriticBtn.hidden = true;
+    reviewCriticBtn.title = "Copy read-only whole-file CriticMarkup export (Markdown files)";
+    reviewCriticBtn.addEventListener("click", () => {
+      void this.copyCriticMarkupExport();
+    });
     const reviewClearAfterLabel = el("label", "persea-fb__review-clear-after", undefined, this.doc);
     const reviewClearAfterInput = this.doc.createElement("input");
     reviewClearAfterInput.type = "checkbox";
     reviewClearAfterLabel.append(reviewClearAfterInput, this.doc.createTextNode("Clear after insert"));
-    reviewFooter.append(reviewTargetSelect, reviewInsertBtn, reviewCopyBtn, reviewClearAfterLabel);
+    reviewFooter.append(reviewTargetSelect, reviewInsertBtn, reviewCopyBtn, reviewCriticBtn, reviewClearAfterLabel);
 
     const reviewScroll = el("div", "persea-fb__review-scroll", undefined, this.doc);
-    reviewScroll.append(reviewEditor, reviewList, reviewFooter);
+    reviewScroll.append(reviewImportBar, reviewFilterBar, reviewEditor, reviewList, reviewFooter);
     reviewTray.append(reviewHead, reviewScroll);
 
-    rootEl.append(topBar, subBar, findBar, statusBanner, body, reviewTray);
+    rootEl.append(topBar, subBar, findBar, statusBanner, body, reviewTray, toastEl, srStatusEl);
 
     // Keyboard shortcuts: standalone `/file` binds at document scope so Ctrl/Cmd+F
     // works right after load even when focus is on body; drawer stays rootEl-scoped
@@ -1007,7 +1232,12 @@ export class FileBrowserView {
         return;
       }
       if (event.key === "Escape") {
-        if (this.reviewEditorOpen) {
+        if (this.inlineDockMode !== "none") {
+          event.preventDefault();
+          event.stopPropagation();
+          this.closeInlineDock();
+          this.body.focus({ preventScroll: true });
+        } else if (this.reviewEditorOpen) {
           event.preventDefault();
           event.stopPropagation();
           this.cancelReviewEditor();
@@ -1031,20 +1261,41 @@ export class FileBrowserView {
       }
     };
     const onSelectionChange = () => {
-      if (this.disposed || this.addNoteBtn.hidden) return;
-      this.syncSelectionNoteAffordance();
+      if (this.disposed) return;
+      if (this.deferredSelectionRows.size > 0) {
+        this.flushDeferredSelectionRows();
+      }
+      if (!this.addNoteBtn.hidden) {
+        this.syncSelectionNoteAffordance();
+        this.updateSelectionPill();
+      }
     };
     const onStorageChange = (event: StorageEvent) => {
       if (this.disposed || (event.key !== null && event.key !== REVIEW_STORAGE_KEY)) return;
-      if (this.activeRealm && this.activePath && this.isReviewableTextFile()) {
+      if (this.activeRealm && this.activePath && this.isReviewableTextFile() && !this.hostReviewEnabled) {
         this.activeReviewNotes = this.reviewStore.list(this.activeRealm, this.activePath);
         this.refreshReviewSurfaceAndHighlights();
         this.renderReviewTray();
       }
     };
+    const onBodyScroll = () => {
+      if (this.disposed) return;
+      if (this.selPillPos) this.updateSelectionPill();
+    };
+    const onResize = () => {
+      if (this.disposed) return;
+      if (this.selPillPos) this.updateSelectionPill();
+      if (this.activeReviewNotes.length > 0 && this.isReviewableTextFile()) {
+        this.renderInlineMarkers();
+      }
+    };
+    body.addEventListener("scroll", onBodyScroll, { passive: true });
+    this.win.addEventListener("resize", onResize, { passive: true });
     this.doc.addEventListener("selectionchange", onSelectionChange);
     this.win.addEventListener("storage", onStorageChange);
     this.cleanup.push(
+      () => body.removeEventListener("scroll", onBodyScroll),
+      () => this.win.removeEventListener("resize", onResize),
       () => this.doc.removeEventListener("selectionchange", onSelectionChange),
       () => this.win.removeEventListener("storage", onStorageChange),
     );
@@ -1097,9 +1348,23 @@ export class FileBrowserView {
     this.findPrevBtn = findPrevBtn;
     this.findNextBtn = findNextBtn;
     this.statusBanner = statusBanner;
+    this.toastEl = toastEl;
+    this.toastNativePopover = toastNativePopover;
+    this.srStatusEl = srStatusEl;
     this.body = body;
+    this.docStage = docStage;
+    this.docContent = docContent;
+    this.reviewLayer = reviewLayer;
+    this.selPill = selPill;
+    this.inlineMarkers = inlineMarkers;
+    this.inlineDock = inlineDock;
+    this.syntaxWorker = new SyntaxWorkerClient(this.win);
     this.reviewTray = reviewTray;
     this.reviewTrayTitle = reviewTrayTitle;
+    this.reviewModeBadge = reviewModeBadge;
+    this.reviewRefreshBtn = reviewRefreshBtn;
+    this.reviewFilterBar = reviewFilterBar;
+    this.reviewImportBar = reviewImportBar;
     this.reviewClearBtn = reviewClearBtn;
     this.reviewEditor = reviewEditor;
     this.reviewEditorTarget = reviewEditorTarget;
@@ -1107,14 +1372,17 @@ export class FileBrowserView {
     this.reviewCommentCounter = reviewCommentCounter;
     this.reviewSuggestToggle = reviewSuggestToggle;
     this.reviewSuggestWrap = reviewSuggestWrap;
+    this.reviewSuggestOriginal = reviewSuggestOriginal;
     this.reviewSuggestInput = reviewSuggestInput;
     this.reviewSuggestCounter = reviewSuggestCounter;
+    this.reviewDeletePassageBtn = reviewDeletePassageBtn;
     this.reviewSaveBtn = reviewSaveBtn;
     this.reviewList = reviewList;
     this.reviewFooter = reviewFooter;
     this.reviewTargetSelect = reviewTargetSelect;
     this.reviewInsertBtn = reviewInsertBtn;
     this.reviewCopyBtn = reviewCopyBtn;
+    this.reviewCriticBtn = reviewCriticBtn;
     this.reviewClearAfterInput = reviewClearAfterInput;
 
     if (options.initial) {
@@ -1162,14 +1430,19 @@ export class FileBrowserView {
     this.activePrettyJsonText = undefined;
     this.activeTextTruncated = false;
     this.activeFileKind = "none";
-    this.activeSyntaxLang = undefined;
+    this.activeFileName = "";
+    this.activeHighlightLang = undefined;
     this.activeViewMode = "plain";
     this.activeImageEl = undefined;
     this.activeImageWrapEl = undefined;
     this.activePdfState = undefined;
+    this.resetCodeHighlightState();
     this.activeCodeLines = [];
     this.activeCodeRowEls = [];
+    this.activeCodeContentEls = [];
+    this.activeCodeChunkEls = [];
     this.indexedSurface = undefined;
+    this.resetCopyFeedback();
     this.resetReviewState();
     this.resetFileButtons();
     this.hideBanner();
@@ -1191,7 +1464,7 @@ export class FileBrowserView {
     }
 
     this.copyPathBtn.disabled = false;
-    this.body.replaceChildren(el("p", "persea-fb__loading", "Loading\u2026", this.doc));
+    this.docContent.replaceChildren(el("p", "persea-fb__loading", "Loading\u2026", this.doc));
 
     try {
       const statResp = await this.fetchImpl(
@@ -1248,8 +1521,13 @@ export class FileBrowserView {
     this.disposed = true;
     this.dirFilterInput = undefined;
     this.abortController?.abort();
+    this.resetCodeHighlightState();
+    this.syntaxWorker.dispose();
+    this.resetCopyFeedback();
+    this.hideToast();
     clearCustomReviewHighlights(this.win, this);
     for (const fn of this.cleanup.splice(0)) fn();
+    this.dynamicStyleEl.remove();
     this.element.remove();
   }
 
@@ -1395,15 +1673,84 @@ export class FileBrowserView {
     return this.disposed || seq !== this.requestSeq;
   }
 
+  private announceStatus(message: string): void {
+    if (this.disposed) return;
+    if (this.srStatusEl.textContent === message) {
+      this.srStatusEl.textContent = "";
+      this.win.requestAnimationFrame(() => {
+        if (!this.disposed) this.srStatusEl.textContent = message;
+      });
+    } else {
+      this.srStatusEl.textContent = message;
+    }
+  }
+
+  private flashCopyButton(btn: HTMLButtonElement, announcement: string): void {
+    const prev = this.copyTimers.get(btn);
+    if (prev !== undefined) clearTimeout(prev);
+    btn.dataset.copied = "true";
+    this.announceStatus(announcement);
+    const timer = setTimeout(() => {
+      this.copyTimers.delete(btn);
+      if (!this.disposed) delete btn.dataset.copied;
+    }, 1600);
+    this.copyTimers.set(btn, timer);
+  }
+
+  private resetCopyFeedback(): void {
+    for (const [btn, timer] of this.copyTimers) {
+      clearTimeout(timer);
+      delete btn.dataset.copied;
+    }
+    this.copyTimers.clear();
+  }
+
+  private hideToast(): void {
+    if (this.toastTimer !== undefined) {
+      clearTimeout(this.toastTimer);
+      this.toastTimer = undefined;
+    }
+    if (this.toastNativePopover) {
+      try {
+        if (this.toastEl.matches(":popover-open")) {
+          (this.toastEl as HTMLElement & { hidePopover(): void }).hidePopover();
+        }
+      } catch { /* ignore */ }
+    } else {
+      this.toastEl.hidden = true;
+    }
+    this.toastEl.textContent = "";
+  }
+
   private notify(message: string): void {
+    if (this.disposed) return;
     if (this.options.onToast) {
       this.options.onToast(message);
-    } else {
-      this.showBanner(message, "info");
-      this.win.setTimeout(() => {
-        if (!this.disposed && this.statusBanner.textContent === message) this.hideBanner();
-      }, 2200);
+      return;
     }
+    const seq = ++this.toastSeq;
+    if (this.toastTimer !== undefined) {
+      clearTimeout(this.toastTimer);
+      this.toastTimer = undefined;
+    }
+    this.toastEl.textContent = message;
+    if (this.toastNativePopover) {
+      try {
+        if (!this.toastEl.matches(":popover-open")) {
+          (this.toastEl as HTMLElement & { showPopover(): void }).showPopover();
+        }
+      } catch {
+        this.toastEl.hidden = false;
+      }
+    } else {
+      this.toastEl.hidden = false;
+    }
+    this.toastTimer = setTimeout(() => {
+      this.toastTimer = undefined;
+      if (!this.disposed && this.toastSeq === seq) {
+        this.hideToast();
+      }
+    }, 2400);
   }
 
   private resetFileButtons(): void {
@@ -1444,12 +1791,12 @@ export class FileBrowserView {
 
   private renderEmpty(message: string): void {
     this.breadcrumb.replaceChildren();
-    this.body.replaceChildren(el("p", "persea-fb__empty", message, this.doc));
+    this.docContent.replaceChildren(el("p", "persea-fb__empty", message, this.doc));
   }
 
   private renderRootsLoading(): void {
     this.breadcrumb.replaceChildren(el("span", "persea-fb__crumb-current", "Configured roots", this.doc));
-    this.body.replaceChildren(el("p", "persea-fb__loading", "Loading roots\u2026", this.doc));
+    this.docContent.replaceChildren(el("p", "persea-fb__loading", "Loading roots\u2026", this.doc));
   }
 
   private renderBreadcrumbs(rootLabel: string, rootPath: string, currentPath: string): void {
@@ -1512,7 +1859,7 @@ export class FileBrowserView {
         });
         list.append(card);
       }
-      this.body.replaceChildren(list);
+      this.docContent.replaceChildren(list);
     } catch (err) {
       if (this.isStale(seq) || (err instanceof DOMException && err.name === "AbortError")) return;
       this.renderEmpty("Could not load configured roots.");
@@ -1565,7 +1912,7 @@ export class FileBrowserView {
     } catch {
       // keep error notice clean even if roots probe failed
     }
-    this.body.replaceChildren(box);
+    this.docContent.replaceChildren(box);
   }
 
   private async loadDirectory(realm: string, dirPath: string, seq: number, signal: AbortSignal): Promise<void> {
@@ -1660,7 +2007,7 @@ export class FileBrowserView {
     });
     this.dirFilterInput = filterInput;
     renderEntries("");
-    this.body.replaceChildren(wrap);
+    this.docContent.replaceChildren(wrap);
   }
 
   private renderImagePreview(realm: string, stat: FileStat, mime: string, totalBytes: number): void {
@@ -1703,7 +2050,7 @@ export class FileBrowserView {
     this.syncViewToggleButton();
 
     wrap.append(img, meta);
-    this.body.replaceChildren(wrap);
+    this.docContent.replaceChildren(wrap);
   }
 
   private isCoarseMobileViewport(): boolean {
@@ -1774,7 +2121,7 @@ export class FileBrowserView {
       wrap.append(frame);
     }
 
-    this.body.replaceChildren(wrap);
+    this.docContent.replaceChildren(wrap);
   }
 
   private renderOversizeMediaNotice(realm: string, stat: FileStat, title: string, totalBytes: number): void {
@@ -1798,7 +2145,7 @@ export class FileBrowserView {
       dl.setAttribute("download", stat.name);
       box.append(dl);
     }
-    this.body.replaceChildren(box);
+    this.docContent.replaceChildren(box);
   }
 
   private renderBinaryNotice(realm: string, stat: FileStat, totalBytes: number): void {
@@ -1823,7 +2170,7 @@ export class FileBrowserView {
       dl.setAttribute("download", stat.name);
       box.append(dl);
     }
-    this.body.replaceChildren(box);
+    this.docContent.replaceChildren(box);
   }
 
   private async loadFile(realm: string, stat: FileStat, seq: number, signal: AbortSignal): Promise<void> {
@@ -1883,14 +2230,25 @@ export class FileBrowserView {
       return;
     }
 
-    const text = await rawResp.text();
+    const rawBuf = await rawResp.arrayBuffer();
     if (this.isStale(seq)) return;
+    const rawBytes = new Uint8Array(rawBuf);
+    const hasBom = rawBytes.length >= 3 && rawBytes[0] === 0xef && rawBytes[1] === 0xbb && rawBytes[2] === 0xbf;
+    this.activeFileBomBytes = hasBom ? 3 : 0;
+    const text = new TextDecoder("utf-8", { ignoreBOM: true }).decode(hasBom ? rawBytes.subarray(3) : rawBytes);
+    if (!truncated) {
+      this.activeFileSha256 = await sha256HexBytes(rawBytes);
+      if (this.isStale(seq)) return;
+    } else {
+      this.activeFileSha256 = undefined;
+    }
 
     this.activePreviewText = text;
     this.activeTextTruncated = truncated;
+    this.activeFileName = stat.name;
     if (truncated) {
       this.showBanner(
-        `Preview truncated at ${formatByteSize(text.length)} of ${formatByteSize(totalBytes)}. Use Download for the full file.`,
+        `Preview truncated at ${formatByteSize(rawBytes.length)} of ${formatByteSize(totalBytes)}. Use Download for the full file.`,
         "warn",
       );
       this.copyContentBtn.hidden = false;
@@ -1902,9 +2260,11 @@ export class FileBrowserView {
       this.copyContentBtn.title = "Copy full file contents to this device";
     }
 
-    this.activeSyntaxLang = detectSyntaxLanguage(stat.name);
-    if (this.activeSyntaxLang) {
-      this.showLangBadge(syntaxLanguageLabel(this.activeSyntaxLang));
+    const serverSyntaxLang = rawResp.headers.get("X-Persea-File-Syntax-Lang") || undefined;
+    const detectAvailable = rawResp.headers.get("X-Persea-File-Detect-Available") === "true";
+    this.activeHighlightLang = detectHighlightLanguage(stat.name, text.slice(0, 512), serverSyntaxLang);
+    if (this.activeHighlightLang) {
+      this.showLangBadge(highlightLanguageLabel(this.activeHighlightLang, stat.name));
     }
 
     const csvKind = isCsvOrTsvFilename(stat.name);
@@ -1917,9 +2277,9 @@ export class FileBrowserView {
       this.showLangBadge(csvKind.toUpperCase());
       this.activeViewMode = this.activeLine ? "plain" : "table";
       this.viewToggleBtn.hidden = false;
-    } else if (isJsonFilename(stat.name) && !truncated && text.length <= MAX_HIGHLIGHT_CHARS) {
+    } else if (isJsonFilename(stat.name) && !truncated && text.length <= MAX_PRETTY_JSON_CHARS) {
       this.activeFileKind = "json";
-      const pretty = formatJsonPreservingTokens(text, MAX_HIGHLIGHT_LINES, MAX_HIGHLIGHT_CHARS);
+      const pretty = formatJsonPreservingTokens(text, MAX_PRETTY_JSON_LINES, MAX_PRETTY_JSON_CHARS);
       if (pretty && pretty !== text.trim()) {
         this.activePrettyJsonText = pretty;
         const lineCount = text.split("\n").length;
@@ -1937,7 +2297,38 @@ export class FileBrowserView {
     this.addNoteBtn.hidden = false;
     this.syncViewToggleButton();
     this.renderCurrentText(text);
-    this.loadReviewNotesForActiveFile();
+    this.loadReviewNotesForActiveFile(seq, signal);
+
+    if (!this.activeHighlightLang && detectAvailable && this.activeFileKind === "text") {
+      void this.detectLanguageAsync(realm, stat.path, stat.name, seq, signal);
+    }
+  }
+
+  private async detectLanguageAsync(
+    realm: string,
+    filePath: string,
+    fileName: string,
+    seq: number,
+    signal: AbortSignal,
+  ): Promise<void> {
+    try {
+      const resp = await this.fetchImpl(
+        `/api/files/detect?realm=${encodeURIComponent(realm)}&path=${encodeURIComponent(filePath)}`,
+        { method: "GET", cache: "no-store", credentials: "same-origin", signal },
+      );
+      if (this.isStale(seq) || !resp.ok) return;
+      const data = (await resp.json()) as { syntax_language?: string };
+      if (this.isStale(seq)) return;
+      const detected = detectHighlightLanguage("", undefined, data.syntax_language);
+      if (!detected || this.activeHighlightLang) return;
+      this.activeHighlightLang = detected;
+      this.showLangBadge(highlightLanguageLabel(detected, fileName));
+      if (this.activeCodeLines.length > 0 && this.activeCodeChunkEls.length > 0) {
+        this.startProgressiveCodeHighlighting(this.activeCodeLines, detected);
+      }
+    } catch {
+      // Optional content detection is strictly best-effort.
+    }
   }
 
   private toggleViewMode(): void {
@@ -2002,7 +2393,7 @@ export class FileBrowserView {
     const wrap = el("div", "persea-fb__csv-wrap", undefined, this.doc);
     if (parsed.headers.length === 0) {
       wrap.append(el("p", "persea-fb__empty", "Empty table.", this.doc));
-      this.body.replaceChildren(wrap);
+      this.docContent.replaceChildren(wrap);
       return;
     }
     const table = el("table", "persea-fb__csv-table", undefined, this.doc);
@@ -2032,7 +2423,7 @@ export class FileBrowserView {
     }
     this.activeCodeLines = [];
     this.activeCodeRowEls = [];
-    this.body.replaceChildren(wrap);
+    this.docContent.replaceChildren(wrap);
     this.refreshReviewSurfaceAndHighlights();
   }
 
@@ -2042,6 +2433,7 @@ export class FileBrowserView {
     this.syncViewToggleButton();
 
     if (this.activeFileKind === "markdown" && this.activeViewMode === "rendered") {
+      this.resetCodeHighlightState();
       const article = el("article", "persea-fb__markdown", undefined, this.doc);
       article.append(renderSafeMarkdown(rawText, {
         doc: this.doc,
@@ -2049,16 +2441,22 @@ export class FileBrowserView {
       }));
       this.activeCodeLines = [];
       this.activeCodeRowEls = [];
-      this.body.replaceChildren(article);
+      this.activeCodeContentEls = [];
+      this.activeCodeChunkEls = [];
+      this.docContent.replaceChildren(article);
       this.refreshReviewSurfaceAndHighlights();
       return;
     }
 
     if ((this.activeFileKind === "csv" || this.activeFileKind === "tsv") && this.activeViewMode === "table") {
+      this.resetCodeHighlightState();
+      this.activeCodeContentEls = [];
+      this.activeCodeChunkEls = [];
       this.renderCsvTable(rawText, this.activeFileKind);
       return;
     }
 
+    this.resetCodeHighlightState();
     const displayText = this.activeFileKind === "json" && this.activeViewMode === "pretty" && this.activePrettyJsonText !== undefined
       ? this.activePrettyJsonText
       : rawText;
@@ -2070,69 +2468,79 @@ export class FileBrowserView {
 
     const startLine = this.activeViewMode === "pretty" ? undefined : this.activeLine;
     const endLine = this.activeViewMode === "pretty" ? undefined : (this.activeEndLine ?? this.activeLine);
-    const useHighlight = Boolean(
-      this.activeSyntaxLang
-      && lines.length <= MAX_HIGHLIGHT_LINES
-      && displayText.length <= MAX_HIGHLIGHT_CHARS,
-    );
-    const lang = this.activeSyntaxLang;
-    let hlState = INITIAL_HIGHLIGHT_STATE;
 
     const pre = el("div", "persea-fb__code", undefined, this.doc);
-    const rowEls: HTMLElement[] = [];
+    const rowEls: HTMLElement[] = new Array(lines.length);
+    const contentEls: HTMLElement[] = new Array(lines.length);
+    const chunkEls: HTMLElement[] = [];
     let scrollTarget: HTMLElement | undefined;
 
-    for (let idx = 0; idx < lines.length; idx++) {
-      const lineNum = idx + 1;
-      const lineText = lines[idx] ?? "";
-      const row = el("div", "persea-fb__line", undefined, this.doc);
-      row.dataset.line = String(lineNum);
-      if (startLine !== undefined && endLine !== undefined && lineNum >= startLine && lineNum <= endLine) {
-        row.classList.add("persea-fb__line--target");
-        if (!scrollTarget) scrollTarget = row;
+    for (let chunkIdx = 0, startIdx = 0; startIdx < lines.length; chunkIdx++, startIdx += CODE_CHUNK_LINES) {
+      const endIdx = Math.min(lines.length, startIdx + CODE_CHUNK_LINES);
+      const chunkEl = el(
+        "div",
+        chunkIdx >= 2 ? "persea-fb__code-chunk persea-fb__code-chunk--deferred" : "persea-fb__code-chunk",
+        undefined,
+        this.doc,
+      );
+      chunkEl.dataset.chunkIdx = String(chunkIdx);
+
+      for (let idx = startIdx; idx < endIdx; idx++) {
+        const lineNum = idx + 1;
+        const lineText = lines[idx] ?? "";
+        const row = el("div", "persea-fb__line", undefined, this.doc);
+        row.dataset.line = String(lineNum);
+        if (startLine !== undefined && endLine !== undefined && lineNum >= startLine && lineNum <= endLine) {
+          row.classList.add("persea-fb__line--target");
+          if (!scrollTarget) scrollTarget = row;
+        }
+        const gutter = el("button", "persea-fb__gutter", String(lineNum), this.doc);
+        gutter.type = "button";
+        gutter.setAttribute("aria-label", `Highlight line ${lineNum}`);
+        gutter.addEventListener("click", (event) => {
+          const anchor = event.shiftKey && this.gutterAnchorLine !== undefined
+            ? this.gutterAnchorLine
+            : lineNum;
+          if (!event.shiftKey || this.gutterAnchorLine === undefined) {
+            this.gutterAnchorLine = lineNum;
+          }
+          const rangeStart = Math.min(anchor, lineNum);
+          const rangeEnd = Math.max(anchor, lineNum);
+          for (const elRow of pre.querySelectorAll<HTMLElement>(".persea-fb__line--target")) {
+            elRow.classList.remove("persea-fb__line--target");
+          }
+          for (const elRow of rowEls) {
+            const n = Number(elRow.dataset.line);
+            if (n >= rangeStart && n <= rangeEnd) elRow.classList.add("persea-fb__line--target");
+          }
+          // Pretty-printed JSON line numbers do not map to raw disk lines; keep highlight visual-only.
+          if (this.activeViewMode !== "pretty") {
+            this.activeLine = rangeStart;
+            this.activeEndLine = rangeEnd;
+            this.replaceCurrentHistoryEntry(this.currentLocation);
+            this.options.onLocationChanged?.(this.currentLocation);
+            this.syncSelectionNoteAffordance();
+          }
+        });
+        const content = el("span", "persea-fb__code-text", lineText || " ", this.doc);
+        row.append(gutter, content);
+        chunkEl.append(row);
+        rowEls[idx] = row;
+        contentEls[idx] = content;
       }
-      const gutter = el("button", "persea-fb__gutter", String(lineNum), this.doc);
-      gutter.type = "button";
-      gutter.setAttribute("aria-label", `Highlight line ${lineNum}`);
-      gutter.addEventListener("click", (event) => {
-        const anchor = event.shiftKey && this.gutterAnchorLine !== undefined
-          ? this.gutterAnchorLine
-          : lineNum;
-        if (!event.shiftKey || this.gutterAnchorLine === undefined) {
-          this.gutterAnchorLine = lineNum;
-        }
-        const rangeStart = Math.min(anchor, lineNum);
-        const rangeEnd = Math.max(anchor, lineNum);
-        for (const elRow of pre.querySelectorAll<HTMLElement>(".persea-fb__line--target")) {
-          elRow.classList.remove("persea-fb__line--target");
-        }
-        for (const elRow of rowEls) {
-          const n = Number(elRow.dataset.line);
-          if (n >= rangeStart && n <= rangeEnd) elRow.classList.add("persea-fb__line--target");
-        }
-        // Pretty-printed JSON line numbers do not map to raw disk lines; keep highlight visual-only.
-        if (this.activeViewMode !== "pretty") {
-          this.activeLine = rangeStart;
-          this.activeEndLine = rangeEnd;
-          this.replaceCurrentHistoryEntry(this.currentLocation);
-          this.options.onLocationChanged?.(this.currentLocation);
-          this.syncSelectionNoteAffordance();
-        }
-      });
-      const content = el("span", "persea-fb__code-text", undefined, this.doc);
-      if (useHighlight && lang) {
-        hlState = renderHighlightedLine(content, lineText, lang, hlState, this.doc);
-      } else {
-        content.textContent = lineText || " ";
-      }
-      row.append(gutter, content);
-      pre.append(row);
-      rowEls.push(row);
+      pre.append(chunkEl);
+      chunkEls.push(chunkEl);
     }
 
     this.activeCodeLines = lines;
     this.activeCodeRowEls = rowEls;
-    this.body.replaceChildren(pre);
+    this.activeCodeContentEls = contentEls;
+    this.activeCodeChunkEls = chunkEls;
+    this.docContent.replaceChildren(pre);
+
+    if (this.activeHighlightLang) {
+      this.startProgressiveCodeHighlighting(lines, this.activeHighlightLang, startLine);
+    }
     this.refreshReviewSurfaceAndHighlights();
 
     if (this.findOpen && this.findInput.value) {
@@ -2144,7 +2552,217 @@ export class FileBrowserView {
     }
   }
 
-  // --- Selection-Based Review Notes ------------------------------------------
+  private resetCodeHighlightState(): void {
+    this.highlightGen += 1;
+    this.highlightAbort?.abort();
+    this.highlightAbort = undefined;
+    this.chunkObserver?.disconnect();
+    this.chunkObserver = undefined;
+    if (this.reviewRefreshRafId !== undefined) {
+      this.win.cancelAnimationFrame?.(this.reviewRefreshRafId);
+      this.reviewRefreshRafId = undefined;
+    }
+    this.chunkFastPainted.clear();
+    this.chunkWorkerPainted.clear();
+    this.visibleCodeChunks.clear();
+    this.deferredSelectionRows.clear();
+    this.fastChunkStates = [];
+    this.activeFastLang = undefined;
+    this.activeWorkerTokens = undefined;
+  }
+
+  private isRowIntersectingSelection(row: HTMLElement): boolean {
+    const sel = this.win.getSelection?.();
+    if (!sel || sel.rangeCount === 0 || sel.isCollapsed) return false;
+    try {
+      const range = sel.getRangeAt(0);
+      return range.intersectsNode(row);
+    } catch {
+      return false;
+    }
+  }
+
+  private paintSingleCodeRow(idx: number, workerSpans?: readonly WorkerLineSpan[] | null, fastLang?: SyntaxLanguage, fastState?: HighlightState): HighlightState | undefined {
+    const row = this.activeCodeRowEls[idx];
+    const content = this.activeCodeContentEls[idx];
+    const lineText = this.activeCodeLines[idx] ?? "";
+    if (!row || !content) return fastState;
+
+    if (this.isRowIntersectingSelection(row)) {
+      this.deferredSelectionRows.add(idx);
+      if (fastLang && fastState) {
+        return lineText.length <= MAX_HIGHLIGHT_LINE_CHARS
+          ? renderHighlightedLine(this.doc.createElement("span"), lineText, fastLang, fastState, this.doc)
+          : fastState;
+      }
+      return fastState;
+    }
+    this.deferredSelectionRows.delete(idx);
+
+    if (workerSpans !== undefined) {
+      renderWorkerLineSpans(content, lineText, workerSpans, this.doc);
+      return fastState;
+    }
+    if (fastLang && fastState) {
+      if (lineText.length > MAX_HIGHLIGHT_LINE_CHARS) {
+        content.textContent = lineText || " ";
+        return fastState;
+      }
+      content.replaceChildren();
+      return renderHighlightedLine(content, lineText, fastLang, fastState, this.doc);
+    }
+    return fastState;
+  }
+
+  private paintCodeChunk(chunkIdx: number): void {
+    const startIdx = chunkIdx * CODE_CHUNK_LINES;
+    const endIdx = Math.min(this.activeCodeLines.length, startIdx + CODE_CHUNK_LINES);
+    if (startIdx >= endIdx) return;
+
+    let mutated = false;
+    if (this.activeWorkerTokens) {
+      if (this.chunkWorkerPainted.has(chunkIdx)) return;
+      this.chunkWorkerPainted.add(chunkIdx);
+      for (let idx = startIdx; idx < endIdx; idx++) {
+        this.paintSingleCodeRow(idx, this.activeWorkerTokens[idx] ?? null);
+      }
+      mutated = true;
+    } else if (this.activeFastLang) {
+      if (this.chunkFastPainted.has(chunkIdx)) return;
+      this.chunkFastPainted.add(chunkIdx);
+      let state = this.fastChunkStates[chunkIdx] ?? INITIAL_HIGHLIGHT_STATE;
+      for (let idx = startIdx; idx < endIdx; idx++) {
+        state = this.paintSingleCodeRow(idx, undefined, this.activeFastLang, state) ?? state;
+      }
+      mutated = true;
+    }
+    if (mutated) {
+      // Always invalidate cached text-node index when DOM spans change so even
+      // the first selection in a newly highlighted chunk never hits detached nodes.
+      this.indexedSurface = undefined;
+      if (this.activeReviewNotes.length > 0) {
+        this.scheduleReviewHighlightRefresh();
+      }
+    }
+  }
+
+  private flushDeferredSelectionRows(): void {
+    if (this.deferredSelectionRows.size === 0) return;
+    let mutated = false;
+    for (const idx of [...this.deferredSelectionRows]) {
+      const row = this.activeCodeRowEls[idx];
+      if (!row || !row.isConnected) {
+        this.deferredSelectionRows.delete(idx);
+        continue;
+      }
+      if (this.isRowIntersectingSelection(row)) continue;
+      if (this.activeWorkerTokens) {
+        this.paintSingleCodeRow(idx, this.activeWorkerTokens[idx] ?? null);
+        mutated = true;
+      } else if (this.activeFastLang) {
+        const chunkIdx = Math.floor(idx / CODE_CHUNK_LINES);
+        this.chunkFastPainted.delete(chunkIdx);
+        this.paintCodeChunk(chunkIdx);
+        mutated = true;
+      }
+    }
+    if (mutated) {
+      this.indexedSurface = undefined;
+      if (this.activeReviewNotes.length > 0) {
+        this.scheduleReviewHighlightRefresh();
+      }
+    }
+  }
+
+  private scheduleReviewHighlightRefresh(): void {
+    if (this.reviewRefreshRafId !== undefined) return;
+    this.reviewRefreshRafId = this.win.requestAnimationFrame(() => {
+      this.reviewRefreshRafId = undefined;
+      if (!this.disposed && this.activeReviewNotes.length > 0) {
+        this.refreshReviewSurfaceAndHighlights();
+      }
+    });
+  }
+
+  private startProgressiveCodeHighlighting(lines: readonly string[], hljsLang: string, focusLine?: number): void {
+    const gen = ++this.highlightGen;
+    this.highlightAbort?.abort();
+    const hlAbort = new AbortController();
+    this.highlightAbort = hlAbort;
+    this.chunkObserver?.disconnect();
+    this.chunkObserver = undefined;
+    this.chunkFastPainted.clear();
+    this.chunkWorkerPainted.clear();
+    this.visibleCodeChunks.clear();
+    this.deferredSelectionRows.clear();
+    this.activeWorkerTokens = undefined;
+
+    const fastLang = toFastSyntaxLanguage(hljsLang);
+    this.activeFastLang = fastLang;
+    this.fastChunkStates = fastLang ? computeChunkHighlightStates(lines, fastLang, CODE_CHUNK_LINES) : [];
+
+    // Paint initial fold (and target line chunk when deep-linked) immediately.
+    const initialChunks = new Set<number>([0, 1]);
+    if (focusLine && focusLine >= 1) {
+      const focusChunk = Math.floor((focusLine - 1) / CODE_CHUNK_LINES);
+      initialChunks.add(Math.max(0, focusChunk - 1));
+      initialChunks.add(focusChunk);
+      initialChunks.add(focusChunk + 1);
+    }
+    for (const c of initialChunks) {
+      if (c >= 0 && c < this.activeCodeChunkEls.length) {
+        this.visibleCodeChunks.add(c);
+        if (fastLang) this.paintCodeChunk(c);
+      }
+    }
+
+    const IO = (this.win as Window & typeof globalThis).IntersectionObserver;
+    if (typeof IO === "function") {
+      const observer = new IO(
+        (entries: IntersectionObserverEntry[]) => {
+          if (this.disposed || this.highlightGen !== gen) return;
+          for (const entry of entries) {
+            const idx = Number((entry.target as HTMLElement).dataset.chunkIdx);
+            if (!Number.isSafeInteger(idx)) continue;
+            if (entry.isIntersecting) {
+              this.visibleCodeChunks.add(idx);
+              this.paintCodeChunk(idx);
+            } else {
+              this.visibleCodeChunks.delete(idx);
+            }
+          }
+        },
+        { root: this.body, rootMargin: "350px 0px" },
+      );
+      for (const chunkEl of this.activeCodeChunkEls) {
+        observer.observe(chunkEl);
+      }
+      this.chunkObserver = observer;
+    } else if (fastLang) {
+      for (let c = 0; c < this.activeCodeChunkEls.length; c++) {
+        this.paintCodeChunk(c);
+      }
+    }
+
+    void this.syntaxWorker.highlightLines(hljsLang, lines, hlAbort.signal).then((tokens) => {
+      if (this.disposed || this.highlightGen !== gen || !tokens) return;
+      this.activeWorkerTokens = tokens;
+      // Upgrade currently visible chunks first; offscreen chunks upgrade on scroll.
+      const toUpgrade = this.visibleCodeChunks.size > 0
+        ? [...this.visibleCodeChunks]
+        : [0, 1].filter((c) => c < this.activeCodeChunkEls.length);
+      for (const c of toUpgrade) {
+        this.paintCodeChunk(c);
+      }
+      if (!this.chunkObserver) {
+        for (let c = 0; c < this.activeCodeChunkEls.length; c++) {
+          this.paintCodeChunk(c);
+        }
+      }
+    });
+  }
+
+  // --- Review System v2 (Host-Synced + In-Document Inline UX + Local Fallback) ---
 
   private isReviewableTextFile(): boolean {
     return this.activeFileKind === "markdown"
@@ -2154,17 +2772,84 @@ export class FileBrowserView {
       || this.activeFileKind === "tsv";
   }
 
+  private isHostReviewConfiguredForRealm(realm: string): boolean {
+    return Boolean(realm && this.reviewRealms.includes(realm));
+  }
+
+  private isDesktopInlineLayout(): boolean {
+    return !this.isCoarseMobileViewport() && (this.win.innerWidth || 1024) >= 720;
+  }
+
+  private syncDynamicOverlayCSS(): void {
+    const scope = `.persea-fb[data-fb-id="${this.viewerId}"]`;
+    const rules: string[] = [];
+    if (this.selPillPos) {
+      const top = Math.max(0, Math.round(this.selPillPos.top));
+      const left = Math.max(0, Math.round(this.selPillPos.left));
+      rules.push(`${scope} .persea-fb__sel-pill { top: ${top}px; left: ${left}px; }`);
+    }
+    if (this.inlineDockMode !== "none") {
+      const dockTop = Math.max(8, Math.round(this.inlineDockTopPx));
+      rules.push(`${scope} .persea-fb__inline-dock { top: ${dockTop}px; }`);
+    }
+    for (const [id, topPx] of this.inlineMarkerTops) {
+      if (/^[a-zA-Z0-9_-]{1,32}$/.test(id)) {
+        rules.push(`${scope} .persea-fb__inline-marker[data-thread-id="${id}"] { top: ${Math.max(0, Math.round(topPx))}px; }`);
+      }
+    }
+    this.dynamicStyleEl.textContent = rules.join("\n");
+  }
+
+  private hideSelectionPill(): void {
+    this.selPillPos = undefined;
+    this.selPillCapture = undefined;
+    this.selPill.hidden = true;
+    this.syncDynamicOverlayCSS();
+  }
+
+  private closeInlineDock(): void {
+    this.inlineDockToken += 1;
+    this.inlineDockMode = "none";
+    this.inlineDockThreadId = undefined;
+    this.inlineDock.hidden = true;
+    this.inlineDock.replaceChildren();
+    this.syncDynamicOverlayCSS();
+  }
+
   private resetReviewState(): void {
+    this.activeFileSha256 = undefined;
+    this.activeFileBomBytes = 0;
+    this.hostLatestDiskSha256 = undefined;
+    this.hostReviewEnabled = false;
+    this.hostReviewUnavailable = false;
+    this.hostReviewDoc = undefined;
+    this.hostReviewMdPath = undefined;
+    this.hostReviewMd = undefined;
+    this.reviewFilter = "open";
+    this.reviewMutating = false;
+    this.reviewDraftBaseRevision = undefined;
+    this.reviewDraftOpId = undefined;
+    this.reviewDraftOpFingerprint = undefined;
+    this.reviewDraftToken += 1;
+    this.inlineDockToken += 1;
+    this.trayReplyDrafts.clear();
     this.activeReviewNotes = [];
     this.resolvedReviewAnchors.clear();
     this.activeReviewNoteId = undefined;
     this.reviewEditorOpen = false;
     this.reviewEditingId = undefined;
     this.reviewDraftAnchor = undefined;
+    this.reviewDraftSourceSpan = undefined;
+    this.reviewDraftRawLineNote = undefined;
     this.reviewSuggestEnabled = false;
+    this.reviewDeletePassage = false;
     this.pendingPointerSelection = undefined;
     this.selectedComposerTargetId = undefined;
     this.hasBodySelection = false;
+    this.inlineMarkerTops.clear();
+    this.inlineMarkers.replaceChildren();
+    this.hideSelectionPill();
+    this.closeInlineDock();
     this.reviewEditor.hidden = true;
     this.reviewTrayOpen = false;
     this.reviewTray.hidden = true;
@@ -2172,36 +2857,598 @@ export class FileBrowserView {
     clearCustomReviewHighlights(this.win, this);
   }
 
-  private loadReviewNotesForActiveFile(): void {
+  private allHostThreads(): readonly HostReviewThread[] {
+    return this.hostReviewDoc?.threads ?? [];
+  }
+
+  private visibleHostThreads(): readonly HostReviewThread[] {
+    const all = this.allHostThreads();
+    if (this.reviewFilter === "open") return all.filter((t) => t.status !== "resolved");
+    if (this.reviewFilter === "resolved") return all.filter((t) => t.status === "resolved");
+    return all;
+  }
+
+  private syncActiveReviewNotesFromHost(): void {
+    const all = this.allHostThreads();
+    const openCount = all.filter((t) => t.status !== "resolved").length;
+    if (this.reviewFilter === "open" && openCount === 0 && all.length > 0) {
+      this.reviewFilter = "all";
+    }
+    this.activeReviewNotes = this.visibleHostThreads().map(hostThreadToReviewNote);
+  }
+
+  private loadReviewNotesForActiveFile(seq?: number, signal?: AbortSignal): void {
     if (!this.activeRealm || !this.activePath || !this.isReviewableTextFile()) {
       this.resetReviewState();
       return;
     }
-    this.activeReviewNotes = this.reviewStore.list(this.activeRealm, this.activePath);
+    const localNotes = this.reviewStore.list(this.activeRealm, this.activePath);
+    const expectHost = this.isHostReviewConfiguredForRealm(this.activeRealm);
+    this.hostReviewEnabled = expectHost;
+    if (!expectHost) {
+      this.activeReviewNotes = localNotes;
+      this.refreshReviewSurfaceAndHighlights();
+      this.syncSelectionNoteAffordance();
+      this.renderReviewTray();
+      return;
+    }
+
+    // Ensure exact preview bytes SHA-256 is populated even if called after a view toggle.
+    if (!this.activeFileSha256 && this.activePreviewText !== undefined && !this.activeTextTruncated) {
+      void sha256HexUtf8(this.activePreviewText).then((hash) => {
+        if (this.disposed || (seq !== undefined && this.isStale(seq))) return;
+        this.activeFileSha256 = hash;
+      });
+    }
+
+    this.activeReviewNotes = [];
+    this.hostReviewUnavailable = false;
     this.refreshReviewSurfaceAndHighlights();
     this.syncSelectionNoteAffordance();
     this.renderReviewTray();
+    void this.refreshHostReviews(false, seq, signal);
+  }
+
+  private async refreshHostReviews(notifyOnSuccess: boolean, seq?: number, signal?: AbortSignal): Promise<void> {
+    if (!this.activeRealm || !this.activePath || !this.isReviewableTextFile()) return;
+    const activeSeq = seq ?? this.requestSeq;
+    const targetRealm = this.activeRealm;
+    const targetPath = this.activePath;
+    const res = await this.hostReviewClient.getDoc(targetRealm, targetPath, { signal });
+    if (this.disposed || this.isStale(activeSeq) || this.activeRealm !== targetRealm || this.activePath !== targetPath) return;
+    if (!res.ok) {
+      // Distinguish transient unavailability from explicit `enabled: false`:
+      // keep hostReviewEnabled=true (preserving drafts & last known doc) and surface status!
+      this.hostReviewUnavailable = true;
+      this.renderReviewTray();
+      if (notifyOnSuccess) this.notify(`Reviews unavailable (${res.error}) \u2014 click Refresh to retry.`);
+      return;
+    }
+    this.hostReviewUnavailable = false;
+    if (!res.data.enabled) {
+      this.hostReviewEnabled = false;
+      this.hostReviewDoc = undefined;
+      this.hostLatestDiskSha256 = undefined;
+      this.activeReviewNotes = this.reviewStore.list(targetRealm, targetPath);
+      this.refreshReviewSurfaceAndHighlights();
+      this.renderReviewTray();
+      return;
+    }
+    this.hostReviewEnabled = true;
+    this.hostReviewDoc = res.data.document;
+    this.hostReviewMdPath = res.data.review_md_path;
+    this.hostReviewMd = res.data.review_md;
+    // Keep current on-disk SHA strictly separate from activeFileSha256 (which
+    // represents the exact bytes rendered in the preview viewport).
+    this.hostLatestDiskSha256 = res.data.current_sha256;
+    this.syncActiveReviewNotesFromHost();
+    this.refreshReviewSurfaceAndHighlights();
+    this.renderReviewTray();
+    if (this.inlineDockMode === "thread" && this.inlineDockThreadId) {
+      const existingInput = this.inlineDock.querySelector<HTMLTextAreaElement>(".persea-fb__reply-input");
+      if (!existingInput || existingInput.value.trim() === "") {
+        this.openInlineThreadCard(this.inlineDockThreadId, this.inlineDockTopPx);
+      }
+    }
+    if (notifyOnSuccess) this.notify("Refreshed review threads");
   }
 
   private refreshReviewSurfaceAndHighlights(): void {
     if (!this.isReviewableTextFile()) {
       this.indexedSurface = undefined;
       this.resolvedReviewAnchors.clear();
+      this.inlineMarkerTops.clear();
+      this.inlineMarkers.replaceChildren();
+      this.syncDynamicOverlayCSS();
       clearCustomReviewHighlights(this.win, this);
       return;
     }
     const syntheticLines = this.activeViewMode === "pretty";
-    const surface = buildIndexedTextSurface(this.body, syntheticLines);
+    const surface = buildIndexedTextSurface(this.docContent, syntheticLines);
     this.indexedSurface = surface;
     this.resolvedReviewAnchors.clear();
     for (const note of this.activeReviewNotes) {
       this.resolvedReviewAnchors.set(
         note.id,
-        resolveAnchorOnSurface(this.body, note.anchor, surface, syntheticLines),
+        resolveAnchorOnSurface(this.docContent, note.anchor, surface, syntheticLines),
       );
     }
-    applyCustomReviewHighlights(this.win, this, this.body, this.resolvedReviewAnchors, this.activeReviewNoteId);
+    applyCustomReviewHighlights(this.win, this, this.docContent, this.resolvedReviewAnchors, this.activeReviewNoteId);
+    this.renderInlineMarkers();
     if (this.reviewTrayOpen) this.renderReviewList();
+  }
+
+  private anchorTopOffsetInStage(resolved: ResolvedAnchor | undefined): number | undefined {
+    if (!resolved || resolved.status === "file" || resolved.status === "unanchored") return undefined;
+    const stageRect = this.docStage.getBoundingClientRect();
+    if (resolved.status === "exact") {
+      const rects = resolved.range.getClientRects();
+      const rect = rects.length > 0 ? rects[0] : resolved.range.getBoundingClientRect();
+      if (rect && (rect.height > 0 || rect.width > 0)) {
+        return Math.max(0, rect.top - stageRect.top);
+      }
+      const parentEl = resolved.range.startContainer.parentElement;
+      if (parentEl) return Math.max(0, parentEl.getBoundingClientRect().top - stageRect.top);
+      return undefined;
+    }
+    const rect = resolved.scrollTarget.getBoundingClientRect();
+    if (rect.height === 0 && rect.width === 0) return undefined;
+    return Math.max(0, rect.top - stageRect.top);
+  }
+
+  private renderInlineMarkers(): void {
+    this.inlineMarkerTops.clear();
+    if (!this.isReviewableTextFile() || this.activeReviewNotes.length === 0 || !this.isDesktopInlineLayout()) {
+      this.inlineMarkers.replaceChildren();
+      this.syncDynamicOverlayCSS();
+      return;
+    }
+    const buttons: HTMLElement[] = [];
+    const usedTops: number[] = [];
+    const hostMap = new Map<string, HostReviewThread>();
+    for (const th of this.allHostThreads()) hostMap.set(th.id, th);
+
+    for (const note of this.activeReviewNotes) {
+      const resolved = this.resolvedReviewAnchors.get(note.id);
+      let top = this.anchorTopOffsetInStage(resolved);
+      if (top === undefined) continue;
+      // Avoid overlapping pills when multiple threads anchor near the same line.
+      for (const prev of usedTops) {
+        if (Math.abs(top - prev) < 26) top = prev + 26;
+      }
+      usedTops.push(top);
+      this.inlineMarkerTops.set(note.id, top);
+
+      const hostTh = hostMap.get(note.id);
+      const isResolved = hostTh?.status === "resolved";
+      const replyCount = hostTh?.replies.length ?? 0;
+      const onDisk = hostTh?.disk_state === "applied_exact" || hostTh?.disk_state === "likely_applied";
+
+      const btn = el(
+        "button",
+        `persea-fb__inline-marker persea-fb__inline-marker--${note.kind}${isResolved ? " persea-fb__inline-marker--resolved" : ""}${this.activeReviewNoteId === note.id ? " persea-fb__inline-marker--active" : ""}`,
+        undefined,
+        this.doc,
+      );
+      btn.type = "button";
+      btn.dataset.threadId = note.id;
+      const icon = note.kind === "suggestion" ? "\u270e" : "\uD83D\uDCAC";
+      const label = replyCount > 0 ? `${icon} ${replyCount + 1}` : icon;
+      btn.textContent = onDisk ? `${label} \u2713` : label;
+      btn.title = `${note.kind === "suggestion" ? "Suggested edit" : "Comment"} ${note.id}${onDisk ? " (seen on disk)" : ""}`;
+      btn.setAttribute("aria-label", `Open review thread ${note.id}`);
+      const capturedTop = top;
+      btn.addEventListener("click", (event) => {
+        event.stopPropagation();
+        this.openInlineThreadCard(note.id, capturedTop);
+      });
+      buttons.push(btn);
+    }
+    this.inlineMarkers.replaceChildren(...buttons);
+    this.syncDynamicOverlayCSS();
+  }
+
+  private updateSelectionPill(): void {
+    if (!this.isReviewableTextFile() || !this.isDesktopInlineLayout() || this.inlineDockMode === "compose") {
+      if (this.selPillPos) this.hideSelectionPill();
+      return;
+    }
+    const sel = this.win.getSelection?.();
+    if (!sel || sel.rangeCount === 0 || sel.isCollapsed) {
+      if (this.selPillPos) this.hideSelectionPill();
+      return;
+    }
+    const range = sel.getRangeAt(0);
+    if (!this.docContent.contains(range.commonAncestorContainer)) {
+      if (this.selPillPos) this.hideSelectionPill();
+      return;
+    }
+    const capture = this.captureLiveBodySelection();
+    if (!capture || capture.anchor.kind !== "quote" || capture.oversizedSelection) {
+      if (this.selPillPos) this.hideSelectionPill();
+      return;
+    }
+    const rects = range.getClientRects();
+    const firstRect = rects.length > 0 ? rects[0]! : range.getBoundingClientRect();
+    if (!firstRect || (firstRect.width === 0 && firstRect.height === 0)) {
+      if (this.selPillPos) this.hideSelectionPill();
+      return;
+    }
+    const stageRect = this.docStage.getBoundingClientRect();
+    const bodyRect = this.body.getBoundingClientRect();
+    const pillW = 196;
+    const pillH = 34;
+    let top = firstRect.top - stageRect.top - pillH - 6;
+    const visibleMinTop = this.body.scrollTop + 4;
+    if (top < visibleMinTop) {
+      top = firstRect.bottom - stageRect.top + 6;
+    }
+    const maxLeft = Math.max(8, bodyRect.width - pillW - 12);
+    const rawLeft = firstRect.left - stageRect.left;
+    const left = Math.max(8, Math.min(maxLeft, rawLeft));
+    this.selPillCapture = capture;
+    this.selPillPos = Object.freeze({ top, left });
+    this.selPill.hidden = false;
+    this.syncDynamicOverlayCSS();
+  }
+
+  private computeDraftSourceSpan(anchor: ReviewAnchor, rawLineCharStart?: number): Readonly<{ span?: HostReviewSourceSpan; rawNote?: string }> {
+    if (!this.activePreviewText || this.activeTextTruncated || !this.activeFileSha256) return {};
+    const mode = this.activeFileKind === "markdown" && this.activeViewMode === "rendered"
+      ? "markdown"
+      : (this.activeCodeLines.length > 0 && this.activeViewMode !== "pretty" ? "code" : "other");
+    const extracted = extractRawSourceSpan(
+      this.activePreviewText,
+      anchor,
+      this.activeFileSha256,
+      mode,
+      this.activeFileBomBytes,
+      rawLineCharStart,
+    );
+    if (!extracted) return {};
+    return {
+      span: extracted.span,
+      ...(extracted.expandedToRawLines && extracted.label ? { rawNote: extracted.label } : {}),
+    };
+  }
+
+  private openInlineReviewComposer(
+    anchor: ReviewAnchor,
+    startWithSuggestion: boolean,
+    anchorTopPx: number,
+    rawLineCharStart?: number,
+  ): void {
+    if (!this.activeRealm || !this.activePath || !this.isReviewableTextFile()) return;
+    if (!this.isDesktopInlineLayout()) {
+      this.beginNewNote(anchor, startWithSuggestion, rawLineCharStart);
+      return;
+    }
+    // Keep inline composer state strictly local so opening it never clobbers an
+    // active tray draft/edit session, and pin base revision + payload-bound op_id.
+    const { span, rawNote } = this.computeDraftSourceSpan(anchor, rawLineCharStart);
+    const origText = span?.original_text ?? anchor.exact ?? "";
+    let inlineSuggestEnabled = startWithSuggestion && (anchor.kind === "quote" || Boolean(span));
+    let inlineDeletePassage = false;
+    let inlineBaseRev = this.hostReviewDoc?.revision;
+    let inlineOpId = "";
+    let inlineOpFp = "";
+    const myDockToken = ++this.inlineDockToken;
+    const targetRealm = this.activeRealm;
+    const targetPath = this.activePath;
+    const targetSeq = this.requestSeq;
+
+    this.inlineDockMode = "compose";
+    this.inlineDockThreadId = undefined;
+    this.inlineDockTopPx = anchorTopPx;
+
+    const card = el("div", "persea-fb__inline-card", undefined, this.doc);
+    const head = el("div", "persea-fb__inline-card-head", undefined, this.doc);
+    const loc = formatAnchorLocation(anchor);
+    const titleEl = el("span", "persea-fb__inline-card-title", inlineSuggestEnabled ? `Suggest edit \u00b7 ${loc}` : `Comment \u00b7 ${loc}`, this.doc);
+    head.append(titleEl);
+    const closeBtn = el("button", "persea-fb__btn persea-fb__review-mini-btn", "\u00d7", this.doc);
+    closeBtn.type = "button";
+    closeBtn.setAttribute("aria-label", "Close inline review");
+    closeBtn.addEventListener("click", () => this.closeInlineDock());
+    head.append(closeBtn);
+    card.append(head);
+
+    if (rawNote) {
+      card.append(el("div", "persea-fb__inline-raw-badge", rawNote, this.doc));
+    }
+
+    const suggestWrap = el("div", "persea-fb__inline-suggest-box", undefined, this.doc);
+    suggestWrap.hidden = !inlineSuggestEnabled;
+    const delPreview = el("div", "persea-fb__inline-orig", undefined, this.doc);
+    delPreview.append(
+      el("span", "persea-fb__inline-diff-tag persea-fb__inline-diff-tag--del", "\u2212", this.doc),
+      el("del", "persea-fb__inline-orig-text", origText, this.doc),
+    );
+    const suggestHeader = el("div", "persea-fb__inline-suggest-head", undefined, this.doc);
+    suggestHeader.append(el("span", "persea-fb__inline-diff-tag persea-fb__inline-diff-tag--ins", "+ Replacement", this.doc));
+    const deleteToggle = el("button", "persea-fb__btn persea-fb__review-mini-btn", "Delete passage", this.doc);
+    deleteToggle.type = "button";
+    deleteToggle.setAttribute("aria-pressed", "false");
+    suggestHeader.append(deleteToggle);
+
+    const suggestInput = this.doc.createElement("textarea");
+    suggestInput.className = "persea-fb__review-textarea persea-fb__inline-suggest-input";
+    suggestInput.rows = Math.min(8, Math.max(2, origText.split("\n").length));
+    suggestInput.maxLength = MAX_REVIEW_SUGGESTION_CHARS;
+    suggestInput.value = origText;
+    suggestInput.setAttribute("aria-label", "Suggested replacement text");
+
+    const delNotice = el("div", "persea-fb__inline-del-notice", "Will suggest deleting this passage.", this.doc);
+    delNotice.hidden = true;
+
+    deleteToggle.addEventListener("click", () => {
+      inlineDeletePassage = !inlineDeletePassage;
+      inlineOpId = newReviewOpId();
+      deleteToggle.setAttribute("aria-pressed", String(inlineDeletePassage));
+      deleteToggle.textContent = inlineDeletePassage ? "Restore text" : "Delete passage";
+      delNotice.hidden = !inlineDeletePassage;
+      suggestInput.value = inlineDeletePassage ? "" : origText;
+    });
+    suggestInput.addEventListener("input", () => {
+      inlineOpId = newReviewOpId();
+      if (inlineDeletePassage && suggestInput.value !== "") {
+        inlineDeletePassage = false;
+        deleteToggle.setAttribute("aria-pressed", "false");
+        deleteToggle.textContent = "Delete passage";
+        delNotice.hidden = true;
+      }
+    });
+    suggestWrap.append(delPreview, suggestHeader, delNotice, suggestInput);
+
+    const commentInput = this.doc.createElement("textarea");
+    commentInput.className = "persea-fb__review-textarea persea-fb__inline-comment-input";
+    commentInput.rows = 2;
+    commentInput.maxLength = MAX_REVIEW_COMMENT_CHARS;
+    commentInput.placeholder = inlineSuggestEnabled
+      ? "Optional rationale for this edit\u2026 (Ctrl/Cmd+Enter to save)"
+      : "Write review comment\u2026 (Ctrl/Cmd+Enter to save)";
+    commentInput.setAttribute("aria-label", "Review comment");
+    commentInput.addEventListener("input", () => { inlineOpId = newReviewOpId(); });
+
+    const bar = el("div", "persea-fb__inline-card-bar", undefined, this.doc);
+    const modeToggle = el("button", "persea-fb__btn persea-fb__review-mini-btn", inlineSuggestEnabled ? "Comment only" : "+ Suggest edit", this.doc);
+    modeToggle.type = "button";
+    modeToggle.hidden = !origText;
+    modeToggle.addEventListener("click", () => {
+      inlineSuggestEnabled = !inlineSuggestEnabled;
+      inlineOpId = newReviewOpId();
+      suggestWrap.hidden = !inlineSuggestEnabled;
+      modeToggle.textContent = inlineSuggestEnabled ? "Comment only" : "+ Suggest edit";
+      titleEl.textContent = inlineSuggestEnabled ? `Suggest edit \u00b7 ${loc}` : `Comment \u00b7 ${loc}`;
+      saveBtn.textContent = inlineSuggestEnabled ? "Save suggestion" : "Save comment";
+      if (inlineSuggestEnabled) {
+        if (!suggestInput.value && !inlineDeletePassage) suggestInput.value = origText;
+        suggestInput.focus({ preventScroll: true });
+      } else {
+        commentInput.focus({ preventScroll: true });
+      }
+    });
+    const actions = el("div", "persea-fb__review-editor-btns", undefined, this.doc);
+    const cancelBtn = el("button", "persea-fb__btn persea-fb__review-mini-btn", "Cancel", this.doc);
+    cancelBtn.type = "button";
+    cancelBtn.addEventListener("click", () => this.closeInlineDock());
+    const saveBtn = el("button", "persea-fb__btn persea-fb__btn--primary persea-fb__review-mini-btn persea-fb__inline-save", inlineSuggestEnabled ? "Save suggestion" : "Save comment", this.doc);
+    saveBtn.type = "button";
+    const submitInline = async () => {
+      if (this.activeRealm !== targetRealm || this.activePath !== targetPath || this.requestSeq !== targetSeq) return;
+      const comment = commentInput.value.trim();
+      const wantSug = inlineSuggestEnabled && Boolean(origText);
+      const normOrig = origText.replace(/\r\n/g, "\n");
+      const rawSug = wantSug ? suggestInput.value : undefined;
+      const changedSug = rawSug !== undefined && (inlineDeletePassage || rawSug.replace(/\r\n/g, "\n") !== normOrig);
+      const effectiveSug = changedSug
+        ? (origText.includes("\r\n") && !rawSug!.includes("\r\n") ? rawSug!.replace(/\n/g, "\r\n") : rawSug!)
+        : undefined;
+      if (!comment && effectiveSug === undefined) {
+        this.notify("Enter a comment or edit the suggested replacement first.");
+        return;
+      }
+      const fp = JSON.stringify({ anchor, span, comment, suggestion: effectiveSug });
+      if (!inlineOpId || inlineOpFp !== fp) {
+        inlineOpId = newReviewOpId();
+        inlineOpFp = fp;
+      }
+      saveBtn.disabled = true;
+      const ok = await this.persistNewOrUpdatedNote({
+        anchor,
+        sourceSpan: span,
+        comment,
+        ...(effectiveSug !== undefined ? { suggestion: effectiveSug } : {}),
+        expectedRevision: inlineBaseRev,
+        opId: inlineOpId,
+      });
+      saveBtn.disabled = false;
+      if (ok && this.activeRealm === targetRealm && this.activePath === targetPath && this.requestSeq === targetSeq && this.inlineDockToken === myDockToken) {
+        this.closeInlineDock();
+        this.win.getSelection?.()?.removeAllRanges();
+        this.syncSelectionNoteAffordance();
+      } else if (!ok && this.activeRealm === targetRealm && this.activePath === targetPath && this.hostReviewDoc?.revision !== undefined) {
+        // After a 412 refresh, advance base revision so an explicit user retry succeeds.
+        inlineBaseRev = this.hostReviewDoc.revision;
+      }
+    };
+    saveBtn.addEventListener("click", () => { void submitInline(); });
+    const onKey = (ev: KeyboardEvent) => {
+      if ((ev.ctrlKey || ev.metaKey) && ev.key === "Enter") {
+        ev.preventDefault();
+        ev.stopPropagation();
+        void submitInline();
+      } else if (ev.key === "Escape") {
+        ev.preventDefault();
+        ev.stopPropagation();
+        this.closeInlineDock();
+      }
+    };
+    commentInput.addEventListener("keydown", onKey);
+    suggestInput.addEventListener("keydown", onKey);
+
+    actions.append(cancelBtn, saveBtn);
+    bar.append(modeToggle, actions);
+    card.append(suggestWrap, commentInput, bar);
+
+    this.inlineDock.replaceChildren(card);
+    this.inlineDock.hidden = false;
+    this.syncDynamicOverlayCSS();
+    if (inlineSuggestEnabled) {
+      suggestInput.focus({ preventScroll: true });
+      suggestInput.select();
+    } else {
+      commentInput.focus({ preventScroll: true });
+    }
+  }
+
+  private openInlineThreadCard(threadId: string, anchorTopPx: number): void {
+    const note = this.activeReviewNotes.find((n) => n.id === threadId);
+    const hostTh = this.allHostThreads().find((t) => t.id === threadId);
+    if (!note && !hostTh) {
+      this.closeInlineDock();
+      return;
+    }
+    const viewNote = note ?? hostThreadToReviewNote(hostTh!);
+    this.activeReviewNoteId = viewNote.id;
+    applyCustomReviewHighlights(this.win, this, this.docContent, this.resolvedReviewAnchors, this.activeReviewNoteId);
+    this.inlineDockMode = "thread";
+    this.inlineDockThreadId = viewNote.id;
+    this.inlineDockTopPx = anchorTopPx;
+    this.inlineDockToken += 1;
+
+    const card = el("div", "persea-fb__inline-card persea-fb__inline-thread", undefined, this.doc);
+    const head = el("div", "persea-fb__inline-card-head", undefined, this.doc);
+    const headLeft = el("div", "persea-fb__review-head-left", undefined, this.doc);
+    headLeft.append(
+      el("span", `persea-fb__review-id persea-fb__review-id--${viewNote.kind}`, viewNote.id, this.doc),
+      el("span", "persea-fb__review-loc", formatAnchorLocation(viewNote.anchor, this.resolvedReviewAnchors.get(viewNote.id)), this.doc),
+    );
+    const diskBadge = formatDiskStateBadge(hostTh?.disk_state);
+    if (diskBadge) {
+      headLeft.append(el("span", `persea-fb__disk-badge persea-fb__disk-badge--${diskBadge.tone}`, diskBadge.label, this.doc));
+    }
+    const closeBtn = el("button", "persea-fb__btn persea-fb__review-mini-btn", "\u00d7", this.doc);
+    closeBtn.type = "button";
+    closeBtn.setAttribute("aria-label", "Close thread");
+    closeBtn.addEventListener("click", () => this.closeInlineDock());
+    head.append(headLeft, closeBtn);
+    card.append(head);
+
+    const orig = hostTh?.source_span?.original_text ?? viewNote.anchor.exact;
+    if (orig) {
+      if (viewNote.kind === "suggestion" && viewNote.suggestion !== undefined) {
+        const diffEl = el("div", "persea-fb__review-diff", undefined, this.doc);
+        diffEl.append(
+          el("del", "persea-fb__review-del", orig, this.doc),
+          el("span", "persea-fb__review-arrow", " \u2192 ", this.doc),
+          el("ins", "persea-fb__review-ins", viewNote.suggestion === "" ? "(delete)" : viewNote.suggestion, this.doc),
+        );
+        card.append(diffEl);
+      } else {
+        card.append(el("blockquote", "persea-fb__review-quote", orig.length > 220 ? `${orig.slice(0, 219)}\u2026` : orig, this.doc));
+      }
+    }
+    if (viewNote.comment) {
+      card.append(el("p", "persea-fb__review-comment", viewNote.comment, this.doc));
+    }
+
+    if (hostTh && hostTh.replies.length > 0) {
+      const repliesBox = el("div", "persea-fb__replies", undefined, this.doc);
+      for (const rep of hostTh.replies) {
+        const row = el("div", `persea-fb__reply persea-fb__reply--${rep.author.actor_type}`, undefined, this.doc);
+        row.append(
+          el("span", "persea-fb__reply-author", formatActorDisplay(rep.author), this.doc),
+          el("span", "persea-fb__reply-body", rep.body, this.doc),
+        );
+        repliesBox.append(row);
+      }
+      card.append(repliesBox);
+    }
+
+    if (this.hostReviewEnabled && hostTh) {
+      const replyRow = el("div", "persea-fb__reply-compose", undefined, this.doc);
+      const replyInput = this.doc.createElement("textarea");
+      replyInput.className = "persea-fb__review-textarea persea-fb__reply-input";
+      replyInput.rows = 1;
+      replyInput.placeholder = "Reply\u2026 (Ctrl/Cmd+Enter)";
+      replyInput.setAttribute("aria-label", `Reply to thread ${hostTh.id}`);
+      const replySendBtn = el("button", "persea-fb__btn persea-fb__btn--primary persea-fb__review-mini-btn", "Reply", this.doc);
+      replySendBtn.type = "button";
+      let replyOpId = newReviewOpId();
+      replyInput.addEventListener("input", () => { replyOpId = newReviewOpId(); });
+      const sendReply = async () => {
+        const body = replyInput.value.trim();
+        if (!body) return;
+        replySendBtn.disabled = true;
+        const res = await this.mutateHostAction("reply", { thread_id: hostTh.id, body }, { opId: replyOpId });
+        replySendBtn.disabled = false;
+        if (res.ok) {
+          replyInput.value = "";
+          replyOpId = newReviewOpId();
+          this.openInlineThreadCard(hostTh.id, anchorTopPx);
+        }
+      };
+      replySendBtn.addEventListener("click", () => { void sendReply(); });
+      replyInput.addEventListener("keydown", (ev) => {
+        if ((ev.ctrlKey || ev.metaKey) && ev.key === "Enter") {
+          ev.preventDefault();
+          ev.stopPropagation();
+          void sendReply();
+        } else if (ev.key === "Escape") {
+          ev.preventDefault();
+          ev.stopPropagation();
+          this.closeInlineDock();
+        }
+      });
+      replyRow.append(replyInput, replySendBtn);
+      card.append(replyRow);
+    }
+
+    const actions = el("div", "persea-fb__inline-card-bar", undefined, this.doc);
+    const leftActs = el("div", "persea-fb__review-card-btns", undefined, this.doc);
+    if (this.hostReviewEnabled && hostTh) {
+      const resolveBtn = el("button", "persea-fb__btn persea-fb__review-mini-btn", hostTh.status === "resolved" ? "Reopen" : "Resolve", this.doc);
+      resolveBtn.type = "button";
+      resolveBtn.addEventListener("click", () => {
+        void this.mutateHostAction(hostTh.status === "resolved" ? "reopen" : "resolve", { thread_id: hostTh.id }).then((res) => {
+          if (res.ok) this.openInlineThreadCard(hostTh.id, anchorTopPx);
+        });
+      });
+      const handoffBtn = el("button", "persea-fb__btn persea-fb__review-mini-btn", "Copy handoff", this.doc);
+      handoffBtn.type = "button";
+      handoffBtn.addEventListener("click", () => {
+        const md = formatAgentHandoffMarkdown(this.activePath, this.activeRealm, this.allHostThreads(), {
+          reviewMdPath: this.hostReviewMdPath,
+          resolvedMap: this.resolvedReviewAnchors,
+          singleThreadId: hostTh.id,
+        });
+        void copyTextDeviceLocal(md).then((ok) => {
+          if (!this.disposed) this.notify(ok ? `Copied agent handoff for ${hostTh.id}` : "Copy unavailable");
+        });
+      });
+      leftActs.append(resolveBtn, handoffBtn);
+    }
+    const rightActs = el("div", "persea-fb__review-card-btns", undefined, this.doc);
+    const editBtn = el("button", "persea-fb__btn persea-fb__review-mini-btn", "Edit", this.doc);
+    editBtn.type = "button";
+    editBtn.addEventListener("click", () => {
+      this.closeInlineDock();
+      this.beginEditNote(viewNote);
+    });
+    const delBtn = el("button", "persea-fb__btn persea-fb__review-mini-btn", "Delete", this.doc);
+    delBtn.type = "button";
+    delBtn.addEventListener("click", () => {
+      this.closeInlineDock();
+      void this.deleteReviewNote(viewNote.id);
+    });
+    rightActs.append(editBtn, delBtn);
+    actions.append(leftActs, rightActs);
+    card.append(actions);
+
+    this.inlineDock.replaceChildren(card);
+    this.inlineDock.hidden = false;
+    this.syncDynamicOverlayCSS();
   }
 
   private captureLiveBodySelection(): SelectionCaptureResult | undefined {
@@ -2209,15 +3456,13 @@ export class FileBrowserView {
     const sel = this.win.getSelection?.();
     if (!sel || sel.rangeCount === 0 || sel.isCollapsed) return undefined;
     const range = sel.getRangeAt(0);
-    return captureSelectionAnchor(this.body, range, {
+    return captureSelectionAnchor(this.docContent, range, {
       syntheticLines: this.activeViewMode === "pretty",
       ...(this.indexedSurface ? { surface: this.indexedSurface } : {}),
     });
   }
 
   private openNoteComposerFromCapture(capture: SelectionCaptureResult | undefined): void {
-    // If an unfinished draft was merely collapsed inside the tray and there is
-    // no fresh selection, reopen the tray with the preserved draft intact.
     if (!capture && this.reviewEditorOpen && !this.reviewTrayOpen) {
       this.setReviewTrayOpen(true);
       this.reviewCommentInput.focus({ preventScroll: true });
@@ -2227,7 +3472,7 @@ export class FileBrowserView {
       const span = formatAnchorLocation(capture.anchor);
       this.notify(`Selection exceeds ${MAX_REVIEW_EXACT_CHARS.toLocaleString()} characters \u2014 anchored to ${span} instead.`);
     }
-    this.beginNewNote(capture?.anchor ?? this.fallbackContextAnchor());
+    this.beginNewNote(capture?.anchor ?? this.fallbackContextAnchor(), false, capture?.rawLineCharStart);
   }
 
   private fallbackContextAnchor(): ReviewAnchor {
@@ -2268,8 +3513,6 @@ export class FileBrowserView {
   private setReviewTrayOpen(open: boolean): void {
     this.reviewTrayOpen = open;
     this.reviewTray.hidden = !open;
-    // Preserve any unfinished editor draft across tray collapse so operators
-    // can re-read the document and reopen the tray without losing text.
     this.renderReviewTray();
   }
 
@@ -2290,30 +3533,52 @@ export class FileBrowserView {
     }
   }
 
-  private beginNewNote(anchor: ReviewAnchor): void {
+  private beginNewNote(anchor: ReviewAnchor, startWithSuggestion = false, rawLineCharStart?: number): void {
     if (!this.activeRealm || !this.activePath || !this.isReviewableTextFile()) return;
+    this.closeInlineDock();
+    const { span, rawNote } = this.computeDraftSourceSpan(anchor, rawLineCharStart);
+    this.reviewDraftToken += 1;
     this.reviewEditingId = undefined;
     this.reviewDraftAnchor = anchor;
+    this.reviewDraftSourceSpan = span;
+    this.reviewDraftRawLineNote = rawNote;
+    this.reviewDraftBaseRevision = this.hostReviewDoc?.revision;
+    this.reviewDraftOpId = undefined;
+    this.reviewDraftOpFingerprint = undefined;
     this.reviewEditorOpen = true;
-    this.reviewSuggestEnabled = false;
+    this.reviewSuggestEnabled = startWithSuggestion && (anchor.kind === "quote" || Boolean(span));
+    this.reviewDeletePassage = false;
     this.reviewCommentInput.value = "";
-    this.reviewSuggestInput.value = anchor.exact ?? "";
+    this.reviewSuggestInput.value = span?.original_text ?? anchor.exact ?? "";
     this.reviewSaveBtn.textContent = "Save note";
     this.reviewTrayOpen = true;
     this.reviewTray.hidden = false;
     this.syncEditorCharCounters();
     this.renderReviewEditorHeader();
     this.renderReviewTray();
-    this.reviewCommentInput.focus({ preventScroll: true });
+    if (this.reviewSuggestEnabled) {
+      this.reviewSuggestInput.focus({ preventScroll: true });
+      this.reviewSuggestInput.select();
+    } else {
+      this.reviewCommentInput.focus({ preventScroll: true });
+    }
   }
 
   private beginEditNote(note: ReviewNote): void {
+    const hostTh = this.allHostThreads().find((t) => t.id === note.id);
+    this.reviewDraftToken += 1;
     this.reviewEditingId = note.id;
     this.reviewDraftAnchor = note.anchor;
+    this.reviewDraftSourceSpan = hostTh?.source_span;
+    this.reviewDraftRawLineNote = undefined;
+    this.reviewDraftBaseRevision = this.hostReviewDoc?.revision;
+    this.reviewDraftOpId = undefined;
+    this.reviewDraftOpFingerprint = undefined;
     this.reviewEditorOpen = true;
     this.reviewSuggestEnabled = note.kind === "suggestion" && note.suggestion !== undefined;
+    this.reviewDeletePassage = note.kind === "suggestion" && note.suggestion === "";
     this.reviewCommentInput.value = note.comment;
-    this.reviewSuggestInput.value = note.suggestion ?? note.anchor.exact ?? "";
+    this.reviewSuggestInput.value = note.suggestion ?? hostTh?.source_span?.original_text ?? note.anchor.exact ?? "";
     this.reviewSaveBtn.textContent = "Update note";
     this.reviewTrayOpen = true;
     this.reviewTray.hidden = false;
@@ -2324,10 +3589,13 @@ export class FileBrowserView {
   }
 
   private toggleReviewSuggestionField(): void {
-    if (!this.reviewDraftAnchor || this.reviewDraftAnchor.kind !== "quote") return;
+    if (!this.reviewDraftAnchor) return;
+    const orig = this.reviewDraftSourceSpan?.original_text ?? this.reviewDraftAnchor.exact;
+    if (!orig) return;
     this.reviewSuggestEnabled = !this.reviewSuggestEnabled;
-    if (this.reviewSuggestEnabled && !this.reviewSuggestInput.value && this.reviewDraftAnchor.exact) {
-      this.reviewSuggestInput.value = this.reviewDraftAnchor.exact;
+    this.reviewDeletePassage = false;
+    if (this.reviewSuggestEnabled && !this.reviewSuggestInput.value) {
+      this.reviewSuggestInput.value = orig;
     }
     this.syncEditorCharCounters();
     this.renderReviewEditorHeader();
@@ -2351,27 +3619,49 @@ export class FileBrowserView {
     const nodes: Node[] = [
       el("span", "persea-fb__review-target-loc", this.reviewEditingId ? `Editing ${this.reviewEditingId} \u00b7 ${loc}` : loc, this.doc),
     ];
+    if (this.reviewDraftRawLineNote) {
+      nodes.push(el("span", "persea-fb__inline-raw-badge", this.reviewDraftRawLineNote, this.doc));
+    }
     if (anchor.exact) {
       const compact = anchor.exact.replace(/\s+/g, " ").trim();
       const snippet = compact.length > 96 ? `${compact.slice(0, 95)}\u2026` : compact;
       nodes.push(el("span", "persea-fb__review-target-quote", `\u201c${snippet}\u201d`, this.doc));
     }
     this.reviewEditorTarget.replaceChildren(...nodes);
-    const canSuggest = anchor.kind === "quote" && Boolean(anchor.exact);
+    const orig = this.reviewDraftSourceSpan?.original_text ?? anchor.exact;
+    const canSuggest = Boolean(orig);
     this.reviewSuggestToggle.hidden = !canSuggest;
     this.reviewSuggestToggle.setAttribute("aria-pressed", String(canSuggest && this.reviewSuggestEnabled));
     this.reviewSuggestToggle.textContent = canSuggest && this.reviewSuggestEnabled ? "Remove suggestion" : "+ Suggest edit";
     this.reviewSuggestWrap.hidden = !(canSuggest && this.reviewSuggestEnabled);
+    if (canSuggest && this.reviewSuggestEnabled && orig) {
+      this.reviewSuggestOriginal.hidden = false;
+      this.reviewSuggestOriginal.replaceChildren(
+        el("span", "persea-fb__inline-diff-tag persea-fb__inline-diff-tag--del", "\u2212", this.doc),
+        el("del", "persea-fb__inline-orig-text", orig, this.doc),
+      );
+      this.reviewDeletePassageBtn.setAttribute("aria-pressed", String(this.reviewDeletePassage));
+      this.reviewDeletePassageBtn.textContent = this.reviewDeletePassage ? "Restore text" : "Delete passage";
+    } else {
+      this.reviewSuggestOriginal.hidden = true;
+    }
   }
 
   private cancelReviewEditor(): void {
+    this.reviewDraftToken += 1;
     this.reviewEditorOpen = false;
     this.reviewEditingId = undefined;
     this.reviewDraftAnchor = undefined;
+    this.reviewDraftSourceSpan = undefined;
+    this.reviewDraftRawLineNote = undefined;
+    this.reviewDraftBaseRevision = undefined;
+    this.reviewDraftOpId = undefined;
+    this.reviewDraftOpFingerprint = undefined;
     this.reviewSuggestEnabled = false;
+    this.reviewDeletePassage = false;
     this.reviewEditor.hidden = true;
     delete this.reviewTray.dataset.editing;
-    if (this.activeReviewNotes.length === 0) {
+    if (this.activeReviewNotes.length === 0 && this.allHostThreads().length === 0) {
       this.reviewTrayOpen = false;
       this.reviewTray.hidden = true;
     }
@@ -2394,12 +3684,128 @@ export class FileBrowserView {
     return "Could not save note.";
   }
 
-  private saveReviewEditor(): void {
+  private async mutateHostAction(
+    action: string,
+    extra: Record<string, unknown>,
+    opts?: Readonly<{ expectedRevision?: number; opId?: string }>,
+  ): Promise<Readonly<{ ok: boolean; status: number; data?: HostReviewMutateResponse }>> {
+    if (!this.activeRealm || !this.activePath || this.reviewMutating) {
+      return Object.freeze({ ok: false, status: 0 });
+    }
+    const targetRealm = this.activeRealm;
+    const targetPath = this.activePath;
+    const targetSeq = this.requestSeq;
+    this.reviewMutating = true;
+    const expectedRev = opts?.expectedRevision !== undefined ? opts.expectedRevision : this.hostReviewDoc?.revision;
+    const res = await this.hostReviewClient.mutate(
+      {
+        realm: targetRealm,
+        path: targetPath,
+        action,
+        op_id: opts?.opId || newReviewOpId(),
+        ...extra,
+      },
+      expectedRev,
+    );
+    this.reviewMutating = false;
+    // Bind async completion strictly to the originating file & load generation!
+    if (this.disposed || this.activeRealm !== targetRealm || this.activePath !== targetPath || this.requestSeq !== targetSeq) {
+      return Object.freeze({ ok: res.ok, status: res.status, ...(res.data ? { data: res.data } : {}) });
+    }
+    if (!res.ok) {
+      if (res.status === 412 && res.data?.document) {
+        // Refresh background hostDoc & markers while PRESERVING any typed draft/reply text!
+        this.hostReviewDoc = res.data.document;
+        this.syncActiveReviewNotesFromHost();
+        this.refreshReviewSurfaceAndHighlights();
+        this.renderReviewTray();
+        this.notify("Review updated elsewhere \u2014 latest threads loaded. Your draft was kept; click Save/Retry to confirm.");
+        return Object.freeze({ ok: false, status: res.status, data: res.data });
+      }
+      if (res.status === 409) {
+        this.notify("File changed on disk since opened \u2014 reload file before saving a source edit.");
+        return Object.freeze({ ok: false, status: res.status, ...(res.data ? { data: res.data } : {}) });
+      }
+      this.notify(res.error || "Could not save review update");
+      return Object.freeze({ ok: false, status: res.status, ...(res.data ? { data: res.data } : {}) });
+    }
+    if (res.data?.document) {
+      this.hostReviewDoc = res.data.document;
+      if (res.data.review_md_path) this.hostReviewMdPath = res.data.review_md_path;
+      if (res.data.review_md !== undefined) this.hostReviewMd = res.data.review_md;
+      if (res.data.thread_id) this.activeReviewNoteId = res.data.thread_id;
+      this.syncActiveReviewNotesFromHost();
+      this.refreshReviewSurfaceAndHighlights();
+      this.renderReviewTray();
+    }
+    return Object.freeze({ ok: true, status: res.status, ...(res.data ? { data: res.data } : {}) });
+  }
+
+  private async persistNewOrUpdatedNote(opts: Readonly<{
+    editingId?: string;
+    anchor: ReviewAnchor;
+    sourceSpan?: HostReviewSourceSpan;
+    comment: string;
+    suggestion?: string;
+    clearSuggestion?: boolean;
+    expectedRevision?: number;
+    opId?: string;
+  }>): Promise<boolean> {
+    if (!this.activeRealm || !this.activePath) return false;
+    if (this.hostReviewEnabled) {
+      if (opts.editingId) {
+        const r = await this.mutateHostAction("revise", {
+          thread_id: opts.editingId,
+          comment: opts.comment,
+          ...(opts.suggestion !== undefined ? { suggestion: opts.suggestion } : {}),
+          ...(opts.clearSuggestion ? { clear_suggestion: true } : {}),
+        }, { expectedRevision: opts.expectedRevision, opId: opts.opId });
+        return r.ok;
+      }
+      const r = await this.mutateHostAction("create", {
+        anchor: toWireAnchor(opts.anchor),
+        ...(opts.sourceSpan ? { source_span: opts.sourceSpan } : {}),
+        comment: opts.comment,
+        ...(opts.suggestion !== undefined ? { suggestion: opts.suggestion } : {}),
+      }, { expectedRevision: opts.expectedRevision, opId: opts.opId });
+      return r.ok;
+    }
+
+    if (opts.editingId) {
+      const res = this.reviewStore.update(this.activeRealm, this.activePath, opts.editingId, {
+        comment: opts.comment,
+        ...(opts.suggestion !== undefined ? { suggestion: opts.suggestion } : {}),
+      });
+      if (!res.persisted || !res.note) {
+        this.notify(this.describeStoreError(res.error));
+        return false;
+      }
+      this.activeReviewNotes = res.notes;
+      this.activeReviewNoteId = res.note.id;
+    } else {
+      const res = this.reviewStore.add(this.activeRealm, this.activePath, {
+        anchor: opts.anchor,
+        comment: opts.comment,
+        ...(opts.suggestion !== undefined ? { suggestion: opts.suggestion } : {}),
+      });
+      if (!res.persisted || !res.note) {
+        this.notify(this.describeStoreError(res.error));
+        return false;
+      }
+      this.activeReviewNotes = res.notes;
+      this.activeReviewNoteId = res.note.id;
+    }
+    this.refreshReviewSurfaceAndHighlights();
+    this.renderReviewTray();
+    return true;
+  }
+
+  private async saveReviewEditor(): Promise<void> {
     if (!this.activeRealm || !this.activePath || !this.reviewDraftAnchor) return;
     const comment = this.reviewCommentInput.value.trim();
-    const suggestion = this.reviewSuggestEnabled && this.reviewDraftAnchor.kind === "quote"
-      ? this.reviewSuggestInput.value
-      : undefined;
+    const orig = this.reviewDraftSourceSpan?.original_text ?? this.reviewDraftAnchor.exact;
+    const wantSuggestion = this.reviewSuggestEnabled && Boolean(orig);
+    const suggestion = wantSuggestion ? this.reviewSuggestInput.value : undefined;
     if (comment.length > MAX_REVIEW_COMMENT_CHARS) {
       this.syncEditorCharCounters();
       this.notify(`Comment exceeds ${MAX_REVIEW_COMMENT_CHARS.toLocaleString()} characters \u2014 shorten it before saving.`);
@@ -2412,40 +3818,60 @@ export class FileBrowserView {
       this.reviewSuggestInput.focus({ preventScroll: true });
       return;
     }
-    const isEffectiveSuggestion = suggestion !== undefined && suggestion !== this.reviewDraftAnchor.exact;
+    const origNorm = (orig ?? "").replace(/\r\n/g, "\n");
+    const isEffectiveSuggestion = suggestion !== undefined
+      && (this.reviewDeletePassage || suggestion.replace(/\r\n/g, "\n") !== origNorm);
+    const effectiveSuggestion = isEffectiveSuggestion && suggestion !== undefined
+      ? ((orig ?? "").includes("\r\n") && !suggestion.includes("\r\n") ? suggestion.replace(/\n/g, "\r\n") : suggestion)
+      : undefined;
     if (!comment && !isEffectiveSuggestion) {
       this.notify("Enter a comment or edit the suggested replacement first.");
       this.reviewCommentInput.focus({ preventScroll: true });
       return;
     }
-    if (this.reviewEditingId) {
-      const res = this.reviewStore.update(this.activeRealm, this.activePath, this.reviewEditingId, {
-        comment,
-        ...(isEffectiveSuggestion ? { suggestion } : {}),
-      });
-      if (!res.persisted || !res.note) {
-        this.notify(this.describeStoreError(res.error));
-        return;
-      }
-      this.activeReviewNotes = res.notes;
-      this.activeReviewNoteId = res.note.id;
-    } else {
-      const res = this.reviewStore.add(this.activeRealm, this.activePath, {
-        anchor: this.reviewDraftAnchor,
-        comment,
-        ...(isEffectiveSuggestion ? { suggestion } : {}),
-      });
-      if (!res.persisted || !res.note) {
-        this.notify(this.describeStoreError(res.error));
-        return;
-      }
-      this.activeReviewNotes = res.notes;
-      this.activeReviewNoteId = res.note.id;
+    const targetRealm = this.activeRealm;
+    const targetPath = this.activePath;
+    const targetSeq = this.requestSeq;
+    const myDraftToken = this.reviewDraftToken;
+    const fp = JSON.stringify({
+      editingId: this.reviewEditingId ?? "",
+      anchor: this.reviewDraftAnchor,
+      sourceSpan: this.reviewDraftSourceSpan ?? null,
+      comment,
+      suggestion: effectiveSuggestion ?? null,
+      clearSuggestion: Boolean(this.reviewEditingId && !isEffectiveSuggestion),
+    });
+    if (!this.reviewDraftOpId || this.reviewDraftOpFingerprint !== fp) {
+      this.reviewDraftOpId = newReviewOpId();
+      this.reviewDraftOpFingerprint = fp;
     }
+    const ok = await this.persistNewOrUpdatedNote({
+      ...(this.reviewEditingId ? { editingId: this.reviewEditingId } : {}),
+      anchor: this.reviewDraftAnchor,
+      ...(this.reviewDraftSourceSpan ? { sourceSpan: this.reviewDraftSourceSpan } : {}),
+      comment,
+      ...(effectiveSuggestion !== undefined ? { suggestion: effectiveSuggestion } : {}),
+      ...(this.reviewEditingId && !isEffectiveSuggestion ? { clearSuggestion: true } : {}),
+      expectedRevision: this.reviewDraftBaseRevision,
+      opId: this.reviewDraftOpId,
+    });
+    if (!ok) {
+      if (this.activeRealm === targetRealm && this.activePath === targetPath && this.reviewDraftToken === myDraftToken && this.hostReviewDoc?.revision !== undefined) {
+        this.reviewDraftBaseRevision = this.hostReviewDoc.revision;
+      }
+      return;
+    }
+    if (this.activeRealm !== targetRealm || this.activePath !== targetPath || this.requestSeq !== targetSeq || this.reviewDraftToken !== myDraftToken) return;
     this.reviewEditorOpen = false;
     this.reviewEditingId = undefined;
     this.reviewDraftAnchor = undefined;
+    this.reviewDraftSourceSpan = undefined;
+    this.reviewDraftRawLineNote = undefined;
+    this.reviewDraftBaseRevision = undefined;
+    this.reviewDraftOpId = undefined;
+    this.reviewDraftOpFingerprint = undefined;
     this.reviewSuggestEnabled = false;
+    this.reviewDeletePassage = false;
     this.reviewEditor.hidden = true;
     delete this.reviewTray.dataset.editing;
     this.refreshReviewSurfaceAndHighlights();
@@ -2454,8 +3880,24 @@ export class FileBrowserView {
     this.syncSelectionNoteAffordance();
   }
 
-  private deleteReviewNote(id: string): void {
+  private async deleteReviewNote(id: string): Promise<void> {
     if (!this.activeRealm || !this.activePath) return;
+    if (this.hostReviewEnabled) {
+      const targetRealm = this.activeRealm;
+      const targetPath = this.activePath;
+      const targetSeq = this.requestSeq;
+      const res = await this.mutateHostAction("delete", { thread_id: id });
+      if (!res.ok) return;
+      if (this.activeRealm !== targetRealm || this.activePath !== targetPath || this.requestSeq !== targetSeq) return;
+      if (this.activeReviewNoteId === id) this.activeReviewNoteId = undefined;
+      if (this.reviewEditingId === id) this.cancelReviewEditor();
+      if (this.allHostThreads().length === 0 && !this.reviewEditorOpen) {
+        this.reviewTrayOpen = false;
+        this.reviewTray.hidden = true;
+      }
+      this.renderReviewTray();
+      return;
+    }
     const res = this.reviewStore.remove(this.activeRealm, this.activePath, id);
     if (!res.persisted) {
       this.notify(this.describeStoreError(res.error));
@@ -2473,7 +3915,7 @@ export class FileBrowserView {
   }
 
   private clearAllReviewNotes(): void {
-    if (!this.activeRealm || !this.activePath) return;
+    if (!this.activeRealm || !this.activePath || this.hostReviewEnabled) return;
     const res = this.reviewStore.clear(this.activeRealm, this.activePath);
     if (!res.persisted) {
       this.notify(this.describeStoreError(res.error));
@@ -2493,14 +3935,54 @@ export class FileBrowserView {
     this.notify("Cleared review notes for this file");
   }
 
+  private async importLocalDraftsToHost(): Promise<void> {
+    if (!this.activeRealm || !this.activePath || !this.hostReviewEnabled) return;
+    const targetRealm = this.activeRealm;
+    const targetPath = this.activePath;
+    const localNotes = this.reviewStore.list(targetRealm, targetPath);
+    if (localNotes.length === 0) return;
+    const tagged = localNotes.map((n) => ({
+      note: n,
+      sourceId: `pt-v1:${n.id}:${n.updatedAt}`,
+    }));
+    const items = tagged.map(({ note: n, sourceId }) => ({
+      source_id: sourceId,
+      anchor: toWireAnchor(n.anchor),
+      comment: n.comment,
+      ...(n.kind === "suggestion" && n.suggestion !== undefined ? { suggestion: n.suggestion } : {}),
+      created_at: n.createdAt,
+    }));
+    const res = await this.mutateHostAction("import_v1", { import_items: items });
+    if (!res.ok) return;
+    // Remove ONLY notes explicitly acknowledged by server receipts, scoped strictly
+    // to the originally requested (targetRealm, targetPath).
+    const acked = new Set(res.data?.imported_source_ids ?? []);
+    const ackedSnap = tagged
+      .filter((t) => acked.has(t.sourceId))
+      .map((t) => Object.freeze({ id: t.note.id, updatedAt: t.note.updatedAt }));
+    if (ackedSnap.length > 0) {
+      this.reviewStore.removeSnapshot(targetRealm, targetPath, ackedSnap);
+    }
+    const skipped = res.data?.skipped_count ?? (localNotes.length - ackedSnap.length);
+    if (!this.disposed && this.activeRealm === targetRealm && this.activePath === targetPath) {
+      this.renderReviewTray();
+      if (skipped > 0) {
+        this.notify(`Synced ${ackedSnap.length} note(s); ${skipped} remained local (limit or validation).`);
+      } else {
+        this.notify(ackedSnap.length === 1 ? "Synced 1 local note to host" : `Synced ${ackedSnap.length} local notes to host`);
+      }
+    }
+  }
+
   private jumpToReviewNote(note: ReviewNote): void {
     this.activeReviewNoteId = note.id;
-    applyCustomReviewHighlights(this.win, this, this.body, this.resolvedReviewAnchors, this.activeReviewNoteId);
+    applyCustomReviewHighlights(this.win, this, this.docContent, this.resolvedReviewAnchors, this.activeReviewNoteId);
+    this.renderInlineMarkers();
     this.renderReviewList();
     const resolved = this.resolvedReviewAnchors.get(note.id);
     if (!resolved || resolved.status === "file" || resolved.status === "unanchored") return;
     if (resolved.status === "exact") {
-      const targetEl = resolved.range.startContainer.parentElement ?? this.body;
+      const targetEl = resolved.range.startContainer.parentElement ?? this.docContent;
       targetEl.scrollIntoView({ block: "center", behavior: "smooth" });
     } else if (resolved.status === "lines") {
       resolved.scrollTarget.scrollIntoView({ block: "center", behavior: "smooth" });
@@ -2508,17 +3990,72 @@ export class FileBrowserView {
   }
 
   private renderReviewTray(): void {
-    const count = this.activeReviewNotes.length;
-    const showBadge = this.isReviewableTextFile() && (count > 0 || this.reviewTrayOpen || this.reviewEditorOpen);
+    const allHost = this.allHostThreads();
+    const openHostCount = allHost.filter((t) => t.status !== "resolved").length;
+    const totalCount = this.hostReviewEnabled ? allHost.length : this.activeReviewNotes.length;
+    const badgeCount = this.hostReviewEnabled ? (openHostCount > 0 ? openHostCount : totalCount) : totalCount;
+    const localLegacy = this.hostReviewEnabled && this.activeRealm && this.activePath
+      ? this.reviewStore.list(this.activeRealm, this.activePath)
+      : [];
+
+    const showBadge = this.isReviewableTextFile()
+      && (totalCount > 0 || localLegacy.length > 0 || this.reviewTrayOpen || this.reviewEditorOpen);
     this.notesToggleBtn.hidden = !showBadge;
-    this.notesToggleBtn.textContent = count > 0
-      ? (this.reviewEditorOpen && !this.reviewTrayOpen ? `Notes (${count}\u2022)` : `Notes (${count})`)
+    this.notesToggleBtn.textContent = badgeCount > 0
+      ? (this.reviewEditorOpen && !this.reviewTrayOpen ? `Notes (${badgeCount}\u2022)` : `Notes (${badgeCount})`)
       : (this.reviewEditorOpen && !this.reviewTrayOpen ? "Notes (\u2022)" : "Notes");
     this.notesToggleBtn.setAttribute("aria-expanded", String(this.reviewTrayOpen));
     this.notesToggleBtn.setAttribute("aria-pressed", String(this.reviewTrayOpen));
 
-    this.reviewTrayTitle.textContent = count > 0 ? `Review notes (${count})` : "New review note";
-    this.reviewClearBtn.hidden = count === 0;
+    this.reviewTrayTitle.textContent = totalCount > 0 ? `Review notes (${totalCount})` : "New review note";
+    this.reviewModeBadge.textContent = this.hostReviewEnabled
+      ? (this.hostReviewUnavailable
+        ? "Host unavailable"
+        : (this.hostReviewDoc && this.hostReviewDoc.revision > 0 ? `Host synced \u00b7 r${this.hostReviewDoc.revision}` : "Host synced"))
+      : "Local only";
+    this.reviewModeBadge.dataset.mode = this.hostReviewEnabled ? "host" : "local";
+    this.reviewRefreshBtn.hidden = !this.hostReviewEnabled;
+    this.reviewClearBtn.hidden = this.hostReviewEnabled || totalCount === 0;
+
+    if (localLegacy.length > 0) {
+      this.reviewImportBar.hidden = false;
+      const syncBtn = el("button", "persea-fb__btn persea-fb__btn--primary persea-fb__review-mini-btn", "Sync to host", this.doc);
+      syncBtn.type = "button";
+      syncBtn.addEventListener("click", () => { void this.importLocalDraftsToHost(); });
+      this.reviewImportBar.replaceChildren(
+        el("span", "persea-fb__review-import-text", `${localLegacy.length} browser-local draft${localLegacy.length === 1 ? "" : "s"} found for this file.`, this.doc),
+        syncBtn,
+      );
+    } else {
+      this.reviewImportBar.hidden = true;
+      this.reviewImportBar.replaceChildren();
+    }
+
+    if (this.hostReviewEnabled && allHost.length > 0) {
+      const resolvedCount = allHost.length - openHostCount;
+      this.reviewFilterBar.hidden = false;
+      const makeFilterBtn = (mode: "open" | "resolved" | "all", label: string) => {
+        const b = el("button", "persea-fb__btn persea-fb__review-mini-btn", label, this.doc);
+        b.type = "button";
+        b.setAttribute("aria-pressed", String(this.reviewFilter === mode));
+        b.addEventListener("click", () => {
+          this.reviewFilter = mode;
+          this.syncActiveReviewNotesFromHost();
+          this.refreshReviewSurfaceAndHighlights();
+          this.renderReviewTray();
+        });
+        return b;
+      };
+      this.reviewFilterBar.replaceChildren(
+        makeFilterBtn("open", `Open (${openHostCount})`),
+        makeFilterBtn("resolved", `Resolved (${resolvedCount})`),
+        makeFilterBtn("all", `All (${allHost.length})`),
+      );
+    } else {
+      this.reviewFilterBar.hidden = true;
+      this.reviewFilterBar.replaceChildren();
+    }
+
     this.renderReviewEditorHeader();
     this.renderReviewList();
     this.renderReviewFooter();
@@ -2529,11 +4066,21 @@ export class FileBrowserView {
       this.reviewList.replaceChildren();
       return;
     }
+    const hostMap = new Map<string, HostReviewThread>();
+    for (const th of this.allHostThreads()) hostMap.set(th.id, th);
+
     const cards: HTMLElement[] = [];
     for (const note of this.activeReviewNotes) {
+      const hostTh = hostMap.get(note.id);
       const resolved = this.resolvedReviewAnchors.get(note.id);
       const isActive = note.id === this.activeReviewNoteId;
-      const card = el("div", `persea-fb__review-card${isActive ? " persea-fb__review-card--active" : ""}`, undefined, this.doc);
+      const isResolved = hostTh?.status === "resolved";
+      const card = el(
+        "div",
+        `persea-fb__review-card${isActive ? " persea-fb__review-card--active" : ""}${isResolved ? " persea-fb__review-card--resolved" : ""}`,
+        undefined,
+        this.doc,
+      );
       card.dataset.noteId = note.id;
 
       const cardTop = el("div", "persea-fb__review-card-top", undefined, this.doc);
@@ -2542,7 +4089,10 @@ export class FileBrowserView {
       const badge = el("span", `persea-fb__review-id persea-fb__review-id--${note.kind}`, note.anchor.kind === "file" ? "overall" : note.id, this.doc);
       const loc = el("span", "persea-fb__review-loc", formatAnchorLocation(note.anchor, resolved), this.doc);
       jumpBtn.append(badge, loc);
-      if (note.anchor.kind === "quote" && resolved?.status === "lines") {
+      const diskBadge = formatDiskStateBadge(hostTh?.disk_state);
+      if (diskBadge) {
+        jumpBtn.append(el("span", `persea-fb__disk-badge persea-fb__disk-badge--${diskBadge.tone}`, diskBadge.label, this.doc));
+      } else if (note.anchor.kind === "quote" && resolved?.status === "lines") {
         jumpBtn.append(el("span", "persea-fb__review-state", "lines", this.doc));
       } else if (resolved?.status === "exact" && resolved.ambiguous) {
         jumpBtn.append(el("span", "persea-fb__review-state persea-fb__review-state--warn", "ambiguous", this.doc));
@@ -2552,6 +4102,14 @@ export class FileBrowserView {
       jumpBtn.addEventListener("click", () => this.jumpToReviewNote(note));
 
       const cardBtns = el("div", "persea-fb__review-card-btns", undefined, this.doc);
+      if (this.hostReviewEnabled && hostTh) {
+        const resBtn = el("button", "persea-fb__btn persea-fb__review-mini-btn", isResolved ? "Reopen" : "Resolve", this.doc);
+        resBtn.type = "button";
+        resBtn.addEventListener("click", () => {
+          void this.mutateHostAction(isResolved ? "reopen" : "resolve", { thread_id: hostTh.id });
+        });
+        cardBtns.append(resBtn);
+      }
       const editBtn = el("button", "persea-fb__btn persea-fb__review-mini-btn", "Edit", this.doc);
       editBtn.type = "button";
       editBtn.addEventListener("click", () => this.beginEditNote(note));
@@ -2559,17 +4117,18 @@ export class FileBrowserView {
       delBtn.type = "button";
       delBtn.title = "Delete note";
       delBtn.setAttribute("aria-label", `Delete note ${note.id}`);
-      delBtn.addEventListener("click", () => this.deleteReviewNote(note.id));
+      delBtn.addEventListener("click", () => { void this.deleteReviewNote(note.id); });
       cardBtns.append(editBtn, delBtn);
       cardTop.append(jumpBtn, cardBtns);
       card.append(cardTop);
 
-      if (note.anchor.exact) {
-        const compact = note.anchor.exact.replace(/\s+/g, " ").trim();
+      const orig = hostTh?.source_span?.original_text ?? note.anchor.exact;
+      if (orig) {
+        const compact = orig.replace(/\s+/g, " ").trim();
         const snippet = compact.length > 140 ? `${compact.slice(0, 139)}\u2026` : compact;
         if (note.kind === "suggestion" && note.suggestion !== undefined) {
           const compactSug = note.suggestion.replace(/\s+/g, " ").trim();
-          const sugSnippet = compactSug.length > 140 ? `${compactSug.slice(0, 139)}\u2026` : compactSug;
+          const sugSnippet = compactSug.length > 140 ? `${compactSug.slice(0, 139)}\u2026` : (compactSug || "(delete)");
           const diffEl = el("div", "persea-fb__review-diff", undefined, this.doc);
           diffEl.append(
             el("del", "persea-fb__review-del", snippet, this.doc),
@@ -2584,13 +4143,76 @@ export class FileBrowserView {
       if (note.comment) {
         card.append(el("p", "persea-fb__review-comment", note.comment, this.doc));
       }
+
+      if (hostTh && hostTh.replies.length > 0) {
+        const repliesBox = el("div", "persea-fb__replies", undefined, this.doc);
+        for (const rep of hostTh.replies) {
+          const row = el("div", `persea-fb__reply persea-fb__reply--${rep.author.actor_type}`, undefined, this.doc);
+          row.append(
+            el("span", "persea-fb__reply-author", formatActorDisplay(rep.author), this.doc),
+            el("span", "persea-fb__reply-body", rep.body, this.doc),
+          );
+          repliesBox.append(row);
+        }
+        card.append(repliesBox);
+      }
+
+      if (this.hostReviewEnabled && hostTh) {
+        const replyRow = el("div", "persea-fb__reply-compose", undefined, this.doc);
+        const replyInput = this.doc.createElement("input");
+        replyInput.type = "text";
+        replyInput.className = "persea-fb__reply-line-input";
+        replyInput.placeholder = "Reply\u2026";
+        replyInput.setAttribute("aria-label", `Reply to thread ${hostTh.id}`);
+        const savedDraft = this.trayReplyDrafts.get(hostTh.id);
+        if (savedDraft) replyInput.value = savedDraft.text;
+        const replySend = el("button", "persea-fb__btn persea-fb__review-mini-btn", "Reply", this.doc);
+        replySend.type = "button";
+        replyInput.addEventListener("input", () => {
+          const cur = this.trayReplyDrafts.get(hostTh.id);
+          const trimmed = replyInput.value.trim();
+          if (!replyInput.value) {
+            this.trayReplyDrafts.delete(hostTh.id);
+          } else {
+            this.trayReplyDrafts.set(hostTh.id, {
+              text: replyInput.value,
+              opId: cur && cur.fp === trimmed ? cur.opId : "",
+              fp: trimmed,
+            });
+          }
+        });
+        const send = async () => {
+          const body = replyInput.value.trim();
+          if (!body) return;
+          const cur = this.trayReplyDrafts.get(hostTh.id);
+          const opId = cur && cur.fp === body && cur.opId ? cur.opId : newReviewOpId();
+          this.trayReplyDrafts.set(hostTh.id, { text: replyInput.value, opId, fp: body });
+          replySend.disabled = true;
+          const res = await this.mutateHostAction("reply", { thread_id: hostTh.id, body }, { opId });
+          replySend.disabled = false;
+          if (res.ok) {
+            this.trayReplyDrafts.delete(hostTh.id);
+            replyInput.value = "";
+            this.renderReviewTray();
+          }
+        };
+        replySend.addEventListener("click", () => { void send(); });
+        replyInput.addEventListener("keydown", (ev) => {
+          if (ev.key === "Enter") {
+            ev.preventDefault();
+            void send();
+          }
+        });
+        replyRow.append(replyInput, replySend);
+        card.append(replyRow);
+      }
       cards.push(card);
     }
     this.reviewList.replaceChildren(...cards);
   }
 
   private renderReviewFooter(): void {
-    const count = this.activeReviewNotes.length;
+    const count = this.hostReviewEnabled ? this.allHostThreads().length : this.activeReviewNotes.length;
     this.reviewFooter.hidden = count === 0;
     if (count === 0) return;
 
@@ -2598,9 +4220,13 @@ export class FileBrowserView {
     const hasComposer = targets.length > 0;
     this.reviewInsertBtn.hidden = !hasComposer;
     this.reviewCopyBtn.classList.toggle("persea-fb__btn--primary", !hasComposer);
-    this.reviewCopyBtn.textContent = hasComposer ? "Copy Markdown" : "Copy review Markdown";
+    this.reviewCopyBtn.textContent = this.hostReviewEnabled
+      ? "Copy agent handoff"
+      : (hasComposer ? "Copy Markdown" : "Copy review Markdown");
+    this.reviewCriticBtn.hidden = !(this.hostReviewEnabled && this.activeFileKind === "markdown");
     const clearLabel = this.reviewClearAfterInput.parentElement;
-    if (clearLabel) clearLabel.hidden = !hasComposer;
+    // Never auto-clear durable host-synced threads on composer insert!
+    if (clearLabel) clearLabel.hidden = !hasComposer || this.hostReviewEnabled;
 
     if (!hasComposer) {
       this.selectedComposerTargetId = undefined;
@@ -2634,12 +4260,22 @@ export class FileBrowserView {
     }
   }
 
+  private buildExportMarkdown(): string {
+    if (this.hostReviewEnabled) {
+      return formatAgentHandoffMarkdown(this.activePath, this.activeRealm, this.allHostThreads(), {
+        reviewMdPath: this.hostReviewMdPath,
+        resolvedMap: this.resolvedReviewAnchors,
+      });
+    }
+    return formatReviewNotesMarkdown(this.activePath, this.activeReviewNotes, this.resolvedReviewAnchors);
+  }
+
   private insertReviewNotesIntoComposer(): void {
-    if (!this.options.composerBridge || !this.activePath || this.activeReviewNotes.length === 0) return;
+    if (!this.options.composerBridge || !this.activePath) return;
+    const exportCount = this.hostReviewEnabled ? this.allHostThreads().length : this.activeReviewNotes.length;
+    if (exportCount === 0) return;
     const liveTargets = this.options.composerBridge.listTargets();
     const boundId = this.selectedComposerTargetId;
-    // Never silently redirect a draft to a different session if the previously
-    // shown pane/incarnation closed or switched in-place since render.
     if (!boundId || !liveTargets.some((t) => t.id === boundId)) {
       this.selectedComposerTargetId = undefined;
       this.renderReviewFooter();
@@ -2652,7 +4288,7 @@ export class FileBrowserView {
     }
 
     const exportedNotes = [...this.activeReviewNotes];
-    const markdown = formatReviewNotesMarkdown(this.activePath, exportedNotes, this.resolvedReviewAnchors);
+    const markdown = this.buildExportMarkdown();
     const stageResult = this.options.composerBridge.insertIntoComposer(markdown, boundId);
     if (stageResult === "too_large") {
       this.notify("Combined draft exceeds the 256 KiB terminal paste limit \u2014 use Copy Markdown instead.");
@@ -2669,8 +4305,8 @@ export class FileBrowserView {
       return;
     }
 
-    const n = exportedNotes.length;
-    if (this.reviewClearAfterInput.checked) {
+    const n = exportCount;
+    if (!this.hostReviewEnabled && this.reviewClearAfterInput.checked) {
       if (stageResult === "staged_ephemeral") {
         this.notify(
           n === 1
@@ -2679,8 +4315,6 @@ export class FileBrowserView {
         );
         return;
       }
-      // Clear ONLY the exact `(id, updatedAt)` notes exported in this snapshot,
-      // preserving concurrent additions or edits saved in another tab/drawer.
       const snapshot = exportedNotes.map((note) => Object.freeze({ id: note.id, updatedAt: note.updatedAt }));
       const removed = this.reviewStore.removeSnapshot(this.activeRealm, this.activePath, snapshot);
       if (removed.persisted) {
@@ -2700,17 +4334,42 @@ export class FileBrowserView {
   }
 
   private copyReviewNotesMarkdown(): void {
-    if (!this.activePath || this.activeReviewNotes.length === 0) return;
-    const markdown = formatReviewNotesMarkdown(this.activePath, this.activeReviewNotes, this.resolvedReviewAnchors);
-    const n = this.activeReviewNotes.length;
+    if (!this.activePath) return;
+    const markdown = this.buildExportMarkdown();
+    if (!markdown) return;
+    const n = this.hostReviewEnabled ? this.allHostThreads().length : this.activeReviewNotes.length;
     void copyTextDeviceLocal(markdown).then((ok) => {
       if (this.disposed) return;
       this.notify(
         ok
-          ? (n === 1 ? "Copied 1 review note as Markdown" : `Copied ${n} review notes as Markdown`)
+          ? (this.hostReviewEnabled
+            ? "Copied agent review handoff"
+            : (n === 1 ? "Copied 1 review note as Markdown" : `Copied ${n} review notes as Markdown`))
           : "Copy unavailable",
       );
     });
+  }
+
+  private async copyCriticMarkupExport(): Promise<void> {
+    if (!this.activeRealm || !this.activePath || !this.hostReviewEnabled) return;
+    const res = await this.hostReviewClient.getDoc(this.activeRealm, this.activePath, { critic: true });
+    if (this.disposed) return;
+    if (res.ok && res.data.critic_md && !res.data.critic_reason) {
+      const ok = await copyTextDeviceLocal(res.data.critic_md);
+      this.notify(ok ? "Copied read-only CriticMarkup export" : "Copy unavailable");
+      return;
+    }
+    const reason = res.ok ? res.data.critic_reason : res.error;
+    const fallback = this.buildExportMarkdown();
+    if (fallback) {
+      const copied = await copyTextDeviceLocal(fallback);
+      if (this.disposed) return;
+      if (!copied) {
+        this.notify(reason ? `CriticMarkup unavailable (${reason}) \u2014 clipboard copy unavailable.` : "Copy unavailable");
+        return;
+      }
+    }
+    this.notify(reason ? `CriticMarkup unavailable (${reason}) \u2014 copied structured handoff instead.` : "CriticMarkup unavailable \u2014 copied structured handoff.");
   }
 }
 

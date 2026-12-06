@@ -54,6 +54,11 @@ func (s *Server) registerAgentRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/agent/v1/sessions", s.withAgentLimit(s.agentCreateSession))
 	mux.HandleFunc("GET /api/agent/v1/clipboard", s.withAgentLimit(s.agentListClipboard))
 	mux.HandleFunc("POST /api/agent/v1/clipboard", s.withAgentLimit(s.agentCreateClipboard))
+	mux.HandleFunc("GET /api/agent/v1/reviews", s.withAgentLimit(s.agentListReviews))
+	mux.HandleFunc("GET /api/agent/v1/reviews/doc", s.withAgentLimit(s.agentGetReviewDoc))
+	mux.HandleFunc("POST /api/agent/v1/reviews/reply", s.withAgentLimit(s.handleAgentReviewAction("reply")))
+	mux.HandleFunc("POST /api/agent/v1/reviews/resolve", s.withAgentLimit(s.handleAgentReviewAction("resolve")))
+	mux.HandleFunc("POST /api/agent/v1/reviews/reopen", s.withAgentLimit(s.handleAgentReviewAction("reopen")))
 }
 
 // agentSocketHandler serves ONLY /api/agent/v1/... over the optional local

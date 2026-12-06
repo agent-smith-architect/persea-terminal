@@ -107,6 +107,7 @@ async function startStack({ tls }) {
   const files = {
     "/app.js": { file: "dist/app.js", type: "text/javascript" },
     "/liveness-worker.js": { file: "dist/liveness-worker.js", type: "text/javascript" },
+    "/syntax-worker.js": { file: "dist/syntax-worker.js", type: "text/javascript" },
     "/app.css": { file: "dist/app.css", type: "text/css" },
     "/xterm.css": { file: "dist/xterm.css", type: "text/css" },
     "/manifest.webmanifest": { file: "dist/manifest.webmanifest", type: "application/manifest+json" },

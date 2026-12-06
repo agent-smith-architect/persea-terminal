@@ -42,6 +42,7 @@ export function parseDrawerPrefs(raw: string | null | undefined): DrawerPrefs {
 
 export type FilePreviewDrawerOptions = Readonly<{
   realms: readonly string[];
+  reviewRealms?: readonly string[];
   win?: Window;
   fetch?: typeof boundedFetch;
   topAnchor?: () => HTMLElement | null;
@@ -125,6 +126,7 @@ export class FilePreviewDrawer {
 
     const view = new FileBrowserView({
       realms: options.realms,
+      ...(options.reviewRealms ? { reviewRealms: options.reviewRealms } : {}),
       mode: "drawer",
       win: this.win,
       fetch: options.fetch ?? boundedFetch,

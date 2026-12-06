@@ -72,6 +72,7 @@ function startWorkspaceFixture(ui, options = {}) {
   const files = {
     "/app.js": { file: path.join(ui, "dist/app.js"), type: "text/javascript" },
     "/liveness-worker.js": { file: path.join(ui, "dist/liveness-worker.js"), type: "text/javascript" },
+    "/syntax-worker.js": { file: path.join(ui, "dist/syntax-worker.js"), type: "text/javascript" },
     "/app.css": { file: path.join(ui, "dist/app.css"), type: "text/css" },
     "/xterm.css": { file: path.join(ui, "dist/xterm.css"), type: "text/css" },
     // session memory installable shell. index.html links these, so a fixture that does not
@@ -163,6 +164,8 @@ function startWorkspaceFixture(ui, options = {}) {
     state.usagePayload = { enabled: false, generated_at: new Date().toISOString(), providers: [] };
     state.fileBrowserRealms = [];
     state.fileBrowserData = null;
+    state.reviewRealms = [];
+    state.reviewDocs = new Map();
     snippets.reset();
     state.holdInventoryMs = 0;
     state.holdWorkspaceWriteMs = 0;
@@ -321,6 +324,16 @@ function startWorkspaceFixture(ui, options = {}) {
         if (input.usagePayload && typeof input.usagePayload === "object") state.usagePayload = input.usagePayload;
         if (Array.isArray(input.fileBrowserRealms)) state.fileBrowserRealms = input.fileBrowserRealms.map(String);
         if (input.fileBrowserData && typeof input.fileBrowserData === "object") state.fileBrowserData = input.fileBrowserData;
+        if (Array.isArray(input.reviewRealms)) state.reviewRealms = input.reviewRealms.map(String);
+        if (input.clearReviews) state.reviewDocs.clear();
+        if (input.updateFileContent && typeof input.updateFileContent === "object") {
+          const { realm, path: p, content } = input.updateFileContent;
+          const entry = state.fileBrowserData?.[realm]?.entries?.[p];
+          if (entry && typeof content === "string") {
+            entry.content = content;
+            entry.stat.size = Buffer.byteLength(content, "utf8");
+          }
+        }
         if (input.session) {
           const session = state.sessions.get(input.session);
           if (session) {
@@ -428,11 +441,155 @@ function startWorkspaceFixture(ui, options = {}) {
       response.end(JSON.stringify(state.usagePayload));
       return;
     }
-    if (request.method === "GET" && url.pathname.startsWith("/api/files/")) {
+    if ((request.method === "GET" || request.method === "POST") && url.pathname.startsWith("/api/files/")) {
       state.requestsByPath[url.pathname] = (state.requestsByPath[url.pathname] || 0) + 1;
       response.setHeader("Cache-Control", "no-store");
       response.setHeader("X-Content-Type-Options", "nosniff");
       response.setHeader("Cross-Origin-Resource-Policy", "same-origin");
+
+      const sha256 = (text) => crypto.createHash("sha256").update(Buffer.from(text, "utf8")).digest("hex");
+      const computeDiskState = (th, currentText, currentSha) => {
+        if (!th.source_span || !th.source_span.base_sha256) return "unchanged";
+        if (currentSha === th.source_span.base_sha256) return "unchanged";
+        if (th.source_span.expected_after_sha256 && currentSha === th.source_span.expected_after_sha256) return "applied_exact";
+        if (th.kind === "suggestion" && typeof th.suggestion === "string" && th.suggestion.length > 0 && currentText.includes(th.suggestion)) return "likely_applied";
+        return "file_changed";
+      };
+      const hydrateDoc = (realmName, filePath, rawEntry) => {
+        const key = `${realmName}\0${filePath}`;
+        const rawText = rawEntry ? (rawEntry.content || "") : "";
+        const currentSha = sha256(rawText);
+        let doc = state.reviewDocs.get(key);
+        if (!doc) {
+          doc = {
+            schema_version: 2,
+            doc_key: sha256(filePath),
+            canonical_path: filePath,
+            display_path: filePath,
+            realm: realmName,
+            revision: 0,
+            updated_at: "2026-12-06T00:00:00Z",
+            threads: [],
+            seenOps: new Set(),
+          };
+          state.reviewDocs.set(key, doc);
+        }
+        const threads = doc.threads.map((th) => ({ ...th, disk_state: computeDiskState(th, rawText, currentSha) }));
+        return {
+          docObj: doc,
+          currentSha,
+          wireDoc: {
+            schema_version: 2,
+            doc_key: doc.doc_key,
+            canonical_path: doc.canonical_path,
+            display_path: doc.display_path,
+            realm: realmName,
+            revision: doc.revision,
+            updated_at: doc.updated_at,
+            threads,
+          },
+        };
+      };
+
+      if (request.method === "POST" && url.pathname === "/api/files/reviews/mutate") {
+        if (request.headers["x-persea-csrf"] !== CSRF_TOKEN) {
+          response.writeHead(403, { "Content-Type": "application/json" });
+          response.end(JSON.stringify({ code: "csrf", error: "csrf token mismatch" }));
+          return;
+        }
+        const body = await readJSON(request);
+        const realm = String(body?.realm || "");
+        const reqPath = String(body?.path || "");
+        const realmData = state.fileBrowserData && state.fileBrowserData[realm];
+        const entry = realmData?.entries?.[reqPath];
+        if (!realmData || !entry || !state.reviewRealms.includes(realm)) {
+          response.writeHead(404, { "Content-Type": "application/json" });
+          response.end(JSON.stringify({ code: "reviews_disabled", error: "reviews disabled" }));
+          return;
+        }
+        const { docObj, currentSha } = hydrateDoc(realm, reqPath, entry);
+        const ifMatch = request.headers["if-match"];
+        if (typeof ifMatch === "string" && ifMatch !== `"rev-${docObj.revision}"`) {
+          const refreshed = hydrateDoc(realm, reqPath, entry);
+          response.setHeader("ETag", `"rev-${docObj.revision}"`);
+          response.writeHead(412, { "Content-Type": "application/json" });
+          response.end(JSON.stringify({ conflict: true, error_code: "revision_conflict", error: "revision conflict", document: refreshed.wireDoc }));
+          return;
+        }
+        const opId = String(body.op_id || "");
+        if (opId && docObj.seenOps.has(opId)) {
+          const refreshed = hydrateDoc(realm, reqPath, entry);
+          response.setHeader("ETag", `"rev-${docObj.revision}"`);
+          response.setHeader("Content-Type", "application/json");
+          response.end(JSON.stringify({ replayed: true, document: refreshed.wireDoc }));
+          return;
+        }
+        const nowIso = new Date().toISOString();
+        const actor = { actor_type: "operator", actor_id: "operator:fixture", display_name: "Operator" };
+        let threadId = String(body.thread_id || "");
+        if (body.action === "create") {
+          threadId = `t${docObj.threads.length + 1}`;
+          const isSug = body.suggestion !== undefined;
+          let sourceSpan = body.source_span || undefined;
+          if (sourceSpan && isSug) {
+            const rawBuf = Buffer.from(entry.content || "", "utf8");
+            const afterBuf = Buffer.concat([
+              rawBuf.subarray(0, sourceSpan.start_byte),
+              Buffer.from(String(body.suggestion), "utf8"),
+              rawBuf.subarray(sourceSpan.end_byte),
+            ]);
+            sourceSpan = { ...sourceSpan, expected_after_sha256: crypto.createHash("sha256").update(afterBuf).digest("hex") };
+          }
+          docObj.threads.push({
+            id: threadId,
+            kind: isSug ? "suggestion" : "comment",
+            status: "open",
+            created_by: actor,
+            created_at: nowIso,
+            updated_at: nowIso,
+            anchor: body.anchor || { kind: "file" },
+            ...(sourceSpan ? { source_span: sourceSpan } : {}),
+            comment: String(body.comment || ""),
+            ...(isSug ? { suggestion: String(body.suggestion) } : {}),
+            replies: [],
+          });
+        } else if (body.action === "reply") {
+          const th = docObj.threads.find((t) => t.id === threadId);
+          if (!th) { response.writeHead(404, { "Content-Type": "application/json" }); response.end(JSON.stringify({ error: "not_found" })); return; }
+          th.replies.push({ id: `r${th.replies.length + 1}`, author: actor, body: String(body.body || ""), created_at: nowIso });
+          th.updated_at = nowIso;
+        } else if (body.action === "resolve" || body.action === "reopen") {
+          const th = docObj.threads.find((t) => t.id === threadId);
+          if (!th) { response.writeHead(404, { "Content-Type": "application/json" }); response.end(JSON.stringify({ error: "not_found" })); return; }
+          th.status = body.action === "resolve" ? "resolved" : "open";
+          if (body.action === "resolve") { th.resolved_at = nowIso; th.resolved_by = actor; }
+          else { delete th.resolved_at; delete th.resolved_by; }
+          th.updated_at = nowIso;
+        } else if (body.action === "edit") {
+          const th = docObj.threads.find((t) => t.id === threadId);
+          if (!th) { response.writeHead(404, { "Content-Type": "application/json" }); response.end(JSON.stringify({ error: "not_found" })); return; }
+          if (typeof body.comment === "string") th.comment = body.comment;
+          if (body.clear_suggestion) { th.kind = "comment"; delete th.suggestion; }
+          else if (typeof body.suggestion === "string") { th.kind = "suggestion"; th.suggestion = body.suggestion; }
+          th.updated_at = nowIso;
+        } else if (body.action === "delete") {
+          docObj.threads = docObj.threads.filter((t) => t.id !== threadId);
+        }
+        docObj.revision += 1;
+        docObj.updated_at = nowIso;
+        if (opId) docObj.seenOps.add(opId);
+        const refreshed = hydrateDoc(realm, reqPath, entry);
+        response.setHeader("ETag", `"rev-${docObj.revision}"`);
+        response.setHeader("Content-Type", "application/json");
+        response.end(JSON.stringify({
+          thread_id: threadId,
+          document: refreshed.wireDoc,
+          review_md_path: `/var/lib/persea-terminal-reviews/${realm}/docs/${docObj.doc_key}.review.md`,
+          current_sha256: currentSha,
+        }));
+        return;
+      }
+
       const realm = url.searchParams.get("realm") || "";
       const reqPath = url.searchParams.get("path") || "";
       const realmData = state.fileBrowserData && state.fileBrowserData[realm];
@@ -453,6 +610,34 @@ function startWorkspaceFixture(ui, options = {}) {
         response.end(JSON.stringify({
           code: insideRoot ? "not_found" : "outside_roots",
           error: insideRoot ? "file not found" : "path is outside configured file-browser roots",
+        }));
+        return;
+      }
+      if (url.pathname === "/api/files/detect") {
+        response.setHeader("Content-Type", "application/json");
+        response.end(JSON.stringify({
+          path: reqPath,
+          syntax_language: entry.syntaxLang || "",
+          source: entry.syntaxLang ? "fast" : "none",
+        }));
+        return;
+      }
+      if (url.pathname === "/api/files/reviews") {
+        if (!state.reviewRealms.includes(realm)) {
+          response.setHeader("Content-Type", "application/json");
+          response.end(JSON.stringify({ enabled: false }));
+          return;
+        }
+        const { docObj, currentSha, wireDoc } = hydrateDoc(realm, reqPath, entry);
+        response.setHeader("ETag", `"rev-${docObj.revision}"`);
+        response.setHeader("Content-Type", "application/json");
+        response.end(JSON.stringify({
+          enabled: true,
+          realm,
+          document: wireDoc,
+          review_md_path: `/var/lib/persea-terminal-reviews/${realm}/docs/${docObj.doc_key}.review.md`,
+          current_sha256: currentSha,
+          ...(url.searchParams.get("critic") === "1" ? { critic_md: entry.content || "" } : {}),
         }));
         return;
       }
@@ -500,6 +685,12 @@ function startWorkspaceFixture(ui, options = {}) {
         response.setHeader("X-Persea-File-Truncated", entry.truncated ? "true" : "false");
         response.setHeader("X-Persea-File-Binary", entry.binary ? "true" : "false");
         response.setHeader("X-Persea-File-Total-Bytes", String(entry.totalBytes ?? buf.length));
+        if (entry.syntaxLang) {
+          response.setHeader("X-Persea-File-Syntax-Lang", entry.syntaxLang);
+        }
+        if (entry.detectAvailable) {
+          response.setHeader("X-Persea-File-Detect-Available", "1");
+        }
         if (download || contentType === "application/octet-stream") {
           response.setHeader("Content-Disposition", `attachment; filename="${entry.stat.name}"`);
         }
@@ -749,6 +940,9 @@ function startWorkspaceFixture(ui, options = {}) {
       }
       if (state.fileBrowserRealms.length > 0) {
         htmlDoc = htmlDoc.replace("</head>", `<meta name="persea-file-browser-realms" content="${state.fileBrowserRealms.join(",")}"></head>`);
+      }
+      if (state.reviewRealms.length > 0) {
+        htmlDoc = htmlDoc.replace("</head>", `<meta name="persea-review-realms" content="${state.reviewRealms.join(",")}"></head>`);
       }
       response.end(htmlDoc);
       return;

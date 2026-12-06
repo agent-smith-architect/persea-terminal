@@ -726,6 +726,7 @@ function startFixture(ui, options = {}) {
   const files = {
     "/app.js": { file: path.join(ui, "dist/app.js"), type: "text/javascript" },
     "/liveness-worker.js": { file: path.join(ui, "dist/liveness-worker.js"), type: "text/javascript" },
+    "/syntax-worker.js": { file: path.join(ui, "dist/syntax-worker.js"), type: "text/javascript" },
     "/app.css": { file: path.join(ui, "dist/app.css"), type: "text/css" },
     "/xterm.css": { file: path.join(ui, "dist/xterm.css"), type: "text/css" },
     // session memory installable shell. index.html links these, so a fixture that does not

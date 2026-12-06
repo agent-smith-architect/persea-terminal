@@ -203,6 +203,7 @@ async function mountUnifiedTerminal(params: MountUnifiedTerminalOptions): Promis
   fileDrawer = capabilities.fileBrowserRealms.length > 0
     ? new FilePreviewDrawer({
       realms: capabilities.fileBrowserRealms,
+      reviewRealms: capabilities.reviewRealms,
       win: window,
       topAnchor: () => root.querySelector<HTMLElement>(".persea-unified-toolbar"),
       ...(mode === "control" ? {

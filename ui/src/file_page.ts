@@ -25,6 +25,7 @@ export function mountFilePage(root: HTMLElement): () => void {
   document.body.classList.add("file-browser-mode");
   const view = new FileBrowserView({
     realms: caps.fileBrowserRealms,
+    reviewRealms: caps.reviewRealms,
     mode: "page",
     initial: {
       realm,

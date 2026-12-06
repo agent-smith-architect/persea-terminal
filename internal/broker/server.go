@@ -56,6 +56,7 @@ type Server struct {
 	config              config.Broker
 	images              *imageStager
 	files               *fileBrowser
+	reviews             *reviewStore
 	panes               *paneRegistry
 	birth               sessionBirthEffect
 	unified             *UnifiedDevPaneEffects
@@ -1883,7 +1884,15 @@ func serve(listener net.Listener, cfg config.Broker, effects PaneEffects) error 
 	}
 	files := newFileBrowser(cfg.FileBrowser)
 	defer func() { _ = files.Close() }()
-	s := &Server{config: cfg, images: images, files: files}
+	var reviews *reviewStore
+	if cfg.FileBrowser != nil && cfg.FileBrowser.Enabled && cfg.FileBrowser.Reviews && cfg.ReviewDir != "" {
+		var err error
+		reviews, err = newReviewStore(cfg.Realm, cfg.ReviewDir, files)
+		if err != nil {
+			return fmt.Errorf("review store: %w", err)
+		}
+	}
+	s := &Server{config: cfg, images: images, files: files, reviews: reviews}
 	if images != nil {
 		reapStop := make(chan struct{})
 		defer close(reapStop)
@@ -2182,6 +2191,22 @@ func (s *Server) handleConn(conn net.Conn) {
 		case proto.ControlFileRead:
 			_ = conn.SetDeadline(time.Now().Add(fileReadTransferTimeout))
 			s.fileRead(writer, ctrl)
+			return
+		case proto.ControlFileDetect:
+			_ = conn.SetDeadline(time.Now().Add(fileDetectTimeout + time.Second))
+			s.fileDetect(writer, ctrl)
+			return
+		case proto.ControlReviewList:
+			_ = conn.SetDeadline(time.Now().Add(reviewTransferTimeout))
+			s.reviewList(writer, ctrl)
+			return
+		case proto.ControlReviewGet:
+			_ = conn.SetDeadline(time.Now().Add(reviewTransferTimeout))
+			s.reviewGet(writer, ctrl)
+			return
+		case proto.ControlReviewMutate:
+			_ = conn.SetDeadline(time.Now().Add(reviewTransferTimeout))
+			s.reviewMutate(conn, writer, ctrl)
 			return
 		case "history":
 			s.history(writer, ctrl)

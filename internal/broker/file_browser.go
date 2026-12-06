@@ -2,6 +2,7 @@ package broker
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -28,6 +29,7 @@ const (
 	fileInlineMediaMaxBytes = 25 << 20
 	fileListTransferTimeout = 10 * time.Second
 	fileReadTransferTimeout = 2 * time.Minute
+	fileDetectTimeout       = 3 * time.Second
 )
 
 type browserRoot struct {
@@ -47,6 +49,7 @@ type fileBrowser struct {
 	maxPreviewBytes  int64
 	maxDownloadBytes int64
 	maxEntries       int
+	magika           *magikaDetector
 }
 
 func newFileBrowser(cfg *config.FileBrowser) *fileBrowser {
@@ -80,6 +83,7 @@ func newFileBrowser(cfg *config.FileBrowser) *fileBrowser {
 		maxPreviewBytes:  maxPreview,
 		maxDownloadBytes: maxDownload,
 		maxEntries:       maxEntries,
+		magika:           newMagikaDetector(cfg.MagikaBin),
 	}
 }
 
@@ -579,14 +583,25 @@ func (s *Server) fileRead(writer *lockedWriter, ctrl proto.Control) {
 		sniff = sniff[:effectiveLimit]
 	}
 	isBinary := sniffedMIME != "" || isBinarySample(sniff, int64(len(sniff)) >= remainingFromOffset)
+	syntaxLang := ""
+	detectAvailable := false
+	if !ctrl.Download && ctrl.Offset == 0 && !isBinary {
+		var knownExt bool
+		syntaxLang, knownExt = detectSyntaxLanguageFast(path.Base(absPath), sniff)
+		if syntaxLang == "" && !knownExt && !truncated && info.Size() > 0 && info.Size() <= magikaMaxInputBytes && s.files.magika != nil {
+			detectAvailable = true
+		}
+	}
 
 	if err := writer.control(proto.Control{
-		Type:        proto.ControlFileReadMeta,
-		FileStat:    statInfoFromFile(r, absPath, rel, info),
-		TotalBytes:  info.Size(),
-		Truncated:   truncated,
-		IsBinary:    isBinary,
-		SniffedMIME: sniffedMIME,
+		Type:            proto.ControlFileReadMeta,
+		FileStat:        statInfoFromFile(r, absPath, rel, info),
+		TotalBytes:      info.Size(),
+		Truncated:       truncated,
+		IsBinary:        isBinary,
+		SniffedMIME:     sniffedMIME,
+		SyntaxLanguage:  syntaxLang,
+		DetectAvailable: detectAvailable,
 	}); err != nil {
 		return
 	}
@@ -618,4 +633,75 @@ func (s *Server) fileRead(writer *lockedWriter, ctrl proto.Control) {
 		}
 	}
 	_ = writer.control(proto.Control{Type: proto.ControlFileReadDone})
+}
+
+func (s *Server) fileDetect(writer *lockedWriter, ctrl proto.Control) {
+	if s.files == nil {
+		_ = writer.control(proto.Control{Type: proto.ControlFileError, Code: proto.FileErrorDisabled, Msg: "file browser disabled"})
+		return
+	}
+	absPath, ok := validateRequestedFilePath(ctrl.FilePath)
+	if !ok {
+		_ = writer.control(proto.Control{Type: proto.ControlFileError, Code: proto.FileErrorInvalidPath, Msg: "invalid path"})
+		return
+	}
+	r, rel, ok := s.files.resolveRoot(absPath)
+	if !ok {
+		_ = writer.control(proto.Control{Type: proto.ControlFileError, Code: proto.FileErrorOutsideRoots, Msg: "path outside configured roots"})
+		return
+	}
+	root, code := s.files.rootHandle(r)
+	if code != "" {
+		_ = writer.control(proto.Control{Type: proto.ControlFileError, Code: code, Msg: "root unavailable"})
+		return
+	}
+	f, info, code := openConfined(root, rel)
+	if code != "" {
+		_ = writer.control(proto.Control{Type: proto.ControlFileError, Code: code, Msg: "open failed"})
+		return
+	}
+	defer f.Close()
+	if !info.Mode().IsRegular() {
+		_ = writer.control(proto.Control{Type: proto.ControlFileError, Code: proto.FileErrorNotAFile, Msg: "not a regular file"})
+		return
+	}
+	if info.Size() == 0 {
+		_ = writer.control(proto.Control{Type: proto.ControlFileDetectResult})
+		return
+	}
+	readCap := min(info.Size(), int64(magikaMaxInputBytes))
+	buf, err := io.ReadAll(io.LimitReader(f, readCap+1))
+	if err != nil {
+		_ = writer.control(proto.Control{Type: proto.ControlFileError, Code: proto.FileErrorIO, Msg: "read failed"})
+		return
+	}
+	if sniffInlineMediaMIME(buf) != "" || isBinarySample(buf, int64(len(buf)) >= info.Size()) {
+		_ = writer.control(proto.Control{Type: proto.ControlFileDetectResult})
+		return
+	}
+	lang, knownExt := detectSyntaxLanguageFast(path.Base(absPath), buf)
+	if lang != "" {
+		_ = writer.control(proto.Control{
+			Type:           proto.ControlFileDetectResult,
+			SyntaxLanguage: lang,
+			DetectSource:   "fast",
+		})
+		return
+	}
+	if knownExt || info.Size() > magikaMaxInputBytes || int64(len(buf)) > magikaMaxInputBytes || s.files.magika == nil {
+		_ = writer.control(proto.Control{Type: proto.ControlFileDetectResult})
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), fileDetectTimeout)
+	defer cancel()
+	detected := s.files.magika.detect(ctx, buf)
+	source := ""
+	if detected != "" {
+		source = "magika"
+	}
+	_ = writer.control(proto.Control{
+		Type:           proto.ControlFileDetectResult,
+		SyntaxLanguage: detected,
+		DetectSource:   source,
+	})
 }

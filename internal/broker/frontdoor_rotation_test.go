@@ -70,7 +70,7 @@ func frontdoorRotationStaticBundle(t *testing.T) string {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(dir) })
-	for _, name := range []string{"index.html", "app.js", "liveness-worker.js", "app.css", "xterm.css", "manifest.webmanifest", "icon-192.png", "icon-512.png", "apple-touch-icon.png"} {
+	for _, name := range []string{"index.html", "app.js", "liveness-worker.js", "syntax-worker.js", "app.css", "xterm.css", "manifest.webmanifest", "icon-192.png", "icon-512.png", "apple-touch-icon.png"} {
 		body := []byte("test")
 		if name == "index.html" {
 			body = []byte("<!doctype html><title>rotation</title>")

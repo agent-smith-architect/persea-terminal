@@ -32,13 +32,32 @@ buildSync({
   sourcemap: development,
   outfile: "dist/liveness-worker.js",
 });
+buildSync({
+  absWorkingDir: __dirname,
+  entryPoints: ["src/syntax_worker.ts"],
+  bundle: true,
+  format: "iife",
+  platform: "browser",
+  minify: !development,
+  sourcemap: development,
+  legalComments: "none",
+  outfile: "dist/syntax-worker.js",
+});
 for (const file of ["index.html", "manifest.webmanifest", "icon-192.png", "icon-512.png", "apple-touch-icon.png"]) {
   fs.copyFileSync(path.join(__dirname, file), path.join(output, file));
 }
 fs.copyFileSync(require.resolve("@xterm/xterm/css/xterm.css"), path.join(output, "xterm.css"));
-fs.copyFileSync(require.resolve("@xterm/xterm/LICENSE"), path.join(output, "THIRD_PARTY_NOTICES.txt"));
+const notices = [
+  "=== @xterm/xterm ===",
+  fs.readFileSync(require.resolve("@xterm/xterm/LICENSE"), "utf8").trim(),
+  "",
+  "=== highlight.js ===",
+  fs.readFileSync(path.join(__dirname, "node_modules", "highlight.js", "LICENSE"), "utf8").trim(),
+  "",
+].join("\n");
+fs.writeFileSync(path.join(output, "THIRD_PARTY_NOTICES.txt"), notices);
 // These contain only release assets. HTML receives a per-response nonce and
 // session/API data must never enter a shared compressed representation.
-for (const file of ["app.js", "liveness-worker.js", "app.css", "xterm.css"]) {
+for (const file of ["app.js", "liveness-worker.js", "syntax-worker.js", "app.css", "xterm.css"]) {
   fs.writeFileSync(path.join(output, `${file}.gz`), gzipSync(fs.readFileSync(path.join(output, file))));
 }

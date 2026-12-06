@@ -137,6 +137,13 @@ type FileBrowser struct {
 	MaxPreviewBytes  int64             `json:"max_preview_bytes,omitempty"`
 	MaxDownloadBytes int64             `json:"max_download_bytes,omitempty"`
 	MaxEntries       int               `json:"max_entries,omitempty"`
+	// MagikaBin optionally points at a trusted, non-group/other-writable
+	// Google Magika CLI executable used only as a bounded stdin fallback for
+	// unknown extensionless text previews. Absent disables Magika completely.
+	MagikaBin string `json:"magika_bin,omitempty"`
+	// Reviews opts this realm into durable broker-owned out-of-tree review
+	// storage (paired with Broker.ReviewDir outside all file_browser.roots).
+	Reviews bool `json:"reviews,omitempty"`
 }
 
 type Broker struct {
@@ -151,6 +158,10 @@ type Broker struct {
 	// carry the effective root.
 	ImageStagingRoot   string `json:"image_staging_root,omitempty"`
 	ImageStagingDir    string `json:"image_staging_dir,omitempty"`
+	// ReviewRoot overrides DefaultReviewRoot for this host; empty means default.
+	// ReviewDir is the broker-owned 0700 directory for durable file reviews.
+	ReviewRoot         string `json:"review_root,omitempty"`
+	ReviewDir          string `json:"review_dir,omitempty"`
 	FrontUIDConfigured bool   `json:"-"`
 }
 type Realm struct {
@@ -159,6 +170,7 @@ type Realm struct {
 	Socket              string `json:"socket"`
 	BrokerUID           uint32 `json:"broker_uid"`
 	FileBrowser         bool   `json:"file_browser,omitempty"`
+	Reviews             bool   `json:"reviews,omitempty"`
 	BrokerUIDConfigured bool   `json:"-"`
 }
 type Ingress struct {
@@ -241,6 +253,9 @@ type Front struct {
 	// means the default. Loading normalizes it. The front never opens the
 	// root — it only confines broker-returned staged paths against it.
 	ImageStagingRoot    string `json:"image_staging_root,omitempty"`
+	// ReviewRoot overrides DefaultReviewRoot for this host; the front never
+	// writes to it — brokers own per-realm review stores under it.
+	ReviewRoot          string `json:"review_root,omitempty"`
 	ImageUploadMaxBytes int    `json:"image_upload_max_bytes,omitempty"`
 	// FileUploadMaxBytes optionally raises or caps POST /api/session-files
 	// independently of image_upload_max_bytes (up to proto.MaxFile). Zero
@@ -366,12 +381,14 @@ func (c *Broker) UnmarshalJSON(data []byte) error {
 		FileBrowser        *FileBrowser        `json:"file_browser"`
 		ImageStagingRoot   string              `json:"image_staging_root"`
 		ImageStagingDir    string              `json:"image_staging_dir"`
+		ReviewRoot         string              `json:"review_root"`
+		ReviewDir          string              `json:"review_dir"`
 	}
 	var v wire
 	if err := strictObject(data, &v); err != nil {
 		return err
 	}
-	c.Realm, c.Servers, c.SessionCreate, c.UnifiedTerminalDev, c.FileBrowser, c.ImageStagingRoot, c.ImageStagingDir = v.Realm, v.Servers, v.SessionCreate, v.UnifiedTerminalDev, v.FileBrowser, v.ImageStagingRoot, v.ImageStagingDir
+	c.Realm, c.Servers, c.SessionCreate, c.UnifiedTerminalDev, c.FileBrowser, c.ImageStagingRoot, c.ImageStagingDir, c.ReviewRoot, c.ReviewDir = v.Realm, v.Servers, v.SessionCreate, v.UnifiedTerminalDev, v.FileBrowser, v.ImageStagingRoot, v.ImageStagingDir, v.ReviewRoot, v.ReviewDir
 	if v.FrontUID != nil {
 		c.FrontUID, c.FrontUIDConfigured = *v.FrontUID, true
 	}
@@ -385,12 +402,13 @@ func (r *Realm) UnmarshalJSON(data []byte) error {
 		Socket      string  `json:"socket"`
 		BrokerUID   *uint32 `json:"broker_uid"`
 		FileBrowser bool    `json:"file_browser"`
+		Reviews     bool    `json:"reviews"`
 	}
 	var v wire
 	if err := strictObject(data, &v); err != nil {
 		return err
 	}
-	r.Name, r.DisplayName, r.Socket, r.FileBrowser = v.Name, v.DisplayName, v.Socket, v.FileBrowser
+	r.Name, r.DisplayName, r.Socket, r.FileBrowser, r.Reviews = v.Name, v.DisplayName, v.Socket, v.FileBrowser, v.Reviews
 	if v.BrokerUID != nil {
 		r.BrokerUID, r.BrokerUIDConfigured = *v.BrokerUID, true
 	}
@@ -447,6 +465,22 @@ func LoadBroker(path string) (Broker, error) {
 	if c.ImageStagingDir != "" && !imageStagingPath(c.Realm, c.ImageStagingRoot, c.ImageStagingDir) {
 		return c, fmt.Errorf("image_staging_dir must be a clean absolute path within the realm staging root")
 	}
+	if c.ReviewRoot == "" {
+		c.ReviewRoot = DefaultReviewRoot
+	} else if !validImageStagingRoot(c.ReviewRoot) {
+		return c, fmt.Errorf("review_root must be a clean absolute path outside %s", strings.Join(forbiddenImageStagingParents, ", "))
+	}
+	if pathOverlaps(c.ReviewRoot, c.ImageStagingRoot) {
+		return c, fmt.Errorf("review_root must not overlap image_staging_root")
+	}
+	if c.ReviewDir != "" {
+		if !imageStagingPath(c.Realm, c.ReviewRoot, c.ReviewDir) {
+			return c, fmt.Errorf("review_dir must be a clean absolute path within the realm review root")
+		}
+		if c.FileBrowser == nil || !c.FileBrowser.Enabled || !c.FileBrowser.Reviews {
+			return c, fmt.Errorf("review_dir requires enabled file_browser with reviews=true")
+		}
+	}
 	seen := map[string]bool{}
 	for _, s := range c.Servers {
 		if !labelRE.MatchString(s.Label) || seen[s.Label] || ((s.SocketName == "") == (s.SocketPath == "")) {
@@ -469,7 +503,37 @@ func LoadBroker(path string) (Broker, error) {
 	if err := validateFileBrowser(c.FileBrowser); err != nil {
 		return c, err
 	}
+	if c.FileBrowser != nil && c.FileBrowser.Reviews {
+		if c.ReviewDir == "" {
+			return c, fmt.Errorf("file_browser.reviews requires review_dir")
+		}
+		if err := validateReviewDirOutsideRoots(c.ReviewDir, c.FileBrowser.Roots); err != nil {
+			return c, err
+		}
+	}
 	return c, nil
+}
+
+func validateReviewDirOutsideRoots(reviewDir string, roots []FileBrowserRoot) error {
+	resolvedReview, _ := filepath.EvalSymlinks(reviewDir)
+	for _, root := range roots {
+		if pathOverlaps(reviewDir, root.Path) {
+			return fmt.Errorf("review_dir %q must not overlap file_browser root %q", reviewDir, root.Path)
+		}
+		resolvedRoot, _ := filepath.EvalSymlinks(root.Path)
+		if resolvedRoot != "" && pathOverlaps(reviewDir, resolvedRoot) {
+			return fmt.Errorf("review_dir %q must not overlap resolved file_browser root %q", reviewDir, resolvedRoot)
+		}
+		if resolvedReview != "" {
+			if pathOverlaps(resolvedReview, root.Path) {
+				return fmt.Errorf("resolved review_dir %q must not overlap file_browser root %q", resolvedReview, root.Path)
+			}
+			if resolvedRoot != "" && pathOverlaps(resolvedReview, resolvedRoot) {
+				return fmt.Errorf("resolved review_dir %q must not overlap resolved file_browser root %q", resolvedReview, resolvedRoot)
+			}
+		}
+	}
+	return nil
 }
 
 func validFileBrowserRootPath(path string) bool {
@@ -497,7 +561,7 @@ func validateFileBrowser(fb *FileBrowser) error {
 		return nil
 	}
 	if !fb.Enabled {
-		if len(fb.Roots) > 0 || fb.MaxPreviewBytes != 0 || fb.MaxDownloadBytes != 0 || fb.MaxEntries != 0 {
+		if len(fb.Roots) > 0 || fb.MaxPreviewBytes != 0 || fb.MaxDownloadBytes != 0 || fb.MaxEntries != 0 || fb.MagikaBin != "" || fb.Reviews {
 			return fmt.Errorf("disabled file_browser must not carry roots or limits")
 		}
 		return nil
@@ -535,7 +599,30 @@ func validateFileBrowser(fb *FileBrowser) error {
 	if fb.MaxEntries < 1 || fb.MaxEntries > MaxFileBrowserEntries {
 		return fmt.Errorf("file_browser.max_entries must be between 1 and %d", MaxFileBrowserEntries)
 	}
+	if fb.MagikaBin != "" {
+		if !validTrustedExecutablePath(fb.MagikaBin) {
+			return fmt.Errorf("file_browser.magika_bin must be a clean absolute path outside /tmp")
+		}
+	}
 	return nil
+}
+
+func validTrustedExecutablePath(p string) bool {
+	if p == "" || p == "/" || len(p) > 512 || !utf8.ValidString(p) {
+		return false
+	}
+	for _, r := range p {
+		if r < 0x20 || r == 0x7f {
+			return false
+		}
+	}
+	if !filepath.IsAbs(p) || filepath.Clean(p) != p {
+		return false
+	}
+	if p == "/tmp" || strings.HasPrefix(p, "/tmp/") {
+		return false
+	}
+	return true
 }
 
 func validateUnifiedTerminalDev(dev *UnifiedTerminalDev, create *SessionCreate, servers map[string]bool) error {
@@ -667,8 +754,16 @@ func LoadFront(path string) (Front, error) {
 	} else if !validImageStagingRoot(c.ImageStagingRoot) {
 		return c, fmt.Errorf("image_staging_root must be a clean absolute path outside %s", strings.Join(forbiddenImageStagingParents, ", "))
 	}
-	if c.AgentAPI != nil && c.AgentAPI.Enabled && pathOverlaps(filepath.Dir(c.AgentAPI.SocketPath), c.ImageStagingRoot) {
-		return c, fmt.Errorf("agent_api.socket_path must not overlap image_staging_root")
+	if c.ReviewRoot == "" {
+		c.ReviewRoot = DefaultReviewRoot
+	} else if !validImageStagingRoot(c.ReviewRoot) {
+		return c, fmt.Errorf("review_root must be a clean absolute path outside %s", strings.Join(forbiddenImageStagingParents, ", "))
+	}
+	if pathOverlaps(c.ReviewRoot, c.ImageStagingRoot) {
+		return c, fmt.Errorf("review_root must not overlap image_staging_root")
+	}
+	if c.AgentAPI != nil && c.AgentAPI.Enabled && (pathOverlaps(filepath.Dir(c.AgentAPI.SocketPath), c.ImageStagingRoot) || pathOverlaps(filepath.Dir(c.AgentAPI.SocketPath), c.ReviewRoot)) {
+		return c, fmt.Errorf("agent_api.socket_path must not overlap staging or review root")
 	}
 	if c.ImageUploadMaxBytes != 0 && (c.ImageUploadMaxBytes < 1<<20 || c.ImageUploadMaxBytes > proto.MaxImage) {
 		return c, fmt.Errorf("image_upload_max_bytes must be zero or between %d and %d", 1<<20, proto.MaxImage)
@@ -691,6 +786,9 @@ func LoadFront(path string) (Front, error) {
 	for _, r := range c.Realms {
 		if !labelRE.MatchString(r.Name) || !validDisplayName(r.DisplayName) || seen[r.Name] || !filepath.IsAbs(r.Socket) || filepath.Clean(r.Socket) != r.Socket || !r.BrokerUIDConfigured {
 			return c, fmt.Errorf("invalid or duplicate realm %q", r.Name)
+		}
+		if r.Reviews && !r.FileBrowser {
+			return c, fmt.Errorf("realm %q reviews requires file_browser", r.Name)
 		}
 		seen[r.Name] = true
 	}
@@ -718,6 +816,12 @@ func LoadFront(path string) (Front, error) {
 // while realm brokers need traversal into the staging root, and the two
 // demands cannot meet in one directory.
 const DefaultImageStagingRoot = "/var/lib/persea-terminal-staging"
+
+// DefaultReviewRoot is the default global subtree from which a broker derives
+// its realm-owned durable review store directory (<root>/<realm>). It lives
+// outside both the front door's exact-0700 state directory and all read-only
+// file_browser roots.
+const DefaultReviewRoot = "/var/lib/persea-terminal-reviews"
 
 // forbiddenImageStagingParents are subtrees an image staging root may never
 // live under (or be): the front's exact-0700 state directory, the

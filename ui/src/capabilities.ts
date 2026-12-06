@@ -5,6 +5,7 @@ const REALM_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/;
 export type DocumentCapabilities = Readonly<{
   filePreviewUrl?: string;
   fileBrowserRealms: readonly string[];
+  reviewRealms: readonly string[];
   usageGauge: boolean;
 }>;
 
@@ -14,28 +15,32 @@ export type DocumentCapabilities = Readonly<{
  * extra HTTP requests or 404 responses occur during page boot.
  */
 export function readDocumentCapabilities(doc: Document | undefined): DocumentCapabilities {
-  if (!doc) return Object.freeze({ fileBrowserRealms: Object.freeze([]), usageGauge: false });
+  if (!doc) return Object.freeze({ fileBrowserRealms: Object.freeze([]), reviewRealms: Object.freeze([]), usageGauge: false });
   const meta = doc.querySelector<HTMLMetaElement>('meta[name="persea-file-preview-url"]');
   const raw = meta?.content?.trim() ?? "";
   const filePreviewUrl = raw ? parseSafeHttpUrl(raw) : undefined;
   const usageMeta = doc.querySelector<HTMLMetaElement>('meta[name="persea-usage-gauge"]');
   const usageGauge = usageMeta?.content?.trim() === "1";
-  const realmsMeta = doc.querySelector<HTMLMetaElement>('meta[name="persea-file-browser-realms"]');
-  const rawRealms = realmsMeta?.content?.trim() ?? "";
-  const realms: string[] = [];
-  const seen = new Set<string>();
-  if (rawRealms) {
-    for (const part of rawRealms.split(",")) {
-      const name = part.trim();
-      if (REALM_NAME_RE.test(name) && !seen.has(name)) {
-        seen.add(name);
-        realms.push(name);
+  const parseRealmList = (metaName: string): readonly string[] => {
+    const el = doc.querySelector<HTMLMetaElement>(`meta[name="${metaName}"]`);
+    const rawList = el?.content?.trim() ?? "";
+    const out: string[] = [];
+    const seen = new Set<string>();
+    if (rawList) {
+      for (const part of rawList.split(",")) {
+        const name = part.trim();
+        if (REALM_NAME_RE.test(name) && !seen.has(name)) {
+          seen.add(name);
+          out.push(name);
+        }
       }
     }
-  }
+    return Object.freeze(out);
+  };
   return Object.freeze({
     ...(filePreviewUrl ? { filePreviewUrl } : {}),
-    fileBrowserRealms: Object.freeze(realms),
+    fileBrowserRealms: parseRealmList("persea-file-browser-realms"),
+    reviewRealms: parseRealmList("persea-review-realms"),
     usageGauge,
   });
 }

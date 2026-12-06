@@ -79,6 +79,7 @@ export type ResolvedAnchor =
 export type SelectionCaptureResult = Readonly<{
   anchor: ReviewAnchor;
   oversizedSelection?: true;
+  rawLineCharStart?: number;
 }>;
 
 export type ReviewStoreError =
@@ -117,9 +118,23 @@ export function reviewFileKey(realm: string, path: string): string {
   return `${realm}\0${path}`;
 }
 
+function safeSliceUtf16(raw: string, start: number, end: number): string {
+  let s = Math.max(0, Math.min(raw.length, start));
+  let e = Math.max(s, Math.min(raw.length, end));
+  if (s > 0 && s < raw.length) {
+    const c = raw.charCodeAt(s);
+    if (c >= 0xdc00 && c <= 0xdfff) s += 1;
+  }
+  if (e > s && e < raw.length) {
+    const prev = raw.charCodeAt(e - 1);
+    if (prev >= 0xd800 && prev <= 0xdbff) e -= 1;
+  }
+  return raw.slice(s, e);
+}
+
 function clampString(raw: unknown, maxLen: number): string | undefined {
   if (typeof raw !== "string") return undefined;
-  return raw.length > maxLen ? raw.slice(0, maxLen) : raw;
+  return raw.length > maxLen ? safeSliceUtf16(raw, 0, maxLen) : raw;
 }
 
 function normalizePositiveLine(raw: unknown): number | undefined {
@@ -468,7 +483,7 @@ export type IndexedTextSurface = Readonly<{
 function isExcludedTextNode(node: Node): boolean {
   const parent = node.parentElement;
   if (!parent) return true;
-  if (parent.closest(".persea-fb__gutter, script, style, [aria-hidden='true']")) return true;
+  if (parent.closest(".persea-fb__gutter, .persea-fb__review-layer, script, style, [aria-hidden='true']")) return true;
   return false;
 }
 
@@ -656,9 +671,24 @@ export function captureSelectionAnchor(
     return Object.freeze({ anchor, oversizedSelection: true as const });
   }
 
-  const exact = surface.text.slice(adjStart, adjEnd);
-  const prefix = surface.text.slice(Math.max(0, adjStart - CONTEXT_CHARS), adjStart);
-  const suffix = surface.text.slice(adjEnd, Math.min(surface.text.length, adjEnd + CONTEXT_CHARS));
+  const exact = safeSliceUtf16(surface.text, adjStart, adjEnd);
+  if (!exact) return undefined;
+  const prefix = safeSliceUtf16(surface.text, Math.max(0, adjStart - CONTEXT_CHARS), adjStart);
+  const suffix = safeSliceUtf16(surface.text, adjEnd, Math.min(surface.text.length, adjEnd + CONTEXT_CHARS));
+
+  // For literal code/text views where each line has an exact 1:1 DOM mapping,
+  // record the exact start offset within startLine so repeated tokens on the
+  // same line never rely on substring search.
+  let rawLineCharStart: number | undefined;
+  if (minLine !== undefined && firstRunNode) {
+    const codeLineEl = firstRunNode.parentElement?.closest<HTMLElement>(".persea-fb__code-line[data-line]");
+    if (codeLineEl && container.contains(codeLineEl)) {
+      const firstRunOfLine = surface.runs.find((r) => r.lineStart === minLine);
+      if (firstRunOfLine && adjStart >= firstRunOfLine.start) {
+        rawLineCharStart = adjStart - firstRunOfLine.start;
+      }
+    }
+  }
 
   return Object.freeze({
     anchor: Object.freeze({
@@ -670,6 +700,7 @@ export function captureSelectionAnchor(
       ...(maxLine !== undefined ? { endLine: maxLine } : {}),
       ...(heading ? { sectionHeading: heading } : {}),
     }),
+    ...(rawLineCharStart !== undefined ? { rawLineCharStart } : {}),
   });
 }
 
