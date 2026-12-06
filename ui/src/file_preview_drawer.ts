@@ -51,6 +51,8 @@ export type FilePreviewDrawerOptions = Readonly<{
 export type DrawerOpenOptions = Readonly<{
   preferredSide?: DrawerSide;
   focus?: boolean;
+  /** Optional monotonic activation token from `beginActivation()`; stale tokens are ignored. */
+  activationToken?: number;
 }>;
 
 /**
@@ -81,6 +83,7 @@ export class FilePreviewDrawer {
   private openState = false;
   private disposed = false;
   private dragPointerId?: number;
+  private activationSeq = 0;
 
   constructor(private readonly options: FilePreviewDrawerOptions) {
     this.win = options.win ?? window;
@@ -251,8 +254,18 @@ export class FilePreviewDrawer {
     return active instanceof Node && this.element.contains(active);
   }
 
-  open(location: FileLocation, opts?: DrawerOpenOptions): void {
-    if (this.disposed) return;
+  /** Claims a monotonic activation slot for an async link open (e.g. relative stat). */
+  beginActivation(): number {
+    this.activationSeq += 1;
+    return this.activationSeq;
+  }
+
+  open(location: FileLocation, opts?: DrawerOpenOptions): boolean {
+    if (this.disposed) return false;
+    if (opts?.activationToken !== undefined && opts.activationToken !== this.activationSeq) {
+      return false;
+    }
+    this.activationSeq += 1;
     if (opts?.preferredSide && !this.prefs.userChoseSide && !this.openState) {
       this.setSide(opts.preferredSide, false);
     }
@@ -262,6 +275,7 @@ export class FilePreviewDrawer {
       const target = this.element.querySelector<HTMLElement>(".persea-fb__body") ?? this.element;
       target.focus({ preventScroll: true });
     }
+    return true;
   }
 
   toggle(defaultRealm?: string): boolean {
@@ -280,6 +294,7 @@ export class FilePreviewDrawer {
 
   close(): void {
     if (this.disposed || !this.openState) return;
+    this.activationSeq += 1;
     this.openState = false;
     delete this.element.dataset.open;
     if (this.nativePopover) {

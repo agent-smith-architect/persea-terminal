@@ -22,6 +22,8 @@ export type FileLinkTarget = Readonly<{
   line?: number;
   endLine?: number;
   col?: number;
+  /** True when the candidate carried a trailing `/` and must verify as a directory. */
+  expectDir?: true;
 }>;
 
 export type ResolvedTerminalLink = Readonly<{
@@ -35,6 +37,10 @@ export type ResolvedTerminalLink = Readonly<{
   source: "literal" | "osc8";
   segments: readonly LinkSegment[];
   file?: FileLinkTarget;
+  /** True when matched from a relative path against `panePath` and requiring `/api/files/stat` verification. */
+  relative?: true;
+  /** Raw relative token (including optional `:line[:col]` or `#L` anchor) for re-resolution if `panePath` refreshes. */
+  relativeText?: string;
 }>;
 
 export type LinkResolveOptions = Readonly<{
@@ -42,6 +48,8 @@ export type LinkResolveOptions = Readonly<{
   realm?: string;
   /** Realms advertising built-in `/api/files/*` file-browser support. */
   fileBrowserRealms?: readonly string[];
+  /** Optional active pane working directory used to resolve relative file path candidates. */
+  panePath?: string;
   /** Optional deprecated HTTP(S) base URL of an external file previewer. */
   filePreviewUrl?: string;
 }>;
@@ -74,7 +82,31 @@ const FILE_SCHEME_PREFIX_RE = /^file:\/\//i;
 const LITERAL_URL_RE = /https?:\/\/[^\s<>"'`\u2500-\u257f]+/giu;
 const LITERAL_FILE_URI_RE = /file:\/\/[^\s<>"'`\u2500-\u257f]+/giu;
 const LITERAL_UNIX_PATH_RE = /\/[^\s<>"'`\u2500-\u257f]+/gu;
-const PRECEDING_PATH_WORD_RE = /[A-Za-z0-9._-]/u;
+const LITERAL_RELATIVE_TOKEN_RE = /[^\s<>"'`\u2500-\u257f]+/gu;
+const ALLOWED_BEFORE_ABS_PATH_RE = /[\s(<[{"'`,;=:\u2500-\u257f\u2022\u25e6\u25aa\u25b8\u25cf]/u;
+const BARE_DOMAIN_SEGMENT_RE = /^(?:www\.)?[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*\.(?:com|org|net|io|dev|app|ai|edu|gov|co|uk|fr|de|eu|me|tv|gg|xyz|info|biz|cloud|tech|site|online|news|shop|blog|wiki)$/i;
+const RELATIVE_NUMERIC_RATIO_RE = /^\d+(?:\/\d+)+$/;
+const RELATIVE_SEMVER_RE = /^v?\d+\.\d+(?:\.\d+)*$/i;
+const RELATIVE_PROTOCOL_VERSION_RE = /^(?:https?|tls|ssl|tcp|udp|ssh|dns|grpc|rest|html|xml|json|utf|iso|rfc|posix)\/\d/i;
+const RELATIVE_EXT_RE = /\.([A-Za-z][A-Za-z0-9]{0,9})$/;
+const KNOWN_SINGLE_FILE_EXTS: ReadonlySet<string> = new Set([
+  "md", "mdx", "txt", "rst", "adoc",
+  "ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs",
+  "json", "jsonc", "json5", "jsonl", "yaml", "yml", "toml", "ini", "cfg", "conf", "env",
+  "py", "pyi", "go", "mod", "sum", "rs", "c", "h", "cc", "cpp", "hpp", "java", "kt", "swift", "rb", "php", "lua", "zig",
+  "sh", "bash", "zsh", "fish", "ps1", "sql", "graphql", "proto",
+  "css", "scss", "sass", "less", "html", "htm", "svg", "xml", "xsl",
+  "csv", "tsv", "log", "diff", "patch", "lock", "nix", "tf", "hcl",
+  "vue", "svelte", "astro", "tex", "bib", "ipynb",
+  "pdf", "png", "jpg", "jpeg", "gif", "webp", "avif", "mp4", "webm", "wasm",
+]);
+const KNOWN_EXTENSIONLESS_FILES: ReadonlySet<string> = new Set([
+  "Makefile", "GNUmakefile", "Dockerfile", "Containerfile", "Justfile", "Procfile",
+  "Vagrantfile", "Gemfile", "Rakefile", "Brewfile", "Podfile", "Cartfile",
+  "LICENSE", "COPYING", "NOTICE", "CHANGELOG", "README", "AUTHORS", "CODEOWNERS", "TODO",
+  ".gitignore", ".gitattributes", ".dockerignore", ".editorconfig",
+  ".env", ".env.example", ".npmrc", ".nvmrc", ".prettierrc", ".eslintrc",
+]);
 export const HARD_WRAP_TOKEN_STOP_RE = /[\s<>"'`\u2500-\u257f]/u;
 export const HARD_WRAP_NEXT_BULLET_RE = /^(?:[\u2022\u25e6\u25aa\u25b8\u25cf\u2023\u2043]|[*+-](?:\s|$)|>\s|[\u2500-\u257f])/u;
 export const HARD_WRAP_CLOSING_TAIL_CHARS: ReadonlySet<string> = new Set([",", ";", ">", "\"", "'", "`", "!", "\u2026"]);
@@ -154,9 +186,12 @@ function resolveFileDestination(
   if (options?.realm && options.fileBrowserRealms?.includes(options.realm)) {
     const builtIn = buildBuiltInFileUrl(options.realm, target);
     if (builtIn) {
+      // Built-in `/file` routes and preview drawer navigate by line/range only;
+      // omit `col` from the bound file target so tooltips never promise column jumps.
+      const { col: _omittedCol, ...lineOnlyTarget } = target;
       return Object.freeze({
         url: builtIn,
-        file: Object.freeze({ ...target, realm: options.realm }),
+        file: Object.freeze({ ...lineOnlyTarget, realm: options.realm }),
       });
     }
   }
@@ -184,14 +219,14 @@ function parsePositiveLine(value: string): number | undefined {
   return Number.isSafeInteger(num) && num >= 1 && num <= 1_000_000 ? num : undefined;
 }
 
-function validateUnixPath(pathValue: string, allowSpaces = false): string | undefined {
-  if (pathValue.length < 3 || pathValue.length > MAX_LINK_CHARS) return undefined;
+function validateUnixPath(pathValue: string, allowSpaces = false, minSegments = 2): string | undefined {
+  if (pathValue.length < 2 || pathValue.length > MAX_LINK_CHARS) return undefined;
   if (!pathValue.startsWith("/") || pathValue.startsWith("//")) return undefined;
   if ((allowSpaces ? CONTROL_ONLY_RE : CONTROL_OR_SPACE_RE).test(pathValue) || pathValue.includes("\\")) return undefined;
   if (/[\u2500-\u257f]/u.test(pathValue)) return undefined;
   const normalized = pathValue.length > 1 ? pathValue.replace(/\/+$/u, "") : pathValue;
   const parts = normalized.split("/").slice(1);
-  if (parts.length < 2) return undefined;
+  if (parts.length < minSegments) return undefined;
   for (const part of parts) {
     if (part.length === 0 || part === "." || part === "..") return undefined;
   }
@@ -294,6 +329,138 @@ export function parseSafeFileUri(raw: string): FileLinkTarget | undefined {
 }
 
 /**
+ * Normalizes a pane working directory into a clean absolute Unix directory path
+ * (`/` or `/a/b`, no `..`/`.` segments, no control bytes or backslashes).
+ */
+export function normalizeAbsoluteDirPath(raw: string | undefined): string | undefined {
+  if (!raw || raw.length === 0 || raw.length > MAX_LINK_CHARS) return undefined;
+  if (!raw.startsWith("/") || raw.startsWith("//")) return undefined;
+  if (CONTROL_ONLY_RE.test(raw) || raw.includes("\\") || /[\u2500-\u257f]/u.test(raw)) return undefined;
+  const trimmed = raw.length > 1 ? raw.replace(/\/+$/u, "") : raw;
+  if (trimmed === "/") return "/";
+  const parts = trimmed.split("/").slice(1);
+  for (const part of parts) {
+    if (part.length === 0 || part === "." || part === "..") return undefined;
+  }
+  return trimmed;
+}
+
+/**
+ * Parses a conservative, agent-agnostic relative file or directory candidate
+ * (such as `docs/guide/spec.md`, `AGENTS.md`, `ui/src/app.ts:42`, `./notes.md`,
+ * `../README`, or `ui/src/`) against a validated `baseDir`.
+ * Rejects URLs, absolute paths, prose slash pairs (`and/or`, `ui/ux`),
+ * protocol versions (`HTTP/1.1`), numeric dates/ratios (`2026/12/06`, `17/17`),
+ * semvers (`v0.1.57`), domain names (`example.io`), and `..` root escapes.
+ */
+export function parseRelativePathCandidate(raw: string, baseDir: string): FileLinkTarget | undefined {
+  const cleanBase = normalizeAbsoluteDirPath(baseDir);
+  if (!cleanBase) return undefined;
+  if (raw.length === 0 || raw.length > MAX_LINK_CHARS) return undefined;
+  if (CONTROL_OR_SPACE_RE.test(raw) || raw.includes("\\") || /[\u2500-\u257f]/u.test(raw)) return undefined;
+  if (HTTP_SCHEME_PREFIX_RE.test(raw) || FILE_SCHEME_PREFIX_RE.test(raw)) return undefined;
+  if (raw.startsWith("/") || raw.startsWith("~") || raw.startsWith("-") || raw.includes("://") || raw.includes("@") || raw.includes("=")) {
+    return undefined;
+  }
+
+  let base = raw;
+  let line: number | undefined;
+  let endLine: number | undefined;
+  let col: number | undefined;
+
+  const hashIdx = base.indexOf("#");
+  if (hashIdx >= 0) {
+    const frag = base.slice(hashIdx + 1);
+    base = base.slice(0, hashIdx);
+    const rangeMatch = /^L([1-9]\d{0,6})(?:-L?([1-9]\d{0,6}))?$/i.exec(frag);
+    if (!rangeMatch) return undefined;
+    line = parsePositiveLine(rangeMatch[1]!);
+    const parsedEnd = rangeMatch[2] ? parsePositiveLine(rangeMatch[2]) : undefined;
+    if (line === undefined) return undefined;
+    if (parsedEnd !== undefined && parsedEnd > line) endLine = parsedEnd;
+  }
+
+  if (line === undefined) {
+    const colonMatch = /:([1-9]\d*)(?::([1-9]\d*))?$/.exec(base);
+    if (colonMatch) {
+      line = parsePositiveLine(colonMatch[1]!);
+      if (line === undefined) return undefined;
+      if (colonMatch[2] !== undefined) {
+        col = parsePositiveLine(colonMatch[2]);
+        if (col === undefined) return undefined;
+      }
+      base = base.slice(0, colonMatch.index);
+    }
+  }
+
+  if (base.length === 0 || base.includes(":") || base.includes("?") || base.includes("#")) return undefined;
+
+  const explicitRelative = base.startsWith("./") || base.startsWith("../");
+  const trailingSlash = base.endsWith("/");
+  if (trailingSlash && line !== undefined) return undefined;
+  const stripped = trailingSlash ? base.replace(/\/+$/u, "") : base;
+  if (stripped.length === 0) return undefined;
+  if (stripped.includes("//")) return undefined;
+  if (RELATIVE_NUMERIC_RATIO_RE.test(stripped) || RELATIVE_SEMVER_RE.test(stripped) || RELATIVE_PROTOCOL_VERSION_RE.test(stripped)) {
+    return undefined;
+  }
+
+  const rawParts = stripped.split("/");
+  if (rawParts.some((part) => part.length === 0)) return undefined;
+  const leaf = rawParts[rawParts.length - 1]!;
+
+  if (rawParts.length === 1) {
+    if (trailingSlash) {
+      if (leaf === "." || leaf === ".." || BARE_DOMAIN_SEGMENT_RE.test(leaf)) return undefined;
+      if (!/^[A-Za-z0-9._-]+$/.test(leaf) || !/[A-Za-z0-9]/.test(leaf)) return undefined;
+    } else if (!KNOWN_EXTENSIONLESS_FILES.has(leaf)) {
+      if (leaf.startsWith(".")) return undefined;
+      const extMatch = RELATIVE_EXT_RE.exec(leaf);
+      if (!extMatch || !KNOWN_SINGLE_FILE_EXTS.has(extMatch[1]!.toLowerCase())) return undefined;
+    }
+  } else {
+    // Reject bare dot-only chains like `./` or `../..` without a real target segment.
+    if (!rawParts.some((part) => part !== "." && part !== ".." && /[A-Za-z0-9]/u.test(part))) return undefined;
+    // Reject bare scheme-less web domains like `example.com/docs/app.ts`.
+    if (!explicitRelative && BARE_DOMAIN_SEGMENT_RE.test(rawParts[0]!)) return undefined;
+    if (!explicitRelative && !trailingSlash && line === undefined) {
+      // Avoid matching plain prose slash chains (e.g. `and/or`, `ui/ux`, `yes/no/maybe`)
+      // unless the leaf has an explicit file extension, is a known project filename,
+      // or a segment starts with a dot (e.g. `.github/workflows`, `dir/sub/..`).
+      const hasDotSegment = rawParts.some((part) => part.startsWith("."));
+      const hasExt = RELATIVE_EXT_RE.test(leaf);
+      if (!hasDotSegment && !hasExt && !KNOWN_EXTENSIONLESS_FILES.has(leaf)) {
+        return undefined;
+      }
+    }
+  }
+
+  const stack = cleanBase === "/" ? [] : cleanBase.split("/").slice(1);
+  for (const part of rawParts) {
+    if (part === ".") continue;
+    if (part === "..") {
+      if (stack.length === 0) return undefined;
+      stack.pop();
+      continue;
+    }
+    stack.push(part);
+  }
+  if (stack.length === 0) return undefined;
+
+  const resolved = `/${stack.join("/")}`;
+  const validPath = validateUnixPath(resolved, true, 1);
+  if (!validPath) return undefined;
+
+  return Object.freeze({
+    path: validPath,
+    ...(line !== undefined ? { line } : {}),
+    ...(endLine !== undefined ? { endLine } : {}),
+    ...(col !== undefined ? { col } : {}),
+    ...(trailingSlash ? { expectDir: true as const } : {}),
+  });
+}
+
+/**
  * Parses a literal absolute Unix file path candidate (e.g. `/dir/file.ts:42:5`
  * or `/dir/file.md#L10-L20`), requiring at least two clean path segments.
  */
@@ -369,6 +536,12 @@ export function trimLiteralUrlCandidate(candidate: string): string {
   while (value.length > 0) {
     const last = value[value.length - 1]!;
     if (SIMPLE_TRAILING_PUNCT.has(last)) {
+      // Preserve terminal dot-segments (`/.` and `/..`) so paths like `dir/sub/..`
+      // do not lose their parent-traversal dots before resolution.
+      if (last === "." && /(?:^|\/)\.\.?$/.test(value)) break;
+      // Preserve a closing quote that matches a leading quote so outer wrapper
+      // unwrapping removes both delimiters together.
+      if ((last === "'" || last === "\"") && value.length >= 2 && value[0] === last) break;
       value = value.slice(0, -1);
       continue;
     }
@@ -380,6 +553,50 @@ export function trimLiteralUrlCandidate(candidate: string): string {
     break;
   }
   return value;
+}
+
+const SYMMETRIC_TOKEN_WRAPPERS: ReadonlyArray<readonly [string, string]> = [
+  ["<", ">"],
+  ["(", ")"],
+  ["[", "]"],
+  ["{", "}"],
+  ["\"", "\""],
+  ["'", "'"],
+  ["`", "`"],
+];
+
+function normalizeCandidateToken(rawToken: string, trimInner = false): Readonly<{ text: string; leadOffset: number }> {
+  let value = rawToken;
+  let leadOffset = 0;
+  let changed = true;
+  while (changed && value.length > 0) {
+    changed = false;
+    for (const [open, close] of SYMMETRIC_TOKEN_WRAPPERS) {
+      if (value.length >= 2 && value.startsWith(open) && value.endsWith(close)) {
+        const inner = value.slice(1, -1);
+        if (trimInner) {
+          value = inner.trim();
+        } else {
+          value = inner;
+          leadOffset += 1;
+        }
+        changed = true;
+        break;
+      }
+    }
+    if (changed) continue;
+    const trimmed = trimLiteralUrlCandidate(value);
+    if (trimmed !== value) {
+      value = trimmed;
+      changed = true;
+    }
+  }
+  const strippedLead = stripLeadingOpenWrappers(value);
+  if (strippedLead !== value) {
+    leadOffset += value.length - strippedLead.length;
+    value = trimLiteralUrlCandidate(strippedLead);
+  }
+  return Object.freeze({ text: value, leadOffset });
 }
 
 /**
@@ -864,6 +1081,7 @@ function resolveLinkInLogicalText(
   row: number,
   col: number,
   options?: LinkResolveOptions,
+  allowRelative = true,
 ): ResolvedTerminalLink | undefined {
   if (logicalText.length === 0) return undefined;
 
@@ -934,6 +1152,7 @@ function resolveLinkInLogicalText(
   const overlapsReserved = (start: number, end: number): boolean =>
     urlSpans.some(([s, e]) => start < e && end > s) || fileSpans.some(([s, e]) => start < e && end > s);
 
+  const absPathSpans: Array<readonly [number, number]> = [];
   LITERAL_UNIX_PATH_RE.lastIndex = 0;
   while ((match = LITERAL_UNIX_PATH_RE.exec(logicalText)) !== null) {
     const rawStart = match.index;
@@ -942,8 +1161,9 @@ function resolveLinkInLogicalText(
     if (overlapsReserved(rawStart, rawEnd)) continue;
     if (rawStart > 0) {
       const prevChar = logicalText[rawStart - 1]!;
-      if (PRECEDING_PATH_WORD_RE.test(prevChar) || prevChar === "/") continue;
+      if (!ALLOWED_BEFORE_ABS_PATH_RE.test(prevChar)) continue;
     }
+    absPathSpans.push([rawStart, rawEnd]);
     if ((truncatedBefore && rawStart === 0) || (truncatedAfter && rawEnd === logicalText.length)) {
       continue;
     }
@@ -963,6 +1183,49 @@ function resolveLinkInLogicalText(
         source: "literal" as const,
         segments,
         file: dest.file,
+      });
+    }
+  }
+
+  const builtInRealm = options?.realm && REALM_NAME_RE.test(options.realm) && options.fileBrowserRealms?.includes(options.realm)
+    ? options.realm
+    : undefined;
+  const baseDir = allowRelative && builtInRealm ? normalizeAbsoluteDirPath(options?.panePath) : undefined;
+  if (!baseDir) return undefined;
+
+  const overlapsAnyReserved = (start: number, end: number): boolean =>
+    overlapsReserved(start, end) || absPathSpans.some(([s, e]) => start < e && end > s);
+
+  LITERAL_RELATIVE_TOKEN_RE.lastIndex = 0;
+  while ((match = LITERAL_RELATIVE_TOKEN_RE.exec(logicalText)) !== null) {
+    const tokenStart = match.index;
+    const rawToken = match[0];
+    const tokenEnd = tokenStart + rawToken.length;
+    if (overlapsAnyReserved(tokenStart, tokenEnd)) continue;
+    if ((truncatedBefore && tokenStart === 0) || (truncatedAfter && tokenEnd === logicalText.length)) {
+      continue;
+    }
+    const normalizedToken = normalizeCandidateToken(rawToken);
+    const trimmed = normalizedToken.text;
+    if (trimmed.length === 0) continue;
+    const matchStart = tokenStart + normalizedToken.leadOffset;
+    const matchEnd = matchStart + trimmed.length;
+    const file = parseRelativePathCandidate(trimmed, baseDir);
+    if (!file) continue;
+    const dest = resolveFileDestination(file, options);
+    if (!dest) continue;
+    const segments = buildSegments(matchStart, matchEnd, charRow, charStartCol, charEndCol);
+    if (segments.some((seg) => seg.row === row && col >= seg.startCol && col < seg.endCol)) {
+      return Object.freeze({
+        url: dest.url,
+        raw: formatFileLinkLabel(dest.file),
+        copyText: dest.file.path,
+        kind: "file" as const,
+        source: "literal" as const,
+        segments,
+        file: dest.file,
+        relative: true as const,
+        relativeText: trimmed,
       });
     }
   }
@@ -1086,6 +1349,7 @@ export function resolveLinkAt(
           row,
           col,
           options,
+          false,
         );
         if (stitchedResult) return stitchedResult;
       }
@@ -1106,35 +1370,9 @@ export function resolveLinkAt(
 }
 
 function unwrapSelectedCandidate(selectedText: string): string {
-  let candidate = selectedText.trim();
+  const candidate = selectedText.trim();
   if (candidate.length === 0 || candidate.length > MAX_LINK_CHARS + 16) return "";
-
-  const wrappers: ReadonlyArray<readonly [string, string]> = [
-    ["<", ">"],
-    ["(", ")"],
-    ["[", "]"],
-    ["{", "}"],
-    ["\"", "\""],
-    ["'", "'"],
-    ["`", "`"],
-  ];
-  let unwrapped = true;
-  while (unwrapped && candidate.length >= 2) {
-    unwrapped = false;
-    const trimmed = trimLiteralUrlCandidate(candidate);
-    if (trimmed !== candidate) {
-      candidate = trimmed;
-      unwrapped = true;
-    }
-    for (const [open, close] of wrappers) {
-      if (candidate.startsWith(open) && candidate.endsWith(close)) {
-        candidate = candidate.slice(1, -1).trim();
-        unwrapped = true;
-        break;
-      }
-    }
-  }
-  return trimLiteralUrlCandidate(candidate);
+  return normalizeCandidateToken(candidate, true).text.trim();
 }
 
 /**
@@ -1217,7 +1455,7 @@ export function resolveSingleSelectedUrl(selectedText: string): string | undefin
 export function resolveSingleSelectedLink(
   selectedText: string,
   options?: LinkResolveOptions,
-): Readonly<{ url: string; raw: string; copyText: string; kind: "url" | "file"; file?: FileLinkTarget }> | undefined {
+): Readonly<{ url: string; raw: string; copyText: string; kind: "url" | "file"; file?: FileLinkTarget; relative?: true; relativeText?: string }> | undefined {
   const unwrapped = unwrapHardWrappedLinkSelection(selectedText);
   const candidate = unwrapSelectedCandidate(unwrapped ?? selectedText);
   if (!candidate) return undefined;
@@ -1226,9 +1464,14 @@ export function resolveSingleSelectedLink(
     return Object.freeze({ url: safeHttp, raw: safeHttp, copyText: safeHttp, kind: "url" as const });
   }
   if (!hasFileLinkDestination(options)) return undefined;
-  const file = FILE_SCHEME_PREFIX_RE.test(candidate)
+  let relative = false;
+  let file = FILE_SCHEME_PREFIX_RE.test(candidate)
     ? parseSafeFileUri(candidate)
     : parseSafeUnixPathCandidate(candidate);
+  if (!file && options?.realm && REALM_NAME_RE.test(options.realm) && options.fileBrowserRealms?.includes(options.realm) && options.panePath) {
+    file = parseRelativePathCandidate(candidate, options.panePath);
+    if (file) relative = true;
+  }
   if (!file) return undefined;
   const dest = resolveFileDestination(file, options);
   if (!dest) return undefined;
@@ -1238,5 +1481,6 @@ export function resolveSingleSelectedLink(
     copyText: dest.file.path,
     kind: "file" as const,
     file: dest.file,
+    ...(relative ? { relative: true as const, relativeText: candidate } : {}),
   });
 }

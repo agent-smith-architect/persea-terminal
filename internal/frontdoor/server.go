@@ -223,6 +223,7 @@ type sessionView struct {
 	OutputActivity  int64               `json:"output_activity,omitempty"`
 	PaneCommand     string              `json:"pane_command,omitempty"`
 	PanePath        string              `json:"pane_path,omitempty"`
+	PanePathLossy   bool                `json:"pane_path_lossy,omitempty"`
 	AlternateScreen bool                `json:"alternate_screen,omitempty"`
 	Authority       proto.Authority     `json:"authority"`
 	Alias           string              `json:"alias,omitempty"`
@@ -891,6 +892,7 @@ func (s *Server) inventory(w http.ResponseWriter, r *http.Request) {
 					OutputActivity:   ss.OutputActivity,
 					PaneCommand:      ss.PaneCommand,
 					PanePath:         ss.PanePath,
+					PanePathLossy:    ss.PanePathLossy,
 					AlternateScreen:  ss.AlternateScreen,
 					Authority:        ss.Authority,
 					Role:             meta.Role,

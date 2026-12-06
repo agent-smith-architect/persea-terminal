@@ -4,6 +4,21 @@ Notable user-facing changes are recorded here. Releases use [Semantic Versioning
 
 ## Unreleased
 
+## 0.1.59 — 2026-12-06
+
+### Added
+
+- **Stat-verified relative file paths in terminal output (`terminal_links.ts`, `terminal_links_stat.ts`, `unified_terminal_page.ts`, `unified_pane_controller.ts`, `terminal_reader_split.ts`, `file_preview_drawer.ts`, `workspace_page.ts`, `app.ts`, `internal/broker/`, `internal/frontdoor/`, `internal/proto/`):**
+  - Added conservative, agent-agnostic relative file and directory link resolution (e.g. `docs/guide/spec.md`, `AGENTS.md`, `Makefile`, `.gitignore`, `ui/src/app.ts:42`, `ui/src/app.ts#L10-L20`, `src/`, `./notes.md`, `../README`) resolved against the pane's verified lossless working directory (`pane_path` from `/api/inventory`, excluding lossy sanitized paths via `pane_path_lossy`) and verified on demand against `/api/files/stat` via a bounded single-flight LRU `RelativeFileStatVerifier` (with priority queueing for explicit clicks/taps ahead of 90 ms debounced modifier-hovers, short hit/miss TTLs, non-caching on 429/5xx, directory-intent matching on trailing `/`, and non-stranding cancellation on `clear()`).
+  - Enforced strict link precedence (`OSC 8 > HTTP(S) URL > file:// URI > absolute Unix path > relative path`, including direct cell-level OSC 8 resolution on live, scrollback, Reader Split, and Frozen Select surfaces without requiring prior hover), verified handle-to-incarnation binding before enabling relative-link resolution, aged-base working-directory refresh on explicit click/tap (so `cd` between directories with matching filenames opens the current directory's file), and shared monotonic drawer activation fencing across workspace panes.
+
+### Fixed
+
+- **Instant device-local copy & streamlined clipboard feedback (`snippet_client.ts`, `unified_terminal_page.ts`):**
+  - Decoupled OSC 52 device-local clipboard writes (microtask-coalesced `drainLocalOSC`) from the 750 ms server-coalesced `PUT /api/snippets/osc52` sync while preserving exact revisioned `clipboardHandoff` reconciliation on gesture-refused devices, manual acknowledgement during in-flight PUTs, and `AbortController` lifetime enforcement across `dispose()`.
+  - Restricted automatic OSC 52 clipboard writes to live output on currently presented panes so historical replay bytes and Warm/Undo-parked panes cannot overwrite the operator's device clipboard.
+  - Delivered immediate `t = 0 ms` `"Copied"` confirmation and contextual toolbar state on `Cmd+C`, `Ctrl+Shift+C`, helper-textarea copies, and toolbar/Reader Split copy actions (with a synchronous fallback when `navigator.clipboard` is unavailable and strict single-pane ownership across multi-pane workspaces), silencing the delayed secondary `"Shared clipboard updated"` toast on background sync success while preserving honest error/outage/unsupported-character notices.
+
 ## 0.1.58 — 2026-12-06
 
 ### Fixed

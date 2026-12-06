@@ -20,6 +20,7 @@ const assert = {
 import {
   OSC_SNIPPET_ID,
   SnippetService,
+  classifySnippetBody,
   deviceOrigin,
   isStorableSnippetBody,
   OSC_BASE64_MAX_CHARS,
@@ -220,10 +221,15 @@ class Harness {
   snapshots: SnippetSnapshot[] = [];
   clipboardWrites: string[] = [];
   clipboardRefuses = false;
+  clipboardGate: (() => Promise<void>) | undefined;
+  csrfGate: (() => Promise<void>) | undefined;
 
   service = new SnippetService({
     fetch: (input, init) => this.fetch(input, init),
-    csrf: () => "csrf-token",
+    csrf: async () => {
+      if (this.csrfGate) await this.csrfGate();
+      return "csrf-token";
+    },
     origin: "phone",
     clipboard: { writeText: (text) => this.write(text) },
     pollIntervalMs: 1_000,
@@ -245,6 +251,7 @@ class Harness {
   }
 
   private async write(text: string): Promise<void> {
+    if (this.clipboardGate) await this.clipboardGate();
     if (this.clipboardRefuses) throw new Error("refused");
     this.clipboardWrites.push(text);
   }
@@ -484,13 +491,29 @@ blocks.push(async () => {
   assert.equal(harness.service.snapshot().clipboardHandoff?.body, "second", "a refused clipboard write must ask for a tap for THAT body");
   assert.equal(harness.calls.filter((call) => call.method === "PUT").length, 2, "the second window must publish once");
 
-  // A refused PUT publishes nothing to the clipboard either.
+  // A refused PUT still delivered the OSC 52 value to the local device
+  // immediately (without waiting for or being blocked by server sync), clears
+  // any earlier hand-off, and triggers no duplicate write or bogus hand-off
+  // when the PUT returns 412.
   harness.clipboardRefuses = false;
   harness.reply(() => Promise.resolve(json(412, { id: OSC_SNIPPET_ID, revision: 4 })));
   harness.service.publishOSC("third");
+  await settle();
+  assert.equal(harness.clipboardWrites.join(","), "value-29,third", "device clipboard receives OSC 52 immediately before server PUT");
+  assert.equal(harness.service.snapshot().clipboardHandoff, undefined, "successful local OSC 52 write retires stale hand-off immediately");
   harness.fire(750);
   await settle();
-  assert.equal(harness.clipboardWrites.length, 1, "a refused OSC upsert must not touch the system clipboard");
+  assert.equal(harness.clipboardWrites.join(","), "value-29,third", "a refused OSC upsert must not touch the system clipboard a second time");
+  assert.equal(harness.service.snapshot().clipboardHandoff, undefined, "a refused OSC upsert must not raise a hand-off");
+
+  // When both device clipboard AND server PUT refuse, no hand-off is published
+  // pointing to an uncommitted revision.
+  harness.clipboardRefuses = true;
+  harness.reply(() => Promise.resolve(json(412, { id: OSC_SNIPPET_ID, revision: 4 })));
+  harness.service.publishOSC("fourth");
+  harness.fire(750);
+  await settle();
+  assert.equal(harness.service.snapshot().clipboardHandoff, undefined, "a refused OSC upsert must not publish a hand-off even when local clipboard refuses");
 });
 
 // --- a disposed service is inert ---------------------------------------------
@@ -576,18 +599,26 @@ blocks.push(async () => {
 // --- clipboard-publication-owner: OSC publication has ONE serialized owner ------------------------
 
 blocks.push(async () => {
+  // OSC 52 writes to the device-local clipboard immediately (microtask-coalesced)
+  // without waiting for the 750ms server quiescence timer or PUT settlement,
+  // while server publication stays strictly serialized and coalesced.
   const harness = new Harness();
   const first = deferred();
   harness.reply(() => first.promise);
   harness.service.publishOSC("old");
+  await settle();
+  assert.equal(harness.clipboardWrites.join(","), "old", "device clipboard must receive OSC 52 immediately before 750ms window");
+  assert.equal(harness.calls.length, 0, "server PUT must still wait for the 750ms quiescence window");
   harness.fire(750);
   await settle();
   assert.equal(harness.calls.length, 1, "clipboard-publication-owner: the first PUT is in flight");
 
-  // Every later value while that PUT is unresolved collapses to the newest.
+  // Every later value while that PUT is unresolved collapses to the newest for
+  // both device-local microtask delivery and the next serialized server PUT.
   for (let index = 0; index < 30; index += 1) harness.service.publishOSC(`flood-${index}`);
   harness.service.publishOSC("new");
   await settle();
+  assert.equal(harness.clipboardWrites.join(","), "old,new", "device clipboard coalesces synchronous burst to latest value immediately");
   assert.equal(harness.calls.length, 1, "an older in-flight OSC PUT was allowed a concurrent newer PUT");
   assert.equal(harness.timers.filter((timer) => timer.ms === 750).length, 0, "clipboard-publication-owner: no window is armed while a PUT is unresolved");
 
@@ -600,18 +631,22 @@ blocks.push(async () => {
   const puts = harness.calls.filter((call) => call.method === "PUT");
   assert.equal(puts.length, 2, "clipboard-publication-owner: the survivor publishes once, after settlement");
   assert.equal(JSON.parse(String(puts[1].body)).body, "new", "an older in-flight OSC PUT completed after and overwrote the latest value");
-  assert.equal(harness.clipboardWrites.join(","), "old,new", "clipboard-publication-owner: the device clipboard is written in publication order");
+  assert.equal(harness.clipboardWrites.join(","), "old,new", "settled PUTs must not overwrite device clipboard with duplicate or older values");
 });
 
 blocks.push(async () => {
-  // A refused PUT must not swallow the newer value that arrived during it.
+  // A refused PUT must not block immediate device-local delivery or swallow the newer value.
   const harness = new Harness();
   const first = deferred();
   harness.reply(() => first.promise);
   harness.service.publishOSC("old");
+  await settle();
+  assert.equal(harness.clipboardWrites.join(","), "old", "device clipboard receives value even if server PUT later fails");
   harness.fire(750);
   await settle();
   harness.service.publishOSC("newer");
+  await settle();
+  assert.equal(harness.clipboardWrites.join(","), "old,newer", "newer OSC 52 updates device clipboard immediately");
   first.resolve(json(503, {}));
   await settle();
   await settle();
@@ -620,7 +655,7 @@ blocks.push(async () => {
   const puts = harness.calls.filter((call) => call.method === "PUT");
   assert.equal(puts.length, 2, "clipboard-publication-owner: a refusal does not strand the newest pending value");
   assert.equal(JSON.parse(String(puts[1].body)).body, "newer", "clipboard-publication-owner: the value published after a refusal is the newest one");
-  assert.equal(harness.clipboardWrites.join(","), "newer", "clipboard-publication-owner: a refused PUT writes no clipboard");
+  assert.equal(harness.clipboardWrites.join(","), "old,newer", "settled PUT must not duplicate already-delivered device clipboard write");
 });
 
 blocks.push(async () => {
@@ -700,6 +735,94 @@ blocks.push(async () => {
     await settle();
     await settle();
     assert.equal(harness.service.snapshot().clipboardHandoff, undefined, "clipboard-device-handoff: a later successful write clears the hand-off");
+  }
+
+  // A slow local clipboard rejection that settles AFTER the server PUT still
+  // publishes the exact revisioned hand-off (no race between writeText and PUT).
+  {
+    const harness = new Harness();
+    let releaseGate!: () => void;
+    const gatePromise = new Promise<void>((resolve) => { releaseGate = resolve; });
+    harness.clipboardGate = () => gatePromise;
+    harness.clipboardRefuses = true;
+    harness.reply(() => Promise.resolve(json(200, wire({ id: OSC_SNIPPET_ID, kind: "clip", body: "late-reject", revision: 9 }))));
+    harness.service.publishOSC("late-reject");
+    harness.fire(750);
+    await settle();
+    await settle();
+    assert.equal(harness.service.snapshot().clipboardHandoff, undefined, "hand-off waits while local writeText is still pending");
+    releaseGate();
+    await settle();
+    await settle();
+    assert.equal(harness.service.snapshot().clipboardHandoff?.body, "late-reject", "slow local clipboard rejection after PUT still raises hand-off");
+    assert.equal(harness.service.snapshot().clipboardHandoff?.revision, 9, "hand-off carries the committed server revision");
+  }
+
+  // Committed fallback retention: A's local write fails, B arrives while A's
+  // PUT is in flight (and also fails locally), A commits rev 1, then B's PUT
+  // fails with 503. The committed A revision must NOT be dropped.
+  {
+    const harness = new Harness();
+    harness.clipboardRefuses = true;
+    const putA = deferred();
+    harness.reply(() => putA.promise);
+    harness.service.publishOSC("A");
+    await settle();
+    harness.fire(750);
+    await settle();
+    harness.service.publishOSC("B");
+    await settle();
+    putA.resolve(json(200, wire({ id: OSC_SNIPPET_ID, kind: "clip", body: "A", revision: 1 })));
+    await settle();
+    await settle();
+    assert.equal(harness.service.snapshot().clipboardHandoff?.body, "A", "committed A must raise hand-off even when B arrived in-flight");
+    assert.equal(harness.service.snapshot().clipboardHandoff?.revision, 1, "committed A carries exact revision 1");
+    harness.reply(() => Promise.resolve(json(503, {})));
+    harness.fire(750);
+    await settle();
+    await settle();
+    assert.equal(harness.service.snapshot().clipboardHandoff?.body, "A", "failed B PUT must not lose committed A hand-off");
+  }
+
+  // Manual copy during an in-flight OSC PUT suppresses a redundant hand-off.
+  {
+    const harness = new Harness();
+    harness.clipboardRefuses = true;
+    const putA = deferred();
+    harness.reply(() => putA.promise);
+    harness.service.publishOSC("manual-ack");
+    await settle();
+    harness.fire(750);
+    await settle();
+    harness.service.acknowledgeClipboard("manual-ack");
+    putA.resolve(json(200, wire({ id: OSC_SNIPPET_ID, kind: "clip", body: "manual-ack", revision: 4 })));
+    await settle();
+    await settle();
+    assert.equal(harness.service.snapshot().clipboardHandoff, undefined, "manual acknowledgement during in-flight PUT must prevent redundant hand-off");
+  }
+
+  // Disposing while CSRF acquisition is pending must never dispatch a PUT.
+  {
+    const harness = new Harness();
+    let releaseCsrf!: () => void;
+    const csrfPromise = new Promise<void>((resolve) => { releaseCsrf = resolve; });
+    harness.csrfGate = () => csrfPromise;
+    harness.service.publishOSC("no-post-dispose-put");
+    harness.fire(750);
+    await settle();
+    harness.service.dispose();
+    releaseCsrf();
+    await settle();
+    await settle();
+    assert.equal(harness.calls.filter((call) => call.method === "PUT").length, 0, "disposed service must never dispatch PUT after pending CSRF resolves");
+  }
+
+  // classifySnippetBody distinguishes oversize from unsupported control/U+FFFD runes.
+  {
+    assert.equal(classifySnippetBody(""), "empty");
+    assert.equal(classifySnippetBody("x".repeat(17_000)), "too_large");
+    assert.equal(classifySnippetBody("bad\ufffdtext"), "unsupported");
+    assert.equal(classifySnippetBody("hello\tworld\n"), "ok");
   }
 
   // A disposed service acknowledges nothing.

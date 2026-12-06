@@ -109,6 +109,7 @@ type Session struct {
 	OutputActivity  int64                `json:"output_activity,omitempty"`
 	PaneCommand     string               `json:"pane_command,omitempty"`
 	PanePath        string               `json:"pane_path,omitempty"`
+	PanePathLossy   bool                 `json:"pane_path_lossy,omitempty"`
 	AlternateScreen bool                 `json:"alternate_screen,omitempty"`
 	Unified         *UnifiedSessionState `json:"unified,omitempty"`
 }

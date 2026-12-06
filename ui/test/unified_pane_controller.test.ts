@@ -242,6 +242,8 @@ const beta = dashboardSession("beta", "scope-b");
   const page = {
     openTransport: () => {},
     transportClosed: () => {},
+    abortPanePathRefresh: () => {},
+    setPanePath: () => {},
     updateHostPolicy: (next: Readonly<{ loadWorkspaces?: unknown; watchReadOnly?: unknown }>) => {
       pageCalls.push(`policy:ws=${next.loadWorkspaces ? "yes" : "no"}:watch=${next.watchReadOnly ? "yes" : "no"}`);
     },

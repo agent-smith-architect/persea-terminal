@@ -20,7 +20,7 @@ import { installTapFeedback } from "./tap_feedback";
 import { boundedFetch, RequestTimeoutError } from "./bounded_fetch";
 import "./workspace_page.css";
 import { csrfTokenOrRefresh, refreshCSRFToken } from "./csrf_refresh";
-import { authorityFromDraftScope, filterSessionList, resolveDraftScope, unifiedBlockedMessage, unifiedTerminalURL, type DashboardInventory, type DashboardSession, type HistoryChoice } from "./dashboard";
+import { authorityFromDraftScope, filterSessionList, resolvablePanePath, resolveDraftScope, unifiedBlockedMessage, unifiedTerminalURL, type DashboardInventory, type DashboardSession, type HistoryChoice } from "./dashboard";
 import { outputFreshness, type OutputFreshness } from "./session_switcher";
 import { ADOPTION_HISTORY_ROWS, readScrollbackRows, readTerminalScrollbackRows } from "./scrollback_preferences";
 import { stageSessionAttachment } from "./image_staging_client";
@@ -1806,6 +1806,9 @@ export class WorkspacePage {
         handoff.controller.reparentTo(cell.mount, true);
         handoff.controller.setHostPolicy(this.paneHostPolicy(pane), snapshot.generation);
         handoff.controller.updateProjectionDetail(handoff.identity.incarnationKey, pane.projectionDetail);
+        if (resolvedA.kind === "resolved") {
+          handoff.controller.updatePanePath(handoff.identity.incarnationKey, resolvablePanePath(resolvedA.session), snapshot.readOrder);
+        }
         if (pane.live) {
           pane.committedIncarnation = handoff.identity.incarnationKey;
           cell.setRetainedSurface(true);
@@ -2307,6 +2310,7 @@ export class WorkspacePage {
       const resolved = resolveLeaf(current, identity.selector);
       if (resolved.kind !== "resolved" || resolved.identity.incarnationKey !== identity.incarnationKey) continue;
       controller.updateProjectionDetail(identity.incarnationKey, resolved.session.unified?.state === "open" ? resolved.session.unified.detail : undefined);
+      controller.updatePanePath(identity.incarnationKey, resolvablePanePath(resolved.session), current.readOrder);
     }
     this.renderPanePicker();
     this.renderWorkspaceStrip();
@@ -3031,6 +3035,16 @@ export class WorkspacePage {
 
   private resumePooledPane(pane: PaneRuntime, parkedAt?: number, batchReadAfter?: () => number): void {
     if (!pane.controller) return;
+    const latestSnapshot = this.inventory.latest();
+    if (pane.identity && latestSnapshot) {
+      const latestResolved = resolveLeaf(latestSnapshot, pane.identity.selector);
+      if (latestResolved.kind === "resolved" && latestResolved.identity.incarnationKey === pane.identity.incarnationKey) {
+        const detail = latestResolved.session.unified?.state === "open" ? latestResolved.session.unified.detail : undefined;
+        pane.projectionDetail = detail;
+        pane.controller.updateProjectionDetail(pane.identity.incarnationKey, detail);
+        pane.controller.updatePanePath(pane.identity.incarnationKey, resolvablePanePath(latestResolved.session), latestSnapshot.readOrder);
+      }
+    }
     pane.controller.setPresented(true);
     if (!pane.controller.isSuspended()) {
       if (pane.live) {
@@ -3722,7 +3736,8 @@ export class WorkspacePage {
       },
       onHandleConsumed: (handle: string, generation: number) => this.inventory.markHandleConsumed(handle, generation),
       ...(this.fileBrowserRealms.length > 0 ? {
-        onOpenFile: (target: FileLinkTarget, anchor?: Readonly<{ clientX?: number }>) => this.openFileInDrawer(pane, target, anchor),
+        beginFileActivation: () => this.ensureFileDrawer()?.beginActivation() ?? 0,
+        onOpenFile: (target: FileLinkTarget, anchor?: Readonly<{ clientX?: number; activationToken?: number }>) => this.openFileInDrawer(pane, target, anchor),
       } : {}),
       // No single-terminal reload key, URL writer, watchReadOnly, or Workspaces
       // switcher tab: the workspace header owns navigation and reload re-resolves.
@@ -3863,6 +3878,7 @@ export class WorkspacePage {
       ...(initialCSRF !== undefined ? { initialCSRF } : {}),
       incarnationKey: identity.incarnationKey,
       initialIdentity: identity,
+      identityVerified: true,
       initialSnapshotGeneration: resolution.snapshotGeneration,
       sessionName: session.name,
       snippets: this.snippets,
@@ -3873,8 +3889,11 @@ export class WorkspacePage {
       ...(this.filePreviewUrl ? { filePreviewUrl: this.filePreviewUrl } : {}),
       ...(this.fileBrowserRealms.length > 0 ? { fileBrowserRealms: this.fileBrowserRealms } : {}),
       paneRealm: session.realm,
+      ...(resolvablePanePath(session) ? { panePath: resolvablePanePath(session) } : {}),
+      panePathKnown: true,
       ...(this.fileBrowserRealms.length > 0 ? {
-        onOpenFile: (target: FileLinkTarget, anchor?: Readonly<{ clientX?: number }>) => this.openFileInDrawer(pane, target, anchor),
+        beginFileActivation: () => this.ensureFileDrawer()?.beginActivation() ?? 0,
+        onOpenFile: (target: FileLinkTarget, anchor?: Readonly<{ clientX?: number; activationToken?: number }>) => this.openFileInDrawer(pane, target, anchor),
       } : {}),
       ...(session.canStageImages ? { stageImage: (file: File, signal: AbortSignal) => stageSessionAttachment(session.realm, file, signal) } : {}),
       stageImageForRealm: (realm: string, file: File, signal: AbortSignal) => stageSessionAttachment(realm, file, signal),
@@ -5396,7 +5415,7 @@ export class WorkspacePage {
   private openFileInDrawer(
     pane: PaneRuntime,
     target: FileLinkTarget,
-    anchor?: Readonly<{ clientX?: number }>,
+    anchor?: Readonly<{ clientX?: number; activationToken?: number }>,
   ): boolean {
     if (!target.realm || !this.fileBrowserRealms.includes(target.realm)) return false;
     const drawer = this.ensureFileDrawer();
@@ -5412,7 +5431,10 @@ export class WorkspacePage {
       path: target.path,
       ...(target.line !== undefined ? { line: target.line } : {}),
       ...(target.endLine !== undefined ? { endLine: target.endLine } : {}),
-    }, { preferredSide });
+    }, {
+      preferredSide,
+      ...(anchor?.activationToken !== undefined ? { activationToken: anchor.activationToken } : {}),
+    });
     return true;
   }
 

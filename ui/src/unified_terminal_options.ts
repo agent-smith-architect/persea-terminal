@@ -141,9 +141,24 @@ export type UnifiedTerminalPageOptions = Readonly<{
   fileBrowserRealms?: readonly string[];
   // Fallback realm name when composerStorageScope is absent (tests/mock panes).
   paneRealm?: string;
+  // Active pane working directory (from `/api/inventory` `pane_path`) used to
+  // resolve relative file path candidates when built-in file browser is enabled.
+  panePath?: string;
+  // True when the mount already received an authoritative panePath reading (even
+  // if absent), preventing redundant per-pane inventory probes on initial COMMIT.
+  panePathKnown?: boolean;
+  // Passive exact-incarnation working-directory lookup used on cold verified
+  // single-pane arrival or explicit click fallback.
+  refreshPanePath?(signal: AbortSignal): Promise<
+    Readonly<{ status: "ok"; panePath: string | undefined } | { status: "missing" } | { status: "error" }>
+  >;
+  // Claims a shared monotonic activation slot on the host file preview drawer
+  // before async relative-link verification so a late completion cannot clobber
+  // a newer open/close from another pane or gesture.
+  beginFileActivation?(): number;
   // Optional in-place file preview drawer opener supplied by the document host
   // (Single Terminal or Workspace). Returning true handles the click in-place.
-  onOpenFile?(target: FileLinkTarget, anchor?: Readonly<{ clientX?: number }>): boolean;
+  onOpenFile?(target: FileLinkTarget, anchor?: Readonly<{ clientX?: number; activationToken?: number }>): boolean;
   // Optional toggle for opening the document host's file browser drawer on the
   // active realm (used by the Single Terminal toolbar button).
   onBrowseFiles?(realm: string): void;

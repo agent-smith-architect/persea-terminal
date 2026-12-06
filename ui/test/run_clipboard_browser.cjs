@@ -411,6 +411,41 @@ async function main(){
           assert(!await terminal.locator('.attachment-page__composer-clear').isVisible(),"Empty draft hides clear button");
           await terminal.locator('.attachment-page__composer-close').click();
         });
+        if(width===1280)await check("keyboard copy and OSC 52 land on device clipboard immediately without waiting for server sync",async()=>{
+          activePage=terminal;
+          await control({snippetMutationDelayMs:1000});
+          try{
+            const beforeWrites=await terminal.evaluate(()=>window.__clipboardMock.writes.length);
+            await control({writeLive:"\r\nINSTANT_COPY_TOKEN_42\r\n"});
+            await until(async()=>await terminal.evaluate(()=>Boolean(document.querySelector(".xterm-rows")?.textContent?.includes("INSTANT_COPY_TOKEN_42"))),"instant copy token rendered");
+            const pt=await terminal.evaluate(()=>{const rows=[...document.querySelectorAll(".xterm-rows > div")];const hit=rows.find(r=>(r.textContent||"").includes("INSTANT_COPY_TOKEN_42"));if(!hit)return null;const b=hit.getBoundingClientRect();return {x:b.left+40,y:b.top+b.height/2};});
+            assert(pt,"expected rendered INSTANT_COPY_TOKEN_42 row");
+            await terminal.mouse.dblclick(pt.x,pt.y);await pause(60);
+            const copyStart=Date.now();
+            await terminal.keyboard.press("Control+Shift+C");
+            await until(async()=>await terminal.evaluate((prev)=>window.__clipboardMock.writes.slice(prev).some(w=>w.text==="INSTANT_COPY_TOKEN_42"),beforeWrites),"Ctrl+Shift+C writes device clipboard immediately");
+            const copyElapsedMs=Date.now()-copyStart;
+            assert(copyElapsedMs<500,`Ctrl+Shift+C took ${copyElapsedMs}ms (must not wait for 1000ms server delay)`);
+            const fastCopy=await terminal.evaluate((prev)=>({writes:window.__clipboardMock.writes.slice(prev),toastHidden:document.querySelector(".persea-unified-toast")?.hidden,toastText:document.querySelector(".persea-unified-toast")?.textContent||"",pasteState:document.querySelector(".persea-unified-toolbar-paste")?.dataset.pasteState||""}),beforeWrites);
+            assert(!fastCopy.toastHidden&&fastCopy.toastText==="Copied"&&fastCopy.pasteState==="copied",`Ctrl+Shift+C must confirm immediately without waiting for server: ${JSON.stringify(fastCopy)}`);
+            await until(async()=>(await get("/api/snippets")).items.some(i=>i.body==="INSTANT_COPY_TOKEN_42"),"background POST must persist Ctrl+Shift+C copy on server");
+            const afterServer=await terminal.evaluate(()=>({toastHidden:document.querySelector(".persea-unified-toast")?.hidden,toastText:document.querySelector(".persea-unified-toast")?.textContent||""}));
+            assert(!/shared clipboard updated/i.test(afterServer.toastText),`Successful background sync must not pop a delayed shared-clipboard toast: ${JSON.stringify(afterServer)}`);
+
+            const beforeOsc=await terminal.evaluate(()=>window.__clipboardMock.writes.length);
+            const oscPayload=Buffer.from("OSC52_INSTANT_99").toString("base64");
+            const oscStart=Date.now();
+            await control({writeLive:`\x1b]52;c;${oscPayload}\x07`});
+            await until(async()=>await terminal.evaluate((prev)=>window.__clipboardMock.writes.slice(prev).some(w=>w.text==="OSC52_INSTANT_99"),beforeOsc),"OSC 52 writes device clipboard immediately");
+            const oscElapsedMs=Date.now()-oscStart;
+            assert(oscElapsedMs<500,`OSC 52 took ${oscElapsedMs}ms (must beat 750ms quiescence + 1000ms server delay)`);
+            await until(async()=>(await get("/api/snippets")).items.some(i=>i.body==="OSC52_INSTANT_99"),"background OSC 52 PUT must still persist on server");
+            await terminal.mouse.click(pt.x,pt.y);
+            await until(async()=>await terminal.evaluate(()=>document.querySelector(".persea-unified-toolbar-paste")?.dataset.pasteState==="paste"),"paste slot returns to paste after clearing selection");
+          }finally{
+            await control({snippetMutationDelayMs:0});
+          }
+        });
         await check("disconnect invalidates an already open row Paste action",async()=>{
           const beforeDisconnect=(await inputs()).length;
           await openTerminal();

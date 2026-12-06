@@ -126,20 +126,29 @@ export type SnippetOutcome =
 // --- Pure helpers (unit-pinned) ---------------------------------------------
 
 /**
+ * Classifies whether a body satisfies the server's closed storage grammar:
+ * 1…16 KiB of valid UTF-8 whose only control runes are \n and \t (no U+FFFD).
+ */
+export function classifySnippetBody(body: string): "ok" | "empty" | "too_large" | "unsupported" {
+  const bytes = new TextEncoder().encode(body).length;
+  if (bytes === 0) return "empty";
+  if (bytes > SNIPPET_BODY_MAX_BYTES) return "too_large";
+  for (const character of body) {
+    const code = character.codePointAt(0) ?? 0;
+    if (code === 0x0a || code === 0x09) continue;
+    if (code < 0x20 || (code >= 0x7f && code <= 0x9f) || code === 0xfffd) return "unsupported";
+  }
+  return "ok";
+}
+
+/**
  * Whether a body is storable at all: the server's closed grammar is 1…16 KiB
  * of valid UTF-8 whose only control runes are \n and \t. A body outside it
  * can only ever produce a 400, so the client never spends a request on one —
  * and it never rewrites the operator's (or the pane's) bytes to make it fit.
  */
 export function isStorableSnippetBody(body: string): boolean {
-  const bytes = new TextEncoder().encode(body).length;
-  if (bytes === 0 || bytes > SNIPPET_BODY_MAX_BYTES) return false;
-  for (const character of body) {
-    const code = character.codePointAt(0) ?? 0;
-    if (code === 0x0a || code === 0x09) continue;
-    if (code < 0x20 || (code >= 0x7f && code <= 0x9f) || code === 0xfffd) return false;
-  }
-  return true;
+  return classifySnippetBody(body) === "ok";
 }
 
 /** A label the server accepts, derived from a body's first visible line. */
@@ -355,7 +364,7 @@ type Timer = ReturnType<typeof setTimeout>;
 export type SnippetServiceOptions = Readonly<{
   document?: Document;
   fetch?: (input: string, init: RequestInit) => Promise<Response>;
-  csrf?: () => string;
+  csrf?: () => string | Promise<string>;
   clipboard?: Readonly<{ writeText(text: string): Promise<void> }> | undefined;
   origin?: string;
   pollIntervalMs?: number;
@@ -370,8 +379,17 @@ export class SnippetService implements SnippetServicePort {
   private live = 0;
   private pollTimer: Timer | undefined;
   private inFlight: Promise<void> | undefined;
-  private pendingOSC: string | undefined;
+  private pendingOSC: Readonly<{ body: string; serial: number }> | undefined;
   private oscTimer: Timer | undefined;
+  private pendingLocalOSC: Readonly<{ body: string; serial: number }> | undefined;
+  private localOSCScheduled = false;
+  private localOSCInFlight = false;
+  private localOSCSerial = 0;
+  private lastLocalOSCSuccessSerial = 0;
+  private localOSCOutcome: Readonly<{ serial: number; ok: boolean }> | undefined;
+  private lastCommittedOSC: Readonly<{ serial: number; body: string; revision: number }> | undefined;
+  private acknowledgedOSC: Readonly<{ body: string; serial: number }> | undefined;
+  private readonly lifetimeAbort = new AbortController();
   private disposed = false;
   private readonly counters = { polls: 0, requests: 0, oscPuts: 0, oscCoalesced: 0, concurrentPolls: 0, reconcilingReads: 0 };
   /** the single owner of OSC publication. At most one PUT is ever live. */
@@ -569,17 +587,88 @@ export class SnippetService implements SnippetServicePort {
   }
 
   /**
-   * The device-local OSC 52 coalescer. Only the LATEST pending value is kept,
-   * and it is published once the bounded window since the first pending value
-   * elapses — so a pane (or six, across two profiles) flooding OSC writes
-   * spends at most one request per window and the store keeps exactly one
-   * record, updated in place.
+   * Handles an incoming OSC 52 clipboard write:
+   * - Writes to the device-local clipboard immediately (microtask-coalesced so
+   *   synchronous bursts settle in a single write with zero server/timer delay).
+   * - Independently coalesces the shared-clipboard `PUT /api/snippets/osc52`
+   *   sync on the bounded `oscQuiescenceMs` window so a flooding pane spends at
+   *   most one HTTP request per window.
    */
   publishOSC(body: string): void {
     if (this.disposed || !isStorableSnippetBody(body)) return;
+    const serial = ++this.localOSCSerial;
+    const item = Object.freeze({ body, serial });
+    this.pendingLocalOSC = item;
+    this.scheduleLocalOSC();
     if (this.pendingOSC !== undefined) this.counters.oscCoalesced += 1;
-    this.pendingOSC = body;
+    this.pendingOSC = item;
     this.armOSC();
+  }
+
+  private scheduleLocalOSC(): void {
+    if (this.disposed || !this.clipboard || this.localOSCScheduled || this.localOSCInFlight) return;
+    this.localOSCScheduled = true;
+    queueMicrotask(() => {
+      this.localOSCScheduled = false;
+      void this.drainLocalOSC();
+    });
+  }
+
+  private async drainLocalOSC(): Promise<void> {
+    if (this.disposed || !this.clipboard || this.localOSCInFlight) return;
+    const item = this.pendingLocalOSC;
+    this.pendingLocalOSC = undefined;
+    if (item === undefined) return;
+    this.localOSCInFlight = true;
+    try {
+      await this.clipboard.writeText(item.body);
+      if (!this.disposed) {
+        if (item.serial > this.lastLocalOSCSuccessSerial) {
+          this.lastLocalOSCSuccessSerial = item.serial;
+        }
+        if (this.localOSCOutcome === undefined || item.serial >= this.localOSCOutcome.serial) {
+          this.localOSCOutcome = Object.freeze({ serial: item.serial, ok: true });
+        }
+      }
+    } catch {
+      if (!this.disposed && (this.localOSCOutcome === undefined || item.serial >= this.localOSCOutcome.serial)) {
+        this.localOSCOutcome = Object.freeze({ serial: item.serial, ok: false });
+      }
+    } finally {
+      this.localOSCInFlight = false;
+    }
+    if (!this.disposed) {
+      this.reconcileOSCHandoff();
+      if (this.pendingLocalOSC !== undefined) this.scheduleLocalOSC();
+    }
+  }
+
+  private reconcileOSCHandoff(): void {
+    if (this.disposed) return;
+    const committed = this.lastCommittedOSC;
+    if (!committed) return;
+    if (this.lastLocalOSCSuccessSerial >= committed.serial) {
+      if (this.current.clipboardHandoff !== undefined) this.publish({ clipboardHandoff: undefined });
+      return;
+    }
+    if (this.acknowledgedOSC && this.acknowledgedOSC.body === committed.body && this.acknowledgedOSC.serial >= committed.serial) {
+      if (this.current.clipboardHandoff !== undefined) this.publish({ clipboardHandoff: undefined });
+      return;
+    }
+    const needHandoff = !this.clipboard
+      || (
+        !this.localOSCInFlight
+        && this.pendingLocalOSC === undefined
+        && this.localOSCOutcome !== undefined
+        && this.localOSCOutcome.serial >= committed.serial
+        && !this.localOSCOutcome.ok
+      );
+    if (!needHandoff) return;
+    const prev = this.current.clipboardHandoff;
+    if (prev?.body === committed.body && prev.revision === committed.revision) return;
+    this.publish({
+      clipboardHandoff: Object.freeze({ body: committed.body, revision: committed.revision }),
+    });
   }
 
   /**
@@ -600,12 +689,12 @@ export class SnippetService implements SnippetServicePort {
 
   private async drainOSC(): Promise<void> {
     if (this.disposed || this.oscInFlight) return;
-    const value = this.pendingOSC;
+    const item = this.pendingOSC;
     this.pendingOSC = undefined;
-    if (value === undefined) return;
+    if (item === undefined) return;
     this.oscInFlight = true;
     try {
-      await this.flushOSC(value);
+      await this.flushOSC(item);
     } finally {
       this.oscInFlight = false;
     }
@@ -614,34 +703,22 @@ export class SnippetService implements SnippetServicePort {
     if (!this.disposed && this.pendingOSC !== undefined) this.armOSC();
   }
 
-  private async flushOSC(body: string): Promise<void> {
+  private async flushOSC(item: Readonly<{ body: string; serial: number }>): Promise<void> {
     this.counters.oscPuts += 1;
     // No If-Match: the last committed write wins for the
     // distinguished record, and device-local coalescing is this client's job.
     let publicationRevision = 0;
-    const outcome = await this.mutate("/api/snippets/osc52", "PUT", { body, ...(this.origin ? { origin: this.origin } : {}) }, (value) => {
+    const outcome = await this.mutate("/api/snippets/osc52", "PUT", { body: item.body, ...(this.origin ? { origin: this.origin } : {}) }, (value) => {
       const record = parseRecord(value);
-      if (record?.id === OSC_SNIPPET_ID && record.body === body) publicationRevision = record.revision;
+      if (record?.id === OSC_SNIPPET_ID && record.body === item.body) publicationRevision = record.revision;
     });
-    if (outcome !== "ok") return;
-    // The clip record is the delivery. The system clipboard is a bonus that
-    // iOS refuses without a gesture: a refusal is a clips-only success, never
-    // a terminal failure.
-    // whichever way this ends, the outstanding delivery is named by
-    // the body that was actually published — so a LATER publication replaces
-    // the hand-off rather than adding a second one, and an earlier value can
-    // never be mistaken for it.
-    const handoff = Object.freeze({ body, revision: publicationRevision });
-    if (!this.clipboard) {
-      this.publish({ clipboardHandoff: handoff });
-      return;
+    if (outcome !== "ok" || this.disposed) return;
+    // Always retain the latest committed server record so a subsequent failed
+    // PUT for a newer value does not lose the committed fallback hand-off.
+    if (this.lastCommittedOSC === undefined || item.serial >= this.lastCommittedOSC.serial) {
+      this.lastCommittedOSC = Object.freeze({ serial: item.serial, body: item.body, revision: publicationRevision });
     }
-    try {
-      await this.clipboard.writeText(body);
-      this.publish({ clipboardHandoff: undefined });
-    } catch {
-      this.publish({ clipboardHandoff: handoff });
-    }
+    this.reconcileOSCHandoff();
   }
 
   /**
@@ -655,6 +732,7 @@ export class SnippetService implements SnippetServicePort {
    */
   acknowledgeClipboard(body: string): void {
     if (this.disposed) return;
+    this.acknowledgedOSC = Object.freeze({ body, serial: this.localOSCSerial });
     const outstanding = this.current.clipboardHandoff;
     if (outstanding !== undefined && outstanding.body === body) this.publish({ clipboardHandoff: undefined });
   }
@@ -697,17 +775,20 @@ export class SnippetService implements SnippetServicePort {
    * the only fetch call site in the UI that names /api/snippets.
    */
   private async send(path: string, method: string, body?: unknown): Promise<Response> {
-    this.counters.requests += 1;
+    if (this.disposed) throw new DOMException("disposed", "AbortError");
     const headers: Record<string, string> = {};
     if (body !== undefined) {
       headers["Content-Type"] = "application/json";
       headers["X-Persea-CSRF"] = await this.csrf();
+      if (this.disposed) throw new DOMException("disposed", "AbortError");
     }
+    this.counters.requests += 1;
     return this.fetcher(path, {
       method,
       cache: "no-store",
       credentials: "same-origin",
       headers,
+      signal: this.lifetimeAbort.signal,
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
     });
   }
@@ -715,13 +796,19 @@ export class SnippetService implements SnippetServicePort {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    this.lifetimeAbort.abort();
     this.cancelPoll();
     this.visibilityDocument?.removeEventListener("visibilitychange", this.visibilityChanged);
     if (this.oscTimer !== undefined) this.clearTimer(this.oscTimer);
     this.oscTimer = undefined;
-    // A PUT already in flight cannot be recalled, but nothing further is ever
-    // published: drainOSC and armOSC both refuse once disposed.
+    // A PUT already in flight is aborted via lifetimeAbort, and nothing further
+    // is ever dispatched: send, drainOSC and armOSC all refuse once disposed.
     this.pendingOSC = undefined;
+    this.pendingLocalOSC = undefined;
+    this.localOSCOutcome = undefined;
+    this.lastCommittedOSC = undefined;
+    this.acknowledgedOSC = undefined;
+    this.localOSCSerial += 1;
     this.listeners.clear();
   }
 }

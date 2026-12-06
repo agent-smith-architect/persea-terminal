@@ -26,6 +26,8 @@ export type FrozenTerminalRow = Readonly<{
   columnOffsets?: readonly number[];
   /** Exact captured grapheme range for every terminal column. */
   columnRanges?: readonly FrozenTerminalColumnRange[];
+  /** Optional per-column explicit OSC 8 URI captured when the row contains hyperlinks. */
+  oscLinks?: readonly (string | undefined)[];
 }>;
 export type FrozenTerminalSnapshot = Readonly<{
   bufferType: "normal" | "alternate";
