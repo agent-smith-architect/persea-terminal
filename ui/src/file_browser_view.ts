@@ -1,4 +1,25 @@
 import { boundedFetch } from "./bounded_fetch";
+import {
+  applyCustomReviewHighlights,
+  buildIndexedTextSurface,
+  captureSelectionAnchor,
+  clearCustomReviewHighlights,
+  FileReviewNoteStore,
+  formatAnchorLocation,
+  formatReviewNotesMarkdown,
+  MAX_REVIEW_COMMENT_CHARS,
+  MAX_REVIEW_EXACT_CHARS,
+  MAX_REVIEW_SUGGESTION_CHARS,
+  resolveAnchorOnSurface,
+  REVIEW_STORAGE_KEY,
+  type IndexedTextSurface,
+  type ResolvedAnchor,
+  type ReviewAnchor,
+  type ReviewComposerBridge,
+  type ReviewNote,
+  type ReviewStoreError,
+  type SelectionCaptureResult,
+} from "./file_review_notes";
 import { renderSafeMarkdown } from "./markdown_render";
 import {
   detectSyntaxLanguage,
@@ -69,6 +90,7 @@ export type FileBrowserViewOptions = Readonly<{
   fetch?: typeof boundedFetch;
   onLocationChanged?: (loc: FileLocation) => void;
   onToast?: (message: string) => void;
+  composerBridge?: ReviewComposerBridge;
 }>;
 
 export type DelimitedTable = Readonly<{
@@ -521,6 +543,8 @@ export class FileBrowserView {
   private readonly langBadge: HTMLSpanElement;
   private readonly viewToggleBtn: HTMLButtonElement;
   private readonly findBtn: HTMLButtonElement;
+  private readonly addNoteBtn: HTMLButtonElement;
+  private readonly notesToggleBtn: HTMLButtonElement;
   private readonly copyPathBtn: HTMLButtonElement;
   private readonly copyContentBtn: HTMLButtonElement;
   private readonly downloadLink: HTMLAnchorElement;
@@ -531,12 +555,32 @@ export class FileBrowserView {
   private readonly findNextBtn: HTMLButtonElement;
   private readonly statusBanner: HTMLDivElement;
   private readonly body: HTMLDivElement;
+  private readonly reviewTray: HTMLElement;
+  private readonly reviewTrayTitle: HTMLSpanElement;
+  private readonly reviewClearBtn: HTMLButtonElement;
+  private readonly reviewEditor: HTMLFormElement;
+  private readonly reviewEditorTarget: HTMLDivElement;
+  private readonly reviewCommentInput: HTMLTextAreaElement;
+  private readonly reviewCommentCounter: HTMLSpanElement;
+  private readonly reviewSuggestToggle: HTMLButtonElement;
+  private readonly reviewSuggestWrap: HTMLDivElement;
+  private readonly reviewSuggestInput: HTMLTextAreaElement;
+  private readonly reviewSuggestCounter: HTMLSpanElement;
+  private readonly reviewSaveBtn: HTMLButtonElement;
+  private readonly reviewList: HTMLDivElement;
+  private readonly reviewFooter: HTMLDivElement;
+  private readonly reviewTargetSelect: HTMLSelectElement;
+  private readonly reviewInsertBtn: HTMLButtonElement;
+  private readonly reviewCopyBtn: HTMLButtonElement;
+  private readonly reviewClearAfterInput: HTMLInputElement;
+  private readonly reviewStore: FileReviewNoteStore;
 
   private activeRealm: string;
   private activePath = "";
   private activeParentPath?: string;
   private activeLine?: number;
   private activeEndLine?: number;
+  private gutterAnchorLine?: number;
   private activePreviewText?: string;
   private activePrettyJsonText?: string;
   private activeTextTruncated = false;
@@ -548,6 +592,18 @@ export class FileBrowserView {
   private activePdfState?: Readonly<{ realm: string; stat: FileStat; totalBytes: number; coarseMobile: boolean }>;
   private activeCodeLines: string[] = [];
   private activeCodeRowEls: HTMLElement[] = [];
+  private indexedSurface?: IndexedTextSurface;
+  private activeReviewNotes: readonly ReviewNote[] = [];
+  private resolvedReviewAnchors = new Map<string, ResolvedAnchor>();
+  private activeReviewNoteId?: string;
+  private reviewTrayOpen = false;
+  private reviewEditorOpen = false;
+  private reviewEditingId?: string;
+  private reviewDraftAnchor?: ReviewAnchor;
+  private reviewSuggestEnabled = false;
+  private pendingPointerSelection?: SelectionCaptureResult;
+  private selectedComposerTargetId?: string;
+  private hasBodySelection = false;
   private findOpen = false;
   private dirFilterInput?: HTMLInputElement;
   private findMatches: number[] = [];
@@ -567,6 +623,7 @@ export class FileBrowserView {
     this.doc = this.win.document;
     this.fetchImpl = options.fetch ?? boundedFetch;
     this.realms = options.realms.filter((r) => REALM_RE.test(r));
+    this.reviewStore = new FileReviewNoteStore(safeBrowserStorage(this.win));
     this.activeRealm = options.initial?.realm && this.realms.includes(options.initial.realm)
       ? options.initial.realm
       : (this.realms[0] ?? "");
@@ -712,6 +769,32 @@ export class FileBrowserView {
       else this.openFindBar();
     });
 
+    const addNoteBtn = el("button", "persea-fb__btn persea-fb__note-add-btn", "Note", this.doc);
+    addNoteBtn.type = "button";
+    addNoteBtn.hidden = true;
+    addNoteBtn.title = "Add review note (Alt+Shift+N)";
+    addNoteBtn.addEventListener("pointerdown", (event) => {
+      const captured = this.captureLiveBodySelection();
+      this.pendingPointerSelection = captured;
+      // Preserve selection visually on click so clicking + Note does not wipe
+      // the live browser range before the click handler opens the composer.
+      if (captured) event.preventDefault();
+    });
+    addNoteBtn.addEventListener("click", () => {
+      const snapped = this.pendingPointerSelection;
+      this.pendingPointerSelection = undefined;
+      this.openNoteComposerFromCapture(snapped ?? this.captureLiveBodySelection());
+    });
+
+    const notesToggleBtn = el("button", "persea-fb__btn persea-fb__notes-toggle-btn", "Notes", this.doc);
+    notesToggleBtn.type = "button";
+    notesToggleBtn.hidden = true;
+    notesToggleBtn.title = "Toggle review notes tray";
+    notesToggleBtn.setAttribute("aria-expanded", "false");
+    notesToggleBtn.addEventListener("click", () => {
+      this.setReviewTrayOpen(!this.reviewTrayOpen);
+    });
+
     const copyPathBtn = el("button", "persea-fb__btn", "Copy path", this.doc);
     copyPathBtn.type = "button";
     copyPathBtn.disabled = true;
@@ -736,7 +819,7 @@ export class FileBrowserView {
     downloadLink.hidden = true;
     downloadLink.setAttribute("download", "");
 
-    fileActions.append(langBadge, viewToggleBtn, findBtn, copyPathBtn, copyContentBtn, downloadLink);
+    fileActions.append(langBadge, viewToggleBtn, findBtn, addNoteBtn, notesToggleBtn, copyPathBtn, copyContentBtn, downloadLink);
     subBar.append(pathZone, fileActions);
 
     // In-file Find bar (hidden until activated)
@@ -785,12 +868,131 @@ export class FileBrowserView {
     const body = el("div", "persea-fb__body", undefined, this.doc);
     body.tabIndex = 0;
 
-    rootEl.append(topBar, subBar, findBar, statusBanner, body);
+    // Collapsible selection-based Review Notes tray (zero footprint when hidden)
+    const reviewTray = el("section", "persea-fb__review-tray", undefined, this.doc);
+    reviewTray.hidden = true;
+    reviewTray.setAttribute("aria-label", "Review notes");
+
+    const reviewHead = el("div", "persea-fb__review-head", undefined, this.doc);
+    const reviewTrayTitle = el("span", "persea-fb__review-title", "Review notes", this.doc);
+    const reviewHeadActions = el("div", "persea-fb__review-head-actions", undefined, this.doc);
+    const reviewClearBtn = el("button", "persea-fb__btn persea-fb__review-clear", "Clear all", this.doc);
+    reviewClearBtn.type = "button";
+    reviewClearBtn.hidden = true;
+    reviewClearBtn.addEventListener("click", () => this.clearAllReviewNotes());
+    const reviewCloseBtn = el("button", "persea-fb__btn persea-fb__review-close", "\u00d7", this.doc);
+    reviewCloseBtn.type = "button";
+    reviewCloseBtn.title = "Close review notes";
+    reviewCloseBtn.setAttribute("aria-label", "Close review notes");
+    reviewCloseBtn.addEventListener("click", () => this.setReviewTrayOpen(false));
+    reviewHeadActions.append(reviewClearBtn, reviewCloseBtn);
+    reviewHead.append(reviewTrayTitle, reviewHeadActions);
+
+    const reviewEditor = el("form", "persea-fb__review-editor", undefined, this.doc);
+    reviewEditor.hidden = true;
+    const reviewEditorTarget = el("div", "persea-fb__review-target", undefined, this.doc);
+    const reviewCommentInput = this.doc.createElement("textarea");
+    reviewCommentInput.className = "persea-fb__review-textarea";
+    reviewCommentInput.rows = 2;
+    reviewCommentInput.maxLength = MAX_REVIEW_COMMENT_CHARS;
+    reviewCommentInput.placeholder = "Add review comment\u2026 (Ctrl/Cmd+Enter to save)";
+    reviewCommentInput.setAttribute("aria-label", "Review comment");
+    const reviewCommentCounter = el("span", "persea-fb__review-counter", "", this.doc);
+    reviewCommentCounter.hidden = true;
+
+    const reviewSuggestWrap = el("div", "persea-fb__review-suggest-wrap", undefined, this.doc);
+    reviewSuggestWrap.hidden = true;
+    const reviewSuggestHeader = el("div", "persea-fb__review-suggest-head", undefined, this.doc);
+    const reviewSuggestLabel = el("label", "persea-fb__review-suggest-label", "Suggested replacement:", this.doc);
+    const reviewSuggestCounter = el("span", "persea-fb__review-counter", "", this.doc);
+    reviewSuggestCounter.hidden = true;
+    reviewSuggestHeader.append(reviewSuggestLabel, reviewSuggestCounter);
+    const reviewSuggestInput = this.doc.createElement("textarea");
+    reviewSuggestInput.className = "persea-fb__review-textarea persea-fb__review-suggest-input";
+    reviewSuggestInput.rows = 2;
+    reviewSuggestInput.maxLength = MAX_REVIEW_SUGGESTION_CHARS;
+    reviewSuggestInput.setAttribute("aria-label", "Suggested replacement text");
+    reviewSuggestWrap.append(reviewSuggestHeader, reviewSuggestInput);
+
+    const reviewEditorBar = el("div", "persea-fb__review-editor-bar", undefined, this.doc);
+    const reviewSuggestToggle = el("button", "persea-fb__btn persea-fb__review-suggest-toggle", "+ Suggest edit", this.doc);
+    reviewSuggestToggle.type = "button";
+    reviewSuggestToggle.hidden = true;
+    reviewSuggestToggle.setAttribute("aria-pressed", "false");
+    reviewSuggestToggle.addEventListener("click", () => this.toggleReviewSuggestionField());
+
+    const reviewEditorButtons = el("div", "persea-fb__review-editor-btns", undefined, this.doc);
+    const reviewCancelBtn = el("button", "persea-fb__btn persea-fb__review-cancel", "Cancel", this.doc);
+    reviewCancelBtn.type = "button";
+    reviewCancelBtn.addEventListener("click", () => this.cancelReviewEditor());
+    const reviewSaveBtn = el("button", "persea-fb__btn persea-fb__btn--primary persea-fb__review-save", "Save note", this.doc);
+    reviewSaveBtn.type = "submit";
+    reviewEditorButtons.append(reviewCancelBtn, reviewSaveBtn);
+    reviewEditorBar.append(reviewSuggestToggle, reviewCommentCounter, reviewEditorButtons);
+
+    const onEditorKeyDown = (event: KeyboardEvent) => {
+      if ((event.ctrlKey || event.metaKey) && event.key === "Enter") {
+        event.preventDefault();
+        event.stopPropagation();
+        this.saveReviewEditor();
+      } else if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        this.cancelReviewEditor();
+      }
+    };
+    reviewCommentInput.addEventListener("keydown", onEditorKeyDown);
+    reviewCommentInput.addEventListener("input", () => this.syncEditorCharCounters());
+    reviewSuggestInput.addEventListener("keydown", onEditorKeyDown);
+    reviewSuggestInput.addEventListener("input", () => this.syncEditorCharCounters());
+    reviewEditor.addEventListener("submit", (event) => {
+      event.preventDefault();
+      this.saveReviewEditor();
+    });
+    reviewEditor.append(reviewEditorTarget, reviewCommentInput, reviewSuggestWrap, reviewEditorBar);
+
+    const reviewList = el("div", "persea-fb__review-list", undefined, this.doc);
+
+    const reviewFooter = el("div", "persea-fb__review-footer", undefined, this.doc);
+    reviewFooter.hidden = true;
+    const reviewTargetSelect = this.doc.createElement("select");
+    reviewTargetSelect.className = "persea-fb__review-target-select";
+    reviewTargetSelect.setAttribute("aria-label", "Target terminal pane");
+    reviewTargetSelect.hidden = true;
+    reviewTargetSelect.addEventListener("change", () => {
+      this.selectedComposerTargetId = reviewTargetSelect.value || undefined;
+    });
+    const reviewInsertBtn = el("button", "persea-fb__btn persea-fb__btn--primary persea-fb__review-insert", "Insert into Composer", this.doc);
+    reviewInsertBtn.type = "button";
+    reviewInsertBtn.hidden = true;
+    reviewInsertBtn.addEventListener("click", () => this.insertReviewNotesIntoComposer());
+    const reviewCopyBtn = el("button", "persea-fb__btn persea-fb__review-copy", "Copy Markdown", this.doc);
+    reviewCopyBtn.type = "button";
+    reviewCopyBtn.addEventListener("click", () => this.copyReviewNotesMarkdown());
+    const reviewClearAfterLabel = el("label", "persea-fb__review-clear-after", undefined, this.doc);
+    const reviewClearAfterInput = this.doc.createElement("input");
+    reviewClearAfterInput.type = "checkbox";
+    reviewClearAfterLabel.append(reviewClearAfterInput, this.doc.createTextNode("Clear after insert"));
+    reviewFooter.append(reviewTargetSelect, reviewInsertBtn, reviewCopyBtn, reviewClearAfterLabel);
+
+    const reviewScroll = el("div", "persea-fb__review-scroll", undefined, this.doc);
+    reviewScroll.append(reviewEditor, reviewList, reviewFooter);
+    reviewTray.append(reviewHead, reviewScroll);
+
+    rootEl.append(topBar, subBar, findBar, statusBanner, body, reviewTray);
 
     // Keyboard shortcuts: standalone `/file` binds at document scope so Ctrl/Cmd+F
     // works right after load even when focus is on body; drawer stays rootEl-scoped
     // so terminal shortcuts beside the drawer are never hijacked.
     const onShortcutKeyDown = (event: KeyboardEvent) => {
+      if (event.altKey && event.shiftKey && !event.ctrlKey && !event.metaKey && event.key.toLowerCase() === "n") {
+        if (!this.addNoteBtn.hidden) {
+          event.preventDefault();
+          event.stopPropagation();
+          this.openNoteComposerFromCapture(this.captureLiveBodySelection());
+        }
+        return;
+      }
       if ((event.ctrlKey || event.metaKey) && !event.altKey && event.key.toLowerCase() === "f") {
         if (!this.findBtn.hidden) {
           event.preventDefault();
@@ -805,7 +1007,17 @@ export class FileBrowserView {
         return;
       }
       if (event.key === "Escape") {
-        if (this.pathEditing) {
+        if (this.reviewEditorOpen) {
+          event.preventDefault();
+          event.stopPropagation();
+          this.cancelReviewEditor();
+          this.body.focus({ preventScroll: true });
+        } else if (this.reviewTrayOpen && this.doc.activeElement && this.reviewTray.contains(this.doc.activeElement)) {
+          event.preventDefault();
+          event.stopPropagation();
+          this.setReviewTrayOpen(false);
+          this.body.focus({ preventScroll: true });
+        } else if (this.pathEditing) {
           event.preventDefault();
           event.stopPropagation();
           this.endPathEdit();
@@ -818,6 +1030,24 @@ export class FileBrowserView {
         }
       }
     };
+    const onSelectionChange = () => {
+      if (this.disposed || this.addNoteBtn.hidden) return;
+      this.syncSelectionNoteAffordance();
+    };
+    const onStorageChange = (event: StorageEvent) => {
+      if (this.disposed || (event.key !== null && event.key !== REVIEW_STORAGE_KEY)) return;
+      if (this.activeRealm && this.activePath && this.isReviewableTextFile()) {
+        this.activeReviewNotes = this.reviewStore.list(this.activeRealm, this.activePath);
+        this.refreshReviewSurfaceAndHighlights();
+        this.renderReviewTray();
+      }
+    };
+    this.doc.addEventListener("selectionchange", onSelectionChange);
+    this.win.addEventListener("storage", onStorageChange);
+    this.cleanup.push(
+      () => this.doc.removeEventListener("selectionchange", onSelectionChange),
+      () => this.win.removeEventListener("storage", onStorageChange),
+    );
     if (options.mode === "page") {
       this.doc.addEventListener("keydown", onShortcutKeyDown);
       this.cleanup.push(() => this.doc.removeEventListener("keydown", onShortcutKeyDown));
@@ -856,6 +1086,8 @@ export class FileBrowserView {
     this.langBadge = langBadge;
     this.viewToggleBtn = viewToggleBtn;
     this.findBtn = findBtn;
+    this.addNoteBtn = addNoteBtn;
+    this.notesToggleBtn = notesToggleBtn;
     this.copyPathBtn = copyPathBtn;
     this.copyContentBtn = copyContentBtn;
     this.downloadLink = downloadLink;
@@ -866,6 +1098,24 @@ export class FileBrowserView {
     this.findNextBtn = findNextBtn;
     this.statusBanner = statusBanner;
     this.body = body;
+    this.reviewTray = reviewTray;
+    this.reviewTrayTitle = reviewTrayTitle;
+    this.reviewClearBtn = reviewClearBtn;
+    this.reviewEditor = reviewEditor;
+    this.reviewEditorTarget = reviewEditorTarget;
+    this.reviewCommentInput = reviewCommentInput;
+    this.reviewCommentCounter = reviewCommentCounter;
+    this.reviewSuggestToggle = reviewSuggestToggle;
+    this.reviewSuggestWrap = reviewSuggestWrap;
+    this.reviewSuggestInput = reviewSuggestInput;
+    this.reviewSuggestCounter = reviewSuggestCounter;
+    this.reviewSaveBtn = reviewSaveBtn;
+    this.reviewList = reviewList;
+    this.reviewFooter = reviewFooter;
+    this.reviewTargetSelect = reviewTargetSelect;
+    this.reviewInsertBtn = reviewInsertBtn;
+    this.reviewCopyBtn = reviewCopyBtn;
+    this.reviewClearAfterInput = reviewClearAfterInput;
 
     if (options.initial) {
       void this.open(options.initial);
@@ -907,6 +1157,7 @@ export class FileBrowserView {
     this.activeParentPath = undefined;
     this.activeLine = target.line;
     this.activeEndLine = target.endLine;
+    this.gutterAnchorLine = target.line;
     this.activePreviewText = undefined;
     this.activePrettyJsonText = undefined;
     this.activeTextTruncated = false;
@@ -918,6 +1169,8 @@ export class FileBrowserView {
     this.activePdfState = undefined;
     this.activeCodeLines = [];
     this.activeCodeRowEls = [];
+    this.indexedSurface = undefined;
+    this.resetReviewState();
     this.resetFileButtons();
     this.hideBanner();
 
@@ -995,6 +1248,7 @@ export class FileBrowserView {
     this.disposed = true;
     this.dirFilterInput = undefined;
     this.abortController?.abort();
+    clearCustomReviewHighlights(this.win, this);
     for (const fn of this.cleanup.splice(0)) fn();
     this.element.remove();
   }
@@ -1162,6 +1416,11 @@ export class FileBrowserView {
     this.viewToggleBtn.setAttribute("aria-pressed", "false");
     this.findBtn.hidden = true;
     this.findBtn.setAttribute("aria-pressed", "false");
+    this.addNoteBtn.hidden = true;
+    delete this.addNoteBtn.dataset.selection;
+    this.addNoteBtn.textContent = "Note";
+    this.notesToggleBtn.hidden = true;
+    this.notesToggleBtn.setAttribute("aria-expanded", "false");
     this.langBadge.hidden = true;
     this.langBadge.textContent = "";
   }
@@ -1675,8 +1934,10 @@ export class FileBrowserView {
     }
 
     this.findBtn.hidden = false;
+    this.addNoteBtn.hidden = false;
     this.syncViewToggleButton();
     this.renderCurrentText(text);
+    this.loadReviewNotesForActiveFile();
   }
 
   private toggleViewMode(): void {
@@ -1772,6 +2033,7 @@ export class FileBrowserView {
     this.activeCodeLines = [];
     this.activeCodeRowEls = [];
     this.body.replaceChildren(wrap);
+    this.refreshReviewSurfaceAndHighlights();
   }
 
   private renderCurrentText(explicitText?: string): void {
@@ -1788,6 +2050,7 @@ export class FileBrowserView {
       this.activeCodeLines = [];
       this.activeCodeRowEls = [];
       this.body.replaceChildren(article);
+      this.refreshReviewSurfaceAndHighlights();
       return;
     }
 
@@ -1831,17 +2094,29 @@ export class FileBrowserView {
       const gutter = el("button", "persea-fb__gutter", String(lineNum), this.doc);
       gutter.type = "button";
       gutter.setAttribute("aria-label", `Highlight line ${lineNum}`);
-      gutter.addEventListener("click", () => {
-        for (const elRow of pre.querySelectorAll(".persea-fb__line--target")) {
+      gutter.addEventListener("click", (event) => {
+        const anchor = event.shiftKey && this.gutterAnchorLine !== undefined
+          ? this.gutterAnchorLine
+          : lineNum;
+        if (!event.shiftKey || this.gutterAnchorLine === undefined) {
+          this.gutterAnchorLine = lineNum;
+        }
+        const rangeStart = Math.min(anchor, lineNum);
+        const rangeEnd = Math.max(anchor, lineNum);
+        for (const elRow of pre.querySelectorAll<HTMLElement>(".persea-fb__line--target")) {
           elRow.classList.remove("persea-fb__line--target");
         }
-        row.classList.add("persea-fb__line--target");
+        for (const elRow of rowEls) {
+          const n = Number(elRow.dataset.line);
+          if (n >= rangeStart && n <= rangeEnd) elRow.classList.add("persea-fb__line--target");
+        }
         // Pretty-printed JSON line numbers do not map to raw disk lines; keep highlight visual-only.
         if (this.activeViewMode !== "pretty") {
-          this.activeLine = lineNum;
-          this.activeEndLine = lineNum;
+          this.activeLine = rangeStart;
+          this.activeEndLine = rangeEnd;
           this.replaceCurrentHistoryEntry(this.currentLocation);
           this.options.onLocationChanged?.(this.currentLocation);
+          this.syncSelectionNoteAffordance();
         }
       });
       const content = el("span", "persea-fb__code-text", undefined, this.doc);
@@ -1858,6 +2133,7 @@ export class FileBrowserView {
     this.activeCodeLines = lines;
     this.activeCodeRowEls = rowEls;
     this.body.replaceChildren(pre);
+    this.refreshReviewSurfaceAndHighlights();
 
     if (this.findOpen && this.findInput.value) {
       this.applyFindQuery(this.findInput.value);
@@ -1866,5 +2142,582 @@ export class FileBrowserView {
         scrollTarget?.scrollIntoView({ block: "center" });
       });
     }
+  }
+
+  // --- Selection-Based Review Notes ------------------------------------------
+
+  private isReviewableTextFile(): boolean {
+    return this.activeFileKind === "markdown"
+      || this.activeFileKind === "text"
+      || this.activeFileKind === "json"
+      || this.activeFileKind === "csv"
+      || this.activeFileKind === "tsv";
+  }
+
+  private resetReviewState(): void {
+    this.activeReviewNotes = [];
+    this.resolvedReviewAnchors.clear();
+    this.activeReviewNoteId = undefined;
+    this.reviewEditorOpen = false;
+    this.reviewEditingId = undefined;
+    this.reviewDraftAnchor = undefined;
+    this.reviewSuggestEnabled = false;
+    this.pendingPointerSelection = undefined;
+    this.selectedComposerTargetId = undefined;
+    this.hasBodySelection = false;
+    this.reviewEditor.hidden = true;
+    this.reviewTrayOpen = false;
+    this.reviewTray.hidden = true;
+    delete this.reviewTray.dataset.editing;
+    clearCustomReviewHighlights(this.win, this);
+  }
+
+  private loadReviewNotesForActiveFile(): void {
+    if (!this.activeRealm || !this.activePath || !this.isReviewableTextFile()) {
+      this.resetReviewState();
+      return;
+    }
+    this.activeReviewNotes = this.reviewStore.list(this.activeRealm, this.activePath);
+    this.refreshReviewSurfaceAndHighlights();
+    this.syncSelectionNoteAffordance();
+    this.renderReviewTray();
+  }
+
+  private refreshReviewSurfaceAndHighlights(): void {
+    if (!this.isReviewableTextFile()) {
+      this.indexedSurface = undefined;
+      this.resolvedReviewAnchors.clear();
+      clearCustomReviewHighlights(this.win, this);
+      return;
+    }
+    const syntheticLines = this.activeViewMode === "pretty";
+    const surface = buildIndexedTextSurface(this.body, syntheticLines);
+    this.indexedSurface = surface;
+    this.resolvedReviewAnchors.clear();
+    for (const note of this.activeReviewNotes) {
+      this.resolvedReviewAnchors.set(
+        note.id,
+        resolveAnchorOnSurface(this.body, note.anchor, surface, syntheticLines),
+      );
+    }
+    applyCustomReviewHighlights(this.win, this, this.body, this.resolvedReviewAnchors, this.activeReviewNoteId);
+    if (this.reviewTrayOpen) this.renderReviewList();
+  }
+
+  private captureLiveBodySelection(): SelectionCaptureResult | undefined {
+    if (!this.isReviewableTextFile()) return undefined;
+    const sel = this.win.getSelection?.();
+    if (!sel || sel.rangeCount === 0 || sel.isCollapsed) return undefined;
+    const range = sel.getRangeAt(0);
+    return captureSelectionAnchor(this.body, range, {
+      syntheticLines: this.activeViewMode === "pretty",
+      ...(this.indexedSurface ? { surface: this.indexedSurface } : {}),
+    });
+  }
+
+  private openNoteComposerFromCapture(capture: SelectionCaptureResult | undefined): void {
+    // If an unfinished draft was merely collapsed inside the tray and there is
+    // no fresh selection, reopen the tray with the preserved draft intact.
+    if (!capture && this.reviewEditorOpen && !this.reviewTrayOpen) {
+      this.setReviewTrayOpen(true);
+      this.reviewCommentInput.focus({ preventScroll: true });
+      return;
+    }
+    if (capture?.oversizedSelection) {
+      const span = formatAnchorLocation(capture.anchor);
+      this.notify(`Selection exceeds ${MAX_REVIEW_EXACT_CHARS.toLocaleString()} characters \u2014 anchored to ${span} instead.`);
+    }
+    this.beginNewNote(capture?.anchor ?? this.fallbackContextAnchor());
+  }
+
+  private fallbackContextAnchor(): ReviewAnchor {
+    if (this.activeViewMode !== "pretty" && this.activeLine !== undefined) {
+      return Object.freeze({
+        kind: "lines" as const,
+        startLine: this.activeLine,
+        endLine: this.activeEndLine ?? this.activeLine,
+      });
+    }
+    return Object.freeze({ kind: "file" as const });
+  }
+
+  private syncSelectionNoteAffordance(): void {
+    if (!this.isReviewableTextFile()) return;
+    const selCapture = this.captureLiveBodySelection();
+    this.hasBodySelection = Boolean(selCapture);
+    if (selCapture) {
+      this.addNoteBtn.dataset.selection = "ready";
+      this.addNoteBtn.textContent = "+ Note";
+      this.addNoteBtn.title = selCapture.oversizedSelection
+        ? `Selection exceeds ${MAX_REVIEW_EXACT_CHARS.toLocaleString()} chars \u2014 adds line-range note (Alt+Shift+N)`
+        : "Add review note on selection (Alt+Shift+N)";
+    } else {
+      delete this.addNoteBtn.dataset.selection;
+      this.addNoteBtn.textContent = "Note";
+      if (this.activeViewMode !== "pretty" && this.activeLine !== undefined) {
+        const span = this.activeEndLine && this.activeEndLine > this.activeLine
+          ? `L${this.activeLine}\u2013L${this.activeEndLine}`
+          : `L${this.activeLine}`;
+        this.addNoteBtn.title = `Add review note on ${span} (Alt+Shift+N)`;
+      } else {
+        this.addNoteBtn.title = "Add file review note (Alt+Shift+N)";
+      }
+    }
+  }
+
+  private setReviewTrayOpen(open: boolean): void {
+    this.reviewTrayOpen = open;
+    this.reviewTray.hidden = !open;
+    // Preserve any unfinished editor draft across tray collapse so operators
+    // can re-read the document and reopen the tray without losing text.
+    this.renderReviewTray();
+  }
+
+  private syncEditorCharCounters(): void {
+    const cLen = this.reviewCommentInput.value.length;
+    const showC = cLen >= Math.floor(MAX_REVIEW_COMMENT_CHARS * 0.85);
+    this.reviewCommentCounter.hidden = !showC;
+    if (showC) {
+      this.reviewCommentCounter.textContent = `${cLen.toLocaleString()} / ${MAX_REVIEW_COMMENT_CHARS.toLocaleString()}`;
+      this.reviewCommentCounter.dataset.over = cLen > MAX_REVIEW_COMMENT_CHARS ? "true" : "false";
+    }
+    const sLen = this.reviewSuggestInput.value.length;
+    const showS = this.reviewSuggestEnabled && sLen >= Math.floor(MAX_REVIEW_SUGGESTION_CHARS * 0.85);
+    this.reviewSuggestCounter.hidden = !showS;
+    if (showS) {
+      this.reviewSuggestCounter.textContent = `${sLen.toLocaleString()} / ${MAX_REVIEW_SUGGESTION_CHARS.toLocaleString()}`;
+      this.reviewSuggestCounter.dataset.over = sLen > MAX_REVIEW_SUGGESTION_CHARS ? "true" : "false";
+    }
+  }
+
+  private beginNewNote(anchor: ReviewAnchor): void {
+    if (!this.activeRealm || !this.activePath || !this.isReviewableTextFile()) return;
+    this.reviewEditingId = undefined;
+    this.reviewDraftAnchor = anchor;
+    this.reviewEditorOpen = true;
+    this.reviewSuggestEnabled = false;
+    this.reviewCommentInput.value = "";
+    this.reviewSuggestInput.value = anchor.exact ?? "";
+    this.reviewSaveBtn.textContent = "Save note";
+    this.reviewTrayOpen = true;
+    this.reviewTray.hidden = false;
+    this.syncEditorCharCounters();
+    this.renderReviewEditorHeader();
+    this.renderReviewTray();
+    this.reviewCommentInput.focus({ preventScroll: true });
+  }
+
+  private beginEditNote(note: ReviewNote): void {
+    this.reviewEditingId = note.id;
+    this.reviewDraftAnchor = note.anchor;
+    this.reviewEditorOpen = true;
+    this.reviewSuggestEnabled = note.kind === "suggestion" && note.suggestion !== undefined;
+    this.reviewCommentInput.value = note.comment;
+    this.reviewSuggestInput.value = note.suggestion ?? note.anchor.exact ?? "";
+    this.reviewSaveBtn.textContent = "Update note";
+    this.reviewTrayOpen = true;
+    this.reviewTray.hidden = false;
+    this.syncEditorCharCounters();
+    this.renderReviewEditorHeader();
+    this.renderReviewTray();
+    this.reviewCommentInput.focus({ preventScroll: true });
+  }
+
+  private toggleReviewSuggestionField(): void {
+    if (!this.reviewDraftAnchor || this.reviewDraftAnchor.kind !== "quote") return;
+    this.reviewSuggestEnabled = !this.reviewSuggestEnabled;
+    if (this.reviewSuggestEnabled && !this.reviewSuggestInput.value && this.reviewDraftAnchor.exact) {
+      this.reviewSuggestInput.value = this.reviewDraftAnchor.exact;
+    }
+    this.syncEditorCharCounters();
+    this.renderReviewEditorHeader();
+    if (this.reviewSuggestEnabled) {
+      this.reviewSuggestInput.focus({ preventScroll: true });
+      this.reviewSuggestInput.select();
+    } else {
+      this.reviewCommentInput.focus({ preventScroll: true });
+    }
+  }
+
+  private renderReviewEditorHeader(): void {
+    const anchor = this.reviewDraftAnchor;
+    const active = this.reviewEditorOpen && Boolean(anchor);
+    this.reviewEditor.hidden = !active;
+    if (active) this.reviewTray.dataset.editing = "true";
+    else delete this.reviewTray.dataset.editing;
+    if (!active || !anchor) return;
+    const resolved = this.reviewEditingId ? this.resolvedReviewAnchors.get(this.reviewEditingId) : undefined;
+    const loc = formatAnchorLocation(anchor, resolved);
+    const nodes: Node[] = [
+      el("span", "persea-fb__review-target-loc", this.reviewEditingId ? `Editing ${this.reviewEditingId} \u00b7 ${loc}` : loc, this.doc),
+    ];
+    if (anchor.exact) {
+      const compact = anchor.exact.replace(/\s+/g, " ").trim();
+      const snippet = compact.length > 96 ? `${compact.slice(0, 95)}\u2026` : compact;
+      nodes.push(el("span", "persea-fb__review-target-quote", `\u201c${snippet}\u201d`, this.doc));
+    }
+    this.reviewEditorTarget.replaceChildren(...nodes);
+    const canSuggest = anchor.kind === "quote" && Boolean(anchor.exact);
+    this.reviewSuggestToggle.hidden = !canSuggest;
+    this.reviewSuggestToggle.setAttribute("aria-pressed", String(canSuggest && this.reviewSuggestEnabled));
+    this.reviewSuggestToggle.textContent = canSuggest && this.reviewSuggestEnabled ? "Remove suggestion" : "+ Suggest edit";
+    this.reviewSuggestWrap.hidden = !(canSuggest && this.reviewSuggestEnabled);
+  }
+
+  private cancelReviewEditor(): void {
+    this.reviewEditorOpen = false;
+    this.reviewEditingId = undefined;
+    this.reviewDraftAnchor = undefined;
+    this.reviewSuggestEnabled = false;
+    this.reviewEditor.hidden = true;
+    delete this.reviewTray.dataset.editing;
+    if (this.activeReviewNotes.length === 0) {
+      this.reviewTrayOpen = false;
+      this.reviewTray.hidden = true;
+    }
+    this.renderReviewTray();
+  }
+
+  private describeStoreError(error: ReviewStoreError | undefined): string {
+    if (error === "storage_full") {
+      return "Could not save note \u2014 browser storage is full. Clear old review notes or copy your text.";
+    }
+    if (error === "storage_unavailable") {
+      return "Could not save note \u2014 browser localStorage is unavailable.";
+    }
+    if (error === "limit_reached") {
+      return "Could not save note \u2014 maximum notes per file reached.";
+    }
+    if (error === "too_long") {
+      return `Note exceeds character limit (comment max ${MAX_REVIEW_COMMENT_CHARS.toLocaleString()}, replacement max ${MAX_REVIEW_SUGGESTION_CHARS.toLocaleString()}).`;
+    }
+    return "Could not save note.";
+  }
+
+  private saveReviewEditor(): void {
+    if (!this.activeRealm || !this.activePath || !this.reviewDraftAnchor) return;
+    const comment = this.reviewCommentInput.value.trim();
+    const suggestion = this.reviewSuggestEnabled && this.reviewDraftAnchor.kind === "quote"
+      ? this.reviewSuggestInput.value
+      : undefined;
+    if (comment.length > MAX_REVIEW_COMMENT_CHARS) {
+      this.syncEditorCharCounters();
+      this.notify(`Comment exceeds ${MAX_REVIEW_COMMENT_CHARS.toLocaleString()} characters \u2014 shorten it before saving.`);
+      this.reviewCommentInput.focus({ preventScroll: true });
+      return;
+    }
+    if (suggestion !== undefined && suggestion.length > MAX_REVIEW_SUGGESTION_CHARS) {
+      this.syncEditorCharCounters();
+      this.notify(`Suggested replacement exceeds ${MAX_REVIEW_SUGGESTION_CHARS.toLocaleString()} characters \u2014 shorten it before saving.`);
+      this.reviewSuggestInput.focus({ preventScroll: true });
+      return;
+    }
+    const isEffectiveSuggestion = suggestion !== undefined && suggestion !== this.reviewDraftAnchor.exact;
+    if (!comment && !isEffectiveSuggestion) {
+      this.notify("Enter a comment or edit the suggested replacement first.");
+      this.reviewCommentInput.focus({ preventScroll: true });
+      return;
+    }
+    if (this.reviewEditingId) {
+      const res = this.reviewStore.update(this.activeRealm, this.activePath, this.reviewEditingId, {
+        comment,
+        ...(isEffectiveSuggestion ? { suggestion } : {}),
+      });
+      if (!res.persisted || !res.note) {
+        this.notify(this.describeStoreError(res.error));
+        return;
+      }
+      this.activeReviewNotes = res.notes;
+      this.activeReviewNoteId = res.note.id;
+    } else {
+      const res = this.reviewStore.add(this.activeRealm, this.activePath, {
+        anchor: this.reviewDraftAnchor,
+        comment,
+        ...(isEffectiveSuggestion ? { suggestion } : {}),
+      });
+      if (!res.persisted || !res.note) {
+        this.notify(this.describeStoreError(res.error));
+        return;
+      }
+      this.activeReviewNotes = res.notes;
+      this.activeReviewNoteId = res.note.id;
+    }
+    this.reviewEditorOpen = false;
+    this.reviewEditingId = undefined;
+    this.reviewDraftAnchor = undefined;
+    this.reviewSuggestEnabled = false;
+    this.reviewEditor.hidden = true;
+    delete this.reviewTray.dataset.editing;
+    this.refreshReviewSurfaceAndHighlights();
+    this.renderReviewTray();
+    this.win.getSelection?.()?.removeAllRanges();
+    this.syncSelectionNoteAffordance();
+  }
+
+  private deleteReviewNote(id: string): void {
+    if (!this.activeRealm || !this.activePath) return;
+    const res = this.reviewStore.remove(this.activeRealm, this.activePath, id);
+    if (!res.persisted) {
+      this.notify(this.describeStoreError(res.error));
+      return;
+    }
+    this.activeReviewNotes = res.notes;
+    if (this.activeReviewNoteId === id) this.activeReviewNoteId = undefined;
+    if (this.reviewEditingId === id) this.cancelReviewEditor();
+    if (this.activeReviewNotes.length === 0 && !this.reviewEditorOpen) {
+      this.reviewTrayOpen = false;
+      this.reviewTray.hidden = true;
+    }
+    this.refreshReviewSurfaceAndHighlights();
+    this.renderReviewTray();
+  }
+
+  private clearAllReviewNotes(): void {
+    if (!this.activeRealm || !this.activePath) return;
+    const res = this.reviewStore.clear(this.activeRealm, this.activePath);
+    if (!res.persisted) {
+      this.notify(this.describeStoreError(res.error));
+      return;
+    }
+    this.activeReviewNotes = [];
+    this.activeReviewNoteId = undefined;
+    this.reviewEditorOpen = false;
+    this.reviewEditingId = undefined;
+    this.reviewDraftAnchor = undefined;
+    this.reviewEditor.hidden = true;
+    delete this.reviewTray.dataset.editing;
+    this.reviewTrayOpen = false;
+    this.reviewTray.hidden = true;
+    this.refreshReviewSurfaceAndHighlights();
+    this.renderReviewTray();
+    this.notify("Cleared review notes for this file");
+  }
+
+  private jumpToReviewNote(note: ReviewNote): void {
+    this.activeReviewNoteId = note.id;
+    applyCustomReviewHighlights(this.win, this, this.body, this.resolvedReviewAnchors, this.activeReviewNoteId);
+    this.renderReviewList();
+    const resolved = this.resolvedReviewAnchors.get(note.id);
+    if (!resolved || resolved.status === "file" || resolved.status === "unanchored") return;
+    if (resolved.status === "exact") {
+      const targetEl = resolved.range.startContainer.parentElement ?? this.body;
+      targetEl.scrollIntoView({ block: "center", behavior: "smooth" });
+    } else if (resolved.status === "lines") {
+      resolved.scrollTarget.scrollIntoView({ block: "center", behavior: "smooth" });
+    }
+  }
+
+  private renderReviewTray(): void {
+    const count = this.activeReviewNotes.length;
+    const showBadge = this.isReviewableTextFile() && (count > 0 || this.reviewTrayOpen || this.reviewEditorOpen);
+    this.notesToggleBtn.hidden = !showBadge;
+    this.notesToggleBtn.textContent = count > 0
+      ? (this.reviewEditorOpen && !this.reviewTrayOpen ? `Notes (${count}\u2022)` : `Notes (${count})`)
+      : (this.reviewEditorOpen && !this.reviewTrayOpen ? "Notes (\u2022)" : "Notes");
+    this.notesToggleBtn.setAttribute("aria-expanded", String(this.reviewTrayOpen));
+    this.notesToggleBtn.setAttribute("aria-pressed", String(this.reviewTrayOpen));
+
+    this.reviewTrayTitle.textContent = count > 0 ? `Review notes (${count})` : "New review note";
+    this.reviewClearBtn.hidden = count === 0;
+    this.renderReviewEditorHeader();
+    this.renderReviewList();
+    this.renderReviewFooter();
+  }
+
+  private renderReviewList(): void {
+    if (this.activeReviewNotes.length === 0) {
+      this.reviewList.replaceChildren();
+      return;
+    }
+    const cards: HTMLElement[] = [];
+    for (const note of this.activeReviewNotes) {
+      const resolved = this.resolvedReviewAnchors.get(note.id);
+      const isActive = note.id === this.activeReviewNoteId;
+      const card = el("div", `persea-fb__review-card${isActive ? " persea-fb__review-card--active" : ""}`, undefined, this.doc);
+      card.dataset.noteId = note.id;
+
+      const cardTop = el("div", "persea-fb__review-card-top", undefined, this.doc);
+      const jumpBtn = el("button", "persea-fb__review-jump", undefined, this.doc);
+      jumpBtn.type = "button";
+      const badge = el("span", `persea-fb__review-id persea-fb__review-id--${note.kind}`, note.anchor.kind === "file" ? "overall" : note.id, this.doc);
+      const loc = el("span", "persea-fb__review-loc", formatAnchorLocation(note.anchor, resolved), this.doc);
+      jumpBtn.append(badge, loc);
+      if (note.anchor.kind === "quote" && resolved?.status === "lines") {
+        jumpBtn.append(el("span", "persea-fb__review-state", "lines", this.doc));
+      } else if (resolved?.status === "exact" && resolved.ambiguous) {
+        jumpBtn.append(el("span", "persea-fb__review-state persea-fb__review-state--warn", "ambiguous", this.doc));
+      } else if (resolved?.status === "unanchored") {
+        jumpBtn.append(el("span", "persea-fb__review-state persea-fb__review-state--warn", "unanchored", this.doc));
+      }
+      jumpBtn.addEventListener("click", () => this.jumpToReviewNote(note));
+
+      const cardBtns = el("div", "persea-fb__review-card-btns", undefined, this.doc);
+      const editBtn = el("button", "persea-fb__btn persea-fb__review-mini-btn", "Edit", this.doc);
+      editBtn.type = "button";
+      editBtn.addEventListener("click", () => this.beginEditNote(note));
+      const delBtn = el("button", "persea-fb__btn persea-fb__review-mini-btn", "\u00d7", this.doc);
+      delBtn.type = "button";
+      delBtn.title = "Delete note";
+      delBtn.setAttribute("aria-label", `Delete note ${note.id}`);
+      delBtn.addEventListener("click", () => this.deleteReviewNote(note.id));
+      cardBtns.append(editBtn, delBtn);
+      cardTop.append(jumpBtn, cardBtns);
+      card.append(cardTop);
+
+      if (note.anchor.exact) {
+        const compact = note.anchor.exact.replace(/\s+/g, " ").trim();
+        const snippet = compact.length > 140 ? `${compact.slice(0, 139)}\u2026` : compact;
+        if (note.kind === "suggestion" && note.suggestion !== undefined) {
+          const compactSug = note.suggestion.replace(/\s+/g, " ").trim();
+          const sugSnippet = compactSug.length > 140 ? `${compactSug.slice(0, 139)}\u2026` : compactSug;
+          const diffEl = el("div", "persea-fb__review-diff", undefined, this.doc);
+          diffEl.append(
+            el("del", "persea-fb__review-del", snippet, this.doc),
+            el("span", "persea-fb__review-arrow", " \u2192 ", this.doc),
+            el("ins", "persea-fb__review-ins", sugSnippet, this.doc),
+          );
+          card.append(diffEl);
+        } else {
+          card.append(el("blockquote", "persea-fb__review-quote", snippet, this.doc));
+        }
+      }
+      if (note.comment) {
+        card.append(el("p", "persea-fb__review-comment", note.comment, this.doc));
+      }
+      cards.push(card);
+    }
+    this.reviewList.replaceChildren(...cards);
+  }
+
+  private renderReviewFooter(): void {
+    const count = this.activeReviewNotes.length;
+    this.reviewFooter.hidden = count === 0;
+    if (count === 0) return;
+
+    const targets = this.options.composerBridge?.listTargets() ?? [];
+    const hasComposer = targets.length > 0;
+    this.reviewInsertBtn.hidden = !hasComposer;
+    this.reviewCopyBtn.classList.toggle("persea-fb__btn--primary", !hasComposer);
+    this.reviewCopyBtn.textContent = hasComposer ? "Copy Markdown" : "Copy review Markdown";
+    const clearLabel = this.reviewClearAfterInput.parentElement;
+    if (clearLabel) clearLabel.hidden = !hasComposer;
+
+    if (!hasComposer) {
+      this.selectedComposerTargetId = undefined;
+      this.reviewTargetSelect.hidden = true;
+      this.reviewTargetSelect.replaceChildren();
+      return;
+    }
+
+    const defaultId = this.options.composerBridge?.getDefaultTargetId?.();
+    const realmMatch = targets.find((t) => t.realm === this.activeRealm)?.id;
+    const prev = this.selectedComposerTargetId;
+    const chosen = (prev && targets.some((t) => t.id === prev))
+      ? prev
+      : (defaultId && targets.some((t) => t.id === defaultId) ? defaultId : (realmMatch ?? targets[0]!.id));
+    this.selectedComposerTargetId = chosen;
+
+    if (targets.length > 1) {
+      this.reviewTargetSelect.replaceChildren(
+        ...targets.map((t) => {
+          const opt = this.doc.createElement("option");
+          opt.value = t.id;
+          opt.textContent = t.label;
+          return opt;
+        }),
+      );
+      this.reviewTargetSelect.value = chosen;
+      this.reviewTargetSelect.hidden = false;
+    } else {
+      this.reviewTargetSelect.hidden = true;
+      this.reviewTargetSelect.replaceChildren();
+    }
+  }
+
+  private insertReviewNotesIntoComposer(): void {
+    if (!this.options.composerBridge || !this.activePath || this.activeReviewNotes.length === 0) return;
+    const liveTargets = this.options.composerBridge.listTargets();
+    const boundId = this.selectedComposerTargetId;
+    // Never silently redirect a draft to a different session if the previously
+    // shown pane/incarnation closed or switched in-place since render.
+    if (!boundId || !liveTargets.some((t) => t.id === boundId)) {
+      this.selectedComposerTargetId = undefined;
+      this.renderReviewFooter();
+      this.notify(
+        liveTargets.length > 0
+          ? "Target session changed or closed \u2014 confirm the target pane and click Insert again."
+          : "Target Composer is unavailable \u2014 use Copy Markdown instead.",
+      );
+      return;
+    }
+
+    const exportedNotes = [...this.activeReviewNotes];
+    const markdown = formatReviewNotesMarkdown(this.activePath, exportedNotes, this.resolvedReviewAnchors);
+    const stageResult = this.options.composerBridge.insertIntoComposer(markdown, boundId);
+    if (stageResult === "too_large") {
+      this.notify("Combined draft exceeds the 256 KiB terminal paste limit \u2014 use Copy Markdown instead.");
+      return;
+    }
+    if (stageResult === "recovery_pending") {
+      this.notify("Composer has a pending Insert or Restore notice \u2014 resolve it first or use Copy Markdown.");
+      return;
+    }
+    if (stageResult === "unavailable") {
+      this.selectedComposerTargetId = undefined;
+      this.renderReviewFooter();
+      this.notify("Target Composer is unavailable \u2014 use Copy Markdown instead.");
+      return;
+    }
+
+    const n = exportedNotes.length;
+    if (this.reviewClearAfterInput.checked) {
+      if (stageResult === "staged_ephemeral") {
+        this.notify(
+          n === 1
+            ? "Inserted 1 review note (tab-only draft) \u2014 kept saved review note as durable backup."
+            : `Inserted ${n} review notes (tab-only draft) \u2014 kept saved review notes as durable backup.`,
+        );
+        return;
+      }
+      // Clear ONLY the exact `(id, updatedAt)` notes exported in this snapshot,
+      // preserving concurrent additions or edits saved in another tab/drawer.
+      const snapshot = exportedNotes.map((note) => Object.freeze({ id: note.id, updatedAt: note.updatedAt }));
+      const removed = this.reviewStore.removeSnapshot(this.activeRealm, this.activePath, snapshot);
+      if (removed.persisted) {
+        this.activeReviewNotes = removed.notes;
+        if (this.activeReviewNoteId && !removed.notes.some((note) => note.id === this.activeReviewNoteId)) {
+          this.activeReviewNoteId = undefined;
+        }
+        if (removed.notes.length === 0 && !this.reviewEditorOpen) {
+          this.reviewTrayOpen = false;
+          this.reviewTray.hidden = true;
+        }
+        this.refreshReviewSurfaceAndHighlights();
+        this.renderReviewTray();
+      }
+    }
+    this.notify(n === 1 ? "Inserted 1 review note into Composer" : `Inserted ${n} review notes into Composer`);
+  }
+
+  private copyReviewNotesMarkdown(): void {
+    if (!this.activePath || this.activeReviewNotes.length === 0) return;
+    const markdown = formatReviewNotesMarkdown(this.activePath, this.activeReviewNotes, this.resolvedReviewAnchors);
+    const n = this.activeReviewNotes.length;
+    void copyTextDeviceLocal(markdown).then((ok) => {
+      if (this.disposed) return;
+      this.notify(
+        ok
+          ? (n === 1 ? "Copied 1 review note as Markdown" : `Copied ${n} review notes as Markdown`)
+          : "Copy unavailable",
+      );
+    });
+  }
+}
+
+function safeBrowserStorage(win: Window): Storage | undefined {
+  try {
+    return win.localStorage;
+  } catch {
+    return undefined;
   }
 }

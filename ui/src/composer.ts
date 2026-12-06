@@ -1,3 +1,4 @@
+import { MAX_INPUT_BYTES } from "./attachment_protocol";
 import {
   ATTACHMENT_LIMIT_REASON,
   ImageStagingError,
@@ -16,6 +17,7 @@ import {
   type ComposerAttachment,
   type ComposerStagedImage,
 } from "./composer_attachments";
+import type { ReviewComposerStageResult } from "./file_review_notes";
 import type { InputDelivery } from "./input_results";
 import { bindKeyboardPreservingActivation } from "./keyboard_preserving_button";
 import { DEFAULT_COMPOSER_FONT_SIZE } from "./operator_preferences";
@@ -508,6 +510,62 @@ export class Composer {
     this.pickerScope = this.scopeGeneration;
     this.fileInput.click();
     return true;
+  }
+
+  /**
+   * Appends structured text (such as file review notes) to the local Composer
+   * draft and reveals the Composer panel. Strictly draft-only: never sends
+   * terminal input, never presses Enter, preserves existing draft bytes
+   * verbatim, preserves pending delivery / recovery / guard invariants, and
+   * reports whether the combined payload fits PTY input and durable storage.
+   */
+  appendDraftText(
+    text: string,
+    opts?: Readonly<{ focus?: boolean; beforeFocus?: () => void }>,
+  ): ReviewComposerStageResult {
+    if (this.destroyed || !text.trim()) return "unavailable";
+    // Never overwrite or hide an unresolved delivery/Restore recovery prompt.
+    if (this.pendingInsert !== undefined || this.lastRestore.length > 0) {
+      this.showWithoutFocus();
+      return "recovery_pending";
+    }
+    const trimmed = text.trimEnd();
+    const existing = this.textValue;
+    const next = existing.length === 0
+      ? trimmed
+      : existing.endsWith("\n\n")
+        ? `${existing}${trimmed}`
+        : existing.endsWith("\n")
+          ? `${existing}\n${trimmed}`
+          : `${existing}\n\n${trimmed}`;
+
+    const availability = this.options.availability();
+    const combinedSerialized = serializeComposerSegments([
+      Object.freeze({ kind: "text" as const, value: next }),
+      ...stagedArtifactSegments(this.attachments),
+    ], Date.now());
+    const normalizedCombined = normalizeComposedText(combinedSerialized);
+    const framedBytes = new TextEncoder().encode(normalizedCombined.replace(/\r?\n/g, "\r")).byteLength
+      + (availability.bracketedPasteMode ? 12 : 0);
+    if (framedBytes > MAX_INPUT_BYTES) {
+      return "too_large";
+    }
+
+    this.showWithoutFocus();
+    this.setText(next);
+    // Preserve an active multiline guard; otherwise promote empty/sent -> draft/blocked.
+    if (this.contentState !== "guard") {
+      this.contentState = availability.canInject ? "draft" : "blocked";
+    }
+    const persisted = this.flushStoredDraft();
+    this.render();
+    this.scheduleInsetPublication();
+    if (opts?.focus) {
+      opts.beforeFocus?.();
+      this.textarea.focus({ preventScroll: true });
+      this.textarea.setSelectionRange(next.length, next.length);
+    }
+    return persisted ? "staged_durable" : "staged_ephemeral";
   }
 
   /** Adds an explicitly chosen or dropped file/image through the same staging
@@ -1281,7 +1339,7 @@ export class Composer {
     }, SAVE_DEBOUNCE_MS);
   }
 
-  private flushStoredDraft(): void {
+  private flushStoredDraft(): boolean {
     if (this.saveTimer !== undefined) {
       window.clearTimeout(this.saveTimer);
       this.saveTimer = undefined;
@@ -1289,27 +1347,30 @@ export class Composer {
     const text = this.text();
     if (text.length === 0) {
       this.deleteStoredDraft();
-      return;
+      return true;
     }
     if (!this.storageKey) {
       this.storageDegraded = true;
       this.render();
-      return;
+      return false;
     }
     const value = JSON.stringify({ text, mode: this.mode, size: this.size, savedAt: Date.now() } satisfies StoredDraft);
     if (new TextEncoder().encode(value).byteLength > MAX_STORED_BYTES) {
       this.storageDegraded = true;
       this.storageFailures += 1;
       this.render();
-      return;
+      return false;
     }
     try {
       window.sessionStorage.setItem(this.storageKey, value);
+      this.storageDegraded = false;
       this.storageWrites += 1;
+      return true;
     } catch {
       this.storageDegraded = true;
       this.storageFailures += 1;
       this.render();
+      return false;
     }
   }
 

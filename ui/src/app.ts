@@ -198,11 +198,36 @@ async function mountUnifiedTerminal(params: MountUnifiedTerminalOptions): Promis
   const stopWatchingPreferences = preferences.watchExternalChanges({ refetchOnForeground: true });
   const disposeTap = installTapFeedback(document);
   const workspaceAPI = new WorkspaceAPI();
-  const fileDrawer = capabilities.fileBrowserRealms.length > 0
+  let mountedController: UnifiedPaneController | undefined;
+  let fileDrawer: FilePreviewDrawer | undefined;
+  fileDrawer = capabilities.fileBrowserRealms.length > 0
     ? new FilePreviewDrawer({
       realms: capabilities.fileBrowserRealms,
       win: window,
       topAnchor: () => root.querySelector<HTMLElement>(".persea-unified-toolbar"),
+      ...(mode === "control" ? {
+        composerBridge: Object.freeze({
+          listTargets: () => {
+            if (!mountedController || mountedController.state().disposed || mountedController.capabilityMode() !== "control") {
+              return [];
+            }
+            const incarnationId = currentScope || `session:${currentName ?? "active"}`;
+            const label = currentAlias || currentName || "Active terminal";
+            return Object.freeze([Object.freeze({ id: incarnationId, label, ...(decodedScope?.realm ? { realm: decodedScope.realm } : {}) })]);
+          },
+          getDefaultTargetId: () => currentScope || `session:${currentName ?? "active"}`,
+          insertIntoComposer: (text: string, targetId?: string) => {
+            if (!mountedController || mountedController.state().disposed) return "unavailable";
+            const incarnationId = currentScope || `session:${currentName ?? "active"}`;
+            if (targetId && targetId !== incarnationId) return "unavailable";
+            const covering = fileDrawer?.isCoveringViewport() ?? false;
+            return mountedController.stageComposerText(text, {
+              focus: true,
+              ...(covering ? { beforeFocus: () => { fileDrawer?.close(); } } : {}),
+            });
+          },
+        }),
+      } : {}),
     })
     : undefined;
   const desktopWorkspaceCapable = mode === "control" && workspacePosture(stablePostureEnvironment(window)) === "desktop";
@@ -389,6 +414,7 @@ async function mountUnifiedTerminal(params: MountUnifiedTerminalOptions): Promis
       if (identity) writeLastSession(window.localStorage, Object.freeze({ ...identity, at: Date.now() }));
     },
   });
+  mountedController = controller;
 
   const onPageHide = (event: PageTransitionEvent): void => {
     committedSession.abandon();
@@ -402,6 +428,7 @@ async function mountUnifiedTerminal(params: MountUnifiedTerminalOptions): Promis
   window.addEventListener("pageshow", onPageShow);
 
   const detachHostLifecycle = (): void => {
+    mountedController = undefined;
     modeSwitchAbort?.abort();
     modeSwitchAbort = undefined;
     committedSession.abandon();

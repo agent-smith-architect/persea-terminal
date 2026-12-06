@@ -5,7 +5,14 @@ export type MarkdownRenderOptions = Readonly<{
   doc?: Document;
   /** Optional handler invoked when clicking a relative file link inside Markdown. */
   onRelativeLink?: (href: string) => void;
+  /** Internal 1-based source line offset for nested block rendering (e.g. blockquotes). */
+  lineOffset?: number;
 }>;
+
+function markSourceLines(el: HTMLElement, startLine: number, endLine: number): void {
+  el.setAttribute("data-src-line-start", String(startLine));
+  el.setAttribute("data-src-line-end", String(Math.max(startLine, endLine)));
+}
 
 /**
  * Lightweight, zero-dependency, XSS-safe Markdown DOM renderer.
@@ -23,6 +30,7 @@ export function renderSafeMarkdown(
     ? { doc: docOrOptions }
     : (docOrOptions ?? {});
   const doc = opts.doc ?? document;
+  const lineOffset = opts.lineOffset ?? 0;
   const frag = doc.createDocumentFragment();
   const lines = source.replace(/\r\n?/g, "\n").split("\n");
   let i = 0;
@@ -37,6 +45,7 @@ export function renderSafeMarkdown(
     // Fenced code block (``` or ~~~)
     const fenceMatch = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
     if (fenceMatch) {
+      const startLine = lineOffset + i + 1;
       const fenceChar = fenceMatch[1]![0]!;
       const fenceLen = fenceMatch[1]!.length;
       const langHint = (fenceMatch[2] ?? "").trim().split(/\s+/)[0] ?? "";
@@ -51,8 +60,10 @@ export function renderSafeMarkdown(
         codeLines.push(lines[i]!);
         i++;
       }
+      const endLine = lineOffset + i;
       const pre = doc.createElement("pre");
       pre.className = "persea-md-pre";
+      markSourceLines(pre, startLine, endLine);
       const code = doc.createElement("code");
       const joined = codeLines.join("\n");
       const lang = langHint ? detectSyntaxLanguage(langHint) : undefined;
@@ -68,7 +79,9 @@ export function renderSafeMarkdown(
 
     // Horizontal rule
     if (/^ {0,3}([-*_])(?:\s*\1){2,}\s*$/.test(line)) {
-      frag.append(doc.createElement("hr"));
+      const hr = doc.createElement("hr");
+      markSourceLines(hr, lineOffset + i + 1, lineOffset + i + 1);
+      frag.append(hr);
       i++;
       continue;
     }
@@ -79,6 +92,7 @@ export function renderSafeMarkdown(
       const level = headingMatch[1]!.length;
       const tag = `h${Math.min(6, Math.max(1, level))}` as "h1" | "h2" | "h3" | "h4" | "h5" | "h6";
       const h = doc.createElement(tag);
+      markSourceLines(h, lineOffset + i + 1, lineOffset + i + 1);
       appendInline(h, headingMatch[2]!, doc, opts.onRelativeLink);
       frag.append(h);
       i++;
@@ -87,23 +101,29 @@ export function renderSafeMarkdown(
 
     // Blockquote
     if (/^ {0,3}>\s?/.test(line)) {
+      const startLine = lineOffset + i + 1;
+      const quoteOffset = lineOffset + i;
       const quoteLines: string[] = [];
       while (i < lines.length && /^ {0,3}>\s?/.test(lines[i]!)) {
         quoteLines.push(lines[i]!.replace(/^ {0,3}>\s?/, ""));
         i++;
       }
+      const endLine = lineOffset + i;
       const bq = doc.createElement("blockquote");
-      bq.append(renderSafeMarkdown(quoteLines.join("\n"), opts));
+      markSourceLines(bq, startLine, endLine);
+      bq.append(renderSafeMarkdown(quoteLines.join("\n"), { ...opts, lineOffset: quoteOffset }));
       frag.append(bq);
       continue;
     }
 
     // Pipe table (header + separator row)
     if (i + 1 < lines.length && line.includes("|") && /^\s*\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)+\|?\s*$/.test(lines[i + 1]!)) {
+      const tableStart = lineOffset + i + 1;
       const table = doc.createElement("table");
       table.className = "persea-md-table";
       const thead = doc.createElement("thead");
       const headRow = doc.createElement("tr");
+      markSourceLines(headRow, tableStart, tableStart);
       for (const cellText of splitTableRow(line)) {
         const th = doc.createElement("th");
         appendInline(th, cellText, doc, opts.onRelativeLink);
@@ -115,6 +135,7 @@ export function renderSafeMarkdown(
       const tbody = doc.createElement("tbody");
       while (i < lines.length && lines[i]!.trim() !== "" && lines[i]!.includes("|")) {
         const tr = doc.createElement("tr");
+        markSourceLines(tr, lineOffset + i + 1, lineOffset + i + 1);
         for (const cellText of splitTableRow(lines[i]!)) {
           const td = doc.createElement("td");
           appendInline(td, cellText, doc, opts.onRelativeLink);
@@ -133,6 +154,7 @@ export function renderSafeMarkdown(
       const ul = doc.createElement("ul");
       while (i < lines.length && /^ {0,3}[-*+]\s+/.test(lines[i]!)) {
         const li = doc.createElement("li");
+        markSourceLines(li, lineOffset + i + 1, lineOffset + i + 1);
         appendInline(li, lines[i]!.replace(/^ {0,3}[-*+]\s+/, ""), doc, opts.onRelativeLink);
         ul.append(li);
         i++;
@@ -146,6 +168,7 @@ export function renderSafeMarkdown(
       const ol = doc.createElement("ol");
       while (i < lines.length && /^ {0,3}\d+[.)]\s+/.test(lines[i]!)) {
         const li = doc.createElement("li");
+        markSourceLines(li, lineOffset + i + 1, lineOffset + i + 1);
         appendInline(li, lines[i]!.replace(/^ {0,3}\d+[.)]\s+/, ""), doc, opts.onRelativeLink);
         ol.append(li);
         i++;
@@ -155,6 +178,7 @@ export function renderSafeMarkdown(
     }
 
     // Paragraph (coalesce contiguous plain lines)
+    const paraStart = lineOffset + i + 1;
     const paraLines: string[] = [line];
     i++;
     while (
@@ -165,7 +189,9 @@ export function renderSafeMarkdown(
       paraLines.push(lines[i]!);
       i++;
     }
+    const paraEnd = lineOffset + i;
     const p = doc.createElement("p");
+    markSourceLines(p, paraStart, paraEnd);
     appendInline(p, paraLines.join(" "), doc, opts.onRelativeLink);
     frag.append(p);
   }

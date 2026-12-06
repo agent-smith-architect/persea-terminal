@@ -14,6 +14,11 @@ import {
   resolveRelativeFilePath,
 } from "../src/file_browser_view";
 import { renderSafeMarkdown } from "../src/markdown_render";
+import {
+  FileReviewNoteStore,
+  formatAnchorLocation,
+  formatReviewNotesMarkdown,
+} from "../src/file_review_notes";
 import { clampDrawerWidthPct, DRAWER_DEFAULT_WIDTH_PCT, parseDrawerPrefs } from "../src/file_preview_drawer";
 import {
   detectSyntaxLanguage,
@@ -267,6 +272,12 @@ const fenceSpans = frag.findAll("pre")[0]!.findAll("span");
 assertOk(fenceSpans.some((s) => s.className === "persea-tok-kw" && s.textContent === "const"), "fenced ts block should be syntax-highlighted");
 assertEqual(frag.findAll("blockquote").length, 1);
 assertEqual(frag.findAll("li").length, 2);
+// Source-line stamping on rendered Markdown blocks for Raw <-> Rendered re-anchoring
+assertEqual(frag.findAll("h1")[0]!.attrs.get("data-src-line-start"), "1");
+assertEqual(frag.findAll("h1")[0]!.attrs.get("data-src-line-end"), "1");
+assertEqual(frag.findAll("blockquote")[0]!.attrs.get("data-src-line-start"), "10");
+assertEqual(frag.findAll("pre")[0]!.attrs.get("data-src-line-start"), "12");
+assertEqual(frag.findAll("pre")[0]!.attrs.get("data-src-line-end"), "14");
 
 // 5. Drawer preference parsing & width clamping
 assertEqual(clampDrawerWidthPct(10), 30);
@@ -283,5 +294,156 @@ assertDeepEqual(
   parseDrawerPrefs(JSON.stringify({ widthPct: 5, side: "top", userChoseSide: "yes" })),
   { widthPct: 30, side: "right", userChoseSide: false },
 );
+
+// 6. Selection-based Review Notes store & Roughdraft-inspired Markdown formatter
+{
+  const backing = new Map<string, string>();
+  const fakeStorage = {
+    get length() { return backing.size; },
+    clear() { backing.clear(); },
+    key(i: number) { return [...backing.keys()][i] ?? null; },
+    getItem(k: string) { return backing.get(k) ?? null; },
+    setItem(k: string, v: string) { backing.set(k, v); },
+    removeItem(k: string) { backing.delete(k); },
+  } as Storage;
+
+  const store = new FileReviewNoteStore(fakeStorage);
+  assertEqual(store.list("local", "/srv/repo/README.md").length, 0);
+
+  const added1 = store.add("local", "/srv/repo/README.md", {
+    anchor: {
+      kind: "quote",
+      exact: "legacy parser",
+      prefix: "replace the ",
+      suffix: " before launch",
+      startLine: 14,
+      endLine: 16,
+      sectionHeading: "Migration",
+    },
+    comment: "Prefer the streaming decoder.",
+    suggestion: "streaming decoder",
+  }, "2026-12-06T12:00:00.000Z");
+  assertEqual(added1.note?.id, "s1");
+  assertEqual(added1.note?.kind, "suggestion");
+
+  const added2 = store.add("local", "/srv/repo/README.md", {
+    anchor: { kind: "lines", startLine: 42, endLine: 49 },
+    comment: "Exit early on abort.",
+  }, "2026-12-06T12:01:00.000Z");
+  assertEqual(added2.note?.id, "c2");
+  assertEqual(added2.note?.kind, "comment");
+
+  const added3 = store.add("local", "/srv/repo/README.md", {
+    anchor: { kind: "file" },
+    comment: "Solid overall plan.",
+  }, "2026-12-06T12:02:00.000Z");
+  assertEqual(added3.note?.id, "c3");
+
+  // Unchanged suggestion text stays a plain comment, not a suggestion.
+  const unchangedSug = store.add("local", "/srv/repo/other.ts", {
+    anchor: { kind: "quote", exact: "foo", startLine: 3, endLine: 3 },
+    comment: "Check naming",
+    suggestion: "foo",
+  }, "2026-12-06T12:03:00.000Z");
+  assertEqual(unchangedSug.note?.kind, "comment");
+  assertEqual(unchangedSug.note?.id, "c1");
+
+  // File isolation
+  assertEqual(store.list("local", "/srv/repo/README.md").length, 3);
+  assertEqual(store.list("local", "/srv/repo/other.ts").length, 1);
+
+  const md = formatReviewNotesMarkdown("/srv/repo/README.md", store.list("local", "/srv/repo/README.md"));
+  assertOk(md.includes("Review notes for `/srv/repo/README.md`:"), "missing header");
+  assertOk(md.includes("- **[s1]** `L14-L16` (§ `Migration`)"), "missing code-encoded suggestion heading & span");
+  assertOk(md.includes("`{~~legacy parser~>streaming decoder~~}`"), "missing CriticMarkup inline edit");
+  assertOk(md.includes("Context: `replace the [legacy parser] before launch`"), "short exact quote should include context");
+  assertOk(md.includes("Comment: Prefer the streaming decoder."), "missing comment");
+  assertOk(md.includes("- **[c2]** `L42-L49`"), "missing line-range note");
+  assertOk(md.includes("- **[overall]**\n  Solid overall plan."), "missing overall file note");
+
+  // Source-derived Markdown/HTML in quotes and headings stays literal code, and `~>` forces fenced blocks
+  const safeExport = formatReviewNotesMarkdown("/srv/repo/doc.md", [
+    {
+      id: "c1",
+      kind: "comment",
+      anchor: { kind: "quote", exact: "[click](https://evil.example) <script>x</script>", startLine: 2, endLine: 2, sectionHeading: "Heading [a](b)" },
+      comment: "Verify escaping",
+      createdAt: "2026-12-06T12:00:00.000Z",
+      updatedAt: "2026-12-06T12:00:00.000Z",
+    },
+    {
+      id: "s2",
+      kind: "suggestion",
+      anchor: { kind: "quote", exact: "a ~> b", startLine: 4, endLine: 4 },
+      comment: "Delimiter inside text must not emit ambiguous CriticMarkup",
+      suggestion: "a -> c",
+      createdAt: "2026-12-06T12:00:00.000Z",
+      updatedAt: "2026-12-06T12:00:00.000Z",
+    },
+  ]);
+  assertOk(safeExport.includes("(§ `Heading [a](b)`)"), "section heading must be code-encoded");
+  assertOk(safeExport.includes("> `[click](https://evil.example) <script>x</script>`"), "short quote must be code-encoded");
+  assertOk(!safeExport.includes("{~~a ~> b"), "delimiter ~> must fall back to fenced blocks");
+  assertOk(safeExport.includes("Original:\n  ```text\n  a ~> b\n  ```"), "fenced original expected");
+
+  // Multiline suggestion containing triple backticks gets safe longer fence
+  const multiMd = formatReviewNotesMarkdown("/srv/repo/doc.md", [{
+    id: "s1",
+    kind: "suggestion",
+    anchor: { kind: "quote", exact: "```js\nold()\n```", startLine: 5, endLine: 7 },
+    comment: "Use safer helper",
+    suggestion: "```js\nnewFn()\n```",
+    createdAt: "2026-12-06T12:00:00.000Z",
+    updatedAt: "2026-12-06T12:00:00.000Z",
+  }]);
+  assertOk(multiMd.includes("````text"), "multiline block containing ``` must use a 4-backtick fence");
+
+  assertEqual(formatAnchorLocation({ kind: "quote", exact: "hi", startLine: 8, endLine: 10, sectionHeading: "Intro" }), "L8–L10 · § Intro");
+  assertEqual(formatAnchorLocation({ kind: "file" }), "File");
+
+  // Oversized comment rejected cleanly instead of silently truncated
+  const oversized = store.add("local", "/srv/repo/README.md", {
+    anchor: { kind: "file" },
+    comment: "x".repeat(8001),
+  });
+  assertEqual(oversized.persisted, false);
+  assertEqual(oversized.error, "too_long");
+  assertEqual(store.list("local", "/srv/repo/README.md").length, 3);
+
+  // Snapshot removal deletes ONLY exact exported (id, updatedAt) pairs and preserves concurrent additions/edits
+  const snapBefore = store.list("local", "/srv/repo/README.md").map((n) => ({ id: n.id, updatedAt: n.updatedAt }));
+  const editedC2 = store.update("local", "/srv/repo/README.md", "c2", { comment: "Exit immediately on abort." }, "2026-12-06T12:05:00.000Z");
+  assertEqual(editedC2.persisted, true);
+  assertEqual(editedC2.note?.comment, "Exit immediately on abort.");
+  const concurrent = store.add("local", "/srv/repo/README.md", { anchor: { kind: "file" }, comment: "Concurrent note" }, "2026-12-06T12:06:00.000Z");
+  assertEqual(concurrent.persisted, true);
+  const afterSnapRemove = store.removeSnapshot("local", "/srv/repo/README.md", snapBefore);
+  assertEqual(afterSnapRemove.persisted, true);
+  assertEqual(afterSnapRemove.removedCount, 2, "only unchanged s1 and c3 should be removed");
+  assertDeepEqual(afterSnapRemove.notes.map((n) => n.id), ["c2", "c4"], "edited c2 and concurrent c4 must survive Clear after insert");
+
+  // Storage write failure refuses save cleanly without destroying existing notes
+  const failingStorage = {
+    get length() { return backing.size; },
+    clear() {},
+    key(i: number) { return [...backing.keys()][i] ?? null; },
+    getItem(k: string) { return backing.get(k) ?? null; },
+    setItem() { throw new Error("QuotaExceededError"); },
+    removeItem() { throw new Error("QuotaExceededError"); },
+  } as Storage;
+  const failStore = new FileReviewNoteStore(failingStorage);
+  const failedAdd = failStore.add("local", "/srv/repo/README.md", { anchor: { kind: "file" }, comment: "Should fail cleanly" });
+  assertEqual(failedAdd.persisted, false);
+  assertEqual(failedAdd.error, "storage_full");
+  assertEqual(failedAdd.notes.length, 2, "failed write must retain existing stored notes untouched");
+
+  assertEqual(store.remove("local", "/srv/repo/README.md", "c2").notes.length, 1);
+  assertEqual(store.clear("local", "/srv/repo/README.md").persisted, true);
+  assertEqual(store.list("local", "/srv/repo/README.md").length, 0);
+
+  // Resilient to corrupt storage JSON
+  fakeStorage.setItem("persea-file-review-notes-v1", "{corrupt");
+  assertEqual(store.list("local", "/srv/repo/README.md").length, 0);
+}
 
 console.log("FILE_BROWSER_UNIT_PASS");
