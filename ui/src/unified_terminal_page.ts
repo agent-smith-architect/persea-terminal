@@ -338,10 +338,16 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   private projectedBuffer: "normal" | "alternate" = "normal";
   private applyingProjection = false;
   private presented = true;
+  private presentationEpoch = 0;
+  private needsRendererRefresh = false;
+  private keysResizeFrame?: number;
+  private fontSizeFrame?: number;
   private parkedAnchor?: ScrollAnchor;
   private selectionPointerActive = false;
   private selectionEdgeActive = false;
-  private nativeInput: "wheel" | "touch" | undefined;
+  private nativeInput: "wheel" | "touch" | "key" | "pointer" | undefined;
+  private nativeInputTimer?: number;
+  private viewportPointerDown = false;
   private writesInFlight = 0;
   private lastQueuedWrite?: { generation: number; callbacks: Array<() => void>; afterAckCallbacks: Array<() => void> };
   // During initial history backlog catch-up (committed && !modeFrameSeen),
@@ -1702,7 +1708,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     // notice instead of covering its button: the strip and the toast read
     // this offset, which is zero while the paused notice is not shown.
     const pausedResize = new ResizeObserver(() => {
-      if (this.closed) return;
+      if (this.closed || !this.presented) return;
       const height = paused.getBoundingClientRect().height;
       shell.style.setProperty("--persea-unified-paused-offset", height > 0 ? `${Math.ceil(height) + PAUSED_NOTICE_GAP_PX}px` : "0px");
     });
@@ -1711,27 +1717,26 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     const keysPointerDown = (event: PointerEvent): void => { this.keysPointers.add(event.pointerId); };
     const keysPointerEnd = (event: PointerEvent): void => {
       // Wait until the activation handler has completed before moving controls.
-      queueMicrotask(() => { this.keysPointers.delete(event.pointerId); if (!this.closed) this.measureKeysPanel(); });
+      queueMicrotask(() => { this.keysPointers.delete(event.pointerId); if (!this.closed && this.presented) this.measureKeysPanel(); });
     };
     shell.addEventListener("pointerdown", keysPointerDown, true);
     window.addEventListener("pointerup", keysPointerEnd, true);
     window.addEventListener("pointercancel", keysPointerEnd, true);
     this.cleanupListeners.push(() => shell.removeEventListener("pointerdown", keysPointerDown, true), () => window.removeEventListener("pointerup", keysPointerEnd, true), () => window.removeEventListener("pointercancel", keysPointerEnd, true));
-    let keysResizeFrame: number | undefined;
     const keysResize = new ResizeObserver(() => {
-      if (keysResizeFrame !== undefined) return;
+      if (this.closed || !this.presented || this.keysResizeFrame !== undefined) return;
       // The composer and key strip share a height budget. Settle those writes
       // together outside ResizeObserver delivery, after the strip mode is known.
-      keysResizeFrame = requestAnimationFrame(() => {
-        keysResizeFrame = undefined;
-        if (!this.closed) { this.measureKeysPanel(); this.composer?.remeasureInset(); }
+      this.keysResizeFrame = requestAnimationFrame(() => {
+        this.keysResizeFrame = undefined;
+        if (!this.closed && this.presented) { this.measureKeysPanel(); this.composer?.remeasureInset(); }
       });
     });
     keysResize.observe(shell);
     keysResize.observe(composerDock);
     keysResize.observe(toolbar);
     keysResize.observe(keyBar);
-    this.cleanupListeners.push(() => { keysResize.disconnect(); if (keysResizeFrame !== undefined) cancelAnimationFrame(keysResizeFrame); }, () => this.barKeyDisposers.splice(0).forEach((dispose) => dispose()));
+    this.cleanupListeners.push(() => { keysResize.disconnect(); if (this.keysResizeFrame !== undefined) { cancelAnimationFrame(this.keysResizeFrame); this.keysResizeFrame = undefined; } }, () => this.barKeyDisposers.splice(0).forEach((dispose) => dispose()));
     options.root.replaceChildren(shell);
     this.shell = shell;
     this.insetViewport = options.viewportInset ?? (typeof window === "undefined" ? undefined : window.visualViewport ?? undefined);
@@ -1988,13 +1993,24 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     }));
 
     const onViewportScroll = () => {
+      if (this.closed || !this.presented) return;
+      if (this.parkedAnchor !== undefined) {
+        // Ignore browser scrollTop=0 reset events while a parked anchor is
+        // waiting for layout restoration; release immediately on real user
+        // input (wheel, touch, scroll keys, scrollbar drag) or any positive
+        // scroll movement away from the last programmatic write.
+        const positiveUserMove = this.viewport.scrollTop > 0
+          && Math.abs(this.viewport.scrollTop - this.lastSyncedScrollTop) > 1;
+        if (this.nativeInput === undefined && !this.viewportPointerDown && !positiveUserMove) return;
+        this.parkedAnchor = undefined;
+      }
       if (this.liveScrollFrame !== undefined || this.writesInFlight > 0) {
         // Ignore the asynchronous scroll event fired by our own programmatic
         // scrollTop assignment (or horizontal-only scroll) while LIVE writes or
         // a deferred LIVE sync are pending: applyCanonicalScroll against a
         // not-yet-resized scrollRange would push host.style.top past
         // scrollRange and break isFollowingTail().
-        if (Math.abs(this.viewport.scrollTop - this.lastSyncedScrollTop) <= 1 && this.nativeInput === undefined) {
+        if (Math.abs(this.viewport.scrollTop - this.lastSyncedScrollTop) <= 1 && this.nativeInput === undefined && !this.viewportPointerDown) {
           return;
         }
       }
@@ -2017,23 +2033,58 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     viewport.addEventListener("scroll", onViewportScroll, { passive: true });
     this.cleanupListeners.push(() => viewport.removeEventListener("scroll", onViewportScroll));
 
-    const markNativeInput = (kind: "wheel" | "touch") => {
+    const markNativeInput = (kind: "wheel" | "touch" | "key" | "pointer", holdMs = 0) => {
       this.nativeInput = kind;
-      setTimeout(() => {
+      if (this.nativeInputTimer !== undefined) {
+        window.clearTimeout(this.nativeInputTimer);
+        this.nativeInputTimer = undefined;
+      }
+      this.nativeInputTimer = window.setTimeout(() => {
+        this.nativeInputTimer = undefined;
         if (this.nativeInput === kind) this.nativeInput = undefined;
-      }, 0);
+      }, holdMs);
     };
     const onWheel = () => markNativeInput("wheel");
     const onTouch = () => markNativeInput("touch");
+    const onViewportPointerDown = () => {
+      this.viewportPointerDown = true;
+      markNativeInput("pointer", 100);
+    };
+    const onViewportPointerEnd = () => {
+      this.viewportPointerDown = false;
+    };
+    const onViewportKeyDown = (event: KeyboardEvent) => {
+      if (
+        event.key === "PageDown"
+        || event.key === "PageUp"
+        || event.key === "Home"
+        || event.key === "End"
+        || event.key === "ArrowDown"
+        || event.key === "ArrowUp"
+        || event.key === " "
+      ) {
+        markNativeInput("key", 100);
+      }
+    };
     viewport.addEventListener("wheel", onWheel, { passive: true, capture: true });
     viewport.addEventListener("touchstart", onTouch, { passive: true, capture: true });
     viewport.addEventListener("touchmove", onTouch, { passive: true, capture: true });
     viewport.addEventListener("touchend", onTouch, { passive: true, capture: true });
+    viewport.addEventListener("pointerdown", onViewportPointerDown, { passive: true, capture: true });
+    viewport.addEventListener("keydown", onViewportKeyDown, { passive: true, capture: true });
+    window.addEventListener("pointerup", onViewportPointerEnd, { passive: true, capture: true });
+    window.addEventListener("pointercancel", onViewportPointerEnd, { passive: true, capture: true });
+    window.addEventListener("blur", onViewportPointerEnd);
     this.cleanupListeners.push(
       () => viewport.removeEventListener("wheel", onWheel, true),
       () => viewport.removeEventListener("touchstart", onTouch, true),
       () => viewport.removeEventListener("touchmove", onTouch, true),
       () => viewport.removeEventListener("touchend", onTouch, true),
+      () => viewport.removeEventListener("pointerdown", onViewportPointerDown, true),
+      () => viewport.removeEventListener("keydown", onViewportKeyDown, true),
+      () => window.removeEventListener("pointerup", onViewportPointerEnd, true),
+      () => window.removeEventListener("pointercancel", onViewportPointerEnd, true),
+      () => window.removeEventListener("blur", onViewportPointerEnd),
     );
 
     let terminalLongPressTimer: number | undefined;
@@ -2409,6 +2460,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       // the prompt, while an operator scrolled up in history stays pinned to
       // their reading anchor instead of being yanked to the bottom.
       revealLiveEdgeForOverlay: () => {
+        if (this.closed || !this.presented) return;
         const anchor = this.captureResizeAnchor();
         this.syncNativeScroll(anchor.following, anchor);
       },
@@ -3891,7 +3943,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   // when the previous generation closed. The hook, when present, has the last
   // word (workspace per-pane routing).
   private claimFocusOnCommit(): boolean {
-    if (this.selectMode) return false;
+    if (this.selectMode || !this.presented) return false;
     const coarsePointer = this.coarsePointerQuery?.matches === true;
     const restoreKeyboardOnCommit = this.restoreKeyboardOnCommit;
     const context: CommitFocusContext = Object.freeze({
@@ -4187,8 +4239,10 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       // the grant, arrives after the whole history backlog, so every
       // admission learns when its view has caught up.
       this.send({ type: "MODE_REQUEST", version: 1, source: frame.source, epoch: frame.epoch, mode: this.options.capabilityMode === "control" ? "CONTROL" : "OBSERVE" });
-      if (this.claimFocusOnCommit()) this.terminal.focus();
-      this.restoreKeyboardOnCommit = false;
+      if (this.options.capabilityMode !== "control") {
+        if (this.claimFocusOnCommit()) this.focusTerminalPreservingKeyboard();
+        this.restoreKeyboardOnCommit = false;
+      }
       if (this.admittedViaTakeover) {
         this.admittedViaTakeover = false;
         this.showToast("Control taken from another window");
@@ -4223,6 +4277,12 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
         }
         this.modeReceived = true;
         this.pauseOnPreControlDrop = false;
+        if (firstMode && this.options.capabilityMode === "control") {
+          if (this.controlGranted && this.claimFocusOnCommit()) {
+            this.focusTerminalPreservingKeyboard();
+          }
+          this.restoreKeyboardOnCommit = false;
+        }
         if (firstMode && this.backlogScrollSyncDeferred) {
           const bufferTypeAtMode = this.terminal.buffer.active.type;
           const syncAfterBacklog = () => {
@@ -5193,9 +5253,15 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     if (this.refusalTimer !== undefined) clearTimeout(this.refusalTimer);
     this.setTypingPaused(false);
     if (this.toastTimer !== undefined) clearTimeout(this.toastTimer);
+    if (this.nativeInputTimer !== undefined) window.clearTimeout(this.nativeInputTimer);
+    this.nativeInputTimer = undefined;
     if (this.reconcileFrame !== undefined) cancelAnimationFrame(this.reconcileFrame);
     if (this.autoFitFrame !== undefined) cancelAnimationFrame(this.autoFitFrame);
     this.autoFitFrame = undefined;
+    if (this.fontSizeFrame !== undefined) cancelAnimationFrame(this.fontSizeFrame);
+    this.fontSizeFrame = undefined;
+    if (this.keysResizeFrame !== undefined) cancelAnimationFrame(this.keysResizeFrame);
+    this.keysResizeFrame = undefined;
     this.cancelLiveScrollSync();
     this.lastQueuedWrite = undefined;
     this.resolveWriteDrainWaiters();
@@ -5362,6 +5428,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.pendingResumeStream = undefined;
     this.resumeOffer = undefined;
     this.projectedRow = -1;
+    this.parkedAnchor = undefined;
     this.followingTail = true;
     this.normalAnchor = { bufferType: "normal", row: 0, fraction: 0, scalarRemainder: 0, following: true };
     // Reset exactly once per admission, after everything queued before it
@@ -6225,7 +6292,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
 	  // "uncertain" deliberately retains the seal until transport lifecycle
 	  // produces an exact successor or terminal transition.
 	  this.updateGeometryControl();
-	  this.showRefusalNotice(result.message);
+	  if (this.presented) this.showRefusalNotice(result.message);
 	});
   }
 
@@ -6495,11 +6562,11 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     // Capture against the CURRENT laid-out evictionOffset (before syncNativeScroll
     // advances evictionOffset for newly evicted rows), so restoring anchor.absRow
     // after syncEvictionOffset() keeps a parked reader glued to the exact same line.
+    const top = Math.max(0, this.viewport.scrollTop);
     const measured = this.cellHeightPixels || this.measureCellHeight() || 0;
     if (!(measured > 0)) {
-      return { bufferType, row: 0, fraction: 0, scalarRemainder: 0, following: this.isFollowingTail() };
+      return { bufferType, row: 0, fraction: 0, scalarRemainder: 0, scrollTop: top, following: this.isFollowingTail() };
     }
-    const top = Math.max(0, this.viewport.scrollTop);
     const relY = top - this.rowZeroY;
     if (relY < 0) {
       return {
@@ -6508,6 +6575,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
         absRow: bufferType === "normal" ? this.evictionOffset : undefined,
         fraction: 0,
         scalarRemainder: 0,
+        scrollTop: top,
         inTopGutter: true,
         gutterTop: top,
         following: this.isFollowingTail(),
@@ -6522,6 +6590,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       absRow: bufferType === "normal" ? this.evictionOffset + row : undefined,
       fraction: Math.max(0, Math.min(0.999_999, scalarRemainder / measured)),
       scalarRemainder,
+      scrollTop: top,
       following: this.isFollowingTail(),
     };
   }
@@ -6558,9 +6627,10 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     });
   }
 
-  private syncNativeScroll(followTail: boolean, requestedAnchor?: ScrollAnchor): void {
+  private syncNativeScroll(followTail: boolean, requestedAnchor?: ScrollAnchor): boolean {
     this.cancelLiveScrollSync();
-    if (this.closed || !this.presented) return;
+    if (this.closed || !this.presented) return false;
+    this.refreshPresentedRendererIfNeeded();
     const grid = this.measureGrid();
     if (grid === undefined) {
       // Do not spin 60fps layout retries while detached/parked or zero-sized;
@@ -6568,7 +6638,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       if (this.shell.isConnected && this.viewport.clientWidth > 0 && this.viewport.clientHeight > 0) {
         this.scheduleReconcile();
       }
-      return;
+      return false;
     }
     this.pinXtermToLiveTail();
     const anchor = requestedAnchor ?? this.captureAnchor();
@@ -6659,16 +6729,21 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
         targetTop = this.viewport.scrollTop;
       }
     } else if (buffer.type === this.projectedBuffer) {
-      targetTop = Math.min(this.viewport.scrollTop, maximumTop);
+      const savedTop = anchor.bufferType === buffer.type && anchor.scrollTop !== undefined
+        ? anchor.scrollTop
+        : this.viewport.scrollTop;
+      targetTop = Math.min(savedTop, maximumTop);
     }
     this.projectedBuffer = buffer.type;
     this.projectedRow = historyRows;
     this.viewport.scrollTop = Math.max(0, Math.min(maximumTop, targetTop));
     this.lastSyncedScrollTop = this.viewport.scrollTop;
+    this.parkedAnchor = undefined;
     this.renderHistoryBackdrop();
     if (this.searchOpen) this.syncLiveSearchHighlight(this.searchSegments);
     this.updateFitWidthChip();
     if (metricsChanged) this.refreshGeometryAffordances();
+    return true;
   }
 
   toggleReaderSplit(): boolean {
@@ -6708,6 +6783,38 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     });
   }
 
+  // Repairs xterm's DOM renderer after detached/hidden parking. While a pane
+  // is detached or display:none, xterm's DOM WidthCache probes read offsetWidth=0
+  // and can stamp ~cellWidth inline letter-spacing onto rendered spans or
+  // .xterm-rows (which TerminalHistoryBackdrop also copies). On the first
+  // measurable presented frame, toggling fontWeight between equivalent CSS
+  // weights ("normal" <-> "400") and restoring it forces DomRenderer's
+  // _handleOptionsChanged() -> _updateDimensions() + _widthCache.setFont()
+  // (clearing WidthCache) + _setDefaultSpacing() against live connected probes
+  // WITHOUT touching ThemeService (preserving OSC 4/10/11/12 runtime palette
+  // colors), without creating <style> elements, and without resizing tmux,
+  // followed by full row refresh and backdrop invalidation.
+  private refreshPresentedRendererIfNeeded(): void {
+    if (
+      this.closed
+      || !this.presented
+      || !this.needsRendererRefresh
+      || !this.shell.isConnected
+      || this.viewport.clientWidth <= 0
+      || this.viewport.clientHeight <= 0
+    ) {
+      return;
+    }
+    this.needsRendererRefresh = false;
+    const currentWeight = this.terminal.options.fontWeight ?? "normal";
+    this.terminal.options.fontWeight = currentWeight === "normal" ? "400" : "normal";
+    this.terminal.options.fontWeight = currentWeight;
+    if (this.terminal.rows > 0) {
+      this.terminal.refresh(0, this.terminal.rows - 1);
+    }
+    this.historyBackdrop.invalidate();
+  }
+
   // Saves the current scroll anchor ahead of a DOM reparenting move (split,
   // swap, dock, or promotion) so browser scrollTop=0 resets never lose reading
   // position or tail-following.
@@ -6722,20 +6829,32 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     if (this.closed || !this.presented || this.parkedAnchor === undefined) return;
     if (this.viewport.clientWidth > 0 && this.viewport.clientHeight > 0) {
       const restored = this.parkedAnchor;
-      this.parkedAnchor = undefined;
       this.syncNativeScroll(restored.following, restored);
     }
   }
 
   // Suspends DOM/layout/rAF projection and auto-claim eligibility while a pane
-  // is detached in the workspace pool, saving its scroll anchor beforehand and
-  // restoring it cleanly on re-presentation without resizing tmux.
+  // is detached in the workspace pool (or hidden by workspace zoom), saving its
+  // scroll anchor beforehand and restoring it cleanly on re-presentation without
+  // resizing tmux.
   setPresented(presented: boolean): void {
     if (this.closed || this.presented === presented) return;
+    this.presentationEpoch += 1;
     if (!presented) {
       this.saveScrollAnchor();
       this.presented = false;
+      this.needsRendererRefresh = true;
+      this.composer?.setPresented(false);
       this.cancelLiveScrollSync();
+      if (this.fontSizeFrame !== undefined) {
+        cancelAnimationFrame(this.fontSizeFrame);
+        this.fontSizeFrame = undefined;
+        this.fitting = false;
+      }
+      if (this.keysResizeFrame !== undefined) {
+        cancelAnimationFrame(this.keysResizeFrame);
+        this.keysResizeFrame = undefined;
+      }
       if (this.searchRefreshTimer !== undefined) {
         window.clearTimeout(this.searchRefreshTimer);
         this.searchRefreshTimer = undefined;
@@ -6754,7 +6873,9 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       return;
     }
     this.presented = true;
+    this.refreshPresentedRendererIfNeeded();
     this.restoreScrollAnchor();
+    this.composer?.setPresented(true);
     if (this.prepared) this.scheduleAutoFitFont();
     else this.scheduleReconcile();
   }
@@ -7116,6 +7237,23 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
 
   private bufferChanged(type: "normal" | "alternate"): void {
     if (type === this.activeBufferType) return;
+    if (!this.presented) {
+      if (this.activeBufferType === "normal" && this.parkedAnchor?.bufferType === "normal") {
+        this.normalAnchor = this.parkedAnchor;
+      }
+      this.activeBufferType = type;
+      this.projectedRow = -1;
+      this.needsRendererRefresh = true;
+      if (type === "alternate") {
+        this.finishHistoryDrag(false);
+        this.selectionAnchor = undefined;
+        this.historyBackdrop.hide();
+        this.parkedAnchor = { bufferType: "alternate", row: 0, fraction: 0, scalarRemainder: 0, following: true };
+      } else {
+        this.parkedAnchor = this.normalAnchor;
+      }
+      return;
+    }
     if (this.activeBufferType === "normal") {
       this.normalAnchor = this.captureAnchor("normal", this.terminal.buffer.normal.baseY);
     }
@@ -7171,9 +7309,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   // cleanly to the bottom instead of drifting into scrollback.
   private captureResizeAnchor(): ScrollAnchor {
     if (this.parkedAnchor !== undefined) {
-      const restored = this.parkedAnchor;
-      this.parkedAnchor = undefined;
-      return restored;
+      return this.parkedAnchor;
     }
     const captured = this.captureAnchor();
     if (this.followingTail && Math.abs(this.viewport.scrollTop - this.lastSyncedScrollTop) <= 2) {
@@ -7288,20 +7424,36 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   }
 
   private applyFontSize(value: number, anchor: ScrollAnchor): void {
-    if (this.closed || Math.abs((this.terminal.options.fontSize ?? UNIFIED_SEED_FONT_SIZE) - value) < 0.01) {
+    if (this.closed) return;
+    if (!this.presented) {
+      if (Math.abs((this.terminal.options.fontSize ?? UNIFIED_SEED_FONT_SIZE) - value) >= 0.01) {
+        this.terminal.options.fontSize = value;
+        this.needsRendererRefresh = true;
+      }
+      return;
+    }
+    if (Math.abs((this.terminal.options.fontSize ?? UNIFIED_SEED_FONT_SIZE) - value) < 0.01) {
       this.syncNativeScroll(anchor.following, anchor);
       return;
+    }
+    if (this.fontSizeFrame !== undefined) {
+      cancelAnimationFrame(this.fontSizeFrame);
+      this.fontSizeFrame = undefined;
     }
     this.fitting = true;
     const admission = this.prepared;
     const replaying = this.replaying;
+    const epoch = this.presentationEpoch;
     this.terminal.options.fontSize = value;
-    requestAnimationFrame(() => {
+    this.fontSizeFrame = requestAnimationFrame(() => {
+      this.fontSizeFrame = undefined;
       if (this.closed) return;
       this.fitting = false;
+      if (!this.presented || epoch !== this.presentationEpoch) return;
       // A replay may finish between the font change and this layout callback.
       // Its fresh transcript owns the viewport; an older anchor must not move it.
-      if (!replaying && !this.replaying && this.prepared === admission) this.syncNativeScroll(anchor.following, anchor);
+      const effective = this.parkedAnchor ?? anchor;
+      if (!replaying && !this.replaying && this.prepared === admission) this.syncNativeScroll(effective.following, effective);
       else this.scheduleReconcile();
     });
   }

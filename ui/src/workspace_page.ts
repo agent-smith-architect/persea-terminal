@@ -290,6 +290,19 @@ export class WorkspaceInventory {
     return this.consumedHandles.has(handle);
   }
 
+  // Atomically checks that `generation` is still the current fresh snapshot and
+  // that `handle` has not already been spent, marking it consumed on success.
+  // Prevents delayed async resume paths from accepting handles whose snapshot
+  // aged out or whose consumed-set was cleared by a newer inventory refresh.
+  tryConsumeHandle(handle: string, generation: number): boolean {
+    if (!this.current || this.current.generation !== generation) return false;
+    if (!this.isCurrentFreshForHandles()) return false;
+    if (this.consumedHandles.has(handle)) return false;
+    this.consumedHandles.add(handle);
+    if (generation > this.handleConsumedGeneration) this.handleConsumedGeneration = generation;
+    return true;
+  }
+
   // Panes share one read at a time. A caller that needs a read started after
   // readAfter (an alias save or broker-restart recovery) neither reuses an
   // older snapshot nor joins an older read; it starts a new one, and the older
@@ -1013,6 +1026,7 @@ export class WorkspacePage {
 
   private chromeOwnsFocus(): boolean {
     if (this.editing || this.savingAs || this.switcherOpen) return true;
+    if (this.fileDrawer?.containsFocus()) return true;
     const active = this.win.document.activeElement;
     if (!(active instanceof HTMLElement)) return false;
     return Boolean(
@@ -2169,12 +2183,39 @@ export class WorkspacePage {
     }
   }
 
+  // Updates presentation zoom while preserving scroll anchors and xterm
+  // renderer state for siblings hidden by `.ws-zoom-hidden { display: none }`.
+  private setWorkspaceZoom(nextKey: string | undefined): void {
+    const view = this.view;
+    if (!view) return;
+    const effectiveTarget = nextKey !== undefined && this.panes.size > 1 && this.panes.has(nextKey)
+      ? nextKey
+      : undefined;
+    if (effectiveTarget !== undefined) {
+      for (const [key, pane] of this.panes) {
+        if (key !== effectiveTarget) pane.controller?.setPresented(false);
+      }
+    }
+    view.setZoomed(effectiveTarget);
+    this.syncPresentedFromZoom();
+  }
+
+  private syncPresentedFromZoom(): void {
+    const view = this.view;
+    if (!view) return;
+    const actualZoomed = view.zoomedKey();
+    for (const [key, pane] of this.panes) {
+      const visible = actualZoomed === undefined || key === actualZoomed;
+      pane.controller?.setPresented(visible);
+    }
+  }
+
   private activatePaneFromHeader(key: string): void {
     if (!this.panes.has(key)) return;
     this.designated = key;
     this.pickerOverlayOpen = false;
     if (this.view?.zoomedKey() !== undefined) {
-      this.view.setZoomed(key);
+      this.setWorkspaceZoom(key);
     }
     this.applyFocusMarks();
     this.renderPanePicker();
@@ -2200,7 +2241,7 @@ export class WorkspacePage {
     if (this.savingAs) this.cancelSavingAs();
     const currentlyZoomed = this.view.zoomedKey();
     if (currentlyZoomed === key) {
-      this.view.setZoomed(undefined);
+      this.setWorkspaceZoom(undefined);
       this.applyFocusMarks();
       this.renderPanePicker();
       const coarse = this.win.matchMedia?.("(pointer: coarse)").matches === true;
@@ -2208,7 +2249,7 @@ export class WorkspacePage {
       return;
     }
     this.designated = key;
-    this.view.setZoomed(key);
+    this.setWorkspaceZoom(key);
     this.applyFocusMarks();
     this.renderPanePicker();
     const coarse = this.win.matchMedia?.("(pointer: coarse)").matches === true;
@@ -2221,7 +2262,7 @@ export class WorkspacePage {
     if (this.savingAs) this.cancelSavingAs();
     const currentlyZoomed = this.view.zoomedKey();
     if (currentlyZoomed !== undefined) {
-      this.view.setZoomed(undefined);
+      this.setWorkspaceZoom(undefined);
       this.renderPanePicker();
       if (invoker && invoker.isConnected && !invoker.hidden) invoker.focus({ preventScroll: true });
       else if (this.designated) this.focusPane(this.designated, true);
@@ -2232,7 +2273,7 @@ export class WorkspacePage {
       : this.panes.keys().next().value;
     if (!target) return;
     this.designated = target;
-    this.view.setZoomed(target);
+    this.setWorkspaceZoom(target);
     this.applyFocusMarks();
     this.renderPanePicker();
     const coarse = this.win.matchMedia?.("(pointer: coarse)").matches === true;
@@ -2826,10 +2867,65 @@ export class WorkspacePage {
     entry.warm = false;
     entry.pane.live = false;
     entry.pane.controller?.suspend();
+    if (entry.pane.controller && !entry.pane.controller.isSuspended() && entry.pane.cell.state().kind === "live") {
+      entry.pane.cell.setState(paneStateFromClose(entry.pane.lastClose ?? "attachment_failed"));
+    }
     if (refreshUi && !this.torndown) {
       this.renderWorkspaceStrip();
       if (this.switcherOpen) this.renderWorkspaceSwitcherList();
     }
+  }
+
+  private handlePaneTransportEnd(pane: PaneRuntime, reason: string): void {
+    const isParked = this.panes.get(pane.cell.key) !== pane;
+    const closeClass = classifyUnifiedClose(reason);
+    if (closeClass === "internal") {
+      pane.live = false;
+      if (!isParked) {
+        pane.cell.setState(paneStateFromClose(reason));
+        this.renderPanePicker();
+      }
+      return;
+    }
+    pane.live = false;
+    pane.lastClose = reason;
+    if (isParked) {
+      const parked = this.findParkedEntryByPane(pane);
+      if (parked && parked.warm) {
+        if (closeClass === "transient" || closeClass === "reattach") {
+          if (parked.origin === "workspace") {
+            // Demote seamlessly to Cool Pool so hidden parked panes never run
+            // background reconnect loops or linger on a closed/ended socket,
+            // and catch up cleanly on return.
+            this.demoteWarmEntry(parked.poolKey);
+          } else {
+            this.clearWarmTimer(parked);
+            parked.warm = false;
+            pane.controller?.suspend();
+            if (pane.controller && !pane.controller.isSuspended() && pane.cell.state().kind === "live") {
+              pane.cell.setState(paneStateFromClose(reason));
+            }
+          }
+          return;
+        }
+        this.clearWarmTimer(parked);
+        parked.warm = false;
+        if (reason === "session_gone" || reason === "session_closed" || reason === "session_unavailable") {
+          this.retireParkedEntry(parked.poolKey, parked);
+        } else {
+          pane.cell.setState(paneStateFromClose(reason));
+        }
+        if (parked.origin === "workspace" && !this.torndown) {
+          this.renderWorkspaceStrip();
+          if (this.switcherOpen) this.renderWorkspaceSwitcherList();
+        }
+        return;
+      }
+      pane.cell.setState(paneStateFromClose(reason));
+      return;
+    }
+    pane.cell.setState(paneStateFromClose(reason));
+    this.renderPanePicker();
   }
 
   // Demotes any Warm workspace panes whose wall-clock idle TTL elapsed while
@@ -2890,6 +2986,7 @@ export class WorkspacePage {
         const oldest = orderedWarmWorkspaces.shift();
         if (!oldest) break;
         for (const key of oldest[1].keys) {
+          if (totalWarmPanes <= this.warmMaxPanes) break;
           this.demoteWarmEntry(key, false);
           totalWarmPanes -= 1;
         }
@@ -2935,13 +3032,23 @@ export class WorkspacePage {
   private resumePooledPane(pane: PaneRuntime, parkedAt?: number, batchReadAfter?: () => number): void {
     if (!pane.controller) return;
     pane.controller.setPresented(true);
-    if (!pane.controller.isSuspended()) return;
+    if (!pane.controller.isSuspended()) {
+      if (pane.live) {
+        pane.cell.setState(Object.freeze({ kind: "live" as const, columns: pane.columns, rows: pane.rows, ...(pane.projectionDetail ? { detail: pane.projectionDetail } : {}) }));
+      } else if (pane.cell.state().kind === "live") {
+        // A Warm-parked pane whose recovery had already halted (e.g. burst limit
+        // or terminal detach) must never return pretending to be live.
+        pane.cell.setState(paneStateFromClose(pane.lastClose ?? "attachment_failed"));
+      }
+      return;
+    }
     const retained = this.hasRetainedSurface(pane);
     pane.cell.setRetainedSurface(retained);
     // Stay honestly connecting until COMMIT so the header picker never shows a
     // green live dot before admission, while data-ws-surface="live" keeps the
     // retained terminal and folded toolbar visible with zero blanking.
     pane.cell.setState(Object.freeze({ kind: "connecting" as const, ...(pane.projectionDetail ? { detail: pane.projectionDetail } : {}) }));
+    const skipSourceRemint = parkedAt !== undefined && Date.now() - parkedAt >= this.inventory.sourceBindingSkipAfterMs();
     // 0-HTTP-RTT fast path: if periodic presentation refresh already holds a
     // fresh, unconsumed control handle for this exact incarnation and xterm has
     // no queued writes ahead of resumePoint, enter attempt 1 at t=0 with
@@ -2962,12 +3069,17 @@ export class WorkspacePage {
         && !this.inventory.isHandleConsumed(resolved.session.handles.control)
       ) {
         const handle = resolved.session.handles.control;
-        this.inventory.markHandleConsumed(handle, cached.generation);
-        pane.controller.resume({ quiet: retained, handle, snapshotGeneration: cached.generation });
+        const snapshotGeneration = cached.generation;
+        pane.controller.resume({
+          quiet: retained,
+          handle,
+          snapshotGeneration,
+          skipSourceRemint,
+          consumeHandle: () => this.inventory.tryConsumeHandle(handle, snapshotGeneration),
+        });
         return;
       }
     }
-    const skipSourceRemint = parkedAt !== undefined && Date.now() - parkedAt >= this.inventory.sourceBindingSkipAfterMs();
     const minInventoryGeneration = cached?.generation;
     const minInventoryReadOrder = batchReadAfter ? batchReadAfter() : nextInventoryReadOrder();
     pane.controller.resume({
@@ -3114,6 +3226,7 @@ export class WorkspacePage {
           && this.warmMaxPanes > 0
           && this.warmIdleMs > 0;
         pane.controller.setPresented(false);
+        pane.controller.cancelPendingAuthority();
         if (!canWarmPool) {
           pane.controller.suspend();
           pane.live = false;
@@ -3147,6 +3260,10 @@ export class WorkspacePage {
     let nextDesignated: string | undefined;
     for (const { oldKey } of activeMatches) this.panes.delete(oldKey);
     for (const { oldKey, newKey, pane, nextLeaf } of activeMatches) {
+      // Cancel any in-flight session switch, takeover claim, or width refit
+      // started in the departing workspace so a reused controller cannot switch
+      // the destination slot to a different session after the workspace changes.
+      pane.controller?.cancelPendingAuthority();
       pane.leaf = nextLeaf;
       this.panes.set(newKey, pane);
       if (previousDesignated === oldKey) nextDesignated = newKey;
@@ -3174,6 +3291,11 @@ export class WorkspacePage {
     // preserving scroll anchors across DOM moves, then present & resume restored
     // Cool Pool panes once destination workspace ownership is fully committed.
     this.updateViewPreservingScroll(destTree);
+    for (const { pane } of activeMatches) {
+      if (pane.controller && !pane.controller.isPresented()) {
+        pane.controller.setPresented(true);
+      }
+    }
     this.workingTree = destTree;
     this.scratchId = undefined;
     this.record = target;
@@ -3218,7 +3340,10 @@ export class WorkspacePage {
     this.applyFocusMarks();
     this.renderWorkspaceStrip();
     this.renderPanePicker();
-    if (this.designated) this.focusPane(this.designated, !coarse);
+    if (this.designated && !this.fileDrawer?.containsFocus()) {
+      const designatedPane = this.panes.get(this.designated);
+      this.focusPane(this.designated, !coarse && Boolean(designatedPane?.live));
+    }
 
     // Phase 4: Attach cold leaves concurrently and reconcile workspace list in
     // the background without blocking the visual switch.
@@ -3289,14 +3414,18 @@ export class WorkspacePage {
       view.retireCell(key);
       this.panes.delete(key);
     }
-    view.setZoomed(undefined);
+    this.setWorkspaceZoom(undefined);
     if (surviving) {
+      activePane.controller?.cancelPendingAuthority();
       view.rekeyCells([{ oldKey, newKey: nextKey, nextLeaf }]);
       this.panes.delete(oldKey);
       activePane.leaf = nextLeaf;
       this.panes.set(nextKey, activePane);
     }
     this.updateViewPreservingScroll(nextTree);
+    if (surviving && activePane.controller && !activePane.controller.isPresented()) {
+      activePane.controller.setPresented(true);
+    }
     this.workingTree = nextTree;
     this.record = undefined;
     this.scratchId = nextScratchId;
@@ -3623,73 +3752,57 @@ export class WorkspacePage {
           pane.live = false;
           connecting();
         },
-        frame: (_generation: number, frame, verdict) => {
-          if (verdict !== "ENQUEUED") return;
+        frame: (generation: number, frame, verdict) => {
+          if (verdict !== "ENQUEUED" || generation !== pane.transportGeneration) return;
           const isActive = this.panes.get(pane.cell.key) === pane;
           if (frame.type === "PREPARE" && frame.columns !== undefined && frame.rows !== undefined) {
             pane.columns = frame.columns;
             pane.rows = frame.rows;
-            if (pane.live && isActive) live();
+            if (pane.live) {
+              pane.cell.setState(Object.freeze({ kind: "live" as const, columns: pane.columns, rows: pane.rows, ...(pane.projectionDetail ? { detail: pane.projectionDetail } : {}) }));
+              if (isActive) this.renderPanePicker();
+            }
           } else if (frame.type === "COMMIT") {
             pane.live = true;
+            pane.lastClose = undefined;
             pane.committedIncarnation = pane.identity?.incarnationKey;
             pane.cell.setRetainedSurface(this.hasRetainedSurface(pane));
-            if (isActive) live();
+            pane.cell.setState(Object.freeze({ kind: "live" as const, columns: pane.columns, rows: pane.rows, ...(pane.projectionDetail ? { detail: pane.projectionDetail } : {}) }));
+            if (isActive) this.renderPanePicker();
           } else if (frame.type === "END") {
-            pane.live = false;
-            pane.lastClose = frame.reason ?? "attachment_failed";
-            if (isActive) {
-              pane.cell.setState(paneStateFromClose(frame.reason ?? "attachment_failed"));
-              this.renderPanePicker();
-            }
+            this.handlePaneTransportEnd(pane, frame.reason ?? "attachment_failed");
           }
         },
-        transportClosed: (_generation: number, reason: string) => {
-          const isParked = this.panes.get(pane.cell.key) !== pane;
-          pane.live = false;
-          pane.lastClose = reason;
-          if (isParked) {
-            const closeClass = classifyUnifiedClose(reason);
-            if (closeClass === "internal") return;
-            const parked = this.findParkedEntryByPane(pane);
-            if (parked && parked.origin === "workspace" && parked.warm) {
-              if (closeClass === "transient" || closeClass === "reattach") {
-                // Demote seamlessly to Cool Pool so hidden parked panes never
-                // run background reconnect loops, and catch up cleanly on return.
-                this.demoteWarmEntry(parked.poolKey);
-                return;
-              }
-              this.clearWarmTimer(parked);
-              parked.warm = false;
-              if (reason === "session_gone" || reason === "session_closed" || reason === "session_unavailable") {
-                this.retireParkedEntry(parked.poolKey, parked);
-              } else {
-                pane.cell.setState(paneStateFromClose(reason));
-              }
-              if (!this.torndown) {
-                this.renderWorkspaceStrip();
-                if (this.switcherOpen) this.renderWorkspaceSwitcherList();
-              }
-              return;
-            }
-            pane.cell.setState(paneStateFromClose(reason));
-            return;
-          }
-          pane.cell.setState(paneStateFromClose(reason));
-          this.renderPanePicker();
+        transportClosed: (generation: number, reason: string) => {
+          if (generation !== pane.transportGeneration) return;
+          this.handlePaneTransportEnd(pane, reason);
         },
         reconnectStatus: (status) => {
-          if (this.panes.get(pane.cell.key) !== pane) return;
+          const isActive = this.panes.get(pane.cell.key) === pane;
+          let terminalState: PaneState | undefined;
           if (status.state === "OFFLINE") {
-            pane.cell.setState(Object.freeze({ kind: "failed", reason: "reconnect_offline" }));
+            terminalState = Object.freeze({ kind: "failed", reason: "reconnect_offline" });
+          } else if (status.state === "DETACHED" && status.reason !== undefined && classifyUnifiedClose(status.reason) === "reattach") {
+            terminalState = Object.freeze({ kind: "failed", reason: status.reason });
+          } else if (status.state === "EXHAUSTED") {
+            terminalState = Object.freeze({ kind: "failed", reason: status.reason ?? "reconnect_exhausted" });
           }
-          if (status.state === "DETACHED" && status.reason !== undefined && classifyUnifiedClose(status.reason) === "reattach") {
-            pane.cell.setState(Object.freeze({ kind: "failed", reason: status.reason }));
+          if (terminalState) {
+            pane.live = false;
+            pane.cell.setState(terminalState);
+            if (!isActive) {
+              const parked = this.findParkedEntryByPane(pane);
+              if (parked && parked.origin === "workspace" && parked.warm) {
+                this.clearWarmTimer(parked);
+                parked.warm = false;
+                if (!this.torndown) {
+                  this.renderWorkspaceStrip();
+                  if (this.switcherOpen) this.renderWorkspaceSwitcherList();
+                }
+              }
+            }
           }
-          if (status.state === "EXHAUSTED") {
-            pane.cell.setState(Object.freeze({ kind: "failed", reason: status.reason ?? "reconnect_exhausted" }));
-          }
-          this.renderPanePicker();
+          if (isActive) this.renderPanePicker();
         },
         takeoverState: (state) => {
           if (this.panes.get(pane.cell.key) !== pane) return;
@@ -4181,6 +4294,9 @@ export class WorkspacePage {
     this.pendingAliases.clear();
     this.setHeaderNotice("");
     this.selectedDraftKey = this.designated ?? leafEntries(this.draft)[0]?.key;
+    // Clear layout zoom through setWorkspaceZoom BEFORE setEditing(true) so
+    // previously zoom-hidden sibling controllers restore presented=true cleanly.
+    this.setWorkspaceZoom(undefined);
     this.view.setEditing(true);
     this.view.setDividersInteractive(true);
     this.view.setDisabledSplits(new Set());
@@ -5112,6 +5228,7 @@ export class WorkspacePage {
           this.retireParkedEntry(poolKey, stale);
         }
         pane.controller.setPresented(false);
+        pane.controller.cancelPendingAuthority();
         if (view.parkCell(oldKey, poolKey)) {
           this.panes.delete(oldKey);
           this.parkedPanes.set(poolKey, { poolKey, origin: "undo", pane, lastUsedAt: now, warm: true });
@@ -5136,6 +5253,7 @@ export class WorkspacePage {
         pane.cell.setState(Object.freeze({ kind: "failed", reason: "attach_failed" }));
       }
     }
+    this.syncPresentedFromZoom();
     const addedTargets: Array<{ entry: LeafEntry; pane: PaneRuntime }> = [];
     for (const entry of verdict.value) {
       const existing = this.panes.get(entry.key);

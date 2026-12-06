@@ -191,6 +191,9 @@ export class Composer {
   private readonly fileInput: HTMLInputElement | undefined;
 
   private destroyed = false;
+  private presented = true;
+  private parkedScrollTop?: number;
+  private parkedScrollLeft?: number;
   private openState = false;
   private contentState: "empty" | "draft" | "guard" | "blocked" | "sent" = "empty";
   private density: ComposerDensity = "standard";
@@ -425,6 +428,7 @@ export class Composer {
     window.addEventListener("pagehide", this.onPageHide);
     this.resizeObserver = typeof ResizeObserver === "function"
       ? new ResizeObserver(() => {
+        if (!this.presented || !this.panel.isConnected) return;
         this.scheduleInsetPublication();
       })
       : undefined;
@@ -706,8 +710,34 @@ export class Composer {
     this.panel.remove();
   }
 
+  setPresented(presented: boolean): void {
+    if (this.destroyed || this.presented === presented) return;
+    if (!presented) {
+      if (this.openState && this.panel.isConnected) {
+        this.parkedScrollTop = this.textarea.scrollTop;
+        this.parkedScrollLeft = this.textarea.scrollLeft;
+      }
+      this.presented = false;
+      if (this.measureFrame !== undefined) {
+        window.cancelAnimationFrame(this.measureFrame);
+        this.measureFrame = undefined;
+      }
+      if (this.focusRevealFrame !== undefined) {
+        window.cancelAnimationFrame(this.focusRevealFrame);
+        this.focusRevealFrame = undefined;
+      }
+      return;
+    }
+    this.presented = true;
+    if (this.openState && this.panel.isConnected) {
+      if (this.parkedScrollTop !== undefined) this.textarea.scrollTop = this.parkedScrollTop;
+      if (this.parkedScrollLeft !== undefined) this.textarea.scrollLeft = this.parkedScrollLeft;
+      this.scheduleAutoGrow();
+    }
+  }
+
   remeasureInset(): void {
-    if (this.destroyed || !this.openState) return;
+    if (this.destroyed || !this.presented || !this.openState || !this.panel.isConnected) return;
     this.scheduleAutoGrow();
   }
 
@@ -1138,13 +1168,13 @@ export class Composer {
   }
 
   private scheduleAutoGrow(): void {
-    if (this.destroyed || !this.openState) return;
+    if (this.destroyed || !this.presented || !this.openState || !this.panel.isConnected) return;
     // An inset-only frame shares this slot. Content changes must upgrade it
     // to a full measurement rather than lose the requested auto-grow.
     if (this.measureFrame !== undefined) window.cancelAnimationFrame(this.measureFrame);
     this.measureFrame = window.requestAnimationFrame(() => {
       this.measureFrame = undefined;
-      if (this.destroyed || !this.openState) return;
+      if (this.destroyed || !this.presented || !this.openState || !this.panel.isConnected) return;
       const insetBudget = Math.max(0, Math.floor(this.options.insetBudget()));
       this.panel.style.setProperty("--persea-composer-inset-budget", `${insetBudget}px`);
       // Hold the dock's outer height steady while probing textarea `height: auto`.
@@ -1158,9 +1188,12 @@ export class Composer {
       try {
         // Measuring at auto height can move the browser's internal scroll anchor.
         // Preserve the current reading position, including an interaction that
-        // occurred after a typography change scheduled this measurement.
-        const scrollTop = this.textarea.scrollTop;
-        const scrollLeft = this.textarea.scrollLeft;
+        // occurred after a typography change scheduled this measurement, or a
+        // scroll offset saved ahead of DOM detach parking.
+        const scrollTop = this.parkedScrollTop ?? this.textarea.scrollTop;
+        const scrollLeft = this.parkedScrollLeft ?? this.textarea.scrollLeft;
+        this.parkedScrollTop = undefined;
+        this.parkedScrollLeft = undefined;
         this.textarea.style.height = "auto";
         // The percentage the operator dragged the grip to, and the height the
         // panel is actually allowed. The second is not optional: a percentage of
@@ -1194,26 +1227,29 @@ export class Composer {
   }
 
   private scheduleInsetPublication(): void {
-    if (this.destroyed || this.measureFrame !== undefined) return;
+    if (this.destroyed || !this.presented || !this.panel.isConnected || this.measureFrame !== undefined) return;
     this.measureFrame = window.requestAnimationFrame(() => {
       this.measureFrame = undefined;
+      if (this.destroyed || !this.presented || !this.panel.isConnected) return;
       void this.publishInset();
     });
   }
 
   private async publishInset(reveal = true): Promise<void> {
+    if (this.destroyed || !this.presented || !this.panel.isConnected) return;
     const measured = this.openState ? Math.max(0, Math.round(this.panel.getBoundingClientRect().height)) : 0;
     const next = Math.min(measured, Math.max(0, this.options.insetBudget()));
     if (next === this.appliedInset || next === this.pendingInset) return;
     const generation = ++this.insetGeneration;
     this.pendingInset = next;
     const stillCurrent = (): boolean => {
+      if (this.destroyed || !this.presented || !this.panel.isConnected) return false;
       const measured = this.openState ? Math.max(0, Math.round(this.panel.getBoundingClientRect().height)) : 0;
       const reclamped = Math.min(measured, Math.max(0, this.options.insetBudget()));
       return generation === this.insetGeneration && this.pendingInset === next && reclamped === next;
     };
     const committed = await this.options.commitOverlayInset(next, stillCurrent);
-    if (this.destroyed || generation !== this.insetGeneration || this.pendingInset !== next) return;
+    if (this.destroyed || !this.presented || !this.panel.isConnected || generation !== this.insetGeneration || this.pendingInset !== next) return;
     this.pendingInset = undefined;
     if (!committed) {
       this.scheduleInsetPublication();
@@ -1548,7 +1584,7 @@ export class Composer {
     if (this.focusRevealFrame !== undefined) window.cancelAnimationFrame(this.focusRevealFrame);
     this.focusRevealFrame = window.requestAnimationFrame(() => {
       this.focusRevealFrame = undefined;
-      if (!this.destroyed) this.options.revealLiveEdgeForOverlay();
+      if (!this.destroyed && this.presented && this.panel.isConnected) this.options.revealLiveEdgeForOverlay();
     });
   };
 
@@ -1558,6 +1594,8 @@ export class Composer {
   }
   private noteTypographyInteraction(): void {
     this.typographyInteractionGeneration += 1;
+    this.parkedScrollTop = undefined;
+    this.parkedScrollLeft = undefined;
   }
   private readonly onGripPointerDown: EventListener = (value) => {
     const event = value as PointerEvent;

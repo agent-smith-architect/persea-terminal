@@ -245,6 +245,12 @@ export class FilePreviewDrawer {
   get side(): DrawerSide { return this.prefs.side; }
   get widthPct(): number { return this.prefs.widthPct; }
 
+  containsFocus(): boolean {
+    if (!this.openState) return false;
+    const active = this.win.document.activeElement;
+    return active instanceof Node && this.element.contains(active);
+  }
+
   open(location: FileLocation, opts?: DrawerOpenOptions): void {
     if (this.disposed) return;
     if (opts?.preferredSide && !this.prefs.userChoseSide && !this.openState) {
