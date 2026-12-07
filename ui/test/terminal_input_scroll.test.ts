@@ -1,6 +1,7 @@
 import {
   isAutomatedTerminalReply,
   isNonUserTerminalProtocolData,
+  isTerminalQueryReply,
   shouldScrollToBottomOnTerminalData,
 } from "../src/terminal_input_scroll";
 
@@ -11,6 +12,8 @@ function assertEqual<T>(actual: T, expected: T, message?: string): void {
 // Automated DECSET 1004 focus reports must never yank a scrolled-up viewport.
 assertEqual(isAutomatedTerminalReply("\x1b[I"), true, "focus-in is an automated terminal reply");
 assertEqual(isAutomatedTerminalReply("\x1b[O"), true, "focus-out is an automated terminal reply");
+assertEqual(isTerminalQueryReply("\x1b[I"), false, "focus-in is NOT a duplicate VT query reply");
+assertEqual(isTerminalQueryReply("\x1b[O"), false, "focus-out is NOT a duplicate VT query reply");
 assertEqual(isNonUserTerminalProtocolData("\x1b[I"), true, "focus-in is protocol data");
 assertEqual(isNonUserTerminalProtocolData("\x1b[O"), true, "focus-out is protocol data");
 assertEqual(shouldScrollToBottomOnTerminalData("\x1b[I"), false, "focus-in does not scroll");
@@ -31,7 +34,8 @@ for (const seq of [
   assertEqual(shouldScrollToBottomOnTerminalData(seq), false, `mouse does not scroll ${JSON.stringify(seq)}`);
 }
 
-// Terminal query replies (DA1/DA2, DSR/CPR, DECRQM, XTWINOPS, OSC color, DECRQSS) must never scroll.
+// Leaking VT query replies (DA1/DA2, DSR/CPR, DECRQM, XTWINOPS, OSC 4/12, DECRQSS)
+// are suppressed (isTerminalQueryReply = true) and never scroll.
 for (const seq of [
   "\x1b[?1;2c",
   "\x1b[>0;276;0c",
@@ -45,15 +49,28 @@ for (const seq of [
   "\x1b[4;600;800t",
   "\x1b[6;18;9t",
   "\x1b[8;24;80t",
-  "\x1b]10;rgb:ffff/ffff/ffff\x1b\\",
-  "\x1b]11;rgb:1111/1313/1818\x07",
   "\x1b]4;1;rgb:cccc/0000/0000\x1b\\",
+  "\x1b]12;rgb:ffff/ffff/ffff\x07",
   "\x1bP1$r0m\x1b\\",
   "\x1bP0$r\x1b\\",
 ]) {
+  assertEqual(isTerminalQueryReply(seq), true, `query reply is suppressed ${JSON.stringify(seq)}`);
   assertEqual(isAutomatedTerminalReply(seq), true, `query reply is automated ${JSON.stringify(seq)}`);
   assertEqual(isNonUserTerminalProtocolData(seq), true, `query reply ${JSON.stringify(seq)}`);
   assertEqual(shouldScrollToBottomOnTerminalData(seq), false, `query reply does not scroll ${JSON.stringify(seq)}`);
+}
+
+// OSC 10/11 foreground/background color replies are consumed by tmux on the
+// shadow attach-session PTY without leaking into the pane: they MUST NOT be
+// suppressed by isTerminalQueryReply, while remaining automated/non-scrolling.
+for (const seq of [
+  "\x1b]10;rgb:ffff/ffff/ffff\x1b\\",
+  "\x1b]11;rgb:1111/1313/1818\x07",
+]) {
+  assertEqual(isTerminalQueryReply(seq), false, `OSC 10/11 must NOT be suppressed ${JSON.stringify(seq)}`);
+  assertEqual(isAutomatedTerminalReply(seq), true, `OSC 10/11 is automated ${JSON.stringify(seq)}`);
+  assertEqual(isNonUserTerminalProtocolData(seq), true, `OSC 10/11 is protocol data ${JSON.stringify(seq)}`);
+  assertEqual(shouldScrollToBottomOnTerminalData(seq), false, `OSC 10/11 does not scroll ${JSON.stringify(seq)}`);
 }
 
 // Modified F3 shares CSI 1;<mod>R syntax with CPR; synchronous onKey marks it as user input.

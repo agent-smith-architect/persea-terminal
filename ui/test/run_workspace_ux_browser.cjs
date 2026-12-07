@@ -2935,6 +2935,11 @@ async function main() {
       const longDraft = Array.from({ length: 24 }, (_, i) => `draft line ${i + 1} with text`).join("\n");
       await compTextarea.fill(longDraft);
       await page.waitForTimeout(150);
+      const ws01ComposerStatus = await page.evaluate(() => {
+        const node = document.querySelector('.ws-cell[data-ws-session="ws01"] .attachment-page__composer-status');
+        return { hidden: node?.hidden ?? true, text: node?.value ?? node?.textContent ?? "" };
+      });
+      assert.equal(ws01ComposerStatus.hidden, true, `workspace pane with sessionStorage must not show degraded storage status (${JSON.stringify(ws01ComposerStatus)})`);
 
       await page.evaluate(() => {
         const s1 = document.querySelector('.ws-cell[data-ws-session="ws01"] .persea-unified-scroll');

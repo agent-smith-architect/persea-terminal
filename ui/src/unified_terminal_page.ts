@@ -49,7 +49,7 @@ import { bindFrozenSelectionInput } from "./frozen_selection_input";
 import { extractFrozenRangeRichCopy, extractLiveSelectionRichCopy, frozenStyleKey, paletteColor, rgbColor } from "./terminal_rich_copy";
 import { TerminalHistoryBackdrop, applyFrozenCellStyle } from "./terminal_history_backdrop";
 import { TerminalReaderSplit, type ReaderSplitSyncState } from "./terminal_reader_split";
-import { isAutomatedTerminalReply, shouldScrollToBottomOnTerminalData } from "./terminal_input_scroll";
+import { isAutomatedTerminalReply, isTerminalQueryReply, shouldScrollToBottomOnTerminalData } from "./terminal_input_scroll";
 import { bufferLineSource, buildBuiltInFileUrl, formatFileLinkLabel, frozenLineSource, hasFileLinkDestination, normalizeAbsoluteDirPath, parseRelativePathCandidate, parseSafeHttpUrl, resolveLinkAt, resolveOscLinkUri, resolveSingleSelectedLink, unwrapHardWrappedLinkSelection, type FileLinkTarget, type LinkResolveOptions, type LinkSegment, type ResolvedTerminalLink } from "./terminal_links";
 import { TerminalLinkUI, isApplePlatform, isLinkActivationModifier, isLinkActivationModifierKey, openSafeExternalUrl, type LinkAnchorRect } from "./terminal_links_ui";
 import { RelativeFileStatVerifier, statMatchesTarget, type StatVerifyResult } from "./terminal_links_stat";
@@ -755,6 +755,8 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   // Transient, non-blocking notices ("Control taken from another window").
   private readonly toast: HTMLElement;
   private toastTimer?: ReturnType<typeof setTimeout>;
+  private toastActionCleanup?: () => void;
+  private composerHasDraft = false;
   // The one-time "Tap ↕ to fit rows" hint. Per page instance only: it is
   // evaluated once per admission until it has been shown, and hidden for good
   // by the first explicit fit or a dismissal. Nothing is persisted.
@@ -2564,6 +2566,17 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       const fromUserKey = this.inUserKeyEvent;
       this.inUserKeyEvent = false;
       if (this.options.capabilityMode === "observe") return;
+      // tmux control mode (-C) forwards raw pane %output verbatim after tmux
+      // has already processed pane-level queries. Drop xterm.js query replies
+      // that would leak into the pane through the shadow attach client PTY
+      // (CPR/DSR, DA, DECRQM, XTWINOPS, OSC 4/12, DECRQSS), while preserving
+      // user keystrokes (including modified F3 via fromUserKey), mouse
+      // reports, DECSET 1004 focus events, and OSC 10/11 color reports (which
+      // tmux consumes on the shadow client without leaking into the pane).
+      if (!fromUserKey && isTerminalQueryReply(value)) {
+        this.traceInput("suppressed-query-reply", { bytes: value.length, text: traceText(value) });
+        return;
+      }
       const userInitiated = shouldScrollToBottomOnTerminalData(value, fromUserKey);
       const automatedReply = !userInitiated && isAutomatedTerminalReply(value);
       if (
@@ -2635,12 +2648,28 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       initialComposerFontSize: this.composerFontPreference,
       onOpenChange: (open) => {
         composerDock.dataset.composer = open ? "open" : "closed";
-        for (const toggle of this.composerToggles) {
-          const label = open ? "Hide composer" : "Open composer";
-          toggle.setAttribute("aria-expanded", open ? "true" : "false");
-          toggle.setAttribute("aria-label", label);
-          toggle.title = label;
+        if (open && this.toast.dataset.action === "present") this.clearToast();
+        this.syncComposerToggleChrome(open, this.composerHasDraft);
+      },
+      onDraftPresenceChange: (hasDraft) => {
+        this.composerHasDraft = hasDraft;
+        this.syncComposerToggleChrome(this.composerIsOpen(), hasDraft);
+      },
+      onInsertConfirmed: (summary, { offerNew }) => {
+        if (this.closed) return;
+        const message = `\u2713 ${summary}`;
+        if (!offerNew) {
+          this.showToast(message, 2_400);
+          return;
         }
+        this.showToast(message, 4_000, {
+          label: "New",
+          ariaLabel: "Write a new draft",
+          onActivate: (event) => {
+            this.clearToast();
+            this.composer?.openFromTrustedEvent(event);
+          },
+        });
       },
     });
     this.updateGeometryControl();
@@ -4194,17 +4223,81 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     composer.showWithoutFocus();
   }
 
-  private showToast(text: string, durationMs = TOAST_MS): void {
+  private syncComposerToggleChrome(open: boolean, hasDraft: boolean): void {
+    const label = open ? "Hide composer" : hasDraft ? "Open composer (draft held)" : "Open composer";
+    for (const toggle of this.composerToggles) {
+      toggle.setAttribute("aria-expanded", open ? "true" : "false");
+      toggle.dataset.hasDraft = hasDraft ? "true" : "false";
+      toggle.setAttribute("aria-label", label);
+      toggle.title = label;
+    }
+  }
+
+  private clearToast(restoreFocusIfFocused = false): void {
+    if (this.toastTimer !== undefined) {
+      clearTimeout(this.toastTimer);
+      this.toastTimer = undefined;
+    }
+    const hadFocus = restoreFocusIfFocused && this.toast.contains(document.activeElement);
+    this.toastActionCleanup?.();
+    this.toastActionCleanup = undefined;
+    delete this.toast.dataset.action;
+    this.toast.hidden = true;
+    this.toast.replaceChildren();
+    if (hadFocus && !this.closed) this.focusTerminalPreservingKeyboard();
+  }
+
+  private showToast(
+    text: string,
+    durationMs = TOAST_MS,
+    action?: Readonly<{ label: string; ariaLabel: string; onActivate: (event: Event) => void }>,
+  ): void {
     if (this.closed) return;
     if (this.toastTimer !== undefined) clearTimeout(this.toastTimer);
-    this.toast.textContent = text;
+    this.toastActionCleanup?.();
+    this.toastActionCleanup = undefined;
+    let actionButton: HTMLButtonElement | undefined;
+    if (action) {
+      this.toast.dataset.action = "present";
+      const label = document.createElement("span");
+      label.className = "persea-unified-toast__text";
+      label.textContent = text;
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "persea-unified-toast__action";
+      button.textContent = action.label;
+      button.title = action.ariaLabel;
+      button.setAttribute("aria-label", action.ariaLabel);
+      // Keyboard-preserving tap activation prevents blur-bounce on iOS Safari
+      // so the software keyboard stays up seamlessly when tapping New.
+      this.toastActionCleanup = bindTapActivation(
+        button,
+        (event) => action.onActivate(event),
+        () => this.restoreComposerFocus(),
+        () => !this.closed,
+        () => this.keyInteractionGeneration,
+      );
+      actionButton = button;
+      this.toast.replaceChildren(label, button);
+    } else {
+      delete this.toast.dataset.action;
+      this.toast.textContent = text;
+    }
     this.toast.hidden = false;
-    this.toastTimer = setTimeout(() => {
-      this.toastTimer = undefined;
-      if (this.closed) return;
-      this.toast.hidden = true;
-      this.toast.textContent = "";
-    }, durationMs);
+    const scheduleDismiss = (delayMs: number, extensionsLeft: number): void => {
+      this.toastTimer = setTimeout(() => {
+        this.toastTimer = undefined;
+        if (this.closed) return;
+        const activeOnAction = actionButton !== undefined
+          && (document.activeElement === actionButton || actionButton.matches(":hover"));
+        if (activeOnAction && extensionsLeft > 0) {
+          scheduleDismiss(2_000, extensionsLeft - 1);
+          return;
+        }
+        this.clearToast(true);
+      }, delayMs);
+    };
+    scheduleDismiss(durationMs, action ? 3 : 0);
   }
 
   // --- COMMIT focus claim -------------------------------------------------------
@@ -5377,6 +5470,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.syncFilesToolbarButton();
     // The old session's input is settled before the composer changes scope.
     this.retireInput(true);
+    this.clearToast();
     this.composer?.rescope(value.composerStorageScope, value.stageImage);
     this.prepared = undefined;
     this.committed = false;
@@ -5549,7 +5643,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.composer?.destroy();
     if (this.refusalTimer !== undefined) clearTimeout(this.refusalTimer);
     this.setTypingPaused(false);
-    if (this.toastTimer !== undefined) clearTimeout(this.toastTimer);
+    this.clearToast();
     if (this.nativeInputTimer !== undefined) window.clearTimeout(this.nativeInputTimer);
     this.nativeInputTimer = undefined;
     if (this.reconcileFrame !== undefined) cancelAnimationFrame(this.reconcileFrame);
@@ -8025,9 +8119,9 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     const inputs = this.inputs;
     if (inputs.retired || inputs.generation !== this.generation) return;
     if (automatedReply && this.writesInFlight > 0) {
-      // Defer automated protocol replies (e.g. CPR/DA emitted synchronously
-      // during xterm._innerWrite, or focus-in during a drain) until the
-      // in-flight write finishes and queues its PERSEA-FLOW/1 ACK first.
+      // Defer automated protocol replies (e.g. DECSET 1004 focus reports or
+      // OSC 10/11 color reports emitted synchronously during xterm._innerWrite)
+      // until the in-flight write finishes and queues its PERSEA-FLOW/1 ACK first.
       this.enqueuePendingProtocolReply(data);
       return;
     }

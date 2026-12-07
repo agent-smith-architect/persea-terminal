@@ -401,35 +401,42 @@ async function inputResults(browser, origin) {
   }
   checked.push("result order"); progress(checked.at(-1));
 
-  // Composer: Inserting until the result, then Inserted when the terminal
-  // took it all. A confirmed Insert never offers Restore (which would reload
-  // already-inserted text and duplicate it on the next Insert); New opens a
-  // fresh empty draft so follow-up text appends cleanly.
+  // Composer: Inserting until the result, then closes to reclaim terminal
+  // height and confirms via the floating receipt toast with a New quick action.
+  // A confirmed Insert never offers Restore (which would reload already-inserted
+  // text and duplicate it on the next Insert); New opens a fresh empty draft so
+  // follow-up text appends cleanly.
   await call("readmit");
   await draft("HELLO");
   await insert();
-  await until("Insert pending", async () => (await status()) === "Inserting 5 ch\u2026");
+  await until("Insert pending", async () => (await status()) === "Inserting 5 chars\u2026");
   await call("answer");
-  await until("Insert confirmed", async () => (await status()) === "Inserted 5 ch");
+  await until("Insert confirmed toast", async () => {
+    const s = await state();
+    return !s.composer.open && s.toast.shown && s.toast.text === "\u2713 Inserted 5 chars";
+  });
   value = await state();
-  assert(!value.composer.restoreShown && value.composer.newShown,
-    `confirmed Insert must offer New and never Restore: ${JSON.stringify(value.composer)}`);
+  assert(!value.composer.open && !value.composer.restoreShown && value.toast.actionShown && value.toast.actionText === "New",
+    `confirmed Insert must close composer and show floating New toast without Restore: ${JSON.stringify({ composer: value.composer, toast: value.toast })}`);
   const inputsBeforeMore = value.inputs.length;
-  await page.locator(".attachment-page__composer-new").click();
+  await page.locator(".persea-unified-toast__action").click();
   value = await state();
-  assert(value.composer.draft === "" && !value.composer.newShown && !value.composer.restoreShown
+  assert(value.composer.open && value.composer.draft === "" && !value.toast.shown && !value.composer.restoreShown
     && value.activeClass.includes("attachment-page__composer-textarea"),
-    `New did not open a focused empty draft: ${JSON.stringify({ composer: value.composer, activeClass: value.activeClass })}`);
+    `New did not open a focused empty draft: ${JSON.stringify({ composer: value.composer, toast: value.toast, activeClass: value.activeClass })}`);
   await composer.fill(" MORE");
   await insert();
-  await until("follow-up Insert pending", async () => (await status()) === "Inserting 5 ch\u2026");
+  await until("follow-up Insert pending", async () => (await status()) === "Inserting 5 chars\u2026");
   await call("answer");
-  await until("follow-up Insert confirmed", async () => (await status()) === "Inserted 5 ch");
+  await until("follow-up Insert confirmed", async () => {
+    const s = await state();
+    return !s.composer.open && s.toast.shown && s.toast.text === "\u2713 Inserted 5 chars";
+  });
   value = await state();
   assert(value.inputs.length === inputsBeforeMore + 1 && value.inputs.at(-1) === " MORE",
     `follow-up Insert duplicated prior text: ${JSON.stringify(value.inputs.slice(inputsBeforeMore))}`);
   // Clear (never sent) still populates Restore so an accidental Clear can be undone.
-  await page.locator(".attachment-page__composer-new").click();
+  await page.locator(".persea-unified-toast__action").click();
   await composer.fill("UNDO-ME");
   await page.locator(".attachment-page__composer-clear").click();
   value = await state();
@@ -476,15 +483,16 @@ async function inputResults(browser, origin) {
   checked.push("Clear held"); progress(checked.at(-1));
 
   // A held Ctrl+Enter on the reopened empty composer changes nothing: the
-  // waiting Insert is still confirmed, or still comes back when refused.
-  for (const [code, check] of [["", (c) => c.status === "Inserted 9 ch"], ["input_refused", (c) => c.draft === "UNTOUCHED" && c.status.includes("Your text is back")]]) {
+  // waiting Insert is still confirmed (keeping the reopened composer open),
+  // or still comes back when refused.
+  for (const [code, check] of [["", (s) => s.composer.open && s.toast.shown && s.toast.text === "\u2713 Inserted 9 chars"], ["input_refused", (s) => s.composer.draft === "UNTOUCHED" && s.composer.status.includes("Your text is back")]]) {
     await draft("UNTOUCHED");
     await insert();
     await until("Insert pending", async () => (await status()).startsWith("Inserting"));
     await draft("");
     await composer.press("Control+Enter");
     value = code === "" ? (await call("answer"), await state()) : await call("refuse", code);
-    assert(check(value.composer), `held Ctrl+Enter then ${code || "written"}: ${JSON.stringify(value.composer)}`);
+    assert(check(value), `held Ctrl+Enter then ${code || "written"}: ${JSON.stringify({ composer: value.composer, toast: value.toast })}`);
     await draft("");
   }
   checked.push("held Ctrl+Enter"); progress(checked.at(-1));
@@ -573,12 +581,13 @@ async function inputResults(browser, origin) {
     `WriteBuffer stalled under clamped setTimeout: ${JSON.stringify(clamped)}`);
   checked.push("clamped setTimeout write"); progress(checked.at(-1));
 
-  // COMMIT -> backlog -> MODE(CONTROL): historical CPR query (\x1b[6n) inside
-  // the backlog must NOT emit a reply onto the live prompt, and backlog + MODE
-  // flow ACKs must run before control is granted (caught_up).
+  // COMMIT -> backlog -> MODE(CONTROL): historical queries (including OSC 11,
+  // which IS forwarded during live mode, as well as CPR) inside the backlog
+  // must NOT emit replies onto the live prompt, and backlog + MODE flow ACKs
+  // must run before control is granted (caught_up).
   await call("reset", "results-backlog", { resumeGate: true });
-  value = await call("admitWithBacklog", "BACKLOG-LINE\x1b[6n\r\n");
-  assert(value.inputs.length === 0, `historical backlog CPR leaked input: ${JSON.stringify(value.inputs)}`);
+  value = await call("admitWithBacklog", "BACKLOG-LINE\x1b[6n\x1b]11;?\x07\r\n");
+  assert(value.inputs.length === 0, `historical backlog query leaked input: ${JSON.stringify(value.inputs)}`);
   const ackCommitIdx = value.timeline.indexOf("ack:commit");
   const ackBacklogIdx = value.timeline.indexOf("ack:backlog");
   const ackModeIdx = value.timeline.indexOf("ack:mode");
@@ -587,28 +596,39 @@ async function inputResults(browser, origin) {
     `backlog/MODE ACK did not precede control grant: ${JSON.stringify(value.timeline)}`);
   checked.push("backlog CPR suppression & MODE ACK order"); progress(checked.at(-1));
 
-  // Live automated CPR reply (\x1b[6n) emitted synchronously inside xterm
-  // WriteBuffer must be deferred until after its chunk's afterConsumed ACK
-  // fires, and an input_paused answer to ONLY non-user protocol frames must
-  // never pause operator typing or show the paused banner — instead quietly
-  // sending requestInputResume. Moreover, an in-flight silent resume reply
-  // must NEVER clear a subsequent real human typing pause.
+  // Live VT queries (\x1b[6n, DA1/DA2, etc.) are already answered by tmux in
+  // control mode (-CC) and must NOT emit duplicate replies over INPUT.
+  // Meanwhile, a live DECSET 1004 focus report (\x1b[?1004h -> \x1b[I or \x1b[O)
+  // emitted synchronously inside xterm WriteBuffer must be deferred until after
+  // its chunk's afterConsumed ACK fires, and an input_paused answer to ONLY
+  // non-user protocol frames must never pause operator typing or show the
+  // paused banner — instead quietly sending requestInputResume. Moreover, an
+  // in-flight silent resume reply must NEVER clear a subsequent real human
+  // typing pause.
   await call("clearTimeline");
-  await call("live", "\x1b[6n", "cpr-chunk");
-  await until("deferred live CPR sent", async () => (await state()).inputs.some((item) => /^\x1b\[\d+;\d+R$/.test(item)));
+  await call("live", "\x1b[6n\x1b[c\x1b[>c", "vt-query-chunk");
+  await until("vt query chunk acked", async () => (await state()).timeline.includes("ack:vt-query-chunk"));
+  await page.waitForTimeout(80);
   value = await state();
-  const cprAckIdx = value.timeline.indexOf("ack:cpr-chunk");
-  const cprInputIdx = value.timeline.findIndex((item) => item.startsWith("input:\x1b[") && item.endsWith("R"));
-  assert(cprAckIdx >= 0 && cprInputIdx > cprAckIdx,
-    `live CPR reply jumped ahead of chunk ACK: ${JSON.stringify(value.timeline)}`);
+  assert(value.inputs.length === 0, `live VT query emitted duplicate reply: ${JSON.stringify(value.inputs)}`);
+  await call("clearTimeline");
+  await call("live", "\x1b[?1004h", "focus-chunk");
+  await until("deferred live focus report sent", async () => (await state()).inputs.some((item) => item === "\x1b[I" || item === "\x1b[O"));
+  value = await state();
+  const focusAckIdx = value.timeline.indexOf("ack:focus-chunk");
+  const focusInputIdx = value.timeline.findIndex((item) => item === "input:\x1b[I" || item === "input:\x1b[O");
+  assert(focusAckIdx >= 0 && focusInputIdx > focusAckIdx,
+    `live focus reply jumped ahead of chunk ACK: ${JSON.stringify(value.timeline)}`);
   value = await call("refuse", "input_paused");
   assert(!value.paused.shown && value.paused.hidden === true,
-    `non-user CPR input_paused locked out the operator: ${JSON.stringify(value.paused)}`);
+    `non-user focus input_paused locked out the operator: ${JSON.stringify(value.paused)}`);
   assert(value.resumeRequests === 1,
     `non-user input_paused did not quietly send requestInputResume: ${JSON.stringify({ resumeRequests: value.resumeRequests, timeline: value.timeline })}`);
   // Before the silent resume reply arrives, real human typing gets refused
   // with input_paused: the human pause MUST stay latched even when the stale
   // silent "resumed" reply arrives immediately afterward.
+  await call("live", "\x1b[?1004l", "focus-off");
+  await until("focus-off acked", async () => (await state()).timeline.includes("ack:focus-off"));
   await focusTerminal();
   await page.keyboard.type("z");
   value = await call("refuse", "input_paused");
@@ -622,7 +642,7 @@ async function inputResults(browser, origin) {
   value = await call("sendInputResumeResult", "resumed");
   assert(!value.paused.shown && value.paused.hidden === true,
     `explicit Resume typing did not clear the pause: ${JSON.stringify(value.paused)}`);
-  checked.push("automated reply deferral & silent resume"); progress(checked.at(-1));
+  checked.push("VT query suppression & automated focus deferral/silent resume"); progress(checked.at(-1));
 
   // Unanswered non-user focus report at socket close must NOT show the
   // uncertain-input notice (only unanswered human input should).

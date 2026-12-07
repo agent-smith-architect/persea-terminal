@@ -3879,6 +3879,7 @@ export class WorkspacePage {
       initialHandle: session.handles.control,
       ...(initialCSRF !== undefined ? { initialCSRF } : {}),
       incarnationKey: identity.incarnationKey,
+      composerStorageScope: identity.incarnationKey,
       initialIdentity: identity,
       identityVerified: true,
       initialSnapshotGeneration: resolution.snapshotGeneration,

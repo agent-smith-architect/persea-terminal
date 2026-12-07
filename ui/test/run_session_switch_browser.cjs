@@ -318,12 +318,17 @@ async function main() {
       && commitFinal.admission.controlGranted === false,
     `commit bound-state witness was not exact B: ${JSON.stringify(commitFinal)}`);
     assert(!(await terminalText()).includes("fixture-replay"), "A transcript survived B PREPARE");
+    assert(await page.locator(".attachment-page__composer").isHidden(), "A's open composer leaked open into session B");
     assert(await page.locator(".attachment-page__composer-textarea").inputValue() === "", "A draft crossed into B scope");
     assert((await page.locator(".persea-unified-geometry:not(.persea-unified-geometry--phone)").innerText()) === "100×30", "B committed geometry did not replace A geometry");
     assert(new URLSearchParams(page.url().split("#")[1]).get("image_realm") === "remote", "B image staging authority was not rebound");
     const switchFocusCalls = (await page.evaluate(() => window.__session_switchTextareaFocuses.length)) - focusCallsBeforeCommit;
     assert(switchFocusCalls === (POINTER === "fine" ? 1 : 0), `${POINTER} switch made ${switchFocusCalls} textarea focus calls`);
+    await page.getByRole("button", { name: "Open composer" }).first().click();
     await page.locator(".attachment-page__composer-textarea").fill("beta draft");
+    await page.locator(".attachment-page__composer-close").click();
+    assert(await page.locator(".attachment-page__composer").isHidden(), "B composer did not close");
+    assert(await page.locator(".persea-unified-composer-toggle").first().getAttribute("data-has-draft") === "true", "closed composer toggle did not indicate held beta draft");
     await page.locator(".xterm-helper-textarea").pressSequentially("b-after");
     server = await snapshot();
     assert(server.counters.adoptions === 1, `pending double-tap spent ${server.counters.adoptions} adoptions`);
@@ -343,9 +348,13 @@ async function main() {
     await openSessions();
     const listFetchesAfterReopen = await listFetches();
     assert(listFetchesAfterReopen === listFetchesBeforeReopen + 1, `reopened list must add exactly one inventory GET: before=${listFetchesBeforeReopen} after=${listFetchesAfterReopen}`);
+    const focusCallsBeforeReturn = await page.evaluate(() => window.__session_switchTextareaFocuses.length);
     await page.getByRole("link", { name: "Switch to alpha" }).click();
     await waitSession("fixture-replay");
+    assert(await page.locator(".attachment-page__composer").isVisible(), "A's open composer did not restore after A→B→A");
     assert(await page.locator(".attachment-page__composer-textarea").inputValue() === "alpha draft", "A draft did not restore after A→B→A");
+    const returnFocusCalls = (await page.evaluate(() => window.__session_switchTextareaFocuses.length)) - focusCallsBeforeReturn;
+    assert(returnFocusCalls === (POINTER === "fine" ? 1 : 0), `${POINTER} A→B→A return made ${returnFocusCalls} textarea focus calls`);
     assert((await page.locator(".persea-unified-geometry:not(.persea-unified-geometry--phone)").innerText()) === "80×24", "A geometry did not restore after A→B→A");
     assert(new URLSearchParams(page.url().split("#")[1]).get("image_realm") === "local", "A image staging authority did not restore");
     assert(await page.locator(".xterm-screen").count() === 1, "switch created a second renderer");

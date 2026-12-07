@@ -38,9 +38,21 @@
 .persea-unified-toolbar button.persea-unified-toolbar-paste,
 .persea-unified-toolbar button.persea-unified-quick-actions,
 .persea-unified-toolbar button.persea-unified-composer-toggle {
+  position: relative;
   display: inline-flex;
   align-items: center;
   justify-content: center;
+}
+.persea-unified-toolbar button.persea-unified-composer-toggle[data-has-draft="true"][aria-expanded="false"]::after {
+  content: "";
+  position: absolute;
+  top: 5px;
+  right: 5px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--persea-accent, #8fc7ff);
+  pointer-events: none;
 }
 .persea-unified-toolbar button > svg,
 .persea-unified-toolbar button .persea-unified-toolbar__word > svg {

@@ -2470,7 +2470,7 @@ test("composer_mobile_repair_structure_is_shared_bounded_and_operator_vocabulary
     "Insert \\u25b8",
     "Insert into terminal without running it",
     '"Inserting" : "Inserted"',
-    "${verb} ${this.lastSentLength.toLocaleString()} ch",
+    "formatComposerInsertSummary",
     "Insert anyway",
     "Write a new draft",
     "Restore the last cleared or unconfirmed draft",

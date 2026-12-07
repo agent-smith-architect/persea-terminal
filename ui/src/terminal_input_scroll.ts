@@ -30,21 +30,43 @@ const DECRQM_REPLY_RE = /^\x1b\[\??\d+;\d+\$y$/;
 // XTWINOPS window/cell dimension reports: ESC [ 4|6|8 ; h ; w t
 const XTWINOPS_REPLY_RE = /^\x1b\[[468];\d+;\d+t$/;
 
-// OSC 4 / 10 / 11 / 12 color query replies: ESC ] 10 ; rgb:... ST|BEL
-const OSC_COLOR_REPLY_RE = /^\x1b\](?:4;\d+|1[012]);rgb:[^\x07\x1b]*(?:\x07|\x1b\\)$/;
+// OSC 10 / 11 foreground/background color query replies: ESC ] 10|11 ; rgb:... ST|BEL
+// tmux consumes OSC 10/11 on the shadow tmux client PTY to learn the outer
+// terminal's foreground/background colors (and never leaks them into the
+// pane), so these MUST continue to be forwarded while staying deferred/non-scrolling.
+const OSC_FG_BG_REPLY_RE = /^\x1b\]1[01];rgb:[^\x07\x1b]*(?:\x07|\x1b\\)$/;
+
+// OSC 4 / 12 palette/cursor color query replies: ESC ] 4;idx | 12 ; rgb:... ST|BEL
+// Unlike OSC 10/11, tmux does not consume these on the shadow client PTY, so
+// forwarding them leaks escape bytes into the pane.
+const OSC_OTHER_COLOR_REPLY_RE = /^\x1b\](?:4;\d+|12);rgb:[^\x07\x1b]*(?:\x07|\x1b\\)$/;
 
 // DECRQSS status string reply: ESC P 0|1 $ r ... ESC \
 const DECRQSS_REPLY_RE = /^\x1bP[01]\$r[\s\S]*?\x1b\\$/;
 
-export function isAutomatedTerminalReply(data: string): boolean {
+/**
+ * Returns true when an `xterm.onData` payload is a VT terminal query reply
+ * that would leak into the tmux pane if echoed back through the shadow
+ * tmux client PTY (CPR/DSR, DA1/DA2/DA3, DECRQM, XTWINOPS, OSC 4/12, DECRQSS). Because tmux `-C` control mode forwards raw pane
+ * `%output` verbatim after tmux has already processed pane-level queries,
+ * echoing xterm.js's replies back causes duplicate/late escape garbage (such
+ * as `^[[31;3R` / `;3R` after TUI exit). Focus events (`\x1b[I` / `\x1b[O`)
+ * and OSC 10/11 foreground/background reports (which tmux consumes on the
+ * shadow client without leaking to the pane) are intentionally excluded.
+ */
+export function isTerminalQueryReply(data: string): boolean {
   if (!data || data.charCodeAt(0) !== 0x1b) return false;
-  return FOCUS_REPORT_RE.test(data)
-    || DEVICE_ATTRIBUTES_RE.test(data)
+  return DEVICE_ATTRIBUTES_RE.test(data)
     || DSR_CPR_RE.test(data)
     || DECRQM_REPLY_RE.test(data)
     || XTWINOPS_REPLY_RE.test(data)
-    || OSC_COLOR_REPLY_RE.test(data)
+    || OSC_OTHER_COLOR_REPLY_RE.test(data)
     || DECRQSS_REPLY_RE.test(data);
+}
+
+export function isAutomatedTerminalReply(data: string): boolean {
+  if (!data || data.charCodeAt(0) !== 0x1b) return false;
+  return FOCUS_REPORT_RE.test(data) || OSC_FG_BG_REPLY_RE.test(data) || isTerminalQueryReply(data);
 }
 
 export function isNonUserTerminalProtocolData(data: string): boolean {

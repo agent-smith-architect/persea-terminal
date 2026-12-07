@@ -388,24 +388,23 @@ async function main(){
           assert(writes.length>=4&&writes.every(r=>r.csrf&&r.csrf===r.cookie&&r.origin===fixture.origin&&r.site==="same-origin"),"Shared text, images and staging all carry auth headers");
           const state=await get("/__fixture/control");assert(state.attachments.every(a=>a.resizes===0&&a.resizeRequests.length===0),"Clipboard actions must never resize terminal");
         });
-        await check("image insertion receipt hides editing options and restores them for a new draft",async()=>{
+        await check("image insertion closes composer on confirmation and shows floating receipt with New",async()=>{
           await openTerminal();
           await clipboard(terminal).locator('[data-clipboard-item^="image:"]').first().getByRole("button",{name:"Insert image",exact:true}).click();
           const send=terminal.getByRole("button",{name:"Insert into terminal without running it",exact:true});
           await until(()=>send.isEnabled(),"Staged image ready to insert");
           const before=await inputs();await send.click();
-          const receipt=terminal.locator('.attachment-page__composer[data-content="sent"]');await receipt.waitFor({state:"visible"});
-          // "Inserting" until the terminal reports the input written.
-          await until(async()=>/Inserted.*1 file/.test(await receipt.innerText()),"File insertion receipt is visible");
-          assert(await receipt.locator('.attachment-page__composer-new').isVisible(),"Receipt offers New draft");
-          assert(!await receipt.locator('.attachment-page__composer-restore').isVisible(),"Confirmed receipt hides Restore");
-          assert(!await receipt.locator('.attachment-page__composer-clear').isVisible(),"Receipt hides clear button");
+          const toast=terminal.locator('.persea-unified-toast[data-action="present"]');
+          await until(async()=>await toast.isVisible()&&/Inserted 1 file/.test(await toast.innerText()),"Floating file insertion receipt is visible");
+          assert(!await terminal.locator('.attachment-page__composer').isVisible(),"Confirmed insert closes composer to reclaim viewport height");
+          assert(await toast.locator('.persea-unified-toast__action').isVisible(),"Floating receipt offers New draft");
+          assert(!await terminal.locator('.attachment-page__composer-restore').isVisible(),"Confirmed receipt hides Restore");
           await until(async()=>(await inputs()).length===before.length+1,"Image path sent exactly once");
-          assert(!(await inputs()).at(-1).includes("\n"),"Image insertion does not run the path");await shot(terminal,"image-receipt");
-          await receipt.locator('.attachment-page__composer-close').click();
-          await terminal.getByRole("button",{name:/^Open composer/}).click();
+          assert(!(await inputs()).at(-1).includes("\n"),"Image insertion does not run the path");
+          await toast.locator('.persea-unified-toast__action').click();
+          await terminal.locator('.attachment-page__composer-textarea').waitFor({state:"visible"});
+          await shot(terminal,"image-receipt");
           await terminal.locator('.attachment-page__composer-textarea').fill("next draft");
-          assert(!await terminal.locator('.attachment-page__composer-new').isVisible(),"Draft hides New button");
           assert(await terminal.locator('.attachment-page__composer-clear').isVisible(),"Non-empty draft shows clear button");
           await terminal.locator('.attachment-page__composer-textarea').fill("");
           assert(!await terminal.locator('.attachment-page__composer-clear').isVisible(),"Empty draft hides clear button");
