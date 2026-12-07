@@ -565,7 +565,7 @@ function startWorkspaceFixture(ui, options = {}) {
           if (body.action === "resolve") { th.resolved_at = nowIso; th.resolved_by = actor; }
           else { delete th.resolved_at; delete th.resolved_by; }
           th.updated_at = nowIso;
-        } else if (body.action === "edit") {
+        } else if (body.action === "revise") {
           const th = docObj.threads.find((t) => t.id === threadId);
           if (!th) { response.writeHead(404, { "Content-Type": "application/json" }); response.end(JSON.stringify({ error: "not_found" })); return; }
           if (typeof body.comment === "string") th.comment = body.comment;

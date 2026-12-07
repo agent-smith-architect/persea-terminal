@@ -48,6 +48,9 @@ const (
 	reviewMaxDocsListed      = 500
 	reviewTransferTimeout    = 15 * time.Second
 	reviewLockPollInterval   = 20 * time.Millisecond
+	reviewEmptyRetention     = 24 * time.Hour
+	reviewResolvedRetention  = 30 * 24 * time.Hour
+	reviewPruneInterval      = 24 * time.Hour
 )
 
 var (
@@ -68,13 +71,15 @@ type docMutexEntry struct {
 }
 
 type reviewStore struct {
-	realm     string
-	dir       string
-	docsDir   string
-	fb        *fileBrowser
-	lockMapMu sync.Mutex
-	docLocks  map[string]*docMutexEntry // per-document lock ordering before flock
-	now       func() time.Time
+	realm       string
+	dir         string
+	docsDir     string
+	fb          *fileBrowser
+	lockMapMu   sync.Mutex
+	docLocks    map[string]*docMutexEntry // per-document lock ordering before flock
+	lastPruneMu sync.Mutex
+	lastPrune   time.Time
+	now         func() time.Time
 }
 
 func pathOverlapsStrict(a, b string) bool {
@@ -170,14 +175,16 @@ func newReviewStore(realm, dir string, fb *fileBrowser) (*reviewStore, error) {
 	if err := validateReviewDirectory(docsDir, uid); err != nil {
 		return nil, err
 	}
-	return &reviewStore{
+	store := &reviewStore{
 		realm:    realm,
 		dir:      dir,
 		docsDir:  docsDir,
 		fb:       fb,
 		docLocks: make(map[string]*docMutexEntry),
 		now:      func() time.Time { return time.Now().UTC() },
-	}, nil
+	}
+	store.maybePruneStaleDocs()
+	return store, nil
 }
 
 type authorizedSource struct {
@@ -381,6 +388,10 @@ func (rs *reviewStore) docMDPath(docKey string) string {
 	return filepath.Join(rs.docsDir, docKey+".review.md")
 }
 
+func (rs *reviewStore) docLockPath(docKey string) string {
+	return filepath.Join(rs.docsDir, docKey+".lock")
+}
+
 func (rs *reviewStore) readDocUnlocked(docKey string) (*proto.ReviewDocument, bool, error) {
 	p := rs.docJSONPath(docKey)
 	f, err := os.OpenFile(p, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
@@ -507,10 +518,135 @@ func (rs *reviewStore) writeDocAndProjectionUnlocked(docKey string, doc *proto.R
 	if err := rs.atomicWriteFileUnlocked(rs.docJSONPath(docKey), rawJSON); err != nil {
 		return "", err
 	}
+	if len(doc.Threads) == 0 {
+		_ = os.Remove(rs.docMDPath(docKey))
+		return md, nil
+	}
 	if err := rs.atomicWriteFileUnlocked(rs.docMDPath(docKey), []byte(md)); err != nil {
 		return "", err
 	}
 	return md, nil
+}
+
+func (rs *reviewStore) docTimestamp(doc *proto.ReviewDocument, jsonPath string) time.Time {
+	if doc != nil && doc.UpdatedAt != "" {
+		if ts, err := time.Parse(time.RFC3339Nano, doc.UpdatedAt); err == nil {
+			return ts
+		}
+		if ts, err := time.Parse(time.RFC3339, doc.UpdatedAt); err == nil {
+			return ts
+		}
+	}
+	if info, err := os.Lstat(jsonPath); err == nil {
+		return info.ModTime().UTC()
+	}
+	return rs.now()
+}
+
+func (rs *reviewStore) maybePruneStaleDocs() {
+	now := rs.now()
+	rs.lastPruneMu.Lock()
+	if !rs.lastPrune.IsZero() && now.Sub(rs.lastPrune) < reviewPruneInterval {
+		rs.lastPruneMu.Unlock()
+		return
+	}
+	rs.lastPrune = now
+	rs.lastPruneMu.Unlock()
+	_, _ = rs.pruneStaleDocs()
+}
+
+// pruneStaleDocs reclaims empty documents older than reviewEmptyRetention (24h)
+// and fully-resolved documents older than reviewResolvedRetention (30d).
+// Any document with at least one open thread is never auto-pruned.
+func (rs *reviewStore) pruneStaleDocs() (int, error) {
+	entries, err := os.ReadDir(rs.docsDir)
+	if err != nil {
+		return 0, err
+	}
+	now := rs.now()
+	pruned := 0
+	liveKeys := make(map[string]bool)
+	for _, de := range entries {
+		name := de.Name()
+		if !strings.HasSuffix(name, ".json") {
+			continue
+		}
+		docKey := strings.TrimSuffix(name, ".json")
+		if !reviewDocKeyRE.MatchString(docKey) {
+			continue
+		}
+		liveKeys[docKey] = true
+		removed := false
+		_ = rs.withDocLock(docKey, func() error {
+			doc, exists, rerr := rs.readDocUnlocked(docKey)
+			if rerr != nil || !exists {
+				return nil
+			}
+			age := now.Sub(rs.docTimestamp(doc, rs.docJSONPath(docKey)))
+			prunable := false
+			if len(doc.Threads) == 0 {
+				prunable = age >= reviewEmptyRetention
+			} else {
+				allResolved := true
+				for _, th := range doc.Threads {
+					if th.Status != "resolved" {
+						allResolved = false
+						break
+					}
+				}
+				prunable = allResolved && age >= reviewResolvedRetention
+			}
+			if !prunable {
+				return nil
+			}
+			_ = os.Remove(rs.docMDPath(docKey))
+			if rmErr := os.Remove(rs.docJSONPath(docKey)); rmErr == nil || errors.Is(rmErr, os.ErrNotExist) {
+				removed = true
+			}
+			return nil
+		})
+		if removed {
+			delete(liveKeys, docKey)
+			pruned++
+		}
+	}
+	// Sweep aged orphan .lock files that no longer have a .json document.
+	for _, de := range entries {
+		name := de.Name()
+		if !strings.HasSuffix(name, ".lock") {
+			continue
+		}
+		docKey := strings.TrimSuffix(name, ".lock")
+		if !reviewDocKeyRE.MatchString(docKey) || liveKeys[docKey] {
+			continue
+		}
+		if _, err := os.Lstat(rs.docJSONPath(docKey)); err == nil {
+			continue
+		}
+		rs.lockMapMu.Lock()
+		_, busy := rs.docLocks[docKey]
+		rs.lockMapMu.Unlock()
+		if busy {
+			continue
+		}
+		lockPath := rs.docLockPath(docKey)
+		info, lerr := os.Lstat(lockPath)
+		if lerr != nil || info.Mode()&os.ModeSymlink != 0 || now.Sub(info.ModTime().UTC()) < reviewEmptyRetention {
+			continue
+		}
+		lf, oerr := os.OpenFile(lockPath, os.O_RDWR|syscall.O_NOFOLLOW, 0600)
+		if oerr != nil {
+			continue
+		}
+		if syscall.Flock(int(lf.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) == nil {
+			if _, jerr := os.Lstat(rs.docJSONPath(docKey)); errors.Is(jerr, os.ErrNotExist) {
+				_ = os.Remove(lockPath)
+			}
+			_ = syscall.Flock(int(lf.Fd()), syscall.LOCK_UN)
+		}
+		_ = lf.Close()
+	}
+	return pruned, nil
 }
 
 func generateReviewID(prefix string) (string, error) {
@@ -906,8 +1042,12 @@ func (rs *reviewStore) getDoc(rawPath string, includeCritic bool) (*proto.Review
 		md := renderReviewMarkdown(doc, rs.realm, lockedSrc.sha256Hex)
 		mdPath := rs.docMDPath(src.docKey)
 		// Self-heal missing or stale .review.md projection on read, verifying
-		// actual rev+sha metadata inside the projection file.
-		if doc.Revision > 0 && !reviewMDMatchesMeta(mdPath, doc.Revision, lockedSrc.sha256Hex) {
+		// actual rev+sha metadata inside the projection file. Remove stale
+		// projections for empty documents.
+		if len(doc.Threads) == 0 {
+			_ = os.Remove(mdPath)
+			mdPath = ""
+		} else if doc.Revision > 0 && !reviewMDMatchesMeta(mdPath, doc.Revision, lockedSrc.sha256Hex) {
 			if werr := rs.atomicWriteFileUnlocked(mdPath, []byte(md)); werr != nil {
 				return werr
 			}
@@ -959,6 +1099,7 @@ func (rs *reviewStore) authorizeCanonicalUnderRoots(canonicalPath, docKey string
 }
 
 func (rs *reviewStore) listDocs(filterPath string, openOnly bool) (*proto.ReviewListResponse, string) {
+	rs.maybePruneStaleDocs()
 	var filterCanonical string
 	if filterPath != "" {
 		src, code := rs.authorizeSource(filterPath, false)
@@ -1233,7 +1374,10 @@ func (rs *reviewStore) mutate(req proto.ReviewMutateRequest) (*proto.ReviewMutat
 			enrichDocDiskStates(doc, src)
 			md := renderReviewMarkdown(doc, rs.realm, src.sha256Hex)
 			mdPath := rs.docMDPath(src.docKey)
-			if doc.Revision > 0 && !reviewMDMatchesMeta(mdPath, doc.Revision, src.sha256Hex) {
+			if len(doc.Threads) == 0 {
+				_ = os.Remove(mdPath)
+				mdPath = ""
+			} else if doc.Revision > 0 && !reviewMDMatchesMeta(mdPath, doc.Revision, src.sha256Hex) {
 				if werr := rs.atomicWriteFileUnlocked(mdPath, []byte(md)); werr != nil {
 					return werr
 				}
@@ -1576,10 +1720,14 @@ func (rs *reviewStore) mutate(req proto.ReviewMutateRequest) (*proto.ReviewMutat
 		if werr != nil {
 			return werr
 		}
+		mdPath := rs.docMDPath(src.docKey)
+		if len(doc.Threads) == 0 {
+			mdPath = ""
+		}
 		resp = &proto.ReviewMutateResponse{
 			ThreadID:          createdThreadID,
 			Document:          doc,
-			ReviewMDPath:      rs.docMDPath(src.docKey),
+			ReviewMDPath:      mdPath,
 			ReviewMD:          md,
 			ImportedSourceIDs: importedSourceIDs,
 			SkippedCount:      skippedCount,
