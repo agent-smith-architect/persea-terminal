@@ -1043,18 +1043,18 @@ async function main() {
       assert.equal(selectedOk, true, "failed to select phrase in Rendered Markdown");
       await page.waitForFunction(() => document.querySelector(".persea-file-drawer .persea-fb__note-add-btn")?.dataset.selection === "ready");
 
-      // Click + Note -> editor opens anchored to "for details" + heading "Project Guide" + line 3.
+      // Click + Note -> direct inline composer opens anchored to "for details" + heading "Project Guide" + line 3.
       await drawer.locator(".persea-fb__note-add-btn").click();
-      await drawer.locator(".persea-fb__review-editor").waitFor({ state: "visible" });
-      const targetText = await drawer.locator(".persea-fb__review-target").textContent();
+      await drawer.locator(".persea-fb__inline-dock .persea-fb__inline-card").waitFor({ state: "visible" });
+      const targetText = await drawer.locator(".persea-fb__inline-dock .persea-fb__review-target").textContent();
       assert.ok(targetText.includes("L3") && targetText.includes("Project Guide") && targetText.includes("for details"),
         `unexpected review target header: ${targetText}`);
 
-      // Add comment + Roughdraft-style suggested replacement.
-      await drawer.locator(".persea-fb__review-textarea").first().fill("Make this link text more specific.");
-      await drawer.locator(".persea-fb__review-suggest-toggle").click();
-      await drawer.locator(".persea-fb__review-suggest-input").fill("for implementation details");
-      await drawer.locator(".persea-fb__review-save").click();
+      // Switch directly to Suggest edit tab in the inline header + fill comment & replacement.
+      await drawer.locator(".persea-fb__inline-dock .persea-fb__inline-comment-input").fill("Make this link text more specific.");
+      await drawer.locator(".persea-fb__inline-dock .persea-fb__seg-suggest").click();
+      await drawer.locator(".persea-fb__inline-dock .persea-fb__inline-suggest-input").fill("for implementation details");
+      await drawer.locator(".persea-fb__inline-dock .persea-fb__inline-save").click();
 
       // Badge reads Notes (1) and CSS Custom Highlight API registered the range without mutating DOM.
       await page.waitForFunction(() => document.querySelector(".persea-file-drawer .persea-fb__notes-toggle-btn")?.textContent === "Notes (1)");
@@ -1069,7 +1069,7 @@ async function main() {
       }
 
       // Toggle Raw view -> note stays anchored, repeated Shift+click gutter preserves anchor,
-      // and collapsing the tray preserves an unfinished note draft!
+      // and clicking + Note opens the direct inline composer anchored to L2-L3.
       await drawer.locator(".persea-fb__view-toggle").click();
       await drawer.locator('.persea-fb__line[data-line="3"]').waitFor({ state: "visible" });
       await drawer.locator('.persea-fb__line[data-line="3"] .persea-fb__gutter').click();
@@ -1077,17 +1077,14 @@ async function main() {
       await drawer.locator('.persea-fb__line[data-line="2"] .persea-fb__gutter').click({ modifiers: ["Shift"] });
       // Original anchor was line 3, so second Shift-click on line 2 selects L2-L3 (not L1-L2)!
       await drawer.locator(".persea-fb__note-add-btn").click();
-      await drawer.locator(".persea-fb__review-textarea").first().fill("Tighten this intro block.");
-      // Collapse and reopen tray -> unfinished draft is preserved!
-      await drawer.locator(".persea-fb__review-close").click();
-      await drawer.locator(".persea-fb__review-tray").waitFor({ state: "hidden" });
-      await drawer.locator(".persea-fb__notes-toggle-btn").click();
-      await drawer.locator(".persea-fb__review-editor").waitFor({ state: "visible" });
-      assert.equal(await drawer.locator(".persea-fb__review-textarea").first().inputValue(), "Tighten this intro block.", "collapsing tray must preserve unfinished note draft");
-      await drawer.locator(".persea-fb__review-save").click();
+      await drawer.locator(".persea-fb__inline-dock .persea-fb__inline-comment-input").waitFor({ state: "visible" });
+      await drawer.locator(".persea-fb__inline-dock .persea-fb__inline-comment-input").fill("Tighten this intro block.");
+      await drawer.locator(".persea-fb__inline-dock .persea-fb__inline-save").click();
       await page.waitForFunction(() => document.querySelector(".persea-file-drawer .persea-fb__notes-toggle-btn")?.textContent === "Notes (2)");
 
-      // Insert into Composer -> populates Composer draft without sending any PTY bytes!
+      // Open Notes (2) overview drawer -> Insert into Composer populates Composer draft without sending any PTY bytes!
+      await drawer.locator(".persea-fb__notes-toggle-btn").click();
+      await drawer.locator(".persea-fb__review-tray").waitFor({ state: "visible" });
       const beforeInputs = (await snap()).attachments.at(-1).inputs.length;
       await drawer.locator(".persea-fb__review-insert").click();
       await page.locator('.persea-unified-composer-dock[data-composer="open"] textarea').waitFor({ state: "visible" });
@@ -1195,10 +1192,13 @@ async function main() {
       await page.locator(".persea-file-drawer").waitFor({ state: "visible" });
       await page.waitForSelector('.persea-file-drawer .persea-fb__line--target[data-line="2"]');
 
-      // Mobile handoff: inserting a review note closes the covering drawer before focusing Composer!
+      // Mobile handoff: composing via the VisualViewport sheet + inserting from Notes closes the covering drawer before focusing Composer!
       await page.locator(".persea-file-drawer .persea-fb__note-add-btn").click();
-      await page.locator(".persea-file-drawer .persea-fb__review-textarea").first().fill("Mobile note");
-      await page.locator(".persea-file-drawer .persea-fb__review-save").click();
+      await page.locator(".persea-fb__review-sheet[open] .persea-fb__inline-comment-input").waitFor({ state: "visible" });
+      await page.locator(".persea-fb__review-sheet[open] .persea-fb__inline-comment-input").fill("Mobile note");
+      await page.locator(".persea-fb__review-sheet[open] .persea-fb__inline-save").click();
+      await page.locator(".persea-fb__review-sheet[open]").waitFor({ state: "hidden" });
+      await page.locator(".persea-file-drawer .persea-fb__notes-toggle-btn").click();
       await page.locator(".persea-file-drawer .persea-fb__review-insert").click();
       await page.locator(".persea-file-drawer").waitFor({ state: "hidden" });
       await page.locator('.persea-unified-composer-dock[data-composer="open"] textarea').waitFor({ state: "visible" });
@@ -1415,9 +1415,17 @@ async function main() {
       await page.locator(".persea-fb__review-refresh").click();
       await page.locator(".persea-fb__disk-badge", { hasText: "Matches disk" }).first().waitFor({ state: "visible" });
 
-      // Explicit Resolve -> Reopen works cleanly.
+      // Explicit Resolve -> Reopen works cleanly, and clicking Edit edits in-place inside .persea-fb__inline-dock!
       await page.locator(".persea-fb__inline-thread button", { hasText: "Resolve" }).click();
       await page.locator(".persea-fb__inline-thread button", { hasText: "Reopen" }).waitFor({ state: "visible" });
+      await page.locator(".persea-fb__inline-thread .persea-fb__thread-edit-btn").click();
+      await page.locator(".persea-fb__inline-dock .persea-fb__seg-suggest[aria-pressed='true']").waitFor({ state: "visible" });
+      assert.equal(await page.locator(".persea-fb__inline-dock .persea-fb__inline-suggest-input").inputValue(), "count = 99");
+      await page.locator(".persea-fb__inline-dock .persea-fb__inline-comment-input").fill("Updated rationale inline");
+      await page.locator(".persea-fb__inline-dock .persea-fb__inline-save").click();
+      await page.locator(".persea-fb__inline-dock .persea-fb__inline-card").waitFor({ state: "hidden" });
+      await page.locator(".persea-fb__inline-marker").first().click();
+      await page.locator(".persea-fb__inline-thread .persea-fb__review-comment", { hasText: "Updated rationale inline" }).waitFor({ state: "visible" });
 
       // Regression guard: Rosé Pine Dawn light theme must keep .persea-fb visible on-screen
       // (never accidentally inheriting .persea-copy-offscreen's left:-9999px/opacity:0),
@@ -1444,6 +1452,150 @@ async function main() {
       assert.notEqual(themeChecks.dawnPointer, "none", `${ENGINE}: rose-pine-dawn .persea-fb must keep pointer events`);
 
       assert.deepEqual(errors, [], `${ENGINE} Review v2 host inline UX errors`);
+      await context.close();
+    }
+
+    // 13. Mobile iPhone Ergonomics & Keyboard-Safe Review Sheet:
+    //     - Selecting text OR tapping a line gutter surfaces the bottom [Comment | Suggest edit] bar.
+    //     - Tapping Suggest edit opens a top-layer VisualViewport-pinned <dialog> sheet directly in
+    //       redline Suggest-edit mode (no Notes menu detour).
+    //     - Simulating an iPhone 336px software keyboard (visualViewport.height = 508 while innerHeight = 844)
+    //       keeps the sheet, editable replacement textarea, and sticky Save button 100% visible above the keyboard!
+    //     - Saved threads render tappable mobile inline markers opening a Thread Sheet with in-place Edit.
+    {
+      await control({
+        reset: true,
+        sessions: ["ws01"],
+        fileBrowserRealms: ["local"],
+        reviewRealms: ["local"],
+        fileBrowserData: buildMockFiles(),
+      });
+      const context = await browser.newContext({
+        viewport: { width: 390, height: 844 },
+        isMobile: true,
+        hasTouch: true,
+        ignoreHTTPSErrors: true,
+      });
+      await context.addInitScript(() => {
+        // Injectable VisualViewport double for deterministic iPhone keyboard height simulation.
+        const listeners = { resize: new Set(), scroll: new Set() };
+        const vv = {
+          width: 390,
+          height: 844,
+          offsetTop: 0,
+          offsetLeft: 0,
+          pageTop: 0,
+          pageLeft: 0,
+          scale: 1,
+          addEventListener(type, fn) { if (listeners[type]) listeners[type].add(fn); },
+          removeEventListener(type, fn) { if (listeners[type]) listeners[type].delete(fn); },
+        };
+        window.__setMockKeyboardHeight = (kbPx, offsetTop = 0) => {
+          vv.height = Math.max(200, 844 - kbPx);
+          vv.offsetTop = offsetTop;
+          vv.pageTop = offsetTop;
+          for (const fn of listeners.resize) fn();
+          for (const fn of listeners.scroll) fn();
+        };
+        try {
+          Object.defineProperty(window, "visualViewport", { configurable: true, value: vv });
+        } catch { /* ignore if non-configurable */ }
+      });
+      const page = await context.newPage();
+      const errors = [];
+      attachConsoleGate(page, errors);
+
+      await page.goto(`${fixture.origin}/file?realm=local&path=%2Fsrv%2Frepo%2Fsrc%2Fapp.ts`);
+      await page.locator('.persea-fb__line[data-line="3"]').waitFor({ state: "visible" });
+
+      // 13a. Select `count = 42` on mobile -> bottom floating bar shows Comment | Suggest edit directly!
+      const selOk = await page.evaluate(() => {
+        const line = document.querySelector('.persea-fb__line[data-line="3"] .persea-fb__code-text');
+        if (!line) return false;
+        const walker = document.createTreeWalker(line, NodeFilter.SHOW_TEXT);
+        let n;
+        let full = "";
+        const runs = [];
+        while ((n = walker.nextNode())) {
+          runs.push({ node: n, start: full.length, end: full.length + n.data.length });
+          full += n.data;
+        }
+        const idx = full.indexOf("count = 42");
+        if (idx < 0) return false;
+        const end = idx + "count = 42".length;
+        const sr = runs.find((r) => idx >= r.start && idx < r.end);
+        const er = runs.find((r) => end > r.start && end <= r.end);
+        if (!sr || !er) return false;
+        const range = document.createRange();
+        range.setStart(sr.node, idx - sr.start);
+        range.setEnd(er.node, end - er.start);
+        const sel = window.getSelection();
+        sel.removeAllRanges();
+        sel.addRange(range);
+        document.dispatchEvent(new Event("selectionchange"));
+        return true;
+      });
+      assert.equal(selOk, true, `${ENGINE}: failed to select phrase on mobile`);
+      await page.locator(".persea-fb__mobile-sel-bar").waitFor({ state: "visible" });
+      assert.equal(await page.locator(".persea-fb__mobile-sel-suggest").isVisible(), true);
+
+      // 13b. Tap Suggest edit -> opens top-layer <dialog> sheet directly in Suggest-edit mode!
+      await page.locator(".persea-fb__mobile-sel-suggest").click();
+      await page.locator(".persea-fb__review-sheet[open] .persea-fb__inline-suggest-input").waitFor({ state: "visible" });
+      assert.equal(await page.locator(".persea-fb__review-sheet[open] .persea-fb__seg-suggest").getAttribute("aria-pressed"), "true");
+      assert.equal(await page.locator(".persea-fb__review-sheet[open] .persea-fb__inline-suggest-input").inputValue(), "count = 42");
+
+      // 13c. Simulate iPhone 336px keyboard sliding up -> sheet, textarea, and Save button ALL stay strictly above y=508!
+      await page.evaluate(() => window.__setMockKeyboardHeight(336, 0));
+      await page.waitForTimeout(80);
+      const kbBounds = await page.evaluate(() => {
+        const sheet = document.querySelector(".persea-fb__review-sheet[open]")?.getBoundingClientRect();
+        const saveBtn = document.querySelector(".persea-fb__review-sheet[open] .persea-fb__inline-save")?.getBoundingClientRect();
+        const sugInput = document.querySelector(".persea-fb__review-sheet[open] .persea-fb__inline-suggest-input")?.getBoundingClientRect();
+        const kbAttr = document.querySelector(".persea-fb")?.dataset.keyboardOpen;
+        return {
+          kbAttr,
+          sheet: sheet ? { top: sheet.top, bottom: sheet.bottom, height: sheet.height } : null,
+          saveBtn: saveBtn ? { top: saveBtn.top, bottom: saveBtn.bottom } : null,
+          sugInput: sugInput ? { top: sugInput.top, bottom: sugInput.bottom } : null,
+        };
+      });
+      assert.equal(kbBounds.kbAttr, "true", `${ENGINE}: expected keyboardOpen=true`);
+      assert.ok(kbBounds.sheet && kbBounds.sheet.bottom <= 509 && kbBounds.sheet.height <= 509,
+        `${ENGINE}: mobile sheet overflowed under iPhone keyboard: ${JSON.stringify(kbBounds)}`);
+      assert.ok(kbBounds.saveBtn && kbBounds.saveBtn.top >= 0 && kbBounds.saveBtn.bottom <= 509,
+        `${ENGINE}: Save button hidden under iPhone keyboard: ${JSON.stringify(kbBounds)}`);
+      assert.ok(kbBounds.sugInput && kbBounds.sugInput.top >= 0 && kbBounds.sugInput.bottom <= 509,
+        `${ENGINE}: Suggest edit textarea hidden under iPhone keyboard: ${JSON.stringify(kbBounds)}`);
+
+      // Edit & save directly above the keyboard -> mobile inline marker appears!
+      await page.locator(".persea-fb__review-sheet[open] .persea-fb__inline-suggest-input").fill("count = 77");
+      await page.locator(".persea-fb__review-sheet[open] .persea-fb__inline-save").click();
+      await page.locator(".persea-fb__review-sheet[open]").waitFor({ state: "hidden" });
+      await page.evaluate(() => window.__setMockKeyboardHeight(0, 0));
+      await page.locator(".persea-fb__inline-marker").waitFor({ state: "visible" });
+
+      // 13d. Tap mobile inline marker -> opens Thread Sheet; tap Edit -> switches to Composer Sheet in place!
+      await page.locator(".persea-fb__inline-marker").first().click();
+      await page.locator(".persea-fb__review-sheet[open] .persea-fb__inline-thread").waitFor({ state: "visible" });
+      assert.equal(await page.locator(".persea-fb__review-sheet[open] .persea-fb__review-ins").textContent(), "count = 77");
+      await page.locator(".persea-fb__review-sheet[open] .persea-fb__thread-edit-btn").click();
+      await page.locator(".persea-fb__review-sheet[open] .persea-fb__inline-suggest-input").waitFor({ state: "visible" });
+      await page.locator(".persea-fb__review-sheet[open] .persea-fb__inline-cancel").click();
+      await page.locator(".persea-fb__review-sheet[open]").waitFor({ state: "hidden" });
+
+      // 13e. Tap line gutter 2 on mobile -> bottom bar offers direct 2-tap Suggest edit prefilled with line 2!
+      await page.locator('.persea-fb__line[data-line="2"] .persea-fb__gutter').click();
+      await page.locator(".persea-fb__mobile-sel-bar").waitFor({ state: "visible" });
+      const lineBarText = await page.locator(".persea-fb__mobile-sel-meta").textContent();
+      assert.ok(lineBarText.includes("L2"), `${ENGINE}: expected L2 in mobile gutter bar, got ${lineBarText}`);
+      await page.locator(".persea-fb__mobile-sel-suggest").click();
+      await page.locator(".persea-fb__review-sheet[open] .persea-fb__inline-suggest-input").waitFor({ state: "visible" });
+      const linePrefill = await page.locator(".persea-fb__review-sheet[open] .persea-fb__inline-suggest-input").inputValue();
+      assert.ok(linePrefill.includes("export function greet"), `${ENGINE}: expected line 2 text prefilled, got ${linePrefill}`);
+      await page.locator(".persea-fb__review-sheet[open] .persea-fb__inline-cancel").click();
+
+      assert.deepEqual(errors, [], `${ENGINE} mobile review ergonomics errors`);
       await context.close();
     }
 

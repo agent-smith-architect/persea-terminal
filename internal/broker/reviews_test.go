@@ -2,12 +2,14 @@ package broker
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"persea-terminal/internal/config"
 	"persea-terminal/internal/proto"
@@ -497,5 +499,102 @@ func TestReviewStoreHardeningAndRecoveryRegressions(t *testing.T) {
 	// 11. isLikelyApplied requires surrounding context match (no arbitrary match elsewhere).
 	if isLikelyApplied("unrelated unique_token_12345 elsewhere", "unique_token_12345", "old", "before ", " after") {
 		t.Fatal("expected isLikelyApplied to return false when anchor context does not match")
+	}
+}
+
+func TestReviewStorePruneStaleDocs(t *testing.T) {
+	t.Parallel()
+	rootDir, _, _, rs := setupTestReviewEnv(t)
+	baseNow := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	curNow := baseNow
+	rs.now = func() time.Time { return curNow }
+
+	openFile := filepath.Join(rootDir, "open.md")
+	resolvedFile := filepath.Join(rootDir, "resolved.md")
+	emptyFile := filepath.Join(rootDir, "empty.md")
+	for _, p := range []string{openFile, resolvedFile, emptyFile} {
+		if err := os.WriteFile(p, []byte("hello world\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	actor := proto.ReviewActor{ActorType: "operator", ActorID: "op@example"}
+
+	// Create 1 open thread, 1 resolved thread, and 1 thread that gets deleted.
+	rOpen, code := rs.mutate(proto.ReviewMutateRequest{
+		Path: openFile, Action: "create", OpID: "op-prune-open-1", Actor: actor,
+		Anchor: &proto.ReviewAnchor{Kind: "file"}, Comment: "Keep me open",
+	})
+	if code != "" || rOpen.ErrorCode != "" {
+		t.Fatalf("create open failed: %q %+v", code, rOpen)
+	}
+
+	rRes, code := rs.mutate(proto.ReviewMutateRequest{
+		Path: resolvedFile, Action: "create", OpID: "op-prune-res-1", Actor: actor,
+		Anchor: &proto.ReviewAnchor{Kind: "file"}, Comment: "Will resolve",
+	})
+	if code != "" || rRes.ErrorCode != "" {
+		t.Fatalf("create resolved failed: %q %+v", code, rRes)
+	}
+	if _, code := rs.mutate(proto.ReviewMutateRequest{
+		Path: resolvedFile, Action: "resolve", OpID: "op-prune-res-2", Actor: actor,
+		ThreadID: rRes.ThreadID,
+	}); code != "" {
+		t.Fatalf("resolve failed: %q", code)
+	}
+
+	rEmp, code := rs.mutate(proto.ReviewMutateRequest{
+		Path: emptyFile, Action: "create", OpID: "op-prune-emp-1", Actor: actor,
+		Anchor: &proto.ReviewAnchor{Kind: "file"}, Comment: "Will delete",
+	})
+	if code != "" || rEmp.ErrorCode != "" {
+		t.Fatalf("create empty failed: %q %+v", code, rEmp)
+	}
+	empMDPath := rEmp.ReviewMDPath
+	delResp, code := rs.mutate(proto.ReviewMutateRequest{
+		Path: emptyFile, Action: "delete", OpID: "op-prune-emp-2", Actor: actor,
+		ThreadID: rEmp.ThreadID,
+	})
+	if code != "" || delResp.ErrorCode != "" {
+		t.Fatalf("delete failed: %q %+v", code, delResp)
+	}
+	// Deleting the last thread immediately removes its .review.md projection!
+	if _, err := os.Stat(empMDPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected empty doc .review.md removed immediately, got err=%v", err)
+	}
+	if delResp.ReviewMDPath != "" {
+		t.Fatalf("expected empty ReviewMDPath after deleting last thread, got %q", delResp.ReviewMDPath)
+	}
+
+	// Within 12h: nothing is pruned yet (idempotent retry window preserved).
+	curNow = baseNow.Add(12 * time.Hour)
+	if pruned, err := rs.pruneStaleDocs(); err != nil || pruned != 0 {
+		t.Fatalf("expected 0 pruned at 12h, got pruned=%d err=%v", pruned, err)
+	}
+
+	// At 25h: empty doc is pruned, while open & resolved (<30d) remain!
+	curNow = baseNow.Add(25 * time.Hour)
+	if pruned, err := rs.pruneStaleDocs(); err != nil || pruned != 1 {
+		t.Fatalf("expected 1 pruned (empty doc) at 25h, got pruned=%d err=%v", pruned, err)
+	}
+	if _, err := os.Stat(rs.docJSONPath(rEmp.Document.DocKey)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected empty doc JSON removed, got err=%v", err)
+	}
+	if _, err := os.Stat(rs.docJSONPath(rRes.Document.DocKey)); err != nil {
+		t.Fatalf("expected resolved doc <30d retained, got err=%v", err)
+	}
+
+	// At 31d: resolved doc is pruned, while open doc is STILL NEVER pruned!
+	curNow = baseNow.Add(31 * 24 * time.Hour)
+	if pruned, err := rs.pruneStaleDocs(); err != nil || pruned != 1 {
+		t.Fatalf("expected 1 pruned (resolved doc) at 31d, got pruned=%d err=%v", pruned, err)
+	}
+	if _, err := os.Stat(rs.docJSONPath(rRes.Document.DocKey)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected resolved doc JSON removed at 31d, got err=%v", err)
+	}
+	if _, err := os.Stat(rRes.ReviewMDPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected resolved doc .review.md removed at 31d, got err=%v", err)
+	}
+	if _, err := os.Stat(rs.docJSONPath(rOpen.Document.DocKey)); err != nil {
+		t.Fatalf("expected open doc NEVER auto-pruned, got err=%v", err)
 	}
 }
