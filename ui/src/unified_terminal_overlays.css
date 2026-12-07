@@ -944,14 +944,14 @@
   pointer-events: none;
 }
 .persea-unified-toast[hidden] { display: none; }
-.persea-unified-toast[data-action="present"] {
+.persea-unified-toast[data-action="present"]:not([hidden]) {
   display: inline-flex;
   align-items: center;
   gap: 0.5rem;
   padding: 0.25rem 0.35rem 0.25rem 0.75rem;
   border-radius: 999px;
   box-shadow: 0 6px 20px rgb(0 0 0 / 35%);
-  pointer-events: auto;
+  pointer-events: none;
 }
 .persea-unified-toast__text {
   min-width: 0;
@@ -969,6 +969,7 @@
   color: #e9fff3;
   font: 600 0.76rem/1 system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   cursor: pointer;
+  pointer-events: auto;
   touch-action: manipulation;
 }
 .persea-unified-toast__action:hover {
@@ -976,10 +977,10 @@
 }
 .persea-unified-toast__action:focus-visible {
   outline: 2px solid #d9ffe9;
-  outline-offset: 2px;
+  outline-offset: -2px;
 }
 @media (pointer: coarse) {
-  .persea-unified-toast[data-action="present"] {
+  .persea-unified-toast[data-action="present"]:not([hidden]) {
     padding: 0.15rem 0.2rem 0.15rem 0.75rem;
   }
   .persea-unified-toast__action {

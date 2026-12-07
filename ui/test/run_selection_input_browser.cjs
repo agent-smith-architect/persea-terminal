@@ -251,16 +251,50 @@ async function main() {
           assert.equal(afterCtrlShiftC.inputs, beforeCtrlShiftC.inputs, "Ctrl+Shift+C must not send terminal input");
           assert.ok(Math.abs((await scrollState()).top - 260) <= 4, `Ctrl+Shift+C must not scroll to bottom: ${JSON.stringify(await scrollState())}`);
 
-          // 5. Live VT queries in tmux -CC %output (\x1b[6n, DA1/DA2, DECRQM, OSC 11)
-          // are already answered by tmux itself: xterm.js must NOT emit duplicate
-          // replies over INPUT and must NOT scroll to bottom.
+          // 5. Leaking VT queries (\x1b[6n, DA1/DA2, DECRQM, OSC 12) must NOT emit
+          // duplicate replies over INPUT and must NOT scroll to bottom.
           const beforeDSR = await wireSummary();
-          await control({ writeLive: "\u001b[6n\u001b[c\u001b[>c\u001b[?2004$p\u001b]11;?\u0007QUERY_DONE\r\n" });
+          await control({ writeLive: "\u001b[6n\u001b[c\u001b[>c\u001b[?2004$p\u001b]12;?\u0007QUERY_DONE\r\n" });
           await page.waitForFunction(() => document.querySelector(".xterm-rows")?.textContent?.includes("QUERY_DONE"));
           await page.waitForTimeout(180);
           const afterDSR = await wireSummary();
-          assert.equal(afterDSR.inputs.slice(beforeDSR.inputs.length), "", `live VT queries must not emit duplicate replies: ${JSON.stringify(afterDSR.inputs.slice(beforeDSR.inputs.length))}`);
+          assert.equal(afterDSR.inputs.slice(beforeDSR.inputs.length), "", `leaking VT queries must not emit replies: ${JSON.stringify(afterDSR.inputs.slice(beforeDSR.inputs.length))}`);
           assert.ok(Math.abs((await scrollState()).top - 260) <= 4, `VT queries must not scroll to bottom: ${JSON.stringify(await scrollState())}`);
+
+          // 5b. OSC 11 background color query IS forwarded to tmux (which consumes
+          // it on the shadow client PTY without leaking) and must NOT scroll to bottom.
+          const beforeOSC11 = await wireSummary();
+          await control({ writeLive: "\u001b]11;?\u0007" });
+          const osc11Deadline = Date.now() + 5000;
+          let afterOSC11 = beforeOSC11;
+          while (Date.now() < osc11Deadline) {
+            afterOSC11 = await wireSummary();
+            if (/\u001b\]11;rgb:/.test(afterOSC11.inputs.slice(beforeOSC11.inputs.length))) break;
+            await page.waitForTimeout(25);
+          }
+          assert.match(afterOSC11.inputs.slice(beforeOSC11.inputs.length), /\u001b\]11;rgb:/, "OSC 11 reply must still reach tmux");
+          assert.ok(Math.abs((await scrollState()).top - 260) <= 4, `OSC 11 reply must not scroll to bottom: ${JSON.stringify(await scrollState())}`);
+
+          // 5c. Genuine Shift+F3 (\x1b[1;2R) collides syntactically with CPR
+          // (\x1b[r;cR) and must STILL pass through via synchronous onKey marking.
+          const beforeShiftF3 = await wireSummary();
+          await page.locator(".xterm-helper-textarea").focus();
+          await page.keyboard.press("Shift+F3");
+          const f3Deadline = Date.now() + 5000;
+          let afterShiftF3 = beforeShiftF3;
+          while (Date.now() < f3Deadline) {
+            afterShiftF3 = await wireSummary();
+            if (afterShiftF3.inputs.slice(beforeShiftF3.inputs.length).includes("\u001b[1;2R")) break;
+            await page.waitForTimeout(25);
+          }
+          assert.ok(afterShiftF3.inputs.slice(beforeShiftF3.inputs.length).includes("\u001b[1;2R"),
+            `Shift+F3 must not be suppressed by the CPR filter: ${JSON.stringify(afterShiftF3.inputs.slice(beforeShiftF3.inputs.length))}`);
+          // Restore scrolled-up position at 260 for step 6.
+          await page.evaluate(() => {
+            const vp = document.querySelector(".persea-unified-scroll");
+            vp.scrollTop = 260;
+          });
+          await page.waitForTimeout(80);
 
           // 6. Mouse tracking click on partially visible live screen while scrolled up must NOT jump to bottom.
           const scrolledNearTail = await page.evaluate(() => {

@@ -581,12 +581,13 @@ async function inputResults(browser, origin) {
     `WriteBuffer stalled under clamped setTimeout: ${JSON.stringify(clamped)}`);
   checked.push("clamped setTimeout write"); progress(checked.at(-1));
 
-  // COMMIT -> backlog -> MODE(CONTROL): historical CPR query (\x1b[6n) inside
-  // the backlog must NOT emit a reply onto the live prompt, and backlog + MODE
-  // flow ACKs must run before control is granted (caught_up).
+  // COMMIT -> backlog -> MODE(CONTROL): historical queries (including OSC 11,
+  // which IS forwarded during live mode, as well as CPR) inside the backlog
+  // must NOT emit replies onto the live prompt, and backlog + MODE flow ACKs
+  // must run before control is granted (caught_up).
   await call("reset", "results-backlog", { resumeGate: true });
-  value = await call("admitWithBacklog", "BACKLOG-LINE\x1b[6n\r\n");
-  assert(value.inputs.length === 0, `historical backlog CPR leaked input: ${JSON.stringify(value.inputs)}`);
+  value = await call("admitWithBacklog", "BACKLOG-LINE\x1b[6n\x1b]11;?\x07\r\n");
+  assert(value.inputs.length === 0, `historical backlog query leaked input: ${JSON.stringify(value.inputs)}`);
   const ackCommitIdx = value.timeline.indexOf("ack:commit");
   const ackBacklogIdx = value.timeline.indexOf("ack:backlog");
   const ackModeIdx = value.timeline.indexOf("ack:mode");

@@ -47,6 +47,17 @@ function memoryStorage() {
   equal(readComposerSessionOpen("scope-b", throwing, fallback), false, "memory fallback isolates other scope");
   saveComposerSessionOpen("scope-a", false, throwing, fallback);
   equal(readComposerSessionOpen("scope-a", throwing, fallback), false, "memory fallback clears closed scope");
+
+  // Read-only / full sessionStorage: closing a previously stored open scope
+  // must stay closed in this tab instead of reading stale storage back.
+  const readOnlyFull = {
+    getItem: () => JSON.stringify(["scope-stale"]),
+    setItem: () => { throw new Error("quota exceeded"); },
+  };
+  const fallback2 = new Map<string, boolean>();
+  equal(readComposerSessionOpen("scope-stale", readOnlyFull, fallback2), true, "reads stored scope initially");
+  equal(saveComposerSessionOpen("scope-stale", false, readOnlyFull, fallback2), false, "failed write returns false");
+  equal(readComposerSessionOpen("scope-stale", readOnlyFull, fallback2), false, "closed scope must not resurrect from stale storage");
 }
 
 // 3. Bounded to 128 scopes and ignores malformed storage entries.

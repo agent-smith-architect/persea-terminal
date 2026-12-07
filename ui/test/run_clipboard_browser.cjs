@@ -400,9 +400,10 @@ async function main(){
           assert(await toast.locator('.persea-unified-toast__action').isVisible(),"Floating receipt offers New draft");
           assert(!await terminal.locator('.attachment-page__composer-restore').isVisible(),"Confirmed receipt hides Restore");
           await until(async()=>(await inputs()).length===before.length+1,"Image path sent exactly once");
-          assert(!(await inputs()).at(-1).includes("\n"),"Image insertion does not run the path");await shot(terminal,"image-receipt");
+          assert(!(await inputs()).at(-1).includes("\n"),"Image insertion does not run the path");
           await toast.locator('.persea-unified-toast__action').click();
           await terminal.locator('.attachment-page__composer-textarea').waitFor({state:"visible"});
+          await shot(terminal,"image-receipt");
           await terminal.locator('.attachment-page__composer-textarea').fill("next draft");
           assert(await terminal.locator('.attachment-page__composer-clear').isVisible(),"Non-empty draft shows clear button");
           await terminal.locator('.attachment-page__composer-textarea').fill("");

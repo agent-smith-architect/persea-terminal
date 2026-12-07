@@ -41,13 +41,11 @@ function readStoredScopes(storage?: StorageLike | null): string[] | undefined {
 
 function setMemoryScope(map: Map<string, boolean>, scope: string, open: boolean): void {
   map.delete(scope);
-  if (open) {
-    map.set(scope, true);
-    while (map.size > MAX_COMPOSER_OPEN_SCOPES) {
-      const oldest = map.keys().next().value;
-      if (oldest === undefined) break;
-      map.delete(oldest);
-    }
+  map.set(scope, open);
+  while (map.size > MAX_COMPOSER_OPEN_SCOPES) {
+    const oldest = map.keys().next().value;
+    if (oldest === undefined) break;
+    map.delete(oldest);
   }
 }
 
@@ -57,9 +55,12 @@ export function readComposerSessionOpen(
   fallbackMap: Map<string, boolean> = memoryOpenScopes,
 ): boolean {
   if (!validScope(scope)) return false;
+  // Prefer the in-tab authoritative map when present so a read-only/full
+  // sessionStorage cannot resurrect a scope that was closed in this tab.
+  if (fallbackMap.has(scope)) return fallbackMap.get(scope) === true;
   const stored = readStoredScopes(storage);
   if (stored !== undefined) return stored.includes(scope);
-  return fallbackMap.get(scope) === true;
+  return false;
 }
 
 export function saveComposerSessionOpen(

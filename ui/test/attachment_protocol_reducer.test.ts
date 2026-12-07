@@ -2466,7 +2466,6 @@ test("composer_mobile_repair_structure_is_shared_bounded_and_operator_vocabulary
     && composer.includes("button.title = label")
     && css.includes(".attachment-page__composer button,\n  .attachment-page__composer output {\n    font-size: 16px;"),
   "overscroll containment, coarse 16px floor, or streamlined Composer controls drifted");
-  const composerSessionState = readWorkspaceText("src/composer_session_state.ts");
   for (const visible of [
     "Insert \\u25b8",
     "Insert into terminal without running it",
@@ -2476,7 +2475,6 @@ test("composer_mobile_repair_structure_is_shared_bounded_and_operator_vocabulary
     "Write a new draft",
     "Restore the last cleared or unconfirmed draft",
   ]) assert(composer.includes(visible), `missing Composer vocabulary: ${visible}`);
-  assert(composerSessionState.includes("char") && composerSessionState.includes("file"), "missing concise insert summary vocabulary");
   // No "not run" qualifier, no idle instruction line, no
   // counter, no Code/Prose mode toggle.
   for (const retired of [

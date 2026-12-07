@@ -881,10 +881,10 @@ export class Composer {
   }
 
   private setOpen(open: boolean, persistScope = true): void {
+    if (this.openState === open) return;
     if (persistScope && this.currentScope !== undefined) {
       saveComposerSessionOpen(this.currentScope, open);
     }
-    if (this.openState === open) return;
     this.openState = open;
     this.panel.hidden = !open;
     this.panel.dataset.open = open ? "true" : "false";
@@ -970,7 +970,7 @@ export class Composer {
     this.lastRestore = "";
     this.lastRestoreDroppedImages = false;
     this.restoredWithoutImages = false;
-    this.lastSentTextLength = pending.text.length;
+    this.lastSentTextLength = Array.from(pending.text).length;
     this.lastSentImages = stagedCount(this.attachments);
     this.setText("");
     this.clearAttachments();

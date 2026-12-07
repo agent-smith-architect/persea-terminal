@@ -436,8 +436,6 @@ export class UnifiedPaneController {
       attachmentURL(options.initialHandle, mode), undefined, attachmentProtocols(options.initialHandle, mode, historyRows, engine, undefined, options.initialCSRF),
       (signal, source) => this.mintFromSource(signal, source), undefined, undefined, undefined, undefined, (signal) => this.identityEndpoint(signal),
     );
-    const resolvedComposerScope = options.composerStorageScope
-      ?? (options.identityVerified && options.incarnationKey ? options.incarnationKey : undefined);
     this.page = new UnifiedTerminalPage({
       root, port: this.transport, capabilityMode: mode, styleNonce, historyRows,
       ...(options.incarnationKey ? { scrollbackScope: options.incarnationKey } : {}),
@@ -451,7 +449,7 @@ export class UnifiedPaneController {
       },
       ...(this.currentIdentity.sessionName ? { sessionName: this.currentIdentity.sessionName } : {}),
       ...(this.currentIdentity.aliasLabel ? { aliasLabel: this.currentIdentity.aliasLabel } : {}),
-      ...(resolvedComposerScope ? { composerStorageScope: resolvedComposerScope } : {}),
+      ...(options.composerStorageScope ? { composerStorageScope: options.composerStorageScope } : {}),
       ...(options.stageImage ? { stageImage: options.stageImage } : {}),
       rememberSource: (source) => this.rememberSource(source),
       refitWidth: (columns: number, rows?: number) => this.refitWidth(columns, rows),
