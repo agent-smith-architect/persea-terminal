@@ -31,8 +31,8 @@ const DECRQM_REPLY_RE = /^\x1b\[\??\d+;\d+\$y$/;
 const XTWINOPS_REPLY_RE = /^\x1b\[[468];\d+;\d+t$/;
 
 // OSC 10 / 11 foreground/background color query replies: ESC ] 10|11 ; rgb:... ST|BEL
-// tmux consumes OSC 10/11 on the shadow attach-session client PTY to learn the
-// outer terminal's foreground/background colors (and never leaks them into the
+// tmux consumes OSC 10/11 on the shadow tmux client PTY to learn the outer
+// terminal's foreground/background colors (and never leaks them into the
 // pane), so these MUST continue to be forwarded while staying deferred/non-scrolling.
 const OSC_FG_BG_REPLY_RE = /^\x1b\]1[01];rgb:[^\x07\x1b]*(?:\x07|\x1b\\)$/;
 
@@ -47,8 +47,7 @@ const DECRQSS_REPLY_RE = /^\x1bP[01]\$r[\s\S]*?\x1b\\$/;
 /**
  * Returns true when an `xterm.onData` payload is a VT terminal query reply
  * that would leak into the tmux pane if echoed back through the shadow
- * `tmux attach-session` client PTY (CPR/DSR, DA1/DA2/DA3, DECRQM, XTWINOPS,
- * OSC 4/12, DECRQSS). Because tmux `-C` control mode forwards raw pane
+ * tmux client PTY (CPR/DSR, DA1/DA2/DA3, DECRQM, XTWINOPS, OSC 4/12, DECRQSS). Because tmux `-C` control mode forwards raw pane
  * `%output` verbatim after tmux has already processed pane-level queries,
  * echoing xterm.js's replies back causes duplicate/late escape garbage (such
  * as `^[[31;3R` / `;3R` after TUI exit). Focus events (`\x1b[I` / `\x1b[O`)
