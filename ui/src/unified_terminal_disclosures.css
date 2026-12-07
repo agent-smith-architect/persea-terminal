@@ -119,6 +119,7 @@
   font-size: 0.72rem;
 }
 .persea-unified-view-popover__font-reset[hidden] { display: none; }
+.persea-unified-view-popover__font-reset[hidden] { display: none; }
 .persea-unified-view-popover .persea-unified-size {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
@@ -287,16 +288,19 @@
     font-variant-numeric: tabular-nums;
   }
   .persea-unified-view-popover__zoom button,
+  .persea-unified-view-popover__font-reset,
   .persea-unified-view-popover .persea-unified-size input,
   .persea-unified-view-popover .persea-unified-size button,
   .persea-unified-view-popover .persea-unified-preference select { min-height: 44px; }
   .persea-unified-view-popover__zoom button,
+  .persea-unified-view-popover__font-reset,
   .persea-unified-view-popover .persea-unified-size button,
   .persea-unified-view-popover .persea-unified-preference select { height: 44px; }
   .persea-unified-view-popover__zoom {
     grid-template-columns: 44px minmax(6rem, 1fr) 44px;
   }
   .persea-unified-view-popover__zoom button,
+  .persea-unified-view-popover__font-reset,
   .persea-unified-view-popover .persea-unified-size button { min-width: 44px; }
   .persea-unified-view-popover {
     max-height: min(18.75rem, calc(100vh - 1rem));
