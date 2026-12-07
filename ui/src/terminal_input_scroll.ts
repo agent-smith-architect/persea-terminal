@@ -36,15 +36,32 @@ const OSC_COLOR_REPLY_RE = /^\x1b\](?:4;\d+|1[012]);rgb:[^\x07\x1b]*(?:\x07|\x1b
 // DECRQSS status string reply: ESC P 0|1 $ r ... ESC \
 const DECRQSS_REPLY_RE = /^\x1bP[01]\$r[\s\S]*?\x1b\\$/;
 
-export function isAutomatedTerminalReply(data: string): boolean {
+// XTVERSION reply: ESC P > | ... ESC \
+const XTVERSION_REPLY_RE = /^\x1bP>\|[^\x1b]*\x1b\\$/;
+
+/**
+ * Returns true when an `xterm.onData` payload is a VT terminal query reply
+ * (DA1/DA2/DA3, DSR/CPR, DECRQM, XTWINOPS, OSC color, DECRQSS, XTVERSION).
+ * In tmux control mode (-CC), tmux's own terminal emulator has already
+ * answered these pane-level queries directly into the pane PTY before
+ * forwarding raw `%output` bytes, so echoing xterm.js's replies back via
+ * `INPUT` produces duplicate late responses (e.g. `^[[31;3R` / `;3R` on TUI
+ * exit). Focus events (`\x1b[I` / `\x1b[O`) are intentionally excluded.
+ */
+export function isTerminalQueryReply(data: string): boolean {
   if (!data || data.charCodeAt(0) !== 0x1b) return false;
-  return FOCUS_REPORT_RE.test(data)
-    || DEVICE_ATTRIBUTES_RE.test(data)
+  return DEVICE_ATTRIBUTES_RE.test(data)
     || DSR_CPR_RE.test(data)
     || DECRQM_REPLY_RE.test(data)
     || XTWINOPS_REPLY_RE.test(data)
     || OSC_COLOR_REPLY_RE.test(data)
-    || DECRQSS_REPLY_RE.test(data);
+    || DECRQSS_REPLY_RE.test(data)
+    || XTVERSION_REPLY_RE.test(data);
+}
+
+export function isAutomatedTerminalReply(data: string): boolean {
+  if (!data || data.charCodeAt(0) !== 0x1b) return false;
+  return FOCUS_REPORT_RE.test(data) || isTerminalQueryReply(data);
 }
 
 export function isNonUserTerminalProtocolData(data: string): boolean {

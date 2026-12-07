@@ -1,0 +1,80 @@
+import {
+  COMPOSER_OPEN_STORAGE_KEY,
+  formatComposerInsertSummary,
+  readComposerSessionOpen,
+  saveComposerSessionOpen,
+} from "../src/composer_session_state";
+
+function assert(condition: unknown, message: string): void {
+  if (!condition) throw new Error(`Assertion failed: ${message}`);
+}
+
+function equal<T>(actual: T, expected: T, message?: string): void {
+  if (actual !== expected) {
+    throw new Error(`${message ? `${message}: ` : ""}expected ${JSON.stringify(expected)}, got ${JSON.stringify(actual)}`);
+  }
+}
+
+function memoryStorage() {
+  const map = new Map<string, string>();
+  return {
+    getItem: (key: string) => map.get(key) ?? null,
+    setItem: (key: string, value: string) => { map.set(key, value); },
+  };
+}
+
+// 1. Scopes default to closed and stay strictly isolated across sessions.
+{
+  const store = memoryStorage();
+  const fallback = new Map<string, boolean>();
+  equal(readComposerSessionOpen("scope-a", store, fallback), false, "default closed");
+  equal(saveComposerSessionOpen("scope-a", true, store, fallback), true);
+  equal(readComposerSessionOpen("scope-a", store, fallback), true, "opened scope reads true");
+  equal(readComposerSessionOpen("scope-b", store, fallback), false, "other scope stays closed");
+  equal(saveComposerSessionOpen("scope-a", false, store, fallback), true);
+  equal(readComposerSessionOpen("scope-a", store, fallback), false, "closed scope clears");
+}
+
+// 2. Storage failure falls back cleanly to bounded in-memory map.
+{
+  const throwing = {
+    getItem: () => { throw new Error("blocked"); },
+    setItem: () => { throw new Error("blocked"); },
+  };
+  const fallback = new Map<string, boolean>();
+  equal(saveComposerSessionOpen("scope-a", true, throwing, fallback), false);
+  equal(readComposerSessionOpen("scope-a", throwing, fallback), true, "memory fallback retains open scope");
+  equal(readComposerSessionOpen("scope-b", throwing, fallback), false, "memory fallback isolates other scope");
+  saveComposerSessionOpen("scope-a", false, throwing, fallback);
+  equal(readComposerSessionOpen("scope-a", throwing, fallback), false, "memory fallback clears closed scope");
+}
+
+// 3. Bounded to 128 scopes and ignores malformed storage entries.
+{
+  const store = memoryStorage();
+  const fallback = new Map<string, boolean>();
+  store.setItem(COMPOSER_OPEN_STORAGE_KEY, "not-json");
+  equal(readComposerSessionOpen("scope-1", store, fallback), false);
+  for (let i = 0; i < 140; i += 1) {
+    saveComposerSessionOpen(`scope-${i}`, true, store, fallback);
+  }
+  const raw = JSON.parse(store.getItem(COMPOSER_OPEN_STORAGE_KEY) ?? "[]") as string[];
+  equal(raw.length, 128, "capped at 128 entries");
+  equal(readComposerSessionOpen("scope-0", store, fallback), false, "oldest evicted");
+  equal(readComposerSessionOpen("scope-139", store, fallback), true, "newest kept");
+  equal(readComposerSessionOpen("", store, fallback), false, "empty scope ignored");
+  equal(saveComposerSessionOpen(undefined, true, store, fallback), false, "undefined scope ignored");
+}
+
+// 4. Concise human-readable insert summary formatting.
+{
+  equal(formatComposerInsertSummary("Inserting", 5, 0), "Inserting 5 chars\u2026");
+  equal(formatComposerInsertSummary("Inserted", 1, 0), "Inserted 1 char");
+  equal(formatComposerInsertSummary("Inserted", 0, 1), "Inserted 1 file");
+  equal(formatComposerInsertSummary("Inserted", 0, 2), "Inserted 2 files");
+  equal(formatComposerInsertSummary("Inserted", 42, 1), "Inserted 42 chars \u00b7 1 file");
+  assert(formatComposerInsertSummary("Inserted", 1111, 0).includes("chars"), "large count uses chars");
+  assert(!formatComposerInsertSummary("Inserted", 0, 1).includes("char"), "file-only omits char count");
+}
+
+console.log("composer_session_state unit tests PASS");

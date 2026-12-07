@@ -49,7 +49,7 @@ import { bindFrozenSelectionInput } from "./frozen_selection_input";
 import { extractFrozenRangeRichCopy, extractLiveSelectionRichCopy, frozenStyleKey, paletteColor, rgbColor } from "./terminal_rich_copy";
 import { TerminalHistoryBackdrop, applyFrozenCellStyle } from "./terminal_history_backdrop";
 import { TerminalReaderSplit, type ReaderSplitSyncState } from "./terminal_reader_split";
-import { isAutomatedTerminalReply, shouldScrollToBottomOnTerminalData } from "./terminal_input_scroll";
+import { isAutomatedTerminalReply, isTerminalQueryReply, shouldScrollToBottomOnTerminalData } from "./terminal_input_scroll";
 import { bufferLineSource, buildBuiltInFileUrl, formatFileLinkLabel, frozenLineSource, hasFileLinkDestination, normalizeAbsoluteDirPath, parseRelativePathCandidate, parseSafeHttpUrl, resolveLinkAt, resolveOscLinkUri, resolveSingleSelectedLink, unwrapHardWrappedLinkSelection, type FileLinkTarget, type LinkResolveOptions, type LinkSegment, type ResolvedTerminalLink } from "./terminal_links";
 import { TerminalLinkUI, isApplePlatform, isLinkActivationModifier, isLinkActivationModifierKey, openSafeExternalUrl, type LinkAnchorRect } from "./terminal_links_ui";
 import { RelativeFileStatVerifier, statMatchesTarget, type StatVerifyResult } from "./terminal_links_stat";
@@ -755,6 +755,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   // Transient, non-blocking notices ("Control taken from another window").
   private readonly toast: HTMLElement;
   private toastTimer?: ReturnType<typeof setTimeout>;
+  private toastActionCleanup?: () => void;
   // The one-time "Tap ↕ to fit rows" hint. Per page instance only: it is
   // evaluated once per admission until it has been shown, and hidden for good
   // by the first explicit fit or a dismissal. Nothing is persisted.
@@ -2564,6 +2565,12 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       const fromUserKey = this.inUserKeyEvent;
       this.inUserKeyEvent = false;
       if (this.options.capabilityMode === "observe") return;
+      // tmux control mode (-CC) answers pane-level VT queries directly inside
+      // tmux before forwarding raw %output to clients. Drop xterm.js's
+      // duplicate query replies so late WebSocket responses never leak into
+      // the pane or shell prompt, while preserving user keystrokes (including
+      // modified F3 via fromUserKey), mouse reports, and DECSET 1004 focus events.
+      if (!fromUserKey && isTerminalQueryReply(value)) return;
       const userInitiated = shouldScrollToBottomOnTerminalData(value, fromUserKey);
       const automatedReply = !userInitiated && isAutomatedTerminalReply(value);
       if (
@@ -2635,12 +2642,34 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       initialComposerFontSize: this.composerFontPreference,
       onOpenChange: (open) => {
         composerDock.dataset.composer = open ? "open" : "closed";
+        if (open && this.toast.dataset.action === "present") this.clearToast();
         for (const toggle of this.composerToggles) {
           const label = open ? "Hide composer" : "Open composer";
           toggle.setAttribute("aria-expanded", open ? "true" : "false");
           toggle.setAttribute("aria-label", label);
           toggle.title = label;
         }
+      },
+      onDraftPresenceChange: (hasDraft) => {
+        for (const toggle of this.composerToggles) {
+          toggle.dataset.hasDraft = hasDraft ? "true" : "false";
+        }
+      },
+      onInsertConfirmed: (summary, { offerNew }) => {
+        if (this.closed) return;
+        const message = `\u2713 ${summary}`;
+        if (!offerNew) {
+          this.showToast(message, 2_400);
+          return;
+        }
+        this.showToast(message, 4_000, {
+          label: "New",
+          ariaLabel: "Write a new draft",
+          onActivate: (event) => {
+            this.clearToast();
+            this.composer?.openFromTrustedEvent(event);
+          },
+        });
       },
     });
     this.updateGeometryControl();
@@ -4194,16 +4223,58 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     composer.showWithoutFocus();
   }
 
-  private showToast(text: string, durationMs = TOAST_MS): void {
+  private clearToast(): void {
+    if (this.toastTimer !== undefined) {
+      clearTimeout(this.toastTimer);
+      this.toastTimer = undefined;
+    }
+    this.toastActionCleanup?.();
+    this.toastActionCleanup = undefined;
+    delete this.toast.dataset.action;
+    this.toast.hidden = true;
+    this.toast.replaceChildren();
+  }
+
+  private showToast(
+    text: string,
+    durationMs = TOAST_MS,
+    action?: Readonly<{ label: string; ariaLabel: string; onActivate: (event: Event) => void }>,
+  ): void {
     if (this.closed) return;
     if (this.toastTimer !== undefined) clearTimeout(this.toastTimer);
-    this.toast.textContent = text;
+    this.toastActionCleanup?.();
+    this.toastActionCleanup = undefined;
+    if (action) {
+      this.toast.dataset.action = "present";
+      const label = document.createElement("span");
+      label.className = "persea-unified-toast__text";
+      label.textContent = text;
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "persea-unified-toast__action";
+      button.textContent = action.label;
+      button.title = action.ariaLabel;
+      button.setAttribute("aria-label", action.ariaLabel);
+      this.toastActionCleanup = bindGenerationFencedClickActivation(
+        button,
+        (event) => action.onActivate(event),
+        () => !this.closed,
+        () => this.keyInteractionGeneration,
+      );
+      this.toast.replaceChildren(label, button);
+    } else {
+      delete this.toast.dataset.action;
+      this.toast.textContent = text;
+    }
     this.toast.hidden = false;
     this.toastTimer = setTimeout(() => {
       this.toastTimer = undefined;
       if (this.closed) return;
+      this.toastActionCleanup?.();
+      this.toastActionCleanup = undefined;
+      delete this.toast.dataset.action;
       this.toast.hidden = true;
-      this.toast.textContent = "";
+      this.toast.replaceChildren();
     }, durationMs);
   }
 
@@ -5377,6 +5448,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.syncFilesToolbarButton();
     // The old session's input is settled before the composer changes scope.
     this.retireInput(true);
+    this.clearToast();
     this.composer?.rescope(value.composerStorageScope, value.stageImage);
     this.prepared = undefined;
     this.committed = false;
@@ -5549,7 +5621,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.composer?.destroy();
     if (this.refusalTimer !== undefined) clearTimeout(this.refusalTimer);
     this.setTypingPaused(false);
-    if (this.toastTimer !== undefined) clearTimeout(this.toastTimer);
+    this.clearToast();
     if (this.nativeInputTimer !== undefined) window.clearTimeout(this.nativeInputTimer);
     this.nativeInputTimer = undefined;
     if (this.reconcileFrame !== undefined) cancelAnimationFrame(this.reconcileFrame);

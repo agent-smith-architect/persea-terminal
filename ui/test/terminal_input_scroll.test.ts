@@ -1,6 +1,7 @@
 import {
   isAutomatedTerminalReply,
   isNonUserTerminalProtocolData,
+  isTerminalQueryReply,
   shouldScrollToBottomOnTerminalData,
 } from "../src/terminal_input_scroll";
 
@@ -11,6 +12,8 @@ function assertEqual<T>(actual: T, expected: T, message?: string): void {
 // Automated DECSET 1004 focus reports must never yank a scrolled-up viewport.
 assertEqual(isAutomatedTerminalReply("\x1b[I"), true, "focus-in is an automated terminal reply");
 assertEqual(isAutomatedTerminalReply("\x1b[O"), true, "focus-out is an automated terminal reply");
+assertEqual(isTerminalQueryReply("\x1b[I"), false, "focus-in is NOT a duplicate VT query reply");
+assertEqual(isTerminalQueryReply("\x1b[O"), false, "focus-out is NOT a duplicate VT query reply");
 assertEqual(isNonUserTerminalProtocolData("\x1b[I"), true, "focus-in is protocol data");
 assertEqual(isNonUserTerminalProtocolData("\x1b[O"), true, "focus-out is protocol data");
 assertEqual(shouldScrollToBottomOnTerminalData("\x1b[I"), false, "focus-in does not scroll");
@@ -50,7 +53,9 @@ for (const seq of [
   "\x1b]4;1;rgb:cccc/0000/0000\x1b\\",
   "\x1bP1$r0m\x1b\\",
   "\x1bP0$r\x1b\\",
+  "\x1bP>|xterm.js(6.0.0)\x1b\\",
 ]) {
+  assertEqual(isTerminalQueryReply(seq), true, `query reply is suppressed ${JSON.stringify(seq)}`);
   assertEqual(isAutomatedTerminalReply(seq), true, `query reply is automated ${JSON.stringify(seq)}`);
   assertEqual(isNonUserTerminalProtocolData(seq), true, `query reply ${JSON.stringify(seq)}`);
   assertEqual(shouldScrollToBottomOnTerminalData(seq), false, `query reply does not scroll ${JSON.stringify(seq)}`);

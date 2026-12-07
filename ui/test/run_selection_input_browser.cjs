@@ -251,18 +251,16 @@ async function main() {
           assert.equal(afterCtrlShiftC.inputs, beforeCtrlShiftC.inputs, "Ctrl+Shift+C must not send terminal input");
           assert.ok(Math.abs((await scrollState()).top - 260) <= 4, `Ctrl+Shift+C must not scroll to bottom: ${JSON.stringify(await scrollState())}`);
 
-          // 5. Terminal DSR query reply (\x1b[6n -> CPR) while scrolled up must NOT scroll to bottom.
+          // 5. Live VT queries in tmux -CC %output (\x1b[6n, DA1/DA2, DECRQM, OSC 11)
+          // are already answered by tmux itself: xterm.js must NOT emit duplicate
+          // replies over INPUT and must NOT scroll to bottom.
           const beforeDSR = await wireSummary();
-          await control({ writeLive: "\u001b[6n" });
-          const dsrDeadline = Date.now() + 5000;
-          let afterDSR = beforeDSR;
-          while (Date.now() < dsrDeadline) {
-            afterDSR = await wireSummary();
-            if (/\u001b\[\d+;\d+R/.test(afterDSR.inputs.slice(beforeDSR.inputs.length))) break;
-            await page.waitForTimeout(25);
-          }
-          assert.match(afterDSR.inputs.slice(beforeDSR.inputs.length), /\u001b\[\d+;\d+R/, "DSR CPR reply emitted");
-          assert.ok(Math.abs((await scrollState()).top - 260) <= 4, `DSR CPR reply must not scroll to bottom: ${JSON.stringify(await scrollState())}`);
+          await control({ writeLive: "\u001b[6n\u001b[c\u001b[>c\u001b[?2004$p\u001b]11;?\u0007QUERY_DONE\r\n" });
+          await page.waitForFunction(() => document.querySelector(".xterm-rows")?.textContent?.includes("QUERY_DONE"));
+          await page.waitForTimeout(180);
+          const afterDSR = await wireSummary();
+          assert.equal(afterDSR.inputs.slice(beforeDSR.inputs.length), "", `live VT queries must not emit duplicate replies: ${JSON.stringify(afterDSR.inputs.slice(beforeDSR.inputs.length))}`);
+          assert.ok(Math.abs((await scrollState()).top - 260) <= 4, `VT queries must not scroll to bottom: ${JSON.stringify(await scrollState())}`);
 
           // 6. Mouse tracking click on partially visible live screen while scrolled up must NOT jump to bottom.
           const scrolledNearTail = await page.evaluate(() => {

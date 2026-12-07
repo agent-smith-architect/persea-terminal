@@ -16,6 +16,11 @@ import {
   type ComposerAttachment,
   type ComposerStagedImage,
 } from "./composer_attachments";
+import {
+  formatComposerInsertSummary,
+  readComposerSessionOpen,
+  saveComposerSessionOpen,
+} from "./composer_session_state";
 import type { ReviewComposerStageResult } from "./file_review_notes";
 import type { InputDelivery } from "./input_results";
 import { bindKeyboardPreservingActivation } from "./keyboard_preserving_button";
@@ -88,6 +93,8 @@ export type ComposerOptions = Readonly<{
   updatePreferences(preferences: PreferencesV1): void;
   initialComposerFontSize?: number;
   onOpenChange?(open: boolean): void;
+  onDraftPresenceChange?(hasDraft: boolean): void;
+  onInsertConfirmed?(summary: string, opts: Readonly<{ offerNew: boolean }>): void;
   // Image staging, present exactly when the server advertised the capability
   // for this page's realm. Absent, no attach button, no file input, and no
   // paste interception exist: the composer is byte-identical to today. The
@@ -178,6 +185,7 @@ export class Composer {
   private readonly restoreButton: HTMLButtonElement;
   private readonly clearButton: HTMLButtonElement;
   private readonly sendButton: HTMLButtonElement;
+  private currentScope: string | undefined;
   private storageKey: string | undefined;
   private stageImage: ComposerOptions["stageImage"];
   private readonly symbolic: boolean;
@@ -204,7 +212,8 @@ export class Composer {
   private mode: ComposerMode = "code";
   private size: ComposerPanelSize = "compact";
   private lastRestore = "";
-  private lastSentLength = 0;
+  private lastSentTextLength = 0;
+  private lastDraftPresence: boolean | undefined;
   private storageDegraded = false;
   private saveTimer: number | undefined;
   private measureFrame: number | undefined;
@@ -255,6 +264,7 @@ export class Composer {
     this.symbolic = options.symbolicChrome === true;
     this.fontSize = options.initialComposerFontSize ?? DEFAULT_COMPOSER_FONT_SIZE;
     this.stageImage = options.stageImage;
+    this.currentScope = options.storageScope;
     this.storageKey = options.storageScope === undefined
       ? undefined
       : `${DRAFT_STORAGE_PREFIX}${options.storageScope}`;
@@ -485,9 +495,15 @@ export class Composer {
   // synchronous task, so an image can never cross session authority.
   rescope(storageScope: string | undefined, stageImage?: ComposerOptions["stageImage"]): void {
     if (this.destroyed) return;
+    const prevScope = this.currentScope;
+    if (prevScope !== undefined) {
+      const keepPrevOpen = this.openState && !(this.contentState === "sent" && !this.hasInsertableContent());
+      saveComposerSessionOpen(prevScope, keepPrevOpen);
+    }
     this.scopeGeneration += 1;
     this.flushStoredDraft();
     this.clearAttachments();
+    this.currentScope = storageScope;
     this.storageKey = storageScope === undefined ? undefined : `${DRAFT_STORAGE_PREFIX}${storageScope}`;
     this.stageImage = stageImage;
     if (this.attachButton) this.attachButton.hidden = stageImage === undefined;
@@ -496,10 +512,13 @@ export class Composer {
     this.lastRestoreDroppedImages = false;
     this.restoredWithoutImages = false;
     this.pendingInsert = undefined;
+    this.delivery = "written";
     this.deliveryNotice = "";
+    delete this.panel.dataset.sentReopened;
     this.storageDegraded = this.storageKey === undefined;
     this.restoreStoredDraft();
     this.contentState = this.hasInsertableContent() ? "draft" : "empty";
+    this.setOpen(readComposerSessionOpen(storageScope), false);
     this.render();
   }
 
@@ -861,7 +880,10 @@ export class Composer {
     ], nowMs);
   }
 
-  private setOpen(open: boolean): void {
+  private setOpen(open: boolean, persistScope = true): void {
+    if (persistScope && this.currentScope !== undefined) {
+      saveComposerSessionOpen(this.currentScope, open);
+    }
     if (this.openState === open) return;
     this.openState = open;
     this.panel.hidden = !open;
@@ -948,7 +970,7 @@ export class Composer {
     this.lastRestore = "";
     this.lastRestoreDroppedImages = false;
     this.restoredWithoutImages = false;
-    this.lastSentLength = normalized.length;
+    this.lastSentTextLength = pending.text.length;
     this.lastSentImages = stagedCount(this.attachments);
     this.setText("");
     this.clearAttachments();
@@ -968,6 +990,8 @@ export class Composer {
   // arrived, whole or in part, stays in Restore so the terminal is checked
   // first. A confirmed Insert never populates Restore — reloading text that
   // is already in the terminal prompt invites accidental double insertion.
+  // Once confirmed written and untouched, the composer closes immediately to
+  // reclaim terminal height and confirms via an out-of-flow receipt toast.
   private delivered(pending: Readonly<{ text: string; images: number }>, delivery: InputDelivery): void {
     if (this.destroyed || this.pendingInsert !== pending) return;
     this.pendingInsert = undefined;
@@ -975,7 +999,24 @@ export class Composer {
       this.delivery = "written";
       this.lastRestore = "";
       this.lastRestoreDroppedImages = false;
-      this.render();
+      const summary = formatComposerInsertSummary("Inserted", this.lastSentTextLength, this.lastSentImages);
+      const untouched = this.contentState === "sent"
+        && this.text().length === 0
+        && this.attachments.length === 0
+        && this.panel.dataset.sentReopened !== "true";
+      if (untouched && this.options.onInsertConfirmed) {
+        this.contentState = "empty";
+        delete this.panel.dataset.sentReopened;
+        this.setOpen(false);
+        this.options.onInsertConfirmed(summary, Object.freeze({ offerNew: true }));
+      } else {
+        if (this.options.onInsertConfirmed && this.contentState === "sent") {
+          this.contentState = this.hasInsertableContent() ? "draft" : "empty";
+          delete this.panel.dataset.sentReopened;
+        }
+        this.render();
+        this.options.onInsertConfirmed?.(summary, Object.freeze({ offerNew: false }));
+      }
       return;
     }
     this.delivery = "failed";
@@ -995,6 +1036,7 @@ export class Composer {
           ? "Only part of this Insert reached the terminal \u2014 check it before inserting again. Restore brings the text back."
           : "The connection dropped before the terminal confirmed this Insert \u2014 check it before inserting again. Restore brings the text back.";
     }
+    if (!this.openState) this.setOpen(true);
     this.render();
   }
 
@@ -1009,7 +1051,9 @@ export class Composer {
     this.panel.dataset.content = this.contentState;
     this.panel.dataset.mode = this.mode;
     this.panel.dataset.size = this.size;
-    const storageHint = this.storageDegraded ? "Draft held in this tab only" : "";
+    const storageHint = this.storageDegraded && this.textValue.length > 0 && this.contentState !== "sent"
+      ? "Draft held in this tab only"
+      : "";
     const punctuationHint = SMART_PUNCTUATION.test(text) ? "Smart punctuation found" : "";
     const uploadHint = attachmentUploadBlockReason(this.attachments) ?? "";
     const failureHint = attachmentFailureStatus(this.attachments);
@@ -1020,10 +1064,7 @@ export class Composer {
     else if (this.contentState === "blocked") stateStatus = availability.reason;
     else if (this.contentState === "sent" && this.delivery !== "failed") {
       const verb = this.delivery === "pending" ? "Inserting" : "Inserted";
-      const ellipsis = this.delivery === "pending" ? "\u2026" : "";
-      stateStatus = this.lastSentImages > 0
-        ? `${verb} ${this.lastSentLength.toLocaleString()} ch \u00b7 ${this.lastSentImages.toLocaleString()} file${this.lastSentImages === 1 ? "" : "s"}${ellipsis}`
-        : `${verb} ${this.lastSentLength.toLocaleString()} ch${ellipsis}`;
+      stateStatus = formatComposerInsertSummary(verb, this.lastSentTextLength, this.lastSentImages);
     }
     const pendingHint = this.pendingInsert && this.contentState !== "sent" ? "Waiting for the last Insert to reach the terminal" : "";
     this.status.value = [this.deliveryNotice, stateStatus, pendingHint, uploadHint, failureHint, restoreHint, punctuationHint, storageHint].filter(Boolean).join(" \u00b7 ");
@@ -1044,6 +1085,10 @@ export class Composer {
     if (this.sendButton.disabled) this.sendButton.setAttribute("aria-describedby", this.status.id);
     else this.sendButton.removeAttribute("aria-describedby");
     this.renderAttachments();
+    if (this.lastDraftPresence !== hasContent) {
+      this.lastDraftPresence = hasContent;
+      this.options.onDraftPresenceChange?.(hasContent);
+    }
     this.scheduleAutoGrow();
   }
 
