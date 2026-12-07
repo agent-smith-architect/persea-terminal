@@ -893,23 +893,23 @@ async function main() {
       if (detailed) {
         await publishPreference({ theme: "default", composer_font_size: 11 });
         await control({ preferencesAvailable: false });
+        const putsBeforeUnavailableZoom = (await snapshot()).counters.preferencesPut;
         await page.locator(".persea-unified-view-disclosure").click();
         await page.locator(".persea-unified-view-popover").waitFor({ state: "visible" });
         await page.getByRole("button", { name: "Zoom in", exact: true }).click();
-        await page.waitForFunction(() => {
-          const node = document.querySelector(".persea-unified-toast");
-          return node instanceof HTMLElement && !node.hidden && /preferences unavailable/.test(node.textContent || "");
-        }, undefined, { timeout: 5_000 });
-        const notice = await page.locator(".persea-unified-toast").evaluate((node) => {
-          const rect = node.getBoundingClientRect();
-          return { text: node.textContent, hidden: node.hidden, width: node.clientWidth, height: node.clientHeight,
-            contentWidth: node.scrollWidth, contentHeight: node.scrollHeight, left: rect.left, right: rect.right };
-        });
-        assert(!notice.hidden && /preferences unavailable/.test(notice.text)
-          && notice.contentWidth <= notice.width + 1 && notice.contentHeight <= notice.height + 1
-          && notice.left >= 0 && notice.right <= shape.width,
-        `${shape.name}: status notice clips its explanation: ${JSON.stringify(notice)}`);
-        caseEvidence.statusNotice = notice;
+        await page.waitForTimeout(650);
+        const afterUnavailableZoom = await snapshot();
+        const zoomLocalState = await page.locator(".persea-unified-terminal").evaluate((node) => ({
+          fontSource: node.dataset.fontSource,
+          readout: node.querySelector(".persea-unified-view-popover__font-readout")?.textContent || "",
+          toastHidden: node.querySelector(".persea-unified-toast")?.hidden ?? true,
+        }));
+        assert(afterUnavailableZoom.counters.preferencesPut === putsBeforeUnavailableZoom
+          && zoomLocalState.fontSource === "terminal"
+          && /This terminal/.test(zoomLocalState.readout)
+          && zoomLocalState.toastHidden,
+        `${shape.name}: in-terminal zoom should apply locally without server writes or unavailable toast: ${JSON.stringify(zoomLocalState)}`);
+        caseEvidence.statusNotice = zoomLocalState;
         await shot("complete-status-notice");
         await page.locator(".persea-unified-view-disclosure").click();
       }

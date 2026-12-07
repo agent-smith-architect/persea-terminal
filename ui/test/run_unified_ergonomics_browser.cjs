@@ -1570,22 +1570,19 @@ async function main() {
         return waitPreference((value) => value.preferences.theme === id);
       };
 
-      // preference-intent-ownership: the delayed Zoom publication owns 15,
-      // even when an immediate theme publication first returns the stored 14.
+      // per-terminal zoom isolation: in-terminal Zoom overrides THIS terminal only,
+      // writes zero server PUTs, and survives incoming global theme/default updates.
       await tabA.emulate(DESKTOP, false);
       await tabA.navigate("about:blank");
-      // An EXPLICIT 14 in the record. Under terminal topbar an empty record is auto, and
-      // this regression test is about a delayed font publication owning its exact
-      // value across an unrelated commit — it needs a known starting number,
-      // not the viewport's. The tri-state itself is measured by font-auto-preference below.
       await control({ reset: true, preferences: { font_size: 14 } });
+      await tabA.navigate(unifiedURL(await freshControlHandle()));
+      await tabA.evaluate(`window.localStorage.removeItem("persea-terminal.font.sessions.v1")`);
       await tabA.navigate(unifiedURL(await freshControlHandle()));
       assert((await tabA.waitUntil(isLive, 10_000)).state, "preference-intent-ownership precondition: the preference page did not commit");
       const interleavingBefore = await tabA.state();
       assert(interleavingBefore.fontBaseline === 14, "preference-intent-ownership precondition: the live font baseline was not 14");
-      assert(interleavingBefore.fontSize === 14, "preference-intent-ownership precondition: an explicit preference did not override the fit");
-      // the theme now arrives as a stored record (another surface's
-      // save) while this page's own delayed Zoom write is pending.
+      assert(interleavingBefore.fontSize === 14, "preference-intent-ownership precondition: an explicit default did not override the fit");
+      const putsBeforeZoom = (await snapshot()).counters.preferencesPut;
       const zoomClicked = await tabA.evaluate(`(() => {
         const zoom = Array.from(document.querySelectorAll("button")).find((node) => node.textContent === "Zoom in");
         if (!zoom) return false;
@@ -1593,24 +1590,39 @@ async function main() {
         return true;
       })()`);
       assert(zoomClicked, "preference-intent-ownership precondition: Zoom control absent");
-      await publishRecord({ theme: "dracula" });
-      const interleavingStored = await waitPreference((value) => value.counters.preferencesPut >= 1
-        && value.preferences.font_size === 15 && value.preferences.theme === "dracula", 4_000);
-      await delay(150);
+      await publishRecord({ theme: "dracula", font_size: 18 });
+      await delay(650);
+      const afterZoomServer = await snapshot();
       const interleavingLive = await tabA.state();
       preferences.interleavings.zoomThenTheme = {
         intendedFont: 15,
-        storedFont: interleavingStored.preferences.font_size,
+        storedFont: afterZoomServer.preferences.font_size,
         liveBaseline: interleavingLive.fontBaseline,
-        storedTheme: interleavingStored.preferences.theme,
+        storedTheme: afterZoomServer.preferences.theme,
         liveTheme: interleavingLive.theme,
-        preferencePuts: interleavingStored.counters.preferencesPut,
+        preferencePuts: afterZoomServer.counters.preferencesPut - putsBeforeZoom,
       };
-      if (interleavingStored.preferences.font_size !== 15 || interleavingLive.fontBaseline !== 15) {
-        fail("preference-intent-ownership", "Zoom intent lost across theme commit", preferences.interleavings.zoomThenTheme);
+      if (afterZoomServer.counters.preferencesPut !== putsBeforeZoom) {
+        fail("preference-intent-ownership", "in-terminal Zoom issued a global server PUT", preferences.interleavings.zoomThenTheme);
       }
-      if (interleavingStored.preferences.theme !== "dracula" || interleavingLive.theme !== "dracula") {
-        fail("preference-intent-ownership", "theme intent lost across delayed Zoom commit", preferences.interleavings.zoomThenTheme);
+      if (interleavingLive.fontBaseline !== 15 || afterZoomServer.preferences.font_size !== 18) {
+        fail("preference-intent-ownership", "local Zoom did not stay isolated from global default font", preferences.interleavings.zoomThenTheme);
+      }
+      if (interleavingLive.theme !== "dracula") {
+        fail("preference-intent-ownership", "global theme did not apply to a locally zoomed terminal", preferences.interleavings.zoomThenTheme);
+      }
+      // Resetting local zoom returns this terminal to the global default (18).
+      const resetOk = await tabA.evaluate(`(() => {
+        const btn = document.querySelector(".persea-unified-view-popover__font-reset");
+        if (!(btn instanceof HTMLButtonElement) || btn.hidden) return false;
+        btn.click();
+        return true;
+      })()`);
+      assert(resetOk, "preference-intent-ownership: Reset button absent on zoomed terminal");
+      await delay(150);
+      const afterResetState = await tabA.state();
+      if (afterResetState.fontBaseline !== 18) {
+        fail("preference-intent-ownership", "Reset did not return terminal to global default font", afterResetState);
       }
 
       const clickZoomIn = async (times = 1) => {
@@ -1622,169 +1634,7 @@ async function main() {
         })(${times})`);
         assert(clicked, "preference-intent-ownership matrix precondition: Zoom in control absent");
       };
-      // A theme "dispatched" during the matrix is a record stored elsewhere and
-      // signalled to this page; the page's only preference write
-      // is Zoom. `refresh()` is serialised behind writes, so a signal that
-      // lands while a PUT is held is read only after that PUT settles.
-      const dispatchTheme = async (id) => publishRecord({ theme: id });
-      const startPreferenceTrace = () => tabA.evaluate(`(() => {
-        const shell = document.querySelector(".persea-unified-terminal");
-        if (!shell) return false;
-        const trace = [{ font: Number(shell.dataset.fontBaseline), theme: shell.dataset.theme }];
-        const observer = new MutationObserver(() => trace.push({ font: Number(shell.dataset.fontBaseline), theme: shell.dataset.theme }));
-        observer.observe(shell, { attributes: true, attributeFilter: ["data-font-baseline", "data-theme"] });
-        window.__preferencesPreferenceTrace = { trace, observer };
-        return true;
-      })()`);
-      const finishPreferenceTrace = () => tabA.evaluate(`(() => {
-        const value = window.__preferencesPreferenceTrace;
-        if (!value) return [];
-        value.observer.disconnect();
-        delete window.__preferencesPreferenceTrace;
-        return value.trace.filter((entry, index, all) => index === 0 || entry.font !== all[index - 1].font || entry.theme !== all[index - 1].theme);
-      })()`);
-      const runPreferenceInterleaving = async (name, exercise, expected) => {
-        await tabA.navigate("about:blank");
-        // An EXPLICIT 14 in the seeded record. Under terminal topbar an empty record is
-        // auto and this desktop fits to ~21, so an unseeded matrix would move
-        // its own starting number every time the viewport changed. The matrix
-        // measures intent identity and publication order across interleaved
-        // writes, not the tri-state; font-auto-preference below measures the tri-state.
-        await control({ reset: true, preferences: { font_size: 14 } });
-        await tabA.navigate(unifiedURL(await freshControlHandle()));
-        assert((await tabA.waitUntil(isLive, 10_000)).state, `preference-intent-ownership/${name} precondition: page did not commit`);
-        assert(await startPreferenceTrace(), `preference-intent-ownership/${name} precondition: trace did not install`);
-        const beforeState = await tabA.state();
-        const beforeFixture = await snapshot();
-        const beforeAttachment = await lastAttachment();
-        await exercise();
-        await delay(1_300);
-        const afterFixture = await snapshot();
-        // the preference status lives in the View and appearance popover,
-        // so the outcome is read where the operator meets it. The popover is
-        // presentation-only and is closed again before the next scenario.
-        const beforeView = await tabA.state();
-        if (!beforeView.viewVisible) {
-          await tabA.activate(beforeView, beforeView.fitRect);
-          await delay(200);
-        }
-        const afterState = await tabA.state();
-        if (!beforeView.viewVisible) {
-          await tabA.activate(afterState, afterState.fitRect);
-          await delay(150);
-        }
-        const afterAttachment = await lastAttachment();
-        const trace = await finishPreferenceTrace();
-        const operations = afterFixture.preferenceOperations.map(({ theme, font_size, outcome }) => ({ theme, font: font_size, outcome }));
-        const receipt = {
-          name,
-          stored: { font: afterFixture.preferences.font_size, theme: afterFixture.preferences.theme },
-          live: { font: afterState.fontBaseline, theme: afterState.theme },
-          operations,
-          trace,
-          // the page's write outcome is spoken by the bounded toast.
-          status: [afterState.toast].filter(Boolean),
-          transport: {
-            attachments: afterFixture.attachments.length - beforeFixture.attachments.length,
-            sameAttachment: beforeAttachment.id === afterAttachment.id,
-            inputs: afterAttachment.inputs.length - beforeAttachment.inputs.length,
-            resizes: (afterAttachment.resizes || 0) - (beforeAttachment.resizes || 0),
-            styleNodes: afterState.styleNodes - beforeState.styleNodes,
-          },
-        };
-        preferences.interleavings[name] = receipt;
-        const exact = (left, right) => JSON.stringify(left) === JSON.stringify(right);
-        if (!exact(receipt.stored, expected.stored) || !exact(receipt.live, expected.live)) {
-          fail("preference-intent-ownership", `${name} did not settle to the exact stored/live preferences`, receipt);
-        }
-        if (!exact(operations, expected.operations)) fail("preference-intent-ownership", `${name} changed preference operation order`, receipt);
-        if (!exact(trace, expected.trace)) fail("preference-intent-ownership", `${name} transiently rolled back a live preference`, receipt);
-        if (expected.status === "clear" && receipt.status.length !== 0) fail("preference-intent-ownership", `${name} left a stale preference status`, receipt);
-        if (expected.status !== "clear" && (receipt.status.length === 0
-            || !receipt.status.every((message) => new RegExp(expected.status, "i").test(message)))) {
-          fail("preference-intent-ownership", `${name} did not render its ${expected.status} outcome`, receipt);
-        }
-        if (receipt.transport.attachments !== 0 || !receipt.transport.sameAttachment || receipt.transport.inputs !== 0
-            || receipt.transport.resizes !== 0 || receipt.transport.styleNodes !== 0) {
-          fail("preference-intent-ownership", `${name} touched transport, input, geometry, reconnect, or style nodes`, receipt);
-        }
-      };
-
-      await runPreferenceInterleaving("zoom-theme", async () => {
-        await clickZoomIn();
-        await dispatchTheme("dracula");
-      }, {
-        stored: { font: 15, theme: "dracula" }, live: { font: 15, theme: "dracula" },
-        operations: [
-          { theme: "dracula", font: 15, outcome: "saved" },
-        ],
-        trace: [{ font: 14, theme: "default" }, { font: 15, theme: "default" }, { font: 15, theme: "dracula" }],
-        status: "clear",
-      });
-      await runPreferenceInterleaving("theme-zoom", async () => {
-        await chooseTheme("dracula");
-        await clickZoomIn();
-      }, {
-        stored: { font: 15, theme: "dracula" }, live: { font: 15, theme: "dracula" },
-        operations: [
-          { theme: "dracula", font: 15, outcome: "saved" },
-        ],
-        trace: [{ font: 14, theme: "default" }, { font: 14, theme: "dracula" }, { font: 15, theme: "dracula" }],
-        status: "clear",
-      });
-      await runPreferenceInterleaving("two-zooms-theme", async () => {
-        await control({ holdPreferencePuts: 1 });
-        await clickZoomIn();
-        const held = await waitPreference((value) => value.pendingPreferencePuts === 1, 2_000);
-        assert(held.pendingPreferencePuts === 1, "preference-intent-ownership/two-zooms-theme precondition: first font PUT was not held");
-        await clickZoomIn();
-        await dispatchTheme("dracula");
-        await control({ releasePreferencePut: true });
-      }, {
-        stored: { font: 16, theme: "dracula" }, live: { font: 16, theme: "dracula" },
-        // The held first Zoom write carries the pre-record If-Match and so
-        // conflicts with the record stored meanwhile; the newer Zoom intent
-        // survives that older operation's conflict and stores on the record.
-        operations: [
-          { theme: "default", font: 15, outcome: "conflict" },
-          { theme: "dracula", font: 16, outcome: "saved" },
-        ],
-        trace: [
-          { font: 14, theme: "default" }, { font: 15, theme: "default" },
-          { font: 16, theme: "default" }, { font: 16, theme: "dracula" },
-        ],
-        status: "clear",
-      });
-      // A record stored elsewhere while this page's Zoom write is held: the
-      // held write conflicts, the conflict publication is server authority,
-      // and the matching Zoom intent settles to it (font back to the record's
-      // 14, theme to the record's one-dark) — never a page-only 15.
-      await runPreferenceInterleaving("zoom-conflict", async () => {
-        await control({ holdPreferencePuts: 1 });
-        await clickZoomIn();
-        const held = await waitPreference((value) => value.pendingPreferencePuts === 1, 2_000);
-        assert(held.pendingPreferencePuts === 1, "preference-intent-ownership/zoom-conflict precondition: the font PUT was not held");
-        await dispatchTheme("one-dark");
-        await control({ releasePreferencePut: true });
-      }, {
-        stored: { font: 14, theme: "one-dark" }, live: { font: 14, theme: "one-dark" },
-        operations: [{ theme: "default", font: 15, outcome: "conflict" }],
-        trace: [
-          { font: 14, theme: "default" }, { font: 15, theme: "default" },
-          { font: 15, theme: "one-dark" }, { font: 14, theme: "one-dark" },
-        ],
-        status: "Zoom not saved — changed on another device",
-      });
-      await runPreferenceInterleaving("font-unavailable", async () => {
-        await chooseTheme("dracula");
-        await clickZoomIn();
-        await control({ preferencesAvailable: false });
-      }, {
-        stored: { font: 14, theme: "dracula" }, live: { font: 15, theme: "dracula" },
-        operations: [{ theme: "dracula", font: 15, outcome: "unavailable" }],
-        trace: [{ font: 14, theme: "default" }, { font: 14, theme: "dracula" }, { font: 15, theme: "dracula" }],
-        status: "Zoom applied for this page only — preferences unavailable",
-      });
+      await tabA.evaluate(`window.localStorage.removeItem("persea-terminal.font.sessions.v1")`);
 
       await tabA.emulate(DESKTOP, false);
       await control({ reset: true });
@@ -1838,8 +1688,8 @@ async function main() {
       }
       if (backgrounds.size < 7) fail("theme-persistence", "the curated themes do not produce distinct measured terminal paints", preferences.themeTransport);
 
-      // Zoom is a durable baseline only after the 500 ms debounce. Fit font is
-      // presentation-only and must not consume another preference revision.
+      // In-terminal Zoom and Fit font are strictly per-terminal/local and must
+      // never mutate the global server preference record or emit tmux resizes.
       const fontBefore = await snapshot();
       const zoomed = await tabA.evaluate(`(() => {
         const button = Array.from(document.querySelectorAll("button")).find((node) => node.textContent === "Zoom in");
@@ -1848,8 +1698,8 @@ async function main() {
         return true;
       })()`);
       assert(zoomed, "font-persistence precondition: desktop Zoom in control absent");
-      const afterZoom = await waitPreference((value) => value.preferences.revision > fontBefore.preferences.revision);
       await delay(650);
+      const afterZoom = await snapshot();
       const zoomState = await tabA.state();
       const putsAfterZoom = afterZoom.counters.preferencesPut;
       const fitFont = await tabA.evaluate(`(() => {
@@ -1859,7 +1709,7 @@ async function main() {
         return true;
       })()`);
       assert(fitFont, "font-persistence precondition: desktop Fit font control absent");
-      await delay(900);
+      await delay(650);
       const afterFitFont = await snapshot();
       preferences.font = {
         before: fontBefore.preferences,
@@ -1870,13 +1720,11 @@ async function main() {
         putsAfterFit: afterFitFont.counters.preferencesPut,
         resizes: (await lastAttachment()).resizes || 0,
       };
-      if (afterZoom.preferences.font_size < 9 || afterZoom.preferences.font_size > 24) fail("font-persistence", "the saved font baseline left the 9–24 range", preferences.font);
-      // terminal topbar restates this pin rather than removing it. Fit font used to
-      // write nothing, which is why a zoom could never be undone; it now writes
-      // exactly one PUT, and that PUT is the auto state — never the fitted
-      // number, which would pin a viewport-derived size onto every device.
-      if (afterFitFont.counters.preferencesPut !== putsAfterZoom + 1) fail("font-persistence", "Fit font did not write exactly one preference PUT", preferences.font);
-      if (afterFitFont.preferences.font_size !== null) fail("font-persistence", "Fit font stored a number instead of auto", preferences.font);
+      if (zoomState.fontSize < 9 || zoomState.fontSize > 24) fail("font-persistence", "the zoomed font size left the 9–24 range", preferences.font);
+      if (putsAfterZoom !== fontBefore.counters.preferencesPut || afterFitFont.counters.preferencesPut !== fontBefore.counters.preferencesPut) {
+        fail("font-persistence", "in-terminal Zoom or Fit font unexpectedly wrote global server preferences", preferences.font);
+      }
+      if (afterFitFont.preferences.font_size !== null) fail("font-persistence", "Fit font mutated global default font_size", preferences.font);
       if (((await lastAttachment()).resizes || 0) !== preferences.themeTransport.resizesBefore) fail("font-persistence", "font presentation controls emitted a tmux resize", preferences.font);
 
       // A fresh document reconciles from the server record before constructing
@@ -1943,35 +1791,35 @@ async function main() {
         f1.expectedAfterZoom = stepped;
         const beforeZoom = await snapshot();
         await clickZoomIn(1);
-        const savedZoom = await waitPreference((value) => value.counters.preferencesPut === beforeZoom.counters.preferencesPut + 1, 5_000);
-        assert(savedZoom, "font-auto-preference: the zoom did not reach the record");
+        await delay(650);
+        const afterZoomSnap = await snapshot();
         const zoomed = await tabA.state();
-        Object.assign(f1, { zoomRendered: zoomed.fontSize, zoomPreference: zoomed.fontPreference, zoomStored: savedZoom.preferences.font_size });
+        Object.assign(f1, { zoomRendered: zoomed.fontSize, zoomPreference: zoomed.fontPreference, zoomStored: afterZoomSnap.preferences.font_size, zoomPuts: afterZoomSnap.counters.preferencesPut - beforeZoom.counters.preferencesPut });
         if (zoomed.fontSize !== stepped) fail("font-auto-preference", "Zoom in did not step one pixel from the rendered auto-fit", f1);
-        if (zoomed.fontPreference !== String(stepped)) fail("font-auto-preference", "Zoom in did not become the explicit preference", f1);
-        if (savedZoom.preferences.font_size !== stepped) fail("font-auto-preference", "the zoom was not stored as an explicit size", f1);
+        if (zoomed.fontPreference !== String(stepped)) fail("font-auto-preference", "Zoom in did not become the local terminal size", f1);
+        if (afterZoomSnap.counters.preferencesPut !== beforeZoom.counters.preferencesPut || afterZoomSnap.preferences.font_size !== null) {
+          fail("font-auto-preference", "local Zoom mutated global server preferences", f1);
+        }
 
         await tabA.navigate(unifiedURL(await freshControlHandle()));
         assert((await tabA.waitUntil(isLive, 10_000)).state, "font-auto-preference precondition: the explicit reload did not commit");
         await delay(300);
         const reloadedExplicit = await tabA.state();
         Object.assign(f1, { reloadRendered: reloadedExplicit.fontSize, reloadPreference: reloadedExplicit.fontPreference });
-        if (reloadedExplicit.fontSize !== stepped) fail("font-auto-preference", "an explicit size did not survive the reload", f1);
-        if (reloadedExplicit.fontPreference !== String(stepped)) fail("font-auto-preference", "the reloaded record was not explicit", f1);
+        if (reloadedExplicit.fontSize !== stepped) fail("font-auto-preference", "local terminal zoom did not survive the reload", f1);
+        if (reloadedExplicit.fontPreference !== String(stepped)) fail("font-auto-preference", "the reloaded terminal was not at its local zoom", f1);
 
         const beforeFit = await snapshot();
         await clickFitFont();
-        const savedFit = await waitPreference((value) => value.counters.preferencesPut === beforeFit.counters.preferencesPut + 1, 5_000);
-        assert(savedFit, "font-auto-preference: Fit font did not reach the record");
-        await delay(400);
+        await delay(650);
         const refit = await tabA.state();
         const afterFit = await snapshot();
         Object.assign(f1, {
-          fitStored: savedFit.preferences.font_size, fitRendered: refit.fontSize, fitPreference: refit.fontPreference,
+          fitStored: afterFit.preferences.font_size, fitRendered: refit.fontSize, fitPreference: refit.fontPreference,
           fitPuts: afterFit.counters.preferencesPut - beforeFit.counters.preferencesPut,
         });
-        if (savedFit.preferences.font_size !== null) fail("font-auto-preference", "Fit font stored a number instead of auto", f1);
-        if (f1.fitPuts !== 1) fail("font-auto-preference", "Fit font did not write exactly one preference PUT", f1);
+        if (afterFit.preferences.font_size !== null) fail("font-auto-preference", "Fit font stored a number in global preferences", f1);
+        if (f1.fitPuts !== 0) fail("font-auto-preference", "Fit font wrote an unexpected server preference PUT", f1);
         if (refit.fontPreference !== "auto") fail("font-auto-preference", "Fit font did not restore auto-fit", f1);
         if (Math.abs(refit.fontSize - auto.fontSize) > 0.05) fail("font-auto-preference", "Fit font did not return to the fitted size", f1);
 

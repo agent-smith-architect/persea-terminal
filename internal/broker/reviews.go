@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"os"
 	"path/filepath"
@@ -50,6 +51,7 @@ const (
 	reviewLockPollInterval   = 20 * time.Millisecond
 	reviewEmptyRetention     = 24 * time.Hour
 	reviewResolvedRetention  = 30 * 24 * time.Hour
+	reviewTempRetention      = 1 * time.Hour
 	reviewPruneInterval      = 24 * time.Hour
 )
 
@@ -482,31 +484,98 @@ func (rs *reviewStore) atomicWriteFileUnlocked(targetPath string, data []byte) e
 	return nil
 }
 
-func reviewMDMetaComment(rev uint64, currentSHA string) string {
-	return fmt.Sprintf("<!-- persea-review-meta rev=%d sha=%s -->", rev, currentSHA)
+// replaceFileNoSyncUnlocked atomically writes a derived, regeneratable file
+// (such as `.review.md`) via temp file + rename WITHOUT calling f.Sync or
+// dirF.Sync. Canonical durability belongs to the fsynced `.json` document; if
+// power is lost before the OS flushes `.review.md`, it self-heals on read.
+func (rs *reviewStore) replaceFileNoSyncUnlocked(targetPath string, data []byte) error {
+	var randBuf [8]byte
+	if _, err := rand.Read(randBuf[:]); err != nil {
+		return err
+	}
+	tmpPath := filepath.Join(rs.docsDir, ".tmp-"+hex.EncodeToString(randBuf[:]))
+	f, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY|syscall.O_NOFOLLOW, 0600)
+	if err != nil {
+		return err
+	}
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, targetPath); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
 }
 
-func reviewMDMatchesMeta(mdPath string, rev uint64, currentSHA string) bool {
+func reviewMDMetaComment(rev uint64) string {
+	return fmt.Sprintf("<!-- persea-review-meta rev=%d -->", rev)
+}
+
+func reviewMDMatchesMeta(mdPath string, rev uint64) bool {
 	f, err := os.OpenFile(mdPath, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
 	if err != nil {
 		return false
 	}
 	defer f.Close()
-	buf := make([]byte, 512)
+	buf := make([]byte, 256)
 	n, _ := f.Read(buf)
 	if n == 0 {
 		return false
 	}
-	return strings.Contains(string(buf[:n]), reviewMDMetaComment(rev, currentSHA))
+	return strings.Contains(string(buf[:n]), reviewMDMetaComment(rev))
 }
 
-func (rs *reviewStore) writeDocAndProjectionUnlocked(docKey string, doc *proto.ReviewDocument, currentSHA string) (string, error) {
+func clearEphemeralDiskStates(doc *proto.ReviewDocument) {
+	if doc == nil {
+		return
+	}
+	for i := range doc.Threads {
+		doc.Threads[i].DiskState = ""
+	}
+}
+
+// refreshProjectionBestEffort updates the derived `<docKey>.review.md` cache
+// strictly from canonical JSON (keyed on revision only — never source SHA or
+// ephemeral disk_state), with zero fsyncs. Errors are logged and never fail an
+// already-committed canonical JSON mutation.
+func (rs *reviewStore) refreshProjectionBestEffort(docKey string, doc *proto.ReviewDocument) string {
+	mdPath := rs.docMDPath(docKey)
+	if doc == nil || len(doc.Threads) == 0 || doc.Revision == 0 {
+		_ = os.Remove(mdPath)
+		return ""
+	}
+	if reviewMDMatchesMeta(mdPath, doc.Revision) {
+		return mdPath
+	}
+	cleanCopy := *doc
+	cleanCopy.Threads = make([]proto.ReviewThread, len(doc.Threads))
+	copy(cleanCopy.Threads, doc.Threads)
+	clearEphemeralDiskStates(&cleanCopy)
+	md := renderReviewMarkdown(&cleanCopy, rs.realm, "")
+	if err := rs.replaceFileNoSyncUnlocked(mdPath, []byte(md)); err != nil {
+		log.Printf("component=broker event=review_projection_write_failed doc=%s err=%v", docKey[:min(12, len(docKey))], err)
+	}
+	return mdPath
+}
+
+func (rs *reviewStore) writeDocAndProjectionUnlocked(docKey string, doc *proto.ReviewDocument) (string, error) {
 	if !reviewDocKeyRE.MatchString(docKey) || doc.DocKey != docKey || reviewDocKey(doc.CanonicalPath) != docKey {
 		return "", fmt.Errorf("refusing review write with mismatched doc_key")
 	}
-	md := renderReviewMarkdown(doc, rs.realm, currentSHA)
-	// Write canonical JSON first so durable truth commits before projection.
-	doc.ProjectionRevision = doc.Revision
+	// Strip ephemeral DiskState before persisting canonical JSON so stale
+	// disk_state values are never stored on disk.
+	clearEphemeralDiskStates(doc)
 	rawJSON, err := json.MarshalIndent(doc, "", "  ")
 	if err != nil {
 		return "", err
@@ -518,14 +587,7 @@ func (rs *reviewStore) writeDocAndProjectionUnlocked(docKey string, doc *proto.R
 	if err := rs.atomicWriteFileUnlocked(rs.docJSONPath(docKey), rawJSON); err != nil {
 		return "", err
 	}
-	if len(doc.Threads) == 0 {
-		_ = os.Remove(rs.docMDPath(docKey))
-		return md, nil
-	}
-	if err := rs.atomicWriteFileUnlocked(rs.docMDPath(docKey), []byte(md)); err != nil {
-		return "", err
-	}
-	return md, nil
+	return rs.refreshProjectionBestEffort(docKey, doc), nil
 }
 
 func (rs *reviewStore) docTimestamp(doc *proto.ReviewDocument, jsonPath string) time.Time {
@@ -639,12 +701,35 @@ func (rs *reviewStore) pruneStaleDocs() (int, error) {
 			continue
 		}
 		if syscall.Flock(int(lf.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) == nil {
-			if _, jerr := os.Lstat(rs.docJSONPath(docKey)); errors.Is(jerr, os.ErrNotExist) {
-				_ = os.Remove(lockPath)
+			// Verify the locked fd still refers to the same directory entry inode
+			// before unlinking so two processes can never lock separate inodes.
+			var fdSt, pathSt syscall.Stat_t
+			sameInode := syscall.Fstat(int(lf.Fd()), &fdSt) == nil &&
+				syscall.Lstat(lockPath, &pathSt) == nil &&
+				fdSt.Dev == pathSt.Dev && fdSt.Ino == pathSt.Ino
+			if sameInode {
+				if _, jerr := os.Lstat(rs.docJSONPath(docKey)); errors.Is(jerr, os.ErrNotExist) {
+					_ = os.Remove(lockPath)
+				}
 			}
 			_ = syscall.Flock(int(lf.Fd()), syscall.LOCK_UN)
 		}
 		_ = lf.Close()
+	}
+	// Sweep aged crash-leftover `.tmp-*` files older than 1 hour.
+	for _, de := range entries {
+		name := de.Name()
+		if !strings.HasPrefix(name, ".tmp-") {
+			continue
+		}
+		tmpPath := filepath.Join(rs.docsDir, name)
+		info, lerr := os.Lstat(tmpPath)
+		if lerr != nil || info.Mode()&os.ModeSymlink != 0 || info.IsDir() {
+			continue
+		}
+		if now.Sub(info.ModTime().UTC()) >= reviewTempRetention {
+			_ = os.Remove(tmpPath)
+		}
 	}
 	return pruned, nil
 }
@@ -767,7 +852,7 @@ func shellSingleQuote(s string) string {
 func renderReviewMarkdown(doc *proto.ReviewDocument, realm, currentSHA string) string {
 	var b strings.Builder
 	b.WriteString("<!-- Generated by Persea review store — DO NOT EDIT THIS FILE; edit the source file below instead. -->\n")
-	b.WriteString(reviewMDMetaComment(doc.Revision, currentSHA) + "\n\n")
+	b.WriteString(reviewMDMetaComment(doc.Revision) + "\n\n")
 	fmt.Fprintf(&b, "# Review Notes: %s\n\n", safeInlineBackticks(doc.CanonicalPath))
 	openCount := 0
 	resolvedCount := 0
@@ -1038,20 +1123,11 @@ func (rs *reviewStore) getDoc(rawPath string, includeCritic bool) (*proto.Review
 			return nil
 		}
 		doc.Realm = rs.realm
+		// Best-effort repair of a missing or rev-lagging `.review.md` cache only
+		// (never rewrites on source SHA changes, so normal reads are zero-write!).
+		mdPath := rs.refreshProjectionBestEffort(src.docKey, doc)
 		enrichDocDiskStates(doc, lockedSrc)
 		md := renderReviewMarkdown(doc, rs.realm, lockedSrc.sha256Hex)
-		mdPath := rs.docMDPath(src.docKey)
-		// Self-heal missing or stale .review.md projection on read, verifying
-		// actual rev+sha metadata inside the projection file. Remove stale
-		// projections for empty documents.
-		if len(doc.Threads) == 0 {
-			_ = os.Remove(mdPath)
-			mdPath = ""
-		} else if doc.Revision > 0 && !reviewMDMatchesMeta(mdPath, doc.Revision, lockedSrc.sha256Hex) {
-			if werr := rs.atomicWriteFileUnlocked(mdPath, []byte(md)); werr != nil {
-				return werr
-			}
-		}
 		resp = &proto.ReviewGetResponse{
 			Enabled:      true,
 			Realm:        rs.realm,
@@ -1371,17 +1447,9 @@ func (rs *reviewStore) mutate(req proto.ReviewMutateRequest) (*proto.ReviewMutat
 		// a lost response always return success instead of 412 conflict!
 		// Repair missing or stale .review.md projection before acknowledging replay.
 		if hasAppliedOpID(doc, req.OpID) {
+			mdPath := rs.refreshProjectionBestEffort(src.docKey, doc)
 			enrichDocDiskStates(doc, src)
 			md := renderReviewMarkdown(doc, rs.realm, src.sha256Hex)
-			mdPath := rs.docMDPath(src.docKey)
-			if len(doc.Threads) == 0 {
-				_ = os.Remove(mdPath)
-				mdPath = ""
-			} else if doc.Revision > 0 && !reviewMDMatchesMeta(mdPath, doc.Revision, src.sha256Hex) {
-				if werr := rs.atomicWriteFileUnlocked(mdPath, []byte(md)); werr != nil {
-					return werr
-				}
-			}
 			resp = &proto.ReviewMutateResponse{
 				Replayed:     true,
 				Document:     doc,
@@ -1715,15 +1783,12 @@ func (rs *reviewStore) mutate(req proto.ReviewMutateRequest) (*proto.ReviewMutat
 		doc.Revision++
 		doc.UpdatedAt = nowISO
 		recordAppliedOpID(doc, req.OpID)
-		enrichDocDiskStates(doc, src)
-		md, werr := rs.writeDocAndProjectionUnlocked(src.docKey, doc, src.sha256Hex)
+		mdPath, werr := rs.writeDocAndProjectionUnlocked(src.docKey, doc)
 		if werr != nil {
 			return werr
 		}
-		mdPath := rs.docMDPath(src.docKey)
-		if len(doc.Threads) == 0 {
-			mdPath = ""
-		}
+		enrichDocDiskStates(doc, src)
+		md := renderReviewMarkdown(doc, rs.realm, src.sha256Hex)
 		resp = &proto.ReviewMutateResponse{
 			ThreadID:          createdThreadID,
 			Document:          doc,

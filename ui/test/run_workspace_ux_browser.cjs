@@ -2879,7 +2879,7 @@ async function main() {
       await control({
         reset: true,
         sessions: ["ws01", "ws02", "ws03", "ws04"],
-        preferences: { theme: "tokyo-night", revision: 1, stored: true, available: true },
+        preferences: { theme: "one-dark", revision: 1, stored: true, available: true },
         fileBrowserRealms: ["local"],
         fileBrowserData: {
           local: {
@@ -3065,16 +3065,37 @@ async function main() {
       });
       assert.equal(osc4ColorBefore, "rgb(18, 171, 52)", `OSC 4 color should apply before park (got ${osc4ColorBefore})`);
 
-      // Change shared fontSize ("Zoom in") while ws01 is Warm-parked on BetaRel,
+      // Change shared default fontSize while ws01 is Warm-parked on BetaRel
+      // (and also verify local Zoom on ws03 does NOT affect ws01 or ws04!), then
       // return to AlphaRel, scroll into HistoryBackdrop, and verify normal letter-spacing + preserved OSC 4!
       await page.locator('.ws-workspace-strip [data-ws-workspace="BetaRel"]').click();
       await page.waitForFunction(() => document.querySelector(".ws-workspace-title")?.textContent === "BetaRel");
+      // First zoom ws03 locally and assert it stays isolated to ws03.
       await page.locator('.ws-cell[data-ws-session="ws03"] .persea-unified-geometry').click();
       await page.locator('.ws-cell[data-ws-session="ws03"] button[aria-label="Zoom in"]').click();
-      await page.waitForTimeout(700);
+      await page.waitForTimeout(200);
+      const ws03LocalBeforeGlobal = await page.evaluate(() => document.querySelector('.ws-cell[data-ws-session="ws03"] .persea-unified-terminal')?.dataset.fontBaseline);
+      const ws04BeforeGlobal = await page.evaluate(() => document.querySelector('.ws-cell[data-ws-session="ws04"] .persea-unified-terminal')?.dataset.fontBaseline);
+      assert.ok(ws03LocalBeforeGlobal && ws03LocalBeforeGlobal !== "auto", `ws03 local Zoom in should set an explicit font size (got ${ws03LocalBeforeGlobal})`);
+      assert.equal(ws04BeforeGlobal, "auto", `ws03 local Zoom in must not affect sibling ws04 (got ${ws04BeforeGlobal})`);
+      // Now broadcast a global default font_size change (simulating Dashboard Appearance update)
+      // so parked ws01 receives a real font-size refresh while unpresented, while ws03 keeps its local override!
+      const globalTargetPx = ws03LocalBeforeGlobal === "16" ? 18 : 16;
+      const prefSnap = await snap();
+      await control({ preferences: { font_size: globalTargetPx, revision: prefSnap.preferences.revision + 1, stored: true } });
+      await page.evaluate(() => {
+        window.dispatchEvent(new StorageEvent("storage", { key: "persea-terminal.operator-preferences-hint.v1", newValue: "{}" }));
+      });
+      await page.waitForTimeout(350);
+      const ws03LocalAfterGlobal = await page.evaluate(() => document.querySelector('.ws-cell[data-ws-session="ws03"] .persea-unified-terminal')?.dataset.fontBaseline);
+      const ws04AfterGlobal = await page.evaluate(() => document.querySelector('.ws-cell[data-ws-session="ws04"] .persea-unified-terminal')?.dataset.fontBaseline);
+      assert.equal(ws03LocalAfterGlobal, ws03LocalBeforeGlobal, `locally zoomed ws03 must keep its local font across global default change (got ${ws03LocalAfterGlobal})`);
+      assert.equal(ws04AfterGlobal, String(globalTargetPx), `unzoomed sibling ws04 should follow global default font update (got ${ws04AfterGlobal})`);
       await page.locator('.ws-workspace-strip [data-ws-workspace="AlphaRel"]').click();
       await page.waitForFunction(() => document.querySelector(".ws-workspace-title")?.textContent === "AlphaRel");
       await page.waitForTimeout(250);
+      const ws01FontAfterGlobal = await page.evaluate(() => document.querySelector('.ws-cell[data-ws-session="ws01"] .persea-unified-terminal')?.dataset.fontBaseline);
+      assert.equal(ws01FontAfterGlobal, String(globalTargetPx), `parked ws01 should follow global default font update (got ${ws01FontAfterGlobal})`);
       const osc4ColorAfter = await page.evaluate(() => {
         const spans = [...document.querySelectorAll('.ws-cell[data-ws-session="ws01"] .xterm-rows span')];
         const hit = spans.find((sp) => (sp.textContent || "").includes("OSC4_COLOR_PROBE"));

@@ -313,6 +313,7 @@ async function main() {
       assert(JSON.stringify(viewEvidence.zoom) === JSON.stringify(["Zoom out", "Fit font", "Zoom in"]), `${shape.name}: View zoom order is wrong: ${JSON.stringify(viewEvidence)}`);
       assert(JSON.stringify(viewEvidence.direct) === JSON.stringify([
         "persea-unified-view-popover__zoom",
+        "persea-unified-view-popover__font-meta",
         "persea-unified-size",
       ]), `${shape.name}: compact View groups are absent or unordered: ${JSON.stringify(viewEvidence)}`);
       // refit actions first (rows, then width), then the one form

@@ -818,7 +818,7 @@ export class Dashboard {
     const grid = element("div", "dashboard-appearance__grid");
     const status = element("p", "dashboard-appearance__status");
     status.setAttribute("role", "status"); status.setAttribute("aria-live", "polite");
-    const note = element("p", "dashboard-appearance__note", "Applies to every open terminal at once, no reload needed.");
+    const note = element("p", "dashboard-appearance__note", "Default for every open terminal. Terminals you zoom keep their own size.");
     const field = (caption: string, select: HTMLSelectElement, label: string): HTMLLabelElement => {
       const wrap = element("label", "dashboard-appearance__field");
       select.setAttribute("aria-label", label);

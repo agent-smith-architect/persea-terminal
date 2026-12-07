@@ -1479,21 +1479,22 @@ async function main() {
       await context.addInitScript(() => {
         // Injectable VisualViewport double for deterministic iPhone keyboard height simulation.
         const listeners = { resize: new Set(), scroll: new Set() };
+        let mockKbPx = 0;
+        let mockOffsetTop = 0;
         const vv = {
-          width: 390,
-          height: 844,
-          offsetTop: 0,
+          get width() { return window.innerWidth; },
+          get height() { return Math.max(180, window.innerHeight - mockKbPx); },
+          get offsetTop() { return mockOffsetTop; },
           offsetLeft: 0,
-          pageTop: 0,
+          get pageTop() { return mockOffsetTop; },
           pageLeft: 0,
           scale: 1,
           addEventListener(type, fn) { if (listeners[type]) listeners[type].add(fn); },
           removeEventListener(type, fn) { if (listeners[type]) listeners[type].delete(fn); },
         };
         window.__setMockKeyboardHeight = (kbPx, offsetTop = 0) => {
-          vv.height = Math.max(200, 844 - kbPx);
-          vv.offsetTop = offsetTop;
-          vv.pageTop = offsetTop;
+          mockKbPx = kbPx;
+          mockOffsetTop = offsetTop;
           for (const fn of listeners.resize) fn();
           for (const fn of listeners.scroll) fn();
         };
@@ -1539,11 +1540,31 @@ async function main() {
       await page.locator(".persea-fb__mobile-sel-bar").waitFor({ state: "visible" });
       assert.equal(await page.locator(".persea-fb__mobile-sel-suggest").isVisible(), true);
 
-      // 13b. Tap Suggest edit -> opens top-layer <dialog> sheet directly in Suggest-edit mode!
-      await page.locator(".persea-fb__mobile-sel-suggest").click();
+      // 13b. Simulate real iOS Safari selection collapse BETWEEN pointerdown and click!
+      // The press-scoped snapshot MUST still open the top-layer <dialog> sheet in Suggest-edit mode!
+      const iosTapRaceOk = await page.evaluate(() => {
+        const btn = document.querySelector(".persea-fb__mobile-sel-suggest");
+        if (!(btn instanceof HTMLElement)) return false;
+        btn.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, cancelable: true, pointerType: "touch" }));
+        // iOS collapses selection and fires selectionchange before click!
+        window.getSelection()?.removeAllRanges();
+        document.dispatchEvent(new Event("selectionchange"));
+        btn.dispatchEvent(new PointerEvent("pointerup", { bubbles: true, cancelable: true, pointerType: "touch" }));
+        btn.click();
+        return true;
+      });
+      assert.equal(iosTapRaceOk, true, `${ENGINE}: iOS selection-collapse race simulation failed`);
       await page.locator(".persea-fb__review-sheet[open] .persea-fb__inline-suggest-input").waitFor({ state: "visible" });
       assert.equal(await page.locator(".persea-fb__review-sheet[open] .persea-fb__seg-suggest").getAttribute("aria-pressed"), "true");
       assert.equal(await page.locator(".persea-fb__review-sheet[open] .persea-fb__inline-suggest-input").inputValue(), "count = 42");
+
+      // 13b2. Validation alert renders INSIDE the <dialog> sheet (visible above keyboard + VoiceOver)!
+      await page.locator(".persea-fb__review-sheet[open] .persea-fb__inline-save").click();
+      await page.locator('.persea-fb__review-sheet[open] .persea-fb__inline-error[role="alert"]').waitFor({ state: "visible" });
+      assert.ok(
+        (await page.locator(".persea-fb__review-sheet[open] .persea-fb__inline-error").textContent()).includes("Enter a comment"),
+        `${ENGINE}: expected inline validation alert inside sheet`,
+      );
 
       // 13c. Simulate iPhone 336px keyboard sliding up -> sheet, textarea, and Save button ALL stay strictly above y=508!
       await page.evaluate(() => window.__setMockKeyboardHeight(336, 0));
@@ -1568,20 +1589,35 @@ async function main() {
       assert.ok(kbBounds.sugInput && kbBounds.sugInput.top >= 0 && kbBounds.sugInput.bottom <= 509,
         `${ENGINE}: Suggest edit textarea hidden under iPhone keyboard: ${JSON.stringify(kbBounds)}`);
 
-      // Edit & save directly above the keyboard -> mobile inline marker appears!
+      // 13c2. Dirty backdrop tap protects typed draft instead of silently destroying it!
       await page.locator(".persea-fb__review-sheet[open] .persea-fb__inline-suggest-input").fill("count = 77");
+      await page.evaluate(() => {
+        const sheet = document.querySelector(".persea-fb__review-sheet[open]");
+        if (!sheet) return;
+        sheet.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, clientX: 5, clientY: 5 }));
+        sheet.dispatchEvent(new PointerEvent("pointerup", { bubbles: true, clientX: 5, clientY: 5 }));
+      });
+      assert.equal(await page.locator(".persea-fb__review-sheet[open]").isVisible(), true,
+        `${ENGINE}: backdrop tap destroyed a dirty mobile draft`);
+      assert.equal(await page.locator(".persea-fb__review-sheet[open] .persea-fb__inline-suggest-input").inputValue(), "count = 77");
+      assert.ok((await page.locator(".persea-fb__review-sheet[open] .persea-fb__inline-error").textContent()).includes("Draft kept"));
+
+      // Save directly above the keyboard -> mobile inline marker appears!
       await page.locator(".persea-fb__review-sheet[open] .persea-fb__inline-save").click();
       await page.locator(".persea-fb__review-sheet[open]").waitFor({ state: "hidden" });
       await page.evaluate(() => window.__setMockKeyboardHeight(0, 0));
       await page.locator(".persea-fb__inline-marker").waitFor({ state: "visible" });
 
-      // 13d. Tap mobile inline marker -> opens Thread Sheet; tap Edit -> switches to Composer Sheet in place!
+      // 13d. Tap mobile inline marker -> opens Thread Sheet; tap Edit -> Back returns to Thread Sheet!
       await page.locator(".persea-fb__inline-marker").first().click();
       await page.locator(".persea-fb__review-sheet[open] .persea-fb__inline-thread").waitFor({ state: "visible" });
       assert.equal(await page.locator(".persea-fb__review-sheet[open] .persea-fb__review-ins").textContent(), "count = 77");
       await page.locator(".persea-fb__review-sheet[open] .persea-fb__thread-edit-btn").click();
       await page.locator(".persea-fb__review-sheet[open] .persea-fb__inline-suggest-input").waitFor({ state: "visible" });
+      assert.equal(await page.locator(".persea-fb__review-sheet[open] .persea-fb__inline-cancel").textContent(), "Back");
       await page.locator(".persea-fb__review-sheet[open] .persea-fb__inline-cancel").click();
+      await page.locator(".persea-fb__review-sheet[open] .persea-fb__inline-thread").waitFor({ state: "visible" });
+      await page.locator('.persea-fb__review-sheet[open] button[aria-label="Close thread"]').click();
       await page.locator(".persea-fb__review-sheet[open]").waitFor({ state: "hidden" });
 
       // 13e. Tap line gutter 2 on mobile -> bottom bar offers direct 2-tap Suggest edit prefilled with line 2!
@@ -1593,6 +1629,16 @@ async function main() {
       await page.locator(".persea-fb__review-sheet[open] .persea-fb__inline-suggest-input").waitFor({ state: "visible" });
       const linePrefill = await page.locator(".persea-fb__review-sheet[open] .persea-fb__inline-suggest-input").inputValue();
       assert.ok(linePrefill.includes("export function greet"), `${ENGINE}: expected line 2 text prefilled, got ${linePrefill}`);
+      await page.locator(".persea-fb__review-sheet[open] .persea-fb__inline-cancel").click();
+
+      // 13f. Landscape touch phone (844x390) STILL routes to top-layer <dialog> sheet (NOT desktop dock)!
+      await page.setViewportSize({ width: 844, height: 390 });
+      await page.locator('.persea-fb__line[data-line="2"] .persea-fb__gutter').click();
+      await page.locator(".persea-fb__mobile-sel-bar").waitFor({ state: "visible" });
+      await page.locator(".persea-fb__mobile-sel-suggest").click();
+      await page.locator(".persea-fb__review-sheet[open] .persea-fb__inline-suggest-input").waitFor({ state: "visible" });
+      assert.equal(await page.locator(".persea-fb__inline-dock").isHidden(), true,
+        `${ENGINE}: landscape touch phone must use <dialog> sheet, not desktop inline dock`);
       await page.locator(".persea-fb__review-sheet[open] .persea-fb__inline-cancel").click();
 
       assert.deepEqual(errors, [], `${ENGINE} mobile review ergonomics errors`);

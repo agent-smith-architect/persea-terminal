@@ -323,10 +323,15 @@
   visibility: visible;
 }
 
-/* Out-of-flow floating transient toast (top-layer popover="manual" + fixed fallback) */
+/* Out-of-flow floating transient toast (top-layer popover="manual" + fixed fallback).
+ * Positioned from the visualViewport bottom so it never hides behind mobile keyboards. */
 .persea-fb__toast {
   position: fixed;
-  inset: auto 16px 16px auto;
+  top: calc(var(--fb-vv-top, 0px) + var(--fb-vv-height, 100dvh) - 16px);
+  left: 50%;
+  right: auto;
+  bottom: auto;
+  transform: translate(-50%, -100%);
   margin: 0;
   padding: 8px 13px;
   border-radius: 8px;
@@ -1678,9 +1683,46 @@ body[data-persea-theme="rose-pine-dawn"] .persea-file-drawer[data-side="left"] .
   box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--fb-sug-ins-fg) 45%, transparent);
 }
 
-/* Mobile floating bottom selection / line action bar */
+.persea-fb__seg--sheet {
+  width: 100%;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+}
+
+.persea-fb__seg--sheet .persea-fb__seg-btn {
+  text-align: center;
+  min-height: 40px;
+}
+
+.persea-fb__inline-error {
+  padding: 6px 10px;
+  border-radius: 7px;
+  border: 1px solid var(--fb-warn-fg);
+  background: var(--fb-warn-bg);
+  color: var(--fb-warn-fg);
+  font-size: 12.5px;
+  font-weight: 500;
+  line-height: 1.35;
+}
+
+.persea-fb__inline-error[hidden] {
+  display: none;
+}
+
+.persea-fb__btn--danger {
+  border-color: var(--fb-sug-del-fg);
+  background: var(--fb-sug-del-bg);
+  color: var(--fb-sug-del-fg);
+}
+
+/* Mobile floating bottom selection / line action bar (overlay — zero layout shift) */
 .persea-fb__mobile-sel-bar {
-  flex: 0 0 auto;
+  position: fixed;
+  top: calc(var(--fb-vv-top, 0px) + var(--fb-vv-height, 100dvh));
+  left: var(--fb-vv-left, 0px);
+  width: var(--fb-vv-width, 100vw);
+  transform: translateY(-100%);
+  box-sizing: border-box;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -1690,7 +1732,10 @@ body[data-persea-theme="rose-pine-dawn"] .persea-file-drawer[data-side="left"] .
   background: var(--fb-surface);
   color: var(--fb-fg-strong);
   box-shadow: 0 -6px 20px rgba(0, 0, 0, 0.32);
-  z-index: 26;
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-touch-callout: none;
+  z-index: 40;
 }
 
 .persea-fb__mobile-sel-bar[hidden] {
@@ -1846,8 +1891,9 @@ body[data-persea-theme="rose-pine-dawn"] .persea-file-drawer[data-side="left"] .
 }
 
 .persea-fb__sheet-head .persea-fb__btn {
-  min-height: 40px;
-  padding: 0 11px;
+  min-height: 44px;
+  min-width: 44px;
+  padding: 0 12px;
   font-size: 13px;
 }
 
