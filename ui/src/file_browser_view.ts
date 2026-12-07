@@ -684,6 +684,10 @@ export class FileBrowserView {
     label: string;
     topPx: number;
   }>;
+  private mobileBarPressing = false;
+  private mobileBarPressTarget?: FileBrowserView["mobileActionTarget"];
+  private composerHasUnsavedText?: () => boolean;
+  private composerShowAlert?: (msg: string) => void;
   private vvRect?: Readonly<{ top: number; left: number; width: number; height: number; kbInset: number }>;
   private vvFocusTimer?: ReturnType<typeof setTimeout>;
   private inlineMarkerTops = new Map<string, number>();
@@ -1073,15 +1077,28 @@ export class FileBrowserView {
     const captureBeforeMobileAction = (event: PointerEvent) => {
       event.preventDefault();
       event.stopPropagation();
+      this.mobileBarPressing = true;
       const liveCap = this.captureLiveBodySelection();
       if (liveCap && !liveCap.oversizedSelection) {
         this.mobileActionTarget = this.buildMobileSelectionTarget(liveCap);
       }
+      this.mobileBarPressTarget = this.mobileActionTarget;
+    };
+    const releaseMobileBarPress = () => {
+      if (!this.mobileBarPressing) return;
+      setTimeout(() => {
+        this.mobileBarPressing = false;
+        this.mobileBarPressTarget = undefined;
+      }, 0);
     };
     mobileSelCommentBtn.addEventListener("pointerdown", captureBeforeMobileAction);
     mobileSelSuggestBtn.addEventListener("pointerdown", captureBeforeMobileAction);
+    mobileSelBar.addEventListener("pointerup", releaseMobileBarPress);
+    mobileSelBar.addEventListener("pointercancel", releaseMobileBarPress);
     mobileSelCommentBtn.addEventListener("click", () => {
-      const target = this.mobileActionTarget;
+      const target = this.mobileBarPressTarget ?? this.mobileActionTarget;
+      this.mobileBarPressing = false;
+      this.mobileBarPressTarget = undefined;
       this.hideMobileSelectionBar();
       if (target) {
         this.openReviewComposer({
@@ -1093,7 +1110,9 @@ export class FileBrowserView {
       }
     });
     mobileSelSuggestBtn.addEventListener("click", () => {
-      const target = this.mobileActionTarget;
+      const target = this.mobileBarPressTarget ?? this.mobileActionTarget;
+      this.mobileBarPressing = false;
+      this.mobileBarPressTarget = undefined;
       this.hideMobileSelectionBar();
       if (target) {
         this.openReviewComposer({
@@ -1127,12 +1146,30 @@ export class FileBrowserView {
     });
     reviewSheet.addEventListener("pointerup", (ev) => {
       if (sheetPressedOutside && isOutsideSheetPanel(ev)) {
-        this.closeInlineDock();
+        if (this.composerHasUnsavedText?.()) {
+          // On iOS/Android, tapping outside a textarea is the reflex to hide the
+          // keyboard — keep the typed draft instead of silently destroying it.
+          const active = this.doc.activeElement;
+          if (active instanceof HTMLElement && reviewSheet.contains(active)) {
+            active.blur();
+          }
+          this.composerShowAlert?.("Draft kept \u2014 tap Cancel to discard.");
+        } else {
+          this.closeInlineDock();
+        }
       }
       sheetPressedOutside = false;
     });
     reviewSheet.addEventListener("cancel", (ev) => {
       ev.preventDefault();
+      if (this.composerHasUnsavedText?.()) {
+        const active = this.doc.activeElement;
+        if (active instanceof HTMLElement && reviewSheet.contains(active)) {
+          active.blur();
+        }
+        this.composerShowAlert?.("Draft kept \u2014 tap Cancel to discard.");
+        return;
+      }
       this.closeInlineDock();
     });
     reviewSheet.addEventListener("close", () => {
@@ -1140,6 +1177,8 @@ export class FileBrowserView {
         this.inlineDockToken += 1;
         this.inlineDockMode = "none";
         this.inlineDockThreadId = undefined;
+        this.composerHasUnsavedText = undefined;
+        this.composerShowAlert = undefined;
         reviewSheet.replaceChildren();
         this.syncDynamicOverlayCSS();
       }
@@ -1221,7 +1260,7 @@ export class FileBrowserView {
     // works right after load even when focus is on body; drawer stays rootEl-scoped
     // so terminal shortcuts beside the drawer are never hijacked.
     const onShortcutKeyDown = (event: KeyboardEvent) => {
-      if (event.altKey && event.shiftKey && !event.ctrlKey && !event.metaKey && event.key.toLowerCase() === "n") {
+      if (event.altKey && event.shiftKey && !event.ctrlKey && !event.metaKey && (event.code === "KeyN" || event.key.toLowerCase() === "n")) {
         if (!this.addNoteBtn.hidden) {
           event.preventDefault();
           event.stopPropagation();
@@ -1329,6 +1368,16 @@ export class FileBrowserView {
     rootEl.addEventListener("focusin", onFocusIn);
     rootEl.addEventListener("focusout", onFocusOut);
     this.doc.addEventListener("selectionchange", onSelectionChange);
+    if (typeof ResizeObserver === "function") {
+      const stageRO = new ResizeObserver(() => {
+        if (this.disposed) return;
+        if (this.activeReviewNotes.length > 0 && this.isReviewableTextFile()) {
+          this.renderInlineMarkers();
+        }
+      });
+      stageRO.observe(docStage);
+      this.cleanup.push(() => stageRO.disconnect());
+    }
     this.win.addEventListener("storage", onStorageChange);
     this.cleanup.push(
       () => body.removeEventListener("scroll", onBodyScroll),
@@ -2820,7 +2869,12 @@ export class FileBrowserView {
   }
 
   private isDesktopInlineLayout(): boolean {
-    return !this.isCoarseMobileViewport() && (this.win.innerWidth || 1024) >= 720;
+    try {
+      if (this.win.matchMedia?.("(pointer: coarse)").matches) return false;
+    } catch {
+      // ignore
+    }
+    return (this.win.innerWidth || 1024) >= 720;
   }
 
   private syncVisualViewport(): void {
@@ -2973,6 +3027,8 @@ export class FileBrowserView {
     this.inlineDockToken += 1;
     this.inlineDockMode = "none";
     this.inlineDockThreadId = undefined;
+    this.composerHasUnsavedText = undefined;
+    this.composerShowAlert = undefined;
     this.inlineDock.hidden = true;
     this.inlineDock.replaceChildren();
     this.closeSheetModal();
@@ -3127,7 +3183,15 @@ export class FileBrowserView {
     }
     applyCustomReviewHighlights(this.win, this, this.docContent, this.resolvedReviewAnchors, this.activeReviewNoteId);
     this.renderInlineMarkers();
-    if (this.reviewTrayOpen) this.renderReviewList();
+    if (this.reviewTrayOpen) {
+      const focused = this.doc.activeElement;
+      const typingInTray = Boolean(
+        focused instanceof HTMLElement
+        && this.reviewList.contains(focused)
+        && (focused.tagName === "INPUT" || focused.tagName === "TEXTAREA"),
+      );
+      if (!typingInTray) this.renderReviewList();
+    }
   }
 
   private anchorTopOffsetInStage(resolved: ResolvedAnchor | undefined): number | undefined {
@@ -3209,7 +3273,9 @@ export class FileBrowserView {
     const sel = this.win.getSelection?.();
     if (!sel || sel.rangeCount === 0 || sel.isCollapsed) {
       if (this.selPillPos) this.hideSelectionPill();
-      if (this.mobileActionTarget?.source === "selection") this.hideMobileSelectionBar();
+      if (this.mobileActionTarget?.source === "selection" && !this.mobileBarPressing) {
+        this.hideMobileSelectionBar();
+      }
       return;
     }
     const range = sel.getRangeAt(0);
@@ -3359,9 +3425,16 @@ export class FileBrowserView {
       this.doc,
     );
 
-    const cancelBtn = el("button", "persea-fb__btn persea-fb__review-mini-btn persea-fb__inline-cancel", "Cancel", this.doc);
+    const dismissComposer = () => {
+      if (editing) {
+        this.openInlineThreadCard(editing.id, anchorTopPx);
+      } else {
+        this.closeInlineDock();
+      }
+    };
+    const cancelBtn = el("button", "persea-fb__btn persea-fb__review-mini-btn persea-fb__inline-cancel", editing ? "Back" : "Cancel", this.doc);
     cancelBtn.type = "button";
-    cancelBtn.addEventListener("click", () => this.closeInlineDock());
+    cancelBtn.addEventListener("click", dismissComposer);
 
     const saveBtn = el(
       "button",
@@ -3372,14 +3445,14 @@ export class FileBrowserView {
     saveBtn.type = "button";
 
     if (useSheet) {
-      // Sticky top header on mobile: Cancel | [Comment | Suggest edit] | Save
-      // Guarantees Save & mode switch stay 100% visible above the iPhone keyboard!
-      head.append(cancelBtn, canSuggest ? seg : titleEl, saveBtn);
+      // Roomy 44px top header even at 320–360px: Cancel/Back | Title | Save.
+      // Segmented [Comment | Suggest edit] switch sits full-width at the top of the body.
+      head.append(cancelBtn, titleEl, saveBtn);
     } else {
       const closeBtn = el("button", "persea-fb__btn persea-fb__review-mini-btn", "\u00d7", this.doc);
       closeBtn.type = "button";
       closeBtn.setAttribute("aria-label", "Close review composer");
-      closeBtn.addEventListener("click", () => this.closeInlineDock());
+      closeBtn.addEventListener("click", dismissComposer);
       const headLeft = el("div", "persea-fb__review-head-left", undefined, this.doc);
       if (canSuggest) headLeft.append(seg);
       else headLeft.append(titleEl);
@@ -3388,6 +3461,19 @@ export class FileBrowserView {
     card.append(head);
 
     const bodyWrap = el("div", useSheet ? "persea-fb__sheet-body" : "persea-fb__inline-body", undefined, this.doc);
+    if (useSheet && canSuggest) {
+      seg.classList.add("persea-fb__seg--sheet");
+      bodyWrap.append(seg);
+    }
+
+    const inlineErrEl = el("div", "persea-fb__inline-error", "", this.doc);
+    inlineErrEl.setAttribute("role", "alert");
+    inlineErrEl.hidden = true;
+    const showInlineAlert = (msg: string) => {
+      inlineErrEl.textContent = msg;
+      inlineErrEl.hidden = !msg;
+    };
+    this.composerShowAlert = showInlineAlert;
 
     // Compact location + quoted snippet strip
     const targetStrip = el("div", "persea-fb__review-target", undefined, this.doc);
@@ -3435,6 +3521,9 @@ export class FileBrowserView {
     suggestInput.rows = useSheet ? Math.min(5, Math.max(3, origText.split("\n").length)) : Math.min(8, Math.max(2, origText.split("\n").length));
     suggestInput.maxLength = MAX_REVIEW_SUGGESTION_CHARS;
     suggestInput.value = editing && editing.suggestion !== undefined ? editing.suggestion : origText;
+    suggestInput.spellcheck = false;
+    suggestInput.setAttribute("autocapitalize", "off");
+    suggestInput.setAttribute("autocorrect", "off");
     suggestInput.setAttribute("aria-label", "Suggested replacement text");
 
     const delNotice = el("div", "persea-fb__inline-del-notice", "Will suggest deleting this passage.", this.doc);
@@ -3518,8 +3607,17 @@ export class FileBrowserView {
       suggestInput.value = inlineDeletePassage ? "" : origText;
       syncCounters();
     });
+    const initialCommentVal = editing ? editing.comment : "";
+    const initialSuggestVal = editing && editing.suggestion !== undefined ? editing.suggestion : origText;
+    this.composerHasUnsavedText = () => {
+      if (commentInput.value !== initialCommentVal && commentInput.value.trim() !== "") return true;
+      if (inlineSuggestEnabled && (inlineDeletePassage || suggestInput.value !== initialSuggestVal)) return true;
+      return false;
+    };
+
     suggestInput.addEventListener("input", () => {
       inlineOpId = newReviewOpId();
+      showInlineAlert("");
       if (inlineDeletePassage && suggestInput.value !== "") {
         inlineDeletePassage = false;
         deleteToggle.setAttribute("aria-pressed", "false");
@@ -3530,6 +3628,7 @@ export class FileBrowserView {
     });
     commentInput.addEventListener("input", () => {
       inlineOpId = newReviewOpId();
+      showInlineAlert("");
       syncCounters();
     });
 
@@ -3538,7 +3637,7 @@ export class FileBrowserView {
       const comment = commentInput.value.trim();
       if (comment.length > MAX_REVIEW_COMMENT_CHARS) {
         syncCounters();
-        this.notify(`Comment exceeds ${MAX_REVIEW_COMMENT_CHARS.toLocaleString()} characters \u2014 shorten it before saving.`);
+        showInlineAlert(`Comment exceeds ${MAX_REVIEW_COMMENT_CHARS.toLocaleString()} characters \u2014 shorten it before saving.`);
         return;
       }
       const wantSug = inlineSuggestEnabled && canSuggest;
@@ -3546,7 +3645,7 @@ export class FileBrowserView {
       const rawSug = wantSug ? suggestInput.value : undefined;
       if (rawSug !== undefined && rawSug.length > MAX_REVIEW_SUGGESTION_CHARS) {
         syncCounters();
-        this.notify(`Suggested replacement exceeds ${MAX_REVIEW_SUGGESTION_CHARS.toLocaleString()} characters \u2014 shorten it before saving.`);
+        showInlineAlert(`Suggested replacement exceeds ${MAX_REVIEW_SUGGESTION_CHARS.toLocaleString()} characters \u2014 shorten it before saving.`);
         return;
       }
       const changedSug = rawSug !== undefined && (inlineDeletePassage || rawSug.replace(/\r\n/g, "\n") !== normOrig);
@@ -3554,9 +3653,10 @@ export class FileBrowserView {
         ? (origText.includes("\r\n") && !rawSug!.includes("\r\n") ? rawSug!.replace(/\n/g, "\r\n") : rawSug!)
         : undefined;
       if (!comment && effectiveSug === undefined) {
-        this.notify("Enter a comment or edit the suggested replacement first.");
+        showInlineAlert("Enter a comment or edit the suggested replacement first.");
         return;
       }
+      showInlineAlert("");
 
       // If creating a local-only suggestion from a gutter line selection, promote
       // to a quote anchor on the exact line text so FileReviewNoteStore persists it cleanly.
@@ -3619,7 +3719,7 @@ export class FileBrowserView {
     commentInput.addEventListener("keydown", onKey);
     suggestInput.addEventListener("keydown", onKey);
 
-    bodyWrap.append(suggestWrap, commentInput, commentCounter);
+    bodyWrap.append(inlineErrEl, suggestWrap, commentInput, commentCounter);
     card.append(bodyWrap);
 
     if (!useSheet) {
@@ -3765,13 +3865,40 @@ export class FileBrowserView {
     });
     const delBtn = el("button", "persea-fb__btn persea-fb__review-mini-btn", "Delete", this.doc);
     delBtn.type = "button";
+    let confirmDel = false;
+    let confirmDelTimer: ReturnType<typeof setTimeout> | undefined;
+    const resetConfirmDel = () => {
+      confirmDel = false;
+      if (confirmDelTimer !== undefined) {
+        clearTimeout(confirmDelTimer);
+        confirmDelTimer = undefined;
+      }
+      delBtn.textContent = "Delete";
+      delBtn.classList.remove("persea-fb__btn--danger");
+    };
     delBtn.addEventListener("click", () => {
+      if (!confirmDel) {
+        confirmDel = true;
+        delBtn.textContent = "Confirm delete?";
+        delBtn.classList.add("persea-fb__btn--danger");
+        confirmDelTimer = setTimeout(resetConfirmDel, 4000);
+        return;
+      }
+      resetConfirmDel();
       this.closeInlineDock();
       void this.deleteReviewNote(viewNote.id);
     });
+    delBtn.addEventListener("blur", resetConfirmDel);
     rightActs.append(editBtn, delBtn);
     actions.append(leftActs, rightActs);
-    bodyWrap.append(actions);
+    const threadErrEl = el("div", "persea-fb__inline-error", "", this.doc);
+    threadErrEl.setAttribute("role", "alert");
+    threadErrEl.hidden = true;
+    this.composerShowAlert = (msg: string) => {
+      threadErrEl.textContent = msg;
+      threadErrEl.hidden = !msg;
+    };
+    bodyWrap.append(threadErrEl, actions);
     card.append(bodyWrap);
 
     if (this.hostReviewEnabled && hostTh) {
@@ -3922,14 +4049,26 @@ export class FileBrowserView {
     extra: Record<string, unknown>,
     opts?: Readonly<{ expectedRevision?: number; opId?: string }>,
   ): Promise<Readonly<{ ok: boolean; status: number; data?: HostReviewMutateResponse }>> {
-    if (!this.activeRealm || !this.activePath || this.reviewMutating) {
+    if (!this.activeRealm || !this.activePath) {
+      return Object.freeze({ ok: false, status: 0 });
+    }
+    if (this.reviewMutating) {
+      const busyMsg = "Another review update is still saving \u2014 try again in a moment.";
+      this.composerShowAlert?.(busyMsg);
+      this.notify(busyMsg);
       return Object.freeze({ ok: false, status: 0 });
     }
     const targetRealm = this.activeRealm;
     const targetPath = this.activePath;
     const targetSeq = this.requestSeq;
     this.reviewMutating = true;
-    const expectedRev = opts?.expectedRevision !== undefined ? opts.expectedRevision : this.hostReviewDoc?.revision;
+    // Only send If-Match on destructive/overwrite actions (revise, delete).
+    // Additive/idempotent actions (create, reply, resolve, reopen) never
+    // conflict with concurrent agent replies!
+    const needsIfMatch = action === "revise" || action === "delete";
+    const expectedRev = needsIfMatch
+      ? (opts?.expectedRevision !== undefined ? opts.expectedRevision : this.hostReviewDoc?.revision)
+      : undefined;
     const res = await this.hostReviewClient.mutate(
       {
         realm: targetRealm,
@@ -3952,14 +4091,20 @@ export class FileBrowserView {
         this.syncActiveReviewNotesFromHost();
         this.refreshReviewSurfaceAndHighlights();
         this.renderReviewTray();
-        this.notify("Review updated elsewhere \u2014 latest threads loaded. Your draft was kept; click Save/Retry to confirm.");
+        const msg = "Review updated elsewhere \u2014 latest threads loaded. Your draft was kept; tap Save to retry.";
+        this.composerShowAlert?.(msg);
+        this.notify(msg);
         return Object.freeze({ ok: false, status: res.status, data: res.data });
       }
       if (res.status === 409) {
-        this.notify("File changed on disk since opened \u2014 reload file before saving a source edit.");
+        const msg = "File changed on disk since opened \u2014 reload file before saving a source edit.";
+        this.composerShowAlert?.(msg);
+        this.notify(msg);
         return Object.freeze({ ok: false, status: res.status, ...(res.data ? { data: res.data } : {}) });
       }
-      this.notify(res.error || "Could not save review update");
+      const errMsg = res.error || "Could not save review update";
+      this.composerShowAlert?.(errMsg);
+      this.notify(errMsg);
       return Object.freeze({ ok: false, status: res.status, ...(res.data ? { data: res.data } : {}) });
     }
     if (res.data?.document) {
@@ -4010,7 +4155,9 @@ export class FileBrowserView {
         ...(opts.suggestion !== undefined ? { suggestion: opts.suggestion } : {}),
       });
       if (!res.persisted || !res.note) {
-        this.notify(this.describeStoreError(res.error));
+        const msg = this.describeStoreError(res.error);
+        this.composerShowAlert?.(msg);
+        this.notify(msg);
         return false;
       }
       this.activeReviewNotes = res.notes;
@@ -4022,7 +4169,9 @@ export class FileBrowserView {
         ...(opts.suggestion !== undefined ? { suggestion: opts.suggestion } : {}),
       });
       if (!res.persisted || !res.note) {
-        this.notify(this.describeStoreError(res.error));
+        const msg = this.describeStoreError(res.error);
+        this.composerShowAlert?.(msg);
+        this.notify(msg);
         return false;
       }
       this.activeReviewNotes = res.notes;
@@ -4265,11 +4414,33 @@ export class FileBrowserView {
           editingNote: note,
         });
       });
-      const delBtn = el("button", "persea-fb__btn persea-fb__review-mini-btn", "\u00d7", this.doc);
+      const delBtn = el("button", "persea-fb__btn persea-fb__review-mini-btn", "Delete", this.doc);
       delBtn.type = "button";
       delBtn.title = "Delete note";
       delBtn.setAttribute("aria-label", `Delete note ${note.id}`);
-      delBtn.addEventListener("click", () => { void this.deleteReviewNote(note.id); });
+      let confirmTrayDel = false;
+      let confirmTrayTimer: ReturnType<typeof setTimeout> | undefined;
+      const resetTrayDel = () => {
+        confirmTrayDel = false;
+        if (confirmTrayTimer !== undefined) {
+          clearTimeout(confirmTrayTimer);
+          confirmTrayTimer = undefined;
+        }
+        delBtn.textContent = "Delete";
+        delBtn.classList.remove("persea-fb__btn--danger");
+      };
+      delBtn.addEventListener("click", () => {
+        if (!confirmTrayDel) {
+          confirmTrayDel = true;
+          delBtn.textContent = "Confirm?";
+          delBtn.classList.add("persea-fb__btn--danger");
+          confirmTrayTimer = setTimeout(resetTrayDel, 4000);
+          return;
+        }
+        resetTrayDel();
+        void this.deleteReviewNote(note.id);
+      });
+      delBtn.addEventListener("blur", resetTrayDel);
       cardBtns.append(editBtn, delBtn);
       cardTop.append(jumpBtn, cardBtns);
       card.append(cardTop);

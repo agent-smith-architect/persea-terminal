@@ -551,10 +551,11 @@ async function main() {
           const noticeRect = notice.getBoundingClientRect();
           notice.hidden = prevNoticeHidden;
           conn.textContent = "Reconnecting to session… (attempt 1)";
-          toast.textContent = "Control taken from another window";
+          toast.textContent = "Applied for this page only; preferences unavailable.";
           toast.hidden = false;
           const connRect = conn.getBoundingClientRect();
           const toastRect = toast.getBoundingClientRect();
+          const toastClipped = toast.scrollWidth > toast.clientWidth + 1;
           toast.hidden = prevToastHidden;
           toast.textContent = prevToastText;
           conn.textContent = prevConnText;
@@ -567,12 +568,13 @@ async function main() {
             connHeight: connRect.height,
             toastTop: toastRect.top,
             toastHeight: toastRect.height,
+            toastClipped,
           };
         });
         assert(overlayBounds && overlayBounds.noticeBottom <= overlayBounds.stageBottom + 1 && overlayBounds.noticeTop >= overlayBounds.stageTop - 1,
           `${shape.name}: failure notice spilled outside row-4 stage bounds: ${JSON.stringify(overlayBounds)}`);
-        assert(overlayBounds.connHeight > 0 && overlayBounds.toastHeight > 0 && overlayBounds.toastTop >= overlayBounds.connBottom - 0.5,
-          `${shape.name}: connection pill and active toast overlapped instead of occupying separate lanes: ${JSON.stringify(overlayBounds)}`);
+        assert(overlayBounds.connHeight > 0 && overlayBounds.toastHeight > 0 && overlayBounds.toastTop >= overlayBounds.connBottom - 0.5 && !overlayBounds.toastClipped,
+          `${shape.name}: connection pill and active toast overlapped or clipped: ${JSON.stringify(overlayBounds)}`);
 
         // 2. Genuine in-sheet layout shift under a held pointer: the press
         // still keeps its release and Keys opens even when the tile moves out
@@ -893,23 +895,27 @@ async function main() {
       if (detailed) {
         await publishPreference({ theme: "default", composer_font_size: 11 });
         await control({ preferencesAvailable: false });
+        const putsBeforeUnavailableZoom = (await snapshot()).counters.preferencesPut;
         await page.locator(".persea-unified-view-disclosure").click();
         await page.locator(".persea-unified-view-popover").waitFor({ state: "visible" });
         await page.getByRole("button", { name: "Zoom in", exact: true }).click();
-        await page.waitForFunction(() => {
-          const node = document.querySelector(".persea-unified-toast");
-          return node instanceof HTMLElement && !node.hidden && /preferences unavailable/.test(node.textContent || "");
-        }, undefined, { timeout: 5_000 });
-        const notice = await page.locator(".persea-unified-toast").evaluate((node) => {
-          const rect = node.getBoundingClientRect();
-          return { text: node.textContent, hidden: node.hidden, width: node.clientWidth, height: node.clientHeight,
-            contentWidth: node.scrollWidth, contentHeight: node.scrollHeight, left: rect.left, right: rect.right };
+        await page.waitForTimeout(650);
+        const afterUnavailableZoom = await snapshot();
+        const zoomLocalState = await page.locator(".persea-unified-terminal").evaluate((node) => {
+          const toast = node.querySelector(".persea-unified-toast");
+          return {
+            fontSource: node.dataset.fontSource,
+            readout: node.querySelector(".persea-unified-view-popover__font-readout")?.textContent || "",
+            toastHidden: toast?.hidden ?? true,
+            toastText: toast?.textContent || "",
+          };
         });
-        assert(!notice.hidden && /preferences unavailable/.test(notice.text)
-          && notice.contentWidth <= notice.width + 1 && notice.contentHeight <= notice.height + 1
-          && notice.left >= 0 && notice.right <= shape.width,
-        `${shape.name}: status notice clips its explanation: ${JSON.stringify(notice)}`);
-        caseEvidence.statusNotice = notice;
+        assert(afterUnavailableZoom.counters.preferencesPut === putsBeforeUnavailableZoom
+          && zoomLocalState.fontSource === "terminal"
+          && /This terminal/.test(zoomLocalState.readout)
+          && (zoomLocalState.toastHidden || !/preferences/i.test(zoomLocalState.toastText)),
+        `${shape.name}: in-terminal zoom should apply locally without server writes or unavailable toast: ${JSON.stringify(zoomLocalState)}`);
+        caseEvidence.statusNotice = zoomLocalState;
         await shot("complete-status-notice");
         await page.locator(".persea-unified-view-disclosure").click();
       }

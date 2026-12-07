@@ -60,6 +60,7 @@ class MemoryStorage {
 // front door's: GET reads it, PUT compares If-Match and bumps the revision.
 function preferenceServer() {
   let revision = 0;
+  let puts = 0;
   let record: { theme: string; font_size: number | null; composer_font_size: number; terminal_position: string } = { theme: "default", font_size: 14, composer_font_size: 13, terminal_position: "top-center" };
   const body = () => JSON.stringify({
     version: 1, theme: record.theme, font_size: record.font_size, composer_font_size: record.composer_font_size,
@@ -67,9 +68,10 @@ function preferenceServer() {
   });
   const headers = () => ({ "Content-Type": "application/json", ETag: `"${revision}"`, "Cache-Control": "no-store" });
   return {
-    read: () => ({ ...record, revision }),
+    read: () => ({ ...record, revision, puts }),
     fetch: async (_input: string, init: RequestInit): Promise<Response> => {
       if ((init.method ?? "GET") === "GET") return new Response(body(), { status: 200, headers: headers() });
+      puts += 1;
       const sent = new Headers(init.headers).get("If-Match");
       if (sent !== `"${revision}"`) return new Response(body(), { status: 412, headers: headers() });
       const patch = JSON.parse(String(init.body)) as { theme: string; font_size: number | null; composer_font_size: number; terminal_position: string };
@@ -94,17 +96,17 @@ let cut = 9n;
 // The boot the product performs: the document-global service is loaded BEFORE
 // the page exists (ui/src/app.ts), so the page's own subscription is the first
 // one the service holds.
-async function mount(): Promise<Mounted> {
+async function mount(opts: { service?: OperatorPreferencesService; server?: ReturnType<typeof preferenceServer>; scope?: string } = {}): Promise<Mounted> {
   const root = document.createElement("div");
   root.className = "preference-intent-root";
   document.body.append(root);
-  const server = preferenceServer();
-  const service = new OperatorPreferencesService({
+  const server = opts.server ?? preferenceServer();
+  const service = opts.service ?? new OperatorPreferencesService({
     fetch: server.fetch,
     csrf: () => "csrf-token",
     storage: new MemoryStorage(),
   });
-  await service.load();
+  if (!opts.service) await service.load();
   const page = new UnifiedTerminalPage({
     root,
     port: { trySend: () => "ACCEPTED", finalize: () => undefined },
@@ -112,6 +114,7 @@ async function mount(): Promise<Mounted> {
     styleNonce: NONCE,
     rememberSource: () => undefined,
     preferences: service,
+    scrollbackScope: opts.scope ?? `intent-scope-${generation + 1}`,
   });
   generation += 1;
   cut += 1n;
@@ -224,35 +227,55 @@ async function themeRejection(): Promise<CaseResult> {
   return { name: "theme_rejection_settles_matching_intent", detail };
 }
 
-async function fontRejection(): Promise<CaseResult> {
-  const mounted = await mount();
-  const sibling = faultySibling(mounted.service, (snapshot) => snapshot.fontSize === 15);
-  const before = unhandled.length;
-  clickZoomIn(mounted);
-  // The debounced save owns the intent for 500 ms before it is submitted.
-  await delay(900);
-  const committed = {
-    live: mounted.shell.dataset.fontBaseline,
-    stored: mounted.server.read().font_size,
-    status: mounted.service.snapshot().status,
-    revision: mounted.service.snapshot().revision,
+async function zoomIsTerminalLocal(): Promise<CaseResult> {
+  window.localStorage.removeItem("persea-terminal.font.sessions.v1");
+  const paneA = await mount({ scope: "local:default:paneA" });
+  const paneB = await mount({ service: paneA.service, server: paneA.server, scope: "local:default:paneB" });
+  const beforePuts = paneA.server.read().puts;
+  clickZoomIn(paneA);
+  await delay(650);
+  const afterZoom = {
+    paneAFont: paneA.shell.dataset.fontBaseline,
+    paneASource: paneA.shell.dataset.fontSource,
+    paneBFont: paneB.shell.dataset.fontBaseline,
+    paneBSource: paneB.shell.dataset.fontSource,
+    putsAfterZoom: paneA.server.read().puts - beforePuts,
+    storedFont: paneA.server.read().font_size,
   };
-  const outcome = await mounted.service.update({ fontSize: 20 });
+  // Changing the Dashboard default updates pane B, while pane A keeps its local zoom.
+  const outcome = await paneA.service.update({ fontSize: 20 });
   await delay(150);
-  const detail = {
-    siblingThrew: sibling.fired(),
-    unhandledRejections: unhandled.slice(before),
-    committedLiveFont: committed.live,
-    committedStoredFont: committed.stored,
-    committedStatus: committed.status,
-    committedRevision: committed.revision,
-    laterOutcome: outcome,
-    laterLiveFont: mounted.shell.dataset.fontBaseline,
-    // a discarded Zoom intent says so on the page.
-    toast: mounted.root.querySelector(".persea-unified-toast")?.textContent ?? "",
+  const afterDefault = {
+    outcome,
+    paneAFont: paneA.shell.dataset.fontBaseline,
+    paneBFont: paneB.shell.dataset.fontBaseline,
   };
-  dismount(mounted);
-  return { name: "font_rejection_settles_matching_intent", detail };
+  // Resetting pane A clears its local override so it rejoins the global default (20).
+  const resetBtn = paneA.root.querySelector(".persea-unified-view-popover__font-reset") as HTMLButtonElement | null;
+  const resetVisibleBefore = Boolean(resetBtn && !resetBtn.hidden);
+  resetBtn?.click();
+  await delay(150);
+  const afterReset = {
+    resetVisibleBefore,
+    resetVisibleAfter: Boolean(resetBtn && !resetBtn.hidden),
+    paneAFont: paneA.shell.dataset.fontBaseline,
+    paneASource: paneA.shell.dataset.fontSource,
+  };
+  // Fit font overrides an explicit default locally without issuing a PUT.
+  const putsBeforeFit = paneA.server.read().puts;
+  const fitBtn = Array.from(paneA.root.querySelectorAll("button")).find((node) => node.textContent === "Fit font");
+  fitBtn?.click();
+  await delay(150);
+  const afterFit = {
+    paneAFont: paneA.shell.dataset.fontBaseline,
+    paneASource: paneA.shell.dataset.fontSource,
+    paneBFont: paneB.shell.dataset.fontBaseline,
+    putsAfterFit: paneA.server.read().puts - putsBeforeFit,
+  };
+  dismount(paneB);
+  dismount(paneA);
+  window.localStorage.removeItem("persea-terminal.font.sessions.v1");
+  return { name: "zoom_is_terminal_local", detail: { afterZoom, afterDefault, afterReset, afterFit } };
 }
 
 // A newer intent must survive an older operation's failure: the identity fence
@@ -328,11 +351,11 @@ function judge(results: readonly CaseResult[]): string[] {
   const failures: string[] = [];
   const byName = new Map(results.map((result) => [result.name, result.detail]));
   const theme = byName.get("theme_rejection_settles_matching_intent")!;
-  const font = byName.get("font_rejection_settles_matching_intent")!;
+  const zoomLocal = byName.get("zoom_is_terminal_local")!;
   const newer = byName.get("newer_theme_intent_survives_older_rejection")!;
   const lifecycle = byName.get("destroy_restores_terminal_controls_presentation")!;
 
-  for (const [name, detail] of [["theme", theme], ["font", font], ["newer", newer]] as const) {
+  for (const [name, detail] of [["theme", theme], ["newer", newer]] as const) {
     if (detail.siblingThrew !== true) failures.push(`${name}: the sibling subscriber never threw; the case proves nothing`);
     if ((detail.unhandledRejections as string[]).length > 0) {
       failures.push(`${name}: the page leaked an unhandled rejection ${JSON.stringify(detail.unhandledRejections)}`);
@@ -349,11 +372,22 @@ function judge(results: readonly CaseResult[]): string[] {
     failures.push(`theme: a retained intent masked the later authoritative publication ${JSON.stringify(theme)}`);
   }
 
-  if (font.committedStoredFont !== 15) failures.push(`font: the debounced write did not commit ${JSON.stringify(font)}`);
-  if (font.committedLiveFont !== "15") failures.push(`font: the committed baseline is not live ${JSON.stringify(font)}`);
-  if (font.committedStatus !== "ready") failures.push(`font: a subscriber fault was reported as a transport failure ${JSON.stringify(font)}`);
-  if (font.laterLiveFont !== "20") failures.push(`font: a retained intent masked the later authoritative publication ${JSON.stringify(font)}`);
-  if (font.toast !== "Zoom could not be saved") failures.push(`font: the rejected Zoom write was silent on the page ${JSON.stringify(font)}`);
+  const az = zoomLocal.afterZoom as Record<string, unknown>;
+  const ad = zoomLocal.afterDefault as Record<string, unknown>;
+  const ar = zoomLocal.afterReset as Record<string, unknown>;
+  const af = zoomLocal.afterFit as Record<string, unknown>;
+  if (az.paneAFont !== "15" || az.paneASource !== "terminal" || az.paneBFont !== "14" || az.paneBSource !== "default" || az.putsAfterZoom !== 0 || az.storedFont !== 14) {
+    failures.push(`zoom_is_terminal_local: zooming pane A leaked to sibling or server ${JSON.stringify(az)}`);
+  }
+  if (ad.paneAFont !== "15" || ad.paneBFont !== "20") {
+    failures.push(`zoom_is_terminal_local: default change did not preserve zoomed pane A while updating pane B ${JSON.stringify(ad)}`);
+  }
+  if (ar.resetVisibleBefore !== true || ar.resetVisibleAfter !== false || ar.paneAFont !== "20" || ar.paneASource !== "default") {
+    failures.push(`zoom_is_terminal_local: Reset did not return pane A to global default ${JSON.stringify(ar)}`);
+  }
+  if (af.paneAFont !== "auto" || af.paneASource !== "terminal" || af.paneBFont !== "20" || af.putsAfterFit !== 0) {
+    failures.push(`zoom_is_terminal_local: Fit font leaked to sibling or server ${JSON.stringify(af)}`);
+  }
 
   if (newer.liveTheme !== "one-dark") failures.push(`newer: the newest theme intent did not survive the older rejection ${JSON.stringify(newer)}`);
   if (newer.storedTheme !== "one-dark") failures.push(`newer: the newest theme intent was not the stored authority ${JSON.stringify(newer)}`);
@@ -385,7 +419,7 @@ window.__preferenceIntentHarness = {
   async run(): Promise<{ cases: CaseResult[]; failures: string[] }> {
     const cases: CaseResult[] = [];
     cases.push(await themeRejection());
-    cases.push(await fontRejection());
+    cases.push(await zoomIsTerminalLocal());
     cases.push(await newerIntentSurvives());
     cases.push(await destroyRestoresPresentation());
     return { cases, failures: judge(cases) };

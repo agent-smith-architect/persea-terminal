@@ -337,9 +337,48 @@ func TestReviewStoreHardeningAndRecoveryRegressions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(diskMD), "persea-review-meta rev=1") || !strings.Contains(string(diskMD), "Check quoting") {
+	if !strings.Contains(string(diskMD), "persea-review-meta rev=1 -->") || !strings.Contains(string(diskMD), "Check quoting") {
 		t.Fatalf("expected healed review.md with rev=1 meta, got:\n%s", string(diskMD))
 	}
+	// 3b. Changing the reviewed source file on disk must NOT cause getDoc to rewrite `.review.md`!
+	// Live disk_state is still returned in memory, and persisted `.json` must NEVER store `disk_state`.
+	mdInfoBefore, err := os.Stat(trickyRes.ReviewMDPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldTime := time.Now().Add(-2 * time.Minute)
+	if err := os.Chtimes(trickyRes.ReviewMDPath, oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
+	mdInfoStamped, err := os.Stat(trickyRes.ReviewMDPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(tricky, []byte("hello world modified\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	afterSrcEdit, code := rs.getDoc(tricky, false)
+	if code != "" {
+		t.Fatalf("getDoc after source edit failed: %q", code)
+	}
+	mdInfoAfter, err := os.Stat(trickyRes.ReviewMDPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !mdInfoAfter.ModTime().Equal(mdInfoStamped.ModTime()) {
+		t.Fatalf("expected zero disk writes to .review.md on GET after source edit (before=%v after=%v)", mdInfoStamped.ModTime(), mdInfoAfter.ModTime())
+	}
+	if !strings.Contains(afterSrcEdit.ReviewMD, afterSrcEdit.CurrentSHA[:16]) {
+		t.Fatalf("expected live ReviewMD response to include fresh current SHA")
+	}
+	rawJSONBytes, err := os.ReadFile(rs.docJSONPath(trickyRes.Document.DocKey))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(rawJSONBytes), `"disk_state"`) {
+		t.Fatalf("canonical JSON must never persist ephemeral disk_state:\n%s", string(rawJSONBytes))
+	}
+	_ = mdInfoBefore
 	_ = healed
 
 	// 4. Malformed embedded doc_key inside JSON is rejected on read and surfaced in listDocs.Errors!
@@ -565,10 +604,21 @@ func TestReviewStorePruneStaleDocs(t *testing.T) {
 		t.Fatalf("expected empty ReviewMDPath after deleting last thread, got %q", delResp.ReviewMDPath)
 	}
 
-	// Within 12h: nothing is pruned yet (idempotent retry window preserved).
+	// Within 12h: nothing is pruned yet (idempotent retry window preserved),
+	// except stale crash-leftover `.tmp-*` files older than 1h.
+	staleTmp := filepath.Join(rs.docsDir, ".tmp-deadbeefcafebabe")
+	if err := os.WriteFile(staleTmp, []byte("partial"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(staleTmp, baseNow, baseNow); err != nil {
+		t.Fatal(err)
+	}
 	curNow = baseNow.Add(12 * time.Hour)
 	if pruned, err := rs.pruneStaleDocs(); err != nil || pruned != 0 {
 		t.Fatalf("expected 0 pruned at 12h, got pruned=%d err=%v", pruned, err)
+	}
+	if _, err := os.Stat(staleTmp); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected aged .tmp-* crash file swept at 12h, got err=%v", err)
 	}
 
 	// At 25h: empty doc is pruned, while open & resolved (<30d) remain!

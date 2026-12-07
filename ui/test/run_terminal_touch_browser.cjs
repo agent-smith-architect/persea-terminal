@@ -479,10 +479,12 @@ async function main() {
           const disclosureStyle = getComputedStyle(disclosureNode);
           const toolbarText = toolbar.textContent || "";
           const geometryStrings = (toolbarText.match(/\d+\s*[×x]\s*\d+/g) || []);
-          const descendants = [...popover.querySelectorAll("button,input,select,label")].filter((node) => node instanceof HTMLElement).map((node) => {
-            const box = node.getBoundingClientRect();
-            return { tag: node.tagName, text: (node.textContent || node.getAttribute("aria-label") || "").trim(), left: box.left, right: box.right, top: box.top, bottom: box.bottom, width: box.width, height: box.height };
-          });
+          const descendants = [...popover.querySelectorAll("button,input,select,label")]
+            .filter((node) => node instanceof HTMLElement && !node.hidden && getComputedStyle(node).display !== "none")
+            .map((node) => {
+              const box = node.getBoundingClientRect();
+              return { tag: node.tagName, text: (node.textContent || node.getAttribute("aria-label") || "").trim(), left: box.left, right: box.right, top: box.top, bottom: box.bottom, width: box.width, height: box.height };
+            });
           // one geometry block — the two refit actions above one
           // form row of Columns, Rows and a single Apply.
           const sizeBlock = document.querySelector(".persea-unified-size[data-surface=view]");

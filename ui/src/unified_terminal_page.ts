@@ -2,7 +2,7 @@ import type { UnifiedViewportInsetSource, InsertTextResult, TakeoverUIState, Uni
 export type { UnifiedViewportInsetSource, InsertTextResult, TakeoverUIState, UnifiedTerminalPageOptions } from "./unified_terminal_options";
 import type { WidthRefitResult, WidthRefitAttempt, PendingWidthRefit, UnifiedGeometryAction, UnifiedGeometryAvailabilityCode, UnifiedGeometryAvailability, UnifiedGeometryAvailabilityInput, GeometryFormView } from "./unified_terminal_geometry_types";
 export type { WidthRefitResult, WidthRefitAttempt, UnifiedGeometryAction, UnifiedGeometryAvailabilityCode, UnifiedGeometryAvailability, UnifiedGeometryAvailabilityInput } from "./unified_terminal_geometry_types";
-import type { CopyToClipsResult, UnifiedPopoverOwner, UnifiedExplainerTopic, ScrollAnchor, FontIntent, InputTraceEntry } from "./unified_terminal_state_types";
+import type { CopyToClipsResult, UnifiedPopoverOwner, UnifiedExplainerTopic, ScrollAnchor, InputTraceEntry } from "./unified_terminal_state_types";
 import { Terminal, type IBuffer, type IBufferRange, type IMarker } from "@xterm/xterm";
 import type { FinalizeCause, PortSendResult } from "./attachment_port";
 import type { AttachmentTransportSink, ReconnectStatus } from "./websocket_attachment_transport";
@@ -18,7 +18,8 @@ import { clipboardIcon } from "./clipboard_icons";
 import "./terminal_menu.css";
 import "./scrollback_control.css";
 import { createScrollbackControl, readScrollbackRows, readTerminalScrollbackRows, saveTerminalScrollbackRows, terminalScrollbackOverride, type ScrollbackRows } from "./scrollback_preferences";
-import { DEFAULT_COMPOSER_FONT_SIZE, type OperatorPreferenceOutcome, type OperatorPreferenceSnapshot, type OperatorPreferenceSubscription } from "./operator_preferences";
+import { clampTerminalFontPx, readTerminalFontOverride, resolveTerminalFont, saveTerminalFontOverride, terminalFontOverrideDiffersFromDefault, type TerminalFontOverride } from "./terminal_font_preferences";
+import { DEFAULT_COMPOSER_FONT_SIZE, type OperatorPreferenceSnapshot, type OperatorPreferenceSubscription } from "./operator_preferences";
 import { boundedFetch } from "./bounded_fetch";
 import { parseDashboardFavorites } from "./dashboard_favorites";
 import { commitFocusClaim, pointerRuleClaims, type CommitFocusContext, type CommitFocusPolicy } from "./unified_focus_claim";
@@ -744,13 +745,13 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   // value is a custom property on the shell, so the stylesheet owns every face
   // rule and this page owns only the number.
   private composerFontPreference = DEFAULT_COMPOSER_FONT_SIZE;
-  // The font preference this page currently honours: an explicit size that
-  // overrides auto-fit on every load, reattach and resize, or `null` for auto,
-  // where the viewport decides.
-  private fontPreference: number | null = null;
-  private fontIntentID = 0;
-  private fontIntent?: FontIntent;
-  private fontSaveTimer?: ReturnType<typeof setTimeout>;
+  // Global default terminal font size from Dashboard Appearance (`null` = auto-fit).
+  private defaultFont: number | null = null;
+  // Optional per-terminal, per-device font override set via this terminal's View
+  // popover (Zoom in/out/Fit font). Never writes to the global server record.
+  private fontOverride: TerminalFontOverride | null = null;
+  private fontReadout!: HTMLElement;
+  private fontResetButton!: HTMLButtonElement;
   // Transient, non-blocking notices ("Control taken from another window").
   private readonly toast: HTMLElement;
   private toastTimer?: ReturnType<typeof setTimeout>;
@@ -790,7 +791,8 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     const initialPreferences = options.preferences?.snapshot();
     const initialTheme = unifiedTheme(initialPreferences?.preferences.theme ?? "default");
     this.activeThemeID = initialTheme.id;
-    this.fontPreference = initialPreferences?.preferences.fontSize ?? null;
+    this.defaultFont = initialPreferences?.preferences.fontSize ?? null;
+    this.fontOverride = readTerminalFontOverride(this.scrollbackScope);
     this.composerFontPreference = initialPreferences?.preferences.composerFontSize ?? DEFAULT_COMPOSER_FONT_SIZE;
     this.terminalPosition = initialPreferences?.preferences.terminalPosition ?? DEFAULT_TERMINAL_POSITION;
     const shell = document.createElement("section");
@@ -798,7 +800,8 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     shell.dataset.capabilityMode = options.capabilityMode;
     shell.dataset.theme = initialTheme.id;
     shell.dataset.terminalPosition = this.terminalPosition;
-    shell.dataset.fontBaseline = fontBaselineAttribute(this.fontPreference);
+    shell.dataset.fontBaseline = fontBaselineAttribute(this.effectiveFont());
+    shell.dataset.fontSource = this.fontOverride !== null ? "terminal" : "default";
     shell.style.setProperty("--persea-composer-font-size", `${this.composerFontPreference}px`);
     shell.dataset.composerFont = String(this.composerFontPreference);
     // The toolbar is a control row, and a control row never scrolls. Its
@@ -946,6 +949,19 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     zoomIn.setAttribute("aria-label", "Zoom in");
     zoomIn.title = "Zoom in";
     viewZoom.append(zoomOut, fit, zoomIn);
+    const viewFontMeta = document.createElement("div");
+    viewFontMeta.className = "persea-unified-view-popover__font-meta";
+    const fontReadout = document.createElement("span");
+    fontReadout.className = "persea-unified-view-popover__font-readout";
+    fontReadout.setAttribute("aria-live", "polite");
+    const fontResetButton = document.createElement("button");
+    fontResetButton.type = "button";
+    fontResetButton.className = "persea-unified-view-popover__font-reset";
+    fontResetButton.textContent = "Reset";
+    fontResetButton.hidden = true;
+    viewFontMeta.append(fontReadout, fontResetButton);
+    this.fontReadout = fontReadout;
+    this.fontResetButton = fontResetButton;
     const geometryReadout = document.createElement("button");
     geometryReadout.type = "button";
     geometryReadout.className = "persea-unified-geometry persea-unified-view-disclosure";
@@ -1076,7 +1092,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     // Theme remains on the dashboard, and the composer face now lives in the
     // composer header. This popover keeps what is about THIS terminal's view —
     // zoom and size.
-    viewPopover.append(viewZoom, viewSize);
+    viewPopover.append(viewZoom, viewFontMeta, viewSize);
     if (options.capabilityMode === "observe") {
       composerToggle.hidden = true;
       const modeBadge = document.createElement("span");
@@ -1811,7 +1827,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       scrollback: this.scrollbackRows,
       convertEol: false,
       fontFamily: "ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace",
-      fontSize: this.fontPreference ?? UNIFIED_SEED_FONT_SIZE,
+      fontSize: this.effectiveFont() ?? UNIFIED_SEED_FONT_SIZE,
       theme: initialTheme.xterm,
       linkHandler: {
         allowNonHttpProtocols: true,
@@ -2500,7 +2516,9 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       bindGenerationFencedClickActivation(zoomOut, () => this.setFontSize(this.renderedFontSize() - 1), () => !this.closed, () => this.keyInteractionGeneration),
       bindGenerationFencedClickActivation(zoomIn, () => this.setFontSize(this.renderedFontSize() + 1), () => !this.closed, () => this.keyInteractionGeneration),
       bindGenerationFencedClickActivation(fit, () => this.requestAutoFont(), () => !this.closed, () => this.keyInteractionGeneration),
+      bindGenerationFencedClickActivation(fontResetButton, () => this.resetFontToDefault(), () => !this.closed, () => this.keyInteractionGeneration),
     );
+    this.syncFontPresentation();
     // These top-row controls share one tap/long-press recognizer. The committed
     // geometry is the sole view disclosure; opening it is presentation only.
     this.cleanupListeners.push(
@@ -2718,17 +2736,13 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     if (this.closed) return;
     this.applyTheme(snapshot.preferences.theme);
     this.applyTerminalPosition(snapshot.preferences.terminalPosition);
-    // A pending intent is authority even when its value is `null`: the operator
-    // asked for auto and the record has not caught up yet. `??` would read that
-    // as "no intent" and let the stale stored number win.
-    const fontPreference = this.fontIntent !== undefined ? this.fontIntent.value : snapshot.preferences.fontSize;
-    if (this.fontPreference !== fontPreference) {
-      this.fontPreference = fontPreference;
-      this.shell.dataset.fontBaseline = fontBaselineAttribute(fontPreference);
-      // Explicit overrides the fit; auto hands the decision back to the
-      // viewport, which is what a fresh fit computes.
-      if (fontPreference === null) this.autoFitFont();
-      else this.applyFontSize(fontPreference, this.captureAnchor());
+    const prevEffective = this.effectiveFont();
+    this.defaultFont = snapshot.preferences.fontSize;
+    const nextEffective = this.effectiveFont();
+    this.syncFontPresentation();
+    if (this.fontOverride === null && prevEffective !== nextEffective) {
+      if (nextEffective === null) this.autoFitFont();
+      else this.applyFontSize(nextEffective, this.captureAnchor());
     }
     this.applyComposerFontSize(snapshot.preferences.composerFontSize);
   }
@@ -5395,6 +5409,14 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.fitWidthChipDismissedKey = "";
     this.fitWidthChip.hidden = true;
     this.applyScrollbackRows(value.historyRows ?? readTerminalScrollbackRows(this.scrollbackScope));
+    const prevEffectiveFont = this.effectiveFont();
+    this.fontOverride = readTerminalFontOverride(this.scrollbackScope);
+    const nextEffectiveFont = this.effectiveFont();
+    this.syncFontPresentation();
+    if (prevEffectiveFont !== nextEffectiveFont) {
+      if (nextEffectiveFont === null) this.autoFitFont();
+      else this.applyFontSize(nextEffectiveFont, this.captureAnchor());
+    }
     // The transcript has just been cleared and the new session has not
     // committed anything yet, so the viewport is blank. Restore the same
     // honest loading surface a first attach shows — named for the session
@@ -5519,9 +5541,6 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.clipboardPanel?.dispose();
     this.preferenceSubscription?.dispose();
     this.preferenceSubscription = undefined;
-    if (this.fontSaveTimer !== undefined) clearTimeout(this.fontSaveTimer);
-    this.fontSaveTimer = undefined;
-    this.fontIntent = undefined;
     for (const feedback of this.copyFeedback.values()) feedback.dispose();
     this.copyFeedback.clear();
     this.copyAnnouncementAttempts.clear();
@@ -7788,109 +7807,88 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     return captured;
   }
 
-  // The resize path. An explicit preference is not a starting point the
-  // viewport may overrule, so a box change only re-anchors; auto refits.
+  private effectiveFont(): number | null {
+    return resolveTerminalFont(this.fontOverride, this.defaultFont);
+  }
+
+  private syncFontPresentation(): void {
+    const effective = this.effectiveFont();
+    this.shell.dataset.fontBaseline = fontBaselineAttribute(effective);
+    this.shell.dataset.fontSource = this.fontOverride !== null ? "terminal" : "default";
+    if (!this.fontReadout || !this.fontResetButton) return;
+    const sizeText = effective === null
+      ? (this.terminal ? `${Math.round(this.renderedFontSize())} px (Auto)` : "Auto")
+      : `${effective} px`;
+    const scopeText = this.fontOverride !== null ? "This terminal" : "Default";
+    this.fontReadout.textContent = `${sizeText} \u00b7 ${scopeText}`;
+    const showReset = terminalFontOverrideDiffersFromDefault(this.fontOverride, this.defaultFont);
+    this.fontResetButton.hidden = !showReset;
+    if (showReset) {
+      const defLabel = this.defaultFont === null ? "Auto" : `${this.defaultFont} px`;
+      this.fontResetButton.title = `Reset to default (${defLabel})`;
+      this.fontResetButton.setAttribute("aria-label", `Reset to default (${defLabel})`);
+    }
+  }
+
+  // The resize path. An explicit font size is not a starting point the viewport
+  // may overrule, so a box change only re-anchors; auto refits.
   private autoFitFont(): void {
     if (this.closed || !this.presented || !this.prepared) return;
     if (this.fitting) {
       this.scheduleAutoFitFont();
       return;
     }
-    if (this.fontPreference !== null) {
+    const effective = this.effectiveFont();
+    if (effective !== null) {
       if (this.viewport.clientWidth <= 0 || this.viewport.clientHeight <= 0) {
         this.scheduleAutoFitFont();
         return;
       }
-      this.applyFontSize(this.fontPreference, this.captureResizeAnchor());
+      this.applyFontSize(effective, this.captureResizeAnchor());
       return;
     }
     this.fitFont();
   }
 
-  // The "Fit font" control: back to auto, and stored as auto. Storing the
-  // fitted *number* instead would make the preference viewport-derived — a
-  // phone would pin 9px onto the same operator's desktop — and would leave no
-  // way back from an explicit zoom.
+  // The "Fit font" control: auto-fits THIS terminal only (never alters global
+  // defaults or other panes). When the global default is already Auto, clears
+  // the local override so the pane continues following future default changes.
   private requestAutoFont(): void {
     if (this.autoFitFrame !== undefined) {
       cancelAnimationFrame(this.autoFitFrame);
       this.autoFitFrame = undefined;
     }
-    this.fontPreference = null;
-    this.shell.dataset.fontBaseline = fontBaselineAttribute(null);
+    this.fontOverride = this.defaultFont === null ? null : Object.freeze({ mode: "auto" });
+    saveTerminalFontOverride(this.scrollbackScope, this.fontOverride);
+    this.syncFontPresentation();
     this.autoFitFont();
-    this.storeFontPreference(null);
   }
 
+  // Zoom in / Zoom out: adjusts font size for THIS terminal on THIS device
+  // only. Never mutates OperatorPreferencesService or sibling panes.
   private setFontSize(value: number): void {
     if (this.autoFitFrame !== undefined) {
       cancelAnimationFrame(this.autoFitFrame);
       this.autoFitFrame = undefined;
     }
-    const next = Math.max(9, Math.min(24, Math.round(value)));
-    this.fontPreference = next;
-    this.shell.dataset.fontBaseline = fontBaselineAttribute(next);
+    const next = clampTerminalFontPx(value);
+    this.fontOverride = Object.freeze({ mode: "px", px: next });
+    saveTerminalFontOverride(this.scrollbackScope, this.fontOverride);
+    this.syncFontPresentation();
     this.applyFontSize(next, this.captureAnchor());
-    this.storeFontPreference(next);
   }
 
-  // One debounced write per font decision, carrying the exact value it intends
-  // (preferences R1 point 1). The identity fence and the settle/discard pair are
-  // unchanged: only the value's type widened.
-  private storeFontPreference(value: number | null): void {
-    if (this.fontSaveTimer !== undefined) clearTimeout(this.fontSaveTimer);
-    const preferences = this.options.preferences;
-    if (preferences === undefined) {
-      this.fontSaveTimer = undefined;
-      this.fontIntent = undefined;
-      return;
+  // Clears this terminal's local zoom override so it follows the global default.
+  private resetFontToDefault(): void {
+    if (this.autoFitFrame !== undefined) {
+      cancelAnimationFrame(this.autoFitFrame);
+      this.autoFitFrame = undefined;
     }
-    const intent = Object.freeze({ id: ++this.fontIntentID, value });
-    this.fontIntent = intent;
-    const timer = setTimeout(() => {
-      if (this.fontSaveTimer === timer) this.fontSaveTimer = undefined;
-      if (this.closed || this.fontIntent?.id !== intent.id) return;
-      void preferences.update({ fontSize: intent.value }).then(
-        (outcome) => this.settleFontIntent(intent, outcome),
-        () => this.discardFontIntent(intent),
-      );
-    }, 500);
-    this.fontSaveTimer = timer;
-  }
-
-  private settleFontIntent(intent: FontIntent, outcome: OperatorPreferenceOutcome): void {
-    if (this.closed || this.fontIntent?.id !== intent.id) return;
-    this.fontIntent = undefined;
-    // Saved and unavailable writes publish the exact attempted value. A CAS
-    // conflict publishes server authority instead. Reconcile only after this
-    // matching intent is no longer allowed to mask that outcome.
-    this.applyPreferences(this.options.preferences!.snapshot());
-    // a Zoom that did not persist says so where the operator zoomed
-    // (the bounded toast); the dashboard card reports the store, never this
-    // page's write. Only the matching intent's settlement speaks — an older
-    // operation that lost to a newer Zoom is silent, its value never shown.
-    if (outcome === "unavailable") this.showToast("Zoom applied for this page only — preferences unavailable");
-    else if (outcome === "conflict") this.showToast("Zoom not saved — changed on another device");
-    else if (outcome === "refused") this.showToast("Zoom could not be saved");
-  }
-
-  // The preference service publishes its record synchronously and only then
-  // resolves the operation, so an update() rejection means a subscriber threw
-  // out of a publication this page has already been given. The write itself is
-  // settled either way: this intent must stop masking the service's snapshot,
-  // exactly as fulfilment would, or it stays the page's live authority for the
-  // rest of the document's life and hides every later authoritative
-  // publication. The identity fence is the same one the fulfilled path uses,
-  // so a newer intent is never discarded by an older operation's failure, and
-  // handling the rejection here is what keeps the void call from leaking an
-  // unhandled rejection.
-  private discardFontIntent(intent: FontIntent): void {
-    if (this.closed || this.fontIntent?.id !== intent.id) return;
-    this.fontIntent = undefined;
-    this.applyPreferences(this.options.preferences!.snapshot());
-    // the settled record is on screen, but the write's outcome is
-    // unknown to this page — say so rather than nothing.
-    this.showToast("Zoom could not be saved");
+    this.fontOverride = null;
+    saveTerminalFontOverride(this.scrollbackScope, null);
+    this.syncFontPresentation();
+    if (this.defaultFont === null) this.autoFitFont();
+    else this.applyFontSize(this.defaultFont, this.captureAnchor());
   }
 
   private applyFontSize(value: number, anchor: ScrollAnchor): void {
@@ -7900,9 +7898,11 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
         this.terminal.options.fontSize = value;
         this.needsRendererRefresh = true;
       }
+      this.syncFontPresentation();
       return;
     }
     if (Math.abs((this.terminal.options.fontSize ?? UNIFIED_SEED_FONT_SIZE) - value) < 0.01) {
+      this.syncFontPresentation();
       this.syncNativeScroll(anchor.following, anchor);
       return;
     }
@@ -7915,6 +7915,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     const replaying = this.replaying;
     const epoch = this.presentationEpoch;
     this.terminal.options.fontSize = value;
+    this.syncFontPresentation();
     this.fontSizeFrame = requestAnimationFrame(() => {
       this.fontSizeFrame = undefined;
       if (this.closed) return;

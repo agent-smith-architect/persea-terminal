@@ -721,25 +721,26 @@ async function main() {
 
       const putsBeforeZoom = autoServer.counters.preferencesPut;
       await viewControl(direction).click();
-      const zoomSaved = await waitSnapshot((value) => value.counters.preferencesPut === putsBeforeZoom + 1, 8_000);
-      assert(zoomSaved, "the zoom never reached the preference record");
+      await delay(650);
+      const zoomServer = await snapshot();
+      assert(zoomServer.counters.preferencesPut === putsBeforeZoom, `in-terminal zoom must not write global server preferences: ${JSON.stringify(zoomServer.counters)}`);
       const zoomState = await fontState();
       assert(zoomState.rendered === stepped, `${direction} did not step one pixel from the rendered size: ${JSON.stringify({ autoState, zoomState, stepped, direction })}`);
-      assert(zoomState.preference === String(stepped), `${direction} did not become the explicit preference: ${JSON.stringify({ zoomState, direction })}`);
-      assert(zoomSaved.preferences.font_size === stepped, `the zoom was not stored as an explicit size: ${JSON.stringify(zoomSaved.preferences)}`);
+      assert(zoomState.preference === String(stepped), `${direction} did not become the local terminal size: ${JSON.stringify({ zoomState, direction })}`);
+      assert(zoomServer.preferences.font_size === null, `in-terminal zoom mutated the global default font_size: ${JSON.stringify(zoomServer.preferences)}`);
 
       await reload();
       const reloadedState = await fontState();
       assert(reloadedState.rendered === stepped && reloadedState.preference === String(stepped),
-        `an explicit size did not override the fit after a reload: ${JSON.stringify({ reloadedState, stepped })}`);
+        `an explicit local terminal size did not survive a reload on this device: ${JSON.stringify({ reloadedState, stepped })}`);
 
       await openF1View();
       const putsBeforeFit = (await snapshot()).counters.preferencesPut;
       await viewControl("Fit font").click();
-      const fitSaved = await waitSnapshot((value) => value.counters.preferencesPut === putsBeforeFit + 1, 8_000);
-      assert(fitSaved, "Fit font never reached the preference record");
-      assert(fitSaved.preferences.font_size === null, `Fit font stored a number instead of auto: ${JSON.stringify(fitSaved.preferences)}`);
-      await delay(400);
+      await delay(650);
+      const fitServer = await snapshot();
+      assert(fitServer.counters.preferencesPut === putsBeforeFit, `Fit font must not write global server preferences: ${JSON.stringify(fitServer.counters)}`);
+      assert(fitServer.preferences.font_size === null, `Fit font mutated global default font_size: ${JSON.stringify(fitServer.preferences)}`);
       const fitState = await fontState();
       assert(fitState.preference === "auto", `Fit font did not restore auto-fit: ${JSON.stringify(fitState)}`);
 
@@ -754,7 +755,7 @@ async function main() {
       assert(Math.abs(reloadedAuto.rendered - fitState.rendered) <= 0.05,
         `the reloaded open-sheet page did not fit to the same size: ${JSON.stringify({ reloadedAuto, fitState })}`);
       const f1Server = await snapshot();
-      assert(f1Server.counters.preferencesPut === putsBeforeFit + 1, `the font tri-state wrote unexpected extra PUTs: ${f1Server.counters.preferencesPut}`);
+      assert(f1Server.counters.preferencesPut === putsBeforeZoom, `per-terminal font actions wrote unexpected server PUTs: ${f1Server.counters.preferencesPut}`);
       assert(f1.scenarioErrors.length === 0, `font tri-state browser errors ${JSON.stringify(f1.scenarioErrors)}`);
       evidence.timelines.push({ phase: "workspace_access-f1-font-tristate", autoState, zoomState, reloadedState, fitState, reloadedAuto, stepped, direction, server: f1Server });
       phase("workspace_access-f1-font-tristate");
