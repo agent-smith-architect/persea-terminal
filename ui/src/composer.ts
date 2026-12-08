@@ -269,6 +269,7 @@ export class Composer {
   private lastRestoreDroppedImages = false;
   private restoredWithoutImages = false;
   private replacedDraftUndo = "";
+  private lastRestoreStashedDraft = "";
   private historyOpen = false;
   private mutatingHistory = false;
   private historyFilter: ComposerHistoryFilter = "session";
@@ -672,6 +673,7 @@ export class Composer {
     this.textarea.style.height = "";
     this.lastRestore = "";
     this.replacedDraftUndo = "";
+    this.lastRestoreStashedDraft = "";
     this.lastRestoreDroppedImages = false;
     this.restoredWithoutImages = false;
     this.pendingInsert = undefined;
@@ -1154,6 +1156,7 @@ export class Composer {
     }
     this.lastRestore = "";
     this.replacedDraftUndo = "";
+    this.lastRestoreStashedDraft = "";
     this.lastRestoreDroppedImages = false;
     this.restoredWithoutImages = false;
     this.lastSentTextLength = Array.from(pending.text).length;
@@ -1191,6 +1194,7 @@ export class Composer {
       // a previously replaced unsent draft that was never inserted.
       this.lastRestore = pending.stashedDraft;
       this.replacedDraftUndo = "";
+      this.lastRestoreStashedDraft = "";
       this.lastRestoreDroppedImages = false;
       if (pending.text.trim().length > 0 && pending.scope.length > 0) {
         this.mutatingHistory = true;
@@ -1224,12 +1228,15 @@ export class Composer {
     const untouched = this.contentState === "sent" && this.text().length === 0 && this.attachments.length === 0;
     if (delivery === "not_written" && untouched) {
       this.setText(pending.text);
+      this.replacedDraftUndo = pending.stashedDraft;
+      this.lastRestoreStashedDraft = "";
       this.restoredWithoutImages = pending.images > 0;
       this.contentState = "draft";
       this.scheduleStoredDraft();
       this.deliveryNotice = "Not inserted \u2014 nothing reached the terminal. Your text is back.";
     } else {
       this.lastRestore = pending.text;
+      this.lastRestoreStashedDraft = pending.stashedDraft;
       this.lastRestoreDroppedImages = pending.images > 0;
       this.deliveryNotice = delivery === "not_written"
         ? "Not inserted \u2014 nothing reached the terminal. Restore brings the text back."
@@ -1288,8 +1295,10 @@ export class Composer {
     this.restoreButton.title = restoreLabel;
     const historyCounts = countComposerHistory(this.currentScope);
     const showHistory = historyCounts.all > 0 && this.pendingInsert === undefined && this.contentState !== "sent";
+    const historyToggleHadFocus = !showHistory && document.activeElement === this.historyButton;
     this.historyButton.hidden = !showHistory;
     if (!showHistory && this.historyOpen) this.setHistoryOpen(false);
+    if (historyToggleHadFocus && this.openState) this.restoreTextareaFocus();
     const hasClearable = text.length > 0 || this.attachments.length > 0;
     this.clearButton.hidden = !hasClearable || this.pendingInsert !== undefined;
     this.clearButton.disabled = !hasClearable || this.pendingInsert !== undefined;
@@ -1806,6 +1815,7 @@ export class Composer {
     // (the history prompt itself remains in History).
     this.lastRestore = this.replacedDraftUndo.length > 0 ? this.replacedDraftUndo : this.text();
     this.replacedDraftUndo = "";
+    this.lastRestoreStashedDraft = "";
     this.lastRestoreDroppedImages = this.attachments.length > 0;
     this.restoredWithoutImages = false;
     this.deliveryNotice = "";
@@ -1846,6 +1856,8 @@ export class Composer {
     if (this.text().length > 0 || this.lastRestore.length === 0) return;
     this.resetHistoryBrowse();
     this.setText(this.lastRestore);
+    this.replacedDraftUndo = this.lastRestoreStashedDraft;
+    this.lastRestoreStashedDraft = "";
     this.restoredWithoutImages = this.lastRestoreDroppedImages;
     this.deliveryNotice = "";
     this.contentState = "draft";
@@ -1948,7 +1960,6 @@ export class Composer {
   }
 
   private applyHistoryBrowseText(text: string): void {
-    this.replacedDraftUndo = "";
     this.deliveryNotice = "";
     this.restoredWithoutImages = false;
     this.setText(text);
@@ -2005,7 +2016,11 @@ export class Composer {
     for (const cleanup of this.historyActivationCleanups.splice(0)) cleanup();
     this.historyList.replaceChildren();
     if (focusInsidePopover && this.openState) {
-      if (!this.historyButton.hidden) this.historyButton.focus({ preventScroll: true });
+      const canFocusToggle = !this.historyButton.hidden
+        && countComposerHistory(this.currentScope).all > 0
+        && this.pendingInsert === undefined
+        && this.contentState !== "sent";
+      if (canFocusToggle) this.historyButton.focus({ preventScroll: true });
       else this.restoreTextareaFocus();
     }
   }
@@ -2124,7 +2139,7 @@ export class Composer {
     const metaInfo = document.createElement("span");
     metaInfo.textContent = formatComposerHistoryMeta(entry, nowMs);
     meta.append(metaInfo);
-    if (this.historyFilter === "all" && currentScope !== "" && entry.scope !== currentScope) {
+    if (this.historyFilter === "all" && entry.scope !== currentScope) {
       const badge = document.createElement("span");
       badge.className = "attachment-page__composer-history-badge";
       badge.textContent = "Other session";

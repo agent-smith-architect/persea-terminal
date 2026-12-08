@@ -793,6 +793,15 @@ async function composerHistory(browser, origin) {
   await composer.type(" --edited");
   assert((await state()).composer.draft === "first prompt --edited" && (await page.locator(".attachment-page__composer-restore").isVisible()),
     "editing a history-loaded prompt lost Undo for original unsent draft");
+  // If inserting the recalled prompt fails (input_refused), BOTH the recalled
+  // text AND Undo for the original unsent draft must survive.
+  await insert();
+  await until("recalled refused Insert pending", async () => (await state()).composer.status.startsWith("Inserting"));
+  await call("refuse", "input_refused");
+  assert((await state()).composer.draft === "first prompt --edited"
+    && (await page.locator(".attachment-page__composer-restore").isVisible())
+    && (await page.locator(".attachment-page__composer-restore").textContent()) === "Undo",
+  "refused Insert of recalled prompt lost Undo for original unsent draft");
   // Insert the edited recalled prompt; once confirmed written, reopening
   // Composer must still offer Restore for the never-inserted original draft!
   await insert();
@@ -921,13 +930,17 @@ async function composerHistory(browser, origin) {
 
   await page.locator('[data-history-filter="all"]').click();
   assert((await clearBtn.textContent()) === "Clear all", "All tab clear button must be labeled Clear all");
-  await clearBtn.click();
+  await clearBtn.focus();
+  await page.keyboard.press("Enter");
   assert((await clearBtn.getAttribute("data-confirm")) === "true" && (await clearBtn.textContent()) === "Clear all?",
     "All tab armed clear button must ask Clear all?");
   await page.waitForTimeout(430);
-  await clearBtn.click();
+  await page.keyboard.press("Enter");
   assert(!(await popover.isVisible()) && !(await historyBtn.isVisible()),
     "clearing all history must close popover and hide toggle button");
+  const focusAfterClearAll = await page.evaluate(() => document.activeElement?.className ?? "");
+  assert(focusAfterClearAll.includes("attachment-page__composer-textarea"),
+    `keyboard Clear all? left focus off textarea: ${JSON.stringify(focusAfterClearAll)}`);
   checked.push("keyboard focus, dblclick guard & 2-tap clear");
 
   // 10. Desktop ↑/↓ cycling through session history (including multiline) and exiting on edit / ArrowLeft.
