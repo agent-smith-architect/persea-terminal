@@ -1,3 +1,4 @@
+import { clipboardIcon } from "./clipboard_icons";
 import {
   ATTACHMENT_LIMIT_REASON,
   ImageStagingError,
@@ -17,6 +18,19 @@ import {
   type ComposerStagedImage,
 } from "./composer_attachments";
 import {
+  COMPOSER_HISTORY_STORAGE_KEY,
+  clearComposerHistory,
+  countComposerHistory,
+  formatComposerHistoryMeta,
+  formatComposerHistoryPreview,
+  listComposerHistory,
+  recordComposerHistory,
+  removeComposerHistoryEntry,
+  subscribeComposerHistory,
+  type ComposerHistoryEntry,
+  type ComposerHistoryFilter,
+} from "./composer_history";
+import {
   formatComposerInsertSummary,
   readComposerSessionOpen,
   saveComposerSessionOpen,
@@ -26,7 +40,8 @@ import type { InputDelivery } from "./input_results";
 import { bindKeyboardPreservingActivation } from "./keyboard_preserving_button";
 import { DEFAULT_COMPOSER_FONT_SIZE } from "./operator_preferences";
 import type { ComposerDensity, ComposerMode, ComposerPanelSize, PreferencesV1 } from "./preferences";
-import { bindGenerationFencedClickActivation } from "./tap_activation";
+import { bindGenerationFencedClickActivation, bindTapActivation } from "./tap_activation";
+import { copyTextDeviceLocal } from "./terminal_links_ui";
 
 // SENT: the connection took the text; the delivery callback says later what
 // became of it. NOT_SENT: it did not, and the draft is kept. TOO_LARGE: the
@@ -117,6 +132,7 @@ const MAX_COMPOSER_INPUT_BYTES = 262_144;
 const MAX_STORED_BYTES = 128 * 1024;
 const MAX_STORED_AGE_MS = 24 * 60 * 60 * 1000;
 const SAVE_DEBOUNCE_MS = 400;
+const HISTORY_CLEAR_ARM_GUARD_MS = 400;
 const SMART_PUNCTUATION = /[\u2014\u2013\u201c\u201d\u2018\u2019]/;
 const SMART_PUNCTUATION_GLOBAL = /[\u2014\u2013\u201c\u201d\u2018\u2019]/g;
 
@@ -176,6 +192,16 @@ export class Composer {
 
   private readonly headerLabel: HTMLSpanElement;
   private readonly closeButton: HTMLButtonElement;
+  private readonly historyButton: HTMLButtonElement;
+  private readonly historyPopover: HTMLDivElement;
+  private readonly historySessionTab: HTMLButtonElement;
+  private readonly historySessionCount: HTMLSpanElement;
+  private readonly historyAllTab: HTMLButtonElement;
+  private readonly historyAllCount: HTMLSpanElement;
+  private readonly historyClearButton: HTMLButtonElement;
+  private readonly historyCloseButton: HTMLButtonElement;
+  private readonly historyList: HTMLUListElement;
+  private readonly historyEmpty: HTMLDivElement;
   private readonly grip: HTMLDivElement;
   private readonly status: HTMLOutputElement;
   private readonly fixButton: HTMLButtonElement;
@@ -237,11 +263,23 @@ export class Composer {
   // While it waits, Insert and Restore are held back, so the same text cannot
   // go twice; a rescope abandons it. The notice says what happened to an
   // Insert that did not, or may not, have reached the terminal.
-  private pendingInsert: Readonly<{ text: string; images: number }> | undefined;
+  private pendingInsert: Readonly<{ text: string; images: number; scope: string; stashedDraft: string }> | undefined;
   private delivery: "pending" | "written" | "failed" = "written";
   private deliveryNotice = "";
   private lastRestoreDroppedImages = false;
   private restoredWithoutImages = false;
+  private replacedDraftUndo = "";
+  private historyOpen = false;
+  private mutatingHistory = false;
+  private historyFilter: ComposerHistoryFilter = "session";
+  private historyClearArmed = false;
+  private historyClearArmedAt = 0;
+  private historyClearConfirmTimer: number | undefined;
+  private historyCopiedId: string | undefined;
+  private historyCopyResetTimer: number | undefined;
+  private historyBrowseIndex = -1;
+  private historyBrowseEntries: readonly ComposerHistoryEntry[] = [];
+  private historyBrowseStash = "";
   private attachmentUploads = 0;
   private attachmentFailures = 0;
   private attachmentBytesTotal = 0;
@@ -251,6 +289,8 @@ export class Composer {
   private readonly focusScrollListeners = new Set<(event: ComposerFocusScrollEvent) => void>();
   private readonly activationCleanups: Array<() => void> = [];
   private readonly renderedActivationCleanups: Array<() => void> = [];
+  private readonly historyActivationCleanups: Array<() => void> = [];
+  private readonly unsubscribeHistory: () => void;
   private fontSize: number;
 
   constructor(private readonly options: ComposerOptions) {
@@ -261,6 +301,7 @@ export class Composer {
     const panelId = `persea-composer-${serial}`;
     const labelId = `${panelId}-label`;
     const statusId = `${panelId}-status`;
+    const historyId = `${panelId}-history`;
     this.symbolic = options.symbolicChrome === true;
     this.fontSize = options.initialComposerFontSize ?? DEFAULT_COMPOSER_FONT_SIZE;
     this.stageImage = options.stageImage;
@@ -297,8 +338,122 @@ export class Composer {
     // reaching back to the top toolbar.
     this.closeButton = this.button("\u00d7", "Hide composer — draft stays here", this.onClose, options.refocusTerminal);
     this.closeButton.classList.add("attachment-page__composer-close");
-    headerActions.append(this.closeButton);
+    this.historyButton = document.createElement("button");
+    this.historyButton.type = "button";
+    this.historyButton.className = "attachment-page__button attachment-page__composer-history-toggle";
+    this.historyButton.append(clipboardIcon("history"));
+    this.historyButton.setAttribute("aria-label", "Recent prompts");
+    this.historyButton.title = "Recent prompts (\u2191 when empty)";
+    this.historyButton.setAttribute("aria-haspopup", "dialog");
+    this.historyButton.setAttribute("aria-controls", historyId);
+    this.historyButton.setAttribute("aria-expanded", "false");
+    this.historyButton.hidden = true;
+    this.activationCleanups.push(bindTapActivation(
+      this.historyButton,
+      (event) => this.onHistoryToggle(event),
+      () => undefined,
+      () => !this.destroyed,
+      this.options.interactionGeneration,
+    ));
+    headerActions.append(this.closeButton, this.historyButton);
     header.append(this.headerLabel, headerActions);
+
+    // Floating recent-prompts popover mounted as a sibling of this.panel inside
+    // options.dock so panel overflow: hidden never clips it and opening it
+    // causes zero ResizeObserver/terminal reflow.
+    this.historyPopover = document.createElement("div");
+    this.historyPopover.id = historyId;
+    this.historyPopover.className = "attachment-page__composer-history";
+    this.historyPopover.setAttribute("role", "dialog");
+    this.historyPopover.setAttribute("aria-label", "Recent prompts");
+    this.historyPopover.hidden = true;
+
+    const historyHeader = document.createElement("div");
+    historyHeader.className = "attachment-page__composer-history-header";
+    const historyTabs = document.createElement("div");
+    historyTabs.className = "attachment-page__composer-history-tabs";
+    historyTabs.setAttribute("role", "group");
+    historyTabs.setAttribute("aria-label", "Filter recent prompts");
+
+    this.historySessionTab = document.createElement("button");
+    this.historySessionTab.type = "button";
+    this.historySessionTab.className = "attachment-page__composer-history-tab";
+    this.historySessionTab.dataset.historyFilter = "session";
+    this.historySessionTab.setAttribute("aria-pressed", "true");
+    this.historySessionCount = document.createElement("span");
+    this.historySessionCount.className = "attachment-page__composer-history-count";
+    this.historySessionTab.append("This session", this.historySessionCount);
+    this.activationCleanups.push(bindTapActivation(
+      this.historySessionTab,
+      (event) => this.onHistoryFilterSelect(event, "session"),
+      () => undefined,
+      () => !this.destroyed,
+      this.options.interactionGeneration,
+    ));
+
+    this.historyAllTab = document.createElement("button");
+    this.historyAllTab.type = "button";
+    this.historyAllTab.className = "attachment-page__composer-history-tab";
+    this.historyAllTab.dataset.historyFilter = "all";
+    this.historyAllTab.setAttribute("aria-pressed", "false");
+    this.historyAllCount = document.createElement("span");
+    this.historyAllCount.className = "attachment-page__composer-history-count";
+    this.historyAllTab.append("All", this.historyAllCount);
+    this.activationCleanups.push(bindTapActivation(
+      this.historyAllTab,
+      (event) => this.onHistoryFilterSelect(event, "all"),
+      () => undefined,
+      () => !this.destroyed,
+      this.options.interactionGeneration,
+    ));
+    historyTabs.append(this.historySessionTab, this.historyAllTab);
+
+    const historyHeaderActions = document.createElement("div");
+    historyHeaderActions.className = "attachment-page__composer-history-header-actions";
+    this.historyClearButton = document.createElement("button");
+    this.historyClearButton.type = "button";
+    this.historyClearButton.className = "attachment-page__composer-history-clear";
+    this.historyClearButton.dataset.confirm = "false";
+    this.historyClearButton.textContent = "Clear";
+    this.historyClearButton.setAttribute("aria-label", "Clear this session's recent prompts");
+    this.activationCleanups.push(bindTapActivation(
+      this.historyClearButton,
+      (event) => this.onHistoryClear(event),
+      () => undefined,
+      () => !this.destroyed,
+      this.options.interactionGeneration,
+    ));
+
+    this.historyCloseButton = document.createElement("button");
+    this.historyCloseButton.type = "button";
+    this.historyCloseButton.className = "attachment-page__composer-history-close";
+    this.historyCloseButton.textContent = "\u00d7";
+    this.historyCloseButton.setAttribute("aria-label", "Close recent prompts");
+    this.historyCloseButton.title = "Close recent prompts";
+    this.activationCleanups.push(bindTapActivation(
+      this.historyCloseButton,
+      (event) => this.onHistoryClose(event),
+      () => undefined,
+      () => !this.destroyed,
+      this.options.interactionGeneration,
+    ));
+    historyHeaderActions.append(this.historyClearButton, this.historyCloseButton);
+    historyHeader.append(historyTabs, historyHeaderActions);
+
+    this.historyList = document.createElement("ul");
+    this.historyList.className = "attachment-page__composer-history-list";
+    this.historyList.setAttribute("role", "list");
+
+    this.historyEmpty = document.createElement("div");
+    this.historyEmpty.className = "attachment-page__composer-history-empty";
+    this.historyEmpty.textContent = "No prompts inserted in this session yet.";
+    this.historyEmpty.hidden = true;
+
+    const historyFooter = document.createElement("div");
+    historyFooter.className = "attachment-page__composer-history-footer";
+    historyFooter.textContent = "Stored in this browser \u00b7 expires after 24h \u00b7 never auto-inserts";
+
+    this.historyPopover.append(historyHeader, this.historyList, this.historyEmpty, historyFooter);
 
     this.grip = document.createElement("div");
     this.grip.className = "attachment-page__composer-grip";
@@ -429,6 +584,7 @@ export class Composer {
       ...(this.fileInput ? [this.fileInput] : []),
     );
     options.dock.prepend(this.panel);
+    this.panel.after(this.historyPopover);
 
     this.restoreStoredDraft();
     this.syncResizeTarget(options.preferences());
@@ -437,6 +593,8 @@ export class Composer {
     this.options.page.dataset.composerFont = String(this.fontSize);
     this.render();
 
+    this.unsubscribeHistory = subscribeComposerHistory(this.onHistoryStoreChange);
+    window.addEventListener("storage", this.onWindowStorage);
     document.addEventListener("visibilitychange", this.onVisibilityChange);
     window.addEventListener("blur", this.endTextareaGestures);
     window.addEventListener("pagehide", this.onPageHide);
@@ -444,6 +602,7 @@ export class Composer {
       ? new ResizeObserver(() => {
         if (!this.presented || !this.panel.isConnected) return;
         this.scheduleInsetPublication();
+        if (this.historyOpen) this.syncHistoryMaxHeight();
       })
       : undefined;
     this.resizeObserver?.observe(this.panel);
@@ -500,6 +659,8 @@ export class Composer {
       const keepPrevOpen = this.openState && !(this.contentState === "sent" && !this.hasInsertableContent());
       saveComposerSessionOpen(prevScope, keepPrevOpen);
     }
+    this.setHistoryOpen(false);
+    this.resetHistoryBrowse();
     this.scopeGeneration += 1;
     this.flushStoredDraft();
     this.clearAttachments();
@@ -508,7 +669,9 @@ export class Composer {
     this.stageImage = stageImage;
     if (this.attachButton) this.attachButton.hidden = stageImage === undefined;
     this.setText("");
+    this.textarea.style.height = "";
     this.lastRestore = "";
+    this.replacedDraftUndo = "";
     this.lastRestoreDroppedImages = false;
     this.restoredWithoutImages = false;
     this.pendingInsert = undefined;
@@ -572,6 +735,9 @@ export class Composer {
       return "too_large";
     }
 
+    this.setHistoryOpen(false);
+    this.resetHistoryBrowse();
+    this.replacedDraftUndo = "";
     this.showWithoutFocus();
     this.setText(next);
     // Preserve an active multiline guard; otherwise promote empty/sent -> draft/blocked.
@@ -748,6 +914,7 @@ export class Composer {
 
   destroy(): void {
     if (this.destroyed) return;
+    this.setHistoryOpen(false);
     this.flushStoredDraft();
     this.removeInset(false);
     this.destroyed = true;
@@ -755,10 +922,14 @@ export class Composer {
     this.clearAttachments();
     this.insetGeneration += 1;
     if (this.saveTimer !== undefined) window.clearTimeout(this.saveTimer);
+    if (this.historyClearConfirmTimer !== undefined) window.clearTimeout(this.historyClearConfirmTimer);
+    if (this.historyCopyResetTimer !== undefined) window.clearTimeout(this.historyCopyResetTimer);
     if (this.measureFrame !== undefined) window.cancelAnimationFrame(this.measureFrame);
     if (this.focusRevealFrame !== undefined) window.cancelAnimationFrame(this.focusRevealFrame);
     if (this.typographyRestoreFrame !== undefined) window.cancelAnimationFrame(this.typographyRestoreFrame);
     this.resizeObserver?.disconnect();
+    this.unsubscribeHistory();
+    window.removeEventListener("storage", this.onWindowStorage);
     document.removeEventListener("visibilitychange", this.onVisibilityChange);
     window.removeEventListener("blur", this.endTextareaGestures);
     window.removeEventListener("pagehide", this.onPageHide);
@@ -779,6 +950,7 @@ export class Composer {
     this.textarea.removeEventListener("touchmove", this.onTextareaScrollIntent);
     this.textarea.removeEventListener("paste", this.onPaste);
     this.fileInput?.removeEventListener("change", this.onFileInputChange);
+    for (const cleanup of this.historyActivationCleanups.splice(0)) cleanup();
     for (const cleanup of this.renderedActivationCleanups.splice(0)) cleanup();
     for (const cleanup of this.activationCleanups.splice(0)) cleanup();
     this.grip.removeEventListener("pointerdown", this.onGripPointerDown);
@@ -786,12 +958,14 @@ export class Composer {
     this.grip.removeEventListener("pointerup", this.onGripPointerEnd);
     this.grip.removeEventListener("pointercancel", this.onGripPointerEnd);
     this.grip.removeEventListener("keydown", this.onGripKeydown);
+    this.historyPopover.remove();
     this.panel.remove();
   }
 
   setPresented(presented: boolean): void {
     if (this.destroyed || this.presented === presented) return;
     if (!presented) {
+      this.setHistoryOpen(false);
       if (this.openState && this.panel.isConnected) {
         this.parkedScrollTop = this.textarea.scrollTop;
         this.parkedScrollLeft = this.textarea.scrollLeft;
@@ -889,6 +1063,8 @@ export class Composer {
     this.panel.hidden = !open;
     this.panel.dataset.open = open ? "true" : "false";
     if (!open) {
+      this.setHistoryOpen(false);
+      this.resetHistoryBrowse();
       delete this.panel.dataset.sentReopened;
       this.flushStoredDraft();
     }
@@ -953,10 +1129,19 @@ export class Composer {
       return;
     }
     // The restore slot holds the text only: a staged path could outlive its
-    // TTL, and restoring a chip whose file may be gone would lie.
-    const pending = Object.freeze({ text: normalizeComposedText(this.text()), images: stagedCount(this.attachments) });
+    // TTL, and restoring a chip whose file may be gone would lie. If the
+    // operator loaded a history prompt over an unsent draft, keep that unsent
+    // draft on pending so a confirmed Insert still lets Restore bring it back.
+    const pending = Object.freeze({
+      text: normalizeComposedText(this.text()),
+      images: stagedCount(this.attachments),
+      scope: this.currentScope ?? "",
+      stashedDraft: this.replacedDraftUndo,
+    });
     this.pendingInsert = pending;
     this.deliveryNotice = "";
+    this.setHistoryOpen(false);
+    this.resetHistoryBrowse();
     const result = this.options.inject(normalized, event, (delivery) => this.delivered(pending, delivery));
     if (result !== "SENT") {
       this.pendingInsert = undefined;
@@ -968,11 +1153,13 @@ export class Composer {
       return;
     }
     this.lastRestore = "";
+    this.replacedDraftUndo = "";
     this.lastRestoreDroppedImages = false;
     this.restoredWithoutImages = false;
     this.lastSentTextLength = Array.from(pending.text).length;
     this.lastSentImages = stagedCount(this.attachments);
     this.setText("");
+    this.textarea.style.height = "";
     this.clearAttachments();
     this.deleteStoredDraft();
     this.contentState = "sent";
@@ -992,13 +1179,27 @@ export class Composer {
   // is already in the terminal prompt invites accidental double insertion.
   // Once confirmed written and untouched, the composer closes immediately to
   // reclaim terminal height and confirms via an out-of-flow receipt toast.
-  private delivered(pending: Readonly<{ text: string; images: number }>, delivery: InputDelivery): void {
+  private delivered(
+    pending: Readonly<{ text: string; images: number; scope: string; stashedDraft: string }>,
+    delivery: InputDelivery,
+  ): void {
     if (this.destroyed || this.pendingInsert !== pending) return;
     this.pendingInsert = undefined;
     if (delivery === "written") {
       this.delivery = "written";
-      this.lastRestore = "";
+      // Never populate Restore with the confirmed-inserted text, but DO retain
+      // a previously replaced unsent draft that was never inserted.
+      this.lastRestore = pending.stashedDraft;
+      this.replacedDraftUndo = "";
       this.lastRestoreDroppedImages = false;
+      if (pending.text.trim().length > 0 && pending.scope.length > 0) {
+        this.mutatingHistory = true;
+        try {
+          recordComposerHistory(pending.text, pending.scope);
+        } finally {
+          this.mutatingHistory = false;
+        }
+      }
       const summary = formatComposerInsertSummary("Inserted", this.lastSentTextLength, this.lastSentImages);
       const untouched = this.contentState === "sent"
         && this.text().length === 0
@@ -1076,7 +1277,19 @@ export class Composer {
       && this.delivery === "written"
       && this.pendingInsert === undefined
       && this.panel.dataset.sentReopened !== "true");
-    this.restoreButton.hidden = !(text.length === 0 && this.lastRestore.length > 0) || this.pendingInsert !== undefined;
+    const hasDraftUndo = this.replacedDraftUndo.length > 0;
+    const showRestore = ((text.length === 0 && this.lastRestore.length > 0) || hasDraftUndo) && this.pendingInsert === undefined;
+    this.restoreButton.hidden = !showRestore;
+    this.restoreButton.textContent = hasDraftUndo ? "Undo" : "Restore";
+    const restoreLabel = hasDraftUndo
+      ? "Undo loading recent prompt and restore previous draft"
+      : "Restore the last cleared or unconfirmed draft";
+    this.restoreButton.setAttribute("aria-label", restoreLabel);
+    this.restoreButton.title = restoreLabel;
+    const historyCounts = countComposerHistory(this.currentScope);
+    const showHistory = historyCounts.all > 0 && this.pendingInsert === undefined && this.contentState !== "sent";
+    this.historyButton.hidden = !showHistory;
+    if (!showHistory && this.historyOpen) this.setHistoryOpen(false);
     const hasClearable = text.length > 0 || this.attachments.length > 0;
     this.clearButton.hidden = !hasClearable || this.pendingInsert !== undefined;
     this.clearButton.disabled = !hasClearable || this.pendingInsert !== undefined;
@@ -1521,6 +1734,7 @@ export class Composer {
   private readonly onInput: EventListener = () => {
     if (this.destroyed) return;
     this.noteTypographyInteraction();
+    this.resetHistoryBrowse();
     this.setText(this.textarea.value);
     this.deliveryNotice = "";
     this.contentState = this.hasInsertableContent() ? "draft" : "empty";
@@ -1530,17 +1744,40 @@ export class Composer {
   private readonly onTextareaKeydown: EventListener = (value) => {
     const event = value as KeyboardEvent;
     if (!event.isTrusted || this.destroyed) return;
+    if (event.isComposing || event.keyCode === 229) return;
     this.noteTypographyInteraction();
     if (event.key === "Escape") {
+      if (this.historyOpen) {
+        event.preventDefault();
+        this.setHistoryOpen(false);
+        return;
+      }
       event.preventDefault();
       this.closeFromTrustedEvent(event);
     } else if (event.key === "Enter" && (event.ctrlKey || event.metaKey)) {
       event.preventDefault();
       this.send(event, false);
+    } else if (
+      (event.key === "ArrowUp" || event.key === "ArrowDown")
+      && !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey
+      && !this.historyOpen
+      && this.pendingInsert === undefined
+      && this.contentState !== "sent"
+    ) {
+      // Shell-style ↑/↓ cycling: enters only on an empty textarea, then steps
+      // continuously through this session's prompts (including multiline ones)
+      // until typing, clicking, or horizontal/home/end navigation exits browse.
+      this.stepHistoryWithArrowKey(event);
+    } else if (
+      this.historyBrowseIndex >= 0
+      && (event.key === "ArrowLeft" || event.key === "ArrowRight" || event.key === "Home" || event.key === "End" || event.key === "PageUp" || event.key === "PageDown")
+    ) {
+      this.resetHistoryBrowse();
     }
   };
   private readonly onJoin: EventListener = (event) => {
     if (!event.isTrusted || this.destroyed) return;
+    this.resetHistoryBrowse();
     this.setText(this.text().replace(/\n+/g, " ").replace(/\t/g, " "));
     this.contentState = "draft";
     this.scheduleStoredDraft();
@@ -1548,6 +1785,7 @@ export class Composer {
   };
   private readonly onFix: EventListener = (event) => {
     if (!event.isTrusted || this.destroyed) return;
+    this.resetHistoryBrowse();
     const replacements: Readonly<Record<string, string>> = Object.freeze({
       "\u2014": "--", "\u2013": "-", "\u201c": "\"", "\u201d": "\"", "\u2018": "'", "\u2019": "'",
     });
@@ -1563,7 +1801,11 @@ export class Composer {
   // result: that result may need the restore slot.
   private readonly onClear: EventListener = (event) => {
     if (!event.isTrusted || this.destroyed || (this.text().length === 0 && this.attachments.length === 0) || this.pendingInsert) return;
-    this.lastRestore = this.text();
+    this.resetHistoryBrowse();
+    // Preserve an earlier unsent draft that was replaced by a history load
+    // (the history prompt itself remains in History).
+    this.lastRestore = this.replacedDraftUndo.length > 0 ? this.replacedDraftUndo : this.text();
+    this.replacedDraftUndo = "";
     this.lastRestoreDroppedImages = this.attachments.length > 0;
     this.restoredWithoutImages = false;
     this.deliveryNotice = "";
@@ -1575,6 +1817,8 @@ export class Composer {
   };
   private readonly onNewDraft: EventListener = (event) => {
     if (!event.isTrusted || this.destroyed || this.pendingInsert) return;
+    this.resetHistoryBrowse();
+    this.replacedDraftUndo = "";
     this.deliveryNotice = "";
     this.restoredWithoutImages = false;
     delete this.panel.dataset.sentReopened;
@@ -1583,7 +1827,24 @@ export class Composer {
     this.restoreTextareaFocus();
   };
   private readonly onRestore: EventListener = (event) => {
-    if (!event.isTrusted || this.destroyed || this.text().length > 0 || this.lastRestore.length === 0 || this.pendingInsert) return;
+    if (!event.isTrusted || this.destroyed || this.pendingInsert) return;
+    if (this.replacedDraftUndo.length > 0) {
+      const previous = this.replacedDraftUndo;
+      this.replacedDraftUndo = "";
+      this.resetHistoryBrowse();
+      this.setText(previous);
+      this.restoredWithoutImages = false;
+      this.deliveryNotice = "";
+      this.contentState = this.hasInsertableContent() ? "draft" : "empty";
+      this.restores += 1;
+      this.scheduleStoredDraft();
+      this.render();
+      this.restoreTextareaFocus();
+      this.textarea.setSelectionRange(previous.length, previous.length);
+      return;
+    }
+    if (this.text().length > 0 || this.lastRestore.length === 0) return;
+    this.resetHistoryBrowse();
     this.setText(this.lastRestore);
     this.restoredWithoutImages = this.lastRestoreDroppedImages;
     this.deliveryNotice = "";
@@ -1631,6 +1892,7 @@ export class Composer {
     for (const refused of triage.refused) this.addRefusedAttachment(refused);
   };
   private insertTextAtSelection(text: string): void {
+    this.resetHistoryBrowse();
     const start = this.textarea.selectionStart ?? this.textarea.value.length;
     const end = this.textarea.selectionEnd ?? this.textarea.value.length;
     this.textarea.setRangeText(text, start, end, "end");
@@ -1638,6 +1900,479 @@ export class Composer {
     this.contentState = this.hasInsertableContent() ? "draft" : "empty";
     this.scheduleStoredDraft();
   }
+
+  private resetHistoryBrowse(): void {
+    this.historyBrowseIndex = -1;
+    this.historyBrowseEntries = [];
+    this.historyBrowseStash = "";
+  }
+
+  private stepHistoryWithArrowKey(event: KeyboardEvent): void {
+    if (event.key === "ArrowUp") {
+      if (this.historyBrowseIndex === -1) {
+        if (this.textarea.value.length !== 0) return;
+        const entries = listComposerHistory({ scope: this.currentScope ?? "", filter: "session" });
+        if (entries.length === 0) return;
+        event.preventDefault();
+        this.historyBrowseEntries = entries;
+        this.historyBrowseStash = "";
+        this.historyBrowseIndex = 0;
+        this.applyHistoryBrowseText(entries[0]!.text);
+        return;
+      }
+      event.preventDefault();
+      if (this.historyBrowseIndex + 1 < this.historyBrowseEntries.length) {
+        this.historyBrowseIndex += 1;
+        this.applyHistoryBrowseText(this.historyBrowseEntries[this.historyBrowseIndex]!.text);
+      }
+      return;
+    }
+    if (event.key === "ArrowDown" && this.historyBrowseIndex >= 0) {
+      event.preventDefault();
+      if (this.historyBrowseIndex > 0) {
+        this.historyBrowseIndex -= 1;
+        this.applyHistoryBrowseText(this.historyBrowseEntries[this.historyBrowseIndex]!.text);
+        return;
+      }
+      const stash = this.historyBrowseStash;
+      this.resetHistoryBrowse();
+      this.replacedDraftUndo = "";
+      this.deliveryNotice = "";
+      this.setText(stash);
+      this.contentState = this.hasInsertableContent() ? "draft" : "empty";
+      if (stash.length === 0) this.deleteStoredDraft();
+      else this.scheduleStoredDraft();
+      this.render();
+      this.textarea.setSelectionRange(stash.length, stash.length);
+    }
+  }
+
+  private applyHistoryBrowseText(text: string): void {
+    this.replacedDraftUndo = "";
+    this.deliveryNotice = "";
+    this.restoredWithoutImages = false;
+    this.setText(text);
+    this.contentState = this.hasInsertableContent() ? "draft" : "empty";
+    this.scheduleStoredDraft();
+    this.render();
+    this.textarea.setSelectionRange(text.length, text.length);
+  }
+
+  private setHistoryOpen(open: boolean): void {
+    if (this.destroyed) return;
+    let nextOpen = open;
+    if (nextOpen) {
+      const counts = countComposerHistory(this.currentScope);
+      if (counts.all === 0 || !this.openState || this.pendingInsert !== undefined || this.contentState === "sent") {
+        nextOpen = false;
+      }
+    }
+    if (this.historyOpen === nextOpen) {
+      if (nextOpen) {
+        this.renderHistoryPopover();
+        this.syncHistoryMaxHeight();
+      }
+      return;
+    }
+    const focusInsidePopover = !nextOpen
+      && document.activeElement instanceof Node
+      && this.historyPopover.contains(document.activeElement);
+    this.historyOpen = nextOpen;
+    this.disarmHistoryClear();
+    this.historyPopover.hidden = !nextOpen;
+    this.historyButton.setAttribute("aria-expanded", nextOpen ? "true" : "false");
+    if (nextOpen) {
+      const counts = countComposerHistory(this.currentScope);
+      this.historyFilter = counts.session > 0 ? "session" : "all";
+      this.renderHistoryPopover();
+      this.syncHistoryMaxHeight();
+      document.addEventListener("pointerdown", this.onHistoryOutsidePointerDown, true);
+      document.addEventListener("keydown", this.onHistoryDocumentKeydown, true);
+      window.addEventListener("resize", this.onHistoryViewportResize);
+      window.visualViewport?.addEventListener("resize", this.onHistoryViewportResize);
+      return;
+    }
+    delete this.historyPopover.dataset.compact;
+    document.removeEventListener("pointerdown", this.onHistoryOutsidePointerDown, true);
+    document.removeEventListener("keydown", this.onHistoryDocumentKeydown, true);
+    window.removeEventListener("resize", this.onHistoryViewportResize);
+    window.visualViewport?.removeEventListener("resize", this.onHistoryViewportResize);
+    if (this.historyCopyResetTimer !== undefined) {
+      window.clearTimeout(this.historyCopyResetTimer);
+      this.historyCopyResetTimer = undefined;
+    }
+    this.historyCopiedId = undefined;
+    for (const cleanup of this.historyActivationCleanups.splice(0)) cleanup();
+    this.historyList.replaceChildren();
+    if (focusInsidePopover && this.openState) {
+      if (!this.historyButton.hidden) this.historyButton.focus({ preventScroll: true });
+      else this.restoreTextareaFocus();
+    }
+  }
+
+  private syncHistoryMaxHeight(): void {
+    if (!this.historyOpen || this.destroyed) return;
+    const dockRect = this.options.dock.getBoundingClientRect();
+    const pageRect = this.options.page.getBoundingClientRect();
+    if (pageRect.height <= 0) {
+      delete this.historyPopover.dataset.compact;
+      this.historyPopover.style.setProperty("--persea-composer-history-max-height", "220px");
+      return;
+    }
+    // Measure the true top boundary: the toolbar's bottom when it sits inside
+    // this terminal shell, or the shell's own top edge when desktop workspace
+    // chrome places the toolbar above the cell.
+    const toolbar = this.options.page.querySelector<HTMLElement>(":scope > .persea-unified-toolbar");
+    const toolbarRect = toolbar && !toolbar.hidden ? toolbar.getBoundingClientRect() : null;
+    const topBound = toolbarRect && toolbarRect.height > 0 && toolbarRect.bottom > pageRect.top + 1
+      ? toolbarRect.bottom + 4
+      : pageRect.top + 4;
+    const availableAboveDock = Math.floor(dockRect.top - topBound - 6);
+    if (availableAboveDock >= 164) {
+      delete this.historyPopover.dataset.compact;
+      const clamped = Math.min(288, availableAboveDock);
+      this.historyPopover.style.setProperty("--persea-composer-history-max-height", `${clamped}px`);
+      return;
+    }
+    // Short viewport (software keyboard up on phone, landscape phone, or a
+    // tight split pane): let the popover overlap the composer inside the dock
+    // and hide the footer so the list retains full scrollable row height while
+    // never covering the top toolbar or overflowing the shell top.
+    this.historyPopover.dataset.compact = "true";
+    const availableOverDock = Math.max(48, Math.min(288, Math.floor(dockRect.bottom - topBound - 4)));
+    this.historyPopover.style.setProperty("--persea-composer-history-max-height", `${availableOverDock}px`);
+  }
+
+  private disarmHistoryClear(): void {
+    if (this.historyClearConfirmTimer !== undefined) {
+      window.clearTimeout(this.historyClearConfirmTimer);
+      this.historyClearConfirmTimer = undefined;
+    }
+    this.historyClearArmed = false;
+    this.historyClearArmedAt = 0;
+    this.syncHistoryClearButton();
+  }
+
+  private syncHistoryClearButton(entryCount?: number): void {
+    const count = entryCount ?? listComposerHistory({ scope: this.currentScope ?? "", filter: this.historyFilter }).length;
+    this.historyClearButton.hidden = count === 0;
+    this.historyClearButton.disabled = count === 0;
+    this.historyClearButton.dataset.confirm = this.historyClearArmed ? "true" : "false";
+    const isAll = this.historyFilter === "all";
+    this.historyClearButton.textContent = this.historyClearArmed
+      ? (isAll ? "Clear all?" : "Confirm?")
+      : (isAll ? "Clear all" : "Clear");
+    const scopeText = isAll ? "all" : "this session's";
+    const label = this.historyClearArmed
+      ? `Confirm clearing ${scopeText} recent prompts`
+      : `Clear ${scopeText} recent prompts`;
+    this.historyClearButton.setAttribute("aria-label", label);
+    this.historyClearButton.title = label;
+  }
+
+  private renderHistoryPopover(): void {
+    if (this.destroyed || !this.historyOpen) return;
+    for (const cleanup of this.historyActivationCleanups.splice(0)) cleanup();
+    const nowMs = Date.now();
+    const counts = countComposerHistory(this.currentScope, { nowMs });
+    if (counts.all === 0) {
+      this.setHistoryOpen(false);
+      this.render();
+      return;
+    }
+    this.historySessionCount.textContent = String(counts.session);
+    this.historyAllCount.textContent = String(counts.all);
+    this.historySessionTab.setAttribute("aria-pressed", this.historyFilter === "session" ? "true" : "false");
+    this.historyAllTab.setAttribute("aria-pressed", this.historyFilter === "all" ? "true" : "false");
+
+    const entries = listComposerHistory({ scope: this.currentScope ?? "", filter: this.historyFilter, nowMs });
+    this.syncHistoryClearButton(entries.length);
+    if (entries.length === 0) {
+      this.historyList.hidden = true;
+      this.historyList.replaceChildren();
+      this.historyEmpty.hidden = false;
+      return;
+    }
+    const prevScrollTop = this.historyList.scrollTop;
+    this.historyEmpty.hidden = true;
+    this.historyList.hidden = false;
+    const currentScope = this.currentScope ?? "";
+    this.historyList.replaceChildren(...entries.map((entry, index) => this.renderHistoryRow(entry, index, currentScope, nowMs)));
+    this.historyList.scrollTop = prevScrollTop;
+  }
+
+  private renderHistoryRow(entry: ComposerHistoryEntry, index: number, currentScope: string, nowMs: number): HTMLLIElement {
+    const item = document.createElement("li");
+    item.className = "attachment-page__composer-history-item";
+    item.dataset.entryId = entry.id;
+
+    const previewText = formatComposerHistoryPreview(entry.text);
+    const previewId = `${this.historyPopover.id}-preview-${index}`;
+    const loadButton = document.createElement("button");
+    loadButton.type = "button";
+    loadButton.className = "attachment-page__composer-history-load";
+    loadButton.setAttribute("aria-label", `Load prompt: ${formatComposerHistoryPreview(entry.text, 120)}`);
+    loadButton.title = "Load into composer (never auto-inserts)";
+
+    const preview = document.createElement("span");
+    preview.id = previewId;
+    preview.className = "attachment-page__composer-history-preview";
+    preview.textContent = previewText;
+
+    const meta = document.createElement("span");
+    meta.className = "attachment-page__composer-history-meta";
+    const metaInfo = document.createElement("span");
+    metaInfo.textContent = formatComposerHistoryMeta(entry, nowMs);
+    meta.append(metaInfo);
+    if (this.historyFilter === "all" && currentScope !== "" && entry.scope !== currentScope) {
+      const badge = document.createElement("span");
+      badge.className = "attachment-page__composer-history-badge";
+      badge.textContent = "Other session";
+      meta.append(badge);
+    }
+
+    loadButton.append(preview, meta);
+    this.historyActivationCleanups.push(bindTapActivation(
+      loadButton,
+      () => this.loadHistoryEntry(entry),
+      () => {
+        this.restoreTextareaFocus();
+        this.textarea.setSelectionRange(this.textValue.length, this.textValue.length);
+      },
+      () => !this.destroyed,
+      this.options.interactionGeneration,
+    ));
+
+    const rowActions = document.createElement("div");
+    rowActions.className = "attachment-page__composer-history-row-actions";
+
+    const copied = this.historyCopiedId === entry.id;
+    const copyButton = document.createElement("button");
+    copyButton.type = "button";
+    copyButton.className = "attachment-page__composer-history-action attachment-page__composer-history-copy";
+    copyButton.dataset.copied = copied ? "true" : "false";
+    copyButton.append(clipboardIcon(copied ? "check" : "copy"));
+    copyButton.setAttribute("aria-label", copied ? "Copied prompt" : "Copy prompt");
+    copyButton.setAttribute("aria-describedby", previewId);
+    copyButton.title = copied ? "Copied" : "Copy prompt";
+    this.historyActivationCleanups.push(bindTapActivation(
+      copyButton,
+      () => this.copyHistoryEntry(entry),
+      () => undefined,
+      () => !this.destroyed,
+      this.options.interactionGeneration,
+    ));
+
+    const deleteButton = document.createElement("button");
+    deleteButton.type = "button";
+    deleteButton.className = "attachment-page__composer-history-action attachment-page__composer-history-delete";
+    deleteButton.textContent = "\u00d7";
+    deleteButton.setAttribute("aria-label", "Remove prompt from history");
+    deleteButton.setAttribute("aria-describedby", previewId);
+    deleteButton.title = "Remove";
+    this.historyActivationCleanups.push(bindTapActivation(
+      deleteButton,
+      () => this.deleteHistoryEntry(entry, index),
+      () => undefined,
+      () => !this.destroyed,
+      this.options.interactionGeneration,
+    ));
+
+    rowActions.append(copyButton, deleteButton);
+    item.append(loadButton, rowActions);
+    return item;
+  }
+
+  private loadHistoryEntry(entry: ComposerHistoryEntry): void {
+    if (this.destroyed || this.pendingInsert) return;
+    this.resetHistoryBrowse();
+    const existing = this.textValue;
+    if (existing.length > 0 && existing !== entry.text && this.replacedDraftUndo.length === 0) {
+      this.replacedDraftUndo = existing;
+    } else if (entry.text === this.replacedDraftUndo) {
+      this.replacedDraftUndo = "";
+    }
+    const replaced = this.replacedDraftUndo.length > 0;
+    this.setText(entry.text);
+    this.restoredWithoutImages = false;
+    this.deliveryNotice = replaced ? "Replaced draft \u2014 Undo brings it back" : "";
+    this.contentState = this.hasInsertableContent() ? "draft" : "empty";
+    this.setHistoryOpen(false);
+    this.scheduleStoredDraft();
+    this.render();
+    this.restoreTextareaFocus();
+    this.textarea.setSelectionRange(entry.text.length, entry.text.length);
+  }
+
+  private syncHistoryCopyIcons(): void {
+    if (!this.historyOpen || this.destroyed) return;
+    for (const row of Array.from(this.historyList.children)) {
+      if (!(row instanceof HTMLElement)) continue;
+      const copyButton = row.querySelector<HTMLButtonElement>(".attachment-page__composer-history-copy");
+      if (!copyButton) continue;
+      const copied = this.historyCopiedId !== undefined && row.dataset.entryId === this.historyCopiedId;
+      if ((copyButton.dataset.copied === "true") === copied) continue;
+      copyButton.dataset.copied = copied ? "true" : "false";
+      copyButton.replaceChildren(clipboardIcon(copied ? "check" : "copy"));
+      copyButton.setAttribute("aria-label", copied ? "Copied prompt" : "Copy prompt");
+      copyButton.title = copied ? "Copied" : "Copy prompt";
+    }
+  }
+
+  private copyHistoryEntry(entry: ComposerHistoryEntry): void {
+    if (this.destroyed) return;
+    void copyTextDeviceLocal(entry.text).then((copied) => {
+      if (this.destroyed || !copied) return;
+      this.historyCopiedId = entry.id;
+      if (this.historyCopyResetTimer !== undefined) window.clearTimeout(this.historyCopyResetTimer);
+      this.historyCopyResetTimer = window.setTimeout(() => {
+        this.historyCopyResetTimer = undefined;
+        this.historyCopiedId = undefined;
+        this.syncHistoryCopyIcons();
+      }, 1_400);
+      this.syncHistoryCopyIcons();
+    });
+  }
+
+  private deleteHistoryEntry(entry: ComposerHistoryEntry, rowIndex: number): void {
+    if (this.destroyed) return;
+    const focusInsideList = document.activeElement instanceof Node
+      && this.historyList.contains(document.activeElement);
+    this.disarmHistoryClear();
+    this.mutatingHistory = true;
+    try {
+      removeComposerHistoryEntry(entry.id);
+    } finally {
+      this.mutatingHistory = false;
+    }
+    this.resetHistoryBrowse();
+    const counts = countComposerHistory(this.currentScope);
+    if (counts.all === 0) {
+      this.setHistoryOpen(false);
+      this.render();
+      if (focusInsideList && this.openState) this.restoreTextareaFocus();
+      return;
+    }
+    this.renderHistoryPopover();
+    this.render();
+    if (focusInsideList && this.historyOpen) {
+      const remainingDeletes = Array.from(
+        this.historyList.querySelectorAll<HTMLButtonElement>(".attachment-page__composer-history-delete"),
+      );
+      if (remainingDeletes.length > 0) {
+        remainingDeletes[Math.min(rowIndex, remainingDeletes.length - 1)]!.focus({ preventScroll: true });
+      } else {
+        this.historyCloseButton.focus({ preventScroll: true });
+      }
+    }
+  }
+
+  private readonly onHistoryToggle = (event: Event): void => {
+    if (!event.isTrusted || this.destroyed) return;
+    const wasOpen = this.historyOpen;
+    this.setHistoryOpen(!wasOpen);
+    // bindTapActivation invokes pointer taps with pointerup and keyboard
+    // Enter/Space activations with click (detail === 0); only move focus into
+    // the popover on keyboard activation so touch taps keep the keyboard up.
+    const viaKeyboard = event.type === "click" && (event as MouseEvent).detail === 0;
+    if (!wasOpen && this.historyOpen && viaKeyboard) {
+      const target = this.historyFilter === "session" ? this.historySessionTab : this.historyAllTab;
+      target.focus({ preventScroll: true });
+    }
+  };
+
+  private readonly onHistoryClose = (event: Event): void => {
+    if (!event.isTrusted || this.destroyed) return;
+    this.setHistoryOpen(false);
+  };
+
+  private onHistoryFilterSelect(event: Event, filter: ComposerHistoryFilter): void {
+    if (!event.isTrusted || this.destroyed) return;
+    if (this.historyFilter === filter) return;
+    this.historyFilter = filter;
+    this.disarmHistoryClear();
+    this.renderHistoryPopover();
+  }
+
+  private readonly onHistoryClear = (event: Event): void => {
+    if (!event.isTrusted || this.destroyed) return;
+    const entries = listComposerHistory({ scope: this.currentScope ?? "", filter: this.historyFilter });
+    if (entries.length === 0) return;
+    const now = Date.now();
+    if (!this.historyClearArmed) {
+      this.historyClearArmed = true;
+      this.historyClearArmedAt = now;
+      if (this.historyClearConfirmTimer !== undefined) window.clearTimeout(this.historyClearConfirmTimer);
+      this.historyClearConfirmTimer = window.setTimeout(() => {
+        this.historyClearConfirmTimer = undefined;
+        this.historyClearArmed = false;
+        this.historyClearArmedAt = 0;
+        if (this.historyOpen && !this.destroyed) this.syncHistoryClearButton();
+      }, 4_000);
+      this.syncHistoryClearButton(entries.length);
+      return;
+    }
+    // Guard against accidental double-click / double-tap clearing immediately.
+    if (now - this.historyClearArmedAt < HISTORY_CLEAR_ARM_GUARD_MS) return;
+    const focusOnClear = document.activeElement === this.historyClearButton;
+    this.disarmHistoryClear();
+    this.mutatingHistory = true;
+    try {
+      clearComposerHistory({ scope: this.currentScope ?? "", filter: this.historyFilter });
+    } finally {
+      this.mutatingHistory = false;
+    }
+    this.resetHistoryBrowse();
+    const counts = countComposerHistory(this.currentScope);
+    if (counts.all === 0) {
+      this.setHistoryOpen(false);
+    } else {
+      this.renderHistoryPopover();
+      if (focusOnClear && this.historyOpen) this.historyCloseButton.focus({ preventScroll: true });
+    }
+    this.render();
+  };
+
+  private readonly onHistoryOutsidePointerDown = (event: PointerEvent): void => {
+    if (!event.isTrusted || this.destroyed || !this.historyOpen) return;
+    const target = event.target;
+    if (target instanceof Node && (this.historyPopover.contains(target) || this.historyButton.contains(target))) return;
+    this.setHistoryOpen(false);
+  };
+
+  private readonly onHistoryDocumentKeydown = (event: KeyboardEvent): void => {
+    if (!event.isTrusted || this.destroyed || !this.historyOpen) return;
+    if (event.isComposing || event.keyCode === 229) return;
+    if (event.key !== "Escape") return;
+    // Consume Escape only while focus belongs to this composer or its popover
+    // so Escape typed in the terminal (or another workspace pane) is never eaten.
+    const active = document.activeElement;
+    const ownedFocus = active instanceof Node
+      && (this.historyPopover.contains(active) || this.panel.contains(active));
+    if (!ownedFocus) return;
+    event.preventDefault();
+    event.stopPropagation();
+    this.setHistoryOpen(false);
+  };
+
+  private readonly onHistoryViewportResize = (): void => {
+    this.syncHistoryMaxHeight();
+  };
+
+  private readonly onHistoryStoreChange = (): void => {
+    if (this.destroyed || this.mutatingHistory) return;
+    this.resetHistoryBrowse();
+    if (this.historyOpen) this.renderHistoryPopover();
+    this.render();
+  };
+
+  private readonly onWindowStorage = (event: StorageEvent): void => {
+    if (this.destroyed) return;
+    if (event.key !== null && event.key !== COMPOSER_HISTORY_STORAGE_KEY) return;
+    this.resetHistoryBrowse();
+    if (this.historyOpen) this.renderHistoryPopover();
+    this.render();
+  };
   private readonly onVisibilityChange = (): void => {
     if (document.visibilityState === "hidden") {
       this.endTextareaGestures();
@@ -1647,6 +2382,7 @@ export class Composer {
   private readonly onPageHide = (): void => { this.flushStoredDraft(); };
   private readonly onTextareaPointerDown: EventListener = (event) => {
     this.textareaPointers.add((event as PointerEvent).pointerId);
+    this.resetHistoryBrowse();
     this.noteTypographyInteraction();
   };
   private readonly onTextareaPointerEnd: EventListener = (event) => {
@@ -1654,6 +2390,7 @@ export class Composer {
   };
   private readonly onTextareaTouchStart: EventListener = (event) => {
     for (const touch of Array.from((event as TouchEvent).changedTouches)) this.textareaTouches.add(touch.identifier);
+    this.resetHistoryBrowse();
     this.noteTypographyInteraction();
   };
   private readonly onTextareaTouchEnd: EventListener = (event) => {

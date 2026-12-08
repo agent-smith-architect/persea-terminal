@@ -1,4 +1,4 @@
-export type ClipboardIcon = "clipboard" | "paste" | "copy" | "trash" | "text" | "image" | "settings" | "menu" | "compose" | "back" | "close" | "chevron" | "download" | "check" | "warning" | "info";
+export type ClipboardIcon = "clipboard" | "paste" | "copy" | "trash" | "text" | "image" | "settings" | "menu" | "compose" | "back" | "close" | "chevron" | "download" | "check" | "warning" | "info" | "history";
 
 const paths: Readonly<Record<ClipboardIcon, readonly string[]>> = {
   clipboard: ["M9 5H6a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2h-3", "M9 3h6v4H9z", "M8 12h8M8 16h6"],
@@ -17,6 +17,7 @@ const paths: Readonly<Record<ClipboardIcon, readonly string[]>> = {
   check: ["M20 6 9 17l-5-5"],
   warning: ["M12 3 2 21h20z", "M12 9v5M12 17h.01"],
   info: ["M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18", "M12 11v6M12 7h.01"],
+  history: ["M3 12a9 9 0 1 0 3-6.7L3 8", "M3 3v5h5", "M12 7v5l3 2"],
 };
 
 export function clipboardIcon(name: ClipboardIcon): SVGSVGElement {

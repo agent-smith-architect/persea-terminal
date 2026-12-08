@@ -330,8 +330,9 @@ async function main() {
       await context.close();
     }
     evidence.inputResults = await inputResults(browser, origin);
+    evidence.composerHistory = await composerHistory(browser, origin);
     fs.writeFileSync(path.join(EVIDENCE, "typing-pause.json"), JSON.stringify(evidence, null, 2));
-    console.log(`typing pause ${ENGINE}: PASS (${evidence.shapes.length} layouts; keys, paste, insert and composer dropped while paused; notice outlasts ${REFUSAL_NOTICE_MS} ms; Resume, re-pause, reconnect, switch, close, themes; input results: ${evidence.inputResults.join(", ")})`);
+    console.log(`typing pause ${ENGINE}: PASS (${evidence.shapes.length} layouts; keys, paste, insert and composer dropped while paused; notice outlasts ${REFUSAL_NOTICE_MS} ms; Resume, re-pause, reconnect, switch, close, themes; input results: ${evidence.inputResults.join(", ")}; composer history: ${evidence.composerHistory.join(", ")})`);
   } finally {
     await browser?.close();
     await new Promise((resolve) => server.close(resolve));
@@ -657,6 +658,505 @@ async function inputResults(browser, origin) {
 
   assert(errors.length === 0, `browser errors: ${JSON.stringify(errors)}`);
   await context.close();
+  return checked;
+}
+
+// Device-local Composer recent history: recording only confirmed writes,
+// floating popover with zero terminal reflow, session vs all scoping, draft
+// replacement Undo, per-row Copy, single delete, 2-tap Clear confirmation,
+// progressive Escape dismissal, desktop ↑/↓ cycling, phone-320 44px touch
+// targets, and 8-theme contrast.
+async function composerHistory(browser, origin) {
+  const checked = [];
+  const context = await browser.newContext({ viewport: { width: 1100, height: 760 } });
+  const page = await context.newPage();
+  const errors = [];
+  page.on("pageerror", (error) => errors.push(String(error)));
+  page.on("console", (message) => { if (message.type() === "error") errors.push(message.text()); });
+  await page.goto(origin, { waitUntil: "load" });
+  await page.waitForFunction(() => document.body?.dataset.typingPauseReady === "true");
+  await page.evaluate(() => { localStorage.clear(); sessionStorage.clear(); });
+
+  const call = (name, ...args) => page.evaluate(([method, values]) => window.__typing_pause[method](...values), [name, args]);
+  const state = () => call("snapshot");
+  const composer = page.locator(".attachment-page__composer-textarea");
+  const toggle = page.locator(".persea-unified-composer-toggle");
+  const insert = () => page.locator(".attachment-page__composer-send").click();
+  const historyBtn = page.locator(".attachment-page__composer-history-toggle");
+  const popover = page.locator(".attachment-page__composer-history");
+
+  const openComposer = async () => {
+    if (!(await composer.isVisible())) await toggle.click();
+    await composer.waitFor({ state: "visible" });
+  };
+  const insertConfirmed = async (text) => {
+    await openComposer();
+    await composer.fill(text);
+    await insert();
+    await until("history Insert pending", async () => (await state()).composer.status.startsWith("Inserting"));
+    await call("answer");
+    await until("history Insert confirmed", async () => !(await state()).composer.open);
+  };
+
+  await call("reset", "history-one");
+  await call("admit");
+  // Enable bracketed paste so multiline prompts insert directly without guard.
+  await call("live", "\x1b[?2004h");
+
+  // 1. Empty history hides the toggle completely (0 px idle clutter).
+  await openComposer();
+  assert(!(await historyBtn.isVisible()), "empty history must hide toggle button");
+  assert(!(await popover.isVisible()), "empty history must hide popover");
+
+  // 2. Refused Insert does NOT pollute history; confirmed Inserts do.
+  await composer.fill("refused-prompt");
+  await insert();
+  await until("refused Insert pending", async () => (await state()).composer.status.startsWith("Inserting"));
+  await call("refuse", "input_refused");
+  assert(!(await historyBtn.isVisible()), "refused Insert must not populate history");
+
+  await insertConfirmed("first prompt");
+  await insertConfirmed("line one\nline two\nline three");
+  await openComposer();
+  assert(await historyBtn.isVisible(), "confirmed Inserts must reveal history toggle button");
+  checked.push("record confirmed only");
+
+  // 3. Opening popover floats above Composer with zero terminal/panel reflow.
+  const boxesBefore = await page.evaluate(() => {
+    const r = (sel) => {
+      const b = document.querySelector(sel).getBoundingClientRect();
+      return { top: b.top, bottom: b.bottom, left: b.left, right: b.right, width: b.width, height: b.height };
+    };
+    return { stage: r(".persea-unified-stage"), panel: r(".attachment-page__composer"), toolbar: r(".persea-unified-toolbar") };
+  });
+  await historyBtn.click();
+  await popover.waitFor({ state: "visible" });
+  const popGeom = await page.evaluate(() => {
+    const r = (sel) => {
+      const b = document.querySelector(sel).getBoundingClientRect();
+      return { top: b.top, bottom: b.bottom, left: b.left, right: b.right, width: b.width, height: b.height };
+    };
+    const previews = Array.from(document.querySelectorAll(".attachment-page__composer-history-preview"), (n) => n.textContent);
+    const metas = Array.from(document.querySelectorAll(".attachment-page__composer-history-meta"), (n) => n.textContent);
+    const tabs = Array.from(document.querySelectorAll(".attachment-page__composer-history-tab"), (n) => ({
+      filter: n.dataset.historyFilter,
+      pressed: n.getAttribute("aria-pressed"),
+      count: n.querySelector(".attachment-page__composer-history-count")?.textContent,
+    }));
+    return {
+      stage: r(".persea-unified-stage"),
+      panel: r(".attachment-page__composer"),
+      popover: r(".attachment-page__composer-history"),
+      expanded: document.querySelector(".attachment-page__composer-history-toggle")?.getAttribute("aria-expanded"),
+      previews,
+      metas,
+      tabs,
+    };
+  });
+  assert(popGeom.expanded === "true", "history toggle aria-expanded must be true when open");
+  assert(Math.abs(popGeom.stage.height - boxesBefore.stage.height) < 0.5 && Math.abs(popGeom.panel.height - boxesBefore.panel.height) < 0.5,
+    `opening history popover caused reflow: before=${JSON.stringify(boxesBefore)} after=${JSON.stringify(popGeom)}`);
+  assert(popGeom.popover.bottom <= popGeom.panel.top + 1 && popGeom.popover.top >= boxesBefore.toolbar.bottom - 1
+    && popGeom.popover.left >= 0 && popGeom.popover.right <= 1100,
+  `popover geometry out of bounds: ${JSON.stringify({ popover: popGeom.popover, panel: popGeom.panel, toolbar: boxesBefore.toolbar })}`);
+  assert(popGeom.previews.length === 2 && popGeom.previews[0] === "line one\nline two\nline three" && popGeom.previews[1] === "first prompt",
+    `unexpected newest-first previews: ${JSON.stringify(popGeom.previews)}`);
+  assert(popGeom.metas[0].includes("3 lines"), `multiline entry missing line count: ${JSON.stringify(popGeom.metas)}`);
+  assert(popGeom.tabs[0].pressed === "true" && popGeom.tabs[0].count === "2" && popGeom.tabs[1].count === "2",
+    `unexpected tab state: ${JSON.stringify(popGeom.tabs)}`);
+  checked.push("zero-reflow popover");
+
+  // 4. Loading an entry into empty Composer is draft-only (zero INPUT emitted).
+  const inputsBeforeLoad = (await state()).inputs.length;
+  await page.locator(".attachment-page__composer-history-load").nth(1).click();
+  assert(!(await popover.isVisible()), "loading an entry must close the popover");
+  let value = await state();
+  assert(value.composer.draft === "first prompt" && value.inputs.length === inputsBeforeLoad && !value.composer.restoreShown,
+    `loading into empty composer failed draft-only contract: ${JSON.stringify({ draft: value.composer.draft, sentDelta: value.inputs.length - inputsBeforeLoad, restoreShown: value.composer.restoreShown })}`);
+  checked.push("draft-only load");
+
+  // 5. Loading over an unsent draft stashes replaced draft for 1-tap Undo even
+  // across two loads, across edits, AND across inserting the recalled prompt.
+  await composer.fill("my unsent draft");
+  await historyBtn.click();
+  await popover.waitFor({ state: "visible" });
+  await page.locator(".attachment-page__composer-history-load").nth(0).click();
+  value = await state();
+  assert(value.composer.draft === "line one\nline two\nline three"
+    && value.composer.restoreShown
+    && (await page.locator(".attachment-page__composer-restore").textContent()) === "Undo"
+    && value.composer.status.includes("Replaced draft"),
+  `loading over unsent draft did not offer Undo: ${JSON.stringify(value.composer)}`);
+  await historyBtn.click();
+  await popover.waitFor({ state: "visible" });
+  await page.locator(".attachment-page__composer-history-load").nth(1).click();
+  await composer.type(" --edited");
+  assert((await state()).composer.draft === "first prompt --edited" && (await page.locator(".attachment-page__composer-restore").isVisible()),
+    "editing a history-loaded prompt lost Undo for original unsent draft");
+  // Insert the edited recalled prompt; once confirmed written, reopening
+  // Composer must still offer Restore for the never-inserted original draft!
+  await insert();
+  await until("recalled Insert pending", async () => (await state()).composer.status.startsWith("Inserting"));
+  await call("answer");
+  await until("recalled Insert confirmed", async () => !(await state()).composer.open);
+  await openComposer();
+  assert((await page.locator(".attachment-page__composer-restore").isVisible())
+    && (await page.locator(".attachment-page__composer-restore").textContent()) === "Restore",
+  "confirmed Insert of recalled prompt lost Restore for never-inserted stashed draft");
+  await page.locator(".attachment-page__composer-restore").click();
+  value = await state();
+  assert(value.composer.draft === "my unsent draft" && !value.composer.restoreShown && value.composer.status === "",
+    `Restore did not bring back original unsent draft: ${JSON.stringify(value.composer)}`);
+  // Remove the extra "first prompt --edited" entry so subsequent counts stay exact.
+  await historyBtn.click();
+  await popover.waitFor({ state: "visible" });
+  await page.locator(".attachment-page__composer-history-delete").nth(0).click();
+  await page.locator(".attachment-page__composer-history-close").click();
+  checked.push("draft replace Undo & post-insert Restore");
+
+  // 6. Per-row Copy writes clipboard without modifying draft or closing popover.
+  await page.evaluate(() => {
+    window.__copiedHistoryTexts = [];
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: {
+        writeText: async (text) => { window.__copiedHistoryTexts.push(text); },
+      },
+    });
+  });
+  await historyBtn.click();
+  await popover.waitFor({ state: "visible" });
+  await page.locator(".attachment-page__composer-history-copy").nth(0).click();
+  await until("copy feedback shown", async () => (await page.locator(".attachment-page__composer-history-copy").nth(0).getAttribute("data-copied")) === "true");
+  const copiedTexts = await page.evaluate(() => window.__copiedHistoryTexts);
+  assert(copiedTexts.length === 1 && copiedTexts[0] === "line one\nline two\nline three", `copy wrote wrong text: ${JSON.stringify(copiedTexts)}`);
+  assert((await popover.isVisible()) && (await state()).composer.draft === "my unsent draft",
+    "copy must leave popover open and draft untouched");
+  checked.push("per-row copy");
+
+  // 7. Escape isolation & progressive dismissal:
+  // When terminal holds focus while popover is open, Escape reaches the terminal (\x1b).
+  // When composer holds focus, first Escape closes only the popover; second closes Composer.
+  const inputsBeforeTermEsc = (await state()).inputs.length;
+  await page.locator("#typing-host .xterm-helper-textarea").focus();
+  await page.keyboard.press("Escape");
+  await until("terminal Escape sent while popover open", async () => (await state()).inputs.length > inputsBeforeTermEsc);
+  assert((await state()).inputs.at(-1) === "\x1b" && (await popover.isVisible()),
+    "Escape while terminal was focused was swallowed by history popover");
+  await composer.focus();
+  await page.keyboard.press("Escape");
+  assert(!(await popover.isVisible()) && (await state()).composer.open, "first Escape must close only the popover");
+  await page.keyboard.press("Escape");
+  assert(!(await state()).composer.open, "second Escape must close Composer");
+  checked.push("Escape isolation & progressive dismiss");
+
+  // 8. Session switch: smart default to All when new session has 0 entries, Other session badge, then This session once populated.
+  await call("switchSession", "history-two");
+  await call("live", "\x1b[?2004h");
+  await openComposer();
+  assert(await historyBtn.isVisible(), "history toggle must appear in new session when All has entries");
+  await historyBtn.click();
+  await popover.waitFor({ state: "visible" });
+  const smartDefault = await page.evaluate(() => ({
+    sessionPressed: document.querySelector('[data-history-filter="session"]')?.getAttribute("aria-pressed"),
+    allPressed: document.querySelector('[data-history-filter="all"]')?.getAttribute("aria-pressed"),
+    sessionCount: document.querySelector('[data-history-filter="session"] .attachment-page__composer-history-count')?.textContent,
+    allCount: document.querySelector('[data-history-filter="all"] .attachment-page__composer-history-count')?.textContent,
+    badges: Array.from(document.querySelectorAll(".attachment-page__composer-history-badge"), (n) => n.textContent),
+  }));
+  assert(smartDefault.allPressed === "true" && smartDefault.sessionCount === "0" && smartDefault.allCount === "2"
+    && smartDefault.badges.length === 2 && smartDefault.badges.every((b) => b === "Other session"),
+  `smart default to All failed: ${JSON.stringify(smartDefault)}`);
+  await page.locator('[data-history-filter="session"]').click();
+  assert(await page.locator(".attachment-page__composer-history-empty").isVisible(), "empty session tab must show empty message");
+  assert(!(await page.locator(".attachment-page__composer-history-clear").isVisible()), "empty session tab must hide Clear");
+  await page.locator(".attachment-page__composer-history-close").click();
+
+  await insertConfirmed("session two prompt");
+  await openComposer();
+  await historyBtn.click();
+  await popover.waitFor({ state: "visible" });
+  assert((await page.locator('[data-history-filter="session"]').getAttribute("aria-pressed")) === "true"
+    && (await page.locator('[data-history-filter="session"] .attachment-page__composer-history-count').textContent()) === "1"
+    && (await page.locator('[data-history-filter="all"] .attachment-page__composer-history-count').textContent()) === "3",
+  "populated session must default back to This session tab");
+  checked.push("session/all scoping");
+
+  // 9. Keyboard focus retention on Delete & Close, double-click Clear guard, and 2-tap Clear -> Confirm?.
+  await page.locator('[data-history-filter="all"]').click();
+  // Keyboard Enter on Delete must keep focus on a remaining delete button (never document.body).
+  await page.locator(".attachment-page__composer-history-delete").nth(2).focus();
+  await page.keyboard.press("Enter");
+  assert((await page.locator('[data-history-filter="all"] .attachment-page__composer-history-count').textContent()) === "2",
+    "single-entry keyboard delete did not decrement All count");
+  const focusAfterDelete = await page.evaluate(() => document.activeElement?.className ?? "");
+  assert(focusAfterDelete.includes("attachment-page__composer-history-delete"),
+    `keyboard Delete lost focus to ${JSON.stringify(focusAfterDelete)}`);
+  // Keyboard Enter on Close × must return focus to the history toggle button.
+  await page.locator(".attachment-page__composer-history-close").focus();
+  await page.keyboard.press("Enter");
+  assert(!(await popover.isVisible()), "keyboard Enter on Close did not close popover");
+  const focusAfterClose = await page.evaluate(() => document.activeElement?.className ?? "");
+  assert(focusAfterClose.includes("attachment-page__composer-history-toggle"),
+    `keyboard Close lost focus to ${JSON.stringify(focusAfterClose)}`);
+  // Reopen via keyboard Enter on toggle -> focus moves into popover!
+  await page.keyboard.press("Enter");
+  await popover.waitFor({ state: "visible" });
+  const focusAfterKbOpen = await page.evaluate(() => document.activeElement?.className ?? "");
+  assert(focusAfterKbOpen.includes("attachment-page__composer-history-tab"),
+    `keyboard toggle open did not move focus into popover: ${JSON.stringify(focusAfterKbOpen)}`);
+
+  // Rapid double-click on Clear must arm Confirm? WITHOUT immediately deleting!
+  const clearBtn = page.locator(".attachment-page__composer-history-clear");
+  await clearBtn.click();
+  await clearBtn.click();
+  assert((await clearBtn.getAttribute("data-confirm")) === "true" && (await clearBtn.textContent()) === "Confirm?"
+    && (await page.locator(".attachment-page__composer-history-item").count()) === 1,
+  "rapid double-click on Clear must not immediately delete history");
+  await page.waitForTimeout(430);
+  await clearBtn.click();
+  assert((await page.locator('[data-history-filter="session"] .attachment-page__composer-history-count').textContent()) === "0"
+    && (await page.locator('[data-history-filter="all"] .attachment-page__composer-history-count').textContent()) === "1",
+  "scoped Clear must remove only this session's prompts");
+
+  await page.locator('[data-history-filter="all"]').click();
+  assert((await clearBtn.textContent()) === "Clear all", "All tab clear button must be labeled Clear all");
+  await clearBtn.click();
+  assert((await clearBtn.getAttribute("data-confirm")) === "true" && (await clearBtn.textContent()) === "Clear all?",
+    "All tab armed clear button must ask Clear all?");
+  await page.waitForTimeout(430);
+  await clearBtn.click();
+  assert(!(await popover.isVisible()) && !(await historyBtn.isVisible()),
+    "clearing all history must close popover and hide toggle button");
+  checked.push("keyboard focus, dblclick guard & 2-tap clear");
+
+  // 10. Desktop ↑/↓ cycling through session history (including multiline) and exiting on edit / ArrowLeft.
+  await insertConfirmed("cmd-one");
+  await insertConfirmed("multi-a\nmulti-b");
+  await insertConfirmed("cmd-three");
+  await openComposer();
+  await composer.focus();
+  await page.keyboard.press("ArrowUp");
+  assert((await composer.inputValue()) === "cmd-three", "first ArrowUp must load newest session prompt");
+  await page.keyboard.press("ArrowUp");
+  assert((await composer.inputValue()) === "multi-a\nmulti-b", "second ArrowUp must load multiline prompt");
+  await page.keyboard.press("ArrowUp");
+  assert((await composer.inputValue()) === "cmd-one", "third ArrowUp must load oldest prompt");
+  await page.keyboard.press("ArrowDown");
+  assert((await composer.inputValue()) === "multi-a\nmulti-b", "ArrowDown must step forward to multiline prompt");
+  await page.keyboard.press("ArrowDown");
+  assert((await composer.inputValue()) === "cmd-three", "ArrowDown must step past multiline prompt cleanly");
+  await page.keyboard.press("ArrowDown");
+  assert((await composer.inputValue()) === "", "ArrowDown past newest must return to empty draft");
+
+  // Typing exits browse mode so ArrowUp does not overwrite edits.
+  await page.keyboard.press("ArrowUp");
+  await page.keyboard.type(" --flag");
+  await page.keyboard.press("ArrowUp");
+  assert((await composer.inputValue()) === "cmd-three --flag", "ArrowUp after typing must not overwrite edited draft");
+
+  // ArrowLeft on a multiline recalled entry exits browse mode cleanly.
+  await composer.fill("");
+  await page.keyboard.press("ArrowUp");
+  await page.keyboard.press("ArrowUp");
+  assert((await composer.inputValue()) === "multi-a\nmulti-b", "recalled multiline entry before ArrowLeft");
+  await page.keyboard.press("ArrowLeft");
+  await page.keyboard.press("ArrowUp");
+  assert((await composer.inputValue()) === "multi-a\nmulti-b", "ArrowLeft must exit history browse mode for multiline editing");
+
+  // External storage clear resets arrow-browse cache so stale entries cannot load.
+  await composer.fill("");
+  await page.keyboard.press("ArrowUp");
+  assert((await composer.inputValue()) === "cmd-three", "entered browse mode before external clear");
+  await page.evaluate(() => {
+    localStorage.removeItem("persea-terminal.composer.history.v1");
+    window.dispatchEvent(new StorageEvent("storage", { key: "persea-terminal.composer.history.v1", newValue: null }));
+  });
+  await composer.fill("");
+  await page.keyboard.press("ArrowUp");
+  assert((await composer.inputValue()) === "", "ArrowUp loaded stale entry after external storage clear");
+  checked.push("desktop arrow cycling");
+
+  // 10b. 20-entry scroll test: flex: none keeps full row heights and scrollable list.
+  await page.evaluate(() => {
+    const now = Date.now();
+    const entries = Array.from({ length: 20 }, (_, i) => ({
+      id: `bulk-${i}`,
+      scope: "typing-pause-history-two",
+      text: `prompt number ${i + 1}\nsecond line for row ${i + 1}`,
+      insertedAt: now - i * 1_000,
+    }));
+    localStorage.setItem("persea-terminal.composer.history.v1", JSON.stringify(entries));
+    window.dispatchEvent(new StorageEvent("storage", { key: "persea-terminal.composer.history.v1", newValue: localStorage.getItem("persea-terminal.composer.history.v1") }));
+  });
+  await historyBtn.click();
+  await popover.waitFor({ state: "visible" });
+  const scrollMetrics = await page.evaluate(() => {
+    const list = document.querySelector(".attachment-page__composer-history-list");
+    const items = Array.from(document.querySelectorAll(".attachment-page__composer-history-item"), (n) => n.getBoundingClientRect().height);
+    return {
+      count: items.length,
+      minRowHeight: Math.min(...items),
+      scrollHeight: list.scrollHeight,
+      clientHeight: list.clientHeight,
+    };
+  });
+  assert(scrollMetrics.count === 20 && scrollMetrics.minRowHeight >= 44 && scrollMetrics.scrollHeight > scrollMetrics.clientHeight + 200,
+    `20-entry history list collapsed instead of scrolling: ${JSON.stringify(scrollMetrics)}`);
+  checked.push("20-entry scroll");
+
+  assert(errors.length === 0, `composer history desktop errors: ${JSON.stringify(errors)}`);
+  await context.close();
+
+  // 11. Phone-320 (coarse touch) containment, 44px touch targets, and 8-theme contrast.
+  const phoneContext = await browser.newContext({ viewport: { width: 320, height: 568 }, hasTouch: true, isMobile: true, deviceScaleFactor: 2 });
+  const phonePage = await phoneContext.newPage();
+  const phoneErrors = [];
+  phonePage.on("pageerror", (error) => phoneErrors.push(String(error)));
+  phonePage.on("console", (message) => { if (message.type() === "error") phoneErrors.push(message.text()); });
+  await phonePage.goto(origin, { waitUntil: "load" });
+  await phonePage.waitForFunction(() => document.body?.dataset.typingPauseReady === "true");
+  await phonePage.evaluate(() => {
+    const now = Date.now();
+    localStorage.setItem("persea-terminal.composer.history.v1", JSON.stringify([
+      { id: "p1", scope: "typing-pause-history-phone", text: "deploy staging --verify\ncheck health endpoint", insertedAt: now - 15_000 },
+      { id: "p2", scope: "typing-pause-other", text: "git status --short", insertedAt: now - 120_000 },
+    ]));
+  });
+  await phonePage.evaluate(() => window.__typing_pause.reset("history-phone"));
+  await phonePage.evaluate(() => window.__typing_pause.admit());
+  await phonePage.locator(".persea-unified-composer-toggle").tap();
+  const phoneTextarea = phonePage.locator(".attachment-page__composer-textarea");
+  const phoneComposerFocused = () => phonePage.evaluate(() => document.activeElement?.classList.contains("attachment-page__composer-textarea") === true);
+  // Keyboard-open focus neutrality: opening History & switching tabs preserves textarea focus.
+  await phoneTextarea.focus();
+  assert(await phoneComposerFocused(), "phone composer textarea did not take focus");
+  await phonePage.locator(".attachment-page__composer-history-toggle").tap();
+  await phonePage.locator(".attachment-page__composer-history").waitFor({ state: "visible" });
+  assert(await phoneComposerFocused(), "opening History dropped coarse-pointer keyboard focus");
+  // Switch to All and arm Clear -> Confirm? so every button state is measured at 320px!
+  await phonePage.locator('[data-history-filter="all"]').tap();
+  assert(await phoneComposerFocused(), "switching History tab dropped coarse-pointer keyboard focus");
+  await phonePage.locator(".attachment-page__composer-history-clear").tap();
+  assert(await phoneComposerFocused(), "arming Clear dropped coarse-pointer keyboard focus");
+
+  const phoneMetrics = await phonePage.evaluate(() => {
+    const pop = document.querySelector(".attachment-page__composer-history").getBoundingClientRect();
+    const panel = document.querySelector(".attachment-page__composer").getBoundingClientRect();
+    const toolbar = document.querySelector(".persea-unified-toolbar").getBoundingClientRect();
+    const buttons = Array.from(document.querySelectorAll(
+      ".attachment-page__composer-history button, .attachment-page__composer-history-toggle",
+    )).filter((node) => !node.hidden && getComputedStyle(node).display !== "none" && node.getClientRects().length > 0).map((node) => {
+      const r = node.getBoundingClientRect();
+      return {
+        label: node.getAttribute("aria-label") || node.textContent?.trim(),
+        width: r.width,
+        height: r.height,
+        left: r.left,
+        right: r.right,
+      };
+    });
+    return { pop: { top: pop.top, bottom: pop.bottom, left: pop.left, right: pop.right }, panelTop: panel.top, toolbarBottom: toolbar.bottom, buttons };
+  });
+  assert(phoneMetrics.pop.left >= 0 && phoneMetrics.pop.right <= 320.5
+    && phoneMetrics.pop.top >= phoneMetrics.toolbarBottom - 1 && phoneMetrics.pop.bottom <= phoneMetrics.panelTop + 1,
+  `phone-320 popover out of bounds: ${JSON.stringify(phoneMetrics)}`);
+  const undersized = phoneMetrics.buttons.filter((b) => b.width < 43.5 || b.height < 43.5);
+  assert(undersized.length === 0, `phone-320 undersized history touch targets: ${JSON.stringify(undersized)}`);
+  const clipped = phoneMetrics.buttons.filter((b) => b.left < -0.5 || b.right > 320.5);
+  assert(clipped.length === 0, `phone-320 clipped history controls: ${JSON.stringify(clipped)}`);
+
+  const themes = ["default", "rose-pine", "rose-pine-dawn", "solarized-dark", "gruvbox-dark", "one-dark", "dracula", "catppuccin-mocha"];
+  for (const theme of themes) {
+    await phonePage.evaluate((id) => window.__typing_pause.setTheme(id), theme);
+    const samples = await phonePage.evaluate(() => {
+      const alphaOf = (val) => {
+        if (val === "transparent") return 0;
+        const m = String(val).match(/[\d.]+(?:e[-+]?\d+)?/gi);
+        if (!m) return 1;
+        return (/^rgba\(|^color\(/i.test(String(val)) && m.length > 3) ? Number(m[3]) : 1;
+      };
+      const effBg = (el) => {
+        for (let node = el; node; node = node.parentElement) {
+          const bg = getComputedStyle(node).backgroundColor;
+          if (alphaOf(bg) > 0.5) return bg;
+        }
+        return getComputedStyle(document.documentElement).backgroundColor;
+      };
+      const read = (sel) => {
+        const node = document.querySelector(sel);
+        if (!node) return null;
+        return { sel, fg: getComputedStyle(node).color, bg: effBg(node) };
+      };
+      return [
+        read(".attachment-page__composer-history-preview"),
+        read(".attachment-page__composer-history-meta"),
+        read('.attachment-page__composer-history-tab[aria-pressed="true"]'),
+        read('.attachment-page__composer-history-clear[data-confirm="true"]'),
+        read(".attachment-page__composer-history-footer"),
+      ].filter(Boolean);
+    });
+    for (const sample of samples) {
+      const ratio = contrast(sample.fg, sample.bg);
+      assert(ratio >= 4.5, `${theme} ${sample.sel} contrast ${ratio.toFixed(2)} < 4.5 (${sample.fg} on ${sample.bg})`);
+    }
+  }
+  assert(phoneErrors.length === 0, `composer history phone errors: ${JSON.stringify(phoneErrors)}`);
+  await phoneContext.close();
+  checked.push("phone-320 targets & 8-theme contrast");
+
+  // 12. Short viewports (320×260 keyboard-up portrait & 568×210 landscape):
+  // compact mode engages, never covers toolbar or escapes shell top, and rows remain usable.
+  for (const [label, vw, vh] of [["phone-320x260", 320, 260], ["landscape-568x210", 568, 210]]) {
+    const shortCtx = await browser.newContext({ viewport: { width: vw, height: vh }, hasTouch: true, isMobile: true, deviceScaleFactor: 2 });
+    const shortPage = await shortCtx.newPage();
+    const shortErrors = [];
+    shortPage.on("pageerror", (error) => shortErrors.push(String(error)));
+    shortPage.on("console", (message) => { if (message.type() === "error") shortErrors.push(message.text()); });
+    await shortPage.goto(origin, { waitUntil: "load" });
+    await shortPage.waitForFunction(() => document.body?.dataset.typingPauseReady === "true");
+    await shortPage.evaluate(() => {
+      const now = Date.now();
+      localStorage.setItem("persea-terminal.composer.history.v1", JSON.stringify(
+        Array.from({ length: 8 }, (_, i) => ({
+          id: `short-${i}`,
+          scope: "typing-pause-history-short",
+          text: `short viewport prompt ${i + 1}`,
+          insertedAt: now - i * 1_000,
+        })),
+      ));
+    });
+    await shortPage.evaluate(() => window.__typing_pause.reset("history-short"));
+    await shortPage.evaluate(() => window.__typing_pause.admit());
+    await shortPage.locator(".persea-unified-composer-toggle").tap();
+    await shortPage.locator(".attachment-page__composer-history-toggle").tap();
+    await shortPage.locator(".attachment-page__composer-history").waitFor({ state: "visible" });
+    const shortGeom = await shortPage.evaluate(() => {
+      const popEl = document.querySelector(".attachment-page__composer-history");
+      const pop = popEl.getBoundingClientRect();
+      const toolbar = document.querySelector(".persea-unified-toolbar").getBoundingClientRect();
+      const list = document.querySelector(".attachment-page__composer-history-list");
+      const listRect = list.getBoundingClientRect();
+      const firstRow = document.querySelector(".attachment-page__composer-history-item")?.getBoundingClientRect();
+      return {
+        compact: popEl.dataset.compact,
+        pop: { top: pop.top, bottom: pop.bottom, left: pop.left, right: pop.right, height: pop.height },
+        toolbarBottom: toolbar.bottom,
+        listHeight: listRect.height,
+        listScrollHeight: list.scrollHeight,
+        firstRowHeight: firstRow?.height ?? 0,
+      };
+    });
+    assert(shortGeom.compact === "true", `${label}: compact mode did not engage: ${JSON.stringify(shortGeom)}`);
+    assert(shortGeom.pop.top >= shortGeom.toolbarBottom - 0.5 && shortGeom.pop.top >= 0 && shortGeom.pop.bottom <= vh + 0.5,
+      `${label}: compact popover overlapped toolbar or escaped viewport: ${JSON.stringify(shortGeom)}`);
+    assert(shortGeom.listHeight >= 48 && shortGeom.firstRowHeight >= 44 && shortGeom.listScrollHeight > shortGeom.listHeight,
+      `${label}: compact list has unusable row height or no scroll: ${JSON.stringify(shortGeom)}`);
+    assert(shortErrors.length === 0, `${label}: errors ${JSON.stringify(shortErrors)}`);
+    await shortCtx.close();
+  }
+  checked.push("short-viewport compact mode");
+
   return checked;
 }
 
