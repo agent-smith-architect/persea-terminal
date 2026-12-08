@@ -11,6 +11,7 @@ export { decodeBrowserFrame, decodeServerFrame, encodeBrowserFrame, encodeServer
 export { WebSocketAttachmentTransport } from "./websocket_attachment_transport";
 
 import { validateComposerStorageScope } from "./composer_storage_scope";
+import { pruneComposerHistory } from "./composer_history";
 import { UnifiedPaneController, fetchInventory, freshHandle, type ResolvedPaneIdentity, type SessionSwitchBoundState, type SessionSwitchCommitPhase, type UnifiedEngine, type UnifiedPaneObserver } from "./unified_pane_controller";
 import { Dashboard, adoptFailureMessage, authorityFromDraftScope, parseHistoryChoice, resolvablePanePath, resolveDraftScope, takeVerifiedTerminalHandle, unifiedAdoptURL, unifiedBlockedMessage, type AttachmentMode, type DashboardSession, type HistoryChoice } from "./dashboard";
 import { boundedFetch, RequestTimeoutError } from "./bounded_fetch";
@@ -912,11 +913,16 @@ async function bootCurrentRoute(): Promise<void> {
 }
 
 async function boot(): Promise<void> {
+  pruneComposerHistory();
   // One document-level popstate owner across /, /terminal, and /workspace so
   // browser Back and Forward always dispose the outgoing mount cleanly before
   // rendering the destination route.
   if (!popStateInstalled) {
     popStateInstalled = true;
+    window.setInterval(() => pruneComposerHistory(), 15 * 60 * 1000);
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "visible") pruneComposerHistory();
+    });
     window.addEventListener("popstate", () => {
       if (window.location.pathname === "/workspace" && activeWorkspaceRouter) {
         activeWorkspaceRouter.syncLocation();

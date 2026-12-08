@@ -66,6 +66,7 @@
    coarse-pointer height-only gate keeps the change out of fitFont. Everything
    below is an ancestor-scoped compact restyle of the shared component. */
 .persea-unified-composer-dock {
+  position: relative;
   min-width: 0;
 }
 .persea-unified-composer-dock[data-composer="open"] {
@@ -225,6 +226,42 @@
   background: color-mix(in srgb, var(--persea-chrome-fg, #f3f4f6) 8%, transparent);
 }
 .persea-unified-composer-dock .attachment-page__composer .attachment-page__composer-close:focus-visible {
+  outline: 2px solid var(--persea-accent, #8fc7ff);
+  outline-offset: 2px;
+  border-color: var(--persea-accent, #8fc7ff);
+}
+.persea-unified-composer-dock .attachment-page__composer .attachment-page__composer-history-toggle[hidden] {
+  display: none;
+}
+.persea-unified-composer-dock .attachment-page__composer .attachment-page__composer-history-toggle:not([hidden]) {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-color: transparent;
+  background: transparent;
+  color: var(--persea-chrome-muted-fg, #c5d5ec);
+  padding: 0;
+}
+.persea-unified-composer-dock .attachment-page__composer .attachment-page__composer-history-toggle > svg {
+  width: 17px;
+  height: 17px;
+  display: block;
+  flex: none;
+  pointer-events: none;
+}
+@media (hover: hover) {
+  .persea-unified-composer-dock .attachment-page__composer .attachment-page__composer-history-toggle:hover {
+    border-color: color-mix(in srgb, var(--persea-chrome-fg, #f3f4f6) 32%, transparent);
+    background: color-mix(in srgb, var(--persea-chrome-fg, #f3f4f6) 8%, transparent);
+    color: var(--persea-chrome-fg, #f3f4f6);
+  }
+}
+.persea-unified-composer-dock .attachment-page__composer .attachment-page__composer-history-toggle[aria-expanded="true"] {
+  border-color: color-mix(in srgb, var(--persea-accent, #8fc7ff) 55%, var(--persea-chrome-fg, #f3f4f6));
+  background: color-mix(in srgb, var(--persea-accent, #8fc7ff) 18%, var(--persea-chrome-bg, #1b1e25));
+  color: var(--persea-chrome-fg, #f3f4f6);
+}
+.persea-unified-composer-dock .attachment-page__composer .attachment-page__composer-history-toggle:focus-visible {
   outline: 2px solid var(--persea-accent, #8fc7ff);
   outline-offset: 2px;
   border-color: var(--persea-accent, #8fc7ff);
@@ -408,4 +445,314 @@
   border-color: #596171;
   background: #1b1e25;
   color: #f3f4f6;
+}
+
+/* Recent-prompts floating popover: mounted as a sibling of the composer panel
+   inside the dock so panel overflow: hidden never clips it and opening it
+   triggers zero terminal layout shift. */
+.attachment-page__composer-history[hidden] {
+  display: none;
+}
+.attachment-page__composer-history:not([hidden]) {
+  position: absolute;
+  z-index: 14;
+  left: max(0.5rem, calc((100% - min(68rem, 100%)) / 2 + 0.5rem));
+  bottom: calc(100% + 0.35rem);
+  width: min(34rem, calc(100% - 1rem));
+  max-height: var(--persea-composer-history-max-height, 18rem);
+  box-sizing: border-box;
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr) auto;
+  overflow: hidden;
+  border: 1px solid color-mix(in srgb, var(--persea-chrome-fg, #f3f4f6) 28%, var(--persea-chrome-bg, #1b1e25));
+  border-radius: 0.6rem;
+  background: var(--persea-chrome-bg, #1b1e25);
+  color: var(--persea-chrome-fg, #f3f4f6);
+  box-shadow: 0 12px 32px rgb(0 0 0 / 44%);
+  font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+}
+/* Short-viewport compact mode (mobile keyboard open, landscape phone, tight
+   split panes): overlap the composer inside the dock and drop the footer so
+   the scrollable prompt list keeps full usable row height below the toolbar. */
+.attachment-page__composer-history[data-compact="true"]:not([hidden]) {
+  bottom: 0.25rem;
+  grid-template-rows: auto minmax(0, 1fr);
+}
+.attachment-page__composer-history[data-compact="true"] .attachment-page__composer-history-header {
+  padding: 0.2rem 0.35rem;
+}
+.attachment-page__composer-history[data-compact="true"] .attachment-page__composer-history-tab,
+.attachment-page__composer-history[data-compact="true"] .attachment-page__composer-history-clear {
+  padding-inline: 0.38rem;
+}
+.attachment-page__composer-history[data-compact="true"] .attachment-page__composer-history-footer {
+  display: none;
+}
+.persea-unified-terminal[data-theme="rose-pine-dawn"] .attachment-page__composer-history {
+  box-shadow: 0 12px 30px rgba(87, 82, 121, 0.18);
+}
+.attachment-page__composer-history-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 0.25rem;
+  padding: 0.35rem 0.45rem;
+  border-bottom: 1px solid color-mix(in srgb, var(--persea-chrome-fg, #f3f4f6) 14%, var(--persea-chrome-bg, #1b1e25));
+}
+.attachment-page__composer-history-tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.2rem;
+  min-width: 0;
+}
+.attachment-page__composer-history-tab {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.3rem;
+  box-sizing: border-box;
+  min-height: 30px;
+  padding: 0.2rem 0.5rem;
+  border: 1px solid transparent;
+  border-radius: 0.4rem;
+  background: transparent;
+  color: var(--persea-chrome-muted-fg, #c5d5ec);
+  font: 600 0.74rem/1.1 system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  white-space: nowrap;
+  cursor: pointer;
+  touch-action: manipulation;
+  -webkit-user-select: none;
+  user-select: none;
+}
+.attachment-page__composer-history-tab[aria-pressed="true"] {
+  border-color: color-mix(in srgb, var(--persea-accent, #8fc7ff) 52%, var(--persea-chrome-fg, #f3f4f6));
+  background: color-mix(in srgb, var(--persea-accent, #8fc7ff) 16%, var(--persea-chrome-bg, #1b1e25));
+  color: var(--persea-chrome-fg, #f3f4f6);
+}
+.attachment-page__composer-history-count {
+  font-variant-numeric: tabular-nums;
+  font-size: 0.68rem;
+  color: var(--persea-chrome-muted-fg, #c5d5ec);
+}
+.attachment-page__composer-history-tab[aria-pressed="true"] .attachment-page__composer-history-count {
+  color: var(--persea-chrome-fg, #f3f4f6);
+}
+.attachment-page__composer-history-header-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.2rem;
+  margin-left: auto;
+}
+.attachment-page__composer-history-clear[hidden] {
+  display: none;
+}
+.attachment-page__composer-history-clear {
+  box-sizing: border-box;
+  min-height: 30px;
+  padding: 0.2rem 0.5rem;
+  border: 1px solid transparent;
+  border-radius: 0.4rem;
+  background: transparent;
+  color: var(--persea-chrome-muted-fg, #c5d5ec);
+  font: 600 0.72rem/1.1 system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  white-space: nowrap;
+  cursor: pointer;
+  touch-action: manipulation;
+  -webkit-user-select: none;
+  user-select: none;
+}
+.attachment-page__composer-history-clear[data-confirm="true"] {
+  border-color: var(--persea-chrome-danger-fg, #ffb4ab);
+  background: color-mix(in srgb, var(--persea-chrome-danger-fg, #ffb4ab) 14%, var(--persea-chrome-bg, #1b1e25));
+  color: var(--persea-chrome-danger-fg, #ffb4ab);
+}
+.attachment-page__composer-history-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  box-sizing: border-box;
+  min-width: 30px;
+  min-height: 30px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 0.4rem;
+  background: transparent;
+  color: var(--persea-chrome-muted-fg, #c5d5ec);
+  font-size: 1.05rem;
+  line-height: 1;
+  cursor: pointer;
+  touch-action: manipulation;
+  -webkit-user-select: none;
+  user-select: none;
+}
+.attachment-page__composer-history-list[hidden] {
+  display: none;
+}
+.attachment-page__composer-history-list:not([hidden]) {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  margin: 0;
+  padding: 0.35rem 0.4rem;
+  list-style: none;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  min-height: 0;
+}
+/* flex: none prevents flex-shrink from squashing rows inside the height-capped
+   scroll container when overflow: hidden sets automatic min-height to 0. */
+.attachment-page__composer-history-item {
+  flex: none;
+  display: flex;
+  align-items: stretch;
+  gap: 0.2rem;
+  min-width: 0;
+  border: 1px solid color-mix(in srgb, var(--persea-chrome-fg, #f3f4f6) 14%, var(--persea-chrome-bg, #1b1e25));
+  border-radius: 0.45rem;
+  background: color-mix(in srgb, var(--persea-chrome-fg, #f3f4f6) 4%, var(--persea-chrome-bg, #1b1e25));
+  overflow: hidden;
+}
+.attachment-page__composer-history-load {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  justify-content: center;
+  gap: 0.18rem;
+  padding: 0.4rem 0.5rem;
+  border: 0;
+  background: transparent;
+  color: var(--persea-chrome-fg, #f3f4f6);
+  text-align: left;
+  cursor: pointer;
+  touch-action: manipulation;
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-touch-callout: none;
+}
+.attachment-page__composer-history-preview {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  max-width: 100%;
+  color: var(--persea-chrome-fg, #f3f4f6);
+  font: 500 0.78rem/1.35 ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.attachment-page__composer-history-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+  color: var(--persea-chrome-muted-fg, #c5d5ec);
+  font: 500 0.68rem/1.2 system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+}
+.attachment-page__composer-history-badge {
+  padding: 0.05rem 0.35rem;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--persea-chrome-fg, #f3f4f6) 24%, var(--persea-chrome-bg, #1b1e25));
+  background: color-mix(in srgb, var(--persea-chrome-fg, #f3f4f6) 8%, var(--persea-chrome-bg, #1b1e25));
+  color: var(--persea-chrome-fg, #f3f4f6);
+  font-size: 0.64rem;
+  font-weight: 600;
+}
+.attachment-page__composer-history-row-actions {
+  display: flex;
+  align-items: center;
+  gap: 0.15rem;
+  padding: 0.2rem 0.25rem 0.2rem 0;
+  flex: 0 0 auto;
+}
+.attachment-page__composer-history-action {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  box-sizing: border-box;
+  min-width: 30px;
+  min-height: 30px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 0.38rem;
+  background: transparent;
+  color: var(--persea-chrome-muted-fg, #c5d5ec);
+  font-size: 1rem;
+  line-height: 1;
+  cursor: pointer;
+  touch-action: manipulation;
+  -webkit-user-select: none;
+  user-select: none;
+}
+.attachment-page__composer-history-action > svg {
+  width: 15px;
+  height: 15px;
+  display: block;
+  flex: none;
+  pointer-events: none;
+}
+@media (hover: hover) {
+  .attachment-page__composer-history-tab:hover,
+  .attachment-page__composer-history-clear:hover,
+  .attachment-page__composer-history-close:hover {
+    background: color-mix(in srgb, var(--persea-chrome-fg, #f3f4f6) 8%, var(--persea-chrome-bg, #1b1e25));
+    color: var(--persea-chrome-fg, #f3f4f6);
+  }
+  .attachment-page__composer-history-item:hover {
+    border-color: color-mix(in srgb, var(--persea-accent, #8fc7ff) 44%, var(--persea-chrome-bg, #1b1e25));
+  }
+  .attachment-page__composer-history-load:hover {
+    background: color-mix(in srgb, var(--persea-accent, #8fc7ff) 10%, transparent);
+  }
+  .attachment-page__composer-history-action:hover {
+    border-color: color-mix(in srgb, var(--persea-chrome-fg, #f3f4f6) 26%, transparent);
+    background: color-mix(in srgb, var(--persea-chrome-fg, #f3f4f6) 8%, var(--persea-chrome-bg, #1b1e25));
+    color: var(--persea-chrome-fg, #f3f4f6);
+  }
+}
+.attachment-page__composer-history-copy[data-copied="true"] {
+  border-color: color-mix(in srgb, var(--persea-accent, #8fc7ff) 55%, var(--persea-chrome-fg, #f3f4f6));
+  background: color-mix(in srgb, var(--persea-accent, #8fc7ff) 18%, var(--persea-chrome-bg, #1b1e25));
+  color: var(--persea-chrome-fg, #f3f4f6);
+}
+.attachment-page__composer-history-empty[hidden] {
+  display: none;
+}
+.attachment-page__composer-history-empty:not([hidden]) {
+  padding: 1rem 0.75rem;
+  text-align: center;
+  color: var(--persea-chrome-muted-fg, #c5d5ec);
+  font-size: 0.78rem;
+}
+.attachment-page__composer-history-footer {
+  padding: 0.3rem 0.55rem;
+  border-top: 1px solid color-mix(in srgb, var(--persea-chrome-fg, #f3f4f6) 12%, var(--persea-chrome-bg, #1b1e25));
+  color: var(--persea-chrome-muted-fg, #c5d5ec);
+  font-size: 0.68rem;
+  line-height: 1.25;
+}
+.attachment-page__composer-history-tab:focus-visible,
+.attachment-page__composer-history-clear:focus-visible,
+.attachment-page__composer-history-close:focus-visible,
+.attachment-page__composer-history-load:focus-visible,
+.attachment-page__composer-history-action:focus-visible {
+  outline: 2px solid var(--persea-accent, #8fc7ff);
+  outline-offset: -2px;
+}
+@media (pointer: coarse) {
+  .attachment-page__composer-history-tab,
+  .attachment-page__composer-history-clear,
+  .attachment-page__composer-history-close,
+  .attachment-page__composer-history-action {
+    min-width: 44px;
+    min-height: 44px;
+  }
+  .attachment-page__composer-history-load {
+    min-height: 44px;
+  }
+  .attachment-page__composer-history-row-actions {
+    gap: 0.35rem;
+  }
 }

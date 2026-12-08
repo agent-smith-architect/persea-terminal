@@ -237,6 +237,7 @@
 .attachment-page__composer[data-content="sent"] .attachment-page__composer-guard-actions,
 .attachment-page__composer[data-content="sent"] .attachment-page__composer-fix,
 .attachment-page__composer[data-content="sent"] .attachment-page__composer-clear,
+.attachment-page__composer[data-content="sent"] .attachment-page__composer-history-toggle,
 .attachment-page__composer[data-content="sent"] .attachment-page__composer-send {
   display: none;
 }
