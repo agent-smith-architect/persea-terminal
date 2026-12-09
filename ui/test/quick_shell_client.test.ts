@@ -8,7 +8,7 @@ import {
   syntheticInventoryForEphemeral,
   type EphemeralListResult,
 } from "../src/quick_shell_client";
-import { clampQuickShellSize, parseQuickShellPrefs } from "../src/quick_shell_drawer";
+import { clampQuickShellSize, formatQuickShellTabLabel, parseQuickShellPrefs } from "../src/quick_shell_drawer";
 import { computeNormalLiveTailTop } from "../src/unified_terminal_page";
 
 function fail(message: string): never {
@@ -299,6 +299,20 @@ equal(
   }),
   80,
   "ultra-short viewport pins cursorTopY so cursor is never scrolled off top",
+);
+
+// Multi-realm & busy tab label formatting.
+equal(formatQuickShellTabLabel(rec, false), "sample-app", "single-realm tab label shows path tail");
+equal(formatQuickShellTabLabel(rec, true), "local \u00b7 sample-app", "multi-realm tab label prefixes realm");
+equal(
+  formatQuickShellTabLabel({ ...rec, busy: true, paneCommand: "pytest" }, true),
+  "local \u00b7 sample-app (pytest)",
+  "multi-realm busy tab label includes realm and command",
+);
+equal(
+  formatQuickShellTabLabel({ ...rec, panePath: undefined, busy: true, paneCommand: "vim" }, false),
+  "local (vim)",
+  "pathless busy tab label falls back to realm with command",
 );
 
 console.log("quick shell client & prefs unit tests: PASS");

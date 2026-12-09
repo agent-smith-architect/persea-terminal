@@ -5571,7 +5571,7 @@ export class WorkspacePage {
     }
     const plural = state.liveCount > 1 ? `${state.liveCount} quick shells` : "quick shell";
     if (state.open) {
-      btn.setAttribute("aria-label", "Minimize quick shell");
+      btn.setAttribute("aria-label", `Minimize ${plural}`);
       btn.title = `Minimize ${plural} (keeps running — Alt+Shift+F6, then T)`;
     } else if (state.minimized) {
       btn.setAttribute("aria-label", `Restore minimized ${plural}`);
@@ -5597,6 +5597,9 @@ export class WorkspacePage {
   }
 
   private showQuickShellToast(message: string): void {
+    if (this.quickShellDrawer?.showNoticeToast(message)) {
+      return;
+    }
     const activePane = this.designated ? this.panes.get(this.designated) : undefined;
     if (activePane?.controller && !activePane.controller.state().disposed) {
       activePane.controller.showNoticeToast(message);
@@ -5812,6 +5815,7 @@ export class WorkspacePage {
     this.quickShellDrawer = undefined;
     this.quickShellButton = undefined;
     this.quickShellDot = undefined;
+    this.quickShellCount = undefined;
     this.flushParkedPanes();
     for (const pane of this.panes.values()) pane.controller?.dispose(reason);
     this.panes.clear();
