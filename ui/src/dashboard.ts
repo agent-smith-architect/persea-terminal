@@ -16,6 +16,7 @@ import {
 export { formatPreviewMeta, parsePreview, previewFailureMessage, previewRequestPath };
 export type { SessionPreview };
 import { SCROLLBACK_CHOICES as HISTORY_CHOICES, ADOPTION_HISTORY_ROWS, SCROLLBACK_STORAGE_KEY, TERMINAL_SCROLLBACK_STORAGE_KEY, type ScrollbackRows as HistoryChoice, createScrollbackControl, readScrollbackRows, readTerminalScrollbackRows, saveScrollbackRows } from "./scrollback_preferences";
+import { clearTerminalFontContext, pruneWorkspaceFontContexts, workspaceFontContext } from "./terminal_font_preferences";
 import { defaultSessionState, landingMemoryState, parseDefaultSessionPreference, newOperationId, pendingIdentityFromSession, readLastSession, stagePendingSession, type DefaultSessionPreference, type DefaultSessionState, type LastSessionRecord } from "./session_memory";
 import { PANE_CAP, addLeaf, arrangeWithPreset, availablePresetsForCount, leaf, leafEntries, presetLabel, removeLeaf, sameSession, sessionKey, type SessionSelector, type WorkspaceLayoutPreset, type WorkspaceNode } from "./workspace_model";
 import { renderWorkspaceDiagram } from "./workspace_diagram";
@@ -1002,6 +1003,7 @@ export class Dashboard {
       const list = await this.workspaceAPI.list();
       if (serial !== this.workspaceSerial || this.destroyed) return;
       this.workspaceRecords = list.items;
+      pruneWorkspaceFontContexts(new Set(list.items.map((item) => item.workspaceId)));
       if (this.workspaceStatus.dataset.refreshFailure === "true") { this.workspaceStatus.replaceChildren(); delete this.workspaceStatus.dataset.refreshFailure; }
       preserveFocus(() => this.renderWorkspaces());
     } catch (error) {
@@ -1945,6 +1947,7 @@ export class Dashboard {
     button.disabled = true; this.gate.setMutating(true); status.textContent = "Deleting workspace…";
     try {
       await this.workspaceAPI.delete(record);
+      clearTerminalFontContext(workspaceFontContext(record.workspaceId));
       this.workspaceSerial += 1;
       this.workspaceRecords = Object.freeze(this.workspaceRecords.filter((item) => item.workspaceId !== record.workspaceId));
       this.renderWorkspaces();

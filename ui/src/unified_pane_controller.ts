@@ -288,6 +288,7 @@ export type UnifiedPaneControllerOptions = Readonly<{
   aliasLabel?: string;
   imageRealm?: string;
   composerStorageScope?: string;
+  fontScopeContext?: string;
   stageImage?(file: File, signal: AbortSignal): Promise<ComposerStagedImage>;
   stageImageForRealm?(realm: string, file: File, signal: AbortSignal): Promise<ComposerStagedImage>;
   mintReloadHandle?(source: string, signal: AbortSignal): Promise<string>;
@@ -439,6 +440,7 @@ export class UnifiedPaneController {
     this.page = new UnifiedTerminalPage({
       root, port: this.transport, capabilityMode: mode, styleNonce, historyRows,
       ...(options.incarnationKey ? { scrollbackScope: options.incarnationKey } : {}),
+      ...(options.fontScopeContext ? { fontScopeContext: options.fontScopeContext } : {}),
       ...(options.onScrollbackChanged ? { onScrollbackChanged: options.onScrollbackChanged } : {}),
       reloadRecordedHistory: () => {
         if (this.disposed || this.currentSource === null || this.refitPending || this.switchPending || this.reconnecting || this.transport.endpointReplacementBusy()) return false;
@@ -847,6 +849,11 @@ export class UnifiedPaneController {
   reparentTo(nextRoot: HTMLElement, workspaceCell: boolean): void {
     if (this.disposed) return;
     this.page.reparentTo(nextRoot, workspaceCell);
+  }
+
+  setFontScopeContext(context: string | undefined, options?: Readonly<{ carry?: boolean }>): void {
+    if (this.disposed) return;
+    this.page.setFontScopeContext(context, options);
   }
 
   showNoticeToast(message: string): void {

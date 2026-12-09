@@ -3083,6 +3083,34 @@ async function main() {
       const ws04BeforeGlobal = await page.evaluate(() => document.querySelector('.ws-cell[data-ws-session="ws04"] .persea-unified-terminal')?.dataset.fontBaseline);
       assert.ok(ws03LocalBeforeGlobal && ws03LocalBeforeGlobal !== "auto", `ws03 local Zoom in should set an explicit font size (got ${ws03LocalBeforeGlobal})`);
       assert.equal(ws04BeforeGlobal, "auto", `ws03 local Zoom in must not affect sibling ws04 (got ${ws04BeforeGlobal})`);
+      // Verify workspace font persistence lives in the dedicated workspace bucket
+      // separate from standalone per-terminal storage (key starts with @ctx:ws%3A,
+      // readout says "This pane", and rendered .xterm-rows matches).
+      const ws03FontStorageCheck = await page.evaluate(() => {
+        const wsEntries = JSON.parse(localStorage.getItem("persea-terminal.font.workspaces.v1") || "[]");
+        const standaloneEntries = JSON.parse(localStorage.getItem("persea-terminal.font.sessions.v1") || "[]");
+        const scopedWsEntries = wsEntries.filter(([k]) => String(k).startsWith("@ctx:ws%3A"));
+        const readout = document.querySelector('.ws-cell[data-ws-session="ws03"] .persea-unified-view-popover__font-readout')?.textContent || "";
+        const rows = document.querySelector('.ws-cell[data-ws-session="ws03"] .xterm-rows');
+        const renderedPx = rows ? Math.round(Number.parseFloat(getComputedStyle(rows).fontSize)) : null;
+        return { scopedWsEntries, standaloneEntries, readout, renderedPx };
+      });
+      assert.ok(
+        ws03FontStorageCheck.scopedWsEntries.length >= 1
+        && ws03FontStorageCheck.standaloneEntries.length === 0
+        && ws03FontStorageCheck.readout.includes("This pane")
+        && String(ws03FontStorageCheck.renderedPx) === ws03LocalBeforeGlobal,
+        `workspace pane zoom must persist under workspace bucket separate from standalone and render at that size: ${JSON.stringify(ws03FontStorageCheck)}`,
+      );
+      // Seed a distinct standalone override for ws03's bare session key in the
+      // standalone bucket and prove BetaRel keeps its own workspace-scoped override across switches.
+      await page.evaluate(() => {
+        const wsEntries = JSON.parse(localStorage.getItem("persea-terminal.font.workspaces.v1") || "[]");
+        const scoped = wsEntries.find(([k]) => String(k).startsWith("@ctx:ws%3A"));
+        const scopedKey = String(scoped[0]);
+        const bareSessionKey = scopedKey.slice(scopedKey.indexOf("::") + 2);
+        localStorage.setItem("persea-terminal.font.sessions.v1", JSON.stringify([[bareSessionKey, 23]]));
+      });
       // Now broadcast a global default font_size change (simulating Dashboard Appearance update)
       // so parked ws01 receives a real font-size refresh while unpresented, while ws03 keeps its local override!
       const globalTargetPx = ws03LocalBeforeGlobal === "16" ? 18 : 16;
@@ -3165,6 +3193,22 @@ async function main() {
       });
       assert.equal(focusedInDrawerAfter, true, "Cool Pool COMMIT must not steal keyboard focus from open FilePreviewDrawer");
       await control({ session: "ws03", holdPrepareMs: 0 });
+      // After Cool Pool restore into BetaRel, ws03 must retain BetaRel's own
+      // workspace-scoped font size rather than picking up the standalone 23px override.
+      const ws03AfterPoolRestore = await page.evaluate(() => {
+        const font = document.querySelector('.ws-cell[data-ws-session="ws03"] .persea-unified-terminal')?.dataset.fontBaseline;
+        const rows = document.querySelector('.ws-cell[data-ws-session="ws03"] .xterm-rows');
+        const renderedPx = rows ? Math.round(Number.parseFloat(getComputedStyle(rows).fontSize)) : null;
+        const standaloneEntries = JSON.parse(localStorage.getItem("persea-terminal.font.sessions.v1") || "[]");
+        const wsEntries = JSON.parse(localStorage.getItem("persea-terminal.font.workspaces.v1") || "[]");
+        const standalone = standaloneEntries.find(([k]) => !String(k).startsWith("@ctx:"));
+        const wsEntry = wsEntries.find(([k]) => String(k).startsWith("@ctx:ws%3A"));
+        return { font, renderedPx, standalone, wsEntry };
+      });
+      assert.equal(ws03AfterPoolRestore.font, ws03LocalBeforeGlobal, `BetaRel ws03 must keep its workspace-scoped font across Cool Pool restore (${JSON.stringify(ws03AfterPoolRestore)})`);
+      assert.equal(String(ws03AfterPoolRestore.renderedPx), ws03LocalBeforeGlobal, `BetaRel ws03 rendered .xterm-rows font must match workspace-scoped size (${JSON.stringify(ws03AfterPoolRestore)})`);
+      assert.equal(ws03AfterPoolRestore.standalone?.[1], 23, `standalone font override must remain untouched by workspace zoom (${JSON.stringify(ws03AfterPoolRestore)})`);
+      assert.ok(ws03AfterPoolRestore.wsEntry, `workspace font bucket must retain BetaRel entry (${JSON.stringify(ws03AfterPoolRestore)})`);
 
       assert.deepEqual(errors, [], `Workspace reliability regression errors: ${JSON.stringify(errors)}`);
       await context.close();

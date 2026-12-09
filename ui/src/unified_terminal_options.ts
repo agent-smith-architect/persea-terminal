@@ -39,6 +39,10 @@ export type UnifiedTerminalPageOptions = Readonly<{
   styleNonce: string;
   historyRows?: ScrollbackRows;
   scrollbackScope?: string;
+  // Optional device-local font-override namespace (e.g. a workspace or scratch
+  // workspace ID) so workspace panes persist their per-terminal zoom separately
+  // from standalone views and other workspaces showing the same tmux session.
+  fontScopeContext?: string;
   onScrollbackChanged?(rows: ScrollbackRows): void;
   reloadRecordedHistory?(): boolean;
   // Display-only session name from the URL fragment, shown in the reconnecting

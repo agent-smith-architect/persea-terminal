@@ -24,6 +24,7 @@
 // older operation's failure.
 import { Dashboard } from "../src/dashboard";
 import { OperatorPreferencesService } from "../src/operator_preferences";
+import { SCRATCH_FONT_STORAGE_KEY, TERMINAL_FONT_STORAGE_KEY, WORKSPACE_FONT_STORAGE_KEY } from "../src/terminal_font_preferences";
 import { UnifiedTerminalPage } from "../src/unified_terminal_page";
 
 const NONCE = "AAAAAAAAAAAAAAAAAAAAAA";
@@ -96,7 +97,12 @@ let cut = 9n;
 // The boot the product performs: the document-global service is loaded BEFORE
 // the page exists (ui/src/app.ts), so the page's own subscription is the first
 // one the service holds.
-async function mount(opts: { service?: OperatorPreferencesService; server?: ReturnType<typeof preferenceServer>; scope?: string } = {}): Promise<Mounted> {
+async function mount(opts: {
+  service?: OperatorPreferencesService;
+  server?: ReturnType<typeof preferenceServer>;
+  scope?: string;
+  fontScopeContext?: string;
+} = {}): Promise<Mounted> {
   const root = document.createElement("div");
   root.className = "preference-intent-root";
   document.body.append(root);
@@ -115,6 +121,7 @@ async function mount(opts: { service?: OperatorPreferencesService; server?: Retu
     rememberSource: () => undefined,
     preferences: service,
     scrollbackScope: opts.scope ?? `intent-scope-${generation + 1}`,
+    ...(opts.fontScopeContext ? { fontScopeContext: opts.fontScopeContext } : {}),
   });
   generation += 1;
   cut += 1n;
@@ -177,6 +184,29 @@ function clickZoomIn(mounted: Mounted): void {
   button.click();
 }
 
+function clickZoomOut(mounted: Mounted): void {
+  const button = Array.from(mounted.root.querySelectorAll("button")).find((node) => node.textContent === "Zoom out");
+  if (!button) throw new Error("harness: the Zoom out control is absent");
+  button.click();
+}
+
+function fontReadoutText(mounted: Mounted): string {
+  return mounted.root.querySelector(".persea-unified-view-popover__font-readout")?.textContent ?? "";
+}
+
+function renderedFontPx(mounted: Mounted): number | null {
+  const rows = mounted.root.querySelector(".xterm-rows");
+  if (!(rows instanceof HTMLElement)) return null;
+  const px = Number.parseFloat(getComputedStyle(rows).fontSize);
+  return Number.isFinite(px) ? Math.round(px) : null;
+}
+
+function clearAllFontStorage(): void {
+  window.localStorage.removeItem(TERMINAL_FONT_STORAGE_KEY);
+  window.localStorage.removeItem(WORKSPACE_FONT_STORAGE_KEY);
+  window.sessionStorage.removeItem(SCRATCH_FONT_STORAGE_KEY);
+}
+
 // A sibling subscriber that fails exactly once, on the publication the page's
 // control commits, and is healthy afterwards — so the later authoritative
 // publication is a clean one and the case measures only what the page kept.
@@ -228,7 +258,7 @@ async function themeRejection(): Promise<CaseResult> {
 }
 
 async function zoomIsTerminalLocal(): Promise<CaseResult> {
-  window.localStorage.removeItem("persea-terminal.font.sessions.v1");
+  clearAllFontStorage();
   const paneA = await mount({ scope: "local:default:paneA" });
   const paneB = await mount({ service: paneA.service, server: paneA.server, scope: "local:default:paneB" });
   const beforePuts = paneA.server.read().puts;
@@ -274,8 +304,146 @@ async function zoomIsTerminalLocal(): Promise<CaseResult> {
   };
   dismount(paneB);
   dismount(paneA);
-  window.localStorage.removeItem("persea-terminal.font.sessions.v1");
+  clearAllFontStorage();
   return { name: "zoom_is_terminal_local", detail: { afterZoom, afterDefault, afterReset, afterFit } };
+}
+
+async function workspaceFontScopeIsolation(): Promise<CaseResult> {
+  clearAllFontStorage();
+  const sharedSession = "local:default:shared-session";
+  const standalone = await mount({ scope: sharedSession });
+  const wsA = await mount({ service: standalone.service, server: standalone.server, scope: sharedSession, fontScopeContext: "ws:alpha" });
+  const wsB = await mount({ service: standalone.service, server: standalone.server, scope: sharedSession, fontScopeContext: "ws:beta" });
+  const putsBefore = standalone.server.read().puts;
+
+  // Standalone zoomed to 16px leaves both workspaces at default 14px.
+  clickZoomIn(standalone);
+  clickZoomIn(standalone);
+  await delay(150);
+  const afterStandaloneZoom = {
+    standaloneFont: standalone.shell.dataset.fontBaseline,
+    standaloneRenderedPx: renderedFontPx(standalone),
+    standaloneReadout: fontReadoutText(standalone),
+    wsAFont: wsA.shell.dataset.fontBaseline,
+    wsARenderedPx: renderedFontPx(wsA),
+    wsBFont: wsB.shell.dataset.fontBaseline,
+    wsBRenderedPx: renderedFontPx(wsB),
+  };
+
+  // Workspace A zoomed to 12px leaves standalone (16px) and Workspace B (14px) untouched.
+  clickZoomOut(wsA);
+  clickZoomOut(wsA);
+  await delay(150);
+  const afterWsAZoom = {
+    standaloneFont: standalone.shell.dataset.fontBaseline,
+    standaloneRenderedPx: renderedFontPx(standalone),
+    wsAFont: wsA.shell.dataset.fontBaseline,
+    wsARenderedPx: renderedFontPx(wsA),
+    wsAReadout: fontReadoutText(wsA),
+    wsBFont: wsB.shell.dataset.fontBaseline,
+    wsBRenderedPx: renderedFontPx(wsB),
+  };
+
+  // Workspace B zoomed to 18px leaves standalone (16px) and Workspace A (12px) untouched.
+  clickZoomIn(wsB);
+  clickZoomIn(wsB);
+  clickZoomIn(wsB);
+  clickZoomIn(wsB);
+  await delay(150);
+  const afterWsBZoom = {
+    standaloneFont: standalone.shell.dataset.fontBaseline,
+    standaloneRenderedPx: renderedFontPx(standalone),
+    wsAFont: wsA.shell.dataset.fontBaseline,
+    wsARenderedPx: renderedFontPx(wsA),
+    wsBFont: wsB.shell.dataset.fontBaseline,
+    wsBRenderedPx: renderedFontPx(wsB),
+    wsBReadout: fontReadoutText(wsB),
+  };
+
+  // Fresh remounts read back each context's independent persisted font from separate buckets.
+  dismount(wsB);
+  dismount(wsA);
+  dismount(standalone);
+  const reopenedStandalone = await mount({ scope: sharedSession });
+  const reopenedWsA = await mount({ service: reopenedStandalone.service, server: reopenedStandalone.server, scope: sharedSession, fontScopeContext: "ws:alpha" });
+  const afterReload = {
+    standaloneFont: reopenedStandalone.shell.dataset.fontBaseline,
+    standaloneRenderedPx: renderedFontPx(reopenedStandalone),
+    wsAFont: reopenedWsA.shell.dataset.fontBaseline,
+    wsARenderedPx: renderedFontPx(reopenedWsA),
+  };
+
+  // Reusing a live pane across workspace switches immediately switches font context and rendered size.
+  reopenedWsA.page.setFontScopeContext("ws:beta");
+  await delay(150);
+  const afterSwitchToBeta = {
+    font: reopenedWsA.shell.dataset.fontBaseline,
+    renderedPx: renderedFontPx(reopenedWsA),
+  };
+  reopenedWsA.page.setFontScopeContext("ws:alpha");
+  await delay(150);
+  const afterSwitchBackToAlpha = {
+    font: reopenedWsA.shell.dataset.fontBaseline,
+    renderedPx: renderedFontPx(reopenedWsA),
+  };
+  reopenedWsA.page.setFontScopeContext("ws:gamma");
+  await delay(150);
+  const afterSwitchToUnset = {
+    font: reopenedWsA.shell.dataset.fontBaseline,
+    renderedPx: renderedFontPx(reopenedWsA),
+    source: reopenedWsA.shell.dataset.fontSource,
+  };
+
+  // Unpresented (Warm Pool) rebind must apply the destination workspace's rendered font when re-presented.
+  reopenedWsA.page.setPresented(false);
+  reopenedWsA.page.setFontScopeContext("ws:beta");
+  reopenedWsA.page.setPresented(true);
+  await settle();
+  await delay(100);
+  const afterUnpresentedRebind = {
+    font: reopenedWsA.shell.dataset.fontBaseline,
+    renderedPx: renderedFontPx(reopenedWsA),
+  };
+
+  // Carry-on-promotion (split from /terminal into scratch) preserves rendered size
+  // under sessionStorage scratch bucket without linking back to standalone localStorage.
+  reopenedStandalone.page.setFontScopeContext("scratch:s1", { carry: true });
+  await delay(100);
+  const carriedSnapshot = {
+    font: reopenedStandalone.shell.dataset.fontBaseline,
+    renderedPx: renderedFontPx(reopenedStandalone),
+    readout: fontReadoutText(reopenedStandalone),
+    scratchRaw: window.sessionStorage.getItem(SCRATCH_FONT_STORAGE_KEY),
+  };
+  clickZoomIn(reopenedStandalone);
+  await delay(150);
+  const afterScratchZoom = {
+    scratchFont: reopenedStandalone.shell.dataset.fontBaseline,
+    scratchRenderedPx: renderedFontPx(reopenedStandalone),
+    standaloneStoredRaw: window.localStorage.getItem(TERMINAL_FONT_STORAGE_KEY),
+  };
+
+  const putsDelta = reopenedStandalone.server.read().puts - putsBefore;
+
+  dismount(reopenedWsA);
+  dismount(reopenedStandalone);
+  clearAllFontStorage();
+  return {
+    name: "workspace_font_scope_isolated_from_standalone_and_siblings",
+    detail: {
+      afterStandaloneZoom,
+      afterWsAZoom,
+      afterWsBZoom,
+      afterReload,
+      afterSwitchToBeta,
+      afterSwitchBackToAlpha,
+      afterSwitchToUnset,
+      afterUnpresentedRebind,
+      carriedSnapshot,
+      afterScratchZoom,
+      putsDelta,
+    },
+  };
 }
 
 // A newer intent must survive an older operation's failure: the identity fence
@@ -352,6 +520,7 @@ function judge(results: readonly CaseResult[]): string[] {
   const byName = new Map(results.map((result) => [result.name, result.detail]));
   const theme = byName.get("theme_rejection_settles_matching_intent")!;
   const zoomLocal = byName.get("zoom_is_terminal_local")!;
+  const wsScope = byName.get("workspace_font_scope_isolated_from_standalone_and_siblings")!;
   const newer = byName.get("newer_theme_intent_survives_older_rejection")!;
   const lifecycle = byName.get("destroy_restores_terminal_controls_presentation")!;
 
@@ -389,6 +558,67 @@ function judge(results: readonly CaseResult[]): string[] {
     failures.push(`zoom_is_terminal_local: Fit font leaked to sibling or server ${JSON.stringify(af)}`);
   }
 
+  const wsStand = wsScope.afterStandaloneZoom as Record<string, unknown>;
+  const wsAfterA = wsScope.afterWsAZoom as Record<string, unknown>;
+  const wsAfterB = wsScope.afterWsBZoom as Record<string, unknown>;
+  const wsReload = wsScope.afterReload as Record<string, unknown>;
+  const wsBeta = wsScope.afterSwitchToBeta as Record<string, unknown>;
+  const wsAlpha = wsScope.afterSwitchBackToAlpha as Record<string, unknown>;
+  const wsUnset = wsScope.afterSwitchToUnset as Record<string, unknown>;
+  const wsUnpresented = wsScope.afterUnpresentedRebind as Record<string, unknown>;
+  const wsCarry = wsScope.carriedSnapshot as Record<string, unknown>;
+  const wsScratchZoom = wsScope.afterScratchZoom as Record<string, unknown>;
+  if (
+    wsStand.standaloneFont !== "16" || wsStand.standaloneRenderedPx !== 16
+    || !String(wsStand.standaloneReadout).includes("This terminal")
+    || wsStand.wsAFont !== "14" || wsStand.wsARenderedPx !== 14
+    || wsStand.wsBFont !== "14" || wsStand.wsBRenderedPx !== 14
+  ) {
+    failures.push(`workspace_font_scope: standalone zoom leaked to workspaces ${JSON.stringify(wsStand)}`);
+  }
+  if (
+    wsAfterA.standaloneFont !== "16" || wsAfterA.standaloneRenderedPx !== 16
+    || wsAfterA.wsAFont !== "12" || wsAfterA.wsARenderedPx !== 12
+    || !String(wsAfterA.wsAReadout).includes("This pane")
+    || wsAfterA.wsBFont !== "14" || wsAfterA.wsBRenderedPx !== 14
+  ) {
+    failures.push(`workspace_font_scope: workspace A zoom leaked to standalone or workspace B ${JSON.stringify(wsAfterA)}`);
+  }
+  if (
+    wsAfterB.standaloneFont !== "16" || wsAfterB.standaloneRenderedPx !== 16
+    || wsAfterB.wsAFont !== "12" || wsAfterB.wsARenderedPx !== 12
+    || wsAfterB.wsBFont !== "18" || wsAfterB.wsBRenderedPx !== 18
+    || !String(wsAfterB.wsBReadout).includes("This pane")
+  ) {
+    failures.push(`workspace_font_scope: workspace B zoom leaked to standalone or workspace A ${JSON.stringify(wsAfterB)}`);
+  }
+  if (
+    wsReload.standaloneFont !== "16" || wsReload.standaloneRenderedPx !== 16
+    || wsReload.wsAFont !== "12" || wsReload.wsARenderedPx !== 12
+  ) {
+    failures.push(`workspace_font_scope: reload did not restore independent standalone/workspace overrides ${JSON.stringify(wsReload)}`);
+  }
+  if (
+    wsBeta.font !== "18" || wsBeta.renderedPx !== 18
+    || wsAlpha.font !== "12" || wsAlpha.renderedPx !== 12
+    || wsUnset.font !== "14" || wsUnset.renderedPx !== 14 || wsUnset.source !== "default"
+    || wsScope.putsDelta !== 0
+  ) {
+    failures.push(`workspace_font_scope: live setFontScopeContext failed across workspace switches ${JSON.stringify(wsScope)}`);
+  }
+  if (wsUnpresented.font !== "18" || wsUnpresented.renderedPx !== 18) {
+    failures.push(`workspace_font_scope: unpresented rebind did not render destination workspace font on re-present ${JSON.stringify(wsUnpresented)}`);
+  }
+  if (
+    wsCarry.font !== "16" || wsCarry.renderedPx !== 16
+    || !String(wsCarry.readout).includes("This pane")
+    || !String(wsCarry.scratchRaw ?? "").includes("@ctx:scratch%3As1::local:default:shared-session")
+    || wsScratchZoom.scratchFont !== "17" || wsScratchZoom.scratchRenderedPx !== 17
+    || !String(wsScratchZoom.standaloneStoredRaw ?? "").includes('["local:default:shared-session",16]')
+  ) {
+    failures.push(`workspace_font_scope: carry promotion did not preserve size and isolate scratch from standalone ${JSON.stringify({ wsCarry, wsScratchZoom })}`);
+  }
+
   if (newer.liveTheme !== "one-dark") failures.push(`newer: the newest theme intent did not survive the older rejection ${JSON.stringify(newer)}`);
   if (newer.storedTheme !== "one-dark") failures.push(`newer: the newest theme intent was not the stored authority ${JSON.stringify(newer)}`);
   if (newer.selectValue !== "one-dark" || newer.statusText !== "Saved — open terminals follow.") {
@@ -420,6 +650,7 @@ window.__preferenceIntentHarness = {
     const cases: CaseResult[] = [];
     cases.push(await themeRejection());
     cases.push(await zoomIsTerminalLocal());
+    cases.push(await workspaceFontScopeIsolation());
     cases.push(await newerIntentSurvives());
     cases.push(await destroyRestoresPresentation());
     return { cases, failures: judge(cases) };
