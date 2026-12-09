@@ -312,13 +312,14 @@ function dockAccessibleLabel(dock: QuickShellDock): string {
   }
 }
 
-function formatTabLabel(shell: EphemeralShellRecord): string {
+export function formatQuickShellTabLabel(shell: EphemeralShellRecord, showRealm = false): string {
   const shortPath = formatEphemeralPath(shell.panePath);
   if (shortPath) {
     const clean = shortPath.replace(/^\u2026\//, "");
     const segs = clean.split("/").filter(Boolean);
     const tail = segs[segs.length - 1] ?? clean;
-    return shell.busy && shell.paneCommand ? `${tail} (${shell.paneCommand})` : tail;
+    const base = showRealm ? `${shell.realm} \u00b7 ${tail}` : tail;
+    return shell.busy && shell.paneCommand ? `${base} (${shell.paneCommand})` : base;
   }
   return shell.busy && shell.paneCommand ? `${shell.realm} (${shell.paneCommand})` : shell.realm;
 }
@@ -355,6 +356,7 @@ export class QuickShellDrawer {
   private readonly scrapBtn: HTMLButtonElement;
   private readonly presetBtns = new Map<number, HTMLButtonElement>();
   private readonly keepBar: HTMLFormElement;
+  private readonly keepLabel: HTMLLabelElement;
   private readonly keepInput: HTMLInputElement;
   private readonly keepSubmitBtn: HTMLButtonElement;
   private readonly keepSplitBtn: HTMLButtonElement;
@@ -372,7 +374,9 @@ export class QuickShellDrawer {
   private prefs: QuickShellPrefs;
   private targets: readonly EphemeralTarget[] = Object.freeze([]);
   private selectedTargetKey = "";
+  private userSelectedTarget = false;
   private instances: QuickShellInstance[] = [];
+  private pendingFaultedHints: StoredTabShell[] = [];
   private activeId?: string;
   private nextInstanceIndex = 1;
   private pendingScrapId?: string;
@@ -447,6 +451,7 @@ export class QuickShellDrawer {
     realmSelect.hidden = true;
     realmSelect.addEventListener("change", () => {
       this.selectedTargetKey = realmSelect.value;
+      this.userSelectedTarget = true;
     });
 
     const contextEl = doc.createElement("span");
@@ -667,6 +672,7 @@ export class QuickShellDrawer {
     this.minimizeBtn = minimizeBtn;
     this.scrapBtn = scrapBtn;
     this.keepBar = keepBar;
+    this.keepLabel = keepLabel;
     this.keepInput = keepInput;
     this.keepSubmitBtn = keepSubmitBtn;
     this.keepSplitBtn = keepSplitBtn;
@@ -763,7 +769,9 @@ export class QuickShellDrawer {
       if (dock === "bottom") {
         const vh = this.win.innerHeight;
         if (!(vh > 0)) return;
-        this.setSizePct(((vh - event.clientY) / vh) * 100, false);
+        const activeVv = this.win.visualViewport;
+        const bottomEdge = activeVv && activeVv.height > 0 ? activeVv.offsetTop + activeVv.height : vh;
+        this.setSizePct(((bottomEdge - event.clientY) / vh) * 100, false);
       } else if (dock === "top") {
         const vh = this.win.innerHeight;
         if (!(vh > 0)) return;
@@ -845,11 +853,20 @@ export class QuickShellDrawer {
     return active instanceof Node && this.element.contains(active);
   }
 
+  showNoticeToast(message: string): boolean {
+    if (this.disposed || !this.openState) return false;
+    const active = this.activeInstance();
+    if (!active || active.controller.state().disposed) return false;
+    active.controller.showNoticeToast(message);
+    return true;
+  }
+
   setTargets(targets: readonly EphemeralTarget[]): void {
     this.targets = Object.freeze([...targets]);
     const validKeys = new Set(targets.map((t) => `${t.realm}\0${t.server}`));
     if (!validKeys.has(this.selectedTargetKey)) {
       this.selectedTargetKey = targets[0] ? `${targets[0].realm}\0${targets[0].server}` : "";
+      this.userSelectedTarget = false;
     }
     this.renderRealmSelector();
     this.syncControls();
@@ -864,6 +881,7 @@ export class QuickShellDrawer {
   }
 
   private hasUnattachedStoredShells(): boolean {
+    if (this.pendingFaultedHints.length > 0) return true;
     const stored = readTabShells(this.win);
     if (stored.shells.length === 0) return false;
     const liveIds = new Set(this.instances.map((i) => i.id));
@@ -934,6 +952,7 @@ export class QuickShellDrawer {
         }
 
         // Persist all live instances plus any faulted hints whose broker was unreachable.
+        this.pendingFaultedHints = unresolvedFaulted;
         const nextStored = [
           ...this.instances.map((i) => toStoredTabShell(i.shell)),
           ...unresolvedFaulted,
@@ -958,6 +977,8 @@ export class QuickShellDrawer {
         return attachedAny || this.instances.length > 0 ? "attached" : "missing";
       } catch {
         if (!this.disposed && !abort.signal.aborted) {
+          const liveIds = new Set(this.instances.map((i) => i.id));
+          this.pendingFaultedHints = stored.shells.filter((s) => !liveIds.has(s.draftScope));
           this.scheduleProbeRetry();
         }
         return this.instances.length > 0 ? "attached" : "error";
@@ -1047,6 +1068,7 @@ export class QuickShellDrawer {
     const active = this.activeInstance();
     if (active) {
       this.activeId = active.id;
+      this.statusEl.textContent = "";
       this.emptyPanel.hidden = true;
       this.applyActiveInstancePresentation(true);
       this.renderTabs();
@@ -1061,12 +1083,15 @@ export class QuickShellDrawer {
   minimize(): void {
     if (this.disposed || !this.openState) return;
     this.pendingInitialFocus = false;
+    this.statusEl.textContent = "";
     this.closeKeepBar();
     this.closeScrapConfirmBar();
-    this.hideSurface();
+    // Park controllers BEFORE hiding the popover surface so saveScrollAnchor()
+    // reads live nonzero viewport bounds and preserves scrollback position.
     for (const inst of this.instances) {
       inst.controller.setPresented(false);
     }
+    this.hideSurface();
     this.syncControls();
     this.emitState();
     this.options.onRestoreWorkspaceFocus?.();
@@ -1168,6 +1193,19 @@ export class QuickShellDrawer {
 
   private pickLaunchTarget(): { realm: string; server: string; sourceBinding?: string } | undefined {
     const source = this.options.getSourceContext?.();
+    if (this.userSelectedTarget && this.selectedTargetKey) {
+      const explicit = this.targets.find((t) => `${t.realm}\0${t.server}` === this.selectedTargetKey);
+      if (explicit) {
+        const sameSource = source && source.realm === explicit.realm && (!source.server || source.server === explicit.server)
+          ? source.sourceBinding
+          : undefined;
+        return {
+          realm: explicit.realm,
+          server: explicit.server,
+          ...(sameSource ? { sourceBinding: sameSource } : {}),
+        };
+      }
+    }
     if (source?.realm) {
       const exact = this.targets.find((t) => t.realm === source.realm && (!source.server || t.server === source.server));
       if (exact) {
@@ -1228,6 +1266,7 @@ export class QuickShellDrawer {
         return;
       }
       this.statusEl.textContent = "";
+      this.userSelectedTarget = false;
       this.attachShell(outcome.shell, { activate: true, persist: true });
     } catch {
       if (!this.disposed && !abort.signal.aborted) {
@@ -1254,6 +1293,7 @@ export class QuickShellDrawer {
     shell: EphemeralShellRecord,
     opts: Readonly<{ activate: boolean; persist?: boolean }> = { activate: true, persist: true },
   ): void {
+    this.pendingFaultedHints = this.pendingFaultedHints.filter((h) => h.draftScope !== shell.draftScope);
     const existing = this.instances.find((inst) => inst.id === shell.draftScope);
     if (existing) {
       existing.shell = shell;
@@ -1393,12 +1433,22 @@ export class QuickShellDrawer {
 
   private applyActiveInstancePresentation(focusActive: boolean): void {
     const active = this.activeInstance();
+    // Pass 1: park outgoing panes BEFORE setting hidden=true so saveScrollAnchor()
+    // sees live nonzero layout bounds and preserves scrollback reading position.
     for (const inst of this.instances) {
       const isActive = Boolean(active && inst.id === active.id);
-      inst.paneHost.hidden = !isActive;
-      inst.controller.setPresented(this.openState && isActive);
+      if (!(this.openState && isActive)) {
+        inst.controller.setPresented(false);
+        inst.paneHost.hidden = !isActive;
+      }
     }
+    // Pass 2: un-hide the incoming active pane BEFORE setPresented(true) so
+    // restoreScrollAnchor() and renderer refresh measure live layout bounds.
     if (active) {
+      active.paneHost.hidden = false;
+      if (this.openState) {
+        active.controller.setPresented(true);
+      }
       this.updateContextLabel(active.shell);
       if (this.openState && focusActive) {
         this.focusTerminal();
@@ -1419,6 +1469,7 @@ export class QuickShellDrawer {
     }
     if (this.instances.length === 0) {
       this.activeId = undefined;
+      this.nextInstanceIndex = 1;
       this.persistTabShells();
       this.renderTabs();
       this.closeAndReset(allowFocusRestore ? undefined : false);
@@ -1439,14 +1490,12 @@ export class QuickShellDrawer {
   }
 
   private persistTabShells(): void {
-    // Preserve any unresolved faulted hints from storage alongside live instances.
+    // Preserve any unresolved faulted hints alongside live instances even after
+    // timed backoff retries complete, so online/visibility recovery stays intact.
     const liveIds = new Set(this.instances.map((i) => i.id));
     const currentStored = this.instances.map((i) => toStoredTabShell(i.shell));
-    if (this.probeRetryTimer !== undefined) {
-      const existing = readTabShells(this.win);
-      for (const s of existing.shells) {
-        if (!liveIds.has(s.draftScope)) currentStored.push(s);
-      }
+    for (const hint of this.pendingFaultedHints) {
+      if (!liveIds.has(hint.draftScope)) currentStored.push(hint);
     }
     writeTabShells(this.win, currentStored, this.activeId);
   }
@@ -1502,14 +1551,19 @@ export class QuickShellDrawer {
   }
 
   private toggleKeepBar(): void {
-    if (!this.activeInstance() || this.busyAction) return;
+    const active = this.activeInstance();
+    if (!active || this.busyAction) return;
     if (this.keepOpen) {
       this.closeKeepBar();
       this.focusTerminal();
       return;
     }
+    this.statusEl.textContent = "";
     this.closeScrapConfirmBar();
     this.keepOpen = true;
+    this.keepLabel.textContent = this.instances.length > 1
+      ? `Keep shell #${active.index} as session`
+      : "Keep as session";
     this.keepBar.hidden = false;
     this.keepErrorEl.textContent = "";
     this.keepInput.removeAttribute("aria-invalid");
@@ -1625,6 +1679,10 @@ export class QuickShellDrawer {
   private closeAndReset(restoreFocus?: boolean): void {
     const shouldRestore = restoreFocus ?? (this.openState || this.containsFocus());
     this.pendingInitialFocus = false;
+    if (this.instances.length === 0) {
+      this.nextInstanceIndex = 1;
+      this.userSelectedTarget = false;
+    }
     this.closeKeepBar();
     this.closeScrapConfirmBar();
     this.statusEl.textContent = "";
@@ -1659,11 +1717,14 @@ export class QuickShellDrawer {
       : undefined;
 
     const multi = this.instances.length > 1;
+    if (multi) this.element.dataset.multiTabs = "true";
+    else delete this.element.dataset.multiTabs;
     this.tabsRow.hidden = !multi;
     this.tablistEl.replaceChildren();
     if (!multi) return;
 
     const active = this.activeInstance();
+    const showRealm = new Set(this.instances.map((i) => i.shell.realm)).size > 1;
     let selectedTabEl: HTMLButtonElement | undefined;
     let restoreFocusEl: HTMLButtonElement | undefined;
 
@@ -1688,7 +1749,7 @@ export class QuickShellDrawer {
       idxSpan.textContent = String(inst.index);
       const labelSpan = doc.createElement("span");
       labelSpan.className = "persea-quick-shell__tab-label";
-      labelSpan.textContent = formatTabLabel(inst.shell);
+      labelSpan.textContent = formatQuickShellTabLabel(inst.shell, showRealm);
       tabBtn.title = inst.shell.panePath ? `${inst.shell.realm} \u00b7 ${inst.shell.panePath}` : inst.shell.realm;
       tabBtn.append(idxSpan, labelSpan);
       tabBtn.addEventListener("click", () => this.selectInstance(inst.id, true));
@@ -1835,6 +1896,7 @@ export class QuickShellDrawer {
     const count = this.instances.length;
     const hasShell = count > 0;
     this.keepBtn.disabled = !hasShell || this.busyAction;
+    this.scrapBtn.hidden = count > 1;
     this.scrapBtn.disabled = this.busyAction;
     this.scrapBtn.setAttribute("aria-label", hasShell ? "Scrap quick shell" : "Close quick shell drawer");
     this.scrapBtn.title = hasShell ? "Scrap quick shell (destroys ephemeral tmux session)" : "Close quick shell drawer";

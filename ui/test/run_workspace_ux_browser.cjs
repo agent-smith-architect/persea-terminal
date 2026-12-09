@@ -3419,18 +3419,31 @@ async function main() {
       assert.notEqual(themeColors.lightBg, themeColors.darkBg, `rose-pine-dawn must change Quick Shell surface color (${JSON.stringify(themeColors)})`);
       assert.equal(themeColors.lightBg, "rgb(250, 244, 237)", `rose-pine-dawn should render warm dawn background (${JSON.stringify(themeColors)})`);
 
-      // Narrow viewport (320px) right-dock and left-dock must clamp to viewport without horizontal overflow.
+      // Narrow viewport (320px) right-dock and left-dock must clamp to viewport without horizontal overflow,
+      // and every visible header button must stay strictly inside the drawer bounds (no right-edge clipping).
       await page.setViewportSize({ width: 320, height: 640 });
       await page.waitForTimeout(100);
       for (const sideDock of ["right", "left"]) {
         await page.locator(`.persea-quick-shell__btn--dock[data-dock-target="${sideDock}"]`).click();
         await page.waitForTimeout(80);
-        const narrowRect = await page.evaluate(() => {
+        const narrowCheck = await page.evaluate(() => {
           const el = document.querySelector(".persea-quick-shell");
           const r = el?.getBoundingClientRect();
-          return r ? { left: Math.round(r.left), right: Math.round(r.right), width: Math.round(r.width) } : null;
+          const buttons = Array.from(document.querySelectorAll(".persea-quick-shell__header button"))
+            .filter((b) => b.getClientRects().length > 0)
+            .map((b) => {
+              const br = b.getBoundingClientRect();
+              return { label: b.getAttribute("aria-label") || b.textContent, left: Math.round(br.left), right: Math.round(br.right) };
+            });
+          return {
+            rect: r ? { left: Math.round(r.left), right: Math.round(r.right), width: Math.round(r.width) } : null,
+            buttons,
+          };
         });
-        assert.ok(narrowRect && narrowRect.left >= 0 && narrowRect.right <= 321 && narrowRect.width <= 320, `narrow 320px ${sideDock}-dock must not overflow (${JSON.stringify(narrowRect)})`);
+        assert.ok(narrowCheck.rect && narrowCheck.rect.left >= 0 && narrowCheck.rect.right <= 321 && narrowCheck.rect.width <= 320, `narrow 320px ${sideDock}-dock must not overflow (${JSON.stringify(narrowCheck.rect)})`);
+        for (const btn of narrowCheck.buttons) {
+          assert.ok(btn.left >= narrowCheck.rect.left - 1 && btn.right <= narrowCheck.rect.right + 1, `narrow 320px ${sideDock}-dock header button "${btn.label}" clipped (${JSON.stringify(btn)} vs ${JSON.stringify(narrowCheck.rect)})`);
+        }
       }
       await page.locator('.persea-quick-shell__btn--dock[data-dock-target="right"]').click();
       await page.setViewportSize({ width: 1280, height: 800 });
@@ -3525,6 +3538,12 @@ async function main() {
         const multiSnap = await snap();
         const shell1 = multiSnap.ephemeralShells[0];
         const shell2 = multiSnap.ephemeralShells[1];
+        // Wait for shell2's COMMIT + initial fixture-live frame so the fixture's
+        // attachment.writeLive hook is armed before sending live marker bytes.
+        await page.waitForFunction((name) => {
+          const visiblePane = document.querySelector(".persea-quick-shell__pane:not([hidden])");
+          return Boolean(visiblePane?.textContent?.includes(`fixture-live ${name}`));
+        }, shell2.name, { timeout: 8000 });
         await control({ session: shell1.name, writeLive: "\r\nTAB_ONE_MARKER\r\n" });
         await control({ session: shell2.name, writeLive: "\r\nTAB_TWO_MARKER\r\n" });
         await page.waitForFunction(() => {
@@ -3534,9 +3553,15 @@ async function main() {
 
         const multiChrome = await page.evaluate(() => {
           const tabs = Array.from(document.querySelectorAll('.persea-quick-shell__tablist button[role="tab"]'));
+          const headerNew = document.querySelector(".persea-quick-shell__header .persea-quick-shell__btn--new");
+          const headerScrap = document.querySelector(".persea-quick-shell__header .persea-quick-shell__btn--scrap");
           return {
             tabsRowHidden: document.querySelector(".persea-quick-shell__tabs-row")?.hidden,
-            headerNewHidden: document.querySelector(".persea-quick-shell__header .persea-quick-shell__btn--new")?.hidden,
+            headerNewHidden: headerNew?.hidden,
+            headerNewDisplay: headerNew ? getComputedStyle(headerNew).display : "",
+            headerScrapHidden: headerScrap?.hidden,
+            headerScrapDisplay: headerScrap ? getComputedStyle(headerScrap).display : "",
+            multiAttr: document.querySelector(".persea-quick-shell")?.dataset.multiTabs ?? null,
             countHidden: document.querySelector(".ws-workspace-quick-shell__count")?.hidden,
             countText: document.querySelector(".ws-workspace-quick-shell__count")?.textContent,
             selected: tabs.map((t) => t.getAttribute("aria-selected")),
@@ -3549,17 +3574,55 @@ async function main() {
         });
         assert.equal(multiChrome.tabsRowHidden, false, "2+ shells must show tab strip");
         assert.equal(multiChrome.headerNewHidden, true, "header + button hides when tab strip owns +");
+        assert.equal(multiChrome.headerNewDisplay, "none", "header + button must actually render display:none when hidden");
+        assert.equal(multiChrome.headerScrapHidden, true, "redundant top-right header × hides when 2+ tabs each have ×");
+        assert.equal(multiChrome.headerScrapDisplay, "none", "redundant top-right header × must actually render display:none when 2+ tabs exist");
+        assert.equal(multiChrome.multiAttr, "true", "drawer marks data-multi-tabs=true when 2+ shells exist");
         assert.equal(multiChrome.countHidden, false, "workspace header trigger must show shell count badge");
         assert.equal(multiChrome.countText, "2", "workspace header count badge must display 2");
         assert.deepEqual(multiChrome.selected, ["false", "true"], "newly created 2nd shell must be active tab");
         assert.equal(multiChrome.controlsLinked, true, "every tab must wire aria-controls and aria-labelledby to its tabpanel");
 
-        // Switch to Tab 1 by click and back to Tab 2 via roving-tabindex ArrowRight with 0 reconnects.
+        // Keep bar names the active shell index when multiple tabs are open.
+        await page.locator(".persea-quick-shell__btn--keep").click();
+        assert.equal(await page.locator(".persea-quick-shell__label").textContent(), "Keep shell #2 as session", "Keep bar must name active shell index in multi-tab mode");
+        await page.locator('form.persea-quick-shell__bar button:has-text("Cancel")').click();
+
+        // Top-layer toast renders inside open Quick Shell on at_capacity error, and stale status clears on minimize/reopen.
+        await control({ ephemeralCreateError: "at_capacity" });
+        await page.locator(".persea-quick-shell__tabs-row .persea-quick-shell__btn--new").click();
+        await page.waitForFunction(() => {
+          const toast = document.querySelector(".persea-quick-shell__pane:not([hidden]) .persea-unified-toast");
+          return Boolean(toast && !toast.hidden && /limit/i.test(toast.textContent || ""));
+        }, undefined, { timeout: 5000 });
+        assert.ok(/limit/i.test(await page.locator(".persea-quick-shell__status").textContent() || ""), "statusEl should display at_capacity message");
+        await control({ ephemeralCreateError: "" });
+        await page.locator(".persea-quick-shell__btn--minimize").click();
+        await drawer.waitFor({ state: "hidden" });
+        await trigger.click();
+        await drawer.waitFor({ state: "visible" });
+        assert.equal(await page.locator(".persea-quick-shell__status").textContent(), "", "minimize/reopen must clear stale error status text");
+
+        // Switch to Tab 1 by click, verify scrollback reading position survives BOTH tab switching AND Minimize/Restore!
         await page.locator('.persea-quick-shell__tablist button[role="tab"]').nth(0).click();
         await page.waitForFunction(() => {
           const visiblePane = document.querySelector(".persea-quick-shell__pane:not([hidden])");
           return Boolean(visiblePane?.textContent?.includes("TAB_ONE_MARKER"));
         }, undefined, { timeout: 5000 });
+        const eightyLines = Array.from({ length: 80 }, (_, i) => `sb-row-${String(i + 1).padStart(2, "0")}\r\n`).join("");
+        await control({ session: shell1.name, writeLive: eightyLines });
+        await page.waitForFunction(() => {
+          const vp = document.querySelector(".persea-quick-shell__pane:not([hidden]) .persea-unified-scroll");
+          return Boolean(vp && (vp.scrollHeight - vp.clientHeight) > 250);
+        }, undefined, { timeout: 5000 });
+        const parkedScrollTop = await page.evaluate(() => {
+          const vp = document.querySelector(".persea-quick-shell__pane:not([hidden]) .persea-unified-scroll");
+          const target = Math.round((vp.scrollHeight - vp.clientHeight) * 0.45);
+          vp.scrollTop = target;
+          return Math.round(vp.scrollTop);
+        });
+        await page.waitForTimeout(100);
+        // Switch away to Tab 2 via ArrowRight, then back to Tab 1 -> Tab 1 scrollTop MUST be preserved!
         await page.locator('.persea-quick-shell__tablist button[role="tab"]').nth(0).focus();
         await page.keyboard.press("ArrowRight");
         const afterArrow = await page.evaluate(() => {
@@ -3578,6 +3641,33 @@ async function main() {
           const visiblePane = document.querySelector(".persea-quick-shell__pane:not([hidden])");
           return Boolean(visiblePane?.textContent?.includes("TAB_TWO_MARKER"));
         }, undefined, { timeout: 5000 });
+        await page.locator('.persea-quick-shell__tablist button[role="tab"]').nth(0).click();
+        await page.waitForTimeout(120);
+        const scrollAfterTabSwitch = await page.evaluate(() => {
+          const vp = document.querySelector(".persea-quick-shell__pane:not([hidden]) .persea-unified-scroll");
+          return vp ? Math.round(vp.scrollTop) : -1;
+        });
+        assert.ok(
+          Math.abs(scrollAfterTabSwitch - parkedScrollTop) <= 6,
+          `switching Quick Shell tabs must preserve scrollback reading position (parked=${parkedScrollTop}, after=${scrollAfterTabSwitch})`,
+        );
+        // Minimize & restore -> Tab 1 scrollTop MUST STILL be preserved!
+        await page.locator(".persea-quick-shell__btn--minimize").click();
+        await drawer.waitFor({ state: "hidden" });
+        await trigger.click();
+        await drawer.waitFor({ state: "visible" });
+        await page.waitForTimeout(120);
+        const scrollAfterMinimize = await page.evaluate(() => {
+          const vp = document.querySelector(".persea-quick-shell__pane:not([hidden]) .persea-unified-scroll");
+          return vp ? Math.round(vp.scrollTop) : -1;
+        });
+        assert.ok(
+          Math.abs(scrollAfterMinimize - parkedScrollTop) <= 6,
+          `Minimize/Restore Quick Shell must preserve scrollback reading position (parked=${parkedScrollTop}, after=${scrollAfterMinimize})`,
+        );
+        // Return to Tab 2 before reload check.
+        await page.locator('.persea-quick-shell__tablist button[role="tab"]').nth(1).click();
+        await page.waitForTimeout(80);
 
         // Reload while 2 shells are live -> BOTH must immediately reattach in minimized mode.
         await page.reload({ waitUntil: "load" });
@@ -3606,6 +3696,14 @@ async function main() {
         await page.locator(".persea-quick-shell__tabs-row").waitFor({ state: "hidden", timeout: 5000 });
         assert.equal(await drawer.isVisible(), true, "scrapping one shell must keep drawer open on remaining shell");
         assert.equal(await page.evaluate(() => document.querySelector(".ws-workspace-quick-shell__count")?.hidden), true, "returning to 1 shell must hide count badge");
+        assert.equal(
+          await page.evaluate(() => {
+            const btn = document.querySelector(".persea-quick-shell__header .persea-quick-shell__btn--scrap");
+            return Boolean(btn && !btn.hidden && getComputedStyle(btn).display !== "none");
+          }),
+          true,
+          "returning to 1 shell must restore top-right header × button",
+        );
       }
 
       // Busy-command Scrap guard: first click on × refuses with inline confirmation; Cancel preserves shell; Scrap anyway destroys it!
@@ -3650,9 +3748,18 @@ async function main() {
       assert.equal((await snap()).ephemeralShells.length, 0);
 
       // Keep & Split promotes ephemeral shell in-place to permanent session and splits it into workspace!
+      // Also verify fresh tab index numbering resets cleanly to 1, 2 after scrapping all previous shells.
       await trigger.click();
       await drawer.waitFor({ state: "visible" });
       await page.waitForFunction(() => document.querySelector(".persea-quick-shell .xterm-rows")?.textContent?.includes("quick-shell"));
+      await page.locator(".persea-quick-shell__header .persea-quick-shell__btn--new").click();
+      await page.waitForFunction(() => document.querySelectorAll('.persea-quick-shell__tablist button[role="tab"]').length === 2);
+      const resetIndices = await page.evaluate(() =>
+        Array.from(document.querySelectorAll(".persea-quick-shell__tab-index")).map((el) => el.textContent),
+      );
+      assert.deepEqual(resetIndices, ["1", "2"], "fresh Quick Shells after scrapping all must restart tab indices at 1, 2");
+      await page.locator(".persea-quick-shell__tab-scrap").nth(1).click();
+      await page.locator(".persea-quick-shell__tabs-row").waitFor({ state: "hidden", timeout: 5000 });
       await page.locator(".persea-quick-shell__btn--keep").click();
       const keepInput = page.locator(".persea-quick-shell__input");
       await keepInput.waitFor({ state: "visible" });
@@ -3665,6 +3772,58 @@ async function main() {
 
       assert.deepEqual(errors, [], `Quick Shell UX regression errors: ${JSON.stringify(errors)}`);
       await context.close();
+
+      // Coarse-pointer tablet (768x1024 iPad portrait): Quick Shell header must wrap cleanly with ZERO
+      // right-edge button clipping in both bottom dock (768px) and narrow side docks (45% = ~346px)!
+      const tabletContext = await browser.newContext(contextOptions({
+        viewport: { width: 768, height: 1024 },
+        screen: { width: 768, height: 1024 },
+        isMobile: true,
+        hasTouch: true,
+      }));
+      const tabletPage = await tabletContext.newPage();
+      const tabletErrors = [];
+      tabletPage.on("pageerror", (err) => tabletErrors.push(`pageerror: ${err.message}`));
+      await tabletPage.goto(`${fixture.origin}/workspace?engine=unified-dev#name=QuickLab`, { waitUntil: "load" });
+      if (await tabletPage.locator(".ws-landing__open").isVisible().catch(() => false)) {
+        await tabletPage.locator(".ws-landing__open").click();
+      }
+      await tabletPage.waitForFunction(() => document.querySelectorAll('.ws-cell[data-ws-state="live"] .xterm-rows').length >= 1);
+      await tabletPage.locator(".ws-workspace-quick-shell").click();
+      await tabletPage.locator(".persea-quick-shell").waitFor({ state: "visible" });
+      for (const tabletDock of ["bottom", "right", "left"]) {
+        await tabletPage.locator(`.persea-quick-shell__btn--dock[data-dock-target="${tabletDock}"]`).click();
+        await tabletPage.waitForTimeout(80);
+        const tabletHeaderCheck = await tabletPage.evaluate(() => {
+          const drawerRect = document.querySelector(".persea-quick-shell")?.getBoundingClientRect();
+          const buttons = Array.from(document.querySelectorAll(".persea-quick-shell__header button"))
+            .filter((b) => b.getClientRects().length > 0)
+            .map((b) => {
+              const br = b.getBoundingClientRect();
+              return {
+                label: b.getAttribute("aria-label") || b.textContent,
+                left: Math.round(br.left),
+                right: Math.round(br.right),
+                width: Math.round(br.width),
+              };
+            });
+          return {
+            drawer: drawerRect ? { left: Math.round(drawerRect.left), right: Math.round(drawerRect.right), width: Math.round(drawerRect.width) } : null,
+            buttons,
+          };
+        });
+        assert.ok(tabletHeaderCheck.drawer && tabletHeaderCheck.buttons.length >= 6, `tablet ${tabletDock}-dock header must show primary buttons (${JSON.stringify(tabletHeaderCheck)})`);
+        for (const btn of tabletHeaderCheck.buttons) {
+          assert.ok(
+            btn.left >= tabletHeaderCheck.drawer.left - 1 && btn.right <= tabletHeaderCheck.drawer.right + 1,
+            `tablet 768px ${tabletDock}-dock header button "${btn.label}" clipped (${JSON.stringify(btn)} vs ${JSON.stringify(tabletHeaderCheck.drawer)})`,
+          );
+        }
+      }
+      await tabletPage.locator(".persea-quick-shell__header .persea-quick-shell__btn--scrap").click();
+      await tabletPage.locator(".persea-quick-shell").waitFor({ state: "hidden", timeout: 5000 });
+      assert.deepEqual(tabletErrors, [], `tablet Quick Shell UX errors: ${JSON.stringify(tabletErrors)}`);
+      await tabletContext.close();
     }
 
     console.log(`workspace UX & dashboard polish browser tests (${ENGINE}): PASS`);
