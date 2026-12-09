@@ -13,6 +13,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 	"unicode"
 	"unicode/utf8"
 
@@ -47,14 +48,29 @@ const DefaultSessionNamePattern = `^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$`
 // The browser supplies a name and nothing else. StartDirectory and the geometry
 // come from this file only: accepting a command or working directory over HTTP
 // would turn the front door into a remote execution service.
+const (
+	DefaultEphemeralMaxSessions        = 4
+	MaxEphemeralMaxSessions            = 32
+	DefaultEphemeralDetachedTTLSeconds = 300
+	MinEphemeralDetachedTTLSeconds     = 10
+	MaxEphemeralDetachedTTLSeconds     = 86400
+)
+
 type SessionCreate struct {
-	Enabled        bool     `json:"enabled"`
-	Servers        []string `json:"servers,omitempty"`
-	NamePattern    string   `json:"name_pattern,omitempty"`
-	MaxSessions    int      `json:"max_sessions,omitempty"`
-	StartDirectory string   `json:"start_directory,omitempty"`
-	Columns        int      `json:"columns,omitempty"`
-	Rows           int      `json:"rows,omitempty"`
+	Enabled                     bool     `json:"enabled"`
+	Servers                     []string `json:"servers,omitempty"`
+	NamePattern                 string   `json:"name_pattern,omitempty"`
+	MaxSessions                 int      `json:"max_sessions,omitempty"`
+	StartDirectory              string   `json:"start_directory,omitempty"`
+	Columns                     int      `json:"columns,omitempty"`
+	Rows                        int      `json:"rows,omitempty"`
+	// EphemeralEnabled explicitly opts this realm in to broker-owned ephemeral
+	// quick shells (creation, server-side source directory inheritance, and
+	// fenced teardown of @persea_ephemeral=1 sessions). Default false so upgrades
+	// never widen policy automatically.
+	EphemeralEnabled            bool     `json:"ephemeral_enabled,omitempty"`
+	EphemeralMaxSessions        int      `json:"ephemeral_max_sessions,omitempty"`
+	EphemeralDetachedTTLSeconds int      `json:"ephemeral_detached_ttl_seconds,omitempty"`
 
 	pattern *regexp.Regexp
 	// configured is the realm's full set of server labels, captured at load time.
@@ -109,6 +125,30 @@ func (s *SessionCreate) AllowsName(name string) bool {
 		return false
 	}
 	return s.pattern != nil && s.pattern.MatchString(name)
+}
+
+// AllowsEphemeralServer reports whether this realm explicitly opted in to
+// broker-owned ephemeral quick shells on a configured server label.
+func (s *SessionCreate) AllowsEphemeralServer(label string) bool {
+	return s != nil && s.EphemeralEnabled && s.AllowsServer(label)
+}
+
+// EffectiveEphemeralMaxSessions returns the per-server cap for broker-owned
+// ephemeral shells (defaulting to DefaultEphemeralMaxSessions).
+func (s *SessionCreate) EffectiveEphemeralMaxSessions() int {
+	if s == nil || s.EphemeralMaxSessions <= 0 {
+		return DefaultEphemeralMaxSessions
+	}
+	return s.EphemeralMaxSessions
+}
+
+// EffectiveEphemeralDetachedTTL returns how long a detached ephemeral shell
+// survives with zero active attachments before the broker reaps it.
+func (s *SessionCreate) EffectiveEphemeralDetachedTTL() time.Duration {
+	if s == nil || s.EphemeralDetachedTTLSeconds <= 0 {
+		return time.Duration(DefaultEphemeralDetachedTTLSeconds) * time.Second
+	}
+	return time.Duration(s.EphemeralDetachedTTLSeconds) * time.Second
 }
 
 const (
@@ -657,6 +697,9 @@ func validateSessionCreate(s *SessionCreate, servers map[string]bool) error {
 	if !s.Enabled {
 		// A disabled block must still be well formed, but nothing is derived from
 		// it; leaving the compiled pattern nil keeps AllowsName closed.
+		if s.EphemeralEnabled || s.EphemeralMaxSessions != 0 || s.EphemeralDetachedTTLSeconds != 0 {
+			return fmt.Errorf("disabled session_create must not enable ephemeral shells or set ephemeral limits")
+		}
 		return nil
 	}
 	s.configured = servers
@@ -684,14 +727,33 @@ func validateSessionCreate(s *SessionCreate, servers map[string]bool) error {
 	if s.MaxSessions < 1 || s.MaxSessions > 256 {
 		return fmt.Errorf("invalid session_create.max_sessions")
 	}
-	if s.StartDirectory != "" && (!filepath.IsAbs(s.StartDirectory) || filepath.Clean(s.StartDirectory) != s.StartDirectory) {
-		return fmt.Errorf("session_create.start_directory must be a clean absolute path")
+	if s.StartDirectory != "" {
+		if !utf8.ValidString(s.StartDirectory) || !filepath.IsAbs(s.StartDirectory) || filepath.Clean(s.StartDirectory) != s.StartDirectory {
+			return fmt.Errorf("session_create.start_directory must be a clean absolute path")
+		}
+		for _, r := range s.StartDirectory {
+			if r < 0x20 || r == 0x7f {
+				return fmt.Errorf("session_create.start_directory must not contain control characters")
+			}
+		}
 	}
 	if s.Columns < 0 || s.Columns > 1000 || s.Rows < 0 || s.Rows > 1000 {
 		return fmt.Errorf("invalid session_create geometry")
 	}
 	if (s.Columns == 0) != (s.Rows == 0) {
 		return fmt.Errorf("session_create columns and rows must be set together")
+	}
+	if !s.EphemeralEnabled {
+		if s.EphemeralMaxSessions != 0 || s.EphemeralDetachedTTLSeconds != 0 {
+			return fmt.Errorf("session_create ephemeral limits require ephemeral_enabled: true")
+		}
+	} else {
+		if s.EphemeralMaxSessions < 0 || s.EphemeralMaxSessions > MaxEphemeralMaxSessions {
+			return fmt.Errorf("invalid session_create.ephemeral_max_sessions")
+		}
+		if s.EphemeralDetachedTTLSeconds != 0 && (s.EphemeralDetachedTTLSeconds < MinEphemeralDetachedTTLSeconds || s.EphemeralDetachedTTLSeconds > MaxEphemeralDetachedTTLSeconds) {
+			return fmt.Errorf("invalid session_create.ephemeral_detached_ttl_seconds")
+		}
 	}
 	return nil
 }

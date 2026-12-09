@@ -1,0 +1,705 @@
+package broker
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/creack/pty"
+
+	"persea-terminal/internal/config"
+	"persea-terminal/internal/proto"
+)
+
+type ephemeralTestHarness struct {
+	disposable *disposable
+	server     *Server
+	tmuxServer config.TmuxServer
+	now        time.Time
+}
+
+func newEphemeralTestHarnessWithOptIn(t *testing.T, maxSessions, maxEphemeral int, grace time.Duration, ephemeralEnabled bool) *ephemeralTestHarness {
+	t.Helper()
+	disp := newDisposable(t)
+	disp.run("set-option", "-g", "default-shell", "/bin/sh")
+	disp.run("set-option", "-g", "default-command", "")
+	tmuxServer := config.TmuxServer{Label: "main", SocketPath: disp.path}
+	cfg := unifiedE2E1DevConfig(t, tmuxServer, t.TempDir())
+	cfg.Realm = "local"
+	cfg.SessionCreate.MaxSessions = maxSessions
+	cfg.SessionCreate.EphemeralEnabled = ephemeralEnabled
+	if ephemeralEnabled {
+		cfg.SessionCreate.EphemeralMaxSessions = maxEphemeral
+		cfg.SessionCreate.EphemeralDetachedTTLSeconds = int(grace / time.Second)
+		if cfg.SessionCreate.EphemeralDetachedTTLSeconds < config.MinEphemeralDetachedTTLSeconds {
+			cfg.SessionCreate.EphemeralDetachedTTLSeconds = config.MinEphemeralDetachedTTLSeconds
+		}
+	}
+	effects, err := NewUnifiedDevPaneEffects(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	registry := newPaneRegistry(effects)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- effects.RunObserver(ctx, registry) }()
+	t.Cleanup(func() {
+		cancel()
+		_ = registry.Close()
+		<-done
+	})
+
+	h := &ephemeralTestHarness{
+		disposable: disp,
+		tmuxServer: tmuxServer,
+		now:        time.Date(2026, 12, 9, 10, 0, 0, 0, time.UTC),
+	}
+	var mgr *ephemeralManager
+	if ephemeralEnabled {
+		mgr = newEphemeralManager(grace)
+		mgr.now = func() time.Time { return h.now }
+	}
+	h.server = &Server{
+		config:    cfg,
+		ephemeral: mgr,
+		panes:     registry,
+		birth:     registry,
+		unified:   effects,
+	}
+	return h
+}
+
+func newEphemeralTestHarness(t *testing.T, maxSessions, maxEphemeral int, grace time.Duration) *ephemeralTestHarness {
+	return newEphemeralTestHarnessWithOptIn(t, maxSessions, maxEphemeral, grace, true)
+}
+
+func callBrokerControl(t *testing.T, fn func(w *lockedWriter)) proto.Control {
+	t.Helper()
+	var buf bytes.Buffer
+	fn(&lockedWriter{w: &buf})
+	frame, err := proto.ReadFrame(&buf)
+	if err != nil {
+		t.Fatalf("read broker frame: %v", err)
+	}
+	ctrl, err := proto.DecodeControl(frame.Payload)
+	if err != nil {
+		t.Fatalf("decode broker control: %v", err)
+	}
+	return ctrl
+}
+
+func TestEphemeralDisabledByDefaultWhenOptInFalse(t *testing.T) {
+	if testing.Short() {
+		t.Skip("real tmux opt-in check")
+	}
+	h := newEphemeralTestHarnessWithOptIn(t, 4, 0, 5*time.Minute, false)
+
+	inv := callBrokerControl(t, func(w *lockedWriter) { h.server.inventory(w) })
+	if inv.Type != "inventory_ok" || len(inv.Servers) != 1 || inv.Servers[0].CanCreateEphemeral {
+		t.Fatalf("disabled realm must not advertise can_create_ephemeral: %+v", inv)
+	}
+	createResp := callBrokerControl(t, func(w *lockedWriter) {
+		h.server.ephemeralCreate(w, proto.Control{Type: proto.ControlEphemeralCreate, ServerLabel: "main"})
+	})
+	if createResp.Type != proto.ControlEphemeralCreateRefused || createResp.Code != "not_permitted" {
+		t.Fatalf("disabled realm must refuse ephemeral_create with not_permitted: %+v", createResp)
+	}
+	listResp := callBrokerControl(t, func(w *lockedWriter) { h.server.ephemeralList(w) })
+	if listResp.Type != proto.ControlEphemeralListOk || len(listResp.EphemeralSessions) != 0 || len(listResp.EphemeralServers) != 0 {
+		t.Fatalf("disabled realm must list no ephemeral shells or servers: %+v", listResp)
+	}
+	if reaped := h.server.reapDetachedEphemerals(); reaped != 0 {
+		t.Fatalf("disabled realm must never reap, got %d", reaped)
+	}
+}
+
+func TestEphemeralCreateListHiddenCapAndScrapIdle(t *testing.T) {
+	if testing.Short() {
+		t.Skip("real tmux ephemeral lifecycle")
+	}
+	h := newEphemeralTestHarness(t, 2, 2, 5*time.Minute)
+
+	// Ordinary create must reject reserved persea-ephem-<16hex> names.
+	reservedName, err := newEphemeralSessionName()
+	if err != nil {
+		t.Fatal(err)
+	}
+	badCreate := callBrokerControl(t, func(w *lockedWriter) {
+		h.server.create(w, proto.Control{Type: "create", ServerLabel: "main", Name: reservedName})
+	})
+	if badCreate.Type != "create_refused" || badCreate.Code != "invalid_name" {
+		t.Fatalf("ordinary create must reject ephemeral prefix: %+v", badCreate)
+	}
+
+	// Create 2 ephemeral shells (hitting EphemeralMaxSessions=2).
+	resp1 := callBrokerControl(t, func(w *lockedWriter) {
+		h.server.ephemeralCreate(w, proto.Control{Type: proto.ControlEphemeralCreate, ServerLabel: "main"})
+	})
+	if resp1.Type != proto.ControlEphemeralCreateOk || resp1.Ephemeral == nil {
+		t.Fatalf("ephemeral_create 1 failed: %+v", resp1)
+	}
+	e1 := resp1.Ephemeral
+	if !isEphemeralSessionName(e1.Name) {
+		t.Fatalf("unexpected ephemeral name %q", e1.Name)
+	}
+	if !h.server.unified.allows("main", e1.Authority.SessionID, e1.Name) {
+		t.Fatalf("newly born ephemeral session %q is not unified-active", e1.Authority.SessionID)
+	}
+
+	resp2 := callBrokerControl(t, func(w *lockedWriter) {
+		h.server.ephemeralCreate(w, proto.Control{Type: proto.ControlEphemeralCreate, ServerLabel: "main"})
+	})
+	if resp2.Type != proto.ControlEphemeralCreateOk || resp2.Ephemeral == nil {
+		t.Fatalf("ephemeral_create 2 failed: %+v", resp2)
+	}
+
+	// 3rd ephemeral shell hits EphemeralMaxSessions=2.
+	resp3 := callBrokerControl(t, func(w *lockedWriter) {
+		h.server.ephemeralCreate(w, proto.Control{Type: proto.ControlEphemeralCreate, ServerLabel: "main"})
+	})
+	if resp3.Type != proto.ControlEphemeralCreateRefused || resp3.Code != "at_capacity" {
+		t.Fatalf("expected at_capacity on 3rd ephemeral, got %+v", resp3)
+	}
+
+	// Regular inventory MUST hide verified ephemeral shells, advertise CanCreateEphemeral,
+	// AND keep an unmarked persea-ephem-* session visible (single predicate everywhere!).
+	unmarkedName, err := newEphemeralSessionName()
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.disposable.run("new-session", "-d", "-s", unmarkedName)
+	unmarkedID := h.disposable.run("display-message", "-p", "-t", "="+unmarkedName+":", "#{session_id}")
+
+	inv := callBrokerControl(t, func(w *lockedWriter) {
+		h.server.inventory(w)
+	})
+	if inv.Type != "inventory_ok" || len(inv.Servers) != 1 {
+		t.Fatalf("unexpected inventory: %+v", inv)
+	}
+	if !inv.Servers[0].CanCreateEphemeral {
+		t.Fatalf("inventory server must advertise can_create_ephemeral=true")
+	}
+	sawUnmarked := false
+	for _, s := range inv.Servers[0].Sessions {
+		if s.Name == e1.Name || s.Name == resp2.Ephemeral.Name {
+			t.Fatalf("marked ephemeral session %q leaked into regular inventory", s.Name)
+		}
+		if s.Name == unmarkedName {
+			sawUnmarked = true
+		}
+	}
+	if !sawUnmarked {
+		t.Fatalf("unmarked %q must remain visible in regular inventory under single predicate", unmarkedName)
+	}
+	// Remove unmarked helper so ordinary sessionCount has headroom below MaxSessions=2.
+	h.disposable.run("kill-session", "-t", "="+unmarkedID)
+
+	// Ordinary sessionCount excludes marked ephemeral shells so normal create still succeeds.
+	ordCreate := callBrokerControl(t, func(w *lockedWriter) {
+		h.server.create(w, proto.Control{Type: "create", ServerLabel: "main", Name: "normal1"})
+	})
+	if ordCreate.Type != "create_ok" {
+		t.Fatalf("ephemerals must not exhaust ordinary session cap: %+v", ordCreate)
+	}
+
+	// ephemeral_list returns both active ephemeral shells AND server health status "ok".
+	listed := callBrokerControl(t, func(w *lockedWriter) {
+		h.server.ephemeralList(w)
+	})
+	if listed.Type != proto.ControlEphemeralListOk || len(listed.EphemeralSessions) != 2 {
+		t.Fatalf("expected 2 ephemeral shells, got %+v", listed)
+	}
+	if len(listed.EphemeralServers) != 1 || listed.EphemeralServers[0].Server != "main" || listed.EphemeralServers[0].Status != "ok" {
+		t.Fatalf("expected EphemeralServers=[{main ok}], got %+v", listed.EphemeralServers)
+	}
+
+	// Wait for shell to settle at prompt, then verify idle scrap destroys e1 cleanly without force=true.
+	auth1 := e1.Authority
+	idleDeadline := time.Now().Add(5 * time.Second)
+	for {
+		busy, _, err := inspectSessionBusy(h.tmuxServer, auth1.SessionID)
+		if err == nil && !busy {
+			break
+		}
+		if time.Now().After(idleDeadline) {
+			t.Fatalf("timed out waiting for fresh ephemeral shell to become idle: err=%v busy=%v", err, busy)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	scrap1 := callBrokerControl(t, func(w *lockedWriter) {
+		h.server.ephemeralScrap(w, proto.Control{Type: proto.ControlEphemeralScrap, Authority: &auth1, Force: false})
+	})
+	if scrap1.Type != proto.ControlEphemeralScrapOk {
+		t.Fatalf("idle ephemeral scrap failed: %+v", scrap1)
+	}
+
+	// Second scrap on already-gone session returns session_gone.
+	scrapAgain := callBrokerControl(t, func(w *lockedWriter) {
+		h.server.ephemeralScrap(w, proto.Control{Type: proto.ControlEphemeralScrap, Authority: &auth1, Force: false})
+	})
+	if scrapAgain.Type != proto.ControlEphemeralScrapRefused || scrapAgain.Code != "session_gone" {
+		t.Fatalf("expected session_gone on repeat scrap, got %+v", scrapAgain)
+	}
+}
+
+func TestEphemeralInheritsSourceDirectoryAndEscapesTmuxFormatInjection(t *testing.T) {
+	if testing.Short() {
+		t.Skip("real tmux ephemeral cwd inheritance and format-escape security")
+	}
+	h := newEphemeralTestHarness(t, 8, 4, 5*time.Minute)
+
+	// P0-1 regression test: a source directory whose literal name contains a tmux
+	// #(command) format expansion MUST NOT execute the command and MUST start in
+	// the literal directory.
+	baseDir := t.TempDir()
+	sentinel := filepath.Join(baseDir, "pwned")
+	h.disposable.run("set-environment", "-g", "EVIL_SENTINEL", sentinel)
+	evilDir := filepath.Join(baseDir, "#(touch \"$EVIL_SENTINEL\")")
+	if err := os.Mkdir(evilDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	h.disposable.run("new-session", "-d", "-s", "srcwork", "-c", escapeTmuxFormat(evilDir))
+
+	inc, err := incarnation(h.tmuxServer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srcID := h.disposable.run("display-message", "-p", "-t", "=srcwork:", "#{session_id}")
+	d, err := details(h.tmuxServer, srcID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srcAuth := inc
+	srcAuth.Realm = "local"
+	srcAuth.Server = "main"
+	srcAuth.SessionID = d.ID
+	srcAuth.SessionCreated = d.Created
+
+	resp := callBrokerControl(t, func(w *lockedWriter) {
+		h.server.ephemeralCreate(w, proto.Control{
+			Type:            proto.ControlEphemeralCreate,
+			ServerLabel:     "main",
+			SourceAuthority: &srcAuth,
+		})
+	})
+	if resp.Type != proto.ControlEphemeralCreateOk || resp.Ephemeral == nil {
+		t.Fatalf("ephemeral_create with #(...) directory failed: %+v", resp)
+	}
+	// Allow a short window in case tmux were going to run a background command.
+	time.Sleep(250 * time.Millisecond)
+	if _, err := os.Stat(sentinel); !os.IsNotExist(err) {
+		t.Fatalf("SECURITY REGRESSION: tmux format expansion executed command and created %q", sentinel)
+	}
+	gotPath := ""
+	if pidStr, ok := sessionField(h.tmuxServer, resp.Ephemeral.Authority.SessionID, "#{pane_pid}"); ok {
+		if target, err := os.Readlink(filepath.Join("/proc", strings.TrimSpace(pidStr), "cwd")); err == nil && target != "" {
+			gotPath = target
+		}
+	}
+	if gotPath == "" {
+		fieldPath, ok := sessionField(h.tmuxServer, resp.Ephemeral.Authority.SessionID, "#{pane_current_path}")
+		if !ok {
+			t.Fatal("could not inspect ephemeral cwd")
+		}
+		gotPath = fieldPath
+	}
+	wantReal, _ := filepath.EvalSymlinks(evilDir)
+	gotReal, _ := filepath.EvalSymlinks(strings.TrimSpace(gotPath))
+	if gotReal != wantReal {
+		t.Fatalf("ephemeral shell started in %q, expected literal dir %q", gotReal, wantReal)
+	}
+
+	// Trailing ';' directory name must also survive tmux argv parsing intact.
+	semiDir := filepath.Join(baseDir, "semi;")
+	if err := os.Mkdir(semiDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	h.disposable.run("new-session", "-d", "-s", "srcsemi", "-c", escapeTmuxFormat(semiDir))
+	semiID := h.disposable.run("display-message", "-p", "-t", "=srcsemi:", "#{session_id}")
+	sd, err := details(h.tmuxServer, semiID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	semiAuth := inc
+	semiAuth.Realm = "local"
+	semiAuth.Server = "main"
+	semiAuth.SessionID = sd.ID
+	semiAuth.SessionCreated = sd.Created
+	semiResp := callBrokerControl(t, func(w *lockedWriter) {
+		h.server.ephemeralCreate(w, proto.Control{
+			Type:            proto.ControlEphemeralCreate,
+			ServerLabel:     "main",
+			SourceAuthority: &semiAuth,
+		})
+	})
+	if semiResp.Type != proto.ControlEphemeralCreateOk || semiResp.Ephemeral == nil {
+		t.Fatalf("ephemeral_create with trailing ';' dir failed: %+v", semiResp)
+	}
+	semiGotPath, ok := sessionField(h.tmuxServer, semiResp.Ephemeral.Authority.SessionID, "#{pane_current_path}")
+	if !ok {
+		t.Fatal("could not inspect trailing ';' ephemeral pane_current_path")
+	}
+	semiWantReal, _ := filepath.EvalSymlinks(semiDir)
+	semiGotReal, _ := filepath.EvalSymlinks(strings.TrimSpace(semiGotPath))
+	if semiGotReal != semiWantReal {
+		t.Fatalf("trailing ';' ephemeral started in %q, expected %q", semiGotReal, semiWantReal)
+	}
+}
+
+func TestEphemeralBusyScrapAllPanesAndDirectTmuxGuardRefusal(t *testing.T) {
+	if testing.Short() {
+		t.Skip("real tmux multi-pane busy scrap and direct tmux guard refusal")
+	}
+	h := newEphemeralTestHarness(t, 8, 4, 5*time.Minute)
+
+	resp := callBrokerControl(t, func(w *lockedWriter) {
+		h.server.ephemeralCreate(w, proto.Control{Type: proto.ControlEphemeralCreate, ServerLabel: "main"})
+	})
+	if resp.Type != proto.ControlEphemeralCreateOk || resp.Ephemeral == nil {
+		t.Fatalf("ephemeral_create failed: %+v", resp)
+	}
+	auth := resp.Ephemeral.Authority
+
+	// Split a second pane and run `sleep 30` in pane 0 while pane 1 is active & idle:
+	// inspectSessionBusy MUST inspect ALL panes of the session, not only the active pane.
+	h.disposable.run("send-keys", "-t", "="+auth.SessionID+":", "sleep 30", "Enter")
+	h.disposable.run("split-window", "-t", "="+auth.SessionID+":")
+	deadline := time.Now().Add(4 * time.Second)
+	for {
+		busy, cmd, err := inspectSessionBusy(h.tmuxServer, auth.SessionID)
+		if err == nil && busy && cmd == "sleep" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for sleep in non-active pane")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+
+	refused := callBrokerControl(t, func(w *lockedWriter) {
+		h.server.ephemeralScrap(w, proto.Control{Type: proto.ControlEphemeralScrap, Authority: &auth, Force: false})
+	})
+	if refused.Type != proto.ControlEphemeralScrapRefused || refused.Code != "command_running" || refused.PaneCommand != "sleep" {
+		t.Fatalf("expected command_running refusal for sleep in split pane, got %+v", refused)
+	}
+
+	forced := callBrokerControl(t, func(w *lockedWriter) {
+		h.server.ephemeralScrap(w, proto.Control{Type: proto.ControlEphemeralScrap, Authority: &auth, Force: true})
+	})
+	if forced.Type != proto.ControlEphemeralScrapOk {
+		t.Fatalf("forced scrap failed: %+v", forced)
+	}
+
+	// Direct destroyEphemeralSession tmux if-shell guard proof:
+	// 1. Unmarked session with an exact persea-ephem-<16hex> name MUST be refused by tmux itself!
+	unmarkedName, err := newEphemeralSessionName()
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.disposable.run("new-session", "-d", "-s", unmarkedName)
+	unmarkedID := h.disposable.run("display-message", "-p", "-t", "="+unmarkedName+":", "#{session_id}")
+	inc, err := incarnation(h.tmuxServer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ud, err := details(h.tmuxServer, unmarkedID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unmarkedAuth := inc
+	unmarkedAuth.Realm = "local"
+	unmarkedAuth.Server = "main"
+	unmarkedAuth.SessionID = ud.ID
+	unmarkedAuth.SessionCreated = ud.Created
+	if destroyed, err := destroyEphemeralSession(h.tmuxServer, unmarkedAuth, unmarkedName); destroyed || !errors.Is(err, errStaleTarget) {
+		t.Fatalf("tmux guard must refuse unmarked persea-ephem-* session: destroyed=%v err=%v", destroyed, err)
+	}
+	if _, err := details(h.tmuxServer, unmarkedID); err != nil {
+		t.Fatalf("unmarked session was destroyed despite tmux guard: %v", err)
+	}
+
+	// 2. Ordinary session with @persea_ephemeral=1 manually set MUST be refused by both pre-check AND tmux guard!
+	h.disposable.run("new-session", "-d", "-s", "precious")
+	preciousID := h.disposable.run("display-message", "-p", "-t", "=precious:", "#{session_id}")
+	h.disposable.run("set-option", "-t", "="+preciousID+":", ephemeralMarkerOption, "1")
+	pd, err := details(h.tmuxServer, preciousID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	preciousAuth := inc
+	preciousAuth.Realm = "local"
+	preciousAuth.Server = "main"
+	preciousAuth.SessionID = pd.ID
+	preciousAuth.SessionCreated = pd.Created
+	// Even passing a forged valid ephemeral name to destroyEphemeralSession directly,
+	// tmux's if-shell checks #{==:#{session_name},<ephemeralName>} and refuses!
+	if destroyed, err := destroyEphemeralSession(h.tmuxServer, preciousAuth, unmarkedName); destroyed || !errors.Is(err, errStaleTarget) {
+		t.Fatalf("tmux guard must refuse mismatched session name on marked ordinary session: destroyed=%v err=%v", destroyed, err)
+	}
+	guardRefused := callBrokerControl(t, func(w *lockedWriter) {
+		h.server.ephemeralScrap(w, proto.Control{Type: proto.ControlEphemeralScrap, Authority: &preciousAuth, Force: true})
+	})
+	if guardRefused.Type != proto.ControlEphemeralScrapRefused || guardRefused.Code != "not_ephemeral" {
+		t.Fatalf("ordinary session scrap must refuse with not_ephemeral: %+v", guardRefused)
+	}
+	if _, err := details(h.tmuxServer, preciousID); err != nil {
+		t.Fatalf("ordinary session was destroyed despite safety guard: %v", err)
+	}
+}
+
+func TestEphemeralPromoteInPlaceCollisionCapacityAndInvalidName(t *testing.T) {
+	if testing.Short() {
+		t.Skip("real tmux promote lifecycle")
+	}
+	// MaxSessions=3: anchor (1) + taken (2) + promoted (3).
+	h := newEphemeralTestHarness(t, 3, 4, 5*time.Minute)
+	h.disposable.run("new-session", "-d", "-s", "taken")
+
+	resp := callBrokerControl(t, func(w *lockedWriter) {
+		h.server.ephemeralCreate(w, proto.Control{Type: proto.ControlEphemeralCreate, ServerLabel: "main"})
+	})
+	if resp.Type != proto.ControlEphemeralCreateOk || resp.Ephemeral == nil {
+		t.Fatalf("ephemeral_create failed: %+v", resp)
+	}
+	auth := resp.Ephemeral.Authority
+
+	// Invalid name (tmux separator) refused cleanly.
+	badName := callBrokerControl(t, func(w *lockedWriter) {
+		h.server.ephemeralPromote(w, proto.Control{Type: proto.ControlEphemeralPromote, Authority: &auth, Name: "bad:name"})
+	})
+	if badName.Type != proto.ControlEphemeralPromoteRefused || badName.Code != "invalid_name" {
+		t.Fatalf("expected invalid_name on bad promote name, got %+v", badName)
+	}
+
+	// Collision must return name_taken and keep @persea_ephemeral=1 intact (atomic chain).
+	dup := callBrokerControl(t, func(w *lockedWriter) {
+		h.server.ephemeralPromote(w, proto.Control{Type: proto.ControlEphemeralPromote, Authority: &auth, Name: "taken"})
+	})
+	if dup.Type != proto.ControlEphemeralPromoteRefused || dup.Code != "name_taken" {
+		t.Fatalf("expected name_taken on duplicate promote, got %+v", dup)
+	}
+	if marker, _ := sessionField(h.tmuxServer, auth.SessionID, "#{"+ephemeralMarkerOption+"}"); strings.TrimSpace(marker) != "1" {
+		t.Fatalf("failed duplicate promote must preserve @persea_ephemeral=1, got %q", marker)
+	}
+
+	// Promote to a free permanent name.
+	okResp := callBrokerControl(t, func(w *lockedWriter) {
+		h.server.ephemeralPromote(w, proto.Control{Type: proto.ControlEphemeralPromote, Authority: &auth, Name: "kept-work"})
+	})
+	if okResp.Type != proto.ControlEphemeralPromoteOk || okResp.Name != "kept-work" || okResp.SessionID != auth.SessionID {
+		t.Fatalf("ephemeral_promote failed: %+v", okResp)
+	}
+	d, err := details(h.tmuxServer, auth.SessionID)
+	if err != nil || d.Name != "kept-work" {
+		t.Fatalf("promoted session details mismatch: d=%+v err=%v", d, err)
+	}
+	if !h.server.unified.allows("main", auth.SessionID, "kept-work") {
+		t.Fatal("promoted session lost unified journal activity")
+	}
+	if marker, _ := sessionField(h.tmuxServer, auth.SessionID, "#{"+ephemeralMarkerOption+"}"); strings.TrimSpace(marker) != "" {
+		t.Fatalf("promoted session kept ephemeral marker %q", marker)
+	}
+	scrapAfter := callBrokerControl(t, func(w *lockedWriter) {
+		h.server.ephemeralScrap(w, proto.Control{Type: proto.ControlEphemeralScrap, Authority: &auth, Force: true})
+	})
+	if scrapAfter.Type != proto.ControlEphemeralScrapRefused || scrapAfter.Code != "not_ephemeral" {
+		t.Fatalf("promoted session must refuse scrap: %+v", scrapAfter)
+	}
+
+	// Now ordinary sessions are at MaxSessions=3; promoting another ephemeral hits at_capacity.
+	resp2 := callBrokerControl(t, func(w *lockedWriter) {
+		h.server.ephemeralCreate(w, proto.Control{Type: proto.ControlEphemeralCreate, ServerLabel: "main"})
+	})
+	if resp2.Type != proto.ControlEphemeralCreateOk || resp2.Ephemeral == nil {
+		t.Fatalf("second ephemeral_create failed: %+v", resp2)
+	}
+	auth2 := resp2.Ephemeral.Authority
+	capRefused := callBrokerControl(t, func(w *lockedWriter) {
+		h.server.ephemeralPromote(w, proto.Control{Type: proto.ControlEphemeralPromote, Authority: &auth2, Name: "over-cap"})
+	})
+	if capRefused.Type != proto.ControlEphemeralPromoteRefused || capRefused.Code != "at_capacity" {
+		t.Fatalf("expected at_capacity when promoting past MaxSessions, got %+v", capRefused)
+	}
+}
+
+func TestEphemeralRealAttachExternalClientStaleScrapAndPostRestartAdoption(t *testing.T) {
+	if testing.Short() {
+		t.Skip("real tmux attach wiring, external client, and post-restart adoption")
+	}
+	h := newEphemeralTestHarness(t, 8, 4, 5*time.Minute)
+
+	resp := callBrokerControl(t, func(w *lockedWriter) {
+		h.server.ephemeralCreate(w, proto.Control{Type: proto.ControlEphemeralCreate, ServerLabel: "main"})
+	})
+	if resp.Type != proto.ControlEphemeralCreateOk || resp.Ephemeral == nil {
+		t.Fatalf("ephemeral_create failed: %+v", resp)
+	}
+	auth := resp.Ephemeral.Authority
+	sid := auth.SessionID
+
+	// 1. Exercise the REAL Server.attach wiring over net.Pipe (server.go:2865),
+	// not just trackAttachment directly!
+	clientConn, serverConn := net.Pipe()
+	attachDone := make(chan struct{})
+	historyLimit := 500
+	go func() {
+		defer close(attachDone)
+		h.server.attach(serverConn, &lockedWriter{w: serverConn}, proto.Control{
+			Type:         "attach",
+			Authority:    &auth,
+			Mode:         "control",
+			Engine:       "unified-dev",
+			HistoryLimit: &historyLimit,
+		})
+	}()
+	// Wait until the live attachment frame arrives on clientConn (proving attachValidated entered and registered).
+	_ = clientConn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if frame, err := proto.ReadFrame(clientConn); err != nil {
+		t.Fatalf("read initial attach frame: %v", err)
+	} else if frame.Type != proto.FrameControl {
+		t.Fatalf("expected control frame on attach, got type=%d", frame.Type)
+	}
+	// Drain frames in background while attached so pipe writes don't block.
+	stopDrain := make(chan struct{})
+	go func() {
+		_ = clientConn.SetReadDeadline(time.Time{})
+		for {
+			if _, err := proto.ReadFrame(clientConn); err != nil {
+				close(stopDrain)
+				return
+			}
+		}
+	}()
+
+	// P1-2 regression test: a stale scrap (wrong SessionCreated) MUST NOT erase
+	// the live session's active attachment count!
+	staleAuth := auth
+	staleAuth.SessionCreated = auth.SessionCreated - 1
+	staleScrap := callBrokerControl(t, func(w *lockedWriter) {
+		h.server.ephemeralScrap(w, proto.Control{Type: proto.ControlEphemeralScrap, Authority: &staleAuth, Force: true})
+	})
+	if staleScrap.Type != proto.ControlEphemeralScrapRefused || staleScrap.Code != "session_gone" {
+		t.Fatalf("expected session_gone on stale scrap, got %+v", staleScrap)
+	}
+
+	// Advancing clock far beyond DetachedGrace while real attach is open MUST NOT reap!
+	h.now = h.now.Add(2 * time.Hour)
+	if reaped := h.server.reapDetachedEphemerals(); reaped != 0 {
+		t.Fatalf("actively attached ephemeral shell must never be reaped, got %d", reaped)
+	}
+
+	// Close the browser attachment -> detached grace starts now.
+	_ = clientConn.Close()
+	<-attachDone
+	<-stopDrain
+
+	// 2. External tmux -CC client (e.g. iTerm2 / direct CLI control client) MUST
+	// ALSO block reaping past DetachedGrace (observer PID comparison, not client_control_mode!).
+	extCmd := exec.Command("tmux", "-C", "-S", h.disposable.path, "attach-session", "-t", "="+sid)
+	extPTMX, err := pty.Start(extCmd)
+	if err != nil {
+		t.Fatalf("start external tmux -CC client: %v", err)
+	}
+	extStopped := false
+	stopExt := func() {
+		if extStopped {
+			return
+		}
+		extStopped = true
+		_ = extPTMX.Close()
+		if extCmd.Process != nil {
+			_ = extCmd.Process.Kill()
+		}
+		_ = extCmd.Wait()
+	}
+	t.Cleanup(stopExt)
+	// Wait until tmux lists the external client PID.
+	extDeadline := time.Now().Add(4 * time.Second)
+	for {
+		ext, err := hasExternalTmuxClient(h.tmuxServer, sid, h.server.unified.observerPIDs())
+		if err == nil && ext {
+			break
+		}
+		if time.Now().After(extDeadline) {
+			t.Fatal("timed out waiting for external tmux -CC client to attach")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	h.now = h.now.Add(20 * time.Minute)
+	if reaped := h.server.reapDetachedEphemerals(); reaped != 0 {
+		t.Fatalf("external tmux -CC client must block reaping, got %d", reaped)
+	}
+	stopExt()
+	// Wait until external client exits tmux.
+	goneDeadline := time.Now().Add(4 * time.Second)
+	for {
+		ext, err := hasExternalTmuxClient(h.tmuxServer, sid, h.server.unified.observerPIDs())
+		if err == nil && !ext {
+			break
+		}
+		if time.Now().After(goneDeadline) {
+			t.Fatal("timed out waiting for external tmux -CC client to detach")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+
+	// Within grace after external client detached -> survives.
+	h.now = h.now.Add(4 * time.Minute)
+	if reaped := h.server.reapDetachedEphemerals(); reaped != 0 {
+		t.Fatalf("detached shell within grace must survive, got %d", reaped)
+	}
+
+	// Past DetachedGrace with zero Persea attachments and zero external clients -> reaped!
+	h.now = h.now.Add(2 * time.Minute)
+	if reaped := h.server.reapDetachedEphemerals(); reaped != 1 {
+		t.Fatalf("expected 1 expired detached shell reaped, got %d", reaped)
+	}
+	if _, err := details(h.tmuxServer, sid); err == nil {
+		t.Fatal("expired detached ephemeral shell survived reap")
+	}
+
+	// 3. Post-broker-restart recovery (P1-1): a pre-existing @persea_ephemeral=1
+	// tmux session NOT yet in unified.active must appear in ephemeral_list with
+	// Unified.State == "adoptable" (NOT hidden!), and adopting it makes it "open".
+	orphanName, err := newEphemeralSessionName()
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.disposable.run("new-session", "-d", "-s", orphanName, ";", "set-option", "-t", "="+orphanName+":", ephemeralMarkerOption, "1")
+	orphanID := h.disposable.run("display-message", "-p", "-t", "="+orphanName+":", "#{session_id}")
+	listedBefore := callBrokerControl(t, func(w *lockedWriter) { h.server.ephemeralList(w) })
+	var orphanInfo *proto.EphemeralSessionInfo
+	for i := range listedBefore.EphemeralSessions {
+		if listedBefore.EphemeralSessions[i].Authority.SessionID == orphanID {
+			orphanInfo = &listedBefore.EphemeralSessions[i]
+			break
+		}
+	}
+	if orphanInfo == nil || orphanInfo.Unified == nil || orphanInfo.Unified.State != proto.UnifiedSessionAdoptable {
+		t.Fatalf("expected post-restart orphan in ephemeral_list with state=adoptable, got %+v", listedBefore.EphemeralSessions)
+	}
+	orphanAuth := orphanInfo.Authority
+	adoptResp := callBrokerControl(t, func(w *lockedWriter) {
+		h.server.adopt(w, proto.Control{Type: "adopt", ServerLabel: "main", SessionID: orphanID, Authority: &orphanAuth})
+	})
+	if adoptResp.Type != "adopt_ok" {
+		t.Fatalf("adopting surviving ephemeral shell failed: %+v", adoptResp)
+	}
+	listedAfter := callBrokerControl(t, func(w *lockedWriter) { h.server.ephemeralList(w) })
+	foundOpen := false
+	for _, s := range listedAfter.EphemeralSessions {
+		if s.Authority.SessionID == orphanID && s.Unified != nil && s.Unified.State == proto.UnifiedSessionOpen {
+			foundOpen = true
+		}
+	}
+	if !foundOpen {
+		t.Fatalf("adopted ephemeral shell must report state=open, got %+v", listedAfter.EphemeralSessions)
+	}
+}

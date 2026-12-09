@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func write(t *testing.T, body string) string {
@@ -572,6 +573,47 @@ func TestBrokerFileBrowserValidation(t *testing.T) {
 	} {
 		if _, err := LoadBroker(write(t, base+`,"file_browser":`+bad+`}`)); err == nil {
 			t.Fatalf("expected invalid file_browser %s to fail", bad)
+		}
+	}
+}
+
+func TestBrokerSessionCreateEphemeralValidation(t *testing.T) {
+	base := `{"realm":"local","front_uid":1000,"servers":[{"label":"default","socket_name":"default"}]`
+
+	// Default: session_create without ephemeral_enabled keeps ephemeral off.
+	bDefault, err := LoadBroker(write(t, base+`,"session_create":{"enabled":true}}`))
+	if err != nil {
+		t.Fatalf("ordinary session_create rejected: %v", err)
+	}
+	if bDefault.SessionCreate.AllowsEphemeralServer("default") {
+		t.Fatal("ephemeral shells must stay disabled by default until explicitly opted in")
+	}
+
+	// Explicit opt-in with defaults and with custom bounds succeeds.
+	bOptIn, err := LoadBroker(write(t, base+`,"session_create":{"enabled":true,"ephemeral_enabled":true,"ephemeral_max_sessions":6,"ephemeral_detached_ttl_seconds":120}}`))
+	if err != nil {
+		t.Fatalf("valid ephemeral session_create rejected: %v", err)
+	}
+	if !bOptIn.SessionCreate.AllowsEphemeralServer("default") ||
+		bOptIn.SessionCreate.EffectiveEphemeralMaxSessions() != 6 ||
+		bOptIn.SessionCreate.EffectiveEphemeralDetachedTTL() != 120*time.Second {
+		t.Fatalf("unexpected ephemeral config: %+v", bOptIn.SessionCreate)
+	}
+
+	// Limits without ephemeral_enabled, out-of-range values, disabled opt-in,
+	// or control chars in start_directory must fail closed.
+	for _, bad := range []string{
+		`{"enabled":false,"ephemeral_enabled":true}`,
+		`{"enabled":false,"ephemeral_max_sessions":4}`,
+		`{"enabled":true,"ephemeral_max_sessions":4}`,
+		`{"enabled":true,"ephemeral_detached_ttl_seconds":120}`,
+		`{"enabled":true,"ephemeral_enabled":true,"ephemeral_max_sessions":33}`,
+		`{"enabled":true,"ephemeral_enabled":true,"ephemeral_detached_ttl_seconds":5}`,
+		`{"enabled":true,"ephemeral_enabled":true,"ephemeral_detached_ttl_seconds":90000}`,
+		`{"enabled":true,"start_directory":"/tmp/bad\ndir"}`,
+	} {
+		if _, err := LoadBroker(write(t, base+`,"session_create":`+bad+`}`)); err == nil {
+			t.Fatalf("expected invalid session_create %s to fail", bad)
 		}
 	}
 }

@@ -3214,6 +3214,261 @@ async function main() {
       await context.close();
     }
 
+    // 18. Workspace Quick Shell (ephemeral tmux overlay drawer):
+    // non-disturbing overlay, source_binding CWD inheritance, Minimize keeps WS
+    // live with visible header dot, Scrap destroys backend session with busy
+    // 2-tap guard, natural shell exit auto-closes, and Keep & Split promotes
+    // into the workspace grid.
+    {
+      await control({
+        reset: true,
+        sessions: ["ws01", "ws02"],
+        canCreateEphemeral: true,
+        workspace: {
+          name: "QuickLab",
+          tree: { kind: "split", direction: "row", weights: [50, 50], children: [leaf("ws01"), leaf("ws02")] },
+        },
+      });
+      await control({ session: "ws01", panePath: "/srv/active-repo" });
+      const context = await browser.newContext(contextOptions({ viewport: { width: 1280, height: 800 } }));
+      const page = await context.newPage();
+      const errors = [];
+      page.on("pageerror", (err) => errors.push(`pageerror: ${err.message}`));
+      page.on("console", (msg) => {
+        if (msg.type() === "error" && !/409 \(Conflict\)|status of 409|410 \(Gone\)|status of 410/.test(msg.text())) errors.push(`console.error: ${msg.text()}`);
+      });
+
+      await page.goto(`${fixture.origin}/workspace?engine=unified-dev#name=QuickLab`, { waitUntil: "load" });
+      await page.locator(".ws-landing__open").click();
+      await page.waitForFunction(() => document.querySelectorAll('.ws-cell[data-ws-state="live"] .xterm-rows').length === 2);
+      const trigger = page.locator(".ws-workspace-quick-shell");
+      await trigger.waitFor({ state: "visible" });
+
+      // Wait for sibling pane initial font fit to settle (two equal consecutive reads)
+      // before capturing baseline workspace geometry & font.
+      await page.waitForFunction(() => {
+        const el = document.querySelector('.ws-cell[data-ws-session="ws01"] .xterm-rows');
+        if (!el) return false;
+        const size = getComputedStyle(el).fontSize;
+        const prev = window.__qsPrevFontSize;
+        window.__qsPrevFontSize = size;
+        return Boolean(size && prev === size);
+      }, undefined, { polling: 150, timeout: 5000 });
+      const beforeOpen = await page.evaluate(() => ({
+        hostH: document.querySelector(".ws-layout-host")?.getBoundingClientRect().height ?? 0,
+        ws01W: document.querySelector('.ws-cell[data-ws-session="ws01"]')?.getBoundingClientRect().width ?? 0,
+        ws01Font: getComputedStyle(document.querySelector('.ws-cell[data-ws-session="ws01"] .xterm-rows')).fontSize,
+        dirtySaveVisible: !document.querySelector(".ws-workspace-save-layout")?.hidden,
+      }));
+
+      // Open Quick Shell via header button -> spawns ephemeral tmux session inheriting ws01 source_binding + path.
+      await trigger.click();
+      const drawer = page.locator(".persea-quick-shell");
+      await drawer.waitFor({ state: "visible" });
+      await page.waitForFunction(() => document.querySelector(".persea-quick-shell .xterm-rows")?.textContent?.includes("quick-shell"));
+
+      const afterOpen = await page.evaluate(() => ({
+        hostH: document.querySelector(".ws-layout-host")?.getBoundingClientRect().height ?? 0,
+        ws01W: document.querySelector('.ws-cell[data-ws-session="ws01"]')?.getBoundingClientRect().width ?? 0,
+        ws01Font: getComputedStyle(document.querySelector('.ws-cell[data-ws-session="ws01"] .xterm-rows')).fontSize,
+        dirtySaveVisible: !document.querySelector(".ws-workspace-save-layout")?.hidden,
+        mountedInCell: document.querySelectorAll(".ws-cell .persea-quick-shell").length,
+        contextText: document.querySelector(".persea-quick-shell__context")?.textContent || "",
+        dock: document.querySelector(".persea-quick-shell")?.dataset.dock,
+      }));
+      assert.equal(afterOpen.hostH, beforeOpen.hostH, "Quick Shell overlay must not shrink workspace layout host");
+      assert.equal(afterOpen.ws01W, beforeOpen.ws01W, "Quick Shell overlay must not resize workspace pane width");
+      assert.equal(afterOpen.ws01Font, beforeOpen.ws01Font, "Quick Shell overlay must not refit sibling pane font");
+      assert.equal(afterOpen.dirtySaveVisible, false, "Quick Shell must never dirty saved workspace layout");
+      assert.equal(afterOpen.mountedInCell, 0, "Quick Shell drawer must mount top-layer on body, never inside .ws-cell");
+      assert.equal(afterOpen.dock, "bottom", "Quick Shell should default to bottom dock");
+      assert.ok(afterOpen.contextText.includes("active-repo"), `Quick Shell should display inherited active-pane directory (got ${afterOpen.contextText})`);
+
+      const snap1 = await snap();
+      assert.equal(snap1.ephemeralShells.length, 1, "fixture should hold 1 live ephemeral shell");
+      assert.equal(snap1.ephemeralShells[0].liveAttachments, 1, "Quick Shell WebSocket must be live");
+      assert.ok(snap1.ephemeralCreateLog[0].source_binding, "Quick Shell create must send active pane source_binding");
+
+      // Minimize (_) keeps WebSocket live, hides drawer, and lights up live dot in header.
+      await page.locator('.persea-quick-shell__btn--minimize').click();
+      await drawer.waitFor({ state: "hidden" });
+      const minimizedState = await page.evaluate(() => ({
+        pressed: document.querySelector(".ws-workspace-quick-shell")?.getAttribute("aria-pressed"),
+        liveAttr: document.querySelector(".ws-workspace-quick-shell")?.dataset.wsQuickShellLive,
+        dotHidden: document.querySelector(".ws-workspace-quick-shell__dot")?.hidden,
+      }));
+      assert.equal(minimizedState.pressed, "false", "minimized trigger should report aria-pressed=false");
+      assert.equal(minimizedState.liveAttr, "true", "minimized trigger must mark live shell");
+      assert.equal(minimizedState.dotHidden, false, "minimized trigger must show visible amber live dot");
+      const snapMin = await snap();
+      assert.equal(snapMin.ephemeralShells.length, 1, "Minimize must never scrap the ephemeral shell");
+      assert.equal(snapMin.ephemeralShells[0].liveAttachments, 1, "Minimize must keep ephemeral WebSocket live");
+
+      // Clicking header trigger restores drawer at 0ms without creating a second shell.
+      await trigger.click();
+      await drawer.waitFor({ state: "visible" });
+      assert.equal((await snap()).ephemeralCreateLog.length, 1, "Restoring minimized Quick Shell must not create a second shell");
+
+      // Flip dock bottom -> right persists preference cleanly.
+      await page.locator(".persea-quick-shell__btn--flip").click();
+      assert.equal(await drawer.getAttribute("data-dock"), "right", "flip button must dock Quick Shell to right");
+      const storedPrefs = await page.evaluate(() => JSON.parse(localStorage.getItem("persea-quick-shell-prefs-v1") || "{}"));
+      assert.equal(storedPrefs.dock, "right", "dock preference must persist in localStorage");
+
+      // Light theme (rose-pine-dawn) must style Quick Shell chrome in warm light tones,
+      // not remain stuck on dark chrome.
+      const themeColors = await page.evaluate(() => {
+        const surface = document.querySelector(".persea-quick-shell__surface");
+        const darkBg = surface ? getComputedStyle(surface).backgroundColor : "";
+        const prev = document.body.dataset.wsTheme;
+        document.body.dataset.wsTheme = "rose-pine-dawn";
+        const lightBg = surface ? getComputedStyle(surface).backgroundColor : "";
+        if (prev === undefined) delete document.body.dataset.wsTheme;
+        else document.body.dataset.wsTheme = prev;
+        return { darkBg, lightBg };
+      });
+      assert.notEqual(themeColors.lightBg, themeColors.darkBg, `rose-pine-dawn must change Quick Shell surface color (${JSON.stringify(themeColors)})`);
+      assert.equal(themeColors.lightBg, "rgb(250, 244, 237)", `rose-pine-dawn should render warm dawn background (${JSON.stringify(themeColors)})`);
+
+      // Narrow viewport (320px) right-dock must clamp to viewport without horizontal overflow.
+      await page.setViewportSize({ width: 320, height: 640 });
+      await page.waitForTimeout(100);
+      const narrowRect = await page.evaluate(() => {
+        const el = document.querySelector(".persea-quick-shell");
+        const r = el?.getBoundingClientRect();
+        return r ? { left: Math.round(r.left), right: Math.round(r.right), width: Math.round(r.width) } : null;
+      });
+      assert.ok(narrowRect && narrowRect.left >= 0 && narrowRect.width <= 320, `narrow 320px right-dock must not overflow (${JSON.stringify(narrowRect)})`);
+      await page.setViewportSize({ width: 1280, height: 800 });
+      await page.waitForTimeout(100);
+
+      // P1-5: Open-but-unfocused Quick Shell MUST NOT steal focus from a workspace pane on reconnect,
+      // and P1-1: transient /api/ephemeral-shells realm fault MUST NOT close the drawer as "Quick shell ended".
+      await page.locator('.ws-cell[data-ws-session="ws01"] .xterm-helper-textarea').focus();
+      await page.waitForTimeout(50);
+      const ws01FocusedBeforeFault = await page.evaluate(() => Boolean(document.querySelector('.ws-cell[data-ws-session="ws01"]')?.contains(document.activeElement)));
+      assert.equal(ws01FocusedBeforeFault, true, "ws01 must hold focus before Quick Shell transient fault");
+
+      await control({ ephemeralListFault: true, dropEphemeralSocket: true });
+      await page.waitForTimeout(450);
+      assert.equal(await drawer.isVisible(), true, "transient broker fault must NEVER close the Quick Shell drawer");
+      assert.equal((await snap()).ephemeralShells.length, 1, "transient broker fault must preserve ephemeral shell");
+
+      await control({ ephemeralListFault: false });
+      await waitFixture("Quick Shell reconnected after transient fault", (data) =>
+        data.ephemeralShells.length === 1 && data.ephemeralShells[0].liveAttachments === 1, 8000);
+      await page.waitForTimeout(150);
+      const ws01StillFocusedAfterReconnect = await page.evaluate(() => Boolean(document.querySelector('.ws-cell[data-ws-session="ws01"]')?.contains(document.activeElement)));
+      assert.equal(ws01StillFocusedAfterReconnect, true, "Quick Shell reconnect while unfocused must NOT steal focus from workspace pane ws01");
+
+      // Chord Alt+Shift+F6 then T while Quick Shell is open-but-unfocused MUST focus it
+      // instead of minimizing; pressing chord T again while focused minimizes it.
+      await page.keyboard.press("Alt+Shift+F6");
+      await page.keyboard.press("t");
+      await page.waitForTimeout(80);
+      assert.equal(await drawer.isVisible(), true, "chord T on open-but-unfocused Quick Shell should keep drawer open");
+      const drawerFocusedByChord = await page.evaluate(() => Boolean(document.querySelector(".persea-quick-shell")?.contains(document.activeElement)));
+      assert.equal(drawerFocusedByChord, true, "chord T on open-but-unfocused Quick Shell should focus the drawer");
+      await page.keyboard.press("Alt+Shift+F6");
+      await page.keyboard.press("t");
+      await drawer.waitFor({ state: "hidden" });
+
+      // P0-2: Reloading the page while a Quick Shell is live MUST immediately reattach
+      // in minimized mode (`liveAttachments === 1` without user clicking trigger) so the
+      // broker NEVER reaps it after DetachedGrace while the tab stays open!
+      await page.reload({ waitUntil: "load" });
+      if (await page.locator(".ws-landing__open").isVisible().catch(() => false)) {
+        await page.locator(".ws-landing__open").click();
+      }
+      await page.waitForFunction(() => document.querySelectorAll('.ws-cell[data-ws-state="live"] .xterm-rows').length === 2);
+      await waitFixture("reloaded Quick Shell immediately reattached in minimized mode", (data) =>
+        data.ephemeralShells.length === 1 && data.ephemeralShells[0].liveAttachments === 1, 8000);
+      assert.equal(await drawer.isVisible(), false, "reloaded Quick Shell should stay unobtrusively minimized until clicked");
+      const reloadedTrigger = await page.evaluate(() => ({
+        liveAttr: document.querySelector(".ws-workspace-quick-shell")?.dataset.wsQuickShellLive,
+        dotHidden: document.querySelector(".ws-workspace-quick-shell__dot")?.hidden,
+      }));
+      assert.equal(reloadedTrigger.liveAttr, "true", "reloaded live Quick Shell must mark header trigger live");
+      assert.equal(reloadedTrigger.dotHidden, false, "reloaded live Quick Shell must show live dot");
+      await trigger.click();
+      await drawer.waitFor({ state: "visible" });
+
+      // P1-A: Reloading during a transient list fault MUST preserve the stored hint,
+      // automatically retry once the fault clears, and reattach the SAME shell (zero duplicate!).
+      await control({ ephemeralListFault: true });
+      await page.reload({ waitUntil: "load" });
+      if (await page.locator(".ws-landing__open").isVisible().catch(() => false)) {
+        await page.locator(".ws-landing__open").click();
+      }
+      await page.waitForFunction(() => document.querySelectorAll('.ws-cell[data-ws-state="live"] .xterm-rows').length === 2);
+      await page.waitForTimeout(300);
+      assert.equal((await snap()).ephemeralShells[0].liveAttachments, 0, "during reload list fault attachment waits for broker recovery");
+      await control({ ephemeralListFault: false });
+      await waitFixture("reloaded Quick Shell auto-recovered after list fault cleared", (data) =>
+        data.ephemeralShells.length === 1 && data.ephemeralShells[0].liveAttachments === 1, 8000);
+      assert.equal((await snap()).ephemeralCreateLog.length, 1, "reload fault recovery must reattach existing shell, never create a duplicate");
+      await trigger.click();
+      await drawer.waitFor({ state: "visible" });
+
+      // Busy-command Scrap guard: first click on × refuses with inline confirmation; Cancel preserves shell; Scrap anyway destroys it!
+      await control({ ephemeralBusyCommand: "python3" });
+      await page.locator(".persea-quick-shell__btn--scrap").click();
+      const confirmBar = page.locator(".persea-quick-shell__bar--warn");
+      await confirmBar.waitFor({ state: "visible" });
+      assert.ok((await confirmBar.textContent()).includes("python3"), "busy confirm bar must name running command");
+      assert.equal((await snap()).ephemeralShells.length, 1, "busy Scrap must not destroy shell before confirmation");
+      await confirmBar.locator('button:has-text("Cancel")').click();
+      await confirmBar.waitFor({ state: "hidden" });
+      assert.equal((await snap()).ephemeralShells.length, 1, "canceling busy Scrap must preserve shell");
+
+      await page.locator(".persea-quick-shell__btn--scrap").click();
+      await confirmBar.waitFor({ state: "visible" });
+      await confirmBar.locator('button:has-text("Scrap anyway")').click();
+      await drawer.waitFor({ state: "hidden" });
+      await waitFixture("ephemeral shell scrapped", (data) => data.ephemeralShells.length === 0, 5000);
+      const afterScrapTrigger = await page.evaluate(() => ({
+        liveAttr: document.querySelector(".ws-workspace-quick-shell")?.dataset.wsQuickShellLive ?? null,
+        dotHidden: document.querySelector(".ws-workspace-quick-shell__dot")?.hidden,
+      }));
+      assert.equal(afterScrapTrigger.liveAttr, null, "Scrap must clear live attribute on header button");
+      assert.equal(afterScrapTrigger.dotHidden, true, "Scrap must hide amber live dot");
+
+      // Error state (at_capacity) must keep × enabled so the operator can close the empty drawer cleanly.
+      await control({ ephemeralCreateError: "at_capacity" });
+      await trigger.click();
+      await drawer.waitFor({ state: "visible" });
+      await page.locator(".persea-quick-shell__empty").waitFor({ state: "visible" });
+      assert.equal(await page.locator(".persea-quick-shell__btn--scrap").isDisabled(), false, "× button must stay enabled in empty/error state");
+      await page.locator(".persea-quick-shell__btn--scrap").click();
+      await drawer.waitFor({ state: "hidden" });
+      await control({ ephemeralCreateError: "" });
+
+      // Natural shell exit (exit / Ctrl-D -> stale_target + gone) auto-closes drawer cleanly.
+      await trigger.click();
+      await drawer.waitFor({ state: "visible" });
+      await page.waitForFunction(() => document.querySelector(".persea-quick-shell .xterm-rows")?.textContent?.includes("quick-shell"));
+      await control({ killEphemeral: true });
+      await drawer.waitFor({ state: "hidden", timeout: 5000 });
+      assert.equal((await snap()).ephemeralShells.length, 0);
+
+      // Keep & Split promotes ephemeral shell in-place to permanent session and splits it into workspace!
+      await trigger.click();
+      await drawer.waitFor({ state: "visible" });
+      await page.waitForFunction(() => document.querySelector(".persea-quick-shell .xterm-rows")?.textContent?.includes("quick-shell"));
+      await page.locator(".persea-quick-shell__btn--keep").click();
+      const keepInput = page.locator(".persea-quick-shell__input");
+      await keepInput.waitFor({ state: "visible" });
+      await keepInput.fill("kept-debug");
+      await page.locator('.persea-quick-shell__bar button:has-text("Keep & Split")').click();
+      await drawer.waitFor({ state: "hidden", timeout: 5000 });
+      await page.waitForFunction(() => document.querySelectorAll('.ws-cell[data-ws-session="kept-debug"]').length === 1, undefined, { timeout: 8000 });
+      await page.waitForFunction(() => document.querySelectorAll('.ws-cell[data-ws-state="live"]').length === 3, undefined, { timeout: 8000 });
+      assert.equal((await snap()).ephemeralShells.length, 0, "promoted shell must leave ephemeral set");
+
+      assert.deepEqual(errors, [], `Quick Shell UX regression errors: ${JSON.stringify(errors)}`);
+      await context.close();
+    }
+
     console.log(`workspace UX & dashboard polish browser tests (${ENGINE}): PASS`);
   } finally {
     await browser.close();

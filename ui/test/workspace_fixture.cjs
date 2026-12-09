@@ -166,6 +166,12 @@ function startWorkspaceFixture(ui, options = {}) {
     state.fileBrowserData = null;
     state.reviewRealms = [];
     state.reviewDocs = new Map();
+    state.canCreateEphemeral = false;
+    state.ephemeralListFault = false;
+    state.ephemeralCreateError = "";
+    state.ephemeralShells = new Map();
+    state.ephemeralCreateLog = [];
+    state.ephemeralScrapLog = [];
     snippets.reset();
     state.holdInventoryMs = 0;
     state.holdWorkspaceWriteMs = 0;
@@ -208,7 +214,7 @@ function startWorkspaceFixture(ui, options = {}) {
     const mintedBy = `inventory#${inventoryResponses}`;
     const sessions = [];
     for (const session of state.sessions.values()) {
-      if (session.projection === "missing") continue;
+      if (session.projection === "missing" || session.ephemeral) continue;
       const unified = session.projection === "open" ? { state: "open", origin: "birth", ...(session.detail ? { detail: session.detail } : {}) }
         : session.projection === "adoptable" ? (session.adopted ? { state: "open", origin: "reconstructed", ...(session.detail ? { detail: session.detail } : {}) } : { state: "adoptable" })
           : { state: session.projection };
@@ -223,7 +229,7 @@ function startWorkspaceFixture(ui, options = {}) {
     return {
       image_upload: false,
       handle_ttl_seconds: 120,
-      realms: [{ name: REALM, display_name: "Local realm", servers: [{ label: SERVER, status: "ok", can_create: true, can_stage_images: false, sessions }] }],
+      realms: [{ name: REALM, display_name: "Local realm", servers: [{ label: SERVER, status: "ok", can_create: true, can_stage_images: false, ...(state.canCreateEphemeral ? { can_create_ephemeral: true } : {}), sessions }] }],
       aliases: [],
     };
   };
@@ -234,6 +240,12 @@ function startWorkspaceFixture(ui, options = {}) {
     preferences: { ...state.preferences },
     requestsByPath: { ...state.requestsByPath },
     workspaces: [...state.workspaces.values()].map((record) => ({ ...record })),
+    ephemeralShells: [...state.ephemeralShells.values()].map((s) => ({
+      name: s.name, sessionId: s.sessionId, panePath: s.panePath || "", busyCommand: s.busyCommand || "",
+      liveAttachments: state.attachments.filter((a) => a.sessionId === s.sessionId && a.socket && !a.socket.closed).length,
+    })),
+    ephemeralCreateLog: state.ephemeralCreateLog.slice(),
+    ephemeralScrapLog: state.ephemeralScrapLog.slice(),
     adoptionBodies: state.adoptionBodies.slice(),
     sessions: [...state.sessions.values()].map((session) => ({
       name: session.name, sessionId: session.sessionId, draftScope: draftScopeFor(session.authority), projection: session.projection, detail: session.detail, adopted: session.adopted,
@@ -326,6 +338,36 @@ function startWorkspaceFixture(ui, options = {}) {
         if (input.fileBrowserData && typeof input.fileBrowserData === "object") state.fileBrowserData = input.fileBrowserData;
         if (Array.isArray(input.reviewRealms)) state.reviewRealms = input.reviewRealms.map(String);
         if (input.clearReviews) state.reviewDocs.clear();
+        if (typeof input.canCreateEphemeral === "boolean") state.canCreateEphemeral = input.canCreateEphemeral;
+        if (typeof input.ephemeralListFault === "boolean") state.ephemeralListFault = input.ephemeralListFault;
+        if (typeof input.ephemeralCreateError === "string") state.ephemeralCreateError = input.ephemeralCreateError;
+        if (typeof input.ephemeralBusyCommand === "string") {
+          for (const s of state.ephemeralShells.values()) s.busyCommand = input.ephemeralBusyCommand;
+        }
+        if (input.dropEphemeralSocket) {
+          const reason = typeof input.dropEphemeralSocket === "string" ? input.dropEphemeralSocket : "browser_liveness";
+          for (const s of state.ephemeralShells.values()) {
+            s.bindings.clear();
+            for (const attachment of state.attachments) {
+              if (attachment.session === s.name && attachment.socket && !attachment.socket.closed) {
+                attachment.close(1011, reason);
+              }
+            }
+          }
+        }
+        if (input.killEphemeral) {
+          for (const s of [...state.ephemeralShells.values()]) {
+            for (const attachment of state.attachments) {
+              if (attachment.session === s.name && attachment.socket && !attachment.socket.closed) {
+                attachment.close(1011, "stale_target");
+              }
+            }
+            s.projection = "missing";
+            s.bindings.clear();
+            s.lease = null;
+            state.ephemeralShells.delete(s.sessionId);
+          }
+        }
         if (input.updateFileContent && typeof input.updateFileContent === "object") {
           const { realm, path: p, content } = input.updateFileContent;
           const entry = state.fileBrowserData?.[realm]?.entries?.[p];
@@ -922,6 +964,174 @@ function startWorkspaceFixture(ui, options = {}) {
       makeSession(body.name, { created: true });
       response.writeHead(201);
       response.end("{}");
+      return;
+    }
+    if (request.method === "GET" && url.pathname === "/api/ephemeral-shells") {
+      if (state.ephemeralListFault) {
+        response.setHeader("Content-Type", "application/json");
+        response.end(JSON.stringify({
+          shells: [],
+          realms: [{ name: REALM, status: "error", servers: [] }],
+          image_upload: false,
+        }));
+        return;
+      }
+      const shells = [];
+      for (const s of state.ephemeralShells.values()) {
+        if (s.projection === "missing") continue;
+        shells.push({
+          realm: REALM,
+          server: SERVER,
+          name: s.name,
+          session_id: s.sessionId,
+          authority: s.authority,
+          handle: mint("control", s, "ephemeral_list"),
+          ...(s.panePath ? { pane_path: s.panePath } : {}),
+          pane_command: s.busyCommand || "bash",
+          busy: Boolean(s.busyCommand),
+          can_stage_images: false,
+          unified: { state: "open", origin: "birth" },
+          expires_at: Date.now() + 120_000,
+        });
+      }
+      response.setHeader("Content-Type", "application/json");
+      response.end(JSON.stringify({
+        shells,
+        realms: [{ name: REALM, status: "ok", servers: [{ label: SERVER, status: "ok" }] }],
+        image_upload: false,
+      }));
+      return;
+    }
+    if (request.method === "POST" && url.pathname === "/api/ephemeral-shells") {
+      const body = await readJSON(request);
+      if (request.headers["x-persea-csrf"] !== CSRF_TOKEN || !body || body.realm !== REALM || body.server !== SERVER) {
+        response.writeHead(400, { "Content-Type": "application/json" });
+        response.end(JSON.stringify({ code: "invalid_request" }));
+        return;
+      }
+      if (!state.canCreateEphemeral) {
+        response.writeHead(403, { "Content-Type": "application/json" });
+        response.end(JSON.stringify({ code: "not_permitted" }));
+        return;
+      }
+      if (state.ephemeralCreateError) {
+        const status = state.ephemeralCreateError === "at_capacity" ? 409 : 503;
+        response.writeHead(status, { "Content-Type": "application/json" });
+        response.end(JSON.stringify({ code: state.ephemeralCreateError }));
+        return;
+      }
+      state.ephemeralCreateLog.push({
+        realm: body.realm,
+        server: body.server,
+        source_binding: body.source_binding || "",
+      });
+      let inheritedPath = "/srv/default-project";
+      if (body.source_binding) {
+        for (const candidate of state.sessions.values()) {
+          if (candidate.source === body.source_binding && candidate.panePath) {
+            inheritedPath = candidate.panePath;
+            break;
+          }
+        }
+      }
+      const hex = crypto.randomBytes(8).toString("hex");
+      const name = `persea-ephem-${hex}`;
+      const session = makeSession(name, {
+        ephemeral: true,
+        panePath: inheritedPath,
+        busyCommand: "",
+        output: [Buffer.from(`quick-shell ${name} ready\r\n`)],
+      });
+      state.ephemeralShells.set(session.sessionId, session);
+      response.writeHead(201, { "Content-Type": "application/json" });
+      response.end(JSON.stringify({
+        realm: REALM,
+        server: SERVER,
+        name: session.name,
+        session_id: session.sessionId,
+        authority: session.authority,
+        handle: mint("control", session, "ephemeral_create"),
+        pane_path: session.panePath,
+        pane_command: "bash",
+        busy: false,
+        can_stage_images: false,
+        unified: { state: "open", origin: "birth" },
+        expires_at: Date.now() + 120_000,
+      }));
+      return;
+    }
+    if (request.method === "DELETE" && url.pathname === "/api/ephemeral-shells") {
+      const body = await readJSON(request);
+      if (request.headers["x-persea-csrf"] !== CSRF_TOKEN || !body || !body.authority || !body.authority.session_id) {
+        response.writeHead(400, { "Content-Type": "application/json" });
+        response.end(JSON.stringify({ code: "invalid_request" }));
+        return;
+      }
+      const sid = body.authority.session_id;
+      const session = state.ephemeralShells.get(sid);
+      if (!session || session.projection === "missing") {
+        state.ephemeralScrapLog.push({ session_id: sid, force: Boolean(body.force), outcome: "already_gone" });
+        response.writeHead(200, { "Content-Type": "application/json" });
+        response.end(JSON.stringify({ scrapped: true, already_gone: true }));
+        return;
+      }
+      if (!body.force && session.busyCommand) {
+        state.ephemeralScrapLog.push({ session_id: sid, force: false, outcome: "command_running", command: session.busyCommand });
+        response.writeHead(409, { "Content-Type": "application/json" });
+        response.end(JSON.stringify({ code: "command_running", command: session.busyCommand }));
+        return;
+      }
+      for (const attachment of state.attachments) {
+        if (attachment.session === session.name && attachment.socket && !attachment.socket.closed) {
+          attachment.close(1000, "scrapped");
+        }
+      }
+      session.projection = "missing";
+      session.bindings.clear();
+      session.lease = null;
+      state.ephemeralShells.delete(sid);
+      state.ephemeralScrapLog.push({ session_id: sid, force: Boolean(body.force), outcome: "scrapped" });
+      response.writeHead(200, { "Content-Type": "application/json" });
+      response.end(JSON.stringify({ scrapped: true }));
+      return;
+    }
+    if (request.method === "POST" && url.pathname === "/api/ephemeral-shells/promote") {
+      const body = await readJSON(request);
+      if (request.headers["x-persea-csrf"] !== CSRF_TOKEN || !body || !body.authority || typeof body.name !== "string" || !body.name) {
+        response.writeHead(400, { "Content-Type": "application/json" });
+        response.end(JSON.stringify({ code: "invalid_name" }));
+        return;
+      }
+      const sid = body.authority.session_id;
+      const session = state.ephemeralShells.get(sid);
+      if (!session || session.projection === "missing") {
+        response.writeHead(410, { "Content-Type": "application/json" });
+        response.end(JSON.stringify({ code: "session_gone" }));
+        return;
+      }
+      const collision = state.sessions.get(body.name);
+      if (collision && collision.projection !== "missing") {
+        response.writeHead(409, { "Content-Type": "application/json" });
+        response.end(JSON.stringify({ code: "name_taken" }));
+        return;
+      }
+      const oldName = session.name;
+      state.sessions.delete(oldName);
+      session.name = body.name;
+      session.ephemeral = false;
+      state.sessions.set(body.name, session);
+      state.ephemeralShells.delete(sid);
+      for (const attachment of state.attachments) {
+        if (attachment.session === oldName) attachment.session = body.name;
+      }
+      response.writeHead(200, { "Content-Type": "application/json" });
+      response.end(JSON.stringify({
+        realm: REALM,
+        server: SERVER,
+        name: session.name,
+        session_id: session.sessionId,
+        authority: session.authority,
+      }));
       return;
     }
     if (request.method === "GET" && url.pathname === "/favicon.ico") {

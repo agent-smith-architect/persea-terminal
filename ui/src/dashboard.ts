@@ -81,7 +81,7 @@ export function resolvablePanePath(session: Pick<DashboardSession, "panePath" | 
   return session.panePath;
 }
 export type UnifiedDevLaunch = Readonly<{ state: "create"; name: string }>;
-export type DashboardServer = Readonly<{ realm: string; label: string; status: string; error?: string; canCreate: boolean; sessions: readonly DashboardSession[]; unifiedDev?: UnifiedDevLaunch }>;
+export type DashboardServer = Readonly<{ realm: string; label: string; status: string; error?: string; canCreate: boolean; canCreateEphemeral?: true; sessions: readonly DashboardSession[]; unifiedDev?: UnifiedDevLaunch }>;
 export type DashboardRealm = Readonly<{ name: string; displayName: string; uid?: number; error?: string; servers: readonly DashboardServer[] }>;
 // favoritesRevision is the revision of this operator's favorites after the
 // inventory moved them with their sessions (absent when favorites are unavailable).
@@ -222,6 +222,7 @@ const aliasesByAuthority = new Map<string, ParsedAlias[]>();
     const servers = array(realm.servers, `inventory.realms[${ri}].servers`).map((serverValue, si): DashboardServer => {
       const sp = `inventory.realms[${ri}].servers[${si}]`; const server = object(serverValue, sp); const label = string(server.label, `${sp}.label`); const status = string(server.status, `${sp}.status`); const serverError = optionalString(server.error, `${sp}.error`);
       const canStageImages = imageUpload && boolean(server.can_stage_images, `${sp}.can_stage_images`);
+      const canCreateEphemeral = boolean(server.can_create_ephemeral, `${sp}.can_create_ephemeral`);
       const sessions = array(server.sessions, `${sp}.sessions`).map((sessionValue, xi): DashboardSession => {
         const path = `${sp}.sessions[${xi}]`; const session = object(sessionValue, path); const authority = authorityKey(session.authority, `${path}.authority`); const sessionRealm = string(session.realm, `${path}.realm`); const sessionServer = string(session.server, `${path}.server`);
         if (sessionRealm !== name || sessionServer !== label) throw new Error(`${path} identity does not match its group`);
@@ -246,7 +247,7 @@ const matchingAliases = aliasesByAuthority.get(authority.key) ?? [];
         return { handles:{alias:string(handles.alias,`${path}.handles.alias`),observe:string(handles.observe,`${path}.handles.observe`),control:string(handles.control,`${path}.handles.control`)}, realm: sessionRealm, uid: authority.uid, server: sessionServer, serverStatus: string(session.server_status, `${path}.server_status`), sessionId: string(session.session_id, `${path}.session_id`), name: sessionName, width: integer(session.width, `${path}.width`, 1), height: integer(session.height, `${path}.height`, 1), attached: integer(session.attached, `${path}.attached`), activity: integer(session.activity, `${path}.activity`), ...(session.output_activity === undefined ? {} : { outputActivity: integer(session.output_activity, `${path}.output_activity`) }), ...(paneCommand ? { paneCommand } : {}), ...(panePath ? { panePath } : {}), ...(panePathLossy ? { panePathLossy: true as const } : {}), ...(alternateScreen ? { alternateScreen: true } : {}), ...(role ? { role } : {}), ...(note ? { note } : {}), ...(isProtected ? { protected: true } : {}), ...(metadataRevision !== undefined ? { metadataRevision } : {}), ...(agentActive ? { agentActive } : {}), ...(humanPaused ? { humanPaused: true } : {}), aliases: matchingAliases.map(({ incarnationKey: _key, ...alias }) => alias), draftScope: authority.key, ...(unified ? { unified } : {}), ...(canStageImages ? { canStageImages: true as const } : {}) };
       });
       const unifiedDev = parseUnifiedDev(server.unified_dev, `${sp}.unified_dev`);
-      return { realm: name, label, status, ...(serverError ? { error: serverError } : {}), canCreate: boolean(server.can_create, `${sp}.can_create`), sessions, ...(unifiedDev ? { unifiedDev } : {}) };
+      return { realm: name, label, status, ...(serverError ? { error: serverError } : {}), canCreate: boolean(server.can_create, `${sp}.can_create`), ...(canCreateEphemeral ? { canCreateEphemeral: true as const } : {}), sessions, ...(unifiedDev ? { unifiedDev } : {}) };
     });
     return { name, displayName, ...(realmUID === undefined ? {} : { uid: realmUID }), ...(error ? { error } : {}), servers };
   });

@@ -97,11 +97,12 @@ type unifiedDevUnit struct {
 
 	// Unit-goroutine state. The supervisor reads these only after receiving the
 	// unit on the exits channel, which orders the memory.
-	sessionID string
-	holder    *unifiedDevBirth
-	witnesses []controlmode.PaneWitness
-	delivered bool
-	ready     bool
+	sessionID        string
+	holder           *unifiedDevBirth
+	witnesses        []controlmode.PaneWitness
+	delivered        bool
+	ready            bool
+	birthExtraBlocks int
 }
 
 // run drives one unit to completion and hands the carcass to the supervisor.
@@ -191,6 +192,12 @@ func (unit *unifiedDevUnit) serve(ctx context.Context) error {
 			}
 		}
 	} else {
+		unit.birthExtraBlocks = 0
+		for _, arg := range unit.birth.args {
+			if arg == ";" {
+				unit.birthExtraBlocks++
+			}
+		}
 		unit.progress.setStage(observerStageBirth)
 		if err := unit.finishBirth(ctx, decoder, read, readResult); err != nil {
 			return err
@@ -480,17 +487,27 @@ func (unit *unifiedDevUnit) consumeReadyEvent(event controlmode.Event) error {
 			return nil
 		}
 	}
+	if unit.birthExtraBlocks > 0 {
+		switch event.Kind {
+		case controlmode.EventCommandEnd:
+			unit.birthExtraBlocks--
+			return nil
+		case controlmode.EventCommandError:
+			return errors.New("tmux rejected chained session birth setup command")
+		}
+	}
 	return unit.owner.consumeObserverEvent(event)
 }
 
 // awaitReady blocks until the readiness watch has seen the observed session's
 // own %session-changed, which may already have arrived inside the creation
-// chunk consumed by finishBirth.
+// chunk consumed by finishBirth, and any chained startup commands (such as
+// atomic ephemeral marker options) have completed their command blocks.
 func (unit *unifiedDevUnit) awaitReady(ctx context.Context, decoder *controlmode.Decoder, read <-chan []byte, readResult *observerReadResult) error {
 	var batch controlmode.EventBatch
 	defer batch.Release()
 	for {
-		if unit.ready {
+		if unit.ready && unit.birthExtraBlocks == 0 {
 			return nil
 		}
 		select {

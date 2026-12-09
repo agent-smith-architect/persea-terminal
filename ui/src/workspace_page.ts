@@ -49,6 +49,8 @@ import { nextInventoryReadOrder } from "./inventory_read_order";
 import { readDocumentCapabilities } from "./capabilities";
 import { UsageGaugeWidget } from "./usage_gauge";
 import { FilePreviewDrawer, type DrawerSide } from "./file_preview_drawer";
+import { QuickShellDrawer, type QuickShellPromotedEvent, type QuickShellStateChange } from "./quick_shell_drawer";
+import type { EphemeralTarget } from "./quick_shell_client";
 import type { FileLinkTarget } from "./terminal_links";
 
 // --- Posture. Authored in workspace_posture.ts, which
@@ -941,6 +943,12 @@ export class WorkspacePage {
   private reviewRealms: readonly string[] = Object.freeze([]);
   private fileDrawer?: FilePreviewDrawer;
   private filesButton?: HTMLButtonElement;
+  private quickShellDrawer?: QuickShellDrawer;
+  private quickShellButton?: HTMLButtonElement;
+  private quickShellDot?: HTMLSpanElement;
+  private quickShellTargets: readonly EphemeralTarget[] = Object.freeze([]);
+  private quickShellProbed = false;
+  private quickShellFocusedBeforeChord = false;
   private usageGauge?: UsageGaugeWidget;
   private preferenceSub?: OperatorPreferenceSubscription;
   private stopWatchingPreferences?: () => void;
@@ -1036,6 +1044,7 @@ export class WorkspacePage {
   private chromeOwnsFocus(): boolean {
     if (this.editing || this.savingAs || this.switcherOpen) return true;
     if (this.fileDrawer?.containsFocus()) return true;
+    if (this.quickShellDrawer?.containsFocus()) return true;
     const active = this.win.document.activeElement;
     if (!(active instanceof HTMLElement)) return false;
     return Boolean(
@@ -1597,6 +1606,20 @@ export class WorkspacePage {
       const dashboard = element("a", "ws-workspace-dashboard", "Dashboard");
       dashboard.href = "/";
       const trailing: HTMLElement[] = [saveLayout, undoLayout, revertLayout, saveSwitch, zoom];
+      const quickShellBtn = element("button", "ws-workspace-quick-shell");
+      quickShellBtn.type = "button";
+      const quickShellDot = element("span", "ws-workspace-quick-shell__dot");
+      quickShellDot.setAttribute("aria-hidden", "true");
+      quickShellDot.hidden = true;
+      quickShellBtn.append(quickShellDot, this.win.document.createTextNode(">_ Shell"));
+      quickShellBtn.setAttribute("aria-pressed", String(this.quickShellDrawer?.isOpen === true));
+      quickShellBtn.setAttribute("aria-label", "Open quick shell");
+      quickShellBtn.title = "Open ephemeral quick shell (Alt+Shift+F6, then T)";
+      quickShellBtn.hidden = this.quickShellTargets.length === 0;
+      quickShellBtn.addEventListener("click", () => { void this.toggleQuickShell(); });
+      this.quickShellButton = quickShellBtn;
+      this.quickShellDot = quickShellDot;
+      trailing.push(quickShellBtn);
       if (this.fileBrowserRealms.length > 0) {
         const filesBtn = element("button", "ws-workspace-files", "Files");
         filesBtn.type = "button";
@@ -1779,6 +1802,7 @@ export class WorkspacePage {
     const navGen = this.navigationGeneration;
     const snapshot = this.inventory.latest() ?? await this.inventory.snapshot(undefined, -1);
     if (this.torndown || navGen !== this.navigationGeneration) return;
+    this.syncQuickShellTargets(snapshot.inventory);
     this.presentationGeneration = snapshot.generation;
     await Promise.all(initialTargets.map(({ entry, pane }) => this.attachLeaf(entry, snapshot, navGen, pane, allowAdopt)));
     if (this.torndown || navGen !== this.navigationGeneration) return;
@@ -1849,6 +1873,7 @@ export class WorkspacePage {
     this.applyFocusMarks();
     this.renderWorkspaceStrip();
     this.renderPanePicker();
+    this.syncQuickShellTargets(snapshot.inventory);
     this.presentationGeneration = snapshot.generation;
     await Promise.all(newTargets.map(({ entry, pane }) => this.attachLeaf(entry, snapshot, navGen, pane)));
     if (this.torndown || navGen !== this.navigationGeneration) return;
@@ -1873,6 +1898,7 @@ export class WorkspacePage {
     event.stopImmediatePropagation();
     this.shortcutActive = true;
     if (event.repeat) return;
+    this.quickShellFocusedBeforeChord = this.quickShellDrawer?.containsFocus() === true;
     const picker = this.panePicker;
     const multiPane = this.panes.size > 1;
     if (picker && multiPane) {
@@ -1912,6 +1938,11 @@ export class WorkspacePage {
     if ((event.key === "u" || event.key === "U") && this.undoStack.length > 0) {
       event.preventDefault();
       this.undoLiveLayout();
+      return;
+    }
+    if ((event.key === "t" || event.key === "T") && this.quickShellTargets.length > 0) {
+      event.preventDefault();
+      void this.toggleQuickShellFromShortcut();
       return;
     }
     if (event.key === "Escape") {
@@ -1993,6 +2024,14 @@ export class WorkspacePage {
       this.pickerOverlayOpen = false;
       this.syncPanePickerVisibility();
       this.setWorkspaceSwitcherOpen(true, true);
+      return;
+    }
+    if ((event.key === "t" || event.key === "T") && this.quickShellTargets.length > 0) {
+      event.preventDefault();
+      event.stopPropagation();
+      this.pickerOverlayOpen = false;
+      this.syncPanePickerVisibility();
+      void this.toggleQuickShellFromShortcut();
       return;
     }
     if (event.key === "Escape") {
@@ -3383,7 +3422,7 @@ export class WorkspacePage {
     this.applyFocusMarks();
     this.renderWorkspaceStrip();
     this.renderPanePicker();
-    if (this.designated && !this.fileDrawer?.containsFocus()) {
+    if (this.designated && !this.fileDrawer?.containsFocus() && !this.quickShellDrawer?.containsFocus()) {
       const designatedPane = this.panes.get(this.designated);
       this.focusPane(this.designated, !coarse && Boolean(designatedPane?.live));
     }
@@ -5403,6 +5442,7 @@ export class WorkspacePage {
     this.suspendedAt = Date.now();
     this.flushParkedPanes();
     for (const pane of this.panes.values()) pane.controller?.suspend();
+    this.quickShellDrawer?.suspend();
   }
 
   private resume(): void {
@@ -5428,7 +5468,187 @@ export class WorkspacePage {
         ...(minInventoryGeneration !== undefined ? { minInventoryGeneration } : {}),
       });
     }
+    this.quickShellDrawer?.resume(skipSourceRemint);
     if (resumedAny) this.renderPanePicker();
+  }
+
+  private syncQuickShellTargets(inventory: DashboardInventory): void {
+    const targets: EphemeralTarget[] = [];
+    for (const realm of inventory.realms) {
+      for (const server of realm.servers) {
+        if (server.status === "ok" && server.canCreateEphemeral) {
+          targets.push(Object.freeze({
+            realm: realm.name,
+            displayName: realm.displayName,
+            server: server.label,
+          }));
+        }
+      }
+    }
+    this.quickShellTargets = Object.freeze(targets);
+    const wasHidden = this.quickShellButton?.hidden ?? true;
+    if (this.quickShellButton) {
+      this.quickShellButton.hidden = targets.length === 0;
+    }
+    this.quickShellDrawer?.setTargets(this.quickShellTargets);
+    if (targets.length > 0 && wasHidden) {
+      this.updateWorkspaceStripOverflow();
+    }
+    if (targets.length > 0 && !this.quickShellProbed) {
+      this.quickShellProbed = true;
+      void this.ensureQuickShellDrawer()?.probeResumable();
+    }
+  }
+
+  private ensureQuickShellDrawer(): QuickShellDrawer | undefined {
+    if (this.torndown || this.quickShellTargets.length === 0) return undefined;
+    if (!this.quickShellDrawer) {
+      const drawer = new QuickShellDrawer({
+        styleNonce: this.options.styleNonce,
+        win: this.win,
+        preferences: this.preferences,
+        snippets: this.snippets,
+        ...(this.filePreviewUrl ? { filePreviewUrl: this.filePreviewUrl } : {}),
+        ...(this.fileBrowserRealms.length > 0 ? { fileBrowserRealms: this.fileBrowserRealms } : {}),
+        topAnchor: () => this.root.querySelector<HTMLElement>(".ws-workspace-header"),
+        getSourceContext: () => {
+          const activePane = this.designated ? this.panes.get(this.designated) : undefined;
+          const realm = activePane?.identity?.selector.realm ?? activePane?.leaf.session.realm;
+          const server = activePane?.identity?.selector.server ?? activePane?.leaf.session.server;
+          const sourceBinding = activePane?.controller?.currentSourceBinding();
+          return Object.freeze({
+            ...(realm ? { realm } : {}),
+            ...(server ? { server } : {}),
+            ...(sourceBinding ? { sourceBinding } : {}),
+          });
+        },
+        canSplitPromoted: () => this.canSplitPromotedSession(),
+        onStateChange: (state) => this.syncQuickShellButton(state),
+        onRestoreWorkspaceFocus: () => {
+          if (this.torndown || !this.designated) return;
+          const coarse = this.win.matchMedia?.("(pointer: coarse)").matches === true;
+          const pane = this.panes.get(this.designated);
+          if (pane) this.focusPane(this.designated, !coarse && Boolean(pane.live));
+        },
+        onPromoted: (event) => { void this.handleQuickShellPromoted(event); },
+        onToast: (message) => this.showQuickShellToast(message),
+        ...(this.fileBrowserRealms.length > 0 ? {
+          beginFileActivation: () => this.ensureFileDrawer()?.beginActivation() ?? 0,
+          onOpenFile: (target: FileLinkTarget, anchor?: Readonly<{ clientX?: number; activationToken?: number }>) => {
+            const activePane = this.designated ? this.panes.get(this.designated) : this.panes.values().next().value;
+            if (!activePane) return false;
+            return this.openFileInDrawer(activePane, target, anchor);
+          },
+          onBrowseFiles: (realm: string, startPath?: string) => {
+            const fd = this.ensureFileDrawer();
+            if (!fd || !this.fileBrowserRealms.includes(realm)) return false;
+            fd.open({ realm, ...(startPath ? { path: startPath } : {}) }, { focus: true });
+            return true;
+          },
+        } : {}),
+      });
+      drawer.setTargets(this.quickShellTargets);
+      this.quickShellDrawer = drawer;
+    }
+    return this.quickShellDrawer;
+  }
+
+  private syncQuickShellButton(state: QuickShellStateChange): void {
+    const btn = this.quickShellButton;
+    if (!btn) return;
+    btn.setAttribute("aria-pressed", String(state.open));
+    if (state.live) btn.dataset.wsQuickShellLive = "true";
+    else delete btn.dataset.wsQuickShellLive;
+    if (this.quickShellDot) this.quickShellDot.hidden = !state.live;
+    if (state.open) {
+      btn.setAttribute("aria-label", "Minimize quick shell");
+      btn.title = "Minimize quick shell (keeps shell running — Alt+Shift+F6, then T)";
+    } else if (state.minimized) {
+      btn.setAttribute("aria-label", "Restore minimized quick shell");
+      btn.title = "Quick shell running (minimized) — click to restore (Alt+Shift+F6, then T)";
+    } else {
+      btn.setAttribute("aria-label", "Open quick shell");
+      btn.title = "Open ephemeral quick shell (Alt+Shift+F6, then T)";
+    }
+  }
+
+  private async toggleQuickShell(): Promise<void> {
+    const drawer = this.ensureQuickShellDrawer();
+    if (!drawer) return;
+    await drawer.toggle();
+  }
+
+  private async toggleQuickShellFromShortcut(): Promise<void> {
+    const drawer = this.ensureQuickShellDrawer();
+    const wasFocused = this.quickShellFocusedBeforeChord;
+    this.quickShellFocusedBeforeChord = false;
+    if (!drawer) return;
+    await drawer.toggleFromShortcut(wasFocused);
+  }
+
+  private showQuickShellToast(message: string): void {
+    const activePane = this.designated ? this.panes.get(this.designated) : undefined;
+    if (activePane?.controller && !activePane.controller.state().disposed) {
+      activePane.controller.showNoticeToast(message);
+      return;
+    }
+    this.setHeaderNotice(message);
+    this.win.setTimeout(() => {
+      if (!this.torndown && this.headerNotice?.textContent === message) {
+        this.setHeaderNotice("");
+      }
+    }, 3500);
+  }
+
+  private canSplitPromotedSession(): boolean {
+    if (!this.view || this.panes.size >= PANE_CAP) return false;
+    const activePane = this.designated ? this.panes.get(this.designated) : this.panes.values().next().value;
+    if (!activePane) return false;
+    const dummy: DashboardSession = {
+      handles: { alias: "", observe: "", control: "" },
+      realm: "__promote__",
+      uid: 0,
+      server: "__promote__",
+      serverStatus: "ok",
+      sessionId: "$0",
+      name: "__promote__",
+      width: 80,
+      height: 24,
+      attached: 0,
+      activity: 0,
+      aliases: [],
+      draftScope: "__promote__",
+    };
+    return this.canSplitPaneWithSession(activePane, dummy, "row")
+      || this.canSplitPaneWithSession(activePane, dummy, "column");
+  }
+
+  private async handleQuickShellPromoted(event: QuickShellPromotedEvent): Promise<void> {
+    if (this.torndown) return;
+    this.showQuickShellToast(`Kept as ${event.name}`);
+    const prevGen = this.inventory.latest()?.generation ?? 0;
+    let snapshot: InventorySnapshot | undefined;
+    try {
+      snapshot = await this.inventory.snapshot(undefined, prevGen);
+    } catch {
+      return;
+    }
+    if (this.torndown || !snapshot) return;
+    if (!event.split) return;
+    const activePane = this.designated ? this.panes.get(this.designated) : this.panes.values().next().value;
+    if (!activePane) return;
+    const resolved = resolveDraftScope(snapshot.inventory, event.draftScope);
+    const session = resolved.kind === "found"
+      ? resolved.session
+      : snapshot.inventory.realms
+        .flatMap((r) => r.servers.flatMap((s) => s.sessions))
+        .find((s) => s.realm === event.realm && s.server === event.server && s.name === event.name);
+    if (!session) return;
+    if (this.canSplitPaneWithSession(activePane, session, "row")) {
+      this.splitPaneWithSession(activePane, session, "row");
+    } else if (this.canSplitPaneWithSession(activePane, session, "column")) {
+      this.splitPaneWithSession(activePane, session, "column");
+    }
   }
 
   private ensureFileDrawer(): FilePreviewDrawer | undefined {
@@ -5578,6 +5798,10 @@ export class WorkspacePage {
     this.fileDrawer?.dispose();
     this.fileDrawer = undefined;
     this.filesButton = undefined;
+    this.quickShellDrawer?.dispose();
+    this.quickShellDrawer = undefined;
+    this.quickShellButton = undefined;
+    this.quickShellDot = undefined;
     this.flushParkedPanes();
     for (const pane of this.panes.values()) pane.controller?.dispose(reason);
     this.panes.clear();

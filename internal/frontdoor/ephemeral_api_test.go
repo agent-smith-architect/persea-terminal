@@ -1,0 +1,252 @@
+package frontdoor
+
+import (
+	"bytes"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"persea-terminal/internal/config"
+	"persea-terminal/internal/proto"
+)
+
+func ephemeralTestAuthority(realm, server, sessionID string) proto.Authority {
+	return proto.Authority{
+		Realm:          realm,
+		Server:         server,
+		UID:            uint32(os.Getuid()),
+		SelectorKind:   "socket_name",
+		SelectorValue:  "default",
+		BootID:         "boot-ephem-test",
+		ServerPID:      1234,
+		ServerStart:    5678,
+		SessionID:      sessionID,
+		SessionCreated: 1700000000,
+	}
+}
+
+func TestEphemeralShellAPICreateListScrapAndPromote(t *testing.T) {
+	var seen []proto.Control
+	ephemAuth := ephemeralTestAuthority("r", "s", "$9")
+	sourceAuth := ephemeralTestAuthority("r", "s", "$1")
+
+	socket, drain := stubCreateBroker(t, func(ctrl proto.Control) proto.Control {
+		seen = append(seen, ctrl)
+		switch ctrl.Type {
+		case proto.ControlEphemeralCreate:
+			return proto.Control{
+				Type: proto.ControlEphemeralCreateOk,
+				Ephemeral: &proto.EphemeralSessionInfo{
+					Authority:      ephemAuth,
+					Name:           "persea-ephem-0123456789abcdef",
+					PanePath:       "/srv/project",
+					PaneCommand:    "bash",
+					CanStageImages: true,
+					Unified:        &proto.UnifiedSessionState{State: proto.UnifiedSessionOpen, Origin: proto.UnifiedOriginBirth},
+				},
+			}
+		case proto.ControlEphemeralList:
+			return proto.Control{
+				Type: proto.ControlEphemeralListOk,
+				EphemeralServers: []proto.EphemeralServerStatus{
+					{Server: "s", Status: "ok"},
+				},
+				EphemeralSessions: []proto.EphemeralSessionInfo{{
+					Authority:   ephemAuth,
+					Name:        "persea-ephem-0123456789abcdef",
+					PanePath:    "/srv/project",
+					PaneCommand: "python3",
+					Busy:        true,
+					Unified:     &proto.UnifiedSessionState{State: proto.UnifiedSessionOpen, Origin: proto.UnifiedOriginBirth},
+				}},
+			}
+		case proto.ControlEphemeralScrap:
+			if !ctrl.Force {
+				return proto.Control{Type: proto.ControlEphemeralScrapRefused, Code: "command_running", PaneCommand: "python3"}
+			}
+			return proto.Control{Type: proto.ControlEphemeralScrapOk, SessionID: ephemAuth.SessionID}
+		case proto.ControlEphemeralPromote:
+			if ctrl.Name == "taken" {
+				return proto.Control{Type: proto.ControlEphemeralPromoteRefused, Code: "name_taken"}
+			}
+			return proto.Control{Type: proto.ControlEphemeralPromoteOk, ServerLabel: "s", Name: ctrl.Name, SessionID: ephemAuth.SessionID, Authority: ctrl.Authority}
+		default:
+			return proto.Control{Type: "error", Code: "unexpected"}
+		}
+	})
+
+	brokenSocket := filepath.Join(t.TempDir(), "missing.sock")
+	cfg := config.Front{
+		Realms: []config.Realm{
+			{Name: "r", Socket: socket, BrokerUID: uint32(os.Getuid()), BrokerUIDConfigured: true},
+			{Name: "down", Socket: brokenSocket, BrokerUID: uint32(os.Getuid()), BrokerUIDConfigured: true},
+		},
+		HandleTTLSeconds:    60,
+		HandleCapacity:      16,
+		ImageUploadMaxBytes: 1024,
+	}
+	srv := newServer(cfg, ".", "127.0.0.1:8080")
+	// Bind an existing active pane source token to prove server-side SourceAuthority resolution.
+	sourceToken := "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+	release, err := srv.bindings.bind("", sourceToken, sourceAuth)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	h := srv.handler()
+
+	// 1. POST /api/ephemeral-shells resolves source_binding server-side and returns minted handle.
+	req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8080/api/ephemeral-shells", bytes.NewBufferString(`{"realm":"r","server":"s","source_binding":"`+sourceToken+`"}`))
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != http.StatusCreated {
+		t.Fatalf("create status=%d body=%q", w.Code, w.Body.String())
+	}
+	var created ephemeralShellView
+	if err := json.Unmarshal(w.Body.Bytes(), &created); err != nil {
+		t.Fatal(err)
+	}
+	if created.Handle == "" || created.PanePath != "/srv/project" || !created.CanStageImages {
+		t.Fatalf("unexpected created payload: %+v", created)
+	}
+	_ = drain()
+	if len(seen) < 1 || seen[0].SourceAuthority == nil || seen[0].SourceAuthority.SessionID != "$1" {
+		t.Fatalf("expected server-resolved SourceAuthority $1, got %+v", seen)
+	}
+
+	// Unknown field source_handle must be rejected cleanly by strict JSON decoding.
+	badFieldReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8080/api/ephemeral-shells", bytes.NewBufferString(`{"realm":"r","server":"s","source_handle":"anything"}`))
+	bw := httptest.NewRecorder()
+	h.ServeHTTP(bw, badFieldReq)
+	if bw.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for removed source_handle field, got %d body=%q", bw.Code, bw.Body.String())
+	}
+
+	// 2. GET /api/ephemeral-shells lists shells AND truthfully reports per-realm health
+	// (including error for unreachable realm "down").
+	listReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8080/api/ephemeral-shells", nil)
+	lw := httptest.NewRecorder()
+	h.ServeHTTP(lw, listReq)
+	_ = drain()
+	if lw.Code != http.StatusOK {
+		t.Fatalf("list status=%d body=%q", lw.Code, lw.Body.String())
+	}
+	var listed struct {
+		Shells []ephemeralShellView       `json:"shells"`
+		Realms []ephemeralRealmStatusView `json:"realms"`
+	}
+	if err := json.Unmarshal(lw.Body.Bytes(), &listed); err != nil {
+		t.Fatal(err)
+	}
+	if len(listed.Shells) != 1 || !listed.Shells[0].Busy || listed.Shells[0].PaneCommand != "python3" || listed.Shells[0].Handle == "" {
+		t.Fatalf("unexpected listed payload: %+v", listed)
+	}
+	if len(listed.Realms) != 2 || listed.Realms[0].Name != "r" || listed.Realms[0].Status != "ok" || len(listed.Realms[0].Servers) != 1 || listed.Realms[0].Servers[0].Status != "ok" {
+		t.Fatalf("unexpected healthy realm status: %+v", listed.Realms)
+	}
+	if listed.Realms[1].Name != "down" || listed.Realms[1].Status != "error" {
+		t.Fatalf("expected down realm to report status=error, got %+v", listed.Realms[1])
+	}
+
+	// 3. DELETE without force returns 409 command_running with command name.
+	scrapBody, _ := json.Marshal(map[string]any{"realm": "r", "server": "s", "authority": ephemAuth, "force": false})
+	sw1 := httptest.NewRecorder()
+	h.ServeHTTP(sw1, httptest.NewRequest(http.MethodDelete, "http://127.0.0.1:8080/api/ephemeral-shells", bytes.NewReader(scrapBody)))
+	_ = drain()
+	if sw1.Code != http.StatusConflict {
+		t.Fatalf("busy scrap status=%d body=%q", sw1.Code, sw1.Body.String())
+	}
+	var busyErr map[string]string
+	_ = json.Unmarshal(sw1.Body.Bytes(), &busyErr)
+	if busyErr["code"] != "command_running" || busyErr["command"] != "python3" {
+		t.Fatalf("unexpected busy scrap body: %+v", busyErr)
+	}
+
+	// 4. DELETE with force returns 200 scrapped.
+	scrapForceBody, _ := json.Marshal(map[string]any{"realm": "r", "server": "s", "authority": ephemAuth, "force": true})
+	sw2 := httptest.NewRecorder()
+	h.ServeHTTP(sw2, httptest.NewRequest(http.MethodDelete, "http://127.0.0.1:8080/api/ephemeral-shells", bytes.NewReader(scrapForceBody)))
+	_ = drain()
+	if sw2.Code != http.StatusOK {
+		t.Fatalf("force scrap status=%d body=%q", sw2.Code, sw2.Body.String())
+	}
+
+	// 5. Cross-realm and UID mismatch must fail closed with 400 before dialing any broker.
+	crossRealmBody, _ := json.Marshal(map[string]any{"realm": "down", "server": "s", "authority": ephemAuth, "force": true})
+	cw := httptest.NewRecorder()
+	h.ServeHTTP(cw, httptest.NewRequest(http.MethodDelete, "http://127.0.0.1:8080/api/ephemeral-shells", bytes.NewReader(crossRealmBody)))
+	if cw.Code != http.StatusBadRequest {
+		t.Fatalf("cross-realm scrap must return 400, got %d body=%q", cw.Code, cw.Body.String())
+	}
+	wrongUIDAuth := ephemAuth
+	wrongUIDAuth.UID = ephemAuth.UID + 1
+	wrongUIDBody, _ := json.Marshal(map[string]any{"realm": "r", "server": "s", "authority": wrongUIDAuth, "name": "kept"})
+	uw := httptest.NewRecorder()
+	h.ServeHTTP(uw, httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8080/api/ephemeral-shells/promote", bytes.NewReader(wrongUIDBody)))
+	if uw.Code != http.StatusBadRequest {
+		t.Fatalf("UID mismatch promote must return 400, got %d body=%q", uw.Code, uw.Body.String())
+	}
+
+	// 6. POST /api/ephemeral-shells/promote handles collision (409) and success (200).
+	dupBody, _ := json.Marshal(map[string]any{"realm": "r", "server": "s", "authority": ephemAuth, "name": "taken"})
+	pw1 := httptest.NewRecorder()
+	h.ServeHTTP(pw1, httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8080/api/ephemeral-shells/promote", bytes.NewReader(dupBody)))
+	_ = drain()
+	if pw1.Code != http.StatusConflict {
+		t.Fatalf("duplicate promote status=%d body=%q", pw1.Code, pw1.Body.String())
+	}
+	okBody, _ := json.Marshal(map[string]any{"realm": "r", "server": "s", "authority": ephemAuth, "name": "kept-session"})
+	pw2 := httptest.NewRecorder()
+	h.ServeHTTP(pw2, httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8080/api/ephemeral-shells/promote", bytes.NewReader(okBody)))
+	_ = drain()
+	if pw2.Code != http.StatusOK {
+		t.Fatalf("promote status=%d body=%q", pw2.Code, pw2.Body.String())
+	}
+}
+
+func TestEphemeralShellAPIMutatingRoutesEnforceCSRFUnderIngress(t *testing.T) {
+	cfg := config.Front{
+		Ingress: config.Ingress{
+			SocketPath:        filepath.Join(t.TempDir(), "ingress.sock"),
+			PeerUID:           uint32(os.Getuid()),
+			PeerUIDConfigured: true,
+			CanonicalHost:     "terminal.example.ts.net",
+			OperatorLogin:     "operator@example.com",
+			MaxConnections:    16,
+		},
+		Realms: []config.Realm{
+			{Name: "r", Socket: filepath.Join(t.TempDir(), "r.sock"), BrokerUID: uint32(os.Getuid()), BrokerUIDConfigured: true},
+		},
+		HandleTTLSeconds: 60,
+		HandleCapacity:   16,
+	}
+	srv := newServer(cfg, ".", "terminal.example.ts.net")
+	h := srv.handler()
+
+	ephemAuth := ephemeralTestAuthority("r", "s", "$9")
+	cases := []struct {
+		method string
+		path   string
+		body   any
+	}{
+		{http.MethodPost, "/api/ephemeral-shells", map[string]any{"realm": "r", "server": "s"}},
+		{http.MethodDelete, "/api/ephemeral-shells", map[string]any{"realm": "r", "server": "s", "authority": ephemAuth}},
+		{http.MethodPost, "/api/ephemeral-shells/promote", map[string]any{"realm": "r", "server": "s", "authority": ephemAuth, "name": "kept"}},
+	}
+	for _, tc := range cases {
+		raw, _ := json.Marshal(tc.body)
+		req := httptest.NewRequest(tc.method, "https://terminal.example.ts.net"+tc.path, bytes.NewReader(raw))
+		req.Header.Set("X-Forwarded-Proto", "https")
+		req.Header.Set("X-Forwarded-Host", "terminal.example.ts.net")
+		req.Header.Set("Tailscale-User-Login", "operator@example.com")
+		req.Header.Set("Origin", "https://terminal.example.ts.net")
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		if w.Code != http.StatusForbidden {
+			t.Fatalf("%s %s without CSRF token must return 403, got %d body=%q", tc.method, tc.path, w.Code, w.Body.String())
+		}
+	}
+}

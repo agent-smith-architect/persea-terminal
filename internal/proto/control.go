@@ -48,6 +48,19 @@ const (
 	ImageRefusalUnsupportedType = "unsupported_type"
 	ImageRefusalCapacity        = "capacity"
 	ImageRefusalIO              = "io"
+
+	// Broker-owned ephemeral shell RPCs (scoped strictly to @persea_ephemeral=1).
+	ControlEphemeralCreate         = "ephemeral_create"
+	ControlEphemeralCreateOk       = "ephemeral_create_ok"
+	ControlEphemeralCreateRefused  = "ephemeral_create_refused"
+	ControlEphemeralList           = "ephemeral_list"
+	ControlEphemeralListOk         = "ephemeral_list_ok"
+	ControlEphemeralScrap          = "ephemeral_scrap"
+	ControlEphemeralScrapOk        = "ephemeral_scrap_ok"
+	ControlEphemeralScrapRefused   = "ephemeral_scrap_refused"
+	ControlEphemeralPromote        = "ephemeral_promote"
+	ControlEphemeralPromoteOk      = "ephemeral_promote_ok"
+	ControlEphemeralPromoteRefused = "ephemeral_promote_refused"
 )
 
 const UnifiedSessionDetailRotationDeferredAltScreen = "rotation_deferred_alt_screen"
@@ -173,9 +186,34 @@ type ServerInventory struct {
 	// images. Same doctrine as CanCreate: the broker owns the policy, the
 	// field is UI advice only, and the broker re-decides on every
 	// image_stage exchange (a nil stager refuses images_disabled).
-	CanStageImages bool              `json:"can_stage_images,omitempty"`
-	Sessions       []Session         `json:"sessions,omitempty"`
-	UnifiedDev     *UnifiedDevLaunch `json:"unified_dev,omitempty"`
+	CanStageImages bool `json:"can_stage_images,omitempty"`
+	// CanCreateEphemeral reports whether this realm's broker allows creating
+	// broker-owned ephemeral shells on this server. Same UI-advice-only rule:
+	// the broker re-decides on every ephemeral_create request.
+	CanCreateEphemeral bool              `json:"can_create_ephemeral,omitempty"`
+	Sessions           []Session         `json:"sessions,omitempty"`
+	UnifiedDev         *UnifiedDevLaunch `json:"unified_dev,omitempty"`
+}
+
+// EphemeralServerStatus reports the per-server health of an ephemeral_list
+// query so the UI never confuses a transient broker/tmux failure with an empty
+// server when checking whether a quick shell ended.
+type EphemeralServerStatus struct {
+	Server string `json:"server"`
+	Status string `json:"status"`
+}
+
+// EphemeralSessionInfo describes one live broker-owned ephemeral tmux session.
+type EphemeralSessionInfo struct {
+	Authority      Authority            `json:"authority"`
+	Name           string               `json:"name"`
+	PanePath       string               `json:"pane_path,omitempty"`
+	PanePathLossy  bool                 `json:"pane_path_lossy,omitempty"`
+	PaneCommand    string               `json:"pane_command,omitempty"`
+	Busy           bool                 `json:"busy,omitempty"`
+	CreatedAt      int64                `json:"created_at,omitempty"`
+	CanStageImages bool                 `json:"can_stage_images,omitempty"`
+	Unified        *UnifiedSessionState `json:"unified,omitempty"`
 }
 
 type FileRootInfo struct {
@@ -292,6 +330,14 @@ type Control struct {
 	SyntaxLanguage  string         `json:"syntax_language,omitempty"`
 	DetectAvailable bool           `json:"detect_available,omitempty"`
 	DetectSource    string         `json:"detect_source,omitempty"`
+	// Ephemeral shell RPC fields. SourceAuthority is resolved server-side from
+	// a verified active pane handle/binding so the broker can inherit its live
+	// directory without ever accepting a browser-supplied path or command.
+	SourceAuthority   *Authority              `json:"source_authority,omitempty"`
+	Force             bool                    `json:"force,omitempty"`
+	Ephemeral         *EphemeralSessionInfo   `json:"ephemeral,omitempty"`
+	EphemeralSessions []EphemeralSessionInfo  `json:"ephemeral_sessions,omitempty"`
+	EphemeralServers  []EphemeralServerStatus `json:"ephemeral_servers,omitempty"`
 }
 
 // MaxAgentInputBytes bounds one broker agent_input payload.
@@ -448,6 +494,25 @@ func DecodeClientControl(payload []byte) (Control, error) {
 			return Control{}, fmt.Errorf("invalid review_mutate")
 		}
 	case ControlReviewMutateEnd:
+	case ControlEphemeralCreate:
+		allowed["server_label"], allowed["source_authority"] = true, true
+		if c.ServerLabel == "" {
+			return Control{}, fmt.Errorf("invalid ephemeral_create")
+		}
+		if c.SourceAuthority != nil && !c.SourceAuthority.Valid() {
+			return Control{}, fmt.Errorf("invalid ephemeral_create source_authority")
+		}
+	case ControlEphemeralList:
+	case ControlEphemeralScrap:
+		allowed["authority"], allowed["force"] = true, true
+		if c.Authority == nil || !c.Authority.Valid() {
+			return Control{}, fmt.Errorf("invalid ephemeral_scrap")
+		}
+	case ControlEphemeralPromote:
+		allowed["authority"], allowed["name"] = true, true
+		if c.Authority == nil || !c.Authority.Valid() || c.Name == "" {
+			return Control{}, fmt.Errorf("invalid ephemeral_promote")
+		}
 	default:
 		return Control{}, fmt.Errorf("unknown control type %q", c.Type)
 	}

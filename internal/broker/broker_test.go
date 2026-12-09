@@ -144,6 +144,8 @@ func TestNoDestructiveOrImplicitResizeProductCallsites(t *testing.T) {
 	previewCaptureShapeChecked := false
 	checkpointCaptureShapeChecked := false
 	shadowCreateCalls, shadowDestroyCalls := 0, 0
+	ephemeralDestroyCalls := 0
+	ephemeralDestroyShapeChecked := false
 	operatorCreateCalls := 0
 	resizeWindowCalls, ptySetSizeCalls := 0, 0
 	resizeGuardChecked := false
@@ -228,19 +230,17 @@ func TestNoDestructiveOrImplicitResizeProductCallsites(t *testing.T) {
 			}
 			creates := bytes.Count(b, []byte("new"+"-session"))
 			destroys := bytes.Count(b, []byte("kill"+"-session"))
-			// Two distinct session lifecycles, deliberately not conflated.
+			// Three distinct session lifecycles, deliberately not conflated:
 			//
-			// Destroying a tmux session is the shadow transaction's exclusive right:
-			// nothing else in the product may remove a session, including the
-			// operator-creation path, because a session Persea Terminal did not
-			// create is a session it must never delete.
+			// 1. attachment.go owns internal shadow sessions.
+			// 2. ephemeral.go owns broker-marked @persea_ephemeral=1 sessions,
+			//    guarded atomically by incarnation + exact ephemeral name + marker.
+			// 3. session_create.go holds the sole non-shadow creation callsite and
+			//    may never directly invoke teardown.
 			//
-			// Creating one is permitted in exactly two audited files: attachment.go
-			// for internal shadows, and session_create.go for operator-requested
-			// sessions. The counters below stay scoped to attachment.go so the exact
-			// shadow-lifecycle assertion keeps its original strength.
-			if destroys != 0 && base != "attachment.go" {
-				t.Fatalf("session destruction escaped canonical attachment transaction: %s", path)
+			// Ordinary operator tmux sessions remain untouchable.
+			if destroys != 0 && base != "attachment.go" && base != "ephemeral.go" {
+				t.Fatalf("session destruction escaped audited shadow/ephemeral callsites: %s", path)
 			}
 			if creates != 0 && base != "attachment.go" && base != "session_create.go" {
 				t.Fatalf("session creation escaped its two audited callsites: %s", path)
@@ -251,6 +251,14 @@ func TestNoDestructiveOrImplicitResizeProductCallsites(t *testing.T) {
 			if base == "attachment.go" {
 				shadowCreateCalls += creates
 				shadowDestroyCalls += destroys
+			}
+			if base == "ephemeral.go" {
+				ephemeralDestroyCalls += destroys
+				ephemeralDestroyShapeChecked = bytes.Contains(b, []byte("incarnationCondition(want)")) &&
+					bytes.Contains(b, []byte("ephemeralFormatGuard(want, ephemeralName)")) &&
+					bytes.Contains(b, []byte(`"if-shell -F -t "`)) &&
+					bytes.Contains(b, []byte("isEphemeralSessionName(ephemeralName)")) &&
+					bytes.Contains(b, []byte(`ephemeralMarkerOption`))
 			}
 			resizes := bytes.Count(b, []byte("resize"+"-window"))
 			setSizes := bytes.Count(b, []byte("pty.Set"+"size"))
@@ -321,6 +329,9 @@ func TestNoDestructiveOrImplicitResizeProductCallsites(t *testing.T) {
 	// exact-identity startup reaper for a shadow orphaned by process death.
 	if shadowCreateCalls != 1 || shadowDestroyCalls != 2 {
 		t.Fatalf("exact-shadow lifecycle callsites: create=%d destroy=%d", shadowCreateCalls, shadowDestroyCalls)
+	}
+	if ephemeralDestroyCalls != 1 || !ephemeralDestroyShapeChecked {
+		t.Fatalf("guarded ephemeral teardown callsites: destroy=%d shape=%v", ephemeralDestroyCalls, ephemeralDestroyShapeChecked)
 	}
 	// Operator session creation is a single bounded callsite, so it cannot
 	// proliferate into several partially-guarded paths.
