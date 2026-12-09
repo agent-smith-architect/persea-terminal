@@ -159,6 +159,7 @@ equal(formatEphemeralPath("/home/user"), "/home/user", "two-segment path preserv
 equal(formatEphemeralPath("/srv/work/projects/sample-app/"), "\u2026/projects/sample-app", "long path truncated");
 assert(/quick shell limit/i.test(ephemeralErrorMessage("at_capacity", "create")), "create at_capacity mentions quick shell limit");
 assert(/session limit/i.test(ephemeralErrorMessage("at_capacity", "promote")), "promote at_capacity mentions session limit");
+assert(/slot limit/i.test(ephemeralErrorMessage("slots_exhausted", "create")), "slots_exhausted mentions slot limit");
 assert(/already exists/i.test(ephemeralErrorMessage("name_taken", "promote")), "name_taken message");
 assert(/failed/i.test(ephemeralErrorMessage("unknown_code_xyz")), "unknown code fallback");
 

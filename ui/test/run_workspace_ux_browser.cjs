@@ -3244,7 +3244,16 @@ async function main() {
       const trigger = page.locator(".ws-workspace-quick-shell");
       await trigger.waitFor({ state: "visible" });
 
-      // Capture workspace geometry & font before opening Quick Shell.
+      // Wait for sibling pane initial font fit to settle (two equal consecutive reads)
+      // before capturing baseline workspace geometry & font.
+      await page.waitForFunction(() => {
+        const el = document.querySelector('.ws-cell[data-ws-session="ws01"] .xterm-rows');
+        if (!el) return false;
+        const size = getComputedStyle(el).fontSize;
+        const prev = window.__qsPrevFontSize;
+        window.__qsPrevFontSize = size;
+        return Boolean(size && prev === size);
+      }, undefined, { polling: 150, timeout: 5000 });
       const beforeOpen = await page.evaluate(() => ({
         hostH: document.querySelector(".ws-layout-host")?.getBoundingClientRect().height ?? 0,
         ws01W: document.querySelector('.ws-cell[data-ws-session="ws01"]')?.getBoundingClientRect().width ?? 0,
@@ -3381,6 +3390,23 @@ async function main() {
       }));
       assert.equal(reloadedTrigger.liveAttr, "true", "reloaded live Quick Shell must mark header trigger live");
       assert.equal(reloadedTrigger.dotHidden, false, "reloaded live Quick Shell must show live dot");
+      await trigger.click();
+      await drawer.waitFor({ state: "visible" });
+
+      // P1-A: Reloading during a transient list fault MUST preserve the stored hint,
+      // automatically retry once the fault clears, and reattach the SAME shell (zero duplicate!).
+      await control({ ephemeralListFault: true });
+      await page.reload({ waitUntil: "load" });
+      if (await page.locator(".ws-landing__open").isVisible().catch(() => false)) {
+        await page.locator(".ws-landing__open").click();
+      }
+      await page.waitForFunction(() => document.querySelectorAll('.ws-cell[data-ws-state="live"] .xterm-rows').length === 2);
+      await page.waitForTimeout(300);
+      assert.equal((await snap()).ephemeralShells[0].liveAttachments, 0, "during reload list fault attachment waits for broker recovery");
+      await control({ ephemeralListFault: false });
+      await waitFixture("reloaded Quick Shell auto-recovered after list fault cleared", (data) =>
+        data.ephemeralShells.length === 1 && data.ephemeralShells[0].liveAttachments === 1, 8000);
+      assert.equal((await snap()).ephemeralCreateLog.length, 1, "reload fault recovery must reattach existing shell, never create a duplicate");
       await trigger.click();
       await drawer.waitFor({ state: "visible" });
 

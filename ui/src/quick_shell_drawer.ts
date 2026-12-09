@@ -238,7 +238,9 @@ export class QuickShellDrawer {
   private dragPointerId?: number;
   private launchAbort?: AbortController;
   private probeAbort?: AbortController;
-  private probePromise?: Promise<void>;
+  private probePromise?: Promise<"attached" | "missing" | "error">;
+  private probeRetryTimer?: ReturnType<typeof setTimeout>;
+  private probeRetryAttempt = 0;
   private syntheticGen = 0;
 
   constructor(private readonly options: QuickShellDrawerOptions) {
@@ -519,7 +521,17 @@ export class QuickShellDrawer {
     const onViewportChange = () => {
       if (!this.disposed) this.applyViewportInsets();
     };
+    const onRecoverResume = () => {
+      if (this.disposed || this.activeShell) return;
+      if (this.win.document.visibilityState === "hidden") return;
+      if (readTabShell(this.win)) {
+        this.probeRetryAttempt = 0;
+        void this.probeResumable();
+      }
+    };
     this.win.addEventListener("resize", onViewportChange);
+    this.win.addEventListener("online", onRecoverResume);
+    doc.addEventListener("visibilitychange", onRecoverResume);
     const vv = this.win.visualViewport;
     vv?.addEventListener("resize", onViewportChange);
     vv?.addEventListener("scroll", onViewportChange);
@@ -575,6 +587,8 @@ export class QuickShellDrawer {
       () => aside.removeEventListener("keydown", onAsideKeyDown),
       () => doc.removeEventListener("focusin", onDocumentFocusIn),
       () => this.win.removeEventListener("resize", onViewportChange),
+      () => this.win.removeEventListener("online", onRecoverResume),
+      () => doc.removeEventListener("visibilitychange", onRecoverResume),
       () => vv?.removeEventListener("resize", onViewportChange),
       () => vv?.removeEventListener("scroll", onViewportChange),
       () => resizeHandle.removeEventListener("pointerdown", onPointerDown),
@@ -612,24 +626,31 @@ export class QuickShellDrawer {
    * alive, attaches immediately in minimized mode (`setPresented(false)`) so
    * the broker sees a live WebSocket lease and will NEVER reap the shell while
    * this tab remains open, while keeping the drawer unobtrusive until clicked.
+   * On transient errors, preserves the stored hint and schedules bounded
+   * exponential retries (plus online/visibility recovery) so a reload during a
+   * brief broker outage never orphans the live shell.
    */
-  probeResumable(): Promise<void> {
-    if (this.disposed || this.activeShell) return Promise.resolve();
+  probeResumable(): Promise<"attached" | "missing" | "error"> {
+    if (this.disposed) return Promise.resolve("missing");
+    if (this.activeShell) return Promise.resolve("attached");
     if (this.probePromise) return this.probePromise;
     const stored = readTabShell(this.win);
-    if (!stored) return Promise.resolve();
+    if (!stored) return Promise.resolve("missing");
+    this.clearProbeRetry();
     this.probeAbort?.abort();
     const abort = new AbortController();
     this.probeAbort = abort;
-    const run = (async () => {
+    const run = (async (): Promise<"attached" | "missing" | "error"> => {
       try {
         const listed = await listEphemeralShells(this.fetcher, abort.signal);
-        if (this.disposed || abort.signal.aborted || this.activeShell) return;
+        if (this.disposed || abort.signal.aborted) return "error";
+        if (this.activeShell) return "attached";
         let match = listed.shells.find((candidate) => candidate.draftScope === stored.draftScope);
         if (match) {
           if (match.unified?.state === "adoptable") {
             const adopted = await adoptEphemeralShell(match, readScrollbackRows(), this.fetcher, abort.signal);
-            if (this.disposed || abort.signal.aborted || this.activeShell) return;
+            if (this.disposed || abort.signal.aborted) return "error";
+            if (this.activeShell) return "attached";
             if (adopted) {
               try {
                 const refreshed = await listEphemeralShells(this.fetcher, abort.signal);
@@ -638,17 +659,52 @@ export class QuickShellDrawer {
               } catch { /* attach with existing minted handle */ }
             }
           }
-          if (this.disposed || abort.signal.aborted || this.activeShell) return;
+          if (this.disposed || abort.signal.aborted) return "error";
+          if (this.activeShell) return "attached";
+          this.probeRetryAttempt = 0;
           this.attachShell(match);
-        } else if (ephemeralServerStatus(listed, stored.realm, stored.server) !== "error") {
-          writeTabShell(this.win, undefined);
+          return "attached";
         }
-      } catch { /* transient failure keeps stored hint for next explicit open */ }
+        if (ephemeralServerStatus(listed, stored.realm, stored.server) !== "error") {
+          this.probeRetryAttempt = 0;
+          writeTabShell(this.win, undefined);
+          return "missing";
+        }
+        this.scheduleProbeRetry();
+        return "error";
+      } catch {
+        if (!this.disposed && !abort.signal.aborted) {
+          this.scheduleProbeRetry();
+        }
+        return "error";
+      }
     })();
-    this.probePromise = run.finally(() => {
-      if (this.probePromise === run) this.probePromise = undefined;
+    const wrapped = run.finally(() => {
+      if (this.probePromise === wrapped) this.probePromise = undefined;
     });
-    return this.probePromise;
+    this.probePromise = wrapped;
+    return wrapped;
+  }
+
+  private clearProbeRetry(): void {
+    if (this.probeRetryTimer !== undefined) {
+      clearTimeout(this.probeRetryTimer);
+      this.probeRetryTimer = undefined;
+    }
+  }
+
+  private scheduleProbeRetry(): void {
+    if (this.disposed || this.activeShell || this.probeRetryTimer !== undefined) return;
+    const delays = [1500, 3000, 6000, 12000];
+    if (this.probeRetryAttempt >= delays.length) return;
+    const delayMs = delays[this.probeRetryAttempt] ?? 12000;
+    this.probeRetryAttempt += 1;
+    this.probeRetryTimer = setTimeout(() => {
+      this.probeRetryTimer = undefined;
+      if (!this.disposed && !this.activeShell && readTabShell(this.win)) {
+        void this.probeResumable();
+      }
+    }, delayMs);
   }
 
   /**
@@ -689,12 +745,21 @@ export class QuickShellDrawer {
 
   async open(): Promise<void> {
     if (this.disposed) return;
-    if (this.probePromise) {
-      await this.probePromise;
-      if (this.disposed) return;
-    }
     this.pendingInitialFocus = true;
     this.showSurface();
+    if (!this.activeShell && (this.probePromise || readTabShell(this.win))) {
+      this.statusEl.textContent = "Reconnecting\u2026";
+      this.syncControls();
+      const probeResult = await (this.probePromise ?? this.probeResumable());
+      if (this.disposed) return;
+      this.statusEl.textContent = "";
+      if (probeResult === "error" && !this.activeShell) {
+        this.showEmptyState(ephemeralErrorMessage("broker_unavailable", "create"));
+        this.syncControls();
+        this.emitState();
+        return;
+      }
+    }
     if (this.activeShell && this.controller) {
       this.controller.setPresented(true);
       this.syncControls();
@@ -787,6 +852,7 @@ export class QuickShellDrawer {
     if (this.disposed) return;
     this.disposed = true;
     this.pendingInitialFocus = false;
+    this.clearProbeRetry();
     this.launchAbort?.abort();
     this.probeAbort?.abort();
     for (const off of this.cleanup) off();
@@ -869,6 +935,7 @@ export class QuickShellDrawer {
   }
 
   private attachShell(shell: EphemeralShellRecord): void {
+    this.clearProbeRetry();
     this.teardownActiveShell();
     this.activeShell = shell;
     writeTabShell(this.win, shell);

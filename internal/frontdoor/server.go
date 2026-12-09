@@ -1248,7 +1248,7 @@ func createSessionStatus(code string) int {
 		return http.StatusBadRequest
 	case "not_permitted":
 		return http.StatusForbidden
-	case "name_taken", "at_capacity":
+	case "name_taken", "at_capacity", "slots_exhausted":
 		return http.StatusConflict
 	case "no_server", "server_unavailable":
 		return http.StatusServiceUnavailable

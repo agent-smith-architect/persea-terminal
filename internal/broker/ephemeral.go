@@ -523,8 +523,22 @@ func (s *Server) resolveSourceStartDirectory(server config.TmuxServer, source *p
 	if err != nil {
 		return fallback
 	}
-	rawPath, ok := sessionField(server, d.ID, "#{pane_current_path}")
-	if !ok || !utf8.ValidString(rawPath) {
+	var rawPath string
+	if pidStr, ok := sessionField(server, d.ID, "#{pane_pid}"); ok {
+		if panePID, err := strconv.Atoi(strings.TrimSpace(pidStr)); err == nil && panePID > 0 {
+			if target, err := os.Readlink(fmt.Sprintf("/proc/%d/cwd", panePID)); err == nil && target != "" {
+				rawPath = target
+			}
+		}
+	}
+	if rawPath == "" {
+		fieldPath, ok := sessionField(server, d.ID, "#{pane_current_path}")
+		if !ok {
+			return fallback
+		}
+		rawPath = fieldPath
+	}
+	if !utf8.ValidString(rawPath) {
 		return fallback
 	}
 	trimmed := strings.TrimSpace(rawPath)
@@ -575,7 +589,7 @@ func (s *Server) ephemeralCreate(writer *lockedWriter, ctrl proto.Control) {
 		return
 	}
 	if s.unified == nil || s.unified.availableSlots() < 1 {
-		refuse("at_capacity", "this realm has no available unified terminal slots")
+		refuse("slots_exhausted", "this realm has no available unified terminal slots")
 		return
 	}
 	name, err := newEphemeralSessionName()

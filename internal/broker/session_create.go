@@ -110,9 +110,14 @@ func (s *Server) create(writer *lockedWriter, ctrl proto.Control) {
 }
 
 // escapeTmuxFormat doubles '#' characters so tmux never expands format strings
-// (such as '#(...)') in arguments like -c <start-directory>.
+// (such as '#(...)') in arguments like -c <start-directory>, and escapes a
+// trailing ';' so tmux's argv command splitter does not strip it.
 func escapeTmuxFormat(raw string) string {
-	return strings.ReplaceAll(raw, "#", "##")
+	escaped := strings.ReplaceAll(raw, "#", "##")
+	if strings.HasSuffix(escaped, ";") {
+		escaped = escaped[:len(escaped)-1] + `\;`
+	}
+	return escaped
 }
 
 // createSessionLocked executes the sole audited non-shadow tmux session birth.

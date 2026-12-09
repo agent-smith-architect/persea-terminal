@@ -297,14 +297,59 @@ func TestEphemeralInheritsSourceDirectoryAndEscapesTmuxFormatInjection(t *testin
 	if _, err := os.Stat(sentinel); !os.IsNotExist(err) {
 		t.Fatalf("SECURITY REGRESSION: tmux format expansion executed command and created %q", sentinel)
 	}
-	gotPath, ok := sessionField(h.tmuxServer, resp.Ephemeral.Authority.SessionID, "#{pane_current_path}")
-	if !ok {
-		t.Fatal("could not inspect ephemeral pane_current_path")
+	gotPath := ""
+	if pidStr, ok := sessionField(h.tmuxServer, resp.Ephemeral.Authority.SessionID, "#{pane_pid}"); ok {
+		if target, err := os.Readlink(filepath.Join("/proc", strings.TrimSpace(pidStr), "cwd")); err == nil && target != "" {
+			gotPath = target
+		}
+	}
+	if gotPath == "" {
+		fieldPath, ok := sessionField(h.tmuxServer, resp.Ephemeral.Authority.SessionID, "#{pane_current_path}")
+		if !ok {
+			t.Fatal("could not inspect ephemeral cwd")
+		}
+		gotPath = fieldPath
 	}
 	wantReal, _ := filepath.EvalSymlinks(evilDir)
 	gotReal, _ := filepath.EvalSymlinks(strings.TrimSpace(gotPath))
 	if gotReal != wantReal {
 		t.Fatalf("ephemeral shell started in %q, expected literal dir %q", gotReal, wantReal)
+	}
+
+	// Trailing ';' directory name must also survive tmux argv parsing intact.
+	semiDir := filepath.Join(baseDir, "semi;")
+	if err := os.Mkdir(semiDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	h.disposable.run("new-session", "-d", "-s", "srcsemi", "-c", escapeTmuxFormat(semiDir))
+	semiID := h.disposable.run("display-message", "-p", "-t", "=srcsemi:", "#{session_id}")
+	sd, err := details(h.tmuxServer, semiID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	semiAuth := inc
+	semiAuth.Realm = "local"
+	semiAuth.Server = "main"
+	semiAuth.SessionID = sd.ID
+	semiAuth.SessionCreated = sd.Created
+	semiResp := callBrokerControl(t, func(w *lockedWriter) {
+		h.server.ephemeralCreate(w, proto.Control{
+			Type:            proto.ControlEphemeralCreate,
+			ServerLabel:     "main",
+			SourceAuthority: &semiAuth,
+		})
+	})
+	if semiResp.Type != proto.ControlEphemeralCreateOk || semiResp.Ephemeral == nil {
+		t.Fatalf("ephemeral_create with trailing ';' dir failed: %+v", semiResp)
+	}
+	semiGotPath, ok := sessionField(h.tmuxServer, semiResp.Ephemeral.Authority.SessionID, "#{pane_current_path}")
+	if !ok {
+		t.Fatal("could not inspect trailing ';' ephemeral pane_current_path")
+	}
+	semiWantReal, _ := filepath.EvalSymlinks(semiDir)
+	semiGotReal, _ := filepath.EvalSymlinks(strings.TrimSpace(semiGotPath))
+	if semiGotReal != semiWantReal {
+		t.Fatalf("trailing ';' ephemeral started in %q, expected %q", semiGotReal, semiWantReal)
 	}
 }
 

@@ -522,6 +522,8 @@ export function ephemeralErrorMessage(code: string, action?: EphemeralErrorActio
         return "Session limit reached for this realm — close an existing session first.";
       }
       return "Quick shell limit reached — scrap or keep an existing quick shell first.";
+    case "slots_exhausted":
+      return "This realm has reached its unified terminal slot limit — close an existing terminal first.";
     case "no_server":
       return "No tmux server is running for this realm.";
     case "server_unavailable":
