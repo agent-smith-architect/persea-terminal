@@ -3538,6 +3538,12 @@ async function main() {
         const multiSnap = await snap();
         const shell1 = multiSnap.ephemeralShells[0];
         const shell2 = multiSnap.ephemeralShells[1];
+        // Wait for shell2's COMMIT + initial fixture-live frame so the fixture's
+        // attachment.writeLive hook is armed before sending live marker bytes.
+        await page.waitForFunction((name) => {
+          const visiblePane = document.querySelector(".persea-quick-shell__pane:not([hidden])");
+          return Boolean(visiblePane?.textContent?.includes(`fixture-live ${name}`));
+        }, shell2.name, { timeout: 8000 });
         await control({ session: shell1.name, writeLive: "\r\nTAB_ONE_MARKER\r\n" });
         await control({ session: shell2.name, writeLive: "\r\nTAB_TWO_MARKER\r\n" });
         await page.waitForFunction(() => {
