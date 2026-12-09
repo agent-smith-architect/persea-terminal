@@ -856,6 +856,10 @@ export class UnifiedPaneController {
     this.page.setFontScopeContext(context, options);
   }
 
+  currentSourceBinding(): string | undefined {
+    return this.disposed ? undefined : (this.currentSource ?? undefined);
+  }
+
   showNoticeToast(message: string): void {
     if (this.disposed) return;
     this.page.showNoticeToast(message);

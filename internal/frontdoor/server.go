@@ -257,8 +257,9 @@ type serverView struct {
 	// The UI must also see the top-level image_upload gate before offering
 	// the affordance: both processes consent independently, and the broker
 	// re-decides on every image_stage exchange regardless.
-	CanStageImages bool                  `json:"can_stage_images,omitempty"`
-	Sessions       []*sessionView        `json:"sessions"`
+	CanStageImages     bool                  `json:"can_stage_images,omitempty"`
+	CanCreateEphemeral bool                  `json:"can_create_ephemeral,omitempty"`
+	Sessions           []*sessionView        `json:"sessions"`
 	UnifiedDev     *unifiedDevLaunchView `json:"unified_dev,omitempty"`
 	// complete is true when the list holds every session on the server, so a
 	// session that is not in it is gone.
@@ -530,6 +531,10 @@ func (s *Server) handler() http.Handler {
 	mux.HandleFunc("POST /api/attachment-handles", s.attachmentHandle)
 	mux.HandleFunc("POST /api/control-takeovers", s.controlTakeover)
 	mux.HandleFunc("POST /api/sessions", s.createSession)
+	mux.HandleFunc("GET /api/ephemeral-shells", s.listEphemeralShells)
+	mux.HandleFunc("POST /api/ephemeral-shells", s.createEphemeralShell)
+	mux.HandleFunc("DELETE /api/ephemeral-shells", s.scrapEphemeralShell)
+	mux.HandleFunc("POST /api/ephemeral-shells/promote", s.promoteEphemeralShell)
 	mux.HandleFunc("POST /api/session-adoptions", s.adoptSession)
 	mux.HandleFunc("POST /api/session-refits", s.refitSession)
 	mux.HandleFunc("GET /api/session-previews", s.previewSession)
@@ -855,7 +860,7 @@ func (s *Server) inventory(w http.ResponseWriter, r *http.Request) {
 		}
 		valid := true
 		for _, bs := range result.servers {
-			sv := serverView{Label: bs.Label, Status: bs.Status, Error: bs.Error, CanCreate: bs.CanCreate, CanStageImages: bs.CanStageImages, Sessions: []*sessionView{}}
+			sv := serverView{Label: bs.Label, Status: bs.Status, Error: bs.Error, CanCreate: bs.CanCreate, CanStageImages: bs.CanStageImages, CanCreateEphemeral: bs.CanCreateEphemeral, Sessions: []*sessionView{}}
 			for _, ss := range bs.Sessions {
 				if remaining <= 0 {
 					frontTruncated[realm.Name+"\x00"+bs.Label] = true

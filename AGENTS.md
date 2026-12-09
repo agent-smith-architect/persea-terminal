@@ -102,16 +102,22 @@ Preserve these invariants and the tests that enforce them.
      `OUTPUT` and `GEOMETRY` records keyed by sequence, not byte offset. `PUJ1`
      fails unified closed and is never migrated. Pane bytes cannot construct a
      geometry event.
-4. **Session destruction belongs to the attachment transaction alone.** A session
-   this product did not create, it must never delete. Creation is permitted in
-   exactly two audited files with exact callsite counts — see
+4. **Session teardown is fenced by ownership.** A session this product did not
+   create, it must never remove. Creation is permitted in exactly two audited
+   files with exact callsite counts, and teardown is permitted only in the
+   attachment transaction and (when a realm explicitly opts in via
+   `session_create.ephemeral_enabled`) the single guarded ephemeral teardown
+   helper in `internal/broker/ephemeral.go` — see
    `TestNoDestructiveOrImplicitResizeProductCallsites`. That guard is a **token
    scan**: writing a forbidden tmux verb in a *comment* will trip it, and writing
    `new-session` in a comment inflates the callsite count. Reword; do not exempt.
-5. **The browser never supplies execution input.** Session creation sends a name
-   and a server label. The command, working directory, and geometry come from
-   broker configuration only. The request shape is the guarantee — there is no
-   validation to forget.
+5. **The browser never supplies execution input.** Ordinary session creation
+   sends a name and a server label; the command, working directory, and geometry
+   come from broker configuration only. Opt-in ephemeral quick shells may inherit
+   a live working directory resolved server-side from a broker-validated source
+   session binding (never a browser-supplied path or command), with tmux format
+   characters escaped before `-c`. The request shape is the guarantee — there is
+   no client path or command to execute.
 6. **Config makes unsafe deployments unrepresentable.** `validateIngressForEUID`
    refuses to start on anything that is not either the hermetic-loopback shape or
    the exact production shape. Prefer extending that over adding a runtime check.

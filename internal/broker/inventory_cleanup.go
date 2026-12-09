@@ -24,6 +24,7 @@ type inventoryServerSnapshot struct {
 	inc         proto.Authority
 	lines       []string
 	paneFacts   map[string]sessionPaneFact
+	hiddenIDs   map[string]bool
 	ownerBudget int
 }
 

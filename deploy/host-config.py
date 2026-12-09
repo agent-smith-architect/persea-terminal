@@ -71,7 +71,17 @@ FILE_BROWSER_ROOT_KEYS = {"label", "path"}
 FORBIDDEN_FILE_BROWSER_ROOTS = ("/proc", "/sys", "/dev")
 FILE_BROWSER_LABEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 SESSION_CREATE_REQUIRED = {"enabled"}
-SESSION_CREATE_OPTIONAL = {"servers", "name_pattern", "max_sessions", "start_directory", "columns", "rows"}
+SESSION_CREATE_OPTIONAL = {
+    "servers",
+    "name_pattern",
+    "max_sessions",
+    "start_directory",
+    "columns",
+    "rows",
+    "ephemeral_enabled",
+    "ephemeral_max_sessions",
+    "ephemeral_detached_ttl_seconds",
+}
 UNIFIED_TERMINAL_DEV_KEYS = {"enabled", "server", "session", "observer_session"}
 SESSION_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 SERVER_KEYS = {"label", "socket_name", "socket_path"}
@@ -248,6 +258,26 @@ def session_create(value: Any, where: str, labels: set[str]) -> dict[str, Any] |
     maximum = block.get("max_sessions")
     if maximum is not None:
         rendered["max_sessions"] = exact_int(maximum, f"{where}.max_sessions", 1, 256)
+    ephem_enabled = block.get("ephemeral_enabled")
+    if ephem_enabled is not None:
+        if not isinstance(ephem_enabled, bool):
+            fail(f"{where}.ephemeral_enabled must be a boolean")
+        if ephem_enabled and not enabled:
+            fail(f"{where}.ephemeral_enabled requires {where}.enabled: true")
+        if ephem_enabled:
+            rendered["ephemeral_enabled"] = True
+    ephem_max = block.get("ephemeral_max_sessions")
+    if ephem_max is not None:
+        if not ephem_enabled:
+            fail(f"{where}.ephemeral_max_sessions requires {where}.ephemeral_enabled: true")
+        rendered["ephemeral_max_sessions"] = exact_int(ephem_max, f"{where}.ephemeral_max_sessions", 1, 32)
+    ephem_ttl = block.get("ephemeral_detached_ttl_seconds")
+    if ephem_ttl is not None:
+        if not ephem_enabled:
+            fail(f"{where}.ephemeral_detached_ttl_seconds requires {where}.ephemeral_enabled: true")
+        rendered["ephemeral_detached_ttl_seconds"] = exact_int(
+            ephem_ttl, f"{where}.ephemeral_detached_ttl_seconds", 10, 86400
+        )
     directory = block.get("start_directory")
     if directory is not None:
         rendered["start_directory"] = socket_path(directory, f"{where}.start_directory")

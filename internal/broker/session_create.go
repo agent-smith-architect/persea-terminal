@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"persea-terminal/internal/config"
 	"persea-terminal/internal/proto"
@@ -34,16 +35,18 @@ type sessionBirthCreator interface {
 	CreateSession(config.TmuxServer, []string) (string, error)
 }
 
-// Operator session creation.
+// Operator and ephemeral session creation.
 //
 // This file is the only place outside the shadow-attachment transaction that may
-// create a tmux session, and it may not destroy one: session teardown commands
-// are forbidden here by the callsite guard in broker_test.go, which scans for the
-// literal tmux verbs. (That guard is a token scan, so do not spell a forbidden
-// verb in these comments either.) The two lifecycles are kept apart
-// on purpose. A shadow (`persea-attach-<nonce>`) is an internal wrapper with
-// witness and cleanup invariants; a session created here is an ordinary,
-// operator-visible session that Persea Terminal does not own and never removes.
+// create a tmux session, and it may not remove one directly: session teardown
+// verbs are forbidden here by the callsite guard in broker_test.go, which scans
+// for the literal tmux verbs. (That guard is a token scan, so do not spell a
+// forbidden verb in these comments either.) Ordinary sessions created here are
+// operator-visible sessions that Persea Terminal does not own and never removes.
+// Broker-owned ephemeral sessions (`persea-ephem-<16hex>`, explicitly opted in
+// via session_create.ephemeral_enabled) are stamped atomically during the same
+// tmux invocation and may only be removed through the single audited fenced
+// helper in ephemeral.go.
 
 // create makes one new detached tmux session on a configured server.
 //
@@ -68,7 +71,7 @@ func (s *Server) create(writer *lockedWriter, ctrl proto.Control) {
 		refuse("not_permitted", "session creation is not enabled for this server")
 		return
 	}
-	if !policy.AllowsName(ctrl.Name) || attachmentShadowName(ctrl.Name) {
+	if !policy.AllowsName(ctrl.Name) || attachmentShadowName(ctrl.Name) || isEphemeralSessionName(ctrl.Name) {
 		refuse("invalid_name", "the name does not match the permitted pattern for this realm")
 		return
 	}
@@ -97,20 +100,79 @@ func (s *Server) create(writer *lockedWriter, ctrl proto.Control) {
 		refuse("at_capacity", fmt.Sprintf("this realm already holds its maximum of %d sessions", policy.MaxSessions))
 		return
 	}
-	args := []string{"new-session", "-d", "-P", "-F", "#{session_id}", "-s", ctrl.Name}
-	if policy.StartDirectory != "" {
-		args = append(args, "-c", policy.StartDirectory)
+	sessionID, code, msg := s.createSessionLocked(server, ctrl.Name, policy.StartDirectory, policy.Columns, policy.Rows, false)
+	if code != "" {
+		refuse(code, msg)
+		return
 	}
-	if policy.Columns > 0 && policy.Rows > 0 {
-		args = append(args, "-x", strconv.Itoa(policy.Columns), "-y", strconv.Itoa(policy.Rows))
+	log.Printf("component=broker event=create_ok realm=%q server=%q session=%q", s.config.Realm, server.Label, sessionID)
+	_ = writer.control(proto.Control{Type: "create_ok", ServerLabel: server.Label, Name: ctrl.Name, SessionID: sessionID})
+}
+
+// escapeTmuxFormat doubles '#' characters so tmux never expands format strings
+// (such as '#(...)') in arguments like -c <start-directory>.
+func escapeTmuxFormat(raw string) string {
+	return strings.ReplaceAll(raw, "#", "##")
+}
+
+// createSessionLocked executes the sole audited non-shadow tmux session birth.
+// Caller must hold createMu. When ephemeral is true, broker-owned ephemeral
+// user options are stamped atomically in the same tmux invocation so an
+// unmarked persea-ephem-* session can never be created, and any post-birth
+// commit failure rolls the marked ephemeral session back immediately.
+func (s *Server) createSessionLocked(server config.TmuxServer, name, startDirectory string, columns, rows int, ephemeral bool) (string, string, string) {
+	args := []string{"new-session", "-d", "-P", "-F", "#{session_id}", "-s", name}
+	if startDirectory != "" {
+		args = append(args, "-c", escapeTmuxFormat(startDirectory))
+	}
+	if columns > 0 && rows > 0 {
+		args = append(args, "-x", strconv.Itoa(columns), "-y", strconv.Itoa(rows))
+	}
+	if ephemeral {
+		nowUnix := strconv.FormatInt(time.Now().Unix(), 10)
+		target := "=" + name + ":"
+		args = append(args,
+			";", "set-option", "-t", target, ephemeralMarkerOption, "1",
+			";", "set-option", "-t", target, ephemeralCreatedAtOption, nowUnix,
+		)
 	}
 	var birth SessionBirthEffects
 	if s.birth != nil {
 		var err error
-		birth, err = s.birth.beginSessionBirth(server.Label, ctrl.Name)
+		birth, err = s.birth.beginSessionBirth(server.Label, name)
 		if err != nil {
-			refuse("create_failed", "tmux refused to create the session")
+			return "", "create_failed", "tmux refused to create the session"
+		}
+	}
+	rollbackEphemeral := func(knownSessionID string) {
+		if !ephemeral {
 			return
+		}
+		inc, incErr := incarnation(server)
+		if incErr != nil {
+			return
+		}
+		targetID := knownSessionID
+		if !validSessionID(targetID) {
+			if _, rows, listErr := listServerEphemeralSessions(server); listErr == nil {
+				for _, row := range rows {
+					if row.name == name {
+						targetID = row.sessionID
+						break
+					}
+				}
+			}
+		}
+		if !validSessionID(targetID) {
+			return
+		}
+		if d, dErr := details(server, targetID); dErr == nil && d.Name == name {
+			auth := inc
+			auth.Realm = s.config.Realm
+			auth.Server = server.Label
+			auth.SessionID = d.ID
+			auth.SessionCreated = d.Created
+			_, _ = destroyEphemeralSession(server, auth, name)
 		}
 	}
 	var out string
@@ -131,55 +193,63 @@ func (s *Server) create(writer *lockedWriter, ctrl proto.Control) {
 		log.Printf("component=broker event=create_observer_failed realm=%q server=%q error=%q", s.config.Realm, server.Label, err)
 		if birth != nil {
 			if abortErr := birth.AbortSessionBirth(err); abortErr != nil {
-				refuse("create_failed", "tmux refused to create the session")
-				return
+				rollbackEphemeral("")
+				return "", "create_failed", "tmux refused to create the session"
 			}
 		}
+		rollbackEphemeral("")
 		if strings.Contains(err.Error(), "duplicate session") {
-			refuse("name_taken", "a session with that name already exists")
-			return
+			return "", "name_taken", "a session with that name already exists"
 		}
 		_, serverErr := incarnation(server)
 		if errors.Is(err, errNoServer) || errors.Is(serverErr, errNoServer) {
-			refuse("no_server", "no tmux server is running for this account; start tmux on the host, then try again")
-			return
+			return "", "no_server", "no tmux server is running for this account; start tmux on the host, then try again"
 		}
-		refuse("create_failed", "tmux refused to create the session")
-		return
+		return "", "create_failed", "tmux refused to create the session"
 	}
 	sessionID := strings.TrimSpace(out)
 	if !validSessionID(sessionID) {
 		if birth != nil {
 			_ = birth.AbortSessionBirth(fmt.Errorf("tmux returned an unusable session id"))
 		}
-		refuse("create_failed", "tmux returned an unusable session id")
-		return
+		rollbackEphemeral("")
+		return "", "create_failed", "tmux returned an unusable session id"
 	}
 	if birth != nil {
 		if err := birth.CommitSessionBirth(sessionID); err != nil {
 			log.Printf("component=broker event=create_birth_commit_failed realm=%q server=%q error=%q", s.config.Realm, server.Label, err)
 			_ = birth.AbortSessionBirth(err)
-			refuse("create_failed", "tmux refused to create the session")
-			return
+			rollbackEphemeral(sessionID)
+			return "", "create_failed", "tmux refused to create the session"
 		}
 	}
-	log.Printf("component=broker event=create_ok realm=%q server=%q session=%q", s.config.Realm, server.Label, sessionID)
-	_ = writer.control(proto.Control{Type: "create_ok", ServerLabel: server.Label, Name: ctrl.Name, SessionID: sessionID})
+	return sessionID, "", ""
 }
 
 func sessionCount(server config.TmuxServer) (int, error) {
 	if _, err := incarnation(server); err != nil {
 		return 0, err
 	}
-	out, err := tmuxOutput(server, "list-sessions", "-F", "#{session_id}")
+	out, err := tmuxOutput(server, "list-sessions", "-F", "#{session_name}\t#{"+ephemeralMarkerOption+"}")
 	if err != nil {
 		return 0, err
 	}
 	count := 0
 	for _, line := range strings.Split(out, "\n") {
-		if strings.TrimSpace(line) != "" {
-			count++
+		line = strings.TrimRight(line, "\r")
+		if line == "" {
+			continue
 		}
+		parts := strings.SplitN(line, "\t", 2)
+		name := parts[0]
+		marker := ""
+		if len(parts) == 2 {
+			marker = strings.TrimSpace(parts[1])
+		}
+		if attachmentShadowName(name) || (isEphemeralSessionName(name) && marker == "1") {
+			continue
+		}
+		count++
 	}
 	return count, nil
 }

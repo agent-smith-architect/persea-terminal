@@ -486,11 +486,40 @@ func (effects *UnifiedDevPaneEffects) mintControlGeneration(fresh bool) uint64 {
 }
 
 func (effects *UnifiedDevPaneEffects) BeginSessionBirth(server, name string) (SessionBirthEffects, error) {
-	if server != effects.dev.Server || name != effects.dev.Session {
+	if server != effects.dev.Server || (name != effects.dev.Session && !isEphemeralSessionName(name)) {
 		return nil, nil
 	}
 	birth := &unifiedDevBirth{owner: effects, server: server, name: name, ready: make(chan struct{})}
 	return birth, nil
+}
+
+// availableSlots reports the remaining complete-pane journal slots so
+// ephemeral creation can refuse at_capacity before spawning a tmux session.
+func (effects *UnifiedDevPaneEffects) availableSlots() int64 {
+	if effects == nil || effects.realm == nil {
+		return 0
+	}
+	effects.journalMu.Lock()
+	defer effects.journalMu.Unlock()
+	return effects.realm.AvailableCompletePaneSlots()
+}
+
+// observerPIDs returns the PIDs of all currently live Persea control-mode
+// observer clients managed by this provider so the ephemeral reaper ignores
+// Persea's own observers while still detecting external tmux / tmux -CC clients.
+func (effects *UnifiedDevPaneEffects) observerPIDs() map[int]bool {
+	if effects == nil {
+		return nil
+	}
+	effects.mu.Lock()
+	defer effects.mu.Unlock()
+	pids := make(map[int]bool, len(effects.units))
+	for _, unit := range effects.units {
+		if unit != nil && unit.process != nil && unit.process.Process != nil && unit.process.Process.Pid > 0 {
+			pids[unit.process.Process.Pid] = true
+		}
+	}
+	return pids
 }
 
 // dashboardLaunch is now only the configured target's CREATE affordance: it

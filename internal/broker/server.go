@@ -57,6 +57,7 @@ type Server struct {
 	images              *imageStager
 	files               *fileBrowser
 	reviews             *reviewStore
+	ephemeral           *ephemeralManager
 	panes               *paneRegistry
 	birth               sessionBirthEffect
 	unified             *UnifiedDevPaneEffects
@@ -1892,7 +1893,11 @@ func serve(listener net.Listener, cfg config.Broker, effects PaneEffects) error 
 			return fmt.Errorf("review store: %w", err)
 		}
 	}
-	s := &Server{config: cfg, images: images, files: files, reviews: reviews}
+	var ephem *ephemeralManager
+	if cfg.SessionCreate != nil && cfg.SessionCreate.Enabled && cfg.SessionCreate.EphemeralEnabled {
+		ephem = newEphemeralManager(cfg.SessionCreate.EffectiveEphemeralDetachedTTL())
+	}
+	s := &Server{config: cfg, images: images, files: files, reviews: reviews, ephemeral: ephem}
 	if images != nil {
 		reapStop := make(chan struct{})
 		defer close(reapStop)
@@ -1905,6 +1910,22 @@ func serve(listener net.Listener, cfg config.Broker, effects PaneEffects) error 
 					return
 				case <-ticker.C:
 					images.reapExpired()
+				}
+			}
+		}()
+	}
+	if ephem != nil {
+		ephemStop := make(chan struct{})
+		defer close(ephemStop)
+		go func() {
+			ticker := time.NewTicker(ephemeralReapInterval)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-ephemStop:
+					return
+				case <-ticker.C:
+					s.reapDetachedEphemerals()
 				}
 			}
 		}()
@@ -2170,6 +2191,14 @@ func (s *Server) handleConn(conn net.Conn) {
 			s.inventory(writer)
 		case "create":
 			s.create(writer, ctrl)
+		case proto.ControlEphemeralCreate:
+			s.ephemeralCreate(writer, ctrl)
+		case proto.ControlEphemeralList:
+			s.ephemeralList(writer)
+		case proto.ControlEphemeralScrap:
+			s.ephemeralScrap(writer, ctrl)
+		case proto.ControlEphemeralPromote:
+			s.ephemeralPromote(writer, ctrl)
 		case "adopt":
 			s.adopt(writer, ctrl)
 		case "refit":
@@ -2391,7 +2420,7 @@ func (s *Server) readInventoryServer(server config.TmuxServer, budget int) inven
 	rowSent := nonceSent + "R"
 	colSent := nonceSent + "C"
 	endSent := nonceSent + "E"
-	visibleFilter := "#{==:#{m:" + attachmentShadowPrefix + strings.Repeat("[0-9a-fA-F]", attachmentNonceHexLength) + ",#{session_name}},0}"
+	visibleFilter := "#{&&:#{==:#{m:" + attachmentShadowPrefix + strings.Repeat("[0-9a-fA-F]", attachmentNonceHexLength) + ",#{session_name}},0},#{||:#{==:#{m:" + ephemeralSessionPrefix + strings.Repeat("[0-9a-f]", ephemeralNonceHexLength) + ",#{session_name}},0},#{!=:#{" + ephemeralMarkerOption + "},1}}}"
 	fixedFormat := "#{session_id}\t#{session_name}\t#{window_width}\t#{window_height}\t#{session_attached}\t#{session_activity}\t#{session_created}\t#{alternate_on}\t#{window_panes}\t#{session_windows}\t#{W:#{window_activity} }\t" + shadowMarkerFlags
 	var format string
 	var args []string
@@ -2447,6 +2476,14 @@ func (s *Server) readInventoryServer(server config.TmuxServer, budget int) inven
 					}
 				}
 			}
+		} else if tabIdx := strings.IndexByte(fixed, '\t'); tabIdx > 0 {
+			sid := fixed[:tabIdx]
+			if validSessionID(sid) {
+				if snapshot.hiddenIDs == nil {
+					snapshot.hiddenIDs = map[string]bool{}
+				}
+				snapshot.hiddenIDs[sid] = true
+			}
 		}
 	}
 	return snapshot
@@ -2468,7 +2505,7 @@ func (s *Server) projectInventoryServer(server config.TmuxServer, limit int, sna
 			continue
 		}
 		p := strings.Split(line, "\t")
-		internal := len(p) >= 2 && attachmentShadowName(p[1])
+		internal := len(p) >= 2 && (attachmentShadowName(p[1]) || snapshot.hiddenIDs[p[0]])
 		if internal {
 			continue
 		}
@@ -2516,6 +2553,7 @@ func (s *Server) projectInventoryServer(server config.TmuxServer, limit int, sna
 		r.UnifiedDev = s.unified.dashboardLaunch(server.Label, r.Sessions)
 	}
 	r.CanCreate = s.config.SessionCreate.AllowsServer(server.Label)
+	r.CanCreateEphemeral = s.ephemeralEnabledForServer(server.Label)
 	return r
 }
 
@@ -2831,6 +2869,10 @@ func (s *Server) attachValidated(conn net.Conn, writer *lockedWriter, server con
 	if ctrl.HistoryLimit == nil || !terminal.ValidHistoryRows(*ctrl.HistoryLimit) {
 		_ = writer.control(proto.Control{Type: "error", Code: "bad_history", Msg: "invalid history limit"})
 		return
+	}
+	if s.ephemeral != nil && isEphemeralSessionName(d.Name) && ctrl.Authority != nil {
+		releaseEphemeral := s.ephemeral.trackAttachment(server, *ctrl.Authority)
+		defer releaseEphemeral()
 	}
 	var readerLease *recordingReaderLease
 	epochOwnsReader := false

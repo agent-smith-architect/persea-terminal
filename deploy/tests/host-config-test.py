@@ -1068,6 +1068,48 @@ class HostConfigTest(unittest.TestCase):
             "file_browser": {"enabled": True, "magika_bin": "magika", "roots": [{"label": "w", "path": "/srv/work"}]},
         }))
 
+    def test_session_create_ephemeral_opt_in_and_limits(self) -> None:
+        # Default: session_create without ephemeral_enabled omits ephemeral keys.
+        base = fixture()
+        server_label = base["realms"][0]["servers"][0]["label"]
+        base["realms"][0]["session_create"] = {"enabled": True, "servers": [server_label]}
+        out_base = self.root / "ephem-default"
+        self.run_helper("render", self.write(base, "ephem-default.json"), out_base)
+        broker_base = json.loads((out_base / "config/broker-desk-a7.json").read_text(encoding="utf-8"))
+        self.assertNotIn("ephemeral_enabled", broker_base["session_create"])
+        self.assertNotIn("ephemeral_max_sessions", broker_base["session_create"])
+
+        # Explicit opt-in renders ephemeral_enabled and custom bounds cleanly.
+        opt_in = fixture()
+        opt_in["realms"][0]["session_create"] = {
+            "enabled": True,
+            "servers": [server_label],
+            "ephemeral_enabled": True,
+            "ephemeral_max_sessions": 6,
+            "ephemeral_detached_ttl_seconds": 180,
+        }
+        out_opt = self.root / "ephem-opt-in"
+        self.run_helper("render", self.write(opt_in, "ephem-opt-in.json"), out_opt)
+        broker_opt = json.loads((out_opt / "config/broker-desk-a7.json").read_text(encoding="utf-8"))
+        self.assertEqual(broker_opt["session_create"]["ephemeral_enabled"], True)
+        self.assertEqual(broker_opt["session_create"]["ephemeral_max_sessions"], 6)
+        self.assertEqual(broker_opt["session_create"]["ephemeral_detached_ttl_seconds"], 180)
+
+        # Invalid shapes fail closed: limits without ephemeral_enabled, opt-in
+        # when enabled is false, non-boolean opt-in, and out-of-range caps/TTLs.
+        for bad in (
+            {"enabled": False, "ephemeral_enabled": True},
+            {"enabled": True, "ephemeral_enabled": "yes"},
+            {"enabled": True, "ephemeral_max_sessions": 4},
+            {"enabled": True, "ephemeral_detached_ttl_seconds": 120},
+            {"enabled": True, "ephemeral_enabled": False, "ephemeral_max_sessions": 4},
+            {"enabled": True, "ephemeral_enabled": True, "ephemeral_max_sessions": 0},
+            {"enabled": True, "ephemeral_enabled": True, "ephemeral_max_sessions": 33},
+            {"enabled": True, "ephemeral_enabled": True, "ephemeral_detached_ttl_seconds": 5},
+            {"enabled": True, "ephemeral_enabled": True, "ephemeral_detached_ttl_seconds": 90000},
+        ):
+            self.assert_invalid(lambda v, b=bad: v["realms"][0].update({"session_create": b}))
+
     def test_checked_in_tests_and_example_exclude_live_host_identities(self) -> None:
         live = Path("/etc/persea-terminal/host.json")
         if not live.is_file() or live.is_symlink():
