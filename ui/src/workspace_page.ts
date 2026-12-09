@@ -23,6 +23,7 @@ import { csrfTokenOrRefresh, refreshCSRFToken } from "./csrf_refresh";
 import { authorityFromDraftScope, filterSessionList, resolvablePanePath, resolveDraftScope, unifiedBlockedMessage, unifiedTerminalURL, type DashboardInventory, type DashboardSession, type HistoryChoice } from "./dashboard";
 import { outputFreshness, type OutputFreshness } from "./session_switcher";
 import { ADOPTION_HISTORY_ROWS, readScrollbackRows, readTerminalScrollbackRows } from "./scrollback_preferences";
+import { clearTerminalFontContext, ephemeralFontContext, migrateTerminalFontContext, pruneWorkspaceFontContexts, scratchFontContext, workspaceFontContext } from "./terminal_font_preferences";
 import { stageSessionAttachment } from "./image_staging_client";
 import { SnippetService, deviceOrigin } from "./snippet_client";
 import { pendingIdentityFromSession, writeLastSession } from "./session_memory";
@@ -1003,6 +1004,12 @@ export class WorkspacePage {
     return this.scratchId !== undefined && this.record === undefined;
   }
 
+  private currentFontScopeContext(): string {
+    if (this.record) return workspaceFontContext(this.record.workspaceId);
+    if (this.scratchId) return scratchFontContext(this.scratchId);
+    return ephemeralFontContext(this.workspaceName);
+  }
+
   private persistScratchIfActive(tree?: WorkspaceNode): boolean {
     if (!this.isScratch() || !this.scratchId) return true;
     const current = tree ?? this.workingTree ?? this.view?.tree();
@@ -1408,6 +1415,12 @@ export class WorkspacePage {
         status.textContent = "Saving workspace…";
         try {
           const created = await api.create(trimmed, arrangement);
+          if (scratchId) {
+            migrateTerminalFontContext(scratchFontContext(scratchId), workspaceFontContext(created.workspaceId), {
+              sourceStorage: safeSessionStorage(this.win) ?? null,
+              targetStorage: safeLocalStorage(this.win) ?? null,
+            });
+          }
           if (this.torndown) return;
           if (scratchId) writeScratchArrangement(safeSessionStorage(this.win), scratchId, undefined);
           this.scratchId = undefined;
@@ -1442,7 +1455,10 @@ export class WorkspacePage {
     discard.type = "button";
     discard.addEventListener("click", (event) => {
       if (!event.isTrusted || this.saving) return;
-      if (scratchId) writeScratchArrangement(safeSessionStorage(this.win), scratchId, undefined);
+      if (scratchId) {
+        writeScratchArrangement(safeSessionStorage(this.win), scratchId, undefined);
+        clearTerminalFontContext(scratchFontContext(scratchId), safeSessionStorage(this.win) ?? null);
+      }
       this.win.location.assign("/");
     });
     actions.append(discard);
@@ -1807,6 +1823,7 @@ export class WorkspacePage {
         this.panes.set(entry.key, pane);
         handoff.controller.reparentTo(cell.mount, true);
         handoff.controller.setHostPolicy(this.paneHostPolicy(pane), snapshot.generation);
+        handoff.controller.setFontScopeContext(this.currentFontScopeContext(), { carry: true });
         handoff.controller.updateProjectionDetail(handoff.identity.incarnationKey, pane.projectionDetail);
         if (resolvedA.kind === "resolved") {
           handoff.controller.updatePanePath(handoff.identity.incarnationKey, resolvablePanePath(resolvedA.session), snapshot.readOrder);
@@ -2956,12 +2973,17 @@ export class WorkspacePage {
   // workspaces never retain invisible open sockets or orphaned view states.
   private evictDeletedWorkspaces(authoritative: readonly WorkspaceRecord[]): void {
     const knownIds = new Set(authoritative.map((item) => item.workspaceId));
+    pruneWorkspaceFontContexts(knownIds, safeLocalStorage(this.win) ?? null);
     for (const workspaceId of Array.from(this.workspaceViewStates.keys())) {
-      if (!knownIds.has(workspaceId)) this.workspaceViewStates.delete(workspaceId);
+      if (!knownIds.has(workspaceId)) {
+        this.workspaceViewStates.delete(workspaceId);
+      }
     }
     for (const [poolKey, entry] of Array.from(this.parkedPanes.entries())) {
       if (entry.origin !== "workspace" || !entry.workspaceId) continue;
-      if (!knownIds.has(entry.workspaceId)) this.retireParkedEntry(poolKey, entry);
+      if (!knownIds.has(entry.workspaceId)) {
+        this.retireParkedEntry(poolKey, entry);
+      }
     }
   }
 
@@ -3319,9 +3341,14 @@ export class WorkspacePage {
     this.upsertWorkspaceRecord(target);
     this.win.document.title = `${target.name} · Persea Terminal`;
     this.updateWorkspaceLocation(target.name, "push");
+    const nextFontContext = this.currentFontScopeContext();
+    for (const { pane } of activeMatches) {
+      pane.controller?.setFontScopeContext(nextFontContext);
+    }
     let switchBatchReadAfter: number | undefined;
     const sharedBatchReadAfter = (): number => (switchBatchReadAfter ??= nextInventoryReadOrder());
     for (const { pane, parkedAt } of restoredPooledPanes) {
+      pane.controller?.setFontScopeContext(nextFontContext);
       try {
         this.resumePooledPane(pane, parkedAt, sharedBatchReadAfter);
       } catch {
@@ -3446,6 +3473,9 @@ export class WorkspacePage {
     this.record = undefined;
     this.scratchId = nextScratchId;
     this.workspaceName = "Scratch workspace";
+    if (surviving) {
+      activePane.controller?.setFontScopeContext(this.currentFontScopeContext(), { carry: true });
+    }
     const persisted = writeScratchArrangement(safeSessionStorage(this.win), nextScratchId, nextTree);
     this.win.document.title = "Scratch workspace · Persea Terminal";
     this.updateScratchLocation(nextScratchId, "push");
@@ -3572,10 +3602,18 @@ export class WorkspacePage {
     let saved = false;
     try {
       const created = await api.create(trimmed, tree);
+      const promotedFontContext = workspaceFontContext(created.workspaceId);
+      migrateTerminalFontContext(scratchFontContext(scratchId), promotedFontContext, {
+        sourceStorage: safeSessionStorage(this.win) ?? null,
+        targetStorage: safeLocalStorage(this.win) ?? null,
+      });
       if (this.torndown || navGen !== this.navigationGeneration || this.scratchId !== scratchId) return;
       writeScratchArrangement(safeSessionStorage(this.win), scratchId, undefined);
       this.scratchId = undefined;
       this.record = created;
+      for (const pane of this.panes.values()) {
+        pane.controller?.setFontScopeContext(promotedFontContext, { carry: true });
+      }
       this.workspaceName = created.name;
       this.upsertWorkspaceRecord(created);
       this.savingAs = false;
@@ -3880,6 +3918,7 @@ export class WorkspacePage {
       ...(initialCSRF !== undefined ? { initialCSRF } : {}),
       incarnationKey: identity.incarnationKey,
       composerStorageScope: identity.incarnationKey,
+      fontScopeContext: this.currentFontScopeContext(),
       initialIdentity: identity,
       identityVerified: true,
       initialSnapshotGeneration: resolution.snapshotGeneration,

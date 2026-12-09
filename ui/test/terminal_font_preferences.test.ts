@@ -1,10 +1,22 @@
 import {
+  MAX_SCRATCH_FONT_OVERRIDES,
+  MAX_TERMINAL_FONT_OVERRIDES,
+  MAX_WORKSPACE_FONT_OVERRIDES,
+  SCRATCH_FONT_STORAGE_KEY,
   TERMINAL_FONT_STORAGE_KEY,
+  WORKSPACE_FONT_STORAGE_KEY,
   clampTerminalFontPx,
+  clearTerminalFontContext,
+  ephemeralFontContext,
+  migrateTerminalFontContext,
+  pruneWorkspaceFontContexts,
   readTerminalFontOverride,
   resolveTerminalFont,
   saveTerminalFontOverride,
+  scratchFontContext,
   terminalFontOverrideDiffersFromDefault,
+  terminalFontScope,
+  workspaceFontContext,
 } from "../src/terminal_font_preferences";
 
 function fail(message: string): never {
@@ -23,46 +35,112 @@ class MemoryStorage {
   setItem(key: string, value: string): void { this.map.set(key, value); }
 }
 
-const storage = new MemoryStorage();
+const localStore = new MemoryStorage();
+const sessionStore = new MemoryStorage();
 
-equal(readTerminalFontOverride("local:default:$1", storage), null, "initial empty override");
+// Pin explicit bucket capacities so standalone, workspace, and scratch caps cannot silently drift.
+equal(MAX_TERMINAL_FONT_OVERRIDES, 128, "standalone cap pinned at 128");
+equal(MAX_WORKSPACE_FONT_OVERRIDES, 256, "workspace cap pinned at 256");
+equal(MAX_SCRATCH_FONT_OVERRIDES, 64, "scratch cap pinned at 64");
+
+equal(readTerminalFontOverride("local:default:$1", localStore), null, "initial empty override");
 equal(resolveTerminalFont(null, 14), 14, "null override falls back to numeric default");
 equal(resolveTerminalFont(null, null), null, "null override falls back to auto default");
 
-// Saving a px override isolates scopes from one another.
-equal(saveTerminalFontOverride("local:default:$1", { mode: "px", px: 18 }, storage), true, "save px override");
-equal(readTerminalFontOverride("local:default:$1", storage), { mode: "px", px: 18 }, "read saved px override");
-equal(readTerminalFontOverride("local:default:$2", storage), null, "sibling scope unaffected");
-equal(resolveTerminalFont(readTerminalFontOverride("local:default:$1", storage), 14), 18, "override beats default");
+// Saving a px override isolates standalone scopes from one another.
+equal(saveTerminalFontOverride("local:default:$1", { mode: "px", px: 18 }, localStore), true, "save px override");
+equal(readTerminalFontOverride("local:default:$1", localStore), { mode: "px", px: 18 }, "read saved px override");
+equal(readTerminalFontOverride("local:default:$2", localStore), null, "sibling scope unaffected");
+equal(resolveTerminalFont(readTerminalFontOverride("local:default:$1", localStore), 14), 18, "override beats default");
 equal(terminalFontOverrideDiffersFromDefault({ mode: "px", px: 18 }, 14), true, "differs from default");
 equal(terminalFontOverrideDiffersFromDefault({ mode: "px", px: 14 }, 14), false, "matches numeric default");
 
 // Auto override wins over an explicit default font.
-equal(saveTerminalFontOverride("local:default:$2", { mode: "auto" }, storage), true, "save auto override");
-equal(readTerminalFontOverride("local:default:$2", storage), { mode: "auto" }, "read auto override");
-equal(resolveTerminalFont(readTerminalFontOverride("local:default:$2", storage), 16), null, "auto override beats fixed default");
+equal(saveTerminalFontOverride("local:default:$2", { mode: "auto" }, localStore), true, "save auto override");
+equal(readTerminalFontOverride("local:default:$2", localStore), { mode: "auto" }, "read auto override");
+equal(resolveTerminalFont(readTerminalFontOverride("local:default:$2", localStore), 16), null, "auto override beats fixed default");
 equal(terminalFontOverrideDiffersFromDefault({ mode: "auto" }, 16), true, "auto override differs from fixed default");
 equal(terminalFontOverrideDiffersFromDefault({ mode: "auto" }, null), false, "auto override matches auto default");
 
-// Clearing removes only that scope.
-equal(saveTerminalFontOverride("local:default:$1", null, storage), true, "clear scope 1");
-equal(readTerminalFontOverride("local:default:$1", storage), null, "scope 1 cleared");
-equal(readTerminalFontOverride("local:default:$2", storage), { mode: "auto" }, "scope 2 retained");
+// Workspace font contexts use a dedicated localStorage key and scratch contexts use sessionStorage.
+const standaloneScope = terminalFontScope("local:default:$1");
+const wsAScope = terminalFontScope("local:default:$1", workspaceFontContext("ws-alpha"));
+const wsBScope = terminalFontScope("local:default:$1", workspaceFontContext("ws-beta"));
+const scratchScope = terminalFontScope("local:default:$1", scratchFontContext("scr-9"));
+const ephemeralScope = terminalFontScope("local:default:$1", ephemeralFontContext("Demo"));
+equal(standaloneScope, "local:default:$1", "standalone scope preserves bare session key");
+equal(wsAScope !== standaloneScope && wsAScope !== wsBScope && wsAScope !== scratchScope && ephemeralScope !== wsAScope, true, "contexts produce distinct keys");
+equal(saveTerminalFontOverride(wsAScope, { mode: "px", px: 11 }, localStore), true, "save workspace A override");
+equal(saveTerminalFontOverride(wsBScope, { mode: "px", px: 15 }, localStore), true, "save workspace B override");
+equal(saveTerminalFontOverride(scratchScope, { mode: "px", px: 12 }, sessionStore), true, "save scratch override");
+equal(readTerminalFontOverride(standaloneScope, localStore), { mode: "px", px: 18 }, "standalone override untouched by workspace saves");
+equal(readTerminalFontOverride(wsAScope, localStore), { mode: "px", px: 11 }, "workspace A override isolated");
+equal(readTerminalFontOverride(wsBScope, localStore), { mode: "px", px: 15 }, "workspace B override isolated");
+equal(readTerminalFontOverride(scratchScope, sessionStore), { mode: "px", px: 12 }, "scratch override stored in session bucket");
+equal(JSON.parse(localStore.getItem(WORKSPACE_FONT_STORAGE_KEY) ?? "[]").length, 2, "workspace overrides stored under dedicated workspace key");
+equal(JSON.parse(localStore.getItem(TERMINAL_FONT_STORAGE_KEY) ?? "[]").length, 2, "standalone key contains only standalone overrides");
+equal(JSON.parse(sessionStore.getItem(SCRATCH_FONT_STORAGE_KEY) ?? "[]").length, 1, "scratch overrides stored under scratch key");
 
-// Clamping and bounded 128-entry LRU eviction.
+// Migrating a scratch workspace into a saved workspace moves overrides across buckets
+// to the newest LRU position and cleans up the scratch key.
+const promotedScope = terminalFontScope("local:default:$1", workspaceFontContext("ws-promoted"));
+equal(
+  migrateTerminalFontContext(
+    scratchFontContext("scr-9"),
+    workspaceFontContext("ws-promoted"),
+    { sourceStorage: sessionStore, targetStorage: localStore },
+  ),
+  1,
+  "migrate scratch context to saved workspace",
+);
+equal(readTerminalFontOverride(scratchScope, sessionStore), null, "scratch override removed after migration");
+equal(readTerminalFontOverride(promotedScope, localStore), { mode: "px", px: 12 }, "saved workspace inherited scratch override");
+const wsRawAfterMigrate = JSON.parse(localStore.getItem(WORKSPACE_FONT_STORAGE_KEY) ?? "[]") as Array<[string, unknown]>;
+equal(wsRawAfterMigrate[wsRawAfterMigrate.length - 1]?.[0], promotedScope, "migrated entry placed at newest LRU position");
+equal(readTerminalFontOverride(standaloneScope, localStore), { mode: "px", px: 18 }, "standalone untouched by migration");
+
+// Clearing a workspace context removes only that workspace's entries.
+equal(clearTerminalFontContext(workspaceFontContext("ws-alpha"), localStore), 1, "clear workspace A context");
+equal(readTerminalFontOverride(wsAScope, localStore), null, "workspace A override cleared");
+equal(readTerminalFontOverride(wsBScope, localStore), { mode: "px", px: 15 }, "workspace B override retained");
+equal(readTerminalFontOverride(standaloneScope, localStore), { mode: "px", px: 18 }, "standalone override retained");
+
+// Pruning deleted workspaces against an authoritative list removes vanished IDs only.
+equal(pruneWorkspaceFontContexts(new Set(["ws-beta"]), localStore), 1, "prune removes ws-promoted while keeping ws-beta");
+equal(readTerminalFontOverride(promotedScope, localStore), null, "vanished workspace pruned");
+equal(readTerminalFontOverride(wsBScope, localStore), { mode: "px", px: 15 }, "known workspace retained after prune");
+equal(readTerminalFontOverride(standaloneScope, localStore), { mode: "px", px: 18 }, "standalone untouched by workspace prune");
+
+// Scratch spam cannot evict standalone overrides (separate storage buckets).
+for (let i = 0; i < MAX_SCRATCH_FONT_OVERRIDES + 20; i += 1) {
+  saveTerminalFontOverride(terminalFontScope("local:default:$9", scratchFontContext(`spam-${i}`)), { mode: "px", px: 13 }, sessionStore);
+}
+equal(readTerminalFontOverride(standaloneScope, localStore), { mode: "px", px: 18 }, "scratch churn never evicts standalone overrides");
+
+// Clearing removes only that scope.
+equal(saveTerminalFontOverride("local:default:$1", null, localStore), true, "clear scope 1");
+equal(readTerminalFontOverride("local:default:$1", localStore), null, "scope 1 cleared");
+equal(readTerminalFontOverride("local:default:$2", localStore), { mode: "auto" }, "scope 2 retained");
+
+// Clamping and bounded standalone LRU eviction.
 equal(clampTerminalFontPx(2), 9, "clamp low");
 equal(clampTerminalFontPx(99), 24, "clamp high");
-for (let i = 0; i < 140; i += 1) {
-  saveTerminalFontOverride(`scope-${i}`, { mode: "px", px: 12 + (i % 6) }, storage);
+for (let i = 0; i < MAX_TERMINAL_FONT_OVERRIDES + 12; i += 1) {
+  saveTerminalFontOverride(`scope-${i}`, { mode: "px", px: 12 + (i % 6) }, localStore);
 }
-const raw = JSON.parse(storage.getItem(TERMINAL_FONT_STORAGE_KEY) ?? "[]") as unknown[];
-equal(raw.length, 128, "bounded 128 entries");
-equal(readTerminalFontOverride("scope-0", storage), null, "oldest evicted");
-equal(readTerminalFontOverride("scope-139", storage), { mode: "px", px: 12 + (139 % 6) }, "newest retained");
+const raw = JSON.parse(localStore.getItem(TERMINAL_FONT_STORAGE_KEY) ?? "[]") as unknown[];
+equal(raw.length, MAX_TERMINAL_FONT_OVERRIDES, "bounded standalone override entries");
+equal(readTerminalFontOverride("scope-0", localStore), null, "oldest evicted");
+equal(readTerminalFontOverride(`scope-${MAX_TERMINAL_FONT_OVERRIDES + 11}`, localStore), { mode: "px", px: 12 + ((MAX_TERMINAL_FONT_OVERRIDES + 11) % 6) }, "newest retained");
 
-// Invalid scopes and corrupt storage fail closed without throwing.
-equal(saveTerminalFontOverride("", { mode: "px", px: 15 }, storage), false, "empty scope refused");
-storage.setItem(TERMINAL_FONT_STORAGE_KEY, "{not-valid-json");
-equal(readTerminalFontOverride("scope-139", storage), null, "corrupt JSON ignored");
+// Fail-closed guards: empty scope, invalid oversized context, crafted @ctx: bare scope, null storage, corrupt JSON.
+equal(terminalFontScope("", workspaceFontContext("ws-alpha")), undefined, "empty session scope rejected even with context");
+equal(terminalFontScope("local:default:$1", "x".repeat(600)), undefined, "oversized context fails closed instead of aliasing standalone");
+equal(terminalFontScope("@ctx:ws%3Aalpha::local:default:$1"), undefined, "bare scope starting with @ctx: rejected");
+equal(readTerminalFontOverride("scope-139", null), null, "explicit null storage never falls back to global");
+equal(saveTerminalFontOverride("scope-139", { mode: "px", px: 15 }, null), false, "explicit null storage refuses writes");
+equal(saveTerminalFontOverride("", { mode: "px", px: 15 }, localStore), false, "empty scope refused");
+localStore.setItem(TERMINAL_FONT_STORAGE_KEY, "{not-valid-json");
+equal(readTerminalFontOverride(`scope-${MAX_TERMINAL_FONT_OVERRIDES + 11}`, localStore), null, "corrupt JSON ignored");
 
 console.log("terminal font preferences unit tests: PASS");

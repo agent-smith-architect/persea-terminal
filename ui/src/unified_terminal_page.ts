@@ -18,7 +18,7 @@ import { clipboardIcon } from "./clipboard_icons";
 import "./terminal_menu.css";
 import "./scrollback_control.css";
 import { createScrollbackControl, readScrollbackRows, readTerminalScrollbackRows, saveTerminalScrollbackRows, terminalScrollbackOverride, type ScrollbackRows } from "./scrollback_preferences";
-import { clampTerminalFontPx, readTerminalFontOverride, resolveTerminalFont, saveTerminalFontOverride, terminalFontOverrideDiffersFromDefault, type TerminalFontOverride } from "./terminal_font_preferences";
+import { clampTerminalFontPx, readTerminalFontOverride, resolveTerminalFont, saveTerminalFontOverride, terminalFontOverrideDiffersFromDefault, terminalFontScope, type TerminalFontOverride } from "./terminal_font_preferences";
 import { DEFAULT_COMPOSER_FONT_SIZE, type OperatorPreferenceSnapshot, type OperatorPreferenceSubscription } from "./operator_preferences";
 import { boundedFetch } from "./bounded_fetch";
 import { parseDashboardFavorites } from "./dashboard_favorites";
@@ -615,6 +615,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   private knownSource?: string;
   private scrollbackRows: ScrollbackRows;
   private scrollbackScope: string | undefined;
+  private fontScopeContext: string | undefined;
   private scrollbackSelect?: HTMLSelectElement;
   private readonly shell: HTMLElement;
   private aliasInput!: HTMLInputElement;
@@ -786,6 +787,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     });
     this.claimIntent = options.initialClaimIntent ?? true;
     this.scrollbackScope = options.scrollbackScope ?? options.composerStorageScope;
+    this.fontScopeContext = options.fontScopeContext;
     this.scrollbackRows = readTerminalScrollbackRows(this.scrollbackScope, options.historyRows ?? readScrollbackRows());
     this.sessionName = options.sessionName;
     this.sessionAlias = options.aliasLabel;
@@ -794,7 +796,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     const initialTheme = unifiedTheme(initialPreferences?.preferences.theme ?? "default");
     this.activeThemeID = initialTheme.id;
     this.defaultFont = initialPreferences?.preferences.fontSize ?? null;
-    this.fontOverride = readTerminalFontOverride(this.scrollbackScope);
+    this.fontOverride = readTerminalFontOverride(this.fontScope());
     this.composerFontPreference = initialPreferences?.preferences.composerFontSize ?? DEFAULT_COMPOSER_FONT_SIZE;
     this.terminalPosition = initialPreferences?.preferences.terminalPosition ?? DEFAULT_TERMINAL_POSITION;
     const shell = document.createElement("section");
@@ -5504,7 +5506,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.fitWidthChip.hidden = true;
     this.applyScrollbackRows(value.historyRows ?? readTerminalScrollbackRows(this.scrollbackScope));
     const prevEffectiveFont = this.effectiveFont();
-    this.fontOverride = readTerminalFontOverride(this.scrollbackScope);
+    this.fontOverride = readTerminalFontOverride(this.fontScope());
     const nextEffectiveFont = this.effectiveFont();
     this.syncFontPresentation();
     if (prevEffectiveFont !== nextEffectiveFont) {
@@ -7901,6 +7903,54 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     return captured;
   }
 
+  private fontScope(): string | undefined {
+    return terminalFontScope(this.scrollbackScope, this.fontScopeContext);
+  }
+
+  /**
+   * Rebinds this pane's device-local font-override namespace when a live
+   * terminal controller is reparented into a workspace, reused across an
+   * in-place workspace switch, or promoted from a scratch workspace to a saved
+   * workspace. Immediately reconciles the rendered font size to the new
+   * context's stored override (or global default) without reconnecting.
+   *
+   * When `options.carry` is true (split promotion from `/terminal`, `+ New
+   * scratch`, or Save-as promotion), an active in-memory override is copied
+   * into the destination scope if it has no stored override yet so the pane
+   * keeps its visual size without linking back to the origin scope.
+   */
+  setFontScopeContext(context: string | undefined, options?: Readonly<{ carry?: boolean }>): void {
+    if (this.closed) return;
+    const normalized = context && context.length > 0 ? context : undefined;
+    if (this.fontScopeContext === normalized) return;
+    const prevEffectiveFont = this.effectiveFont();
+    const prevOverride = this.fontOverride;
+    this.fontScopeContext = normalized;
+    const stored = readTerminalFontOverride(this.fontScope());
+    if (stored !== null) {
+      this.fontOverride = stored;
+    } else if (options?.carry && prevOverride !== null) {
+      this.fontOverride = prevOverride;
+      saveTerminalFontOverride(this.fontScope(), prevOverride);
+    } else {
+      this.fontOverride = null;
+    }
+    const nextEffectiveFont = this.effectiveFont();
+    this.syncFontPresentation();
+    if (prevEffectiveFont !== nextEffectiveFont) {
+      if (this.autoFitFrame !== undefined) {
+        cancelAnimationFrame(this.autoFitFrame);
+        this.autoFitFrame = undefined;
+      }
+      if (nextEffectiveFont === null) {
+        if (this.presented) this.autoFitFont();
+        else this.needsRendererRefresh = true;
+      } else {
+        this.applyFontSize(nextEffectiveFont, this.captureAnchor());
+      }
+    }
+  }
+
   private effectiveFont(): number | null {
     return resolveTerminalFont(this.fontOverride, this.defaultFont);
   }
@@ -7913,7 +7963,9 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     const sizeText = effective === null
       ? (this.terminal ? `${Math.round(this.renderedFontSize())} px (Auto)` : "Auto")
       : `${effective} px`;
-    const scopeText = this.fontOverride !== null ? "This terminal" : "Default";
+    const scopeText = this.fontOverride !== null
+      ? (this.fontScopeContext ? "This pane" : "This terminal")
+      : "Default";
     this.fontReadout.textContent = `${sizeText} \u00b7 ${scopeText}`;
     const showReset = terminalFontOverrideDiffersFromDefault(this.fontOverride, this.defaultFont);
     this.fontResetButton.hidden = !showReset;
@@ -7953,7 +8005,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       this.autoFitFrame = undefined;
     }
     this.fontOverride = this.defaultFont === null ? null : Object.freeze({ mode: "auto" });
-    saveTerminalFontOverride(this.scrollbackScope, this.fontOverride);
+    saveTerminalFontOverride(this.fontScope(), this.fontOverride);
     this.syncFontPresentation();
     this.autoFitFont();
   }
@@ -7967,7 +8019,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     }
     const next = clampTerminalFontPx(value);
     this.fontOverride = Object.freeze({ mode: "px", px: next });
-    saveTerminalFontOverride(this.scrollbackScope, this.fontOverride);
+    saveTerminalFontOverride(this.fontScope(), this.fontOverride);
     this.syncFontPresentation();
     this.applyFontSize(next, this.captureAnchor());
   }
@@ -7979,7 +8031,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       this.autoFitFrame = undefined;
     }
     this.fontOverride = null;
-    saveTerminalFontOverride(this.scrollbackScope, null);
+    saveTerminalFontOverride(this.fontScope(), null);
     this.syncFontPresentation();
     if (this.defaultFont === null) this.autoFitFont();
     else this.applyFontSize(this.defaultFont, this.captureAnchor());
