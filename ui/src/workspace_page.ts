@@ -946,6 +946,7 @@ export class WorkspacePage {
   private quickShellDrawer?: QuickShellDrawer;
   private quickShellButton?: HTMLButtonElement;
   private quickShellDot?: HTMLSpanElement;
+  private quickShellCount?: HTMLSpanElement;
   private quickShellTargets: readonly EphemeralTarget[] = Object.freeze([]);
   private quickShellProbed = false;
   private quickShellFocusedBeforeChord = false;
@@ -1611,7 +1612,10 @@ export class WorkspacePage {
       const quickShellDot = element("span", "ws-workspace-quick-shell__dot");
       quickShellDot.setAttribute("aria-hidden", "true");
       quickShellDot.hidden = true;
-      quickShellBtn.append(quickShellDot, this.win.document.createTextNode(">_ Shell"));
+      const quickShellCount = element("span", "ws-workspace-quick-shell__count");
+      quickShellCount.setAttribute("aria-hidden", "true");
+      quickShellCount.hidden = true;
+      quickShellBtn.append(quickShellDot, this.win.document.createTextNode(">_ Shell"), quickShellCount);
       quickShellBtn.setAttribute("aria-pressed", String(this.quickShellDrawer?.isOpen === true));
       quickShellBtn.setAttribute("aria-label", "Open quick shell");
       quickShellBtn.title = "Open ephemeral quick shell (Alt+Shift+F6, then T)";
@@ -1619,6 +1623,7 @@ export class WorkspacePage {
       quickShellBtn.addEventListener("click", () => { void this.toggleQuickShell(); });
       this.quickShellButton = quickShellBtn;
       this.quickShellDot = quickShellDot;
+      this.quickShellCount = quickShellCount;
       trailing.push(quickShellBtn);
       if (this.fileBrowserRealms.length > 0) {
         const filesBtn = element("button", "ws-workspace-files", "Files");
@@ -5560,12 +5565,17 @@ export class WorkspacePage {
     if (state.live) btn.dataset.wsQuickShellLive = "true";
     else delete btn.dataset.wsQuickShellLive;
     if (this.quickShellDot) this.quickShellDot.hidden = !state.live;
+    if (this.quickShellCount) {
+      this.quickShellCount.hidden = state.liveCount <= 1;
+      this.quickShellCount.textContent = state.liveCount > 1 ? String(state.liveCount) : "";
+    }
+    const plural = state.liveCount > 1 ? `${state.liveCount} quick shells` : "quick shell";
     if (state.open) {
       btn.setAttribute("aria-label", "Minimize quick shell");
-      btn.title = "Minimize quick shell (keeps shell running — Alt+Shift+F6, then T)";
+      btn.title = `Minimize ${plural} (keeps running — Alt+Shift+F6, then T)`;
     } else if (state.minimized) {
-      btn.setAttribute("aria-label", "Restore minimized quick shell");
-      btn.title = "Quick shell running (minimized) — click to restore (Alt+Shift+F6, then T)";
+      btn.setAttribute("aria-label", `Restore minimized ${plural}`);
+      btn.title = `${state.liveCount > 1 ? `${state.liveCount} quick shells` : "Quick shell"} running (minimized) — click to restore (Alt+Shift+F6, then T)`;
     } else {
       btn.setAttribute("aria-label", "Open quick shell");
       btn.title = "Open ephemeral quick shell (Alt+Shift+F6, then T)";

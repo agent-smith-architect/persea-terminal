@@ -1,4 +1,5 @@
-/* Non-disturbing resizable overlay Quick Shell drawer (top-layer popover="manual") */
+/* Non-disturbing resizable overlay Quick Shell drawer (top-layer popover="manual")
+ * Supports symmetrical 4-side docking (bottom, top, left, right) and multiple ephemeral shell tabs. */
 
 .persea-quick-shell {
   --qs-bg: #11161f;
@@ -40,6 +41,7 @@ body[data-persea-theme="rose-pine-dawn"] .persea-quick-shell {
   display: flex;
 }
 
+/* Symmetrical 4-side docking geometry */
 .persea-quick-shell[data-dock="bottom"] {
   left: 0;
   right: 0;
@@ -51,6 +53,31 @@ body[data-persea-theme="rose-pine-dawn"] .persea-quick-shell {
   min-height: 180px;
   max-height: var(--persea-qs-max-h, 82dvh);
   flex-direction: column;
+}
+
+.persea-quick-shell[data-dock="top"] {
+  left: 0;
+  right: 0;
+  top: var(--persea-qs-top, 0px);
+  bottom: auto;
+  width: 100%;
+  max-width: 100vw;
+  height: var(--persea-qs-size, 42dvh);
+  min-height: 180px;
+  max-height: var(--persea-qs-max-h, 82dvh);
+  flex-direction: column;
+}
+
+.persea-quick-shell[data-dock="left"] {
+  top: var(--persea-qs-top, 0px);
+  bottom: var(--persea-qs-bottom-inset, 0px);
+  left: 0;
+  right: auto;
+  width: var(--persea-qs-size, 45vw);
+  min-width: min(340px, 100vw);
+  max-width: min(85vw, 100vw);
+  height: auto;
+  flex-direction: row;
 }
 
 .persea-quick-shell[data-dock="right"] {
@@ -65,6 +92,7 @@ body[data-persea-theme="rose-pine-dawn"] .persea-quick-shell {
   flex-direction: row;
 }
 
+/* Symmetrical resize handle on the inner edge of all 4 dock positions */
 .persea-quick-shell__resize {
   position: absolute;
   z-index: 3;
@@ -77,6 +105,24 @@ body[data-persea-theme="rose-pine-dawn"] .persea-quick-shell {
   height: 10px;
   cursor: ns-resize;
   touch-action: pan-x;
+}
+
+.persea-quick-shell[data-dock="top"] .persea-quick-shell__resize {
+  bottom: -5px;
+  left: 0;
+  right: 0;
+  height: 10px;
+  cursor: ns-resize;
+  touch-action: pan-x;
+}
+
+.persea-quick-shell[data-dock="left"] .persea-quick-shell__resize {
+  top: 0;
+  bottom: 0;
+  right: -5px;
+  width: 10px;
+  cursor: ew-resize;
+  touch-action: pan-y;
 }
 
 .persea-quick-shell[data-dock="right"] .persea-quick-shell__resize {
@@ -92,16 +138,23 @@ body[data-persea-theme="rose-pine-dawn"] .persea-quick-shell {
   content: "";
   position: absolute;
   background: transparent;
-  transition: background-color 120ms ease;
 }
 
-.persea-quick-shell[data-dock="bottom"] .persea-quick-shell__resize::after {
+@media (prefers-reduced-motion: no-preference) {
+  .persea-quick-shell__resize::after {
+    transition: background-color 120ms ease;
+  }
+}
+
+.persea-quick-shell[data-dock="bottom"] .persea-quick-shell__resize::after,
+.persea-quick-shell[data-dock="top"] .persea-quick-shell__resize::after {
   left: 0;
   right: 0;
   top: 4px;
   height: 2px;
 }
 
+.persea-quick-shell[data-dock="left"] .persea-quick-shell__resize::after,
 .persea-quick-shell[data-dock="right"] .persea-quick-shell__resize::after {
   top: 0;
   bottom: 0;
@@ -123,11 +176,22 @@ body[data-persea-theme="rose-pine-dawn"] .persea-quick-shell {
   flex-direction: column;
   background: var(--qs-bg);
   overflow: hidden;
+  container-type: inline-size;
 }
 
 .persea-quick-shell[data-dock="bottom"] .persea-quick-shell__surface {
   border-top: 2px dashed color-mix(in srgb, var(--qs-ephem-accent) 78%, transparent);
   box-shadow: 0 -10px 28px rgba(0, 0, 0, 0.44);
+}
+
+.persea-quick-shell[data-dock="top"] .persea-quick-shell__surface {
+  border-bottom: 2px dashed color-mix(in srgb, var(--qs-ephem-accent) 78%, transparent);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.44);
+}
+
+.persea-quick-shell[data-dock="left"] .persea-quick-shell__surface {
+  border-right: 2px dashed color-mix(in srgb, var(--qs-ephem-accent) 78%, transparent);
+  box-shadow: 10px 0 28px rgba(0, 0, 0, 0.44);
 }
 
 .persea-quick-shell[data-dock="right"] .persea-quick-shell__surface {
@@ -150,7 +214,7 @@ body[data-persea-theme="rose-pine-dawn"] .persea-quick-shell {
 .persea-quick-shell__identity {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
   min-width: 0;
   flex: 1 1 auto;
 }
@@ -203,6 +267,8 @@ body[data-persea-theme="rose-pine-dawn"] .persea-quick-shell {
   font-size: 0.75rem;
   color: var(--qs-muted);
   white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .persea-quick-shell__actions {
@@ -212,7 +278,8 @@ body[data-persea-theme="rose-pine-dawn"] .persea-quick-shell {
   gap: 4px;
 }
 
-.persea-quick-shell__presets {
+.persea-quick-shell__presets,
+.persea-quick-shell__docks {
   display: inline-flex;
   align-items: center;
   gap: 2px;
@@ -224,8 +291,8 @@ body[data-persea-theme="rose-pine-dawn"] .persea-quick-shell {
   align-items: center;
   justify-content: center;
   gap: 4px;
-  min-width: 26px;
-  min-height: 26px;
+  min-inline-size: 26px;
+  min-block-size: 26px;
   padding: 2px 8px;
   border-radius: 6px;
   border: 1px solid var(--qs-border);
@@ -238,14 +305,18 @@ body[data-persea-theme="rose-pine-dawn"] .persea-quick-shell {
   white-space: nowrap;
 }
 
-.persea-quick-shell__btn:hover:not(:disabled) {
-  border-color: var(--qs-accent);
-  background: color-mix(in srgb, var(--qs-accent) 14%, var(--qs-surface));
+@media (hover: hover) {
+  .persea-quick-shell__btn:hover:not(:disabled) {
+    border-color: var(--qs-accent);
+    background: color-mix(in srgb, var(--qs-accent) 14%, var(--qs-surface));
+  }
 }
 
 .persea-quick-shell__btn:focus-visible,
 .persea-quick-shell__input:focus-visible,
-.persea-quick-shell__realm-select:focus-visible {
+.persea-quick-shell__realm-select:focus-visible,
+.persea-quick-shell__tab:focus-visible,
+.persea-quick-shell__tab-scrap:focus-visible {
   outline: 2px solid var(--qs-accent);
   outline-offset: 2px;
 }
@@ -255,16 +326,35 @@ body[data-persea-theme="rose-pine-dawn"] .persea-quick-shell {
   cursor: default;
 }
 
+.persea-quick-shell__btn--new {
+  padding: 2px 7px;
+  font-weight: 700;
+  color: var(--qs-ephem-accent);
+  border-color: color-mix(in srgb, var(--qs-ephem-accent) 45%, var(--qs-border));
+}
+
 .persea-quick-shell__btn--preset {
   padding: 2px 6px;
   font-size: 0.71rem;
   color: var(--qs-muted);
 }
 
-.persea-quick-shell__btn--preset[aria-pressed="true"] {
+.persea-quick-shell__btn--dock {
+  padding: 2px 5px;
+  color: var(--qs-muted);
+}
+
+.persea-quick-shell__btn--dock svg {
+  width: 13px;
+  height: 13px;
+  display: block;
+}
+
+.persea-quick-shell__btn--preset[aria-pressed="true"],
+.persea-quick-shell__btn--dock[aria-pressed="true"] {
   border-color: var(--qs-ephem-accent);
   color: var(--qs-fg);
-  background: color-mix(in srgb, var(--qs-ephem-accent) 16%, var(--qs-surface));
+  background: color-mix(in srgb, var(--qs-ephem-accent) 18%, var(--qs-surface));
 }
 
 .persea-quick-shell__btn--keep[aria-expanded="true"] {
@@ -277,9 +367,11 @@ body[data-persea-theme="rose-pine-dawn"] .persea-quick-shell {
   color: var(--qs-danger);
 }
 
-.persea-quick-shell__btn--scrap:hover:not(:disabled) {
-  border-color: var(--qs-danger);
-  background: color-mix(in srgb, var(--qs-danger) 18%, var(--qs-surface));
+@media (hover: hover) {
+  .persea-quick-shell__btn--scrap:hover:not(:disabled) {
+    border-color: var(--qs-danger);
+    background: color-mix(in srgb, var(--qs-danger) 18%, var(--qs-surface));
+  }
 }
 
 .persea-quick-shell__btn--danger {
@@ -294,6 +386,120 @@ body[data-persea-theme="rose-pine-dawn"] .persea-quick-shell {
   background: color-mix(in srgb, var(--qs-accent) 22%, var(--qs-surface));
   color: var(--qs-fg);
   font-weight: 600;
+}
+
+/* Multi-shell horizontal scrollable tab bar (rendered when >= 2 ephemeral shells exist) */
+.persea-quick-shell__tabs-row {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 10px;
+  background: color-mix(in srgb, var(--qs-chrome) 92%, var(--qs-bg));
+  border-bottom: 1px solid var(--qs-border);
+  min-height: 30px;
+}
+
+.persea-quick-shell__tabs-row[hidden] {
+  display: none;
+}
+
+.persea-quick-shell__tablist {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  align-items: stretch;
+  gap: 4px;
+  overflow-x: auto;
+  scrollbar-width: none;
+  scroll-snap-type: inline proximity;
+}
+
+.persea-quick-shell__tablist::-webkit-scrollbar {
+  display: none;
+}
+
+.persea-quick-shell__tab-item {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  border-radius: 6px;
+  border: 1px solid var(--qs-border);
+  background: var(--qs-surface);
+  scroll-snap-align: start;
+  max-width: 210px;
+  position: relative;
+}
+
+.persea-quick-shell__tab-item[data-active="true"] {
+  border-color: color-mix(in srgb, var(--qs-ephem-accent) 72%, var(--qs-border));
+  background: color-mix(in srgb, var(--qs-ephem-accent) 12%, var(--qs-surface));
+}
+
+.persea-quick-shell__tab {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  min-block-size: 24px;
+  padding: 2px 6px 2px 8px;
+  border: 0;
+  background: transparent;
+  color: var(--qs-muted);
+  font-size: 0.74rem;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.persea-quick-shell__tab[aria-selected="true"] {
+  color: var(--qs-fg);
+}
+
+.persea-quick-shell__tab[aria-selected="true"]::after {
+  content: "";
+  position: absolute;
+  inset: auto 4px 0;
+  border-block-end: 2px solid var(--qs-ephem-accent);
+}
+
+.persea-quick-shell__tab-index {
+  flex: 0 0 auto;
+  font-weight: 700;
+  color: var(--qs-ephem-accent);
+}
+
+.persea-quick-shell__tab-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.persea-quick-shell__tab-scrap {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-inline-size: 20px;
+  min-block-size: 20px;
+  padding: 0 4px;
+  margin-right: 2px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--qs-muted);
+  font-size: 0.8rem;
+  line-height: 1;
+  cursor: pointer;
+}
+
+@media (hover: hover) {
+  .persea-quick-shell__tab-scrap:hover:not(:disabled) {
+    color: var(--qs-danger);
+    background: color-mix(in srgb, var(--qs-danger) 16%, transparent);
+  }
 }
 
 .persea-quick-shell__bar {
@@ -363,7 +569,20 @@ body[data-persea-theme="rose-pine-dawn"] .persea-quick-shell {
   overflow: hidden;
 }
 
-.persea-quick-shell__terminal-host > .persea-unified-terminal {
+.persea-quick-shell__pane {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.persea-quick-shell__pane[hidden] {
+  display: none;
+}
+
+.persea-quick-shell__pane > .persea-unified-terminal {
   flex: 1 1 auto;
   min-width: 0;
   min-height: 0;
@@ -393,24 +612,55 @@ body[data-persea-theme="rose-pine-dawn"] .persea-quick-shell {
   }
 }
 
+@container (max-width: 620px) {
+  .persea-quick-shell__presets {
+    display: none;
+  }
+}
+
+@container (max-width: 440px) {
+  .persea-quick-shell__header {
+    padding: 4px 6px;
+    gap: 4px;
+  }
+  .persea-quick-shell__context {
+    display: none;
+  }
+}
+
 @media (pointer: coarse) {
   .persea-quick-shell__btn,
   .persea-quick-shell__input,
-  .persea-quick-shell__realm-select {
-    min-width: 44px;
-    min-height: 44px;
+  .persea-quick-shell__realm-select,
+  .persea-quick-shell__tab {
+    min-inline-size: 40px;
+    min-block-size: 40px;
+  }
+  .persea-quick-shell__tab-scrap {
+    min-inline-size: 32px;
+    min-block-size: 32px;
   }
   .persea-quick-shell[data-dock="bottom"] .persea-quick-shell__resize {
     top: -10px;
     height: 20px;
   }
-  .persea-quick-shell[data-dock="bottom"] .persea-quick-shell__resize::after {
+  .persea-quick-shell[data-dock="top"] .persea-quick-shell__resize {
+    bottom: -10px;
+    height: 20px;
+  }
+  .persea-quick-shell[data-dock="bottom"] .persea-quick-shell__resize::after,
+  .persea-quick-shell[data-dock="top"] .persea-quick-shell__resize::after {
     top: 9px;
+  }
+  .persea-quick-shell[data-dock="left"] .persea-quick-shell__resize {
+    right: -10px;
+    width: 20px;
   }
   .persea-quick-shell[data-dock="right"] .persea-quick-shell__resize {
     left: -10px;
     width: 20px;
   }
+  .persea-quick-shell[data-dock="left"] .persea-quick-shell__resize::after,
   .persea-quick-shell[data-dock="right"] .persea-quick-shell__resize::after {
     left: 9px;
   }
