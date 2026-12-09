@@ -342,7 +342,12 @@ function startWorkspaceFixture(ui, options = {}) {
         if (typeof input.ephemeralListFault === "boolean") state.ephemeralListFault = input.ephemeralListFault;
         if (typeof input.ephemeralCreateError === "string") state.ephemeralCreateError = input.ephemeralCreateError;
         if (typeof input.ephemeralBusyCommand === "string") {
-          for (const s of state.ephemeralShells.values()) s.busyCommand = input.ephemeralBusyCommand;
+          const targetSession = typeof input.ephemeralBusySession === "string" ? input.ephemeralBusySession : "";
+          for (const s of state.ephemeralShells.values()) {
+            if (!targetSession || s.name === targetSession || s.sessionId === targetSession) {
+              s.busyCommand = input.ephemeralBusyCommand;
+            }
+          }
         }
         if (input.dropEphemeralSocket) {
           const reason = typeof input.dropEphemeralSocket === "string" ? input.dropEphemeralSocket : "browser_liveness";

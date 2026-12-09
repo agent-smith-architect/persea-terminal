@@ -9,6 +9,7 @@ import {
   type EphemeralListResult,
 } from "../src/quick_shell_client";
 import { clampQuickShellSize, parseQuickShellPrefs } from "../src/quick_shell_drawer";
+import { computeNormalLiveTailTop } from "../src/unified_terminal_page";
 
 function fail(message: string): never {
   throw new Error(message);
@@ -163,13 +164,141 @@ assert(/slot limit/i.test(ephemeralErrorMessage("slots_exhausted", "create")), "
 assert(/already exists/i.test(ephemeralErrorMessage("name_taken", "promote")), "name_taken message");
 assert(/failed/i.test(ephemeralErrorMessage("unknown_code_xyz")), "unknown code fallback");
 
-// Dock & size preference clamping.
+// Dock & size preference clamping across all 4 symmetrical edges.
 equal(clampQuickShellSize("bottom", 10), 25, "bottom min clamped");
 equal(clampQuickShellSize("bottom", 95), 75, "bottom max clamped");
+equal(clampQuickShellSize("top", 10), 25, "top min clamped symmetrically with bottom");
+equal(clampQuickShellSize("top", 95), 75, "top max clamped symmetrically with bottom");
 equal(clampQuickShellSize("right", 12), 30, "right min clamped");
 equal(clampQuickShellSize("right", 99), 80, "right max clamped");
+equal(clampQuickShellSize("left", 12), 30, "left min clamped symmetrically with right");
+equal(clampQuickShellSize("left", 99), 80, "left max clamped symmetrically with right");
 equal(parseQuickShellPrefs(null), { dock: "bottom", bottomPct: 42, rightPct: 45 }, "default prefs");
-equal(parseQuickShellPrefs('{"dock":"right","bottomPct":60,"rightPct":55}'), { dock: "right", bottomPct: 60, rightPct: 55 }, "stored prefs");
+equal(parseQuickShellPrefs('{"dock":"right","bottomPct":60,"rightPct":55}'), { dock: "right", bottomPct: 60, rightPct: 55 }, "stored right prefs");
+equal(parseQuickShellPrefs('{"dock":"left","bottomPct":50,"rightPct":40}'), { dock: "left", bottomPct: 50, rightPct: 40 }, "stored left prefs");
+equal(parseQuickShellPrefs('{"dock":"top","bottomPct":35,"rightPct":55}'), { dock: "top", bottomPct: 35, rightPct: 55 }, "stored top prefs");
+equal(parseQuickShellPrefs('{"dock":"center","bottomPct":50,"rightPct":50}'), { dock: "bottom", bottomPct: 50, rightPct: 50 }, "unknown dock falls back to bottom");
 equal(parseQuickShellPrefs("{bad json"), { dock: "bottom", bottomPct: 42, rightPct: 45 }, "malformed prefs fall back");
+
+// Short-viewport normal-buffer live tail computation (prevents cursor scroll jump).
+// 1. Full-height viewport: grid fits in viewport -> always returns maximumTop unchanged.
+equal(
+  computeNormalLiveTailTop({
+    gridOuterHeight: 400,
+    viewportHeight: 600,
+    hostTopY: 108,
+    padY: 8,
+    cellHeight: 16,
+    terminalRows: 24,
+    cursorY: 0,
+    maximumTop: 120,
+  }),
+  120,
+  "full-height viewport preserves maximumTop when cursor is at top",
+);
+
+// 2. Short viewport (no scrollback): 30 rows * 16px + 16px pad = 496px grid inside 200px viewport.
+equal(
+  computeNormalLiveTailTop({
+    gridOuterHeight: 496,
+    viewportHeight: 200,
+    hostTopY: 8,
+    padY: 8,
+    cellHeight: 16,
+    terminalRows: 30,
+    cursorY: 0,
+    maximumTop: 296,
+  }),
+  0,
+  "short viewport keeps fresh prompt cursor at top instead of jumping to blank rows",
+);
+equal(
+  computeNormalLiveTailTop({
+    gridOuterHeight: 496,
+    viewportHeight: 200,
+    hostTopY: 8,
+    padY: 8,
+    cellHeight: 16,
+    terminalRows: 30,
+    cursorY: 5,
+    maximumTop: 296,
+  }),
+  0,
+  "short viewport stays at top while cursor still fits within viewport",
+);
+equal(
+  computeNormalLiveTailTop({
+    gridOuterHeight: 496,
+    viewportHeight: 200,
+    hostTopY: 8,
+    padY: 8,
+    cellHeight: 16,
+    terminalRows: 30,
+    cursorY: 12,
+    maximumTop: 296,
+  }),
+  24,
+  "short viewport tracks cursor smoothly once cursor passes viewport height",
+);
+equal(
+  computeNormalLiveTailTop({
+    gridOuterHeight: 496,
+    viewportHeight: 200,
+    hostTopY: 8,
+    padY: 8,
+    cellHeight: 16,
+    terminalRows: 30,
+    cursorY: 29,
+    maximumTop: 296,
+  }),
+  296,
+  "short viewport reaches maximumTop when cursor reaches bottom row",
+);
+
+// 3. Short viewport with 50 lines of scrollback (historyHeight = 800) after `clear` (cursorY = 0).
+equal(
+  computeNormalLiveTailTop({
+    gridOuterHeight: 496,
+    viewportHeight: 200,
+    hostTopY: 808,
+    padY: 8,
+    cellHeight: 16,
+    terminalRows: 30,
+    cursorY: 0,
+    maximumTop: 1096,
+  }),
+  800,
+  "short viewport after clear with scrollback anchors at liveScreenTop, not blank tail",
+);
+equal(
+  computeNormalLiveTailTop({
+    gridOuterHeight: 496,
+    viewportHeight: 200,
+    hostTopY: 808,
+    padY: 8,
+    cellHeight: 16,
+    terminalRows: 30,
+    cursorY: 29,
+    maximumTop: 1096,
+  }),
+  1096,
+  "short viewport with scrollback and full live screen reaches maximumTop",
+);
+
+// 4. Tiny viewport shorter than one cell still pins cursorTopY in view.
+equal(
+  computeNormalLiveTailTop({
+    gridOuterHeight: 496,
+    viewportHeight: 12,
+    hostTopY: 8,
+    padY: 8,
+    cellHeight: 16,
+    terminalRows: 30,
+    cursorY: 5,
+    maximumTop: 484,
+  }),
+  80,
+  "ultra-short viewport pins cursorTopY so cursor is never scrolled off top",
+);
 
 console.log("quick shell client & prefs unit tests: PASS");

@@ -186,6 +186,38 @@ function fontBaselineAttribute(preference: number | null): string {
   return preference === null ? "auto" : String(preference);
 }
 
+/**
+ * Computes the normal-buffer "live tail" scrollTop for a terminal viewport.
+ *
+ * When the live tmux grid fits within the viewport (`gridOuterHeight <= viewportHeight`),
+ * the tail is simply `maximumTop` (`scrollHeight - clientHeight`). When the viewport is
+ * shorter than the live grid (e.g., a compact Quick Shell drawer or split pane) and the
+ * active cursor is near the top of the screen (fresh prompt or after `clear`), jumping to
+ * `maximumTop` would scroll the cursor off the top into blank trailing rows. Anchoring the
+ * tail to keep `cursorY` visible tracks the prompt row-by-row down to `maximumTop`.
+ */
+export function computeNormalLiveTailTop(params: Readonly<{
+  gridOuterHeight: number;
+  viewportHeight: number;
+  hostTopY: number;
+  padY: number;
+  cellHeight: number;
+  terminalRows: number;
+  cursorY: number;
+  maximumTop: number;
+}>): number {
+  const maxTop = Math.max(0, params.maximumTop);
+  if (params.gridOuterHeight <= params.viewportHeight + 1 || !(params.cellHeight > 0)) {
+    return maxTop;
+  }
+  const clampedCursorY = Math.max(0, Math.min(Math.max(0, params.terminalRows - 1), params.cursorY));
+  const liveScreenTop = Math.max(0, params.hostTopY - params.padY);
+  const cursorTopY = Math.max(0, params.hostTopY + clampedCursorY * params.cellHeight - params.padY);
+  const cursorBottomY = params.hostTopY + (clampedCursorY + 1) * params.cellHeight + params.padY;
+  const followBottom = Math.max(liveScreenTop, cursorBottomY - params.viewportHeight);
+  return Math.max(0, Math.min(maxTop, Math.min(followBottom, cursorTopY)));
+}
+
 
 
 
@@ -430,6 +462,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   private followingTail = true;
   private lastLiveSyncAt = -Infinity;
   private lastSyncedScrollTop = 0;
+  private lastLiveTailTop: number | undefined;
   private syncedBaseY = 0;
   private lastHostHeight = "";
   private lastHostWidth = "";
@@ -3953,7 +3986,10 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     // stranding the live viewport horizontally after wide-line panning.
     const maxTop = Math.max(0, this.viewport.scrollHeight - this.viewport.clientHeight);
     if (keepFollowingTail) {
-      this.viewport.scrollTop = maxTop;
+      const tailTarget = this.terminal.buffer.active.type === "normal" && this.lastLiveTailTop !== undefined
+        ? Math.min(maxTop, this.lastLiveTailTop)
+        : maxTop;
+      this.viewport.scrollTop = tailTarget;
       if (this.terminal.buffer.active.type === "normal") this.followingTail = true;
     } else {
       this.viewport.scrollTop = Math.max(0, Math.min(maxTop, savedScrollTop));
@@ -5822,6 +5858,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.resumeOffer = undefined;
     this.projectedRow = -1;
     this.parkedAnchor = undefined;
+    this.lastLiveTailTop = undefined;
     this.followingTail = true;
     this.normalAnchor = { bufferType: "normal", row: 0, fraction: 0, scalarRemainder: 0, following: true };
     // Reset exactly once per admission, after everything queued before it
@@ -7104,6 +7141,15 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
 
   private isFollowingTail(): boolean {
     const maximum = Math.max(0, this.viewport.scrollHeight - this.viewport.clientHeight);
+    if (
+      this.terminal.buffer.active.type === "normal"
+      && this.lastLiveTailTop !== undefined
+    ) {
+      const target = Math.min(maximum, this.lastLiveTailTop);
+      if (target < maximum - 2) {
+        return Math.abs(this.viewport.scrollTop - target) <= 2;
+      }
+    }
     return this.viewport.scrollTop >= maximum - 2;
   }
 
@@ -7283,9 +7329,20 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
 
     let targetTop = 0;
     if (buffer.type === "normal") {
+      const liveTailTop = computeNormalLiveTailTop({
+        gridOuterHeight: grid.outerHeight,
+        viewportHeight,
+        hostTopY: rowZeroY + historyHeight,
+        padY: grid.padY,
+        cellHeight: measured,
+        terminalRows: this.terminal.rows,
+        cursorY: buffer.cursorY,
+        maximumTop,
+      });
+      this.lastLiveTailTop = liveTailTop;
       this.followingTail = followTail;
       if (followTail) {
-        targetTop = maximumTop;
+        targetTop = liveTailTop;
       } else if (anchor.bufferType === buffer.type) {
         if (anchor.inTopGutter) {
           targetTop = anchor.gutterTop ?? 0;

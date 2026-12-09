@@ -141,8 +141,8 @@ function expectedRest(m, position) {
   const freeY = m.clientHeight - outerHeight;
   return {
     left: freeX > 0 ? (position === "top-left" ? 0 : freeX / 2) : -m.scrollLeft,
-    // A grid taller than the space rests on the tail with its bottom row padY above
-    // the bottom edge; scrolling to the top brings its first row padY below the top.
+    // A grid taller than the space rests on the tail when filled, with its bottom row
+    // padY above the bottom edge; scrolling to the top brings its first row padY below the top.
     top: freeY > 0 ? (position === "center" ? Math.floor(freeY / 2) : 0) + padY : m.clientHeight - padY - m.host.height,
   };
 }
@@ -186,6 +186,19 @@ async function placementCase(browser, fixture, api, control) {
           const label = `${viewport.name} ${grid.name} ${grid.columns}x${grid.rows} ${position}`;
           await control({ reset: true, geometryA: { columns: grid.columns, rows: grid.rows }, preferences: { font_size: 14, terminal_position: position } });
           await openTerminal(page, fixture, api);
+          const initialMeasure = await measure(page);
+          if (initialMeasure.host.height + 2 * initialMeasure.padY > initialMeasure.clientHeight) {
+            // A freshly opened taller-than-viewport grid whose cursor sits near row 0 keeps
+            // the prompt visible at the top instead of scrolling down into blank trailing rows;
+            // filling the screen then advances the tail flush to the bottom row.
+            await eventually(async () => {
+              const initial = await measure(page);
+              check(initial.scrollTop <= 2, `${label}: fresh tall grid scrolled past top cursor into blank rows`, { scrollTop: initial.scrollTop, host: initial.host });
+            });
+            const fillLines = Array.from({ length: grid.rows }, (_, i) => `tall-row-${String(i + 1).padStart(2, "0")}`).join("\r\n");
+            await control({ writeLive: `\x1b[H${fillLines}` });
+            await page.waitForFunction((last) => document.querySelector(".xterm-rows")?.textContent?.includes(last), `tall-row-${String(grid.rows).padStart(2, "0")}`);
+          }
           const rest = await eventually(async () => {
             const m = await measure(page);
             const want = expectedRest(m, position);
