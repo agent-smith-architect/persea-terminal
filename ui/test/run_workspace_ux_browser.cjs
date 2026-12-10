@@ -3905,6 +3905,368 @@ async function main() {
       await tabletContext.close();
     }
 
+    // 19. Standalone /terminal Quick Shell (phone full-screen visualViewport takeover +
+    //     ||| amber dot indicator + CloseWatcher + no nested Quick Shell + desktop toolbar & Keep & Split).
+    {
+      // 19a. Capability disabled: both desktop toolbar button and ||| tile stay hidden.
+      await control({
+        reset: true,
+        sessions: ["ws01", "ws02"],
+        canCreateEphemeral: false,
+      });
+      const disabledCtx = await browser.newContext(contextOptions({ viewport: { width: 1280, height: 800 } }));
+      const disabledPage = await disabledCtx.newPage();
+      const disabledErrors = [];
+      disabledPage.on("pageerror", (err) => disabledErrors.push(`pageerror: ${err.message}`));
+      disabledPage.on("console", (msg) => { if (msg.type() === "error") disabledErrors.push(`console: ${msg.text()}`); });
+      await disabledPage.goto(`${fixture.origin}/`);
+      await disabledPage.locator('.session-card', { hasText: "ws01" }).locator("a.action-unified-open").click();
+      await disabledPage.waitForFunction(() => window.location.pathname === "/terminal"
+        && (document.querySelector(".xterm-rows")?.textContent ?? "").includes("fixture-live ws01"));
+      await disabledPage.waitForTimeout(150);
+      await disabledPage.locator(".persea-unified-quick-actions").click();
+      await disabledPage.locator(".persea-unified-sheet:not([hidden])").waitFor({ state: "visible" });
+      const disabledState = await disabledPage.evaluate(() => ({
+        toolbarBtnHidden: document.querySelector(".persea-unified-quick-shell")?.hidden ?? true,
+        tileHidden: document.querySelector(".persea-unified-sheet__quick-shell")?.hidden ?? true,
+      }));
+      assert.equal(disabledState.toolbarBtnHidden, true, "disabled ephemeral capability must keep desktop toolbar Quick Shell button hidden");
+      assert.equal(disabledState.tileHidden, true, "disabled ephemeral capability must keep ||| Quick Shell tile hidden");
+      assert.deepEqual(disabledErrors, [], `standalone disabled Quick Shell errors: ${JSON.stringify(disabledErrors)}`);
+      await disabledCtx.close();
+
+      // 19b. Phone posture standalone /terminal (375x667 portrait + landscape keyboard + reload recovery).
+      await control({
+        reset: true,
+        sessions: ["ws01", "ws02"],
+        canCreateEphemeral: true,
+      });
+      const phoneCtx = await browser.newContext(contextOptions({
+        viewport: { width: 375, height: 667 },
+        screen: { width: 375, height: 667 },
+        hasTouch: true,
+        isMobile: ENGINE === "chromium",
+      }));
+      await phoneCtx.addInitScript(() => {
+        // Testable visualViewport keyboard inset double (preserving real object listeners).
+        const real = window.visualViewport;
+        if (real) {
+          let inset = 0;
+          let offsetTop = 0;
+          const view = {
+            get width() { return real.width; },
+            get height() { return Math.max(0, real.height - inset); },
+            get offsetLeft() { return real.offsetLeft; },
+            get offsetTop() { return offsetTop; },
+            get pageLeft() { return real.pageLeft; },
+            get pageTop() { return real.pageTop; },
+            get scale() { return real.scale; },
+            addEventListener: (t, l, o) => real.addEventListener(t, l, o),
+            removeEventListener: (t, l, o) => real.removeEventListener(t, l, o),
+            dispatchEvent: (e) => real.dispatchEvent(e),
+          };
+          Object.defineProperty(window, "visualViewport", { configurable: true, get: () => view });
+          window.__setTestKeyboardInset = (px, top = 0) => {
+            inset = Math.max(0, Number(px) || 0);
+            offsetTop = Math.max(0, Number(top) || 0);
+            real.dispatchEvent(new Event("resize"));
+            window.dispatchEvent(new Event("resize"));
+            return view.height;
+          };
+        }
+        // Deterministic CloseWatcher spy so Android Back minimization is proven on every engine.
+        const watchers = [];
+        window.__testCloseWatchers = watchers;
+        window.CloseWatcher = class TestCloseWatcher extends EventTarget {
+          constructor() {
+            super();
+            this.destroyed = false;
+            watchers.push(this);
+          }
+          destroy() { this.destroyed = true; }
+        };
+      });
+      const phonePage = await phoneCtx.newPage();
+      const phoneErrors = [];
+      phonePage.on("pageerror", (err) => phoneErrors.push(`pageerror: ${err.message}`));
+      phonePage.on("console", (msg) => { if (msg.type() === "error") phoneErrors.push(`console: ${msg.text()}`); });
+
+      await phonePage.goto(`${fixture.origin}/`);
+      await phonePage.locator('.session-card', { hasText: "ws01" }).locator("a.action-unified-open").click();
+      await phonePage.waitForFunction(() => window.location.pathname === "/terminal"
+        && (document.querySelector(".xterm-rows")?.textContent ?? "").includes("fixture-live ws01"));
+      // Wait for standalone capability discovery to expose the ||| Quick shell tile.
+      await phonePage.waitForFunction(() => document.querySelector(".persea-unified-sheet__quick-shell")?.hidden === false, undefined, { timeout: 5000 });
+
+      const phoneInitial = await phonePage.evaluate(() => {
+        const desktopBtn = document.querySelector(".persea-unified-quick-shell");
+        const quickActions = document.querySelector(".persea-unified-quick-actions");
+        return {
+          desktopBtnRects: desktopBtn ? desktopBtn.getClientRects().length : 0,
+          liveBadge: quickActions?.dataset.quickShellLive ?? null,
+        };
+      });
+      assert.equal(phoneInitial.desktopBtnRects, 0, "phone posture must hide desktop >_ Shell toolbar button");
+      assert.equal(phoneInitial.liveBadge, null, "phone ||| must not show amber dot before a quick shell is live");
+
+      // Open ||| menu and tap >_ Quick shell tile.
+      const mainQuickActions = phonePage.locator("#app .persea-unified-quick-actions");
+      const qsTile = phonePage.locator("#app .persea-unified-sheet__quick-shell");
+      await mainQuickActions.click();
+      await qsTile.waitFor({ state: "visible" });
+      assert.equal((await qsTile.locator(".persea-unified-sheet__label").textContent())?.trim(), "Quick shell");
+      await qsTile.click();
+
+      await phonePage.locator('.persea-quick-shell[data-phone="true"]').waitFor({ state: "visible", timeout: 5000 });
+      await phonePage.waitForFunction(() => document.querySelector(".persea-quick-shell .xterm-rows")?.textContent?.includes("fixture-live"), undefined, { timeout: 5000 });
+
+      // Full-screen takeover geometry, #app inert isolation, single-row header, and zero nested Quick shell.
+      const takeover = await phonePage.evaluate(() => {
+        const drawer = document.querySelector(".persea-quick-shell");
+        const dr = drawer.getBoundingClientRect();
+        const badge = drawer.querySelector(".persea-quick-shell__badge")?.textContent?.trim();
+        const docksRects = drawer.querySelector(".persea-quick-shell__docks")?.getClientRects().length ?? 0;
+        const presetsRects = drawer.querySelector(".persea-quick-shell__presets")?.getClientRects().length ?? 0;
+        const resizeRects = drawer.querySelector(".persea-quick-shell__resize")?.getClientRects().length ?? 0;
+        const buttons = Array.from(drawer.querySelectorAll(".persea-quick-shell__header button"))
+          .filter((b) => b.getClientRects().length > 0)
+          .map((b) => {
+            const r = b.getBoundingClientRect();
+            return { label: b.getAttribute("aria-label") || b.textContent, left: Math.round(r.left), right: Math.round(r.right), top: Math.round(r.top), bottom: Math.round(r.bottom) };
+          });
+        const innerTile = drawer.querySelector(".persea-unified-sheet__quick-shell");
+        return {
+          phoneAttr: drawer.dataset.phone,
+          appInert: document.querySelector("#app")?.inert === true,
+          rect: { top: Math.round(dr.top), bottom: Math.round(dr.bottom), width: Math.round(dr.width), height: Math.round(dr.height) },
+          viewport: { w: window.innerWidth, h: window.innerHeight },
+          badge,
+          docksRects,
+          presetsRects,
+          resizeRects,
+          buttons,
+          innerQuickShellTileHidden: innerTile ? innerTile.hidden : true,
+        };
+      });
+      assert.equal(takeover.phoneAttr, "true", "phone standalone Quick Shell must enable data-phone takeover");
+      assert.equal(takeover.appInert, true, "phone Quick Shell takeover must mark #app inert");
+      assert.ok(takeover.rect.top <= 1 && takeover.rect.bottom >= takeover.viewport.h - 1 && takeover.rect.width >= 374, `phone Quick Shell must cover full viewport including main toolbar (${JSON.stringify(takeover)})`);
+      assert.equal(takeover.badge, "Quick", "phone takeover header must use compact Quick badge");
+      assert.equal(takeover.docksRects, 0, "phone takeover must hide dock switcher");
+      assert.equal(takeover.presetsRects, 0, "phone takeover must hide size presets");
+      assert.equal(takeover.resizeRects, 0, "phone takeover must hide drag resize handle");
+      assert.equal(takeover.innerQuickShellTileHidden, true, "Quick Shell inner terminal must NEVER expose a nested Quick Shell tile");
+      assert.ok(takeover.buttons.length >= 4, `phone header must show +, Keep, —, × (${JSON.stringify(takeover.buttons)})`);
+      const maxTop = Math.max(...takeover.buttons.map((b) => b.top));
+      const minBottom = Math.min(...takeover.buttons.map((b) => b.bottom));
+      assert.ok(maxTop < minBottom, `phone Quick Shell header must stay on one single row (${JSON.stringify(takeover.buttons)})`);
+      for (const b of takeover.buttons) {
+        assert.ok(b.left >= 0 && b.right <= 376, `phone header button "${b.label}" clipped at 375px (${JSON.stringify(b)})`);
+      }
+
+      // Open Quick Shell's own ||| menu and confirm no nested Quick shell tile appears there either.
+      await phonePage.locator(".persea-quick-shell .persea-unified-quick-actions").click();
+      await phonePage.locator(".persea-quick-shell .persea-unified-sheet:not([hidden])").waitFor({ state: "visible" });
+      assert.equal(await phonePage.locator(".persea-quick-shell .persea-unified-sheet__quick-shell:visible").count(), 0, "inner Quick Shell ||| menu must have zero nested Quick shell tiles");
+      await phonePage.locator(".persea-quick-shell .persea-unified-quick-actions").click();
+
+      // Portrait software keyboard open: inner .persea-unified-terminal MUST NOT get inline height=vv.height
+      // that overflows .persea-quick-shell__pane and clips the keyBar off-screen.
+      await phonePage.evaluate(() => {
+        document.querySelector(".persea-quick-shell .xterm-helper-textarea")?.focus();
+        window.__setTestKeyboardInset(280, 0);
+      });
+      await phonePage.waitForTimeout(100);
+      const portraitKb = await phonePage.evaluate(() => {
+        const drawer = document.querySelector(".persea-quick-shell");
+        const term = drawer.querySelector(".persea-unified-terminal");
+        const keybar = drawer.querySelector(".persea-unified-keybar");
+        const mainKeybar = document.querySelector("#app .persea-unified-keybar");
+        const dr = drawer.getBoundingClientRect();
+        const tr = term.getBoundingClientRect();
+        const kr = keybar?.getBoundingClientRect();
+        return {
+          drawerHeight: Math.round(dr.height),
+          drawerBottom: Math.round(dr.bottom),
+          termInlineHeight: term.style.height,
+          termBottom: Math.round(tr.bottom),
+          keybarHidden: keybar?.hidden ?? true,
+          keybarBottom: kr ? Math.round(kr.bottom) : null,
+          mainKeybarHidden: mainKeybar?.hidden ?? true,
+        };
+      });
+      assert.ok(Math.abs(portraitKb.drawerHeight - 387) <= 3, `phone Quick Shell must track visualViewport height with keyboard up (${JSON.stringify(portraitKb)})`);
+      assert.equal(portraitKb.termInlineHeight, "", `embedded Quick Shell terminal must not stamp inline height (${JSON.stringify(portraitKb)})`);
+      assert.ok(portraitKb.termBottom <= portraitKb.drawerBottom + 1, `inner terminal must fit inside Quick Shell drawer (${JSON.stringify(portraitKb)})`);
+      assert.equal(portraitKb.keybarHidden, false, "Quick Shell keybar must show when focused with keyboard open");
+      assert.ok(portraitKb.keybarBottom <= portraitKb.drawerBottom + 1, `Quick Shell keybar must not be clipped below drawer (${JSON.stringify(portraitKb)})`);
+      assert.equal(portraitKb.mainKeybarHidden, true, "parked main terminal must not display a duplicate keybar");
+
+      // Landscape phone with short keyboard-reduced visualViewport (< 180px): min-height: 0 must allow shrinking!
+      await phonePage.setViewportSize({ width: 667, height: 375 });
+      await phonePage.evaluate(() => window.__setTestKeyboardInset(225, 0));
+      await phonePage.waitForTimeout(100);
+      const landscapeKb = await phonePage.evaluate(() => {
+        const dr = document.querySelector(".persea-quick-shell").getBoundingClientRect();
+        return { height: Math.round(dr.height), width: Math.round(dr.width) };
+      });
+      assert.ok(landscapeKb.height <= 155, `landscape phone keyboard takeover must shrink below 180px via min-height:0 (${JSON.stringify(landscapeKb)})`);
+
+      // Restore portrait and dismiss keyboard.
+      await phonePage.setViewportSize({ width: 375, height: 667 });
+      await phonePage.evaluate(() => {
+        document.activeElement?.blur?.();
+        window.__setTestKeyboardInset(0, 0);
+      });
+      await phonePage.waitForTimeout(80);
+
+      // Android Back (CloseWatcher close event) minimizes Quick Shell cleanly!
+      await phonePage.evaluate(() => {
+        const w = window.__testCloseWatchers.filter((x) => !x.destroyed).pop();
+        if (!w) throw new Error("CloseWatcher was not armed when Quick Shell opened");
+        w.dispatchEvent(new Event("close"));
+      });
+      await phonePage.locator(".persea-quick-shell").waitFor({ state: "hidden", timeout: 5000 });
+      const afterMin = await phonePage.evaluate(() => {
+        const qa = document.querySelector(".persea-unified-quick-actions");
+        return {
+          appInert: document.querySelector("#app")?.inert === true,
+          liveBadge: qa?.dataset.quickShellLive ?? null,
+          ariaLabel: qa?.getAttribute("aria-label") ?? "",
+        };
+      });
+      assert.equal(afterMin.appInert, false, "minimizing phone Quick Shell must clear #app inert");
+      assert.equal(afterMin.liveBadge, "true", "minimized Quick Shell must light up amber dot on ||| button");
+      assert.match(afterMin.ariaLabel, /minimized/i, `||| aria-label must announce minimized Quick Shell (${afterMin.ariaLabel})`);
+      assert.equal((await snap()).ephemeralShells[0].liveAttachments, 1, "minimized Quick Shell must keep WebSocket live");
+
+      // Resume from ||| when NO text entry is focused -> must NOT surprise-focus textarea (no iOS keyboard pop!).
+      await mainQuickActions.click();
+      await qsTile.waitFor({ state: "visible" });
+      assert.equal((await qsTile.locator(".persea-unified-sheet__label").textContent())?.trim(), "Resume quick shell");
+      await qsTile.click();
+      await phonePage.locator('.persea-quick-shell[data-phone="true"]').waitFor({ state: "visible", timeout: 5000 });
+      await phonePage.waitForTimeout(100);
+      const afterResumeFocus = await phonePage.evaluate(() => ({
+        activeTag: document.activeElement?.tagName ?? "",
+        activeClass: document.activeElement?.className ?? "",
+      }));
+      assert.notEqual(afterResumeFocus.activeTag, "TEXTAREA", `resuming minimized Quick Shell on coarse pointer without keyboard up must not surprise-focus textarea (${JSON.stringify(afterResumeFocus)})`);
+      assert.equal((await snap()).ephemeralCreateLog.length, 1, "resuming minimized Quick Shell must not spawn a second shell");
+
+      // Minimize, reload /terminal, and confirm surviving Quick Shell reattaches minimized & lights up ||| amber dot!
+      await phonePage.locator(".persea-quick-shell__btn--minimize").click();
+      await phonePage.locator(".persea-quick-shell").waitFor({ state: "hidden", timeout: 5000 });
+      await phonePage.reload({ waitUntil: "load" });
+      await phonePage.waitForFunction(() => (document.querySelector(".xterm-rows")?.textContent ?? "").includes("fixture-live ws01"), undefined, { timeout: 8000 });
+      await phonePage.waitForFunction(() => document.querySelector("#app .persea-unified-quick-actions")?.dataset.quickShellLive === "true", undefined, { timeout: 8000 });
+      await waitFixture("phone reload reattached ephemeral shell", (d) => d.ephemeralShells.length === 1 && d.ephemeralShells[0].liveAttachments === 1, 8000);
+
+      // Multi-shell on phone: open, spawn 2nd shell via +, verify 2-tab indicator on |||, then scrap both.
+      await mainQuickActions.click();
+      await qsTile.click();
+      await phonePage.locator('.persea-quick-shell[data-phone="true"]').waitFor({ state: "visible", timeout: 5000 });
+      await phonePage.locator(".persea-quick-shell__header .persea-quick-shell__btn--new").click();
+      await waitFixture("second phone ephemeral shell attached", (d) => d.ephemeralShells.length === 2 && d.ephemeralShells.every((s) => s.liveAttachments === 1), 8000);
+      await phonePage.locator(".persea-quick-shell__btn--minimize").click();
+      await phonePage.locator(".persea-quick-shell").waitFor({ state: "hidden", timeout: 5000 });
+      const multiLabel = await mainQuickActions.getAttribute("aria-label");
+      assert.match(multiLabel || "", /2 quick shells minimized/i, `||| label must reflect 2 minimized shells (${multiLabel})`);
+      await mainQuickActions.click();
+      assert.equal((await qsTile.locator(".persea-unified-sheet__label").textContent())?.trim(), "Resume quick shell (2)");
+      await qsTile.click();
+      await phonePage.locator('.persea-quick-shell[data-phone="true"]').waitFor({ state: "visible", timeout: 5000 });
+      await phonePage.locator(".persea-quick-shell__tab-scrap").first().click();
+      await waitFixture("one phone ephemeral shell remaining", (d) => d.ephemeralShells.length === 1, 8000);
+      await phonePage.locator(".persea-quick-shell__header .persea-quick-shell__btn--scrap").click();
+      await phonePage.locator(".persea-quick-shell").waitFor({ state: "hidden", timeout: 5000 });
+      await waitFixture("all phone ephemeral shells scrapped", (d) => d.ephemeralShells.length === 0, 8000);
+      assert.equal(await phonePage.evaluate(() => document.querySelector("#app .persea-unified-quick-actions")?.dataset.quickShellLive ?? null), null, "scrapping last Quick Shell must clear ||| amber dot");
+      assert.equal(await phonePage.evaluate(() => document.querySelector("#app")?.inert === true), false, "scrapping last Quick Shell must clear #app inert");
+      assert.deepEqual(phoneErrors, [], `phone standalone Quick Shell errors: ${JSON.stringify(phoneErrors)}`);
+      await phoneCtx.close();
+
+      // 19c. Desktop standalone /terminal: >_ Shell toolbar button, 4-side drawer, focus isolation,
+      //      and Keep & Split scratch-workspace promotion (with standalone Quick Shell button cleanly removed from cell).
+      await control({
+        reset: true,
+        sessions: ["ws01", "ws02"],
+        canCreateEphemeral: true,
+        fileBrowserRealms: ["local"],
+        fileBrowserData: {
+          local: {
+            roots: [{ label: "work", path: "/srv/work" }],
+            entries: {
+              "/srv/work": {
+                stat: { path: "/srv/work", name: "work", kind: "dir", size: 0, mtime_unix_ms: Date.now() },
+                list: { path: "/srv/work", parent: "", entries: [] },
+              },
+            },
+          },
+        },
+      });
+      const deskCtx = await browser.newContext(contextOptions({ viewport: { width: 1280, height: 800 } }));
+      const deskPage = await deskCtx.newPage();
+      const deskErrors = [];
+      deskPage.on("pageerror", (err) => deskErrors.push(`pageerror: ${err.message}`));
+      deskPage.on("response", (res) => { if (res.status() >= 400) deskErrors.push(`http ${res.status()}: ${res.url()}`); });
+      deskPage.on("console", (msg) => { if (msg.type() === "error") deskErrors.push(`console: ${msg.text()}`); });
+
+      await deskPage.goto(`${fixture.origin}/`);
+      await deskPage.locator('.session-card', { hasText: "ws01" }).locator("a.action-unified-open").click();
+      await deskPage.waitForFunction(() => window.location.pathname === "/terminal"
+        && (document.querySelector(".xterm-rows")?.textContent ?? "").includes("fixture-live ws01"));
+
+      const deskFilesBtn = deskPage.locator(".persea-unified-files");
+      const deskQuickBtn = deskPage.locator(".persea-unified-quick-shell");
+      await deskFilesBtn.waitFor({ state: "visible", timeout: 5000 });
+      await deskQuickBtn.waitFor({ state: "visible", timeout: 5000 });
+      await deskQuickBtn.click();
+      await deskPage.locator(".persea-quick-shell").waitFor({ state: "visible", timeout: 5000 });
+      await deskPage.waitForFunction(() => document.querySelector(".persea-quick-shell .xterm-rows")?.textContent?.includes("fixture-live"), undefined, { timeout: 5000 });
+
+      const deskDrawerState = await deskPage.evaluate(() => ({
+        phoneAttr: document.querySelector(".persea-quick-shell")?.dataset.phone ?? null,
+        appInert: document.querySelector("#app")?.inert === true,
+        quickShellFocused: Boolean(document.querySelector(".persea-quick-shell")?.contains(document.activeElement)),
+      }));
+      assert.equal(deskDrawerState.phoneAttr, null, "desktop standalone Quick Shell must use 4-side drawer, not phone takeover");
+      assert.equal(deskDrawerState.appInert, false, "desktop standalone Quick Shell must not make #app inert");
+      assert.equal(deskDrawerState.quickShellFocused, true, "desktop standalone Quick Shell must focus its xterm on open");
+      assert.ok((await snap()).ephemeralCreateLog[0].source_binding, "standalone Quick Shell create must pass active terminal source_binding");
+
+      // Reconnecting the underlying main terminal while Quick Shell is open must NOT steal focus!
+      const wsBeforeDrop = (await snap()).counters.websockets;
+      await control({ session: "ws01", closeLive: "browser_liveness" });
+      await waitFixture("ws01 reconnected behind open Quick Shell", (d) => d.counters.websockets > wsBeforeDrop && (d.sessions.find((s) => s.name === "ws01")?.liveAttachments?.length ?? 0) === 1, 8000);
+      await deskPage.waitForTimeout(120);
+      assert.equal(
+        await deskPage.evaluate(() => Boolean(document.querySelector(".persea-quick-shell")?.contains(document.activeElement))),
+        true,
+        "reconnecting underlying main terminal must NOT steal focus from open desktop Quick Shell",
+      );
+
+      // Keep & Split promotes ephemeral shell into permanent session and promotes /terminal to a 2-pane scratch workspace.
+      await deskPage.locator(".persea-quick-shell__btn--keep").click();
+      await deskPage.locator(".persea-quick-shell__input").fill("promoted-split");
+      const keepSplitBtn = deskPage.locator('.persea-quick-shell__bar button', { hasText: "Keep & Split" });
+      await keepSplitBtn.waitFor({ state: "visible" });
+      await keepSplitBtn.click();
+
+      await deskPage.waitForFunction(() => window.location.pathname === "/workspace"
+        && document.querySelectorAll('.ws-cell[data-ws-state="live"] .xterm-rows').length === 2, undefined, { timeout: 8000 });
+      const promotedWs = await deskPage.evaluate(() => ({
+        sessions: [...document.querySelectorAll(".ws-cell")].map((c) => c.dataset.wsSession).sort(),
+        staleStandaloneButtons: document.querySelectorAll(".ws-cell .persea-unified-quick-shell").length,
+        staleStandaloneTilesVisible: [...document.querySelectorAll(".ws-cell .persea-unified-sheet__quick-shell")].filter((el) => !el.hidden).length,
+      }));
+      assert.deepEqual(promotedWs.sessions, ["promoted-split", "ws01"], `Keep & Split must open scratch workspace with original + promoted session (${JSON.stringify(promotedWs)})`);
+      assert.equal(promotedWs.staleStandaloneButtons, 0, "reparentTo(workspaceCell=true) must remove standalone >_ Shell button from promoted cell");
+      assert.equal(promotedWs.staleStandaloneTilesVisible, 0, "reparentTo(workspaceCell=true) must hide standalone Quick Shell tile in promoted cell");
+      assert.deepEqual(deskErrors, [], `desktop standalone Quick Shell errors: ${JSON.stringify(deskErrors)}`);
+      await deskCtx.close();
+    }
+
     console.log(`workspace UX & dashboard polish browser tests (${ENGINE}): PASS`);
   } finally {
     await browser.close();

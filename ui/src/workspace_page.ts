@@ -50,7 +50,7 @@ import { readDocumentCapabilities } from "./capabilities";
 import { UsageGaugeWidget } from "./usage_gauge";
 import { FilePreviewDrawer, type DrawerSide } from "./file_preview_drawer";
 import { QuickShellDrawer, type QuickShellPromotedEvent, type QuickShellStateChange } from "./quick_shell_drawer";
-import type { EphemeralTarget } from "./quick_shell_client";
+import { extractEphemeralTargetsFromInventory, type EphemeralTarget } from "./quick_shell_client";
 import type { FileLinkTarget } from "./terminal_links";
 
 // --- Posture. Authored in workspace_posture.ts, which
@@ -5478,19 +5478,8 @@ export class WorkspacePage {
   }
 
   private syncQuickShellTargets(inventory: DashboardInventory): void {
-    const targets: EphemeralTarget[] = [];
-    for (const realm of inventory.realms) {
-      for (const server of realm.servers) {
-        if (server.status === "ok" && server.canCreateEphemeral) {
-          targets.push(Object.freeze({
-            realm: realm.name,
-            displayName: realm.displayName,
-            server: server.label,
-          }));
-        }
-      }
-    }
-    this.quickShellTargets = Object.freeze(targets);
+    const targets = extractEphemeralTargetsFromInventory(inventory);
+    this.quickShellTargets = targets;
     const wasHidden = this.quickShellButton?.hidden ?? true;
     if (this.quickShellButton) {
       this.quickShellButton.hidden = targets.length === 0;

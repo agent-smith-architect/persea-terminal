@@ -40,6 +40,7 @@ export type EphemeralServerStatus = Readonly<{
 
 export type EphemeralRealmStatus = Readonly<{
   name: string;
+  displayName?: string;
   status: string;
   servers: readonly EphemeralServerStatus[];
 }>;
@@ -198,6 +199,7 @@ function parseRealmStatuses(raw: unknown): readonly EphemeralRealmStatus[] {
     const obj = asObject(item);
     if (!obj) continue;
     const name = asNonEmptyString(obj.name);
+    const displayName = asNonEmptyString(obj.display_name);
     const status = asNonEmptyString(obj.status);
     if (!name || !status) continue;
     const servers: EphemeralServerStatus[] = [];
@@ -211,7 +213,12 @@ function parseRealmStatuses(raw: unknown): readonly EphemeralRealmStatus[] {
         }
       }
     }
-    out.push(Object.freeze({ name, status, servers: Object.freeze(servers) }));
+    out.push(Object.freeze({
+      name,
+      ...(displayName ? { displayName } : {}),
+      status,
+      servers: Object.freeze(servers),
+    }));
   }
   return Object.freeze(out);
 }
@@ -271,6 +278,44 @@ export function ephemeralServerStatus(
   if (server.status === "ok") return "ok";
   if (server.status === "no_server") return "no_server";
   return "error";
+}
+
+export function extractEphemeralTargetsFromInventory(
+  inventory: DashboardInventory,
+): readonly EphemeralTarget[] {
+  const targets: EphemeralTarget[] = [];
+  for (const realm of inventory.realms) {
+    if (realm.error) continue;
+    for (const server of realm.servers) {
+      if ((server.status === "ok" || server.status === "no_server") && server.canCreateEphemeral) {
+        targets.push(Object.freeze({
+          realm: realm.name,
+          displayName: realm.displayName,
+          server: server.label,
+        }));
+      }
+    }
+  }
+  return Object.freeze(targets);
+}
+
+export function extractEphemeralTargetsFromList(
+  listed: EphemeralListResult,
+): readonly EphemeralTarget[] {
+  const targets: EphemeralTarget[] = [];
+  for (const realm of listed.realms) {
+    if (realm.status !== "ok") continue;
+    for (const server of realm.servers) {
+      if (server.status === "ok" || server.status === "no_server") {
+        targets.push(Object.freeze({
+          realm: realm.name,
+          displayName: realm.displayName ?? realm.name,
+          server: server.label,
+        }));
+      }
+    }
+  }
+  return Object.freeze(targets);
 }
 
 export async function createEphemeralShell(

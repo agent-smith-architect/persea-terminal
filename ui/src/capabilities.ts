@@ -7,6 +7,7 @@ export type DocumentCapabilities = Readonly<{
   fileBrowserRealms: readonly string[];
   reviewRealms: readonly string[];
   usageGauge: boolean;
+  ephemeralApi: boolean;
 }>;
 
 /**
@@ -15,12 +16,14 @@ export type DocumentCapabilities = Readonly<{
  * extra HTTP requests or 404 responses occur during page boot.
  */
 export function readDocumentCapabilities(doc: Document | undefined): DocumentCapabilities {
-  if (!doc) return Object.freeze({ fileBrowserRealms: Object.freeze([]), reviewRealms: Object.freeze([]), usageGauge: false });
+  if (!doc) return Object.freeze({ fileBrowserRealms: Object.freeze([]), reviewRealms: Object.freeze([]), usageGauge: false, ephemeralApi: false });
   const meta = doc.querySelector<HTMLMetaElement>('meta[name="persea-file-preview-url"]');
   const raw = meta?.content?.trim() ?? "";
   const filePreviewUrl = raw ? parseSafeHttpUrl(raw) : undefined;
   const usageMeta = doc.querySelector<HTMLMetaElement>('meta[name="persea-usage-gauge"]');
   const usageGauge = usageMeta?.content?.trim() === "1";
+  const ephemeralMeta = doc.querySelector<HTMLMetaElement>('meta[name="persea-ephemeral-api"]');
+  const ephemeralApi = ephemeralMeta?.content?.trim() === "1";
   const parseRealmList = (metaName: string): readonly string[] => {
     const el = doc.querySelector<HTMLMetaElement>(`meta[name="${metaName}"]`);
     const rawList = el?.content?.trim() ?? "";
@@ -42,5 +45,6 @@ export function readDocumentCapabilities(doc: Document | undefined): DocumentCap
     fileBrowserRealms: parseRealmList("persea-file-browser-realms"),
     reviewRealms: parseRealmList("persea-review-realms"),
     usageGauge,
+    ephemeralApi,
   });
 }

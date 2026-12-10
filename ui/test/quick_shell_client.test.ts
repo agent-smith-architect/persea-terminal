@@ -2,12 +2,16 @@ import {
   ephemeralDraftScope,
   ephemeralErrorMessage,
   ephemeralServerStatus,
+  extractEphemeralTargetsFromInventory,
+  extractEphemeralTargetsFromList,
   formatEphemeralPath,
   parseEphemeralAuthority,
   parseEphemeralShellRecord,
   syntheticInventoryForEphemeral,
   type EphemeralListResult,
 } from "../src/quick_shell_client";
+import { readDocumentCapabilities } from "../src/capabilities";
+import type { DashboardInventory } from "../src/dashboard";
 import { clampQuickShellSize, formatQuickShellTabLabel, parseQuickShellPrefs } from "../src/quick_shell_drawer";
 import { computeNormalLiveTailTop, hasPoisonedDomLetterSpacing } from "../src/unified_terminal_page";
 
@@ -325,5 +329,87 @@ equal(hasPoisonedDomLetterSpacing("4.5px", 8.4), true, ">=0.45*cellWidth spacing
 equal(hasPoisonedDomLetterSpacing("2.1px", 4.0), true, "poisoned spacing detected even at small font sizes");
 equal(hasPoisonedDomLetterSpacing("3px", 8.4, 3), false, "explicitly configured letterSpacing is respected");
 equal(hasPoisonedDomLetterSpacing("11.4px", 8.4, 3), true, "poisoned delta above configured letterSpacing is detected");
+
+// Ephemeral target extraction from /api/ephemeral-shells list and /api/inventory.
+const multiRealmList: EphemeralListResult = Object.freeze({
+  shells: Object.freeze([]),
+  realms: Object.freeze([
+    Object.freeze({
+      name: "local",
+      displayName: "Primary Host",
+      status: "ok",
+      servers: Object.freeze([
+        Object.freeze({ label: "default", status: "ok" }),
+        Object.freeze({ label: "empty-srv", status: "no_server" }),
+        Object.freeze({ label: "broken-srv", status: "error" }),
+      ]),
+    }),
+    Object.freeze({
+      name: "down",
+      displayName: "Down Host",
+      status: "error",
+      servers: Object.freeze([Object.freeze({ label: "default", status: "ok" })]),
+    }),
+    Object.freeze({
+      name: "disabled",
+      status: "ok",
+      servers: Object.freeze([]),
+    }),
+  ]),
+  imageUpload: false,
+});
+equal(
+  extractEphemeralTargetsFromList(multiRealmList),
+  [
+    { realm: "local", displayName: "Primary Host", server: "default" },
+    { realm: "local", displayName: "Primary Host", server: "empty-srv" },
+  ],
+  "list target extractor keeps healthy ok/no_server targets and skips errored/disabled entries",
+);
+
+const sampleInventory: DashboardInventory = Object.freeze({
+  realms: Object.freeze([
+    Object.freeze({
+      name: "local",
+      displayName: "Primary Host",
+      servers: Object.freeze([
+        Object.freeze({ realm: "local", label: "default", status: "ok", canCreate: true, canCreateEphemeral: true as const, sessions: Object.freeze([]) }),
+        Object.freeze({ realm: "local", label: "no-ephem", status: "ok", canCreate: true, sessions: Object.freeze([]) }),
+        Object.freeze({ realm: "local", label: "fresh", status: "no_server", canCreate: true, canCreateEphemeral: true as const, sessions: Object.freeze([]) }),
+      ]),
+    }),
+    Object.freeze({
+      name: "broken",
+      displayName: "Broken Host",
+      error: "timeout",
+      servers: Object.freeze([
+        Object.freeze({ realm: "broken", label: "default", status: "ok", canCreate: true, canCreateEphemeral: true as const, sessions: Object.freeze([]) }),
+      ]),
+    }),
+  ]),
+  aliases: Object.freeze([]),
+  detachedAliases: Object.freeze([]),
+});
+equal(
+  extractEphemeralTargetsFromInventory(sampleInventory),
+  [
+    { realm: "local", displayName: "Primary Host", server: "default" },
+    { realm: "local", displayName: "Primary Host", server: "fresh" },
+  ],
+  "inventory target extractor keeps healthy canCreateEphemeral servers and skips errored realms",
+);
+
+// Document capability parsing for persea-ephemeral-api meta tag.
+const mockDoc = (metas: Record<string, string>) => ({
+  querySelector: (selector: string) => {
+    const match = /meta\[name="([^"]+)"\]/.exec(selector);
+    const val = match ? metas[match[1] ?? ""] : undefined;
+    return val !== undefined ? { content: val } : null;
+  },
+}) as unknown as Document;
+equal(readDocumentCapabilities(undefined).ephemeralApi, false, "undefined doc omits ephemeralApi");
+equal(readDocumentCapabilities(mockDoc({})).ephemeralApi, false, "absent meta disables ephemeralApi");
+equal(readDocumentCapabilities(mockDoc({ "persea-ephemeral-api": "1" })).ephemeralApi, true, "meta=1 enables ephemeralApi");
+equal(readDocumentCapabilities(mockDoc({ "persea-ephemeral-api": "0" })).ephemeralApi, false, "meta=0 disables ephemeralApi");
 
 console.log("quick shell client & prefs unit tests: PASS");

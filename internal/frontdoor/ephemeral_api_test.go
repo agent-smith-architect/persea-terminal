@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"persea-terminal/internal/config"
@@ -81,7 +82,7 @@ func TestEphemeralShellAPICreateListScrapAndPromote(t *testing.T) {
 	brokenSocket := filepath.Join(t.TempDir(), "missing.sock")
 	cfg := config.Front{
 		Realms: []config.Realm{
-			{Name: "r", Socket: socket, BrokerUID: uint32(os.Getuid()), BrokerUIDConfigured: true},
+			{Name: "r", DisplayName: "Primary realm", Socket: socket, BrokerUID: uint32(os.Getuid()), BrokerUIDConfigured: true},
 			{Name: "down", Socket: brokenSocket, BrokerUID: uint32(os.Getuid()), BrokerUIDConfigured: true},
 		},
 		HandleTTLSeconds:    60,
@@ -144,10 +145,10 @@ func TestEphemeralShellAPICreateListScrapAndPromote(t *testing.T) {
 	if len(listed.Shells) != 1 || !listed.Shells[0].Busy || listed.Shells[0].PaneCommand != "python3" || listed.Shells[0].Handle == "" {
 		t.Fatalf("unexpected listed payload: %+v", listed)
 	}
-	if len(listed.Realms) != 2 || listed.Realms[0].Name != "r" || listed.Realms[0].Status != "ok" || len(listed.Realms[0].Servers) != 1 || listed.Realms[0].Servers[0].Status != "ok" {
+	if len(listed.Realms) != 2 || listed.Realms[0].Name != "r" || listed.Realms[0].DisplayName != "Primary realm" || listed.Realms[0].Status != "ok" || len(listed.Realms[0].Servers) != 1 || listed.Realms[0].Servers[0].Status != "ok" {
 		t.Fatalf("unexpected healthy realm status: %+v", listed.Realms)
 	}
-	if listed.Realms[1].Name != "down" || listed.Realms[1].Status != "error" {
+	if listed.Realms[1].Name != "down" || listed.Realms[1].DisplayName != "down" || listed.Realms[1].Status != "error" {
 		t.Fatalf("expected down realm to report status=error, got %+v", listed.Realms[1])
 	}
 
@@ -248,5 +249,25 @@ func TestEphemeralShellAPIMutatingRoutesEnforceCSRFUnderIngress(t *testing.T) {
 		if w.Code != http.StatusForbidden {
 			t.Fatalf("%s %s without CSRF token must return 403, got %d body=%q", tc.method, tc.path, w.Code, w.Body.String())
 		}
+	}
+}
+
+func TestEphemeralDocumentMetaTag(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "index.html"), []byte(`<!doctype html><html><head><meta name="persea-style-nonce" content="__PERSEA_STYLE_NONCE__"></head><body></body></html>`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.Front{
+		Realms: []config.Realm{
+			{Name: "r", Socket: filepath.Join(t.TempDir(), "r.sock"), BrokerUID: uint32(os.Getuid()), BrokerUIDConfigured: true},
+		},
+		HandleTTLSeconds: 60,
+		HandleCapacity:   16,
+	}
+	srv := newServer(cfg, dir, "127.0.0.1:8080")
+	w := httptest.NewRecorder()
+	srv.handler().ServeHTTP(w, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8080/terminal?engine=unified-dev", nil))
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `<meta name="persea-ephemeral-api" content="1">`) {
+		t.Fatalf("expected persea-ephemeral-api meta tag, status=%d body=%q", w.Code, w.Body.String())
 	}
 }

@@ -6,6 +6,8 @@ import type { OperatorPreferencePort } from "./operator_preferences";
 import type { SnippetServicePort } from "./snippet_client";
 import type { FileLinkTarget } from "./terminal_links";
 import { ephemeralFontContext } from "./terminal_font_preferences";
+import type { ReviewComposerStageResult } from "./file_review_notes";
+import { stablePostureEnvironment, workspacePosture } from "./workspace_posture";
 import {
   adoptEphemeralShell,
   createEphemeralShell,
@@ -18,6 +20,7 @@ import {
   scrapEphemeralShell,
   syntheticInventoryForEphemeral,
   type EphemeralAuthority,
+  type EphemeralListResult,
   type EphemeralShellRecord,
   type EphemeralTarget,
 } from "./quick_shell_client";
@@ -74,10 +77,12 @@ export type QuickShellDrawerOptions = Readonly<{
   snippets?: SnippetServicePort;
   filePreviewUrl?: string;
   fileBrowserRealms?: readonly string[];
+  phoneFullScreen?: boolean;
   topAnchor?: () => HTMLElement | null;
   getSourceContext?: () => QuickShellSourceContext | undefined;
   canSplitPromoted?: () => boolean;
   onStateChange?: (state: QuickShellStateChange) => void;
+  onPresentationChange?: (open: boolean) => void;
   onRestoreWorkspaceFocus?: () => void;
   onPromoted?: (event: QuickShellPromotedEvent) => void;
   onToast?: (message: string) => void;
@@ -85,6 +90,13 @@ export type QuickShellDrawerOptions = Readonly<{
   onOpenFile?: (target: FileLinkTarget, anchor?: Readonly<{ clientX?: number; activationToken?: number }>) => boolean;
   onBrowseFiles?: (realm: string, startPath?: string) => boolean;
 }>;
+
+type CloseWatcherLike = {
+  addEventListener(type: "close", listener: () => void): void;
+  removeEventListener(type: "close", listener: () => void): void;
+  destroy(): void;
+};
+type CloseWatcherConstructor = new () => CloseWatcherLike;
 
 type StoredTabShell = Readonly<{
   realm: string;
@@ -238,6 +250,10 @@ function writeTabShells(
   } catch { /* degraded storage stays in memory */ }
 }
 
+export function hasStoredQuickShells(win: Window): boolean {
+  return readTabShells(win).shells.length > 0;
+}
+
 function toStoredTabShell(shell: EphemeralShellRecord): StoredTabShell {
   return Object.freeze({
     realm: shell.realm,
@@ -342,6 +358,7 @@ export class QuickShellDrawer {
   private readonly win: Window;
   private readonly fetcher: typeof boundedFetch;
   private readonly nativePopover: boolean;
+  private readonly phoneFullScreen: boolean;
   private readonly resizeHandle: HTMLDivElement;
   private readonly contextEl: HTMLElement;
   private readonly realmSelect: HTMLSelectElement;
@@ -395,17 +412,23 @@ export class QuickShellDrawer {
   private probeRetryTimer?: ReturnType<typeof setTimeout>;
   private probeRetryAttempt = 0;
   private syntheticGen = 0;
+  private closeWatcher?: CloseWatcherLike;
+  private closeWatcherHandler?: () => void;
 
   constructor(private readonly options: QuickShellDrawerOptions) {
     this.win = options.win ?? window;
     this.fetcher = options.fetch ?? boundedFetch;
     this.prefs = this.readPrefs();
+    this.phoneFullScreen = options.phoneFullScreen ?? (workspacePosture(stablePostureEnvironment(this.win)) === "phone");
 
     const doc = this.win.document;
     const aside = doc.createElement("aside");
     aside.className = "persea-quick-shell";
     aside.setAttribute("role", "region");
     aside.setAttribute("aria-label", "Quick shell");
+    if (this.phoneFullScreen) {
+      aside.dataset.phone = "true";
+    }
     this.nativePopover = typeof (aside as HTMLElement & { showPopover?: () => void }).showPopover === "function";
     if (this.nativePopover) {
       aside.setAttribute("popover", "manual");
@@ -434,7 +457,11 @@ export class QuickShellDrawer {
     const dot = doc.createElement("span");
     dot.className = "persea-quick-shell__dot";
     dot.setAttribute("aria-hidden", "true");
-    badge.append(dot, doc.createTextNode("Ephemeral"));
+    badge.append(dot, doc.createTextNode(this.phoneFullScreen ? "Quick" : "Ephemeral"));
+    if (this.phoneFullScreen) {
+      badge.title = "Ephemeral quick shell \u2014 auto-cleaned ~5 min after backgrounding";
+      badge.setAttribute("aria-label", "Ephemeral quick shell");
+    }
 
     const headerNewBtn = doc.createElement("button");
     headerNewBtn.type = "button";
@@ -479,6 +506,7 @@ export class QuickShellDrawer {
     presets.className = "persea-quick-shell__presets";
     presets.setAttribute("role", "group");
     presets.setAttribute("aria-label", "Quick shell size");
+    if (this.phoneFullScreen) presets.hidden = true;
     for (const pct of QUICK_SHELL_SIZE_PRESETS) {
       const btn = doc.createElement("button");
       btn.type = "button";
@@ -495,6 +523,7 @@ export class QuickShellDrawer {
     docksGroup.className = "persea-quick-shell__docks";
     docksGroup.setAttribute("role", "group");
     docksGroup.setAttribute("aria-label", "Quick shell dock position");
+    if (this.phoneFullScreen) docksGroup.hidden = true;
     for (const dock of QUICK_SHELL_DOCKS) {
       const btn = doc.createElement("button");
       btn.type = "button";
@@ -602,7 +631,7 @@ export class QuickShellDrawer {
     keepCancelBtn.textContent = "Cancel";
     keepCancelBtn.addEventListener("click", () => {
       this.closeKeepBar();
-      this.focusTerminal();
+      if (!this.isCoarsePointer()) this.focusTerminal();
     });
     const keepErrorEl = doc.createElement("span");
     keepErrorEl.className = "persea-quick-shell__bar-err";
@@ -632,7 +661,7 @@ export class QuickShellDrawer {
     scrapCancelBtn.textContent = "Cancel";
     scrapCancelBtn.addEventListener("click", () => {
       this.closeScrapConfirmBar();
-      this.focusTerminal();
+      if (!this.isCoarsePointer()) this.focusTerminal();
     });
     scrapConfirmBar.append(scrapConfirmMsg, scrapConfirmBtn, scrapCancelBtn);
 
@@ -757,7 +786,7 @@ export class QuickShellDrawer {
 
     // Symmetrical 4-edge drag & keyboard resize handle
     const onPointerDown = (event: PointerEvent) => {
-      if (!event.isPrimary || event.button !== 0 || this.disposed) return;
+      if (this.phoneFullScreen || !event.isPrimary || event.button !== 0 || this.disposed) return;
       event.preventDefault();
       this.dragPointerId = event.pointerId;
       aside.dataset.dragging = "true";
@@ -795,6 +824,7 @@ export class QuickShellDrawer {
       this.savePrefs();
     };
     const onHandleKeyDown = (event: KeyboardEvent) => {
+      if (this.phoneFullScreen) return;
       const dock = this.prefs.dock;
       if (dock === "bottom") {
         if (event.key !== "ArrowUp" && event.key !== "ArrowDown") return;
@@ -861,6 +891,25 @@ export class QuickShellDrawer {
     return true;
   }
 
+  activeShellSummary(): Readonly<{ id: string; label: string; realm: string }> | undefined {
+    const active = this.activeInstance();
+    if (this.disposed || !active || active.controller.state().disposed) return undefined;
+    return Object.freeze({
+      id: active.id,
+      label: this.instances.length > 1 ? `Quick shell #${active.index}` : "Quick shell",
+      realm: active.shell.realm,
+    });
+  }
+
+  stageComposerText(
+    text: string,
+    opts?: Readonly<{ focus?: boolean; beforeFocus?: () => void }>,
+  ): ReviewComposerStageResult {
+    const active = this.activeInstance();
+    if (this.disposed || !active || active.controller.state().disposed) return "unavailable";
+    return active.controller.stageComposerText(text, opts);
+  }
+
   setTargets(targets: readonly EphemeralTarget[]): void {
     this.targets = Object.freeze([...targets]);
     const validKeys = new Set(targets.map((t) => `${t.realm}\0${t.server}`));
@@ -896,7 +945,7 @@ export class QuickShellDrawer {
    * this tab remains open. On transient errors, preserves unresolved hints and
    * schedules bounded exponential retries (+ online/visibility recovery).
    */
-  probeResumable(): Promise<"attached" | "missing" | "error"> {
+  probeResumable(prefetched?: EphemeralListResult): Promise<"attached" | "missing" | "error"> {
     if (this.disposed) return Promise.resolve("missing");
     if (!this.hasUnattachedStoredShells()) {
       return Promise.resolve(this.instances.length > 0 ? "attached" : "missing");
@@ -912,7 +961,7 @@ export class QuickShellDrawer {
     this.probeAbort = abort;
     const run = (async (): Promise<"attached" | "missing" | "error"> => {
       try {
-        const listed = await listEphemeralShells(this.fetcher, abort.signal);
+        const listed = prefetched ?? await listEphemeralShells(this.fetcher, abort.signal);
         if (this.disposed || abort.signal.aborted) return "error";
 
         const liveByScope = new Map<string, EphemeralShellRecord>();
@@ -1050,7 +1099,10 @@ export class QuickShellDrawer {
 
   async open(): Promise<void> {
     if (this.disposed) return;
-    this.pendingInitialFocus = true;
+    // Capture focus intent BEFORE showSurface() so phone inert takeover cannot
+    // erase whether a text-entry element (and software keyboard) was active.
+    const allowFocus = this.shouldAutoFocusTerminal();
+    this.pendingInitialFocus = allowFocus;
     this.showSurface();
     if (this.instances.length === 0 && (this.probePromise || this.hasUnattachedStoredShells())) {
       this.statusEl.textContent = "Reconnecting\u2026";
@@ -1070,14 +1122,14 @@ export class QuickShellDrawer {
       this.activeId = active.id;
       this.statusEl.textContent = "";
       this.emptyPanel.hidden = true;
-      this.applyActiveInstancePresentation(true);
+      this.applyActiveInstancePresentation(allowFocus);
       this.renderTabs();
       this.syncControls();
       this.emitState();
       void this.refreshActiveContext(active.id);
       return;
     }
-    await this.launchNew();
+    await this.launchNew(allowFocus);
   }
 
   minimize(): void {
@@ -1228,7 +1280,7 @@ export class QuickShellDrawer {
     };
   }
 
-  private async launchNew(): Promise<void> {
+  private async launchNew(allowFocus = this.shouldAutoFocusTerminal()): Promise<void> {
     if (this.disposed || this.busyAction) return;
     const target = this.pickLaunchTarget();
     if (!target) {
@@ -1243,7 +1295,7 @@ export class QuickShellDrawer {
     const abort = new AbortController();
     this.launchAbort = abort;
     this.busyAction = true;
-    this.pendingInitialFocus = true;
+    this.pendingInitialFocus = allowFocus;
     if (this.instances.length === 0) {
       this.emptyPanel.hidden = true;
       this.contextEl.textContent = target.realm;
@@ -1569,7 +1621,7 @@ export class QuickShellDrawer {
     if (!active || this.busyAction) return;
     if (this.keepOpen) {
       this.closeKeepBar();
-      this.focusTerminal();
+      if (!this.isCoarsePointer()) this.focusTerminal();
       return;
     }
     this.statusEl.textContent = "";
@@ -1766,7 +1818,7 @@ export class QuickShellDrawer {
       labelSpan.textContent = formatQuickShellTabLabel(inst.shell, showRealm);
       tabBtn.title = inst.shell.panePath ? `${inst.shell.realm} \u00b7 ${inst.shell.panePath}` : inst.shell.realm;
       tabBtn.append(idxSpan, labelSpan);
-      tabBtn.addEventListener("click", () => this.selectInstance(inst.id, true));
+      tabBtn.addEventListener("click", () => this.selectInstance(inst.id, this.shouldAutoFocusTerminal()));
 
       const scrapTabBtn = doc.createElement("button");
       scrapTabBtn.type = "button";
@@ -1821,7 +1873,50 @@ export class QuickShellDrawer {
     if (host) { host.focus({ preventScroll: true }); }
   }
 
+  private isCoarsePointer(): boolean {
+    return this.win.matchMedia?.("(pointer: coarse)").matches === true;
+  }
+
+  private hasActiveTextEntryFocus(): boolean {
+    const active = this.win.document.activeElement;
+    if (!(active instanceof HTMLElement)) return false;
+    return active instanceof HTMLTextAreaElement || active instanceof HTMLInputElement || active.isContentEditable;
+  }
+
+  private shouldAutoFocusTerminal(): boolean {
+    return !this.isCoarsePointer() || this.hasActiveTextEntryFocus();
+  }
+
+  private installCloseWatcher(): void {
+    this.teardownCloseWatcher();
+    const ctor = (this.win as unknown as { CloseWatcher?: CloseWatcherConstructor }).CloseWatcher;
+    if (typeof ctor !== "function") return;
+    try {
+      const watcher = new ctor();
+      const onClose = () => {
+        if (this.disposed || !this.openState) return;
+        this.minimize();
+      };
+      watcher.addEventListener("close", onClose);
+      this.closeWatcher = watcher;
+      this.closeWatcherHandler = onClose;
+    } catch { /* browsers without user activation or partial CloseWatcher support ignore cleanly */ }
+  }
+
+  private teardownCloseWatcher(): void {
+    if (!this.closeWatcher) return;
+    const watcher = this.closeWatcher;
+    const handler = this.closeWatcherHandler;
+    this.closeWatcher = undefined;
+    this.closeWatcherHandler = undefined;
+    try {
+      if (handler) watcher.removeEventListener("close", handler);
+      watcher.destroy();
+    } catch { /* ignore */ }
+  }
+
   private showSurface(): void {
+    const wasOpen = this.openState;
     this.applyViewportInsets();
     this.openState = true;
     this.element.dataset.open = "true";
@@ -1836,11 +1931,17 @@ export class QuickShellDrawer {
     } else {
       this.element.hidden = false;
     }
+    if (!wasOpen) {
+      this.installCloseWatcher();
+      this.options.onPresentationChange?.(true);
+    }
   }
 
   private hideSurface(): void {
+    const wasOpen = this.openState;
     this.openState = false;
     this.pendingInitialFocus = false;
+    this.teardownCloseWatcher();
     delete this.element.dataset.open;
     if (this.nativePopover) {
       try {
@@ -1850,6 +1951,9 @@ export class QuickShellDrawer {
       } catch { /* ignore */ }
     } else {
       this.element.hidden = true;
+    }
+    if (wasOpen) {
+      this.options.onPresentationChange?.(false);
     }
   }
 
@@ -1876,11 +1980,14 @@ export class QuickShellDrawer {
     this.element.style.setProperty("--persea-qs-top", `${topPx}px`);
     const vv = this.win.visualViewport;
     if (vv && vv.height > 0 && this.win.innerHeight > 0) {
+      const vvTop = Math.max(0, Math.round(vv.offsetTop));
       const bottomInset = Math.max(0, Math.round(this.win.innerHeight - (vv.offsetTop + vv.height)));
       const maxH = Math.max(180, Math.round((vv.height - (this.prefs.dock === "top" ? topPx : 0)) * 0.85));
+      this.element.style.setProperty("--persea-qs-vv-top", `${vvTop}px`);
       this.element.style.setProperty("--persea-qs-bottom-inset", `${bottomInset}px`);
       this.element.style.setProperty("--persea-qs-max-h", `${maxH}px`);
     } else {
+      this.element.style.removeProperty("--persea-qs-vv-top");
       this.element.style.removeProperty("--persea-qs-bottom-inset");
       this.element.style.removeProperty("--persea-qs-max-h");
     }

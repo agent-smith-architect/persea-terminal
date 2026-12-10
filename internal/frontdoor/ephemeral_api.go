@@ -43,9 +43,10 @@ type ephemeralServerStatusView struct {
 }
 
 type ephemeralRealmStatusView struct {
-	Name    string                      `json:"name"`
-	Status  string                      `json:"status"`
-	Servers []ephemeralServerStatusView `json:"servers"`
+	Name        string                      `json:"name"`
+	DisplayName string                      `json:"display_name,omitempty"`
+	Status      string                      `json:"status"`
+	Servers     []ephemeralServerStatusView `json:"servers"`
 }
 
 func (s *Server) listEphemeralShells(w http.ResponseWriter, r *http.Request) {
@@ -83,9 +84,10 @@ func (s *Server) listEphemeralShells(w http.ResponseWriter, r *http.Request) {
 		res := results[i]
 		if res.err != nil {
 			realmViews = append(realmViews, ephemeralRealmStatusView{
-				Name:    realm.Name,
-				Status:  "error",
-				Servers: []ephemeralServerStatusView{},
+				Name:        realm.Name,
+				DisplayName: realm.DisplayLabel(),
+				Status:      "error",
+				Servers:     []ephemeralServerStatusView{},
 			})
 			continue
 		}
@@ -104,9 +106,10 @@ func (s *Server) listEphemeralShells(w http.ResponseWriter, r *http.Request) {
 			})
 		}
 		realmViews = append(realmViews, ephemeralRealmStatusView{
-			Name:    realm.Name,
-			Status:  "ok",
-			Servers: serverViews,
+			Name:        realm.Name,
+			DisplayName: realm.DisplayLabel(),
+			Status:      "ok",
+			Servers:     serverViews,
 		})
 		for _, info := range res.shells {
 			if !info.Authority.Valid() || info.Authority.Realm != realm.Name || info.Authority.UID != realm.BrokerUID {

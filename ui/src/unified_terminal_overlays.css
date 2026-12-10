@@ -180,9 +180,35 @@
    like the composer toggle's: same construction, restated after the closed
    theme rule below. */
 .persea-unified-toolbar button.persea-unified-quick-actions {
+  position: relative;
   touch-action: manipulation;
   -webkit-user-select: none;
   user-select: none;
+}
+.persea-unified-toolbar button.persea-unified-quick-actions[data-quick-shell-live="true"]::after {
+  content: "";
+  position: absolute;
+  top: 5px;
+  right: 5px;
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: #f59e0b;
+  box-shadow: 0 0 0 2px var(--persea-chrome-bg, #1b1e25);
+  pointer-events: none;
+}
+.persea-unified-terminal[data-theme="rose-pine-dawn"] .persea-unified-toolbar button.persea-unified-quick-actions[data-quick-shell-live="true"]::after {
+  background: #d97706;
+}
+.persea-unified-sheet__quick-shell[data-quick-shell-live="true"] {
+  border-style: dashed;
+  border-color: color-mix(in srgb, #f59e0b 72%, var(--persea-chrome-border, #4a5263));
+}
+.persea-unified-sheet__quick-shell[data-quick-shell-live="true"] .persea-unified-sheet__glyph {
+  color: #f59e0b;
+}
+.persea-unified-terminal[data-theme="rose-pine-dawn"] .persea-unified-sheet__quick-shell[data-quick-shell-live="true"] .persea-unified-sheet__glyph {
+  color: #b45309;
 }
 .persea-unified-toolbar button.persea-unified-quick-actions[data-open="true"] {
   border-color: var(--persea-chrome-fg, #e6edf3);
