@@ -29,7 +29,7 @@ import type { OperatorPreferencePort } from "./operator_preferences";
 import type { CommitFocusPolicy } from "./unified_focus_claim";
 import type { UnifiedInventoryDetail } from "./unified_close_policy";
 import type { WorkspaceRecord } from "./workspace_api";
-import { UnifiedTerminalPage, type TakeoverUIState, type UnifiedTerminalPageOptions, type WidthRefitAttempt, type WidthRefitResult } from "./unified_terminal_page";
+import { UnifiedTerminalPage, type TakeoverUIState, type UnifiedQuickShellUIState, type UnifiedTerminalPageOptions, type WidthRefitAttempt, type WidthRefitResult } from "./unified_terminal_page";
 import type { ReviewComposerStageResult } from "./file_review_notes";
 import { nextInventoryReadOrder } from "./inventory_read_order";
 import { ReconnectRefusal, WebSocketAttachmentTransport, type AttachmentEndpoint, type AttachmentTransportSink, type ReconnectStatus } from "./websocket_attachment_transport";
@@ -235,6 +235,7 @@ export type UnifiedPaneHostPolicy = Readonly<{
   beginFileActivation?: UnifiedTerminalPageOptions["beginFileActivation"];
   onOpenFile?: UnifiedTerminalPageOptions["onOpenFile"];
   onBrowseFiles?: UnifiedTerminalPageOptions["onBrowseFiles"];
+  onQuickShell?: UnifiedTerminalPageOptions["onQuickShell"];
   observer?: UnifiedPaneObserver;
 }>;
 
@@ -326,6 +327,7 @@ export type UnifiedPaneControllerOptions = Readonly<{
   beginFileActivation?: UnifiedTerminalPageOptions["beginFileActivation"];
   onOpenFile?: UnifiedTerminalPageOptions["onOpenFile"];
   onBrowseFiles?: UnifiedTerminalPageOptions["onBrowseFiles"];
+  onQuickShell?: UnifiedTerminalPageOptions["onQuickShell"];
   observer?: UnifiedPaneObserver;
 }>;
 
@@ -565,6 +567,7 @@ export class UnifiedPaneController {
       ...(options.beginFileActivation ? { beginFileActivation: options.beginFileActivation } : {}),
       ...(options.onOpenFile ? { onOpenFile: options.onOpenFile } : {}),
       ...(options.onBrowseFiles ? { onBrowseFiles: options.onBrowseFiles } : {}),
+      ...(options.onQuickShell ? { onQuickShell: options.onQuickShell } : {}),
     });
     this.transport.bind(this.observingSink());
   }
@@ -843,6 +846,7 @@ export class UnifiedPaneController {
       ...(next.beginFileActivation ? { beginFileActivation: next.beginFileActivation } : {}),
       ...(next.onOpenFile ? { onOpenFile: next.onOpenFile } : {}),
       ...(next.onBrowseFiles ? { onBrowseFiles: next.onBrowseFiles } : {}),
+      ...(next.onQuickShell ? { onQuickShell: next.onQuickShell } : {}),
     }));
   }
 
@@ -863,6 +867,11 @@ export class UnifiedPaneController {
   showNoticeToast(message: string): void {
     if (this.disposed) return;
     this.page.showNoticeToast(message);
+  }
+
+  setQuickShellState(state: UnifiedQuickShellUIState): void {
+    if (this.disposed) return;
+    this.page.setQuickShellState(state);
   }
 
   // Acquires an exclusive arbitration lock for desktop /terminal → scratch

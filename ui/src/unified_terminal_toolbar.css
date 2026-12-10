@@ -457,6 +457,49 @@ button[data-copy-state="failed"] {
    makes the PAGE scroll sideways. That is the harder failure: horizontal
    overflow breaks the terminal's whole geometry contract, while a missing chip
    costs a name that the reconnect strip and failure notice still carry. */
+/* Standalone desktop Quick Shell trigger (hidden on phones where ||| owns it). */
+.persea-unified-toolbar button.persea-unified-quick-shell {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+}
+.persea-unified-toolbar button.persea-unified-quick-shell[hidden] { display: none; }
+.persea-unified-toolbar button.persea-unified-quick-shell[data-quick-shell-live="true"] {
+  border-style: dashed;
+  border-color: color-mix(in srgb, #f59e0b 75%, var(--persea-chrome-border, #3e4756));
+}
+.persea-unified-toolbar button.persea-unified-quick-shell[aria-pressed="true"] {
+  border-color: var(--persea-accent, #8fc7ff);
+  background: color-mix(in srgb, var(--persea-accent, #8fc7ff) 18%, var(--persea-chrome-bg, #1b1e25));
+}
+.persea-unified-quick-shell__dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: #f59e0b;
+  box-shadow: 0 0 0 2px rgba(245, 158, 11, 0.28);
+}
+.persea-unified-quick-shell__dot[hidden],
+.persea-unified-quick-shell__count[hidden] { display: none; }
+.persea-unified-quick-shell__count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 15px;
+  height: 15px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: rgba(245, 158, 11, 0.22);
+  color: #f59e0b;
+  font-size: 0.68rem;
+  font-weight: 700;
+  line-height: 1;
+}
+.persea-unified-terminal[data-theme="rose-pine-dawn"] .persea-unified-quick-shell__count {
+  color: #b45309;
+}
+
 @container (max-width: 300px) {
   .persea-unified-identity { display: none; }
 }
@@ -526,6 +569,7 @@ button[data-copy-state="failed"] {
     }
     .persea-unified-toolbar button.persea-unified-fit-hint { display: none; }
     .persea-unified-toolbar button.persea-unified-files { display: none; }
+    .persea-unified-toolbar button.persea-unified-quick-shell { display: none; }
     .persea-unified-toolbar > .persea-unified-toolbar__controls > .persea-unified-geometry:not(.persea-unified-geometry--phone) {
       display: none;
     }

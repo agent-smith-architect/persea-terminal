@@ -13,7 +13,7 @@ export { WebSocketAttachmentTransport } from "./websocket_attachment_transport";
 import { validateComposerStorageScope } from "./composer_storage_scope";
 import { pruneComposerHistory } from "./composer_history";
 import { UnifiedPaneController, fetchInventory, freshHandle, type ResolvedPaneIdentity, type SessionSwitchBoundState, type SessionSwitchCommitPhase, type UnifiedEngine, type UnifiedPaneObserver } from "./unified_pane_controller";
-import { Dashboard, adoptFailureMessage, authorityFromDraftScope, parseHistoryChoice, resolvablePanePath, resolveDraftScope, takeVerifiedTerminalHandle, unifiedAdoptURL, unifiedBlockedMessage, type AttachmentMode, type DashboardSession, type HistoryChoice } from "./dashboard";
+import { Dashboard, adoptFailureMessage, authorityFromDraftScope, parseHistoryChoice, resolvablePanePath, resolveDraftScope, takeVerifiedTerminalHandle, unifiedAdoptURL, unifiedBlockedMessage, type AttachmentMode, type DashboardInventory, type DashboardSession, type HistoryChoice } from "./dashboard";
 import { boundedFetch, RequestTimeoutError } from "./bounded_fetch";
 import { refreshCSRFToken } from "./csrf_refresh";
 import { stageSessionAttachment } from "./image_staging_client";
@@ -30,6 +30,19 @@ import { nextInventoryReadOrder } from "./inventory_read_order";
 import { readDocumentCapabilities } from "./capabilities";
 import { mountFilePage } from "./file_page";
 import { FilePreviewDrawer } from "./file_preview_drawer";
+import {
+  extractEphemeralTargetsFromInventory,
+  extractEphemeralTargetsFromList,
+  listEphemeralShells,
+  type EphemeralListResult,
+  type EphemeralTarget,
+} from "./quick_shell_client";
+import {
+  hasStoredQuickShells,
+  QuickShellDrawer,
+  type QuickShellPromotedEvent,
+  type QuickShellStateChange,
+} from "./quick_shell_drawer";
 
 /**
  * Bounds a fragment-supplied label before it is displayed. Control characters are
@@ -146,6 +159,7 @@ type MountUnifiedTerminalOptions = Readonly<{
   claimIntent: boolean;
   stagedCandidate?: PendingSessionIdentity;
   preferences?: OperatorPreferencesService;
+  initialInventory?: DashboardInventory;
 }>;
 
 async function mountUnifiedTerminal(params: MountUnifiedTerminalOptions): Promise<void> {
@@ -199,8 +213,39 @@ async function mountUnifiedTerminal(params: MountUnifiedTerminalOptions): Promis
   const stopWatchingPreferences = preferences.watchExternalChanges({ refetchOnForeground: true });
   const disposeTap = installTapFeedback(document);
   const workspaceAPI = new WorkspaceAPI();
+  const posture = workspacePosture(stablePostureEnvironment(window));
+  const desktopWorkspaceCapable = mode === "control" && posture === "desktop";
+  const phoneQuickShellTakeover = mode === "control" && posture === "phone";
   let mountedController: UnifiedPaneController | undefined;
   let fileDrawer: FilePreviewDrawer | undefined;
+  let quickShellDrawer: QuickShellDrawer | undefined;
+  let quickShellTargets: readonly EphemeralTarget[] = Object.freeze([]);
+  let quickShellProbed = false;
+  let quickShellInitAbort: AbortController | undefined;
+  let quickShellPromoteAbort: AbortController | undefined;
+  let quickShellState: QuickShellStateChange = Object.freeze({
+    open: false,
+    live: false,
+    liveCount: 0,
+    minimized: false,
+    busyAction: false,
+  });
+
+  const pushQuickShellUIState = (): void => {
+    mountedController?.setQuickShellState(Object.freeze({
+      available: mode === "control" && (quickShellTargets.length > 0 || quickShellState.live),
+      open: quickShellState.open,
+      live: quickShellState.live,
+      liveCount: quickShellState.liveCount,
+      minimized: quickShellState.minimized,
+    }));
+  };
+
+  const showStandaloneToast = (message: string): void => {
+    if (quickShellDrawer?.showNoticeToast(message)) return;
+    mountedController?.showNoticeToast(message);
+  };
+
   fileDrawer = capabilities.fileBrowserRealms.length > 0
     ? new FilePreviewDrawer({
       realms: capabilities.fileBrowserRealms,
@@ -210,32 +255,182 @@ async function mountUnifiedTerminal(params: MountUnifiedTerminalOptions): Promis
       ...(mode === "control" ? {
         composerBridge: Object.freeze({
           listTargets: () => {
-            if (!mountedController || mountedController.state().disposed || mountedController.capabilityMode() !== "control") {
-              return [];
+            const out: Array<Readonly<{ id: string; label: string; realm?: string }>> = [];
+            if (mountedController && !mountedController.state().disposed && mountedController.capabilityMode() === "control") {
+              const incarnationId = currentScope || `session:${currentName ?? "active"}`;
+              const label = currentAlias || currentName || "Active terminal";
+              const activeScope = currentScope ? sessionScopeIdentity(currentScope) : decodedScope;
+              out.push(Object.freeze({ id: incarnationId, label, ...(activeScope?.realm ? { realm: activeScope.realm } : {}) }));
             }
-            const incarnationId = currentScope || `session:${currentName ?? "active"}`;
-            const label = currentAlias || currentName || "Active terminal";
-            return Object.freeze([Object.freeze({ id: incarnationId, label, ...(decodedScope?.realm ? { realm: decodedScope.realm } : {}) })]);
+            const qsSummary = quickShellDrawer?.activeShellSummary();
+            if (qsSummary) {
+              out.push(Object.freeze({ id: qsSummary.id, label: qsSummary.label, realm: qsSummary.realm }));
+            }
+            return Object.freeze(out);
           },
-          getDefaultTargetId: () => currentScope || `session:${currentName ?? "active"}`,
+          getDefaultTargetId: () => {
+            const qsSummary = quickShellDrawer?.isOpen ? quickShellDrawer.activeShellSummary() : undefined;
+            if (qsSummary) return qsSummary.id;
+            return currentScope || `session:${currentName ?? "active"}`;
+          },
           insertIntoComposer: (text: string, targetId?: string) => {
+            const covering = fileDrawer?.isCoveringViewport() ?? false;
+            const qsSummary = quickShellDrawer?.activeShellSummary();
+            const targetIsQuickShell = Boolean(
+              qsSummary && (targetId === qsSummary.id || (!targetId && quickShellDrawer?.isOpen)),
+            );
+            if (targetIsQuickShell && quickShellDrawer) {
+              return quickShellDrawer.stageComposerText(text, {
+                focus: true,
+                ...(covering ? { beforeFocus: () => { fileDrawer?.close(); } } : {}),
+              });
+            }
             if (!mountedController || mountedController.state().disposed) return "unavailable";
             const incarnationId = currentScope || `session:${currentName ?? "active"}`;
             if (targetId && targetId !== incarnationId) return "unavailable";
-            const covering = fileDrawer?.isCoveringViewport() ?? false;
+            const mustMinimizeQuickShell = quickShellDrawer?.isOpen === true;
             return mountedController.stageComposerText(text, {
               focus: true,
-              ...(covering ? { beforeFocus: () => { fileDrawer?.close(); } } : {}),
+              ...((covering || mustMinimizeQuickShell) ? {
+                beforeFocus: () => {
+                  if (covering) fileDrawer?.close();
+                  if (mustMinimizeQuickShell) quickShellDrawer?.minimize();
+                },
+              } : {}),
             });
           },
         }),
       } : {}),
     })
     : undefined;
-  const desktopWorkspaceCapable = mode === "control" && workspacePosture(stablePostureEnvironment(window)) === "desktop";
   let modeSwitchAbort: AbortController | undefined;
   let promoteAbort: AbortController | undefined;
   let promoting = false;
+
+  const handleQuickShellPromoted = async (event: QuickShellPromotedEvent): Promise<void> => {
+    if (mountGen !== terminalMountGeneration || promoting) return;
+    if (!event.split || !desktopWorkspaceCapable) {
+      showStandaloneToast(`Kept as ${event.name}`);
+      return;
+    }
+    quickShellPromoteAbort?.abort();
+    const abort = new AbortController();
+    quickShellPromoteAbort = abort;
+    try {
+      const inventory = await fetchInventory(abort.signal);
+      if (abort.signal.aborted || mountGen !== terminalMountGeneration) return;
+      syncQuickShellTargets(extractEphemeralTargetsFromInventory(inventory));
+      const resolved = resolveDraftScope(inventory, event.draftScope);
+      if (resolved.kind === "found") {
+        await promoteToScratchWorkspace(resolved.session, "row");
+        return;
+      }
+      showStandaloneToast(`Kept as ${event.name}`);
+    } catch {
+      if (!abort.signal.aborted && mountGen === terminalMountGeneration) {
+        showStandaloneToast(`Kept as ${event.name}`);
+      }
+    } finally {
+      if (quickShellPromoteAbort === abort) quickShellPromoteAbort = undefined;
+    }
+  };
+
+  const ensureQuickShellDrawer = (): QuickShellDrawer | undefined => {
+    if (mode !== "control" || mountGen !== terminalMountGeneration) return undefined;
+    if (quickShellTargets.length === 0 && !hasStoredQuickShells(window) && !quickShellDrawer) {
+      return undefined;
+    }
+    if (!quickShellDrawer) {
+      const drawer = new QuickShellDrawer({
+        styleNonce,
+        win: window,
+        preferences,
+        snippets,
+        phoneFullScreen: phoneQuickShellTakeover,
+        ...(capabilities.filePreviewUrl ? { filePreviewUrl: capabilities.filePreviewUrl } : {}),
+        ...(capabilities.fileBrowserRealms.length > 0 ? { fileBrowserRealms: capabilities.fileBrowserRealms } : {}),
+        topAnchor: () => root.querySelector<HTMLElement>(".persea-unified-toolbar"),
+        getSourceContext: () => {
+          const activeScope = currentScope ? sessionScopeIdentity(currentScope) : undefined;
+          const realm = activeScope?.realm ?? boundImageRealm;
+          const server = activeScope?.server;
+          const sourceBinding = mountedController?.currentSourceBinding();
+          return Object.freeze({
+            ...(realm ? { realm } : {}),
+            ...(server ? { server } : {}),
+            ...(sourceBinding ? { sourceBinding } : {}),
+          });
+        },
+        canSplitPromoted: () => {
+          if (!desktopWorkspaceCapable || promoting || currentScope === null || !mountedController) return false;
+          const snap = mountedController.liveAttachmentSnapshot();
+          return snap.live && !snap.busy && snap.identityVerified;
+        },
+        onPresentationChange: (open) => {
+          if (!phoneQuickShellTakeover) return;
+          if (open) {
+            if (fileDrawer?.isOpen) fileDrawer.close();
+            mountedController?.setPresented(false);
+            root.inert = true;
+          } else {
+            root.inert = false;
+            if (mountedController && !mountedController.state().disposed) {
+              mountedController.setPresented(true);
+            }
+          }
+        },
+        onStateChange: (state) => {
+          quickShellState = state;
+          pushQuickShellUIState();
+        },
+        onRestoreWorkspaceFocus: () => {
+          if (mountGen !== terminalMountGeneration || !mountedController || mountedController.state().disposed) return;
+          const coarse = window.matchMedia?.("(pointer: coarse)").matches === true;
+          if (coarse) return;
+          const textarea = root.querySelector<HTMLElement>(".xterm-helper-textarea");
+          if (textarea) { textarea.focus({ preventScroll: true }); return; }
+          root.querySelector<HTMLElement>(".persea-unified-xterm")?.focus({ preventScroll: true });
+        },
+        onPromoted: (event) => { void handleQuickShellPromoted(event); },
+        onToast: (message) => showStandaloneToast(message),
+        ...(fileDrawer ? {
+          beginFileActivation: () => fileDrawer.beginActivation(),
+          onOpenFile: (target, anchor) => {
+            if (!target.realm || !capabilities.fileBrowserRealms.includes(target.realm)) return false;
+            fileDrawer.open({
+              realm: target.realm,
+              path: target.path,
+              ...(target.line !== undefined ? { line: target.line } : {}),
+              ...(target.endLine !== undefined ? { endLine: target.endLine } : {}),
+            }, anchor?.activationToken !== undefined ? { activationToken: anchor.activationToken } : undefined);
+            return true;
+          },
+          onBrowseFiles: (realm: string, startPath?: string) => {
+            if (!capabilities.fileBrowserRealms.includes(realm)) return false;
+            fileDrawer.open({ realm, ...(startPath ? { path: startPath } : {}) }, { focus: true });
+            return true;
+          },
+        } : {}),
+      });
+      drawer.setTargets(quickShellTargets);
+      quickShellDrawer = drawer;
+    }
+    return quickShellDrawer;
+  };
+
+  const syncQuickShellTargets = (
+    targets: readonly EphemeralTarget[],
+    prefetchedList?: EphemeralListResult,
+  ): void => {
+    if (mode !== "control" || mountGen !== terminalMountGeneration) return;
+    quickShellTargets = targets;
+    quickShellDrawer?.setTargets(targets);
+    pushQuickShellUIState();
+    if (!quickShellProbed && (targets.length > 0 || hasStoredQuickShells(window))) {
+      quickShellProbed = true;
+      void ensureQuickShellDrawer()?.probeResumable(prefetchedList);
+    }
+  };
 
   const linkForMode = (targetMode: AttachmentMode): string => {
     if (!currentScope) return "/";
@@ -288,6 +483,7 @@ async function mountUnifiedTerminal(params: MountUnifiedTerminalOptions): Promis
         claimIntent: targetMode === "control",
         ...(targetMode === "control" ? { stagedCandidate: pendingIdentityFromSession(session) } : {}),
         preferences,
+        initialInventory: inventory,
       });
     } catch {
       if (promoting || abort.signal.aborted || mountGen !== terminalMountGeneration) return;
@@ -344,6 +540,15 @@ async function mountUnifiedTerminal(params: MountUnifiedTerminalOptions): Promis
         fileDrawer.toggle(realm);
       },
     } : {}),
+    ...(mode === "control" ? {
+      onQuickShell: () => {
+        void ensureQuickShellDrawer()?.toggle();
+      },
+    } : {}),
+    claimFocusOnCommit: (context) => {
+      if (quickShellDrawer?.isOpen || fileDrawer?.containsFocus()) return false;
+      return context.pointerRuleClaims;
+    },
     loadWorkspaces: async (signal: AbortSignal) => (await workspaceAPI.list(signal)).items,
     ...(desktopWorkspaceCapable ? {
       canSplitSession: (target: DashboardSession, _direction: SplitDirection) => {
@@ -365,7 +570,11 @@ async function mountUnifiedTerminal(params: MountUnifiedTerminalOptions): Promis
     // Every call is a new read, so it always starts after any earlier save.
     resolveInventory: async (signal) => {
       const readOrder = nextInventoryReadOrder();
-      return Object.freeze({ generation: 0, readOrder, inventory: await fetchInventory(signal) });
+      const inventory = await fetchInventory(signal);
+      if (mode === "control" && mountGen === terminalMountGeneration) {
+        syncQuickShellTargets(extractEphemeralTargetsFromInventory(inventory));
+      }
+      return Object.freeze({ generation: 0, readOrder, inventory });
     },
     ...(params.sourceLabel ? { sessionName: params.sourceLabel } : {}),
     ...(params.aliasLabel ? { aliasLabel: params.aliasLabel } : {}),
@@ -422,9 +631,13 @@ async function mountUnifiedTerminal(params: MountUnifiedTerminalOptions): Promis
     committedSession.abandon();
     if (event.persisted) controller.suspend();
     else controller.detach("page_hidden");
+    quickShellDrawer?.suspend();
   };
   const onPageShow = (event: PageTransitionEvent): void => {
-    if (event.persisted) controller.resume();
+    if (event.persisted) {
+      controller.resume();
+      quickShellDrawer?.resume(false);
+    }
   };
   window.addEventListener("pagehide", onPageHide);
   window.addEventListener("pageshow", onPageShow);
@@ -433,11 +646,18 @@ async function mountUnifiedTerminal(params: MountUnifiedTerminalOptions): Promis
     mountedController = undefined;
     modeSwitchAbort?.abort();
     modeSwitchAbort = undefined;
+    quickShellInitAbort?.abort();
+    quickShellInitAbort = undefined;
+    quickShellPromoteAbort?.abort();
+    quickShellPromoteAbort = undefined;
     committedSession.abandon();
     window.removeEventListener("pagehide", onPageHide);
     window.removeEventListener("pageshow", onPageShow);
     stopWatchingPreferences();
     disposeTap();
+    quickShellDrawer?.dispose();
+    quickShellDrawer = undefined;
+    root.inert = false;
     fileDrawer?.dispose();
   };
 
@@ -594,6 +814,27 @@ async function mountUnifiedTerminal(params: MountUnifiedTerminalOptions): Promis
   }
 
   controller.connect();
+
+  if (mode === "control") {
+    if (params.initialInventory) {
+      syncQuickShellTargets(extractEphemeralTargetsFromInventory(params.initialInventory));
+    } else if (capabilities.ephemeralApi) {
+      const initAbort = new AbortController();
+      quickShellInitAbort = initAbort;
+      void listEphemeralShells(boundedFetch, initAbort.signal).then((listed) => {
+        if (initAbort.signal.aborted || mountGen !== terminalMountGeneration) return;
+        syncQuickShellTargets(extractEphemeralTargetsFromList(listed), listed);
+      }).catch(() => {
+        if (initAbort.signal.aborted || mountGen !== terminalMountGeneration) return;
+        if (!quickShellProbed && hasStoredQuickShells(window)) {
+          quickShellProbed = true;
+          void ensureQuickShellDrawer()?.probeResumable();
+        }
+      }).finally(() => {
+        if (quickShellInitAbort === initAbort) quickShellInitAbort = undefined;
+      });
+    }
+  }
 }
 
 async function mountAdoptEntry(
@@ -621,7 +862,7 @@ async function mountAdoptEntry(
   // handle with a stale sessionStorage reload token, observe links keep
   // handles.observe, and passive arrivals start with claimIntent = false and
   // never overwrite last-session memory.
-  const mountResolved = async (session: DashboardSession, explicitAction: boolean): Promise<void> => {
+  const mountResolved = async (session: DashboardSession, explicitAction: boolean, resolvedInventory?: DashboardInventory): Promise<void> => {
     if (abort.signal.aborted || routeGen !== routeBootGeneration) return;
     activeRouteCleanup = undefined;
     disposeTap();
@@ -648,6 +889,7 @@ async function mountAdoptEntry(
       claimIntent: explicitAction && mode === "control",
       ...(explicitAction && mode === "control" ? { stagedCandidate: pendingIdentityFromSession(session) } : {}),
       preferences,
+      ...(resolvedInventory ? { initialInventory: resolvedInventory } : {}),
     });
   };
 
@@ -705,7 +947,7 @@ async function mountAdoptEntry(
   document.title = `${resolvedAlias || session.name} · Persea Terminal`;
 
   if (session.unified?.state === "open") {
-    await mountResolved(session, false);
+    await mountResolved(session, false, inventory);
     return;
   }
   if (session.unified?.state !== "adoptable") {
@@ -741,7 +983,7 @@ async function mountAdoptEntry(
       }
       const freshSession = freshResolved.session;
       if (freshSession.unified?.state === "open") {
-        await mountResolved(freshSession, true);
+        await mountResolved(freshSession, true, freshInventory);
         return;
       }
       if (freshSession.unified?.state !== "adoptable") {
@@ -766,7 +1008,7 @@ async function mountAdoptEntry(
         credentials: "same-origin",
       });
       if (!response.ok) throw new Error(adoptFailureMessage(await response.text().catch(() => ""), response.status));
-      await mountResolved(freshSession, true);
+      await mountResolved(freshSession, true, freshInventory);
     } catch (error) {
       status.textContent = error instanceof RequestTimeoutError
         ? "No reply from the server. Check your connection and try again."

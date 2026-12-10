@@ -629,6 +629,10 @@ func (s *Server) index(w http.ResponseWriter, r *http.Request) {
 		metaTag := []byte(`<meta name="persea-review-realms" content="` + html.EscapeString(strings.Join(revRealms, ",")) + `">`)
 		body = bytes.Replace(body, []byte("</head>"), append(metaTag, []byte("</head>")...), 1)
 	}
+	if len(s.cfg.Realms) > 0 {
+		metaTag := []byte(`<meta name="persea-ephemeral-api" content="1">`)
+		body = bytes.Replace(body, []byte("</head>"), append(metaTag, []byte("</head>")...), 1)
+	}
 	csp := strings.Replace(baseContentSecurityPolicy, "style-src 'self'", "style-src 'self' 'nonce-"+nonce+"'", 1)
 	// The query string is the CSP capability key and must stay byte-exact. A
 	// workspace document hosts N unified xterm instances and needs exactly

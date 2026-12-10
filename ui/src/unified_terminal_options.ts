@@ -32,6 +32,14 @@ export type InsertTextResult = "SENT" | "COMPOSER" | "REFUSED_NO_CONTROL" | "REF
 // renders the exact pending state and closed refusal code.
 export type TakeoverUIState = Readonly<{ status: "idle" | "pending" | "failed"; code?: string }>;
 
+export type UnifiedQuickShellUIState = Readonly<{
+  available: boolean;
+  open: boolean;
+  live: boolean;
+  liveCount: number;
+  minimized: boolean;
+}>;
+
 export type UnifiedTerminalPageOptions = Readonly<{
   root: HTMLElement;
   port: AttachmentPagePort;
@@ -166,4 +174,8 @@ export type UnifiedTerminalPageOptions = Readonly<{
   // Optional toggle for opening the document host's file browser drawer on the
   // active realm (used by the Single Terminal toolbar button).
   onBrowseFiles?(realm: string): void;
+  // Optional toggle for opening or resuming the document host's ephemeral Quick
+  // Shell drawer on standalone /terminal. Never passed to workspace cells or
+  // Quick Shell's own inner terminal, preventing nested Quick Shells.
+  onQuickShell?(): void;
 }>;

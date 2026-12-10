@@ -1,5 +1,5 @@
-import type { UnifiedViewportInsetSource, InsertTextResult, TakeoverUIState, UnifiedTerminalPageOptions } from "./unified_terminal_options";
-export type { UnifiedViewportInsetSource, InsertTextResult, TakeoverUIState, UnifiedTerminalPageOptions } from "./unified_terminal_options";
+import type { UnifiedViewportInsetSource, InsertTextResult, TakeoverUIState, UnifiedQuickShellUIState, UnifiedTerminalPageOptions } from "./unified_terminal_options";
+export type { UnifiedViewportInsetSource, InsertTextResult, TakeoverUIState, UnifiedQuickShellUIState, UnifiedTerminalPageOptions } from "./unified_terminal_options";
 import type { WidthRefitResult, WidthRefitAttempt, PendingWidthRefit, UnifiedGeometryAction, UnifiedGeometryAvailabilityCode, UnifiedGeometryAvailability, UnifiedGeometryAvailabilityInput, GeometryFormView } from "./unified_terminal_geometry_types";
 export type { WidthRefitResult, WidthRefitAttempt, UnifiedGeometryAction, UnifiedGeometryAvailabilityCode, UnifiedGeometryAvailability, UnifiedGeometryAvailabilityInput } from "./unified_terminal_geometry_types";
 import type { CopyToClipsResult, UnifiedPopoverOwner, UnifiedExplainerTopic, ScrollAnchor, InputTraceEntry } from "./unified_terminal_state_types";
@@ -55,6 +55,7 @@ import { TerminalLinkUI, isApplePlatform, isLinkActivationModifier, isLinkActiva
 import { RelativeFileStatVerifier, statMatchesTarget, type StatVerifyResult } from "./terminal_links_stat";
 import { flattenSearchSegments, formatSearchCountLabel, pickInitialMatchIndex, searchTerminalBuffer, stepSearchMatchIndex, type SearchHighlightSegment, type TerminalSearchMatch } from "./terminal_search";
 import { isDoubleTapWindow, pointToRectDistance, shouldTouchTapSummonKeyboard, touchLinkSlopOffsets, type TouchTapAnchor } from "./unified_touch_tap_policy";
+import { stablePostureEnvironment, workspacePosture } from "./workspace_posture";
 
 // Reattach burst limiter: more than this many re-attachable refusals within the
 // window means the session is genuinely stuck, so it degrades to a terminal
@@ -332,8 +333,20 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   private beginFileActivationCb?: UnifiedTerminalPageOptions["beginFileActivation"];
   private onOpenFileCb?: UnifiedTerminalPageOptions["onOpenFile"];
   private onBrowseFilesCb?: UnifiedTerminalPageOptions["onBrowseFiles"];
+  private onQuickShellCb?: UnifiedTerminalPageOptions["onQuickShell"];
   private filesToolbarBtn?: HTMLButtonElement;
   private browseFilesTile?: HTMLButtonElement;
+  private quickShellToolbarBtn?: HTMLButtonElement;
+  private quickShellToolbarDot?: HTMLSpanElement;
+  private quickShellToolbarCount?: HTMLSpanElement;
+  private quickShellTile?: HTMLButtonElement;
+  private quickShellState: UnifiedQuickShellUIState = Object.freeze({
+    available: false,
+    open: false,
+    live: false,
+    liveCount: 0,
+    minimized: false,
+  });
   private activeOscLink?: Readonly<{ url: string; raw: string; copyText: string; kind: "url" | "file"; file?: FileLinkTarget; range: IBufferRange; snapshotText: string; generation: number }>;
   private lastLinkPointer?: Readonly<{ surface: "terminal" | "reader" | "select"; clientX: number; clientY: number }>;
   private quietResumeActive = false;
@@ -1178,28 +1191,64 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     }
     this.onOpenFileCb = options.onOpenFile;
     this.onBrowseFilesCb = options.onBrowseFiles;
-    if (!options.workspaceCell && options.onBrowseFiles) {
-      const filesBtn = document.createElement("button");
-      filesBtn.type = "button";
-      filesBtn.className = "persea-unified-files";
-      filesBtn.textContent = "Files";
-      filesBtn.title = "Open file browser drawer";
-      filesBtn.setAttribute("aria-label", "Open file browser drawer");
-      filesBtn.hidden = true;
-      this.cleanupListeners.push(bindTapActivation(
-        filesBtn,
-        () => {
-          const realm = this.currentPaneRealm();
-          if (realm && this.fileBrowserRealms.includes(realm)) {
-            this.onBrowseFilesCb?.(realm);
-          }
-        },
-        () => undefined,
-        () => !this.closed && !filesBtn.hidden,
-        () => this.keyInteractionGeneration,
-      ));
-      this.filesToolbarBtn = filesBtn;
-      controls.append(selectContext, paste, filesBtn, geometryReadout, quickActions, composerToggle);
+    this.onQuickShellCb = options.onQuickShell;
+    if (!options.workspaceCell && (options.onBrowseFiles || options.onQuickShell)) {
+      const standaloneExtras: HTMLElement[] = [];
+      if (options.onBrowseFiles) {
+        const filesBtn = document.createElement("button");
+        filesBtn.type = "button";
+        filesBtn.className = "persea-unified-files";
+        filesBtn.textContent = "Files";
+        filesBtn.title = "Open file browser drawer";
+        filesBtn.setAttribute("aria-label", "Open file browser drawer");
+        filesBtn.hidden = true;
+        this.cleanupListeners.push(bindTapActivation(
+          filesBtn,
+          () => {
+            const realm = this.currentPaneRealm();
+            if (realm && this.fileBrowserRealms.includes(realm)) {
+              this.onBrowseFilesCb?.(realm);
+            }
+          },
+          () => undefined,
+          () => !this.closed && !filesBtn.hidden,
+          () => this.keyInteractionGeneration,
+        ));
+        this.filesToolbarBtn = filesBtn;
+        standaloneExtras.push(filesBtn);
+      }
+      if (options.onQuickShell) {
+        const quickShellBtn = document.createElement("button");
+        quickShellBtn.type = "button";
+        quickShellBtn.className = "persea-unified-quick-shell";
+        const quickShellDot = document.createElement("span");
+        quickShellDot.className = "persea-unified-quick-shell__dot";
+        quickShellDot.setAttribute("aria-hidden", "true");
+        quickShellDot.hidden = true;
+        const quickShellCount = document.createElement("span");
+        quickShellCount.className = "persea-unified-quick-shell__count";
+        quickShellCount.setAttribute("aria-hidden", "true");
+        quickShellCount.hidden = true;
+        quickShellBtn.append(quickShellDot, document.createTextNode(">_ Shell"), quickShellCount);
+        quickShellBtn.title = "Open quick shell";
+        quickShellBtn.setAttribute("aria-label", "Open quick shell");
+        quickShellBtn.setAttribute("aria-pressed", "false");
+        quickShellBtn.hidden = true;
+        this.cleanupListeners.push(bindTapActivation(
+          quickShellBtn,
+          () => {
+            this.onQuickShellCb?.();
+          },
+          () => undefined,
+          () => !this.closed && !quickShellBtn.hidden,
+          () => this.keyInteractionGeneration,
+        ));
+        this.quickShellToolbarBtn = quickShellBtn;
+        this.quickShellToolbarDot = quickShellDot;
+        this.quickShellToolbarCount = quickShellCount;
+        standaloneExtras.push(quickShellBtn);
+      }
+      controls.append(selectContext, paste, ...standaloneExtras, geometryReadout, quickActions, composerToggle);
     } else {
       controls.append(selectContext, paste, geometryReadout, quickActions, composerToggle);
     }
@@ -2554,6 +2603,9 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     // and re-derives the state from live readings each time, so no single
     // missed event can strand a pin.
     const onKeyboardSignal = () => this.evaluateKeyboardState();
+    const onDocumentFocusSignal = () => {
+      if (this.coarsePointerQuery?.matches === true) this.evaluateKeyboardState();
+    };
     const insetViewport = this.insetViewport;
     if (insetViewport) {
       insetViewport.addEventListener("resize", onKeyboardSignal);
@@ -2567,12 +2619,14 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     window.addEventListener("resize", onKeyboardSignal);
     shell.addEventListener("focusin", onKeyboardSignal);
     shell.addEventListener("focusout", onKeyboardSignal);
+    document.addEventListener("focusin", onDocumentFocusSignal);
     document.addEventListener("visibilitychange", onKeyboardSignal);
     this.cleanupListeners.push(
       () => this.coarsePointerQuery?.removeEventListener("change", onKeyboardSignal),
       () => window.removeEventListener("resize", onKeyboardSignal),
       () => shell.removeEventListener("focusin", onKeyboardSignal),
       () => shell.removeEventListener("focusout", onKeyboardSignal),
+      () => document.removeEventListener("focusin", onDocumentFocusSignal),
       () => document.removeEventListener("visibilitychange", onKeyboardSignal),
       () => this.disarmKeyboardTimers(),
     );
@@ -2926,9 +2980,24 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     ));
     this.browseFilesTile = browseFilesTile;
     this.syncFilesToolbarButton();
+    const quickShellTile = tile(">_", "Quick shell", "Open ephemeral quick shell");
+    quickShellTile.hidden = true;
+    quickShellTile.classList.add("persea-unified-sheet__quick-shell");
+    this.cleanupListeners.push(bindGenerationFencedClickActivation(
+      quickShellTile,
+      (event) => {
+        if (!event.isTrusted || this.closed || quickShellTile.hidden) return;
+        this.setSheet(false);
+        this.onQuickShellCb?.();
+      },
+      () => !this.closed && !quickShellTile.hidden,
+      () => this.keyInteractionGeneration,
+    ));
+    this.quickShellTile = quickShellTile;
+    this.syncQuickShellControls();
     const actionsGrid = document.createElement("div");
     actionsGrid.className = "persea-unified-sheet__grid";
-    actionsGrid.append(keys, imageTile, findTile, readerSplitTile, browseFilesTile, keyboardSettings, help, hideKeyboardTile, openLinkTile);
+    actionsGrid.append(keys, imageTile, findTile, readerSplitTile, browseFilesTile, quickShellTile, keyboardSettings, help, hideKeyboardTile, openLinkTile);
     const scrollback = document.createElement("section"); scrollback.className = "persea-unified-sheet__scrollback";
     const scrollbackStatus = document.createElement("output"); scrollbackStatus.setAttribute("role", "status");
     const chooseHistory = (rows: ScrollbackRows, inherit: boolean): void => {
@@ -4439,7 +4508,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       // With no viewport signal, focused text is the best available hint.
       // The explicit Keys action remains available in the toolbar's menu.
       this.keyboardOpen = coarse && this.pageTextEntryFocused();
-      this.setKeyBarVisible(this.keyboardOpen || this.manualKeysOpen);
+      this.setKeyBarVisible(this.presented && (this.keyboardOpen || this.manualKeysOpen));
       this.refreshGeometryAffordances();
       return;
     }
@@ -4494,21 +4563,26 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     const open = this.keyboardOpen;
     const coarse = this.coarsePointerQuery?.matches === true;
     const scaleNeutral = viewport.scale >= 0.99 && viewport.scale <= 1.01;
+    const otherTextFocused = this.otherTextEntryFocused();
+    const keyboardOwnedHere = open && this.presented && !otherTextFocused;
     // iOS pans the layout viewport to chase the focused textarea. The pinned
     // shell already keeps it visible, so the pan only hides the toolbar.
-    if (open && scaleNeutral && window.scrollY !== 0) window.scrollTo(0, 0);
+    if (keyboardOwnedHere && scaleNeutral && window.scrollY !== 0) window.scrollTo(0, 0);
     // Safari can leave a residual pan behind after the keyboard goes,
     // stranding the page shifted with nothing left to scroll. The classic
     // trigger — focus auto-zoom on a sub-16px input — is cured at the
     // stylesheet (the helper textarea's 16px font); this restore is belt and
     // braces for a pan that outlived the keyboard. A real zoom (scale off 1)
     // is the operator's own and is never fought.
-    if (!open && coarse && scaleNeutral
+    if (!open && this.presented && !otherTextFocused && coarse && scaleNeutral
       && (viewport.offsetLeft !== 0 || viewport.offsetTop !== 0 || window.scrollX !== 0 || window.scrollY !== 0)) {
       window.scrollTo(0, 0);
     }
-    const target = open && scaleNeutral ? Math.round(viewport.height) : 0;
-    const barVisible = open || (this.manualKeysOpen && this.keysPanel.open);
+    // Embedded panes (workspace cells and Quick Shell drawer) fill their host
+    // container via height: 100%; pinning shell.style.height to visualViewport
+    // height would overflow the drawer/cell header and clip the key bar.
+    const target = !this.workspaceCellMode && keyboardOwnedHere && scaleNeutral ? Math.round(viewport.height) : 0;
+    const barVisible = keyboardOwnedHere || (this.presented && this.manualKeysOpen && this.keysPanel.open);
     const barChanges = this.keyBar.hidden !== !barVisible;
     if (!barChanges && target === this.keyboardInsetHeight) return;
     // The anchor is captured before EITHER box change — the bar row and the
@@ -4532,6 +4606,12 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   private pageTextEntryFocused(): boolean {
     const active = document.activeElement;
     if (!(active instanceof HTMLElement) || !this.shell.contains(active)) return false;
+    return active instanceof HTMLTextAreaElement || active instanceof HTMLInputElement || active.isContentEditable;
+  }
+
+  private otherTextEntryFocused(): boolean {
+    const active = document.activeElement;
+    if (!(active instanceof HTMLElement) || this.shell.contains(active)) return false;
     return active instanceof HTMLTextAreaElement || active instanceof HTMLInputElement || active.isContentEditable;
   }
 
@@ -6189,6 +6269,72 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     if (this.browseFilesTile) this.browseFilesTile.hidden = !available;
   }
 
+  setQuickShellState(state: UnifiedQuickShellUIState): void {
+    if (this.closed) return;
+    this.quickShellState = Object.freeze({ ...state });
+    this.syncQuickShellControls();
+  }
+
+  private syncQuickShellControls(): void {
+    const state = this.quickShellState;
+    const available = !this.workspaceCellMode && Boolean(this.onQuickShellCb) && state.available;
+    const phonePosture = workspacePosture(stablePostureEnvironment(window)) === "phone";
+    const count = state.liveCount;
+    if (this.quickShellToolbarBtn) {
+      this.quickShellToolbarBtn.hidden = !available || phonePosture;
+      this.quickShellToolbarBtn.setAttribute("aria-pressed", String(available && state.open));
+      this.quickShellToolbarBtn.dataset.quickShellLive = available && state.live ? "true" : "false";
+      if (this.quickShellToolbarDot) this.quickShellToolbarDot.hidden = !(available && state.live);
+      if (this.quickShellToolbarCount) {
+        const showCount = available && count >= 2;
+        this.quickShellToolbarCount.hidden = !showCount;
+        this.quickShellToolbarCount.textContent = showCount ? String(count) : "";
+      }
+      const label = state.open
+        ? "Minimize quick shell"
+        : state.minimized && state.live
+          ? (count > 1 ? `Resume quick shell (${count} running)` : "Resume quick shell (running)")
+          : "Open quick shell";
+      this.quickShellToolbarBtn.setAttribute("aria-label", label);
+      this.quickShellToolbarBtn.title = label;
+    }
+    if (this.quickShellTile) {
+      this.quickShellTile.hidden = !available;
+      this.quickShellTile.dataset.quickShellLive = available && state.live ? "true" : "false";
+      const labelEl = this.quickShellTile.querySelector<HTMLElement>(".persea-unified-sheet__label");
+      const reasonEl = this.quickShellTile.querySelector<HTMLElement>(".persea-unified-sheet__reason");
+      const tileLabel = state.minimized && state.live
+        ? (count > 1 ? `Resume quick shell (${count})` : "Resume quick shell")
+        : "Quick shell";
+      const tileReason = state.open
+        ? "Open"
+        : state.minimized && state.live
+          ? (count > 1 ? `${count} running` : "Running")
+          : "";
+      const tileTitle = state.open
+        ? "Quick shell (open)"
+        : state.minimized && state.live
+          ? "Resume quick shell \u2014 stays live while open, auto-cleaned ~5 min after backgrounding"
+          : "Open ephemeral quick shell \u2014 auto-cleaned ~5 min after backgrounding";
+      if (labelEl) labelEl.textContent = tileLabel;
+      if (reasonEl) reasonEl.textContent = tileReason;
+      this.quickShellTile.title = tileTitle;
+      this.quickShellTile.setAttribute("aria-label", tileLabel);
+    }
+    if (available && state.minimized && state.live) {
+      this.quickActionsToggle.dataset.quickShellLive = "true";
+      const label = count > 1
+        ? `Quick actions (${count} quick shells minimized)`
+        : "Quick actions (quick shell minimized)";
+      this.quickActionsToggle.title = label;
+      this.quickActionsToggle.setAttribute("aria-label", label);
+    } else {
+      delete this.quickActionsToggle.dataset.quickShellLive;
+      this.quickActionsToggle.title = "Quick actions";
+      this.quickActionsToggle.setAttribute("aria-label", "Quick actions");
+    }
+  }
+
   private activateResolvedLink(
     item: Readonly<{ url: string; kind: "url" | "file"; file?: FileLinkTarget }>,
     clientX?: number,
@@ -7561,12 +7707,18 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       this.setIdentityDetails(false);
       this.setSheet(false);
       this.clearLinkInteractions();
+      this.setKeyBarVisible(false);
+      if (this.keyboardInsetHeight !== 0) {
+        this.keyboardInsetHeight = 0;
+        this.shell.style.removeProperty("height");
+      }
       return;
     }
     this.presented = true;
     this.refreshPresentedRendererIfNeeded();
     this.restoreScrollAnchor();
     this.composer?.setPresented(true);
+    this.evaluateKeyboardState();
     if (this.prepared) this.scheduleAutoFitFont();
     else this.scheduleReconcile();
   }
@@ -7593,6 +7745,13 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       this.filesToolbarBtn.hidden = true;
       this.filesToolbarBtn.remove();
     }
+    if (workspaceCell && this.quickShellToolbarBtn) {
+      this.quickShellToolbarBtn.hidden = true;
+      this.quickShellToolbarBtn.remove();
+    }
+    if (workspaceCell) {
+      this.syncQuickShellControls();
+    }
     if (this.shell.parentElement !== nextRoot) {
       nextRoot.replaceChildren(this.shell);
     }
@@ -7613,6 +7772,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     beginFileActivation?: UnifiedTerminalPageOptions["beginFileActivation"];
     onOpenFile?: UnifiedTerminalPageOptions["onOpenFile"];
     onBrowseFiles?: UnifiedTerminalPageOptions["onBrowseFiles"];
+    onQuickShell?: UnifiedTerminalPageOptions["onQuickShell"];
   }>): void {
     if (this.closed) return;
     this.claimFocusPolicy = next.claimFocusOnCommit;
@@ -7621,7 +7781,9 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.beginFileActivationCb = next.beginFileActivation;
     this.onOpenFileCb = next.onOpenFile;
     this.onBrowseFilesCb = next.onBrowseFiles;
+    this.onQuickShellCb = next.onQuickShell;
     this.syncFilesToolbarButton();
+    this.syncQuickShellControls();
     if (!next.watchReadOnly) {
       this.watchReadOnlyLink.hidden = true;
       this.watchReadOnlyLink.removeAttribute("href");

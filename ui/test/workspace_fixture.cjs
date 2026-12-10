@@ -1002,7 +1002,12 @@ function startWorkspaceFixture(ui, options = {}) {
       response.setHeader("Content-Type", "application/json");
       response.end(JSON.stringify({
         shells,
-        realms: [{ name: REALM, status: "ok", servers: [{ label: SERVER, status: "ok" }] }],
+        realms: [{
+          name: REALM,
+          display_name: "Local realm",
+          status: "ok",
+          servers: state.canCreateEphemeral ? [{ label: SERVER, status: "ok" }] : [],
+        }],
         image_upload: false,
       }));
       return;
@@ -1159,6 +1164,7 @@ function startWorkspaceFixture(ui, options = {}) {
       if (state.reviewRealms.length > 0) {
         htmlDoc = htmlDoc.replace("</head>", `<meta name="persea-review-realms" content="${state.reviewRealms.join(",")}"></head>`);
       }
+      htmlDoc = htmlDoc.replace("</head>", '<meta name="persea-ephemeral-api" content="1"></head>');
       response.end(htmlDoc);
       return;
     }
