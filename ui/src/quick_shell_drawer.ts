@@ -1302,6 +1302,17 @@ export class QuickShellDrawer {
       return;
     }
 
+    const willShowNow = this.openState && (opts.activate || !this.activeId);
+    if (willShowNow) {
+      // Park any outgoing visible pane before attaching and showing the new pane,
+      // and keep the new paneHost visible before Terminal.open() runs so xterm's
+      // DomRenderer never measures offsetWidth=0 inside display:none.
+      for (const inst of this.instances) {
+        inst.controller.setPresented(false);
+        inst.paneHost.hidden = true;
+      }
+    }
+
     const instanceIndex = this.nextInstanceIndex++;
     const paneHost = this.win.document.createElement("div");
     paneHost.className = "persea-quick-shell__pane";
@@ -1309,7 +1320,7 @@ export class QuickShellDrawer {
     paneHost.dataset.shellId = shell.draftScope;
     paneHost.setAttribute("role", "tabpanel");
     paneHost.setAttribute("aria-labelledby", `persea-qs-tab-${instanceIndex}`);
-    paneHost.hidden = true;
+    paneHost.hidden = !willShowNow;
     this.terminalHost.append(paneHost);
 
     const resolveInventory = async (signal: AbortSignal, newerThan: number): Promise<InventorySnapshot> => {
@@ -1405,6 +1416,9 @@ export class QuickShellDrawer {
       this.activeId = instance.id;
     }
     this.emptyPanel.hidden = true;
+    if (!willShowNow) {
+      controller.setPresented(false);
+    }
     controller.connect();
     this.applyActiveInstancePresentation(this.openState && this.pendingInitialFocus);
     if (opts.persist !== false) this.persistTabShells();

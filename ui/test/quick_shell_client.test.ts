@@ -9,7 +9,7 @@ import {
   type EphemeralListResult,
 } from "../src/quick_shell_client";
 import { clampQuickShellSize, formatQuickShellTabLabel, parseQuickShellPrefs } from "../src/quick_shell_drawer";
-import { computeNormalLiveTailTop } from "../src/unified_terminal_page";
+import { computeNormalLiveTailTop, hasPoisonedDomLetterSpacing } from "../src/unified_terminal_page";
 
 function fail(message: string): never {
   throw new Error(message);
@@ -314,5 +314,16 @@ equal(
   "local (vim)",
   "pathless busy tab label falls back to realm with command",
 );
+
+// DomRenderer hidden-open letter-spacing poisoning detector.
+equal(hasPoisonedDomLetterSpacing("normal", 8.4), false, "normal spacing is healthy");
+equal(hasPoisonedDomLetterSpacing("0px", 8.4), false, "0px spacing is healthy");
+equal(hasPoisonedDomLetterSpacing("0.25px", 8.4), false, "subpixel spacing rounding is healthy");
+equal(hasPoisonedDomLetterSpacing("-0.4px", 8.4), false, "tiny negative subpixel spacing is healthy");
+equal(hasPoisonedDomLetterSpacing("8.4px", 8.4), true, "~1 cellWidth spacing from hidden WidthCache probe is poisoned");
+equal(hasPoisonedDomLetterSpacing("4.5px", 8.4), true, ">=0.45*cellWidth spacing is poisoned");
+equal(hasPoisonedDomLetterSpacing("2.1px", 4.0), true, "poisoned spacing detected even at small font sizes");
+equal(hasPoisonedDomLetterSpacing("3px", 8.4, 3), false, "explicitly configured letterSpacing is respected");
+equal(hasPoisonedDomLetterSpacing("11.4px", 8.4, 3), true, "poisoned delta above configured letterSpacing is detected");
 
 console.log("quick shell client & prefs unit tests: PASS");

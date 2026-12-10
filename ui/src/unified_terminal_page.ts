@@ -187,6 +187,26 @@ function fontBaselineAttribute(preference: number | null): string {
 }
 
 /**
+ * Detects poisoned `@xterm/xterm` DomRenderer default `letter-spacing`.
+ *
+ * When xterm's DomRenderer runs `_setDefaultSpacing()` while hidden or detached
+ * (`display: none`), `WidthCache.get("W")` measures `offsetWidth === 0` and
+ * stamps `~cellWidth` inline `letter-spacing` onto `.xterm-rows`. Healthy
+ * monospace rendering differs from the configured `letterSpacing` by at most a
+ * subpixel rounding fraction (< 1px), never by ~half a cell width or more.
+ */
+export function hasPoisonedDomLetterSpacing(
+  letterSpacing: string,
+  cellWidth: number,
+  configuredLetterSpacing = 0,
+): boolean {
+  if (!(cellWidth > 0) || !letterSpacing || letterSpacing === "normal") return false;
+  const parsed = Number.parseFloat(letterSpacing);
+  if (!Number.isFinite(parsed)) return false;
+  return Math.abs(parsed - configuredLetterSpacing) >= Math.max(2, cellWidth * 0.45);
+}
+
+/**
  * Computes the normal-buffer "live tail" scrollTop for a terminal viewport.
  *
  * When the live tmux grid fits within the viewport (`gridOuterHeight <= viewportHeight`),
@@ -1905,6 +1925,13 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       },
     });
     openTerminalWithStyleNonce(this.terminal, host, options.styleNonce);
+    // If xterm opened while hidden/detached (display:none or disconnected),
+    // DomRenderer's WidthCache probes read offsetWidth=0 and stamp ~cellWidth
+    // inline letter-spacing onto .xterm-rows. Mark the renderer dirty so the
+    // first measurable presented frame clears WidthCache and recomputes spacing.
+    if (!shell.isConnected || viewport.clientWidth <= 0 || viewport.clientHeight <= 0) {
+      this.needsRendererRefresh = true;
+    }
     // OSC 52 clipboard capture: exactly ONE handler per xterm instance, disposed
     // with that instance — no addon, no package dependency, and no global
     // parser state that could cross panes. Every sequence is consumed with
@@ -3643,7 +3670,18 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   private renderedLetterSpacing(): string {
     const rowsEl = this.terminal.element?.querySelector<HTMLElement>(".xterm-rows");
     if (!rowsEl) return "normal";
-    return getComputedStyle(rowsEl).letterSpacing || "normal";
+    let spacing = getComputedStyle(rowsEl).letterSpacing || "normal";
+    const cellWidth = this.cellWidthPixels;
+    const configured = this.terminal.options.letterSpacing ?? 0;
+    if (cellWidth > 0 && hasPoisonedDomLetterSpacing(spacing, cellWidth, configured)) {
+      this.needsRendererRefresh = true;
+      this.refreshPresentedRendererIfNeeded();
+      spacing = getComputedStyle(rowsEl).letterSpacing || "normal";
+      if (hasPoisonedDomLetterSpacing(spacing, cellWidth, configured)) {
+        return configured === 0 ? "normal" : `${configured}px`;
+      }
+    }
+    return spacing;
   }
 
   private bufferCellAtClientPoint(
@@ -7251,7 +7289,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.cancelLiveScrollSync();
     if (this.closed || !this.presented) return false;
     this.refreshPresentedRendererIfNeeded();
-    const grid = this.measureGrid();
+    let grid = this.measureGrid();
     if (grid === undefined) {
       // Do not spin 60fps layout retries while detached/parked or zero-sized;
       // ResizeObserver will reconcile once the host returns with nonzero bounds.
@@ -7259,6 +7297,19 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
         this.scheduleReconcile();
       }
       return false;
+    }
+    const rowsEl = this.terminal.element?.querySelector<HTMLElement>(".xterm-rows");
+    if (
+      rowsEl
+      && hasPoisonedDomLetterSpacing(
+        getComputedStyle(rowsEl).letterSpacing || "normal",
+        grid.cellWidth,
+        this.terminal.options.letterSpacing ?? 0,
+      )
+    ) {
+      this.needsRendererRefresh = true;
+      this.refreshPresentedRendererIfNeeded();
+      grid = this.measureGrid() ?? grid;
     }
     this.pinXtermToLiveTail();
     const anchor = requestedAnchor ?? this.captureAnchor();

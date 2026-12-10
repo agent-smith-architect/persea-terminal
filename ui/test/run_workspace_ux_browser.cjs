@@ -3622,6 +3622,24 @@ async function main() {
           return Math.round(vp.scrollTop);
         });
         await page.waitForTimeout(100);
+        // Scrollback history backdrop MUST NOT inherit poisoned ~cellWidth letter-spacing
+        // from xterm DomRenderer opening inside display:none.
+        const spacingBeforeReload = await page.evaluate(() => {
+          const pane = document.querySelector(".persea-quick-shell__pane:not([hidden])");
+          const rows = pane?.querySelector(".xterm-rows");
+          const history = pane?.querySelector(".persea-unified-history");
+          const parsePx = (v) => (!v || v === "normal" ? 0 : Number.parseFloat(v));
+          return {
+            rowsRaw: rows ? getComputedStyle(rows).letterSpacing : "",
+            rowsPx: rows ? parsePx(getComputedStyle(rows).letterSpacing) : NaN,
+            historyHidden: history ? history.hidden : true,
+            historyRaw: history ? getComputedStyle(history).letterSpacing : "",
+            historyPx: history ? parsePx(getComputedStyle(history).letterSpacing) : NaN,
+          };
+        });
+        assert.equal(spacingBeforeReload.historyHidden, false, "scrollback history backdrop should be visible when scrolled up");
+        assert.ok(Math.abs(spacingBeforeReload.rowsPx) < 2, `Quick Shell .xterm-rows must not carry poisoned letter-spacing (${JSON.stringify(spacingBeforeReload)})`);
+        assert.ok(Math.abs(spacingBeforeReload.historyPx) < 2, `Quick Shell scrollback history must not carry poisoned letter-spacing (${JSON.stringify(spacingBeforeReload)})`);
         // Switch away to Tab 2 via ArrowRight, then back to Tab 1 -> Tab 1 scrollTop MUST be preserved!
         await page.locator('.persea-quick-shell__tablist button[role="tab"]').nth(0).focus();
         await page.keyboard.press("ArrowRight");
@@ -3682,6 +3700,36 @@ async function main() {
         await trigger.click();
         await drawer.waitFor({ state: "visible" });
         assert.equal(await page.locator('.persea-quick-shell__tablist button[role="tab"]').count(), 2, "both tabs restored after reload");
+        // Verify a shell reattached while minimized (display:none via probeResumable) also
+        // repairs DomRenderer spacing cleanly on first presentation (no wide-spaced scrollback!).
+        await page.locator('.persea-quick-shell__tablist button[role="tab"]').nth(0).click();
+        await page.waitForFunction(() => {
+          const vp = document.querySelector(".persea-quick-shell__pane:not([hidden]) .persea-unified-scroll");
+          return Boolean(vp && (vp.scrollHeight - vp.clientHeight) > 200);
+        }, undefined, { timeout: 5000 });
+        await page.evaluate(() => {
+          const vp = document.querySelector(".persea-quick-shell__pane:not([hidden]) .persea-unified-scroll");
+          vp.scrollTop = Math.round((vp.scrollHeight - vp.clientHeight) * 0.3);
+        });
+        await page.waitForTimeout(100);
+        const spacingAfterReload = await page.evaluate(() => {
+          const pane = document.querySelector(".persea-quick-shell__pane:not([hidden])");
+          const rows = pane?.querySelector(".xterm-rows");
+          const history = pane?.querySelector(".persea-unified-history");
+          const parsePx = (v) => (!v || v === "normal" ? 0 : Number.parseFloat(v));
+          return {
+            rowsRaw: rows ? getComputedStyle(rows).letterSpacing : "",
+            rowsPx: rows ? parsePx(getComputedStyle(rows).letterSpacing) : NaN,
+            historyHidden: history ? history.hidden : true,
+            historyRaw: history ? getComputedStyle(history).letterSpacing : "",
+            historyPx: history ? parsePx(getComputedStyle(history).letterSpacing) : NaN,
+          };
+        });
+        assert.equal(spacingAfterReload.historyHidden, false, "reloaded Tab 1 scrollback history should be visible when scrolled up");
+        assert.ok(Math.abs(spacingAfterReload.rowsPx) < 2, `reloaded Quick Shell .xterm-rows must not carry poisoned letter-spacing (${JSON.stringify(spacingAfterReload)})`);
+        assert.ok(Math.abs(spacingAfterReload.historyPx) < 2, `reloaded Quick Shell scrollback history must not carry poisoned letter-spacing (${JSON.stringify(spacingAfterReload)})`);
+        await page.locator('.persea-quick-shell__tablist button[role="tab"]').nth(1).click();
+        await page.waitForTimeout(80);
 
         // Busy per-tab scrap on inactive Tab 1 switches to Tab 1, prompts, and scraps ONLY Tab 1.
         await control({ ephemeralBusyCommand: "vim", ephemeralBusySession: shell1.name });
@@ -3773,8 +3821,10 @@ async function main() {
       assert.deepEqual(errors, [], `Quick Shell UX regression errors: ${JSON.stringify(errors)}`);
       await context.close();
 
-      // Coarse-pointer tablet (768x1024 iPad portrait): Quick Shell header must wrap cleanly with ZERO
-      // right-edge button clipping in both bottom dock (768px) and narrow side docks (45% = ~346px)!
+      // Coarse-pointer tablet (768x1024 iPad portrait) with fixed 14px font (matching xterm's
+      // seed font size where applyFontSize is a no-op): Quick Shell header must wrap cleanly
+      // with ZERO right-edge button clipping AND scrollback history must keep crisp spacing!
+      await control({ preferences: { font_size: 14 } });
       const tabletContext = await browser.newContext(contextOptions({
         viewport: { width: 768, height: 1024 },
         screen: { width: 768, height: 1024 },
@@ -3791,6 +3841,35 @@ async function main() {
       await tabletPage.waitForFunction(() => document.querySelectorAll('.ws-cell[data-ws-state="live"] .xterm-rows').length >= 1);
       await tabletPage.locator(".ws-workspace-quick-shell").click();
       await tabletPage.locator(".persea-quick-shell").waitFor({ state: "visible" });
+      await tabletPage.waitForFunction(() => document.querySelector(".persea-quick-shell .xterm-rows")?.textContent?.includes("fixture-live"));
+      const tabletShellName = (await snap()).ephemeralShells[0].name;
+      await control({
+        session: tabletShellName,
+        writeLive: Array.from({ length: 60 }, (_, i) => `Get:${i + 1} https://example.invalid/pkg-${i + 1}\r\n`).join(""),
+      });
+      await tabletPage.waitForFunction(() => {
+        const vp = document.querySelector(".persea-quick-shell .persea-unified-scroll");
+        return Boolean(vp && (vp.scrollHeight - vp.clientHeight) > 200);
+      }, undefined, { timeout: 5000 });
+      await tabletPage.evaluate(() => {
+        const vp = document.querySelector(".persea-quick-shell .persea-unified-scroll");
+        vp.scrollTop = 40;
+      });
+      await tabletPage.waitForTimeout(100);
+      const fixed14Spacing = await tabletPage.evaluate(() => {
+        const pane = document.querySelector(".persea-quick-shell__pane:not([hidden])");
+        const rows = pane?.querySelector(".xterm-rows");
+        const history = pane?.querySelector(".persea-unified-history");
+        const parsePx = (v) => (!v || v === "normal" ? 0 : Number.parseFloat(v));
+        return {
+          rowsPx: rows ? parsePx(getComputedStyle(rows).letterSpacing) : NaN,
+          historyHidden: history ? history.hidden : true,
+          historyPx: history ? parsePx(getComputedStyle(history).letterSpacing) : NaN,
+        };
+      });
+      assert.equal(fixed14Spacing.historyHidden, false, "fixed-14px Quick Shell scrollback history must be visible");
+      assert.ok(Math.abs(fixed14Spacing.rowsPx) < 2, `fixed-14px Quick Shell .xterm-rows must not carry poisoned letter-spacing (${JSON.stringify(fixed14Spacing)})`);
+      assert.ok(Math.abs(fixed14Spacing.historyPx) < 2, `fixed-14px Quick Shell scrollback history must not carry poisoned letter-spacing (${JSON.stringify(fixed14Spacing)})`);
       for (const tabletDock of ["bottom", "right", "left"]) {
         await tabletPage.locator(`.persea-quick-shell__btn--dock[data-dock-target="${tabletDock}"]`).click();
         await tabletPage.waitForTimeout(80);
