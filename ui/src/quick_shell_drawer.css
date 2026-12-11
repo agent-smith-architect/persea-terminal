@@ -1,5 +1,6 @@
-/* Non-disturbing resizable overlay Quick Shell drawer (top-layer popover="manual")
- * Supports symmetrical 4-side docking (bottom, top, left, right) and multiple ephemeral shell tabs. */
+/* Non-disturbing resizable overlay Quick Shell drawer (top-layer popover="manual").
+ * Harmonized 1..N single-row tab strip chrome with symmetrical 4-side docking,
+ * viewport-aware Layout/Realm popovers, overlay Keep/Scrap bars, and phone takeover. */
 
 .persea-quick-shell {
   --qs-bg: #11161f;
@@ -41,7 +42,7 @@ body[data-persea-theme="rose-pine-dawn"] .persea-quick-shell {
   display: flex;
 }
 
-/* Symmetrical 4-side docking geometry */
+/* Symmetrical 4-side docking geometry (identical height regardless of shell count) */
 .persea-quick-shell[data-dock="bottom"] {
   left: 0;
   right: 0;
@@ -66,11 +67,6 @@ body[data-persea-theme="rose-pine-dawn"] .persea-quick-shell {
   min-height: 180px;
   max-height: var(--persea-qs-max-h, 82dvh);
   flex-direction: column;
-}
-
-.persea-quick-shell[data-multi-tabs="true"][data-dock="bottom"],
-.persea-quick-shell[data-multi-tabs="true"][data-dock="top"] {
-  min-height: 210px;
 }
 
 .persea-quick-shell[data-dock="left"] {
@@ -181,7 +177,7 @@ body[data-persea-theme="rose-pine-dawn"] .persea-quick-shell {
   flex-direction: column;
   background: var(--qs-bg);
   overflow: hidden;
-  container-type: inline-size;
+  container: qs-surface / inline-size;
 }
 
 .persea-quick-shell[data-dock="bottom"] .persea-quick-shell__surface {
@@ -204,27 +200,20 @@ body[data-persea-theme="rose-pine-dawn"] .persea-quick-shell {
   box-shadow: -10px 0 28px rgba(0, 0, 0, 0.44);
 }
 
+/* Always-present single-row Quick Shell tab strip */
 .persea-quick-shell__header {
   flex: 0 0 auto;
   display: flex;
+  flex-wrap: nowrap;
   align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  min-height: 36px;
-  padding: 4px 10px;
+  gap: 6px;
+  min-block-size: 34px;
+  padding: 3px 8px;
   background: var(--qs-chrome);
   border-bottom: 1px solid var(--qs-border);
 }
 
-.persea-quick-shell__identity {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-  flex: 1 1 auto;
-}
-
-.persea-quick-shell__badge {
+.persea-quick-shell__mark {
   flex: 0 0 auto;
   display: inline-flex;
   align-items: center;
@@ -234,7 +223,7 @@ body[data-persea-theme="rose-pine-dawn"] .persea-quick-shell {
   border: 1px dashed color-mix(in srgb, var(--qs-ephem-accent) 70%, transparent);
   background: color-mix(in srgb, var(--qs-ephem-accent) 14%, transparent);
   color: var(--qs-ephem-accent);
-  font-size: 0.7rem;
+  font-size: 0.68rem;
   font-weight: 700;
   letter-spacing: 0.04em;
   text-transform: uppercase;
@@ -246,180 +235,23 @@ body[data-persea-theme="rose-pine-dawn"] .persea-quick-shell {
   height: 6px;
   border-radius: 999px;
   background: currentColor;
-}
-
-.persea-quick-shell__context {
-  font-size: 0.78rem;
-  color: var(--qs-muted);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  min-width: 0;
-}
-
-.persea-quick-shell__realm-select {
-  appearance: auto;
-  background: var(--qs-surface);
-  color: var(--qs-fg);
-  border: 1px solid var(--qs-border);
-  border-radius: 6px;
-  padding: 2px 6px;
-  font-size: 0.76rem;
-  min-height: 24px;
-}
-
-.persea-quick-shell__status {
-  font-size: 0.75rem;
-  color: var(--qs-muted);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.persea-quick-shell__actions {
   flex: 0 0 auto;
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
 }
 
-.persea-quick-shell__presets,
-.persea-quick-shell__docks {
-  display: inline-flex;
-  align-items: center;
-  gap: 2px;
-  margin-right: 2px;
-}
-
-.persea-quick-shell__btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 4px;
-  min-inline-size: 26px;
-  min-block-size: 26px;
-  padding: 2px 8px;
-  border-radius: 6px;
-  border: 1px solid var(--qs-border);
-  background: var(--qs-surface);
-  color: var(--qs-fg);
-  font-size: 0.76rem;
-  font-weight: 500;
-  line-height: 1;
-  cursor: pointer;
-  white-space: nowrap;
-}
-
-.persea-quick-shell__btn[hidden],
-.persea-quick-shell__realm-select[hidden],
-.persea-quick-shell__context[hidden] {
-  display: none;
-}
-
-@media (hover: hover) {
-  .persea-quick-shell__btn:hover:not(:disabled) {
-    border-color: var(--qs-accent);
-    background: color-mix(in srgb, var(--qs-accent) 14%, var(--qs-surface));
-  }
-}
-
-.persea-quick-shell__btn:focus-visible,
-.persea-quick-shell__input:focus-visible,
-.persea-quick-shell__realm-select:focus-visible,
-.persea-quick-shell__tab:focus-visible,
-.persea-quick-shell__tab-scrap:focus-visible {
-  outline: 2px solid var(--qs-accent);
-  outline-offset: 2px;
-}
-
-.persea-quick-shell__btn:disabled {
-  opacity: 0.55;
-  cursor: default;
-}
-
-.persea-quick-shell__btn--new {
-  padding: 2px 7px;
-  font-weight: 700;
-  color: var(--qs-ephem-accent);
-  border-color: color-mix(in srgb, var(--qs-ephem-accent) 45%, var(--qs-border));
-}
-
-.persea-quick-shell__btn--preset {
-  padding: 2px 6px;
-  font-size: 0.71rem;
-  color: var(--qs-muted);
-}
-
-.persea-quick-shell__btn--dock {
-  padding: 2px 5px;
-  color: var(--qs-muted);
-}
-
-.persea-quick-shell__btn--dock svg {
-  width: 13px;
-  height: 13px;
-  display: block;
-}
-
-.persea-quick-shell__btn--preset[aria-pressed="true"],
-.persea-quick-shell__btn--dock[aria-pressed="true"] {
-  border-color: var(--qs-ephem-accent);
-  color: var(--qs-fg);
-  background: color-mix(in srgb, var(--qs-ephem-accent) 18%, var(--qs-surface));
-}
-
-.persea-quick-shell__btn--keep[aria-expanded="true"] {
-  border-color: var(--qs-accent);
-  background: color-mix(in srgb, var(--qs-accent) 18%, var(--qs-surface));
-}
-
-.persea-quick-shell__btn--scrap {
-  border-color: color-mix(in srgb, var(--qs-danger) 42%, var(--qs-border));
-  color: var(--qs-danger);
-}
-
-@media (hover: hover) {
-  .persea-quick-shell__btn--scrap:hover:not(:disabled) {
-    border-color: var(--qs-danger);
-    background: color-mix(in srgb, var(--qs-danger) 18%, var(--qs-surface));
-  }
-}
-
-.persea-quick-shell__btn--danger {
-  border-color: var(--qs-danger);
-  background: color-mix(in srgb, var(--qs-danger) 20%, var(--qs-surface));
-  color: var(--qs-danger);
-  font-weight: 600;
-}
-
-.persea-quick-shell__btn--primary {
-  border-color: var(--qs-accent);
-  background: color-mix(in srgb, var(--qs-accent) 22%, var(--qs-surface));
-  color: var(--qs-fg);
-  font-weight: 600;
-}
-
-/* Multi-shell horizontal scrollable tab bar (rendered when >= 2 ephemeral shells exist) */
-.persea-quick-shell__tabs-row {
-  flex: 0 0 auto;
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  padding: 3px 10px;
-  background: color-mix(in srgb, var(--qs-chrome) 92%, var(--qs-bg));
-  border-bottom: 1px solid var(--qs-border);
-  min-height: 30px;
-}
-
-.persea-quick-shell__tabs-row[hidden] {
-  display: none;
-}
-
-.persea-quick-shell__tablist {
+.persea-quick-shell__tabs {
   flex: 1 1 auto;
   min-width: 0;
   display: flex;
-  align-items: stretch;
+  align-items: center;
+  gap: 4px;
+}
+
+.persea-quick-shell__tablist {
+  flex: 0 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: center;
   gap: 4px;
   overflow-x: auto;
   scrollbar-width: none;
@@ -438,13 +270,27 @@ body[data-persea-theme="rose-pine-dawn"] .persea-quick-shell {
   border: 1px solid var(--qs-border);
   background: var(--qs-surface);
   scroll-snap-align: start;
-  max-width: 210px;
+  max-width: 220px;
   position: relative;
 }
 
 .persea-quick-shell__tab-item[data-active="true"] {
   border-color: color-mix(in srgb, var(--qs-ephem-accent) 72%, var(--qs-border));
   background: color-mix(in srgb, var(--qs-ephem-accent) 12%, var(--qs-surface));
+}
+
+.persea-quick-shell__tab-item[data-state="dormant"]:not([data-active="true"]) {
+  opacity: 0.84;
+}
+
+.persea-quick-shell__tab-item[data-state="unreachable"],
+.persea-quick-shell__tab-item[data-state="blocked"] {
+  border-color: color-mix(in srgb, var(--qs-danger) 55%, var(--qs-border));
+}
+
+.persea-quick-shell__tab-item[data-scrap-target="true"] {
+  border-color: var(--qs-danger);
+  box-shadow: 0 0 0 1px var(--qs-danger);
 }
 
 .persea-quick-shell__tab {
@@ -454,7 +300,7 @@ body[data-persea-theme="rose-pine-dawn"] .persea-quick-shell {
   gap: 5px;
   min-width: 0;
   min-block-size: 24px;
-  padding: 2px 6px 2px 8px;
+  padding: 2px 5px 2px 8px;
   border: 0;
   background: transparent;
   color: var(--qs-muted);
@@ -481,6 +327,11 @@ body[data-persea-theme="rose-pine-dawn"] .persea-quick-shell {
   color: var(--qs-ephem-accent);
 }
 
+.persea-quick-shell__tab-item[data-state="unreachable"] .persea-quick-shell__tab-index,
+.persea-quick-shell__tab-item[data-state="blocked"] .persea-quick-shell__tab-index {
+  color: var(--qs-danger);
+}
+
 .persea-quick-shell__tab-label {
   overflow: hidden;
   text-overflow: ellipsis;
@@ -493,17 +344,22 @@ body[data-persea-theme="rose-pine-dawn"] .persea-quick-shell {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  min-inline-size: 20px;
-  min-block-size: 20px;
+  min-inline-size: 22px;
+  min-block-size: 22px;
   padding: 0 4px;
   margin-right: 2px;
   border: 0;
   border-radius: 4px;
   background: transparent;
   color: var(--qs-muted);
-  font-size: 0.8rem;
+  font-size: 0.82rem;
   line-height: 1;
   cursor: pointer;
+}
+
+.persea-quick-shell__tab-scrap:disabled {
+  opacity: 0.4;
+  cursor: default;
 }
 
 @media (hover: hover) {
@@ -513,15 +369,263 @@ body[data-persea-theme="rose-pine-dawn"] .persea-quick-shell {
   }
 }
 
-.persea-quick-shell__bar {
+.persea-quick-shell__new-group {
   flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+}
+
+.persea-quick-shell__actions {
+  flex: 0 0 auto;
+  display: inline-flex;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 4px;
+  margin-left: auto;
+}
+
+.persea-quick-shell__pane-tools-slot {
+  display: none;
+  flex: 0 0 auto;
+}
+
+.persea-quick-shell__presets,
+.persea-quick-shell__docks,
+.persea-quick-shell__menu-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.persea-quick-shell__btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  min-inline-size: 26px;
+  min-block-size: 26px;
+  padding: 2px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--qs-border);
+  background: var(--qs-surface);
+  color: var(--qs-fg);
+  font-size: 0.75rem;
+  font-weight: 500;
+  line-height: 1;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.persea-quick-shell__btn[hidden] {
+  display: none;
+}
+
+@media (hover: hover) {
+  .persea-quick-shell__btn:hover:not(:disabled),
+  .persea-quick-shell__menu-item:hover:not(:disabled) {
+    border-color: var(--qs-accent);
+    background: color-mix(in srgb, var(--qs-accent) 14%, var(--qs-surface));
+  }
+}
+
+.persea-quick-shell__btn:focus-visible,
+.persea-quick-shell__input:focus-visible,
+.persea-quick-shell__tab:focus-visible,
+.persea-quick-shell__tab-scrap:focus-visible,
+.persea-quick-shell__menu-item:focus-visible {
+  outline: 2px solid var(--qs-accent);
+  outline-offset: 2px;
+}
+
+.persea-quick-shell__btn:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.persea-quick-shell__btn--new {
+  padding: 2px 7px;
+  font-weight: 700;
+  color: var(--qs-ephem-accent);
+  border-color: color-mix(in srgb, var(--qs-ephem-accent) 45%, var(--qs-border));
+}
+
+.persea-quick-shell__new-group:has(.persea-quick-shell__btn--new-menu:not([hidden])) .persea-quick-shell__btn--new {
+  border-top-right-radius: 0;
+  border-bottom-right-radius: 0;
+  border-right-width: 0;
+}
+
+.persea-quick-shell__btn--new-menu {
+  min-inline-size: 20px;
+  padding: 2px 5px;
+  border-top-left-radius: 0;
+  border-bottom-left-radius: 0;
+  color: var(--qs-ephem-accent);
+  border-color: color-mix(in srgb, var(--qs-ephem-accent) 45%, var(--qs-border));
+}
+
+.persea-quick-shell__btn--preset {
+  padding: 2px 6px;
+  font-size: 0.71rem;
+  color: var(--qs-muted);
+}
+
+.persea-quick-shell__btn--dock,
+.persea-quick-shell__btn--layout {
+  padding: 2px 5px;
+  color: var(--qs-muted);
+}
+
+.persea-quick-shell__btn--dock svg,
+.persea-quick-shell__btn--layout svg {
+  width: 13px;
+  height: 13px;
+  display: block;
+}
+
+.persea-quick-shell__btn--preset[aria-pressed="true"],
+.persea-quick-shell__btn--dock[aria-pressed="true"] {
+  border-color: var(--qs-ephem-accent);
+  color: var(--qs-fg);
+  background: color-mix(in srgb, var(--qs-ephem-accent) 18%, var(--qs-surface));
+}
+
+.persea-quick-shell__btn--keep[aria-expanded="true"],
+.persea-quick-shell__btn--layout[aria-expanded="true"],
+.persea-quick-shell__btn--new-menu[aria-expanded="true"] {
+  border-color: var(--qs-accent);
+  background: color-mix(in srgb, var(--qs-accent) 18%, var(--qs-surface));
+}
+
+.persea-quick-shell__btn--danger {
+  border-color: var(--qs-danger);
+  background: color-mix(in srgb, var(--qs-danger) 20%, var(--qs-surface));
+  color: var(--qs-danger);
+  font-weight: 600;
+}
+
+.persea-quick-shell__btn--primary {
+  border-color: var(--qs-accent);
+  background: color-mix(in srgb, var(--qs-accent) 22%, var(--qs-surface));
+  color: var(--qs-fg);
+  font-weight: 600;
+}
+
+/* Visually hidden live region inside header */
+.persea-quick-shell__sr-status {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border: 0;
+}
+
+/* Anchored popovers for multi-realm picker and compact Layout controls */
+.persea-quick-shell__popover {
+  position: fixed;
+  inset: auto;
+  margin: 0;
+  padding: 6px;
+  border-radius: 8px;
+  border: 1px solid var(--qs-border);
+  background: var(--qs-chrome);
+  color: var(--qs-fg);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.45);
+  z-index: 64;
+}
+
+.persea-quick-shell__popover:popover-open {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.persea-quick-shell__popover[hidden] {
+  display: none;
+}
+
+.persea-quick-shell__realm-menu {
+  min-width: 170px;
+  max-width: min(280px, calc(100vw - 16px));
+}
+
+.persea-quick-shell__menu-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  width: 100%;
+  min-block-size: 30px;
+  padding: 4px 8px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--qs-fg);
+  font-size: 0.78rem;
+  text-align: left;
+  cursor: pointer;
+}
+
+.persea-quick-shell__menu-item:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.persea-quick-shell__menu-item-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.persea-quick-shell__menu-item-meta {
+  flex: 0 0 auto;
+  font-size: 0.72rem;
+  color: var(--qs-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.persea-quick-shell__menu-label {
+  font-size: 0.68rem;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--qs-muted);
+}
+
+/* Body & overlay bars (bars float over top of body so opening Keep/Scrap NEVER reflows xterm) */
+.persea-quick-shell__body {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.persea-quick-shell__overlay-bars {
+  position: absolute;
+  inset: 0 0 auto 0;
+  z-index: 15;
+  display: flex;
+  flex-direction: column;
+  pointer-events: none;
+}
+
+.persea-quick-shell__bar {
+  pointer-events: auto;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 8px;
+  gap: 6px 8px;
   padding: 6px 10px;
-  background: color-mix(in srgb, var(--qs-chrome) 86%, var(--qs-surface));
+  background: color-mix(in srgb, var(--qs-chrome) 96%, var(--qs-surface));
   border-bottom: 1px solid var(--qs-border);
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.35);
   font-size: 0.78rem;
 }
 
@@ -530,8 +634,20 @@ body[data-persea-theme="rose-pine-dawn"] .persea-quick-shell {
 }
 
 .persea-quick-shell__bar--warn {
-  background: color-mix(in srgb, var(--qs-danger) 12%, var(--qs-chrome));
-  border-bottom-color: color-mix(in srgb, var(--qs-danger) 45%, var(--qs-border));
+  background: color-mix(in srgb, var(--qs-danger) 16%, var(--qs-chrome));
+  border-bottom-color: color-mix(in srgb, var(--qs-danger) 50%, var(--qs-border));
+}
+
+.persea-quick-shell__bar-chip {
+  flex: 0 0 auto;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--qs-ephem-accent) 60%, transparent);
+  background: color-mix(in srgb, var(--qs-ephem-accent) 14%, transparent);
+  color: var(--qs-ephem-accent);
+  font-size: 0.72rem;
+  font-weight: 600;
+  white-space: nowrap;
 }
 
 .persea-quick-shell__bar-msg {
@@ -550,7 +666,7 @@ body[data-persea-theme="rose-pine-dawn"] .persea-quick-shell {
 }
 
 .persea-quick-shell__input {
-  min-width: 150px;
+  min-width: 140px;
   max-width: 240px;
   min-height: 26px;
   padding: 2px 8px;
@@ -559,16 +675,6 @@ body[data-persea-theme="rose-pine-dawn"] .persea-quick-shell {
   background: var(--qs-bg);
   color: var(--qs-fg);
   font-size: 0.78rem;
-}
-
-.persea-quick-shell__body {
-  flex: 1 1 auto;
-  min-width: 0;
-  min-height: 0;
-  position: relative;
-  display: flex;
-  flex-direction: column;
-  overflow: hidden;
 }
 
 .persea-quick-shell__terminal-host {
@@ -600,7 +706,32 @@ body[data-persea-theme="rose-pine-dawn"] .persea-quick-shell {
   height: 100%;
 }
 
-.persea-quick-shell__empty {
+/* Compact inner UnifiedTerminalPage toolbar: the Quick Shell tab strip already
+ * identifies the shell, so hide redundant tag & geometry readout inside panes. */
+.persea-quick-shell__pane .persea-unified-toolbar {
+  min-height: 28px;
+  padding: 2px 6px;
+  gap: 4px;
+}
+
+.persea-quick-shell__pane .persea-unified-toolbar .persea-unified-tag,
+.persea-quick-shell__pane .persea-unified-toolbar .persea-unified-geometry,
+.persea-quick-shell__pane .persea-unified-toolbar .persea-unified-fit-hint,
+.persea-quick-shell__pane .persea-unified-toolbar button.persea-unified-view-disclosure {
+  display: none !important;
+}
+
+.persea-quick-shell__pane .persea-unified-toolbar button.persea-unified-toolbar-paste {
+  inline-size: auto;
+  min-width: 28px;
+}
+
+.persea-quick-shell__pane .persea-unified-toolbar__controls {
+  margin-left: auto;
+}
+
+.persea-quick-shell__empty,
+.persea-quick-shell__pane-state {
   flex: 1 1 auto;
   display: flex;
   flex-direction: column;
@@ -613,70 +744,115 @@ body[data-persea-theme="rose-pine-dawn"] .persea-quick-shell {
   font-size: 0.85rem;
 }
 
+.persea-quick-shell__empty p,
+.persea-quick-shell__pane-state p {
+  margin: 0;
+  max-width: 34rem;
+}
+
 .persea-quick-shell__empty[hidden] {
   display: none;
 }
 
-@media (max-width: 719px) {
-  .persea-quick-shell__presets {
+.persea-quick-shell__empty-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+}
+
+/* Responsive layout controls:
+ * - Wide fine pointer (>= 720px): inline presets & docks, Layout button hidden.
+ * - Narrow side-dock (< 720px) OR coarse tablet: compact Layout popover button.
+ * - Phone (data-phone="true"): neither inline nor Layout button shown. */
+.persea-quick-shell__btn--layout {
+  display: none;
+}
+
+@container qs-surface (max-width: 719px) {
+  .persea-quick-shell__presets,
+  .persea-quick-shell__docks {
     display: none;
   }
+  .persea-quick-shell__btn--layout {
+    display: inline-flex;
+  }
 }
 
-@container (max-width: 620px) {
-  .persea-quick-shell__presets {
+/* Compact amber dot only on narrow containers (< 380px) to maximize tab space */
+@container qs-surface (max-width: 379px) {
+  .persea-quick-shell__mark {
+    padding: 3px 5px;
+    border-style: solid;
+    gap: 0;
+  }
+  .persea-quick-shell__mark-text {
     display: none;
   }
-}
-
-@container (max-width: 520px) {
   .persea-quick-shell__header {
-    flex-wrap: wrap;
-    row-gap: 4px;
-    padding: 4px 8px;
-  }
-  .persea-quick-shell__actions {
-    margin-left: auto;
-    flex-wrap: wrap;
-    max-width: 100%;
-  }
-}
-
-@container (max-width: 360px) {
-  .persea-quick-shell__header {
-    padding: 4px 6px;
+    padding: 3px 6px;
     gap: 4px;
   }
 }
 
+/* Coarse pointer touch targets (tablets & phones) */
 @media (pointer: coarse) {
+  .persea-quick-shell__presets,
+  .persea-quick-shell__docks {
+    display: none;
+  }
+  .persea-quick-shell__btn--layout {
+    display: inline-flex;
+  }
+  .persea-quick-shell__header {
+    min-block-size: 44px;
+  }
   .persea-quick-shell__btn,
   .persea-quick-shell__input,
-  .persea-quick-shell__realm-select,
   .persea-quick-shell__tab {
     min-inline-size: 40px;
     min-block-size: 40px;
   }
-  .persea-quick-shell__tab-scrap {
+  .persea-quick-shell__btn--new-menu {
     min-inline-size: 32px;
-    min-block-size: 32px;
   }
-  @container (max-width: 640px) {
-    .persea-quick-shell__header {
-      flex-wrap: wrap;
-      row-gap: 4px;
-      padding: 4px 8px;
+  .persea-quick-shell__tab-scrap {
+    min-inline-size: 34px;
+    min-block-size: 34px;
+  }
+  .persea-quick-shell__menu-item {
+    min-block-size: 40px;
+  }
+  .persea-quick-shell__pane .persea-unified-toolbar {
+    min-height: 38px;
+  }
+  /* Narrow coarse surfaces (< 480px): inactive tabs collapse to compact number pills
+   * without × to prevent accidental scraps while active tab shows label + ×. */
+  @container qs-surface (max-width: 479px) {
+    .persea-quick-shell__tab-item:not([data-active="true"]) .persea-quick-shell__tab-label,
+    .persea-quick-shell__tab-item:not([data-active="true"]) .persea-quick-shell__tab-scrap {
+      display: none;
     }
-    .persea-quick-shell__actions {
-      margin-left: auto;
-      flex-wrap: wrap;
-      max-width: 100%;
+    .persea-quick-shell__tab-item:not([data-active="true"]) .persea-quick-shell__tab {
+      padding: 2px 10px;
+      justify-content: center;
+    }
+    .persea-quick-shell__tab-item[data-active="true"] {
+      max-width: 170px;
     }
   }
-  @container (max-width: 350px) {
+  @container qs-surface (max-width: 350px) {
     .persea-quick-shell__btn {
       min-inline-size: 34px;
       padding: 2px 5px;
+    }
+    .persea-quick-shell__tab {
+      min-inline-size: 34px;
+      padding: 2px 5px;
+    }
+    .persea-quick-shell__tab-scrap {
+      min-inline-size: 28px;
+      min-block-size: 32px;
     }
   }
   .persea-quick-shell[data-dock="bottom"] .persea-quick-shell__resize {
@@ -705,16 +881,12 @@ body[data-persea-theme="rose-pine-dawn"] .persea-quick-shell {
   }
 }
 
-/* Phone-class full-screen visualViewport takeover (standalone /terminal on phones).
- * Pins strictly to visualViewport offsets so iOS keyboard and short landscape
- * heights never clip chrome or push the keybar/prompt off-screen, and covers the
- * underlying terminal toolbar so only one chrome bar is ever visible. */
+/* Phone-class full-screen visualViewport takeover (standalone /terminal on phones). */
 .persea-quick-shell[data-phone="true"],
 .persea-quick-shell[data-phone="true"][data-dock="bottom"],
 .persea-quick-shell[data-phone="true"][data-dock="top"],
 .persea-quick-shell[data-phone="true"][data-dock="left"],
-.persea-quick-shell[data-phone="true"][data-dock="right"],
-.persea-quick-shell[data-phone="true"][data-multi-tabs="true"] {
+.persea-quick-shell[data-phone="true"][data-dock="right"] {
   top: var(--persea-qs-vv-top, 0px);
   bottom: var(--persea-qs-bottom-inset, 0px);
   left: 0;
@@ -731,7 +903,7 @@ body[data-persea-theme="rose-pine-dawn"] .persea-quick-shell {
 .persea-quick-shell[data-phone="true"] .persea-quick-shell__resize,
 .persea-quick-shell[data-phone="true"] .persea-quick-shell__presets,
 .persea-quick-shell[data-phone="true"] .persea-quick-shell__docks,
-.persea-quick-shell[data-phone="true"] .persea-quick-shell__context {
+.persea-quick-shell[data-phone="true"] .persea-quick-shell__btn--layout {
   display: none;
 }
 
@@ -744,50 +916,36 @@ body[data-persea-theme="rose-pine-dawn"] .persea-quick-shell {
 .persea-quick-shell[data-phone="true"] .persea-quick-shell__header {
   flex-wrap: nowrap;
   gap: 4px;
-  min-height: 44px;
+  min-block-size: 44px;
   padding: max(3px, env(safe-area-inset-top, 0px)) max(6px, env(safe-area-inset-right, 0px)) 3px max(6px, env(safe-area-inset-left, 0px));
-}
-
-.persea-quick-shell[data-phone="true"] .persea-quick-shell__identity {
-  gap: 5px;
-  flex-wrap: nowrap;
-}
-
-.persea-quick-shell[data-phone="true"] .persea-quick-shell__actions {
-  flex-wrap: nowrap;
-  gap: 4px;
-  margin-left: auto;
 }
 
 .persea-quick-shell[data-phone="true"] .persea-quick-shell__btn {
   min-inline-size: 38px;
   min-block-size: 38px;
-  padding: 2px 8px;
+  padding: 2px 7px;
   font-size: 0.78rem;
 }
 
 .persea-quick-shell[data-phone="true"] .persea-quick-shell__btn--new,
-.persea-quick-shell[data-phone="true"] .persea-quick-shell__btn--minimize,
-.persea-quick-shell[data-phone="true"] .persea-quick-shell__btn--scrap {
+.persea-quick-shell[data-phone="true"] .persea-quick-shell__btn--minimize {
   padding: 2px 6px;
 }
 
-@container (max-width: 350px) {
+.persea-quick-shell[data-phone="true"] .persea-quick-shell__tab {
+  min-block-size: 36px;
+}
+
+.persea-quick-shell[data-phone="true"] .persea-quick-shell__tab-scrap {
+  min-inline-size: 30px;
+  min-block-size: 34px;
+}
+
+@container qs-surface (max-width: 350px) {
   .persea-quick-shell[data-phone="true"] .persea-quick-shell__btn {
     min-inline-size: 34px;
-    padding: 2px 6px;
+    padding: 2px 5px;
   }
-}
-
-.persea-quick-shell[data-phone="true"] .persea-quick-shell__realm-select {
-  min-width: 0;
-  max-width: 112px;
-  min-block-size: 38px;
-  font-size: 16px;
-}
-
-.persea-quick-shell[data-phone="true"] .persea-quick-shell__tabs-row {
-  padding: 3px max(6px, env(safe-area-inset-right, 0px)) 3px max(6px, env(safe-area-inset-left, 0px));
 }
 
 .persea-quick-shell[data-phone="true"] .persea-quick-shell__bar {
@@ -800,4 +958,166 @@ body[data-persea-theme="rose-pine-dawn"] .persea-quick-shell {
   min-width: 110px;
   max-width: none;
   font-size: 16px;
+}
+
+/* Short-drawer compaction (landscape phones with keyboard or any dock < 250px tall)
+ * and wide-desktop single-row toolbar fold: folds the inner terminal's compact tools
+ * (Paste, |||, Composer) into the Quick Shell strip so wide docks take only 34px total
+ * chrome and landscape phones with keyboards preserve >= 4 live terminal rows at N=1..N. */
+@media (pointer: fine), (pointer: none) {
+  @container qs-surface (min-width: 760px) {
+    .persea-quick-shell__header {
+      --qs-bar-h: 34px;
+      height: var(--qs-bar-h);
+      min-block-size: var(--qs-bar-h);
+      box-sizing: border-box;
+    }
+    .persea-quick-shell__pane-tools-slot {
+      display: block;
+      width: 96px;
+    }
+    .persea-quick-shell__body,
+    .persea-quick-shell__terminal-host,
+    .persea-quick-shell__pane,
+    .persea-quick-shell__pane > .persea-unified-terminal {
+      overflow: visible;
+    }
+    .persea-quick-shell__pane > .persea-unified-terminal {
+      position: relative;
+      grid-template-rows: 0 0 0 minmax(0, 1fr) auto auto auto;
+    }
+    .persea-quick-shell__pane .persea-unified-toolbar {
+      position: absolute;
+      top: -34px;
+      right: 40px;
+      left: auto;
+      z-index: 8;
+      box-sizing: border-box;
+      width: 96px;
+      height: 34px;
+      min-height: 0;
+      padding: 0;
+      border: 0;
+      background: transparent;
+      justify-content: flex-end;
+      align-items: center;
+      pointer-events: none;
+    }
+    .persea-quick-shell__pane .persea-unified-toolbar__controls {
+      pointer-events: auto;
+      margin-left: auto;
+      justify-content: flex-end;
+      gap: 4px;
+    }
+    .persea-quick-shell__pane .persea-unified-toolbar button.persea-unified-copy:not([data-select-state="selecting"]) {
+      display: none;
+    }
+    .persea-quick-shell__pane .persea-unified-toolbar button {
+      inline-size: auto;
+      min-width: 26px;
+      min-height: 26px;
+      height: 26px;
+      padding: 2px 5px;
+    }
+    .persea-quick-shell__pane .persea-unified-identity {
+      display: none;
+    }
+  }
+}
+
+.persea-quick-shell[data-short="true"] .persea-quick-shell__header {
+  min-block-size: 34px;
+  padding-top: 2px;
+  padding-bottom: 2px;
+}
+
+.persea-quick-shell[data-short="true"] .persea-quick-shell__btn,
+.persea-quick-shell[data-short="true"] .persea-quick-shell__tab {
+  min-block-size: 28px;
+}
+
+.persea-quick-shell[data-short="true"] .persea-quick-shell__tab-scrap {
+  min-block-size: 26px;
+}
+
+.persea-quick-shell[data-short="true"] .persea-quick-shell__pane .persea-unified-toolbar {
+  min-height: 28px;
+  padding: 1px 6px;
+}
+
+.persea-quick-shell[data-short="true"] .persea-quick-shell__pane .persea-unified-toolbar button {
+  min-height: 26px;
+  padding-top: 1px;
+  padding-bottom: 1px;
+}
+
+.persea-quick-shell[data-short="true"] .persea-quick-shell__pane .persea-unified-keybar {
+  padding: 2px 4px;
+  gap: 3px;
+}
+
+.persea-quick-shell[data-short="true"] .persea-quick-shell__pane .persea-unified-keybar button {
+  min-height: 30px;
+  padding: 2px 6px;
+}
+
+/* Wide short drawer (e.g. 667x375 landscape phone with keyboard, or short bottom dock):
+ * fold inner toolbar into the single 34px Quick Shell header row! */
+@container qs-surface (min-width: 560px) {
+  .persea-quick-shell[data-short="true"] .persea-quick-shell__header {
+    height: 34px;
+    min-block-size: 34px;
+    box-sizing: border-box;
+  }
+  .persea-quick-shell[data-short="true"] .persea-quick-shell__pane-tools-slot {
+    display: block;
+    width: 112px;
+  }
+  .persea-quick-shell[data-short="true"] .persea-quick-shell__body,
+  .persea-quick-shell[data-short="true"] .persea-quick-shell__terminal-host,
+  .persea-quick-shell[data-short="true"] .persea-quick-shell__pane,
+  .persea-quick-shell[data-short="true"] .persea-quick-shell__pane > .persea-unified-terminal {
+    overflow: visible;
+  }
+  .persea-quick-shell[data-short="true"] .persea-quick-shell__pane > .persea-unified-terminal {
+    position: relative;
+    grid-template-rows: 0 0 0 minmax(0, 1fr) auto auto auto;
+  }
+  .persea-quick-shell[data-short="true"] .persea-quick-shell__pane .persea-unified-toolbar {
+    position: absolute;
+    top: -34px;
+    right: 40px;
+    left: auto;
+    z-index: 8;
+    box-sizing: border-box;
+    width: 112px;
+    height: 34px;
+    min-height: 0;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    justify-content: flex-end;
+    align-items: center;
+    pointer-events: none;
+  }
+  .persea-quick-shell[data-phone="true"][data-short="true"] .persea-quick-shell__pane .persea-unified-toolbar {
+    right: 48px;
+  }
+  .persea-quick-shell[data-short="true"] .persea-quick-shell__pane .persea-unified-toolbar__controls {
+    pointer-events: auto;
+    margin-left: auto;
+    justify-content: flex-end;
+    gap: 4px;
+  }
+  .persea-quick-shell[data-short="true"] .persea-quick-shell__pane .persea-unified-identity,
+  .persea-quick-shell[data-short="true"] .persea-quick-shell__pane .persea-unified-copy:not([data-select-state="selecting"]) {
+    display: none;
+  }
+  .persea-quick-shell[data-short="true"] .persea-quick-shell__pane .persea-unified-toolbar button {
+    inline-size: auto;
+    min-width: 32px;
+    min-height: 28px;
+    height: 28px;
+    padding: 2px 6px;
+  }
 }

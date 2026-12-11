@@ -589,7 +589,18 @@ func TestBrokerSessionCreateEphemeralValidation(t *testing.T) {
 		t.Fatal("ephemeral shells must stay disabled by default until explicitly opted in")
 	}
 
-	// Explicit opt-in with defaults and with custom bounds succeeds.
+	// Explicit opt-in without ephemeral_detached_ttl_seconds defaults to persistent (0 = never auto-reap).
+	bOptInDefault, err := LoadBroker(write(t, base+`,"session_create":{"enabled":true,"ephemeral_enabled":true}}`))
+	if err != nil {
+		t.Fatalf("default ephemeral opt-in rejected: %v", err)
+	}
+	if !bOptInDefault.SessionCreate.AllowsEphemeralServer("default") ||
+		bOptInDefault.SessionCreate.EffectiveEphemeralMaxSessions() != DefaultEphemeralMaxSessions ||
+		bOptInDefault.SessionCreate.EffectiveEphemeralDetachedTTL() != 0 {
+		t.Fatalf("unexpected default ephemeral config: %+v", bOptInDefault.SessionCreate)
+	}
+
+	// Explicit opt-in with custom bounds and timed detached reaping succeeds.
 	bOptIn, err := LoadBroker(write(t, base+`,"session_create":{"enabled":true,"ephemeral_enabled":true,"ephemeral_max_sessions":6,"ephemeral_detached_ttl_seconds":120}}`))
 	if err != nil {
 		t.Fatalf("valid ephemeral session_create rejected: %v", err)

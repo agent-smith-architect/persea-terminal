@@ -53,7 +53,7 @@ func TestEphemeralShellAPICreateListScrapAndPromote(t *testing.T) {
 			return proto.Control{
 				Type: proto.ControlEphemeralListOk,
 				EphemeralServers: []proto.EphemeralServerStatus{
-					{Server: "s", Status: "ok"},
+					{Server: "s", Status: "ok", MaxSessions: 4, DetachedTTLSeconds: 0},
 				},
 				EphemeralSessions: []proto.EphemeralSessionInfo{{
 					Authority:   ephemAuth,
@@ -126,8 +126,36 @@ func TestEphemeralShellAPICreateListScrapAndPromote(t *testing.T) {
 		t.Fatalf("expected 400 for removed source_handle field, got %d body=%q", bw.Code, bw.Body.String())
 	}
 
-	// 2. GET /api/ephemeral-shells lists shells AND truthfully reports per-realm health
-	// (including error for unreachable realm "down").
+	// 2a. GET /api/ephemeral-shells with X-Persea-Ephemeral-Discover: 1 lists shells and
+	// server bounds WITHOUT minting handles into the handle store.
+	handlesBeforeDiscover := len(srv.handles.entries)
+	discReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8080/api/ephemeral-shells", nil)
+	discReq.Header.Set("X-Persea-Ephemeral-Discover", "1")
+	dw := httptest.NewRecorder()
+	h.ServeHTTP(dw, discReq)
+	_ = drain()
+	if dw.Code != http.StatusOK {
+		t.Fatalf("discover status=%d body=%q", dw.Code, dw.Body.String())
+	}
+	if len(srv.handles.entries) != handlesBeforeDiscover {
+		t.Fatalf("discovery mode must not mint handles (before=%d after=%d)", handlesBeforeDiscover, len(srv.handles.entries))
+	}
+	var discovered struct {
+		Shells []ephemeralShellView       `json:"shells"`
+		Realms []ephemeralRealmStatusView `json:"realms"`
+	}
+	if err := json.Unmarshal(dw.Body.Bytes(), &discovered); err != nil {
+		t.Fatal(err)
+	}
+	if len(discovered.Shells) != 1 || discovered.Shells[0].Handle != "" || discovered.Shells[0].ExpiresAt != 0 {
+		t.Fatalf("discovery response must omit handle and expires_at: %+v", discovered.Shells)
+	}
+	if len(discovered.Realms) != 2 || len(discovered.Realms[0].Servers) != 1 || discovered.Realms[0].Servers[0].MaxSessions != 4 {
+		t.Fatalf("discovery response must carry server max_sessions: %+v", discovered.Realms)
+	}
+
+	// 2b. GET /api/ephemeral-shells lists shells, mints fresh handles, AND truthfully reports
+	// per-realm health (including error for unreachable realm "down").
 	listReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8080/api/ephemeral-shells", nil)
 	lw := httptest.NewRecorder()
 	h.ServeHTTP(lw, listReq)

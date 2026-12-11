@@ -195,12 +195,14 @@ type ServerInventory struct {
 	UnifiedDev         *UnifiedDevLaunch `json:"unified_dev,omitempty"`
 }
 
-// EphemeralServerStatus reports the per-server health of an ephemeral_list
-// query so the UI never confuses a transient broker/tmux failure with an empty
-// server when checking whether a quick shell ended.
+// EphemeralServerStatus reports the per-server health and configured bounds of
+// an ephemeral_list query so the UI never confuses a transient broker/tmux
+// failure with an empty server and knows per-server capacity without guessing.
 type EphemeralServerStatus struct {
-	Server string `json:"server"`
-	Status string `json:"status"`
+	Server             string `json:"server"`
+	Status             string `json:"status"`
+	MaxSessions        int    `json:"max_sessions,omitempty"`
+	DetachedTTLSeconds int    `json:"detached_ttl_seconds,omitempty"`
 }
 
 // EphemeralSessionInfo describes one live broker-owned ephemeral tmux session.

@@ -37,9 +37,11 @@ func newEphemeralTestHarnessWithOptIn(t *testing.T, maxSessions, maxEphemeral in
 	cfg.SessionCreate.EphemeralEnabled = ephemeralEnabled
 	if ephemeralEnabled {
 		cfg.SessionCreate.EphemeralMaxSessions = maxEphemeral
-		cfg.SessionCreate.EphemeralDetachedTTLSeconds = int(grace / time.Second)
-		if cfg.SessionCreate.EphemeralDetachedTTLSeconds < config.MinEphemeralDetachedTTLSeconds {
-			cfg.SessionCreate.EphemeralDetachedTTLSeconds = config.MinEphemeralDetachedTTLSeconds
+		if grace > 0 {
+			cfg.SessionCreate.EphemeralDetachedTTLSeconds = int(grace / time.Second)
+			if cfg.SessionCreate.EphemeralDetachedTTLSeconds < config.MinEphemeralDetachedTTLSeconds {
+				cfg.SessionCreate.EphemeralDetachedTTLSeconds = config.MinEphemeralDetachedTTLSeconds
+			}
 		}
 	}
 	effects, err := NewUnifiedDevPaneEffects(cfg)
@@ -62,7 +64,7 @@ func newEphemeralTestHarnessWithOptIn(t *testing.T, maxSessions, maxEphemeral in
 		now:        time.Date(2026, 12, 9, 10, 0, 0, 0, time.UTC),
 	}
 	var mgr *ephemeralManager
-	if ephemeralEnabled {
+	if ephemeralEnabled && grace > 0 {
 		mgr = newEphemeralManager(grace)
 		mgr.now = func() time.Time { return h.now }
 	}
@@ -701,5 +703,99 @@ func TestEphemeralRealAttachExternalClientStaleScrapAndPostRestartAdoption(t *te
 	}
 	if !foundOpen {
 		t.Fatalf("adopted ephemeral shell must report state=open, got %+v", listedAfter.EphemeralSessions)
+	}
+}
+
+func TestEphemeralDefaultPersistentNeverReapsAndDisablingSurfacesInventory(t *testing.T) {
+	if testing.Short() {
+		t.Skip("real tmux default persistence check")
+	}
+	if newEphemeralManager(0) != nil || newEphemeralManager(-5*time.Second) != nil {
+		t.Fatal("newEphemeralManager must return nil when grace <= 0")
+	}
+	h := newEphemeralTestHarness(t, 8, 4, 0)
+	if h.server.ephemeral != nil {
+		t.Fatal("default persistent ephemeral config (TTL=0) must not construct detached reaper manager")
+	}
+
+	resp := callBrokerControl(t, func(w *lockedWriter) {
+		h.server.ephemeralCreate(w, proto.Control{Type: proto.ControlEphemeralCreate, ServerLabel: "main"})
+	})
+	if resp.Type != proto.ControlEphemeralCreateOk || resp.Ephemeral == nil {
+		t.Fatalf("ephemeral_create failed: %+v", resp)
+	}
+	auth := resp.Ephemeral.Authority
+
+	// Verify list exposes max_sessions and detached_ttl_seconds=0.
+	listed := callBrokerControl(t, func(w *lockedWriter) { h.server.ephemeralList(w) })
+	if listed.Type != proto.ControlEphemeralListOk || len(listed.EphemeralServers) != 1 ||
+		listed.EphemeralServers[0].MaxSessions != 4 || listed.EphemeralServers[0].DetachedTTLSeconds != 0 {
+		t.Fatalf("unexpected persistent ephemeral server metadata: %+v", listed.EphemeralServers)
+	}
+
+	// Real attach -> detach -> advance 30 days: MUST NOT reap!
+	clientConn, serverConn := net.Pipe()
+	attachDone := make(chan struct{})
+	historyLimit := 200
+	go func() {
+		defer close(attachDone)
+		h.server.attach(serverConn, &lockedWriter{w: serverConn}, proto.Control{
+			Type:         "attach",
+			Authority:    &auth,
+			Mode:         "control",
+			Engine:       "unified-dev",
+			HistoryLimit: &historyLimit,
+		})
+	}()
+	_ = clientConn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if _, err := proto.ReadFrame(clientConn); err != nil {
+		t.Fatalf("read initial attach frame: %v", err)
+	}
+	_ = clientConn.Close()
+	<-attachDone
+
+	h.now = h.now.Add(30 * 24 * time.Hour)
+	if reaped := h.server.reapDetachedEphemerals(); reaped != 0 {
+		t.Fatalf("persistent ephemeral shell must never reap, got %d", reaped)
+	}
+	listedAfter := callBrokerControl(t, func(w *lockedWriter) { h.server.ephemeralList(w) })
+	if len(listedAfter.EphemeralSessions) != 1 || listedAfter.EphemeralSessions[0].Authority.SessionID != auth.SessionID {
+		t.Fatalf("persistent ephemeral shell vanished after detach: %+v", listedAfter.EphemeralSessions)
+	}
+
+	// Turning ephemeral_enabled off later must surface surviving ephemeral sessions
+	// on regular inventory so operators never have stranded invisible sessions.
+	h.server.config.SessionCreate.EphemeralEnabled = false
+	invDisabled := callBrokerControl(t, func(w *lockedWriter) { h.server.inventory(w) })
+	foundSurfaced := false
+	for _, s := range invDisabled.Servers[0].Sessions {
+		if s.Authority.SessionID == auth.SessionID {
+			foundSurfaced = true
+		}
+	}
+	if !foundSurfaced {
+		t.Fatalf("disabling ephemeral_enabled must surface surviving ephemeral session %s in regular inventory, got %+v", auth.SessionID, invDisabled.Servers[0].Sessions)
+	}
+
+	// Re-enable and confirm explicit promote & scrap still work cleanly with s.ephemeral == nil.
+	h.server.config.SessionCreate.EphemeralEnabled = true
+	resp2 := callBrokerControl(t, func(w *lockedWriter) {
+		h.server.ephemeralCreate(w, proto.Control{Type: proto.ControlEphemeralCreate, ServerLabel: "main"})
+	})
+	if resp2.Type != proto.ControlEphemeralCreateOk || resp2.Ephemeral == nil {
+		t.Fatalf("second ephemeral_create failed: %+v", resp2)
+	}
+	auth2 := resp2.Ephemeral.Authority
+	scrapResp := callBrokerControl(t, func(w *lockedWriter) {
+		h.server.ephemeralScrap(w, proto.Control{Type: proto.ControlEphemeralScrap, Authority: &auth2, Force: true})
+	})
+	if scrapResp.Type != proto.ControlEphemeralScrapOk {
+		t.Fatalf("scrap with persistent config failed: %+v", scrapResp)
+	}
+	promResp := callBrokerControl(t, func(w *lockedWriter) {
+		h.server.ephemeralPromote(w, proto.Control{Type: proto.ControlEphemeralPromote, Authority: &auth, Name: "kept-forever"})
+	})
+	if promResp.Type != proto.ControlEphemeralPromoteOk {
+		t.Fatalf("promote with persistent config failed: %+v", promResp)
 	}
 }

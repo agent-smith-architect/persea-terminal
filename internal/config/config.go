@@ -51,7 +51,7 @@ const DefaultSessionNamePattern = `^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$`
 const (
 	DefaultEphemeralMaxSessions        = 4
 	MaxEphemeralMaxSessions            = 32
-	DefaultEphemeralDetachedTTLSeconds = 300
+	DefaultEphemeralDetachedTTLSeconds = 0
 	MinEphemeralDetachedTTLSeconds     = 10
 	MaxEphemeralDetachedTTLSeconds     = 86400
 )
@@ -144,6 +144,8 @@ func (s *SessionCreate) EffectiveEphemeralMaxSessions() int {
 
 // EffectiveEphemeralDetachedTTL returns how long a detached ephemeral shell
 // survives with zero active attachments before the broker reaps it.
+// Zero (the default) disables automatic detached reaping so ephemeral shells
+// persist until explicitly scrapped, exited, or promoted.
 func (s *SessionCreate) EffectiveEphemeralDetachedTTL() time.Duration {
 	if s == nil || s.EphemeralDetachedTTLSeconds <= 0 {
 		return time.Duration(DefaultEphemeralDetachedTTLSeconds) * time.Second

@@ -15,14 +15,13 @@ export type EphemeralAuthority = Readonly<{
   session_created: number;
 }>;
 
-export type EphemeralShellRecord = Readonly<{
+export type EphemeralShellSummary = Readonly<{
   realm: string;
   server: string;
   name: string;
   sessionId: string;
   authority: EphemeralAuthority;
   draftScope: string;
-  handle: string;
   panePath?: string;
   panePathLossy?: true;
   paneCommand?: string;
@@ -30,12 +29,18 @@ export type EphemeralShellRecord = Readonly<{
   createdAt?: number;
   canStageImages?: true;
   unified?: UnifiedSessionProjection;
+}>;
+
+export type EphemeralShellRecord = EphemeralShellSummary & Readonly<{
+  handle: string;
   expiresAt: number;
 }>;
 
 export type EphemeralServerStatus = Readonly<{
   label: string;
   status: string;
+  maxSessions?: number;
+  detachedTtlSeconds?: number;
 }>;
 
 export type EphemeralRealmStatus = Readonly<{
@@ -43,6 +48,12 @@ export type EphemeralRealmStatus = Readonly<{
   displayName?: string;
   status: string;
   servers: readonly EphemeralServerStatus[];
+}>;
+
+export type EphemeralDiscoveryResult = Readonly<{
+  shells: readonly EphemeralShellSummary[];
+  realms: readonly EphemeralRealmStatus[];
+  imageUpload: boolean;
 }>;
 
 export type EphemeralListResult = Readonly<{
@@ -55,6 +66,7 @@ export type EphemeralTarget = Readonly<{
   realm: string;
   displayName: string;
   server: string;
+  maxSessions?: number;
 }>;
 
 export type EphemeralCreateOutcome =
@@ -157,7 +169,7 @@ export function ephemeralDraftScope(auth: EphemeralAuthority): string {
   ]);
 }
 
-export function parseEphemeralShellRecord(raw: unknown): EphemeralShellRecord | undefined {
+export function parseEphemeralShellSummary(raw: unknown): EphemeralShellSummary | undefined {
   const obj = asObject(raw);
   if (!obj) return undefined;
   const authority = parseEphemeralAuthority(obj.authority);
@@ -165,9 +177,7 @@ export function parseEphemeralShellRecord(raw: unknown): EphemeralShellRecord | 
   const server = asNonEmptyString(obj.server);
   const name = asNonEmptyString(obj.name);
   const sessionId = asNonEmptyString(obj.session_id);
-  const handle = asNonEmptyString(obj.handle);
-  const expiresAt = asSafeInt(obj.expires_at, 1) ?? (Date.now() + 60_000);
-  if (!authority || !realm || !server || !name || !sessionId || !handle) return undefined;
+  if (!authority || !realm || !server || !name || !sessionId) return undefined;
   if (authority.realm !== realm || authority.server !== server || authority.session_id !== sessionId) return undefined;
   const panePath = typeof obj.pane_path === "string" && obj.pane_path.length > 0 ? obj.pane_path : undefined;
   const paneCommand = typeof obj.pane_command === "string" && obj.pane_command.length > 0 ? obj.pane_command : undefined;
@@ -180,7 +190,6 @@ export function parseEphemeralShellRecord(raw: unknown): EphemeralShellRecord | 
     sessionId,
     authority,
     draftScope: ephemeralDraftScope(authority),
-    handle,
     ...(panePath ? { panePath } : {}),
     ...(obj.pane_path_lossy === true ? { panePathLossy: true as const } : {}),
     ...(paneCommand ? { paneCommand } : {}),
@@ -188,6 +197,20 @@ export function parseEphemeralShellRecord(raw: unknown): EphemeralShellRecord | 
     ...(createdAt !== undefined ? { createdAt } : {}),
     ...(obj.can_stage_images === true ? { canStageImages: true as const } : {}),
     ...(unified ? { unified } : {}),
+  });
+}
+
+export function parseEphemeralShellRecord(raw: unknown): EphemeralShellRecord | undefined {
+  const summary = parseEphemeralShellSummary(raw);
+  if (!summary) return undefined;
+  const obj = asObject(raw);
+  if (!obj) return undefined;
+  const handle = asNonEmptyString(obj.handle);
+  if (!handle) return undefined;
+  const expiresAt = asSafeInt(obj.expires_at, 1) ?? (Date.now() + 60_000);
+  return Object.freeze({
+    ...summary,
+    handle,
     expiresAt,
   });
 }
@@ -208,8 +231,15 @@ function parseRealmStatuses(raw: unknown): readonly EphemeralRealmStatus[] {
         const srvObj = asObject(srvItem);
         const label = asNonEmptyString(srvObj?.label);
         const srvStatus = asNonEmptyString(srvObj?.status);
+        const maxSessions = asSafeInt(srvObj?.max_sessions, 1);
+        const detachedTtlSeconds = asSafeInt(srvObj?.detached_ttl_seconds, 0);
         if (label && srvStatus) {
-          servers.push(Object.freeze({ label, status: srvStatus }));
+          servers.push(Object.freeze({
+            label,
+            status: srvStatus,
+            ...(maxSessions !== undefined ? { maxSessions } : {}),
+            ...(detachedTtlSeconds !== undefined ? { detachedTtlSeconds } : {}),
+          }));
         }
       }
     }
@@ -233,6 +263,32 @@ async function readErrorPayload(response: Response): Promise<{ code: string; com
     }
   } catch { /* fall through */ }
   return { code: response.status === 503 ? "broker_unavailable" : "request_failed", command: "" };
+}
+
+export async function discoverEphemeralShells(
+  fetcher: FetchLike = boundedFetch,
+  signal?: AbortSignal,
+): Promise<EphemeralDiscoveryResult> {
+  const response = await fetcher("/api/ephemeral-shells", {
+    method: "GET",
+    cache: "no-store",
+    credentials: "same-origin",
+    headers: { "X-Persea-Ephemeral-Discover": "1" },
+    ...(signal ? { signal } : {}),
+  });
+  if (!response.ok) throw new Error(`ephemeral discovery failed (${response.status})`);
+  const body = asObject(await response.json());
+  if (!body || !Array.isArray(body.shells)) throw new Error("malformed ephemeral discovery response");
+  const shells: EphemeralShellSummary[] = [];
+  for (const item of body.shells) {
+    const parsed = parseEphemeralShellSummary(item);
+    if (parsed) shells.push(parsed);
+  }
+  return Object.freeze({
+    shells: Object.freeze(shells),
+    realms: parseRealmStatuses(body.realms),
+    imageUpload: body.image_upload === true,
+  });
 }
 
 export async function listEphemeralShells(
@@ -261,13 +317,13 @@ export async function listEphemeralShells(
 }
 
 /**
- * Evaluates whether a listEphemeralShells response proved healthy server state
+ * Evaluates whether a discovery or list response proved healthy server state
  * for (targetRealm, targetServer). Any unreachable realm, missing realm/server
  * entry, or server error fails closed as "error" so a transient fault never
  * falsely proves `session_gone`.
  */
 export function ephemeralServerStatus(
-  listed: EphemeralListResult,
+  listed: EphemeralDiscoveryResult | EphemeralListResult,
   targetRealm: string,
   targetServer: string,
 ): "ok" | "no_server" | "error" {
@@ -300,7 +356,7 @@ export function extractEphemeralTargetsFromInventory(
 }
 
 export function extractEphemeralTargetsFromList(
-  listed: EphemeralListResult,
+  listed: EphemeralDiscoveryResult | EphemeralListResult,
 ): readonly EphemeralTarget[] {
   const targets: EphemeralTarget[] = [];
   for (const realm of listed.realms) {
@@ -311,6 +367,7 @@ export function extractEphemeralTargetsFromList(
           realm: realm.name,
           displayName: realm.displayName ?? realm.name,
           server: server.label,
+          ...(server.maxSessions !== undefined ? { maxSessions: server.maxSessions } : {}),
         }));
       }
     }
@@ -353,7 +410,7 @@ export async function createEphemeralShell(
 }
 
 export async function adoptEphemeralShell(
-  shell: EphemeralShellRecord,
+  shell: EphemeralShellSummary,
   historyRows: number,
   fetcher: FetchLike = boundedFetch,
   signal?: AbortSignal,
@@ -568,7 +625,7 @@ export function ephemeralErrorMessage(code: string, action?: EphemeralErrorActio
       }
       return "Quick shell limit reached — scrap or keep an existing quick shell first.";
     case "slots_exhausted":
-      return "This realm has reached its unified terminal slot limit — close an existing terminal first.";
+      return "This realm has reached its unified terminal slot limit — scrap an unused quick shell or close an existing terminal first.";
     case "no_server":
       return "No tmux server is running for this realm.";
     case "server_unavailable":

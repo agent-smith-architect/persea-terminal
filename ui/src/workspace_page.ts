@@ -5490,7 +5490,7 @@ export class WorkspacePage {
     }
     if (targets.length > 0 && !this.quickShellProbed) {
       this.quickShellProbed = true;
-      void this.ensureQuickShellDrawer()?.probeResumable();
+      void this.ensureQuickShellDrawer()?.refreshDiscovery();
     }
   }
 
