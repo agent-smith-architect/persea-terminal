@@ -1,0 +1,451 @@
+import { leaf, split, type WorkspaceNode } from "../src/workspace_model";
+import {
+  WorkspaceAPI,
+  WorkspaceAPIError,
+  validateWorkspaceDescription,
+  validateWorkspaceTags,
+  type WorkspaceRecord,
+  type WorkspaceUpdateOptions,
+} from "../src/workspace_api";
+import {
+  DEFAULT_RETRY_DELAYS_MS,
+  WorkspaceSaveQueue,
+  mergeForwardRevision,
+  snapshotOfRecord,
+  type WorkspaceSaveQueueState,
+  type WorkspaceSnapshot,
+} from "../src/workspace_save_queue";
+
+function fail(message: string): never {
+  throw new Error(message);
+}
+
+function assert(condition: unknown, label: string): asserts condition {
+  if (!condition) fail(label);
+}
+
+function equal<T>(actual: T, expected: T, label: string): void {
+  if (JSON.stringify(actual) !== JSON.stringify(expected)) {
+    fail(`${label}: expected ${JSON.stringify(expected)}, got ${JSON.stringify(actual)}`);
+  }
+}
+
+type ScheduledTimer = { id: number; at: number; fn: () => void; cleared: boolean };
+
+class FakeClock {
+  nowMs = 1_000;
+  private nextId = 1;
+  readonly timers: ScheduledTimer[] = [];
+
+  setTimeout = (fn: () => void, ms: number): ReturnType<typeof setTimeout> => {
+    const entry: ScheduledTimer = { id: this.nextId++, at: this.nowMs + ms, fn, cleared: false };
+    this.timers.push(entry);
+    return entry.id as unknown as ReturnType<typeof setTimeout>;
+  };
+
+  clearTimeout = (raw: ReturnType<typeof setTimeout>): void => {
+    const id = raw as unknown as number;
+    const entry = this.timers.find((t) => t.id === id);
+    if (entry) entry.cleared = true;
+  };
+
+  advance(ms: number): void {
+    const target = this.nowMs + ms;
+    for (;;) {
+      const next = this.timers
+        .filter((t) => !t.cleared && t.at <= target)
+        .sort((a, b) => a.at - b.at || a.id - b.id)[0];
+      if (!next) break;
+      next.cleared = true;
+      this.nowMs = next.at;
+      next.fn();
+    }
+    this.nowMs = target;
+  }
+}
+
+async function flushMicrotasks(): Promise<void> {
+  for (let i = 0; i < 6; i += 1) {
+    await Promise.resolve();
+  }
+}
+
+function makeRecord(overrides: Partial<WorkspaceRecord> & { workspaceId?: string; name?: string; revision?: number; tree?: WorkspaceNode } = {}): WorkspaceRecord {
+  const name = overrides.name ?? "Ops";
+  return Object.freeze({
+    workspaceId: overrides.workspaceId ?? "0123456789abcdef0123456789abcdef",
+    name,
+    normalizedName: overrides.normalizedName ?? name.toLowerCase(),
+    ...(overrides.description !== undefined ? { description: overrides.description } : {}),
+    ...(overrides.tags !== undefined ? { tags: Object.freeze([...overrides.tags]) } : {}),
+    revision: overrides.revision ?? 1,
+    createdAt: overrides.createdAt ?? "2026-12-01T00:00:00Z",
+    updatedAt: overrides.updatedAt ?? "2026-12-01T00:00:00Z",
+    tree: overrides.tree ?? leaf({ realm: "local", server: "default", name: "ws01" }),
+  });
+}
+
+function makeSnap(name: string, tree: WorkspaceNode, description = "", tags: readonly string[] = []): WorkspaceSnapshot {
+  return Object.freeze({ name, description, tags: Object.freeze([...tags]), tree });
+}
+
+const s1 = leaf({ realm: "local", server: "default", name: "ws01" });
+const s2 = leaf({ realm: "local", server: "default", name: "ws02" });
+const s3 = leaf({ realm: "local", server: "default", name: "ws03" });
+const tree2 = split("row", [s1, s2]);
+const tree3 = split("row", [s1, s2, s3]);
+
+async function run(): Promise<void> {
+  // 1. Exported validators agree with server constraints.
+  {
+    equal(validateWorkspaceDescription("  hello world  "), { ok: true, value: "hello world" }, "trimmed description");
+    equal(validateWorkspaceDescription("a".repeat(513)).ok, false, "over-length description rejected");
+    equal(validateWorkspaceDescription("bad\u0007bell").ok, false, "control character rejected");
+    equal(validateWorkspaceDescription("bad\u200bzero").ok, false, "format character rejected");
+    equal(validateWorkspaceTags("Ops, backend, ops, deploy-1"), { ok: true, value: ["ops", "backend", "deploy-1"] }, "tags normalized and deduped");
+    equal(validateWorkspaceTags("bad tag!").ok, false, "invalid tag syntax rejected");
+    equal(validateWorkspaceTags(Array.from({ length: 17 }, (_, i) => `t${i}`).join(",")).ok, false, "over-cap tags rejected");
+  }
+
+  // 2. Unreadable 409 response in WorkspaceAPI is classified as "conflict", NEVER "unavailable".
+  {
+    const api = new WorkspaceAPI(async (input) => {
+      if (String(input).includes("/api/csrf")) return new Response("", { status: 204 });
+      return new Response("not-json-body", { status: 409, headers: { "Content-Type": "text/plain" } });
+    });
+    const prevDoc = (globalThis as { document?: unknown }).document;
+    (globalThis as { document?: unknown }).document = { cookie: "__Host-persea-terminal-csrf=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" };
+    try {
+      let caught: unknown;
+      try {
+        await api.update({ workspaceId: "0123456789abcdef0123456789abcdef", revision: 1 }, "Ops", s1);
+      } catch (err) {
+        caught = err;
+      }
+      assert(caught instanceof WorkspaceAPIError, "expected WorkspaceAPIError");
+      equal(caught.code, "conflict", "unreadable 409 must report conflict, never unavailable");
+      equal(caught.status, 409, "unreadable 409 status");
+      equal(caught.current, undefined, "unreadable 409 carries undefined current");
+    } finally {
+      (globalThis as { document?: unknown }).document = prevDoc;
+    }
+  }
+
+  // 3. Coalescing: N rapid edits produce at most 2 PUTs, never aborting in-flight PUT, monotonic If-Match.
+  {
+    const clock = new FakeClock();
+    const calls: Array<{ revision: number; name: string; desc: string; keepalive?: boolean; resolve: (r: WorkspaceRecord) => void }> = [];
+    const acks: number[] = [];
+    const q = new WorkspaceSaveQueue(makeRecord({ revision: 1, tree: s1 }), {
+      now: () => clock.nowMs,
+      setTimeout: clock.setTimeout,
+      clearTimeout: clock.clearTimeout,
+      update: (rec, name, _tree, meta, opts) => new Promise((resolve) => {
+        calls.push({ revision: rec.revision, name, desc: meta.description ?? "", keepalive: opts?.keepalive, resolve });
+      }),
+      onAck: (rec) => acks.push(rec.revision),
+    });
+
+    q.set(makeSnap("Ops", tree2, "d1"), 250);
+    equal(q.state.kind, "pending", "pending before debounce");
+    clock.advance(250);
+    equal(calls.length, 1, "first PUT dispatched after 250ms");
+    equal(calls[0]!.revision, 1, "first PUT uses rev=1");
+    equal(q.state.kind, "saving", "saving while PUT in flight");
+
+    // 5 rapid edits while PUT #1 is in flight -> MUST NOT dispatch a second concurrent PUT!
+    q.set(makeSnap("Ops", tree3, "d2"), 250);
+    q.set(makeSnap("Ops", tree3, "d3"), 250);
+    q.set(makeSnap("Ops", tree3, "d4"), 250);
+    q.set(makeSnap("Ops", tree3, "d5"), 250);
+    q.set(makeSnap("Ops", tree3, "final"), 250);
+    clock.advance(500);
+    equal(calls.length, 1, "at most 1 PUT in flight at a time");
+
+    // Resolve PUT #1 -> immediately coalesces remaining edits into 1 follow-up PUT with rev=2!
+    calls[0]!.resolve(makeRecord({ revision: 2, tree: tree2, description: "d1" }));
+    await flushMicrotasks();
+    equal(calls.length, 2, "N rapid edits coalesce into at most 2 PUTs");
+    equal(calls[1]!.revision, 2, "follow-up PUT uses newly acked revision");
+    equal(calls[1]!.desc, "final", "follow-up PUT sends latest desired snapshot");
+
+    calls[1]!.resolve(makeRecord({ revision: 3, tree: tree3, description: "final" }));
+    await flushMicrotasks();
+    equal(q.state.kind, "saved", "saved after follow-up PUT");
+    equal(q.revision, 3, "ack revision updated to 3");
+    equal(acks, [2, 3], "both acks observed");
+    equal(q.isIdle(), true, "queue is idle");
+  }
+
+  // 4. Version-based completion prevents endless save loop even when server normalizes returned tree/metadata.
+  {
+    const clock = new FakeClock();
+    let callCount = 0;
+    const q = new WorkspaceSaveQueue(makeRecord({ revision: 1, tree: s1 }), {
+      now: () => clock.nowMs,
+      setTimeout: clock.setTimeout,
+      clearTimeout: clock.clearTimeout,
+      update: async () => {
+        callCount += 1;
+        return makeRecord({ revision: 2, tree: tree2, description: "server-normalized" });
+      },
+    });
+    q.set(makeSnap("Ops", tree2, "client-desc"), 0);
+    await flushMicrotasks();
+    equal(callCount, 1, "must NOT re-PUT when server normalizes response");
+    equal(q.state.kind, "saved", "settled as saved");
+  }
+
+  // 5. Own timed-out write: retry gets 409 with same content -> adopted cleanly as ack (NO conflict)!
+  {
+    const clock = new FakeClock();
+    let attempt = 0;
+    const states: string[] = [];
+    const ackedRevs: number[] = [];
+    const q = new WorkspaceSaveQueue(makeRecord({ revision: 4, tree: s1 }), {
+      now: () => clock.nowMs,
+      setTimeout: clock.setTimeout,
+      clearTimeout: clock.clearTimeout,
+      update: async () => {
+        attempt += 1;
+        if (attempt === 1) throw new Error("request timed out");
+        throw new WorkspaceAPIError("conflict", 409, makeRecord({ revision: 5, tree: tree2, description: "saved-before-timeout" }));
+      },
+      onStateChange: (s) => states.push(s.kind),
+      onAck: (rec) => ackedRevs.push(rec.revision),
+    });
+
+    q.set(makeSnap("Ops", tree2, "saved-before-timeout"), 0);
+    await flushMicrotasks();
+    equal(q.state.kind, "retrying", "timeout enters retrying");
+    clock.advance(DEFAULT_RETRY_DELAYS_MS[0]!);
+    await flushMicrotasks();
+    equal(attempt, 2, "retried once");
+    equal(q.state.kind, "saved", "same-content 409 must adopt server record without entering conflict");
+    equal(q.revision, 5, "revision adopted from 409 body");
+    equal(ackedRevs, [5], "onAck called for adopted timed-out write");
+    equal(states.includes("conflict"), false, "never entered conflict state");
+  }
+
+  // 6. True remote 409 (same workspace, different content) pauses with zero automatic retries;
+  //    Keep mine sends 1 PUT with their revision; Use theirs adopts their snapshot.
+  {
+    const clock = new FakeClock();
+    const revisions: number[] = [];
+    const remoteRec = makeRecord({ revision: 7, name: "Ops", tree: tree3, description: "remote" });
+    let phase = 0;
+    const q = new WorkspaceSaveQueue(makeRecord({ revision: 6, tree: s1 }), {
+      now: () => clock.nowMs,
+      setTimeout: clock.setTimeout,
+      clearTimeout: clock.clearTimeout,
+      update: async (rec, name, tree, meta) => {
+        revisions.push(rec.revision);
+        phase += 1;
+        if (phase === 1) throw new WorkspaceAPIError("conflict", 409, remoteRec);
+        return makeRecord({ revision: rec.revision + 1, name, tree, description: meta.description });
+      },
+    });
+
+    q.set(makeSnap("Ops", tree2, "mine"), 0);
+    await flushMicrotasks();
+    assert(q.state.kind === "conflict", "entered conflict state");
+    equal(q.state.current?.revision, 7, "conflict carries remote revision");
+    clock.advance(60_000);
+    await flushMicrotasks();
+    equal(revisions, [6], "409 conflict must NEVER auto-retry");
+
+    // Keep mine sends 1 PUT with If-Match=7!
+    q.resolveKeepMine();
+    await flushMicrotasks();
+    equal(revisions, [6, 7], "Keep mine must send PUT with server's latest revision");
+    equal(q.state.kind, "saved", "Keep mine saved cleanly");
+    equal(q.revision, 8, "revision advanced to 8");
+
+    // Use theirs adopts remote record cleanly.
+    const newerRemote = makeRecord({ revision: 9, name: "Ops Remote", tree: s1 });
+    q.resolveUseTheirs(newerRemote);
+    equal(q.revision, 9, "Use theirs updates revision");
+    equal(q.desiredSnapshot.name, "Ops Remote", "Use theirs updates desired snapshot");
+    equal(q.state.kind, "saved", "Use theirs settles saved");
+  }
+
+  // 7. 409 with unreadable body enters conflict(undefined) and never auto-retries.
+  {
+    const clock = new FakeClock();
+    let calls = 0;
+    const q = new WorkspaceSaveQueue(makeRecord({ revision: 1, tree: s1 }), {
+      now: () => clock.nowMs,
+      setTimeout: clock.setTimeout,
+      clearTimeout: clock.clearTimeout,
+      update: async () => {
+        calls += 1;
+        throw new WorkspaceAPIError("conflict", 409);
+      },
+    });
+    q.set(makeSnap("Ops", tree2), 0);
+    await flushMicrotasks();
+    assert(q.state.kind === "conflict", "unreadable 409 enters conflict");
+    equal(q.state.current, undefined, "unreadable 409 has undefined current");
+    clock.advance(60_000);
+    await flushMicrotasks();
+    equal(calls, 1, "unreadable 409 must never auto-retry");
+  }
+
+  // 8. Name-taken 409 (other workspaceId): reverts name to ack.name, notifies callback, and STILL saves layout!
+  {
+    const clock = new FakeClock();
+    const sent: Array<{ name: string; tree: WorkspaceNode }> = [];
+    const nameCollisions: Array<{ taken: string; restored: string }> = [];
+    const otherOwner = makeRecord({ workspaceId: "fedcba9876543210fedcba9876543210", name: "Other", revision: 3 });
+    const q = new WorkspaceSaveQueue(makeRecord({ revision: 2, name: "Ops", tree: s1 }), {
+      now: () => clock.nowMs,
+      setTimeout: clock.setTimeout,
+      clearTimeout: clock.clearTimeout,
+      update: async (rec, name, tree) => {
+        sent.push({ name, tree });
+        if (name === "Other") throw new WorkspaceAPIError("conflict", 409, otherOwner);
+        return makeRecord({ revision: rec.revision + 1, name, tree });
+      },
+      onNameTaken: (taken, restored) => nameCollisions.push({ taken, restored }),
+    });
+
+    q.set(makeSnap("Other", tree2), 0);
+    await flushMicrotasks();
+    equal(nameCollisions, [{ taken: "Other", restored: "Ops" }], "name collision callback fired");
+    equal(sent.length, 2, "must re-pump layout change under restored name");
+    equal(sent[1]!.name, "Ops", "second PUT uses restored name");
+    equal(q.state.kind, "saved", "layout change saved despite name collision");
+    equal(q.revision, 3, "revision advanced");
+  }
+
+  // 9. Retry backoff (1→2→4→8→16→30s), pause while hidden, resume immediately on visible/online.
+  {
+    const clock = new FakeClock();
+    let hidden = false;
+    let calls = 0;
+    const recordedDelays: number[] = [];
+    const q = new WorkspaceSaveQueue(makeRecord({ revision: 1, tree: s1 }), {
+      now: () => clock.nowMs,
+      setTimeout: clock.setTimeout,
+      clearTimeout: clock.clearTimeout,
+      isHidden: () => hidden,
+      update: async () => {
+        calls += 1;
+        if (calls <= 4) throw new WorkspaceAPIError("rate_limited", 429);
+        return makeRecord({ revision: 2, tree: tree2 });
+      },
+      onStateChange: (s) => {
+        if (s.kind === "retrying") recordedDelays.push(s.nextDelayMs);
+      },
+    });
+
+    q.set(makeSnap("Ops", tree2), 0);
+    await flushMicrotasks();
+    equal(recordedDelays, [1000], "first retry delay 1s");
+    clock.advance(1000);
+    await flushMicrotasks();
+    equal(recordedDelays, [1000, 2000], "second retry delay 2s");
+
+    // Page becomes hidden -> retry pauses!
+    hidden = true;
+    q.setPageHidden(true);
+    clock.advance(60_000);
+    await flushMicrotasks();
+    equal(calls, 2, "retry timer must pause while page is hidden");
+
+    // Page becomes visible -> resumes immediately!
+    hidden = false;
+    q.setPageHidden(false);
+    await flushMicrotasks();
+    equal(calls, 3, "resumed on visible");
+
+    // Online event resumes immediately without waiting for timer!
+    q.onOnline();
+    await flushMicrotasks();
+    equal(calls, 4, "resumed on online");
+    q.retryNow();
+    await flushMicrotasks();
+    equal(calls, 5, "manual retryNow dispatched");
+    equal(q.state.kind, "saved", "eventually saved");
+  }
+
+  // 10. Forward-only revision guard never allows revisions to move backwards.
+  {
+    const r5 = makeRecord({ revision: 5, name: "Ops5", tree: tree2 });
+    const r4 = makeRecord({ revision: 4, name: "Ops4", tree: s1 });
+    const r6 = makeRecord({ revision: 6, name: "Ops6", tree: tree3 });
+    equal(mergeForwardRevision(r5, r4).revision, 5, "mergeForwardRevision refuses downgrade");
+    equal(mergeForwardRevision(r5, r6).revision, 6, "mergeForwardRevision accepts upgrade");
+
+    const q = new WorkspaceSaveQueue(r5, { update: async () => r6 });
+    equal(q.observeAuthoritative(r4), false, "older revision ignored");
+    equal(q.revision, 5, "revision stayed 5");
+    equal(q.observeAuthoritative(r6), true, "newer revision adopted");
+    equal(q.revision, 6, "revision upgraded to 6");
+    equal(q.desiredSnapshot.name, "Ops6", "desired updated when idle");
+    equal(snapshotOfRecord(r6).name, "Ops6", "snapshotOfRecord extracts name");
+  }
+
+  // 11. Pagehide flush({ keepalive: true }) dispatches synchronously with keepalive: true and never aborts on dispose().
+  {
+    const clock = new FakeClock();
+    const keepalives: Array<boolean | undefined> = [];
+    const q = new WorkspaceSaveQueue(makeRecord({ revision: 1, tree: s1 }), {
+      now: () => clock.nowMs,
+      setTimeout: clock.setTimeout,
+      clearTimeout: clock.clearTimeout,
+      update: async (_rec, _name, _tree, _meta, opts?: WorkspaceUpdateOptions) => {
+        keepalives.push(opts?.keepalive);
+        return makeRecord({ revision: 2, tree: tree2 });
+      },
+    });
+    q.set(makeSnap("Ops", tree2), 800);
+    equal(keepalives.length, 0, "debounced before flush");
+    q.flush({ keepalive: true });
+    equal(keepalives, [true], "flush({ keepalive: true }) must dispatch synchronously");
+    q.dispose();
+    await flushMicrotasks();
+    equal(q.revision, 2, "dispose() must not abort an in-flight PUT");
+  }
+
+  // 12. 400/404/507 map to explicit non-retrying failed states; resumeWith recovers from refused.
+  {
+    const clock = new FakeClock();
+    let mode: "invalid" | "not_found" | "capacity" | "ok" = "invalid";
+    const states: WorkspaceSaveQueueState[] = [];
+    const q = new WorkspaceSaveQueue(makeRecord({ revision: 1, tree: s1 }), {
+      now: () => clock.nowMs,
+      setTimeout: clock.setTimeout,
+      clearTimeout: clock.clearTimeout,
+      update: async (rec, name, tree) => {
+        if (mode === "invalid") throw new WorkspaceAPIError("invalid", 400);
+        if (mode === "not_found") throw new WorkspaceAPIError("not_found", 404);
+        if (mode === "capacity") throw new WorkspaceAPIError("capacity", 507);
+        return makeRecord({ revision: rec.revision + 1, name, tree });
+      },
+      onStateChange: (s) => states.push(s),
+    });
+    q.set(makeSnap("Ops", tree2), 0);
+    await flushMicrotasks();
+    equal(q.state, { kind: "failed", reason: "refused" }, "400 maps to failed/refused");
+
+    mode = "ok";
+    q.resumeWith(makeSnap("Ops", tree3), 0);
+    await flushMicrotasks();
+    equal(q.state.kind, "saved", "resumeWith recovers from refused");
+    equal(q.revision, 2, "recovered save incremented revision");
+
+    mode = "not_found";
+    q.set(makeSnap("Ops", s1), 0);
+    await flushMicrotasks();
+    equal(q.state, { kind: "failed", reason: "deleted" }, "404 maps to failed/deleted");
+    assert(states.length > 0, "state transitions observed");
+  }
+
+  console.log("workspace save queue unit tests: PASS");
+}
+
+void run().catch((err) => {
+  console.error(err);
+  throw err;
+});

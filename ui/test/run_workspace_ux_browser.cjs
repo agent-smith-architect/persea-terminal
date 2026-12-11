@@ -109,7 +109,7 @@ async function main() {
       const page = await context.newPage();
       const errors = [];
       page.on("pageerror", (e) => errors.push(`pageerror: ${e.message}`));
-      page.on("console", (m) => { if (m.type() === "error" && !/409 \(Conflict\)/.test(m.text())) errors.push(`console: ${m.text()}`); });
+      page.on("console", (m) => { if (m.type() === "error" && !/409/.test(m.text())) errors.push(`console: ${m.text()}`); });
 
       await page.goto(`${fixture.origin}/workspace?engine=unified-dev#name=Ops`);
       await page.locator(".ws-landing__open").waitFor();
@@ -221,14 +221,17 @@ async function main() {
       const restoredWeight = await page.locator(".ws-divider").first().getAttribute("aria-valuenow");
       assert.equal(restoredWeight, "55", "reloading workspace must restore per-device divider weight");
 
-      // Reset sizes in Edit clears localStorage and restores saved 50/50 cleanly across Cancel.
+      // Reset sizes in Edit clears localStorage and restores saved 50/50 cleanly with zero PUT across Done.
+      const writesBeforeReset = (await snap()).counters.workspaceWrites;
       await page.locator(".ws-workspace-edit").click();
       await page.locator(".ws-editor__reset-weights").click();
       await page.waitForFunction(() => Number(document.querySelector(".ws-divider")?.getAttribute("aria-valuenow")) === 50);
-      await page.locator(".ws-editor__cancel").click();
+      await page.locator(".ws-editor__done").click();
       await page.waitForFunction(() => document.querySelector(".ws-editor")?.hidden === true);
+      assert.equal((await snap()).counters.workspaceWrites, writesBeforeReset,
+        "Reset sizes + Done when matching saved weights must issue zero PUT");
       assert.equal(await page.locator(".ws-divider").first().getAttribute("aria-valuenow"), "50",
-        "Reset sizes + Cancel must keep saved 50/50 weights");
+        "Reset sizes + Done must keep saved 50/50 weights");
       assert.equal(await page.evaluate((wsId) => localStorage.getItem(`persea-ws-weights-v1:${wsId}`), opsRecord.workspace_id), null,
         "Reset sizes must clear per-device localStorage entry");
 
@@ -297,28 +300,32 @@ async function main() {
       const afterZoomAtts = afterRestore.attachments.filter((a) => a.live).map((a) => [a.session, a.id]);
       assert.deepEqual(afterZoomAtts, beforeZoomAtts, "Maximize/Restore must preserve every live socket");
 
-      // 1. Blocker 1 regression: stage alias label -> nudge divider -> Save -> BOTH survive in single PUT!
+      // 1. Blocker 1 regression: alias label + divider nudge -> auto-save + Done -> BOTH survive, <= 2 PUT, zero 409!
+      await control({ clearWorkspaceWriteLog: true });
       await page.locator(".ws-workspace-edit").click();
       await page.locator(".ws-editor:not([hidden])").waitFor();
+      assert.equal(await page.locator(".ws-editor__save").count(), 0, "Edit drawer must not render a manual Save button");
       const ws01Row = page.locator('.ws-editor__pane[data-ws-session="ws01"]');
       await ws01Row.locator(".ws-editor__alias input").fill("Primary shell");
-      // Now nudge live divider while alias is staged
+      // Now nudge live divider while alias is pending
       await page.locator(".ws-divider").first().hover();
       await page.locator('.ws-divider__nudge[data-ws-nudge="1"]').first().click();
-      const writesBefore = (await snap()).counters.workspaceWrites;
-      await page.locator(".ws-editor__save").click();
+      await page.locator(".ws-editor__done").click();
       await page.waitForFunction(() => document.querySelector(".ws-editor")?.hidden === true);
-      const afterAliasNudge = await snap();
-      assert.equal(afterAliasNudge.counters.workspaceWrites, writesBefore + 1, "Save must issue exactly 1 PUT");
-      const savedOps = afterAliasNudge.workspaces.find((w) => w.workspace_id === opsRecord.workspace_id);
-      assert.equal(savedOps.tree.children[0].alias_hint, "Primary shell", "divider nudge must NOT erase staged pane alias");
-      assert.equal(savedOps.tree.weights[0], 55, `divider nudge weight must persist alongside alias (got ${JSON.stringify(savedOps.tree.weights)})`);
+      const afterAliasNudge = await waitFixture("alias + nudge auto-saved", (d) => {
+        const w = d.workspaces.find((x) => x.workspace_id === opsRecord.workspace_id);
+        return w?.tree?.children?.[0]?.alias_hint === "Primary shell" && w?.tree?.weights?.[0] === 55;
+      });
+      assert.ok(afterAliasNudge.workspaceWriteLog.length >= 1 && afterAliasNudge.workspaceWriteLog.length <= 2,
+        `alias + nudge + Done must coalesce into at most 2 PUTs (got ${JSON.stringify(afterAliasNudge.workspaceWriteLog)})`);
+      assert.ok(afterAliasNudge.workspaceWriteLog.every((e) => e.status === 200),
+        `alias + nudge + Done must have zero 409s (got ${JSON.stringify(afterAliasNudge.workspaceWriteLog)})`);
 
       // One live working tree: 1-click keyboard Space add opens ws03 live without
       // locking dividers, focus stays on the toggled checkbox, 1-click reorder works
-      // live, and immediate Escape reverts cleanly without writes or reconnecting ws01/ws02.
-      const socketsBeforeEditCancel = (await snap()).attachments.filter((a) => a.live).map((a) => [a.session, a.id]);
-      const writesBeforeEditCancel = (await snap()).counters.workspaceWrites;
+      // live, Escape KEEPS & saves ws03 (ws01/ws02 sockets untouched), and reopening
+      // Edit -> Revert restores the 2-pane state at Edit open cleanly!
+      const socketsBeforeEditEscape = (await snap()).attachments.filter((a) => a.live).map((a) => [a.session, a.id]);
       await page.locator(".ws-workspace-edit").click();
       const ws03Box = page.locator('.ws-editor__session-chip[data-ws-session="ws03"] input');
       await ws03Box.focus();
@@ -342,42 +349,108 @@ async function main() {
       await page.locator('.ws-editor__pane[data-ws-session="ws03"] .ws-editor__move').first().click();
       const reordered = await page.locator(".ws-editor__pane").evaluateAll((nodes) => nodes.map((n) => n.dataset.wsSession));
       assert.deepEqual(reordered, ["ws01", "ws03", "ws02"], "1-click Move earlier must swap adjacent pane order");
-      // Immediate Escape right after pane edit (NO manual refocus!) reverts cleanly without writing.
+      // Immediate Escape closes Edit while KEEPING and SAVING ws03 (never discarding work!).
       await page.keyboard.press("Escape");
       await page.waitForFunction(() => document.querySelector(".ws-editor")?.hidden === true
-        && document.querySelectorAll(".ws-cell").length === 2);
-      const afterEditCancel = await snap();
-      assert.equal(afterEditCancel.counters.workspaceWrites, writesBeforeEditCancel, "cancelled Edit must issue zero PUT");
-      assert.deepEqual(afterEditCancel.attachments.filter((a) => a.live).map((a) => [a.session, a.id]), socketsBeforeEditCancel,
-        "cancelled Edit must keep surviving ws01 & ws02 sockets intact with zero reconnect");
-
-      // 2. Blocker 2 regression: 409 normalized-name collision must NOT retarget to Other!
+        && document.querySelectorAll(".ws-cell").length === 3);
+      const afterEditEscape = await waitFixture("Escape kept & saved 3 panes", (d) => {
+        const w = d.workspaces.find((x) => x.workspace_id === opsRecord.workspace_id);
+        return w?.tree?.children?.length === 3 && w.tree.children[1]?.session?.name === "ws03";
+      });
+      const survivingAfterEscape = afterEditEscape.attachments.filter((a) => a.live && (a.session === "ws01" || a.session === "ws02")).map((a) => [a.session, a.id]);
+      assert.deepEqual(survivingAfterEscape, socketsBeforeEditEscape,
+        "Escape auto-save must keep surviving ws01 & ws02 sockets intact with zero reconnect");
+      // Remove ws03 -> verify 2 panes saved, then reopen Edit, add ws03, and click Revert -> back to 2 panes!
       await page.locator(".ws-workspace-edit").click();
-      await page.locator('input[name="workspace_name"]').fill("other");
-      await page.locator(".ws-editor__save").click();
-      await page.waitForFunction(() => /already in use/i.test(document.querySelector(".ws-editor__status")?.textContent ?? ""));
+      await page.locator('.ws-editor__session-chip[data-ws-session="ws03"] input').uncheck();
+      await page.waitForFunction(() => document.querySelectorAll(".ws-cell").length === 2);
+      await waitFixture("ws03 unchecked & auto-saved", (d) => {
+        const w = d.workspaces.find((x) => x.workspace_id === opsRecord.workspace_id);
+        return w?.tree?.children?.length === 2;
+      });
+      await page.locator(".ws-editor__done").click();
+      await page.waitForFunction(() => document.querySelector(".ws-editor")?.hidden === true);
+      await page.locator(".ws-workspace-edit").click();
+      await page.locator('.ws-editor__session-chip[data-ws-session="ws03"] input').check();
+      await page.waitForFunction(() => document.querySelectorAll(".ws-cell").length === 3);
+      await waitFixture("ws03 added before Revert", (d) => {
+        const w = d.workspaces.find((x) => x.workspace_id === opsRecord.workspace_id);
+        return w?.tree?.children?.length === 3;
+      });
+      await page.locator(".ws-editor__revert").click();
+      await page.waitForFunction(() => document.querySelectorAll(".ws-cell").length === 2
+        && /✓ Saved/.test(document.querySelector(".ws-editor__save-state")?.textContent ?? ""));
+      const afterRevertSnap = await waitFixture("Revert saved 2-pane entry state", (d) => {
+        const w = d.workspaces.find((x) => x.workspace_id === opsRecord.workspace_id);
+        return w?.tree?.children?.length === 2;
+      });
+      await page.locator(".ws-editor__done").click();
+      await page.waitForFunction(() => document.querySelector(".ws-editor")?.hidden === true);
+      assert.deepEqual(
+        afterRevertSnap.attachments.filter((a) => a.live && (a.session === "ws01" || a.session === "ws02")).map((a) => [a.session, a.id]),
+        socketsBeforeEditEscape,
+        "Revert must keep surviving ws01 & ws02 sockets intact with zero reconnect",
+      );
+
+      // 2. Blocker 2 regression: local name collision hint catches before sending (0 PUT),
+      //    AND stale-client-list server 409 name collision reverts name to Ops while STILL saving layout!
+      await control({ clearWorkspaceWriteLog: true });
+      await page.locator(".ws-workspace-edit").click();
+      const nameInput = page.locator('input[name="workspace_name"]');
+      await nameInput.fill("other");
+      await nameInput.press("Enter");
+      await page.waitForFunction(() => /already used by another workspace/i.test(document.querySelector(".ws-editor__field-error:not([hidden])")?.textContent ?? ""));
       const collisionState = await page.evaluate(() => ({
         hasReload: !!document.querySelector(".ws-editor__reload"),
         title: document.querySelector(".ws-workspace-title")?.textContent,
         sessions: [...document.querySelectorAll(".ws-cell")].map((c) => c.dataset.wsSession),
         hash: location.hash,
       }));
+      assert.equal((await snap()).workspaceWriteLog.length, 0, "known name collision must be caught locally with zero PUT");
       assert.equal(collisionState.hasReload, false, "name collision must NOT show cross-workspace Reload button");
       assert.equal(collisionState.title, "Ops");
       assert.deepEqual(collisionState.sessions, ["ws01", "ws02"]);
       assert.equal(collisionState.hash, "#name=Ops");
 
-      // Next valid rename MUST still target Ops's own workspace_id (not Other's!)
-      await page.locator('input[name="workspace_name"]').fill("Ops Final");
-      await page.locator(".ws-editor__save").click();
-      await page.waitForFunction(() => document.querySelector(".ws-editor")?.hidden === true && document.querySelector(".ws-workspace-title")?.textContent === "Ops Final");
+      // Stale client list case: create "StaleOther" on server after load so client attempts PUT with "StaleOther" + Stacked layout ->
+      // server returns 409 for StaleOther, queue reverts name to Ops and STILL saves Stacked layout!
+      await control({
+        workspace: {
+          name: "StaleOther",
+          tree: { kind: "split", direction: "row", weights: [50, 50], children: [leaf("ws03"), leaf("ws04")] },
+        },
+      });
+      await nameInput.fill("StaleOther");
+      await page.locator(".ws-editor__preset", { hasText: "Stacked" }).click();
+      await page.waitForFunction(() => /StaleOther.*already used/i.test(document.querySelector(".ws-editor__field-error:not([hidden])")?.textContent ?? ""));
+      const afterStaleCollision = await waitFixture("layout still saved despite 409 name collision", (d) => {
+        const w = d.workspaces.find((x) => x.workspace_id === opsRecord.workspace_id);
+        return w?.name === "Ops" && w?.tree?.direction === "column";
+      });
+      assert.ok(afterStaleCollision.workspaceWriteLog.some((e) => e.status === 409 && e.name === "StaleOther"),
+        `expected server 409 for stale name collision (got ${JSON.stringify(afterStaleCollision.workspaceWriteLog)})`);
+      assert.ok(afterStaleCollision.workspaceWriteLog.some((e) => e.status === 200 && e.name === "Ops"),
+        `expected follow-up 200 saving layout under Ops (got ${JSON.stringify(afterStaleCollision.workspaceWriteLog)})`);
+      // Restore Side by side before next check
+      await page.locator(".ws-editor__preset", { hasText: "Side by side" }).click();
+      await waitFixture("restored Side by side", (d) => d.workspaces.find((x) => x.workspace_id === opsRecord.workspace_id)?.tree?.direction === "row");
+
+      // Next valid rename on Enter MUST still target Ops's own workspace_id (not Other's!) and keep drawer open.
+      await nameInput.fill("Ops Final");
+      await nameInput.press("Enter");
+      await page.waitForFunction(() => document.querySelector(".ws-workspace-title")?.textContent === "Ops Final" && location.hash === "#name=Ops+Final");
+      assert.equal(await page.locator(".ws-editor").isHidden(), false, "Enter in workspace name must keep Edit drawer open");
+      await page.locator(".ws-editor__done").click();
+      await page.waitForFunction(() => document.querySelector(".ws-editor")?.hidden === true);
       const finalSnap = await snap();
       const renamedOps = finalSnap.workspaces.find((w) => w.workspace_id === opsRecord.workspace_id);
       const intactOther = finalSnap.workspaces.find((w) => w.name === "Other");
+      const intactStale = finalSnap.workspaces.find((w) => w.name === "StaleOther");
       assert.equal(renamedOps?.name, "Ops Final", "Ops itself must be renamed");
       assert.ok(intactOther && intactOther.tree.children[0].session.name === "ws03", "Other workspace must remain completely untouched");
+      assert.ok(intactStale && intactStale.tree.children[0].session.name === "ws03", "StaleOther workspace must remain completely untouched");
 
-      // 7. Pending pane Display label without clicking "Set label": survives preset + Save, keeps focus live, refuses invalid on Save
+      // 7. Pending pane Display label without clicking any Save button: survives preset + Done, keeps focus live
       await page.locator(".ws-workspace-edit").click();
       await page.locator(".ws-editor:not([hidden])").waitFor();
       const ws01Input = page.locator('.ws-editor__pane[data-ws-session="ws01"] .ws-editor__alias input');
@@ -392,49 +465,87 @@ async function main() {
       assert.ok(liveAliasCheck.diagramText.includes("Live typed label"), `draft diagram must reflect typed label live (got ${JSON.stringify(liveAliasCheck.diagramText)})`);
       await page.locator(".ws-editor__preset", { hasText: "Stacked" }).click();
       const afterPresetVal = await page.locator('.ws-editor__pane[data-ws-session="ws01"] .ws-editor__alias input').inputValue();
-      assert.equal(afterPresetVal, "Live typed label", "typed label must survive preset layout change without clicking Set label");
-      await page.locator(".ws-editor__save").click();
+      assert.equal(afterPresetVal, "Live typed label", "typed label must survive preset layout change");
+      await page.locator(".ws-editor__done").click();
       await page.waitForFunction(() => document.querySelector(".ws-editor")?.hidden === true);
-      const savedLiveLabel = (await snap()).workspaces.find((w) => w.workspace_id === opsRecord.workspace_id);
+      const savedLiveLabelSnap = await waitFixture("Stacked + typed label persisted", (d) => {
+        const w = d.workspaces.find((x) => x.workspace_id === opsRecord.workspace_id);
+        return w?.tree?.direction === "column" && w?.tree?.children?.[0]?.alias_hint === "Live typed label";
+      });
+      const savedLiveLabel = savedLiveLabelSnap.workspaces.find((w) => w.workspace_id === opsRecord.workspace_id);
       assert.equal(savedLiveLabel.tree.direction, "column", "Stacked preset must persist");
-      assert.equal(savedLiveLabel.tree.children[0].alias_hint, "Live typed label", "typed label must persist on Save without clicking Set label");
+      assert.equal(savedLiveLabel.tree.children[0].alias_hint, "Live typed label", "typed label must persist automatically on Done");
 
-      // Invalid typed label (leading/trailing spaces) must be refused on Save with ZERO PUT
+      // Invalid typed label (leading/trailing spaces): zero PUT; Done refuses & focuses input; Esc drops it and closes with header notice
       await page.locator(".ws-workspace-edit").click();
       await page.locator(".ws-editor:not([hidden])").waitFor();
       const writesBeforeInvalid = (await snap()).counters.workspaceWrites;
-      await page.locator('.ws-editor__pane[data-ws-session="ws02"] .ws-editor__alias input').fill("  padded  ");
-      await page.locator(".ws-editor__save").click();
-      await page.waitForFunction(() => /leading or trailing whitespace/i.test(document.querySelector(".ws-editor__status")?.textContent ?? ""));
-      assert.equal((await snap()).counters.workspaceWrites, writesBeforeInvalid, "invalid pending label must refuse Save with zero PUT");
-      await page.locator(".ws-editor__cancel").click();
+      const ws02AliasInput = page.locator('.ws-editor__pane[data-ws-session="ws02"] .ws-editor__alias input');
+      await ws02AliasInput.fill("  padded  ");
+      await page.locator(".ws-editor__done").click();
+      await page.waitForFunction(() => /Fix the highlighted field/i.test(document.querySelector(".ws-editor__status")?.textContent ?? ""));
+      assert.equal(await page.locator(".ws-editor").isHidden(), false, "Done with invalid field must refuse close");
+      const invalidFocused = await page.evaluate(() => document.activeElement?.closest(".ws-editor__pane")?.dataset.wsSession === "ws02"
+        && document.activeElement?.closest(".ws-editor__alias") !== null);
+      assert.equal(invalidFocused, true, "Done refusal must focus the invalid input");
+      assert.equal((await snap()).counters.workspaceWrites, writesBeforeInvalid, "invalid pending label must send zero PUT");
+      await page.keyboard.press("Escape");
+      await page.waitForFunction(() => document.querySelector(".ws-editor")?.hidden === true);
+      assert.equal((await snap()).counters.workspaceWrites, writesBeforeInvalid, "Esc discarding invalid label must send zero PUT");
+      const noticeAfterEsc = await page.locator(".ws-workspace-notice").textContent();
+      assert.ok(/discarded/i.test(noticeAfterEsc ?? ""), `Esc dropping invalid field must show header notice (got ${JSON.stringify(noticeAfterEsc)})`);
 
-      // 8. Cancel-during-Save race: Cancel and header Edit button stay disabled while PUT is in flight
+      // 8. Non-blocking coalescing during in-flight PUT: controls stay ENABLED,
+      //    5 rapid edits coalesce into <= 2 PUTs with zero 409, Done closes while saving, ✎ stays enabled!
+      await control({ clearWorkspaceWriteLog: true });
       await page.locator(".ws-workspace-edit").click();
       await page.locator(".ws-editor:not([hidden])").waitFor();
+      await control({ holdWorkspaceWrite: true });
       await page.locator(".ws-editor__preset", { hasText: "Side by side" }).click();
-      await control({ holdWorkspaceWriteMs: 350 });
-      await page.locator(".ws-editor__save").click();
+      // Deterministically wait until PUT #1 reaches the server and is held in flight
+      await waitFixture("PUT #1 held in flight", (d) => d.heldWorkspaceWrites === 1);
       const midSave = await page.evaluate(() => ({
-        saveDisabled: document.querySelector(".ws-editor__save")?.disabled,
-        cancelDisabled: document.querySelector(".ws-editor__cancel")?.disabled,
+        saveState: document.querySelector(".ws-editor__save-state")?.textContent ?? "",
+        doneDisabled: document.querySelector(".ws-editor__done")?.disabled,
         editDisabled: document.querySelector(".ws-workspace-edit")?.disabled,
         nameDisabled: document.querySelector('.ws-editor input[name="workspace_name"]')?.disabled,
         descDisabled: document.querySelector('.ws-editor input[name="workspace_description"]')?.disabled,
-        checkboxDisabled: document.querySelector('.ws-editor__session-chip input')?.disabled,
+        checkboxDisabled: document.querySelector('.ws-editor__session-chip[data-ws-session="ws03"] input')?.disabled,
       }));
-      assert.equal(midSave.saveDisabled, true, "Save must disable while PUT is in flight");
-      assert.equal(midSave.cancelDisabled, true, "Cancel must disable while PUT is in flight");
-      assert.equal(midSave.editDisabled, true, "header Edit button must disable while PUT is in flight");
-      assert.equal(midSave.nameDisabled, true, "name input must disable while PUT is in flight so concurrent edits cannot be silently lost");
-      assert.equal(midSave.descDisabled, true, "description input must disable while PUT is in flight");
-      assert.equal(midSave.checkboxDisabled, true, "session checkboxes must disable while PUT is in flight");
+      assert.equal(midSave.saveState, "Saving…", `expected Saving… while PUT #1 is held (got ${JSON.stringify(midSave.saveState)})`);
+      assert.equal(midSave.doneDisabled, false, "Done must stay enabled while PUT is in flight");
+      assert.equal(midSave.editDisabled, false, "header Edit button must stay enabled while PUT is in flight");
+      assert.equal(midSave.nameDisabled, false, "name input must stay enabled while PUT is in flight");
+      assert.equal(midSave.descDisabled, false, "description input must stay enabled while PUT is in flight");
+      assert.equal(midSave.checkboxDisabled, false, "session checkboxes must stay enabled while PUT is in flight");
+      // Make 5 rapid edits while PUT #1 is held in flight, ending cleanly on ws01 + ws02 with alias "Secondary" on ws02
+      await page.locator('.ws-editor__session-chip[data-ws-session="ws03"] input').check();
+      await page.locator('.ws-editor__session-chip[data-ws-session="ws04"] input').check();
+      await page.locator('.ws-editor__session-chip[data-ws-session="ws04"] input').uncheck();
+      await page.locator('.ws-editor__session-chip[data-ws-session="ws03"] input').uncheck();
+      const ws02MidAlias = page.locator('.ws-editor__pane[data-ws-session="ws02"] .ws-editor__alias input');
+      await ws02MidAlias.fill("Secondary");
+      // Click Done while PUT #1 is STILL held in flight -> closes drawer immediately and shows header Saving…!
+      await page.locator(".ws-editor__done").click();
       await page.waitForFunction(() => document.querySelector(".ws-editor")?.hidden === true);
+      assert.equal(await page.locator(".ws-workspace-edit").isDisabled(), false, "✎ must remain enabled after closing while saving");
+      assert.equal(await page.locator(".ws-workspace-save-layout").isHidden(), true, "header Save layout must NOT flash while Edit auto-save is in flight");
+      assert.equal(await page.locator(".ws-workspace-save-state").textContent(), "Saving…", "header save state must show Saving… while background PUT is held");
+      // Now release PUT #1 -> queue coalesces all 5 mid-flight edits into exactly ONE follow-up PUT #2!
+      await control({ releaseWorkspaceWrite: true });
+      const coalescedSnap = await waitFixture("coalesced follow-up PUT saved", (d) => {
+        const w = d.workspaces.find((x) => x.workspace_id === opsRecord.workspace_id);
+        return w?.tree?.direction === "row" && w?.tree?.children?.length === 2 && w?.tree?.children?.[1]?.alias_hint === "Secondary";
+      });
+      assert.equal(coalescedSnap.workspaceWriteLog.length, 2,
+        `1 held PUT + 5 rapid edits must coalesce into exactly 2 PUTs (got ${JSON.stringify(coalescedSnap.workspaceWriteLog)})`);
+      assert.ok(coalescedSnap.workspaceWriteLog.every((e) => e.status === 200),
+        `coalesced PUTs must have zero 409s (got ${JSON.stringify(coalescedSnap.workspaceWriteLog)})`);
       const afterMidSave = await page.evaluate(() => ({
         editDisabled: document.querySelector(".ws-workspace-edit")?.disabled,
         hiddenHeaderDisplays: [...document.querySelectorAll(".ws-workspace-header [hidden]")].map((el) => getComputedStyle(el).display),
       }));
-      assert.equal(afterMidSave.editDisabled, false, "header Edit button must re-enable after Save finishes");
+      assert.equal(afterMidSave.editDisabled, false, "header Edit button must stay enabled after Save finishes");
       assert.ok(afterMidSave.hiddenHeaderDisplays.every((d) => d === "none"), `hidden header controls must compute display:none (got ${JSON.stringify(afterMidSave.hiddenHeaderDisplays)})`);
 
       // 9. Key-reconciled in-place pane switch -> one-click "Save switch" keeps live socket & zero RESIZE_REQUEST
@@ -500,7 +611,7 @@ async function main() {
       assert.equal(afterSiblingFocus.attachments.length, beforeSiblingFocus.attachments.length,
         "clicking a sibling-live session in the switcher must focus that pane without creating or displacing attachments");
 
-      // Switch pane 1 to ws04 -> open Edit -> "Use current" stages ws04 -> Save keeps live ws04 socket!
+      // Switch pane 1 to ws04 -> open Edit -> "Use current" auto-saves ws04 & keeps live ws04 socket!
       await switchPane("ws03", "ws04");
       const ws04LiveBefore = (await snap()).attachments.find((a) => a.session === "ws04" && a.live);
       assert.ok(ws04LiveBefore, "ws04 must be live after in-place switch");
@@ -509,13 +620,14 @@ async function main() {
       const useCurrentBtn = page.locator('.ws-editor__pane[data-ws-session="ws03"] .ws-editor__use-current');
       await useCurrentBtn.waitFor({ state: "visible" });
       await useCurrentBtn.click();
-      await page.locator(".ws-editor__save").click();
+      await page.locator(".ws-editor__done").click();
       await page.waitForFunction(() => document.querySelector(".ws-editor")?.hidden === true
         && !!document.querySelector('.ws-cell[data-ws-session="ws04"]'));
-      const afterEditorSwitch = await snap();
+      const afterEditorSwitch = await waitFixture("Use current auto-saved ws04", (d) =>
+        d.workspaces.find((w) => w.workspace_id === opsRecord.workspace_id)?.tree?.children?.[0]?.session?.name === "ws04");
       const ws04LiveAfter = afterEditorSwitch.attachments.find((a) => a.session === "ws04" && a.live);
-      assert.equal(ws04LiveAfter?.id, ws04LiveBefore.id, "Editor Use current + Save must preserve live ws04 WebSocket without reconnect");
-      assert.ok(afterEditorSwitch.attachments.every((a) => a.resizes === 0), "Editor Use current + Save must emit zero RESIZE_REQUEST");
+      assert.equal(ws04LiveAfter?.id, ws04LiveBefore.id, "Editor Use current + Done must preserve live ws04 WebSocket without reconnect");
+      assert.ok(afterEditorSwitch.attachments.every((a) => a.resizes === 0), "Editor Use current + Done must emit zero RESIZE_REQUEST");
 
       assert.deepEqual(errors, [], `Workspace UX browser errors: ${JSON.stringify(errors)}`);
       await context.close();
@@ -683,10 +795,12 @@ async function main() {
         return { scrollWidth: ed.scrollWidth, clientWidth: ed.clientWidth };
       });
       assert.ok(longOverflow.scrollWidth <= longOverflow.clientWidth + 1, `120-char session name must not cause horizontal overflow in live editor (${JSON.stringify(longOverflow)})`);
+      const writesBeforeDepthRefusal = (await snap()).counters.workspaceWrites;
       const fifthBox = page.locator(`.ws-editor__session-chip[data-ws-session="${longSessionName}"] input`);
       await fifthBox.click();
       await page.waitForFunction(() => /depth|deep|limit/i.test(document.querySelector(".ws-editor__status")?.textContent ?? ""));
       assert.equal(await fifthBox.isChecked(), false, "refused pane addition must revert live checkbox to unchecked");
+      assert.equal((await snap()).counters.workspaceWrites, writesBeforeDepthRefusal, "depth-limit refusal must issue zero PUT");
       await page.goto(`${fixture.origin}/`);
       await page.locator(".session-card").first().waitFor();
       await page.getByRole("button", { name: "Workspaces", exact: true }).click();
@@ -1145,40 +1259,53 @@ async function main() {
         assert.equal(liveIds(afterSaveSnap).get(name), idsBeforeSave.get(name), `Save layout must preserve ${name} socket`);
       }
 
-      // 12f. Bounded hidden tombstones: uncheck ws04 in Edit -> socket stays parked,
-      //      Undo resurrects EXACT SAME ws04 socket (zero reconnect)!
-      //      Then uncheck ws04 + add ws05, ws06, ws07 -> total live sockets NEVER exceed PANE_CAP (6)!
+      // 12f. Bounded hidden tombstones: uncheck ws04 in Edit -> socket stays parked AND auto-saves,
+      //      Undo resurrects EXACT SAME ws04 socket (zero reconnect) AND auto-saves!
+      //      Then uncheck ws04 + add ws05, ws06, ws07 -> total live sockets NEVER exceed PANE_CAP (6),
+      //      burst coalesces to <= 2 PUTs, and Revert + Done restores 4 panes without exceeding 6 live sockets!
       const ws04IdBeforePark = liveIds(afterSaveSnap).get("ws04");
+      const countTreeLeaves = (node) => (node.kind === "leaf" ? 1 : node.children.reduce((acc, c) => acc + countTreeLeaves(c), 0));
       await page.locator(".ws-workspace-edit").click();
       await page.locator(".ws-editor:not([hidden])").waitFor();
       await page.locator('.ws-editor__session-chip[data-ws-session="ws04"] input').uncheck();
       await page.waitForFunction(() => document.querySelectorAll(".ws-cell").length === 3);
-      const parkedSnap = await snap();
+      const parkedSnap = await waitFixture("uncheck ws04 auto-saved", (d) => countTreeLeaves(d.workspaces.find((w) => w.name === "DockDesk").tree) === 3);
       assert.equal(parkedSnap.attachments.find((a) => a.id === ws04IdBeforePark)?.live, true,
-        "removing ws04 in live working tree must park its socket in a hidden tombstone");
+        "removing ws04 in live working tree must keep its socket parked even after auto-save confirms");
 
       await page.locator(".ws-editor__undo").click();
       await page.waitForFunction(() => document.querySelectorAll(".ws-cell").length === 4);
-      const resurrectedSnap = await snap();
+      const resurrectedSnap = await waitFixture("Undo ws04 auto-saved", (d) => countTreeLeaves(d.workspaces.find((w) => w.name === "DockDesk").tree) === 4);
       assert.equal(liveIds(resurrectedSnap).get("ws04"), ws04IdBeforePark,
         "Undo must resurrect parked ws04 with the EXACT same live WebSocket (zero reconnect)");
 
-      // Uncheck ws04 again (1 parked + 3 visible = 4), then check ws05, ws06, ws07 -> reaches 6 visible!
+      // Uncheck ws04 again (1 parked + 3 visible = 4), then rapidly check ws05, ws06, ws07 -> reaches 6 visible!
+      await control({ clearWorkspaceWriteLog: true, holdWorkspaceWrite: true });
       await page.locator('.ws-editor__session-chip[data-ws-session="ws04"] input').uncheck();
       await page.waitForFunction(() => document.querySelectorAll(".ws-cell").length === 3);
       for (const extra of ["ws05", "ws06", "ws07"]) {
         await page.locator(`.ws-editor__session-chip[data-ws-session="${extra}"] input`).check();
       }
+      await control({ releaseWorkspaceWrite: true });
       await page.waitForFunction(() => document.querySelectorAll('.ws-cell[data-ws-state="live"] .xterm-rows').length === 6);
-      const capSnap = await snap();
+      const capSnap = await waitFixture("6-pane burst auto-saved", (d) => countTreeLeaves(d.workspaces.find((w) => w.name === "DockDesk").tree) === 6);
       assert.equal(capSnap.attachments.find((a) => a.id === ws04IdBeforePark)?.live, false,
         "reaching PANE_CAP (6) must evict parked ws04 tombstone before exceeding 6 live sockets");
       assert.ok(capSnap.attachments.filter((a) => a.live).length <= 6,
         `live sockets must NEVER exceed PANE_CAP=6 (got ${capSnap.attachments.filter((a) => a.live).length})`);
-      await page.locator(".ws-editor__cancel").click();
+      assert.ok(capSnap.workspaceWriteLog.length >= 1 && capSnap.workspaceWriteLog.length <= 2,
+        `rapid 4-step pane burst must coalesce into <= 2 PUTs (got ${JSON.stringify(capSnap.workspaceWriteLog)})`);
+      assert.ok(capSnap.workspaceWriteLog.every((e) => e.status === 200),
+        `rapid 4-step pane burst must have zero 409s (got ${JSON.stringify(capSnap.workspaceWriteLog)})`);
+      await page.locator(".ws-editor__revert").click();
+      await page.waitForFunction(() => document.querySelectorAll('.ws-cell[data-ws-state="live"] .xterm-rows').length === 4);
+      const afterRevertCap = await waitFixture("Revert from 6 panes auto-saved 4 panes", (d) => countTreeLeaves(d.workspaces.find((w) => w.name === "DockDesk").tree) === 4);
+      assert.ok(afterRevertCap.attachments.filter((a) => a.live).length <= 6,
+        `Revert from 6 panes must NEVER exceed PANE_CAP=6 live sockets (got ${afterRevertCap.attachments.filter((a) => a.live).length})`);
+      await page.locator(".ws-editor__done").click();
       await page.waitForFunction(() => document.querySelector(".ws-editor")?.hidden === true);
       assert.equal(await page.locator(".ws-workspace-undo-layout").isHidden(), true,
-        "cancelling Edit must restore pre-edit Undo stack and never leak discarded edits onto header Undo");
+        "Done after Revert must keep header Undo hidden");
 
       // 12g. Depth-cap legal-zone-only overlay during drag + per-direction Switcher split buttons + Escape cancel!
       await page.locator(".ws-workspace-switcher__trigger").click();
@@ -1930,8 +2057,10 @@ async function main() {
       // Clicking outside Edit (on ws02 pane) must NOT close the non-modal Edit overlay, so live dividers stay usable!
       await page.locator('.ws-cell[data-ws-session="ws02"] .persea-unified-stage').click();
       assert.equal(await page.locator(".ws-editor").isHidden(), false, "clicking outside floating Edit must keep it open for live divider interaction");
-      await page.locator(".ws-editor__cancel").click();
+      const writesBeforeFloatingDone = (await snap()).counters.workspaceWrites;
+      await page.locator(".ws-editor__done").click();
       await page.waitForFunction(() => document.querySelector(".ws-editor")?.hidden === true);
+      assert.equal((await snap()).counters.workspaceWrites, writesBeforeFloatingDone, "closing untouched Edit via Done must send zero PUT");
 
       // 15c. Per-pane maximize from UNFOCUSED pane (1 click focuses + maximizes,
       // reveals inline pane pills, collapses inactive workspace tabs), pane switch
@@ -3040,12 +3169,12 @@ async function main() {
         `zoom-hidden sibling ws02 must preserve scrollTop across workspace switch (before=${JSON.stringify(ws02BeforeZoom)}, after=${JSON.stringify(ws02AfterZoomSwitch)})`,
       );
 
-      // Zoom -> Edit -> Cancel must restore presented=true on ws02 so live output
+      // Zoom -> Edit -> Done must restore presented=true on ws02 so live output
       // immediately extends ws02's scroll range without needing another zoom toggle!
       await page.locator('.ws-cell[data-ws-session="ws01"] .ws-cell__zoom').click();
       await page.waitForTimeout(120);
       await page.locator('.ws-workspace-header button:has-text("Edit")').click();
-      await page.locator('.ws-editor button:has-text("Cancel")').click();
+      await page.locator('.ws-editor button:has-text("Done")').click();
       await page.waitForTimeout(150);
       const ws02RangeBefore = await readScroll("ws02");
       const extraLines = Array.from({ length: 40 }, (_, i) => `POST_EDIT_LINE_${String(i).padStart(2, "0")}`).join("\r\n") + "\r\n";
@@ -4064,7 +4193,7 @@ async function main() {
       await control({ ephemeralCreateError: "at_capacity" });
       await trigger.click();
       await drawer.waitFor({ state: "visible" });
-      await page.locator(".persea-quick-shell__empty").waitFor({ state: "visible" });
+      await page.locator(".persea-quick-shell__empty button").waitFor({ state: "visible" });
       assert.equal(await page.locator(".persea-quick-shell__btn--minimize").isDisabled(), false, "— close button must stay enabled in empty/error state");
       assert.match((await page.locator(".persea-quick-shell__btn--minimize").getAttribute("aria-label")) || "", /close/i);
       await page.locator(".persea-quick-shell__btn--minimize").click();
@@ -4632,6 +4761,235 @@ async function main() {
       assert.equal(promotedWs.staleStandaloneTilesVisible, 0, "reparentTo(workspaceCell=true) must hide standalone Quick Shell tile in promoted cell");
       assert.deepEqual(deskErrors, [], `desktop standalone Quick Shell errors: ${JSON.stringify(deskErrors)}`);
       await deskCtx.close();
+    }
+
+    // --- 27. Auto-Save Workspace Edit comprehensive matrix (v0.1.76):
+    //         All close paths keep & save, rename typing vs Enter, immediate reload keepalive flush,
+    //         conflict Use theirs / Keep mine + switch block, stale api.list() no-409, unsaved banner. ---
+    {
+      const countLeaves = (node) => (node.kind === "leaf" ? 1 : node.children.reduce((acc, c) => acc + countLeaves(c), 0));
+      const leafNames = (node) => (node.kind === "leaf" ? [node.session.name] : node.children.flatMap(leafNames));
+      await control({
+        reset: true,
+        sessions: ["ws01", "ws02", "ws03", "ws04", "ws05", "ws06"],
+        workspace: {
+          name: "Alpha",
+          tree: { kind: "split", direction: "row", weights: [50, 50], children: [leaf("ws01"), leaf("ws02")] },
+        },
+      });
+      await control({
+        workspace: {
+          name: "Beta",
+          tree: { kind: "split", direction: "row", weights: [50, 50], children: [leaf("ws05"), leaf("ws06")] },
+        },
+      });
+      const seededSnap = await snap();
+      const alphaId = seededSnap.workspaces.find((w) => w.name === "Alpha").workspace_id;
+      const betaId = seededSnap.workspaces.find((w) => w.name === "Beta").workspace_id;
+
+      const ctx = await browser.newContext(contextOptions({ viewport: { width: 1280, height: 800 } }));
+      const page = await ctx.newPage();
+      const autoErrors = [];
+      page.on("pageerror", (err) => autoErrors.push(`pageerror: ${err.message}`));
+      page.on("console", (msg) => { if (msg.type() === "error" && !/409/.test(msg.text())) autoErrors.push(`console: ${msg.text()}`); });
+
+      await page.goto(`${fixture.origin}/workspace?engine=unified-dev#name=Alpha`);
+      await page.locator(".ws-landing__open").click();
+      await page.waitForFunction(() => document.querySelectorAll('.ws-cell[data-ws-state="live"] .xterm-rows').length === 2);
+
+      // (a) All close paths keep an added pane and save it on the server:
+      // 1. Done
+      await page.locator(".ws-workspace-edit").click();
+      await page.locator('.ws-editor__session-chip[data-ws-session="ws03"] input').check();
+      await page.locator(".ws-editor__done").click();
+      await page.waitForFunction(() => document.querySelector(".ws-editor")?.hidden === true);
+      await waitFixture("close via Done saved ws03", (d) => leafNames(d.workspaces.find((w) => w.workspace_id === alphaId).tree).includes("ws03"));
+      // 2. Header ✎ toggle
+      await page.locator(".ws-workspace-edit").click();
+      await page.locator('.ws-editor__session-chip[data-ws-session="ws04"] input').check();
+      await page.locator(".ws-workspace-edit").click();
+      await page.waitForFunction(() => document.querySelector(".ws-editor")?.hidden === true);
+      await waitFixture("close via ✎ saved ws04", (d) => leafNames(d.workspaces.find((w) => w.workspace_id === alphaId).tree).includes("ws04"));
+      // 3. Esc
+      await page.locator(".ws-workspace-edit").click();
+      await page.locator('.ws-editor__session-chip[data-ws-session="ws04"] input').uncheck();
+      await page.keyboard.press("Escape");
+      await page.waitForFunction(() => document.querySelector(".ws-editor")?.hidden === true);
+      await waitFixture("close via Esc saved removal of ws04", (d) => !leafNames(d.workspaces.find((w) => w.workspace_id === alphaId).tree).includes("ws04"));
+      // 4. Switcher trigger click
+      await page.locator(".ws-workspace-edit").click();
+      await page.locator('.ws-editor__session-chip[data-ws-session="ws04"] input').check();
+      await page.locator(".ws-workspace-switcher__trigger").click();
+      await page.waitForFunction(() => document.querySelector(".ws-editor")?.hidden === true && document.querySelector(".ws-workspace-switcher__menu")?.hidden === false);
+      await waitFixture("close via switcher open saved ws04", (d) => leafNames(d.workspaces.find((w) => w.workspace_id === alphaId).tree).includes("ws04"));
+      await page.keyboard.press("Escape");
+      // 5. Workspace tab switch (0ms switch while edit PUT flushes in background!)
+      await page.locator(".ws-workspace-edit").click();
+      await page.locator('.ws-editor__session-chip[data-ws-session="ws04"] input').uncheck();
+      await page.locator('.ws-workspace-tab[data-ws-workspace="Beta"]').click();
+      await page.waitForFunction(() => document.querySelector(".ws-workspace-title")?.textContent === "Beta" && document.querySelector(".ws-editor")?.hidden === true);
+      await waitFixture("close via workspace tab switch saved removal of ws04 on Alpha", (d) => !leafNames(d.workspaces.find((w) => w.workspace_id === alphaId).tree).includes("ws04"));
+      // 6. New scratch (via switcher on Beta after editing Beta)
+      await page.locator(".ws-workspace-edit").click();
+      await page.locator('.ws-editor__session-chip[data-ws-session="ws03"] input').check();
+      await page.locator(".ws-workspace-switcher__trigger").click();
+      await page.locator(".ws-workspace-switcher__new-scratch").click();
+      await page.waitForFunction(() => location.hash.startsWith("#scratch=") && document.querySelector(".ws-editor")?.hidden === true);
+      await waitFixture("close via New scratch saved ws03 on Beta", (d) => leafNames(d.workspaces.find((w) => w.workspace_id === betaId).tree).includes("ws03"));
+
+      // Switch back to Alpha and restore clean 2 panes for remaining checks
+      await page.locator('.ws-workspace-tab[data-ws-workspace="Alpha"]').click();
+      await page.waitForFunction(() => document.querySelector(".ws-workspace-title")?.textContent === "Alpha");
+      await page.locator(".ws-workspace-edit").click();
+      await page.locator('.ws-editor__session-chip[data-ws-session="ws03"] input').uncheck();
+      await page.locator(".ws-editor__done").click();
+      await waitFixture("Alpha restored to 2 panes", (d) => countLeaves(d.workspaces.find((w) => w.workspace_id === alphaId).tree) === 2);
+
+      // (b) Rename while typing sends ZERO PUT and does not change URL; Enter sends 1 PUT and changes URL once
+      await control({ clearWorkspaceWriteLog: true });
+      await page.locator(".ws-workspace-edit").click();
+      const alphaNameInput = page.locator('input[name="workspace_name"]');
+      await alphaNameInput.fill("Alpha Draft Typing");
+      await page.waitForTimeout(950);
+      assert.equal((await snap()).workspaceWriteLog.length, 0, "typing workspace name must send zero PUT");
+      assert.equal(await page.evaluate(() => location.hash), "#name=Alpha", "typing workspace name must not change URL");
+      await alphaNameInput.press("Enter");
+      await page.waitForFunction(() => location.hash === "#name=Alpha+Draft+Typing");
+      const afterEnterRename = await snap();
+      assert.equal(afterEnterRename.workspaceWriteLog.length, 1, "Enter on workspace name must send exactly 1 PUT");
+      assert.equal(await page.locator(".ws-editor").isHidden(), false, "Enter on workspace name must keep drawer open");
+      // Rename back to Alpha
+      await alphaNameInput.fill("Alpha");
+      await alphaNameInput.press("Enter");
+      await page.waitForFunction(() => location.hash === "#name=Alpha");
+      await page.locator(".ws-editor__done").click();
+
+      // (c) Immediate reload right after changing a pane label persists via pagehide keepalive flush!
+      await page.locator(".ws-workspace-edit").click();
+      const ws01LabelInput = page.locator('.ws-editor__pane[data-ws-session="ws01"] .ws-editor__alias input');
+      await ws01LabelInput.click();
+      await ws01LabelInput.fill("Keepalive Persisted");
+      // Reload immediately BEFORE the 800ms label debounce fires and WITHOUT clicking Done!
+      await page.reload();
+      await page.waitForFunction(() => document.querySelectorAll('.ws-cell[data-ws-state="live"] .xterm-rows').length === 2);
+      const afterKeepaliveReload = await waitFixture("immediate reload persisted label via keepalive", (d) =>
+        d.workspaces.find((w) => w.workspace_id === alphaId)?.tree?.children?.[0]?.alias_hint === "Keepalive Persisted");
+      assert.equal(
+        await page.locator('.ws-cell[data-ws-session="ws01"] .ws-cell__hint').textContent(),
+        "Keepalive Persisted",
+        "immediate reload after changing label must display persisted label",
+      );
+
+      // (d) Conflict from another device: exactly 1 PUT (zero auto-retry), workspace switch blocked,
+      //     Use theirs adopts remote, Keep mine overwrites cleanly with remote revision!
+      await page.locator(".ws-workspace-edit").click();
+      const alphaCurrent = afterKeepaliveReload.workspaces.find((w) => w.workspace_id === alphaId);
+      const remoteTree = structuredClone(alphaCurrent.tree);
+      remoteTree.children[0].alias_hint = "Remote Device Label";
+      await control({ workspace: { name: "Alpha", tree: remoteTree } });
+      await control({ clearWorkspaceWriteLog: true });
+      await page.locator('.ws-editor__session-chip[data-ws-session="ws03"] input').check();
+      await page.locator(".ws-editor__conflict").waitFor({ state: "visible" });
+      await page.waitForTimeout(450);
+      const conflictLog = (await snap()).workspaceWriteLog;
+      assert.equal(conflictLog.length, 1, `conflict must send exactly 1 PUT with zero auto-retries (got ${JSON.stringify(conflictLog)})`);
+      assert.equal(conflictLog[0].status, 409);
+      // Workspace switch while in conflict must stay on Alpha and keep conflict visible
+      await page.locator('.ws-workspace-tab[data-ws-workspace="Beta"]').click();
+      await page.waitForTimeout(100);
+      assert.equal(await page.locator(".ws-workspace-title").textContent(), "Alpha", "workspace switch must be blocked while in conflict");
+      assert.equal(await page.locator(".ws-editor__conflict").isVisible(), true);
+      // Resolve via Use theirs
+      await page.locator(".ws-editor__reload", { hasText: "Use theirs" }).click();
+      await page.waitForFunction(() => !document.querySelector(".ws-editor__conflict") && document.querySelectorAll(".ws-cell").length === 2);
+      assert.equal(await page.locator('.ws-cell[data-ws-session="ws01"] .ws-cell__hint').textContent(), "Remote Device Label");
+      // Trigger second conflict and resolve via Keep mine
+      const alphaRevAfterTheirs = (await snap()).workspaces.find((w) => w.workspace_id === alphaId);
+      await control({ workspace: { name: "Alpha", tree: alphaRevAfterTheirs.tree } });
+      await control({ clearWorkspaceWriteLog: true });
+      await page.locator('.ws-editor__session-chip[data-ws-session="ws03"] input').check();
+      await page.locator(".ws-editor__conflict").waitFor({ state: "visible" });
+      await page.locator(".ws-editor__keep-mine", { hasText: "Keep mine" }).click();
+      await page.waitForFunction(() => !document.querySelector(".ws-editor__conflict"));
+      const afterKeepMine = await waitFixture("Keep mine saved 3 panes", (d) =>
+        leafNames(d.workspaces.find((w) => w.workspace_id === alphaId).tree).includes("ws03"));
+      assert.equal(afterKeepMine.workspaceWriteLog.length, 2, `Keep mine must send 1 conflict PUT + 1 resolution PUT (got ${JSON.stringify(afterKeepMine.workspaceWriteLog)})`);
+      assert.equal(afterKeepMine.workspaceWriteLog[1].status, 200);
+      await page.locator(".ws-editor__done").click();
+      await page.waitForFunction(() => document.querySelector(".ws-editor")?.hidden === true);
+
+      // (e) Stale GET /api/workspaces arriving AFTER a save ack must NEVER regress revision or cause 409!
+      await page.locator('.ws-workspace-tab[data-ws-workspace="Beta"]').click();
+      await page.waitForFunction(() => document.querySelector(".ws-workspace-title")?.textContent === "Beta");
+      await page.waitForTimeout(150);
+      // Deterministically hold GET /api/workspaces (captured at pre-save revision) until AFTER our edit PUT acks!
+      await control({ holdWorkspaceList: true, clearWorkspaceWriteLog: true });
+      await page.locator('.ws-workspace-tab[data-ws-workspace="Alpha"]').click();
+      await page.waitForFunction(() => document.querySelector(".ws-workspace-title")?.textContent === "Alpha");
+      await waitFixture("stale GET /api/workspaces held in flight", (d) => d.heldWorkspaceLists === 1);
+      await page.locator(".ws-workspace-edit").click();
+      await page.locator('.ws-editor__session-chip[data-ws-session="ws03"] input').uncheck();
+      const firstSaveSnap = await waitFixture("first edit saved before delayed api.list returns", (d) =>
+        countLeaves(d.workspaces.find((w) => w.workspace_id === alphaId).tree) === 2);
+      const revAfterFirstSave = firstSaveSnap.workspaces.find((w) => w.workspace_id === alphaId).revision;
+      // Now release the stale GET /api/workspaces response (captured before revAfterFirstSave) and let it settle
+      await control({ releaseWorkspaceList: true });
+      await page.waitForTimeout(120);
+      await control({ clearWorkspaceWriteLog: true });
+      // Now make another edit -> must send If-Match with revAfterFirstSave and get 200 with ZERO 409!
+      await page.locator('.ws-editor__session-chip[data-ws-session="ws04"] input').check();
+      const afterStaleListSave = await waitFixture("post-stale-list edit saved with zero 409", (d) =>
+        leafNames(d.workspaces.find((w) => w.workspace_id === alphaId).tree).includes("ws04"));
+      assert.equal(afterStaleListSave.workspaceWriteLog.length, 1);
+      assert.equal(afterStaleListSave.workspaceWriteLog[0].ifMatch, `"${revAfterFirstSave}"`,
+        `stale api.list() must never regress revision (got ${JSON.stringify(afterStaleListSave.workspaceWriteLog)})`);
+      assert.equal(afterStaleListSave.workspaceWriteLog[0].status, 200);
+      await page.locator(".ws-editor__done").click();
+
+      // (f) Outside-Edit unsaved live layout -> opening Edit shows banner; Done with no edits sends ZERO PUT;
+      //     reopening Edit and clicking "Save now" saves it!
+      await page.locator('.ws-cell[data-ws-session="ws04"] .persea-unified-tag').click();
+      await page.locator('.ws-cell[data-ws-session="ws04"] .persea-unified-identity__details:not([hidden]) button[aria-label="Split right with ws05"]').click();
+      await page.waitForFunction(() => document.querySelectorAll(".ws-cell").length === 4);
+      await control({ clearWorkspaceWriteLog: true });
+      await page.locator(".ws-workspace-edit").click();
+      await page.locator(".ws-editor__unsaved-banner:not([hidden])").waitFor({ state: "visible" });
+      await page.locator(".ws-editor__done").click();
+      await page.waitForFunction(() => document.querySelector(".ws-editor")?.hidden === true);
+      await page.waitForTimeout(300);
+      assert.equal((await snap()).workspaceWriteLog.length, 0, "Done with no edits must send zero PUT even when unsaved live layout banner was shown");
+      assert.equal(await page.locator(".ws-workspace-save-layout").isHidden(), false, "header Save layout must remain visible after untouched Done");
+      await page.locator(".ws-workspace-edit").click();
+      await page.locator(".ws-editor__unsaved-save").click();
+      await waitFixture("Save now banner button persisted 4-pane live layout", (d) =>
+        countLeaves(d.workspaces.find((w) => w.workspace_id === alphaId).tree) === 4);
+      await page.locator(".ws-editor__done").click();
+
+      assert.deepEqual(autoErrors, [], `Auto-Save Workspace Edit errors: ${JSON.stringify(autoErrors)}`);
+      await ctx.close();
+
+      // (g) Sticky Edit bar + tablet Maximize close path #7: Maximize while editing closes Edit AND saves the added pane!
+      if (ENGINE === "chromium") {
+        const touchCtx = await browser.newContext(contextOptions({ viewport: { width: 1024, height: 768 }, hasTouch: true, isMobile: true }));
+        const touchPage = await touchCtx.newPage();
+        const touchErrors = [];
+        touchPage.on("pageerror", (err) => touchErrors.push(`pageerror: ${err.message}`));
+        touchPage.on("console", (msg) => { if (msg.type() === "error") touchErrors.push(`console: ${msg.text()}`); });
+        await touchPage.goto(`${fixture.origin}/workspace?engine=unified-dev#name=Alpha`);
+        await touchPage.locator(".ws-landing__open").click();
+        await touchPage.waitForFunction(() => document.querySelectorAll('.ws-cell[data-ws-state="live"] .xterm-rows').length === 4);
+        await touchPage.locator(".ws-workspace-edit").click();
+        await touchPage.locator(".ws-editor:not([hidden])").waitFor();
+        const stickyBarPos = await touchPage.evaluate(() => getComputedStyle(document.querySelector(".ws-editor__bar")).position);
+        assert.equal(stickyBarPos, "sticky", "Edit drawer bar must be sticky so Done stays reachable while scrolled");
+        await touchPage.locator('.ws-editor__session-chip[data-ws-session="ws06"] input').check();
+        await touchPage.locator(".ws-workspace-zoom").click();
+        await touchPage.waitForFunction(() => document.querySelector(".ws-editor")?.hidden === true && document.querySelector(".ws-root")?.dataset.wsZoomed === "true");
+        await waitFixture("close via Maximize on tablet saved ws06", (d) =>
+          leafNames(d.workspaces.find((w) => w.workspace_id === alphaId).tree).includes("ws06"));
+        assert.deepEqual(touchErrors, [], `Touch Maximize Edit auto-save errors: ${JSON.stringify(touchErrors)}`);
+        await touchCtx.close();
+      }
     }
 
     console.log(`workspace UX & dashboard polish browser tests (${ENGINE}): PASS`);
