@@ -1,4 +1,4 @@
-import { refreshCSRFToken } from "./csrf_refresh";
+import { csrfTokenOrRefresh, refreshCSRFToken } from "./csrf_refresh";
 import { boundedFetch } from "./bounded_fetch";
 import { parseWorkspaceTree, serializeWorkspace, WORKSPACE_STORE_VERSION, type WorkspaceNode } from "./workspace_model";
 import { boundedWorkspaceName } from "./workspace_url";
@@ -18,6 +18,11 @@ export type WorkspaceRecord = Readonly<{
 export type WorkspaceMetadataInput = Readonly<{
   description?: string;
   tags?: readonly string[];
+}>;
+
+export type WorkspaceUpdateOptions = Readonly<{
+  signal?: AbortSignal;
+  keepalive?: boolean;
 }>;
 
 export type WorkspaceList = Readonly<{ version: 1; items: readonly WorkspaceRecord[] }>;
@@ -60,7 +65,54 @@ function integer(value: unknown, label: string, minimum = 0): number {
   return value;
 }
 
-const WORKSPACE_TAG_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
+export const WORKSPACE_DESCRIPTION_MAX_LENGTH = 512;
+export const WORKSPACE_TAGS_MAX_COUNT = 16;
+export const WORKSPACE_TAG_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
+
+function descriptionProblem(value: string): string | undefined {
+  let count = 0;
+  for (const ch of value) {
+    const cp = ch.codePointAt(0) ?? 0;
+    if (cp >= 0xd800 && cp <= 0xdfff) return "Description contains an invalid Unicode character.";
+    if (cp <= 0x1f || (cp >= 0x7f && cp <= 0x9f)) return "Description cannot contain control characters.";
+    count += 1;
+    if (count > WORKSPACE_DESCRIPTION_MAX_LENGTH) return `Description must be at most ${WORKSPACE_DESCRIPTION_MAX_LENGTH} characters.`;
+  }
+  if (/\p{Cf}/u.test(value)) return "Description cannot contain invisible format characters.";
+  return undefined;
+}
+
+export function validateWorkspaceDescription(
+  raw: string,
+): Readonly<{ ok: true; value: string }> | Readonly<{ ok: false; message: string }> {
+  const trimmed = raw.trim();
+  const problem = descriptionProblem(trimmed);
+  if (problem) return Object.freeze({ ok: false, message: problem });
+  return Object.freeze({ ok: true, value: trimmed });
+}
+
+export function validateWorkspaceTags(
+  raw: string,
+): Readonly<{ ok: true; value: readonly string[] }> | Readonly<{ ok: false; message: string }> {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const part of raw.split(/[\s,]+/)) {
+    const tag = part.trim().toLowerCase();
+    if (!tag || seen.has(tag)) continue;
+    if (!WORKSPACE_TAG_RE.test(tag)) {
+      return Object.freeze({
+        ok: false,
+        message: `Tag "${tag}" must start with a letter or digit and use only a-z, 0-9, _ or - (max 32 chars).`,
+      });
+    }
+    seen.add(tag);
+    out.push(tag);
+    if (out.length > WORKSPACE_TAGS_MAX_COUNT) {
+      return Object.freeze({ ok: false, message: `Use at most ${WORKSPACE_TAGS_MAX_COUNT} tags.` });
+    }
+  }
+  return Object.freeze({ ok: true, value: Object.freeze(out) });
+}
 
 function objectWithOptional(value: unknown, required: readonly string[], optional: readonly string[], label: string): ObjectValue {
   if (value === null || typeof value !== "object" || Array.isArray(value)) throw new Error(`${label} must be an object`);
@@ -77,18 +129,14 @@ function objectWithOptional(value: unknown, required: readonly string[], optiona
 
 function optionalDescription(value: unknown, label: string): string | undefined {
   if (value === undefined) return undefined;
-  if (typeof value !== "string" || value.trim() !== value || [...value].length > 512) throw new Error(`${label} is invalid`);
-  for (const ch of value) {
-    const cp = ch.codePointAt(0) ?? 0;
-    if (cp <= 0x1f || (cp >= 0x7f && cp <= 0x9f)) throw new Error(`${label} contains control characters`);
-  }
-  if (/\p{Cf}/u.test(value)) throw new Error(`${label} contains format characters`);
+  if (typeof value !== "string" || value.trim() !== value) throw new Error(`${label} is invalid`);
+  if (descriptionProblem(value) !== undefined) throw new Error(`${label} is invalid`);
   return value === "" ? undefined : value;
 }
 
 function optionalTags(value: unknown, label: string): readonly string[] | undefined {
   if (value === undefined) return undefined;
-  if (!Array.isArray(value) || value.length > 16) throw new Error(`${label} is invalid`);
+  if (!Array.isArray(value) || value.length > WORKSPACE_TAGS_MAX_COUNT) throw new Error(`${label} is invalid`);
   const seen = new Set<string>();
   const out: string[] = [];
   for (const item of value) {
@@ -154,7 +202,7 @@ function mutationBody(name: string, tree: WorkspaceNode, meta?: WorkspaceMetadat
 
 async function failure(response: Response): Promise<WorkspaceAPIError> {
   if (response.status === 409) {
-    try { return new WorkspaceAPIError("conflict", 409, parseRecord(await response.json(), "workspace conflict")); } catch { return new WorkspaceAPIError("unavailable", 409); }
+    try { return new WorkspaceAPIError("conflict", 409, parseRecord(await response.json(), "workspace conflict")); } catch { return new WorkspaceAPIError("conflict", 409); }
   }
   return new WorkspaceAPIError(workspaceAPIErrorCode(response.status), response.status);
 }
@@ -175,11 +223,21 @@ export class WorkspaceAPI {
     return this.mutate("/api/workspaces", "POST", name, tree, undefined, meta, sig);
   }
 
-  async update(record: Pick<WorkspaceRecord, "workspaceId" | "revision">, name: string, tree: WorkspaceNode, signalOrMeta?: AbortSignal | WorkspaceMetadataInput, signal?: AbortSignal): Promise<WorkspaceRecord> {
+  async update(
+    record: Pick<WorkspaceRecord, "workspaceId" | "revision">,
+    name: string,
+    tree: WorkspaceNode,
+    signalOrMeta?: AbortSignal | WorkspaceMetadataInput,
+    signalOrOptions?: AbortSignal | WorkspaceUpdateOptions,
+  ): Promise<WorkspaceRecord> {
     const isSignal = signalOrMeta !== undefined && typeof (signalOrMeta as AbortSignal).aborted === "boolean";
     const meta = isSignal ? undefined : (signalOrMeta as WorkspaceMetadataInput | undefined);
-    const sig = isSignal ? (signalOrMeta as AbortSignal) : signal;
-    return this.mutate(`/api/workspaces/${encodeURIComponent(record.workspaceId)}`, "PUT", name, tree, record.revision, meta, sig);
+    const secondIsSignal = signalOrOptions !== undefined && typeof (signalOrOptions as AbortSignal).aborted === "boolean";
+    const sig = isSignal
+      ? (signalOrMeta as AbortSignal)
+      : (secondIsSignal ? (signalOrOptions as AbortSignal) : (signalOrOptions as WorkspaceUpdateOptions | undefined)?.signal);
+    const keepalive = !secondIsSignal && (signalOrOptions as WorkspaceUpdateOptions | undefined)?.keepalive === true;
+    return this.mutate(`/api/workspaces/${encodeURIComponent(record.workspaceId)}`, "PUT", name, tree, record.revision, meta, sig, keepalive);
   }
 
   async delete(record: Pick<WorkspaceRecord, "workspaceId" | "revision">, signal?: AbortSignal): Promise<void> {
@@ -191,17 +249,31 @@ export class WorkspaceAPI {
     if (!response.ok) throw await failure(response);
   }
 
-  private async mutate(url: string, method: "POST" | "PUT", name: string, tree: WorkspaceNode, revision: number | undefined, meta?: WorkspaceMetadataInput, signal?: AbortSignal): Promise<WorkspaceRecord> {
+  private async mutate(
+    url: string,
+    method: "POST" | "PUT",
+    name: string,
+    tree: WorkspaceNode,
+    revision: number | undefined,
+    meta?: WorkspaceMetadataInput,
+    signal?: AbortSignal,
+    keepalive = false,
+  ): Promise<WorkspaceRecord> {
     const body = mutationBody(name, tree, meta);
-    const token = await refreshCSRFToken(signal, this.fetcher);
-    const response = await this.fetcher(url, {
-      method, cache: "no-store", credentials: "same-origin", signal,
+    const tokenOrPromise = csrfTokenOrRefresh(signal, this.fetcher);
+    const token = typeof tokenOrPromise === "string" ? tokenOrPromise : await tokenOrPromise;
+    const fetchInit: RequestInit = {
+      method, cache: "no-store", credentials: "same-origin",
+      ...(keepalive ? { keepalive: true } : { signal }),
       headers: {
         "Content-Type": "application/json", "X-Persea-CSRF": token,
         ...(revision === undefined ? {} : { "If-Match": `"${revision}"` }),
       },
       body,
-    });
+    };
+    const response = keepalive && this.fetcher === boundedFetch
+      ? await globalThis.fetch(url, fetchInit)
+      : await this.fetcher(url, fetchInit);
     if (!response.ok) throw await failure(response);
     try { return parseRecord(await response.json(), "workspace response"); } catch { throw new WorkspaceAPIError("unavailable", response.status); }
   }

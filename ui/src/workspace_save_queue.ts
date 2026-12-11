@@ -1,0 +1,441 @@
+import { serializeWorkspace, type WorkspaceNode } from "./workspace_model";
+import {
+  WorkspaceAPIError,
+  type WorkspaceMetadataInput,
+  type WorkspaceRecord,
+  type WorkspaceUpdateOptions,
+} from "./workspace_api";
+
+export const DEFAULT_RETRY_DELAYS_MS: readonly number[] = Object.freeze([1000, 2000, 4000, 8000, 16000, 30000]);
+
+export type WorkspaceSnapshot = Readonly<{
+  name: string;
+  description: string;
+  tags: readonly string[];
+  tree: WorkspaceNode;
+}>;
+
+export type WorkspaceSaveQueueState =
+  | Readonly<{ kind: "saved"; savedDurationMs?: number }>
+  | Readonly<{ kind: "pending" }>
+  | Readonly<{ kind: "saving" }>
+  | Readonly<{ kind: "retrying"; attempt: number; nextDelayMs: number }>
+  | Readonly<{ kind: "conflict"; current?: WorkspaceRecord }>
+  | Readonly<{ kind: "failed"; reason: "refused" | "deleted" | "capacity" }>;
+
+export type WorkspaceSaveQueueDeps = Readonly<{
+  update: (
+    record: Pick<WorkspaceRecord, "workspaceId" | "revision">,
+    name: string,
+    tree: WorkspaceNode,
+    meta: WorkspaceMetadataInput,
+    options?: WorkspaceUpdateOptions,
+  ) => Promise<WorkspaceRecord>;
+  onStateChange?: (state: WorkspaceSaveQueueState) => void;
+  onAck?: (record: WorkspaceRecord, body: WorkspaceSnapshot, durationMs: number) => void;
+  onNameTaken?: (takenName: string, restoredName: string, owner: WorkspaceRecord) => void;
+  now?: () => number;
+  setTimeout?: (fn: () => void, ms: number) => ReturnType<typeof setTimeout>;
+  clearTimeout?: (id: ReturnType<typeof setTimeout>) => void;
+  isHidden?: () => boolean;
+  retryDelaysMs?: readonly number[];
+}>;
+
+export function snapshotOfRecord(record: WorkspaceRecord): WorkspaceSnapshot {
+  return Object.freeze({
+    name: record.name,
+    description: record.description ?? "",
+    tags: Object.freeze([...(record.tags ?? [])]),
+    tree: record.tree,
+  });
+}
+
+export function snapshotsEqual(a: WorkspaceSnapshot, b: WorkspaceSnapshot): boolean {
+  if (a.name !== b.name) return false;
+  if (a.description !== b.description) return false;
+  if (a.tags.length !== b.tags.length) return false;
+  for (let i = 0; i < a.tags.length; i += 1) {
+    if (a.tags[i] !== b.tags[i]) return false;
+  }
+  return JSON.stringify(serializeWorkspace(a.tree).root) === JSON.stringify(serializeWorkspace(b.tree).root);
+}
+
+/**
+ * Forward-only revision guard: an authoritative record replaces current ONLY
+ * when it belongs to the same workspace and carries a strictly higher revision.
+ */
+export function mergeForwardRevision(current: WorkspaceRecord, incoming: WorkspaceRecord): WorkspaceRecord {
+  if (incoming.workspaceId !== current.workspaceId) return current;
+  return incoming.revision > current.revision ? incoming : current;
+}
+
+/**
+ * Single-flight, coalescing, revision-monotonic save queue for one saved
+ * workspace. Pure logic with injectable clock and timers so concurrency and
+ * conflict recovery can be verified deterministically in unit tests.
+ *
+ * Invariants:
+ * - At most one PUT in flight per workspace.
+ * - `If-Match` always uses the highest confirmed revision (`ack.revision`).
+ * - N rapid edits coalesce into at most 2 PUTs.
+ * - Never aborts an in-flight PUT (prevents self-409s).
+ * - Decides completion via `version === ackedVersion`, never by comparing
+ *   against the server's normalized copy (prevents endless save loops).
+ * - Never auto-retries a 409 conflict; adopts our own timed-out write cleanly
+ *   when the 409 body matches the exact payload we sent.
+ */
+export class WorkspaceSaveQueue {
+  private ack: WorkspaceRecord;
+  private ackedBody?: WorkspaceSnapshot;
+  private desired: WorkspaceSnapshot;
+  private version = 0;
+  private ackedVersion = 0;
+  private inflight?: Promise<void>;
+  private timer?: ReturnType<typeof setTimeout>;
+  private retryAttempt = 0;
+  private hiddenPaused = false;
+  private pendingKeepalive = false;
+  private disposed = false;
+  private stateVal: WorkspaceSaveQueueState = Object.freeze({ kind: "saved" });
+
+  private readonly nowFn: () => number;
+  private readonly setTimeoutFn: (fn: () => void, ms: number) => ReturnType<typeof setTimeout>;
+  private readonly clearTimeoutFn: (id: ReturnType<typeof setTimeout>) => void;
+  private readonly isHiddenFn: () => boolean;
+  private readonly retryDelays: readonly number[];
+
+  constructor(initial: WorkspaceRecord, private readonly deps: WorkspaceSaveQueueDeps) {
+    this.ack = initial;
+    this.desired = snapshotOfRecord(initial);
+    this.nowFn = deps.now ?? (() => Date.now());
+    this.setTimeoutFn = deps.setTimeout ?? ((fn, ms) => setTimeout(fn, ms));
+    this.clearTimeoutFn = deps.clearTimeout ?? ((id) => clearTimeout(id));
+    this.isHiddenFn = deps.isHidden ?? (() => false);
+    this.retryDelays = deps.retryDelaysMs && deps.retryDelaysMs.length > 0 ? deps.retryDelaysMs : DEFAULT_RETRY_DELAYS_MS;
+  }
+
+  get workspaceId(): string { return this.ack.workspaceId; }
+  get revision(): number { return this.ack.revision; }
+  get acknowledged(): WorkspaceRecord { return this.ack; }
+  get desiredSnapshot(): WorkspaceSnapshot { return this.desired; }
+  get state(): WorkspaceSaveQueueState { return this.stateVal; }
+
+  isBusy(): boolean {
+    return this.inflight !== undefined
+      || this.version !== this.ackedVersion
+      || this.stateVal.kind === "pending"
+      || this.stateVal.kind === "saving"
+      || this.stateVal.kind === "retrying";
+  }
+
+  isConflict(): boolean {
+    return this.stateVal.kind === "conflict";
+  }
+
+  isIdle(): boolean {
+    return this.inflight === undefined
+      && this.timer === undefined
+      && this.version === this.ackedVersion
+      && this.stateVal.kind === "saved";
+  }
+
+  /**
+   * Forward-only revision observation (e.g. from background `api.list()`).
+   * Never lets `ack.revision` move backwards; when idle, also updates `desired`
+   * so future edits start from the latest acknowledged server snapshot.
+   */
+  observeAuthoritative(record: WorkspaceRecord): boolean {
+    if (record.workspaceId !== this.ack.workspaceId || record.revision <= this.ack.revision) {
+      return false;
+    }
+    this.ack = record;
+    if (this.isIdle()) {
+      this.desired = snapshotOfRecord(record);
+      this.ackedBody = undefined;
+    }
+    return true;
+  }
+
+  set(snapshot: WorkspaceSnapshot, delayMs: number): void {
+    this.desired = snapshot;
+    this.version += 1;
+    if (this.stateVal.kind === "conflict" || this.stateVal.kind === "failed") {
+      return;
+    }
+    if (!this.inflight && snapshotsEqual(snapshot, this.ackedBody ?? snapshotOfRecord(this.ack))) {
+      this.clearTimer();
+      this.retryAttempt = 0;
+      this.hiddenPaused = false;
+      this.ackedVersion = this.version;
+      this.setState(Object.freeze({ kind: "saved" }));
+      return;
+    }
+    this.retryAttempt = 0;
+    this.hiddenPaused = false;
+    if (!this.inflight) {
+      this.setState(Object.freeze({ kind: "pending" }));
+    }
+    this.rearm(delayMs);
+  }
+
+  /**
+   * Clears a non-conflict refusal failure (e.g. after the user clicks Undo on
+   * a 400/413/428 refusal) and schedules saving the replacement snapshot.
+   */
+  resumeWith(snapshot: WorkspaceSnapshot, delayMs = 0): void {
+    if (this.stateVal.kind === "failed") {
+      this.stateVal = Object.freeze({ kind: "pending" });
+    }
+    this.set(snapshot, delayMs);
+  }
+
+  flush(options?: Readonly<{ keepalive?: boolean }>): void {
+    this.clearTimer();
+    if (options?.keepalive) {
+      this.pendingKeepalive = true;
+    }
+    if (this.stateVal.kind === "conflict" || this.stateVal.kind === "failed") {
+      this.pendingKeepalive = false;
+      return;
+    }
+    if (this.stateVal.kind === "retrying") {
+      this.retryAttempt = 0;
+      this.hiddenPaused = false;
+    }
+    this.pump();
+  }
+
+  retryNow(): void {
+    if (this.stateVal.kind !== "retrying" && this.stateVal.kind !== "failed") return;
+    if (this.version === this.ackedVersion) {
+      this.setState(Object.freeze({ kind: "saved" }));
+      return;
+    }
+    this.clearTimer();
+    this.retryAttempt = 0;
+    this.hiddenPaused = false;
+    this.setState(Object.freeze({ kind: "pending" }));
+    this.pump();
+  }
+
+  resolveUseTheirs(authoritative: WorkspaceRecord): void {
+    if (authoritative.workspaceId === this.ack.workspaceId && authoritative.revision >= this.ack.revision) {
+      this.ack = authoritative;
+    }
+    this.clearTimer();
+    this.retryAttempt = 0;
+    this.hiddenPaused = false;
+    this.pendingKeepalive = false;
+    this.ackedBody = undefined;
+    this.desired = snapshotOfRecord(this.ack);
+    this.ackedVersion = this.version;
+    this.setState(Object.freeze({ kind: "saved" }));
+  }
+
+  resolveKeepMine(authoritative?: WorkspaceRecord): void {
+    const candidate = authoritative
+      ?? (this.stateVal.kind === "conflict" ? this.stateVal.current : undefined);
+    if (candidate && candidate.workspaceId === this.ack.workspaceId && candidate.revision > this.ack.revision) {
+      this.ack = candidate;
+    }
+    this.clearTimer();
+    this.retryAttempt = 0;
+    this.hiddenPaused = false;
+    this.ackedBody = undefined;
+    if (this.version === this.ackedVersion) {
+      this.version += 1;
+    }
+    this.setState(Object.freeze({ kind: "pending" }));
+    this.pump();
+  }
+
+  setPageHidden(hidden: boolean): void {
+    if (hidden) {
+      if (this.stateVal.kind === "retrying" && this.timer !== undefined) {
+        this.clearTimer();
+        this.hiddenPaused = true;
+      }
+      return;
+    }
+    if (this.hiddenPaused && this.stateVal.kind === "retrying" && !this.disposed) {
+      this.hiddenPaused = false;
+      this.retryAttempt = 0;
+      this.pump();
+    }
+  }
+
+  onOnline(): void {
+    if (this.disposed || this.stateVal.kind !== "retrying") return;
+    this.clearTimer();
+    this.hiddenPaused = false;
+    this.retryAttempt = 0;
+    this.pump();
+  }
+
+  /**
+   * Stops future timers on teardown without aborting any in-flight PUT.
+   */
+  dispose(): void {
+    this.disposed = true;
+    this.clearTimer();
+  }
+
+  private clearTimer(): void {
+    if (this.timer !== undefined) {
+      this.clearTimeoutFn(this.timer);
+      this.timer = undefined;
+    }
+  }
+
+  private rearm(delayMs: number): void {
+    this.clearTimer();
+    if (this.inflight) return;
+    if (delayMs <= 0) {
+      this.pump();
+      return;
+    }
+    this.timer = this.setTimeoutFn(() => {
+      this.timer = undefined;
+      this.pump();
+    }, delayMs);
+  }
+
+  private setState(next: WorkspaceSaveQueueState): void {
+    this.stateVal = next;
+    this.deps.onStateChange?.(next);
+  }
+
+  private pump(): void {
+    if (this.inflight) return;
+    if (this.stateVal.kind === "conflict" || this.stateVal.kind === "failed") return;
+    if (this.version === this.ackedVersion) {
+      this.pendingKeepalive = false;
+      if (this.stateVal.kind !== "saved") {
+        this.setState(Object.freeze({ kind: "saved" }));
+      }
+      return;
+    }
+
+    this.clearTimer();
+    const body = this.desired;
+    const sentVersion = this.version;
+    const keepalive = this.pendingKeepalive;
+    this.pendingKeepalive = false;
+
+    if (snapshotsEqual(body, this.ackedBody ?? snapshotOfRecord(this.ack))) {
+      this.ackedVersion = sentVersion;
+      this.retryAttempt = 0;
+      this.setState(Object.freeze({ kind: "saved" }));
+      return;
+    }
+
+    const startedAt = this.nowFn();
+    this.setState(Object.freeze({ kind: "saving" }));
+
+    let request: Promise<WorkspaceRecord>;
+    try {
+      request = this.deps.update(
+        { workspaceId: this.ack.workspaceId, revision: this.ack.revision },
+        body.name,
+        body.tree,
+        { description: body.description, tags: body.tags },
+        keepalive ? Object.freeze({ keepalive: true }) : undefined,
+      );
+    } catch (syncErr) {
+      request = Promise.reject(syncErr);
+    }
+
+    const flight = request.then(
+      (record) => {
+        const durationMs = Math.max(0, this.nowFn() - startedAt);
+        this.ack = mergeForwardRevision(this.ack, record);
+        this.ackedBody = body;
+        this.ackedVersion = sentVersion;
+        this.retryAttempt = 0;
+        this.inflight = undefined;
+        this.deps.onAck?.(this.ack, body, durationMs);
+
+        if (!this.disposed && this.version !== this.ackedVersion) {
+          if (snapshotsEqual(this.desired, this.ackedBody)) {
+            this.ackedVersion = this.version;
+            this.setState(Object.freeze({ kind: "saved", savedDurationMs: durationMs }));
+          } else {
+            this.pump();
+          }
+          return;
+        }
+        this.setState(Object.freeze({ kind: "saved", savedDurationMs: durationMs }));
+      },
+      (error: unknown) => {
+        const durationMs = Math.max(0, this.nowFn() - startedAt);
+        this.inflight = undefined;
+
+        if (error instanceof WorkspaceAPIError) {
+          if (error.code === "conflict") {
+            if (error.current && error.current.workspaceId === this.ack.workspaceId) {
+              if (snapshotsEqual(snapshotOfRecord(error.current), body)) {
+                // Our own write committed on the server after a client timeout.
+                this.ack = mergeForwardRevision(this.ack, error.current);
+                this.ackedBody = body;
+                this.ackedVersion = sentVersion;
+                this.retryAttempt = 0;
+                this.deps.onAck?.(this.ack, body, durationMs);
+                if (!this.disposed && this.version !== this.ackedVersion) {
+                  this.pump();
+                } else {
+                  this.setState(Object.freeze({ kind: "saved", savedDurationMs: durationMs }));
+                }
+                return;
+              }
+              this.setState(Object.freeze({ kind: "conflict", current: error.current }));
+              return;
+            }
+            if (error.current && error.current.workspaceId !== this.ack.workspaceId) {
+              // Name collision against a different workspace: keep saving layout/metadata
+              // under the last acknowledged name so nothing else in the burst is lost.
+              const restoredName = this.ack.name;
+              this.deps.onNameTaken?.(body.name, restoredName, error.current);
+              this.desired = Object.freeze({ ...this.desired, name: restoredName });
+              this.version += 1;
+              if (!this.disposed) {
+                this.pump();
+              }
+              return;
+            }
+            // 409 without a parseable conflict record: never auto-retry.
+            this.setState(Object.freeze({ kind: "conflict" }));
+            return;
+          }
+          if (error.code === "invalid") {
+            this.setState(Object.freeze({ kind: "failed", reason: "refused" }));
+            return;
+          }
+          if (error.code === "not_found") {
+            this.setState(Object.freeze({ kind: "failed", reason: "deleted" }));
+            return;
+          }
+          if (error.code === "capacity") {
+            this.setState(Object.freeze({ kind: "failed", reason: "capacity" }));
+            return;
+          }
+        }
+
+        // Transient failure (429 / 5xx / network / client timeout): exponential backoff.
+        const nextDelayMs = this.retryDelays[Math.min(this.retryAttempt, this.retryDelays.length - 1)]!;
+        this.retryAttempt += 1;
+        this.setState(Object.freeze({ kind: "retrying", attempt: this.retryAttempt, nextDelayMs }));
+        if (this.disposed) return;
+        if (this.isHiddenFn()) {
+          this.hiddenPaused = true;
+          return;
+        }
+        this.timer = this.setTimeoutFn(() => {
+          this.timer = undefined;
+          this.pump();
+        }, nextDelayMs);
+      },
+    );
+
+    this.inflight = flight;
+  }
+}

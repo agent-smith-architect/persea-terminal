@@ -104,6 +104,12 @@ function startWorkspaceFixture(ui, options = {}) {
     requestsByPath: {},
     holdInventoryMs: 0,
     holdWorkspaceWriteMs: 0,
+    holdWorkspaceWrite: false,
+    heldWorkspaceWriteResolvers: [],
+    holdWorkspaceListMs: 0,
+    holdWorkspaceList: false,
+    heldWorkspaceListResolvers: [],
+    workspaceWriteLog: [],
   };
 
   function makeSession(name, patch = {}) {
@@ -178,6 +184,14 @@ function startWorkspaceFixture(ui, options = {}) {
     snippets.reset();
     state.holdInventoryMs = 0;
     state.holdWorkspaceWriteMs = 0;
+    state.holdWorkspaceWrite = false;
+    for (const resolve of state.heldWorkspaceWriteResolvers) resolve();
+    state.heldWorkspaceWriteResolvers = [];
+    state.holdWorkspaceListMs = 0;
+    state.holdWorkspaceList = false;
+    for (const resolve of state.heldWorkspaceListResolvers) resolve();
+    state.heldWorkspaceListResolvers = [];
+    state.workspaceWriteLog = [];
     for (const name of names) makeSession(name);
   }
   // The /api/snippets store double (clipboard): ONE store for the whole document,
@@ -198,9 +212,9 @@ function startWorkspaceFixture(ui, options = {}) {
     };
   }
 
-  function putWorkspace(name, tree) {
+  function putWorkspace(name, tree, meta) {
     const normalized = name.toLowerCase();
-    const record = workspaceWire(name, tree, state.workspaces.get(normalized));
+    const record = workspaceWire(name, tree, state.workspaces.get(normalized), meta);
     state.workspaces.set(normalized, record);
     return record;
   }
@@ -243,6 +257,9 @@ function startWorkspaceFixture(ui, options = {}) {
     preferences: { ...state.preferences },
     requestsByPath: { ...state.requestsByPath },
     workspaces: [...state.workspaces.values()].map((record) => ({ ...record })),
+    workspaceWriteLog: state.workspaceWriteLog.map((entry) => ({ ...entry })),
+    heldWorkspaceWrites: state.heldWorkspaceWriteResolvers.length,
+    heldWorkspaceLists: state.heldWorkspaceListResolvers.length,
     ephemeralShells: [...state.ephemeralShells.values()].map((s) => ({
       name: s.name, sessionId: s.sessionId, panePath: s.panePath || "", busyCommand: s.busyCommand || "",
       liveAttachments: state.attachments.filter((a) => a.sessionId === s.sessionId && a.socket && !a.socket.closed).length,
@@ -331,10 +348,24 @@ function startWorkspaceFixture(ui, options = {}) {
       if (request.method === "POST") {
         const input = (await readJSON(request)) || {};
         if (input.reset) reset(input.sessions || ["ws01", "ws02", "ws03", "ws04", "ws05", "ws06"]);
-        if (input.workspace && typeof input.workspace.name === "string" && input.workspace.tree) putWorkspace(input.workspace.name, input.workspace.tree);
+        if (input.workspace && typeof input.workspace.name === "string" && input.workspace.tree) putWorkspace(input.workspace.name, input.workspace.tree, input.workspace);
         if (typeof input.dropWorkspace === "string") state.workspaces.delete(input.dropWorkspace.toLowerCase());
         if (typeof input.holdInventoryMs === "number") state.holdInventoryMs = input.holdInventoryMs;
         if (typeof input.holdWorkspaceWriteMs === "number") state.holdWorkspaceWriteMs = input.holdWorkspaceWriteMs;
+        if (typeof input.holdWorkspaceWrite === "boolean") state.holdWorkspaceWrite = input.holdWorkspaceWrite;
+        if (input.releaseWorkspaceWrite) {
+          state.holdWorkspaceWrite = false;
+          const resolvers = state.heldWorkspaceWriteResolvers.splice(0);
+          for (const resolve of resolvers) resolve();
+        }
+        if (typeof input.holdWorkspaceListMs === "number") state.holdWorkspaceListMs = input.holdWorkspaceListMs;
+        if (typeof input.holdWorkspaceList === "boolean") state.holdWorkspaceList = input.holdWorkspaceList;
+        if (input.releaseWorkspaceList) {
+          state.holdWorkspaceList = false;
+          const resolvers = state.heldWorkspaceListResolvers.splice(0);
+          for (const resolve of resolvers) resolve();
+        }
+        if (input.clearWorkspaceWriteLog) state.workspaceWriteLog = [];
         if (typeof input.usageGauge === "boolean") state.usageGauge = input.usageGauge;
         if (input.usagePayload && typeof input.usagePayload === "object") state.usagePayload = input.usagePayload;
         if (Array.isArray(input.fileBrowserRealms)) state.fileBrowserRealms = input.fileBrowserRealms.map(String);
@@ -839,9 +870,21 @@ function startWorkspaceFixture(ui, options = {}) {
     if (request.method === "GET" && url.pathname === "/api/workspaces") {
       state.counters.workspaceReads += 1;
       if (chargeRateLimit("/api/workspaces")) { response.writeHead(429); response.end("too many requests"); return; }
+      const payload = JSON.stringify({ version: 1, items: [...state.workspaces.values()] });
+      if (state.holdWorkspaceList) {
+        state.holdWorkspaceList = false;
+        await new Promise((done) => { state.heldWorkspaceListResolvers.push(done); });
+        if (response.destroyed) return;
+      }
+      if (state.holdWorkspaceListMs > 0) {
+        const hold = state.holdWorkspaceListMs;
+        state.holdWorkspaceListMs = 0;
+        await new Promise((done) => setTimeout(done, hold));
+        if (response.destroyed) return;
+      }
       response.setHeader("Content-Type", "application/json");
       response.setHeader("Set-Cookie", `__Host-persea-terminal-csrf=${CSRF_TOKEN}; Path=/; Secure; SameSite=Strict`);
-      response.end(JSON.stringify({ version: 1, items: [...state.workspaces.values()] }));
+      response.end(payload);
       return;
     }
     if (request.method === "POST" && url.pathname === "/api/workspaces") {
@@ -862,6 +905,23 @@ function startWorkspaceFixture(ui, options = {}) {
     if (request.method === "PUT" && workspaceMatch) {
       state.counters.workspaceWrites += 1;
       const body = await readJSON(request);
+      const ifMatch = typeof request.headers["if-match"] === "string" ? request.headers["if-match"] : "";
+      const logPut = (status, revision) => {
+        state.workspaceWriteLog.push({
+          method: "PUT",
+          workspaceId: workspaceMatch[1],
+          ifMatch,
+          name: typeof body?.name === "string" ? body.name : "",
+          status,
+          at: Date.now(),
+          ...(revision !== undefined ? { revision } : {}),
+        });
+      };
+      if (state.holdWorkspaceWrite) {
+        state.holdWorkspaceWrite = false;
+        await new Promise((done) => { state.heldWorkspaceWriteResolvers.push(done); });
+        if (response.destroyed) return;
+      }
       if (state.holdWorkspaceWriteMs > 0) {
         const hold = state.holdWorkspaceWriteMs;
         state.holdWorkspaceWriteMs = 0;
@@ -869,14 +929,15 @@ function startWorkspaceFixture(ui, options = {}) {
         if (response.destroyed) return;
       }
       const current = [...state.workspaces.values()].find((record) => record.workspace_id === workspaceMatch[1]);
-      if (request.headers["x-persea-csrf"] !== CSRF_TOKEN || !body || body.version !== 1 || typeof body.name !== "string" || !body.tree) { response.writeHead(400); response.end("invalid"); return; }
-      if (!current) { response.writeHead(404); response.end("not found"); return; }
-      if (request.headers["if-match"] !== `"${current.revision}"`) { response.setHeader("Content-Type", "application/json"); response.writeHead(409); response.end(JSON.stringify(current)); return; }
+      if (request.headers["x-persea-csrf"] !== CSRF_TOKEN || !body || body.version !== 1 || typeof body.name !== "string" || !body.tree) { logPut(400); response.writeHead(400); response.end("invalid"); return; }
+      if (!current) { logPut(404); response.writeHead(404); response.end("not found"); return; }
+      if (ifMatch !== `"${current.revision}"`) { logPut(409, current.revision); response.setHeader("Content-Type", "application/json"); response.writeHead(409); response.end(JSON.stringify(current)); return; }
       const owner = state.workspaces.get(body.name.toLowerCase());
-      if (owner && owner.workspace_id !== current.workspace_id) { response.setHeader("Content-Type", "application/json"); response.writeHead(409); response.end(JSON.stringify(owner)); return; }
+      if (owner && owner.workspace_id !== current.workspace_id) { logPut(409, owner.revision); response.setHeader("Content-Type", "application/json"); response.writeHead(409); response.end(JSON.stringify(owner)); return; }
       state.workspaces.delete(current.normalized_name);
       const next = workspaceWire(body.name, body.tree, current, body);
       state.workspaces.set(next.normalized_name, next);
+      logPut(200, next.revision);
       response.setHeader("Content-Type", "application/json");
       response.end(JSON.stringify(next));
       return;

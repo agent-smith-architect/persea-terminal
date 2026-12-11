@@ -182,6 +182,7 @@ const STATE = `(() => {
     workspaceTitle: document.querySelector(".ws-workspace-title")?.textContent ?? "",
     editing: !!document.querySelector(".ws-editor:not([hidden])"),
     editorStatus: document.querySelector(".ws-editor__status")?.textContent ?? "",
+    editorSaveState: document.querySelector(".ws-editor__save-state")?.textContent ?? "",
     editorConflict: !!document.querySelector(".ws-editor__conflict"),
     dashboardMode: document.body.classList.contains("dashboard-mode"),
     dashboardSessions: document.querySelectorAll(".session-row, .dashboard-session").length,
@@ -1689,14 +1690,22 @@ async function main() {
       const dragged = await tab.state();
       const afterDragFixture = await snapshot();
       check(id, dragged.dividers[0].value !== durableDividerValue, "1,000 pointer moves must alter the local draft divider", { before: durableDividerValue, after: dragged.dividers[0].value });
-      check(id, afterDragFixture.counters.workspaceWrites === beforeFixture.counters.workspaceWrites, "drag must perform zero durable writes", { before: beforeFixture.counters, after: afterDragFixture.counters });
-      await tab.evaluate(`document.querySelector(".ws-editor__cancel").click()`);
+      check(id, afterDragFixture.counters.workspaceWrites === beforeFixture.counters.workspaceWrites, "drag must perform zero durable writes during pointer moves", { before: beforeFixture.counters, after: afterDragFixture.counters });
+      const afterDragSaved = await waitFixture((snap) => snap.counters.workspaceWrites === beforeFixture.counters.workspaceWrites + 1, 5_000);
+      assert(afterDragSaved, `${id}: divider drag end did not auto-save`);
+      const dragSavedState = await tab.waitUntil((state) => /✓ Saved/.test(state.editorSaveState), 5_000).then((result) => result.state);
+      check(id, Boolean(dragSavedState), "divider drag auto-save must settle to ✓ Saved", dragSavedState?.editorSaveState);
+      await tab.evaluate(`document.querySelector(".ws-editor__revert").click()`);
+      const afterRevertSaved = await waitFixture((snap) => snap.counters.workspaceWrites === beforeFixture.counters.workspaceWrites + 2, 5_000);
+      assert(afterRevertSaved, `${id}: Revert did not auto-save restored divider`);
+      await tab.evaluate(`document.querySelector(".ws-editor__done").click()`);
       const cancelled = await tab.waitUntil((state) => !state.editing, 5_000).then((result) => result.state);
-      assert(cancelled, `${id}: Cancel did not close the editor`);
-      check(id, cancelled.dividers[0].value === durableDividerValue, "Cancel must restore the durable divider weight", { durableDividerValue, cancelled: cancelled.dividers[0].value });
+      assert(cancelled, `${id}: Done did not close the editor after Revert`);
+      check(id, cancelled.dividers[0].value === durableDividerValue, "Revert must restore the durable divider weight", { durableDividerValue, cancelled: cancelled.dividers[0].value });
 
       await tab.evaluate(`document.querySelector(".ws-workspace-edit").click()`);
       await tab.waitUntil((state) => state.editing, 5_000);
+      const writesAtEdit2 = (await snapshot()).counters.workspaceWrites;
       const nameLawInputs = await tab.evaluate(`(() => ({
         workspaceHasMaxLength: document.querySelector('input[name="workspace_name"]').hasAttribute("maxlength"),
         aliasesHaveMaxLength: [...document.querySelectorAll(".ws-editor__alias input")].some((input) => input.hasAttribute("maxlength")),
@@ -1718,6 +1727,16 @@ async function main() {
       })()`);
       const surrogateAlias = await tab.state();
       check(id, /Unicode scalar/i.test(surrogateAlias.editorStatus), "ill-formed surrogate aliases must be visibly refused", surrogateAlias.editorStatus);
+      const writesAfterInvalidAliases = (await snapshot()).counters.workspaceWrites;
+      check(id, writesAfterInvalidAliases === writesAtEdit2, "invalid aliases must perform zero durable writes", { before: writesAtEdit2, after: writesAfterInvalidAliases });
+      await tab.evaluate(`(() => {
+        const input = document.querySelector('input[name="workspace_name"]');
+        input.value = "Ops New";
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+      })()`);
+      await delay(350);
+      const afterNameInputOnly = await snapshot();
+      check(id, afterNameInputOnly.counters.workspaceWrites === writesAtEdit2, "name input events alone must perform zero durable writes", { before: writesAtEdit2, after: afterNameInputOnly.counters.workspaceWrites });
       await tab.evaluate(`(() => {
         const row = [...document.querySelectorAll(".ws-editor__pane")].find((node) => node.dataset.wsSession === "ws02");
         const input = row.querySelector(".ws-editor__alias input");
@@ -1728,45 +1747,44 @@ async function main() {
         const row = [...document.querySelectorAll(".ws-editor__pane")].find((node) => node.dataset.wsSession === "ws01");
         row.querySelector(".ws-editor__remove").click();
       })()`);
-      await tab.evaluate(`(() => {
-        const input = document.querySelector('input[name="workspace_name"]');
-        input.value = "Ops New";
-        input.dispatchEvent(new Event("input", { bubbles: true }));
-      })()`);
-      const draftFixture = await snapshot();
+      const autoSavedEdit = await waitFixture((snap) => snap.counters.workspaceWrites === writesAtEdit2 + 1, 5_000);
+      assert(autoSavedEdit, `${id}: alias + removal did not auto-save`);
       const draftState = await tab.state();
-      check(id, draftState.cells.length === 5 && liveAttachmentOf(draftFixture, "ws01")?.id === beforeAttachments.get("ws01"), "working-tree removal must park ws01 live without retiring its socket until Save", { cells: draftState.cells.length, ws01: liveAttachmentOf(draftFixture, "ws01") });
-      check(id, draftFixture.counters.workspaceWrites === beforeFixture.counters.workspaceWrites, "draft alias/remove/rename must perform zero durable writes", { before: beforeFixture.counters.workspaceWrites, draft: draftFixture.counters.workspaceWrites });
+      check(id, draftState.cells.length === 5 && liveAttachmentOf(autoSavedEdit, "ws01")?.id === beforeAttachments.get("ws01"), "auto-saved removal must keep ws01 parked live until Edit closes", { cells: draftState.cells.length, ws01: liveAttachmentOf(autoSavedEdit, "ws01") });
+      check(id, !autoSavedEdit.workspaces.some((record) => record.normalized_name === "ops new"), "auto-saving layout while name is uncommitted must keep prior saved name", autoSavedEdit.workspaces.map((r) => r.name));
       await tab.screenshot("workspace_editor_desktop.png");
-      await tab.evaluate(`document.querySelector(".ws-editor__save").click()`);
+      await tab.evaluate(`document.querySelector(".ws-editor__done").click()`);
       const saved = await tab.waitUntil((state) => !state.editing && state.cells.length === 5 && state.workspaceTitle === "Ops New", 8_000).then((result) => result.state);
-      assert(saved, `${id}: explicit Save did not publish the durable tree`);
+      assert(saved, `${id}: Done did not publish the renamed workspace`);
       const afterSave = await waitFixture((snap) => liveAttachmentOf(snap, "ws01") === undefined, 5_000);
-      assert(afterSave, `${id}: removed controller did not retire after successful Save`);
-      check(id, afterSave.counters.workspaceWrites === beforeFixture.counters.workspaceWrites + 1, "Save must issue exactly one PUT", { before: beforeFixture.counters, after: afterSave.counters });
-      check(id, SESSIONS.slice(1).every((name) => liveAttachmentOf(afterSave, name)?.id === beforeAttachments.get(name)), "successful Save must preserve every surviving controller/socket", afterSave.attachments.map((attachment) => [attachment.session, attachment.id, attachment.live]));
-      check(id, saved.cells.every((cell) => cell.toolbarStamp === `editor-toolbar-${SESSIONS.indexOf(cell.session)}` && cell.toolbarCount === 1 && cell.geometryCount === 1 && cell.fitCount === 1 && cell.composeCount === 1 && cell.moreCount === 0 && cell.quickActionsCount === 1), "compaction and Save must preserve the original real toolbar nodes, committed geometry disclosure, and unique controls", saved.cells);
+      assert(afterSave, `${id}: removed controller did not retire when Edit closed`);
+      check(id, afterSave.counters.workspaceWrites === writesAtEdit2 + 2, "alias+remove auto-save plus Done rename must issue exactly 2 PUTs", { before: writesAtEdit2, after: afterSave.counters.workspaceWrites });
+      check(id, SESSIONS.slice(1).every((name) => liveAttachmentOf(afterSave, name)?.id === beforeAttachments.get(name)), "auto-save and Done must preserve every surviving controller/socket", afterSave.attachments.map((attachment) => [attachment.session, attachment.id, attachment.live]));
+      check(id, saved.cells.every((cell) => cell.toolbarStamp === `editor-toolbar-${SESSIONS.indexOf(cell.session)}` && cell.toolbarCount === 1 && cell.geometryCount === 1 && cell.fitCount === 1 && cell.composeCount === 1 && cell.moreCount === 0 && cell.quickActionsCount === 1), "compaction and Done must preserve the original real toolbar nodes, committed geometry disclosure, and unique controls", saved.cells);
       check(id, cellOf(saved, "ws02").alias === "Primary shell" && /#name=Ops\+New$/.test(saved.href), "saved alias and canonical renamed URL must publish only after commit", { alias: cellOf(saved, "ws02").alias, href: saved.href });
       check(id, afterSave.attachments.every((attachment) => attachment.resizes === 0), "workspace editor actions must emit zero resize frames", afterSave.attachments.map((attachment) => [attachment.session, attachment.resizes]));
 
       await tab.evaluate(`document.querySelector(".ws-workspace-edit").click()`);
       await tab.waitUntil((state) => state.editing, 5_000);
+      const committed = (await snapshot()).workspaces.find((record) => record.normalized_name === "ops new");
+      await control({ workspace: { name: committed.name, tree: committed.tree } });
+      const beforeConflict = await snapshot();
       await tab.evaluate(`(() => {
         const row = [...document.querySelectorAll(".ws-editor__pane")].find((node) => node.dataset.wsSession === "ws03");
         row.querySelector(".ws-editor__remove").click();
       })()`);
-      const committed = (await snapshot()).workspaces.find((record) => record.normalized_name === "ops new");
-      await control({ workspace: { name: committed.name, tree: committed.tree } });
-      const beforeConflict = await snapshot();
-      await tab.evaluate(`document.querySelector(".ws-editor__save").click()`);
       const conflict = await tab.waitUntil((state) => state.editorConflict, 8_000).then((result) => result.state);
-      assert(conflict, `${id}: stale Save did not render the explicit conflict choice`);
+      assert(conflict, `${id}: stale auto-save did not render the explicit conflict choice`);
+      await delay(400);
       const afterConflict = await snapshot();
       check(id, afterConflict.counters.workspaceWrites === beforeConflict.counters.workspaceWrites + 1, "conflict must issue one request and never retry automatically", { before: beforeConflict.counters, after: afterConflict.counters });
-      check(id, SESSIONS.slice(1).every((name) => liveAttachmentOf(afterConflict, name)?.id === beforeAttachments.get(name)), "failed Save must retire no controller", afterConflict.attachments.map((attachment) => [attachment.session, attachment.id, attachment.live]));
-      await tab.evaluate(`document.querySelector(".ws-editor__keep-editing").click(); document.querySelector(".ws-editor__cancel").click()`);
+      check(id, SESSIONS.slice(1).every((name) => liveAttachmentOf(afterConflict, name)?.id === beforeAttachments.get(name)), "conflicted auto-save must retire no controller", afterConflict.attachments.map((attachment) => [attachment.session, attachment.id, attachment.live]));
+      await tab.evaluate(`document.querySelector(".ws-editor__reload").click()`);
+      const adoptedRemote = await tab.waitUntil((state) => !state.editorConflict && state.cells.length === 5, 5_000).then((result) => result.state);
+      assert(adoptedRemote, `${id}: Use theirs did not restore the remote durable view`);
+      await tab.evaluate(`document.querySelector(".ws-editor__done").click()`);
       const finalState = await tab.waitUntil((state) => !state.editing, 5_000).then((result) => result.state);
-      assert(finalState, `${id}: conflict Cancel did not restore the durable view`);
+      assert(finalState, `${id}: Done after Use theirs did not close the editor`);
       await tab.screenshot("durable_editor_desktop.png");
       record(id, {
         writes: { before: beforeFixture.counters.workspaceWrites, afterDrag: afterDragFixture.counters.workspaceWrites, afterSave: afterSave.counters.workspaceWrites, afterConflict: afterConflict.counters.workspaceWrites },
