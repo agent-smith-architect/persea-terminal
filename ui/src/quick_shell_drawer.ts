@@ -1230,7 +1230,7 @@ export class QuickShellDrawer {
 
   activeShellSummary(): Readonly<{ id: string; label: string; realm: string }> | undefined {
     const active = this.activeEntry();
-    if (this.disposed || !active || active.provisional || !active.summary) {
+    if (this.disposed || !active?.instance || active.instance.controller.state().disposed || active.provisional || !active.summary) {
       return undefined;
     }
     const idx = this.entryNumber(active.id);
@@ -1445,7 +1445,9 @@ export class QuickShellDrawer {
       byScope.set(shell.draftScope, shell);
     }
 
+    const hadEntriesBefore = this.entries.length > 0;
     const removedAttached: QuickShellEntry[] = [];
+    const disabledAttached: QuickShellEntry[] = [];
     const nextEntries: QuickShellEntry[] = [];
     const seenScopes = new Set<string>();
 
@@ -1484,7 +1486,9 @@ export class QuickShellDrawer {
           if (entry.instance) {
             entry.instance.controller.dispose("client_disconnect");
             entry.instance = undefined;
-            if (srvStatus !== "disabled") {
+            if (srvStatus === "disabled") {
+              disabledAttached.push(entry);
+            } else {
               removedAttached.push(entry);
             }
           }
@@ -1529,7 +1533,7 @@ export class QuickShellDrawer {
         this.hintActiveDraftScope = undefined;
         writeActiveHint(this.win, undefined);
       }
-      if (this.openState && opts.fromDiscovery) {
+      if (this.openState && opts.fromDiscovery && hadEntriesBefore && this.inFlightActions === 0) {
         if (hasFault) {
           this.showEmptyState(ephemeralErrorMessage("broker_unavailable", "create"), true);
         } else {
@@ -1554,9 +1558,12 @@ export class QuickShellDrawer {
 
     // If an attached shell vanished during discovery (e.g. promoted or exited on another device),
     // notify truthfully without blocking reconciliation.
-    if (opts.fromDiscovery && removedAttached.length > 0 && !this.scrapping && !this.promoting) {
+    if (opts.fromDiscovery && !this.scrapping && !this.promoting) {
       for (const gone of removedAttached) {
         void this.notifyDisappearedShell(gone.id);
+      }
+      if (disabledAttached.length > 0) {
+        this.notifyToast("Quick shells were disabled on this server; your shell is still available on the Dashboard.");
       }
     }
 
@@ -1719,7 +1726,11 @@ export class QuickShellDrawer {
     try {
       listed = await listEphemeralShells(this.fetcher, abort.signal);
     } catch {
-      if (this.disposed || abort.signal.aborted || this.mutationSeq !== startSeq) return;
+      if (this.disposed) return;
+      if (abort.signal.aborted || this.mutationSeq !== startSeq) {
+        this.resetAbortedConnecting(current);
+        return;
+      }
       if (this.entries.length === 0) {
         this.showEmptyState(ephemeralErrorMessage("broker_unavailable", "create"), true);
       } else if (current && this.entries.includes(current)) {
@@ -1731,7 +1742,11 @@ export class QuickShellDrawer {
       this.emitState();
       return;
     }
-    if (this.disposed || abort.signal.aborted || this.mutationSeq !== startSeq) return;
+    if (this.disposed) return;
+    if (abort.signal.aborted || this.mutationSeq !== startSeq) {
+      this.resetAbortedConnecting(current);
+      return;
+    }
 
     const { hasFault } = this.reconcileServerState(listed, { fromDiscovery: false });
     const targetEntry = this.activeEntry();
@@ -1883,8 +1898,10 @@ export class QuickShellDrawer {
     }
     this.launchAbort?.abort();
     this.discoveryAbort?.abort();
+    const priorAttach = this.attachTargetId ? this.entries.find((e) => e.id === this.attachTargetId) : undefined;
     this.attachAbort?.abort();
     this.attachTargetId = undefined;
+    this.resetAbortedConnecting(priorAttach);
     this.closePopovers();
     try { this.syncChannel?.close(); } catch { /* ignore */ }
     this.syncChannel = undefined;
@@ -1966,8 +1983,10 @@ export class QuickShellDrawer {
       this.selectedTargetKey = `${target.realm}\0${target.server}`;
     }
 
+    const priorAttach = this.attachTargetId ? this.entries.find((e) => e.id === this.attachTargetId) : undefined;
     this.attachAbort?.abort();
     this.attachTargetId = undefined;
+    this.resetAbortedConnecting(priorAttach);
     this.launchAbort?.abort();
     const abort = new AbortController();
     this.launchAbort = abort;
@@ -2323,6 +2342,15 @@ export class QuickShellDrawer {
     );
   }
 
+  private resetAbortedConnecting(entry: QuickShellEntry | undefined): void {
+    if (!entry || entry.instance || entry.provisional || entry.state !== "connecting") return;
+    if (!this.entries.includes(entry)) return;
+    entry.state = "dormant";
+    this.ensureUnattachedPaneState(entry);
+    this.renderTabs();
+    this.syncControls();
+  }
+
   private async selectEntry(id: string, focusXterm: boolean): Promise<void> {
     const entry = this.entries.find((e) => e.id === id);
     if (!entry) return;
@@ -2367,11 +2395,15 @@ export class QuickShellDrawer {
 
     try {
       const listed = await listEphemeralShells(this.fetcher, abort.signal);
-      if (this.disposed || abort.signal.aborted) return;
+      if (this.disposed) return;
+      if (abort.signal.aborted) {
+        this.resetAbortedConnecting(entry);
+        return;
+      }
       if (this.mutationSeq === startSeq) {
         this.reconcileServerState(listed, { fromDiscovery: false });
       }
-      if (!this.entries.includes(entry)) return;
+      if (this.isTombstoned(id)) return;
       const liveEntry = this.entries.find((e) => e.id === id);
       const freshRecord = listed.shells.find((s) => s.draftScope === id);
       if (!liveEntry || !freshRecord) {
@@ -2397,7 +2429,11 @@ export class QuickShellDrawer {
       }
       await this.attachEntryWithRecord(liveEntry, freshRecord, focusXterm, abort.signal);
     } catch {
-      if (this.disposed || abort.signal.aborted) return;
+      if (this.disposed) return;
+      if (abort.signal.aborted) {
+        this.resetAbortedConnecting(entry);
+        return;
+      }
       const stillPresent = this.entries.find((e) => e.id === id);
       if (stillPresent) {
         stillPresent.state = "unreachable";
@@ -3281,7 +3317,7 @@ export class QuickShellDrawer {
     }
     this.newMenuBtn.disabled = this.busyAction;
 
-    this.minimizeBtn.disabled = this.busyAction;
+    this.minimizeBtn.disabled = false;
     this.minimizeBtn.setAttribute("aria-label", hasAnyEntries ? "Minimize quick shell" : "Close quick shell drawer");
     this.minimizeBtn.title = hasAnyEntries
       ? "Minimize quick shell (keeps shells running)"

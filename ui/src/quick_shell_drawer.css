@@ -767,18 +767,19 @@ body[data-persea-theme="rose-pine-dawn"] .persea-quick-shell {
   bottom: 12px;
   transform: translateX(-50%);
   z-index: 16;
-  max-width: calc(100% - 24px);
+  max-width: calc(100% - 20px);
   padding: 6px 12px;
-  border-radius: 999px;
+  border-radius: 10px;
   border: 1px solid var(--qs-border);
   background: color-mix(in srgb, var(--qs-chrome) 96%, var(--qs-surface));
   color: var(--qs-fg);
   font-size: 0.78rem;
+  line-height: 1.35;
+  text-align: center;
   box-shadow: 0 6px 18px rgba(0, 0, 0, 0.35);
   pointer-events: none;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
 .persea-quick-shell__toast[hidden] {

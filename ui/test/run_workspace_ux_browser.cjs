@@ -4208,6 +4208,28 @@ async function main() {
       await drawer.waitFor({ state: "hidden", timeout: 5000 });
       assert.equal((await snap()).ephemeralShells.length, 0);
 
+      // Post-ship P2 #8 regression: clicking Attach on a dormant tab whose shell ended elsewhere
+      // must NOT leave an open blank drawer — it must close the drawer cleanly!
+      await trigger.click();
+      await drawer.waitFor({ state: "visible" });
+      await page.waitForFunction(() => document.querySelector(".persea-quick-shell .xterm-rows")?.textContent?.includes("quick-shell"));
+      await page.locator(".persea-quick-shell__btn--new").click();
+      await page.waitForFunction(() => document.querySelectorAll('.persea-quick-shell__tab-item[data-state="live"]').length === 2, undefined, { timeout: 5000 });
+      await page.reload();
+      await page.waitForFunction(() => document.querySelectorAll('.ws-cell[data-ws-state="live"] .xterm-rows').length === 2);
+      await trigger.waitFor({ state: "visible" });
+      await trigger.click();
+      await drawer.waitFor({ state: "visible" });
+      await page.waitForFunction(() => document.querySelectorAll('.persea-quick-shell__tablist button[role="tab"]').length === 2);
+      // Preview dormant Tab 1 via ArrowLeft (never auto-attaches), kill all ephemeral shells on server, then click Attach shell!
+      await page.locator('.persea-quick-shell__tablist button[role="tab"]').nth(1).focus();
+      await page.keyboard.press("ArrowLeft");
+      await page.locator(".persea-quick-shell__btn--attach", { hasText: "Attach shell" }).waitFor({ state: "visible" });
+      await control({ killEphemeral: true });
+      await page.locator(".persea-quick-shell__btn--attach", { hasText: "Attach shell" }).click();
+      await drawer.waitFor({ state: "hidden", timeout: 5000 });
+      assert.equal((await snap()).ephemeralShells.length, 0);
+
       // Keep & Split promotes ephemeral shell in-place to permanent session and splits it into workspace!
       // Also verify fresh tab index numbering restarts cleanly at 1, 2 after scrapping all previous shells.
       await trigger.click();
@@ -4964,6 +4986,81 @@ async function main() {
       await waitFixture("Save now banner button persisted 4-pane live layout", (d) =>
         countLeaves(d.workspaces.find((w) => w.workspace_id === alphaId).tree) === 4);
       await page.locator(".ws-editor__done").click();
+
+      // (h) Post-ship P1 #1 + P2 #3 regressions:
+      //     1. Opening the workspace switcher (passive api.list refresh) must NEVER advance
+      //        queue.ack past this.record or suppress a 409 conflict on another device's edit!
+      //     2. Clicking Revert during a conflict, then Keep mine, must save the REVERTED state!
+      const alphaPreSwitcher = (await snap()).workspaces.find((w) => w.workspace_id === alphaId);
+      const revBeforeRemote = alphaPreSwitcher.revision;
+      const remoteSwitcherTree = structuredClone(alphaPreSwitcher.tree);
+      remoteSwitcherTree.children[0].alias_hint = "Remote Before Switcher";
+      await control({ workspace: { name: "Alpha", tree: remoteSwitcherTree } });
+      // Open & close switcher so refreshWorkspaceList() fetches the newer remote revision!
+      await page.locator(".ws-workspace-switcher__trigger").click();
+      await page.locator(".ws-workspace-switcher__menu:not([hidden])").waitFor({ state: "visible" });
+      await page.waitForTimeout(150);
+      await page.keyboard.press("Escape");
+      await control({ clearWorkspaceWriteLog: true });
+      // Now edit Alpha -> must send If-Match = revBeforeRemote and surface 409 conflict!
+      await page.locator(".ws-workspace-edit").click();
+      await page.locator('.ws-editor__session-chip[data-ws-session="ws06"] input').check();
+      await page.locator(".ws-editor__conflict").waitFor({ state: "visible" });
+      const switcherConflictLog = (await snap()).workspaceWriteLog;
+      assert.equal(switcherConflictLog.length, 1);
+      assert.equal(switcherConflictLog[0].ifMatch, `"${revBeforeRemote}"`,
+        `switcher refresh must NOT silently advance CAS revision (got ${JSON.stringify(switcherConflictLog)})`);
+      assert.equal(switcherConflictLog[0].status, 409);
+      // Click Revert while in conflict -> screen restores 4 panes; then Keep mine -> must save 4 panes (NOT 5)!
+      await page.locator(".ws-editor__revert").click();
+      await page.waitForFunction(() => document.querySelectorAll(".ws-cell").length === 4);
+      await page.locator(".ws-editor__keep-mine").click();
+      await page.waitForFunction(() => !document.querySelector(".ws-editor__conflict"));
+      const afterRevertKeepMine = await waitFixture("Revert + Keep mine saved reverted 4-pane state", (d) => {
+        const w = d.workspaces.find((x) => x.workspace_id === alphaId);
+        return w?.revision === revBeforeRemote + 2 && countLeaves(w.tree) === 4;
+      });
+      assert.equal(leafNames(afterRevertKeepMine.workspaces.find((w) => w.workspace_id === alphaId).tree).includes("ws06"), false,
+        "Revert during conflict followed by Keep mine must NOT save the reverted pane ws06");
+      await page.locator(".ws-editor__done").click();
+
+      // (i) Post-ship P1 #2 regression:
+      //     Outside-Edit Save layout while an Edit rename is still in flight must build from
+      //     queue.desiredSnapshot so the pending Edit rename is preserved, not silently reverted!
+      await control({ clearWorkspaceWriteLog: true, holdWorkspaceWrite: true });
+      await page.locator(".ws-workspace-edit").click();
+      const pendingRenameInput = page.locator('input[name="workspace_name"]');
+      await pendingRenameInput.fill("Alpha Pending");
+      await pendingRenameInput.press("Enter");
+      await waitFixture("Edit rename PUT held in flight", (d) => d.heldWorkspaceWrites === 1);
+      await page.locator(".ws-editor__done").click();
+      await page.waitForFunction(() => document.querySelector(".ws-editor")?.hidden === true);
+      // While the rename PUT is STILL held in flight, swap ws01 & ws02 outside Edit (Alt+Shift+F6 -> S) and click Save layout!
+      const orderBeforeSwap = await page.evaluate(() => [...document.querySelectorAll(".ws-cell")].map((c) => c.dataset.wsSession));
+      await page.locator('.ws-cell[data-ws-session="ws01"] .xterm-screen').click();
+      await page.keyboard.press("Alt+Shift+F6");
+      await page.keyboard.press("s");
+      await page.waitForFunction(
+        (prevFirst) => document.querySelector(".ws-cell")?.dataset.wsSession !== prevFirst,
+        orderBeforeSwap[0],
+      );
+      const expectedFirstAfterSwap = await page.evaluate(() => document.querySelector(".ws-cell")?.dataset.wsSession);
+      await page.locator(".ws-workspace-save-layout").click();
+      await control({ releaseWorkspaceWrite: true });
+      const afterPendingSaveLayout = await waitFixture("Save layout preserved in-flight Edit rename + swapped layout", (d) => {
+        const w = d.workspaces.find((x) => x.workspace_id === alphaId);
+        return w?.name === "Alpha Pending" && leafNames(w.tree)[0] === expectedFirstAfterSwap;
+      });
+      assert.ok(afterPendingSaveLayout.workspaceWriteLog.every((e) => e.status === 200),
+        `Save layout during in-flight Edit rename must finish with zero 409s (got ${JSON.stringify(afterPendingSaveLayout.workspaceWriteLog)})`);
+      // Restore name "Alpha" before touch context check (g)
+      await page.locator(".ws-workspace-edit").click();
+      await page.locator('input[name="workspace_name"]').fill("Alpha");
+      await page.locator(".ws-editor__done").click();
+      await waitFixture("Alpha restored to original name", (d) => {
+        const w = d.workspaces.find((x) => x.workspace_id === alphaId);
+        return w?.name === "Alpha" && countLeaves(w.tree) === 4;
+      });
 
       assert.deepEqual(autoErrors, [], `Auto-Save Workspace Edit errors: ${JSON.stringify(autoErrors)}`);
       await ctx.close();

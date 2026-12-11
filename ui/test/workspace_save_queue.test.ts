@@ -442,6 +442,77 @@ async function run(): Promise<void> {
     assert(states.length > 0, "state transitions observed");
   }
 
+  // 13. Earlier timed-out write followed by a second edit recognizes our own
+  //     committed write on 409 and re-pumps the newer edit without a false conflict.
+  {
+    const clock = new FakeClock();
+    const sent: Array<{ rev: number; desc: string }> = [];
+    const states: string[] = [];
+    let calls = 0;
+    const snap1 = makeSnap("Ops", tree2, "first");
+    const snap2 = makeSnap("Ops", tree3, "second");
+    const q = new WorkspaceSaveQueue(makeRecord({ revision: 1, tree: s1 }), {
+      now: () => clock.nowMs,
+      setTimeout: clock.setTimeout,
+      clearTimeout: clock.clearTimeout,
+      update: async (rec, name, tree, meta) => {
+        calls += 1;
+        sent.push({ rev: rec.revision, desc: meta.description ?? "" });
+        if (calls === 1) throw new Error("timeout");
+        if (calls === 2) {
+          // Server committed snap1 (rev 2) before client timed out; snap2 against rev 1 gets 409 carrying snap1.
+          throw new WorkspaceAPIError("conflict", 409, makeRecord({ revision: 2, name: "Ops", tree: tree2, description: "first" }));
+        }
+        return makeRecord({ revision: rec.revision + 1, name, tree, description: meta.description });
+      },
+      onStateChange: (s) => states.push(s.kind),
+    });
+
+    q.set(snap1, 0);
+    await flushMicrotasks();
+    equal(q.state.kind, "retrying", "first timed-out write enters retrying");
+    // Edit again while retrying (keeps backoff intact!)
+    q.set(snap2, 250);
+    equal(q.state.kind, "retrying", "editing while retrying must keep retrying state");
+    clock.advance(250);
+    await flushMicrotasks();
+    equal(calls, 1, "editing while retrying must NOT reset backoff to 250ms");
+    // Advance full 1000ms backoff -> sends snap2 against rev 1 -> 409 carrying snap1 -> adopts rev 2 -> sends snap2 against rev 2!
+    clock.advance(750);
+    await flushMicrotasks();
+    equal(sent, [
+      { rev: 1, desc: "first" },
+      { rev: 1, desc: "second" },
+      { rev: 2, desc: "second" },
+    ], "must recognize earlier timed-out write and re-pump newer edit against rev 2");
+    equal(q.state.kind, "saved", "settled saved without false conflict");
+    equal(q.revision, 3, "revision advanced to 3");
+    equal(states.includes("conflict"), false, "never entered false conflict");
+  }
+
+  // 14. Reverting back to the acknowledged snapshot while retrying cancels backoff cleanly.
+  {
+    const clock = new FakeClock();
+    let calls = 0;
+    const q = new WorkspaceSaveQueue(makeRecord({ revision: 1, tree: s1 }), {
+      now: () => clock.nowMs,
+      setTimeout: clock.setTimeout,
+      clearTimeout: clock.clearTimeout,
+      update: async () => {
+        calls += 1;
+        throw new WorkspaceAPIError("rate_limited", 429);
+      },
+    });
+    q.set(makeSnap("Ops", tree2), 0);
+    await flushMicrotasks();
+    equal(q.state.kind, "retrying", "entered retrying on 429");
+    q.set(makeSnap("Ops", s1), 250);
+    equal(q.state.kind, "saved", "reverting to acknowledged state cancels retry");
+    clock.advance(60_000);
+    await flushMicrotasks();
+    equal(calls, 1, "no further retries after reverting to acknowledged state");
+  }
+
   console.log("workspace save queue unit tests: PASS");
 }
 

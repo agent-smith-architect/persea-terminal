@@ -900,7 +900,6 @@ export class WorkspacePage {
     readonly entryDurable: WorkspaceSnapshot;
     readonly entryLive: WorkspaceNode;
     readonly entryDeviceWeights: ReadonlyMap<string, readonly number[]>;
-    readonly entryUndoStack: readonly WorkspaceNode[];
     readonly hadUnsavedLiveAtEntry: boolean;
     sessionMutated: boolean;
     savedInSession: boolean;
@@ -984,6 +983,9 @@ export class WorkspacePage {
   private editorStatus?: HTMLElement;
   private editorSaveStateEl?: HTMLElement;
   private editorAlertHost?: HTMLElement;
+  private editorAlertKey = "";
+  private headerSaveStateKey = "";
+  private editorDoneBtn?: HTMLButtonElement;
   private editorNameErrorEl?: HTMLElement;
   private editorDescErrorEl?: HTMLElement;
   private editorTagsErrorEl?: HTMLElement;
@@ -2228,8 +2230,9 @@ export class WorkspacePage {
         this.saveSwitchButton.disabled = true;
       } else {
         const target = activePane.identity.selector;
-        const entry = leafEntries(this.record.tree).find((candidate) => candidate.key === activePane.cell.key);
-        const duplicate = entry !== undefined && !replaceLeafSession(this.record.tree, entry.path, target).ok;
+        const baseTree = this.effectiveWorkspaceSnapshot(this.record).tree;
+        const entry = leafEntries(baseTree).find((candidate) => candidate.key === activePane.cell.key);
+        const duplicate = entry !== undefined && !replaceLeafSession(baseTree, entry.path, target).ok;
         const label = duplicate
           ? `Cannot save ${target.name}: already another pane in this workspace`
           : `Save ${target.name} in this pane`;
@@ -2548,8 +2551,10 @@ export class WorkspacePage {
       const prev = byId.get(item.workspaceId);
       const q = this.saveQueues.get(item.workspaceId);
       let best = prev ? mergeForwardRevision(prev, item) : item;
+      // Never advance q.ack from a passive list refresh — only merge q.acknowledged
+      // forward for display so CAS If-Match stays anchored to the revision the
+      // current view/draft was actually built on.
       if (q) {
-        q.observeAuthoritative(best);
         best = mergeForwardRevision(best, q.acknowledged);
       }
       out.push(best);
@@ -3337,11 +3342,15 @@ export class WorkspacePage {
     this.setWorkspaceSwitcherOpen(false);
     if (this.record && target.workspaceId === this.record.workspaceId) return;
 
-    // Pick the highest known authoritative revision for the destination (e.g. a
-    // background save queue that finished after the switcher item was rendered).
+    // Pick the destination record safely: if a save queue for the destination
+    // still has unacknowledged local edits (in-flight/retrying/conflict/failed),
+    // keep its acknowledged base revision so we never silently skip a 409
+    // against another device's newer revision.
     const destQueue = this.saveQueues.get(target.workspaceId);
-    const destRecord = destQueue ? mergeForwardRevision(target, destQueue.acknowledged) : target;
-    target = destRecord;
+    const destHasPendingWork = destQueue !== undefined && !destQueue.isIdle();
+    target = destHasPendingWork
+      ? destQueue.acknowledged
+      : (destQueue ? mergeForwardRevision(target, destQueue.acknowledged) : target);
 
     const api = this.options.workspaceAPI;
     const view = this.view;
@@ -3352,9 +3361,12 @@ export class WorkspacePage {
     const useSavedState = savedState !== undefined && savedState.revision === target.revision;
     const destTree = useSavedState
       ? savedState.workingTree
-      : destQueue && destQueue.isBusy()
+      : destHasPendingWork
         ? destQueue.desiredSnapshot.tree
         : applyStoredWeights(target.tree, readDeviceWeights(safeLocalStorage(this.win), target.workspaceId));
+    if (!destHasPendingWork && !useSavedState && destQueue) {
+      destQueue.observeAuthoritative(target);
+    }
 
     const verdict = validateWorkspaceTree(destTree);
     if (!verdict.ok) {
@@ -3589,20 +3601,27 @@ export class WorkspacePage {
         this.renderWorkspaceStrip();
         return;
       }
-      // Revisions only move forward: ignore stale list snapshots from before a save acked.
+      // Revisions only move forward: ignore stale list snapshots from before a save acked,
+      // and NEVER advance this.record or queue.ack without also reconciling the live view
+      // so unsaved local edits or an active Edit session still trigger 409 on remote edits.
       const authoritative = this.record && this.record.workspaceId === listed.workspaceId
         ? mergeForwardRevision(this.record, listed)
         : listed;
-      const q = this.saveQueues.get(authoritative.workspaceId);
-      if (q) q.observeAuthoritative(authoritative);
       const hadLocalUnsaved = this.hasUnsavedStructuralChanges();
       const changedRemotely = authoritative.revision > (this.record?.revision ?? 0);
+      if (changedRemotely && (hadLocalUnsaved || this.editing)) {
+        this.renderWorkspaceStrip();
+        if (this.switcherOpen) this.renderWorkspaceSwitcherList();
+        return;
+      }
+      const q = this.saveQueues.get(authoritative.workspaceId);
+      if (q && q.isIdle()) q.observeAuthoritative(authoritative);
       const renamedRemotely = authoritative.name !== this.record?.name;
       this.record = authoritative;
       this.workspaceName = authoritative.name;
       this.win.document.title = `${authoritative.name} · Persea Terminal`;
       if (renamedRemotely) this.updateWorkspaceLocation(authoritative.name, "replace");
-      if (changedRemotely && !hadLocalUnsaved && !this.editing) {
+      if (changedRemotely) {
         const reconciledTree = applyStoredWeights(authoritative.tree, readDeviceWeights(safeLocalStorage(this.win), authoritative.workspaceId));
         if (validateWorkspaceTree(reconciledTree).ok) {
           this.applyLiveTree(reconciledTree, false);
@@ -4380,10 +4399,16 @@ export class WorkspacePage {
     }
   }
 
+  private effectiveWorkspaceSnapshot(record: WorkspaceRecord): WorkspaceSnapshot {
+    const queue = this.saveQueues.get(record.workspaceId);
+    return queue && !queue.isIdle() ? queue.desiredSnapshot : snapshotOfRecord(record);
+  }
+
   private revertLiveLayout(): void {
     if (this.saving || this.torndown || !this.record) return;
     this.undoStack.length = 0;
-    const restored = applyStoredWeights(this.record.tree, readDeviceWeights(safeLocalStorage(this.win), this.record.workspaceId));
+    const base = this.effectiveWorkspaceSnapshot(this.record);
+    const restored = applyStoredWeights(base.tree, readDeviceWeights(safeLocalStorage(this.win), this.record.workspaceId));
     this.setHeaderNotice("");
     this.applyLiveTree(restored, false);
     this.flushParkedPanes("undo");
@@ -4405,14 +4430,15 @@ export class WorkspacePage {
       this.focusConflictControl();
       return;
     }
+    const base = this.effectiveWorkspaceSnapshot(record);
     clearDeviceWeights(safeLocalStorage(this.win), record.workspaceId);
     this.undoStack.length = 0;
     this.flushParkedPanes("undo");
     this.setHeaderNotice("");
     queue.set(Object.freeze({
-      name: record.name,
-      description: record.description ?? "",
-      tags: Object.freeze([...(record.tags ?? [])]),
+      name: base.name,
+      description: base.description,
+      tags: base.tags,
       tree,
     }), 0);
     this.renderPanePicker();
@@ -4494,26 +4520,27 @@ export class WorkspacePage {
     const record = this.record;
     const pane = this.switchedPaneToSave();
     if (!api || !record || !pane || !pane.identity || !this.paneIsSwitched(pane)) return;
-    const entry = leafEntries(record.tree).find((candidate) => candidate.key === pane.cell.key);
-    if (!entry) return;
-    const replaced = replaceLeafSession(record.tree, entry.path, pane.identity.selector);
-    if (!replaced.ok) {
-      this.setHeaderNotice(workspaceRefusalMessage(replaced.refusal));
-      this.renderPanePicker();
-      return;
-    }
     const queue = this.ensureSaveQueue(record);
     if (queue.isConflict()) {
       this.beginEditing();
       this.focusConflictControl();
       return;
     }
+    const base = this.effectiveWorkspaceSnapshot(record);
+    const entry = leafEntries(base.tree).find((candidate) => candidate.key === pane.cell.key);
+    if (!entry) return;
+    const replaced = replaceLeafSession(base.tree, entry.path, pane.identity.selector);
+    if (!replaced.ok) {
+      this.setHeaderNotice(workspaceRefusalMessage(replaced.refusal));
+      this.renderPanePicker();
+      return;
+    }
     this.setHeaderNotice("");
     this.pendingSwitchRekey.add(record.workspaceId);
     queue.set(Object.freeze({
-      name: record.name,
-      description: record.description ?? "",
-      tags: Object.freeze([...(record.tags ?? [])]),
+      name: base.name,
+      description: base.description,
+      tags: base.tags,
       tree: replaced.value,
     }), 0);
     this.renderPanePicker();
@@ -4573,15 +4600,16 @@ export class WorkspacePage {
           this.editSession.clearedDeviceWeights = true;
         }
       }
-      if (this.pendingSwitchRekey.delete(ackRec.workspaceId) && !this.editing) {
-        const nextDisplayTree = applyStoredWeights(ackRec.tree, readDeviceWeights(safeLocalStorage(this.win), ackRec.workspaceId));
-        this.applyLiveTree(nextDisplayTree, false);
+      if (this.pendingSwitchRekey.has(ackRec.workspaceId) && !this.editing) {
+        const q = this.saveQueues.get(ackRec.workspaceId);
+        if (!q || !q.hasPendingChanges()) {
+          this.pendingSwitchRekey.delete(ackRec.workspaceId);
+          const nextDisplayTree = applyStoredWeights(ackRec.tree, readDeviceWeights(safeLocalStorage(this.win), ackRec.workspaceId));
+          this.applyLiveTree(nextDisplayTree, false);
+        }
       }
       if (!this.editing) {
         this.armHeaderSavedFade(ackRec.workspaceId);
-      }
-      if (durationMs >= 600 && this.editing && this.editorStatus && this.editorStatus.textContent === "") {
-        this.editorStatus.textContent = "Saved";
       }
     } else {
       this.pendingSwitchRekey.delete(ackRec.workspaceId);
@@ -4654,19 +4682,39 @@ export class WorkspacePage {
     if (!el) return;
     const record = this.record;
     if (this.editing || this.isScratch() || !record) {
-      el.hidden = true;
-      el.replaceChildren();
-      delete el.dataset.wsSaveTone;
+      if (this.headerSaveStateKey !== "hidden") {
+        this.headerSaveStateKey = "hidden";
+        el.hidden = true;
+        el.replaceChildren();
+        delete el.dataset.wsSaveTone;
+      }
       return;
     }
     const queue = this.saveQueues.get(record.workspaceId);
     if (!queue) {
+      if (this.headerSaveStateKey !== "hidden") {
+        this.headerSaveStateKey = "hidden";
+        el.hidden = true;
+        el.replaceChildren();
+        delete el.dataset.wsSaveTone;
+      }
+      return;
+    }
+    const state = queue.state;
+    const nextKey = state.kind === "saved"
+      ? (this.headerSavedVisibleForId === record.workspaceId ? `saved:${record.workspaceId}` : "hidden")
+      : state.kind === "failed"
+        ? `failed:${record.workspaceId}:${state.reason}`
+        : `${state.kind}:${record.workspaceId}`;
+    if (this.headerSaveStateKey === nextKey) return;
+    this.headerSaveStateKey = nextKey;
+
+    if (nextKey === "hidden") {
       el.hidden = true;
       el.replaceChildren();
       delete el.dataset.wsSaveTone;
       return;
     }
-    const state = queue.state;
     if (state.kind === "pending" || state.kind === "saving") {
       el.hidden = false;
       el.dataset.wsSaveTone = "muted";
@@ -4674,15 +4722,9 @@ export class WorkspacePage {
       return;
     }
     if (state.kind === "saved") {
-      if (this.headerSavedVisibleForId === record.workspaceId) {
-        el.hidden = false;
-        el.dataset.wsSaveTone = "ok";
-        el.replaceChildren(this.win.document.createTextNode("✓ Saved"));
-      } else {
-        el.hidden = true;
-        el.replaceChildren();
-        delete el.dataset.wsSaveTone;
-      }
+      el.hidden = false;
+      el.dataset.wsSaveTone = "ok";
+      el.replaceChildren(this.win.document.createTextNode("✓ Saved"));
       return;
     }
     if (state.kind === "retrying") {
@@ -4723,41 +4765,53 @@ export class WorkspacePage {
     if (!el || !session || !record || !this.editing) return;
     const queue = this.saveQueues.get(record.workspaceId);
     const state = queue?.state;
+    const setDoneTooltip = (title: string) => {
+      if (this.editorDoneBtn) this.editorDoneBtn.title = title;
+    };
     if (!queue || !state || (state.kind === "saved" && !session.sessionMutated && !session.savedInSession && queue.isIdle())) {
       el.setAttribute("aria-live", "off");
       el.dataset.wsSaveTone = "muted";
       el.replaceChildren(this.win.document.createTextNode("Changes save automatically"));
+      setDoneTooltip("Close editor.");
       return;
     }
     if (state.kind === "pending" || state.kind === "saving") {
       el.setAttribute("aria-live", "off");
       el.dataset.wsSaveTone = "muted";
       el.replaceChildren(this.win.document.createTextNode("Saving…"));
+      setDoneTooltip("Close and finish saving in the background.");
       return;
     }
     if (state.kind === "saved") {
       el.setAttribute("aria-live", (state.savedDurationMs ?? 0) >= 600 ? "polite" : "off");
       el.dataset.wsSaveTone = "ok";
       el.replaceChildren(this.win.document.createTextNode("✓ Saved"));
+      setDoneTooltip("Close. Your changes are already saved.");
       return;
     }
     if (state.kind === "retrying") {
       el.setAttribute("aria-live", "assertive");
       el.dataset.wsSaveTone = "warn";
-      const retry = element("button", "ws-editor__save-state-btn", "Retry now");
-      retry.type = "button";
-      retry.addEventListener("click", () => queue.retryNow());
-      el.replaceChildren(this.win.document.createTextNode("Not saved — retrying "), retry);
+      setDoneTooltip("Close (changes are still retrying).");
+      const existingRetry = el.querySelector<HTMLButtonElement>(".ws-editor__save-state-btn");
+      if (!existingRetry) {
+        const retry = element("button", "ws-editor__save-state-btn", "Retry now");
+        retry.type = "button";
+        retry.addEventListener("click", () => queue.retryNow());
+        el.replaceChildren(this.win.document.createTextNode("Not saved — retrying "), retry);
+      }
       return;
     }
     if (state.kind === "conflict") {
       el.setAttribute("aria-live", "assertive");
       el.dataset.wsSaveTone = "warn";
       el.replaceChildren(this.win.document.createTextNode("Changed elsewhere"));
+      setDoneTooltip("Close (workspace conflict needs resolution).");
       return;
     }
     el.setAttribute("aria-live", "assertive");
     el.dataset.wsSaveTone = "danger";
+    setDoneTooltip("Close (changes could not be saved).");
     const reasonText = state.reason === "deleted"
       ? "workspace was deleted"
       : state.reason === "capacity"
@@ -4774,9 +4828,18 @@ export class WorkspacePage {
     const queue = this.saveQueues.get(record.workspaceId);
     const state = queue?.state;
     if (!queue || !state || (state.kind !== "conflict" && state.kind !== "failed")) {
-      host.replaceChildren();
+      if (this.editorAlertKey !== "") {
+        this.editorAlertKey = "";
+        host.replaceChildren();
+      }
       return;
     }
+    const nextKey = state.kind === "conflict"
+      ? `conflict:${record.workspaceId}:${record.name}:${state.current?.revision ?? "unknown"}`
+      : `failed:${record.workspaceId}:${state.reason}:${this.undoStack.length > 0 ? "u1" : "u0"}`;
+    if (this.editorAlertKey === nextKey && host.childElementCount > 0) return;
+    this.editorAlertKey = nextKey;
+
     if (state.kind === "conflict") {
       const conflict = element("div", "ws-editor__conflict");
       conflict.setAttribute("role", "alert");
@@ -4995,6 +5058,7 @@ export class WorkspacePage {
     this.draftName = raw;
     const trimmed = raw.trim();
     const setErr = (msg: string | undefined) => {
+      const prevErr = session.nameError;
       session.nameError = msg;
       if (this.editorNameErrorEl) {
         this.editorNameErrorEl.textContent = msg ?? "";
@@ -5004,7 +5068,10 @@ export class WorkspacePage {
         if (msg) input.setAttribute("aria-invalid", "true");
         else input.removeAttribute("aria-invalid");
       }
-      if (msg && this.editorStatus) this.editorStatus.textContent = msg;
+      if (this.editorStatus) {
+        if (msg) this.editorStatus.textContent = msg;
+        else if (prevErr && this.editorStatus.textContent === prevErr) this.editorStatus.textContent = "";
+      }
     };
     if (boundedWorkspaceName(trimmed) !== trimmed) {
       setErr("Enter a valid workspace name.");
@@ -5044,12 +5111,16 @@ export class WorkspacePage {
       if (this.editorStatus) this.editorStatus.textContent = verdict.message;
       return false;
     }
+    const prevDescErr = session.descriptionError;
     session.descriptionError = undefined;
     if (this.editorDescErrorEl) {
       this.editorDescErrorEl.textContent = "";
       this.editorDescErrorEl.hidden = true;
     }
     input?.removeAttribute("aria-invalid");
+    if (prevDescErr && this.editorStatus?.textContent === prevDescErr) {
+      this.editorStatus.textContent = "";
+    }
     if (verdict.value !== session.committedDescription) {
       session.committedDescription = verdict.value;
       session.sessionMutated = true;
@@ -5077,12 +5148,16 @@ export class WorkspacePage {
       if (this.editorStatus) this.editorStatus.textContent = verdict.message;
       return false;
     }
+    const prevTagsErr = session.tagsError;
     session.tagsError = undefined;
     if (this.editorTagsErrorEl) {
       this.editorTagsErrorEl.textContent = "";
       this.editorTagsErrorEl.hidden = true;
     }
     input?.removeAttribute("aria-invalid");
+    if (prevTagsErr && this.editorStatus?.textContent === prevTagsErr) {
+      this.editorStatus.textContent = "";
+    }
     const changed = verdict.value.length !== session.committedTags.length
       || verdict.value.some((tag, i) => tag !== session.committedTags[i]);
     if (changed) {
@@ -5218,6 +5293,9 @@ export class WorkspacePage {
     if (this.editing || this.saving || !this.record || !this.options.workspaceAPI || !this.view) return;
     const record = this.record;
     const queue = this.ensureSaveQueue(record);
+    // Proactively prime the CSRF cookie if it expired after idle so an
+    // immediate pagehide/reload keepalive flush has a synchronous token.
+    void refreshCSRFToken().catch(() => undefined);
     this.editing = true;
     const current = this.workingTree ?? this.view.tree();
     const entryDurable = snapshotOfRecord(record);
@@ -5230,7 +5308,6 @@ export class WorkspacePage {
       entryDurable,
       entryLive: current,
       entryDeviceWeights,
-      entryUndoStack: [...this.undoStack],
       hadUnsavedLiveAtEntry,
       sessionMutated: queueHasWork,
       savedInSession: false,
@@ -5298,6 +5375,8 @@ export class WorkspacePage {
     this.pendingAliases.clear();
     this.editorSaveStateEl = undefined;
     this.editorAlertHost = undefined;
+    this.editorAlertKey = "";
+    this.editorDoneBtn = undefined;
     this.editorNameErrorEl = undefined;
     this.editorDescErrorEl = undefined;
     this.editorTagsErrorEl = undefined;
@@ -5345,7 +5424,9 @@ export class WorkspacePage {
     const queue = this.ensureSaveQueue(record);
     if (queue.state.kind === "failed") {
       queue.resumeWith(session.entryDurable, 0);
-    } else if (queue.state.kind !== "conflict") {
+    } else {
+      // Also updates `desired` when paused in `conflict` (without auto-retrying)
+      // so a subsequent "Keep mine" sends the reverted state shown on screen.
       queue.set(session.entryDurable, 0);
     }
     // Flush any hidden panes that were NOT restored by Revert.
@@ -5533,12 +5614,13 @@ export class WorkspacePage {
 
     const done = element("button", "ws-editor__done", "Done");
     done.type = "button";
-    done.title = "Close. Your changes are already saved.";
+    done.title = "Close editor.";
     done.addEventListener("click", () => {
       if (this.finishEditing("done")) {
         this.editButton?.focus({ preventScroll: true });
       }
     });
+    this.editorDoneBtn = done;
     barTop.append(heading, saveStateEl, done);
 
     const nameLabel = element("label", "ws-editor__field", "Workspace name");
@@ -5551,10 +5633,14 @@ export class WorkspacePage {
       // Name NEVER triggers a PUT while typing; commits on blur, Enter, or Done.
       this.draftName = name.value;
       if (session.nameError) {
+        const prevErr = session.nameError;
         session.nameError = undefined;
         if (this.editorNameErrorEl) {
           this.editorNameErrorEl.textContent = "";
           this.editorNameErrorEl.hidden = true;
+        }
+        if (this.editorStatus?.textContent === prevErr) {
+          this.editorStatus.textContent = "";
         }
         name.removeAttribute("aria-invalid");
       }
@@ -5615,6 +5701,7 @@ export class WorkspacePage {
 
     const alertHost = element("div", "ws-editor__alert-host");
     this.editorAlertHost = alertHost;
+    this.editorAlertKey = "";
 
     const unsavedBanner = element("div", "ws-editor__unsaved-banner");
     const showUnsavedBanner = session.hadUnsavedLiveAtEntry && !session.unsavedLiveBannerDismissed && !session.sessionMutated;

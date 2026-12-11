@@ -96,6 +96,10 @@ export class WorkspaceSaveQueue {
   private hiddenPaused = false;
   private pendingKeepalive = false;
   private disposed = false;
+  // Bounded memory of unconfirmed bodies sent against `this.ack.revision` that
+  // failed with a transient/timeout error, so a later 409 carrying our own
+  // timed-out write is recognized even if the user edited again before retry.
+  private unconfirmedSentBodies: WorkspaceSnapshot[] = [];
   private stateVal: WorkspaceSaveQueueState = Object.freeze({ kind: "saved" });
 
   private readonly nowFn: () => number;
@@ -128,6 +132,10 @@ export class WorkspaceSaveQueue {
       || this.stateVal.kind === "retrying";
   }
 
+  hasPendingChanges(): boolean {
+    return this.version !== this.ackedVersion;
+  }
+
   isConflict(): boolean {
     return this.stateVal.kind === "conflict";
   }
@@ -149,6 +157,7 @@ export class WorkspaceSaveQueue {
       return false;
     }
     this.ack = record;
+    this.unconfirmedSentBodies.length = 0;
     if (this.isIdle()) {
       this.desired = snapshotOfRecord(record);
       this.ackedBody = undefined;
@@ -168,6 +177,12 @@ export class WorkspaceSaveQueue {
       this.hiddenPaused = false;
       this.ackedVersion = this.version;
       this.setState(Object.freeze({ kind: "saved" }));
+      return;
+    }
+    // While in exponential backoff (`retrying`), keep the backoff schedule and
+    // warning intact so rapid edits under 429/outage do not hammer the server;
+    // the next retry (or explicit Retry now / flush) will send the updated body.
+    if (this.stateVal.kind === "retrying") {
       return;
     }
     this.retryAttempt = 0;
@@ -227,6 +242,7 @@ export class WorkspaceSaveQueue {
     this.hiddenPaused = false;
     this.pendingKeepalive = false;
     this.ackedBody = undefined;
+    this.unconfirmedSentBodies.length = 0;
     this.desired = snapshotOfRecord(this.ack);
     this.ackedVersion = this.version;
     this.setState(Object.freeze({ kind: "saved" }));
@@ -242,6 +258,7 @@ export class WorkspaceSaveQueue {
     this.retryAttempt = 0;
     this.hiddenPaused = false;
     this.ackedBody = undefined;
+    this.unconfirmedSentBodies.length = 0;
     if (this.version === this.ackedVersion) {
       this.version += 1;
     }
@@ -352,6 +369,7 @@ export class WorkspaceSaveQueue {
         this.ackedBody = body;
         this.ackedVersion = sentVersion;
         this.retryAttempt = 0;
+        this.unconfirmedSentBodies.length = 0;
         this.inflight = undefined;
         this.deps.onAck?.(this.ack, body, durationMs);
 
@@ -373,13 +391,32 @@ export class WorkspaceSaveQueue {
         if (error instanceof WorkspaceAPIError) {
           if (error.code === "conflict") {
             if (error.current && error.current.workspaceId === this.ack.workspaceId) {
-              if (snapshotsEqual(snapshotOfRecord(error.current), body)) {
+              const currentSnap = snapshotOfRecord(error.current);
+              if (snapshotsEqual(currentSnap, body)) {
                 // Our own write committed on the server after a client timeout.
                 this.ack = mergeForwardRevision(this.ack, error.current);
                 this.ackedBody = body;
                 this.ackedVersion = sentVersion;
                 this.retryAttempt = 0;
+                this.unconfirmedSentBodies.length = 0;
                 this.deps.onAck?.(this.ack, body, durationMs);
+                if (!this.disposed && this.version !== this.ackedVersion) {
+                  this.pump();
+                } else {
+                  this.setState(Object.freeze({ kind: "saved", savedDurationMs: durationMs }));
+                }
+                return;
+              }
+              const matchedEarlier = this.unconfirmedSentBodies.find((prior) => snapshotsEqual(currentSnap, prior));
+              if (matchedEarlier) {
+                // An earlier timed-out write from this tab committed, and the
+                // operator edited again before retry: adopt the server revision
+                // and immediately save the newer desired snapshot without a false conflict.
+                this.ack = mergeForwardRevision(this.ack, error.current);
+                this.ackedBody = matchedEarlier;
+                this.retryAttempt = 0;
+                this.unconfirmedSentBodies.length = 0;
+                this.deps.onAck?.(this.ack, matchedEarlier, durationMs);
                 if (!this.disposed && this.version !== this.ackedVersion) {
                   this.pump();
                 } else {
@@ -420,7 +457,14 @@ export class WorkspaceSaveQueue {
           }
         }
 
-        // Transient failure (429 / 5xx / network / client timeout): exponential backoff.
+        // Transient failure (429 / 5xx / network / client timeout): remember
+        // sent body in case the server committed it before the client timed out.
+        if (!this.unconfirmedSentBodies.some((prior) => snapshotsEqual(prior, body))) {
+          this.unconfirmedSentBodies.push(body);
+          if (this.unconfirmedSentBodies.length > 6) {
+            this.unconfirmedSentBodies.shift();
+          }
+        }
         const nextDelayMs = this.retryDelays[Math.min(this.retryAttempt, this.retryDelays.length - 1)]!;
         this.retryAttempt += 1;
         this.setState(Object.freeze({ kind: "retrying", attempt: this.retryAttempt, nextDelayMs }));
