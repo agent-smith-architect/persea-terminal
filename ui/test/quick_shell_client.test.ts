@@ -14,7 +14,7 @@ import {
 } from "../src/quick_shell_client";
 import { readDocumentCapabilities } from "../src/capabilities";
 import type { DashboardInventory } from "../src/dashboard";
-import { clampQuickShellSize, formatQuickShellTabLabel, parseQuickShellPrefs } from "../src/quick_shell_drawer";
+import { clampQuickShellSize, formatDetachedTtl, formatQuickShellTabLabel, parseQuickShellPrefs } from "../src/quick_shell_drawer";
 import { computeNormalLiveTailTop, hasPoisonedDomLetterSpacing } from "../src/unified_terminal_page";
 
 function fail(message: string): never {
@@ -467,5 +467,23 @@ void (async () => {
   equal(discovered.realms[0]?.servers[0]?.maxSessions, 4, "discoverEphemeralShells parses max_sessions");
   equal(discovered.realms[0]?.servers[0]?.detachedTtlSeconds, 0, "discoverEphemeralShells parses detached_ttl_seconds");
   equal(extractEphemeralTargetsFromList(discovered)[0]?.maxSessions, 4, "target extractor carries maxSessions");
+
+  // Healthy realm omitting a server reports "disabled" (ephemeral_enabled=false),
+  // distinct from errored/missing realm ("error").
+  const disabledServerList: EphemeralListResult = Object.freeze({
+    shells: Object.freeze([]),
+    realms: Object.freeze([
+      Object.freeze({ name: "local", status: "ok", servers: Object.freeze([]) }),
+    ]),
+    imageUpload: false,
+  });
+  equal(ephemeralServerStatus(disabledServerList, "local", "default"), "disabled", "healthy realm omitting server reports disabled");
+  equal(ephemeralServerStatus(faultedList, "local", "default"), "error", "errored realm still reports error");
+
+  // Opt-in detached TTL formatting.
+  equal(formatDetachedTtl(0), "", "0s formats empty");
+  equal(formatDetachedTtl(45), "45s", "sub-minute formats seconds");
+  equal(formatDetachedTtl(300), "5m", "300s formats minutes");
+  equal(formatDetachedTtl(7200), "2h", "whole hours format hours");
   console.log("quick shell client & prefs unit tests: PASS");
 })();

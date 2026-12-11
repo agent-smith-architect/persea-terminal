@@ -38,6 +38,7 @@ export type UnifiedQuickShellUIState = Readonly<{
   live: boolean;
   liveCount: number;
   minimized: boolean;
+  detachedTtlSeconds?: number;
 }>;
 
 export type UnifiedTerminalPageOptions = Readonly<{

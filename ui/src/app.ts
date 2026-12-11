@@ -237,6 +237,7 @@ async function mountUnifiedTerminal(params: MountUnifiedTerminalOptions): Promis
       live: quickShellState.live,
       liveCount: quickShellState.liveCount,
       minimized: quickShellState.minimized,
+      ...(quickShellState.detachedTtlSeconds !== undefined ? { detachedTtlSeconds: quickShellState.detachedTtlSeconds } : {}),
     }));
   };
 

@@ -501,6 +501,26 @@ func (s *Server) ephemeralEnabledForServer(label string) bool {
 	return s.config.SessionCreate.AllowsEphemeralServer(label) && s.unified != nil && s.unified.forServer(label)
 }
 
+// ephemeralEnabledForSelector reports whether any configured server sharing the
+// same tmux socket selector as server has ephemeral shells enabled. Shared-socket
+// inventory grouping and regular session counting use this so hiding ephemeral
+// sessions never depends on label ordering.
+func (s *Server) ephemeralEnabledForSelector(server config.TmuxServer) bool {
+	if s.ephemeralEnabledForServer(server.Label) {
+		return true
+	}
+	selKey := inventorySelectorKey(server)
+	if selKey == "" {
+		return false
+	}
+	for _, candidate := range s.config.Servers {
+		if inventorySelectorKey(candidate) == selKey && s.ephemeralEnabledForServer(candidate.Label) {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Server) findServer(label string) (config.TmuxServer, bool) {
 	for _, candidate := range s.config.Servers {
 		if candidate.Label == label {
@@ -841,7 +861,7 @@ func (s *Server) ephemeralPromote(writer *lockedWriter, ctrl proto.Control) {
 		refuse("invalid_name", "the name does not match the permitted pattern for this realm")
 		return
 	}
-	if existing, err := sessionCount(server); err != nil {
+	if existing, err := sessionCount(server, s.ephemeralEnabledForSelector(server)); err != nil {
 		if errors.Is(err, errNoServer) {
 			refuse("no_server", "no tmux server is running for this account")
 		} else {

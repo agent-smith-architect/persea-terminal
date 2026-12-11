@@ -3,6 +3,7 @@ package broker
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"net"
 	"os"
@@ -797,5 +798,145 @@ func TestEphemeralDefaultPersistentNeverReapsAndDisablingSurfacesInventory(t *te
 	})
 	if promResp.Type != proto.ControlEphemeralPromoteOk {
 		t.Fatalf("promote with persistent config failed: %+v", promResp)
+	}
+}
+
+func TestEphemeralSharedSocketAliasOrderHidingAndCount(t *testing.T) {
+	if testing.Short() {
+		t.Skip("real tmux shared-socket alias check")
+	}
+	disp := newDisposable(t)
+	disp.run("set-option", "-g", "default-shell", "/bin/sh")
+	disp.run("set-option", "-g", "default-command", "")
+
+	runtimeDir := t.TempDir()
+	if err := os.Chmod(runtimeDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cfgPath := filepath.Join(t.TempDir(), "broker.json")
+	body, err := json.Marshal(map[string]any{
+		"realm":     "local",
+		"front_uid": os.Getuid(),
+		// "alpha" is listed FIRST (so it becomes group.representative) while ONLY
+		// "beta" is in session_create.servers and unified_terminal_dev.server.
+		"servers": []any{
+			map[string]any{"label": "alpha", "socket_path": disp.path},
+			map[string]any{"label": "beta", "socket_path": disp.path},
+		},
+		"session_create": map[string]any{
+			"enabled":           true,
+			"servers":           []string{"beta"},
+			"name_pattern":      "^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$",
+			"max_sessions":      2,
+			"columns":           80,
+			"rows":              24,
+			"ephemeral_enabled": true,
+		},
+		"unified_terminal_dev": map[string]any{
+			"enabled":          true,
+			"server":           "beta",
+			"session":          "unified_target",
+			"observer_session": "anchor",
+			"runtime_dir":      runtimeDir,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cfgPath, body, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.LoadBroker(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	effects, err := NewUnifiedDevPaneEffects(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	registry := newPaneRegistry(effects)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- effects.RunObserver(ctx, registry) }()
+	t.Cleanup(func() {
+		cancel()
+		_ = registry.Close()
+		<-done
+	})
+
+	srv := &Server{
+		config:  cfg,
+		panes:   registry,
+		birth:   registry,
+		unified: effects,
+	}
+
+	// Verify baseline regular session count (disposable creates 1 seed session).
+	alphaSrv := cfg.Servers[0]
+	betaSrv := cfg.Servers[1]
+	baseCount, err := sessionCount(alphaSrv, srv.ephemeralEnabledForSelector(alphaSrv))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Create ephemeral shell on "beta" (the second alias on the shared socket).
+	created := callBrokerControl(t, func(w *lockedWriter) {
+		srv.ephemeralCreate(w, proto.Control{Type: proto.ControlEphemeralCreate, ServerLabel: "beta"})
+	})
+	if created.Type != proto.ControlEphemeralCreateOk || created.Ephemeral == nil {
+		t.Fatalf("ephemeralCreate on beta failed: %+v", created)
+	}
+	ephemID := created.Ephemeral.Authority.SessionID
+
+	// Regular inventory MUST hide the ephemeral session on BOTH shared-socket
+	// aliases even though "alpha" (not ephemeral-enabled) is group.representative.
+	inv := callBrokerControl(t, func(w *lockedWriter) { srv.inventory(w) })
+	if inv.Type != "inventory_ok" || len(inv.Servers) != 2 {
+		t.Fatalf("unexpected inventory: %+v", inv)
+	}
+	for _, sInv := range inv.Servers {
+		for _, sess := range sInv.Sessions {
+			if sess.Authority.SessionID == ephemID || isEphemeralSessionName(sess.Name) {
+				t.Fatalf("ephemeral session leaked into regular inventory on alias %q: %+v", sInv.Label, sInv.Sessions)
+			}
+		}
+	}
+
+	// sessionCount MUST exclude the hidden ephemeral shell on the shared socket
+	// while ephemeral_enabled is true, so creating 1 more ordinary session stays under max_sessions=2.
+	countWithEphem, err := sessionCount(betaSrv, srv.ephemeralEnabledForSelector(betaSrv))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if countWithEphem != baseCount {
+		t.Fatalf("expected sessionCount=%d with hidden ephemeral shell, got %d", baseCount, countWithEphem)
+	}
+
+	// When ephemeral_enabled is turned off, BOTH inventory AND sessionCount
+	// align: the surviving session surfaces and counts toward max_sessions.
+	srv.config.SessionCreate.EphemeralEnabled = false
+	invDisabled := callBrokerControl(t, func(w *lockedWriter) { srv.inventory(w) })
+	foundAlpha, foundBeta := false, false
+	for _, sInv := range invDisabled.Servers {
+		for _, sess := range sInv.Sessions {
+			if sess.Authority.SessionID == ephemID {
+				if sInv.Label == "alpha" {
+					foundAlpha = true
+				}
+				if sInv.Label == "beta" {
+					foundBeta = true
+				}
+			}
+		}
+	}
+	if !foundAlpha || !foundBeta {
+		t.Fatalf("disabling ephemeral_enabled must surface surviving session on both aliases (alpha=%v, beta=%v)", foundAlpha, foundBeta)
+	}
+	countDisabled, err := sessionCount(betaSrv, srv.ephemeralEnabledForSelector(betaSrv))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if countDisabled != baseCount+1 {
+		t.Fatalf("expected surfaced ephemeral session to count toward sessionCount (%d), got %d", baseCount+1, countDisabled)
 	}
 }

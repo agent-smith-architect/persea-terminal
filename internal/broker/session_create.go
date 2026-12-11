@@ -89,7 +89,7 @@ func (s *Server) create(writer *lockedWriter, ctrl proto.Control) {
 	}
 	// The cap is enforced here rather than in the UI so a looping or hostile client
 	// cannot fork an unbounded number of shells.
-	if existing, err := sessionCount(server); err != nil {
+	if existing, err := sessionCount(server, s.ephemeralEnabledForSelector(server)); err != nil {
 		if errors.Is(err, errNoServer) {
 			refuse("no_server", "no tmux server is running for this account; start tmux on the host, then try again")
 		} else {
@@ -231,7 +231,7 @@ func (s *Server) createSessionLocked(server config.TmuxServer, name, startDirect
 	return sessionID, "", ""
 }
 
-func sessionCount(server config.TmuxServer) (int, error) {
+func sessionCount(server config.TmuxServer, hideEphemeral bool) (int, error) {
 	if _, err := incarnation(server); err != nil {
 		return 0, err
 	}
@@ -251,7 +251,7 @@ func sessionCount(server config.TmuxServer) (int, error) {
 		if len(parts) == 2 {
 			marker = strings.TrimSpace(parts[1])
 		}
-		if attachmentShadowName(name) || (isEphemeralSessionName(name) && marker == "1") {
+		if attachmentShadowName(name) || (hideEphemeral && isEphemeralSessionName(name) && marker == "1") {
 			continue
 		}
 		count++
