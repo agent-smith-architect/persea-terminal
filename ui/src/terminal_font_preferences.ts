@@ -1,12 +1,15 @@
 export const TERMINAL_FONT_STORAGE_KEY = "persea-terminal.font.sessions.v1";
 export const WORKSPACE_FONT_STORAGE_KEY = "persea-terminal.font.workspaces.v1";
 export const SCRATCH_FONT_STORAGE_KEY = "persea-terminal.font.scratch.v1";
+export const QUICK_SHELL_FONT_STORAGE_KEY = "persea-terminal.font.quickshell.v1";
 export const MIN_TERMINAL_FONT_PX = 9;
 export const MAX_TERMINAL_FONT_PX = 24;
 export const MAX_TERMINAL_FONT_OVERRIDES = 128;
 export const MAX_WORKSPACE_FONT_OVERRIDES = 256;
 export const MAX_SCRATCH_FONT_OVERRIDES = 64;
+export const MAX_QUICK_SHELL_FONT_OVERRIDES = 64;
 export const EPHEMERAL_WORKSPACE_FONT_CONTEXT = "ephemeral";
+export const QUICK_SHELL_FONT_CONTEXT = "quickshell";
 
 const CONTEXT_SCOPE_PREFIX = "@ctx:";
 const CONTEXT_SCOPE_SEPARATOR = "::";
@@ -45,6 +48,12 @@ const SCRATCH_BUCKET: StorageBucket = Object.freeze({
   kind: "session",
 });
 
+const QUICK_SHELL_BUCKET: StorageBucket = Object.freeze({
+  key: QUICK_SHELL_FONT_STORAGE_KEY,
+  maxEntries: MAX_QUICK_SHELL_FONT_OVERRIDES,
+  kind: "local",
+});
+
 function validScope(scope: unknown): scope is string {
   return typeof scope === "string" && scope.length > 0 && scope.length <= 4096;
 }
@@ -76,6 +85,7 @@ function isTabEphemeralContext(context: string): boolean {
 
 function bucketForContext(context: string | undefined): StorageBucket {
   if (context === undefined) return STANDALONE_BUCKET;
+  if (context === QUICK_SHELL_FONT_CONTEXT) return QUICK_SHELL_BUCKET;
   return isTabEphemeralContext(context) ? SCRATCH_BUCKET : WORKSPACE_BUCKET;
 }
 
@@ -89,6 +99,10 @@ export function workspaceFontContext(workspaceId: string): string {
 
 export function scratchFontContext(scratchId: string): string {
   return `${SCRATCH_CONTEXT_PREFIX}${scratchId}`;
+}
+
+export function quickShellFontContext(): string {
+  return QUICK_SHELL_FONT_CONTEXT;
 }
 
 export function ephemeralFontContext(name?: string): string {
@@ -295,6 +309,52 @@ export function pruneWorkspaceFontContexts(
   const removed = entries.length - remaining.length;
   if (removed === 0) return 0;
   return writeBucketEntries(WORKSPACE_BUCKET, remaining, store) ? removed : 0;
+}
+
+/**
+ * Moves a single per-shell font override from one scope key to another (e.g.
+ * promoting an ephemeral Quick Shell into a regular standalone or workspace
+ * session). Leaves existing destination overrides intact and removes the source
+ * override once copied.
+ */
+export function migrateTerminalFontOverride(
+  fromScope: string | null | undefined,
+  toScope: string | null | undefined,
+  options?: Readonly<{
+    sourceStorage?: StorageLike | null;
+    targetStorage?: StorageLike | null;
+  }>,
+): boolean {
+  if (!validScope(fromScope) || !validScope(toScope) || fromScope === toScope) return false;
+  const existing = readTerminalFontOverride(fromScope, options?.sourceStorage);
+  if (!existing) return false;
+  if (readTerminalFontOverride(toScope, options?.targetStorage) === null) {
+    if (!saveTerminalFontOverride(toScope, existing, options?.targetStorage)) return false;
+  }
+  saveTerminalFontOverride(fromScope, null, options?.sourceStorage);
+  return true;
+}
+
+/**
+ * Sweeps orphaned Quick Shell font overrides whose ephemeral draftScope is no
+ * longer present on any healthy server.
+ */
+export function pruneQuickShellFontOverrides(
+  knownDraftScopes: ReadonlySet<string>,
+  storage?: StorageLike | null,
+): number {
+  const store = resolveStorage(QUICK_SHELL_BUCKET.kind, storage);
+  if (!store) return 0;
+  const entries = readBucketEntries(QUICK_SHELL_BUCKET, store);
+  if (entries.length === 0) return 0;
+  const pref = contextPrefix(QUICK_SHELL_FONT_CONTEXT);
+  const remaining = entries.filter(([scope]) => {
+    if (!scope.startsWith(pref)) return true;
+    return knownDraftScopes.has(scope.slice(pref.length));
+  });
+  const removed = entries.length - remaining.length;
+  if (removed === 0) return 0;
+  return writeBucketEntries(QUICK_SHELL_BUCKET, remaining, store) ? removed : 0;
 }
 
 export function resolveTerminalFont(

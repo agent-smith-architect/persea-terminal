@@ -262,6 +262,7 @@ function startWorkspaceFixture(ui, options = {}) {
     heldWorkspaceLists: state.heldWorkspaceListResolvers.length,
     ephemeralShells: [...state.ephemeralShells.values()].map((s) => ({
       name: s.name, sessionId: s.sessionId, panePath: s.panePath || "", busyCommand: s.busyCommand || "",
+      width: s.width, height: s.height, workspaceScope: s.workspaceScope || "",
       liveAttachments: state.attachments.filter((a) => a.sessionId === s.sessionId && a.socket && !a.socket.closed).length,
     })),
     ephemeralCreateLog: state.ephemeralCreateLog.slice(),
@@ -383,6 +384,14 @@ function startWorkspaceFixture(ui, options = {}) {
           for (const s of state.ephemeralShells.values()) {
             if (!targetSession || s.name === targetSession || s.sessionId === targetSession) {
               s.busyCommand = input.ephemeralBusyCommand;
+            }
+          }
+        }
+        if (input.clearEphemeralScope) {
+          const targetSession = typeof input.clearEphemeralScope === "string" ? input.clearEphemeralScope : "";
+          for (const s of state.ephemeralShells.values()) {
+            if (!targetSession || s.name === targetSession || s.sessionId === targetSession) {
+              s.workspaceScope = "";
             }
           }
         }
@@ -1064,6 +1073,9 @@ function startWorkspaceFixture(ui, options = {}) {
           name: s.name,
           session_id: s.sessionId,
           authority: s.authority,
+          width: s.width,
+          height: s.height,
+          ...(s.workspaceScope ? { workspace_scope: s.workspaceScope } : {}),
           ...(handle ? { handle, expires_at: Date.now() + 120_000 } : {}),
           ...(s.panePath ? { pane_path: s.panePath } : {}),
           pane_command: s.busyCommand || "bash",
@@ -1112,10 +1124,16 @@ function startWorkspaceFixture(ui, options = {}) {
         response.end(JSON.stringify({ code: state.ephemeralCreateError }));
         return;
       }
+      const reqCols = Number.isInteger(body.columns) && body.columns >= 80 && body.columns <= 240 ? body.columns : 120;
+      const reqRows = Number.isInteger(body.rows) && body.rows >= 20 && body.rows <= 80 ? body.rows : 36;
+      const reqScope = typeof body.workspace_scope === "string" ? body.workspace_scope : "";
       state.ephemeralCreateLog.push({
         realm: body.realm,
         server: body.server,
         source_binding: body.source_binding || "",
+        columns: body.columns ?? null,
+        rows: body.rows ?? null,
+        workspace_scope: reqScope,
       });
       let inheritedPath = "/srv/default-project";
       if (body.source_binding) {
@@ -1130,6 +1148,9 @@ function startWorkspaceFixture(ui, options = {}) {
       const name = `persea-ephem-${hex}`;
       const session = makeSession(name, {
         ephemeral: true,
+        width: reqCols,
+        height: reqRows,
+        workspaceScope: reqScope,
         panePath: inheritedPath,
         busyCommand: "",
         output: [Buffer.from(`quick-shell ${name} ready\r\n`)],
@@ -1142,6 +1163,9 @@ function startWorkspaceFixture(ui, options = {}) {
         name: session.name,
         session_id: session.sessionId,
         authority: session.authority,
+        width: session.width,
+        height: session.height,
+        ...(session.workspaceScope ? { workspace_scope: session.workspaceScope } : {}),
         handle: mint("control", session, "ephemeral_create"),
         pane_path: session.panePath,
         pane_command: "bash",
@@ -1149,6 +1173,30 @@ function startWorkspaceFixture(ui, options = {}) {
         can_stage_images: false,
         unified: { state: "open", origin: "birth" },
         expires_at: Date.now() + 120_000,
+      }));
+      return;
+    }
+    if (request.method === "POST" && url.pathname === "/api/ephemeral-shells/scope") {
+      const body = await readJSON(request);
+      if (request.headers["x-persea-csrf"] !== CSRF_TOKEN || !body || !body.authority || typeof body.workspace_scope !== "string" || !body.workspace_scope) {
+        response.writeHead(400, { "Content-Type": "application/json" });
+        response.end(JSON.stringify({ code: "invalid_scope" }));
+        return;
+      }
+      const sid = body.authority.session_id;
+      const session = state.ephemeralShells.get(sid);
+      if (!session || session.projection === "missing") {
+        response.writeHead(410, { "Content-Type": "application/json" });
+        response.end(JSON.stringify({ code: "session_gone" }));
+        return;
+      }
+      session.workspaceScope = body.workspace_scope;
+      response.writeHead(200, { "Content-Type": "application/json" });
+      response.end(JSON.stringify({
+        realm: REALM,
+        server: SERVER,
+        session_id: session.sessionId,
+        workspace_scope: session.workspaceScope,
       }));
       return;
     }

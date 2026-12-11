@@ -43,6 +43,9 @@ func TestEphemeralShellAPICreateListScrapAndPromote(t *testing.T) {
 				Ephemeral: &proto.EphemeralSessionInfo{
 					Authority:      ephemAuth,
 					Name:           "persea-ephem-0123456789abcdef",
+					Width:          ctrl.Cols,
+					Height:         ctrl.Rows,
+					WorkspaceScope: ctrl.WorkspaceScope,
 					PanePath:       "/srv/project",
 					PaneCommand:    "bash",
 					CanStageImages: true,
@@ -74,6 +77,8 @@ func TestEphemeralShellAPICreateListScrapAndPromote(t *testing.T) {
 				return proto.Control{Type: proto.ControlEphemeralPromoteRefused, Code: "name_taken"}
 			}
 			return proto.Control{Type: proto.ControlEphemeralPromoteOk, ServerLabel: "s", Name: ctrl.Name, SessionID: ephemAuth.SessionID, Authority: ctrl.Authority}
+		case proto.ControlEphemeralSetScope:
+			return proto.Control{Type: proto.ControlEphemeralSetScopeOk, ServerLabel: "s", SessionID: ephemAuth.SessionID, WorkspaceScope: ctrl.WorkspaceScope}
 		default:
 			return proto.Control{Type: "error", Code: "unexpected"}
 		}
@@ -99,8 +104,9 @@ func TestEphemeralShellAPICreateListScrapAndPromote(t *testing.T) {
 	defer release()
 	h := srv.handler()
 
-	// 1. POST /api/ephemeral-shells resolves source_binding server-side and returns minted handle.
-	req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8080/api/ephemeral-shells", bytes.NewBufferString(`{"realm":"r","server":"s","source_binding":"`+sourceToken+`"}`))
+	// 1. POST /api/ephemeral-shells resolves source_binding server-side, forwards geometry/scope, and returns minted handle.
+	wsScope := "ws:0123456789abcdef0123456789abcdef"
+	req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8080/api/ephemeral-shells", bytes.NewBufferString(`{"realm":"r","server":"s","source_binding":"`+sourceToken+`","columns":136,"rows":40,"workspace_scope":"`+wsScope+`"}`))
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, req)
 	if w.Code != http.StatusCreated {
@@ -110,12 +116,26 @@ func TestEphemeralShellAPICreateListScrapAndPromote(t *testing.T) {
 	if err := json.Unmarshal(w.Body.Bytes(), &created); err != nil {
 		t.Fatal(err)
 	}
-	if created.Handle == "" || created.PanePath != "/srv/project" || !created.CanStageImages {
+	if created.Handle == "" || created.PanePath != "/srv/project" || !created.CanStageImages || created.Width != 136 || created.Height != 40 || created.WorkspaceScope != wsScope {
 		t.Fatalf("unexpected created payload: %+v", created)
 	}
 	_ = drain()
-	if len(seen) < 1 || seen[0].SourceAuthority == nil || seen[0].SourceAuthority.SessionID != "$1" {
-		t.Fatalf("expected server-resolved SourceAuthority $1, got %+v", seen)
+	if len(seen) < 1 || seen[0].SourceAuthority == nil || seen[0].SourceAuthority.SessionID != "$1" || seen[0].Cols != 136 || seen[0].Rows != 40 || seen[0].WorkspaceScope != wsScope {
+		t.Fatalf("expected server-resolved SourceAuthority $1 + 136x40 + scope, got %+v", seen)
+	}
+
+	// Out-of-range geometry or malformed workspace_scope must fail closed with 400.
+	badGeomReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8080/api/ephemeral-shells", bytes.NewBufferString(`{"realm":"r","server":"s","columns":50,"rows":40}`))
+	bgw := httptest.NewRecorder()
+	h.ServeHTTP(bgw, badGeomReq)
+	if bgw.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for out-of-range columns, got %d body=%q", bgw.Code, bgw.Body.String())
+	}
+	badScopeReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8080/api/ephemeral-shells", bytes.NewBufferString(`{"realm":"r","server":"s","workspace_scope":"ws:nothex"}`))
+	bsw := httptest.NewRecorder()
+	h.ServeHTTP(bsw, badScopeReq)
+	if bsw.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid workspace_scope, got %d body=%q", bsw.Code, bsw.Body.String())
 	}
 
 	// Unknown field source_handle must be rejected cleanly by strict JSON decoding.
@@ -234,6 +254,21 @@ func TestEphemeralShellAPICreateListScrapAndPromote(t *testing.T) {
 	if pw2.Code != http.StatusOK {
 		t.Fatalf("promote status=%d body=%q", pw2.Code, pw2.Body.String())
 	}
+
+	// 7. POST /api/ephemeral-shells/scope updates workspace scope and rejects invalid scopes with 400.
+	badSetScopeBody, _ := json.Marshal(map[string]any{"realm": "r", "server": "s", "authority": ephemAuth, "workspace_scope": "bad scope"})
+	bssw := httptest.NewRecorder()
+	h.ServeHTTP(bssw, httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8080/api/ephemeral-shells/scope", bytes.NewReader(badSetScopeBody)))
+	if bssw.Code != http.StatusBadRequest {
+		t.Fatalf("invalid set-scope must return 400, got %d body=%q", bssw.Code, bssw.Body.String())
+	}
+	okSetScopeBody, _ := json.Marshal(map[string]any{"realm": "r", "server": "s", "authority": ephemAuth, "workspace_scope": "standalone"})
+	ssw := httptest.NewRecorder()
+	h.ServeHTTP(ssw, httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8080/api/ephemeral-shells/scope", bytes.NewReader(okSetScopeBody)))
+	_ = drain()
+	if ssw.Code != http.StatusOK {
+		t.Fatalf("set-scope status=%d body=%q", ssw.Code, ssw.Body.String())
+	}
 }
 
 func TestEphemeralShellAPIMutatingRoutesEnforceCSRFUnderIngress(t *testing.T) {
@@ -264,6 +299,7 @@ func TestEphemeralShellAPIMutatingRoutesEnforceCSRFUnderIngress(t *testing.T) {
 		{http.MethodPost, "/api/ephemeral-shells", map[string]any{"realm": "r", "server": "s"}},
 		{http.MethodDelete, "/api/ephemeral-shells", map[string]any{"realm": "r", "server": "s", "authority": ephemAuth}},
 		{http.MethodPost, "/api/ephemeral-shells/promote", map[string]any{"realm": "r", "server": "s", "authority": ephemAuth, "name": "kept"}},
+		{http.MethodPost, "/api/ephemeral-shells/scope", map[string]any{"realm": "r", "server": "s", "authority": ephemAuth, "workspace_scope": "standalone"}},
 	}
 	for _, tc := range cases {
 		raw, _ := json.Marshal(tc.body)

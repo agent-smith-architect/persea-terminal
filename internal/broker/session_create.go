@@ -100,7 +100,7 @@ func (s *Server) create(writer *lockedWriter, ctrl proto.Control) {
 		refuse("at_capacity", fmt.Sprintf("this realm already holds its maximum of %d sessions", policy.MaxSessions))
 		return
 	}
-	sessionID, code, msg := s.createSessionLocked(server, ctrl.Name, policy.StartDirectory, policy.Columns, policy.Rows, false)
+	sessionID, code, msg := s.createSessionLocked(server, ctrl.Name, policy.StartDirectory, policy.Columns, policy.Rows, false, "")
 	if code != "" {
 		refuse(code, msg)
 		return
@@ -125,7 +125,7 @@ func escapeTmuxFormat(raw string) string {
 // user options are stamped atomically in the same tmux invocation so an
 // unmarked persea-ephem-* session can never be created, and any post-birth
 // commit failure rolls the marked ephemeral session back immediately.
-func (s *Server) createSessionLocked(server config.TmuxServer, name, startDirectory string, columns, rows int, ephemeral bool) (string, string, string) {
+func (s *Server) createSessionLocked(server config.TmuxServer, name, startDirectory string, columns, rows int, ephemeral bool, workspaceScope string) (string, string, string) {
 	args := []string{"new-session", "-d", "-P", "-F", "#{session_id}", "-s", name}
 	if startDirectory != "" {
 		args = append(args, "-c", escapeTmuxFormat(startDirectory))
@@ -140,6 +140,9 @@ func (s *Server) createSessionLocked(server config.TmuxServer, name, startDirect
 			";", "set-option", "-t", target, ephemeralMarkerOption, "1",
 			";", "set-option", "-t", target, ephemeralCreatedAtOption, nowUnix,
 		)
+		if workspaceScope != "" && proto.ValidEphemeralWorkspaceScope(workspaceScope) {
+			args = append(args, ";", "set-option", "-t", target, ephemeralWorkspaceOption, workspaceScope)
+		}
 	}
 	var birth SessionBirthEffects
 	if s.birth != nil {

@@ -535,6 +535,7 @@ func (s *Server) handler() http.Handler {
 	mux.HandleFunc("POST /api/ephemeral-shells", s.createEphemeralShell)
 	mux.HandleFunc("DELETE /api/ephemeral-shells", s.scrapEphemeralShell)
 	mux.HandleFunc("POST /api/ephemeral-shells/promote", s.promoteEphemeralShell)
+	mux.HandleFunc("POST /api/ephemeral-shells/scope", s.setEphemeralShellScope)
 	mux.HandleFunc("POST /api/session-adoptions", s.adoptSession)
 	mux.HandleFunc("POST /api/session-refits", s.refitSession)
 	mux.HandleFunc("GET /api/session-previews", s.previewSession)

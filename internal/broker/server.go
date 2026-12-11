@@ -2201,6 +2201,8 @@ func (s *Server) handleConn(conn net.Conn) {
 			s.ephemeralScrap(writer, ctrl)
 		case proto.ControlEphemeralPromote:
 			s.ephemeralPromote(writer, ctrl)
+		case proto.ControlEphemeralSetScope:
+			s.ephemeralSetScope(writer, ctrl)
 		case "adopt":
 			s.adopt(writer, ctrl)
 		case "refit":

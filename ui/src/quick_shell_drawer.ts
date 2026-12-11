@@ -5,7 +5,13 @@ import { stageSessionAttachment } from "./image_staging_client";
 import type { OperatorPreferencePort } from "./operator_preferences";
 import type { SnippetServicePort } from "./snippet_client";
 import type { FileLinkTarget } from "./terminal_links";
-import { ephemeralFontContext } from "./terminal_font_preferences";
+import {
+  migrateTerminalFontOverride,
+  pruneQuickShellFontOverrides,
+  quickShellFontContext,
+  saveTerminalFontOverride,
+  terminalFontScope,
+} from "./terminal_font_preferences";
 import type { ReviewComposerStageResult } from "./file_review_notes";
 import { stablePostureEnvironment, workspacePosture } from "./workspace_posture";
 import { resolveDraftScope } from "./dashboard";
@@ -20,6 +26,7 @@ import {
   listEphemeralShells,
   promoteEphemeralShell,
   scrapEphemeralShell,
+  setEphemeralShellScope,
   syntheticInventoryForEphemeral,
   type EphemeralDiscoveryResult,
   type EphemeralListResult,
@@ -37,7 +44,7 @@ export const QUICK_SHELL_MAX_BOTTOM_PCT = 75;
 export const QUICK_SHELL_DEFAULT_BOTTOM_PCT = 42;
 export const QUICK_SHELL_MIN_RIGHT_PCT = 30;
 export const QUICK_SHELL_MAX_RIGHT_PCT = 80;
-export const QUICK_SHELL_DEFAULT_RIGHT_PCT = 45;
+export const QUICK_SHELL_DEFAULT_RIGHT_PCT = 52;
 
 export const QUICK_SHELL_PREFS_KEY = "persea-quick-shell-prefs-v1";
 export const QUICK_SHELL_HINT_KEY = "persea-quick-shell-hint-v1";
@@ -87,6 +94,9 @@ export type QuickShellDrawerOptions = Readonly<{
   filePreviewUrl?: string;
   fileBrowserRealms?: readonly string[];
   phoneFullScreen?: boolean;
+  workspaceScope?: string;
+  resolveWorkspaceScopeLabel?: (scope: string) => string | undefined;
+  getPromotedFontContext?: (split: boolean) => string | undefined;
   topAnchor?: () => HTMLElement | null;
   getSourceContext?: () => QuickShellSourceContext | undefined;
   canSplitPromoted?: () => boolean;
@@ -200,9 +210,13 @@ function safeSessionStorage(win: Window): Storage | undefined {
   try { return win.sessionStorage; } catch { return undefined; }
 }
 
-function readAndMigrateActiveHint(win: Window): string | undefined {
+const GLOBAL_SCOPE_KEY = "__global__";
+const MAX_STORED_SCOPE_HINTS = 32;
+
+function readAndMigrateActiveHints(win: Window): Map<string, string> {
   // Read legacy tab-scoped sessionStorage hint once and remove legacy keys so
   // server discovery is the sole truth for which shells exist.
+  const hints = new Map<string, string>();
   let legacyActive: string | undefined;
   const sess = safeSessionStorage(win);
   if (sess) {
@@ -232,24 +246,40 @@ function readAndMigrateActiveHint(win: Window): string | undefined {
       const rawHint = local.getItem(QUICK_SHELL_HINT_KEY);
       if (rawHint) {
         const parsed = JSON.parse(rawHint) as Record<string, unknown>;
-        if (typeof parsed?.activeDraftScope === "string" && parsed.activeDraftScope) {
-          return parsed.activeDraftScope;
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          const byScope = parsed.byScope;
+          if (byScope && typeof byScope === "object" && !Array.isArray(byScope)) {
+            for (const [scope, draft] of Object.entries(byScope as Record<string, unknown>)) {
+              if (scope && typeof draft === "string" && draft) {
+                hints.set(scope, draft);
+              }
+            }
+          }
+          if (typeof parsed.activeDraftScope === "string" && parsed.activeDraftScope && !hints.has(GLOBAL_SCOPE_KEY)) {
+            hints.set(GLOBAL_SCOPE_KEY, parsed.activeDraftScope);
+          }
         }
       }
     } catch { /* ignore */ }
   }
-  return legacyActive;
+  if (legacyActive && !hints.has(GLOBAL_SCOPE_KEY)) {
+    hints.set(GLOBAL_SCOPE_KEY, legacyActive);
+  }
+  return hints;
 }
 
-function writeActiveHint(win: Window, activeDraftScope: string | undefined): void {
+function writeActiveHints(win: Window, hints: ReadonlyMap<string, string>): void {
   const local = safeLocalStorage(win);
   if (!local) return;
   try {
-    if (!activeDraftScope) {
+    if (hints.size === 0) {
       local.removeItem(QUICK_SHELL_HINT_KEY);
       return;
     }
-    local.setItem(QUICK_SHELL_HINT_KEY, JSON.stringify({ activeDraftScope }));
+    const trimmed = Array.from(hints.entries()).slice(-MAX_STORED_SCOPE_HINTS);
+    const byScope: Record<string, string> = {};
+    for (const [k, v] of trimmed) byScope[k] = v;
+    local.setItem(QUICK_SHELL_HINT_KEY, JSON.stringify({ byScope }));
   } catch { /* degraded storage stays in memory */ }
 }
 
@@ -362,7 +392,12 @@ function compareEntries(a: QuickShellEntry, b: QuickShellEntry): number {
   if (rCmp !== 0) return rCmp;
   const sCmp = a.targetServer.localeCompare(b.targetServer);
   if (sCmp !== 0) return sCmp;
-  const sidCmp = (a.summary?.sessionId ?? "").localeCompare(b.summary?.sessionId ?? "");
+  const aSid = a.summary?.sessionId ?? "";
+  const bSid = b.summary?.sessionId ?? "";
+  const aNum = aSid.startsWith("$") ? Number.parseInt(aSid.slice(1), 10) : Number.NaN;
+  const bNum = bSid.startsWith("$") ? Number.parseInt(bSid.slice(1), 10) : Number.NaN;
+  if (Number.isFinite(aNum) && Number.isFinite(bNum) && aNum !== bNum) return aNum - bNum;
+  const sidCmp = aSid.localeCompare(bSid);
   if (sidCmp !== 0) return sidCmp;
   return a.id.localeCompare(b.id);
 }
@@ -425,15 +460,26 @@ export class QuickShellDrawer {
   private readonly cleanup: Array<() => void> = [];
 
   private prefs: QuickShellPrefs;
+  private workspaceScope?: string;
   private targets: readonly EphemeralTarget[] = Object.freeze([]);
   private serverMeta = new Map<string, ServerMeta>();
   private selectedTargetKey = "";
   private entries: QuickShellEntry[] = [];
+  private otherScopeShells: EphemeralShellSummary[] = [];
+  private lastServerResult?: EphemeralDiscoveryResult | EphemeralListResult;
+  private readonly parkedByScope = new Map<string, QuickShellEntry[]>();
+  private readonly openByScope = new Map<string, boolean>();
+  private readonly activeIdByScope = new Map<string, string>();
+  private realmMenuOtherDivider?: HTMLDivElement;
+  private realmMenuOtherHeading?: HTMLDivElement;
+  private realmMenuOtherList?: HTMLDivElement;
+  private realmMenuOtherSig = "";
   private activeId?: string;
   private lastScrolledActiveId?: string;
-  private hintActiveDraftScope?: string;
+  private readonly hintActiveByScope: Map<string, string>;
   private nextDomSeq = 1;
   private pendingScrapId?: string;
+  private pendingScrapOther?: EphemeralShellSummary;
   private pendingScrapForce = false;
   private openState = false;
   private shortState = false;
@@ -467,8 +513,9 @@ export class QuickShellDrawer {
   constructor(private readonly options: QuickShellDrawerOptions) {
     this.win = options.win ?? window;
     this.fetcher = options.fetch ?? boundedFetch;
+    this.workspaceScope = options.workspaceScope;
     this.prefs = this.readPrefs();
-    this.hintActiveDraftScope = readAndMigrateActiveHint(this.win);
+    this.hintActiveByScope = readAndMigrateActiveHints(this.win);
     this.phoneFullScreen = options.phoneFullScreen ?? (workspacePosture(stablePostureEnvironment(this.win)) === "phone");
 
     const doc = this.win.document;
@@ -701,7 +748,7 @@ export class QuickShellDrawer {
     layoutMenuEl.addEventListener("toggle", onLayoutPopoverToggle);
 
     const onRealmMenuKeyDown = (event: KeyboardEvent) => {
-      const items = Array.from(realmMenuEl.querySelectorAll<HTMLButtonElement>('button[role="menuitem"]:not(:disabled)'));
+      const items = Array.from(realmMenuEl.querySelectorAll<HTMLButtonElement>('button[role="menuitem"]:not(:disabled), button.persea-quick-shell__other-btn:not(:disabled)'));
       if (items.length === 0) return;
       const idx = items.findIndex((el) => el === this.win.document.activeElement);
       if (event.key === "ArrowDown") {
@@ -820,7 +867,15 @@ export class QuickShellDrawer {
     scrapConfirmBtn.type = "button";
     scrapConfirmBtn.className = "persea-quick-shell__btn persea-quick-shell__btn--danger";
     scrapConfirmBtn.textContent = "Scrap anyway";
-    scrapConfirmBtn.addEventListener("click", () => { void this.requestScrap(this.pendingScrapForce, this.pendingScrapId); });
+    scrapConfirmBtn.addEventListener("click", () => {
+      if (this.pendingScrapOther) {
+        const target = this.pendingScrapOther;
+        const force = this.pendingScrapForce;
+        void this.requestScrapOther(target, force);
+        return;
+      }
+      void this.requestScrap(this.pendingScrapForce, this.pendingScrapId);
+    });
     const scrapCancelBtn = doc.createElement("button");
     scrapCancelBtn.type = "button";
     scrapCancelBtn.className = "persea-quick-shell__btn";
@@ -905,13 +960,13 @@ export class QuickShellDrawer {
         return;
       }
       if (event.key === "Escape") {
-        if (this.realmMenuOpen && realmMenuEl.contains(active)) {
+        if (this.realmMenuOpen) {
           event.preventDefault();
           event.stopPropagation();
           this.closeRealmMenu(true);
           return;
         }
-        if (this.layoutMenuOpen && layoutMenuEl.contains(active)) {
+        if (this.layoutMenuOpen) {
           event.preventDefault();
           event.stopPropagation();
           this.closeLayoutMenu(true);
@@ -1391,10 +1446,278 @@ export class QuickShellDrawer {
     return wrapped;
   }
 
+  private currentScopeKey(): string {
+    return this.workspaceScope ?? GLOBAL_SCOPE_KEY;
+  }
+
+  private shellMatchesCurrentScope(shell: EphemeralShellSummary): boolean {
+    if (!this.workspaceScope) return true;
+    // Legacy pre-v0.1.78 unscoped shells stay visible on upgrade instead of disappearing
+    // or causing duplicate spawns; they bind to the active workspace when opened.
+    return !shell.workspaceScope || shell.workspaceScope === this.workspaceScope;
+  }
+
+  private claimUnscopedEntriesForCurrentScope(): void {
+    const scope = this.workspaceScope;
+    if (!scope || this.disposed) return;
+    const unscoped = this.entries.filter((e) => !e.provisional && e.summary && !e.summary.workspaceScope);
+    if (unscoped.length === 0) return;
+    for (const entry of unscoped) {
+      const shell = entry.summary!;
+      const updated = Object.freeze({ ...shell, workspaceScope: scope });
+      entry.summary = updated;
+      this.patchCachedServerShells((shells) => shells.map((s) => (
+        s.draftScope === shell.draftScope ? updated : s
+      )));
+      void setEphemeralShellScope({
+        realm: shell.realm,
+        server: shell.server,
+        authority: shell.authority,
+        workspaceScope: scope,
+      }, this.fetcher).then((outcome) => {
+        if (!this.disposed && outcome.kind === "updated") {
+          this.broadcastSync({ type: "changed", senderId: this.senderId });
+        }
+      }).catch(() => undefined);
+    }
+  }
+
+  private getActiveHintForScope(scopeKey = this.currentScopeKey()): string | undefined {
+    return this.hintActiveByScope.get(scopeKey)
+      ?? (scopeKey === GLOBAL_SCOPE_KEY ? undefined : this.hintActiveByScope.get(GLOBAL_SCOPE_KEY));
+  }
+
+  private setActiveHintForScope(draftScope: string | undefined, scopeKey = this.currentScopeKey()): void {
+    if (draftScope) {
+      this.hintActiveByScope.delete(scopeKey);
+      this.hintActiveByScope.set(scopeKey, draftScope);
+    } else {
+      this.hintActiveByScope.delete(scopeKey);
+    }
+    writeActiveHints(this.win, this.hintActiveByScope);
+  }
+
+  private clearShellFontOverride(draftScope: string): void {
+    const scopeKey = terminalFontScope(draftScope, quickShellFontContext());
+    if (!scopeKey) return;
+    saveTerminalFontOverride(scopeKey, null, safeLocalStorage(this.win) ?? null);
+  }
+
+  private describeWorkspaceScope(scope: string | undefined): string {
+    if (!scope) return "Unassigned";
+    const resolved = this.options.resolveWorkspaceScopeLabel?.(scope);
+    if (resolved) return resolved;
+    if (scope === "standalone") return "Standalone terminal";
+    if (scope.startsWith("scratch:")) return "Scratch workspace";
+    if (scope.startsWith("ws:")) return "Other workspace";
+    return "Other workspace";
+  }
+
+  private patchCachedServerShells(mutate: (shells: EphemeralShellSummary[]) => EphemeralShellSummary[]): void {
+    if (!this.lastServerResult) return;
+    const next = mutate([...this.lastServerResult.shells]);
+    this.lastServerResult = Object.freeze({
+      ...this.lastServerResult,
+      shells: Object.freeze(next),
+    }) as EphemeralDiscoveryResult;
+  }
+
+  /**
+   * Switches the drawer's active workspace scope:
+   * - Remembers the departing workspace's open/minimized state and active tab.
+   * - Parks departing live controllers in memory (preserving scroll anchors and
+   *   tmux sessions with zero reconnect on return) and hides the drawer.
+   * - Restores the destination workspace's shells, badge count, and remembered
+   *   open/minimized state (automatically re-opening if left open earlier).
+   */
+  setWorkspaceScope(nextScope: string | undefined): void {
+    if (this.disposed || this.workspaceScope === nextScope) return;
+    const prevScope = this.workspaceScope;
+
+    // Cancel any pending connect or create started in the departing scope.
+    this.attachAbort?.abort();
+    this.attachTargetId = undefined;
+    this.launchAbort?.abort();
+    this.closePopovers();
+    this.closeKeepBar();
+    this.closeScrapConfirmBar();
+
+    if (prevScope) {
+      this.openByScope.set(prevScope, this.openState);
+      if (this.activeId) this.activeIdByScope.set(prevScope, this.activeId);
+    }
+
+    // Park live entries from the departing scope BEFORE hiding surface so
+    // saveScrollAnchor() measures live nonzero bounds.
+    const toPark: QuickShellEntry[] = [];
+    for (const entry of this.entries) {
+      if (entry.provisional) {
+        entry.paneHost.remove();
+        entry.tabItemEl.remove();
+        continue;
+      }
+      this.resetAbortedConnecting(entry);
+      entry.instance?.controller.setPresented(false);
+      entry.paneHost.hidden = true;
+      entry.paneHost.remove();
+      entry.tabItemEl.remove();
+      toPark.push(entry);
+    }
+    if (prevScope) {
+      if (toPark.length > 0) this.parkedByScope.set(prevScope, toPark);
+      else this.parkedByScope.delete(prevScope);
+    } else {
+      for (const entry of toPark) {
+        entry.instance?.controller.dispose("page_hidden");
+      }
+    }
+
+    this.entries = [];
+    this.activeId = undefined;
+    this.lastScrolledActiveId = undefined;
+    this.emptyPanel.hidden = true;
+    this.hideSurface();
+
+    this.workspaceScope = nextScope;
+    const restored = nextScope ? (this.parkedByScope.get(nextScope) ?? []) : [];
+    if (nextScope) this.parkedByScope.delete(nextScope);
+    for (const entry of restored) {
+      entry.paneHost.hidden = true;
+      this.terminalHost.append(entry.paneHost);
+    }
+    this.entries = restored;
+
+    if (this.lastServerResult) {
+      this.reconcileServerState(this.lastServerResult, { fromDiscovery: false, suppressOpenClose: true, fromCache: true });
+    } else {
+      this.entries.sort(compareEntries);
+    }
+
+    const rememberedActive = nextScope ? this.activeIdByScope.get(nextScope) : undefined;
+    const preferredHint = this.getActiveHintForScope();
+    if (rememberedActive && this.entries.some((e) => e.id === rememberedActive)) {
+      this.activeId = rememberedActive;
+    } else if (preferredHint && this.entries.some((e) => e.id === preferredHint)) {
+      this.activeId = preferredHint;
+    } else {
+      this.activeId = this.entries[0]?.id;
+    }
+
+    const shouldReopen = Boolean(nextScope && this.openByScope.get(nextScope) === true && this.entries.length > 0);
+    if (shouldReopen) {
+      this.showSurface();
+      const active = this.activeEntry();
+      if (active && !active.instance && !active.provisional) {
+        this.ensureUnattachedPaneState(active);
+      }
+      this.applyActiveEntryPresentation(false);
+    }
+
+    this.renderTabs();
+    this.renderRealmMenu();
+    this.syncControls();
+    this.emitState();
+    this.scheduleDiscoveryRefresh(100);
+  }
+
+  /**
+   * Migrates active and parked Quick Shells from a scratch workspace scope to
+   * a newly saved workspace scope (both locally and via tmux user options).
+   */
+  async migrateWorkspaceScope(fromScope: string, toScope: string): Promise<void> {
+    if (this.disposed || !fromScope || !toScope || fromScope === toScope) return;
+    if (this.openByScope.has(fromScope)) {
+      this.openByScope.set(toScope, this.openByScope.get(fromScope)!);
+      this.openByScope.delete(fromScope);
+    }
+    if (this.activeIdByScope.has(fromScope)) {
+      this.activeIdByScope.set(toScope, this.activeIdByScope.get(fromScope)!);
+      this.activeIdByScope.delete(fromScope);
+    }
+    const oldHint = this.hintActiveByScope.get(fromScope);
+    if (oldHint) {
+      this.hintActiveByScope.set(toScope, oldHint);
+      this.hintActiveByScope.delete(fromScope);
+      writeActiveHints(this.win, this.hintActiveByScope);
+    }
+    const parked = this.parkedByScope.get(fromScope);
+    if (parked) {
+      this.parkedByScope.set(toScope, [...(this.parkedByScope.get(toScope) ?? []), ...parked]);
+      this.parkedByScope.delete(fromScope);
+    }
+    if (this.workspaceScope === fromScope) {
+      this.workspaceScope = toScope;
+    }
+    const targets: Array<{ entry: QuickShellEntry; prevScope: string | undefined; shell: EphemeralShellSummary }> = [];
+    for (const entry of this.entries) {
+      if (!entry.provisional && entry.summary && (entry.summary.workspaceScope === fromScope || !entry.summary.workspaceScope)) {
+        const prevScope = entry.summary.workspaceScope;
+        entry.summary = Object.freeze({ ...entry.summary, workspaceScope: toScope });
+        targets.push({ entry, prevScope, shell: entry.summary });
+      }
+    }
+    for (const entry of this.parkedByScope.get(toScope) ?? []) {
+      if (entry.summary && (entry.summary.workspaceScope === fromScope || !entry.summary.workspaceScope)) {
+        const prevScope = entry.summary.workspaceScope;
+        entry.summary = Object.freeze({ ...entry.summary, workspaceScope: toScope });
+        targets.push({ entry, prevScope, shell: entry.summary });
+      }
+    }
+    if (targets.length === 0) return;
+    const movedIds = new Set(targets.map((t) => t.shell.draftScope));
+    this.patchCachedServerShells((shells) => shells.map((s) => (
+      movedIds.has(s.draftScope) ? Object.freeze({ ...s, workspaceScope: toScope }) : s
+    )));
+    this.mutationSeq += 1;
+    this.beginAction();
+    try {
+      const results = await Promise.all(targets.map(async (item) => {
+        try {
+          const outcome = await setEphemeralShellScope({
+            realm: item.shell.realm,
+            server: item.shell.server,
+            authority: item.shell.authority,
+            workspaceScope: toScope,
+          }, this.fetcher);
+          return { item, ok: outcome.kind === "updated" };
+        } catch {
+          return { item, ok: false };
+        }
+      }));
+      if (this.disposed) return;
+      const failed = results.filter((r) => !r.ok);
+      for (const { item } of failed) {
+        const reverted: EphemeralShellSummary = Object.freeze({
+          ...item.shell,
+          ...(item.prevScope ? { workspaceScope: item.prevScope } : { workspaceScope: undefined }),
+        });
+        item.entry.summary = reverted;
+        this.patchCachedServerShells((shells) => shells.map((s) => (
+          s.draftScope === item.shell.draftScope ? reverted : s
+        )));
+      }
+      this.mutationSeq += 1;
+      if (failed.length > 0) {
+        this.notifyToast("Some quick shells could not move to the saved workspace.");
+      }
+      this.broadcastSync({ type: "changed", senderId: this.senderId });
+      this.scheduleDiscoveryRefresh(150);
+    } finally {
+      this.endAction();
+      if (!this.disposed) {
+        this.syncControls();
+        this.emitState();
+      }
+    }
+  }
+
   private reconcileServerState(
     result: EphemeralDiscoveryResult | EphemeralListResult,
-    opts: Readonly<{ fromDiscovery: boolean }>,
+    opts: Readonly<{ fromDiscovery: boolean; suppressOpenClose?: boolean; fromCache?: boolean }>,
   ): { hasFault: boolean; removedAttached: QuickShellEntry[] } {
+    if (!opts.fromCache) {
+      this.lastServerResult = result;
+    }
     let hasFault = false;
     for (const realm of result.realms) {
       if (realm.status !== "ok") {
@@ -1439,10 +1762,73 @@ export class QuickShellDrawer {
     }
 
     this.pruneTombstones();
-    const byScope = new Map<string, EphemeralShellSummary>();
+    const allLiveByScope = new Map<string, EphemeralShellSummary>();
+    const currentByScope = new Map<string, EphemeralShellSummary>();
+    const otherShells: EphemeralShellSummary[] = [];
     for (const shell of result.shells) {
       if (this.isTombstoned(shell.draftScope)) continue;
-      byScope.set(shell.draftScope, shell);
+      allLiveByScope.set(shell.draftScope, shell);
+      if (this.shellMatchesCurrentScope(shell)) {
+        currentByScope.set(shell.draftScope, shell);
+      } else {
+        otherShells.push(shell);
+      }
+    }
+    otherShells.sort((a, b) => {
+      const aCreated = a.authority.session_created ?? a.createdAt ?? 0;
+      const bCreated = b.authority.session_created ?? b.createdAt ?? 0;
+      return aCreated - bCreated || a.draftScope.localeCompare(b.draftScope);
+    });
+    this.otherScopeShells = otherShells;
+
+    // Reconcile parked scopes so shells ended/scrapped elsewhere release controllers
+    // and never trigger stale auto-reopen on return.
+    for (const [scopeKey, parkedList] of Array.from(this.parkedByScope.entries())) {
+      const surviving: QuickShellEntry[] = [];
+      for (const entry of parkedList) {
+        const fresh = allLiveByScope.get(entry.id);
+        if (fresh && fresh.workspaceScope === scopeKey) {
+          entry.summary = fresh;
+          if (entry.instance) {
+            entry.instance.controller.updatePanePath(
+              entry.id,
+              fresh.panePath && !fresh.panePathLossy ? fresh.panePath : undefined,
+            );
+          }
+          surviving.push(entry);
+        } else if (fresh && fresh.workspaceScope === this.workspaceScope) {
+          // Shell was moved into the currently active scope elsewhere; keep controller alive for transfer below.
+          entry.summary = fresh;
+          this.terminalHost.append(entry.paneHost);
+          this.entries.push(entry);
+        } else if (fresh && fresh.workspaceScope) {
+          // Shell moved to another parked scope.
+          entry.summary = fresh;
+          const dest = this.parkedByScope.get(fresh.workspaceScope) ?? [];
+          dest.push(entry);
+          this.parkedByScope.set(fresh.workspaceScope, dest);
+        } else {
+          const srvStatus = ephemeralServerStatus(result, entry.targetRealm, entry.targetServer);
+          if (opts.fromCache || srvStatus === "error") {
+            if (!opts.fromCache) hasFault = true;
+            surviving.push(entry);
+          } else {
+            entry.instance?.controller.dispose("client_disconnect");
+            entry.instance = undefined;
+            entry.paneHost.remove();
+            entry.tabItemEl.remove();
+            if (srvStatus !== "disabled") this.clearShellFontOverride(entry.id);
+          }
+        }
+      }
+      if (surviving.length > 0) this.parkedByScope.set(scopeKey, surviving);
+      else {
+        this.parkedByScope.delete(scopeKey);
+        if (!hasFault && !otherShells.some((s) => s.workspaceScope === scopeKey)) {
+          this.openByScope.delete(scopeKey);
+          this.activeIdByScope.delete(scopeKey);
+        }
+      }
     }
 
     const hadEntriesBefore = this.entries.length > 0;
@@ -1456,7 +1842,7 @@ export class QuickShellDrawer {
         nextEntries.push(entry);
         continue;
       }
-      const fresh = byScope.get(entry.id);
+      const fresh = currentByScope.get(entry.id);
       if (fresh) {
         seenScopes.add(entry.id);
         entry.summary = fresh;
@@ -1472,6 +1858,19 @@ export class QuickShellDrawer {
         }
         nextEntries.push(entry);
       } else {
+        const movedElsewhere = allLiveByScope.get(entry.id);
+        if (movedElsewhere && movedElsewhere.workspaceScope) {
+          // Shell moved to another workspace in another tab: park cleanly without destroying tmux!
+          entry.summary = movedElsewhere;
+          entry.instance?.controller.setPresented(false);
+          entry.paneHost.hidden = true;
+          entry.paneHost.remove();
+          entry.tabItemEl.remove();
+          const dest = this.parkedByScope.get(movedElsewhere.workspaceScope) ?? [];
+          dest.push(entry);
+          this.parkedByScope.set(movedElsewhere.workspaceScope, dest);
+          continue;
+        }
         const srvStatus = ephemeralServerStatus(result, entry.targetRealm, entry.targetServer);
         if (srvStatus === "error") {
           // Fail closed: unreachable broker/tmux never proves a shell ended.
@@ -1492,6 +1891,9 @@ export class QuickShellDrawer {
               removedAttached.push(entry);
             }
           }
+          if (srvStatus !== "disabled") {
+            this.clearShellFontOverride(entry.id);
+          }
           entry.paneHost.remove();
           entry.tabItemEl.remove();
           if (this.pendingScrapId === entry.id) {
@@ -1501,7 +1903,7 @@ export class QuickShellDrawer {
       }
     }
 
-    for (const shell of result.shells) {
+    for (const shell of currentByScope.values()) {
       if (seenScopes.has(shell.draftScope) || this.isTombstoned(shell.draftScope)) continue;
       const entry = this.createEntryShell({
         id: shell.draftScope,
@@ -1514,6 +1916,10 @@ export class QuickShellDrawer {
       nextEntries.push(entry);
     }
 
+    if (!hasFault && !opts.fromCache) {
+      pruneQuickShellFontOverrides(new Set(allLiveByScope.keys()), safeLocalStorage(this.win) ?? null);
+    }
+
     nextEntries.sort(compareEntries);
     this.entries = nextEntries;
 
@@ -1522,18 +1928,20 @@ export class QuickShellDrawer {
       this.closeKeepBar();
     }
     if (!this.activeId && this.entries.length > 0) {
-      const preferred = this.hintActiveDraftScope
-        ? this.entries.find((e) => e.id === this.hintActiveDraftScope)
-        : undefined;
-      this.activeId = preferred?.id ?? this.entries[0]?.id;
+      const preferred = this.getActiveHintForScope();
+      const matched = preferred ? this.entries.find((e) => e.id === preferred) : undefined;
+      this.activeId = matched?.id ?? this.entries[0]?.id;
     }
 
     if (this.entries.length === 0) {
       if (!hasFault) {
-        this.hintActiveDraftScope = undefined;
-        writeActiveHint(this.win, undefined);
+        this.setActiveHintForScope(undefined);
+        if (this.workspaceScope) {
+          this.openByScope.delete(this.workspaceScope);
+          this.activeIdByScope.delete(this.workspaceScope);
+        }
       }
-      if (this.openState && opts.fromDiscovery && hadEntriesBefore && this.inFlightActions === 0) {
+      if (!opts.suppressOpenClose && this.openState && opts.fromDiscovery && hadEntriesBefore && this.inFlightActions === 0) {
         if (hasFault) {
           this.showEmptyState(ephemeralErrorMessage("broker_unavailable", "create"), true);
         } else {
@@ -1544,17 +1952,19 @@ export class QuickShellDrawer {
       this.emptyPanel.hidden = true;
     }
 
-    this.renderTabs();
-    this.renderRealmMenu();
-    if (this.openState && this.entries.length > 0) {
-      const active = this.activeEntry();
-      if (active && !active.instance && !active.provisional) {
-        this.ensureUnattachedPaneState(active);
+    if (!opts.suppressOpenClose) {
+      this.renderTabs();
+      this.renderRealmMenu();
+      if (this.openState && this.entries.length > 0) {
+        const active = this.activeEntry();
+        if (active && !active.instance && !active.provisional) {
+          this.ensureUnattachedPaneState(active);
+        }
+        this.applyActiveEntryPresentation(false);
       }
-      this.applyActiveEntryPresentation(false);
+      this.syncControls();
+      this.emitState();
     }
-    this.syncControls();
-    this.emitState();
 
     // If an attached shell vanished during discovery (e.g. promoted or exited on another device),
     // notify truthfully without blocking reconciliation.
@@ -1691,11 +2101,15 @@ export class QuickShellDrawer {
     const allowFocus = this.shouldAutoFocusTerminal();
     this.pendingInitialFocus = allowFocus;
     this.showSurface();
+    if (this.workspaceScope) {
+      this.openByScope.set(this.workspaceScope, true);
+    }
 
     // Fast path: active shell is already attached in this tab.
     const current = this.activeEntry();
     if (current && current.instance && !current.instance.controller.state().disposed) {
       this.activeId = current.id;
+      this.claimUnscopedEntriesForCurrentScope();
       this.emptyPanel.hidden = true;
       this.applyActiveEntryPresentation(allowFocus);
       this.renderTabs();
@@ -1749,6 +2163,7 @@ export class QuickShellDrawer {
     }
 
     const { hasFault } = this.reconcileServerState(listed, { fromDiscovery: false });
+    this.claimUnscopedEntriesForCurrentScope();
     const targetEntry = this.activeEntry();
     if (targetEntry && !targetEntry.provisional) {
       this.emptyPanel.hidden = true;
@@ -1781,6 +2196,9 @@ export class QuickShellDrawer {
   minimize(): void {
     if (this.disposed || !this.openState) return;
     this.pendingInitialFocus = false;
+    if (this.workspaceScope) {
+      this.openByScope.set(this.workspaceScope, false);
+    }
     this.closePopovers();
     this.closeKeepBar();
     this.closeScrapConfirmBar();
@@ -1805,6 +2223,15 @@ export class QuickShellDrawer {
       } else {
         // After page hide, keep at most the active tab suspended; other tabs
         // return to dormant and reattach lazily when selected.
+        entry.instance.controller.dispose("page_hidden");
+        entry.instance = undefined;
+        entry.paneHost.replaceChildren();
+        entry.state = "dormant";
+      }
+    }
+    for (const parkedList of this.parkedByScope.values()) {
+      for (const entry of parkedList) {
+        if (!entry.instance) continue;
         entry.instance.controller.dispose("page_hidden");
         entry.instance = undefined;
         entry.paneHost.replaceChildren();
@@ -1914,6 +2341,17 @@ export class QuickShellDrawer {
       entry.paneHost.remove();
       entry.tabItemEl.remove();
     }
+    for (const parkedList of this.parkedByScope.values()) {
+      for (const entry of parkedList) {
+        entry.instance?.controller.dispose("page_hidden");
+        entry.paneHost.remove();
+        entry.tabItemEl.remove();
+      }
+    }
+    this.parkedByScope.clear();
+    this.openByScope.clear();
+    this.activeIdByScope.clear();
+    this.otherScopeShells = [];
     this.entries = [];
     this.activeId = undefined;
     this.hideSurface();
@@ -1922,10 +2360,46 @@ export class QuickShellDrawer {
 
   private targetCount(realm: string, server: string): number {
     let count = 0;
+    const seenIds = new Set<string>();
     for (const e of this.entries) {
-      if (e.targetRealm === realm && e.targetServer === server) count += 1;
+      if (e.targetRealm === realm && e.targetServer === server) {
+        count += 1;
+        seenIds.add(e.id);
+      }
+    }
+    for (const s of this.otherScopeShells) {
+      if (s.realm === realm && s.server === server && !seenIds.has(s.draftScope)) {
+        count += 1;
+        seenIds.add(s.draftScope);
+      }
     }
     return count;
+  }
+
+  private computeBirthGeometry(): Readonly<{ columns: number; rows: number }> {
+    const fallback = Object.freeze({ columns: 120, rows: 36 });
+    const hostRect = this.terminalHost.getBoundingClientRect();
+    const surfaceRect = this.surface.getBoundingClientRect();
+    const availW = hostRect.width > 120 ? hostRect.width : surfaceRect.width;
+    const availH = hostRect.height > 80 ? hostRect.height : Math.max(0, surfaceRect.height - 40);
+    if (!(availW > 120 && availH > 80)) return fallback;
+    const fontSize = this.options.preferences?.snapshot().preferences.fontSize ?? 14;
+    const cellW = Math.max(6, fontSize * 0.602);
+    const cellH = Math.max(12, Math.ceil(fontSize * 1.25));
+    const folded = !this.isCoarsePointer() && (surfaceRect.width >= 760 || (this.shortState && surfaceRect.width >= 560));
+    const innerToolbarH = folded ? 0 : 32;
+    const rawCols = Math.floor((availW - 24) / cellW);
+    const rawRows = Math.floor((availH - innerToolbarH - 12) / cellH);
+    // Floor at the protocol minimum (80x20) so 52vw side docks and 42% bottom docks
+    // fit their actual viewport at birth instead of overflowing horizontally or vertically.
+    const minCols = 80;
+    const maxCols = this.phoneFullScreen ? 140 : 200;
+    const minRows = 20;
+    const maxRows = this.phoneFullScreen ? 56 : 60;
+    return Object.freeze({
+      columns: Math.max(minCols, Math.min(maxCols, rawCols)),
+      rows: Math.max(minRows, Math.min(maxRows, rawRows)),
+    });
   }
 
   private targetMax(realm: string, server: string): number | undefined {
@@ -2031,14 +2505,24 @@ export class QuickShellDrawer {
     };
 
     try {
-      const outcome = await createEphemeralShell(target, this.fetcher, abort.signal);
+      const birth = this.computeBirthGeometry();
+      const launchScope = this.workspaceScope;
+      const outcome = await createEphemeralShell({
+        ...target,
+        columns: birth.columns,
+        rows: birth.rows,
+        ...(launchScope ? { workspaceScope: launchScope } : {}),
+      }, this.fetcher, abort.signal);
       if (this.disposed || abort.signal.aborted) {
         rollbackProvisional();
         return;
       }
       if (outcome.kind === "error") {
         rollbackProvisional();
-        const message = ephemeralErrorMessage(outcome.code, "create");
+        const otherOnTarget = this.otherScopeShells.filter((s) => s.realm === target.realm && s.server === target.server).length;
+        const message = outcome.code === "at_capacity" && otherOnTarget > 0
+          ? `Quick shell limit reached in ${target.realm} (${otherOnTarget} running in other workspaces) \u2014 move or scrap one below.`
+          : ephemeralErrorMessage(outcome.code, "create");
         if (this.entries.length === 0) {
           this.showEmptyState(message, true);
         } else {
@@ -2051,7 +2535,20 @@ export class QuickShellDrawer {
       }
 
       // Upgrade the provisional entry & its exact DOM nodes in place!
-      const shell = outcome.shell;
+      let shell = outcome.shell;
+      if (this.workspaceScope && launchScope && this.workspaceScope !== launchScope) {
+        // Scratch workspace was saved into a named workspace while create was in flight.
+        const destScope = this.workspaceScope;
+        const migrated = await setEphemeralShellScope({
+          realm: shell.realm,
+          server: shell.server,
+          authority: shell.authority,
+          workspaceScope: destScope,
+        }, this.fetcher).catch(() => undefined);
+        if (migrated && migrated.kind === "updated") {
+          shell = Object.freeze({ ...shell, workspaceScope: destScope });
+        }
+      }
       this.mutationSeq += 1;
       this.clearTombstone(shell.draftScope);
       // Deduplicate if a concurrent list/discovery snapshot somehow inserted the
@@ -2077,8 +2574,8 @@ export class QuickShellDrawer {
 
       this.entries.sort(compareEntries);
       this.activeId = provisional.id;
-      this.hintActiveDraftScope = provisional.id;
-      writeActiveHint(this.win, provisional.id);
+      this.setActiveHintForScope(provisional.id);
+      this.patchCachedServerShells((shells) => [...shells.filter((s) => s.draftScope !== shell.draftScope), shell]);
 
       this.mountControllerOnEntry(provisional, shell, allowFocus);
       this.broadcastSync({ type: "changed", senderId: this.senderId });
@@ -2233,7 +2730,7 @@ export class QuickShellDrawer {
       sessionName: "Quick shell",
       ...(shell.canStageImages ? { imageRealm: shell.realm } : {}),
       composerStorageScope: shell.draftScope,
-      fontScopeContext: ephemeralFontContext("quick-shell"),
+      fontScopeContext: quickShellFontContext(),
       ...(shell.canStageImages ? {
         stageImage: (file, signal) => stageSessionAttachment(shell.realm, file, signal),
         stageImageForRealm: (realm, file, signal) => stageSessionAttachment(realm, file, signal),
@@ -2296,13 +2793,19 @@ export class QuickShellDrawer {
       void this.selectEntry(id, false);
       return;
     }
+    if (this.attachTargetId !== id && this.attachAbort) {
+      const prevConnecting = this.attachTargetId ? this.entries.find((e) => e.id === this.attachTargetId) : undefined;
+      this.attachAbort.abort();
+      this.attachAbort = undefined;
+      this.attachTargetId = undefined;
+      this.resetAbortedConnecting(prevConnecting);
+    }
     if (this.activeId !== id) {
       this.closeKeepBar();
     }
     this.activeId = id;
     if (!entry.provisional) {
-      this.hintActiveDraftScope = id;
-      writeActiveHint(this.win, id);
+      this.setActiveHintForScope(id);
     }
     this.emptyPanel.hidden = true;
     if (!entry.provisional) {
@@ -2359,8 +2862,7 @@ export class QuickShellDrawer {
     }
     this.activeId = id;
     if (!entry.provisional) {
-      this.hintActiveDraftScope = id;
-      writeActiveHint(this.win, id);
+      this.setActiveHintForScope(id);
     }
     this.emptyPanel.hidden = true;
 
@@ -2512,7 +3014,7 @@ export class QuickShellDrawer {
     }
   }
 
-  private removeEntry(id: string, allowFocusRestore: boolean): void {
+  private removeEntry(id: string, allowFocusRestore: boolean, preserveFontOverride = false): void {
     const idx = this.entries.findIndex((e) => e.id === id);
     if (idx < 0) return;
     if (this.attachTargetId === id) {
@@ -2526,6 +3028,10 @@ export class QuickShellDrawer {
       removed.paneHost.remove();
       removed.tabItemEl.remove();
     }
+    if (!preserveFontOverride) {
+      this.clearShellFontOverride(id);
+    }
+    this.patchCachedServerShells((shells) => shells.filter((s) => s.draftScope !== id));
     if (this.pendingScrapId === id) {
       this.closeScrapConfirmBar();
     }
@@ -2534,8 +3040,11 @@ export class QuickShellDrawer {
       this.attachTargetId = undefined;
       this.activeId = undefined;
       this.lastScrolledActiveId = undefined;
-      this.hintActiveDraftScope = undefined;
-      writeActiveHint(this.win, undefined);
+      this.setActiveHintForScope(undefined);
+      if (this.workspaceScope) {
+        this.openByScope.delete(this.workspaceScope);
+        this.activeIdByScope.delete(this.workspaceScope);
+      }
       this.renderTabs();
       this.renderRealmMenu();
       this.closeAndReset(allowFocusRestore ? undefined : false);
@@ -2546,8 +3055,7 @@ export class QuickShellDrawer {
       const next = this.entries[Math.min(idx, this.entries.length - 1)] ?? this.entries[0];
       this.activeId = next?.id;
       if (next && !next.provisional) {
-        this.hintActiveDraftScope = next.id;
-        writeActiveHint(this.win, next.id);
+        this.setActiveHintForScope(next.id);
       }
       this.closeKeepBar();
     }
@@ -2714,8 +3222,16 @@ export class QuickShellDrawer {
       }
       this.mutationSeq += 1;
       this.recordTombstone(active.id);
+      // Migrate per-shell font override from the Quick Shell bucket to the promoted destination.
+      // Let terminal_font_preferences pick localStorage vs sessionStorage from each scope's bucket.
+      const fromFont = terminalFontScope(shell.draftScope, quickShellFontContext());
+      const destCtx = this.options.getPromotedFontContext?.(split);
+      const toFont = terminalFontScope(outcome.draftScope, destCtx);
+      if (fromFont && toFont) {
+        migrateTerminalFontOverride(fromFont, toFont);
+      }
       this.broadcastSync({ type: "promoted", senderId: this.senderId, draftScope: outcome.draftScope, name: outcome.name });
-      this.removeEntry(active.id, !split);
+      this.removeEntry(active.id, !split, true);
       if (split && this.openState && this.entries.length > 0) {
         // Minimize remaining quick shells so the newly split permanent pane is visible immediately.
         this.minimize();
@@ -2771,9 +3287,253 @@ export class QuickShellDrawer {
     }
   }
 
+  private openScrapOtherConfirmBar(command: string, shell: EphemeralShellSummary): void {
+    this.closeKeepBar();
+    this.clearScrapTargetHighlight();
+    this.scrapConfirmOpen = true;
+    this.pendingScrapId = undefined;
+    this.pendingScrapOther = shell;
+    this.pendingScrapForce = true;
+    const scopeLabel = this.describeWorkspaceScope(shell.workspaceScope);
+    const label = formatQuickShellTabLabel(shell, this.showRealmInLabels());
+    this.scrapConfirmMsg.textContent = `${scopeLabel} \u00b7 ${label}: ${command} is still running \u2014 scrap anyway?`;
+    this.scrapConfirmBtn.textContent = "Scrap anyway";
+    this.scrapConfirmBar.hidden = false;
+    this.scrapCancelBtn.focus();
+  }
+
+  private async requestScrapOther(shell: EphemeralShellSummary, force: boolean): Promise<void> {
+    if (this.disposed || this.scrapping || this.promoting) return;
+    this.mutationSeq += 1;
+    this.scrapping = true;
+    this.beginAction();
+    this.closeKeepBar();
+    this.closeScrapConfirmBar();
+    this.announce("Scrapping quick shell");
+    this.syncControls();
+    this.emitState();
+    try {
+      const outcome = await scrapEphemeralShell({
+        realm: shell.realm,
+        server: shell.server,
+        authority: shell.authority,
+        force,
+      }, this.fetcher);
+      if (this.disposed) return;
+      if (outcome.kind === "command_running") {
+        this.openScrapOtherConfirmBar(outcome.command, shell);
+        return;
+      }
+      if (outcome.kind === "error" && outcome.code !== "not_ephemeral" && outcome.code !== "session_gone") {
+        this.notifyToast(ephemeralErrorMessage(outcome.code, "scrap"));
+        return;
+      }
+      this.mutationSeq += 1;
+      this.recordTombstone(shell.draftScope);
+      this.clearShellFontOverride(shell.draftScope);
+      this.otherScopeShells = this.otherScopeShells.filter((s) => s.draftScope !== shell.draftScope);
+      this.patchCachedServerShells((shells) => shells.filter((s) => s.draftScope !== shell.draftScope));
+      for (const [scopeKey, parkedList] of Array.from(this.parkedByScope.entries())) {
+        const remaining = parkedList.filter((e) => {
+          if (e.id !== shell.draftScope) return true;
+          e.instance?.controller.dispose("client_disconnect");
+          e.paneHost.remove();
+          e.tabItemEl.remove();
+          return false;
+        });
+        if (remaining.length > 0) this.parkedByScope.set(scopeKey, remaining);
+        else {
+          this.parkedByScope.delete(scopeKey);
+          if (!this.otherScopeShells.some((s) => s.workspaceScope === scopeKey)) {
+            this.openByScope.delete(scopeKey);
+            this.activeIdByScope.delete(scopeKey);
+          }
+        }
+      }
+      this.broadcastSync({ type: "changed", senderId: this.senderId });
+      this.renderRealmMenu();
+      if (!this.emptyPanel.hidden) {
+        const nextMsg = this.otherScopeShells.length > 0
+          ? "Slot freed \u2014 click Start quick shell to open one here."
+          : "No quick shells running \u2014 click Start quick shell to open one.";
+        this.showEmptyState(nextMsg, true);
+      }
+      this.notifyToast("Quick shell scrapped");
+      this.scheduleDiscoveryRefresh(100);
+    } catch {
+      if (!this.disposed) this.notifyToast("Could not scrap quick shell. Try again.");
+    } finally {
+      this.scrapping = false;
+      this.endAction();
+      if (!this.disposed) {
+        this.syncControls();
+        this.emitState();
+      }
+    }
+  }
+
+  private async moveOtherShellHere(shell: EphemeralShellSummary): Promise<void> {
+    if (this.disposed || this.busyAction || !this.workspaceScope) return;
+    const targetScope = this.workspaceScope;
+    this.mutationSeq += 1;
+    this.beginAction();
+    this.closePopovers();
+    this.syncControls();
+    this.emitState();
+    try {
+      const outcome = await setEphemeralShellScope({
+        realm: shell.realm,
+        server: shell.server,
+        authority: shell.authority,
+        workspaceScope: targetScope,
+      }, this.fetcher);
+      if (this.disposed) return;
+      if (outcome.kind === "error") {
+        if (outcome.code === "session_gone" || outcome.code === "not_ephemeral") {
+          this.otherScopeShells = this.otherScopeShells.filter((s) => s.draftScope !== shell.draftScope);
+          this.patchCachedServerShells((shells) => shells.filter((s) => s.draftScope !== shell.draftScope));
+          this.renderRealmMenu();
+          if (!this.emptyPanel.hidden) {
+            this.showEmptyState(this.emptyMsg.textContent ?? "", true);
+          }
+          this.scheduleDiscoveryRefresh(100);
+        }
+        this.notifyToast(ephemeralErrorMessage(outcome.code, "scope"));
+        return;
+      }
+      this.mutationSeq += 1;
+      const updatedSummary: EphemeralShellSummary = Object.freeze({ ...shell, workspaceScope: targetScope });
+      this.patchCachedServerShells((shells) => shells.map((s) => (
+        s.draftScope === shell.draftScope ? updatedSummary : s
+      )));
+      let movedEntry: QuickShellEntry | undefined;
+      for (const [scopeKey, parkedList] of Array.from(this.parkedByScope.entries())) {
+        const idx = parkedList.findIndex((e) => e.id === shell.draftScope);
+        if (idx >= 0) {
+          movedEntry = parkedList.splice(idx, 1)[0];
+          if (parkedList.length === 0) {
+            this.parkedByScope.delete(scopeKey);
+            if (!this.otherScopeShells.some((s) => s.workspaceScope === scopeKey && s.draftScope !== shell.draftScope)) {
+              this.openByScope.delete(scopeKey);
+              this.activeIdByScope.delete(scopeKey);
+            }
+          }
+          break;
+        }
+      }
+      if (this.workspaceScope !== targetScope) {
+        // User switched workspaces while move was in flight: park under targetScope instead of attaching here.
+        if (movedEntry) {
+          movedEntry.summary = updatedSummary;
+          const dest = this.parkedByScope.get(targetScope) ?? [];
+          dest.push(movedEntry);
+          this.parkedByScope.set(targetScope, dest);
+        }
+        this.otherScopeShells = this.otherScopeShells.map((s) => (
+          s.draftScope === shell.draftScope ? updatedSummary : s
+        ));
+        this.broadcastSync({ type: "changed", senderId: this.senderId });
+        this.renderRealmMenu();
+        return;
+      }
+      this.otherScopeShells = this.otherScopeShells.filter((s) => s.draftScope !== shell.draftScope);
+      if (movedEntry) {
+        movedEntry.summary = updatedSummary;
+        this.terminalHost.append(movedEntry.paneHost);
+      } else {
+        movedEntry = this.createEntryShell({
+          id: updatedSummary.draftScope,
+          provisional: false,
+          targetRealm: updatedSummary.realm,
+          targetServer: updatedSummary.server,
+          summary: updatedSummary,
+          state: "dormant",
+        });
+      }
+      if (!this.entries.some((e) => e.id === movedEntry!.id)) {
+        this.entries.push(movedEntry);
+      }
+      this.entries.sort(compareEntries);
+      this.emptyPanel.hidden = true;
+      this.broadcastSync({ type: "changed", senderId: this.senderId });
+      this.notifyToast("Moved quick shell here");
+      this.renderTabs();
+      this.renderRealmMenu();
+      this.syncControls();
+      this.emitState();
+      await this.selectEntry(movedEntry.id, this.shouldAutoFocusTerminal());
+    } catch {
+      if (!this.disposed) this.notifyToast("Could not move quick shell. Try again.");
+    } finally {
+      this.endAction();
+      if (!this.disposed) {
+        this.syncControls();
+        this.emitState();
+      }
+    }
+  }
+
+  private buildOtherScopeListElement(): HTMLDivElement | undefined {
+    if (this.otherScopeShells.length === 0) return undefined;
+    const doc = this.win.document;
+    const list = doc.createElement("div");
+    list.className = "persea-quick-shell__other-list";
+    const showRealm = this.showRealmInLabels();
+    for (const shell of this.otherScopeShells) {
+      const row = doc.createElement("div");
+      row.className = "persea-quick-shell__other-row";
+      row.dataset.otherShellId = shell.draftScope;
+      const info = doc.createElement("div");
+      info.className = "persea-quick-shell__other-info";
+      const scopeLabel = this.describeWorkspaceScope(shell.workspaceScope);
+      const tabLabel = formatQuickShellTabLabel(shell, showRealm);
+      const scopeEl = doc.createElement("span");
+      scopeEl.className = "persea-quick-shell__other-scope";
+      scopeEl.textContent = scopeLabel;
+      const metaEl = doc.createElement("span");
+      metaEl.className = "persea-quick-shell__other-meta";
+      metaEl.textContent = tabLabel;
+      info.append(scopeEl, metaEl);
+
+      const rowActions = doc.createElement("div");
+      rowActions.className = "persea-quick-shell__other-actions";
+      if (this.workspaceScope) {
+        const moveBtn = doc.createElement("button");
+        moveBtn.type = "button";
+        moveBtn.className = "persea-quick-shell__other-btn persea-quick-shell__other-btn--move";
+        moveBtn.textContent = "Move here";
+        moveBtn.disabled = this.busyAction;
+        moveBtn.setAttribute("aria-label", `Move quick shell from ${scopeLabel} (${tabLabel}) here`);
+        moveBtn.title = "Attach this quick shell to the current workspace";
+        moveBtn.addEventListener("click", (event) => {
+          event.stopPropagation();
+          void this.moveOtherShellHere(shell);
+        });
+        rowActions.append(moveBtn);
+      }
+      const scrapBtn = doc.createElement("button");
+      scrapBtn.type = "button";
+      scrapBtn.className = "persea-quick-shell__other-btn persea-quick-shell__other-btn--danger persea-quick-shell__other-btn--scrap";
+      scrapBtn.textContent = "Scrap";
+      scrapBtn.disabled = this.busyAction;
+      scrapBtn.setAttribute("aria-label", `Scrap quick shell from ${scopeLabel} (${tabLabel})`);
+      scrapBtn.title = "Scrap this quick shell (destroys its ephemeral tmux session)";
+      scrapBtn.addEventListener("click", (event) => {
+        event.stopPropagation();
+        this.closeRealmMenu(false);
+        void this.requestScrapOther(shell, false);
+      });
+      rowActions.append(scrapBtn);
+      row.append(info, rowActions);
+      list.append(row);
+    }
+    return list;
+  }
+
   private closeScrapConfirmBar(): void {
     this.scrapConfirmOpen = false;
     this.pendingScrapId = undefined;
+    this.pendingScrapOther = undefined;
     this.pendingScrapForce = false;
     this.clearScrapTargetHighlight();
     this.scrapConfirmBar.hidden = true;
@@ -2783,6 +3543,9 @@ export class QuickShellDrawer {
   private closeAndReset(restoreFocus?: boolean): void {
     const shouldRestore = restoreFocus ?? (this.openState || this.containsFocus());
     this.pendingInitialFocus = false;
+    if (this.workspaceScope) {
+      this.openByScope.set(this.workspaceScope, false);
+    }
     this.closePopovers();
     this.closeKeepBar();
     this.closeScrapConfirmBar();
@@ -2819,6 +3582,18 @@ export class QuickShellDrawer {
           this.emptyActionsEl.append(btn);
         }
       }
+    }
+    const existingOther = this.emptyPanel.querySelector(".persea-quick-shell__empty-other");
+    existingOther?.remove();
+    const otherList = this.buildOtherScopeListElement();
+    if (otherList) {
+      const wrap = doc.createElement("div");
+      wrap.className = "persea-quick-shell__empty-other";
+      const heading = doc.createElement("div");
+      heading.className = "persea-quick-shell__menu-section-heading";
+      heading.textContent = `Other workspaces (${this.otherScopeShells.length})`;
+      wrap.append(heading, otherList);
+      this.emptyPanel.append(wrap);
     }
     this.emptyPanel.hidden = false;
   }
@@ -2915,44 +3690,46 @@ export class QuickShellDrawer {
   private renderRealmMenu(): void {
     const doc = this.win.document;
     const validKeys = new Set<string>();
-    const desiredNodes: HTMLButtonElement[] = [];
+    const desiredNodes: HTMLElement[] = [];
 
-    for (const target of this.targets) {
-      const key = `${target.realm}\0${target.server}`;
-      validKeys.add(key);
-      let item = this.realmMenuItems.get(key);
-      if (!item) {
-        const btn = doc.createElement("button");
-        btn.type = "button";
-        btn.className = "persea-quick-shell__menu-item";
-        btn.setAttribute("role", "menuitem");
-        const nameEl = doc.createElement("span");
-        nameEl.className = "persea-quick-shell__menu-item-name";
-        const metaEl = doc.createElement("span");
-        metaEl.className = "persea-quick-shell__menu-item-meta";
-        btn.append(nameEl, metaEl);
-        const record = { btn, nameEl, metaEl, target };
-        btn.addEventListener("click", () => {
-          this.closeRealmMenu(false);
-          void this.launchNew(this.shouldAutoFocusTerminal(), record.target);
-        });
-        item = record;
-        this.realmMenuItems.set(key, item);
-      } else {
-        item.target = target;
+    if (this.targets.length > 1) {
+      for (const target of this.targets) {
+        const key = `${target.realm}\0${target.server}`;
+        validKeys.add(key);
+        let item = this.realmMenuItems.get(key);
+        if (!item) {
+          const btn = doc.createElement("button");
+          btn.type = "button";
+          btn.className = "persea-quick-shell__menu-item";
+          btn.setAttribute("role", "menuitem");
+          const nameEl = doc.createElement("span");
+          nameEl.className = "persea-quick-shell__menu-item-name";
+          const metaEl = doc.createElement("span");
+          metaEl.className = "persea-quick-shell__menu-item-meta";
+          btn.append(nameEl, metaEl);
+          const record = { btn, nameEl, metaEl, target };
+          btn.addEventListener("click", () => {
+            this.closeRealmMenu(false);
+            void this.launchNew(this.shouldAutoFocusTerminal(), record.target);
+          });
+          item = record;
+          this.realmMenuItems.set(key, item);
+        } else {
+          item.target = target;
+        }
+
+        const count = this.targetCount(target.realm, target.server);
+        const max = this.targetMax(target.realm, target.server);
+        const atCap = max !== undefined && count >= max;
+        const baseName = target.displayName !== target.realm ? `${target.displayName} (${target.realm})` : target.realm;
+        item.nameEl.textContent = baseName;
+        item.metaEl.textContent = max !== undefined ? `${count}/${max}` : `${count}`;
+        item.btn.disabled = this.busyAction || atCap;
+        item.btn.title = atCap
+          ? `Quick shell limit reached (${count}/${max}) \u2014 scrap or keep a shell first`
+          : "";
+        desiredNodes.push(item.btn);
       }
-
-      const count = this.targetCount(target.realm, target.server);
-      const max = this.targetMax(target.realm, target.server);
-      const atCap = max !== undefined && count >= max;
-      const baseName = target.displayName !== target.realm ? `${target.displayName} (${target.realm})` : target.realm;
-      item.nameEl.textContent = baseName;
-      item.metaEl.textContent = max !== undefined ? `${count}/${max}` : `${count}`;
-      item.btn.disabled = this.busyAction || atCap;
-      item.btn.title = atCap
-        ? `Quick shell limit reached (${count}/${max}) \u2014 scrap or keep a shell first`
-        : "";
-      desiredNodes.push(item.btn);
     }
 
     for (const [key, item] of this.realmMenuItems) {
@@ -2961,6 +3738,35 @@ export class QuickShellDrawer {
         this.realmMenuItems.delete(key);
       }
     }
+
+    const hasOther = this.otherScopeShells.length > 0;
+    this.realmMenuEl.setAttribute("role", hasOther ? "group" : "menu");
+    if (hasOther) {
+      if (desiredNodes.length > 0) {
+        if (!this.realmMenuOtherDivider) {
+          this.realmMenuOtherDivider = doc.createElement("div");
+          this.realmMenuOtherDivider.className = "persea-quick-shell__menu-divider";
+          this.realmMenuOtherDivider.setAttribute("role", "separator");
+        }
+        desiredNodes.push(this.realmMenuOtherDivider);
+      }
+      if (!this.realmMenuOtherHeading) {
+        this.realmMenuOtherHeading = doc.createElement("div");
+        this.realmMenuOtherHeading.className = "persea-quick-shell__menu-section-heading";
+      }
+      this.realmMenuOtherHeading.textContent = `Other workspaces (${this.otherScopeShells.length})`;
+      const nextSig = `${this.workspaceScope ?? ""}|${this.busyAction}|${this.otherScopeShells.map((s) => `${s.draftScope}:${s.workspaceScope ?? ""}:${s.panePath ?? ""}:${s.paneCommand ?? ""}:${s.busy}`).join(";")}`;
+      if (!this.realmMenuOtherList || this.realmMenuOtherSig !== nextSig) {
+        this.realmMenuOtherList = this.buildOtherScopeListElement();
+        this.realmMenuOtherSig = nextSig;
+      }
+      desiredNodes.push(this.realmMenuOtherHeading);
+      if (this.realmMenuOtherList) desiredNodes.push(this.realmMenuOtherList);
+    } else {
+      this.realmMenuOtherList = undefined;
+      this.realmMenuOtherSig = "";
+    }
+
     const desiredSet = new Set<Node>(desiredNodes);
     for (const child of Array.from(this.realmMenuEl.children)) {
       if (!desiredSet.has(child)) child.remove();
@@ -2984,7 +3790,7 @@ export class QuickShellDrawer {
     this.openPopover(this.newMenuBtn, this.realmMenuEl);
     this.realmMenuOpen = true;
     this.newMenuBtn.setAttribute("aria-expanded", "true");
-    const first = this.realmMenuEl.querySelector<HTMLButtonElement>('button[role="menuitem"]:not(:disabled)');
+    const first = this.realmMenuEl.querySelector<HTMLButtonElement>('button[role="menuitem"]:not(:disabled), button.persea-quick-shell__other-btn:not(:disabled)');
     first?.focus({ preventScroll: true });
   }
 
@@ -3122,6 +3928,20 @@ export class QuickShellDrawer {
     const slotRect = this.paneToolsSlot.getBoundingClientRect();
     const surfaceRect = this.surface.getBoundingClientRect();
     const hostRect = this.terminalHost.getBoundingClientRect();
+    if (surfaceRect.width > 0) {
+      this.surface.style.setProperty("--qs-surface-w", `${Math.round(surfaceRect.width)}px`);
+    } else {
+      this.surface.style.removeProperty("--qs-surface-w");
+    }
+    if (hostRect.height > 0) {
+      const bodyMaxH = Math.max(120, Math.round(hostRect.height - 10));
+      const unfoldedMaxH = Math.max(120, Math.round(hostRect.height - 44));
+      this.surface.style.setProperty("--qs-body-h", `${bodyMaxH}px`);
+      this.surface.style.setProperty("--qs-body-h-unfolded", `${unfoldedMaxH}px`);
+    } else {
+      this.surface.style.removeProperty("--qs-body-h");
+      this.surface.style.removeProperty("--qs-body-h-unfolded");
+    }
     if (slotRect.width > 0 && surfaceRect.width > 0 && hostRect.top >= surfaceRect.top) {
       const rightPx = Math.max(0, Math.round(surfaceRect.right - slotRect.right));
       const widthPx = Math.round(slotRect.width);
@@ -3295,7 +4115,10 @@ export class QuickShellDrawer {
       const count = this.targetCount(defaultTarget.realm, defaultTarget.server);
       const max = this.targetMax(defaultTarget.realm, defaultTarget.server);
       if (defaultAtCap && max !== undefined) {
-        const capMsg = `Quick shell limit reached in ${defaultTarget.realm} (${count}/${max}) \u2014 scrap or keep a shell first`;
+        const otherOnTarget = this.otherScopeShells.filter((s) => s.realm === defaultTarget.realm && s.server === defaultTarget.server).length;
+        const capMsg = otherOnTarget > 0
+          ? `Quick shell limit reached in ${defaultTarget.realm} (${count}/${max}, ${otherOnTarget} in other workspaces) \u2014 open \u25be to move or scrap one`
+          : `Quick shell limit reached in ${defaultTarget.realm} (${count}/${max}) \u2014 scrap or keep a shell first`;
         this.newBtn.setAttribute("aria-label", capMsg);
         this.newBtn.title = capMsg;
       } else {
@@ -3310,11 +4133,20 @@ export class QuickShellDrawer {
       this.newBtn.title = "Open a new quick shell";
     }
 
-    // Multi-realm picker visibility depends ONLY on configured targets, never on N!
-    const hideRealmMenu = this.targets.length <= 1;
+    // Show the ▾ disclosure whenever multiple realms exist OR other workspaces have live shells.
+    const hasOther = this.otherScopeShells.length > 0;
+    const hideRealmMenu = this.targets.length <= 1 && !hasOther;
     if (this.newMenuBtn.hidden !== hideRealmMenu) {
       this.newMenuBtn.hidden = hideRealmMenu;
     }
+    const menuLabel = this.targets.length > 1 && hasOther
+      ? `Choose realm or view ${this.otherScopeShells.length} quick shells in other workspaces`
+      : hasOther
+        ? `Quick shells in other workspaces (${this.otherScopeShells.length})`
+        : "Choose realm for new quick shell";
+    this.newMenuBtn.setAttribute("aria-label", menuLabel);
+    this.newMenuBtn.title = menuLabel;
+    this.realmMenuEl.setAttribute("aria-label", menuLabel);
     this.newMenuBtn.disabled = this.busyAction;
 
     this.minimizeBtn.disabled = false;

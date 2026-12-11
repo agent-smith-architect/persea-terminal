@@ -23,6 +23,7 @@ const (
 	ephemeralNonceHexLength  = 16
 	ephemeralMarkerOption    = "@persea_ephemeral"
 	ephemeralCreatedAtOption = "@persea_ephemeral_created_at"
+	ephemeralWorkspaceOption = "@persea_ephemeral_workspace"
 	ephemeralReapInterval    = 30 * time.Second
 )
 
@@ -112,16 +113,19 @@ func destroyEphemeralSession(server config.TmuxServer, want proto.Authority, eph
 }
 
 type ephemeralInspection struct {
-	sessionID   string
-	name        string
-	created     int64
-	marker      string
-	createdAt   int64
-	panePID     int
-	paneCommand string
-	panePath    string
-	pathLossy   bool
-	facts       unifiedSessionFacts
+	sessionID      string
+	name           string
+	created        int64
+	marker         string
+	createdAt      int64
+	workspaceScope string
+	width          int
+	height         int
+	panePID        int
+	paneCommand    string
+	panePath       string
+	pathLossy      bool
+	facts          unifiedSessionFacts
 }
 
 var errEphemeralSessionNotFound = errors.New("ephemeral session not found")
@@ -136,8 +140,8 @@ func inspectEphemeralSession(server config.TmuxServer, sessionID string) (epheme
 	}
 	colSent := sent + "C"
 	endSent := sent + "E"
-	format := sent + "#{session_id}\t#{session_name}\t#{session_created}\t#{" + ephemeralMarkerOption + "}\t#{" + ephemeralCreatedAtOption + "}\t#{pane_pid}\t#{alternate_on}\t#{window_panes}\t#{session_windows}" +
-		colSent + "#{pane_current_command}" + colSent + "#{pane_current_path}" + endSent
+	format := sent + "#{session_id}\t#{session_name}\t#{session_created}\t#{" + ephemeralMarkerOption + "}\t#{" + ephemeralCreatedAtOption + "}\t#{pane_pid}\t#{alternate_on}\t#{window_panes}\t#{session_windows}\t#{window_width}\t#{window_height}" +
+		colSent + "#{pane_current_command}" + colSent + "#{pane_current_path}" + colSent + "#{" + ephemeralWorkspaceOption + "}" + endSent
 	filter := "#{==:#{session_id}," + sessionID + "}"
 	out, err := tmuxOutput(server, "list-sessions", "-F", format, "-f", filter)
 	if err != nil {
@@ -159,12 +163,12 @@ func parseEphemeralRow(chunk, rowSent, colSent, endSent string) (ephemeralInspec
 	if endIdx < 0 {
 		return ephemeralInspection{}, errStaleTarget
 	}
-	parts := strings.SplitN(body[:endIdx], colSent, 3)
-	if len(parts) != 3 {
+	parts := strings.SplitN(body[:endIdx], colSent, 4)
+	if len(parts) != 4 {
 		return ephemeralInspection{}, errStaleTarget
 	}
 	fixed := strings.Split(parts[0], "\t")
-	if len(fixed) != 9 || !validSessionID(fixed[0]) {
+	if len(fixed) != 11 || !validSessionID(fixed[0]) {
 		return ephemeralInspection{}, errStaleTarget
 	}
 	created, err := strconv.ParseInt(fixed[2], 10, 64)
@@ -176,6 +180,12 @@ func parseEphemeralRow(chunk, rowSent, colSent, endSent string) (ephemeralInspec
 	alt, e1 := strconv.Atoi(strings.TrimSpace(fixed[6]))
 	panes, e2 := strconv.Atoi(strings.TrimSpace(fixed[7]))
 	windows, e3 := strconv.Atoi(strings.TrimSpace(fixed[8]))
+	width, _ := strconv.Atoi(strings.TrimSpace(fixed[9]))
+	height, _ := strconv.Atoi(strings.TrimSpace(fixed[10]))
+	workspaceScope := strings.TrimSpace(parts[3])
+	if !proto.ValidEphemeralWorkspaceScope(workspaceScope) {
+		workspaceScope = ""
+	}
 	facts := unifiedSessionFacts{
 		Alternate: alt,
 		Panes:     panes,
@@ -184,16 +194,19 @@ func parseEphemeralRow(chunk, rowSent, colSent, endSent string) (ephemeralInspec
 	}
 	sanitizedPath := sanitizePaneFact(parts[2], 256)
 	return ephemeralInspection{
-		sessionID:   fixed[0],
-		name:        fixed[1],
-		created:     created,
-		marker:      strings.TrimSpace(fixed[3]),
-		createdAt:   createdAt,
-		panePID:     panePID,
-		paneCommand: sanitizePaneFact(parts[1], 64),
-		panePath:    sanitizedPath,
-		pathLossy:   sanitizedPath != parts[2],
-		facts:       facts,
+		sessionID:      fixed[0],
+		name:           fixed[1],
+		created:        created,
+		marker:         strings.TrimSpace(fixed[3]),
+		createdAt:      createdAt,
+		workspaceScope: workspaceScope,
+		width:          width,
+		height:         height,
+		panePID:        panePID,
+		paneCommand:    sanitizePaneFact(parts[1], 64),
+		panePath:       sanitizedPath,
+		pathLossy:      sanitizedPath != parts[2],
+		facts:          facts,
 	}, nil
 }
 
@@ -210,8 +223,8 @@ func listServerEphemeralSessions(server config.TmuxServer) (proto.Authority, []e
 	colSent := sent + "C"
 	endSent := sent + "E"
 	ephemFilter := "#{&&:#{m:" + ephemeralSessionPrefix + strings.Repeat("[0-9a-f]", ephemeralNonceHexLength) + ",#{session_name}},#{==:#{" + ephemeralMarkerOption + "},1}}"
-	format := rowSent + "#{session_id}\t#{session_name}\t#{session_created}\t#{" + ephemeralMarkerOption + "}\t#{" + ephemeralCreatedAtOption + "}\t#{pane_pid}\t#{alternate_on}\t#{window_panes}\t#{session_windows}" +
-		colSent + "#{pane_current_command}" + colSent + "#{pane_current_path}" + endSent
+	format := rowSent + "#{session_id}\t#{session_name}\t#{session_created}\t#{" + ephemeralMarkerOption + "}\t#{" + ephemeralCreatedAtOption + "}\t#{pane_pid}\t#{alternate_on}\t#{window_panes}\t#{session_windows}\t#{window_width}\t#{window_height}" +
+		colSent + "#{pane_current_command}" + colSent + "#{pane_current_path}" + colSent + "#{" + ephemeralWorkspaceOption + "}" + endSent
 	out, err := tmuxOutput(server, "list-sessions", "-F", format, "-f", ephemFilter)
 	if err != nil {
 		return proto.Authority{}, nil, err
@@ -618,7 +631,27 @@ func (s *Server) ephemeralCreate(writer *lockedWriter, ctrl proto.Control) {
 		return
 	}
 	startDir := s.resolveSourceStartDirectory(server, ctrl.SourceAuthority, s.config.SessionCreate.StartDirectory)
-	sessionID, code, msg := s.createSessionLocked(server, name, startDir, s.config.SessionCreate.Columns, s.config.SessionCreate.Rows, true)
+	cfgCols := s.config.SessionCreate.Columns
+	cfgRows := s.config.SessionCreate.Rows
+	cols, rows := cfgCols, cfgRows
+	if ctrl.Cols >= proto.EphemeralMinCols && ctrl.Cols <= proto.EphemeralMaxCols &&
+		ctrl.Rows >= proto.EphemeralMinRows && ctrl.Rows <= proto.EphemeralMaxRows {
+		cols, rows = ctrl.Cols, ctrl.Rows
+		// Operator-configured dimensions act as an explicit ceiling when set.
+		if cfgCols > 0 && cols > cfgCols {
+			cols = cfgCols
+		}
+		if cfgRows > 0 && rows > cfgRows {
+			rows = cfgRows
+		}
+	} else if cols <= 0 || rows <= 0 {
+		cols, rows = proto.EphemeralDefaultCols, proto.EphemeralDefaultRows
+	}
+	workspaceScope := ""
+	if proto.ValidEphemeralWorkspaceScope(ctrl.WorkspaceScope) {
+		workspaceScope = ctrl.WorkspaceScope
+	}
+	sessionID, code, msg := s.createSessionLocked(server, name, startDir, cols, rows, true, workspaceScope)
 	if code != "" {
 		refuse(code, msg)
 		return
@@ -660,6 +693,9 @@ func (s *Server) ephemeralCreate(writer *lockedWriter, ctrl proto.Control) {
 	info := &proto.EphemeralSessionInfo{
 		Authority:      auth,
 		Name:           insp.name,
+		Width:          insp.width,
+		Height:         insp.height,
+		WorkspaceScope: insp.workspaceScope,
 		PanePath:       insp.panePath,
 		PanePathLossy:  insp.pathLossy,
 		PaneCommand:    cmd,
@@ -731,6 +767,9 @@ func (s *Server) ephemeralList(writer *lockedWriter) {
 			sessions = append(sessions, proto.EphemeralSessionInfo{
 				Authority:      auth,
 				Name:           row.name,
+				Width:          row.width,
+				Height:         row.height,
+				WorkspaceScope: row.workspaceScope,
 				PanePath:       row.panePath,
 				PanePathLossy:  row.pathLossy,
 				PaneCommand:    cmd,
@@ -897,6 +936,7 @@ func (s *Server) ephemeralPromote(writer *lockedWriter, ctrl proto.Control) {
 	success := "rename-session -t " + shellQuote("="+insp.sessionID) + " " + shellQuote(ctrl.Name) +
 		" ; set-option -u -t " + shellQuote(target) + " " + ephemeralMarkerOption +
 		" ; set-option -u -t " + shellQuote(target) + " " + ephemeralCreatedAtOption +
+		" ; set-option -u -t " + shellQuote(target) + " " + ephemeralWorkspaceOption +
 		" ; display-message -p " + okSentinel
 	out, err := runGuardedEphemeralCommand(server, *ctrl.Authority, insp.name, success, staleSentinel)
 	if strings.TrimSpace(out) == staleSentinel {
@@ -921,7 +961,8 @@ func (s *Server) ephemeralPromote(writer *lockedWriter, ctrl proto.Control) {
 			// Ensure markers are cleared if rename succeeded without emitting okSentinel.
 			_, _ = tmuxOutput(server,
 				"set-option", "-u", "-t", target, ephemeralMarkerOption, ";",
-				"set-option", "-u", "-t", target, ephemeralCreatedAtOption,
+				"set-option", "-u", "-t", target, ephemeralCreatedAtOption, ";",
+				"set-option", "-u", "-t", target, ephemeralWorkspaceOption,
 			)
 		} else {
 			if outList, listErr := tmuxOutput(server, "list-sessions", "-F", "#{session_name}"); listErr == nil {
@@ -946,6 +987,71 @@ func (s *Server) ephemeralPromote(writer *lockedWriter, ctrl proto.Control) {
 		Name:        ctrl.Name,
 		SessionID:   insp.sessionID,
 		Authority:   ctrl.Authority,
+	})
+}
+
+func (s *Server) ephemeralSetScope(writer *lockedWriter, ctrl proto.Control) {
+	refuse := func(code, msg string) {
+		log.Printf("component=broker event=ephemeral_set_scope_refused realm=%q session=%q reason=%q", s.config.Realm, ctrl.Authority.SessionID, code)
+		_ = writer.control(proto.Control{Type: proto.ControlEphemeralSetScopeRefused, Code: code, Msg: msg})
+	}
+	server, err := s.configured(ctrl.Authority)
+	if err != nil {
+		refuse("not_permitted", "unknown server")
+		return
+	}
+	if !s.ephemeralEnabledForServer(server.Label) {
+		refuse("not_permitted", "ephemeral shells are not enabled for this server")
+		return
+	}
+	if ctrl.WorkspaceScope == "" || !proto.ValidEphemeralWorkspaceScope(ctrl.WorkspaceScope) {
+		refuse("invalid_scope", "invalid workspace scope")
+		return
+	}
+	insp, code, msg := s.resolveLiveEphemeral(server, *ctrl.Authority)
+	if code != "" {
+		if code == "session_gone" && s.ephemeral != nil {
+			s.ephemeral.untrackIfIdle(server, *ctrl.Authority)
+		}
+		refuse(code, msg)
+		return
+	}
+	staleSentinel, err := invocationSentinel("SCOPE_STALE")
+	if err != nil {
+		refuse("scope_failed", "internal error")
+		return
+	}
+	okSentinel, err := invocationSentinel("SCOPE_OK")
+	if err != nil {
+		refuse("scope_failed", "internal error")
+		return
+	}
+	target := "=" + insp.sessionID + ":"
+	success := "set-option -t " + shellQuote(target) + " " + ephemeralWorkspaceOption + " " + shellQuote(ctrl.WorkspaceScope) +
+		" ; display-message -p " + okSentinel
+	out, err := runGuardedEphemeralCommand(server, *ctrl.Authority, insp.name, success, staleSentinel)
+	if strings.TrimSpace(out) == staleSentinel {
+		refuse("not_ephemeral", "target session is no longer an ephemeral shell")
+		return
+	}
+	if err != nil {
+		if errors.Is(err, errNoServer) || strings.Contains(err.Error(), "can't find session") {
+			refuse("session_gone", "ephemeral shell has already ended")
+			return
+		}
+		refuse("scope_failed", "tmux refused to update workspace scope")
+		return
+	}
+	if strings.TrimSpace(out) != okSentinel {
+		refuse("scope_failed", "tmux did not confirm workspace scope update")
+		return
+	}
+	log.Printf("component=broker event=ephemeral_set_scope_ok realm=%q server=%q session=%q scope=%q", s.config.Realm, server.Label, insp.sessionID, ctrl.WorkspaceScope)
+	_ = writer.control(proto.Control{
+		Type:           proto.ControlEphemeralSetScopeOk,
+		ServerLabel:    server.Label,
+		SessionID:      insp.sessionID,
+		WorkspaceScope: ctrl.WorkspaceScope,
 	})
 }
 

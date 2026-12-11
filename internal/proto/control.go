@@ -58,10 +58,61 @@ const (
 	ControlEphemeralScrap          = "ephemeral_scrap"
 	ControlEphemeralScrapOk        = "ephemeral_scrap_ok"
 	ControlEphemeralScrapRefused   = "ephemeral_scrap_refused"
-	ControlEphemeralPromote        = "ephemeral_promote"
-	ControlEphemeralPromoteOk      = "ephemeral_promote_ok"
-	ControlEphemeralPromoteRefused = "ephemeral_promote_refused"
+	ControlEphemeralPromote         = "ephemeral_promote"
+	ControlEphemeralPromoteOk       = "ephemeral_promote_ok"
+	ControlEphemeralPromoteRefused  = "ephemeral_promote_refused"
+	ControlEphemeralSetScope        = "ephemeral_set_scope"
+	ControlEphemeralSetScopeOk      = "ephemeral_set_scope_ok"
+	ControlEphemeralSetScopeRefused = "ephemeral_set_scope_refused"
 )
+
+// Bounded birth-only geometry limits for broker-owned ephemeral shells.
+// Applied solely when spawning the session; never triggers post-birth resizes.
+const (
+	EphemeralMinCols     = 80
+	EphemeralMaxCols     = 240
+	EphemeralMinRows     = 20
+	EphemeralMaxRows     = 80
+	EphemeralDefaultCols = 120
+	EphemeralDefaultRows = 36
+)
+
+// ValidEphemeralWorkspaceScope validates the optional workspace/origin tag
+// stored on an ephemeral shell (`@persea_ephemeral_workspace`). Accepted forms:
+// empty (unscoped/legacy), "standalone", "ws:<32 lowercase hex>", or
+// "scratch:<1..64 [A-Za-z0-9_-]>". Strictly excludes tmux format/quote syntax.
+func ValidEphemeralWorkspaceScope(scope string) bool {
+	if scope == "" || scope == "standalone" {
+		return true
+	}
+	if strings.HasPrefix(scope, "ws:") {
+		id := strings.TrimPrefix(scope, "ws:")
+		if len(id) != 32 {
+			return false
+		}
+		for i := 0; i < len(id); i++ {
+			c := id[i]
+			if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+				return false
+			}
+		}
+		return true
+	}
+	if strings.HasPrefix(scope, "scratch:") {
+		id := strings.TrimPrefix(scope, "scratch:")
+		if len(id) < 1 || len(id) > 64 {
+			return false
+		}
+		for i := 0; i < len(id); i++ {
+			c := id[i]
+			if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '-') {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
 
 const UnifiedSessionDetailRotationDeferredAltScreen = "rotation_deferred_alt_screen"
 
@@ -209,6 +260,9 @@ type EphemeralServerStatus struct {
 type EphemeralSessionInfo struct {
 	Authority      Authority            `json:"authority"`
 	Name           string               `json:"name"`
+	Width          int                  `json:"width,omitempty"`
+	Height         int                  `json:"height,omitempty"`
+	WorkspaceScope string               `json:"workspace_scope,omitempty"`
 	PanePath       string               `json:"pane_path,omitempty"`
 	PanePathLossy  bool                 `json:"pane_path_lossy,omitempty"`
 	PaneCommand    string               `json:"pane_command,omitempty"`
@@ -336,6 +390,7 @@ type Control struct {
 	// a verified active pane handle/binding so the broker can inherit its live
 	// directory without ever accepting a browser-supplied path or command.
 	SourceAuthority   *Authority              `json:"source_authority,omitempty"`
+	WorkspaceScope    string                  `json:"workspace_scope,omitempty"`
 	Force             bool                    `json:"force,omitempty"`
 	Ephemeral         *EphemeralSessionInfo   `json:"ephemeral,omitempty"`
 	EphemeralSessions []EphemeralSessionInfo  `json:"ephemeral_sessions,omitempty"`
@@ -497,12 +552,18 @@ func DecodeClientControl(payload []byte) (Control, error) {
 		}
 	case ControlReviewMutateEnd:
 	case ControlEphemeralCreate:
-		allowed["server_label"], allowed["source_authority"] = true, true
+		allowed["server_label"], allowed["source_authority"], allowed["cols"], allowed["rows"], allowed["workspace_scope"] = true, true, true, true, true
 		if c.ServerLabel == "" {
 			return Control{}, fmt.Errorf("invalid ephemeral_create")
 		}
 		if c.SourceAuthority != nil && !c.SourceAuthority.Valid() {
 			return Control{}, fmt.Errorf("invalid ephemeral_create source_authority")
+		}
+		if (c.Cols != 0 || c.Rows != 0) && (c.Cols < EphemeralMinCols || c.Cols > EphemeralMaxCols || c.Rows < EphemeralMinRows || c.Rows > EphemeralMaxRows) {
+			return Control{}, fmt.Errorf("invalid ephemeral_create geometry")
+		}
+		if !ValidEphemeralWorkspaceScope(c.WorkspaceScope) {
+			return Control{}, fmt.Errorf("invalid ephemeral_create workspace_scope")
 		}
 	case ControlEphemeralList:
 	case ControlEphemeralScrap:
@@ -514,6 +575,11 @@ func DecodeClientControl(payload []byte) (Control, error) {
 		allowed["authority"], allowed["name"] = true, true
 		if c.Authority == nil || !c.Authority.Valid() || c.Name == "" {
 			return Control{}, fmt.Errorf("invalid ephemeral_promote")
+		}
+	case ControlEphemeralSetScope:
+		allowed["authority"], allowed["workspace_scope"] = true, true
+		if c.Authority == nil || !c.Authority.Valid() || c.WorkspaceScope == "" || !ValidEphemeralWorkspaceScope(c.WorkspaceScope) {
+			return Control{}, fmt.Errorf("invalid ephemeral_set_scope")
 		}
 	default:
 		return Control{}, fmt.Errorf("unknown control type %q", c.Type)
