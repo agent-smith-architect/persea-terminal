@@ -22,6 +22,9 @@ export type EphemeralShellSummary = Readonly<{
   sessionId: string;
   authority: EphemeralAuthority;
   draftScope: string;
+  width?: number;
+  height?: number;
+  workspaceScope?: string;
   panePath?: string;
   panePathLossy?: true;
   paneCommand?: string;
@@ -82,7 +85,11 @@ export type EphemeralPromoteOutcome =
   | Readonly<{ kind: "promoted"; realm: string; server: string; name: string; sessionId: string; authority: EphemeralAuthority; draftScope: string }>
   | Readonly<{ kind: "error"; code: string; status: number }>;
 
-export type EphemeralErrorAction = "create" | "scrap" | "promote";
+export type EphemeralSetScopeOutcome =
+  | Readonly<{ kind: "updated"; realm: string; server: string; sessionId: string; workspaceScope: string }>
+  | Readonly<{ kind: "error"; code: string; status: number }>;
+
+export type EphemeralErrorAction = "create" | "scrap" | "promote" | "scope";
 
 type FetchLike = typeof boundedFetch;
 
@@ -181,6 +188,9 @@ export function parseEphemeralShellSummary(raw: unknown): EphemeralShellSummary 
   if (authority.realm !== realm || authority.server !== server || authority.session_id !== sessionId) return undefined;
   const panePath = typeof obj.pane_path === "string" && obj.pane_path.length > 0 ? obj.pane_path : undefined;
   const paneCommand = typeof obj.pane_command === "string" && obj.pane_command.length > 0 ? obj.pane_command : undefined;
+  const width = asSafeInt(obj.width, 1);
+  const height = asSafeInt(obj.height, 1);
+  const workspaceScope = typeof obj.workspace_scope === "string" && obj.workspace_scope.length > 0 ? obj.workspace_scope : undefined;
   const createdAt = asSafeInt(obj.created_at, 1);
   const unified = parseUnifiedProjection(obj.unified);
   return Object.freeze({
@@ -190,6 +200,9 @@ export function parseEphemeralShellSummary(raw: unknown): EphemeralShellSummary 
     sessionId,
     authority,
     draftScope: ephemeralDraftScope(authority),
+    ...(width !== undefined ? { width } : {}),
+    ...(height !== undefined ? { height } : {}),
+    ...(workspaceScope ? { workspaceScope } : {}),
     ...(panePath ? { panePath } : {}),
     ...(obj.pane_path_lossy === true ? { panePathLossy: true as const } : {}),
     ...(paneCommand ? { paneCommand } : {}),
@@ -382,16 +395,24 @@ export async function createEphemeralShell(
     realm: string;
     server: string;
     sourceBinding?: string;
+    columns?: number;
+    rows?: number;
+    workspaceScope?: string;
   }>,
   fetcher: FetchLike = boundedFetch,
   signal?: AbortSignal,
 ): Promise<EphemeralCreateOutcome> {
   const csrf = await csrfTokenOrRefresh(signal);
-  const payload: Record<string, string> = {
+  const payload: Record<string, string | number> = {
     realm: opts.realm,
     server: opts.server,
   };
   if (opts.sourceBinding) payload.source_binding = opts.sourceBinding;
+  if (opts.columns !== undefined && opts.rows !== undefined) {
+    payload.columns = opts.columns;
+    payload.rows = opts.rows;
+  }
+  if (opts.workspaceScope) payload.workspace_scope = opts.workspaceScope;
   const response = await fetcher("/api/ephemeral-shells", {
     method: "POST",
     cache: "no-store",
@@ -522,6 +543,46 @@ export async function promoteEphemeralShell(
   });
 }
 
+export async function setEphemeralShellScope(
+  opts: Readonly<{
+    realm: string;
+    server: string;
+    authority: EphemeralAuthority;
+    workspaceScope: string;
+  }>,
+  fetcher: FetchLike = boundedFetch,
+  signal?: AbortSignal,
+): Promise<EphemeralSetScopeOutcome> {
+  const csrf = await csrfTokenOrRefresh(signal);
+  const response = await fetcher("/api/ephemeral-shells/scope", {
+    method: "POST",
+    cache: "no-store",
+    credentials: "same-origin",
+    ...(signal ? { signal } : {}),
+    headers: { "Content-Type": "application/json", "X-Persea-CSRF": csrf },
+    body: JSON.stringify({
+      realm: opts.realm,
+      server: opts.server,
+      authority: opts.authority,
+      workspace_scope: opts.workspaceScope,
+    }),
+  });
+  if (!response.ok) {
+    const err = await readErrorPayload(response);
+    return Object.freeze({ kind: "error", code: err.code, status: response.status });
+  }
+  const body = asObject(await response.json());
+  const workspaceScope = asNonEmptyString(body?.workspace_scope) ?? opts.workspaceScope;
+  const sessionId = asNonEmptyString(body?.session_id) ?? opts.authority.session_id;
+  return Object.freeze({
+    kind: "updated",
+    realm: asNonEmptyString(body?.realm) ?? opts.realm,
+    server: asNonEmptyString(body?.server) ?? opts.server,
+    sessionId,
+    workspaceScope,
+  });
+}
+
 /**
  * Wraps the active ephemeral shell list as a minimal DashboardInventory so
  * UnifiedPaneController's reconnect, adoption, and session-gone resolution work
@@ -579,8 +640,8 @@ export function syntheticInventoryForEphemeral(
       serverStatus: srv.status,
       sessionId: shell.sessionId,
       name: shell.name,
-      width: 120,
-      height: 30,
+      width: shell.width ?? 120,
+      height: shell.height ?? 36,
       attached: 1,
       activity: Math.floor(Date.now() / 1000),
       ...(shell.paneCommand ? { paneCommand: shell.paneCommand } : {}),

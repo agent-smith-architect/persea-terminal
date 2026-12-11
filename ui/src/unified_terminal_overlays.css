@@ -620,6 +620,24 @@
   height: 1.8rem;
   display: block;
 }
+.persea-session-switcher__workspace-diagram .ws-mini {
+  padding: 2px;
+  gap: 1.5px;
+  border-radius: 0.3rem;
+}
+.persea-session-switcher__workspace-diagram .ws-mini__leaf {
+  padding: 0;
+  border-radius: 0.15rem;
+}
+.persea-session-switcher__workspace-folder {
+  flex: 0 0 auto;
+  width: 14px;
+  height: 14px;
+  color: var(--persea-chrome-muted-fg, #9aa6ba);
+}
+.persea-unified-toolbar .persea-session-switcher a.persea-session-switcher__workspace:hover .persea-session-switcher__workspace-folder {
+  color: var(--persea-accent, #8fc7ff);
+}
 .persea-session-switcher__workspace-body {
   display: grid;
   gap: 0.1rem;

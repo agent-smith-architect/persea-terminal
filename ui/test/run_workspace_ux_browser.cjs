@@ -2862,7 +2862,11 @@ async function main() {
           allNames: tabs.map((t) => t.dataset.wsWorkspace),
           currentName: currentTab?.dataset.wsWorkspace ?? "",
           ariaCurrent: currentTab?.getAttribute("aria-current") ?? "",
-          allHaveMiniGlyph: visibleTabs.every((t) => Boolean(t.querySelector(".ws-workspace-tab__glyph .ws-mini"))),
+          allHaveFolderIcon: visibleTabs.every((t) => Boolean(t.querySelector(".ws-workspace-tab__glyph svg.ws-folder-icon"))),
+          currentFolderVariant: currentTab?.querySelector(".ws-workspace-tab__glyph svg.ws-folder-icon")?.dataset.wsFolderVariant ?? "",
+          inactiveAllClosed: visibleTabs
+            .filter((t) => t !== currentTab)
+            .every((t) => t.querySelector(".ws-workspace-tab__glyph svg.ws-folder-icon")?.dataset.wsFolderVariant === "closed"),
           dotCountInTabs: document.querySelectorAll(".ws-workspace-strip .ws-pane-pill__dot, .ws-workspace-strip .ws-workspace-quick-link__dot").length,
           pickerHidden: document.querySelector(".ws-pane-picker")?.hidden ?? false,
         };
@@ -2870,7 +2874,9 @@ async function main() {
       assert.ok(stripInfo.visibleNames.length >= 4, `1440px top bar must show >2 workspaces directly (saw ${JSON.stringify(stripInfo.visibleNames)})`);
       assert.equal(stripInfo.currentName, "BetaNav");
       assert.equal(stripInfo.ariaCurrent, "page");
-      assert.equal(stripInfo.allHaveMiniGlyph, true, "workspace tabs must render miniature layout SVG glyphs");
+      assert.equal(stripInfo.allHaveFolderIcon, true, "workspace tabs must render modern folder SVG icons");
+      assert.equal(stripInfo.currentFolderVariant, "open", "active workspace tab must display open folder variant");
+      assert.equal(stripInfo.inactiveAllClosed, true, "inactive workspace tabs must display closed folder variant");
       assert.equal(stripInfo.dotCountInTabs, 0, "workspace tabs must not share green circular session dots");
       assert.equal(stripInfo.pickerHidden, true, "unzoomed desktop must hide redundant pane picker");
 
@@ -4220,9 +4226,10 @@ async function main() {
       await trigger.waitFor({ state: "visible" });
       await trigger.click();
       await drawer.waitFor({ state: "visible" });
-      await page.waitForFunction(() => document.querySelectorAll('.persea-quick-shell__tablist button[role="tab"]').length === 2);
-      // Preview dormant Tab 1 via ArrowLeft (never auto-attaches), kill all ephemeral shells on server, then click Attach shell!
-      await page.locator('.persea-quick-shell__tablist button[role="tab"]').nth(1).focus();
+      await page.waitForFunction(() => document.querySelectorAll('.persea-quick-shell__tablist button[role="tab"]').length === 2
+        && document.querySelectorAll('.persea-quick-shell__tab-item[data-state="live"]').length === 1);
+      // Preview the dormant sibling tab via ArrowLeft (never auto-attaches), kill all ephemeral shells on server, then click Attach shell!
+      await page.locator('.persea-quick-shell__tab-item[data-active="true"] button[role="tab"]').focus();
       await page.keyboard.press("ArrowLeft");
       await page.locator(".persea-quick-shell__btn--attach", { hasText: "Attach shell" }).waitFor({ state: "visible" });
       await control({ killEphemeral: true });
@@ -5087,6 +5094,285 @@ async function main() {
         assert.deepEqual(touchErrors, [], `Touch Maximize Edit auto-save errors: ${JSON.stringify(touchErrors)}`);
         await touchCtx.close();
       }
+    }
+
+    // 28. v0.1.78 Quick Shell upgrades & modern folder icon consistency:
+    //   (a) Per-shell View & size (WxH) popover in Quick Shell (folded desktop + narrow),
+    //       unclipped, per-shell font isolation & localStorage persistence across reload,
+    //       and font override cleanup on scrap.
+    //   (b) Workspace-scoped Quick Shells with per-workspace open/minimized state memory
+    //       plus "Other workspaces (N)" escape hatch (Move here + Scrap).
+    //   (c) Birth-fitted tmux geometry (columns/rows sent at birth) & wider 52vw side-dock default.
+    //   (d) Modern folder SVG icon consistency across Dashboard, switcher dropdown, and workspace tabs.
+    {
+      await control({
+        reset: true,
+        canCreateEphemeral: true,
+        sessions: ["ws01", "ws02", "ws05", "ws06"],
+        workspace: {
+          name: "Alpha",
+          tree: { kind: "split", direction: "row", weights: [50, 50], children: [leaf("ws01"), leaf("ws02")] },
+        },
+      });
+      await control({
+        workspace: {
+          name: "Beta",
+          tree: { kind: "split", direction: "row", weights: [50, 50], children: [leaf("ws05"), leaf("ws06")] },
+        },
+      });
+      const ctx = await browser.newContext(contextOptions({ viewport: { width: 1280, height: 800 } }));
+      const page = await ctx.newPage();
+      const qsErrors = [];
+      page.on("pageerror", (err) => qsErrors.push(`pageerror: ${err.message}`));
+      page.on("console", (msg) => { if (msg.type() === "error") qsErrors.push(`console: ${msg.text()}`); });
+
+      // (d) Dashboard Workspaces section heading + cards carry consistent modern folder SVG icons.
+      await page.goto(`${fixture.origin}/`, { waitUntil: "load" });
+      await page.locator(".session-card").first().waitFor();
+      await page.getByRole("button", { name: "Workspaces", exact: true }).click();
+      await page.waitForSelector(".workspace-panel__item .workspace-panel__open");
+      const dashIcons = await page.evaluate(() => ({
+        headingFolder: Boolean(document.querySelector(".workspace-panel__heading svg.ws-folder-icon")),
+        cardFolders: document.querySelectorAll(".workspace-panel__open svg.ws-folder-icon").length,
+        cardCount: document.querySelectorAll(".workspace-panel__item").length,
+      }));
+      assert.equal(dashIcons.headingFolder, true, "Dashboard Workspaces heading must display modern folder icon");
+      assert.equal(dashIcons.cardFolders, dashIcons.cardCount, "Every Dashboard workspace card link must display modern folder icon");
+
+      // Open Workspace Alpha (2 panes) directly from Dashboard, and verify Beta exists for switching.
+      const beforeWs = await snap();
+      const alphaRec = beforeWs.workspaces.find((w) => w.name === "Alpha");
+      const betaRec = beforeWs.workspaces.find((w) => w.name === "Beta");
+      assert.ok(alphaRec && betaRec, "Alpha and Beta workspaces must exist");
+      await page.locator('.workspace-panel__open', { hasText: "Alpha" }).click();
+      await page.waitForFunction(() => document.querySelectorAll('.ws-cell[data-ws-state="live"] .xterm-rows').length === 2);
+
+      // Verify switcher dropdown items also render modern folder icons (open for Alpha, closed for Beta).
+      await page.locator(".ws-workspace-switcher__trigger").click();
+      await page.locator(".ws-workspace-switcher__menu:not([hidden])").waitFor();
+      const switcherIcons = await page.evaluate(() => ({
+        alphaVariant: document.querySelector('.ws-workspace-switcher__item[data-ws-workspace="Alpha"] svg.ws-folder-icon')?.dataset.wsFolderVariant ?? "",
+        betaVariant: document.querySelector('.ws-workspace-switcher__item[data-ws-workspace="Beta"] svg.ws-folder-icon')?.dataset.wsFolderVariant ?? "",
+      }));
+      assert.equal(switcherIcons.alphaVariant, "open", "Current workspace in switcher must use open folder icon");
+      assert.equal(switcherIcons.betaVariant, "closed", "Inactive workspace in switcher must use closed folder icon");
+      await page.keyboard.press("Escape");
+
+      // (a) & (c): Open Quick Shell in Alpha -> verify birth geometry & workspace_scope sent!
+      const trigger = page.locator(".ws-workspace-quick-shell");
+      await trigger.waitFor({ state: "visible" });
+      await trigger.click();
+      const drawer = page.locator(".persea-quick-shell");
+      await drawer.waitFor({ state: "visible" });
+      await page.waitForFunction(() => document.querySelector(".persea-quick-shell .xterm-rows")?.textContent?.includes("quick-shell"));
+
+      const createSnap1 = await snap();
+      assert.equal(createSnap1.ephemeralCreateLog.length, 1);
+      const create1 = createSnap1.ephemeralCreateLog[0];
+      assert.equal(create1.workspace_scope, `ws:${alphaRec.workspace_id}`, "Quick Shell must be tagged with Alpha's workspace_scope");
+      assert.ok(create1.columns >= 80 && create1.columns <= 200, `Birth columns must be fitted in [80..200], got ${create1.columns}`);
+      assert.ok(create1.rows >= 20 && create1.rows <= 60, `Birth rows must be fitted in [20..60], got ${create1.rows}`);
+
+      // Verify wider default side-dock width (52vw -> ~666px at 1280px, min-width >= 460px).
+      const dockRightBtn = page.locator('.persea-quick-shell__docks .persea-quick-shell__btn--dock[data-dock-target="right"]');
+      if (await dockRightBtn.isVisible().catch(() => false)) {
+        await dockRightBtn.click();
+      } else {
+        await page.locator(".persea-quick-shell__btn--layout").click();
+        await page.locator('.persea-quick-shell__layout-menu .persea-quick-shell__btn--dock[data-dock-target="right"]').click();
+      }
+      await page.waitForTimeout(80);
+      const rightDockWidth = await page.evaluate(() => Math.round(document.querySelector(".persea-quick-shell")?.getBoundingClientRect().width ?? 0));
+      assert.ok(rightDockWidth >= 640 && rightDockWidth <= 700, `Default right side-dock must be ~52vw (~666px at 1280px), got ${rightDockWidth}px`);
+
+      // Switch back to bottom dock (1280px wide -> folded header) and test View & size (WxH) popover!
+      await page.locator(".persea-quick-shell__btn--layout").click();
+      await page.locator('.persea-quick-shell__layout-menu .persea-quick-shell__btn--dock[data-dock-target="bottom"]').click();
+      await page.waitForTimeout(80);
+
+      const viewDisclosure = page.locator(".persea-quick-shell__pane:not([hidden]) button.persea-unified-geometry");
+      await viewDisclosure.waitFor({ state: "visible" });
+      await viewDisclosure.click();
+      const viewPopover = page.locator(".persea-quick-shell__pane:not([hidden]) .persea-unified-view-popover");
+      await viewPopover.waitFor({ state: "visible" });
+      const popMetrics = await page.evaluate(() => {
+        const pop = document.querySelector(".persea-quick-shell__pane:not([hidden]) .persea-unified-view-popover");
+        const surf = document.querySelector(".persea-quick-shell__surface");
+        const pr = pop?.getBoundingClientRect();
+        const sr = surf?.getBoundingClientRect();
+        return {
+          width: Math.round(pr?.width ?? 0),
+          height: Math.round(pr?.height ?? 0),
+          insideDrawerX: Boolean(pr && sr && pr.left >= sr.left - 2 && pr.right <= sr.right + 2),
+          insideDrawerBottom: Boolean(pr && sr && pr.bottom <= sr.bottom + 2),
+          hasZoomIn: Boolean(pop?.querySelector(".persea-unified-view-popover__zoom-in")),
+          hasSizeForm: Boolean(pop?.querySelector(".persea-unified-size")),
+        };
+      });
+      assert.ok(popMetrics.width >= 220 && popMetrics.height >= 100, `Folded Quick Shell View popover must render unclipped (${JSON.stringify(popMetrics)})`);
+      assert.equal(popMetrics.insideDrawerX, true, `View popover must stay inside drawer horizontally (${JSON.stringify(popMetrics)})`);
+      assert.equal(popMetrics.insideDrawerBottom, true, `View popover must stay inside drawer vertically (${JSON.stringify(popMetrics)})`);
+      assert.equal(popMetrics.hasZoomIn && popMetrics.hasSizeForm, true, "View popover must include both Font zoom and Tmux size controls");
+
+      // Increase font on Quick Shell #1 -> isolated to Quick Shell #1, persisted in localStorage!
+      await viewPopover.locator(".persea-unified-view-popover__zoom-in").click();
+      await viewPopover.locator(".persea-unified-view-popover__zoom-in").click();
+      await page.waitForTimeout(80);
+      const fontAfterZoom = await page.evaluate(() => {
+        const qsTerm = document.querySelector(".persea-quick-shell__pane:not([hidden]) .persea-unified-terminal");
+        const wsTerm = document.querySelector(".ws-cell .persea-unified-terminal");
+        const stored = JSON.parse(localStorage.getItem("persea-terminal.font.quickshell.v1") || "[]");
+        return {
+          qsFontSource: qsTerm?.dataset.fontSource ?? "",
+          qsFontBaseline: qsTerm?.dataset.fontBaseline ?? "",
+          wsFontSource: wsTerm?.dataset.fontSource ?? "",
+          storedCount: stored.length,
+        };
+      });
+      assert.equal(fontAfterZoom.qsFontSource, "terminal", "Zooming Quick Shell font must set terminal font override");
+      assert.equal(fontAfterZoom.wsFontSource, "default", "Zooming Quick Shell font must never affect workspace panes");
+      assert.equal(fontAfterZoom.storedCount, 1, "Quick Shell font override must persist in localStorage bucket");
+      // Close popover via Escape before testing short-drawer folded mode and spawning tab 2.
+      await page.keyboard.press("Escape");
+
+      // Short-drawer folded mode (800x480 -> data-short="true"): WxH View & size popover and Paste must remain visible & unclipped!
+      await page.setViewportSize({ width: 800, height: 480 });
+      await page.waitForFunction(() => document.querySelector(".persea-quick-shell")?.dataset.short === "true");
+      await viewDisclosure.waitFor({ state: "visible" });
+      await viewDisclosure.click();
+      await viewPopover.waitFor({ state: "visible" });
+      const shortPopMetrics = await page.evaluate(() => {
+        const pop = document.querySelector(".persea-quick-shell__pane:not([hidden]) .persea-unified-view-popover");
+        const surf = document.querySelector(".persea-quick-shell__surface");
+        const paste = document.querySelector(".persea-quick-shell__pane:not([hidden]) .persea-unified-toolbar-paste");
+        const pr = pop?.getBoundingClientRect();
+        const sr = surf?.getBoundingClientRect();
+        const par = paste?.getBoundingClientRect();
+        return {
+          width: Math.round(pr?.width ?? 0),
+          height: Math.round(pr?.height ?? 0),
+          insideDrawerX: Boolean(pr && sr && pr.left >= sr.left - 2 && pr.right <= sr.right + 2),
+          insideDrawerBottom: Boolean(pr && sr && pr.bottom <= sr.bottom + 2),
+          pasteVisible: Boolean(par && par.width > 16 && par.height > 16),
+        };
+      });
+      assert.ok(shortPopMetrics.width >= 220 && shortPopMetrics.height >= 100, `Short-drawer folded View popover must render unclipped (${JSON.stringify(shortPopMetrics)})`);
+      assert.equal(shortPopMetrics.insideDrawerX && shortPopMetrics.insideDrawerBottom, true, `Short-drawer View popover must stay within drawer bounds (${JSON.stringify(shortPopMetrics)})`);
+      assert.equal(shortPopMetrics.pasteVisible, true, `Short-drawer folded toolbar must keep Paste visible (${JSON.stringify(shortPopMetrics)})`);
+      await page.keyboard.press("Escape");
+      await page.setViewportSize({ width: 1280, height: 800 });
+      await page.waitForFunction(() => document.querySelector(".persea-quick-shell")?.dataset.short !== "true");
+
+      // Spawn Quick Shell #2 in Alpha -> must NOT inherit Quick Shell #1's font override!
+      await page.locator(".persea-quick-shell__btn--new").click();
+      await page.waitForFunction(() => document.querySelectorAll('.persea-quick-shell__tab-item[data-state="live"]').length === 2, undefined, { timeout: 5000 });
+      const qs2FontSource = await page.evaluate(() => document.querySelector(".persea-quick-shell__pane:not([hidden]) .persea-unified-terminal")?.dataset.fontSource ?? "");
+      assert.equal(qs2FontSource, "default", "Second Quick Shell must keep default font independently of Quick Shell #1");
+
+      // Reload Alpha -> open drawer -> switch back to Quick Shell #1 -> persisted font override survives reload!
+      await page.reload({ waitUntil: "load" });
+      await page.waitForFunction(() => document.querySelectorAll('.ws-cell[data-ws-state="live"] .xterm-rows').length === 2);
+      await trigger.waitFor({ state: "visible" });
+      await trigger.click();
+      await drawer.waitFor({ state: "visible" });
+      await page.waitForFunction(() => document.querySelectorAll('.persea-quick-shell__tablist button[role="tab"]').length === 2);
+      await page.locator('.persea-quick-shell__tablist button[role="tab"]').nth(0).click();
+      await page.waitForFunction(() => {
+        const activeTerm = document.querySelector(".persea-quick-shell__pane:not([hidden]) .persea-unified-terminal");
+        return activeTerm?.dataset.fontSource === "terminal";
+      }, undefined, { timeout: 5000 });
+
+      // Scrap Quick Shell #1 -> its localStorage font override must be pruned cleanly!
+      await page.locator(".persea-quick-shell__tab-scrap").nth(0).click();
+      await page.waitForFunction(() => document.querySelectorAll('.persea-quick-shell__tablist button[role="tab"]').length === 1, undefined, { timeout: 5000 });
+      const storedAfterScrap = await page.evaluate(() => JSON.parse(localStorage.getItem("persea-terminal.font.quickshell.v1") || "[]").length);
+      assert.equal(storedAfterScrap, 0, "Scrapping Quick Shell must remove its per-shell font override from localStorage");
+
+      // (b) Workspace scoping + per-workspace open/minimized state memory + "Other workspaces (N)" escape hatch!
+      // Alpha currently has 1 Quick Shell and drawer is OPEN. Switch to Beta -> drawer must HIDE and Beta badge must show 0!
+      await page.locator('.ws-workspace-tab[data-ws-workspace="Beta"]').click();
+      await page.waitForFunction(() => document.querySelector('.ws-workspace-tab[data-ws-current="true"]')?.dataset.wsWorkspace === "Beta");
+      await drawer.waitFor({ state: "hidden", timeout: 3000 });
+      const betaBadge = await page.evaluate(() => ({
+        liveAttr: document.querySelector(".ws-workspace-quick-shell")?.dataset.wsQuickShellLive ?? null,
+        dotHidden: document.querySelector(".ws-workspace-quick-shell__dot")?.hidden,
+      }));
+      assert.equal(betaBadge.liveAttr, null, "Switching to Beta must show 0 live Quick Shells for Beta");
+      assert.equal(betaBadge.dotHidden, true, "Beta must not show Alpha's Quick Shell dot");
+
+      // Switch back to Alpha -> Alpha's Quick Shell drawer MUST automatically re-open (remembered open state)!
+      await page.locator('.ws-workspace-tab[data-ws-workspace="Alpha"]').click();
+      await page.waitForFunction(() => document.querySelector('.ws-workspace-tab[data-ws-current="true"]')?.dataset.wsWorkspace === "Alpha");
+      await drawer.waitFor({ state: "visible", timeout: 3000 });
+      assert.equal(await page.locator('.persea-quick-shell__tablist button[role="tab"]').count(), 1, "Returning to Alpha must restore Alpha's Quick Shell");
+
+      // Now minimize Alpha's Quick Shell -> switch to Beta -> open Beta's own Quick Shell!
+      await page.locator(".persea-quick-shell__btn--minimize").click();
+      await drawer.waitFor({ state: "hidden" });
+      await page.locator('.ws-workspace-tab[data-ws-workspace="Beta"]').click();
+      await page.waitForFunction(() => document.querySelector('.ws-workspace-tab[data-ws-current="true"]')?.dataset.wsWorkspace === "Beta");
+      await trigger.click();
+      await drawer.waitFor({ state: "visible" });
+      await page.waitForFunction(() => document.querySelector(".persea-quick-shell .xterm-rows")?.textContent?.includes("quick-shell"));
+      assert.equal(await page.locator('.persea-quick-shell__tablist button[role="tab"]').count(), 1, "Beta must see only Beta's Quick Shell tab");
+
+      // Open Beta's ▾ menu -> must expose "Other workspaces (1)" listing Alpha's shell with Move here & Scrap!
+      const menuBtn = page.locator(".persea-quick-shell__btn--new-menu");
+      await menuBtn.waitFor({ state: "visible" });
+      await menuBtn.click();
+      const otherSection = page.locator(".persea-quick-shell__realm-menu .persea-quick-shell__other-row");
+      await otherSection.waitFor({ state: "visible" });
+      const otherText = await page.locator(".persea-quick-shell__realm-menu").textContent();
+      assert.ok(otherText.includes("Other workspaces (1)") && otherText.includes("Alpha"), `Other workspaces menu must list Alpha's shell (got ${JSON.stringify(otherText)})`);
+      await page.keyboard.press("Escape");
+      assert.equal(await drawer.isVisible(), true, "Pressing Escape on Other workspaces menu must close only the menu, not minimize the drawer");
+      assert.equal(await page.locator(".persea-quick-shell__realm-menu").isHidden(), true, "Other workspaces menu must hide after Escape");
+
+      // Switch back to Alpha -> Alpha was MINIMIZED, so drawer must stay HIDDEN (respecting minimized choice)!
+      await page.locator('.ws-workspace-tab[data-ws-workspace="Alpha"]').click();
+      await page.waitForFunction(() => document.querySelector('.ws-workspace-tab[data-ws-current="true"]')?.dataset.wsWorkspace === "Alpha");
+      await page.waitForTimeout(150);
+      assert.equal(await drawer.isVisible(), false, "Returning to Alpha after minimizing must keep drawer minimized");
+      assert.equal(await page.evaluate(() => document.querySelector(".ws-workspace-quick-shell")?.dataset.wsQuickShellLive), "true", "Minimized Alpha must still show amber dot");
+
+      // Switch back to Beta -> Beta was left OPEN, so Beta's drawer MUST automatically re-open!
+      await page.locator('.ws-workspace-tab[data-ws-workspace="Beta"]').click();
+      await page.waitForFunction(() => document.querySelector('.ws-workspace-tab[data-ws-current="true"]')?.dataset.wsWorkspace === "Beta");
+      await drawer.waitFor({ state: "visible", timeout: 3000 });
+
+      // Click "Move here" on Alpha's shell from Beta's Other workspaces menu -> moves it into Beta!
+      await menuBtn.click();
+      await page.locator(".persea-quick-shell__realm-menu .persea-quick-shell__other-btn--move").click();
+      await page.waitForFunction(() => document.querySelectorAll('.persea-quick-shell__tablist button[role="tab"]').length === 2, undefined, { timeout: 5000 });
+      const afterMove = await snap();
+      assert.ok(afterMove.ephemeralShells.every((s) => s.workspaceScope === `ws:${betaRec.workspace_id}`), "Moved shell must update workspace_scope on server to Beta");
+
+      // Legacy pre-v0.1.78 unscoped shell compatibility: clear scope on one shell, reload Alpha,
+      // confirm it stays visible on Alpha's badge and gets claimed to Alpha on open without creating a duplicate.
+      const legacyTarget = afterMove.ephemeralShells[0];
+      await control({ clearEphemeralScope: legacyTarget.sessionId });
+      await page.locator('.ws-workspace-tab[data-ws-workspace="Alpha"]').click();
+      await page.waitForFunction(() => document.querySelector('.ws-workspace-tab[data-ws-current="true"]')?.dataset.wsWorkspace === "Alpha");
+      await page.reload({ waitUntil: "load" });
+      await page.waitForFunction(() => document.querySelectorAll('.ws-cell[data-ws-state="live"] .xterm-rows').length === 2);
+      await page.waitForFunction(() => document.querySelector(".ws-workspace-quick-shell")?.dataset.wsQuickShellLive === "true", undefined, { timeout: 5000 });
+      const createsBeforeClaim = (await snap()).ephemeralCreateLog.length;
+      await trigger.click();
+      await drawer.waitFor({ state: "visible" });
+      await page.waitForFunction(() => document.querySelectorAll('.persea-quick-shell__tablist button[role="tab"]').length === 1, undefined, { timeout: 5000 });
+      await page.waitForFunction(async ({ sid, expectedScope }) => {
+        const res = await fetch("/api/ephemeral-shells");
+        const data = await res.json();
+        const found = Array.isArray(data.shells) ? data.shells.find((s) => s.session_id === sid) : null;
+        return Boolean(found && found.workspace_scope === expectedScope);
+      }, { sid: legacyTarget.sessionId, expectedScope: `ws:${alphaRec.workspace_id}` }, { timeout: 5000 });
+      const afterClaim = await snap();
+      assert.equal(afterClaim.ephemeralCreateLog.length, createsBeforeClaim, "Claiming a legacy unscoped shell must not spawn a duplicate");
+      const claimedShell = afterClaim.ephemeralShells.find((s) => s.sessionId === legacyTarget.sessionId);
+      assert.equal(claimedShell?.workspaceScope, `ws:${alphaRec.workspace_id}`, "Opening Alpha with a legacy unscoped shell must claim it for Alpha");
+
+      assert.deepEqual(qsErrors, [], `v0.1.78 Quick Shell & folder icon errors: ${JSON.stringify(qsErrors)}`);
+      await ctx.close();
     }
 
     console.log(`workspace UX & dashboard polish browser tests (${ENGINE}): PASS`);

@@ -1,7 +1,9 @@
 import {
+  MAX_QUICK_SHELL_FONT_OVERRIDES,
   MAX_SCRATCH_FONT_OVERRIDES,
   MAX_TERMINAL_FONT_OVERRIDES,
   MAX_WORKSPACE_FONT_OVERRIDES,
+  QUICK_SHELL_FONT_STORAGE_KEY,
   SCRATCH_FONT_STORAGE_KEY,
   TERMINAL_FONT_STORAGE_KEY,
   WORKSPACE_FONT_STORAGE_KEY,
@@ -9,7 +11,10 @@ import {
   clearTerminalFontContext,
   ephemeralFontContext,
   migrateTerminalFontContext,
+  migrateTerminalFontOverride,
+  pruneQuickShellFontOverrides,
   pruneWorkspaceFontContexts,
+  quickShellFontContext,
   readTerminalFontOverride,
   resolveTerminalFont,
   saveTerminalFontOverride,
@@ -38,10 +43,11 @@ class MemoryStorage {
 const localStore = new MemoryStorage();
 const sessionStore = new MemoryStorage();
 
-// Pin explicit bucket capacities so standalone, workspace, and scratch caps cannot silently drift.
+// Pin explicit bucket capacities so standalone, workspace, scratch, and quick-shell caps cannot silently drift.
 equal(MAX_TERMINAL_FONT_OVERRIDES, 128, "standalone cap pinned at 128");
 equal(MAX_WORKSPACE_FONT_OVERRIDES, 256, "workspace cap pinned at 256");
 equal(MAX_SCRATCH_FONT_OVERRIDES, 64, "scratch cap pinned at 64");
+equal(MAX_QUICK_SHELL_FONT_OVERRIDES, 64, "quick-shell cap pinned at 64");
 
 equal(readTerminalFontOverride("local:default:$1", localStore), null, "initial empty override");
 equal(resolveTerminalFont(null, 14), 14, "null override falls back to numeric default");
@@ -142,5 +148,20 @@ equal(saveTerminalFontOverride("scope-139", { mode: "px", px: 15 }, null), false
 equal(saveTerminalFontOverride("", { mode: "px", px: 15 }, localStore), false, "empty scope refused");
 localStore.setItem(TERMINAL_FONT_STORAGE_KEY, "{not-valid-json");
 equal(readTerminalFontOverride(`scope-${MAX_TERMINAL_FONT_OVERRIDES + 11}`, localStore), null, "corrupt JSON ignored");
+
+// Quick Shell font overrides live in their own bounded localStorage bucket,
+// isolated per shell, migratable on promotion, and prunable on clean discovery.
+const qs1 = terminalFontScope("qs-scope-1", quickShellFontContext());
+const qs2 = terminalFontScope("qs-scope-2", quickShellFontContext());
+equal(saveTerminalFontOverride(qs1, { mode: "px", px: 19 }, localStore), true, "save quick-shell 1 font");
+equal(saveTerminalFontOverride(qs2, { mode: "px", px: 11 }, localStore), true, "save quick-shell 2 font");
+equal(readTerminalFontOverride(qs1, localStore), { mode: "px", px: 19 }, "read quick-shell 1 font");
+equal(readTerminalFontOverride(qs2, localStore), { mode: "px", px: 11 }, "read quick-shell 2 font");
+equal(JSON.parse(localStore.getItem(QUICK_SHELL_FONT_STORAGE_KEY) ?? "[]").length, 2, "quick-shell fonts stored in dedicated localStorage key");
+equal(migrateTerminalFontOverride(qs1, terminalFontScope("qs-scope-1", workspaceFontContext("ws-beta")), { sourceStorage: localStore, targetStorage: localStore }), true, "migrate quick-shell font override on promote");
+equal(readTerminalFontOverride(qs1, localStore), null, "source quick-shell font cleared after migrate");
+equal(readTerminalFontOverride(terminalFontScope("qs-scope-1", workspaceFontContext("ws-beta")), localStore), { mode: "px", px: 19 }, "promoted destination inherited quick-shell font");
+equal(pruneQuickShellFontOverrides(new Set(["qs-scope-alive"]), localStore), 1, "prune removes vanished quick-shell font overrides");
+equal(readTerminalFontOverride(qs2, localStore), null, "vanished quick-shell 2 pruned");
 
 console.log("terminal font preferences unit tests: PASS");

@@ -280,7 +280,8 @@ body.dashboard-mode:has(.dashboard) #app { width: min(1180px, 100%); margin-inli
   border: 1px solid var(--dashboard-border); border-radius: .9rem; padding: 1rem; background: var(--dashboard-card);
 }
 .workspace-panel__heading { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .5rem; min-width: 0; }
-.workspace-panel__heading h2 { overflow-wrap: anywhere; }
+.workspace-panel__heading h2 { display: inline-flex; align-items: center; gap: .45rem; overflow-wrap: anywhere; }
+.workspace-panel__heading-icon { flex: 0 0 auto; width: 1.05rem; height: 1.05rem; color: var(--dashboard-accent); }
 .dashboard-workspace-refresh { margin-inline-start: auto; }
 .workspace-panel__count { border-radius: 999px; padding: .2rem .6rem; color: var(--dashboard-muted); background: var(--dashboard-chrome); font-size: .75rem; }
 .workspace-panel__description, .workspace-panel__notice, .workspace-panel__revision, .workspace-panel__status { font-size: .8125rem; color: var(--dashboard-muted); overflow-wrap: anywhere; }
@@ -297,8 +298,10 @@ body.dashboard-mode:has(.dashboard) #app { width: min(1180px, 100%); margin-inli
 .workspace-panel__item:hover { border-color: color-mix(in srgb, var(--dashboard-fg) 38%, var(--dashboard-bg)); }
 .workspace-panel__diagram { flex: 0 0 4.5rem; width: 4.5rem; height: 2.9rem; }
 .workspace-panel__info { display: grid; gap: .15rem; flex: 1 1 10rem; min-width: 0; }
-.workspace-panel__open { display: inline-flex; align-items: center; min-width: 44px; min-height: 44px; color: var(--dashboard-fg); font-weight: 650; overflow-wrap: anywhere; }
+.workspace-panel__open { display: inline-flex; align-items: center; gap: .4rem; min-width: 44px; min-height: 44px; color: var(--dashboard-fg); font-weight: 650; overflow-wrap: anywhere; }
+.workspace-panel__open-icon { flex: 0 0 auto; width: 15px; height: 15px; color: var(--dashboard-muted); }
 .workspace-panel__open:hover { color: var(--dashboard-accent); }
+.workspace-panel__open:hover .workspace-panel__open-icon { color: var(--dashboard-accent); }
 .workspace-panel__summary { font-size: .78rem; color: var(--dashboard-muted); overflow-wrap: anywhere; }
 .workspace-panel__summary[data-workspace-exceptional="true"] { color: var(--dashboard-accent); }
 .workspace-panel__manage { flex: 0 1 auto; max-width: 100%; }

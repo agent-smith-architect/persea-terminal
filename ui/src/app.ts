@@ -346,6 +346,13 @@ async function mountUnifiedTerminal(params: MountUnifiedTerminalOptions): Promis
         win: window,
         preferences,
         snippets,
+        workspaceScope: "standalone",
+        resolveWorkspaceScopeLabel: (scope) => (
+          scope === "standalone" ? "Standalone terminal"
+            : scope.startsWith("scratch:") ? "Scratch workspace"
+              : scope.startsWith("ws:") ? "Workspace"
+                : undefined
+        ),
         phoneFullScreen: phoneQuickShellTakeover,
         ...(capabilities.filePreviewUrl ? { filePreviewUrl: capabilities.filePreviewUrl } : {}),
         ...(capabilities.fileBrowserRealms.length > 0 ? { fileBrowserRealms: capabilities.fileBrowserRealms } : {}),

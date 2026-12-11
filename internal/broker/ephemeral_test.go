@@ -940,3 +940,115 @@ func TestEphemeralSharedSocketAliasOrderHidingAndCount(t *testing.T) {
 		t.Fatalf("expected surfaced ephemeral session to count toward sessionCount (%d), got %d", baseCount+1, countDisabled)
 	}
 }
+
+func TestEphemeralBirthGeometryWorkspaceScopeMigrationAndPromoteCleanup(t *testing.T) {
+	if testing.Short() {
+		t.Skip("real tmux birth geometry and workspace scope test")
+	}
+	h := newEphemeralTestHarness(t, 8, 4, 0)
+	h.server.config.SessionCreate.Columns = 0
+	h.server.config.SessionCreate.Rows = 0
+
+	// 1. Default birth geometry when neither client nor server specifies cols/rows: 120x36.
+	defResp := callBrokerControl(t, func(w *lockedWriter) {
+		h.server.ephemeralCreate(w, proto.Control{Type: proto.ControlEphemeralCreate, ServerLabel: "main"})
+	})
+	if defResp.Type != proto.ControlEphemeralCreateOk || defResp.Ephemeral == nil {
+		t.Fatalf("default ephemeral_create failed: %+v", defResp)
+	}
+	if defResp.Ephemeral.Width != proto.EphemeralDefaultCols || defResp.Ephemeral.Height != proto.EphemeralDefaultRows {
+		t.Fatalf("expected default %dx%d birth geometry, got %dx%d",
+			proto.EphemeralDefaultCols, proto.EphemeralDefaultRows, defResp.Ephemeral.Width, defResp.Ephemeral.Height)
+	}
+	if defResp.Ephemeral.WorkspaceScope != "" {
+		t.Fatalf("expected empty workspace_scope by default, got %q", defResp.Ephemeral.WorkspaceScope)
+	}
+
+	// 2. Explicit bounded birth geometry + scratch workspace scope stamped atomically at birth.
+	wsScratch := "scratch:temp-demo_1"
+	wsSaved := "ws:0123456789abcdef0123456789abcdef"
+	customResp := callBrokerControl(t, func(w *lockedWriter) {
+		h.server.ephemeralCreate(w, proto.Control{
+			Type:           proto.ControlEphemeralCreate,
+			ServerLabel:    "main",
+			Cols:           148,
+			Rows:           44,
+			WorkspaceScope: wsScratch,
+		})
+	})
+	if customResp.Type != proto.ControlEphemeralCreateOk || customResp.Ephemeral == nil {
+		t.Fatalf("custom ephemeral_create failed: %+v", customResp)
+	}
+	if customResp.Ephemeral.Width != 148 || customResp.Ephemeral.Height != 44 {
+		t.Fatalf("expected 148x44 birth geometry, got %dx%d", customResp.Ephemeral.Width, customResp.Ephemeral.Height)
+	}
+	if customResp.Ephemeral.WorkspaceScope != wsScratch {
+		t.Fatalf("expected workspace_scope=%q, got %q", wsScratch, customResp.Ephemeral.WorkspaceScope)
+	}
+	auth := customResp.Ephemeral.Authority
+
+	// 3. Scope migration updates @persea_ephemeral_workspace atomically and rejects invalid scopes.
+	badScope := callBrokerControl(t, func(w *lockedWriter) {
+		h.server.ephemeralSetScope(w, proto.Control{
+			Type:           proto.ControlEphemeralSetScope,
+			Authority:      &auth,
+			WorkspaceScope: "ws:bad;scope",
+		})
+	})
+	if badScope.Type != proto.ControlEphemeralSetScopeRefused || badScope.Code != "invalid_scope" {
+		t.Fatalf("expected invalid_scope refusal, got %+v", badScope)
+	}
+	setResp := callBrokerControl(t, func(w *lockedWriter) {
+		h.server.ephemeralSetScope(w, proto.Control{
+			Type:           proto.ControlEphemeralSetScope,
+			Authority:      &auth,
+			WorkspaceScope: wsSaved,
+		})
+	})
+	if setResp.Type != proto.ControlEphemeralSetScopeOk || setResp.WorkspaceScope != wsSaved {
+		t.Fatalf("ephemeral_set_scope failed: %+v", setResp)
+	}
+
+	// Verify list reflects migrated scope and birth geometry.
+	listResp := callBrokerControl(t, func(w *lockedWriter) { h.server.ephemeralList(w) })
+	if listResp.Type != proto.ControlEphemeralListOk {
+		t.Fatalf("ephemeral_list failed: %+v", listResp)
+	}
+	foundCustom := false
+	for _, s := range listResp.EphemeralSessions {
+		if s.Authority.SessionID == auth.SessionID {
+			foundCustom = true
+			if s.WorkspaceScope != wsSaved || s.Width != 148 || s.Height != 44 {
+				t.Fatalf("unexpected listed shell metadata: %+v", s)
+			}
+		}
+	}
+	if !foundCustom {
+		t.Fatalf("migrated shell %s missing from ephemeral_list", auth.SessionID)
+	}
+
+	// 4. Promoting clears @persea_ephemeral_workspace and prevents subsequent scope mutation.
+	promResp := callBrokerControl(t, func(w *lockedWriter) {
+		h.server.ephemeralPromote(w, proto.Control{
+			Type:      proto.ControlEphemeralPromote,
+			Authority: &auth,
+			Name:      "promoted-scoped",
+		})
+	})
+	if promResp.Type != proto.ControlEphemeralPromoteOk {
+		t.Fatalf("ephemeral_promote failed: %+v", promResp)
+	}
+	if optVal, err := tmuxOutput(h.server.config.Servers[0], "show-option", "-qv", "-t", "="+auth.SessionID+":", ephemeralWorkspaceOption); err == nil && strings.TrimSpace(optVal) != "" {
+		t.Fatalf("promoted session kept %s=%q", ephemeralWorkspaceOption, optVal)
+	}
+	afterPromoteScope := callBrokerControl(t, func(w *lockedWriter) {
+		h.server.ephemeralSetScope(w, proto.Control{
+			Type:           proto.ControlEphemeralSetScope,
+			Authority:      &auth,
+			WorkspaceScope: "standalone",
+		})
+	})
+	if afterPromoteScope.Type != proto.ControlEphemeralSetScopeRefused || afterPromoteScope.Code != "not_ephemeral" {
+		t.Fatalf("promoted session must refuse ephemeral_set_scope with not_ephemeral: %+v", afterPromoteScope)
+	}
+}

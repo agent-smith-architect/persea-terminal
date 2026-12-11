@@ -116,7 +116,10 @@ Preserve these invariants and the tests that enforce them.
    come from broker configuration only. Opt-in ephemeral quick shells may inherit
    a live working directory resolved server-side from a broker-validated source
    session binding (never a browser-supplied path or command), with tmux format
-   characters escaped before `-c`. The request shape is the guarantee — there is
+   characters escaped before `-c`; they may also pass bounded birth-only viewport
+   dimensions (`80..240` × `20..80`, capped by operator config when set, falling
+   back to `120×36`) and a strictly validated opaque workspace scope tag
+   (`@persea_ephemeral_workspace`). The request shape is the guarantee — there is
    no client path or command to execute.
 6. **Config makes unsafe deployments unrepresentable.** `validateIngressForEUID`
    refuses to start on anything that is not either the hermetic-loopback shape or

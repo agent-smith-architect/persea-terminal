@@ -20,6 +20,7 @@ import { clearTerminalFontContext, pruneWorkspaceFontContexts, workspaceFontCont
 import { defaultSessionState, landingMemoryState, parseDefaultSessionPreference, newOperationId, pendingIdentityFromSession, readLastSession, stagePendingSession, type DefaultSessionPreference, type DefaultSessionState, type LastSessionRecord } from "./session_memory";
 import { PANE_CAP, addLeaf, arrangeWithPreset, availablePresetsForCount, leaf, leafEntries, presetLabel, removeLeaf, sameSession, sessionKey, type SessionSelector, type WorkspaceLayoutPreset, type WorkspaceNode } from "./workspace_model";
 import { renderWorkspaceDiagram } from "./workspace_diagram";
+import { workspaceFolderIcon } from "./workspace_icons";
 import { COMPOSER_FONT_SIZE_MAX, COMPOSER_FONT_SIZE_MIN, OperatorPreferencesService, type OperatorPreferenceOutcome, type OperatorPreferencePatch, type OperatorPreferenceSnapshot } from "./operator_preferences";
 import { KeyboardSettings } from "./keyboard_settings";
 import { ClipboardPanel } from "./clipboard_panel";
@@ -1129,7 +1130,10 @@ export class Dashboard {
 
   private renderWorkspaces(): void {
     if (!this.workspaceCreate) {
-      const heading = element("div", "workspace-panel__heading"); heading.append(element("h2", undefined, "Workspaces"), element("span", "workspace-panel__count"), this.workspaceRefresh);
+      const heading = element("div", "workspace-panel__heading");
+      const titleEl = element("h2", "workspace-panel__title");
+      titleEl.append(workspaceFolderIcon("closed", "workspace-panel__heading-icon"), document.createTextNode("Workspaces"));
+      heading.append(titleEl, element("span", "workspace-panel__count"), this.workspaceRefresh);
       this.workspaceStatus.setAttribute("role", "status"); this.workspaceStatus.setAttribute("aria-live", "polite");
       this.workspaceCreate = this.renderWorkspaceCreateAffordance(this.workspaceStatus);
       this.workspacePanel.replaceChildren(heading, element("p", "workspace-panel__description", "Saved arrangements of terminals. On a phone, open each session individually."), this.workspaceList, this.workspaceCreate, this.workspaceStatus);
@@ -1141,7 +1145,10 @@ export class Dashboard {
       if (previous && (previous.record.revision === record.revision || dirty || previous.el.contains(document.activeElement))) {
         if (previous.record.revision !== record.revision) {
           previous.el.dataset.changedElsewhere = "true";
-          const link = previous.el.querySelector<HTMLAnchorElement>(".workspace-panel__open")!; link.textContent = record.name; link.href = workspaceURL(window.location.href, record.name);
+          const link = previous.el.querySelector<HTMLAnchorElement>(".workspace-panel__open")!;
+          const nameSpan = link.querySelector<HTMLElement>(".workspace-panel__open-name");
+          if (nameSpan) nameSpan.textContent = record.name; else link.textContent = record.name;
+          link.href = workspaceURL(window.location.href, record.name);
           const notice = previous.el.querySelector<HTMLElement>(".workspace-panel__changed")!; notice.hidden = false;
         }
         this.populateWorkspaceCardLiveState(previous.record.revision === record.revision ? record : previous.record, previous.el);
@@ -1197,7 +1204,8 @@ export class Dashboard {
     const item = element("li", "workspace-panel__item"); item.dataset.workspaceId = record.workspaceId;
     const diagram = element("div", "workspace-panel__diagram");
     const info = element("div", "workspace-panel__info");
-    const open = element("a", "workspace-panel__open", record.name); open.href = workspaceURL(window.location.href, record.name); open.dataset.workspaceAction = "open";
+    const open = element("a", "workspace-panel__open"); open.href = workspaceURL(window.location.href, record.name); open.dataset.workspaceAction = "open";
+    open.append(workspaceFolderIcon("closed", "workspace-panel__open-icon"), element("span", "workspace-panel__open-name", record.name));
     open.addEventListener("click", (event) => {
       if (!event.isTrusted || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
       try { stageWorkspaceOpenIntent(window.sessionStorage, latest().workspaceId); } catch { /* best-effort direct open */ }
@@ -1801,7 +1809,11 @@ export class Dashboard {
 
   private syncWorkspaceCardDisplay(item: HTMLElement, record: WorkspaceRecord): void {
     const open = item.querySelector<HTMLAnchorElement>(".workspace-panel__open");
-    if (open) { open.textContent = record.name; open.href = workspaceURL(window.location.href, record.name); }
+    if (open) {
+      const nameSpan = open.querySelector<HTMLElement>(".workspace-panel__open-name");
+      if (nameSpan) nameSpan.textContent = record.name; else open.textContent = record.name;
+      open.href = workspaceURL(window.location.href, record.name);
+    }
     const rev = item.querySelector<HTMLElement>(".workspace-panel__revision");
     if (rev) { rev.textContent = `r${record.revision}`; rev.title = `Saved revision ${record.revision}`; }
     const metaLine = item.querySelector<HTMLElement>(".workspace-panel__meta-line");

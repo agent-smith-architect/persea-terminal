@@ -41,6 +41,7 @@ import {
   type PaneAffordance, type PaneState, type PhoneLeafEntry, type WorkspaceCell, type WorkspacePosture, type WorkspaceTreeChangePhase, type WorkspaceWeightChange,
 } from "./workspace_layout";
 import { renderWorkspaceDiagram } from "./workspace_diagram";
+import { workspaceFolderIcon } from "./workspace_icons";
 import {
   WorkspaceAPI, WorkspaceAPIError, validateWorkspaceDescription, validateWorkspaceTags, workspaceAPIMessage,
   type WorkspaceMetadataInput, type WorkspaceRecord,
@@ -1505,6 +1506,11 @@ export class WorkspacePage {
           if (scratchId) writeScratchArrangement(safeSessionStorage(this.win), scratchId, undefined);
           this.scratchId = undefined;
           this.record = created;
+          if (scratchId) {
+            void this.quickShellDrawer?.migrateWorkspaceScope(`scratch:${scratchId}`, `ws:${created.workspaceId}`);
+          } else {
+            this.quickShellDrawer?.setWorkspaceScope(this.currentQuickShellScope());
+          }
           this.workspaceName = created.name;
           this.upsertWorkspaceRecord(created);
           this.updateWorkspaceLocation(created.name, "replace");
@@ -2715,13 +2721,9 @@ export class WorkspacePage {
       }
       scratchNode.dataset.wsCurrent = "true";
       const glyph = scratchNode.querySelector<HTMLElement>(".ws-workspace-tab__glyph");
-      const tree = this.workingTree ?? this.view?.tree();
-      if (glyph && tree) {
-        const treeSig = JSON.stringify(serializeWorkspace(tree));
-        if (glyph.dataset.wsTreeSig !== treeSig) {
-          glyph.dataset.wsTreeSig = treeSig;
-          glyph.replaceChildren(renderWorkspaceDiagram(tree));
-        }
+      if (glyph && glyph.dataset.wsFolderVariant !== "scratch") {
+        glyph.dataset.wsFolderVariant = "scratch";
+        glyph.replaceChildren(workspaceFolderIcon("scratch", undefined, this.win.document));
       }
       desiredNodes.push(scratchNode);
     }
@@ -2783,10 +2785,10 @@ export class WorkspacePage {
         label.classList.toggle("ws-workspace-title", isCurrent);
       }
       const glyph = tab.querySelector<HTMLElement>(".ws-workspace-tab__glyph");
-      const glyphSig = `${item.revision}:${paneCount}`;
-      if (glyph && glyph.dataset.wsGlyphSig !== glyphSig) {
-        glyph.dataset.wsGlyphSig = glyphSig;
-        glyph.replaceChildren(renderWorkspaceDiagram(item.tree));
+      const folderVariant = isCurrent ? "open" : "closed";
+      if (glyph && glyph.dataset.wsFolderVariant !== folderVariant) {
+        glyph.dataset.wsFolderVariant = folderVariant;
+        glyph.replaceChildren(workspaceFolderIcon(folderVariant, undefined, this.win.document));
       }
       desiredNodes.push(tab);
     }
@@ -2950,8 +2952,9 @@ export class WorkspacePage {
       diagramHost.append(renderWorkspaceDiagram(item.tree));
       const body = element("span", "ws-workspace-switcher__body");
       const titleRow = element("span", "ws-workspace-switcher__name-row");
+      const folderEl = workspaceFolderIcon(isCurrent ? "open" : "closed", "ws-workspace-switcher__folder", this.win.document);
       const nameSpan = element("span", "ws-workspace-switcher__name", item.name);
-      titleRow.append(nameSpan);
+      titleRow.append(folderEl, nameSpan);
       if (isCurrent) {
         titleRow.append(element("span", "ws-workspace-switcher__current-tag", "Current"));
       } else if (poolState) {
@@ -3534,6 +3537,7 @@ export class WorkspacePage {
     this.upsertWorkspaceRecord(target);
     this.win.document.title = `${target.name} · Persea Terminal`;
     this.updateWorkspaceLocation(target.name, "push");
+    this.quickShellDrawer?.setWorkspaceScope(this.currentQuickShellScope());
     const nextFontContext = this.currentFontScopeContext();
     for (const { pane } of activeMatches) {
       pane.controller?.setFontScopeContext(nextFontContext);
@@ -3683,6 +3687,7 @@ export class WorkspacePage {
     this.record = undefined;
     this.scratchId = nextScratchId;
     this.workspaceName = "Scratch workspace";
+    this.quickShellDrawer?.setWorkspaceScope(this.currentQuickShellScope());
     if (surviving) {
       activePane.controller?.setFontScopeContext(this.currentFontScopeContext(), { carry: true });
     }
@@ -3821,6 +3826,7 @@ export class WorkspacePage {
       writeScratchArrangement(safeSessionStorage(this.win), scratchId, undefined);
       this.scratchId = undefined;
       this.record = created;
+      void this.quickShellDrawer?.migrateWorkspaceScope(`scratch:${scratchId}`, `ws:${created.workspaceId}`);
       for (const pane of this.panes.values()) {
         pane.controller?.setFontScopeContext(promotedFontContext, { carry: true });
       }
@@ -4969,6 +4975,7 @@ export class WorkspacePage {
       if (this.torndown || this.record?.workspaceId !== record.workspaceId) return;
       this.saveQueues.delete(record.workspaceId);
       this.record = created;
+      void this.quickShellDrawer?.migrateWorkspaceScope(`ws:${record.workspaceId}`, `ws:${created.workspaceId}`);
       this.workspaceName = created.name;
       this.upsertWorkspaceRecord(created);
       this.ensureSaveQueue(created);
@@ -6484,6 +6491,25 @@ export class WorkspacePage {
     }
   }
 
+  private currentQuickShellScope(): string | undefined {
+    if (this.record) return `ws:${this.record.workspaceId}`;
+    if (this.scratchId) return `scratch:${this.scratchId}`;
+    return undefined;
+  }
+
+  private resolveQuickShellScopeLabel(scope: string): string | undefined {
+    if (scope === "standalone") return "Standalone terminal";
+    if (scope.startsWith("scratch:")) return "Scratch workspace";
+    if (scope.startsWith("ws:")) {
+      const id = scope.slice(3);
+      if (this.record?.workspaceId === id) return this.record.name;
+      const found = this.workspacesList.find((w) => w.workspaceId === id);
+      if (found) return found.name;
+      return "Other workspace";
+    }
+    return undefined;
+  }
+
   private ensureQuickShellDrawer(): QuickShellDrawer | undefined {
     if (this.torndown || this.quickShellTargets.length === 0) return undefined;
     if (!this.quickShellDrawer) {
@@ -6492,6 +6518,9 @@ export class WorkspacePage {
         win: this.win,
         preferences: this.preferences,
         snippets: this.snippets,
+        ...(this.currentQuickShellScope() ? { workspaceScope: this.currentQuickShellScope() } : {}),
+        resolveWorkspaceScopeLabel: (scope) => this.resolveQuickShellScopeLabel(scope),
+        getPromotedFontContext: (split) => (split ? this.currentFontScopeContext() : undefined),
         ...(this.filePreviewUrl ? { filePreviewUrl: this.filePreviewUrl } : {}),
         ...(this.fileBrowserRealms.length > 0 ? { fileBrowserRealms: this.fileBrowserRealms } : {}),
         topAnchor: () => this.root.querySelector<HTMLElement>(".ws-workspace-header"),

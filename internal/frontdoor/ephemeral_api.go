@@ -17,6 +17,9 @@ type ephemeralShellView struct {
 	Name           string              `json:"name"`
 	SessionID      string              `json:"session_id"`
 	Authority      proto.Authority     `json:"authority"`
+	Width          int                 `json:"width,omitempty"`
+	Height         int                 `json:"height,omitempty"`
+	WorkspaceScope string              `json:"workspace_scope,omitempty"`
 	Handle         string              `json:"handle,omitempty"`
 	PanePath       string              `json:"pane_path,omitempty"`
 	PanePathLossy  bool                `json:"pane_path_lossy,omitempty"`
@@ -137,6 +140,9 @@ func (s *Server) listEphemeralShells(w http.ResponseWriter, r *http.Request) {
 				Name:           info.Name,
 				SessionID:      info.Authority.SessionID,
 				Authority:      info.Authority,
+				Width:          info.Width,
+				Height:         info.Height,
+				WorkspaceScope: info.WorkspaceScope,
 				Handle:         hc,
 				PanePath:       info.PanePath,
 				PanePathLossy:  info.PanePathLossy,
@@ -161,9 +167,12 @@ func (s *Server) listEphemeralShells(w http.ResponseWriter, r *http.Request) {
 func (s *Server) createEphemeralShell(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	var req struct {
-		Realm         string `json:"realm"`
-		Server        string `json:"server"`
-		SourceBinding string `json:"source_binding"`
+		Realm          string `json:"realm"`
+		Server         string `json:"server"`
+		SourceBinding  string `json:"source_binding"`
+		Columns        int    `json:"columns"`
+		Rows           int    `json:"rows"`
+		WorkspaceScope string `json:"workspace_scope"`
 	}
 	if decodeAliasRequest(r, &req) != nil {
 		http.Error(w, "invalid ephemeral shell request", http.StatusBadRequest)
@@ -172,6 +181,15 @@ func (s *Server) createEphemeralShell(w http.ResponseWriter, r *http.Request) {
 	realm, found := s.findRealm(req.Realm)
 	if !found || req.Server == "" {
 		http.Error(w, "invalid ephemeral shell request", http.StatusBadRequest)
+		return
+	}
+	if (req.Columns != 0 || req.Rows != 0) &&
+		(req.Columns < proto.EphemeralMinCols || req.Columns > proto.EphemeralMaxCols || req.Rows < proto.EphemeralMinRows || req.Rows > proto.EphemeralMaxRows) {
+		http.Error(w, "invalid ephemeral shell geometry", http.StatusBadRequest)
+		return
+	}
+	if !proto.ValidEphemeralWorkspaceScope(req.WorkspaceScope) {
+		http.Error(w, "invalid ephemeral workspace scope", http.StatusBadRequest)
 		return
 	}
 	operator := ""
@@ -186,7 +204,7 @@ func (s *Server) createEphemeralShell(w http.ResponseWriter, r *http.Request) {
 			sourceAuth = &authCopy
 		}
 	}
-	info, code, err := requestRealmEphemeralCreate(realm, req.Server, sourceAuth)
+	info, code, err := requestRealmEphemeralCreate(realm, req.Server, sourceAuth, req.Columns, req.Rows, req.WorkspaceScope)
 	if err != nil {
 		logRequestIngress(r, "ephemeral_create_unreachable")
 		writeEphemeralError(w, http.StatusServiceUnavailable, "broker_unavailable", "")
@@ -214,6 +232,9 @@ func (s *Server) createEphemeralShell(w http.ResponseWriter, r *http.Request) {
 		Name:           info.Name,
 		SessionID:      info.Authority.SessionID,
 		Authority:      info.Authority,
+		Width:          info.Width,
+		Height:         info.Height,
+		WorkspaceScope: info.WorkspaceScope,
 		Handle:         hc,
 		PanePath:       info.PanePath,
 		PanePathLossy:  info.PanePathLossy,
@@ -316,6 +337,53 @@ func (s *Server) promoteEphemeralShell(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (s *Server) setEphemeralShellScope(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	var req struct {
+		Realm          string          `json:"realm"`
+		Server         string          `json:"server"`
+		Authority      proto.Authority `json:"authority"`
+		WorkspaceScope string          `json:"workspace_scope"`
+	}
+	if decodeAliasRequest(r, &req) != nil {
+		http.Error(w, "invalid ephemeral scope request", http.StatusBadRequest)
+		return
+	}
+	realm, found := s.findRealm(req.Realm)
+	if !found || req.Server == "" || req.WorkspaceScope == "" || !proto.ValidEphemeralWorkspaceScope(req.WorkspaceScope) ||
+		!req.Authority.Valid() || req.Authority.Realm != realm.Name || req.Authority.Server != req.Server || req.Authority.UID != realm.BrokerUID {
+		http.Error(w, "invalid ephemeral scope request", http.StatusBadRequest)
+		return
+	}
+	sessionID, scope, code, err := requestRealmEphemeralSetScope(realm, req.Authority, req.WorkspaceScope)
+	if err != nil {
+		logRequestIngress(r, "ephemeral_set_scope_unreachable")
+		writeEphemeralError(w, http.StatusServiceUnavailable, "broker_unavailable", "")
+		return
+	}
+	if code != "" {
+		status := http.StatusBadGateway
+		switch code {
+		case "not_permitted", "not_ephemeral":
+			status = http.StatusForbidden
+		case "session_gone":
+			status = http.StatusGone
+		case "invalid_scope":
+			status = http.StatusBadRequest
+		}
+		writeEphemeralError(w, status, code, "")
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"realm":           realm.Name,
+		"server":          req.Server,
+		"session_id":      sessionID,
+		"workspace_scope": scope,
+	})
+}
+
 func writeEphemeralError(w http.ResponseWriter, status int, code, command string) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
@@ -355,7 +423,7 @@ func requestRealmEphemeralList(realm config.Realm) ([]proto.EphemeralSessionInfo
 	return m.EphemeralSessions, m.EphemeralServers, nil
 }
 
-func requestRealmEphemeralCreate(realm config.Realm, server string, sourceAuth *proto.Authority) (*proto.EphemeralSessionInfo, string, error) {
+func requestRealmEphemeralCreate(realm config.Realm, server string, sourceAuth *proto.Authority, cols, rows int, workspaceScope string) (*proto.EphemeralSessionInfo, string, error) {
 	c, err := dial(realm.Socket, realm.BrokerUID)
 	if err != nil {
 		return nil, "", err
@@ -368,6 +436,9 @@ func requestRealmEphemeralCreate(realm config.Realm, server string, sourceAuth *
 		Type:            proto.ControlEphemeralCreate,
 		ServerLabel:     server,
 		SourceAuthority: sourceAuth,
+		Cols:            cols,
+		Rows:            rows,
+		WorkspaceScope:  workspaceScope,
 	}); err != nil {
 		return nil, "", err
 	}
@@ -474,5 +545,46 @@ func requestRealmEphemeralPromote(realm config.Realm, authority proto.Authority,
 		return "", "", m.Code, nil
 	default:
 		return "", "", "", fmt.Errorf("unexpected ephemeral promote response %q", m.Type)
+	}
+}
+
+func requestRealmEphemeralSetScope(realm config.Realm, authority proto.Authority, workspaceScope string) (string, string, string, error) {
+	c, err := dial(realm.Socket, realm.BrokerUID)
+	if err != nil {
+		return "", "", "", err
+	}
+	defer c.Close()
+	if err = hello(c); err != nil {
+		return "", "", "", err
+	}
+	authCopy := authority
+	if err = writeControl(c, proto.Control{
+		Type:           proto.ControlEphemeralSetScope,
+		Authority:      &authCopy,
+		WorkspaceScope: workspaceScope,
+	}); err != nil {
+		return "", "", "", err
+	}
+	f, err := readControlFrame(c)
+	if err != nil {
+		return "", "", "", err
+	}
+	if f.Type != proto.FrameControl {
+		return "", "", "", fmt.Errorf("invalid ephemeral set_scope response")
+	}
+	m, err := proto.DecodeControl(f.Payload)
+	if err != nil {
+		return "", "", "", err
+	}
+	switch m.Type {
+	case proto.ControlEphemeralSetScopeOk:
+		return m.SessionID, m.WorkspaceScope, "", nil
+	case proto.ControlEphemeralSetScopeRefused:
+		if m.Code == "" {
+			return "", "", "", fmt.Errorf("refusal without a code")
+		}
+		return "", "", m.Code, nil
+	default:
+		return "", "", "", fmt.Errorf("unexpected ephemeral set_scope response %q", m.Type)
 	}
 }

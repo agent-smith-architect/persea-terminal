@@ -179,12 +179,12 @@ equal(clampQuickShellSize("right", 12), 30, "right min clamped");
 equal(clampQuickShellSize("right", 99), 80, "right max clamped");
 equal(clampQuickShellSize("left", 12), 30, "left min clamped symmetrically with right");
 equal(clampQuickShellSize("left", 99), 80, "left max clamped symmetrically with right");
-equal(parseQuickShellPrefs(null), { dock: "bottom", bottomPct: 42, rightPct: 45 }, "default prefs");
+equal(parseQuickShellPrefs(null), { dock: "bottom", bottomPct: 42, rightPct: 52 }, "default prefs");
 equal(parseQuickShellPrefs('{"dock":"right","bottomPct":60,"rightPct":55}'), { dock: "right", bottomPct: 60, rightPct: 55 }, "stored right prefs");
 equal(parseQuickShellPrefs('{"dock":"left","bottomPct":50,"rightPct":40}'), { dock: "left", bottomPct: 50, rightPct: 40 }, "stored left prefs");
 equal(parseQuickShellPrefs('{"dock":"top","bottomPct":35,"rightPct":55}'), { dock: "top", bottomPct: 35, rightPct: 55 }, "stored top prefs");
 equal(parseQuickShellPrefs('{"dock":"center","bottomPct":50,"rightPct":50}'), { dock: "bottom", bottomPct: 50, rightPct: 50 }, "unknown dock falls back to bottom");
-equal(parseQuickShellPrefs("{bad json"), { dock: "bottom", bottomPct: 42, rightPct: 45 }, "malformed prefs fall back");
+equal(parseQuickShellPrefs("{bad json"), { dock: "bottom", bottomPct: 42, rightPct: 52 }, "malformed prefs fall back");
 
 // Short-viewport normal-buffer live tail computation (prevents cursor scroll jump).
 // 1. Full-height viewport: grid fits in viewport -> always returns maximumTop unchanged.
@@ -485,5 +485,32 @@ void (async () => {
   equal(formatDetachedTtl(45), "45s", "sub-minute formats seconds");
   equal(formatDetachedTtl(300), "5m", "300s formats minutes");
   equal(formatDetachedTtl(7200), "2h", "whole hours format hours");
+
+  // Workspace scope + birth geometry parsing & synthetic inventory propagation.
+  const scopedRecord = parseEphemeralShellRecord({
+    realm: "local",
+    server: "default",
+    name: "persea-ephem-1122334455667788",
+    session_id: "$21",
+    authority: { ...sampleAuth, session_id: "$21" },
+    handle: "handle-scoped",
+    expires_at: Date.now() + 60_000,
+    width: 142,
+    height: 38,
+    workspace_scope: "ws:0123456789abcdef0123456789abcdef",
+  });
+  equal(scopedRecord?.width, 142, "width parsed from ephemeral record");
+  equal(scopedRecord?.height, 38, "height parsed from ephemeral record");
+  equal(scopedRecord?.workspaceScope, "ws:0123456789abcdef0123456789abcdef", "workspace_scope parsed");
+  if (scopedRecord) {
+    const synth = syntheticInventoryForEphemeral({
+      shells: Object.freeze([scopedRecord]),
+      realms: Object.freeze([Object.freeze({ name: "local", status: "ok", servers: Object.freeze([Object.freeze({ label: "default", status: "ok" })]) })]),
+      imageUpload: false,
+    }, "local", "default");
+    const sess = synth.realms[0]?.servers[0]?.sessions[0];
+    equal(sess?.width, 142, "synthetic inventory propagates real ephemeral width");
+    equal(sess?.height, 38, "synthetic inventory propagates real ephemeral height");
+  }
   console.log("quick shell client & prefs unit tests: PASS");
 })();

@@ -13,6 +13,7 @@ import { unifiedTheme, type UnifiedTheme } from "./unified_themes";
 import { unifiedAdoptURL } from "./terminal_adopt_url";
 import { workspaceURL } from "./workspace_url";
 import { renderWorkspaceDiagram } from "./workspace_diagram";
+import { workspaceFolderIcon } from "./workspace_icons";
 import { leafEntries } from "./workspace_model";
 import type { WorkspaceRecord } from "./workspace_api";
 
@@ -596,10 +597,11 @@ export class SessionSwitcherView {
       dot.className = "persea-session-switcher__workspace-dot";
       dot.dataset.freshness = freshness;
       dot.setAttribute("aria-hidden", "true");
+      const folderIcon = workspaceFolderIcon("closed", "persea-session-switcher__workspace-folder");
       const title = document.createElement("span");
       title.className = "persea-session-switcher__workspace-title";
       title.textContent = record.name;
-      heading.append(dot, title);
+      heading.append(dot, folderIcon, title);
       const meta = document.createElement("span");
       meta.className = "persea-session-switcher__workspace-meta";
       const tagSummary = record.tags && record.tags.length > 0 ? ` · ${record.tags.join(", ")}` : "";
