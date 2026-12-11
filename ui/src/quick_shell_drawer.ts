@@ -2109,6 +2109,7 @@ export class QuickShellDrawer {
     const current = this.activeEntry();
     if (current && current.instance && !current.instance.controller.state().disposed) {
       this.activeId = current.id;
+      this.claimUnscopedEntriesForCurrentScope();
       this.emptyPanel.hidden = true;
       this.applyActiveEntryPresentation(allowFocus);
       this.renderTabs();

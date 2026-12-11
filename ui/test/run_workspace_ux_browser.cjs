@@ -5360,15 +5360,15 @@ async function main() {
       await trigger.click();
       await drawer.waitFor({ state: "visible" });
       await page.waitForFunction(() => document.querySelectorAll('.persea-quick-shell__tablist button[role="tab"]').length === 1, undefined, { timeout: 5000 });
-      await page.waitForFunction(async ({ sid, expectedScope }) => {
-        const res = await fetch("/api/ephemeral-shells");
-        const data = await res.json();
-        const found = Array.isArray(data.shells) ? data.shells.find((s) => s.session_id === sid) : null;
-        return Boolean(found && found.workspace_scope === expectedScope);
-      }, { sid: legacyTarget.sessionId, expectedScope: `ws:${alphaRec.workspace_id}` }, { timeout: 5000 });
-      const afterClaim = await snap();
+      const claimDeadline = Date.now() + 5000;
+      let afterClaim = await snap();
+      let claimedShell = afterClaim.ephemeralShells.find((s) => s.sessionId === legacyTarget.sessionId);
+      while (claimedShell?.workspaceScope !== `ws:${alphaRec.workspace_id}` && Date.now() < claimDeadline) {
+        await page.waitForTimeout(25);
+        afterClaim = await snap();
+        claimedShell = afterClaim.ephemeralShells.find((s) => s.sessionId === legacyTarget.sessionId);
+      }
       assert.equal(afterClaim.ephemeralCreateLog.length, createsBeforeClaim, "Claiming a legacy unscoped shell must not spawn a duplicate");
-      const claimedShell = afterClaim.ephemeralShells.find((s) => s.sessionId === legacyTarget.sessionId);
       assert.equal(claimedShell?.workspaceScope, `ws:${alphaRec.workspace_id}`, "Opening Alpha with a legacy unscoped shell must claim it for Alpha");
 
       assert.deepEqual(qsErrors, [], `v0.1.78 Quick Shell & folder icon errors: ${JSON.stringify(qsErrors)}`);
