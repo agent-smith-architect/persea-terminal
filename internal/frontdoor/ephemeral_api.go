@@ -17,7 +17,7 @@ type ephemeralShellView struct {
 	Name           string              `json:"name"`
 	SessionID      string              `json:"session_id"`
 	Authority      proto.Authority     `json:"authority"`
-	Handle         string              `json:"handle"`
+	Handle         string              `json:"handle,omitempty"`
 	PanePath       string              `json:"pane_path,omitempty"`
 	PanePathLossy  bool                `json:"pane_path_lossy,omitempty"`
 	PaneCommand    string              `json:"pane_command,omitempty"`
@@ -25,7 +25,7 @@ type ephemeralShellView struct {
 	CreatedAt      int64               `json:"created_at,omitempty"`
 	CanStageImages bool                `json:"can_stage_images,omitempty"`
 	Unified        *unifiedSessionView `json:"unified,omitempty"`
-	ExpiresAt      int64               `json:"expires_at"`
+	ExpiresAt      int64               `json:"expires_at,omitempty"`
 }
 
 func (s *Server) findRealm(name string) (config.Realm, bool) {
@@ -38,8 +38,10 @@ func (s *Server) findRealm(name string) (config.Realm, bool) {
 }
 
 type ephemeralServerStatusView struct {
-	Label  string `json:"label"`
-	Status string `json:"status"`
+	Label              string `json:"label"`
+	Status             string `json:"status"`
+	MaxSessions        int    `json:"max_sessions,omitempty"`
+	DetachedTTLSeconds int    `json:"detached_ttl_seconds,omitempty"`
 }
 
 type ephemeralRealmStatusView struct {
@@ -76,7 +78,11 @@ func (s *Server) listEphemeralShells(w http.ResponseWriter, r *http.Request) {
 	}
 	wg.Wait()
 
-	expires := time.Now().Add(time.Duration(s.cfg.HandleTTLSeconds) * time.Second).UnixMilli()
+	discoverOnly := r.Header.Get("X-Persea-Ephemeral-Discover") == "1"
+	expires := int64(0)
+	if !discoverOnly {
+		expires = time.Now().Add(time.Duration(s.cfg.HandleTTLSeconds) * time.Second).UnixMilli()
+	}
 	imageUpload := s.cfg.ImageUploadMaxBytes > 0
 	out := make([]ephemeralShellView, 0)
 	realmViews := make([]ephemeralRealmStatusView, 0, len(s.cfg.Realms))
@@ -101,8 +107,10 @@ func (s *Server) listEphemeralShells(w http.ResponseWriter, r *http.Request) {
 				st = "error"
 			}
 			serverViews = append(serverViews, ephemeralServerStatusView{
-				Label:  srv.Server,
-				Status: st,
+				Label:              srv.Server,
+				Status:             st,
+				MaxSessions:        srv.MaxSessions,
+				DetachedTTLSeconds: srv.DetachedTTLSeconds,
 			})
 		}
 		realmViews = append(realmViews, ephemeralRealmStatusView{
@@ -115,9 +123,13 @@ func (s *Server) listEphemeralShells(w http.ResponseWriter, r *http.Request) {
 			if !info.Authority.Valid() || info.Authority.Realm != realm.Name || info.Authority.UID != realm.BrokerUID {
 				continue
 			}
-			hc, err := s.handles.mint(info.Authority, operator, "control")
-			if err != nil {
-				continue
+			hc := ""
+			if !discoverOnly {
+				var err error
+				hc, err = s.handles.mint(info.Authority, operator, "control")
+				if err != nil {
+					continue
+				}
 			}
 			out = append(out, ephemeralShellView{
 				Realm:          realm.Name,

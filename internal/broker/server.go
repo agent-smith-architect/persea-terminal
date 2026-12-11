@@ -1895,7 +1895,9 @@ func serve(listener net.Listener, cfg config.Broker, effects PaneEffects) error 
 	}
 	var ephem *ephemeralManager
 	if cfg.SessionCreate != nil && cfg.SessionCreate.Enabled && cfg.SessionCreate.EphemeralEnabled {
-		ephem = newEphemeralManager(cfg.SessionCreate.EffectiveEphemeralDetachedTTL())
+		if ttl := cfg.SessionCreate.EffectiveEphemeralDetachedTTL(); ttl > 0 {
+			ephem = newEphemeralManager(ttl)
+		}
 	}
 	s := &Server{config: cfg, images: images, files: files, reviews: reviews, ephemeral: ephem}
 	if images != nil {
@@ -2420,7 +2422,10 @@ func (s *Server) readInventoryServer(server config.TmuxServer, budget int) inven
 	rowSent := nonceSent + "R"
 	colSent := nonceSent + "C"
 	endSent := nonceSent + "E"
-	visibleFilter := "#{&&:#{==:#{m:" + attachmentShadowPrefix + strings.Repeat("[0-9a-fA-F]", attachmentNonceHexLength) + ",#{session_name}},0},#{||:#{==:#{m:" + ephemeralSessionPrefix + strings.Repeat("[0-9a-f]", ephemeralNonceHexLength) + ",#{session_name}},0},#{!=:#{" + ephemeralMarkerOption + "},1}}}"
+	visibleFilter := "#{==:#{m:" + attachmentShadowPrefix + strings.Repeat("[0-9a-fA-F]", attachmentNonceHexLength) + ",#{session_name}},0}"
+	if s.ephemeralEnabledForServer(server.Label) {
+		visibleFilter = "#{&&:" + visibleFilter + ",#{||:#{==:#{m:" + ephemeralSessionPrefix + strings.Repeat("[0-9a-f]", ephemeralNonceHexLength) + ",#{session_name}},0},#{!=:#{" + ephemeralMarkerOption + "},1}}}"
+	}
 	fixedFormat := "#{session_id}\t#{session_name}\t#{window_width}\t#{window_height}\t#{session_attached}\t#{session_activity}\t#{session_created}\t#{alternate_on}\t#{window_panes}\t#{session_windows}\t#{W:#{window_activity} }\t" + shadowMarkerFlags
 	var format string
 	var args []string

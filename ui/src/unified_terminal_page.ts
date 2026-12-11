@@ -6314,8 +6314,8 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       const tileTitle = state.open
         ? "Quick shell (open)"
         : state.minimized && state.live
-          ? "Resume quick shell \u2014 stays live while open, auto-cleaned ~5 min after backgrounding"
-          : "Open ephemeral quick shell \u2014 auto-cleaned ~5 min after backgrounding";
+          ? "Resume quick shell \u2014 stays running until scrapped, exited, or kept"
+          : "Open quick shell \u2014 stays running until scrapped, exited, or kept";
       if (labelEl) labelEl.textContent = tileLabel;
       if (reasonEl) reasonEl.textContent = tileReason;
       this.quickShellTile.title = tileTitle;

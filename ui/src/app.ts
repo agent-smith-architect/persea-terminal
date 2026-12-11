@@ -31,14 +31,13 @@ import { readDocumentCapabilities } from "./capabilities";
 import { mountFilePage } from "./file_page";
 import { FilePreviewDrawer } from "./file_preview_drawer";
 import {
+  discoverEphemeralShells,
   extractEphemeralTargetsFromInventory,
   extractEphemeralTargetsFromList,
-  listEphemeralShells,
-  type EphemeralListResult,
+  type EphemeralDiscoveryResult,
   type EphemeralTarget,
 } from "./quick_shell_client";
 import {
-  hasStoredQuickShells,
   QuickShellDrawer,
   type QuickShellPromotedEvent,
   type QuickShellStateChange,
@@ -337,7 +336,7 @@ async function mountUnifiedTerminal(params: MountUnifiedTerminalOptions): Promis
 
   const ensureQuickShellDrawer = (): QuickShellDrawer | undefined => {
     if (mode !== "control" || mountGen !== terminalMountGeneration) return undefined;
-    if (quickShellTargets.length === 0 && !hasStoredQuickShells(window) && !quickShellDrawer) {
+    if (quickShellTargets.length === 0 && !capabilities.ephemeralApi && !quickShellDrawer) {
       return undefined;
     }
     if (!quickShellDrawer) {
@@ -365,6 +364,13 @@ async function mountUnifiedTerminal(params: MountUnifiedTerminalOptions): Promis
           if (!desktopWorkspaceCapable || promoting || currentScope === null || !mountedController) return false;
           const snap = mountedController.liveAttachmentSnapshot();
           return snap.live && !snap.busy && snap.identityVerified;
+        },
+        onTargetsDiscovered: (discoveredTargets) => {
+          if (mountGen !== terminalMountGeneration) return;
+          if (quickShellTargets.length === 0 && discoveredTargets.length > 0) {
+            quickShellTargets = discoveredTargets;
+            pushQuickShellUIState();
+          }
         },
         onPresentationChange: (open) => {
           if (!phoneQuickShellTakeover) return;
@@ -420,15 +426,15 @@ async function mountUnifiedTerminal(params: MountUnifiedTerminalOptions): Promis
 
   const syncQuickShellTargets = (
     targets: readonly EphemeralTarget[],
-    prefetchedList?: EphemeralListResult,
+    prefetchedDiscovery?: EphemeralDiscoveryResult,
   ): void => {
     if (mode !== "control" || mountGen !== terminalMountGeneration) return;
     quickShellTargets = targets;
     quickShellDrawer?.setTargets(targets);
     pushQuickShellUIState();
-    if (!quickShellProbed && (targets.length > 0 || hasStoredQuickShells(window))) {
+    if (!quickShellProbed && (targets.length > 0 || capabilities.ephemeralApi)) {
       quickShellProbed = true;
-      void ensureQuickShellDrawer()?.probeResumable(prefetchedList);
+      void ensureQuickShellDrawer()?.refreshDiscovery(prefetchedDiscovery);
     }
   };
 
@@ -821,14 +827,14 @@ async function mountUnifiedTerminal(params: MountUnifiedTerminalOptions): Promis
     } else if (capabilities.ephemeralApi) {
       const initAbort = new AbortController();
       quickShellInitAbort = initAbort;
-      void listEphemeralShells(boundedFetch, initAbort.signal).then((listed) => {
+      void discoverEphemeralShells(boundedFetch, initAbort.signal).then((discovered) => {
         if (initAbort.signal.aborted || mountGen !== terminalMountGeneration) return;
-        syncQuickShellTargets(extractEphemeralTargetsFromList(listed), listed);
+        syncQuickShellTargets(extractEphemeralTargetsFromList(discovered), discovered);
       }).catch(() => {
         if (initAbort.signal.aborted || mountGen !== terminalMountGeneration) return;
-        if (!quickShellProbed && hasStoredQuickShells(window)) {
+        if (!quickShellProbed) {
           quickShellProbed = true;
-          void ensureQuickShellDrawer()?.probeResumable();
+          void ensureQuickShellDrawer()?.refreshDiscovery();
         }
       }).finally(() => {
         if (quickShellInitAbort === initAbort) quickShellInitAbort = undefined;

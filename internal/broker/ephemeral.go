@@ -419,7 +419,7 @@ type ephemeralManager struct {
 
 func newEphemeralManager(grace time.Duration) *ephemeralManager {
 	if grace <= 0 {
-		grace = time.Duration(config.DefaultEphemeralDetachedTTLSeconds) * time.Second
+		return nil
 	}
 	m := &ephemeralManager{
 		entries: map[ephemeralTrackKey]*ephemeralTrackState{},
@@ -660,6 +660,8 @@ func (s *Server) ephemeralList(writer *lockedWriter) {
 		inc    proto.Authority
 		rows   []ephemeralInspection
 	}
+	maxSessions := s.config.SessionCreate.EffectiveEphemeralMaxSessions()
+	detachedTTLSeconds := int(s.config.SessionCreate.EffectiveEphemeralDetachedTTL() / time.Second)
 	seenSelectors := map[string]cachedSelector{}
 	for _, server := range s.config.Servers {
 		if !s.ephemeralEnabledForServer(server.Label) {
@@ -669,8 +671,10 @@ func (s *Server) ephemeralList(writer *lockedWriter) {
 		if selKey != "" {
 			if cached, ok := seenSelectors[selKey]; ok {
 				serverStatuses = append(serverStatuses, proto.EphemeralServerStatus{
-					Server: server.Label,
-					Status: cached.status,
+					Server:             server.Label,
+					Status:             cached.status,
+					MaxSessions:        maxSessions,
+					DetachedTTLSeconds: detachedTTLSeconds,
 				})
 				continue
 			}
@@ -688,8 +692,10 @@ func (s *Server) ephemeralList(writer *lockedWriter) {
 			seenSelectors[selKey] = cachedSelector{status: status, inc: inc, rows: rows}
 		}
 		serverStatuses = append(serverStatuses, proto.EphemeralServerStatus{
-			Server: server.Label,
-			Status: status,
+			Server:             server.Label,
+			Status:             status,
+			MaxSessions:        maxSessions,
+			DetachedTTLSeconds: detachedTTLSeconds,
 		})
 		if err != nil {
 			continue
@@ -927,7 +933,7 @@ func (s *Server) ephemeralPromote(writer *lockedWriter, ctrl proto.Control) {
 // Persea WS attachments AND zero external tmux clients for at least the
 // configured detached grace period.
 func (s *Server) reapDetachedEphemerals() int {
-	if s.ephemeral == nil {
+	if s.ephemeral == nil || s.ephemeral.grace <= 0 {
 		return 0
 	}
 	now := s.ephemeral.now()

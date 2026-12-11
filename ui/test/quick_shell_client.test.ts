@@ -1,4 +1,5 @@
 import {
+  discoverEphemeralShells,
   ephemeralDraftScope,
   ephemeralErrorMessage,
   ephemeralServerStatus,
@@ -7,6 +8,7 @@ import {
   formatEphemeralPath,
   parseEphemeralAuthority,
   parseEphemeralShellRecord,
+  parseEphemeralShellSummary,
   syntheticInventoryForEphemeral,
   type EphemeralListResult,
 } from "../src/quick_shell_client";
@@ -412,4 +414,58 @@ equal(readDocumentCapabilities(mockDoc({})).ephemeralApi, false, "absent meta di
 equal(readDocumentCapabilities(mockDoc({ "persea-ephemeral-api": "1" })).ephemeralApi, true, "meta=1 enables ephemeralApi");
 equal(readDocumentCapabilities(mockDoc({ "persea-ephemeral-api": "0" })).ephemeralApi, false, "meta=0 disables ephemeralApi");
 
-console.log("quick shell client & prefs unit tests: PASS");
+// Non-minting discovery summary parsing and header verification.
+const summaryOnly = parseEphemeralShellSummary({
+  realm: "local",
+  server: "default",
+  name: "persea-ephem-0123456789abcdef",
+  session_id: sampleAuth.session_id,
+  authority: sampleAuth,
+  pane_path: "/srv/sample-app",
+  pane_command: "bash",
+  busy: false,
+});
+assert(summaryOnly !== undefined, "summary parser accepts handle-free discovery record");
+assert(parseEphemeralShellRecord({
+  realm: "local",
+  server: "default",
+  name: "persea-ephem-0123456789abcdef",
+  session_id: sampleAuth.session_id,
+  authority: sampleAuth,
+}) === undefined, "attachable record parser rejects handle-free discovery record");
+assert(
+  ephemeralErrorMessage("slots_exhausted").toLowerCase().includes("quick shell"),
+  "slots_exhausted error explains quick shells as a potential cause",
+);
+
+void (async () => {
+  let seenHeader = "";
+  const mockFetch = async (_input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+    const hdrs = init?.headers as Record<string, string> | undefined;
+    seenHeader = hdrs?.["X-Persea-Ephemeral-Discover"] ?? "";
+    return new Response(JSON.stringify({
+      shells: [{
+        realm: "local",
+        server: "default",
+        name: "persea-ephem-0123456789abcdef",
+        session_id: sampleAuth.session_id,
+        authority: sampleAuth,
+        pane_path: "/srv/sample-app",
+      }],
+      realms: [{
+        name: "local",
+        display_name: "Primary Host",
+        status: "ok",
+        servers: [{ label: "default", status: "ok", max_sessions: 4, detached_ttl_seconds: 0 }],
+      }],
+      image_upload: false,
+    }), { status: 200, headers: { "Content-Type": "application/json" } });
+  };
+  const discovered = await discoverEphemeralShells(mockFetch as never);
+  equal(seenHeader, "1", "discoverEphemeralShells sends X-Persea-Ephemeral-Discover: 1");
+  equal(discovered.shells.length, 1, "discoverEphemeralShells parses handle-free summary");
+  equal(discovered.realms[0]?.servers[0]?.maxSessions, 4, "discoverEphemeralShells parses max_sessions");
+  equal(discovered.realms[0]?.servers[0]?.detachedTtlSeconds, 0, "discoverEphemeralShells parses detached_ttl_seconds");
+  equal(extractEphemeralTargetsFromList(discovered)[0]?.maxSessions, 4, "target extractor carries maxSessions");
+  console.log("quick shell client & prefs unit tests: PASS");
+})();
