@@ -163,7 +163,7 @@ const gate = new RefreshGate(); assert.equal(gate.permitsBackgroundRefresh(), tr
     assert.ok(unifiedBlockedMessage(blocked).length > 0);
   }
   assert.equal(adoptFailureMessage("session_gone", 410), "This session just ended.");
-  assert.equal(adoptFailureMessage("  slots_exhausted  ", 503), "No unified terminal slots remain for this run.");
+  assert.equal(adoptFailureMessage("  slots_exhausted  ", 503), "No unified terminal slots remain for this run — close a terminal or scrap an unused Quick Shell first.");
   const injected = adoptFailureMessage("<img src=x onerror=alert(1)>", 400);
   assert.ok(!injected.includes("onerror"));
   assert.equal(injected, "The session could not be opened.");

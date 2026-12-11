@@ -3838,6 +3838,130 @@ async function main() {
           return Boolean(s1 && s2 && s1.liveAttachments === 0 && s2.liveAttachments === 1);
         }, 8000);
 
+        // v0.1.75 hardening checks:
+        // (a) Backspace on focused tab is a complete no-op; Delete routes through inline confirm bar!
+        await page.locator('.persea-quick-shell__tablist button[role="tab"]').nth(1).focus();
+        await page.keyboard.press("Backspace");
+        await page.waitForTimeout(100);
+        assert.equal((await snap()).ephemeralShells.length, 2, "Backspace on focused tab must NEVER scrap a shell");
+        assert.equal(await page.locator(".persea-quick-shell__bar--warn").isVisible(), false, "Backspace must not open scrap confirm bar");
+        await page.keyboard.press("Delete");
+        const deleteConfirmBar = page.locator(".persea-quick-shell__bar--warn");
+        await deleteConfirmBar.waitFor({ state: "visible" });
+        assert.equal((await snap()).ephemeralShells.length, 2, "Delete must confirm before scrapping even an idle shell");
+        await deleteConfirmBar.locator('button:has-text("Cancel")').click();
+        await deleteConfirmBar.waitFor({ state: "hidden" });
+
+        // (b) ArrowLeft onto dormant Tab 1 previews its dormant "Attach shell" panel with ZERO WebSockets opened!
+        await page.locator('.persea-quick-shell__tablist button[role="tab"]').nth(1).focus();
+        await page.keyboard.press("ArrowLeft");
+        await page.locator(".persea-quick-shell__btn--attach").waitFor({ state: "visible", timeout: 3000 });
+        await page.waitForTimeout(120);
+        assert.equal(
+          (await snap()).ephemeralShells.find((s) => s.name === shell1.name)?.liveAttachments,
+          0,
+          "ArrowLeft onto dormant Tab 1 must NOT open a WebSocket until user clicks Attach or presses Enter",
+        );
+        // Return focus to live Tab 2 via ArrowRight.
+        await page.locator('.persea-quick-shell__tablist button[role="tab"]').nth(0).focus();
+        await page.keyboard.press("ArrowRight");
+        await page.waitForFunction(() => document.querySelectorAll('.persea-quick-shell__tablist button[role="tab"]')[1]?.getAttribute("aria-selected") === "true");
+
+        // (c) Desktop folded inner toolbar geometry: MUST NOT overlap — or docks even when Paste shows "Copied ✓" or Select enters "selecting"!
+        const foldedDesktopCheck = await page.evaluate(() => {
+          const toolbar = document.querySelector(".persea-quick-shell__pane:not([hidden]) .persea-unified-toolbar");
+          const paste = toolbar?.querySelector(".persea-unified-toolbar-paste");
+          const copy = toolbar?.querySelector(".persea-unified-copy");
+          const docks = document.querySelector(".persea-quick-shell__docks");
+          const minBtn = document.querySelector(".persea-quick-shell__btn--minimize");
+          const measure = () => {
+            const tr = toolbar.getBoundingClientRect();
+            const dr = docks.getBoundingClientRect();
+            const mr = minBtn.getBoundingClientRect();
+            const btns = Array.from(toolbar.querySelectorAll("button")).filter((b) => b.getClientRects().length > 0);
+            const minLeft = Math.min(...btns.map((b) => b.getBoundingClientRect().left));
+            const maxRight = Math.max(...btns.map((b) => b.getBoundingClientRect().right));
+            return {
+              toolbarLeft: Math.round(tr.left),
+              toolbarRight: Math.round(tr.right),
+              docksRight: Math.round(dr.right),
+              minLeft: Math.round(mr.left),
+              minBtnLeft: Math.round(minLeft),
+              maxBtnRight: Math.round(maxRight),
+            };
+          };
+          const baseline = measure();
+          const prevPasteState = paste?.dataset.pasteState;
+          const prevWord = paste?.querySelector(".persea-unified-toolbar__word")?.textContent;
+          if (paste) {
+            paste.dataset.pasteState = "copied";
+            const w = paste.querySelector(".persea-unified-toolbar__word");
+            if (w) w.textContent = "Copied \u2713";
+          }
+          const withCopied = measure();
+          if (paste) {
+            if (prevPasteState) paste.dataset.pasteState = prevPasteState;
+            const w = paste.querySelector(".persea-unified-toolbar__word");
+            if (w && prevWord !== undefined) w.textContent = prevWord;
+          }
+          // Check rose-pine-dawn WCAG AA contrast of --qs-ephem-accent and --qs-muted vs --qs-chrome.
+          const prevTheme = document.body.dataset.wsTheme;
+          document.body.dataset.wsTheme = "rose-pine-dawn";
+          const qs = document.querySelector(".persea-quick-shell");
+          const cs = getComputedStyle(qs);
+          const parseHex = (h) => {
+            const m = h.trim().match(/^#([0-9a-f]{6})$/i);
+            if (!m) return null;
+            const n = parseInt(m[1], 16);
+            return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
+          };
+          const relLum = ([r, g, b]) => {
+            const f = (c) => { const s = c / 255; return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4; };
+            return 0.2126 * f(r) + 0.7152 * f(g) + 0.0722 * f(b);
+          };
+          const contrast = (a, b) => {
+            const l1 = relLum(a);
+            const l2 = relLum(b);
+            return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+          };
+          const chromeRgb = parseHex(cs.getPropertyValue("--qs-chrome"));
+          const accentRgb = parseHex(cs.getPropertyValue("--qs-ephem-accent"));
+          const mutedRgb = parseHex(cs.getPropertyValue("--qs-muted"));
+          const dawnAccentContrast = chromeRgb && accentRgb ? contrast(accentRgb, chromeRgb) : 0;
+          const dawnMutedContrast = chromeRgb && mutedRgb ? contrast(mutedRgb, chromeRgb) : 0;
+          if (prevTheme !== undefined) document.body.dataset.wsTheme = prevTheme;
+          else delete document.body.dataset.wsTheme;
+          return { baseline, withCopied, dawnAccentContrast, dawnMutedContrast, hasCopyEl: Boolean(copy) };
+        });
+        assert.ok(foldedDesktopCheck.baseline.maxBtnRight <= foldedDesktopCheck.baseline.minLeft + 1, `folded desktop toolbar must not overlap — (${JSON.stringify(foldedDesktopCheck.baseline)})`);
+        assert.ok(foldedDesktopCheck.baseline.minBtnLeft >= foldedDesktopCheck.baseline.docksRight - 1, `folded desktop toolbar must not overlap docks (${JSON.stringify(foldedDesktopCheck.baseline)})`);
+        assert.ok(foldedDesktopCheck.withCopied.maxBtnRight <= foldedDesktopCheck.withCopied.minLeft + 1, `folded Paste="Copied ✓" must not overlap — (${JSON.stringify(foldedDesktopCheck.withCopied)})`);
+        assert.ok(foldedDesktopCheck.withCopied.minBtnLeft >= foldedDesktopCheck.withCopied.docksRight - 1, `folded Paste="Copied ✓" must not overflow left onto docks (${JSON.stringify(foldedDesktopCheck.withCopied)})`);
+        assert.ok(foldedDesktopCheck.dawnAccentContrast >= 4.5, `rose-pine-dawn --qs-ephem-accent must meet WCAG AA >= 4.5 (got ${foldedDesktopCheck.dawnAccentContrast.toFixed(2)})`);
+        assert.ok(foldedDesktopCheck.dawnMutedContrast >= 4.5, `rose-pine-dawn --qs-muted must meet WCAG AA >= 4.5 (got ${foldedDesktopCheck.dawnMutedContrast.toFixed(2)})`);
+
+        // (d) Out-of-order slow discovery snapshot returning after + POST must NOT drop the newly created shell!
+        await control({ holdEphemeralDiscoverMs: 260, ephemeralDetachedTtlSeconds: 300 });
+        await page.locator('.persea-quick-shell__tablist button[role="tab"]').nth(1).click();
+        await page.waitForTimeout(30);
+        await page.locator(".persea-quick-shell__btn--new").click();
+        await waitFixture("3rd shell created during slow discovery", (data) => data.ephemeralShells.length === 3, 6000);
+        await page.waitForTimeout(420);
+        assert.equal(
+          await page.locator('.persea-quick-shell__tablist button[role="tab"]').count(),
+          3,
+          "stale discovery snapshot returning after + POST must NOT drop newly created 3rd shell",
+        );
+        await control({ holdEphemeralDiscoverMs: 0 });
+        // Wait for follow-up discovery so detachedTtlSeconds=300 is observed in mark tooltip.
+        await page.waitForFunction(() => /5m/.test(document.querySelector(".persea-quick-shell__mark")?.getAttribute("title") || ""), undefined, { timeout: 5000 });
+        // Scrap 3rd shell and reset TTL back to persistent (0).
+        await control({ ephemeralDetachedTtlSeconds: 0 });
+        await page.locator(".persea-quick-shell__tab-scrap").nth(2).click();
+        await waitFixture("3rd shell scrapped back to 2", (data) => data.ephemeralShells.length === 2, 5000);
+        await page.waitForFunction(() => document.querySelectorAll('.persea-quick-shell__tablist button[role="tab"]').length === 2, undefined, { timeout: 5000 });
+        await page.locator('.persea-quick-shell__tablist button[role="tab"]').nth(1).click();
+
         // Busy per-tab scrap on DORMANT Tab 1 MUST NOT select or open a WebSocket on Tab 1!
         // It outlines Tab 1, keeps Tab 2 selected, and scraps ONLY Tab 1 on confirmation.
         await control({ ephemeralBusyCommand: "vim", ephemeralBusySession: shell1.name });
@@ -4294,6 +4418,52 @@ async function main() {
       assert.ok(landscapeKb.height <= 155, `landscape phone keyboard takeover must shrink below 180px via min-height:0 (${JSON.stringify(landscapeKb)})`);
       assert.equal(landscapeKb.shortAttr, "true", `short landscape drawer must enable data-short=true (${JSON.stringify(landscapeKb)})`);
       assert.ok(landscapeKb.scrollH >= 48, `short landscape drawer must preserve >= 3 terminal rows (${JSON.stringify(landscapeKb)})`);
+
+      // Notched landscape phone (safe-area-inset-right simulated via header right padding):
+      // dynamic --qs-slot-right must keep folded inner toolbar clear of — with zero overlap!
+      await phonePage.evaluate(() => {
+        const hdr = document.querySelector(".persea-quick-shell__header");
+        if (hdr) hdr.style.paddingRight = "36px";
+      });
+      await phonePage.waitForTimeout(120);
+      const notchedLandscape = await phonePage.evaluate(() => {
+        const toolbar = document.querySelector(".persea-quick-shell__pane:not([hidden]) .persea-unified-toolbar");
+        const keep = document.querySelector(".persea-quick-shell__btn--keep");
+        const minBtn = document.querySelector(".persea-quick-shell__btn--minimize");
+        const tr = toolbar.getBoundingClientRect();
+        const kr = keep.getBoundingClientRect();
+        const mr = minBtn.getBoundingClientRect();
+        return {
+          toolbarLeft: Math.round(tr.left),
+          toolbarRight: Math.round(tr.right),
+          keepRight: Math.round(kr.right),
+          minLeft: Math.round(mr.left),
+        };
+      });
+      assert.ok(notchedLandscape.toolbarRight <= notchedLandscape.minLeft + 1, `notched landscape folded toolbar must NOT overlap — (${JSON.stringify(notchedLandscape)})`);
+      assert.ok(notchedLandscape.toolbarLeft >= notchedLandscape.keepRight - 1, `notched landscape folded toolbar must NOT overlap Keep (${JSON.stringify(notchedLandscape)})`);
+      await phonePage.evaluate(() => {
+        const hdr = document.querySelector(".persea-quick-shell__header");
+        if (hdr) hdr.style.paddingRight = "";
+      });
+
+      // Narrow 320px phone: active tab × must stay visible inside viewport without clipping!
+      await phonePage.setViewportSize({ width: 320, height: 568 });
+      await phonePage.evaluate(() => window.__setTestKeyboardInset(0, 0));
+      await phonePage.waitForTimeout(100);
+      const narrow320 = await phonePage.evaluate(() => {
+        const scrap = document.querySelector('.persea-quick-shell__tab-item[data-active="true"] .persea-quick-shell__tab-scrap');
+        const minBtn = document.querySelector(".persea-quick-shell__btn--minimize");
+        const sr = scrap?.getBoundingClientRect();
+        const mr = minBtn?.getBoundingClientRect();
+        return {
+          scrapLeft: sr ? Math.round(sr.left) : -1,
+          scrapRight: sr ? Math.round(sr.right) : -1,
+          scrapWidth: sr ? Math.round(sr.width) : 0,
+          minRight: mr ? Math.round(mr.right) : 999,
+        };
+      });
+      assert.ok(narrow320.scrapWidth >= 24 && narrow320.scrapRight <= 320 && narrow320.minRight <= 321, `320px phone active tab × and — must fit cleanly (${JSON.stringify(narrow320)})`);
 
       // Restore portrait and dismiss keyboard.
       await phonePage.setViewportSize({ width: 375, height: 667 });

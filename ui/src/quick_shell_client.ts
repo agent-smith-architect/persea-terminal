@@ -318,19 +318,21 @@ export async function listEphemeralShells(
 
 /**
  * Evaluates whether a discovery or list response proved healthy server state
- * for (targetRealm, targetServer). Any unreachable realm, missing realm/server
- * entry, or server error fails closed as "error" so a transient fault never
- * falsely proves `session_gone`.
+ * for (targetRealm, targetServer). Any unreachable realm, missing realm entry,
+ * or server error fails closed as "error" so a transient fault never falsely
+ * proves `session_gone`. When the realm itself answered `status: "ok"` and
+ * omitted targetServer, returns "disabled" (ephemeral shells are no longer
+ * enabled for that server, so surviving sessions surfaced on the Dashboard).
  */
 export function ephemeralServerStatus(
   listed: EphemeralDiscoveryResult | EphemeralListResult,
   targetRealm: string,
   targetServer: string,
-): "ok" | "no_server" | "error" {
+): "ok" | "no_server" | "disabled" | "error" {
   const realm = listed.realms.find((r) => r.name === targetRealm);
   if (!realm || realm.status !== "ok") return "error";
   const server = realm.servers.find((s) => s.label === targetServer);
-  if (!server) return "error";
+  if (!server) return "disabled";
   if (server.status === "ok") return "ok";
   if (server.status === "no_server") return "no_server";
   return "error";
@@ -563,11 +565,11 @@ export function syntheticInventoryForEphemeral(
     }
   }
   const targetRealmErr = targetStatus === "error" ? "unavailable" : undefined;
-  ensureServer(targetRealm, targetServer, targetStatus, targetRealmErr);
+  ensureServer(targetRealm, targetServer, targetStatus === "disabled" ? "ok" : targetStatus, targetRealmErr);
 
   for (const shell of listed.shells) {
     const status = ephemeralServerStatus(listed, shell.realm, shell.server);
-    const srv = ensureServer(shell.realm, shell.server, status === "error" ? "ok" : status);
+    const srv = ensureServer(shell.realm, shell.server, status === "error" || status === "disabled" ? "ok" : status);
     const unified: UnifiedSessionProjection = shell.unified ?? Object.freeze({ state: "open", origin: "birth" });
     srv.sessions.push({
       handles: { alias: shell.handle, observe: shell.handle, control: shell.handle },

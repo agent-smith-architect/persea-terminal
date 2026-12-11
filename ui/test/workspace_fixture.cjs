@@ -170,6 +170,8 @@ function startWorkspaceFixture(ui, options = {}) {
     state.ephemeralListFault = false;
     state.ephemeralCreateError = "";
     state.holdEphemeralCreateMs = 0;
+    state.holdEphemeralDiscoverMs = 0;
+    state.ephemeralDetachedTtlSeconds = 0;
     state.ephemeralShells = new Map();
     state.ephemeralCreateLog = [];
     state.ephemeralScrapLog = [];
@@ -343,6 +345,8 @@ function startWorkspaceFixture(ui, options = {}) {
         if (typeof input.ephemeralListFault === "boolean") state.ephemeralListFault = input.ephemeralListFault;
         if (typeof input.ephemeralCreateError === "string") state.ephemeralCreateError = input.ephemeralCreateError;
         if (typeof input.holdEphemeralCreateMs === "number") state.holdEphemeralCreateMs = input.holdEphemeralCreateMs;
+        if (typeof input.holdEphemeralDiscoverMs === "number") state.holdEphemeralDiscoverMs = input.holdEphemeralDiscoverMs;
+        if (typeof input.ephemeralDetachedTtlSeconds === "number") state.ephemeralDetachedTtlSeconds = input.ephemeralDetachedTtlSeconds;
         if (typeof input.ephemeralBusyCommand === "string") {
           const targetSession = typeof input.ephemeralBusySession === "string" ? input.ephemeralBusySession : "";
           for (const s of state.ephemeralShells.values()) {
@@ -1007,19 +1011,23 @@ function startWorkspaceFixture(ui, options = {}) {
           unified: { state: "open", origin: "birth" },
         });
       }
-      response.setHeader("Content-Type", "application/json");
-      response.end(JSON.stringify({
+      const payload = JSON.stringify({
         shells,
         realms: [{
           name: REALM,
           display_name: "Local realm",
           status: "ok",
           servers: state.canCreateEphemeral
-            ? [{ label: SERVER, status: "ok", max_sessions: 4, detached_ttl_seconds: 0 }]
+            ? [{ label: SERVER, status: "ok", max_sessions: 4, detached_ttl_seconds: state.ephemeralDetachedTtlSeconds }]
             : [],
         }],
         image_upload: false,
-      }));
+      });
+      if (discoverOnly && state.holdEphemeralDiscoverMs > 0) {
+        await new Promise((r) => setTimeout(r, state.holdEphemeralDiscoverMs));
+      }
+      response.setHeader("Content-Type", "application/json");
+      response.end(payload);
       return;
     }
     if (request.method === "POST" && url.pathname === "/api/ephemeral-shells") {

@@ -6311,11 +6311,18 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
         : state.minimized && state.live
           ? (count > 1 ? `${count} running` : "Running")
           : "";
+      const persistenceCopy = state.detachedTtlSeconds && state.detachedTtlSeconds > 0
+        ? `auto-cleaned ~${state.detachedTtlSeconds >= 3600 && state.detachedTtlSeconds % 3600 === 0
+          ? `${state.detachedTtlSeconds / 3600}h`
+          : state.detachedTtlSeconds >= 60
+            ? `${Math.round(state.detachedTtlSeconds / 60)}m`
+            : `${state.detachedTtlSeconds}s`} after all tabs detach`
+        : "stays running until scrapped, exited, or kept";
       const tileTitle = state.open
         ? "Quick shell (open)"
         : state.minimized && state.live
-          ? "Resume quick shell \u2014 stays running until scrapped, exited, or kept"
-          : "Open quick shell \u2014 stays running until scrapped, exited, or kept";
+          ? `Resume quick shell \u2014 ${persistenceCopy}`
+          : `Open quick shell \u2014 ${persistenceCopy}`;
       if (labelEl) labelEl.textContent = tileLabel;
       if (reasonEl) reasonEl.textContent = tileReason;
       this.quickShellTile.title = tileTitle;

@@ -350,7 +350,7 @@ export function unifiedBlockedMessage(state: Exclude<UnifiedSessionProjection, {
     case "blocked_multi_pane": return "This session has multiple panes; the unified terminal opens single-pane sessions.";
     case "blocked_multi_window": return "This session has multiple windows; the unified terminal opens single-window sessions.";
     case "blocked_foreign_server": return "This session lives on a server the unified terminal does not observe.";
-    case "slots_exhausted": return "No unified terminal slots remain for this run.";
+    case "slots_exhausted": return "No unified terminal slots remain for this run — close a terminal or scrap an unused Quick Shell first.";
     case "unavailable": return "The unified terminal is unavailable for this session.";
   }
 }
@@ -365,7 +365,7 @@ export function adoptFailureMessage(code: string, status: number): string {
     case "blocked_multi_pane": return "This session has multiple panes; the unified terminal opens single-pane sessions.";
     case "blocked_multi_window": return "This session has multiple windows; the unified terminal opens single-window sessions.";
     case "session_gone": return "This session just ended.";
-    case "slots_exhausted": return "No unified terminal slots remain for this run.";
+    case "slots_exhausted": return "No unified terminal slots remain for this run — close a terminal or scrap an unused Quick Shell first.";
     case "adoption_in_progress": return "This session is already being opened. Try again in a moment.";
     case "adoption_contended": return "The session would not settle for capture. Try again.";
     case "not_permitted": return "This session cannot be opened through the unified terminal.";
