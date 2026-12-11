@@ -972,7 +972,6 @@ body[data-ws-theme="rose-pine-dawn"] .ws-workspace-quick-shell__count {
 .ws-editor__splits { display: grid; gap: .35rem; margin-top: .45rem; }
 .ws-editor__unsplit { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem; color: var(--ws-muted); font-size: .78rem; }
 .ws-editor__status { min-height: 0; margin: 0; color: var(--ws-warn-fg); font-size: .82rem; }
-.ws-editor__status:empty { display: none; }
 .ws-editor__conflict { display: flex; flex-wrap: wrap; align-items: center; gap: .45rem; border-left: 3px solid var(--ws-warn-border); border-radius: .35rem; padding: .45rem .6rem; background: var(--ws-warn-bg); font-size: .8rem; }
 .ws-editor__conflict-msg,
 .ws-editor__failed-msg,
