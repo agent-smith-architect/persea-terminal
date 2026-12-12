@@ -686,7 +686,7 @@ button[data-copy-state="failed"] {
   left: 0;
   box-sizing: border-box;
   overflow: hidden;
-  padding: 0 0.5rem;
+  padding: 0 var(--persea-unified-pad-x, 0.5rem);
   background: var(--persea-terminal-bg, #111318);
 }
 
@@ -700,7 +700,7 @@ button[data-copy-state="failed"] {
   left: 0;
   box-sizing: border-box;
   overflow: hidden;
-  padding: 0 0.5rem;
+  padding: 0 var(--persea-unified-pad-x, 0.5rem);
   background: var(--persea-terminal-bg, #111318);
   color: var(--persea-terminal-fg, #f3f4f6);
   font-kerning: none;
@@ -716,7 +716,7 @@ button[data-copy-state="failed"] {
 .persea-unified-history__links,
 .persea-unified-history__rows {
   position: absolute;
-  inset: 0 0.5rem;
+  inset: 0 var(--persea-unified-pad-x, 0.5rem);
   overflow: hidden;
   pointer-events: none;
 }
@@ -754,7 +754,7 @@ button[data-copy-state="failed"] {
    scroll range. Center's vertical offset is part of the projection's top. */
 .persea-unified-terminal:is([data-terminal-position="top-center"], [data-terminal-position="center"]) .persea-unified-xterm,
 .persea-unified-terminal:is([data-terminal-position="top-center"], [data-terminal-position="center"]) .persea-unified-history {
-  left: calc((100% - var(--persea-unified-grid-width, 100%)) / 2);
+  left: max(0px, calc((100% - var(--persea-unified-grid-width, 100%)) / 2));
 }
 
 /* xterm remains the renderer, but its pinned 6.0.0 custom scrollbar is not an

@@ -15,7 +15,7 @@ import {
 import { readDocumentCapabilities } from "../src/capabilities";
 import type { DashboardInventory } from "../src/dashboard";
 import { clampQuickShellSize, formatDetachedTtl, formatQuickShellTabLabel, parseQuickShellPrefs } from "../src/quick_shell_drawer";
-import { computeNormalLiveTailTop, hasPoisonedDomLetterSpacing } from "../src/unified_terminal_page";
+import { computeHorizontalGridLayout, computeNormalLiveTailTop, hasPoisonedDomLetterSpacing } from "../src/unified_terminal_page";
 
 function fail(message: string): never {
   throw new Error(message);
@@ -305,6 +305,103 @@ equal(
   }),
   80,
   "ultra-short viewport pins cursorTopY so cursor is never scrolled off top",
+);
+
+// 5. Tall TUI agent session (e.g. 63-row pane on phone with input cursor at row 59 and
+//    non-blank input border/status bar on rows 60..62) scrolls all the way to maximumTop.
+equal(
+  computeNormalLiveTailTop({
+    gridOuterHeight: 1024,
+    viewportHeight: 560,
+    hostTopY: 8008,
+    padY: 8,
+    cellHeight: 16,
+    terminalRows: 63,
+    cursorY: 59,
+    lastContentRow: 62,
+    maximumTop: 8464,
+  }),
+  8464,
+  "tall TUI with footer rows below cursor scrolls all the way to maximumTop",
+);
+
+// 6. Hidden hardware cursor (Ink/React TUI painting synthetic cursor while hardware cursor
+//    stays parked at row 0) anchors to the bottom of non-blank content instead of top.
+equal(
+  computeNormalLiveTailTop({
+    gridOuterHeight: 1024,
+    viewportHeight: 560,
+    hostTopY: 8008,
+    padY: 8,
+    cellHeight: 16,
+    terminalRows: 63,
+    cursorY: 0,
+    lastContentRow: 62,
+    cursorHidden: true,
+    maximumTop: 8464,
+  }),
+  8464,
+  "hidden hardware cursor anchors to bottom of live content rather than parked row 0",
+);
+
+// 7. Partial TUI content (cursor at row 12, footer at row 15, rows 16..62 blank) reveals
+//    both cursor and footer without scrolling into blank trailing rows.
+equal(
+  computeNormalLiveTailTop({
+    gridOuterHeight: 1024,
+    viewportHeight: 200,
+    hostTopY: 8,
+    padY: 8,
+    cellHeight: 16,
+    terminalRows: 63,
+    cursorY: 12,
+    lastContentRow: 15,
+    maximumTop: 824,
+  }),
+  72,
+  "partial TUI content reveals footer rows below cursor without scrolling into trailing blanks",
+);
+
+// 8. Visible cursor near top with full content below keeps visible cursor in view at top.
+equal(
+  computeNormalLiveTailTop({
+    gridOuterHeight: 1024,
+    viewportHeight: 200,
+    hostTopY: 8,
+    padY: 8,
+    cellHeight: 16,
+    terminalRows: 63,
+    cursorY: 2,
+    lastContentRow: 62,
+    cursorHidden: false,
+    maximumTop: 824,
+  }),
+  32,
+  "visible cursor near top stays in view while showing full viewport of content below",
+);
+
+// Tight horizontal bounds layout: keep 8px padding when room exists, compress
+// side padding down to 0px when content fits inside viewportInnerWidth (avoiding
+// phantom horizontal scrollbars), and keep full 8px padding only on true overflow.
+equal(
+  computeHorizontalGridLayout({ contentWidth: 360.2, viewportInnerWidth: 390, basePadX: 8 }),
+  { padX: 8, hostWidth: 377, overflows: false },
+  "wide room preserves full 8px side padding without overflow",
+);
+equal(
+  computeHorizontalGridLayout({ contentWidth: 382.4, viewportInnerWidth: 389.6, basePadX: 8 }),
+  { padX: 3, hostWidth: 389, overflows: false },
+  "tight fit compresses side padding to eliminate phantom horizontal scrollbar",
+);
+equal(
+  computeHorizontalGridLayout({ contentWidth: 374.1, viewportInnerWidth: 375, basePadX: 8 }),
+  { padX: 0, hostWidth: 375, overflows: false },
+  "exact-edge fit compresses side padding to 0px with zero horizontal overflow",
+);
+equal(
+  computeHorizontalGridLayout({ contentWidth: 375.1, viewportInnerWidth: 375, basePadX: 8 }),
+  { padX: 8, hostWidth: 392, overflows: true },
+  "true content overflow preserves full 8px side padding and reports overflow",
 );
 
 // Multi-realm & busy tab label formatting.

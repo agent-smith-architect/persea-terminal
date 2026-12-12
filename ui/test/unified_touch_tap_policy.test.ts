@@ -70,7 +70,6 @@ const basePhoneLive: TouchKeyboardTapInput = {
   isTouchPointer: true,
   keyboardOpen: false,
   mouseTrackingActive: false,
-  followingTail: true,
   isLiveCell: true,
   clientY: 160,
   liveTop: 50,
@@ -94,9 +93,95 @@ assert.equal(
   false,
 );
 
-// Reading scrollback history never summons keyboard on single tap.
-assert.equal(shouldTouchTapSummonKeyboard({ ...basePhoneLive, followingTail: false, clientY: 710 }), false);
+// Reading scrollback history never summons keyboard on single tap (or double tap on history).
 assert.equal(shouldTouchTapSummonKeyboard({ ...basePhoneLive, isLiveCell: false, clientY: 710 }), false);
+assert.equal(shouldTouchTapSummonKeyboard({ ...basePhoneLive, isLiveCell: false, clientY: 710, isDoubleTap: true }), false);
+
+// Scrolled up so only top few read-only rows of a tall live screen peek out at bottom of viewport:
+// must NOT fail open or treat peeking rows as the bottom prompt strip.
+assert.equal(
+  shouldTouchTapSummonKeyboard({
+    ...basePhoneLive,
+    isLiveCell: true,
+    liveTop: 600,
+    liveBottom: 1200,
+    viewportHeight: 620,
+    cursorClientY: 1150,
+    clientY: 625,
+  }),
+  false,
+);
+
+// Slightly scrolled up while the live input box / cursor row IS still visible on screen:
+// tapping directly on the visible input zone summons the keyboard!
+assert.equal(
+  shouldTouchTapSummonKeyboard({
+    ...basePhoneLive,
+    isLiveCell: true,
+    viewportHeight: 700,
+    clientY: 710,
+  }),
+  true,
+);
+
+// Double-tap anywhere on visible live output still works even when scrolled up.
+assert.equal(
+  shouldTouchTapSummonKeyboard({
+    ...basePhoneLive,
+    isLiveCell: true,
+    clientY: 120,
+    isDoubleTap: true,
+  }),
+  true,
+);
+
+// Blank area below live content (e.g. after `clear` or fresh session with prompt near top):
+// tapping anywhere below the live content bottom summons keyboard (Probe A & Probe E).
+assert.equal(
+  shouldTouchTapSummonKeyboard({
+    ...basePhoneLive,
+    liveTop: 50,
+    liveBottom: 158, // 6 rows of content on a 60-row grid
+    viewportHeight: 620,
+    cursorClientY: 60,
+    clientY: 500, // blank area near bottom of phone viewport
+  }),
+  true,
+);
+
+// Fresh agent layout near top/mid screen with hidden cursor (input row above content bottom):
+// tapping the input row summons keyboard, while tapping read-only banner at row 0 stays suppressed.
+assert.equal(
+  shouldTouchTapSummonKeyboard({
+    ...basePhoneLive,
+    liveTop: 50,
+    liveBottom: 410, // 20 rows of live content
+    viewportHeight: 620,
+    cursorClientY: undefined,
+    clientY: 330, // input row ~4.4 rows above content bottom
+  }),
+  true,
+);
+assert.equal(
+  shouldTouchTapSummonKeyboard({
+    ...basePhoneLive,
+    liveTop: 50,
+    liveBottom: 410,
+    viewportHeight: 620,
+    cursorClientY: undefined,
+    clientY: 86, // read-only row 2 with hidden cursor (Probe C)
+  }),
+  false,
+);
+
+// Bottom-edge forgiveness: tapping below the last row of the live screen summons keyboard.
+assert.equal(
+  shouldTouchTapSummonKeyboard({
+    ...basePhoneLive,
+    clientY: 760,
+  }),
+  true,
+);
 
 // Upper/middle read-only output on live screen does NOT summon keyboard on single tap.
 assert.equal(shouldTouchTapSummonKeyboard({ ...basePhoneLive, clientY: 120 }), false);

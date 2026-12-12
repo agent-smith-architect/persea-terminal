@@ -28,20 +28,20 @@ export type TouchRect = Readonly<{
 export type TouchKeyboardTapInput = Readonly<{
   /** True when the tap originated from a touch pointer (not mouse/pen). */
   isTouchPointer: boolean;
-  /** True when the software keyboard is open or a text input / terminal helper is already focused. */
+  /** True when the software keyboard is currently open. */
   keyboardOpen: boolean;
   /** True when the terminal currently has active mouse reporting (X10/VT200/drag/any). */
   mouseTrackingActive: boolean;
-  /** True when the viewport is pinned to live tail output (not scrolled up in history). */
-  followingTail: boolean;
   /** True when the tapped point maps to the live screen rather than scrollback history. */
   isLiveCell: boolean;
   /** Tap Y coordinate in viewport client pixels. */
   clientY: number;
-  /** Top edge of the visible live terminal screen in client pixels. */
+  /** Top edge of the live terminal screen in client pixels. */
   liveTop: number;
-  /** Bottom edge of the visible live terminal screen in client pixels. */
+  /** Bottom edge of the live terminal content in client pixels (clamped to screen bottom, not pulled up when scrolled). */
   liveBottom: number;
+  /** Viewport height in client pixels (caps input-zone sizing on tall grids without shrinking when scrolled). */
+  viewportHeight?: number;
   /** Rendered cell height in client pixels (including any local zoom). */
   cellHeight: number;
   /** Vertical center of the live terminal cursor row in client pixels, if available. */
@@ -108,17 +108,20 @@ export function isDoubleTapWindow(
 export function shouldTouchTapSummonKeyboard(input: TouchKeyboardTapInput): boolean {
   if (!input.isTouchPointer) return true;
   if (input.keyboardOpen) return true;
-  if (input.mouseTrackingActive && input.isLiveCell) return true;
-  if (!input.followingTail || !input.isLiveCell) return false;
+  if (!input.isLiveCell) return false;
+  if (input.mouseTrackingActive) return true;
   if (input.isDoubleTap) return true;
 
-  const liveHeight = Math.max(0, input.liveBottom - input.liveTop);
+  const screenHeight = Math.max(0, input.liveBottom - input.liveTop);
+  const bandHeight = input.viewportHeight !== undefined && Number.isFinite(input.viewportHeight) && input.viewportHeight > 0
+    ? (screenHeight > 0 ? Math.min(screenHeight, input.viewportHeight) : input.viewportHeight)
+    : screenHeight;
   const cellH = Number.isFinite(input.cellHeight) && input.cellHeight > 0 ? input.cellHeight : 16;
-  // Fail open if geometry is unavailable or the visible live area is ultra-compact (<= 5 rows),
-  // where essentially the whole live band is the prompt/input zone.
-  if (liveHeight <= 0 || liveHeight <= cellH * 5) return true;
+  // Fail open if geometry is unavailable or the terminal surface itself is ultra-compact
+  // (<= 5 rows), where essentially the whole live band is the prompt/input zone.
+  if (bandHeight <= 0 || bandHeight <= cellH * 5) return true;
 
-  const cursorBandHalf = Math.min(liveHeight * 0.22, Math.max(48, cellH * 3));
+  const cursorBandHalf = Math.min(bandHeight * 0.25, Math.max(56, cellH * 3.5));
   if (
     input.cursorClientY !== undefined
     && Number.isFinite(input.cursorClientY)
@@ -127,8 +130,8 @@ export function shouldTouchTapSummonKeyboard(input: TouchKeyboardTapInput): bool
     return true;
   }
 
-  const bottomStripHeight = Math.min(liveHeight * 0.35, Math.max(88, liveHeight * 0.25, cellH * 4));
-  if (input.clientY >= input.liveBottom - bottomStripHeight && input.clientY <= input.liveBottom + cellH) {
+  const bottomStripHeight = Math.min(bandHeight * 0.38, Math.max(108, bandHeight * 0.28, cellH * 5));
+  if (input.clientY >= input.liveBottom - bottomStripHeight) {
     return true;
   }
 
