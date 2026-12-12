@@ -48,6 +48,8 @@ export type TouchKeyboardTapInput = Readonly<{
   cursorClientY?: number;
   /** True when this tap completes a quick double-tap after a suppressed tap on the live screen. */
   isDoubleTap: boolean;
+  /** True when a real user scroll occurred just before/during this tap (fling arrest). */
+  recentScroll?: boolean;
 }>;
 
 export const TOUCH_DOUBLE_TAP_WINDOW_MS = 400;
@@ -111,6 +113,7 @@ export function shouldTouchTapSummonKeyboard(input: TouchKeyboardTapInput): bool
   if (!input.isLiveCell) return false;
   if (input.mouseTrackingActive) return true;
   if (input.isDoubleTap) return true;
+  if (input.recentScroll) return false;
 
   const screenHeight = Math.max(0, input.liveBottom - input.liveTop);
   const bandHeight = input.viewportHeight !== undefined && Number.isFinite(input.viewportHeight) && input.viewportHeight > 0

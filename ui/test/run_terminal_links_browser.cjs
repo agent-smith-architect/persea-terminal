@@ -1425,6 +1425,66 @@ async function tallAgentMobileTapAndTailCase(browser, fixture, api, control) {
       `${ENGINE} tall-agent horizontal: fitting terminal grid must not trigger phantom horizontal scrollbar`,
       { tightViewportW, screenWidth, horizMetrics },
     );
+    check(
+      horizMetrics.padLeft >= 0 && horizMetrics.padLeft < 8,
+      `${ENGINE} tall-agent horizontal: tight fit should compress horizontal padding below 8px`,
+      { tightViewportW, screenWidth, horizMetrics },
+    );
+
+    // 10b. Reader Split padding alignment: opening Reader Split while horizontal padding is
+    //      compressed must carry the same --persea-unified-pad-x onto the Reader backdrop so
+    //      the final columns are never clipped by stale 8px fallback padding.
+    await page.locator(".persea-unified-quick-actions").click();
+    await page.locator(".persea-unified-sheet__tile", { hasText: "Reader split" }).click();
+    await page.locator(".persea-unified-reader").waitFor({ state: "visible" });
+    await delay(100);
+    const readerAlign = await page.evaluate(() => {
+      const readerHistory = document.querySelector(".persea-unified-reader .persea-unified-history");
+      const readerRows = document.querySelector(".persea-unified-reader .persea-unified-history__rows");
+      const screen = document.querySelector(".xterm-screen");
+      const style = readerHistory ? getComputedStyle(readerHistory) : null;
+      return {
+        readerPadLeft: style ? Number.parseFloat(style.paddingLeft) : -1,
+        readerRowsWidth: readerRows ? readerRows.getBoundingClientRect().width : 0,
+        screenWidth: screen ? screen.getBoundingClientRect().width : 0,
+      };
+    });
+    check(
+      readerAlign.readerPadLeft === horizMetrics.padLeft
+      && readerAlign.readerRowsWidth >= readerAlign.screenWidth - 1.5,
+      `${ENGINE} tall-agent reader alignment: Reader Split must inherit compressed padX without clipping final columns`,
+      { horizMetrics, readerAlign },
+    );
+    await page.locator(".persea-unified-reader__close").click();
+    await page.locator(".persea-unified-reader").waitFor({ state: "hidden" });
+
+    // 10c. CSS zoom equal-extent horizontal bounds: at zoom=1.1 where screen and viewport
+    //      measure identical quantized widths, independent floor/ceil rounding must not
+    //      create phantom horizontal overflow.
+    const exactZoomW = Math.ceil(screenWidth * 1.1);
+    await page.setViewportSize({ width: exactZoomW, height: 664 });
+    await page.evaluate(() => { document.documentElement.style.zoom = "1.1"; });
+    await delay(180);
+    const zoomHoriz = await page.evaluate(() => {
+      const scroller = document.querySelector(".persea-unified-scroll");
+      const screen = document.querySelector(".xterm-screen");
+      const sr = scroller?.getBoundingClientRect();
+      const xr = screen?.getBoundingClientRect();
+      return {
+        clientWidth: scroller ? scroller.clientWidth : 0,
+        scrollWidth: scroller ? scroller.scrollWidth : 0,
+        scrollerRectW: sr ? sr.width : 0,
+        screenRectW: xr ? xr.width : 0,
+      };
+    });
+    await page.evaluate(() => { document.documentElement.style.zoom = ""; });
+    await page.setViewportSize({ width: 390, height: 664 });
+    await delay(120);
+    check(
+      zoomHoriz.scrollWidth <= zoomHoriz.clientWidth,
+      `${ENGINE} tall-agent CSS zoom horizontal: equal zoomed extents must not trigger phantom horizontal scroll`,
+      zoomHoriz,
+    );
 
     // 11. Backlog scroll-up preservation: if the operator scrolls up while history backlog is
     //     streaming before MODE grant, releasing MODE must preserve their scrolled-up position.
@@ -1476,6 +1536,328 @@ async function tallAgentMobileTapAndTailCase(browser, fixture, api, control) {
   }
 }
 
+async function hardeningRegressionsCase(browser, fixture, api, control, snapshot) {
+  const cols = 64;
+  const rows = 60;
+  await control({
+    reset: true,
+    adopted: true,
+    sessionState: "open",
+    geometryA: { columns: cols, rows },
+    filePreviewUrl: `${fixture.origin}/__fixture/file-preview`,
+    fileBrowserRealms: "local",
+    panePathA: "/srv/workspace",
+    fileStatEntries: { "/srv/workspace": "dir", "/srv/workspace/src/app.ts": "file" },
+  });
+  const context = await browser.newContext({
+    viewport: { width: 390, height: 664 },
+    isMobile: true,
+    hasTouch: true,
+    deviceScaleFactor: 2,
+    ignoreHTTPSErrors: true,
+  });
+  const page = await context.newPage();
+  watch(page, `hardening-regressions-${ENGINE}`);
+  try {
+    await page.addInitScript((scope) => {
+      try {
+        window.localStorage.setItem("persea-terminal.font.sessions.v1", JSON.stringify([[scope, 14]]));
+      } catch { /* ignore */ }
+      const real = window.visualViewport;
+      if (real) {
+        let inset = 0;
+        const view = {
+          get width() { return real.width; },
+          get height() { return Math.max(0, real.height - inset); },
+          get offsetLeft() { return real.offsetLeft; },
+          get offsetTop() { return real.offsetTop; },
+          get pageLeft() { return real.pageLeft; },
+          get pageTop() { return real.pageTop; },
+          get scale() { return real.scale; },
+          addEventListener: (t, l, o) => real.addEventListener(t, l, o),
+          removeEventListener: (t, l, o) => real.removeEventListener(t, l, o),
+          dispatchEvent: (e) => real.dispatchEvent(e),
+        };
+        Object.defineProperty(window, "visualViewport", { configurable: true, get: () => view });
+        window.__setTestKeyboardInset = (px) => {
+          inset = Math.max(0, Number(px) || 0);
+          real.dispatchEvent(new Event("resize"));
+          window.dispatchEvent(new Event("resize"));
+          return view.height;
+        };
+      }
+    }, fixture.draftScope);
+
+    // Open through Dashboard so the session arrives with verified identity and pane_path.
+    await page.goto(`${fixture.origin}/`);
+    const openBtn = page.locator(".session-open-action").first();
+    await openBtn.waitFor({ state: "visible" });
+    await openBtn.click();
+    await page.waitForFunction(() => document.querySelector(".xterm-rows")?.textContent?.includes("fixture-live"));
+
+    // 1. P1 #5: Hidden cursor parked BELOW populated content (18 populated rows, cursor at row 60)
+    //    must keep populated rows 0..17 visible rather than scrolling down into blank rows.
+    const partialLines = Array.from({ length: 18 }, (_, i) => `hidden-below-row-${String(i + 1).padStart(2, "0")}`);
+    await control({ writeLive: `\u001b[2J\u001b[H${partialLines.join("\r\n")}\u001b[?25l\u001b[60;1H` });
+    await page.waitForFunction(() => (document.querySelector(".xterm-rows")?.textContent || "").includes("hidden-below-row-18"));
+    await delay(140);
+    const hiddenBelow = await page.evaluate(() => {
+      const scroller = document.querySelector(".persea-unified-scroll");
+      const sr = scroller?.getBoundingClientRect();
+      const rowsEls = [...document.querySelectorAll(".xterm-rows > div")];
+      const r1 = rowsEls.find((r) => (r.textContent || "").includes("hidden-below-row-01"))?.getBoundingClientRect();
+      const r18 = rowsEls.find((r) => (r.textContent || "").includes("hidden-below-row-18"))?.getBoundingClientRect();
+      return {
+        scrollTop: scroller ? Math.round(scroller.scrollTop) : -1,
+        r1Visible: Boolean(sr && r1 && r1.top >= sr.top - 2 && r1.bottom <= sr.bottom + 2),
+        r18Visible: Boolean(sr && r18 && r18.top >= sr.top - 2 && r18.bottom <= sr.bottom + 2),
+      };
+    });
+    check(
+      hiddenBelow.r1Visible && hiddenBelow.r18Visible,
+      `${ENGINE} hardening P1#5: hidden cursor parked at row 60 must not scroll past 18 populated rows into blank tail`,
+      hiddenBelow,
+    );
+
+    // 2. P2 #16: CSI ? 25 l followed by ESC c (RIS) leaves cursor hidden in xterm 6.0.0;
+    //    tracker must NOT flip cursor visibility back to true and misclassify row 2 as an input zone.
+    const risLines = Array.from({ length: 24 }, (_, i) => `ris-row-${String(i + 1).padStart(2, "0")}`);
+    await control({ writeLive: `\u001b[?25l\u001bc${risLines.join("\r\n")}\u001b[1;1H` });
+    await page.waitForFunction(() => (document.querySelector(".xterm-rows")?.textContent || "").includes("ris-row-24"));
+    await delay(270);
+    await page.evaluate(() => {
+      if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+    });
+    const risRow3Pt = await page.evaluate(() => {
+      const el = [...document.querySelectorAll(".xterm-rows > div")].find((r) => (r.textContent || "").includes("ris-row-03"));
+      const r = el?.getBoundingClientRect();
+      return r ? { x: r.left + 60, y: r.top + r.height / 2 } : null;
+    });
+    check(risRow3Pt, `${ENGINE} hardening P2#16: missing ris-row-03 coords`);
+    await page.touchscreen.tap(risRow3Pt.x, risRow3Pt.y);
+    await delay(80);
+    const risFocused = await page.evaluate(() => Boolean(document.activeElement?.classList.contains("xterm-helper-textarea")));
+    check(!risFocused, `${ENGINE} hardening P2#16: ESC c after CSI ?25l must preserve hidden cursor state`);
+    await control({ writeLive: "\u001b[?25h" });
+
+    // Populate scrollback + full 60-row screen with prompt containing a valid relative path `src/app.ts:2`.
+    const histLines = Array.from({ length: 80 }, (_, i) => `hardening-hist-${String(i + 1).padStart(3, "0")}`);
+    const bodyLines = Array.from({ length: rows - 3 }, (_, i) => `hardening-body-${String(i + 1).padStart(2, "0")}`);
+    bodyLines.push(
+      "plain-live-mouse-target-row",
+      "> edit src/app.ts:2 now",
+      "  status: ready",
+    );
+    await control({ writeLive: `\u001b[2J\u001b[H${histLines.join("\r\n")}\r\n${bodyLines.join("\r\n")}\u001b[59;4H` });
+    await page.waitForFunction(() => (document.querySelector(".xterm-rows")?.textContent || "").includes("src/app.ts:2"));
+    await delay(140);
+
+    // 3. P1 #4: Under DECSET 1000+1006, scrolling 24px and tapping 45ms later (inside 250ms fling window)
+    //    must STILL deliver SGR mouse press/release bytes to the TUI!
+    await control({ writeLive: "\u001b[?1000h\u001b[?1006h" });
+    await delay(60);
+    await page.evaluate(() => {
+      const scroller = document.querySelector(".persea-unified-scroll");
+      if (scroller) scroller.scrollTop = Math.max(0, scroller.scrollTop - 24);
+    });
+    await delay(45);
+    const mousePt = await page.evaluate(() => {
+      const el = [...document.querySelectorAll(".xterm-rows > div")].find((r) => (r.textContent || "").includes("plain-live-mouse-target-row"));
+      const r = el?.getBoundingClientRect();
+      return r ? { x: r.left + 40, y: r.top + r.height / 2 } : null;
+    });
+    check(mousePt, `${ENGINE} hardening P1#4: missing mouse target row`);
+    const inputsBeforeMouse = (await snapshot()).attachments.at(-1).inputs.length;
+    await page.touchscreen.tap(mousePt.x, mousePt.y);
+    await eventually(async () => {
+      const sent = (await snapshot()).attachments.at(-1).inputs.slice(inputsBeforeMouse).join("");
+      check(sent.includes("\u001b[<0;"), `${ENGINE} hardening P1#4: 250ms fling guard must not swallow live SGR mouse clicks`, { sent });
+    });
+    await control({ writeLive: "\u001b[?1000l\u001b[?1006l" });
+    await delay(60);
+    await page.evaluate(() => {
+      const scroller = document.querySelector(".persea-unified-scroll");
+      if (scroller) scroller.scrollTop = scroller.scrollHeight;
+    });
+    await delay(270);
+
+    // 4. P2 #12: Rapid taps spaced 300ms apart after keyboard dismissal must NOT push out
+    //    the 800ms stale-focus recovery window indefinitely.
+    const promptPt = await page.evaluate(() => {
+      const el = [...document.querySelectorAll(".xterm-rows > div")].find((r) => (r.textContent || "").includes("plain-live-mouse-target-row"));
+      const r = el?.getBoundingClientRect();
+      return r ? { x: r.left + 40, y: r.top + r.height / 2 } : null;
+    });
+    check(promptPt, `${ENGINE} hardening P2#12: missing prompt point`);
+    await page.evaluate(() => {
+      if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+    });
+    await page.touchscreen.tap(promptPt.x, promptPt.y);
+    await eventually(async () => {
+      const f = await page.evaluate(() => Boolean(document.activeElement?.classList.contains("xterm-helper-textarea")));
+      check(f, `${ENGINE} hardening P2#12: initial summon failed`);
+    });
+    await page.evaluate(() => { window.__setTestKeyboardInset?.(280); });
+    await delay(50);
+    await page.evaluate(() => {
+      window.__setTestKeyboardInset?.(0);
+      const ta = document.querySelector(".xterm-helper-textarea");
+      window.__p212Events = [];
+      if (ta) {
+        ta.addEventListener("blur", () => window.__p212Events.push("blur"));
+        ta.addEventListener("focus", () => window.__p212Events.push("focus"));
+      }
+    });
+    // Two throttled taps inside 800ms window (~250ms and ~500ms since initial summon).
+    await delay(250);
+    await page.touchscreen.tap(promptPt.x, promptPt.y);
+    await delay(250);
+    await page.touchscreen.tap(promptPt.x, promptPt.y);
+    await delay(50);
+    const earlyEvents = await page.evaluate(() => window.__p212Events || []);
+    check(earlyEvents.length === 0, `${ENGINE} hardening P2#12: taps within 800ms must stay debounced`, earlyEvents);
+    // One more 350ms wait puts elapsed > 900ms since initial summon (only 400ms since last throttled tap!):
+    // recovery MUST fire now instead of being indefinitely postponed!
+    await delay(350);
+    await page.touchscreen.tap(promptPt.x, promptPt.y);
+    await eventually(async () => {
+      const ev = await page.evaluate(() => ({
+        events: window.__p212Events || [],
+        focused: Boolean(document.activeElement?.classList.contains("xterm-helper-textarea")),
+      }));
+      check(
+        ev.focused && ev.events.includes("blur") && ev.events.includes("focus"),
+        `${ENGINE} hardening P2#12: throttled taps must not postpone 800ms stale-focus recovery indefinitely`,
+        ev,
+      );
+    });
+
+    // 5. P2 #13: (a) Horizontal scroll updates fling suppression; (b) scroll arriving while a
+    //    touch is held down suppresses release focus instead of leaking compat mousedown.
+    await page.evaluate(() => {
+      if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+      const scroller = document.querySelector(".persea-unified-scroll");
+      if (scroller && scroller.scrollWidth > scroller.clientWidth + 10) {
+        scroller.scrollLeft = 18;
+      }
+    });
+    await delay(40);
+    const canHorizScroll = await page.evaluate(() => {
+      const s = document.querySelector(".persea-unified-scroll");
+      return Boolean(s && s.scrollLeft >= 10);
+    });
+    if (canHorizScroll) {
+      await page.touchscreen.tap(promptPt.x, promptPt.y);
+      await delay(60);
+      const focusedAfterHorizScroll = await page.evaluate(() => Boolean(document.activeElement?.classList.contains("xterm-helper-textarea")));
+      check(!focusedAfterHorizScroll, `${ENGINE} hardening P2#13: horizontal scroll must engage 250ms fling suppression`);
+      await page.evaluate(() => {
+        const s = document.querySelector(".persea-unified-scroll");
+        if (s) s.scrollLeft = 0;
+      });
+    }
+    await delay(270);
+    if (ENGINE === "chromium") {
+      await page.evaluate(() => {
+        if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+      });
+      const cdp = await context.newCDPSession(page);
+      await cdp.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x: promptPt.x, y: promptPt.y, radiusX: 1, radiusY: 1, force: 1 }] });
+      await delay(20);
+      await page.evaluate(() => {
+        const s = document.querySelector(".persea-unified-scroll");
+        if (s) s.scrollTop = Math.max(0, s.scrollTop - 6);
+      });
+      await delay(20);
+      await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+      await delay(100);
+      const focusedAfterHeldScroll = await page.evaluate(() => Boolean(document.activeElement?.classList.contains("xterm-helper-textarea")));
+      check(!focusedAfterHeldScroll, `${ENGINE} hardening P2#13: scroll during a held touch must suppress release focus`);
+      await page.evaluate(() => {
+        const s = document.querySelector(".persea-unified-scroll");
+        if (s) s.scrollTop = s.scrollHeight;
+      });
+      await delay(270);
+    }
+
+    // 6. P2 #15: Overlapping font update + immediate user scroll preserves newer reading position.
+    await page.locator(".persea-unified-quick-actions").click();
+    await page.locator(".persea-unified-sheet").waitFor({ state: "visible" });
+    await page.evaluate(() => {
+      const btn = [...document.querySelectorAll(".persea-unified-sheet button")].find((b) => (b.textContent || "").trim() === "A+");
+      const scroller = document.querySelector(".persea-unified-scroll");
+      if (btn) btn.click();
+      if (scroller) scroller.scrollTop = 160;
+    });
+    await delay(180);
+    const afterFontScroll = await page.evaluate(() => {
+      const scroller = document.querySelector(".persea-unified-scroll");
+      const maxTop = scroller ? Math.max(0, scroller.scrollHeight - scroller.clientHeight) : 0;
+      return { scrollTop: scroller ? Math.round(scroller.scrollTop) : -1, maxTop: Math.round(maxTop) };
+    });
+    check(
+      afterFontScroll.scrollTop < afterFontScroll.maxTop - 200 && Math.abs(afterFontScroll.scrollTop - 160) <= 90,
+      `${ENGINE} hardening P2#15: immediate user scroll after font update must not snap back to tail`,
+      afterFontScroll,
+    );
+    // Restore 14px font, close sheet, and scroll back to tail.
+    await page.evaluate(() => {
+      const btn = [...document.querySelectorAll(".persea-unified-sheet button")].find((b) => (b.textContent || "").trim() === "A-");
+      if (btn) btn.click();
+    });
+    await page.keyboard.press("Escape");
+    await page.evaluate(() => {
+      const scroller = document.querySelector(".persea-unified-scroll");
+      if (scroller) scroller.scrollTop = scroller.scrollHeight;
+    });
+    await delay(270);
+
+    // 7. P1 #2: Valid relative file link near prompt remains reachable after >3s pane-path aging.
+    //    Wait past PANE_PATH_ACTIVATION_MAX_AGE_MS (3000ms), then tap `src/app.ts:2`:
+    //    first tap warms background pane-path + /api/files/stat while summoning keyboard;
+    //    subsequent tap opens the action pill cleanly!
+    await delay(3_150);
+    const statBefore = (await snapshot()).counters.fileStat || 0;
+    const relPt = await page.evaluate(() => {
+      const el = [...document.querySelectorAll(".xterm-rows > div")].find((r) => (r.textContent || "").includes("src/app.ts:2"));
+      if (!el) return null;
+      const text = el.textContent || "";
+      const idx = text.indexOf("src/app.ts:2");
+      const r = el.getBoundingClientRect();
+      const colW = r.width / 64;
+      return { x: r.left + (idx + 5) * colW, y: r.top + r.height / 2 };
+    });
+    check(relPt, `${ENGINE} hardening P1#2: missing relative file link coords`);
+    await page.evaluate(() => {
+      if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+    });
+    await page.touchscreen.tap(relPt.x, relPt.y);
+    await eventually(async () => {
+      const statNow = (await snapshot()).counters.fileStat || 0;
+      check(statNow > statBefore, `${ENGINE} hardening P1#2: tapping aged relative link near prompt must initiate background stat verification`, { statBefore, statNow });
+    });
+    await delay(120);
+    await page.evaluate(() => {
+      if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+    });
+    await page.touchscreen.tap(relPt.x, relPt.y);
+    await page.locator(".persea-unified-link-pill").waitFor({ state: "visible", timeout: 2_500 });
+    const pillUrl = await page.locator(".persea-unified-link-pill__url").textContent();
+    check(
+      (pillUrl || "").includes("src/app.ts"),
+      `${ENGINE} hardening P1#2: subsequent tap on warmed relative link near prompt must open action pill`,
+      { pillUrl },
+    );
+    await page.locator(".persea-unified-link-pill__dismiss").click();
+    await page.locator(".persea-unified-link-pill").waitFor({ state: "hidden" });
+
+    checkConsole(`hardening-regressions ${ENGINE}`);
+    console.log(`terminal links ${ENGINE}: hardening-regressions PASS`);
+  } finally {
+    await context.close();
+  }
+}
+
 async function main() {
   const fixture = await startFixture(UI, { tls: true });
   const browser = await launch();
@@ -1491,6 +1873,7 @@ async function main() {
       await fileLinksCase(browser, fixture, api, control);
       await touchFlowCase(browser, fixture, api, control, snapshot);
       await tallAgentMobileTapAndTailCase(browser, fixture, api, control);
+      await hardeningRegressionsCase(browser, fixture, api, control, snapshot);
       console.log(`TERMINAL_LINKS_BROWSER_PASS engine=${ENGINE}`);
     } finally {
       await api.dispose();

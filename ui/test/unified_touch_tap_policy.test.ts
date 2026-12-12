@@ -216,4 +216,32 @@ assert.equal(
   true,
 );
 
+// Fling-arrest recentScroll suppresses normal prompt keyboard summon, but MUST NOT swallow
+// live TUI mouse-tracking clicks, explicit double-taps, or already-open keyboard taps.
+assert.equal(
+  shouldTouchTapSummonKeyboard({ ...basePhoneLive, clientY: 710, recentScroll: true }),
+  false,
+  "recentScroll suppresses ordinary prompt-zone tap to avoid popping keyboard on fling arrest",
+);
+assert.equal(
+  shouldTouchTapSummonKeyboard({ ...basePhoneLive, mouseTrackingActive: true, clientY: 160, recentScroll: true }),
+  true,
+  "recentScroll must NOT swallow live SGR mouse-tracking TUI clicks",
+);
+assert.equal(
+  shouldTouchTapSummonKeyboard({ ...basePhoneLive, mouseTrackingActive: true, isLiveCell: false, clientY: 160, recentScroll: true }),
+  false,
+  "mouseTrackingActive on scrollback history remains read-only even with recentScroll",
+);
+assert.equal(
+  shouldTouchTapSummonKeyboard({ ...basePhoneLive, clientY: 120, isDoubleTap: true, recentScroll: true }),
+  true,
+  "double-tap escape hatch still works during recentScroll",
+);
+assert.equal(
+  shouldTouchTapSummonKeyboard({ ...basePhoneLive, keyboardOpen: true, clientY: 160, recentScroll: true }),
+  true,
+  "taps while keyboard is already open still pass through during recentScroll",
+);
+
 console.log("unified_touch_tap_policy unit tests: PASS");
