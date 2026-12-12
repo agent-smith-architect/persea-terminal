@@ -32,6 +32,7 @@ async function main() {
       const recent = page.locator('.dashboard-recent-rows .session-card');
       await page.waitForFunction(() => document.querySelectorAll('.dashboard-content .session-card').length === 6);
       assert(await recent.count() === 3, `${shape.name}: Recent must show three rows per page by default`);
+      assert(await page.locator('.dashboard-recent-rows .session-recreated-badge:visible').count() === 0, `${shape.name}: exact recent sessions must not show Recreated badge`);
       const titles = await recent.locator('.session-name').allTextContents();
       assert(titles.join(',') === 'Build,Shell,Tasks', `${shape.name}: Recent page 1 order or alias titles changed: ${titles}`);
       assert(await recent.first().locator('.session-open-action').evaluate(el => document.activeElement === el), `${shape.name}: resume launch did not focus the first Recent Open action`);
@@ -184,6 +185,47 @@ async function main() {
       await page.getByRole('button', { name: 'Refresh sessions', exact: true }).click();
       await page.waitForFunction(() => document.querySelector('.dashboard-recent-rows .session-name')?.textContent === 'tm2');
       assert(await recent.count() === 3, `${shape.name}: restart lost uniquely named Recent sessions`);
+      assert(await page.locator('.dashboard-recent-rows .session-recreated-badge:visible').count() === 3, `${shape.name}: restarted Recent sessions must display Recreated badges`);
+
+      if (shape.name === 'desktop') {
+        phase = `${shape.name}:search-keyboard-nav`;
+        const search = page.locator('.dashboard-search-input');
+        await search.focus();
+        await page.keyboard.press('ArrowDown');
+        const firstActive = await page.evaluate(() => {
+          const input = document.querySelector('.dashboard-search-input');
+          const active = document.querySelector('.dashboard-content .session-card[data-keyboard-active="true"]');
+          return { activeId: active?.id ?? '', descendant: input?.getAttribute('aria-activedescendant') ?? '' };
+        });
+        assert(firstActive.activeId !== '' && firstActive.activeId === firstActive.descendant, `Dashboard search ArrowDown must highlight first card and set aria-activedescendant (${JSON.stringify(firstActive)})`);
+        await page.keyboard.press('End');
+        const lastActive = await page.evaluate(() => {
+          const cards = [...document.querySelectorAll('.dashboard-content .session-card:not([hidden])')];
+          const active = document.querySelector('.dashboard-content .session-card[data-keyboard-active="true"]');
+          return active === cards.at(-1);
+        });
+        assert(lastActive, 'Dashboard search End must jump to last visible card');
+        await page.keyboard.press('Home');
+        const homeActive = await page.evaluate(() => {
+          const cards = [...document.querySelectorAll('.dashboard-content .session-card:not([hidden])')];
+          const active = document.querySelector('.dashboard-content .session-card[data-keyboard-active="true"]');
+          return active === cards[0];
+        });
+        assert(homeActive, 'Dashboard search Home must jump to first visible card');
+        await page.keyboard.press('Escape');
+        assert(await page.locator('.dashboard-content .session-card[data-keyboard-active="true"]').count() === 0, 'Escape must clear keyboard-active highlight on Dashboard search');
+
+        phase = `${shape.name}:inline-favorite-error`;
+        fixture.state.favoritesStatus = 503;
+        const firstMainCard = page.locator('.dashboard-content .session-card').first();
+        await firstMainCard.locator('.session-pin').click();
+        await page.waitForFunction(() => document.querySelector('.dashboard-content .session-card .session-unified-status[data-favorite-error="true"]') !== null, undefined, { timeout: 5_000 });
+        const inlineErr = await firstMainCard.locator('.session-unified-status[data-favorite-error="true"]').textContent();
+        assert(inlineErr && inlineErr.length > 0, `Inline favorite error must render on clicked card (got ${JSON.stringify(inlineErr)})`);
+        fixture.state.favoritesStatus = 200;
+        await page.getByRole('button', { name: 'Refresh sessions', exact: true }).click();
+        await page.waitForFunction(() => document.querySelector('.dashboard-content .session-card .session-unified-status[data-favorite-error="true"]') === null, undefined, { timeout: 5_000 });
+      }
       const duplicate = { ...fixture.state.sessions[0], authority: { ...fixture.state.sessions[0].authority, session_id: '$99', session_created: 9090 }, session_id: '$99' };
       fixture.state.sessions.push(duplicate);
       await page.getByRole('button', { name: 'Refresh sessions', exact: true }).click();
@@ -202,7 +244,8 @@ async function main() {
       await context.close();
     }
     assert(evidence.pageErrors.length === 0, `Page errors: ${JSON.stringify(evidence.pageErrors)}`);
-    assert(evidence.console.length === 0, `Console findings: ${JSON.stringify(evidence.console)}`);
+    const unexpectedConsole = evidence.console.filter(item => !(item.phase.endsWith(':inline-favorite-error') && /\b503\b/.test(item.text)));
+    assert(unexpectedConsole.length === 0, `Console findings: ${JSON.stringify(unexpectedConsole)}`);
     fs.writeFileSync(path.join(OUT, `recent-${ENGINE}.json`), JSON.stringify(evidence, null, 2));
     console.log(`Recent ${ENGINE}: PASS (${evidence.viewports.length} viewports, default output sort, pagination, independent previews/dialogs, restart resolution)`);
   } finally { await browser.close(); await fixture.close(); }

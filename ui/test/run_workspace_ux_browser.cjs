@@ -5468,6 +5468,169 @@ async function main() {
       await ctx.close();
     }
 
+    // =========================================================================
+    // Test v0.1.82: COMMIT->catching_up vs MODE->live, mixed readiness,
+    // crowded tab attention, switcher keyboard nav, and background save/split notices
+    // =========================================================================
+    {
+      await control({
+        reset: true,
+        canCreateEphemeral: true,
+        sessions: ["ws01", "ws02", "ws03", "ws04", "ws05", "ws06"],
+        workspace: {
+          name: "AlphaReady",
+          tree: { kind: "split", direction: "row", weights: [50, 50], children: [leaf("ws01"), leaf("ws02")] },
+        },
+      });
+      await control({
+        workspace: {
+          name: "BetaReady",
+          tree: { kind: "split", direction: "row", weights: [50, 50], children: [leaf("ws03"), leaf("ws04")] },
+        },
+      });
+      for (const extraName of ["GammaExtra", "DeltaExtra", "EpsilonExtra", "ZetaExtra"]) {
+        await control({
+          workspace: {
+            name: extraName,
+            tree: leaf("ws05"),
+          },
+        });
+      }
+
+      // Hold MODE on ws01 so we observe COMMIT -> catching_up before MODE -> live (even on slower WebKit CI)!
+      await control({ session: "ws01", holdModeMs: 2500 });
+
+      const ctx = await browser.newContext(contextOptions({ viewport: { width: 1280, height: 800 } }));
+      const page = await ctx.newPage();
+      const errors = [];
+      page.on("pageerror", (e) => errors.push(String(e)));
+
+      await page.goto(`${fixture.origin}/workspace?engine=unified-dev#name=AlphaReady`, { waitUntil: "load" });
+      await page.locator(".ws-landing__open").click();
+
+      // ws01 holds in catching_up with recovery pill + readiness badge before MODE arrives!
+      await page.waitForFunction(() => {
+        const c1 = document.querySelector('.ws-cell[data-ws-session="ws01"]');
+        return c1?.dataset.wsState === "catching_up";
+      }, undefined, { timeout: 8000 });
+      const catchingUpCheck = await page.evaluate(() => {
+        const c1 = document.querySelector('.ws-cell[data-ws-session="ws01"]');
+        const pill = c1?.querySelector(".ws-cell__recovery-pill");
+        const tag = c1?.querySelector(".persea-unified-tag");
+        const readiness = c1?.querySelector(".persea-unified-tag__readiness");
+        return {
+          surface: c1?.dataset.wsSurface ?? "",
+          pillHidden: pill?.hidden ?? true,
+          pillText: pill?.textContent?.trim() ?? "",
+          tagReadiness: tag?.dataset.readiness ?? "",
+          badgeHidden: readiness?.hidden ?? true,
+          badgeText: readiness?.textContent?.trim() ?? "",
+        };
+      });
+      assert.equal(catchingUpCheck.surface, "live", `catching_up after COMMIT must retain live surface (${JSON.stringify(catchingUpCheck)})`);
+      assert.equal(catchingUpCheck.pillHidden, false, `catching_up must show non-blanking recovery pill (${JSON.stringify(catchingUpCheck)})`);
+      assert.equal(catchingUpCheck.pillText, "Catching up\u2026");
+      assert.equal(catchingUpCheck.tagReadiness, "catching_up");
+      assert.equal(catchingUpCheck.badgeHidden, false);
+      assert.equal(catchingUpCheck.badgeText, "Catching up");
+
+      // Once MODE arrives, ws01 flips cleanly to live + Control (badge hidden, pill hidden).
+      await page.waitForFunction(() => document.querySelectorAll('.ws-cell[data-ws-state="live"] .xterm-rows').length === 2, undefined, { timeout: 10000 });
+      const liveCheck = await page.evaluate(() => {
+        const c1 = document.querySelector('.ws-cell[data-ws-session="ws01"]');
+        const pill = c1?.querySelector(".ws-cell__recovery-pill");
+        const tag = c1?.querySelector(".persea-unified-tag");
+        const readiness = c1?.querySelector(".persea-unified-tag__readiness");
+        return {
+          pillHidden: pill?.hidden ?? false,
+          tagReadiness: tag?.dataset.readiness ?? "",
+          badgeHidden: readiness?.hidden ?? false,
+        };
+      });
+      assert.equal(liveCheck.pillHidden, true);
+      assert.equal(liveCheck.tagReadiness, "control");
+      assert.equal(liveCheck.badgeHidden, true);
+
+      // Workspace switcher keyboard navigation (ArrowDown + Enter) + mixed readiness summary!
+      await page.locator(".ws-workspace-switcher__trigger").click();
+      await page.locator(".ws-workspace-switcher__menu:not([hidden])").waitFor({ state: "visible" });
+      const alphaReadiness = await page.locator('.ws-workspace-switcher__item[data-ws-workspace="AlphaReady"] .ws-workspace-switcher__readiness').textContent();
+      assert.ok(alphaReadiness && alphaReadiness.includes("2 live"), `Current workspace readiness must show '2 live' (got ${JSON.stringify(alphaReadiness)})`);
+      const wsSearch = page.locator(".ws-workspace-switcher__search");
+      await wsSearch.fill("BetaReady");
+      await wsSearch.press("ArrowDown");
+      const wsActive = await page.evaluate(() => {
+        const search = document.querySelector(".ws-workspace-switcher__search");
+        const active = document.querySelector('.ws-workspace-switcher__item[data-keyboard-active="true"]');
+        return { ws: active?.dataset.wsWorkspace ?? "", descendant: search?.getAttribute("aria-activedescendant") ?? "", id: active?.id ?? "" };
+      });
+      assert.equal(wsActive.ws, "BetaReady");
+      assert.equal(wsActive.descendant, wsActive.id);
+      await wsSearch.press("Enter");
+      await page.waitForFunction(() => document.querySelector('.ws-workspace-tab[data-ws-current="true"]')?.dataset.wsWorkspace === "BetaReady"
+        && document.querySelectorAll('.ws-cell[data-ws-state="live"] .xterm-rows').length === 2, undefined, { timeout: 5000 });
+
+      // Close ws04 terminally (generation_failed) -> BetaReady tab gets data-ws-attention="true", switcher shows "1 live · 1 needs attention".
+      await control({ session: "ws04", closeLive: "generation_failed" });
+      await page.waitForFunction(() => document.querySelector('.ws-workspace-tab[data-ws-workspace="BetaReady"]')?.dataset.wsAttention === "true", undefined, { timeout: 5000 });
+      await page.locator(".ws-workspace-switcher__trigger").click();
+      await page.locator(".ws-workspace-switcher__menu:not([hidden])").waitFor({ state: "visible" });
+      const mixedSummary = await page.evaluate(() => ({
+        beta: document.querySelector('.ws-workspace-switcher__item[data-ws-workspace="BetaReady"] .ws-workspace-switcher__readiness')?.textContent ?? "",
+        alpha: document.querySelector('.ws-workspace-switcher__item[data-ws-workspace="AlphaReady"] .ws-workspace-switcher__readiness')?.textContent ?? "",
+        alphaWarmTag: document.querySelector('.ws-workspace-switcher__item[data-ws-workspace="AlphaReady"] .ws-workspace-switcher__warm-tag')?.textContent ?? "",
+      }));
+      assert.ok(mixedSummary.beta.includes("1 live") && mixedSummary.beta.includes("1 needs attention"), `BetaReady must show mixed readiness (${JSON.stringify(mixedSummary)})`);
+      assert.ok(mixedSummary.alpha.includes("2 live"), `Warm AlphaReady must show '2 live' readiness (${JSON.stringify(mixedSummary)})`);
+      assert.equal(mixedSummary.alphaWarmTag, "Live", "Existing Live warm-tag contract must remain intact");
+      await page.keyboard.press("Escape");
+
+      // Delayed background save feedback: hold PUT on BetaReady, switch to AlphaReady, release -> header shows "Saved changes to BetaRenamed"!
+      await page.locator(".ws-workspace-edit").click();
+      const editName = page.locator('.ws-editor input[name="workspace_name"]');
+      await editName.waitFor({ state: "visible" });
+      await control({ holdWorkspaceWrite: true });
+      await editName.fill("BetaRenamed");
+      await editName.press("Enter");
+      const holdDeadline = Date.now() + 5000;
+      while ((await snap()).heldWorkspaceWrites < 1 && Date.now() < holdDeadline) await page.waitForTimeout(25);
+      await page.locator('.ws-workspace-tab[data-ws-workspace="AlphaReady"]').click();
+      await page.waitForFunction(() => document.querySelector('.ws-workspace-tab[data-ws-current="true"]')?.dataset.wsWorkspace === "AlphaReady", undefined, { timeout: 5000 });
+      // Also verify zoomed overflow badge preserves attention signal when BetaReady (with closed ws04) is hidden in overflow.
+      await page.locator('.ws-cell[data-ws-session="ws01"] .ws-cell__zoom').click();
+      await page.waitForFunction(() => document.querySelector(".ws-workspace-header")?.dataset.wsZoomed === "true", undefined, { timeout: 5000 });
+      const zoomedOverflow = await page.evaluate(() => ({
+        hidden: document.querySelector(".ws-workspace-switcher__overflow")?.hidden ?? true,
+        text: document.querySelector(".ws-workspace-switcher__overflow")?.textContent ?? "",
+      }));
+      assert.equal(zoomedOverflow.hidden, false, `Zoomed header must show overflow count (${JSON.stringify(zoomedOverflow)})`);
+      await page.locator(".ws-workspace-zoom").click();
+      await control({ releaseWorkspaceWrite: true });
+      await page.waitForFunction(() => {
+        const notice = document.querySelector(".ws-workspace-notice");
+        return notice && !notice.hidden && notice.textContent?.includes("Saved changes to BetaRenamed");
+      }, undefined, { timeout: 5000 });
+
+      // Keep & Split feedback names the target workspace ("and split into AlphaReady").
+      await page.locator(".ws-workspace-quick-shell").click();
+      await page.locator(".persea-quick-shell__surface").waitFor({ state: "visible", timeout: 5000 });
+      await page.waitForFunction(() => document.querySelectorAll('.persea-quick-shell__tablist button[role="tab"]').length === 1, undefined, { timeout: 5000 });
+      await page.locator(".persea-quick-shell__btn--keep").click();
+      const ksInput = page.locator(".persea-quick-shell__input");
+      await ksInput.waitFor({ state: "visible" });
+      await ksInput.fill("kept-into-alpha");
+      await page.locator(".persea-quick-shell").getByRole("button", { name: "Keep & Split", exact: true }).click();
+      await page.waitForFunction(() => document.querySelectorAll(".ws-cell").length === 3, undefined, { timeout: 5000 });
+      const promoToast = await page.evaluate(() => [...document.querySelectorAll(".persea-unified-toast, .persea-quick-shell__toast, .ws-workspace-notice")]
+        .filter((el) => !el.hidden)
+        .map((el) => el.textContent?.trim() ?? "")
+        .join(" | "));
+      assert.ok(promoToast.includes("Kept as kept-into-alpha and split into AlphaReady"), `Keep & Split toast must name target workspace (got ${JSON.stringify(promoToast)})`);
+
+      assert.deepEqual(errors, [], `v0.1.82 UX errors: ${JSON.stringify(errors)}`);
+      await ctx.close();
+    }
+
     console.log(`workspace UX & dashboard polish browser tests (${ENGINE}): PASS`);
   } finally {
     await browser.close();

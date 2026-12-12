@@ -1612,7 +1612,7 @@ async function main() {
         tabOrder.push(await tab.evaluate(`document.activeElement?.getAttribute("aria-label") || document.activeElement?.textContent?.trim() || document.activeElement?.getAttribute("role") || ""`));
       }
       check(id, tabOrder.length === 7
-        && tabOrder[0] === "Session ws01 \u2014 attached. Show session details"
+        && tabOrder[0] === "Session ws01 \u2014 Control. Show session details"
         && tabOrder[1] === "Select terminal text"
         && tabOrder[2] === "Open clipboard"
         && /^View and size, committed 80×/.test(tabOrder[3])

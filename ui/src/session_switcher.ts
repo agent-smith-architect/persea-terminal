@@ -227,6 +227,7 @@ export type SessionSwitcherViewOptions = Readonly<{
 }>;
 
 let previewPanelSerial = 0;
+let switcherOptionSerial = 0;
 
 function createPreviewEyeIcon(): SVGSVGElement {
   const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
@@ -330,6 +331,9 @@ export class SessionSwitcherView {
   private workspacesAbort?: AbortController;
   private workspacesGeneration = 0;
   private readonly workspaceItemDisposers: (() => void)[] = [];
+  private renderedWorkspaceItems: Array<Readonly<{ record: WorkspaceRecord; link: HTMLAnchorElement; href: string }>> = [];
+  private keyboardActiveScope: string | undefined;
+  private keyboardActiveWorkspaceId: string | undefined;
   // Set when the panel opens in Name sort. The first render that shows the
   // current session in a visible list brings it into view, once, so the
   // operator's own scrolling is kept. In Output sort, opening stays at top so
@@ -377,6 +381,7 @@ export class SessionSwitcherView {
       this.sortMode = this.sortMode === "output" ? "name" : "output";
       this.revealPending = false;
       this.pinnedOrder = undefined;
+      this.clearKeyboardActive();
       this.syncSortButton();
       preserveFocus(() => this.render());
       if (this.popoverOpen) this.capturePinnedOrder();
@@ -431,14 +436,16 @@ export class SessionSwitcherView {
       options.root.append(controls, this.list);
     }
     const onSearchInput = (): void => {
+      this.clearKeyboardActive();
       if (this.viewMode === "workspaces") this.renderWorkspaces();
       else this.render();
+    };
+    const onSearchBlur = (): void => {
+      this.clearKeyboardActive();
     };
     const onSearchKeydown = (event: KeyboardEvent): void => {
       if (
         !event.isTrusted
-        || event.key !== "Enter"
-        || event.repeat
         || event.altKey
         || event.ctrlKey
         || event.metaKey
@@ -446,28 +453,53 @@ export class SessionSwitcherView {
         || event.isComposing
         || event.keyCode === 229
       ) return;
-      if (normalizeSessionFilter(this.search.value) === "") return;
+      if (event.key === "ArrowDown" || event.key === "ArrowUp" || event.key === "Home" || event.key === "End") {
+        const hasActive = this.viewMode === "workspaces"
+          ? this.keyboardActiveWorkspaceId !== undefined
+          : this.keyboardActiveScope !== undefined;
+        if ((event.key === "Home" || event.key === "End") && this.search.value !== "" && !hasActive) return;
+        const moved = this.moveKeyboardActive(event.key);
+        if (moved) event.preventDefault();
+        return;
+      }
+      if (event.key !== "Enter" || event.repeat) return;
       if (this.viewMode === "workspaces") {
+        if (this.keyboardActiveWorkspaceId !== undefined) {
+          const active = this.renderedWorkspaceItems.find((item) => item.record.workspaceId === this.keyboardActiveWorkspaceId);
+          if (active) {
+            event.preventDefault();
+            window.location.assign(active.href);
+            return;
+          }
+        }
+        if (normalizeSessionFilter(this.search.value) === "") return;
         const matches = this.workspaces.filter((record) => workspaceMatchesFilter(record, this.search.value));
         if (matches.length !== 1) return;
         event.preventDefault();
         window.location.assign(workspaceURL(window.location.href, matches[0]!.name));
         return;
       }
+      if (this.keyboardActiveScope !== undefined) {
+        const active = this.navigableSessionEntries().find(({ row }) => row.session.draftScope === this.keyboardActiveScope);
+        if (active) {
+          event.preventDefault();
+          this.activateSessionTarget(active.row.session);
+          return;
+        }
+      }
+      if (normalizeSessionFilter(this.search.value) === "") return;
       const target = soleSelectableSwitchTarget(this.rows());
       if (!target) return;
       event.preventDefault();
-      if (this.hostCallbacks.siblingLiveScopes?.().has(target.draftScope) && this.hostCallbacks.focusSibling) {
-        this.hostCallbacks.focusSibling(target);
-      } else {
-        this.options.select(target);
-      }
+      this.activateSessionTarget(target);
     };
     this.search.addEventListener("input", onSearchInput);
     this.search.addEventListener("keydown", onSearchKeydown);
+    this.search.addEventListener("blur", onSearchBlur);
     this.cleanup.push(
       () => this.search.removeEventListener("input", onSearchInput),
       () => this.search.removeEventListener("keydown", onSearchKeydown),
+      () => this.search.removeEventListener("blur", onSearchBlur),
     );
   }
 
@@ -475,6 +507,7 @@ export class SessionSwitcherView {
     if (!this.workspaceList || !this.sessionsTab || !this.workspacesTab) return;
     if (this.viewMode === mode) return;
     this.viewMode = mode;
+    this.clearKeyboardActive();
     const isWorkspaces = mode === "workspaces";
     this.sessionsTab.setAttribute("aria-selected", String(!isWorkspaces));
     this.workspacesTab.setAttribute("aria-selected", String(isWorkspaces));
@@ -546,12 +579,14 @@ export class SessionSwitcherView {
     const container = this.workspaceList;
     if (!container) return;
     for (const dispose of this.workspaceItemDisposers.splice(0)) dispose();
+    this.renderedWorkspaceItems = [];
     if (this.workspacesLoading && !this.workspacesLoaded) {
       const loading = document.createElement("p");
       loading.className = "persea-session-switcher__empty";
       loading.setAttribute("role", "status");
       loading.textContent = "Loading workspaces…";
       container.replaceChildren(loading);
+      this.syncKeyboardActiveDom(false);
       return;
     }
     if (this.workspacesError !== "" && !this.workspacesLoaded) {
@@ -560,6 +595,7 @@ export class SessionSwitcherView {
       err.setAttribute("role", "status");
       err.textContent = this.workspacesError;
       container.replaceChildren(err);
+      this.syncKeyboardActiveDom(false);
       return;
     }
     const filtered = this.workspaces.filter((record) => workspaceMatchesFilter(record, this.search.value));
@@ -569,6 +605,7 @@ export class SessionSwitcherView {
       empty.setAttribute("role", "status");
       empty.textContent = this.workspaces.length === 0 ? "No saved workspaces yet" : "No matching workspaces";
       container.replaceChildren(empty);
+      this.syncKeyboardActiveDom(false);
       return;
     }
     const nowMs = Date.now();
@@ -581,6 +618,7 @@ export class SessionSwitcherView {
         continue;
       }
       const link = document.createElement("a");
+      link.id = `persea-switcher-opt-${++switcherOptionSerial}`;
       link.className = "persea-session-switcher__workspace";
       link.href = href;
       const paneCount = leafEntries(record.tree).length;
@@ -615,9 +653,113 @@ export class SessionSwitcherView {
         }, () => undefined, () => link.isConnected, this.options.interactionGeneration),
       };
       this.workspaceItemDisposers.push(item.dispose);
+      this.renderedWorkspaceItems.push(Object.freeze({ record, link, href }));
       nodes.push(link);
     }
     container.replaceChildren(...nodes);
+    this.syncKeyboardActiveDom(false);
+  }
+
+  private activateSessionTarget(target: DashboardSession): void {
+    if (this.hostCallbacks.siblingLiveScopes?.().has(target.draftScope) && this.hostCallbacks.focusSibling) {
+      this.hostCallbacks.focusSibling(target);
+      return;
+    }
+    this.options.select(target);
+  }
+
+  private navigableSessionEntries(): Array<Readonly<{ row: SessionSwitcherRow; entry: RowEntry }>> {
+    const out: Array<Readonly<{ row: SessionSwitcherRow; entry: RowEntry }>> = [];
+    for (const row of this.rows()) {
+      if (!row.selectable || row.current) continue;
+      const entry = this.rowNodes.get(row.session.draftScope);
+      if (!entry || !entry.button.isConnected) continue;
+      out.push(Object.freeze({ row, entry }));
+    }
+    return out;
+  }
+
+  private clearKeyboardActive(): void {
+    this.keyboardActiveScope = undefined;
+    this.keyboardActiveWorkspaceId = undefined;
+    this.syncKeyboardActiveDom(false);
+  }
+
+  private moveKeyboardActive(key: "ArrowDown" | "ArrowUp" | "Home" | "End"): boolean {
+    if (this.viewMode === "workspaces") {
+      const items = this.renderedWorkspaceItems;
+      if (items.length === 0) {
+        this.clearKeyboardActive();
+        return false;
+      }
+      const currentIdx = this.keyboardActiveWorkspaceId !== undefined
+        ? items.findIndex((item) => item.record.workspaceId === this.keyboardActiveWorkspaceId)
+        : -1;
+      let nextIdx: number;
+      if (key === "Home") nextIdx = 0;
+      else if (key === "End") nextIdx = items.length - 1;
+      else if (key === "ArrowDown") nextIdx = currentIdx < 0 ? 0 : (currentIdx + 1) % items.length;
+      else nextIdx = currentIdx < 0 ? items.length - 1 : (currentIdx - 1 + items.length) % items.length;
+      this.keyboardActiveWorkspaceId = items[nextIdx]!.record.workspaceId;
+      this.keyboardActiveScope = undefined;
+      this.syncKeyboardActiveDom(true);
+      return true;
+    }
+    const items = this.navigableSessionEntries();
+    if (items.length === 0) {
+      this.clearKeyboardActive();
+      return false;
+    }
+    const currentIdx = this.keyboardActiveScope !== undefined
+      ? items.findIndex(({ row }) => row.session.draftScope === this.keyboardActiveScope)
+      : -1;
+    let nextIdx: number;
+    if (key === "Home") nextIdx = 0;
+    else if (key === "End") nextIdx = items.length - 1;
+    else if (key === "ArrowDown") nextIdx = currentIdx < 0 ? 0 : (currentIdx + 1) % items.length;
+    else nextIdx = currentIdx < 0 ? items.length - 1 : (currentIdx - 1 + items.length) % items.length;
+    this.keyboardActiveScope = items[nextIdx]!.row.session.draftScope;
+    this.keyboardActiveWorkspaceId = undefined;
+    this.syncKeyboardActiveDom(true);
+    return true;
+  }
+
+  private syncKeyboardActiveDom(reveal: boolean): void {
+    for (const entry of this.rowNodes.values()) {
+      delete entry.button.dataset.keyboardActive;
+    }
+    for (const item of this.renderedWorkspaceItems) {
+      delete item.link.dataset.keyboardActive;
+    }
+    if (this.viewMode === "workspaces") {
+      if (this.keyboardActiveWorkspaceId !== undefined) {
+        const active = this.renderedWorkspaceItems.find((item) => item.record.workspaceId === this.keyboardActiveWorkspaceId);
+        if (active && active.link.isConnected) {
+          active.link.dataset.keyboardActive = "true";
+          this.search.setAttribute("aria-activedescendant", active.link.id);
+          if (reveal && this.workspaceList && this.workspaceList.clientHeight > 0) {
+            revealRow(active.link, this.workspaceList, this.options.surface);
+          }
+          return;
+        }
+        this.keyboardActiveWorkspaceId = undefined;
+      }
+      this.search.removeAttribute("aria-activedescendant");
+      return;
+    }
+    if (this.keyboardActiveScope !== undefined) {
+      const active = this.navigableSessionEntries().find(({ row }) => row.session.draftScope === this.keyboardActiveScope);
+      if (active) {
+        active.entry.button.dataset.keyboardActive = "true";
+        this.search.setAttribute("aria-activedescendant", active.entry.button.id);
+        if (reveal && this.list.clientHeight > 0) {
+          revealRow(active.entry.item, this.list, this.options.surface);
+        }
+        return;
+      }
+      this.keyboardActiveScope = undefined;
+    }
+    this.search.removeAttribute("aria-activedescendant");
   }
 
   private currentTheme(): UnifiedTheme {
@@ -693,6 +835,7 @@ export class SessionSwitcherView {
   onOpen(): void {
     this.popoverOpen = true;
     this.pinnedOrder = undefined;
+    this.clearKeyboardActive();
     this.closePreview();
     this.previewSnapshots.clear();
     this.previewErrors.clear();
@@ -713,6 +856,7 @@ export class SessionSwitcherView {
   onClose(): void {
     this.popoverOpen = false;
     this.pinnedOrder = undefined;
+    this.clearKeyboardActive();
     this.closePreview();
     this.previewSnapshots.clear();
     this.previewErrors.clear();
@@ -739,6 +883,7 @@ export class SessionSwitcherView {
     }
     if (this.search.value !== "") {
       this.search.value = "";
+      this.clearKeyboardActive();
       if (this.viewMode === "workspaces") this.renderWorkspaces();
       else this.render();
       return true;
@@ -940,6 +1085,7 @@ export class SessionSwitcherView {
         itemBar.className = "persea-session-switcher__item-bar";
 
         const button = document.createElement("a");
+        button.id = `persea-switcher-opt-${++switcherOptionSerial}`;
         button.className = "persea-session-switcher__row";
         // An alias is the label the operator chose, so it leads; the tmux name
         // follows it in a code face. Without an alias the tmux name leads.
@@ -1151,5 +1297,6 @@ export class SessionSwitcherView {
       empty.textContent = "No matching sessions";
       this.list.append(empty);
     }
+    this.syncKeyboardActiveDom(false);
   }
 }

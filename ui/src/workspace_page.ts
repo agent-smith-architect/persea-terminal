@@ -812,6 +812,7 @@ type PaneRuntime = {
   columns: number;
   rows: number;
   live: boolean;
+  controlMode?: "control" | "observe";
   adoptAttempts: number;
   recoverAttempts?: number;
   lastClose?: string;
@@ -946,6 +947,7 @@ export class WorkspacePage {
   private readonly textCommitTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private headerSavedFadeTimer?: ReturnType<typeof setTimeout>;
   private headerSavedVisibleForId?: string;
+  private headerNoticeFadeTimer?: ReturnType<typeof setTimeout>;
   private readonly undoStack: WorkspaceNode[] = [];
   // The designated pane: the only leaf whose COMMIT may claim focus (and only
   // when the page's own pointer rule would have claimed it). Initially the
@@ -969,6 +971,7 @@ export class WorkspacePage {
   private navigationGeneration = 0;
   private switchRequestGeneration = 0;
   private switcherOpen = false;
+  private switcherKeyboardActiveId?: string;
   private switcherTrigger?: HTMLButtonElement;
   private switcherOverflowBadge?: HTMLElement;
   private switcherMenu?: HTMLElement;
@@ -1795,10 +1798,44 @@ export class WorkspacePage {
       switcherSearch.placeholder = "Filter workspaces";
       switcherSearch.autocomplete = "off";
       switcherSearch.setAttribute("aria-label", "Filter workspaces");
-      switcherSearch.addEventListener("input", () => this.renderWorkspaceSwitcherList());
+      switcherSearch.addEventListener("input", () => {
+        this.switcherKeyboardActiveId = undefined;
+        this.renderWorkspaceSwitcherList();
+      });
+      switcherSearch.addEventListener("blur", () => {
+        this.switcherKeyboardActiveId = undefined;
+        this.syncWorkspaceSwitcherKeyboardDom(false);
+      });
       switcherSearch.addEventListener("keydown", (event) => {
-        if (!event.isTrusted || event.key !== "Enter" || event.isComposing || event.keyCode === 229) return;
+        if (!event.isTrusted || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || event.isComposing || event.keyCode === 229) return;
+        if (event.key === "ArrowDown" || event.key === "ArrowUp" || event.key === "Home" || event.key === "End") {
+          if ((event.key === "Home" || event.key === "End") && switcherSearch.value !== "" && this.switcherKeyboardActiveId === undefined) return;
+          const items = this.filteredWorkspaces(switcherSearch.value);
+          if (items.length === 0) return;
+          event.preventDefault();
+          const curIdx = this.switcherKeyboardActiveId !== undefined
+            ? items.findIndex((item) => item.workspaceId === this.switcherKeyboardActiveId)
+            : -1;
+          let nextIdx: number;
+          if (event.key === "Home") nextIdx = 0;
+          else if (event.key === "End") nextIdx = items.length - 1;
+          else if (event.key === "ArrowDown") nextIdx = curIdx < 0 ? 0 : (curIdx + 1) % items.length;
+          else nextIdx = curIdx < 0 ? items.length - 1 : (curIdx - 1 + items.length) % items.length;
+          this.switcherKeyboardActiveId = items[nextIdx]!.workspaceId;
+          this.syncWorkspaceSwitcherKeyboardDom(true);
+          return;
+        }
+        if (event.key !== "Enter" || event.repeat) return;
         const filtered = this.filteredWorkspaces(switcherSearch.value);
+        if (this.switcherKeyboardActiveId !== undefined) {
+          const active = filtered.find((item) => item.workspaceId === this.switcherKeyboardActiveId);
+          if (active) {
+            event.preventDefault();
+            if (active.workspaceId === this.record?.workspaceId) this.setWorkspaceSwitcherOpen(false);
+            else void this.switchToWorkspace(active);
+            return;
+          }
+        }
         if (filtered.length !== 1) return;
         event.preventDefault();
         void this.switchToWorkspace(filtered[0]!);
@@ -1997,6 +2034,7 @@ export class WorkspacePage {
           columns: liveSnap.columns,
           rows: liveSnap.rows,
           live: liveSnap.live,
+          controlMode: handoff.controller.capabilityMode() === "observe" ? "observe" : "control",
           adoptAttempts: 0,
           transportGeneration: liveSnap.transportGeneration,
           ...(detail ? { projectionDetail: detail } : {}),
@@ -2012,7 +2050,13 @@ export class WorkspacePage {
         if (pane.live) {
           pane.committedIncarnation = handoff.identity.incarnationKey;
           cell.setRetainedSurface(true);
-          cell.setState(Object.freeze({ kind: "live" as const, columns: pane.columns, rows: pane.rows, ...(pane.projectionDetail ? { detail: pane.projectionDetail } : {}) }));
+          cell.setState(Object.freeze({
+            kind: "live" as const,
+            columns: pane.columns,
+            rows: pane.rows,
+            ...(pane.controlMode ? { mode: pane.controlMode } : {}),
+            ...(pane.projectionDetail ? { detail: pane.projectionDetail } : {}),
+          }));
         } else {
           cell.setState(Object.freeze({ kind: "connecting" as const, ...(pane.projectionDetail ? { detail: pane.projectionDetail } : {}) }));
         }
@@ -2361,9 +2405,11 @@ export class WorkspacePage {
       pill.append(keyNum, dot, text);
       if (pane && this.paneIsSwitched(pane)) {
         pill.append(element("span", "ws-pane-pill__tag", "Switched"));
-        pill.title = `${label} (viewing ${pane.identity!.selector.name})`;
+        pill.title = `${label} (viewing ${pane.identity!.selector.name}) — ${copy.headline}`;
+        pill.setAttribute("aria-label", `${label}, viewing ${pane.identity!.selector.name}, ${copy.headline}`);
       } else {
-        pill.title = `${label} — ${entry.leaf.session.realm} · ${entry.leaf.session.server}`;
+        pill.title = `${label} — ${copy.headline} · ${entry.leaf.session.realm} · ${entry.leaf.session.server}`;
+        pill.setAttribute("aria-label", `${label}, ${copy.headline}`);
       }
       pill.setAttribute("aria-pressed", String(isDesignated));
       pill.addEventListener("pointerdown", (event) => {
@@ -2386,7 +2432,8 @@ export class WorkspacePage {
       const restore = pills.find((pill) => pill.dataset.wsPaneKey === focusedKey);
       restore?.focus({ preventScroll: true });
     }
-    this.updateWorkspaceStripOverflow();
+    this.renderWorkspaceStrip();
+    if (this.switcherOpen) this.renderWorkspaceSwitcherList();
   }
 
   private syncPanePickerVisibility(paneCount = this.panes.size): void {
@@ -2733,7 +2780,11 @@ export class WorkspacePage {
     this.switcherOpen = open;
     this.switcherMenu.hidden = !open;
     this.switcherTrigger.setAttribute("aria-expanded", String(open));
-    if (open) {
+    if (!open) {
+      this.switcherKeyboardActiveId = undefined;
+      this.switcherSearch?.removeAttribute("aria-activedescendant");
+    } else {
+      this.switcherKeyboardActiveId = undefined;
       this.announceSwitcherStatus("");
       if (this.switcherSearch) this.switcherSearch.value = "";
       if (this.switcherResetOrderBtn) this.switcherResetOrderBtn.hidden = this.customWorkspaceOrder.length === 0;
@@ -2797,6 +2848,7 @@ export class WorkspacePage {
       seenIds.add(item.workspaceId);
       const isCurrent = !this.isScratch() && item.workspaceId === this.record?.workspaceId;
       const poolState = !isCurrent ? this.workspacePoolState(item.workspaceId) : undefined;
+      const readiness = this.workspaceReadiness(item, isCurrent);
 
       let tab = this.workspaceTabNodes.get(item.workspaceId);
       if (!tab) {
@@ -2822,14 +2874,15 @@ export class WorkspacePage {
       tab.dataset.wsWorkspace = item.name;
       tab.dataset.wsWorkspaceId = item.workspaceId;
       const paneCount = leafEntries(item.tree).length;
-      const poolSummary = poolState === "warm"
+      const readinessSuffix = readiness.summary ? `, ${readiness.summary}` : "";
+      const poolSummary = !readiness.summary && poolState === "warm"
         ? ", live for instant switch"
-        : poolState === "cool"
+        : !readiness.summary && poolState === "cool"
           ? ", ready for instant switch"
           : "";
       const nextTitle = isCurrent
-        ? `Current workspace: ${item.name} (${paneCount} ${paneCount === 1 ? "pane" : "panes"})`
-        : `Switch to workspace ${item.name} (${paneCount} ${paneCount === 1 ? "pane" : "panes"}${poolSummary}) · Right-click for new tab`;
+        ? `Current workspace: ${item.name} (${paneCount} ${paneCount === 1 ? "pane" : "panes"}${readinessSuffix})`
+        : `Switch to workspace ${item.name} (${paneCount} ${paneCount === 1 ? "pane" : "panes"}${readinessSuffix}${poolSummary}) · Right-click for new tab`;
       if (tab.title !== nextTitle) tab.title = nextTitle;
 
       if (isCurrent) {
@@ -2841,6 +2894,8 @@ export class WorkspacePage {
       }
       if (poolState) tab.dataset.wsPooled = poolState;
       else delete tab.dataset.wsPooled;
+      if (readiness.needsAttention) tab.dataset.wsAttention = "true";
+      else delete tab.dataset.wsAttention;
 
       const label = tab.querySelector<HTMLElement>(".ws-workspace-tab__label");
       if (label) {
@@ -2909,10 +2964,15 @@ export class WorkspacePage {
     // zoomed pane pills + Restore grid have clear room.
     if (header.dataset.wsZoomed === "true") {
       for (const tab of tabs) tab.hidden = false;
-      const otherCount = tabs.filter((tab) => tab.dataset.wsCurrent !== "true").length;
+      const otherTabs = tabs.filter((tab) => tab.dataset.wsCurrent !== "true");
+      const otherCount = otherTabs.length;
+      const otherAttention = otherTabs.filter((tab) => tab.dataset.wsAttention === "true").length;
       overflowBadge.hidden = otherCount === 0;
       if (otherCount > 0) overflowBadge.textContent = `+${otherCount}`;
-      trigger.setAttribute("aria-label", otherCount > 0 ? `Switch workspace (${otherCount} more)` : "Switch or reorder workspaces");
+      if (otherAttention > 0) overflowBadge.dataset.wsAttention = "true";
+      else delete overflowBadge.dataset.wsAttention;
+      const attentionCopy = otherAttention > 0 ? `, ${otherAttention} needs attention` : "";
+      trigger.setAttribute("aria-label", otherCount > 0 ? `Switch workspace (${otherCount} more${attentionCopy})` : "Switch or reorder workspaces");
       return;
     }
 
@@ -2925,6 +2985,7 @@ export class WorkspacePage {
     if (headerWidth <= 0) {
       strip.classList.remove("ws-workspace-strip--measuring");
       overflowBadge.hidden = true;
+      delete overflowBadge.dataset.wsAttention;
       return;
     }
 
@@ -2950,6 +3011,14 @@ export class WorkspacePage {
       used += widths[activeIndex]!;
     }
     for (let i = 0; i < tabs.length; i++) {
+      if (keep.has(i) || tabs[i]!.dataset.wsAttention !== "true") continue;
+      const needed = (used > 0 ? gap : 0) + widths[i]!;
+      if (used + needed <= budget) {
+        keep.add(i);
+        used += needed;
+      }
+    }
+    for (let i = 0; i < tabs.length; i++) {
       if (keep.has(i)) continue;
       const needed = (used > 0 ? gap : 0) + widths[i]!;
       if (used + needed <= budget) {
@@ -2959,20 +3028,28 @@ export class WorkspacePage {
     }
 
     let hiddenCount = 0;
+    let hiddenAttentionCount = 0;
     for (let i = 0; i < tabs.length; i++) {
       const shouldHide = !keep.has(i);
       tabs[i]!.hidden = shouldHide;
-      if (shouldHide) hiddenCount += 1;
+      if (shouldHide) {
+        hiddenCount += 1;
+        if (tabs[i]!.dataset.wsAttention === "true") hiddenAttentionCount += 1;
+      }
     }
     strip.classList.remove("ws-workspace-strip--measuring");
 
     if (hiddenCount > 0) {
       overflowBadge.textContent = `+${hiddenCount}`;
       overflowBadge.hidden = false;
-      trigger.setAttribute("aria-label", `Switch workspace (${hiddenCount} more)`);
+      if (hiddenAttentionCount > 0) overflowBadge.dataset.wsAttention = "true";
+      else delete overflowBadge.dataset.wsAttention;
+      const attentionCopy = hiddenAttentionCount > 0 ? `, ${hiddenAttentionCount} needs attention` : "";
+      trigger.setAttribute("aria-label", `Switch workspace (${hiddenCount} more${attentionCopy})`);
     } else {
       overflowBadge.textContent = "";
       overflowBadge.hidden = true;
+      delete overflowBadge.dataset.wsAttention;
       trigger.setAttribute("aria-label", "Switch or reorder workspaces");
     }
   }
@@ -2996,21 +3073,26 @@ export class WorkspacePage {
       try { href = workspaceURL(this.win.location.href, item.name); } catch { continue; }
       const isCurrent = item.workspaceId === this.record?.workspaceId;
       const poolState = !isCurrent ? this.workspacePoolState(item.workspaceId) : undefined;
+      const readiness = this.workspaceReadiness(item, isCurrent);
       const link = element("a", "ws-workspace-switcher__item");
+      link.id = `ws-switcher-opt-${item.workspaceId}`;
       link.href = href;
       link.dataset.wsWorkspace = item.name;
+      link.dataset.wsWorkspaceId = item.workspaceId;
       if (isCurrent) {
         link.dataset.wsCurrent = "true";
         link.setAttribute("aria-current", "page");
       }
       if (poolState) link.dataset.wsPooled = poolState;
+      if (readiness.needsAttention) link.dataset.wsAttention = "true";
       const paneCount = leafEntries(item.tree).length;
-      const poolSummary = poolState === "warm"
+      const readinessLabel = readiness.summary ? `, ${readiness.summary}` : "";
+      const poolSummary = !readiness.summary && poolState === "warm"
         ? ", live for instant switch"
-        : poolState === "cool"
+        : !readiness.summary && poolState === "cool"
           ? ", ready for instant switch"
           : "";
-      link.setAttribute("aria-label", `${isCurrent ? "Current workspace " : "Switch to workspace "}${item.name} (${paneCount} ${paneCount === 1 ? "pane" : "panes"}${poolSummary})`);
+      link.setAttribute("aria-label", `${isCurrent ? "Current workspace " : "Switch to workspace "}${item.name} (${paneCount} ${paneCount === 1 ? "pane" : "panes"}${readinessLabel}${poolSummary})`);
       const diagramHost = element("span", "ws-workspace-switcher__diagram");
       diagramHost.append(renderWorkspaceDiagram(item.tree));
       const body = element("span", "ws-workspace-switcher__body");
@@ -3026,7 +3108,13 @@ export class WorkspacePage {
         titleRow.append(poolTag);
       }
       const tagSummary = item.tags && item.tags.length > 0 ? ` · ${item.tags.join(", ")}` : "";
-      const meta = element("span", "ws-workspace-switcher__meta", `${paneCount} ${paneCount === 1 ? "pane" : "panes"}${tagSummary}`);
+      const meta = element("span", "ws-workspace-switcher__meta");
+      meta.append(this.win.document.createTextNode(`${paneCount} ${paneCount === 1 ? "pane" : "panes"}${tagSummary}`));
+      if (readiness.summary) {
+        const readinessEl = element("span", "ws-workspace-switcher__readiness", ` · ${readiness.summary}`);
+        if (readiness.needsAttention) readinessEl.dataset.wsAttention = "true";
+        meta.append(readinessEl);
+      }
       body.append(titleRow, meta);
       link.append(diagramHost, body);
       link.addEventListener("click", (event) => {
@@ -3087,6 +3175,36 @@ export class WorkspacePage {
       nodes.push(row);
     }
     container.replaceChildren(...nodes);
+    this.syncWorkspaceSwitcherKeyboardDom(false);
+  }
+
+  private syncWorkspaceSwitcherKeyboardDom(reveal: boolean): void {
+    const container = this.switcherList;
+    const search = this.switcherSearch;
+    if (!container || !search) return;
+    const links = Array.from(container.querySelectorAll<HTMLAnchorElement>(".ws-workspace-switcher__item"));
+    let matched: HTMLAnchorElement | undefined;
+    for (const link of links) {
+      if (this.switcherKeyboardActiveId !== undefined && link.dataset.wsWorkspaceId === this.switcherKeyboardActiveId) {
+        link.dataset.keyboardActive = "true";
+        matched = link;
+      } else {
+        delete link.dataset.keyboardActive;
+      }
+    }
+    if (matched) {
+      search.setAttribute("aria-activedescendant", matched.id);
+      if (reveal && container.scrollHeight > container.clientHeight) {
+        const bounds = container.getBoundingClientRect();
+        const target = matched.getBoundingClientRect();
+        if (target.top < bounds.top || target.bottom > bounds.bottom) {
+          container.scrollTop += target.top + target.height / 2 - (bounds.top + bounds.height / 2);
+        }
+      }
+    } else {
+      this.switcherKeyboardActiveId = undefined;
+      search.removeAttribute("aria-activedescendant");
+    }
   }
 
   private clearWarmTimer(entry: PooledPaneEntry): void {
@@ -3117,6 +3235,98 @@ export class WorkspacePage {
       foundCool = true;
     }
     return foundCool ? "cool" : undefined;
+  }
+
+  private workspaceReadiness(item: WorkspaceRecord, isCurrent: boolean): Readonly<{ summary: string; needsAttention: boolean; saving: boolean }> {
+    const queue = this.saveQueues.get(item.workspaceId);
+    const qState = queue?.state;
+    const saving = queue?.hasPendingChanges() === true || qState?.kind === "pending" || qState?.kind === "saving";
+    const saveNeedsAttention = qState?.kind === "retrying" || qState?.kind === "conflict" || qState?.kind === "failed";
+    const savePart = qState?.kind === "conflict"
+      ? "Conflict"
+      : qState?.kind === "failed"
+        ? "Save failed"
+        : qState?.kind === "retrying"
+          ? (queue?.hasUncertainOutcome() ? "Save uncertain" : "Save retrying")
+          : saving
+            ? "Saving…"
+            : "";
+    const parts: string[] = [];
+    const totalLeaves = leafEntries(item.tree).length;
+    let paneAttention = false;
+    const isAttentionKind = (kind: PaneState["kind"]): boolean => (
+      kind === "failed" || kind === "displaced" || kind === "takeover_pending"
+      || kind === "adopt_required" || kind === "missing" || kind === "ambiguous"
+      || kind === "duplicate_refused" || kind === "projection" || kind === "rate_limited"
+      || kind === "realm_unavailable" || kind === "create_failed" || kind === "closed"
+    );
+    const isReconnectingKind = (kind: PaneState["kind"]): boolean => (
+      kind === "reconnecting" || kind === "reattaching"
+    );
+
+    if (isCurrent) {
+      let liveCount = 0;
+      let catchingUpCount = 0;
+      let connectingCount = 0;
+      let reconnectingCount = 0;
+      let attentionCount = 0;
+      for (const pane of this.panes.values()) {
+        const kind = pane.cell.state().kind;
+        if (kind === "live") liveCount += 1;
+        else if (kind === "catching_up") catchingUpCount += 1;
+        else if (kind === "connecting" || kind === "resolving" || kind === "not_opened") connectingCount += 1;
+        else if (isReconnectingKind(kind)) reconnectingCount += 1;
+        else if (isAttentionKind(kind)) attentionCount += 1;
+      }
+      paneAttention = attentionCount > 0 || reconnectingCount > 0;
+      if (liveCount > 0) parts.push(`${liveCount} live`);
+      if (catchingUpCount > 0) parts.push(`${catchingUpCount} catching up`);
+      if (reconnectingCount > 0) {
+        parts.push(liveCount === 0 && attentionCount === 0 && catchingUpCount === 0
+          ? `Reconnecting ${reconnectingCount} of ${totalLeaves}`
+          : `${reconnectingCount} reconnecting`);
+      }
+      if (attentionCount > 0) parts.push(`${attentionCount} ${attentionCount === 1 ? "needs attention" : "need attention"}`);
+      if (connectingCount > 0) parts.push(`${connectingCount} connecting`);
+    } else {
+      const pooled = [...this.parkedPanes.values()].filter(
+        (entry) => entry.origin === "workspace" && entry.workspaceId === item.workspaceId,
+      );
+      if (pooled.length > 0) {
+        let warmLive = 0;
+        let sleeping = 0;
+        let reconnecting = 0;
+        let attention = 0;
+        for (const entry of pooled) {
+          const kind = entry.pane.cell.state().kind;
+          if (entry.warm && entry.pane.live) {
+            warmLive += 1;
+          } else if (!entry.warm && entry.pane.controller?.isSuspended() === true) {
+            sleeping += 1;
+          } else if (isReconnectingKind(kind)) {
+            reconnecting += 1;
+          } else if (isAttentionKind(kind)) {
+            attention += 1;
+          } else if (!entry.warm && entry.pane.controller && !entry.pane.controller.isSuspended() && kind !== "live") {
+            attention += 1;
+          }
+        }
+        const cold = Math.max(0, totalLeaves - pooled.length);
+        paneAttention = attention > 0 || reconnecting > 0;
+        if (warmLive > 0) parts.push(`${warmLive} live`);
+        if (sleeping > 0) parts.push(`${sleeping} sleeping`);
+        if (reconnecting > 0) parts.push(`${reconnecting} reconnecting`);
+        if (attention > 0) parts.push(`${attention} ${attention === 1 ? "needs attention" : "need attention"}`);
+        if (cold > 0 && parts.length > 0) parts.push(`${cold} idle`);
+      }
+    }
+
+    if (savePart) parts.push(savePart);
+    return Object.freeze({
+      summary: parts.join(" · "),
+      needsAttention: paneAttention || saveNeedsAttention,
+      saving,
+    });
   }
 
   private demoteWarmEntry(poolKey: string, refreshUi = true): void {
@@ -3314,8 +3524,14 @@ export class WorkspacePage {
     pane.controller.setPresented(true);
     if (!pane.controller.isSuspended()) {
       if (pane.live) {
-        pane.cell.setState(Object.freeze({ kind: "live" as const, columns: pane.columns, rows: pane.rows, ...(pane.projectionDetail ? { detail: pane.projectionDetail } : {}) }));
-      } else if (pane.cell.state().kind === "live") {
+        pane.cell.setState(Object.freeze({
+          kind: "live" as const,
+          columns: pane.columns,
+          rows: pane.rows,
+          ...(pane.controlMode ? { mode: pane.controlMode } : {}),
+          ...(pane.projectionDetail ? { detail: pane.projectionDetail } : {}),
+        }));
+      } else if (pane.cell.state().kind === "live" || pane.cell.state().kind === "catching_up") {
         // A Warm-parked pane whose recovery had already halted (e.g. burst limit
         // or terminal detach) must never return pretending to be live.
         pane.cell.setState(paneStateFromClose(pane.lastClose ?? "attachment_failed"));
@@ -4142,8 +4358,18 @@ export class WorkspacePage {
       pane.cell.setState(Object.freeze({ kind: "connecting" as const, ...(pane.projectionDetail ? { detail: pane.projectionDetail } : {}) }));
       this.schedulePanePickerRender();
     };
+    const catchingUp = () => {
+      pane.cell.setState(Object.freeze({ kind: "catching_up" as const, columns: pane.columns, rows: pane.rows, ...(pane.projectionDetail ? { detail: pane.projectionDetail } : {}) }));
+      this.schedulePanePickerRender();
+    };
     const live = () => {
-      pane.cell.setState(Object.freeze({ kind: "live" as const, columns: pane.columns, rows: pane.rows, ...(pane.projectionDetail ? { detail: pane.projectionDetail } : {}) }));
+      pane.cell.setState(Object.freeze({
+        kind: "live" as const,
+        columns: pane.columns,
+        rows: pane.rows,
+        ...(pane.controlMode ? { mode: pane.controlMode } : {}),
+        ...(pane.projectionDetail ? { detail: pane.projectionDetail } : {}),
+      }));
       this.schedulePanePickerRender();
     };
     return Object.freeze({
@@ -4196,15 +4422,48 @@ export class WorkspacePage {
             pane.columns = frame.columns;
             pane.rows = frame.rows;
             if (pane.live) {
-              pane.cell.setState(Object.freeze({ kind: "live" as const, columns: pane.columns, rows: pane.rows, ...(pane.projectionDetail ? { detail: pane.projectionDetail } : {}) }));
+              pane.cell.setState(Object.freeze({
+                kind: "live" as const,
+                columns: pane.columns,
+                rows: pane.rows,
+                ...(pane.controlMode ? { mode: pane.controlMode } : {}),
+                ...(pane.projectionDetail ? { detail: pane.projectionDetail } : {}),
+              }));
+              if (isActive) this.schedulePanePickerRender();
+            } else if (pane.cell.state().kind === "catching_up") {
+              pane.cell.setState(Object.freeze({
+                kind: "catching_up" as const,
+                columns: pane.columns,
+                rows: pane.rows,
+                ...(pane.projectionDetail ? { detail: pane.projectionDetail } : {}),
+              }));
               if (isActive) this.schedulePanePickerRender();
             }
           } else if (frame.type === "COMMIT") {
-            pane.live = true;
+            pane.live = false;
             pane.lastClose = undefined;
             pane.committedIncarnation = pane.identity?.incarnationKey;
             pane.cell.setRetainedSurface(this.hasRetainedSurface(pane));
-            pane.cell.setState(Object.freeze({ kind: "live" as const, columns: pane.columns, rows: pane.rows, ...(pane.projectionDetail ? { detail: pane.projectionDetail } : {}) }));
+            pane.cell.setState(Object.freeze({
+              kind: "catching_up" as const,
+              columns: pane.columns,
+              rows: pane.rows,
+              ...(pane.projectionDetail ? { detail: pane.projectionDetail } : {}),
+            }));
+            if (isActive) this.schedulePanePickerRender();
+          } else if (frame.type === "MODE") {
+            pane.live = true;
+            pane.lastClose = undefined;
+            pane.controlMode = frame.mode === "OBSERVE" ? "observe" : "control";
+            pane.committedIncarnation = pane.identity?.incarnationKey;
+            pane.cell.setRetainedSurface(this.hasRetainedSurface(pane));
+            pane.cell.setState(Object.freeze({
+              kind: "live" as const,
+              columns: pane.columns,
+              rows: pane.rows,
+              mode: pane.controlMode,
+              ...(pane.projectionDetail ? { detail: pane.projectionDetail } : {}),
+            }));
             if (isActive) this.schedulePanePickerRender();
           } else if (frame.type === "END") {
             this.handlePaneTransportEnd(pane, frame.reason ?? "attachment_failed");
@@ -4250,6 +4509,7 @@ export class WorkspacePage {
           if (this.panes.get(pane.cell.key) !== pane) return;
           const state = pane.cell.state();
           if (state.kind === "live") live();
+          else if (state.kind === "catching_up") catchingUp();
           else if (state.kind === "connecting") connecting();
         },
       },
@@ -4681,9 +4941,29 @@ export class WorkspacePage {
   }
 
   private setHeaderNotice(message: string): void {
+    if (this.headerNoticeFadeTimer !== undefined) {
+      clearTimeout(this.headerNoticeFadeTimer);
+      this.headerNoticeFadeTimer = undefined;
+    }
     if (!this.headerNotice) return;
     this.headerNotice.textContent = message;
     this.headerNotice.hidden = message === "";
+  }
+
+  private showTransientHeaderNotice(message: string, durationMs = 2600): void {
+    if (!this.headerNotice || !message) return;
+    // Never overwrite an active persistent warning notice.
+    if (!this.headerNotice.hidden && this.headerNoticeFadeTimer === undefined) return;
+    this.setHeaderNotice(message);
+    this.headerNoticeFadeTimer = setTimeout(() => {
+      this.headerNoticeFadeTimer = undefined;
+      if (!this.torndown && this.headerNotice?.textContent === message) {
+        this.headerNotice.textContent = "";
+        this.headerNotice.hidden = true;
+        this.updateWorkspaceStripOverflow();
+      }
+    }, durationMs);
+    this.updateWorkspaceStripOverflow();
   }
 
   private saveSwitchedPane(): void {
@@ -4795,6 +5075,9 @@ export class WorkspacePage {
       }
     } else {
       this.pendingSwitchRekey.delete(ackRec.workspaceId);
+      if (!this.editing) {
+        this.showTransientHeaderNotice(`Saved changes to ${ackRec.name}`);
+      }
     }
 
     this.renderWorkspaceStrip();
@@ -4810,6 +5093,10 @@ export class WorkspacePage {
       clearTimeout(this.headerSavedFadeTimer);
       this.headerSavedFadeTimer = undefined;
     }
+    if (this.headerNoticeFadeTimer !== undefined) {
+      clearTimeout(this.headerNoticeFadeTimer);
+      this.headerNoticeFadeTimer = undefined;
+    }
     this.headerSavedVisibleForId = workspaceId;
     this.headerSavedFadeTimer = setTimeout(() => {
       this.headerSavedFadeTimer = undefined;
@@ -4821,7 +5108,12 @@ export class WorkspacePage {
   }
 
   private handleQueueStateChange(workspaceId: string, state: WorkspaceSaveQueueState): void {
-    if (this.torndown || this.record?.workspaceId !== workspaceId) return;
+    if (this.torndown) return;
+    if (this.record?.workspaceId !== workspaceId) {
+      this.renderWorkspaceStrip();
+      if (this.switcherOpen) this.renderWorkspaceSwitcherList();
+      return;
+    }
     if (state.kind !== "saved") {
       if (this.headerSavedFadeTimer !== undefined) {
         clearTimeout(this.headerSavedFadeTimer);
@@ -4883,11 +5175,16 @@ export class WorkspacePage {
       return;
     }
     const state = queue.state;
-    const nextKey = state.kind === "saved"
+    const hasPending = queue.hasPendingChanges();
+    const uncertain = state.kind === "retrying" && queue.hasUncertainOutcome();
+    const effectiveKind = (state.kind === "saved" && hasPending) ? "saving" : state.kind;
+    const nextKey = effectiveKind === "saved"
       ? (this.headerSavedVisibleForId === record.workspaceId ? `saved:${record.workspaceId}` : "hidden")
-      : state.kind === "failed"
-        ? `failed:${record.workspaceId}:${state.reason}`
-        : `${state.kind}:${record.workspaceId}`;
+      : effectiveKind === "failed"
+        ? `failed:${record.workspaceId}:${state.kind === "failed" ? state.reason : ""}`
+        : effectiveKind === "retrying"
+          ? `retrying:${record.workspaceId}:${uncertain ? "uncertain" : "retry"}`
+          : `${effectiveKind}:${record.workspaceId}`;
     if (this.headerSaveStateKey === nextKey) return;
     this.headerSaveStateKey = nextKey;
 
@@ -4897,25 +5194,25 @@ export class WorkspacePage {
       delete el.dataset.wsSaveTone;
       return;
     }
-    if (state.kind === "pending" || state.kind === "saving") {
+    if (effectiveKind === "pending" || effectiveKind === "saving") {
       el.hidden = false;
       el.dataset.wsSaveTone = "muted";
       el.replaceChildren(this.win.document.createTextNode("Saving…"));
       return;
     }
-    if (state.kind === "saved") {
+    if (effectiveKind === "saved") {
       el.hidden = false;
       el.dataset.wsSaveTone = "ok";
       el.replaceChildren(this.win.document.createTextNode("✓ Saved"));
       return;
     }
-    if (state.kind === "retrying") {
+    if (effectiveKind === "retrying") {
       el.hidden = false;
       el.dataset.wsSaveTone = "warn";
       const retry = element("button", "ws-workspace-save-state__action", "Retry");
       retry.type = "button";
       retry.addEventListener("click", () => queue.retryNow());
-      el.replaceChildren(this.win.document.createTextNode("Not saved · "), retry);
+      el.replaceChildren(this.win.document.createTextNode(uncertain ? "Save uncertain · " : "Not saved · "), retry);
       return;
     }
     if (state.kind === "conflict") {
@@ -4957,9 +5254,10 @@ export class WorkspacePage {
       setDoneTooltip("Close editor.");
       return;
     }
-    if (state.kind === "pending" || state.kind === "saving") {
+    if (state.kind === "pending" || state.kind === "saving" || (state.kind === "saved" && queue.hasPendingChanges())) {
       el.setAttribute("aria-live", "off");
       el.dataset.wsSaveTone = "muted";
+      delete el.dataset.wsRetryKind;
       el.replaceChildren(this.win.document.createTextNode("Saving…"));
       setDoneTooltip("Close and finish saving in the background.");
       return;
@@ -4967,23 +5265,31 @@ export class WorkspacePage {
     if (state.kind === "saved") {
       el.setAttribute("aria-live", (state.savedDurationMs ?? 0) >= 600 ? "polite" : "off");
       el.dataset.wsSaveTone = "ok";
+      delete el.dataset.wsRetryKind;
       el.replaceChildren(this.win.document.createTextNode("✓ Saved"));
       setDoneTooltip("Close. Your changes are already saved.");
       return;
     }
     if (state.kind === "retrying") {
+      const uncertain = queue.hasUncertainOutcome();
+      const retryKind = uncertain ? "uncertain" : "retrying";
       el.setAttribute("aria-live", "assertive");
       el.dataset.wsSaveTone = "warn";
-      setDoneTooltip("Close (changes are still retrying).");
+      setDoneTooltip(uncertain ? "Close (save outcome uncertain — still retrying)." : "Close (changes are still retrying).");
       const existingRetry = el.querySelector<HTMLButtonElement>(".ws-editor__save-state-btn");
-      if (!existingRetry) {
+      if (!existingRetry || el.dataset.wsRetryKind !== retryKind) {
+        el.dataset.wsRetryKind = retryKind;
         const retry = element("button", "ws-editor__save-state-btn", "Retry now");
         retry.type = "button";
         retry.addEventListener("click", () => queue.retryNow());
-        el.replaceChildren(this.win.document.createTextNode("Not saved — retrying "), retry);
+        el.replaceChildren(
+          this.win.document.createTextNode(uncertain ? "Save outcome uncertain — retrying " : "Not saved — retrying "),
+          retry,
+        );
       }
       return;
     }
+    delete el.dataset.wsRetryKind;
     if (state.kind === "conflict") {
       el.setAttribute("aria-live", "assertive");
       el.dataset.wsSaveTone = "warn";
@@ -6907,10 +7213,18 @@ export class WorkspacePage {
     const activePane = (targetMatchesIncarnation ? capturedTarget : undefined)
       ?? (this.designated ? this.panes.get(this.designated) : this.panes.values().next().value);
     if (!activePane) return;
+    let splitSucceeded = false;
     if (this.canSplitPaneWithSession(activePane, session, "row")) {
       this.splitPaneWithSession(activePane, session, "row");
+      splitSucceeded = true;
     } else if (this.canSplitPaneWithSession(activePane, session, "column")) {
       this.splitPaneWithSession(activePane, session, "column");
+      splitSucceeded = true;
+    }
+    if (splitSucceeded) {
+      this.showQuickShellToast(`Kept as ${event.name} and split into ${this.workspaceName}`);
+    } else {
+      this.showQuickShellToast(`Kept as ${event.name} (not split — ${this.workspaceName} cannot split further)`);
     }
   }
 
@@ -7066,6 +7380,10 @@ export class WorkspacePage {
     if (this.headerSavedFadeTimer !== undefined) {
       clearTimeout(this.headerSavedFadeTimer);
       this.headerSavedFadeTimer = undefined;
+    }
+    if (this.headerNoticeFadeTimer !== undefined) {
+      clearTimeout(this.headerNoticeFadeTimer);
+      this.headerNoticeFadeTimer = undefined;
     }
     if (reason === "page_hidden") {
       for (const queue of this.saveQueues.values()) queue.dispose();

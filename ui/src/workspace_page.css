@@ -135,6 +135,14 @@ body.ws-document {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.ws-workspace-tab[data-ws-attention="true"]::after {
+  content: "";
+  flex: 0 0 auto;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--ws-warn-fg);
+}
 .ws-workspace-header button.ws-workspace-switcher__trigger {
   flex: 0 0 auto;
   min-height: 26px;
@@ -152,6 +160,9 @@ body.ws-document {
   color: var(--ws-fg);
 }
 .ws-workspace-switcher__overflow {
+  display: inline-flex;
+  align-items: center;
+  gap: .24rem;
   padding: .02rem .3rem;
   border-radius: .3rem;
   background: color-mix(in srgb, var(--ws-accent) 16%, var(--ws-chrome));
@@ -159,6 +170,18 @@ body.ws-document {
   font-size: .7rem;
   font-weight: 650;
   line-height: 1.25;
+}
+.ws-workspace-switcher__overflow[data-ws-attention="true"] {
+  background: var(--ws-warn-bg);
+  color: var(--ws-warn-fg);
+  box-shadow: inset 0 0 0 1px var(--ws-warn-border);
+}
+.ws-workspace-switcher__overflow[data-ws-attention="true"]::after {
+  content: "";
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--ws-warn-fg);
 }
 .ws-workspace-switcher__overflow[hidden] { display: none; }
 .ws-workspace-header button.ws-workspace-edit {
@@ -263,7 +286,12 @@ body.ws-document {
 .ws-workspace-switcher__refresh { cursor: pointer; background: var(--ws-chrome); }
 .ws-workspace-switcher__search:focus-visible,
 .ws-workspace-switcher__refresh:focus-visible,
-.ws-workspace-switcher__item:focus-visible { outline: 2px solid var(--ws-accent); outline-offset: 2px; }
+.ws-workspace-switcher__item:focus-visible,
+.ws-workspace-switcher__item[data-keyboard-active="true"] { outline: 2px solid var(--ws-accent); outline-offset: 2px; }
+.ws-workspace-switcher__item[data-keyboard-active="true"] {
+  border-color: var(--ws-accent);
+  background: color-mix(in srgb, var(--ws-accent) 16%, var(--ws-chrome));
+}
 .ws-workspace-switcher__list {
   flex: 1 1 auto;
   min-height: 0;
@@ -289,6 +317,17 @@ body.ws-document {
 .ws-workspace-switcher__item[data-ws-current="true"] {
   border-color: var(--ws-accent);
   background: color-mix(in srgb, var(--ws-accent) 14%, var(--ws-chrome));
+}
+.ws-workspace-switcher__item[data-ws-attention="true"] {
+  border-color: color-mix(in srgb, var(--ws-warn-border) 85%, var(--ws-border));
+}
+.ws-workspace-switcher__readiness {
+  color: var(--ws-muted);
+  font-weight: 500;
+}
+.ws-workspace-switcher__readiness[data-ws-attention="true"] {
+  color: var(--ws-warn-fg);
+  font-weight: 600;
 }
 .ws-workspace-switcher__diagram {
   flex: 0 0 2.6rem;

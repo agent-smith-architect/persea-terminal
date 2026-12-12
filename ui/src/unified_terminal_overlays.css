@@ -610,9 +610,12 @@
 .persea-unified-toolbar .persea-session-switcher a.persea-session-switcher__workspace:hover {
   border-color: var(--persea-accent, #8fc7ff);
 }
-.persea-unified-toolbar .persea-session-switcher a.persea-session-switcher__workspace:focus-visible {
-  outline: 2px solid var(--persea-chrome-fg, #e6edf3);
+.persea-unified-toolbar .persea-session-switcher a.persea-session-switcher__workspace:focus-visible,
+.persea-unified-toolbar .persea-session-switcher a.persea-session-switcher__workspace[data-keyboard-active="true"] {
+  outline: 2px solid var(--persea-accent, #8fc7ff);
   outline-offset: 2px;
+  border-color: var(--persea-accent, #8fc7ff);
+  background: color-mix(in srgb, var(--persea-accent, #8fc7ff) 14%, var(--persea-chrome-bg, #1b1e25));
 }
 .persea-session-switcher__workspace-diagram {
   flex: 0 0 2.6rem;
@@ -698,9 +701,12 @@
   cursor: pointer;
   touch-action: pan-y;
 }
-.persea-unified-toolbar .persea-session-switcher a.persea-session-switcher__row:focus-visible {
-  outline: 2px solid var(--persea-chrome-fg, #e6edf3);
+.persea-unified-toolbar .persea-session-switcher a.persea-session-switcher__row:focus-visible,
+.persea-unified-toolbar .persea-session-switcher a.persea-session-switcher__row[data-keyboard-active="true"] {
+  outline: 2px solid var(--persea-accent, #8fc7ff);
   outline-offset: 2px;
+  border-color: var(--persea-accent, #8fc7ff);
+  background: color-mix(in srgb, var(--persea-accent, #8fc7ff) 14%, var(--persea-chrome-bg, #1b1e25));
 }
 .persea-unified-toolbar .persea-session-switcher a.persea-session-switcher__row[aria-disabled="true"] {
   opacity: 1;
