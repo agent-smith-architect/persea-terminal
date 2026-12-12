@@ -344,6 +344,25 @@ equal(
   "hidden hardware cursor anchors to bottom of live content rather than parked row 0",
 );
 
+// 6b. Hidden hardware cursor parked BELOW populated content (e.g. row 59 on a 60-row grid
+//     with only rows 0..17 populated) must anchor to lastContentRow (17), never blank rows.
+equal(
+  computeNormalLiveTailTop({
+    gridOuterHeight: 976,
+    viewportHeight: 560,
+    hostTopY: 8,
+    padY: 8,
+    cellHeight: 16,
+    terminalRows: 60,
+    cursorY: 59,
+    lastContentRow: 17,
+    cursorHidden: true,
+    maximumTop: 416,
+  }),
+  0,
+  "hidden hardware cursor parked below populated content reveals populated rows rather than blank tail",
+);
+
 // 7. Partial TUI content (cursor at row 12, footer at row 15, rows 16..62 blank) reveals
 //    both cursor and footer without scrolling into blank trailing rows.
 equal(
@@ -402,6 +421,16 @@ equal(
   computeHorizontalGridLayout({ contentWidth: 375.1, viewportInnerWidth: 375, basePadX: 8 }),
   { padX: 8, hostWidth: 392, overflows: true },
   "true content overflow preserves full 8px side padding and reports overflow",
+);
+equal(
+  computeHorizontalGridLayout({ contentWidth: 592.890625 / 1.1, viewportInnerWidth: 592.890625 / 1.1, basePadX: 8 }),
+  { padX: 0, hostWidth: 539, overflows: false },
+  "CSS zoom equal extents (592.890625px / 1.1) stay non-overflowing without floor/ceil inflation",
+);
+equal(
+  computeHorizontalGridLayout({ contentWidth: 539.01, viewportInnerWidth: 592.890625 / 1.1, basePadX: 8 }),
+  { padX: 0, hostWidth: 539, overflows: false },
+  "CSS zoom 1-LayoutUnit rounding difference stays non-overflowing",
 );
 
 // Multi-realm & busy tab label formatting.

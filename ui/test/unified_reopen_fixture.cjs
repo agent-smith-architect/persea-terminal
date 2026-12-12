@@ -768,6 +768,9 @@ function startFixture(ui, options = {}) {
     adopted: false,
     lastAdoptAuthority: null,
     imageStaging: false,           // inventory advertises image staging (the dashboard then links image_realm)
+    fileBrowserRealms: "",         // optional persea-file-browser-realms meta value
+    panePathA: "",                 // optional pane_path for session A
+    fileStatEntries: {},           // optional map of path -> "file" | "dir" for /api/files/stat
     handles: new Map(),            // handle -> { purpose, consumed }
     offers: new Map(),             // losing handle -> { used }
     bindings: new Set(),           // bound sources
@@ -794,7 +797,7 @@ function startFixture(ui, options = {}) {
     geometryA: { columns: 80, rows: 24 },
     geometryB: { columns: 100, rows: 30 },
     refitOperations: [],
-    counters: { documents: 0, inventory: 0, csrf: 0, handleRequests: 0, takeovers: 0, adoptions: 0, refits: 0, websockets: 0, replays: 0, preferencesGet: 0, preferencesPut: 0, keyboardPreferencesGet: 0, keyboardPreferencesPut: 0 },
+    counters: { documents: 0, inventory: 0, csrf: 0, handleRequests: 0, takeovers: 0, adoptions: 0, refits: 0, websockets: 0, replays: 0, preferencesGet: 0, preferencesPut: 0, keyboardPreferencesGet: 0, keyboardPreferencesPut: 0, fileStat: 0 },
   };
   // The /api/snippets store double (clipboard). It is front-door state like the
   // handles and the lease, not a browser concern.
@@ -839,6 +842,9 @@ function startFixture(ui, options = {}) {
     state.lastAdoptAuthority = null;
     state.imageStaging = false;
     state.filePreviewUrl = "";
+    state.fileBrowserRealms = "";
+    state.panePathA = "";
+    state.fileStatEntries = {};
     state.preferences = { version: 1, theme: "default", font_size: null, composer_font_size: 11, terminal_position: "top-center", default_session: null, revision: 0, stored: false, available: true };
     state.dashboardPreferences = { version: 1, favorites: [], revision: 0, available: true };
     state.preferenceOperations = [];
@@ -882,6 +888,7 @@ function startFixture(ui, options = {}) {
         height: state.geometryA.rows,
         attached: state.lease ? 1 : 0,
         activity: 1_700_000_007,
+        ...(state.panePathA ? { pane_path: state.panePathA } : {}),
         authority: AUTHORITY,
         unified: state.sessionState === "adoptable" && !state.adopted
           ? { state: "adoptable" }
@@ -989,6 +996,9 @@ function startFixture(ui, options = {}) {
         if (typeof input.adopted === "boolean") state.adopted = input.adopted;
         if (typeof input.imageStaging === "boolean") state.imageStaging = input.imageStaging;
         if (typeof input.filePreviewUrl === "string") state.filePreviewUrl = input.filePreviewUrl;
+        if (typeof input.fileBrowserRealms === "string") state.fileBrowserRealms = input.fileBrowserRealms;
+        if (typeof input.panePathA === "string") state.panePathA = input.panePathA;
+        if (input.fileStatEntries && typeof input.fileStatEntries === "object") state.fileStatEntries = { ...input.fileStatEntries };
         if (input.preferences && typeof input.preferences === "object") state.preferences = { ...state.preferences, ...input.preferences };
         if (input.geometryA) state.geometryA = { ...input.geometryA };
         if (typeof input.preferencesAvailable === "boolean") state.preferences.available = input.preferencesAvailable;
@@ -1412,6 +1422,24 @@ function startFixture(ui, options = {}) {
 	  }
       return;
     }
+    if (request.method === "GET" && url.pathname === "/api/files/roots") {
+      response.setHeader("Content-Type", "application/json");
+      response.end(JSON.stringify({ roots: state.panePathA ? [{ path: state.panePathA, label: "workspace" }] : [] }));
+      return;
+    }
+    if (request.method === "GET" && url.pathname === "/api/files/stat") {
+      state.counters.fileStat += 1;
+      const reqPath = url.searchParams.get("path") || "";
+      const kind = state.fileStatEntries[reqPath];
+      response.setHeader("Content-Type", "application/json");
+      if (kind === "file" || kind === "dir") {
+        response.end(JSON.stringify({ kind }));
+      } else {
+        response.writeHead(404);
+        response.end(JSON.stringify({ error: "not_found" }));
+      }
+      return;
+    }
     if (request.method === "GET" && url.pathname === "/favicon.ico") {
       response.writeHead(204); response.end(); return;
     }
@@ -1426,6 +1454,10 @@ function startFixture(ui, options = {}) {
       if (state.filePreviewUrl) {
         const escaped = state.filePreviewUrl.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
         htmlDoc = htmlDoc.replace("</head>", `<meta name="persea-file-preview-url" content="${escaped}"></head>`);
+      }
+      if (state.fileBrowserRealms) {
+        const escaped = state.fileBrowserRealms.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+        htmlDoc = htmlDoc.replace("</head>", `<meta name="persea-file-browser-realms" content="${escaped}"></head>`);
       }
       response.end(htmlDoc);
       return;

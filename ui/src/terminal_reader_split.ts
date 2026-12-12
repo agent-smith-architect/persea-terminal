@@ -12,6 +12,7 @@ export type ReaderSplitSyncState = Readonly<{
   cellHeight: number;
   cellWidth: number;
   gridWidthPx: string;
+  padXPx?: number;
   fontFamily: string;
   fontSizePx: number;
   letterSpacing: string;
@@ -105,6 +106,7 @@ export class TerminalReaderSplit {
   private lastBufferLength = 0;
   private lastCellHeight = 0;
   private lastCellWidth = 0;
+  private lastPadX = -1;
   private lastCols = 0;
   private selection?: ReaderSelection;
   private selectionAnchor?: { absRow: number; col: number };
@@ -410,9 +412,16 @@ export class TerminalReaderSplit {
       ? Math.max(0, (this.scroller.scrollTop - READER_PAD_Y) / prevCellHeight)
       : 0;
 
+    const padX = state.padXPx !== undefined && Number.isFinite(state.padXPx) && state.padXPx >= 0
+      ? Math.round(state.padXPx)
+      : READER_PAD_X_FALLBACK;
+    if (this.lastPadX !== padX) {
+      this.range.style.setProperty("--persea-unified-pad-x", `${padX}px`);
+      this.lastPadX = padX;
+    }
     const contentHeight = Math.max(0, totalRows * cellHeight + READER_PAD_Y * 2);
     this.range.style.height = `${contentHeight}px`;
-    this.range.style.width = state.gridWidthPx || `${terminal.cols * cellWidth + READER_PAD_X_FALLBACK * 2}px`;
+    this.range.style.width = state.gridWidthPx || `${terminal.cols * cellWidth + padX * 2}px`;
 
     // Maintain parked scroll position across scrollback ring eviction and
     // cell-height changes (font refits), and keep Live-following pinned to the
