@@ -66,7 +66,7 @@ export const PANE_STATE_KINDS: readonly PaneStateKind[] = Object.freeze([
 // to compile, so the browser gate's FW-blank sample can never silently omit
 // one.
 const PROJECTION_PANE_STATE_SET = {
-  adoptable: true, blocked_alt_screen: true, blocked_multi_pane: true, blocked_multi_window: true, blocked_foreign_server: true, slots_exhausted: true, unavailable: true,
+  adoptable: true, recovering: true, blocked_alt_screen: true, blocked_multi_pane: true, blocked_multi_window: true, blocked_foreign_server: true, slots_exhausted: true, unavailable: true,
 } satisfies Record<ProjectionPaneState, true>;
 export const PROJECTION_PANE_STATES: readonly ProjectionPaneState[] = Object.freeze(Object.keys(PROJECTION_PANE_STATE_SET) as ProjectionPaneState[]);
 
@@ -161,10 +161,14 @@ export function paneStateCopy(state: PaneState): PaneStateCopy {
     case "duplicate_refused": return copy("blocked", "duplicate", "Already open in this workspace", "A workspace opens each session once. Remove this pane or point it at another session.", ["dashboard"]);
     case "realm_unavailable": return copy("failed", "realm unavailable", "This realm is unreachable", "The realm that hosts this session did not answer. Retry when it is back.", ["retry"]);
     case "projection": {
-      const detail = state.state === "adoptable" ? "This session is being adopted into the unified terminal." : unifiedBlockedMessage(state.state);
-      return state.state === "adoptable"
-        ? copy("waiting", "adopting", "Adopting", detail)
-        : copy("blocked", state.state.replace(/_/g, " "), "Cannot open here", detail, ["retry", "dashboard"], state.state);
+      if (state.state === "adoptable") {
+        return copy("waiting", "adopting", "Adopting", "This session is being adopted into the unified terminal.");
+      }
+      if (state.state === "recovering") {
+        return copy("waiting", "recovering", "Recovering", unifiedBlockedMessage("recovering"), ["retry"], "recovering");
+      }
+      const detail = unifiedBlockedMessage(state.state);
+      return copy("blocked", state.state.replace(/_/g, " "), "Cannot open here", detail, ["retry", "dashboard"], state.state);
     }
     case "adopt_required":
       return copy("blocked", "not enabled", "Browser access not enabled", "Enable browser access to open this session in this pane.", ["adopt", "dashboard"]);

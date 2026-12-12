@@ -242,6 +242,8 @@ export class WebSocketAttachmentTransport implements AttachmentPagePort {
   private consecutiveHistoryDepthFailures = 0;
   private failedDepthGeneration = 0;
   private readonly attachDepthByGeneration = new Map<number, HistoryChoice>();
+  private admissionDeadline?: unknown;
+  private admissionDeadlineGeneration = 0;
   private preparedDepth?: Readonly<{ generation: number; cut: bigint; rows: HistoryChoice }>;
   private preparedAttachDepth?: Readonly<{ generation: number; cut: bigint; rows: HistoryChoice }>;
   private pendingHistoryTimer?: unknown;
@@ -353,11 +355,13 @@ export class WebSocketAttachmentTransport implements AttachmentPagePort {
     if (intent.generation !== this.generation) return;
     this.retryDisabled = true;
     this.clearPendingHistoryTimer();
+    this.clearAdmissionDeadline();
     this.cancelRetryWork();
     this.setOffline(false);
     this.bankLoss();
     const socket = this.socket;
     this.cancelLiveness(socket, intent.generation);
+    this.attachDepthByGeneration.delete(intent.generation);
     this.socket = undefined;
     if (socket) closeSocket(socket, protocolFaults.has(intent.cause) ? CLOSE_CLIENT_PROTOCOL_FAULT : CLOSE_CLIENT_FAULT, intent.cause);
     // The page stops this generation, so it must also be told it ended:
@@ -393,6 +397,7 @@ export class WebSocketAttachmentTransport implements AttachmentPagePort {
   // STABLE_CONNECTION_MS and beginLossEpisode.
   connectionCaughtUp(generation: number): void {
     if (generation !== this.generation || this.committedAt === undefined || this.caughtUpAt !== undefined) return;
+    this.clearAdmissionDeadline();
     this.caughtUpAt = this.retryRuntime.now();
   }
 
@@ -469,7 +474,9 @@ export class WebSocketAttachmentTransport implements AttachmentPagePort {
     const prior = this.socket;
     const priorGeneration = this.generation;
     if (prior) {
+      this.clearAdmissionDeadline();
       this.cancelLiveness(prior, priorGeneration);
+      this.attachDepthByGeneration.delete(priorGeneration);
       this.socket = undefined;
       this.notifyClosed(priorGeneration, reason);
       closeSocket(prior, CLOSE_ORDERLY, reason);
@@ -536,10 +543,15 @@ export class WebSocketAttachmentTransport implements AttachmentPagePort {
   disconnect(reason = "client_disconnect"): void {
     this.clearPendingHistoryTimer();
     this.clearOpenDeadline();
+    this.clearAdmissionDeadline();
     const socket = this.socket;
-    if (!socket) return;
+    if (!socket) {
+      this.attachDepthByGeneration.clear();
+      return;
+    }
     const generation = this.generation;
     this.cancelLiveness(socket, generation);
+    this.attachDepthByGeneration.delete(generation);
     this.socket = undefined;
     this.notifyClosed(generation, reason);
     closeSocket(socket, CLOSE_ORDERLY, reason);
@@ -591,6 +603,10 @@ export class WebSocketAttachmentTransport implements AttachmentPagePort {
       // bounded admission deadline.
       this.armAttemptDeadline(this.activeAttempt, ADMISSION_DEADLINE_MS);
     }
+    // Supervise PREPARE -> replay -> COMMIT -> MODE for EVERY socket (initial
+    // and retry alike), extending on genuine replay progress and clearing only
+    // when first MODE catches up.
+    this.armAdmissionDeadline(socket, generation);
     this.cancelLiveness();
     const heartbeat = new TransportLiveness(
       (payload) => socket.send(payload),
@@ -660,6 +676,14 @@ export class WebSocketAttachmentTransport implements AttachmentPagePort {
     let result: "ENQUEUED" | "STALE" | "CLOSED" | undefined;
     try {
       const frame = decodeServerFrame(event.data);
+      if (this.caughtUpAt === undefined && this.admissionDeadline !== undefined && this.admissionDeadlineGeneration === generation) {
+        if (frame.type === "MODE") {
+          this.clearAdmissionDeadline();
+        } else if (frame.type === "PREPARE" || frame.type === "LIVE" || frame.type === "COMMIT") {
+          // Genuine admission/replay progress extends the bounded admission watchdog.
+          this.armAdmissionDeadline(socket, generation);
+        }
+      }
       if (frame.type === "PREPARE") this.recordPreparedSource(generation, frame.source);
       if (frame.type === "PREPARE" && frame.kind === "HISTORY") {
         this.preparedDepth = Object.freeze({ generation, cut: frame.cut, rows: frame.effectiveHistoryRows });
@@ -697,7 +721,9 @@ export class WebSocketAttachmentTransport implements AttachmentPagePort {
   private onClose(socket: AttachmentWebSocket, generation: number, event: CloseEvent): void {
     if (this.socket !== socket || generation !== this.generation) return;
     this.clearOpenDeadline();
+    this.clearAdmissionDeadline();
     this.cancelLiveness(socket, generation);
+    this.attachDepthByGeneration.delete(generation);
     this.socket = undefined;
     this.recordHistoryDepthFailure(generation);
     this.finishSocketAttempt(socket, true);
@@ -746,10 +772,29 @@ export class WebSocketAttachmentTransport implements AttachmentPagePort {
     this.openDeadline = undefined;
   }
 
+  private armAdmissionDeadline(socket: AttachmentWebSocket, generation: number): void {
+    this.clearAdmissionDeadline();
+    this.admissionDeadlineGeneration = generation;
+    this.admissionDeadline = this.retryRuntime.setTimeout(() => {
+      if (this.admissionDeadlineGeneration !== generation) return;
+      this.admissionDeadline = undefined;
+      if (this.socket !== socket || generation !== this.generation || this.caughtUpAt !== undefined) return;
+      this.closeCurrent(socket, generation, "reconnect_attempt_timeout", true);
+    }, ADMISSION_DEADLINE_MS);
+  }
+
+  private clearAdmissionDeadline(): void {
+    if (this.admissionDeadline !== undefined) this.retryRuntime.clearTimeout(this.admissionDeadline);
+    this.admissionDeadline = undefined;
+    this.admissionDeadlineGeneration = 0;
+  }
+
   private closeCurrent(socket: AttachmentWebSocket, generation: number, reason: string, retryable: boolean): boolean {
     if (this.socket !== socket || generation !== this.generation) return false;
     this.clearOpenDeadline();
+    this.clearAdmissionDeadline();
     this.cancelLiveness(socket, generation);
+    this.attachDepthByGeneration.delete(generation);
     this.socket = undefined;
     if (retryable) this.recordHistoryDepthFailure(generation);
     this.finishSocketAttempt(socket, true);

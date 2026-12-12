@@ -2961,6 +2961,97 @@ test("refreshCSRFToken waits briefly for WebKit asynchronous Set-Cookie visibili
   equal(fetches, 1, "refreshCSRFToken should succeed within a single /api/csrf fetch");
 });
 
+test("admission_watchdog_supervises_initial_socket_through_mode_and_extends_on_live_progress", async () => {
+  const sockets: TransportFakeSocket[] = [];
+  const reconnect = new FakeReconnectClock();
+  const liveness = new FakeLivenessClock();
+  const statuses: Array<{ state: string; attempt: number; delayMs?: number }> = [];
+  const closedReasons: string[] = [];
+  const transport = new WebSocketAttachmentTransport(
+    "ws://example.test/ws",
+    () => { const s = new TransportFakeSocket(0); sockets.push(s); return s as unknown as AttachmentWebSocket; },
+    ["persea-terminal.v3", "persea-handle.initial"],
+    async () => ({ url: "ws://example.test/ws", protocols: ["persea-terminal.v3", "persea-handle.fresh"] }),
+    () => 0.5,
+    reconnect.runtime,
+    liveness.runtime,
+  );
+  transport.bind({
+    openTransport: () => {},
+    receiveDecoded: () => "ENQUEUED",
+    transportClosed: (_gen, reason) => closedReasons.push(reason),
+    reconnectStatus: (status) => { statuses.push(status); },
+  });
+
+  // 1. Initial socket opens, receives PREPARE + COMMIT, but server never sends MODE ->
+  //    admission watchdog must close with reconnect_attempt_timeout and schedule retry!
+  transport.connect();
+  sockets[0]!.readyState = 1;
+  sockets[0]!.emit("open", {});
+  sockets[0]!.emit("message", { data: encodeServerFrame(prepare()) });
+  transport.connectionCommitted(1);
+  // Advance 8s (inside 10s deadline), send LIVE frame -> deadline MUST extend!
+  await reconnect.advance(8_000);
+  equal(closedReasons.length, 0, "socket must stay open while inside initial admission deadline");
+  sockets[0]!.emit("message", { data: encodeServerFrame(live()) });
+  // Advance another 8s (16s total since open, 8s since LIVE) -> still alive thanks to progress extension!
+  await reconnect.advance(8_000);
+  equal(closedReasons.length, 0, "LIVE replay progress must extend admission deadline");
+  // Now stall past 10s with no MODE -> admission deadline trips!
+  await reconnect.advance(2_500);
+  equal(closedReasons[closedReasons.length - 1], "reconnect_attempt_timeout", "stalled COMMIT->MODE must time out with reconnect_attempt_timeout");
+  assert(statuses.some((s) => s.state === "WAITING"), "stalled admission must schedule reconnect");
+
+  // 2. Retry opens socket 2, receives PREPARE + COMMIT + MODE (connectionCaughtUp) ->
+  //    admission watchdog clears cleanly and idle socket survives well past 10s!
+  await reconnect.advance(2_000);
+  await Promise.resolve();
+  await Promise.resolve();
+  const s2 = sockets[sockets.length - 1]!;
+  s2.readyState = 1;
+  s2.emit("open", {});
+  s2.emit("message", { data: encodeServerFrame(prepare()) });
+  transport.connectionCommitted(2);
+  transport.connectionCaughtUp(2);
+  const closedBeforeIdle = closedReasons.length;
+  await reconnect.advance(30_000);
+  equal(closedReasons.length, closedBeforeIdle, "catching up (MODE) must clear admission watchdog");
+  transport.detach("destroyed");
+});
+
+test("attach_depth_map_prunes_retired_generations", async () => {
+  const sockets: TransportFakeSocket[] = [];
+  const reconnect = new FakeReconnectClock();
+  const liveness = new FakeLivenessClock();
+  const transport = new WebSocketAttachmentTransport(
+    "ws://example.test/ws",
+    () => { const s = new TransportFakeSocket(0); sockets.push(s); return s as unknown as AttachmentWebSocket; },
+    ["persea-terminal.v3", "persea-handle.initial"],
+    async () => ({ url: "ws://example.test/ws", protocols: ["persea-terminal.v3", "persea-handle.fresh"] }),
+    () => 0.5,
+    reconnect.runtime,
+    liveness.runtime,
+  );
+  transport.bind({ openTransport: () => {}, receiveDecoded: () => "ENQUEUED", transportClosed: () => {} });
+  transport.connect();
+  for (let i = 0; i < 6; i += 1) {
+    const sock = sockets[sockets.length - 1]!;
+    sock.readyState = 1;
+    sock.emit("open", {});
+    sock.emit("message", { data: encodeServerFrame(prepare()) });
+    transport.connectionCommitted(i + 1);
+    transport.connectionCaughtUp(i + 1);
+    transport.retryHistoryDepth(i + 1, { type: "HISTORY_REQUEST", version: 1, source: "source", epoch: 1n, request: BigInt(i + 1), historyRows: 1_000 });
+    transport.detach("page_hidden");
+    transport.attachAgain({ directEndpoint: () => ({ url: "ws://example.test/ws", protocols: ["persea-terminal.v3", `persea-handle.next${i}`] }) });
+    await Promise.resolve();
+    await Promise.resolve();
+  }
+  const depthMap = (transport as unknown as { attachDepthByGeneration: Map<number, unknown> }).attachDepthByGeneration;
+  assert(depthMap.size <= 1, `retired generation entries leaked in attachDepthByGeneration (size=${depthMap.size})`);
+  transport.detach("destroyed");
+});
+
 async function main(): Promise<void> {
   const outcomes: Array<{ name: string; status: "PASS" | "FAIL"; error?: string }> = [];
   for (const entry of tests) {

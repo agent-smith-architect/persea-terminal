@@ -33,8 +33,8 @@ for (const reason of [
 
 for (const reason of UNIFIED_REATTACH_REASONS) assert.equal(classifyUnifiedClose(reason), "reattach");
 
-// Rotation and lag close only this attachment view and are reconnectable.
-for (const reason of ["generation_rotated", "generation_refit", "subscriber_lagged"]) {
+// Rotation, recovery, and lag close only this attachment view and are reconnectable.
+for (const reason of ["generation_rotated", "generation_refit", "generation_recovering", "subscriber_lagged"]) {
   assert.ok(UNIFIED_SUBSCRIBER_CLOSE_REASONS.has(reason), `subscriber close reason must be enumerated: ${reason}`);
   assert.equal(classifyUnifiedClose(reason), "reattach", `subscriber close must be reconnectable: ${reason}`);
   assert.ok(!UNIFIED_TERMINAL_REASONS.has(reason), `subscriber close must never be terminal: ${reason}`);
@@ -154,7 +154,7 @@ for (const reason of UNIFIED_INTERNAL_REASONS) assert.equal(classifyUnifiedClose
   for (const sentinel of [
     "bad_liveness", "bad_attachment", "observe_mode", "websocket_message_type",
     "control_displaced", "takeover_superseded",
-    "unified_unavailable", "bad_history", "generation_rotated", "generation_refit", "subscriber_lagged", "generation_failed", "refit_faulted",
+    "unified_unavailable", "bad_history", "generation_rotated", "generation_refit", "generation_recovering", "subscriber_lagged", "generation_failed", "refit_faulted",
     "liveness_protocol", "malformed_frame", "attachment_fault", "takeover_requested", "destroyed",
   ]) {
     assert.ok(emitted.has(sentinel), `extraction lost a known emitted reason: ${sentinel}`);
@@ -184,7 +184,7 @@ for (const reason of UNIFIED_INTERNAL_REASONS) assert.equal(classifyUnifiedClose
     stale_target: "terminal", unified_unavailable: "terminal",
     // Broker typed subscriber closes (internal/proto SubscriberCloseReason):
     // this attachment's view of the journal ended; the session did not.
-    generation_rotated: "reattach", generation_refit: "reattach", subscriber_lagged: "reattach", generation_failed: "terminal", refit_faulted: "terminal",
+    generation_rotated: "reattach", generation_refit: "reattach", generation_recovering: "reattach", subscriber_lagged: "reattach", generation_failed: "terminal", refit_faulted: "terminal",
     // Client transport self-closes.
     liveness_protocol: "terminal", refusal_protocol: "terminal", input_protocol: "terminal",
     // The transport stops retrying on these, so the page must render them.
@@ -259,7 +259,7 @@ assert.equal(unifiedCloseNotice("generation_rotated").headline, "Refreshing term
 // Reconnect is offered exactly where a fresh attachment can clear the notice:
 // the offline state, every page-limited reattach stop, and the peer protocol
 // faults the transport stopped on. Refusals a retry would replay get none.
-for (const reason of ["reconnect_offline", "reconnect_exhausted", "unified_unavailable", "subscriber_lagged", "generation_rotated", "generation_refit",
+for (const reason of ["reconnect_offline", "reconnect_exhausted", "unified_unavailable", "subscriber_lagged", "generation_rotated", "generation_refit", "generation_recovering", "reattach_paused",
   "malformed_frame", "liveness_protocol", "refusal_protocol", "input_protocol", "attachment_fault"]) {
   assert.ok(UNIFIED_RECONNECTABLE_NOTICES.has(reason), `a fresh attachment can clear ${reason}; it must offer Reconnect`);
   assert.ok(unifiedCloseNotice(reason).headline !== "This terminal is unavailable", `${reason} must carry reviewed copy`);
@@ -278,6 +278,7 @@ assert.equal(unifiedCloseNotice("generation_failed").headline, "Terminal history
 // A handoff re-attaches like any reattach reason; only its retry budget differs.
 for (const reason of UNIFIED_HANDOFF_REASONS) assert.equal(classifyUnifiedClose(reason), "reattach", `${reason} must stay a reattach close`);
 assert.ok(!UNIFIED_HANDOFF_REASONS.has("subscriber_lagged"), "a lagging view is a loss, not a handoff: its loop must spend the episode");
+assert.ok(!UNIFIED_HANDOFF_REASONS.has("generation_recovering"), "recovery must spend the bounded retry episode rather than looping as a steady-state handoff");
 
 // Automatic control claims: operator intent always; otherwise only a visible
 // page, and only within the stale-lease window after losing its own control.

@@ -485,6 +485,16 @@ export type WorkspaceBootHandle = Readonly<{
   dispose(): void;
 }>;
 
+const SHARED_SAVE_QUEUES = new WeakMap<Window, Map<string, WorkspaceSaveQueue>>();
+function sharedSaveQueuesForWindow(win: Window): Map<string, WorkspaceSaveQueue> {
+  let queues = SHARED_SAVE_QUEUES.get(win);
+  if (!queues) {
+    queues = new Map<string, WorkspaceSaveQueue>();
+    SHARED_SAVE_QUEUES.set(win, queues);
+  }
+  return queues;
+}
+
 export async function bootWorkspace(options: WorkspaceBootOptions): Promise<WorkspaceBootHandle> {
   // Capture scalar boot settings separately and consume `promoted` outside
   // the long-lived route listeners so a retired promoted controller and its
@@ -609,6 +619,7 @@ export async function bootWorkspace(options: WorkspaceBootOptions): Promise<Work
         historyRows: bootHistoryRows ?? readScrollbackRows(),
         workspaceAPI,
         initialWorkspaces: list.items,
+        saveQueues: sharedSaveQueuesForWindow(win),
         onNavigateURL: updateLocation,
       });
       activePage = page;
@@ -677,6 +688,7 @@ export async function bootWorkspace(options: WorkspaceBootOptions): Promise<Work
       record,
       workspaceAPI,
       initialWorkspaces: allWorkspaces,
+      saveQueues: sharedSaveQueuesForWindow(win),
       onNavigateURL: updateLocation,
     });
     activePage = page;
@@ -755,6 +767,7 @@ export async function bootWorkspace(options: WorkspaceBootOptions): Promise<Work
         historyRows: bootHistoryRows ?? readScrollbackRows(),
         workspaceAPI,
         initialWorkspaces: promoted.initialWorkspaces ?? [],
+        saveQueues: sharedSaveQueuesForWindow(win),
         onNavigateURL: updateLocation,
       });
       activePage = page;
@@ -800,6 +813,7 @@ type PaneRuntime = {
   rows: number;
   live: boolean;
   adoptAttempts: number;
+  recoverAttempts?: number;
   lastClose?: string;
   transportGeneration: number;
   projectionDetail?: UnifiedInventoryDetail;
@@ -865,6 +879,7 @@ export type WorkspacePageOptions = Readonly<{
   preferences?: OperatorPreferencesService;
   snippets?: SnippetService;
   initialWorkspaces?: readonly WorkspaceRecord[];
+  saveQueues?: Map<string, WorkspaceSaveQueue>;
   onNavigateURL?: (url: string, mode: "push" | "replace") => void;
   warmMaxPanes?: number;
   warmIdleMs?: number;
@@ -873,6 +888,13 @@ export type WorkspacePageOptions = Readonly<{
 const ADOPT_MAX_ATTEMPTS = 6;
 const ADOPT_BASE_DELAY_MS = 250;
 const ADOPT_MAX_DELAY_MS = 4_000;
+const RECOVER_MAX_ATTEMPTS = 4;
+const RECOVER_BASE_DELAY_MS = 1_000;
+const RECOVER_MAX_DELAY_MS = 4_000;
+const MAX_CONCURRENT_ATTACHES = 3;
+const RESUME_WAVE_SIZE = 2;
+const RESUME_WAVE_BASE_MS = 70;
+const RESUME_WAVE_JITTER_MS = 60;
 
 export class WorkspacePage {
   private readonly root: HTMLElement;
@@ -915,7 +937,11 @@ export class WorkspacePage {
     preAliasTree?: WorkspaceNode;
     unsavedLiveBannerDismissed: boolean;
   };
-  private readonly saveQueues = new Map<string, WorkspaceSaveQueue>();
+  private readonly saveQueues: Map<string, WorkspaceSaveQueue>;
+  private inflightWorkspaceList?: ReturnType<WorkspaceAPI["list"]>;
+  private panePickerFrame?: number;
+  private readonly resumeTimers = new Set<number>();
+  private readonly recoverTimers = new Set<number>();
   private readonly pendingSwitchRekey = new Set<string>();
   private readonly textCommitTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private headerSavedFadeTimer?: ReturnType<typeof setTimeout>;
@@ -1054,6 +1080,7 @@ export class WorkspacePage {
     this.root = options.root;
     this.win = options.win;
     this.inventory = options.inventory;
+    this.saveQueues = options.saveQueues ?? new Map<string, WorkspaceSaveQueue>();
     this.warmMaxPanes = Math.max(0, options.warmMaxPanes ?? WORKSPACE_WARM_MAX_PANES);
     this.warmIdleMs = Math.max(0, options.warmIdleMs ?? WORKSPACE_WARM_IDLE_MS);
     this.scratchId = options.scratchId;
@@ -1065,6 +1092,23 @@ export class WorkspacePage {
       ...(typeof navigator !== "undefined" && navigator.clipboard ? { clipboard: navigator.clipboard } : {}),
     });
     this.record = options.record;
+    // Reattach any save queues that survived a same-document route transition
+    // (e.g. Browser Back/Forward) so in-flight and queued edits keep updating
+    // live workspace metadata without duplicating or losing writes.
+    for (const [workspaceId, queue] of Array.from(this.saveQueues.entries())) {
+      if (queue.isIdle()) {
+        queue.dispose();
+        this.saveQueues.delete(workspaceId);
+        continue;
+      }
+      this.bindSaveQueueCallbacks(workspaceId, queue);
+      const ackRec = queue.acknowledged;
+      this.workspacesList = this.mergeForwardWorkspaceList([ackRec]);
+      if (this.record?.workspaceId === workspaceId) {
+        this.record = mergeForwardRevision(this.record, ackRec);
+        this.workspaceName = this.record.name;
+      }
+    }
     // The service itself probes localStorage defensively. Accessing the getter
     // here would let a browser privacy refusal abort the whole workspace before
     // the server/default fallback can render.
@@ -1910,11 +1954,14 @@ export class WorkspacePage {
     await this.preferences.load();
     if (this.torndown) return;
     const navGen = this.navigationGeneration;
-    const snapshot = this.inventory.latest() ?? await this.inventory.snapshot(undefined, -1);
+    const latest = this.inventory.latest();
+    const snapshot = (latest && this.inventory.isCurrentFreshForHandles())
+      ? latest
+      : await this.inventory.snapshot(undefined, latest?.generation ?? -1);
     if (this.torndown || navGen !== this.navigationGeneration) return;
     this.syncQuickShellTargets(snapshot.inventory);
     this.presentationGeneration = snapshot.generation;
-    await Promise.all(initialTargets.map(({ entry, pane }) => this.attachLeaf(entry, snapshot, navGen, pane, allowAdopt)));
+    await this.attachTargetsBounded(initialTargets, snapshot, navGen, allowAdopt);
     if (this.torndown || navGen !== this.navigationGeneration) return;
     this.renderWorkspaceStrip();
     this.renderPanePicker();
@@ -1985,7 +2032,7 @@ export class WorkspacePage {
     this.renderPanePicker();
     this.syncQuickShellTargets(snapshot.inventory);
     this.presentationGeneration = snapshot.generation;
-    await Promise.all(newTargets.map(({ entry, pane }) => this.attachLeaf(entry, snapshot, navGen, pane)));
+    await this.attachTargetsBounded(newTargets, snapshot, navGen, true);
     if (this.torndown || navGen !== this.navigationGeneration) return;
     this.renderWorkspaceStrip();
     this.renderPanePicker();
@@ -2185,7 +2232,23 @@ export class WorkspacePage {
     return switched.length === 1 ? switched[0] : undefined;
   }
 
+  private schedulePanePickerRender(): void {
+    if (this.torndown || this.panePickerFrame !== undefined) return;
+    if (typeof this.win.requestAnimationFrame !== "function") {
+      this.renderPanePicker();
+      return;
+    }
+    this.panePickerFrame = this.win.requestAnimationFrame(() => {
+      this.panePickerFrame = undefined;
+      if (!this.torndown) this.renderPanePicker();
+    });
+  }
+
   private renderPanePicker(): void {
+    if (this.panePickerFrame !== undefined) {
+      this.win.cancelAnimationFrame?.(this.panePickerFrame);
+      this.panePickerFrame = undefined;
+    }
     const entries = this.view ? leafEntries(this.view.tree()) : [];
     const zoomedKey = this.view?.zoomedKey();
     const scratch = this.isScratch();
@@ -3152,6 +3215,12 @@ export class WorkspacePage {
         this.workspaceViewStates.delete(workspaceId);
       }
     }
+    for (const [workspaceId, queue] of Array.from(this.saveQueues.entries())) {
+      if (!knownIds.has(workspaceId) && queue.isIdle()) {
+        queue.dispose();
+        this.saveQueues.delete(workspaceId);
+      }
+    }
     for (const [poolKey, entry] of Array.from(this.parkedPanes.entries())) {
       if (entry.origin !== "workspace" || !entry.workspaceId) continue;
       if (!knownIds.has(entry.workspaceId)) {
@@ -3590,7 +3659,7 @@ export class WorkspacePage {
     const attachWork = newTargets.length > 0
       ? this.attachAddedEntries(newTargets, navGen)
       : Promise.resolve();
-    const listReconcile = api.list().then((listResult) => {
+    const listReconcile = this.listWorkspacesCoalesced(api).then((listResult) => {
       if (this.torndown || reqGen !== this.switchRequestGeneration || navGen !== this.navigationGeneration || this.savingAs) return;
       this.workspacesList = this.mergeForwardWorkspaceList(listResult.items);
       this.evictDeletedWorkspaces(listResult.items);
@@ -3875,6 +3944,53 @@ export class WorkspacePage {
     return navGen === undefined || navGen === this.navigationGeneration;
   }
 
+  private listWorkspacesCoalesced(api: WorkspaceAPI): ReturnType<WorkspaceAPI["list"]> {
+    if (this.inflightWorkspaceList) return this.inflightWorkspaceList;
+    const req = api.list();
+    this.inflightWorkspaceList = req;
+    void req.finally(() => {
+      if (this.inflightWorkspaceList === req) {
+        this.inflightWorkspaceList = undefined;
+      }
+    });
+    return req;
+  }
+
+  private async attachTargetsBounded(
+    targets: readonly Readonly<{ entry: LeafEntry; pane: PaneRuntime }>[],
+    snapshot: InventorySnapshot,
+    navGen: number,
+    allowAdopt: boolean,
+  ): Promise<void> {
+    if (targets.length === 0 || this.torndown || navGen !== this.navigationGeneration) return;
+    const ordered = [...targets].sort((a, b) => {
+      const aDes = a.pane.cell.key === this.designated ? 0 : 1;
+      const bDes = b.pane.cell.key === this.designated ? 0 : 1;
+      return aDes - bDes;
+    });
+    const concurrency = Math.min(MAX_CONCURRENT_ATTACHES, ordered.length);
+    let cursor = 0;
+    const worker = async (): Promise<void> => {
+      while (cursor < ordered.length) {
+        if (this.torndown || navGen !== this.navigationGeneration) return;
+        const item = ordered[cursor]!;
+        cursor += 1;
+        await this.attachLeaf(item.entry, snapshot, navGen, item.pane, allowAdopt);
+      }
+    };
+    await Promise.all(Array.from({ length: concurrency }, () => worker()));
+  }
+
+  private clearRecoverTimers(): void {
+    for (const id of this.recoverTimers) this.win.clearTimeout(id);
+    this.recoverTimers.clear();
+  }
+
+  private clearResumeTimers(): void {
+    for (const id of this.resumeTimers) this.win.clearTimeout(id);
+    this.resumeTimers.clear();
+  }
+
   // Per-leaf admission: resolve → adopt if adoptable → mount own controller.
   // Every outcome renders in the cell; a sibling is never touched. Carries the
   // exact reserved PaneRuntime across awaits so a superseded continuation can
@@ -3888,19 +4004,39 @@ export class WorkspacePage {
   ): Promise<void> {
     const pane = expectedPane ?? this.panes.get(entry.key);
     if (!pane || pane.controller !== undefined || !this.paneIsActive(pane, navGen)) return;
-    const resolution = resolveLeaf(snapshot, entry.leaf.session);
+    let resolution = resolveLeaf(snapshot, entry.leaf.session);
     if (resolution.kind === "resolved" && resolution.session.unified?.state === "adoptable" && !allowAdopt) {
       pane.identity = resolution.identity;
       pane.cell.setState(Object.freeze({ kind: "adopt_required" }));
-      this.renderPanePicker();
+      this.schedulePanePickerRender();
       return;
     }
     pane.cell.setState(resolutionPaneState(resolution, entry.leaf));
-    this.renderPanePicker();
+    this.schedulePanePickerRender();
     if (resolution.kind !== "resolved") return;
-    const { session } = resolution;
+    let { session } = resolution;
     const projection = session.unified;
+    if (projection?.state === "recovering") {
+      pane.identity = resolution.identity;
+      const attempt = (pane.recoverAttempts ?? 0) + 1;
+      if (attempt <= RECOVER_MAX_ATTEMPTS) {
+        pane.recoverAttempts = attempt;
+        const base = Math.min(RECOVER_MAX_DELAY_MS, RECOVER_BASE_DELAY_MS * (2 ** (attempt - 1)));
+        const delay = Math.round(base * (0.8 + Math.random() * 0.4));
+        const timerId = this.win.setTimeout(() => {
+          this.recoverTimers.delete(timerId);
+          if (!this.paneIsActive(pane, navGen) || pane.controller !== undefined) return;
+          void this.inventory.snapshot(undefined, snapshot.generation).then((nextSnap) => {
+            if (!this.paneIsActive(pane, navGen) || pane.controller !== undefined) return;
+            return this.attachLeaf(entry, nextSnap, navGen, pane, allowAdopt);
+          }).catch(() => undefined);
+        }, delay);
+        this.recoverTimers.add(timerId);
+      }
+      return;
+    }
     if (!projection || (projection.state !== "open" && projection.state !== "adoptable")) return;
+    pane.recoverAttempts = 0;
     pane.identity = resolution.identity;
     if (projection.state === "adoptable") {
       const adopted = await this.adopt(pane, resolution.identity, navGen);
@@ -3917,11 +4053,41 @@ export class WorkspacePage {
       } catch {
         if (pane.controller === undefined && this.paneIsActive(pane, navGen)) {
           pane.cell.setState(Object.freeze({ kind: "failed", reason: "attach_failed" }));
-          this.renderPanePicker();
+          this.schedulePanePickerRender();
         }
         return;
       }
       if (pane.controller !== undefined || !this.paneIsActive(pane, navGen)) return;
+    }
+    // Atomically verify & claim the control handle from the current fresh
+    // snapshot before opening the WebSocket so an await (adopt/CSRF) or
+    // concurrent attach can never replay a spent or stale handle.
+    if (!this.inventory.tryConsumeHandle(session.handles.control, resolution.snapshotGeneration)) {
+      let freshSnapshot: InventorySnapshot;
+      try {
+        freshSnapshot = await this.inventory.snapshot(undefined, resolution.snapshotGeneration);
+      } catch {
+        if (pane.controller === undefined && this.paneIsActive(pane, navGen)) {
+          pane.cell.setState(Object.freeze({ kind: "failed", reason: "session_list_unavailable" }));
+          this.schedulePanePickerRender();
+        }
+        return;
+      }
+      if (pane.controller !== undefined || !this.paneIsActive(pane, navGen)) return;
+      const freshResolution = resolveLeaf(freshSnapshot, entry.leaf.session);
+      if (freshResolution.kind !== "resolved" || freshResolution.session.unified?.state !== "open") {
+        pane.cell.setState(resolutionPaneState(freshResolution, entry.leaf));
+        this.schedulePanePickerRender();
+        return;
+      }
+      if (!this.inventory.tryConsumeHandle(freshResolution.session.handles.control, freshResolution.snapshotGeneration)) {
+        pane.cell.setState(Object.freeze({ kind: "failed", reason: "attach_failed" }));
+        this.schedulePanePickerRender();
+        return;
+      }
+      resolution = freshResolution;
+      session = freshResolution.session;
+      pane.identity = freshResolution.identity;
     }
     this.mountController(entry.key, pane, resolution, initialCSRF);
   }
@@ -3974,11 +4140,11 @@ export class WorkspacePage {
   private paneHostPolicy(pane: PaneRuntime): UnifiedPaneHostPolicy {
     const connecting = () => {
       pane.cell.setState(Object.freeze({ kind: "connecting" as const, ...(pane.projectionDetail ? { detail: pane.projectionDetail } : {}) }));
-      this.renderPanePicker();
+      this.schedulePanePickerRender();
     };
     const live = () => {
       pane.cell.setState(Object.freeze({ kind: "live" as const, columns: pane.columns, rows: pane.rows, ...(pane.projectionDetail ? { detail: pane.projectionDetail } : {}) }));
-      this.renderPanePicker();
+      this.schedulePanePickerRender();
     };
     return Object.freeze({
       resolveInventory: this.inventory.resolver(),
@@ -4031,7 +4197,7 @@ export class WorkspacePage {
             pane.rows = frame.rows;
             if (pane.live) {
               pane.cell.setState(Object.freeze({ kind: "live" as const, columns: pane.columns, rows: pane.rows, ...(pane.projectionDetail ? { detail: pane.projectionDetail } : {}) }));
-              if (isActive) this.renderPanePicker();
+              if (isActive) this.schedulePanePickerRender();
             }
           } else if (frame.type === "COMMIT") {
             pane.live = true;
@@ -4039,7 +4205,7 @@ export class WorkspacePage {
             pane.committedIncarnation = pane.identity?.incarnationKey;
             pane.cell.setRetainedSurface(this.hasRetainedSurface(pane));
             pane.cell.setState(Object.freeze({ kind: "live" as const, columns: pane.columns, rows: pane.rows, ...(pane.projectionDetail ? { detail: pane.projectionDetail } : {}) }));
-            if (isActive) this.renderPanePicker();
+            if (isActive) this.schedulePanePickerRender();
           } else if (frame.type === "END") {
             this.handlePaneTransportEnd(pane, frame.reason ?? "attachment_failed");
           }
@@ -4073,7 +4239,7 @@ export class WorkspacePage {
               }
             }
           }
-          if (isActive) this.renderPanePicker();
+          if (isActive) this.schedulePanePickerRender();
         },
         takeoverState: (state) => {
           if (this.panes.get(pane.cell.key) !== pane) return;
@@ -4552,10 +4718,20 @@ export class WorkspacePage {
     this.renderPanePicker();
   }
 
+  private bindSaveQueueCallbacks(workspaceId: string, queue: WorkspaceSaveQueue): void {
+    queue.rebindCallbacks({
+      isHidden: () => this.win.document.visibilityState === "hidden",
+      onAck: (ackRec, body, durationMs) => this.handleQueueAck(ackRec, body, durationMs),
+      onStateChange: (state) => this.handleQueueStateChange(workspaceId, state),
+      onNameTaken: (taken, restored, owner) => this.handleQueueNameTaken(workspaceId, taken, restored, owner),
+    });
+  }
+
   private ensureSaveQueue(record: WorkspaceRecord): WorkspaceSaveQueue {
     const existing = this.saveQueues.get(record.workspaceId);
     if (existing) {
       existing.observeAuthoritative(record);
+      this.bindSaveQueueCallbacks(record.workspaceId, existing);
       return existing;
     }
     const api = this.options.workspaceAPI!;
@@ -6407,7 +6583,9 @@ export class WorkspacePage {
       try {
         snapshot = await this.inventory.snapshot(undefined, cached?.generation ?? -1);
       } catch {
-        snapshot = cached;
+        // Never fall back to a cached snapshot whose handles were already spent
+        // or expired — replaying spent handles causes deterministic 410 errors.
+        snapshot = undefined;
       }
     }
     if (!snapshot || this.torndown || navGen !== this.navigationGeneration) {
@@ -6421,7 +6599,7 @@ export class WorkspacePage {
       }
       return;
     }
-    await Promise.all(targets.map(({ entry, pane }) => this.attachLeaf(entry, snapshot!, navGen, pane)));
+    await this.attachTargetsBounded(targets, snapshot, navGen, true);
   }
 
   parkedCount(): number { return this.parkedPanes.size; }
@@ -6441,6 +6619,8 @@ export class WorkspacePage {
 
   private suspend(): void {
     if (this.torndown) return;
+    this.clearResumeTimers();
+    this.clearRecoverTimers();
     this.suspendedAt = Date.now();
     this.flushParkedPanes();
     for (const pane of this.panes.values()) pane.controller?.suspend();
@@ -6449,27 +6629,49 @@ export class WorkspacePage {
 
   private resume(): void {
     if (this.torndown) return;
+    this.clearResumeTimers();
     const parkedAt = this.suspendedAt;
     this.suspendedAt = undefined;
     const skipSourceRemint = parkedAt !== undefined && Date.now() - parkedAt >= this.inventory.sourceBindingSkipAfterMs();
     const cached = this.inventory.latest();
     const minInventoryGeneration = cached?.generation;
     let batchReadAfter: number | undefined;
+    const suspendedPanes = [...this.panes.values()].filter((pane) => pane.controller && pane.controller.isSuspended());
+    suspendedPanes.sort((a, b) => {
+      const aDes = a.cell.key === this.designated ? 0 : 1;
+      const bDes = b.cell.key === this.designated ? 0 : 1;
+      return aDes - bDes;
+    });
+    const navGen = this.navigationGeneration;
     let resumedAny = false;
-    for (const pane of this.panes.values()) {
-      if (!pane.controller || !pane.controller.isSuspended()) continue;
+    suspendedPanes.forEach((pane, idx) => {
       resumedAny = true;
       const retained = this.hasRetainedSurface(pane);
       pane.cell.setRetainedSurface(retained);
       pane.cell.setState(Object.freeze({ kind: "connecting" as const, ...(pane.projectionDetail ? { detail: pane.projectionDetail } : {}) }));
       batchReadAfter ??= nextInventoryReadOrder();
-      pane.controller.resume({
-        quiet: retained,
-        skipSourceRemint,
-        minInventoryReadOrder: batchReadAfter,
-        ...(minInventoryGeneration !== undefined ? { minInventoryGeneration } : {}),
-      });
-    }
+      const readAfter = batchReadAfter;
+      const doResume = () => {
+        if (!this.paneIsActive(pane, navGen) || !pane.controller || !pane.controller.isSuspended()) return;
+        pane.controller.resume({
+          quiet: retained,
+          skipSourceRemint,
+          minInventoryReadOrder: readAfter,
+          ...(minInventoryGeneration !== undefined ? { minInventoryGeneration } : {}),
+        });
+      };
+      if (idx === 0) {
+        doResume();
+      } else {
+        const wave = Math.floor((idx - 1) / RESUME_WAVE_SIZE) + 1;
+        const delayMs = wave * RESUME_WAVE_BASE_MS + Math.floor(Math.random() * RESUME_WAVE_JITTER_MS);
+        const timerId = this.win.setTimeout(() => {
+          this.resumeTimers.delete(timerId);
+          doResume();
+        }, delayMs);
+        this.resumeTimers.add(timerId);
+      }
+    });
     this.quickShellDrawer?.resume(skipSourceRemint);
     if (resumedAny) this.renderPanePicker();
   }
@@ -6520,6 +6722,17 @@ export class WorkspacePage {
         snippets: this.snippets,
         ...(this.currentQuickShellScope() ? { workspaceScope: this.currentQuickShellScope() } : {}),
         resolveWorkspaceScopeLabel: (scope) => this.resolveQuickShellScopeLabel(scope),
+        getPromotionContext: () => {
+          const scope = this.currentQuickShellScope();
+          const targetPane = this.designated ? this.panes.get(this.designated) : this.panes.values().next().value;
+          return Object.freeze({
+            ...(scope ? { workspaceScope: scope } : {}),
+            workspaceLabel: this.workspaceName,
+            ...(targetPane ? { targetPaneKey: targetPane.cell.key } : {}),
+            ...(targetPane?.identity?.incarnationKey ? { targetIncarnation: targetPane.identity.incarnationKey } : {}),
+            navigationGen: this.navigationGeneration,
+          });
+        },
         getPromotedFontContext: (split) => (split ? this.currentFontScopeContext() : undefined),
         ...(this.filePreviewUrl ? { filePreviewUrl: this.filePreviewUrl } : {}),
         ...(this.fileBrowserRealms.length > 0 ? { fileBrowserRealms: this.fileBrowserRealms } : {}),
@@ -6646,6 +6859,29 @@ export class WorkspacePage {
 
   private async handleQuickShellPromoted(event: QuickShellPromotedEvent): Promise<void> {
     if (this.torndown) return;
+    const sameContext = (): boolean => {
+      if (this.torndown) return false;
+      if (event.sourceNavigationGen !== undefined && event.sourceNavigationGen !== this.navigationGeneration) return false;
+      if (event.sourceWorkspaceScope !== undefined && event.sourceWorkspaceScope !== this.currentQuickShellScope()) return false;
+      return true;
+    };
+    const originName = event.sourceWorkspaceLabel ?? "the originating workspace";
+    if (!event.split) {
+      this.showQuickShellToast(
+        !sameContext() && event.sourceWorkspaceLabel
+          ? `Kept as ${event.name} (from ${event.sourceWorkspaceLabel})`
+          : `Kept as ${event.name}`,
+      );
+      const prevGen = this.inventory.latest()?.generation ?? 0;
+      void this.inventory.snapshot(undefined, prevGen).catch(() => undefined);
+      return;
+    }
+    if (!sameContext()) {
+      this.showQuickShellToast(`Kept as ${event.name} (not split — switched away from ${originName})`);
+      const prevGen = this.inventory.latest()?.generation ?? 0;
+      void this.inventory.snapshot(undefined, prevGen).catch(() => undefined);
+      return;
+    }
     this.showQuickShellToast(`Kept as ${event.name}`);
     const prevGen = this.inventory.latest()?.generation ?? 0;
     let snapshot: InventorySnapshot | undefined;
@@ -6654,17 +6890,23 @@ export class WorkspacePage {
     } catch {
       return;
     }
-    if (this.torndown || !snapshot) return;
-    if (!event.split) return;
-    const activePane = this.designated ? this.panes.get(this.designated) : this.panes.values().next().value;
-    if (!activePane) return;
+    if (!snapshot || this.torndown) return;
+    if (!sameContext()) {
+      this.showQuickShellToast(`Kept as ${event.name} (not split — switched away from ${originName})`);
+      return;
+    }
     const resolved = resolveDraftScope(snapshot.inventory, event.draftScope);
-    const session = resolved.kind === "found"
-      ? resolved.session
-      : snapshot.inventory.realms
-        .flatMap((r) => r.servers.flatMap((s) => s.sessions))
-        .find((s) => s.realm === event.realm && s.server === event.server && s.name === event.name);
-    if (!session) return;
+    if (resolved.kind !== "found") {
+      return;
+    }
+    const session = resolved.session;
+    const capturedTarget = event.sourceTargetPaneKey ? this.panes.get(event.sourceTargetPaneKey) : undefined;
+    const targetMatchesIncarnation = capturedTarget !== undefined
+      && (event.sourceTargetIncarnation === undefined
+        || capturedTarget.identity?.incarnationKey === event.sourceTargetIncarnation);
+    const activePane = (targetMatchesIncarnation ? capturedTarget : undefined)
+      ?? (this.designated ? this.panes.get(this.designated) : this.panes.values().next().value);
+    if (!activePane) return;
     if (this.canSplitPaneWithSession(activePane, session, "row")) {
       this.splitPaneWithSession(activePane, session, "row");
     } else if (this.canSplitPaneWithSession(activePane, session, "column")) {
@@ -6784,9 +7026,22 @@ export class WorkspacePage {
 
   teardown(reason: string): void {
     if (this.torndown) return;
+    // Before tearing down on same-document navigation (e.g. Browser Back/Forward
+    // or route switch), commit valid pending edit text fields and flush active
+    // save queues so in-flight and queued PUTs drain cleanly without touching
+    // this destroyed page. (page_hidden already flushed with keepalive: true.)
+    if (reason !== "page_hidden") {
+      this.flushPendingWorkBeforeUnload(false);
+    }
     this.torndown = true;
     this.switchRequestGeneration += 1;
     this.navigationGeneration += 1;
+    this.clearResumeTimers();
+    this.clearRecoverTimers();
+    if (this.panePickerFrame !== undefined) {
+      this.win.cancelAnimationFrame?.(this.panePickerFrame);
+      this.panePickerFrame = undefined;
+    }
     this.presentationHooksInstalled = false;
     this.switcherOpen = false;
     this.pickerOverlayOpen = false;
@@ -6812,8 +7067,25 @@ export class WorkspacePage {
       clearTimeout(this.headerSavedFadeTimer);
       this.headerSavedFadeTimer = undefined;
     }
-    for (const queue of this.saveQueues.values()) queue.dispose();
-    this.saveQueues.clear();
+    if (reason === "page_hidden") {
+      for (const queue of this.saveQueues.values()) queue.dispose();
+      this.saveQueues.clear();
+    } else {
+      for (const [workspaceId, queue] of Array.from(this.saveQueues.entries())) {
+        if (queue.isIdle()) {
+          queue.dispose();
+          this.saveQueues.delete(workspaceId);
+        } else {
+          queue.detachCallbacks(() => {
+            if (this.saveQueues.get(workspaceId) === queue && queue.isIdle()) {
+              queue.dispose();
+              this.saveQueues.delete(workspaceId);
+            }
+          });
+          queue.flush();
+        }
+      }
+    }
     this.pendingSwitchRekey.clear();
     if (this.presentationTimer !== undefined) this.win.clearInterval(this.presentationTimer);
     this.presentationTimer = undefined;

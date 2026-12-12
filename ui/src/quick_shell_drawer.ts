@@ -70,6 +70,14 @@ export type QuickShellStateChange = Readonly<{
   detachedTtlSeconds?: number;
 }>;
 
+export type QuickShellPromotionContext = Readonly<{
+  workspaceScope?: string;
+  workspaceLabel?: string;
+  targetPaneKey?: string;
+  targetIncarnation?: string;
+  navigationGen?: number;
+}>;
+
 export type QuickShellPromotedEvent = Readonly<{
   realm: string;
   server: string;
@@ -77,6 +85,11 @@ export type QuickShellPromotedEvent = Readonly<{
   sessionId: string;
   draftScope: string;
   split: boolean;
+  sourceWorkspaceScope?: string;
+  sourceWorkspaceLabel?: string;
+  sourceTargetPaneKey?: string;
+  sourceTargetIncarnation?: string;
+  sourceNavigationGen?: number;
 }>;
 
 export type QuickShellSourceContext = Readonly<{
@@ -95,7 +108,9 @@ export type QuickShellDrawerOptions = Readonly<{
   fileBrowserRealms?: readonly string[];
   phoneFullScreen?: boolean;
   workspaceScope?: string;
+  parkedIdleMs?: number;
   resolveWorkspaceScopeLabel?: (scope: string) => string | undefined;
+  getPromotionContext?: () => QuickShellPromotionContext | undefined;
   getPromotedFontContext?: (split: boolean) => string | undefined;
   topAnchor?: () => HTMLElement | null;
   getSourceContext?: () => QuickShellSourceContext | undefined;
@@ -143,6 +158,7 @@ type QuickShellEntry = {
 };
 
 const TOMBSTONE_TTL_MS = 5_000;
+const QUICK_SHELL_PARKED_IDLE_MS = 5 * 60 * 1_000;
 
 export function formatDetachedTtl(seconds: number): string {
   if (!Number.isFinite(seconds) || seconds <= 0) return "";
@@ -468,6 +484,9 @@ export class QuickShellDrawer {
   private otherScopeShells: EphemeralShellSummary[] = [];
   private lastServerResult?: EphemeralDiscoveryResult | EphemeralListResult;
   private readonly parkedByScope = new Map<string, QuickShellEntry[]>();
+  private readonly parkedAtByScope = new Map<string, number>();
+  private readonly parkedTimersByScope = new Map<string, ReturnType<typeof setTimeout>>();
+  private readonly parkedIdleMs: number;
   private readonly openByScope = new Map<string, boolean>();
   private readonly activeIdByScope = new Map<string, string>();
   private realmMenuOtherDivider?: HTMLDivElement;
@@ -514,6 +533,7 @@ export class QuickShellDrawer {
     this.win = options.win ?? window;
     this.fetcher = options.fetch ?? boundedFetch;
     this.workspaceScope = options.workspaceScope;
+    this.parkedIdleMs = Math.max(0, options.parkedIdleMs ?? QUICK_SHELL_PARKED_IDLE_MS);
     this.prefs = this.readPrefs();
     this.hintActiveByScope = readAndMigrateActiveHints(this.win);
     this.phoneFullScreen = options.phoneFullScreen ?? (workspacePosture(stablePostureEnvironment(this.win)) === "phone");
@@ -1032,6 +1052,7 @@ export class QuickShellDrawer {
     const onForegroundDiscovery = () => {
       if (this.disposed) return;
       if (this.win.document.visibilityState === "hidden") return;
+      this.pruneExpiredParkedScopes();
       this.discoveryRetryAttempt = 0;
       this.scheduleDiscoveryRefresh(150);
     };
@@ -1522,6 +1543,63 @@ export class QuickShellDrawer {
     }) as EphemeralDiscoveryResult;
   }
 
+  private clearParkedIdleTimer(scopeKey: string): void {
+    const timer = this.parkedTimersByScope.get(scopeKey);
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      this.parkedTimersByScope.delete(scopeKey);
+    }
+    this.parkedAtByScope.delete(scopeKey);
+  }
+
+  private evictParkedScope(scopeKey: string): void {
+    this.clearParkedIdleTimer(scopeKey);
+    const parked = this.parkedByScope.get(scopeKey);
+    if (!parked) return;
+    this.parkedByScope.delete(scopeKey);
+    for (const entry of parked) {
+      if (entry.instance) {
+        entry.instance.controller.dispose("page_hidden");
+        entry.instance = undefined;
+      }
+      entry.paneHost.replaceChildren();
+      entry.paneHost.remove();
+      entry.tabItemEl.remove();
+      entry.state = "dormant";
+    }
+  }
+
+  private armParkedIdleTimer(scopeKey: string): void {
+    this.clearParkedIdleTimer(scopeKey);
+    const parked = this.parkedByScope.get(scopeKey);
+    if (!parked || parked.length === 0 || this.disposed) return;
+    if (this.parkedIdleMs === 0) {
+      this.evictParkedScope(scopeKey);
+      return;
+    }
+    this.parkedAtByScope.set(scopeKey, Date.now());
+    const timer = setTimeout(() => {
+      this.parkedTimersByScope.delete(scopeKey);
+      this.evictParkedScope(scopeKey);
+    }, this.parkedIdleMs);
+    this.parkedTimersByScope.set(scopeKey, timer);
+  }
+
+  private pruneExpiredParkedScopes(): void {
+    if (this.parkedIdleMs === 0) {
+      for (const scopeKey of Array.from(this.parkedByScope.keys())) {
+        this.evictParkedScope(scopeKey);
+      }
+      return;
+    }
+    const now = Date.now();
+    for (const [scopeKey, parkedAt] of Array.from(this.parkedAtByScope.entries())) {
+      if (now - parkedAt >= this.parkedIdleMs) {
+        this.evictParkedScope(scopeKey);
+      }
+    }
+  }
+
   /**
    * Switches the drawer's active workspace scope:
    * - Remembers the departing workspace's open/minimized state and active tab.
@@ -1564,8 +1642,13 @@ export class QuickShellDrawer {
       toPark.push(entry);
     }
     if (prevScope) {
-      if (toPark.length > 0) this.parkedByScope.set(prevScope, toPark);
-      else this.parkedByScope.delete(prevScope);
+      if (toPark.length > 0) {
+        this.parkedByScope.set(prevScope, toPark);
+        this.armParkedIdleTimer(prevScope);
+      } else {
+        this.parkedByScope.delete(prevScope);
+        this.clearParkedIdleTimer(prevScope);
+      }
     } else {
       for (const entry of toPark) {
         entry.instance?.controller.dispose("page_hidden");
@@ -1580,7 +1663,10 @@ export class QuickShellDrawer {
 
     this.workspaceScope = nextScope;
     const restored = nextScope ? (this.parkedByScope.get(nextScope) ?? []) : [];
-    if (nextScope) this.parkedByScope.delete(nextScope);
+    if (nextScope) {
+      this.parkedByScope.delete(nextScope);
+      this.clearParkedIdleTimer(nextScope);
+    }
     for (const entry of restored) {
       entry.paneHost.hidden = true;
       this.terminalHost.append(entry.paneHost);
@@ -1642,8 +1728,10 @@ export class QuickShellDrawer {
     }
     const parked = this.parkedByScope.get(fromScope);
     if (parked) {
+      this.clearParkedIdleTimer(fromScope);
       this.parkedByScope.set(toScope, [...(this.parkedByScope.get(toScope) ?? []), ...parked]);
       this.parkedByScope.delete(fromScope);
+      this.armParkedIdleTimer(toScope);
     }
     if (this.workspaceScope === fromScope) {
       this.workspaceScope = toScope;
@@ -2229,6 +2317,9 @@ export class QuickShellDrawer {
         entry.state = "dormant";
       }
     }
+    for (const scopeKey of Array.from(this.parkedTimersByScope.keys())) {
+      this.clearParkedIdleTimer(scopeKey);
+    }
     for (const parkedList of this.parkedByScope.values()) {
       for (const entry of parkedList) {
         if (!entry.instance) continue;
@@ -2341,6 +2432,9 @@ export class QuickShellDrawer {
       entry.paneHost.remove();
       entry.tabItemEl.remove();
     }
+    for (const scopeKey of Array.from(this.parkedTimersByScope.keys())) {
+      this.clearParkedIdleTimer(scopeKey);
+    }
     for (const parkedList of this.parkedByScope.values()) {
       for (const entry of parkedList) {
         entry.instance?.controller.dispose("page_hidden");
@@ -2349,6 +2443,7 @@ export class QuickShellDrawer {
       }
     }
     this.parkedByScope.clear();
+    this.parkedAtByScope.clear();
     this.openByScope.clear();
     this.activeIdByScope.clear();
     this.otherScopeShells = [];
@@ -3184,6 +3279,10 @@ export class QuickShellDrawer {
       return;
     }
     const shell = active.summary;
+    const originScope = this.workspaceScope;
+    const originContext = this.options.getPromotionContext?.();
+    const originLabel = originContext?.workspaceLabel ?? (originScope ? this.describeWorkspaceScope(originScope) : undefined);
+    const originFontContext = this.options.getPromotedFontContext?.(split);
     this.mutationSeq += 1;
     this.promoting = true;
     this.beginAction();
@@ -3202,51 +3301,74 @@ export class QuickShellDrawer {
         name,
       }, this.fetcher);
       if (this.disposed) return;
+      const scopeUnchanged = this.workspaceScope === originScope;
       if (outcome.kind === "error") {
         if (outcome.code === "not_ephemeral" || outcome.code === "session_gone") {
           this.mutationSeq += 1;
           this.recordTombstone(active.id);
-          this.removeEntry(active.id, true);
+          if (scopeUnchanged) {
+            this.removeEntry(active.id, true);
+          } else {
+            this.removeParkedOrOtherEntry(active.id);
+          }
           this.broadcastSync({ type: "changed", senderId: this.senderId });
           this.notifyToast(ephemeralErrorMessage(outcome.code, "promote"));
           return;
         }
-        this.keepErrorEl.textContent = ephemeralErrorMessage(outcome.code, "promote");
-        this.keepInput.setAttribute("aria-invalid", "true");
-        this.keepInput.setAttribute("aria-describedby", this.keepErrorEl.id);
-        this.keepInput.disabled = false;
-        this.keepSubmitBtn.disabled = false;
-        this.keepSplitBtn.disabled = false;
-        this.keepInput.focus();
+        if (scopeUnchanged) {
+          this.keepErrorEl.textContent = ephemeralErrorMessage(outcome.code, "promote");
+          this.keepInput.setAttribute("aria-invalid", "true");
+          this.keepInput.setAttribute("aria-describedby", this.keepErrorEl.id);
+          this.keepInput.disabled = false;
+          this.keepSubmitBtn.disabled = false;
+          this.keepSplitBtn.disabled = false;
+          this.keepInput.focus();
+        } else {
+          this.notifyToast(ephemeralErrorMessage(outcome.code, "promote"));
+        }
         return;
       }
       this.mutationSeq += 1;
       this.recordTombstone(active.id);
-      // Migrate per-shell font override from the Quick Shell bucket to the promoted destination.
-      // Let terminal_font_preferences pick localStorage vs sessionStorage from each scope's bucket.
+      // Migrate per-shell font override from the Quick Shell bucket to the
+      // originating destination only — if the user switched workspaces mid-keep,
+      // migrate to standalone scope instead of mutating the new workspace's bucket.
       const fromFont = terminalFontScope(shell.draftScope, quickShellFontContext());
-      const destCtx = this.options.getPromotedFontContext?.(split);
+      const destCtx = scopeUnchanged ? originFontContext : undefined;
       const toFont = terminalFontScope(outcome.draftScope, destCtx);
       if (fromFont && toFont) {
         migrateTerminalFontOverride(fromFont, toFont);
       }
       this.broadcastSync({ type: "promoted", senderId: this.senderId, draftScope: outcome.draftScope, name: outcome.name });
-      this.removeEntry(active.id, !split, true);
-      if (split && this.openState && this.entries.length > 0) {
-        // Minimize remaining quick shells so the newly split permanent pane is visible immediately.
-        this.minimize();
+      if (scopeUnchanged) {
+        this.removeEntry(active.id, !split, true);
+        if (split && this.openState && this.entries.length > 0) {
+          // Minimize remaining quick shells so the newly split permanent pane is visible immediately.
+          this.minimize();
+        }
+      } else {
+        this.removeParkedOrOtherEntry(active.id);
       }
-      this.options.onPromoted?.({
+      this.options.onPromoted?.(Object.freeze({
         realm: outcome.realm,
         server: outcome.server,
         name: outcome.name,
         sessionId: outcome.sessionId,
         draftScope: outcome.draftScope,
         split,
-      });
+        ...(originScope !== undefined ? { sourceWorkspaceScope: originScope } : {}),
+        ...(originLabel !== undefined ? { sourceWorkspaceLabel: originLabel } : {}),
+        ...(originContext?.targetPaneKey !== undefined ? { sourceTargetPaneKey: originContext.targetPaneKey } : {}),
+        ...(originContext?.targetIncarnation !== undefined ? { sourceTargetIncarnation: originContext.targetIncarnation } : {}),
+        ...(originContext?.navigationGen !== undefined ? { sourceNavigationGen: originContext.navigationGen } : {}),
+      }));
     } catch {
       if (!this.disposed) {
-        this.keepErrorEl.textContent = "Could not keep session. Try again.";
+        if (this.workspaceScope === originScope) {
+          this.keepErrorEl.textContent = "Could not keep session. Try again.";
+        } else {
+          this.notifyToast("Could not keep session. Try again.");
+        }
       }
     } finally {
       this.promoting = false;
@@ -3259,6 +3381,31 @@ export class QuickShellDrawer {
         this.emitState();
       }
     }
+  }
+
+  private removeParkedOrOtherEntry(draftScope: string): void {
+    this.otherScopeShells = this.otherScopeShells.filter((s) => s.draftScope !== draftScope);
+    this.patchCachedServerShells((shells) => shells.filter((s) => s.draftScope !== draftScope));
+    for (const [scopeKey, parkedList] of Array.from(this.parkedByScope.entries())) {
+      const remaining = parkedList.filter((e) => {
+        if (e.id !== draftScope) return true;
+        e.instance?.controller.dispose("client_disconnect");
+        e.paneHost.remove();
+        e.tabItemEl.remove();
+        return false;
+      });
+      if (remaining.length > 0) {
+        this.parkedByScope.set(scopeKey, remaining);
+      } else {
+        this.parkedByScope.delete(scopeKey);
+        this.clearParkedIdleTimer(scopeKey);
+        if (!this.otherScopeShells.some((s) => s.workspaceScope === scopeKey)) {
+          this.openByScope.delete(scopeKey);
+          this.activeIdByScope.delete(scopeKey);
+        }
+      }
+    }
+    this.renderRealmMenu();
   }
 
   private openScrapConfirmBar(command: string | undefined, targetId: string): void {

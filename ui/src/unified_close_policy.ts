@@ -61,6 +61,7 @@ export const UNIFIED_TAKEOVER_REASONS: ReadonlySet<string> = new Set([
 export const UNIFIED_SUBSCRIBER_CLOSE_REASONS: ReadonlySet<string> = new Set([
   "generation_rotated",
   "generation_refit",
+  "generation_recovering",
   "subscriber_lagged",
   "generation_failed",
   "refit_faulted",
@@ -72,6 +73,7 @@ export const UNIFIED_SUBSCRIBER_CLOSE_REASONS: ReadonlySet<string> = new Set([
 export const UNIFIED_REATTACH_REASONS: ReadonlySet<string> = new Set([
   "generation_rotated",
   "generation_refit",
+  "generation_recovering",
   "subscriber_lagged",
 ]);
 
@@ -216,6 +218,8 @@ const NOTICES: Readonly<Record<string, UnifiedCloseNotice>> = Object.freeze({
   subscriber_lagged: Object.freeze({ headline: "This page kept falling behind", detail: "The server could not keep this page up to date with the session, repeatedly. The session is still running; try again to rebuild this view." }),
   generation_rotated: Object.freeze({ headline: "Refreshing terminal history", detail: "The terminal journal advanced to a new generation. This page is reconnecting from the authoritative snapshot." }),
   generation_refit: Object.freeze({ headline: "Refitting terminal width", detail: "The terminal width changed and this page is reconnecting from the authoritative post-width snapshot." }),
+  generation_recovering: Object.freeze({ headline: "Recovering terminal history", detail: "The terminal journal is rebuilding its active generation. This page is reconnecting automatically." }),
+  reattach_paused: Object.freeze({ headline: "Automatic reconnection paused", detail: "Repeated session refreshes paused automatic recovery. Reconnect to try again." }),
   generation_failed: Object.freeze({ headline: "Terminal history stopped", detail: "The new terminal journal could not be made durable. Reopen this session from the dashboard to start a fresh unified attachment." }),
   refit_faulted: Object.freeze({ headline: "Terminal refit stopped", detail: "The session width changed, but a durable successor view could not be established. Reopen this session from the dashboard." }),
   // The broker's verdict on the attachment itself — including a Fit whose
@@ -232,7 +236,7 @@ const NOTICES: Readonly<Record<string, UnifiedCloseNotice>> = Object.freeze({
 // page shows Reconnect with them. Refusals a retry would only replay (the
 // session is gone, control moved, a typed broker refusal) are not listed.
 export const UNIFIED_RECONNECTABLE_NOTICES: ReadonlySet<string> = new Set([
-  "reconnect_offline", "reconnect_exhausted", "unified_unavailable",
+  "reconnect_offline", "reconnect_exhausted", "unified_unavailable", "reattach_paused",
   ...UNIFIED_REATTACH_REASONS,
   "malformed_frame", "liveness_protocol", "refusal_protocol", "input_protocol", "attachment_fault",
 ]);

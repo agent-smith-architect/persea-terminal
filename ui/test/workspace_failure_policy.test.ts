@@ -109,6 +109,7 @@ for (const reason of UNIFIED_REATTACH_REASONS) assert.equal(paneStateFromClose(r
 assert.equal(paneStateFromClose("subscriber_lagged").kind, "reattaching", "subscriber_lagged must classify as a reattach");
 assert.equal(paneStateFromClose("generation_rotated").kind, "reattaching", "generation_rotated must classify as a reattach");
 assert.equal(paneStateFromClose("generation_refit").kind, "reattaching", "generation_refit must classify as a reattach");
+assert.equal(paneStateFromClose("generation_recovering").kind, "reattaching", "generation_recovering must classify as a reattach");
 // Subscriber-close enumeration proves protocol completeness, not that every
 // close is recoverable. A failed successor is deliberately terminal.
 assert.ok(UNIFIED_SUBSCRIBER_CLOSE_REASONS.has("generation_failed"), "generation_failed must remain in the subscriber-close protocol enumeration");

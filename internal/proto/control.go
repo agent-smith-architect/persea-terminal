@@ -190,6 +190,7 @@ const (
 const (
 	UnifiedSessionOpen                 = "open"
 	UnifiedSessionAdoptable            = "adoptable"
+	UnifiedSessionRecovering           = "recovering"
 	UnifiedSessionBlockedAltScreen     = "blocked_alt_screen"
 	UnifiedSessionBlockedMultiPane     = "blocked_multi_pane"
 	UnifiedSessionBlockedMultiWindow   = "blocked_multi_window"

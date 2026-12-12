@@ -562,7 +562,11 @@ func (effects *UnifiedDevPaneEffects) projectSession(server, sessionID string, f
 	}
 	effects.mu.Lock()
 	key, active := effects.active[sessionID]
+	recovering := effects.rotation != nil && effects.rotation.session == sessionID && effects.units[sessionID] == nil
 	effects.mu.Unlock()
+	if recovering {
+		return &proto.UnifiedSessionState{State: proto.UnifiedSessionRecovering}
+	}
 	if active {
 		if effects.realm == nil {
 			return &proto.UnifiedSessionState{State: proto.UnifiedSessionUnavailable}
@@ -670,6 +674,16 @@ func (effects *UnifiedDevPaneEffects) allows(server, sessionID, name string) boo
 	_, active := effects.active[sessionID]
 	effects.mu.Unlock()
 	return active || name == effects.dev.Session
+}
+
+func (effects *UnifiedDevPaneEffects) isRecovering(server, sessionID string) bool {
+	if !effects.forServer(server) {
+		return false
+	}
+	effects.mu.Lock()
+	recovering := effects.rotation != nil && effects.rotation.session == sessionID && effects.units[sessionID] == nil
+	effects.mu.Unlock()
+	return recovering
 }
 
 var _ PaneEffects = (*UnifiedDevPaneEffects)(nil)

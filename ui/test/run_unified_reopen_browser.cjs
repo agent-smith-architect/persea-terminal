@@ -559,8 +559,167 @@ async function main() {
       if (!typed.inputs.includes("w")) fail("subscriber-lag-reconnect", "input after the re-attach was not delivered", evidence.r12);
     }
 
+    // --- R13: P1-1 uncertain width refit (both lost-HTTP-only recovery and lost-HTTP + generation_refit) ---
+    {
+      const waitSnapshotUntil = async (predicate, timeoutMs = 8_000) => {
+        const deadline = Date.now() + timeoutMs;
+        let last = await snapshot();
+        while (Date.now() < deadline) {
+          if (predicate(last)) return { ok: true, snap: last };
+          await delay(50);
+          last = await snapshot();
+        }
+        return { ok: false, snap: last };
+      };
+      const triggerWidthRefit = async (cols) => {
+        const st = await tabA.state();
+        if (!st.viewExpanded) {
+          assert(st.viewPoint, "R13: missing View disclosure point");
+          await tabA.trustedClick(st.viewPoint);
+          await delay(60);
+        }
+        const applyPoint = await tabA.evaluate(`(() => {
+          const form = document.querySelector('.persea-unified-size[data-surface="view"]');
+          if (!form) return null;
+          const input = form.querySelector('input[aria-label="Columns"]');
+          if (!input) return null;
+          input.focus();
+          input.value = ${JSON.stringify(String(cols))};
+          input.dispatchEvent(new Event("input", { bubbles: true }));
+          const btn = [...form.querySelectorAll("button")].find((b) => (b.textContent || "").trim() === "Apply");
+          if (!btn) return null;
+          const r = btn.getBoundingClientRect();
+          return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
+        })()`);
+        assert(applyPoint, "R13: missing Apply button in View size form");
+        await tabA.trustedClick(applyPoint);
+      };
+
+      await control({ reset: true });
+      await tabA.navigate(unifiedURL(await freshControlHandle()));
+      const r13Live = await tabA.waitUntil(isLive);
+      assert(r13Live.state, `R13 precondition: fresh open did not reach live control: ${JSON.stringify(r13Live.last)}`);
+
+      // (a) HTTP response is ambiguous while the original socket stays open:
+      //     input stays sealed while uncertain, bounded watchdog recovers, and typing resumes!
+      await control({ dropRefitHttp: "no_refit" });
+      const beforeR13a = await snapshot();
+      await triggerWidthRefit(100);
+      const refitSentA = await waitSnapshotUntil((s) => s.counters.refits > beforeR13a.counters.refits, 3_000);
+      assert(refitSentA.ok, "R13a: width refit HTTP request was not issued");
+      await delay(120);
+      await tabA.evaluate(`document.querySelector(".xterm-helper-textarea")?.focus({ preventScroll: true })`);
+      await tabA.type("q");
+      const r13aReattached = await waitSnapshotUntil((s) => {
+        const latest = s.attachments[s.attachments.length - 1];
+        return s.attachments.length > beforeR13a.attachments.length && latest?.live && latest?.mode === "CONTROL";
+      }, 6_000);
+      assert(r13aReattached.ok, `R13a: uncertain width refit did not auto-recover within deadline: ${JSON.stringify(r13aReattached.snap.counters)}`);
+      await tabA.waitUntil(isLive, 4_000);
+      await tabA.evaluate(`document.querySelector(".xterm-helper-textarea")?.focus({ preventScroll: true })`);
+      await tabA.type("z");
+      await delay(150);
+      const afterR13a = await snapshot();
+      const r13aNew = afterR13a.attachments[afterR13a.attachments.length - 1];
+      evidence.r13a = {
+        refitsDelta: afterR13a.counters.refits - beforeR13a.counters.refits,
+        newAttachments: afterR13a.attachments.length - beforeR13a.attachments.length,
+        newInputs: r13aNew?.inputs ?? [],
+        oldInputs: afterR13a.attachments[beforeR13a.attachments.length - 1]?.inputs ?? [],
+      };
+      if (evidence.r13a.oldInputs.includes("q")) fail("uncertain-refit-seal", "input typed during uncertain refit leaked to ambiguous socket", evidence.r13a);
+      if (!evidence.r13a.newInputs.includes("z")) fail("uncertain-refit-recover", "typing remained permanently disabled after uncertain refit recovery", evidence.r13a);
+
+      // (b) HTTP response is ambiguous AFTER broker already closed with generation_refit and rotated source:
+      //     successor PREPARE with new source must be accepted without ACTIVE_TUPLE_MISMATCH!
+      await control({ dropRefitHttp: "after_refit" });
+      const beforeR13b = await snapshot();
+      await triggerWidthRefit(112);
+      const r13bRecovered = await waitSnapshotUntil((s) => {
+        const latest = s.attachments[s.attachments.length - 1];
+        return s.counters.refits > beforeR13b.counters.refits && s.attachments.length > beforeR13b.attachments.length && latest?.live && latest?.mode === "CONTROL";
+      }, 6_000);
+      const r13bLive = await tabA.waitUntil(isLive, 4_000);
+      const r13bUi = await tabA.state();
+      evidence.r13b = { recovered: r13bRecovered.ok && Boolean(r13bLive.state), noticeHidden: r13bUi.noticeHidden, code: r13bUi.code };
+      if (!evidence.r13b.recovered || hasNotice(r13bUi)) {
+        fail("uncertain-refit-successor", "lost HTTP + generation_refit faulted instead of accepting successor source", evidence.r13b);
+      }
+      await tabA.evaluate(`document.querySelector(".xterm-helper-textarea")?.focus({ preventScroll: true })`);
+      await tabA.type("k");
+      await delay(150);
+      const r13bLast = await lastAttachment();
+      if (!r13bLast.inputs.includes("k")) fail("uncertain-refit-successor-input", "input after uncertain refit successor did not deliver", { inputs: r13bLast.inputs });
+    }
+
+    // --- R14: P1-2 generation_recovering auto-recovers while generation_failed stays terminal ---
+    {
+      await control({ reset: true });
+      await tabA.navigate(unifiedURL(await freshControlHandle()));
+      const r14Live = await tabA.waitUntil(isLive);
+      assert(r14Live.state, `R14 precondition: fresh open did not reach live control: ${JSON.stringify(r14Live.last)}`);
+      const beforeR14 = await snapshot();
+      await control({ sessionState: "recovering", closeLive: "generation_recovering" });
+      await delay(350);
+      const duringRecovery = await tabA.state();
+      if (hasNotice(duringRecovery)) fail("generation-recovering-premature-terminal", "generation_recovering terminated instead of retrying", duringRecovery);
+      await control({ sessionState: "open" });
+      const r14Recovered = await tabA.waitUntil((state) => isLive(state) || hasNotice(state), 10_000);
+      const afterR14 = await snapshot();
+      evidence.r14 = {
+        recovered: Boolean(r14Recovered.state && isLive(r14Recovered.state)),
+        state: r14Recovered.state ?? r14Recovered.last,
+        attachmentsDelta: afterR14.attachments.length - beforeR14.attachments.length,
+      };
+      if (!evidence.r14.recovered) fail("generation-recovering-resume", "page failed to auto-recover once session returned to open", evidence.r14);
+      // Genuine generation_failed remains terminal!
+      await control({ closeLive: "generation_failed" });
+      const r14Failed = await tabA.waitUntil(hasNotice, 5_000);
+      if (!r14Failed.state || !r14Failed.state.code.includes("generation_failed")) {
+        fail("generation-failed-terminal", "genuine generation_failed did not stay terminal", r14Failed.state ?? r14Failed.last);
+      }
+    }
+
+    // --- R15: P1-6 passive reconnect refuses to displace a foreign lease owner ---
+    {
+      await control({ reset: true });
+      await tabA.navigate(unifiedURL(await freshControlHandle()));
+      const r15Live = await tabA.waitUntil(isLive);
+      assert(r15Live.state, `R15 precondition: fresh open did not reach live control: ${JSON.stringify(r15Live.last)}`);
+      // Drop live socket with passive browser_liveness loss AND install a foreign control holder in the gap!
+      await control({ closeLive: "browser_liveness", holdLeaseA: true });
+      const r15Notice = await tabA.waitUntil(hasNotice, 8_000);
+      const afterR15Refusal = await snapshot();
+      const foreignHolder = afterR15Refusal.attachments.find((a) => a.handlePurpose === "foreign-control");
+      evidence.r15 = {
+        notice: r15Notice.state ?? r15Notice.last,
+        foreignLive: Boolean(foreignHolder?.live),
+        foreignCloseReason: foreignHolder?.closeReason ?? null,
+        takeoverClaims: afterR15Refusal.takeoverClaims.slice(-2),
+      };
+      if (!r15Notice.state || !r15Notice.state.code.includes("lease_held")) {
+        fail("passive-reclaim-fence", "passive reconnect did not stop with lease_held when foreign owner held lease", evidence.r15);
+      }
+      if (!evidence.r15.foreignLive || evidence.r15.foreignCloseReason !== null) {
+        fail("passive-reclaim-displaced-foreign", "passive reconnect displaced a foreign control owner", evidence.r15);
+      }
+      if (!evidence.r15.takeoverClaims.some((c) => typeof c.reclaimHandle === "string" && c.reclaimHandle.length > 0)) {
+        fail("passive-reclaim-missing-handle", "passive reconnect did not send reclaim_handle", evidence.r15);
+      }
+      // Explicit operator Take control click MUST still displace the foreign holder and recover!
+      assert(r15Notice.state?.takePoint, "R15: missing Take control button point");
+      await tabA.trustedClick(r15Notice.state.takePoint);
+      const r15Claimed = await tabA.waitUntil((state) => state.noticeHidden && state.phase === "live", 8_000);
+      const afterR15Claim = await snapshot();
+      const foreignAfter = afterR15Claim.attachments.find((a) => a.handlePurpose === "foreign-control");
+      if (!r15Claimed.state || foreignAfter?.closeReason !== "control_displaced") {
+        fail("explicit-takeover-after-refusal", "explicit Take control after passive reclaim refusal did not claim lease", { claimed: Boolean(r15Claimed.state), foreignAfter });
+      }
+    }
+
     // --- console triage ---------------------------------------------------------
-    const tolerated = (entry) => /WebSocket connection to .*\/ws.*failed/.test(entry.text) && /410|Error during WebSocket handshake|Unexpected response code/.test(entry.text);
+    const tolerated = (entry) => (/WebSocket connection to .*\/ws.*failed/.test(entry.text) && /410|Error during WebSocket handshake|Unexpected response code/.test(entry.text))
+      || (/\/api\/control-takeovers/.test(entry.url ?? "") && /\b409\b/.test(entry.text));
     const consoleFindings = tabs.flatMap((tab) => tab.console).filter((entry) => !tolerated(entry));
     if (consoleFindings.length !== 0) fail("console", "unexpected console entries", consoleFindings);
 

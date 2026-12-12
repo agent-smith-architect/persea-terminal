@@ -490,7 +490,8 @@ async function run(): Promise<void> {
     equal(states.includes("conflict"), false, "never entered false conflict");
   }
 
-  // 14. Reverting back to the acknowledged snapshot while retrying cancels backoff cleanly.
+  // 14. Reverting back to the acknowledged snapshot while retrying a definite
+  //     429 non-commit cancels backoff cleanly.
   {
     const clock = new FakeClock();
     let calls = 0;
@@ -511,6 +512,122 @@ async function run(): Promise<void> {
     clock.advance(60_000);
     await flushMicrotasks();
     equal(calls, 1, "no further retries after reverting to acknowledged state");
+  }
+
+  // 15. Ambiguous PUT (timeout/network/5xx) followed by undo back to A MUST NOT
+  //     short-circuit to saved: it reconciles against the server and restores A.
+  {
+    const clock = new FakeClock();
+    const sent: Array<{ rev: number; name: string }> = [];
+    let calls = 0;
+    const snapA = makeSnap("Ops", s1);
+    const snapB = makeSnap("OpsB", tree2);
+    const q = new WorkspaceSaveQueue(makeRecord({ revision: 1, name: "Ops", tree: s1 }), {
+      now: () => clock.nowMs,
+      setTimeout: clock.setTimeout,
+      clearTimeout: clock.clearTimeout,
+      update: async (rec, name, tree) => {
+        calls += 1;
+        sent.push({ rev: rec.revision, name });
+        if (calls === 1) throw new Error("request timed out");
+        if (calls === 2) {
+          // Server actually committed snapB (rev 2) before timing out!
+          throw new WorkspaceAPIError("conflict", 409, makeRecord({ revision: 2, name: "OpsB", tree: tree2 }));
+        }
+        return makeRecord({ revision: rec.revision + 1, name, tree });
+      },
+    });
+    q.set(snapB, 0);
+    await flushMicrotasks();
+    equal(q.state.kind, "retrying", "ambiguous PUT enters retrying");
+    equal(q.hasUncertainOutcome(), true, "uncertain outcome tracked");
+    // Revert locally to snapA: must NOT claim saved without reconciling server!
+    q.set(snapA, 0);
+    equal(q.state.kind, "retrying", "reverting after ambiguous PUT must keep retrying");
+    clock.advance(1000);
+    await flushMicrotasks();
+    equal(sent, [
+      { rev: 1, name: "OpsB" },
+      { rev: 1, name: "Ops" },
+      { rev: 2, name: "Ops" },
+    ], "must reconcile committed snapB on 409 and then write snapA at rev 2");
+    equal(q.state.kind, "saved", "settled saved after authoritative reconciliation");
+    equal(q.revision, 3, "revision advanced to 3");
+    equal(q.acknowledged.name, "Ops", "server restored to A");
+    equal(q.hasUncertainOutcome(), false, "uncertain outcome cleared on ack");
+  }
+
+  // 16. Rejected name collision for earlier rename B must NOT overwrite a newer
+  //     desired rename C queued while B was in flight.
+  {
+    const clock = new FakeClock();
+    const sentNames: string[] = [];
+    const nameTakenCalls: string[] = [];
+    let releaseFirst!: () => void;
+    let calls = 0;
+    const q = new WorkspaceSaveQueue(makeRecord({ revision: 1, name: "Alpha", tree: s1 }), {
+      now: () => clock.nowMs,
+      setTimeout: clock.setTimeout,
+      clearTimeout: clock.clearTimeout,
+      update: async (rec, name, tree) => {
+        calls += 1;
+        sentNames.push(name);
+        if (calls === 1) {
+          await new Promise<void>((resolve) => { releaseFirst = resolve; });
+          throw new WorkspaceAPIError("conflict", 409, makeRecord({ workspaceId: "ws-other", revision: 1, name: "TakenName", tree: s1 }));
+        }
+        return makeRecord({ revision: rec.revision + 1, name, tree });
+      },
+      onNameTaken: (taken) => nameTakenCalls.push(taken),
+    });
+    q.set(makeSnap("TakenName", s1), 0);
+    await flushMicrotasks();
+    // While "TakenName" PUT is in flight, operator types a newer valid name "Charlie".
+    q.set(makeSnap("Charlie", s1), 250);
+    releaseFirst();
+    await flushMicrotasks();
+    equal(sentNames, ["TakenName", "Charlie"], "newer desired rename C must be sent immediately, not reverted to Alpha");
+    equal(nameTakenCalls, [], "stale name collision must not fire onNameTaken for superseded rename");
+    equal(q.acknowledged.name, "Charlie", "server committed Charlie");
+    equal(q.state.kind, "saved", "queue settled saved");
+  }
+
+  // 17. Detached queue drains in-flight + queued PUTs without firing detached
+  //     page callbacks, and invokes onIdle once settled.
+  {
+    const clock = new FakeClock();
+    const sentNames: string[] = [];
+    let pageCallbacksFired = 0;
+    let idleFired = 0;
+    let releaseFirst!: () => void;
+    let calls = 0;
+    const q = new WorkspaceSaveQueue(makeRecord({ revision: 1, name: "Beta", tree: s1 }), {
+      now: () => clock.nowMs,
+      setTimeout: clock.setTimeout,
+      clearTimeout: clock.clearTimeout,
+      update: async (rec, name, tree) => {
+        calls += 1;
+        sentNames.push(name);
+        if (calls === 1) {
+          await new Promise<void>((resolve) => { releaseFirst = resolve; });
+        }
+        return makeRecord({ revision: rec.revision + 1, name, tree });
+      },
+      onAck: () => { pageCallbacksFired += 1; },
+      onStateChange: () => { pageCallbacksFired += 1; },
+    });
+    q.set(makeSnap("FirstName", s1), 0);
+    await flushMicrotasks();
+    q.set(makeSnap("SecondName", s1), 250);
+    const beforeDetach = pageCallbacksFired;
+    q.detachCallbacks(() => { idleFired += 1; });
+    q.flush();
+    releaseFirst();
+    await flushMicrotasks();
+    equal(sentNames, ["FirstName", "SecondName"], "detached queue must drain follow-up queued PUT");
+    equal(pageCallbacksFired, beforeDetach, "detached callbacks must never fire into torn-down page");
+    equal(q.acknowledged.name, "SecondName", "SecondName committed durably");
+    equal(idleFired, 1, "onIdle fired once detached queue settled");
   }
 
   console.log("workspace save queue unit tests: PASS");

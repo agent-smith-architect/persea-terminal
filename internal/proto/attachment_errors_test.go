@@ -79,7 +79,7 @@ func TestSubscriberCloseReasonsAreFatalAttachmentCodes(t *testing.T) {
 	if !IsSubscriberCloseReason(SubscriberClosedGenerationRefit) || !IsSubscriberCloseReason(SubscriberClosedRefitFaulted) {
 		t.Fatal("generation_refit and refit_faulted must be members")
 	}
-	want := []SubscriberCloseReason{SubscriberClosedGenerationFailed, SubscriberClosedGenerationRefit, SubscriberClosedGenerationRotated, SubscriberClosedRefitFaulted, SubscriberClosedLagged}
+	want := []SubscriberCloseReason{SubscriberClosedGenerationFailed, SubscriberClosedGenerationRecovering, SubscriberClosedGenerationRefit, SubscriberClosedGenerationRotated, SubscriberClosedRefitFaulted, SubscriberClosedLagged}
 	if len(reasons) != len(want) {
 		t.Fatalf("subscriber close reasons=%v want %v", reasons, want)
 	}

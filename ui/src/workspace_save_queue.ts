@@ -23,6 +23,14 @@ export type WorkspaceSaveQueueState =
   | Readonly<{ kind: "conflict"; current?: WorkspaceRecord }>
   | Readonly<{ kind: "failed"; reason: "refused" | "deleted" | "capacity" }>;
 
+export type WorkspaceSaveQueueCallbacks = Readonly<{
+  onStateChange?: (state: WorkspaceSaveQueueState) => void;
+  onAck?: (record: WorkspaceRecord, body: WorkspaceSnapshot, durationMs: number) => void;
+  onNameTaken?: (takenName: string, restoredName: string, owner: WorkspaceRecord) => void;
+  isHidden?: () => boolean;
+  onIdle?: () => void;
+}>;
+
 export type WorkspaceSaveQueueDeps = Readonly<{
   update: (
     record: Pick<WorkspaceRecord, "workspaceId" | "revision">,
@@ -34,6 +42,7 @@ export type WorkspaceSaveQueueDeps = Readonly<{
   onStateChange?: (state: WorkspaceSaveQueueState) => void;
   onAck?: (record: WorkspaceRecord, body: WorkspaceSnapshot, durationMs: number) => void;
   onNameTaken?: (takenName: string, restoredName: string, owner: WorkspaceRecord) => void;
+  onIdle?: () => void;
   now?: () => number;
   setTimeout?: (fn: () => void, ms: number) => ReturnType<typeof setTimeout>;
   clearTimeout?: (id: ReturnType<typeof setTimeout>) => void;
@@ -105,7 +114,11 @@ export class WorkspaceSaveQueue {
   private readonly nowFn: () => number;
   private readonly setTimeoutFn: (fn: () => void, ms: number) => ReturnType<typeof setTimeout>;
   private readonly clearTimeoutFn: (id: ReturnType<typeof setTimeout>) => void;
-  private readonly isHiddenFn: () => boolean;
+  private isHiddenFn: () => boolean;
+  private onStateChangeFn?: (state: WorkspaceSaveQueueState) => void;
+  private onAckFn?: (record: WorkspaceRecord, body: WorkspaceSnapshot, durationMs: number) => void;
+  private onNameTakenFn?: (takenName: string, restoredName: string, owner: WorkspaceRecord) => void;
+  private onIdleFn?: () => void;
   private readonly retryDelays: readonly number[];
 
   constructor(initial: WorkspaceRecord, private readonly deps: WorkspaceSaveQueueDeps) {
@@ -115,7 +128,39 @@ export class WorkspaceSaveQueue {
     this.setTimeoutFn = deps.setTimeout ?? ((fn, ms) => setTimeout(fn, ms));
     this.clearTimeoutFn = deps.clearTimeout ?? ((id) => clearTimeout(id));
     this.isHiddenFn = deps.isHidden ?? (() => false);
+    this.onStateChangeFn = deps.onStateChange;
+    this.onAckFn = deps.onAck;
+    this.onNameTakenFn = deps.onNameTaken;
+    this.onIdleFn = deps.onIdle;
     this.retryDelays = deps.retryDelaysMs && deps.retryDelaysMs.length > 0 ? deps.retryDelaysMs : DEFAULT_RETRY_DELAYS_MS;
+  }
+
+  rebindCallbacks(callbacks: WorkspaceSaveQueueCallbacks): void {
+    this.onStateChangeFn = callbacks.onStateChange;
+    this.onAckFn = callbacks.onAck;
+    this.onNameTakenFn = callbacks.onNameTaken;
+    this.onIdleFn = callbacks.onIdle;
+    if (callbacks.isHidden !== undefined) {
+      this.isHiddenFn = callbacks.isHidden;
+    }
+  }
+
+  /**
+   * Detaches page-bound UI callbacks while letting in-flight and queued PUTs
+   * continue draining cleanly across same-document route transitions.
+   */
+  detachCallbacks(onIdle?: () => void): void {
+    this.onStateChangeFn = undefined;
+    this.onAckFn = undefined;
+    this.onNameTakenFn = undefined;
+    this.onIdleFn = onIdle;
+    if (this.isIdle()) {
+      this.onIdleFn?.();
+    }
+  }
+
+  hasUncertainOutcome(): boolean {
+    return this.unconfirmedSentBodies.length > 0;
   }
 
   get workspaceId(): string { return this.ack.workspaceId; }
@@ -171,7 +216,11 @@ export class WorkspaceSaveQueue {
     if (this.stateVal.kind === "conflict" || this.stateVal.kind === "failed") {
       return;
     }
-    if (!this.inflight && snapshotsEqual(snapshot, this.ackedBody ?? snapshotOfRecord(this.ack))) {
+    if (
+      !this.inflight
+      && this.unconfirmedSentBodies.length === 0
+      && snapshotsEqual(snapshot, this.ackedBody ?? snapshotOfRecord(this.ack))
+    ) {
       this.clearTimer();
       this.retryAttempt = 0;
       this.hiddenPaused = false;
@@ -222,7 +271,7 @@ export class WorkspaceSaveQueue {
 
   retryNow(): void {
     if (this.stateVal.kind !== "retrying" && this.stateVal.kind !== "failed") return;
-    if (this.version === this.ackedVersion) {
+    if (this.version === this.ackedVersion && this.unconfirmedSentBodies.length === 0) {
       this.setState(Object.freeze({ kind: "saved" }));
       return;
     }
@@ -319,7 +368,10 @@ export class WorkspaceSaveQueue {
 
   private setState(next: WorkspaceSaveQueueState): void {
     this.stateVal = next;
-    this.deps.onStateChange?.(next);
+    this.onStateChangeFn?.(next);
+    if (this.isIdle()) {
+      this.onIdleFn?.();
+    }
   }
 
   private pump(): void {
@@ -339,7 +391,10 @@ export class WorkspaceSaveQueue {
     const keepalive = this.pendingKeepalive;
     this.pendingKeepalive = false;
 
-    if (snapshotsEqual(body, this.ackedBody ?? snapshotOfRecord(this.ack))) {
+    if (
+      this.unconfirmedSentBodies.length === 0
+      && snapshotsEqual(body, this.ackedBody ?? snapshotOfRecord(this.ack))
+    ) {
       this.ackedVersion = sentVersion;
       this.retryAttempt = 0;
       this.setState(Object.freeze({ kind: "saved" }));
@@ -371,7 +426,7 @@ export class WorkspaceSaveQueue {
         this.retryAttempt = 0;
         this.unconfirmedSentBodies.length = 0;
         this.inflight = undefined;
-        this.deps.onAck?.(this.ack, body, durationMs);
+        this.onAckFn?.(this.ack, body, durationMs);
 
         if (!this.disposed && this.version !== this.ackedVersion) {
           if (snapshotsEqual(this.desired, this.ackedBody)) {
@@ -399,7 +454,7 @@ export class WorkspaceSaveQueue {
                 this.ackedVersion = sentVersion;
                 this.retryAttempt = 0;
                 this.unconfirmedSentBodies.length = 0;
-                this.deps.onAck?.(this.ack, body, durationMs);
+                this.onAckFn?.(this.ack, body, durationMs);
                 if (!this.disposed && this.version !== this.ackedVersion) {
                   this.pump();
                 } else {
@@ -416,7 +471,7 @@ export class WorkspaceSaveQueue {
                 this.ackedBody = matchedEarlier;
                 this.retryAttempt = 0;
                 this.unconfirmedSentBodies.length = 0;
-                this.deps.onAck?.(this.ack, matchedEarlier, durationMs);
+                this.onAckFn?.(this.ack, matchedEarlier, durationMs);
                 if (!this.disposed && this.version !== this.ackedVersion) {
                   this.pump();
                 } else {
@@ -428,12 +483,15 @@ export class WorkspaceSaveQueue {
               return;
             }
             if (error.current && error.current.workspaceId !== this.ack.workspaceId) {
-              // Name collision against a different workspace: keep saving layout/metadata
-              // under the last acknowledged name so nothing else in the burst is lost.
+              // Name collision against a different workspace: only revert to the
+              // last acknowledged name if the operator has not already typed a
+              // newer desired name while this PUT was in flight.
               const restoredName = this.ack.name;
-              this.deps.onNameTaken?.(body.name, restoredName, error.current);
-              this.desired = Object.freeze({ ...this.desired, name: restoredName });
-              this.version += 1;
+              if (this.desired.name === body.name) {
+                this.onNameTakenFn?.(body.name, restoredName, error.current);
+                this.desired = Object.freeze({ ...this.desired, name: restoredName });
+                this.version += 1;
+              }
               if (!this.disposed) {
                 this.pump();
               }
@@ -457,9 +515,15 @@ export class WorkspaceSaveQueue {
           }
         }
 
-        // Transient failure (429 / 5xx / network / client timeout): remember
-        // sent body in case the server committed it before the client timed out.
-        if (!this.unconfirmedSentBodies.some((prior) => snapshotsEqual(prior, body))) {
+        // Transient failure:
+        // - 429 rate_limited proves the server rejected the request before
+        //   mutating durable state, so the write is definitely uncommitted.
+        // - Network errors, client timeouts, and 5xx responses are ambiguous:
+        //   remember the sent body so a later 409 carrying our own timed-out
+        //   write is recognized and so reverting locally never skips server
+        //   reconciliation.
+        const definitelyUncommitted = error instanceof WorkspaceAPIError && error.code === "rate_limited";
+        if (!definitelyUncommitted && !this.unconfirmedSentBodies.some((prior) => snapshotsEqual(prior, body))) {
           this.unconfirmedSentBodies.push(body);
           if (this.unconfirmedSentBodies.length > 6) {
             this.unconfirmedSentBodies.shift();

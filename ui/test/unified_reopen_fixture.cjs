@@ -759,6 +759,7 @@ function startFixture(ui, options = {}) {
     refuseResize: "",              // non-empty: RESIZE_REQUEST answered in-band with this code instead of a geometry event
     closeResize: "",               // non-empty: RESIZE_REQUEST answered by closing the socket with this fatal reason (the broker's post-mutation verdict)
     refuseRefit: "",               // non-empty: out-of-band width refit refusal code
+	dropRefitHttp: "",             // "" | "no_refit" | "after_refit" -> malformed 200 triggering disposition="uncertain"
 	holdRefitMs: 0,                // one-shot: delay the refit response so the input seal can be tested causally
 	refitPrepareMismatch: false,   // one-shot: broker result and the next PREPARE name different successor sources
     holdModeGrant: false,          // broker records MODE_REQUEST but withholds the MODE grant
@@ -802,9 +803,9 @@ function startFixture(ui, options = {}) {
   // The /api/snippets store double (clipboard). It is front-door state like the
   // handles and the lease, not a browser concern.
   const snippets = createSnippetStore(CSRF_TOKEN);
-  const mint = (purpose, session = "A") => {
+  const mint = (purpose, session = "A", extra = {}) => {
     const handle = token();
-    state.handles.set(handle, { purpose, consumed: false, session });
+    state.handles.set(handle, { purpose, consumed: false, session, ...extra });
     return handle;
   };
   const inventoryHandles = (session) => {
@@ -832,6 +833,7 @@ function startFixture(ui, options = {}) {
     state.refuseResize = "";
     state.closeResize = "";
     state.refuseRefit = "";
+    state.dropRefitHttp = "";
     state.holdModeGrant = false;
     state.holdPrepareMs = 0;
     state.holdResizeMs = 0;
@@ -892,9 +894,11 @@ function startFixture(ui, options = {}) {
         authority: AUTHORITY,
         unified: state.sessionState === "adoptable" && !state.adopted
           ? { state: "adoptable" }
-          : state.sessionState === "blocked_alt_screen"
-            ? { state: "blocked_alt_screen" }
-            : { state: "open", origin: "birth" },
+          : state.sessionState === "recovering"
+            ? { state: "recovering" }
+            : state.sessionState === "blocked_alt_screen"
+              ? { state: "blocked_alt_screen" }
+              : { state: "open", origin: "birth" },
       });
     }
     if (state.switchSessions && state.sessionBState !== "missing") {
@@ -1015,6 +1019,7 @@ function startFixture(ui, options = {}) {
         if (typeof input.refuseResize === "string") state.refuseResize = input.refuseResize;
         if (typeof input.closeResize === "string") state.closeResize = input.closeResize;
         if (typeof input.refuseRefit === "string") state.refuseRefit = input.refuseRefit;
+		if (typeof input.dropRefitHttp === "string") state.dropRefitHttp = input.dropRefitHttp;
 		if (typeof input.holdRefitMs === "number") state.holdRefitMs = input.holdRefitMs;
 		if (typeof input.refitPrepareMismatch === "boolean") state.refitPrepareMismatch = input.refitPrepareMismatch;
         if (typeof input.holdModeGrant === "boolean") state.holdModeGrant = input.holdModeGrant;
@@ -1078,6 +1083,24 @@ function startFixture(ui, options = {}) {
           for (const attachment of state.attachments) {
             if (attachment.socket && !attachment.socket.closed) attachment.socket.close(1011, String(input.closeLive));
           }
+        }
+        if (input.holdLeaseA) {
+          const foreign = {
+            id: state.attachments.length + 1,
+            session: "A",
+            handlePurpose: "foreign-control",
+            takeover: false,
+            engine: "unified-dev",
+            mode: "CONTROL",
+            frames: [], inputs: [], closeReason: null, holdsLease: true,
+            socket: null,
+          };
+          foreign.socket = {
+            closed: false,
+            close(_code, reason) { this.closed = true; foreign.closeReason = reason; },
+          };
+          state.attachments.push(foreign);
+          state.lease = { attachment: foreign.id, handle: "foreign-control-handle-A" };
         }
         if (input.closeSession && typeof input.closeSession.reason === "string") {
           for (const attachment of state.attachments) {
@@ -1310,19 +1333,31 @@ function startFixture(ui, options = {}) {
       if (request.headers["x-persea-csrf"] !== CSRF_TOKEN || !body || typeof body.request_id !== "string" || (!body.offer) === (!body.source)) {
         code(400, "invalid_takeover_request"); return;
       }
-      state.takeoverClaims.push(body.offer ? { kind: "offer", value: body.offer } : { kind: "source", value: body.source });
+      state.takeoverClaims.push(body.offer ? { kind: "offer", value: body.offer, ...(body.reclaim_handle ? { reclaimHandle: body.reclaim_handle } : {}) } : { kind: "source", value: body.source, ...(body.reclaim_handle ? { reclaimHandle: body.reclaim_handle } : {}) });
+      if (body.reclaim_handle !== undefined && typeof body.reclaim_handle !== "string") {
+        code(400, "invalid_takeover_request"); return;
+      }
       let takeoverSession = "A";
+      let offer = null;
       if (body.offer) {
-        const offer = state.offers.get(body.offer);
+        offer = state.offers.get(body.offer);
         if (!offer || offer.used) { code(410, "takeover_unavailable"); return; }
-        offer.used = true;
         takeoverSession = offer.session || "A";
       } else if (state.bindingsExpired || !state.bindings.has(body.source)) {
         code(410, "takeover_unavailable"); return;
       } else {
         takeoverSession = state.bindingSessions.get(body.source) || "A";
       }
-      const handle = mint("control-takeover", takeoverSession);
+      const leaseForSession = takeoverSession === "B" ? state.leaseB : state.lease;
+      if (body.reclaim_handle && leaseForSession) {
+        const incumbentHandle = leaseForSession.handle || "__foreign__";
+        if (incumbentHandle !== body.reclaim_handle) {
+          code(409, "lease_owner_changed");
+          return;
+        }
+      }
+      if (offer) offer.used = true;
+      const handle = mint("control-takeover", takeoverSession, body.reclaim_handle ? { reclaimHandle: body.reclaim_handle } : {});
       if (state.holdTakeoverMs > 0) {
         const hold = state.holdTakeoverMs;
         state.holdTakeoverMs = 0;
@@ -1387,6 +1422,15 @@ function startFixture(ui, options = {}) {
         response.end(code);
         return;
       }
+      if (state.dropRefitHttp === "no_refit") {
+        state.dropRefitHttp = "";
+        response.setHeader("Content-Type", "application/json");
+        response.writeHead(200);
+        response.end("not-json");
+        return;
+      }
+      const dropAfterRefit = state.dropRefitHttp === "after_refit";
+      if (dropAfterRefit) state.dropRefitHttp = "";
       const geometry = session === "B" ? state.geometryB : state.geometryA;
       geometry.columns = body.columns;
       if (body.rows !== undefined) geometry.rows = body.rows;
@@ -1415,6 +1459,12 @@ function startFixture(ui, options = {}) {
           attachment.socket.close(1011, "generation_refit");
         }
       }
+	  if (dropAfterRefit) {
+		response.setHeader("Content-Type", "application/json");
+		response.writeHead(200);
+		response.end("not-json");
+		return;
+	  }
 	  if (!responseBeforeClose) {
 		await new Promise((done) => setTimeout(done, 1_500));
 		response.setHeader("Content-Type", "application/json");
@@ -1550,17 +1600,29 @@ function startFixture(ui, options = {}) {
         setLease(null);
       }
       if (offered.takeover && currentLease()) {
+        if (entry.reclaimHandle) {
+          const incumbentHandle = currentLease().handle || "__foreign__";
+          if (incumbentHandle !== entry.reclaimHandle) {
+            state.offers.set(offered.handle, { used: false, session: sessionKey });
+            closeWith(1011, "lease_held");
+            return;
+          }
+        }
         const holder = state.attachments[currentLease().attachment - 1];
         if (holder && holder.socket && !holder.socket.closed) {
           holder.closeReason = "control_displaced";
           holder.socket.close(1000, "control_displaced");
         }
       }
-      setLease({ attachment: attachment.id });
+      setLease({ attachment: attachment.id, handle: offered.handle });
       attachment.holdsLease = true;
     }
     const attachmentState = sessionKey === "B" ? state.sessionBState : state.sessionState;
     const attachmentAdopted = sessionKey === "B" ? state.adoptedB : state.adopted;
+    if (attachment.engine === "unified-dev" && attachmentState === "recovering") {
+      closeWith(1011, "generation_recovering");
+      return;
+    }
     if (attachment.engine === "unified-dev" && ((attachmentState === "adoptable" && !attachmentAdopted) || attachmentState.startsWith("blocked_"))) {
       closeWith(1011, "unified_unavailable");
       return;

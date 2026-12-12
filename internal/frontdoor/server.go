@@ -2249,6 +2249,7 @@ func (s *Server) terminal(w http.ResponseWriter, r *http.Request) {
 	var err error
 	operator := ""
 	offeredHandle := ""
+	reclaimHandle := ""
 	if !s.cfg.Ingress.PeerUIDConfigured {
 		deny(w, "capability", 0)
 		return
@@ -2284,7 +2285,7 @@ func (s *Server) terminal(w http.ResponseWriter, r *http.Request) {
 				http.Error(w, "invalid mode", http.StatusBadRequest)
 				return
 			}
-			a, err = s.consumeTakeoverHandle(wa.handle, operator)
+			a, reclaimHandle, err = s.consumeTakeoverHandle(wa.handle, operator)
 		} else {
 			a, err = s.handles.consume(wa.handle, operator, mode)
 		}
@@ -2331,6 +2332,7 @@ func (s *Server) terminal(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		owner = s.leases.newOwner(a, holder, takeover)
+		owner.handle = offeredHandle
 		if !takeover {
 			since, acquired := s.leases.acquireOwner(owner)
 			if !acquired {
@@ -2390,7 +2392,16 @@ func (s *Server) terminal(w http.ResponseWriter, r *http.Request) {
 	}
 	if takeover {
 		s.logControlTakeover("control_takeover_prepared", "takeover_prepared", &a, "")
-		_ = s.leases.transfer(owner)
+		if reclaimHandle != "" {
+			if _, ok := s.leases.transferIfMatchingHandle(owner, reclaimHandle); !ok {
+				_ = s.takeovers.recordOffer(offeredHandle, operator, a)
+				code := s.logTerminalFailure("lease_held", &a)
+				_ = writeWSCloseReason(writes, writerDone, code)
+				return
+			}
+		} else {
+			_ = s.leases.transfer(owner)
+		}
 		leaseInstalled = true
 		s.logControlTakeover("control_takeover_committed", "takeover_committed", &a, "")
 	}

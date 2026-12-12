@@ -1852,10 +1852,56 @@ async function hardeningRegressionsCase(browser, fixture, api, control, snapshot
     await page.locator(".persea-unified-link-pill").waitFor({ state: "hidden" });
 
     checkConsole(`hardening-regressions ${ENGINE}`);
-    console.log(`terminal links ${ENGINE}: hardening-regressions PASS`);
   } finally {
     await context.close();
   }
+
+  // 8. Part 1 P2: Native scrollbar + fractional CSS zoom (1.1x / 1.25x / 1.5x) must reconcile
+  //    horizontal overflow against actual scroll-container layout with zero spurious scrollbars.
+  {
+    const zoomCtx = await browser.newContext({
+      ignoreHTTPSErrors: true,
+      viewport: { width: 1024, height: 768 },
+      deviceScaleFactor: 1,
+    });
+    const zoomPage = await zoomCtx.newPage();
+    watch(zoomPage, `hardening-zoom-${ENGINE}`);
+    try {
+      await control({ reset: true, geometryA: { columns: 80, rows: 30 } });
+      await zoomPage.goto(fixture.origin, { waitUntil: "load" });
+      await zoomPage.locator(".session-open-action").first().click();
+      await zoomPage.waitForSelector(".persea-unified-xterm .xterm-rows", { timeout: 10_000 });
+      for (const zoomFactor of [1.1, 1.25, 1.5]) {
+        const res = await zoomPage.evaluate(async (z) => {
+          document.documentElement.style.zoom = String(z);
+          window.dispatchEvent(new Event("resize"));
+          await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+          const vp = document.querySelector(".persea-unified-scroll");
+          const stage = document.querySelector(".persea-unified-stage");
+          const xterm = document.querySelector(".persea-unified-xterm");
+          return {
+            zoom: z,
+            clientWidth: vp?.clientWidth ?? 0,
+            scrollWidth: vp?.scrollWidth ?? 0,
+            overflowX: stage?.dataset.overflowX ?? "",
+            xtermWidth: xterm?.getBoundingClientRect().width ?? 0,
+          };
+        }, zoomFactor);
+        if (res.xtermWidth <= res.clientWidth + 0.5) {
+          check(
+            res.scrollWidth <= res.clientWidth,
+            `${ENGINE} hardening zoom ${zoomFactor}x: spurious horizontal scrollbar when grid fits viewport`,
+            res,
+          );
+        }
+      }
+      await zoomPage.evaluate(() => { document.documentElement.style.zoom = ""; });
+      checkConsole(`hardening-zoom ${ENGINE}`);
+    } finally {
+      await zoomCtx.close();
+    }
+  }
+  console.log(`terminal links ${ENGINE}: hardening-regressions PASS`);
 }
 
 async function main() {

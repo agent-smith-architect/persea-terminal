@@ -2856,6 +2856,10 @@ func (s *Server) attach(conn net.Conn, writer *lockedWriter, ctrl proto.Control)
 		return
 	}
 	if ctrl.Engine == "unified-dev" {
+		if s.unified != nil && s.unified.isRecovering(server.Label, d.ID) {
+			_ = writer.control(proto.Control{Type: "error", Code: string(proto.SubscriberClosedGenerationRecovering), Msg: "unified terminal generation is recovering"})
+			return
+		}
 		if s.unified == nil || !s.unified.allows(server.Label, d.ID, d.Name) {
 			_ = writer.control(proto.Control{Type: "error", Code: "unified_unavailable", Msg: "unified terminal is unavailable for this target"})
 			return
