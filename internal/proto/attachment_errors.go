@@ -53,11 +53,12 @@ var fatalAttachmentCodes = map[string]struct{}{
 	// Subscriber close reasons (below) are FATAL to the attachment they end
 	// and RECONNECTABLE to the browser; every member of that set is also a
 	// member of this one, and a test holds the two in agreement.
-	string(SubscriberClosedGenerationRotated): {},
-	string(SubscriberClosedGenerationRefit):   {},
-	string(SubscriberClosedLagged):            {},
-	string(SubscriberClosedGenerationFailed):  {},
-	string(SubscriberClosedRefitFaulted):      {},
+	string(SubscriberClosedGenerationRotated):    {},
+	string(SubscriberClosedGenerationRefit):      {},
+	string(SubscriberClosedGenerationRecovering): {},
+	string(SubscriberClosedLagged):               {},
+	string(SubscriberClosedGenerationFailed):     {},
+	string(SubscriberClosedRefitFaulted):         {},
 }
 
 // SubscriberCloseReason is the typed outcome of removing a unified journal
@@ -81,6 +82,11 @@ const (
 	// refit installed a successor generation. Reattach rebuilds the view from
 	// that successor's post-width bootstrap.
 	SubscriberClosedGenerationRefit SubscriberCloseReason = "generation_refit"
+	// SubscriberClosedGenerationRecovering: the observer lost its control-client
+	// transport (e.g. capacity or transient stream drop) and broker-side
+	// capture-authoritative recovery is actively rebuilding the successor
+	// generation. Reattach with bounded backoff recovers seamlessly.
+	SubscriberClosedGenerationRecovering SubscriberCloseReason = "generation_recovering"
 	// SubscriberClosedLagged: the subscriber fell behind the committed stream
 	// — its buffer was full when a committed event had to be delivered, or its
 	// cursor was not at the event's predecessor — and was evicted rather than
@@ -96,11 +102,12 @@ const (
 )
 
 var subscriberCloseReasons = map[SubscriberCloseReason]struct{}{
-	SubscriberClosedGenerationRotated: {},
-	SubscriberClosedGenerationRefit:   {},
-	SubscriberClosedLagged:            {},
-	SubscriberClosedGenerationFailed:  {},
-	SubscriberClosedRefitFaulted:      {},
+	SubscriberClosedGenerationRotated:    {},
+	SubscriberClosedGenerationRefit:      {},
+	SubscriberClosedGenerationRecovering: {},
+	SubscriberClosedLagged:               {},
+	SubscriberClosedGenerationFailed:     {},
+	SubscriberClosedRefitFaulted:         {},
 }
 
 // IsSubscriberCloseReason reports whether reason is a member of the closed set.

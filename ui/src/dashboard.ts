@@ -67,6 +67,7 @@ export type { DashboardAlias } from "./alias_client";
 export type UnifiedSessionProjection =
   | Readonly<{ state: "open"; origin: "birth" | "reconstructed"; detail?: UnifiedInventoryDetail }>
   | Readonly<{ state: "adoptable" }>
+  | Readonly<{ state: "recovering" }>
   | Readonly<{ state: "blocked_alt_screen" | "blocked_multi_pane" | "blocked_multi_window" | "blocked_foreign_server" | "slots_exhausted" | "unavailable" }>;
 // Presentation filters of the session list. Sorting defaults to latest output
 // activity first and can be toggled to alphabetical name order without refetching.
@@ -178,6 +179,7 @@ function parseUnifiedSession(value: unknown, label: string): UnifiedSessionProje
     }
     if (keys !== "state") return undefined;
     if (state === "adoptable") return { state };
+    if (state === "recovering") return { state };
     const blocked = UNIFIED_BLOCKED_STATES.find((candidate) => candidate === state);
     if (blocked) return { state: blocked };
   } catch {
@@ -347,6 +349,7 @@ export function createFailureMessage(code: string, status: number): string {
  */
 export function unifiedBlockedMessage(state: Exclude<UnifiedSessionProjection, { state: "open" | "adoptable" }>["state"]): string {
   switch (state) {
+    case "recovering": return "Rebuilding terminal history. Retry in a moment.";
     case "blocked_alt_screen": return "A full-screen app is active. Retry after it exits.";
     case "blocked_multi_pane": return "This session has multiple panes; the unified terminal opens single-pane sessions.";
     case "blocked_multi_window": return "This session has multiple windows; the unified terminal opens single-window sessions.";
@@ -629,8 +632,13 @@ export class Dashboard {
         const match = soleRow.current();
         if (!match || !match.unified) return;
         if (match.unified.state === "open") {
-          recordVerifiedTerminalHandle(safeTabSessionStorage(), match.handles.control, match.draftScope);
-          window.location.assign(unifiedTerminalURL(window.location.href, match.handles.control, match, this.stageSessionIdentity(match), this.scrollbackRows));
+          const expiresAt = this.inventory?.snapshotExpiresAt;
+          if (expiresAt !== undefined && Date.now() + 10_000 >= expiresAt) {
+            window.location.assign(unifiedAdoptURL(window.location.href, match, this.scrollbackRows));
+          } else {
+            recordVerifiedTerminalHandle(safeTabSessionStorage(), match.handles.control, match.draftScope);
+            window.location.assign(unifiedTerminalURL(window.location.href, match.handles.control, match, this.stageSessionIdentity(match), this.scrollbackRows));
+          }
         } else if (match.unified.state === "adoptable") {
           const rowStatus = soleRow.el.querySelector<HTMLElement>(".session-unified-status") ?? this.status;
           void this.adoptAndAssign(match, action, rowStatus);
@@ -2797,8 +2805,13 @@ export class Dashboard {
         const modified = event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0;
         if (modified) return;
         event.preventDefault();
-        recordVerifiedTerminalHandle(safeTabSessionStorage(), current.handles.control, current.draftScope);
-        window.location.assign(unifiedTerminalURL(window.location.href, current.handles.control, current, this.stageSessionIdentity(current), this.scrollbackRows));
+        const expiresAt = this.inventory?.snapshotExpiresAt;
+        if (expiresAt !== undefined && Date.now() + 10_000 >= expiresAt) {
+          window.location.assign(unifiedAdoptURL(window.location.href, current, this.scrollbackRows));
+        } else {
+          recordVerifiedTerminalHandle(safeTabSessionStorage(), current.handles.control, current.draftScope);
+          window.location.assign(unifiedTerminalURL(window.location.href, current.handles.control, current, this.stageSessionIdentity(current), this.scrollbackRows));
+        }
       });
     } else {
       action.href = unifiedAdoptURL(window.location.href, session, this.scrollbackRows);

@@ -220,9 +220,9 @@ function startWorkspaceFixture(ui, options = {}) {
   }
 
   let inventoryResponses = 0;
-  const mint = (purpose, session, mintedBy) => {
+  const mint = (purpose, session, mintedBy, extra = {}) => {
     const handle = token();
-    state.handles.set(handle, { purpose, consumed: false, session: session.name, sessionId: session.sessionId, mintedBy });
+    state.handles.set(handle, { purpose, consumed: false, session: session.name, sessionId: session.sessionId, mintedBy, ...extra });
     return handle;
   };
 
@@ -988,17 +988,18 @@ function startWorkspaceFixture(ui, options = {}) {
       if (request.headers["x-persea-csrf"] !== CSRF_TOKEN || !body || typeof body.request_id !== "string" || (!body.offer) === (!body.source)) {
         code(400, "invalid_takeover_request"); return;
       }
-      state.takeoverClaims.push(body.offer ? { kind: "offer", value: body.offer } : { kind: "source", value: body.source });
+      state.takeoverClaims.push(body.offer ? { kind: "offer", value: body.offer, ...(body.reclaim_handle ? { reclaimHandle: body.reclaim_handle } : {}) } : { kind: "source", value: body.source, ...(body.reclaim_handle ? { reclaimHandle: body.reclaim_handle } : {}) });
+      if (body.reclaim_handle !== undefined && typeof body.reclaim_handle !== "string") {
+        code(400, "invalid_takeover_request"); return;
+      }
       let session;
+      let offer = null;
       if (body.offer) {
-        const offer = state.offers.get(body.offer);
+        offer = state.offers.get(body.offer);
         if (!offer || offer.used) { code(410, "takeover_unavailable"); return; }
         session = state.sessions.get(offer.session);
-        if (chargeRateLimit("/api/control-takeovers", session && session.name)) { code(429, "rate_limited"); return; }
-        offer.used = true;
       } else {
         session = [...state.sessions.values()].find((candidate) => candidate.bindings.has(body.source));
-        if (chargeRateLimit("/api/control-takeovers", session && session.name)) { code(429, "rate_limited"); return; }
         if (!session) { code(410, "takeover_unavailable"); return; }
       }
       if (session && session.holdTakeoverMs > 0) {
@@ -1007,9 +1008,18 @@ function startWorkspaceFixture(ui, options = {}) {
         await new Promise((done) => setTimeout(done, hold));
         if (response.destroyed) return;
       }
+      if (chargeRateLimit("/api/control-takeovers", session && session.name)) { code(429, "rate_limited"); return; }
+      if (body.reclaim_handle && session && session.lease) {
+        const incumbentHandle = session.lease.foreign ? "__foreign__" : (session.lease.handle || "");
+        if (incumbentHandle !== body.reclaim_handle) {
+          code(409, "lease_owner_changed");
+          return;
+        }
+      }
+      if (offer) offer.used = true;
       response.setHeader("Content-Type", "application/json");
       response.writeHead(201);
-      response.end(JSON.stringify({ handle: mint("control-takeover", session, "control-takeovers") }));
+      response.end(JSON.stringify({ handle: mint("control-takeover", session, "control-takeovers", body.reclaim_handle ? { reclaimHandle: body.reclaim_handle } : {}) }));
       return;
     }
     if (request.method === "POST" && url.pathname === "/api/session-adoptions") {
@@ -1399,6 +1409,14 @@ function startWorkspaceFixture(ui, options = {}) {
         session.lease = null;
       }
       if (offered.takeover && session.lease) {
+        if (entry.reclaimHandle) {
+          const incumbentHandle = session.lease.foreign ? "__foreign__" : (session.lease.handle || "");
+          if (incumbentHandle !== entry.reclaimHandle) {
+            state.offers.set(offered.handle, { used: false, session: session.name });
+            closeWith(1011, "lease_held");
+            return;
+          }
+        }
         if (session.lease.foreign) {
           session.displacedForeign += 1;
           session.foreignHolder = false;
@@ -1410,11 +1428,12 @@ function startWorkspaceFixture(ui, options = {}) {
           }
         }
       }
-      session.lease = { attachment: attachment.id };
+      session.lease = { attachment: attachment.id, handle: offered.handle };
       attachment.holdsLease = true;
     }
     if (attachment.engine === "unified-dev" && session.projection === "adoptable" && !session.adopted) { closeWith(1011, "unified_unavailable"); return; }
     if (session.projection === "missing") { closeWith(1011, "stale_target"); return; }
+    if (session.projection === "recovering") { closeWith(1011, "generation_recovering"); return; }
     if (session.projection !== "open" && session.projection !== "adoptable") { closeWith(1011, "unified_unavailable"); return; }
     if (session.closeOnAttach) {
       const reason = session.closeOnAttach;

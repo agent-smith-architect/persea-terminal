@@ -22,6 +22,8 @@ export type PendingWidthRefit = {
   predecessorEndpointOperation: number;
 	successorSource: string;
   awaitingSuccessor: boolean;
+  uncertain?: boolean;
+  uncertainTimer?: number;
   expected?: Readonly<{ generation: number; source: string; epoch: bigint; cut: bigint }>;
   droppedBytes: number;
 };

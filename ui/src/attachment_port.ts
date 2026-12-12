@@ -22,7 +22,7 @@ export type AttachmentPagePort = Readonly<{
   onHistoryDepthOutcome?(listener: (outcome: HistoryDepthOutcome) => void): () => void;
   finalize(intent: FinalizeIntent): void;
   detach?(reason?: string): void;
-  attachAgain?(): void;
+  attachAgain?(options?: Readonly<{ skipSourceRemint?: boolean }>): void;
   takeControl?(endpoint: Readonly<{ url: string; protocols: readonly string[] }>): void;
   connectionCommitted?(generation: number): void;
   connectionCaughtUp?(generation: number): void;

@@ -5375,6 +5375,99 @@ async function main() {
       await ctx.close();
     }
 
+    // =========================================================================
+    // Test v0.1.81: P1-4 Browser Back drains queued rename + P1-5 Keep & Split workspace fence
+    // =========================================================================
+    {
+      await control({
+        reset: true,
+        canCreateEphemeral: true,
+        sessions: ["ws01", "ws02", "ws05", "ws06"],
+        workspace: {
+          name: "Alpha",
+          tree: { kind: "split", direction: "row", weights: [50, 50], children: [leaf("ws01"), leaf("ws02")] },
+        },
+      });
+      await control({
+        workspace: {
+          name: "Beta",
+          tree: { kind: "split", direction: "row", weights: [50, 50], children: [leaf("ws05"), leaf("ws06")] },
+        },
+      });
+
+      const ctx = await browser.newContext(contextOptions({ viewport: { width: 1280, height: 800 } }));
+      const page = await ctx.newPage();
+      const errors = [];
+      page.on("pageerror", (e) => errors.push(String(e)));
+
+      // Open Alpha, then navigate to Beta via workspace strip (creates history entry Alpha -> Beta).
+      await page.goto(`${fixture.origin}/workspace?engine=unified-dev#name=Alpha`, { waitUntil: "load" });
+      await page.locator(".ws-landing__open").click();
+      await page.waitForFunction(() => document.querySelectorAll('.ws-cell[data-ws-state="live"] .xterm-rows').length === 2);
+      await page.locator('.ws-workspace-tab[data-ws-workspace="Beta"]').click();
+      await page.waitForFunction(() => document.querySelector('.ws-workspace-tab[data-ws-current="true"]')?.dataset.wsWorkspace === "Beta");
+      await page.waitForFunction(() => document.querySelectorAll('.ws-cell[data-ws-state="live"] .xterm-rows').length === 2);
+      const betaId = (await snap()).workspaces.find((w) => w.name === "Beta")?.workspace_id;
+      assert.ok(betaId, "P1-4: missing Beta workspace id");
+
+      // P1-4: Hold Beta's first PUT, edit name -> "BetaOne" (in-flight), type "BetaTwo" (queued),
+      // then hit Browser Back (popstate -> Alpha) BEFORE releasing PUT #1!
+      await page.locator(".ws-workspace-edit").click();
+      const nameInput = page.locator('.ws-editor input[name="workspace_name"]');
+      await nameInput.waitFor({ state: "visible" });
+      await control({ clearWorkspaceWriteLog: true, holdWorkspaceWrite: true });
+      await nameInput.fill("BetaOne");
+      await nameInput.press("Enter");
+      const put1Deadline = Date.now() + 5000;
+      while ((await snap()).heldWorkspaceWrites < 1 && Date.now() < put1Deadline) {
+        await page.waitForTimeout(25);
+      }
+      assert.equal((await snap()).heldWorkspaceWrites, 1, "P1-4: first PUT must be held in flight");
+      // Type second desired name while first PUT is held, then trigger Browser Back immediately!
+      await nameInput.fill("BetaTwo");
+      await page.goBack();
+      await page.waitForFunction(() => window.location.hash.includes("Alpha"), undefined, { timeout: 5000 });
+      // Release held PUT #1 -> detached save queue must finish BetaOne AND follow up with BetaTwo!
+      await control({ releaseWorkspaceWrite: true });
+      const drainDeadline = Date.now() + 5000;
+      let latestSnap = await snap();
+      while (latestSnap.workspaces.find((w) => w.workspace_id === betaId)?.name !== "BetaTwo" && Date.now() < drainDeadline) {
+        await page.waitForTimeout(25);
+        latestSnap = await snap();
+      }
+      assert.equal(
+        latestSnap.workspaces.find((w) => w.workspace_id === betaId)?.name,
+        "BetaTwo",
+        `P1-4: Browser Back dropped queued rename (writes=${JSON.stringify(latestSnap.workspaceWriteLog)})`,
+      );
+
+      // P1-5: Open Alpha (from Back landing card), launch Quick Shell, trigger Keep & Split with
+      // delayed inventory, switch to BetaTwo mid-flight -> BetaTwo must NEVER receive Alpha's split!
+      const openBtn = page.locator(".ws-landing__open");
+      if (await openBtn.isVisible().catch(() => false)) {
+        await openBtn.click();
+      }
+      await page.waitForFunction(() => document.querySelectorAll('.ws-cell[data-ws-state="live"] .xterm-rows').length === 2, undefined, { timeout: 5000 });
+      await page.locator(".ws-workspace-quick-shell").click();
+      await page.locator(".persea-quick-shell__surface").waitFor({ state: "visible", timeout: 5000 });
+      await page.waitForFunction(() => document.querySelectorAll('.persea-quick-shell__tablist button[role="tab"]').length === 1, undefined, { timeout: 5000 });
+      await page.locator(".persea-quick-shell__btn--keep").click();
+      const keepInput = page.locator(".persea-quick-shell__input");
+      await keepInput.waitFor({ state: "visible" });
+      await keepInput.fill("kept-from-alpha");
+      // Hold post-promote inventory refresh so operator switches to BetaTwo while Keep & Split is in flight!
+      await control({ holdInventoryMs: 600 });
+      await page.locator(".persea-quick-shell").getByRole("button", { name: "Keep & Split", exact: true }).click();
+      await page.waitForTimeout(80);
+      await page.locator('.ws-workspace-tab[data-ws-workspace="BetaTwo"]').click();
+      await page.waitForFunction(() => document.querySelector('.ws-workspace-tab[data-ws-current="true"]')?.dataset.wsWorkspace === "BetaTwo", undefined, { timeout: 5000 });
+      await page.waitForTimeout(850);
+      const betaPaneCount = await page.locator(".ws-cell").count();
+      assert.equal(betaPaneCount, 2, `P1-5: Keep & Split from Alpha leaked a split pane into BetaTwo (panes=${betaPaneCount})`);
+      assert.deepEqual(errors, [], `v0.1.81 P1-4/P1-5 errors: ${JSON.stringify(errors)}`);
+      await ctx.close();
+    }
+
     console.log(`workspace UX & dashboard polish browser tests (${ENGINE}): PASS`);
   } finally {
     await browser.close();

@@ -100,13 +100,24 @@ class TakeoverRequestError extends Error {
 // claims control when its own connection has ended (most often a drop the
 // server has not noticed yet, so its lease is still held), and the socket swap
 // that follows runs in the same task, so the page can resume across it.
-export async function takeoverEndpoint(claim: Readonly<{ offer: string } | { source: string }>, historyRows: HistoryChoice, signal: AbortSignal, engine: UnifiedEngine, resume?: () => string | undefined | Promise<string | undefined>): Promise<AttachmentEndpoint> {
+export async function takeoverEndpoint(
+  claim: Readonly<{ offer: string } | { source: string }>,
+  historyRows: HistoryChoice,
+  signal: AbortSignal,
+  engine: UnifiedEngine,
+  resume?: () => string | undefined | Promise<string | undefined>,
+  reclaimHandle?: string,
+): Promise<AttachmentEndpoint & Readonly<{ handle: string }>> {
   const requestID = randomRequestID();
   const csrf = await refreshCSRFToken(signal);
   const response = await boundedFetch("/api/control-takeovers", {
     method: "POST", cache: "no-store", credentials: "same-origin", signal,
     headers: { "Content-Type": "application/json", "X-Persea-CSRF": csrf },
-    body: JSON.stringify({ request_id: requestID, ...claim }),
+    body: JSON.stringify({
+      request_id: requestID,
+      ...claim,
+      ...(reclaimHandle ? { reclaim_handle: reclaimHandle } : {}),
+    }),
   });
   if (!response.ok) {
     let code = "takeover_unavailable";
@@ -121,7 +132,7 @@ export async function takeoverEndpoint(claim: Readonly<{ offer: string } | { sou
   }
   const handle = parseFreshHandle(await response.json());
   const resumeProtocol = await resume?.();
-  return Object.freeze({ url: attachmentURL(handle, "control"), protocols: Object.freeze(takeoverProtocols(handle, historyRows, engine, resumeProtocol)) });
+  return Object.freeze({ handle, url: attachmentURL(handle, "control"), protocols: Object.freeze(takeoverProtocols(handle, historyRows, engine, resumeProtocol)) });
 }
 
 // Fetches one inventory snapshot directly. The single terminal's resolver:
@@ -395,6 +406,8 @@ export class UnifiedPaneController {
   private refitPending = false;
   private promotionPending = false;
   private identityVerified: boolean;
+  private lastOwnedControlHandle?: string;
+  private lastOwnedControlHandleIdentity: string | null = null;
   private panePathHostEpoch = 0;
   private panePathReadOrder = 0;
 	private refitResult?: Promise<WidthRefitResult>;
@@ -479,10 +492,19 @@ export class UnifiedPaneController {
         onTakeoverState: (state: TakeoverUIState) => {
           try { this.host.observer?.takeoverState?.(state); } catch { /* observation has no product authority */ }
         },
-        takeControl: async (source: string | undefined, signal: AbortSignal) => {
+        takeControl: async (source: string | undefined, signal: AbortSignal, claimOptions?: Readonly<{ reclaimOnly?: boolean }>) => {
           if (this.refitPending) throw new Error("refit_in_progress");
           const operation = this.operationToken;
           const identity = this.currentIdentity.incarnationKey;
+          const reclaimOnly = claimOptions?.reclaimOnly === true;
+          const reclaimHandle = reclaimOnly
+            ? (this.lastOwnedControlHandle !== undefined && this.lastOwnedControlHandleIdentity === identity
+              ? this.lastOwnedControlHandle
+              : undefined)
+            : undefined;
+          if (reclaimOnly && !reclaimHandle) {
+            throw new TakeoverRequestError("lease_owner_changed", 409);
+          }
           // A pre-PREPARE lease_held refusal on the current admission records its
           // losing control handle as a fresh server takeover offer (even after a
           // prior commit whose earlier source binding may have expired while
@@ -499,21 +521,18 @@ export class UnifiedPaneController {
           const attemptClaim = async (claim: Readonly<{ offer: string } | { source: string }>, kind: "offer" | "source"): Promise<AttachmentEndpoint> => {
             this.counters.takeovers += 1;
             this.host.observer?.takeoverClaim?.(kind);
-            const endpoint = await takeoverEndpoint(claim, this.page.currentScrollbackRows(), signal, engine, resumeProvider);
+            const endpoint = await takeoverEndpoint(claim, this.page.currentScrollbackRows(), signal, engine, resumeProvider, reclaimHandle);
             this.observeAuthorityResult("takeover", "resolved", operation, identity);
             if (operation !== this.operationToken || this.disposed || signal.aborted || identity !== this.currentIdentity.incarnationKey) {
               this.observeAuthorityResult("takeover", "discarded", operation, identity);
               throw new DOMException("takeover superseded", "AbortError");
             }
+            this.recordControlHandle(endpoint.handle, identity);
             return endpoint;
           };
           if (offerHandle !== undefined) {
             try {
               const endpoint = await attemptClaim(Object.freeze({ offer: offerHandle }), "offer");
-              if (this.lastControlHandle === offerHandle && this.lastControlHandleIdentity === identity) {
-                this.lastControlHandle = undefined;
-                this.lastControlHandleIdentity = null;
-              }
               this.observeAuthorityResult("takeover", "recorded", operation, identity);
               return endpoint;
             } catch (error) {
@@ -544,12 +563,20 @@ export class UnifiedPaneController {
       } : {}),
       onFirstCommit: () => {
         this.committedOnce = true;
+        if (this.options.capabilityMode === "control" && this.lastControlHandle && this.lastControlHandleIdentity === this.currentIdentity.incarnationKey) {
+          this.lastOwnedControlHandle = this.lastControlHandle;
+          this.lastOwnedControlHandleIdentity = this.lastControlHandleIdentity;
+        }
         this.lastControlHandle = undefined;
         this.lastControlHandleIdentity = null;
       },
       onCommit: () => {
         this.committedOnce = true;
         this.minIdentityReadOrder = 0;
+        if (this.options.capabilityMode === "control" && this.lastControlHandle && this.lastControlHandleIdentity === this.currentIdentity.incarnationKey) {
+          this.lastOwnedControlHandle = this.lastControlHandle;
+          this.lastOwnedControlHandleIdentity = this.lastControlHandleIdentity;
+        }
         this.lastControlHandle = undefined;
         this.lastControlHandleIdentity = null;
         if (this.currentIdentity.session) this.host.onSessionCommitted?.(this.currentIdentity.session);
@@ -687,6 +714,8 @@ export class UnifiedPaneController {
   suspend(): void {
     if (this.disposed) return;
     this.cancelPendingAuthority();
+    this.lastOwnedControlHandle = undefined;
+    this.lastOwnedControlHandleIdentity = null;
     if (this.resumeOnRestore) return;
     this.resumeOnRestore = this.transport.recoveryActive();
     this.transport.detach("page_hidden");
@@ -1210,7 +1239,12 @@ export class UnifiedPaneController {
   private rememberSource(source: string): void {
     this.currentSource = source;
     // PREPARE proves this attachment acquired the lease and received a fresh
-    // live source binding; any pre-PREPARE offer handle is now superseded.
+    // live source binding; promote its winning control handle into our
+    // lastOwnedControlHandle before clearing the pre-PREPARE offer handle.
+    if (this.options.capabilityMode === "control" && this.lastControlHandle && this.lastControlHandleIdentity === this.currentIdentity.incarnationKey) {
+      this.lastOwnedControlHandle = this.lastControlHandle;
+      this.lastOwnedControlHandleIdentity = this.lastControlHandleIdentity;
+    }
     this.lastControlHandle = undefined;
     this.lastControlHandleIdentity = null;
     const mintReloadHandle = this.host.mintReloadHandle;
@@ -1306,6 +1340,11 @@ export class UnifiedPaneController {
     }
     const session = resolution.session;
     const unifiedState = session.unified?.state;
+    if (unifiedState === "recovering") {
+      // Broker-side capture-authoritative observer recovery is actively
+      // rebuilding this session's journal generation: retry via bounded backoff.
+      throw new Error("session generation recovering");
+    }
     if (unifiedState !== "open" && unifiedState !== "adoptable") {
       this.host.observer?.identityResolve?.("unified_unavailable");
       throw new ReconnectRefusal("unified_unavailable");

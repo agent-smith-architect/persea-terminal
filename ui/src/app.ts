@@ -91,6 +91,7 @@ function wasDocumentReload(): boolean {
 
 const UNIFIED_RELOAD_HANDLE_KEY = "persea-unified-terminal-reload-handle-v1";
 const UNIFIED_RELOAD_SCOPE_KEY = "persea-unified-terminal-reload-scope-v1";
+const UNIFIED_RELOAD_HANDLE_MAX_AGE_MS = 105_000;
 
 function takeUnifiedReloadHandle(expectedDraftScope: string | null): Readonly<{ handle: string; verified: boolean }> | undefined {
   const storage = safeSessionStorage(window);
@@ -111,6 +112,10 @@ function takeUnifiedReloadHandle(expectedDraftScope: string | null): Readonly<{ 
       const parsed = JSON.parse(scopeRaw) as Record<string, unknown>;
       const storedScope = typeof parsed.incarnationKey === "string" ? parsed.incarnationKey : null;
       if (expectedDraftScope !== null && storedScope !== expectedDraftScope) return undefined;
+      if (typeof parsed.mintedAt === "number" && Number.isFinite(parsed.mintedAt)) {
+        const age = Date.now() - parsed.mintedAt;
+        if (age < 0 || age >= UNIFIED_RELOAD_HANDLE_MAX_AGE_MS) return undefined;
+      }
       return Object.freeze({ handle, verified: parsed.verified === true });
     } catch {
       return undefined;
@@ -605,6 +610,7 @@ async function mountUnifiedTerminal(params: MountUnifiedTerminalOptions): Promis
         storage.setItem(UNIFIED_RELOAD_SCOPE_KEY, JSON.stringify({
           incarnationKey: meta?.incarnationKey ?? currentScope,
           verified: meta?.verified === true,
+          mintedAt: Date.now(),
         }));
       } catch { /* reload recovery is best-effort */ }
     },

@@ -351,16 +351,16 @@ func (effects *UnifiedDevPaneEffects) abandonAdoption(adoption *unifiedDevAdopti
 	effects.mu.Unlock()
 }
 
-func (effects *UnifiedDevPaneEffects) startObserverRecovery(ctx context.Context, previous *unifiedDevUnit, key unifiedjournal.PaneKey) error {
+func (effects *UnifiedDevPaneEffects) prepareObserverRecovery(ctx context.Context, previous *unifiedDevUnit, key unifiedjournal.PaneKey) (*unifiedDevRotation, error) {
 	registry, ok := effects.observer.(*paneRegistry)
 	if !ok || registry.retention == nil || previous == nil || previous.holder == nil {
-		return ErrUnifiedRotateUnavailable
+		return nil, ErrUnifiedRotateUnavailable
 	}
 	rotation := &unifiedDevRotation{session: previous.sessionID, oldKey: key, registry: registry}
 	effects.mu.Lock()
 	if effects.observerStopped || ctx.Err() != nil || effects.rotation != nil || effects.units[previous.sessionID] != nil || effects.active[previous.sessionID] != key {
 		effects.mu.Unlock()
-		return ErrUnifiedRotateUnavailable
+		return nil, ErrUnifiedRotateUnavailable
 	}
 	effects.rotation = rotation
 	effects.mu.Unlock()
@@ -375,7 +375,7 @@ func (effects *UnifiedDevPaneEffects) startObserverRecovery(ctx context.Context,
 	owner, err := registry.retention.acquireGeometryOwner(key)
 	if err != nil {
 		clear()
-		return err
+		return nil, err
 	}
 	rotation.oldOwner = owner
 	effects.journalMu.Lock()
@@ -384,8 +384,12 @@ func (effects *UnifiedDevPaneEffects) startObserverRecovery(ctx context.Context,
 	if err != nil {
 		registry.retention.releaseGeometryOwner(key, owner)
 		clear()
-		return err
+		return nil, err
 	}
+	return rotation, nil
+}
+
+func (effects *UnifiedDevPaneEffects) launchObserverRecovery(ctx context.Context, previous *unifiedDevUnit, rotation *unifiedDevRotation) error {
 	request := unifiedDevCommand{
 		context: ctx,
 		server:  effects.server,
@@ -398,8 +402,13 @@ func (effects *UnifiedDevPaneEffects) startObserverRecovery(ctx context.Context,
 	}
 	if err := effects.spawnUnit(ctx, request); err != nil {
 		effects.releaseRotationCapacity(rotation.capacity)
-		registry.retention.releaseGeometryOwner(key, owner)
-		clear()
+		rotation.registry.retention.releaseGeometryOwner(rotation.oldKey, rotation.oldOwner)
+		effects.mu.Lock()
+		if effects.rotation == rotation {
+			effects.rotation = nil
+		}
+		delete(effects.adopting, previous.sessionID)
+		effects.mu.Unlock()
 		return err
 	}
 	return nil
@@ -835,10 +844,31 @@ func (effects *UnifiedDevPaneEffects) reapUnitOnceContext(ctx context.Context, u
 		_ = effects.observer.ObservePane(controlmode.Observation{Kind: controlmode.ObservationReplacement, Witness: current, Replacement: decision.replacement})
 	}
 	recovering := decision.disposition == observerSourceTransportLost && !recoveryFailed
-	effects.closeSubscribers(activeKey, proto.SubscriberClosedGenerationFailed)
-	effects.logGenerationEnd(unit, proto.SubscriberClosedGenerationFailed, observerCauseOf(unit.exitErr).String(), recovering)
+	var pendingRecovery *unifiedDevRotation
 	if recovering {
-		if err := effects.startObserverRecovery(ctx, unit, activeKey); err != nil {
+		var prepErr error
+		pendingRecovery, prepErr = effects.prepareObserverRecovery(ctx, unit, activeKey)
+		if prepErr != nil {
+			recovering = false
+			effects.subscriberMu.Lock()
+			effects.mu.Lock()
+			if effects.active[unit.sessionID] == activeKey && effects.units[unit.sessionID] == nil {
+				delete(effects.active, unit.sessionID)
+				effects.forgetPublishedLocked(activeKey)
+			}
+			effects.mu.Unlock()
+			effects.subscriberMu.Unlock()
+			effects.forgetCheckpoint(activeKey)
+		}
+	}
+	closeReason := proto.SubscriberClosedGenerationFailed
+	if recovering {
+		closeReason = proto.SubscriberClosedGenerationRecovering
+	}
+	effects.closeSubscribers(activeKey, closeReason)
+	effects.logGenerationEnd(unit, closeReason, observerCauseOf(unit.exitErr).String(), recovering)
+	if pendingRecovery != nil {
+		if err := effects.launchObserverRecovery(ctx, unit, pendingRecovery); err != nil {
 			effects.subscriberMu.Lock()
 			effects.mu.Lock()
 			if effects.active[unit.sessionID] == activeKey && effects.units[unit.sessionID] == nil {

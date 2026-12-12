@@ -18,6 +18,7 @@ var errTakeoverConflict = errors.New("control takeover request conflicts with an
 var errTakeoverUsed = errors.New("control takeover request was already used")
 var errTakeoverCapacity = errors.New("control takeover capacity exhausted")
 var errTakeoverService = errors.New("control takeover service unavailable")
+var errTakeoverOwnerChanged = errors.New("control lease incumbent no longer matches reclaim handle")
 
 type controlTakeoverCheckpointKind uint8
 
@@ -69,6 +70,7 @@ type controlLeaseOwner struct {
 	ref        controlTakeoverOwnerRef
 	authority  proto.Authority
 	holder     string
+	handle     string
 	generation uint64
 	inputGate  sync.Mutex
 	fenced     bool
@@ -182,6 +184,73 @@ func (s *leaseStore) releaseOwner(owner *controlLeaseOwner) bool {
 	}
 	delete(s.entries, key)
 	return true
+}
+
+func (s *leaseStore) incumbentMatchesHandle(a proto.Authority, expectedHandle string) bool {
+	if expectedHandle == "" {
+		return true
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := s.now()
+	incumbent, ok := s.entries[authorityKey(a)]
+	if !ok || incumbent.owner == nil || !now.Before(incumbent.expires) {
+		return true
+	}
+	return incumbent.owner.handle == expectedHandle
+}
+
+func (s *leaseStore) transferIfMatchingHandle(owner *controlLeaseOwner, expectedHandle string) (controlTakeoverTupleSnapshot, bool) {
+	if expectedHandle == "" {
+		return s.transfer(owner), true
+	}
+	key := authorityKey(owner.authority)
+	for {
+		s.mu.Lock()
+		incumbent := s.entries[key]
+		now := s.now()
+		if incumbent.owner == nil || !now.Before(incumbent.expires) {
+			s.serial++
+			owner.generation = s.serial
+			entry := leaseEntry{generation: owner.generation, holder: owner.holder, since: now, expires: now.Add(s.ttl), owner: owner}
+			s.entries[key] = entry
+			snapshot := takeoverTupleSnapshot(owner.authority, entry)
+			checkpointControlTransfer(owner, snapshot)
+			s.mu.Unlock()
+			return snapshot, true
+		}
+		if incumbent.owner.handle != expectedHandle {
+			s.mu.Unlock()
+			return controlTakeoverTupleSnapshot{}, false
+		}
+		oldOwner := incumbent.owner
+		s.mu.Unlock()
+
+		oldOwner.inputGate.Lock()
+		s.mu.Lock()
+		now = s.now()
+		current, ok := s.entries[key]
+		if !ok || !s.exactLocked(oldOwner, current) {
+			s.mu.Unlock()
+			oldOwner.inputGate.Unlock()
+			continue
+		}
+		oldOwner.fenced = true
+		s.serial++
+		owner.generation = s.serial
+		entry := leaseEntry{generation: owner.generation, holder: owner.holder, since: now, expires: now.Add(s.ttl), owner: owner}
+		s.entries[key] = entry
+		reason := "control_displaced"
+		if oldOwner.takeover {
+			reason = "takeover_superseded"
+		}
+		snapshot := takeoverTupleSnapshot(owner.authority, entry)
+		oldOwner.displaced <- reason
+		checkpointControlTransfer(owner, snapshot)
+		s.mu.Unlock()
+		oldOwner.inputGate.Unlock()
+		return snapshot, true
+	}
 }
 
 func (s *leaseStore) transfer(owner *controlLeaseOwner) controlTakeoverTupleSnapshot {
@@ -302,10 +371,11 @@ type takeoverOffer struct {
 }
 
 type takeoverRequest struct {
-	claim   string
-	handle  string
-	used    bool
-	expires time.Time
+	claim         string
+	handle        string
+	reclaimHandle string
+	used          bool
+	expires       time.Time
 }
 
 type controlTakeoverStore struct {
@@ -340,12 +410,12 @@ func (s *controlTakeoverStore) recordOffer(token, operator string, authority pro
 	return true
 }
 
-func (s *controlTakeoverStore) authorize(operator, requestID, claimKind, claim string, resolveSource func() (proto.Authority, error), mint func(proto.Authority) (string, error)) (string, bool, error) {
+func (s *controlTakeoverStore) authorize(operator, requestID, claimKind, claim, reclaimHandle string, resolveSource func() (proto.Authority, error), checkReclaim func(proto.Authority) bool, mint func(proto.Authority) (string, error)) (string, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.pruneLocked()
 	key := takeoverRequestKey(operator, requestID)
-	claimKey := claimKind + "\x00" + claim
+	claimKey := claimKind + "\x00" + claim + "\x00" + reclaimHandle
 	if prior, ok := s.requests[key]; ok {
 		if prior.claim != claimKey {
 			return "", false, errTakeoverConflict
@@ -365,6 +435,9 @@ func (s *controlTakeoverStore) authorize(operator, requestID, claimKind, claim s
 			return "", false, errTakeoverUnavailable
 		}
 		authority = offer.authority
+		if reclaimHandle != "" && checkReclaim != nil && !checkReclaim(authority) {
+			return "", false, errTakeoverOwnerChanged
+		}
 		offer.requestID = requestID
 		s.offers[claim] = offer
 	} else {
@@ -372,6 +445,9 @@ func (s *controlTakeoverStore) authorize(operator, requestID, claimKind, claim s
 		authority, err = resolveSource()
 		if err != nil {
 			return "", false, errTakeoverUnavailable
+		}
+		if reclaimHandle != "" && checkReclaim != nil && !checkReclaim(authority) {
+			return "", false, errTakeoverOwnerChanged
 		}
 	}
 	handle, err := mint(authority)
@@ -383,28 +459,29 @@ func (s *controlTakeoverStore) authorize(operator, requestID, claimKind, claim s
 		}
 		return "", false, errTakeoverService
 	}
-	s.requests[key] = takeoverRequest{claim: claimKey, handle: handle, expires: s.now().Add(s.ttl)}
+	s.requests[key] = takeoverRequest{claim: claimKey, handle: handle, reclaimHandle: reclaimHandle, expires: s.now().Add(s.ttl)}
 	s.handles[handle] = key
 	return handle, false, nil
 }
 
-func (s *controlTakeoverStore) consume(handle string, consume func() (proto.Authority, error)) (proto.Authority, error) {
+func (s *controlTakeoverStore) consume(handle string, consume func() (proto.Authority, error)) (proto.Authority, string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.pruneLocked()
 	key, ok := s.handles[handle]
 	if !ok {
-		return proto.Authority{}, errInvalidHandle
+		return proto.Authority{}, "", errInvalidHandle
 	}
 	authority, err := consume()
 	if err != nil {
-		return proto.Authority{}, err
+		return proto.Authority{}, "", err
 	}
 	request := s.requests[key]
+	reclaimHandle := request.reclaimHandle
 	request.used = true
 	s.requests[key] = request
 	delete(s.handles, handle)
-	return authority, nil
+	return authority, reclaimHandle, nil
 }
 
 func (s *controlTakeoverStore) pruneLocked() {
@@ -453,13 +530,22 @@ func (s *Server) controlTakeover(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var request struct {
-		RequestID string `json:"request_id"`
-		Offer     string `json:"offer"`
-		Source    string `json:"source"`
+		RequestID     string  `json:"request_id"`
+		Offer         string  `json:"offer"`
+		Source        string  `json:"source"`
+		ReclaimHandle *string `json:"reclaim_handle,omitempty"`
 	}
 	if decodeAliasRequest(r, &request) != nil || !validTakeoverToken(request.RequestID) || (request.Offer == "") == (request.Source == "") {
 		writeTakeoverCode(w, http.StatusBadRequest, "invalid_takeover_request")
 		return
+	}
+	reclaimHandle := ""
+	if request.ReclaimHandle != nil {
+		if !validTakeoverToken(*request.ReclaimHandle) {
+			writeTakeoverCode(w, http.StatusBadRequest, "invalid_takeover_request")
+			return
+		}
+		reclaimHandle = *request.ReclaimHandle
 	}
 	claimKind, claim := "offer", request.Offer
 	if request.Source != "" {
@@ -475,13 +561,16 @@ func (s *Server) controlTakeover(w http.ResponseWriter, r *http.Request) {
 	}
 	var resolved proto.Authority
 	handle, idempotent, err := s.takeovers.authorize(
-		operator, request.RequestID, claimKind, claim,
+		operator, request.RequestID, claimKind, claim, reclaimHandle,
 		func() (proto.Authority, error) {
 			authority, resolveErr := s.bindings.resolve(operator, claim)
 			if resolveErr == nil {
 				resolved = authority
 			}
 			return authority, resolveErr
+		},
+		func(authority proto.Authority) bool {
+			return s.leases.incumbentMatchesHandle(authority, reclaimHandle)
 		},
 		func(authority proto.Authority) (string, error) {
 			resolved = authority
@@ -490,7 +579,9 @@ func (s *Server) controlTakeover(w http.ResponseWriter, r *http.Request) {
 	)
 	if err != nil {
 		status, code := http.StatusGone, "takeover_unavailable"
-		if errors.Is(err, errTakeoverConflict) {
+		if errors.Is(err, errTakeoverOwnerChanged) {
+			status, code = http.StatusConflict, "lease_owner_changed"
+		} else if errors.Is(err, errTakeoverConflict) {
 			status, code = http.StatusConflict, "takeover_request_conflict"
 		} else if errors.Is(err, errTakeoverUsed) {
 			status, code = http.StatusConflict, "takeover_request_used"
@@ -515,7 +606,7 @@ func (s *Server) controlTakeover(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(map[string]string{"handle": handle})
 }
 
-func (s *Server) consumeTakeoverHandle(handle, operator string) (proto.Authority, error) {
+func (s *Server) consumeTakeoverHandle(handle, operator string) (proto.Authority, string, error) {
 	return s.takeovers.consume(handle, func() (proto.Authority, error) {
 		return s.handles.consume(handle, operator, "control-takeover")
 	})

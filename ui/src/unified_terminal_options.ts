@@ -81,8 +81,14 @@ export type UnifiedTerminalPageOptions = Readonly<{
   refitWidth?(columns: number, rows?: number): WidthRefitAttempt;
   // Control-takeover claim: resolves a fresh takeover endpoint for this
   // session (given the last prepared source when one exists) which the page
-  // hands to its port. Present only in control mode.
-  takeControl?(source: string | undefined, signal: AbortSignal): Promise<Readonly<{ url: string; protocols: readonly string[] }>>;
+  // hands to its port. Present only in control mode. When reclaimOnly is true
+  // (passive auto-reconnect after silent loss), the server only transfers if
+  // the incumbent lease still matches this tab's own abandoned control handle.
+  takeControl?(
+    source: string | undefined,
+    signal: AbortSignal,
+    options?: Readonly<{ reclaimOnly?: boolean }>,
+  ): Promise<Readonly<{ url: string; protocols: readonly string[] }>>;
   // Observes manual takeover pending/failed/idle transitions for hosts that
   // render their own Take control button above the terminal.
   onTakeoverState?(state: TakeoverUIState): void;

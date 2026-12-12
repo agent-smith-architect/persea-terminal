@@ -62,6 +62,15 @@ import { stablePostureEnvironment, workspacePosture } from "./workspace_posture"
 // notice rather than looping.
 const REATTACH_WINDOW_MS = 60_000;
 const REATTACH_BURST_LIMIT = 3;
+// Completed MODE-admitted generation handoffs (rotations/refits) are bounded
+// separately from failed reattach attempts so 4 legitimate rotations within a
+// minute recover seamlessly while a runaway loop still stops safely.
+const HANDOFF_BURST_LIMIT = 12;
+// Bounded resolution window for an uncertain width-refit HTTP failure: if the
+// server committed the refit, generation_refit arrives quickly; otherwise we
+// retire the ambiguous attachment and revalidate authoritative state so typing
+// can never stay permanently sealed.
+const UNCERTAIN_REFIT_RESOLVE_MS = 2_500;
 // A current broker does not evict a view for being slow: the view catches up
 // from the journal on the same attachment. A subscriber_lagged close before
 // the first MODE therefore means the broker could not serve that catch-up —
@@ -659,6 +668,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   private committedColumns = 0;
   private committedRows = 0;
   private fitPending = false;
+  private verticalFitDroppedBytes = 0;
   // Committed geometries received but not yet applied: each waits behind the
   // output before it (inOrder). While one waits, a Fit is not requested, so
   // the next geometry applied after a request is always its answer.
@@ -742,6 +752,8 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   // are counted; the window is NOT reset by a commit, so a close that recurs
   // across re-attachments is still bounded.
   private readonly reattachEvents: number[] = [];
+  private readonly handoffEvents: number[] = [];
+  private pendingStickyNotice?: string;
   // Bounded automatic control takeover for a cross-device reopen. Reopening is
   // explicit operator intent, so a lease held by another live attachment is
   // claimed automatically — but only a few times, so two devices cannot fight
@@ -5071,7 +5083,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     const closeClass = classifyUnifiedClose(reason);
     if (closeClass !== "internal") {
       this.admittedViaTakeover = false;
-      this.hideRefusalNotice();
+      if (!this.pendingStickyNotice) this.hideRefusalNotice();
       this.closePresentationOverlays(true);
       if (this.sessionCommittedOnce) this.pauseOnPreControlDrop = true;
     }
@@ -5091,7 +5103,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.controlGranted = false;
     this.modeFrameSeen = false;
     this.modeOrderSerial++;
-    this.fitPending = false;
+    this.settleVerticalFitSeal();
 	if (reason === "generation_refit") {
 	  const pending = this.pendingRefit;
 	  if (pending && pending.predecessorGeneration === generation && this.prepared?.source === pending.predecessorSource) {
@@ -5116,10 +5128,9 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       case "reattach": {
         // A recoverable broker close (UNIFIED_REATTACH_REASONS): the
         // transport already scheduled a re-attach on the same identity —
-        // render it, do not stop it. A burst within the window gives up, and so does a view that
-        // keeps falling behind before it catches up (MAX_CATCH_UP_FAILURES).
-        // A handoff replaces the history, so earlier failures to catch up
-        // say nothing about the next attempt.
+        // render it, do not stop it. Distinguish unsuccessful reattach loops
+        // (closed before MODE) from completed MODE-admitted generation handoffs
+        // so legitimate rotations/refits do not trip the 3-failure burst cap.
         if (UNIFIED_HANDOFF_REASONS.has(reason)) this.catchUpFailures = 0;
         if (reason === "subscriber_lagged" && !this.modeReceived && ++this.catchUpFailures >= MAX_CATCH_UP_FAILURES) {
           this.options.port.detach?.(reason);
@@ -5127,11 +5138,14 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
           return;
         }
         const now = Date.now();
-        this.reattachEvents.push(now);
-        while (this.reattachEvents.length > 0 && now - this.reattachEvents[0] > REATTACH_WINDOW_MS) this.reattachEvents.shift();
-        if (this.reattachEvents.length > REATTACH_BURST_LIMIT) {
+        const completedHandoff = UNIFIED_HANDOFF_REASONS.has(reason) && this.modeReceived;
+        const bucket = completedHandoff ? this.handoffEvents : this.reattachEvents;
+        const limit = completedHandoff ? HANDOFF_BURST_LIMIT : REATTACH_BURST_LIMIT;
+        bucket.push(now);
+        while (bucket.length > 0 && now - bucket[0] > REATTACH_WINDOW_MS) bucket.shift();
+        if (bucket.length > limit) {
           this.options.port.detach?.(reason);
-          this.showFailureNotice(reason);
+          this.showFailureNotice(reason === "subscriber_lagged" ? reason : "reattach_paused");
           return;
         }
         this.setTransientConnectionStatus(this.reconnectingText());
@@ -5361,7 +5375,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   operationalRefusal(generation: number, code: string): void {
     if (this.closed || generation !== this.generation) return;
     if (refusalReleasesFit(code) && this.fitPending) {
-      this.fitPending = false;
+      this.settleVerticalFitSeal();
       this.updateGeometryControl();
     }
     if (refusalPausesTyping(code)) {
@@ -5429,7 +5443,9 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     inputs.userOrdinals.clear();
     inputs.waiting.clear();
     for (const deliver of waiting) deliver("uncertain");
-    if (notify && unansweredUserOutsideComposer > 0) this.showRefusalNotice(INPUT_UNCERTAIN_NOTICE);
+    if (notify && unansweredUserOutsideComposer > 0) {
+      this.showStickyNotice(INPUT_UNCERTAIN_NOTICE);
+    }
   }
 
   // Typing paused. The broker refused a keystroke because this page was far
@@ -5590,15 +5606,54 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.refusalTimer = setTimeout(() => {
       this.refusalTimer = undefined;
       if (this.closed) return;
+      if (this.pendingStickyNotice && this.refusalStrip.textContent === this.pendingStickyNotice) {
+        this.pendingStickyNotice = undefined;
+      }
       this.refusalStrip.hidden = true;
       this.refusalStrip.textContent = "";
     }, REFUSAL_NOTICE_MS);
   }
 
-  private hideRefusalNotice(): void {
+  // Sticky uncertainty / dropped-input feedback: stays pending while the pane
+  // is hidden or parked, survives follow-up transient disconnects, and only
+  // starts its auto-dismiss clock once actually visible to the operator.
+  private showStickyNotice(text: string): void {
+    if (this.closed) return;
+    this.pendingStickyNotice = text;
     if (this.refusalTimer !== undefined) {
       clearTimeout(this.refusalTimer);
       this.refusalTimer = undefined;
+    }
+    this.refusalStrip.textContent = text;
+    this.refusalStrip.hidden = false;
+    if (this.presented && document.visibilityState === "visible") {
+      this.armStickyNoticeDismiss();
+    }
+  }
+
+  private armStickyNoticeDismiss(): void {
+    if (!this.pendingStickyNotice || this.closed) return;
+    if (this.refusalTimer !== undefined) clearTimeout(this.refusalTimer);
+    const expected = this.pendingStickyNotice;
+    this.refusalTimer = setTimeout(() => {
+      this.refusalTimer = undefined;
+      if (this.closed || this.pendingStickyNotice !== expected) return;
+      this.pendingStickyNotice = undefined;
+      this.refusalStrip.hidden = true;
+      this.refusalStrip.textContent = "";
+    }, REFUSAL_NOTICE_MS);
+  }
+
+  private hideRefusalNotice(clearSticky = false): void {
+    if (clearSticky) this.pendingStickyNotice = undefined;
+    if (this.refusalTimer !== undefined) {
+      clearTimeout(this.refusalTimer);
+      this.refusalTimer = undefined;
+    }
+    if (this.pendingStickyNotice) {
+      this.refusalStrip.textContent = this.pendingStickyNotice;
+      this.refusalStrip.hidden = false;
+      return;
     }
     this.refusalStrip.hidden = true;
     this.refusalStrip.textContent = "";
@@ -5881,8 +5936,9 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     }
     const controller = new AbortController();
     const operation = this.endpointOperation;
+    const reclaimOnly = auto && !this.claimIntent;
     this.takeoverController = controller;
-    void this.options.takeControl(this.knownSource, controller.signal).then((endpoint) => {
+    void this.options.takeControl(this.knownSource, controller.signal, reclaimOnly ? Object.freeze({ reclaimOnly: true }) : undefined).then((endpoint) => {
       if (controller.signal.aborted || operation !== this.endpointOperation) return;
       this.takeoverController = undefined;
       this.takeoverPending = false;
@@ -5922,7 +5978,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     // closed; disclosure cleanup must run before the page becomes unavailable.
     this.closePresentationOverlays();
     this.closed = true;
-    this.hideRefusalNotice();
+    this.hideRefusalNotice(true);
     this.discardBacklogCoalesce();
     window.clearTimeout(this.historyNoticeTimer);
     this.historyNoticeTimer = undefined;
@@ -6088,6 +6144,19 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
 	const pendingRefit = this.pendingRefit;
 	if (pendingRefit && this.endpointOperation === pendingRefit.predecessorEndpointOperation
 	  && this.generation !== pendingRefit.predecessorGeneration) {
+	  if (
+	    pendingRefit.uncertain
+	    && pendingRefit.awaitingSuccessor
+	    && pendingRefit.successorSource === ""
+	    && frame.source !== ""
+	    && frame.source !== pendingRefit.predecessorSource
+	  ) {
+	    // The refit HTTP response was lost after the broker already committed
+	    // the successor generation and closed the predecessor with generation_refit.
+	    // Accept the authoritative successor source instead of faulting with
+	    // ACTIVE_TUPLE_MISMATCH.
+	    pendingRefit.successorSource = frame.source;
+	  }
 	  if (!pendingRefit.awaitingSuccessor || pendingRefit.successorSource === "" || frame.source !== pendingRefit.successorSource) {
 		this.options.port.finalize({ generation: this.generation, cause: "ACTIVE_TUPLE_MISMATCH" });
 		return;
@@ -7275,24 +7344,70 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
 		this.settlePendingRefit(attempt.operation);
 	    this.committed = false;
 	    this.controlGranted = false;
+	  } else if (result.disposition === "uncertain") {
+	    // Keep input sealed while the outcome is unknown, with a bounded
+	    // deadline so typing can never stay permanently disabled if the HTTP
+	    // request was dropped and the original socket remained open.
+	    pending.uncertain = true;
+	    if (pending.uncertainTimer !== undefined) window.clearTimeout(pending.uncertainTimer);
+	    const opId = attempt.operation;
+	    const preGen = pending.predecessorGeneration;
+	    pending.uncertainTimer = window.setTimeout(() => {
+	      const active = this.pendingRefit;
+	      if (this.closed || !active || active.operation !== opId) return;
+	      active.uncertainTimer = undefined;
+	      if (active.awaitingSuccessor) return;
+	      if (this.generation !== preGen) return;
+	      const settled = this.settlePendingRefit(opId, true);
+	      this.committed = false;
+	      this.controlGranted = false;
+	      this.updateGeometryControl();
+	      if (settled && settled.droppedBytes > 0) {
+	        this.showStickyNotice(`${settled.droppedBytes} input bytes were not sent while verifying width refit — reconnecting`);
+	      } else {
+	        this.showStickyNotice("Width refit outcome unknown — revalidating session");
+	      }
+	      this.controlLostAt = Date.now();
+      this.options.port.detach?.("client_disconnect");
+      this.options.port.attachAgain?.({ skipSourceRemint: true });
+	    }, UNCERTAIN_REFIT_RESOLVE_MS);
 	  }
-	  // "uncertain" deliberately retains the seal until transport lifecycle
-	  // produces an exact successor or terminal transition.
 	  this.updateGeometryControl();
-	  if (this.presented) this.showRefusalNotice(result.message);
+	  if (this.presented) {
+	    if (result.disposition === "uncertain") this.showStickyNotice(result.message);
+	    else this.showRefusalNotice(result.message);
+	  }
 	});
   }
 
 	// Every terminal owner of an explicit refit converges here. The operation
 	// token makes settlement idempotent; the pane-local record owns exactly its
 	// dropped bytes, which are reported once and are never queued or replayed.
-	private settlePendingRefit(operation?: string): PendingWidthRefit | undefined {
+	private settlePendingRefit(operation?: string, suppressToast = false): PendingWidthRefit | undefined {
 	  const pending = this.pendingRefit;
 	  if (!pending || (operation !== undefined && pending.operation !== operation)) return undefined;
+	  if (pending.uncertainTimer !== undefined) {
+	    window.clearTimeout(pending.uncertainTimer);
+	    pending.uncertainTimer = undefined;
+	  }
 	  this.pendingRefit = undefined;
-	  if (pending.droppedBytes > 0) this.showToast(`${pending.droppedBytes} input bytes were not sent during width refit`);
+	  if (!suppressToast && pending.droppedBytes > 0) {
+	    const msg = `${pending.droppedBytes} input bytes were not sent during width refit`;
+	    this.showStickyNotice(msg);
+	    this.showToast(msg);
+	  }
 	  return pending;
 	}
+
+  private settleVerticalFitSeal(): void {
+    const dropped = this.verticalFitDroppedBytes;
+    this.fitPending = false;
+    this.verticalFitDroppedBytes = 0;
+    if (dropped > 0 && !this.closed) {
+      const msg = `${dropped} input bytes were not sent during terminal resize`;
+      this.showStickyNotice(msg);
+    }
+  }
 
   private requestVerticalFit(): void {
     // The first explicit fit retires the hint whatever its outcome.
@@ -7795,6 +7910,33 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       this.scrollRange.style.width = rangeWidth;
       this.lastRangeWidth = rangeWidth;
     }
+    // Under fractional CSS zoom combined with a classic native vertical
+    // scrollbar, independent rect/offsetWidth rounding can misclassify an
+    // exact-fit grid as overflowing by ~1px. Reconcile directly against actual
+    // scroll-container overflow when rendered content is at the fit boundary.
+    const liveClientWidth = this.viewport.clientWidth;
+    if (effectiveOverflowsX && liveClientWidth > 0 && grid.contentWidth <= liveClientWidth + 0.5) {
+      const candidateWidth = `${Math.min(liveClientWidth, Math.ceil(grid.contentWidth))}px`;
+      this.scrollRange.style.setProperty("--persea-unified-pad-x", "0px");
+      this.host.style.width = candidateWidth;
+      this.host.style.setProperty("--persea-unified-grid-width", candidateWidth);
+      this.scrollRange.style.width = "100%";
+      if (this.viewport.scrollWidth <= this.viewport.clientWidth) {
+        effectivePadX = 0;
+        effectiveHostWidth = candidateWidth;
+        effectiveOverflowsX = false;
+        this.gridPadX = 0;
+        this.lastPadX = "0px";
+        this.lastHostWidth = candidateWidth;
+        this.lastRangeWidth = "100%";
+      } else {
+        const restorePad = `${effectivePadX}px`;
+        this.scrollRange.style.setProperty("--persea-unified-pad-x", restorePad);
+        this.host.style.width = effectiveHostWidth;
+        this.host.style.setProperty("--persea-unified-grid-width", effectiveHostWidth);
+        this.scrollRange.style.width = rangeWidth;
+      }
+    }
     if (!effectiveOverflowsX && this.viewport.scrollLeft !== 0) {
       this.viewport.scrollLeft = 0;
     }
@@ -8011,6 +8153,9 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.restoreScrollAnchor();
     this.composer?.setPresented(true);
     this.evaluateKeyboardState();
+    if (this.pendingStickyNotice && document.visibilityState === "visible") {
+      this.armStickyNoticeDismiss();
+    }
     if (this.prepared) this.scheduleAutoFitFont();
     else this.scheduleReconcile();
   }
@@ -8741,6 +8886,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
 	if (this.typingPaused) return;
 	if (this.fitPending || this.refitPending) {
 	  this.sealedInputBytes += data.byteLength;
+	  if (this.fitPending) this.verticalFitDroppedBytes += data.byteLength;
 	  return;
 	}
     const inputs = this.inputs;

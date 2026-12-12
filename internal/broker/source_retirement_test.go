@@ -270,10 +270,10 @@ func TestSourceObserverTransportRecoveryCapturesGapExactlyOnce(t *testing.T) {
 	for deliveredForTest, open := subscriber.receive(); open; deliveredForTest, open = subscriber.receive() {
 		subscriber.releaseEvent(deliveredForTest)
 	}
-	if reason := subscriber.closeReason(); reason != proto.SubscriberClosedGenerationFailed {
-		t.Fatalf("transport subscriber reason=%q", reason)
+	if reason := subscriber.closeReason(); reason != proto.SubscriberClosedGenerationRecovering {
+		t.Fatalf("transport subscriber reason=%q want %q", reason, proto.SubscriberClosedGenerationRecovering)
 	}
-	awaitGenerationEnd(t, ends, generationEndLine(sessionID, proto.SubscriberClosedGenerationFailed, "error", true))
+	awaitGenerationEnd(t, ends, generationEndLine(sessionID, proto.SubscriberClosedGenerationRecovering, "error", true))
 
 	inventoryConn, inventory = request(t, listener.Addr().String(), proto.Control{Type: "inventory"})
 	_ = inventoryConn.Close()
