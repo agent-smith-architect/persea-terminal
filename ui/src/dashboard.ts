@@ -499,16 +499,20 @@ export class Dashboard {
   private updateRecentProjection(): void {
     this.recentProjection = this.inventory ? recentSessions(this.inventory, this.discovery, this.lastSession) : [];
     this.recentTimes = new Map(this.recentProjection.map(item => [item.session.draftScope, item.at]));
+    this.recentRecreated = new Set(this.recentProjection.filter(item => item.recreated).map(item => item.session.draftScope));
   }
   private readonly realmNodes = new Map<string, HTMLElement>();
   private readonly serverNodes = new Map<string, ServerView>();
   private readonly serverPages = new Map<string, number>();
   private lastMatchedCount = 0;
   private lastSoleMatchedScope?: string;
+  private keyboardActiveCardId?: string;
+  private readonly favoriteCardErrors = new Map<string, string>();
   private readonly sessionNodes = new Map<string, SessionRow>();
   private readonly recentNodes = new Map<string, SessionRow>();
   private recentProjection: readonly RecentSession[] = [];
   private recentTimes = new Map<string, number>();
+  private recentRecreated = new Set<string>();
   private recentPage = 0;
   private readonly recentSection = element("section", "dashboard-recent");
   private readonly recentRows = element("div", "dashboard-recent-rows session-grid");
@@ -612,37 +616,56 @@ export class Dashboard {
     const search = element("div", "dashboard-search");
     this.searchInput.type = "search"; this.searchInput.name = "session-filter"; this.searchInput.placeholder = "Filter sessions"; this.searchInput.autocomplete = "off";
     this.searchInput.setAttribute("aria-label", "Filter sessions by name or alias");
-    this.searchInput.addEventListener("input", () => { this.filterQuery = this.searchInput.value; this.serverPages.clear(); this.applyPresentation(); });
+    this.searchInput.addEventListener("input", () => { this.keyboardActiveCardId = undefined; this.filterQuery = this.searchInput.value; this.serverPages.clear(); this.applyPresentation(); });
+    this.searchInput.addEventListener("blur", () => { this.keyboardActiveCardId = undefined; this.syncSearchKeyboardActiveDom(false); });
     const clear = element("button", "dashboard-search-clear", "×"); clear.type = "button"; clear.setAttribute("aria-label", "Clear session filter");
-    clear.addEventListener("click", () => { this.searchInput.value = ""; this.filterQuery = ""; this.serverPages.clear(); this.applyPresentation(); this.searchInput.focus(); });
+    clear.addEventListener("click", () => { this.keyboardActiveCardId = undefined; this.searchInput.value = ""; this.filterQuery = ""; this.serverPages.clear(); this.applyPresentation(); this.searchInput.focus(); });
     this.searchInput.addEventListener("keydown", (event) => {
-      if (!event.isTrusted) return;
-      if (event.key === "Escape" && this.searchInput.value !== "") {
-        event.preventDefault(); event.stopPropagation(); clear.click(); return;
+      if (!event.isTrusted || event.isComposing || event.keyCode === 229) return;
+      if (event.key === "Escape") {
+        if (this.searchInput.value !== "") {
+          event.preventDefault(); event.stopPropagation(); clear.click(); return;
+        }
+        if (this.keyboardActiveCardId !== undefined) {
+          event.preventDefault(); event.stopPropagation(); this.keyboardActiveCardId = undefined; this.syncSearchKeyboardActiveDom(false); return;
+        }
+        return;
       }
-      if (event.key === "Enter" && normalizeSessionFilter(this.filterQuery) !== "") {
+      if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+      if (event.key === "ArrowDown" || event.key === "ArrowUp" || event.key === "Home" || event.key === "End") {
+        if ((event.key === "Home" || event.key === "End") && this.searchInput.value !== "" && this.keyboardActiveCardId === undefined) return;
+        const cards = this.navigableSessionCards();
+        if (cards.length === 0) return;
+        event.preventDefault();
+        const curIdx = this.keyboardActiveCardId !== undefined
+          ? cards.findIndex((card) => card.id === this.keyboardActiveCardId)
+          : -1;
+        let nextIdx: number;
+        if (event.key === "Home") nextIdx = 0;
+        else if (event.key === "End") nextIdx = cards.length - 1;
+        else if (event.key === "ArrowDown") nextIdx = curIdx < 0 ? 0 : (curIdx + 1) % cards.length;
+        else nextIdx = curIdx < 0 ? cards.length - 1 : (curIdx - 1 + cards.length) % cards.length;
+        this.keyboardActiveCardId = cards[nextIdx]!.id;
+        this.syncSearchKeyboardActiveDom(true);
+        return;
+      }
+      if (event.key === "Enter" && !event.repeat) {
+        if (this.keyboardActiveCardId !== undefined) {
+          const activeCard = this.navigableSessionCards().find((card) => card.id === this.keyboardActiveCardId);
+          const scope = activeCard?.dataset.sessionScope;
+          const activeRow = scope ? this.sessionNodes.get(scope) : undefined;
+          if (activeRow && this.openSessionRow(activeRow)) {
+            event.preventDefault();
+            return;
+          }
+        }
+        if (normalizeSessionFilter(this.filterQuery) === "") return;
         // Gate Enter on the pre-pagination matched count so a single overflow
         // session sitting alone on page 2 never triggers sole-match open.
         if (this.lastMatchedCount !== 1 || !this.lastSoleMatchedScope) return;
         const soleRow = this.sessionNodes.get(this.lastSoleMatchedScope);
-        if (!soleRow || soleRow.el.hidden || soleRow.el.closest("[hidden]")) return;
-        const action = soleRow.el.querySelector<HTMLAnchorElement | HTMLButtonElement>(".session-open-action");
-        if (!action || action.dataset.busy === "true" || (action instanceof HTMLButtonElement && action.disabled)) return;
+        if (!soleRow || !this.openSessionRow(soleRow)) return;
         event.preventDefault();
-        const match = soleRow.current();
-        if (!match || !match.unified) return;
-        if (match.unified.state === "open") {
-          const expiresAt = this.inventory?.snapshotExpiresAt;
-          if (expiresAt !== undefined && Date.now() + 10_000 >= expiresAt) {
-            window.location.assign(unifiedAdoptURL(window.location.href, match, this.scrollbackRows));
-          } else {
-            recordVerifiedTerminalHandle(safeTabSessionStorage(), match.handles.control, match.draftScope);
-            window.location.assign(unifiedTerminalURL(window.location.href, match.handles.control, match, this.stageSessionIdentity(match), this.scrollbackRows));
-          }
-        } else if (match.unified.state === "adoptable") {
-          const rowStatus = soleRow.el.querySelector<HTMLElement>(".session-unified-status") ?? this.status;
-          void this.adoptAndAssign(match, action, rowStatus);
-        }
       }
     });
     search.append(this.searchInput, clear, this.refreshButton);
@@ -757,6 +780,7 @@ export class Dashboard {
     this.root.replaceChildren(header, navigation, this.creationPanel, this.landing, this.status, this.sessionsPanel, this.workspacePanel, this.settingsPanel);
     this.cleanup.push(this.favorites.subscribe(snapshot => {
       this.favoritesStatus.textContent = snapshot.message;
+      if (snapshot.message === "" && snapshot.pending.length === 0) this.favoriteCardErrors.clear();
       if (this.inventory) preserveFocus(() => this.render(this.inventory!));
     }));
     this.cleanup.push(installTapFeedback(document));
@@ -2008,6 +2032,9 @@ export class Dashboard {
       view.push({ el: section, hasError: !!realm.error, servers });
     }
     reconcileChildren(this.content, view.map(realm => realm.el));
+    const singleGroup = inventory.realms.length === 1 && inventory.realms[0]!.servers.length === 1;
+    if (singleGroup) this.content.dataset.singleGroup = "true";
+    else delete this.content.dataset.singleGroup;
     for (const key of this.realmNodes.keys()) if (!inventory.realms.some(realm => realm.name === key)) this.realmNodes.delete(key);
     for (const key of this.serverNodes.keys()) if (!liveServers.has(key)) this.serverNodes.delete(key);
     for (const key of this.sessionNodes.keys()) if (!liveScopes.has(key) && this.sessionNodes.get(key)?.el.dataset.openPending !== "true") { this.sessionNodes.get(key)?.dispose(); this.sessionNodes.delete(key); this.expandedSessions.delete(key); }
@@ -2052,7 +2079,7 @@ export class Dashboard {
     const totalRecent = this.recentProjection.length;
     const totalRecentPages = totalPageCount(totalRecent, RECENT_PAGE_SIZE);
     this.recentPage = clampPage(this.recentPage, totalRecent, RECENT_PAGE_SIZE);
-    const selected = paginateItems(this.recentProjection, this.recentPage, RECENT_PAGE_SIZE).map(item => item.session);
+    const selected = paginateItems(this.recentProjection, this.recentPage, RECENT_PAGE_SIZE);
     if (this.recentPager) {
       this.recentPager.el.hidden = totalRecentPages <= 1;
       this.recentPager.prev.disabled = this.recentPage <= 0;
@@ -2062,9 +2089,12 @@ export class Dashboard {
       assignText(this.recentPager.status, `${this.recentPage + 1} / ${totalRecentPages}`);
       this.recentPager.status.title = `Showing ${start}–${end} of ${totalRecent} recent sessions`;
     }
-    const recentEls = selected.map(session => {
-      const row = this.renderSession(session, this.recentNodes, "recent:");
-      row.dataset.landingKind = "recent"; return row;
+    const recentEls = selected.map(item => {
+      const row = this.renderSession(item.session, this.recentNodes, "recent:");
+      row.dataset.landingKind = "recent";
+      if (item.recreated) row.dataset.recreated = "true";
+      else delete row.dataset.recreated;
+      return row;
     });
     const memory = landingMemoryState(this.lastSession, this.lastSession ? recentSessionResolution(inventory, this.lastSession.draftScope, this.lastSession.name) : undefined);
     const notes: HTMLElement[] = [];
@@ -2229,6 +2259,61 @@ export class Dashboard {
     if (emptyText) emptyText.textContent = normalizeSessionFilter(this.filterQuery) ? "No sessions match this filter." : this.listMode === "pinned" ? "No favorites are live. Use the star beside Open to save a session across your devices." : "No recent sessions are live on this device yet.";
     for (const button of Array.from(this.listModes.children)) if ((button as HTMLElement).dataset.mode) button.setAttribute("aria-pressed", String((button as HTMLElement).dataset.mode === this.listMode));
     this.sortToggle.hidden = this.listMode === "recent";
+    this.syncSearchKeyboardActiveDom(false);
+  }
+
+  private navigableSessionCards(): HTMLElement[] {
+    const out: HTMLElement[] = [];
+    for (const card of Array.from(this.content.querySelectorAll<HTMLElement>(".session-card"))) {
+      if (card.hidden || card.closest("[hidden]")) continue;
+      const action = card.querySelector<HTMLAnchorElement | HTMLButtonElement>(".session-open-action");
+      if (!action || action.dataset.busy === "true" || (action instanceof HTMLButtonElement && action.disabled)) continue;
+      out.push(card);
+    }
+    return out;
+  }
+
+  private syncSearchKeyboardActiveDom(reveal: boolean): void {
+    for (const card of Array.from(this.content.querySelectorAll<HTMLElement>(".session-card[data-keyboard-active]"))) {
+      delete card.dataset.keyboardActive;
+    }
+    if (this.keyboardActiveCardId === undefined) {
+      this.searchInput.removeAttribute("aria-activedescendant");
+      return;
+    }
+    const active = this.navigableSessionCards().find((card) => card.id === this.keyboardActiveCardId);
+    if (!active) {
+      this.keyboardActiveCardId = undefined;
+      this.searchInput.removeAttribute("aria-activedescendant");
+      return;
+    }
+    active.dataset.keyboardActive = "true";
+    this.searchInput.setAttribute("aria-activedescendant", active.id);
+    if (reveal) active.scrollIntoView({ block: "nearest" });
+  }
+
+  private openSessionRow(row: SessionRow): boolean {
+    if (row.el.hidden || row.el.closest("[hidden]")) return false;
+    const action = row.el.querySelector<HTMLAnchorElement | HTMLButtonElement>(".session-open-action");
+    if (!action || action.dataset.busy === "true" || (action instanceof HTMLButtonElement && action.disabled)) return false;
+    const match = row.current();
+    if (!match || !match.unified) return false;
+    if (match.unified.state === "open") {
+      const expiresAt = this.inventory?.snapshotExpiresAt;
+      if (expiresAt !== undefined && Date.now() + 10_000 >= expiresAt) {
+        window.location.assign(unifiedAdoptURL(window.location.href, match, this.scrollbackRows));
+      } else {
+        recordVerifiedTerminalHandle(safeTabSessionStorage(), match.handles.control, match.draftScope);
+        window.location.assign(unifiedTerminalURL(window.location.href, match.handles.control, match, this.stageSessionIdentity(match), this.scrollbackRows));
+      }
+      return true;
+    }
+    if (match.unified.state === "adoptable") {
+      const rowStatus = row.el.querySelector<HTMLElement>(".session-unified-status") ?? this.status;
+      void this.adoptAndAssign(match, action, rowStatus);
+      return true;
+    }
+    return false;
   }
   private renderServer(server: DashboardServer): ServerView {
     const key = collapseGroupKey(server.realm, server.label);
@@ -2592,6 +2677,7 @@ export class Dashboard {
     if (existing) { existing.update(session); return existing.el; }
     const article = element("article", "session-card");
     const domId = ++this.nextSessionDOMId;
+    article.id = `dashboard-session-card-${domId}`;
     article.dataset.sessionScope = session.draftScope; article.dataset.sessionInstance = prefix ? "recent" : "main";
     const sessionKey = prefix + sessionStateKey(session);
     const expanded = this.expandedSessions.has(sessionKey);
@@ -2603,9 +2689,12 @@ export class Dashboard {
     const title = element("div", "session-title");
     const name = element("h4", "session-name", session.name); name.title = session.name;
     const alias = element("span", "alias-badge");
+    const recreatedBadge = element("span", "session-recreated-badge", "Recreated");
+    recreatedBadge.title = "Started again with a new session identity since you last opened it";
+    recreatedBadge.hidden = true;
     const editAlias = element("button", "session-alias-edit dashboard-icon-button"); editAlias.type = "button"; editAlias.append(dashboardIcon("edit"));
     editAlias.setAttribute("aria-label", `Edit alias for ${session.name}`); editAlias.title = "Edit alias"; editAlias.setAttribute("aria-haspopup", "dialog");
-    const names = element("div", "session-names"); names.append(name, alias, editAlias);
+    const names = element("div", "session-names"); names.append(name, alias, recreatedBadge, editAlias);
     const agentBadges = element("div", "session-agent-badges");
     agentBadges.hidden = true;
     const metadata = element("span", "session-metadata"); metadata.title = SESSION_METADATA_HELP;
@@ -2658,6 +2747,7 @@ export class Dashboard {
     detail.id = `session-detail-${domId}`; disclosure.setAttribute("aria-controls", detail.id);
     detail.append(info, preview.el);
     let aliasVersion = ""; let actionVersion = ""; let agentMetaVersion = ""; let agentBadgeVersion = "";
+    let baseUnifiedStatus = ""; let renderedFavError = "";
     const update = (next: DashboardSession): void => {
       if (article.dataset.openPending === "true") return;
       session = next;
@@ -2667,6 +2757,8 @@ export class Dashboard {
       aliasHeading.textContent = `Alias for ${session.name}`;
       alias.className = "session-tmux-name";
       alias.textContent = session.aliases.length ? session.name : ""; alias.title = alias.textContent; alias.hidden = !alias.textContent;
+      const showRecreated = (prefix === "recent:" || this.listMode === "recent") && this.recentRecreated.has(session.draftScope);
+      recreatedBadge.hidden = !showRecreated;
       const nextBadgeKey = JSON.stringify([session.role ?? "", !!session.protected, session.agentActive?.agentId ?? "", !!session.humanPaused]);
       if (nextBadgeKey !== agentBadgeVersion) {
         agentBadgeVersion = nextBadgeKey;
@@ -2727,7 +2819,24 @@ export class Dashboard {
         actionVersion = nextActions; open.replaceChildren(); unifiedStatus.textContent = "";
         if (session.unified) this.renderUnifiedPrimary(session, session.unified, open, unifiedStatus, () => session);
         if (!session.unified) unifiedStatus.textContent = "Browser access is unavailable for this session.";
+        baseUnifiedStatus = unifiedStatus.textContent ?? "";
+        renderedFavError = "";
         if (hadFocus) (open.querySelector<HTMLElement>(".session-open-action") ?? disclosure).focus({ preventScroll: true });
+      }
+      const favError = this.favoriteCardErrors.get(session.draftScope) ?? "";
+      if (favError !== renderedFavError) {
+        renderedFavError = favError;
+        const combined = favError ? (baseUnifiedStatus ? `${baseUnifiedStatus} · ${favError}` : favError) : baseUnifiedStatus;
+        assignText(unifiedStatus, combined);
+        if (combined) {
+          unifiedStatus.title = combined;
+          unifiedStatus.setAttribute("aria-label", combined);
+        } else {
+          unifiedStatus.removeAttribute("title");
+          unifiedStatus.removeAttribute("aria-label");
+        }
+        if (favError) unifiedStatus.dataset.favoriteError = "true";
+        else delete unifiedStatus.dataset.favoriteError;
       }
       const primary = open.querySelector<HTMLAnchorElement>("a.action-unified-open");
       if (primary) primary.href = unifiedAdoptURL(window.location.href, session, this.scrollbackRows);
@@ -2831,7 +2940,19 @@ export class Dashboard {
     const button = element("button", "session-pin dashboard-icon-button"); button.type = "button";
     button.addEventListener("click", () => {
       if (!button.isConnected || button.disabled || button.getAttribute("aria-disabled") === "true") return;
-      const session = currentSession(); void this.favorites.set(session.draftScope, !this.isFavorite(session.draftScope));
+      const session = currentSession();
+      const scope = session.draftScope;
+      this.favoriteCardErrors.delete(scope);
+      void this.favorites.set(scope, !this.isFavorite(scope)).then((ok) => {
+        if (this.destroyed) return;
+        if (ok) {
+          this.favoriteCardErrors.delete(scope);
+        } else {
+          const message = this.favorites.snapshot().message || "The favorite could not be saved. Use Refresh and try again.";
+          this.favoriteCardErrors.set(scope, message);
+        }
+        if (this.inventory) preserveFocus(() => this.render(this.inventory!));
+      });
     });
     this.updateFavoriteButton(button, currentSession()); return button;
   }

@@ -771,6 +771,33 @@ async function main() {
       await f1.scenarioContext.close();
     }
 
+    // Keyboard result navigation in SessionSwitcherView: ArrowDown/ArrowUp/Home/End
+    // highlight selectable non-current rows with aria-activedescendant, and Enter
+    // activates the highlighted row even when the search input is empty.
+    {
+      const kb = await openScenario({ sessionBState: "open" });
+      await kb.openList();
+      const search = kb.scenarioPage.locator(".persea-session-switcher:visible .persea-session-switcher__search");
+      await search.focus();
+      await search.press("ArrowDown");
+      const activeAfterDown = await kb.scenarioPage.evaluate(() => {
+        const input = document.querySelector(".persea-session-switcher__search");
+        const active = document.querySelector('.persea-session-switcher__row[data-keyboard-active="true"]');
+        return {
+          id: active?.id ?? "",
+          descendant: input?.getAttribute("aria-activedescendant") ?? "",
+          label: active?.getAttribute("aria-label") ?? "",
+        };
+      });
+      assert(activeAfterDown.id !== "" && activeAfterDown.id === activeAfterDown.descendant && activeAfterDown.label === "Switch to beta",
+        `ArrowDown must highlight selectable beta row and bind aria-activedescendant: ${JSON.stringify(activeAfterDown)}`);
+      await search.press("Enter");
+      await kb.scenarioPage.waitForFunction(() => document.querySelector(".xterm-rows")?.textContent?.includes("beta-replay"), null, { timeout: 10_000 });
+      assert(kb.scenarioErrors.length === 0, `switcher keyboard nav errors ${JSON.stringify(kb.scenarioErrors)}`);
+      phase("switcher-keyboard-nav");
+      await kb.scenarioContext.close();
+    }
+
     if (EVIDENCE) fs.writeFileSync(path.join(EVIDENCE, `session-switch-${ENGINE}.json`), `${JSON.stringify({ ...evidence, server: leaseRace }, null, 2)}\n`);
 
     process.stdout.write(`run_session_switch_browser (${ENGINE}, ${POINTER}): PASS\n`);

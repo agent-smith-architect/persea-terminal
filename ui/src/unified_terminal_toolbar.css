@@ -176,6 +176,26 @@ button[data-copy-state="failed"] {
 }
 .persea-unified-tag__alias[hidden] { display: none; }
 .persea-unified-tag__alias::before { content: "\00b7"; margin-right: 0.3rem; }
+.persea-unified-tag__readiness {
+  flex: none;
+  margin-left: 0.2rem;
+  padding: 0.05rem 0.36rem;
+  border-radius: 999px;
+  font-size: 0.68rem;
+  font-weight: 650;
+  line-height: 1.3;
+  white-space: nowrap;
+  background: color-mix(in srgb, var(--persea-chrome-fg, #f3f4f6) 14%, transparent);
+  color: var(--persea-chrome-fg, #f3f4f6);
+}
+.persea-unified-tag__readiness[hidden] { display: none; }
+.persea-unified-tag__readiness[data-readiness="check_input"],
+.persea-unified-tag__readiness[data-readiness="catching_up"] {
+  background: color-mix(in srgb, #ad8408 26%, var(--persea-chrome-bg, #151921));
+}
+.persea-unified-tag__readiness[data-readiness="attention"] {
+  background: color-mix(in srgb, #ee554f 26%, var(--persea-chrome-bg, #151921));
+}
 
 /* The details the tag does not have room for. Positioned, never in flow: it
    is not a grid row and changes no box the ResizeObserver watches, exactly

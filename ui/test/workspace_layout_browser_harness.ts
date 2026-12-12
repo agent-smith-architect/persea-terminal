@@ -86,6 +86,7 @@ function sampleStates(): readonly PaneState[] {
     switch (kind) {
       case "resolving": case "connecting": case "ambiguous": case "duplicate_refused": case "realm_unavailable": case "rate_limited": case "closed": case "not_opened": case "adopt_required": states.push({ kind }); break;
       case "live": states.push({ kind, columns: 80, rows: 24 }); break;
+      case "catching_up": states.push({ kind, columns: 80, rows: 24 }); break;
       case "missing": states.push({ kind, onMissing: "offer" }, { kind, onMissing: "create" }, { kind, onMissing: "skip" }); break;
       case "create_failed": states.push({ kind, code: "name_taken", status: 409 }, { kind, code: "weird", status: 503 }); break;
       case "projection": for (const state of PROJECTION_PANE_STATES) states.push({ kind, state }); break;

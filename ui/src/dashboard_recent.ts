@@ -39,7 +39,7 @@ export function recentSessionResolution(inventory: DashboardInventory, scope: st
   return { kind: named.length > 1 ? "ambiguous" : "missing" };
 }
 
-export type RecentSession = Readonly<{ session: DashboardSession; at: number }>;
+export type RecentSession = Readonly<{ session: DashboardSession; at: number; recreated: boolean }>;
 
 export function recentSessions(inventory: DashboardInventory, discovery: SessionDiscovery, last?: LastSessionRecord): readonly RecentSession[] {
   const remembered = new Map(discovery.recent.map(item => [item.scope, { ...item }]));
@@ -54,7 +54,7 @@ export function recentSessions(inventory: DashboardInventory, discovery: Session
     const resolved = recentSessionResolution(inventory, item.scope, item.name);
     if (resolved.kind !== "found" || seen.has(resolved.session.draftScope)) continue;
     seen.add(resolved.session.draftScope);
-    result.push({ session: resolved.session, at: item.at });
+    result.push({ session: resolved.session, at: item.at, recreated: resolved.session.draftScope !== item.scope });
   }
   return result;
 }

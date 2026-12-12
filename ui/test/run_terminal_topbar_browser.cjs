@@ -424,9 +424,9 @@ async function main() {
       if (tag.name !== "alpha") fail("the tag does not name the attached session", tag);
       if (tag.alias !== "primary shell") fail("the tag does not render the session alias", tag);
       if (tag.wrapped) fail("the tag wrapped onto a second line", tag);
-      // The dot is live and green: this page is attached and replayed.
+      // The dot is live and green: this page is attached with Control granted.
       if (tag.dotState !== "live") fail("a live attachment does not read as attached on the status dot", tag);
-      if (!/attached/i.test(tag.label)) fail("the tag's accessible name does not state the connection state in words", tag);
+      if (!/\bcontrol\b/i.test(tag.label)) fail("the tag's accessible name does not state the readiness state in words", tag);
       // Colour is never the only carrier, so the state word must be in the
       // name; and the dot must actually be painted.
       if (!tag.dotRect || tag.dotRect.w < 4 || tag.dotRect.h < 4) fail("the status dot is not rendered", tag);

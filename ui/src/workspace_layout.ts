@@ -34,7 +34,8 @@ export type ProjectionPaneState = Exclude<UnifiedSessionProjection["state"], "op
 export type PaneState =
   | Readonly<{ kind: "resolving" }>
   | Readonly<{ kind: "connecting"; detail?: UnifiedInventoryDetail }>
-  | Readonly<{ kind: "live"; columns: number; rows: number; detail?: UnifiedInventoryDetail }>
+  | Readonly<{ kind: "catching_up"; columns: number; rows: number; detail?: UnifiedInventoryDetail }>
+  | Readonly<{ kind: "live"; columns: number; rows: number; mode?: "control" | "observe"; detail?: UnifiedInventoryDetail }>
   | Readonly<{ kind: "missing"; onMissing: OnMissing }>
   | Readonly<{ kind: "ambiguous" }>
   | Readonly<{ kind: "create_failed"; code: string; status: number }>
@@ -60,6 +61,7 @@ export type PaneStateKind = PaneState["kind"];
 export const PANE_STATE_KINDS: readonly PaneStateKind[] = Object.freeze([
   "resolving", "connecting", "live", "missing", "ambiguous", "create_failed", "duplicate_refused", "realm_unavailable",
   "projection", "reconnecting", "reattaching", "takeover_pending", "displaced", "failed", "rate_limited", "closed", "not_opened", "adopt_required",
+  "catching_up",
 ]);
 // Derived from a record the compiler checks against the shared projection
 // type: a projection state added in dashboard.ts without an entry here fails
@@ -143,11 +145,17 @@ export function paneStateCopy(state: PaneState): PaneStateCopy {
   switch (state.kind) {
     case "resolving": return copy("waiting", "resolving", "Finding this session", "Looking the session up in the current inventory.");
     case "connecting": return state.detail === undefined
-      ? copy("waiting", "connecting", "Attaching", "Opening this session's own attachment.")
-      : detailCopy(state.detail, "Attaching");
-    case "live": return state.detail === undefined
-      ? copy("live", `${state.columns}×${state.rows}`, "Live", `Attached at ${state.columns}×${state.rows}.`)
-      : detailCopy(state.detail, "Live");
+      ? copy("waiting", "connecting", "Connecting", "Opening this session's attachment.")
+      : detailCopy(state.detail, "Connecting");
+    case "catching_up": return state.detail === undefined
+      ? copy("waiting", "catching up", "Catching up", "Replaying recent output before typing is enabled.")
+      : detailCopy(state.detail, "Catching up");
+    case "live": {
+      const readiness = state.mode === "observe" ? "Watching" : "Control";
+      return state.detail === undefined
+        ? copy("live", `${state.columns}×${state.rows}`, readiness, `${readiness} at ${state.columns}×${state.rows}.`)
+        : detailCopy(state.detail, readiness);
+    }
     case "missing": {
       const detail = state.onMissing === "create"
         ? "No session has this name. The workspace is set to create it; creation did not complete yet."
@@ -284,6 +292,7 @@ class CellView implements WorkspaceCell {
   private readonly notice = element("aside", "ws-cell__notice");
   private readonly noticeBadge = element("span", "ws-cell__notice-badge");
   private readonly noticeDetail = element("p", "ws-cell__notice-detail");
+  private readonly recoveryPill = element("aside", "ws-cell__recovery-pill");
   private readonly dropOverlay = element("div", "ws-cell__drop-overlay");
   private readonly name = element("span", "ws-cell__name");
   private readonly hint = element("span", "ws-cell__hint");
@@ -332,9 +341,12 @@ class CellView implements WorkspaceCell {
     this.notice.setAttribute("aria-live", "polite");
     this.notice.hidden = true;
     this.notice.append(this.noticeBadge, this.noticeDetail);
+    this.recoveryPill.setAttribute("role", "status");
+    this.recoveryPill.setAttribute("aria-live", "polite");
+    this.recoveryPill.hidden = true;
     this.dropOverlay.setAttribute("aria-hidden", "true");
     const body = element("div", "ws-cell__body");
-    body.append(this.mount, this.slot, this.notice);
+    body.append(this.mount, this.slot, this.notice, this.recoveryPill);
     this.element.append(this.header, body, this.dropOverlay);
     this.setLeaf(this.currentLeaf);
     this.setState(this.current);
@@ -402,7 +414,8 @@ class CellView implements WorkspaceCell {
   private showsLiveSurface(): boolean {
     return this.current.kind === "live"
       || (this.retainedSurface && (
-        this.current.kind === "connecting"
+        this.current.kind === "catching_up"
+        || this.current.kind === "connecting"
         || this.current.kind === "reconnecting"
         || this.current.kind === "reattaching"
       ));
@@ -412,6 +425,21 @@ class CellView implements WorkspaceCell {
     const liveSurface = this.showsLiveSurface();
     this.element.dataset.wsSurface = liveSurface ? "live" : "state";
     this.slot.hidden = liveSurface;
+    const showRecoveryPill = liveSurface && this.current.kind !== "live";
+    if (showRecoveryPill) {
+      const label = this.current.kind === "catching_up"
+        ? "Catching up…"
+        : this.current.kind === "reconnecting"
+          ? "Reconnecting…"
+          : this.current.kind === "reattaching"
+            ? "Reattaching…"
+            : "Connecting…";
+      this.recoveryPill.textContent = label;
+      this.recoveryPill.hidden = false;
+    } else {
+      this.recoveryPill.hidden = true;
+      this.recoveryPill.textContent = "";
+    }
   }
 
   setState(state: PaneState): void {
@@ -1103,24 +1131,28 @@ export function renderWorkspacePhoneState(host: HTMLElement, name: string, leave
   const panel = element("section", "ws-phone");
   panel.setAttribute("aria-label", `Workspace ${name}`);
   panel.dataset.wsPosture = "phone";
-  panel.append(element("p", "ws-phone__eyebrow", "Workspace"), element("h1", "ws-phone__title", name), element("p", "ws-phone__notice", PHONE_STATE_NOTICE));
+  const summary = element("p", "ws-phone__summary", `${leaves.length} ${leaves.length === 1 ? "pane" : "panes"} in this workspace`);
+  panel.append(element("p", "ws-phone__eyebrow", "Workspace"), element("h1", "ws-phone__title", name), summary, element("p", "ws-phone__notice", PHONE_STATE_NOTICE));
   const list = element("ul", "ws-phone__leaves");
-  for (const entry of leaves) {
+  leaves.forEach((entry, index) => {
     const item = element("li", "ws-phone__leaf");
     const { session } = entry.leaf;
     item.dataset.wsSession = session.name;
-    item.append(element("span", "ws-phone__leaf-name", session.name), element("span", "ws-phone__leaf-scope", `${session.realm} · ${session.server}`));
+    item.dataset.wsPaneIndex = String(index + 1);
+    const num = element("span", "ws-phone__leaf-index", String(index + 1));
+    num.setAttribute("aria-hidden", "true");
+    item.append(num, element("span", "ws-phone__leaf-name", session.name), element("span", "ws-phone__leaf-scope", `${session.realm} · ${session.server}`));
     const rendered = paneStateCopy(entry.state);
     item.dataset.wsState = entry.state.kind;
     item.append(element("span", "ws-phone__leaf-state", rendered.badge));
     if (entry.href !== undefined) {
       const link = element("a", "ws-phone__leaf-link", "Open as a single terminal");
       link.href = entry.href;
-      link.setAttribute("aria-label", `Open ${session.name} as a single terminal`);
+      link.setAttribute("aria-label", `Open pane ${index + 1}: ${session.name} as a single terminal`);
       item.append(link);
     }
     list.append(item);
-  }
+  });
   const dashboard = element("a", "ws-phone__dashboard", "Dashboard");
   dashboard.href = "/";
   panel.append(list, dashboard);

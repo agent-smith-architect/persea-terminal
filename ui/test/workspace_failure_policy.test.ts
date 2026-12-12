@@ -165,8 +165,9 @@ assert.equal(paneStateFromProjection({ state: "slots_exhausted" }).kind, "projec
 // Every pane state kind has copy, including each on_missing variant.
 for (const kind of PANE_STATE_KINDS) {
   const samples: PaneState[] = kind === "missing" ? ON_MISSING_VALUES.map((onMissing) => Object.freeze({ kind: "missing" as const, onMissing }))
-    : kind === "live" ? [Object.freeze({ kind: "live" as const, columns: 80, rows: 24 })]
-      : kind === "create_failed" ? [Object.freeze({ kind: "create_failed" as const, code: "name_taken", status: 409 })]
+    : kind === "live" ? [Object.freeze({ kind: "live" as const, columns: 80, rows: 24 }), Object.freeze({ kind: "live" as const, columns: 80, rows: 24, mode: "observe" as const })]
+      : kind === "catching_up" ? [Object.freeze({ kind: "catching_up" as const, columns: 80, rows: 24 })]
+        : kind === "create_failed" ? [Object.freeze({ kind: "create_failed" as const, code: "name_taken", status: 409 })]
         : kind === "projection" ? PROJECTION_PANE_STATES.map((state) => Object.freeze({ kind: "projection" as const, state }))
           : (kind === "reconnecting" || kind === "reattaching" || kind === "takeover_pending" || kind === "displaced" || kind === "failed") ? [Object.freeze({ kind, reason: "attachment_failed" } as PaneState)]
             : [Object.freeze({ kind } as PaneState)];

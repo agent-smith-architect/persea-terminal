@@ -47,11 +47,20 @@ assert.equal(recentSessionResolution(restarted, "invalid", "alpha").kind, "missi
 assert.equal(recentSessionResolution(inventory(source(1, "alpha"), source(1, "alpha")), alpha.draftScope, "alpha").kind, "ambiguous");
 
 const history = { pinned: [], recent: [{ scope: alpha.draftScope, at: 10, name: "alpha" }, { scope: gamma.draftScope, at: 30, name: "gamma" }, { scope: beta.draftScope, at: 20, name: "beta" }] };
-assert.deepEqual(recentSessions(initial, history).map(item => item.session.name), ["gamma", "beta", "alpha"]);
+const exactRecent = recentSessions(initial, history);
+assert.deepEqual(exactRecent.map(item => item.session.name), ["gamma", "beta", "alpha"]);
+assert.deepEqual(exactRecent.map(item => item.recreated), [false, false, false]);
 const last = { draftScope: alpha.draftScope, at: 40, name: "alpha", realm: "r", server: "s" };
 assert.deepEqual(recentSessions(initial, history, last).map(item => item.session.name), ["alpha", "gamma", "beta"]);
-assert.equal(recentSessions(restarted, { pinned: [], recent: [{ scope: alpha.draftScope, at: 20, name: "alpha" }, { scope: fresh.draftScope, at: 10, name: "alpha" }] }).length, 1);
-assert.equal(recentSessions(restarted, { pinned: [], recent: [{ scope: alpha.draftScope, at: 20 }] }, last)[0].session, fresh);
+const restartedFallback = recentSessions(restarted, { pinned: [], recent: [{ scope: alpha.draftScope, at: 20, name: "alpha" }, { scope: fresh.draftScope, at: 10, name: "alpha" }] });
+assert.equal(restartedFallback.length, 1);
+assert.equal(restartedFallback[0].recreated, true);
+const exactAfterRestart = recentSessions(restarted, { pinned: [], recent: [{ scope: fresh.draftScope, at: 30, name: "alpha" }, { scope: alpha.draftScope, at: 20, name: "alpha" }] });
+assert.equal(exactAfterRestart.length, 1);
+assert.equal(exactAfterRestart[0].recreated, false);
+const lastFallback = recentSessions(restarted, { pinned: [], recent: [{ scope: alpha.draftScope, at: 20 }] }, last);
+assert.equal(lastFallback[0].session, fresh);
+assert.equal(lastFallback[0].recreated, true);
 saved.clear();
 rememberCommittedSession(storage, alpha.draftScope, 1000, "alpha");
 assert.deepEqual(readSessionDiscovery(storage, 1000).recent, [{ scope: alpha.draftScope, at: 1000, name: "alpha" }]);

@@ -626,6 +626,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   private readonly identityDot: HTMLSpanElement;
   private readonly identityName: HTMLSpanElement;
   private readonly identityAlias: HTMLSpanElement;
+  private readonly identityReadiness: HTMLSpanElement;
   private readonly identityDetails: HTMLElement;
   private readonly identityInfoToggle: HTMLButtonElement;
   private readonly identityInfoDrawer: HTMLElement;
@@ -1062,7 +1063,10 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     const tagAlias = document.createElement("span");
     tagAlias.className = "persea-unified-tag__alias";
     tagAlias.hidden = true;
-    tagLabels.append(tagAlias, tagName);
+    const tagReadiness = document.createElement("span");
+    tagReadiness.className = "persea-unified-tag__readiness";
+    tagReadiness.hidden = true;
+    tagLabels.append(tagAlias, tagName, tagReadiness);
     tag.append(dot, tagLabels);
     identity.append(tag, identityDetails);
     this.cleanupListeners.push(bindTapActivation(
@@ -1076,6 +1080,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.identityDot = dot;
     this.identityName = tagName;
     this.identityAlias = tagAlias;
+    this.identityReadiness = tagReadiness;
     this.identityDetails = identityDetails;
     this.identityInfoToggle = identityInfoToggle;
     this.identityInfoDrawer = identityInfoDrawer;
@@ -5629,6 +5634,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     if (this.presented && document.visibilityState === "visible") {
       this.armStickyNoticeDismiss();
     }
+    this.renderSessionTag();
   }
 
   private armStickyNoticeDismiss(): void {
@@ -5641,6 +5647,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       this.pendingStickyNotice = undefined;
       this.refusalStrip.hidden = true;
       this.refusalStrip.textContent = "";
+      this.renderSessionTag();
     }, REFUSAL_NOTICE_MS);
   }
 
@@ -6730,15 +6737,42 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     });
   }
 
+  private readinessState(phase: "live" | "pending" | "down"): Readonly<{ code: string; label: string }> {
+    if (phase === "down") return Object.freeze({ code: "attention", label: "Needs attention" });
+    if (this.pendingRefit?.uncertain || this.pendingStickyNotice !== undefined) {
+      return Object.freeze({ code: "check_input", label: "Check last input" });
+    }
+    if (phase === "pending") {
+      if (this.committed && !this.modeReceived) {
+        return Object.freeze({ code: "catching_up", label: "Catching up" });
+      }
+      if (this.connectionStatus.textContent !== "") {
+        return Object.freeze({ code: "reconnecting", label: "Reconnecting" });
+      }
+      return Object.freeze({ code: "connecting", label: "Connecting" });
+    }
+    if (this.controlGranted) return Object.freeze({ code: "control", label: "Control" });
+    return Object.freeze({ code: "watching", label: "Watching" });
+  }
+
   private renderSessionTag(): void {
     const phase = this.connectionPhase();
+    const readiness = this.readinessState(phase);
     const name = this.sessionName === undefined || this.sessionName === "" ? "terminal" : this.sessionName;
     const alias = this.sessionAlias ?? "";
-    const status = UNIFIED_PHASE_WORDS[phase];
+    const status = readiness.label;
     this.identityDot.dataset.state = phase;
+    this.identityTag.dataset.readiness = readiness.code;
     this.identityName.textContent = name;
     this.identityAlias.textContent = alias;
     this.identityAlias.hidden = alias === "";
+    const showBadge = readiness.code === "catching_up"
+      || readiness.code === "watching"
+      || readiness.code === "check_input"
+      || readiness.code === "attention";
+    this.identityReadiness.textContent = showBadge ? readiness.label : "";
+    this.identityReadiness.hidden = !showBadge;
+    this.identityReadiness.dataset.readiness = readiness.code;
     this.identityTag.dataset.hasAlias = String(alias !== "");
     if (window.location.pathname === "/terminal") document.title = `${alias || name} · Persea Terminal`;
     // The dot is decoration; the state is in the accessible name, so nothing
@@ -6757,7 +6791,8 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   // an empty row would be a claim.
   private renderIdentityDetails(phase: "live" | "pending" | "down"): void {
     const scope = this.sessionDraftScope ? sessionScopeIdentity(this.sessionDraftScope) : undefined;
-    const rows: Array<readonly [string, string]> = [["Status", UNIFIED_PHASE_WORDS[phase]]];
+    const readiness = this.readinessState(phase);
+    const rows: Array<readonly [string, string]> = [["Status", readiness.label]];
     if (scope) rows.push(["Server", `${scope.realm} \u00b7 ${scope.server}`]);
     if (this.sessionName) rows.push(["Session", this.sessionName]);
     if (this.sessionAlias) rows.push(["Alias", this.sessionAlias]);
