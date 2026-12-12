@@ -191,6 +191,55 @@
 .persea-unified-fit-chip__action:focus-visible,
 .persea-unified-fit-chip__dismiss:focus-visible { outline: 2px solid var(--persea-accent, #8fc7ff); outline-offset: 1px; }
 
+/* Subtle out-of-flow "↓ Bottom" pill shown only when scrolled meaningfully above live tail. */
+.persea-unified-scroll-bottom {
+  position: absolute;
+  right: 1.1rem;
+  bottom: 0.55rem;
+  z-index: 6;
+  box-sizing: border-box;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  min-height: 28px;
+  padding: 0.2rem 0.65rem;
+  border: 1px solid color-mix(in srgb, var(--persea-accent, #8fc7ff) 55%, var(--persea-chrome-bg, #1b1e25));
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--persea-chrome-bg, #1b1e25) 94%, transparent);
+  color: var(--persea-chrome-fg, #f3f4f6);
+  font: 600 0.74rem/1.1 system-ui, -apple-system, sans-serif;
+  box-shadow: 0 4px 12px rgb(0 0 0 / 24%);
+  touch-action: manipulation;
+  -webkit-user-select: none;
+  user-select: none;
+  cursor: pointer;
+}
+.persea-unified-terminal[data-theme="rose-pine-dawn"] .persea-unified-scroll-bottom {
+  box-shadow: 0 4px 12px rgba(87, 82, 121, 0.14);
+}
+.persea-unified-scroll-bottom[hidden] { display: none; }
+@media (hover: hover) {
+  .persea-unified-scroll-bottom:hover {
+    border-color: var(--persea-accent, #8fc7ff);
+    background: color-mix(in srgb, var(--persea-accent, #8fc7ff) 18%, var(--persea-chrome-bg, #1b1e25));
+  }
+}
+.persea-unified-scroll-bottom:focus-visible { outline: 2px solid var(--persea-accent, #8fc7ff); outline-offset: 2px; }
+.persea-unified-fit-chip:not([hidden]) ~ .persea-unified-scroll-bottom {
+  bottom: 3.15rem;
+}
+@media (pointer: coarse) {
+  .persea-unified-scroll-bottom {
+    right: 0.55rem;
+    min-height: 44px;
+    padding: 0.25rem 0.85rem;
+    font-size: 0.82rem;
+  }
+  .persea-unified-fit-chip:not([hidden]) ~ .persea-unified-scroll-bottom {
+    bottom: 4.1rem;
+  }
+}
+
 /* Initial replay honesty. This is an inert overlay in the stage, not a grid
    row, so it cannot move the toolbar, change the Fit measurement, focus the
    terminal or intercept input. preferences supplies these custom properties; their
@@ -266,7 +315,7 @@
      horizontal pixel coordinates with zero wasted bottom void. */
   padding:
     var(--persea-select-offset-top, 0.5rem)
-    0.5rem
+    var(--persea-unified-pad-x, 0.5rem)
     var(--persea-select-pad-bottom, 0.5rem);
   white-space: pre;
   font-family: var(--persea-terminal-font-family, ui-monospace, monospace);
@@ -282,7 +331,7 @@
 }
 .persea-unified-select__canvas {
   position: relative;
-  width: calc(var(--persea-select-grid-width, 100%) - 1rem);
+  width: calc(var(--persea-select-grid-width, 100%) - 2 * var(--persea-unified-pad-x, 0.5rem));
   min-width: 0;
 }
 .persea-unified-select__chunk {

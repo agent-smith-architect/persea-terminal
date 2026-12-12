@@ -1074,6 +1074,408 @@ async function fileLinksCase(browser, fixture, api, control) {
   }
 }
 
+async function tallAgentMobileTapAndTailCase(browser, fixture, api, control) {
+  const cols = 64;
+  const rows = 60;
+  await control({
+    reset: true,
+    adopted: true,
+    sessionState: "open",
+    geometryA: { columns: cols, rows },
+    holdModeGrant: true,
+    filePreviewUrl: `${fixture.origin}/__fixture/file-preview`,
+  });
+  const context = await browser.newContext({
+    viewport: { width: 390, height: 664 },
+    isMobile: true,
+    hasTouch: true,
+    deviceScaleFactor: 2,
+    ignoreHTTPSErrors: true,
+  });
+  const page = await context.newPage();
+  watch(page, `tall-agent-mobile-${ENGINE}`);
+  try {
+    // Seed a 14px explicit terminal font preference for this session scope so the
+    // 60-row live grid is genuinely taller than the phone viewport (~1020px > ~610px),
+    // plus a testable visualViewport keyboard inset double for real iOS dismiss transitions.
+    await page.addInitScript((scope) => {
+      try {
+        window.localStorage.setItem("persea-terminal.font.sessions.v1", JSON.stringify([[scope, 14]]));
+      } catch { /* ignore */ }
+      const real = window.visualViewport;
+      if (real) {
+        let inset = 0;
+        const view = {
+          get width() { return real.width; },
+          get height() { return Math.max(0, real.height - inset); },
+          get offsetLeft() { return real.offsetLeft; },
+          get offsetTop() { return real.offsetTop; },
+          get pageLeft() { return real.pageLeft; },
+          get pageTop() { return real.pageTop; },
+          get scale() { return real.scale; },
+          addEventListener: (t, l, o) => real.addEventListener(t, l, o),
+          removeEventListener: (t, l, o) => real.removeEventListener(t, l, o),
+          dispatchEvent: (e) => real.dispatchEvent(e),
+        };
+        Object.defineProperty(window, "visualViewport", { configurable: true, get: () => view });
+        window.__setTestKeyboardInset = (px) => {
+          inset = Math.max(0, Number(px) || 0);
+          real.dispatchEvent(new Event("resize"));
+          window.dispatchEvent(new Event("resize"));
+          return view.height;
+        };
+      }
+    }, fixture.draftScope);
+    // Build 120 lines of scrollback + a full 60-row TUI screen with input cursor on 1-based row 58
+    // (0-based row 57, inside the input box above 2 footer rows: bottom border + status bar).
+    const historyLines = Array.from({ length: 120 }, (_, i) => `history-line-${String(i + 1).padStart(3, "0")}`);
+    const screenLines = Array.from({ length: rows - 4 }, (_, i) => `agent-output-row-${String(i + 1).padStart(2, "0")}`);
+    screenLines.push(
+      "╭──────────────────────────────────────────────────────────────╮",
+      "│ > ask-agent-input-zone                                       │",
+      "╰──────────────────────────────────────────────────────────────╯",
+      "  /srv/workspace/packages/core/src/app.ts  ·  model: opus",
+    );
+    // Move cursor to row 58 (1-based: 0-based row 57, inside the input box above footer rows).
+    const payload = `${historyLines.join("\r\n")}\r\n${screenLines.join("\r\n")}\u001b[58;5H`;
+    // Stream backlog BEFORE MODE grant so applyFontSize + backlog coalescing + applyMode sync are exercised.
+    await openTerminal(page, fixture, api);
+    await control({ writeLive: payload });
+    await page.waitForFunction(() => (document.querySelector(".xterm-rows")?.textContent || "").includes("ask-agent-input-zone"));
+    await control({ releaseMode: true });
+    await delay(160);
+
+    // 1. Session load MUST land all the way at maximumTop so the input box + footer are visible
+    //    without manual scrolling, and the "↓ Bottom" pill stays hidden.
+    const loadMetrics = await page.evaluate(() => {
+      const scroller = document.querySelector(".persea-unified-scroll");
+      const screen = document.querySelector(".xterm-screen");
+      const jumpBtn = document.querySelector(".persea-unified-scroll-bottom");
+      const rowsEls = [...document.querySelectorAll(".xterm-rows > div")];
+      const inputEl = rowsEls.find((r) => (r.textContent || "").includes("ask-agent-input-zone"));
+      const footerEl = rowsEls.find((r) => (r.textContent || "").includes("model: opus"));
+      const sr = scroller?.getBoundingClientRect();
+      const ir = inputEl?.getBoundingClientRect();
+      const fr = footerEl?.getBoundingClientRect();
+      const maxTop = scroller ? Math.max(0, scroller.scrollHeight - scroller.clientHeight) : 0;
+      return {
+        scrollTop: scroller ? Math.round(scroller.scrollTop) : -1,
+        maxTop: Math.round(maxTop),
+        gridTallerThanViewport: Boolean(screen && scroller && screen.getBoundingClientRect().height > scroller.clientHeight + 20),
+        inputVisible: Boolean(sr && ir && ir.top >= sr.top && ir.bottom <= sr.bottom + 2),
+        footerVisible: Boolean(sr && fr && fr.top >= sr.top && fr.bottom <= sr.bottom + 2),
+        jumpHidden: Boolean(jumpBtn && jumpBtn.hidden),
+        inputPt: ir ? { x: ir.left + 80, y: ir.top + ir.height / 2 } : null,
+      };
+    });
+    check(loadMetrics.gridTallerThanViewport, `${ENGINE} tall-agent: expected 60-row grid taller than phone viewport`, loadMetrics);
+    check(loadMetrics.scrollTop >= loadMetrics.maxTop - 2, `${ENGINE} tall-agent: initial backlog load stopped short of bottom`, loadMetrics);
+    check(loadMetrics.inputVisible && loadMetrics.footerVisible, `${ENGINE} tall-agent: input box and footer must be visible on load`, loadMetrics);
+    check(loadMetrics.jumpHidden, `${ENGINE} tall-agent: Jump to bottom pill must stay hidden at tail`, loadMetrics);
+    check(loadMetrics.inputPt, `${ENGINE} tall-agent: missing input zone coordinates`, loadMetrics);
+
+    // 2. Single tap on the input zone immediately summons keyboard (focuses xterm textarea).
+    await page.evaluate(() => {
+      if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+    });
+    await delay(50);
+    await page.touchscreen.tap(loadMetrics.inputPt.x, loadMetrics.inputPt.y);
+    await eventually(async () => {
+      const focused = await page.evaluate(() => Boolean(document.activeElement?.classList.contains("xterm-helper-textarea")));
+      check(focused, `${ENGINE} tall-agent: single tap on input zone did not focus xterm textarea`);
+    });
+
+    // 3a. Hardware-keyboard / no-prior-dismissal guard: tapping while textarea is focused
+    //     without an observed software keyboard close must NOT bounce blur+focus.
+    await delay(850);
+    await page.evaluate(() => {
+      const ta = document.querySelector(".xterm-helper-textarea");
+      window.__staleFocusEvents = [];
+      if (ta) {
+        ta.addEventListener("blur", () => window.__staleFocusEvents.push("blur"));
+        ta.addEventListener("focus", () => window.__staleFocusEvents.push("focus"));
+      }
+    });
+    await page.touchscreen.tap(loadMetrics.inputPt.x, loadMetrics.inputPt.y);
+    await delay(80);
+    const noSpuriousCycle = await page.evaluate(() => ({
+      events: window.__staleFocusEvents || [],
+      focused: Boolean(document.activeElement?.classList.contains("xterm-helper-textarea")),
+    }));
+    check(
+      noSpuriousCycle.focused && noSpuriousCycle.events.length === 0,
+      `${ENGINE} tall-agent: tapping focused textarea without prior keyboard close must not spuriously blur+focus`,
+      noSpuriousCycle,
+    );
+
+    // 3b. Stale-focus iOS Safari recovery: software keyboard opens then closes while textarea
+    //     keeps focus -> next tap on input zone cycles blur+focus synchronously.
+    await page.evaluate(() => { window.__setTestKeyboardInset?.(280); });
+    await delay(60);
+    await page.evaluate(() => {
+      window.__setTestKeyboardInset?.(0);
+      window.__staleFocusEvents = [];
+    });
+    await delay(850);
+    await page.touchscreen.tap(loadMetrics.inputPt.x, loadMetrics.inputPt.y);
+    await eventually(async () => {
+      const ev = await page.evaluate(() => ({
+        events: window.__staleFocusEvents || [],
+        focused: Boolean(document.activeElement?.classList.contains("xterm-helper-textarea")),
+      }));
+      check(
+        ev.focused && ev.events.includes("blur") && ev.events.includes("focus"),
+        `${ENGINE} tall-agent: stale-focused textarea after keyboard dismissal did not cycle blur+focus`,
+        ev,
+      );
+    });
+
+    // 4a. Tap immediately after a scroll (arresting a momentum fling) must NOT pop keyboard.
+    await page.evaluate(() => {
+      if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+      const scroller = document.querySelector(".persea-unified-scroll");
+      if (scroller) scroller.scrollTop = Math.max(0, scroller.scrollTop - 24);
+    });
+    await delay(30);
+    const shiftedInputPt = await page.evaluate(() => {
+      const scroller = document.querySelector(".persea-unified-scroll");
+      const sr = scroller?.getBoundingClientRect();
+      const rowsEls = [...document.querySelectorAll(".xterm-rows > div")];
+      const inputEl = rowsEls.find((r) => (r.textContent || "").includes("ask-agent-input-zone"));
+      const ir = inputEl?.getBoundingClientRect();
+      return ir && sr ? { x: ir.left + 80, y: ir.top + ir.height / 2, irTop: ir.top, irBottom: ir.bottom, srBottom: sr.bottom } : null;
+    });
+    check(shiftedInputPt && shiftedInputPt.irBottom <= shiftedInputPt.srBottom, `${ENGINE} tall-agent: shifted input zone must stay inside viewport`, shiftedInputPt);
+    await page.touchscreen.tap(shiftedInputPt.x, shiftedInputPt.y);
+    await delay(60);
+    const focusedDuringFlingStop = await page.evaluate(() => Boolean(document.activeElement?.classList.contains("xterm-helper-textarea")));
+    check(!focusedDuringFlingStop, `${ENGINE} tall-agent: immediate fling-arrest tap must not summon keyboard`);
+
+    // 4b. After scroll settles (>250ms), tapping the visible input zone while slightly scrolled up
+    //     STILL summons keyboard cleanly.
+    await delay(270);
+    await page.touchscreen.tap(shiftedInputPt.x, shiftedInputPt.y);
+    await eventually(async () => {
+      const focused = await page.evaluate(() => Boolean(document.activeElement?.classList.contains("xterm-helper-textarea")));
+      check(focused, `${ENGINE} tall-agent: tapping visible input zone after slight scroll settled must summon keyboard`, shiftedInputPt);
+    });
+
+    // 5. Scrolled deep into scrollback history -> tapping history does NOT summon keyboard,
+    //    "↓ Bottom" pill appears, touch tap jumps to bottom without keyboard, and keyboard
+    //    activation restores terminal focus.
+    await page.evaluate(() => {
+      if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+      const scroller = document.querySelector(".persea-unified-scroll");
+      if (scroller) scroller.scrollTop = 120;
+    });
+    await page.locator(".persea-unified-scroll-bottom:not([hidden])").waitFor({ state: "visible", timeout: 2_000 });
+    await delay(270);
+    const histTapPt = await page.evaluate(() => {
+      const scroller = document.querySelector(".persea-unified-scroll");
+      const box = scroller?.getBoundingClientRect();
+      return box ? { x: box.left + 60, y: box.top + 140 } : null;
+    });
+    await page.touchscreen.tap(histTapPt.x, histTapPt.y);
+    await delay(100);
+    const focusedOnHistory = await page.evaluate(() => Boolean(document.activeElement?.classList.contains("xterm-helper-textarea")));
+    check(!focusedOnHistory, `${ENGINE} tall-agent: tapping scrollback history must not summon keyboard`);
+
+    const jumpBox = await page.locator(".persea-unified-scroll-bottom").boundingBox();
+    check(jumpBox && jumpBox.width >= 44 && jumpBox.height >= 40, `${ENGINE} tall-agent: Jump to bottom pill must have touch-friendly size`, jumpBox);
+    await page.touchscreen.tap(jumpBox.x + jumpBox.width / 2, jumpBox.y + jumpBox.height / 2);
+    await page.locator(".persea-unified-scroll-bottom").waitFor({ state: "hidden", timeout: 2_000 });
+    const afterJump = await page.evaluate(() => {
+      const scroller = document.querySelector(".persea-unified-scroll");
+      const maxTop = scroller ? Math.max(0, scroller.scrollHeight - scroller.clientHeight) : 0;
+      return {
+        scrollTop: scroller ? Math.round(scroller.scrollTop) : -1,
+        maxTop: Math.round(maxTop),
+        focused: Boolean(document.activeElement?.classList.contains("xterm-helper-textarea")),
+      };
+    });
+    check(afterJump.scrollTop >= afterJump.maxTop - 2, `${ENGINE} tall-agent: Jump to bottom pill did not scroll to bottom`, afterJump);
+    check(!afterJump.focused, `${ENGINE} tall-agent: touch tap on Jump to bottom pill must not unexpectedly raise keyboard`, afterJump);
+
+    // Keyboard activation of focused "↓ Bottom" pill must restore focus to terminal instead of <body>.
+    await page.evaluate(() => {
+      const scroller = document.querySelector(".persea-unified-scroll");
+      if (scroller) scroller.scrollTop = 120;
+    });
+    await page.locator(".persea-unified-scroll-bottom:not([hidden])").waitFor({ state: "visible", timeout: 2_000 });
+    await page.locator(".persea-unified-scroll-bottom").focus();
+    await page.keyboard.press("Enter");
+    await page.locator(".persea-unified-scroll-bottom").waitFor({ state: "hidden", timeout: 2_000 });
+    const focusedAfterKeyJump = await page.evaluate(() => Boolean(document.activeElement?.classList.contains("xterm-helper-textarea")));
+    check(focusedAfterKeyJump, `${ENGINE} tall-agent: keyboard activation of Jump to bottom pill must restore focus to terminal`);
+
+    // 6. Probe A: after `clear` with prompt at row 0 on a 60-row grid, tapping the blank area
+    //    near the visible bottom must summon the keyboard.
+    await control({ writeLive: "\u001b[2J\u001b[Hprompt-after-clear$ " });
+    await page.waitForFunction(() => (document.querySelector(".xterm-rows")?.textContent || "").includes("prompt-after-clear$"));
+    await delay(270);
+    await page.evaluate(() => {
+      if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+    });
+    const probeAPt = await page.evaluate(() => {
+      const scroller = document.querySelector(".persea-unified-scroll");
+      const sr = scroller?.getBoundingClientRect();
+      return sr ? { x: sr.left + 80, y: sr.bottom - 60 } : null;
+    });
+    await page.touchscreen.tap(probeAPt.x, probeAPt.y);
+    await eventually(async () => {
+      const focused = await page.evaluate(() => Boolean(document.activeElement?.classList.contains("xterm-helper-textarea")));
+      check(focused, `${ENGINE} tall-agent Probe A: tapping blank area below top prompt after clear must summon keyboard`);
+    });
+
+    // 7. Probe B: entering an alt-screen app when normal prompt was at bottom must open at TOP,
+    //    never scrolled down to the bottom of the alt screen.
+    const bottomPrompt = `${Array.from({ length: rows }, (_, i) => `fill-row-${i + 1}`).join("\r\n")}\u001b[${rows};1H`;
+    await control({ writeLive: bottomPrompt });
+    await page.waitForFunction((r) => (document.querySelector(".xterm-rows")?.textContent || "").includes(`fill-row-${r}`), rows);
+    await delay(100);
+    await control({ writeLive: "\u001b[?1049h\u001b[2J\u001b[HALT-SCREEN-TOP-BAR\r\nalt-body-line\u001b[1;1H" });
+    await page.waitForFunction(() => (document.querySelector(".xterm-rows")?.textContent || "").includes("ALT-SCREEN-TOP-BAR"));
+    await delay(120);
+    const probeB = await page.evaluate(() => {
+      const scroller = document.querySelector(".persea-unified-scroll");
+      const topRow = [...document.querySelectorAll(".xterm-rows > div")].find((r) => (r.textContent || "").includes("ALT-SCREEN-TOP-BAR"));
+      const sr = scroller?.getBoundingClientRect();
+      const tr = topRow?.getBoundingClientRect();
+      return {
+        scrollTop: scroller ? Math.round(scroller.scrollTop) : -1,
+        topVisible: Boolean(sr && tr && tr.top >= sr.top - 1 && tr.bottom <= sr.bottom + 1),
+      };
+    });
+    check(probeB.scrollTop <= 2 && probeB.topVisible, `${ENGINE} tall-agent Probe B: alt-screen app must open at top`, probeB);
+    await control({ writeLive: "\u001b[?1049l" });
+    await page.waitForFunction(() => !(document.querySelector(".xterm-rows")?.textContent || "").includes("ALT-SCREEN-TOP-BAR"));
+    await delay(80);
+
+    // 8. Probe C: hidden cursor (CSI ? 25 l) parked at row 0 on a populated screen must NOT
+    //    turn read-only row 2 into an input zone.
+    const probeCLines = Array.from({ length: 24 }, (_, i) => `probe-c-output-${String(i + 1).padStart(2, "0")}`);
+    await control({ writeLive: `\u001b[2J\u001b[H${probeCLines.join("\r\n")}\u001b[?25l\u001b[1;1H` });
+    await page.waitForFunction(() => (document.querySelector(".xterm-rows")?.textContent || "").includes("probe-c-output-24"));
+    await delay(270);
+    await page.evaluate(() => {
+      if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+    });
+    const probeCPt = await page.evaluate(() => {
+      const el = [...document.querySelectorAll(".xterm-rows > div")].find((r) => (r.textContent || "").includes("probe-c-output-03"));
+      const rect = el?.getBoundingClientRect();
+      return rect ? { x: rect.left + 60, y: rect.top + rect.height / 2 } : null;
+    });
+    check(probeCPt, `${ENGINE} tall-agent Probe C: missing row 3 coords`);
+    await page.touchscreen.tap(probeCPt.x, probeCPt.y);
+    await delay(80);
+    const probeCFocused = await page.evaluate(() => Boolean(document.activeElement?.classList.contains("xterm-helper-textarea")));
+    check(!probeCFocused, `${ENGINE} tall-agent Probe C: tapping read-only row 2 near hidden cursor parked at row 0 must not summon keyboard`);
+
+    // 9. Probe E: fresh mid-screen agent layout with hidden cursor and blank rows below;
+    //    tapping the input row above the footer must summon the keyboard.
+    const probeELines = [
+      ...Array.from({ length: 14 }, (_, i) => `probe-e-banner-${String(i + 1).padStart(2, "0")}`),
+      "╭──────────────────────────────────────────────╮",
+      "│ > probe-e-fresh-input                        │",
+      "╰──────────────────────────────────────────────╯",
+      "  status: ready · model: opus",
+    ];
+    await control({ writeLive: `\u001b[2J\u001b[H${probeELines.join("\r\n")}\u001b[?25l\u001b[20;1H` });
+    await page.waitForFunction(() => (document.querySelector(".xterm-rows")?.textContent || "").includes("probe-e-fresh-input"));
+    await delay(270);
+    await page.evaluate(() => {
+      if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+    });
+    const probeEPt = await page.evaluate(() => {
+      const el = [...document.querySelectorAll(".xterm-rows > div")].find((r) => (r.textContent || "").includes("probe-e-fresh-input"));
+      const rect = el?.getBoundingClientRect();
+      return rect ? { x: rect.left + 60, y: rect.top + rect.height / 2 } : null;
+    });
+    check(probeEPt, `${ENGINE} tall-agent Probe E: missing input row coords`);
+    await page.touchscreen.tap(probeEPt.x, probeEPt.y);
+    await eventually(async () => {
+      const focused = await page.evaluate(() => Boolean(document.activeElement?.classList.contains("xterm-helper-textarea")));
+      check(focused, `${ENGINE} tall-agent Probe E: tapping input row in mid-screen agent layout must summon keyboard`);
+    });
+    await control({ writeLive: "\u001b[?25h" });
+
+    // 10. Tight horizontal bounds: when rendered terminal width fits inside viewport with < 16px
+    //     horizontal slack, side padding compresses cleanly and no phantom horizontal scrollbar appears.
+    const screenWidth = await page.evaluate(() => {
+      const screen = document.querySelector(".xterm-screen");
+      return screen ? screen.getBoundingClientRect().width : 0;
+    });
+    check(screenWidth > 100, `${ENGINE} tall-agent horizontal: invalid screenWidth`, { screenWidth });
+    const tightViewportW = Math.ceil(screenWidth) + 4;
+    await page.setViewportSize({ width: tightViewportW, height: 664 });
+    await delay(160);
+    const horizMetrics = await page.evaluate(() => {
+      const scroller = document.querySelector(".persea-unified-scroll");
+      const host = document.querySelector(".persea-unified-xterm");
+      const style = host ? getComputedStyle(host) : null;
+      return {
+        clientWidth: scroller ? scroller.clientWidth : 0,
+        scrollWidth: scroller ? scroller.scrollWidth : 0,
+        scrollLeft: scroller ? scroller.scrollLeft : -1,
+        padLeft: style ? Number.parseFloat(style.paddingLeft) : -1,
+      };
+    });
+    check(
+      horizMetrics.scrollWidth <= horizMetrics.clientWidth && horizMetrics.scrollLeft === 0,
+      `${ENGINE} tall-agent horizontal: fitting terminal grid must not trigger phantom horizontal scrollbar`,
+      { tightViewportW, screenWidth, horizMetrics },
+    );
+
+    // 11. Backlog scroll-up preservation: if the operator scrolls up while history backlog is
+    //     streaming before MODE grant, releasing MODE must preserve their scrolled-up position.
+    // Close page 1 before resetting the fixture so page 1 does not receive a 410 on reset.
+    await page.close();
+    await control({
+      reset: true,
+      adopted: true,
+      sessionState: "open",
+      geometryA: { columns: cols, rows },
+      holdModeGrant: true,
+      filePreviewUrl: `${fixture.origin}/__fixture/file-preview`,
+    });
+    const page2 = await context.newPage();
+    watch(page2, `tall-agent-backlog-scroll-${ENGINE}`);
+    try {
+      await openTerminal(page2, fixture, api);
+      const chunk1 = `${Array.from({ length: 140 }, (_, i) => `backlog-scroll-a-${String(i + 1).padStart(3, "0")}`).join("\r\n")}\r\n`;
+      await control({ writeLive: chunk1 });
+      await page2.waitForFunction(() => (document.querySelector(".xterm-rows")?.textContent || "").includes("backlog-scroll-a-140"));
+      await delay(120);
+      await page2.evaluate(() => {
+        const scroller = document.querySelector(".persea-unified-scroll");
+        if (scroller) scroller.scrollTop = 90;
+      });
+      await delay(80);
+      await control({ writeLive: "backlog-tail-after-scroll\r\n" });
+      await control({ releaseMode: true });
+      await page2.waitForFunction(() => (document.querySelector(".xterm-rows")?.textContent || "").includes("backlog-tail-after-scroll"));
+      await delay(150);
+      const preserved = await page2.evaluate(() => {
+        const scroller = document.querySelector(".persea-unified-scroll");
+        const maxTop = scroller ? Math.max(0, scroller.scrollHeight - scroller.clientHeight) : 0;
+        return { scrollTop: scroller ? Math.round(scroller.scrollTop) : -1, maxTop: Math.round(maxTop) };
+      });
+      check(
+        preserved.scrollTop < preserved.maxTop - 200 && Math.abs(preserved.scrollTop - 90) <= 60,
+        `${ENGINE} tall-agent backlog: user scroll up during backlog must be preserved on MODE`,
+        preserved,
+      );
+    } finally {
+      await page2.close();
+    }
+
+    checkConsole(`tall-agent-mobile ${ENGINE}`);
+    console.log(`terminal links ${ENGINE}: tall-agent-mobile PASS`);
+  } finally {
+    await context.close();
+  }
+}
+
 async function main() {
   const fixture = await startFixture(UI, { tls: true });
   const browser = await launch();
@@ -1088,6 +1490,7 @@ async function main() {
       }
       await fileLinksCase(browser, fixture, api, control);
       await touchFlowCase(browser, fixture, api, control, snapshot);
+      await tallAgentMobileTapAndTailCase(browser, fixture, api, control);
       console.log(`TERMINAL_LINKS_BROWSER_PASS engine=${ENGINE}`);
     } finally {
       await api.dispose();
