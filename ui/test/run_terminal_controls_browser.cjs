@@ -28,7 +28,7 @@ const MUTANTS = new Set([
   "keyboard-unrelated-key-provenance", "tap-pointer-identity",
   "transport-key-authority-reset",
 ]);
-const THEME_IDS = Object.freeze(["default", "rose-pine", "rose-pine-dawn", "solarized-dark", "gruvbox-dark", "one-dark", "dracula", "catppuccin-mocha"]);
+const THEME_IDS = Object.freeze(["default", "persea-midnight", "rose-pine", "rose-pine-dawn", "solarized-dark", "gruvbox-dark", "one-dark", "dracula", "catppuccin-mocha"]);
 const F_BYTES = Object.freeze(["\x1bOP", "\x1bOQ", "\x1bOR", "\x1bOS", "\x1b[15~", "\x1b[17~", "\x1b[18~", "\x1b[19~", "\x1b[20~", "\x1b[21~", "\x1b[23~", "\x1b[24~"]);
 const ALL_SHAPES = Object.freeze([
   { name: "phone-320", width: 320, height: 568, touch: true },

@@ -28,6 +28,7 @@ import { stageSessionAttachment } from "./image_staging_client";
 import { SnippetService, deviceOrigin } from "./snippet_client";
 import { pendingIdentityFromSession, writeLastSession } from "./session_memory";
 import { OperatorPreferencesService, type OperatorPreferenceSubscription } from "./operator_preferences";
+import { ensureTerminalFontsLoaded } from "./terminal_typography";
 import type { UnifiedThemeID } from "./unified_themes";
 import type { CommitFocusContext } from "./unified_focus_claim";
 import { classifyUnifiedClose, type UnifiedInventoryDetail } from "./unified_close_policy";
@@ -1988,7 +1989,7 @@ export class WorkspacePage {
     this.applyFocusMarks();
     this.renderWorkspaceStrip();
     this.renderPanePicker();
-    await this.preferences.load();
+    await Promise.all([this.preferences.load(), ensureTerminalFontsLoaded()]);
     if (this.torndown) return;
     const navGen = this.navigationGeneration;
     const latest = this.inventory.latest();

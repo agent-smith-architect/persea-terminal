@@ -87,7 +87,10 @@ if [[ ${1:-} == run && ${2:-} == build ]]; then
   printf 'console.log("fresh build")\n' >dist/app.js
   printf '/* liveness worker */\n' >dist/liveness-worker.js
   printf '/* syntax worker */\n' >dist/syntax-worker.js
-  printf 'body{}\n' >dist/app.css
+  printf '@font-face{font-family:"Persea Mono";src:url(/fonts/JetBrainsMono-Regular-FAKE.woff2) format("woff2");font-weight:400}@font-face{font-family:"Persea Mono";src:url(/fonts/JetBrainsMono-SemiBold-FAKE.woff2) format("woff2");font-weight:700}body{}\n' >dist/app.css
+  mkdir -p dist/fonts
+  printf 'wOF2-regular-fixture\n' >dist/fonts/JetBrainsMono-Regular-FAKE.woff2
+  printf 'wOF2-semibold-fixture\n' >dist/fonts/JetBrainsMono-SemiBold-FAKE.woff2
   printf '.xterm{}\n' >dist/xterm.css
   printf 'synthetic license notice\n' >dist/THIRD_PARTY_NOTICES.txt
   for asset in app.js liveness-worker.js syntax-worker.js app.css xterm.css; do gzip -n -c "dist/$asset" >"dist/$asset.gz"; done
@@ -955,10 +958,11 @@ assert front["workspace_store_path"] == home + "/workspaces.json", front
 assert front["keyboard_preferences_store_path"] == home + "/keyboard-v1.json", front
 PY
 pass 'rendered front config places the preferences and snippet stores beside the alias store'
-[[ $(wc -l <"$ROOT/opt/persea-terminal/$current_before/MANIFEST.sha256") == 29 ]] || fail 'immutable release manifest does not cover the exact portable payload inventory'
-# The installable shell and liveness worker are release payload, not runtime
-# downloads. Each asset must be a regular file whose bytes the manifest covers.
-for pwa_asset in ui/liveness-worker.js ui/liveness-worker.js.gz ui/syntax-worker.js ui/syntax-worker.js.gz ui/manifest.webmanifest ui/icon-192.png ui/icon-512.png ui/apple-touch-icon.png; do
+[[ $(wc -l <"$ROOT/opt/persea-terminal/$current_before/MANIFEST.sha256") == 31 ]] || fail 'immutable release manifest does not cover the exact portable payload inventory'
+# The installable shell, liveness worker, and bundled self-hosted terminal fonts
+# are release payload, not runtime downloads. Each asset must be a regular file
+# whose bytes the manifest covers.
+for pwa_asset in ui/liveness-worker.js ui/liveness-worker.js.gz ui/syntax-worker.js ui/syntax-worker.js.gz ui/manifest.webmanifest ui/icon-192.png ui/icon-512.png ui/apple-touch-icon.png ui/fonts/JetBrainsMono-Regular-FAKE.woff2 ui/fonts/JetBrainsMono-SemiBold-FAKE.woff2; do
   [[ -f "$ROOT/opt/persea-terminal/$current_before/$pwa_asset" && ! -L "$ROOT/opt/persea-terminal/$current_before/$pwa_asset" ]] ||
     fail "release is missing a regular $pwa_asset"
   grep -qE "^[0-9a-f]{64}  $pwa_asset\$" "$ROOT/opt/persea-terminal/$current_before/MANIFEST.sha256" ||

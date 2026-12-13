@@ -84,6 +84,14 @@ function startWorkspaceFixture(ui, options = {}) {
     "/icon-512.png": { file: path.join(ui, "dist/icon-512.png"), type: "image/png" },
     "/apple-touch-icon.png": { file: path.join(ui, "dist/apple-touch-icon.png"), type: "image/png" },
   };
+  const fontsDir = path.join(ui, "dist/fonts");
+  if (fs.existsSync(fontsDir)) {
+    for (const entry of fs.readdirSync(fontsDir)) {
+      if (entry.endsWith(".woff2")) {
+        files[`/fonts/${entry}`] = { file: path.join(fontsDir, entry), type: "font/woff2" };
+      }
+    }
+  }
   // Optional extra documents (a harness page) served with the document CSP.
   const extraDocuments = options.documents || {};
 
@@ -98,7 +106,7 @@ function startWorkspaceFixture(ui, options = {}) {
     adoptionBodies: [],         // exact /api/session-adoptions JSON bodies
     attachments: [],            // per WebSocket attachment
     rateLimits: [],             // one-shot 429s: { path, session?, remaining }
-    preferences: { version: 1, theme: "default", font_size: null, composer_font_size: 11, terminal_position: "top-center", default_session: null, revision: 0, stored: false, available: true },
+    preferences: { version: 1, theme: "default", font_size: null, composer_font_size: 11, terminal_position: "top-center", terminal_font: "persea-mono", default_session: null, revision: 0, stored: false, available: true },
     preferencesCorrupt: false,
     counters: { documents: 0, inventory: 0, csrf: 0, workspaceReads: 0, workspaceWrites: 0, handleRequests: 0, takeovers: 0, adoptions: 0, refits: 0, websockets: 0, replays: 0, sessionsCreated: 0, favicon: 0, requests: 0, preferencesGet: 0, preferencesPut: 0, ephemeralDiscoveries: 0, ephemeralHandlesMinted: 0 },
     requestsByPath: {},
@@ -164,7 +172,7 @@ function startWorkspaceFixture(ui, options = {}) {
     state.rateLimits = [];
     for (const key of Object.keys(state.counters)) state.counters[key] = 0;
     state.requestsByPath = {};
-    state.preferences = { version: 1, theme: "default", font_size: null, composer_font_size: 11, terminal_position: "top-center", default_session: null, revision: 0, stored: false, available: true };
+    state.preferences = { version: 1, theme: "default", font_size: null, composer_font_size: 11, terminal_position: "top-center", terminal_font: "persea-mono", default_session: null, revision: 0, stored: false, available: true };
     state.preferencesCorrupt = false;
     state.usageGauge = false;
     state.usagePayload = { enabled: false, generated_at: new Date().toISOString(), providers: [] };
@@ -826,6 +834,7 @@ function startWorkspaceFixture(ui, options = {}) {
         // that predates it still states a whole record as far as it knows.
         composer_font_size: typeof body.composer_font_size === "number" ? body.composer_font_size : 11,
         terminal_position: body.terminal_position,
+        terminal_font: body.terminal_font ?? state.preferences.terminal_font ?? "persea-mono",
         default_session: body.default_session,
         revision: state.preferences.revision + 1, stored: true, available: true,
       };

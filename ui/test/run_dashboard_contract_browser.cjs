@@ -14,12 +14,19 @@ async function main() {
     }
     if (pathname === "/") {
       response.setHeader("Content-Type", "text/html");
-      response.setHeader("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:");
+      response.setHeader("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; connect-src 'self'; img-src 'self' data:");
       response.end('<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="stylesheet" href="/app.css"></head><body><script src="/harness.js"></script></body></html>'); return;
     }
-    const file = { "/app.css": "dist/app.css", "/harness.js": "dist/test/dashboard_contract_browser_harness.js" }[pathname];
+    const staticFiles = { "/app.css": "dist/app.css", "/harness.js": "dist/test/dashboard_contract_browser_harness.js" };
+    const fontsDir = path.join(UI, "dist/fonts");
+    if (fs.existsSync(fontsDir)) {
+      for (const entry of fs.readdirSync(fontsDir)) {
+        if (entry.endsWith(".woff2")) staticFiles[`/fonts/${entry}`] = `dist/fonts/${entry}`;
+      }
+    }
+    const file = staticFiles[pathname];
     if (!file) { response.writeHead(404); response.end(); return; }
-    response.setHeader("Content-Type", pathname.endsWith(".css") ? "text/css" : "text/javascript");
+    response.setHeader("Content-Type", pathname.endsWith(".css") ? "text/css" : pathname.endsWith(".woff2") ? "font/woff2" : "text/javascript");
     response.end(fs.readFileSync(path.join(UI, file)));
   });
   await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));

@@ -738,6 +738,14 @@ function startFixture(ui, options = {}) {
     "/icon-512.png": { file: path.join(ui, "dist/icon-512.png"), type: "image/png" },
     "/apple-touch-icon.png": { file: path.join(ui, "dist/apple-touch-icon.png"), type: "image/png" },
   };
+  const fontsDir = path.join(ui, "dist/fonts");
+  if (fs.existsSync(fontsDir)) {
+    for (const entry of fs.readdirSync(fontsDir)) {
+      if (entry.endsWith(".woff2")) {
+        files[`/fonts/${entry}`] = { file: path.join(fontsDir, entry), type: "font/woff2" };
+      }
+    }
+  }
 
   // --- front-door state ------------------------------------------------------
   const state = {
@@ -753,6 +761,8 @@ function startFixture(ui, options = {}) {
     holdInventoryAfter: 0,
     holdTakeoverMs: 0,
     holdLeaseRefusalMs: 0,
+    holdFontsMs: 0,
+    failFonts: false,
     failSessionBConnections: 0,
     replayFocusReporting: false,   // replay carries ESC[?1004h
     refuseInputsInBand: 0,         // front relays the next N INPUT refusals in-band; the socket stays open
@@ -784,7 +794,7 @@ function startFixture(ui, options = {}) {
     lease: null,                   // { holder, attachment }
     leaseB: null,
     attachments: [],               // transcript per WebSocket attachment
-    preferences: { version: 1, theme: "default", font_size: null, composer_font_size: 11, terminal_position: "top-center", default_session: null, revision: 0, stored: false, available: true },
+    preferences: { version: 1, theme: "default", font_size: null, composer_font_size: 11, terminal_position: "top-center", terminal_font: "persea-mono", default_session: null, revision: 0, stored: false, available: true },
     dashboardPreferences: { version: 1, favorites: [], revision: 0, available: true },
     preferenceOperations: [],
     holdPreferencePuts: 0,
@@ -847,7 +857,9 @@ function startFixture(ui, options = {}) {
     state.fileBrowserRealms = "";
     state.panePathA = "";
     state.fileStatEntries = {};
-    state.preferences = { version: 1, theme: "default", font_size: null, composer_font_size: 11, terminal_position: "top-center", default_session: null, revision: 0, stored: false, available: true };
+    state.preferences = { version: 1, theme: "default", font_size: null, composer_font_size: 11, terminal_position: "top-center", terminal_font: "persea-mono", default_session: null, revision: 0, stored: false, available: true };
+    state.holdFontsMs = 0;
+    state.failFonts = false;
     state.dashboardPreferences = { version: 1, favorites: [], revision: 0, available: true };
     state.preferenceOperations = [];
     state.holdPreferencePuts = 0;
@@ -1025,6 +1037,8 @@ function startFixture(ui, options = {}) {
         if (typeof input.holdModeGrant === "boolean") state.holdModeGrant = input.holdModeGrant;
         if (typeof input.holdPrepareMs === "number") state.holdPrepareMs = input.holdPrepareMs;
         if (typeof input.holdResizeMs === "number") state.holdResizeMs = input.holdResizeMs;
+        if (typeof input.holdFontsMs === "number") state.holdFontsMs = input.holdFontsMs;
+        if (typeof input.failFonts === "boolean") state.failFonts = input.failFonts;
         if (typeof input.writeLive === "string") {
           // Live output on every open attachment (e.g. DECSET 1 to flip the
           // cursor-key mode xterm evaluates key-bar arrows against).
@@ -1196,6 +1210,7 @@ function startFixture(ui, options = {}) {
         // absent key is the default rather than a refusal.
         composer_font_size: body.composer_font_size ?? 11,
         terminal_position: body.terminal_position,
+        terminal_font: body.terminal_font ?? state.preferences.terminal_font ?? "persea-mono",
         default_session: body.default_session,
         revision: state.preferences.revision + 1, stored: true, available: true,
       };
@@ -1514,6 +1529,10 @@ function startFixture(ui, options = {}) {
     }
     const file = files[url.pathname];
     if (!file || request.method !== "GET") { response.writeHead(404); response.end("not found"); return; }
+    if (url.pathname.startsWith("/fonts/")) {
+      if (state.failFonts) { response.writeHead(404); response.end("not found"); return; }
+      if (state.holdFontsMs > 0) await new Promise((resolve) => setTimeout(resolve, state.holdFontsMs));
+    }
     response.setHeader("Content-Type", file.type);
     response.setHeader("Content-Security-Policy", CSP);
     response.end(fs.readFileSync(file.file));

@@ -582,7 +582,7 @@ async function main() {
         // through its foreground re-read, exactly as another tab's save
         // would.
         const themeValues = [...fs.readFileSync(path.join(UI, 'src/unified_themes.ts'), "utf8").match(/UNIFIED_THEME_IDS = Object\.freeze\(\[([^\]]+)\]/)[1].matchAll(/"([a-z0-9-]+)"/g)].map((match) => match[1]);
-        assert(themeValues.length === 8, `theme id list not found: ${JSON.stringify(themeValues)}`);
+        assert(themeValues.length === 9, `theme id list not found: ${JSON.stringify(themeValues)}`);
         let themeRevision = (await snapshot()).preferences.revision;
         const accents = [];
         for (const theme of themeValues) {

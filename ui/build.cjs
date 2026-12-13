@@ -19,6 +19,9 @@ const result = buildSync({
   sourcemap: development,
   legalComments: "eof",
   outfile: "dist/app.js",
+  loader: { ".woff2": "file" },
+  assetNames: "fonts/[name]-[hash]",
+  publicPath: "/",
   metafile: true,
 });
 fs.writeFileSync(path.join(output, "app.meta.json"), JSON.stringify(result.metafile));
@@ -53,6 +56,9 @@ const notices = [
   "",
   "=== highlight.js ===",
   fs.readFileSync(path.join(__dirname, "node_modules", "highlight.js", "LICENSE"), "utf8").trim(),
+  "",
+  "=== JetBrains Mono (SIL Open Font License 1.1) ===",
+  fs.readFileSync(path.join(__dirname, "src", "fonts", "OFL-JetBrainsMono.txt"), "utf8").trim(),
   "",
 ].join("\n");
 fs.writeFileSync(path.join(output, "THIRD_PARTY_NOTICES.txt"), notices);

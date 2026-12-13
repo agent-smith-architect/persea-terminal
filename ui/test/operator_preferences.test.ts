@@ -25,6 +25,7 @@ import {
   type OperatorPreferences,
 } from "../src/operator_preferences";
 import { DEFAULT_TERMINAL_POSITION, TERMINAL_POSITIONS, type TerminalPosition } from "../src/terminal_position";
+import { DEFAULT_TERMINAL_FONT, type TerminalFontChoice } from "../src/terminal_typography";
 
 class MemoryStorage implements Pick<Storage, "getItem" | "setItem" | "removeItem"> {
   readonly values = new Map<string, string>();
@@ -53,6 +54,7 @@ function storedResponse(value: Stored, status = 200): Response {
     font_size: value.preferences.fontSize,
     composer_font_size: value.preferences.composerFontSize,
     terminal_position: value.preferences.terminalPosition,
+    terminal_font: value.preferences.terminalFont,
     default_session: value.preferences.defaultSession,
     revision: value.revision,
     stored: value.stored,
@@ -74,6 +76,7 @@ function server(initial: Stored = {
     font_size: current.preferences.fontSize,
     composer_font_size: current.preferences.composerFontSize,
     terminal_position: current.preferences.terminalPosition,
+    terminal_font: current.preferences.terminalFont,
     default_session: current.preferences.defaultSession,
     revision: current.revision,
     stored: current.stored,
@@ -107,6 +110,7 @@ function server(initial: Stored = {
           // a body without it is an incomplete record, refused like the
           // server refuses it.
           terminalPosition: body.terminal_position as TerminalPosition,
+          terminalFont: (body.terminal_font as TerminalFontChoice | undefined) ?? current.preferences.terminalFont,
           defaultSession: body.default_session as OperatorPreferences["defaultSession"],
         },
         revision: current.revision + 1,
@@ -123,7 +127,7 @@ async function main(): Promise<void> {
   const storage = new MemoryStorage();
   storage.setItem(OPERATOR_PREFERENCES_HINT_KEY, JSON.stringify({ version: 1, theme: "dracula", font_size: 18, default_session: null }));
   const remote = server({
-    preferences: { version: 1, theme: "rose-pine", fontSize: 16, composerFontSize: DEFAULT_COMPOSER_FONT_SIZE, terminalPosition: "center", defaultSession: { realm: "example-realm", server: "default", name: "alpha" } },
+    preferences: { version: 1, theme: "rose-pine", fontSize: 16, composerFontSize: DEFAULT_COMPOSER_FONT_SIZE, terminalPosition: "center", terminalFont: DEFAULT_TERMINAL_FONT, defaultSession: { realm: "example-realm", server: "default", name: "alpha" } },
     revision: 7, stored: true, available: true,
   });
   const service = new OperatorPreferencesService({ storage, fetch: remote.fetch, csrf: () => "csrf-token" });
@@ -140,7 +144,7 @@ async function main(): Promise<void> {
 {
   const displayName = `release shell ${"x".repeat(80)}`;
   const remote = server({ preferences: {
-    version: 1, theme: "default", fontSize: 14, composerFontSize: DEFAULT_COMPOSER_FONT_SIZE, terminalPosition: DEFAULT_TERMINAL_POSITION,
+    version: 1, theme: "default", fontSize: 14, composerFontSize: DEFAULT_COMPOSER_FONT_SIZE, terminalPosition: DEFAULT_TERMINAL_POSITION, terminalFont: DEFAULT_TERMINAL_FONT,
     defaultSession: { realm: "example-realm", server: "default", name: displayName },
   }, revision: 3, stored: true, available: true });
   const service = new OperatorPreferencesService({ fetch: remote.fetch, csrf: () => "csrf-token" });
@@ -381,7 +385,7 @@ for (const etag of [null, 'W/"0"', "*", '"0", "1"']) {
 {
   // A record the server states carries the face, and it reaches the snapshot.
   const remote = server({
-    preferences: { version: 1, theme: "dracula", fontSize: null, composerFontSize: 18, terminalPosition: DEFAULT_TERMINAL_POSITION, defaultSession: null },
+    preferences: { version: 1, theme: "dracula", fontSize: null, composerFontSize: 18, terminalPosition: DEFAULT_TERMINAL_POSITION, terminalFont: DEFAULT_TERMINAL_FONT, defaultSession: null },
     revision: 4, stored: true, available: true,
   });
   const service = new OperatorPreferencesService({ fetch: remote.fetch, csrf: () => "csrf-token", storage: new MemoryStorage() });
@@ -491,7 +495,7 @@ for (const etag of [null, 'W/"0"', "*", '"0", "1"']) {
 {
   // A record whose font is auto parses, and reads back as auto.
   const remote = server({
-    preferences: { version: 1, theme: "dracula", fontSize: null, composerFontSize: DEFAULT_COMPOSER_FONT_SIZE, terminalPosition: DEFAULT_TERMINAL_POSITION, defaultSession: null },
+    preferences: { version: 1, theme: "dracula", fontSize: null, composerFontSize: DEFAULT_COMPOSER_FONT_SIZE, terminalPosition: DEFAULT_TERMINAL_POSITION, terminalFont: DEFAULT_TERMINAL_FONT, defaultSession: null },
     revision: 4, stored: true, available: true,
   });
   const service = new OperatorPreferencesService({ fetch: remote.fetch, csrf: () => "csrf-token", storage: new MemoryStorage() });
@@ -503,7 +507,7 @@ for (const etag of [null, 'W/"0"', "*", '"0", "1"']) {
   // Clearing an explicit size must reach the wire as JSON null. A merge that
   // used `??` would read the patch's null as "unchanged" and re-send 16.
   const remote = server({
-    preferences: { version: 1, theme: "dracula", fontSize: 16, composerFontSize: DEFAULT_COMPOSER_FONT_SIZE, terminalPosition: DEFAULT_TERMINAL_POSITION, defaultSession: null },
+    preferences: { version: 1, theme: "dracula", fontSize: 16, composerFontSize: DEFAULT_COMPOSER_FONT_SIZE, terminalPosition: DEFAULT_TERMINAL_POSITION, terminalFont: DEFAULT_TERMINAL_FONT, defaultSession: null },
     revision: 2, stored: true, available: true,
   });
   const storage = new MemoryStorage();
@@ -807,6 +811,35 @@ for (const leg of ["success", "conflict", "unavailable"] as const) {
   await flaky.refresh();
   assert.equal(flaky.snapshot().status, "ready", "a failed refresh published unavailable");
   assert.equal(flaky.snapshot().revision, 6);
+}
+
+// terminal_font preference + forward-compatible unknown future server keys
+{
+  assert.equal(DEFAULT_OPERATOR_PREFERENCES.terminalFont, "persea-mono", "default terminalFont must be persea-mono");
+  const remote = server();
+  const storage = new MemoryStorage();
+  const service = new OperatorPreferencesService({ fetch: remote.fetch, csrf: () => "csrf-token", storage });
+  await service.load();
+  assert.equal(await service.update({ terminalFont: "system", theme: "persea-midnight" }), "saved");
+  assert.equal(service.snapshot().preferences.terminalFont, "system");
+  assert.equal(service.snapshot().preferences.theme, "persea-midnight");
+  const hint = JSON.parse(storage.getItem(OPERATOR_PREFERENCES_HINT_KEY) ?? "{}") as Record<string, unknown>;
+  assert.equal(hint.terminal_font, "system", "hint did not carry terminal_font");
+  assert.equal(await service.update({ terminalFont: "comic" as TerminalFontChoice }), "refused", "invalid terminalFont was accepted");
+
+  // Server returning an unknown future key still parses cleanly without losing authority.
+  const forward = new OperatorPreferencesService({
+    storage: new MemoryStorage(),
+    csrf: () => "csrf-token",
+    fetch: async () => new Response(JSON.stringify({
+      version: 1, theme: "default", font_size: null, composer_font_size: 11, terminal_position: "top-center",
+      terminal_font: "persea-mono", default_session: null, future_flag: true,
+      revision: 3, stored: true, available: true,
+    }), { status: 200, headers: { ETag: '"3"', "Content-Type": "application/json" } }),
+  });
+  await forward.load();
+  assert.equal(forward.snapshot().status, "ready", "unknown future server key broke preference parsing");
+  assert.equal(forward.snapshot().preferences.terminalFont, "persea-mono");
 }
 }
 

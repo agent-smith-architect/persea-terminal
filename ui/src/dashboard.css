@@ -1,14 +1,14 @@
 /* Dashboard tokens and layout are scoped away from terminal geometry. */
-body.dashboard-mode { color-scheme: dark; font-family: Inter, ui-sans-serif, system-ui, sans-serif; background: #0b0f14; color: #f3f4f6; }
+body.dashboard-mode { color-scheme: dark; font-family: Inter, ui-sans-serif, system-ui, sans-serif; background: #16181c; color: #e4e6ea; }
 html:has(body.dashboard-mode .dashboard) { height: auto; min-height: 100%; overflow: auto; overscroll-behavior: auto; background: transparent; }
 body.dashboard-mode:has(.dashboard) { min-width: 0; height: auto; min-height: 100%; overflow: visible; overscroll-behavior: auto; }
 body.dashboard-mode:has(.dashboard) #app { width: min(1180px, 100%); margin-inline: auto; height: auto; min-height: 100%; overflow: visible; overscroll-behavior: auto; background: var(--dashboard-bg); }
 .dashboard {
-  --dashboard-bg: #0b0f14;
-  --dashboard-card: #111318;
-  --dashboard-chrome: #1b1e25;
-  --dashboard-fg: #f3f4f6;
-  --dashboard-accent: #8fc7ff;
+  --dashboard-bg: #16181c;
+  --dashboard-card: #1c1e22;
+  --dashboard-chrome: #24272e;
+  --dashboard-fg: #e4e6ea;
+  --dashboard-accent: #5a9eff;
   --dashboard-muted: color-mix(in srgb, var(--dashboard-fg) 78%, var(--dashboard-bg));
   --dashboard-border: color-mix(in srgb, var(--dashboard-fg) 23%, var(--dashboard-bg));
   width: 100%; min-height: 100vh; padding: clamp(.75rem, 2.8vw, 2rem);
@@ -244,7 +244,7 @@ body.dashboard-mode:has(.dashboard) #app { width: min(1180px, 100%); margin-inli
 .dashboard .session-preview-refresh { min-width: 44px; padding: .3rem .5rem; background: transparent; }
 .dashboard .session-preview-thumbnail { display: block; position: relative; width: 100%; height: 8rem; overflow: hidden; border-radius: .6rem; padding: .6rem; text-align: left; background: var(--dashboard-card); }
 .dashboard .session-preview-thumbnail:disabled { opacity: 1; }
-.session-preview-screen { display: block; margin: 0; padding: 0; height: 100%; overflow: hidden; color: var(--dashboard-fg); background: var(--dashboard-card); font: 400 8px/1.35 ui-monospace, SFMono-Regular, Consolas, monospace; white-space: pre; tab-size: 8; }
+.session-preview-screen { display: block; margin: 0; padding: 0; height: 100%; overflow: hidden; color: var(--dashboard-fg); background: var(--dashboard-card); font-family: var(--dashboard-terminal-font, "Persea Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace); font-size: 8px; font-weight: 400; line-height: 1.35; font-variant-ligatures: none; font-feature-settings: "liga" 0, "calt" 0; white-space: pre; tab-size: 8; }
 .session-preview-enlarge { position: absolute; right: .45rem; bottom: .35rem; padding: .1rem .35rem; border: 1px solid var(--dashboard-border); border-radius: .25rem; color: var(--dashboard-fg); background: var(--dashboard-chrome); font-size: .6875rem; }
 .session-preview > .session-preview-meta { display: block; margin-top: .4rem; }
 .session-preview-notice { display: block; margin-top: .35rem; color: var(--dashboard-muted); font-size: .75rem; overflow-wrap: anywhere; }
@@ -269,6 +269,17 @@ body.dashboard-mode:has(.dashboard) #app { width: min(1180px, 100%); margin-inli
 .dashboard-appearance__field { display: grid; min-width: 0; gap: .4rem; color: var(--dashboard-muted); font-size: .8125rem; }
 .dashboard-appearance__note, .dashboard-appearance__status, .alias-record, .detached-aliases p { color: var(--dashboard-muted); font-size: .8125rem; overflow-wrap: anywhere; }
 .dashboard-appearance__status:empty { display: none; }
+.dashboard-appearance__sample {
+  box-sizing: border-box;
+  min-width: 0;
+  overflow-x: auto;
+  padding: .65rem .8rem;
+  border: 1px solid var(--dashboard-border);
+  border-radius: .55rem;
+  line-height: 1.45;
+  white-space: pre;
+}
+.dashboard-appearance__sample-prompt { font-weight: 700; }
 /* Terminal position: a segmented radio group whose options draw what they
    name. Each native radio is stretched, transparent, over its option, so the
    option is the 44px target and focus and checked state style the option. */

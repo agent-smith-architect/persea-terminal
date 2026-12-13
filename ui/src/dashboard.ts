@@ -30,6 +30,7 @@ import { ClipboardPreferencesService } from "./clipboard_preferences";
 import { SnippetService, deviceOrigin } from "./snippet_client";
 import { UNIFIED_THEME_IDS, isUnifiedThemeID, unifiedTheme } from "./unified_themes";
 import { TERMINAL_POSITIONS, TERMINAL_POSITION_LABELS, isTerminalPosition } from "./terminal_position";
+import { TERMINAL_FONTS, TERMINAL_FONT_LABELS, isTerminalFontChoice, terminalFontStack } from "./terminal_typography";
 
 // The preferences service validates the terminal font and the composer text
 // in the same 9–24 px range; the Appearance card offers exactly that range.
@@ -864,10 +865,27 @@ export class Dashboard {
       const node = element("option", undefined, text); node.value = value; select.append(node);
     };
     const theme = element("select"); for (const id of UNIFIED_THEME_IDS) option(theme, id, unifiedTheme(id).label);
+    const fontFamily = element("select"); for (const id of TERMINAL_FONTS) option(fontFamily, id, TERMINAL_FONT_LABELS[id]);
     const font = element("select"); option(font, "auto", "Auto (fit to view)"); for (const size of APPEARANCE_FONT_SIZES) option(font, String(size), `${size} px`);
     // no phone floor — the viewport meta suppresses the iOS focus
     // zoom, so every size 9–24 is the composer's real size on every device.
     const composer = element("select"); for (const size of APPEARANCE_FONT_SIZES) option(composer, String(size), `${size} px`);
+    // Live typography and palette sample so operators can compare Charcoal,
+    // Midnight, and other themes + font faces directly before switching panes.
+    const sample = element("div", "dashboard-appearance__sample");
+    sample.setAttribute("aria-hidden", "true");
+    const sampleLine1 = element("div", "dashboard-appearance__sample-line");
+    const samplePrompt = element("span", "dashboard-appearance__sample-prompt", "dev@host");
+    const samplePath = element("span", "dashboard-appearance__sample-blue", " ~/project");
+    const sampleBranch = element("span", "dashboard-appearance__sample-green", " (main)");
+    const sampleCmd = element("span", undefined, " $ git status -sb");
+    sampleLine1.append(samplePrompt, samplePath, sampleBranch, sampleCmd);
+    const sampleLine2 = element("div", "dashboard-appearance__sample-line");
+    const sampleStatus = element("span", "dashboard-appearance__sample-yellow", " M ");
+    const sampleFile = element("span", undefined, "src/server.go ");
+    const sampleDim = element("span", "dashboard-appearance__sample-dim", "# 0123456789 Il1 O0 ->");
+    sampleLine2.append(sampleStatus, sampleFile, sampleDim);
+    sample.append(sampleLine1, sampleLine2);
     // Three placements are easier to recognise than to read, so each option
     // draws the placement it names. The native radio covers its whole option:
     // the option is the touch target and keeps the platform's keyboard and
@@ -887,8 +905,14 @@ export class Dashboard {
       return input;
     });
     position.append(element("legend", "dashboard-appearance__caption", "Terminal position"), positionChoices, positionHint);
-    grid.append(field("Theme", theme, "Terminal theme"), field("Terminal font", font, "Terminal font size"), field("Composer text", composer, "Composer text size"), position);
-    body.append(grid, note, status); card.append(summary, body);
+    grid.append(
+      field("Theme", theme, "Terminal theme"),
+      field("Font family", fontFamily, "Terminal font family"),
+      field("Terminal font", font, "Terminal font size"),
+      field("Composer text", composer, "Composer text size"),
+      position,
+    );
+    body.append(grid, sample, note, status); card.append(summary, body);
     const service = this.preferences;
     let clearStatus: ReturnType<typeof setTimeout> | undefined;
     const say = (text: string, transient: boolean): void => {
@@ -904,9 +928,10 @@ export class Dashboard {
     let inFlight = 0;
     const render = (snapshot: OperatorPreferenceSnapshot): void => {
       const editable = snapshot.status === "ready" || snapshot.status === "hint";
-      theme.disabled = font.disabled = composer.disabled = position.disabled = !editable;
+      theme.disabled = fontFamily.disabled = font.disabled = composer.disabled = position.disabled = !editable;
       if (inFlight === 0) {
         theme.value = snapshot.preferences.theme;
+        fontFamily.value = snapshot.preferences.terminalFont;
         font.value = snapshot.preferences.fontSize === null ? "auto" : String(snapshot.preferences.fontSize);
         composer.value = String(snapshot.preferences.composerFontSize);
         for (const input of positions) input.checked = input.value === snapshot.preferences.terminalPosition;
@@ -917,11 +942,21 @@ export class Dashboard {
       const palette = unifiedTheme(snapshot.preferences.theme);
       const fontDesc = snapshot.preferences.fontSize === null ? "Auto" : `${snapshot.preferences.fontSize} px`;
       assignText(summaryMeta, `${palette.label} · ${fontDesc}`);
+      sample.style.fontFamily = terminalFontStack(snapshot.preferences.terminalFont);
+      sample.style.fontSize = `${snapshot.preferences.fontSize ?? 13}px`;
+      sample.style.background = palette.background;
+      sample.style.color = palette.foreground;
+      samplePrompt.style.color = palette.xterm.brightWhite ?? palette.foreground;
+      samplePath.style.color = palette.xterm.blue ?? palette.accent;
+      sampleBranch.style.color = palette.xterm.green ?? palette.foreground;
+      sampleStatus.style.color = palette.xterm.yellow ?? palette.foreground;
+      sampleDim.style.color = palette.xterm.brightBlack ?? palette.foreground;
       this.root.style.setProperty("--dashboard-bg", palette.pageBackground);
       this.root.style.setProperty("--dashboard-card", palette.background);
       this.root.style.setProperty("--dashboard-chrome", palette.chromeBackground);
       this.root.style.setProperty("--dashboard-fg", palette.foreground);
       this.root.style.setProperty("--dashboard-accent", palette.accent);
+      this.root.style.setProperty("--dashboard-terminal-font", terminalFontStack(snapshot.preferences.terminalFont));
       this.root.style.colorScheme = snapshot.preferences.theme === "rose-pine-dawn" ? "light" : "dark";
       document.body.style.background = palette.pageBackground;
     };
@@ -952,6 +987,7 @@ export class Dashboard {
       else say("Could not save: preferences are unavailable.", false);
     };
     theme.addEventListener("change", () => { const id = theme.value; if (isUnifiedThemeID(id)) void save({ theme: id }); });
+    fontFamily.addEventListener("change", () => { const id = fontFamily.value; if (isTerminalFontChoice(id)) void save({ terminalFont: id }); });
     font.addEventListener("change", () => void save({ fontSize: font.value === "auto" ? null : Number(font.value) }));
     composer.addEventListener("change", () => void save({ composerFontSize: Number(composer.value) }));
     position.addEventListener("change", (event) => {

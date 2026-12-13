@@ -87,3 +87,62 @@ func TestStaticAssetCompression(t *testing.T) {
 		t.Fatal("nonregular compressed asset did not fall back to the original")
 	}
 }
+
+func TestStaticFontAssetsAndBundleValidation(t *testing.T) {
+	dir := t.TempDir()
+	fontsDir := filepath.Join(dir, "fonts")
+	if err := os.Mkdir(fontsDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	fontBytes := []byte("wOF2synthetic-woff2-payload")
+	fontPath := filepath.Join(fontsDir, "JetBrainsMono-Regular-ABC123.woff2")
+	if err := os.WriteFile(fontPath, fontBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Serving a self-hosted WOFF2 font emits font/woff2, immutable caching,
+	// strips Set-Cookie, and never double-gzips WOFF2.
+	r := httptest.NewRequest("GET", "/fonts/JetBrainsMono-Regular-ABC123.woff2", nil)
+	r.Header.Set("Accept-Encoding", "gzip, br")
+	w := httptest.NewRecorder()
+	w.Header().Set("Set-Cookie", "persea_csrf=temp")
+	staticAssets(dir, nil).ServeHTTP(w, r)
+	if w.Code != 200 {
+		t.Fatalf("font status=%d", w.Code)
+	}
+	if got := w.Header().Get("Content-Type"); got != "font/woff2" {
+		t.Fatalf("font Content-Type=%q, want font/woff2", got)
+	}
+	if got := w.Header().Get("Cache-Control"); got != immutableAssetCacheControl {
+		t.Fatalf("font Cache-Control=%q, want %q", got, immutableAssetCacheControl)
+	}
+	if got := w.Header().Get("Set-Cookie"); got != "" {
+		t.Fatalf("immutable font response carried Set-Cookie=%q", got)
+	}
+	if got := w.Header().Get("Content-Encoding"); got != "" {
+		t.Fatalf("woff2 should not be double-compressed, got %q", got)
+	}
+	if !bytes.Equal(w.Body.Bytes(), fontBytes) {
+		t.Fatalf("font bytes mismatch")
+	}
+
+	// validateCSSAssetRefs verifies app.css font URLs exist as regular files.
+	if err := os.WriteFile(filepath.Join(dir, "app.css"), []byte(`@font-face{src:url("/fonts/JetBrainsMono-Regular-ABC123.woff2") format("woff2");}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := validateCSSAssetRefs(dir); err != nil {
+		t.Fatalf("valid css font ref failed: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "app.css"), []byte(`@font-face{src:url("/fonts/Missing-DEAD.woff2") format("woff2");}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := validateCSSAssetRefs(dir); err == nil {
+		t.Fatal("missing css font ref was accepted")
+	}
+	// Symlinked font must be rejected.
+	if err := os.Symlink(fontPath, filepath.Join(fontsDir, "Missing-DEAD.woff2")); err != nil {
+		t.Fatal(err)
+	}
+	if err := validateCSSAssetRefs(dir); err == nil {
+		t.Fatal("symlinked css font ref was accepted")
+	}
+}

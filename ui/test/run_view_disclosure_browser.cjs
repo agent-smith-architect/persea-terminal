@@ -373,7 +373,7 @@ async function main() {
         shell.dataset.theme = original;
         return rows;
       }, THEME_IDS);
-      assert(contrasts.length === 8 && contrasts.every((entry) => entry.ratio >= 4.5), `${shape.name}: open-state contrast failed: ${JSON.stringify(contrasts)}`);
+      assert(contrasts.length === 9 && contrasts.every((entry) => entry.ratio >= 4.5), `${shape.name}: open-state contrast failed: ${JSON.stringify(contrasts)}`);
       const viewFile = path.join(EVIDENCE, `${ENGINE}-${shape.name}-view-popover.png`);
       await page.screenshot({ path: viewFile, fullPage: true }); evidence.screenshots.push(viewFile);
 
@@ -719,6 +719,78 @@ async function main() {
         httpErrors,
       });
       await context.close();
+    }
+    // Typography checks: bundled "Persea Mono" loads cleanly, late font load
+    // triggers WidthCache refresh without errors, 404 font fallback remains
+    // functional, and box-drawing glyphs have zero vertical seams (lineHeight=1).
+    {
+      // 1. Normal load: Persea Mono loaded & box-drawing vertical continuity
+      await control({ reset: true });
+      const inventory = await requestJSON(`${fixture.origin}/api/inventory`);
+      const session = inventory.realms[0].servers[0].sessions[0];
+      const ctx1 = await browser.newContext({ viewport: { width: 1280, height: 800 }, ignoreHTTPSErrors: true });
+      const p1 = await ctx1.newPage();
+      const errs1 = [];
+      p1.on("pageerror", (e) => errs1.push(String(e)));
+      p1.on("console", (m) => { if (m.type() === "error") errs1.push(m.text()); });
+      const url = `${fixture.origin}/terminal?engine=unified-dev#${new URLSearchParams({ handle: session.handles.control, mode: "control", history: "1000", name: session.name, draft_scope: fixture.draftScope, engine: "unified-dev" })}`;
+      await p1.goto(url, { waitUntil: "load" });
+      await p1.waitForFunction(() => document.querySelector(".xterm-rows")?.textContent?.includes("fixture-live"));
+      await control({ writeLive: Buffer.from("\r\n┌──┐\r\n│\x1b[1mOK\x1b[0m│\r\n└──┘\r\n", "utf8").toString("binary") });
+      await p1.waitForFunction(() => document.querySelector(".xterm-rows")?.textContent?.includes("│OK│"));
+      const typo = await p1.evaluate(() => {
+        const rows = document.querySelector(".xterm-rows");
+        const style = rows ? getComputedStyle(rows) : null;
+        const rowNodes = [...(rows?.children ?? [])];
+        const topIdx = rowNodes.findIndex((r) => (r.textContent || "").includes("┌──┐"));
+        const midIdx = rowNodes.findIndex((r) => (r.textContent || "").includes("│OK│"));
+        const topBox = topIdx >= 0 ? rowNodes[topIdx].getBoundingClientRect() : null;
+        const midBox = midIdx >= 0 ? rowNodes[midIdx].getBoundingClientRect() : null;
+        return {
+          regularLoaded: document.fonts.check('400 14px "Persea Mono"'),
+          boldLoaded: document.fonts.check('700 14px "Persea Mono"'),
+          fontFamily: style?.fontFamily ?? "",
+          ligatures: style?.fontVariantLigatures ?? "",
+          seamPx: topBox && midBox ? Math.abs(midBox.top - topBox.bottom) : 99,
+        };
+      });
+      assert(typo.regularLoaded && typo.boldLoaded && typo.fontFamily.includes("Persea Mono")
+        && typo.ligatures === "none" && typo.seamPx <= 0.5 && errs1.length === 0,
+      `bundled typography check failed (${ENGINE}): ${JSON.stringify({ typo, errs1 })}`);
+      await ctx1.close();
+
+      // 2. Delayed font load (>1200ms boot gate timeout) + late load recovery
+      await control({ reset: true, holdFontsMs: 1_500 });
+      const inv2 = await requestJSON(`${fixture.origin}/api/inventory`);
+      const sess2 = inv2.realms[0].servers[0].sessions[0];
+      const ctx2 = await browser.newContext({ viewport: { width: 1280, height: 800 }, ignoreHTTPSErrors: true });
+      const p2 = await ctx2.newPage();
+      const errs2 = [];
+      p2.on("pageerror", (e) => errs2.push(String(e)));
+      const url2 = `${fixture.origin}/terminal?engine=unified-dev#${new URLSearchParams({ handle: sess2.handles.control, mode: "control", history: "1000", name: sess2.name, draft_scope: fixture.draftScope, engine: "unified-dev" })}`;
+      await p2.goto(url2, { waitUntil: "load" });
+      await p2.waitForFunction(() => document.querySelector(".xterm-rows")?.textContent?.includes("fixture-live"), null, { timeout: 10_000 });
+      await p2.waitForFunction(() => document.fonts.check('400 14px "Persea Mono"'), null, { timeout: 8_000 });
+      await delay(150);
+      assert(errs2.length === 0, `delayed font load produced page errors (${ENGINE}): ${JSON.stringify(errs2)}`);
+      assert((await snapshot()).attachments.every((a) => a.resizes === 0), `delayed font load emitted resize (${ENGINE})`);
+      await ctx2.close();
+
+      // 3. 404 font fallback: terminal still boots cleanly with zero crashes/resizes
+      await control({ reset: true, failFonts: true });
+      const inv3 = await requestJSON(`${fixture.origin}/api/inventory`);
+      const sess3 = inv3.realms[0].servers[0].sessions[0];
+      const ctx3 = await browser.newContext({ viewport: { width: 1280, height: 800 }, ignoreHTTPSErrors: true });
+      const p3 = await ctx3.newPage();
+      const errs3 = [];
+      p3.on("pageerror", (e) => errs3.push(String(e)));
+      const url3 = `${fixture.origin}/terminal?engine=unified-dev#${new URLSearchParams({ handle: sess3.handles.control, mode: "control", history: "1000", name: sess3.name, draft_scope: fixture.draftScope, engine: "unified-dev" })}`;
+      await p3.goto(url3, { waitUntil: "load" });
+      await p3.waitForFunction(() => document.querySelector(".xterm-rows")?.textContent?.includes("fixture-live"), null, { timeout: 10_000 });
+      assert(errs3.length === 0, `404 font fallback produced page errors (${ENGINE}): ${JSON.stringify(errs3)}`);
+      assert((await snapshot()).attachments.every((a) => a.resizes === 0), `404 font fallback emitted resize (${ENGINE})`);
+      await ctx3.close();
+      await control({ reset: true });
     }
     fs.writeFileSync(path.join(EVIDENCE, `view_disclosure-${ENGINE}.json`), JSON.stringify(evidence, null, 2));
     console.log(`view disclosure ${ENGINE}: PASS (${evidence.cases.length} postures)`);

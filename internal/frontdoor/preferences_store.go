@@ -35,6 +35,7 @@ const preferenceSessionNameMaxBytes = 128
 // these ids, so an unknown id is a validation failure, never a fallback.
 var preferenceThemes = map[string]bool{
 	"default":          true,
+	"persea-midnight":  true,
 	"rose-pine":        true,
 	"rose-pine-dawn":   true,
 	"solarized-dark":   true,
@@ -42,6 +43,15 @@ var preferenceThemes = map[string]bool{
 	"one-dark":         true,
 	"dracula":          true,
 	"catppuccin-mocha": true,
+}
+
+// Terminal font family preference. Absent in older stored records or older PUT
+// payloads preserves the existing choice (or defaults to the bundled monospace face).
+const preferenceDefaultTerminalFont = "persea-mono"
+
+var preferenceTerminalFonts = map[string]bool{
+	"persea-mono": true,
+	"system":      true,
 }
 
 // Where a terminal grid smaller than its space sits. Like the theme ids, the
@@ -81,6 +91,7 @@ type Preferences struct {
 	FontSize         *int            `json:"font_size"`
 	ComposerFontSize int             `json:"composer_font_size"`
 	TerminalPosition string          `json:"terminal_position"`
+	TerminalFont     string          `json:"terminal_font"`
 	DefaultSession   *DefaultSession `json:"default_session"`
 }
 
@@ -113,6 +124,7 @@ type preferenceEntry struct {
 	// it must be one of the closed values, or the store does not load; null
 	// is not one of them.
 	TerminalPosition json.RawMessage `json:"terminal_position,omitempty"`
+	TerminalFont     json.RawMessage `json:"terminal_font,omitempty"`
 	DefaultSession   *DefaultSession `json:"default_session"`
 	Revision         uint64          `json:"revision"`
 	CreatedAt        time.Time       `json:"created_at"`
@@ -141,6 +153,7 @@ func defaultPreferences() PreferenceRecord {
 		Theme:            preferenceDefaultTheme,
 		ComposerFontSize: preferenceDefaultComposerFontSize,
 		TerminalPosition: preferenceDefaultTerminalPosition,
+		TerminalFont:     preferenceDefaultTerminalFont,
 	}}
 }
 
@@ -159,6 +172,17 @@ func composerFontSizeOf(v *int) int {
 func terminalPositionOf(raw json.RawMessage) string {
 	if raw == nil {
 		return preferenceDefaultTerminalPosition
+	}
+	var v *string
+	if err := json.Unmarshal(raw, &v); err != nil || v == nil {
+		return ""
+	}
+	return *v
+}
+
+func terminalFontOf(raw json.RawMessage) string {
+	if raw == nil {
+		return preferenceDefaultTerminalFont
 	}
 	var v *string
 	if err := json.Unmarshal(raw, &v); err != nil || v == nil {
@@ -208,7 +232,7 @@ func validComposerFontSize(v int) bool {
 func validatePreferences(p Preferences) error {
 	if p.Version != preferencesStoreVersion || !preferenceThemes[p.Theme] || !validFontSize(p.FontSize) ||
 		!validComposerFontSize(p.ComposerFontSize) || !preferenceTerminalPositions[p.TerminalPosition] ||
-		!validDefaultSession(p.DefaultSession) {
+		!preferenceTerminalFonts[p.TerminalFont] || !validDefaultSession(p.DefaultSession) {
 		return errPreferencesValidation
 	}
 	return nil
@@ -249,7 +273,7 @@ func (s *preferencesStore) load() error {
 		if _, dup := s.records[e.Operator]; dup {
 			return errors.New("duplicate preferences operator")
 		}
-		if err := validatePreferences(Preferences{Version: preferencesStoreVersion, Theme: e.Theme, FontSize: e.FontSize, ComposerFontSize: composerFontSizeOf(e.ComposerFontSize), TerminalPosition: terminalPositionOf(e.TerminalPosition), DefaultSession: e.DefaultSession}); err != nil {
+		if err := validatePreferences(Preferences{Version: preferencesStoreVersion, Theme: e.Theme, FontSize: e.FontSize, ComposerFontSize: composerFontSizeOf(e.ComposerFontSize), TerminalPosition: terminalPositionOf(e.TerminalPosition), TerminalFont: terminalFontOf(e.TerminalFont), DefaultSession: e.DefaultSession}); err != nil {
 			return errors.New("invalid preferences record")
 		}
 		s.records[e.Operator] = e
@@ -287,6 +311,7 @@ func recordOf(e preferenceEntry) PreferenceRecord {
 		FontSize:         copyFontSize(e.FontSize),
 		ComposerFontSize: composerFontSizeOf(e.ComposerFontSize),
 		TerminalPosition: terminalPositionOf(e.TerminalPosition),
+		TerminalFont:     terminalFontOf(e.TerminalFont),
 		DefaultSession:   copySession(e.DefaultSession),
 	}, Revision: e.Revision, Stored: true}
 }
@@ -306,6 +331,14 @@ func (s *preferencesStore) get(operator string) PreferenceRecord {
 // when nothing is stored). On errPreferencesConflict the returned record is
 // the current one so the caller can re-read and re-apply.
 func (s *preferencesStore) put(operator string, p Preferences, revision uint64) (PreferenceRecord, error) {
+	return s.putWithOptions(operator, p, revision, preferencesPutOptions{})
+}
+
+type preferencesPutOptions struct {
+	preserveTerminalFont bool
+}
+
+func (s *preferencesStore) putWithOptions(operator string, p Preferences, revision uint64, opts preferencesPutOptions) (PreferenceRecord, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := s.availableLocked(); err != nil {
@@ -314,14 +347,17 @@ func (s *preferencesStore) put(operator string, p Preferences, revision uint64) 
 	if !validOperatorLogin(operator) {
 		return PreferenceRecord{}, errPreferencesValidation
 	}
-	if err := validatePreferences(p); err != nil {
-		return PreferenceRecord{}, err
-	}
 	now := s.now().UTC()
 	old, exists := s.records[operator]
 	current := defaultPreferences()
 	if exists {
 		current = recordOf(old)
+	}
+	if opts.preserveTerminalFont {
+		p.TerminalFont = current.TerminalFont
+	}
+	if err := validatePreferences(p); err != nil {
+		return PreferenceRecord{}, err
 	}
 	if current.Revision != revision {
 		return current, errPreferencesConflict
@@ -334,7 +370,11 @@ func (s *preferencesStore) put(operator string, p Preferences, revision uint64) 
 	if err != nil {
 		return PreferenceRecord{}, err
 	}
-	next := preferenceEntry{Operator: operator, Theme: p.Theme, FontSize: copyFontSize(p.FontSize), ComposerFontSize: &composerFont, TerminalPosition: position, DefaultSession: copySession(p.DefaultSession), Revision: revision + 1, CreatedAt: now, UpdatedAt: now}
+	terminalFont, err := json.Marshal(p.TerminalFont)
+	if err != nil {
+		return PreferenceRecord{}, err
+	}
+	next := preferenceEntry{Operator: operator, Theme: p.Theme, FontSize: copyFontSize(p.FontSize), ComposerFontSize: &composerFont, TerminalPosition: position, TerminalFont: terminalFont, DefaultSession: copySession(p.DefaultSession), Revision: revision + 1, CreatedAt: now, UpdatedAt: now}
 	if exists {
 		next.CreatedAt = old.CreatedAt
 	}

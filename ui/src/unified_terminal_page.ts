@@ -39,6 +39,7 @@ import { saveAlias, type DashboardAlias } from "./alias_client";
 import { nextInventoryReadOrder } from "./inventory_read_order";
 import "./alias_editor.css";
 import { UNIFIED_THEME_IDS, unifiedTheme, type UnifiedThemeID } from "./unified_themes";
+import { DEFAULT_TERMINAL_FONT, PERSEA_MONO_STACK, SYSTEM_MONO_STACK, onTerminalFontsLateLoad, terminalFontStack, type TerminalFontChoice } from "./terminal_typography";
 import { fetchSessionPreview } from "./terminal_preview";
 import { DEFAULT_TERMINAL_POSITION, centersVertically, type TerminalPosition } from "./terminal_position";
 import { sessionScopeIdentity } from "./session_memory";
@@ -917,6 +918,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   private composerFontPreference = DEFAULT_COMPOSER_FONT_SIZE;
   // Global default terminal font size from Dashboard Appearance (`null` = auto-fit).
   private defaultFont: number | null = null;
+  private activeTerminalFont: TerminalFontChoice = DEFAULT_TERMINAL_FONT;
   // Optional per-terminal, per-device font override set via this terminal's Text
   // size controls (A−/A+/Fit Both/Width/Height). Never writes to the global server record.
   private fontOverride: TerminalFontOverride | null = null;
@@ -970,6 +972,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     const initialTheme = unifiedTheme(initialPreferences?.preferences.theme ?? "default");
     this.activeThemeID = initialTheme.id;
     this.defaultFont = initialPreferences?.preferences.fontSize ?? null;
+    this.activeTerminalFont = initialPreferences?.preferences.terminalFont ?? DEFAULT_TERMINAL_FONT;
     this.fontOverride = readTerminalFontOverride(this.fontScope());
     this.composerFontPreference = initialPreferences?.preferences.composerFontSize ?? DEFAULT_COMPOSER_FONT_SIZE;
     this.terminalPosition = initialPreferences?.preferences.terminalPosition ?? DEFAULT_TERMINAL_POSITION;
@@ -978,6 +981,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     shell.dataset.capabilityMode = options.capabilityMode;
     shell.dataset.theme = initialTheme.id;
     shell.dataset.terminalPosition = this.terminalPosition;
+    shell.dataset.terminalFont = this.activeTerminalFont;
     shell.dataset.fontBaseline = fontBaselineAttribute(this.effectiveFont());
     shell.dataset.fontFit = fontFitAttribute(this.resolvedFont());
     shell.dataset.fontSource = this.fontOverride !== null ? "terminal" : "default";
@@ -2115,8 +2119,9 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       rows: 24,
       scrollback: this.scrollbackRows,
       convertEol: false,
-      fontFamily: "ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace",
+      fontFamily: terminalFontStack(this.activeTerminalFont),
       fontSize: this.effectiveFont() ?? UNIFIED_SEED_FONT_SIZE,
+      lineHeight: 1,
       theme: initialTheme.xterm,
       linkHandler: {
         allowNonHttpProtocols: true,
@@ -2157,6 +2162,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       },
     });
     openTerminalWithStyleNonce(this.terminal, host, options.styleNonce);
+    this.cleanupListeners.push(onTerminalFontsLateLoad(() => this.handleLateTerminalFontLoad()));
     // If xterm opened while hidden/detached (display:none or disconnected),
     // DomRenderer's WidthCache probes read offsetWidth=0 and stamp ~cellWidth
     // inline letter-spacing onto .xterm-rows. Mark the renderer dirty so the
@@ -3108,10 +3114,42 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.scheduleReconcile();
   }
 
+  private applyTerminalFont(choice: TerminalFontChoice): void {
+    if (choice === this.activeTerminalFont) return;
+    this.activeTerminalFont = choice;
+    this.shell.dataset.terminalFont = choice;
+    this.terminal.options.fontFamily = terminalFontStack(choice);
+    this.historyBackdrop.invalidate();
+    this.readerSplit.invalidate();
+    if (!this.presented) {
+      this.needsRendererRefresh = true;
+      return;
+    }
+    this.scheduleAutoFitFont();
+    this.syncReaderSplit();
+  }
+
+  private handleLateTerminalFontLoad(): void {
+    if (this.closed || this.activeTerminalFont !== "persea-mono") return;
+    // Toggle fontFamily through the fallback stack before restoring Persea Mono
+    // so xterm.js clears its internal WidthCache and remeasures loaded glyphs.
+    this.terminal.options.fontFamily = SYSTEM_MONO_STACK;
+    this.terminal.options.fontFamily = PERSEA_MONO_STACK;
+    this.historyBackdrop.invalidate();
+    this.readerSplit.invalidate();
+    if (!this.presented) {
+      this.needsRendererRefresh = true;
+      return;
+    }
+    this.scheduleAutoFitFont();
+    this.syncReaderSplit();
+  }
+
   private applyPreferences(snapshot: OperatorPreferenceSnapshot): void {
     if (this.closed) return;
     this.applyTheme(snapshot.preferences.theme);
     this.applyTerminalPosition(snapshot.preferences.terminalPosition);
+    this.applyTerminalFont(snapshot.preferences.terminalFont);
     const prevResolved = this.resolvedFont();
     this.defaultFont = snapshot.preferences.fontSize;
     const nextResolved = this.resolvedFont();
@@ -4166,7 +4204,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       rows: this.terminal.rows,
       baseY: buffer.baseY,
       viewportY: buffer.viewportY,
-      fontFamily: this.terminal.options.fontFamily ?? "ui-monospace, monospace",
+      fontFamily: this.terminal.options.fontFamily ?? terminalFontStack(this.activeTerminalFont),
       fontSizePixels: this.renderedFontSize(),
       rowHeightPixels: this.cellHeightPixels || this.measureCellHeight() || 17,
       cellWidthPixels: this.cellWidthPixels || undefined,
@@ -8390,7 +8428,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       cellWidth,
       gridWidthPx: this.lastHostWidth || this.host.style.width,
       padXPx: this.gridPadX,
-      fontFamily: this.terminal.options.fontFamily ?? "ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace",
+      fontFamily: this.terminal.options.fontFamily ?? terminalFontStack(this.activeTerminalFont),
       fontSizePx: this.renderedFontSize(),
       letterSpacing: this.renderedLetterSpacing(),
       background: xtermTheme.background ?? theme.background,
@@ -8461,7 +8499,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       cellWidth,
       rowZeroY: this.rowZeroY,
       gridWidthPx: this.lastHostWidth || this.host.style.width,
-      fontFamily: this.terminal.options.fontFamily ?? "ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace",
+      fontFamily: this.terminal.options.fontFamily ?? terminalFontStack(this.activeTerminalFont),
       fontSizePx: this.renderedFontSize(),
       letterSpacing: this.renderedLetterSpacing(),
       background: xtermTheme.background ?? theme.background,

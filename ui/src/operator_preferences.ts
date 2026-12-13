@@ -10,6 +10,7 @@ import { csrfTokenOrRefresh } from "./csrf_refresh";
 import { boundedFetch, boundedFetchWithin } from "./bounded_fetch";
 import { DEFAULT_UNIFIED_THEME, isUnifiedThemeID, type UnifiedThemeID } from "./unified_themes";
 import { DEFAULT_TERMINAL_POSITION, isTerminalPosition, type TerminalPosition } from "./terminal_position";
+import { DEFAULT_TERMINAL_FONT, isTerminalFontChoice, type TerminalFontChoice } from "./terminal_typography";
 
 export const OPERATOR_PREFERENCES_HINT_KEY = "persea-terminal.operator-preferences-hint.v1";
 
@@ -35,6 +36,7 @@ export type OperatorPreferences = Readonly<{
   fontSize: number | null;
   composerFontSize: number;
   terminalPosition: TerminalPosition;
+  terminalFont: TerminalFontChoice;
   defaultSession: DefaultSessionPreference | null;
 }>;
 
@@ -44,6 +46,7 @@ export const DEFAULT_OPERATOR_PREFERENCES: OperatorPreferences = Object.freeze({
   fontSize: null,
   composerFontSize: DEFAULT_COMPOSER_FONT_SIZE,
   terminalPosition: DEFAULT_TERMINAL_POSITION,
+  terminalFont: DEFAULT_TERMINAL_FONT,
   defaultSession: null,
 });
 
@@ -72,6 +75,7 @@ export type OperatorPreferencePatch = Readonly<{
   fontSize?: number | null;
   composerFontSize?: number;
   terminalPosition?: TerminalPosition;
+  terminalFont?: TerminalFontChoice;
   defaultSession?: DefaultSessionPreference | null;
 }>;
 
@@ -109,12 +113,10 @@ function exactObject(value: unknown, keys: readonly string[]): Record<string, un
 // terminal_position existed is worth honouring for the theme it carries, and a
 // missing field reads as its default. The wire record stays exact — it comes
 // from the server this release is deployed with.
-function objectWithOptional(value: unknown, required: readonly string[], optional: readonly string[]): Record<string, unknown> | undefined {
+function objectWithRequired(value: unknown, required: readonly string[]): Record<string, unknown> | undefined {
   if (value === null || typeof value !== "object" || Array.isArray(value)) return undefined;
   const object = value as Record<string, unknown>;
-  const keys = Object.keys(object);
-  if (required.some((key) => !keys.includes(key))) return undefined;
-  if (keys.some((key) => !required.includes(key) && !optional.includes(key))) return undefined;
+  if (required.some((key) => !(key in object))) return undefined;
   return object;
 }
 
@@ -146,6 +148,7 @@ function validPreferences(preferences: OperatorPreferences): boolean {
     && validFontSize(preferences.fontSize)
     && validComposerFontSize(preferences.composerFontSize)
     && isTerminalPosition(preferences.terminalPosition)
+    && isTerminalFontChoice(preferences.terminalFont)
     && parseDefaultSession(preferences.defaultSession) !== undefined;
 }
 
@@ -156,6 +159,7 @@ function freezePreferences(preferences: OperatorPreferences): OperatorPreference
     fontSize: preferences.fontSize,
     composerFontSize: preferences.composerFontSize,
     terminalPosition: preferences.terminalPosition,
+    terminalFont: preferences.terminalFont,
     defaultSession: preferences.defaultSession === null ? null : Object.freeze({ ...preferences.defaultSession }),
   });
 }
@@ -172,11 +176,15 @@ type WriteSettlement =
   | Readonly<{ kind: "degraded"; preferences: OperatorPreferences }>;
 
 function parseRecord(value: unknown, etag: string | null): ParsedRecord | undefined {
-  const object = exactObject(value, ["version", "theme", "font_size", "composer_font_size", "terminal_position", "default_session", "revision", "stored", "available"]);
+  // Require the baseline schema keys and validate every known field strictly,
+  // while tolerating unknown future fields for forward-compatible rollouts.
+  const object = objectWithRequired(value, ["version", "theme", "font_size", "composer_font_size", "terminal_position", "default_session", "revision", "stored", "available"]);
   if (object === undefined || object.version !== 1 || !isUnifiedThemeID(object.theme)) return undefined;
   if (!validFontSize(object.font_size)) return undefined;
   if (!validComposerFontSize(object.composer_font_size)) return undefined;
   if (!isTerminalPosition(object.terminal_position)) return undefined;
+  const terminalFont = object.terminal_font === undefined ? DEFAULT_TERMINAL_FONT : object.terminal_font;
+  if (!isTerminalFontChoice(terminalFont)) return undefined;
   if (!Number.isSafeInteger(object.revision) || (object.revision as number) < 0) return undefined;
   if (typeof object.stored !== "boolean" || typeof object.available !== "boolean") return undefined;
   const revision = object.revision as number;
@@ -186,12 +194,21 @@ function parseRecord(value: unknown, etag: string | null): ParsedRecord | undefi
   return Object.freeze({
     preferences: freezePreferences({
       version: 1, theme: object.theme, fontSize: object.font_size, composerFontSize: object.composer_font_size,
-      terminalPosition: object.terminal_position, defaultSession,
+      terminalPosition: object.terminal_position, terminalFont, defaultSession,
     }),
     revision,
     stored: object.stored,
     available: object.available,
   });
+}
+
+function objectWithOptional(value: unknown, required: readonly string[], optional: readonly string[]): Record<string, unknown> | undefined {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const object = value as Record<string, unknown>;
+  const keys = Object.keys(object);
+  if (required.some((key) => !keys.includes(key))) return undefined;
+  if (keys.some((key) => !required.includes(key) && !optional.includes(key))) return undefined;
+  return object;
 }
 
 // The hint is a device-local paint before the server answers and a cross-tab
@@ -202,12 +219,13 @@ function readHint(storage: OperatorPreferencesServiceOptions["storage"]): Operat
   try {
     const raw = storage.getItem(OPERATOR_PREFERENCES_HINT_KEY);
     if (raw === null) return undefined;
-    const object = objectWithOptional(JSON.parse(raw), ["version", "theme", "font_size", "default_session"], ["composer_font_size", "terminal_position"]);
+    const object = objectWithOptional(JSON.parse(raw), ["version", "theme", "font_size", "default_session"], ["composer_font_size", "terminal_position", "terminal_font"]);
     if (object === undefined || object.version !== 1 || !isUnifiedThemeID(object.theme)) return undefined;
     const defaultSession = parseDefaultSession(object.default_session);
     const composerFontSize = object.composer_font_size === undefined ? DEFAULT_COMPOSER_FONT_SIZE : object.composer_font_size;
     const terminalPosition = object.terminal_position === undefined ? DEFAULT_TERMINAL_POSITION : object.terminal_position;
-    const preferences = { version: 1 as const, theme: object.theme, fontSize: object.font_size as number | null, composerFontSize, terminalPosition, defaultSession };
+    const terminalFont = object.terminal_font === undefined ? DEFAULT_TERMINAL_FONT : object.terminal_font;
+    const preferences = { version: 1 as const, theme: object.theme, fontSize: object.font_size as number | null, composerFontSize, terminalPosition, terminalFont, defaultSession };
     if (defaultSession === undefined || !validPreferences(preferences as OperatorPreferences)) return undefined;
     return freezePreferences(preferences as OperatorPreferences);
   } catch {
@@ -224,6 +242,7 @@ function writeHint(storage: OperatorPreferencesServiceOptions["storage"], prefer
       font_size: preferences.fontSize,
       composer_font_size: preferences.composerFontSize,
       terminal_position: preferences.terminalPosition,
+      terminal_font: preferences.terminalFont,
       default_session: preferences.defaultSession,
     }));
   } catch { /* the server record remains authoritative */ }
@@ -426,6 +445,7 @@ export class OperatorPreferencesService implements OperatorPreferencePort {
       fontSize: patch.fontSize === undefined ? base.fontSize : patch.fontSize,
       composerFontSize: patch.composerFontSize ?? base.composerFontSize,
       terminalPosition: patch.terminalPosition ?? base.terminalPosition,
+      terminalFont: patch.terminalFont ?? base.terminalFont,
       defaultSession: patch.defaultSession === undefined ? base.defaultSession : patch.defaultSession,
     });
     return validPreferences(preferences) ? preferences : undefined;
@@ -484,7 +504,7 @@ export class OperatorPreferencesService implements OperatorPreferencePort {
         },
         body: JSON.stringify({
           version: 1, theme: next.theme, font_size: next.fontSize, composer_font_size: next.composerFontSize,
-          terminal_position: next.terminalPosition, default_session: next.defaultSession,
+          terminal_position: next.terminalPosition, terminal_font: next.terminalFont, default_session: next.defaultSession,
         }),
       });
       if (response.status === 412) {

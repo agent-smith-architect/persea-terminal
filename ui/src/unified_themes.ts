@@ -2,6 +2,7 @@ import type { ITheme } from "@xterm/xterm";
 
 export const UNIFIED_THEME_IDS = Object.freeze([
   "default",
+  "persea-midnight",
   "rose-pine",
   "rose-pine-dawn",
   "solarized-dark",
@@ -56,7 +57,13 @@ function define(input: ThemeInput): UnifiedTheme {
 // complete-ANSI tests, and CSP never needs an inline style exception.
 const THEMES: Readonly<Record<UnifiedThemeID, UnifiedTheme>> = Object.freeze({
   default: define({
-    id: "default", label: "Persea dark", background: "#111318", foreground: "#f3f4f6",
+    id: "default", label: "Persea Charcoal", background: "#1c1e22", foreground: "#e4e6ea",
+    selectionBackground: "#3b567a", selectionForeground: "#ffffff",
+    pageBackground: "#16181c", chromeBackground: "#24272e", chromeForeground: "#e4e6ea", accent: "#5a9eff",
+    ansi: ["#2a2e36", "#f07178", "#7fd88b", "#e5c07b", "#3c89f6", "#c792ea", "#5ccfe6", "#d0d5df", "#848c9c", "#ff8b92", "#9be8a4", "#f5d696", "#5a9eff", "#dca8ff", "#80e0f2", "#f4f6fa"],
+  }),
+  "persea-midnight": define({
+    id: "persea-midnight", label: "Persea Midnight", background: "#111318", foreground: "#f3f4f6",
     selectionBackground: "#46658f", selectionForeground: "#ffffff",
     pageBackground: "#0b0f14", chromeBackground: "#1b1e25", chromeForeground: "#f3f4f6", accent: "#8fc7ff",
     ansi: ["#20242c", "#f07178", "#8ccf7e", "#e2b86b", "#719cd6", "#c490d1", "#63c5da", "#c7ccd6", "#5b6475", "#ff8b92", "#a6e3a1", "#f7cf85", "#8fb8ee", "#d8a7e4", "#80d9ea", "#ffffff"],

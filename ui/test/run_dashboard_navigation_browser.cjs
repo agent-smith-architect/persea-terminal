@@ -427,6 +427,12 @@ async function main() {
       "/icon-512.png": path.join(UI, "dist/icon-512.png"),
       "/apple-touch-icon.png": path.join(UI, "dist/apple-touch-icon.png"),
     };
+    const fontsDir = path.join(UI, "dist/fonts");
+    if (fs.existsSync(fontsDir)) {
+      for (const entry of fs.readdirSync(fontsDir)) {
+        if (entry.endsWith(".woff2")) files[`/fonts/${entry}`] = path.join(fontsDir, entry);
+      }
+    }
     if ((url.pathname === "/" || url.pathname === "/terminal") && request.method === "GET") {
       documentRequests.push({ path: url.pathname, query: url.search });
       response.setHeader("Content-Type", "text/html");
@@ -444,9 +450,10 @@ async function main() {
     }
     response.setHeader("Content-Type",
       file.endsWith(".css") ? "text/css"
-        : file.endsWith(".png") ? "image/png"
-          : file.endsWith(".webmanifest") ? "application/manifest+json"
-            : "text/javascript");
+        : file.endsWith(".woff2") ? "font/woff2"
+          : file.endsWith(".png") ? "image/png"
+            : file.endsWith(".webmanifest") ? "application/manifest+json"
+              : "text/javascript");
     response.setHeader("Content-Security-Policy", CSP);
     response.end(fs.readFileSync(file));
   });
