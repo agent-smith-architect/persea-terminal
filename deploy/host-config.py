@@ -27,7 +27,7 @@ TAG_RE = re.compile(r"^tag:([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)$")
 
 TOP_KEYS = {"version", "front", "ingress", "tailscale", "realms"}
 FRONT_KEYS = {"user", "uid", "group", "gid"}
-OPTIONAL_FRONT_KEYS = {"diagnostic_trace_dir", "image_upload_max_bytes", "file_upload_max_bytes", "staging_root", "review_root", "agent_api", "file_preview_url", "usage_gauge_dir"}
+OPTIONAL_FRONT_KEYS = {"diagnostic_trace_dir", "image_upload_max_bytes", "file_upload_max_bytes", "staging_root", "review_root", "notes_root", "agent_api", "file_preview_url", "usage_gauge_dir"}
 AGENT_API_REQUIRED = {"enabled", "allowed_uids"}
 AGENT_API_OPTIONAL = {"max_connections"}
 DEFAULT_AGENT_SOCKET_DIR = "/var/lib/persea-terminal-agent"
@@ -46,6 +46,7 @@ FILE_UPLOAD_MAX_BYTES = 32 << 20
 # gain nothing image-related.
 DEFAULT_IMAGE_STAGING_ROOT = "/var/lib/persea-terminal-staging"
 DEFAULT_REVIEW_ROOT = "/var/lib/persea-terminal-reviews"
+DEFAULT_NOTES_ROOT = "/var/lib/persea-terminal-notes"
 # Subtrees a staging root may never live under (or be); mirrors the Go
 # config's forbiddenImageStagingParents so a bad manifest fails at packaging
 # instead of at broker load.
@@ -64,7 +65,7 @@ TAILSCALE_KEYS = {
 REALM_KEYS = {"id", "display_name", "user", "uid", "servers"}
 # Optional keys are permitted but not required, so an existing manifest stays
 # valid and an absent block keeps that realm attach-only.
-OPTIONAL_REALM_KEYS = {"session_create", "unified_terminal_dev", "image_staging", "file_browser"}
+OPTIONAL_REALM_KEYS = {"session_create", "unified_terminal_dev", "image_staging", "file_browser", "notes"}
 FILE_BROWSER_REQUIRED = {"enabled", "roots"}
 FILE_BROWSER_OPTIONAL = {"max_preview_bytes", "max_download_bytes", "max_entries", "magika_bin", "reviews"}
 FILE_BROWSER_ROOT_KEYS = {"label", "path"}
@@ -474,10 +475,30 @@ def validate_manifest(value: Any) -> dict[str, Any]:
         for forbidden in FORBIDDEN_STAGING_PARENTS:
             if review_root == forbidden or review_root.startswith(forbidden + "/") or forbidden.startswith(review_root + "/"):
                 fail(f"front.review_root must not overlap {forbidden}")
+    notes_root = None
+    if "notes_root" in front:
+        notes_root = exact_string(front["notes_root"], "front.notes_root")
+        if (
+            not notes_root
+            or notes_root == "/"
+            or len(notes_root) > 256
+            or not posixpath.isabs(notes_root)
+            or posixpath.normpath(notes_root) != notes_root
+            or not STAGING_ROOT_RE.fullmatch(notes_root)
+        ):
+            fail("front.notes_root must be a clean absolute path")
+        for forbidden in FORBIDDEN_STAGING_PARENTS:
+            if notes_root == forbidden or notes_root.startswith(forbidden + "/") or forbidden.startswith(notes_root + "/"):
+                fail(f"front.notes_root must not overlap {forbidden}")
     eff_staging = staging_root if staging_root is not None else DEFAULT_IMAGE_STAGING_ROOT
     eff_review = review_root if review_root is not None else DEFAULT_REVIEW_ROOT
+    eff_notes = notes_root if notes_root is not None else DEFAULT_NOTES_ROOT
     if eff_review == eff_staging or eff_review.startswith(eff_staging + "/") or eff_staging.startswith(eff_review + "/"):
         fail("front.review_root must not overlap staging_root")
+    if eff_notes == eff_staging or eff_notes.startswith(eff_staging + "/") or eff_staging.startswith(eff_notes + "/"):
+        fail("front.notes_root must not overlap staging_root")
+    if eff_notes == eff_review or eff_notes.startswith(eff_review + "/") or eff_review.startswith(eff_notes + "/"):
+        fail("front.notes_root must not overlap review_root")
     file_preview_url = None
     if "file_preview_url" in front:
         file_preview_url = exact_string(front["file_preview_url"], "front.file_preview_url")
@@ -649,6 +670,9 @@ def validate_manifest(value: Any) -> dict[str, Any]:
         image_staging = realm.get("image_staging", True)
         if not isinstance(image_staging, bool):
             fail(f"{where}.image_staging must be a boolean")
+        notes_enabled = realm.get("notes", False)
+        if not isinstance(notes_enabled, bool):
+            fail(f"{where}.notes must be a boolean")
         fb = file_browser_config(realm.get("file_browser"), f"{where}.file_browser")
         realms.append(
             {
@@ -660,6 +684,7 @@ def validate_manifest(value: Any) -> dict[str, Any]:
                 **({"session_create": creation} if creation is not None else {}),
                 **({"unified_terminal_dev": unified_dev} if unified_dev is not None else {}),
                 **({"file_browser": fb} if fb is not None else {}),
+                **({"notes": True} if notes_enabled else {}),
                 "image_staging": image_staging,
             }
         )
@@ -673,12 +698,15 @@ def validate_manifest(value: Any) -> dict[str, Any]:
     if not any_staging and (image_upload_max_bytes is not None or file_upload_max_bytes is not None):
         fail("front.image_upload_max_bytes / front.file_upload_max_bytes and at least one realms[].image_staging must be configured together")
 
-    # Ensure review storage never overlaps ANY realm's read-only file_browser roots,
-    # staging root, or front-owned writable directories in either direction.
+    # Ensure review and notes storage never overlap ANY realm's read-only
+    # file_browser roots, staging root, each other, or front-owned directories.
     any_reviews = any(realm.get("file_browser", {}).get("reviews") is True for realm in realms)
     if review_root is not None and not any_reviews:
         fail("front.review_root requires at least one realm with file_browser.reviews=true")
-    if any_reviews:
+    any_notes = any(realm.get("notes") is True for realm in realms)
+    if notes_root is not None and not any_notes:
+        fail("front.notes_root requires at least one realm with notes=true")
+    if any_reviews or any_notes:
         def paths_overlap(a: str, b: str) -> bool:
             return a == b or a.startswith(b + "/") or b.startswith(a + "/")
 
@@ -695,20 +723,38 @@ def validate_manifest(value: Any) -> dict[str, Any]:
             forbidden_front_paths.append(usage_gauge_dir)
         eff_staging = staging_root if staging_root is not None else DEFAULT_IMAGE_STAGING_ROOT
         forbidden_front_paths.append(eff_staging)
-        for fp in forbidden_front_paths:
-            if paths_overlap(eff_review, fp):
-                fail(f"review_root {eff_review!r} must not overlap {fp!r}")
-        for realm in realms:
-            fb = realm.get("file_browser")
-            if not fb:
-                continue
-            for root_entry in fb["roots"]:
-                rp = root_entry["path"]
-                if paths_overlap(eff_review, rp):
-                    fail(f"review_root {eff_review!r} must not overlap file_browser root {rp!r}")
-                realm_review_dir = f"{eff_review}/{realm['id']}"
-                if paths_overlap(realm_review_dir, rp):
-                    fail(f"review_dir {realm_review_dir!r} must not overlap file_browser root {rp!r}")
+        if any_reviews:
+            for fp in forbidden_front_paths:
+                if paths_overlap(eff_review, fp):
+                    fail(f"review_root {eff_review!r} must not overlap {fp!r}")
+            for realm in realms:
+                fb = realm.get("file_browser")
+                if not fb:
+                    continue
+                for root_entry in fb["roots"]:
+                    rp = root_entry["path"]
+                    if paths_overlap(eff_review, rp):
+                        fail(f"review_root {eff_review!r} must not overlap file_browser root {rp!r}")
+                    realm_review_dir = f"{eff_review}/{realm['id']}"
+                    if paths_overlap(realm_review_dir, rp):
+                        fail(f"review_dir {realm_review_dir!r} must not overlap file_browser root {rp!r}")
+        if any_notes:
+            for fp in forbidden_front_paths:
+                if paths_overlap(eff_notes, fp):
+                    fail(f"notes_root {eff_notes!r} must not overlap {fp!r}")
+            if paths_overlap(eff_notes, eff_review):
+                fail(f"notes_root {eff_notes!r} must not overlap review_root {eff_review!r}")
+            for realm in realms:
+                fb = realm.get("file_browser")
+                if not fb:
+                    continue
+                for root_entry in fb["roots"]:
+                    rp = root_entry["path"]
+                    if paths_overlap(eff_notes, rp):
+                        fail(f"notes_root {eff_notes!r} must not overlap file_browser root {rp!r}")
+                    realm_notes_dir = f"{eff_notes}/{realm['id']}"
+                    if paths_overlap(realm_notes_dir, rp):
+                        fail(f"notes_dir {realm_notes_dir!r} must not overlap file_browser root {rp!r}")
 
     return {
         "version": 1,
@@ -722,6 +768,7 @@ def validate_manifest(value: Any) -> dict[str, Any]:
             **({"file_upload_max_bytes": file_upload_max_bytes} if file_upload_max_bytes is not None else {}),
             **({"staging_root": staging_root} if staging_root is not None else {}),
             **({"review_root": review_root} if review_root is not None else {}),
+            **({"notes_root": notes_root} if notes_root is not None else {}),
             **({"agent_api": agent_api} if agent_api is not None else {}),
             **({"file_preview_url": file_preview_url} if file_preview_url is not None else {}),
             **({"usage_gauge_dir": usage_gauge_dir} if usage_gauge_dir is not None else {}),
@@ -797,6 +844,9 @@ def broker_unit(manifest: dict[str, Any], realm: dict[str, Any]) -> bytes:
     if realm.get("file_browser", {}).get("reviews") is True:
         review_root = manifest["front"].get("review_root", DEFAULT_REVIEW_ROOT)
         retention_controls += f"ReadWritePaths={review_root}/{realm_id}\n"
+    if realm.get("notes") is True:
+        notes_root = manifest["front"].get("notes_root", DEFAULT_NOTES_ROOT)
+        retention_controls += f"ReadWritePaths={notes_root}/{realm_id}\n"
     return f"""[Unit]
 Description=Persea Terminal {realm_id} tmux broker
 Before=persea-terminal-front.service
@@ -827,10 +877,14 @@ def front_unit(manifest: dict[str, Any], broker_units: list[str]) -> bytes:
         read_write_paths += f" {diagnostic_trace_dir}"
     if "agent_api" in manifest["front"]:
         read_write_paths += f" {DEFAULT_AGENT_SOCKET_DIR}"
-    inaccessible_line = ""
+    inaccessible_lines: list[str] = []
     if any(realm.get("file_browser", {}).get("reviews") is True for realm in manifest["realms"]):
         eff_review = manifest["front"].get("review_root", DEFAULT_REVIEW_ROOT)
-        inaccessible_line = f"InaccessiblePaths={eff_review}\n"
+        inaccessible_lines.append(f"InaccessiblePaths={eff_review}\n")
+    if any(realm.get("notes") is True for realm in manifest["realms"]):
+        eff_notes = manifest["front"].get("notes_root", DEFAULT_NOTES_ROOT)
+        inaccessible_lines.append(f"InaccessiblePaths={eff_notes}\n")
+    inaccessible_line = "".join(inaccessible_lines)
     # The state directory holds the alias store, whose startup invariant
     # requires the parent to have mode exactly 0700; image staging lives in
     # its own root (front.staging_root, default DEFAULT_IMAGE_STAGING_ROOT)
@@ -943,6 +997,11 @@ def rendered_files(manifest: dict[str, Any], raw: bytes, digest: str) -> dict[st
                 if "review_root" in manifest["front"]:
                     broker_config["review_root"] = review_root
                 broker_config["review_dir"] = f"{review_root}/{realm_id}"
+        if realm.get("notes") is True:
+            notes_root = manifest["front"].get("notes_root", DEFAULT_NOTES_ROOT)
+            if "notes_root" in manifest["front"]:
+                broker_config["notes_root"] = notes_root
+            broker_config["notes_dir"] = f"{notes_root}/{realm_id}"
         if realm["image_staging"]:
             staging_root = manifest["front"].get("staging_root", DEFAULT_IMAGE_STAGING_ROOT)
             # The override travels explicitly so the broker validates its
@@ -964,6 +1023,8 @@ def rendered_files(manifest: dict[str, Any], raw: bytes, digest: str) -> dict[st
             front_realm_entry["file_browser"] = True
             if realm["file_browser"].get("reviews") is True:
                 front_realm_entry["reviews"] = True
+        if realm.get("notes") is True:
+            front_realm_entry["notes"] = True
         front_realms.append(front_realm_entry)
         resolved_realms.append(
             {
@@ -1002,6 +1063,8 @@ def rendered_files(manifest: dict[str, Any], raw: bytes, digest: str) -> dict[st
         front_config["image_staging_root"] = manifest["front"]["staging_root"]
     if "review_root" in manifest["front"]:
         front_config["review_root"] = manifest["front"]["review_root"]
+    if "notes_root" in manifest["front"]:
+        front_config["notes_root"] = manifest["front"]["notes_root"]
     if "image_upload_max_bytes" in manifest["front"]:
         front_config["image_upload_max_bytes"] = manifest["front"]["image_upload_max_bytes"]
     if "file_upload_max_bytes" in manifest["front"]:

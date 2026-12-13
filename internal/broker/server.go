@@ -57,6 +57,7 @@ type Server struct {
 	images              *imageStager
 	files               *fileBrowser
 	reviews             *reviewStore
+	notes               *noteStore
 	ephemeral           *ephemeralManager
 	panes               *paneRegistry
 	birth               sessionBirthEffect
@@ -1893,13 +1894,21 @@ func serve(listener net.Listener, cfg config.Broker, effects PaneEffects) error 
 			return fmt.Errorf("review store: %w", err)
 		}
 	}
+	var notes *noteStore
+	if cfg.NotesDir != "" {
+		var err error
+		notes, err = newNoteStore(cfg.Realm, cfg.NotesDir, files)
+		if err != nil {
+			return fmt.Errorf("notes store: %w", err)
+		}
+	}
 	var ephem *ephemeralManager
 	if cfg.SessionCreate != nil && cfg.SessionCreate.Enabled && cfg.SessionCreate.EphemeralEnabled {
 		if ttl := cfg.SessionCreate.EffectiveEphemeralDetachedTTL(); ttl > 0 {
 			ephem = newEphemeralManager(ttl)
 		}
 	}
-	s := &Server{config: cfg, images: images, files: files, reviews: reviews, ephemeral: ephem}
+	s := &Server{config: cfg, images: images, files: files, reviews: reviews, notes: notes, ephemeral: ephem}
 	if images != nil {
 		reapStop := make(chan struct{})
 		defer close(reapStop)
@@ -2240,6 +2249,22 @@ func (s *Server) handleConn(conn net.Conn) {
 		case proto.ControlReviewMutate:
 			_ = conn.SetDeadline(time.Now().Add(reviewTransferTimeout))
 			s.reviewMutate(conn, writer, ctrl)
+			return
+		case proto.ControlNoteList:
+			_ = conn.SetDeadline(time.Now().Add(noteTransferTimeout))
+			s.noteList(writer)
+			return
+		case proto.ControlNoteGet:
+			_ = conn.SetDeadline(time.Now().Add(noteTransferTimeout))
+			s.noteGet(writer, ctrl)
+			return
+		case proto.ControlNotePut:
+			_ = conn.SetDeadline(time.Now().Add(noteTransferTimeout))
+			s.notePut(conn, writer, ctrl)
+			return
+		case proto.ControlNoteMutate:
+			_ = conn.SetDeadline(time.Now().Add(noteTransferTimeout))
+			s.noteMutate(conn, writer, ctrl)
 			return
 		case "history":
 			s.history(writer, ctrl)

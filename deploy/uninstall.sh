@@ -35,12 +35,24 @@ persea_remove_installed_units "$unit_root" "${current_units[@]}"
 rm -f -- "$install_root/current" "$install_root/previous"
 systemctl daemon-reload
 # Staged operator images are ephemeral content on a 6-hour TTL; unlike the
-# alias store they carry no identity worth preserving across an uninstall.
-# The root is the one the current release was rendered against.
+# alias store, reviews, and notes they carry no identity worth preserving
+# across an uninstall. Refuse removal if staging overlaps review or notes roots.
 staging_root=$(persea_path "$(persea_release_staging_root "$current_release")")
+review_root=$(persea_path "$(persea_release_review_root "$current_release")")
+notes_root=$(persea_path "$(persea_release_notes_root "$current_release")")
+python3 - "$staging_root" "$review_root" "$notes_root" <<'PY' || persea_die 'refusing uninstall staging removal overlapping preserved notes/reviews'
+import os, sys
+staging, review, notes = sys.argv[1], sys.argv[2], sys.argv[3]
+def overlap(a, b):
+    a, b = os.path.normpath(a), os.path.normpath(b)
+    return a == b or a.startswith(b + "/") or b.startswith(a + "/")
+for other, label in ((review, "review_root"), (notes, "notes_root")):
+    if overlap(staging, other) or overlap(os.path.realpath(staging), os.path.realpath(other)):
+        raise SystemExit(f"staging_root {staging} overlaps {label} {other}")
+PY
 staged_images_removed=0
 if [[ -d $staging_root && ! -L $staging_root ]]; then
   rm -rf -- "$staging_root"
   staged_images_removed=1
 fi
-printf 'RELEASES_PRESERVED=%s\nALIAS_STORE_PRESERVED=%s\nACTIVATION_EVIDENCE_PRESERVED=%s\nSTAGED_IMAGES_REMOVED=%s\n' "$install_root/releases" "$(persea_path "$PERSEA_STATE_ROOT/aliases.json")" "$(persea_path "$PERSEA_EVIDENCE_ROOT")" "$staged_images_removed"
+printf 'RELEASES_PRESERVED=%s\nALIAS_STORE_PRESERVED=%s\nACTIVATION_EVIDENCE_PRESERVED=%s\nNOTES_PRESERVED=%s\nSTAGED_IMAGES_REMOVED=%s\n' "$install_root/releases" "$(persea_path "$PERSEA_STATE_ROOT/aliases.json")" "$(persea_path "$PERSEA_EVIDENCE_ROOT")" "$notes_root" "$staged_images_removed"

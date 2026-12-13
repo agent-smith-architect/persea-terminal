@@ -67,20 +67,25 @@ PY
   unified_runtime_dirs+=("$runtime_dir")
 done
 # Broker ReadWritePaths coherence: verify the EXACT set of ReadWritePaths on
-# every broker unit for staging-only, reviews-only, both, and neither. A fresh
-# deploy is only sufficient when broker configs and units agree on every path,
-# and review_dir never overlaps any file_browser root.
+# every broker unit across all combinations of staging, reviews, and notes. A
+# fresh deploy is only sufficient when broker configs and units agree on every
+# path, and review_dir / notes_dir never overlap each other, staging, or any
+# file_browser root.
 release_staging_root=$(persea_release_staging_root "$release")
 release_review_root=$(persea_release_review_root "$release")
+release_notes_root=$(persea_release_notes_root "$release")
 for index in "${!PERSEA_REALM_IDS[@]}"; do
   realm_id=${PERSEA_REALM_IDS[index]}
   unit=${PERSEA_BROKER_UNITS[index]}
   config="$release/config/broker-$realm_id.json"
-  python3 - "$config" "$release/units/$unit" "$realm_id" "$release_staging_root" "$release_review_root" <<'PY' || persea_die "broker ReadWritePaths drift: $unit"
+  python3 - "$config" "$release/units/$unit" "$realm_id" "$release_staging_root" "$release_review_root" "$release_notes_root" "$release/config/front.json" <<'PY' || persea_die "broker ReadWritePaths drift: $unit"
 import json, os, sys
 cfg = json.load(open(sys.argv[1], encoding="utf-8"))
 unit_lines = open(sys.argv[2], encoding="utf-8").read().splitlines()
-realm_id, staging_root, review_root = sys.argv[3], sys.argv[4], sys.argv[5]
+realm_id, staging_root, review_root, notes_root = sys.argv[3], sys.argv[4], sys.argv[5], sys.argv[6]
+front_cfg = json.load(open(sys.argv[7], encoding="utf-8"))
+def overlap(a, b):
+    return a == b or a.startswith(b + "/") or b.startswith(a + "/")
 expected = []
 staging = cfg.get("image_staging_dir")
 if staging is not None:
@@ -96,27 +101,49 @@ if review_dir is not None:
         raise SystemExit("review_dir present without enabled file_browser.reviews")
     for root_entry in fb.get("roots") or []:
         rp = root_entry.get("path") or ""
-        if review_dir == rp or review_dir.startswith(rp + "/") or rp.startswith(review_dir + "/"):
+        if overlap(review_dir, rp):
             raise SystemExit("review_dir overlaps file_browser root")
     expected.append(review_dir)
+notes_dir = cfg.get("notes_dir")
+front_realm = next((r for r in front_cfg.get("realms") or [] if r.get("name") == realm_id), None)
+if notes_dir is not None:
+    if notes_dir != f"{notes_root}/{realm_id}":
+        raise SystemExit("notes_dir not derived from realm")
+    if front_realm is None or front_realm.get("notes") is not True:
+        raise SystemExit("notes_dir present without front realm notes=true")
+    if staging is not None and overlap(notes_dir, staging):
+        raise SystemExit("notes_dir overlaps image_staging_dir")
+    if review_dir is not None and overlap(notes_dir, review_dir):
+        raise SystemExit("notes_dir overlaps review_dir")
+    fb = cfg.get("file_browser") or {}
+    for root_entry in fb.get("roots") or []:
+        rp = root_entry.get("path") or ""
+        if overlap(notes_dir, rp):
+            raise SystemExit("notes_dir overlaps file_browser root")
+    expected.append(notes_dir)
+elif front_realm is not None and front_realm.get("notes") is True:
+    raise SystemExit("front realm notes=true without broker notes_dir")
 actual = [line[len("ReadWritePaths="):] for line in unit_lines if line.startswith("ReadWritePaths=")]
 if actual != expected:
     raise SystemExit(f"ReadWritePaths mismatch: actual={actual!r} expected={expected!r}")
 PY
 done
-# The front never touches staged files or review stores; brokers own them. The
-# front's state directory keeps the alias store's exact-0700 invariant regardless
-# of staging/reviews, and the front unit must carry no staging or review paths.
+# The front never touches staged files, review stores, or notes stores; brokers
+# own them. The front's state directory keeps the alias store's exact-0700
+# invariant regardless of staging/reviews/notes, and the front unit must carry
+# no staging, review, or notes ReadWritePaths.
 grep -Fxq 'StateDirectoryMode=0700' "$release/units/persea-terminal-front.service" ||
   persea_die 'front StateDirectoryMode must stay exactly 0700'
 ! grep -qF -- "$release_staging_root" "$release/units/persea-terminal-front.service" ||
   persea_die 'front unit must not reference the image staging root'
-python3 - "$release/units/persea-terminal-front.service" "$release_review_root" "$release"/config/broker-*.json <<'PY' || persea_die 'front unit violates review_root isolation'
+python3 - "$release/units/persea-terminal-front.service" "$release_review_root" "$release_notes_root" "$release"/config/broker-*.json <<'PY' || persea_die 'front unit violates review_root/notes_root isolation'
 import json, sys
 unit_lines = open(sys.argv[1], encoding="utf-8").read().splitlines()
 review_root = sys.argv[2]
-broker_cfgs = sys.argv[3:]
+notes_root = sys.argv[3]
+broker_cfgs = sys.argv[4:]
 any_reviews = any(bool(json.load(open(p, encoding="utf-8")).get("review_dir")) for p in broker_cfgs)
+any_notes = any(bool(json.load(open(p, encoding="utf-8")).get("notes_dir")) for p in broker_cfgs)
 def overlap(a, b):
     return a == b or a.startswith(b + "/") or b.startswith(a + "/")
 for line in unit_lines:
@@ -124,6 +151,8 @@ for line in unit_lines:
         for p in line[len("ReadWritePaths="):].split():
             if overlap(p, review_root):
                 raise SystemExit(f"front ReadWritePaths {p!r} overlaps review_root {review_root!r}")
+            if overlap(p, notes_root):
+                raise SystemExit(f"front ReadWritePaths {p!r} overlaps notes_root {notes_root!r}")
 inaccessible = [line[len("InaccessiblePaths="):] for line in unit_lines if line.startswith("InaccessiblePaths=")]
 if any_reviews:
     if review_root not in inaccessible:
@@ -131,10 +160,16 @@ if any_reviews:
 else:
     if any(overlap(p, review_root) for p in inaccessible):
         raise SystemExit("front unit unexpectedly references review_root when reviews are disabled")
+if any_notes:
+    if notes_root not in inaccessible:
+        raise SystemExit(f"front unit missing InaccessiblePaths={notes_root}")
+else:
+    if any(overlap(p, notes_root) for p in inaccessible):
+        raise SystemExit("front unit unexpectedly references notes_root when notes are disabled")
 PY
 # The preferences and snippet stores (optional in older releases) must sit
 # beside the alias store inside that same 0700 state directory.
-persea_verify_front_store_paths "$release" "$release_staging_root"
+persea_verify_front_store_paths "$release" "$release_staging_root" "$release_review_root" "$release_notes_root"
 if ((require_active && ${#unified_realm_indexes[@]} > 0)) && [[ $PERSEA_HERMETIC != 1 ]]; then
   persea_require_root
 fi

@@ -67,6 +67,7 @@ PERSEA_STATE_ROOT=/var/lib/persea-terminal
 PERSEA_EVIDENCE_ROOT=/var/lib/persea-terminal-deployments
 PERSEA_IMAGE_STAGING_ROOT_DEFAULT=/var/lib/persea-terminal-staging
 PERSEA_REVIEW_ROOT_DEFAULT=/var/lib/persea-terminal-reviews
+PERSEA_NOTES_ROOT_DEFAULT=/var/lib/persea-terminal-notes
 PERSEA_UNIT_ROOT=/etc/systemd/system
 PERSEA_PROBE_HELPER=libexec/probe-unix.py
 
@@ -308,6 +309,30 @@ print(root)
 PY
 }
 
+persea_release_notes_root() {
+  local release=$1
+  [[ -f $release/config/front.json ]] || persea_die "release front config missing: $release"
+  python3 - "$release/config/front.json" "$PERSEA_NOTES_ROOT_DEFAULT" "$release"/config/broker-*.json <<'PY'
+import json, os, sys
+front = json.load(open(sys.argv[1], encoding="utf-8"))
+root = front.get("notes_root")
+if not root:
+    parents = set()
+    for path in sys.argv[3:]:
+        if not os.path.isfile(path):
+            continue
+        notes_dir = json.load(open(path, encoding="utf-8")).get("notes_dir")
+        if notes_dir is not None:
+            parents.add(os.path.dirname(notes_dir))
+    if len(parents) > 1:
+        raise SystemExit("ambiguous notes root across broker configs")
+    root = parents.pop() if parents else sys.argv[2]
+if not root.startswith("/") or root == "/" or root.endswith("/"):
+    raise SystemExit("invalid notes root")
+print(root)
+PY
+}
+
 # The front's durable stores must all live in its 0700 state directory. The
 # alias store path is required; the other store paths were
 # added later and are optional in the front config, so a release rendered
@@ -317,17 +342,27 @@ PY
 # under the release's image staging root (broker-owned, outside the front's
 # confinement).
 persea_verify_front_store_paths() {
-  local release=$1 staging_root=$2
+  local release=$1 staging_root=$2 review_root=${3:-} notes_root=${4:-}
   [[ -f $release/config/front.json ]] || persea_die "release front config missing: $release"
-  python3 - "$release/config/front.json" "$staging_root" <<'PY' || persea_die 'front store paths are incoherent'
+  python3 - "$release/config/front.json" "$staging_root" "$review_root" "$notes_root" <<'PY' || persea_die 'front store paths are incoherent'
 import json, os, sys
 front = json.load(open(sys.argv[1], encoding="utf-8"))
 staging_root = sys.argv[2]
+review_root = sys.argv[3]
+notes_root = sys.argv[4]
 alias = front.get("alias_store_path")
 if not isinstance(alias, str) or not alias.startswith("/") or os.path.normpath(alias) != alias:
     raise SystemExit("alias_store_path is not a clean absolute path")
 home = os.path.dirname(alias)
 seen = {alias}
+broker_roots = [(staging_root, "image staging root")]
+if review_root:
+    broker_roots.append((review_root, "review root"))
+if notes_root:
+    broker_roots.append((notes_root, "notes root"))
+for root, label in broker_roots:
+    if alias == root or alias.startswith(root + "/") or root.startswith(home + "/"):
+        raise SystemExit(f"alias_store_path overlaps {label}")
 for key in ("preferences_store_path", "snippet_store_path", "workspace_store_path", "keyboard_preferences_store_path"):
     value = front.get(key)
     if value is None:
@@ -338,8 +373,9 @@ for key in ("preferences_store_path", "snippet_store_path", "workspace_store_pat
         raise SystemExit(f"{key} is not a sibling of the alias store")
     if value in seen:
         raise SystemExit(f"{key} reuses another store file")
-    if value == staging_root or value.startswith(staging_root + "/"):
-        raise SystemExit(f"{key} lives under the image staging root")
+    for root, label in broker_roots:
+        if value == root or value.startswith(root + "/"):
+            raise SystemExit(f"{key} lives under the {label}")
     seen.add(value)
 PY
 }
