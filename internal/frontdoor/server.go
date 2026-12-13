@@ -83,7 +83,7 @@ const BrokerWriteTimeout = 2 * time.Second
 // shell: a manifest and three icons, all REGULAR files in the release, all
 // hash-covered by the release MANIFEST. A release is judged by its own
 // binary, so an older release keeps its own (shorter) list.
-var requiredBundleFiles = []string{"index.html", "app.js", "liveness-worker.js", "syntax-worker.js", "app.css", "xterm.css", "manifest.webmanifest", "icon-192.png", "icon-512.png", "apple-touch-icon.png"}
+var requiredBundleFiles = []string{"index.html", "app.js", "liveness-worker.js", "syntax-worker.js", "mermaid-worker.js", "app.css", "xterm.css", "manifest.webmanifest", "icon-192.png", "icon-512.png", "apple-touch-icon.png"}
 
 // Go has no built-in media type for .webmanifest, and an unmapped extension is
 // content-sniffed — a JSON manifest would be served as text/plain. Registering
@@ -100,7 +100,7 @@ func init() {
 }
 
 const styleNoncePlaceholder = "__PERSEA_STYLE_NONCE__"
-const baseContentSecurityPolicy = "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
+const baseContentSecurityPolicy = "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' blob:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
 
 type Server struct {
 	cfg                     config.Front

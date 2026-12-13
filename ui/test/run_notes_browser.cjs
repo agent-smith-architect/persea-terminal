@@ -135,7 +135,7 @@ async function main() {
     const editor = page.locator(".persea-notes__editor");
     await editor.fill("# Architecture\n\nFirst line");
     await page.waitForTimeout(150);
-    await editor.fill("# Architecture\n\nFirst line\nSecond line\n<script>window.__xss=1</script>");
+    await editor.fill("# Architecture\n\nFirst line\nSecond line\n<script>window.__xss=1</script>\n\n```mermaid\ngraph TD\n  N1[Notes] --> N2[Mermaid]\n```");
     // Blur triggers immediate save (1 single PUT, not 2!).
     await editor.blur();
     await page.waitForFunction(() => document.querySelector(".persea-notes__status")?.textContent === "Saved");
@@ -154,17 +154,26 @@ async function main() {
     await page.waitForFunction(() => document.querySelector('.persea-notes__tab[data-active="true"] .persea-notes__tab-label')?.textContent === "Sprint Design");
     assert.equal((await page.textContent(".persea-notes__path"))?.trim(), newNotePath, "rename preserves path");
 
-    // 4. Preview renders Markdown safely with <script> inert as text.
+    // 4. Preview renders Markdown safely with <script> inert as text AND renders Mermaid diagrams via blob: img!
     await page.click(".persea-notes__preview-toggle");
     await page.waitForSelector(".persea-notes__preview:not([hidden])");
-    const previewHtmlCheck = await page.evaluate(() => ({
-      h1: document.querySelector(".persea-notes__preview h1")?.textContent,
-      scriptCount: document.querySelectorAll(".persea-notes__preview script").length,
-      xss: Boolean(window.__xss),
-    }));
+    await page.waitForSelector(".persea-notes__preview .persea-mermaid .persea-mermaid__img", { timeout: 15_000 });
+    const previewHtmlCheck = await page.evaluate(async () => {
+      const img = document.querySelector(".persea-notes__preview .persea-mermaid__img");
+      if (img && !img.complete) {
+        await new Promise((res) => { img.onload = res; img.onerror = res; });
+      }
+      return {
+        h1: document.querySelector(".persea-notes__preview h1")?.textContent,
+        scriptCount: document.querySelectorAll(".persea-notes__preview script").length,
+        xss: Boolean(window.__xss),
+        mermaidOk: Boolean(img && img.src.startsWith("blob:") && img.complete && img.naturalWidth > 0 && img.naturalHeight > 0),
+      };
+    });
     assert.equal(previewHtmlCheck.h1, "Architecture");
     assert.equal(previewHtmlCheck.scriptCount, 0);
     assert.equal(previewHtmlCheck.xss, false);
+    assert.equal(previewHtmlCheck.mermaidOk, true, "Notes Preview must render Mermaid diagram via blob: img");
     await page.click(".persea-notes__preview-toggle");
 
     // 5. Strict append-only merge when agent appends to disk while user appends locally.

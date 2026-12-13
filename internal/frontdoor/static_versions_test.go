@@ -34,15 +34,17 @@ func TestStaticAssetsAreCachedOnlyUnderTheirContentVersion(t *testing.T) {
 	script := []byte("console.log('release');")
 	worker := []byte("self.onmessage=()=>{};")
 	syntaxWorker := []byte("self.onmessage=()=>postMessage({ok:false});")
+	mermaidWorker := []byte("self.onmessage=()=>postMessage({id:1,ok:false});")
 	style := []byte("body{color:red}")
 	xterm := []byte(".xterm{}")
 	files := map[string][]byte{
 		"app.js":             script, "app.js.gz": gzipped(t, script),
 		"liveness-worker.js": worker, "liveness-worker.js.gz": gzipped(t, worker),
 		"syntax-worker.js":   syntaxWorker, "syntax-worker.js.gz": gzipped(t, syntaxWorker),
+		"mermaid-worker.js":  mermaidWorker, "mermaid-worker.js.gz": gzipped(t, mermaidWorker),
 		"app.css":            style,
 		"xterm.css":          xterm, "xterm.css.gz": gzipped(t, []byte(".other{}")),
-		"index.html":         []byte(`<meta content="__PERSEA_STYLE_NONCE__"><meta name="persea-liveness-worker" content="/liveness-worker.js"><meta name="persea-syntax-worker" content="/syntax-worker.js"><link href="/xterm.css"><link href="/app.css"><script src="/app.js"></script>`),
+		"index.html":         []byte(`<meta content="__PERSEA_STYLE_NONCE__"><meta name="persea-liveness-worker" content="/liveness-worker.js"><meta name="persea-syntax-worker" content="/syntax-worker.js"><meta name="persea-mermaid-worker" content="/mermaid-worker.js"><link href="/xterm.css"><link href="/app.css"><script src="/app.js"></script>`),
 	}
 	for name, data := range files {
 		if err := os.WriteFile(filepath.Join(dir, name), data, 0o600); err != nil {
@@ -66,7 +68,7 @@ func TestStaticAssetsAreCachedOnlyUnderTheirContentVersion(t *testing.T) {
 	if document.Code != http.StatusOK || document.Header().Get("Cache-Control") != "no-store" {
 		t.Fatalf("document status=%d headers=%v", document.Code, document.Header())
 	}
-	if !strings.Contains(html, `"/app.js?v=`+contentVersion(script)+`"`) || !strings.Contains(html, `"/liveness-worker.js?v=`+contentVersion(worker)+`"`) || !strings.Contains(html, `"/syntax-worker.js?v=`+contentVersion(syntaxWorker)+`"`) || !strings.Contains(html, `"/app.css?v=`+contentVersion(style)+`"`) {
+	if !strings.Contains(html, `"/app.js?v=`+contentVersion(script)+`"`) || !strings.Contains(html, `"/liveness-worker.js?v=`+contentVersion(worker)+`"`) || !strings.Contains(html, `"/syntax-worker.js?v=`+contentVersion(syntaxWorker)+`"`) || !strings.Contains(html, `"/mermaid-worker.js?v=`+contentVersion(mermaidWorker)+`"`) || !strings.Contains(html, `"/app.css?v=`+contentVersion(style)+`"`) {
 		t.Fatalf("document does not name its assets by content: %s", html)
 	}
 	if !strings.Contains(html, `href="/xterm.css"`) {
@@ -95,6 +97,10 @@ func TestStaticAssetsAreCachedOnlyUnderTheirContentVersion(t *testing.T) {
 	cachedSyntaxWorker := ergoRequest(t, s, http.MethodGet, "http://localhost/syntax-worker.js?v="+contentVersion(syntaxWorker), "", nil, withoutCookie)
 	if cachedSyntaxWorker.Code != http.StatusOK || cachedSyntaxWorker.Header().Get("Cache-Control") != immutableAssetCacheControl || cachedSyntaxWorker.Header().Get("Content-Encoding") != "gzip" || cachedSyntaxWorker.Header().Get("Content-Type") != "text/javascript; charset=utf-8" {
 		t.Fatalf("versioned syntax worker asset status=%d headers=%v", cachedSyntaxWorker.Code, cachedSyntaxWorker.Header())
+	}
+	cachedMermaidWorker := ergoRequest(t, s, http.MethodGet, "http://localhost/mermaid-worker.js?v="+contentVersion(mermaidWorker), "", nil, withoutCookie)
+	if cachedMermaidWorker.Code != http.StatusOK || cachedMermaidWorker.Header().Get("Cache-Control") != immutableAssetCacheControl || cachedMermaidWorker.Header().Get("Content-Encoding") != "gzip" || cachedMermaidWorker.Header().Get("Content-Type") != "text/javascript; charset=utf-8" {
+		t.Fatalf("versioned mermaid worker asset status=%d headers=%v", cachedMermaidWorker.Code, cachedMermaidWorker.Header())
 	}
 
 	for _, target := range []string{"/app.js", "/app.js?v=" + strings.Repeat("0", 32), "/app.js?v=" + contentVersion(script) + "&x=1", "/xterm.css?v=" + contentVersion(xterm)} {

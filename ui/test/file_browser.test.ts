@@ -32,6 +32,12 @@ import {
 } from "../src/syntax_highlight";
 import { resolveSyntaxWorkerURL } from "../src/syntax_worker_client";
 import {
+  isSafeRenderedMermaidSvg,
+  MermaidPreviewClient,
+  resolveMermaidPalette,
+  resolveMermaidWorkerURL,
+} from "../src/mermaid_preview";
+import {
   extractRawSourceSpan,
   formatAgentHandoffMarkdown,
   formatDiskStateBadge,
@@ -493,6 +499,16 @@ assertEqual(resolveSyntaxWorkerURL("https://evil.example/syntax-worker.js", "htt
 assertEqual(resolveSyntaxWorkerURL("/other.js", "https://terminal.example/file"), undefined);
 assertEqual(resolveSyntaxWorkerURL("", "https://terminal.example/file"), undefined);
 
+// 7b. Mermaid worker URL guard, fail-closed SVG check without DOMParser, & single-flight worker lifecycle
+assertEqual(resolveMermaidWorkerURL("/mermaid-worker.js?v=xyz", "https://terminal.example/file"), "/mermaid-worker.js?v=xyz");
+assertEqual(resolveMermaidWorkerURL("https://evil.example/mermaid-worker.js", "https://terminal.example/file"), undefined);
+assertEqual(resolveMermaidWorkerURL("/syntax-worker.js", "https://terminal.example/file"), undefined);
+// Fail-closed in Node where DOMParser is absent (browser DOMParser structural matrix runs in run_file_browser.cjs).
+assertEqual(isSafeRenderedMermaidSvg('<svg xmlns="http://www.w3.org/2000/svg"></svg>'), false);
+assertEqual(resolveMermaidPalette({ body: { dataset: { wsTheme: "rose-pine-dawn" } } } as unknown as Document).bg, "#faf4ed");
+assertEqual(resolveMermaidPalette({ body: { dataset: { perseaTheme: "rose-pine-dawn" } } } as unknown as Document).bg, "#faf4ed");
+assertEqual(resolveMermaidPalette({ body: { dataset: { wsTheme: "default", perseaTheme: "rose-pine-dawn" } } } as unknown as Document).bg, "#faf4ed");
+
 // 8. Host Review v2: UTF-8 exact byte-span mapping, SHA-256, disk state badges & handoff Markdown
 async function runAsyncReviewV2Tests(): Promise<void> {
   // Verify SHA-256 against known OpenSSL digests for empty string and UTF-8 multibyte text ("héllo").
@@ -589,6 +605,60 @@ async function runAsyncReviewV2Tests(): Promise<void> {
   assertOk(bomRes, "expected BOM-shifted span");
   assertEqual(bomRes!.span.start_byte, 3);
   assertEqual(bomRes!.span.end_byte, 8);
+
+  // Regression (Mermaid P1/P2): worker crash/timeout/dispose settles ALL queued jobs,
+  // dispatches single-flight one job at a time, and drops aborted queued jobs before postMessage!
+  {
+    const palette = resolveMermaidPalette(undefined);
+    let spawned = 0;
+    const postedIds: number[] = [];
+    const client = new MermaidPreviewClient({
+      win: {} as Window,
+      coldBootTimeoutMs: 60,
+      jobTimeoutMs: 60,
+      idleShutdownMs: 60_000,
+      svgValidator: () => true,
+      workerFactory: () => {
+        spawned += 1;
+        const workerNum = spawned;
+        const fake: {
+          onmessage: ((ev: MessageEvent) => void) | null;
+          onerror: ((ev: Event) => void) | null;
+          postMessage: (msg: { id: number; source: string }) => void;
+          terminate: () => void;
+        } = {
+          onmessage: null,
+          onerror: null,
+          postMessage(msg) {
+            postedIds.push(msg.id);
+            if (workerNum === 1) {
+              // Hang job 1 until timeout triggers resetWorker(false)
+              return;
+            }
+            setTimeout(() => {
+              fake.onmessage?.({ data: { id: msg.id, ok: true, svg: `<svg data-id="${msg.id}"></svg>` } } as MessageEvent);
+            }, 5);
+          },
+          terminate() { /* noop */ },
+        };
+        return fake as unknown as Worker;
+      },
+    });
+    const ac = new AbortController();
+    const p1 = client.renderSvg("graph TD\n  A-->B", palette);
+    const p2 = client.renderSvg("graph TD\n  C-->D", palette, ac.signal);
+    const p3 = client.renderSvg("graph TD\n  E-->F", palette);
+    // Single-flight: only job 1 should have been posted while active.
+    assertEqual(postedIds.length, 1, "single-flight queue must dispatch only one job at a time");
+    // Abort queued job 2 before worker 1 times out -> never sent to worker!
+    ac.abort();
+    const [r1, r2, r3] = await Promise.all([p1, p2, p3]);
+    assertEqual(r1.ok, false, "hung job 1 must settle with timeout");
+    assertEqual(r2.ok, false, "aborted queued job 2 must settle as aborted");
+    assertEqual(r3.ok, true, "queued job 3 must succeed on respawned worker after job 1 timeout");
+    assertEqual(postedIds.length, 2, "aborted queued job 2 must never be posted to worker");
+    client.dispose();
+  }
 }
 
 void runAsyncReviewV2Tests().then(() => {
