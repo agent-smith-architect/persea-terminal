@@ -2855,6 +2855,14 @@ export class QuickShellDrawer {
       claimFocusOnCommit: () => {
         if (!this.openState || this.keepOpen || this.scrapConfirmOpen) return false;
         if (this.activeId !== shell.draftScope) return false;
+        const activeEl = this.win.document.activeElement;
+        if (
+          activeEl instanceof Node
+          && (this.tablistEl.contains(activeEl) || this.realmMenuEl.contains(activeEl) || this.layoutMenuEl.contains(activeEl))
+        ) {
+          this.pendingInitialFocus = false;
+          return false;
+        }
         if (this.containsFocus()) {
           this.pendingInitialFocus = false;
           return true;
