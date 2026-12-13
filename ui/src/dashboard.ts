@@ -459,9 +459,38 @@ type SessionView = Readonly<{ el: HTMLElement; session: Pick<DashboardSession, "
 type ServerView = Readonly<{ el: HTMLElement; body: HTMLElement; toggle: HTMLButtonElement; pager: PagerView; key: string; label: string; hasError: boolean; sessions: readonly SessionView[] }>;
 type RealmView = Readonly<{ el: HTMLElement; hasError: boolean; servers: readonly ServerView[] }>;
 
+export type WorkspaceSwitchOutcome = "switched" | "current" | "blocked" | "conflict";
+
+export type DashboardHost =
+  | Readonly<{ kind: "page" }>
+  | Readonly<{
+      kind: "overlay";
+      workspaceAPI: WorkspaceAPI;
+      preferences: OperatorPreferencesService;
+      snippets: SnippetService;
+      readInventory: (force?: boolean) => Promise<DashboardInventory>;
+      activeWorkspaceId: () => string | undefined;
+      activeWorkspaceName: () => string | undefined;
+      activeWorkspaceSaveLabel: () => string | undefined;
+      activeSessionScopes: () => ReadonlySet<string>;
+      canAddSessionPane: (session: DashboardSession) => boolean;
+      onClose: () => void;
+      onOpenWorkspace: (record: WorkspaceRecord) => Promise<WorkspaceSwitchOutcome>;
+      onEditActiveWorkspace: () => void;
+      onFocusActiveSession: (session: DashboardSession) => boolean;
+      onAddSessionPane: (session: DashboardSession) => boolean;
+      onWorkspacesMutated?: (records: readonly WorkspaceRecord[]) => void;
+    }>;
+
 export class Dashboard {
+  private readonly host: DashboardHost;
   private readonly cleanup: Array<() => void> = [];
   private destroyed = false;
+  private suspended = false;
+  private readonly previewVisibilityControls = new Set<Readonly<{ suspend: () => void; resume: () => void }>>();
+  private overlayWorkspaceBadge?: HTMLElement;
+  private overlaySaveBadge?: HTMLElement;
+  private workspacesLoaded = false;
   private workspaceSerial = 0;
   private lastUpdated?: number;
   private refreshPending = false;
@@ -579,38 +608,82 @@ export class Dashboard {
   // An injected fetch (a test) reaches every client. Otherwise each client
   // keeps its own default request budget: an image transfer gets longer than
   // a small read, and appearance preferences shorter.
-  constructor(private readonly root: HTMLElement, injected?: FetchLike, preferences?: OperatorPreferencesService) {
+  constructor(
+    private readonly root: HTMLElement,
+    injected?: FetchLike,
+    preferences?: OperatorPreferencesService,
+    host: DashboardHost = { kind: "page" },
+  ) {
+    this.host = host;
     const fetch = injected && ((input: string, init: RequestInit) => injected(input, init));
     this.fetcher = injected ?? boundedFetch;
-    this.workspaceAPI = new WorkspaceAPI(injected);
+    this.workspaceAPI = host.kind === "overlay" ? host.workspaceAPI : new WorkspaceAPI(injected);
     this.favorites = new DashboardFavorites(fetch);
-    this.preferences = preferences ?? new OperatorPreferencesService({ fetch });
+    this.preferences = host.kind === "overlay" ? host.preferences : (preferences ?? new OperatorPreferencesService({ fetch }));
     this.clipboard = new ClipboardPanel({
-      text: new SnippetService({ fetch, origin: deviceOrigin(window) }),
+      text: host.kind === "overlay" ? host.snippets : new SnippetService({ fetch, origin: deviceOrigin(window) }),
       images: new ClipboardImages({ fetch, origin: deviceOrigin(window) }),
       preferences: new ClipboardPreferencesService({ fetch }),
     });
   }
   mount(): void {
-    document.body.classList.add("dashboard-mode"); const header = element("header", "dashboard-header"); const titles = element("div"); titles.append(element("p", "dashboard-eyebrow", "PERSEA TERMINAL"), element("h1", undefined, "Sessions"));
+    this.mountContent();
+    if (this.host.kind === "page") {
+      this.installPageLifecycle();
+    } else {
+      void this.loadDefaultPreference();
+      void this.refresh("initial");
+    }
+  }
+  private mountContent(): void {
+    const isOverlay = this.host.kind === "overlay";
+    if (!isOverlay) document.body.classList.add("dashboard-mode");
+    const header = element("header", "dashboard-header"); const titles = element("div");
+    if (isOverlay) {
+      const eyebrowRow = element("div", "dashboard-overlay-context");
+      const wsBadge = element("span", "dashboard-overlay-workspace");
+      const saveBadge = element("span", "dashboard-overlay-save");
+      saveBadge.setAttribute("role", "status");
+      saveBadge.setAttribute("aria-live", "polite");
+      saveBadge.hidden = true;
+      this.overlayWorkspaceBadge = wsBadge;
+      this.overlaySaveBadge = saveBadge;
+      eyebrowRow.append(element("p", "dashboard-eyebrow", "PERSEA TERMINAL"), wsBadge, saveBadge);
+      titles.append(eyebrowRow, element("h1", undefined, "Sessions"));
+      this.updateOverlayHeaderContext();
+    } else {
+      titles.append(element("p", "dashboard-eyebrow", "PERSEA TERMINAL"), element("h1", undefined, "Sessions"));
+    }
     this.refreshButton.type = "button"; this.refreshButton.title = "Refresh sessions"; this.refreshButton.setAttribute("aria-label", "Refresh sessions"); this.refreshButton.addEventListener("click", () => void this.refresh("manual"));
     this.workspaceRefresh.type = "button"; this.workspaceRefresh.setAttribute("aria-label", "Refresh workspaces"); this.workspaceRefresh.addEventListener("click", () => void this.refresh("manual"));
     const clipboard = element("button", "dashboard-clipboard"); clipboard.type = "button"; clipboard.setAttribute("aria-label", "Open shared clipboard"); clipboard.append(clipboardIcon("clipboard"), element("span", undefined, "Clipboard")); clipboard.addEventListener("click", () => this.clipboard.open(clipboard));
     const headerActions = element("div", "dashboard-header-actions");
     const caps = readDocumentCapabilities(document);
     let usageGauge: UsageGaugeWidget | undefined;
-    if (caps.usageGauge) {
+    if (!isOverlay && caps.usageGauge) {
       usageGauge = new UsageGaugeWidget({ variant: "dashboard", win: window, fetch: this.fetcher });
       headerActions.append(usageGauge.element);
       this.cleanup.push(() => usageGauge!.dispose());
     }
-    if (caps.fileBrowserRealms.length > 0) {
+    if (!isOverlay && caps.fileBrowserRealms.length > 0) {
       const filesLink = element("a", "action dashboard-files-link", "Files");
       filesLink.href = `/file?realm=${encodeURIComponent(caps.fileBrowserRealms[0]!)}`;
       filesLink.setAttribute("aria-label", "Browse files");
       headerActions.append(filesLink);
     }
     headerActions.append(this.newSession, clipboard);
+    if (isOverlay) {
+      const fullPageLink = element("a", "action dashboard-overlay-full-link", "Full page ↗");
+      fullPageLink.href = "/";
+      fullPageLink.title = "Open full standalone Dashboard";
+      fullPageLink.setAttribute("aria-label", "Open full standalone Dashboard");
+      const closeOverlay = element("button", "dashboard-icon-button dashboard-overlay-close", "×");
+      closeOverlay.type = "button";
+      closeOverlay.title = "Close dashboard overlay (Esc)";
+      closeOverlay.setAttribute("aria-label", "Close dashboard overlay");
+      closeOverlay.addEventListener("click", () => { if (this.host.kind === "overlay") this.host.onClose(); });
+      headerActions.append(fullPageLink, closeOverlay);
+    }
     header.append(titles, headerActions);
     try { this.collapsedGroups = readCollapsedGroups(window.localStorage); } catch { /* collapse is only a device hint */ }
     this.readDeviceHints();
@@ -670,7 +743,14 @@ export class Dashboard {
       }
     });
     search.append(this.searchInput, clear, this.refreshButton);
-    this.status.setAttribute("role", "status"); this.status.setAttribute("aria-live", "polite"); this.workspacePanel.setAttribute("aria-label", "Workspaces"); this.root.className = "dashboard"; this.root.setAttribute("aria-label", "Persea Terminal dashboard");
+    this.status.setAttribute("role", "status"); this.status.setAttribute("aria-live", "polite"); this.workspacePanel.setAttribute("aria-label", "Workspaces");
+    if (isOverlay) {
+      this.root.classList.add("dashboard", "dashboard--overlay");
+      this.root.setAttribute("aria-label", "Persea Terminal dashboard overlay");
+    } else {
+      this.root.className = "dashboard";
+      this.root.setAttribute("aria-label", "Persea Terminal dashboard");
+    }
     this.landing.setAttribute("aria-label", "Recent and default sessions");
     const recentHeading = element("div", "dashboard-recent-heading");
     const recentTitleGroup = element("div", "dashboard-recent-title");
@@ -734,10 +814,11 @@ export class Dashboard {
     };
     window.addEventListener("storage", onStorage); this.cleanup.push(() => window.removeEventListener("storage", onStorage));
     const onKeydown = (event: KeyboardEvent): void => {
-      if (!event.isTrusted || this.destroyed || event.defaultPrevented) return;
+      if (!event.isTrusted || this.destroyed || this.suspended || event.defaultPrevented) return;
       if (document.querySelector("dialog[open]")) return;
       if (usageGauge?.isOpen()) return;
       if (event.key === "Escape" && !this.creationPanel.hidden) {
+        if (this.host.kind === "overlay") return;
         event.preventDefault(); closeCreate.click(); return;
       }
       if (event.key === "/" && !event.ctrlKey && !event.metaKey && !event.altKey && !this.sessionsPanel.hidden) {
@@ -784,12 +865,115 @@ export class Dashboard {
       if (snapshot.message === "" && snapshot.pending.length === 0) this.favoriteCardErrors.clear();
       if (this.inventory) preserveFocus(() => this.render(this.inventory!));
     }));
+  }
+  private installPageLifecycle(): void {
     this.cleanup.push(installTapFeedback(document));
     // Device memory and the operator's default are read before any render;
     // neither is authority, and neither can act on its own.
     this.landingFocusPending = new URLSearchParams(window.location.search).get("resume") === "1";
     void this.loadDefaultPreference();
     window.addEventListener("pageshow", this.onPageShow); window.addEventListener("hashchange", this.handleFragmentTransition); document.addEventListener("visibilitychange", this.onVisibility); window.addEventListener("online", this.onOnline); this.periodic = window.setInterval(() => { if (document.visibilityState === "visible") void this.refresh("background"); }, 60_000); void this.refresh("initial");
+  }
+  private updateOverlayHeaderContext(): void {
+    if (this.host.kind !== "overlay") return;
+    if (this.overlayWorkspaceBadge) {
+      const wsName = this.host.activeWorkspaceName();
+      assignText(this.overlayWorkspaceBadge, wsName ? `Workspace · ${wsName}` : "Workspace");
+    }
+    if (this.overlaySaveBadge) {
+      const saveLabel = this.host.activeWorkspaceSaveLabel() ?? "";
+      assignText(this.overlaySaveBadge, saveLabel);
+      this.overlaySaveBadge.hidden = saveLabel === "";
+    }
+  }
+  /** Suspends background observers and retry timers while the overlay is hidden. */
+  suspend(): void {
+    if (this.destroyed || this.suspended) return;
+    this.suspended = true;
+    window.clearTimeout(this.refreshRetry);
+    this.refreshRetry = undefined;
+    for (const control of this.previewVisibilityControls) control.suspend();
+  }
+  /** Resumes the mounted overlay, preserving tab/search/scroll state and refreshing cleanly. */
+  resume(): void {
+    if (this.destroyed) return;
+    this.suspended = false;
+    this.syncScrollbackPreference();
+    this.syncOverlayContext();
+    for (const control of this.previewVisibilityControls) control.resume();
+    void this.refresh("return");
+  }
+  /** Synchronizes overlay badges and in-place row/workspace actions with the live workspace. */
+  syncOverlayContext(): void {
+    if (this.destroyed || this.host.kind !== "overlay") return;
+    this.updateOverlayHeaderContext();
+    for (const rows of [this.sessionNodes, this.recentNodes]) {
+      for (const row of rows.values()) row.update(row.current());
+    }
+    this.syncOverlayWorkspaceCards();
+  }
+  private syncOverlayWorkspaceCards(): void {
+    if (this.host.kind !== "overlay") return;
+    const activeId = this.host.activeWorkspaceId();
+    for (const { record, el } of this.workspaceNodes.values()) {
+      const isActive = activeId !== undefined && record.workspaceId === activeId;
+      if (isActive) el.dataset.wsActiveInOverlay = "true";
+      else delete el.dataset.wsActiveInOverlay;
+      const badge = el.querySelector<HTMLElement>(".workspace-panel__active-badge");
+      if (badge) badge.hidden = !isActive;
+      const editLive = el.querySelector<HTMLButtonElement>(".workspace-panel__edit-live");
+      if (editLive) editLive.hidden = !isActive;
+      const manage = el.querySelector<HTMLElement>(".workspace-panel__manage");
+      if (manage) manage.hidden = isActive;
+    }
+  }
+  /** Focuses the primary interactive control when the overlay opens. */
+  focusOverlayEntry(): void {
+    if (this.destroyed) return;
+    if (!this.sessionsPanel.hidden && this.searchInput.isConnected) {
+      this.searchInput.focus({ preventScroll: true });
+      return;
+    }
+    const navCurrent = this.root.querySelector<HTMLButtonElement>('.dashboard-navigation button[aria-current="page"]');
+    (navCurrent ?? this.root.querySelector<HTMLElement>(".dashboard-overlay-close"))?.focus({ preventScroll: true });
+  }
+  /**
+   * Unwinds inner dashboard UI state on Escape before closing the overlay.
+   * Returns true if Escape was consumed internally (keeping the overlay open),
+   * or false if the overlay itself may close (unless a modal dialog is open).
+   */
+  handleOverlayEscape(): boolean {
+    if (this.destroyed) return false;
+    if (document.querySelector("dialog[open]")) return true;
+    if (!this.creationPanel.hidden) {
+      this.creationPanel.hidden = true;
+      this.newSession.setAttribute("aria-expanded", "false");
+      this.creationPanel.querySelector(".session-create-open")?.replaceChildren();
+      this.newSession.focus({ preventScroll: true });
+      return true;
+    }
+    if (this.searchInput.value !== "" || this.keyboardActiveCardId !== undefined) {
+      this.keyboardActiveCardId = undefined;
+      this.searchInput.value = "";
+      this.filterQuery = "";
+      this.serverPages.clear();
+      this.applyPresentation();
+      this.searchInput.focus({ preventScroll: true });
+      return true;
+    }
+    const openConfirmation = this.workspacePanel.querySelector<HTMLElement>(".workspace-panel__confirmation:not([hidden])");
+    if (openConfirmation) {
+      const cancelBtn = openConfirmation.querySelector<HTMLButtonElement>("button:not(.workspace-panel__delete)");
+      cancelBtn?.click();
+      return true;
+    }
+    const openManage = this.workspacePanel.querySelector<HTMLDetailsElement>("details.workspace-panel__manage[open]");
+    if (openManage) {
+      openManage.open = false;
+      openManage.querySelector<HTMLElement>("summary")?.focus({ preventScroll: true });
+      return true;
+    }
+    return false;
   }
   // the appearance preferences (theme, terminal font, composer text,
   // terminal position) are operator-wide, so they get a dashboard card. It is
@@ -998,7 +1182,11 @@ export class Dashboard {
     // (shared-landing-inventory); another tab's save reaches the card through the `storage`
     // signal, which triggers one authoritative server read — a
     // storage event never fires in the document that wrote it.
-    void service.load().then(() => { if (!this.destroyed) this.cleanup.push(service.watchExternalChanges({ refetchOnForeground: false })); });
+    if (this.host.kind === "overlay") {
+      if (service.snapshot().status === "loading") void service.load();
+    } else {
+      void service.load().then(() => { if (!this.destroyed) this.cleanup.push(service.watchExternalChanges({ refetchOnForeground: false })); });
+    }
     return card;
   }
   // Exactly one preferences read per page, at mount. The default session is an
@@ -1006,33 +1194,39 @@ export class Dashboard {
   // focus, visibility, or orientation, and a failure simply means no default
   // card.
   private async loadDefaultPreference(): Promise<void> {
-    await this.preferences.load();
+    if (this.host.kind !== "overlay" || this.preferences.snapshot().status === "loading") {
+      await this.preferences.load();
+    }
     if (this.destroyed) return;
     const snapshot = this.preferences.snapshot();
     // An unavailable record offers no default; the list is unaffected.
     this.defaultPreference = snapshot.status === "ready" ? snapshot.preferences.defaultSession ?? undefined : undefined;
     this.renderLanding();
   }
-  destroy(): void { this.destroyed = true; this.requestSerial += 1; this.workspaceSerial += 1; window.removeEventListener("pageshow", this.onPageShow); document.removeEventListener("visibilitychange", this.onVisibility); window.removeEventListener("online", this.onOnline); window.removeEventListener("hashchange", this.handleFragmentTransition); if (this.periodic !== undefined) window.clearInterval(this.periodic); window.clearTimeout(this.refreshRetry); for (const dispose of this.cleanup.splice(0)) dispose(); for (const rows of [this.sessionNodes, this.recentNodes]) { for (const row of rows.values()) row.dispose(); rows.clear(); } this.clipboard.dispose(); this.favorites.dispose(); }
+  destroy(): void { this.destroyed = true; this.suspended = true; this.requestSerial += 1; this.workspaceSerial += 1; window.removeEventListener("pageshow", this.onPageShow); document.removeEventListener("visibilitychange", this.onVisibility); window.removeEventListener("online", this.onOnline); window.removeEventListener("hashchange", this.handleFragmentTransition); if (this.periodic !== undefined) window.clearInterval(this.periodic); window.clearTimeout(this.refreshRetry); this.previewVisibilityControls.clear(); for (const dispose of this.cleanup.splice(0)) dispose(); for (const rows of [this.sessionNodes, this.recentNodes]) { for (const row of rows.values()) row.dispose(); rows.clear(); } this.clipboard.dispose(); this.favorites.dispose(); }
   // One retry timer, kept until a refresh starts. A retry that cannot run now
   // (a hidden page, an edit or a save in progress) waits the same delay again
   // instead of being lost; a visible return retries at once when it can.
   private scheduleRefreshRetry(delay: number): void {
     window.clearTimeout(this.refreshRetry);
+    if (this.suspended) return;
     this.refreshRetry = window.setTimeout(() => {
       this.refreshRetry = undefined;
+      if (this.suspended || this.destroyed) return;
       if (document.visibilityState === "visible" && this.gate.permitsBackgroundRefresh()) void this.refresh("retry");
       else this.scheduleRefreshRetry(delay);
     }, delay);
   }
   async refresh(reason: "initial" | "manual" | "return" | "background" | "mutation" | "retry"): Promise<void> {
-    if (this.destroyed) return;
+    if (this.destroyed || (this.suspended && reason !== "manual")) return;
     const automatic = reason === "background" || reason === "return" || reason === "retry";
     if (automatic && (this.refreshPending || !this.gate.permitsBackgroundRefresh())) return;
     if (reason === "return") { this.readDeviceHints(); preserveFocus(() => this.renderLanding()); }
-    void this.favorites.load(reason === "manual").then(() => {
-      try { if (!this.destroyed) void this.favorites.migrateDevicePins(window.localStorage); } catch { /* device migration is optional */ }
-    });
+    if (this.host.kind !== "overlay" || reason === "initial" || reason === "manual") {
+      void this.favorites.load(reason === "manual").then(() => {
+        try { if (!this.destroyed) void this.favorites.migrateDevicePins(window.localStorage); } catch { /* device migration is optional */ }
+      });
+    }
     if (automatic && this.refreshFailures === 0 && this.lastUpdated && Date.now() - this.lastUpdated < 55_000) return;
     window.clearTimeout(this.refreshRetry); this.refreshRetry = undefined;
     const serial = ++this.requestSerial;
@@ -1040,16 +1234,24 @@ export class Dashboard {
     for (const button of [this.refreshButton, this.workspaceRefresh]) { button.disabled = true; button.setAttribute("aria-busy", "true"); }
     if (!this.inventory) this.status.textContent = "Loading sessions…";
     try {
-      const response = await this.fetcher("/api/inventory", { cache: "no-store", credentials: "same-origin" });
-      if (!response.ok) throw new Error(`Session refresh failed (${response.status}).`);
-      const inventory = parseInventory(await response.json());
+      let inventory: DashboardInventory;
+      if (this.host.kind === "overlay") {
+        inventory = await this.host.readInventory(reason === "manual" || reason === "mutation");
+      } else {
+        const response = await this.fetcher("/api/inventory", { cache: "no-store", credentials: "same-origin" });
+        if (!response.ok) throw new Error(`Session refresh failed (${response.status}).`);
+        inventory = parseInventory(await response.json());
+      }
       if (serial !== this.requestSerial || this.destroyed) return;
       this.workspaceInventory = inventory; this.lastUpdated = Date.now(); this.refreshError = ""; this.refreshFailures = 0;
       preserveFocus(() => this.render(inventory));
       // The inventory just moved favorites with their sessions (a tmux restart):
       // read them now instead of at the next minute.
       if (inventory.favoritesRevision !== undefined && inventory.favoritesRevision > this.favorites.snapshot().revision) void this.favorites.load(true, inventory.favoritesRevision);
-      if (reason === "initial" || reason === "manual" || reason === "mutation" || !this.workspacePanel.hidden) void this.refreshWorkspaces();
+      const shouldLoadWorkspaces = reason === "manual" || reason === "mutation"
+        || !this.workspacePanel.hidden
+        || (reason === "initial" && (this.host.kind === "page" || !this.workspacesLoaded));
+      if (shouldLoadWorkspaces) void this.refreshWorkspaces();
       this.status.textContent = "";
     } catch (error) {
       if (serial !== this.requestSerial || this.destroyed) return;
@@ -1073,9 +1275,11 @@ export class Dashboard {
       const list = await this.workspaceAPI.list();
       if (serial !== this.workspaceSerial || this.destroyed) return;
       this.workspaceRecords = list.items;
+      this.workspacesLoaded = true;
       pruneWorkspaceFontContexts(new Set(list.items.map((item) => item.workspaceId)));
       if (this.workspaceStatus.dataset.refreshFailure === "true") { this.workspaceStatus.replaceChildren(); delete this.workspaceStatus.dataset.refreshFailure; }
       preserveFocus(() => this.renderWorkspaces());
+      if (this.host.kind === "overlay") this.host.onWorkspacesMutated?.(this.workspaceRecords);
     } catch (error) {
       if (serial !== this.workspaceSerial || this.destroyed) return;
       const notice = workspaceAPIMessage(error);
@@ -1236,6 +1440,7 @@ export class Dashboard {
     if (this.workspaceCreate.matches("form.workspace-panel__create")) {
       this.syncWorkspaceCreateForm(this.workspaceCreate);
     }
+    this.syncOverlayWorkspaceCards();
   }
 
   private renderWorkspaceCreateAffordance(status: HTMLElement): HTMLElement {
@@ -1276,12 +1481,30 @@ export class Dashboard {
     open.append(workspaceFolderIcon("closed", "workspace-panel__open-icon"), element("span", "workspace-panel__open-name", record.name));
     open.addEventListener("click", (event) => {
       if (!event.isTrusted || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+      if (this.host.kind === "overlay") {
+        event.preventDefault();
+        const host = this.host;
+        const target = latest();
+        void host.onOpenWorkspace(target).then((outcome) => {
+          if (this.destroyed) return;
+          if (outcome === "switched" || outcome === "current") {
+            host.onClose();
+          } else if (outcome === "conflict") {
+            status.textContent = "Resolve the active workspace save conflict before switching workspaces.";
+          } else {
+            status.textContent = `Could not switch to “${target.name}” right now.`;
+          }
+        });
+        return;
+      }
       try { stageWorkspaceOpenIntent(window.sessionStorage, latest().workspaceId); } catch { /* best-effort direct open */ }
     });
+    const activeBadge = element("span", "workspace-panel__active-badge", "Active");
+    activeBadge.hidden = true;
     const summary = element("span", "workspace-panel__summary");
     const metaLine = element("span", "workspace-panel__meta-line");
     const tagsEl = element("div", "workspace-panel__tags");
-    info.append(open, summary, metaLine, tagsEl);
+    info.append(open, activeBadge, summary, metaLine, tagsEl);
 
     const latest = (): WorkspaceRecord => this.workspaceNodes.get(record.workspaceId)?.record ?? record;
     const manage = element("details", "workspace-panel__manage");
@@ -1384,7 +1607,17 @@ export class Dashboard {
     confirm.addEventListener("click", () => void this.deleteWorkspace(latest(), confirm, status));
     const changed = element("p", "workspace-panel__changed", "Updated elsewhere. Your unsaved edits are kept."); changed.hidden = true;
     manage.append(members, revision, changed, editForm, manageActions, confirmation);
-    item.append(diagram, info, manage);
+    if (this.host.kind === "overlay") {
+      const editLive = element("button", "workspace-panel__edit-live", "Edit in workspace");
+      editLive.type = "button";
+      editLive.hidden = true;
+      editLive.addEventListener("click", () => {
+        if (this.host.kind === "overlay") this.host.onEditActiveWorkspace();
+      });
+      item.append(diagram, info, editLive, manage);
+    } else {
+      item.append(diagram, info, manage);
+    }
     this.workspaceCardDrafts.set(record.workspaceId, { tree: record.tree, dirty: false });
     this.syncWorkspaceCardDisplay(item, record);
     this.populateWorkspaceCardLiveState(record, item);
@@ -1862,11 +2095,20 @@ export class Dashboard {
       this.workspaceDraftPreset = undefined;
       this.workspaceRecords = Object.freeze([...this.workspaceRecords, created].sort((a, b) => a.normalizedName.localeCompare(b.normalizedName)));
       this.renderWorkspaces();
+      if (this.host.kind === "overlay") this.host.onWorkspacesMutated?.(this.workspaceRecords);
       this.syncWorkspaceCreateForm(form);
       const openLink = element("a", "action workspace-panel__created-open", `Open ${created.name}`);
       openLink.href = workspaceURL(window.location.href, created.name);
       openLink.addEventListener("click", (event) => {
         if (!event.isTrusted || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+        if (this.host.kind === "overlay") {
+          event.preventDefault();
+          const host = this.host;
+          void host.onOpenWorkspace(created).then((outcome) => {
+            if (!this.destroyed && (outcome === "switched" || outcome === "current")) host.onClose();
+          });
+          return;
+        }
         try { stageWorkspaceOpenIntent(window.sessionStorage, created.workspaceId); } catch { /* best-effort direct open */ }
       });
       status.replaceChildren(element("span", undefined, `Workspace “${created.name}” created. `), openLink);
@@ -1962,6 +2204,7 @@ export class Dashboard {
       }
       this.workspaceRecords = Object.freeze(this.workspaceRecords.map((entry) => entry.workspaceId === updated.workspaceId ? updated : entry));
       this.renderWorkspaces();
+      if (this.host.kind === "overlay") this.host.onWorkspacesMutated?.(this.workspaceRecords);
       status.textContent = `Saved “${updated.name}”.`;
     } catch (error) {
       if (error instanceof WorkspaceAPIError && error.code === "conflict") {
@@ -1998,10 +2241,19 @@ export class Dashboard {
       this.workspaceSerial += 1;
       this.workspaceRecords = Object.freeze([...this.workspaceRecords, created].sort((a, b) => a.normalizedName.localeCompare(b.normalizedName)));
       this.renderWorkspaces();
+      if (this.host.kind === "overlay") this.host.onWorkspacesMutated?.(this.workspaceRecords);
       const openLink = element("a", "action workspace-panel__created-open", `Open ${created.name}`);
       openLink.href = workspaceURL(window.location.href, created.name);
       openLink.addEventListener("click", (event) => {
         if (!event.isTrusted || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+        if (this.host.kind === "overlay") {
+          event.preventDefault();
+          const host = this.host;
+          void host.onOpenWorkspace(created).then((outcome) => {
+            if (!this.destroyed && (outcome === "switched" || outcome === "current")) host.onClose();
+          });
+          return;
+        }
         try { stageWorkspaceOpenIntent(window.sessionStorage, created.workspaceId); } catch { /* best-effort direct open */ }
       });
       status.replaceChildren(element("span", undefined, `Duplicated as “${created.name}”. `), openLink);
@@ -2032,6 +2284,7 @@ export class Dashboard {
       this.workspaceSerial += 1;
       this.workspaceRecords = Object.freeze(this.workspaceRecords.filter((item) => item.workspaceId !== record.workspaceId));
       this.renderWorkspaces();
+      if (this.host.kind === "overlay") this.host.onWorkspacesMutated?.(this.workspaceRecords);
       this.workspaceStatus.textContent = `Workspace “${record.name}” deleted. Terminal sessions remain running.`;
       this.workspaceCreate?.querySelector<HTMLElement>("input, button")?.focus();
     } catch (error) {
@@ -2334,9 +2587,16 @@ export class Dashboard {
     if (!action || action.dataset.busy === "true" || (action instanceof HTMLButtonElement && action.disabled)) return false;
     const match = row.current();
     if (!match || !match.unified) return false;
+    if (this.host.kind === "overlay" && this.host.activeSessionScopes().has(match.draftScope)) {
+      if (this.host.onFocusActiveSession(match)) {
+        this.host.onClose();
+        return true;
+      }
+      return false;
+    }
     if (match.unified.state === "open") {
       const expiresAt = this.inventory?.snapshotExpiresAt;
-      if (expiresAt !== undefined && Date.now() + 10_000 >= expiresAt) {
+      if (this.host.kind === "overlay" || (expiresAt !== undefined && Date.now() + 10_000 >= expiresAt)) {
         window.location.assign(unifiedAdoptURL(window.location.href, match, this.scrollbackRows));
       } else {
         recordVerifiedTerminalHandle(safeTabSessionStorage(), match.handles.control, match.draftScope);
@@ -2668,11 +2928,12 @@ export class Dashboard {
     const cached = this.previewSnapshots.get(session.draftScope); if (cached) onSnapshot(cached);
     let staggerTimer: number | undefined;
     let resolveStagger: (() => void) | undefined;
+    const passiveCapture = passive && this.host.kind === "page";
     const observer = new IntersectionObserver(entries => {
-      if (!entries.some(entry => entry.isIntersecting) || document.visibilityState !== "visible") return;
+      if (this.suspended || !entries.some(entry => entry.isIntersecting) || document.visibilityState !== "visible") return;
       observer.disconnect();
       this.previewQueue = this.previewQueue.then(async () => {
-        if (disposed || this.destroyed || preview) return;
+        if (disposed || this.destroyed || this.suspended || preview) return;
         const bounds = rowScreen.getBoundingClientRect();
         if (document.visibilityState !== "visible" || !bounds.width || bounds.bottom < 0 || bounds.top > window.innerHeight) { observer.observe(rowScreen); return; }
         // One passive capture at a time, and below the server's two-per-second
@@ -2684,10 +2945,15 @@ export class Dashboard {
         await Promise.all([load(), stagger]);
       });
     });
-    if (passive) observer.observe(rowScreen);
+    if (passiveCapture && !this.suspended) observer.observe(rowScreen);
     const resumeObservation = (): void => {
-      if (passive && document.visibilityState === "visible" && !disposed && !preview) { observer.unobserve(rowScreen); observer.observe(rowScreen); }
+      if (passiveCapture && !this.suspended && document.visibilityState === "visible" && !disposed && !preview) { observer.unobserve(rowScreen); observer.observe(rowScreen); }
     };
+    const visibilityControl = Object.freeze({
+      suspend: () => { observer.disconnect(); },
+      resume: resumeObservation,
+    });
+    this.previewVisibilityControls.add(visibilityControl);
     document.addEventListener("visibilitychange", resumeObservation);
     let theme = this.preferences.snapshot().preferences.theme;
     const paletteSubscription = this.preferences.subscribe(snapshot => {
@@ -2697,6 +2963,7 @@ export class Dashboard {
       disposed = true;
       if (staggerTimer !== undefined) { window.clearTimeout(staggerTimer); staggerTimer = undefined; }
       resolveStagger?.(); resolveStagger = undefined;
+      this.previewVisibilityControls.delete(visibilityControl);
       observer.disconnect();
       listeners?.delete(onSnapshot);
       if (!listeners?.size) this.previewSnapshotListeners.delete(session.draftScope);
@@ -2849,7 +3116,10 @@ export class Dashboard {
         for (const oldForm of Array.from(editors.querySelectorAll("form"))) oldForm.replaceChildren();
         editors.replaceChildren(this.renderAliasEditor(session, session.aliases[0], () => session));
       }
-      const nextActions = JSON.stringify(session.unified ?? null);
+      const overlayActionKey = this.host.kind === "overlay"
+        ? (this.host.activeSessionScopes().has(session.draftScope) ? "focus" : (this.host.canAddSessionPane(session) ? "add" : "open"))
+        : "page";
+      const nextActions = JSON.stringify([session.unified ?? null, overlayActionKey]);
       if (nextActions !== actionVersion) {
         const hadFocus = open.contains(document.activeElement);
         actionVersion = nextActions; open.replaceChildren(); unifiedStatus.textContent = "";
@@ -2859,6 +3129,8 @@ export class Dashboard {
         renderedFavError = "";
         if (hadFocus) (open.querySelector<HTMLElement>(".session-open-action") ?? disclosure).focus({ preventScroll: true });
       }
+      if (overlayActionKey === "focus") article.dataset.inActiveWorkspace = "true";
+      else delete article.dataset.inActiveWorkspace;
       const favError = this.favoriteCardErrors.get(session.draftScope) ?? "";
       if (favError !== renderedFavError) {
         renderedFavError = favError;
@@ -2879,7 +3151,10 @@ export class Dashboard {
       const adoptLink = open.querySelector<HTMLAnchorElement>("a.action-unified-adopt");
       if (adoptLink) adoptLink.href = unifiedAdoptURL(window.location.href, session, this.scrollbackRows);
       const action = open.querySelector<HTMLElement>(".session-open-action");
-      if (action) { action.title = `Open ${session.name}`; action.setAttribute("aria-label", action.title); }
+      if (action && !action.classList.contains("action-overlay-focus")) {
+        const label = this.host.kind === "overlay" ? `Open ${session.name} full screen` : `Open ${session.name}`;
+        action.title = label; action.setAttribute("aria-label", label);
+      }
     };
     editors.addEventListener("focusout", () => queueMicrotask(() => { if (article.isConnected) update(session); }));
     agentEditor.addEventListener("focusout", () => queueMicrotask(() => { if (article.isConnected) update(session); }));
@@ -2913,18 +3188,46 @@ export class Dashboard {
   // adopts then opens in the same tab, and
   // blocked states render their reason as row text — never a dead button.
   private renderUnifiedPrimary(session: DashboardSession, unified: UnifiedSessionProjection, open: HTMLElement, status: HTMLElement, currentSession = () => session): void {
-    if (unified.state === "open") {
-      open.append(this.createOpenAction(session, "open", status, currentSession));
-      if (unified.detail === "rotation_deferred_alt_screen") {
+    if (unified.state === "open" || unified.state === "adoptable") {
+      if (this.host.kind === "overlay") {
+        const host = this.host;
+        if (host.activeSessionScopes().has(session.draftScope)) {
+          const focusBtn = element("button", "action session-open-action action-overlay-focus", "Focus pane");
+          focusBtn.type = "button";
+          focusBtn.dataset.overlayAction = "focus";
+          focusBtn.title = `Focus ${session.name} in this workspace`;
+          focusBtn.setAttribute("aria-label", `Focus ${session.name} in this workspace`);
+          focusBtn.addEventListener("click", () => {
+            if (host.onFocusActiveSession(currentSession())) host.onClose();
+          });
+          open.append(focusBtn);
+          if (unified.state === "open" && unified.detail === "rotation_deferred_alt_screen") {
+            const reason = "Journal rotation is deferred while a full-screen app is active.";
+            assignText(status, reason);
+            status.title = reason;
+            status.setAttribute("aria-label", reason);
+          }
+          return;
+        }
+        if (host.canAddSessionPane(session)) {
+          const addBtn = element("button", "action session-overlay-add", "+ Add pane");
+          addBtn.type = "button";
+          addBtn.dataset.overlayAction = "add";
+          addBtn.title = `Add ${session.name} as a pane in this workspace`;
+          addBtn.setAttribute("aria-label", `Add ${session.name} as a pane in this workspace`);
+          addBtn.addEventListener("click", () => {
+            if (host.onAddSessionPane(currentSession())) host.onClose();
+          });
+          open.append(addBtn);
+        }
+      }
+      open.append(this.createOpenAction(session, unified.state, status, currentSession));
+      if (unified.state === "open" && unified.detail === "rotation_deferred_alt_screen") {
         const reason = "Journal rotation is deferred while a full-screen app is active.";
         assignText(status, reason);
         status.title = reason;
         status.setAttribute("aria-label", reason);
       }
-      return;
-    }
-    if (unified.state === "adoptable") {
-      open.append(this.createOpenAction(session, "adoptable", status, currentSession));
       return;
     }
     const reason = unifiedBlockedMessage(unified.state);
@@ -2934,13 +3237,15 @@ export class Dashboard {
   }
 
   private createOpenAction(session: DashboardSession, state: "open" | "adoptable", status: HTMLElement, currentSession = () => session): HTMLAnchorElement {
+    const isOverlay = this.host.kind === "overlay";
     const action = element("a", state === "open" ? "action session-open-action action-unified-open" : "action session-open-action action-unified-adopt");
     const icon = document.createElementNS("http://www.w3.org/2000/svg", "svg");
     icon.setAttribute("viewBox", "0 0 20 20"); icon.setAttribute("aria-hidden", "true"); icon.setAttribute("focusable", "false");
     const path = document.createElementNS(icon.namespaceURI, "path");
     path.setAttribute("d", "M3 3.5h14v13H3z M6 7l3 3-3 3 M11 13h3"); icon.append(path);
-    action.append(icon, element("span", undefined, "Open"));
-    action.title = `Open ${session.name}`; action.setAttribute("aria-label", `Open ${session.name}`);
+    action.append(icon, element("span", undefined, isOverlay ? "Open ↗" : "Open"));
+    const label = isOverlay ? `Open ${session.name} full screen` : `Open ${session.name}`;
+    action.title = label; action.setAttribute("aria-label", label);
     if (state === "open") {
       action.href = unifiedAdoptURL(window.location.href, session, this.scrollbackRows);
       action.addEventListener("click", event => {
@@ -2951,7 +3256,7 @@ export class Dashboard {
         if (modified) return;
         event.preventDefault();
         const expiresAt = this.inventory?.snapshotExpiresAt;
-        if (expiresAt !== undefined && Date.now() + 10_000 >= expiresAt) {
+        if (this.host.kind === "overlay" || (expiresAt !== undefined && Date.now() + 10_000 >= expiresAt)) {
           window.location.assign(unifiedAdoptURL(window.location.href, current, this.scrollbackRows));
         } else {
           recordVerifiedTerminalHandle(safeTabSessionStorage(), current.handles.control, current.draftScope);

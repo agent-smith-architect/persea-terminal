@@ -1,0 +1,186 @@
+/* Seamless Workspace Dashboard overlay (top-layer popover="manual" positioned
+ * strictly below .ws-workspace-header). Class-based only; top offset is synced
+ * through a single nonce-authorized stylesheet rule. */
+
+.ws-dashboard-overlay {
+  position: fixed;
+  top: var(--ws-overlay-top, var(--ws-bar-h, 36px));
+  left: 0;
+  right: 0;
+  bottom: 0;
+  width: auto;
+  height: auto;
+  max-width: none;
+  max-height: none;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  overflow: hidden;
+  z-index: 60;
+}
+
+.ws-dashboard-overlay:not(:popover-open):not([data-open="true"]) {
+  display: none;
+}
+
+.ws-dashboard-overlay:popover-open,
+.ws-dashboard-overlay[data-open="true"] {
+  display: block;
+}
+
+.ws-dashboard-overlay__scrim {
+  position: relative;
+  box-sizing: border-box;
+  width: 100%;
+  height: 100%;
+  display: flex;
+  justify-content: center;
+  align-items: flex-start;
+  padding: 0.75rem clamp(0.65rem, 2.2vw, 1.5rem) 1.25rem;
+  background: rgba(11, 13, 18, 0.56);
+  backdrop-filter: blur(4px);
+  -webkit-backdrop-filter: blur(4px);
+}
+
+.ws-dashboard-overlay[data-ws-theme="rose-pine-dawn"] .ws-dashboard-overlay__scrim {
+  background: rgba(42, 39, 63, 0.28);
+}
+
+.ws-dashboard-overlay__sheet {
+  box-sizing: border-box;
+  width: min(1160px, 100%);
+  max-height: 100%;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  border: 1px solid var(--ws-border-strong, rgba(228, 230, 234, 0.26));
+  border-radius: 0.85rem;
+  background: var(--ws-bg, #16181c);
+  color: var(--ws-fg, #e4e6ea);
+  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.48), 0 2px 10px rgba(0, 0, 0, 0.28);
+  animation: ws-dashboard-overlay-enter 140ms ease-out;
+}
+
+@keyframes ws-dashboard-overlay-enter {
+  from {
+    opacity: 0;
+    transform: translateY(-6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ws-dashboard-overlay__sheet {
+    animation: none;
+  }
+}
+
+.ws-dashboard-overlay .dashboard.dashboard--overlay {
+  --dashboard-bg: var(--ws-bg, #16181c);
+  --dashboard-card: var(--ws-surface, #1c1e22);
+  --dashboard-chrome: var(--ws-chrome, #24272e);
+  --dashboard-fg: var(--ws-fg, #e4e6ea);
+  --dashboard-accent: var(--ws-accent, #5a9eff);
+  --dashboard-muted: color-mix(in srgb, var(--dashboard-fg) 76%, var(--dashboard-bg));
+  --dashboard-border: color-mix(in srgb, var(--dashboard-fg) 22%, var(--dashboard-bg));
+  min-height: 0;
+  padding: clamp(0.85rem, 2vw, 1.35rem);
+  font-family: Inter, ui-sans-serif, system-ui, sans-serif;
+}
+
+.dashboard--overlay .dashboard-overlay-context {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.45rem;
+  margin-bottom: 0.2rem;
+}
+
+.dashboard--overlay .dashboard-overlay-context .dashboard-eyebrow {
+  margin-bottom: 0;
+}
+
+.dashboard--overlay .dashboard-overlay-workspace {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.1rem 0.45rem;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--dashboard-accent) 45%, var(--dashboard-border));
+  background: color-mix(in srgb, var(--dashboard-accent) 14%, var(--dashboard-chrome));
+  color: var(--dashboard-fg);
+  font-size: 0.72rem;
+  font-weight: 600;
+}
+
+.dashboard--overlay .dashboard-overlay-save {
+  font-size: 0.72rem;
+  color: var(--dashboard-muted);
+}
+
+.dashboard--overlay .dashboard-overlay-full-link {
+  font-size: 0.82rem;
+  padding: 0.4rem 0.65rem;
+  color: var(--dashboard-muted);
+}
+
+.dashboard--overlay .dashboard-overlay-full-link:hover {
+  color: var(--dashboard-fg);
+}
+
+.dashboard--overlay .dashboard-overlay-close {
+  font-size: 1.25rem;
+  line-height: 1;
+}
+
+.dashboard--overlay .session-card[data-in-active-workspace="true"] {
+  border-color: color-mix(in srgb, var(--dashboard-accent) 50%, var(--dashboard-border));
+}
+
+.dashboard--overlay .session-overlay-add {
+  min-width: auto;
+  padding: 0.45rem 0.65rem;
+  font-size: 0.82rem;
+  font-weight: 600;
+  border-color: color-mix(in srgb, var(--dashboard-accent) 45%, var(--dashboard-border));
+  background: color-mix(in srgb, var(--dashboard-accent) 12%, var(--dashboard-chrome));
+}
+
+.dashboard--overlay .action-overlay-focus {
+  border-color: var(--dashboard-accent);
+  background: color-mix(in srgb, var(--dashboard-accent) 18%, var(--dashboard-chrome));
+}
+
+.dashboard--overlay .workspace-panel__item[data-ws-active-in-overlay="true"] {
+  border-color: color-mix(in srgb, var(--dashboard-accent) 55%, var(--dashboard-border));
+}
+
+.dashboard--overlay .workspace-panel__active-badge {
+  display: inline-flex;
+  align-items: center;
+  width: fit-content;
+  margin-top: 0.18rem;
+  padding: 0.08rem 0.45rem;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--dashboard-accent) 50%, var(--dashboard-border));
+  background: color-mix(in srgb, var(--dashboard-accent) 16%, var(--dashboard-chrome));
+  color: var(--dashboard-fg);
+  font-size: 0.72rem;
+  font-weight: 650;
+}
+
+.dashboard--overlay .workspace-panel__edit-live {
+  flex: 0 0 auto;
+  align-self: center;
+  font-size: 0.85rem;
+  font-weight: 600;
+  border-color: color-mix(in srgb, var(--dashboard-accent) 50%, var(--dashboard-border));
+}
+
+.ws-workspace-header a.ws-workspace-dashboard[aria-expanded="true"] {
+  border-color: var(--ws-accent);
+  background: color-mix(in srgb, var(--ws-accent) 18%, var(--ws-chrome));
+  color: var(--ws-fg);
+}
