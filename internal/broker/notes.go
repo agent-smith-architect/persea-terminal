@@ -24,7 +24,6 @@ import (
 
 const (
 	noteTransferTimeout   = 15 * time.Second
-	noteMaxPayloadBytes   = 4 << 20
 	noteTrashRetention    = 30 * 24 * time.Hour
 	noteUndoReserveWindow = 30 * time.Second
 	noteTempRetention     = 1 * time.Hour
@@ -211,6 +210,18 @@ func readSafeRegularFile(path string, maxBytes int64) ([]byte, os.FileInfo, erro
 	return raw, finfo, nil
 }
 
+type postPublishSyncError struct {
+	err error
+}
+
+func (e postPublishSyncError) Error() string { return e.err.Error() }
+func (e postPublishSyncError) Unwrap() error { return e.err }
+
+func isPostPublishSyncError(err error) bool {
+	var pe postPublishSyncError
+	return errors.As(err, &pe)
+}
+
 func atomicWriteInDir(dir, targetPath string, data []byte, noReplace bool) error {
 	var randBuf [8]byte
 	if _, err := rand.Read(randBuf[:]); err != nil {
@@ -249,7 +260,10 @@ func atomicWriteInDir(dir, targetPath string, data []byte, noReplace bool) error
 		}
 	}
 	cleanup = false
-	return syncDir(dir)
+	if err := syncDir(dir); err != nil {
+		return postPublishSyncError{err: err}
+	}
+	return nil
 }
 
 func syncDir(dir string) error {
@@ -300,15 +314,15 @@ func (ns *noteStore) readTitlesUnlocked() (titles map[string]string, malformed b
 	return titles, malformed
 }
 
-func (ns *noteStore) writeTitlesUnlocked(titles map[string]string, preserveMalformed bool) error {
+var errNoteQuotaExceeded = errors.New("note storage quota exceeded")
+
+func (ns *noteStore) writeTitlesUnlocked(titles map[string]string, preserveMalformed bool, enforceQuota bool, quotaCredit int64) error {
 	titlesPath := filepath.Join(ns.dir, noteTitlesFile)
-	if preserveMalformed {
-		corruptPath := filepath.Join(ns.dir, noteTitlesCorruptFile)
-		if _, err := os.Lstat(corruptPath); errors.Is(err, os.ErrNotExist) {
-			if raw, _, rerr := readSafeRegularFile(titlesPath, proto.NoteMaxTitlesBytes); rerr == nil {
-				_ = atomicWriteInDir(ns.dir, corruptPath, raw, true)
-			}
-		}
+	var curTitlesSize int64
+	if info, err := os.Lstat(titlesPath); err == nil && info.Mode().IsRegular() {
+		curTitlesSize = info.Size()
+	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
 	}
 	// Prune stale entries for notes that no longer exist on disk during write.
 	clean := make(map[string]string, len(titles))
@@ -332,16 +346,36 @@ func (ns *noteStore) writeTitlesUnlocked(titles map[string]string, preserveMalfo
 	if len(raw) > proto.NoteMaxTitlesBytes {
 		return fmt.Errorf("titles sidecar exceeds limit")
 	}
+	var corruptPrevRaw []byte
+	corruptPath := filepath.Join(ns.dir, noteTitlesCorruptFile)
+	if preserveMalformed {
+		if _, err := os.Lstat(corruptPath); errors.Is(err, os.ErrNotExist) {
+			if prevRaw, _, rerr := readSafeRegularFile(titlesPath, proto.NoteMaxTitlesBytes); rerr == nil {
+				corruptPrevRaw = prevRaw
+			}
+		}
+	}
+	if enforceQuota {
+		// Account for both replacement sidecar size delta AND any newly preserved
+		// .titles.json.corrupt copy so malformed recovery cannot bypass quota.
+		delta := int64(len(raw)) - curTitlesSize + int64(len(corruptPrevRaw)) - quotaCredit
+		if delta > 0 {
+			_, totalBytes, uerr := ns.usageStatsLocked()
+			if uerr != nil {
+				return uerr
+			}
+			if totalBytes+delta > proto.NoteMaxTotalBytes {
+				return errNoteQuotaExceeded
+			}
+		}
+	}
+	if len(corruptPrevRaw) > 0 {
+		_ = atomicWriteInDir(ns.dir, corruptPath, corruptPrevRaw, true)
+	}
 	return atomicWriteInDir(ns.dir, titlesPath, raw, false)
 }
 
-func (ns *noteStore) maybePruneLocked() {
-	now := ns.now()
-	if !ns.lastPrune.IsZero() && now.Sub(ns.lastPrune) < notePruneInterval {
-		return
-	}
-	ns.lastPrune = now
-
+func (ns *noteStore) pruneTempsAndTrashLocked(now time.Time) {
 	// Remove orphaned .tmp-* files older than 1h in notes dir, .trash, and assets.
 	for _, d := range []string{ns.dir, ns.trashDir, ns.assetsDir} {
 		entries, err := os.ReadDir(d)
@@ -392,6 +426,15 @@ func (ns *noteStore) maybePruneLocked() {
 			_ = os.Remove(metaPath)
 		}
 	}
+}
+
+func (ns *noteStore) maybePruneLocked() {
+	now := ns.now()
+	if !ns.lastPrune.IsZero() && now.Sub(ns.lastPrune) < notePruneInterval {
+		return
+	}
+	ns.lastPrune = now
+	ns.pruneTempsAndTrashLocked(now)
 	ns.pruneOrphanAssetsLocked(now)
 }
 
@@ -425,33 +468,49 @@ func (ns *noteStore) isReservedByRecentTrashLocked(name string) bool {
 	return false
 }
 
-func (ns *noteStore) usageStatsLocked() (activeDocs int, totalBytes int64) {
-	if entries, err := os.ReadDir(ns.dir); err == nil {
-		for _, entry := range entries {
-			name := entry.Name()
-			if name == noteTrashDirName {
+func (ns *noteStore) usageStatsLocked() (activeDocs int, totalBytes int64, err error) {
+	entries, err := os.ReadDir(ns.dir)
+	if err != nil {
+		return 0, 0, err
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if name == noteTrashDirName || name == noteAssetDirName {
+			continue
+		}
+		info, lerr := os.Lstat(filepath.Join(ns.dir, name))
+		if lerr != nil {
+			if errors.Is(lerr, os.ErrNotExist) {
 				continue
 			}
-			info, err := os.Lstat(filepath.Join(ns.dir, name))
-			if err != nil || !info.Mode().IsRegular() {
-				continue
-			}
-			totalBytes += info.Size()
-			if proto.ValidNoteName(name) {
-				activeDocs++
-			}
+			return 0, 0, lerr
+		}
+		if !info.Mode().IsRegular() {
+			continue
+		}
+		totalBytes += info.Size()
+		if proto.ValidNoteName(name) {
+			activeDocs++
 		}
 	}
-	if entries, err := os.ReadDir(ns.trashDir); err == nil {
-		for _, entry := range entries {
-			info, err := os.Lstat(filepath.Join(ns.trashDir, entry.Name()))
-			if err != nil || !info.Mode().IsRegular() {
+	trashEntries, terr := os.ReadDir(ns.trashDir)
+	if terr != nil && !errors.Is(terr, os.ErrNotExist) {
+		return 0, 0, terr
+	}
+	for _, entry := range trashEntries {
+		info, lerr := os.Lstat(filepath.Join(ns.trashDir, entry.Name()))
+		if lerr != nil {
+			if errors.Is(lerr, os.ErrNotExist) {
 				continue
 			}
-			totalBytes += info.Size()
+			return 0, 0, lerr
 		}
+		if !info.Mode().IsRegular() {
+			continue
+		}
+		totalBytes += info.Size()
 	}
-	return activeDocs, totalBytes
+	return activeDocs, totalBytes, nil
 }
 
 func (ns *noteStore) buildDocUnlocked(name string, titles map[string]string) (*proto.NoteDocument, string) {
@@ -471,6 +530,7 @@ func (ns *noteStore) buildDocUnlocked(name string, titles map[string]string) (*p
 	}
 	custom := titles[name]
 	derived := deriveNoteTitle(name, raw)
+	bodySHA := sha256Hex(raw)
 	return &proto.NoteDocument{
 		Realm:        ns.realm,
 		Name:         name,
@@ -478,7 +538,8 @@ func (ns *noteStore) buildDocUnlocked(name string, titles map[string]string) (*p
 		Title:        custom,
 		DerivedTitle: derived,
 		DisplayTitle: effectiveDisplayTitle(custom, derived),
-		SHA256:       sha256Hex(raw),
+		SHA256:       bodySHA,
+		ETag:         proto.NoteDocETag(bodySHA, custom),
 		Size:         int64(len(raw)),
 		ModTimeMs:    info.ModTime().UnixMilli(),
 		Content:      string(raw),
@@ -553,7 +614,7 @@ func (ns *noteStore) listNotes() (*proto.NoteListResponse, string) {
 	}, ""
 }
 
-func (ns *noteStore) getNote(name, expectedSHA string) (*proto.NoteDocument, string) {
+func (ns *noteStore) getNote(name, expectedETag string) (*proto.NoteDocument, string) {
 	if !proto.ValidNoteName(name) {
 		return nil, proto.FileErrorNoteInvalid
 	}
@@ -564,7 +625,7 @@ func (ns *noteStore) getNote(name, expectedSHA string) (*proto.NoteDocument, str
 	if code != "" {
 		return nil, code
 	}
-	if expectedSHA != "" && doc.SHA256 == expectedSHA {
+	if expectedETag != "" && doc.ETag == expectedETag {
 		return &proto.NoteDocument{
 			Realm:        doc.Realm,
 			Name:         doc.Name,
@@ -573,6 +634,7 @@ func (ns *noteStore) getNote(name, expectedSHA string) (*proto.NoteDocument, str
 			DerivedTitle: doc.DerivedTitle,
 			DisplayTitle: doc.DisplayTitle,
 			SHA256:       doc.SHA256,
+			ETag:         doc.ETag,
 			Size:         doc.Size,
 			ModTimeMs:    doc.ModTimeMs,
 			NotModified:  true,
@@ -596,11 +658,20 @@ func (ns *noteStore) putNote(name, mode, expectedSHA string, body []byte) (*prot
 	}
 	ns.mu.Lock()
 	defer ns.mu.Unlock()
-	ns.maybePruneLocked()
+	// Reclaim expired temp/trash space before quota checks, but defer orphan
+	// asset GC until AFTER publishing so an incoming save that restores an old
+	// image reference can never race ahead of orphan deletion.
+	now := ns.now()
+	if ns.lastPrune.IsZero() || now.Sub(ns.lastPrune) >= notePruneInterval {
+		ns.pruneTempsAndTrashLocked(now)
+	}
 
 	fullPath := filepath.Join(ns.dir, name)
 	titles, _ := ns.readTitlesUnlocked()
-	activeDocs, totalBytes := ns.usageStatsLocked()
+	activeDocs, totalBytes, uerr := ns.usageStatsLocked()
+	if uerr != nil {
+		return nil, proto.FileErrorIO
+	}
 
 	if mode == "create" {
 		if ns.isReservedByRecentTrashLocked(name) {
@@ -620,6 +691,7 @@ func (ns *noteStore) putNote(name, mode, expectedSHA string, body []byte) (*prot
 			}
 			return nil, proto.FileErrorIO
 		}
+		ns.maybePruneLocked()
 		doc, code := ns.buildDocUnlocked(name, titles)
 		if code != "" {
 			return nil, code
@@ -638,6 +710,7 @@ func (ns *noteStore) putNote(name, mode, expectedSHA string, body []byte) (*prot
 	newSHA := sha256Hex(body)
 	if cur.SHA256 == newSHA {
 		// Content already matches on disk (idempotent retry); skip disk write!
+		ns.maybePruneLocked()
 		return &proto.NotePutResponse{Document: cur}, ""
 	}
 	if cur.SHA256 != expectedSHA {
@@ -650,6 +723,7 @@ func (ns *noteStore) putNote(name, mode, expectedSHA string, body []byte) (*prot
 	if err := atomicWriteInDir(ns.dir, fullPath, body, false); err != nil {
 		return nil, proto.FileErrorIO
 	}
+	ns.maybePruneLocked()
 	doc, code := ns.buildDocUnlocked(name, titles)
 	if code != "" {
 		return nil, code
@@ -685,12 +759,28 @@ func (ns *noteStore) mutateNote(req proto.NoteMutateRequest) (*proto.NoteMutateR
 				DisplayTitle: doc.DisplayTitle,
 			}, ""
 		}
+		if req.Title == currentTitle {
+			// True no-op (including clearing an already-absent custom title):
+			// never create or touch .titles.json on disk.
+			return &proto.NoteMutateResponse{
+				OK:           true,
+				Name:         req.Name,
+				Path:         doc.Path,
+				Title:        req.Title,
+				DerivedTitle: doc.DerivedTitle,
+				DisplayTitle: effectiveDisplayTitle(req.Title, doc.DerivedTitle),
+				ETag:         proto.NoteDocETag(doc.SHA256, req.Title),
+			}, ""
+		}
 		if req.Title == "" {
 			delete(titles, req.Name)
 		} else {
 			titles[req.Name] = req.Title
 		}
-		if err := ns.writeTitlesUnlocked(titles, malformed); err != nil {
+		if err := ns.writeTitlesUnlocked(titles, malformed, req.Title != "" || malformed, 0); err != nil && !isPostPublishSyncError(err) {
+			if errors.Is(err, errNoteQuotaExceeded) {
+				return nil, proto.FileErrorNoteQuota
+			}
 			return nil, proto.FileErrorIO
 		}
 		return &proto.NoteMutateResponse{
@@ -700,6 +790,7 @@ func (ns *noteStore) mutateNote(req proto.NoteMutateRequest) (*proto.NoteMutateR
 			Title:        req.Title,
 			DerivedTitle: doc.DerivedTitle,
 			DisplayTitle: effectiveDisplayTitle(req.Title, doc.DerivedTitle),
+			ETag:         proto.NoteDocETag(doc.SHA256, req.Title),
 		}, ""
 
 	case "delete":
@@ -740,19 +831,36 @@ func (ns *noteStore) mutateNote(req proto.NoteMutateRequest) (*proto.NoteMutateR
 		if err != nil {
 			return nil, proto.FileErrorIO
 		}
-		if err := atomicWriteInDir(ns.trashDir, trashMetaPath, append(metaBytes, '\n'), true); err != nil {
+		metaPayload := append(metaBytes, '\n')
+		if _, totalBytes, uerr := ns.usageStatsLocked(); uerr != nil {
+			return nil, proto.FileErrorIO
+		} else if totalBytes+int64(len(metaPayload)) > proto.NoteMaxTotalBytes {
+			return nil, proto.FileErrorNoteQuota
+		}
+		if err := atomicWriteInDir(ns.trashDir, trashMetaPath, metaPayload, true); err != nil {
 			return nil, proto.FileErrorIO
 		}
-		if err := os.Rename(filepath.Join(ns.dir, req.Name), trashMdPath); err != nil {
+		srcPath := filepath.Join(ns.dir, req.Name)
+		if err := os.Rename(srcPath, trashMdPath); err != nil {
 			_ = os.Remove(trashMetaPath)
 			return nil, proto.FileErrorIO
 		}
-		_ = syncDir(ns.dir)
-		_ = syncDir(ns.trashDir)
 		if prevTitle != "" {
 			delete(titles, req.Name)
-			_ = ns.writeTitlesUnlocked(titles, malformed)
+			if err := ns.writeTitlesUnlocked(titles, malformed, malformed, 0); err != nil && !isPostPublishSyncError(err) {
+				// Only remove trash metadata if rolling back the Markdown rename
+				// actually succeeded; otherwise retain trashMetaPath for recovery.
+				if os.Rename(trashMdPath, srcPath) == nil {
+					_ = os.Remove(trashMetaPath)
+				}
+				if errors.Is(err, errNoteQuotaExceeded) {
+					return nil, proto.FileErrorNoteQuota
+				}
+				return nil, proto.FileErrorIO
+			}
 		}
+		_ = syncDir(ns.dir)
+		_ = syncDir(ns.trashDir)
 		return &proto.NoteMutateResponse{
 			OK:            true,
 			Name:          req.Name,
@@ -777,13 +885,17 @@ func (ns *noteStore) mutateNote(req proto.NoteMutateRequest) (*proto.NoteMutateR
 		if err := json.Unmarshal(metaRaw, &meta); err != nil || meta.V != 1 || !proto.ValidNoteName(meta.Name) {
 			return nil, proto.FileErrorNoteInvalid
 		}
-		if _, _, rerr := readSafeRegularFile(trashMdPath, proto.NoteMaxBytes); rerr != nil {
+		trashMdRaw, _, rerr := readSafeRegularFile(trashMdPath, proto.NoteMaxBytes)
+		if rerr != nil {
 			if errors.Is(rerr, os.ErrNotExist) {
 				return nil, proto.FileErrorNoteNotFound
 			}
 			return nil, proto.FileErrorNoteInvalid
 		}
-		activeDocs, _ := ns.usageStatsLocked()
+		activeDocs, _, uerr := ns.usageStatsLocked()
+		if uerr != nil {
+			return nil, proto.FileErrorIO
+		}
 		if activeDocs >= proto.NoteMaxDocs {
 			return nil, proto.FileErrorNoteQuota
 		}
@@ -801,17 +913,29 @@ func (ns *noteStore) mutateNote(req proto.NoteMutateRequest) (*proto.NoteMutateR
 			}
 			return nil, proto.FileErrorIO
 		}
+		// Persist any restored custom title BEFORE deleting trash metadata so
+		// failure cleanly rolls back destPath and leaves trash fully intact.
+		// Credit the trash files about to be unlinked so linking destPath
+		// doesn't momentarily double-count the restored note against quota.
+		titles, malformed := ns.readTitlesUnlocked()
+		if meta.Title != "" && proto.ValidNoteTitle(meta.Title) {
+			titles[meta.Name] = meta.Title
+			trashCredit := int64(len(trashMdRaw)) + int64(len(metaRaw))
+			if err := ns.writeTitlesUnlocked(titles, malformed, true, trashCredit); err != nil && !isPostPublishSyncError(err) {
+				_ = os.Remove(destPath)
+				if errors.Is(err, errNoteQuotaExceeded) {
+					return nil, proto.FileErrorNoteQuota
+				}
+				return nil, proto.FileErrorIO
+			}
+		}
 		_ = os.Remove(trashMdPath)
 		_ = os.Remove(trashMetaPath)
 		_ = syncDir(ns.dir)
 		_ = syncDir(ns.trashDir)
 
-		titles, malformed := ns.readTitlesUnlocked()
-		if meta.Title != "" && proto.ValidNoteTitle(meta.Title) {
-			titles[meta.Name] = meta.Title
-			_ = ns.writeTitlesUnlocked(titles, malformed)
-		}
-		doc, code := ns.buildDocUnlocked(meta.Name, titles)
+		persistedTitles, _ := ns.readTitlesUnlocked()
+		doc, code := ns.buildDocUnlocked(meta.Name, persistedTitles)
 		if code != "" {
 			return nil, code
 		}
@@ -822,6 +946,7 @@ func (ns *noteStore) mutateNote(req proto.NoteMutateRequest) (*proto.NoteMutateR
 			Title:        doc.Title,
 			DerivedTitle: doc.DerivedTitle,
 			DisplayTitle: doc.DisplayTitle,
+			ETag:         doc.ETag,
 			Document:     doc,
 		}, ""
 
@@ -834,7 +959,7 @@ func (ns *noteStore) mutateNote(req proto.NoteMutateRequest) (*proto.NoteMutateR
 
 func writeNoteJSONStream(writer *lockedWriter, payload any) {
 	raw, err := json.Marshal(payload)
-	if err != nil || len(raw) > noteMaxPayloadBytes {
+	if err != nil || len(raw) > proto.NoteMaxWirePayloadBytes {
 		_ = writer.control(proto.Control{Type: proto.ControlFileError, Code: proto.FileErrorTooLarge, Msg: "note payload too large"})
 		return
 	}

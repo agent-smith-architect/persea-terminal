@@ -2,7 +2,9 @@ package proto
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"image"
 	_ "image/gif"
 	_ "image/jpeg"
@@ -39,22 +41,24 @@ const (
 	FileErrorNoteInvalid   = "note_invalid"
 	FileErrorNoteQuota     = "note_quota"
 
-	NoteMaxBytes           = 1 << 20    // 1 MiB per note
-	NoteMaxMutateBytes     = 64 * 1024  // 64 KiB JSON mutate request
-	NoteMaxDocs            = 500        // max active notes per realm
-	NoteMaxTotalBytes      = 64 << 20   // 64 MiB aggregate cap (notes + trash + titles)
-	NoteMaxTitleRunes      = 120        // custom title display limit
-	NoteMaxTitleEntries    = 1000       // max entries in .titles.json
-	NoteMaxTitlesBytes     = 128 * 1024 // 128 KiB cap on .titles.json
-	NoteAssetMaxCount      = 500        // max attached images per realm
-	NoteAssetMaxTotalBytes = 128 << 20  // 128 MiB aggregate cap for note image assets (separate from text notes)
-	NoteAssetMaxDimension  = 16384      // max image width/height in pixels
-	NoteAssetMaxPixels     = 50_000_000 // 50 MP decoded pixel cap to prevent image bombs
+	NoteMaxBytes            = 1 << 20    // 1 MiB per note
+	NoteMaxWirePayloadBytes = 7 << 20    // 7 MiB broker/frontdoor JSON frame cap (covers 6x JSON escaping of 1 MiB note + metadata)
+	NoteMaxMutateBytes      = 64 * 1024  // 64 KiB JSON mutate request
+	NoteMaxDocs             = 500        // max active notes per realm
+	NoteMaxTotalBytes       = 64 << 20   // 64 MiB aggregate cap (notes + trash + titles)
+	NoteMaxTitleRunes       = 120        // custom title display limit
+	NoteMaxTitleEntries     = 1000       // max entries in .titles.json
+	NoteMaxTitlesBytes      = 512 * 1024 // 512 KiB cap on .titles.json (holds 1000 max-length multilingual titles + escaping)
+	NoteAssetMaxCount       = 500        // max attached images per realm
+	NoteAssetMaxTotalBytes  = 128 << 20  // 128 MiB aggregate cap for note image assets (separate from text notes)
+	NoteAssetMaxDimension   = 16384      // max image width/height in pixels
+	NoteAssetMaxPixels      = 50_000_000 // 50 MP decoded pixel cap to prevent image bombs
 )
 
 var (
 	noteNameRE      = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,79}\.md$`)
 	noteSHA256RE    = regexp.MustCompile(`^[0-9a-f]{64}$`)
+	noteETagRE      = regexp.MustCompile(`^[0-9a-f]{64}(?:-[0-9a-f]{16})?$`)
 	noteTrashIDRE   = regexp.MustCompile(`^[0-9]{10,16}-[0-9a-f]{16}$`)
 	noteAssetNameRE = regexp.MustCompile(`^[0-9a-f]{32}\.(?:png|jpg|gif|webp)$`)
 )
@@ -236,6 +240,28 @@ func ValidNoteSHA256(raw string) bool {
 	return noteSHA256RE.MatchString(raw)
 }
 
+// ValidNoteETag reports whether raw is a valid note representation ETag
+// (`<64hex>` or `<64hex>-<16hex>` incorporating a custom title hash).
+func ValidNoteETag(raw string) bool {
+	return noteETagRE.MatchString(raw)
+}
+
+// NoteDocETag returns the HTTP representation ETag for a note document.
+// Notes without a custom title use the body SHA-256 directly for backwards
+// compatibility; notes with a custom title append a 16-hex hash of the title
+// so conditional GETs detect title-only edits while PUT If-Match remains
+// strictly body-SHA CAS.
+func NoteDocETag(bodySHA256, title string) string {
+	if !ValidNoteSHA256(bodySHA256) {
+		return ""
+	}
+	if title == "" {
+		return bodySHA256
+	}
+	sum := sha256.Sum256([]byte(title))
+	return bodySHA256 + "-" + hex.EncodeToString(sum[:8])
+}
+
 // ValidNoteTrashID reports whether raw matches `<unix_ms>-<16hex>`.
 func ValidNoteTrashID(raw string) bool {
 	return noteTrashIDRE.MatchString(raw)
@@ -288,6 +314,7 @@ type NoteDocument struct {
 	DerivedTitle string `json:"derived_title"`
 	DisplayTitle string `json:"display_title"`
 	SHA256       string `json:"sha256"`
+	ETag         string `json:"etag,omitempty"`
 	Size         int64  `json:"size"`
 	ModTimeMs    int64  `json:"mtime_ms"`
 	Content      string `json:"content"`
@@ -319,6 +346,7 @@ type NoteMutateResponse struct {
 	Title         string        `json:"title,omitempty"`
 	DerivedTitle  string        `json:"derived_title,omitempty"`
 	DisplayTitle  string        `json:"display_title,omitempty"`
+	ETag          string        `json:"etag,omitempty"`
 	CurrentTitle  string        `json:"current_title,omitempty"`
 	TrashID       string        `json:"trash_id,omitempty"`
 	PreviousTitle string        `json:"previous_title,omitempty"`

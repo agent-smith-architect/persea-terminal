@@ -1784,6 +1784,226 @@ printf '# Preserved Note\n\nKeep across uninstall.\n' >"$notes_sentinel"
 install -m 0600 "$notes_sentinel" "$notes_dir/keep.md"
 pass 'notes realm directory provisions cleanly at 0700 and passes verify.sh'
 
+# P2-5: Historical custom Notes root preserved across config change: installing a
+# subsequent release that disables notes and points staging_root at a retained
+# release's custom notes_root MUST be refused before provisioning staging, and
+# uninstall.sh must refuse BEFORE deleting staging if a historical release owns it.
+custom_notes_rel_path="/var/lib/persea-custom-notes-hist"
+custom_notes_dir="$ROOT$custom_notes_rel_path/desk-a7"
+python3 - "$ROOT/etc/persea-terminal/host.json" "$custom_notes_rel_path" <<'PY'
+import json, sys
+path, custom_root = sys.argv[1], sys.argv[2]
+value = json.load(open(path, encoding="utf-8"))
+value["front"]["notes_root"] = custom_root
+for realm in value["realms"]:
+    if realm["id"] == "desk-a7":
+        realm["notes"] = True
+with open(path, "w", encoding="utf-8") as handle:
+    json.dump(value, handle, separators=(",", ":"))
+    handle.write("\n")
+PY
+env "${hermetic_env[@]}" "PERSEA_DEPLOY_ROOT=$ROOT" PERSEA_TEST_HEAD=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa "$DEPLOY_DIR/install.sh" --activate-local >/dev/null
+install -m 0600 "$notes_sentinel" "$custom_notes_dir/historical.md"
+python3 - "$ROOT/etc/persea-terminal/host.json" "$custom_notes_rel_path" <<'PY'
+import json, sys
+path, custom_root = sys.argv[1], sys.argv[2]
+value = json.load(open(path, encoding="utf-8"))
+value["front"].pop("notes_root", None)
+value["front"]["staging_root"] = custom_root
+value["front"]["image_upload_max_bytes"] = 4 * 1024 * 1024
+for realm in value["realms"]:
+    if realm["id"] == "desk-a7":
+        realm["notes"] = False
+        realm["image_staging"] = True
+with open(path, "w", encoding="utf-8") as handle:
+    json.dump(value, handle, separators=(",", ":"))
+    handle.write("\n")
+PY
+if env "${hermetic_env[@]}" "PERSEA_DEPLOY_ROOT=$ROOT" PERSEA_TEST_HEAD=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb "$DEPLOY_DIR/install.sh" --activate-local >"$TMP/hist-overlap.out" 2>"$TMP/hist-overlap.err"; then
+  fail 'install.sh allowed staging_root overlapping a historical release custom notes_root'
+fi
+grep -Fq 'staging_root overlaps preserved notes or review storage' "$TMP/hist-overlap.err" || fail 'unexpected error when refusing historical notes_root overlap'
+[[ -f $custom_notes_dir/historical.md ]] && cmp -s -- "$notes_sentinel" "$custom_notes_dir/historical.md" || fail 'rejected install altered historical custom notes file'
+pass 'install.sh refuses staging_root overlapping any retained release custom notes_root'
+
+# Restore default notes_root config and reinstall cleanly, then prune/remove the
+# historical custom-notes release so ONLY .persea-durable-store remains and verify
+# BOTH install.sh AND uninstall.sh still protect the historical custom Notes root!
+python3 - "$ROOT/etc/persea-terminal/host.json" <<'PY'
+import json, sys
+path = sys.argv[1]
+value = json.load(open(path, encoding="utf-8"))
+value["front"].pop("staging_root", None)
+value["front"].pop("notes_root", None)
+for realm in value["realms"]:
+    if realm["id"] == "desk-a7":
+        realm["notes"] = True
+        realm.pop("image_staging", None)
+with open(path, "w", encoding="utf-8") as handle:
+    json.dump(value, handle, separators=(",", ":"))
+    handle.write("\n")
+PY
+env "${hermetic_env[@]}" "PERSEA_DEPLOY_ROOT=$ROOT" PERSEA_TEST_HEAD=c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1 "$DEPLOY_DIR/install.sh" --activate-local --keep-releases 3 >/dev/null
+env "${hermetic_env[@]}" "PERSEA_DEPLOY_ROOT=$ROOT" PERSEA_TEST_HEAD=cccccccccccccccccccccccccccccccccccccccc "$DEPLOY_DIR/install.sh" --activate-local --keep-releases 3 >/dev/null
+env "${hermetic_env[@]}" "PERSEA_DEPLOY_ROOT=$ROOT" "$DEPLOY_DIR/verify.sh" --require-active >/dev/null
+if compgen -G "$ROOT/opt/persea-terminal/releases/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-*" >/dev/null; then
+  fail 'expected historical custom-notes release to be pruned by --keep-releases 3'
+fi
+[[ -f "$ROOT$custom_notes_rel_path/.persea-durable-store" ]] || fail 'missing .persea-durable-store marker in custom notes_root'
+python3 - "$ROOT/etc/persea-terminal/host.json" "$custom_notes_rel_path" <<'PY'
+import json, sys
+path, custom_root = sys.argv[1], sys.argv[2]
+value = json.load(open(path, encoding="utf-8"))
+value["front"]["staging_root"] = custom_root
+value["front"]["image_upload_max_bytes"] = 4 * 1024 * 1024
+for realm in value["realms"]:
+    if realm["id"] == "desk-a7":
+        realm["notes"] = False
+        realm["image_staging"] = True
+with open(path, "w", encoding="utf-8") as handle:
+    json.dump(value, handle, separators=(",", ":"))
+    handle.write("\n")
+PY
+if env "${hermetic_env[@]}" "PERSEA_DEPLOY_ROOT=$ROOT" PERSEA_TEST_HEAD=dddddddddddddddddddddddddddddddddddddddd "$DEPLOY_DIR/install.sh" --activate-local >"$TMP/pruned-overlap.out" 2>"$TMP/pruned-overlap.err"; then
+  fail 'install.sh allowed staging_root overlapping a pruned historical custom notes_root'
+fi
+grep -Fq 'staging_root overlaps preserved notes or review storage' "$TMP/pruned-overlap.err" || fail 'unexpected error when refusing pruned historical notes_root overlap'
+[[ -f $custom_notes_dir/historical.md ]] && cmp -s -- "$notes_sentinel" "$custom_notes_dir/historical.md" || fail 'pruned historical notes file altered'
+pass 'install.sh refuses staging_root overlapping pruned historical custom notes_root via durable marker'
+
+# P3-B: Independently exercise uninstall.sh refusal when a release staging_root
+# overlaps a preserved durable marker/registry (fail BEFORE touching current or notes!).
+# Simulate a legacy host that already had staging_root pointing at a directory
+# carrying a preserved durable root (by moving marker & registry aside during
+# install, restoring them, then running uninstall.sh).
+[[ -f "$ROOT/opt/persea-terminal/.durable-storage-roots.json" ]] || fail 'missing .durable-storage-roots.json after pruning'
+grep -Fq "$custom_notes_rel_path" "$ROOT/opt/persea-terminal/.durable-storage-roots.json" || fail '.durable-storage-roots.json did not preserve pruned custom notes_root'
+mv -- "$ROOT$custom_notes_rel_path/.persea-durable-store" "$TMP/durable-marker.saved"
+mv -- "$ROOT/opt/persea-terminal/.durable-storage-roots.json" "$TMP/durable-roots.saved"
+env "${hermetic_env[@]}" "PERSEA_DEPLOY_ROOT=$ROOT" PERSEA_TEST_HEAD=dddddddddddddddddddddddddddddddddddddddd "$DEPLOY_DIR/install.sh" --activate-local >/dev/null
+mv -- "$TMP/durable-marker.saved" "$ROOT$custom_notes_rel_path/.persea-durable-store"
+mv -- "$TMP/durable-roots.saved" "$ROOT/opt/persea-terminal/.durable-storage-roots.json"
+if env "${hermetic_env[@]}" "PERSEA_DEPLOY_ROOT=$ROOT" "$DEPLOY_DIR/uninstall.sh" >"$TMP/uninstall-overlap.out" 2>"$TMP/uninstall-overlap.err"; then
+  fail 'uninstall.sh proceeded when staging_root overlapped a preserved durable notes root'
+fi
+grep -Fq 'staging_root overlaps preserved notes or review storage' "$TMP/uninstall-overlap.err" || fail 'unexpected uninstall overlap error'
+[[ -L "$ROOT/opt/persea-terminal/current" && -f "$custom_notes_dir/historical.md" ]] || fail 'refused uninstall mutated current or deleted historical notes'
+pass 'uninstall.sh refuses BEFORE mutating units/current when staging overlaps preserved durable notes root'
+
+# Restore clean default notes_root host.json and install two releases so
+# previous points at a valid retained notes-enabled release for rollback testing.
+python3 - "$ROOT/etc/persea-terminal/host.json" <<'PY'
+import json, sys
+path = sys.argv[1]
+value = json.load(open(path, encoding="utf-8"))
+value["front"].pop("staging_root", None)
+value["front"].pop("notes_root", None)
+for realm in value["realms"]:
+    if realm["id"] == "desk-a7":
+        realm["notes"] = True
+        realm.pop("image_staging", None)
+with open(path, "w", encoding="utf-8") as handle:
+    json.dump(value, handle, separators=(",", ":"))
+    handle.write("\n")
+PY
+env "${hermetic_env[@]}" "PERSEA_DEPLOY_ROOT=$ROOT" PERSEA_TEST_HEAD=e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1 "$DEPLOY_DIR/install.sh" --activate-local >/dev/null
+env "${hermetic_env[@]}" "PERSEA_DEPLOY_ROOT=$ROOT" PERSEA_TEST_HEAD=eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee "$DEPLOY_DIR/install.sh" --activate-local >/dev/null
+env "${hermetic_env[@]}" "PERSEA_DEPLOY_ROOT=$ROOT" "$DEPLOY_DIR/verify.sh" --require-active >/dev/null
+active_rel_dir=$(readlink -f -- "$ROOT/opt/persea-terminal/current")
+prev_rel_dir=$(readlink -f -- "$ROOT/opt/persea-terminal/previous")
+[[ -d $prev_rel_dir && -f $prev_rel_dir/libexec/host-config.py ]] || fail 'missing previous release for rollback titles preflight test'
+cp -- "$prev_rel_dir/libexec/host-config.py" "$TMP/prev-host-config.py.saved"
+cp -- "$prev_rel_dir/MANIFEST.sha256" "$TMP/prev-MANIFEST.sha256.saved"
+chmod 0755 "$prev_rel_dir" "$prev_rel_dir/libexec"
+chmod 0644 "$prev_rel_dir/libexec/host-config.py" "$prev_rel_dir/MANIFEST.sha256"
+python3 - "$prev_rel_dir" <<'PY'
+import hashlib, pathlib, re, sys
+rel = pathlib.Path(sys.argv[1])
+hc = rel / "libexec/host-config.py"
+txt = re.sub(r"^PERSEA_NOTES_TITLES_MAX_BYTES\s*=.*\n", "", hc.read_text(encoding="utf-8"), flags=re.M)
+hc.write_text(txt, encoding="utf-8")
+digest = hashlib.sha256(hc.read_bytes()).hexdigest()
+lines = [f"{digest}  libexec/host-config.py" if l.endswith("  libexec/host-config.py") else l for l in (rel / "MANIFEST.sha256").read_text(encoding="utf-8").splitlines()]
+(rel / "MANIFEST.sha256").write_text("\n".join(lines) + "\n", encoding="utf-8")
+PY
+chmod 0444 "$prev_rel_dir/libexec/host-config.py" "$prev_rel_dir/MANIFEST.sha256"
+chmod 0555 "$prev_rel_dir" "$prev_rel_dir/libexec"
+python3 - "$notes_dir/.titles.json" <<'PY'
+import sys
+with open(sys.argv[1], "wb") as f:
+    f.write(b'{"v":1,"titles":{"a.md":"' + b"x" * (160 * 1024) + b'"}}\n')
+PY
+chmod 0600 "$notes_dir/.titles.json"
+if env "${hermetic_env[@]}" "PERSEA_DEPLOY_ROOT=$ROOT" "$DEPLOY_DIR/rollback.sh" >"$TMP/rb-titles.out" 2>"$TMP/rb-titles.err"; then
+  fail 'rollback.sh allowed downgrade with >128 KiB live .titles.json to pre-v0.1.94 release'
+fi
+grep -Fq 'live notes titles sidecar exceeds target release limit' "$TMP/rb-titles.err" || fail "unexpected rollback titles preflight error: $(cat "$TMP/rb-titles.err")"
+[[ $(readlink -f -- "$ROOT/opt/persea-terminal/current") == "$active_rel_dir" ]] || fail 'refused rollback mutated current symlink'
+rm -f -- "$notes_dir/.titles.json"
+chmod 0755 "$prev_rel_dir" "$prev_rel_dir/libexec"
+chmod 0644 "$prev_rel_dir/libexec/host-config.py" "$prev_rel_dir/MANIFEST.sha256"
+cp -- "$TMP/prev-host-config.py.saved" "$prev_rel_dir/libexec/host-config.py"
+cp -- "$TMP/prev-MANIFEST.sha256.saved" "$prev_rel_dir/MANIFEST.sha256"
+chmod 0444 "$prev_rel_dir/libexec/host-config.py" "$prev_rel_dir/MANIFEST.sha256"
+chmod 0555 "$prev_rel_dir" "$prev_rel_dir/libexec"
+pass 'rollback.sh refuses downgrade before stopping services when live .titles.json exceeds target limit'
+
+# P2-E / P2-F: rollback.sh must record durable roots from retained releases BEFORE
+# post-rollback pruning (even on a pre-v0.1.94 host lacking .durable-storage-roots.json),
+# and install.sh must fail BEFORE committing current/units when the ledger is unsafe.
+rm -f -- "$ROOT/opt/persea-terminal/.durable-storage-roots.json"
+env "${hermetic_env[@]}" "PERSEA_DEPLOY_ROOT=$ROOT" "$DEPLOY_DIR/rollback.sh" --keep-releases 2 >/dev/null
+[[ -f "$ROOT/opt/persea-terminal/.durable-storage-roots.json" ]] || fail 'rollback.sh failed to recreate .durable-storage-roots.json before pruning'
+[[ $(stat -c '%a' -- "$ROOT/opt/persea-terminal/.durable-storage-roots.json") == 600 ]] || fail 'rollback.sh created .durable-storage-roots.json with wrong mode'
+grep -Fq '/var/lib/persea-terminal-notes' "$ROOT/opt/persea-terminal/.durable-storage-roots.json" || fail 'rollback.sh durable roots ledger missing notes root'
+pass 'rollback.sh records durable storage roots at 0600 before release pruning'
+
+cur_before_bad_ledger=$(readlink -f -- "$ROOT/opt/persea-terminal/current")
+mv -- "$ROOT/opt/persea-terminal/.durable-storage-roots.json" "$TMP/good-durable-roots.saved"
+ln -s -- "$TMP/outside-ledger" "$ROOT/opt/persea-terminal/.durable-storage-roots.json"
+if env "${hermetic_env[@]}" "PERSEA_DEPLOY_ROOT=$ROOT" PERSEA_TEST_HEAD=f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1 "$DEPLOY_DIR/install.sh" --activate-local >"$TMP/bad-ledger.out" 2>"$TMP/bad-ledger.err"; then
+  fail 'install.sh succeeded with symlinked .durable-storage-roots.json'
+fi
+[[ $(readlink -f -- "$ROOT/opt/persea-terminal/current") == "$cur_before_bad_ledger" ]] || fail 'failed ledger persistence mutated current release'
+rm -f -- "$ROOT/opt/persea-terminal/.durable-storage-roots.json"
+mv -- "$TMP/good-durable-roots.saved" "$ROOT/opt/persea-terminal/.durable-storage-roots.json"
+pass 'install.sh aborts inside transaction without mutating current when durable roots ledger is unsafe'
+
+# P3-2: Exercise a REAL failure inside persea_record_durable_storage_roots AFTER
+# staging-overlap preflight passes (unwritable legacy unmarked historical root),
+# verifying current symlink and installed units remain untouched!
+ro_hist_rel="/var/lib/persea-ro-historical-notes"
+mkdir -p -- "$ROOT$ro_hist_rel"
+chmod 0555 -- "$ROOT$ro_hist_rel"
+cp -- "$ROOT/opt/persea-terminal/.durable-storage-roots.json" "$TMP/pre-ro-ledger.saved"
+python3 - "$ROOT/opt/persea-terminal/.durable-storage-roots.json" "$ro_hist_rel" <<'PY'
+import json, os, sys
+p, extra = sys.argv[1], sys.argv[2]
+data = json.load(open(p, encoding="utf-8"))
+data["roots"] = sorted(set(data.get("roots", [])) | {extra})
+with open(p, "w", encoding="utf-8") as fh:
+    json.dump(data, fh, separators=(",", ":"))
+    fh.write("\n")
+os.chmod(p, 0o600)
+PY
+cur_before_writer_fail=$(readlink -f -- "$ROOT/opt/persea-terminal/current")
+units_before_writer_fail=$(sha256sum "$ROOT/etc/systemd/system"/persea-terminal-*.service | sort)
+if env "${hermetic_env[@]}" "PERSEA_DEPLOY_ROOT=$ROOT" PERSEA_TEST_HEAD=f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2 "$DEPLOY_DIR/install.sh" --activate-local >"$TMP/writer-fail.out" 2>"$TMP/writer-fail.err"; then
+  chmod 0755 -- "$ROOT$ro_hist_rel"
+  fail 'install.sh succeeded despite persea_record_durable_storage_roots failure'
+fi
+grep -Fq 'failed to persist durable storage root inventory' "$TMP/writer-fail.err" || {
+  chmod 0755 -- "$ROOT$ro_hist_rel"
+  fail "expected ledger-writer failure message, got: $(cat "$TMP/writer-fail.err")"
+}
+[[ $(readlink -f -- "$ROOT/opt/persea-terminal/current") == "$cur_before_writer_fail" ]] || fail 'ledger-writer failure mutated current release'
+[[ $(sha256sum "$ROOT/etc/systemd/system"/persea-terminal-*.service | sort) == "$units_before_writer_fail" ]] || fail 'ledger-writer failure mutated installed units'
+chmod 0755 -- "$ROOT$ro_hist_rel"
+rmdir -- "$ROOT$ro_hist_rel"
+cp -- "$TMP/pre-ro-ledger.saved" "$ROOT/opt/persea-terminal/.durable-storage-roots.json"
+chmod 0600 -- "$ROOT/opt/persea-terminal/.durable-storage-roots.json"
+pass 'install.sh aborts before mutating current or units when durable-roots ledger writer fails after preflight'
+
 alias_store="$ROOT/var/lib/persea-terminal/aliases.json"
 preferences_store="$ROOT/var/lib/persea-terminal/preferences.json"
 snippet_store="$ROOT/var/lib/persea-terminal/snippets.json"

@@ -14,6 +14,7 @@ from typing import NamedTuple
 
 RELEASE = re.compile(r"[0-9a-f]{40}-[0-9a-f]{16}")
 ORDER = ".release-order.json"
+DURABLE_ROOTS = ".durable-storage-roots.json"
 QUARANTINE = re.compile(r"\.prune-[0-9a-f]{32}")
 DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 
@@ -132,16 +133,19 @@ def snapshot(root: Path, uid: int, gid: int) -> tuple[dict, set, dict]:
                 "unexpected release entry or unfinished stage; retaining all releases")
         require_no_mounts(path)
         entries[path.name] = release_metadata(path, uid, gid, device)
-    protected, pointers = protected_pointers(root, uid, entries)
+    protected, pointers = protected_pointers(root, uid, gid, entries)
     return entries, protected, pointers
 
 
-def protected_pointers(root: Path, uid: int, entries: dict) -> tuple[set, dict]:
+def protected_pointers(root: Path, uid: int, gid: int, entries: dict) -> tuple[set, dict]:
     releases = root / "releases"
     protected = set()
     pointers = {}
     for path in root.iterdir():
         if path.name in ("releases", ORDER):
+            continue
+        if path.name == DURABLE_ROOTS:
+            metadata(path, uid, gid, 0o600, False)
             continue
         # Hidden transaction pointers can be part of a multi-step transition.
         # Keep everything until that transaction has been resolved.
@@ -264,7 +268,7 @@ def remove_release(root: Path, parent: int, name: str, inventory: Inventory,
                 "unsafe quarantine directory")
         # Re-read all pointers for every victim, after opening it and immediately
         # before detaching its name. Cooperating transactions hold the same lock.
-        protected, fresh_pointers = protected_pointers(root, uid, entries)
+        protected, fresh_pointers = protected_pointers(root, uid, gid, entries)
         require(name not in protected and fresh_pointers == pointers,
                 "release pointers changed before removal")
         require(witness(os.stat(name, dir_fd=parent, follow_symlinks=False)) == witness(expected),
@@ -282,7 +286,7 @@ def remove_release(root: Path, parent: int, name: str, inventory: Inventory,
         check_directory(victim, mount_id(parent), inventory, "", set(inventory.children[""]),
                         writable=True)
         os.fchmod(victim, 0o555)
-        _, fresh_pointers = protected_pointers(root, uid, entries)
+        _, fresh_pointers = protected_pointers(root, uid, gid, entries)
         require(fresh_pointers == pointers, "release pointers changed during quarantine")
         require_no_mounts(root / "releases" / quarantine)
         remove_tree(victim, mount_id(parent), inventory)

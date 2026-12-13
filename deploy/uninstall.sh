@@ -24,6 +24,11 @@ done
 [[ -n $current_target ]] || persea_die 'current release is missing'
 current_release="$install_root/$current_target"
 persea_verify_release "$current_release"
+staging_root=$(persea_path "$(persea_release_staging_root "$current_release")")
+notes_root=$(persea_path "$(persea_release_notes_root "$current_release")")
+# Fail BEFORE mutating units or symlinks if staging overlaps current or any
+# historical retained release's preserved Notes or Reviews storage.
+persea_assert_staging_no_preserved_overlap "$staging_root" "$install_root" "$current_release"
 persea_read_release_inventory "$current_release" current_units
 broker_units=("${current_units[@]:0:${#current_units[@]}-1}")
 systemctl stop persea-terminal-front.service "${broker_units[@]}"
@@ -36,20 +41,7 @@ rm -f -- "$install_root/current" "$install_root/previous"
 systemctl daemon-reload
 # Staged operator images are ephemeral content on a 6-hour TTL; unlike the
 # alias store, reviews, and notes they carry no identity worth preserving
-# across an uninstall. Refuse removal if staging overlaps review or notes roots.
-staging_root=$(persea_path "$(persea_release_staging_root "$current_release")")
-review_root=$(persea_path "$(persea_release_review_root "$current_release")")
-notes_root=$(persea_path "$(persea_release_notes_root "$current_release")")
-python3 - "$staging_root" "$review_root" "$notes_root" <<'PY' || persea_die 'refusing uninstall staging removal overlapping preserved notes/reviews'
-import os, sys
-staging, review, notes = sys.argv[1], sys.argv[2], sys.argv[3]
-def overlap(a, b):
-    a, b = os.path.normpath(a), os.path.normpath(b)
-    return a == b or a.startswith(b + "/") or b.startswith(a + "/")
-for other, label in ((review, "review_root"), (notes, "notes_root")):
-    if overlap(staging, other) or overlap(os.path.realpath(staging), os.path.realpath(other)):
-        raise SystemExit(f"staging_root {staging} overlaps {label} {other}")
-PY
+# across an uninstall.
 staged_images_removed=0
 if [[ -d $staging_root && ! -L $staging_root ]]; then
   rm -rf -- "$staging_root"

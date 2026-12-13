@@ -40,6 +40,7 @@ export type NoteDocument = Readonly<{
   derived_title: string;
   display_title: string;
   sha256: string;
+  etag?: string;
   size: number;
   mtime_ms: number;
   content: string;
@@ -69,6 +70,7 @@ export type NoteMutateResult =
       title?: string;
       derivedTitle?: string;
       displayTitle?: string;
+      etag?: string;
       trashId?: string;
       previousTitle?: string;
       doc?: NoteDocument;
@@ -117,13 +119,15 @@ export type AppendMergeResult =
  * Conservative, provably lossless append-only conflict merge.
  * Only merges automatically when there is zero ambiguity:
  * - identical: `local === remote`
- * - remote_only: `local === base` OR `local` is already a strict prefix of `remote`
- * - local_only: `remote === base` OR `remote` is already a strict prefix of `local`
+ * - remote_only: `local === base` OR (`base.length > 0`, both retain `base` as an
+ *   exact prefix, and `local` is already a strict prefix of `remote`)
+ * - local_only: `remote === base` OR (`base.length > 0`, both retain `base` as an
+ *   exact prefix, and `remote` is already a strict prefix of `local`)
  * - append_merge: `base.length > 0` and BOTH `local` and `remote` preserved `base`
  *   as an exact prefix and appended disjoint tails (never merging two unrelated
- *   documents when `base === ""`).
- * Any overlapping or mid-document divergence returns `{ ok: false }` so the user
- * chooses [Keep both], [Overwrite], or [Reload disk] explicitly.
+ *   documents when `base === ""` and never silently reverting deletions).
+ * Any overlapping, deletion, or mid-document divergence returns `{ ok: false }` so
+ * the user chooses [Keep both], [Overwrite], or [Reload disk] explicitly.
  */
 export function strictAppendOnlyMerge(base: string, local: string, remote: string): AppendMergeResult {
   if (local === remote) {
@@ -135,29 +139,19 @@ export function strictAppendOnlyMerge(base: string, local: string, remote: strin
   if (remote === base) {
     return Object.freeze({ ok: true, merged: local, kind: "local_only" });
   }
-  if (remote.length > 0 && local.startsWith(remote)) {
-    return Object.freeze({ ok: true, merged: local, kind: "local_only" });
-  }
-  if (local.length > 0 && remote.startsWith(local)) {
-    return Object.freeze({ ok: true, merged: remote, kind: "remote_only" });
-  }
-  if (base.length === 0) {
+  if (base.length === 0 || !remote.startsWith(base) || !local.startsWith(base)) {
     return Object.freeze({ ok: false });
   }
-  if (remote.startsWith(base) && local.startsWith(base)) {
-    const remoteTail = remote.slice(base.length);
-    const localTail = local.slice(base.length);
-    if (remoteTail === "") {
-      return Object.freeze({ ok: true, merged: local, kind: "local_only" });
-    }
-    if (localTail === "") {
-      return Object.freeze({ ok: true, merged: remote, kind: "remote_only" });
-    }
-    const needNewline = !remote.endsWith("\n") && !localTail.startsWith("\n");
-    const merged = needNewline ? `${remote}\n${localTail}` : `${remote}${localTail}`;
-    return Object.freeze({ ok: true, merged, kind: "append_merge" });
+  if (local.startsWith(remote)) {
+    return Object.freeze({ ok: true, merged: local, kind: "local_only" });
   }
-  return Object.freeze({ ok: false });
+  if (remote.startsWith(local)) {
+    return Object.freeze({ ok: true, merged: remote, kind: "remote_only" });
+  }
+  const localTail = local.slice(base.length);
+  const needNewline = !remote.endsWith("\n") && !localTail.startsWith("\n");
+  const merged = needNewline ? `${remote}\n${localTail}` : `${remote}${localTail}`;
+  return Object.freeze({ ok: true, merged, kind: "append_merge" });
 }
 
 async function readErrorPayload(resp: Response): Promise<Readonly<{ code: string; message: string }>> {
@@ -350,6 +344,7 @@ export async function mutateNote(
     title?: string;
     derived_title?: string;
     display_title?: string;
+    etag?: string;
     trash_id?: string;
     previous_title?: string;
     document?: NoteDocument;
@@ -361,6 +356,7 @@ export async function mutateNote(
     ...(data.title !== undefined ? { title: data.title } : {}),
     ...(data.derived_title !== undefined ? { derivedTitle: data.derived_title } : {}),
     ...(data.display_title !== undefined ? { displayTitle: data.display_title } : {}),
+    ...(data.etag !== undefined ? { etag: data.etag } : {}),
     ...(data.trash_id !== undefined ? { trashId: data.trash_id } : {}),
     ...(data.previous_title !== undefined ? { previousTitle: data.previous_title } : {}),
     ...(data.document ? { doc: data.document } : {}),
@@ -450,18 +446,162 @@ export function buildNoteAssetUrl(realm: string, assetName: string): string | un
   return `/api/notes/asset?${params.toString()}`;
 }
 
+const NOTE_ASSET_LINK_RE = /(\]\()assets\/([0-9a-f]{32}\.(?:png|jpg|gif|webp))(\))/g;
+
+function rewriteOutsideInlineCode(chunk: string, trimmedDir: string): string {
+  const replaceSegment = (seg: string): string =>
+    seg.replace(NOTE_ASSET_LINK_RE, (_m, open: string, name: string, close: string) => `${open}${trimmedDir}/assets/${name}${close}`);
+
+  let out = "";
+  let plainStart = 0;
+  let i = 0;
+  while (i < chunk.length) {
+    if (chunk[i] !== "`") {
+      i += 1;
+      continue;
+    }
+    let runEnd = i;
+    while (runEnd < chunk.length && chunk[runEnd] === "`") runEnd += 1;
+    const tickLen = runEnd - i;
+
+    // Find a matching closing run of exact length `tickLen`.
+    let j = runEnd;
+    let closeStart = -1;
+    while (j < chunk.length) {
+      if (chunk[j] !== "`") {
+        j += 1;
+        continue;
+      }
+      let k = j;
+      while (k < chunk.length && chunk[k] === "`") k += 1;
+      if (k - j === tickLen) {
+        closeStart = j;
+        break;
+      }
+      j = k;
+    }
+    if (closeStart >= 0) {
+      out += replaceSegment(chunk.slice(plainStart, i));
+      out += chunk.slice(i, closeStart + tickLen);
+      i = closeStart + tickLen;
+      plainStart = i;
+    } else {
+      // Unmatched backtick run is literal text per CommonMark.
+      i = runEnd;
+    }
+  }
+  if (plainStart < chunk.length) {
+    out += replaceSegment(chunk.slice(plainStart));
+  }
+  return out;
+}
+
+function stripBlockquotePrefix(lineBody: string): Readonly<{ quoteDepth: number; rest: string }> {
+  let pos = 0;
+  let depth = 0;
+  while (pos < lineBody.length) {
+    const m = /^ {0,3}>[ \t]?/.exec(lineBody.slice(pos));
+    if (!m) break;
+    depth += 1;
+    pos += m[0].length;
+  }
+  return { quoteDepth: depth, rest: lineBody.slice(pos) };
+}
+
 /**
  * Rewrites relative `assets/<32hex>.<ext>` Markdown links to absolute
  * `<notesDir>/assets/<32hex>.<ext>` paths when sending Note text to a terminal
  * Composer so agents running in arbitrary working directories can open them.
+ * Preserves literal examples inside top-level or blockquoted fenced code
+ * blocks, 4-space/tab indented code blocks, and inline code spans.
  */
 export function rewriteNoteAssetLinksToAbsolute(markdown: string, notesDir: string): string {
   const trimmed = notesDir.replace(/\/+$/, "");
   if (!trimmed || !trimmed.startsWith("/")) return markdown;
-  return markdown.replace(
-    /(\]\()assets\/([0-9a-f]{32}\.(?:png|jpg|gif|webp))(\))/g,
-    `$1${trimmed}/assets/$2$3`,
-  );
+  if (!markdown.includes("assets/")) return markdown;
+
+  const lines = markdown.match(/[^\r\n]*(?:\r\n|\r|\n)?/g) ?? [markdown];
+  let out = "";
+  let proseBuf = "";
+  let fenceChar: "`" | "~" | "" = "";
+  let fenceLen = 0;
+  let fenceQuoteDepth = 0;
+  let canStartIndentedCode = true;
+
+  const flushProse = (): void => {
+    if (!proseBuf) return;
+    out += rewriteOutsideInlineCode(proseBuf, trimmed);
+    proseBuf = "";
+  };
+
+  for (const rawLine of lines) {
+    if (!rawLine) continue;
+    const lineBody = rawLine.replace(/(?:\r\n|\r|\n)$/, "");
+    const { quoteDepth, rest } = stripBlockquotePrefix(lineBody);
+
+    if (fenceChar) {
+      if (quoteDepth < fenceQuoteDepth) {
+        // Blockquote ended; close the blockquoted fence and process this line normally.
+        fenceChar = "";
+        fenceLen = 0;
+        fenceQuoteDepth = 0;
+        canStartIndentedCode = true;
+      } else {
+        out += rawLine;
+        const closeMatch = /^ {0,3}(`{3,}|~{3,})[ \t]*$/.exec(rest);
+        if (quoteDepth === fenceQuoteDepth && closeMatch && closeMatch[1]![0] === fenceChar && closeMatch[1]!.length >= fenceLen) {
+          fenceChar = "";
+          fenceLen = 0;
+          fenceQuoteDepth = 0;
+          canStartIndentedCode = true;
+        }
+        continue;
+      }
+    }
+
+    const openMatch = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(rest);
+    if (openMatch) {
+      const marker = openMatch[1]!;
+      const info = openMatch[2] ?? "";
+      // CommonMark: backtick fence info strings cannot contain backticks.
+      if (marker[0] === "~" || !info.includes("`")) {
+        flushProse();
+        fenceChar = marker[0] as "`" | "~";
+        fenceLen = marker.length;
+        fenceQuoteDepth = quoteDepth;
+        canStartIndentedCode = true;
+        out += rawLine;
+        continue;
+      }
+    }
+    if (/^[ \t]*$/.test(rest)) {
+      flushProse();
+      canStartIndentedCode = true;
+      out += rawLine;
+      continue;
+    }
+    if (canStartIndentedCode && /^(?: {4}|\t)/.test(rest)) {
+      flushProse();
+      out += rawLine;
+      continue;
+    }
+    // Single-line CommonMark block boundaries (ATX headings, thematic breaks)
+    // terminate paragraphs, so a 4-space indented code block may start right
+    // on the next line without an intervening blank line.
+    if (
+      /^ {0,3}#{1,6}(?:[ \t]|$)/.test(rest)
+      || /^ {0,3}(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})$/.test(rest)
+    ) {
+      canStartIndentedCode = true;
+      proseBuf += rawLine;
+      flushProse();
+      continue;
+    }
+    canStartIndentedCode = false;
+    proseBuf += rawLine;
+  }
+  flushProse();
+  return out;
 }
 
 export async function uploadNoteAsset(

@@ -218,7 +218,13 @@ func (ns *noteStore) assetUsageLocked() (count int, totalBytes int64, err error)
 			continue
 		}
 		info, lerr := os.Lstat(filepath.Join(ns.assetsDir, name))
-		if lerr != nil || !info.Mode().IsRegular() {
+		if lerr != nil {
+			if errors.Is(lerr, os.ErrNotExist) {
+				continue
+			}
+			return 0, 0, lerr
+		}
+		if !info.Mode().IsRegular() {
 			continue
 		}
 		count++
@@ -328,8 +334,37 @@ func (ns *noteStore) putNoteAsset(declaredMedia string, data []byte) (*proto.Not
 				ns.mu.Unlock()
 				return nil, proto.FileErrorIO
 			}
+			if freshInfo, ferr := os.Lstat(targetPath); ferr == nil {
+				if freshInfo.Mode()&os.ModeSymlink != 0 || !freshInfo.Mode().IsRegular() {
+					ns.mu.Unlock()
+					return nil, proto.FileErrorIO
+				}
+				linfo = freshInfo
+			} else if !errors.Is(ferr, os.ErrNotExist) {
+				ns.mu.Unlock()
+				return nil, proto.FileErrorIO
+			} else {
+				// Disappeared while unlocked: check full creation quota before publishing.
+				linfo = nil
+			}
 		}
-		// Existing file was corrupted/tampered; atomically replace with verified bytes.
+		// Existing file was corrupted/tampered (or vanished after unlock); enforce
+		// positive byte growth (and count if vanished) against the asset quota.
+		var curSize int64
+		if linfo != nil {
+			curSize = linfo.Size()
+		}
+		if linfo == nil || size > curSize {
+			count, totalBytes, uerr := ns.assetUsageLocked()
+			if uerr != nil {
+				ns.mu.Unlock()
+				return nil, proto.FileErrorIO
+			}
+			if (linfo == nil && count >= proto.NoteAssetMaxCount) || totalBytes+(size-curSize) > proto.NoteAssetMaxTotalBytes {
+				ns.mu.Unlock()
+				return nil, proto.FileErrorNoteQuota
+			}
+		}
 		if err := os.Rename(tmpPath, targetPath); err != nil {
 			ns.mu.Unlock()
 			return nil, proto.FileErrorIO

@@ -601,7 +601,7 @@ func DecodeClientControl(payload []byte) (Control, error) {
 	case ControlNoteList:
 	case ControlNoteGet:
 		allowed["name"], allowed["expected_sha"] = true, true
-		if !ValidNoteName(c.Name) || (c.ExpectedSHA != "" && !ValidNoteSHA256(c.ExpectedSHA)) {
+		if !ValidNoteName(c.Name) || (c.ExpectedSHA != "" && !ValidNoteETag(c.ExpectedSHA)) {
 			return Control{}, fmt.Errorf("invalid note_get")
 		}
 	case ControlNotePut:

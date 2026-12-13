@@ -165,6 +165,16 @@ class RetentionTests(unittest.TestCase):
         self.assertEqual(path.read_text(), value)
         self.assertEqual(self.remaining(), set(self.names))
 
+    def test_durable_roots_ledger_allowed_only_when_owner_only_regular_file(self) -> None:
+        ledger = self.root / ".durable-storage-roots.json"
+        ledger.write_text('{"v":1,"roots":["/var/lib/custom-notes"]}\n', encoding="utf-8")
+        os.chmod(ledger, 0o644)
+        self.prune(3, skipped=True)
+        self.assertEqual(self.remaining(), set(self.names))
+        os.chmod(ledger, 0o600)
+        self.prune(3, skipped=False)
+        self.assertEqual(self.remaining(), set(self.names[:2] + self.names[-1:]))
+
     def test_wrong_owner_skips_all_deletion(self) -> None:
         victim = self.releases / self.names[2]
         subprocess.run(["sudo", "-n", "chown", "0:0", str(victim)], check=True)

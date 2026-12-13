@@ -136,8 +136,13 @@ assertDeepEqual(strictAppendOnlyMerge("base\n", "base\nA", "base\nA\nB"), {
   merged: "base\nA\nB",
   kind: "remote_only",
 });
-// Empty base (create conflict) must NEVER concatenate two unrelated documents!
+// Empty base (create conflict) must NEVER concatenate or subsume unrelated documents!
 assertDeepEqual(strictAppendOnlyMerge("", "local doc", "remote doc"), { ok: false });
+assertDeepEqual(strictAppendOnlyMerge("", "ab", "a"), { ok: false });
+assertDeepEqual(strictAppendOnlyMerge("", "a", "ab"), { ok: false });
+// Deletions & mid-doc replacements must NEVER be silently reversed by prefix checks!
+assertDeepEqual(strictAppendOnlyMerge("one\ntwo", "one\ntwo\nthree", "one"), { ok: false });
+assertDeepEqual(strictAppendOnlyMerge("one\ntwo", "one", "one\ntwo\nthree"), { ok: false });
 assertDeepEqual(strictAppendOnlyMerge("base\n", "base\nlocal", "base\nagent"), {
   ok: true,
   merged: "base\nagent\nlocal",
@@ -183,6 +188,62 @@ for (let i = 0; i < 20; i += 1) {
   assertEqual(
     rewritten,
     `See ![shot](/var/lib/persea-terminal-notes/local/assets/${hash32}.png) and [ext](https://example.com).`,
+  );
+
+  // Code examples (fenced blocks, blockquoted fences, 4-space/tab indented code,
+  // and inline code spans) must NOT be rewritten, while live Markdown links
+  // outside code, inside regular blockquotes, and after unmatched backticks ARE.
+  const withCodeExamples = [
+    `Real: ![live](assets/${hash32}.png)`,
+    `Inline: \`![example](assets/${hash32}.png)\` and \`\`![double](assets/${hash32}.jpg)\`\``,
+    `Unmatched \` backtick still rewrites ![after](assets/${hash32}.webp)`,
+    "",
+    `    ![indented4](assets/${hash32}.png)`,
+    `\t![indentedTab](assets/${hash32}.jpg)`,
+    "# Heading",
+    `    ![after-heading](assets/${hash32}.png)`,
+    "---",
+    `    ![after-hr](assets/${hash32}.jpg)`,
+    "",
+    "> ~~~",
+    `> ![quoted-fence](assets/${hash32}.png)`,
+    "> ~~~",
+    `> Real quoted: ![quoted-live](assets/${hash32}.png)`,
+    "```markdown",
+    `![fenced](assets/${hash32}.png)`,
+    "```",
+    "~~~~",
+    `![tilde](assets/${hash32}.gif)`,
+    "~~~~",
+    `Trailing: ![end](assets/${hash32}.png)`,
+  ].join("\n");
+  const expectedCodePreserved = [
+    `Real: ![live](/var/lib/persea-terminal-notes/local/assets/${hash32}.png)`,
+    `Inline: \`![example](assets/${hash32}.png)\` and \`\`![double](assets/${hash32}.jpg)\`\``,
+    `Unmatched \` backtick still rewrites ![after](/var/lib/persea-terminal-notes/local/assets/${hash32}.webp)`,
+    "",
+    `    ![indented4](assets/${hash32}.png)`,
+    `\t![indentedTab](assets/${hash32}.jpg)`,
+    "# Heading",
+    `    ![after-heading](assets/${hash32}.png)`,
+    "---",
+    `    ![after-hr](assets/${hash32}.jpg)`,
+    "",
+    "> ~~~",
+    `> ![quoted-fence](assets/${hash32}.png)`,
+    "> ~~~",
+    `> Real quoted: ![quoted-live](/var/lib/persea-terminal-notes/local/assets/${hash32}.png)`,
+    "```markdown",
+    `![fenced](assets/${hash32}.png)`,
+    "```",
+    "~~~~",
+    `![tilde](assets/${hash32}.gif)`,
+    "~~~~",
+    `Trailing: ![end](/var/lib/persea-terminal-notes/local/assets/${hash32}.png)`,
+  ].join("\n");
+  assertEqual(
+    rewriteNoteAssetLinksToAbsolute(withCodeExamples, "/var/lib/persea-terminal-notes/local"),
+    expectedCodePreserved,
   );
 
   void computeNoteAssetName(pngSig).then((computed) => {
