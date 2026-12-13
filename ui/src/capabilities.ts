@@ -6,6 +6,7 @@ export type DocumentCapabilities = Readonly<{
   filePreviewUrl?: string;
   fileBrowserRealms: readonly string[];
   reviewRealms: readonly string[];
+  noteRealms: readonly string[];
   usageGauge: boolean;
   ephemeralApi: boolean;
 }>;
@@ -16,7 +17,15 @@ export type DocumentCapabilities = Readonly<{
  * extra HTTP requests or 404 responses occur during page boot.
  */
 export function readDocumentCapabilities(doc: Document | undefined): DocumentCapabilities {
-  if (!doc) return Object.freeze({ fileBrowserRealms: Object.freeze([]), reviewRealms: Object.freeze([]), usageGauge: false, ephemeralApi: false });
+  if (!doc) {
+    return Object.freeze({
+      fileBrowserRealms: Object.freeze([]),
+      reviewRealms: Object.freeze([]),
+      noteRealms: Object.freeze([]),
+      usageGauge: false,
+      ephemeralApi: false,
+    });
+  }
   const meta = doc.querySelector<HTMLMetaElement>('meta[name="persea-file-preview-url"]');
   const raw = meta?.content?.trim() ?? "";
   const filePreviewUrl = raw ? parseSafeHttpUrl(raw) : undefined;
@@ -44,6 +53,7 @@ export function readDocumentCapabilities(doc: Document | undefined): DocumentCap
     ...(filePreviewUrl ? { filePreviewUrl } : {}),
     fileBrowserRealms: parseRealmList("persea-file-browser-realms"),
     reviewRealms: parseRealmList("persea-review-realms"),
+    noteRealms: parseRealmList("persea-note-realms"),
     usageGauge,
     ephemeralApi,
   });

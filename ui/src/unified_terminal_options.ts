@@ -161,6 +161,8 @@ export type UnifiedTerminalPageOptions = Readonly<{
   filePreviewUrl?: string;
   // Realms advertising built-in `/api/files/*` file-browser support.
   fileBrowserRealms?: readonly string[];
+  // Realms advertising durable `/api/notes*` Markdown notes support.
+  noteRealms?: readonly string[];
   // Fallback realm name when composerStorageScope is absent (tests/mock panes).
   paneRealm?: string;
   // Active pane working directory (from `/api/inventory` `pane_path`) used to
@@ -184,6 +186,9 @@ export type UnifiedTerminalPageOptions = Readonly<{
   // Optional toggle for opening the document host's file browser drawer on the
   // active realm (used by the Single Terminal toolbar button).
   onBrowseFiles?(realm: string): void;
+  // Optional toggle for opening the document host's Notes drawer on the active
+  // realm (used by the Single Terminal toolbar button and mobile sheet).
+  onOpenNotes?(realm: string): void;
   // Optional toggle for opening or resuming the document host's ephemeral Quick
   // Shell drawer on standalone /terminal. Never passed to workspace cells or
   // Quick Shell's own inner terminal, preventing nested Quick Shells.

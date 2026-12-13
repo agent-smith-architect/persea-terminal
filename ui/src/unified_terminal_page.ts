@@ -351,6 +351,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   private selectLinkLayer?: HTMLDivElement;
   private filePreviewUrl?: string;
   private fileBrowserRealms: readonly string[] = Object.freeze([]);
+  private noteRealms: readonly string[] = Object.freeze([]);
   private paneRealm?: string;
   private panePath?: string;
   private panePathUpdatedAtMs = 0;
@@ -368,11 +369,14 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   private beginFileActivationCb?: UnifiedTerminalPageOptions["beginFileActivation"];
   private onOpenFileCb?: UnifiedTerminalPageOptions["onOpenFile"];
   private onBrowseFilesCb?: UnifiedTerminalPageOptions["onBrowseFiles"];
+  private onOpenNotesCb?: UnifiedTerminalPageOptions["onOpenNotes"];
   private onQuickShellCb?: UnifiedTerminalPageOptions["onQuickShell"];
   private onSleepPaneCb?: UnifiedTerminalPageOptions["onSleepPane"];
   private identitySleepButton?: HTMLButtonElement;
   private filesToolbarBtn?: HTMLButtonElement;
   private browseFilesTile?: HTMLButtonElement;
+  private notesToolbarBtn?: HTMLButtonElement;
+  private notesTile?: HTMLButtonElement;
   private quickShellToolbarBtn?: HTMLButtonElement;
   private quickShellToolbarDot?: HTMLSpanElement;
   private quickShellToolbarCount?: HTMLSpanElement;
@@ -1327,8 +1331,9 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     }
     this.onOpenFileCb = options.onOpenFile;
     this.onBrowseFilesCb = options.onBrowseFiles;
+    this.onOpenNotesCb = options.onOpenNotes;
     this.onQuickShellCb = options.onQuickShell;
-    if (!options.workspaceCell && (options.onBrowseFiles || options.onQuickShell)) {
+    if (!options.workspaceCell && (options.onBrowseFiles || options.onOpenNotes || options.onQuickShell)) {
       const standaloneExtras: HTMLElement[] = [];
       if (options.onBrowseFiles) {
         const filesBtn = document.createElement("button");
@@ -1352,6 +1357,29 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
         ));
         this.filesToolbarBtn = filesBtn;
         standaloneExtras.push(filesBtn);
+      }
+      if (options.onOpenNotes) {
+        const notesBtn = document.createElement("button");
+        notesBtn.type = "button";
+        notesBtn.className = "persea-unified-notes";
+        notesBtn.textContent = "Notes";
+        notesBtn.title = "Open Notes drawer";
+        notesBtn.setAttribute("aria-label", "Open Notes drawer");
+        notesBtn.hidden = true;
+        this.cleanupListeners.push(bindTapActivation(
+          notesBtn,
+          () => {
+            const realm = this.currentPaneRealm();
+            if (realm && this.noteRealms.includes(realm)) {
+              this.onOpenNotesCb?.(realm);
+            }
+          },
+          () => undefined,
+          () => !this.closed && !notesBtn.hidden,
+          () => this.keyInteractionGeneration,
+        ));
+        this.notesToolbarBtn = notesBtn;
+        standaloneExtras.push(notesBtn);
       }
       if (options.onQuickShell) {
         const quickShellBtn = document.createElement("button");
@@ -1773,6 +1801,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.readerSplit = readerSplit;
     this.filePreviewUrl = options.filePreviewUrl ? parseSafeHttpUrl(options.filePreviewUrl) : undefined;
     this.fileBrowserRealms = options.fileBrowserRealms ? Object.freeze([...options.fileBrowserRealms]) : Object.freeze([]);
+    this.noteRealms = options.noteRealms ? Object.freeze([...options.noteRealms]) : Object.freeze([]);
     this.paneRealm = options.paneRealm;
     this.beginFileActivationCb = options.beginFileActivation;
     const initialPanePath = normalizeAbsoluteDirPath(options.panePath);
@@ -1785,6 +1814,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       this.panePathStatus = "known";
     }
     this.syncFilesToolbarButton();
+    this.syncNotesToolbarButton();
 
     const fitWidthChip = document.createElement("div");
     fitWidthChip.className = "persea-unified-fit-chip";
@@ -3223,6 +3253,23 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     ));
     this.browseFilesTile = browseFilesTile;
     this.syncFilesToolbarButton();
+    const notesTile = tile("\uD83D\uDCDD", "Notes", "Open durable Markdown notes");
+    notesTile.hidden = true;
+    notesTile.classList.add("persea-unified-sheet__notes");
+    this.cleanupListeners.push(bindGenerationFencedClickActivation(
+      notesTile,
+      (event) => {
+        if (!event.isTrusted || this.closed || notesTile.hidden) return;
+        const realm = this.currentPaneRealm();
+        if (!realm || !this.noteRealms.includes(realm)) return;
+        this.setSheet(false);
+        this.onOpenNotesCb?.(realm);
+      },
+      () => !this.closed && !notesTile.hidden,
+      () => this.keyInteractionGeneration,
+    ));
+    this.notesTile = notesTile;
+    this.syncNotesToolbarButton();
     const quickShellTile = tile(">_", "Quick shell", "Open ephemeral quick shell");
     quickShellTile.hidden = true;
     quickShellTile.classList.add("persea-unified-sheet__quick-shell");
@@ -3240,7 +3287,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.syncQuickShellControls();
     const actionsGrid = document.createElement("div");
     actionsGrid.className = "persea-unified-sheet__grid";
-    actionsGrid.append(keys, imageTile, findTile, readerSplitTile, browseFilesTile, quickShellTile, keyboardSettings, help, hideKeyboardTile, openLinkTile);
+    actionsGrid.append(keys, imageTile, findTile, readerSplitTile, browseFilesTile, notesTile, quickShellTile, keyboardSettings, help, hideKeyboardTile, openLinkTile);
     const scrollback = document.createElement("section"); scrollback.className = "persea-unified-sheet__scrollback";
     const scrollbackStatus = document.createElement("output"); scrollbackStatus.setAttribute("role", "status");
     const chooseHistory = (rows: ScrollbackRows, inherit: boolean): void => {
@@ -6593,6 +6640,15 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     if (this.browseFilesTile) this.browseFilesTile.hidden = !available;
   }
 
+  private syncNotesToolbarButton(): void {
+    const realm = this.currentPaneRealm();
+    const available = !this.workspaceCellMode
+      && Boolean(this.onOpenNotesCb)
+      && Boolean(realm && this.noteRealms.includes(realm));
+    if (this.notesToolbarBtn) this.notesToolbarBtn.hidden = !available;
+    if (this.notesTile) this.notesTile.hidden = !available;
+  }
+
   setQuickShellState(state: UnifiedQuickShellUIState): void {
     if (this.closed) return;
     this.quickShellState = Object.freeze({ ...state });
@@ -8453,6 +8509,10 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       this.filesToolbarBtn.hidden = true;
       this.filesToolbarBtn.remove();
     }
+    if (workspaceCell && this.notesToolbarBtn) {
+      this.notesToolbarBtn.hidden = true;
+      this.notesToolbarBtn.remove();
+    }
     if (workspaceCell && this.quickShellToolbarBtn) {
       this.quickShellToolbarBtn.hidden = true;
       this.quickShellToolbarBtn.remove();
@@ -8480,6 +8540,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     beginFileActivation?: UnifiedTerminalPageOptions["beginFileActivation"];
     onOpenFile?: UnifiedTerminalPageOptions["onOpenFile"];
     onBrowseFiles?: UnifiedTerminalPageOptions["onBrowseFiles"];
+    onOpenNotes?: UnifiedTerminalPageOptions["onOpenNotes"];
     onQuickShell?: UnifiedTerminalPageOptions["onQuickShell"];
     onSleepPane?: UnifiedTerminalPageOptions["onSleepPane"];
   }>): void {
@@ -8490,12 +8551,14 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.beginFileActivationCb = next.beginFileActivation;
     this.onOpenFileCb = next.onOpenFile;
     this.onBrowseFilesCb = next.onBrowseFiles;
+    this.onOpenNotesCb = next.onOpenNotes;
     this.onQuickShellCb = next.onQuickShell;
     this.onSleepPaneCb = next.onSleepPane;
     if (this.identitySleepButton) {
       this.identitySleepButton.hidden = !this.onSleepPaneCb;
     }
     this.syncFilesToolbarButton();
+    this.syncNotesToolbarButton();
     this.syncQuickShellControls();
     if (!next.watchReadOnly) {
       this.watchReadOnlyLink.hidden = true;

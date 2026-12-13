@@ -109,7 +109,7 @@ function startWorkspaceFixture(ui, options = {}) {
     preferences: { version: 1, theme: "default", font_size: null, composer_font_size: 11, terminal_position: "top-center", terminal_font: "persea-mono", default_session: null, new_session_size: { mode: "server" }, start_workspace_id: null, revision: 0, stored: false, available: true },
     preferencesCorrupt: false,
     sessionCreateLog: [],
-    counters: { documents: 0, inventory: 0, csrf: 0, workspaceReads: 0, workspaceWrites: 0, handleRequests: 0, takeovers: 0, adoptions: 0, refits: 0, websockets: 0, replays: 0, sessionsCreated: 0, favicon: 0, requests: 0, preferencesGet: 0, preferencesPut: 0, ephemeralDiscoveries: 0, ephemeralHandlesMinted: 0, previews: 0 },
+    counters: { documents: 0, inventory: 0, csrf: 0, workspaceReads: 0, workspaceWrites: 0, handleRequests: 0, takeovers: 0, adoptions: 0, refits: 0, websockets: 0, replays: 0, sessionsCreated: 0, favicon: 0, requests: 0, preferencesGet: 0, preferencesPut: 0, ephemeralDiscoveries: 0, ephemeralHandlesMinted: 0, previews: 0, notePuts: 0, noteMutates: 0 },
     requestsByPath: {},
     holdInventoryMs: 0,
     holdWorkspaceWriteMs: 0,
@@ -187,6 +187,9 @@ function startWorkspaceFixture(ui, options = {}) {
     state.fileBrowserData = null;
     state.reviewRealms = [];
     state.reviewDocs = new Map();
+    state.noteRealms = [];
+    state.noteDocs = new Map(); // `${realm}/${name}` -> { realm, name, path, title, content, sha256, mtime_ms }
+    state.noteTrash = new Map(); // `${realm}/${trashId}` -> { ...doc, trashId, deletedAt }
     state.canCreateEphemeral = false;
     state.ephemeralListFault = false;
     state.ephemeralCreateError = "";
@@ -401,6 +404,26 @@ function startWorkspaceFixture(ui, options = {}) {
         if (input.fileBrowserData && typeof input.fileBrowserData === "object") state.fileBrowserData = input.fileBrowserData;
         if (Array.isArray(input.reviewRealms)) state.reviewRealms = input.reviewRealms.map(String);
         if (input.clearReviews) state.reviewDocs.clear();
+        if (Array.isArray(input.noteRealms)) state.noteRealms = input.noteRealms.map(String);
+        if (input.clearNotes) {
+          state.noteDocs.clear();
+          state.noteTrash.clear();
+        }
+        if (input.seedNote && typeof input.seedNote === "object") {
+          const { realm, name, content, title } = input.seedNote;
+          if (typeof realm === "string" && typeof name === "string" && typeof content === "string") {
+            const sha = crypto.createHash("sha256").update(content, "utf8").digest("hex");
+            state.noteDocs.set(`${realm}/${name}`, {
+              realm,
+              name,
+              path: `/var/lib/persea-terminal-notes/${realm}/${name}`,
+              title: typeof title === "string" ? title : "",
+              content,
+              sha256: sha,
+              mtime_ms: Date.now(),
+            });
+          }
+        }
         if (typeof input.canCreateEphemeral === "boolean") state.canCreateEphemeral = input.canCreateEphemeral;
         if (typeof input.ephemeralListFault === "boolean") state.ephemeralListFault = input.ephemeralListFault;
         if (typeof input.ephemeralCreateError === "string") state.ephemeralCreateError = input.ephemeralCreateError;
@@ -867,6 +890,202 @@ function startWorkspaceFixture(ui, options = {}) {
     if (url.pathname === "/api/clipboard/preferences") {
       await snippets.preferences(request, response, url, `${request.socket.encrypted ? "https" : "http"}://${request.headers.host}`);
       return;
+    }
+    if (url.pathname === "/api/notes" || url.pathname === "/api/notes/doc" || url.pathname === "/api/notes/mutate") {
+      const realm = url.searchParams.get("realm") || "";
+      response.setHeader("Cache-Control", "no-store");
+      response.setHeader("X-Content-Type-Options", "nosniff");
+      if (!state.noteRealms.includes(realm)) {
+        response.writeHead(404, { "Content-Type": "application/json" });
+        response.end(JSON.stringify({ code: "notes_disabled", error: "notes disabled" }));
+        return;
+      }
+      const deriveTitle = (name, content) => {
+        for (const rawLine of String(content).replace(/\r\n?/g, "\n").split("\n")) {
+          const line = rawLine.trim();
+          if (!line) continue;
+          const stripped = line.replace(/^#{1,6}\s+/, "").trim();
+          if (stripped) return [...stripped].slice(0, 120).join("");
+        }
+        return name.replace(/\.md$/, "");
+      };
+      const toDoc = (rec) => {
+        const derived = deriveTitle(rec.name, rec.content);
+        return {
+          realm: rec.realm,
+          name: rec.name,
+          path: rec.path,
+          ...(rec.title ? { title: rec.title } : {}),
+          derived_title: derived,
+          display_title: rec.title || derived,
+          sha256: rec.sha256,
+          size: Buffer.byteLength(rec.content, "utf8"),
+          mtime_ms: rec.mtime_ms,
+          content: rec.content,
+        };
+      };
+      if (request.method === "GET" && url.pathname === "/api/notes") {
+        const items = [...state.noteDocs.values()]
+          .filter((rec) => rec.realm === realm)
+          .sort((a, b) => b.mtime_ms - a.mtime_ms || a.name.localeCompare(b.name))
+          .map((rec) => {
+            const d = toDoc(rec);
+            return { name: d.name, path: d.path, ...(d.title ? { title: d.title } : {}), derived_title: d.derived_title, display_title: d.display_title, size: d.size, mtime_ms: d.mtime_ms };
+          });
+        response.setHeader("Content-Type", "application/json");
+        response.end(JSON.stringify({ realm, notes_dir: `/var/lib/persea-terminal-notes/${realm}`, items }));
+        return;
+      }
+      if (request.method === "GET" && url.pathname === "/api/notes/doc") {
+        const name = url.searchParams.get("name") || "";
+        const rec = state.noteDocs.get(`${realm}/${name}`);
+        if (!rec) {
+          response.writeHead(404, { "Content-Type": "application/json" });
+          response.end(JSON.stringify({ code: "note_not_found", error: "note not found" }));
+          return;
+        }
+        const etag = `"${rec.sha256}"`;
+        const inm = String(request.headers["if-none-match"] || "").trim();
+        if (inm === etag) {
+          response.writeHead(304, { ETag: etag });
+          response.end();
+          return;
+        }
+        response.writeHead(200, { "Content-Type": "application/json", ETag: etag });
+        response.end(JSON.stringify(toDoc(rec)));
+        return;
+      }
+      if (request.method === "PUT" && url.pathname === "/api/notes/doc") {
+        const csrfHeader = String(request.headers["x-persea-csrf"] || "");
+        if (csrfHeader !== CSRF_TOKEN || cookieCSRF(request) !== CSRF_TOKEN) {
+          response.writeHead(403, { "Content-Type": "application/json" });
+          response.end(JSON.stringify({ code: "csrf", error: "csrf required" }));
+          return;
+        }
+        const name = url.searchParams.get("name") || "";
+        const chunks = [];
+        for await (const chunk of request) chunks.push(chunk);
+        const content = Buffer.concat(chunks).toString("utf8");
+        const key = `${realm}/${name}`;
+        const existing = state.noteDocs.get(key);
+        const ifNoneMatch = String(request.headers["if-none-match"] || "").trim();
+        const ifMatch = String(request.headers["if-match"] || "").trim();
+        state.counters.notePuts += 1;
+        if (ifNoneMatch === "*" && !ifMatch) {
+          if (existing) {
+            response.writeHead(412, { "Content-Type": "application/json" });
+            response.end(JSON.stringify({ conflict: true, code: "note_conflict", current: toDoc(existing) }));
+            return;
+          }
+          const sha = crypto.createHash("sha256").update(content, "utf8").digest("hex");
+          const rec = { realm, name, path: `/var/lib/persea-terminal-notes/${realm}/${name}`, title: "", content, sha256: sha, mtime_ms: Date.now() };
+          state.noteDocs.set(key, rec);
+          response.writeHead(201, { "Content-Type": "application/json", ETag: `"${sha}"` });
+          response.end(JSON.stringify(toDoc(rec)));
+          return;
+        }
+        if (ifMatch && !ifNoneMatch) {
+          if (!existing) {
+            response.writeHead(404, { "Content-Type": "application/json" });
+            response.end(JSON.stringify({ code: "note_not_found", error: "note not found" }));
+            return;
+          }
+          const expectedSha = ifMatch.replace(/^W\//, "").replace(/^"+|"+$/g, "");
+          const newSha = crypto.createHash("sha256").update(content, "utf8").digest("hex");
+          if (existing.sha256 === newSha) {
+            response.writeHead(200, { "Content-Type": "application/json", ETag: `"${existing.sha256}"` });
+            response.end(JSON.stringify(toDoc(existing)));
+            return;
+          }
+          if (existing.sha256 !== expectedSha) {
+            response.writeHead(412, { "Content-Type": "application/json" });
+            response.end(JSON.stringify({ conflict: true, code: "note_conflict", current: toDoc(existing) }));
+            return;
+          }
+          existing.content = content;
+          existing.sha256 = newSha;
+          existing.mtime_ms = Date.now();
+          response.writeHead(200, { "Content-Type": "application/json", ETag: `"${newSha}"` });
+          response.end(JSON.stringify(toDoc(existing)));
+          return;
+        }
+        response.writeHead(400, { "Content-Type": "application/json" });
+        response.end(JSON.stringify({ code: "note_invalid", error: "precondition required" }));
+        return;
+      }
+      if (request.method === "POST" && url.pathname === "/api/notes/mutate") {
+        const csrfHeader = String(request.headers["x-persea-csrf"] || "");
+        if (csrfHeader !== CSRF_TOKEN || cookieCSRF(request) !== CSRF_TOKEN) {
+          response.writeHead(403, { "Content-Type": "application/json" });
+          response.end(JSON.stringify({ code: "csrf", error: "csrf required" }));
+          return;
+        }
+        const payload = await readJSON(request);
+        state.counters.noteMutates += 1;
+        if (payload.action === "set_title") {
+          const rec = state.noteDocs.get(`${realm}/${payload.name}`);
+          if (!rec) {
+            response.writeHead(404, { "Content-Type": "application/json" });
+            response.end(JSON.stringify({ code: "note_not_found", error: "not found" }));
+            return;
+          }
+          if ((rec.title || "") !== (payload.expected_title ?? "")) {
+            const d = toDoc(rec);
+            response.writeHead(412, { "Content-Type": "application/json" });
+            response.end(JSON.stringify({ ok: false, conflict: true, code: "note_conflict", current_title: rec.title || "", derived_title: d.derived_title, display_title: d.display_title }));
+            return;
+          }
+          rec.title = String(payload.title || "");
+          const d = toDoc(rec);
+          response.writeHead(200, { "Content-Type": "application/json" });
+          response.end(JSON.stringify({ ok: true, name: rec.name, path: rec.path, title: rec.title, derived_title: d.derived_title, display_title: d.display_title }));
+          return;
+        }
+        if (payload.action === "delete") {
+          const key = `${realm}/${payload.name}`;
+          const rec = state.noteDocs.get(key);
+          if (!rec) {
+            response.writeHead(404, { "Content-Type": "application/json" });
+            response.end(JSON.stringify({ code: "note_not_found", error: "not found" }));
+            return;
+          }
+          if (payload.expected_sha !== rec.sha256) {
+            response.writeHead(412, { "Content-Type": "application/json" });
+            response.end(JSON.stringify({ ok: false, conflict: true, code: "note_conflict", current: toDoc(rec) }));
+            return;
+          }
+          const trashId = `${Date.now()}-${crypto.randomBytes(8).toString("hex")}`;
+          state.noteDocs.delete(key);
+          state.noteTrash.set(`${realm}/${trashId}`, { ...rec, trashId, deletedAt: Date.now() });
+          response.writeHead(200, { "Content-Type": "application/json" });
+          response.end(JSON.stringify({ ok: true, name: rec.name, trash_id: trashId, previous_title: rec.title || "" }));
+          return;
+        }
+        if (payload.action === "restore") {
+          const tKey = `${realm}/${payload.trash_id}`;
+          const trashed = state.noteTrash.get(tKey);
+          if (!trashed) {
+            response.writeHead(404, { "Content-Type": "application/json" });
+            response.end(JSON.stringify({ code: "note_not_found", error: "trash not found" }));
+            return;
+          }
+          const liveKey = `${realm}/${trashed.name}`;
+          if (state.noteDocs.has(liveKey)) {
+            response.writeHead(412, { "Content-Type": "application/json" });
+            response.end(JSON.stringify({ ok: false, conflict: true, code: "note_conflict" }));
+            return;
+          }
+          const restored = { realm: trashed.realm, name: trashed.name, path: trashed.path, title: trashed.title, content: trashed.content, sha256: trashed.sha256, mtime_ms: Date.now() };
+          state.noteDocs.set(liveKey, restored);
+          state.noteTrash.delete(tKey);
+          response.writeHead(200, { "Content-Type": "application/json" });
+          response.end(JSON.stringify({ ok: true, name: restored.name, path: restored.path, document: toDoc(restored) }));
+          return;
+        }
+        response.writeHead(400, { "Content-Type": "application/json" });
+        response.end(JSON.stringify({ code: "note_invalid", error: "unknown action" }));
+        return;
+      }
     }
     if (url.pathname === "/api/snippets" || url.pathname.startsWith("/api/snippets/")) {
       await snippets.handle(request, response, url, `${request.socket.encrypted ? "https" : "http"}://${request.headers.host}`);
@@ -1365,6 +1584,9 @@ function startWorkspaceFixture(ui, options = {}) {
       }
       if (state.reviewRealms.length > 0) {
         htmlDoc = htmlDoc.replace("</head>", `<meta name="persea-review-realms" content="${state.reviewRealms.join(",")}"></head>`);
+      }
+      if (state.noteRealms.length > 0) {
+        htmlDoc = htmlDoc.replace("</head>", `<meta name="persea-note-realms" content="${state.noteRealms.join(",")}"></head>`);
       }
       htmlDoc = htmlDoc.replace("</head>", '<meta name="persea-ephemeral-api" content="1"></head>');
       response.end(htmlDoc);

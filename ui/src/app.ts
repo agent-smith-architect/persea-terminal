@@ -31,6 +31,8 @@ import { nextInventoryReadOrder } from "./inventory_read_order";
 import { readDocumentCapabilities } from "./capabilities";
 import { mountFilePage } from "./file_page";
 import { FilePreviewDrawer } from "./file_preview_drawer";
+import type { ReviewComposerBridge } from "./file_review_notes";
+import { NotesDrawer } from "./notes_drawer";
 import {
   discoverEphemeralShells,
   extractEphemeralTargetsFromInventory,
@@ -226,6 +228,7 @@ async function mountUnifiedTerminal(params: MountUnifiedTerminalOptions): Promis
   const phoneQuickShellTakeover = mode === "control" && posture === "phone";
   let mountedController: UnifiedPaneController | undefined;
   let fileDrawer: FilePreviewDrawer | undefined;
+  let notesDrawer: NotesDrawer | undefined;
   let quickShellDrawer: QuickShellDrawer | undefined;
   let quickShellTargets: readonly EphemeralTarget[] = Object.freeze([]);
   let quickShellProbed = false;
@@ -255,61 +258,75 @@ async function mountUnifiedTerminal(params: MountUnifiedTerminalOptions): Promis
     mountedController?.showNoticeToast(message);
   };
 
+  const buildStandaloneComposerBridge = (
+    getDrawer: () => Readonly<{ isCoveringViewport(): boolean; close(): void }> | undefined,
+  ): ReviewComposerBridge => Object.freeze({
+    listTargets: () => {
+      const out: Array<Readonly<{ id: string; label: string; realm?: string }>> = [];
+      if (mountedController && !mountedController.state().disposed && mountedController.capabilityMode() === "control") {
+        const incarnationId = currentScope || `session:${currentName ?? "active"}`;
+        const label = currentAlias || currentName || "Active terminal";
+        const activeScope = currentScope ? sessionScopeIdentity(currentScope) : decodedScope;
+        out.push(Object.freeze({ id: incarnationId, label, ...(activeScope?.realm ? { realm: activeScope.realm } : {}) }));
+      }
+      const qsSummary = quickShellDrawer?.activeShellSummary();
+      if (qsSummary) {
+        out.push(Object.freeze({ id: qsSummary.id, label: qsSummary.label, realm: qsSummary.realm }));
+      }
+      return Object.freeze(out);
+    },
+    getDefaultTargetId: () => {
+      const qsSummary = quickShellDrawer?.isOpen ? quickShellDrawer.activeShellSummary() : undefined;
+      if (qsSummary) return qsSummary.id;
+      return currentScope || `session:${currentName ?? "active"}`;
+    },
+    insertIntoComposer: (text: string, targetId?: string) => {
+      const drawer = getDrawer();
+      const covering = drawer?.isCoveringViewport() ?? false;
+      const qsSummary = quickShellDrawer?.activeShellSummary();
+      const targetIsQuickShell = Boolean(
+        qsSummary && (targetId === qsSummary.id || (!targetId && quickShellDrawer?.isOpen)),
+      );
+      if (targetIsQuickShell && quickShellDrawer) {
+        return quickShellDrawer.stageComposerText(text, {
+          focus: true,
+          ...(covering ? { beforeFocus: () => { drawer?.close(); } } : {}),
+        });
+      }
+      if (!mountedController || mountedController.state().disposed) return "unavailable";
+      const incarnationId = currentScope || `session:${currentName ?? "active"}`;
+      if (targetId && targetId !== incarnationId) return "unavailable";
+      const mustMinimizeQuickShell = quickShellDrawer?.isOpen === true;
+      return mountedController.stageComposerText(text, {
+        focus: true,
+        ...((covering || mustMinimizeQuickShell) ? {
+          beforeFocus: () => {
+            if (covering) drawer?.close();
+            if (mustMinimizeQuickShell) quickShellDrawer?.minimize();
+          },
+        } : {}),
+      });
+    },
+  });
+
   fileDrawer = capabilities.fileBrowserRealms.length > 0
     ? new FilePreviewDrawer({
       realms: capabilities.fileBrowserRealms,
       reviewRealms: capabilities.reviewRealms,
       win: window,
       topAnchor: () => root.querySelector<HTMLElement>(".persea-unified-toolbar"),
-      ...(mode === "control" ? {
-        composerBridge: Object.freeze({
-          listTargets: () => {
-            const out: Array<Readonly<{ id: string; label: string; realm?: string }>> = [];
-            if (mountedController && !mountedController.state().disposed && mountedController.capabilityMode() === "control") {
-              const incarnationId = currentScope || `session:${currentName ?? "active"}`;
-              const label = currentAlias || currentName || "Active terminal";
-              const activeScope = currentScope ? sessionScopeIdentity(currentScope) : decodedScope;
-              out.push(Object.freeze({ id: incarnationId, label, ...(activeScope?.realm ? { realm: activeScope.realm } : {}) }));
-            }
-            const qsSummary = quickShellDrawer?.activeShellSummary();
-            if (qsSummary) {
-              out.push(Object.freeze({ id: qsSummary.id, label: qsSummary.label, realm: qsSummary.realm }));
-            }
-            return Object.freeze(out);
-          },
-          getDefaultTargetId: () => {
-            const qsSummary = quickShellDrawer?.isOpen ? quickShellDrawer.activeShellSummary() : undefined;
-            if (qsSummary) return qsSummary.id;
-            return currentScope || `session:${currentName ?? "active"}`;
-          },
-          insertIntoComposer: (text: string, targetId?: string) => {
-            const covering = fileDrawer?.isCoveringViewport() ?? false;
-            const qsSummary = quickShellDrawer?.activeShellSummary();
-            const targetIsQuickShell = Boolean(
-              qsSummary && (targetId === qsSummary.id || (!targetId && quickShellDrawer?.isOpen)),
-            );
-            if (targetIsQuickShell && quickShellDrawer) {
-              return quickShellDrawer.stageComposerText(text, {
-                focus: true,
-                ...(covering ? { beforeFocus: () => { fileDrawer?.close(); } } : {}),
-              });
-            }
-            if (!mountedController || mountedController.state().disposed) return "unavailable";
-            const incarnationId = currentScope || `session:${currentName ?? "active"}`;
-            if (targetId && targetId !== incarnationId) return "unavailable";
-            const mustMinimizeQuickShell = quickShellDrawer?.isOpen === true;
-            return mountedController.stageComposerText(text, {
-              focus: true,
-              ...((covering || mustMinimizeQuickShell) ? {
-                beforeFocus: () => {
-                  if (covering) fileDrawer?.close();
-                  if (mustMinimizeQuickShell) quickShellDrawer?.minimize();
-                },
-              } : {}),
-            });
-          },
-        }),
-      } : {}),
+      ...(mode === "control" ? { composerBridge: buildStandaloneComposerBridge(() => fileDrawer) } : {}),
+    })
+    : undefined;
+
+  notesDrawer = capabilities.noteRealms.length > 0
+    ? new NotesDrawer({
+      realms: capabilities.noteRealms,
+      win: window,
+      initialScope: "standalone",
+      topAnchor: () => root.querySelector<HTMLElement>(".persea-unified-toolbar"),
+      onToast: showStandaloneToast,
+      ...(mode === "control" ? { composerBridge: buildStandaloneComposerBridge(() => notesDrawer) } : {}),
     })
     : undefined;
   let modeSwitchAbort: AbortController | undefined;
@@ -393,6 +410,7 @@ async function mountUnifiedTerminal(params: MountUnifiedTerminalOptions): Promis
           if (!phoneQuickShellTakeover) return;
           if (open) {
             if (fileDrawer?.isOpen) fileDrawer.close();
+            if (notesDrawer?.isOpen) notesDrawer.close();
             mountedController?.setPresented(false);
             root.inert = true;
           } else {
@@ -544,6 +562,7 @@ async function mountUnifiedTerminal(params: MountUnifiedTerminalOptions): Promis
     preferences,
     ...(capabilities.filePreviewUrl ? { filePreviewUrl: capabilities.filePreviewUrl } : {}),
     ...(capabilities.fileBrowserRealms.length > 0 ? { fileBrowserRealms: capabilities.fileBrowserRealms } : {}),
+    ...(capabilities.noteRealms.length > 0 ? { noteRealms: capabilities.noteRealms } : {}),
     ...(decodedScope?.realm || boundImageRealm ? { paneRealm: decodedScope?.realm ?? boundImageRealm } : {}),
     ...(params.identityVerified && params.panePath ? { panePath: params.panePath } : {}),
     ...(params.identityVerified && params.panePathKnown ? { panePathKnown: true } : {}),
@@ -563,13 +582,18 @@ async function mountUnifiedTerminal(params: MountUnifiedTerminalOptions): Promis
         fileDrawer.toggle(realm);
       },
     } : {}),
+    ...(notesDrawer ? {
+      onOpenNotes: (realm: string) => {
+        notesDrawer.toggle(realm);
+      },
+    } : {}),
     ...(mode === "control" ? {
       onQuickShell: () => {
         void ensureQuickShellDrawer()?.toggle();
       },
     } : {}),
     claimFocusOnCommit: (context) => {
-      if (quickShellDrawer?.isOpen || fileDrawer?.containsFocus()) return false;
+      if (quickShellDrawer?.isOpen || fileDrawer?.containsFocus() || notesDrawer?.containsFocus()) return false;
       return context.pointerRuleClaims;
     },
     loadWorkspaces: async (signal: AbortSignal) => (await workspaceAPI.list(signal)).items,
@@ -683,6 +707,7 @@ async function mountUnifiedTerminal(params: MountUnifiedTerminalOptions): Promis
     quickShellDrawer = undefined;
     root.inert = false;
     fileDrawer?.dispose();
+    notesDrawer?.dispose();
   };
 
   activeTerminalMount = Object.freeze({

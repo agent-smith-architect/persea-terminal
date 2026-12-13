@@ -247,6 +247,7 @@ export type UnifiedPaneHostPolicy = Readonly<{
   beginFileActivation?: UnifiedTerminalPageOptions["beginFileActivation"];
   onOpenFile?: UnifiedTerminalPageOptions["onOpenFile"];
   onBrowseFiles?: UnifiedTerminalPageOptions["onBrowseFiles"];
+  onOpenNotes?: UnifiedTerminalPageOptions["onOpenNotes"];
   onQuickShell?: UnifiedTerminalPageOptions["onQuickShell"];
   onSleepPane?: UnifiedTerminalPageOptions["onSleepPane"];
   observer?: UnifiedPaneObserver;
@@ -324,6 +325,7 @@ export type UnifiedPaneControllerOptions = Readonly<{
   workspaceCell?: boolean;
   filePreviewUrl?: string;
   fileBrowserRealms?: readonly string[];
+  noteRealms?: readonly string[];
   paneRealm?: string;
   panePath?: string;
   panePathKnown?: boolean;
@@ -340,6 +342,7 @@ export type UnifiedPaneControllerOptions = Readonly<{
   beginFileActivation?: UnifiedTerminalPageOptions["beginFileActivation"];
   onOpenFile?: UnifiedTerminalPageOptions["onOpenFile"];
   onBrowseFiles?: UnifiedTerminalPageOptions["onBrowseFiles"];
+  onOpenNotes?: UnifiedTerminalPageOptions["onOpenNotes"];
   onQuickShell?: UnifiedTerminalPageOptions["onQuickShell"];
   onSleepPane?: UnifiedTerminalPageOptions["onSleepPane"];
   observer?: UnifiedPaneObserver;
@@ -590,6 +593,7 @@ export class UnifiedPaneController {
       ...(options.workspaceCell ? { workspaceCell: true } : {}),
       ...(options.filePreviewUrl ? { filePreviewUrl: options.filePreviewUrl } : {}),
       ...(options.fileBrowserRealms && options.fileBrowserRealms.length > 0 ? { fileBrowserRealms: options.fileBrowserRealms } : {}),
+      ...(options.noteRealms && options.noteRealms.length > 0 ? { noteRealms: options.noteRealms } : {}),
       ...(options.paneRealm ? { paneRealm: options.paneRealm } : {}),
       ...(this.identityVerified && options.panePath ? { panePath: options.panePath } : {}),
       ...(this.identityVerified && options.panePathKnown ? { panePathKnown: true } : {}),
@@ -597,6 +601,7 @@ export class UnifiedPaneController {
       ...(options.beginFileActivation ? { beginFileActivation: options.beginFileActivation } : {}),
       ...(options.onOpenFile ? { onOpenFile: options.onOpenFile } : {}),
       ...(options.onBrowseFiles ? { onBrowseFiles: options.onBrowseFiles } : {}),
+      ...(options.onOpenNotes ? { onOpenNotes: options.onOpenNotes } : {}),
       ...(options.onQuickShell ? { onQuickShell: options.onQuickShell } : {}),
       ...(options.onSleepPane ? { onSleepPane: options.onSleepPane } : {}),
     });
@@ -879,6 +884,7 @@ export class UnifiedPaneController {
       ...(next.beginFileActivation ? { beginFileActivation: next.beginFileActivation } : {}),
       ...(next.onOpenFile ? { onOpenFile: next.onOpenFile } : {}),
       ...(next.onBrowseFiles ? { onBrowseFiles: next.onBrowseFiles } : {}),
+      ...(next.onOpenNotes ? { onOpenNotes: next.onOpenNotes } : {}),
       ...(next.onQuickShell ? { onQuickShell: next.onQuickShell } : {}),
       ...(next.onSleepPane ? { onSleepPane: next.onSleepPane } : {}),
     }));
