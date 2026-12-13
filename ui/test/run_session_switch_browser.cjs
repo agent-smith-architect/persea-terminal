@@ -745,7 +745,7 @@ async function main() {
 
       await openF1View();
       const putsBeforeFit = (await snapshot()).counters.preferencesPut;
-      await viewControl("Fit font").click();
+      await viewControl("Fit text (both)").click();
       await delay(650);
       const fitServer = await snapshot();
       assert(fitServer.counters.preferencesPut === putsBeforeFit, `Fit font must not write global server preferences: ${JSON.stringify(fitServer.counters)}`);

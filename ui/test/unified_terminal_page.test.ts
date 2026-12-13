@@ -1267,13 +1267,13 @@ async function main(): Promise<void> {
   assert(geometryBefore === "80x24", `initial terminal geometry is not exact 80x24: ${geometryBefore}`);
   const largeScreenHeight = await terminalScreen.evaluate((node: HTMLElement) => node.getBoundingClientRect().height);
   await page.getByRole("button", { name: "Zoom in" }).click();
-  await page.getByRole("button", { name: "Fit font" }).click();
+  await page.getByRole("button", { name: "Fit text (both)" }).click();
   await page.waitForTimeout(250);
   const geometryAfterFit = command("tmux", ["-S", tmuxSocket, "display-message", "-p", "-t", "=unified_target:", "#{window_width}x#{window_height}"]).trim();
   assert(geometryAfterFit === "80x24", `display fit resized tmux: ${geometryBefore} -> ${geometryAfterFit}`);
   await page.setViewportSize({ width: 1280, height: 520 });
   await page.waitForTimeout(300);
-  await page.getByRole("button", { name: "Fit font" }).click();
+  await page.getByRole("button", { name: "Fit text (both)" }).click();
   await page.waitForTimeout(250);
   const geometryAfterSmallViewport = command("tmux", ["-S", tmuxSocket, "display-message", "-p", "-t", "=unified_target:", "#{window_width}x#{window_height}"]).trim();
   const smallScreenHeight = await terminalScreen.evaluate((node: HTMLElement) => node.getBoundingClientRect().height);
@@ -1281,7 +1281,7 @@ async function main(): Promise<void> {
     `smaller presentation viewport changed upstream geometry or did not fit: ${JSON.stringify({ geometryAfterSmallViewport, largeScreenHeight, smallScreenHeight })}`);
   await page.setViewportSize({ width: 1280, height: 800 });
   await page.waitForTimeout(300);
-  await page.getByRole("button", { name: "Fit font" }).click();
+  await page.getByRole("button", { name: "Fit text (both)" }).click();
   await page.waitForTimeout(250);
 
   // Zooming past the fit makes the grid larger than the viewport on both axes.
@@ -1289,7 +1289,7 @@ async function main(): Promise<void> {
   // row: whatever the grid renders has to be reachable by scrolling.
   await page.setViewportSize({ width: 900, height: 620 });
   await page.waitForTimeout(300);
-  await page.getByRole("button", { name: "Fit font" }).click();
+  await page.getByRole("button", { name: "Fit text (both)" }).click();
   await page.waitForTimeout(250);
   for (let press = 0; press < 12; press++) {
     await page.getByRole("button", { name: "Zoom in" }).click();
@@ -1325,7 +1325,7 @@ async function main(): Promise<void> {
   await page.screenshot({ path: path.join(artifactRoot, "04-zoomed-overflow-reachability.png") });
   await page.setViewportSize({ width: 1280, height: 800 });
   await page.waitForTimeout(300);
-  await page.getByRole("button", { name: "Fit font" }).click();
+  await page.getByRole("button", { name: "Fit text (both)" }).click();
   await page.waitForTimeout(250);
 
   const normalAnchorBeforeAlternate = await outer.evaluate(async (node: HTMLElement) => {

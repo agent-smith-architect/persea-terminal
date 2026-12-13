@@ -96,15 +96,19 @@ function nodes(): { outer: HTMLElement; host: HTMLElement; screen: HTMLElement }
 }
 
 function toolbarButton(label: string): HTMLButtonElement {
+  if (label === "Fit font") {
+    const fitBoth = document.querySelector<HTMLButtonElement>('.persea-unified-toolbar .persea-unified-text-fit__btn[data-text-fit="both"]');
+    if (!fitBoth) throw new Error("toolbar button Fit font is absent");
+    return fitBoth;
+  }
   const button = Array.from(document.querySelectorAll<HTMLButtonElement>(".persea-unified-toolbar button"))
-    .find((node) => node.textContent === label);
+    .find((node) => node.textContent === label || node.getAttribute("aria-label") === label);
   if (!button) throw new Error(`toolbar button ${label} is absent`);
   return button;
 }
 
 function fitHeightButton(): HTMLButtonElement {
-  const button = Array.from(document.querySelectorAll<HTMLButtonElement>(".persea-unified-view-popover .persea-unified-size button"))
-    .find((node) => node.textContent?.includes("Fit rows"));
+  const button = document.querySelector<HTMLButtonElement>(".persea-unified-view-popover .persea-unified-size__fit");
   if (!button) throw new Error("fit-terminal-height control is absent");
   return button;
 }

@@ -77,13 +77,13 @@
   z-index: 12;
   display: grid;
   box-sizing: border-box;
-  width: min(19rem, calc(100% - 1rem), calc(100vw - 1rem));
+  width: min(19.5rem, calc(100% - 1rem), calc(100vw - 1rem));
   max-width: min(calc(100% - 1rem), calc(100vw - 1rem));
   max-height: min(16.25rem, calc(100vh - 1rem));
   overflow: auto;
   overscroll-behavior: contain;
-  gap: 0.4rem;
-  padding: 0.5rem;
+  gap: 0.45rem;
+  padding: 0.45rem 0.5rem;
   border: 1px solid color-mix(in srgb, var(--persea-chrome-fg, #f3f4f6) 72%, var(--persea-chrome-bg, #1b1e25));
   border-radius: 0.5rem;
   background: var(--persea-chrome-bg, #1b1e25);
@@ -91,47 +91,112 @@
   box-shadow: 0 10px 28px rgb(0 0 0 / 45%);
 }
 .persea-unified-view-popover[hidden] { display: none; }
-.persea-unified-view-popover__zoom {
+.persea-unified-view-popover__text {
   display: grid;
-  grid-template-columns: 2.25rem minmax(6rem, 1fr) 2.25rem;
-  justify-content: center;
   gap: 0.3rem;
-}
-.persea-unified-view-popover__zoom button {
   min-width: 0;
-  min-height: 2rem;
-  height: 2rem;
-  padding: 0.2rem 0.45rem;
 }
-.persea-unified-view-popover__zoom-symbol { font-size: 0; }
-.persea-unified-view-popover__zoom-symbol::before { font-size: 0.8rem; line-height: 1; }
-.persea-unified-view-popover__zoom-out::before { content: "−"; }
-.persea-unified-view-popover__zoom-in::before { content: "+"; }
-.persea-unified-view-popover__font-meta {
+.persea-unified-view-popover__section-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 0.4rem;
+  gap: 0.35rem;
   min-width: 0;
+}
+.persea-unified-view-popover__heading {
+  display: flex;
+  align-items: baseline;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   font-size: 0.72rem;
   line-height: 1.2;
-  color: color-mix(in srgb, var(--persea-chrome-fg, #f3f4f6) 82%, transparent);
 }
+.persea-unified-view-popover__title {
+  flex: 0 0 auto;
+  font-weight: 700;
+  color: var(--persea-chrome-fg, #f3f4f6);
+}
+.persea-unified-view-popover__scope {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-weight: 500;
+  color: var(--persea-chrome-muted-fg, #c5d5ec);
+}
+.persea-unified-view-popover__scope--tmux {
+  color: color-mix(in srgb, #f59e0b 78%, var(--persea-chrome-fg, #f3f4f6));
+}
+.persea-unified-terminal[data-theme="rose-pine-dawn"] .persea-unified-view-popover__scope--tmux {
+  color: #9a4a06;
+}
+.persea-unified-view-popover__zoom {
+  display: grid;
+  grid-template-columns: 2.5rem minmax(0, 1fr) 2.5rem;
+  align-items: center;
+  gap: 0.3rem;
+  min-width: 0;
+}
+.persea-unified-view-popover__zoom button {
+  min-width: 2.25rem;
+  min-height: 2rem;
+  height: 2rem;
+  padding: 0.2rem 0.35rem;
+}
+.persea-unified-view-popover__zoom-symbol { font-size: 0; }
+.persea-unified-view-popover__zoom-symbol::before { font-size: 0.78rem; font-weight: 700; line-height: 1; }
+.persea-unified-view-popover__zoom-out::before { content: "A\2212"; }
+.persea-unified-view-popover__zoom-in::before { content: "A+"; }
 .persea-unified-view-popover__font-readout {
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  text-align: center;
+  font-size: 0.74rem;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.2;
+  color: var(--persea-chrome-fg, #f3f4f6);
 }
 .persea-unified-view-popover__font-reset {
   flex: 0 0 auto;
-  min-height: 1.65rem;
-  height: auto;
+  min-width: 2.5rem;
+  min-height: 2rem;
+  height: 2rem;
   padding: 0.15rem 0.45rem;
   font-size: 0.72rem;
 }
 .persea-unified-view-popover__font-reset[hidden] { display: none; }
-.persea-unified-view-popover__font-reset[hidden] { display: none; }
+.persea-unified-text-fit {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: center;
+  gap: 0.35rem;
+  min-width: 0;
+}
+.persea-unified-text-fit__label {
+  font-size: 0.72rem;
+  font-weight: 600;
+  white-space: nowrap;
+  color: var(--persea-chrome-muted-fg, #c5d5ec);
+}
+.persea-unified-text-fit__group {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 0.2rem;
+  min-width: 0;
+}
+.persea-unified-text-fit__btn {
+  min-width: 2.25rem;
+  min-height: 2rem;
+  height: 2rem;
+  padding: 0.15rem 0.25rem;
+  font-size: 0.73rem;
+  font-weight: 600;
+  text-align: center;
+  white-space: nowrap;
+}
 .persea-unified-view-popover .persea-unified-size {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
@@ -139,10 +204,15 @@
   width: auto;
   min-width: 0;
   gap: 0.3rem;
-  padding-block: 0.35rem 0;
-  /* the size block closes the card because theme and
-     composer text size to the dashboard — a top divider only. */
-  border-block-start: 1px solid color-mix(in srgb, var(--persea-chrome-fg, #f3f4f6) 34%, transparent);
+  padding-block: 0.4rem 0;
+  padding-inline-start: 0.45rem;
+  /* Visual separation from local Text size: top divider plus subtle amber
+     accent bar signaling session-wide tmux mutation. */
+  border-block-start: 1px solid color-mix(in srgb, var(--persea-chrome-fg, #f3f4f6) 28%, transparent);
+  border-inline-start: 2px solid color-mix(in srgb, #f59e0b 65%, transparent);
+}
+.persea-unified-terminal[data-theme="rose-pine-dawn"] .persea-unified-view-popover .persea-unified-size {
+  border-inline-start-color: color-mix(in srgb, #b45309 65%, transparent);
 }
 /* two rows, read top-down. First the fit-to-view actions, then
    the explicit form with both numbers side by side and one Apply. Every
@@ -191,7 +261,9 @@
   height: 2.75rem;
   width: auto;
   max-width: 7.5rem;
-  padding: 0.2rem 0.55rem;
+  padding: 0.2rem 0.5rem;
+  font-size: 0.75rem;
+  font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
 .persea-unified-view-popover .persea-unified-size__actions button {
@@ -263,6 +335,16 @@
     height: 24px;
     padding: 0.08rem 0.42rem;
   }
+  .ws-cell .ws-cell__mount .persea-unified-toolbar .persea-unified-view-popover button {
+    min-height: 2rem;
+    height: 2rem;
+    padding: 0.15rem 0.35rem;
+  }
+  .ws-cell .ws-cell__mount .persea-unified-toolbar .persea-unified-view-popover .persea-unified-size button {
+    min-height: 2.5rem;
+    height: 2.5rem;
+    padding: 0.2rem 0.5rem;
+  }
 }
 
 /* Open is semantic state, not focus. The border width never changes, so the
@@ -282,12 +364,13 @@
   color: var(--persea-chrome-fg, #f3f4f6);
 }
 /* Keep open controls visibly highlighted after the theme-specific toolbar
-   and keybar rules, with the same treatment for composer and function bank. */
+   and keybar rules, with the same treatment for composer, text-fit modes, and function bank. */
 .persea-unified-terminal[data-theme] .persea-unified-toolbar button.persea-unified-composer-toggle[aria-expanded="true"],
+.persea-unified-terminal[data-theme] .persea-unified-view-popover button.persea-unified-text-fit__btn[aria-pressed="true"],
 .persea-unified-terminal[data-theme] .persea-unified-keybar button.persea-unified-keybar-key--bank[aria-pressed="true"] {
-  border-color: color-mix(in srgb, var(--persea-accent, #8fc7ff) 30%, var(--persea-chrome-fg, #f3f4f6));
-  background: color-mix(in srgb, var(--persea-accent, #8fc7ff) 18%, var(--persea-chrome-bg, #1b1e25));
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--persea-accent, #8fc7ff) 48%, transparent);
+  border-color: color-mix(in srgb, var(--persea-accent, #8fc7ff) 38%, var(--persea-chrome-fg, #f3f4f6));
+  background: color-mix(in srgb, var(--persea-accent, #8fc7ff) 22%, var(--persea-chrome-bg, #1b1e25));
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--persea-accent, #8fc7ff) 52%, transparent);
   color: var(--persea-chrome-fg, #f3f4f6);
 }
 
@@ -300,22 +383,35 @@
     font-variant-numeric: tabular-nums;
   }
   .persea-unified-view-popover__zoom button,
+  .persea-unified-text-fit__btn,
   .persea-unified-view-popover__font-reset,
   .persea-unified-view-popover .persea-unified-size input,
   .persea-unified-view-popover .persea-unified-size button,
   .persea-unified-view-popover .persea-unified-preference select { min-height: 44px; }
   .persea-unified-view-popover__zoom button,
+  .persea-unified-text-fit__btn,
   .persea-unified-view-popover__font-reset,
+  .persea-unified-view-popover .persea-unified-size input,
   .persea-unified-view-popover .persea-unified-size button,
   .persea-unified-view-popover .persea-unified-preference select { height: 44px; }
   .persea-unified-view-popover__zoom {
-    grid-template-columns: 44px minmax(6rem, 1fr) 44px;
+    grid-template-columns: 44px minmax(0, 1fr) 44px;
   }
   .persea-unified-view-popover__zoom button,
+  .persea-unified-text-fit__btn,
   .persea-unified-view-popover__font-reset,
   .persea-unified-view-popover .persea-unified-size button { min-width: 44px; }
   .persea-unified-view-popover {
+    gap: 0.35rem;
+    padding: 0.4rem 0.45rem;
     max-height: min(18.75rem, calc(100vh - 1rem));
+  }
+  .persea-unified-view-popover__text,
+  .persea-unified-view-popover .persea-unified-size {
+    gap: 0.25rem;
+  }
+  .persea-unified-view-popover .persea-unified-size {
+    padding-block-start: 0.3rem;
   }
 }
 

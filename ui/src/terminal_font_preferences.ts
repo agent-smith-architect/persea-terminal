@@ -17,12 +17,21 @@ const WORKSPACE_CONTEXT_PREFIX = "ws:";
 const SCRATCH_CONTEXT_PREFIX = "scratch:";
 const EPHEMERAL_CONTEXT_PREFIX = "ephemeral:";
 
+export type TerminalFontFit = "both" | "width" | "height";
+
 export type TerminalFontOverride =
   | Readonly<{ mode: "auto" }>
+  | Readonly<{ mode: "fit-width" }>
+  | Readonly<{ mode: "fit-height" }>
   | Readonly<{ mode: "px"; px: number }>;
 
+export type ResolvedTerminalFont =
+  | Readonly<{ kind: "fit"; fit: TerminalFontFit }>
+  | Readonly<{ kind: "px"; px: number }>;
+
 type StorageLike = Pick<Storage, "getItem" | "setItem">;
-type StoredEntry = readonly [scope: string, value: "auto" | number];
+type StoredFontValue = "auto" | "fit-width" | "fit-height" | number;
+type StoredEntry = readonly [scope: string, value: StoredFontValue];
 
 type StorageBucket = Readonly<{
   key: string;
@@ -137,8 +146,8 @@ export function clampTerminalFontPx(value: number): number {
   return Math.max(MIN_TERMINAL_FONT_PX, Math.min(MAX_TERMINAL_FONT_PX, Math.round(value)));
 }
 
-function validStoredValue(value: unknown): "auto" | number | undefined {
-  if (value === "auto") return "auto";
+function validStoredValue(value: unknown): StoredFontValue | undefined {
+  if (value === "auto" || value === "fit-width" || value === "fit-height") return value;
   if (typeof value === "number" && Number.isInteger(value) && value >= MIN_TERMINAL_FONT_PX && value <= MAX_TERMINAL_FONT_PX) {
     return value;
   }
@@ -195,7 +204,11 @@ export function readTerminalFontOverride(
   const bucket = bucketForScope(scope);
   const hit = readBucketEntries(bucket, storage).reverse().find((entry) => entry[0] === scope);
   if (!hit) return null;
-  return hit[1] === "auto" ? Object.freeze({ mode: "auto" }) : Object.freeze({ mode: "px", px: hit[1] });
+  const value = hit[1];
+  if (value === "auto" || value === "fit-width" || value === "fit-height") {
+    return Object.freeze({ mode: value });
+  }
+  return Object.freeze({ mode: "px", px: value });
 }
 
 export function saveTerminalFontOverride(
@@ -209,7 +222,7 @@ export function saveTerminalFontOverride(
   if (!store) return false;
   const entries = readBucketEntries(bucket, store).filter((entry) => entry[0] !== scope);
   if (override !== null) {
-    const wire: "auto" | number = override.mode === "auto" ? "auto" : clampTerminalFontPx(override.px);
+    const wire: StoredFontValue = override.mode === "px" ? clampTerminalFontPx(override.px) : override.mode;
     entries.push([scope, wire]);
   }
   return writeBucketEntries(bucket, entries, store);
@@ -357,14 +370,45 @@ export function pruneQuickShellFontOverrides(
   return writeBucketEntries(QUICK_SHELL_BUCKET, remaining, store) ? removed : 0;
 }
 
+export function overrideForTerminalFontFit(
+  fit: TerminalFontFit,
+  defaultFont: number | null,
+): TerminalFontOverride | null {
+  if (fit === "width") return Object.freeze({ mode: "fit-width" });
+  if (fit === "height") return Object.freeze({ mode: "fit-height" });
+  return defaultFont === null ? null : Object.freeze({ mode: "auto" });
+}
+
+export function resolveTerminalFontMode(
+  override: TerminalFontOverride | null,
+  defaultFont: number | null,
+): ResolvedTerminalFont {
+  if (override !== null) {
+    if (override.mode === "auto") return Object.freeze({ kind: "fit", fit: "both" });
+    if (override.mode === "fit-width") return Object.freeze({ kind: "fit", fit: "width" });
+    if (override.mode === "fit-height") return Object.freeze({ kind: "fit", fit: "height" });
+    return Object.freeze({ kind: "px", px: clampTerminalFontPx(override.px) });
+  }
+  if (defaultFont === null) return Object.freeze({ kind: "fit", fit: "both" });
+  return Object.freeze({ kind: "px", px: clampTerminalFontPx(defaultFont) });
+}
+
+export function resolvedTerminalFontEqual(
+  left: ResolvedTerminalFont,
+  right: ResolvedTerminalFont,
+): boolean {
+  if (left.kind !== right.kind) return false;
+  return left.kind === "fit" && right.kind === "fit"
+    ? left.fit === right.fit
+    : left.kind === "px" && right.kind === "px" && left.px === right.px;
+}
+
 export function resolveTerminalFont(
   override: TerminalFontOverride | null,
   defaultFont: number | null,
 ): number | null {
-  if (override !== null) {
-    return override.mode === "auto" ? null : clampTerminalFontPx(override.px);
-  }
-  return defaultFont;
+  const resolved = resolveTerminalFontMode(override, defaultFont);
+  return resolved.kind === "px" ? resolved.px : null;
 }
 
 export function terminalFontOverrideDiffersFromDefault(
@@ -372,5 +416,8 @@ export function terminalFontOverrideDiffersFromDefault(
   defaultFont: number | null,
 ): boolean {
   if (override === null) return false;
-  return resolveTerminalFont(override, defaultFont) !== defaultFont;
+  return !resolvedTerminalFontEqual(
+    resolveTerminalFontMode(override, defaultFont),
+    resolveTerminalFontMode(null, defaultFont),
+  );
 }

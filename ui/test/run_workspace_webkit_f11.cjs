@@ -327,7 +327,7 @@ async function main() {
       && tabOrder[0] === identityStop
       && tabOrder[1] === "Select terminal text"
       && tabOrder[2] === "Open clipboard"
-      && /^View and size, committed \d+×\d+/.test(tabOrder[3])
+      && /^Text size and tmux size, tmux \d+×\d+/.test(tabOrder[3])
       && JSON.stringify(tabOrder.slice(4)) === JSON.stringify(["Quick actions", "Open composer", "Terminal input"]),
     "compact toolbar Tab order is header controls then terminal", tabOrder);
     await page.evaluate(() => {
@@ -335,7 +335,7 @@ async function main() {
       const view = toolbar.querySelector(".persea-unified-view-disclosure");
       view.focus();
       view.click();
-      toolbar.querySelector(".persea-unified-view-popover button").focus();
+      toolbar.querySelector(".persea-unified-view-popover button:not([hidden])").focus();
     });
     await page.keyboard.press("Escape");
     const escapeFocus = await page.evaluate(() => {

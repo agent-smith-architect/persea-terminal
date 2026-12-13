@@ -532,7 +532,7 @@ async function main() {
       // Apply stays for rows, and a typed column change is refused without a
       // request — the broker would refuse the rebuild anyway.
       const alternateBlock = alternateView.locator(".persea-unified-size[data-surface=view]");
-      const alternateFitWidth = alternateBlock.getByRole("button", { name: "Fit width", exact: true });
+      const alternateFitWidth = alternateBlock.locator(".persea-unified-size__fit-width");
       assert(!await alternateFitWidth.evaluate((button) => button.disabled) && await alternateFitWidth.getAttribute("aria-disabled") === "true", `${shape.name}: unavailable Fit width must remain focusable`);
       const alternateReasonId = await alternateFitWidth.getAttribute("aria-describedby");
       assert(alternateReasonId, `${shape.name}: unavailable Fit width has no described reason`);
@@ -551,7 +551,7 @@ async function main() {
       await activateUnavailableWidth("click");
       await activateUnavailableWidth("Enter");
       await activateUnavailableWidth("Space");
-      assert(!await alternateBlock.getByRole("button", { name: "Fit rows", exact: true }).isDisabled(), `${shape.name}: Fit rows withdrawn on the alternate screen`);
+      assert(!await alternateBlock.locator(".persea-unified-size__fit").isDisabled(), `${shape.name}: Fit rows withdrawn on the alternate screen`);
       const alternateApply = alternateBlock.getByRole("button", { name: "Apply", exact: true });
       assert(!await alternateApply.isDisabled(), `${shape.name}: Apply withdrawn on the alternate screen`);
       const alternateRefitsBefore = (await snapshot()).counters.refits;
@@ -568,7 +568,7 @@ async function main() {
       await control({ writeLive: "\u001b[?1049l" });
       await page.waitForFunction(() => !document.querySelector(".xterm-rows")?.textContent?.includes("AUTO_ALT_METRIC"));
       const normalView = await openView();
-      const normalFitWidth = normalView.locator(".persea-unified-size[data-surface=view]").getByRole("button", { name: "Fit width", exact: true });
+      const normalFitWidth = normalView.locator(".persea-unified-size[data-surface=view] .persea-unified-size__fit-width");
       assert(!await normalFitWidth.isDisabled() && await normalFitWidth.getAttribute("aria-disabled") === "false", `${shape.name}: Fit width not restored after the alternate screen closed: ${await normalFitWidth.getAttribute("title")}`);
       await page.keyboard.press("Escape");
       await page.waitForTimeout(100);
@@ -649,7 +649,7 @@ async function main() {
       await selectAction().click(); await overlay.waitFor({ state: "hidden" });
 
       let view = await openView();
-      const fit = view.getByRole("button", { name: "Fit rows", exact: false }); const beforeLong = await resizes();
+      const fit = view.locator(".persea-unified-size__fit"); const beforeLong = await resizes();
       await longPress(fit); await page.locator(".persea-unified-explainer").waitFor({ state: "visible" });
       assert(await resizes() === beforeLong, `${shape.name}: Fit long-press resized`);
       await shot("fit-explainer"); await page.keyboard.press("Escape");
@@ -746,7 +746,7 @@ async function main() {
 	  assert(actualRefitDropToast === `${droppedRefitBytes} input bytes were not sent during width refit`, `${shape.name}: successful refit did not settle its dropped input exactly once: ${JSON.stringify(actualRefitDropToast)}`);
 	  if (!shape.touch) {
 	    view = await openView();
-	    const successorFit = view.getByRole("button", { name: "Fit rows", exact: false });
+	    const successorFit = view.locator(".persea-unified-size__fit");
 	    const beforeSuccessorFit = await resizes();
 	    await successorFit.click();
 	    for (let attempt = 0; attempt < 100 && await resizes() !== beforeSuccessorFit + 1; attempt += 1) await delay(20);
@@ -791,7 +791,7 @@ async function main() {
         await control({ holdResizeMs: 300 }); await rows.fill("41"); await apply.click();
         const sealState = await form.evaluate((node) => [...node.querySelectorAll("button")].map((button) => ({ text: button.textContent, disabled: button.disabled, ariaDisabled: button.getAttribute("aria-disabled") })));
         assert(sealState.some((button) => button.text === "Applying…" && !button.disabled && button.ariaDisabled === "true")
-          && sealState.some((button) => button.text === "↕ Fit rows" && !button.disabled && button.ariaDisabled === "true"), `${shape.name}: rows-only Apply and Fit do not share the focusable pending seal: ${JSON.stringify(sealState)}`);
+          && sealState.some((button) => /^↕ (Rows (→|=) \d+|Fit rows)$/.test(button.text) && !button.disabled && button.ariaDisabled === "true"), `${shape.name}: rows-only Apply and Fit do not share the focusable pending seal: ${JSON.stringify(sealState)}`);
 		await page.waitForFunction((label) => document.querySelector(".persea-unified-view-disclosure")?.textContent === label, `${refitColumns}×41`);
         assert(await resizes() === beforeInvalid + 1, "pending rows-only Apply emitted more than once");
         await disclosure.click(); await longPress(disclosure); await page.locator(".persea-unified-explainer").waitFor({ state: "visible" });
@@ -801,7 +801,7 @@ async function main() {
       await openSheet(); assert(await tile("Help").isVisible(), `${shape.name}: Help absent`); await tile("Help").click();
       const help = page.locator(".persea-unified-explainer"); await help.waitFor({ state: "visible" });
       const helpTerms = await help.locator("dt").allTextContents();
-      assert(JSON.stringify(helpTerms) === JSON.stringify(["Copy", "Select", "Paste / Copy", "Fit rows / Fit width", "View and size", "Terminal size", "Sessions"]), `${shape.name}: Help incomplete: ${JSON.stringify(helpTerms)}`);
+      assert(JSON.stringify(helpTerms) === JSON.stringify(["Copy", "Select", "Paste / Copy", "tmux Fit rows / cols", "Text size and tmux size", "tmux window size", "Sessions"]), `${shape.name}: Help incomplete: ${JSON.stringify(helpTerms)}`);
       assert(await help.getByRole("button", { name: "Copy the recent input trace for a bug report" }).isVisible(), `${shape.name}: Help lacks the input trace copy`);
       // the trace is one local clipboard write of valid JSON with
       // the recorded event sequence — never a network request.
@@ -822,18 +822,16 @@ async function main() {
       // the target returns unchanged once the keyboard goes.
       view = await openView();
       const guardBlock = view.locator(".persea-unified-size[data-surface=view]");
-      const guardFit = guardBlock.getByRole("button", { name: "Fit width", exact: true });
+      const guardFit = guardBlock.locator(".persea-unified-size__fit-width");
       const guardBefore = { disabled: await guardFit.isDisabled(), aria: await guardFit.getAttribute("aria-disabled"), title: await guardFit.getAttribute("title") };
       assert(!guardBefore.disabled && guardBefore.aria === "false" && /^Rebuild this session at \d+ columns/.test(guardBefore.title || ""), `${shape.name}: Fit width not offered before the keyboard probe: ${JSON.stringify(guardBefore)}`);
       const guardRefits = (await snapshot()).counters.refits;
       const guardResizes = await resizes();
       await page.evaluate(() => window.__terminal_layoutViewport.set({ height: Math.max(120, Math.round(window.innerHeight * 0.55)) }));
-      const fitWidthState = () => [...document.querySelectorAll(".persea-unified-size[data-surface=view] button")]
-        .filter((button) => (button.textContent || "").includes("Fit width"))
+      const fitWidthState = () => [...document.querySelectorAll(".persea-unified-size[data-surface=view] .persea-unified-size__fit-width")]
         .map((button) => ({ disabled: button.disabled, aria: button.getAttribute("aria-disabled"), title: button.title }))[0];
       await page.waitForFunction(() => {
-        const button = [...document.querySelectorAll(".persea-unified-size[data-surface=view] button")]
-          .find((candidate) => (candidate.textContent || "").includes("Fit width"));
+        const button = document.querySelector(".persea-unified-size[data-surface=view] .persea-unified-size__fit-width");
         return button && !button.disabled && button.getAttribute("aria-disabled") === "true";
       }, undefined, { timeout: 5_000 })
         .catch(async (error) => { throw new Error(`${shape.name}: Fit width stayed offered through a keyboard rise: ${JSON.stringify(await page.evaluate(fitWidthState))}; ${error}`); });
@@ -844,7 +842,7 @@ async function main() {
       // live RESIZE_REQUEST; the measured fits stay withdrawn.
       const guardApply = guardBlock.getByRole("button", { name: "Apply", exact: true });
       assert(!await guardApply.isDisabled() && await guardApply.getAttribute("aria-disabled") === "false", `${shape.name}: Apply withdrawn through a keyboard rise`);
-      assert(await guardBlock.getByRole("button", { name: "Fit rows", exact: true }).isDisabled(), `${shape.name}: Fit rows offered through a keyboard rise`);
+      assert(await guardBlock.locator(".persea-unified-size__fit").isDisabled(), `${shape.name}: Fit rows offered through a keyboard rise`);
       await delay(150);
       assert((await snapshot()).counters.refits === guardRefits && await resizes() === guardResizes, `${shape.name}: the keyboard probe produced refit or resize traffic`);
       const guardReadout = (await page.locator(".persea-unified-view-disclosure").textContent() || "").trim();
@@ -869,7 +867,7 @@ async function main() {
       // offering a no-op refit. The measured width is read from the control's
       // own title, so the pin holds on every shape.
       view = await openView();
-      const fitWidthButton = view.locator(".persea-unified-size[data-surface=view]").getByRole("button", { name: "Fit width", exact: true });
+      const fitWidthButton = view.locator(".persea-unified-size[data-surface=view] .persea-unified-size__fit-width");
       const fitWidthTitle = await fitWidthButton.getAttribute("title");
       const fitWidthColumns = Number((fitWidthTitle || "").match(/at (\d+) columns/)?.[1]);
       assert(!await fitWidthButton.isDisabled() && Number.isInteger(fitWidthColumns) && fitWidthColumns >= 20, `${shape.name}: Fit width is not offering a measured width: ${fitWidthTitle}`);
@@ -896,7 +894,7 @@ async function main() {
       await page.waitForTimeout(300);
       if (await page.locator(".persea-unified-view-popover").isVisible()) { await page.keyboard.press("Escape"); await page.waitForTimeout(100); }
       view = await openView();
-      const fittedWidth = view.locator(".persea-unified-size[data-surface=view]").getByRole("button", { name: "Fit width", exact: true });
+      const fittedWidth = view.locator(".persea-unified-size[data-surface=view] .persea-unified-size__fit-width");
       const fittedTitle = await fittedWidth.getAttribute("title");
       assert(await fittedWidth.isDisabled() && await fittedWidth.getAttribute("aria-disabled") === "true" && (fittedTitle || "").startsWith("Width already fits"), `${shape.name}: Fit width still offered when the width already fits: ${fittedTitle}`);
       assert(!await view.locator(".persea-unified-size[data-surface=view]").getByRole("button", { name: "Apply", exact: true }).isDisabled(), `${shape.name}: Apply withdrawn when the width already fits`);

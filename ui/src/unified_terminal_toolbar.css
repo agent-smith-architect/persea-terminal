@@ -692,6 +692,10 @@ button[data-copy-state="failed"] {
   touch-action: pan-x pan-y;
 }
 
+.persea-unified-terminal[data-font-fit="width"] .persea-unified-scroll {
+  scrollbar-gutter: stable;
+}
+
 /* The range spacer owns the scrollable area on both axes; the host is
    projected inside it and never stretched to the scroller's own box. */
 .persea-unified-scroll-range {

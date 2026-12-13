@@ -325,7 +325,12 @@ class Tab extends BaseTab {
         await this.tap(disclosure);
         await delay(120);
       }
-      const point = await this.pointFor(`Array.from(document.querySelectorAll(".persea-unified-view-popover button")).find((button) => ((button.getAttribute("aria-label") || button.textContent || "").trim()) === ${JSON.stringify(viewLabel)})`);
+      const selector = viewLabel === "Fit rows"
+        ? `document.querySelector(".persea-unified-view-popover .persea-unified-size__fit")`
+        : viewLabel === "Fit font"
+          ? `document.querySelector('.persea-unified-view-popover .persea-unified-text-fit__btn[data-text-fit="both"]')`
+          : `Array.from(document.querySelectorAll(".persea-unified-view-popover button")).find((button) => ((button.getAttribute("aria-label") || button.textContent || "").trim()) === ${JSON.stringify(viewLabel)})`;
+      const point = await this.pointFor(selector);
       assert(point, `${this.name}: View and appearance control ${viewLabel} is absent`);
       return point;
     }
@@ -1703,7 +1708,7 @@ async function main() {
       const zoomState = await tabA.state();
       const putsAfterZoom = afterZoom.counters.preferencesPut;
       const fitFont = await tabA.evaluate(`(() => {
-        const button = Array.from(document.querySelectorAll("button")).find((node) => node.textContent === "Fit font");
+        const button = document.querySelector('.persea-unified-view-popover .persea-unified-text-fit__btn[data-text-fit="both"]');
         if (!button) return false;
         button.click();
         return true;
@@ -1766,7 +1771,7 @@ async function main() {
       {
         const clickFitFont = async () => {
           const clicked = await tabA.evaluate(`(() => {
-            const button = Array.from(document.querySelectorAll("button")).find((node) => node.textContent === "Fit font");
+            const button = document.querySelector('.persea-unified-view-popover .persea-unified-text-fit__btn[data-text-fit="both"]');
             if (!button) return false;
             button.click();
             return true;

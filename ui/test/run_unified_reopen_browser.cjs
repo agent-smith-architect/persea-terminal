@@ -33,7 +33,7 @@ const STATE = `(() => {
       const refusal = document.querySelector(".persea-unified-refusal");
       const view = document.querySelector(".persea-unified-view-disclosure");
       const viewRect = view ? view.getBoundingClientRect() : null;
-      const fit = document.querySelector('.persea-unified-view-popover button[aria-label="Fit rows"]');
+      const fit = document.querySelector('.persea-unified-view-popover .persea-unified-size__fit');
       const fitRect = fit ? fit.getBoundingClientRect() : null;
       return {
         href: location.href,
