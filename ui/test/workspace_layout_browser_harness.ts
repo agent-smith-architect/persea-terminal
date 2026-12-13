@@ -95,6 +95,7 @@ function sampleStates(): readonly PaneState[] {
       case "takeover_pending": states.push(paneStateFromClose("lease_held")); break;
       case "displaced": states.push(paneStateFromClose("control_displaced"), paneStateFromClose("takeover_superseded")); break;
       case "failed": states.push(paneStateFromClose("attach_failed"), paneStateFromClose("stale_target"), paneStateFromClose("<hostile>")); break;
+      case "sleeping": states.push({ kind: "sleeping", preview: { rows: ["$ make test", "142 passed"], ansiRows: ["$ make test", "142 passed"], capturedAt: 1_700_000_000_000, width: 80, height: 24, truncated: false } }); break;
       default: { const exhaustive: never = kind; throw new Error(`unsampled ${String(exhaustive)}`); }
     }
   }
@@ -142,6 +143,17 @@ function blankReason(cell: Element, applied?: PaneState): string | undefined {
     const spoken = `${copy.badge}: ${copy.detail}`;
     if (notice.title !== spoken) return `live+${detail}: notice title does not carry the reviewed sentence`;
     if (notice.getAttribute("aria-label") !== spoken) return `live+${detail}: notice has no accessible name carrying the reviewed sentence`;
+    return undefined;
+  }
+  if (kind === "sleeping") {
+    const sleep = cell.querySelector<HTMLElement>(".ws-cell__sleep");
+    if (!sleep || sleep.hidden) return "sleeping: sleep surface hidden";
+    if (!state?.hidden) return "sleeping: state overlay still visible";
+    if (rect(sleep).height <= 0) return "sleeping: sleep surface not laid out";
+    const screen = sleep.querySelector<HTMLElement>(".ws-cell__sleep-screen");
+    if (!screen || (screen.textContent ?? "").trim() === "") return "sleeping: empty snapshot text";
+    const wake = sleep.querySelector<HTMLButtonElement>('button[data-ws-affordance="wake"]');
+    if (!wake || (wake.textContent ?? "").trim() === "") return "sleeping: unlabeled Wake button";
     return undefined;
   }
   if (!state || state.hidden) return `${kind}: state slot hidden`;

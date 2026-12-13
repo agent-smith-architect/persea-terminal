@@ -153,6 +153,9 @@ export type UnifiedTerminalPageOptions = Readonly<{
   // Workspace owns document navigation; a pane-local sheet must not offer a
   // Dashboard action that would tear down its siblings.
   workspaceCell?: boolean;
+  // Workspace-owned sleep action shown in the session identity popover.
+  // Disconnecting/sleeping the pane is owned by WorkspacePage, never by the page itself.
+  onSleepPane?(): void;
   // Optional operator-configured external file preview endpoint advertised by
   // GET /api/capabilities. Absent leaves external preview fallback disabled.
   filePreviewUrl?: string;

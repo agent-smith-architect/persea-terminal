@@ -914,6 +914,11 @@ export class Composer {
     }
   }
 
+  hasVolatileContent(): boolean {
+    if (this.destroyed) return false;
+    return this.attachments.length > 0 || (this.storageDegraded && this.textValue.length > 0);
+  }
+
   destroy(): void {
     if (this.destroyed) return;
     this.setHistoryOpen(false);

@@ -86,8 +86,9 @@ async function main() {
   const ONLY_FILTER = process.env.PERSEA_WORKSPACE_UX_ONLY || "";
   const ONLY_OVERLAY = ONLY_FILTER === "overlay";
   const ONLY_SIZING = ONLY_FILTER === "sizing";
+  const ONLY_SLEEP = ONLY_FILTER === "sleep";
   try {
-    if (!ONLY_OVERLAY && !ONLY_SIZING) {
+    if (!ONLY_OVERLAY && !ONLY_SIZING && !ONLY_SLEEP) {
     // --- 1 & 2 & 3 & 4 & 5: Workspace runtime UX, editor safety, zoom, capture shortcut, landing & theme ---
     {
       await control({
@@ -5644,7 +5645,7 @@ async function main() {
     // per open, Escape hierarchy (nested dialog -> search/create -> overlay -> focus),
     // live Appearance theme repaint behind scrim, Focus pane / + Add pane / Open ↗,
     // Edit in workspace, and in-place workspace switching.
-    if (!ONLY_SIZING) {
+    if (!ONLY_SIZING && !ONLY_SLEEP) {
       await control({
         reset: true,
         sessions: ["ws01", "ws02", "ws03", "ws04", "ws05"],
@@ -5850,7 +5851,7 @@ async function main() {
     // =========================================================================
     // 30. Default shell sizing (Quick Shell + New sessions) & "Start in" launch
     // =========================================================================
-    if (!ONLY_OVERLAY) {
+    if (!ONLY_OVERLAY && !ONLY_SLEEP) {
       await control({
         reset: true,
         canCreateEphemeral: true,
@@ -6007,6 +6008,207 @@ async function main() {
       assert.equal(new URL(phonePage.url()).pathname, "/", `Phone /?resume=1 must stay on Dashboard (got ${phonePage.url()})`);
       assert.deepEqual(phoneErrors, [], `v0.1.86 phone /?resume=1 errors (${ENGINE}): ${JSON.stringify(phoneErrors)}`);
       await phoneCtx.close();
+    }
+
+    // =========================================================================
+    // 31. Sleeping Workspace Panes & Shared Preview Cache (v0.1.87)
+    // =========================================================================
+    if (!ONLY_OVERLAY && !ONLY_SIZING) {
+      await control({
+        reset: true,
+        sessions: ["ws01", "ws02", "ws03", "ws04"],
+        workspace: {
+          name: "AlphaSleep",
+          tree: { kind: "split", direction: "row", weights: [50, 50], children: [leaf("ws01"), leaf("ws02")] },
+        },
+      });
+      await control({
+        workspace: {
+          name: "BetaSleep",
+          tree: { kind: "split", direction: "row", weights: [50, 50], children: [leaf("ws01"), leaf("ws03")] },
+        },
+      });
+      await control({
+        session: "ws01",
+        previewRows: ["ws01-frozen-line-1", "ws01-frozen-line-2"],
+        previewAnsiRows: ["\x1b[1;36mws01-frozen-line-1\x1b[0m", "ws01-frozen-line-2"],
+      });
+      await control({
+        session: "ws02",
+        previewRows: ["ws02-snap-v1-bold", "ws02-snap-v1-plain"],
+        previewAnsiRows: ["\x1b[1;32mws02-snap-v1-bold\x1b[0m", "ws02-snap-v1-plain"],
+      });
+
+      const ctx = await browser.newContext(contextOptions({ viewport: { width: 1280, height: 800 } }));
+      const page = await ctx.newPage();
+      const errors = [];
+      let expectingPreview503 = false;
+      page.on("pageerror", (e) => errors.push(`pageerror: ${e.message}`));
+      page.on("console", (m) => {
+        if (m.type() !== "error") return;
+        const text = m.text();
+        if (expectingPreview503 && /503|Service Unavailable/i.test(text)) return;
+        errors.push(`console: ${text}`);
+      });
+
+      await page.goto(`${fixture.origin}/workspace?engine=unified-dev#name=AlphaSleep`, { waitUntil: "load" });
+      await page.locator(".ws-landing__open").click();
+      await page.waitForFunction(() => document.querySelectorAll('.ws-cell[data-ws-state="live"] .xterm-rows').length === 2, undefined, { timeout: 10000 });
+
+      // Put ws02 to sleep via its session identity popover.
+      await page.locator('.ws-cell[data-ws-session="ws02"] .persea-unified-tag').click();
+      const sleepBtn = page.locator('.ws-cell[data-ws-session="ws02"] .persea-unified-identity__sleep-btn');
+      await sleepBtn.waitFor({ state: "visible", timeout: 5000 });
+      await sleepBtn.click();
+
+      await page.waitForFunction(() => {
+        const cell = document.querySelector('.ws-cell[data-ws-session="ws02"]');
+        return cell?.dataset.wsState === "sleeping"
+          && (cell.querySelector(".ws-cell__sleep-screen")?.textContent ?? "").includes("ws02-snap-v1-bold");
+      }, undefined, { timeout: 8000 });
+
+      // Verify zero WS/lease on ws02, zero inline [style] inside .ws-shell, class-only emphasis preserved.
+      await waitFixture("ws02 disconnected and lease released", (d) => {
+        const s = d.sessions.find((e) => e.name === "ws02");
+        return Boolean(s && s.liveAttachments.length === 0 && !s.leaseHeld);
+      });
+      const sleepSurfaceCheck = await page.evaluate(() => {
+        const cell = document.querySelector('.ws-cell[data-ws-session="ws02"]');
+        const screen = cell?.querySelector(".ws-cell__sleep-screen");
+        const boldSpan = screen?.querySelector(".persea-preview-bold");
+        return {
+          surface: cell?.dataset.wsSurface ?? "",
+          inlineStylesInSleepCell: cell ? cell.querySelectorAll("[style]").length : -1,
+          boldText: boldSpan?.textContent ?? "",
+          metaText: cell?.querySelector(".ws-cell__sleep-meta")?.textContent ?? "",
+        };
+      });
+      assert.equal(sleepSurfaceCheck.surface, "sleep");
+      assert.equal(sleepSurfaceCheck.inlineStylesInSleepCell, 0, `Sleeping surface must have zero inline styles (${JSON.stringify(sleepSurfaceCheck)})`);
+      assert.equal(sleepSurfaceCheck.boldText, "ws02-snap-v1-bold", `Class-only bold styling must be preserved (${JSON.stringify(sleepSurfaceCheck)})`);
+      assert.ok(sleepSurfaceCheck.metaText.includes("Captured"), `Sleep meta must show capture time (${JSON.stringify(sleepSurfaceCheck)})`);
+
+      // Clicking the frozen snapshot must NOT wake ws02; Maximize & Restore must keep ws02 sleeping.
+      await page.locator('.ws-cell[data-ws-session="ws02"] .ws-cell__sleep-screen').click();
+      await page.waitForTimeout(150);
+      assert.equal(await page.evaluate(() => document.querySelector('.ws-cell[data-ws-session="ws02"]')?.dataset.wsState), "sleeping", "Clicking frozen preview must not wake pane");
+
+      await page.locator('.ws-cell[data-ws-session="ws02"] .ws-cell__zoom').click();
+      await page.waitForFunction(() => document.querySelector(".ws-workspace-header")?.dataset.wsZoomed === "true", undefined, { timeout: 5000 });
+      assert.equal(await page.evaluate(() => document.querySelector('.ws-cell[data-ws-session="ws02"]')?.dataset.wsState), "sleeping", "Maximizing sleeping pane must not wake it");
+      await page.locator(".ws-workspace-zoom").click();
+      await page.waitForFunction(() => document.querySelector(".ws-workspace-header")?.dataset.wsZoomed !== "true", undefined, { timeout: 5000 });
+
+      // Switcher readiness distinguishes explicit sleeping panes cleanly.
+      await page.locator(".ws-workspace-switcher__trigger").click();
+      await page.locator(".ws-workspace-switcher__menu:not([hidden])").waitFor({ state: "visible" });
+      const alphaReadinessText = await page.locator('.ws-workspace-switcher__item[data-ws-workspace="AlphaSleep"] .ws-workspace-switcher__readiness').textContent();
+      assert.ok(alphaReadinessText && alphaReadinessText.includes("1 live") && alphaReadinessText.includes("1 sleeping"),
+        `AlphaSleep readiness must show '1 live' and '1 sleeping' (got ${JSON.stringify(alphaReadinessText)})`);
+      await page.keyboard.press("Escape");
+
+      // Manual refresh updates snapshot; preview error preserves prior snapshot with honest error message.
+      await control({ session: "ws02", previewRows: ["ws02-snap-v2-refreshed"], previewAnsiRows: ["ws02-snap-v2-refreshed"] });
+      await page.locator('.ws-cell[data-ws-session="ws02"] [data-ws-affordance="refresh_preview"]').click();
+      await page.waitForFunction(() => (document.querySelector('.ws-cell[data-ws-session="ws02"] .ws-cell__sleep-screen')?.textContent ?? "").includes("ws02-snap-v2-refreshed"), undefined, { timeout: 5000 });
+
+      expectingPreview503 = true;
+      await control({ session: "ws02", previewError: { status: 503, code: "server_unavailable" } });
+      await page.locator('.ws-cell[data-ws-session="ws02"] [data-ws-affordance="refresh_preview"]').click();
+      await page.waitForFunction(() => (document.querySelector('.ws-cell[data-ws-session="ws02"] .ws-cell__sleep-meta')?.textContent ?? "").includes("tmux server is unavailable"), undefined, { timeout: 5000 });
+      expectingPreview503 = false;
+      const retainedOnError = await page.locator('.ws-cell[data-ws-session="ws02"] .ws-cell__sleep-screen').textContent();
+      assert.ok(retainedOnError && retainedOnError.includes("ws02-snap-v2-refreshed"), `Preview failure must retain prior snapshot (got ${JSON.stringify(retainedOnError)})`);
+      await control({ session: "ws02", previewError: null });
+
+      // Shared preview cache coordination with Workspace Dashboard overlay:
+      // 1) Opening overlay & expanding ws02 preview reuses sleeping pane's fresh cache with 0 extra /api/session-previews requests.
+      const previewsBeforeOverlay = (await snap()).counters.previews;
+      await page.locator(".ws-workspace-dashboard").click();
+      await page.locator(".ws-dashboard-overlay[data-open='true'] .session-card").first().waitFor({ state: "visible", timeout: 8000 });
+      const ws02DashCard = page.locator(".ws-dashboard-overlay .session-card").filter({ has: page.locator(".session-name", { hasText: /^ws02$/ }) }).first();
+      await ws02DashCard.locator(".session-preview-row-button").click();
+      const previewDialog = page.locator("dialog.session-preview-dialog[open]");
+      await previewDialog.waitFor({ state: "visible", timeout: 5000 });
+      const modalText = await previewDialog.locator(".session-preview-screen").textContent();
+      assert.ok(modalText && modalText.includes("ws02-snap-v2-refreshed"), `Dashboard preview dialog must reuse sleeping snapshot (got ${JSON.stringify(modalText)})`);
+      assert.equal((await snap()).counters.previews, previewsBeforeOverlay, "Dashboard preview must reuse fresh shared cache with 0 extra /api/session-previews requests");
+
+      // 2) Manual refresh inside Dashboard preview dialog updates the sleeping pane underneath in place!
+      await control({ session: "ws02", previewRows: ["ws02-snap-v3-from-dashboard"], previewAnsiRows: ["ws02-snap-v3-from-dashboard"] });
+      await previewDialog.locator("button.session-preview-refresh").click();
+      await page.waitForFunction(() => (document.querySelector("dialog.session-preview-dialog[open] .session-preview-screen")?.textContent ?? "").includes("ws02-snap-v3-from-dashboard"), undefined, { timeout: 5000 });
+      await page.keyboard.press("Escape"); // close preview dialog
+      await page.waitForFunction(() => !document.querySelector("dialog.session-preview-dialog[open]"), undefined, { timeout: 5000 });
+      await page.keyboard.press("Escape"); // close Dashboard overlay
+      await page.waitForFunction(() => document.querySelector(".ws-dashboard-overlay")?.dataset.open === "false", undefined, { timeout: 5000 });
+      const syncedSleepText = await page.locator('.ws-cell[data-ws-session="ws02"] .ws-cell__sleep-screen').textContent();
+      assert.ok(syncedSleepText && syncedSleepText.includes("ws02-snap-v3-from-dashboard"), `Dashboard manual refresh must update sleeping pane in place (got ${JSON.stringify(syncedSleepText)})`);
+      assert.equal((await snap()).counters.previews, previewsBeforeOverlay + 1, "Only the single explicit Dashboard refresh should hit /api/session-previews");
+
+      // Cross-workspace sleep isolation: ws01 live in AlphaSleep, sleeping in BetaSleep.
+      await page.locator('.ws-workspace-tab[data-ws-workspace="BetaSleep"]').click();
+      await page.waitForFunction(() => document.querySelector('.ws-workspace-tab[data-ws-current="true"]')?.dataset.wsWorkspace === "BetaSleep"
+        && document.querySelectorAll('.ws-cell[data-ws-state="live"] .xterm-rows').length === 2, undefined, { timeout: 8000 });
+      await page.locator('.ws-cell[data-ws-session="ws01"] .persea-unified-tag').click();
+      await page.locator('.ws-cell[data-ws-session="ws01"] .persea-unified-identity__sleep-btn').click();
+      await page.waitForFunction(() => document.querySelector('.ws-cell[data-ws-session="ws01"]')?.dataset.wsState === "sleeping", undefined, { timeout: 8000 });
+      await waitFixture("ws01 retired with 0 live sockets in BetaSleep", (d) => {
+        const s = d.sessions.find((e) => e.name === "ws01");
+        return Boolean(s && s.liveAttachments.length === 0 && !s.leaseHeld);
+      });
+
+      // Switch back to AlphaSleep -> ws01 reconnects live while ws02 stays sleeping!
+      await page.locator('.ws-workspace-tab[data-ws-workspace="AlphaSleep"]').click();
+      await page.waitForFunction(() =>
+        document.querySelector('.ws-workspace-tab[data-ws-current="true"]')?.dataset.wsWorkspace === "AlphaSleep"
+        && document.querySelector('.ws-cell[data-ws-session="ws01"]')?.dataset.wsState === "live"
+        && document.querySelector('.ws-cell[data-ws-session="ws02"]')?.dataset.wsState === "sleeping",
+      undefined, { timeout: 8000 });
+
+      // Switch back to BetaSleep -> ws01's departing Warm controller MUST be retired immediately (0 live sockets)!
+      await page.locator('.ws-workspace-tab[data-ws-workspace="BetaSleep"]').click();
+      await page.waitForFunction(() =>
+        document.querySelector('.ws-workspace-tab[data-ws-current="true"]')?.dataset.wsWorkspace === "BetaSleep"
+        && document.querySelector('.ws-cell[data-ws-session="ws01"]')?.dataset.wsState === "sleeping"
+        && document.querySelector('.ws-cell[data-ws-session="ws03"]')?.dataset.wsState === "live",
+      undefined, { timeout: 8000 });
+      await waitFixture("ws01 Warm controller retired on switch into sleeping BetaSleep", (d) => {
+        const s = d.sessions.find((e) => e.name === "ws01");
+        return Boolean(s && s.liveAttachments.length === 0 && !s.leaseHeld);
+      });
+
+      // Reload BetaSleep -> ws01 remains sleeping with 0 new WebSockets/handles; Wake commits live and clears sleep!
+      const beforeBetaReload = await snap();
+      const ws01ConsumedBefore = beforeBetaReload.sessions.find((s) => s.name === "ws01").handlesConsumed;
+      await page.reload({ waitUntil: "load" });
+      await page.waitForFunction(() =>
+        document.querySelector('.ws-cell[data-ws-session="ws01"]')?.dataset.wsState === "sleeping"
+        && document.querySelector('.ws-cell[data-ws-session="ws03"]')?.dataset.wsState === "live",
+      undefined, { timeout: 10000 });
+      const afterBetaReload = await snap();
+      assert.equal(afterBetaReload.sessions.find((s) => s.name === "ws01").handlesConsumed, ws01ConsumedBefore, "Reloading sleeping ws01 must consume 0 handles");
+
+      await page.locator('.ws-cell[data-ws-session="ws01"] [data-ws-affordance="wake"]').click();
+      await page.waitForFunction(() => document.querySelector('.ws-cell[data-ws-session="ws01"]')?.dataset.wsState === "live", undefined, { timeout: 8000 });
+      await page.reload({ waitUntil: "load" });
+      await page.waitForFunction(() => document.querySelectorAll('.ws-cell[data-ws-state="live"] .xterm-rows').length === 2, undefined, { timeout: 10000 });
+
+      // Switched-pane guard in AlphaSleep: switch ws01 -> ws04 in place, attempt Sleep -> honest notice & stays live.
+      await page.locator('.ws-workspace-tab[data-ws-workspace="AlphaSleep"]').click();
+      await page.waitForFunction(() => document.querySelector('.ws-cell[data-ws-session="ws01"]')?.dataset.wsState === "live", undefined, { timeout: 8000 });
+      await page.locator('.ws-cell[data-ws-session="ws01"] .persea-unified-tag').click();
+      const switchWs04 = page.locator('.ws-cell[data-ws-session="ws01"] .persea-session-switcher__row[aria-label="Switch to ws04"]');
+      await switchWs04.waitFor({ state: "visible", timeout: 5000 });
+      await switchWs04.click();
+      await page.waitForFunction(() => document.querySelector('.ws-cell[data-ws-session="ws01"]')?.dataset.wsSwitched === "true", undefined, { timeout: 8000 });
+      await page.locator('.ws-cell[data-ws-session="ws01"] .persea-unified-tag').click();
+      await page.locator('.ws-cell[data-ws-session="ws01"] .persea-unified-identity__sleep-btn').click();
+      await page.waitForFunction(() => (document.querySelector(".ws-workspace-notice")?.textContent ?? "").includes("Save switch before putting this pane to sleep"), undefined, { timeout: 5000 });
+      assert.equal(await page.evaluate(() => document.querySelector('.ws-cell[data-ws-session="ws01"]')?.dataset.wsState), "live", "Switched pane must remain live when Sleep is refused");
+
+      assert.deepEqual(errors, [], `v0.1.87 sleeping panes UX errors (${ENGINE}): ${JSON.stringify(errors)}`);
+      await ctx.close();
     }
 
     console.log(`workspace UX & dashboard polish browser tests (${ENGINE}): PASS`);

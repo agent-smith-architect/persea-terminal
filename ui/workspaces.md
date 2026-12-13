@@ -190,9 +190,24 @@ trusted **Open workspace** click.
   focuses that sibling pane instead of displacing its control lease, while
   right-click or `Cmd`/`Ctrl`-click opens a handle-free read-only mirror in a
   new tab.
+- **Sleeping panes:** open any workspace pane's session identity menu and choose
+  **Sleep pane** to disconnect that pane immediately (closing its WebSocket and
+  releasing its server control lease) and replace it with a selectable,
+  scrollable frozen terminal snapshot. Sleep state is stored per browser
+  (`localStorage` for saved workspaces, `sessionStorage` for scratch workspaces,
+  migrated on **Save as workspace** and pruned when leaves or workspaces are
+  removed), so reloading or switching workspaces keeps sleeping panes
+  disconnected without consuming handles or WebSockets. Clicking **Refresh**
+  (`↻`) updates the snapshot on demand, and visible sleeping panes in the active
+  workspace refresh passively at most once every 5 minutes by piggybacking on
+  the workspace's existing presentation check — sharing one bounded in-memory
+  preview cache with the Dashboard so neither duplicates `/api/session-previews`
+  traffic. Clicking **Wake** reconnects explicitly without auto-taking over if
+  another client currently holds control (presenting **Take control** first), and
+  clears the persisted sleep preference only after the pane commits live.
 - **Single-flight inventory and honest pane states:** all panes in a workspace
   share one single-flight `/api/inventory` fetch at a time. Every cell renders
-  an explicit visible state (live, connecting, missing with create/skip,
+  an explicit visible state (live, connecting, sleeping, missing with create/skip,
   ambiguous, blocked projection, reconnecting/reattaching, displaced/takeover,
   rate-limited) so a workspace never shows a silent blank pane.
 

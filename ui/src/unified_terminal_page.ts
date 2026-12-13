@@ -421,6 +421,8 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   private onOpenFileCb?: UnifiedTerminalPageOptions["onOpenFile"];
   private onBrowseFilesCb?: UnifiedTerminalPageOptions["onBrowseFiles"];
   private onQuickShellCb?: UnifiedTerminalPageOptions["onQuickShell"];
+  private onSleepPaneCb?: UnifiedTerminalPageOptions["onSleepPane"];
+  private identitySleepButton?: HTMLButtonElement;
   private filesToolbarBtn?: HTMLButtonElement;
   private browseFilesTile?: HTMLButtonElement;
   private quickShellToolbarBtn?: HTMLButtonElement;
@@ -1061,6 +1063,29 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       () => this.keyInteractionGeneration,
     ));
     identityBar.append(identityInfoToggle);
+    this.onSleepPaneCb = options.onSleepPane;
+    const sleepButton = document.createElement("button");
+    sleepButton.type = "button";
+    sleepButton.className = "persea-unified-identity__bar-btn persea-unified-identity__sleep-btn";
+    const sleepIcon = document.createElement("span");
+    sleepIcon.setAttribute("aria-hidden", "true");
+    sleepIcon.textContent = "\u263e";
+    sleepButton.append(sleepIcon, "Sleep pane");
+    sleepButton.title = "Disconnect this pane and show a frozen snapshot until woken";
+    sleepButton.setAttribute("aria-label", "Sleep pane");
+    sleepButton.hidden = !this.onSleepPaneCb;
+    this.cleanupListeners.push(bindTapActivation(
+      sleepButton,
+      () => {
+        this.setIdentityDetails(false);
+        this.onSleepPaneCb?.();
+      },
+      () => undefined,
+      () => !this.closed && Boolean(this.onSleepPaneCb),
+      () => this.keyInteractionGeneration,
+    ));
+    this.identitySleepButton = sleepButton;
+    identityBar.append(sleepButton);
     const aliasEditor = this.createAliasEditor();
     identityInfoDrawer.append(aliasEditor, identityFacts);
     identityDetails.append(identityBar, identityInfoDrawer, identitySessionList, identitySessionStatus);
@@ -8341,6 +8366,11 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     return this.presented;
   }
 
+  hasVolatileComposerContent(): boolean {
+    if (this.closed) return false;
+    return this.composer?.hasVolatileContent() === true;
+  }
+
   // Moves the live terminal shell into another container inside the same
   // document (single-terminal → workspace cell promotion) without touching
   // xterm, the buffer, or the WebSocket transport and without emitting resize.
@@ -8390,6 +8420,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     onOpenFile?: UnifiedTerminalPageOptions["onOpenFile"];
     onBrowseFiles?: UnifiedTerminalPageOptions["onBrowseFiles"];
     onQuickShell?: UnifiedTerminalPageOptions["onQuickShell"];
+    onSleepPane?: UnifiedTerminalPageOptions["onSleepPane"];
   }>): void {
     if (this.closed) return;
     this.claimFocusPolicy = next.claimFocusOnCommit;
@@ -8399,6 +8430,10 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.onOpenFileCb = next.onOpenFile;
     this.onBrowseFilesCb = next.onBrowseFiles;
     this.onQuickShellCb = next.onQuickShell;
+    this.onSleepPaneCb = next.onSleepPane;
+    if (this.identitySleepButton) {
+      this.identitySleepButton.hidden = !this.onSleepPaneCb;
+    }
     this.syncFilesToolbarButton();
     this.syncQuickShellControls();
     if (!next.watchReadOnly) {

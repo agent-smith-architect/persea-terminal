@@ -16,6 +16,67 @@ export type SessionPreviewOutcome =
   | Readonly<{ ok: true; preview: SessionPreview }>
   | Readonly<{ ok: false; message: string }>;
 
+// Shared freshness window for passive sleeping-pane refreshes (5 minutes).
+// Dashboard and sleeping workspace panes share one bounded in-memory snapshot
+// cache so neither duplicates /api/session-previews traffic for the same session.
+export const SLEEP_PREVIEW_STALE_MS = 5 * 60 * 1_000;
+const MAX_CACHED_PREVIEWS = 64;
+
+export type CachedSessionPreview = Readonly<{
+  preview: SessionPreview;
+  fetchedAt: number;
+}>;
+
+const previewCache = new Map<string, CachedSessionPreview>();
+const previewCacheListeners = new Set<(key: string, entry: CachedSessionPreview) => void>();
+
+export function previewCacheKey(session: SessionPreviewTarget): string {
+  return `${session.realm}\0${session.server}\0${session.sessionId}`;
+}
+
+export function getCachedSessionPreview(
+  session: SessionPreviewTarget,
+  maxAgeMs?: number,
+  now = Date.now(),
+): CachedSessionPreview | undefined {
+  const entry = previewCache.get(previewCacheKey(session));
+  if (!entry) return undefined;
+  if (maxAgeMs !== undefined && now - entry.fetchedAt > maxAgeMs) return undefined;
+  return entry;
+}
+
+export function putCachedSessionPreview(
+  session: SessionPreviewTarget,
+  preview: SessionPreview,
+  now = Date.now(),
+): CachedSessionPreview {
+  const key = previewCacheKey(session);
+  const entry: CachedSessionPreview = Object.freeze({ preview, fetchedAt: now });
+  // Refresh LRU insertion order and keep cache strictly bounded.
+  previewCache.delete(key);
+  previewCache.set(key, entry);
+  while (previewCache.size > MAX_CACHED_PREVIEWS) {
+    const oldest = previewCache.keys().next().value;
+    if (oldest === undefined) break;
+    previewCache.delete(oldest);
+  }
+  for (const listener of [...previewCacheListeners]) {
+    try { listener(key, entry); } catch { /* isolate listener errors */ }
+  }
+  return entry;
+}
+
+export function onSessionPreviewCached(
+  listener: (key: string, entry: CachedSessionPreview) => void,
+): () => void {
+  previewCacheListeners.add(listener);
+  return () => { previewCacheListeners.delete(listener); };
+}
+
+export function clearSessionPreviewCache(): void {
+  previewCache.clear();
+}
+
 function previewObject(value: unknown, label: string): Record<string, unknown> {
   if (value === null || typeof value !== "object" || Array.isArray(value)) throw new Error(`${label} must be an object`);
   return value as Record<string, unknown>;
@@ -104,6 +165,7 @@ export async function fetchSessionPreview(
     }
     const preview = parsePreview(await response.json());
     if (signal.aborted) throw new DOMException("preview aborted", "AbortError");
+    putCachedSessionPreview(session, preview);
     return Object.freeze({ ok: true, preview });
   } catch (error) {
     if (signal.aborted || (error instanceof DOMException && error.name === "AbortError")) throw error;
@@ -111,18 +173,28 @@ export async function fetchSessionPreview(
   }
 }
 
+export type RenderTerminalPreviewOptions = Readonly<{
+  /**
+   * When true, renders strictly with stylesheet classes (zero inline `style`
+   * attributes) while preserving bold/dim/italic/underline/strike/concealed
+   * semantics for strict CSP surfaces such as sleeping workspace panes.
+   */
+  plainClassOnly?: boolean;
+}>;
+
 export function renderTrimmedTerminalPreview(
   screen: HTMLElement,
   preview: Pick<SessionPreview, "rows" | "ansiRows">,
   palette: UnifiedTheme,
   preserveScroll = false,
+  options?: RenderTerminalPreviewOptions,
 ): void {
   const previousTop = screen.scrollTop;
   const previousLeft = screen.scrollLeft;
   const wasAtBottom = !preserveScroll || screen.scrollHeight - screen.clientHeight - previousTop <= 2;
   let end = preview.rows.length;
   while (end > 1 && preview.rows[end - 1]!.trim() === "") end -= 1;
-  renderTerminalPreview(screen, preview.rows.slice(0, end), preview.ansiRows.slice(0, end), palette);
+  renderTerminalPreview(screen, preview.rows.slice(0, end), preview.ansiRows.slice(0, end), palette, options);
   if (wasAtBottom) {
     screen.scrollTop = screen.scrollHeight;
   } else {
@@ -207,7 +279,13 @@ function cssColor(color: Color | undefined, palette: UnifiedTheme): string | und
   return `rgb(${channel(Math.floor(n / 36))},${channel(Math.floor(n / 6) % 6)},${channel(n % 6)})`;
 }
 
-export function renderTerminalPreview(screen: HTMLElement, rows: readonly string[], ansiRows: readonly string[], palette: UnifiedTheme): void {
+export function renderTerminalPreview(
+  screen: HTMLElement,
+  rows: readonly string[],
+  ansiRows: readonly string[],
+  palette: UnifiedTheme,
+  options?: RenderTerminalPreviewOptions,
+): void {
   let runs: readonly PreviewRun[];
   try {
     runs = previewRuns(ansiRows);
@@ -217,18 +295,28 @@ export function renderTerminalPreview(screen: HTMLElement, rows: readonly string
     // URLs, terminal side effects, or text different from the plain snapshot.
     screen.textContent = rows.join("\n").replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, ""); return;
   }
+  const plainClassOnly = options?.plainClassOnly === true;
   const fragment = document.createDocumentFragment();
   for (const { text, style } of runs) {
     const span = document.createElement("span"); span.textContent = text;
-    let foreground = cssColor(style.foreground, palette), background = cssColor(style.background, palette);
-    if (style.inverse) [foreground, background] = [background ?? palette.background, foreground ?? palette.foreground];
-    if (foreground) span.style.color = foreground;
-    if (background) span.style.backgroundColor = background;
-    if (style.bold) span.style.fontWeight = "700";
-    if (style.dim) span.style.opacity = "0.7";
-    if (style.italic) span.style.fontStyle = "italic";
-    if (style.underline || style.strike) span.style.textDecoration = [style.underline ? "underline" : "", style.strike ? "line-through" : ""].filter(Boolean).join(" ");
-    if (style.concealed) span.style.visibility = "hidden";
+    if (plainClassOnly) {
+      if (style.bold) span.classList.add("persea-preview-bold");
+      if (style.dim) span.classList.add("persea-preview-dim");
+      if (style.italic) span.classList.add("persea-preview-italic");
+      if (style.underline) span.classList.add("persea-preview-underline");
+      if (style.strike) span.classList.add("persea-preview-strike");
+      if (style.concealed) span.classList.add("persea-preview-concealed");
+    } else {
+      let foreground = cssColor(style.foreground, palette), background = cssColor(style.background, palette);
+      if (style.inverse) [foreground, background] = [background ?? palette.background, foreground ?? palette.foreground];
+      if (foreground) span.style.color = foreground;
+      if (background) span.style.backgroundColor = background;
+      if (style.bold) span.style.fontWeight = "700";
+      if (style.dim) span.style.opacity = "0.7";
+      if (style.italic) span.style.fontStyle = "italic";
+      if (style.underline || style.strike) span.style.textDecoration = [style.underline ? "underline" : "", style.strike ? "line-through" : ""].filter(Boolean).join(" ");
+      if (style.concealed) span.style.visibility = "hidden";
+    }
     fragment.append(span);
   }
   if (rows.join("").trim() === "") fragment.append(document.createTextNode("(blank pane)"));

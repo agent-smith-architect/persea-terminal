@@ -6,10 +6,13 @@ import { RECENT_PAGE_SIZE, SESSION_PAGE_SIZE, clampPage, paginateItems, recentSe
 import { DashboardFavorites } from "./dashboard_favorites";
 import {
   PREVIEW_EYE_ICON_PATH,
+  SLEEP_PREVIEW_STALE_MS,
   formatPreviewMeta,
+  getCachedSessionPreview,
   parsePreview,
   previewFailureMessage,
   previewRequestPath,
+  putCachedSessionPreview,
   renderTrimmedTerminalPreview,
   type SessionPreview,
 } from "./terminal_preview";
@@ -3168,11 +3171,22 @@ export class Dashboard {
     };
     const load = (force = false): Promise<void> => {
       if (busy || disposed || this.destroyed || !block.isConnected || preview && !force) return Promise.resolve();
+      const target = currentSession();
+      if (!force) {
+        const shared = getCachedSessionPreview(target, SLEEP_PREVIEW_STALE_MS);
+        if (shared) {
+          preview = shared.preview;
+          this.previewSnapshots.set(session.draftScope, shared.preview);
+          paint(screen); paint(rowScreen); if (modalScreen) paint(modalScreen);
+          sync();
+          return Promise.resolve();
+        }
+      }
       busy = true; notice.textContent = ""; sync();
       controller = new AbortController();
       return (async () => {
         try {
-          const response = await this.fetcher(previewRequestPath(currentSession()), { cache: "no-store", credentials: "same-origin", signal: controller!.signal });
+          const response = await this.fetcher(previewRequestPath(target), { cache: "no-store", credentials: "same-origin", signal: controller!.signal });
           if (disposed || !block.isConnected || this.destroyed) return;
           if (!response.ok) {
             const message = previewFailureMessage(await response.text().catch(() => ""), response.status);
@@ -3181,6 +3195,7 @@ export class Dashboard {
           }
           const next = parsePreview(await response.json());
           if (disposed || !block.isConnected || this.destroyed) return;
+          putCachedSessionPreview(target, next);
           const changed = JSON.stringify([preview?.rows, preview?.ansiRows]) !== JSON.stringify([next.rows, next.ansiRows]);
           preview = next;
           this.previewSnapshots.set(session.draftScope, next);
@@ -3240,7 +3255,7 @@ export class Dashboard {
     let listeners = this.previewSnapshotListeners.get(session.draftScope);
     if (!listeners) { listeners = new Set(); this.previewSnapshotListeners.set(session.draftScope, listeners); }
     listeners.add(onSnapshot);
-    const cached = this.previewSnapshots.get(session.draftScope); if (cached) onSnapshot(cached);
+    const cached = this.previewSnapshots.get(session.draftScope) ?? getCachedSessionPreview(currentSession(), SLEEP_PREVIEW_STALE_MS)?.preview; if (cached) onSnapshot(cached);
     let staggerTimer: number | undefined;
     let resolveStagger: (() => void) | undefined;
     const passiveCapture = passive && this.host.kind === "page";
