@@ -1645,6 +1645,194 @@ async function main() {
       await context.close();
     }
 
+    // 14. Mermaid Preview in File Browser Markdown under strict `/file` CSP (`img-src 'self' blob:`):
+    //     lazy worker load, 2 consecutive ELK-backed flowcharts + sequence + ER in the SAME worker,
+    //     invalid Mermaid graceful fallback, Diagram <-> Source toggle, Comments highlight preservation,
+    //     and ZERO console/page/CSP errors.
+    {
+      const mermaidMd = [
+        "# Architecture Diagrams",
+        "",
+        "Intro paragraph before diagrams.",
+        "",
+        "```mermaid",
+        "graph TD",
+        "  A[Client] --> B[Frontdoor]",
+        "  B --> C[Broker]",
+        "```",
+        "",
+        "```mermaid",
+        "flowchart LR",
+        "  X[Metadata: v2] --> Y[GET data: json]",
+        "  Y --> Z[Store]",
+        "```",
+        "",
+        "```mermaid",
+        "sequenceDiagram",
+        "  Browser->>Server: GET /api/notes",
+        "  Server-->>Browser: 200 OK",
+        "```",
+        "",
+        "```mermaid",
+        "erDiagram",
+        "  USER ||--o{ NOTE : writes",
+        "```",
+        "",
+        "```mermaid",
+        "this is definitely not valid mermaid syntax $$$",
+        "```",
+        "",
+        "Trailing paragraph with reviewable phrase alpha beta gamma.",
+        "",
+      ].join("\n");
+      const files = buildMockFiles();
+      files.local.entries["/srv/repo/diagrams.md"] = {
+        stat: {
+          root_label: "repo",
+          root_path: "/srv/repo",
+          path: "/srv/repo/diagrams.md",
+          rel_path: "diagrams.md",
+          name: "diagrams.md",
+          kind: "file",
+          size: mermaidMd.length,
+          mod_time: Math.floor(Date.now() / 1000),
+          sniffed_mime: "text/plain; charset=utf-8",
+          is_binary: false,
+        },
+        content: mermaidMd,
+      };
+      await control({
+        reset: true,
+        sessions: ["ws01"],
+        fileBrowserRealms: ["local"],
+        reviewRealms: ["local"],
+        fileBrowserData: files,
+      });
+      const context = await browser.newContext({ viewport: { width: 1280, height: 840 }, ignoreHTTPSErrors: true });
+      const page = await context.newPage();
+      const errors = [];
+      const cspViolations = [];
+      attachConsoleGate(page, errors);
+      await page.addInitScript(() => {
+        window.__cspViolations = [];
+        document.addEventListener("securitypolicyviolation", (e) => {
+          window.__cspViolations.push(`${e.violatedDirective}:${e.blockedURI}`);
+        });
+      });
+
+      // Plain non-Mermaid Markdown must NOT fetch mermaid-worker.js!
+      await page.goto(`${fixture.origin}/file?realm=local&path=%2Fsrv%2Frepo%2FREADME.md`);
+      await page.waitForSelector(".persea-fb__markdown h1");
+      assert.equal((await snap()).requestsByPath["/mermaid-worker.js"] || 0, 0,
+        `${ENGINE}: non-Mermaid Markdown must not fetch mermaid-worker.js`);
+
+      // Navigate to Mermaid Markdown: worker loads lazily and renders all 4 valid diagrams (incl. 2 consecutive ELK flowcharts).
+      await page.goto(`${fixture.origin}/file?realm=local&path=%2Fsrv%2Frepo%2Fdiagrams.md`);
+      await page.waitForFunction(() => document.querySelectorAll(".persea-mermaid .persea-mermaid__img").length === 4, null, { timeout: 15_000 });
+      await page.waitForSelector('pre[data-fence="mermaid"][data-mermaid-state="fallback"]', { timeout: 10_000 });
+
+      const mermaidCheck = await page.evaluate(async () => {
+        const imgs = Array.from(document.querySelectorAll(".persea-mermaid__img"));
+        await Promise.all(imgs.map((img) => img.complete ? Promise.resolve() : new Promise((res) => { img.onload = res; img.onerror = res; })));
+        return imgs.map((img) => ({
+          isBlob: img.src.startsWith("blob:"),
+          complete: img.complete,
+          w: img.naturalWidth,
+          h: img.naturalHeight,
+        }));
+      });
+      assert.equal(mermaidCheck.length, 4, `${ENGINE}: expected 4 rendered Mermaid diagrams`);
+      for (const [idx, item] of mermaidCheck.entries()) {
+        assert.equal(item.isBlob, true, `${ENGINE}: diagram #${idx} must render via blob: URL`);
+        assert.equal(item.complete && item.w > 0 && item.h > 0, true, `${ENGINE}: diagram #${idx} failed to decode (${JSON.stringify(item)})`);
+      }
+      assert.ok(((await snap()).requestsByPath["/mermaid-worker.js"] || 0) >= 1,
+        `${ENGINE}: Mermaid document must lazily load /mermaid-worker.js`);
+
+      // Toggle Diagram -> Source -> Diagram on first block.
+      const firstBlock = page.locator(".persea-mermaid").first();
+      await firstBlock.locator(".persea-mermaid__toggle").click();
+      assert.equal(await firstBlock.getAttribute("data-mermaid-mode"), "source");
+      assert.equal(await firstBlock.locator(".persea-mermaid__toggle").textContent(), "Diagram");
+      assert.equal(await firstBlock.locator("pre").isVisible(), true);
+      await firstBlock.locator(".persea-mermaid__toggle").click();
+      assert.equal(await firstBlock.getAttribute("data-mermaid-mode"), "diagram");
+      assert.equal(await firstBlock.locator(".persea-mermaid__toggle").textContent(), "Source");
+
+      // Add a Comment on trailing paragraph after diagrams & verify highlight stays intact across Mermaid toggle.
+      const selected = await page.evaluate(() => {
+        const paras = Array.from(document.querySelectorAll(".persea-fb__markdown p"));
+        const p = paras.find((el) => (el.textContent || "").includes("alpha beta gamma"));
+        if (!p || !p.firstChild) return false;
+        const text = p.firstChild.nodeValue || "";
+        const idx = text.indexOf("alpha beta gamma");
+        if (idx < 0) return false;
+        const range = document.createRange();
+        range.setStart(p.firstChild, idx);
+        range.setEnd(p.firstChild, idx + "alpha beta gamma".length);
+        const sel = window.getSelection();
+        sel.removeAllRanges();
+        sel.addRange(range);
+        document.dispatchEvent(new Event("selectionchange"));
+        return true;
+      });
+      assert.equal(selected, true, `${ENGINE}: failed to select phrase after Mermaid diagrams`);
+      await page.locator(".persea-fb__sel-pill-comment").click();
+      await page.locator(".persea-fb__inline-comment-input").fill("Verify diagram alignment");
+      await page.locator(".persea-fb__inline-save").click();
+      await page.locator(".persea-fb__inline-marker").waitFor({ state: "visible" });
+      await firstBlock.locator(".persea-mermaid__toggle").click();
+      assert.equal(await page.locator(".persea-fb__inline-marker").count(), 1, `${ENGINE}: comment marker must survive Mermaid Source toggle`);
+
+      // Comment anchored inside Mermaid source stays anchored on the `.persea-mermaid` wrapper in Diagram mode (not top=0!).
+      const selectedSource = await page.evaluate(() => {
+        const code = document.querySelector(".persea-mermaid pre code");
+        if (!code) return false;
+        const walker = document.createTreeWalker(code, NodeFilter.SHOW_TEXT);
+        for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+          const text = n.nodeValue || "";
+          const idx = text.indexOf("Frontdoor");
+          if (idx >= 0) {
+            const range = document.createRange();
+            range.setStart(n, idx);
+            range.setEnd(n, idx + "Frontdoor".length);
+            const sel = window.getSelection();
+            sel.removeAllRanges();
+            sel.addRange(range);
+            document.dispatchEvent(new Event("selectionchange"));
+            return true;
+          }
+        }
+        return false;
+      });
+      assert.equal(selectedSource, true, `${ENGINE}: failed to select "Frontdoor" in Mermaid source`);
+      await page.locator(".persea-fb__sel-pill-comment").click();
+      await page.locator(".persea-fb__inline-comment-input").fill("Check frontdoor node");
+      await page.locator(".persea-fb__inline-save").click();
+      await page.waitForFunction(() => document.querySelectorAll(".persea-fb__inline-marker").length === 2);
+      // Toggle back to Diagram mode: the source-anchored marker must align with the `.persea-mermaid` wrapper (> 20px), not 0!
+      await firstBlock.locator(".persea-mermaid__toggle").click();
+      const markerTopCheck = await page.evaluate(() => {
+        const wrapper = document.querySelector(".persea-mermaid");
+        const stage = document.querySelector(".persea-fb__doc-stage");
+        const markers = Array.from(document.querySelectorAll(".persea-fb__inline-marker"));
+        if (!wrapper || !stage || markers.length < 2) return null;
+        const wrapperTop = Math.max(0, wrapper.getBoundingClientRect().top - stage.getBoundingClientRect().top);
+        const tops = markers.map((m) => m.getBoundingClientRect().top - stage.getBoundingClientRect().top);
+        return { wrapperTop, tops };
+      });
+      assert.ok(markerTopCheck, `${ENGINE}: missing marker geometry check`);
+      assert.ok(
+        markerTopCheck.tops.some((t) => Math.abs(t - markerTopCheck.wrapperTop) <= 16),
+        `${ENGINE}: Mermaid source comment marker must stay near wrapper top (${markerTopCheck.wrapperTop}), got ${JSON.stringify(markerTopCheck.tops)}`,
+      );
+
+      cspViolations.push(...(await page.evaluate(() => window.__cspViolations || [])));
+      assert.deepEqual(cspViolations, [], `${ENGINE} Mermaid CSP violations: ${cspViolations.join(", ")}`);
+      assert.deepEqual(errors, [], `${ENGINE} Mermaid preview errors`);
+      await context.close();
+    }
+
     console.log(`FILE_BROWSER_UI_PASS (${ENGINE})`);
   } finally {
     await browser.close();

@@ -27,7 +27,7 @@ const { Socket, subprotocols, cookieCSRF, createSnippetStore, readJSON, token, W
 const STYLE_NONCE = "BBBBBBBBBBBBBBBBBBBBBB";
 const CSRF_TOKEN = "wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww";
 const BASE_CSP = "default-src 'self'; script-src 'self'; style-src 'self' 'nonce-" + STYLE_NONCE
-  + "'; connect-src 'self'; img-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
+  + "'; connect-src 'self'; img-src 'self' blob:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
 const ATTRIBUTE_CSP = BASE_CSP + "; style-src-attr 'unsafe-inline'";
 const REALM = "local";
 const SERVER = "private";
@@ -73,6 +73,7 @@ function startWorkspaceFixture(ui, options = {}) {
     "/app.js": { file: path.join(ui, "dist/app.js"), type: "text/javascript" },
     "/liveness-worker.js": { file: path.join(ui, "dist/liveness-worker.js"), type: "text/javascript" },
     "/syntax-worker.js": { file: path.join(ui, "dist/syntax-worker.js"), type: "text/javascript" },
+    "/mermaid-worker.js": { file: path.join(ui, "dist/mermaid-worker.js"), type: "text/javascript" },
     "/app.css": { file: path.join(ui, "dist/app.css"), type: "text/css" },
     "/xterm.css": { file: path.join(ui, "dist/xterm.css"), type: "text/css" },
     // session memory installable shell. index.html links these, so a fixture that does not

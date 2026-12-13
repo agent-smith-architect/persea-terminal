@@ -3,7 +3,9 @@
 const fs = require("node:fs");
 const path = require("node:path");
 const { gzipSync } = require("node:zlib");
-const { buildSync } = require("esbuild");
+const { build, buildSync } = require("esbuild");
+
+async function main() {
 
 const development = process.argv.includes("--development");
 const output = path.join(__dirname, "dist");
@@ -46,6 +48,70 @@ buildSync({
   legalComments: "none",
   outfile: "dist/syntax-worker.js",
 });
+const isolateElkForWorker = {
+  name: "isolate-elk-for-worker",
+  setup(build) {
+    build.onResolve({ filter: /^elkjs\/lib\/elk\.bundled\.js$/ }, () => ({
+      path: "elk-isolated-adapter",
+      namespace: "persea-elk",
+    }));
+    build.onLoad({ filter: /^elk-isolated-adapter$/, namespace: "persea-elk" }, () => ({
+      contents: [
+        'const ELK = require("elkjs/lib/elk-api.js");',
+        'const { Worker: FakeElkWorker } = require("elkjs/lib/elk-worker.min.js");',
+        "module.exports = class IsolatedELK extends ELK {",
+        "  constructor(options = {}) {",
+        "    super({ ...options, workerFactory: () => new FakeElkWorker() });",
+        "  }",
+        "};",
+      ].join("\n"),
+      resolveDir: __dirname,
+      loader: "js",
+    }));
+    build.onLoad({ filter: /elkjs[\\/]lib[\\/]elk-worker\.min\.js$/ }, (args) => {
+      const src = fs.readFileSync(args.path, "utf8");
+      // Inside a real browser Web Worker, `self` is defined and read-only on
+      // WorkerGlobalScope. Shadowing lexical `self = undefined` makes elkjs
+      // take its CJS `exports.Worker` branch instead of clobbering `self.onmessage`.
+      return {
+        contents: `(function(global, self) {\n${src}\n}).call(this, globalThis, undefined);\n`,
+        loader: "js",
+      };
+    });
+    build.onLoad({ filter: /beautiful-mermaid[\\/]dist[\\/]index\.js$/ }, (args) => {
+      const src = fs.readFileSync(args.path, "utf8");
+      const target = [
+        "  const g = globalThis;",
+        '  const hadSelf = "self" in g;',
+        "  const origSelf = g.self;",
+        '  if (hadSelf && typeof g.document === "undefined") {',
+        "    delete g.self;",
+        "  }",
+        "  elk = new ELKBundled();",
+        "  if (hadSelf) g.self = origSelf;",
+      ].join("\n");
+      if (!src.includes(target)) {
+        throw new Error("isolate-elk-for-worker: expected beautiful-mermaid self-mutation block not found; review upgrade");
+      }
+      return {
+        contents: src.replace(target, "  elk = new ELKBundled();"),
+        loader: "js",
+      };
+    });
+  },
+};
+await build({
+  absWorkingDir: __dirname,
+  entryPoints: ["src/mermaid_worker.ts"],
+  bundle: true,
+  format: "iife",
+  platform: "browser",
+  minify: !development,
+  sourcemap: development,
+  legalComments: "none",
+  plugins: [isolateElkForWorker],
+  outfile: "dist/mermaid-worker.js",
+});
 for (const file of ["index.html", "manifest.webmanifest", "icon-192.png", "icon-512.png", "apple-touch-icon.png"]) {
   fs.copyFileSync(path.join(__dirname, file), path.join(output, file));
 }
@@ -63,6 +129,12 @@ const notices = [
   "=== entities ===",
   fs.readFileSync(path.join(__dirname, "node_modules", "entities", "LICENSE"), "utf8").trim(),
   "",
+  "=== beautiful-mermaid ===",
+  fs.readFileSync(path.join(__dirname, "node_modules", "beautiful-mermaid", "LICENSE"), "utf8").trim(),
+  "",
+  "=== elkjs (Eclipse Public License 2.0) ===",
+  fs.readFileSync(path.join(__dirname, "node_modules", "elkjs", "LICENSE.md"), "utf8").trim(),
+  "",
   "=== JetBrains Mono (SIL Open Font License 1.1) ===",
   fs.readFileSync(path.join(__dirname, "src", "fonts", "OFL-JetBrainsMono.txt"), "utf8").trim(),
   "",
@@ -70,6 +142,12 @@ const notices = [
 fs.writeFileSync(path.join(output, "THIRD_PARTY_NOTICES.txt"), notices);
 // These contain only release assets. HTML receives a per-response nonce and
 // session/API data must never enter a shared compressed representation.
-for (const file of ["app.js", "liveness-worker.js", "syntax-worker.js", "app.css", "xterm.css"]) {
+for (const file of ["app.js", "liveness-worker.js", "syntax-worker.js", "mermaid-worker.js", "app.css", "xterm.css"]) {
   fs.writeFileSync(path.join(output, `${file}.gz`), gzipSync(fs.readFileSync(path.join(output, file))));
 }
+}
+
+main().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});

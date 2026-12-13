@@ -28,7 +28,7 @@
     "test:usage-gauge": "mkdir -p dist/test && esbuild test/usage_gauge.test.ts --bundle --platform=node --format=cjs --outfile=dist/test/usage_gauge.test.cjs && node dist/test/usage_gauge.test.cjs",
     "test:usage-gauge-browser": "npm run build && PERSEA_USAGE_ENGINE=chromium node test/run_usage_gauge_browser.cjs && PERSEA_USAGE_ENGINE=webkit node test/run_usage_gauge_browser.cjs",
     "test:file-browser": "mkdir -p dist/test && esbuild test/file_browser.test.ts --bundle --platform=node --format=cjs --outfile=dist/test/file_browser.test.cjs && node dist/test/file_browser.test.cjs",
-    "test:file-browser-ui": "npm run build && PERSEA_FILE_BROWSER_ENGINE=chromium node test/run_file_browser.cjs && PERSEA_FILE_BROWSER_ENGINE=webkit node test/run_file_browser.cjs",
+    "test:file-browser-ui": "npm run build && node test/mermaid_worker_vm.test.cjs && PERSEA_FILE_BROWSER_ENGINE=chromium node test/run_file_browser.cjs && PERSEA_FILE_BROWSER_ENGINE=webkit node test/run_file_browser.cjs",
     "test:notes": "mkdir -p dist/test && esbuild test/notes_paste.test.ts --bundle --platform=node --format=cjs --outfile=dist/test/notes_paste.test.cjs && node dist/test/notes_paste.test.cjs",
     "test:notes-browser": "npm run build && PERSEA_NOTES_ENGINE=chromium node test/run_notes_browser.cjs && PERSEA_NOTES_ENGINE=webkit node test/run_notes_browser.cjs",
     "test:terminal-rich-copy": "mkdir -p dist/test && esbuild test/terminal_rich_copy.test.ts --bundle --platform=node --format=cjs --outfile=dist/test/terminal_rich_copy.test.cjs && node dist/test/terminal_rich_copy.test.cjs && esbuild test/terminal_input_scroll.test.ts --bundle --platform=node --format=cjs --outfile=dist/test/terminal_input_scroll.test.cjs && node dist/test/terminal_input_scroll.test.cjs",
@@ -105,6 +105,7 @@
   },
   "dependencies": {
     "@xterm/xterm": "6.0.0",
+    "beautiful-mermaid": "1.1.3",
     "highlight.js": "11.12.0",
     "parse5": "8.1.1"
   },

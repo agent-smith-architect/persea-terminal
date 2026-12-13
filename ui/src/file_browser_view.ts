@@ -38,6 +38,7 @@ import {
   type HostReviewThread,
 } from "./file_review_host";
 import { renderSafeMarkdown } from "./markdown_render";
+import { acquireMermaidPreviewClient, type SharedMermaidPreviewHandle } from "./mermaid_preview";
 import {
   computeChunkHighlightStates,
   detectHighlightLanguage,
@@ -602,6 +603,7 @@ export class FileBrowserView {
   private readonly mobileSelSuggestBtn: HTMLButtonElement;
   private readonly reviewSheet: HTMLDialogElement;
   private readonly syntaxWorker: SyntaxWorkerClient;
+  private readonly mermaidHandle: SharedMermaidPreviewHandle;
   private readonly hostReviewClient: HostReviewClient;
   private readonly reviewTray: HTMLElement;
   private readonly reviewTrayTitle: HTMLSpanElement;
@@ -1453,6 +1455,21 @@ export class FileBrowserView {
     this.mobileSelSuggestBtn = mobileSelSuggestBtn;
     this.reviewSheet = reviewSheet;
     this.syntaxWorker = new SyntaxWorkerClient(this.win);
+    this.mermaidHandle = acquireMermaidPreviewClient(this.win);
+    if (typeof MutationObserver === "function" && this.doc.body) {
+      const themeObs = new MutationObserver(() => {
+        if (this.disposed) return;
+        if (
+          this.activeFileKind === "markdown"
+          && this.activeViewMode === "rendered"
+          && this.docContent.querySelector('.persea-mermaid, pre[data-fence="mermaid"]')
+        ) {
+          this.renderCurrentText();
+        }
+      });
+      themeObs.observe(this.doc.body, { attributes: true, attributeFilter: ["data-ws-theme", "data-persea-theme"] });
+      this.cleanup.push(() => themeObs.disconnect());
+    }
     this.reviewTray = reviewTray;
     this.reviewTrayTitle = reviewTrayTitle;
     this.reviewModeBadge = reviewModeBadge;
@@ -1607,6 +1624,7 @@ export class FileBrowserView {
     this.abortController?.abort();
     this.resetCodeHighlightState();
     this.syntaxWorker.dispose();
+    this.mermaidHandle.release();
     this.resetCopyFeedback();
     this.hideToast();
     if (this.vvFocusTimer !== undefined) {
@@ -2534,6 +2552,16 @@ export class FileBrowserView {
       this.activeCodeChunkEls = [];
       this.docContent.replaceChildren(article);
       this.refreshReviewSurfaceAndHighlights();
+      const mermaidAbort = new AbortController();
+      this.highlightAbort = mermaidAbort;
+      this.mermaidHandle.client.enhanceContainer(this.docContent, {
+        signal: mermaidAbort.signal,
+        onEnhanced: () => {
+          if (!this.disposed && this.docContent.contains(article)) {
+            this.refreshReviewSurfaceAndHighlights();
+          }
+        },
+      });
       return;
     }
 
@@ -2648,6 +2676,7 @@ export class FileBrowserView {
     this.highlightGen += 1;
     this.highlightAbort?.abort();
     this.highlightAbort = undefined;
+    this.mermaidHandle.client.cleanupContainer(this.docContent);
     this.chunkObserver?.disconnect();
     this.chunkObserver = undefined;
     if (this.reviewRefreshRafId !== undefined) {
@@ -3203,13 +3232,27 @@ export class FileBrowserView {
       if (rect && (rect.height > 0 || rect.width > 0)) {
         return Math.max(0, rect.top - stageRect.top);
       }
-      const parentEl = resolved.range.startContainer.parentElement;
-      if (parentEl) return Math.max(0, parentEl.getBoundingClientRect().top - stageRect.top);
+      let el: HTMLElement | null = resolved.range.startContainer instanceof HTMLElement
+        ? resolved.range.startContainer
+        : resolved.range.startContainer.parentElement;
+      while (el && el !== this.docContent) {
+        const er = el.getBoundingClientRect();
+        if (er.height > 0 || er.width > 0) {
+          return Math.max(0, er.top - stageRect.top);
+        }
+        el = el.parentElement;
+      }
       return undefined;
     }
-    const rect = resolved.scrollTarget.getBoundingClientRect();
-    if (rect.height === 0 && rect.width === 0) return undefined;
-    return Math.max(0, rect.top - stageRect.top);
+    let targetEl: HTMLElement | null = resolved.scrollTarget;
+    while (targetEl && targetEl !== this.docContent) {
+      const rect = targetEl.getBoundingClientRect();
+      if (rect.height > 0 || rect.width > 0) {
+        return Math.max(0, rect.top - stageRect.top);
+      }
+      targetEl = targetEl.parentElement;
+    }
+    return undefined;
   }
 
   private renderInlineMarkers(): void {

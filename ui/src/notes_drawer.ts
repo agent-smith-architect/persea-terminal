@@ -8,6 +8,7 @@ import {
 } from "./docked_drawer";
 import type { ReviewComposerBridge } from "./file_review_notes";
 import { renderSafeMarkdown } from "./markdown_render";
+import { acquireMermaidPreviewClient, type SharedMermaidPreviewHandle } from "./mermaid_preview";
 import {
   generateNoteFilename,
   getNoteDoc,
@@ -186,6 +187,8 @@ export class NotesDrawer {
   private readonly statusEl: HTMLSpanElement;
 
   private readonly cleanup: Array<() => void> = [];
+  private readonly mermaidHandle: SharedMermaidPreviewHandle;
+  private previewMermaidAbort?: AbortController;
 
   private editorPrefs: NotesEditorPrefs;
   private currentScope: string;
@@ -223,6 +226,17 @@ export class NotesDrawer {
     notesInstanceSeq += 1;
     this.notesId = `n${notesInstanceSeq}`;
     this.editorPrefs = this.readEditorPrefs();
+    this.mermaidHandle = acquireMermaidPreviewClient(this.win);
+    if (typeof MutationObserver === "function" && this.doc.body) {
+      const themeObs = new MutationObserver(() => {
+        if (this.disposed || !this.drawer.isOpen || this.mode !== "preview") return;
+        if (this.previewEl.querySelector('.persea-mermaid, pre[data-fence="mermaid"]')) {
+          this.renderPreviewIfVisible();
+        }
+      });
+      themeObs.observe(this.doc.body, { attributes: true, attributeFilter: ["data-ws-theme", "data-persea-theme"] });
+      this.cleanup.push(() => themeObs.disconnect());
+    }
 
     const styleEl = this.doc.createElement("style");
     styleEl.dataset.perseaNotesStyle = this.notesId;
@@ -247,7 +261,10 @@ export class NotesDrawer {
         if (!open) {
           this.closePopovers();
           this.cancelRename();
+          this.clearPreviewMermaid();
           void this.flushActiveSave();
+        } else if (this.mode === "preview") {
+          this.renderPreviewIfVisible();
         }
         options.onOpenChange?.(open);
       },
@@ -634,9 +651,11 @@ export class NotesDrawer {
     this.flushKeepaliveOnUnload();
     this.clearSaveTimers();
     this.clearUndoBanner();
+    this.clearPreviewMermaid();
     this.hydrationGen += 1;
     this.disposed = true;
     for (const fn of this.cleanup.splice(0)) fn();
+    this.mermaidHandle.release();
     this.drawer.dispose();
     this.fontStyleEl.remove();
   }
@@ -1959,9 +1978,16 @@ export class NotesDrawer {
     }
   }
 
+  private clearPreviewMermaid(): void {
+    this.previewMermaidAbort?.abort();
+    this.previewMermaidAbort = undefined;
+    this.mermaidHandle.client.cleanupContainer(this.previewEl);
+  }
+
   private renderActiveTab(): void {
     const tab = this.activeTab();
     if (!tab) {
+      this.clearPreviewMermaid();
       this.editorEl.hidden = true;
       this.previewEl.hidden = true;
       this.emptyEl.hidden = false;
@@ -1976,6 +2002,7 @@ export class NotesDrawer {
     this.emptyEl.hidden = true;
     this.pathEl.textContent = tab.path || `${tab.realm}/${tab.name} (unsaved)`;
     if (this.mode === "edit") {
+      this.clearPreviewMermaid();
       this.previewEl.hidden = true;
       this.editorEl.hidden = false;
       if (this.editorEl.value !== tab.content) {
@@ -1991,6 +2018,7 @@ export class NotesDrawer {
 
   private renderPreviewIfVisible(): void {
     if (this.mode !== "preview") return;
+    this.clearPreviewMermaid();
     const tab = this.activeTab();
     this.previewEl.replaceChildren();
     if (!tab) return;
@@ -2002,6 +2030,9 @@ export class NotesDrawer {
       return;
     }
     this.previewEl.append(renderSafeMarkdown(tab.content, { doc: this.doc }));
+    const abort = new AbortController();
+    this.previewMermaidAbort = abort;
+    this.mermaidHandle.client.enhanceContainer(this.previewEl, { signal: abort.signal });
     this.options.onPreviewRendered?.(this.previewEl);
   }
 

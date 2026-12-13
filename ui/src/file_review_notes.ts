@@ -483,7 +483,7 @@ export type IndexedTextSurface = Readonly<{
 function isExcludedTextNode(node: Node): boolean {
   const parent = node.parentElement;
   if (!parent) return true;
-  if (parent.closest(".persea-fb__gutter, .persea-fb__review-layer, script, style, [aria-hidden='true']")) return true;
+  if (parent.closest(".persea-fb__gutter, .persea-fb__review-layer, script, style, [aria-hidden='true'], [data-review-ignore='true']")) return true;
   return false;
 }
 

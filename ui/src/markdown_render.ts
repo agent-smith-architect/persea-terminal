@@ -63,6 +63,9 @@ export function renderSafeMarkdown(
       const endLine = lineOffset + i;
       const pre = doc.createElement("pre");
       pre.className = "persea-md-pre";
+      if (langHint.toLowerCase() === "mermaid") {
+        pre.dataset.fence = "mermaid";
+      }
       markSourceLines(pre, startLine, endLine);
       const code = doc.createElement("code");
       const joined = codeLines.join("\n");
