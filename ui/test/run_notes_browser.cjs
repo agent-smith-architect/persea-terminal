@@ -301,11 +301,14 @@ async function main() {
     await phonePage.goto(`${fixture.origin}/`, { waitUntil: "domcontentloaded" });
     await phonePage.locator(".session-open-action").first().waitFor({ state: "visible" });
     await phonePage.locator(".session-open-action").first().click();
-    await phonePage.waitForSelector(".xterm-rows");
+    await phonePage.waitForFunction(() =>
+      window.location.pathname === "/terminal"
+      && (document.querySelector(".xterm-rows")?.textContent ?? "").includes("fixture"),
+    );
     await phonePage.waitForSelector(".persea-unified-toolbar .persea-unified-quick-actions");
     await phonePage.click(".persea-unified-toolbar .persea-unified-quick-actions");
-    await phonePage.waitForSelector(".persea-unified-sheet__notes:not([hidden])");
-    await phonePage.click(".persea-unified-sheet__notes");
+    await phonePage.locator(".persea-unified-sheet:not([hidden]) .persea-unified-sheet__notes").waitFor({ state: "visible" });
+    await phonePage.locator(".persea-unified-sheet__notes").click();
     await phonePage.waitForSelector('.persea-notes-drawer[data-open="true"]');
     const phoneFontPx = await phonePage.evaluate(() => {
       const ed = document.querySelector(".persea-notes__editor");
