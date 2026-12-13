@@ -2021,7 +2021,12 @@ async function main() {
     scenarios.push(["sleeping-panes", async () => {
       const id = "sleeping-panes";
       await control({ reset: true, sessions: SESSIONS });
-      await control({ session: "ws02", previewRows: ["sleep-snapshot-ws02-initial"], previewAnsiRows: ["\x1b[1msleep-snapshot-ws02-initial\x1b[0m"] });
+      await control({
+        session: "ws02",
+        aliases: [{ alias_id: "al-ws02", display_alias: "API Server", revision: 1, state: "active", realm: "local", server: "private", session_name: "ws02" }],
+        previewRows: ["sleep-snapshot-ws02-initial"],
+        previewAnsiRows: ["\x1b[1;32msleep-snapshot-ws02-initial\x1b[0m"],
+      });
       await control({ session: "ws03", previewRows: ["sleep-snapshot-ws03"] });
       begin(id);
       const tab = await openTab("sleeping-panes");
@@ -2030,7 +2035,8 @@ async function main() {
       await trustedOpen(tab);
       await waitLive(tab);
 
-      // Sleep ws02 via its session identity popover.
+      // Sleep ws02 via its session identity popover (Path A: instant live xterm capture, 0 preview fetches).
+      const previewsBeforeSleep = (await snapshot()).counters.previews;
       const tagPt = await tab.evaluate(`(() => { const e = document.querySelector('.ws-cell[data-ws-session="ws02"] .persea-unified-tag'); if (!e) return null; const r = e.getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; })()`);
       assert(tagPt, `${id}: ws02 session tag unavailable`);
       await tab.trustedClick(tagPt);
@@ -2042,7 +2048,47 @@ async function main() {
 
       const slept = await tab.waitUntil((s) => cellOf(s, "ws02")?.state === "sleeping", 8_000);
       assert(slept.state, `${id}: ws02 did not enter sleeping state: ${JSON.stringify(slept.last?.cells?.map((c) => [c.session, c.state]))}`);
-      const previewArrived = await tab.evaluate(`(async () => {
+      const liveCaptureCheck = await tab.evaluate(`(() => {
+        const cell = document.querySelector('.ws-cell[data-ws-session="ws02"]');
+        const header = cell?.querySelector(".ws-cell__header");
+        const styleEl = document.querySelector('style[data-ws-sleep-style="true"]');
+        const metaNonce = document.querySelector('meta[name="persea-style-nonce"]')?.content || "";
+        return {
+          text: cell?.querySelector(".ws-cell__sleep-screen")?.textContent ?? "",
+          alias: cell?.querySelector(".ws-cell__hint")?.textContent ?? "",
+          headerHeight: header ? Math.round(header.getBoundingClientRect().height) : 0,
+          hasBottomBar: Boolean(cell?.querySelector(".ws-cell__sleep-bar")),
+          wakeInHeader: Boolean(header?.querySelector('[data-ws-affordance="wake"]')),
+          refreshInHeader: Boolean(header?.querySelector('[data-ws-affordance="refresh_preview"]')),
+          inlineStyles: cell ? cell.querySelectorAll("[style]").length : -1,
+          styleNonceMatches: Boolean(styleEl && metaNonce && styleEl.nonce === metaNonce),
+          styleRules: styleEl?.sheet?.cssRules?.length ?? 0,
+        };
+      })()`);
+      check(id, liveCaptureCheck.text.includes("fixture-replay ws02"), "live-to-sleep Path A must capture live xterm output immediately", liveCaptureCheck);
+      check(id, (await snapshot()).counters.previews === previewsBeforeSleep, "live-to-sleep Path A must spend 0 /api/session-previews requests", { previewsBeforeSleep, after: (await snapshot()).counters.previews });
+      check(id, liveCaptureCheck.alias === "API Server" && !liveCaptureCheck.hasBottomBar && liveCaptureCheck.headerHeight <= 34 && liveCaptureCheck.wakeInHeader && liveCaptureCheck.refreshInHeader,
+        "sleeping pane must show live alias in single 32px header with Wake/Refresh and zero bottom bar", liveCaptureCheck);
+      check(id, liveCaptureCheck.styleNonceMatches && liveCaptureCheck.styleRules > 0, "sleeping stylesheet must carry document nonce with >=1 CSS rule", liveCaptureCheck);
+
+      const afterSleep = await waitFixture((snap) => {
+        const s = snap.sessions.find((entry) => entry.name === "ws02");
+        return !!s && s.liveAttachments.length === 0 && !s.leaseHeld;
+      }, 5_000);
+      check(id, !!afterSleep, "sleeping ws02 must close its WebSocket and release its control lease", afterSleep && afterSleep.sessions.find((e) => e.name === "ws02"));
+      const sleepDom = await tab.state();
+      check(id, liveCaptureCheck.inlineStyles === 0 && sleepDom.cspViolations === 0, "sleeping pane must render with zero inline styles and zero CSP violations", { sleepCellInlineStyles: liveCaptureCheck.inlineStyles, cspViolations: sleepDom.cspViolations });
+
+      // Reload: ws02 must stay sleeping with 0 new WebSockets and 0 consumed handles,
+      // and hydrate via Path B broker preview while preserving its live alias.
+      const beforeReload = await snapshot();
+      const ws02ConsumedBeforeReload = beforeReload.sessions.find((s) => s.name === "ws02").handlesConsumed;
+      const ws02AttBeforeReload = attachmentsOf(beforeReload, "ws02").length;
+      await tab.cdp.send("Page.reload");
+      const afterReload = await tab.waitUntil((s) => cellOf(s, "ws02")?.state === "sleeping"
+        && ["ws01", "ws03", "ws04", "ws05", "ws06"].every((name) => cellOf(s, name)?.state === "live"), 15_000);
+      assert(afterReload.state, `${id}: reload did not restore 5 live + 1 sleeping: ${JSON.stringify(afterReload.last?.cells?.map((c) => [c.session, c.state]))}`);
+      const reloadPreviewArrived = await tab.evaluate(`(async () => {
         const deadline = Date.now() + 5000;
         while (Date.now() < deadline) {
           const text = document.querySelector('.ws-cell[data-ws-session="ws02"] .ws-cell__sleep-screen')?.textContent ?? "";
@@ -2051,25 +2097,9 @@ async function main() {
         }
         return document.querySelector('.ws-cell[data-ws-session="ws02"] .ws-cell__sleep-screen')?.textContent ?? "";
       })()`);
-      check(id, previewArrived.includes("sleep-snapshot-ws02-initial"), "ws02 sleeping snapshot did not render", { previewArrived });
-
-      const afterSleep = await waitFixture((snap) => {
-        const s = snap.sessions.find((entry) => entry.name === "ws02");
-        return !!s && s.liveAttachments.length === 0 && !s.leaseHeld;
-      }, 5_000);
-      check(id, !!afterSleep, "sleeping ws02 must close its WebSocket and release its control lease", afterSleep && afterSleep.sessions.find((e) => e.name === "ws02"));
-      const sleepDom = await tab.state();
-      const sleepCellInlineStyles = await tab.evaluate(`document.querySelectorAll('.ws-cell[data-ws-session="ws02"] [style]').length`);
-      check(id, sleepCellInlineStyles === 0 && sleepDom.cspViolations === 0, "sleeping pane must render with zero inline styles and zero CSP violations", { sleepCellInlineStyles, cspViolations: sleepDom.cspViolations });
-
-      // Reload: ws02 must stay sleeping with 0 new WebSockets and 0 consumed handles.
-      const beforeReload = await snapshot();
-      const ws02ConsumedBeforeReload = beforeReload.sessions.find((s) => s.name === "ws02").handlesConsumed;
-      const ws02AttBeforeReload = attachmentsOf(beforeReload, "ws02").length;
-      await tab.cdp.send("Page.reload");
-      const afterReload = await tab.waitUntil((s) => cellOf(s, "ws02")?.state === "sleeping"
-        && ["ws01", "ws03", "ws04", "ws05", "ws06"].every((name) => cellOf(s, name)?.state === "live"), 15_000);
-      assert(afterReload.state, `${id}: reload did not restore 5 live + 1 sleeping: ${JSON.stringify(afterReload.last?.cells?.map((c) => [c.session, c.state]))}`);
+      const reloadAlias = await tab.evaluate(`document.querySelector('.ws-cell[data-ws-session="ws02"] .ws-cell__hint')?.textContent ?? ""`);
+      check(id, reloadPreviewArrived.includes("sleep-snapshot-ws02-initial") && reloadAlias === "API Server",
+        "reloaded sleeping pane must hydrate Path B broker preview and keep live alias", { reloadPreviewArrived, reloadAlias });
       const reloadSnap = await snapshot();
       const ws02Reload = reloadSnap.sessions.find((s) => s.name === "ws02");
       check(id, ws02Reload.handlesConsumed === ws02ConsumedBeforeReload && attachmentsOf(reloadSnap, "ws02").length === ws02AttBeforeReload && ws02Reload.liveAttachments.length === 0,
@@ -2109,6 +2139,8 @@ async function main() {
       check(id, postWakeSnap.sessions.find((s) => s.name === "ws02").displacedForeign === 1, "explicit Take control should displace foreign holder exactly once");
       const sleepCleared = await tab.evaluate(`localStorage.getItem("persea-workspace-sleeping-panes-v1") || ""`);
       check(id, !sleepCleared.includes("ws02"), "persisted sleep must clear once Wake commits live", { sleepCleared });
+      const styleRemovedWhenZeroSleep = await tab.evaluate(`document.querySelector('style[data-ws-sleep-style="true"]') === null`);
+      check(id, styleRemovedWhenZeroSleep, "lazy sleeping stylesheet must be removed when the last sleeping pane wakes");
 
       // Delayed async continuation guard (Safeguard 1): hold ws03 remint, sleep ws03 mid-flight,
       // wait past hold, verify ws03 stays sleeping with 0 live sockets and 0 lease!

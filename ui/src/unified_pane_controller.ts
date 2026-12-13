@@ -28,6 +28,7 @@ import { sessionScopeIdentity } from "./session_memory";
 import type { OperatorPreferencePort } from "./operator_preferences";
 import type { CommitFocusPolicy } from "./unified_focus_claim";
 import type { UnifiedInventoryDetail } from "./unified_close_policy";
+import type { SleepSnapshotFrame } from "./sleep_snapshot";
 import type { WorkspaceRecord } from "./workspace_api";
 import { UnifiedTerminalPage, type TakeoverUIState, type UnifiedQuickShellUIState, type UnifiedTerminalPageOptions, type WidthRefitAttempt, type WidthRefitResult } from "./unified_terminal_page";
 import type { ReviewComposerStageResult } from "./file_review_notes";
@@ -886,6 +887,11 @@ export class UnifiedPaneController {
   hasVolatileComposerContent(): boolean {
     if (this.disposed) return false;
     return this.page.hasVolatileComposerContent();
+  }
+
+  captureSleepFrame(): SleepSnapshotFrame | undefined {
+    if (this.disposed) return undefined;
+    return this.page.captureSleepFrame();
   }
 
   reparentTo(nextRoot: HTMLElement, workspaceCell: boolean): void {

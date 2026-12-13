@@ -20,10 +20,15 @@
 .persea-unified-select__body,
 .persea-unified-history,
 .persea-unified-reader__body,
+.ws-cell__sleep-screen,
 .dashboard-appearance__sample {
   font-variant-ligatures: none;
   font-feature-settings: "liga" 0, "calt" 0;
   font-synthesis-weight: none;
+}
+
+.ws-cell__sleep-screen {
+  font-kerning: none;
 }
 
 /* On HiDPI / Retina screens (2x+), grayscale antialiasing avoids macOS
@@ -34,6 +39,7 @@
   .persea-unified-select__body,
   .persea-unified-history,
   .persea-unified-reader__body,
+  .ws-cell__sleep-screen,
   .dashboard-appearance__sample {
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;

@@ -159,6 +159,7 @@ function startWorkspaceFixture(ui, options = {}) {
       previewAnsiRows: null,
       previewError: null,
       holdPreviewMs: 0,
+      aliases: [],
       ...patch,
     };
     state.sessions.set(name, session);
@@ -244,8 +245,20 @@ function startWorkspaceFixture(ui, options = {}) {
     inventoryResponses += 1;
     const mintedBy = `inventory#${inventoryResponses}`;
     const sessions = [];
+    const aliases = [];
     for (const session of state.sessions.values()) {
       if (session.projection === "missing" || session.ephemeral) continue;
+      if (Array.isArray(session.aliases)) {
+        for (const a of session.aliases) {
+          aliases.push({
+            session_incarnation: session.authority,
+            realm: REALM,
+            server: SERVER,
+            session_name: session.name,
+            ...a,
+          });
+        }
+      }
       const unified = session.projection === "open" ? { state: "open", origin: "birth", ...(session.detail ? { detail: session.detail } : {}) }
         : session.projection === "adoptable" ? (session.adopted ? { state: "open", origin: "reconstructed", ...(session.detail ? { detail: session.detail } : {}) } : { state: "adoptable" })
           : { state: session.projection };
@@ -261,7 +274,7 @@ function startWorkspaceFixture(ui, options = {}) {
       image_upload: false,
       handle_ttl_seconds: 120,
       realms: [{ name: REALM, display_name: "Local realm", servers: [{ label: SERVER, status: "ok", can_create: true, can_stage_images: false, ...(state.canCreateEphemeral ? { can_create_ephemeral: true } : {}), sessions }] }],
-      aliases: [],
+      aliases,
     };
   };
 
@@ -445,7 +458,7 @@ function startWorkspaceFixture(ui, options = {}) {
         if (input.session) {
           const session = state.sessions.get(input.session);
           if (session) {
-            for (const key of ["projection", "detail", "adopted", "foreignHolder", "holdPrepareMs", "holdModeMs", "holdTakeoverMs", "holdHandleMs", "holdAdoptionMs", "holdLeaseRefusalMs", "replayFocusReporting", "closeOnAttach", "columns", "rows", "resumeSupported", "panePath", "previewRows", "previewAnsiRows", "previewError", "holdPreviewMs"]) {
+            for (const key of ["projection", "detail", "adopted", "foreignHolder", "holdPrepareMs", "holdModeMs", "holdTakeoverMs", "holdHandleMs", "holdAdoptionMs", "holdLeaseRefusalMs", "replayFocusReporting", "closeOnAttach", "columns", "rows", "resumeSupported", "panePath", "previewRows", "previewAnsiRows", "previewError", "holdPreviewMs", "aliases"]) {
               if (input[key] !== undefined) session[key] = input[key];
             }
             if (session.foreignHolder && !session.lease) session.lease = { foreign: true };

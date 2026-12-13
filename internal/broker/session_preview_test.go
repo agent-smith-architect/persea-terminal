@@ -167,3 +167,50 @@ func TestPreviewBoundsRowsToNewestLimit(t *testing.T) {
 		t.Fatalf("bounded deep preview did not surface truncation: %+v", got)
 	}
 }
+
+func TestTrimTrailingBlankPreviewRows(t *testing.T) {
+	t.Parallel()
+	// Unstyled empty rows at the tail drop while painted background rows stay.
+	in := "\x1b[0mtop\n\x1b[0m\x1b[48;5;236m   \n\x1b[0m\n\x1b[0m   \n"
+	got := trimTrailingBlankPreviewRows(in)
+	want := "\x1b[0mtop\n\x1b[0m\x1b[48;5;236m   \n"
+	if got != want {
+		t.Fatalf("trimTrailingBlankPreviewRows = %q, want %q", got, want)
+	}
+	// Foreground RGB with parameter 48/7 does not falsely count as background paint.
+	fgOnly := "\x1b[0mhello\n\x1b[0m\x1b[38;2;48;7;40m   \n"
+	if got := trimTrailingBlankPreviewRows(fgOnly); got != "\x1b[0mhello\n" {
+		t.Fatalf("fg-only blank row was kept: %q", got)
+	}
+	// All-blank captures retain one empty row.
+	if got := trimTrailingBlankPreviewRows("\x1b[0m\n\x1b[0m\n"); got != "\x1b[0m\n" {
+		t.Fatalf("all-blank capture = %q, want single row", got)
+	}
+}
+
+// A tall pane (>40 rows) whose output sits near the top must not be returned as
+// 40 blank trailing rows.
+func TestPreviewTallPaneRetainsTopContent(t *testing.T) {
+	t.Parallel()
+	if testing.Short() {
+		t.Skip("real tmux preview lifecycle")
+	}
+	d := newDisposable(t)
+	server := &Server{config: config.Broker{Realm: "local", Servers: []config.TmuxServer{d.tmux}}}
+	d.run("new-session", "-d", "-s", "tall", "-x", "100", "-y", "60",
+		"sh -c 'printf \"TALL_TOP_LINE_1\\nTALL_TOP_LINE_2\\n\"; sleep 600'")
+	id := d.run("display-message", "-p", "-t", "=tall:", "-F", "#{session_id}")
+
+	var got proto.Control
+	waitFor(t, func() bool {
+		got = previewControl(t, server, "test", id)
+		return got.Type == "preview_ok" && strings.Contains(strings.Join(got.Lines, "\n"), "TALL_TOP_LINE_2")
+	})
+	if got.Width != 100 || got.Height != 60 {
+		t.Fatalf("tall preview geometry = %dx%d, want 100x60", got.Width, got.Height)
+	}
+	joined := strings.Join(got.Lines, "\n")
+	if !strings.Contains(joined, "TALL_TOP_LINE_1") || !strings.Contains(joined, "TALL_TOP_LINE_2") {
+		t.Fatalf("tall pane top content lost: %q", joined)
+	}
+}

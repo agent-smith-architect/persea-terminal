@@ -74,7 +74,6 @@ export class WorkspaceDashboardOverlay {
     this.popover.className = "ws-dashboard-overlay";
     this.popover.setAttribute("popover", "manual");
     this.popover.setAttribute("role", "dialog");
-    this.popover.setAttribute("aria-modal", "true");
     this.popover.setAttribute("aria-label", "Dashboard");
     this.popover.dataset.open = "false";
 

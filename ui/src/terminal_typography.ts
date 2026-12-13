@@ -217,7 +217,7 @@ function getOffscreenMeasureContext(): OffscreenCanvasRenderingContext2D | null 
 }
 
 export type XtermGridProbe = Readonly<{
-  measure: (fontSizePx: number) => Readonly<{ width: number; height: number }> | undefined;
+  measure: (fontSizePx: number) => Readonly<{ width: number; height: number; cellHeight: number }> | undefined;
   dispose: () => void;
 }>;
 
@@ -244,7 +244,7 @@ export function createXtermGridProbe(options: Readonly<{
   const dpr = (typeof window !== "undefined" && Number.isFinite(window.devicePixelRatio) && window.devicePixelRatio > 0)
     ? window.devicePixelRatio
     : 1;
-  const project = (charW: number, charH: number): Readonly<{ width: number; height: number }> | undefined => {
+  const project = (charW: number, charH: number): Readonly<{ width: number; height: number; cellHeight: number }> | undefined => {
     if (!Number.isFinite(charW) || !Number.isFinite(charH) || charW <= 0 || charH <= 0) return undefined;
     const deviceCharWidth = charW * dpr;
     const deviceCharHeight = Math.ceil(charH * dpr);
@@ -252,8 +252,9 @@ export function createXtermGridProbe(options: Readonly<{
     const deviceCellHeight = Math.floor(deviceCharHeight * lineHeight);
     const width = Math.round((deviceCellWidth * cols) / dpr);
     const height = Math.round((deviceCellHeight * rows) / dpr);
-    if (!(width > 0) || !(height > 0)) return undefined;
-    return { width, height };
+    const cellHeight = deviceCellHeight / dpr;
+    if (!(width > 0) || !(height > 0) || !(cellHeight > 0)) return undefined;
+    return { width, height, cellHeight };
   };
 
   const offscreen = getOffscreenMeasureContext();

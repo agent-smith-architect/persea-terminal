@@ -40,6 +40,9 @@ import { nextInventoryReadOrder } from "./inventory_read_order";
 import "./alias_editor.css";
 import { UNIFIED_THEME_IDS, unifiedTheme, type UnifiedThemeID } from "./unified_themes";
 import { DEFAULT_TERMINAL_FONT, PERSEA_MONO_STACK, SYSTEM_MONO_STACK, createXtermGridProbe, onTerminalFontsLateLoad, terminalFontStack, type TerminalFontChoice } from "./terminal_typography";
+import { computeHorizontalGridLayout, type HorizontalGridLayout } from "./terminal_fit";
+export { computeHorizontalGridLayout, type HorizontalGridLayout } from "./terminal_fit";
+import { SLEEP_DEFAULT_COLOR, sleepRunStyleEqual, type SleepColor, type SleepRun, type SleepSnapshotFrame } from "./sleep_snapshot";
 import { fetchSessionPreview } from "./terminal_preview";
 import { DEFAULT_TERMINAL_POSITION, centersVertically, type TerminalPosition } from "./terminal_position";
 import { sessionScopeIdentity } from "./session_memory";
@@ -273,61 +276,6 @@ export function computeNormalLiveTailTop(params: Readonly<{
   const ceiling = params.cursorHidden ? maxTop : cursorTopY;
   return Math.max(0, Math.min(maxTop, Math.min(followBottom, ceiling)));
 }
-
-export type HorizontalGridLayout = Readonly<{
-  /** Horizontal padding applied to each side of the live host and history backdrop (0..basePadX). */
-  padX: number;
-  /** Total CSS width of the live host and history backdrop (`ceilContent + 2 * padX`). */
-  hostWidth: number;
-  /** True only when rendered terminal content itself exceeds the viewport inner width. */
-  overflows: boolean;
-}>;
-
-/**
- * Computes horizontal padding and host width so content that fits inside the
- * viewport's inner width never triggers a phantom horizontal scrollbar from
- * fixed side padding or subpixel viewport rounding.
- */
-export function computeHorizontalGridLayout(params: Readonly<{
-  contentWidth: number;
-  viewportInnerWidth: number;
-  basePadX: number;
-}>): HorizontalGridLayout {
-  const safeBasePad = Number.isFinite(params.basePadX) && params.basePadX > 0 ? Math.round(params.basePadX) : 0;
-  const rawContent = Number.isFinite(params.contentWidth) && params.contentWidth > 0 ? params.contentWidth : 0;
-  const rawInner = Number.isFinite(params.viewportInnerWidth) && params.viewportInnerWidth > 0 ? params.viewportInnerWidth : 0;
-  const ceilContent = rawContent > 0 ? Math.ceil(rawContent) : 0;
-  // Subpixel quantization epsilon absorbs CSS zoom LayoutUnit (1/64px) rounding
-  // (e.g. 592.890625 / 1.1 = 538.9915 for a 539px extent) without masking genuine
-  // >= 0.1px horizontal content overflow.
-  const SUBPIXEL_EPS = 0.05;
-  const inner = rawInner > 0 ? Math.floor(rawInner + SUBPIXEL_EPS) : 0;
-  if (inner <= 0 || ceilContent <= 0) {
-    return Object.freeze({
-      padX: safeBasePad,
-      hostWidth: ceilContent + 2 * safeBasePad,
-      overflows: false,
-    });
-  }
-  if (rawContent <= rawInner + SUBPIXEL_EPS) {
-    const fitContent = Math.min(inner, ceilContent);
-    const slack = inner - fitContent;
-    const padX = Math.min(safeBasePad, Math.floor(slack / 2));
-    return Object.freeze({
-      padX,
-      hostWidth: fitContent + 2 * padX,
-      overflows: false,
-    });
-  }
-  return Object.freeze({
-    padX: safeBasePad,
-    hostWidth: ceilContent + 2 * safeBasePad,
-    overflows: true,
-  });
-}
-
-
-
 
 const INPUT_TRACE_LIMIT = 300;
 const INPUT_TRACE_TEXT_LIMIT = 160;
@@ -8369,6 +8317,118 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   hasVolatileComposerContent(): boolean {
     if (this.closed) return false;
     return this.composer?.hasVolatileContent() === true;
+  }
+
+  captureSleepFrame(): SleepSnapshotFrame | undefined {
+    if (this.closed || !this.prepared || !this.presented) return undefined;
+    const buffer = this.terminal.buffer.active;
+    const cols = Math.max(1, this.terminal.cols);
+    const rows = Math.max(1, this.terminal.rows);
+    const isAlt = buffer.type === "alternate";
+    const endRow = isAlt ? Math.min(buffer.length, rows) : Math.min(buffer.length, buffer.baseY + rows);
+    const startRow = isAlt ? 0 : Math.max(0, buffer.viewportY - 200);
+    if (endRow <= startRow) return undefined;
+
+    const exemplar = buffer.getLine(0)?.getCell(0);
+    const cellColor = (cell: NonNullable<typeof exemplar>, foreground: boolean): SleepColor => {
+      if (foreground ? cell.isFgRGB() : cell.isBgRGB()) {
+        const packed = foreground ? cell.getFgColor() : cell.getBgColor();
+        return Object.freeze({
+          kind: "rgb" as const,
+          r: (packed >> 16) & 0xff,
+          g: (packed >> 8) & 0xff,
+          b: packed & 0xff,
+        });
+      }
+      if (foreground ? cell.isFgPalette() : cell.isBgPalette()) {
+        const index = foreground ? cell.getFgColor() : cell.getBgColor();
+        return Object.freeze({ kind: "palette" as const, index: Math.max(0, Math.min(255, index)) });
+      }
+      return SLEEP_DEFAULT_COLOR;
+    };
+
+    const lines: (readonly SleepRun[])[] = [];
+    for (let rowIndex = startRow; rowIndex < endRow; rowIndex += 1) {
+      const line = buffer.getLine(rowIndex);
+      const runs: SleepRun[] = [];
+      let lastNonEmptyRunEnd = -1;
+      for (let col = 0; col < cols; col += 1) {
+        const cell = line?.getCell(col);
+        if (!cell) continue;
+        if (cell.getWidth() === 0) {
+          const combining = cell.getChars();
+          if (combining && runs.length > 0) {
+            const prev = runs[runs.length - 1]!;
+            runs[runs.length - 1] = Object.freeze({ ...prev, text: prev.text + combining });
+            lastNonEmptyRunEnd = runs.length;
+          }
+          continue;
+        }
+        const rawChars = cell.getChars();
+        const chars = rawChars || " ";
+        const fg = cellColor(cell, true);
+        const bg = cellColor(cell, false);
+        const inverse = cell.isInverse() !== 0;
+        const run: SleepRun = Object.freeze({
+          text: chars,
+          fg,
+          bg,
+          ...(cell.isBold() ? { bold: true } : {}),
+          ...(cell.isDim() ? { dim: true } : {}),
+          ...(cell.isItalic() ? { italic: true } : {}),
+          ...(cell.isUnderline() ? { underline: true } : {}),
+          ...(inverse ? { inverse: true } : {}),
+          ...(cell.isStrikethrough() ? { strike: true } : {}),
+          ...(cell.isInvisible() ? { concealed: true } : {}),
+        });
+        const prev = runs[runs.length - 1];
+        if (prev && sleepRunStyleEqual(prev, run)) {
+          runs[runs.length - 1] = Object.freeze({ ...prev, text: prev.text + chars });
+        } else {
+          runs.push(run);
+        }
+        if (rawChars !== "" || bg.kind !== "default" || inverse) {
+          lastNonEmptyRunEnd = runs.length;
+        }
+      }
+      if (lastNonEmptyRunEnd <= 0) {
+        lines.push(Object.freeze([]));
+      } else {
+        const kept = runs.slice(0, lastNonEmptyRunEnd);
+        const tail = kept[kept.length - 1]!;
+        if (tail.bg.kind === "default" && !tail.inverse) {
+          const trimmedTail = tail.text.replace(/ +$/, "");
+          if (trimmedTail.length === 0) kept.pop();
+          else if (trimmedTail.length !== tail.text.length) kept[kept.length - 1] = Object.freeze({ ...tail, text: trimmedTail });
+        }
+        lines.push(Object.freeze(kept));
+      }
+    }
+
+    const metrics = this.measureGrid();
+    const exactTypography = metrics
+      ? Object.freeze({
+        fontSizePx: this.renderedFontSize(),
+        rowHeightPx: metrics.cellHeight,
+        gridWidthPx: Math.ceil(metrics.contentWidth),
+        padX: metrics.padX,
+        padY: metrics.padY,
+      })
+      : undefined;
+    const following = isAlt || buffer.viewportY >= buffer.baseY;
+    return Object.freeze({
+      source: "live" as const,
+      cols,
+      rows,
+      lines: Object.freeze(lines),
+      capturedAt: Date.now(),
+      truncated: false,
+      ...(exactTypography ? { exactTypography } : {}),
+      initialScroll: Object.freeze({
+        following,
+        scrollTopRow: Math.max(0, buffer.viewportY - startRow),
+      }),
+    });
   }
 
   // Moves the live terminal shell into another container inside the same
