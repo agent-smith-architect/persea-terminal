@@ -56,6 +56,55 @@ target_units=()
 persea_read_release_inventory "$target_release" target_units
 persea_load_release_manifest "$target_release"
 persea_verify_host_accounts
+# Preflight helper: refuse rollback to an older target release whose broker
+# .titles.json reader ceiling is smaller than any live notes .titles.json
+# sidecar (preventing lossy malformed-sidecar rewrite). Checked both BEFORE
+# stopping services (fast refusal) and immediately AFTER broker shutdown
+# (closing any concurrent write window under the restoration trap).
+check_rollback_titles_compat() {
+  python3 - "$PERSEA_ROOT_PREFIX" "$target_release" "$current_release" <<'PY' || return 1
+import json, os, re, stat, sys
+from pathlib import Path
+
+root_prefix = sys.argv[1]
+target_rel = Path(sys.argv[2])
+current_rel = Path(sys.argv[3])
+
+# Releases prior to v0.1.94 used a 128 KiB ceiling; v0.1.94+ declares
+# PERSEA_NOTES_TITLES_MAX_BYTES inside libexec/host-config.py.
+target_limit = 128 * 1024
+gen_path = target_rel / "libexec" / "host-config.py"
+if gen_path.is_file():
+    m = re.search(r"^PERSEA_NOTES_TITLES_MAX_BYTES\s*=\s*(\d+)\b", gen_path.read_text(encoding="utf-8"), re.M)
+    if m:
+        target_limit = int(m.group(1))
+
+note_dirs: set[str] = set()
+for rel in (target_rel, current_rel):
+    cfg_dir = rel / "config"
+    if not cfg_dir.is_dir():
+        continue
+    for broker_cfg in sorted(cfg_dir.glob("broker-*.json")):
+        if not broker_cfg.is_file():
+            continue
+        data = json.loads(broker_cfg.read_text(encoding="utf-8"))
+        nd = data.get("notes_dir")
+        if isinstance(nd, str) and nd.startswith("/"):
+            note_dirs.add(os.path.normpath(root_prefix + nd))
+
+for nd in sorted(note_dirs):
+    titles_path = os.path.join(nd, ".titles.json")
+    try:
+        st = os.lstat(titles_path)
+    except FileNotFoundError:
+        continue
+    if stat.S_ISREG(st.st_mode) and st.st_size > target_limit:
+        raise SystemExit(
+            f"live notes titles sidecar {titles_path} ({st.st_size} bytes) exceeds target release ceiling ({target_limit} bytes)"
+        )
+PY
+}
+check_rollback_titles_compat || persea_die 'rollback refused: live notes titles sidecar exceeds target release limit'
 target_broker_units=("${PERSEA_BROKER_UNITS[@]}")
 
 declare -A current_set=() target_set=() union_seen=() was_active_set=()
@@ -166,26 +215,37 @@ restore_source() {
   exit "$rc"
 }
 
+# Persist historical durable Notes/Reviews roots from all retained releases
+# (including legacy unmarked pre-v0.1.94 custom roots) BEFORE mutating services
+# or allowing post-rollback retention to prune older releases.
+persea_record_durable_storage_roots "$install_root"
+
 trap 'restore_source $?' ERR
 trap 'restore_source 130' INT
 trap 'restore_source 143' TERM
 trap 'restore_source 129' HUP
 
 systemctl stop "${stop_order[@]}"
+# Re-verify .titles.json ceiling once brokers have stopped (under restore_source
+# trap) so a concurrent title write just before stop cannot slip past preflight.
+check_rollback_titles_compat || {
+  printf 'persea-terminal deploy: rollback refused after broker stop: live notes titles sidecar exceeds target release limit\n' >&2
+  false
+}
 # Clean only exact broker-managed general staged files (file-<32hex><ext> and
 # .file-<32hex>.tmp) before rolling back so an older release whose broker only
 # recognizes img-* cannot have its staging quota permanently occupied.
-python3 - "$current_release" "$target_release" <<'PY'
+python3 - "$PERSEA_ROOT_PREFIX" "$current_release" "$target_release" <<'PY'
 import json, os, re, stat, sys
 from pathlib import Path
 
 managed = re.compile(r"^(?:file-[0-9a-f]{32}(?:\.[a-z0-9]{1,12}|\.tar\.(?:gz|bz2|xz|zst|lz4))?|\.file-[0-9a-f]{32}\.tmp)$")
 dirs: set[Path] = set()
 protected_dirs: set[str] = set()
-root_prefix = os.environ.get("PERSEA_ROOT", "")
+root_prefix = sys.argv[1]
 def overlap(a: str, b: str) -> bool:
     return a == b or a.startswith(b + "/") or b.startswith(a + "/")
-for rel in sys.argv[1:]:
+for rel in sys.argv[2:]:
     cfg_dir = Path(rel) / "config"
     if not cfg_dir.is_dir():
         continue

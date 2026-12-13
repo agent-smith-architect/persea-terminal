@@ -3,8 +3,10 @@ package broker
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -337,5 +339,241 @@ func TestNoteStoreRejectsSymlinkHardlinkInvalidUTF8AndQuotas(t *testing.T) {
 	var meta noteTrashMeta
 	if err := json.Unmarshal(metaRaw, &meta); err != nil || meta.DeletedAt <= 0 {
 		t.Fatalf("invalid trash sidecar: %q err=%v", string(metaRaw), err)
+	}
+}
+
+func TestNoteStoreETagTitleChangeRestoreRollbackAndQuotas(t *testing.T) {
+	dir, ns, _ := setupTestNoteStore(t)
+
+	// 1. P3-1: Title-only mutation updates representation ETag so conditional GET
+	// does NOT return 304 for a changed display title.
+	put1, code := ns.putNote("plan.md", "create", "", []byte("Same body\n"))
+	if code != "" || put1.Document == nil {
+		t.Fatalf("create failed: %q", code)
+	}
+	etagNoTitle := put1.Document.ETag
+	if etagNoTitle != put1.Document.SHA256 {
+		t.Fatalf("expected untitled ETag to equal body SHA, got %q vs %q", etagNoTitle, put1.Document.SHA256)
+	}
+	empty := ""
+	setRes, code := ns.mutateNote(proto.NoteMutateRequest{
+		Action:        "set_title",
+		Name:          "plan.md",
+		Title:         "Custom Plan",
+		ExpectedTitle: &empty,
+	})
+	if code != "" || !setRes.OK || setRes.ETag == "" || setRes.ETag == etagNoTitle {
+		t.Fatalf("set_title should change ETag: res=%+v code=%q", setRes, code)
+	}
+	// Conditional GET with old untitled ETag must return full doc (NotModified == false).
+	gotChanged, code := ns.getNote("plan.md", etagNoTitle)
+	if code != "" || gotChanged.NotModified || gotChanged.Title != "Custom Plan" || gotChanged.ETag != setRes.ETag {
+		t.Fatalf("expected modified doc after title change, got %+v code=%q", gotChanged, code)
+	}
+	// Conditional GET with updated ETag returns NotModified == true.
+	got304, code := ns.getNote("plan.md", setRes.ETag)
+	if code != "" || !got304.NotModified || got304.ETag != setRes.ETag {
+		t.Fatalf("expected NotModified with matching representation ETag, got %+v code=%q", got304, code)
+	}
+
+	// 2. P2-7: Restore preserves trash & rolls back destPath if .titles.json write fails.
+	delRes, code := ns.mutateNote(proto.NoteMutateRequest{
+		Action:      "delete",
+		Name:        "plan.md",
+		ExpectedSHA: put1.Document.SHA256,
+	})
+	if code != "" || !delRes.OK || delRes.TrashID == "" {
+		t.Fatalf("delete failed: res=%+v code=%q", delRes, code)
+	}
+	// Plant a directory at .titles.json to force writeTitlesUnlocked I/O failure during restore.
+	titlesPath := filepath.Join(dir, noteTitlesFile)
+	_ = os.Remove(titlesPath)
+	if err := os.Mkdir(titlesPath, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if _, rcode := ns.mutateNote(proto.NoteMutateRequest{Action: "restore", TrashID: delRes.TrashID}); rcode == "" {
+		t.Fatal("expected restore to fail when .titles.json cannot be written")
+	}
+	// Both rollback of destPath AND intact trash files must hold!
+	if _, err := os.Lstat(filepath.Join(dir, "plan.md")); !os.IsNotExist(err) {
+		t.Fatalf("failed restore must roll back destPath, stat err=%v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(ns.trashDir, delRes.TrashID+".json")); err != nil {
+		t.Fatalf("failed restore must preserve trash metadata for retry: %v", err)
+	}
+	if err := os.Remove(titlesPath); err != nil {
+		t.Fatal(err)
+	}
+	// Retry restore now succeeds and restores the custom title cleanly.
+	restored, rcode := ns.mutateNote(proto.NoteMutateRequest{Action: "restore", TrashID: delRes.TrashID})
+	if rcode != "" || !restored.OK || restored.Title != "Custom Plan" || restored.ETag != setRes.ETag {
+		t.Fatalf("retry restore failed: res=%+v code=%q", restored, rcode)
+	}
+
+	// 3. P2-7: 500 max-length 120-rune multilingual titles fit inside NoteMaxTitlesBytes.
+	bigTitles := make(map[string]string, proto.NoteMaxDocs)
+	multiTitle := strings.Repeat("語", proto.NoteMaxTitleRunes)
+	for i := 0; i < proto.NoteMaxDocs; i++ {
+		bigTitles[fmt.Sprintf("note-%03d.md", i)] = multiTitle
+	}
+	rawBigTitles, err := json.Marshal(noteTitlesDoc{V: 1, Titles: bigTitles})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rawBigTitles)+1 > proto.NoteMaxTitlesBytes {
+		t.Fatalf("500 max-length multilingual titles (%d bytes) exceed NoteMaxTitlesBytes (%d)", len(rawBigTitles)+1, proto.NoteMaxTitlesBytes)
+	}
+
+	// 4. P2-8: Aggregate quota checks positive title growth while still allowing clearing/shrinking.
+	// Plant a regular filler file inside notes dir bringing totalBytes to NoteMaxTotalBytes - 10.
+	_, curBytes, err := ns.usageStatsLocked()
+	if err != nil {
+		t.Fatal(err)
+	}
+	fillerSize := proto.NoteMaxTotalBytes - curBytes - 10
+	if fillerSize > 0 {
+		fillerPath := filepath.Join(dir, ".quota-filler")
+		f, ferr := os.OpenFile(fillerPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
+		if ferr != nil {
+			t.Fatal(ferr)
+		}
+		if err := f.Truncate(fillerSize); err != nil {
+			_ = f.Close()
+			t.Fatal(err)
+		}
+		_ = f.Close()
+		defer os.Remove(fillerPath)
+	}
+	curTitle := "Custom Plan"
+	longTitle := strings.Repeat("X", proto.NoteMaxTitleRunes)
+	if _, qcode := ns.mutateNote(proto.NoteMutateRequest{
+		Action:        "set_title",
+		Name:          "plan.md",
+		Title:         longTitle,
+		ExpectedTitle: &curTitle,
+	}); qcode != proto.FileErrorNoteQuota {
+		t.Fatalf("expected FileErrorNoteQuota on title growth past ceiling, got %q", qcode)
+	}
+	// Clearing a title (shrinking) MUST still succeed even at the quota ceiling.
+	clearRes, ccode := ns.mutateNote(proto.NoteMutateRequest{
+		Action:        "set_title",
+		Name:          "plan.md",
+		Title:         "",
+		ExpectedTitle: &curTitle,
+	})
+	if ccode != "" || !clearRes.OK {
+		t.Fatalf("clearing title must succeed even at quota ceiling: res=%+v code=%q", clearRes, ccode)
+	}
+
+	// P2-E: Clearing an already-absent custom title when .titles.json is absent
+	// must be a true no-op (must NOT create .titles.json or bypass quota).
+	_ = os.Remove(titlesPath)
+	emptyTitle := ""
+	noopRes, ncode := ns.mutateNote(proto.NoteMutateRequest{
+		Action:        "set_title",
+		Name:          "plan.md",
+		Title:         "",
+		ExpectedTitle: &emptyTitle,
+	})
+	if ncode != "" || !noopRes.OK {
+		t.Fatalf("clearing already-absent title failed: res=%+v code=%q", noopRes, ncode)
+	}
+	if _, err := os.Lstat(titlesPath); !os.IsNotExist(err) {
+		t.Fatalf("clearing absent title must not create .titles.json, stat err=%v", err)
+	}
+
+	// P2-E: Malformed .titles.json recovery must count the new .titles.json.corrupt
+	// backup copy against NoteMaxTotalBytes so quota cannot be exceeded.
+	if err := os.WriteFile(titlesPath, []byte("{malformed-json-payload-for-corrupt-backup}"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, qcode := ns.mutateNote(proto.NoteMutateRequest{
+		Action:        "set_title",
+		Name:          "plan.md",
+		Title:         "A",
+		ExpectedTitle: &emptyTitle,
+	}); qcode != proto.FileErrorNoteQuota {
+		t.Fatalf("malformed-title recovery with .titles.json.corrupt copy should enforce quota, got %q", qcode)
+	}
+
+	// P3-1: Delete must ALSO enforce positive quota growth when preserving a
+	// partially malformed .titles.json into .titles.json.corrupt, and roll back
+	// plan.md cleanly out of .trash when quota is exceeded!
+	// Remove the previous .quota-filler and plant 4 small notes with long valid
+	// titles so the rewritten clean .titles.json (~500 bytes) + .titles.json.corrupt
+	// causes net growth of ~500 bytes while trash metadata (~120 bytes) fits inside
+	// a 300-byte headroom — guaranteeing Delete passes its initial trash-meta quota
+	// check and exercises the real title-write quota failure + trash rollback path.
+	fillerPath := filepath.Join(dir, ".quota-filler")
+	_ = os.Remove(fillerPath)
+	validLong := strings.Repeat("K", 100)
+	titleMap := map[string]string{
+		"plan.md": "Keep",
+		"../bad":  "invalid-name-triggers-malformed",
+	}
+	for i := 1; i <= 4; i++ {
+		kname := fmt.Sprintf("keep%d.md", i)
+		if err := os.WriteFile(filepath.Join(dir, kname), []byte("k"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		titleMap[kname] = validLong
+	}
+	partialBytes, err := json.Marshal(noteTitlesDoc{V: 1, Titles: titleMap})
+	if err != nil {
+		t.Fatal(err)
+	}
+	partialBytes = append(partialBytes, '\n')
+	if err := os.WriteFile(titlesPath, partialBytes, 0600); err != nil {
+		t.Fatal(err)
+	}
+	_, curBytes, uerr := ns.usageStatsLocked()
+	if uerr != nil {
+		t.Fatal(uerr)
+	}
+	targetFree := int64(300)
+	reFillerSize := proto.NoteMaxTotalBytes - curBytes - targetFree
+	if reFillerSize <= 0 {
+		t.Fatalf("unexpected negative filler size: curBytes=%d", curBytes)
+	}
+	rf, rferr := os.OpenFile(fillerPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
+	if rferr != nil {
+		t.Fatal(rferr)
+	}
+	if err := rf.Truncate(reFillerSize); err != nil {
+		_ = rf.Close()
+		t.Fatal(err)
+	}
+	_ = rf.Close()
+	_, verifyBytes, verr := ns.usageStatsLocked()
+	if verr != nil {
+		t.Fatal(verr)
+	}
+	if free := proto.NoteMaxTotalBytes - verifyBytes; free != targetFree {
+		t.Fatalf("expected exact %d-byte free headroom before delete, got %d", targetFree, free)
+	}
+	planDoc, pcode := ns.getNote("plan.md", "")
+	if pcode != "" {
+		t.Fatalf("get plan.md failed: %q", pcode)
+	}
+	if _, dcode := ns.mutateNote(proto.NoteMutateRequest{
+		Action:      "delete",
+		Name:        "plan.md",
+		ExpectedSHA: planDoc.SHA256,
+	}); dcode != proto.FileErrorNoteQuota {
+		t.Fatalf("delete with partially malformed .titles.json exceeding quota should return note_quota, got %q", dcode)
+	}
+	restoredPlan, rerr := os.ReadFile(filepath.Join(dir, "plan.md"))
+	if rerr != nil || string(restoredPlan) != planDoc.Content {
+		t.Fatalf("plan.md must be rolled back verbatim on disk after delete quota failure: err=%v len=%d", rerr, len(restoredPlan))
+	}
+	gotTitles, terr := os.ReadFile(titlesPath)
+	if terr != nil || !bytes.Equal(gotTitles, partialBytes) {
+		t.Fatalf(".titles.json must remain intact after rolled-back delete: err=%v", terr)
+	}
+	if _, err := os.Lstat(filepath.Join(dir, noteTitlesCorruptFile)); !os.IsNotExist(err) {
+		t.Fatalf(".titles.json.corrupt must not be created when delete quota check fails: %v", err)
+	}
+	if trashEntries, err := os.ReadDir(ns.trashDir); err != nil || len(trashEntries) != 0 {
+		t.Fatalf(".trash must have zero residue after delete rollback, got err=%v count=%d", err, len(trashEntries))
 	}
 }

@@ -410,6 +410,7 @@ mutation_armed=1
 # Idempotent: install -d leaves an existing directory's contents alone, and a
 # repeat run only re-applies owner and mode.
 staging_root=$(persea_path "$(persea_release_staging_root "$release_dir")")
+persea_assert_staging_no_preserved_overlap "$staging_root" "$install_root" "$release_dir"
 for index in "${!PERSEA_REALM_IDS[@]}"; do
   realm_id=${PERSEA_REALM_IDS[index]}
   grep -q '"image_staging_dir"' "$release_dir/config/broker-$realm_id.json" || continue
@@ -478,6 +479,7 @@ for index in "${!PERSEA_REALM_IDS[@]}"; do
     if [[ $PERSEA_HERMETIC == 1 ]]; then install -d -m 0711 "$review_root"; else install -d -o root -g root -m 0711 "$review_root"; fi
   fi
   persea_require_safe_directory "$review_root"
+  persea_mark_durable_storage_root "$review_root" review_root
   realm_review_leaf="$review_root/$realm_id"
   if [[ -L $realm_review_leaf ]]; then
     echo "Refusing symlinked realm review directory: $realm_review_leaf" >&2
@@ -564,6 +566,7 @@ for index in "${!PERSEA_REALM_IDS[@]}"; do
     if [[ $PERSEA_HERMETIC == 1 ]]; then install -d -m 0711 "$notes_root"; else install -d -o root -g root -m 0711 "$notes_root"; fi
   fi
   persea_require_safe_directory "$notes_root"
+  persea_mark_durable_storage_root "$notes_root" notes_root
   realm_notes_leaf="$notes_root/$realm_id"
   if [[ -L $realm_notes_leaf ]]; then
     echo "Refusing symlinked realm notes directory: $realm_notes_leaf" >&2
@@ -597,6 +600,11 @@ if python3 -c 'import json,sys; d=json.load(open(sys.argv[1], encoding="utf-8"))
     install -d -o "$PERSEA_FRONT_USER" -g "$PERSEA_GROUP" -m 2710 "$agent_socket_dir"
   fi
 fi
+
+# Persist durable Notes/Reviews roots across retained releases (including any
+# legacy unmarked custom roots) BEFORE mutating units/symlinks or pruning old
+# releases, so any ledger failure aborts cleanly inside the transaction trap.
+persea_record_durable_storage_roots "$install_root" "$release_dir"
 
 if ((activate_local && ${#removed_units[@]} > 0)); then
   systemctl stop persea-terminal-front.service

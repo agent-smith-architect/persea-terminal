@@ -181,6 +181,65 @@ func TestNotesAPIEndToEndDecoupledAndConfined(t *testing.T) {
 	if disabledResp.Code != http.StatusNotFound {
 		t.Fatalf("expected 404 for unknown/disabled realm, got %d", disabledResp.Code)
 	}
+
+	// 11. P3-1: Title-only mutation changes GET ETag so If-None-Match returns 200
+	// with updated title, subsequent GET returns 304, and PUT If-Match accepts
+	// both the representation ETag and raw body SHA-256.
+	getBefore := ergoRequest(t, s, http.MethodGet, "http://localhost/api/notes/doc?realm=r&name=plan.md", "", nil, nil)
+	if getBefore.Code != http.StatusOK {
+		t.Fatalf("getBefore failed: %d", getBefore.Code)
+	}
+	etagBefore := getBefore.Header().Get("ETag")
+	renamePayload, _ := json.Marshal(map[string]any{
+		"action":         "set_title",
+		"name":           "plan.md",
+		"title":          "Renamed On Device B",
+		"expected_title": "Release Plan",
+	})
+	renameResp := ergoRequest(t, s, http.MethodPost, "http://localhost/api/notes/mutate?realm=r", "application/json", bytes.NewReader(renamePayload), nil)
+	if renameResp.Code != http.StatusOK {
+		t.Fatalf("rename failed: %d %s", renameResp.Code, renameResp.Body.String())
+	}
+	getAfterRename := ergoRequest(t, s, http.MethodGet, "http://localhost/api/notes/doc?realm=r&name=plan.md", "", nil, func(r *http.Request) {
+		r.Header.Set("If-None-Match", etagBefore)
+	})
+	if getAfterRename.Code != http.StatusOK || !strings.Contains(getAfterRename.Body.String(), `"title":"Renamed On Device B"`) {
+		t.Fatalf("expected 200 with updated title after rename, got %d %s", getAfterRename.Code, getAfterRename.Body.String())
+	}
+	etagAfter := getAfterRename.Header().Get("ETag")
+	if etagAfter == etagBefore {
+		t.Fatalf("expected ETag to change on title-only rename: %q", etagAfter)
+	}
+	getAfter304 := ergoRequest(t, s, http.MethodGet, "http://localhost/api/notes/doc?realm=r&name=plan.md", "", nil, func(r *http.Request) {
+		r.Header.Set("If-None-Match", etagAfter)
+	})
+	if getAfter304.Code != http.StatusNotModified {
+		t.Fatalf("expected 304 with updated representation ETag, got %d", getAfter304.Code)
+	}
+	putWithRepETag := ergoRequest(t, s, http.MethodPut, "http://localhost/api/notes/doc?realm=r&name=plan.md", "text/markdown", strings.NewReader("Updated body via rep ETag\n"), func(r *http.Request) {
+		r.Header.Set("If-Match", etagAfter)
+	})
+	if putWithRepETag.Code != http.StatusOK {
+		t.Fatalf("PUT If-Match with representation ETag failed: %d %s", putWithRepETag.Code, putWithRepETag.Body.String())
+	}
+
+	// 12. P2-6: Valid <=1 MiB note whose Go JSON escaping exceeds 4 MiB (e.g., 750 KiB
+	// of '&' -> ~4.5 MiB escaped JSON) succeeds cleanly on PUT and GET.
+	ampBody := strings.Repeat("&", 750*1024)
+	putAmp := ergoRequest(t, s, http.MethodPut, "http://localhost/api/notes/doc?realm=r&name=amps.md", "text/markdown", strings.NewReader(ampBody), func(r *http.Request) {
+		r.Header.Set("If-None-Match", "*")
+	})
+	if putAmp.Code != http.StatusCreated {
+		t.Fatalf("750 KiB '&' note PUT failed: status=%d body=%s", putAmp.Code, putAmp.Body.String())
+	}
+	getAmp := ergoRequest(t, s, http.MethodGet, "http://localhost/api/notes/doc?realm=r&name=amps.md", "", nil, nil)
+	if getAmp.Code != http.StatusOK {
+		t.Fatalf("750 KiB '&' note GET failed: status=%d", getAmp.Code)
+	}
+	var ampDoc proto.NoteDocument
+	if err := json.Unmarshal(getAmp.Body.Bytes(), &ampDoc); err != nil || ampDoc.Content != ampBody {
+		t.Fatalf("750 KiB '&' note roundtrip mismatch: err=%v len=%d", err, len(ampDoc.Content))
+	}
 }
 
 func TestNotesAPIRejectsSpoofedBrokerPath(t *testing.T) {

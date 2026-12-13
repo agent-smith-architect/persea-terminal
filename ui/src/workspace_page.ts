@@ -7478,6 +7478,7 @@ export class WorkspacePage {
     let treeBatchReadAfter: number | undefined;
     const sharedTreeBatchReadAfter = (): number => (treeBatchReadAfter ??= nextInventoryReadOrder());
     for (const { pane, parkedAt } of restoredPooledPanes) {
+      pane.controller?.setFontScopeContext(this.currentFontScopeContext());
       try {
         this.resumePooledPane(pane, parkedAt, sharedTreeBatchReadAfter);
       } catch {

@@ -19,7 +19,7 @@ import (
 
 const (
 	noteBrokerRPCTimeout  = 15 * time.Second
-	noteBrokerMaxResponse = 4 << 20
+	noteBrokerMaxResponse = proto.NoteMaxWirePayloadBytes
 )
 
 func (s *Server) noteRealms() []string {
@@ -124,17 +124,35 @@ func readNoteBrokerStream(ctx context.Context, s *Server, realm config.Realm, re
 	}
 }
 
-func parseETagSHA256(raw string) (string, bool) {
+func parseNoteETag(raw string) (string, bool) {
 	s := strings.TrimSpace(raw)
 	if s == "" {
 		return "", false
 	}
 	s = strings.TrimPrefix(s, "W/")
 	s = strings.Trim(s, `"`)
-	if !proto.ValidNoteSHA256(s) {
+	if !proto.ValidNoteETag(s) {
 		return "", false
 	}
 	return s, true
+}
+
+func parseETagSHA256(raw string) (string, bool) {
+	etag, ok := parseNoteETag(raw)
+	if !ok {
+		return "", false
+	}
+	return etag[:64], true
+}
+
+func noteDocResponseETag(doc *proto.NoteDocument) string {
+	if doc == nil {
+		return ""
+	}
+	if proto.ValidNoteETag(doc.ETag) {
+		return doc.ETag
+	}
+	return proto.NoteDocETag(doc.SHA256, doc.Title)
 }
 
 func writeNoteAPIError(w http.ResponseWriter, code string) {
@@ -242,16 +260,16 @@ func (s *Server) getNoteDoc(w http.ResponseWriter, r *http.Request) {
 		writeNoteAPIError(w, proto.FileErrorNotesDisabled)
 		return
 	}
-	expectedSHA := ""
+	expectedETag := ""
 	if inm := strings.TrimSpace(r.Header.Get("If-None-Match")); inm != "" {
-		if sha, valid := parseETagSHA256(inm); valid {
-			expectedSHA = sha
+		if etag, valid := parseNoteETag(inm); valid {
+			expectedETag = etag
 		}
 	}
 	raw, code := readNoteBrokerStream(r.Context(), s, realm, proto.Control{
 		Type:        proto.ControlNoteGet,
 		Name:        name,
-		ExpectedSHA: expectedSHA,
+		ExpectedSHA: expectedETag,
 	}, nil)
 	if code != "" {
 		writeNoteAPIError(w, code)
@@ -266,8 +284,9 @@ func (s *Server) getNoteDoc(w http.ResponseWriter, r *http.Request) {
 		writeNoteAPIError(w, proto.FileErrorIO)
 		return
 	}
-	if doc.SHA256 != "" {
-		w.Header().Set("ETag", `"`+doc.SHA256+`"`)
+	if etag := noteDocResponseETag(&doc); etag != "" {
+		doc.ETag = etag
+		w.Header().Set("ETag", `"`+etag+`"`)
 	}
 	if doc.NotModified {
 		w.WriteHeader(http.StatusNotModified)
@@ -378,8 +397,11 @@ func (s *Server) putNoteDoc(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(res)
 		return
 	}
-	if res.Document != nil && res.Document.SHA256 != "" {
-		w.Header().Set("ETag", `"`+res.Document.SHA256+`"`)
+	if res.Document != nil {
+		if etag := noteDocResponseETag(res.Document); etag != "" {
+			res.Document.ETag = etag
+			w.Header().Set("ETag", `"`+etag+`"`)
+		}
 	}
 	w.Header().Set("Content-Type", "application/json")
 	if mode == "create" {

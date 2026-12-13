@@ -266,3 +266,70 @@ func TestNoteAssetOrphanGCFailsClosedAndScansLargeNotes(t *testing.T) {
 		t.Fatal("expected unreferenced asset to be pruned once all notes are readable")
 	}
 }
+
+func TestNoteAssetPutNoteDefersOrphanGCAndRepairChecksQuota(t *testing.T) {
+	_, ns, now := setupTestNoteStore(t)
+
+	// P2-4: Upload an asset, let it become an orphan past the 7-day grace window,
+	// then restore its reference in a putNote() call whose daily prune cadence is
+	// due. Orphan GC MUST run AFTER putNote publishes so the asset survives!
+	png := makeTestPNG(t, 4, 4, color.RGBA{R: 10, G: 20, B: 30, A: 255})
+	uploaded, code := ns.putNoteAsset("image/png", png)
+	if code != "" || uploaded == nil {
+		t.Fatalf("upload failed: %q", code)
+	}
+	old := now.Add(-10 * 24 * time.Hour)
+	_ = os.Chtimes(uploaded.Path, old, old)
+
+	// First prune marks it first-seen-unused.
+	*now = now.Add(25 * time.Hour)
+	ns.mu.Lock()
+	ns.maybePruneLocked()
+	ns.mu.Unlock()
+
+	// Advance past 7-day grace + 24h prune cadence so the NEXT prune WOULD delete it.
+	*now = now.Add(9 * 24 * time.Hour)
+	// Now commit a note that re-references the asset!
+	putRes, pcode := ns.putNote("recovered.md", "create", "", []byte("Restored: ![img]("+uploaded.RelPath+")\n"))
+	if pcode != "" || putRes == nil || putRes.Document == nil {
+		t.Fatalf("putNote failed: %q", pcode)
+	}
+	if _, err := os.Stat(uploaded.Path); err != nil {
+		t.Fatalf("asset re-referenced by incoming putNote must NOT be pruned before publish: %v", err)
+	}
+
+	// P2-8: Repairing a smaller corrupt asset into a larger valid asset must
+	// enforce positive byte growth against NoteAssetMaxTotalBytes.
+	largePNG := append(append([]byte(nil), png...), bytes.Repeat([]byte{0x00}, 64*1024)...)
+	res2, code := ns.putNoteAsset("image/png", largePNG)
+	if code != "" || res2 == nil {
+		t.Fatalf("upload largePNG failed: %q", code)
+	}
+	// Corrupt res2 on disk by truncating it to 16 bytes.
+	if err := os.WriteFile(res2.Path, []byte("corrupt-16-bytes"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	// Plant a valid-named filler asset so total asset bytes are 1024 bytes below cap.
+	_, curAssetBytes, err := ns.assetUsageLocked()
+	if err != nil {
+		t.Fatal(err)
+	}
+	fillerName := "0123456789abcdef0123456789abcdef.png"
+	fillerPath := filepath.Join(ns.assetsDir, fillerName)
+	fillerSize := proto.NoteAssetMaxTotalBytes - curAssetBytes - 1024
+	if fillerSize > 0 {
+		f, ferr := os.OpenFile(fillerPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
+		if ferr != nil {
+			t.Fatal(ferr)
+		}
+		if err := f.Truncate(fillerSize); err != nil {
+			_ = f.Close()
+			t.Fatal(err)
+		}
+		_ = f.Close()
+		defer os.Remove(fillerPath)
+	}
+	if _, rcode := ns.putNoteAsset("image/png", largePNG); rcode != proto.FileErrorNoteQuota {
+		t.Fatalf("expected FileErrorNoteQuota when corrupt asset repair exceeds cap, got %q", rcode)
+	}
+}

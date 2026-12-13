@@ -47,6 +47,10 @@ FILE_UPLOAD_MAX_BYTES = 32 << 20
 DEFAULT_IMAGE_STAGING_ROOT = "/var/lib/persea-terminal-staging"
 DEFAULT_REVIEW_ROOT = "/var/lib/persea-terminal-reviews"
 DEFAULT_NOTES_ROOT = "/var/lib/persea-terminal-notes"
+# Matches proto.NoteMaxTitlesBytes in this release's broker binary so rollback
+# preflight can refuse a lossy downgrade when a live .titles.json exceeds an
+# older target release's bounded reader ceiling (128 KiB prior to v0.1.94).
+PERSEA_NOTES_TITLES_MAX_BYTES = 524288
 # Subtrees a staging root may never live under (or be); mirrors the Go
 # config's forbiddenImageStagingParents so a bad manifest fails at packaging
 # instead of at broker load.

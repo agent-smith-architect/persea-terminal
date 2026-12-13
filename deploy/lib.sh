@@ -68,6 +68,8 @@ PERSEA_EVIDENCE_ROOT=/var/lib/persea-terminal-deployments
 PERSEA_IMAGE_STAGING_ROOT_DEFAULT=/var/lib/persea-terminal-staging
 PERSEA_REVIEW_ROOT_DEFAULT=/var/lib/persea-terminal-reviews
 PERSEA_NOTES_ROOT_DEFAULT=/var/lib/persea-terminal-notes
+PERSEA_DURABLE_STORE_MARKER=.persea-durable-store
+PERSEA_DURABLE_ROOTS_FILE=.durable-storage-roots.json
 PERSEA_UNIT_ROOT=/etc/systemd/system
 PERSEA_PROBE_HELPER=libexec/probe-unix.py
 
@@ -330,6 +332,268 @@ if not root:
 if not root.startswith("/") or root == "/" or root.endswith("/"):
     raise SystemExit("invalid notes root")
 print(root)
+PY
+}
+
+# Stamps a root-owned marker inside every provisioned durable storage root
+# (Notes / Reviews parent dir, outside the 0700 realm leaves) so staging-overlap
+# checks remain protective even after older releases are pruned by retention.
+persea_mark_durable_storage_root() {
+  local root_dir=$1 kind=$2 marker tmp
+  marker="$root_dir/$PERSEA_DURABLE_STORE_MARKER"
+  [[ ! -L $marker ]] || persea_die "refusing symlinked durable store marker: $marker"
+  [[ ! -e $marker || -f $marker ]] || persea_die "unsafe durable store marker: $marker"
+  tmp="$root_dir/.tmp-durable-marker.$$"
+  printf '{"v":1,"kind":"%s"}\n' "$kind" >"$tmp"
+  if [[ $PERSEA_HERMETIC == 1 ]]; then
+    chmod 0644 "$tmp"
+  else
+    chown root:root "$tmp"
+    chmod 0644 "$tmp"
+  fi
+  mv -f -- "$tmp" "$marker"
+}
+
+# Records every known durable Notes/Reviews root (from existing registry,
+# retained releases — including legacy pre-v0.1.94 unmarked custom roots — and
+# the incoming release) into a deterministic root-owned 0600 ledger under
+# $install_root/.durable-storage-roots.json BEFORE release pruning runs, so
+# historical custom roots remain protected at any nesting depth forever.
+persea_record_durable_storage_roots() {
+  local install_root=$1
+  shift
+  python3 - "$install_root" "$PERSEA_DURABLE_ROOTS_FILE" "$PERSEA_ROOT_PREFIX" "$PERSEA_DURABLE_STORE_MARKER" "$PERSEA_HERMETIC" "$@" <<'PY' || persea_die 'failed to persist durable storage root inventory'
+import json, os, stat, sys
+from pathlib import Path
+
+install_root = Path(sys.argv[1])
+registry_path = install_root / sys.argv[2]
+root_prefix = sys.argv[3]
+marker_name = sys.argv[4]
+hermetic = sys.argv[5] == "1"
+extra_releases = [Path(p) for p in sys.argv[6:] if p]
+
+if os.path.lexists(registry_path):
+    st = os.lstat(registry_path)
+    if not stat.S_ISREG(st.st_mode):
+        raise SystemExit(f"refusing non-regular durable root inventory: {registry_path}")
+
+known: set[str] = set()
+if registry_path.is_file():
+    existing = json.loads(registry_path.read_text(encoding="utf-8"))
+    for item in existing.get("roots", []):
+        if isinstance(item, str) and item.startswith("/"):
+            known.add(os.path.normpath(item))
+
+release_dirs: list[Path] = []
+seen: set[str] = set()
+releases_parent = install_root / "releases"
+if releases_parent.is_dir():
+    for entry in sorted(releases_parent.iterdir()):
+        if entry.name.startswith(".") or entry.is_symlink() or not entry.is_dir():
+            continue
+        k = str(entry)
+        if k not in seen:
+            seen.add(k)
+            release_dirs.append(entry)
+for extra in extra_releases:
+    if extra.is_dir():
+        k = str(extra)
+        if k not in seen:
+            seen.add(k)
+            release_dirs.append(extra)
+
+for rel in release_dirs:
+    cfg_dir = rel / "config"
+    if not cfg_dir.is_dir():
+        continue
+    front_path = cfg_dir / "front.json"
+    if front_path.is_file():
+        front = json.loads(front_path.read_text(encoding="utf-8"))
+        for key in ("notes_root", "review_root"):
+            val = front.get(key)
+            if isinstance(val, str) and val.startswith("/"):
+                known.add(os.path.normpath(val))
+    for broker_path in sorted(cfg_dir.glob("broker-*.json")):
+        if not broker_path.is_file():
+            continue
+        bcfg = json.loads(broker_path.read_text(encoding="utf-8"))
+        for key in ("notes_dir", "review_dir"):
+            val = bcfg.get(key)
+            if isinstance(val, str) and val.startswith("/"):
+                parent = os.path.dirname(os.path.normpath(val))
+                if parent and parent != "/":
+                    known.add(parent)
+
+# Backfill markers on any existing historical durable root directory on disk.
+for raw_root in sorted(known):
+    host_dir = os.path.normpath(root_prefix + raw_root) if root_prefix else raw_root
+    try:
+        st = os.lstat(host_dir)
+    except OSError:
+        continue
+    if stat.S_ISDIR(st.st_mode) and not stat.S_ISLNK(st.st_mode):
+        marker = os.path.join(host_dir, marker_name)
+        if not os.path.lexists(marker):
+            tmp_m = os.path.join(host_dir, f".tmp-durable-marker.{os.getpid()}")
+            try:
+                with open(tmp_m, "w", encoding="utf-8") as fh:
+                    fh.write('{"v":1,"kind":"backfilled"}\n')
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                os.chmod(tmp_m, 0o644)
+                if not hermetic:
+                    os.chown(tmp_m, 0, 0)
+                os.replace(tmp_m, marker)
+            finally:
+                if os.path.lexists(tmp_m):
+                    os.unlink(tmp_m)
+
+if not known:
+    raise SystemExit(0)
+
+payload = json.dumps({"v": 1, "roots": sorted(known)}, separators=(",", ":")) + "\n"
+if registry_path.is_file():
+    cur_st = os.lstat(registry_path)
+    if stat.S_IMODE(cur_st.st_mode) == 0o600 and registry_path.read_text(encoding="utf-8") == payload:
+        raise SystemExit(0)
+tmp = install_root / f".tmp-durable-roots.{os.getpid()}"
+try:
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(payload)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.chmod(tmp, 0o600)
+    if not hermetic:
+        os.chown(tmp, 0, 0)
+    os.replace(tmp, registry_path)
+    dir_fd = os.open(install_root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(dir_fd)
+    finally:
+        os.close(dir_fd)
+finally:
+    if os.path.lexists(tmp):
+        os.unlink(tmp)
+PY
+}
+
+# Ensures a candidate staging_root (already persea_path-prefixed) does not
+# overlap the default, ANY retained release's preserved Notes/Reviews roots,
+# ANY historically persisted root in .durable-storage-roots.json (depth-free,
+# survives release pruning & legacy upgrades), OR ANY .persea-durable-store
+# marker on disk. Called before provisioning staging in install.sh and before
+# removing staging in uninstall.sh.
+persea_assert_staging_no_preserved_overlap() {
+  local staging_root=$1 install_root=$2
+  shift 2
+  python3 - "$staging_root" "$PERSEA_ROOT_PREFIX" "$PERSEA_REVIEW_ROOT_DEFAULT" "$PERSEA_NOTES_ROOT_DEFAULT" "$PERSEA_DURABLE_STORE_MARKER" "$PERSEA_DURABLE_ROOTS_FILE" "$install_root" "$@" <<'PY' || persea_die 'staging_root overlaps preserved notes or review storage'
+import json, os, stat, sys
+from pathlib import Path
+
+staging_root = os.path.normpath(sys.argv[1])
+root_prefix = sys.argv[2]
+default_review = sys.argv[3]
+default_notes = sys.argv[4]
+marker_name = sys.argv[5]
+registry_name = sys.argv[6]
+install_root = Path(sys.argv[7])
+extra_releases = [Path(p) for p in sys.argv[8:] if p]
+
+def prefixed(raw: str) -> str:
+    if not root_prefix:
+        return os.path.normpath(raw)
+    return os.path.normpath(root_prefix + raw)
+
+def overlap(a: str, b: str) -> bool:
+    a, b = os.path.normpath(a), os.path.normpath(b)
+    return a == b or a.startswith(b + "/") or b.startswith(a + "/")
+
+protected: list[tuple[str, str]] = [
+    (prefixed(default_review), "default review_root"),
+    (prefixed(default_notes), "default notes_root"),
+]
+
+registry_path = install_root / registry_name
+if os.path.lexists(registry_path):
+    reg_st = os.lstat(registry_path)
+    if not stat.S_ISREG(reg_st.st_mode):
+        raise SystemExit(f"unsafe non-regular durable root inventory: {registry_path}")
+    reg = json.loads(registry_path.read_text(encoding="utf-8"))
+    for item in reg.get("roots", []):
+        if isinstance(item, str) and item.startswith("/"):
+            protected.append((prefixed(item), f"persisted durable root {item}"))
+
+release_dirs: list[Path] = []
+seen_dirs: set[str] = set()
+releases_parent = install_root / "releases"
+if releases_parent.is_dir():
+    for entry in sorted(releases_parent.iterdir()):
+        if entry.name.startswith(".") or entry.is_symlink() or not entry.is_dir():
+            continue
+        key = str(entry)
+        if key not in seen_dirs:
+            seen_dirs.add(key)
+            release_dirs.append(entry)
+for extra in extra_releases:
+    if extra.is_dir():
+        key = str(extra)
+        if key not in seen_dirs:
+            seen_dirs.add(key)
+            release_dirs.append(extra)
+
+for rel in release_dirs:
+    cfg_dir = rel / "config"
+    if not cfg_dir.is_dir():
+        continue
+    front_path = cfg_dir / "front.json"
+    if front_path.is_file():
+        front = json.loads(front_path.read_text(encoding="utf-8"))
+        for key in ("notes_root", "review_root"):
+            val = front.get(key)
+            if isinstance(val, str) and val.startswith("/"):
+                protected.append((prefixed(val), f"{rel.name} front.{key}"))
+    for broker_path in sorted(cfg_dir.glob("broker-*.json")):
+        if not broker_path.is_file():
+            continue
+        bcfg = json.loads(broker_path.read_text(encoding="utf-8"))
+        for key in ("notes_dir", "review_dir"):
+            val = bcfg.get(key)
+            if isinstance(val, str) and val.startswith("/"):
+                leaf = prefixed(val)
+                protected.append((leaf, f"{rel.name} {broker_path.name}.{key}"))
+                parent = os.path.dirname(leaf)
+                if parent and parent != "/":
+                    protected.append((parent, f"{rel.name} {broker_path.name}.{key} root"))
+
+real_staging = os.path.realpath(staging_root)
+for prot, label in protected:
+    real_prot = os.path.realpath(prot)
+    if overlap(staging_root, prot) or overlap(real_staging, real_prot) or overlap(staging_root, real_prot) or overlap(real_staging, prot):
+        raise SystemExit(f"staging_root {staging_root} ({real_staging}) overlaps preserved {label}: {prot} ({real_prot})")
+
+# Belt-and-suspenders durable-marker check on ancestors and full real subtree.
+for candidate in (staging_root, real_staging):
+    cursor = candidate
+    while True:
+        marker_path = os.path.join(cursor, marker_name)
+        if os.path.lexists(marker_path):
+            raise SystemExit(f"staging_root {staging_root} overlaps durable store marker {marker_path}")
+        if cursor == "/":
+            break
+        parent = os.path.dirname(cursor)
+        if parent == cursor:
+            break
+        cursor = parent
+    try:
+        st = os.lstat(candidate)
+    except OSError:
+        continue
+    if stat.S_ISDIR(st.st_mode) and not stat.S_ISLNK(st.st_mode):
+        for dirpath, _dirnames, filenames in os.walk(candidate, followlinks=False):
+            if marker_name in filenames:
+                raise SystemExit(f"staging_root {staging_root} contains durable store marker {os.path.join(dirpath, marker_name)}")
 PY
 }
 
