@@ -184,7 +184,7 @@ trusted **Open workspace** click.
   to activate a pane directly, `S` or `Shift+←`/`→` to swap adjacent panes, `U`
   to undo the last layout change, `R` to toggle **Reader split** on the focused
   pane, `Z` to toggle maximize on the focused pill, `W` to open the workspace
-  switcher, and `Escape` to return focus to the designated pane.
+  switcher, `N` to toggle the **Notes** drawer (when enabled on a realm), and `Escape` to return focus to the designated pane.
 - **Sibling-live switcher safety:** inside a workspace pane's session switcher,
   sessions already live in another pane are marked **In pane**; clicking one
   focuses that sibling pane instead of displacing its control lease, while

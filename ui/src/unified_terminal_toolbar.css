@@ -589,6 +589,7 @@ button[data-copy-state="failed"] {
     }
     .persea-unified-toolbar button.persea-unified-fit-hint { display: none; }
     .persea-unified-toolbar button.persea-unified-files { display: none; }
+    .persea-unified-toolbar button.persea-unified-notes { display: none; }
     .persea-unified-toolbar button.persea-unified-quick-shell { display: none; }
     .persea-unified-toolbar > .persea-unified-toolbar__controls > .persea-unified-geometry:not(.persea-unified-geometry--phone) {
       display: none;

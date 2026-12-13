@@ -77,6 +77,8 @@ import { nextInventoryReadOrder } from "./inventory_read_order";
 import { readDocumentCapabilities } from "./capabilities";
 import { UsageGaugeWidget } from "./usage_gauge";
 import { FilePreviewDrawer, type DrawerSide } from "./file_preview_drawer";
+import type { ReviewComposerBridge } from "./file_review_notes";
+import { NotesDrawer } from "./notes_drawer";
 import { QuickShellDrawer, type QuickShellPromotedEvent, type QuickShellStateChange } from "./quick_shell_drawer";
 import { WorkspaceDashboardOverlay } from "./workspace_dashboard_overlay";
 import { extractEphemeralTargetsFromInventory, type EphemeralTarget } from "./quick_shell_client";
@@ -1060,8 +1062,11 @@ export class WorkspacePage {
   private filePreviewUrl?: string;
   private fileBrowserRealms: readonly string[] = Object.freeze([]);
   private reviewRealms: readonly string[] = Object.freeze([]);
+  private noteRealms: readonly string[] = Object.freeze([]);
   private fileDrawer?: FilePreviewDrawer;
   private filesButton?: HTMLButtonElement;
+  private notesDrawer?: NotesDrawer;
+  private notesButton?: HTMLButtonElement;
   private quickShellDrawer?: QuickShellDrawer;
   private quickShellButton?: HTMLButtonElement;
   private quickShellDot?: HTMLSpanElement;
@@ -1163,6 +1168,7 @@ export class WorkspacePage {
     this.filePreviewUrl = caps.filePreviewUrl;
     this.fileBrowserRealms = caps.fileBrowserRealms;
     this.reviewRealms = caps.reviewRealms;
+    this.noteRealms = caps.noteRealms;
   }
 
   private isScratch(): boolean {
@@ -1201,6 +1207,7 @@ export class WorkspacePage {
   private chromeOwnsFocus(): boolean {
     if (this.editing || this.savingAs || this.switcherOpen) return true;
     if (this.fileDrawer?.containsFocus()) return true;
+    if (this.notesDrawer?.containsFocus()) return true;
     if (this.quickShellDrawer?.containsFocus()) return true;
     const active = this.win.document.activeElement;
     if (!(active instanceof HTMLElement)) return false;
@@ -1594,8 +1601,11 @@ export class WorkspacePage {
           this.record = created;
           if (scratchId) {
             void this.quickShellDrawer?.migrateWorkspaceScope(`scratch:${scratchId}`, `ws:${created.workspaceId}`);
+            this.notesDrawer?.migrateWorkspaceScope(`scratch:${scratchId}`, `ws:${created.workspaceId}`);
           } else {
-            this.quickShellDrawer?.setWorkspaceScope(this.currentQuickShellScope());
+            const nextScope = this.currentQuickShellScope();
+            this.quickShellDrawer?.setWorkspaceScope(nextScope);
+            this.notesDrawer?.setWorkspaceScope(nextScope);
           }
           this.workspaceName = created.name;
           this.upsertWorkspaceRecord(created);
@@ -1815,6 +1825,15 @@ export class WorkspacePage {
         filesBtn.addEventListener("click", () => { this.closeDashboardOverlay(false); this.toggleFileDrawer(); });
         this.filesButton = filesBtn;
         trailing.push(filesBtn);
+      }
+      if (this.noteRealms.length > 0) {
+        const notesBtn = element("button", "ws-workspace-notes", "Notes");
+        notesBtn.type = "button";
+        notesBtn.setAttribute("aria-pressed", String(this.notesDrawer?.isOpen === true));
+        notesBtn.title = "Open Notes drawer (Alt+Shift+F6, then N)";
+        notesBtn.addEventListener("click", () => { this.closeDashboardOverlay(false); this.toggleNotesDrawer(); });
+        this.notesButton = notesBtn;
+        trailing.push(notesBtn);
       }
       if (readDocumentCapabilities(this.win.document).usageGauge) {
         this.usageGauge?.dispose();
@@ -2175,7 +2194,8 @@ export class WorkspacePage {
     const target = event.target;
     if (target instanceof HTMLElement) {
       const isXtermInput = target.classList.contains("xterm-helper-textarea");
-      if (!isXtermInput && (target.matches("input, textarea, select") || target.isContentEditable)) return;
+      const isNotesEditor = target.classList.contains("persea-notes__editor");
+      if (!isXtermInput && !isNotesEditor && (target.matches("input, textarea, select") || target.isContentEditable)) return;
       if (target.closest('[data-select-mode="true"]')) return;
     }
     event.preventDefault();
@@ -2227,6 +2247,12 @@ export class WorkspacePage {
     if ((event.key === "t" || event.key === "T") && this.quickShellTargets.length > 0) {
       event.preventDefault();
       void this.toggleQuickShellFromShortcut();
+      return;
+    }
+    if ((event.key === "n" || event.key === "N") && this.noteRealms.length > 0) {
+      event.preventDefault();
+      this.closeDashboardOverlay(false);
+      this.toggleNotesDrawer();
       return;
     }
     if ((event.key === "d" || event.key === "D") && this.dashboardButton) {
@@ -2321,6 +2347,15 @@ export class WorkspacePage {
       this.pickerOverlayOpen = false;
       this.syncPanePickerVisibility();
       void this.toggleQuickShellFromShortcut();
+      return;
+    }
+    if ((event.key === "n" || event.key === "N") && this.noteRealms.length > 0) {
+      event.preventDefault();
+      event.stopPropagation();
+      this.pickerOverlayOpen = false;
+      this.syncPanePickerVisibility();
+      this.closeDashboardOverlay(false);
+      this.toggleNotesDrawer();
       return;
     }
     if ((event.key === "d" || event.key === "D") && this.dashboardButton) {
@@ -4006,6 +4041,7 @@ export class WorkspacePage {
     this.win.document.title = `${target.name} · Persea Terminal`;
     this.updateWorkspaceLocation(target.name, "push");
     this.quickShellDrawer?.setWorkspaceScope(this.currentQuickShellScope());
+    this.notesDrawer?.setWorkspaceScope(this.currentQuickShellScope());
     const nextFontContext = this.currentFontScopeContext();
     for (const { pane } of activeMatches) {
       pane.controller?.setFontScopeContext(nextFontContext);
@@ -4168,6 +4204,7 @@ export class WorkspacePage {
     this.scratchId = nextScratchId;
     this.workspaceName = "Scratch workspace";
     this.quickShellDrawer?.setWorkspaceScope(this.currentQuickShellScope());
+    this.notesDrawer?.setWorkspaceScope(this.currentQuickShellScope());
     if (surviving) {
       activePane.controller?.setFontScopeContext(this.currentFontScopeContext(), { carry: true });
     }
@@ -4308,6 +4345,7 @@ export class WorkspacePage {
       this.scratchId = undefined;
       this.record = created;
       void this.quickShellDrawer?.migrateWorkspaceScope(`scratch:${scratchId}`, `ws:${created.workspaceId}`);
+      this.notesDrawer?.migrateWorkspaceScope(`scratch:${scratchId}`, `ws:${created.workspaceId}`);
       for (const pane of this.panes.values()) {
         pane.controller?.setFontScopeContext(promotedFontContext, { carry: true });
       }
@@ -6062,6 +6100,7 @@ export class WorkspacePage {
         pane.controller?.setFontScopeContext(newFontContext, { carry: true });
       }
       void this.quickShellDrawer?.migrateWorkspaceScope(`ws:${record.workspaceId}`, `ws:${created.workspaceId}`);
+      this.notesDrawer?.migrateWorkspaceScope(`ws:${record.workspaceId}`, `ws:${created.workspaceId}`);
       this.workspaceName = created.name;
       this.upsertWorkspaceRecord(created);
       this.ensureSaveQueue(created);
@@ -7845,14 +7884,75 @@ export class WorkspacePage {
     }
   }
 
+  private buildWorkspaceComposerBridge(
+    getDrawer: () => Readonly<{ isCoveringViewport(): boolean; close(): void }> | undefined,
+  ): ReviewComposerBridge {
+    const targetIdForPane = (paneKey: string, pane: PaneRuntime): string | undefined => {
+      const incarnation = pane.identity?.incarnationKey ?? pane.committedIncarnation;
+      if (!incarnation) return undefined;
+      return `${paneKey}\0${incarnation}`;
+    };
+    return Object.freeze({
+      listTargets: () => {
+        const out: Array<Readonly<{ id: string; label: string; realm?: string }>> = [];
+        for (const [paneKey, pane] of this.panes) {
+          if (!pane.controller || pane.controller.state().disposed) continue;
+          if (pane.controller.capabilityMode() !== "control") continue;
+          const id = targetIdForPane(paneKey, pane);
+          if (!id) continue;
+          const realm = pane.identity?.selector.realm ?? pane.leaf.session.realm;
+          const name = pane.leaf.aliasHint || pane.identity?.selector.name || pane.leaf.session.name || paneKey;
+          const label = realm ? `${name} (${realm})` : name;
+          out.push(Object.freeze({ id, label, ...(realm ? { realm } : {}) }));
+        }
+        return Object.freeze(out);
+      },
+      getDefaultTargetId: () => {
+        if (this.designated) {
+          const p = this.panes.get(this.designated);
+          if (p?.controller && !p.controller.state().disposed && p.controller.capabilityMode() === "control") {
+            return targetIdForPane(this.designated, p);
+          }
+        }
+        return undefined;
+      },
+      insertIntoComposer: (text: string, targetId?: string) => {
+        if (!targetId) return "unavailable";
+        const sep = targetId.indexOf("\0");
+        if (sep <= 0) return "unavailable";
+        const paneKey = targetId.slice(0, sep);
+        const expectedIncarnation = targetId.slice(sep + 1);
+        const pane = this.panes.get(paneKey);
+        if (!pane?.controller || pane.controller.state().disposed || pane.controller.capabilityMode() !== "control") {
+          return "unavailable";
+        }
+        const actualIncarnation = pane.identity?.incarnationKey ?? pane.committedIncarnation;
+        if (!actualIncarnation || actualIncarnation !== expectedIncarnation) {
+          return "unavailable";
+        }
+        const drawer = getDrawer();
+        const covering = drawer?.isCoveringViewport() ?? false;
+        return pane.controller.stageComposerText(text, {
+          focus: true,
+          beforeFocus: () => {
+            if (covering) drawer?.close();
+            if (this.view?.zoomedKey() && this.view.zoomedKey() !== paneKey) {
+              this.setWorkspaceZoom(paneKey);
+            }
+            if (this.designated !== paneKey) {
+              this.designated = paneKey;
+              this.applyFocusMarks();
+              this.renderPanePicker();
+            }
+          },
+        });
+      },
+    });
+  }
+
   private ensureFileDrawer(): FilePreviewDrawer | undefined {
     if (this.torndown || this.fileBrowserRealms.length === 0) return undefined;
     if (!this.fileDrawer) {
-      const targetIdForPane = (paneKey: string, pane: PaneRuntime): string | undefined => {
-        const incarnation = pane.identity?.incarnationKey ?? pane.committedIncarnation;
-        if (!incarnation) return undefined;
-        return `${paneKey}\0${incarnation}`;
-      };
       this.fileDrawer = new FilePreviewDrawer({
         realms: this.fileBrowserRealms,
         reviewRealms: this.reviewRealms,
@@ -7861,64 +7961,28 @@ export class WorkspacePage {
         onOpenChange: (open) => {
           this.filesButton?.setAttribute("aria-pressed", String(open));
         },
-        composerBridge: Object.freeze({
-          listTargets: () => {
-            const out: Array<Readonly<{ id: string; label: string; realm?: string }>> = [];
-            for (const [paneKey, pane] of this.panes) {
-              if (!pane.controller || pane.controller.state().disposed) continue;
-              if (pane.controller.capabilityMode() !== "control") continue;
-              const id = targetIdForPane(paneKey, pane);
-              if (!id) continue;
-              const realm = pane.identity?.selector.realm ?? pane.leaf.session.realm;
-              const name = pane.leaf.aliasHint || pane.identity?.selector.name || pane.leaf.session.name || paneKey;
-              const label = realm ? `${name} (${realm})` : name;
-              out.push(Object.freeze({ id, label, ...(realm ? { realm } : {}) }));
-            }
-            return Object.freeze(out);
-          },
-          getDefaultTargetId: () => {
-            if (this.designated) {
-              const p = this.panes.get(this.designated);
-              if (p?.controller && !p.controller.state().disposed && p.controller.capabilityMode() === "control") {
-                return targetIdForPane(this.designated, p);
-              }
-            }
-            return undefined;
-          },
-          insertIntoComposer: (text: string, targetId?: string) => {
-            if (!targetId) return "unavailable";
-            const sep = targetId.indexOf("\0");
-            if (sep <= 0) return "unavailable";
-            const paneKey = targetId.slice(0, sep);
-            const expectedIncarnation = targetId.slice(sep + 1);
-            const pane = this.panes.get(paneKey);
-            if (!pane?.controller || pane.controller.state().disposed || pane.controller.capabilityMode() !== "control") {
-              return "unavailable";
-            }
-            const actualIncarnation = pane.identity?.incarnationKey ?? pane.committedIncarnation;
-            if (!actualIncarnation || actualIncarnation !== expectedIncarnation) {
-              return "unavailable";
-            }
-            const covering = this.fileDrawer?.isCoveringViewport() ?? false;
-            return pane.controller.stageComposerText(text, {
-              focus: true,
-              beforeFocus: () => {
-                if (covering) this.fileDrawer?.close();
-                if (this.view?.zoomedKey() && this.view.zoomedKey() !== paneKey) {
-                  this.setWorkspaceZoom(paneKey);
-                }
-                if (this.designated !== paneKey) {
-                  this.designated = paneKey;
-                  this.applyFocusMarks();
-                  this.renderPanePicker();
-                }
-              },
-            });
-          },
-        }),
+        composerBridge: this.buildWorkspaceComposerBridge(() => this.fileDrawer),
       });
     }
     return this.fileDrawer;
+  }
+
+  private ensureNotesDrawer(): NotesDrawer | undefined {
+    if (this.torndown || this.noteRealms.length === 0) return undefined;
+    if (!this.notesDrawer) {
+      this.notesDrawer = new NotesDrawer({
+        realms: this.noteRealms,
+        win: this.win,
+        initialScope: this.currentQuickShellScope(),
+        topAnchor: () => this.root.querySelector<HTMLElement>(".ws-workspace-header"),
+        onOpenChange: (open) => {
+          this.notesButton?.setAttribute("aria-pressed", String(open));
+        },
+        onToast: (message) => this.showQuickShellToast(message),
+        composerBridge: this.buildWorkspaceComposerBridge(() => this.notesDrawer),
+      });
+    }
+    return this.notesDrawer;
   }
 
   private activePaneForSplit(): PaneRuntime | undefined {
@@ -8015,6 +8079,14 @@ export class WorkspacePage {
 
   private toggleFileDrawer(): void {
     const drawer = this.ensureFileDrawer();
+    if (!drawer) return;
+    const activePane = this.designated ? this.panes.get(this.designated) : undefined;
+    const activeRealm = activePane?.identity?.selector.realm ?? activePane?.leaf.session.realm;
+    drawer.toggle(activeRealm);
+  }
+
+  private toggleNotesDrawer(): void {
+    const drawer = this.ensureNotesDrawer();
     if (!drawer) return;
     const activePane = this.designated ? this.panes.get(this.designated) : undefined;
     const activeRealm = activePane?.identity?.selector.realm ?? activePane?.leaf.session.realm;
@@ -8137,6 +8209,9 @@ export class WorkspacePage {
     this.fileDrawer?.dispose();
     this.fileDrawer = undefined;
     this.filesButton = undefined;
+    this.notesDrawer?.dispose();
+    this.notesDrawer = undefined;
+    this.notesButton = undefined;
     this.quickShellDrawer?.dispose();
     this.quickShellDrawer = undefined;
     this.quickShellButton = undefined;
