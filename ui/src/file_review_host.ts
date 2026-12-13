@@ -623,7 +623,7 @@ export function formatAgentHandoffMarkdown(
     }
     sections.push(lines.join("\n"));
   }
-  return `${header.join("\n")}\n\nReview notes for ${safeCodeSpan(filePath)}:\n\n${sections.join("\n\n")}`;
+  return `${header.join("\n")}\n\nReview comments for ${safeCodeSpan(filePath)}:\n\n${sections.join("\n\n")}`;
 }
 
 // Keep reference used for backward compatibility exports if needed.

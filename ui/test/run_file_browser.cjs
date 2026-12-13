@@ -1056,8 +1056,8 @@ async function main() {
       await drawer.locator(".persea-fb__inline-dock .persea-fb__inline-suggest-input").fill("for implementation details");
       await drawer.locator(".persea-fb__inline-dock .persea-fb__inline-save").click();
 
-      // Badge reads Notes (1) and CSS Custom Highlight API registered the range without mutating DOM.
-      await page.waitForFunction(() => document.querySelector(".persea-file-drawer .persea-fb__notes-toggle-btn")?.textContent === "Notes (1)");
+      // Badge reads Comments (1) and CSS Custom Highlight API registered the range without mutating DOM.
+      await page.waitForFunction(() => document.querySelector(".persea-file-drawer .persea-fb__notes-toggle-btn")?.textContent === "Comments (1)");
       const highlightCheck = await page.evaluate(() => ({
         supported: Boolean(window.CSS && CSS.highlights),
         hasHighlight: Boolean(window.CSS && CSS.highlights && (CSS.highlights.has("persea-review-note") || CSS.highlights.has("persea-review-note-active"))),
@@ -1080,16 +1080,16 @@ async function main() {
       await drawer.locator(".persea-fb__inline-dock .persea-fb__inline-comment-input").waitFor({ state: "visible" });
       await drawer.locator(".persea-fb__inline-dock .persea-fb__inline-comment-input").fill("Tighten this intro block.");
       await drawer.locator(".persea-fb__inline-dock .persea-fb__inline-save").click();
-      await page.waitForFunction(() => document.querySelector(".persea-file-drawer .persea-fb__notes-toggle-btn")?.textContent === "Notes (2)");
+      await page.waitForFunction(() => document.querySelector(".persea-file-drawer .persea-fb__notes-toggle-btn")?.textContent === "Comments (2)");
 
-      // Open Notes (2) overview drawer -> Insert into Composer populates Composer draft without sending any PTY bytes!
+      // Open Comments (2) overview drawer -> Insert into Composer populates Composer draft without sending any PTY bytes!
       await drawer.locator(".persea-fb__notes-toggle-btn").click();
       await drawer.locator(".persea-fb__review-tray").waitFor({ state: "visible" });
       const beforeInputs = (await snap()).attachments.at(-1).inputs.length;
       await drawer.locator(".persea-fb__review-insert").click();
       await page.locator('.persea-unified-composer-dock[data-composer="open"] textarea').waitFor({ state: "visible" });
       const draftVal = await page.locator('.persea-unified-composer-dock[data-composer="open"] textarea').inputValue();
-      assert.ok(draftVal.includes("Review notes for `/srv/repo/README.md`:"), `missing header in composer draft: ${draftVal}`);
+      assert.ok(draftVal.includes("Review comments for `/srv/repo/README.md`:"), `missing header in composer draft: ${draftVal}`);
       assert.ok(draftVal.includes("{~~for details~>for implementation details~~}"), `missing suggested edit in composer draft: ${draftVal}`);
       assert.ok(draftVal.includes("Make this link text more specific."), "missing first comment in composer draft");
       assert.ok(draftVal.includes("`L2-L3`") && draftVal.includes("Tighten this intro block."), `missing L2-L3 line-range note in composer draft: ${draftVal}`);
@@ -1100,7 +1100,7 @@ async function main() {
       // Standalone `/file` page persists the same notes from localStorage, hides Clear after insert, and exposes Copy review Markdown.
       await page.goto(`${fixture.origin}/file?realm=local&path=%2Fsrv%2Frepo%2FREADME.md`);
       await page.locator(".persea-fb__notes-toggle-btn").waitFor({ state: "visible" });
-      assert.equal(await page.locator(".persea-fb__notes-toggle-btn").textContent(), "Notes (2)");
+      assert.equal(await page.locator(".persea-fb__notes-toggle-btn").textContent(), "Comments (2)");
       await page.locator(".persea-fb__notes-toggle-btn").click();
       assert.equal(await page.locator(".persea-fb__review-insert").isHidden(), true, "standalone /file must not show Insert into Composer");
       assert.equal(await page.locator(".persea-fb__review-clear-after").isHidden(), true, "standalone /file must hide Clear after insert");
@@ -1387,9 +1387,9 @@ async function main() {
       await page.locator(".persea-fb__inline-comment-input").fill("Bump default count");
       await page.locator(".persea-fb__inline-save").click();
 
-      // Inline marker & Notes (1) badge appear.
+      // Inline marker & Comments (1) badge appear.
       await page.locator(".persea-fb__inline-marker").waitFor({ state: "visible" });
-      await page.waitForFunction(() => document.querySelector(".persea-fb__notes-toggle-btn")?.textContent === "Notes (1)");
+      await page.waitForFunction(() => document.querySelector(".persea-fb__notes-toggle-btn")?.textContent === "Comments (1)");
 
       // Click inline marker -> anchored thread popover opens with red/green diff & reply box.
       await page.locator(".persea-fb__inline-marker").first().click();

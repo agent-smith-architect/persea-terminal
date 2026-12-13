@@ -2,8 +2,14 @@ export const TERMINAL_FONT_STORAGE_KEY = "persea-terminal.font.sessions.v1";
 export const WORKSPACE_FONT_STORAGE_KEY = "persea-terminal.font.workspaces.v1";
 export const SCRATCH_FONT_STORAGE_KEY = "persea-terminal.font.scratch.v1";
 export const QUICK_SHELL_FONT_STORAGE_KEY = "persea-terminal.font.quickshell.v1";
+export const TERMINAL_COMPOSER_HEIGHT_STORAGE_KEY = "persea-terminal.composer-height.sessions.v1";
+export const WORKSPACE_COMPOSER_HEIGHT_STORAGE_KEY = "persea-terminal.composer-height.workspaces.v1";
+export const SCRATCH_COMPOSER_HEIGHT_STORAGE_KEY = "persea-terminal.composer-height.scratch.v1";
+export const QUICK_SHELL_COMPOSER_HEIGHT_STORAGE_KEY = "persea-terminal.composer-height.quickshell.v1";
 export const MIN_TERMINAL_FONT_PX = 9;
 export const MAX_TERMINAL_FONT_PX = 24;
+export const MIN_COMPOSER_HEIGHT_PERCENT = 10;
+export const MAX_COMPOSER_HEIGHT_PERCENT = 70;
 export const MAX_TERMINAL_FONT_OVERRIDES = 128;
 export const MAX_WORKSPACE_FONT_OVERRIDES = 256;
 export const MAX_SCRATCH_FONT_OVERRIDES = 64;
@@ -29,9 +35,16 @@ export type ResolvedTerminalFont =
   | Readonly<{ kind: "fit"; fit: TerminalFontFit }>
   | Readonly<{ kind: "px"; px: number }>;
 
+export type ComposerHeightSize = "compact" | "expanded";
+
+export type ComposerHeightOverride = Readonly<{
+  size: ComposerHeightSize;
+  percent: number;
+}>;
+
 type StorageLike = Pick<Storage, "getItem" | "setItem">;
 type StoredFontValue = "auto" | "fit-width" | "fit-height" | number;
-type StoredEntry = readonly [scope: string, value: StoredFontValue];
+type StoredComposerHeightValue = Readonly<{ size: ComposerHeightSize; percent: number }>;
 
 type StorageBucket = Readonly<{
   key: string;
@@ -39,28 +52,57 @@ type StorageBucket = Readonly<{
   kind: "local" | "session";
 }>;
 
-const STANDALONE_BUCKET: StorageBucket = Object.freeze({
-  key: TERMINAL_FONT_STORAGE_KEY,
-  maxEntries: MAX_TERMINAL_FONT_OVERRIDES,
-  kind: "local",
+type BucketSet = Readonly<{
+  standalone: StorageBucket;
+  workspace: StorageBucket;
+  scratch: StorageBucket;
+  quickShell: StorageBucket;
+}>;
+
+const FONT_BUCKETS: BucketSet = Object.freeze({
+  standalone: Object.freeze({
+    key: TERMINAL_FONT_STORAGE_KEY,
+    maxEntries: MAX_TERMINAL_FONT_OVERRIDES,
+    kind: "local",
+  }),
+  workspace: Object.freeze({
+    key: WORKSPACE_FONT_STORAGE_KEY,
+    maxEntries: MAX_WORKSPACE_FONT_OVERRIDES,
+    kind: "local",
+  }),
+  scratch: Object.freeze({
+    key: SCRATCH_FONT_STORAGE_KEY,
+    maxEntries: MAX_SCRATCH_FONT_OVERRIDES,
+    kind: "session",
+  }),
+  quickShell: Object.freeze({
+    key: QUICK_SHELL_FONT_STORAGE_KEY,
+    maxEntries: MAX_QUICK_SHELL_FONT_OVERRIDES,
+    kind: "local",
+  }),
 });
 
-const WORKSPACE_BUCKET: StorageBucket = Object.freeze({
-  key: WORKSPACE_FONT_STORAGE_KEY,
-  maxEntries: MAX_WORKSPACE_FONT_OVERRIDES,
-  kind: "local",
-});
-
-const SCRATCH_BUCKET: StorageBucket = Object.freeze({
-  key: SCRATCH_FONT_STORAGE_KEY,
-  maxEntries: MAX_SCRATCH_FONT_OVERRIDES,
-  kind: "session",
-});
-
-const QUICK_SHELL_BUCKET: StorageBucket = Object.freeze({
-  key: QUICK_SHELL_FONT_STORAGE_KEY,
-  maxEntries: MAX_QUICK_SHELL_FONT_OVERRIDES,
-  kind: "local",
+const COMPOSER_HEIGHT_BUCKETS: BucketSet = Object.freeze({
+  standalone: Object.freeze({
+    key: TERMINAL_COMPOSER_HEIGHT_STORAGE_KEY,
+    maxEntries: MAX_TERMINAL_FONT_OVERRIDES,
+    kind: "local",
+  }),
+  workspace: Object.freeze({
+    key: WORKSPACE_COMPOSER_HEIGHT_STORAGE_KEY,
+    maxEntries: MAX_WORKSPACE_FONT_OVERRIDES,
+    kind: "local",
+  }),
+  scratch: Object.freeze({
+    key: SCRATCH_COMPOSER_HEIGHT_STORAGE_KEY,
+    maxEntries: MAX_SCRATCH_FONT_OVERRIDES,
+    kind: "session",
+  }),
+  quickShell: Object.freeze({
+    key: QUICK_SHELL_COMPOSER_HEIGHT_STORAGE_KEY,
+    maxEntries: MAX_QUICK_SHELL_FONT_OVERRIDES,
+    kind: "local",
+  }),
 });
 
 function validScope(scope: unknown): scope is string {
@@ -92,14 +134,14 @@ function isTabEphemeralContext(context: string): boolean {
     || context.startsWith(EPHEMERAL_CONTEXT_PREFIX);
 }
 
-function bucketForContext(context: string | undefined): StorageBucket {
-  if (context === undefined) return STANDALONE_BUCKET;
-  if (context === QUICK_SHELL_FONT_CONTEXT) return QUICK_SHELL_BUCKET;
-  return isTabEphemeralContext(context) ? SCRATCH_BUCKET : WORKSPACE_BUCKET;
+function bucketForContext(buckets: BucketSet, context: string | undefined): StorageBucket {
+  if (context === undefined) return buckets.standalone;
+  if (context === QUICK_SHELL_FONT_CONTEXT) return buckets.quickShell;
+  return isTabEphemeralContext(context) ? buckets.scratch : buckets.workspace;
 }
 
-function bucketForScope(scope: string): StorageBucket {
-  return bucketForContext(parseScopeContext(scope));
+function bucketForScope(buckets: BucketSet, scope: string): StorageBucket {
+  return bucketForContext(buckets, parseScopeContext(scope));
 }
 
 export function workspaceFontContext(workspaceId: string): string {
@@ -120,7 +162,7 @@ export function ephemeralFontContext(name?: string): string {
 }
 
 /**
- * Builds the device-local font-override storage key for a terminal session.
+ * Builds the device-local per-view override storage key for a terminal session.
  * Standalone terminals use the bare session scope (rejecting any crafted bare
  * scope carrying the internal `@ctx:` prefix); workspace panes namespace the
  * session under their workspace or scratch context so resizing a pane inside a
@@ -146,12 +188,9 @@ export function clampTerminalFontPx(value: number): number {
   return Math.max(MIN_TERMINAL_FONT_PX, Math.min(MAX_TERMINAL_FONT_PX, Math.round(value)));
 }
 
-function validStoredValue(value: unknown): StoredFontValue | undefined {
-  if (value === "auto" || value === "fit-width" || value === "fit-height") return value;
-  if (typeof value === "number" && Number.isInteger(value) && value >= MIN_TERMINAL_FONT_PX && value <= MAX_TERMINAL_FONT_PX) {
-    return value;
-  }
-  return undefined;
+export function clampComposerHeightPercent(value: number, maxPercent = MAX_COMPOSER_HEIGHT_PERCENT): number {
+  const hi = Math.max(MIN_COMPOSER_HEIGHT_PERCENT, Math.min(MAX_COMPOSER_HEIGHT_PERCENT, Math.round(maxPercent)));
+  return Math.max(MIN_COMPOSER_HEIGHT_PERCENT, Math.min(hi, Math.round(value)));
 }
 
 function resolveStorage(kind: "local" | "session", storage?: StorageLike | null): StorageLike | undefined {
@@ -165,50 +204,234 @@ function resolveStorage(kind: "local" | "session", storage?: StorageLike | null)
   }
 }
 
-function readBucketEntries(bucket: StorageBucket, storage?: StorageLike | null): StoredEntry[] {
-  const store = resolveStorage(bucket.kind, storage);
-  if (!store) return [];
-  try {
-    const raw: unknown = JSON.parse(store.getItem(bucket.key) ?? "[]");
-    if (!Array.isArray(raw)) return [];
-    return raw.slice(-bucket.maxEntries).flatMap((entry: unknown): StoredEntry[] => {
-      if (!Array.isArray(entry) || entry.length !== 2 || !validScope(entry[0])) return [];
-      const parsed = validStoredValue(entry[1]);
-      return parsed === undefined ? [] : [[entry[0], parsed]];
+type ScopedOverrideStore<TValue, TWire> = Readonly<{
+  read: (scope: string | null | undefined, storage?: StorageLike | null) => TValue | null;
+  save: (scope: string | null | undefined, override: TValue | null, storage?: StorageLike | null) => boolean;
+  migrateContext: (
+    fromContext: string | null | undefined,
+    toContext: string | null | undefined,
+    options?: Readonly<{ sourceStorage?: StorageLike | null; targetStorage?: StorageLike | null }>,
+  ) => number;
+  clearContext: (context: string | null | undefined, storage?: StorageLike | null) => number;
+  pruneWorkspaces: (knownWorkspaceIds: ReadonlySet<string>, storage?: StorageLike | null) => number;
+  migrateScope: (
+    fromScope: string | null | undefined,
+    toScope: string | null | undefined,
+    options?: Readonly<{ sourceStorage?: StorageLike | null; targetStorage?: StorageLike | null }>,
+  ) => boolean;
+  pruneQuickShells: (knownDraftScopes: ReadonlySet<string>, storage?: StorageLike | null) => number;
+}>;
+
+function createScopedOverrideStore<TValue, TWire>(
+  buckets: BucketSet,
+  parseWire: (value: unknown) => TWire | undefined,
+  fromWire: (wire: TWire) => TValue,
+  toWire: (value: TValue) => TWire,
+): ScopedOverrideStore<TValue, TWire> {
+  type StoredEntry = readonly [scope: string, value: TWire];
+
+  const readBucketEntries = (bucket: StorageBucket, storage?: StorageLike | null): StoredEntry[] => {
+    const store = resolveStorage(bucket.kind, storage);
+    if (!store) return [];
+    try {
+      const raw: unknown = JSON.parse(store.getItem(bucket.key) ?? "[]");
+      if (!Array.isArray(raw)) return [];
+      return raw.slice(-bucket.maxEntries).flatMap((entry: unknown): StoredEntry[] => {
+        if (!Array.isArray(entry) || entry.length !== 2 || !validScope(entry[0])) return [];
+        const parsed = parseWire(entry[1]);
+        return parsed === undefined ? [] : [[entry[0], parsed]];
+      });
+    } catch {
+      return [];
+    }
+  };
+
+  const writeBucketEntries = (
+    bucket: StorageBucket,
+    entries: readonly StoredEntry[],
+    storage?: StorageLike | null,
+  ): boolean => {
+    const store = resolveStorage(bucket.kind, storage);
+    if (!store) return false;
+    try {
+      store.setItem(bucket.key, JSON.stringify(entries.slice(-bucket.maxEntries)));
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  const read = (scope: string | null | undefined, storage?: StorageLike | null): TValue | null => {
+    if (!validScope(scope)) return null;
+    const bucket = bucketForScope(buckets, scope);
+    const hit = readBucketEntries(bucket, storage).reverse().find((entry) => entry[0] === scope);
+    return hit ? fromWire(hit[1]) : null;
+  };
+
+  const save = (
+    scope: string | null | undefined,
+    override: TValue | null,
+    storage?: StorageLike | null,
+  ): boolean => {
+    if (!validScope(scope)) return false;
+    const bucket = bucketForScope(buckets, scope);
+    const store = resolveStorage(bucket.kind, storage);
+    if (!store) return false;
+    const entries = readBucketEntries(bucket, store).filter((entry) => entry[0] !== scope);
+    if (override !== null) {
+      entries.push([scope, toWire(override)]);
+    }
+    return writeBucketEntries(bucket, entries, store);
+  };
+
+  const migrateContext = (
+    fromContext: string | null | undefined,
+    toContext: string | null | undefined,
+    options?: Readonly<{ sourceStorage?: StorageLike | null; targetStorage?: StorageLike | null }>,
+  ): number => {
+    if (!validContext(fromContext) || !validContext(toContext) || fromContext === toContext) return 0;
+    const sourceBucket = bucketForContext(buckets, fromContext);
+    const targetBucket = bucketForContext(buckets, toContext);
+    const sourceStore = resolveStorage(sourceBucket.kind, options?.sourceStorage);
+    const targetStore = resolveStorage(targetBucket.kind, options?.targetStorage);
+    if (!sourceStore || !targetStore) return 0;
+
+    const fromPref = contextPrefix(fromContext);
+    const toPref = contextPrefix(toContext);
+    const sourceEntries = readBucketEntries(sourceBucket, sourceStore);
+    const moving = sourceEntries.filter(([scope]) => scope.startsWith(fromPref));
+    if (moving.length === 0) return 0;
+
+    const sameBucket = sourceBucket.key === targetBucket.key && sourceStore === targetStore;
+    const remainingSource = sourceEntries.filter(([scope]) => !scope.startsWith(fromPref));
+    const baseTarget = sameBucket ? remainingSource : readBucketEntries(targetBucket, targetStore);
+    const existingTargets = new Set(baseTarget.filter(([scope]) => scope.startsWith(toPref)).map(([scope]) => scope));
+    const nextTarget: StoredEntry[] = [...baseTarget];
+    let migrated = 0;
+
+    for (const [scope, value] of moving) {
+      const sessionPart = scope.slice(fromPref.length);
+      const targetScope = `${toPref}${sessionPart}`;
+      if (validScope(sessionPart) && validScope(targetScope) && !existingTargets.has(targetScope)) {
+        nextTarget.push([targetScope, value]);
+        existingTargets.add(targetScope);
+        migrated += 1;
+      }
+    }
+
+    if (sameBucket) {
+      return writeBucketEntries(targetBucket, nextTarget, targetStore) ? migrated : 0;
+    }
+    if (!writeBucketEntries(targetBucket, nextTarget, targetStore)) return 0;
+    writeBucketEntries(sourceBucket, remainingSource, sourceStore);
+    return migrated;
+  };
+
+  const clearContext = (context: string | null | undefined, storage?: StorageLike | null): number => {
+    if (!validContext(context)) return 0;
+    const bucket = bucketForContext(buckets, context);
+    const store = resolveStorage(bucket.kind, storage);
+    if (!store) return 0;
+    const pref = contextPrefix(context);
+    const entries = readBucketEntries(bucket, store);
+    const remaining = entries.filter(([scope]) => !scope.startsWith(pref));
+    const removed = entries.length - remaining.length;
+    if (removed === 0) return 0;
+    return writeBucketEntries(bucket, remaining, store) ? removed : 0;
+  };
+
+  const pruneWorkspaces = (knownWorkspaceIds: ReadonlySet<string>, storage?: StorageLike | null): number => {
+    const store = resolveStorage(buckets.workspace.kind, storage);
+    if (!store) return 0;
+    const entries = readBucketEntries(buckets.workspace, store);
+    if (entries.length === 0) return 0;
+    const remaining = entries.filter(([scope]) => {
+      const context = parseScopeContext(scope);
+      if (!context || !context.startsWith(WORKSPACE_CONTEXT_PREFIX)) return true;
+      const workspaceId = context.slice(WORKSPACE_CONTEXT_PREFIX.length);
+      return knownWorkspaceIds.has(workspaceId);
     });
-  } catch {
-    return [];
-  }
+    const removed = entries.length - remaining.length;
+    if (removed === 0) return 0;
+    return writeBucketEntries(buckets.workspace, remaining, store) ? removed : 0;
+  };
+
+  const migrateScope = (
+    fromScope: string | null | undefined,
+    toScope: string | null | undefined,
+    options?: Readonly<{ sourceStorage?: StorageLike | null; targetStorage?: StorageLike | null }>,
+  ): boolean => {
+    if (!validScope(fromScope) || !validScope(toScope) || fromScope === toScope) return false;
+    const existing = read(fromScope, options?.sourceStorage);
+    if (!existing) return false;
+    if (read(toScope, options?.targetStorage) === null) {
+      if (!save(toScope, existing, options?.targetStorage)) return false;
+    }
+    save(fromScope, null, options?.sourceStorage);
+    return true;
+  };
+
+  const pruneQuickShells = (knownDraftScopes: ReadonlySet<string>, storage?: StorageLike | null): number => {
+    const store = resolveStorage(buckets.quickShell.kind, storage);
+    if (!store) return 0;
+    const entries = readBucketEntries(buckets.quickShell, store);
+    if (entries.length === 0) return 0;
+    const pref = contextPrefix(QUICK_SHELL_FONT_CONTEXT);
+    const remaining = entries.filter(([scope]) => {
+      if (!scope.startsWith(pref)) return true;
+      return knownDraftScopes.has(scope.slice(pref.length));
+    });
+    const removed = entries.length - remaining.length;
+    if (removed === 0) return 0;
+    return writeBucketEntries(buckets.quickShell, remaining, store) ? removed : 0;
+  };
+
+  return Object.freeze({ read, save, migrateContext, clearContext, pruneWorkspaces, migrateScope, pruneQuickShells });
 }
 
-function writeBucketEntries(
-  bucket: StorageBucket,
-  entries: readonly StoredEntry[],
-  storage?: StorageLike | null,
-): boolean {
-  const store = resolveStorage(bucket.kind, storage);
-  if (!store) return false;
-  try {
-    store.setItem(bucket.key, JSON.stringify(entries.slice(-bucket.maxEntries)));
-    return true;
-  } catch {
-    return false;
-  }
-}
+const fontStore = createScopedOverrideStore<TerminalFontOverride, StoredFontValue>(
+  FONT_BUCKETS,
+  (value) => {
+    if (value === "auto" || value === "fit-width" || value === "fit-height") return value;
+    if (typeof value === "number" && Number.isInteger(value) && value >= MIN_TERMINAL_FONT_PX && value <= MAX_TERMINAL_FONT_PX) {
+      return value;
+    }
+    return undefined;
+  },
+  (wire) => (wire === "auto" || wire === "fit-width" || wire === "fit-height"
+    ? Object.freeze({ mode: wire })
+    : Object.freeze({ mode: "px", px: wire })),
+  (override) => (override.mode === "px" ? clampTerminalFontPx(override.px) : override.mode),
+);
+
+const composerHeightStore = createScopedOverrideStore<ComposerHeightOverride, StoredComposerHeightValue>(
+  COMPOSER_HEIGHT_BUCKETS,
+  (value) => {
+    if (value === null || typeof value !== "object" || Array.isArray(value)) return undefined;
+    const record = value as Record<string, unknown>;
+    const size = record.size;
+    const percent = record.percent;
+    if ((size !== "compact" && size !== "expanded")
+      || typeof percent !== "number"
+      || !Number.isInteger(percent)
+      || percent < MIN_COMPOSER_HEIGHT_PERCENT
+      || percent > MAX_COMPOSER_HEIGHT_PERCENT) {
+      return undefined;
+    }
+    return Object.freeze({ size, percent });
+  },
+  (wire) => wire,
+  (override) => Object.freeze({
+    size: override.size,
+    percent: clampComposerHeightPercent(override.percent),
+  }),
+);
 
 export function readTerminalFontOverride(
   scope: string | null | undefined,
   storage?: StorageLike | null,
 ): TerminalFontOverride | null {
-  if (!validScope(scope)) return null;
-  const bucket = bucketForScope(scope);
-  const hit = readBucketEntries(bucket, storage).reverse().find((entry) => entry[0] === scope);
-  if (!hit) return null;
-  const value = hit[1];
-  if (value === "auto" || value === "fit-width" || value === "fit-height") {
-    return Object.freeze({ mode: value });
-  }
-  return Object.freeze({ mode: "px", px: value });
+  return fontStore.read(scope, storage);
 }
 
 export function saveTerminalFontOverride(
@@ -216,23 +439,73 @@ export function saveTerminalFontOverride(
   override: TerminalFontOverride | null,
   storage?: StorageLike | null,
 ): boolean {
-  if (!validScope(scope)) return false;
-  const bucket = bucketForScope(scope);
-  const store = resolveStorage(bucket.kind, storage);
-  if (!store) return false;
-  const entries = readBucketEntries(bucket, store).filter((entry) => entry[0] !== scope);
-  if (override !== null) {
-    const wire: StoredFontValue = override.mode === "px" ? clampTerminalFontPx(override.px) : override.mode;
-    entries.push([scope, wire]);
-  }
-  return writeBucketEntries(bucket, entries, store);
+  return fontStore.save(scope, override, storage);
+}
+
+export function readComposerHeightOverride(
+  scope: string | null | undefined,
+  storage?: StorageLike | null,
+): ComposerHeightOverride | null {
+  return composerHeightStore.read(scope, storage);
+}
+
+export function saveComposerHeightOverride(
+  scope: string | null | undefined,
+  override: ComposerHeightOverride | null,
+  storage?: StorageLike | null,
+): boolean {
+  return composerHeightStore.save(scope, override, storage);
+}
+
+export function migrateComposerHeightContext(
+  fromContext: string | null | undefined,
+  toContext: string | null | undefined,
+  options?: Readonly<{
+    sourceStorage?: StorageLike | null;
+    targetStorage?: StorageLike | null;
+  }>,
+): number {
+  return composerHeightStore.migrateContext(fromContext, toContext, options);
+}
+
+export function clearComposerHeightContext(
+  context: string | null | undefined,
+  storage?: StorageLike | null,
+): number {
+  return composerHeightStore.clearContext(context, storage);
+}
+
+export function pruneWorkspaceComposerHeights(
+  knownWorkspaceIds: ReadonlySet<string>,
+  storage?: StorageLike | null,
+): number {
+  return composerHeightStore.pruneWorkspaces(knownWorkspaceIds, storage);
+}
+
+export function migrateComposerHeightOverride(
+  fromScope: string | null | undefined,
+  toScope: string | null | undefined,
+  options?: Readonly<{
+    sourceStorage?: StorageLike | null;
+    targetStorage?: StorageLike | null;
+  }>,
+): boolean {
+  return composerHeightStore.migrateScope(fromScope, toScope, options);
+}
+
+export function pruneQuickShellComposerHeights(
+  knownDraftScopes: ReadonlySet<string>,
+  storage?: StorageLike | null,
+): number {
+  return composerHeightStore.pruneQuickShells(knownDraftScopes, storage);
 }
 
 /**
- * Moves per-pane font overrides from one workspace context to another (for
- * example promoting a tab-scoped scratch workspace in sessionStorage into a
- * durable saved workspace in localStorage). Migrated entries append at the
- * newest LRU end and never overwrite pre-existing destination overrides.
+ * Moves per-pane font overrides (and paired per-pane Composer height overrides)
+ * from one workspace context to another (for example promoting a tab-scoped
+ * scratch workspace in sessionStorage into a durable saved workspace in
+ * localStorage). Migrated entries append at the newest LRU end and never
+ * overwrite pre-existing destination overrides.
  */
 export function migrateTerminalFontContext(
   fromContext: string | null | undefined,
@@ -242,93 +515,38 @@ export function migrateTerminalFontContext(
     targetStorage?: StorageLike | null;
   }>,
 ): number {
-  if (!validContext(fromContext) || !validContext(toContext) || fromContext === toContext) return 0;
-  const sourceBucket = bucketForContext(fromContext);
-  const targetBucket = bucketForContext(toContext);
-  const sourceStore = resolveStorage(sourceBucket.kind, options?.sourceStorage);
-  const targetStore = resolveStorage(targetBucket.kind, options?.targetStorage);
-  if (!sourceStore || !targetStore) return 0;
-
-  const fromPref = contextPrefix(fromContext);
-  const toPref = contextPrefix(toContext);
-  const sourceEntries = readBucketEntries(sourceBucket, sourceStore);
-  const moving = sourceEntries.filter(([scope]) => scope.startsWith(fromPref));
-  if (moving.length === 0) return 0;
-
-  const sameBucket = sourceBucket.key === targetBucket.key && sourceStore === targetStore;
-  const remainingSource = sourceEntries.filter(([scope]) => !scope.startsWith(fromPref));
-  const baseTarget = sameBucket ? remainingSource : readBucketEntries(targetBucket, targetStore);
-  const existingTargets = new Set(baseTarget.filter(([scope]) => scope.startsWith(toPref)).map(([scope]) => scope));
-  const nextTarget: StoredEntry[] = [...baseTarget];
-  let migrated = 0;
-
-  for (const [scope, value] of moving) {
-    const sessionPart = scope.slice(fromPref.length);
-    const targetScope = `${toPref}${sessionPart}`;
-    if (validScope(sessionPart) && validScope(targetScope) && !existingTargets.has(targetScope)) {
-      nextTarget.push([targetScope, value]);
-      existingTargets.add(targetScope);
-      migrated += 1;
-    }
-  }
-
-  if (sameBucket) {
-    return writeBucketEntries(targetBucket, nextTarget, targetStore) ? migrated : 0;
-  }
-  if (!writeBucketEntries(targetBucket, nextTarget, targetStore)) return 0;
-  writeBucketEntries(sourceBucket, remainingSource, sourceStore);
-  return migrated;
+  composerHeightStore.migrateContext(fromContext, toContext, options);
+  return fontStore.migrateContext(fromContext, toContext, options);
 }
 
 /**
- * Removes all device-local font overrides belonging to one workspace or
- * scratch context, leaving standalone and all other workspaces intact.
+ * Removes all device-local font and Composer height overrides belonging to one
+ * workspace or scratch context, leaving standalone and all other workspaces intact.
  */
 export function clearTerminalFontContext(
   context: string | null | undefined,
   storage?: StorageLike | null,
 ): number {
-  if (!validContext(context)) return 0;
-  const bucket = bucketForContext(context);
-  const store = resolveStorage(bucket.kind, storage);
-  if (!store) return 0;
-  const pref = contextPrefix(context);
-  const entries = readBucketEntries(bucket, store);
-  const remaining = entries.filter(([scope]) => !scope.startsWith(pref));
-  const removed = entries.length - remaining.length;
-  if (removed === 0) return 0;
-  return writeBucketEntries(bucket, remaining, store) ? removed : 0;
+  composerHeightStore.clearContext(context, storage);
+  return fontStore.clearContext(context, storage);
 }
 
 /**
- * Sweeps orphaned `ws:<id>` font overrides whose workspace ID is no longer in
- * the server's authoritative workspace list (including workspaces deleted on
- * another device or via API).
+ * Sweeps orphaned `ws:<id>` font and Composer height overrides whose workspace
+ * ID is no longer in the server's authoritative workspace list.
  */
 export function pruneWorkspaceFontContexts(
   knownWorkspaceIds: ReadonlySet<string>,
   storage?: StorageLike | null,
 ): number {
-  const store = resolveStorage(WORKSPACE_BUCKET.kind, storage);
-  if (!store) return 0;
-  const entries = readBucketEntries(WORKSPACE_BUCKET, store);
-  if (entries.length === 0) return 0;
-  const remaining = entries.filter(([scope]) => {
-    const context = parseScopeContext(scope);
-    if (!context || !context.startsWith(WORKSPACE_CONTEXT_PREFIX)) return true;
-    const workspaceId = context.slice(WORKSPACE_CONTEXT_PREFIX.length);
-    return knownWorkspaceIds.has(workspaceId);
-  });
-  const removed = entries.length - remaining.length;
-  if (removed === 0) return 0;
-  return writeBucketEntries(WORKSPACE_BUCKET, remaining, store) ? removed : 0;
+  composerHeightStore.pruneWorkspaces(knownWorkspaceIds, storage);
+  return fontStore.pruneWorkspaces(knownWorkspaceIds, storage);
 }
 
 /**
- * Moves a single per-shell font override from one scope key to another (e.g.
- * promoting an ephemeral Quick Shell into a regular standalone or workspace
- * session). Leaves existing destination overrides intact and removes the source
- * override once copied.
+ * Moves a single per-shell font override (and paired Composer height override)
+ * from one scope key to another (e.g. promoting an ephemeral Quick Shell into
+ * a regular standalone or workspace session).
  */
 export function migrateTerminalFontOverride(
   fromScope: string | null | undefined,
@@ -338,36 +556,20 @@ export function migrateTerminalFontOverride(
     targetStorage?: StorageLike | null;
   }>,
 ): boolean {
-  if (!validScope(fromScope) || !validScope(toScope) || fromScope === toScope) return false;
-  const existing = readTerminalFontOverride(fromScope, options?.sourceStorage);
-  if (!existing) return false;
-  if (readTerminalFontOverride(toScope, options?.targetStorage) === null) {
-    if (!saveTerminalFontOverride(toScope, existing, options?.targetStorage)) return false;
-  }
-  saveTerminalFontOverride(fromScope, null, options?.sourceStorage);
-  return true;
+  composerHeightStore.migrateScope(fromScope, toScope, options);
+  return fontStore.migrateScope(fromScope, toScope, options);
 }
 
 /**
- * Sweeps orphaned Quick Shell font overrides whose ephemeral draftScope is no
- * longer present on any healthy server.
+ * Sweeps orphaned Quick Shell font and Composer height overrides whose
+ * ephemeral draftScope is no longer present on any healthy server.
  */
 export function pruneQuickShellFontOverrides(
   knownDraftScopes: ReadonlySet<string>,
   storage?: StorageLike | null,
 ): number {
-  const store = resolveStorage(QUICK_SHELL_BUCKET.kind, storage);
-  if (!store) return 0;
-  const entries = readBucketEntries(QUICK_SHELL_BUCKET, store);
-  if (entries.length === 0) return 0;
-  const pref = contextPrefix(QUICK_SHELL_FONT_CONTEXT);
-  const remaining = entries.filter(([scope]) => {
-    if (!scope.startsWith(pref)) return true;
-    return knownDraftScopes.has(scope.slice(pref.length));
-  });
-  const removed = entries.length - remaining.length;
-  if (removed === 0) return 0;
-  return writeBucketEntries(QUICK_SHELL_BUCKET, remaining, store) ? removed : 0;
+  composerHeightStore.pruneQuickShells(knownDraftScopes, storage);
+  return fontStore.pruneQuickShells(knownDraftScopes, storage);
 }
 
 export function overrideForTerminalFontFit(

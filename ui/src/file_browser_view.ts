@@ -871,10 +871,10 @@ export class FileBrowserView {
       else this.openFindBar();
     });
 
-    const addNoteBtn = el("button", "persea-fb__btn persea-fb__note-add-btn", "Note", this.doc);
+    const addNoteBtn = el("button", "persea-fb__btn persea-fb__note-add-btn", "Comment", this.doc);
     addNoteBtn.type = "button";
     addNoteBtn.hidden = true;
-    addNoteBtn.title = "Add review note (Alt+Shift+N)";
+    addNoteBtn.title = "Add comment (Alt+Shift+N)";
     addNoteBtn.addEventListener("pointerdown", (event) => {
       const captured = this.captureLiveBodySelection();
       this.pendingPointerSelection = captured;
@@ -888,10 +888,10 @@ export class FileBrowserView {
       this.openNoteComposerFromCapture(snapped ?? this.captureLiveBodySelection());
     });
 
-    const notesToggleBtn = el("button", "persea-fb__btn persea-fb__notes-toggle-btn", "Notes", this.doc);
+    const notesToggleBtn = el("button", "persea-fb__btn persea-fb__notes-toggle-btn", "Comments", this.doc);
     notesToggleBtn.type = "button";
     notesToggleBtn.hidden = true;
-    notesToggleBtn.title = "Toggle review notes tray";
+    notesToggleBtn.title = "Toggle comments tray";
     notesToggleBtn.setAttribute("aria-expanded", "false");
     notesToggleBtn.addEventListener("click", () => {
       this.setReviewTrayOpen(!this.reviewTrayOpen);
@@ -1187,11 +1187,11 @@ export class FileBrowserView {
     // Collapsible Review Threads Overview & Batch Handoff Drawer (zero footprint when hidden)
     const reviewTray = el("section", "persea-fb__review-tray", undefined, this.doc);
     reviewTray.hidden = true;
-    reviewTray.setAttribute("aria-label", "Review notes");
+    reviewTray.setAttribute("aria-label", "Comments");
 
     const reviewHead = el("div", "persea-fb__review-head", undefined, this.doc);
     const reviewHeadLeft = el("div", "persea-fb__review-head-left", undefined, this.doc);
-    const reviewTrayTitle = el("span", "persea-fb__review-title", "Review notes", this.doc);
+    const reviewTrayTitle = el("span", "persea-fb__review-title", "Comments", this.doc);
     const reviewModeBadge = el("span", "persea-fb__review-mode-badge", "Local only", this.doc);
     reviewHeadLeft.append(reviewTrayTitle, reviewModeBadge);
     const reviewHeadActions = el("div", "persea-fb__review-head-actions", undefined, this.doc);
@@ -1208,8 +1208,8 @@ export class FileBrowserView {
     reviewClearBtn.addEventListener("click", () => this.clearAllReviewNotes());
     const reviewCloseBtn = el("button", "persea-fb__btn persea-fb__review-close", "\u00d7", this.doc);
     reviewCloseBtn.type = "button";
-    reviewCloseBtn.title = "Close review notes";
-    reviewCloseBtn.setAttribute("aria-label", "Close review notes");
+    reviewCloseBtn.title = "Close comments";
+    reviewCloseBtn.setAttribute("aria-label", "Close comments");
     reviewCloseBtn.addEventListener("click", () => this.setReviewTrayOpen(false));
     reviewHeadActions.append(reviewRefreshBtn, reviewClearBtn, reviewCloseBtn);
     reviewHead.append(reviewHeadLeft, reviewHeadActions);
@@ -1854,7 +1854,7 @@ export class FileBrowserView {
     this.findBtn.setAttribute("aria-pressed", "false");
     this.addNoteBtn.hidden = true;
     delete this.addNoteBtn.dataset.selection;
-    this.addNoteBtn.textContent = "Note";
+    this.addNoteBtn.textContent = "Comment";
     this.notesToggleBtn.hidden = true;
     this.notesToggleBtn.setAttribute("aria-expanded", "false");
     this.langBadge.hidden = true;
@@ -4004,20 +4004,20 @@ export class FileBrowserView {
     this.hasBodySelection = Boolean(selCapture);
     if (selCapture) {
       this.addNoteBtn.dataset.selection = "ready";
-      this.addNoteBtn.textContent = "+ Note";
+      this.addNoteBtn.textContent = "+ Comment";
       this.addNoteBtn.title = selCapture.oversizedSelection
-        ? `Selection exceeds ${MAX_REVIEW_EXACT_CHARS.toLocaleString()} chars \u2014 adds line-range note (Alt+Shift+N)`
-        : "Add review note on selection (Alt+Shift+N)";
+        ? `Selection exceeds ${MAX_REVIEW_EXACT_CHARS.toLocaleString()} chars \u2014 adds line-range comment (Alt+Shift+N)`
+        : "Add comment on selection (Alt+Shift+N)";
     } else {
       delete this.addNoteBtn.dataset.selection;
-      this.addNoteBtn.textContent = "Note";
+      this.addNoteBtn.textContent = "Comment";
       if (this.activeViewMode !== "pretty" && this.activeLine !== undefined) {
         const span = this.activeEndLine && this.activeEndLine > this.activeLine
           ? `L${this.activeLine}\u2013L${this.activeEndLine}`
           : `L${this.activeLine}`;
-        this.addNoteBtn.title = `Add review note on ${span} (Alt+Shift+N)`;
+        this.addNoteBtn.title = `Add comment on ${span} (Alt+Shift+N)`;
       } else {
-        this.addNoteBtn.title = "Add file review note (Alt+Shift+N)";
+        this.addNoteBtn.title = "Add file comment (Alt+Shift+N)";
       }
     }
   }
@@ -4030,18 +4030,18 @@ export class FileBrowserView {
 
   private describeStoreError(error: ReviewStoreError | undefined): string {
     if (error === "storage_full") {
-      return "Could not save note \u2014 browser storage is full. Clear old review notes or copy your text.";
+      return "Could not save comment \u2014 browser storage is full. Clear old comments or copy your text.";
     }
     if (error === "storage_unavailable") {
-      return "Could not save note \u2014 browser localStorage is unavailable.";
+      return "Could not save comment \u2014 browser localStorage is unavailable.";
     }
     if (error === "limit_reached") {
-      return "Could not save note \u2014 maximum notes per file reached.";
+      return "Could not save comment \u2014 maximum comments per file reached.";
     }
     if (error === "too_long") {
-      return `Note exceeds character limit (comment max ${MAX_REVIEW_COMMENT_CHARS.toLocaleString()}, replacement max ${MAX_REVIEW_SUGGESTION_CHARS.toLocaleString()}).`;
+      return `Comment exceeds character limit (comment max ${MAX_REVIEW_COMMENT_CHARS.toLocaleString()}, replacement max ${MAX_REVIEW_SUGGESTION_CHARS.toLocaleString()}).`;
     }
-    return "Could not save note.";
+    return "Could not save comment.";
   }
 
   private async mutateHostAction(
@@ -4230,7 +4230,7 @@ export class FileBrowserView {
     this.reviewTray.hidden = true;
     this.refreshReviewSurfaceAndHighlights();
     this.renderReviewTray();
-    this.notify("Cleared review notes for this file");
+    this.notify("Cleared comments for this file");
   }
 
   private async importLocalDraftsToHost(): Promise<void> {
@@ -4265,9 +4265,9 @@ export class FileBrowserView {
     if (!this.disposed && this.activeRealm === targetRealm && this.activePath === targetPath) {
       this.renderReviewTray();
       if (skipped > 0) {
-        this.notify(`Synced ${ackedSnap.length} note(s); ${skipped} remained local (limit or validation).`);
+        this.notify(`Synced ${ackedSnap.length} comment(s); ${skipped} remained local (limit or validation).`);
       } else {
-        this.notify(ackedSnap.length === 1 ? "Synced 1 local note to host" : `Synced ${ackedSnap.length} local notes to host`);
+        this.notify(ackedSnap.length === 1 ? "Synced 1 local comment to host" : `Synced ${ackedSnap.length} local comments to host`);
       }
     }
   }
@@ -4299,11 +4299,11 @@ export class FileBrowserView {
     const showBadge = this.isReviewableTextFile()
       && (totalCount > 0 || localLegacy.length > 0 || this.reviewTrayOpen);
     this.notesToggleBtn.hidden = !showBadge;
-    this.notesToggleBtn.textContent = badgeCount > 0 ? `Notes (${badgeCount})` : "Notes";
+    this.notesToggleBtn.textContent = badgeCount > 0 ? `Comments (${badgeCount})` : "Comments";
     this.notesToggleBtn.setAttribute("aria-expanded", String(this.reviewTrayOpen));
     this.notesToggleBtn.setAttribute("aria-pressed", String(this.reviewTrayOpen));
 
-    this.reviewTrayTitle.textContent = totalCount > 0 ? `Review notes (${totalCount})` : "Review notes";
+    this.reviewTrayTitle.textContent = totalCount > 0 ? `Comments (${totalCount})` : "Comments";
     this.reviewModeBadge.textContent = this.hostReviewEnabled
       ? (this.hostReviewUnavailable
         ? "Host unavailable"
@@ -4416,8 +4416,8 @@ export class FileBrowserView {
       });
       const delBtn = el("button", "persea-fb__btn persea-fb__review-mini-btn", "Delete", this.doc);
       delBtn.type = "button";
-      delBtn.title = "Delete note";
-      delBtn.setAttribute("aria-label", `Delete note ${note.id}`);
+      delBtn.title = "Delete comment";
+      delBtn.setAttribute("aria-label", `Delete comment ${note.id}`);
       let confirmTrayDel = false;
       let confirmTrayTimer: ReturnType<typeof setTimeout> | undefined;
       const resetTrayDel = () => {
@@ -4634,8 +4634,8 @@ export class FileBrowserView {
       if (stageResult === "staged_ephemeral") {
         this.notify(
           n === 1
-            ? "Inserted 1 review note (tab-only draft) \u2014 kept saved review note as durable backup."
-            : `Inserted ${n} review notes (tab-only draft) \u2014 kept saved review notes as durable backup.`,
+            ? "Inserted 1 comment (tab-only draft) \u2014 kept saved comment as durable backup."
+            : `Inserted ${n} comments (tab-only draft) \u2014 kept saved comments as durable backup.`,
         );
         return;
       }
@@ -4654,7 +4654,7 @@ export class FileBrowserView {
         this.renderReviewTray();
       }
     }
-    this.notify(n === 1 ? "Inserted 1 review note into Composer" : `Inserted ${n} review notes into Composer`);
+    this.notify(n === 1 ? "Inserted 1 comment into Composer" : `Inserted ${n} comments into Composer`);
   }
 
   private copyReviewNotesMarkdown(): void {
@@ -4668,7 +4668,7 @@ export class FileBrowserView {
         ok
           ? (this.hostReviewEnabled
             ? "Copied agent review handoff"
-            : (n === 1 ? "Copied 1 review note as Markdown" : `Copied ${n} review notes as Markdown`))
+            : (n === 1 ? "Copied 1 comment as Markdown" : `Copied ${n} comments as Markdown`))
           : "Copy unavailable",
       );
     });

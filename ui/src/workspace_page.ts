@@ -6052,6 +6052,15 @@ export class WorkspacePage {
       if (this.torndown || this.record?.workspaceId !== record.workspaceId) return;
       this.saveQueues.delete(record.workspaceId);
       this.record = created;
+      const oldFontContext = workspaceFontContext(record.workspaceId);
+      const newFontContext = workspaceFontContext(created.workspaceId);
+      migrateTerminalFontContext(oldFontContext, newFontContext, {
+        sourceStorage: safeLocalStorage(this.win) ?? null,
+        targetStorage: safeLocalStorage(this.win) ?? null,
+      });
+      for (const pane of this.panes.values()) {
+        pane.controller?.setFontScopeContext(newFontContext, { carry: true });
+      }
       void this.quickShellDrawer?.migrateWorkspaceScope(`ws:${record.workspaceId}`, `ws:${created.workspaceId}`);
       this.workspaceName = created.name;
       this.upsertWorkspaceRecord(created);

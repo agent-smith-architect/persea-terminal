@@ -42,6 +42,12 @@ import { DEFAULT_COMPOSER_FONT_SIZE } from "./operator_preferences";
 import type { ComposerDensity, ComposerMode, ComposerPanelSize, PreferencesV1 } from "./preferences";
 import { bindGenerationFencedClickActivation, bindTapActivation } from "./tap_activation";
 import { copyTextDeviceLocal } from "./terminal_links_ui";
+import {
+  clampComposerHeightPercent,
+  readComposerHeightOverride,
+  saveComposerHeightOverride,
+  type ComposerHeightOverride,
+} from "./terminal_font_preferences";
 
 // SENT: the connection took the text; the delivery callback says later what
 // became of it. NOT_SENT: it did not, and the draft is kept. TOO_LARGE: the
@@ -92,6 +98,7 @@ export type ComposerOptions = Readonly<{
   page: HTMLElement;
   dock: HTMLElement;
   storageScope?: string;
+  heightScope?: string;
   // Presentation only: glyph labels for Insert/Attach, for hosts whose
   // chrome language is symbolic (the unified page). Accessible names are
   // unchanged.
@@ -251,8 +258,10 @@ export class Composer {
   private appliedInset = 0;
   private pendingInset: number | undefined;
   private insetGeneration = 0;
+  private heightScope: string | undefined;
+  private heightOverride: ComposerHeightOverride | null = null;
   private resizePercent = 0;
-  private drag: Readonly<{ pointerId: number; startY: number; startPercent: number }> | undefined;
+  private drag: Readonly<{ pointerId: number; startY: number; startPercent: number; moved: boolean }> | undefined;
   private sends = 0;
   private guardTrips = 0;
   private restores = 0;
@@ -310,11 +319,13 @@ export class Composer {
     this.storageKey = options.storageScope === undefined
       ? undefined
       : `${DRAFT_STORAGE_PREFIX}${options.storageScope}`;
+    this.heightScope = options.heightScope ?? options.storageScope;
+    this.heightOverride = readComposerHeightOverride(this.heightScope);
     this.storageDegraded = this.storageKey === undefined;
     const preferences = options.preferences();
     this.density = preferences.composer.density;
     this.mode = "code";
-    this.size = preferences.composer.panelSize;
+    this.size = this.heightOverride?.size ?? preferences.composer.panelSize;
 
     this.panel = document.createElement("div");
     this.panel.id = panelId;
@@ -653,8 +664,13 @@ export class Composer {
   // staged image (its server object expires independently), then restore only
   // the new session's own draft. The stage callback is replaced in the same
   // synchronous task, so an image can never cross session authority.
-  rescope(storageScope: string | undefined, stageImage?: ComposerOptions["stageImage"]): void {
+  rescope(
+    storageScope: string | undefined,
+    stageImage?: ComposerOptions["stageImage"],
+    heightScope?: string,
+  ): void {
     if (this.destroyed) return;
+    this.settleDrag();
     const prevScope = this.currentScope;
     if (prevScope !== undefined) {
       const keepPrevOpen = this.openState && !(this.contentState === "sent" && !this.hasInsertableContent());
@@ -667,6 +683,8 @@ export class Composer {
     this.clearAttachments();
     this.currentScope = storageScope;
     this.storageKey = storageScope === undefined ? undefined : `${DRAFT_STORAGE_PREFIX}${storageScope}`;
+    this.heightScope = heightScope ?? storageScope;
+    this.heightOverride = readComposerHeightOverride(this.heightScope);
     this.stageImage = stageImage;
     if (this.attachButton) this.attachButton.hidden = stageImage === undefined;
     this.setText("");
@@ -682,9 +700,42 @@ export class Composer {
     delete this.panel.dataset.sentReopened;
     this.storageDegraded = this.storageKey === undefined;
     this.restoreStoredDraft();
+    this.syncResizeTarget(this.options.preferences());
     this.contentState = this.hasInsertableContent() ? "draft" : "empty";
     this.setOpen(readComposerSessionOpen(storageScope), false);
     this.render();
+  }
+
+  /**
+   * Rebinds the per-view composer height scope when a terminal moves between
+   * standalone, scratch, and saved workspace contexts WITHOUT touching the
+   * active draft text, attachments, or open/closed state.
+   */
+  setHeightScope(
+    nextHeightScope: string | undefined,
+    options?: Readonly<{ carry?: boolean }>,
+  ): void {
+    if (this.destroyed) return;
+    this.settleDrag();
+    if (this.heightScope === nextHeightScope) return;
+    const prevOverride = this.heightOverride;
+    const prevSize = this.size;
+    const prevPercent = this.resizePercent;
+    this.heightScope = nextHeightScope;
+    const stored = readComposerHeightOverride(nextHeightScope);
+    if (stored !== null) {
+      this.heightOverride = stored;
+    } else if (options?.carry && prevOverride !== null) {
+      this.heightOverride = prevOverride;
+      saveComposerHeightOverride(nextHeightScope, prevOverride);
+    } else {
+      this.heightOverride = null;
+    }
+    this.syncResizeTarget(this.options.preferences());
+    this.panel.dataset.size = this.size;
+    if (this.size !== prevSize || this.resizePercent !== prevPercent) {
+      this.scheduleAutoGrow();
+    }
   }
 
   // Opens the composer AND its native image picker from one trusted gesture
@@ -921,6 +972,7 @@ export class Composer {
 
   destroy(): void {
     if (this.destroyed) return;
+    this.settleDrag();
     this.setHistoryOpen(false);
     this.flushStoredDraft();
     this.removeInset(false);
@@ -1003,13 +1055,15 @@ export class Composer {
 
   applyPreferences(preferences: PreferencesV1): void {
     if (this.destroyed) return;
-    const densityChanged = this.density !== preferences.composer.density;
-    const sizeChanged = this.size !== preferences.composer.panelSize;
+    const prevDensity = this.density;
+    const prevSize = this.size;
+    const prevPercent = this.resizePercent;
     this.density = preferences.composer.density;
     this.mode = "code";
-    this.size = preferences.composer.panelSize;
     this.syncResizeTarget(preferences);
-    if (densityChanged || sizeChanged) this.scheduleAutoGrow();
+    if (this.density !== prevDensity || this.size !== prevSize || this.resizePercent !== prevPercent) {
+      this.scheduleAutoGrow();
+    }
     this.render();
   }
 
@@ -1173,8 +1227,7 @@ export class Composer {
     this.contentState = "sent";
     this.delivery = "pending";
     this.sends += 1;
-    this.resizePercent = 0;
-    this.size = "compact";
+    this.syncResizeTarget(this.options.preferences());
     this.render();
     if (refocusTerminal) this.options.refocusTerminal();
   }
@@ -1671,7 +1724,7 @@ export class Composer {
       }
       this.setText(parsed.text);
       this.mode = "code";
-      this.size = parsed.size;
+      if (this.heightOverride === null) this.size = parsed.size;
     } catch {
       try { window.sessionStorage.removeItem(this.storageKey); } catch { /* already degraded */ }
       this.storageDegraded = true;
@@ -1699,42 +1752,47 @@ export class Composer {
   }
 
   private syncResizeTarget(preferences: PreferencesV1): void {
-    this.resizePercent = preferences.composer.heightPercent[this.density][this.size] ?? 0;
+    const maxPct = this.maximumResizePercent();
+    if (this.heightOverride !== null) {
+      this.size = this.heightOverride.size;
+      this.resizePercent = clampComposerHeightPercent(this.heightOverride.percent, maxPct);
+    } else {
+      this.size = preferences.composer.panelSize;
+      const globalPct = preferences.composer.heightPercent[this.density][this.size];
+      this.resizePercent = globalPct === null ? 0 : clampComposerHeightPercent(globalPct, maxPct);
+    }
+    this.panel.dataset.size = this.size;
     this.grip.setAttribute("aria-valuemin", "10");
-    this.grip.setAttribute("aria-valuemax", String(this.maximumResizePercent()));
+    this.grip.setAttribute("aria-valuemax", String(maxPct));
     this.grip.setAttribute("aria-valuenow", String(this.resizePercent || this.defaultResizePercent()));
   }
 
-  private persistComposer(heightPercent?: number): void {
-    const current = this.options.preferences();
-    const active = current.composer.heightPercent[this.density];
-    const nextActive = heightPercent === undefined
-      ? active
-      : Object.freeze({ ...active, [this.size]: heightPercent });
-    this.options.updatePreferences(Object.freeze({
-      version: 1,
-      composer: Object.freeze({
-        density: this.density,
-        mode: this.mode,
-        panelSize: this.size,
-        heightPercent: Object.freeze({
-          standard: this.density === "standard" ? nextActive : current.composer.heightPercent.standard,
-          compact: this.density === "compact" ? nextActive : current.composer.heightPercent.compact,
-        }),
-      }),
-      keyBar: Object.freeze({ collapsed: current.keyBar.collapsed }),
-    }));
-  }
-
-  private setResizePercent(value: number): void {
-    this.resizePercent = Math.max(10, Math.min(this.maximumResizePercent(), Math.round(value)));
+  private setResizePercent(value: number, persist: boolean): void {
+    const maxPct = this.maximumResizePercent();
+    const clamped = clampComposerHeightPercent(value, maxPct);
+    this.resizePercent = clamped;
     this.size = this.resizePercent >= 25 ? "expanded" : "compact";
+    this.heightOverride = Object.freeze({ size: this.size, percent: clamped });
     this.panel.dataset.size = this.size;
     this.grip.setAttribute("aria-valuemin", "10");
-    this.grip.setAttribute("aria-valuemax", String(this.maximumResizePercent()));
-    this.grip.setAttribute("aria-valuenow", String(this.resizePercent));
-    this.persistComposer(this.resizePercent);
+    this.grip.setAttribute("aria-valuemax", String(maxPct));
+    this.grip.setAttribute("aria-valuenow", String(clamped));
+    if (persist) {
+      saveComposerHeightOverride(this.heightScope, this.heightOverride);
+    }
     this.scheduleAutoGrow();
+  }
+
+  private settleDrag(): void {
+    if (!this.drag) return;
+    const { pointerId, moved } = this.drag;
+    this.drag = undefined;
+    if (this.grip.hasPointerCapture(pointerId)) {
+      this.grip.releasePointerCapture(pointerId);
+    }
+    if (moved && this.heightOverride !== null) {
+      saveComposerHeightOverride(this.heightScope, this.heightOverride);
+    }
   }
 
   private readonly onClose: EventListener = (event) => {
@@ -2467,20 +2525,22 @@ export class Composer {
     if (!event.isTrusted || this.destroyed || event.button !== 0) return;
     event.preventDefault();
     const startPercent = this.resizePercent || Math.round(this.textarea.getBoundingClientRect().height / Math.max(1, this.options.page.clientHeight) * 100);
-    this.drag = Object.freeze({ pointerId: event.pointerId, startY: event.clientY, startPercent });
+    this.drag = Object.freeze({ pointerId: event.pointerId, startY: event.clientY, startPercent, moved: false });
     this.grip.setPointerCapture(event.pointerId);
   };
   private readonly onGripPointerMove: EventListener = (value) => {
     const event = value as PointerEvent;
     if (!this.drag || this.drag.pointerId !== event.pointerId || this.destroyed) return;
     event.preventDefault();
-    this.setResizePercent(this.drag.startPercent + (this.drag.startY - event.clientY) / Math.max(1, this.options.page.clientHeight) * 100);
+    if (!this.drag.moved) {
+      this.drag = Object.freeze({ ...this.drag, moved: true });
+    }
+    this.setResizePercent(this.drag.startPercent + (this.drag.startY - event.clientY) / Math.max(1, this.options.page.clientHeight) * 100, false);
   };
   private readonly onGripPointerEnd: EventListener = (value) => {
     const event = value as PointerEvent;
     if (!this.drag || this.drag.pointerId !== event.pointerId) return;
-    this.drag = undefined;
-    if (this.grip.hasPointerCapture(event.pointerId)) this.grip.releasePointerCapture(event.pointerId);
+    this.settleDrag();
   };
   private readonly onGripKeydown: EventListener = (value) => {
     const event = value as KeyboardEvent;
@@ -2493,6 +2553,6 @@ export class Composer {
     else if (event.key === "End") next = this.maximumResizePercent();
     if (next === undefined) return;
     event.preventDefault();
-    this.setResizePercent(next);
+    this.setResizePercent(next, true);
   };
 }

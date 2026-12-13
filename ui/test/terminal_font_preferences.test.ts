@@ -3,10 +3,15 @@ import {
   MAX_SCRATCH_FONT_OVERRIDES,
   MAX_TERMINAL_FONT_OVERRIDES,
   MAX_WORKSPACE_FONT_OVERRIDES,
+  QUICK_SHELL_COMPOSER_HEIGHT_STORAGE_KEY,
   QUICK_SHELL_FONT_STORAGE_KEY,
+  SCRATCH_COMPOSER_HEIGHT_STORAGE_KEY,
   SCRATCH_FONT_STORAGE_KEY,
+  TERMINAL_COMPOSER_HEIGHT_STORAGE_KEY,
   TERMINAL_FONT_STORAGE_KEY,
+  WORKSPACE_COMPOSER_HEIGHT_STORAGE_KEY,
   WORKSPACE_FONT_STORAGE_KEY,
+  clampComposerHeightPercent,
   clampTerminalFontPx,
   clearTerminalFontContext,
   ephemeralFontContext,
@@ -16,10 +21,12 @@ import {
   pruneQuickShellFontOverrides,
   pruneWorkspaceFontContexts,
   quickShellFontContext,
+  readComposerHeightOverride,
   readTerminalFontOverride,
   resolveTerminalFont,
   resolveTerminalFontMode,
   resolvedTerminalFontEqual,
+  saveComposerHeightOverride,
   saveTerminalFontOverride,
   scratchFontContext,
   terminalFontOverrideDiffersFromDefault,
@@ -222,5 +229,74 @@ equal(
   { mode: "fit-height" },
   "promoted quick-shell retains fit-height",
 );
+
+// Per-view Composer height overrides share the exact 4-bucket storage engine
+// with separate keys and stay locked in sync across migrate/clear/prune.
+const chLocal = new MemoryStorage();
+const chSession = new MemoryStorage();
+const chStandalone = terminalFontScope("local:default:$cmp");
+const chWsA = terminalFontScope("local:default:$cmp", workspaceFontContext("ws-cmp-a"));
+const chWsB = terminalFontScope("local:default:$cmp", workspaceFontContext("ws-cmp-b"));
+const chScratch = terminalFontScope("local:default:$cmp", scratchFontContext("scr-cmp"));
+const chQs = terminalFontScope("qs-cmp-1", quickShellFontContext());
+
+equal(clampComposerHeightPercent(5, 55), 10, "clamp composer height low");
+equal(clampComposerHeightPercent(68, 55), 55, "clamp composer height compact max");
+equal(clampComposerHeightPercent(80, 70), 70, "clamp composer height standard max");
+
+equal(saveComposerHeightOverride(chStandalone, { size: "expanded", percent: 45 }, chLocal), true, "save standalone composer height");
+equal(saveComposerHeightOverride(chWsA, { size: "expanded", percent: 50 }, chLocal), true, "save wsA composer height");
+equal(saveComposerHeightOverride(chScratch, { size: "expanded", percent: 42 }, chSession), true, "save scratch composer height");
+equal(saveComposerHeightOverride(chQs, { size: "compact", percent: 22 }, chLocal), true, "save quick-shell composer height");
+equal(chLocal.getItem(TERMINAL_COMPOSER_HEIGHT_STORAGE_KEY)?.includes("45"), true, "standalone uses dedicated key");
+equal(chLocal.getItem(WORKSPACE_COMPOSER_HEIGHT_STORAGE_KEY)?.includes("50"), true, "workspace uses dedicated key");
+equal(chSession.getItem(SCRATCH_COMPOSER_HEIGHT_STORAGE_KEY)?.includes("42"), true, "scratch uses sessionStorage key");
+equal(chLocal.getItem(QUICK_SHELL_COMPOSER_HEIGHT_STORAGE_KEY)?.includes("22"), true, "quick-shell uses dedicated key");
+equal(chLocal.getItem(TERMINAL_FONT_STORAGE_KEY), null, "composer height never touches font keys");
+equal(readComposerHeightOverride(chStandalone, chLocal), { size: "expanded", percent: 45 }, "read standalone composer height");
+equal(readComposerHeightOverride(chWsA, chLocal), { size: "expanded", percent: 50 }, "read wsA composer height");
+equal(readComposerHeightOverride(chWsB, chLocal), null, "unrelated workspace has no composer height override");
+
+// Context lifecycle helpers automatically migrate, prune, and clear Composer heights alongside fonts.
+migrateTerminalFontContext(scratchFontContext("scr-cmp"), workspaceFontContext("ws-cmp-saved"), {
+  sourceStorage: chSession,
+  targetStorage: chLocal,
+});
+equal(
+  readComposerHeightOverride(terminalFontScope("local:default:$cmp", workspaceFontContext("ws-cmp-saved")), chLocal),
+  { size: "expanded", percent: 42 },
+  "scratch->saved workspace migration carries composer height",
+);
+equal(readComposerHeightOverride(chScratch, chSession), null, "migrated scratch composer height removed from source");
+
+migrateTerminalFontOverride(chQs, terminalFontScope("qs-cmp-1", workspaceFontContext("ws-cmp-saved")), {
+  sourceStorage: chLocal,
+  targetStorage: chLocal,
+});
+equal(
+  readComposerHeightOverride(terminalFontScope("qs-cmp-1", workspaceFontContext("ws-cmp-saved")), chLocal),
+  { size: "compact", percent: 22 },
+  "promoted quick-shell carries composer height",
+);
+equal(readComposerHeightOverride(chQs, chLocal), null, "promoted quick-shell clears old composer height");
+
+pruneWorkspaceFontContexts(new Set(["ws-cmp-saved"]), chLocal);
+equal(readComposerHeightOverride(chWsA, chLocal), null, "deleted workspace composer height pruned");
+equal(
+  readComposerHeightOverride(terminalFontScope("local:default:$cmp", workspaceFontContext("ws-cmp-saved")), chLocal),
+  { size: "expanded", percent: 42 },
+  "kept workspace composer height preserved",
+);
+clearTerminalFontContext(workspaceFontContext("ws-cmp-saved"), chLocal);
+equal(
+  readComposerHeightOverride(terminalFontScope("local:default:$cmp", workspaceFontContext("ws-cmp-saved")), chLocal),
+  null,
+  "cleared workspace removes composer height",
+);
+equal(readComposerHeightOverride(chStandalone, chLocal), { size: "expanded", percent: 45 }, "standalone composer height untouched by workspace clear");
+
+saveComposerHeightOverride(chQs, { size: "expanded", percent: 38 }, chLocal);
+pruneQuickShellFontOverrides(new Set(), chLocal);
+equal(readComposerHeightOverride(chQs, chLocal), null, "orphan quick-shell composer height pruned");
 
 console.log("terminal font preferences unit tests: PASS");
