@@ -1062,9 +1062,21 @@ export class QuickShellDrawer {
       this.discoveryRetryAttempt = 0;
       this.scheduleDiscoveryRefresh(150);
     };
+    const onPageHide = () => {
+      if (this.disposed) return;
+      this.clearDiscoveryRetry();
+      if (this.discoveryDebounceTimer !== undefined) {
+        clearTimeout(this.discoveryDebounceTimer);
+        this.discoveryDebounceTimer = undefined;
+      }
+      this.discoveryAbort?.abort();
+      this.attachAbort?.abort();
+      this.launchAbort?.abort();
+    };
     this.win.addEventListener("resize", onViewportChange);
     this.win.addEventListener("online", onForegroundDiscovery);
     this.win.addEventListener("pageshow", onPageShow);
+    this.win.addEventListener("pagehide", onPageHide);
     doc.addEventListener("visibilitychange", onForegroundDiscovery);
     const vv = this.win.visualViewport;
     vv?.addEventListener("resize", onViewportChange);
@@ -1186,6 +1198,7 @@ export class QuickShellDrawer {
       () => this.win.removeEventListener("resize", onViewportChange),
       () => this.win.removeEventListener("online", onForegroundDiscovery),
       () => this.win.removeEventListener("pageshow", onPageShow),
+      () => this.win.removeEventListener("pagehide", onPageHide),
       () => doc.removeEventListener("visibilitychange", onForegroundDiscovery),
       () => vv?.removeEventListener("resize", onViewportChange),
       () => vv?.removeEventListener("scroll", onViewportChange),
