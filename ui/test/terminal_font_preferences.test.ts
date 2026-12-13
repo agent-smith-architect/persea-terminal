@@ -12,11 +12,14 @@ import {
   ephemeralFontContext,
   migrateTerminalFontContext,
   migrateTerminalFontOverride,
+  overrideForTerminalFontFit,
   pruneQuickShellFontOverrides,
   pruneWorkspaceFontContexts,
   quickShellFontContext,
   readTerminalFontOverride,
   resolveTerminalFont,
+  resolveTerminalFontMode,
+  resolvedTerminalFontEqual,
   saveTerminalFontOverride,
   scratchFontContext,
   terminalFontOverrideDiffersFromDefault,
@@ -163,5 +166,61 @@ equal(readTerminalFontOverride(qs1, localStore), null, "source quick-shell font 
 equal(readTerminalFontOverride(terminalFontScope("qs-scope-1", workspaceFontContext("ws-beta")), localStore), { mode: "px", px: 19 }, "promoted destination inherited quick-shell font");
 equal(pruneQuickShellFontOverrides(new Set(["qs-scope-alive"]), localStore), 1, "prune removes vanished quick-shell font overrides");
 equal(readTerminalFontOverride(qs2, localStore), null, "vanished quick-shell 2 pruned");
+
+// Persistent local fit-width and fit-height modes round-trip across all buckets,
+// differ from the default "both" fit so Reset stays visible, and survive migration.
+const fitStore = new MemoryStorage();
+const fitSessionStore = new MemoryStorage();
+const fitStandalone = terminalFontScope("local:default:$fit");
+const fitWs = terminalFontScope("local:default:$fit", workspaceFontContext("ws-fit"));
+const fitScratch = terminalFontScope("local:default:$fit", scratchFontContext("scr-fit"));
+const fitQs = terminalFontScope("qs-fit-1", quickShellFontContext());
+equal(saveTerminalFontOverride(fitStandalone, { mode: "fit-width" }, fitStore), true, "save standalone fit-width");
+equal(saveTerminalFontOverride(fitWs, { mode: "fit-height" }, fitStore), true, "save workspace fit-height");
+equal(saveTerminalFontOverride(fitScratch, { mode: "fit-width" }, fitSessionStore), true, "save scratch fit-width");
+equal(saveTerminalFontOverride(fitQs, { mode: "fit-height" }, fitStore), true, "save quick-shell fit-height");
+equal(readTerminalFontOverride(fitStandalone, fitStore), { mode: "fit-width" }, "read standalone fit-width");
+equal(readTerminalFontOverride(fitWs, fitStore), { mode: "fit-height" }, "read workspace fit-height");
+equal(readTerminalFontOverride(fitScratch, fitSessionStore), { mode: "fit-width" }, "read scratch fit-width");
+equal(readTerminalFontOverride(fitQs, fitStore), { mode: "fit-height" }, "read quick-shell fit-height");
+equal(resolveTerminalFontMode(null, null), { kind: "fit", fit: "both" }, "default null resolves to fit-both");
+equal(resolveTerminalFontMode({ mode: "auto" }, 16), { kind: "fit", fit: "both" }, "auto resolves to fit-both");
+equal(resolveTerminalFontMode({ mode: "fit-width" }, null), { kind: "fit", fit: "width" }, "fit-width resolves to width");
+equal(resolveTerminalFontMode({ mode: "fit-height" }, 16), { kind: "fit", fit: "height" }, "fit-height resolves to height");
+equal(resolveTerminalFont({ mode: "fit-width" }, 16), null, "fit-width numeric resolver returns null");
+equal(resolveTerminalFont({ mode: "fit-height" }, 16), null, "fit-height numeric resolver returns null");
+equal(terminalFontOverrideDiffersFromDefault({ mode: "fit-width" }, null), true, "fit-width differs from auto default");
+equal(terminalFontOverrideDiffersFromDefault({ mode: "fit-height" }, null), true, "fit-height differs from auto default");
+equal(terminalFontOverrideDiffersFromDefault({ mode: "fit-width" }, 14), true, "fit-width differs from numeric default");
+equal(overrideForTerminalFontFit("both", null), null, "fit-both clears override when default is auto");
+equal(overrideForTerminalFontFit("both", 14), { mode: "auto" }, "fit-both stores auto override when default is numeric");
+equal(overrideForTerminalFontFit("width", null), { mode: "fit-width" }, "fit-width stores fit-width override");
+equal(overrideForTerminalFontFit("height", 14), { mode: "fit-height" }, "fit-height stores fit-height override");
+equal(resolvedTerminalFontEqual({ kind: "fit", fit: "width" }, { kind: "fit", fit: "height" }), false, "distinct fit modes not equal");
+equal(resolvedTerminalFontEqual({ kind: "fit", fit: "width" }, { kind: "fit", fit: "width" }), true, "identical fit modes equal");
+equal(
+  migrateTerminalFontContext(
+    scratchFontContext("scr-fit"),
+    workspaceFontContext("ws-fit-promoted"),
+    { sourceStorage: fitSessionStore, targetStorage: fitStore },
+  ),
+  1,
+  "migrate scratch fit-width override to saved workspace",
+);
+equal(
+  readTerminalFontOverride(terminalFontScope("local:default:$fit", workspaceFontContext("ws-fit-promoted")), fitStore),
+  { mode: "fit-width" },
+  "migrated workspace retains fit-width",
+);
+equal(
+  migrateTerminalFontOverride(fitQs, terminalFontScope("qs-fit-1", workspaceFontContext("ws-fit")), { sourceStorage: fitStore, targetStorage: fitStore }),
+  true,
+  "migrate quick-shell fit-height override",
+);
+equal(
+  readTerminalFontOverride(terminalFontScope("qs-fit-1", workspaceFontContext("ws-fit")), fitStore),
+  { mode: "fit-height" },
+  "promoted quick-shell retains fit-height",
+);
 
 console.log("terminal font preferences unit tests: PASS");

@@ -504,7 +504,7 @@ async function main() {
 
         // 1. Out-of-flow connection pill: displaying "Loading history…" must
         // preserve Keys tile geometry (0 px reflow) and deliver the click.
-        await page.waitForFunction(() => document.querySelector('[aria-label="Fit rows"]')?.dataset.availability !== "no_control");
+        await page.waitForFunction(() => document.querySelector(".persea-unified-size__fit")?.dataset.availability !== "no_control");
         assert(await page.locator(".persea-unified-connection").textContent() === "", `${shape.name}: connection status is not empty after MODE(CONTROL)`);
         await page.locator(".persea-unified-quick-actions").click();
         const keysTile = page.getByRole("button", { name: "Open Terminal Keys", exact: true });

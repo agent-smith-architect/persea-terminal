@@ -107,10 +107,26 @@ assert(source.includes("columns: this.committedColumns, rows,"), "the resize fra
 // generation refit and carries the typed rows; it never becomes a resize frame.
 assert(source.includes('const input = document.createElement("input")')
   && source.includes('actions.className = "persea-unified-size__actions"') && source.includes('form.className = "persea-unified-size__form"')
-  && source.includes('fitWidth.textContent = "↔ Fit width"')
-  && source.includes('fitWidth.setAttribute("aria-label", "Fit width")')
+  && source.includes('fitWidth.textContent = "↔ Fit cols"')
+  && source.includes('fitWidth.setAttribute("aria-label", "Resize tmux width to fit")')
   && source.includes('apply.textContent = "Apply"')
-  && !source.includes('refit.textContent = "Refit"'), "the geometry block must expose Fit width and a single Apply");
+  && !source.includes('refit.textContent = "Refit"'), "the geometry block must expose tmux Fit cols and a single Apply");
+// Clear separation: Text size and tmux window sections are distinct labelled
+// groups, and local text fitting must never touch any tmux resize or refit path.
+assert(source.includes('textSection.className = "persea-unified-view-popover__text"')
+  && source.includes('textSection.setAttribute("role", "group")')
+  && source.includes('textSection.setAttribute("aria-labelledby", textHeadingId)')
+  && source.includes('root.setAttribute("role", "group")')
+  && source.includes('root.setAttribute("aria-labelledby", tmuxHeadingId)')
+  && source.includes('textFitRow.className = "persea-unified-text-fit"'),
+  "Text size and tmux window sections must be distinct labelled groups");
+const fitFontBody = source.match(/private fitFont\([\s\S]*?\n  \}/)?.[0] ?? "";
+const requestTextFitBody = source.match(/private requestTextFit\([\s\S]*?\n  \}/)?.[0] ?? "";
+assert(fitFontBody.length > 0 && requestTextFitBody.length > 0, "local text-fit methods must exist");
+for (const forbidden of ["requestRowsOnly", "requestWidthRefit", "RESIZE_REQUEST", "refitWidth"]) {
+  assert(!fitFontBody.includes(forbidden) && !requestTextFitBody.includes(forbidden),
+    `local text fitting must never reference tmux mutation primitive ${forbidden}`);
+}
 // the typed Apply passes `explicit` so only the keyboard guard is
 // skipped; the measured Fit width keeps every guard.
 assert(source.includes("private requestWidthRefit(columns: number, rows?: number, explicit = false): void")

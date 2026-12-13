@@ -165,7 +165,7 @@ async function main() {
             continue;
           }
           await page.locator(".persea-unified-view-disclosure").click();
-          await page.getByRole("button", { name: "Fit font", exact: true }).click();
+          await page.getByRole("button", { name: "Fit text (both)", exact: true }).click();
           const manual = await rendered();
           console.log(`first-open-font ${ENGINE} ${viewport.width}: ${JSON.stringify({ automatic, manual })}`);
           assert(automatic.font === manual.font && automatic.screen.width === manual.screen.width && automatic.screen.height === manual.screen.height,
@@ -304,24 +304,43 @@ async function main() {
           width: box.width,
           direct: [...node.children].map((child) => child.className),
           zoom: [...node.querySelectorAll(".persea-unified-view-popover__zoom button")].map((button) => button.textContent.trim()),
+          textFit: [...node.querySelectorAll(".persea-unified-text-fit__btn")].map((button) => ({
+            text: button.textContent.trim(),
+            fit: button.dataset.textFit,
+            pressed: button.getAttribute("aria-pressed"),
+          })),
+          textHeading: node.querySelector(".persea-unified-view-popover__text .persea-unified-view-popover__heading")?.textContent.replace(/\s+/g, " ").trim(),
           size: node.querySelector(".persea-unified-size")?.textContent.replace(/\s+/g, " ").trim(),
           inputs,
           themes: node.querySelectorAll(".persea-unified-preference").length,
         };
       });
       assert(viewEvidence.width <= 352.5, `${shape.name}: View popover exceeds the compact 22rem bound: ${JSON.stringify(viewEvidence)}`);
-      assert(JSON.stringify(viewEvidence.zoom) === JSON.stringify(["Zoom out", "Fit font", "Zoom in"]), `${shape.name}: View zoom order is wrong: ${JSON.stringify(viewEvidence)}`);
+      assert(JSON.stringify(viewEvidence.zoom) === JSON.stringify(["Zoom out", "Zoom in"]), `${shape.name}: View zoom order is wrong: ${JSON.stringify(viewEvidence)}`);
+      assert(JSON.stringify(viewEvidence.textFit) === JSON.stringify([
+        { text: "Both", fit: "both", pressed: "true" },
+        { text: "Width", fit: "width", pressed: "false" },
+        { text: "Height", fit: "height", pressed: "false" },
+      ]), `${shape.name}: View text-fit controls are wrong: ${JSON.stringify(viewEvidence)}`);
+      assert(viewEvidence.textHeading?.includes("Text size") && viewEvidence.textHeading.includes("this view only"),
+        `${shape.name}: Text size section heading missing scope: ${JSON.stringify(viewEvidence)}`);
       assert(JSON.stringify(viewEvidence.direct) === JSON.stringify([
-        "persea-unified-view-popover__zoom",
-        "persea-unified-view-popover__font-meta",
+        "persea-unified-view-popover__text",
         "persea-unified-size",
       ]), `${shape.name}: compact View groups are absent or unordered: ${JSON.stringify(viewEvidence)}`);
-      // refit actions first (rows, then width), then the one form
+      // tmux window section: heading, live target actions (rows, then cols), then the one form
       // row of Columns, Rows and a single Apply.
-      assert(viewEvidence.size?.startsWith("↕ Fit rows")
-        && viewEvidence.size.indexOf("↔ Fit width") > viewEvidence.size.indexOf("↕ Fit rows")
-        && viewEvidence.size.indexOf("Cols") > viewEvidence.size.indexOf("↔ Fit width")
-        && viewEvidence.size.indexOf("Rows") > viewEvidence.size.indexOf("Cols")
+      const rowsBtnIdx = viewEvidence.size?.indexOf("↕ ") ?? -1;
+      const colsBtnIdx = viewEvidence.size?.indexOf("↔ ") ?? -1;
+      const colsLabelIdx = colsBtnIdx >= 0 ? (viewEvidence.size?.indexOf("Cols", colsBtnIdx + 6) ?? -1) : -1;
+      const rowsLabelIdx = colsLabelIdx >= 0 ? (viewEvidence.size?.indexOf("Rows", colsLabelIdx) ?? -1) : -1;
+      assert(viewEvidence.size?.includes("tmux window")
+        && viewEvidence.size.includes("all clients")
+        && /↕ (Rows (→|=) \d+|Fit rows)/.test(viewEvidence.size)
+        && /↔ (Cols (→|=) \d+|Fit cols)/.test(viewEvidence.size)
+        && rowsBtnIdx >= 0 && colsBtnIdx > rowsBtnIdx
+        && colsLabelIdx > colsBtnIdx
+        && rowsLabelIdx > colsLabelIdx
         && viewEvidence.size.endsWith("Apply")
         && !viewEvidence.size.includes("Refit")
         && !viewEvidence.size.includes("Terminal size"),
@@ -457,10 +476,124 @@ async function main() {
         await apply.click();
         await page.waitForFunction(() => document.querySelector(".persea-unified-view-disclosure")?.textContent === "80×25");
         assert(await resizeCount() === zero + 1, `${shape.name}: trusted Apply did not emit exactly once`);
-        const fitRows = popover.getByRole("button", { name: "Fit rows", exact: false });
+        const fitRows = popover.locator(".persea-unified-size__fit");
         await fitRows.click();
         await page.waitForFunction((count) => window.fetch("/__fixture/control").then((response) => response.json()).then((value) => value.attachments.reduce((sum, attachment) => sum + attachment.resizes, 0) === count), zero + 2);
         assert((await viewButton.textContent()).startsWith("80×"), `${shape.name}: rows-only Fit changed columns`);
+      }
+
+      // Persistent local Text Fit modes (Width / Height / Both) + zero tmux traffic +
+      // horizontal cursor reveal in fit-height mode respecting manual horizontal scroll.
+      {
+        const beforeTextFitResizes = await resizeCount();
+        const beforeTextFitRefits = (await snapshot()).counters.refits;
+        const beforeTextFitPuts = (await snapshot()).counters.preferencesPut;
+        if (!await popover.isVisible()) {
+          await viewButton.click();
+          await popover.waitFor({ state: "visible" });
+        }
+        await popover.getByRole("button", { name: "Fit text (width)", exact: true }).click();
+        await page.waitForFunction(() => document.querySelector(".persea-unified-terminal")?.dataset.fontFit === "width");
+        const widthState = await page.evaluate(() => {
+          const shell = document.querySelector(".persea-unified-terminal");
+          const scroll = document.querySelector(".persea-unified-scroll");
+          const screen = document.querySelector(".persea-unified-xterm .xterm-screen");
+          return {
+            fontFit: shell?.dataset.fontFit,
+            fontBaseline: shell?.dataset.fontBaseline,
+            widthPressed: document.querySelector('.persea-unified-text-fit__btn[data-text-fit="width"]')?.getAttribute("aria-pressed"),
+            resetHidden: document.querySelector(".persea-unified-view-popover__font-reset")?.hidden,
+            readout: document.querySelector(".persea-unified-view-popover__font-readout")?.textContent?.trim(),
+            screenWidth: screen?.getBoundingClientRect().width ?? 0,
+            clientWidth: scroll?.clientWidth ?? 0,
+            fontSize: parseFloat(getComputedStyle(document.querySelector(".xterm-rows")).fontSize),
+          };
+        });
+        assert(widthState.fontFit === "width" && widthState.fontBaseline === "auto"
+          && widthState.widthPressed === "true" && widthState.resetHidden === false
+          && widthState.readout?.includes("Fit width")
+          && (widthState.screenWidth <= widthState.clientWidth + 2 || widthState.fontSize <= 9.05),
+        `${shape.name}: Fit text (width) did not settle cleanly: ${JSON.stringify(widthState)}`);
+
+        await popover.getByRole("button", { name: "Fit text (height)", exact: true }).click();
+        await page.waitForFunction(() => document.querySelector(".persea-unified-terminal")?.dataset.fontFit === "height");
+        const heightState = await page.evaluate(() => {
+          const shell = document.querySelector(".persea-unified-terminal");
+          const scroll = document.querySelector(".persea-unified-scroll");
+          const screen = document.querySelector(".persea-unified-xterm .xterm-screen");
+          return {
+            fontFit: shell?.dataset.fontFit,
+            fontBaseline: shell?.dataset.fontBaseline,
+            heightPressed: document.querySelector('.persea-unified-text-fit__btn[data-text-fit="height"]')?.getAttribute("aria-pressed"),
+            resetHidden: document.querySelector(".persea-unified-view-popover__font-reset")?.hidden,
+            readout: document.querySelector(".persea-unified-view-popover__font-readout")?.textContent?.trim(),
+            screenHeight: screen?.getBoundingClientRect().height ?? 0,
+            clientHeight: scroll?.clientHeight ?? 0,
+            scrollWidth: scroll?.scrollWidth ?? 0,
+            clientWidth: scroll?.clientWidth ?? 0,
+            fontSize: parseFloat(getComputedStyle(document.querySelector(".xterm-rows")).fontSize),
+          };
+        });
+        assert(heightState.fontFit === "height" && heightState.fontBaseline === "auto"
+          && heightState.heightPressed === "true" && heightState.resetHidden === false
+          && heightState.readout?.includes("Fit height")
+          && (heightState.screenHeight <= heightState.clientHeight + 2 || heightState.fontSize <= 9.05),
+        `${shape.name}: Fit text (height) did not settle cleanly: ${JSON.stringify(heightState)}`);
+
+        // Verify fit-height persists across reload on the same device without tmux resize.
+        await page.reload({ waitUntil: "load" });
+        await page.waitForFunction(() => document.querySelector(".xterm-rows")?.textContent?.includes("fixture-live"));
+        assert(await page.evaluate(() => document.querySelector(".persea-unified-terminal")?.dataset.fontFit) === "height",
+          `${shape.name}: Fit text (height) did not persist across reload`);
+
+        // When fit-height overflows horizontally (e.g. phone portrait), moving the cursor
+        // past the right edge reveals the cursor column, and manual horizontal scroll away
+        // is respected rather than yanked back on passive output.
+        const horizOverflow = await page.evaluate(() => {
+          const scroll = document.querySelector(".persea-unified-scroll");
+          return Boolean(scroll && scroll.scrollWidth > scroll.clientWidth + 16);
+        });
+        if (horizOverflow) {
+          await control({ writeLive: `\r\n${"X".repeat(79)}` });
+          await page.waitForFunction(() => document.querySelector(".xterm-rows")?.textContent?.includes("X".repeat(20)), null, { timeout: 5_000 });
+          await page.waitForFunction(() => (document.querySelector(".persea-unified-scroll")?.scrollLeft ?? 0) > 0, null, { timeout: 5_000 })
+            .catch(async (err) => {
+              const diag = await page.evaluate(() => {
+                const scroll = document.querySelector(".persea-unified-scroll");
+                const shell = document.querySelector(".persea-unified-terminal");
+                return {
+                  fontFit: shell?.dataset.fontFit,
+                  scrollWidth: scroll?.scrollWidth,
+                  clientWidth: scroll?.clientWidth,
+                  scrollLeft: scroll?.scrollLeft,
+                  textSample: document.querySelector(".xterm-rows")?.textContent?.slice(-120),
+                };
+              });
+              throw new Error(`${shape.name}: fit-height horizontal reveal timed out: ${JSON.stringify(diag)}; ${err}`);
+            });
+          const afterRevealLeft = await page.evaluate(() => document.querySelector(".persea-unified-scroll")?.scrollLeft ?? 0);
+          assert(afterRevealLeft > 0, `${shape.name}: fit-height did not pan horizontally to reveal cursor`);
+          await page.evaluate(() => {
+            const scroll = document.querySelector(".persea-unified-scroll");
+            scroll.dispatchEvent(new WheelEvent("wheel", { deltaX: -200, bubbles: true }));
+            scroll.scrollLeft = 0;
+          });
+          await page.waitForTimeout(80);
+          await control({ writeLive: "Z" });
+          await page.waitForTimeout(120);
+          const afterManualHold = await page.evaluate(() => document.querySelector(".persea-unified-scroll")?.scrollLeft ?? -1);
+          assert(afterManualHold === 0, `${shape.name}: passive output yanked manual horizontal scroll in fit-height mode (scrollLeft=${afterManualHold})`);
+        }
+
+        // Reset restores fit-both cleanly and hides Reset again.
+        await viewButton.click();
+        await popover.waitFor({ state: "visible" });
+        await popover.locator(".persea-unified-view-popover__font-reset").click();
+        await page.waitForFunction(() => document.querySelector(".persea-unified-terminal")?.dataset.fontFit === "both");
+        assert(await popover.locator(".persea-unified-view-popover__font-reset").isHidden(), `${shape.name}: Reset did not hide after restoring default Fit both`);
+        const afterTextFitSnap = await snapshot();
+        assert(await resizeCount() === beforeTextFitResizes && afterTextFitSnap.counters.refits === beforeTextFitRefits && afterTextFitSnap.counters.preferencesPut === beforeTextFitPuts,
+          `${shape.name}: local text-fit modes emitted unexpected tmux resize/refit or server preference PUT`);
       }
       await page.keyboard.press("Escape");
 

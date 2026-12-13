@@ -537,7 +537,9 @@ async function main() {
           && geometry.measures.inputs.map((input) => input.name).join(",") === "Columns,Rows"
           && geometry.measures.apply.text === "Apply",
         `${shape.name}: geometry form does not read Columns, Rows, Apply: ${JSON.stringify(geometry.measures)}`);
-        assert(geometry.measures.actions.map((action) => action.text).join(",") === "↕ Fit rows,↔ Fit width"
+        assert(geometry.measures.actions.length === 2
+          && /^↕ (Rows (→|=) \d+|Fit rows)$/.test(geometry.measures.actions[0].text)
+          && /^↔ (Cols (→|=) \d+|Fit cols)$/.test(geometry.measures.actions[1].text)
           && geometry.measures.actions.every((action) => action.box.bottom <= formBoxes[0].top + 1),
         `${shape.name}: refit actions are not ordered above the size form: ${JSON.stringify(geometry.measures)}`);
         // a three-digit box (3.4rem at the 16px floor ≈ 54px),
@@ -627,7 +629,7 @@ async function main() {
           await page.locator(".persea-unified-view-disclosure").click();
         }
         await page.getByRole("button", { name: "Zoom out", exact: true }).click();
-        await page.getByRole("button", { name: "Fit font", exact: true }).click();
+        await page.getByRole("button", { name: "Fit text (both)", exact: true }).click();
         await page.getByRole("button", { name: "Zoom in", exact: true }).click();
         // no Appearance rows in the View popover any more.
         assert(await page.locator(".persea-unified-view-popover .persea-unified-preference").count() === 0, `${shape.name}: a preference picker leaked into the View popover`);
@@ -653,7 +655,7 @@ async function main() {
         assert(rowRequests.length === 1 && rowRequests[0].columns === geometry.columns && rowRequests[0].rows === targetRows,
           `${shape.name}: Rows action did not emit exactly one rows-only request: ${JSON.stringify(rowRequests)}`);
 
-        await page.getByRole("button", { name: "Fit rows", exact: true }).click();
+        await page.locator(".persea-unified-view-popover .persea-unified-size__fit").click();
         for (let attempt = 0; attempt < 50; attempt += 1) {
           if (resizeCount(await snapshot()) === resizeCount(afterRows) + 1) break;
           await delay(50);

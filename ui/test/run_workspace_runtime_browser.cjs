@@ -30,8 +30,7 @@ const STATE = `(() => {
   const inside = (el, cell) => { if (!el) return false; const r = el.getBoundingClientRect(); const b = cell.getBoundingClientRect(); const x = r.x + r.width / 2; const y = r.y + r.height / 2; return x >= b.x && x <= b.x + b.width && y >= b.y && y <= b.y + b.height; };
   const cells = [...document.querySelectorAll(".ws-cell")].map((c) => {
     const view = c.querySelector(".persea-unified-view-disclosure");
-    const fit = [...c.querySelectorAll(".persea-unified-view-popover button")]
-      .find((button) => (button.getAttribute("aria-label") || button.textContent || "").trim() === "Fit rows");
+    const fit = c.querySelector(".persea-unified-view-popover .persea-unified-size__fit");
     const take = c.querySelector(".persea-unified-notice__take-control");
     const opener = c.querySelector(".persea-unified-quick-actions");
     const composerToggle = c.querySelector(".persea-unified-composer-toggle");
@@ -105,7 +104,7 @@ const STATE = `(() => {
       header: rect(header), toolbar: rect(toolbar), toolbarStamp: toolbar?.dataset.wsToolbarStamp ?? null,
       toolbarCount: c.querySelectorAll(".persea-unified-toolbar").length,
       geometryCount: c.querySelectorAll(".persea-unified-geometry").length,
-      fitCount: [...c.querySelectorAll(".persea-unified-view-popover button")].filter((button) => (button.getAttribute("aria-label") || button.textContent || "").trim() === "Fit rows").length,
+      fitCount: c.querySelectorAll(".persea-unified-view-popover .persea-unified-size__fit").length,
       composeCount: c.querySelectorAll(".persea-unified-composer-toggle").length,
       moreCount: c.querySelectorAll(".persea-unified-toolbar__more").length,
       quickActionsCount: c.querySelectorAll(".persea-unified-quick-actions").length,
@@ -1615,13 +1614,13 @@ async function main() {
         && tabOrder[0] === "Session ws01 \u2014 Control. Show session details"
         && tabOrder[1] === "Select terminal text"
         && tabOrder[2] === "Open clipboard"
-        && /^View and size, committed 80×/.test(tabOrder[3])
+        && /^Text size and tmux size, tmux 80×/.test(tabOrder[3])
         && JSON.stringify(tabOrder.slice(4)) === JSON.stringify(["Quick actions", "Open composer", "Terminal input"]),
       "compact toolbar Tab order must be enabled semantic disclosures then terminal", tabOrder);
       const viewOwner = (await tab.state()).cells.find((cell) => cell.viewPoint !== null);
       assert(viewOwner?.viewPoint, `${id}: no trusted View target in six-pane workspace`);
       await tab.trustedClick(viewOwner.viewPoint);
-      await tab.evaluate(`document.querySelector(".ws-cell .persea-unified-view-popover button").focus()`);
+      await tab.evaluate(`document.querySelector(".ws-cell .persea-unified-view-popover button:not([hidden])").focus()`);
       const directViewOpen = await tab.evaluate(`(() => { const view=document.querySelector(".ws-cell .persea-unified-view-disclosure"); const popover=document.querySelector(".ws-cell .persea-unified-view-popover"); const box=popover?.getBoundingClientRect(); return { expanded:view?.getAttribute("aria-expanded"), hidden:popover?.hidden, display:popover ? getComputedStyle(popover).display : null, box:box ? {x:box.x,y:box.y,w:box.width,h:box.height} : null }; })()`);
       const workspaceViewOpen = await tab.state();
       const openViews = workspaceViewOpen.cells.filter((cell) => cell.viewPopover !== null);
@@ -1653,7 +1652,7 @@ async function main() {
       const outsideFocus = await tab.evaluate(`(() => {
         const toolbar = document.querySelector(".ws-cell .persea-unified-toolbar");
         const view = toolbar.querySelector(".persea-unified-view-disclosure");
-        const first = toolbar.querySelector(".persea-unified-view-popover button");
+        const first = toolbar.querySelector(".persea-unified-view-popover button:not([hidden])");
         view.click();
         first.focus();
         document.body.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }));

@@ -18,7 +18,7 @@ import { clipboardIcon } from "./clipboard_icons";
 import "./terminal_menu.css";
 import "./scrollback_control.css";
 import { createScrollbackControl, readScrollbackRows, readTerminalScrollbackRows, saveTerminalScrollbackRows, terminalScrollbackOverride, type ScrollbackRows } from "./scrollback_preferences";
-import { clampTerminalFontPx, readTerminalFontOverride, resolveTerminalFont, saveTerminalFontOverride, terminalFontOverrideDiffersFromDefault, terminalFontScope, type TerminalFontOverride } from "./terminal_font_preferences";
+import { clampTerminalFontPx, overrideForTerminalFontFit, readTerminalFontOverride, resolveTerminalFontMode, resolvedTerminalFontEqual, saveTerminalFontOverride, terminalFontOverrideDiffersFromDefault, terminalFontScope, type ResolvedTerminalFont, type TerminalFontFit, type TerminalFontOverride } from "./terminal_font_preferences";
 import { DEFAULT_COMPOSER_FONT_SIZE, type OperatorPreferenceSnapshot, type OperatorPreferenceSubscription } from "./operator_preferences";
 import { boundedFetch } from "./bounded_fetch";
 import { parseDashboardFavorites } from "./dashboard_favorites";
@@ -140,9 +140,9 @@ const UNIFIED_EXPLAINERS: ReadonlyArray<Readonly<{ topic: UnifiedExplainerTopic;
   Object.freeze({ topic: "copy", title: "Copy", detail: "Copies the selection to this device and adds it to your shared Clipboard. Copying selected Persea text with the device’s Copy command also shares it; copies made in other apps can be pasted or saved from Clipboard." }),
   Object.freeze({ topic: "select", title: "Select", detail: "Freezes a selectable copy of the terminal so you can select text with your finger (a long press on the terminal does the same). Tap blank terminal space to return to typing, or tap Select again or press Escape to leave without copying." }),
   Object.freeze({ topic: "paste", title: "Paste / Copy", detail: "Opens Clipboard with Paste from this device at the top and your shared items below. Pasting text never appends Enter (unsafe multiline text and images open in the composer for review); Save from device stores an item without pasting. While text is selected, this control becomes Copy." }),
-  Object.freeze({ topic: "fit", title: "Fit rows / Fit width", detail: "Fit rows changes terminal rows to fit the visible height. Fit width rebuilds this session at the column count that fits the visible width. Both run only when you tap them. Both fix the tmux window at the new size, so other terminals attached to this session no longer resize it. To give sizing back to those terminals, run tmux set-option -wu window-size in that window." }),
-  Object.freeze({ topic: "view", title: "View and size", detail: "Opens text zoom and explicit terminal-size controls." }),
-  Object.freeze({ topic: "size", title: "Terminal size", detail: "Type columns and rows, then Apply. A row-only change resizes in place; a column change rebuilds this session at that width, carrying the rows you typed. Like Fit, Apply fixes the tmux window at that size for every terminal attached to this session." }),
+  Object.freeze({ topic: "fit", title: "tmux Fit rows / cols", detail: "Changes the real tmux window size for all connected clients. Rows resizes in place; Cols rebuilds this session at the column count that fits the visible width. Both run only when you tap them and fix the tmux window at the new size. To give sizing back to other clients, run tmux set-option -wu window-size in that window." }),
+  Object.freeze({ topic: "view", title: "Text size and tmux size", detail: "Opens two separate controls: Text size (this pane only, never resizes tmux) and tmux window (resizes the real tmux session for all connected clients)." }),
+  Object.freeze({ topic: "size", title: "tmux window size", detail: "Type columns and rows, then Apply. A row-only change resizes in place; a column change rebuilds this session at that width, carrying the rows you typed. Like Fit rows / cols, Apply fixes the tmux window at that size for every terminal attached to this session." }),
   Object.freeze({ topic: "sessions", title: "Sessions", detail: "Choose a named session for this terminal view, or return to the Dashboard." }),
 ]);
 
@@ -194,6 +194,15 @@ const UNIFIED_SEED_FONT_SIZE = 14;
 // infer "auto" from a number that an operator could also have chosen.
 function fontBaselineAttribute(preference: number | null): string {
   return preference === null ? "auto" : String(preference);
+}
+
+function fontFitAttribute(resolved: ResolvedTerminalFont): string {
+  return resolved.kind === "fit" ? resolved.fit : "px";
+}
+
+function formatRenderedFontPx(px: number): string {
+  const rounded = Math.round(px * 10) / 10;
+  return Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(1);
 }
 
 /**
@@ -908,11 +917,16 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   private composerFontPreference = DEFAULT_COMPOSER_FONT_SIZE;
   // Global default terminal font size from Dashboard Appearance (`null` = auto-fit).
   private defaultFont: number | null = null;
-  // Optional per-terminal, per-device font override set via this terminal's View
-  // popover (Zoom in/out/Fit font). Never writes to the global server record.
+  // Optional per-terminal, per-device font override set via this terminal's Text
+  // size controls (A−/A+/Fit Both/Width/Height). Never writes to the global server record.
   private fontOverride: TerminalFontOverride | null = null;
   private fontReadout!: HTMLElement;
   private fontResetButton!: HTMLButtonElement;
+  private textSectionScope!: HTMLSpanElement;
+  private textFitButtons!: Readonly<Record<TerminalFontFit, HTMLButtonElement>>;
+  private lastFitClamp: "none" | "min" | "max" = "none";
+  private userHorizScrollEpoch = 0;
+  private autoHorizFollow = true;
   // Transient, non-blocking notices ("Control taken from another window").
   private readonly toast: HTMLElement;
   private toastTimer?: ReturnType<typeof setTimeout>;
@@ -965,6 +979,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     shell.dataset.theme = initialTheme.id;
     shell.dataset.terminalPosition = this.terminalPosition;
     shell.dataset.fontBaseline = fontBaselineAttribute(this.effectiveFont());
+    shell.dataset.fontFit = fontFitAttribute(this.resolvedFont());
     shell.dataset.fontSource = this.fontOverride !== null ? "terminal" : "default";
     shell.style.setProperty("--persea-composer-font-size", `${this.composerFontPreference}px`);
     shell.dataset.composerFont = String(this.composerFontPreference);
@@ -1094,7 +1109,33 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     viewPopover.id = `persea-unified-view-${(toolbarSerial += 1)}`;
     viewPopover.hidden = true;
     viewPopover.setAttribute("role", "group");
-    viewPopover.setAttribute("aria-label", "View and size");
+    viewPopover.setAttribute("aria-label", "Text size and tmux size");
+
+    // Section 1: local rendering text size only — never emits a tmux resize.
+    const textSection = document.createElement("div");
+    textSection.className = "persea-unified-view-popover__text";
+    textSection.setAttribute("role", "group");
+    const textHeadingId = `persea-unified-text-heading-${(toolbarSerial += 1)}`;
+    textSection.setAttribute("aria-labelledby", textHeadingId);
+    const textSectionHead = document.createElement("div");
+    textSectionHead.className = "persea-unified-view-popover__section-head";
+    const textHeading = document.createElement("div");
+    textHeading.className = "persea-unified-view-popover__heading";
+    textHeading.id = textHeadingId;
+    const textTitle = document.createElement("span");
+    textTitle.className = "persea-unified-view-popover__title";
+    textTitle.textContent = "Text size";
+    const textScope = document.createElement("span");
+    textScope.className = "persea-unified-view-popover__scope";
+    textScope.textContent = this.workspaceCellMode ? " \u00b7 this pane only" : " \u00b7 this view only";
+    textHeading.append(textTitle, textScope);
+    const fontResetButton = document.createElement("button");
+    fontResetButton.type = "button";
+    fontResetButton.className = "persea-unified-view-popover__font-reset";
+    fontResetButton.textContent = "Reset";
+    fontResetButton.hidden = true;
+    textSectionHead.append(textHeading, fontResetButton);
+
     const viewZoom = document.createElement("div");
     viewZoom.className = "persea-unified-view-popover__zoom";
     const zoomOut = document.createElement("button");
@@ -1102,41 +1143,61 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     zoomOut.className = "persea-unified-view-popover__zoom-symbol persea-unified-view-popover__zoom-out";
     zoomOut.textContent = "Zoom out";
     zoomOut.setAttribute("aria-label", "Zoom out");
-    zoomOut.title = "Zoom out";
-    const fit = document.createElement("button");
-    fit.type = "button";
-    // Presentation only. Named apart from the geometry action on purpose: two
-    // controls called "Fit" next to each other, one of which changes the real
-    // tmux window and one of which does not, is a trap.
-    fit.textContent = "Fit font";
-    fit.title = "Fit font size to the visible area";
+    zoomOut.title = "Decrease text size (this view only)";
+    const fontReadout = document.createElement("span");
+    fontReadout.className = "persea-unified-view-popover__font-readout";
+    fontReadout.setAttribute("aria-live", "polite");
     const zoomIn = document.createElement("button");
     zoomIn.type = "button";
     zoomIn.className = "persea-unified-view-popover__zoom-symbol persea-unified-view-popover__zoom-in";
     zoomIn.textContent = "Zoom in";
     zoomIn.setAttribute("aria-label", "Zoom in");
-    zoomIn.title = "Zoom in";
-    viewZoom.append(zoomOut, fit, zoomIn);
-    const viewFontMeta = document.createElement("div");
-    viewFontMeta.className = "persea-unified-view-popover__font-meta";
-    const fontReadout = document.createElement("span");
-    fontReadout.className = "persea-unified-view-popover__font-readout";
-    fontReadout.setAttribute("aria-live", "polite");
-    const fontResetButton = document.createElement("button");
-    fontResetButton.type = "button";
-    fontResetButton.className = "persea-unified-view-popover__font-reset";
-    fontResetButton.textContent = "Reset";
-    fontResetButton.hidden = true;
-    viewFontMeta.append(fontReadout, fontResetButton);
+    zoomIn.title = "Increase text size (this view only)";
+    viewZoom.append(zoomOut, fontReadout, zoomIn);
+
+    const textFitRow = document.createElement("div");
+    textFitRow.className = "persea-unified-text-fit";
+    textFitRow.setAttribute("role", "group");
+    textFitRow.setAttribute("aria-label", "Fit text");
+    const textFitLabel = document.createElement("span");
+    textFitLabel.className = "persea-unified-text-fit__label";
+    textFitLabel.setAttribute("aria-hidden", "true");
+    textFitLabel.textContent = "Fit text";
+    const makeTextFitButton = (mode: TerminalFontFit, label: string, ariaLabel: string, title: string): HTMLButtonElement => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "persea-unified-text-fit__btn";
+      btn.dataset.textFit = mode;
+      btn.textContent = label;
+      btn.setAttribute("aria-label", ariaLabel);
+      btn.setAttribute("aria-pressed", "false");
+      btn.title = title;
+      return btn;
+    };
+    const fitTextBoth = makeTextFitButton("both", "Both", "Fit text (both)", "Fit text to width and height (this view only)");
+    const fitTextWidth = makeTextFitButton("width", "Width", "Fit text (width)", "Fit text to width; scroll vertically (this view only)");
+    const fitTextHeight = makeTextFitButton("height", "Height", "Fit text (height)", "Fit text to height; scroll horizontally if needed (this view only)");
+    const textFitGroup = document.createElement("div");
+    textFitGroup.className = "persea-unified-text-fit__group";
+    textFitGroup.append(fitTextBoth, fitTextWidth, fitTextHeight);
+    textFitRow.append(textFitLabel, textFitGroup);
+    textSection.append(textSectionHead, viewZoom, textFitRow);
+
+    this.textSectionScope = textScope;
     this.fontReadout = fontReadout;
     this.fontResetButton = fontResetButton;
+    this.textFitButtons = Object.freeze({
+      both: fitTextBoth,
+      width: fitTextWidth,
+      height: fitTextHeight,
+    });
     const geometryReadout = document.createElement("button");
     geometryReadout.type = "button";
     geometryReadout.className = "persea-unified-geometry persea-unified-view-disclosure";
     geometryReadout.setAttribute("aria-live", "polite");
     geometryReadout.setAttribute("aria-controls", viewPopover.id);
     geometryReadout.setAttribute("aria-expanded", "false");
-    geometryReadout.title = "View and size";
+    geometryReadout.title = "Text size and tmux size";
     // Select is a plain toggle (Select ⇄ Selecting) whose second tap
     // always leaves the frozen overlay, selection or not. The copy of that
     // selection lives on the Paste slot next to it: while text is selected
@@ -1246,9 +1307,9 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     const fitHint = document.createElement("button");
     fitHint.type = "button";
     fitHint.className = "persea-unified-fit-hint";
-    fitHint.textContent = "Tap \u2195 to fit rows";
+    fitHint.textContent = "Tap \u2195 to fit tmux rows";
     fitHint.title = "Dismiss";
-    fitHint.setAttribute("aria-label", "Tap \u2195 to fit rows (dismiss this hint)");
+    fitHint.setAttribute("aria-label", "Tap \u2195 to fit tmux rows (dismiss this hint)");
     fitHint.hidden = true;
     this.cleanupListeners.push(bindGenerationFencedClickActivation(
       fitHint,
@@ -1258,9 +1319,9 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     ));
     const viewSize = this.createGeometryForm("view");
     // Theme remains on the dashboard, and the composer face now lives in the
-    // composer header. This popover keeps what is about THIS terminal's view —
-    // zoom and size.
-    viewPopover.append(viewZoom, viewFontMeta, viewSize);
+    // composer header. This popover separates local text sizing from explicit
+    // tmux window sizing into two unmistakably scoped sections.
+    viewPopover.append(textSection, viewSize);
     if (options.capabilityMode === "observe") {
       composerToggle.hidden = true;
       const modeBadge = document.createElement("span");
@@ -1754,7 +1815,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     const fitWidthChipAction = document.createElement("button");
     fitWidthChipAction.type = "button";
     fitWidthChipAction.className = "persea-unified-fit-chip__action";
-    fitWidthChipAction.textContent = "Fit width";
+    fitWidthChipAction.textContent = "tmux width";
     const fitWidthChipDismiss = document.createElement("button");
     fitWidthChipDismiss.type = "button";
     fitWidthChipDismiss.className = "persea-unified-fit-chip__dismiss";
@@ -2418,6 +2479,10 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       if (!unchangedProgrammatic && (movedDistance > 2 || movedLeft > 2)) {
         this.lastUserScrollAt = performance.now();
         this.userScrollEpoch += 1;
+        if (movedLeft > 2) {
+          this.userHorizScrollEpoch += 1;
+          this.autoHorizFollow = this.isCursorHorizontallyVisible();
+        }
       }
       const atBottom = this.isFollowingTail();
       if (this.terminal.buffer.active.type === "normal" && (atBottom || !unchangedProgrammatic)) {
@@ -2795,7 +2860,9 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.cleanupListeners.push(
       bindGenerationFencedClickActivation(zoomOut, () => this.setFontSize(this.renderedFontSize() - 1), () => !this.closed, () => this.keyInteractionGeneration),
       bindGenerationFencedClickActivation(zoomIn, () => this.setFontSize(this.renderedFontSize() + 1), () => !this.closed, () => this.keyInteractionGeneration),
-      bindGenerationFencedClickActivation(fit, () => this.requestAutoFont(), () => !this.closed, () => this.keyInteractionGeneration),
+      bindGenerationFencedClickActivation(fitTextBoth, () => this.requestTextFit("both"), () => !this.closed, () => this.keyInteractionGeneration),
+      bindGenerationFencedClickActivation(fitTextWidth, () => this.requestTextFit("width"), () => !this.closed, () => this.keyInteractionGeneration),
+      bindGenerationFencedClickActivation(fitTextHeight, () => this.requestTextFit("height"), () => !this.closed, () => this.keyInteractionGeneration),
       bindGenerationFencedClickActivation(fontResetButton, () => this.resetFontToDefault(), () => !this.closed, () => this.keyInteractionGeneration),
     );
     this.syncFontPresentation();
@@ -2866,7 +2933,9 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
         && !this.pendingRefit
         && !this.selectMode
       ) {
+        this.autoHorizFollow = true;
         this.scrollToBottom();
+        this.revealCursorHorizontally(true);
       }
       this.sendInput(new TextEncoder().encode(value), userInitiated, automatedReply);
     }));
@@ -3043,13 +3112,13 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     if (this.closed) return;
     this.applyTheme(snapshot.preferences.theme);
     this.applyTerminalPosition(snapshot.preferences.terminalPosition);
-    const prevEffective = this.effectiveFont();
+    const prevResolved = this.resolvedFont();
     this.defaultFont = snapshot.preferences.fontSize;
-    const nextEffective = this.effectiveFont();
+    const nextResolved = this.resolvedFont();
     this.syncFontPresentation();
-    if (this.fontOverride === null && prevEffective !== nextEffective) {
-      if (nextEffective === null) this.autoFitFont();
-      else this.applyFontSize(nextEffective, this.captureAnchor());
+    if (this.fontOverride === null && !resolvedTerminalFontEqual(prevResolved, nextResolved)) {
+      if (nextResolved.kind === "fit") this.autoFitFont();
+      else this.applyFontSize(nextResolved.px, this.captureAnchor());
     }
     this.applyComposerFontSize(snapshot.preferences.composerFontSize);
   }
@@ -5885,13 +5954,13 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.fitWidthChipDismissedKey = "";
     this.fitWidthChip.hidden = true;
     this.applyScrollbackRows(value.historyRows ?? readTerminalScrollbackRows(this.scrollbackScope));
-    const prevEffectiveFont = this.effectiveFont();
+    const prevResolvedFont = this.resolvedFont();
     this.fontOverride = readTerminalFontOverride(this.fontScope());
-    const nextEffectiveFont = this.effectiveFont();
+    const nextResolvedFont = this.resolvedFont();
     this.syncFontPresentation();
-    if (prevEffectiveFont !== nextEffectiveFont) {
-      if (nextEffectiveFont === null) this.autoFitFont();
-      else this.applyFontSize(nextEffectiveFont, this.captureAnchor());
+    if (!resolvedTerminalFontEqual(prevResolvedFont, nextResolvedFont)) {
+      if (nextResolvedFont.kind === "fit") this.autoFitFont();
+      else this.applyFontSize(nextResolvedFont.px, this.captureAnchor());
     }
     // The transcript has just been cleared and the new session has not
     // committed anything yet, so the viewport is blank. Restore the same
@@ -6865,11 +6934,23 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       ? `${this.committedColumns}\u00d7${this.committedRows}`
       : "";
     this.geometryReadout.textContent = readout;
-    this.geometryReadout.setAttribute("aria-label", readout === "" ? "View and size" : `View and size, committed ${readout}`);
+    this.geometryReadout.setAttribute("aria-label", readout === "" ? "Text size and tmux size" : `Text size and tmux size, tmux ${readout}`);
     const fitRowsMeasurement = this.measureFitRows();
     const fitWidthMeasurement = this.measureFitColumns();
     const fitRowsAvailability = this.geometryAvailability("fit_rows", false, fitRowsMeasurement);
     const fitWidthAvailability = this.geometryAvailability("fit_width", false, fitWidthMeasurement);
+    const fitRowsText = fitRowsMeasurement !== undefined
+      ? (fitRowsMeasurement === this.committedRows ? `\u2195 Rows = ${fitRowsMeasurement}` : `\u2195 Rows \u2192 ${fitRowsMeasurement}`)
+      : "\u2195 Fit rows";
+    const fitRowsAria = fitRowsMeasurement !== undefined
+      ? `Resize tmux to ${fitRowsMeasurement} rows`
+      : "Resize tmux rows to fit";
+    const fitWidthText = fitWidthMeasurement !== undefined
+      ? (fitWidthMeasurement === this.committedColumns ? `\u2194 Cols = ${fitWidthMeasurement}` : `\u2194 Cols \u2192 ${fitWidthMeasurement}`)
+      : "\u2194 Fit cols";
+    const fitWidthAria = fitWidthMeasurement !== undefined
+      ? `Resize tmux to ${fitWidthMeasurement} columns`
+      : "Resize tmux width to fit";
     for (const form of this.geometryForms) {
       // A focus transfer can briefly leave the form unfocused. While Apply is
       // pending, the committed size is still old and must not replace its draft.
@@ -6888,12 +6969,16 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       form.apply.textContent = this.refitPending ? "Refitting…" : this.fitPending ? "Applying…" : "Apply";
       form.fitRows.disabled = false;
       form.fitWidth.disabled = false;
-      this.renderGeometryAvailability(form.fitRows, fitRowsAvailability, "Fit terminal rows to the visible height");
+      form.fitRows.textContent = fitRowsText;
+      form.fitRows.setAttribute("aria-label", fitRowsAria);
+      form.fitWidth.textContent = fitWidthText;
+      form.fitWidth.setAttribute("aria-label", fitWidthAria);
+      this.renderGeometryAvailability(form.fitRows, fitRowsAvailability, "Resize tmux window height to fit this view (affects all clients)");
       this.renderGeometryAvailability(form.fitWidth, fitWidthAvailability,
         fitWidthMeasurement === undefined
-          ? "Fit terminal width to the visible area"
+          ? "Resize tmux window width to fit this view (affects all clients)"
           : `Rebuild this session at ${fitWidthMeasurement} columns to fit the visible width`);
-      this.renderGeometryAvailability(form.apply, applyAvailability, "Apply the typed columns and rows");
+      this.renderGeometryAvailability(form.apply, applyAvailability, "Apply the typed tmux columns and rows (affects all clients)");
       const currentAction = form.reason.dataset.action as UnifiedGeometryAction | undefined;
       if (currentAction !== undefined && !form.reason.hidden) {
         const current = currentAction === "fit_rows" ? fitRowsAvailability
@@ -7183,20 +7268,36 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     const root = document.createElement("div");
     root.className = "persea-unified-size";
     root.dataset.surface = surface;
+    root.setAttribute("role", "group");
+    const tmuxHeadingId = `persea-unified-tmux-heading-${(geometrySerial += 1)}`;
+    root.setAttribute("aria-labelledby", tmuxHeadingId);
+    const tmuxHead = document.createElement("div");
+    tmuxHead.className = "persea-unified-view-popover__section-head";
+    const tmuxHeading = document.createElement("div");
+    tmuxHeading.className = "persea-unified-view-popover__heading";
+    tmuxHeading.id = tmuxHeadingId;
+    const tmuxTitle = document.createElement("span");
+    tmuxTitle.className = "persea-unified-view-popover__title";
+    tmuxTitle.textContent = "tmux window";
+    const tmuxScope = document.createElement("span");
+    tmuxScope.className = "persea-unified-view-popover__scope persea-unified-view-popover__scope--tmux";
+    tmuxScope.textContent = " \u00b7 all clients";
+    tmuxHeading.append(tmuxTitle, tmuxScope);
+    tmuxHead.append(tmuxHeading);
     const actions = document.createElement("div");
     actions.className = "persea-unified-size__actions";
     const fitRows = document.createElement("button");
     fitRows.type = "button";
     fitRows.className = "persea-unified-size__secondary persea-unified-size__fit";
     fitRows.textContent = "↕ Fit rows";
-    fitRows.title = "Fit terminal rows to the visible height";
-    fitRows.setAttribute("aria-label", "Fit rows");
+    fitRows.title = "Resize tmux window height to fit this view (affects all clients)";
+    fitRows.setAttribute("aria-label", "Resize tmux rows to fit");
     const fitWidth = document.createElement("button");
     fitWidth.type = "button";
     fitWidth.className = "persea-unified-size__secondary persea-unified-size__fit-width";
-    fitWidth.textContent = "↔ Fit width";
+    fitWidth.textContent = "↔ Fit cols";
     fitWidth.title = "Rebuild this terminal at the column count that fits the visible width";
-    fitWidth.setAttribute("aria-label", "Fit width");
+    fitWidth.setAttribute("aria-label", "Resize tmux width to fit");
     actions.append(fitRows, fitWidth);
     const form = document.createElement("div");
     form.className = "persea-unified-size__form";
@@ -7263,7 +7364,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       () => rows.removeEventListener("input", onInput),
     );
     form.append(columnsField.label, rowsField.label, apply);
-    root.append(actions, form, reason);
+    root.append(tmuxHead, actions, form, reason);
     this.geometryForms.push(view);
     return root;
   }
@@ -8034,6 +8135,9 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.projectedRow = historyRows;
     this.viewport.scrollTop = Math.max(0, Math.min(maximumTop, targetTop));
     this.lastSyncedScrollTop = this.viewport.scrollTop;
+    if (followTail) {
+      this.revealCursorHorizontally(false);
+    }
     this.parkedAnchor = undefined;
     this.renderHistoryBackdrop();
     if (this.searchOpen) this.syncLiveSearchHighlight(this.searchSegments);
@@ -8209,6 +8313,9 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.setSheet(false);
     this.clearLinkInteractions();
     this.workspaceCellMode = workspaceCell;
+    if (this.textSectionScope) {
+      this.textSectionScope.textContent = workspaceCell ? " \u00b7 this pane only" : " \u00b7 this view only";
+    }
     if (workspaceCell && this.identityDashboardLink) {
       this.identityDashboardLink.hidden = true;
       this.identityDashboardLink.remove();
@@ -8326,9 +8433,9 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       this.fitWidthChip.hidden = true;
       return;
     }
-    this.fitWidthChipAction.textContent = `Fit ${measuredCols} cols`;
-    this.fitWidthChipAction.title = `Rebuild session at ${measuredCols} columns to fit this pane (explicit resize)`;
-    this.fitWidthChipAction.setAttribute("aria-label", `Fit terminal width to ${measuredCols} columns`);
+    this.fitWidthChipAction.textContent = `tmux \u2192 ${measuredCols} cols`;
+    this.fitWidthChipAction.title = `Resize tmux window to ${measuredCols} columns (affects all clients)`;
+    this.fitWidthChipAction.setAttribute("aria-label", `Resize tmux window to ${measuredCols} columns`);
     this.fitWidthChip.hidden = false;
   }
 
@@ -8409,6 +8516,9 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
         this.syncNativeScroll(decision.followTail, decision.anchor);
         return;
       }
+    }
+    if (this.followingTail && this.autoHorizFollow) {
+      this.revealCursorHorizontally(false);
     }
     this.syncReaderSplit();
     this.scheduleReconcile();
@@ -8667,7 +8777,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     if (this.closed) return;
     const normalized = context && context.length > 0 ? context : undefined;
     if (this.fontScopeContext === normalized) return;
-    const prevEffectiveFont = this.effectiveFont();
+    const prevResolved = this.resolvedFont();
     const prevOverride = this.fontOverride;
     this.fontScopeContext = normalized;
     const stored = readTerminalFontOverride(this.fontScope());
@@ -8679,79 +8789,103 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     } else {
       this.fontOverride = null;
     }
-    const nextEffectiveFont = this.effectiveFont();
+    const nextResolved = this.resolvedFont();
     this.syncFontPresentation();
-    if (prevEffectiveFont !== nextEffectiveFont) {
+    if (!resolvedTerminalFontEqual(prevResolved, nextResolved)) {
       if (this.autoFitFrame !== undefined) {
         cancelAnimationFrame(this.autoFitFrame);
         this.autoFitFrame = undefined;
       }
-      if (nextEffectiveFont === null) {
+      if (nextResolved.kind === "fit") {
         if (this.presented) this.autoFitFont();
         else this.needsRendererRefresh = true;
       } else {
-        this.applyFontSize(nextEffectiveFont, this.captureAnchor());
+        this.applyFontSize(nextResolved.px, this.captureAnchor());
       }
     }
   }
 
+  private resolvedFont(): ResolvedTerminalFont {
+    return resolveTerminalFontMode(this.fontOverride, this.defaultFont);
+  }
+
   private effectiveFont(): number | null {
-    return resolveTerminalFont(this.fontOverride, this.defaultFont);
+    const resolved = this.resolvedFont();
+    return resolved.kind === "px" ? resolved.px : null;
   }
 
   private syncFontPresentation(): void {
-    const effective = this.effectiveFont();
+    const resolved = this.resolvedFont();
+    const effective = resolved.kind === "px" ? resolved.px : null;
     this.shell.dataset.fontBaseline = fontBaselineAttribute(effective);
+    this.shell.dataset.fontFit = fontFitAttribute(resolved);
     this.shell.dataset.fontSource = this.fontOverride !== null ? "terminal" : "default";
+    if (this.textFitButtons) {
+      for (const mode of ["both", "width", "height"] as const) {
+        const active = resolved.kind === "fit" && resolved.fit === mode;
+        this.textFitButtons[mode].setAttribute("aria-pressed", active ? "true" : "false");
+      }
+    }
     if (!this.fontReadout || !this.fontResetButton) return;
-    const sizeText = effective === null
-      ? (this.terminal ? `${Math.round(this.renderedFontSize())} px (Auto)` : "Auto")
-      : `${effective} px`;
-    const scopeText = this.fontOverride !== null
-      ? (this.fontScopeContext ? "This pane" : "This terminal")
-      : "Default";
-    this.fontReadout.textContent = `${sizeText} \u00b7 ${scopeText}`;
+    if (resolved.kind === "fit") {
+      const fitLabel = resolved.fit === "both" ? "Fit both" : resolved.fit === "width" ? "Fit width" : "Fit height";
+      const clampSuffix = this.lastFitClamp === "min" ? " (min)" : this.lastFitClamp === "max" ? " (max)" : "";
+      const pxText = this.terminal ? `${formatRenderedFontPx(this.renderedFontSize())} px${clampSuffix}` : "";
+      this.fontReadout.textContent = pxText ? `${pxText} \u00b7 ${fitLabel}` : fitLabel;
+    } else {
+      const scopeText = this.fontOverride !== null
+        ? (this.fontScopeContext ? "This pane" : "This terminal")
+        : "Default";
+      this.fontReadout.textContent = `${resolved.px} px \u00b7 ${scopeText}`;
+    }
     const showReset = terminalFontOverrideDiffersFromDefault(this.fontOverride, this.defaultFont);
     this.fontResetButton.hidden = !showReset;
     if (showReset) {
-      const defLabel = this.defaultFont === null ? "Auto" : `${this.defaultFont} px`;
+      const defLabel = this.defaultFont === null ? "Fit both" : `${this.defaultFont} px`;
       this.fontResetButton.title = `Reset to default (${defLabel})`;
       this.fontResetButton.setAttribute("aria-label", `Reset to default (${defLabel})`);
     }
   }
 
   // The resize path. An explicit font size is not a starting point the viewport
-  // may overrule, so a box change only re-anchors; auto refits.
+  // may overrule, so a box change only re-anchors; fit modes re-run local fitting.
   private autoFitFont(): void {
     if (this.closed || !this.presented || !this.prepared) return;
     if (this.fitting) {
       this.scheduleAutoFitFont();
       return;
     }
-    const effective = this.effectiveFont();
-    if (effective !== null) {
+    const resolved = this.resolvedFont();
+    if (resolved.kind === "px") {
       if (this.viewport.clientWidth <= 0 || this.viewport.clientHeight <= 0) {
         this.scheduleAutoFitFont();
         return;
       }
-      this.applyFontSize(effective, this.captureResizeAnchor());
+      this.applyFontSize(resolved.px, this.captureResizeAnchor());
       return;
     }
-    this.fitFont();
+    this.fitFont(resolved.fit);
   }
 
-  // The "Fit font" control: auto-fits THIS terminal only (never alters global
-  // defaults or other panes). When the global default is already Auto, clears
-  // the local override so the pane continues following future default changes.
-  private requestAutoFont(): void {
+  // Local text fitting modes (Both / Width / Height): adjusts THIS pane's font
+  // size only — never alters global defaults, sibling panes, or tmux geometry.
+  private requestTextFit(fit: TerminalFontFit): void {
     if (this.autoFitFrame !== undefined) {
       cancelAnimationFrame(this.autoFitFrame);
       this.autoFitFrame = undefined;
     }
-    this.fontOverride = this.defaultFont === null ? null : Object.freeze({ mode: "auto" });
+    if (fit === "height") {
+      this.autoHorizFollow = true;
+    }
+    this.lastFitClamp = "none";
+    this.fontOverride = overrideForTerminalFontFit(fit, this.defaultFont);
     saveTerminalFontOverride(this.fontScope(), this.fontOverride);
     this.syncFontPresentation();
     this.autoFitFont();
+  }
+
+  private requestAutoFont(): void {
+    this.requestTextFit("both");
   }
 
   // Zoom in / Zoom out: adjusts font size for THIS terminal on THIS device
@@ -8761,6 +8895,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       cancelAnimationFrame(this.autoFitFrame);
       this.autoFitFrame = undefined;
     }
+    this.lastFitClamp = "none";
     const next = clampTerminalFontPx(value);
     this.fontOverride = Object.freeze({ mode: "px", px: next });
     saveTerminalFontOverride(this.fontScope(), this.fontOverride);
@@ -8774,11 +8909,54 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       cancelAnimationFrame(this.autoFitFrame);
       this.autoFitFrame = undefined;
     }
+    this.lastFitClamp = "none";
     this.fontOverride = null;
     saveTerminalFontOverride(this.fontScope(), null);
     this.syncFontPresentation();
     if (this.defaultFont === null) this.autoFitFont();
     else this.applyFontSize(this.defaultFont, this.captureAnchor());
+  }
+
+  private isCursorHorizontallyVisible(): boolean {
+    if (this.viewport.scrollWidth <= this.viewport.clientWidth + 1) return true;
+    const cellWidth = this.cellWidthPixels;
+    if (!(cellWidth > 0) || this.terminal.cols <= 0) return true;
+    const cursorCol = Math.max(0, Math.min(this.terminal.cols - 1, this.terminal.buffer.active.cursorX));
+    const cursorLeft = this.gridPadX + cursorCol * cellWidth;
+    const cursorRight = cursorLeft + cellWidth;
+    return cursorLeft >= this.viewport.scrollLeft - 1
+      && cursorRight <= this.viewport.scrollLeft + this.viewport.clientWidth + 1;
+  }
+
+  private revealCursorHorizontally(force = false): void {
+    if (this.closed || !this.presented || this.selectMode) return;
+    const resolved = this.resolvedFont();
+    if (resolved.kind !== "fit" || resolved.fit !== "height") return;
+    if (!force && !this.autoHorizFollow) return;
+    if (this.viewport.scrollWidth <= this.viewport.clientWidth + 1) return;
+    const cellWidth = this.cellWidthPixels;
+    if (!(cellWidth > 0) || this.terminal.cols <= 0) return;
+    if (force) this.autoHorizFollow = true;
+    const cursorCol = Math.max(0, Math.min(this.terminal.cols - 1, this.terminal.buffer.active.cursorX));
+    const cursorLeft = this.gridPadX + cursorCol * cellWidth;
+    const cursorRight = cursorLeft + cellWidth;
+    const viewLeft = this.viewport.scrollLeft;
+    const viewWidth = this.viewport.clientWidth;
+    const viewRight = viewLeft + viewWidth;
+    const margin = Math.min(cellWidth * 2, Math.floor(viewWidth * 0.15));
+    const maxLeft = Math.max(0, this.viewport.scrollWidth - viewWidth);
+    let targetLeft = viewLeft;
+    if (cursorRight > viewRight) {
+      targetLeft = Math.min(maxLeft, Math.ceil(cursorRight + margin - viewWidth));
+    } else if (cursorLeft < viewLeft) {
+      targetLeft = Math.max(0, Math.floor(cursorLeft - margin));
+    } else {
+      return;
+    }
+    if (Math.abs(targetLeft - viewLeft) >= 1) {
+      this.viewport.scrollLeft = targetLeft;
+      this.lastSyncedScrollLeft = this.viewport.scrollLeft;
+    }
   }
 
   private applyFontSize(value: number, anchor: ScrollAnchor): void {
@@ -8832,7 +9010,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     });
   }
 
-  private fitFont(): void {
+  private fitFont(fit: TerminalFontFit = "both"): void {
     if (this.closed || this.fitting || !this.prepared) return;
     const screen = this.renderedScreen();
     const bounds = screen?.getBoundingClientRect();
@@ -8843,32 +9021,78 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     const basePad = this.baseHorizontalPadding();
     const horizontalPadding = basePad * 2;
     const verticalPadding = basePad > 0 ? basePad * 2 : 16;
-    const availableWidth = Math.max(1, this.viewportInnerWidth() - horizontalPadding);
-    const availableHeight = Math.max(1, this.viewport.clientHeight - verticalPadding);
     const zoom = this.localZoomFactor();
     const anchor = this.captureResizeAnchor();
+    const horizEpochBefore = this.userHorizScrollEpoch;
     // xterm rounds cell dimensions to device pixels, so scaling the current
     // grid by a ratio is neither exact nor repeatable. Its DOM renderer updates
     // dimensions synchronously on font changes. Search those actual bounds in
     // hundredths of a pixel, within the same task so only the final size paints.
-    let lower = 900;
-    let upper = 2400;
-    let best = lower;
-    while (lower <= upper) {
-      const candidate = Math.floor((lower + upper) / 2);
-      this.terminal.options.fontSize = candidate / 100;
-      const measured = screen!.getBoundingClientRect();
-      if (Math.ceil(measured.width / zoom) <= availableWidth && (measured.height / zoom) <= availableHeight) {
-        best = candidate;
-        lower = candidate + 1;
-      } else {
-        upper = candidate - 1;
+    const search = (availW: number, availH: number): Readonly<{ best: number; clamped: "none" | "min" | "max" }> => {
+      let lower = 900;
+      let upper = 2400;
+      let best = lower;
+      let anyFit = false;
+      while (lower <= upper) {
+        const candidate = Math.floor((lower + upper) / 2);
+        this.terminal.options.fontSize = candidate / 100;
+        const measured = screen!.getBoundingClientRect();
+        const fitsWidth = Math.ceil(measured.width / zoom) <= availW;
+        const fitsHeight = (measured.height / zoom) <= availH;
+        const fits = fit === "width" ? fitsWidth : fit === "height" ? fitsHeight : (fitsWidth && fitsHeight);
+        if (fits) {
+          anyFit = true;
+          best = candidate;
+          lower = candidate + 1;
+        } else {
+          upper = candidate - 1;
+        }
       }
-    }
-    this.terminal.options.fontSize = best / 100;
+      let clamped: "none" | "min" | "max" = "none";
+      if (!anyFit && best === 900) {
+        clamped = "min";
+      } else if (best === 2400) {
+        this.terminal.options.fontSize = 24;
+        const m24 = screen!.getBoundingClientRect();
+        const wRoom = Math.ceil(m24.width / zoom) < availW - 2;
+        const hRoom = (m24.height / zoom) < availH - 2;
+        if (fit === "width" ? wRoom : fit === "height" ? hRoom : (wRoom && hRoom)) {
+          clamped = "max";
+        }
+      }
+      return { best, clamped };
+    };
+
+    const availW1 = Math.max(1, this.viewportInnerWidth() - horizontalPadding);
+    const availH1 = Math.max(1, this.viewport.clientHeight - verticalPadding);
+    let result = search(availW1, availH1);
+    this.terminal.options.fontSize = result.best / 100;
+    this.lastFitClamp = result.clamped;
     // A replay's fresh transcript owns the viewport; an older anchor must not move it.
-    if (this.replaying) this.scheduleReconcile();
-    else this.syncNativeScroll(anchor.following, anchor);
+    if (this.replaying) {
+      this.syncFontPresentation();
+      this.scheduleReconcile();
+      return;
+    }
+    this.syncNativeScroll(anchor.following, anchor);
+    // Bounded 2nd pass: if classic desktop scrollbars appeared after syncing
+    // scrollRange and shrank the viewport along the fitted axis, tighten once
+    // monotonically so rows/columns remain unclipped with zero oscillation.
+    const availW2 = Math.max(1, this.viewportInnerWidth() - horizontalPadding);
+    const availH2 = Math.max(1, this.viewport.clientHeight - verticalPadding);
+    const axisShrank = (fit === "height" && availH2 < availH1 - 1)
+      || (fit === "width" && availW2 < availW1 - 1)
+      || (fit === "both" && (availW2 < availW1 - 1 || availH2 < availH1 - 1));
+    if (axisShrank) {
+      result = search(Math.min(availW1, availW2), Math.min(availH1, availH2));
+      this.terminal.options.fontSize = result.best / 100;
+      this.lastFitClamp = result.clamped;
+      this.syncNativeScroll(anchor.following, anchor);
+    }
+    if (fit === "height" && this.userHorizScrollEpoch === horizEpochBefore) {
+      this.revealCursorHorizontally(false);
+    }
+    this.syncFontPresentation();
   }
 
   // sendInput is sealed for exactly one pending explicit Fit.

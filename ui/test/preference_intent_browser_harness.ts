@@ -293,7 +293,7 @@ async function zoomIsTerminalLocal(): Promise<CaseResult> {
   };
   // Fit font overrides an explicit default locally without issuing a PUT.
   const putsBeforeFit = paneA.server.read().puts;
-  const fitBtn = Array.from(paneA.root.querySelectorAll("button")).find((node) => node.textContent === "Fit font");
+  const fitBtn = paneA.root.querySelector('.persea-unified-text-fit__btn[data-text-fit="both"]') as HTMLButtonElement | null;
   fitBtn?.click();
   await delay(150);
   const afterFit = {

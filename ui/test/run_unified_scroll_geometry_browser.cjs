@@ -239,8 +239,8 @@ async function runVerticalFit(cdp, shape, report, failures) {
     note("admission did not size the emulator from the birth geometry", admitted);
   }
   if (admitted.readout !== "80×24") note("geometry readout is wrong at admission", admitted);
-  if (admitted.accessibleName !== "Fit rows") note("accessible name is wrong", admitted);
-  if (admitted.symbol !== "↕ Fit rows") note("the action is not the compact rows label", admitted);
+  if (!/^Resize tmux (to \d+ rows|rows to fit)$/.test(admitted.accessibleName || "")) note("accessible name is wrong", admitted);
+  if (!/^↕ (Rows (→|=) \d+|Fit rows)$/.test(admitted.symbol || "")) note("the action is not the compact rows label", admitted);
   if (admitted.ariaLive !== "polite") note("the geometry readout is not announced", admitted);
   if (admitted.disabled || admitted.ariaDisabled !== "false") note("the action is not enabled on a committed control attachment", admitted);
   if (admitted.width < 44 || admitted.height < 44) note("the action is below the touch-target minimum", admitted);
