@@ -125,3 +125,15 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 ```
 
+## JetBrains Mono 2.304
+
+Source: https://github.com/JetBrains/JetBrainsMono
+
+```text
+Copyright 2020 The JetBrains Mono Project Authors (https://github.com/JetBrains/JetBrainsMono)
+
+This Font Software is licensed under the SIL Open Font License, Version 1.1.
+Full license text is bundled in ui/src/fonts/OFL-JetBrainsMono.txt and emitted
+into the UI distribution's THIRD_PARTY_NOTICES.txt.
+```
+

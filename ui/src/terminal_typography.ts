@@ -179,6 +179,130 @@ export function isPerseaMonoLoaded(): boolean {
 
 const cellMetricCache = new Map<string, Readonly<{ width: number; height: number }>>();
 
+type OffscreenTextMeasure = Readonly<{
+  width: number;
+  fontBoundingBoxAscent: number;
+  fontBoundingBoxDescent: number;
+}>;
+
+let cachedOffscreenCtx: OffscreenCanvasRenderingContext2D | null | undefined;
+
+function getOffscreenMeasureContext(): OffscreenCanvasRenderingContext2D | null {
+  if (cachedOffscreenCtx !== undefined) return cachedOffscreenCtx;
+  try {
+    if (typeof OffscreenCanvas === "undefined") {
+      cachedOffscreenCtx = null;
+      return null;
+    }
+    const canvas = new OffscreenCanvas(100, 100);
+    const ctx = canvas.getContext("2d");
+    if (!ctx) {
+      cachedOffscreenCtx = null;
+      return null;
+    }
+    const probe = ctx.measureText("W") as Partial<OffscreenTextMeasure>;
+    if (
+      typeof probe.width === "number"
+      && typeof probe.fontBoundingBoxAscent === "number"
+      && typeof probe.fontBoundingBoxDescent === "number"
+    ) {
+      cachedOffscreenCtx = ctx;
+      return ctx;
+    }
+  } catch {
+    /* fall back to DOM span probe */
+  }
+  cachedOffscreenCtx = null;
+  return null;
+}
+
+export type XtermGridProbe = Readonly<{
+  measure: (fontSizePx: number) => Readonly<{ width: number; height: number }> | undefined;
+  dispose: () => void;
+}>;
+
+/**
+ * Predicts xterm.js DOM-renderer screen dimensions for a candidate font size
+ * without mutating `terminal.options.fontSize` (which rewrites xterm's `<style>`
+ * sheets and forces a full-document CSS/font-selector rebuild on every step in
+ * WebKit). Mirrors xterm's CharSizeService + DomRenderer._updateDimensions math.
+ */
+export function createXtermGridProbe(options: Readonly<{
+  fontFamily: string;
+  cols: number;
+  rows: number;
+  letterSpacing?: number;
+  lineHeight?: number;
+  host?: HTMLElement | null;
+}>): XtermGridProbe {
+  const { fontFamily, cols, rows } = options;
+  const letterSpacing = options.letterSpacing ?? 0;
+  const lineHeight = options.lineHeight ?? 1;
+  if (!(cols > 0) || !(rows > 0)) {
+    return Object.freeze({ measure: () => undefined, dispose: () => undefined });
+  }
+  const dpr = (typeof window !== "undefined" && Number.isFinite(window.devicePixelRatio) && window.devicePixelRatio > 0)
+    ? window.devicePixelRatio
+    : 1;
+  const project = (charW: number, charH: number): Readonly<{ width: number; height: number }> | undefined => {
+    if (!Number.isFinite(charW) || !Number.isFinite(charH) || charW <= 0 || charH <= 0) return undefined;
+    const deviceCharWidth = charW * dpr;
+    const deviceCharHeight = Math.ceil(charH * dpr);
+    const deviceCellWidth = deviceCharWidth + Math.round(letterSpacing);
+    const deviceCellHeight = Math.floor(deviceCharHeight * lineHeight);
+    const width = Math.round((deviceCellWidth * cols) / dpr);
+    const height = Math.round((deviceCellHeight * rows) / dpr);
+    if (!(width > 0) || !(height > 0)) return undefined;
+    return { width, height };
+  };
+
+  const offscreen = getOffscreenMeasureContext();
+  if (offscreen) {
+    return Object.freeze({
+      measure: (fontSizePx: number) => {
+        try {
+          offscreen.font = `${fontSizePx}px ${fontFamily}`;
+          const m = offscreen.measureText("W") as OffscreenTextMeasure;
+          return project(m.width, m.fontBoundingBoxAscent + m.fontBoundingBoxDescent);
+        } catch {
+          return undefined;
+        }
+      },
+      dispose: () => undefined,
+    });
+  }
+
+  let span: HTMLSpanElement | undefined;
+  const ensureSpan = (): HTMLSpanElement | undefined => {
+    if (span) return span;
+    if (typeof document === "undefined") return undefined;
+    const parent = options.host ?? document.body;
+    if (!parent) return undefined;
+    const el = document.createElement("span");
+    el.className = "xterm-char-measure-element";
+    el.setAttribute("aria-hidden", "true");
+    el.textContent = "W".repeat(32);
+    el.style.whiteSpace = "pre";
+    el.style.fontKerning = "none";
+    el.style.fontFamily = fontFamily;
+    parent.appendChild(el);
+    span = el;
+    return el;
+  };
+  return Object.freeze({
+    measure: (fontSizePx: number) => {
+      const el = ensureSpan();
+      if (!el) return undefined;
+      el.style.fontSize = `${fontSizePx}px`;
+      return project(Number(el.offsetWidth) / 32, Number(el.offsetHeight));
+    },
+    dispose: () => {
+      span?.remove();
+      span = undefined;
+    },
+  });
+}
+
 /**
  * Measures the effective single-cell advance width and line-box height at a
  * given font size and terminal font choice. Uses a real hidden inline probe in

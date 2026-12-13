@@ -39,7 +39,7 @@ import { saveAlias, type DashboardAlias } from "./alias_client";
 import { nextInventoryReadOrder } from "./inventory_read_order";
 import "./alias_editor.css";
 import { UNIFIED_THEME_IDS, unifiedTheme, type UnifiedThemeID } from "./unified_themes";
-import { DEFAULT_TERMINAL_FONT, PERSEA_MONO_STACK, SYSTEM_MONO_STACK, onTerminalFontsLateLoad, terminalFontStack, type TerminalFontChoice } from "./terminal_typography";
+import { DEFAULT_TERMINAL_FONT, PERSEA_MONO_STACK, SYSTEM_MONO_STACK, createXtermGridProbe, onTerminalFontsLateLoad, terminalFontStack, type TerminalFontChoice } from "./terminal_typography";
 import { fetchSessionPreview } from "./terminal_preview";
 import { DEFAULT_TERMINAL_POSITION, centersVertically, type TerminalPosition } from "./terminal_position";
 import { sessionScopeIdentity } from "./session_memory";
@@ -9062,25 +9062,131 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     const zoom = this.localZoomFactor();
     const anchor = this.captureResizeAnchor();
     const horizEpochBefore = this.userHorizScrollEpoch;
+    const setRenderedFont = (px: number): void => {
+      if (Math.abs((this.terminal.options.fontSize ?? UNIFIED_SEED_FONT_SIZE) - px) >= 0.001) {
+        this.terminal.options.fontSize = px;
+      }
+    };
+    const probe = createXtermGridProbe({
+      fontFamily: this.terminal.options.fontFamily ?? terminalFontStack(this.activeTerminalFont),
+      cols: this.terminal.cols,
+      rows: this.terminal.rows,
+      letterSpacing: this.terminal.options.letterSpacing ?? 0,
+      lineHeight: this.terminal.options.lineHeight ?? 1,
+      host: this.host,
+    });
     // xterm rounds cell dimensions to device pixels, so scaling the current
-    // grid by a ratio is neither exact nor repeatable. Its DOM renderer updates
-    // dimensions synchronously on font changes. Search those actual bounds in
-    // hundredths of a pixel, within the same task so only the final size paints.
+    // grid by a ratio is neither exact nor repeatable. Pre-search candidate
+    // sizes via xterm's exact cell-metric formula (zero `<style>` rewrites) and
+    // verify against the live DOM screen bounds so only 0-1 xterm option
+    // mutations happen in the common case while remaining exact on every engine.
     const search = (availW: number, availH: number): Readonly<{ best: number; clamped: "none" | "min" | "max" }> => {
+      const fitsAxes = (w: number, h: number): boolean => {
+        const fitsWidth = Math.ceil(w) <= availW;
+        const fitsHeight = h <= availH;
+        return fit === "width" ? fitsWidth : fit === "height" ? fitsHeight : (fitsWidth && fitsHeight);
+      };
+      const measureActual = (candidate: number): Readonly<{ w: number; h: number; fits: boolean }> => {
+        setRenderedFont(candidate / 100);
+        const measured = screen!.getBoundingClientRect();
+        const w = measured.width / zoom;
+        const h = measured.height / zoom;
+        return { w, h, fits: fitsAxes(w, h) };
+      };
+      const checkMaxClamp = (m: Readonly<{ w: number; h: number }>): "none" | "max" => {
+        const wRoom = Math.ceil(m.w) < availW - 2;
+        const hRoom = m.h < availH - 2;
+        return (fit === "width" ? wRoom : fit === "height" ? hRoom : (wRoom && hRoom)) ? "max" : "none";
+      };
+
+      let probeValid = true;
+      let probeLo = 900;
+      let probeHi = 2400;
+      let probeBest = 900;
+      let probeBestDim: Readonly<{ width: number; height: number }> | undefined;
+      while (probeLo <= probeHi) {
+        const candidate = Math.floor((probeLo + probeHi) / 2);
+        const dim = probe.measure(candidate / 100);
+        if (!dim) {
+          probeValid = false;
+          break;
+        }
+        if (fitsAxes(dim.width, dim.height)) {
+          probeBest = candidate;
+          probeBestDim = dim;
+          probeLo = candidate + 1;
+        } else {
+          probeHi = candidate - 1;
+        }
+      }
+
+      if (probeValid) {
+        const atProbe = measureActual(probeBest);
+        if (!atProbe.fits) {
+          if (probeBest === 900) {
+            return { best: 900, clamped: "min" };
+          }
+          let lower = 900;
+          let upper = probeBest - 1;
+          let best = 900;
+          let anyFit = false;
+          while (lower <= upper) {
+            const candidate = Math.floor((lower + upper) / 2);
+            const m = measureActual(candidate);
+            if (m.fits) {
+              anyFit = true;
+              best = candidate;
+              lower = candidate + 1;
+            } else {
+              upper = candidate - 1;
+            }
+          }
+          return { best, clamped: !anyFit && best === 900 ? "min" : "none" };
+        }
+        if (probeBest === 2400) {
+          return { best: 2400, clamped: checkMaxClamp(atProbe) };
+        }
+        if (
+          probeBestDim
+          && Math.abs(atProbe.w - probeBestDim.width) <= 0.5
+          && Math.abs(atProbe.h - probeBestDim.height) <= 0.5
+        ) {
+          return { best: probeBest, clamped: "none" };
+        }
+        const stepUp = measureActual(probeBest + 1);
+        if (!stepUp.fits) {
+          return { best: probeBest, clamped: "none" };
+        }
+        let best = probeBest + 1;
+        let bestMeasure = stepUp;
+        let lower = probeBest + 2;
+        let upper = 2400;
+        while (lower <= upper) {
+          const candidate = Math.floor((lower + upper) / 2);
+          const m = measureActual(candidate);
+          if (m.fits) {
+            best = candidate;
+            bestMeasure = m;
+            lower = candidate + 1;
+          } else {
+            upper = candidate - 1;
+          }
+        }
+        return { best, clamped: best === 2400 ? checkMaxClamp(bestMeasure) : "none" };
+      }
+
       let lower = 900;
       let upper = 2400;
       let best = lower;
       let anyFit = false;
+      let bestMeasure: Readonly<{ w: number; h: number }> | undefined;
       while (lower <= upper) {
         const candidate = Math.floor((lower + upper) / 2);
-        this.terminal.options.fontSize = candidate / 100;
-        const measured = screen!.getBoundingClientRect();
-        const fitsWidth = Math.ceil(measured.width / zoom) <= availW;
-        const fitsHeight = (measured.height / zoom) <= availH;
-        const fits = fit === "width" ? fitsWidth : fit === "height" ? fitsHeight : (fitsWidth && fitsHeight);
-        if (fits) {
+        const m = measureActual(candidate);
+        if (m.fits) {
           anyFit = true;
           best = candidate;
+          bestMeasure = m;
           lower = candidate + 1;
         } else {
           upper = candidate - 1;
@@ -9090,47 +9196,45 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       if (!anyFit && best === 900) {
         clamped = "min";
       } else if (best === 2400) {
-        this.terminal.options.fontSize = 24;
-        const m24 = screen!.getBoundingClientRect();
-        const wRoom = Math.ceil(m24.width / zoom) < availW - 2;
-        const hRoom = (m24.height / zoom) < availH - 2;
-        if (fit === "width" ? wRoom : fit === "height" ? hRoom : (wRoom && hRoom)) {
-          clamped = "max";
-        }
+        clamped = checkMaxClamp(bestMeasure ?? measureActual(2400));
       }
       return { best, clamped };
     };
 
-    const availW1 = Math.max(1, this.viewportInnerWidth() - horizontalPadding);
-    const availH1 = Math.max(1, this.viewport.clientHeight - verticalPadding);
-    let result = search(availW1, availH1);
-    this.terminal.options.fontSize = result.best / 100;
-    this.lastFitClamp = result.clamped;
-    // A replay's fresh transcript owns the viewport; an older anchor must not move it.
-    if (this.replaying) {
-      this.syncFontPresentation();
-      this.scheduleReconcile();
-      return;
-    }
-    this.syncNativeScroll(anchor.following, anchor);
-    // Bounded 2nd pass: if classic desktop scrollbars appeared after syncing
-    // scrollRange and shrank the viewport along the fitted axis, tighten once
-    // monotonically so rows/columns remain unclipped with zero oscillation.
-    const availW2 = Math.max(1, this.viewportInnerWidth() - horizontalPadding);
-    const availH2 = Math.max(1, this.viewport.clientHeight - verticalPadding);
-    const axisShrank = (fit === "height" && availH2 < availH1 - 1)
-      || (fit === "width" && availW2 < availW1 - 1)
-      || (fit === "both" && (availW2 < availW1 - 1 || availH2 < availH1 - 1));
-    if (axisShrank) {
-      result = search(Math.min(availW1, availW2), Math.min(availH1, availH2));
-      this.terminal.options.fontSize = result.best / 100;
+    try {
+      const availW1 = Math.max(1, this.viewportInnerWidth() - horizontalPadding);
+      const availH1 = Math.max(1, this.viewport.clientHeight - verticalPadding);
+      let result = search(availW1, availH1);
+      setRenderedFont(result.best / 100);
       this.lastFitClamp = result.clamped;
+      // A replay's fresh transcript owns the viewport; an older anchor must not move it.
+      if (this.replaying) {
+        this.syncFontPresentation();
+        this.scheduleReconcile();
+        return;
+      }
       this.syncNativeScroll(anchor.following, anchor);
+      // Bounded 2nd pass: if classic desktop scrollbars appeared after syncing
+      // scrollRange and shrank the viewport along the fitted axis, tighten once
+      // monotonically so rows/columns remain unclipped with zero oscillation.
+      const availW2 = Math.max(1, this.viewportInnerWidth() - horizontalPadding);
+      const availH2 = Math.max(1, this.viewport.clientHeight - verticalPadding);
+      const axisShrank = (fit === "height" && availH2 < availH1 - 1)
+        || (fit === "width" && availW2 < availW1 - 1)
+        || (fit === "both" && (availW2 < availW1 - 1 || availH2 < availH1 - 1));
+      if (axisShrank) {
+        result = search(Math.min(availW1, availW2), Math.min(availH1, availH2));
+        setRenderedFont(result.best / 100);
+        this.lastFitClamp = result.clamped;
+        this.syncNativeScroll(anchor.following, anchor);
+      }
+      if (fit === "height" && this.userHorizScrollEpoch === horizEpochBefore) {
+        this.revealCursorHorizontally(false);
+      }
+      this.syncFontPresentation();
+    } finally {
+      probe.dispose();
     }
-    if (fit === "height" && this.userHorizScrollEpoch === horizEpochBefore) {
-      this.revealCursorHorizontally(false);
-    }
-    this.syncFontPresentation();
   }
 
   // sendInput is sealed for exactly one pending explicit Fit.
