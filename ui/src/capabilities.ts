@@ -7,6 +7,7 @@ export type DocumentCapabilities = Readonly<{
   fileBrowserRealms: readonly string[];
   reviewRealms: readonly string[];
   noteRealms: readonly string[];
+  noteImageMaxBytes: number;
   usageGauge: boolean;
   ephemeralApi: boolean;
 }>;
@@ -22,6 +23,7 @@ export function readDocumentCapabilities(doc: Document | undefined): DocumentCap
       fileBrowserRealms: Object.freeze([]),
       reviewRealms: Object.freeze([]),
       noteRealms: Object.freeze([]),
+      noteImageMaxBytes: 0,
       usageGauge: false,
       ephemeralApi: false,
     });
@@ -49,11 +51,17 @@ export function readDocumentCapabilities(doc: Document | undefined): DocumentCap
     }
     return Object.freeze(out);
   };
+  const noteImageMaxRaw = doc.querySelector<HTMLMetaElement>('meta[name="persea-note-image-max-bytes"]')?.content?.trim() ?? "";
+  const parsedMax = /^[1-9][0-9]{0,8}$/.test(noteImageMaxRaw) ? Number.parseInt(noteImageMaxRaw, 10) : 0;
+  const noteImageMaxBytes = Number.isSafeInteger(parsedMax) && parsedMax > 0
+    ? Math.min(parsedMax, 100 * 1024 * 1024)
+    : 0;
   return Object.freeze({
     ...(filePreviewUrl ? { filePreviewUrl } : {}),
     fileBrowserRealms: parseRealmList("persea-file-browser-realms"),
     reviewRealms: parseRealmList("persea-review-realms"),
     noteRealms: parseRealmList("persea-note-realms"),
+    noteImageMaxBytes,
     usageGauge,
     ephemeralApi,
   });

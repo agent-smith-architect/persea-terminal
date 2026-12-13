@@ -1063,6 +1063,7 @@ export class WorkspacePage {
   private fileBrowserRealms: readonly string[] = Object.freeze([]);
   private reviewRealms: readonly string[] = Object.freeze([]);
   private noteRealms: readonly string[] = Object.freeze([]);
+  private noteImageMaxBytes = 0;
   private fileDrawer?: FilePreviewDrawer;
   private filesButton?: HTMLButtonElement;
   private notesDrawer?: NotesDrawer;
@@ -1169,6 +1170,7 @@ export class WorkspacePage {
     this.fileBrowserRealms = caps.fileBrowserRealms;
     this.reviewRealms = caps.reviewRealms;
     this.noteRealms = caps.noteRealms;
+    this.noteImageMaxBytes = caps.noteImageMaxBytes;
   }
 
   private isScratch(): boolean {
@@ -7972,6 +7974,7 @@ export class WorkspacePage {
     if (!this.notesDrawer) {
       this.notesDrawer = new NotesDrawer({
         realms: this.noteRealms,
+        imageMaxBytes: this.noteImageMaxBytes,
         win: this.win,
         initialScope: this.currentQuickShellScope(),
         topAnchor: () => this.root.querySelector<HTMLElement>(".ws-workspace-header"),

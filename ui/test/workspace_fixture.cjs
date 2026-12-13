@@ -110,7 +110,7 @@ function startWorkspaceFixture(ui, options = {}) {
     preferences: { version: 1, theme: "default", font_size: null, composer_font_size: 11, terminal_position: "top-center", terminal_font: "persea-mono", default_session: null, new_session_size: { mode: "server" }, start_workspace_id: null, revision: 0, stored: false, available: true },
     preferencesCorrupt: false,
     sessionCreateLog: [],
-    counters: { documents: 0, inventory: 0, csrf: 0, workspaceReads: 0, workspaceWrites: 0, handleRequests: 0, takeovers: 0, adoptions: 0, refits: 0, websockets: 0, replays: 0, sessionsCreated: 0, favicon: 0, requests: 0, preferencesGet: 0, preferencesPut: 0, ephemeralDiscoveries: 0, ephemeralHandlesMinted: 0, previews: 0, notePuts: 0, noteMutates: 0 },
+    counters: { documents: 0, inventory: 0, csrf: 0, workspaceReads: 0, workspaceWrites: 0, handleRequests: 0, takeovers: 0, adoptions: 0, refits: 0, websockets: 0, replays: 0, sessionsCreated: 0, favicon: 0, requests: 0, preferencesGet: 0, preferencesPut: 0, ephemeralDiscoveries: 0, ephemeralHandlesMinted: 0, previews: 0, notePuts: 0, noteMutates: 0, noteAssetPuts: 0, noteAssetGets: 0 },
     requestsByPath: {},
     holdInventoryMs: 0,
     holdWorkspaceWriteMs: 0,
@@ -189,8 +189,10 @@ function startWorkspaceFixture(ui, options = {}) {
     state.reviewRealms = [];
     state.reviewDocs = new Map();
     state.noteRealms = [];
+    state.noteImageMaxBytes = 10 * 1024 * 1024;
     state.noteDocs = new Map(); // `${realm}/${name}` -> { realm, name, path, title, content, sha256, mtime_ms }
     state.noteTrash = new Map(); // `${realm}/${trashId}` -> { ...doc, trashId, deletedAt }
+    state.noteAssets = new Map(); // `${realm}/${name}` -> { mime, bytes }
     state.canCreateEphemeral = false;
     state.ephemeralListFault = false;
     state.ephemeralCreateError = "";
@@ -406,9 +408,11 @@ function startWorkspaceFixture(ui, options = {}) {
         if (Array.isArray(input.reviewRealms)) state.reviewRealms = input.reviewRealms.map(String);
         if (input.clearReviews) state.reviewDocs.clear();
         if (Array.isArray(input.noteRealms)) state.noteRealms = input.noteRealms.map(String);
+        if (typeof input.noteImageMaxBytes === "number") state.noteImageMaxBytes = input.noteImageMaxBytes;
         if (input.clearNotes) {
           state.noteDocs.clear();
           state.noteTrash.clear();
+          state.noteAssets.clear();
         }
         if (input.seedNote && typeof input.seedNote === "object") {
           const { realm, name, content, title } = input.seedNote;
@@ -892,7 +896,7 @@ function startWorkspaceFixture(ui, options = {}) {
       await snippets.preferences(request, response, url, `${request.socket.encrypted ? "https" : "http"}://${request.headers.host}`);
       return;
     }
-    if (url.pathname === "/api/notes" || url.pathname === "/api/notes/doc" || url.pathname === "/api/notes/mutate") {
+    if (url.pathname === "/api/notes" || url.pathname === "/api/notes/doc" || url.pathname === "/api/notes/mutate" || url.pathname === "/api/notes/assets" || url.pathname === "/api/notes/asset") {
       const realm = url.searchParams.get("realm") || "";
       response.setHeader("Cache-Control", "no-store");
       response.setHeader("X-Content-Type-Options", "nosniff");
@@ -1085,6 +1089,67 @@ function startWorkspaceFixture(ui, options = {}) {
         }
         response.writeHead(400, { "Content-Type": "application/json" });
         response.end(JSON.stringify({ code: "note_invalid", error: "unknown action" }));
+        return;
+      }
+      if (request.method === "POST" && url.pathname === "/api/notes/assets") {
+        if (state.noteImageMaxBytes <= 0) {
+          response.writeHead(404, { "Content-Type": "application/json" });
+          response.end(JSON.stringify({ code: "notes_disabled", error: "image uploads disabled" }));
+          return;
+        }
+        const csrfHeader = String(request.headers["x-persea-csrf"] || "");
+        if (csrfHeader !== CSRF_TOKEN || cookieCSRF(request) !== CSRF_TOKEN) {
+          response.writeHead(403, { "Content-Type": "application/json" });
+          response.end(JSON.stringify({ code: "csrf", error: "csrf required" }));
+          return;
+        }
+        const chunks = [];
+        for await (const chunk of request) chunks.push(chunk);
+        const body = Buffer.concat(chunks);
+        const mime = String(request.headers["content-type"] || "").split(";")[0].trim();
+        const extMap = { "image/png": ".png", "image/jpeg": ".jpg", "image/gif": ".gif", "image/webp": ".webp" };
+        const ext = extMap[mime];
+        if (!ext || body.length === 0 || body.length > state.noteImageMaxBytes) {
+          response.writeHead(body.length > state.noteImageMaxBytes ? 413 : 415, { "Content-Type": "application/json" });
+          response.end(JSON.stringify({ code: "note_invalid", error: "unsupported image" }));
+          return;
+        }
+        state.counters.noteAssetPuts += 1;
+        const hash = crypto.createHash("sha256").update(body).digest("hex").slice(0, 32);
+        const name = `${hash}${ext}`;
+        const key = `${realm}/${name}`;
+        const deduplicated = state.noteAssets.has(key);
+        if (!deduplicated) {
+          state.noteAssets.set(key, { mime, bytes: body });
+        }
+        response.writeHead(deduplicated ? 200 : 201, { "Content-Type": "application/json" });
+        response.end(JSON.stringify({
+          name,
+          rel_path: `assets/${name}`,
+          path: `/var/lib/persea-terminal-notes/${realm}/assets/${name}`,
+          mime,
+          size: body.length,
+          ...(deduplicated ? { deduplicated: true } : {}),
+        }));
+        return;
+      }
+      if (request.method === "GET" && url.pathname === "/api/notes/asset") {
+        const name = url.searchParams.get("name") || "";
+        const rec = state.noteAssets.get(`${realm}/${name}`);
+        if (!rec) {
+          response.writeHead(404, { "Content-Type": "application/json", "Cache-Control": "no-store" });
+          response.end(JSON.stringify({ code: "note_not_found", error: "asset not found" }));
+          return;
+        }
+        state.counters.noteAssetGets += 1;
+        response.writeHead(200, {
+          "Content-Type": rec.mime,
+          "Content-Length": String(rec.bytes.length),
+          "Cache-Control": "private, max-age=604800, immutable",
+          "Cross-Origin-Resource-Policy": "same-origin",
+          "Content-Security-Policy": "default-src 'none'; sandbox",
+        });
+        response.end(rec.bytes);
         return;
       }
     }
@@ -1588,6 +1653,9 @@ function startWorkspaceFixture(ui, options = {}) {
       }
       if (state.noteRealms.length > 0) {
         htmlDoc = htmlDoc.replace("</head>", `<meta name="persea-note-realms" content="${state.noteRealms.join(",")}"></head>`);
+        if (state.noteImageMaxBytes > 0) {
+          htmlDoc = htmlDoc.replace("</head>", `<meta name="persea-note-image-max-bytes" content="${state.noteImageMaxBytes}"></head>`);
+        }
       }
       htmlDoc = htmlDoc.replace("</head>", '<meta name="persea-ephemeral-api" content="1"></head>');
       response.end(htmlDoc);

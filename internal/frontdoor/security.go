@@ -92,8 +92,10 @@ func trustedContext(ctx context.Context, c net.Conn) context.Context {
 // upgrade) — 36 requests, 37 with the favicon — with no refill
 // between requests.
 const (
-	operatorBurst  = 40.0
-	operatorRefill = 10.0
+	operatorBurst   = 40.0
+	operatorRefill  = 10.0
+	noteAssetBurst  = 120.0
+	noteAssetRefill = 40.0
 )
 
 type operatorLimiter struct {
@@ -113,16 +115,20 @@ func (l *operatorLimiter) clock() time.Time {
 }
 
 func (l *operatorLimiter) allow() bool {
+	return l.allowRate(operatorBurst, operatorRefill)
+}
+
+func (l *operatorLimiter) allowRate(burst, refill float64) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	now := l.clock()
 	if l.at.IsZero() {
-		l.tokens = operatorBurst
+		l.tokens = burst
 		l.at = now
 	}
-	l.tokens += now.Sub(l.at).Seconds() * operatorRefill
-	if l.tokens > operatorBurst {
-		l.tokens = operatorBurst
+	l.tokens += now.Sub(l.at).Seconds() * refill
+	if l.tokens > burst {
+		l.tokens = burst
 	}
 	l.at = now
 	if l.tokens < 1 {
@@ -226,7 +232,13 @@ func (s *Server) secure(next http.Handler) http.Handler {
 				return
 			}
 		}
-		if !s.limiter.allow() {
+		var allowed bool
+		if r.Method == http.MethodGet && r.URL.Path == "/api/notes/asset" {
+			allowed = s.noteAssetLimiter.allowRate(noteAssetBurst, noteAssetRefill)
+		} else {
+			allowed = s.limiter.allow()
+		}
+		if !allowed {
 			// Not 403: exhausting a budget is not an authorization failure, and
 			// conflating them makes the logs unreadable during an incident.
 			logIngress("rate_limit", id.uid)

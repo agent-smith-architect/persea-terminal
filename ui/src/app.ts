@@ -322,6 +322,7 @@ async function mountUnifiedTerminal(params: MountUnifiedTerminalOptions): Promis
   notesDrawer = capabilities.noteRealms.length > 0
     ? new NotesDrawer({
       realms: capabilities.noteRealms,
+      imageMaxBytes: capabilities.noteImageMaxBytes,
       win: window,
       initialScope: "standalone",
       topAnchor: () => root.querySelector<HTMLElement>(".persea-unified-toolbar"),

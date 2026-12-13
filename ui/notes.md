@@ -18,6 +18,16 @@ with CLI agents by file path.
 - **Trash & Undo:** Deleting a note moves it into `.trash/` with a deletion
   timestamp sidecar, reserves the filename for 30 seconds for one-click Undo
   (`restore` via atomic `link()`), and prunes entries 30 days after deletion.
+- **Image attachments (`internal/broker/notes_assets.go`, `internal/frontdoor/notes_assets_api.go`):**
+  Pasted, dragged, or attached raster images (`PNG`, `JPEG`, `GIF`, `WebP`, up
+  to `image_upload_max_bytes` and 50 MP decoded pixels) are stored
+  content-addressed under `<notes_dir>/assets/<sha256[:32]><ext>` with
+  idempotent deduplication, separate realm asset caps (500 files / 128 MiB),
+  7-day grace orphan GC piggybacked on daily pruning, and immutable 7-day
+  same-origin streaming via `GET /api/notes/asset`. Notes Preview renders
+  strictly same-realm `assets/` links via `<img loading="lazy" decoding="async">`
+  with click-to-zoom; Send → Insert text rewrites `assets/` links to absolute
+  paths so agents in any working directory can read them.
 - **Frontdoor API (`internal/frontdoor/notes_api.go`):** Exposes
   `GET /api/notes`, `GET /api/notes/doc` (`ETag`/`304`), `PUT /api/notes/doc`
   (`If-None-Match: *` or `If-Match: "<sha256>"`, CSRF + Same-Origin), and

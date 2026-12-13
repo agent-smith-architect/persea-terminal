@@ -10,20 +10,28 @@ import type { ReviewComposerBridge } from "./file_review_notes";
 import { renderSafeMarkdown } from "./markdown_render";
 import { acquireMermaidPreviewClient, type SharedMermaidPreviewHandle } from "./mermaid_preview";
 import {
+  ALLOWED_NOTE_IMAGE_MIMES,
+  buildNoteAssetUrl,
+  computeNoteAssetName,
   generateNoteFilename,
   getNoteDoc,
   listNotes,
   mutateNote,
+  NOTE_ASSET_NAME_RE,
+  NOTE_ASSET_REL_RE,
   NOTE_INSERT_TEXT_MAX_BYTES,
   NOTE_KEEPALIVE_MAX_BYTES,
   NOTE_MAX_BYTES,
   putNoteDoc,
+  rewriteNoteAssetLinksToAbsolute,
+  sniffImageBytes,
   strictAppendOnlyMerge,
+  uploadNoteAsset,
   utf8ByteLength,
   type NoteDocument,
   type NoteSummary,
 } from "./notes_api";
-import { convertClipboardToMarkdown, insertTextIntoTextarea, stripAnsiEscapes } from "./notes_paste";
+import { convertClipboardToMarkdown, insertTextIntoTextarea, isSingleImageHtml, stripAnsiEscapes } from "./notes_paste";
 
 const DRAWER_PREFS_KEY = "persea-notes-drawer-prefs-v1";
 const EDITOR_PREFS_KEY = "persea-notes-editor-prefs-v1";
@@ -77,6 +85,8 @@ interface TabState {
 
 export type NotesDrawerOptions = Readonly<{
   realms: readonly string[];
+  /** Max image upload size in bytes (0 disables image paste/attach; existing images still render in Preview). */
+  imageMaxBytes?: number;
   win?: Window;
   fetch?: typeof boundedFetch;
   topAnchor?: () => HTMLElement | null;
@@ -155,6 +165,11 @@ export class NotesDrawer {
   private readonly fontStyleEl: HTMLStyleElement;
   private readonly idleSaveMs: number;
   private readonly maxWaitSaveMs: number;
+  private readonly imageMaxBytes: number;
+  private readonly imageInputEl: HTMLInputElement;
+  private readonly realmNotesDir = new Map<string, string>();
+  private assetUploadChain: Promise<void> = Promise.resolve();
+  private dragDepth = 0;
 
   // Root & structural DOM
   private readonly rootEl: HTMLDivElement;
@@ -221,6 +236,7 @@ export class NotesDrawer {
     this.fetcher = options.fetch ?? boundedFetch;
     this.idleSaveMs = options.idleSaveMs ?? NOTES_IDLE_SAVE_MS;
     this.maxWaitSaveMs = options.maxWaitSaveMs ?? NOTES_MAX_WAIT_SAVE_MS;
+    this.imageMaxBytes = Math.max(0, options.imageMaxBytes ?? 0);
     this.currentScope = options.initialScope || "standalone";
     this.activeRealm = options.realms[0] ?? "";
     notesInstanceSeq += 1;
@@ -482,7 +498,32 @@ export class NotesDrawer {
     preview.className = "persea-notes__preview";
     preview.hidden = true;
     preview.tabIndex = 0;
+    preview.addEventListener("click", (event) => {
+      const target = event.target;
+      if (target instanceof HTMLElement && target.classList.contains("persea-md-img")) {
+        target.dataset.zoom = target.dataset.zoom === "full" ? "" : "full";
+      }
+    });
     this.previewEl = preview;
+
+    // Persistent hidden file picker OUTSIDE overflowPopover so renderOverflowMenu
+    // never destroys it and iOS Safari accepts synchronous input.click().
+    const imageInput = this.doc.createElement("input");
+    imageInput.type = "file";
+    imageInput.className = "persea-notes__file-input";
+    imageInput.accept = "image/png,image/jpeg,image/gif,image/webp";
+    imageInput.multiple = true;
+    imageInput.hidden = true;
+    imageInput.setAttribute("aria-hidden", "true");
+    imageInput.tabIndex = -1;
+    imageInput.addEventListener("change", () => {
+      const files = imageInput.files ? Array.from(imageInput.files) : [];
+      imageInput.value = "";
+      if (files.length > 0) {
+        void this.attachImageFiles(files);
+      }
+    });
+    this.imageInputEl = imageInput;
 
     const empty = this.doc.createElement("div");
     empty.className = "persea-notes__empty";
@@ -518,8 +559,68 @@ export class NotesDrawer {
       overflowPopover,
       body,
       footer,
+      imageInput,
     );
     this.drawer.content.append(root);
+
+    // Whole-drawer drag-and-drop protection: prevent missed image drops from
+    // navigating the browser away from the terminal app.
+    const hasDraggedFiles = (event: DragEvent): boolean => {
+      const types = event.dataTransfer?.types;
+      if (!types) return false;
+      for (let i = 0; i < types.length; i++) {
+        if (types[i] === "Files") return true;
+      }
+      return false;
+    };
+    const onDragEnter = (event: DragEvent) => {
+      if (!hasDraggedFiles(event)) return;
+      event.preventDefault();
+      this.dragDepth += 1;
+      root.dataset.dropActive = "true";
+    };
+    const onDragOver = (event: DragEvent) => {
+      if (!hasDraggedFiles(event)) return;
+      event.preventDefault();
+      if (event.dataTransfer) event.dataTransfer.dropEffect = this.imageMaxBytes > 0 ? "copy" : "none";
+      root.dataset.dropActive = "true";
+    };
+    const onDragLeave = (event: DragEvent) => {
+      if (!hasDraggedFiles(event)) return;
+      this.dragDepth = Math.max(0, this.dragDepth - 1);
+      if (this.dragDepth === 0) {
+        delete root.dataset.dropActive;
+      }
+    };
+    const onDrop = (event: DragEvent) => {
+      if (!hasDraggedFiles(event)) return;
+      event.preventDefault();
+      event.stopPropagation();
+      this.dragDepth = 0;
+      delete root.dataset.dropActive;
+      const files = event.dataTransfer?.files ? Array.from(event.dataTransfer.files) : [];
+      if (files.length === 0) return;
+      if (this.imageMaxBytes <= 0) {
+        this.setStatus("Image attachments are disabled");
+        return;
+      }
+      const images = files.filter((f) => ALLOWED_NOTE_IMAGE_MIMES.has(f.type) || f.type === "");
+      if (images.length === 0) {
+        this.setStatus("Only PNG, JPEG, GIF, or WebP images can be attached");
+        return;
+      }
+      void this.attachImageFiles(images);
+    };
+    root.addEventListener("dragenter", onDragEnter);
+    root.addEventListener("dragover", onDragOver);
+    root.addEventListener("dragleave", onDragLeave);
+    root.addEventListener("drop", onDrop);
+    this.cleanup.push(() => {
+      root.removeEventListener("dragenter", onDragEnter);
+      root.removeEventListener("dragover", onDragOver);
+      root.removeEventListener("dragleave", onDragLeave);
+      root.removeEventListener("drop", onDrop);
+    });
 
     this.applyEditorPrefs();
     this.renderOverflowMenu();
@@ -973,6 +1074,22 @@ export class NotesDrawer {
     const plain = cd.getData("text/plain") ?? "";
     const html = forcePlain ? "" : (cd.getData("text/html") ?? "");
 
+    // Clipboard image paste: intercept whenever plain text is empty (even in
+    // Plain paste mode so pasted screenshots always work!) OR when smart paste
+    // receives a bare single <img> (keeping Excel/Word tables on the Markdown path).
+    if (plain.trim() === "" || (!forcePlain && isSingleImageHtml(html))) {
+      const imageFiles = this.extractClipboardImages(cd);
+      if (imageFiles.length > 0) {
+        event.preventDefault();
+        if (this.imageMaxBytes <= 0) {
+          this.setStatus("Image attachments are disabled");
+          return;
+        }
+        void this.attachImageFiles(imageFiles);
+        return;
+      }
+    }
+
     if (forcePlain) {
       const cleaned = stripAnsiEscapes(plain);
       if (cleaned !== plain) {
@@ -987,6 +1104,282 @@ export class NotesDrawer {
       event.preventDefault();
       insertTextIntoTextarea(this.editorEl, converted.text);
       this.handleEditorInput();
+    }
+  }
+
+  private extractClipboardImages(cd: DataTransfer): File[] {
+    const out: File[] = [];
+    if (cd.items && cd.items.length > 0) {
+      for (let i = 0; i < cd.items.length; i++) {
+        const item = cd.items[i]!;
+        if (item.kind === "file" && ALLOWED_NOTE_IMAGE_MIMES.has(item.type)) {
+          const f = item.getAsFile();
+          if (f) out.push(f);
+        }
+      }
+    }
+    if (out.length === 0 && cd.files && cd.files.length > 0) {
+      for (let i = 0; i < cd.files.length; i++) {
+        const f = cd.files[i]!;
+        if (ALLOWED_NOTE_IMAGE_MIMES.has(f.type)) {
+          out.push(f);
+        }
+      }
+    }
+    return out;
+  }
+
+  private notesDirForTab(tab: TabState): string | undefined {
+    if (tab.path && tab.path.startsWith("/")) {
+      const slash = tab.path.lastIndexOf("/");
+      if (slash > 0) return tab.path.slice(0, slash);
+    }
+    return this.realmNotesDir.get(tab.realm);
+  }
+
+  private resolvePreviewImageSrc(tab: TabState, rawSrc: string): string | undefined {
+    const relMatch = NOTE_ASSET_REL_RE.exec(rawSrc);
+    if (relMatch) {
+      return buildNoteAssetUrl(tab.realm, relMatch[1]!);
+    }
+    const dir = this.notesDirForTab(tab);
+    if (dir) {
+      const prefix = `${dir.replace(/\/+$/, "")}/assets/`;
+      if (rawSrc.startsWith(prefix)) {
+        const name = rawSrc.slice(prefix.length);
+        if (NOTE_ASSET_NAME_RE.test(name)) {
+          return buildNoteAssetUrl(tab.realm, name);
+        }
+      }
+    }
+    return undefined;
+  }
+
+  /**
+   * Inserts a delayed async image Markdown snippet WITHOUT calling `focus()` or
+   * `execCommand` (so a closed drawer or switched focus can NEVER type text into
+   * the terminal). Updates non-active/closed tabs directly and persists them.
+   */
+  private insertDelayedImageSnippet(
+    tab: TabState,
+    snippet: string,
+    caret?: Readonly<{ start: number; end: number }>,
+  ): void {
+    if (this.disposed) return;
+    if (this.drawer.isOpen && tab.key === this.activeTabKey && this.mode === "edit" && !this.editorEl.hidden) {
+      const len = this.editorEl.value.length;
+      const start = Math.max(0, Math.min(caret ? caret.start : (this.editorEl.selectionStart ?? len), len));
+      const end = Math.max(start, Math.min(caret ? caret.end : (this.editorEl.selectionEnd ?? start), len));
+      this.editorEl.setRangeText(snippet, start, end, "end");
+      this.handleEditorInput();
+      return;
+    }
+    const len = tab.content.length;
+    if (caret && caret.start >= 0 && caret.start <= len && caret.end >= caret.start && caret.end <= len) {
+      tab.content = `${tab.content.slice(0, caret.start)}${snippet}${tab.content.slice(caret.end)}`;
+    } else {
+      const sep = tab.content.length > 0 && !tab.content.endsWith("\n") ? "\n" : "";
+      tab.content = `${tab.content}${sep}${snippet}`;
+    }
+    tab.derivedTitle = deriveClientTitle(tab.name, tab.content);
+    tab.displayTitle = tab.title || tab.derivedTitle;
+    tab.dirty = tab.content !== tab.lastSavedContent;
+    if (tab.dirty) {
+      // Write backup directly (never overwriting active tab's pending backup slot)
+      // and persist immediately so closed or background tabs aren't stranded.
+      this.writeDraftBackup(tab.key, tab.content, tab.sha256);
+      this.persistScopeTabs();
+      void this.saveTabSerialized(tab, false);
+    }
+    this.renderTabs();
+    if (tab.key === this.activeTabKey) {
+      if (this.mode === "edit" && !this.editorEl.hidden) {
+        this.editorEl.value = tab.content;
+      } else {
+        this.renderPreviewIfVisible();
+      }
+    }
+  }
+
+  private replaceOrRemoveImageSnippet(tab: TabState, targetSnippet: string, replacement = ""): void {
+    if (this.disposed) return;
+    const idx = tab.content.indexOf(targetSnippet);
+    if (idx < 0) return;
+    const updated = `${tab.content.slice(0, idx)}${replacement}${tab.content.slice(idx + targetSnippet.length)}`;
+    tab.content = updated;
+    tab.derivedTitle = deriveClientTitle(tab.name, tab.content);
+    tab.displayTitle = tab.title || tab.derivedTitle;
+    tab.dirty = tab.content !== tab.lastSavedContent;
+    if (tab.key === this.activeTabKey && this.mode === "edit" && !this.editorEl.hidden) {
+      const prevStart = this.editorEl.selectionStart ?? updated.length;
+      this.editorEl.value = updated;
+      const clamped = Math.max(0, Math.min(prevStart, updated.length));
+      this.editorEl.selectionStart = this.editorEl.selectionEnd = clamped;
+    }
+    if (tab.dirty) {
+      this.writeDraftBackup(tab.key, tab.content, tab.sha256);
+      void this.saveTabSerialized(tab, false);
+    } else {
+      this.deleteDraftBackup(tab.key);
+    }
+    this.renderTabs();
+    if (tab.key === this.activeTabKey) {
+      this.renderPreviewIfVisible();
+    }
+  }
+
+  private async attachImageFiles(files: readonly File[]): Promise<void> {
+    if (this.disposed) return;
+    if (this.imageMaxBytes <= 0) {
+      this.setStatus("Image attachments are disabled");
+      return;
+    }
+    let tab = this.activeTab();
+    if (!tab) {
+      this.createNewTab();
+      tab = this.activeTab();
+    }
+    if (!tab) return;
+
+    const targetTab = tab;
+    const realm = targetTab.realm;
+    const maxMiB = Math.max(1, Math.round(this.imageMaxBytes / (1024 * 1024)));
+    // Capture caret synchronously before any await so delayed inserts land at the
+    // exact trigger point without stealing focus.
+    let nextCaret: Readonly<{ start: number; end: number }> | undefined =
+      this.drawer.isOpen && this.mode === "edit" && !this.editorEl.hidden
+        ? { start: this.editorEl.selectionStart ?? targetTab.content.length, end: this.editorEl.selectionEnd ?? targetTab.content.length }
+        : undefined;
+    const PERMANENT_FAIL_CODES = new Set(["too_large", "unsupported", "note_quota", "disabled", "note_invalid", "invalid"]);
+    const batch = { ok: 0, failed: 0 };
+    const reportBatchStatus = () => {
+      if (this.disposed) return;
+      if (batch.failed > 0 && batch.ok > 0) {
+        this.setStatus(`Attached ${batch.ok} image${batch.ok === 1 ? "" : "s"} (${batch.failed} failed)`);
+      } else if (batch.failed > 0) {
+        this.setStatus(`${batch.failed} image upload${batch.failed === 1 ? "" : "s"} failed`);
+      } else if (batch.ok > 0) {
+        this.setStatus("Image attached — click Preview to view");
+      }
+    };
+
+    for (const file of files) {
+      if (this.disposed) return;
+      if (file.size <= 0) continue;
+      if (file.size > this.imageMaxBytes) {
+        batch.failed += 1;
+        const msg = `Image exceeds ${maxMiB} MiB limit — use Attach for compressed photos`;
+        this.setStatus(msg);
+        this.options.onToast?.(msg);
+        continue;
+      }
+
+      // Sniff magic bytes + compute deterministic hash, then immediately drop
+      // the temporary ArrayBuffer so queued multi-photo batches keep only the
+      // File handle in memory (important on iOS).
+      let sniffed: Readonly<{ ext: string; mime: string }> | undefined;
+      let computed: Readonly<{ name: string; relPath: string; mime: string }> | undefined;
+      try {
+        const bytes = new Uint8Array(await file.arrayBuffer());
+        if (this.disposed) return;
+        sniffed = sniffImageBytes(bytes);
+        if (sniffed) {
+          computed = await computeNoteAssetName(bytes);
+        }
+      } catch {
+        batch.failed += 1;
+        this.setStatus("Could not read image file");
+        continue;
+      }
+      if (this.disposed) return;
+      if (!sniffed) {
+        batch.failed += 1;
+        const msg = "Unsupported image format (PNG, JPEG, GIF, WebP only)";
+        this.setStatus(msg);
+        this.options.onToast?.(msg);
+        continue;
+      }
+
+      const uploadFile = file;
+      const uploadMime = computed?.mime ?? sniffed.mime;
+      if (computed) {
+        const snippet = `![image](${computed.relPath})\n`;
+        const caretForThis = nextCaret;
+        this.insertDelayedImageSnippet(targetTab, snippet, caretForThis);
+        if (caretForThis) {
+          const after = caretForThis.start + snippet.length;
+          nextCaret = { start: after, end: after };
+        }
+        this.setStatus("Uploading image…");
+        const expectedName = computed.name;
+        this.assetUploadChain = this.assetUploadChain.then(async () => {
+          if (this.disposed) return;
+          try {
+            const res = await uploadNoteAsset(realm, uploadFile, uploadMime, {
+              ...(this.options.fetch ? { fetch: this.options.fetch } : {}),
+            });
+            if (this.disposed) return;
+            if (res.status === "ok") {
+              const slash = res.asset.path.lastIndexOf("/assets/");
+              if (slash > 0) this.realmNotesDir.set(realm, res.asset.path.slice(0, slash));
+              if (res.asset.name !== expectedName) {
+                this.replaceOrRemoveImageSnippet(targetTab, snippet, `![image](${res.asset.rel_path})\n`);
+              }
+              batch.ok += 1;
+              reportBatchStatus();
+              if (this.mode === "preview" && this.activeTab()?.realm === realm) {
+                this.renderPreviewIfVisible();
+              }
+            } else {
+              batch.failed += 1;
+              if (PERMANENT_FAIL_CODES.has(res.code)) {
+                this.replaceOrRemoveImageSnippet(targetTab, snippet, "");
+                const msg = `${res.message || "Image rejected"} (${res.code})`;
+                this.options.onToast?.(msg);
+              } else {
+                this.options.onToast?.(`Image upload failed (${res.code}) — paste or attach again to retry`);
+              }
+              reportBatchStatus();
+            }
+          } catch {
+            if (!this.disposed) {
+              batch.failed += 1;
+              this.options.onToast?.("Image upload failed (offline) — paste or attach again to retry");
+              reportBatchStatus();
+            }
+          }
+        });
+      } else {
+        // Fallback when WebCrypto subtle.digest is unavailable: upload first, then insert without stealing focus.
+        this.setStatus("Uploading image…");
+        const caretForThis = nextCaret;
+        this.assetUploadChain = this.assetUploadChain.then(async () => {
+          if (this.disposed) return;
+          try {
+            const res = await uploadNoteAsset(realm, uploadFile, uploadMime, {
+              ...(this.options.fetch ? { fetch: this.options.fetch } : {}),
+            });
+            if (this.disposed) return;
+            if (res.status === "ok") {
+              const slash = res.asset.path.lastIndexOf("/assets/");
+              if (slash > 0) this.realmNotesDir.set(realm, res.asset.path.slice(0, slash));
+              this.insertDelayedImageSnippet(targetTab, `![image](${res.asset.rel_path})\n`, caretForThis);
+              batch.ok += 1;
+              reportBatchStatus();
+            } else {
+              batch.failed += 1;
+              this.options.onToast?.(`${res.message || "Image upload failed"} (${res.code})`);
+              reportBatchStatus();
+            }
+          } catch {
+            if (!this.disposed) {
+              batch.failed += 1;
+              this.options.onToast?.("Image upload failed (offline) — paste or attach again to retry");
+              reportBatchStatus();
+            }
+          }
+        });
+      }
     }
   }
 
@@ -1575,7 +1968,10 @@ export class NotesDrawer {
     const tab = this.activeTab();
     if (!tab) return;
     this.closePopovers();
-    if (utf8ByteLength(tab.content) > NOTE_INSERT_TEXT_MAX_BYTES) {
+    const rawText = this.notesDirForTab(tab)
+      ? rewriteNoteAssetLinksToAbsolute(tab.content, this.notesDirForTab(tab)!)
+      : tab.content;
+    if (utf8ByteLength(rawText) > NOTE_INSERT_TEXT_MAX_BYTES) {
       this.options.onToast?.("Note exceeds 256 KiB text insert cap — use Insert path instead.");
       return;
     }
@@ -1591,7 +1987,7 @@ export class NotesDrawer {
       this.options.onToast?.("No controllable terminal available.");
       return;
     }
-    const outcome = bridge.insertIntoComposer(tab.content, target.id);
+    const outcome = bridge.insertIntoComposer(rawText, target.id);
     if (outcome === "unavailable") {
       this.options.onToast?.("Target terminal changed or is unavailable.");
     } else if (outcome === "too_large") {
@@ -1823,6 +2219,17 @@ export class NotesDrawer {
       void this.refreshActiveFromDisk();
     });
     actionsSection.append(renameBtn, refreshBtn);
+    if (this.imageMaxBytes > 0) {
+      const attachBtn = this.makeBtn("Attach image…", "Attach a PNG, JPEG, GIF, or WebP image", "persea-notes__btn persea-notes__menu-action persea-notes__attach-image");
+      attachBtn.dataset.menuKey = "attach-image";
+      attachBtn.addEventListener("click", () => {
+        // Call input.click() synchronously inside the click handler (before any
+        // await) so iOS Safari / WebKit accepts the user gesture.
+        this.closePopovers();
+        this.imageInputEl.click();
+      });
+      actionsSection.append(attachBtn);
+    }
 
     // Editor typography & paste mode
     const fontSection = this.doc.createElement("div");
@@ -2029,7 +2436,10 @@ export class NotesDrawer {
       this.previewEl.append(empty);
       return;
     }
-    this.previewEl.append(renderSafeMarkdown(tab.content, { doc: this.doc }));
+    this.previewEl.append(renderSafeMarkdown(tab.content, {
+      doc: this.doc,
+      resolveImageSrc: (rawSrc) => this.resolvePreviewImageSrc(tab, rawSrc),
+    }));
     const abort = new AbortController();
     this.previewMermaidAbort = abort;
     this.mermaidHandle.client.enhanceContainer(this.previewEl, { signal: abort.signal });

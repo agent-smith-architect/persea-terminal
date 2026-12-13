@@ -515,6 +515,51 @@ export function convertClipboardToMarkdown(html: string, plain: string): SmartPa
 }
 
 /**
+ * Reports whether clipboard HTML represents a bare copied image (one `<img>`
+ * element with no meaningful accompanying text or table/list markup), as
+ * opposed to a spreadsheet/document clipboard entry (Excel/Word/Numbers) that
+ * bundles a sidecar bitmap alongside structured text/tables.
+ */
+export function isSingleImageHtml(html: string): boolean {
+  if (!html || !html.trim() || html.length > MAX_HTML_INPUT_BYTES) return false;
+  try {
+    const frag = parseFragment(html);
+    let imgCount = 0;
+    let hasTextOrOtherContent = false;
+    let visited = 0;
+    const walk = (node: AnyNode, depth: number): void => {
+      if (hasTextOrOtherContent || visited > MAX_VISITED_NODES || depth > MAX_TREE_DEPTH) return;
+      visited += 1;
+      if (node.nodeName === "#text") {
+        if (((node as TextNode).value ?? "").trim() !== "") {
+          hasTextOrOtherContent = true;
+        }
+        return;
+      }
+      if (node.nodeName === "#comment") return;
+      const tag = node.nodeName.toLowerCase();
+      if (tag === "img") {
+        imgCount += 1;
+        return;
+      }
+      if (tag === "style" || tag === "script" || tag === "meta" || tag === "link" || tag === "title" || tag === "head") {
+        return;
+      }
+      if (tag === "table" || tag === "tr" || tag === "td" || tag === "th" || tag === "ul" || tag === "ol" || tag === "pre") {
+        hasTextOrOtherContent = true;
+        return;
+      }
+      const children = (node as ParentNode).childNodes ?? [];
+      for (const child of children) walk(child, depth + 1);
+    };
+    walk(frag, 0);
+    return imgCount === 1 && !hasTextOrOtherContent;
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Inserts text into a `<textarea>` while preserving native Undo history when
  * supported (`document.execCommand("insertText")`), falling back cleanly to
  * `setRangeText` + synthetic `input` event.
@@ -523,12 +568,17 @@ export function insertTextIntoTextarea(textarea: HTMLTextAreaElement, text: stri
   const doc = textarea.ownerDocument;
   textarea.focus({ preventScroll: true });
   let insertedViaExec = false;
-  try {
-    if (typeof doc.execCommand === "function") {
-      insertedViaExec = doc.execCommand("insertText", false, text);
+  // Guard execCommand strictly on actual focus ownership so hidden/closed
+  // textareas can NEVER type text into whatever else currently holds focus
+  // (such as an xterm terminal textarea).
+  if (doc.activeElement === textarea) {
+    try {
+      if (typeof doc.execCommand === "function") {
+        insertedViaExec = doc.execCommand("insertText", false, text);
+      }
+    } catch {
+      insertedViaExec = false;
     }
-  } catch {
-    insertedViaExec = false;
   }
   if (!insertedViaExec) {
     const start = textarea.selectionStart ?? textarea.value.length;

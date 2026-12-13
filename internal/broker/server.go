@@ -2266,6 +2266,13 @@ func (s *Server) handleConn(conn net.Conn) {
 			_ = conn.SetDeadline(time.Now().Add(noteTransferTimeout))
 			s.noteMutate(conn, writer, ctrl)
 			return
+		case proto.ControlNoteAssetPut:
+			s.noteAssetPut(conn, writer, ctrl)
+			return
+		case proto.ControlNoteAssetGet:
+			_ = conn.SetDeadline(time.Now().Add(s.imageStageDeadline()))
+			s.noteAssetGet(writer, ctrl)
+			return
 		case "history":
 			s.history(writer, ctrl)
 			return
