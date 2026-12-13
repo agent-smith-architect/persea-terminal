@@ -73,6 +73,10 @@ export function onSessionPreviewCached(
   return () => { previewCacheListeners.delete(listener); };
 }
 
+export function invalidateCachedSessionPreview(session: SessionPreviewTarget): void {
+  previewCache.delete(previewCacheKey(session));
+}
+
 export function clearSessionPreviewCache(): void {
   previewCache.clear();
 }

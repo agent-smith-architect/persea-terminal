@@ -6011,7 +6011,7 @@ async function main() {
     }
 
     // =========================================================================
-    // 31. Sleeping Workspace Panes & Shared Preview Cache (v0.1.87)
+    // 31. Sleeping Workspace Panes & Shared Preview Cache (v0.1.87 / v0.1.88)
     // =========================================================================
     if (!ONLY_OVERLAY && !ONLY_SIZING) {
       await control({
@@ -6035,6 +6035,7 @@ async function main() {
       });
       await control({
         session: "ws02",
+        aliases: [{ alias_id: "al-ws02", display_alias: "Deploy Runner", revision: 1, state: "active", realm: "local", server: "private", session_name: "ws02" }],
         previewRows: ["ws02-snap-v1-bold", "ws02-snap-v1-plain"],
         previewAnsiRows: ["\x1b[1;32mws02-snap-v1-bold\x1b[0m", "ws02-snap-v1-plain"],
       });
@@ -6055,7 +6056,29 @@ async function main() {
       await page.locator(".ws-landing__open").click();
       await page.waitForFunction(() => document.querySelectorAll('.ws-cell[data-ws-state="live"] .xterm-rows').length === 2, undefined, { timeout: 10000 });
 
-      // Put ws02 to sleep via its session identity popover.
+      // Emit rich ANSI (16-color bold, 24-bit RGB, dim cyan) into live ws02 and measure live metrics BEFORE sleeping.
+      await control({
+        session: "ws02",
+        writeLive: "\x1b[1;32mlive-green-bold\x1b[0m \x1b[38;2;255;140;0mlive-rgb-orange\x1b[0m \x1b[2;36mlive-dim-cyan\x1b[0m",
+      });
+      await page.waitForFunction(() => (document.querySelector('.ws-cell[data-ws-session="ws02"] .xterm-rows')?.textContent ?? "").includes("live-rgb-orange"), undefined, { timeout: 8000 });
+
+      const liveMetrics = await page.evaluate(() => {
+        const cell = document.querySelector('.ws-cell[data-ws-session="ws02"]');
+        const rows = cell?.querySelector(".xterm-rows");
+        const firstRow = rows?.querySelector("div");
+        const xtermHost = cell?.querySelector(".persea-unified-xterm");
+        const cs = rows ? getComputedStyle(rows) : null;
+        return {
+          fontSize: cs ? Number.parseFloat(cs.fontSize) : 0,
+          rowHeight: firstRow ? firstRow.getBoundingClientRect().height : 0,
+          bg: xtermHost ? getComputedStyle(xtermHost).backgroundColor : "",
+        };
+      });
+      assert.ok(liveMetrics.fontSize > 0 && liveMetrics.rowHeight > 0, `Expected measurable live xterm metrics (got ${JSON.stringify(liveMetrics)})`);
+
+      // Put ws02 to sleep via its session identity popover (Path A: instant live capture, 0 preview fetches).
+      const previewsBeforeSleep = (await snap()).counters.previews;
       await page.locator('.ws-cell[data-ws-session="ws02"] .persea-unified-tag').click();
       const sleepBtn = page.locator('.ws-cell[data-ws-session="ws02"] .persea-unified-identity__sleep-btn');
       await sleepBtn.waitFor({ state: "visible", timeout: 5000 });
@@ -6064,29 +6087,95 @@ async function main() {
       await page.waitForFunction(() => {
         const cell = document.querySelector('.ws-cell[data-ws-session="ws02"]');
         return cell?.dataset.wsState === "sleeping"
-          && (cell.querySelector(".ws-cell__sleep-screen")?.textContent ?? "").includes("ws02-snap-v1-bold");
+          && (cell.querySelector(".ws-cell__sleep-screen")?.textContent ?? "").includes("live-rgb-orange");
       }, undefined, { timeout: 8000 });
+      assert.equal((await snap()).counters.previews, previewsBeforeSleep, "Live-to-sleep Path A must not fetch /api/session-previews");
 
-      // Verify zero WS/lease on ws02, zero inline [style] inside .ws-shell, class-only emphasis preserved.
+      // Verify zero WS/lease on ws02, single 32px header with live alias & zero bottom bar, exact font/row/bg parity, and full ANSI fidelity.
       await waitFixture("ws02 disconnected and lease released", (d) => {
         const s = d.sessions.find((e) => e.name === "ws02");
         return Boolean(s && s.liveAttachments.length === 0 && !s.leaseHeld);
       });
       const sleepSurfaceCheck = await page.evaluate(() => {
         const cell = document.querySelector('.ws-cell[data-ws-session="ws02"]');
+        const header = cell?.querySelector(".ws-cell__header");
         const screen = cell?.querySelector(".ws-cell__sleep-screen");
-        const boldSpan = screen?.querySelector(".persea-preview-bold");
+        const firstRow = screen?.querySelector(".ws-sleep-row");
+        const spans = Array.from(screen?.querySelectorAll("span") ?? []);
+        const boldSpan = spans.find((s) => (s.textContent ?? "").includes("live-green-bold"));
+        const rgbSpan = spans.find((s) => (s.textContent ?? "").includes("live-rgb-orange"));
+        const dimSpan = spans.find((s) => (s.textContent ?? "").includes("live-dim-cyan"));
+        const hint = header?.querySelector(".ws-cell__hint");
         return {
           surface: cell?.dataset.wsSurface ?? "",
+          headerHeight: header ? Math.round(header.getBoundingClientRect().height) : 0,
+          hasBottomBar: Boolean(cell?.querySelector(".ws-cell__sleep-bar")),
+          aliasText: hint?.textContent ?? "",
+          aliasWidth: hint ? hint.getBoundingClientRect().width : 0,
+          nameText: header?.querySelector(".ws-cell__name")?.textContent ?? "",
+          wakeInHeader: Boolean(header?.querySelector('[data-ws-affordance="wake"]')),
+          refreshInHeader: Boolean(header?.querySelector('[data-ws-affordance="refresh_preview"]')),
           inlineStylesInSleepCell: cell ? cell.querySelectorAll("[style]").length : -1,
-          boldText: boldSpan?.textContent ?? "",
-          metaText: cell?.querySelector(".ws-cell__sleep-meta")?.textContent ?? "",
+          fontSize: screen ? Number.parseFloat(getComputedStyle(screen).fontSize) : 0,
+          rowHeight: firstRow ? firstRow.getBoundingClientRect().height : 0,
+          bg: screen ? getComputedStyle(screen).backgroundColor : "",
+          boldBright: Boolean(boldSpan?.classList.contains("persea-preview-bold") && boldSpan?.classList.contains("wsf-10")),
+          rgbColor: rgbSpan ? getComputedStyle(rgbSpan).color : "",
+          dimClass: Boolean(dimSpan?.classList.contains("persea-preview-dim") && dimSpan?.classList.contains("wsf-6")),
+          metaSrText: cell?.querySelector(".ws-cell__sleep-meta")?.textContent ?? "",
+          styleRules: document.querySelector('style[data-ws-sleep-style="true"]')?.sheet?.cssRules?.length ?? 0,
         };
       });
       assert.equal(sleepSurfaceCheck.surface, "sleep");
+      assert.equal(sleepSurfaceCheck.hasBottomBar, false, `Sleeping pane must not render a bottom bar (${JSON.stringify(sleepSurfaceCheck)})`);
+      assert.ok(sleepSurfaceCheck.headerHeight > 0 && sleepSurfaceCheck.headerHeight <= 34, `Sleeping pane must stay single 32px bar (${JSON.stringify(sleepSurfaceCheck)})`);
+      assert.equal(sleepSurfaceCheck.aliasText, "Deploy Runner", `Sleeping pane must keep live alias (${JSON.stringify(sleepSurfaceCheck)})`);
+      assert.ok(sleepSurfaceCheck.aliasWidth > 20, `Sleeping alias must be visibly rendered (${JSON.stringify(sleepSurfaceCheck)})`);
+      assert.equal(sleepSurfaceCheck.nameText, "ws02");
+      assert.equal(sleepSurfaceCheck.wakeInHeader, true);
+      assert.equal(sleepSurfaceCheck.refreshInHeader, true);
       assert.equal(sleepSurfaceCheck.inlineStylesInSleepCell, 0, `Sleeping surface must have zero inline styles (${JSON.stringify(sleepSurfaceCheck)})`);
-      assert.equal(sleepSurfaceCheck.boldText, "ws02-snap-v1-bold", `Class-only bold styling must be preserved (${JSON.stringify(sleepSurfaceCheck)})`);
-      assert.ok(sleepSurfaceCheck.metaText.includes("Captured"), `Sleep meta must show capture time (${JSON.stringify(sleepSurfaceCheck)})`);
+      assert.ok(Math.abs(sleepSurfaceCheck.fontSize - liveMetrics.fontSize) <= 0.5,
+        `Sleeping fontSize (${sleepSurfaceCheck.fontSize}) must match live xterm (${liveMetrics.fontSize})`);
+      assert.ok(Math.abs(sleepSurfaceCheck.rowHeight - liveMetrics.rowHeight) <= 0.6,
+        `Sleeping row pitch (${sleepSurfaceCheck.rowHeight}) must match live xterm (${liveMetrics.rowHeight})`);
+      assert.equal(sleepSurfaceCheck.bg, liveMetrics.bg,
+        `Sleeping background (${sleepSurfaceCheck.bg}) must match live theme background (${liveMetrics.bg})`);
+      assert.equal(sleepSurfaceCheck.boldBright, true, `Bold ANSI 0..7 must promote to bright wsf-10 (${JSON.stringify(sleepSurfaceCheck)})`);
+      assert.equal(sleepSurfaceCheck.rgbColor, "rgb(255, 140, 0)", `24-bit RGB color must survive live-to-sleep (${JSON.stringify(sleepSurfaceCheck)})`);
+      assert.equal(sleepSurfaceCheck.dimClass, true, `Dim ANSI styling must survive live-to-sleep (${JSON.stringify(sleepSurfaceCheck)})`);
+      assert.ok(sleepSurfaceCheck.metaSrText.includes("Captured"), `Sleep meta must include capture time (${JSON.stringify(sleepSurfaceCheck)})`);
+      assert.ok(sleepSurfaceCheck.styleRules > 0, `Nonced sleeping stylesheet must have rules (${JSON.stringify(sleepSurfaceCheck)})`);
+
+      // Live theme switch repaints sleeping pane live with 0 extra /api/session-previews requests.
+      const previewsBeforeTheme = (await snap()).counters.previews;
+      await page.locator(".ws-workspace-dashboard").click();
+      await page.locator(".ws-dashboard-overlay[data-open='true'] .dashboard-navigation").waitFor({ state: "visible", timeout: 8000 });
+      await page.locator(".ws-dashboard-overlay .dashboard-navigation").getByRole("button", { name: "Settings", exact: true }).click();
+      const appearanceCard = page.locator(".ws-dashboard-overlay details.dashboard-appearance").filter({ hasText: "Appearance" }).first();
+      await appearanceCard.waitFor({ state: "visible", timeout: 5000 });
+      if (!(await appearanceCard.evaluate((el) => el.open))) {
+        await appearanceCard.locator(":scope > summary").click();
+      }
+      await appearanceCard.locator('select[aria-label="Terminal theme"]').selectOption("rose-pine-dawn");
+      await page.keyboard.press("Escape");
+      await page.waitForFunction(() => document.querySelector(".ws-dashboard-overlay")?.dataset.open === "false", undefined, { timeout: 5000 });
+      await page.waitForFunction((prevBg) => {
+        const bg = getComputedStyle(document.querySelector('.ws-cell[data-ws-session="ws02"] .ws-cell__sleep-screen')).backgroundColor;
+        return bg && bg !== prevBg;
+      }, liveMetrics.bg, { timeout: 5000 });
+      assert.equal((await snap()).counters.previews, previewsBeforeTheme, "Live theme change must repaint sleeping pane with 0 preview fetches");
+      // Switch back to default theme and return Dashboard overlay to Sessions view.
+      await page.locator(".ws-workspace-dashboard").click();
+      await page.locator(".ws-dashboard-overlay[data-open='true'] .dashboard-navigation").waitFor({ state: "visible", timeout: 8000 });
+      if (!(await appearanceCard.evaluate((el) => el.open))) {
+        await appearanceCard.locator(":scope > summary").click();
+      }
+      await appearanceCard.locator('select[aria-label="Terminal theme"]').selectOption("default");
+      await page.locator(".ws-dashboard-overlay .dashboard-navigation").getByRole("button", { name: "Sessions", exact: true }).click();
+      await page.keyboard.press("Escape");
+      await page.waitForFunction(() => document.querySelector(".ws-dashboard-overlay")?.dataset.open === "false", undefined, { timeout: 5000 });
+      await page.waitForFunction((origBg) => getComputedStyle(document.querySelector('.ws-cell[data-ws-session="ws02"] .ws-cell__sleep-screen')).backgroundColor === origBg, liveMetrics.bg, { timeout: 5000 });
 
       // Clicking the frozen snapshot must NOT wake ws02; Maximize & Restore must keep ws02 sleeping.
       await page.locator('.ws-cell[data-ws-session="ws02"] .ws-cell__sleep-screen').click();
@@ -6107,10 +6196,19 @@ async function main() {
         `AlphaSleep readiness must show '1 live' and '1 sleeping' (got ${JSON.stringify(alphaReadinessText)})`);
       await page.keyboard.press("Escape");
 
-      // Manual refresh updates snapshot; preview error preserves prior snapshot with honest error message.
-      await control({ session: "ws02", previewRows: ["ws02-snap-v2-refreshed"], previewAnsiRows: ["ws02-snap-v2-refreshed"] });
+      // Manual refresh (Path B) updates snapshot with full ANSI RGB + bold; preview error preserves prior snapshot with honest error message.
+      await control({
+        session: "ws02",
+        previewRows: ["ws02-snap-v2-refreshed"],
+        previewAnsiRows: ["\x1b[1;38;2;90;200;250mws02-snap-v2-refreshed\x1b[0m"],
+      });
       await page.locator('.ws-cell[data-ws-session="ws02"] [data-ws-affordance="refresh_preview"]').click();
       await page.waitForFunction(() => (document.querySelector('.ws-cell[data-ws-session="ws02"] .ws-cell__sleep-screen')?.textContent ?? "").includes("ws02-snap-v2-refreshed"), undefined, { timeout: 5000 });
+      const pathBRgb = await page.evaluate(() => {
+        const span = document.querySelector('.ws-cell[data-ws-session="ws02"] .ws-cell__sleep-screen .persea-preview-bold');
+        return span ? getComputedStyle(span).color : "";
+      });
+      assert.equal(pathBRgb, "rgb(90, 200, 250)", `Path B broker preview must preserve 24-bit RGB ANSI (got ${pathBRgb})`);
 
       expectingPreview503 = true;
       await control({ session: "ws02", previewError: { status: 503, code: "server_unavailable" } });
@@ -6126,7 +6224,7 @@ async function main() {
       const previewsBeforeOverlay = (await snap()).counters.previews;
       await page.locator(".ws-workspace-dashboard").click();
       await page.locator(".ws-dashboard-overlay[data-open='true'] .session-card").first().waitFor({ state: "visible", timeout: 8000 });
-      const ws02DashCard = page.locator(".ws-dashboard-overlay .session-card").filter({ has: page.locator(".session-name", { hasText: /^ws02$/ }) }).first();
+      const ws02DashCard = page.locator(".ws-dashboard-overlay .session-card").filter({ has: page.locator(".session-name", { hasText: "Deploy Runner" }) }).first();
       await ws02DashCard.locator(".session-preview-row-button").click();
       const previewDialog = page.locator("dialog.session-preview-dialog[open]");
       await previewDialog.waitFor({ state: "visible", timeout: 5000 });
@@ -6145,6 +6243,23 @@ async function main() {
       const syncedSleepText = await page.locator('.ws-cell[data-ws-session="ws02"] .ws-cell__sleep-screen').textContent();
       assert.ok(syncedSleepText && syncedSleepText.includes("ws02-snap-v3-from-dashboard"), `Dashboard manual refresh must update sleeping pane in place (got ${JSON.stringify(syncedSleepText)})`);
       assert.equal((await snap()).counters.previews, previewsBeforeOverlay + 1, "Only the single explicit Dashboard refresh should hit /api/session-previews");
+
+      // Re-sleep freshness (P1-1) & stylesheet teardown: wake ws02 -> style sheet removed -> write fresh output -> sleep again -> shows fresh output, NOT stale v3 cache!
+      await page.locator('.ws-cell[data-ws-session="ws02"] [data-ws-affordance="wake"]').click();
+      await page.waitForFunction(() => document.querySelector('.ws-cell[data-ws-session="ws02"]')?.dataset.wsState === "live", undefined, { timeout: 8000 });
+      assert.equal(await page.evaluate(() => document.querySelector('style[data-ws-sleep-style="true"]') === null), true,
+        "Sleeping stylesheet must tear down when zero panes remain sleeping");
+      await control({ session: "ws02", writeLive: "ws02-after-wake-fresh-output" });
+      await page.waitForFunction(() => (document.querySelector('.ws-cell[data-ws-session="ws02"] .xterm-rows')?.textContent ?? "").includes("ws02-after-wake-fresh-output"), undefined, { timeout: 8000 });
+      await page.locator('.ws-cell[data-ws-session="ws02"] .persea-unified-tag').click();
+      await page.locator('.ws-cell[data-ws-session="ws02"] .persea-unified-identity__sleep-btn').click();
+      await page.waitForFunction(() => {
+        const cell = document.querySelector('.ws-cell[data-ws-session="ws02"]');
+        return cell?.dataset.wsState === "sleeping"
+          && (cell.querySelector(".ws-cell__sleep-screen")?.textContent ?? "").includes("ws02-after-wake-fresh-output");
+      }, undefined, { timeout: 8000 });
+      const resleepText = await page.locator('.ws-cell[data-ws-session="ws02"] .ws-cell__sleep-screen').textContent();
+      assert.ok(resleepText && !resleepText.includes("ws02-snap-v3-from-dashboard"), `Re-sleeping must capture fresh output rather than stale cache (got ${JSON.stringify(resleepText)})`);
 
       // Cross-workspace sleep isolation: ws01 live in AlphaSleep, sleeping in BetaSleep.
       await page.locator('.ws-workspace-tab[data-ws-workspace="BetaSleep"]').click();
@@ -6166,11 +6281,12 @@ async function main() {
         && document.querySelector('.ws-cell[data-ws-session="ws02"]')?.dataset.wsState === "sleeping",
       undefined, { timeout: 8000 });
 
-      // Switch back to BetaSleep -> ws01's departing Warm controller MUST be retired immediately (0 live sockets)!
+      // Switch back to BetaSleep -> ws01's departing Warm controller MUST be retired immediately (0 live sockets) and Path B preview hydrates!
       await page.locator('.ws-workspace-tab[data-ws-workspace="BetaSleep"]').click();
       await page.waitForFunction(() =>
         document.querySelector('.ws-workspace-tab[data-ws-current="true"]')?.dataset.wsWorkspace === "BetaSleep"
         && document.querySelector('.ws-cell[data-ws-session="ws01"]')?.dataset.wsState === "sleeping"
+        && (document.querySelector('.ws-cell[data-ws-session="ws01"] .ws-cell__sleep-screen')?.textContent ?? "").includes("ws01-frozen-line-1")
         && document.querySelector('.ws-cell[data-ws-session="ws03"]')?.dataset.wsState === "live",
       undefined, { timeout: 8000 });
       await waitFixture("ws01 Warm controller retired on switch into sleeping BetaSleep", (d) => {
@@ -6178,12 +6294,13 @@ async function main() {
         return Boolean(s && s.liveAttachments.length === 0 && !s.leaseHeld);
       });
 
-      // Reload BetaSleep -> ws01 remains sleeping with 0 new WebSockets/handles; Wake commits live and clears sleep!
+      // Reload BetaSleep -> ws01 remains sleeping with 0 new WebSockets/handles and hydrates Path B preview; Wake commits live and clears sleep!
       const beforeBetaReload = await snap();
       const ws01ConsumedBefore = beforeBetaReload.sessions.find((s) => s.name === "ws01").handlesConsumed;
       await page.reload({ waitUntil: "load" });
       await page.waitForFunction(() =>
         document.querySelector('.ws-cell[data-ws-session="ws01"]')?.dataset.wsState === "sleeping"
+        && (document.querySelector('.ws-cell[data-ws-session="ws01"] .ws-cell__sleep-screen')?.textContent ?? "").includes("ws01-frozen-line-1")
         && document.querySelector('.ws-cell[data-ws-session="ws03"]')?.dataset.wsState === "live",
       undefined, { timeout: 10000 });
       const afterBetaReload = await snap();
@@ -6196,7 +6313,11 @@ async function main() {
 
       // Switched-pane guard in AlphaSleep: switch ws01 -> ws04 in place, attempt Sleep -> honest notice & stays live.
       await page.locator('.ws-workspace-tab[data-ws-workspace="AlphaSleep"]').click();
-      await page.waitForFunction(() => document.querySelector('.ws-cell[data-ws-session="ws01"]')?.dataset.wsState === "live", undefined, { timeout: 8000 });
+      await page.waitForFunction(() =>
+        document.querySelector('.ws-cell[data-ws-session="ws01"]')?.dataset.wsState === "live"
+        && document.querySelector('.ws-cell[data-ws-session="ws02"]')?.dataset.wsState === "sleeping"
+        && document.querySelector('.ws-cell[data-ws-session="ws02"] [data-ws-affordance="refresh_preview"]')?.getAttribute("aria-busy") !== "true",
+      undefined, { timeout: 8000 });
       await page.locator('.ws-cell[data-ws-session="ws01"] .persea-unified-tag').click();
       const switchWs04 = page.locator('.ws-cell[data-ws-session="ws01"] .persea-session-switcher__row[aria-label="Switch to ws04"]');
       await switchWs04.waitFor({ state: "visible", timeout: 5000 });
@@ -6207,7 +6328,33 @@ async function main() {
       await page.waitForFunction(() => (document.querySelector(".ws-workspace-notice")?.textContent ?? "").includes("Save switch before putting this pane to sleep"), undefined, { timeout: 5000 });
       assert.equal(await page.evaluate(() => document.querySelector('.ws-cell[data-ws-session="ws01"]')?.dataset.wsState), "live", "Switched pane must remain live when Sleep is refused");
 
-      assert.deepEqual(errors, [], `v0.1.87 sleeping panes UX errors (${ENGINE}): ${JSON.stringify(errors)}`);
+      // P1-6: Creating a missing session inside a split workspace cell under "fit-window" uses the cell's dimensions, not full window width!
+      await control({
+        preferences: { new_session_size: { mode: "fit-window" } },
+        workspace: {
+          name: "CellBirthSize",
+          tree: {
+            kind: "split",
+            direction: "row",
+            weights: [50, 50],
+            children: [
+              leaf("ws01"),
+              leaf("ws-fresh-cell"),
+            ],
+          },
+        },
+      });
+      await page.goto(`${fixture.origin}/workspace?engine=unified-dev#name=CellBirthSize`, { waitUntil: "load" });
+      await page.locator(".ws-landing__open").click();
+      await page.waitForFunction(() => Boolean(document.querySelector('.ws-cell[data-ws-session="ws-fresh-cell"] [data-ws-affordance="create"]')), undefined, { timeout: 8000 });
+      await page.locator('.ws-cell[data-ws-session="ws-fresh-cell"] [data-ws-affordance="create"]').click();
+      await page.waitForFunction(() => document.querySelector('.ws-cell[data-ws-session="ws-fresh-cell"]')?.dataset.wsState === "live", undefined, { timeout: 8000 });
+      const birthSnap = await snap();
+      const createdEntry = birthSnap.sessionCreateLog.find((e) => e.name === "ws-fresh-cell");
+      assert.ok(createdEntry && typeof createdEntry.columns === "number" && createdEntry.columns >= 40 && createdEntry.columns < 110,
+        `Split-cell fit-window creation must size to cell (~60-85 cols) rather than full 1280px window (~150 cols), got ${JSON.stringify(createdEntry)}`);
+
+      assert.deepEqual(errors, [], `v0.1.88 sleeping panes UX errors (${ENGINE}): ${JSON.stringify(errors)}`);
       await ctx.close();
     }
 

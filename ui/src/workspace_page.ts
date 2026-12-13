@@ -23,16 +23,18 @@ import { csrfTokenOrRefresh, refreshCSRFToken } from "./csrf_refresh";
 import { authorityFromDraftScope, filterSessionList, resolvablePanePath, resolveDraftScope, unifiedBlockedMessage, unifiedTerminalURL, type DashboardInventory, type DashboardSession, type HistoryChoice, type WorkspaceSwitchOutcome } from "./dashboard";
 import { outputFreshness, type OutputFreshness } from "./session_switcher";
 import { ADOPTION_HISTORY_ROWS, readScrollbackRows, readTerminalScrollbackRows } from "./scrollback_preferences";
-import { clearTerminalFontContext, ephemeralFontContext, migrateTerminalFontContext, pruneWorkspaceFontContexts, scratchFontContext, workspaceFontContext } from "./terminal_font_preferences";
+import { clearTerminalFontContext, ephemeralFontContext, migrateTerminalFontContext, pruneWorkspaceFontContexts, readTerminalFontOverride, resolveTerminalFontMode, scratchFontContext, terminalFontScope, workspaceFontContext, type ResolvedTerminalFont } from "./terminal_font_preferences";
 import { stageSessionAttachment } from "./image_staging_client";
 import { SnippetService, deviceOrigin } from "./snippet_client";
 import { pendingIdentityFromSession, writeLastSession } from "./session_memory";
 import { OperatorPreferencesService, resolveNewSessionBirthSize, type OperatorPreferenceSubscription } from "./operator_preferences";
-import { ensureTerminalFontsLoaded } from "./terminal_typography";
+import { ensureTerminalFontsLoaded, onTerminalFontsLateLoad } from "./terminal_typography";
+import { sleepFrameFromPreview, type SleepSnapshotFrame } from "./sleep_snapshot";
 import {
   SLEEP_PREVIEW_STALE_MS,
   fetchSessionPreview,
   getCachedSessionPreview,
+  invalidateCachedSessionPreview,
   onSessionPreviewCached,
   previewCacheKey,
   type SessionPreview,
@@ -56,7 +58,7 @@ import {
 } from "./workspace_model";
 import {
   WorkspaceLayoutView, paneStateFromClose, paneStateFromProjection, paneStateCopy, renderWorkspacePhoneState, renderWorkspaceUnavailable, workspacePosture, workspaceRefusalNotice,
-  type PaneAffordance, type PaneState, type PhoneLeafEntry, type WorkspaceCell, type WorkspacePosture, type WorkspaceTreeChangePhase, type WorkspaceWeightChange,
+  type PaneAffordance, type PaneIdentity, type PaneState, type PhoneLeafEntry, type WorkspaceCell, type WorkspacePosture, type WorkspaceTreeChangePhase, type WorkspaceWeightChange,
 } from "./workspace_layout";
 import { renderWorkspaceDiagram } from "./workspace_diagram";
 import { workspaceFolderIcon } from "./workspace_icons";
@@ -970,6 +972,7 @@ export class WorkspacePage {
   private readonly sleepPreviewQueue: Array<{ key: string; pane: PaneRuntime; force: boolean; navGen: number }> = [];
   private sleepPreviewTimer?: number;
   private unsubscribePreviewCache?: () => void;
+  private unsubscribeLateFonts?: () => void;
   private readonly pendingSwitchRekey = new Set<string>();
   private readonly textCommitTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private headerSavedFadeTimer?: ReturnType<typeof setTimeout>;
@@ -1149,6 +1152,7 @@ export class WorkspacePage {
     this.preferences = options.preferences ?? new OperatorPreferencesService();
     this.preferenceSub = this.preferences.subscribe((snap) => {
       applyWorkspaceTheme(snap.preferences.theme);
+      this.syncSleepPresentation();
       this.dashboardOverlay?.syncContext();
     });
     // Preferences saved in another tab (the dashboard's Appearance card)
@@ -1973,6 +1977,7 @@ export class WorkspacePage {
       this.root.append(layoutHost);
     }
     const view = new WorkspaceLayoutView(layoutHost, initialTree, {
+      styleNonce: this.options.styleNonce,
       onAffordance: (cell, affordance) => { void this.affordance(cell, affordance); },
       onCellRetired: (cell) => this.retire(cell),
       onPaneDrop: (fromKey, toKey, zone) => this.dockPane(fromKey, toKey, zone),
@@ -1988,6 +1993,12 @@ export class WorkspacePage {
     view.setDividersInteractive(!coarse);
     view.setDockingEnabled(!coarse);
     this.view = view;
+    this.syncSleepPresentation();
+    if (!this.unsubscribeLateFonts && !this.torndown) {
+      this.unsubscribeLateFonts = onTerminalFontsLateLoad(() => {
+        this.view?.refitSleepingCells();
+      });
+    }
     this.root.addEventListener("focusin", this.onRootFocusIn);
     this.win.addEventListener("keydown", this.onWindowKeyDown, { capture: true });
     this.win.addEventListener("keyup", this.onWindowKeyUp, { capture: true });
@@ -2060,6 +2071,7 @@ export class WorkspacePage {
       : await this.inventory.snapshot(undefined, latest?.generation ?? -1);
     if (this.torndown || navGen !== this.navigationGeneration) return;
     this.syncQuickShellTargets(snapshot.inventory);
+    this.syncAllPaneIdentities(snapshot);
     this.presentationGeneration = snapshot.generation;
     const liveAttach = this.attachTargetsBounded(initialTargets, snapshot, navGen, allowAdopt);
     for (const sleeper of sleepingPanes) {
@@ -2144,6 +2156,7 @@ export class WorkspacePage {
     this.renderWorkspaceStrip();
     this.renderPanePicker();
     this.syncQuickShellTargets(snapshot.inventory);
+    this.syncAllPaneIdentities(snapshot);
     this.presentationGeneration = snapshot.generation;
     await this.attachTargetsBounded(newTargets, snapshot, navGen, true);
     if (this.torndown || navGen !== this.navigationGeneration) return;
@@ -2342,10 +2355,52 @@ export class WorkspacePage {
     this.syncPanePickerVisibility();
   }
 
+  private paneIdentityFor(leaf: WorkspaceLeaf, snapshot?: InventorySnapshot): PaneIdentity {
+    const snap = snapshot ?? this.inventory.latest();
+    const alias = leaf.aliasHint ?? globalAliasForSelector(snap, leaf.session);
+    return Object.freeze({
+      ...(alias ? { alias } : {}),
+      name: leaf.session.name,
+      scope: `${leaf.session.realm} · ${leaf.session.server}`,
+    });
+  }
+
+  private syncPaneIdentity(pane: PaneRuntime, snapshot?: InventorySnapshot): void {
+    pane.cell.setIdentity(this.paneIdentityFor(pane.leaf, snapshot));
+  }
+
+  private syncAllPaneIdentities(snapshot?: InventorySnapshot): void {
+    const snap = snapshot ?? this.inventory.latest();
+    for (const pane of this.panes.values()) {
+      this.syncPaneIdentity(pane, snap);
+    }
+  }
+
+  private resolveSleepFontMode = (cell: WorkspaceCell): ResolvedTerminalFont => {
+    const prefs = this.preferences.snapshot().preferences;
+    const snap = this.inventory.latest();
+    const resolved = snap ? resolveLeaf(snap, cell.leaf.session) : undefined;
+    const draftScope = resolved && resolved.kind === "resolved" ? resolved.identity.incarnationKey : undefined;
+    const scope = draftScope ? terminalFontScope(draftScope, this.currentFontScopeContext()) : undefined;
+    const override = scope ? readTerminalFontOverride(scope, safeLocalStorage(this.win) ?? null) : null;
+    return resolveTerminalFontMode(override, prefs.fontSize);
+  };
+
+  private syncSleepPresentation(): void {
+    if (!this.view || this.torndown) return;
+    const prefs = this.preferences.snapshot().preferences;
+    this.view.setSleepPresentation(Object.freeze({
+      themeId: prefs.theme,
+      fontChoice: prefs.terminalFont,
+      defaultFontSize: prefs.fontSize,
+      terminalPosition: prefs.terminalPosition,
+      resolveFontMode: this.resolveSleepFontMode,
+    }));
+  }
+
   private paneDisplayLabel(pane: PaneRuntime): string {
-    const snapshot = this.inventory.latest();
-    const alias = globalAliasForSelector(snapshot, pane.leaf.session);
-    return pane.leaf.aliasHint ?? alias ?? pane.leaf.session.name;
+    const identity = this.paneIdentityFor(pane.leaf);
+    return identity.alias ?? identity.name;
   }
 
   private paneIsSwitched(pane: PaneRuntime): boolean {
@@ -2666,6 +2721,7 @@ export class WorkspacePage {
       }
     }
     if (this.win.document.visibilityState === "visible") {
+      this.syncAllPaneIdentities(current);
       this.refreshStaleSleepingPanes(current);
     }
     if (current.generation <= this.presentationGeneration) return;
@@ -3979,6 +4035,7 @@ export class WorkspacePage {
       this.panes.set(entry.key, pane);
       if (destSleepingKeys.has(entry.key)) {
         sleepingTargets.push(pane);
+        this.syncPaneIdentity(pane, cachedSnapshot);
         this.hydrateSleepingPane(pane, cachedSnapshot, navGen, false);
         continue;
       }
@@ -3995,6 +4052,8 @@ export class WorkspacePage {
       : undefined;
     this.designated = preferredDesignated ?? nextDesignated ?? destEntries.find((e) => !destSleepingKeys.has(e.key))?.key ?? destEntries[0]?.key;
     this.setHeaderNotice("");
+    this.syncAllPaneIdentities(cachedSnapshot);
+    this.syncSleepPresentation();
     this.applyFocusMarks();
     this.renderWorkspaceStrip();
     this.renderPanePicker();
@@ -4354,17 +4413,23 @@ export class WorkspacePage {
     return pane.sleepTarget;
   }
 
+  private existingSleepFrame(pane: PaneRuntime): SleepSnapshotFrame | undefined {
+    const state = pane.cell.state();
+    if (state.kind !== "sleeping") return undefined;
+    if (state.frame) return state.frame;
+    return state.preview ? sleepFrameFromPreview(state.preview) : undefined;
+  }
+
   private applySharedPreviewCacheUpdate(cacheKey: string, preview: SessionPreview, fetchedAt: number): void {
     if (this.torndown) return;
+    const frame = sleepFrameFromPreview(preview);
     for (const pane of this.panes.values()) {
-      if (pane.cell.state().kind !== "sleeping") continue;
+      const cur = pane.cell.state();
+      if (cur.kind !== "sleeping" || cur.waking) continue;
       const target = this.resolveSleepPreviewTarget(pane);
       if (!target || previewCacheKey(target) !== cacheKey) continue;
       this.sleepPreviewFetchedAt.set(pane.cell.key, fetchedAt);
-      const cur = pane.cell.state();
-      if (cur.kind === "sleeping") {
-        pane.cell.setState(Object.freeze({ kind: "sleeping", preview, loading: cur.loading === true }));
-      }
+      pane.cell.setState(Object.freeze({ kind: "sleeping", frame, loading: cur.loading === true }));
     }
   }
 
@@ -4375,13 +4440,13 @@ export class WorkspacePage {
     forceRefresh: boolean,
   ): void {
     if (!this.paneIsActive(pane, navGen) || !this.isKeySleeping(pane.cell.key)) return;
+    this.syncPaneIdentity(pane, snapshot);
     const target = this.resolveSleepPreviewTarget(pane, snapshot);
-    const prevState = pane.cell.state();
-    const existingPreview = prevState.kind === "sleeping" ? prevState.preview : undefined;
+    const existingFrame = this.existingSleepFrame(pane);
     if (!target) {
       const snap = snapshot ?? this.inventory.latest();
       if (!snap) {
-        pane.cell.setState(Object.freeze({ kind: "sleeping", ...(existingPreview ? { preview: existingPreview } : {}), loading: true }));
+        pane.cell.setState(Object.freeze({ kind: "sleeping", ...(existingFrame ? { frame: existingFrame } : {}), loading: true }));
         this.enqueueSleepPreview(pane, navGen, forceRefresh, true);
         return;
       }
@@ -4394,26 +4459,26 @@ export class WorkspacePage {
       this.sleepPreviewFetchedAt.set(pane.cell.key, Date.now());
       pane.cell.setState(Object.freeze({
         kind: "sleeping",
-        ...(existingPreview ? { preview: existingPreview } : {}),
+        ...(existingFrame ? { frame: existingFrame } : {}),
         loading: false,
         error: msg,
       }));
       return;
     }
     const cached = getCachedSessionPreview(target);
-    const bestPreview = cached?.preview ?? existingPreview;
+    const bestFrame = existingFrame ?? (cached ? sleepFrameFromPreview(cached.preview) : undefined);
     const now = Date.now();
     const isFresh = cached !== undefined && (now - cached.fetchedAt) < SLEEP_PREVIEW_STALE_MS;
     if (cached) {
       this.sleepPreviewFetchedAt.set(pane.cell.key, cached.fetchedAt);
     }
     if (!forceRefresh && isFresh && cached) {
-      pane.cell.setState(Object.freeze({ kind: "sleeping", preview: cached.preview, loading: false }));
+      pane.cell.setState(Object.freeze({ kind: "sleeping", frame: sleepFrameFromPreview(cached.preview), loading: false }));
       return;
     }
     pane.cell.setState(Object.freeze({
       kind: "sleeping",
-      ...(bestPreview ? { preview: bestPreview } : {}),
+      ...(bestFrame ? { frame: bestFrame } : {}),
       loading: true,
     }));
     this.enqueueSleepPreview(pane, navGen, forceRefresh, forceRefresh);
@@ -4454,18 +4519,18 @@ export class WorkspacePage {
         try {
           snap = await this.inventory.snapshot(undefined, -1);
           if (!this.paneIsActive(pane, navGen) || !this.isKeySleeping(key)) return;
+          this.syncAllPaneIdentities(snap);
           target = this.resolveSleepPreviewTarget(pane, snap);
         } catch {
           target = undefined;
         }
       }
       if (!target) {
-        const cur = pane.cell.state();
-        const prevPreview = cur.kind === "sleeping" ? cur.preview : undefined;
+        const prevFrame = this.existingSleepFrame(pane);
         this.sleepPreviewFetchedAt.set(key, Date.now());
         pane.cell.setState(Object.freeze({
           kind: "sleeping",
-          ...(prevPreview ? { preview: prevPreview } : {}),
+          ...(prevFrame ? { frame: prevFrame } : {}),
           loading: false,
           error: "This session is not running.",
         }));
@@ -4473,7 +4538,7 @@ export class WorkspacePage {
         const cached = !force ? getCachedSessionPreview(target, SLEEP_PREVIEW_STALE_MS) : undefined;
         if (cached) {
           this.sleepPreviewFetchedAt.set(key, cached.fetchedAt);
-          pane.cell.setState(Object.freeze({ kind: "sleeping", preview: cached.preview, loading: false }));
+          pane.cell.setState(Object.freeze({ kind: "sleeping", frame: sleepFrameFromPreview(cached.preview), loading: false }));
         } else {
           this.sleepPreviewAborts.get(key)?.abort();
           const abort = new AbortController();
@@ -4482,16 +4547,15 @@ export class WorkspacePage {
             const outcome = await fetchSessionPreview(target, abort.signal);
             if (this.sleepPreviewAborts.get(key) === abort) this.sleepPreviewAborts.delete(key);
             if (!this.paneIsActive(pane, navGen) || !this.isKeySleeping(key)) return;
-            const cur = pane.cell.state();
-            const prevPreview = cur.kind === "sleeping" ? cur.preview : undefined;
+            const prevFrame = this.existingSleepFrame(pane);
             if (outcome.ok) {
               this.sleepPreviewFetchedAt.set(key, Date.now());
-              pane.cell.setState(Object.freeze({ kind: "sleeping", preview: outcome.preview, loading: false }));
+              pane.cell.setState(Object.freeze({ kind: "sleeping", frame: sleepFrameFromPreview(outcome.preview), loading: false }));
             } else {
               this.sleepPreviewFetchedAt.set(key, Date.now());
               pane.cell.setState(Object.freeze({
                 kind: "sleeping",
-                ...(prevPreview ? { preview: prevPreview } : {}),
+                ...(prevFrame ? { frame: prevFrame } : {}),
                 loading: false,
                 error: outcome.message,
               }));
@@ -4517,7 +4581,7 @@ export class WorkspacePage {
     const navGen = this.navigationGeneration;
     for (const pane of this.panes.values()) {
       const state = pane.cell.state();
-      if (state.kind !== "sleeping" || state.loading || !this.isKeySleeping(pane.cell.key)) continue;
+      if (state.kind !== "sleeping" || state.loading || state.waking || !this.isKeySleeping(pane.cell.key)) continue;
       if (this.sleepPreviewAborts.has(pane.cell.key)) continue;
       const lastAt = this.sleepPreviewFetchedAt.get(pane.cell.key) ?? 0;
       if (now - lastAt < SLEEP_PREVIEW_STALE_MS) continue;
@@ -4548,9 +4612,16 @@ export class WorkspacePage {
     pane.initialClaimIntent = undefined;
     setPaneSleepingPreference(this.currentSleepScope(), pane.cell.key, true, this.win);
 
+    // Path A: capture the exact live xterm buffer & geometry BEFORE disposing
+    // so live-to-sleep has 0 ms latency, zero visual jump, and never reuses a
+    // stale cached preview from an earlier sleep cycle.
+    const prevController = pane.controller;
+    const liveFrame = !this.paneIsSwitched(pane) ? prevController?.captureSleepFrame() : undefined;
+    this.syncPaneIdentity(pane, this.inventory.latest());
+    this.syncSleepPresentation();
+
     // Tear down any live or pooled controller for this pane's session so zero
     // WebSocket and zero server control lease remain open.
-    const prevController = pane.controller;
     pane.controller = undefined;
     pane.live = false;
     pane.identity = undefined;
@@ -4558,13 +4629,23 @@ export class WorkspacePage {
     pane.projectionDetail = undefined;
     prevController?.dispose("workspace_sleep");
     pane.cell.setRetainedSurface(false);
+    pane.cell.setRetainedSleepSurface(false);
     pane.cell.mount.replaceChildren();
     this.retireParkedMatching((entry) => {
       const sel = entry.pane.identity?.selector ?? entry.pane.leaf.session;
       return sameSession(sel, pane.leaf.session);
     });
 
-    this.hydrateSleepingPane(pane, this.inventory.latest(), navGen, false);
+    if (liveFrame) {
+      const staleTarget = this.resolveSleepPreviewTarget(pane, this.inventory.latest());
+      if (staleTarget) invalidateCachedSessionPreview(staleTarget);
+      this.sleepPreviewFetchedAt.set(pane.cell.key, liveFrame.capturedAt);
+      pane.cell.setState(Object.freeze({ kind: "sleeping", frame: liveFrame, loading: false }));
+    } else {
+      // Pane had not yet presented a live xterm buffer: force a fresh broker
+      // preview so re-sleeping never paints an older cached snapshot.
+      this.hydrateSleepingPane(pane, this.inventory.latest(), navGen, true);
+    }
     this.renderPanePicker();
     this.renderWorkspaceStrip();
     if (this.switcherOpen) this.renderWorkspaceSwitcherList();
@@ -4579,6 +4660,7 @@ export class WorkspacePage {
       if (!snapshot || !this.resolveSleepPreviewTarget(pane, snapshot)) {
         try {
           snapshot = await this.inventory.snapshot(undefined, snapshot?.generation ?? -1);
+          this.syncAllPaneIdentities(snapshot);
         } catch {
           /* keep latest snapshot */
         }
@@ -4597,15 +4679,24 @@ export class WorkspacePage {
     // instead of attempting a duplicate attachment.
     for (const other of this.panes.values()) {
       if (other !== pane && other.live && sameSession(other.identity?.selector ?? other.leaf.session, pane.leaf.session)) {
+        this.setHeaderNotice(`Focused ${this.paneDisplayLabel(other)} in sibling pane.`);
         this.activatePaneFromHeader(other.cell.key);
         return;
       }
     }
     // Keep persisted sleep intent intact until admission commits; pass
     // initialClaimIntent: false so waking never silently displaces a foreign lease.
+    // Retain the frozen sleep frame while reconnecting so Wake never flashes
+    // a blank resolving card before live output presents.
+    const prevFrame = this.existingSleepFrame(pane);
     this.wakingKeys.add(key);
     pane.initialClaimIntent = false;
-    pane.cell.setState(Object.freeze({ kind: "resolving" }));
+    pane.cell.setRetainedSleepSurface(prevFrame !== undefined);
+    pane.cell.setState(Object.freeze({
+      kind: "sleeping",
+      ...(prevFrame ? { frame: prevFrame } : {}),
+      waking: true,
+    }));
     this.renderPanePicker();
     const snapshot = await this.paneSnapshot(pane);
     if (!snapshot || !this.paneCanAttach(pane, navGen) || !this.wakingKeys.has(key)) return;
@@ -4916,6 +5007,7 @@ export class WorkspacePage {
               pane.initialClaimIntent = undefined;
               setPaneSleepingPreference(this.currentSleepScope(), pane.cell.key, false, this.win);
             }
+            pane.cell.setRetainedSleepSurface(false);
             pane.cell.setRetainedSurface(this.hasRetainedSurface(pane));
             pane.cell.setState(Object.freeze({
               kind: "live" as const,
@@ -5031,7 +5123,7 @@ export class WorkspacePage {
       initialSnapshotGeneration: resolution.snapshotGeneration,
       sessionName: session.name,
       snippets: this.snippets,
-      ...(session.aliases[0]?.displayAlias ? { aliasLabel: session.aliases[0].displayAlias } : {}),
+      ...(pane.leaf.aliasHint ?? session.aliases[0]?.displayAlias ? { aliasLabel: pane.leaf.aliasHint ?? session.aliases[0]?.displayAlias } : {}),
       ...(session.canStageImages ? { imageRealm: session.realm } : {}),
       preferences: this.preferences,
       workspaceCell: true,
@@ -5131,7 +5223,11 @@ export class WorkspacePage {
     }
     if (!this.paneCanAttach(pane, navGen)) return;
     let response: Response;
-    const birthSize = resolveNewSessionBirthSize(this.preferences.snapshot().preferences);
+    const cellRect = pane.cell.element.getBoundingClientRect();
+    const cellViewport = cellRect.width > 0 && cellRect.height > 0
+      ? Object.freeze({ width: Math.round(cellRect.width), height: Math.round(cellRect.height) })
+      : undefined;
+    const birthSize = resolveNewSessionBirthSize(this.preferences.snapshot().preferences, cellViewport);
     try {
       response = await boundedFetch("/api/sessions", {
         method: "POST", cache: "no-store", credentials: "same-origin",
@@ -7960,6 +8056,8 @@ export class WorkspacePage {
     this.wakingKeys.clear();
     this.unsubscribePreviewCache?.();
     this.unsubscribePreviewCache = undefined;
+    this.unsubscribeLateFonts?.();
+    this.unsubscribeLateFonts = undefined;
     if (this.panePickerFrame !== undefined) {
       this.win.cancelAnimationFrame?.(this.panePickerFrame);
       this.panePickerFrame = undefined;

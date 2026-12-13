@@ -1199,7 +1199,7 @@ export class Dashboard {
     setCustomVisible(false);
 
     grid.append(sizeField, startField);
-    const note = element("p", "dashboard-appearance__note", "New session size applies only when creating sessions and never resizes existing tmux windows. \"Start in\" applies on desktop when opening the installed app (/?resume=1); plain / always opens the Dashboard.");
+    const note = element("p", "dashboard-appearance__note", "New session size applies only when creating sessions and never resizes existing tmux windows. \"Start in\" applies on desktop when launching the installed app; opening the Dashboard directly always stays here.");
     body.append(grid, customSlot, note, status);
     card.append(summary, body);
 
@@ -1359,7 +1359,7 @@ export class Dashboard {
     };
     const theme = element("select"); for (const id of UNIFIED_THEME_IDS) option(theme, id, unifiedTheme(id).label);
     const fontFamily = element("select"); for (const id of TERMINAL_FONTS) option(fontFamily, id, TERMINAL_FONT_LABELS[id]);
-    const font = element("select"); option(font, "auto", "Auto (fit to view)"); for (const size of APPEARANCE_FONT_SIZES) option(font, String(size), `${size} px`);
+    const font = element("select"); option(font, "auto", "Fit both (auto)"); for (const size of APPEARANCE_FONT_SIZES) option(font, String(size), `${size} px`);
     // no phone floor — the viewport meta suppresses the iOS focus
     // zoom, so every size 9–24 is the composer's real size on every device.
     const composer = element("select"); for (const size of APPEARANCE_FONT_SIZES) option(composer, String(size), `${size} px`);
@@ -1400,8 +1400,8 @@ export class Dashboard {
     position.append(element("legend", "dashboard-appearance__caption", "Terminal position"), positionChoices, positionHint);
     grid.append(
       field("Theme", theme, "Terminal theme"),
-      field("Font family", fontFamily, "Terminal font family"),
-      field("Terminal font", font, "Terminal font size"),
+      field("Terminal font", fontFamily, "Terminal font family"),
+      field("Text size", font, "Terminal font size"),
       field("Composer text", composer, "Composer text size"),
       position,
     );
@@ -3169,7 +3169,8 @@ export class Dashboard {
       refresh.setAttribute("aria-busy", String(busy));
       if (preview) { assignText(meta, formatPreviewMeta(preview)); if (modalMeta) assignText(modalMeta, formatPreviewMeta(preview)); }
     };
-    const load = (force = false): Promise<void> => {
+    const DASHBOARD_PREVIEW_REVALIDATE_MS = 15_000;
+    const load = (force = false, silent = false): Promise<void> => {
       if (busy || disposed || this.destroyed || !block.isConnected || preview && !force) return Promise.resolve();
       const target = currentSession();
       if (!force) {
@@ -3179,18 +3180,27 @@ export class Dashboard {
           this.previewSnapshots.set(session.draftScope, shared.preview);
           paint(screen); paint(rowScreen); if (modalScreen) paint(modalScreen);
           sync();
+          if (Date.now() - shared.fetchedAt > DASHBOARD_PREVIEW_REVALIDATE_MS) {
+            void load(true, true);
+          }
           return Promise.resolve();
         }
       }
-      busy = true; notice.textContent = ""; sync();
+      busy = true;
+      if (!silent) {
+        notice.textContent = "";
+        sync();
+      }
       controller = new AbortController();
       return (async () => {
         try {
           const response = await this.fetcher(previewRequestPath(target), { cache: "no-store", credentials: "same-origin", signal: controller!.signal });
           if (disposed || !block.isConnected || this.destroyed) return;
           if (!response.ok) {
-            const message = previewFailureMessage(await response.text().catch(() => ""), response.status);
-            assignText(notice, message); if (!preview) { assignText(screen, "Preview unavailable"); if (modalScreen) assignText(modalScreen, "Preview unavailable"); }
+            if (!silent) {
+              const message = previewFailureMessage(await response.text().catch(() => ""), response.status);
+              assignText(notice, message); if (!preview) { assignText(screen, "Preview unavailable"); if (modalScreen) assignText(modalScreen, "Preview unavailable"); }
+            }
             return;
           }
           const next = parsePreview(await response.json());
@@ -3202,7 +3212,7 @@ export class Dashboard {
           for (const listener of this.previewSnapshotListeners.get(session.draftScope) ?? []) if (listener !== onSnapshot) listener(next);
           if (changed) { paint(screen); paint(rowScreen); if (modalScreen) paint(modalScreen); }
         } catch {
-          if (!disposed) { assignText(notice, "The preview could not be loaded. Use its Refresh button to retry."); if (!preview) { assignText(screen, "Preview unavailable"); if (modalScreen) assignText(modalScreen, "Preview unavailable"); } }
+          if (!disposed && !silent) { assignText(notice, "The preview could not be loaded. Use its Refresh button to retry."); if (!preview) { assignText(screen, "Preview unavailable"); if (modalScreen) assignText(modalScreen, "Preview unavailable"); } }
         } finally {
           busy = false; sync();
         }

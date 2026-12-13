@@ -95,7 +95,7 @@ function sampleStates(): readonly PaneState[] {
       case "takeover_pending": states.push(paneStateFromClose("lease_held")); break;
       case "displaced": states.push(paneStateFromClose("control_displaced"), paneStateFromClose("takeover_superseded")); break;
       case "failed": states.push(paneStateFromClose("attach_failed"), paneStateFromClose("stale_target"), paneStateFromClose("<hostile>")); break;
-      case "sleeping": states.push({ kind: "sleeping", preview: { rows: ["$ make test", "142 passed"], ansiRows: ["$ make test", "142 passed"], capturedAt: 1_700_000_000_000, width: 80, height: 24, truncated: false } }); break;
+      case "sleeping": states.push({ kind: "sleeping", preview: { rows: ["$ make test", "142 passed (ok)"], ansiRows: ["\x1b[1;32m$ make test\x1b[0m", "\x1b[38;2;255;140;0m142 passed\x1b[0m \x1b[2m(ok)\x1b[0m"], capturedAt: 1_700_000_000_000, width: 80, height: 24, truncated: false } }); break;
       default: { const exhaustive: never = kind; throw new Error(`unsampled ${String(exhaustive)}`); }
     }
   }
@@ -150,10 +150,13 @@ function blankReason(cell: Element, applied?: PaneState): string | undefined {
     if (!sleep || sleep.hidden) return "sleeping: sleep surface hidden";
     if (!state?.hidden) return "sleeping: state overlay still visible";
     if (rect(sleep).height <= 0) return "sleeping: sleep surface not laid out";
+    if (sleep.querySelector(".ws-cell__sleep-bar")) return "sleeping: unexpected bottom sleep bar";
     const screen = sleep.querySelector<HTMLElement>(".ws-cell__sleep-screen");
     if (!screen || (screen.textContent ?? "").trim() === "") return "sleeping: empty snapshot text";
-    const wake = sleep.querySelector<HTMLButtonElement>('button[data-ws-affordance="wake"]');
-    if (!wake || (wake.textContent ?? "").trim() === "") return "sleeping: unlabeled Wake button";
+    const wake = header.querySelector<HTMLButtonElement>('button[data-ws-affordance="wake"]');
+    if (!wake || (wake.textContent ?? "").trim() === "") return "sleeping: unlabeled Wake button in header";
+    const refresh = header.querySelector<HTMLButtonElement>('button[data-ws-affordance="refresh_preview"]');
+    if (!refresh) return "sleeping: missing refresh button in header";
     return undefined;
   }
   if (!state || state.hidden) return `${kind}: state slot hidden`;

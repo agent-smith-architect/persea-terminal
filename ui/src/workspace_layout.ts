@@ -15,8 +15,22 @@
 // CSP.
 import "./workspace.css";
 import { createFailureMessage, unifiedBlockedMessage, type UnifiedSessionProjection } from "./dashboard";
-import { renderTrimmedTerminalPreview, type SessionPreview } from "./terminal_preview";
-import { unifiedTheme } from "./unified_themes";
+import type { SessionPreview } from "./terminal_preview";
+import type { UnifiedThemeID } from "./unified_themes";
+import { SleepStyleSheet } from "./sleep_stylesheet";
+import { DEFAULT_TERMINAL_FONT, terminalFontStack, type TerminalFontChoice } from "./terminal_typography";
+import { DEFAULT_TERMINAL_POSITION, type TerminalPosition } from "./terminal_position";
+import type { ResolvedTerminalFont } from "./terminal_font_preferences";
+import { resolveFittedPaneTypography } from "./terminal_fit";
+import {
+  palette256ToHex,
+  quantizeRgbTo256Hex,
+  rgbToHex,
+  sleepFrameFromPreview,
+  type SleepColor,
+  type SleepRun,
+  type SleepSnapshotFrame,
+} from "./sleep_snapshot";
 import { UNIFIED_TAKEOVER_REASONS, boundedUnifiedReason, classifyUnifiedClose, unifiedCloseNotice, type UnifiedCloseClass, type UnifiedInventoryDetail } from "./unified_close_policy";
 import type { TakeoverUIState } from "./unified_terminal_options";
 import {
@@ -60,7 +74,7 @@ export type PaneState =
   | Readonly<{ kind: "not_opened" }>
   // Explicit operator-chosen sleep: zero WebSocket and zero control lease,
   // rendering a bounded frozen snapshot until explicitly woken.
-  | Readonly<{ kind: "sleeping"; preview?: SessionPreview; loading?: boolean; error?: string }>;
+  | Readonly<{ kind: "sleeping"; frame?: SleepSnapshotFrame; preview?: SessionPreview; loading?: boolean; waking?: boolean; error?: string }>;
 
 export type PaneStateKind = PaneState["kind"];
 export const PANE_STATE_KINDS: readonly PaneStateKind[] = Object.freeze([
@@ -228,15 +242,31 @@ const AFFORDANCE_LABEL: Readonly<Record<PaneAffordance, string>> = Object.freeze
 
 // --- Cells.
 
+export type PaneIdentity = Readonly<{
+  alias?: string;
+  name: string;
+  scope: string;
+}>;
+
+export type SleepPresentationConfig = Readonly<{
+  themeId: UnifiedThemeID;
+  fontChoice: TerminalFontChoice;
+  defaultFontSize: number | null;
+  terminalPosition: TerminalPosition;
+  resolveFontMode?: (cell: WorkspaceCell) => ResolvedTerminalFont;
+}>;
+
 export type WorkspaceCell = Readonly<{
   key: string;
   leaf: WorkspaceLeaf;
   element: HTMLElement;
   mount: HTMLElement;
   setLeaf(leaf: WorkspaceLeaf): void;
+  setIdentity(identity: PaneIdentity): void;
   setState(state: PaneState): void;
   setTakeoverStatus(state: TakeoverUIState): void;
   setRetainedSurface(retained: boolean): void;
+  setRetainedSleepSurface(retained: boolean): void;
   setSwitched(switched: boolean, viewingName?: string): void;
   state(): PaneState;
 }>;
@@ -251,6 +281,7 @@ export type WorkspaceWeightChange = Readonly<{
 export type WorkspaceTreeChangePhase = "move" | "commit";
 
 export type WorkspaceLayoutHandlers = Readonly<{
+  styleNonce?: string;
   onTreeChange?: (tree: WorkspaceNode, cause: "divider_drag" | "divider_nudge" | "divider_key", change?: WorkspaceWeightChange, phase?: WorkspaceTreeChangePhase) => void;
   onPaneDrop?: (fromKey: string, toKey: string, zone: DockZone) => void;
   onPaneZoom?: (key: string) => void;
@@ -282,11 +313,30 @@ function buildZoomSvg(restoring: boolean): SVGSVGElement {
   return svg;
 }
 
+let nextSleepCellToken = 1;
+
+function formatShortTime(timestamp: number): string {
+  const date = new Date(timestamp);
+  if (Number.isNaN(date.valueOf())) return "";
+  try {
+    return date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false });
+  } catch {
+    return date.toLocaleTimeString();
+  }
+}
+
+function formatFullTime(timestamp: number): string {
+  const date = new Date(timestamp);
+  if (Number.isNaN(date.valueOf())) return "";
+  return date.toLocaleTimeString();
+}
+
 class CellView implements WorkspaceCell {
   readonly element = element("section", "ws-cell");
   readonly mount = element("div", "ws-cell__mount");
   private readonly header = element("div", "ws-cell__header");
   private readonly dragGrip = element("button", "ws-cell__drag-grip", "⋮⋮");
+  private readonly sleepGlyph = element("span", "ws-cell__sleep-glyph", "\u263e");
   private readonly switchedTag = element("span", "ws-cell__switched", "Switched");
   private readonly zoomBtn = element("button", "ws-cell__zoom");
   private readonly badge = element("span", "ws-cell__badge");
@@ -299,25 +349,43 @@ class CellView implements WorkspaceCell {
   private readonly noticeBadge = element("span", "ws-cell__notice-badge");
   private readonly noticeDetail = element("p", "ws-cell__notice-detail");
   private readonly recoveryPill = element("aside", "ws-cell__recovery-pill");
-  private readonly sleepSurface = element("section", "ws-cell__sleep");
-  private readonly sleepScreen = element("pre", "ws-cell__sleep-screen");
+  private readonly sleepControls = element("div", "ws-cell__sleep-controls");
   private readonly sleepMeta = element("span", "ws-cell__sleep-meta");
-  private readonly sleepRefreshBtn = element("button", "ws-cell__sleep-refresh", "\u21bb");
+  private readonly sleepTimeEl = element("time", "ws-cell__sleep-time");
+  private readonly sleepMetaSr = element("span", "ws-sr-only");
+  private readonly sleepRefreshBtn = element("button", "ws-cell__sleep-refresh");
+  private readonly sleepRefreshIcon = element("span", "ws-cell__sleep-refresh-icon", "\u21bb");
   private readonly sleepWakeBtn = element("button", "ws-cell__sleep-wake", "Wake");
+  private readonly sleepSurface = element("section", "ws-cell__sleep");
+  private readonly sleepScreen = element("div", "ws-cell__sleep-screen");
   private readonly dropOverlay = element("div", "ws-cell__drop-overlay");
   private readonly name = element("span", "ws-cell__name");
   private readonly hint = element("span", "ws-cell__hint");
   private readonly scope = element("span", "ws-cell__scope");
+  private readonly sleepToken = nextSleepCellToken++;
   private currentKey: string;
   private currentLeaf: WorkspaceLeaf;
+  private currentIdentity: PaneIdentity;
+  private hasExplicitIdentity = false;
   private current: PaneState = Object.freeze({ kind: "resolving" });
   private retainedSurface = false;
+  private retainedSleepSurface = false;
   private zoomed = false;
-  private lastSleepPreview?: SessionPreview;
+  private lastRenderedSleepFrame?: SleepSnapshotFrame;
+  private lastSleepPreviewInput?: SessionPreview;
+  private cachedPreviewFrame?: SleepSnapshotFrame;
+  private sleepResizeObserver?: ResizeObserver;
+  private sleepRefitFrame?: number;
+  private sleepBoxWidth = 0;
+  private sleepBoxHeight = 0;
+  private exactTypographyValid = false;
+  private lastSleepRowHeightPx = 17;
 
   constructor(
     key: string,
     leaf: WorkspaceLeaf,
+    private readonly sleepSheet: SleepStyleSheet,
+    private readonly getSleepPresentation: () => SleepPresentationConfig,
     private readonly onAffordance: (cell: WorkspaceCell, affordance: PaneAffordance) => void,
     onGripPointerDown: (key: string, event: PointerEvent) => void,
     onZoomClick: (key: string) => void,
@@ -325,13 +393,19 @@ class CellView implements WorkspaceCell {
     this.currentKey = key;
     this.currentLeaf = leaf;
     const { session } = this.currentLeaf;
-    this.element.setAttribute("aria-label", `Pane ${session.name}`);
+    this.currentIdentity = Object.freeze({
+      ...(leaf.aliasHint ? { alias: leaf.aliasHint } : {}),
+      name: session.name,
+      scope: `${session.realm} · ${session.server}`,
+    });
     this.element.dataset.wsSession = session.name;
     this.dragGrip.type = "button";
     this.dragGrip.tabIndex = -1;
     this.dragGrip.title = "Drag to move or dock pane";
     this.dragGrip.setAttribute("aria-label", "Drag to move or dock pane");
     this.dragGrip.addEventListener("pointerdown", (event) => onGripPointerDown(this.currentKey, event));
+    this.sleepGlyph.setAttribute("aria-hidden", "true");
+    this.sleepGlyph.hidden = true;
     this.zoomBtn.type = "button";
     this.zoomBtn.tabIndex = -1;
     this.zoomBtn.setAttribute("aria-pressed", "false");
@@ -341,9 +415,39 @@ class CellView implements WorkspaceCell {
     });
     this.renderZoomButton();
     this.switchedTag.hidden = true;
+    this.sleepTimeEl.setAttribute("aria-hidden", "true");
+    this.sleepMeta.append(this.sleepTimeEl, this.sleepMetaSr);
+    this.sleepRefreshBtn.type = "button";
+    this.sleepRefreshBtn.dataset.wsAffordance = "refresh_preview";
+    this.sleepRefreshBtn.setAttribute("aria-label", "Refresh snapshot");
+    this.sleepRefreshBtn.title = "Refresh snapshot";
+    this.sleepRefreshIcon.setAttribute("aria-hidden", "true");
+    this.sleepRefreshBtn.append(this.sleepRefreshIcon);
+    this.sleepRefreshBtn.addEventListener("click", (event) => {
+      event.stopPropagation();
+      this.onAffordance(this, "refresh_preview");
+    });
+    this.sleepWakeBtn.type = "button";
+    this.sleepWakeBtn.dataset.wsAffordance = "wake";
+    this.sleepWakeBtn.title = "Reconnect this pane";
+    this.sleepWakeBtn.addEventListener("click", (event) => {
+      event.stopPropagation();
+      this.onAffordance(this, "wake");
+    });
+    this.sleepControls.append(this.sleepMeta, this.sleepRefreshBtn, this.sleepWakeBtn);
+    this.sleepControls.hidden = true;
     this.header.tabIndex = 0;
-    this.header.setAttribute("aria-label", `Focus pane ${session.name}`);
-    this.header.append(this.dragGrip, this.name, this.hint, this.scope, this.badge, this.switchedTag, this.zoomBtn);
+    this.header.append(
+      this.dragGrip,
+      this.sleepGlyph,
+      this.hint,
+      this.name,
+      this.scope,
+      this.badge,
+      this.switchedTag,
+      this.sleepControls,
+      this.zoomBtn,
+    );
     this.slot.setAttribute("role", "status");
     this.slot.setAttribute("aria-live", "polite");
     this.slot.append(this.headline, this.detail, this.code, this.actions);
@@ -356,30 +460,11 @@ class CellView implements WorkspaceCell {
     this.recoveryPill.setAttribute("role", "status");
     this.recoveryPill.setAttribute("aria-live", "polite");
     this.recoveryPill.hidden = true;
-    this.sleepSurface.setAttribute("aria-label", `Sleeping snapshot for ${session.name}`);
     this.sleepSurface.hidden = true;
+    this.sleepScreen.setAttribute("role", "region");
     this.sleepScreen.tabIndex = 0;
-    this.sleepScreen.setAttribute("aria-label", `Frozen output of ${session.name}`);
-    this.sleepRefreshBtn.type = "button";
-    this.sleepRefreshBtn.dataset.wsAffordance = "refresh_preview";
-    this.sleepRefreshBtn.setAttribute("aria-label", "Refresh snapshot");
-    this.sleepRefreshBtn.title = "Refresh snapshot";
-    this.sleepRefreshBtn.addEventListener("click", (event) => {
-      event.stopPropagation();
-      this.onAffordance(this, "refresh_preview");
-    });
-    this.sleepWakeBtn.type = "button";
-    this.sleepWakeBtn.dataset.wsAffordance = "wake";
-    this.sleepWakeBtn.title = "Reconnect this pane";
-    this.sleepWakeBtn.addEventListener("click", (event) => {
-      event.stopPropagation();
-      this.onAffordance(this, "wake");
-    });
-    const sleepActions = element("div", "ws-cell__sleep-actions");
-    sleepActions.append(this.sleepRefreshBtn, this.sleepWakeBtn);
-    const sleepBar = element("div", "ws-cell__sleep-bar");
-    sleepBar.append(this.sleepMeta, sleepActions);
-    this.sleepSurface.append(this.sleepScreen, sleepBar);
+    this.sleepScreen.dataset.wsSleepT = String(this.sleepToken);
+    this.sleepSurface.append(this.sleepScreen);
     this.dropOverlay.setAttribute("aria-hidden", "true");
     const body = element("div", "ws-cell__body");
     body.append(this.mount, this.slot, this.sleepSurface, this.notice, this.recoveryPill);
@@ -426,19 +511,68 @@ class CellView implements WorkspaceCell {
   }
 
   setLeaf(leaf: WorkspaceLeaf): void {
+    const prevName = this.currentLeaf.session.name;
     this.currentLeaf = leaf;
     const { session } = leaf;
-    this.element.setAttribute("aria-label", `Pane ${session.name}`);
     this.element.dataset.wsSession = session.name;
-    this.header.setAttribute("aria-label", `Focus pane ${session.name}`);
-    this.dragGrip.setAttribute("aria-label", `Drag pane ${session.name} to move or dock`);
-    this.sleepSurface.setAttribute("aria-label", `Sleeping snapshot for ${session.name}`);
-    this.sleepScreen.setAttribute("aria-label", `Frozen output of ${session.name}`);
-    this.name.textContent = session.name;
-    this.hint.textContent = leaf.aliasHint ?? "";
-    this.hint.hidden = leaf.aliasHint === undefined;
-    this.scope.textContent = `${session.realm} · ${session.server}`;
+    if (!this.hasExplicitIdentity || prevName !== session.name) {
+      this.currentIdentity = Object.freeze({
+        ...(leaf.aliasHint ? { alias: leaf.aliasHint } : {}),
+        name: session.name,
+        scope: `${session.realm} · ${session.server}`,
+      });
+      this.hasExplicitIdentity = false;
+    } else if (leaf.aliasHint && this.currentIdentity.alias !== leaf.aliasHint) {
+      this.currentIdentity = Object.freeze({
+        alias: leaf.aliasHint,
+        name: session.name,
+        scope: `${session.realm} · ${session.server}`,
+      });
+    }
+    this.applyIdentityToDom();
     this.renderZoomButton();
+  }
+
+  setIdentity(identity: PaneIdentity): void {
+    this.hasExplicitIdentity = true;
+    this.currentIdentity = Object.freeze({
+      ...(identity.alias ? { alias: identity.alias } : {}),
+      name: identity.name,
+      scope: identity.scope,
+    });
+    this.applyIdentityToDom();
+  }
+
+  private applyIdentityToDom(): void {
+    const { alias, name, scope } = this.currentIdentity;
+    const displayLabel = alias ? `${alias} (${name})` : name;
+    this.name.textContent = name;
+    this.hint.textContent = alias ?? "";
+    this.hint.hidden = !alias;
+    this.scope.textContent = scope;
+    this.element.dataset.wsHasAlias = alias ? "true" : "false";
+    this.dragGrip.setAttribute("aria-label", `Drag pane ${name} to move or dock`);
+    this.sleepSurface.setAttribute("aria-label", `Sleeping snapshot for ${displayLabel}`);
+    this.sleepScreen.setAttribute("aria-label", `Frozen output of ${displayLabel}`);
+    this.syncIdentityAriaLabels();
+  }
+
+  private syncIdentityAriaLabels(): void {
+    const { alias, name, scope } = this.currentIdentity;
+    const displayLabel = alias ? `${alias} (${name})` : name;
+    if (this.showsSleepSurface()) {
+      const frame = this.activeSleepFrame();
+      const shortTime = frame ? formatShortTime(frame.capturedAt) : "";
+      const timeClause = shortTime ? `, captured ${shortTime}` : "";
+      const label = `Pane ${displayLabel}, sleeping${timeClause}`;
+      this.element.setAttribute("aria-label", label);
+      this.header.setAttribute("aria-label", `${label} · ${scope}`);
+      this.header.title = `${displayLabel} · ${scope} · Sleeping${timeClause}`;
+    } else {
+      this.element.setAttribute("aria-label", `Pane ${name}`);
+      this.header.setAttribute("aria-label", `Focus pane ${name}`);
+      this.header.removeAttribute("title");
+    }
   }
 
   setRetainedSurface(retained: boolean): void {
@@ -446,6 +580,12 @@ class CellView implements WorkspaceCell {
     this.retainedSurface = retained;
     if (retained) this.element.dataset.wsRetained = "true";
     else delete this.element.dataset.wsRetained;
+    this.syncSurfaceVisibility();
+  }
+
+  setRetainedSleepSurface(retained: boolean): void {
+    if (this.retainedSleepSurface === retained) return;
+    this.retainedSleepSurface = retained;
     this.syncSurfaceVisibility();
   }
 
@@ -459,17 +599,59 @@ class CellView implements WorkspaceCell {
       ));
   }
 
+  private showsSleepSurface(): boolean {
+    if (this.current.kind === "sleeping") return true;
+    return this.retainedSleepSurface && (
+      this.current.kind === "resolving"
+      || this.current.kind === "connecting"
+      || this.current.kind === "catching_up"
+    );
+  }
+
+  private activeSleepFrame(): SleepSnapshotFrame | undefined {
+    if (this.current.kind === "sleeping") {
+      if (this.current.frame) return this.current.frame;
+      if (this.current.preview) {
+        if (this.current.preview !== this.lastSleepPreviewInput) {
+          this.lastSleepPreviewInput = this.current.preview;
+          this.cachedPreviewFrame = sleepFrameFromPreview(this.current.preview);
+        }
+        return this.cachedPreviewFrame;
+      }
+      return undefined;
+    }
+    return this.lastRenderedSleepFrame;
+  }
+
   private syncSurfaceVisibility(): void {
     const liveSurface = this.showsLiveSurface();
-    const sleepSurface = this.current.kind === "sleeping";
+    const sleepSurface = !liveSurface && this.showsSleepSurface();
     this.element.dataset.wsSurface = liveSurface ? "live" : sleepSurface ? "sleep" : "state";
     this.slot.hidden = liveSurface || sleepSurface;
     this.sleepSurface.hidden = !sleepSurface;
-    if (sleepSurface && this.current.kind === "sleeping") {
-      this.renderSleepingSurface(this.current);
-    } else if (this.lastSleepPreview !== undefined) {
-      this.lastSleepPreview = undefined;
-      this.sleepScreen.replaceChildren();
+    this.sleepGlyph.hidden = !sleepSurface;
+    this.sleepControls.hidden = !sleepSurface;
+    if (sleepSurface) {
+      this.ensureSleepResizeObserver();
+      if (this.current.kind === "sleeping") {
+        this.renderSleepingSurface(this.current);
+      } else {
+        // Retained sleep frame while waking (resolving/connecting/catching_up):
+        // keep the frozen frame visible with "Waking…" controls until live.
+        this.renderSleepingWakingHeader();
+      }
+      this.syncIdentityAriaLabels();
+    } else {
+      this.stopSleepResizeObserver();
+      this.sleepSheet.release(this.sleepToken);
+      if (this.lastRenderedSleepFrame !== undefined) {
+        this.lastRenderedSleepFrame = undefined;
+        this.lastSleepPreviewInput = undefined;
+        this.cachedPreviewFrame = undefined;
+        this.exactTypographyValid = false;
+        this.sleepScreen.replaceChildren();
+      }
+      this.syncIdentityAriaLabels();
     }
     const showRecoveryPill = liveSurface && this.current.kind !== "live";
     if (showRecoveryPill) {
@@ -490,6 +672,9 @@ class CellView implements WorkspaceCell {
 
   setState(state: PaneState): void {
     this.current = state;
+    if (state.kind !== "sleeping" && state.kind !== "resolving" && state.kind !== "connecting" && state.kind !== "catching_up") {
+      this.retainedSleepSurface = false;
+    }
     const rendered = paneStateCopy(state);
     this.element.dataset.wsState = state.kind;
     this.element.dataset.wsTone = rendered.tone;
@@ -507,7 +692,7 @@ class CellView implements WorkspaceCell {
     }
     // Live panes (and already-rendered panes recovering transiently) keep the
     // mounted terminal visible so reconnects never blank output with an opaque
-    // overlay; cold/stopped/actionable states show their explicit state card.
+    // overlay; sleeping panes keep their frozen surface through Wake until live.
     this.syncSurfaceVisibility();
     // A live pane is the one state whose copy has nowhere to go: the overlay
     // is hidden here and the header badge is hidden in CSS, so the reviewed
@@ -536,41 +721,271 @@ class CellView implements WorkspaceCell {
     this.notice.hidden = inlineDetail === undefined;
   }
 
+  private renderSleepingWakingHeader(): void {
+    this.sleepRefreshBtn.disabled = true;
+    this.sleepRefreshBtn.setAttribute("aria-busy", "false");
+    this.sleepWakeBtn.disabled = true;
+    this.sleepWakeBtn.textContent = "Waking\u2026";
+    this.sleepTimeEl.textContent = "Waking\u2026";
+    this.sleepMetaSr.textContent = "Waking pane\u2026";
+    this.sleepMeta.title = "Reconnecting pane\u2026";
+    this.sleepMeta.dataset.wsSleepError = "false";
+  }
+
   private renderSleepingSurface(state: Extract<PaneState, { kind: "sleeping" }>): void {
+    this.sleepSheet.acquire(this.sleepToken);
     const loading = state.loading === true;
-    this.sleepRefreshBtn.disabled = loading;
+    const waking = state.waking === true;
+    this.sleepRefreshBtn.disabled = loading || waking;
     this.sleepRefreshBtn.setAttribute("aria-busy", String(loading));
-    if (state.preview) {
-      if (state.preview !== this.lastSleepPreview) {
-        const preserveScroll = this.lastSleepPreview !== undefined;
-        renderTrimmedTerminalPreview(this.sleepScreen, state.preview, unifiedTheme("default"), preserveScroll, { plainClassOnly: true });
-        this.lastSleepPreview = state.preview;
+    this.sleepWakeBtn.disabled = waking;
+    this.sleepWakeBtn.textContent = waking ? "Waking\u2026" : "Wake";
+
+    const frame = this.activeSleepFrame();
+    if (frame) {
+      const isNewFrame = frame !== this.lastRenderedSleepFrame;
+      if (isNewFrame) {
+        const hadPriorFrame = this.lastRenderedSleepFrame !== undefined;
+        const prevTop = this.sleepScreen.scrollTop;
+        const prevLeft = this.sleepScreen.scrollLeft;
+        const wasAtBottom = !hadPriorFrame || this.sleepScreen.scrollHeight - this.sleepScreen.clientHeight - prevTop <= 2;
+
+        this.renderSleepFrameDom(frame);
+        this.lastRenderedSleepFrame = frame;
+        this.exactTypographyValid = frame.exactTypography !== undefined;
+        this.sleepBoxWidth = this.sleepSurface.clientWidth;
+        this.sleepBoxHeight = this.sleepSurface.clientHeight;
+        this.applySleepingTypography(frame, this.exactTypographyValid);
+
+        if (frame.initialScroll) {
+          if (frame.initialScroll.following) {
+            this.sleepScreen.scrollTop = this.sleepScreen.scrollHeight;
+          } else {
+            this.sleepScreen.scrollTop = Math.max(0, Math.round(frame.initialScroll.scrollTopRow * this.lastSleepRowHeightPx));
+          }
+        } else if (wasAtBottom) {
+          this.sleepScreen.scrollTop = this.sleepScreen.scrollHeight;
+        } else {
+          this.sleepScreen.scrollTop = Math.min(prevTop, Math.max(0, this.sleepScreen.scrollHeight - this.sleepScreen.clientHeight));
+          this.sleepScreen.scrollLeft = prevLeft;
+        }
       }
-      const date = new Date(state.preview.capturedAt);
-      const timeText = Number.isNaN(date.valueOf()) ? "" : date.toLocaleTimeString();
-      const baseMeta = timeText ? `Captured ${timeText}` : "Snapshot captured";
-      if (loading) {
-        this.sleepMeta.textContent = `${baseMeta} \u00b7 Refreshing\u2026`;
+
+      const shortTime = formatShortTime(frame.capturedAt);
+      const fullTime = formatFullTime(frame.capturedAt);
+      const baseMeta = fullTime ? `Captured ${fullTime}` : "Snapshot captured";
+      if (waking) {
+        this.sleepTimeEl.textContent = "Waking\u2026";
+        this.sleepMetaSr.textContent = `${baseMeta} \u00b7 Waking\u2026`;
+        this.sleepMeta.title = `${baseMeta} \u00b7 Reconnecting pane\u2026`;
+        this.sleepMeta.dataset.wsSleepError = "false";
+      } else if (loading) {
+        this.sleepTimeEl.textContent = shortTime || "\u2026";
+        this.sleepMetaSr.textContent = `${baseMeta} \u00b7 Refreshing\u2026`;
+        this.sleepMeta.title = `${baseMeta} \u00b7 Refreshing snapshot\u2026`;
+        this.sleepMeta.dataset.wsSleepError = "false";
       } else if (state.error) {
-        this.sleepMeta.textContent = `${baseMeta} \u00b7 ${state.error}`;
+        this.sleepTimeEl.textContent = shortTime ? `\u26a0 ${shortTime}` : "\u26a0";
+        this.sleepMetaSr.textContent = `${baseMeta} \u00b7 ${state.error}`;
+        this.sleepMeta.title = `${baseMeta} \u00b7 ${state.error}`;
+        this.sleepMeta.dataset.wsSleepError = "true";
       } else {
-        this.sleepMeta.textContent = baseMeta;
+        this.sleepTimeEl.textContent = shortTime || "\u2014";
+        this.sleepMetaSr.textContent = baseMeta;
+        this.sleepMeta.title = baseMeta;
+        this.sleepMeta.dataset.wsSleepError = "false";
       }
       this.sleepScreen.dataset.wsSleepEmpty = "false";
     } else {
-      this.lastSleepPreview = undefined;
+      this.lastRenderedSleepFrame = undefined;
+      this.exactTypographyValid = false;
       this.sleepScreen.dataset.wsSleepEmpty = "true";
-      if (loading) {
+      if (waking) {
+        this.sleepScreen.textContent = "Waking pane\u2026";
+        this.sleepTimeEl.textContent = "Waking\u2026";
+        this.sleepMetaSr.textContent = "Waking pane\u2026";
+        this.sleepMeta.title = "Reconnecting pane\u2026";
+        this.sleepMeta.dataset.wsSleepError = "false";
+      } else if (loading) {
         this.sleepScreen.textContent = "Capturing snapshot\u2026";
-        this.sleepMeta.textContent = "Disconnected \u00b7 Capturing snapshot\u2026";
+        this.sleepTimeEl.textContent = "\u2026";
+        this.sleepMetaSr.textContent = "Disconnected \u00b7 Capturing snapshot\u2026";
+        this.sleepMeta.title = "Disconnected \u00b7 Capturing snapshot\u2026";
+        this.sleepMeta.dataset.wsSleepError = "false";
       } else if (state.error) {
         this.sleepScreen.textContent = state.error;
-        this.sleepMeta.textContent = "Disconnected \u00b7 Use \u21bb to retry or Wake to reconnect";
+        this.sleepTimeEl.textContent = "\u26a0";
+        this.sleepMetaSr.textContent = `Disconnected \u00b7 ${state.error}`;
+        this.sleepMeta.title = `Disconnected \u00b7 ${state.error}`;
+        this.sleepMeta.dataset.wsSleepError = "true";
       } else {
         this.sleepScreen.textContent = "Pane sleeping \u2014 disconnected to save connections.";
-        this.sleepMeta.textContent = "Disconnected \u00b7 Wake to reconnect";
+        this.sleepTimeEl.textContent = "\u2014";
+        this.sleepMetaSr.textContent = "Disconnected \u00b7 Wake to reconnect";
+        this.sleepMeta.title = "Disconnected \u00b7 Wake to reconnect";
+        this.sleepMeta.dataset.wsSleepError = "false";
       }
     }
+  }
+
+  private renderSleepFrameDom(frame: SleepSnapshotFrame): void {
+    const fragment = document.createDocumentFragment();
+    if (frame.truncated) {
+      const hint = element("div", "ws-sleep-truncated-hint", "Earlier scrollback truncated \u00b7 Wake to view full buffer");
+      fragment.append(hint);
+    }
+    const grid = element("div", "ws-sleep-grid");
+    let hasNonWhitespace = false;
+    for (const row of frame.lines) {
+      const rowEl = element("div", "ws-sleep-row");
+      for (const run of row) {
+        if (!hasNonWhitespace && (run.text.trim() !== "" || run.bg.kind !== "default" || run.inverse)) {
+          hasNonWhitespace = true;
+        }
+        const span = document.createElement("span");
+        span.textContent = run.concealed ? " ".repeat(run.text.length) : run.text;
+        this.applyRunClasses(span, run);
+        rowEl.append(span);
+      }
+      grid.append(rowEl);
+    }
+    if (!hasNonWhitespace && frame.lines.length <= 1) {
+      const blank = element("div", "ws-sleep-row", "(blank pane)");
+      grid.replaceChildren(blank);
+    }
+    fragment.append(grid);
+    this.sleepScreen.replaceChildren(fragment);
+  }
+
+  private applyRunClasses(span: HTMLSpanElement, run: SleepRun): void {
+    if (run.bold) span.classList.add("persea-preview-bold");
+    if (run.dim) span.classList.add("persea-preview-dim");
+    if (run.italic) span.classList.add("persea-preview-italic");
+    if (run.underline) span.classList.add("persea-preview-underline");
+    if (run.strike) span.classList.add("persea-preview-strike");
+    if (run.concealed) span.classList.add("persea-preview-concealed");
+
+    // Mirror xterm's default drawBoldTextInBrightColors: bold promotes ANSI 0..7 fg -> 8..15.
+    let fg: SleepColor = run.fg;
+    let bg: SleepColor = run.bg;
+    if (run.bold && fg.kind === "palette" && fg.index < 8) {
+      fg = Object.freeze({ kind: "palette", index: fg.index + 8 });
+    }
+    if (run.inverse) {
+      const origFg = fg;
+      fg = bg;
+      bg = origFg;
+      if (fg.kind === "default") span.classList.add("wsf-inv-bg");
+      if (bg.kind === "default") span.classList.add("wsb-inv-fg");
+    }
+    this.applyColorClass(span, fg, "fg");
+    this.applyColorClass(span, bg, "bg");
+  }
+
+  private applyColorClass(span: HTMLSpanElement, color: SleepColor, kind: "fg" | "bg"): void {
+    if (color.kind === "default") return;
+    if (color.kind === "palette") {
+      if (color.index < 16) {
+        span.classList.add(kind === "fg" ? `wsf-${color.index}` : `wsb-${color.index}`);
+        return;
+      }
+      const hex = palette256ToHex(color.index);
+      const cls = this.sleepSheet.ensureColorClass(hex, kind);
+      if (cls) span.classList.add(cls);
+      return;
+    }
+    const hex = rgbToHex(color.r, color.g, color.b);
+    const cls = this.sleepSheet.ensureColorClass(hex, kind, () => quantizeRgbTo256Hex(color.r, color.g, color.b));
+    if (cls) span.classList.add(cls);
+  }
+
+  private applySleepingTypography(frame: SleepSnapshotFrame, preferExact: boolean): void {
+    const config = this.getSleepPresentation();
+    const fontFamily = terminalFontStack(config.fontChoice);
+    this.sleepScreen.dataset.terminalPosition = config.terminalPosition;
+    if (preferExact && frame.exactTypography) {
+      this.lastSleepRowHeightPx = frame.exactTypography.rowHeightPx;
+      this.sleepSheet.setCellTypography(this.sleepToken, {
+        fontFamily,
+        fontSizePx: frame.exactTypography.fontSizePx,
+        rowHeightPx: frame.exactTypography.rowHeightPx,
+        gridWidthPx: frame.exactTypography.gridWidthPx,
+        padX: frame.exactTypography.padX,
+        padY: frame.exactTypography.padY,
+      });
+      return;
+    }
+    const width = this.sleepSurface.clientWidth;
+    const height = this.sleepSurface.clientHeight;
+    if (!(width > 0) || !(height > 0)) return;
+    const fontMode = config.resolveFontMode ? config.resolveFontMode(this) : Object.freeze({ kind: "fit" as const, fit: "both" as const });
+    const fitted = resolveFittedPaneTypography({
+      containerWidth: width,
+      containerHeight: height,
+      cols: frame.cols,
+      rows: frame.rows,
+      fontFamily,
+      fontMode,
+      basePadX: 8,
+      basePadY: 8,
+    });
+    this.lastSleepRowHeightPx = fitted.rowHeightPx;
+    this.sleepSheet.setCellTypography(this.sleepToken, {
+      fontFamily,
+      fontSizePx: fitted.fontSizePx,
+      rowHeightPx: fitted.rowHeightPx,
+      gridWidthPx: fitted.gridWidthPx,
+      padX: fitted.padX,
+      padY: fitted.padY,
+    });
+  }
+
+  refitSleepingTypography(invalidateExact = true): void {
+    if (!this.showsSleepSurface()) return;
+    const frame = this.activeSleepFrame();
+    if (!frame) return;
+    const wasAtBottom = this.sleepScreen.scrollHeight - this.sleepScreen.clientHeight - this.sleepScreen.scrollTop <= 2;
+    if (invalidateExact) this.exactTypographyValid = false;
+    this.applySleepingTypography(frame, this.exactTypographyValid);
+    if (wasAtBottom) this.sleepScreen.scrollTop = this.sleepScreen.scrollHeight;
+  }
+
+  private ensureSleepResizeObserver(): void {
+    if (this.sleepResizeObserver || typeof ResizeObserver === "undefined") return;
+    this.sleepResizeObserver = new ResizeObserver(() => {
+      if (!this.showsSleepSurface() || !this.lastRenderedSleepFrame) return;
+      const w = this.sleepSurface.clientWidth;
+      const h = this.sleepSurface.clientHeight;
+      if (w === this.sleepBoxWidth && h === this.sleepBoxHeight) return;
+      this.sleepBoxWidth = w;
+      this.sleepBoxHeight = h;
+      this.exactTypographyValid = false;
+      if (this.sleepRefitFrame !== undefined) return;
+      this.sleepRefitFrame = requestAnimationFrame(() => {
+        this.sleepRefitFrame = undefined;
+        if (!this.showsSleepSurface()) return;
+        const frame = this.activeSleepFrame();
+        if (!frame) return;
+        const wasAtBottom = this.sleepScreen.scrollHeight - this.sleepScreen.clientHeight - this.sleepScreen.scrollTop <= 2;
+        this.applySleepingTypography(frame, false);
+        if (wasAtBottom) this.sleepScreen.scrollTop = this.sleepScreen.scrollHeight;
+      });
+    });
+    this.sleepResizeObserver.observe(this.sleepSurface);
+  }
+
+  private stopSleepResizeObserver(): void {
+    if (this.sleepRefitFrame !== undefined) {
+      cancelAnimationFrame(this.sleepRefitFrame);
+      this.sleepRefitFrame = undefined;
+    }
+    this.sleepResizeObserver?.disconnect();
+    this.sleepResizeObserver = undefined;
+  }
+
+  dispose(): void {
+    this.stopSleepResizeObserver();
+    this.sleepSheet.release(this.sleepToken);
   }
 
   setTakeoverStatus(state: TakeoverUIState): void {
@@ -646,6 +1061,13 @@ export class WorkspaceLayoutView {
   private disabledSplits: ReadonlySet<string> = new Set();
   private zoomed?: string;
   private readonly handlers: WorkspaceLayoutHandlers;
+  private readonly sleepSheet: SleepStyleSheet;
+  private sleepPresentation: SleepPresentationConfig = Object.freeze({
+    themeId: "default",
+    fontChoice: DEFAULT_TERMINAL_FONT,
+    defaultFontSize: null,
+    terminalPosition: DEFAULT_TERMINAL_POSITION,
+  });
   private readonly onWindowPointerMove = (event: PointerEvent): void => this.movePaneDrag(event);
   private readonly onWindowPointerUp = (event: PointerEvent): void => this.finishPaneDrag(event, true);
   private readonly onWindowPointerCancel = (event: PointerEvent): void => this.finishPaneDrag(event, false);
@@ -659,6 +1081,7 @@ export class WorkspaceLayoutView {
 
   constructor(private readonly host: HTMLElement, tree: WorkspaceNode, handlers: WorkspaceLayoutHandlers = {}) {
     this.handlers = handlers;
+    this.sleepSheet = new SleepStyleSheet(host.ownerDocument ?? document, handlers.styleNonce);
     this.current = tree;
     this.root.setAttribute("role", "group");
     this.root.setAttribute("aria-label", "Workspace panes");
@@ -668,6 +1091,25 @@ export class WorkspaceLayoutView {
     this.root.dataset.wsMultiPane = "false";
     host.replaceChildren(this.root);
     this.update(tree);
+  }
+
+  setSleepPresentation(config: SleepPresentationConfig): void {
+    const prev = this.sleepPresentation;
+    this.sleepPresentation = config;
+    this.sleepSheet.setTheme(config.themeId);
+    const fontOrPosChanged = prev.fontChoice !== config.fontChoice
+      || prev.defaultFontSize !== config.defaultFontSize
+      || prev.terminalPosition !== config.terminalPosition
+      || prev.resolveFontMode !== config.resolveFontMode;
+    for (const cell of this.cells.values()) {
+      cell.refitSleepingTypography(fontOrPosChanged);
+    }
+  }
+
+  refitSleepingCells(): void {
+    for (const cell of this.cells.values()) {
+      cell.refitSleepingTypography(true);
+    }
   }
 
   tree(): WorkspaceNode { return this.current; }
@@ -921,6 +1363,7 @@ export class WorkspaceLayoutView {
     const cell = this.parked.get(key);
     if (!cell) return false;
     this.parked.delete(key);
+    cell.dispose();
     this.handlers.onCellRetired?.(cell);
     cell.element.remove();
     return true;
@@ -951,6 +1394,7 @@ export class WorkspaceLayoutView {
   retireCell(key: string): boolean {
     const cell = this.cells.get(key);
     if (!cell) return false;
+    cell.dispose();
     this.handlers.onCellRetired?.(cell);
     cell.element.remove();
     this.cells.delete(key);
@@ -998,6 +1442,7 @@ export class WorkspaceLayoutView {
     const live = new Set(verdict.value.map((entry) => entry.key));
     for (const [key, cell] of this.cells) {
       if (live.has(key)) continue;
+      cell.dispose();
       this.handlers.onCellRetired?.(cell);
       cell.element.remove();
       this.cells.delete(key);
@@ -1015,9 +1460,13 @@ export class WorkspaceLayoutView {
   destroy(): void {
     this.cancelDividerDrag();
     this.cancelPaneDrag();
-    for (const cell of this.cells.values()) this.handlers.onCellRetired?.(cell);
+    for (const cell of this.cells.values()) {
+      cell.dispose();
+      this.handlers.onCellRetired?.(cell);
+    }
     this.cells.clear();
     this.retireAllParked();
+    this.sleepSheet.destroy();
     this.splits.clear();
     this.root.remove();
   }
@@ -1036,6 +1485,8 @@ export class WorkspaceLayoutView {
           cell = new CellView(
             key,
             node,
+            this.sleepSheet,
+            () => this.sleepPresentation,
             (target, affordance) => this.handlers.onAffordance?.(target, affordance),
             (fromKey, event) => this.beginPaneDrag(fromKey, event),
             (targetKey) => this.handlers.onPaneZoom?.(targetKey),
