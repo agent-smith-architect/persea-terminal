@@ -15,6 +15,8 @@
 // CSP.
 import "./workspace.css";
 import { createFailureMessage, unifiedBlockedMessage, type UnifiedSessionProjection } from "./dashboard";
+import { renderTrimmedTerminalPreview, type SessionPreview } from "./terminal_preview";
+import { unifiedTheme } from "./unified_themes";
 import { UNIFIED_TAKEOVER_REASONS, boundedUnifiedReason, classifyUnifiedClose, unifiedCloseNotice, type UnifiedCloseClass, type UnifiedInventoryDetail } from "./unified_close_policy";
 import type { TakeoverUIState } from "./unified_terminal_options";
 import {
@@ -55,13 +57,16 @@ export type PaneState =
   // The phone-class honest state: the session exists and could be
   // attached, but this posture opens no pane — so the card says that, never a
   // transport state that does not exist.
-  | Readonly<{ kind: "not_opened" }>;
+  | Readonly<{ kind: "not_opened" }>
+  // Explicit operator-chosen sleep: zero WebSocket and zero control lease,
+  // rendering a bounded frozen snapshot until explicitly woken.
+  | Readonly<{ kind: "sleeping"; preview?: SessionPreview; loading?: boolean; error?: string }>;
 
 export type PaneStateKind = PaneState["kind"];
 export const PANE_STATE_KINDS: readonly PaneStateKind[] = Object.freeze([
   "resolving", "connecting", "live", "missing", "ambiguous", "create_failed", "duplicate_refused", "realm_unavailable",
   "projection", "reconnecting", "reattaching", "takeover_pending", "displaced", "failed", "rate_limited", "closed", "not_opened", "adopt_required",
-  "catching_up",
+  "catching_up", "sleeping",
 ]);
 // Derived from a record the compiler checks against the shared projection
 // type: a projection state added in dashboard.ts without an entry here fails
@@ -72,7 +77,7 @@ const PROJECTION_PANE_STATE_SET = {
 } satisfies Record<ProjectionPaneState, true>;
 export const PROJECTION_PANE_STATES: readonly ProjectionPaneState[] = Object.freeze(Object.keys(PROJECTION_PANE_STATE_SET) as ProjectionPaneState[]);
 
-export type PaneAffordance = "adopt" | "create" | "skip" | "retry" | "take_control" | "dashboard";
+export type PaneAffordance = "adopt" | "create" | "skip" | "retry" | "take_control" | "dashboard" | "wake" | "refresh_preview";
 export type PaneTone = "neutral" | "waiting" | "live" | "blocked" | "failed";
 export type PaneStateCopy = Readonly<{ tone: PaneTone; badge: string; headline: string; detail: string; code?: string; affordances: readonly PaneAffordance[] }>;
 
@@ -188,6 +193,7 @@ export function paneStateCopy(state: PaneState): PaneStateCopy {
     case "rate_limited": return copy("waiting", "rate limited", "Waiting for a request slot", "The server is rate-limiting this page; this pane retries on its own.");
     case "closed": return copy("neutral", "closed", "Closed", "This pane's attachment was closed by this page.", ["retry"]);
     case "not_opened": return copy("neutral", "not opened on this device", "Not opened on this device", "Workspace panes do not open on a phone-class device. Open the session as a single terminal instead.");
+    case "sleeping": return copy("neutral", "\u263e sleeping", "Pane sleeping", "Disconnected to save resources. Wake to reconnect.", ["wake", "refresh_preview"]);
     default: {
       const exhaustive: never = state;
       throw new Error(`unrendered pane state ${JSON.stringify(exhaustive)}`);
@@ -217,7 +223,7 @@ function setWeightClass(node: HTMLElement, weight: number): void {
 }
 
 const AFFORDANCE_LABEL: Readonly<Record<PaneAffordance, string>> = Object.freeze({
-  adopt: "Enable session", create: "Create session", skip: "Skip this pane", retry: "Retry", take_control: "Take control", dashboard: "Dashboard",
+  adopt: "Enable session", create: "Create session", skip: "Skip this pane", retry: "Retry", take_control: "Take control", dashboard: "Dashboard", wake: "Wake", refresh_preview: "Refresh snapshot",
 });
 
 // --- Cells.
@@ -293,6 +299,11 @@ class CellView implements WorkspaceCell {
   private readonly noticeBadge = element("span", "ws-cell__notice-badge");
   private readonly noticeDetail = element("p", "ws-cell__notice-detail");
   private readonly recoveryPill = element("aside", "ws-cell__recovery-pill");
+  private readonly sleepSurface = element("section", "ws-cell__sleep");
+  private readonly sleepScreen = element("pre", "ws-cell__sleep-screen");
+  private readonly sleepMeta = element("span", "ws-cell__sleep-meta");
+  private readonly sleepRefreshBtn = element("button", "ws-cell__sleep-refresh", "\u21bb");
+  private readonly sleepWakeBtn = element("button", "ws-cell__sleep-wake", "Wake");
   private readonly dropOverlay = element("div", "ws-cell__drop-overlay");
   private readonly name = element("span", "ws-cell__name");
   private readonly hint = element("span", "ws-cell__hint");
@@ -302,6 +313,7 @@ class CellView implements WorkspaceCell {
   private current: PaneState = Object.freeze({ kind: "resolving" });
   private retainedSurface = false;
   private zoomed = false;
+  private lastSleepPreview?: SessionPreview;
 
   constructor(
     key: string,
@@ -344,9 +356,33 @@ class CellView implements WorkspaceCell {
     this.recoveryPill.setAttribute("role", "status");
     this.recoveryPill.setAttribute("aria-live", "polite");
     this.recoveryPill.hidden = true;
+    this.sleepSurface.setAttribute("aria-label", `Sleeping snapshot for ${session.name}`);
+    this.sleepSurface.hidden = true;
+    this.sleepScreen.tabIndex = 0;
+    this.sleepScreen.setAttribute("aria-label", `Frozen output of ${session.name}`);
+    this.sleepRefreshBtn.type = "button";
+    this.sleepRefreshBtn.dataset.wsAffordance = "refresh_preview";
+    this.sleepRefreshBtn.setAttribute("aria-label", "Refresh snapshot");
+    this.sleepRefreshBtn.title = "Refresh snapshot";
+    this.sleepRefreshBtn.addEventListener("click", (event) => {
+      event.stopPropagation();
+      this.onAffordance(this, "refresh_preview");
+    });
+    this.sleepWakeBtn.type = "button";
+    this.sleepWakeBtn.dataset.wsAffordance = "wake";
+    this.sleepWakeBtn.title = "Reconnect this pane";
+    this.sleepWakeBtn.addEventListener("click", (event) => {
+      event.stopPropagation();
+      this.onAffordance(this, "wake");
+    });
+    const sleepActions = element("div", "ws-cell__sleep-actions");
+    sleepActions.append(this.sleepRefreshBtn, this.sleepWakeBtn);
+    const sleepBar = element("div", "ws-cell__sleep-bar");
+    sleepBar.append(this.sleepMeta, sleepActions);
+    this.sleepSurface.append(this.sleepScreen, sleepBar);
     this.dropOverlay.setAttribute("aria-hidden", "true");
     const body = element("div", "ws-cell__body");
-    body.append(this.mount, this.slot, this.notice, this.recoveryPill);
+    body.append(this.mount, this.slot, this.sleepSurface, this.notice, this.recoveryPill);
     this.element.append(this.header, body, this.dropOverlay);
     this.setLeaf(this.currentLeaf);
     this.setState(this.current);
@@ -396,6 +432,8 @@ class CellView implements WorkspaceCell {
     this.element.dataset.wsSession = session.name;
     this.header.setAttribute("aria-label", `Focus pane ${session.name}`);
     this.dragGrip.setAttribute("aria-label", `Drag pane ${session.name} to move or dock`);
+    this.sleepSurface.setAttribute("aria-label", `Sleeping snapshot for ${session.name}`);
+    this.sleepScreen.setAttribute("aria-label", `Frozen output of ${session.name}`);
     this.name.textContent = session.name;
     this.hint.textContent = leaf.aliasHint ?? "";
     this.hint.hidden = leaf.aliasHint === undefined;
@@ -423,8 +461,16 @@ class CellView implements WorkspaceCell {
 
   private syncSurfaceVisibility(): void {
     const liveSurface = this.showsLiveSurface();
-    this.element.dataset.wsSurface = liveSurface ? "live" : "state";
-    this.slot.hidden = liveSurface;
+    const sleepSurface = this.current.kind === "sleeping";
+    this.element.dataset.wsSurface = liveSurface ? "live" : sleepSurface ? "sleep" : "state";
+    this.slot.hidden = liveSurface || sleepSurface;
+    this.sleepSurface.hidden = !sleepSurface;
+    if (sleepSurface && this.current.kind === "sleeping") {
+      this.renderSleepingSurface(this.current);
+    } else if (this.lastSleepPreview !== undefined) {
+      this.lastSleepPreview = undefined;
+      this.sleepScreen.replaceChildren();
+    }
     const showRecoveryPill = liveSurface && this.current.kind !== "live";
     if (showRecoveryPill) {
       const label = this.current.kind === "catching_up"
@@ -452,8 +498,13 @@ class CellView implements WorkspaceCell {
     this.detail.textContent = rendered.detail;
     this.code.textContent = rendered.code ?? "";
     this.code.hidden = rendered.code === undefined;
-    this.actions.replaceChildren(...rendered.affordances.map((affordance) => this.action(affordance)));
-    this.actions.hidden = rendered.affordances.length === 0;
+    if (state.kind === "sleeping") {
+      this.actions.replaceChildren();
+      this.actions.hidden = true;
+    } else {
+      this.actions.replaceChildren(...rendered.affordances.map((affordance) => this.action(affordance)));
+      this.actions.hidden = rendered.affordances.length === 0;
+    }
     // Live panes (and already-rendered panes recovering transiently) keep the
     // mounted terminal visible so reconnects never blank output with an opaque
     // overlay; cold/stopped/actionable states show their explicit state card.
@@ -483,6 +534,43 @@ class CellView implements WorkspaceCell {
       this.notice.setAttribute("aria-label", spoken);
     }
     this.notice.hidden = inlineDetail === undefined;
+  }
+
+  private renderSleepingSurface(state: Extract<PaneState, { kind: "sleeping" }>): void {
+    const loading = state.loading === true;
+    this.sleepRefreshBtn.disabled = loading;
+    this.sleepRefreshBtn.setAttribute("aria-busy", String(loading));
+    if (state.preview) {
+      if (state.preview !== this.lastSleepPreview) {
+        const preserveScroll = this.lastSleepPreview !== undefined;
+        renderTrimmedTerminalPreview(this.sleepScreen, state.preview, unifiedTheme("default"), preserveScroll, { plainClassOnly: true });
+        this.lastSleepPreview = state.preview;
+      }
+      const date = new Date(state.preview.capturedAt);
+      const timeText = Number.isNaN(date.valueOf()) ? "" : date.toLocaleTimeString();
+      const baseMeta = timeText ? `Captured ${timeText}` : "Snapshot captured";
+      if (loading) {
+        this.sleepMeta.textContent = `${baseMeta} \u00b7 Refreshing\u2026`;
+      } else if (state.error) {
+        this.sleepMeta.textContent = `${baseMeta} \u00b7 ${state.error}`;
+      } else {
+        this.sleepMeta.textContent = baseMeta;
+      }
+      this.sleepScreen.dataset.wsSleepEmpty = "false";
+    } else {
+      this.lastSleepPreview = undefined;
+      this.sleepScreen.dataset.wsSleepEmpty = "true";
+      if (loading) {
+        this.sleepScreen.textContent = "Capturing snapshot\u2026";
+        this.sleepMeta.textContent = "Disconnected \u00b7 Capturing snapshot\u2026";
+      } else if (state.error) {
+        this.sleepScreen.textContent = state.error;
+        this.sleepMeta.textContent = "Disconnected \u00b7 Use \u21bb to retry or Wake to reconnect";
+      } else {
+        this.sleepScreen.textContent = "Pane sleeping \u2014 disconnected to save connections.";
+        this.sleepMeta.textContent = "Disconnected \u00b7 Wake to reconnect";
+      }
+    }
   }
 
   setTakeoverStatus(state: TakeoverUIState): void {

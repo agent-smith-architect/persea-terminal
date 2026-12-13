@@ -2013,6 +2013,129 @@ async function main() {
       await tab.close(debugPort);
     }]);
 
+    // sleeping-panes — device-local per-pane sleep disconnects WebSocket &
+    // releases server lease immediately, survives reload with 0 WebSockets / 0
+    // consumed handles, never auto-takes over on Wake (initialClaimIntent:false),
+    // clears persisted sleep only on MODE commit, and blocks delayed async
+    // attach/remint continuations from waking a sleeping pane.
+    scenarios.push(["sleeping-panes", async () => {
+      const id = "sleeping-panes";
+      await control({ reset: true, sessions: SESSIONS });
+      await control({ session: "ws02", previewRows: ["sleep-snapshot-ws02-initial"], previewAnsiRows: ["\x1b[1msleep-snapshot-ws02-initial\x1b[0m"] });
+      await control({ session: "ws03", previewRows: ["sleep-snapshot-ws03"] });
+      begin(id);
+      const tab = await openTab("sleeping-panes");
+      await seedArrangement(tab, SESSIONS);
+      await landOn(tab, workspaceURL(), "resume");
+      await trustedOpen(tab);
+      await waitLive(tab);
+
+      // Sleep ws02 via its session identity popover.
+      const tagPt = await tab.evaluate(`(() => { const e = document.querySelector('.ws-cell[data-ws-session="ws02"] .persea-unified-tag'); if (!e) return null; const r = e.getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; })()`);
+      assert(tagPt, `${id}: ws02 session tag unavailable`);
+      await tab.trustedClick(tagPt);
+      const sleepBtnReady = await tab.waitUntil(() => true, 50);
+      assert(sleepBtnReady, `${id}: sleep wait`);
+      const sleepBtnPt = await tab.evaluate(`(() => { const e = document.querySelector('.ws-cell[data-ws-session="ws02"] .persea-unified-identity__sleep-btn'); if (!e || e.hidden) return null; const r = e.getBoundingClientRect(); return r.width > 0 ? { x: r.x + r.width / 2, y: r.y + r.height / 2 } : null; })()`);
+      assert(sleepBtnPt, `${id}: Sleep pane button not visible in ws02 identity popover`);
+      await tab.trustedClick(sleepBtnPt);
+
+      const slept = await tab.waitUntil((s) => cellOf(s, "ws02")?.state === "sleeping", 8_000);
+      assert(slept.state, `${id}: ws02 did not enter sleeping state: ${JSON.stringify(slept.last?.cells?.map((c) => [c.session, c.state]))}`);
+      const previewArrived = await tab.evaluate(`(async () => {
+        const deadline = Date.now() + 5000;
+        while (Date.now() < deadline) {
+          const text = document.querySelector('.ws-cell[data-ws-session="ws02"] .ws-cell__sleep-screen')?.textContent ?? "";
+          if (text.includes("sleep-snapshot-ws02-initial")) return text;
+          await new Promise((r) => setTimeout(r, 30));
+        }
+        return document.querySelector('.ws-cell[data-ws-session="ws02"] .ws-cell__sleep-screen')?.textContent ?? "";
+      })()`);
+      check(id, previewArrived.includes("sleep-snapshot-ws02-initial"), "ws02 sleeping snapshot did not render", { previewArrived });
+
+      const afterSleep = await waitFixture((snap) => {
+        const s = snap.sessions.find((entry) => entry.name === "ws02");
+        return !!s && s.liveAttachments.length === 0 && !s.leaseHeld;
+      }, 5_000);
+      check(id, !!afterSleep, "sleeping ws02 must close its WebSocket and release its control lease", afterSleep && afterSleep.sessions.find((e) => e.name === "ws02"));
+      const sleepDom = await tab.state();
+      const sleepCellInlineStyles = await tab.evaluate(`document.querySelectorAll('.ws-cell[data-ws-session="ws02"] [style]').length`);
+      check(id, sleepCellInlineStyles === 0 && sleepDom.cspViolations === 0, "sleeping pane must render with zero inline styles and zero CSP violations", { sleepCellInlineStyles, cspViolations: sleepDom.cspViolations });
+
+      // Reload: ws02 must stay sleeping with 0 new WebSockets and 0 consumed handles.
+      const beforeReload = await snapshot();
+      const ws02ConsumedBeforeReload = beforeReload.sessions.find((s) => s.name === "ws02").handlesConsumed;
+      const ws02AttBeforeReload = attachmentsOf(beforeReload, "ws02").length;
+      await tab.cdp.send("Page.reload");
+      const afterReload = await tab.waitUntil((s) => cellOf(s, "ws02")?.state === "sleeping"
+        && ["ws01", "ws03", "ws04", "ws05", "ws06"].every((name) => cellOf(s, name)?.state === "live"), 15_000);
+      assert(afterReload.state, `${id}: reload did not restore 5 live + 1 sleeping: ${JSON.stringify(afterReload.last?.cells?.map((c) => [c.session, c.state]))}`);
+      const reloadSnap = await snapshot();
+      const ws02Reload = reloadSnap.sessions.find((s) => s.name === "ws02");
+      check(id, ws02Reload.handlesConsumed === ws02ConsumedBeforeReload && attachmentsOf(reloadSnap, "ws02").length === ws02AttBeforeReload && ws02Reload.liveAttachments.length === 0,
+        "reloading with a sleeping pane must consume 0 handles and open 0 WebSockets for ws02", { ws02Reload, ws02ConsumedBeforeReload, ws02AttBeforeReload });
+
+      // Foreign lease holder on ws02: Wake MUST NOT auto-takeover (initialClaimIntent:false)
+      // and MUST preserve persisted sleep until Take control commits MODE.
+      await control({ session: "ws02", foreignHolder: true });
+      const wakePt = await tab.evaluate(`(() => { const e = document.querySelector('.ws-cell[data-ws-session="ws02"] [data-ws-affordance="wake"]'); if (!e) return null; const r = e.getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; })()`);
+      assert(wakePt, `${id}: ws02 Wake button unavailable`);
+      await tab.trustedClick(wakePt);
+      const takeoverPending = await tab.waitUntil((s) => cellOf(s, "ws02")?.state === "takeover_pending", 8_000);
+      assert(takeoverPending.state, `${id}: waking a foreign-held pane must land in takeover_pending: ${JSON.stringify(takeoverPending.last?.cells?.find((c) => c.session === "ws02"))}`);
+      const pendingSnap = await snapshot();
+      check(id, pendingSnap.sessions.find((s) => s.name === "ws02").displacedForeign === 0, "Wake must never auto-displace a foreign lease holder", pendingSnap.sessions.find((s) => s.name === "ws02"));
+      const sleepStillStored = await tab.evaluate(`localStorage.getItem("persea-workspace-sleeping-panes-v1") || ""`);
+      check(id, sleepStillStored.includes("ws02"), "persisted sleep must stay stored until Wake commits MODE", { sleepStillStored });
+
+      // Reload without clicking Take control -> returns to sleeping with 0 foreign displacement.
+      await tab.cdp.send("Page.reload");
+      const stillSleeping = await tab.waitUntil((s) => cellOf(s, "ws02")?.state === "sleeping"
+        && ["ws01", "ws03", "ws04", "ws05", "ws06"].every((name) => cellOf(s, name)?.state === "live"), 15_000);
+      assert(stillSleeping.state, `${id}: reload after uncommitted Wake must remain sleeping`);
+      check(id, (await snapshot()).sessions.find((s) => s.name === "ws02").displacedForeign === 0, "reload after uncommitted Wake must not displace foreign lease");
+
+      // Now Wake -> Take control -> commits live and clears persisted sleep!
+      const wakePt2 = await tab.evaluate(`(() => { const e = document.querySelector('.ws-cell[data-ws-session="ws02"] [data-ws-affordance="wake"]'); if (!e) return null; const r = e.getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; })()`);
+      await tab.trustedClick(wakePt2);
+      const pending2 = await tab.waitUntil((s) => cellOf(s, "ws02")?.state === "takeover_pending", 8_000);
+      assert(pending2.state, `${id}: second Wake did not reach takeover_pending`);
+      const takeControlPt = await tab.evaluate(`(() => { const e = document.querySelector('.ws-cell[data-ws-session="ws02"] [data-ws-affordance="take_control"]'); if (!e) return null; const r = e.getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; })()`);
+      assert(takeControlPt, `${id}: Take control button unavailable`);
+      await tab.trustedClick(takeControlPt);
+      const woken = await waitLive(tab);
+      check(id, cellOf(woken, "ws02")?.state === "live", "Take control did not commit ws02 live");
+      const postWakeSnap = await snapshot();
+      check(id, postWakeSnap.sessions.find((s) => s.name === "ws02").displacedForeign === 1, "explicit Take control should displace foreign holder exactly once");
+      const sleepCleared = await tab.evaluate(`localStorage.getItem("persea-workspace-sleeping-panes-v1") || ""`);
+      check(id, !sleepCleared.includes("ws02"), "persisted sleep must clear once Wake commits live", { sleepCleared });
+
+      // Delayed async continuation guard (Safeguard 1): hold ws03 remint, sleep ws03 mid-flight,
+      // wait past hold, verify ws03 stays sleeping with 0 live sockets and 0 lease!
+      const beforeGuard = await snapshot();
+      await control({ session: "ws03", holdHandleMs: 1_400, closeLive: "generation_rotated" });
+      const remintStarted = await waitFixture((s) => s.counters.handleRequests > beforeGuard.counters.handleRequests, 5_000);
+      assert(remintStarted, `${id}: ws03 remint did not enter held state`);
+      const ws03TagPt = await tab.evaluate(`(() => { const e = document.querySelector('.ws-cell[data-ws-session="ws03"] .persea-unified-tag'); if (!e) return null; const r = e.getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; })()`);
+      assert(ws03TagPt, `${id}: ws03 tag unavailable during held remint`);
+      await tab.trustedClick(ws03TagPt);
+      const ws03SleepPt = await tab.evaluate(`(() => { const e = document.querySelector('.ws-cell[data-ws-session="ws03"] .persea-unified-identity__sleep-btn'); if (!e || e.hidden) return null; const r = e.getBoundingClientRect(); return r.width > 0 ? { x: r.x + r.width / 2, y: r.y + r.height / 2 } : null; })()`);
+      assert(ws03SleepPt, `${id}: ws03 Sleep pane button unavailable during held remint`);
+      await tab.trustedClick(ws03SleepPt);
+      const ws03Slept = await tab.waitUntil((s) => cellOf(s, "ws03")?.state === "sleeping", 5_000);
+      assert(ws03Slept.state, `${id}: ws03 did not sleep during held remint`);
+      await delay(1_800);
+      const afterHold = await tab.state();
+      const afterHoldSnap = await snapshot();
+      const ws03AfterHold = afterHoldSnap.sessions.find((s) => s.name === "ws03");
+      check(id, cellOf(afterHold, "ws03")?.state === "sleeping" && ws03AfterHold.liveAttachments.length === 0 && !ws03AfterHold.leaseHeld,
+        "delayed async remint must never wake a sleeping pane", { cell: cellOf(afterHold, "ws03")?.state, ws03AfterHold });
+
+      record(id, { afterReloadWs02: ws02Reload, ws03AfterHold });
+      await tab.screenshot("sleeping_panes_workspace.png");
+      await tab.close(debugPort);
+    }]);
+
   const only = (process.env.PERSEA_WS_RUNTIME_ONLY || "").split(",").map((v) => v.trim()).filter(Boolean);
   try {
     for (const [name, run] of scenarios) {

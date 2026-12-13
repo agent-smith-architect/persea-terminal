@@ -109,7 +109,7 @@ function startWorkspaceFixture(ui, options = {}) {
     preferences: { version: 1, theme: "default", font_size: null, composer_font_size: 11, terminal_position: "top-center", terminal_font: "persea-mono", default_session: null, new_session_size: { mode: "server" }, start_workspace_id: null, revision: 0, stored: false, available: true },
     preferencesCorrupt: false,
     sessionCreateLog: [],
-    counters: { documents: 0, inventory: 0, csrf: 0, workspaceReads: 0, workspaceWrites: 0, handleRequests: 0, takeovers: 0, adoptions: 0, refits: 0, websockets: 0, replays: 0, sessionsCreated: 0, favicon: 0, requests: 0, preferencesGet: 0, preferencesPut: 0, ephemeralDiscoveries: 0, ephemeralHandlesMinted: 0 },
+    counters: { documents: 0, inventory: 0, csrf: 0, workspaceReads: 0, workspaceWrites: 0, handleRequests: 0, takeovers: 0, adoptions: 0, refits: 0, websockets: 0, replays: 0, sessionsCreated: 0, favicon: 0, requests: 0, preferencesGet: 0, preferencesPut: 0, ephemeralDiscoveries: 0, ephemeralHandlesMinted: 0, previews: 0 },
     requestsByPath: {},
     holdInventoryMs: 0,
     holdWorkspaceWriteMs: 0,
@@ -155,6 +155,10 @@ function startWorkspaceFixture(ui, options = {}) {
       streamLog: [],           // [{ seq, startOffset, endOffset, data: Buffer }]
       streamSeq: 0,
       streamOffset: 0,
+      previewRows: null,
+      previewAnsiRows: null,
+      previewError: null,
+      holdPreviewMs: 0,
       ...patch,
     };
     state.sessions.set(name, session);
@@ -441,7 +445,7 @@ function startWorkspaceFixture(ui, options = {}) {
         if (input.session) {
           const session = state.sessions.get(input.session);
           if (session) {
-            for (const key of ["projection", "detail", "adopted", "foreignHolder", "holdPrepareMs", "holdModeMs", "holdTakeoverMs", "holdHandleMs", "holdAdoptionMs", "holdLeaseRefusalMs", "replayFocusReporting", "closeOnAttach", "columns", "rows", "resumeSupported", "panePath"]) {
+            for (const key of ["projection", "detail", "adopted", "foreignHolder", "holdPrepareMs", "holdModeMs", "holdTakeoverMs", "holdHandleMs", "holdAdoptionMs", "holdLeaseRefusalMs", "replayFocusReporting", "closeOnAttach", "columns", "rows", "resumeSupported", "panePath", "previewRows", "previewAnsiRows", "previewError", "holdPreviewMs"]) {
               if (input[key] !== undefined) session[key] = input[key];
             }
             if (session.foreignHolder && !session.lease) session.lease = { foreign: true };
@@ -865,11 +869,28 @@ function startWorkspaceFixture(ui, options = {}) {
       return;
     }
     if (request.method === "GET" && url.pathname === "/api/session-previews") {
+      state.counters.previews += 1;
       const session = [...state.sessions.values()].find(item => item.projection !== "missing" && item.sessionId === url.searchParams.get("session_id"));
-      if (!session || url.searchParams.get("realm") !== REALM || url.searchParams.get("server") !== SERVER) { response.writeHead(404); response.end("unknown preview session"); return; }
+      if (!session || url.searchParams.get("realm") !== REALM || url.searchParams.get("server") !== SERVER) { response.writeHead(404); response.end("session_gone"); return; }
+      if (session.holdPreviewMs > 0) {
+        const hold = session.holdPreviewMs;
+        session.holdPreviewMs = 0;
+        await new Promise((done) => setTimeout(done, hold));
+        if (response.destroyed) return;
+      }
+      if (session.previewError) {
+        const status = typeof session.previewError.status === "number" ? session.previewError.status : 503;
+        const code = typeof session.previewError.code === "string" ? session.previewError.code : "server_unavailable";
+        response.setHeader("Cache-Control", "no-store");
+        response.writeHead(status, { "Content-Type": "text/plain" });
+        response.end(code);
+        return;
+      }
+      const rows = Array.isArray(session.previewRows) ? session.previewRows : ["Fixture workspace session preview."];
+      const ansiRows = Array.isArray(session.previewAnsiRows) ? session.previewAnsiRows : rows;
       response.setHeader("Cache-Control", "no-store"); response.setHeader("Content-Type", "application/json");
       response.end(JSON.stringify({ realm: REALM, server: SERVER, session_id: session.sessionId,
-        rows: ["Fixture workspace session preview."], ansi_rows: ["Fixture workspace session preview."], width: session.columns, height: session.rows, captured_at: Date.now(), truncated: false }));
+        rows, ansi_rows: ansiRows, width: session.columns, height: session.rows, captured_at: Date.now(), truncated: false }));
       return;
     }
     // The real front door mints the CSRF cookie on this small read.

@@ -247,6 +247,7 @@ export type UnifiedPaneHostPolicy = Readonly<{
   onOpenFile?: UnifiedTerminalPageOptions["onOpenFile"];
   onBrowseFiles?: UnifiedTerminalPageOptions["onBrowseFiles"];
   onQuickShell?: UnifiedTerminalPageOptions["onQuickShell"];
+  onSleepPane?: UnifiedTerminalPageOptions["onSleepPane"];
   observer?: UnifiedPaneObserver;
 }>;
 
@@ -339,6 +340,7 @@ export type UnifiedPaneControllerOptions = Readonly<{
   onOpenFile?: UnifiedTerminalPageOptions["onOpenFile"];
   onBrowseFiles?: UnifiedTerminalPageOptions["onBrowseFiles"];
   onQuickShell?: UnifiedTerminalPageOptions["onQuickShell"];
+  onSleepPane?: UnifiedTerminalPageOptions["onSleepPane"];
   observer?: UnifiedPaneObserver;
 }>;
 
@@ -595,6 +597,7 @@ export class UnifiedPaneController {
       ...(options.onOpenFile ? { onOpenFile: options.onOpenFile } : {}),
       ...(options.onBrowseFiles ? { onBrowseFiles: options.onBrowseFiles } : {}),
       ...(options.onQuickShell ? { onQuickShell: options.onQuickShell } : {}),
+      ...(options.onSleepPane ? { onSleepPane: options.onSleepPane } : {}),
     });
     this.transport.bind(this.observingSink());
   }
@@ -876,7 +879,13 @@ export class UnifiedPaneController {
       ...(next.onOpenFile ? { onOpenFile: next.onOpenFile } : {}),
       ...(next.onBrowseFiles ? { onBrowseFiles: next.onBrowseFiles } : {}),
       ...(next.onQuickShell ? { onQuickShell: next.onQuickShell } : {}),
+      ...(next.onSleepPane ? { onSleepPane: next.onSleepPane } : {}),
     }));
+  }
+
+  hasVolatileComposerContent(): boolean {
+    if (this.disposed) return false;
+    return this.page.hasVolatileComposerContent();
   }
 
   reparentTo(nextRoot: HTMLElement, workspaceCell: boolean): void {
