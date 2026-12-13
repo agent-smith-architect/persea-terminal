@@ -365,7 +365,7 @@ assertDeepEqual(
   assertEqual(store.list("local", "/srv/repo/other.ts").length, 1);
 
   const md = formatReviewNotesMarkdown("/srv/repo/README.md", store.list("local", "/srv/repo/README.md"));
-  assertOk(md.includes("Review notes for `/srv/repo/README.md`:"), "missing header");
+  assertOk(md.includes("Review comments for `/srv/repo/README.md`:"), "missing header");
   assertOk(md.includes("- **[s1]** `L14-L16` (§ `Migration`)"), "missing code-encoded suggestion heading & span");
   assertOk(md.includes("`{~~legacy parser~>streaming decoder~~}`"), "missing CriticMarkup inline edit");
   assertOk(md.includes("Context: `replace the [legacy parser] before launch`"), "short exact quote should include context");

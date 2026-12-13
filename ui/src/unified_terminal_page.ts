@@ -2939,6 +2939,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       symbolicChrome: true,
       interactionGeneration: () => this.keyInteractionGeneration,
       ...(options.composerStorageScope ? { storageScope: options.composerStorageScope } : {}),
+      ...(this.fontScope() ? { heightScope: this.fontScope() } : {}),
       ...(options.stageImage ? { stageImage: options.stageImage } : {}),
       availability: () => this.composerAvailability(),
       inject: (text, _event, onDelivery) => this.injectComposerText(text, onDelivery),
@@ -5931,7 +5932,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     // The old session's input is settled before the composer changes scope.
     this.retireInput(true);
     this.clearToast();
-    this.composer?.rescope(value.composerStorageScope, value.stageImage);
+    this.composer?.rescope(value.composerStorageScope, value.stageImage, this.fontScope());
     this.prepared = undefined;
     this.committed = false;
     this.sessionCommittedOnce = false;
@@ -8923,6 +8924,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       this.fontOverride = null;
     }
     const nextResolved = this.resolvedFont();
+    this.composer?.setHeightScope(this.fontScope(), options);
     this.syncFontPresentation();
     if (!resolvedTerminalFontEqual(prevResolved, nextResolved)) {
       if (this.autoFitFrame !== undefined) {

@@ -1177,7 +1177,7 @@ export function formatReviewNotesMarkdown(
   resolvedMap?: ReadonlyMap<string, ResolvedAnchor>,
 ): string {
   if (notes.length === 0) return "";
-  const lines: string[] = [`Review notes for ${safeInlineCode(filePath)}:`, ""];
+  const lines: string[] = [`Review comments for ${safeInlineCode(filePath)}:`, ""];
 
   const anchored = notes.filter((n) => n.anchor.kind !== "file");
   const overall = notes.filter((n) => n.anchor.kind === "file");

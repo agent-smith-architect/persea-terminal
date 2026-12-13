@@ -6358,6 +6358,98 @@ async function main() {
       await ctx.close();
     }
 
+    // =========================================================================
+    // 32. Per-View Composer Resize Persistence (v0.1.89)
+    // =========================================================================
+    if (!ONLY_OVERLAY && !ONLY_SIZING) {
+      await control({
+        reset: true,
+        sessions: ["ws01", "ws02"],
+        workspace: {
+          name: "ComposerHeightIso",
+          tree: { kind: "split", direction: "row", weights: [50, 50], children: [leaf("ws01"), leaf("ws02")] },
+        },
+      });
+      const ctx = await browser.newContext(contextOptions({ viewport: { width: 1280, height: 800 } }));
+      const page = await ctx.newPage();
+      const errors = [];
+      page.on("pageerror", (e) => errors.push(`pageerror: ${e.message}`));
+      page.on("console", (m) => { if (m.type() === "error") errors.push(`console: ${m.text()}`); });
+
+      await page.goto(`${fixture.origin}/workspace?engine=unified-dev#name=ComposerHeightIso`, { waitUntil: "load" });
+      await page.locator(".ws-landing__open").click();
+      await page.waitForFunction(() => document.querySelectorAll('.ws-cell[data-ws-state="live"] .xterm-rows').length === 2, undefined, { timeout: 10000 });
+
+      // Open Composer in both panes.
+      await page.locator('.ws-cell[data-ws-session="ws01"] .persea-unified-composer-toggle').click();
+      await page.locator('.ws-cell[data-ws-session="ws01"] .attachment-page__composer[data-open="true"]').waitFor({ state: "visible", timeout: 5000 });
+      await page.locator('.ws-cell[data-ws-session="ws02"] .persea-unified-composer-toggle').click();
+      await page.locator('.ws-cell[data-ws-session="ws02"] .attachment-page__composer[data-open="true"]').waitFor({ state: "visible", timeout: 5000 });
+
+      const globalPrefsBefore = await page.evaluate(() => localStorage.getItem("persea-terminal.preferences.v1"));
+      const ws02Before = await page.evaluate(() => {
+        const panel = document.querySelector('.ws-cell[data-ws-session="ws02"] .attachment-page__composer');
+        return {
+          size: panel?.dataset.size ?? "",
+          valuenow: panel?.querySelector(".attachment-page__composer-grip")?.getAttribute("aria-valuenow") ?? "",
+        };
+      });
+
+      // Resize ws01's Composer via its keyboard-accessible grip (End -> 55% compact density max).
+      const ws01Grip = page.locator('.ws-cell[data-ws-session="ws01"] .attachment-page__composer-grip');
+      await ws01Grip.focus();
+      await page.keyboard.press("End");
+      await page.waitForFunction(() => document.querySelector('.ws-cell[data-ws-session="ws01"] .attachment-page__composer-grip')?.getAttribute("aria-valuenow") === "55", undefined, { timeout: 5000 });
+
+      const afterResize = await page.evaluate(() => {
+        const p1 = document.querySelector('.ws-cell[data-ws-session="ws01"] .attachment-page__composer');
+        const p2 = document.querySelector('.ws-cell[data-ws-session="ws02"] .attachment-page__composer');
+        return {
+          ws01Size: p1?.dataset.size ?? "",
+          ws01Now: p1?.querySelector(".attachment-page__composer-grip")?.getAttribute("aria-valuenow") ?? "",
+          ws02Size: p2?.dataset.size ?? "",
+          ws02Now: p2?.querySelector(".attachment-page__composer-grip")?.getAttribute("aria-valuenow") ?? "",
+          globalPrefsAfter: localStorage.getItem("persea-terminal.preferences.v1"),
+          wsHeightStore: localStorage.getItem("persea-terminal.composer-height.workspaces.v1") ?? "",
+        };
+      });
+      assert.equal(afterResize.ws01Size, "expanded");
+      assert.equal(afterResize.ws01Now, "55");
+      assert.equal(afterResize.ws02Size, ws02Before.size, `Resizing ws01 Composer must NOT change ws02 size (${JSON.stringify(afterResize)})`);
+      assert.equal(afterResize.ws02Now, ws02Before.valuenow, `Resizing ws01 Composer must NOT change ws02 height (${JSON.stringify(afterResize)})`);
+      assert.equal(afterResize.globalPrefsAfter, globalPrefsBefore, "Resizing Composer must NOT mutate global PreferencesV1");
+      assert.ok(afterResize.wsHeightStore.includes("55"), `Workspace composer height store must record 55% (${afterResize.wsHeightStore})`);
+
+      // Send text in ws01 Composer and reopen -> custom height must survive Send -> Reopen!
+      await page.locator('.ws-cell[data-ws-session="ws01"] .attachment-page__composer textarea').fill("echo composer-height-persists");
+      await page.locator('.ws-cell[data-ws-session="ws01"] .attachment-page__composer-send').click();
+      await page.waitForFunction(() => document.querySelector('.ws-cell[data-ws-session="ws01"] .attachment-page__composer')?.dataset.open === "false", undefined, { timeout: 5000 });
+      await page.locator('.ws-cell[data-ws-session="ws01"] .persea-unified-composer-toggle').click();
+      await page.locator('.ws-cell[data-ws-session="ws01"] .attachment-page__composer[data-open="true"]').waitFor({ state: "visible", timeout: 5000 });
+      const afterSendReopen = await page.evaluate(() => ({
+        size: document.querySelector('.ws-cell[data-ws-session="ws01"] .attachment-page__composer')?.dataset.size ?? "",
+        now: document.querySelector('.ws-cell[data-ws-session="ws01"] .attachment-page__composer-grip')?.getAttribute("aria-valuenow") ?? "",
+      }));
+      assert.deepEqual(afterSendReopen, { size: "expanded", now: "55" }, "Composer height must persist across Send -> Reopen");
+
+      // Reload workspace -> ws01 restores 55% expanded while ws02 stays untouched compact.
+      await page.reload({ waitUntil: "load" });
+      await page.waitForFunction(() => document.querySelectorAll('.ws-cell[data-ws-state="live"] .xterm-rows').length === 2, undefined, { timeout: 10000 });
+      const afterReload = await page.evaluate(() => ({
+        ws01Size: document.querySelector('.ws-cell[data-ws-session="ws01"] .attachment-page__composer')?.dataset.size ?? "",
+        ws01Now: document.querySelector('.ws-cell[data-ws-session="ws01"] .attachment-page__composer-grip')?.getAttribute("aria-valuenow") ?? "",
+        ws02Size: document.querySelector('.ws-cell[data-ws-session="ws02"] .attachment-page__composer')?.dataset.size ?? "",
+        ws02Now: document.querySelector('.ws-cell[data-ws-session="ws02"] .attachment-page__composer-grip')?.getAttribute("aria-valuenow") ?? "",
+      }));
+      assert.equal(afterReload.ws01Size, "expanded");
+      assert.equal(afterReload.ws01Now, "55");
+      assert.equal(afterReload.ws02Size, ws02Before.size);
+      assert.equal(afterReload.ws02Now, ws02Before.valuenow);
+
+      assert.deepEqual(errors, [], `v0.1.89 composer height isolation errors (${ENGINE}): ${JSON.stringify(errors)}`);
+      await ctx.close();
+    }
+
     console.log(`workspace UX & dashboard polish browser tests (${ENGINE}): PASS`);
   } finally {
     await browser.close();
