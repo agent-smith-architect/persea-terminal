@@ -66,7 +66,7 @@ func TestCreateSerialisesCountThenCreate(t *testing.T) {
 func TestCreateRefusalCodesAreTheDocumentedSet(t *testing.T) {
 	t.Parallel()
 	source := readBrokerSource(t, "session_create.go")
-	for _, code := range []string{"not_permitted", "invalid_name", "at_capacity", "name_taken", "no_server", "server_unavailable", "create_failed"} {
+	for _, code := range []string{"not_permitted", "invalid_name", "invalid_size", "at_capacity", "name_taken", "no_server", "server_unavailable", "create_failed"} {
 		if !strings.Contains(source, `refuse("`+code+`"`) && !strings.Contains(source, `"`+code+`"`) {
 			t.Fatalf("documented refusal code %q is no longer emitted", code)
 		}

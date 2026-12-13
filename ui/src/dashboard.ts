@@ -21,7 +21,30 @@ import { defaultSessionState, landingMemoryState, parseDefaultSessionPreference,
 import { PANE_CAP, addLeaf, arrangeWithPreset, availablePresetsForCount, leaf, leafEntries, presetLabel, removeLeaf, sameSession, sessionKey, type SessionSelector, type WorkspaceLayoutPreset, type WorkspaceNode } from "./workspace_model";
 import { renderWorkspaceDiagram } from "./workspace_diagram";
 import { workspaceFolderIcon } from "./workspace_icons";
-import { COMPOSER_FONT_SIZE_MAX, COMPOSER_FONT_SIZE_MIN, OperatorPreferencesService, type OperatorPreferenceOutcome, type OperatorPreferencePatch, type OperatorPreferenceSnapshot } from "./operator_preferences";
+import {
+  COMPOSER_FONT_SIZE_MAX,
+  COMPOSER_FONT_SIZE_MIN,
+  OperatorPreferencesService,
+  SESSION_CREATE_MAX_COLS,
+  SESSION_CREATE_MAX_ROWS,
+  SESSION_CREATE_MIN_COLS,
+  SESSION_CREATE_MIN_ROWS,
+  estimateFitWindowSessionSize,
+  resolveNewSessionBirthSize,
+  validSessionCreateSize,
+  type NewSessionSizePreference,
+  type OperatorPreferenceOutcome,
+  type OperatorPreferencePatch,
+  type OperatorPreferenceSnapshot,
+} from "./operator_preferences";
+import {
+  QUICK_SHELL_BIRTH_SIZES,
+  QUICK_SHELL_BIRTH_SIZE_LABELS,
+  isQuickShellBirthSize,
+  readQuickShellPrefs,
+  resetQuickShellLayout,
+  writeQuickShellPrefs,
+} from "./quick_shell_preferences";
 import { KeyboardSettings } from "./keyboard_settings";
 import { ClipboardPanel } from "./clipboard_panel";
 import { clipboardIcon } from "./clipboard_icons";
@@ -335,6 +358,7 @@ export { workspaceURL };
 export function createFailureMessage(code: string, status: number): string {
   switch (code.trim()) {
     case "invalid_name": return "That name is not allowed for this realm.";
+    case "invalid_size": return "That initial terminal size is outside the permitted bounds.";
     case "not_permitted": return "This realm does not allow creating sessions here.";
     case "name_taken": return "A session with that name already exists.";
     case "at_capacity": return "This realm is already at its session limit.";
@@ -557,7 +581,11 @@ export class Dashboard {
   private readonly workspaceList = element("ul", "workspace-panel__list");
   private readonly workspaceStatus = element("output", "workspace-panel__status");
   private workspaceCreate?: HTMLElement;
-  private readonly onPageShow = (): void => { this.syncScrollbackPreference(); void this.refresh("return"); };
+  private resumeLaunchPending = false;
+  private resumeUserInteracted = false;
+  private syncStartupWorkspaceOptions?: () => void;
+  private syncQuickShellSettings?: () => void;
+  private readonly onPageShow = (): void => { this.syncScrollbackPreference(); this.syncQuickShellSettings?.(); void this.refresh("return"); };
   private readonly onVisibility = (): void => { if (document.visibilityState === "visible") { this.syncScrollbackPreference(); void this.refresh("return"); } };
   private readonly onOnline = (): void => { if (this.refreshFailures > 0 && document.visibilityState === "visible") void this.refresh("retry"); };
   private readonly clipboard: ClipboardPanel;
@@ -831,7 +859,7 @@ export class Dashboard {
     const toolbar = element("div", "dashboard-toolbar"); this.listModes.append(this.resultStatus); toolbar.append(search, this.listModes);
     this.favoritesStatus.setAttribute("role", "status");
     this.sessionsPanel.append(toolbar, this.favoritesStatus, this.emptyResults, this.content);
-    this.settingsPanel.append(this.sessionsCard(scrollback.label), this.appearanceCard(), this.keyboardCard(), this.aliasArchive);
+    this.settingsPanel.append(this.sessionsCard(scrollback.label), this.appearanceCard(), this.startupSizingCard(), this.keyboardCard(), this.aliasArchive);
     const navigation = element("nav", "dashboard-navigation"); navigation.setAttribute("aria-label", "Dashboard sections");
     const panels = [{ label: "Sessions", panel: this.sessionsPanel }, { label: "Workspaces", panel: this.workspacePanel }, { label: "Settings", panel: this.settingsPanel }];
     for (const { label, panel } of panels) {
@@ -844,7 +872,8 @@ export class Dashboard {
         this.landing.hidden = panel !== this.sessionsPanel || !this.landingHasContent;
         this.creationPanel.hidden = true; this.newSession.setAttribute("aria-expanded", "false");
         this.newSession.hidden = panel !== this.sessionsPanel || this.createTargets.size === 0;
-        if (panel === this.workspacePanel) void this.refreshWorkspaces();
+        if (panel === this.workspacePanel || (panel === this.settingsPanel && !this.workspacesLoaded)) void this.refreshWorkspaces();
+        if (panel === this.settingsPanel) this.syncQuickShellSettings?.();
         this.landingFocusPending = false;
         for (const sibling of Array.from(navigation.children)) sibling.setAttribute("aria-current", String(sibling === button ? "page" : "false"));
       });
@@ -871,8 +900,34 @@ export class Dashboard {
     // Device memory and the operator's default are read before any render;
     // neither is authority, and neither can act on its own.
     this.landingFocusPending = new URLSearchParams(window.location.search).get("resume") === "1";
+    this.resumeLaunchPending = this.landingFocusPending;
+    if (this.resumeLaunchPending) {
+      const markInteracted = (): void => { this.resumeUserInteracted = true; };
+      window.addEventListener("pointerdown", markInteracted, { capture: true, once: true });
+      window.addEventListener("keydown", markInteracted, { capture: true, once: true });
+      this.cleanup.push(() => {
+        window.removeEventListener("pointerdown", markInteracted, { capture: true });
+        window.removeEventListener("keydown", markInteracted, { capture: true });
+      });
+    }
     void this.loadDefaultPreference();
     window.addEventListener("pageshow", this.onPageShow); window.addEventListener("hashchange", this.handleFragmentTransition); document.addEventListener("visibilitychange", this.onVisibility); window.addEventListener("online", this.onOnline); this.periodic = window.setInterval(() => { if (document.visibilityState === "visible") void this.refresh("background"); }, 60_000); void this.refresh("initial");
+  }
+  private maybeRedirectStartWorkspace(): void {
+    if (this.host.kind !== "page" || !this.resumeLaunchPending || this.resumeUserInteracted || this.destroyed) return;
+    if (workspacePosture(stablePostureEnvironment(window)) === "phone") {
+      this.resumeLaunchPending = false;
+      return;
+    }
+    const prefSnap = this.preferences.snapshot();
+    if (prefSnap.status === "loading" || prefSnap.status === "hint" || !this.workspacesLoaded) return;
+    this.resumeLaunchPending = false;
+    if (prefSnap.status !== "ready") return;
+    const targetId = prefSnap.preferences.startWorkspaceId;
+    if (!targetId) return;
+    const target = this.workspaceRecords.find((record) => record.workspaceId === targetId);
+    if (!target) return;
+    window.location.replace(workspaceURL(window.location.href, target.name));
   }
   private updateOverlayHeaderContext(): void {
     if (this.host.kind !== "overlay") return;
@@ -1020,10 +1075,261 @@ export class Dashboard {
   private sessionsCard(scrollback: HTMLElement): HTMLElement {
     const card = element("section", "dashboard-settings-panel dashboard-sessions-settings");
     const body = element("div", "dashboard-sessions-settings-grid");
-    body.append(scrollback);
+    const qsWrap = element("label", "dashboard-sessions-setting dashboard-sessions-setting--wide");
+    const qsSelect = element("select");
+    qsSelect.setAttribute("aria-label", "Quick Shell initial size");
+    for (const size of QUICK_SHELL_BIRTH_SIZES) {
+      const opt = element("option", undefined, QUICK_SHELL_BIRTH_SIZE_LABELS[size]);
+      opt.value = size;
+      qsSelect.append(opt);
+    }
+    qsWrap.append(element("span", undefined, "Quick Shell size"), qsSelect);
+    const qsStatus = element("span", "dashboard-sessions-settings-status");
+    qsStatus.setAttribute("role", "status");
+    qsStatus.setAttribute("aria-live", "polite");
+    let qsStatusTimer: ReturnType<typeof setTimeout> | undefined;
+    const sayQs = (text: string): void => {
+      if (qsStatusTimer !== undefined) { clearTimeout(qsStatusTimer); qsStatusTimer = undefined; }
+      assignText(qsStatus, text);
+      if (text !== "") qsStatusTimer = setTimeout(() => { assignText(qsStatus, ""); qsStatusTimer = undefined; }, 2_500);
+    };
+    const syncQuickShell = (): void => {
+      qsSelect.value = readQuickShellPrefs(window).birthSize;
+    };
+    syncQuickShell();
+    this.syncQuickShellSettings = syncQuickShell;
+    qsSelect.addEventListener("change", () => {
+      const chosen = qsSelect.value;
+      if (!isQuickShellBirthSize(chosen)) return;
+      const current = readQuickShellPrefs(window);
+      writeQuickShellPrefs(Object.freeze({ ...current, birthSize: chosen }), window);
+      sayQs("Saved for new Quick Shells on this device.");
+    });
+    const resetBtn = element("button", "dashboard-refresh", "Reset Quick Shell layout");
+    resetBtn.type = "button";
+    resetBtn.addEventListener("click", () => {
+      resetQuickShellLayout(window);
+      syncQuickShell();
+      sayQs("Quick Shell dock and size reset to defaults.");
+    });
+    const actionsRow = element("div", "dashboard-sessions-setting__actions");
+    actionsRow.append(resetBtn, qsStatus);
+    body.append(scrollback, qsWrap, actionsRow);
+    this.cleanup.push(() => { if (qsStatusTimer !== undefined) clearTimeout(qsStatusTimer); });
     const cardHead = element("div", "dashboard-settings-heading");
     cardHead.append(element("h2", undefined, "Sessions"), element("span", "dashboard-settings-scope", "This device"));
     card.append(cardHead, body); return card;
+  }
+
+  private startupSizingCard(): HTMLElement {
+    const PRESETS: readonly Readonly<{ key: string; label: string; cols: number; rows: number }>[] = Object.freeze([
+      { key: "80x24", label: "80 \u00d7 24", cols: 80, rows: 24 },
+      { key: "120x36", label: "120 \u00d7 36", cols: 120, rows: 36 },
+      { key: "160x48", label: "160 \u00d7 48", cols: 160, rows: 48 },
+      { key: "200x56", label: "200 \u00d7 56", cols: 200, rows: 56 },
+    ]);
+    const presetKeyFor = (pref: NewSessionSizePreference): string => {
+      if (pref.mode === "server") return "server";
+      if (pref.mode === "fit-window") return "fit-window";
+      const match = PRESETS.find((p) => p.cols === pref.columns && p.rows === pref.rows);
+      return match ? match.key : "custom";
+    };
+    const describeSize = (pref: NewSessionSizePreference): string => {
+      if (pref.mode === "server") return "Server default";
+      if (pref.mode === "fit-window") return "Fit this window";
+      return `${pref.columns}\u00d7${pref.rows}`;
+    };
+
+    const card = element("details", "dashboard-settings-panel dashboard-startup-settings");
+    const summary = element("summary", "dashboard-appearance__summary");
+    const summaryMeta = element("span", "dashboard-appearance__summary-meta");
+    summary.append(element("span", undefined, "New sessions & startup"), summaryMeta);
+    const body = element("div", "dashboard-settings-body");
+    const grid = element("div", "dashboard-appearance__grid");
+    const status = element("p", "dashboard-appearance__status");
+    status.setAttribute("role", "status");
+    status.setAttribute("aria-live", "polite");
+
+    const sizeField = element("label", "dashboard-appearance__field");
+    const sizeSelect = element("select");
+    sizeSelect.setAttribute("aria-label", "New session default size");
+    const optServer = element("option", undefined, "Server default"); optServer.value = "server";
+    const optFit = element("option", undefined, "Fit this window"); optFit.value = "fit-window";
+    sizeSelect.append(optServer, optFit);
+    for (const preset of PRESETS) {
+      const opt = element("option", undefined, preset.label); opt.value = preset.key; sizeSelect.append(opt);
+    }
+    const optCustom = element("option", undefined, "Custom\u2026"); optCustom.value = "custom";
+    sizeSelect.append(optCustom);
+    sizeField.append(element("span", "dashboard-appearance__caption", "New session size"), sizeSelect);
+
+    const startField = element("label", "dashboard-appearance__field");
+    const startSelect = element("select");
+    startSelect.setAttribute("aria-label", "Start in");
+    startField.append(element("span", "dashboard-appearance__caption", "Start in"), startSelect);
+
+    const customSlot = element("div", "dashboard-startup-custom-slot");
+    const customRow = element("div", "dashboard-startup-custom");
+    const colsField = element("label", "dashboard-startup-custom__field");
+    const colsInput = element("input");
+    colsInput.type = "number"; colsInput.inputMode = "numeric";
+    colsInput.min = String(SESSION_CREATE_MIN_COLS); colsInput.max = String(SESSION_CREATE_MAX_COLS);
+    colsInput.setAttribute("aria-label", "Custom columns");
+    colsField.append(element("span", undefined, `Columns (${SESSION_CREATE_MIN_COLS}\u2013${SESSION_CREATE_MAX_COLS})`), colsInput);
+    const rowsField = element("label", "dashboard-startup-custom__field");
+    const rowsInput = element("input");
+    rowsInput.type = "number"; rowsInput.inputMode = "numeric";
+    rowsInput.min = String(SESSION_CREATE_MIN_ROWS); rowsInput.max = String(SESSION_CREATE_MAX_ROWS);
+    rowsInput.setAttribute("aria-label", "Custom rows");
+    rowsField.append(element("span", undefined, `Rows (${SESSION_CREATE_MIN_ROWS}\u2013${SESSION_CREATE_MAX_ROWS})`), rowsInput);
+    const customSave = element("button", "dashboard-refresh", "Save size");
+    customSave.type = "button";
+    customRow.append(colsField, rowsField, customSave);
+    const setCustomVisible = (visible: boolean): void => {
+      if (visible) {
+        if (!customRow.isConnected) customSlot.replaceChildren(customRow);
+      } else {
+        customSlot.replaceChildren();
+      }
+      customSlot.hidden = !visible;
+    };
+    setCustomVisible(false);
+
+    grid.append(sizeField, startField);
+    const note = element("p", "dashboard-appearance__note", "New session size applies only when creating sessions and never resizes existing tmux windows. \"Start in\" applies on desktop when opening the installed app (/?resume=1); plain / always opens the Dashboard.");
+    body.append(grid, customSlot, note, status);
+    card.append(summary, body);
+
+    const service = this.preferences;
+    let clearStatus: ReturnType<typeof setTimeout> | undefined;
+    const say = (text: string, transient: boolean): void => {
+      if (clearStatus !== undefined) { clearTimeout(clearStatus); clearStatus = undefined; }
+      assignText(status, text);
+      if (transient && text !== "") clearStatus = setTimeout(() => { assignText(status, ""); clearStatus = undefined; }, 2_500);
+    };
+    let saveSerial = 0;
+    let inFlight = 0;
+
+    const rebuildStartOptions = (selectedId: string | null): void => {
+      const fragment = document.createDocumentFragment();
+      const dashOpt = element("option", undefined, "Dashboard (default)");
+      dashOpt.value = "";
+      fragment.append(dashOpt);
+      let foundSelected = selectedId === null;
+      for (const ws of this.workspaceRecords) {
+        const opt = element("option", undefined, `Workspace: ${ws.name}`);
+        opt.value = ws.workspaceId;
+        if (ws.workspaceId === selectedId) foundSelected = true;
+        fragment.append(opt);
+      }
+      if (selectedId && !foundSelected) {
+        const fallback = element("option", undefined, "Saved workspace (unavailable)");
+        fallback.value = selectedId;
+        fragment.append(fallback);
+      }
+      startSelect.replaceChildren(fragment);
+      startSelect.value = selectedId ?? "";
+    };
+
+    const render = (snapshot: OperatorPreferenceSnapshot): void => {
+      const editable = snapshot.status === "ready" || snapshot.status === "hint";
+      sizeSelect.disabled = startSelect.disabled = colsInput.disabled = rowsInput.disabled = customSave.disabled = !editable;
+      const est = estimateFitWindowSessionSize(snapshot.preferences.fontSize, snapshot.preferences.terminalFont);
+      optFit.textContent = `Fit this window (est. ${est.columns} \u00d7 ${est.rows})`;
+      if (inFlight === 0) {
+        const key = presetKeyFor(snapshot.preferences.newSessionSize);
+        sizeSelect.value = key;
+        setCustomVisible(key === "custom");
+        if (snapshot.preferences.newSessionSize.mode === "fixed") {
+          colsInput.value = String(snapshot.preferences.newSessionSize.columns);
+          rowsInput.value = String(snapshot.preferences.newSessionSize.rows);
+        } else if (colsInput.value === "" && rowsInput.value === "") {
+          colsInput.value = "120";
+          rowsInput.value = "36";
+        }
+        rebuildStartOptions(snapshot.preferences.startWorkspaceId);
+      }
+      const startRecord = snapshot.preferences.startWorkspaceId
+        ? this.workspaceRecords.find((w) => w.workspaceId === snapshot.preferences.startWorkspaceId)
+        : undefined;
+      const startLabel = snapshot.preferences.startWorkspaceId
+        ? (startRecord ? startRecord.name : "Workspace")
+        : "Dashboard";
+      assignText(summaryMeta, `${describeSize(snapshot.preferences.newSessionSize)} \u00b7 ${startLabel}`);
+    };
+
+    this.syncStartupWorkspaceOptions = () => {
+      render(service.snapshot());
+    };
+
+    const save = async (patch: OperatorPreferencePatch): Promise<void> => {
+      const serial = ++saveSerial;
+      inFlight += 1;
+      say("Saving\u2026", false);
+      let outcome: OperatorPreferenceOutcome;
+      try {
+        outcome = await service.update(patch);
+      } catch {
+        const st = service.snapshot().status;
+        outcome = st === "conflict" ? "conflict" : st === "ready" ? "saved" : "unavailable";
+      } finally {
+        inFlight -= 1;
+      }
+      if (serial !== saveSerial) return;
+      render(service.snapshot());
+      if (outcome === "saved") say("Saved across devices.", true);
+      else if (outcome === "conflict") say("Another tab saved first; showing the newer values.", true);
+      else if (outcome === "refused") say("Invalid setting value.", false);
+      else say("Could not save: preferences are unavailable.", false);
+    };
+
+    sizeSelect.addEventListener("change", () => {
+      const val = sizeSelect.value;
+      if (val === "server") {
+        setCustomVisible(false);
+        void save({ newSessionSize: Object.freeze({ mode: "server" as const }) });
+        return;
+      }
+      if (val === "fit-window") {
+        setCustomVisible(false);
+        void save({ newSessionSize: Object.freeze({ mode: "fit-window" as const }) });
+        return;
+      }
+      if (val === "custom") {
+        setCustomVisible(true);
+        if (!colsInput.value) colsInput.value = "120";
+        if (!rowsInput.value) rowsInput.value = "36";
+        colsInput.focus();
+        return;
+      }
+      const preset = PRESETS.find((p) => p.key === val);
+      if (preset) {
+        setCustomVisible(false);
+        void save({ newSessionSize: Object.freeze({ mode: "fixed" as const, columns: preset.cols, rows: preset.rows }) });
+      }
+    });
+
+    customSave.addEventListener("click", () => {
+      const cols = Number.parseInt(colsInput.value.trim(), 10);
+      const rows = Number.parseInt(rowsInput.value.trim(), 10);
+      if (!validSessionCreateSize(cols, rows)) {
+        say(`Enter ${SESSION_CREATE_MIN_COLS}\u2013${SESSION_CREATE_MAX_COLS} columns and ${SESSION_CREATE_MIN_ROWS}\u2013${SESSION_CREATE_MAX_ROWS} rows (max 36,000 cells).`, false);
+        return;
+      }
+      void save({ newSessionSize: Object.freeze({ mode: "fixed" as const, columns: cols, rows }) });
+    });
+
+    startSelect.addEventListener("change", () => {
+      const val = startSelect.value;
+      void save({ startWorkspaceId: val === "" ? null : val });
+    });
+
+    const subscription = service.subscribe(render);
+    this.cleanup.push(() => {
+      subscription.dispose();
+      if (clearStatus !== undefined) clearTimeout(clearStatus);
+    });
+    return card;
   }
 
   private appearanceCard(): HTMLElement {
@@ -1202,6 +1508,7 @@ export class Dashboard {
     // An unavailable record offers no default; the list is unaffected.
     this.defaultPreference = snapshot.status === "ready" ? snapshot.preferences.defaultSession ?? undefined : undefined;
     this.renderLanding();
+    this.maybeRedirectStartWorkspace();
   }
   destroy(): void { this.destroyed = true; this.suspended = true; this.requestSerial += 1; this.workspaceSerial += 1; window.removeEventListener("pageshow", this.onPageShow); document.removeEventListener("visibilitychange", this.onVisibility); window.removeEventListener("online", this.onOnline); window.removeEventListener("hashchange", this.handleFragmentTransition); if (this.periodic !== undefined) window.clearInterval(this.periodic); window.clearTimeout(this.refreshRetry); this.previewVisibilityControls.clear(); for (const dispose of this.cleanup.splice(0)) dispose(); for (const rows of [this.sessionNodes, this.recentNodes]) { for (const row of rows.values()) row.dispose(); rows.clear(); } this.clipboard.dispose(); this.favorites.dispose(); }
   // One retry timer, kept until a refresh starts. A retry that cannot run now
@@ -1279,6 +1586,8 @@ export class Dashboard {
       pruneWorkspaceFontContexts(new Set(list.items.map((item) => item.workspaceId)));
       if (this.workspaceStatus.dataset.refreshFailure === "true") { this.workspaceStatus.replaceChildren(); delete this.workspaceStatus.dataset.refreshFailure; }
       preserveFocus(() => this.renderWorkspaces());
+      this.syncStartupWorkspaceOptions?.();
+      this.maybeRedirectStartWorkspace();
       if (this.host.kind === "overlay") this.host.onWorkspacesMutated?.(this.workspaceRecords);
     } catch (error) {
       if (serial !== this.workspaceSerial || this.destroyed) return;
@@ -2729,10 +3038,16 @@ export class Dashboard {
         assignText(status, "The request could not be completed.");
         return;
       }
+      const birthSize = resolveNewSessionBirthSize(this.preferences.snapshot().preferences);
       const response = await this.fetcher("/api/sessions", {
         method: "POST",
         headers: { "Content-Type": "application/json", "X-Persea-CSRF": csrf },
-        body: JSON.stringify({ realm: server.realm, server: server.label, name }),
+        body: JSON.stringify({
+          realm: server.realm,
+          server: server.label,
+          name,
+          ...(birthSize ? { columns: birthSize.columns, rows: birthSize.rows } : {}),
+        }),
         cache: "no-store",
         credentials: "same-origin",
       });

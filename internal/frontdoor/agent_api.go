@@ -1057,7 +1057,7 @@ func (s *Server) agentCreateSession(w http.ResponseWriter, r *http.Request) {
 		writeAgentError(w, http.StatusBadRequest, "invalid_request", "realm, server, and name are required")
 		return
 	}
-	code, createdID, err := requestRealmSession(realm, req.Server, req.Name)
+	code, createdID, _, _, err := requestRealmSession(realm, req.Server, req.Name, 0, 0)
 	if err != nil {
 		writeAgentError(w, http.StatusServiceUnavailable, "broker_unavailable", "")
 		return

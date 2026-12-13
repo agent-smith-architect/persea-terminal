@@ -77,6 +77,32 @@ const (
 	EphemeralDefaultRows = 36
 )
 
+// BrokerCapabilityCreateSize advertises that a broker accepts optional bounded
+// birth-only cols/rows on ordinary "create" requests.
+const BrokerCapabilityCreateSize = "create_size"
+
+// Bounded birth-only geometry limits for ordinary operator session creation.
+// Applied solely when spawning the session; never triggers post-birth resizes.
+const (
+	SessionCreateMinCols  = 20
+	SessionCreateMaxCols  = 300
+	SessionCreateMinRows  = 8
+	SessionCreateMaxRows  = 120
+	SessionCreateMaxCells = 36000
+)
+
+// ValidSessionCreateSize reports whether cols and rows fall within the allowed
+// birth-size bounds for ordinary session creation.
+func ValidSessionCreateSize(cols, rows int) bool {
+	if cols < SessionCreateMinCols || cols > SessionCreateMaxCols {
+		return false
+	}
+	if rows < SessionCreateMinRows || rows > SessionCreateMaxRows {
+		return false
+	}
+	return cols*rows <= SessionCreateMaxCells
+}
+
 // ValidEphemeralWorkspaceScope validates the optional workspace/origin tag
 // stored on an ephemeral shell (`@persea_ephemeral_workspace`). Accepted forms:
 // empty (unscoped/legacy), "standalone", "ws:<32 lowercase hex>", or
@@ -319,6 +345,7 @@ type Control struct {
 	ID           string            `json:"id,omitempty"`
 	ExpiresAt    string            `json:"expires_at,omitempty"`
 	V            int               `json:"v,omitempty"`
+	Capabilities []string          `json:"capabilities,omitempty"`
 	Mode         string            `json:"mode,omitempty"`
 	Engine       string            `json:"engine,omitempty"`
 	Authority    *Authority        `json:"authority,omitempty"`
@@ -348,9 +375,9 @@ type Control struct {
 	Reason     string            `json:"reason,omitempty"`
 	RefitStage RefitFailureStage `json:"refit_stage,omitempty"`
 	RefitClass RefitFailureClass `json:"refit_class,omitempty"`
-	// Session creation. ServerLabel and Name are the only client-supplied inputs;
-	// the working directory and geometry come from broker configuration so that no
-	// browser can choose what a new shell runs or where.
+	// Session creation. ServerLabel and Name are required; optional bounded Cols
+	// and Rows apply only at birth (-x/-y). Command and working directory remain
+	// strictly broker-configured so no browser can choose what a new shell runs.
 	ServerLabel string `json:"server_label,omitempty"`
 	Name        string `json:"name,omitempty"`
 	// Session adoption targets an EXISTING session by identity and optionally
@@ -424,6 +451,16 @@ func validHistoryLimit(rows int) bool {
 
 func MarshalControl(c Control) ([]byte, error) { return json.Marshal(c) }
 
+// HasCapability reports whether a hello_ok control message advertised cap.
+func (c Control) HasCapability(cap string) bool {
+	for _, entry := range c.Capabilities {
+		if entry == cap {
+			return true
+		}
+	}
+	return false
+}
+
 func DecodeControl(payload []byte) (Control, error) {
 	var c Control
 	dec := json.NewDecoder(bytes.NewReader(payload))
@@ -469,12 +506,20 @@ func DecodeClientControl(payload []byte) (Control, error) {
 			return Control{}, fmt.Errorf("invalid attach mode")
 		}
 	case "create":
-		allowed["server_label"], allowed["name"] = true, true
+		allowed["server_label"], allowed["name"], allowed["cols"], allowed["rows"] = true, true, true, true
 		// Grammar is enforced by broker configuration; this only rejects shapes that
 		// cannot be a request at all, so a bad name yields a clean refusal rather
 		// than a protocol error.
 		if c.ServerLabel == "" || c.Name == "" {
 			return Control{}, fmt.Errorf("invalid create")
+		}
+		_, hasCols := fields["cols"]
+		_, hasRows := fields["rows"]
+		if hasCols != hasRows {
+			return Control{}, fmt.Errorf("invalid create geometry")
+		}
+		if hasCols && !ValidSessionCreateSize(c.Cols, c.Rows) {
+			return Control{}, fmt.Errorf("invalid create geometry")
 		}
 	case "adopt":
 		allowed["server_label"], allowed["session_id"] = true, true

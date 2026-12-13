@@ -106,8 +106,9 @@ function startWorkspaceFixture(ui, options = {}) {
     adoptionBodies: [],         // exact /api/session-adoptions JSON bodies
     attachments: [],            // per WebSocket attachment
     rateLimits: [],             // one-shot 429s: { path, session?, remaining }
-    preferences: { version: 1, theme: "default", font_size: null, composer_font_size: 11, terminal_position: "top-center", terminal_font: "persea-mono", default_session: null, revision: 0, stored: false, available: true },
+    preferences: { version: 1, theme: "default", font_size: null, composer_font_size: 11, terminal_position: "top-center", terminal_font: "persea-mono", default_session: null, new_session_size: { mode: "server" }, start_workspace_id: null, revision: 0, stored: false, available: true },
     preferencesCorrupt: false,
+    sessionCreateLog: [],
     counters: { documents: 0, inventory: 0, csrf: 0, workspaceReads: 0, workspaceWrites: 0, handleRequests: 0, takeovers: 0, adoptions: 0, refits: 0, websockets: 0, replays: 0, sessionsCreated: 0, favicon: 0, requests: 0, preferencesGet: 0, preferencesPut: 0, ephemeralDiscoveries: 0, ephemeralHandlesMinted: 0 },
     requestsByPath: {},
     holdInventoryMs: 0,
@@ -172,8 +173,9 @@ function startWorkspaceFixture(ui, options = {}) {
     state.rateLimits = [];
     for (const key of Object.keys(state.counters)) state.counters[key] = 0;
     state.requestsByPath = {};
-    state.preferences = { version: 1, theme: "default", font_size: null, composer_font_size: 11, terminal_position: "top-center", terminal_font: "persea-mono", default_session: null, revision: 0, stored: false, available: true };
+    state.preferences = { version: 1, theme: "default", font_size: null, composer_font_size: 11, terminal_position: "top-center", terminal_font: "persea-mono", default_session: null, new_session_size: { mode: "server" }, start_workspace_id: null, revision: 0, stored: false, available: true };
     state.preferencesCorrupt = false;
+    state.sessionCreateLog = [];
     state.usageGauge = false;
     state.usagePayload = { enabled: false, generated_at: new Date().toISOString(), providers: [] };
     state.fileBrowserRealms = [];
@@ -275,6 +277,7 @@ function startWorkspaceFixture(ui, options = {}) {
     })),
     ephemeralCreateLog: state.ephemeralCreateLog.slice(),
     ephemeralScrapLog: state.ephemeralScrapLog.slice(),
+    sessionCreateLog: state.sessionCreateLog.slice(),
     adoptionBodies: state.adoptionBodies.slice(),
     sessions: [...state.sessions.values()].map((session) => ({
       name: session.name, sessionId: session.sessionId, draftScope: draftScopeFor(session.authority), projection: session.projection, detail: session.detail, adopted: session.adopted,
@@ -836,6 +839,8 @@ function startWorkspaceFixture(ui, options = {}) {
         terminal_position: body.terminal_position,
         terminal_font: body.terminal_font ?? state.preferences.terminal_font ?? "persea-mono",
         default_session: body.default_session,
+        new_session_size: body.new_session_size ?? state.preferences.new_session_size ?? { mode: "server" },
+        start_workspace_id: body.start_workspace_id === undefined ? (state.preferences.start_workspace_id ?? null) : body.start_workspace_id,
         revision: state.preferences.revision + 1, stored: true, available: true,
       };
       response.setHeader("ETag", `"${state.preferences.revision}"`);
@@ -1064,10 +1069,20 @@ function startWorkspaceFixture(ui, options = {}) {
       if (request.headers["x-persea-csrf"] !== CSRF_TOKEN || !body || typeof body.name !== "string") { response.writeHead(400); response.end("invalid_name"); return; }
       const existing = state.sessions.get(body.name);
       if (existing && existing.projection !== "missing") { response.writeHead(409); response.end("name_taken"); return; }
+      const cols = typeof body.columns === "number" ? body.columns : null;
+      const rows = typeof body.rows === "number" ? body.rows : null;
+      state.sessionCreateLog.push({ name: body.name, columns: cols, rows });
       state.counters.sessionsCreated += 1;
-      makeSession(body.name, { created: true });
+      const created = makeSession(body.name, { created: true, ...(cols && rows ? { width: cols, height: rows } : {}) });
+      response.setHeader("Content-Type", "application/json");
       response.writeHead(201);
-      response.end("{}");
+      response.end(JSON.stringify({
+        realm: REALM,
+        server: SERVER,
+        name: body.name,
+        session_id: created.sessionId,
+        ...(cols && rows ? { columns: cols, rows } : {}),
+      }));
       return;
     }
     if (request.method === "GET" && url.pathname === "/api/ephemeral-shells") {

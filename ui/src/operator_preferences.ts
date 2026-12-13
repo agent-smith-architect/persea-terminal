@@ -10,7 +10,7 @@ import { csrfTokenOrRefresh } from "./csrf_refresh";
 import { boundedFetch, boundedFetchWithin } from "./bounded_fetch";
 import { DEFAULT_UNIFIED_THEME, isUnifiedThemeID, type UnifiedThemeID } from "./unified_themes";
 import { DEFAULT_TERMINAL_POSITION, isTerminalPosition, type TerminalPosition } from "./terminal_position";
-import { DEFAULT_TERMINAL_FONT, isTerminalFontChoice, type TerminalFontChoice } from "./terminal_typography";
+import { DEFAULT_TERMINAL_FONT, isTerminalFontChoice, measureTerminalCell, type TerminalFontChoice } from "./terminal_typography";
 
 export const OPERATOR_PREFERENCES_HINT_KEY = "persea-terminal.operator-preferences-hint.v1";
 
@@ -23,6 +23,61 @@ export const COMPOSER_FONT_SIZE_MAX = 24;
 export const DEFAULT_COMPOSER_FONT_SIZE = 11;
 
 export type DefaultSessionPreference = Readonly<{ realm: string; server: string; name: string }>;
+
+export const SESSION_CREATE_MIN_COLS = 20;
+export const SESSION_CREATE_MAX_COLS = 300;
+export const SESSION_CREATE_MIN_ROWS = 8;
+export const SESSION_CREATE_MAX_ROWS = 120;
+export const SESSION_CREATE_MAX_CELLS = 36000;
+
+export type NewSessionSizePreference =
+  | Readonly<{ mode: "server" }>
+  | Readonly<{ mode: "fit-window" }>
+  | Readonly<{ mode: "fixed"; columns: number; rows: number }>;
+
+export const DEFAULT_NEW_SESSION_SIZE: NewSessionSizePreference = Object.freeze({ mode: "server" as const });
+
+export function validSessionCreateSize(columns: unknown, rows: unknown): boolean {
+  return Number.isSafeInteger(columns) && Number.isSafeInteger(rows)
+    && (columns as number) >= SESSION_CREATE_MIN_COLS && (columns as number) <= SESSION_CREATE_MAX_COLS
+    && (rows as number) >= SESSION_CREATE_MIN_ROWS && (rows as number) <= SESSION_CREATE_MAX_ROWS
+    && (columns as number) * (rows as number) <= SESSION_CREATE_MAX_CELLS;
+}
+
+export function isStartWorkspaceId(value: unknown): value is string | null {
+  return value === null || (typeof value === "string" && /^[0-9a-f]{32}$/.test(value));
+}
+
+export function estimateFitWindowSessionSize(
+  fontSizePx: number | null,
+  fontChoice: TerminalFontChoice = DEFAULT_TERMINAL_FONT,
+  viewport?: Readonly<{ width: number; height: number }>,
+): Readonly<{ columns: number; rows: number }> {
+  const width = viewport?.width ?? (typeof window !== "undefined" ? window.innerWidth : 1280);
+  const height = viewport?.height ?? (typeof window !== "undefined" ? window.innerHeight : 800);
+  const px = fontSizePx ?? 14;
+  const cell = measureTerminalCell(px, fontChoice);
+  const availW = Math.max(160, width - 32);
+  const availH = Math.max(120, height - 88);
+  const cols = Math.max(SESSION_CREATE_MIN_COLS, Math.min(240, Math.floor(availW / cell.width)));
+  const rows = Math.max(SESSION_CREATE_MIN_ROWS, Math.min(80, Math.floor(availH / cell.height)));
+  return Object.freeze({ columns: cols, rows });
+}
+
+export function resolveNewSessionBirthSize(
+  preferences: Pick<OperatorPreferences, "newSessionSize" | "fontSize" | "terminalFont">,
+  viewport?: Readonly<{ width: number; height: number }>,
+): Readonly<{ columns: number; rows: number }> | undefined {
+  const pref = preferences.newSessionSize;
+  if (pref.mode === "server") return undefined;
+  if (pref.mode === "fixed") {
+    return validSessionCreateSize(pref.columns, pref.rows)
+      ? Object.freeze({ columns: pref.columns, rows: pref.rows })
+      : undefined;
+  }
+  return estimateFitWindowSessionSize(preferences.fontSize, preferences.terminalFont, viewport);
+}
+
 // fontSize is the font-size tri-state: a number is the operator's explicit size,
 // which overrides auto-fit on every load and reattach, and `null` is "auto" —
 // the page fits the font to the viewport. `null` is a stored state, not the
@@ -38,6 +93,8 @@ export type OperatorPreferences = Readonly<{
   terminalPosition: TerminalPosition;
   terminalFont: TerminalFontChoice;
   defaultSession: DefaultSessionPreference | null;
+  newSessionSize: NewSessionSizePreference;
+  startWorkspaceId: string | null;
 }>;
 
 export const DEFAULT_OPERATOR_PREFERENCES: OperatorPreferences = Object.freeze({
@@ -48,6 +105,8 @@ export const DEFAULT_OPERATOR_PREFERENCES: OperatorPreferences = Object.freeze({
   terminalPosition: DEFAULT_TERMINAL_POSITION,
   terminalFont: DEFAULT_TERMINAL_FONT,
   defaultSession: null,
+  newSessionSize: DEFAULT_NEW_SESSION_SIZE,
+  startWorkspaceId: null,
 });
 
 export type OperatorPreferenceStatus = "hint" | "loading" | "ready" | "conflict" | "unavailable";
@@ -77,6 +136,8 @@ export type OperatorPreferencePatch = Readonly<{
   terminalPosition?: TerminalPosition;
   terminalFont?: TerminalFontChoice;
   defaultSession?: DefaultSessionPreference | null;
+  newSessionSize?: NewSessionSizePreference;
+  startWorkspaceId?: string | null;
 }>;
 
 export type OperatorPreferencePort = Readonly<{
@@ -134,6 +195,21 @@ function parseDefaultSession(value: unknown): DefaultSessionPreference | null | 
   return Object.freeze({ realm: object.realm, server: object.server, name: object.name });
 }
 
+function parseNewSessionSize(value: unknown): NewSessionSizePreference | undefined {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const obj = value as Record<string, unknown>;
+  if (obj.mode === "server" || obj.mode === "fit-window") {
+    if (Object.keys(obj).length !== 1) return undefined;
+    return Object.freeze({ mode: obj.mode });
+  }
+  if (obj.mode === "fixed") {
+    const exact = exactObject(obj, ["mode", "columns", "rows"]);
+    if (!exact || !validSessionCreateSize(exact.columns, exact.rows)) return undefined;
+    return Object.freeze({ mode: "fixed" as const, columns: exact.columns as number, rows: exact.rows as number });
+  }
+  return undefined;
+}
+
 function validFontSize(value: unknown): value is number | null {
   return value === null || (Number.isSafeInteger(value) && (value as number) >= 9 && (value as number) <= 24);
 }
@@ -149,10 +225,15 @@ function validPreferences(preferences: OperatorPreferences): boolean {
     && validComposerFontSize(preferences.composerFontSize)
     && isTerminalPosition(preferences.terminalPosition)
     && isTerminalFontChoice(preferences.terminalFont)
-    && parseDefaultSession(preferences.defaultSession) !== undefined;
+    && parseDefaultSession(preferences.defaultSession) !== undefined
+    && parseNewSessionSize(preferences.newSessionSize) !== undefined
+    && isStartWorkspaceId(preferences.startWorkspaceId);
 }
 
 function freezePreferences(preferences: OperatorPreferences): OperatorPreferences {
+  const newSize = preferences.newSessionSize.mode === "fixed"
+    ? Object.freeze({ mode: "fixed" as const, columns: preferences.newSessionSize.columns, rows: preferences.newSessionSize.rows })
+    : Object.freeze({ mode: preferences.newSessionSize.mode });
   return Object.freeze({
     version: 1 as const,
     theme: preferences.theme,
@@ -161,6 +242,8 @@ function freezePreferences(preferences: OperatorPreferences): OperatorPreference
     terminalPosition: preferences.terminalPosition,
     terminalFont: preferences.terminalFont,
     defaultSession: preferences.defaultSession === null ? null : Object.freeze({ ...preferences.defaultSession }),
+    newSessionSize: newSize,
+    startWorkspaceId: preferences.startWorkspaceId,
   });
 }
 
@@ -191,10 +274,14 @@ function parseRecord(value: unknown, etag: string | null): ParsedRecord | undefi
   if (etag !== `"${revision}"`) return undefined;
   const defaultSession = parseDefaultSession(object.default_session);
   if (defaultSession === undefined) return undefined;
+  const newSessionSize = object.new_session_size === undefined ? DEFAULT_NEW_SESSION_SIZE : parseNewSessionSize(object.new_session_size);
+  if (newSessionSize === undefined) return undefined;
+  const startWorkspaceId = object.start_workspace_id === undefined ? null : object.start_workspace_id;
+  if (!isStartWorkspaceId(startWorkspaceId)) return undefined;
   return Object.freeze({
     preferences: freezePreferences({
       version: 1, theme: object.theme, fontSize: object.font_size, composerFontSize: object.composer_font_size,
-      terminalPosition: object.terminal_position, terminalFont, defaultSession,
+      terminalPosition: object.terminal_position, terminalFont, defaultSession, newSessionSize, startWorkspaceId,
     }),
     revision,
     stored: object.stored,
@@ -219,14 +306,21 @@ function readHint(storage: OperatorPreferencesServiceOptions["storage"]): Operat
   try {
     const raw = storage.getItem(OPERATOR_PREFERENCES_HINT_KEY);
     if (raw === null) return undefined;
-    const object = objectWithOptional(JSON.parse(raw), ["version", "theme", "font_size", "default_session"], ["composer_font_size", "terminal_position", "terminal_font"]);
+    const object = objectWithOptional(
+      JSON.parse(raw),
+      ["version", "theme", "font_size", "default_session"],
+      ["composer_font_size", "terminal_position", "terminal_font", "new_session_size", "start_workspace_id"],
+    );
     if (object === undefined || object.version !== 1 || !isUnifiedThemeID(object.theme)) return undefined;
     const defaultSession = parseDefaultSession(object.default_session);
     const composerFontSize = object.composer_font_size === undefined ? DEFAULT_COMPOSER_FONT_SIZE : object.composer_font_size;
     const terminalPosition = object.terminal_position === undefined ? DEFAULT_TERMINAL_POSITION : object.terminal_position;
     const terminalFont = object.terminal_font === undefined ? DEFAULT_TERMINAL_FONT : object.terminal_font;
-    const preferences = { version: 1 as const, theme: object.theme, fontSize: object.font_size as number | null, composerFontSize, terminalPosition, terminalFont, defaultSession };
-    if (defaultSession === undefined || !validPreferences(preferences as OperatorPreferences)) return undefined;
+    const newSessionSize = object.new_session_size === undefined ? DEFAULT_NEW_SESSION_SIZE : parseNewSessionSize(object.new_session_size);
+    const startWorkspaceId = object.start_workspace_id === undefined ? null : object.start_workspace_id;
+    if (defaultSession === undefined || newSessionSize === undefined || !isStartWorkspaceId(startWorkspaceId)) return undefined;
+    const preferences = { version: 1 as const, theme: object.theme, fontSize: object.font_size as number | null, composerFontSize, terminalPosition, terminalFont, defaultSession, newSessionSize, startWorkspaceId };
+    if (!validPreferences(preferences as OperatorPreferences)) return undefined;
     return freezePreferences(preferences as OperatorPreferences);
   } catch {
     return undefined;
@@ -244,6 +338,8 @@ function writeHint(storage: OperatorPreferencesServiceOptions["storage"], prefer
       terminal_position: preferences.terminalPosition,
       terminal_font: preferences.terminalFont,
       default_session: preferences.defaultSession,
+      new_session_size: preferences.newSessionSize,
+      start_workspace_id: preferences.startWorkspaceId,
     }));
   } catch { /* the server record remains authoritative */ }
 }
@@ -447,6 +543,8 @@ export class OperatorPreferencesService implements OperatorPreferencePort {
       terminalPosition: patch.terminalPosition ?? base.terminalPosition,
       terminalFont: patch.terminalFont ?? base.terminalFont,
       defaultSession: patch.defaultSession === undefined ? base.defaultSession : patch.defaultSession,
+      newSessionSize: patch.newSessionSize ?? base.newSessionSize,
+      startWorkspaceId: patch.startWorkspaceId === undefined ? base.startWorkspaceId : patch.startWorkspaceId,
     });
     return validPreferences(preferences) ? preferences : undefined;
   }
@@ -505,6 +603,7 @@ export class OperatorPreferencesService implements OperatorPreferencePort {
         body: JSON.stringify({
           version: 1, theme: next.theme, font_size: next.fontSize, composer_font_size: next.composerFontSize,
           terminal_position: next.terminalPosition, terminal_font: next.terminalFont, default_session: next.defaultSession,
+          new_session_size: next.newSessionSize, start_workspace_id: next.startWorkspaceId,
         }),
       });
       if (response.status === 412) {

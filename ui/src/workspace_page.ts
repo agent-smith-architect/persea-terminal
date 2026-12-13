@@ -27,7 +27,7 @@ import { clearTerminalFontContext, ephemeralFontContext, migrateTerminalFontCont
 import { stageSessionAttachment } from "./image_staging_client";
 import { SnippetService, deviceOrigin } from "./snippet_client";
 import { pendingIdentityFromSession, writeLastSession } from "./session_memory";
-import { OperatorPreferencesService, type OperatorPreferenceSubscription } from "./operator_preferences";
+import { OperatorPreferencesService, resolveNewSessionBirthSize, type OperatorPreferenceSubscription } from "./operator_preferences";
 import { ensureTerminalFontsLoaded } from "./terminal_typography";
 import type { UnifiedThemeID } from "./unified_themes";
 import type { CommitFocusContext } from "./unified_focus_claim";
@@ -4692,11 +4692,17 @@ export class WorkspacePage {
     }
     if (!this.paneIsActive(pane)) return;
     let response: Response;
+    const birthSize = resolveNewSessionBirthSize(this.preferences.snapshot().preferences);
     try {
       response = await boundedFetch("/api/sessions", {
         method: "POST", cache: "no-store", credentials: "same-origin",
         headers: { "Content-Type": "application/json", "X-Persea-CSRF": csrf },
-        body: JSON.stringify({ realm: session.realm, server: session.server, name: session.name }),
+        body: JSON.stringify({
+          realm: session.realm,
+          server: session.server,
+          name: session.name,
+          ...(birthSize ? { columns: birthSize.columns, rows: birthSize.rows } : {}),
+        }),
       });
     } catch (error) {
       if (!this.paneIsActive(pane)) return;

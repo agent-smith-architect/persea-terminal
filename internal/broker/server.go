@@ -2072,7 +2072,7 @@ func (s *Server) handleConn(conn net.Conn) {
 				return
 			}
 			helloSeen = true
-			if writer.control(proto.Control{Type: "hello_ok", V: 1}) != nil {
+			if writer.control(proto.Control{Type: "hello_ok", V: 1, Capabilities: []string{proto.BrokerCapabilityCreateSize}}) != nil {
 				return
 			}
 			continue

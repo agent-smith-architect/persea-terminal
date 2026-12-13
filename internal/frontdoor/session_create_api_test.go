@@ -2,6 +2,7 @@ package frontdoor
 
 import (
 	"bytes"
+	"encoding/json"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -17,7 +18,9 @@ import (
 // The captured request is returned so a test can assert what the front door
 // actually forwarded — the point of several cases below is that it forwards a
 // name unchanged rather than pre-validating it.
-func stubCreateBroker(t *testing.T, reply func(proto.Control) proto.Control) (string, func() proto.Control) {
+// stubCreateBrokerWithCaps answers one create request with the supplied
+// hello_ok capabilities and control message.
+func stubCreateBrokerWithCaps(t *testing.T, caps []string, reply func(proto.Control) proto.Control) (string, func() proto.Control) {
 	t.Helper()
 	dir := shortTestDir(t)
 	socket := filepath.Join(dir, "create.sock")
@@ -38,7 +41,7 @@ func stubCreateBroker(t *testing.T, reply func(proto.Control) proto.Control) (st
 				if _, e := proto.ReadFrame(c); e != nil {
 					return
 				}
-				if writeControl(c, proto.Control{Type: "hello_ok", V: 1}) != nil {
+				if writeControl(c, proto.Control{Type: "hello_ok", V: 1, Capabilities: caps}) != nil {
 					return
 				}
 				f, e := proto.ReadFrame(c)
@@ -62,6 +65,11 @@ func stubCreateBroker(t *testing.T, reply func(proto.Control) proto.Control) (st
 			return proto.Control{}
 		}
 	}
+}
+
+func stubCreateBroker(t *testing.T, reply func(proto.Control) proto.Control) (string, func() proto.Control) {
+	t.Helper()
+	return stubCreateBrokerWithCaps(t, nil, reply)
 }
 
 func createServer(t *testing.T, socket string) http.Handler {
@@ -231,19 +239,86 @@ func TestCreateSessionRejectsMalformedRequests(t *testing.T) {
 // "unknown_field" case above proves the decoder rejects them outright, and this
 // pins the reason so nobody relaxes DisallowUnknownFields for convenience.
 func TestCreateSessionRejectsCommandAndDirectoryFields(t *testing.T) {
-	socket, _ := stubCreateBroker(t, func(proto.Control) proto.Control {
+	socket, _ := stubCreateBrokerWithCaps(t, []string{proto.BrokerCapabilityCreateSize}, func(proto.Control) proto.Control {
 		return proto.Control{Type: "create_ok"}
 	})
 	h := createServer(t, socket)
 	for _, body := range []string{
 		`{"realm":"r","server":"s","name":"work","start_directory":"/etc"}`,
 		`{"realm":"r","server":"s","name":"work","cwd":"/etc"}`,
-		`{"realm":"r","server":"s","name":"work","columns":200,"rows":50}`,
+		`{"realm":"r","server":"s","name":"work","command":"/bin/sh"}`,
+		`{"realm":"r","server":"s","name":"work","shell":"/bin/sh"}`,
+		`{"realm":"r","server":"s","name":"work","env":{"A":"1"}}`,
 	} {
 		if w := postSession(h, body); w.Code != http.StatusBadRequest {
 			t.Fatalf("client-supplied execution input accepted: %s", body)
 		}
 	}
+}
+
+func TestCreateSessionForwardsBoundedBirthSizeAndVersionSkew(t *testing.T) {
+	t.Run("capable_broker_receives_and_echoes_size", func(t *testing.T) {
+		socket, captured := stubCreateBrokerWithCaps(t, []string{proto.BrokerCapabilityCreateSize}, func(ctrl proto.Control) proto.Control {
+			return proto.Control{Type: "create_ok", ServerLabel: ctrl.ServerLabel, Name: ctrl.Name, SessionID: "$12", Cols: ctrl.Cols, Rows: ctrl.Rows}
+		})
+		h := createServer(t, socket)
+		w := postSession(h, `{"realm":"r","server":"s","name":"work","columns":160,"rows":48}`)
+		if w.Code != http.StatusCreated {
+			t.Fatalf("create status = %d, body %q", w.Code, w.Body.String())
+		}
+		got := captured()
+		if got.Cols != 160 || got.Rows != 48 {
+			t.Fatalf("expected cols=160 rows=48 forwarded, got %+v", got)
+		}
+		var body struct {
+			SessionID string `json:"session_id"`
+			Columns   int    `json:"columns"`
+			Rows      int    `json:"rows"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
+			t.Fatalf("decode response: %v", err)
+		}
+		if body.SessionID != "$12" || body.Columns != 160 || body.Rows != 48 {
+			t.Fatalf("unexpected response body: %+v", body)
+		}
+	})
+
+	t.Run("older_broker_without_create_size_capability_omits_cols_rows", func(t *testing.T) {
+		socket, captured := stubCreateBrokerWithCaps(t, nil, func(ctrl proto.Control) proto.Control {
+			return proto.Control{Type: "create_ok", ServerLabel: ctrl.ServerLabel, Name: ctrl.Name, SessionID: "$13"}
+		})
+		h := createServer(t, socket)
+		w := postSession(h, `{"realm":"r","server":"s","name":"work","columns":160,"rows":48}`)
+		if w.Code != http.StatusCreated {
+			t.Fatalf("version-skew create status = %d, body %q", w.Code, w.Body.String())
+		}
+		got := captured()
+		if got.Cols != 0 || got.Rows != 0 {
+			t.Fatalf("older broker must not receive cols/rows, got %+v", got)
+		}
+	})
+
+	t.Run("invalid_birth_sizes_rejected_400", func(t *testing.T) {
+		socket, _ := stubCreateBrokerWithCaps(t, []string{proto.BrokerCapabilityCreateSize}, func(proto.Control) proto.Control {
+			return proto.Control{Type: "create_ok"}
+		})
+		h := createServer(t, socket)
+		for name, body := range map[string]string{
+			"columns_only":   `{"realm":"r","server":"s","name":"work","columns":120}`,
+			"rows_only":      `{"realm":"r","server":"s","name":"work","rows":36}`,
+			"too_narrow":     `{"realm":"r","server":"s","name":"work","columns":19,"rows":24}`,
+			"too_wide":       `{"realm":"r","server":"s","name":"work","columns":301,"rows":24}`,
+			"too_short":      `{"realm":"r","server":"s","name":"work","columns":80,"rows":7}`,
+			"too_tall":       `{"realm":"r","server":"s","name":"work","columns":80,"rows":121}`,
+			"negative":       `{"realm":"r","server":"s","name":"work","columns":-10,"rows":24}`,
+		} {
+			t.Run(name, func(t *testing.T) {
+				if w := postSession(h, body); w.Code != http.StatusBadRequest {
+					t.Fatalf("%s accepted with %d", name, w.Code)
+				}
+			})
+		}
+	})
 }
 
 func TestCreateSessionUnreachableBrokerIsNotARefusal(t *testing.T) {
