@@ -83,7 +83,9 @@ async function main() {
     throw new Error(`waitFixture timeout (${timeoutMs}ms): ${label}; counters=${JSON.stringify(last?.counters)}`);
   };
 
+  const ONLY_OVERLAY = process.env.PERSEA_WORKSPACE_UX_ONLY === "overlay";
   try {
+    if (!ONLY_OVERLAY) {
     // --- 1 & 2 & 3 & 4 & 5: Workspace runtime UX, editor safety, zoom, capture shortcut, landing & theme ---
     {
       await control({
@@ -5629,6 +5631,217 @@ async function main() {
       assert.ok(promoToast.includes("Kept as kept-into-alpha and split into AlphaReady"), `Keep & Split toast must name target workspace (got ${JSON.stringify(promoToast)})`);
 
       assert.deepEqual(errors, [], `v0.1.82 UX errors: ${JSON.stringify(errors)}`);
+      await ctx.close();
+    }
+    } // end if (!ONLY_OVERLAY)
+
+    // --- 29: Seamless Workspace Dashboard Overlay (v0.1.85) ---
+    // Verifies top-layer popover="manual" positioned below .ws-workspace-header,
+    // zero pane teardown/WebSocket churn/ResizeObserver callbacks across 20 cycles,
+    // preserved composer draft & live output streaming behind scrim, <= 3 requests
+    // per open, Escape hierarchy (nested dialog -> search/create -> overlay -> focus),
+    // live Appearance theme repaint behind scrim, Focus pane / + Add pane / Open ↗,
+    // Edit in workspace, and in-place workspace switching.
+    {
+      await control({
+        reset: true,
+        sessions: ["ws01", "ws02", "ws03", "ws04", "ws05"],
+        workspace: {
+          name: "AlphaOverlay",
+          tree: { kind: "split", direction: "row", weights: [50, 50], children: [leaf("ws01"), leaf("ws02")] },
+        },
+      });
+      await control({
+        workspace: {
+          name: "BetaOverlay",
+          tree: { kind: "split", direction: "row", weights: [50, 50], children: [leaf("ws03"), leaf("ws04")] },
+        },
+      });
+      const ctx = await browser.newContext(contextOptions({ viewport: { width: 1440, height: 900 } }));
+      const page = await ctx.newPage();
+      const errors = [];
+      page.on("pageerror", (e) => errors.push(String(e)));
+      page.on("console", (m) => { if (m.type() === "error") errors.push(m.text()); });
+
+      await page.goto(`${fixture.origin}/workspace?engine=unified-dev#name=AlphaOverlay`);
+      await page.locator(".ws-landing__open").click();
+      await page.waitForFunction(() => document.querySelectorAll('.ws-cell[data-ws-state="live"] .xterm-rows').length === 2, undefined, { timeout: 10000 });
+
+      // Seed composer draft on ws01 and install ResizeObserver witness on every pane cell & xterm screen.
+      await page.locator('.ws-cell[data-ws-session="ws01"] .persea-unified-composer-toggle').click();
+      const draftBox = page.locator('.ws-cell[data-ws-session="ws01"] textarea.attachment-page__composer-textarea');
+      await draftBox.waitFor({ state: "visible" });
+      await draftBox.fill("unsaved-draft-ws01");
+
+      await page.evaluate(() => {
+        window.__overlayPaneResizes = 0;
+        const ro = new ResizeObserver(() => { window.__overlayPaneResizes += 1; });
+        for (const el of document.querySelectorAll(".ws-cell, .ws-cell .xterm-screen")) ro.observe(el);
+        window.__overlayRO = ro;
+      });
+      await page.waitForTimeout(120);
+      await page.evaluate(() => { window.__overlayPaneResizes = 0; });
+
+      const baseline = await snap();
+      const baselineSockets = baseline.attachments.filter((a) => a.live).map((a) => `${a.id}:${a.session}`).sort();
+      assert.equal(baselineSockets.length, 2, `Expected 2 live attachments before overlay (${JSON.stringify(baselineSockets)})`);
+
+      const dashBtn = page.locator(".ws-workspace-header a.ws-workspace-dashboard");
+      assert.equal(await dashBtn.getAttribute("href"), "/", "Dashboard button must remain a real <a href='/'>");
+
+      // First open: verify geometry below header, zero body.dashboard-mode, inert layout host, interactive header.
+      const reqsBeforeFirst = (await snap()).counters.requests;
+      await dashBtn.click();
+      await page.locator(".ws-dashboard-overlay[data-open='true'] .dashboard--overlay .session-card").first().waitFor({ state: "visible", timeout: 8000 });
+      await page.waitForTimeout(150);
+      const reqsAfterFirst = (await snap()).counters.requests;
+      assert.ok(reqsAfterFirst - reqsBeforeFirst <= 3, `First overlay open spent ${reqsAfterFirst - reqsBeforeFirst} requests, budget <= 3`);
+
+      const openGeometry = await page.evaluate(() => {
+        const header = document.querySelector(".ws-workspace-header");
+        const overlay = document.querySelector(".ws-dashboard-overlay");
+        const layoutHost = document.querySelector(".ws-layout-host");
+        const headerRect = header.getBoundingClientRect();
+        const overlayRect = overlay.getBoundingClientRect();
+        return {
+          bodyHasDashboardMode: document.body.classList.contains("dashboard-mode"),
+          headerBottom: headerRect.bottom,
+          overlayTop: overlayRect.top,
+          overlayHasInlineStyle: overlay.hasAttribute("style"),
+          layoutHostInert: layoutHost.hasAttribute("inert"),
+          headerInert: header.hasAttribute("inert"),
+          expanded: document.querySelector(".ws-workspace-dashboard")?.getAttribute("aria-expanded"),
+          activeWsBadge: document.querySelector(".dashboard-overlay-workspace")?.textContent ?? "",
+        };
+      });
+      assert.equal(openGeometry.bodyHasDashboardMode, false, "Overlay must never add body.dashboard-mode");
+      assert.ok(openGeometry.overlayTop >= openGeometry.headerBottom - 1, `Overlay top (${openGeometry.overlayTop}) must sit below header bottom (${openGeometry.headerBottom})`);
+      assert.equal(openGeometry.overlayHasInlineStyle, false, "Overlay must not use inline style attributes");
+      assert.equal(openGeometry.layoutHostInert, true, "Underlying pane grid must be inert while overlay is open");
+      assert.equal(openGeometry.headerInert, false, "Workspace header must remain interactive while overlay is open");
+      assert.equal(openGeometry.expanded, "true", "Dashboard button aria-expanded must be true");
+      assert.ok(openGeometry.activeWsBadge.includes("AlphaOverlay"), `Overlay header must show active workspace (${JSON.stringify(openGeometry)})`);
+
+      // Live output continues flowing into ws01 while overlay is open.
+      await control({ session: "ws01", writeLive: "stream-while-overlay-open\r\n" });
+      await page.waitForFunction(() => (document.querySelector('.ws-cell[data-ws-session="ws01"] .xterm-rows')?.textContent ?? "").includes("stream-while-overlay-open"), undefined, { timeout: 5000 });
+
+      // Close via clicking Dashboard toggle button.
+      await dashBtn.click();
+      await page.waitForFunction(() => document.querySelector(".ws-dashboard-overlay")?.dataset.open === "false", undefined, { timeout: 5000 });
+
+      // 20 open/close cycles mixing toggle button, scrim click, Escape, and Alt+Shift+F6 -> D.
+      const reqsBeforeCycles = (await snap()).counters.requests;
+      for (let cycle = 0; cycle < 20; cycle += 1) {
+        if (cycle % 4 === 3) {
+          await page.locator('.ws-cell[data-ws-session="ws02"] .xterm-helper-textarea').focus();
+          await page.keyboard.press("Alt+Shift+F6");
+          await page.keyboard.press("d");
+        } else {
+          await dashBtn.click();
+        }
+        await page.waitForFunction(() => document.querySelector(".ws-dashboard-overlay")?.dataset.open === "true", undefined, { timeout: 5000 });
+        if (cycle % 3 === 0) {
+          await page.keyboard.press("Escape");
+        } else if (cycle % 3 === 1) {
+          await page.locator(".ws-dashboard-overlay__scrim").click({ position: { x: 8, y: 120 } });
+        } else {
+          await dashBtn.click();
+        }
+        await page.waitForFunction(() => document.querySelector(".ws-dashboard-overlay")?.dataset.open === "false", undefined, { timeout: 5000 });
+      }
+      const afterCycles = await snap();
+      const afterSockets = afterCycles.attachments.filter((a) => a.live).map((a) => `${a.id}:${a.session}`).sort();
+      assert.deepEqual(afterSockets, baselineSockets, `20 overlay cycles caused WebSocket churn: before=${JSON.stringify(baselineSockets)} after=${JSON.stringify(afterSockets)}`);
+      assert.equal(afterCycles.counters.websockets, baseline.counters.websockets, "20 overlay cycles must create 0 new WebSockets");
+      assert.ok(afterCycles.attachments.every((a) => a.resizes === 0), "20 overlay cycles must emit 0 RESIZE_REQUESTs");
+      assert.ok((afterCycles.counters.requests - reqsBeforeCycles) <= 20 * 3, `20 overlay cycles exceeded request budget (${afterCycles.counters.requests - reqsBeforeCycles})`);
+      const postCycleState = await page.evaluate(() => ({
+        resizes: window.__overlayPaneResizes,
+        draft: document.querySelector('.ws-cell[data-ws-session="ws01"] textarea.attachment-page__composer-textarea')?.value ?? "",
+        ws01Text: document.querySelector('.ws-cell[data-ws-session="ws01"] .xterm-rows')?.textContent ?? "",
+        layoutInert: document.querySelector(".ws-layout-host")?.hasAttribute("inert") ?? true,
+      }));
+      assert.equal(postCycleState.resizes, 0, `20 overlay cycles triggered ${postCycleState.resizes} pane ResizeObserver callbacks`);
+      assert.equal(postCycleState.draft, "unsaved-draft-ws01", "Composer draft must survive 20 overlay cycles");
+      assert.ok(postCycleState.ws01Text.includes("stream-while-overlay-open"), "Live terminal output must survive 20 overlay cycles");
+      assert.equal(postCycleState.layoutInert, false, "Layout host must not remain inert after closing overlay");
+
+      // Escape unwinding hierarchy: nested dialog -> inner Dashboard state -> overlay -> restore focus to Dashboard button.
+      await dashBtn.click();
+      await page.waitForFunction(() => document.querySelector(".ws-dashboard-overlay")?.dataset.open === "true");
+      const searchInput = page.locator(".ws-dashboard-overlay .dashboard-search-input");
+      await searchInput.fill("ws05");
+      assert.equal(await searchInput.inputValue(), "ws05");
+      await page.keyboard.press("Escape");
+      assert.equal(await searchInput.inputValue(), "", "First Escape must clear search filter");
+      assert.equal(await page.evaluate(() => document.querySelector(".ws-dashboard-overlay")?.dataset.open), "true", "Clearing search must keep overlay open");
+
+      await page.locator(".ws-dashboard-overlay .dashboard-clipboard").click();
+      await page.locator("dialog.persea-clipboard[open]").waitFor({ state: "visible", timeout: 5000 });
+      await page.keyboard.press("Escape");
+      await page.waitForFunction(() => !document.querySelector("dialog.persea-clipboard[open]"), undefined, { timeout: 5000 });
+      assert.equal(await page.evaluate(() => document.querySelector(".ws-dashboard-overlay")?.dataset.open), "true", "Escape on nested dialog must keep overlay open");
+
+      await page.keyboard.press("Escape");
+      await page.waitForFunction(() => document.querySelector(".ws-dashboard-overlay")?.dataset.open === "false", undefined, { timeout: 5000 });
+      assert.equal(await page.evaluate(() => document.activeElement?.classList.contains("ws-workspace-dashboard")), true, "Closing overlay via Escape must restore focus to Dashboard button");
+
+      // Live Appearance theme update repaints both overlay and panes behind scrim without reconnecting.
+      await dashBtn.click();
+      await page.waitForFunction(() => document.querySelector(".ws-dashboard-overlay")?.dataset.open === "true");
+      await page.locator(".ws-dashboard-overlay .dashboard-navigation").getByRole("button", { name: "Settings", exact: true }).click();
+      const themeSelect = page.locator('.ws-dashboard-overlay select[aria-label="Terminal theme"]');
+      await themeSelect.selectOption("dracula");
+      await page.waitForFunction(() =>
+        document.body.dataset.wsTheme === "dracula"
+        && document.querySelector(".ws-dashboard-overlay")?.dataset.wsTheme === "dracula"
+        && [...document.querySelectorAll(".ws-cell .persea-unified-terminal")].every((el) => el.dataset.theme === "dracula"),
+      undefined, { timeout: 5000 });
+      await themeSelect.selectOption("default");
+      await page.waitForFunction(() => document.body.dataset.wsTheme === "default", undefined, { timeout: 5000 });
+
+      // Session actions: Focus pane on active ws01; + Add pane on ws05.
+      await page.locator(".ws-dashboard-overlay .dashboard-navigation").getByRole("button", { name: "Sessions", exact: true }).click();
+      const ws01FocusBtn = page.locator('.ws-dashboard-overlay .session-card[data-in-active-workspace="true"] button[data-overlay-action="focus"]').first();
+      await ws01FocusBtn.waitFor({ state: "visible", timeout: 5000 });
+      await ws01FocusBtn.click();
+      await page.waitForFunction(() => document.querySelector(".ws-dashboard-overlay")?.dataset.open === "false", undefined, { timeout: 5000 });
+
+      await dashBtn.click();
+      await page.waitForFunction(() => document.querySelector(".ws-dashboard-overlay")?.dataset.open === "true");
+      const ws05Card = page.locator(".ws-dashboard-overlay .session-card").filter({ has: page.locator(".session-name", { hasText: /^ws05$/ }) }).first();
+      await ws05Card.locator('button[data-overlay-action="add"]').click();
+      await page.waitForFunction(() =>
+        document.querySelector(".ws-dashboard-overlay")?.dataset.open === "false"
+        && document.querySelectorAll('.ws-cell[data-ws-state="live"]').length === 3,
+      undefined, { timeout: 8000 });
+
+      // Workspaces tab: Active badge + Edit in workspace, then in-place switch to BetaOverlay.
+      await dashBtn.click();
+      await page.waitForFunction(() => document.querySelector(".ws-dashboard-overlay")?.dataset.open === "true");
+      await page.locator(".ws-dashboard-overlay .dashboard-navigation").getByRole("button", { name: "Workspaces", exact: true }).click();
+      const activeCard = page.locator('.ws-dashboard-overlay .workspace-panel__item[data-ws-active-in-overlay="true"]');
+      await activeCard.waitFor({ state: "visible", timeout: 5000 });
+      await activeCard.locator(".workspace-panel__edit-live").click();
+      await page.waitForFunction(() =>
+        document.querySelector(".ws-dashboard-overlay")?.dataset.open === "false"
+        && !!document.querySelector(".ws-editor:not([hidden])"),
+      undefined, { timeout: 5000 });
+      await page.locator(".ws-workspace-edit").click();
+      await page.waitForFunction(() => !document.querySelector(".ws-editor:not([hidden])"), undefined, { timeout: 5000 });
+
+      await dashBtn.click();
+      await page.waitForFunction(() => document.querySelector(".ws-dashboard-overlay")?.dataset.open === "true");
+      const betaLink = page.locator(".ws-dashboard-overlay .workspace-panel__open").filter({ hasText: "BetaOverlay" }).first();
+      await betaLink.click();
+      await page.waitForFunction(() =>
+        document.querySelector(".ws-dashboard-overlay")?.dataset.open === "false"
+        && document.querySelector('.ws-workspace-tab[data-ws-current="true"]')?.dataset.wsWorkspace === "BetaOverlay",
+      undefined, { timeout: 8000 });
+      assert.ok(page.url().includes("BetaOverlay"), `In-place switch must update URL to BetaOverlay (got ${page.url()})`);
+
+      assert.deepEqual(errors, [], `Workspace Dashboard overlay errors (${ENGINE}): ${JSON.stringify(errors)}`);
       await ctx.close();
     }
 

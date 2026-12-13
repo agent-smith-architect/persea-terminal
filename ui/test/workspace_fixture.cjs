@@ -842,6 +842,10 @@ function startWorkspaceFixture(ui, options = {}) {
       response.end(`${JSON.stringify(state.preferences)}\n`);
       return;
     }
+    if (url.pathname === "/api/clipboard/preferences") {
+      await snippets.preferences(request, response, url, `${request.socket.encrypted ? "https" : "http"}://${request.headers.host}`);
+      return;
+    }
     if (url.pathname === "/api/snippets" || url.pathname.startsWith("/api/snippets/")) {
       await snippets.handle(request, response, url, `${request.socket.encrypted ? "https" : "http"}://${request.headers.host}`);
       return;

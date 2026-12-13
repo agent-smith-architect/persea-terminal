@@ -20,7 +20,7 @@ import { installTapFeedback } from "./tap_feedback";
 import { boundedFetch, RequestTimeoutError } from "./bounded_fetch";
 import "./workspace_page.css";
 import { csrfTokenOrRefresh, refreshCSRFToken } from "./csrf_refresh";
-import { authorityFromDraftScope, filterSessionList, resolvablePanePath, resolveDraftScope, unifiedBlockedMessage, unifiedTerminalURL, type DashboardInventory, type DashboardSession, type HistoryChoice } from "./dashboard";
+import { authorityFromDraftScope, filterSessionList, resolvablePanePath, resolveDraftScope, unifiedBlockedMessage, unifiedTerminalURL, type DashboardInventory, type DashboardSession, type HistoryChoice, type WorkspaceSwitchOutcome } from "./dashboard";
 import { outputFreshness, type OutputFreshness } from "./session_switcher";
 import { ADOPTION_HISTORY_ROWS, readScrollbackRows, readTerminalScrollbackRows } from "./scrollback_preferences";
 import { clearTerminalFontContext, ephemeralFontContext, migrateTerminalFontContext, pruneWorkspaceFontContexts, scratchFontContext, workspaceFontContext } from "./terminal_font_preferences";
@@ -59,6 +59,7 @@ import { readDocumentCapabilities } from "./capabilities";
 import { UsageGaugeWidget } from "./usage_gauge";
 import { FilePreviewDrawer, type DrawerSide } from "./file_preview_drawer";
 import { QuickShellDrawer, type QuickShellPromotedEvent, type QuickShellStateChange } from "./quick_shell_drawer";
+import { WorkspaceDashboardOverlay } from "./workspace_dashboard_overlay";
 import { extractEphemeralTargetsFromInventory, type EphemeralTarget } from "./quick_shell_client";
 import type { FileLinkTarget } from "./terminal_links";
 
@@ -981,6 +982,9 @@ export class WorkspacePage {
   private switcherStatus?: HTMLElement;
   private switcherResetOrderBtn?: HTMLButtonElement;
   private headerEl?: HTMLElement;
+  private layoutHostEl?: HTMLElement;
+  private dashboardButton?: HTMLAnchorElement;
+  private dashboardOverlay?: WorkspaceDashboardOverlay;
   private srHeading?: HTMLElement;
   private workspaceStrip?: HTMLElement;
   private readonly workspaceTabNodes = new Map<string, HTMLAnchorElement>();
@@ -1117,7 +1121,10 @@ export class WorkspacePage {
     // here would let a browser privacy refusal abort the whole workspace before
     // the server/default fallback can render.
     this.preferences = options.preferences ?? new OperatorPreferencesService();
-    this.preferenceSub = this.preferences.subscribe((snap) => applyWorkspaceTheme(snap.preferences.theme));
+    this.preferenceSub = this.preferences.subscribe((snap) => {
+      applyWorkspaceTheme(snap.preferences.theme);
+      this.dashboardOverlay?.syncContext();
+    });
     // Preferences saved in another tab (the dashboard's Appearance card)
     // reach every pane of this workspace without a reload.
     this.stopWatchingPreferences = this.preferences.watchExternalChanges({ refetchOnForeground: true });
@@ -1612,6 +1619,7 @@ export class WorkspacePage {
     this.root.replaceChildren();
     this.root.classList.add("ws-document__root");
     const layoutHost = element("main", "ws-layout-host");
+    this.layoutHostEl = layoutHost;
     if ((this.record || this.scratchId) && this.options.workspaceAPI) {
       const displayTitle = this.record?.name ?? "Scratch workspace";
       this.win.document.title = `${displayTitle} · Persea Terminal`;
@@ -1639,6 +1647,7 @@ export class WorkspacePage {
       switcherTrigger.append(overflowBadge, chevron);
       switcherTrigger.addEventListener("click", (event) => {
         if (!event.isTrusted || this.torndown) return;
+        this.closeDashboardOverlay(false);
         this.setWorkspaceSwitcherOpen(!this.switcherOpen, true);
       });
       this.switcherTrigger = switcherTrigger;
@@ -1652,6 +1661,7 @@ export class WorkspacePage {
       edit.append(buildEditPencilSvg(), element("span", "ws-workspace-edit__label", "Edit"));
       edit.addEventListener("click", () => {
         if (this.saving) return;
+        this.closeDashboardOverlay(false);
         if (this.editing) this.finishEditing("implicit");
         else this.beginEditing();
       });
@@ -1663,6 +1673,7 @@ export class WorkspacePage {
       saveAs.setAttribute("aria-expanded", "false");
       saveAs.addEventListener("click", () => {
         if (this.saving) return;
+        this.closeDashboardOverlay(false);
         if (this.savingAs) this.cancelSavingAs();
         else this.beginSavingAs();
       });
@@ -1736,6 +1747,16 @@ export class WorkspacePage {
 
       const dashboard = element("a", "ws-workspace-dashboard", "Dashboard");
       dashboard.href = "/";
+      dashboard.setAttribute("aria-haspopup", "dialog");
+      dashboard.setAttribute("aria-expanded", "false");
+      dashboard.title = "Open Dashboard overlay (Alt+Shift+F6, then D · Cmd/Ctrl-click for full page)";
+      dashboard.addEventListener("click", (event) => {
+        if (!event.isTrusted || this.torndown) return;
+        if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+        event.preventDefault();
+        this.toggleDashboardOverlay();
+      });
+      this.dashboardButton = dashboard;
       const trailing: HTMLElement[] = [saveLayout, undoLayout, revertLayout, saveSwitch, zoom];
       const quickShellBtn = element("button", "ws-workspace-quick-shell");
       quickShellBtn.type = "button";
@@ -1750,7 +1771,7 @@ export class WorkspacePage {
       quickShellBtn.setAttribute("aria-label", "Open quick shell");
       quickShellBtn.title = "Open ephemeral quick shell (Alt+Shift+F6, then T)";
       quickShellBtn.hidden = this.quickShellTargets.length === 0;
-      quickShellBtn.addEventListener("click", () => { void this.toggleQuickShell(); });
+      quickShellBtn.addEventListener("click", () => { this.closeDashboardOverlay(false); void this.toggleQuickShell(); });
       this.quickShellButton = quickShellBtn;
       this.quickShellDot = quickShellDot;
       this.quickShellCount = quickShellCount;
@@ -1760,7 +1781,7 @@ export class WorkspacePage {
         filesBtn.type = "button";
         filesBtn.setAttribute("aria-pressed", String(this.fileDrawer?.isOpen === true));
         filesBtn.title = "Open file browser drawer";
-        filesBtn.addEventListener("click", () => this.toggleFileDrawer());
+        filesBtn.addEventListener("click", () => { this.closeDashboardOverlay(false); this.toggleFileDrawer(); });
         this.filesButton = filesBtn;
         trailing.push(filesBtn);
       }
@@ -2089,7 +2110,8 @@ export class WorkspacePage {
     if (typeof event.getModifierState === "function" && event.getModifierState("AltGraph")) return;
     if (this.panes.size <= 1 && this.view?.zoomedKey() === undefined && !this.switcherTrigger) return;
     if (this.usageGauge?.isOpen()) return;
-    if (this.win.document.querySelector("dialog[open], .persea-unified-view-popover:not([hidden]), .persea-unified-identity__details:not([hidden]), .persea-unified-sheet:not([hidden])")) return;
+    if (this.dashboardOverlay?.isOpen) return;
+    if (this.win.document.querySelector("dialog[open], .ws-dashboard-overlay:popover-open, .ws-dashboard-overlay[data-open=\"true\"], .persea-unified-view-popover:not([hidden]), .persea-unified-identity__details:not([hidden]), .persea-unified-sheet:not([hidden])")) return;
     const target = event.target;
     if (target instanceof HTMLElement) {
       const isXtermInput = target.classList.contains("xterm-helper-textarea");
@@ -2145,6 +2167,11 @@ export class WorkspacePage {
     if ((event.key === "t" || event.key === "T") && this.quickShellTargets.length > 0) {
       event.preventDefault();
       void this.toggleQuickShellFromShortcut();
+      return;
+    }
+    if ((event.key === "d" || event.key === "D") && this.dashboardButton) {
+      event.preventDefault();
+      this.toggleDashboardOverlay();
       return;
     }
     if (event.key === "Escape") {
@@ -2234,6 +2261,14 @@ export class WorkspacePage {
       this.pickerOverlayOpen = false;
       this.syncPanePickerVisibility();
       void this.toggleQuickShellFromShortcut();
+      return;
+    }
+    if ((event.key === "d" || event.key === "D") && this.dashboardButton) {
+      event.preventDefault();
+      event.stopPropagation();
+      this.pickerOverlayOpen = false;
+      this.syncPanePickerVisibility();
+      this.toggleDashboardOverlay();
       return;
     }
     if (event.key === "Escape") {
@@ -2617,13 +2652,14 @@ export class WorkspacePage {
     return scopes;
   }
 
-  private focusSiblingByScope(incarnationKey: string): void {
+  private focusSiblingByScope(incarnationKey: string): boolean {
     for (const pane of this.panes.values()) {
       if (pane.identity?.incarnationKey === incarnationKey) {
         this.activatePaneFromHeader(pane.cell.key);
-        return;
+        return true;
       }
     }
+    return false;
   }
 
   private updateWorkspaceLocation(name: string, mode: "push" | "replace"): void {
@@ -2862,6 +2898,7 @@ export class WorkspacePage {
           if (!event.isTrusted || this.torndown) { event.preventDefault(); return; }
           if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0) return;
           event.preventDefault();
+          this.closeDashboardOverlay(false);
           const currentTarget = this.workspacesList.find((candidate) => candidate.workspaceId === workspaceId)
             ?? (this.record?.workspaceId === workspaceId ? this.record : undefined);
           if (!currentTarget) return;
@@ -3615,21 +3652,23 @@ export class WorkspacePage {
   // delta catch-up, departing desktop saved-workspace panes suspend cleanly
   // (releasing server control leases immediately), cold leaves attach
   // concurrently, and api.list() reconciles in the background.
-  async switchToWorkspace(target: WorkspaceRecord): Promise<void> {
-    if (this.torndown || this.saving || !this.opened || !this.view || !this.options.workspaceAPI) return;
+  async switchToWorkspace(target: WorkspaceRecord, options?: Readonly<{ fromOverlay?: boolean }>): Promise<WorkspaceSwitchOutcome> {
+    if (this.torndown || this.saving || !this.opened || !this.view || !this.options.workspaceAPI) return "blocked";
     // If the departing workspace's save queue is in conflict, keep the operator
     // here and surface the conflict row so one click resolves it instead of
     // leaving a silent background conflict.
     if (this.record && target.workspaceId !== this.record.workspaceId && this.saveQueues.get(this.record.workspaceId)?.isConflict()) {
-      this.setWorkspaceSwitcherOpen(false);
-      if (!this.editing) this.beginEditing();
-      this.focusConflictControl();
-      return;
+      if (!options?.fromOverlay) {
+        this.setWorkspaceSwitcherOpen(false);
+        if (!this.editing) this.beginEditing();
+        this.focusConflictControl();
+      }
+      return "conflict";
     }
     if (this.editing) this.finishEditing("implicit");
     if (this.savingAs) this.cancelSavingAs();
     this.setWorkspaceSwitcherOpen(false);
-    if (this.record && target.workspaceId === this.record.workspaceId) return;
+    if (this.record && target.workspaceId === this.record.workspaceId) return "current";
 
     // Pick the destination record safely: if a save queue for the destination
     // still has unacknowledged local edits (in-flight/retrying/conflict/failed),
@@ -3660,7 +3699,7 @@ export class WorkspacePage {
     const verdict = validateWorkspaceTree(destTree);
     if (!verdict.ok) {
       this.setHeaderNotice(workspaceRefusalMessage(verdict.refusal));
-      return;
+      return "blocked";
     }
 
     const navGen = ++this.navigationGeneration;
@@ -3866,10 +3905,11 @@ export class WorkspacePage {
     this.applyFocusMarks();
     this.renderWorkspaceStrip();
     this.renderPanePicker();
-    if (this.designated && !this.fileDrawer?.containsFocus() && !this.quickShellDrawer?.containsFocus()) {
+    if (this.designated && !this.fileDrawer?.containsFocus() && !this.quickShellDrawer?.containsFocus() && !this.dashboardOverlay?.isOpen) {
       const designatedPane = this.panes.get(this.designated);
       this.focusPane(this.designated, !coarse && Boolean(designatedPane?.live));
     }
+    this.dashboardOverlay?.syncContext();
 
     // Phase 4: Attach cold leaves concurrently and reconcile workspace list in
     // the background without blocking the visual switch.
@@ -3923,9 +3963,11 @@ export class WorkspacePage {
     }).catch(() => { /* keep cached workspace list on transient failure */ });
 
     await Promise.all([attachWork, listReconcile]);
-    if (this.torndown || navGen !== this.navigationGeneration) return;
+    if (this.torndown || navGen !== this.navigationGeneration) return "switched";
     this.renderWorkspaceStrip();
     this.renderPanePicker();
+    this.dashboardOverlay?.syncContext();
+    return "switched";
   }
 
   // Starts a new tab-scoped #scratch=<id> workspace from the active pane
@@ -5155,6 +5197,10 @@ export class WorkspacePage {
   private renderHeaderSaveState(): void {
     const el = this.headerSaveState;
     if (!el) return;
+    const prevKey = this.headerSaveStateKey;
+    const syncOverlay = (): void => {
+      if (this.headerSaveStateKey !== prevKey) this.dashboardOverlay?.syncContext();
+    };
     const record = this.record;
     if (this.editing || this.isScratch() || !record) {
       if (this.headerSaveStateKey !== "hidden") {
@@ -5162,6 +5208,7 @@ export class WorkspacePage {
         el.hidden = true;
         el.replaceChildren();
         delete el.dataset.wsSaveTone;
+        syncOverlay();
       }
       return;
     }
@@ -5172,6 +5219,7 @@ export class WorkspacePage {
         el.hidden = true;
         el.replaceChildren();
         delete el.dataset.wsSaveTone;
+        syncOverlay();
       }
       return;
     }
@@ -5193,18 +5241,21 @@ export class WorkspacePage {
       el.hidden = true;
       el.replaceChildren();
       delete el.dataset.wsSaveTone;
+      syncOverlay();
       return;
     }
     if (effectiveKind === "pending" || effectiveKind === "saving") {
       el.hidden = false;
       el.dataset.wsSaveTone = "muted";
       el.replaceChildren(this.win.document.createTextNode("Saving…"));
+      syncOverlay();
       return;
     }
     if (effectiveKind === "saved") {
       el.hidden = false;
       el.dataset.wsSaveTone = "ok";
       el.replaceChildren(this.win.document.createTextNode("✓ Saved"));
+      syncOverlay();
       return;
     }
     if (effectiveKind === "retrying") {
@@ -7305,6 +7356,98 @@ export class WorkspacePage {
     return this.fileDrawer;
   }
 
+  private activePaneForSplit(): PaneRuntime | undefined {
+    return (this.designated ? this.panes.get(this.designated) : undefined)
+      ?? this.panes.values().next().value;
+  }
+
+  private ensureDashboardOverlay(): WorkspaceDashboardOverlay | undefined {
+    if (this.torndown || !this.options.workspaceAPI) return undefined;
+    if (!this.dashboardOverlay) {
+      this.dashboardOverlay = new WorkspaceDashboardOverlay({
+        win: this.win,
+        styleNonce: this.options.styleNonce,
+        headerEl: () => this.headerEl,
+        inertTarget: () => this.layoutHostEl,
+        workspaceAPI: this.options.workspaceAPI,
+        preferences: this.preferences,
+        snippets: this.snippets,
+        readInventory: async (force = false) => {
+          const latest = this.inventory.latest();
+          if (!force && latest && this.inventory.latestAgeMs() < 55_000) {
+            return latest.inventory;
+          }
+          const snap = await this.inventory.snapshot(undefined, force ? (latest?.generation ?? 0) : -1);
+          return snap.inventory;
+        },
+        activeWorkspaceId: () => this.isScratch() ? undefined : this.record?.workspaceId,
+        activeWorkspaceName: () => this.isScratch() ? "Scratch workspace" : (this.record?.name ?? this.workspaceName),
+        activeWorkspaceSaveLabel: () => {
+          if (this.headerSaveState && !this.headerSaveState.hidden) {
+            const text = (this.headerSaveState.textContent ?? "").trim();
+            if (text) return text;
+          }
+          const queue = this.record ? this.saveQueues.get(this.record.workspaceId) : undefined;
+          if (queue?.isConflict()) return "Save conflict";
+          if (queue?.hasPendingChanges()) return "Saving…";
+          return undefined;
+        },
+        activeSessionScopes: () => {
+          const scopes = new Set<string>();
+          for (const pane of this.panes.values()) {
+            if (pane.identity?.incarnationKey) scopes.add(pane.identity.incarnationKey);
+          }
+          return scopes;
+        },
+        canAddSessionPane: (session: DashboardSession) => {
+          const targetPane = this.activePaneForSplit();
+          return targetPane ? this.canSplitPaneWithSession(targetPane, session, "row") : false;
+        },
+        onOpenWorkspace: (record: WorkspaceRecord) => this.switchToWorkspace(record, { fromOverlay: true }),
+        onEditActiveWorkspace: () => {
+          if (!this.saving && !this.isScratch() && !this.editing) this.beginEditing();
+        },
+        onFocusActiveSession: (session: DashboardSession) => this.focusSiblingByScope(session.draftScope),
+        onAddSessionPane: (session: DashboardSession) => {
+          const targetPane = this.activePaneForSplit();
+          if (!targetPane || !this.canSplitPaneWithSession(targetPane, session, "row")) return false;
+          this.splitPaneWithSession(targetPane, session, "row");
+          return true;
+        },
+        onWorkspacesMutated: (records: readonly WorkspaceRecord[]) => {
+          if (this.torndown) return;
+          this.workspacesList = [...records];
+          this.renderWorkspaceStrip();
+          if (this.switcherOpen) this.renderWorkspaceSwitcherList();
+        },
+        onStateChange: (open: boolean) => {
+          this.dashboardButton?.setAttribute("aria-expanded", String(open));
+        },
+        onRestoreFocus: () => {
+          this.dashboardButton?.focus({ preventScroll: true });
+        },
+      });
+    }
+    return this.dashboardOverlay;
+  }
+
+  private toggleDashboardOverlay(): void {
+    if (this.torndown) return;
+    if (this.dashboardOverlay?.isOpen) {
+      this.dashboardOverlay.close("toggle");
+      return;
+    }
+    this.setWorkspaceSwitcherOpen(false);
+    const overlay = this.ensureDashboardOverlay();
+    overlay?.open();
+  }
+
+  private closeDashboardOverlay(restoreFocus = false): void {
+    if (this.dashboardOverlay?.isOpen) {
+      this.dashboardOverlay.close("close", restoreFocus);
+    }
+  }
+
   private toggleFileDrawer(): void {
     const drawer = this.ensureFileDrawer();
     if (!drawer) return;
@@ -7416,6 +7559,10 @@ export class WorkspacePage {
     this.disposeTap = undefined;
     this.usageGauge?.dispose();
     this.usageGauge = undefined;
+    this.dashboardOverlay?.dispose();
+    this.dashboardOverlay = undefined;
+    this.dashboardButton = undefined;
+    this.layoutHostEl = undefined;
     this.fileDrawer?.dispose();
     this.fileDrawer = undefined;
     this.filesButton = undefined;
