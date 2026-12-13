@@ -249,6 +249,92 @@ async function main() {
     await page.waitForFunction(() => document.querySelector(".persea-notes__status")?.textContent === "Saved");
     assert.equal(await editor.inputValue(), "hello world more", "post-keepalive edit must not duplicate text");
 
+    // 7d. Notes Image Attach & Preview: attach PNG via hidden file input, verify
+    //     deterministic `![image](assets/<32hex>.png)` inserted immediately,
+    //     Preview renders `<img class="persea-md-img" src="/api/notes/asset?...">`
+    //     with zero CSP errors, click toggles fit/full zoom, second identical attach
+    //     deduplicates cleanly, and Send -> Insert text rewrites assets/ to absolute path!
+    {
+      const tinyPng = Buffer.from(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+        "base64",
+      );
+      await page.click(".persea-notes__new");
+      await page.setInputFiles(".persea-notes__file-input", {
+        name: "screenshot.png",
+        mimeType: "image/png",
+        buffer: tinyPng,
+      });
+      await page.waitForFunction(() => (document.querySelector(".persea-notes__status")?.textContent || "").includes("Image attached"));
+      const mdWithImg = await editor.inputValue();
+      const relMatch = mdWithImg.match(/!\[image\]\((assets\/[0-9a-f]{32}\.png)\)/);
+      assert.ok(relMatch, `expected deterministic Markdown image link, got: ${mdWithImg}`);
+
+      // Preview renders `<img class="persea-md-img">` with naturalWidth > 0 & click zoom toggle.
+      await page.click(".persea-notes__preview-toggle");
+      await page.waitForSelector(".persea-notes__preview .persea-md-img");
+      const imgCheck = await page.evaluate(async () => {
+        const img = document.querySelector(".persea-notes__preview .persea-md-img");
+        if (img && !img.complete) {
+          await new Promise((res) => { img.onload = res; img.onerror = res; });
+        }
+        return {
+          src: img?.getAttribute("src") || "",
+          complete: Boolean(img?.complete),
+          w: img?.naturalWidth || 0,
+          h: img?.naturalHeight || 0,
+        };
+      });
+      assert.ok(imgCheck.src.startsWith("/api/notes/asset?realm=local&name="), `unexpected img src: ${imgCheck.src}`);
+      assert.equal(imgCheck.complete && imgCheck.w === 1 && imgCheck.h === 1, true, `image failed to load: ${JSON.stringify(imgCheck)}`);
+      await page.click(".persea-notes__preview .persea-md-img");
+      assert.equal(await page.getAttribute(".persea-notes__preview .persea-md-img", "data-zoom"), "full");
+      await page.click(".persea-notes__preview .persea-md-img");
+      assert.equal(await page.getAttribute(".persea-notes__preview .persea-md-img", "data-zoom"), "");
+      await page.click(".persea-notes__preview-toggle");
+
+      // Send -> Insert text into Composer rewrites relative assets/ to absolute notes_dir path!
+      await page.click(".persea-notes__send");
+      await page.click('.persea-notes__send-popover button:has-text("Insert text into Composer")');
+      await page.waitForFunction((assetRel) => {
+        const val = document.querySelector(".ws-cell .attachment-page__composer textarea")?.value || "";
+        return val.includes(`/var/lib/persea-terminal-notes/local/${assetRel}`);
+      }, relMatch[1]);
+
+      // 7e. Regression (P1 #2): attach 3 images, close drawer immediately, focus terminal ->
+      //     ZERO text is ever typed into the terminal, and reopening Notes shows all 3 links!
+      const png2 = Buffer.from(
+        "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAEklEQVR42mP8z8BQzwAEjDAGACdaAz/t0y5kAAAAAElFTkSuQmCC",
+        "base64",
+      );
+      const png3 = Buffer.from(
+        "iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAYAAAD0In+KAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
+        "base64",
+      );
+      await page.click(".persea-notes__new");
+      const composerBeforeClose = await page.inputValue(".ws-cell .attachment-page__composer textarea");
+      await page.setInputFiles(".persea-notes__file-input", [
+        { name: "one.png", mimeType: "image/png", buffer: tinyPng },
+        { name: "two.png", mimeType: "image/png", buffer: png2 },
+        { name: "three.png", mimeType: "image/png", buffer: png3 },
+      ]);
+      // Close drawer immediately and focus Composer textarea to simulate user typing in terminal/composer!
+      await page.click(".persea-notes__close");
+      await page.locator(".ws-cell .attachment-page__composer textarea").first().focus();
+      await page.waitForTimeout(300);
+      assert.equal(
+        await page.inputValue(".ws-cell .attachment-page__composer textarea"),
+        composerBeforeClose,
+        "delayed image insert must NEVER leak text into a focused terminal/composer textarea",
+      );
+      await page.click(".ws-workspace-notes");
+      await page.waitForSelector('.persea-notes-drawer[data-open="true"]');
+      await page.waitForFunction(() => {
+        const val = document.querySelector(".persea-notes__editor")?.value || "";
+        return (val.match(/!\[image\]\(assets\/[0-9a-f]{32}\.png\)/g) || []).length === 3;
+      });
+    }
+
     // 8. Editor typography controls (Mono <-> Prose, A+, Wrap) update cleanly via nonced stylesheet.
     await page.click(".persea-notes__overflow");
     await page.click('.persea-notes__overflow-popover button:has-text("Prose")');

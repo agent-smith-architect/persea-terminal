@@ -1,10 +1,19 @@
-import { boundedFetch } from "./bounded_fetch";
+import { boundedFetch, boundedTransfer } from "./bounded_fetch";
 import { csrfToken, csrfTokenOrRefresh, refreshCSRFToken } from "./csrf_refresh";
 
 export const NOTE_MAX_BYTES = 1 << 20; // 1 MiB
 export const NOTE_KEEPALIVE_MAX_BYTES = 60 * 1024; // 60 KiB browser keepalive ceiling
 export const NOTE_INSERT_TEXT_MAX_BYTES = 256 * 1024; // 256 KiB cap for Composer text insert
 export const NOTE_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,79}\.md$/;
+export const NOTE_ASSET_NAME_RE = /^[0-9a-f]{32}\.(?:png|jpg|gif|webp)$/;
+export const NOTE_ASSET_REL_RE = /^assets\/([0-9a-f]{32}\.(?:png|jpg|gif|webp))$/;
+
+export const ALLOWED_NOTE_IMAGE_MIMES: ReadonlyMap<string, string> = new Map([
+  ["image/png", ".png"],
+  ["image/jpeg", ".jpg"],
+  ["image/gif", ".gif"],
+  ["image/webp", ".webp"],
+]);
 
 export type NoteSummary = Readonly<{
   name: string;
@@ -356,4 +365,160 @@ export async function mutateNote(
     ...(data.previous_title !== undefined ? { previousTitle: data.previous_title } : {}),
     ...(data.document ? { doc: data.document } : {}),
   });
+}
+
+// --- Content-addressed Notes image assets ---
+
+export type NoteAssetInfo = Readonly<{
+  name: string;
+  rel_path: string;
+  path: string;
+  mime: string;
+  size: number;
+  deduplicated?: boolean;
+}>;
+
+export type NoteAssetUploadResult =
+  | Readonly<{ status: "ok"; asset: NoteAssetInfo }>
+  | Readonly<{ status: "error"; code: string; message: string }>;
+
+/**
+ * Sniffs raw image magic bytes against the strict raster allowlist
+ * (PNG, JPEG, GIF, WebP) matching the broker's `sniffImage()`.
+ */
+export function sniffImageBytes(bytes: Uint8Array): Readonly<{ ext: string; mime: string }> | undefined {
+  if (bytes.length < 12) return undefined;
+  // PNG: 89 50 4E 47 0D 0A 1A 0A
+  if (
+    bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47
+    && bytes[4] === 0x0d && bytes[5] === 0x0a && bytes[6] === 0x1a && bytes[7] === 0x0a
+  ) {
+    return Object.freeze({ ext: ".png", mime: "image/png" });
+  }
+  // JPEG: FF D8 FF
+  if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
+    return Object.freeze({ ext: ".jpg", mime: "image/jpeg" });
+  }
+  // GIF87a or GIF89a
+  if (
+    bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x38
+    && (bytes[4] === 0x37 || bytes[4] === 0x39) && bytes[5] === 0x61
+  ) {
+    return Object.freeze({ ext: ".gif", mime: "image/gif" });
+  }
+  // RIFF....WEBP
+  if (
+    bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46
+    && bytes[8] === 0x57 && bytes[9] === 0x45 && bytes[10] === 0x42 && bytes[11] === 0x50
+  ) {
+    return Object.freeze({ ext: ".webp", mime: "image/webp" });
+  }
+  return undefined;
+}
+
+/**
+ * Computes the deterministic broker asset filename (`<sha256[:32]><ext>`)
+ * client-side in a few milliseconds so the Markdown link can be inserted at
+ * the exact caret immediately without waiting on network upload latency.
+ */
+export async function computeNoteAssetName(
+  bytes: Uint8Array,
+): Promise<Readonly<{ name: string; relPath: string; mime: string }> | undefined> {
+  const sniffed = sniffImageBytes(bytes);
+  if (!sniffed) return undefined;
+  if (typeof crypto === "undefined" || !crypto.subtle || typeof crypto.subtle.digest !== "function") {
+    return undefined;
+  }
+  try {
+    const copy = new Uint8Array(bytes.byteLength);
+    copy.set(bytes);
+    const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", copy.buffer));
+    let hex = "";
+    for (let i = 0; i < 16; i++) {
+      hex += digest[i]!.toString(16).padStart(2, "0");
+    }
+    const name = `${hex}${sniffed.ext}`;
+    return Object.freeze({ name, relPath: `assets/${name}`, mime: sniffed.mime });
+  } catch {
+    return undefined;
+  }
+}
+
+export function buildNoteAssetUrl(realm: string, assetName: string): string | undefined {
+  if (!realm || !NOTE_ASSET_NAME_RE.test(assetName)) return undefined;
+  const params = new URLSearchParams({ realm, name: assetName });
+  return `/api/notes/asset?${params.toString()}`;
+}
+
+/**
+ * Rewrites relative `assets/<32hex>.<ext>` Markdown links to absolute
+ * `<notesDir>/assets/<32hex>.<ext>` paths when sending Note text to a terminal
+ * Composer so agents running in arbitrary working directories can open them.
+ */
+export function rewriteNoteAssetLinksToAbsolute(markdown: string, notesDir: string): string {
+  const trimmed = notesDir.replace(/\/+$/, "");
+  if (!trimmed || !trimmed.startsWith("/")) return markdown;
+  return markdown.replace(
+    /(\]\()assets\/([0-9a-f]{32}\.(?:png|jpg|gif|webp))(\))/g,
+    `$1${trimmed}/assets/$2$3`,
+  );
+}
+
+export async function uploadNoteAsset(
+  realm: string,
+  payload: Blob | Uint8Array,
+  mime: string,
+  opts?: NotesFetchOptions,
+): Promise<NoteAssetUploadResult> {
+  const fetcher = opts?.fetch ?? boundedTransfer;
+  const url = `/api/notes/assets?${new URLSearchParams({ realm }).toString()}`;
+  let body: Blob;
+  if (payload instanceof Blob) {
+    body = payload;
+  } else {
+    const blobCopy = new Uint8Array(payload.byteLength);
+    blobCopy.set(payload);
+    body = new Blob([blobCopy.buffer], { type: mime });
+  }
+  const run = async (token: string | undefined): Promise<Response> => {
+    const headers: Record<string, string> = { "Content-Type": mime };
+    if (token) headers["X-Persea-CSRF"] = token;
+    return fetcher(url, {
+      method: "POST",
+      credentials: "same-origin",
+      headers,
+      body,
+      ...(opts?.signal ? { signal: opts.signal } : {}),
+    });
+  };
+  let token = await csrfTokenOrRefresh(opts?.signal, fetcher);
+  let resp = await run(token);
+  if (resp.status === 403) {
+    token = await refreshCSRFToken(opts?.signal, fetcher);
+    if (token) resp = await run(token);
+  }
+  if (!resp.ok) {
+    if (resp.status === 413) {
+      return Object.freeze({ status: "error", code: "too_large", message: "Image exceeds upload size limit" });
+    }
+    if (resp.status === 415) {
+      return Object.freeze({ status: "error", code: "unsupported", message: "Unsupported or oversized-dimension image" });
+    }
+    if (resp.status === 429) {
+      return Object.freeze({ status: "error", code: "rate_limited", message: "Too many concurrent uploads" });
+    }
+    if (resp.status === 507) {
+      return Object.freeze({ status: "error", code: "note_quota", message: "Note image storage limit reached" });
+    }
+    if (resp.status === 404) {
+      return Object.freeze({ status: "error", code: "disabled", message: "Note image uploads are disabled" });
+    }
+    const err = await readErrorPayload(resp);
+    return Object.freeze({ status: "error", code: err.code, message: err.message });
+  }
+  const data = (await resp.json()) as NoteAssetInfo;
+  if (!data || !NOTE_ASSET_NAME_RE.test(data.name)) {
+    return Object.freeze({ status: "error", code: "invalid", message: "Invalid image upload response" });
+  }
+  return Object.freeze({ status: "ok", asset: Object.freeze(data) });
 }

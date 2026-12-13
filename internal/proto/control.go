@@ -628,6 +628,22 @@ func DecodeClientControl(payload []byte) (Control, error) {
 		}
 	case ControlNoteMutateEnd:
 	case ControlNoteDone:
+	case ControlNoteAssetPut:
+		allowed["media_type"], allowed["bytes"] = true, true
+		if c.MediaType == "" || c.Bytes <= 0 || c.Bytes > MaxImage {
+			return Control{}, fmt.Errorf("invalid note_asset_put")
+		}
+	case ControlNoteAssetGet:
+		allowed["name"] = true
+		if !ValidNoteAssetName(c.Name) {
+			return Control{}, fmt.Errorf("invalid note_asset_get")
+		}
+	case ControlNoteAssetMeta:
+		allowed["media_type"], allowed["total_bytes"] = true, true
+		if c.MediaType == "" || c.TotalBytes <= 0 || c.TotalBytes > MaxImage {
+			return Control{}, fmt.Errorf("invalid note_asset_meta")
+		}
+	case ControlNoteAssetDone:
 	case ControlEphemeralCreate:
 		allowed["server_label"], allowed["source_authority"], allowed["cols"], allowed["rows"], allowed["workspace_scope"] = true, true, true, true, true
 		if c.ServerLabel == "" {

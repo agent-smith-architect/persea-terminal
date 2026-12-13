@@ -170,6 +170,7 @@ type Server struct {
 	maxUploadConcurrent     int
 	upgrader                websocket.Upgrader
 	limiter                 operatorLimiter
+	noteAssetLimiter        operatorLimiter
 	previews                *previewStore
 	assets                  assetVersions
 }
@@ -598,6 +599,8 @@ func (s *Server) handler() http.Handler {
 	mux.HandleFunc("GET /api/notes/doc", s.getNoteDoc)
 	mux.HandleFunc("PUT /api/notes/doc", s.putNoteDoc)
 	mux.HandleFunc("POST /api/notes/mutate", s.mutateNote)
+	mux.HandleFunc("POST /api/notes/assets", s.putNoteAsset)
+	mux.HandleFunc("GET /api/notes/asset", s.getNoteAsset)
 	mux.HandleFunc("GET /api/keyboard-preferences", s.getKeyboardPreferences)
 	mux.HandleFunc("PUT /api/keyboard-preferences", s.putKeyboardPreferences)
 	mux.HandleFunc("GET /api/dashboard-preferences", s.dashboardPreferencesAPI)
@@ -677,6 +680,10 @@ func (s *Server) index(w http.ResponseWriter, r *http.Request) {
 	if noteRealms := s.noteRealms(); len(noteRealms) > 0 {
 		metaTag := []byte(`<meta name="persea-note-realms" content="` + html.EscapeString(strings.Join(noteRealms, ",")) + `">`)
 		body = bytes.Replace(body, []byte("</head>"), append(metaTag, []byte("</head>")...), 1)
+		if s.cfg.ImageUploadMaxBytes > 0 {
+			maxTag := []byte(`<meta name="persea-note-image-max-bytes" content="` + strconv.Itoa(s.cfg.ImageUploadMaxBytes) + `">`)
+			body = bytes.Replace(body, []byte("</head>"), append(maxTag, []byte("</head>")...), 1)
+		}
 	}
 	if len(s.cfg.Realms) > 0 {
 		metaTag := []byte(`<meta name="persea-ephemeral-api" content="1">`)

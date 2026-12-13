@@ -58,6 +58,7 @@ type noteStore struct {
 	realm     string
 	dir       string
 	trashDir  string
+	assetsDir string
 	mu        sync.Mutex
 	lastPrune time.Time
 	now       func() time.Time
@@ -94,11 +95,16 @@ func newNoteStore(realm, dir string, fb *fileBrowser) (*noteStore, error) {
 	if err := ensurePrivateSubdir(trashDir, uid); err != nil {
 		return nil, fmt.Errorf("notes trash directory: %w", err)
 	}
+	assetsDir := filepath.Join(dir, noteAssetDirName)
+	if err := ensurePrivateSubdir(assetsDir, uid); err != nil {
+		return nil, fmt.Errorf("notes assets directory: %w", err)
+	}
 	ns := &noteStore{
-		realm:    realm,
-		dir:      dir,
-		trashDir: trashDir,
-		now:      time.Now,
+		realm:     realm,
+		dir:       dir,
+		trashDir:  trashDir,
+		assetsDir: assetsDir,
+		now:       time.Now,
 	}
 	ns.maybePruneLocked()
 	return ns, nil
@@ -336,8 +342,8 @@ func (ns *noteStore) maybePruneLocked() {
 	}
 	ns.lastPrune = now
 
-	// Remove orphaned .tmp-* files older than 1h in both notes dir and .trash.
-	for _, d := range []string{ns.dir, ns.trashDir} {
+	// Remove orphaned .tmp-* files older than 1h in notes dir, .trash, and assets.
+	for _, d := range []string{ns.dir, ns.trashDir, ns.assetsDir} {
 		entries, err := os.ReadDir(d)
 		if err != nil {
 			continue
@@ -386,6 +392,7 @@ func (ns *noteStore) maybePruneLocked() {
 			_ = os.Remove(metaPath)
 		}
 	}
+	ns.pruneOrphanAssetsLocked(now)
 }
 
 func (ns *noteStore) isReservedByRecentTrashLocked(name string) bool {

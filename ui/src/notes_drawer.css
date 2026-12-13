@@ -588,6 +588,28 @@ body[data-persea-theme="rose-pine-dawn"] .persea-notes-drawer {
   flex: 0 0 auto;
 }
 
+.persea-notes[data-drop-active="true"] {
+  outline: 2px dashed var(--notes-accent);
+  outline-offset: -3px;
+}
+
+.persea-notes__preview .persea-md-img {
+  display: block;
+  max-width: 100%;
+  min-height: 48px;
+  height: auto;
+  margin: 0.65em 0;
+  border-radius: 6px;
+  border: 1px solid var(--notes-border);
+  background: var(--notes-surface);
+  cursor: zoom-in;
+}
+
+.persea-notes__preview .persea-md-img[data-zoom="full"] {
+  max-width: none;
+  cursor: zoom-out;
+}
+
 /* Mobile / coarse pointer touch targets (44px standard) & 16px input floor */
 @media (pointer: coarse), (max-width: 719px) {
   .persea-notes__header {

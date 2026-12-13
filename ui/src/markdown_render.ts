@@ -5,6 +5,8 @@ export type MarkdownRenderOptions = Readonly<{
   doc?: Document;
   /** Optional handler invoked when clicking a relative file link inside Markdown. */
   onRelativeLink?: (href: string) => void;
+  /** Optional strict image URL resolver (must return a same-origin `/` path or undefined). */
+  resolveImageSrc?: (rawSrc: string) => string | undefined;
   /** Internal 1-based source line offset for nested block rendering (e.g. blockquotes). */
   lineOffset?: number;
 }>;
@@ -96,7 +98,7 @@ export function renderSafeMarkdown(
       const tag = `h${Math.min(6, Math.max(1, level))}` as "h1" | "h2" | "h3" | "h4" | "h5" | "h6";
       const h = doc.createElement(tag);
       markSourceLines(h, lineOffset + i + 1, lineOffset + i + 1);
-      appendInline(h, headingMatch[2]!, doc, opts.onRelativeLink);
+      appendInline(h, headingMatch[2]!, doc, opts.onRelativeLink, opts.resolveImageSrc);
       frag.append(h);
       i++;
       continue;
@@ -129,7 +131,7 @@ export function renderSafeMarkdown(
       markSourceLines(headRow, tableStart, tableStart);
       for (const cellText of splitTableRow(line)) {
         const th = doc.createElement("th");
-        appendInline(th, cellText, doc, opts.onRelativeLink);
+        appendInline(th, cellText, doc, opts.onRelativeLink, opts.resolveImageSrc);
         headRow.append(th);
       }
       thead.append(headRow);
@@ -141,7 +143,7 @@ export function renderSafeMarkdown(
         markSourceLines(tr, lineOffset + i + 1, lineOffset + i + 1);
         for (const cellText of splitTableRow(lines[i]!)) {
           const td = doc.createElement("td");
-          appendInline(td, cellText, doc, opts.onRelativeLink);
+          appendInline(td, cellText, doc, opts.onRelativeLink, opts.resolveImageSrc);
           tr.append(td);
         }
         tbody.append(tr);
@@ -158,7 +160,7 @@ export function renderSafeMarkdown(
       while (i < lines.length && /^ {0,3}[-*+]\s+/.test(lines[i]!)) {
         const li = doc.createElement("li");
         markSourceLines(li, lineOffset + i + 1, lineOffset + i + 1);
-        appendInline(li, lines[i]!.replace(/^ {0,3}[-*+]\s+/, ""), doc, opts.onRelativeLink);
+        appendInline(li, lines[i]!.replace(/^ {0,3}[-*+]\s+/, ""), doc, opts.onRelativeLink, opts.resolveImageSrc);
         ul.append(li);
         i++;
       }
@@ -172,7 +174,7 @@ export function renderSafeMarkdown(
       while (i < lines.length && /^ {0,3}\d+[.)]\s+/.test(lines[i]!)) {
         const li = doc.createElement("li");
         markSourceLines(li, lineOffset + i + 1, lineOffset + i + 1);
-        appendInline(li, lines[i]!.replace(/^ {0,3}\d+[.)]\s+/, ""), doc, opts.onRelativeLink);
+        appendInline(li, lines[i]!.replace(/^ {0,3}\d+[.)]\s+/, ""), doc, opts.onRelativeLink, opts.resolveImageSrc);
         ol.append(li);
         i++;
       }
@@ -195,7 +197,7 @@ export function renderSafeMarkdown(
     const paraEnd = lineOffset + i;
     const p = doc.createElement("p");
     markSourceLines(p, paraStart, paraEnd);
-    appendInline(p, paraLines.join(" "), doc, opts.onRelativeLink);
+    appendInline(p, paraLines.join(" "), doc, opts.onRelativeLink, opts.resolveImageSrc);
     frag.append(p);
   }
 
@@ -216,13 +218,14 @@ function isSafeRelativeFileHref(href: string): boolean {
   return true;
 }
 
-const INLINE_TOKEN_RE = /(`[^`\n]+`|\[[^\]]+\]\([^)\s]+\)|\*\*[^*\n]+\*\*|__[^_\n]+__|(?<!\*)\*[^*\n]+\*(?!\*))/g;
+const INLINE_TOKEN_RE = /(`[^`\n]+`|!\[[^\]]*\]\([^)\s]+\)|\[[^\]]+\]\([^)\s]+\)|\*\*[^*\n]+\*\*|__[^_\n]+__|(?<!\*)\*[^*\n]+\*(?!\*))/g;
 
 function appendInline(
   parent: HTMLElement,
   text: string,
   doc: Document,
   onRelativeLink?: (href: string) => void,
+  resolveImageSrc?: (rawSrc: string) => string | undefined,
 ): void {
   INLINE_TOKEN_RE.lastIndex = 0;
   let last = 0;
@@ -236,6 +239,43 @@ function appendInline(
       const code = doc.createElement("code");
       code.textContent = token.slice(1, -1);
       parent.append(code);
+    } else if (token.startsWith("![")) {
+      const splitIdx = token.indexOf("](");
+      const alt = token.slice(2, splitIdx).trim();
+      const rawSrc = token.slice(splitIdx + 2, -1);
+      const resolved = resolveImageSrc?.(rawSrc);
+      if (resolved && resolved.startsWith("/") && !resolved.startsWith("//")) {
+        const img = doc.createElement("img");
+        img.className = "persea-md-img";
+        img.loading = "lazy";
+        img.decoding = "async";
+        img.alt = alt || "Image";
+        img.src = resolved;
+        parent.append(img);
+      } else {
+        // Fall back to safe link rendering (preserving README badge/image links in File Browser).
+        const safe = parseSafeHttpUrl(rawSrc);
+        if (safe) {
+          parent.append(doc.createTextNode("!"));
+          const a = doc.createElement("a");
+          a.href = safe;
+          a.target = "_blank";
+          a.rel = "noopener noreferrer";
+          a.textContent = alt || rawSrc;
+          parent.append(a);
+        } else if (onRelativeLink && isSafeRelativeFileHref(rawSrc)) {
+          parent.append(doc.createTextNode("!"));
+          const btn = doc.createElement("button");
+          btn.type = "button";
+          btn.className = "persea-md-rel-link";
+          btn.textContent = alt || rawSrc;
+          btn.title = rawSrc;
+          btn.addEventListener("click", () => onRelativeLink(rawSrc));
+          parent.append(btn);
+        } else {
+          parent.append(doc.createTextNode(token));
+        }
+      }
     } else if (token.startsWith("[")) {
       const splitIdx = token.indexOf("](");
       const label = token.slice(1, splitIdx);

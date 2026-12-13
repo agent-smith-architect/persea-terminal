@@ -1,10 +1,15 @@
 import {
+  buildNoteAssetUrl,
+  computeNoteAssetName,
   generateNoteFilename,
   NOTE_NAME_RE,
+  rewriteNoteAssetLinksToAbsolute,
+  sniffImageBytes,
   strictAppendOnlyMerge,
 } from "../src/notes_api";
 import {
   convertClipboardToMarkdown,
+  isSingleImageHtml,
   safeBlockFence,
   safeInlineCode,
   stripAnsiEscapes,
@@ -146,4 +151,44 @@ for (let i = 0; i < 20; i += 1) {
   assertMatch(name, NOTE_NAME_RE);
 }
 
-console.log("notes_paste & notes_api unit tests: PASS");
+// 12. Notes Image Paste helpers: magic-byte sniffing, Excel/Word table vs bare <img> detection,
+//     URL builder, absolute-path rewrite for Composer text insert, & WebCrypto deterministic naming
+{
+  const pngSig = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13]);
+  const jpgSig = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0, 16, 0x4a, 0x46, 0x49, 0x46, 0, 1]);
+  const gifSig = new Uint8Array([0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 1, 0, 1, 0, 0, 0]);
+  const webpSig = new Uint8Array([0x52, 0x49, 0x46, 0x46, 0x10, 0, 0, 0, 0x57, 0x45, 0x42, 0x50]);
+  const svgSig = new TextEncoder().encode("<svg xmlns='http://www.w3.org/2000/svg'></svg>");
+  assertDeepEqual(sniffImageBytes(pngSig), { ext: ".png", mime: "image/png" });
+  assertDeepEqual(sniffImageBytes(jpgSig), { ext: ".jpg", mime: "image/jpeg" });
+  assertDeepEqual(sniffImageBytes(gifSig), { ext: ".gif", mime: "image/gif" });
+  assertDeepEqual(sniffImageBytes(webpSig), { ext: ".webp", mime: "image/webp" });
+  assertEqual(sniffImageBytes(svgSig), undefined);
+
+  assertEqual(isSingleImageHtml('<img src="https://example.com/pic.png">'), true);
+  assertEqual(isSingleImageHtml('<html><body><!--StartFragment--><img src="a.png"><!--EndFragment--></body></html>'), true);
+  assertEqual(isSingleImageHtml("<table><tr><td>A</td><td>1</td></tr></table>"), false);
+  assertEqual(isSingleImageHtml("<p>Caption</p><img src='a.png'>"), false);
+  assertEqual(isSingleImageHtml(""), false);
+
+  const hash32 = "a".repeat(32);
+  assertEqual(buildNoteAssetUrl("local", `${hash32}.png`), `/api/notes/asset?realm=local&name=${hash32}.png`);
+  assertEqual(buildNoteAssetUrl("local", "../escape.png"), undefined);
+  assertEqual(buildNoteAssetUrl("local", `${hash32}.svg`), undefined);
+
+  const rewritten = rewriteNoteAssetLinksToAbsolute(
+    `See ![shot](assets/${hash32}.png) and [ext](https://example.com).`,
+    "/var/lib/persea-terminal-notes/local",
+  );
+  assertEqual(
+    rewritten,
+    `See ![shot](/var/lib/persea-terminal-notes/local/assets/${hash32}.png) and [ext](https://example.com).`,
+  );
+
+  void computeNoteAssetName(pngSig).then((computed) => {
+    if (!computed || !computed.relPath.startsWith("assets/") || !computed.name.endsWith(".png")) {
+      throw new Error(`unexpected computeNoteAssetName result: ${JSON.stringify(computed)}`);
+    }
+    console.log("notes_paste & notes_api unit tests: PASS");
+  });
+}
