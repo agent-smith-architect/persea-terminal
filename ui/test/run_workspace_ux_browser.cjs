@@ -83,9 +83,11 @@ async function main() {
     throw new Error(`waitFixture timeout (${timeoutMs}ms): ${label}; counters=${JSON.stringify(last?.counters)}`);
   };
 
-  const ONLY_OVERLAY = process.env.PERSEA_WORKSPACE_UX_ONLY === "overlay";
+  const ONLY_FILTER = process.env.PERSEA_WORKSPACE_UX_ONLY || "";
+  const ONLY_OVERLAY = ONLY_FILTER === "overlay";
+  const ONLY_SIZING = ONLY_FILTER === "sizing";
   try {
-    if (!ONLY_OVERLAY) {
+    if (!ONLY_OVERLAY && !ONLY_SIZING) {
     // --- 1 & 2 & 3 & 4 & 5: Workspace runtime UX, editor safety, zoom, capture shortcut, landing & theme ---
     {
       await control({
@@ -5642,7 +5644,7 @@ async function main() {
     // per open, Escape hierarchy (nested dialog -> search/create -> overlay -> focus),
     // live Appearance theme repaint behind scrim, Focus pane / + Add pane / Open ↗,
     // Edit in workspace, and in-place workspace switching.
-    {
+    if (!ONLY_SIZING) {
       await control({
         reset: true,
         sessions: ["ws01", "ws02", "ws03", "ws04", "ws05"],
@@ -5843,6 +5845,168 @@ async function main() {
 
       assert.deepEqual(errors, [], `Workspace Dashboard overlay errors (${ENGINE}): ${JSON.stringify(errors)}`);
       await ctx.close();
+    }
+
+    // =========================================================================
+    // 30. Default shell sizing (Quick Shell + New sessions) & "Start in" launch
+    // =========================================================================
+    if (!ONLY_OVERLAY) {
+      await control({
+        reset: true,
+        canCreateEphemeral: true,
+        sessions: ["ws01", "ws02", "ws05", "ws06"],
+        workspace: {
+          name: "AlphaStart",
+          tree: { kind: "split", direction: "row", weights: [50, 50], children: [leaf("ws01"), leaf("ws02")] },
+        },
+      });
+      await control({
+        workspace: {
+          name: "BetaStart",
+          tree: { kind: "split", direction: "row", weights: [50, 50], children: [leaf("ws05"), leaf("ws06")] },
+        },
+      });
+      const before = await snap();
+      const alphaWs = before.workspaces.find((w) => w.name === "AlphaStart");
+      assert.ok(alphaWs, "AlphaStart workspace must exist");
+
+      const ctx = await browser.newContext(contextOptions({ viewport: { width: 1280, height: 800 } }));
+      const page = await ctx.newPage();
+      const errors = [];
+      page.on("pageerror", (e) => errors.push(`pageerror: ${e.message}`));
+      page.on("console", (m) => { if (m.type() === "error") errors.push(`console: ${m.text()}`); });
+
+      await page.goto(`${fixture.origin}/`, { waitUntil: "load" });
+      await page.locator(".session-card").first().waitFor({ timeout: 8000 });
+      await page.locator(".dashboard-navigation").getByRole("button", { name: "Settings", exact: true }).click();
+      const startupCard = page.locator(".dashboard-startup-settings");
+      await startupCard.waitFor({ state: "visible" });
+      await startupCard.locator(":scope > summary").click();
+
+      // (a) New session default size: preset 160x48, invalid custom rejected, valid custom 140x42, then server default.
+      const sizeSelect = page.locator('select[aria-label="New session default size"]');
+      await sizeSelect.selectOption("160x48");
+      await waitFixture("new_session_size 160x48 saved", (d) =>
+        d.preferences?.new_session_size?.mode === "fixed"
+        && d.preferences?.new_session_size?.columns === 160
+        && d.preferences?.new_session_size?.rows === 48,
+      );
+
+      await page.locator(".dashboard-navigation").getByRole("button", { name: "Sessions", exact: true }).click();
+      await page.getByRole("button", { name: "New session", exact: true }).click();
+      await page.locator('.dashboard-create-panel input[name="name"]').fill("sized-preset");
+      await page.locator('.dashboard-create-panel button[type="submit"]').click();
+      await waitFixture("sized-preset created", (d) => d.sessionCreateLog.some((e) => e.name === "sized-preset"));
+      const presetCreate = (await snap()).sessionCreateLog.find((e) => e.name === "sized-preset");
+      assert.deepEqual(presetCreate, { name: "sized-preset", columns: 160, rows: 48 }, "160x48 preset must pass columns & rows on POST /api/sessions");
+
+      await page.locator(".dashboard-navigation").getByRole("button", { name: "Settings", exact: true }).click();
+      await sizeSelect.selectOption("custom");
+      const colsInput = page.locator('input[aria-label="Custom columns"]');
+      const rowsInput = page.locator('input[aria-label="Custom rows"]');
+      const saveSizeBtn = page.locator(".dashboard-startup-custom button", { hasText: "Save size" });
+      const putsBeforeBad = (await snap()).counters.preferencesPut;
+      await colsInput.fill("10");
+      await rowsInput.fill("24");
+      await saveSizeBtn.click();
+      await page.waitForFunction(() => /20.*300/.test(document.querySelector(".dashboard-startup-settings .dashboard-appearance__status")?.textContent ?? ""));
+      assert.equal((await snap()).counters.preferencesPut, putsBeforeBad, "Out-of-bounds custom size must not PUT");
+
+      await colsInput.fill("140");
+      await rowsInput.fill("42");
+      await saveSizeBtn.click();
+      await waitFixture("custom 140x42 saved", (d) =>
+        d.preferences?.new_session_size?.mode === "fixed"
+        && d.preferences?.new_session_size?.columns === 140
+        && d.preferences?.new_session_size?.rows === 42,
+      );
+
+      await page.locator(".dashboard-navigation").getByRole("button", { name: "Sessions", exact: true }).click();
+      await page.getByRole("button", { name: "New session", exact: true }).click();
+      await page.locator('.dashboard-create-panel input[name="name"]').fill("sized-custom");
+      await page.locator('.dashboard-create-panel button[type="submit"]').click();
+      await waitFixture("sized-custom created", (d) => d.sessionCreateLog.some((e) => e.name === "sized-custom"));
+      const customCreate = (await snap()).sessionCreateLog.find((e) => e.name === "sized-custom");
+      assert.deepEqual(customCreate, { name: "sized-custom", columns: 140, rows: 42 }, "Custom size must pass exact columns & rows");
+
+      await page.locator(".dashboard-navigation").getByRole("button", { name: "Settings", exact: true }).click();
+      await sizeSelect.selectOption("server");
+      await waitFixture("server default saved", (d) => d.preferences?.new_session_size?.mode === "server");
+      await page.locator(".dashboard-navigation").getByRole("button", { name: "Sessions", exact: true }).click();
+      await page.getByRole("button", { name: "New session", exact: true }).click();
+      await page.locator('.dashboard-create-panel input[name="name"]').fill("sized-server");
+      await page.locator('.dashboard-create-panel button[type="submit"]').click();
+      await waitFixture("sized-server created", (d) => d.sessionCreateLog.some((e) => e.name === "sized-server"));
+      const serverCreate = (await snap()).sessionCreateLog.find((e) => e.name === "sized-server");
+      assert.deepEqual(serverCreate, { name: "sized-server", columns: null, rows: null }, "Server default must omit columns & rows");
+
+      // (b) Quick Shell birth size + Reset Quick Shell layout (device-local).
+      await page.locator(".dashboard-navigation").getByRole("button", { name: "Settings", exact: true }).click();
+      await page.evaluate(() => {
+        localStorage.setItem("persea-quick-shell-prefs-v1", JSON.stringify({ dock: "right", bottomPct: 65, rightPct: 70, birthSize: "auto" }));
+      });
+      const qsSizeSelect = page.locator('select[aria-label="Quick Shell initial size"]');
+      await qsSizeSelect.selectOption("160x48");
+      await page.getByRole("button", { name: "Reset Quick Shell layout", exact: true }).click();
+      const qsStored = await page.evaluate(() => JSON.parse(localStorage.getItem("persea-quick-shell-prefs-v1") || "{}"));
+      assert.deepEqual(qsStored, { dock: "bottom", bottomPct: 42, rightPct: 52, birthSize: "160x48" }, "Reset Quick Shell layout must reset dock/sizes while preserving birthSize");
+
+      // (c) "Start in" workspace launch setting: desktop /?resume=1 redirects, plain / stays Dashboard, phone /?resume=1 stays Dashboard.
+      const startSelect = page.locator('select[aria-label="Start in"]');
+      await page.waitForFunction((id) => Boolean(document.querySelector(`select[aria-label="Start in"] option[value="${id}"]`)), alphaWs.workspace_id);
+      await startSelect.selectOption(alphaWs.workspace_id);
+      await waitFixture("start_workspace_id saved", (d) => d.preferences?.start_workspace_id === alphaWs.workspace_id);
+
+      // Plain / must NEVER redirect.
+      await page.goto(`${fixture.origin}/`, { waitUntil: "load" });
+      await page.locator(".session-card").first().waitFor({ timeout: 8000 });
+      await page.waitForTimeout(300);
+      assert.equal(new URL(page.url()).pathname, "/", `Plain / must stay on Dashboard (got ${page.url()})`);
+
+      // Desktop /?resume=1 must redirect to AlphaStart workspace.
+      await page.goto(`${fixture.origin}/?resume=1`, { waitUntil: "load" });
+      await page.waitForFunction(() => window.location.pathname === "/workspace" && window.location.hash.includes("AlphaStart"), undefined, { timeout: 8000 });
+      const openWsBtn = page.locator("button", { hasText: /Open workspace/i });
+      if (await openWsBtn.isVisible().catch(() => false)) {
+        await openWsBtn.click();
+      }
+      await page.waitForFunction(() => document.querySelectorAll('.ws-cell[data-ws-state="live"] .xterm-rows').length === 2, undefined, { timeout: 8000 });
+      await page.locator(".ws-workspace-quick-shell").click();
+      await page.waitForFunction(() => document.querySelector(".persea-quick-shell .xterm-rows")?.textContent?.includes("quick-shell"), undefined, { timeout: 8000 });
+      const qsCreate1 = (await snap()).ephemeralCreateLog.at(-1);
+      assert.equal(qsCreate1.columns, 160, `Quick Shell birthSize 160x48 must send columns=160 (got ${JSON.stringify(qsCreate1)})`);
+      assert.equal(qsCreate1.rows, 48, `Quick Shell birthSize 160x48 must send rows=48 (got ${JSON.stringify(qsCreate1)})`);
+
+      // Switch Quick Shell birthSize to "server" via the seamless Workspace Dashboard overlay and verify BetaStart omits cols/rows!
+      await page.locator(".ws-workspace-dashboard").click();
+      await page.waitForFunction(() => document.querySelector(".ws-dashboard-overlay")?.dataset.open === "true");
+      await page.locator(".ws-dashboard-overlay .dashboard-navigation").getByRole("button", { name: "Settings", exact: true }).click();
+      await page.locator('.ws-dashboard-overlay select[aria-label="Quick Shell initial size"]').selectOption("server");
+      await page.keyboard.press("Escape");
+      await page.waitForFunction(() => document.querySelector(".ws-dashboard-overlay")?.dataset.open === "false");
+      await page.locator('.ws-workspace-tab[data-ws-workspace="BetaStart"]').click();
+      await page.waitForFunction(() => document.querySelector('.ws-workspace-tab[data-ws-current="true"]')?.dataset.wsWorkspace === "BetaStart");
+      await page.locator(".ws-workspace-quick-shell").click();
+      await page.waitForFunction(() => document.querySelector(".persea-quick-shell .xterm-rows")?.textContent?.includes("quick-shell"), undefined, { timeout: 8000 });
+      const qsCreate2 = (await snap()).ephemeralCreateLog.at(-1);
+      assert.equal(qsCreate2.columns, null, `Quick Shell birthSize=server must omit columns (got ${JSON.stringify(qsCreate2)})`);
+      assert.equal(qsCreate2.rows, null, `Quick Shell birthSize=server must omit rows (got ${JSON.stringify(qsCreate2)})`);
+
+      assert.deepEqual(errors, [], `v0.1.86 sizing & Start-in desktop errors (${ENGINE}): ${JSON.stringify(errors)}`);
+      await ctx.close();
+
+      // Phone /?resume=1 must NEVER redirect to a desktop workspace.
+      const phoneCtx = await browser.newContext(contextOptions({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: ENGINE !== "webkit" }));
+      const phonePage = await phoneCtx.newPage();
+      const phoneErrors = [];
+      phonePage.on("pageerror", (e) => phoneErrors.push(`pageerror: ${e.message}`));
+      phonePage.on("console", (m) => { if (m.type() === "error") phoneErrors.push(`console: ${m.text()}`); });
+      await phonePage.goto(`${fixture.origin}/?resume=1`, { waitUntil: "load" });
+      await phonePage.locator(".session-card").first().waitFor({ timeout: 8000 });
+      await phonePage.waitForTimeout(300);
+      assert.equal(new URL(phonePage.url()).pathname, "/", `Phone /?resume=1 must stay on Dashboard (got ${phonePage.url()})`);
+      assert.deepEqual(phoneErrors, [], `v0.1.86 phone /?resume=1 errors (${ENGINE}): ${JSON.stringify(phoneErrors)}`);
+      await phoneCtx.close();
     }
 
     console.log(`workspace UX & dashboard polish browser tests (${ENGINE}): PASS`);

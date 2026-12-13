@@ -120,11 +120,13 @@ type preferencesWire struct {
 	// incomplete record. A *string reads absent and null alike as nil, and the
 	// schema admits neither.
 	TerminalPosition *string         `json:"terminal_position"`
-	// terminal_font is forward-compatible: when omitted by an older client,
-	// PUT preserves the operator's stored choice (or defaults to persea-mono).
-	// When present, null or any unknown value is rejected with 400.
-	TerminalFont   json.RawMessage `json:"terminal_font"`
-	DefaultSession json.RawMessage `json:"default_session"`
+	// terminal_font, new_session_size, and start_workspace_id are forward-
+	// compatible: when omitted by an older client, PUT preserves the operator's
+	// stored choice (or defaults). When present, invalid shapes are rejected 400.
+	TerminalFont     json.RawMessage `json:"terminal_font"`
+	DefaultSession   json.RawMessage `json:"default_session"`
+	NewSessionSize   json.RawMessage `json:"new_session_size"`
+	StartWorkspaceID json.RawMessage `json:"start_workspace_id"`
 }
 
 func (s *Server) putPreferences(w http.ResponseWriter, r *http.Request) {
@@ -161,7 +163,7 @@ func (s *Server) putPreferences(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid preferences request", http.StatusBadRequest)
 		return
 	}
-	prefs := Preferences{Version: *wire.Version, Theme: *wire.Theme, ComposerFontSize: preferenceDefaultComposerFontSize, TerminalPosition: *wire.TerminalPosition, TerminalFont: preferenceDefaultTerminalFont}
+	prefs := Preferences{Version: *wire.Version, Theme: *wire.Theme, ComposerFontSize: preferenceDefaultComposerFontSize, TerminalPosition: *wire.TerminalPosition, TerminalFont: preferenceDefaultTerminalFont, NewSessionSize: defaultNewSessionSize()}
 	putOpts := preferencesPutOptions{}
 	if wire.TerminalFont == nil {
 		putOpts.preserveTerminalFont = true
@@ -172,6 +174,26 @@ func (s *Server) putPreferences(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		prefs.TerminalFont = font
+	}
+	if wire.NewSessionSize == nil {
+		putOpts.preserveNewSessionSize = true
+	} else {
+		parsedSize, ok := parseNewSessionSizeRaw(wire.NewSessionSize)
+		if !ok {
+			http.Error(w, "invalid preferences request", http.StatusBadRequest)
+			return
+		}
+		prefs.NewSessionSize = parsedSize
+	}
+	if wire.StartWorkspaceID == nil {
+		putOpts.preserveStartWorkspaceID = true
+	} else {
+		parsedWS, ok := parseStartWorkspaceIDRaw(wire.StartWorkspaceID)
+		if !ok {
+			http.Error(w, "invalid preferences request", http.StatusBadRequest)
+			return
+		}
+		prefs.StartWorkspaceID = parsedWS
 	}
 	if wire.ComposerFontSize != nil {
 		var size int

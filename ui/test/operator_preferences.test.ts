@@ -19,9 +19,12 @@ declare const process: { exitCode: number };
 
 import {
   DEFAULT_COMPOSER_FONT_SIZE,
+  DEFAULT_NEW_SESSION_SIZE,
   DEFAULT_OPERATOR_PREFERENCES,
   OPERATOR_PREFERENCES_HINT_KEY,
   OperatorPreferencesService,
+  resolveNewSessionBirthSize,
+  type NewSessionSizePreference,
   type OperatorPreferences,
 } from "../src/operator_preferences";
 import { DEFAULT_TERMINAL_POSITION, TERMINAL_POSITIONS, type TerminalPosition } from "../src/terminal_position";
@@ -56,6 +59,8 @@ function storedResponse(value: Stored, status = 200): Response {
     terminal_position: value.preferences.terminalPosition,
     terminal_font: value.preferences.terminalFont,
     default_session: value.preferences.defaultSession,
+    new_session_size: value.preferences.newSessionSize,
+    start_workspace_id: value.preferences.startWorkspaceId,
     revision: value.revision,
     stored: value.stored,
     available: value.available,
@@ -78,6 +83,8 @@ function server(initial: Stored = {
     terminal_position: current.preferences.terminalPosition,
     terminal_font: current.preferences.terminalFont,
     default_session: current.preferences.defaultSession,
+    new_session_size: current.preferences.newSessionSize,
+    start_workspace_id: current.preferences.startWorkspaceId,
     revision: current.revision,
     stored: current.stored,
     available: current.available,
@@ -112,6 +119,8 @@ function server(initial: Stored = {
           terminalPosition: body.terminal_position as TerminalPosition,
           terminalFont: (body.terminal_font as TerminalFontChoice | undefined) ?? current.preferences.terminalFont,
           defaultSession: body.default_session as OperatorPreferences["defaultSession"],
+          newSessionSize: (body.new_session_size as NewSessionSizePreference | undefined) ?? current.preferences.newSessionSize,
+          startWorkspaceId: body.start_workspace_id === undefined ? current.preferences.startWorkspaceId : (body.start_workspace_id as string | null),
         },
         revision: current.revision + 1,
         stored: true,
@@ -127,7 +136,7 @@ async function main(): Promise<void> {
   const storage = new MemoryStorage();
   storage.setItem(OPERATOR_PREFERENCES_HINT_KEY, JSON.stringify({ version: 1, theme: "dracula", font_size: 18, default_session: null }));
   const remote = server({
-    preferences: { version: 1, theme: "rose-pine", fontSize: 16, composerFontSize: DEFAULT_COMPOSER_FONT_SIZE, terminalPosition: "center", terminalFont: DEFAULT_TERMINAL_FONT, defaultSession: { realm: "example-realm", server: "default", name: "alpha" } },
+    preferences: { version: 1, theme: "rose-pine", fontSize: 16, composerFontSize: DEFAULT_COMPOSER_FONT_SIZE, terminalPosition: "center", terminalFont: DEFAULT_TERMINAL_FONT, defaultSession: { realm: "example-realm", server: "default", name: "alpha" }, newSessionSize: DEFAULT_NEW_SESSION_SIZE, startWorkspaceId: null },
     revision: 7, stored: true, available: true,
   });
   const service = new OperatorPreferencesService({ storage, fetch: remote.fetch, csrf: () => "csrf-token" });
@@ -145,7 +154,7 @@ async function main(): Promise<void> {
   const displayName = `release shell ${"x".repeat(80)}`;
   const remote = server({ preferences: {
     version: 1, theme: "default", fontSize: 14, composerFontSize: DEFAULT_COMPOSER_FONT_SIZE, terminalPosition: DEFAULT_TERMINAL_POSITION, terminalFont: DEFAULT_TERMINAL_FONT,
-    defaultSession: { realm: "example-realm", server: "default", name: displayName },
+    defaultSession: { realm: "example-realm", server: "default", name: displayName }, newSessionSize: DEFAULT_NEW_SESSION_SIZE, startWorkspaceId: null,
   }, revision: 3, stored: true, available: true });
   const service = new OperatorPreferencesService({ fetch: remote.fetch, csrf: () => "csrf-token" });
   await service.load();
@@ -385,7 +394,7 @@ for (const etag of [null, 'W/"0"', "*", '"0", "1"']) {
 {
   // A record the server states carries the face, and it reaches the snapshot.
   const remote = server({
-    preferences: { version: 1, theme: "dracula", fontSize: null, composerFontSize: 18, terminalPosition: DEFAULT_TERMINAL_POSITION, terminalFont: DEFAULT_TERMINAL_FONT, defaultSession: null },
+    preferences: { version: 1, theme: "dracula", fontSize: null, composerFontSize: 18, terminalPosition: DEFAULT_TERMINAL_POSITION, terminalFont: DEFAULT_TERMINAL_FONT, defaultSession: null, newSessionSize: DEFAULT_NEW_SESSION_SIZE, startWorkspaceId: null },
     revision: 4, stored: true, available: true,
   });
   const service = new OperatorPreferencesService({ fetch: remote.fetch, csrf: () => "csrf-token", storage: new MemoryStorage() });
@@ -495,7 +504,7 @@ for (const etag of [null, 'W/"0"', "*", '"0", "1"']) {
 {
   // A record whose font is auto parses, and reads back as auto.
   const remote = server({
-    preferences: { version: 1, theme: "dracula", fontSize: null, composerFontSize: DEFAULT_COMPOSER_FONT_SIZE, terminalPosition: DEFAULT_TERMINAL_POSITION, terminalFont: DEFAULT_TERMINAL_FONT, defaultSession: null },
+    preferences: { version: 1, theme: "dracula", fontSize: null, composerFontSize: DEFAULT_COMPOSER_FONT_SIZE, terminalPosition: DEFAULT_TERMINAL_POSITION, terminalFont: DEFAULT_TERMINAL_FONT, defaultSession: null, newSessionSize: DEFAULT_NEW_SESSION_SIZE, startWorkspaceId: null },
     revision: 4, stored: true, available: true,
   });
   const service = new OperatorPreferencesService({ fetch: remote.fetch, csrf: () => "csrf-token", storage: new MemoryStorage() });
@@ -507,7 +516,7 @@ for (const etag of [null, 'W/"0"', "*", '"0", "1"']) {
   // Clearing an explicit size must reach the wire as JSON null. A merge that
   // used `??` would read the patch's null as "unchanged" and re-send 16.
   const remote = server({
-    preferences: { version: 1, theme: "dracula", fontSize: 16, composerFontSize: DEFAULT_COMPOSER_FONT_SIZE, terminalPosition: DEFAULT_TERMINAL_POSITION, terminalFont: DEFAULT_TERMINAL_FONT, defaultSession: null },
+    preferences: { version: 1, theme: "dracula", fontSize: 16, composerFontSize: DEFAULT_COMPOSER_FONT_SIZE, terminalPosition: DEFAULT_TERMINAL_POSITION, terminalFont: DEFAULT_TERMINAL_FONT, defaultSession: null, newSessionSize: DEFAULT_NEW_SESSION_SIZE, startWorkspaceId: null },
     revision: 2, stored: true, available: true,
   });
   const storage = new MemoryStorage();
@@ -840,6 +849,28 @@ for (const leg of ["success", "conflict", "unavailable"] as const) {
   await forward.load();
   assert.equal(forward.snapshot().status, "ready", "unknown future server key broke preference parsing");
   assert.equal(forward.snapshot().preferences.terminalFont, "persea-mono");
+  assert.deepEqual(forward.snapshot().preferences.newSessionSize, { mode: "server" });
+  assert.equal(forward.snapshot().preferences.startWorkspaceId, null);
+}
+
+// new_session_size & start_workspace_id round-trip, validation, and birth-size resolution
+{
+  const wsId = "0123456789abcdef0123456789abcdef";
+  const remote = server();
+  const storage = new MemoryStorage();
+  const service = new OperatorPreferencesService({ fetch: remote.fetch, csrf: () => "csrf-token", storage });
+  await service.load();
+  assert.equal(resolveNewSessionBirthSize(service.snapshot().preferences), undefined, "server mode must omit cols/rows");
+  assert.equal(await service.update({ newSessionSize: { mode: "fixed", columns: 160, rows: 48 }, startWorkspaceId: wsId }), "saved");
+  assert.deepEqual(service.snapshot().preferences.newSessionSize, { mode: "fixed", columns: 160, rows: 48 });
+  assert.equal(service.snapshot().preferences.startWorkspaceId, wsId);
+  assert.deepEqual(resolveNewSessionBirthSize(service.snapshot().preferences), { columns: 160, rows: 48 });
+  assert.equal(await service.update({ newSessionSize: { mode: "fit-window" }, startWorkspaceId: null }), "saved");
+  const est = resolveNewSessionBirthSize(service.snapshot().preferences, { width: 1280, height: 800 });
+  assert.equal(Boolean(est && est.columns >= 80 && est.columns <= 240 && est.rows >= 20 && est.rows <= 80), true, `unexpected fit-window estimate: ${JSON.stringify(est)}`);
+  assert.equal(service.snapshot().preferences.startWorkspaceId, null);
+  assert.equal(await service.update({ newSessionSize: { mode: "fixed", columns: 10, rows: 24 } }), "refused", "out-of-bounds fixed size must be refused");
+  assert.equal(await service.update({ startWorkspaceId: "not-hex" }), "refused", "non-hex startWorkspaceId must be refused");
 }
 }
 

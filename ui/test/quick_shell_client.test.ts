@@ -179,12 +179,12 @@ equal(clampQuickShellSize("right", 12), 30, "right min clamped");
 equal(clampQuickShellSize("right", 99), 80, "right max clamped");
 equal(clampQuickShellSize("left", 12), 30, "left min clamped symmetrically with right");
 equal(clampQuickShellSize("left", 99), 80, "left max clamped symmetrically with right");
-equal(parseQuickShellPrefs(null), { dock: "bottom", bottomPct: 42, rightPct: 52 }, "default prefs");
-equal(parseQuickShellPrefs('{"dock":"right","bottomPct":60,"rightPct":55}'), { dock: "right", bottomPct: 60, rightPct: 55 }, "stored right prefs");
-equal(parseQuickShellPrefs('{"dock":"left","bottomPct":50,"rightPct":40}'), { dock: "left", bottomPct: 50, rightPct: 40 }, "stored left prefs");
-equal(parseQuickShellPrefs('{"dock":"top","bottomPct":35,"rightPct":55}'), { dock: "top", bottomPct: 35, rightPct: 55 }, "stored top prefs");
-equal(parseQuickShellPrefs('{"dock":"center","bottomPct":50,"rightPct":50}'), { dock: "bottom", bottomPct: 50, rightPct: 50 }, "unknown dock falls back to bottom");
-equal(parseQuickShellPrefs("{bad json"), { dock: "bottom", bottomPct: 42, rightPct: 52 }, "malformed prefs fall back");
+equal(parseQuickShellPrefs(null), { dock: "bottom", bottomPct: 42, rightPct: 52, birthSize: "auto" }, "default prefs");
+equal(parseQuickShellPrefs('{"dock":"right","bottomPct":60,"rightPct":55}'), { dock: "right", bottomPct: 60, rightPct: 55, birthSize: "auto" }, "stored right prefs without birthSize default to auto");
+equal(parseQuickShellPrefs('{"dock":"left","bottomPct":50,"rightPct":40,"birthSize":"160x48"}'), { dock: "left", bottomPct: 50, rightPct: 40, birthSize: "160x48" }, "stored left prefs with birthSize");
+equal(parseQuickShellPrefs('{"dock":"top","bottomPct":35,"rightPct":55,"birthSize":"server"}'), { dock: "top", bottomPct: 35, rightPct: 55, birthSize: "server" }, "stored top prefs with server birthSize");
+equal(parseQuickShellPrefs('{"dock":"center","bottomPct":50,"rightPct":50,"birthSize":"huge"}'), { dock: "bottom", bottomPct: 50, rightPct: 50, birthSize: "auto" }, "unknown dock & birthSize fall back cleanly");
+equal(parseQuickShellPrefs("{bad json"), { dock: "bottom", bottomPct: 42, rightPct: 52, birthSize: "auto" }, "malformed prefs fall back");
 
 // Short-viewport normal-buffer live tail computation (prevents cursor scroll jump).
 // 1. Full-height viewport: grid fits in viewport -> always returns maximumTop unchanged.

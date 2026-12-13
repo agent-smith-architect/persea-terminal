@@ -40,6 +40,9 @@ func f1Preferences(t *testing.T, body string) Preferences {
 	if _, ok := keys["terminal_font"]; !ok {
 		p.TerminalFont = preferenceDefaultTerminalFont
 	}
+	if _, ok := keys["new_session_size"]; !ok {
+		p.NewSessionSize = defaultNewSessionSize()
+	}
 	return p
 }
 

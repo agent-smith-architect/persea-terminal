@@ -100,13 +100,21 @@ func (s *Server) create(writer *lockedWriter, ctrl proto.Control) {
 		refuse("at_capacity", fmt.Sprintf("this realm already holds its maximum of %d sessions", policy.MaxSessions))
 		return
 	}
-	sessionID, code, msg := s.createSessionLocked(server, ctrl.Name, policy.StartDirectory, policy.Columns, policy.Rows, false, "")
+	cols, rows := policy.Columns, policy.Rows
+	if ctrl.Cols != 0 || ctrl.Rows != 0 {
+		if !proto.ValidSessionCreateSize(ctrl.Cols, ctrl.Rows) {
+			refuse("invalid_size", "requested session dimensions are outside the permitted bounds")
+			return
+		}
+		cols, rows = ctrl.Cols, ctrl.Rows
+	}
+	sessionID, code, msg := s.createSessionLocked(server, ctrl.Name, policy.StartDirectory, cols, rows, false, "")
 	if code != "" {
 		refuse(code, msg)
 		return
 	}
-	log.Printf("component=broker event=create_ok realm=%q server=%q session=%q", s.config.Realm, server.Label, sessionID)
-	_ = writer.control(proto.Control{Type: "create_ok", ServerLabel: server.Label, Name: ctrl.Name, SessionID: sessionID})
+	log.Printf("component=broker event=create_ok realm=%q server=%q session=%q cols=%d rows=%d", s.config.Realm, server.Label, sessionID, cols, rows)
+	_ = writer.control(proto.Control{Type: "create_ok", ServerLabel: server.Label, Name: ctrl.Name, SessionID: sessionID, Cols: cols, Rows: rows})
 }
 
 // escapeTmuxFormat doubles '#' characters so tmux never expands format strings

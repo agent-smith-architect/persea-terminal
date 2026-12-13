@@ -9,6 +9,8 @@ import (
 	"time"
 	"unicode"
 	"unicode/utf8"
+
+	"persea-terminal/internal/proto"
 )
 
 // Operator preferences: one closed record per ingress
@@ -77,6 +79,19 @@ type DefaultSession struct {
 	Name   string `json:"name"`
 }
 
+// NewSessionSize controls the birth dimensions of ordinary newly created tmux
+// sessions. Mode is "server", "fit-window", or "fixed" (carrying bounded
+// Columns and Rows). Never triggers post-birth resizes on existing sessions.
+type NewSessionSize struct {
+	Mode    string `json:"mode"`
+	Columns int    `json:"columns,omitempty"`
+	Rows    int    `json:"rows,omitempty"`
+}
+
+func defaultNewSessionSize() NewSessionSize {
+	return NewSessionSize{Mode: "server"}
+}
+
 // Preferences is the closed operator-visible schema (version 1).
 //
 // FontSize is a tri-state: a nil pointer is "auto" — the page
@@ -93,6 +108,8 @@ type Preferences struct {
 	TerminalPosition string          `json:"terminal_position"`
 	TerminalFont     string          `json:"terminal_font"`
 	DefaultSession   *DefaultSession `json:"default_session"`
+	NewSessionSize   NewSessionSize  `json:"new_session_size"`
+	StartWorkspaceID *string         `json:"start_workspace_id"`
 }
 
 // PreferenceRecord is what GET/PUT return: the record (or the defaults when
@@ -126,6 +143,8 @@ type preferenceEntry struct {
 	TerminalPosition json.RawMessage `json:"terminal_position,omitempty"`
 	TerminalFont     json.RawMessage `json:"terminal_font,omitempty"`
 	DefaultSession   *DefaultSession `json:"default_session"`
+	NewSessionSize   json.RawMessage `json:"new_session_size,omitempty"`
+	StartWorkspaceID json.RawMessage `json:"start_workspace_id,omitempty"`
 	Revision         uint64          `json:"revision"`
 	CreatedAt        time.Time       `json:"created_at"`
 	UpdatedAt        time.Time       `json:"updated_at"`
@@ -154,6 +173,7 @@ func defaultPreferences() PreferenceRecord {
 		ComposerFontSize: preferenceDefaultComposerFontSize,
 		TerminalPosition: preferenceDefaultTerminalPosition,
 		TerminalFont:     preferenceDefaultTerminalFont,
+		NewSessionSize:   defaultNewSessionSize(),
 	}}
 }
 
@@ -189,6 +209,94 @@ func terminalFontOf(raw json.RawMessage) string {
 		return ""
 	}
 	return *v
+}
+
+type newSessionSizeWire struct {
+	Mode    *string `json:"mode"`
+	Columns *int    `json:"columns"`
+	Rows    *int    `json:"rows"`
+}
+
+func parseNewSessionSizeRaw(raw json.RawMessage) (NewSessionSize, bool) {
+	if len(raw) == 0 || string(raw) == "null" {
+		return NewSessionSize{}, false
+	}
+	var w newSessionSizeWire
+	if err := decodeStrict(raw, &w); err != nil || w.Mode == nil {
+		return NewSessionSize{}, false
+	}
+	switch *w.Mode {
+	case "server", "fit-window":
+		if w.Columns != nil || w.Rows != nil {
+			return NewSessionSize{}, false
+		}
+		return NewSessionSize{Mode: *w.Mode}, true
+	case "fixed":
+		if w.Columns == nil || w.Rows == nil || !proto.ValidSessionCreateSize(*w.Columns, *w.Rows) {
+			return NewSessionSize{}, false
+		}
+		return NewSessionSize{Mode: "fixed", Columns: *w.Columns, Rows: *w.Rows}, true
+	default:
+		return NewSessionSize{}, false
+	}
+}
+
+func newSessionSizeOf(raw json.RawMessage) (NewSessionSize, bool) {
+	if raw == nil {
+		return defaultNewSessionSize(), true
+	}
+	return parseNewSessionSizeRaw(raw)
+}
+
+func validStartWorkspaceID(id *string) bool {
+	if id == nil {
+		return true
+	}
+	if len(*id) != 32 {
+		return false
+	}
+	for i := 0; i < 32; i++ {
+		c := (*id)[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+func parseStartWorkspaceIDRaw(raw json.RawMessage) (*string, bool) {
+	if len(raw) == 0 {
+		return nil, false
+	}
+	if string(raw) == "null" {
+		return nil, true
+	}
+	var id string
+	if err := decodeStrict(raw, &id); err != nil {
+		return nil, false
+	}
+	if !validStartWorkspaceID(&id) {
+		return nil, false
+	}
+	return &id, true
+}
+
+func startWorkspaceIDOf(raw json.RawMessage) (*string, bool) {
+	if raw == nil {
+		return nil, true
+	}
+	return parseStartWorkspaceIDRaw(raw)
+}
+
+func validNewSessionSize(s NewSessionSize) bool {
+	switch s.Mode {
+	case "server", "fit-window":
+		return s.Columns == 0 && s.Rows == 0
+	case "fixed":
+		return proto.ValidSessionCreateSize(s.Columns, s.Rows)
+	default:
+		return false
+	}
 }
 
 func validOperatorLogin(v string) bool {
@@ -232,7 +340,8 @@ func validComposerFontSize(v int) bool {
 func validatePreferences(p Preferences) error {
 	if p.Version != preferencesStoreVersion || !preferenceThemes[p.Theme] || !validFontSize(p.FontSize) ||
 		!validComposerFontSize(p.ComposerFontSize) || !preferenceTerminalPositions[p.TerminalPosition] ||
-		!preferenceTerminalFonts[p.TerminalFont] || !validDefaultSession(p.DefaultSession) {
+		!preferenceTerminalFonts[p.TerminalFont] || !validDefaultSession(p.DefaultSession) ||
+		!validNewSessionSize(p.NewSessionSize) || !validStartWorkspaceID(p.StartWorkspaceID) {
 		return errPreferencesValidation
 	}
 	return nil
@@ -273,7 +382,12 @@ func (s *preferencesStore) load() error {
 		if _, dup := s.records[e.Operator]; dup {
 			return errors.New("duplicate preferences operator")
 		}
-		if err := validatePreferences(Preferences{Version: preferencesStoreVersion, Theme: e.Theme, FontSize: e.FontSize, ComposerFontSize: composerFontSizeOf(e.ComposerFontSize), TerminalPosition: terminalPositionOf(e.TerminalPosition), TerminalFont: terminalFontOf(e.TerminalFont), DefaultSession: e.DefaultSession}); err != nil {
+		newSize, okSize := newSessionSizeOf(e.NewSessionSize)
+		startWS, okWS := startWorkspaceIDOf(e.StartWorkspaceID)
+		if !okSize || !okWS {
+			return errors.New("invalid preferences record")
+		}
+		if err := validatePreferences(Preferences{Version: preferencesStoreVersion, Theme: e.Theme, FontSize: e.FontSize, ComposerFontSize: composerFontSizeOf(e.ComposerFontSize), TerminalPosition: terminalPositionOf(e.TerminalPosition), TerminalFont: terminalFontOf(e.TerminalFont), DefaultSession: e.DefaultSession, NewSessionSize: newSize, StartWorkspaceID: startWS}); err != nil {
 			return errors.New("invalid preferences record")
 		}
 		s.records[e.Operator] = e
@@ -305,6 +419,8 @@ func (s *preferencesStore) availableLocked() error {
 }
 
 func recordOf(e preferenceEntry) PreferenceRecord {
+	newSize, _ := newSessionSizeOf(e.NewSessionSize)
+	startWS, _ := startWorkspaceIDOf(e.StartWorkspaceID)
 	return PreferenceRecord{Preferences: Preferences{
 		Version:          preferencesStoreVersion,
 		Theme:            e.Theme,
@@ -313,6 +429,8 @@ func recordOf(e preferenceEntry) PreferenceRecord {
 		TerminalPosition: terminalPositionOf(e.TerminalPosition),
 		TerminalFont:     terminalFontOf(e.TerminalFont),
 		DefaultSession:   copySession(e.DefaultSession),
+		NewSessionSize:   newSize,
+		StartWorkspaceID: copyStringPtr(startWS),
 	}, Revision: e.Revision, Stored: true}
 }
 
@@ -335,7 +453,9 @@ func (s *preferencesStore) put(operator string, p Preferences, revision uint64) 
 }
 
 type preferencesPutOptions struct {
-	preserveTerminalFont bool
+	preserveTerminalFont     bool
+	preserveNewSessionSize   bool
+	preserveStartWorkspaceID bool
 }
 
 func (s *preferencesStore) putWithOptions(operator string, p Preferences, revision uint64, opts preferencesPutOptions) (PreferenceRecord, error) {
@@ -356,6 +476,12 @@ func (s *preferencesStore) putWithOptions(operator string, p Preferences, revisi
 	if opts.preserveTerminalFont {
 		p.TerminalFont = current.TerminalFont
 	}
+	if opts.preserveNewSessionSize {
+		p.NewSessionSize = current.NewSessionSize
+	}
+	if opts.preserveStartWorkspaceID {
+		p.StartWorkspaceID = copyStringPtr(current.StartWorkspaceID)
+	}
 	if err := validatePreferences(p); err != nil {
 		return PreferenceRecord{}, err
 	}
@@ -374,7 +500,15 @@ func (s *preferencesStore) putWithOptions(operator string, p Preferences, revisi
 	if err != nil {
 		return PreferenceRecord{}, err
 	}
-	next := preferenceEntry{Operator: operator, Theme: p.Theme, FontSize: copyFontSize(p.FontSize), ComposerFontSize: &composerFont, TerminalPosition: position, TerminalFont: terminalFont, DefaultSession: copySession(p.DefaultSession), Revision: revision + 1, CreatedAt: now, UpdatedAt: now}
+	newSessionSize, err := json.Marshal(p.NewSessionSize)
+	if err != nil {
+		return PreferenceRecord{}, err
+	}
+	startWorkspaceID, err := json.Marshal(p.StartWorkspaceID)
+	if err != nil {
+		return PreferenceRecord{}, err
+	}
+	next := preferenceEntry{Operator: operator, Theme: p.Theme, FontSize: copyFontSize(p.FontSize), ComposerFontSize: &composerFont, TerminalPosition: position, TerminalFont: terminalFont, DefaultSession: copySession(p.DefaultSession), NewSessionSize: newSessionSize, StartWorkspaceID: startWorkspaceID, Revision: revision + 1, CreatedAt: now, UpdatedAt: now}
 	if exists {
 		next.CreatedAt = old.CreatedAt
 	}
@@ -405,5 +539,13 @@ func copySession(d *DefaultSession) *DefaultSession {
 		return nil
 	}
 	c := *d
+	return &c
+}
+
+func copyStringPtr(v *string) *string {
+	if v == nil {
+		return nil
+	}
+	c := *v
 	return &c
 }

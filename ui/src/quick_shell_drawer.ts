@@ -4,6 +4,54 @@ import { readScrollbackRows } from "./scrollback_preferences";
 import { stageSessionAttachment } from "./image_staging_client";
 import type { OperatorPreferencePort } from "./operator_preferences";
 import { DEFAULT_TERMINAL_FONT, measureTerminalCell } from "./terminal_typography";
+import {
+  QUICK_SHELL_BIRTH_SIZES,
+  QUICK_SHELL_BIRTH_SIZE_LABELS,
+  QUICK_SHELL_DEFAULT_BOTTOM_PCT,
+  QUICK_SHELL_DEFAULT_RIGHT_PCT,
+  QUICK_SHELL_DOCKS,
+  QUICK_SHELL_MAX_BOTTOM_PCT,
+  QUICK_SHELL_MAX_RIGHT_PCT,
+  QUICK_SHELL_MIN_BOTTOM_PCT,
+  QUICK_SHELL_MIN_RIGHT_PCT,
+  QUICK_SHELL_PREFS_KEY,
+  QUICK_SHELL_SIZE_PRESETS,
+  clampQuickShellSize,
+  isQuickShellBirthSize,
+  isQuickShellDock,
+  isVerticalEdgeDock,
+  parseQuickShellPrefs,
+  readQuickShellPrefs,
+  resetQuickShellLayout,
+  writeQuickShellPrefs,
+  type QuickShellBirthSize,
+  type QuickShellDock,
+  type QuickShellPrefs,
+} from "./quick_shell_preferences";
+export {
+  QUICK_SHELL_BIRTH_SIZES,
+  QUICK_SHELL_BIRTH_SIZE_LABELS,
+  QUICK_SHELL_DEFAULT_BOTTOM_PCT,
+  QUICK_SHELL_DEFAULT_RIGHT_PCT,
+  QUICK_SHELL_DOCKS,
+  QUICK_SHELL_MAX_BOTTOM_PCT,
+  QUICK_SHELL_MAX_RIGHT_PCT,
+  QUICK_SHELL_MIN_BOTTOM_PCT,
+  QUICK_SHELL_MIN_RIGHT_PCT,
+  QUICK_SHELL_PREFS_KEY,
+  QUICK_SHELL_SIZE_PRESETS,
+  clampQuickShellSize,
+  isQuickShellBirthSize,
+  isQuickShellDock,
+  isVerticalEdgeDock,
+  parseQuickShellPrefs,
+  readQuickShellPrefs,
+  resetQuickShellLayout,
+  writeQuickShellPrefs,
+  type QuickShellBirthSize,
+  type QuickShellDock,
+  type QuickShellPrefs,
+};
 import type { SnippetServicePort } from "./snippet_client";
 import type { FileLinkTarget } from "./terminal_links";
 import {
@@ -37,17 +85,6 @@ import {
 } from "./quick_shell_client";
 import { fetchInventory, UnifiedPaneController, type InventorySnapshot } from "./unified_pane_controller";
 
-export type QuickShellDock = "bottom" | "top" | "left" | "right";
-export const QUICK_SHELL_DOCKS = Object.freeze(["left", "bottom", "top", "right"] as const);
-export const QUICK_SHELL_SIZE_PRESETS = Object.freeze([35, 50, 70] as const);
-export const QUICK_SHELL_MIN_BOTTOM_PCT = 25;
-export const QUICK_SHELL_MAX_BOTTOM_PCT = 75;
-export const QUICK_SHELL_DEFAULT_BOTTOM_PCT = 42;
-export const QUICK_SHELL_MIN_RIGHT_PCT = 30;
-export const QUICK_SHELL_MAX_RIGHT_PCT = 80;
-export const QUICK_SHELL_DEFAULT_RIGHT_PCT = 52;
-
-export const QUICK_SHELL_PREFS_KEY = "persea-quick-shell-prefs-v1";
 export const QUICK_SHELL_HINT_KEY = "persea-quick-shell-hint-v1";
 export const QUICK_SHELL_TAB_STATE_KEY = "persea-quick-shell-tab-v1";
 export const QUICK_SHELL_TABS_STATE_KEY = "persea-quick-shell-tabs-v1";
@@ -55,12 +92,6 @@ export const QUICK_SHELL_SYNC_CHANNEL = "persea-quick-shell-sync-v1";
 
 const SHORT_ENTER_PX = 250;
 const SHORT_LEAVE_PX = 270;
-
-export type QuickShellPrefs = Readonly<{
-  dock: QuickShellDock;
-  bottomPct: number;
-  rightPct: number;
-}>;
 
 export type QuickShellStateChange = Readonly<{
   open: boolean;
@@ -178,46 +209,6 @@ type ServerMeta = Readonly<{
 type QuickShellSyncMessage =
   | Readonly<{ type: "changed"; senderId: string }>
   | Readonly<{ type: "promoted"; senderId: string; draftScope: string; name?: string }>;
-
-function isVerticalEdgeDock(dock: QuickShellDock): boolean {
-  return dock === "bottom" || dock === "top";
-}
-
-function isQuickShellDock(value: unknown): value is QuickShellDock {
-  return value === "bottom" || value === "top" || value === "left" || value === "right";
-}
-
-export function clampQuickShellSize(dock: QuickShellDock, raw: number): number {
-  const vertical = isVerticalEdgeDock(dock);
-  const fallback = vertical ? QUICK_SHELL_DEFAULT_BOTTOM_PCT : QUICK_SHELL_DEFAULT_RIGHT_PCT;
-  if (!Number.isFinite(raw)) return fallback;
-  const min = vertical ? QUICK_SHELL_MIN_BOTTOM_PCT : QUICK_SHELL_MIN_RIGHT_PCT;
-  const max = vertical ? QUICK_SHELL_MAX_BOTTOM_PCT : QUICK_SHELL_MAX_RIGHT_PCT;
-  return Math.round(Math.min(max, Math.max(min, raw)));
-}
-
-export function parseQuickShellPrefs(raw: string | null | undefined): QuickShellPrefs {
-  const defaults: QuickShellPrefs = Object.freeze({
-    dock: "bottom",
-    bottomPct: QUICK_SHELL_DEFAULT_BOTTOM_PCT,
-    rightPct: QUICK_SHELL_DEFAULT_RIGHT_PCT,
-  });
-  if (!raw) return defaults;
-  try {
-    const parsed = JSON.parse(raw) as Record<string, unknown>;
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return defaults;
-    const dock: QuickShellDock = isQuickShellDock(parsed.dock) ? parsed.dock : "bottom";
-    const bottomPct = typeof parsed.bottomPct === "number"
-      ? clampQuickShellSize("bottom", parsed.bottomPct)
-      : QUICK_SHELL_DEFAULT_BOTTOM_PCT;
-    const rightPct = typeof parsed.rightPct === "number"
-      ? clampQuickShellSize("right", parsed.rightPct)
-      : QUICK_SHELL_DEFAULT_RIGHT_PCT;
-    return Object.freeze({ dock, bottomPct, rightPct });
-  } catch {
-    return defaults;
-  }
-}
 
 function safeLocalStorage(win: Window): Storage | undefined {
   try { return win.localStorage; } catch { return undefined; }
@@ -2202,6 +2193,7 @@ export class QuickShellDrawer {
     // erase whether a text-entry element (and software keyboard) was active.
     const allowFocus = this.shouldAutoFocusTerminal();
     this.pendingInitialFocus = allowFocus;
+    this.prefs = this.readPrefs();
     this.showSurface();
     if (this.workspaceScope) {
       this.openByScope.set(this.workspaceScope, true);
@@ -2485,7 +2477,12 @@ export class QuickShellDrawer {
     return count;
   }
 
-  private computeBirthGeometry(): Readonly<{ columns: number; rows: number }> {
+  private computeBirthGeometry(): Readonly<{ columns: number; rows: number }> | undefined {
+    const birthSize = this.readPrefs().birthSize;
+    if (birthSize === "server") return undefined;
+    if (birthSize === "80x24") return Object.freeze({ columns: 80, rows: 24 });
+    if (birthSize === "120x36") return Object.freeze({ columns: 120, rows: 36 });
+    if (birthSize === "160x48") return Object.freeze({ columns: 160, rows: 48 });
     const fallback = Object.freeze({ columns: 120, rows: 36 });
     const hostRect = this.terminalHost.getBoundingClientRect();
     const surfaceRect = this.surface.getBoundingClientRect();
@@ -2620,8 +2617,7 @@ export class QuickShellDrawer {
       const launchScope = this.workspaceScope;
       const outcome = await createEphemeralShell({
         ...target,
-        columns: birth.columns,
-        rows: birth.rows,
+        ...(birth ? { columns: birth.columns, rows: birth.rows } : {}),
         ...(launchScope ? { workspaceScope: launchScope } : {}),
       }, this.fetcher, abort.signal);
       if (this.disposed || abort.signal.aborted) {
@@ -2859,6 +2855,14 @@ export class QuickShellDrawer {
       claimFocusOnCommit: () => {
         if (!this.openState || this.keepOpen || this.scrapConfirmOpen) return false;
         if (this.activeId !== shell.draftScope) return false;
+        const activeEl = this.win.document.activeElement;
+        if (
+          activeEl instanceof Node
+          && (this.tablistEl.contains(activeEl) || this.realmMenuEl.contains(activeEl) || this.layoutMenuEl.contains(activeEl))
+        ) {
+          this.pendingInitialFocus = false;
+          return false;
+        }
         if (this.containsFocus()) {
           this.pendingInitialFocus = false;
           return true;

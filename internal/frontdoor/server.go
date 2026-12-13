@@ -765,19 +765,24 @@ func readAllowedFrames(r io.Reader, allowed ...proto.FrameType) (proto.Frame, er
 	})
 }
 
-func hello(c net.Conn) error {
+func helloCaps(c net.Conn) (proto.Control, error) {
 	if e := writeControl(c, proto.Control{Type: "hello", V: 1}); e != nil {
-		return e
+		return proto.Control{}, e
 	}
 	f, e := readControlFrame(c)
 	if e != nil || f.Type != proto.FrameControl {
-		return fmt.Errorf("invalid broker hello")
+		return proto.Control{}, fmt.Errorf("invalid broker hello")
 	}
 	m, e := proto.DecodeControl(f.Payload)
 	if e != nil || m.Type != "hello_ok" || m.V != 1 {
-		return fmt.Errorf("invalid broker hello")
+		return proto.Control{}, fmt.Errorf("invalid broker hello")
 	}
-	return nil
+	return m, nil
+}
+
+func hello(c net.Conn) error {
+	_, err := helloCaps(c)
+	return err
 }
 type ctxBoundConn struct {
 	net.Conn
@@ -1289,7 +1294,7 @@ func (s *Server) resolveAliasSession(r *http.Request, handle string) (aliasSessi
 // where the grammar lives.
 func createSessionStatus(code string) int {
 	switch code {
-	case "invalid_name":
+	case "invalid_name", "invalid_size":
 		return http.StatusBadRequest
 	case "not_permitted":
 		return http.StatusForbidden
@@ -1304,15 +1309,18 @@ func createSessionStatus(code string) int {
 
 // createSession asks one realm's broker to create a tmux session.
 //
-// The request carries a realm, a server label, and a name — never a command, a
-// working directory, or geometry. Those live in broker configuration precisely so
-// that no browser can choose what a new shell runs. Operator identity, CSRF, and
-// rate limiting are already enforced by the secure() chain before this runs.
+// The request carries a realm, a server label, a name, and optional bounded
+// birth dimensions — never a command or working directory. Those live in broker
+// configuration precisely so that no browser can choose what a new shell runs.
+// Operator identity, CSRF, and rate limiting are already enforced by the
+// secure() chain before this runs.
 func (s *Server) createSession(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Realm  string `json:"realm"`
-		Server string `json:"server"`
-		Name   string `json:"name"`
+		Realm   string `json:"realm"`
+		Server  string `json:"server"`
+		Name    string `json:"name"`
+		Columns *int   `json:"columns,omitempty"`
+		Rows    *int   `json:"rows,omitempty"`
 	}
 	if decodeAliasRequest(r, &req) != nil {
 		http.Error(w, "invalid session request", http.StatusBadRequest)
@@ -1330,7 +1338,19 @@ func (s *Server) createSession(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid session request", http.StatusBadRequest)
 		return
 	}
-	code, createdID, err := requestRealmSession(realm, req.Server, req.Name)
+	if (req.Columns == nil) != (req.Rows == nil) {
+		http.Error(w, "invalid session request", http.StatusBadRequest)
+		return
+	}
+	reqCols, reqRows := 0, 0
+	if req.Columns != nil && req.Rows != nil {
+		reqCols, reqRows = *req.Columns, *req.Rows
+		if !proto.ValidSessionCreateSize(reqCols, reqRows) {
+			http.Error(w, "invalid session request", http.StatusBadRequest)
+			return
+		}
+	}
+	code, createdID, effCols, effRows, err := requestRealmSession(realm, req.Server, req.Name, reqCols, reqRows)
 	if err != nil {
 		logRequestIngress(r, "create_unreachable")
 		http.Error(w, "the realm broker is unreachable", http.StatusServiceUnavailable)
@@ -1346,44 +1366,57 @@ func (s *Server) createSession(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusCreated)
-	_ = json.NewEncoder(w).Encode(map[string]string{"realm": realm.Name, "server": req.Server, "name": req.Name, "session_id": createdID})
+	resp := map[string]any{"realm": realm.Name, "server": req.Server, "name": req.Name, "session_id": createdID}
+	if effCols > 0 && effRows > 0 {
+		resp["columns"] = effCols
+		resp["rows"] = effRows
+	}
+	_ = json.NewEncoder(w).Encode(resp)
 }
 
 // requestRealmSession returns an empty code on success, or the broker's refusal
 // code. A transport or protocol failure is an error, never a silent refusal.
-func requestRealmSession(realm config.Realm, server, name string) (string, string, error) {
+// Optional cols/rows are forwarded only when the broker advertised create_size
+// in hello_ok so rolling upgrades with older brokers remain seamless.
+func requestRealmSession(realm config.Realm, server, name string, cols, rows int) (string, string, int, int, error) {
 	c, err := dial(realm.Socket, realm.BrokerUID)
 	if err != nil {
-		return "", "", err
+		return "", "", 0, 0, err
 	}
 	defer c.Close()
-	if err = hello(c); err != nil {
-		return "", "", err
+	helloResp, err := helloCaps(c)
+	if err != nil {
+		return "", "", 0, 0, err
 	}
-	if err = writeControl(c, proto.Control{Type: "create", ServerLabel: server, Name: name}); err != nil {
-		return "", "", err
+	createMsg := proto.Control{Type: "create", ServerLabel: server, Name: name}
+	if cols > 0 && rows > 0 && helloResp.HasCapability(proto.BrokerCapabilityCreateSize) {
+		createMsg.Cols = cols
+		createMsg.Rows = rows
+	}
+	if err = writeControl(c, createMsg); err != nil {
+		return "", "", 0, 0, err
 	}
 	f, err := readControlFrame(c)
 	if err != nil {
-		return "", "", err
+		return "", "", 0, 0, err
 	}
 	if f.Type != proto.FrameControl {
-		return "", "", fmt.Errorf("invalid create response")
+		return "", "", 0, 0, fmt.Errorf("invalid create response")
 	}
 	m, err := proto.DecodeControl(f.Payload)
 	if err != nil {
-		return "", "", err
+		return "", "", 0, 0, err
 	}
 	switch m.Type {
 	case "create_ok":
-		return "", m.SessionID, nil
+		return "", m.SessionID, m.Cols, m.Rows, nil
 	case "create_refused":
 		if m.Code == "" {
-			return "", "", fmt.Errorf("refusal without a code")
+			return "", "", 0, 0, fmt.Errorf("refusal without a code")
 		}
-		return m.Code, "", nil
+		return m.Code, "", 0, 0, nil
 	default:
-		return "", "", fmt.Errorf("unexpected create response %q", m.Type)
+		return "", "", 0, 0, fmt.Errorf("unexpected create response %q", m.Type)
 	}
 }
 
