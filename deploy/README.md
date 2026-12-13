@@ -152,6 +152,19 @@ directory (realm-owned `0700`) before units start; a missing directory fails
 broker start rather than silently disabling staging, and the broker's startup
 probe re-asserts ownership and mode.
 
+Durable Markdown notes are opt-in per realm (`"notes": true`) and independent
+of `file_browser`. When enabled on one or more realms, the renderer derives
+each realm's store as `<notes-root>/<realm-id>` (default root
+`/var/lib/persea-terminal-notes`, optionally overridden via `front.notes_root`),
+opens only that leaf directory in the realm broker unit's `ReadWritePaths`,
+and masks the notes root with `InaccessiblePaths` in the front unit. The
+installer pre-creates the root (`root:root 0711`) and each realm leaf
+(realm-owned `0700`) after verifying root-owned non-writable ancestors and
+non-overlap with staging, reviews, front stores, and all browse roots. Unlike
+ephemeral staging files, `deploy/uninstall.sh` preserves the notes root
+(`NOTES_PRESERVED=<path>`) and refuses to delete staging if it overlaps notes;
+include `/var/lib/persea-terminal-notes` in host backups when enabled.
+
 To add, remove, reorder, or edit realms, change the host manifest and rerun the
 guarded installer. An unchanged broker keeps its PID. A changed/new broker is
 the only broker restarted/started; the front is restarted after brokers.

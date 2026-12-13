@@ -403,6 +403,7 @@ type Control struct {
 	PaneCommand        string `json:"pane_command,omitempty"`
 	// Read-only file browser RPC fields.
 	FilePath    string         `json:"file_path,omitempty"`
+	ExpectedSHA string         `json:"expected_sha,omitempty"`
 	Offset      int64          `json:"offset,omitempty"`
 	Limit       int64          `json:"limit,omitempty"`
 	Download    bool           `json:"download,omitempty"`
@@ -597,6 +598,36 @@ func DecodeClientControl(payload []byte) (Control, error) {
 			return Control{}, fmt.Errorf("invalid review_mutate")
 		}
 	case ControlReviewMutateEnd:
+	case ControlNoteList:
+	case ControlNoteGet:
+		allowed["name"], allowed["expected_sha"] = true, true
+		if !ValidNoteName(c.Name) || (c.ExpectedSHA != "" && !ValidNoteSHA256(c.ExpectedSHA)) {
+			return Control{}, fmt.Errorf("invalid note_get")
+		}
+	case ControlNotePut:
+		allowed["name"], allowed["mode"], allowed["expected_sha"], allowed["bytes"] = true, true, true, true
+		if !ValidNoteName(c.Name) || c.Bytes < 0 || c.Bytes > NoteMaxBytes {
+			return Control{}, fmt.Errorf("invalid note_put")
+		}
+		if c.Mode == "create" {
+			if c.ExpectedSHA != "" {
+				return Control{}, fmt.Errorf("invalid note_put create")
+			}
+		} else if c.Mode == "replace" {
+			if !ValidNoteSHA256(c.ExpectedSHA) {
+				return Control{}, fmt.Errorf("invalid note_put replace")
+			}
+		} else {
+			return Control{}, fmt.Errorf("invalid note_put mode")
+		}
+	case ControlNotePutEnd:
+	case ControlNoteMutate:
+		allowed["bytes"] = true
+		if c.Bytes <= 0 || c.Bytes > NoteMaxMutateBytes {
+			return Control{}, fmt.Errorf("invalid note_mutate")
+		}
+	case ControlNoteMutateEnd:
+	case ControlNoteDone:
 	case ControlEphemeralCreate:
 		allowed["server_label"], allowed["source_authority"], allowed["cols"], allowed["rows"], allowed["workspace_scope"] = true, true, true, true, true
 		if c.ServerLabel == "" {

@@ -1068,6 +1068,88 @@ class HostConfigTest(unittest.TestCase):
             "file_browser": {"enabled": True, "magika_bin": "magika", "roots": [{"label": "w", "path": "/srv/work"}]},
         }))
 
+    def test_realm_storage_8_combination_matrix_and_notes_overlaps(self) -> None:
+        # Verify ALL 8 combinations of (image_staging, reviews, notes) produce
+        # exact ordered ReadWritePaths (staging -> reviews -> notes), both
+        # InaccessiblePaths lines appear simultaneously without overwriting,
+        # and notes works fully decoupled from file_browser.
+        for staging in (False, True):
+            for reviews in (False, True):
+                for notes in (False, True):
+                    label = f"s{int(staging)}r{int(reviews)}n{int(notes)}"
+                    value = fixture()
+                    value["realms"][0]["image_staging"] = staging
+                    if staging:
+                        value["front"]["image_upload_max_bytes"] = 4 << 20
+                    if reviews:
+                        value["realms"][0]["file_browser"] = {
+                            "enabled": True,
+                            "reviews": True,
+                            "roots": [{"label": "work", "path": "/srv/work"}],
+                        }
+                    if notes:
+                        value["realms"][0]["notes"] = True
+                    expected_rw = []
+                    if staging:
+                        expected_rw.append("/var/lib/persea-terminal-staging/desk-a7")
+                    if reviews:
+                        expected_rw.append("/var/lib/persea-terminal-reviews/desk-a7")
+                    if notes:
+                        expected_rw.append("/var/lib/persea-terminal-notes/desk-a7")
+
+                    release = self.root / f"storage-matrix-{label}"
+                    self.run_helper("render", self.write(value, f"storage-{label}.json"), release)
+                    unit_text = (release / "units/persea-terminal-broker-desk-a7.service").read_text(encoding="utf-8")
+                    rw_lines = [line.split("=", 1)[1] for line in unit_text.splitlines() if line.startswith("ReadWritePaths=")]
+                    self.assertEqual(rw_lines, expected_rw, f"combo={label}")
+
+                    front_unit = (release / "units/persea-terminal-front.service").read_text(encoding="utf-8")
+                    front_rw = [line for line in front_unit.splitlines() if line.startswith("ReadWritePaths=")]
+                    self.assertFalse(any("persea-terminal-reviews" in l for l in front_rw), label)
+                    self.assertFalse(any("persea-terminal-notes" in l for l in front_rw), label)
+                    inaccessible = [line.split("=", 1)[1] for line in front_unit.splitlines() if line.startswith("InaccessiblePaths=")]
+                    expected_inaccessible = []
+                    if reviews:
+                        expected_inaccessible.append("/var/lib/persea-terminal-reviews")
+                    if notes:
+                        expected_inaccessible.append("/var/lib/persea-terminal-notes")
+                    self.assertEqual(inaccessible, expected_inaccessible, f"combo={label}")
+
+                    broker_cfg = json.loads((release / "config/broker-desk-a7.json").read_text(encoding="utf-8"))
+                    front_cfg = json.loads((release / "config/front.json").read_text(encoding="utf-8"))
+                    if notes:
+                        self.assertEqual(broker_cfg["notes_dir"], "/var/lib/persea-terminal-notes/desk-a7")
+                        self.assertEqual(front_cfg["realms"][0]["notes"], True)
+                        if not reviews:
+                            self.assertNotIn("file_browser", broker_cfg)
+                            self.assertNotIn("file_browser", front_cfg["realms"][0])
+                    else:
+                        self.assertNotIn("notes_dir", broker_cfg)
+                        self.assertNotIn("notes", front_cfg["realms"][0])
+
+        # Custom notes_root validation & overlap rejections.
+        self.assert_invalid(lambda v: v["front"].update({"notes_root": "/srv/custom-notes"}))
+        self.assert_invalid(lambda v: (
+            v["front"].update({"notes_root": "/srv/work/notes"}),
+            v["realms"][0].update({"notes": True, "file_browser": {"enabled": True, "roots": [{"label": "w", "path": "/srv/work"}]}}),
+        ))
+        self.assert_invalid(lambda v: (
+            v["front"].update({"notes_root": "/srv"}),
+            v["realms"][0].update({"notes": True, "file_browser": {"enabled": True, "roots": [{"label": "w", "path": "/srv/work"}]}}),
+        ))
+        self.assert_invalid(lambda v: (
+            v["front"].update({"notes_root": "/var/lib/persea-terminal-reviews/sub"}),
+            v["realms"][0].update({"notes": True, "file_browser": {"enabled": True, "reviews": True, "roots": [{"label": "w", "path": "/srv/work"}]}}),
+        ))
+        self.assert_invalid(lambda v: (
+            v["front"].update({"notes_root": "/var/lib/persea-terminal-staging", "image_upload_max_bytes": 4 << 20}),
+            v["realms"][0].update({"notes": True, "image_staging": True}),
+        ))
+        self.assert_invalid(lambda v: (
+            v["front"].update({"diagnostic_trace_dir": "/var/lib/persea-terminal-notes/diag", "notes_root": "/var/lib/persea-terminal-notes"}),
+            v["realms"][0].update({"notes": True}),
+        ))
+
     def test_session_create_ephemeral_opt_in_and_limits(self) -> None:
         # Default: session_create without ephemeral_enabled omits ephemeral keys.
         base = fixture()

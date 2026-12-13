@@ -594,6 +594,10 @@ func (s *Server) handler() http.Handler {
 	mux.HandleFunc("GET /api/files/reviews", s.getFileReviews)
 	mux.HandleFunc("GET /api/files/reviews/list", s.listFileReviews)
 	mux.HandleFunc("POST /api/files/reviews/mutate", s.mutateFileReviews)
+	mux.HandleFunc("GET /api/notes", s.listNotes)
+	mux.HandleFunc("GET /api/notes/doc", s.getNoteDoc)
+	mux.HandleFunc("PUT /api/notes/doc", s.putNoteDoc)
+	mux.HandleFunc("POST /api/notes/mutate", s.mutateNote)
 	mux.HandleFunc("GET /api/keyboard-preferences", s.getKeyboardPreferences)
 	mux.HandleFunc("PUT /api/keyboard-preferences", s.putKeyboardPreferences)
 	mux.HandleFunc("GET /api/dashboard-preferences", s.dashboardPreferencesAPI)
@@ -668,6 +672,10 @@ func (s *Server) index(w http.ResponseWriter, r *http.Request) {
 	}
 	if revRealms := s.reviewRealms(); len(revRealms) > 0 {
 		metaTag := []byte(`<meta name="persea-review-realms" content="` + html.EscapeString(strings.Join(revRealms, ",")) + `">`)
+		body = bytes.Replace(body, []byte("</head>"), append(metaTag, []byte("</head>")...), 1)
+	}
+	if noteRealms := s.noteRealms(); len(noteRealms) > 0 {
+		metaTag := []byte(`<meta name="persea-note-realms" content="` + html.EscapeString(strings.Join(noteRealms, ",")) + `">`)
 		body = bytes.Replace(body, []byte("</head>"), append(metaTag, []byte("</head>")...), 1)
 	}
 	if len(s.cfg.Realms) > 0 {

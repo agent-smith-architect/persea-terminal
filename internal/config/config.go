@@ -202,8 +202,13 @@ type Broker struct {
 	ImageStagingDir    string `json:"image_staging_dir,omitempty"`
 	// ReviewRoot overrides DefaultReviewRoot for this host; empty means default.
 	// ReviewDir is the broker-owned 0700 directory for durable file reviews.
-	ReviewRoot         string `json:"review_root,omitempty"`
-	ReviewDir          string `json:"review_dir,omitempty"`
+	ReviewRoot string `json:"review_root,omitempty"`
+	ReviewDir  string `json:"review_dir,omitempty"`
+	// NotesRoot overrides DefaultNotesRoot for this host; empty means default.
+	// NotesDir is the broker-owned exact-0700 directory for durable Markdown notes,
+	// decoupled from file_browser and reviews.
+	NotesRoot          string `json:"notes_root,omitempty"`
+	NotesDir           string `json:"notes_dir,omitempty"`
 	FrontUIDConfigured bool   `json:"-"`
 }
 type Realm struct {
@@ -213,6 +218,7 @@ type Realm struct {
 	BrokerUID           uint32 `json:"broker_uid"`
 	FileBrowser         bool   `json:"file_browser,omitempty"`
 	Reviews             bool   `json:"reviews,omitempty"`
+	Notes               bool   `json:"notes,omitempty"`
 	BrokerUIDConfigured bool   `json:"-"`
 }
 type Ingress struct {
@@ -297,7 +303,10 @@ type Front struct {
 	ImageStagingRoot    string `json:"image_staging_root,omitempty"`
 	// ReviewRoot overrides DefaultReviewRoot for this host; the front never
 	// writes to it — brokers own per-realm review stores under it.
-	ReviewRoot          string `json:"review_root,omitempty"`
+	ReviewRoot string `json:"review_root,omitempty"`
+	// NotesRoot overrides DefaultNotesRoot for this host; the front never
+	// writes to it — it confines broker-returned note paths against it.
+	NotesRoot           string `json:"notes_root,omitempty"`
 	ImageUploadMaxBytes int    `json:"image_upload_max_bytes,omitempty"`
 	// FileUploadMaxBytes optionally raises or caps POST /api/session-files
 	// independently of image_upload_max_bytes (up to proto.MaxFile). Zero
@@ -425,12 +434,14 @@ func (c *Broker) UnmarshalJSON(data []byte) error {
 		ImageStagingDir    string              `json:"image_staging_dir"`
 		ReviewRoot         string              `json:"review_root"`
 		ReviewDir          string              `json:"review_dir"`
+		NotesRoot          string              `json:"notes_root"`
+		NotesDir           string              `json:"notes_dir"`
 	}
 	var v wire
 	if err := strictObject(data, &v); err != nil {
 		return err
 	}
-	c.Realm, c.Servers, c.SessionCreate, c.UnifiedTerminalDev, c.FileBrowser, c.ImageStagingRoot, c.ImageStagingDir, c.ReviewRoot, c.ReviewDir = v.Realm, v.Servers, v.SessionCreate, v.UnifiedTerminalDev, v.FileBrowser, v.ImageStagingRoot, v.ImageStagingDir, v.ReviewRoot, v.ReviewDir
+	c.Realm, c.Servers, c.SessionCreate, c.UnifiedTerminalDev, c.FileBrowser, c.ImageStagingRoot, c.ImageStagingDir, c.ReviewRoot, c.ReviewDir, c.NotesRoot, c.NotesDir = v.Realm, v.Servers, v.SessionCreate, v.UnifiedTerminalDev, v.FileBrowser, v.ImageStagingRoot, v.ImageStagingDir, v.ReviewRoot, v.ReviewDir, v.NotesRoot, v.NotesDir
 	if v.FrontUID != nil {
 		c.FrontUID, c.FrontUIDConfigured = *v.FrontUID, true
 	}
@@ -445,12 +456,13 @@ func (r *Realm) UnmarshalJSON(data []byte) error {
 		BrokerUID   *uint32 `json:"broker_uid"`
 		FileBrowser bool    `json:"file_browser"`
 		Reviews     bool    `json:"reviews"`
+		Notes       bool    `json:"notes"`
 	}
 	var v wire
 	if err := strictObject(data, &v); err != nil {
 		return err
 	}
-	r.Name, r.DisplayName, r.Socket, r.FileBrowser, r.Reviews = v.Name, v.DisplayName, v.Socket, v.FileBrowser, v.Reviews
+	r.Name, r.DisplayName, r.Socket, r.FileBrowser, r.Reviews, r.Notes = v.Name, v.DisplayName, v.Socket, v.FileBrowser, v.Reviews, v.Notes
 	if v.BrokerUID != nil {
 		r.BrokerUID, r.BrokerUIDConfigured = *v.BrokerUID, true
 	}
@@ -523,6 +535,27 @@ func LoadBroker(path string) (Broker, error) {
 			return c, fmt.Errorf("review_dir requires enabled file_browser with reviews=true")
 		}
 	}
+	notesRootExplicit := c.NotesRoot != ""
+	if c.NotesRoot == "" {
+		c.NotesRoot = DefaultNotesRoot
+	} else if !validImageStagingRoot(c.NotesRoot) {
+		return c, fmt.Errorf("notes_root must be a clean absolute path outside %s", strings.Join(forbiddenImageStagingParents, ", "))
+	}
+	if notesRootExplicit && c.NotesDir == "" {
+		return c, fmt.Errorf("notes_root requires notes_dir")
+	}
+	if pathOverlaps(c.NotesRoot, c.ImageStagingRoot) {
+		return c, fmt.Errorf("notes_root must not overlap image_staging_root")
+	}
+	if pathOverlaps(c.NotesRoot, c.ReviewRoot) {
+		return c, fmt.Errorf("notes_root must not overlap review_root")
+	}
+	if pathOverlaps(c.NotesRoot, DiagnosticTraceRoot) {
+		return c, fmt.Errorf("notes_root must not overlap diagnostic trace root")
+	}
+	if c.NotesDir != "" && !exactRealmSubdir(c.Realm, c.NotesRoot, c.NotesDir) {
+		return c, fmt.Errorf("notes_dir must equal <notes_root>/<realm>")
+	}
 	seen := map[string]bool{}
 	for _, s := range c.Servers {
 		if !labelRE.MatchString(s.Label) || seen[s.Label] || ((s.SocketName == "") == (s.SocketPath == "")) {
@@ -549,29 +582,42 @@ func LoadBroker(path string) (Broker, error) {
 		if c.ReviewDir == "" {
 			return c, fmt.Errorf("file_browser.reviews requires review_dir")
 		}
-		if err := validateReviewDirOutsideRoots(c.ReviewDir, c.FileBrowser.Roots); err != nil {
+		if err := validateDirOutsideRoots("review_dir", c.ReviewDir, c.FileBrowser.Roots); err != nil {
 			return c, err
+		}
+	}
+	if c.NotesDir != "" && c.FileBrowser != nil && len(c.FileBrowser.Roots) > 0 {
+		if err := validateDirOutsideRoots("notes_root", c.NotesRoot, c.FileBrowser.Roots); err != nil {
+			return c, err
+		}
+		if err := validateDirOutsideRoots("notes_dir", c.NotesDir, c.FileBrowser.Roots); err != nil {
+			return c, err
+		}
+	}
+	if c.NotesDir != "" && c.UnifiedTerminalDev != nil && c.UnifiedTerminalDev.RuntimeDir != "" {
+		if pathOverlaps(c.NotesDir, c.UnifiedTerminalDev.RuntimeDir) || pathOverlaps(c.NotesRoot, c.UnifiedTerminalDev.RuntimeDir) {
+			return c, fmt.Errorf("notes_dir must not overlap unified_terminal_dev.runtime_dir")
 		}
 	}
 	return c, nil
 }
 
-func validateReviewDirOutsideRoots(reviewDir string, roots []FileBrowserRoot) error {
-	resolvedReview, _ := filepath.EvalSymlinks(reviewDir)
+func validateDirOutsideRoots(label, dir string, roots []FileBrowserRoot) error {
+	resolvedDir, _ := filepath.EvalSymlinks(dir)
 	for _, root := range roots {
-		if pathOverlaps(reviewDir, root.Path) {
-			return fmt.Errorf("review_dir %q must not overlap file_browser root %q", reviewDir, root.Path)
+		if pathOverlaps(dir, root.Path) {
+			return fmt.Errorf("%s %q must not overlap file_browser root %q", label, dir, root.Path)
 		}
 		resolvedRoot, _ := filepath.EvalSymlinks(root.Path)
-		if resolvedRoot != "" && pathOverlaps(reviewDir, resolvedRoot) {
-			return fmt.Errorf("review_dir %q must not overlap resolved file_browser root %q", reviewDir, resolvedRoot)
+		if resolvedRoot != "" && pathOverlaps(dir, resolvedRoot) {
+			return fmt.Errorf("%s %q must not overlap resolved file_browser root %q", label, dir, resolvedRoot)
 		}
-		if resolvedReview != "" {
-			if pathOverlaps(resolvedReview, root.Path) {
-				return fmt.Errorf("resolved review_dir %q must not overlap file_browser root %q", resolvedReview, root.Path)
+		if resolvedDir != "" {
+			if pathOverlaps(resolvedDir, root.Path) {
+				return fmt.Errorf("resolved %s %q must not overlap file_browser root %q", label, resolvedDir, root.Path)
 			}
-			if resolvedRoot != "" && pathOverlaps(resolvedReview, resolvedRoot) {
-				return fmt.Errorf("resolved review_dir %q must not overlap resolved file_browser root %q", resolvedReview, resolvedRoot)
+			if resolvedRoot != "" && pathOverlaps(resolvedDir, resolvedRoot) {
+				return fmt.Errorf("resolved %s %q must not overlap resolved file_browser root %q", label, resolvedDir, resolvedRoot)
 			}
 		}
 	}
@@ -826,8 +872,26 @@ func LoadFront(path string) (Front, error) {
 	if pathOverlaps(c.ReviewRoot, c.ImageStagingRoot) {
 		return c, fmt.Errorf("review_root must not overlap image_staging_root")
 	}
-	if c.AgentAPI != nil && c.AgentAPI.Enabled && (pathOverlaps(filepath.Dir(c.AgentAPI.SocketPath), c.ImageStagingRoot) || pathOverlaps(filepath.Dir(c.AgentAPI.SocketPath), c.ReviewRoot)) {
-		return c, fmt.Errorf("agent_api.socket_path must not overlap staging or review root")
+	notesRootExplicit := c.NotesRoot != ""
+	if c.NotesRoot == "" {
+		c.NotesRoot = DefaultNotesRoot
+	} else if !validImageStagingRoot(c.NotesRoot) {
+		return c, fmt.Errorf("notes_root must be a clean absolute path outside %s", strings.Join(forbiddenImageStagingParents, ", "))
+	}
+	if pathOverlaps(c.NotesRoot, c.ImageStagingRoot) {
+		return c, fmt.Errorf("notes_root must not overlap image_staging_root")
+	}
+	if pathOverlaps(c.NotesRoot, c.ReviewRoot) {
+		return c, fmt.Errorf("notes_root must not overlap review_root")
+	}
+	if pathOverlaps(c.NotesRoot, DiagnosticTraceRoot) || (c.DiagnosticTraceDir != "" && pathOverlaps(c.NotesRoot, c.DiagnosticTraceDir)) {
+		return c, fmt.Errorf("notes_root must not overlap diagnostic trace dir")
+	}
+	if pathOverlaps(c.NotesRoot, filepath.Dir(c.AliasStorePath)) {
+		return c, fmt.Errorf("notes_root must not overlap front state directory")
+	}
+	if c.AgentAPI != nil && c.AgentAPI.Enabled && (pathOverlaps(filepath.Dir(c.AgentAPI.SocketPath), c.ImageStagingRoot) || pathOverlaps(filepath.Dir(c.AgentAPI.SocketPath), c.ReviewRoot) || pathOverlaps(filepath.Dir(c.AgentAPI.SocketPath), c.NotesRoot)) {
+		return c, fmt.Errorf("agent_api.socket_path must not overlap staging, review, or notes root")
 	}
 	if c.ImageUploadMaxBytes != 0 && (c.ImageUploadMaxBytes < 1<<20 || c.ImageUploadMaxBytes > proto.MaxImage) {
 		return c, fmt.Errorf("image_upload_max_bytes must be zero or between %d and %d", 1<<20, proto.MaxImage)
@@ -846,7 +910,11 @@ func LoadFront(path string) (Front, error) {
 	if c.UsageGaugeDir != "" && !validImageStagingRoot(c.UsageGaugeDir) {
 		return c, fmt.Errorf("usage_gauge_dir must be a clean absolute path outside %s", strings.Join(forbiddenImageStagingParents, ", "))
 	}
+	if c.UsageGaugeDir != "" && pathOverlaps(c.NotesRoot, c.UsageGaugeDir) {
+		return c, fmt.Errorf("notes_root must not overlap usage_gauge_dir")
+	}
 	seen := map[string]bool{}
+	anyNotes := false
 	for _, r := range c.Realms {
 		if !labelRE.MatchString(r.Name) || !validDisplayName(r.DisplayName) || seen[r.Name] || !filepath.IsAbs(r.Socket) || filepath.Clean(r.Socket) != r.Socket || !r.BrokerUIDConfigured {
 			return c, fmt.Errorf("invalid or duplicate realm %q", r.Name)
@@ -854,7 +922,13 @@ func LoadFront(path string) (Front, error) {
 		if r.Reviews && !r.FileBrowser {
 			return c, fmt.Errorf("realm %q reviews requires file_browser", r.Name)
 		}
+		if r.Notes {
+			anyNotes = true
+		}
 		seen[r.Name] = true
+	}
+	if notesRootExplicit && !anyNotes {
+		return c, fmt.Errorf("notes_root requires at least one realm with notes=true")
 	}
 	if c.HandleTTLSeconds == 0 {
 		c.HandleTTLSeconds = 120
@@ -887,6 +961,11 @@ const DefaultImageStagingRoot = "/var/lib/persea-terminal-staging"
 // file_browser roots.
 const DefaultReviewRoot = "/var/lib/persea-terminal-reviews"
 
+// DefaultNotesRoot is the default global subtree from which a broker derives
+// its realm-owned durable Markdown notes directory (<root>/<realm>). It is
+// completely decoupled from both image staging and file_browser reviews.
+const DefaultNotesRoot = "/var/lib/persea-terminal-notes"
+
 // forbiddenImageStagingParents are subtrees an image staging root may never
 // live under (or be): the front's exact-0700 state directory, the
 // world-writable ephemeral tree, and the read-only install root.
@@ -915,6 +994,14 @@ func imageStagingPath(realm, root, candidate string) bool {
 	relative, err := filepath.Rel(realmRoot, candidate)
 	return err == nil && (relative == "." ||
 		(relative != "" && relative != ".." && !strings.HasPrefix(relative, ".."+string(filepath.Separator))))
+}
+
+func exactRealmSubdir(realm, root, candidate string) bool {
+	if !labelRE.MatchString(realm) || root == "" || candidate == "" ||
+		!filepath.IsAbs(candidate) || filepath.Clean(candidate) != candidate || !imageStagingPathRE.MatchString(candidate) {
+		return false
+	}
+	return candidate == filepath.Join(root, realm)
 }
 
 // DiagnosticTraceRoot is the only filesystem subtree where the temporary

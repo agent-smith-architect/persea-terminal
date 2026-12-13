@@ -1761,6 +1761,28 @@ grep -Fq 'SIDECAR_STATE=purged:' "$TMP/sidecar-uninstall-purge.out" || fail 'exp
 ! grep -q '^MAIN_MUTATE ' "$FAKE_STATE/tailscale.log" || fail 'purging sidecar uninstall attempted to mutate the protected main node'
 pass 'explicit sidecar purge occurs only after Service clearing and unit stop'
 
+# Enable notes on desk-a7 before uninstall to verify 0700 provisioning,
+# verify.sh acceptance, and preservation across uninstall.sh.
+python3 - "$ROOT/etc/persea-terminal/host.json" <<'PY'
+import json, sys
+path = sys.argv[1]
+value = json.load(open(path, encoding="utf-8"))
+for realm in value["realms"]:
+    if realm["id"] == "desk-a7":
+        realm["notes"] = True
+with open(path, "w", encoding="utf-8") as handle:
+    json.dump(value, handle, separators=(",", ":"))
+    handle.write("\n")
+PY
+env "${hermetic_env[@]}" "PERSEA_DEPLOY_ROOT=$ROOT" PERSEA_TEST_HEAD=9999999999999999999999999999999999999999 "$DEPLOY_DIR/install.sh" --activate-local >/dev/null
+env "${hermetic_env[@]}" "PERSEA_DEPLOY_ROOT=$ROOT" "$DEPLOY_DIR/verify.sh" --require-active >/dev/null
+notes_dir="$ROOT/var/lib/persea-terminal-notes/desk-a7"
+[[ -d $notes_dir && ! -L $notes_dir && $(stat -c '%a' -- "$notes_dir") == 700 ]] || fail 'notes realm directory not provisioned with mode 0700'
+notes_sentinel="$TMP/notes-sentinel.md"
+printf '# Preserved Note\n\nKeep across uninstall.\n' >"$notes_sentinel"
+install -m 0600 "$notes_sentinel" "$notes_dir/keep.md"
+pass 'notes realm directory provisions cleanly at 0700 and passes verify.sh'
+
 alias_store="$ROOT/var/lib/persea-terminal/aliases.json"
 preferences_store="$ROOT/var/lib/persea-terminal/preferences.json"
 snippet_store="$ROOT/var/lib/persea-terminal/snippets.json"
@@ -1777,7 +1799,9 @@ workspace_store_preserved() {
     cmp -s -- "$workspace_store_sentinel" "$workspace_store" &&
     [[ $(stat -Lc '%a:%u:%g' -- "$workspace_store") == "$workspace_store_identity" ]]
 }
-env "${hermetic_env[@]}" "PERSEA_DEPLOY_ROOT=$ROOT" "$DEPLOY_DIR/uninstall.sh" >/dev/null
+env "${hermetic_env[@]}" "PERSEA_DEPLOY_ROOT=$ROOT" "$DEPLOY_DIR/uninstall.sh" >"$TMP/uninstall.out"
+grep -Fq "NOTES_PRESERVED=$ROOT/var/lib/persea-terminal-notes" "$TMP/uninstall.out" || fail 'uninstall did not report NOTES_PRESERVED'
+[[ -f $notes_dir/keep.md ]] && cmp -s -- "$notes_sentinel" "$notes_dir/keep.md" || fail 'uninstall removed or altered preserved notes file'
 [[ -f $alias_store && -f $preferences_store && -f $snippet_store && -d $ROOT/opt/persea-terminal/releases && -d $evidence_root && ! -e $ROOT/opt/persea-terminal/current ]] || fail 'uninstall removed recoverable state/evidence or retained current'
 workspace_store_preserved || fail 'uninstall changed workspace-store bytes, mode, ownership, type, or presence'
 workspace_store_backup="$TMP/workspace-store-delete-mutant.json"

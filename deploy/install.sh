@@ -503,6 +503,92 @@ for index in "${!PERSEA_REALM_IDS[@]}"; do
     persea_die "realm review directory owner mismatch: $realm_review_leaf (expected uid ${PERSEA_REALM_UIDS[index]}, got $leaf_uid)"
   fi
 done
+notes_root=$(persea_path "$(persea_release_notes_root "$release_dir")")
+has_any_notes=0
+for index in "${!PERSEA_REALM_IDS[@]}"; do
+  realm_id=${PERSEA_REALM_IDS[index]}
+  if grep -q '"notes_dir"' "$release_dir/config/broker-$realm_id.json"; then
+    has_any_notes=1
+    break
+  fi
+done
+if ((has_any_notes)); then
+  # Validate trusted ancestor chain and resolved non-overlap with ALL browse
+  # roots, staging_root, and review_root BEFORE creating or changing ownership.
+  python3 - "$notes_root" "$PERSEA_HERMETIC" "$staging_root" "$review_root" "$release_dir"/config/broker-*.json <<'PY' || persea_die 'unsafe notes_root ancestor or path overlap'
+import json, os, stat, sys
+notes_root = sys.argv[1]
+hermetic = sys.argv[2] == "1"
+staging_root = sys.argv[3]
+review_root = sys.argv[4]
+broker_cfgs = sys.argv[5:]
+cursor = notes_root
+while True:
+    if os.path.lexists(cursor):
+        st = os.lstat(cursor)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            raise SystemExit(f"unsafe notes ancestor (not real dir): {cursor}")
+        if not hermetic and st.st_uid != 0:
+            raise SystemExit(f"notes ancestor not root-owned: {cursor}")
+        if not (st.st_mode & stat.S_ISVTX) and (stat.S_IMODE(st.st_mode) & 0o022):
+            raise SystemExit(f"notes ancestor group/other writable: {cursor}")
+    if cursor == "/":
+        break
+    parent = os.path.dirname(cursor)
+    if parent == cursor:
+        break
+    cursor = parent
+resolved_notes = os.path.realpath(notes_root)
+def overlap(a, b):
+    return a == b or a.startswith(b + "/") or b.startswith(a + "/")
+for other, label in ((staging_root, "staging_root"), (review_root, "review_root")):
+    rother = os.path.realpath(other)
+    if overlap(resolved_notes, other) or overlap(resolved_notes, rother):
+        raise SystemExit(f"resolved notes_root {resolved_notes} overlaps {label} {other} ({rother})")
+for cfg_path in broker_cfgs:
+    cfg = json.load(open(cfg_path, encoding="utf-8"))
+    fb = cfg.get("file_browser") or {}
+    for root_entry in fb.get("roots") or []:
+        rp = root_entry.get("path") or ""
+        if not rp:
+            continue
+        rrp = os.path.realpath(rp)
+        if overlap(resolved_notes, rp) or overlap(resolved_notes, rrp):
+            raise SystemExit(f"resolved notes_root {resolved_notes} overlaps browse root {rp} ({rrp})")
+PY
+fi
+for index in "${!PERSEA_REALM_IDS[@]}"; do
+  realm_id=${PERSEA_REALM_IDS[index]}
+  grep -q '"notes_dir"' "$release_dir/config/broker-$realm_id.json" || continue
+  if [[ ! -d $notes_root ]]; then
+    if [[ $PERSEA_HERMETIC == 1 ]]; then install -d -m 0711 "$notes_root"; else install -d -o root -g root -m 0711 "$notes_root"; fi
+  fi
+  persea_require_safe_directory "$notes_root"
+  realm_notes_leaf="$notes_root/$realm_id"
+  if [[ -L $realm_notes_leaf ]]; then
+    echo "Refusing symlinked realm notes directory: $realm_notes_leaf" >&2
+    exit 1
+  fi
+  if [[ -e $realm_notes_leaf && ! -d $realm_notes_leaf ]]; then
+    echo "Refusing non-directory realm notes path: $realm_notes_leaf" >&2
+    exit 1
+  fi
+  if [[ $PERSEA_HERMETIC == 1 ]]; then
+    install -d -m 0700 "$realm_notes_leaf"
+  else
+    install -d -o "${PERSEA_REALM_USERS[index]}" -g "$PERSEA_GROUP" -m 0700 "$realm_notes_leaf"
+  fi
+  if [[ -L $realm_notes_leaf || ! -d $realm_notes_leaf ]]; then
+    persea_die "realm notes directory is unsafe: $realm_notes_leaf"
+  fi
+  read -r leaf_uid leaf_mode < <(stat -c '%u %a' -- "$realm_notes_leaf")
+  if [[ $leaf_mode != 700 ]]; then
+    persea_die "realm notes directory must have mode 0700: $realm_notes_leaf (got $leaf_mode)"
+  fi
+  if [[ $PERSEA_HERMETIC != 1 && $leaf_uid != "${PERSEA_REALM_UIDS[index]}" ]]; then
+    persea_die "realm notes directory owner mismatch: $realm_notes_leaf (expected uid ${PERSEA_REALM_UIDS[index]}, got $leaf_uid)"
+  fi
+done
 if python3 -c 'import json,sys; d=json.load(open(sys.argv[1], encoding="utf-8")); a=d.get("agent_api"); sys.exit(0 if isinstance(a, dict) and a.get("enabled") is True else 1)' "$release_dir/config/front.json"; then
   agent_socket_dir=$(persea_path /var/lib/persea-terminal-agent)
   if [[ $PERSEA_HERMETIC == 1 ]]; then

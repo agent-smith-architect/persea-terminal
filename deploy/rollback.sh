@@ -181,7 +181,10 @@ from pathlib import Path
 
 managed = re.compile(r"^(?:file-[0-9a-f]{32}(?:\.[a-z0-9]{1,12}|\.tar\.(?:gz|bz2|xz|zst|lz4))?|\.file-[0-9a-f]{32}\.tmp)$")
 dirs: set[Path] = set()
+protected_dirs: set[str] = set()
 root_prefix = os.environ.get("PERSEA_ROOT", "")
+def overlap(a: str, b: str) -> bool:
+    return a == b or a.startswith(b + "/") or b.startswith(a + "/")
 for rel in sys.argv[1:]:
     cfg_dir = Path(rel) / "config"
     if not cfg_dir.is_dir():
@@ -191,9 +194,21 @@ for rel in sys.argv[1:]:
             data = json.loads(broker_cfg.read_text(encoding="utf-8"))
         except Exception:
             continue
+        for key in ("notes_dir", "review_dir"):
+            protected = data.get(key)
+            if isinstance(protected, str) and protected.startswith("/"):
+                protected_dirs.add(os.path.normpath(root_prefix + protected))
         staging = data.get("image_staging_dir")
         if isinstance(staging, str) and staging.startswith("/"):
-            dirs.add(Path(root_prefix + staging))
+            dirs.add(Path(os.path.normpath(root_prefix + staging)))
+
+for directory in sorted(dirs):
+    sdir = str(directory)
+    rdir = os.path.realpath(sdir)
+    for protected in sorted(protected_dirs):
+        rprot = os.path.realpath(protected)
+        if overlap(sdir, protected) or overlap(rdir, rprot):
+            raise SystemExit(f"refusing rollback staging cleanup: {sdir} overlaps protected store {protected}")
 
 for directory in sorted(dirs):
     try:
