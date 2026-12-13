@@ -37,6 +37,9 @@ func f1Preferences(t *testing.T, body string) Preferences {
 	if _, ok := keys["composer_font_size"]; !ok {
 		p.ComposerFontSize = preferenceDefaultComposerFontSize
 	}
+	if _, ok := keys["terminal_font"]; !ok {
+		p.TerminalFont = preferenceDefaultTerminalFont
+	}
 	return p
 }
 

@@ -1,3 +1,45 @@
+/* Self-hosted JetBrains Mono (SIL OFL 1.1) — Regular (400) + SemiBold mapped
+   to bold (700) so xterm, scrollback history, frozen selection, and Reader Split
+   share exact cell metrics and crisp stroke weight without synthetic faux bold. */
+@font-face {
+  font-family: "Persea Mono";
+  src: url("./fonts/JetBrainsMono-Regular.woff2") format("woff2");
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+@font-face {
+  font-family: "Persea Mono";
+  src: url("./fonts/JetBrainsMono-SemiBold.woff2") format("woff2");
+  font-weight: 700;
+  font-style: normal;
+  font-display: swap;
+}
+
+.persea-unified-xterm .xterm-rows,
+.persea-unified-select__body,
+.persea-unified-history,
+.persea-unified-reader__body,
+.dashboard-appearance__sample {
+  font-variant-ligatures: none;
+  font-feature-settings: "liga" 0, "calt" 0;
+  font-synthesis-weight: none;
+}
+
+/* On HiDPI / Retina screens (2x+), grayscale antialiasing avoids macOS
+   subpixel stroke bloom on light-on-dark monospace text without thinning 1x
+   displays. */
+@media (min-resolution: 2dppx) {
+  .persea-unified-xterm .xterm-rows,
+  .persea-unified-select__body,
+  .persea-unified-history,
+  .persea-unified-reader__body,
+  .dashboard-appearance__sample {
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+}
+
 html,
 body,
 #app {
@@ -8,19 +50,21 @@ body,
 
 body {
   overflow: hidden;
-  background: #0b0f14;
+  background: #16181c;
 }
 
 /* preferences's three page tokens. Theme choice is a closed data attribute, so a
    live switch needs no inline style, no new style node and no CSP exception. */
 body,
 .persea-unified-terminal[data-theme="default"] {
-  --persea-page-bg: #0b0f14;
-  --persea-terminal-bg: #111318;
-  --persea-chrome-bg: #1b1e25;
-  --persea-chrome-fg: #f3f4f6;
-  --persea-accent: #8fc7ff;
+  --persea-page-bg: #16181c;
+  --persea-terminal-bg: #1c1e22;
+  --persea-chrome-bg: #24272e;
+  --persea-chrome-fg: #e4e6ea;
+  --persea-accent: #5a9eff;
 }
+body[data-persea-theme="persea-midnight"],
+.persea-unified-terminal[data-theme="persea-midnight"] { --persea-page-bg: #0b0f14; --persea-terminal-bg: #111318; --persea-chrome-bg: #1b1e25; --persea-chrome-fg: #f3f4f6; --persea-accent: #8fc7ff; }
 body[data-persea-theme="rose-pine"],
 .persea-unified-terminal[data-theme="rose-pine"] { --persea-page-bg: #12101c; --persea-terminal-bg: #191724; --persea-chrome-bg: #26233a; --persea-chrome-fg: #e0def4; --persea-accent: #c4a7e7; }
 body[data-persea-theme="rose-pine-dawn"],
@@ -55,7 +99,7 @@ body,
   --persea-chrome-control-bg: color-mix(in srgb, var(--persea-accent) 12%, var(--persea-chrome-bg));
 }
 
-body[data-persea-theme] { background: var(--persea-page-bg, #0b0f14); }
+body[data-persea-theme] { background: var(--persea-page-bg, #16181c); }
 
 .persea-terminal-fatal {
   box-sizing: border-box;

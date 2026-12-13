@@ -1656,8 +1656,8 @@ async function main() {
         const match = /UNIFIED_THEME_IDS = Object\.freeze\(\[([^\]]+)\]/.exec(source);
         return match ? match[1].split(",").map((entry) => entry.trim().replace(/^"|"$/g, "")).filter(Boolean) : [];
       })();
-      if (themeIDs.join(",") !== "default,rose-pine,rose-pine-dawn,solarized-dark,gruvbox-dark,one-dark,dracula,catppuccin-mocha") {
-        fail("theme-persistence", "the theme module does not expose the closed eight-theme catalog", themeIDs);
+      if (themeIDs.join(",") !== "default,persea-midnight,rose-pine,rose-pine-dawn,solarized-dark,gruvbox-dark,one-dark,dracula,catppuccin-mocha") {
+        fail("theme-persistence", "the theme module does not expose the closed nine-theme catalog", themeIDs);
       }
       for (const id of themeIDs) {
         if (id !== "default") await chooseTheme(id);

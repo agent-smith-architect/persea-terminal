@@ -3,6 +3,7 @@ import { boundedFetch } from "./bounded_fetch";
 import { readScrollbackRows } from "./scrollback_preferences";
 import { stageSessionAttachment } from "./image_staging_client";
 import type { OperatorPreferencePort } from "./operator_preferences";
+import { DEFAULT_TERMINAL_FONT, measureTerminalCell } from "./terminal_typography";
 import type { SnippetServicePort } from "./snippet_client";
 import type { FileLinkTarget } from "./terminal_links";
 import {
@@ -1061,9 +1062,21 @@ export class QuickShellDrawer {
       this.discoveryRetryAttempt = 0;
       this.scheduleDiscoveryRefresh(150);
     };
+    const onPageHide = () => {
+      if (this.disposed) return;
+      this.clearDiscoveryRetry();
+      if (this.discoveryDebounceTimer !== undefined) {
+        clearTimeout(this.discoveryDebounceTimer);
+        this.discoveryDebounceTimer = undefined;
+      }
+      this.discoveryAbort?.abort();
+      this.attachAbort?.abort();
+      this.launchAbort?.abort();
+    };
     this.win.addEventListener("resize", onViewportChange);
     this.win.addEventListener("online", onForegroundDiscovery);
     this.win.addEventListener("pageshow", onPageShow);
+    this.win.addEventListener("pagehide", onPageHide);
     doc.addEventListener("visibilitychange", onForegroundDiscovery);
     const vv = this.win.visualViewport;
     vv?.addEventListener("resize", onViewportChange);
@@ -1185,6 +1198,7 @@ export class QuickShellDrawer {
       () => this.win.removeEventListener("resize", onViewportChange),
       () => this.win.removeEventListener("online", onForegroundDiscovery),
       () => this.win.removeEventListener("pageshow", onPageShow),
+      () => this.win.removeEventListener("pagehide", onPageHide),
       () => doc.removeEventListener("visibilitychange", onForegroundDiscovery),
       () => vv?.removeEventListener("resize", onViewportChange),
       () => vv?.removeEventListener("scroll", onViewportChange),
@@ -2478,9 +2492,11 @@ export class QuickShellDrawer {
     const availW = hostRect.width > 120 ? hostRect.width : surfaceRect.width;
     const availH = hostRect.height > 80 ? hostRect.height : Math.max(0, surfaceRect.height - 40);
     if (!(availW > 120 && availH > 80)) return fallback;
-    const fontSize = this.options.preferences?.snapshot().preferences.fontSize ?? 14;
-    const cellW = Math.max(6, fontSize * 0.602);
-    const cellH = Math.max(12, Math.ceil(fontSize * 1.25));
+    const prefs = this.options.preferences?.snapshot().preferences;
+    const fontSize = prefs?.fontSize ?? 14;
+    const cell = measureTerminalCell(fontSize, prefs?.terminalFont ?? DEFAULT_TERMINAL_FONT);
+    const cellW = cell.width;
+    const cellH = cell.height;
     const folded = !this.isCoarsePointer() && (surfaceRect.width >= 760 || (this.shortState && surfaceRect.width >= 560));
     const innerToolbarH = folded ? 0 : 32;
     const rawCols = Math.floor((availW - 24) / cellW);

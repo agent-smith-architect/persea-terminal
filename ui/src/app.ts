@@ -20,6 +20,7 @@ import { stageSessionAttachment } from "./image_staging_client";
 import { createCommittedSessionRecorder, dropPendingSession, pendingIdentityFromSession, sessionScopeIdentity, takePendingSession, writeLastSession, type PendingSessionIdentity } from "./session_memory";
 import { SnippetService, deviceOrigin } from "./snippet_client";
 import { OperatorPreferencesService } from "./operator_preferences";
+import { ensureTerminalFontsLoaded } from "./terminal_typography";
 import { WorkspaceAPI } from "./workspace_api";
 import { workspacePosture } from "./workspace_layout";
 import { leaf, sameSession, sessionKey, split, validateWorkspaceTree, type SessionSelector, type SplitDirection } from "./workspace_model";
@@ -208,7 +209,10 @@ async function mountUnifiedTerminal(params: MountUnifiedTerminalOptions): Promis
   // Failure resolves to bounded defaults; it never blocks attachment use.
   const preferences = params.preferences ?? new OperatorPreferencesService();
   const capabilities = readDocumentCapabilities(document);
-  if (!params.preferences) await preferences.load();
+  await Promise.all([
+    params.preferences ? Promise.resolve() : preferences.load(),
+    ensureTerminalFontsLoaded(),
+  ]);
   if (mountGen !== terminalMountGeneration) {
     snippets.dispose();
     committedSession.abandon();
@@ -869,7 +873,10 @@ async function mountAdoptEntry(
 ): Promise<void> {
   const abort = new AbortController();
   const preferences = new OperatorPreferencesService();
-  await preferences.load().catch(() => undefined);
+  await Promise.all([
+    preferences.load().catch(() => undefined),
+    ensureTerminalFontsLoaded(),
+  ]);
   if (abort.signal.aborted || routeGen !== routeBootGeneration) return;
   document.body.dataset.perseaTheme = preferences.snapshot().preferences.theme;
   const disposeTap = installTapFeedback(document);

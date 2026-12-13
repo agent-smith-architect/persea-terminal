@@ -39,7 +39,7 @@ func TestPreferencesStoreReadsPreComposerFontRecord(t *testing.T) {
 
 	// A write over it states the face, and every other field survives.
 	next, err := s.put("operator@example.com", Preferences{
-		Version: 1, Theme: "one-dark", FontSize: fontPtr(16), ComposerFontSize: 11, TerminalPosition: preferenceDefaultTerminalPosition,
+		Version: 1, Theme: "one-dark", FontSize: fontPtr(16), ComposerFontSize: 11, TerminalPosition: preferenceDefaultTerminalPosition, TerminalFont: preferenceDefaultTerminalFont,
 		DefaultSession: &DefaultSession{Realm: "desk-a7", Server: "primary", Name: "work"},
 	}, 3)
 	if err != nil || next.ComposerFontSize != 11 || next.Revision != 4 {
@@ -70,7 +70,7 @@ func TestPreferencesComposerFontSizeRange(t *testing.T) {
 		size  int
 		valid bool
 	}{{8, false}, {9, true}, {13, true}, {24, true}, {25, false}, {0, false}, {-1, false}} {
-		err := validatePreferences(Preferences{Version: 1, Theme: "default", ComposerFontSize: c.size, TerminalPosition: preferenceDefaultTerminalPosition})
+		err := validatePreferences(Preferences{Version: 1, Theme: "default", ComposerFontSize: c.size, TerminalPosition: preferenceDefaultTerminalPosition, TerminalFont: preferenceDefaultTerminalFont})
 		if (err == nil) != c.valid {
 			t.Fatalf("composer face %d -> %v, wanted valid=%v", c.size, err, c.valid)
 		}

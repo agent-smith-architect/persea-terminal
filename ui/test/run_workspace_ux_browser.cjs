@@ -5353,6 +5353,7 @@ async function main() {
       await control({ clearEphemeralScope: legacyTarget.sessionId });
       await page.locator('.ws-workspace-tab[data-ws-workspace="Alpha"]').click();
       await page.waitForFunction(() => document.querySelector('.ws-workspace-tab[data-ws-current="true"]')?.dataset.wsWorkspace === "Alpha");
+      await page.waitForFunction(() => document.querySelector(".ws-workspace-quick-shell")?.dataset.wsQuickShellLive === "true", undefined, { timeout: 5000 });
       await page.reload({ waitUntil: "load" });
       await page.waitForFunction(() => document.querySelectorAll('.ws-cell[data-ws-state="live"] .xterm-rows').length === 2);
       await page.waitForFunction(() => document.querySelector(".ws-workspace-quick-shell")?.dataset.wsQuickShellLive === "true", undefined, { timeout: 5000 });

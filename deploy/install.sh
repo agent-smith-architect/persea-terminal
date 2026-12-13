@@ -245,6 +245,18 @@ cp -- "$build_binary" "$stage/bin/persea-terminal"
 for asset in "${new_release_ui_assets[@]}"; do
   cp -- "$src/ui/dist/$asset" "$stage/ui/$asset"
 done
+if [[ -d $src/ui/dist/fonts && ! -L $src/ui/dist/fonts ]]; then
+  mkdir -m 0700 -- "$stage/ui/fonts"
+  shopt -s nullglob
+  font_assets=("$src/ui/dist/fonts"/*.woff2)
+  shopt -u nullglob
+  for font in "${font_assets[@]}"; do
+    [[ -f $font && ! -L $font ]] || persea_die "fresh UI build has unsafe font asset: $font"
+    cp -- "$font" "$stage/ui/fonts/$(basename -- "$font")"
+  done
+elif grep -q '/fonts/' "$src/ui/dist/app.css"; then
+  persea_die 'fresh UI build references /fonts/ assets but dist/fonts is missing'
+fi
 cp -- "$SCRIPT_DIR/probe-unix.py" "$stage/$PERSEA_PROBE_HELPER"
 cp -- "$SCRIPT_DIR/host-config.py" "$stage/libexec/host-config.py"
 rendered="$build_root/rendered-host"
@@ -255,7 +267,7 @@ cp -a -- "$rendered/units/." "$stage/units/"
 finalize_release_stage() {
   local source_stage=$1
   chmod 0555 "$source_stage/bin/persea-terminal"
-  chmod 0444 "$source_stage/ui"/* "$source_stage/config"/* "$source_stage/units"/* "$source_stage/libexec"/*
+  find "$source_stage/ui" "$source_stage/config" "$source_stage/units" "$source_stage/libexec" -type f -exec chmod 0444 {} +
   (cd "$source_stage" && while IFS= read -r path; do sha256sum "$path"; done < <(find bin libexec ui config units -type f -printf '%p\n' | LC_ALL=C sort) >MANIFEST.sha256)
   chmod 0444 "$source_stage/MANIFEST.sha256"
 }

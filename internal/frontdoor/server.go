@@ -94,6 +94,9 @@ func init() {
 	if err := mime.AddExtensionType(".webmanifest", "application/manifest+json"); err != nil {
 		panic("static manifest media type: " + err.Error())
 	}
+	if err := mime.AddExtensionType(".woff2", "font/woff2"); err != nil {
+		panic("static font media type: " + err.Error())
+	}
 }
 
 const styleNoncePlaceholder = "__PERSEA_STYLE_NONCE__"
@@ -489,6 +492,43 @@ func validateStaticDir(staticDir string) error {
 		}
 		if !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 {
 			return fmt.Errorf("static bundle file %s must be a regular file", name)
+		}
+	}
+	if err := validateCSSAssetRefs(staticDir); err != nil {
+		return err
+	}
+	return nil
+}
+
+var cssFontRefRE = regexp.MustCompile(`url\(["']?(/fonts/[A-Za-z0-9._-]+\.woff2)["']?\)`)
+
+// validateCSSAssetRefs verifies that every self-hosted font URL referenced by
+// app.css exists as a regular non-symlink file inside staticDir, so a broken
+// or incomplete release bundle fails startup rather than serving 404 fonts.
+func validateCSSAssetRefs(staticDir string) error {
+	cssBytes, err := os.ReadFile(filepath.Join(staticDir, "app.css"))
+	if err != nil {
+		return fmt.Errorf("read static app.css: %w", err)
+	}
+	matches := cssFontRefRE.FindAllSubmatch(cssBytes, -1)
+	seen := make(map[string]struct{}, len(matches))
+	for _, match := range matches {
+		ref := string(match[1])
+		if _, ok := seen[ref]; ok {
+			continue
+		}
+		seen[ref] = struct{}{}
+		rel := strings.TrimPrefix(ref, "/")
+		if strings.Contains(rel, "..") {
+			return fmt.Errorf("static bundle font reference %s is unsafe", ref)
+		}
+		full := filepath.Join(staticDir, filepath.FromSlash(rel))
+		info, err := os.Lstat(full)
+		if err != nil {
+			return fmt.Errorf("static bundle font %s: %w", rel, err)
+		}
+		if !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("static bundle font %s must be a regular file", rel)
 		}
 	}
 	return nil

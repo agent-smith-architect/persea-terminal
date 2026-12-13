@@ -9,11 +9,11 @@
 
 :root,
 body.ws-document {
-  --ws-bg: #0b0f14;
-  --ws-surface: #111318;
-  --ws-chrome: #1b1e25;
-  --ws-fg: #f3f4f6;
-  --ws-accent: #8fc7ff;
+  --ws-bg: #16181c;
+  --ws-surface: #1c1e22;
+  --ws-chrome: #24272e;
+  --ws-fg: #e4e6ea;
+  --ws-accent: #5a9eff;
   --ws-muted: color-mix(in srgb, var(--ws-fg) 72%, var(--ws-bg));
   --ws-border: color-mix(in srgb, var(--ws-fg) 18%, var(--ws-bg));
   --ws-border-strong: color-mix(in srgb, var(--ws-fg) 30%, var(--ws-bg));
@@ -39,6 +39,9 @@ body.ws-document {
   --ws-pane-lead: 1.25rem;
   --ws-pane-trail: 0.25rem;
   color-scheme: dark;
+}
+body.ws-document[data-ws-theme="persea-midnight"] {
+  --ws-bg: #0b0f14; --ws-surface: #111318; --ws-chrome: #1b1e25; --ws-fg: #f3f4f6; --ws-accent: #8fc7ff;
 }
 body.ws-document[data-ws-theme="rose-pine"] {
   --ws-bg: #12101c; --ws-surface: #191724; --ws-chrome: #26233a; --ws-fg: #e0def4; --ws-accent: #c4a7e7;

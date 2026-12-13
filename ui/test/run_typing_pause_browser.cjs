@@ -69,6 +69,12 @@ async function main() {
     ["/typing_pause_browser_harness.css", [path.join(UI, "test/typing_pause_browser_harness.css"), "text/css"]],
     ["/typing_pause_browser_harness.js", [path.join(UI, "dist/test/typing_pause_browser_harness.js"), "text/javascript"]],
   ]);
+  const fontsDir = path.join(UI, "dist/fonts");
+  if (fs.existsSync(fontsDir)) {
+    for (const entry of fs.readdirSync(fontsDir)) {
+      if (entry.endsWith(".woff2")) files.set(`/fonts/${entry}`, [path.join(fontsDir, entry), "font/woff2"]);
+    }
+  }
   const server = http.createServer((request, response) => {
     response.setHeader("Content-Security-Policy", CSP);
     if (request.url === "/") { response.setHeader("Content-Type", "text/html"); response.end(html); return; }
@@ -1079,7 +1085,7 @@ async function composerHistory(browser, origin) {
   const clipped = phoneMetrics.buttons.filter((b) => b.left < -0.5 || b.right > 320.5);
   assert(clipped.length === 0, `phone-320 clipped history controls: ${JSON.stringify(clipped)}`);
 
-  const themes = ["default", "rose-pine", "rose-pine-dawn", "solarized-dark", "gruvbox-dark", "one-dark", "dracula", "catppuccin-mocha"];
+  const themes = ["default", "persea-midnight", "rose-pine", "rose-pine-dawn", "solarized-dark", "gruvbox-dark", "one-dark", "dracula", "catppuccin-mocha"];
   for (const theme of themes) {
     await phonePage.evaluate((id) => window.__typing_pause.setTheme(id), theme);
     const samples = await phonePage.evaluate(() => {

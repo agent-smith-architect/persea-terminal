@@ -25,6 +25,12 @@ async function main() {
     ["/loading_state_browser_harness.css", [path.join(UI, "test/loading_state_browser_harness.css"), "text/css"]],
     ["/loading_state_browser_harness.js", [path.join(UI, "dist/test/loading_state_browser_harness.js"), "text/javascript"]],
   ]);
+  const fontsDir = path.join(UI, "dist/fonts");
+  if (fs.existsSync(fontsDir)) {
+    for (const entry of fs.readdirSync(fontsDir)) {
+      if (entry.endsWith(".woff2")) files.set(`/fonts/${entry}`, [path.join(fontsDir, entry), "font/woff2"]);
+    }
+  }
   const server = http.createServer((request, response) => {
     response.setHeader("Content-Security-Policy", CSP);
     if (request.url === "/") { response.setHeader("Content-Type", "text/html"); response.end(html); return; }

@@ -53,7 +53,17 @@ const STATE = `(() => {
       actionsHiddenAttr: c.querySelector(".ws-cell__state-actions")?.hidden ?? null,
       xterm: !!c.querySelector(".xterm"), pages: c.querySelectorAll(".persea-unified-terminal").length,
       rows: c.querySelector(".xterm-rows")?.textContent ?? "", rowCount: c.querySelector(".xterm-rows")?.children.length ?? 0,
-      textarea: rect(c.querySelector(".xterm-helper-textarea")), screen: rect(c.querySelector(".xterm-screen")),
+      textarea: rect(c.querySelector(".xterm-helper-textarea")),
+      screen: (() => {
+        const s = c.querySelector(".xterm-screen");
+        if (!s) return null;
+        const sr = s.getBoundingClientRect();
+        const clip = (c.querySelector(".persea-unified-scroll") || c).getBoundingClientRect();
+        const left = Math.max(sr.left, clip.left), right = Math.min(sr.right, clip.right);
+        const top = Math.max(sr.top, clip.top), bottom = Math.min(sr.bottom, clip.bottom);
+        if (right <= left || bottom <= top) return rect(s);
+        return { x: Math.round((left + right) / 2), y: Math.round((top + bottom) / 2), w: Math.round(sr.width), h: Math.round(sr.height) };
+      })(),
       viewPoint: view && visible(view) && inside(view, c) ? rect(view) : null,
       viewPopover: (() => {
         const popover = c.querySelector(".persea-unified-view-popover");

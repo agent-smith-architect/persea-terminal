@@ -115,6 +115,12 @@ async function startStack({ tls }) {
     "/icon-512.png": { file: "dist/icon-512.png", type: "image/png" },
     "/apple-touch-icon.png": { file: "dist/apple-touch-icon.png", type: "image/png" },
   };
+  const fontsDir = path.join(UI, "dist/fonts");
+  if (fs.existsSync(fontsDir)) {
+    for (const entry of fs.readdirSync(fontsDir)) {
+      if (entry.endsWith(".woff2")) files[`/fonts/${entry}`] = { file: `dist/fonts/${entry}`, type: "font/woff2" };
+    }
+  }
 
   const state = {
     // Which sessions the authoritative inventory reports, and in what unified

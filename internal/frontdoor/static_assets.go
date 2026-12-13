@@ -75,6 +75,17 @@ func staticAssets(directory string, versions assetVersions) http.Handler {
 		case "/app.css", "/xterm.css":
 			mediaType = "text/css; charset=utf-8"
 		default:
+			if strings.HasPrefix(r.URL.Path, "/fonts/") && strings.HasSuffix(r.URL.Path, ".woff2") {
+				base := strings.TrimPrefix(r.URL.Path, "/fonts/")
+				if base != "" && !strings.ContainsAny(base, `/\`) && base != "." && base != ".." {
+					target := filepath.Join(directory, "fonts", base)
+					if info, err := os.Lstat(target); err == nil && info.Mode().IsRegular() && info.Mode()&os.ModeSymlink == 0 {
+						w.Header().Set("Content-Type", "font/woff2")
+						w.Header().Set("Cache-Control", immutableAssetCacheControl)
+						w.Header().Del("Set-Cookie")
+					}
+				}
+			}
 			plain.ServeHTTP(w, r)
 			return
 		}

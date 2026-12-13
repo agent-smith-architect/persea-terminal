@@ -120,7 +120,15 @@ mkdir -m 0700 "$RUNTIME_DIR/ui"
 for bundle_file in index.html app.js liveness-worker.js syntax-worker.js app.css xterm.css app.js.gz liveness-worker.js.gz syntax-worker.js.gz app.css.gz xterm.css.gz THIRD_PARTY_NOTICES.txt manifest.webmanifest icon-192.png icon-512.png apple-touch-icon.png; do
   cp -- "$PROJECT_DIR/ui/dist/$bundle_file" "$RUNTIME_DIR/ui/$bundle_file"
 done
-chmod 0600 "$RUNTIME_DIR/ui/"*
+if [[ -d "$PROJECT_DIR/ui/dist/fonts" ]]; then
+  mkdir -m 0700 "$RUNTIME_DIR/ui/fonts"
+  shopt -s nullglob
+  for font_file in "$PROJECT_DIR/ui/dist/fonts"/*.woff2; do
+    cp -- "$font_file" "$RUNTIME_DIR/ui/fonts/$(basename -- "$font_file")"
+  done
+  shopt -u nullglob
+fi
+find "$RUNTIME_DIR/ui" -type f -exec chmod 0600 {} +
 
 printf '%s\n' \
   'set -g history-limit 10000' \

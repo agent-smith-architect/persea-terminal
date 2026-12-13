@@ -120,7 +120,11 @@ type preferencesWire struct {
 	// incomplete record. A *string reads absent and null alike as nil, and the
 	// schema admits neither.
 	TerminalPosition *string         `json:"terminal_position"`
-	DefaultSession   json.RawMessage `json:"default_session"`
+	// terminal_font is forward-compatible: when omitted by an older client,
+	// PUT preserves the operator's stored choice (or defaults to persea-mono).
+	// When present, null or any unknown value is rejected with 400.
+	TerminalFont   json.RawMessage `json:"terminal_font"`
+	DefaultSession json.RawMessage `json:"default_session"`
 }
 
 func (s *Server) putPreferences(w http.ResponseWriter, r *http.Request) {
@@ -157,7 +161,18 @@ func (s *Server) putPreferences(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid preferences request", http.StatusBadRequest)
 		return
 	}
-	prefs := Preferences{Version: *wire.Version, Theme: *wire.Theme, ComposerFontSize: preferenceDefaultComposerFontSize, TerminalPosition: *wire.TerminalPosition}
+	prefs := Preferences{Version: *wire.Version, Theme: *wire.Theme, ComposerFontSize: preferenceDefaultComposerFontSize, TerminalPosition: *wire.TerminalPosition, TerminalFont: preferenceDefaultTerminalFont}
+	putOpts := preferencesPutOptions{}
+	if wire.TerminalFont == nil {
+		putOpts.preserveTerminalFont = true
+	} else {
+		var font string
+		if err := decodeStrict(wire.TerminalFont, &font); err != nil {
+			http.Error(w, "invalid preferences request", http.StatusBadRequest)
+			return
+		}
+		prefs.TerminalFont = font
+	}
 	if wire.ComposerFontSize != nil {
 		var size int
 		if err := decodeStrict(wire.ComposerFontSize, &size); err != nil {
@@ -190,7 +205,7 @@ func (s *Server) putPreferences(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "preferences store unavailable", http.StatusServiceUnavailable)
 		return
 	}
-	record, err := s.preferences.put(operator, prefs, revision)
+	record, err := s.preferences.putWithOptions(operator, prefs, revision, putOpts)
 	if errors.Is(err, errPreferencesConflict) {
 		writePreferences(w, http.StatusPreconditionFailed, record, true)
 		return
