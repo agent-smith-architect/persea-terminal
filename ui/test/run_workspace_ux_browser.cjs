@@ -3023,12 +3023,22 @@ async function main() {
         fileBrowserRealms: ["local"],
         fileBrowserData: {
           local: {
-            roots: [{ name: "workspace", path: "/srv/workspace" }],
+            roots: [{ label: "workspace", path: "/srv/workspace" }],
             entries: {
-              "/srv/workspace": [{ name: "notes.md", path: "/srv/workspace/notes.md", is_dir: false, size: 32 }],
-            },
-            files: {
-              "/srv/workspace/notes.md": { content: "# Notes\n\nKeep drawer focus.\n", content_type: "text/markdown" },
+              "/srv/workspace": {
+                stat: { root_label: "workspace", root_path: "/srv/workspace", path: "/srv/workspace", rel_path: "", name: "workspace", kind: "dir", size: 0 },
+                list: {
+                  root_label: "workspace",
+                  root_path: "/srv/workspace",
+                  path: "/srv/workspace",
+                  truncated: false,
+                  entries: [{ name: "notes.md", path: "/srv/workspace/notes.md", kind: "file", size: 32 }],
+                },
+              },
+              "/srv/workspace/notes.md": {
+                stat: { root_label: "workspace", root_path: "/srv/workspace", path: "/srv/workspace/notes.md", rel_path: "notes.md", name: "notes.md", kind: "file", size: 32, sniffed_mime: "text/markdown; charset=utf-8", is_binary: false },
+                content: "# Notes\n\nKeep drawer focus.\n",
+              },
             },
           },
         },
@@ -5978,17 +5988,50 @@ async function main() {
       assert.equal(qsCreate1.columns, 160, `Quick Shell birthSize 160x48 must send columns=160 (got ${JSON.stringify(qsCreate1)})`);
       assert.equal(qsCreate1.rows, 48, `Quick Shell birthSize 160x48 must send rows=48 (got ${JSON.stringify(qsCreate1)})`);
 
-      // Switch Quick Shell birthSize to "server" via the seamless Workspace Dashboard overlay and verify BetaStart omits cols/rows!
+      // Switch Quick Shell birthSize to "auto" (v0.1.95 default: 110 cols x auto rows on desktop),
+      // then "custom" (132 cols x auto rows), then "server" (omits cols/rows).
       await page.locator(".ws-workspace-dashboard").click();
       await page.waitForFunction(() => document.querySelector(".ws-dashboard-overlay")?.dataset.open === "true");
       await page.locator(".ws-dashboard-overlay .dashboard-navigation").getByRole("button", { name: "Settings", exact: true }).click();
-      await page.locator('.ws-dashboard-overlay select[aria-label="Quick Shell initial size"]').selectOption("server");
+      await page.locator('.ws-dashboard-overlay select[aria-label="Quick Shell initial size"]').selectOption("auto");
       await page.keyboard.press("Escape");
       await page.waitForFunction(() => document.querySelector(".ws-dashboard-overlay")?.dataset.open === "false");
       await page.locator('.ws-workspace-tab[data-ws-workspace="BetaStart"]').click();
       await page.waitForFunction(() => document.querySelector('.ws-workspace-tab[data-ws-current="true"]')?.dataset.wsWorkspace === "BetaStart");
       await page.locator(".ws-workspace-quick-shell").click();
       await page.waitForFunction(() => document.querySelector(".persea-quick-shell .xterm-rows")?.textContent?.includes("quick-shell"), undefined, { timeout: 8000 });
+      const qsCreateDefault = (await snap()).ephemeralCreateLog.at(-1);
+      assert.equal(qsCreateDefault.columns, 110, `Quick Shell desktop default ("auto") must send columns=110 (got ${JSON.stringify(qsCreateDefault)})`);
+      assert.ok(qsCreateDefault.rows >= 20, `Quick Shell desktop default ("auto") must compute auto rows >= 20 (got ${JSON.stringify(qsCreateDefault)})`);
+
+      // Switch to "custom" (132 cols) and spawn an extra shell in BetaStart.
+      await page.locator(".ws-workspace-dashboard").click();
+      await page.waitForFunction(() => document.querySelector(".ws-dashboard-overlay")?.dataset.open === "true");
+      await page.locator(".ws-dashboard-overlay .dashboard-navigation").getByRole("button", { name: "Settings", exact: true }).click();
+      await page.locator('.ws-dashboard-overlay select[aria-label="Quick Shell initial size"]').selectOption("custom");
+      const customColsInput = page.locator('.ws-dashboard-overlay input[aria-label="Quick Shell custom columns"]');
+      await customColsInput.waitFor({ state: "visible", timeout: 4000 });
+      await customColsInput.fill("132");
+      await page.locator(".ws-dashboard-overlay").getByRole("button", { name: "Save width", exact: true }).click();
+      await page.keyboard.press("Escape");
+      await page.waitForFunction(() => document.querySelector(".ws-dashboard-overlay")?.dataset.open === "false");
+      const createCountBeforeCustom = (await snap()).ephemeralCreateLog.length;
+      await page.locator('.persea-quick-shell button[aria-label="New quick shell"]').click();
+      await waitFixture("custom quick shell created", (d) => d.ephemeralCreateLog.length > createCountBeforeCustom);
+      const qsCreateCustom = (await snap()).ephemeralCreateLog.at(-1);
+      assert.equal(qsCreateCustom.columns, 132, `Quick Shell birthSize=custom(132) must send columns=132 (got ${JSON.stringify(qsCreateCustom)})`);
+      assert.ok(qsCreateCustom.rows >= 20, `Quick Shell birthSize=custom must compute auto rows >= 20 (got ${JSON.stringify(qsCreateCustom)})`);
+
+      // Switch Quick Shell birthSize to "server" and verify it omits cols/rows.
+      await page.locator(".ws-workspace-dashboard").click();
+      await page.waitForFunction(() => document.querySelector(".ws-dashboard-overlay")?.dataset.open === "true");
+      await page.locator(".ws-dashboard-overlay .dashboard-navigation").getByRole("button", { name: "Settings", exact: true }).click();
+      await page.locator('.ws-dashboard-overlay select[aria-label="Quick Shell initial size"]').selectOption("server");
+      await page.keyboard.press("Escape");
+      await page.waitForFunction(() => document.querySelector(".ws-dashboard-overlay")?.dataset.open === "false");
+      const createCountBeforeServer = (await snap()).ephemeralCreateLog.length;
+      await page.locator('.persea-quick-shell button[aria-label="New quick shell"]').click();
+      await waitFixture("server quick shell created", (d) => d.ephemeralCreateLog.length > createCountBeforeServer);
       const qsCreate2 = (await snap()).ephemeralCreateLog.at(-1);
       assert.equal(qsCreate2.columns, null, `Quick Shell birthSize=server must omit columns (got ${JSON.stringify(qsCreate2)})`);
       assert.equal(qsCreate2.rows, null, `Quick Shell birthSize=server must omit rows (got ${JSON.stringify(qsCreate2)})`);

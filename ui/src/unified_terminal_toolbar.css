@@ -519,6 +519,16 @@ button[data-copy-state="failed"] {
 .persea-unified-terminal[data-theme="rose-pine-dawn"] .persea-unified-quick-shell__count {
   color: #b45309;
 }
+.persea-unified-toolbar button.persea-unified-files,
+.persea-unified-toolbar button.persea-unified-notes {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.persea-unified-toolbar button.persea-unified-files[hidden],
+.persea-unified-toolbar button.persea-unified-notes[hidden] {
+  display: none;
+}
 
 @container (max-width: 300px) {
   .persea-unified-identity { display: none; }

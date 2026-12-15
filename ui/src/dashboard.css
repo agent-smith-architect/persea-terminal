@@ -35,6 +35,7 @@ body.dashboard-mode:has(.dashboard) #app { width: min(1180px, 100%); margin-inli
 .dashboard select { overflow: hidden; text-overflow: ellipsis; }
 .dashboard input::placeholder { color: var(--dashboard-muted); opacity: .75; }
 .dashboard .action { display: inline-flex; align-items: center; justify-content: center; gap: .4rem; text-align: center; }
+.dashboard-action-icon { width: 14px; height: 14px; flex: none; display: inline-block; opacity: 0.9; }
 .dashboard .dashboard-icon-button, .dashboard .session-disclosure, .dashboard .server-collapse, .dashboard .dashboard-search-clear {
   display: inline-flex; align-items: center; justify-content: center; flex: 0 0 44px; width: 44px; min-width: 44px; padding: .25rem;
 }
@@ -104,7 +105,13 @@ body.dashboard-mode:has(.dashboard) #app { width: min(1180px, 100%); margin-inli
 .dashboard-sessions-setting { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: .65rem; min-width: 0; color: var(--dashboard-muted); font-size: .8125rem; }
 .dashboard-sessions-setting > span { flex: 1 1 10rem; min-width: 0; }
 .dashboard-sessions-setting select { flex: 0 0 auto; width: auto; min-width: 4.5rem; max-width: 7rem; margin-inline-start: auto; }
-.dashboard-sessions-setting--wide select { max-width: 13rem; }
+.dashboard-sessions-setting--wide select { flex-shrink: 1; min-width: 0; max-width: min(17.5rem, 100%); }
+.dashboard-sessions-setting__custom { grid-column: 1 / -1; display: flex; flex-wrap: wrap; align-items: center; gap: .65rem; min-width: 0; }
+.dashboard-sessions-setting__custom[hidden] { display: none; }
+.dashboard-sessions-setting__custom-field { display: flex; align-items: center; gap: .5rem; color: var(--dashboard-muted); font-size: .8125rem; }
+.dashboard-sessions-setting__custom-field input { width: 5.5rem; font-variant-numeric: tabular-nums; }
+.dashboard-sessions-setting__custom-field input[aria-invalid="true"] { border-color: #f87171; }
+.dashboard .dashboard-sessions-setting__custom .dashboard-sessions-setting__save { margin-left: 0; }
 .dashboard-sessions-setting__actions { grid-column: 1 / -1; display: flex; flex-wrap: wrap; align-items: center; gap: .65rem; min-width: 0; }
 .dashboard-sessions-settings-status { color: var(--dashboard-muted); font-size: .8125rem; }
 .dashboard-sessions-settings-status:empty { display: none; }

@@ -227,34 +227,58 @@ async function main() {
       page.on("websocket", () => { wsCount += 1; });
       attachConsoleGate(page, errors);
 
-      // Dashboard shows Files link pointing to /file?realm=local
+      // Dashboard shows Files link pointing to /file?realm=local with crisp stroke SVG icon
       await page.goto(`${fixture.origin}/`);
       const filesLink = page.locator(".dashboard-files-link");
       await filesLink.waitFor({ state: "visible" });
       assert.equal(await filesLink.getAttribute("href"), "/file?realm=local");
+      assert.equal(await filesLink.locator("svg.persea-ui-icon--files").count(), 1, "Dashboard Files link should include shared stroke SVG icon");
 
-      // Navigate to /file?realm=local -> shows root cards
+      // Navigate to /file?realm=local -> shows collapsible explorer tree (no pastille root cards!)
       await page.goto(`${fixture.origin}/file?realm=local`);
-      await page.waitForSelector(".persea-fb__root-card");
-      assert.equal(await page.locator(".persea-fb__root-card").count(), 2);
+      await page.waitForSelector('.persea-fb__tree[role="tree"] .persea-fb__tree-row[data-root="true"]');
+      assert.equal(await page.locator(".persea-fb__root-card").count(), 0, "legacy root pastille cards should be replaced by expandable tree");
+      assert.equal(await page.locator('.persea-fb__tree-row[data-root="true"]').count(), 2);
+      assert.equal(await page.locator('.persea-fb__tree-row[data-root="true"]').first().getAttribute("aria-expanded"), "false");
 
-      // Click `repo` root -> shows directory entries + filter
-      await page.locator(".persea-fb__root-card").first().click();
-      await page.waitForSelector(".persea-fb__dir-row");
-      assert.equal(await page.locator(".persea-fb__dir-row").count(), 7);
+      // Expand `repo` root inline -> shows 7 child rows + 2 root rows = 9 total tree rows; Up disabled at root.
+      await page.locator('.persea-fb__tree-row[data-root="true"]').first().click();
+      await page.waitForSelector('.persea-fb__tree-row[data-root="true"][aria-expanded="true"]');
+      await page.waitForFunction(() => document.querySelectorAll(".persea-fb__dir-row").length === 9);
       assert.equal(await page.locator(".persea-fb__nav-up").isDisabled(), true, "Up disabled at root");
+      assert.equal(await page.locator("nav.persea-fb__crumbs ol.persea-fb__crumb-list li").count(), 1, "breadcrumbs use semantic <nav><ol><li>");
+      assert.equal(await page.locator('.persea-fb__tree-row[data-root="true"]').first().getAttribute("aria-level"), "1", "root treeitem has aria-level=1");
+      assert.equal(await page.locator('.persea-fb__dir-row--file').first().getAttribute("aria-level"), "2", "child file treeitem has aria-level=2");
 
-      // Ctrl+F in directory view focuses the folder filter; Escape clears & blurs it.
+      // Refresh keeps expanded rows visible in place without blanking the tree.
+      await page.locator(".persea-fb__tree-refresh").click();
+      assert.equal(await page.locator(".persea-fb__dir-row").count(), 9, "tree refresh preserves visible expanded rows");
+
+      // Expand second root `docs` concurrently -> both roots stay expanded together!
+      await page.locator('.persea-fb__tree-row[data-root="true"]').nth(1).click();
+      await page.waitForFunction(() => document.querySelectorAll('.persea-fb__tree-row[data-root="true"][aria-expanded="true"]').length === 2);
+      await page.locator('.persea-fb__tree-row[data-root="true"]').nth(1).click();
+      await page.waitForFunction(() => document.querySelectorAll(".persea-fb__dir-row").length === 9);
+
+      // Ctrl+F in explorer tree focuses the filter; filtering keeps ancestor `repo` + `logo.png`; Escape clears it.
       await page.locator(".persea-fb__body").focus();
       await page.keyboard.press("Control+f");
-      assert.equal(await page.evaluate(() => document.activeElement?.classList.contains("persea-fb__filter")), true, "Ctrl+F in directory view should focus filter input");
+      assert.equal(await page.evaluate(() => document.activeElement?.classList.contains("persea-fb__filter")), true, "Ctrl+F in tree view should focus filter input");
       await page.locator(".persea-fb__filter").fill("logo");
-      assert.equal(await page.locator(".persea-fb__dir-row").count(), 1);
+      assert.equal(await page.locator(".persea-fb__dir-row").count(), 2, "filter keeps ancestor root + matching file");
       await page.keyboard.press("Escape");
-      assert.equal(await page.locator(".persea-fb__filter").inputValue(), "", "Escape should clear non-empty directory filter");
-      assert.equal(await page.locator(".persea-fb__dir-row").count(), 7);
+      assert.equal(await page.locator(".persea-fb__filter").inputValue(), "", "Escape should clear non-empty tree filter");
+      assert.equal(await page.locator(".persea-fb__dir-row").count(), 9);
 
-      // Open README.md -> XSS safety, highlighted code fence, relative link click -> app.ts#L3!
+      // Open README.md -> XSS safety, highlighted code fence, and ‹ Files restores expanded tree with zero list refetch!
+      await page.locator(".persea-fb__dir-row", { hasText: "README.md" }).click();
+      await page.waitForSelector(".persea-fb__markdown h1");
+      assert.equal(await page.locator(".persea-fb__roots-btn").textContent(), "‹ Files");
+      const listCallsBeforeBackToTree = (await snap()).requestsByPath["/api/files/list"] || 0;
+      await page.locator(".persea-fb__roots-btn").click();
+      await page.waitForSelector(".persea-fb__tree-panel:not([hidden])");
+      assert.equal(await page.locator('.persea-fb__tree-row[data-root="true"]').first().getAttribute("aria-expanded"), "true", "‹ Files preserves expanded tree state");
+      assert.equal((await snap()).requestsByPath["/api/files/list"] || 0, listCallsBeforeBackToTree, "‹ Files reuses cached tree without refetching");
       await page.locator(".persea-fb__dir-row", { hasText: "README.md" }).click();
       await page.waitForSelector(".persea-fb__markdown h1");
       assert.equal(await page.locator(".persea-fb__markdown h1").textContent(), "Project Guide");
@@ -589,9 +613,10 @@ async function main() {
 
       const drawer = page.locator(".persea-file-drawer");
       await drawer.waitFor({ state: "visible" });
-      await page.waitForSelector(".persea-file-drawer .persea-fb__root-card");
-      await page.locator(".persea-file-drawer .persea-fb__root-card").first().click();
-      await page.waitForSelector(".persea-file-drawer .persea-fb__dir-row");
+      await page.waitForSelector('.persea-file-drawer .persea-fb__tree-row[data-root="true"]');
+      await page.locator('.persea-file-drawer .persea-fb__tree-row[data-root="true"]').first().click();
+      await page.waitForSelector('.persea-file-drawer .persea-fb__tree-row[data-root="true"][aria-expanded="true"]');
+      await page.waitForSelector(".persea-file-drawer .persea-fb__dir-row--file");
 
       // Verify full-width mobile sheet, >= 44px touch targets, and 16px filter input (no iOS zoom).
       const mobileMetrics = await page.evaluate(() => {
@@ -616,9 +641,17 @@ async function main() {
       assert.ok(mobileMetrics.rowH >= 43.5, `mobile dir row must be >=44px tall, got ${mobileMetrics.rowH}`);
       assert.ok(mobileMetrics.filterFontPx >= 16, `mobile filter input must be >=16px to prevent iOS zoom, got ${mobileMetrics.filterFontPx}`);
 
-      // Open README.md on mobile -> verify horizontally scrollable action strip NEVER clips or overlaps button text!
+      // Open README.md on mobile -> verify ‹ Files button stays visible inside 320px topbar AND action strip never clips/overlaps!
       await page.locator(".persea-file-drawer .persea-fb__dir-row", { hasText: "README.md" }).click();
       await page.waitForSelector(".persea-file-drawer .persea-fb__markdown h1");
+      const rootsBtn320 = await page.evaluate(() => {
+        const btn = document.querySelector(".persea-file-drawer .persea-fb__roots-btn");
+        if (!btn) return null;
+        const r = btn.getBoundingClientRect();
+        return { text: btn.textContent, left: r.left, right: r.right, width: r.width, height: r.height };
+      });
+      assert.ok(rootsBtn320 && rootsBtn320.text === "‹ Files", `expected ‹ Files button on mobile doc view, got ${JSON.stringify(rootsBtn320)}`);
+      assert.ok(rootsBtn320.left >= 0 && rootsBtn320.right <= 320.5, `‹ Files button must not clip at 320px, got ${JSON.stringify(rootsBtn320)}`);
       const actionLayout = await page.evaluate(() => {
         const items = [...document.querySelectorAll(".persea-file-drawer .persea-fb__actions > *")]
           .filter((el) => getComputedStyle(el).display !== "none");

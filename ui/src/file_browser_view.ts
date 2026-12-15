@@ -55,6 +55,7 @@ import {
   type WorkerLineSpan,
 } from "./syntax_worker_client";
 import { copyTextDeviceLocal } from "./terminal_links_ui";
+import { chevronIcon, fileDocIcon, workspaceFolderIcon } from "./workspace_icons";
 import "./file_browser.css";
 
 const REALM_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/;
@@ -137,6 +138,19 @@ type OpenNavOptions = Readonly<{
 }>;
 
 type ActiveViewMode = "plain" | "rendered" | "table" | "pretty" | "fit" | "actual";
+
+interface RealmTreeState {
+  expanded: Set<string>;
+  filterCollapsed: Set<string>;
+  discoveredChildren: Map<string, Set<string>>;
+  entries: Map<string, FileListPayload>;
+  loading: Set<string>;
+  errors: Map<string, string>;
+  aborts: Map<string, AbortController>;
+  filterQuery: string;
+  selectedPath?: string;
+  scrollTop: number;
+}
 
 export function buildFileViewerUrl(realm: string, filePath?: string, line?: number, endLine?: number): string {
   const params = new URLSearchParams();
@@ -568,6 +582,7 @@ export class FileBrowserView {
   private readonly backBtn: HTMLButtonElement;
   private readonly fwdBtn: HTMLButtonElement;
   private readonly upBtn: HTMLButtonElement;
+  private readonly rootsBtn: HTMLButtonElement;
   private readonly realmSelect?: HTMLSelectElement;
   private readonly realmBadge?: HTMLSpanElement;
   private readonly breadcrumb: HTMLElement;
@@ -592,6 +607,9 @@ export class FileBrowserView {
   private readonly toastNativePopover: boolean;
   private readonly srStatusEl: HTMLDivElement;
   private readonly body: HTMLDivElement;
+  private readonly treePanel: HTMLDivElement;
+  private readonly treeFilterInput: HTMLInputElement;
+  private readonly treeListEl: HTMLUListElement;
   private readonly docStage: HTMLDivElement;
   private readonly docContent: HTMLDivElement;
   private readonly reviewLayer: HTMLDivElement;
@@ -705,6 +723,12 @@ export class FileBrowserView {
   private history: FileLocation[] = [];
   private historyIdx = -1;
   private rootsCache = new Map<string, readonly FileRoot[]>();
+  private treeStates = new Map<string, RealmTreeState>();
+  private treeRenderedRealm = "";
+  private treeScrollEpoch = 0;
+  private pendingTreeFocusRestore = false;
+  private treeRenderRafId?: number;
+  private treeRenderPendingRealm?: string;
   private requestSeq = 0;
   private abortController?: AbortController;
   private readonly cleanup: Array<() => void> = [];
@@ -742,6 +766,28 @@ export class FileBrowserView {
       home.href = "/";
       leftGroup.append(home);
     }
+
+    const rootsBtn = el("button", "persea-fb__btn persea-fb__roots-btn", "Files", this.doc);
+    rootsBtn.type = "button";
+    rootsBtn.title = "Show file tree";
+    rootsBtn.addEventListener("click", () => {
+      if (!this.activeRealm) return;
+      if (this.doc.activeElement === rootsBtn) {
+        this.pendingTreeFocusRestore = true;
+      }
+      // When deep-linked straight to a file before the tree was ever expanded,
+      // expand directly to the file's parent folder so the user lands in context.
+      if (
+        this.activeFileKind !== "dir"
+        && this.activeParentPath
+        && this.getTreeState(this.activeRealm).expanded.size === 0
+      ) {
+        void this.open({ realm: this.activeRealm, path: this.activeParentPath });
+        return;
+      }
+      void this.open({ realm: this.activeRealm });
+    });
+    leftGroup.append(rootsBtn);
 
     const navGroup = el("div", "persea-fb__nav-group", undefined, this.doc);
     navGroup.setAttribute("role", "group");
@@ -793,14 +839,6 @@ export class FileBrowserView {
       leftGroup.append(badge);
     }
 
-    const rootsBtn = el("button", "persea-fb__btn", "Roots", this.doc);
-    rootsBtn.type = "button";
-    rootsBtn.title = "Show configured root directories";
-    rootsBtn.addEventListener("click", () => {
-      if (this.activeRealm) void this.open({ realm: this.activeRealm });
-    });
-    leftGroup.append(rootsBtn);
-
     const headerActionsSlot = el("div", "persea-fb__slot", undefined, this.doc);
     topBar.append(leftGroup, headerActionsSlot);
 
@@ -808,7 +846,7 @@ export class FileBrowserView {
     const subBar = el("div", "persea-fb__sub", undefined, this.doc);
     const pathZone = el("div", "persea-fb__path-zone", undefined, this.doc);
     const breadcrumb = el("nav", "persea-fb__crumbs", undefined, this.doc);
-    breadcrumb.setAttribute("aria-label", "File path");
+    breadcrumb.setAttribute("aria-label", "Breadcrumbs");
 
     const editPathBtn = el("button", "persea-fb__btn persea-fb__edit-path-btn", "\u270e", this.doc);
     editPathBtn.type = "button";
@@ -1007,6 +1045,68 @@ export class FileBrowserView {
     const body = el("div", "persea-fb__body", undefined, this.doc);
     body.tabIndex = 0;
 
+    // Persistent lightweight expandable file explorer tree (hidden, never destroyed, during file preview).
+    const treePanel = el("div", "persea-fb__tree-panel", undefined, this.doc);
+    treePanel.hidden = true;
+    const treeBar = el("div", "persea-fb__tree-bar", undefined, this.doc);
+    const treeFilterInput = this.doc.createElement("input");
+    treeFilterInput.type = "search";
+    treeFilterInput.className = "persea-fb__filter";
+    treeFilterInput.placeholder = "Filter files\u2026";
+    treeFilterInput.setAttribute("aria-label", "Filter directory entries");
+    treeFilterInput.addEventListener("input", () => {
+      if (!this.activeRealm) return;
+      const realm = this.activeRealm;
+      const st = this.getTreeState(realm);
+      st.filterQuery = treeFilterInput.value;
+      st.filterCollapsed.clear();
+      this.renderTree(realm);
+      if (st.filterQuery.trim() === "") {
+        for (const dirPath of st.expanded) {
+          if (!st.entries.has(dirPath) && !st.loading.has(dirPath) && !st.errors.has(dirPath)) {
+            void this.loadTreeDir(realm, dirPath);
+          }
+        }
+      }
+    });
+    treeFilterInput.addEventListener("keydown", (event) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        if (treeFilterInput.value) {
+          treeFilterInput.value = "";
+          if (this.activeRealm) {
+            const realm = this.activeRealm;
+            const st = this.getTreeState(realm);
+            st.filterQuery = "";
+            st.filterCollapsed.clear();
+            this.renderTree(realm);
+            for (const dirPath of st.expanded) {
+              if (!st.entries.has(dirPath) && !st.loading.has(dirPath) && !st.errors.has(dirPath)) {
+                void this.loadTreeDir(realm, dirPath);
+              }
+            }
+          }
+        } else {
+          this.body.focus({ preventScroll: true });
+        }
+      }
+    });
+    const treeRefreshBtn = el("button", "persea-fb__btn persea-fb__tree-refresh", "\u21bb", this.doc);
+    treeRefreshBtn.type = "button";
+    treeRefreshBtn.title = "Refresh expanded folders";
+    treeRefreshBtn.setAttribute("aria-label", "Refresh expanded folders");
+    treeRefreshBtn.addEventListener("click", () => {
+      if (this.activeRealm) void this.refreshTree(this.activeRealm);
+    });
+    treeBar.append(treeFilterInput, treeRefreshBtn);
+    const treeListEl = this.doc.createElement("ul");
+    treeListEl.className = "persea-fb__tree";
+    treeListEl.setAttribute("role", "tree");
+    treeListEl.setAttribute("aria-label", "Files");
+    treeListEl.addEventListener("keydown", (event) => this.handleTreeKeyDown(event));
+    treePanel.append(treeBar, treeListEl);
+
     // Pure document surface + sibling review interaction layer (never mutates text nodes).
     const docStage = el("div", "persea-fb__doc-stage", undefined, this.doc);
     const docContent = el("div", "persea-fb__doc-content", undefined, this.doc);
@@ -1059,7 +1159,7 @@ export class FileBrowserView {
     inlineDock.hidden = true;
     reviewLayer.append(selPill, inlineMarkers, inlineDock);
     docStage.append(docContent, reviewLayer);
-    body.append(docStage);
+    body.append(treePanel, docStage);
 
     // Mobile/touch floating bottom action bar (appears cleanly at bottom of visualViewport
     // without colliding with iOS Safari's native Copy/Look Up selection menu).
@@ -1327,6 +1427,9 @@ export class FileBrowserView {
     };
     const onBodyScroll = () => {
       if (this.disposed) return;
+      if (!this.treePanel.hidden) {
+        this.treeScrollEpoch += 1;
+      }
       if (this.selPillPos) this.updateSelectionPill();
     };
     const onResize = () => {
@@ -1345,6 +1448,9 @@ export class FileBrowserView {
       if (this.disposed) return;
       const target = event.target;
       if (!(target instanceof HTMLElement)) return;
+      if (this.pendingTreeFocusRestore && target !== this.rootsBtn && target !== this.body) {
+        this.pendingTreeFocusRestore = false;
+      }
       if (target.tagName !== "TEXTAREA" && target.tagName !== "INPUT") return;
       this.syncVisualViewport();
       if (this.vvFocusTimer !== undefined) clearTimeout(this.vvFocusTimer);
@@ -1422,6 +1528,7 @@ export class FileBrowserView {
     this.backBtn = backBtn;
     this.fwdBtn = fwdBtn;
     this.upBtn = upBtn;
+    this.rootsBtn = rootsBtn;
     this.breadcrumb = breadcrumb;
     this.editPathBtn = editPathBtn;
     this.pathForm = pathForm;
@@ -1444,6 +1551,9 @@ export class FileBrowserView {
     this.toastNativePopover = toastNativePopover;
     this.srStatusEl = srStatusEl;
     this.body = body;
+    this.treePanel = treePanel;
+    this.treeFilterInput = treeFilterInput;
+    this.treeListEl = treeListEl;
     this.docStage = docStage;
     this.docContent = docContent;
     this.reviewLayer = reviewLayer;
@@ -1506,6 +1616,10 @@ export class FileBrowserView {
 
   async open(target: FileLocation, navOpts?: OpenNavOptions): Promise<void> {
     if (this.disposed) return;
+    // Save outgoing realm's tree scroll offset ONCE against the actual rendered realm.
+    if (!this.treePanel.hidden && this.treeRenderedRealm) {
+      this.getTreeState(this.treeRenderedRealm).scrollTop = this.body.scrollTop;
+    }
     this.dirFilterInput = undefined;
     const seq = ++this.requestSeq;
     this.abortController?.abort();
@@ -1518,6 +1632,7 @@ export class FileBrowserView {
     const realm = target.realm && this.realms.includes(target.realm)
       ? target.realm
       : (this.activeRealm || this.realms[0] || "");
+    const realmChanged = Boolean(this.treeRenderedRealm && realm && this.treeRenderedRealm !== realm);
     this.activeRealm = realm;
     if (this.realmSelect && realm) this.realmSelect.value = realm;
     if (this.realmBadge && realm) this.realmBadge.textContent = realm;
@@ -1550,6 +1665,7 @@ export class FileBrowserView {
 
     if (!realm) {
       this.syncNavButtons();
+      this.showDocSurface();
       this.renderEmpty("File browser is not enabled on any configured realm.");
       return;
     }
@@ -1559,27 +1675,37 @@ export class FileBrowserView {
     this.options.onLocationChanged?.(this.currentLocation);
 
     if (!this.activePath) {
-      this.renderRootsLoading();
+      this.activeFileKind = "dir";
+      this.showTreeSurface(realm);
       await this.loadAndRenderRoots(realm, seq, controller.signal);
       return;
     }
 
     this.copyPathBtn.disabled = false;
+    // Always clear previous document contents immediately so opening a new file
+    // from the tree NEVER flashes a previously opened file while loading.
     this.docContent.replaceChildren(el("p", "persea-fb__loading", "Loading\u2026", this.doc));
+    // If navigating to a different realm while the previous realm's tree is
+    // visible, hide the stale tree immediately so clicks on the old realm's
+    // folders can never mix realms or overwrite the incoming location.
+    if (realmChanged && !this.treePanel.hidden) {
+      this.showDocSurface();
+    }
 
     try {
       const statResp = await this.fetchImpl(
         `/api/files/stat?realm=${encodeURIComponent(realm)}&path=${encodeURIComponent(this.activePath)}`,
         { method: "GET", cache: "no-store", credentials: "same-origin", signal: controller.signal },
       );
-      if (this.isStale(seq)) return;
+      if (this.isStale(seq) || controller.signal.aborted) return;
       if (!statResp.ok) {
         const errInfo = await this.readErrorBody(statResp);
+        if (this.isStale(seq) || controller.signal.aborted) return;
         await this.renderErrorWithRoots(realm, errInfo.code, errInfo.error, seq, controller.signal);
         return;
       }
       const stat = (await statResp.json()) as FileStat;
-      if (this.isStale(seq)) return;
+      if (this.isStale(seq) || controller.signal.aborted) return;
       this.activePath = stat.path;
       this.activeParentPath = computeParentWithinRoot(stat.root_path, stat.path);
       this.replaceCurrentHistoryEntry(this.currentLocation);
@@ -1589,12 +1715,15 @@ export class FileBrowserView {
 
       if (stat.kind === "dir") {
         this.activeFileKind = "dir";
-        await this.loadDirectory(realm, stat.path, seq, controller.signal);
+        await this.openDirectoryInTree(realm, stat, seq, controller.signal);
       } else {
+        this.getTreeState(realm).selectedPath = stat.path;
+        this.showDocSurface();
         await this.loadFile(realm, stat, seq, controller.signal);
       }
     } catch (err) {
       if (this.isStale(seq) || (err instanceof DOMException && err.name === "AbortError")) return;
+      this.showDocSurface();
       this.renderEmpty("Could not load file metadata.");
     }
   }
@@ -1622,6 +1751,15 @@ export class FileBrowserView {
     this.disposed = true;
     this.dirFilterInput = undefined;
     this.abortController?.abort();
+    if (this.treeRenderRafId !== undefined) {
+      this.win.cancelAnimationFrame?.(this.treeRenderRafId);
+      this.treeRenderRafId = undefined;
+    }
+    this.treeRenderPendingRealm = undefined;
+    for (const st of this.treeStates.values()) {
+      for (const ctrl of st.aborts.values()) ctrl.abort();
+      st.aborts.clear();
+    }
     this.resetCodeHighlightState();
     this.syntaxWorker.dispose();
     this.mermaidHandle.release();
@@ -1897,32 +2035,113 @@ export class FileBrowserView {
   }
 
   private renderEmpty(message: string): void {
+    this.showDocSurface();
     this.breadcrumb.replaceChildren();
     this.docContent.replaceChildren(el("p", "persea-fb__empty", message, this.doc));
   }
 
-  private renderRootsLoading(): void {
-    this.breadcrumb.replaceChildren(el("span", "persea-fb__crumb-current", "Configured roots", this.doc));
-    this.docContent.replaceChildren(el("p", "persea-fb__loading", "Loading roots\u2026", this.doc));
+  private getTreeState(realm: string): RealmTreeState {
+    let st = this.treeStates.get(realm);
+    if (!st) {
+      st = {
+        expanded: new Set(),
+        filterCollapsed: new Set(),
+        discoveredChildren: new Map(),
+        entries: new Map(),
+        loading: new Set(),
+        errors: new Map(),
+        aborts: new Map(),
+        filterQuery: "",
+        scrollTop: 0,
+      };
+      this.treeStates.set(realm, st);
+    }
+    return st;
+  }
+
+  private showTreeSurface(realm: string): void {
+    const activeEl = this.doc.activeElement;
+    const focusWasInDoc = activeEl instanceof Node && this.docStage.contains(activeEl);
+    if (!this.treePanel.hidden && this.treeRenderedRealm && this.treeRenderedRealm !== realm) {
+      this.getTreeState(this.treeRenderedRealm).scrollTop = this.body.scrollTop;
+    }
+    if (this.treeRenderedRealm !== realm) {
+      // Clear outgoing realm's rows immediately before exposing the new realm so
+      // stale items from realm A can never be clicked while realm B loads.
+      this.treeListEl.replaceChildren();
+    }
+    const st = this.getTreeState(realm);
+    this.treeRenderedRealm = realm;
+    this.docStage.hidden = true;
+    this.treePanel.hidden = false;
+    this.dirFilterInput = this.treeFilterInput;
+    if (this.treeFilterInput.value !== st.filterQuery) {
+      this.treeFilterInput.value = st.filterQuery;
+    }
+    this.rootsBtn.textContent = "Files";
+    this.rootsBtn.title = "Show file tree";
+    this.body.scrollTop = st.scrollTop;
+    if (focusWasInDoc) {
+      this.pendingTreeFocusRestore = true;
+      const restoreBtn = this.treeListEl.querySelector<HTMLButtonElement>('button[role="treeitem"][tabindex="0"]')
+        ?? this.treeListEl.querySelector<HTMLButtonElement>('button[role="treeitem"]');
+      if (restoreBtn) {
+        this.pendingTreeFocusRestore = false;
+        restoreBtn.focus({ preventScroll: true });
+      }
+    }
+  }
+
+  private showDocSurface(): void {
+    const activeEl = this.doc.activeElement;
+    const focusWasInTree = activeEl instanceof Node && this.treePanel.contains(activeEl);
+    if (!this.treePanel.hidden && this.treeRenderedRealm) {
+      this.getTreeState(this.treeRenderedRealm).scrollTop = this.body.scrollTop;
+    }
+    this.treeRenderedRealm = "";
+    this.treePanel.hidden = true;
+    this.docStage.hidden = false;
+    this.body.scrollTop = 0;
+    this.dirFilterInput = undefined;
+    this.rootsBtn.textContent = "\u2039 Files";
+    this.rootsBtn.title = "Back to file tree";
+    if (focusWasInTree) {
+      this.body.focus({ preventScroll: true });
+    }
+  }
+
+  private renderSingleBreadcrumb(label: string): void {
+    const ol = el("ol", "persea-fb__crumb-list", undefined, this.doc);
+    const li = el("li", "persea-fb__crumb-item", undefined, this.doc);
+    const cur = el("span", "persea-fb__crumb-current", label, this.doc);
+    cur.setAttribute("aria-current", "page");
+    li.append(cur);
+    ol.append(li);
+    this.breadcrumb.replaceChildren(ol);
+    this.breadcrumb.scrollLeft = this.breadcrumb.scrollWidth;
   }
 
   private renderBreadcrumbs(rootLabel: string, rootPath: string, currentPath: string): void {
     const segs = breadcrumbSegments(rootLabel, rootPath, currentPath);
-    const nodes: Node[] = [];
+    const ol = el("ol", "persea-fb__crumb-list", undefined, this.doc);
     segs.forEach((seg, idx) => {
-      if (idx > 0) nodes.push(el("span", "persea-fb__crumb-sep", "/", this.doc));
+      const li = el("li", "persea-fb__crumb-item", undefined, this.doc);
       if (idx === segs.length - 1) {
-        nodes.push(el("span", "persea-fb__crumb-current", seg.label, this.doc));
+        const cur = el("span", "persea-fb__crumb-current", seg.label, this.doc);
+        cur.setAttribute("aria-current", "page");
+        li.append(cur);
       } else {
         const btn = el("button", "persea-fb__crumb-btn", seg.label, this.doc);
         btn.type = "button";
         btn.addEventListener("click", () => {
           void this.open({ realm: this.activeRealm, path: seg.path });
         });
-        nodes.push(btn);
+        li.append(btn);
       }
+      ol.append(li);
     });
-    this.breadcrumb.replaceChildren(...nodes);
+    this.breadcrumb.replaceChildren(ol);
+    this.breadcrumb.scrollLeft = this.breadcrumb.scrollWidth;
   }
 
   private async fetchRoots(realm: string, signal: AbortSignal): Promise<readonly FileRoot[]> {
@@ -1942,6 +2161,10 @@ export class FileBrowserView {
   }
 
   private async loadAndRenderRoots(realm: string, seq: number, signal: AbortSignal): Promise<void> {
+    this.renderSingleBreadcrumb("Files");
+    if (!this.rootsCache.has(realm)) {
+      this.treeListEl.replaceChildren(el("li", "persea-fb__tree-status", "Loading\u2026", this.doc));
+    }
     try {
       const roots = await this.fetchRoots(realm, signal);
       if (this.isStale(seq)) return;
@@ -1949,27 +2172,659 @@ export class FileBrowserView {
         this.renderEmpty(`No browsable roots configured for realm "${realm}".`);
         return;
       }
-      if (roots.length === 1) {
-        await this.open({ realm, path: roots[0]!.path }, { historyMode: "replace" });
+      const st = this.getTreeState(realm);
+      const scrollEpochAtStart = this.treeScrollEpoch;
+      const restoreSelectedTreeFocusIfRequested = (): void => {
+        const cur = this.doc.activeElement;
+        const canRestore = cur === this.rootsBtn || cur === this.body || cur === this.doc.body || cur === null;
+        if ((this.pendingTreeFocusRestore && canRestore) || cur === this.doc.body || cur === this.body) {
+          this.pendingTreeFocusRestore = false;
+          const btn = this.treeListEl.querySelector<HTMLButtonElement>('button[role="treeitem"][tabindex="0"]')
+            ?? this.treeListEl.querySelector<HTMLButtonElement>('button[role="treeitem"]');
+          btn?.focus({ preventScroll: true });
+        } else if (this.pendingTreeFocusRestore) {
+          this.pendingTreeFocusRestore = false;
+        }
+      };
+      if (roots.length === 1 && st.expanded.size === 0) {
+        const only = roots[0]!;
+        this.activePath = only.path;
+        this.activeParentPath = undefined;
+        this.copyPathBtn.disabled = false;
+        st.selectedPath = only.path;
+        this.replaceCurrentHistoryEntry(this.currentLocation);
+        this.syncNavButtons();
+        this.renderBreadcrumbs(only.label, only.path, only.path);
+        this.options.onLocationChanged?.(this.currentLocation);
+        st.expanded.add(only.path);
+        this.renderTree(realm);
+        restoreSelectedTreeFocusIfRequested();
+        await this.loadTreeDir(realm, only.path);
+        if (!this.isStale(seq) && !this.treePanel.hidden && this.treeRenderedRealm === realm && this.treeScrollEpoch === scrollEpochAtStart) {
+          this.body.scrollTop = st.scrollTop;
+        }
         return;
       }
-      const list = el("div", "persea-fb__roots", undefined, this.doc);
-      for (const r of roots) {
-        const card = el("button", "persea-fb__root-card", undefined, this.doc);
-        card.type = "button";
-        card.append(
-          el("strong", "persea-fb__root-label", r.label, this.doc),
-          el("span", "persea-fb__root-path", r.path, this.doc),
-        );
-        card.addEventListener("click", () => {
-          void this.open({ realm, path: r.path });
-        });
-        list.append(card);
+      this.renderTree(realm);
+      if (this.treeScrollEpoch === scrollEpochAtStart) {
+        this.body.scrollTop = st.scrollTop;
       }
-      this.docContent.replaceChildren(list);
+      restoreSelectedTreeFocusIfRequested();
     } catch (err) {
       if (this.isStale(seq) || (err instanceof DOMException && err.name === "AbortError")) return;
       this.renderEmpty("Could not load configured roots.");
+    }
+  }
+
+  private evictTreeSubtree(st: RealmTreeState, rootDir: string, preserveRootControl = false): void {
+    const clean = rootDir.replace(/\/+$/, "") || "/";
+    const prefix = clean === "/" ? "/" : `${clean}/`;
+    const matches = (p: string): boolean => p === clean || p.startsWith(prefix);
+    // Abort and clear in-flight subtree controllers FIRST so delayed responses
+    // can never repopulate evicted cache entries.
+    for (const [k, ctrl] of Array.from(st.aborts.entries())) {
+      if (k !== clean && matches(k)) {
+        st.aborts.delete(k);
+        st.loading.delete(k);
+        ctrl.abort();
+      } else if (k === clean && !preserveRootControl) {
+        st.aborts.delete(k);
+        st.loading.delete(k);
+        ctrl.abort();
+      }
+    }
+    for (const k of Array.from(st.loading)) {
+      if (k !== clean && matches(k)) st.loading.delete(k);
+      else if (k === clean && !preserveRootControl) st.loading.delete(k);
+    }
+    for (const k of Array.from(st.entries.keys())) {
+      if (matches(k)) st.entries.delete(k);
+    }
+    for (const k of Array.from(st.discoveredChildren.keys())) {
+      if (matches(k)) st.discoveredChildren.delete(k);
+    }
+    for (const [parent, kids] of Array.from(st.discoveredChildren.entries())) {
+      for (const child of Array.from(kids)) {
+        if (matches(child)) kids.delete(child);
+      }
+      if (kids.size === 0) st.discoveredChildren.delete(parent);
+    }
+    for (const k of Array.from(st.expanded)) {
+      if (k !== clean && matches(k)) st.expanded.delete(k);
+      else if (k === clean && !preserveRootControl) st.expanded.delete(k);
+    }
+    for (const k of Array.from(st.filterCollapsed)) {
+      if (matches(k)) st.filterCollapsed.delete(k);
+    }
+    for (const k of Array.from(st.errors.keys())) {
+      if (k !== clean && matches(k)) st.errors.delete(k);
+      else if (k === clean && !preserveRootControl) st.errors.delete(k);
+    }
+  }
+
+  private async openDirectoryInTree(realm: string, stat: FileStat, seq: number, signal: AbortSignal): Promise<void> {
+    this.showTreeSurface(realm);
+    const scrollEpochAtStart = this.treeScrollEpoch;
+    const roots = await this.fetchRoots(realm, signal);
+    if (this.isStale(seq)) return;
+    if (roots.length === 0) {
+      this.renderEmpty(`No browsable roots configured for realm "${realm}".`);
+      return;
+    }
+    const st = this.getTreeState(realm);
+    st.selectedPath = stat.path;
+    const chain = breadcrumbSegments(stat.root_label, stat.root_path, stat.path).map((s) => s.path);
+    const toFetch: Array<{ dirPath: string; force: boolean }> = [];
+    for (let i = 0; i < chain.length; i += 1) {
+      const dirPath = chain[i]!;
+      st.expanded.add(dirPath);
+      st.filterCollapsed.delete(dirPath);
+      if (i > 0) {
+        const parentPath = chain[i - 1]!;
+        let kids = st.discoveredChildren.get(parentPath);
+        if (!kids) {
+          kids = new Set();
+          st.discoveredChildren.set(parentPath, kids);
+        }
+        kids.add(dirPath);
+        const parentPayload = st.entries.get(parentPath);
+        const explicitlyNonDir = Boolean(parentPayload?.entries.some((e) => e.kind !== "dir" && e.path === dirPath));
+        if (
+          parentPayload
+          && (explicitlyNonDir || (!parentPayload.truncated && !parentPayload.entries.some((e) => e.kind === "dir" && e.path === dirPath)))
+        ) {
+          toFetch.push({ dirPath: parentPath, force: true });
+        }
+      }
+      if (!st.entries.has(dirPath)) {
+        toFetch.push({ dirPath, force: false });
+      }
+    }
+    this.renderTree(realm);
+    if (toFetch.length > 0) {
+      await Promise.all(toFetch.map(({ dirPath, force }) => this.loadTreeDir(realm, dirPath, force, false, force, true)));
+      if (this.isStale(seq)) {
+        // Navigation was superseded while batch was in flight: schedule ONE
+        // repaint so completed folders never stay stuck on "Loading…".
+        if (!this.disposed && !this.treePanel.hidden && this.treeRenderedRealm === realm) {
+          this.scheduleTreeRender(realm);
+        }
+        return;
+      }
+    } else if (this.isStale(seq)) {
+      return;
+    }
+    const targetPayload = st.entries.get(stat.path);
+    if (targetPayload?.truncated) {
+      this.showBanner(`Showing first ${targetPayload.entries.length} entries (directory truncated).`, "warn");
+    }
+    if (toFetch.length > 0) {
+      this.renderTree(realm);
+    }
+    if (this.pendingTreeFocusRestore) {
+      this.pendingTreeFocusRestore = false;
+      const cur = this.doc.activeElement;
+      if (cur === this.rootsBtn || cur === this.body || cur === this.doc.body || cur === null) {
+        const focusTarget = this.treeListEl.querySelector<HTMLButtonElement>('.persea-fb__tree-row[data-selected="true"]')
+          ?? this.treeListEl.querySelector<HTMLButtonElement>('button[role="treeitem"][tabindex="0"]');
+        focusTarget?.focus({ preventScroll: true });
+      }
+    }
+    if (this.treeScrollEpoch === scrollEpochAtStart) {
+      const sel = this.treeListEl.querySelector<HTMLElement>('.persea-fb__tree-row[data-selected="true"]');
+      sel?.scrollIntoView({ block: "nearest" });
+    }
+  }
+
+  private scheduleTreeRender(realm: string): void {
+    if (this.disposed || this.activeRealm !== realm || this.treePanel.hidden) return;
+    this.treeRenderPendingRealm = realm;
+    if (this.treeRenderRafId !== undefined) return;
+    const flush = () => {
+      this.treeRenderRafId = undefined;
+      const target = this.treeRenderPendingRealm;
+      this.treeRenderPendingRealm = undefined;
+      if (target && !this.disposed && this.activeRealm === target && !this.treePanel.hidden) {
+        this.renderTree(target);
+      }
+    };
+    if (typeof this.win.requestAnimationFrame === "function") {
+      this.treeRenderRafId = this.win.requestAnimationFrame(flush);
+    } else {
+      this.treeRenderRafId = this.win.setTimeout(flush, 16) as unknown as number;
+    }
+  }
+
+  private async loadTreeDir(
+    realm: string,
+    dirPath: string,
+    force = false,
+    silent = false,
+    keepExisting = false,
+    suppressRender = false,
+  ): Promise<void> {
+    const st = this.getTreeState(realm);
+    if (!force && (st.entries.has(dirPath) || st.loading.has(dirPath))) return;
+    st.aborts.get(dirPath)?.abort();
+    const ctrl = new AbortController();
+    st.aborts.set(dirPath, ctrl);
+    if (!silent && !(keepExisting && st.entries.has(dirPath))) {
+      st.loading.add(dirPath);
+    }
+    if (!silent) {
+      st.errors.delete(dirPath);
+      if (!suppressRender) this.scheduleTreeRender(realm);
+    }
+    try {
+      const resp = await this.fetchImpl(
+        `/api/files/list?realm=${encodeURIComponent(realm)}&path=${encodeURIComponent(dirPath)}`,
+        { method: "GET", cache: "no-store", credentials: "same-origin", signal: ctrl.signal },
+      );
+      if (this.disposed || ctrl.signal.aborted || st.aborts.get(dirPath) !== ctrl) return;
+      if (!resp.ok) {
+        const errInfo = await this.readErrorBody(resp);
+        if (this.disposed || ctrl.signal.aborted || st.aborts.get(dirPath) !== ctrl) return;
+        if (resp.status === 404) {
+          // Definitive disappearance: drop stale cached children/subtrees so
+          // re-expanding a deleted folder never serves obsolete entries.
+          this.evictTreeSubtree(st, dirPath, true);
+          st.errors.set(dirPath, errInfo.error);
+          return;
+        }
+        if (!silent || !st.entries.has(dirPath)) {
+          st.errors.set(dirPath, errInfo.error);
+        }
+        return;
+      }
+      const payload = (await resp.json()) as FileListPayload;
+      if (this.disposed || ctrl.signal.aborted || st.aborts.get(dirPath) !== ctrl) return;
+      st.errors.delete(dirPath);
+      st.entries.set(dirPath, payload);
+      // Even in truncated listings, any path explicitly reported as non-dir
+      // proves a previously cached directory at that path was replaced.
+      for (const entry of payload.entries) {
+        if (entry.kind === "dir") continue;
+        if (
+          st.entries.has(entry.path)
+          || st.aborts.has(entry.path)
+          || st.expanded.has(entry.path)
+          || st.discoveredChildren.get(dirPath)?.has(entry.path)
+        ) {
+          this.evictTreeSubtree(st, entry.path, false);
+        }
+      }
+      if (!payload.truncated) {
+        // Authoritative complete listing: reconcile discoveredChildren AND all
+        // cached/in-flight/expanded direct child directories strictly against
+        // live `kind === "dir"` entries so deleted OR file-replaced directories
+        // and their stale subtrees can never survive or repopulate after refresh.
+        const presentDirs = new Set(payload.entries.filter((e) => e.kind === "dir").map((e) => e.path));
+        const cleanParent = dirPath.replace(/\/+$/, "") || "/";
+        const childPrefix = cleanParent === "/" ? "/" : `${cleanParent}/`;
+        const isDirectChild = (p: string): boolean => {
+          if (!p.startsWith(childPrefix)) return false;
+          const rest = p.slice(childPrefix.length);
+          return rest.length > 0 && !rest.includes("/");
+        };
+        const staleDirectChildren = new Set<string>();
+        const kids = st.discoveredChildren.get(dirPath);
+        if (kids) {
+          for (const childPath of Array.from(kids)) {
+            if (!presentDirs.has(childPath)) {
+              kids.delete(childPath);
+              staleDirectChildren.add(childPath);
+            }
+          }
+          if (kids.size === 0) st.discoveredChildren.delete(dirPath);
+        }
+        for (const cachedDir of st.entries.keys()) {
+          if (isDirectChild(cachedDir) && !presentDirs.has(cachedDir)) staleDirectChildren.add(cachedDir);
+        }
+        for (const inflightDir of st.aborts.keys()) {
+          if (isDirectChild(inflightDir) && !presentDirs.has(inflightDir)) staleDirectChildren.add(inflightDir);
+        }
+        for (const expandedDir of st.expanded) {
+          if (isDirectChild(expandedDir) && !presentDirs.has(expandedDir)) staleDirectChildren.add(expandedDir);
+        }
+        for (const staleChild of staleDirectChildren) {
+          this.evictTreeSubtree(st, staleChild, false);
+        }
+      }
+      if (payload.truncated && this.activeRealm === realm && this.activePath === dirPath) {
+        this.showBanner(`Showing first ${payload.entries.length} entries (directory truncated).`, "warn");
+      }
+    } catch (err) {
+      if (this.disposed || ctrl.signal.aborted || st.aborts.get(dirPath) !== ctrl || (err instanceof DOMException && err.name === "AbortError")) return;
+      if (!silent || !st.entries.has(dirPath)) {
+        st.errors.set(dirPath, "Failed to load folder.");
+      }
+    } finally {
+      if (st.aborts.get(dirPath) === ctrl) {
+        st.aborts.delete(dirPath);
+        st.loading.delete(dirPath);
+        if (!suppressRender) this.scheduleTreeRender(realm);
+      }
+    }
+  }
+
+  private toggleTreeDir(realm: string, dirPath: string, root: FileRoot): void {
+    if (this.treePanel.hidden || (this.treeRenderedRealm && this.treeRenderedRealm !== realm)) return;
+    // Invalidate any slower in-flight `open()` stat and fully re-initialize
+    // directory navigation state for `realm` so mixed-realm/stale-line state is impossible.
+    this.requestSeq += 1;
+    this.abortController?.abort();
+    this.abortController = undefined;
+    this.activeRealm = realm;
+    if (this.realmSelect) this.realmSelect.value = realm;
+    if (this.realmBadge) this.realmBadge.textContent = realm;
+    this.activeFileKind = "dir";
+    this.activeLine = undefined;
+    this.activeEndLine = undefined;
+    this.gutterAnchorLine = undefined;
+    this.dirFilterInput = this.treeFilterInput;
+
+    const st = this.getTreeState(realm);
+    st.selectedPath = dirPath;
+    const q = st.filterQuery.trim().toLowerCase();
+    const currentlyExpanded = q
+      ? (!st.filterCollapsed.has(dirPath) && (st.expanded.has(dirPath) || this.treeHasMatchingLoadedDescendant(st, dirPath, q)))
+      : st.expanded.has(dirPath);
+    if (currentlyExpanded) {
+      if (q) {
+        // Keep filtered collapse overrides separate from persistent expanded state
+        // AND keep any in-flight first listing alive so clearing the filter does
+        // not strand an expanded folder without data.
+        st.filterCollapsed.add(dirPath);
+      } else {
+        st.expanded.delete(dirPath);
+        st.aborts.get(dirPath)?.abort();
+        st.aborts.delete(dirPath);
+        st.loading.delete(dirPath);
+      }
+    } else {
+      st.filterCollapsed.delete(dirPath);
+      st.expanded.add(dirPath);
+    }
+    this.activePath = dirPath;
+    this.activeParentPath = computeParentWithinRoot(root.path, dirPath);
+    this.copyPathBtn.disabled = false;
+    this.recordHistory(this.currentLocation, "push");
+    this.syncNavButtons();
+    this.renderBreadcrumbs(root.label, root.path, dirPath);
+    this.options.onLocationChanged?.(this.currentLocation);
+    this.renderTree(realm);
+    if (!currentlyExpanded) {
+      if (!st.entries.has(dirPath)) {
+        void this.loadTreeDir(realm, dirPath);
+      } else {
+        // Stale-while-revalidate: keep cached rows visible and refresh quietly.
+        void this.loadTreeDir(realm, dirPath, true, true, true);
+      }
+    }
+  }
+
+  private async refreshTree(realm: string): Promise<void> {
+    const st = this.getTreeState(realm);
+    const expandedDirs = Array.from(st.expanded);
+    st.errors.clear();
+    // Batch all expanded-folder fetches with suppressRender=true so refreshing
+    // N directories triggers a SINGLE tree rebuild instead of N full renders.
+    await Promise.all(expandedDirs.map((dirPath) => this.loadTreeDir(realm, dirPath, true, false, true, true)));
+    if (!this.disposed && this.activeRealm === realm && !this.treePanel.hidden && this.treeRenderedRealm === realm) {
+      // Read live scrollTop right before rendering so user scrolling during a
+      // slow refresh is preserved instead of snapping back.
+      const currentScroll = this.body.scrollTop;
+      this.renderTree(realm);
+      this.body.scrollTop = currentScroll;
+    }
+  }
+
+  private treeHasMatchingLoadedDescendant(st: RealmTreeState, dirPath: string, q: string): boolean {
+    const seen = new Set<string>();
+    const payload = st.entries.get(dirPath);
+    if (payload) {
+      for (const entry of payload.entries) {
+        seen.add(entry.path);
+        if (entry.name.toLowerCase().includes(q)) return true;
+        if (entry.kind === "dir" && this.treeHasMatchingLoadedDescendant(st, entry.path, q)) {
+          return true;
+        }
+      }
+    }
+    const discovered = st.discoveredChildren.get(dirPath);
+    if (discovered) {
+      for (const childPath of discovered) {
+        if (seen.has(childPath)) continue;
+        const slash = childPath.lastIndexOf("/");
+        const name = slash >= 0 ? childPath.slice(slash + 1) : childPath;
+        if (name.toLowerCase().includes(q)) return true;
+        if (this.treeHasMatchingLoadedDescendant(st, childPath, q)) return true;
+      }
+    }
+    return false;
+  }
+
+  private treeSubtreeMatchesFilter(st: RealmTreeState, dirPath: string, label: string, q: string): boolean {
+    if (label.toLowerCase().includes(q)) return true;
+    return this.treeHasMatchingLoadedDescendant(st, dirPath, q);
+  }
+
+  private renderTree(realm: string): void {
+    const roots = this.rootsCache.get(realm) ?? [];
+    const st = this.getTreeState(realm);
+    const q = st.filterQuery.trim().toLowerCase();
+    const activeEl = this.doc.activeElement;
+    const focusedPath = activeEl instanceof HTMLElement && this.treeListEl.contains(activeEl)
+      ? activeEl.dataset.path
+      : undefined;
+
+    this.treeListEl.replaceChildren();
+    let renderedCount = 0;
+
+    const buildFolderNode = (
+      label: string,
+      dirPath: string,
+      root: FileRoot,
+      isRoot: boolean,
+      level: number,
+      metaText?: string,
+    ): HTMLLIElement | undefined => {
+      if (q && !this.treeSubtreeMatchesFilter(st, dirPath, label, q)) {
+        return undefined;
+      }
+      const isExpanded = q
+        ? (!st.filterCollapsed.has(dirPath) && (st.expanded.has(dirPath) || this.treeHasMatchingLoadedDescendant(st, dirPath, q)))
+        : st.expanded.has(dirPath);
+      const li = el("li", "persea-fb__tree-node", undefined, this.doc);
+      li.setAttribute("role", "none");
+
+      const row = el(
+        "button",
+        `persea-fb__dir-row persea-fb__dir-row--dir persea-fb__tree-row${isRoot ? " persea-fb__tree-row--root" : ""}`,
+        undefined,
+        this.doc,
+      );
+      row.type = "button";
+      row.setAttribute("role", "treeitem");
+      row.setAttribute("aria-level", String(level));
+      row.setAttribute("aria-expanded", String(isExpanded));
+      row.setAttribute("aria-selected", String(st.selectedPath === dirPath));
+      row.dataset.path = dirPath;
+      row.dataset.kind = "dir";
+      if (isRoot) row.dataset.root = "true";
+      if (st.selectedPath === dirPath) row.dataset.selected = "true";
+      row.title = dirPath;
+
+      const nameWrap = el("span", "persea-fb__dir-name persea-fb__tree-label", undefined, this.doc);
+      nameWrap.append(
+        chevronIcon("persea-fb__tree-chevron", this.doc),
+        workspaceFolderIcon(isExpanded ? "open" : "closed", "persea-fb__tree-icon", this.doc),
+        el("span", "persea-fb__tree-name", label, this.doc),
+      );
+
+      const meta = el("span", "persea-fb__dir-meta", undefined, this.doc);
+      if (isRoot) {
+        meta.textContent = dirPath;
+      } else {
+        const cached = st.entries.get(dirPath);
+        meta.textContent = cached ? `${cached.entries.length}` : (metaText ?? "");
+      }
+
+      row.append(nameWrap, meta);
+      row.addEventListener("click", () => {
+        this.toggleTreeDir(realm, dirPath, root);
+      });
+      li.append(row);
+      renderedCount += 1;
+
+      if (isExpanded) {
+        const group = this.doc.createElement("ul");
+        group.className = "persea-fb__tree-group";
+        group.setAttribute("role", "group");
+
+        if (st.loading.has(dirPath)) {
+          const loadingLi = el("li", "persea-fb__tree-status", "Loading\u2026", this.doc);
+          loadingLi.setAttribute("role", "none");
+          group.append(loadingLi);
+        } else if (st.errors.has(dirPath)) {
+          const errLi = el("li", "persea-fb__tree-status persea-fb__tree-status--error", undefined, this.doc);
+          errLi.setAttribute("role", "none");
+          const retryBtn = el("button", "persea-fb__btn", "Retry", this.doc);
+          retryBtn.type = "button";
+          retryBtn.addEventListener("click", () => {
+            void this.loadTreeDir(realm, dirPath, true);
+          });
+          errLi.append(el("span", undefined, st.errors.get(dirPath)!, this.doc), retryBtn);
+          group.append(errLi);
+        } else {
+          const payload = st.entries.get(dirPath);
+          if (!payload) {
+            const loadingLi = el("li", "persea-fb__tree-status", "Loading\u2026", this.doc);
+            loadingLi.setAttribute("role", "none");
+            group.append(loadingLi);
+          } else if (payload.entries.length === 0) {
+            const emptyLi = el("li", "persea-fb__tree-status", "Empty folder", this.doc);
+            emptyLi.setAttribute("role", "none");
+            group.append(emptyLi);
+          } else {
+            const dirLabelMatches = q !== "" && label.toLowerCase().includes(q);
+            const renderedChildPaths = new Set<string>();
+            for (const entry of payload.entries) {
+              renderedChildPaths.add(entry.path);
+              if (entry.kind === "dir") {
+                if (q && !dirLabelMatches && !this.treeSubtreeMatchesFilter(st, entry.path, entry.name, q)) {
+                  continue;
+                }
+                const age = formatModTime(entry.mod_time);
+                const child = buildFolderNode(entry.name, entry.path, root, false, level + 1, age);
+                if (child) group.append(child);
+                continue;
+              }
+              if (q && !dirLabelMatches && !entry.name.toLowerCase().includes(q)) {
+                continue;
+              }
+              const childLi = el("li", "persea-fb__tree-node", undefined, this.doc);
+              childLi.setAttribute("role", "none");
+              if (entry.kind === "other") {
+                const otherRow = el("div", "persea-fb__dir-row persea-fb__dir-row--other persea-fb__tree-row", undefined, this.doc);
+                otherRow.dataset.path = entry.path;
+                const otherName = el("span", "persea-fb__dir-name persea-fb__tree-label", undefined, this.doc);
+                const spacer = el("span", "persea-fb__tree-spacer", undefined, this.doc);
+                spacer.setAttribute("aria-hidden", "true");
+                otherName.append(spacer, fileDocIcon("persea-fb__tree-icon", this.doc), el("span", "persea-fb__tree-name", entry.name, this.doc));
+                otherRow.append(otherName, el("span", "persea-fb__dir-meta", "unreadable", this.doc));
+                childLi.append(otherRow);
+              } else {
+                const fileRow = el("button", "persea-fb__dir-row persea-fb__dir-row--file persea-fb__tree-row", undefined, this.doc);
+                fileRow.type = "button";
+                fileRow.setAttribute("role", "treeitem");
+                fileRow.setAttribute("aria-level", String(level + 1));
+                fileRow.setAttribute("aria-selected", String(st.selectedPath === entry.path));
+                fileRow.dataset.path = entry.path;
+                fileRow.dataset.kind = "file";
+                if (st.selectedPath === entry.path) fileRow.dataset.selected = "true";
+                fileRow.title = entry.path;
+                const fileName = el("span", "persea-fb__dir-name persea-fb__tree-label", undefined, this.doc);
+                const spacer = el("span", "persea-fb__tree-spacer", undefined, this.doc);
+                spacer.setAttribute("aria-hidden", "true");
+                fileName.append(spacer, fileDocIcon("persea-fb__tree-icon", this.doc), el("span", "persea-fb__tree-name", entry.name, this.doc));
+                const metaParts = [formatByteSize(entry.size)];
+                const age = formatModTime(entry.mod_time);
+                if (age) metaParts.push(age);
+                fileRow.append(fileName, el("span", "persea-fb__dir-meta", metaParts.join(" \u00b7 "), this.doc));
+                fileRow.addEventListener("click", () => {
+                  if (this.treePanel.hidden || this.treeRenderedRealm !== realm) return;
+                  st.selectedPath = entry.path;
+                  void this.open({ realm, path: entry.path });
+                });
+                childLi.append(fileRow);
+              }
+              group.append(childLi);
+              renderedCount += 1;
+            }
+            // Render any explicitly discovered direct children (e.g. deep-linked
+            // folders past a truncation cap or created after parent was cached)
+            // independently of whether the child is currently expanded.
+            const discovered = st.discoveredChildren.get(dirPath);
+            if (discovered) {
+              for (const childPath of discovered) {
+                if (renderedChildPaths.has(childPath)) continue;
+                const slash = childPath.lastIndexOf("/");
+                const childName = slash >= 0 ? childPath.slice(slash + 1) : childPath;
+                if (q && !dirLabelMatches && !this.treeSubtreeMatchesFilter(st, childPath, childName, q)) {
+                  continue;
+                }
+                renderedChildPaths.add(childPath);
+                const child = buildFolderNode(childName, childPath, root, false, level + 1);
+                if (child) group.append(child);
+              }
+            }
+            if (payload.truncated) {
+              const truncLi = el(
+                "li",
+                "persea-fb__tree-status persea-fb__tree-status--warn",
+                `Showing first ${payload.entries.length} entries (truncated)`,
+                this.doc,
+              );
+              truncLi.setAttribute("role", "none");
+              group.append(truncLi);
+            }
+          }
+        }
+        li.append(group);
+      }
+      return li;
+    };
+
+    for (const root of roots) {
+      const node = buildFolderNode(root.label, root.path, root, true, 1);
+      if (node) this.treeListEl.append(node);
+    }
+
+    if (renderedCount === 0) {
+      const emptyLi = el(
+        "li",
+        "persea-fb__tree-status",
+        q ? "No matches in loaded folders." : "No configured roots.",
+        this.doc,
+      );
+      emptyLi.setAttribute("role", "none");
+      this.treeListEl.append(emptyLi);
+    }
+
+    // Roving tabindex per WAI-ARIA tree pattern so Tab enters/exits cleanly.
+    const treeItems = Array.from(this.treeListEl.querySelectorAll<HTMLButtonElement>('button[role="treeitem"]'));
+    const tabStop = (focusedPath ? treeItems.find((b) => b.dataset.path === focusedPath) : undefined)
+      ?? treeItems.find((b) => b.dataset.selected === "true")
+      ?? treeItems[0];
+    for (const item of treeItems) {
+      item.tabIndex = item === tabStop ? 0 : -1;
+    }
+
+    if (focusedPath) {
+      const sameBtn = treeItems.find((b) => b.dataset.path === focusedPath);
+      sameBtn?.focus({ preventScroll: true });
+    }
+  }
+
+  private handleTreeKeyDown(event: KeyboardEvent): void {
+    const target = event.target;
+    if (!(target instanceof HTMLButtonElement) || target.getAttribute("role") !== "treeitem") return;
+    const items = Array.from(this.treeListEl.querySelectorAll<HTMLButtonElement>('button[role="treeitem"]'));
+    const idx = items.indexOf(target);
+    if (idx < 0) return;
+
+    const moveFocus = (next: HTMLButtonElement | undefined): void => {
+      if (!next || next === target) return;
+      target.tabIndex = -1;
+      next.tabIndex = 0;
+      next.focus();
+    };
+
+    if (event.key === "ArrowDown") {
+      event.preventDefault();
+      moveFocus(items[Math.min(items.length - 1, idx + 1)]);
+    } else if (event.key === "ArrowUp") {
+      event.preventDefault();
+      moveFocus(items[Math.max(0, idx - 1)]);
+    } else if (event.key === "ArrowRight") {
+      if (target.dataset.kind !== "dir") return;
+      event.preventDefault();
+      if (target.getAttribute("aria-expanded") !== "true") {
+        target.click();
+      } else {
+        const firstChild = target.parentElement?.querySelector<HTMLButtonElement>(':scope > ul[role="group"] button[role="treeitem"]');
+        moveFocus(firstChild ?? undefined);
+      }
+    } else if (event.key === "ArrowLeft") {
+      event.preventDefault();
+      if (target.dataset.kind === "dir" && target.getAttribute("aria-expanded") === "true") {
+        target.click();
+      } else {
+        const parentGroup = target.closest('ul[role="group"]');
+        const parentItem = parentGroup?.parentElement?.querySelector<HTMLButtonElement>(':scope > button[role="treeitem"]');
+        moveFocus(parentItem ?? undefined);
+      }
     }
   }
 
@@ -1989,7 +2844,9 @@ export class FileBrowserView {
     seq: number,
     signal: AbortSignal,
   ): Promise<void> {
-    this.breadcrumb.replaceChildren(el("span", "persea-fb__crumb-current", this.activePath || "Unavailable", this.doc));
+    if (this.isStale(seq) || signal.aborted) return;
+    this.showDocSurface();
+    this.renderSingleBreadcrumb(this.activePath || "Unavailable");
     const box = el("div", "persea-fb__notice", undefined, this.doc);
     const title = code === "outside_roots"
       ? "Path is outside configured file-browser roots"
@@ -2002,7 +2859,7 @@ export class FileBrowserView {
     }
     try {
       const roots = await this.fetchRoots(realm, signal);
-      if (this.isStale(seq)) return;
+      if (this.isStale(seq) || signal.aborted) return;
       if (roots.length > 0) {
         box.append(el("p", "persea-fb__notice-sub", "Configured roots for this realm:", this.doc));
         const chips = el("div", "persea-fb__root-chips", undefined, this.doc);
@@ -2019,102 +2876,8 @@ export class FileBrowserView {
     } catch {
       // keep error notice clean even if roots probe failed
     }
+    if (this.isStale(seq) || signal.aborted) return;
     this.docContent.replaceChildren(box);
-  }
-
-  private async loadDirectory(realm: string, dirPath: string, seq: number, signal: AbortSignal): Promise<void> {
-    const resp = await this.fetchImpl(
-      `/api/files/list?realm=${encodeURIComponent(realm)}&path=${encodeURIComponent(dirPath)}`,
-      { method: "GET", cache: "no-store", credentials: "same-origin", signal },
-    );
-    if (this.isStale(seq)) return;
-    if (!resp.ok) {
-      const errInfo = await this.readErrorBody(resp);
-      this.renderEmpty(errInfo.error);
-      return;
-    }
-    const payload = (await resp.json()) as FileListPayload;
-    if (this.isStale(seq)) return;
-    if (payload.truncated) {
-      this.showBanner(`Showing first ${payload.entries.length} entries (directory truncated).`, "warn");
-    }
-
-    const wrap = el("div", "persea-fb__dir", undefined, this.doc);
-    const filterInput = this.doc.createElement("input");
-    filterInput.type = "search";
-    filterInput.className = "persea-fb__filter";
-    filterInput.placeholder = `Filter ${payload.entries.length} items\u2026`;
-    filterInput.setAttribute("aria-label", "Filter directory entries");
-    wrap.append(filterInput);
-
-    const listEl = el("div", "persea-fb__dir-list", undefined, this.doc);
-    wrap.append(listEl);
-
-    const renderEntries = (query: string) => {
-      const q = query.trim().toLowerCase();
-      const rows: HTMLElement[] = [];
-      if (payload.parent_path && !q) {
-        const up = el("button", "persea-fb__dir-row persea-fb__dir-row--dir", undefined, this.doc);
-        up.type = "button";
-        up.append(
-          el("span", "persea-fb__dir-name", "\uD83D\uDCC1 ..", this.doc),
-          el("span", "persea-fb__dir-meta", "parent", this.doc),
-        );
-        up.addEventListener("click", () => {
-          void this.open({ realm, path: payload.parent_path! });
-        });
-        rows.push(up);
-      }
-      for (const entry of payload.entries) {
-        if (q && !entry.name.toLowerCase().includes(q)) continue;
-        if (entry.kind === "other") {
-          const row = el("div", "persea-fb__dir-row persea-fb__dir-row--other", undefined, this.doc);
-          row.append(
-            el("span", "persea-fb__dir-name", entry.name, this.doc),
-            el("span", "persea-fb__dir-meta", "unreadable", this.doc),
-          );
-          rows.push(row);
-          continue;
-        }
-        const row = el("button", `persea-fb__dir-row persea-fb__dir-row--${entry.kind}`, undefined, this.doc);
-        row.type = "button";
-        const icon = entry.kind === "dir" ? "\uD83D\uDCC1 " : "\uD83D\uDCC4 ";
-        const metaParts: string[] = [];
-        if (entry.kind === "file") metaParts.push(formatByteSize(entry.size));
-        const age = formatModTime(entry.mod_time);
-        if (age) metaParts.push(age);
-        row.append(
-          el("span", "persea-fb__dir-name", `${icon}${entry.name}`, this.doc),
-          el("span", "persea-fb__dir-meta", metaParts.join(" \u00b7 "), this.doc),
-        );
-        row.addEventListener("click", () => {
-          void this.open({ realm, path: entry.path });
-        });
-        rows.push(row);
-      }
-      if (rows.length === 0) {
-        listEl.replaceChildren(el("p", "persea-fb__empty", q ? "No matching entries." : "Empty directory.", this.doc));
-      } else {
-        listEl.replaceChildren(...rows);
-      }
-    };
-
-    filterInput.addEventListener("input", () => renderEntries(filterInput.value));
-    filterInput.addEventListener("keydown", (event) => {
-      if (event.key === "Escape") {
-        event.preventDefault();
-        event.stopPropagation();
-        if (filterInput.value) {
-          filterInput.value = "";
-          renderEntries("");
-        } else {
-          this.body.focus({ preventScroll: true });
-        }
-      }
-    });
-    this.dirFilterInput = filterInput;
-    renderEntries("");
-    this.docContent.replaceChildren(wrap);
   }
 
   private renderImagePreview(realm: string, stat: FileStat, mime: string, totalBytes: number): void {
@@ -2307,9 +3070,10 @@ export class FileBrowserView {
       credentials: "same-origin",
       signal,
     });
-    if (this.isStale(seq)) return;
+    if (this.isStale(seq) || signal.aborted) return;
     if (!rawResp.ok) {
       const errInfo = await this.readErrorBody(rawResp);
+      if (this.isStale(seq) || signal.aborted) return;
       this.renderEmpty(errInfo.error);
       return;
     }

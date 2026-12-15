@@ -33,6 +33,7 @@ export type FilePreviewDrawerOptions = Readonly<{
   fetch?: typeof boundedFetch;
   topAnchor?: () => HTMLElement | null;
   onOpenChange?: (open: boolean) => void;
+  onSideChange?: (side: DrawerSide, explicitByUser: boolean) => void;
   onToast?: (message: string) => void;
   composerBridge?: ReviewComposerBridge;
 }>;
@@ -136,6 +137,7 @@ export class FilePreviewDrawer {
       win: this.win,
       ...(options.topAnchor ? { topAnchor: options.topAnchor } : {}),
       ...(options.onOpenChange ? { onOpenChange: options.onOpenChange } : {}),
+      ...(options.onSideChange ? { onSideChange: options.onSideChange } : {}),
       onGeometryChange: (prefs) => this.syncControls(prefs),
     });
 
@@ -172,7 +174,7 @@ export class FilePreviewDrawer {
     return true;
   }
 
-  toggle(defaultRealm?: string): boolean {
+  toggle(defaultRealm?: string, opts?: Readonly<{ preferredSide?: DrawerSide }>): boolean {
     if (this.disposed) return false;
     if (this.isOpen) {
       this.close();
@@ -182,7 +184,10 @@ export class FilePreviewDrawer {
     const realm = defaultRealm && this.options.realms.includes(defaultRealm)
       ? defaultRealm
       : (existing.realm || this.options.realms[0] || "");
-    this.open(existing.path && existing.realm === realm ? existing : { realm }, { focus: true });
+    this.open(existing.path && existing.realm === realm ? existing : { realm }, {
+      focus: true,
+      ...(opts?.preferredSide ? { preferredSide: opts.preferredSide } : {}),
+    });
     return true;
   }
 

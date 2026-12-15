@@ -112,20 +112,44 @@ async function main() {
     const beforeState = await readFixtureState();
     const refitsBefore = beforeState.counters.refits;
 
-    // 1. Open Notes drawer via header button; verify left dock default & zero inline [style].
+    // 1. Open Notes drawer via header button while left pane (ws01) is focused:
+    //    verify smart opposite-pane auto-dock (RIGHT side!), zero inline [style],
+    //    and All Notes library landing (no silent newest-note auto-open!).
     await page.click(".ws-workspace-notes");
     await page.waitForSelector('.persea-notes-drawer[data-open="true"]');
     const drawerSide = await page.getAttribute(".persea-notes-drawer", "data-side");
-    assert.equal(drawerSide, "left", "Notes drawer defaults to left dock");
+    assert.equal(drawerSide, "right", "Notes drawer auto-docks on RIGHT when LHS pane is focused");
     const hasInlineStyle = await page.evaluate(() => {
       const aside = document.querySelector(".persea-notes-drawer");
       return aside?.hasAttribute("style") ?? false;
     });
     assert.equal(hasInlineStyle, false, "Notes drawer writes zero inline [style] attributes");
 
-    // Existing seeded note loads automatically with its custom title.
+    // Lands on All Notes library view with seeded note immediately selectable.
+    await page.waitForSelector('.persea-notes__library:not([hidden])');
+    assert.equal(await page.locator(".persea-notes__tab").count(), 0, "Empty scope must not silently auto-open newest note");
+    await page.click('.persea-notes__list-item:has-text("Initial Plan")');
     await page.waitForFunction(() => document.querySelector(".persea-notes__tab-label")?.textContent === "Initial Plan");
     assert.equal(await page.inputValue(".persea-notes__editor"), "# Existing\n\nSeeded body.");
+
+    // 1b. Close Notes, focus RHS pane (ws02), reopen Notes -> auto-docks on LEFT!
+    //     Then open Files while RHS pane focused -> Files also auto-docks on LEFT and closes same-side Notes!
+    await page.click(".persea-notes__close");
+    await page.waitForFunction(() => !document.querySelector('.persea-notes-drawer[data-open="true"]'));
+    await page.locator(".ws-cell").nth(1).click();
+    await page.click(".ws-workspace-notes");
+    await page.waitForSelector('.persea-notes-drawer[data-open="true"]');
+    assert.equal(await page.getAttribute(".persea-notes-drawer", "data-side"), "left", "Notes drawer auto-docks on LEFT when RHS pane is focused");
+    if (await page.locator(".ws-workspace-files").count() > 0) {
+      await page.click(".ws-workspace-files");
+      await page.waitForSelector('.persea-file-drawer[data-open="true"]');
+      assert.equal(await page.getAttribute(".persea-file-drawer", "data-side"), "left", "Files drawer auto-docks on LEFT when RHS pane is focused");
+      assert.equal(await page.locator('.persea-notes-drawer[data-open="true"]').count(), 0, "Opening Files on same side closes Notes cleanly");
+      await page.click(".persea-file-drawer__close");
+      await page.waitForFunction(() => !document.querySelector('.persea-file-drawer[data-open="true"]'));
+      await page.click(".ws-workspace-notes");
+      await page.waitForSelector('.persea-notes-drawer[data-open="true"]');
+    }
 
     // 2. Burst typing collapses to ONE debounced PUT (SSD wear discipline).
     const stateBeforeBurst = await readFixtureState();
@@ -143,7 +167,7 @@ async function main() {
     assert.equal(stateAfterBurst.counters.notePuts - putsBefore, 1, "burst edits collapsed to 1 PUT");
 
     const newNotePath = (await page.textContent(".persea-notes__path"))?.trim() || "";
-    assert.match(newNotePath, /^\/var\/lib\/persea-terminal-notes\/local\/note-.*\.md$/);
+    assert.match(newNotePath, /^\/var\/lib\/persea-terminal-notes\/local\/notesws-.*\.md$/);
     const newNoteName = newNotePath.split("/").pop();
 
     // 3. Inline rename via Overflow -> Rename title updates tab without changing path.
@@ -212,8 +236,8 @@ async function main() {
     await page.click(".persea-notes__send");
     await page.click('.persea-notes__send-popover button:has-text("Insert path into Composer")');
     await page.waitForSelector(".ws-cell .attachment-page__composer:not([hidden]) textarea");
-    const composerVal = await page.inputValue(".ws-cell .attachment-page__composer textarea");
-    assert.match(composerVal, /^\/var\/lib\/persea-terminal-notes\/local\/note-.*\.md$/);
+    const composerVal = await page.inputValue(".ws-cell .attachment-page__composer:not([hidden]) textarea");
+    assert.match(composerVal, /^\/var\/lib\/persea-terminal-notes\/local\/notesws-.*\.md$/);
 
     // 7b. Cross-realm Send -> Insert path refuses cleanly without leaking into "local" Composer.
     await page.click(".persea-notes__all");
@@ -225,7 +249,7 @@ async function main() {
     await page.click(".persea-notes__send");
     await page.click('.persea-notes__send-popover button:has-text("Insert path into Composer")');
     await page.waitForFunction(() => document.querySelector(".persea-notes__status")?.textContent === "Cross-realm send blocked");
-    assert.equal(await page.inputValue(".ws-cell .attachment-page__composer textarea"), composerVal, "cross-realm send must not modify local Composer");
+    assert.equal(await page.inputValue(".ws-cell .attachment-page__composer:not([hidden]) textarea"), composerVal, "cross-realm send must not modify local Composer");
     // Switch back to the local note tab for subsequent tests.
     await page.click('.persea-notes__tab:has-text("Sprint Design")');
     await page.waitForFunction(() => (document.querySelector(".persea-notes__path")?.textContent || "").includes("/local/"));
@@ -297,7 +321,7 @@ async function main() {
       await page.click(".persea-notes__send");
       await page.click('.persea-notes__send-popover button:has-text("Insert text into Composer")');
       await page.waitForFunction((assetRel) => {
-        const val = document.querySelector(".ws-cell .attachment-page__composer textarea")?.value || "";
+        const val = document.querySelector(".ws-cell .attachment-page__composer:not([hidden]) textarea")?.value || "";
         return val.includes(`/var/lib/persea-terminal-notes/local/${assetRel}`);
       }, relMatch[1]);
 
@@ -312,7 +336,7 @@ async function main() {
         "base64",
       );
       await page.click(".persea-notes__new");
-      const composerBeforeClose = await page.inputValue(".ws-cell .attachment-page__composer textarea");
+      const composerBeforeClose = await page.inputValue(".ws-cell .attachment-page__composer:not([hidden]) textarea");
       await page.setInputFiles(".persea-notes__file-input", [
         { name: "one.png", mimeType: "image/png", buffer: tinyPng },
         { name: "two.png", mimeType: "image/png", buffer: png2 },
@@ -320,10 +344,10 @@ async function main() {
       ]);
       // Close drawer immediately and focus Composer textarea to simulate user typing in terminal/composer!
       await page.click(".persea-notes__close");
-      await page.locator(".ws-cell .attachment-page__composer textarea").first().focus();
+      await page.locator(".ws-cell .attachment-page__composer:not([hidden]) textarea").first().focus();
       await page.waitForTimeout(300);
       assert.equal(
-        await page.inputValue(".ws-cell .attachment-page__composer textarea"),
+        await page.inputValue(".ws-cell .attachment-page__composer:not([hidden]) textarea"),
         composerBeforeClose,
         "delayed image insert must NEVER leak text into a focused terminal/composer textarea",
       );
@@ -405,6 +429,13 @@ async function main() {
     await phonePage.locator(".persea-unified-sheet:not([hidden]) .persea-unified-sheet__notes").waitFor({ state: "visible" });
     await phonePage.locator(".persea-unified-sheet__notes").click();
     await phonePage.waitForSelector('.persea-notes-drawer[data-open="true"]');
+    // Phone opens cleanly on All Notes library showing desktop notes without popping the keyboard!
+    await phonePage.waitForSelector('.persea-notes__library:not([hidden])');
+    await phonePage.waitForSelector('.persea-notes__list-item:has-text("Sprint Design")');
+    const phoneActiveTag = await phonePage.evaluate(() => document.activeElement?.tagName || "");
+    assert.notEqual(phoneActiveTag, "TEXTAREA", "Phone library landing must not auto-focus editor textarea (prevents unwanted keyboard pop)");
+    await phonePage.click('.persea-notes__list-item:has-text("Sprint Design")');
+    await phonePage.waitForSelector('.persea-notes__editor:not([hidden])');
     const phoneFontPx = await phonePage.evaluate(() => {
       const ed = document.querySelector(".persea-notes__editor");
       return ed ? Number.parseFloat(getComputedStyle(ed).fontSize) : 0;

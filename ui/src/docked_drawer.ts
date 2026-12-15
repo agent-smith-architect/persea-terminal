@@ -48,6 +48,7 @@ export type DockedDrawerOptions = Readonly<{
   win?: Window;
   topAnchor?: () => HTMLElement | null;
   onOpenChange?: (open: boolean) => void;
+  onSideChange?: (side: DrawerSide, explicitByUser: boolean) => void;
   onGeometryChange?: (prefs: DrawerPrefs) => void;
   /** Optional Escape interceptor when focus is inside the drawer; return true if handled (e.g. closed a sub-menu). */
   onEscape?: () => boolean;
@@ -87,9 +88,11 @@ export class DockedDrawer {
   private readonly cleanup: Array<() => void> = [];
 
   private prefs: DrawerPrefs;
+  private activeSide: DrawerSide;
   private openState = false;
   private disposed = false;
   private dragPointerId?: number;
+  private previousFocus: HTMLElement | null = null;
   private activationSeq = 0;
   private topInsetPx?: number;
   private mobileVV?: Readonly<{ top: number; height: number }>;
@@ -103,6 +106,7 @@ export class DockedDrawer {
     if (options.defaultWidthPct !== undefined && !this.hasSavedPrefs()) {
       this.prefs = Object.freeze({ ...this.prefs, widthPct: clampDrawerWidthPct(options.defaultWidthPct) });
     }
+    this.activeSide = this.prefs.side;
 
     const doc = this.win.document;
     const aside = doc.createElement("aside");
@@ -172,7 +176,7 @@ export class DockedDrawer {
       if (this.dragPointerId === undefined || event.pointerId !== this.dragPointerId) return;
       const vw = this.win.innerWidth;
       if (!(vw > 0)) return;
-      const rawPct = this.prefs.side === "right"
+      const rawPct = this.activeSide === "right"
         ? ((vw - event.clientX) / vw) * 100
         : (event.clientX / vw) * 100;
       this.setWidthPct(rawPct, false);
@@ -187,8 +191,8 @@ export class DockedDrawer {
       if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
       event.preventDefault();
       event.stopPropagation();
-      const grow = (this.prefs.side === "right" && event.key === "ArrowLeft")
-        || (this.prefs.side === "left" && event.key === "ArrowRight");
+      const grow = (this.activeSide === "right" && event.key === "ArrowLeft")
+        || (this.activeSide === "left" && event.key === "ArrowRight");
       this.setWidthPct(this.prefs.widthPct + (grow ? 5 : -5), true);
     };
 
@@ -224,9 +228,11 @@ export class DockedDrawer {
   }
 
   get isOpen(): boolean { return this.openState; }
-  get side(): DrawerSide { return this.prefs.side; }
+  get side(): DrawerSide { return this.activeSide; }
   get widthPct(): number { return this.prefs.widthPct; }
-  get currentPrefs(): DrawerPrefs { return this.prefs; }
+  get currentPrefs(): DrawerPrefs {
+    return Object.freeze({ ...this.prefs, side: this.activeSide });
+  }
 
   isCoveringViewport(): boolean {
     if (!this.openState) return false;
@@ -254,8 +260,18 @@ export class DockedDrawer {
       return false;
     }
     this.activationSeq += 1;
-    if (opts?.preferredSide && !this.prefs.userChoseSide && !this.openState) {
-      this.setSide(opts.preferredSide, false);
+    if (!this.openState) {
+      const active = this.win.document.activeElement;
+      this.previousFocus = active instanceof HTMLElement && !this.element.contains(active) ? active : null;
+      // Every closed-to-open transition honors the caller's opposite-pane
+      // preference when provided, otherwise falls back to the persisted manual
+      // side (or defaultSide). Never overwrites the persisted fallback side and
+      // never jumps while already open.
+      const targetSide = opts?.preferredSide ?? this.prefs.side;
+      if (targetSide !== this.activeSide) {
+        this.activeSide = targetSide;
+        this.applyGeometry();
+      }
     }
     const wasOpen = this.openState;
     this.openState = true;
@@ -281,6 +297,9 @@ export class DockedDrawer {
 
   close(): void {
     if (this.disposed || !this.openState) return;
+    const hadFocus = this.containsFocus();
+    const restore = this.previousFocus;
+    this.previousFocus = null;
     this.activationSeq += 1;
     this.openState = false;
     delete this.element.dataset.open;
@@ -294,6 +313,13 @@ export class DockedDrawer {
       this.element.hidden = true;
     }
     this.options.onOpenChange?.(false);
+    if (hadFocus && restore && restore.isConnected && !this.element.contains(restore)) {
+      const isCoarseEditable = this.win.matchMedia?.("(pointer: coarse)").matches === true
+        && (restore.tagName === "TEXTAREA" || restore.tagName === "INPUT");
+      if (!isCoarseEditable) {
+        restore.focus({ preventScroll: true });
+      }
+    }
   }
 
   setWidthPct(rawPct: number, persist = true): void {
@@ -304,13 +330,20 @@ export class DockedDrawer {
   }
 
   setSide(side: DrawerSide, explicitByUser = true): void {
-    this.prefs = Object.freeze({
-      ...this.prefs,
-      side,
-      userChoseSide: explicitByUser ? true : this.prefs.userChoseSide,
-    });
+    const changed = side !== this.activeSide;
+    this.activeSide = side;
+    if (explicitByUser) {
+      this.prefs = Object.freeze({
+        ...this.prefs,
+        side,
+        userChoseSide: true,
+      });
+    }
     this.applyGeometry();
     if (explicitByUser) this.savePrefs();
+    if (changed || explicitByUser) {
+      this.options.onSideChange?.(side, explicitByUser);
+    }
   }
 
   /** Refreshes the dynamic top inset relative to `topAnchor()`. */
@@ -365,10 +398,10 @@ export class DockedDrawer {
   }
 
   private applyGeometry(): void {
-    this.element.dataset.side = this.prefs.side;
+    this.element.dataset.side = this.activeSide;
     this.resizeHandle.setAttribute("aria-valuenow", String(this.prefs.widthPct));
     this.syncDynamicCSS();
-    this.options.onGeometryChange?.(this.prefs);
+    this.options.onGeometryChange?.(this.currentPrefs);
   }
 
   private syncDynamicCSS(): void {

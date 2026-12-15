@@ -28,15 +28,16 @@ const (
 var (
 	usageProviderIDRE = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,31}$`)
 	usage5hTokenRE    = regexp.MustCompile(`(^|[^a-z0-9])5h([^a-z0-9]|$)`)
-	usage7dTokenRE    = regexp.MustCompile(`(^|[^a-z0-9])(weekly|7d)([^a-z0-9]|$)`)
-	usage24hTokenRE   = regexp.MustCompile(`(^|[^a-z0-9])(daily|24h)([^a-z0-9]|$)`)
-	usage30dTokenRE   = regexp.MustCompile(`(^|[^a-z0-9])(monthly|30d)([^a-z0-9]|$)`)
+	usage7dTokenRE    = regexp.MustCompile(`(^|[^a-z0-9])(weekly|7d|7[- ]?days?)([^a-z0-9]|$)`)
+	usage24hTokenRE   = regexp.MustCompile(`(^|[^a-z0-9])(daily|24h|24\s*hr|1d|1[- ]?day)([^a-z0-9]|$)`)
+	usage30dTokenRE   = regexp.MustCompile(`(^|[^a-z0-9])(monthly|30d|30[- ]?days?)([^a-z0-9]|$)`)
 )
 
 type usageWindowResponse struct {
 	ID            string  `json:"id"`
 	Label         string  `json:"label"`
 	Group         string  `json:"group,omitempty"`
+	Role          string  `json:"role,omitempty"`
 	UsedPct       float64 `json:"used_pct"`
 	RemainingPct  float64 `json:"remaining_pct"`
 	WindowSeconds int     `json:"window_seconds,omitempty"`
@@ -179,14 +180,14 @@ func inferUsageWindowSeconds(explicit int, id, label string) int {
 	lowLabel := strings.ToLower(strings.TrimSpace(label))
 	combined := lowID + " " + lowLabel
 	switch {
-	case lowID == "session" || usage5hTokenRE.MatchString(combined):
-		return 5 * 3600
 	case usage7dTokenRE.MatchString(combined):
 		return 7 * 24 * 3600
-	case usage24hTokenRE.MatchString(combined):
-		return 24 * 3600
 	case usage30dTokenRE.MatchString(combined):
 		return 30 * 24 * 3600
+	case usage24hTokenRE.MatchString(combined):
+		return 24 * 3600
+	case usage5hTokenRE.MatchString(combined) || lowID == "session":
+		return 5 * 3600
 	default:
 		return 0
 	}
@@ -318,22 +319,56 @@ func parseUsageSnapshotFile(root *os.Root, fileName string, now time.Time) (usag
 	status, reason := normalizeUsageStatusAndReason(raw)
 	windows := make([]usageWindowResponse, 0, 4)
 	if len(raw.Windows) > 0 {
+		primaryWeeklyID := "weekly"
+		primarySessionID := "session"
+		providerName := strings.ToLower(strings.TrimSpace(raw.Provider))
+		if providerName == "antigravity" || id == "antigravity" || strings.HasPrefix(id, "antigravity-") || strings.HasPrefix(id, "antigravity_") {
+			// Support Antigravity (including multi-account collectors) snapshots that
+			// omit top-level weekly/session descriptors while emitting explicit
+			// gemini-weekly / gemini-5h IDs.
+			primaryWeeklyID = "gemini-weekly"
+			primarySessionID = "gemini-5h"
+		}
+		if raw.Weekly != nil {
+			if wid := sanitizeUsageText(raw.Weekly.ID, 32); wid != "" {
+				primaryWeeklyID = wid
+			}
+		}
+		if raw.Session != nil {
+			if sid := sanitizeUsageText(raw.Session.ID, 32); sid != "" {
+				primarySessionID = sid
+			}
+		}
+		assignedWeekly := false
+		assignedSession := false
 		for idx, w := range raw.Windows {
 			if idx >= 8 {
 				break
 			}
 			if norm, ok := normalizeUsageWindow(w, "window", "Quota"); ok {
+				switch {
+				case !assignedWeekly && (norm.ID == primaryWeeklyID || (raw.Weekly == nil && norm.ID == "weekly")):
+					norm.Role = "primary_weekly"
+					assignedWeekly = true
+				case !assignedSession && (norm.ID == primarySessionID || (raw.Session == nil && norm.ID == "session")):
+					norm.Role = "primary_session"
+					assignedSession = true
+				default:
+					norm.Role = "secondary"
+				}
 				windows = append(windows, norm)
 			}
 		}
 	} else {
 		if raw.Session != nil {
 			if norm, ok := normalizeUsageWindow(*raw.Session, "session", "5h"); ok {
+				norm.Role = "primary_session"
 				windows = append(windows, norm)
 			}
 		}
 		if raw.Weekly != nil {
 			if norm, ok := normalizeUsageWindow(*raw.Weekly, "weekly", "Weekly"); ok {
+				norm.Role = "primary_weekly"
 				windows = append(windows, norm)
 			}
 		}

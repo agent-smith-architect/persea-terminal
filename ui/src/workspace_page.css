@@ -565,10 +565,20 @@ body.ws-document {
   background: color-mix(in srgb, var(--ws-accent) 18%, var(--ws-chrome));
   color: var(--ws-fg);
 }
-.ws-workspace-quick-shell {
+.ws-workspace-quick-shell,
+.ws-workspace-files,
+.ws-workspace-notes,
+.ws-workspace-dashboard {
   display: inline-flex;
   align-items: center;
   gap: 5px;
+}
+.ws-header-icon {
+  width: 14px;
+  height: 14px;
+  flex: none;
+  display: inline-block;
+  opacity: 0.88;
 }
 .ws-workspace-quick-shell__dot {
   width: 6px;

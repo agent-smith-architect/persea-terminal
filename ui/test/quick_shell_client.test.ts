@@ -14,7 +14,7 @@ import {
 } from "../src/quick_shell_client";
 import { readDocumentCapabilities } from "../src/capabilities";
 import type { DashboardInventory } from "../src/dashboard";
-import { clampQuickShellSize, formatDetachedTtl, formatQuickShellTabLabel, parseQuickShellPrefs } from "../src/quick_shell_drawer";
+import { clampQuickShellCols, clampQuickShellSize, formatDetachedTtl, formatQuickShellTabLabel, parseQuickShellPrefs } from "../src/quick_shell_drawer";
 import { computeHorizontalGridLayout, computeNormalLiveTailTop, hasPoisonedDomLetterSpacing } from "../src/unified_terminal_page";
 
 function fail(message: string): never {
@@ -183,6 +183,14 @@ equal(parseQuickShellPrefs(null), { dock: "bottom", bottomPct: 42, rightPct: 52,
 equal(parseQuickShellPrefs('{"dock":"right","bottomPct":60,"rightPct":55}'), { dock: "right", bottomPct: 60, rightPct: 55, birthSize: "auto" }, "stored right prefs without birthSize default to auto");
 equal(parseQuickShellPrefs('{"dock":"left","bottomPct":50,"rightPct":40,"birthSize":"160x48"}'), { dock: "left", bottomPct: 50, rightPct: 40, birthSize: "160x48" }, "stored left prefs with birthSize");
 equal(parseQuickShellPrefs('{"dock":"top","bottomPct":35,"rightPct":55,"birthSize":"server"}'), { dock: "top", bottomPct: 35, rightPct: 55, birthSize: "server" }, "stored top prefs with server birthSize");
+equal(parseQuickShellPrefs('{"dock":"bottom","bottomPct":42,"rightPct":52,"birthSize":"fit"}'), { dock: "bottom", bottomPct: 42, rightPct: 52, birthSize: "fit" }, "stored fit birthSize preserved");
+equal(parseQuickShellPrefs('{"dock":"bottom","bottomPct":42,"rightPct":52,"birthSize":"custom"}'), { dock: "bottom", bottomPct: 42, rightPct: 52, birthSize: "custom", customColumns: 110 }, "custom birthSize defaults customColumns to 110");
+equal(parseQuickShellPrefs('{"dock":"bottom","bottomPct":42,"rightPct":52,"birthSize":"custom","customColumns":132}'), { dock: "bottom", bottomPct: 42, rightPct: 52, birthSize: "custom", customColumns: 132 }, "custom birthSize preserves customColumns");
+equal(parseQuickShellPrefs('{"dock":"bottom","bottomPct":42,"rightPct":52,"birthSize":"custom","customColumns":999}'), { dock: "bottom", bottomPct: 42, rightPct: 52, birthSize: "custom", customColumns: 240 }, "customColumns clamped to max");
+equal(clampQuickShellCols(50), 80, "custom cols clamped to min 80");
+equal(clampQuickShellCols(110), 110, "default 110 cols unchanged");
+equal(clampQuickShellCols(300), 240, "custom cols clamped to max 240");
+equal(clampQuickShellCols(undefined), 110, "missing custom cols defaults to 110");
 equal(parseQuickShellPrefs('{"dock":"center","bottomPct":50,"rightPct":50,"birthSize":"huge"}'), { dock: "bottom", bottomPct: 50, rightPct: 50, birthSize: "auto" }, "unknown dock & birthSize fall back cleanly");
 equal(parseQuickShellPrefs("{bad json"), { dock: "bottom", bottomPct: 42, rightPct: 52, birthSize: "auto" }, "malformed prefs fall back");
 
