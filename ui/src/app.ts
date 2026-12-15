@@ -309,12 +309,24 @@ async function mountUnifiedTerminal(params: MountUnifiedTerminalOptions): Promis
     },
   });
 
+  const closeSameSideSibling = (opened: "files" | "notes"): void => {
+    if (opened === "files") {
+      if (fileDrawer?.isOpen && notesDrawer?.isOpen && notesDrawer.side === fileDrawer.side) {
+        notesDrawer.close();
+      }
+    } else if (notesDrawer?.isOpen && fileDrawer?.isOpen && fileDrawer.side === notesDrawer.side) {
+      fileDrawer.close();
+    }
+  };
+
   fileDrawer = capabilities.fileBrowserRealms.length > 0
     ? new FilePreviewDrawer({
       realms: capabilities.fileBrowserRealms,
       reviewRealms: capabilities.reviewRealms,
       win: window,
       topAnchor: () => root.querySelector<HTMLElement>(".persea-unified-toolbar"),
+      onOpenChange: (open) => { if (open) closeSameSideSibling("files"); },
+      onSideChange: () => { if (fileDrawer?.isOpen) closeSameSideSibling("files"); },
       ...(mode === "control" ? { composerBridge: buildStandaloneComposerBridge(() => fileDrawer) } : {}),
     })
     : undefined;
@@ -324,8 +336,9 @@ async function mountUnifiedTerminal(params: MountUnifiedTerminalOptions): Promis
       realms: capabilities.noteRealms,
       imageMaxBytes: capabilities.noteImageMaxBytes,
       win: window,
-      initialScope: "standalone",
       topAnchor: () => root.querySelector<HTMLElement>(".persea-unified-toolbar"),
+      onOpenChange: (open) => { if (open) closeSameSideSibling("notes"); },
+      onSideChange: () => { if (notesDrawer?.isOpen) closeSameSideSibling("notes"); },
       onToast: showStandaloneToast,
       ...(mode === "control" ? { composerBridge: buildStandaloneComposerBridge(() => notesDrawer) } : {}),
     })
@@ -577,15 +590,24 @@ async function mountUnifiedTerminal(params: MountUnifiedTerminalOptions): Promis
           ...(target.line !== undefined ? { line: target.line } : {}),
           ...(target.endLine !== undefined ? { endLine: target.endLine } : {}),
         }, anchor?.activationToken !== undefined ? { activationToken: anchor.activationToken } : undefined);
+        if (fileDrawer.isOpen && notesDrawer?.isOpen && notesDrawer.side === fileDrawer.side) {
+          notesDrawer.close();
+        }
         return true;
       },
       onBrowseFiles: (realm: string) => {
         fileDrawer.toggle(realm);
+        if (fileDrawer.isOpen && notesDrawer?.isOpen && notesDrawer.side === fileDrawer.side) {
+          notesDrawer.close();
+        }
       },
     } : {}),
     ...(notesDrawer ? {
       onOpenNotes: (realm: string) => {
         notesDrawer.toggle(realm);
+        if (notesDrawer.isOpen && fileDrawer?.isOpen && fileDrawer.side === notesDrawer.side) {
+          fileDrawer.close();
+        }
       },
     } : {}),
     ...(mode === "control" ? {

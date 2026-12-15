@@ -23,7 +23,7 @@ import { clearTerminalFontContext, pruneWorkspaceFontContexts, workspaceFontCont
 import { defaultSessionState, landingMemoryState, parseDefaultSessionPreference, newOperationId, pendingIdentityFromSession, readLastSession, stagePendingSession, type DefaultSessionPreference, type DefaultSessionState, type LastSessionRecord } from "./session_memory";
 import { PANE_CAP, addLeaf, arrangeWithPreset, availablePresetsForCount, leaf, leafEntries, presetLabel, removeLeaf, sameSession, sessionKey, type SessionSelector, type WorkspaceLayoutPreset, type WorkspaceNode } from "./workspace_model";
 import { renderWorkspaceDiagram } from "./workspace_diagram";
-import { workspaceFolderIcon } from "./workspace_icons";
+import { filesTreeIcon, workspaceFolderIcon } from "./workspace_icons";
 import {
   COMPOSER_FONT_SIZE_MAX,
   COMPOSER_FONT_SIZE_MIN,
@@ -43,6 +43,10 @@ import {
 import {
   QUICK_SHELL_BIRTH_SIZES,
   QUICK_SHELL_BIRTH_SIZE_LABELS,
+  QUICK_SHELL_DEFAULT_COLS,
+  QUICK_SHELL_MAX_COLS,
+  QUICK_SHELL_MIN_COLS,
+  clampQuickShellCols,
   isQuickShellBirthSize,
   readQuickShellPrefs,
   resetQuickShellLayout,
@@ -697,8 +701,9 @@ export class Dashboard {
       this.cleanup.push(() => usageGauge!.dispose());
     }
     if (!isOverlay && caps.fileBrowserRealms.length > 0) {
-      const filesLink = element("a", "action dashboard-files-link", "Files");
+      const filesLink = element("a", "action dashboard-files-link");
       filesLink.href = `/file?realm=${encodeURIComponent(caps.fileBrowserRealms[0]!)}`;
+      filesLink.append(filesTreeIcon("dashboard-action-icon"), document.createTextNode("Files"));
       filesLink.setAttribute("aria-label", "Browse files");
       headerActions.append(filesLink);
     }
@@ -1087,37 +1092,96 @@ export class Dashboard {
       qsSelect.append(opt);
     }
     qsWrap.append(element("span", undefined, "Quick Shell size"), qsSelect);
+    const qsCustomRow = element("div", "dashboard-sessions-setting__custom");
+    const qsColsField = element("label", "dashboard-sessions-setting__custom-field");
+    const qsColsInput = element("input");
+    qsColsInput.type = "number";
+    qsColsInput.inputMode = "numeric";
+    qsColsInput.min = String(QUICK_SHELL_MIN_COLS);
+    qsColsInput.max = String(QUICK_SHELL_MAX_COLS);
+    qsColsInput.setAttribute("aria-label", "Quick Shell custom columns");
+    qsColsField.append(
+      element("span", undefined, `Quick Shell width (${QUICK_SHELL_MIN_COLS}\u2013${QUICK_SHELL_MAX_COLS} cols)`),
+      qsColsInput,
+    );
+    const qsColsSave = element("button", "dashboard-refresh dashboard-sessions-setting__save", "Save width");
+    qsColsSave.type = "button";
+    qsCustomRow.append(qsColsField, qsColsSave);
+
     const qsStatus = element("span", "dashboard-sessions-settings-status");
     qsStatus.setAttribute("role", "status");
     qsStatus.setAttribute("aria-live", "polite");
     let qsStatusTimer: ReturnType<typeof setTimeout> | undefined;
-    const sayQs = (text: string): void => {
+    const sayQs = (text: string, transient = true): void => {
       if (qsStatusTimer !== undefined) { clearTimeout(qsStatusTimer); qsStatusTimer = undefined; }
       assignText(qsStatus, text);
-      if (text !== "") qsStatusTimer = setTimeout(() => { assignText(qsStatus, ""); qsStatusTimer = undefined; }, 2_500);
+      if (transient && text !== "") qsStatusTimer = setTimeout(() => { assignText(qsStatus, ""); qsStatusTimer = undefined; }, 2_500);
     };
     const syncQuickShell = (): void => {
-      qsSelect.value = readQuickShellPrefs(window).birthSize;
+      const prefs = readQuickShellPrefs(window);
+      qsSelect.value = prefs.birthSize;
+      qsColsInput.value = String(prefs.customColumns ?? QUICK_SHELL_DEFAULT_COLS);
+      qsColsInput.removeAttribute("aria-invalid");
+      qsCustomRow.hidden = prefs.birthSize !== "custom";
     };
     syncQuickShell();
     this.syncQuickShellSettings = syncQuickShell;
+
+    const commitCustomCols = (): void => {
+      const raw = qsColsInput.value.trim();
+      const num = qsColsInput.valueAsNumber;
+      const valid = /^\d+$/.test(raw)
+        && qsColsInput.validity.valid
+        && Number.isInteger(num)
+        && num >= QUICK_SHELL_MIN_COLS
+        && num <= QUICK_SHELL_MAX_COLS;
+      if (!valid) {
+        qsColsInput.setAttribute("aria-invalid", "true");
+        sayQs(`Enter a whole number between ${QUICK_SHELL_MIN_COLS} and ${QUICK_SHELL_MAX_COLS} columns.`, false);
+        return;
+      }
+      qsColsInput.removeAttribute("aria-invalid");
+      const cols = clampQuickShellCols(num);
+      qsColsInput.value = String(cols);
+      const current = readQuickShellPrefs(window);
+      writeQuickShellPrefs(Object.freeze({ ...current, birthSize: "custom" as const, customColumns: cols }), window);
+      sayQs(`Saved ${cols} cols \u00d7 auto rows for new Quick Shells on this device.`);
+    };
+
     qsSelect.addEventListener("change", () => {
       const chosen = qsSelect.value;
       if (!isQuickShellBirthSize(chosen)) return;
       const current = readQuickShellPrefs(window);
+      if (chosen === "custom") {
+        const cols = clampQuickShellCols(current.customColumns ?? QUICK_SHELL_DEFAULT_COLS);
+        writeQuickShellPrefs(Object.freeze({ ...current, birthSize: "custom" as const, customColumns: cols }), window);
+        syncQuickShell();
+        qsColsInput.focus();
+        sayQs(`Saved ${cols} cols \u00d7 auto rows for new Quick Shells on this device.`);
+        return;
+      }
       writeQuickShellPrefs(Object.freeze({ ...current, birthSize: chosen }), window);
+      syncQuickShell();
       sayQs("Saved for new Quick Shells on this device.");
+    });
+    qsColsSave.addEventListener("click", commitCustomCols);
+    qsColsInput.addEventListener("change", commitCustomCols);
+    qsColsInput.addEventListener("keydown", (event) => {
+      if (event.key === "Enter") {
+        event.preventDefault();
+        commitCustomCols();
+      }
     });
     const resetBtn = element("button", "dashboard-refresh", "Reset Quick Shell layout");
     resetBtn.type = "button";
     resetBtn.addEventListener("click", () => {
       resetQuickShellLayout(window);
       syncQuickShell();
-      sayQs("Quick Shell dock and size reset to defaults.");
+      sayQs("Quick Shell dock and drawer size reset (initial width kept).");
     });
     const actionsRow = element("div", "dashboard-sessions-setting__actions");
     actionsRow.append(resetBtn, qsStatus);
-    body.append(scrollback, qsWrap, actionsRow);
+    body.append(scrollback, qsWrap, qsCustomRow, actionsRow);
     this.cleanup.push(() => { if (qsStatusTimer !== undefined) clearTimeout(qsStatusTimer); });
     const cardHead = element("div", "dashboard-settings-heading");
     cardHead.append(element("h2", undefined, "Sessions"), element("span", "dashboard-settings-scope", "This device"));
@@ -1451,7 +1515,10 @@ export class Dashboard {
       this.root.style.setProperty("--dashboard-accent", palette.accent);
       this.root.style.setProperty("--dashboard-terminal-font", terminalFontStack(snapshot.preferences.terminalFont));
       this.root.style.colorScheme = snapshot.preferences.theme === "rose-pine-dawn" ? "light" : "dark";
-      document.body.style.background = palette.pageBackground;
+      if (this.host.kind !== "overlay") {
+        document.body.style.background = palette.pageBackground;
+        document.body.dataset.perseaTheme = snapshot.preferences.theme;
+      }
     };
     const subscription = service.subscribe(render);
     this.cleanup.push(() => { subscription.dispose(); if (clearStatus !== undefined) clearTimeout(clearStatus); });

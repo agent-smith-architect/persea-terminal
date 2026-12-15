@@ -169,3 +169,143 @@ func TestUsageAPIContract(t *testing.T) {
 		t.Fatalf("wrong user status=%d want 403", forbid.Code)
 	}
 }
+
+func TestUsageAPIRoleClassification(t *testing.T) {
+	staticDir := t.TempDir()
+	usageDir := t.TempDir()
+	freshTS := time.Now().UTC().Add(-2 * time.Minute).Format(time.RFC3339)
+	resetTS := time.Now().UTC().Add(3 * time.Hour).Format(time.RFC3339)
+
+	files := map[string]string{
+		"antigravity_current.json": `{
+			"ts": "` + freshTS + `",
+			"provider": "antigravity",
+			"label": "Antigravity",
+			"status": "ok",
+			"session": {"id": "gemini-5h", "label": "Gemini 5h", "available": true, "used_pct": 9.4, "window_seconds": 18000},
+			"weekly": {"id": "gemini-weekly", "label": "Gemini Weekly", "available": true, "used_pct": 35.7, "window_seconds": 604800},
+			"windows": [
+				{"id": "gemini-weekly", "label": "Gemini Weekly", "group": "Gemini Models", "used_pct": 35.7, "window_seconds": 604800, "resets_at": "` + resetTS + `"},
+				{"id": "gemini-5h", "label": "Gemini 5h", "group": "Gemini Models", "used_pct": 9.4, "window_seconds": 18000, "resets_at": "` + resetTS + `"},
+				{"id": "3p-weekly", "label": "Claude/GPT Weekly", "group": "Claude and GPT models", "used_pct": 100, "window_seconds": 604800, "resets_at": "` + resetTS + `"},
+				{"id": "3p-5h", "label": "Claude/GPT 5h", "group": "Claude and GPT models", "used_pct": 0, "window_seconds": 18000}
+			]
+		}`,
+		"claude_current.json": `{
+			"ts": "` + freshTS + `",
+			"provider": "claude",
+			"status": "ok",
+			"session": {"used_pct": 0.0, "window_seconds": 18000},
+			"weekly": {"used_pct": 8.1, "window_seconds": 604800},
+			"windows": [
+				{"id": "session", "label": "5h", "used_pct": 0.0, "window_seconds": 18000},
+				{"id": "weekly", "label": "Weekly", "used_pct": 8.1, "window_seconds": 604800},
+				{"id": "weekly-fable", "label": "Fable Weekly", "used_pct": 0.0, "window_seconds": 604800}
+			]
+		}`,
+		"codex_current.json": `{
+			"ts": "` + freshTS + `",
+			"provider": "codex",
+			"status": "ok",
+			"session": {"available": false, "used_pct": null},
+			"weekly": {"available": true, "used_pct": 1.0, "window_seconds": 604800}
+		}`,
+		"antigravity_no_top_current.json": `{
+			"ts": "` + freshTS + `",
+			"provider": "antigravity_no_top",
+			"label": "AntigravityNoTop",
+			"status": "ok",
+			"windows": [
+				{"id": "gemini-weekly", "label": "Gemini Weekly", "used_pct": 20.0, "window_seconds": 604800},
+				{"id": "gemini-5h", "label": "Gemini 5h", "used_pct": 10.0, "window_seconds": 18000},
+				{"id": "3p-weekly", "label": "Claude/GPT Weekly", "used_pct": 100.0, "window_seconds": 604800}
+			]
+		}`,
+		"daily_no_sec_current.json": `{
+			"ts": "` + freshTS + `",
+			"provider": "daily_no_sec",
+			"label": "DailyNoSec",
+			"status": "ok",
+			"windows": [
+				{"id": "session", "label": "Daily", "used_pct": 50.0},
+				{"id": "weekly", "label": "Weekly", "used_pct": 10.0, "window_seconds": 604800}
+			]
+		}`,
+		"secondary_only_current.json": `{
+			"ts": "` + freshTS + `",
+			"provider": "secondary_only",
+			"label": "SecondaryOnly",
+			"status": "ok",
+			"windows": [
+				{"id": "3p-weekly", "label": "3P Weekly", "used_pct": 90}
+			]
+		}`,
+	}
+	for name, body := range files {
+		if err := os.WriteFile(filepath.Join(usageDir, name), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	cfg := ergoFrontConfig(t)
+	cfg.UsageGaugeDir = usageDir
+	srv := newServer(cfg, staticDir, cfg.Ingress.CanonicalHost)
+	resp := ergoRequest(t, srv, http.MethodGet, "http://localhost/api/usage", "", nil, nil)
+	if resp.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", resp.Code, resp.Body.String())
+	}
+	var got usageAPIResponse
+	if err := json.Unmarshal(resp.Body.Bytes(), &got); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	byID := map[string]usageProviderResponse{}
+	for _, p := range got.Providers {
+		byID[p.ID] = p
+	}
+	wantRoles := func(providerID string, expected map[string]string) {
+		t.Helper()
+		p, ok := byID[providerID]
+		if !ok {
+			t.Fatalf("missing provider %q", providerID)
+		}
+		if len(p.Windows) != len(expected) {
+			t.Fatalf("%s: got %d windows want %d: %+v", providerID, len(p.Windows), len(expected), p.Windows)
+		}
+		for _, w := range p.Windows {
+			if w.Role != expected[w.ID] {
+				t.Fatalf("%s window %q: role=%q want %q", providerID, w.ID, w.Role, expected[w.ID])
+			}
+		}
+	}
+	wantRoles("antigravity", map[string]string{
+		"gemini-weekly": "primary_weekly",
+		"gemini-5h":     "primary_session",
+		"3p-weekly":     "secondary",
+		"3p-5h":         "secondary",
+	})
+	wantRoles("claude", map[string]string{
+		"session":      "primary_session",
+		"weekly":       "primary_weekly",
+		"weekly-fable": "secondary",
+	})
+	wantRoles("codex", map[string]string{
+		"weekly": "primary_weekly",
+	})
+	wantRoles("antigravity_no_top", map[string]string{
+		"gemini-weekly": "primary_weekly",
+		"gemini-5h":     "primary_session",
+		"3p-weekly":     "secondary",
+	})
+	wantRoles("secondary_only", map[string]string{
+		"3p-weekly": "secondary",
+	})
+	dailyProv, ok := byID["daily_no_sec"]
+	if !ok {
+		t.Fatalf("missing daily_no_sec")
+	}
+	for _, w := range dailyProv.Windows {
+		if w.ID == "session" && w.WindowSeconds != 24*3600 {
+			t.Fatalf("daily session without window_seconds: got %d want %d", w.WindowSeconds, 24*3600)
+		}
+	}
+}

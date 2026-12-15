@@ -1,10 +1,13 @@
 import "./usage_gauge.css";
 import { boundedFetch } from "./bounded_fetch";
 
+export type UsageWindowRole = "primary_weekly" | "primary_session" | "secondary";
+
 export type UsageWindow = Readonly<{
   id: string;
   label: string;
   group?: string;
+  role?: UsageWindowRole;
   usedPct: number;
   remainingPct: number;
   windowSeconds?: number;
@@ -13,6 +16,7 @@ export type UsageWindow = Readonly<{
 }>;
 
 export type UsageDisplayMode = "remaining" | "used";
+export type UsageWindowPolicy = "weekly" | "limiting";
 
 export type UsagePaceInfo = Readonly<{
   /** Expected bar position (0..100) for uniform burn across the window. */
@@ -53,6 +57,8 @@ export type UsageGaugePrefs = Readonly<{
   pinnedProviderId?: string;
   /** Display remaining quota (default) or consumed quota. */
   displayMode?: UsageDisplayMode;
+  /** Header pill window selection: main weekly (default) or weekly vs 5h/daily when tighter. */
+  windowPolicy?: UsageWindowPolicy;
 }>;
 
 export const USAGE_GAUGE_STORAGE_KEY = "persea-usage-gauge-prefs-v1";
@@ -67,12 +73,13 @@ const DEFAULT_PREFS: UsageGaugePrefs = Object.freeze({
   summaryMode: "peak",
   pinnedProviderId: "",
   displayMode: "remaining",
+  windowPolicy: "weekly",
 });
 
 const TOKEN_5H_RE = /(?:^|[^a-z0-9])5h(?:[^a-z0-9]|$)/;
-const TOKEN_7D_RE = /(?:^|[^a-z0-9])(?:weekly|7d)(?:[^a-z0-9]|$)/;
-const TOKEN_24H_RE = /(?:^|[^a-z0-9])(?:daily|24h)(?:[^a-z0-9]|$)/;
-const TOKEN_30D_RE = /(?:^|[^a-z0-9])(?:monthly|30d)(?:[^a-z0-9]|$)/;
+const TOKEN_7D_RE = /(?:^|[^a-z0-9])(?:weekly|7d|7[- ]?days?)(?:[^a-z0-9]|$)/;
+const TOKEN_24H_RE = /(?:^|[^a-z0-9])(?:daily|24h|24\s*hr|1d|1[- ]?day)(?:[^a-z0-9]|$)/;
+const TOKEN_30D_RE = /(?:^|[^a-z0-9])(?:monthly|30d|30[- ]?days?)(?:[^a-z0-9]|$)/;
 
 function isSafeId(value: unknown): value is string {
   return typeof value === "string" && /^[a-z0-9][a-z0-9_-]{0,31}$/.test(value);
@@ -91,10 +98,10 @@ export function inferWindowSeconds(explicit: unknown, id: string, label: string)
   }
   const lowId = id.trim().toLowerCase();
   const combined = `${lowId} ${label.trim().toLowerCase()}`;
-  if (lowId === "session" || TOKEN_5H_RE.test(combined)) return 5 * 3600;
   if (TOKEN_7D_RE.test(combined)) return 7 * 24 * 3600;
-  if (TOKEN_24H_RE.test(combined)) return 24 * 3600;
   if (TOKEN_30D_RE.test(combined)) return 30 * 24 * 3600;
+  if (TOKEN_24H_RE.test(combined)) return 24 * 3600;
+  if (TOKEN_5H_RE.test(combined) || lowId === "session") return 5 * 3600;
   return undefined;
 }
 
@@ -143,12 +150,14 @@ export function readUsageGaugePrefs(storage: Pick<Storage, "getItem"> | undefine
       ? obj.pinnedProviderId
       : (summaryMode !== "peak" ? summaryMode : "");
   const displayMode: UsageDisplayMode = obj.displayMode === "used" ? "used" : "remaining";
+  const windowPolicy: UsageWindowPolicy = obj.windowPolicy === "limiting" ? "limiting" : "weekly";
   return Object.freeze({
     hiddenIds: Object.freeze(hiddenIds),
     order: Object.freeze(order),
     summaryMode,
     pinnedProviderId,
     displayMode,
+    windowPolicy,
   });
 }
 
@@ -162,6 +171,7 @@ export function writeUsageGaugePrefs(storage: Pick<Storage, "setItem" | "removeI
       summaryMode: pinned || "peak",
       pinnedProviderId: pinned,
       displayMode: prefs.displayMode === "used" ? "used" : "remaining",
+      windowPolicy: prefs.windowPolicy === "limiting" ? "limiting" : "weekly",
     }));
   } catch { /* degrade cleanly when storage is unavailable */ }
 }
@@ -194,10 +204,15 @@ export function parseUsageSnapshot(raw: unknown): UsageSnapshot | undefined {
         const winId = typeof wRec.id === "string" && wRec.id ? wRec.id.slice(0, 32) : "window";
         const winLabel = typeof wRec.label === "string" && wRec.label.trim() ? wRec.label.trim().slice(0, 40) : "Quota";
         const winSeconds = inferWindowSeconds(wRec.window_seconds, winId, winLabel);
+        const rawRole = wRec.role;
+        const role: UsageWindowRole | undefined = rawRole === "primary_weekly" || rawRole === "primary_session" || rawRole === "secondary"
+          ? rawRole
+          : undefined;
         windows.push(Object.freeze({
           id: winId,
           label: winLabel,
           ...(typeof wRec.group === "string" && wRec.group.trim() ? { group: wRec.group.trim().slice(0, 40) } : {}),
+          ...(role ? { role } : {}),
           usedPct: clamped,
           remainingPct,
           ...(winSeconds !== undefined ? { windowSeconds: winSeconds } : {}),
@@ -307,6 +322,7 @@ export type PillSummary = Readonly<{
   label: string;
   providerName?: string;
   pctText?: string;
+  windowTag?: string;
   pct?: number;
   tone: "ok" | "warn" | "high" | "muted";
   ariaLabel: string;
@@ -321,8 +337,86 @@ export function formatPillProviderName(label: string): string {
   return `${chars.slice(0, 11).join("").trimEnd()}\u2026`;
 }
 
+export function formatShortWindowTag(win: Pick<UsageWindow, "id" | "label" | "windowSeconds">): string {
+  if (typeof win.windowSeconds === "number" && Number.isFinite(win.windowSeconds) && win.windowSeconds > 0) {
+    if (win.windowSeconds === 5 * 3600) return "5h";
+    if (win.windowSeconds === 24 * 3600) return "24h";
+  }
+  const combined = `${win.id} ${win.label}`.toLowerCase();
+  if (!TOKEN_7D_RE.test(combined) && !TOKEN_30D_RE.test(combined)) {
+    if (TOKEN_24H_RE.test(combined)) return "24h";
+    if (TOKEN_5H_RE.test(combined)) return "5h";
+  }
+  const inferred = inferWindowSeconds(win.windowSeconds, win.id, win.label);
+  if (inferred === 24 * 3600) return "24h";
+  if (inferred === 5 * 3600 || win.id === "session") return "5h";
+  return "short";
+}
+
+function isLegacySecondaryPool(win: UsageWindow): boolean {
+  const id = win.id.toLowerCase();
+  if (id.startsWith("3p-") || id.startsWith("weekly-")) return true;
+  const label = win.label.toLowerCase();
+  return label.includes("claude/gpt") || label.includes("fable") || label.includes("sonnet") || label.includes("opus");
+}
+
+export function selectProviderSummaryWindow(
+  provider: UsageProvider,
+  policy: UsageWindowPolicy = "weekly",
+): Readonly<{ window: UsageWindow; isShortWindow: boolean; shortWindowExhaustedKind?: string }> | undefined {
+  if (provider.status !== "ok" || provider.windows.length === 0) return undefined;
+  const hasExplicitRoles = provider.windows.some((w) => w.role !== undefined);
+  let primaryWeekly: UsageWindow | undefined;
+  let primarySession: UsageWindow | undefined;
+  if (hasExplicitRoles) {
+    primaryWeekly = provider.windows.find((w) => w.role === "primary_weekly");
+    primarySession = provider.windows.find((w) => w.role === "primary_session");
+    // Secondary pools never participate in header summary selection.
+    if (!primaryWeekly && !primarySession) return undefined;
+  } else {
+    const primaryCandidates = provider.windows.filter((w) => !isLegacySecondaryPool(w));
+    if (primaryCandidates.length === 0) return undefined;
+    primaryWeekly = primaryCandidates.find((w) => w.id === "weekly" || w.id === "gemini-weekly")
+      ?? primaryCandidates.find((w) => inferWindowSeconds(w.windowSeconds, w.id, w.label) === 7 * 24 * 3600);
+    primarySession = primaryCandidates.find((w) => w.id === "session" || w.id === "gemini-5h")
+      ?? primaryCandidates.find((w) => {
+        const sec = inferWindowSeconds(w.windowSeconds, w.id, w.label);
+        return sec === 5 * 3600 || sec === 24 * 3600;
+      });
+    if (!primaryWeekly && !primarySession) {
+      const tightest = primaryCandidates.reduce((best, cur) => (cur.usedPct > best.usedPct ? cur : best), primaryCandidates[0]!);
+      return Object.freeze({ window: tightest, isShortWindow: false });
+    }
+  }
+  if (policy === "limiting") {
+    if (primaryWeekly && primarySession) {
+      // Strictly tighter short window wins; ties stay on weekly.
+      if (primarySession.usedPct > primaryWeekly.usedPct) {
+        return Object.freeze({ window: primarySession, isShortWindow: true });
+      }
+      return Object.freeze({ window: primaryWeekly, isShortWindow: false });
+    }
+    if (primaryWeekly) return Object.freeze({ window: primaryWeekly, isShortWindow: false });
+    return primarySession ? Object.freeze({ window: primarySession, isShortWindow: true }) : undefined;
+  }
+  if (primaryWeekly) {
+    const shortExhausted = Boolean(
+      primarySession && (primarySession.usedPct >= 100 || primarySession.remainingPct <= 0),
+    );
+    return Object.freeze({
+      window: primaryWeekly,
+      isShortWindow: false,
+      ...(shortExhausted && primarySession
+        ? { shortWindowExhaustedKind: formatShortWindowTag(primarySession) }
+        : {}),
+    });
+  }
+  return primarySession ? Object.freeze({ window: primarySession, isShortWindow: true }) : undefined;
+}
+
 export function computePillSummary(providers: readonly UsageProvider[], prefs: UsageGaugePrefs): PillSummary {
   const displayMode: UsageDisplayMode = prefs.displayMode === "used" ? "used" : "remaining";
+  const windowPolicy: UsageWindowPolicy = prefs.windowPolicy === "limiting" ? "limiting" : "weekly";
   const requestedPinId = requestedPinIdFromPrefs(prefs);
   const hidden = new Set(prefs.hiddenIds);
   const visible = orderUsageProviders(providers, prefs.order).filter((p) => !hidden.has(p.id));
@@ -336,59 +430,119 @@ export function computePillSummary(providers: readonly UsageProvider[], prefs: U
     });
   }
 
-  // Tightest window = highest usedPct === lowest remainingPct.
-  const tightestWindowOf = (p: UsageProvider): UsageWindow =>
-    p.windows.reduce((best, cur) => (cur.usedPct > best.usedPct ? cur : best), p.windows[0]!);
-
   const shownPct = (win: UsageWindow): number =>
     displayMode === "remaining"
       ? (Number.isFinite(win.remainingPct) ? win.remainingPct : Math.max(0, Math.min(100, Math.round((100 - win.usedPct) * 10) / 10)))
       : win.usedPct;
   const word = displayMode === "remaining" ? "remaining" : "used";
+  const formatExhaustedShortTag = (kind: string): string =>
+    `${kind} ${displayMode === "used" ? "100%" : "0%"}`;
 
   if (requestedPinId) {
     const pinned = okWithWindows.find((p) => p.id === requestedPinId);
     if (pinned) {
-      const top = tightestWindowOf(pinned);
+      const picked = selectProviderSummaryWindow(pinned, windowPolicy);
+      const short = formatPillProviderName(pinned.label);
+      if (!picked) {
+        return Object.freeze({
+          label: `${short} \u2014`,
+          providerName: short,
+          pctText: "\u2014",
+          tone: "muted",
+          pinnedProviderId: pinned.id,
+          requestedPinId,
+          ariaLabel: `Agent quota — ${pinned.label} primary quota unavailable. Open usage details`,
+        });
+      }
+      const top = picked.window;
       const pct = shownPct(top);
       const pctText = formatPct(pct);
-      const tone = pinned.stale ? "muted" : usageTone(top.usedPct);
-      const short = formatPillProviderName(pinned.label);
+      const exhaustedTag = picked.shortWindowExhaustedKind
+        ? formatExhaustedShortTag(picked.shortWindowExhaustedKind)
+        : undefined;
+      const windowTag = picked.isShortWindow
+        ? formatShortWindowTag(top)
+        : exhaustedTag;
+      const tone = pinned.stale
+        ? "muted"
+        : exhaustedTag
+          ? "high"
+          : usageTone(top.usedPct);
+      const label = windowTag ? `${short} ${pctText} ${windowTag}` : `${short} ${pctText}`;
+      const exhaustedNote = exhaustedTag ? ` (${exhaustedTag} limit reached)` : "";
       return Object.freeze({
-        label: `${short} ${pctText}`,
+        label,
         providerName: short,
         pctText,
+        ...(windowTag ? { windowTag } : {}),
         pct,
         tone,
         pinnedProviderId: pinned.id,
         requestedPinId,
-        ariaLabel: `Agent quota — ${pinned.label} ${top.label} ${pctText} ${word}${pinned.stale ? " (stale)" : ""}. Open usage details`,
+        ariaLabel: `Agent quota — ${pinned.label} ${top.label} ${pctText} ${word}${exhaustedNote}${pinned.stale ? " (stale)" : ""}. Open usage details`,
       });
     }
   }
 
-  const freshPool = okWithWindows.filter((p) => !p.stale);
-  const candidates = freshPool.length > 0 ? freshPool : okWithWindows;
-  let bestProvider = candidates[0]!;
-  let bestWindow = tightestWindowOf(bestProvider);
+  const primaryCandidates = okWithWindows
+    .map((provider) => {
+      const picked = selectProviderSummaryWindow(provider, windowPolicy);
+      return picked ? { provider, picked } : undefined;
+    })
+    .filter((item): item is { provider: UsageProvider; picked: Readonly<{ window: UsageWindow; isShortWindow: boolean; shortWindowExhaustedKind?: string }> } => item !== undefined);
+
+  if (primaryCandidates.length === 0) {
+    return Object.freeze({
+      label: "Quota",
+      tone: "muted",
+      ...(requestedPinId ? { requestedPinId } : {}),
+      ariaLabel: "Agent quota — no primary readings available. Open usage details",
+    });
+  }
+
+  const freshPool = primaryCandidates.filter((c) => !c.provider.stale);
+  const candidates = freshPool.length > 0 ? freshPool : primaryCandidates;
+  let best = candidates[0]!;
   for (const candidate of candidates.slice(1)) {
-    const win = tightestWindowOf(candidate);
-    if (win.usedPct > bestWindow.usedPct) {
-      bestProvider = candidate;
-      bestWindow = win;
+    if (candidate.picked.window.usedPct > best.picked.window.usedPct) {
+      best = candidate;
     }
   }
+  const exhaustedCandidate = windowPolicy === "weekly"
+    ? (best.picked.shortWindowExhaustedKind !== undefined
+      ? best
+      : candidates.find((c) => c.picked.shortWindowExhaustedKind !== undefined))
+    : undefined;
+  const bestProvider = best.provider;
+  const bestWindow = best.picked.window;
   const pct = shownPct(bestWindow);
   const pctText = formatPct(pct);
-  const tone = bestProvider.stale ? "muted" : usageTone(bestWindow.usedPct);
+  const effectiveExhaustedKind = exhaustedCandidate?.picked.shortWindowExhaustedKind;
+  const exhaustedTag = effectiveExhaustedKind
+    ? formatExhaustedShortTag(effectiveExhaustedKind)
+    : undefined;
+  const windowTag = best.picked.isShortWindow
+    ? formatShortWindowTag(bestWindow)
+    : exhaustedTag;
+  const tone = bestProvider.stale
+    ? "muted"
+    : exhaustedTag
+      ? "high"
+      : usageTone(bestWindow.usedPct);
+  const exhaustedNote = exhaustedTag && exhaustedCandidate
+    ? exhaustedCandidate.provider.id !== bestProvider.id
+      ? ` (${exhaustedCandidate.provider.label} ${exhaustedTag} limit reached)`
+      : ` (${exhaustedTag} limit reached)`
+    : "";
   const prefix = displayMode === "remaining" ? "lowest" : "highest";
   return Object.freeze({
-    label: pctText,
+    label: windowTag ? `${pctText} ${windowTag}` : pctText,
     pctText,
+    ...(windowTag ? { windowTag } : {}),
     pct,
     tone,
     ...(requestedPinId ? { requestedPinId } : {}),
-    ariaLabel: `Agent quota — ${prefix} ${bestProvider.label} ${bestWindow.label} ${pctText} ${word}${bestProvider.stale ? " (stale)" : ""}. Open usage details`,
+    ariaLabel: `Agent quota — ${prefix} ${bestProvider.label} ${bestWindow.label} ${pctText} ${word}${exhaustedNote}${bestProvider.stale ? " (stale)" : ""}. Open usage details`,
   });
 }
 
@@ -735,9 +889,19 @@ export class UsageGaugeWidget {
     this.trigger.setAttribute("aria-label", summary.ariaLabel);
     this.trigger.title = summary.ariaLabel;
     if (summary.providerName && summary.pctText) {
-      const nameEl = el("span", "persea-usage-pill__name", summary.providerName);
-      const pctEl = el("span", "persea-usage-pill__pct", ` ${summary.pctText}`);
-      this.pillLabel.replaceChildren(nameEl, pctEl);
+      const parts: HTMLElement[] = [
+        el("span", "persea-usage-pill__name", summary.providerName),
+        el("span", "persea-usage-pill__pct", ` ${summary.pctText}`),
+      ];
+      if (summary.windowTag) {
+        parts.push(el("span", "persea-usage-pill__win", ` ${summary.windowTag}`));
+      }
+      this.pillLabel.replaceChildren(...parts);
+    } else if (summary.pctText && summary.windowTag) {
+      this.pillLabel.replaceChildren(
+        el("span", "persea-usage-pill__pct", summary.pctText),
+        el("span", "persea-usage-pill__win", ` ${summary.windowTag}`),
+      );
     } else {
       this.pillLabel.textContent = summary.label;
     }
@@ -896,7 +1060,18 @@ export class UsageGaugeWidget {
       } else {
         const list = el("div", "persea-usage-windows");
         const displayMode: UsageDisplayMode = this.prefs.displayMode === "used" ? "used" : "remaining";
-        for (const win of provider.windows) {
+        const hasRoles = provider.windows.some((w) => w.role !== undefined);
+        const primaryWindows = hasRoles
+          ? [
+              ...provider.windows.filter((w) => w.role === "primary_weekly"),
+              ...provider.windows.filter((w) => w.role === "primary_session"),
+            ]
+          : [...provider.windows];
+        const secondaryWindows = hasRoles
+          ? provider.windows.filter((w) => w.role === "secondary")
+          : [];
+
+        const renderWindowRow = (win: UsageWindow): HTMLElement => {
           const shownPct = displayMode === "remaining" ? win.remainingPct : win.usedPct;
           const suffix = displayMode === "remaining" ? " left" : " used";
           const pace = !provider.stale ? computeWindowPace(win, displayMode, nowMs) : undefined;
@@ -964,7 +1139,36 @@ export class UsageGaugeWidget {
           }
 
           item.append(meta, track);
-          list.append(item);
+          return item;
+        };
+
+        for (const win of primaryWindows) {
+          list.append(renderWindowRow(win));
+        }
+        if (primaryWindows.length === 0) {
+          list.append(el("p", "persea-usage-card__status", "No primary quota window"));
+        }
+        if (secondaryWindows.length > 0) {
+          const otherBox = el("div", "persea-usage-other");
+          const suffix = displayMode === "remaining" ? " left" : " used";
+          const otherHead = el("div", "persea-usage-other__head", "Other model pools");
+          otherBox.append(otherHead);
+          for (const win of secondaryWindows) {
+            const shownPct = displayMode === "remaining" ? win.remainingPct : win.usedPct;
+            const row = el("div", "persea-usage-other__row");
+            row.append(el("span", "persea-usage-other__label", win.label));
+            const vals = el("span", "persea-usage-other__vals");
+            const pctEl = el("span", "persea-usage-other__pct", `${formatPct(shownPct)}${suffix}`);
+            pctEl.dataset.usageTone = provider.stale ? "muted" : usageTone(win.usedPct);
+            vals.append(pctEl);
+            const resetText = formatResetCountdown(win.resetsAt, win.resetsIn, nowMs);
+            if (resetText) {
+              vals.append(el("span", "persea-usage-other__reset", ` · ${resetText}`));
+            }
+            row.append(vals);
+            otherBox.append(row);
+          }
+          list.append(otherBox);
         }
         card.append(list);
       }
@@ -1010,6 +1214,26 @@ export class UsageGaugeWidget {
     });
     modeField.append(select);
     wrap.append(modeField);
+
+    const policyField = el("label", "persea-usage-config__field");
+    policyField.append(el("span", "persea-usage-config__label", "Quota window"));
+    const policySelect = document.createElement("select");
+    policySelect.className = "persea-usage-config__select persea-usage-config__policy";
+    policySelect.dataset.usageFocusKey = "window-policy";
+    const weeklyOpt = document.createElement("option");
+    weeklyOpt.value = "weekly";
+    weeklyOpt.textContent = "Main weekly";
+    const limitingOpt = document.createElement("option");
+    limitingOpt.value = "limiting";
+    limitingOpt.textContent = "Weekly (or 5h/daily if lower)";
+    policySelect.append(weeklyOpt, limitingOpt);
+    policySelect.value = this.prefs.windowPolicy === "limiting" ? "limiting" : "weekly";
+    policySelect.addEventListener("change", () => {
+      const nextPolicy: UsageWindowPolicy = policySelect.value === "limiting" ? "limiting" : "weekly";
+      this.patchPrefs({ windowPolicy: nextPolicy });
+    });
+    policyField.append(policySelect);
+    wrap.append(policyField);
 
     const displayField = el("label", "persea-usage-config__field");
     displayField.append(el("span", "persea-usage-config__label", "Display"));

@@ -61,7 +61,7 @@ import {
   type PaneAffordance, type PaneIdentity, type PaneState, type PhoneLeafEntry, type WorkspaceCell, type WorkspacePosture, type WorkspaceTreeChangePhase, type WorkspaceWeightChange,
 } from "./workspace_layout";
 import { renderWorkspaceDiagram } from "./workspace_diagram";
-import { workspaceFolderIcon } from "./workspace_icons";
+import { dashboardIcon, filesTreeIcon, notesIcon, workspaceFolderIcon } from "./workspace_icons";
 import {
   WorkspaceAPI, WorkspaceAPIError, validateWorkspaceDescription, validateWorkspaceTags, workspaceAPIMessage,
   type WorkspaceMetadataInput, type WorkspaceRecord,
@@ -1603,13 +1603,12 @@ export class WorkspacePage {
           this.record = created;
           if (scratchId) {
             void this.quickShellDrawer?.migrateWorkspaceScope(`scratch:${scratchId}`, `ws:${created.workspaceId}`);
-            this.notesDrawer?.migrateWorkspaceScope(`scratch:${scratchId}`, `ws:${created.workspaceId}`);
           } else {
             const nextScope = this.currentQuickShellScope();
             this.quickShellDrawer?.setWorkspaceScope(nextScope);
-            this.notesDrawer?.setWorkspaceScope(nextScope);
           }
           this.workspaceName = created.name;
+          this.notesDrawer?.setWorkspaceContextLabel(created.name);
           this.upsertWorkspaceRecord(created);
           this.updateWorkspaceLocation(created.name, "replace");
           this.saving = false;
@@ -1788,8 +1787,9 @@ export class WorkspacePage {
       zoom.addEventListener("click", () => this.toggleZoom(zoom));
       this.zoomButton = zoom;
 
-      const dashboard = element("a", "ws-workspace-dashboard", "Dashboard");
+      const dashboard = element("a", "ws-workspace-dashboard");
       dashboard.href = "/";
+      dashboard.append(dashboardIcon("ws-header-icon", this.win.document), this.win.document.createTextNode("Dashboard"));
       dashboard.setAttribute("aria-haspopup", "dialog");
       dashboard.setAttribute("aria-expanded", "false");
       dashboard.title = "Open Dashboard overlay (Alt+Shift+F6, then D · Cmd/Ctrl-click for full page)";
@@ -1820,8 +1820,9 @@ export class WorkspacePage {
       this.quickShellCount = quickShellCount;
       trailing.push(quickShellBtn);
       if (this.fileBrowserRealms.length > 0) {
-        const filesBtn = element("button", "ws-workspace-files", "Files");
+        const filesBtn = element("button", "ws-workspace-files");
         filesBtn.type = "button";
+        filesBtn.append(filesTreeIcon("ws-header-icon", this.win.document), this.win.document.createTextNode("Files"));
         filesBtn.setAttribute("aria-pressed", String(this.fileDrawer?.isOpen === true));
         filesBtn.title = "Open file browser drawer";
         filesBtn.addEventListener("click", () => { this.closeDashboardOverlay(false); this.toggleFileDrawer(); });
@@ -1829,8 +1830,9 @@ export class WorkspacePage {
         trailing.push(filesBtn);
       }
       if (this.noteRealms.length > 0) {
-        const notesBtn = element("button", "ws-workspace-notes", "Notes");
+        const notesBtn = element("button", "ws-workspace-notes");
         notesBtn.type = "button";
+        notesBtn.append(notesIcon("ws-header-icon", this.win.document), this.win.document.createTextNode("Notes"));
         notesBtn.setAttribute("aria-pressed", String(this.notesDrawer?.isOpen === true));
         notesBtn.title = "Open Notes drawer (Alt+Shift+F6, then N)";
         notesBtn.addEventListener("click", () => { this.closeDashboardOverlay(false); this.toggleNotesDrawer(); });
@@ -4043,7 +4045,7 @@ export class WorkspacePage {
     this.win.document.title = `${target.name} · Persea Terminal`;
     this.updateWorkspaceLocation(target.name, "push");
     this.quickShellDrawer?.setWorkspaceScope(this.currentQuickShellScope());
-    this.notesDrawer?.setWorkspaceScope(this.currentQuickShellScope());
+    this.notesDrawer?.setWorkspaceContextLabel(target.name);
     const nextFontContext = this.currentFontScopeContext();
     for (const { pane } of activeMatches) {
       pane.controller?.setFontScopeContext(nextFontContext);
@@ -4139,6 +4141,7 @@ export class WorkspacePage {
       const renamedRemotely = authoritative.name !== this.record?.name;
       this.record = authoritative;
       this.workspaceName = authoritative.name;
+      this.notesDrawer?.setWorkspaceContextLabel(authoritative.name);
       this.win.document.title = `${authoritative.name} · Persea Terminal`;
       if (renamedRemotely) this.updateWorkspaceLocation(authoritative.name, "replace");
       if (changedRemotely) {
@@ -4206,7 +4209,7 @@ export class WorkspacePage {
     this.scratchId = nextScratchId;
     this.workspaceName = "Scratch workspace";
     this.quickShellDrawer?.setWorkspaceScope(this.currentQuickShellScope());
-    this.notesDrawer?.setWorkspaceScope(this.currentQuickShellScope());
+    this.notesDrawer?.setWorkspaceContextLabel(undefined);
     if (surviving) {
       activePane.controller?.setFontScopeContext(this.currentFontScopeContext(), { carry: true });
     }
@@ -4347,11 +4350,11 @@ export class WorkspacePage {
       this.scratchId = undefined;
       this.record = created;
       void this.quickShellDrawer?.migrateWorkspaceScope(`scratch:${scratchId}`, `ws:${created.workspaceId}`);
-      this.notesDrawer?.migrateWorkspaceScope(`scratch:${scratchId}`, `ws:${created.workspaceId}`);
       for (const pane of this.panes.values()) {
         pane.controller?.setFontScopeContext(promotedFontContext, { carry: true });
       }
       this.workspaceName = created.name;
+      this.notesDrawer?.setWorkspaceContextLabel(created.name);
       this.upsertWorkspaceRecord(created);
       this.savingAs = false;
       this.saveAsName = undefined;
@@ -5675,6 +5678,7 @@ export class WorkspacePage {
         const renamed = ackRec.name !== this.record.name;
         this.record = ackRec;
         this.workspaceName = ackRec.name;
+        this.notesDrawer?.setWorkspaceContextLabel(ackRec.name);
         this.win.document.title = `${ackRec.name} · Persea Terminal`;
         pruneSleepingLeaves({ kind: "saved", id: ackRec.workspaceId }, new Set(leafEntries(ackRec.tree).map((entry) => entry.key)), this.win);
         if (renamed && body.name === ackRec.name) {
@@ -6028,6 +6032,7 @@ export class WorkspacePage {
     this.clearAllTextCommitTimers();
     this.record = remote;
     this.workspaceName = remote.name;
+    this.notesDrawer?.setWorkspaceContextLabel(remote.name);
     this.upsertWorkspaceRecord(remote);
     queue?.resolveUseTheirs(remote);
     this.draft = remote.tree;
@@ -6102,8 +6107,8 @@ export class WorkspacePage {
         pane.controller?.setFontScopeContext(newFontContext, { carry: true });
       }
       void this.quickShellDrawer?.migrateWorkspaceScope(`ws:${record.workspaceId}`, `ws:${created.workspaceId}`);
-      this.notesDrawer?.migrateWorkspaceScope(`ws:${record.workspaceId}`, `ws:${created.workspaceId}`);
       this.workspaceName = created.name;
+      this.notesDrawer?.setWorkspaceContextLabel(created.name);
       this.upsertWorkspaceRecord(created);
       this.ensureSaveQueue(created);
       this.win.document.title = `${created.name} · Persea Terminal`;
@@ -7733,7 +7738,12 @@ export class WorkspacePage {
           onBrowseFiles: (realm: string, startPath?: string) => {
             const fd = this.ensureFileDrawer();
             if (!fd || !this.fileBrowserRealms.includes(realm)) return false;
-            fd.open({ realm, ...(startPath ? { path: startPath } : {}) }, { focus: true });
+            const preferredSide = this.preferredDrawerSide();
+            fd.open({ realm, ...(startPath ? { path: startPath } : {}) }, {
+              focus: true,
+              ...(preferredSide ? { preferredSide } : {}),
+            });
+            this.closeSameSideSiblingDrawer("files");
             return true;
           },
         } : {}),
@@ -7963,6 +7973,10 @@ export class WorkspacePage {
         topAnchor: () => this.root.querySelector<HTMLElement>(".ws-workspace-header"),
         onOpenChange: (open) => {
           this.filesButton?.setAttribute("aria-pressed", String(open));
+          if (open) this.closeSameSideSiblingDrawer("files");
+        },
+        onSideChange: () => {
+          if (this.fileDrawer?.isOpen) this.closeSameSideSiblingDrawer("files");
         },
         composerBridge: this.buildWorkspaceComposerBridge(() => this.fileDrawer),
       });
@@ -7977,14 +7991,18 @@ export class WorkspacePage {
         realms: this.noteRealms,
         imageMaxBytes: this.noteImageMaxBytes,
         win: this.win,
-        initialScope: this.currentQuickShellScope(),
         topAnchor: () => this.root.querySelector<HTMLElement>(".ws-workspace-header"),
         onOpenChange: (open) => {
           this.notesButton?.setAttribute("aria-pressed", String(open));
+          if (open) this.closeSameSideSiblingDrawer("notes");
+        },
+        onSideChange: () => {
+          if (this.notesDrawer?.isOpen) this.closeSameSideSiblingDrawer("notes");
         },
         onToast: (message) => this.showQuickShellToast(message),
         composerBridge: this.buildWorkspaceComposerBridge(() => this.notesDrawer),
       });
+      this.notesDrawer.setWorkspaceContextLabel(this.isScratch() ? undefined : this.workspaceName);
     }
     return this.notesDrawer;
   }
@@ -8081,12 +8099,43 @@ export class WorkspacePage {
     }
   }
 
+  private preferredDrawerSide(pane?: PaneRuntime, anchorClientX?: number): DrawerSide | undefined {
+    const vw = this.win.innerWidth || 0;
+    if (!(vw > 0)) return undefined;
+    if (typeof anchorClientX === "number" && Number.isFinite(anchorClientX)) {
+      if (Math.abs(anchorClientX - vw / 2) < vw * 0.05) return undefined;
+      return anchorClientX < vw / 2 ? "right" : "left";
+    }
+    const targetPane = pane ?? (this.designated ? this.panes.get(this.designated) : undefined);
+    if (!targetPane) return undefined;
+    const rect = targetPane.cell.element.getBoundingClientRect();
+    if (!(rect.width > 0)) return undefined;
+    // Full-width / maximized / centered panes have no opposite horizontal half:
+    // let the drawer fall back to its saved manual side or default side.
+    if (rect.width >= vw * 0.75) return undefined;
+    const centerX = rect.left + rect.width / 2;
+    if (Math.abs(centerX - vw / 2) < vw * 0.05) return undefined;
+    return centerX < vw / 2 ? "right" : "left";
+  }
+
+  private closeSameSideSiblingDrawer(opened: "files" | "notes"): void {
+    if (opened === "files") {
+      if (this.fileDrawer?.isOpen && this.notesDrawer?.isOpen && this.notesDrawer.side === this.fileDrawer.side) {
+        this.notesDrawer.close();
+      }
+    } else if (this.notesDrawer?.isOpen && this.fileDrawer?.isOpen && this.fileDrawer.side === this.notesDrawer.side) {
+      this.fileDrawer.close();
+    }
+  }
+
   private toggleFileDrawer(): void {
     const drawer = this.ensureFileDrawer();
     if (!drawer) return;
     const activePane = this.designated ? this.panes.get(this.designated) : undefined;
     const activeRealm = activePane?.identity?.selector.realm ?? activePane?.leaf.session.realm;
-    drawer.toggle(activeRealm);
+    const preferredSide = !drawer.isOpen ? this.preferredDrawerSide(activePane) : undefined;
+    drawer.toggle(activeRealm, preferredSide ? { preferredSide } : undefined);
+    if (drawer.isOpen) this.closeSameSideSiblingDrawer("files");
   }
 
   private toggleNotesDrawer(): void {
@@ -8094,7 +8143,9 @@ export class WorkspacePage {
     if (!drawer) return;
     const activePane = this.designated ? this.panes.get(this.designated) : undefined;
     const activeRealm = activePane?.identity?.selector.realm ?? activePane?.leaf.session.realm;
-    drawer.toggle(activeRealm);
+    const preferredSide = !drawer.isOpen ? this.preferredDrawerSide(activePane) : undefined;
+    drawer.toggle(activeRealm, preferredSide ? { preferredSide } : undefined);
+    if (drawer.isOpen) this.closeSameSideSiblingDrawer("notes");
   }
 
   private openFileInDrawer(
@@ -8107,19 +8158,17 @@ export class WorkspacePage {
     if (!drawer) return false;
     // Auto-dock opposite the triggering pane's horizontal half so the clicked
     // terminal stays visible side-by-side by default.
-    const vw = this.win.innerWidth || 1280;
-    const rect = pane.cell.element.getBoundingClientRect();
-    const refX = anchor?.clientX ?? (rect.width > 0 ? rect.left + rect.width / 2 : 0);
-    const preferredSide: DrawerSide = refX < vw / 2 ? "right" : "left";
+    const preferredSide = this.preferredDrawerSide(pane, anchor?.clientX);
     drawer.open({
       realm: target.realm,
       path: target.path,
       ...(target.line !== undefined ? { line: target.line } : {}),
       ...(target.endLine !== undefined ? { endLine: target.endLine } : {}),
     }, {
-      preferredSide,
+      ...(preferredSide ? { preferredSide } : {}),
       ...(anchor?.activationToken !== undefined ? { activationToken: anchor.activationToken } : {}),
     });
+    if (drawer.isOpen) this.closeSameSideSiblingDrawer("files");
     return true;
   }
 

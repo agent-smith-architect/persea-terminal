@@ -8,14 +8,18 @@ import {
   QUICK_SHELL_BIRTH_SIZES,
   QUICK_SHELL_BIRTH_SIZE_LABELS,
   QUICK_SHELL_DEFAULT_BOTTOM_PCT,
+  QUICK_SHELL_DEFAULT_COLS,
   QUICK_SHELL_DEFAULT_RIGHT_PCT,
   QUICK_SHELL_DOCKS,
   QUICK_SHELL_MAX_BOTTOM_PCT,
+  QUICK_SHELL_MAX_COLS,
   QUICK_SHELL_MAX_RIGHT_PCT,
   QUICK_SHELL_MIN_BOTTOM_PCT,
+  QUICK_SHELL_MIN_COLS,
   QUICK_SHELL_MIN_RIGHT_PCT,
   QUICK_SHELL_PREFS_KEY,
   QUICK_SHELL_SIZE_PRESETS,
+  clampQuickShellCols,
   clampQuickShellSize,
   isQuickShellBirthSize,
   isQuickShellDock,
@@ -32,14 +36,18 @@ export {
   QUICK_SHELL_BIRTH_SIZES,
   QUICK_SHELL_BIRTH_SIZE_LABELS,
   QUICK_SHELL_DEFAULT_BOTTOM_PCT,
+  QUICK_SHELL_DEFAULT_COLS,
   QUICK_SHELL_DEFAULT_RIGHT_PCT,
   QUICK_SHELL_DOCKS,
   QUICK_SHELL_MAX_BOTTOM_PCT,
+  QUICK_SHELL_MAX_COLS,
   QUICK_SHELL_MAX_RIGHT_PCT,
   QUICK_SHELL_MIN_BOTTOM_PCT,
+  QUICK_SHELL_MIN_COLS,
   QUICK_SHELL_MIN_RIGHT_PCT,
   QUICK_SHELL_PREFS_KEY,
   QUICK_SHELL_SIZE_PRESETS,
+  clampQuickShellCols,
   clampQuickShellSize,
   isQuickShellBirthSize,
   isQuickShellDock,
@@ -2478,34 +2486,53 @@ export class QuickShellDrawer {
   }
 
   private computeBirthGeometry(): Readonly<{ columns: number; rows: number }> | undefined {
-    const birthSize = this.readPrefs().birthSize;
+    const qsPrefs = this.readPrefs();
+    const birthSize = qsPrefs.birthSize;
     if (birthSize === "server") return undefined;
     if (birthSize === "80x24") return Object.freeze({ columns: 80, rows: 24 });
     if (birthSize === "120x36") return Object.freeze({ columns: 120, rows: 36 });
     if (birthSize === "160x48") return Object.freeze({ columns: 160, rows: 48 });
-    const fallback = Object.freeze({ columns: 120, rows: 36 });
+    // Default ("auto") uses 110 cols x auto rows on desktop and fits the drawer
+    // on phone full-screen overlays; "custom" honors the configured column width
+    // with auto rows; "fit" fits both axes to the current drawer viewport.
+    const targetCols = birthSize === "custom"
+      ? clampQuickShellCols(qsPrefs.customColumns)
+      : birthSize === "auto" && !this.phoneFullScreen
+        ? QUICK_SHELL_DEFAULT_COLS
+        : undefined;
+    const fallback = Object.freeze({ columns: targetCols ?? QUICK_SHELL_DEFAULT_COLS, rows: 36 });
     const hostRect = this.terminalHost.getBoundingClientRect();
     const surfaceRect = this.surface.getBoundingClientRect();
     const availW = hostRect.width > 120 ? hostRect.width : surfaceRect.width;
     const availH = hostRect.height > 80 ? hostRect.height : Math.max(0, surfaceRect.height - 40);
     if (!(availW > 120 && availH > 80)) return fallback;
     const prefs = this.options.preferences?.snapshot().preferences;
-    const fontSize = prefs?.fontSize ?? 14;
-    const cell = measureTerminalCell(fontSize, prefs?.terminalFont ?? DEFAULT_TERMINAL_FONT);
+    const fontChoice = prefs?.terminalFont ?? DEFAULT_TERMINAL_FONT;
+    let fontSize = prefs?.fontSize ?? 14;
+    if (targetCols !== undefined && prefs?.fontSize == null) {
+      // When fitting rows for a fixed column target without an explicit global
+      // font override, estimate the effective auto-fit font size for this drawer
+      // width so narrow side docks do not leave an empty bottom band.
+      const baseCell = measureTerminalCell(14, fontChoice);
+      const ratio = baseCell.width > 0 ? baseCell.width / 14 : 0.6;
+      const fitPx = Math.floor((availW - 24) / (targetCols * ratio));
+      if (Number.isFinite(fitPx) && fitPx > 0) {
+        fontSize = Math.max(9, Math.min(14, fitPx));
+      }
+    }
+    const cell = measureTerminalCell(fontSize, fontChoice);
     const cellW = cell.width;
     const cellH = cell.height;
     const folded = !this.isCoarsePointer() && (surfaceRect.width >= 760 || (this.shortState && surfaceRect.width >= 560));
     const innerToolbarH = folded ? 0 : 32;
     const rawCols = Math.floor((availW - 24) / cellW);
     const rawRows = Math.floor((availH - innerToolbarH - 12) / cellH);
-    // Floor at the protocol minimum (80x20) so 52vw side docks and 42% bottom docks
-    // fit their actual viewport at birth instead of overflowing horizontally or vertically.
-    const minCols = 80;
+    const minCols = QUICK_SHELL_MIN_COLS;
     const maxCols = this.phoneFullScreen ? 140 : 200;
     const minRows = 20;
     const maxRows = this.phoneFullScreen ? 56 : 60;
     return Object.freeze({
-      columns: Math.max(minCols, Math.min(maxCols, rawCols)),
+      columns: targetCols ?? Math.max(minCols, Math.min(maxCols, rawCols)),
       rows: Math.max(minRows, Math.min(maxRows, rawRows)),
     });
   }
@@ -4349,7 +4376,17 @@ export class QuickShellDrawer {
 
   private savePrefs(): void {
     try {
-      safeLocalStorage(this.win)?.setItem(QUICK_SHELL_PREFS_KEY, JSON.stringify(this.prefs));
+      // Merge layout edits into the latest stored preferences so Dashboard
+      // Settings updates (birthSize / customColumns) are never clobbered.
+      const latest = this.readPrefs();
+      const merged: QuickShellPrefs = Object.freeze({
+        ...latest,
+        dock: this.prefs.dock,
+        bottomPct: this.prefs.bottomPct,
+        rightPct: this.prefs.rightPct,
+      });
+      this.prefs = merged;
+      safeLocalStorage(this.win)?.setItem(QUICK_SHELL_PREFS_KEY, JSON.stringify(merged));
     } catch { /* degraded storage keeps in-memory prefs */ }
   }
 }

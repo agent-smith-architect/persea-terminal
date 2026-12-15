@@ -1506,6 +1506,28 @@ function startFixture(ui, options = {}) {
       }
       return;
     }
+    if (request.method === "GET" && url.pathname === "/api/files/list") {
+      const reqPath = url.searchParams.get("path") || "";
+      const rootPath = state.panePathA || reqPath;
+      const entries = Object.entries(state.fileStatEntries || {})
+        .filter(([p]) => p !== reqPath && p.startsWith(reqPath.endsWith("/") ? reqPath : `${reqPath}/`))
+        .map(([p, kind]) => ({
+          name: p.slice(reqPath.replace(/\/+$/, "").length + 1),
+          path: p,
+          kind,
+          size: kind === "file" ? 64 : 0,
+        }))
+        .filter((e) => !e.name.includes("/"));
+      response.setHeader("Content-Type", "application/json");
+      response.end(JSON.stringify({
+        root_label: "workspace",
+        root_path: rootPath,
+        path: reqPath,
+        truncated: false,
+        entries,
+      }));
+      return;
+    }
     if (request.method === "GET" && url.pathname === "/favicon.ico") {
       response.writeHead(204); response.end(); return;
     }

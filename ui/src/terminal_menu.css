@@ -9,7 +9,10 @@
   min-height: 52px; padding: 9px 10px; text-align: left;
 }
 .persea-unified-sheet--menu .persea-unified-sheet__label { width: 100%; white-space: normal; overflow: visible; font: 500 13px/1.3 system-ui, sans-serif; color: inherit; }
-.persea-unified-sheet--menu .persea-unified-sheet__glyph { justify-self: center; font-size: 19px; }
+.persea-unified-sheet--menu .persea-unified-sheet__glyph { justify-self: center; display: inline-flex; align-items: center; justify-content: center; font-size: 19px; }
+.persea-unified-sheet-icon { width: 18px; height: 18px; flex: none; display: block; }
+.persea-unified-icon { width: 14px; height: 14px; flex: none; display: inline-block; vertical-align: middle; opacity: 0.9; }
+.persea-unified-identity__dashboard-icon { display: inline-flex; align-items: center; justify-content: center; }
 .persea-unified-sheet--menu .persea-unified-sheet__reason { grid-column: 2; text-align: left; font: 11px/1.3 system-ui, sans-serif; }
 .persea-unified-sheet--menu .persea-unified-sheet__heading { font: 600 11px/1.3 system-ui, sans-serif; letter-spacing: .04em; margin-bottom: 6px; }
 .persea-unified-sheet--menu .persea-unified-sheet__section ~ .persea-unified-sheet__section { margin-top: 12px; padding-top: 12px; }

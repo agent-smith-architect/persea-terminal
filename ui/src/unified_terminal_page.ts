@@ -15,6 +15,7 @@ import { bindExplainedTapActivation, bindGenerationFencedClickActivation, bindTa
 import { classifySnippetBody, isStorableSnippetBody, parseOSC52, type SnippetOutcome } from "./snippet_client";
 import { ClipboardPanel } from "./clipboard_panel";
 import { clipboardIcon } from "./clipboard_icons";
+import { dashboardIcon as createDashboardIcon, filesTreeIcon, notesIcon } from "./workspace_icons";
 import "./terminal_menu.css";
 import "./scrollback_control.css";
 import { createScrollbackControl, readScrollbackRows, readTerminalScrollbackRows, saveTerminalScrollbackRows, terminalScrollbackOverride, type ScrollbackRows } from "./scrollback_preferences";
@@ -980,7 +981,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       const dashboardIcon = document.createElement("span");
       dashboardIcon.className = "persea-unified-identity__dashboard-icon";
       dashboardIcon.setAttribute("aria-hidden", "true");
-      dashboardIcon.textContent = "▦";
+      dashboardIcon.append(createDashboardIcon("persea-unified-icon"));
       dashboard.append(dashboardIcon, "Dashboard");
       dashboard.title = "Open the dashboard";
       dashboard.setAttribute("aria-label", "Open the dashboard");
@@ -1339,7 +1340,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
         const filesBtn = document.createElement("button");
         filesBtn.type = "button";
         filesBtn.className = "persea-unified-files";
-        filesBtn.textContent = "Files";
+        filesBtn.append(filesTreeIcon("persea-unified-icon"), document.createTextNode("Files"));
         filesBtn.title = "Open file browser drawer";
         filesBtn.setAttribute("aria-label", "Open file browser drawer");
         filesBtn.hidden = true;
@@ -1362,15 +1363,16 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
         const notesBtn = document.createElement("button");
         notesBtn.type = "button";
         notesBtn.className = "persea-unified-notes";
-        notesBtn.textContent = "Notes";
+        notesBtn.append(notesIcon("persea-unified-icon"), document.createTextNode("Notes"));
         notesBtn.title = "Open Notes drawer";
         notesBtn.setAttribute("aria-label", "Open Notes drawer");
         notesBtn.hidden = true;
         this.cleanupListeners.push(bindTapActivation(
           notesBtn,
           () => {
-            const realm = this.currentPaneRealm();
-            if (realm && this.noteRealms.includes(realm)) {
+            const paneRealm = this.currentPaneRealm();
+            const realm = paneRealm && this.noteRealms.includes(paneRealm) ? paneRealm : this.noteRealms[0];
+            if (realm) {
               this.onOpenNotesCb?.(realm);
             }
           },
@@ -3184,9 +3186,11 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     opener.setAttribute("aria-controls", sheet.id);
     const status = document.createElement("div"); status.className = "persea-unified-sheet__status";
     status.setAttribute("role", "status"); status.setAttribute("aria-live", "polite");
-    const tile = (glyph: string, label: string, title = label): HTMLButtonElement => {
+    const tile = (glyph: string | SVGSVGElement, label: string, title = label): HTMLButtonElement => {
       const button = document.createElement("button"); button.type = "button"; button.className = "persea-unified-sheet__tile";
-      const symbol = document.createElement("span"); symbol.className = "persea-unified-sheet__glyph"; symbol.textContent = glyph; symbol.setAttribute("aria-hidden", "true");
+      const symbol = document.createElement("span"); symbol.className = "persea-unified-sheet__glyph"; symbol.setAttribute("aria-hidden", "true");
+      if (typeof glyph === "string") symbol.textContent = glyph;
+      else symbol.append(glyph);
       const name = document.createElement("span"); name.className = "persea-unified-sheet__label"; name.textContent = label;
       const reason = document.createElement("span"); reason.className = "persea-unified-sheet__reason";
       button.append(symbol, name, reason); button.title = title; button.setAttribute("aria-label", title); return button;
@@ -3236,7 +3240,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       () => !this.closed && !openLinkTile.disabled,
       () => this.keyInteractionGeneration,
     ));
-    const browseFilesTile = tile("\uD83D\uDCC2", "Browse files", "Open file browser drawer");
+    const browseFilesTile = tile(filesTreeIcon("persea-unified-sheet-icon"), "Browse files", "Open file browser drawer");
     browseFilesTile.hidden = true;
     browseFilesTile.classList.add("persea-unified-sheet__browse-files");
     this.cleanupListeners.push(bindGenerationFencedClickActivation(
@@ -3253,15 +3257,16 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     ));
     this.browseFilesTile = browseFilesTile;
     this.syncFilesToolbarButton();
-    const notesTile = tile("\uD83D\uDCDD", "Notes", "Open durable Markdown notes");
+    const notesTile = tile(notesIcon("persea-unified-sheet-icon"), "Notes", "Open durable Markdown notes");
     notesTile.hidden = true;
     notesTile.classList.add("persea-unified-sheet__notes");
     this.cleanupListeners.push(bindGenerationFencedClickActivation(
       notesTile,
       (event) => {
         if (!event.isTrusted || this.closed || notesTile.hidden) return;
-        const realm = this.currentPaneRealm();
-        if (!realm || !this.noteRealms.includes(realm)) return;
+        const paneRealm = this.currentPaneRealm();
+        const realm = paneRealm && this.noteRealms.includes(paneRealm) ? paneRealm : this.noteRealms[0];
+        if (!realm) return;
         this.setSheet(false);
         this.onOpenNotesCb?.(realm);
       },
@@ -6641,10 +6646,9 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   }
 
   private syncNotesToolbarButton(): void {
-    const realm = this.currentPaneRealm();
     const available = !this.workspaceCellMode
       && Boolean(this.onOpenNotesCb)
-      && Boolean(realm && this.noteRealms.includes(realm));
+      && this.noteRealms.length > 0;
     if (this.notesToolbarBtn) this.notesToolbarBtn.hidden = !available;
     if (this.notesTile) this.notesTile.hidden = !available;
   }

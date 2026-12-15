@@ -796,7 +796,7 @@ function startWorkspaceFixture(ui, options = {}) {
         return;
       }
       if (url.pathname === "/api/files/list") {
-        if (entry.stat.kind !== "dir") {
+        if (!entry.stat || entry.stat.kind !== "dir") {
           response.writeHead(400, { "Content-Type": "application/json" });
           response.end(JSON.stringify({ code: "not_a_dir", error: "not a directory" }));
           return;

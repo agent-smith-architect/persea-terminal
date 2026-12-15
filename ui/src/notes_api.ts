@@ -97,7 +97,29 @@ export function utf8ByteLength(text: string): number {
   return new TextEncoder().encode(text).byteLength;
 }
 
-export function generateNoteFilename(now = new Date()): string {
+const NOTE_ORIGIN_RE = /^([a-z0-9][a-z0-9-]{0,23})-\d{8}-\d{6}-[0-9a-f]{4}\.md$/i;
+
+export function sanitizeNotePrefix(raw?: string): string {
+  if (!raw) return "note";
+  const slug = raw
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 24)
+    .replace(/-+$/g, "");
+  if (!slug || slug === "note" || slug === "scratch-workspace") return "note";
+  return slug;
+}
+
+export function extractNoteOriginPrefix(name: string): string | undefined {
+  const m = NOTE_ORIGIN_RE.exec(name);
+  if (!m) return undefined;
+  const prefix = m[1]!.toLowerCase();
+  return prefix === "note" ? undefined : prefix;
+}
+
+export function generateNoteFilename(now = new Date(), prefix?: string): string {
   const pad = (n: number, w = 2) => String(n).padStart(w, "0");
   const stamp = `${now.getUTCFullYear()}${pad(now.getUTCMonth() + 1)}${pad(now.getUTCDate())}-${pad(now.getUTCHours())}${pad(now.getUTCMinutes())}${pad(now.getUTCSeconds())}`;
   const bytes = new Uint8Array(2);
@@ -108,7 +130,7 @@ export function generateNoteFilename(now = new Date()): string {
     bytes[1] = Math.floor(Math.random() * 256);
   }
   const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
-  return `note-${stamp}-${hex}.md`;
+  return `${sanitizeNotePrefix(prefix)}-${stamp}-${hex}.md`;
 }
 
 export type AppendMergeResult =
@@ -225,7 +247,11 @@ export async function getNoteDoc(
     return Object.freeze({ status: "not_modified" });
   }
   if (resp.status === 404) {
-    return Object.freeze({ status: "not_found" });
+    const err = await readErrorPayload(resp);
+    if (err.code === "note_not_found" || err.code === "http_404") {
+      return Object.freeze({ status: "not_found" });
+    }
+    return Object.freeze({ status: "error", code: err.code, message: err.message });
   }
   if (!resp.ok) {
     const err = await readErrorPayload(resp);
@@ -276,7 +302,11 @@ export async function putNoteDoc(
     }
   }
   if (resp.status === 404) {
-    return Object.freeze({ status: "not_found" });
+    const err = await readErrorPayload(resp);
+    if (err.code === "note_not_found" || err.code === "http_404") {
+      return Object.freeze({ status: "not_found" });
+    }
+    return Object.freeze({ status: "error", code: err.code, message: err.message });
   }
   if (!resp.ok) {
     const err = await readErrorPayload(resp);
@@ -332,7 +362,11 @@ export async function mutateNote(
     }
   }
   if (resp.status === 404) {
-    return Object.freeze({ status: "not_found" });
+    const err = await readErrorPayload(resp);
+    if (err.code === "note_not_found" || err.code === "http_404") {
+      return Object.freeze({ status: "not_found" });
+    }
+    return Object.freeze({ status: "error", code: err.code, message: err.message });
   }
   if (!resp.ok) {
     const err = await readErrorPayload(resp);

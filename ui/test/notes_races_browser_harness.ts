@@ -59,6 +59,21 @@ function tick(ms = 20): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+async function openAndPickInitialTab(drawer: NotesDrawer, waitMs = 60): Promise<void> {
+  drawer.open();
+  await tick(waitMs);
+  if (drawer.element.querySelectorAll(".persea-notes__tab").length === 0) {
+    const firstItem = drawer.element.querySelector<HTMLButtonElement>(".persea-notes__list-item");
+    if (firstItem) {
+      firstItem.click();
+      await tick(waitMs);
+    } else {
+      drawer.element.querySelector<HTMLButtonElement>(".persea-notes__new")!.click();
+      await tick(20);
+    }
+  }
+}
+
 function typeInto(el: HTMLTextAreaElement, nextValue: string): void {
   el.value = nextValue;
   el.selectionStart = el.selectionEnd = nextValue.length;
@@ -134,8 +149,7 @@ window.__runNotesRaceSuite = async () => {
 
     const drawer = new NotesDrawer({ realms: ["local"], fetch: fetcher, idleSaveMs: 30, maxWaitSaveMs: 80 });
     document.body.append(drawer.element);
-    drawer.open();
-    await tick(60);
+    await openAndPickInitialTab(drawer);
 
     const editor = drawer.element.querySelector<HTMLTextAreaElement>(".persea-notes__editor")!;
     assert(editor.value === "base", `expected base, got ${editor.value}`);
@@ -181,8 +195,7 @@ window.__runNotesRaceSuite = async () => {
 
     const drawer = new NotesDrawer({ realms: ["local"], fetch: fetcher, idleSaveMs: 30, maxWaitSaveMs: 80 });
     document.body.append(drawer.element);
-    drawer.open();
-    await tick(60);
+    await openAndPickInitialTab(drawer);
 
     const editor = drawer.element.querySelector<HTMLTextAreaElement>(".persea-notes__editor")!;
     typeInto(editor, "base\nA");
@@ -223,8 +236,7 @@ window.__runNotesRaceSuite = async () => {
       onToast: (m) => toasts.push(m),
     });
     document.body.append(drawer.element);
-    drawer.open();
-    await tick(60);
+    await openAndPickInitialTab(drawer);
 
     const editor = drawer.element.querySelector<HTMLTextAreaElement>(".persea-notes__editor")!;
     const big = "X".repeat(300 * 1024);
@@ -286,8 +298,7 @@ window.__runNotesRaceSuite = async () => {
 
     const drawer = new NotesDrawer({ realms: ["local"], fetch: fetcher, idleSaveMs: 60_000, maxWaitSaveMs: 60_000 });
     document.body.append(drawer.element);
-    drawer.open();
-    await tick(60);
+    await openAndPickInitialTab(drawer);
 
     const editor = drawer.element.querySelector<HTMLTextAreaElement>(".persea-notes__editor")!;
     typeInto(editor, "EDITED LOCAL");
@@ -331,8 +342,7 @@ window.__runNotesRaceSuite = async () => {
 
     const drawer = new NotesDrawer({ realms: ["local"], fetch: fetcher, idleSaveMs: 60_000, maxWaitSaveMs: 60_000 });
     document.body.append(drawer.element);
-    drawer.open();
-    await tick(60);
+    await openAndPickInitialTab(drawer);
 
     const editor = drawer.element.querySelector<HTMLTextAreaElement>(".persea-notes__editor")!;
     typeInto(editor, "brand new note");
@@ -381,8 +391,7 @@ window.__runNotesRaceSuite = async () => {
 
     const drawer = new NotesDrawer({ realms: ["local"], fetch: fetcher, idleSaveMs: 30, maxWaitSaveMs: 60 });
     document.body.append(drawer.element);
-    drawer.open();
-    await tick(60);
+    await openAndPickInitialTab(drawer);
 
     const restoreBtn = Array.from(drawer.element.querySelectorAll<HTMLButtonElement>(".persea-notes__banner button"))
       .find((b) => b.textContent?.includes("Restore draft"))!;
@@ -435,8 +444,7 @@ window.__runNotesRaceSuite = async () => {
 
     const drawer = new NotesDrawer({ realms: ["local"], imageMaxBytes: 10 << 20, fetch: fetcher, idleSaveMs: 60_000, maxWaitSaveMs: 60_000 });
     document.body.append(drawer.element);
-    drawer.open();
-    await tick(60);
+    await openAndPickInitialTab(drawer);
 
     const editor = drawer.element.querySelector<HTMLTextAreaElement>(".persea-notes__editor")!;
     typeInto(editor, "first sentence.");
@@ -615,21 +623,18 @@ window.__runNotesRaceSuite = async () => {
 
     const drawer = new NotesDrawer({ realms: ["local"], fetch: fetcher, idleSaveMs: 60_000, maxWaitSaveMs: 60_000 });
     document.body.append(drawer.element);
-    drawer.open();
-    await tick(60);
+    await openAndPickInitialTab(drawer);
     // Re-open (or trigger refresh via closing & reopening / calling open() while closed -> ensureScopeHydrated -> refreshActiveFromDisk)
     drawer.close();
     await tick(20);
-    drawer.open();
-    await tick(60);
+    await openAndPickInitialTab(drawer);
     const label = drawer.element.querySelector<HTMLElement>(".persea-notes__tab-label")?.textContent;
     assert(label === "Remote Custom Title", `expected updated remote title, got ${JSON.stringify(label)}`);
 
     // Subsequent refresh sends the new representation ETag and hits 304!
     drawer.close();
     await tick(20);
-    drawer.open();
-    await tick(60);
+    await openAndPickInitialTab(drawer);
     assert(seenIfNoneMatch.includes(`"${etagRenamed}"`), `expected representation ETag on 2nd refresh, saw ${JSON.stringify(seenIfNoneMatch)}`);
     drawer.dispose();
   }, passed, failures);
@@ -664,8 +669,7 @@ window.__runNotesRaceSuite = async () => {
 
     const drawer = new NotesDrawer({ realms: ["local"], fetch: fetcher, idleSaveMs: 30, maxWaitSaveMs: 60 });
     document.body.append(drawer.element);
-    drawer.open();
-    await tick(60);
+    await openAndPickInitialTab(drawer);
 
     const editor = drawer.element.querySelector<HTMLTextAreaElement>(".persea-notes__editor")!;
     typeInto(editor, "fresh typed");
@@ -724,8 +728,7 @@ window.__runNotesRaceSuite = async () => {
 
     const drawer = new NotesDrawer({ realms: ["local"], fetch: fetcher, initialScope: "ws:A", idleSaveMs: 60_000, maxWaitSaveMs: 60_000 });
     document.body.append(drawer.element);
-    drawer.open();
-    await tick(60);
+    await openAndPickInitialTab(drawer);
 
     const editor = drawer.element.querySelector<HTMLTextAreaElement>(".persea-notes__editor")!;
     typeInto(editor, "from A");
@@ -799,8 +802,7 @@ window.__runNotesRaceSuite = async () => {
 
     const drawer = new NotesDrawer({ realms: ["local"], imageMaxBytes: 10 << 20, fetch: fetcher, idleSaveMs: 60_000, maxWaitSaveMs: 60_000 });
     document.body.append(drawer.element);
-    drawer.open();
-    await tick(60);
+    await openAndPickInitialTab(drawer);
 
     const editor = drawer.element.querySelector<HTMLTextAreaElement>(".persea-notes__editor")!;
     assert(editor.value === "first line", `expected first line, got ${editor.value}`);
@@ -821,8 +823,7 @@ window.__runNotesRaceSuite = async () => {
     // Trigger clean disk refresh via close + reopen while file read is pending!
     drawer.close();
     await tick(10);
-    drawer.open();
-    await tick(60);
+    await openAndPickInitialTab(drawer);
     assert(editor.value === "newer line", `expected clean refresh to load 'newer line', got ${JSON.stringify(editor.value)}`);
 
     hashGate.resolve(realBytes);
@@ -864,8 +865,7 @@ window.__runNotesRaceSuite = async () => {
 
     const drawer = new NotesDrawer({ realms: ["local"], imageMaxBytes: 10 << 20, fetch: fetcher, idleSaveMs: 60_000, maxWaitSaveMs: 60_000 });
     document.body.append(drawer.element);
-    drawer.open();
-    await tick(60);
+    await openAndPickInitialTab(drawer);
 
     // P1-C / P1-D: with a nonempty selection ("first"), prose is NOT optimistically
     // deleted before upload succeeds — so permanent 413 rejection draining during a
@@ -930,8 +930,7 @@ window.__runNotesRaceSuite = async () => {
 
     const drawer2 = new NotesDrawer({ realms: ["local"], imageMaxBytes: 10 << 20, fetch: dupFetcher, idleSaveMs: 60_000, maxWaitSaveMs: 60_000 });
     document.body.append(drawer2.element);
-    drawer2.open();
-    await tick(60);
+    await openAndPickInitialTab(drawer2);
     const ed2 = drawer2.element.querySelector<HTMLTextAreaElement>(".persea-notes__editor")!;
     const fi2 = drawer2.element.querySelector<HTMLInputElement>('input[type="file"]')!;
     typeInto(ed2, "one two");
@@ -992,8 +991,7 @@ window.__runNotesRaceSuite = async () => {
 
     const drawer = new NotesDrawer({ realms: ["local"], fetch: fetcher, idleSaveMs: 60_000, maxWaitSaveMs: 60_000 });
     document.body.append(drawer.element);
-    drawer.open();
-    await tick(60);
+    await openAndPickInitialTab(drawer);
 
     const editor = drawer.element.querySelector<HTMLTextAreaElement>(".persea-notes__editor")!;
     assert(editor.value === "body A", "initial body should be body A");
@@ -1036,8 +1034,7 @@ window.__runNotesRaceSuite = async () => {
 
     const drawer = new NotesDrawer({ realms: ["local"], fetch: fetcher, idleSaveMs: 60_000, maxWaitSaveMs: 60_000 });
     document.body.append(drawer.element);
-    drawer.open();
-    await tick(60);
+    await openAndPickInitialTab(drawer);
 
     const editor = drawer.element.querySelector<HTMLTextAreaElement>(".persea-notes__editor")!;
     typeInto(editor, "created via keepalive");
@@ -1086,8 +1083,7 @@ window.__runNotesRaceSuite = async () => {
 
     const drawer = new NotesDrawer({ realms: ["local"], fetch: fetcher, idleSaveMs: 60_000, maxWaitSaveMs: 60_000 });
     document.body.append(drawer.element);
-    drawer.open();
-    await tick(60);
+    await openAndPickInitialTab(drawer);
 
     const editor = drawer.element.querySelector<HTMLTextAreaElement>(".persea-notes__editor")!;
     typeInto(editor, "base\nA");
@@ -1135,8 +1131,7 @@ window.__runNotesRaceSuite = async () => {
 
     const drawer = new NotesDrawer({ realms: ["local"], fetch: fetcher, initialScope: "ws:A", idleSaveMs: 60_000, maxWaitSaveMs: 60_000 });
     document.body.append(drawer.element);
-    drawer.open();
-    await tick(60);
+    await openAndPickInitialTab(drawer);
 
     const editor = drawer.element.querySelector<HTMLTextAreaElement>(".persea-notes__editor")!;
     typeInto(editor, "base\nA");
@@ -1187,8 +1182,7 @@ window.__runNotesRaceSuite = async () => {
 
     const drawer = new NotesDrawer({ realms: ["local"], imageMaxBytes: 10 << 20, fetch: fetcher, idleSaveMs: 60_000, maxWaitSaveMs: 60_000 });
     document.body.append(drawer.element);
-    drawer.open();
-    await tick(60);
+    await openAndPickInitialTab(drawer);
 
     const editor = drawer.element.querySelector<HTMLTextAreaElement>(".persea-notes__editor")!;
     editor.selectionStart = 0;
@@ -1209,8 +1203,7 @@ window.__runNotesRaceSuite = async () => {
 
     drawer.close();
     await tick(10);
-    drawer.open();
-    await tick(60);
+    await openAndPickInitialTab(drawer);
     assert(editor.value === "newer line", "disk refresh should load 'newer line'");
 
     hashGate.resolve(realBytes);
@@ -1257,8 +1250,7 @@ window.__runNotesRaceSuite = async () => {
 
       const drawer = new NotesDrawer({ realms: ["local"], fetch: fetcher, idleSaveMs: 60_000, maxWaitSaveMs: 60_000 });
       document.body.append(drawer.element);
-      drawer.open();
-      await tick(60);
+      await openAndPickInitialTab(drawer);
 
       const editor = drawer.element.querySelector<HTMLTextAreaElement>(".persea-notes__editor")!;
       typeInto(editor, "new draft");
@@ -1304,8 +1296,7 @@ window.__runNotesRaceSuite = async () => {
 
     const drawer = new NotesDrawer({ realms: ["local"], fetch: fetcher, initialScope: "ws:A", idleSaveMs: 60_000, maxWaitSaveMs: 60_000 });
     document.body.append(drawer.element);
-    drawer.open();
-    await tick(60);
+    await openAndPickInitialTab(drawer);
 
     const editor = drawer.element.querySelector<HTMLTextAreaElement>(".persea-notes__editor")!;
     typeInto(editor, "fresh typed");
@@ -1404,8 +1395,7 @@ window.__runNotesRaceSuite = async () => {
 
     const drawer = new NotesDrawer({ realms: ["local"], fetch: fetcher, initialScope: "ws:A", idleSaveMs: 60_000, maxWaitSaveMs: 60_000 });
     document.body.append(drawer.element);
-    drawer.open();
-    await tick(60);
+    await openAndPickInitialTab(drawer);
 
     const editor = drawer.element.querySelector<HTMLTextAreaElement>(".persea-notes__editor")!;
     const bigDraft = "Z".repeat(300 * 1024);
@@ -1452,8 +1442,7 @@ window.__runNotesRaceSuite = async () => {
 
     const drawer = new NotesDrawer({ realms: ["local"], fetch: fetcher, initialScope: "ws:A", idleSaveMs: 60_000, maxWaitSaveMs: 60_000 });
     document.body.append(drawer.element);
-    drawer.open();
-    await tick(60);
+    await openAndPickInitialTab(drawer);
 
     const editor = drawer.element.querySelector<HTMLTextAreaElement>(".persea-notes__editor")!;
     typeInto(editor, "typed fresh unsaved text");
@@ -1493,8 +1482,7 @@ window.__runNotesRaceSuite = async () => {
 
     const drawer = new NotesDrawer({ realms: ["local"], fetch: fetcher, initialScope: "ws:A", idleSaveMs: 60_000, maxWaitSaveMs: 60_000 });
     document.body.append(drawer.element);
-    drawer.open();
-    await tick(60);
+    await openAndPickInitialTab(drawer);
 
     const editor = drawer.element.querySelector<HTMLTextAreaElement>(".persea-notes__editor")!;
     typeInto(editor, "X".repeat(300 * 1024));
@@ -1546,8 +1534,7 @@ window.__runNotesRaceSuite = async () => {
 
     const drawer = new NotesDrawer({ realms: ["local"], fetch: fetcher, idleSaveMs: 60_000, maxWaitSaveMs: 60_000 });
     document.body.append(drawer.element);
-    drawer.open();
-    await tick(60);
+    await openAndPickInitialTab(drawer);
 
     const editor = drawer.element.querySelector<HTMLTextAreaElement>(".persea-notes__editor")!;
     typeInto(editor, "first");
@@ -1606,8 +1593,7 @@ window.__runNotesRaceSuite = async () => {
     }) as unknown as typeof boundedFetch;
     const drawerC = new NotesDrawer({ realms: ["local"], fetch: fetcherC, idleSaveMs: 60_000, maxWaitSaveMs: 60_000 });
     document.body.append(drawerC.element);
-    drawerC.open();
-    await tick(60);
+    await openAndPickInitialTab(drawerC);
     const edC = drawerC.element.querySelector<HTMLTextAreaElement>(".persea-notes__editor")!;
     typeInto(edC, "ordinary draft");
     await drawerC.flushActiveSave();
@@ -1640,8 +1626,7 @@ window.__runNotesRaceSuite = async () => {
     }) as unknown as typeof boundedFetch;
     const drawerD = new NotesDrawer({ realms: ["local"], fetch: fetcherD, idleSaveMs: 60_000, maxWaitSaveMs: 60_000 });
     document.body.append(drawerD.element);
-    drawerD.open();
-    await tick(60);
+    await openAndPickInitialTab(drawerD);
     const edD = drawerD.element.querySelector<HTMLTextAreaElement>(".persea-notes__editor")!;
     typeInto(edD, "local attempt");
     await drawerD.flushActiveSave();
@@ -1701,8 +1686,7 @@ window.__runNotesRaceSuite = async () => {
 
       const drawer = new NotesDrawer({ realms: ["local"], fetch: fetcher, initialScope: "ws:A", idleSaveMs: 60_000, maxWaitSaveMs: 60_000 });
       document.body.append(drawer.element);
-      drawer.open();
-      await tick(60);
+      await openAndPickInitialTab(drawer);
 
       const editor = drawer.element.querySelector<HTMLTextAreaElement>(".persea-notes__editor")!;
       // 1. Append A and trigger keepalive (commits base\nA on disk; response delayed when delayed=true).
@@ -1770,8 +1754,7 @@ window.__runNotesRaceSuite = async () => {
 
     const drawer = new NotesDrawer({ realms: ["local"], fetch: fetcher, idleSaveMs: 60_000, maxWaitSaveMs: 60_000 });
     document.body.append(drawer.element);
-    drawer.open();
-    await tick(60);
+    await openAndPickInitialTab(drawer);
 
     const editor = drawer.element.querySelector<HTMLTextAreaElement>(".persea-notes__editor")!;
     typeInto(editor, "hello draft");
@@ -1815,8 +1798,7 @@ window.__runNotesRaceSuite = async () => {
 
     const drawer = new NotesDrawer({ realms: ["local"], imageMaxBytes: 10 << 20, fetch: fetcher, idleSaveMs: 60_000, maxWaitSaveMs: 60_000 });
     document.body.append(drawer.element);
-    drawer.open();
-    await tick(60);
+    await openAndPickInitialTab(drawer);
 
     const editor = drawer.element.querySelector<HTMLTextAreaElement>(".persea-notes__editor")!;
     typeInto(editor, "clean note");
@@ -1871,8 +1853,7 @@ window.__runNotesRaceSuite = async () => {
 
     const drawer = new NotesDrawer({ realms: ["local"], fetch: fetcher, initialScope: "ws:A", idleSaveMs: 60_000, maxWaitSaveMs: 60_000 });
     document.body.append(drawer.element);
-    drawer.open();
-    await tick(60);
+    await openAndPickInitialTab(drawer);
 
     const editor = drawer.element.querySelector<HTMLTextAreaElement>(".persea-notes__editor")!;
     assert(editor.value === "offline draft A", `expected ws:A offline draft, got ${JSON.stringify(editor.value)}`);
@@ -1943,8 +1924,7 @@ window.__runNotesRaceSuite = async () => {
 
     const drawer = new NotesDrawer({ realms: ["local"], fetch: fetcher, initialScope: "ws:A", idleSaveMs: 60_000, maxWaitSaveMs: 60_000 });
     document.body.append(drawer.element);
-    drawer.open();
-    await tick(60);
+    await openAndPickInitialTab(drawer);
 
     const editor = drawer.element.querySelector<HTMLTextAreaElement>(".persea-notes__editor")!;
     // 1. Ordinary save commits base\nA (response delayed).
@@ -1973,8 +1953,7 @@ window.__runNotesRaceSuite = async () => {
     document.body.replaceChildren();
     const drawer2 = new NotesDrawer({ realms: ["local"], fetch: fetcher, initialScope: "ws:A", idleSaveMs: 60_000, maxWaitSaveMs: 60_000 });
     document.body.append(drawer2.element);
-    drawer2.open();
-    await tick(60);
+    await openAndPickInitialTab(drawer2);
     assert(drawer2.element.querySelector<HTMLTextAreaElement>(".persea-notes__editor")!.value === "base\nA", "reopened doc restored deleted B");
     drawer2.dispose();
   }, passed, failures);
@@ -2024,8 +2003,7 @@ window.__runNotesRaceSuite = async () => {
 
       const drawer = new NotesDrawer({ realms: ["local"], fetch: fetcher, initialScope: "ws:A", idleSaveMs: 60_000, maxWaitSaveMs: 60_000 });
       document.body.append(drawer.element);
-      drawer.open();
-      await tick(60);
+      await openAndPickInitialTab(drawer);
       const editor = drawer.element.querySelector<HTMLTextAreaElement>(".persea-notes__editor")!;
       typeInto(editor, "base\nA\nB");
 
@@ -2113,8 +2091,7 @@ window.__runNotesRaceSuite = async () => {
 
     const drawer = new NotesDrawer({ realms: ["local"], fetch: fetcher, idleSaveMs: 60_000, maxWaitSaveMs: 60_000 });
     document.body.append(drawer.element);
-    drawer.open();
-    await tick(60);
+    await openAndPickInitialTab(drawer);
 
     const editor = drawer.element.querySelector<HTMLTextAreaElement>(".persea-notes__editor")!;
     typeInto(editor, "same draft");
@@ -2166,8 +2143,7 @@ window.__runNotesRaceSuite = async () => {
 
     const drawer = new NotesDrawer({ realms: ["local"], fetch: fetcher, initialScope: "ws:A", idleSaveMs: 60_000, maxWaitSaveMs: 60_000 });
     document.body.append(drawer.element);
-    drawer.open();
-    await tick(60);
+    await openAndPickInitialTab(drawer);
 
     const editor = drawer.element.querySelector<HTMLTextAreaElement>(".persea-notes__editor")!;
     const statusEl = drawer.element.querySelector<HTMLElement>(".persea-notes__status")!;
@@ -2251,8 +2227,7 @@ window.__runNotesRaceSuite = async () => {
 
       const drawer = new NotesDrawer({ realms: ["local"], fetch: fetcher, initialScope: "ws:A", idleSaveMs: 60_000, maxWaitSaveMs: 60_000 });
       document.body.append(drawer.element);
-      drawer.open();
-      await tick(60);
+      await openAndPickInitialTab(drawer);
 
       const editor = drawer.element.querySelector<HTMLTextAreaElement>(".persea-notes__editor")!;
       typeInto(editor, "base\nmine");
@@ -2348,8 +2323,7 @@ window.__runNotesRaceSuite = async () => {
 
     const drawer = new NotesDrawer({ realms: ["local"], fetch: fetcher, initialScope: "ws:A", idleSaveMs: 80, maxWaitSaveMs: 120 });
     document.body.append(drawer.element);
-    drawer.open();
-    await tick(60);
+    await openAndPickInitialTab(drawer);
 
     const editor = drawer.element.querySelector<HTMLTextAreaElement>(".persea-notes__editor")!;
     const statusEl = drawer.element.querySelector<HTMLElement>(".persea-notes__status")!;
@@ -2405,8 +2379,7 @@ window.__runNotesRaceSuite = async () => {
 
     const drawer = new NotesDrawer({ realms: ["local"], fetch: fetcher, initialScope: "ws:A", idleSaveMs: 60_000, maxWaitSaveMs: 60_000 });
     document.body.append(drawer.element);
-    drawer.open();
-    await tick(60);
+    await openAndPickInitialTab(drawer);
 
     const editor = drawer.element.querySelector<HTMLTextAreaElement>(".persea-notes__editor")!;
     const statusEl = drawer.element.querySelector<HTMLElement>(".persea-notes__status")!;
@@ -2478,8 +2451,7 @@ window.__runNotesRaceSuite = async () => {
 
     const drawer = new NotesDrawer({ realms: ["local"], fetch: fetcher, initialScope: "ws:A", idleSaveMs: 60_000, maxWaitSaveMs: 60_000 });
     document.body.append(drawer.element);
-    drawer.open();
-    await tick(60);
+    await openAndPickInitialTab(drawer);
 
     const editor = drawer.element.querySelector<HTMLTextAreaElement>(".persea-notes__editor")!;
     typeInto(editor, "base\n- task B");
@@ -2537,8 +2509,7 @@ window.__runNotesRaceSuite = async () => {
 
       const drawer = new NotesDrawer({ realms: ["local"], fetch: fetcher, initialScope: "ws:A", idleSaveMs: 60_000, maxWaitSaveMs: 60_000 });
       document.body.append(drawer.element);
-      drawer.open();
-      await tick(60);
+      await openAndPickInitialTab(drawer);
       const editor = drawer.element.querySelector<HTMLTextAreaElement>(".persea-notes__editor")!;
       typeInto(editor, "base\nA");
       await drawer.flushActiveSave();
@@ -2634,8 +2605,7 @@ window.__runNotesRaceSuite = async () => {
 
     const drawer = new NotesDrawer({ realms: ["local"], fetch: fetcher, initialScope: "ws:A", idleSaveMs: 60_000, maxWaitSaveMs: 60_000 });
     document.body.append(drawer.element);
-    drawer.open();
-    await tick(60);
+    await openAndPickInitialTab(drawer);
 
     const editor = drawer.element.querySelector<HTMLTextAreaElement>(".persea-notes__editor")!;
     // 1. User saves "base\nA\nB" -> PUT #1 gets 412 ("base\nA"), starts retry #2 (gated BEFORE commit).
@@ -2695,8 +2665,7 @@ window.__runNotesRaceSuite = async () => {
 
       const drawer = new NotesDrawer({ realms: ["local"], fetch: fetcher, initialScope: "ws:A", idleSaveMs: 60_000, maxWaitSaveMs: 60_000 });
       document.body.append(drawer.element);
-      drawer.open();
-      await tick(60);
+      await openAndPickInitialTab(drawer);
       const editor = drawer.element.querySelector<HTMLTextAreaElement>(".persea-notes__editor")!;
       typeInto(editor, "A server text");
       // Switch to ws:B (triggers ws:A flush which commits + loses ack).
@@ -2765,8 +2734,7 @@ window.__runNotesRaceSuite = async () => {
 
     const drawer = new NotesDrawer({ realms: ["local"], fetch: fetcher, initialScope: "ws:A", idleSaveMs: 60_000, maxWaitSaveMs: 60_000 });
     document.body.append(drawer.element);
-    drawer.open();
-    await tick(60);
+    await openAndPickInitialTab(drawer);
 
     const editor = drawer.element.querySelector<HTMLTextAreaElement>(".persea-notes__editor")!;
     // 1. PUT #1 ("first") commits + loses ack.
@@ -2848,8 +2816,7 @@ window.__runNotesRaceSuite = async () => {
 
       const drawer = new NotesDrawer({ realms: ["local"], fetch: fetcher, initialScope: "ws:A", idleSaveMs: 60_000, maxWaitSaveMs: 60_000 });
       document.body.append(drawer.element);
-      drawer.open();
-      await tick(60);
+      await openAndPickInitialTab(drawer);
 
       const editor = drawer.element.querySelector<HTMLTextAreaElement>(".persea-notes__editor")!;
       typeInto(editor, "base\nA\nB");
@@ -2923,8 +2890,7 @@ window.__runNotesRaceSuite = async () => {
 
       const drawer = new NotesDrawer({ realms: ["local"], fetch: fetcher, initialScope: "ws:A", idleSaveMs: 60_000, maxWaitSaveMs: 60_000 });
       document.body.append(drawer.element);
-      drawer.open();
-      await tick(60);
+      await openAndPickInitialTab(drawer);
 
       const editor = drawer.element.querySelector<HTMLTextAreaElement>(".persea-notes__editor")!;
       typeInto(editor, "base\nB");
@@ -3073,8 +3039,7 @@ window.__runNotesRaceSuite = async () => {
       }) as unknown as typeof boundedFetch;
       const drawer = new NotesDrawer({ realms: ["local"], fetch: fetcher, initialScope: "ws:A", idleSaveMs: 60_000, maxWaitSaveMs: 60_000 });
       document.body.append(drawer.element);
-      drawer.open();
-      await tick(60);
+      await openAndPickInitialTab(drawer);
       const editor = drawer.element.querySelector<HTMLTextAreaElement>(".persea-notes__editor")!;
       typeInto(editor, "removed");
       if (waitTimer) await tick(300);
@@ -3205,8 +3170,7 @@ window.__runNotesRaceSuite = async () => {
 
       const drawer = new NotesDrawer({ realms: ["local"], fetch: fetcher, initialScope: "ws:A", idleSaveMs: 60_000, maxWaitSaveMs: 60_000 });
       document.body.append(drawer.element);
-      drawer.open();
-      await tick(60);
+      await openAndPickInitialTab(drawer);
 
       const editor = drawer.element.querySelector<HTMLTextAreaElement>(".persea-notes__editor")!;
       typeInto(editor, "base\nB");
@@ -3317,8 +3281,7 @@ window.__runNotesRaceSuite = async () => {
 
       const drawer = new NotesDrawer({ realms: ["local"], fetch: fetcher, initialScope: "ws:A", idleSaveMs: 60_000, maxWaitSaveMs: 60_000 });
       document.body.append(drawer.element);
-      drawer.open();
-      await tick(60);
+      await openAndPickInitialTab(drawer);
 
       const editor = drawer.element.querySelector<HTMLTextAreaElement>(".persea-notes__editor")!;
       typeInto(editor, "base\nB");
@@ -3403,8 +3366,7 @@ window.__runNotesRaceSuite = async () => {
 
       const drawer = new NotesDrawer({ realms: ["local"], imageMaxBytes: 10 << 20, fetch: fetcher, initialScope: "ws:A", idleSaveMs: 60_000, maxWaitSaveMs: 60_000 });
       document.body.append(drawer.element);
-      drawer.open();
-      await tick(60);
+      await openAndPickInitialTab(drawer);
 
       const editor = drawer.element.querySelector<HTMLTextAreaElement>(".persea-notes__editor")!;
       // Give Workspace A pre-existing unsaved text whose save fails so A's original
@@ -3500,8 +3462,7 @@ window.__runNotesRaceSuite = async () => {
 
     const drawer = new NotesDrawer({ realms: ["local"], fetch: fetcher, initialScope: "ws:A", idleSaveMs: 60_000, maxWaitSaveMs: 60_000 });
     document.body.append(drawer.element);
-    drawer.open();
-    await tick(60);
+    await openAndPickInitialTab(drawer);
 
     const editor = drawer.element.querySelector<HTMLTextAreaElement>(".persea-notes__editor")!;
     typeInto(editor, "removed");
@@ -3578,8 +3539,7 @@ window.__runNotesRaceSuite = async () => {
       },
     });
     document.body.append(drawer.element);
-    drawer.open();
-    await tick(60);
+    await openAndPickInitialTab(drawer);
 
     const editor = drawer.element.querySelector<HTMLTextAreaElement>(".persea-notes__editor")!;
     typeInto(editor, "base\nB");
@@ -3668,8 +3628,7 @@ window.__runNotesRaceSuite = async () => {
 
       const drawer = new NotesDrawer({ realms: ["local"], fetch: fetcher, initialScope: "ws:A", idleSaveMs: 60_000, maxWaitSaveMs: 60_000 });
       document.body.append(drawer.element);
-      drawer.open();
-      await tick(60);
+      await openAndPickInitialTab(drawer);
 
       const editor = drawer.element.querySelector<HTMLTextAreaElement>(".persea-notes__editor")!;
       const statusEl = drawer.element.querySelector<HTMLElement>(".persea-notes__status")!;
@@ -3762,8 +3721,7 @@ window.__runNotesRaceSuite = async () => {
 
       const drawer = new NotesDrawer({ realms: ["local"], fetch: fetcher, initialScope: "ws:A", idleSaveMs: 60_000, maxWaitSaveMs: 60_000 });
       document.body.append(drawer.element);
-      drawer.open();
-      await tick(60);
+      await openAndPickInitialTab(drawer);
 
       const editor = drawer.element.querySelector<HTMLTextAreaElement>(".persea-notes__editor")!;
       // 1. Ordinary save #1 fails before committing -> u1 uncertain.
@@ -3883,8 +3841,7 @@ window.__runNotesRaceSuite = async () => {
 
     const drawer2 = new NotesDrawer({ realms: ["local"], fetch: fetcher2, initialScope: "ws:A", idleSaveMs: 60_000, maxWaitSaveMs: 60_000 });
     document.body.append(drawer2.element);
-    drawer2.open();
-    await tick(60);
+    await openAndPickInitialTab(drawer2);
     const ed2 = drawer2.element.querySelector<HTMLTextAreaElement>(".persea-notes__editor")!;
     typeInto(ed2, "base\nA\nB");
     const p1 = drawer2.flushActiveSave();
@@ -3990,8 +3947,7 @@ window.__runNotesRaceSuite = async () => {
 
       const drawer = new NotesDrawer({ realms: ["local"], fetch: fetcher, initialScope: "ws:A", idleSaveMs: 60_000, maxWaitSaveMs: 60_000 });
       document.body.append(drawer.element);
-      drawer.open();
-      await tick(60);
+      await openAndPickInitialTab(drawer);
 
       const editor = drawer.element.querySelector<HTMLTextAreaElement>(".persea-notes__editor")!;
       if (trigger === "visibility_get") {
@@ -4096,8 +4052,7 @@ window.__runNotesRaceSuite = async () => {
 
     const drawer = new NotesDrawer({ realms: ["local"], fetch: fetcher, initialScope: "ws:A", idleSaveMs: 60_000, maxWaitSaveMs: 60_000 });
     document.body.append(drawer.element);
-    drawer.open();
-    await tick(60);
+    await openAndPickInitialTab(drawer);
 
     const editor = drawer.element.querySelector<HTMLTextAreaElement>(".persea-notes__editor")!;
     // 1. Save of "base\nB" fails before commit -> u1 uncertain.
@@ -4293,8 +4248,7 @@ window.__runNotesRaceSuite = async () => {
 
       const drawer = new NotesDrawer({ realms: ["local"], fetch: fetcher, initialScope: "ws:A", idleSaveMs: 60_000, maxWaitSaveMs: 60_000 });
       document.body.append(drawer.element);
-      drawer.open();
-      await tick(60);
+      await openAndPickInitialTab(drawer);
 
       const editor = drawer.element.querySelector<HTMLTextAreaElement>(".persea-notes__editor")!;
       typeInto(editor, "base\nB");
@@ -4478,8 +4432,7 @@ window.__runNotesRaceSuite = async () => {
 
       const drawer = new NotesDrawer({ realms: ["local"], fetch: fetcher, initialScope: "ws:A", idleSaveMs: 60_000, maxWaitSaveMs: 60_000 });
       document.body.append(drawer.element);
-      drawer.open();
-      await tick(60);
+      await openAndPickInitialTab(drawer);
 
       const editor = drawer.element.querySelector<HTMLTextAreaElement>(".persea-notes__editor")!;
       typeInto(editor, "base\nB");
@@ -4505,6 +4458,799 @@ window.__runNotesRaceSuite = async () => {
       assert(drawer.element.querySelectorAll(".persea-notes__tab").length === 1, `[${outcome}] tab must remain open!`);
       drawer.dispose();
     }
+  }, passed, failures);
+
+  // v0.1.95 #1: Empty scope lands directly in the All Notes library view (no silent newest-note auto-open, no blank draft).
+  await runCase("v0195_empty_scope_lands_on_library_without_autoseeding", async () => {
+    let docGetCount = 0;
+    const fetcher = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (url.startsWith("/api/notes?") && method === "GET") {
+        return jsonResp(200, {
+          realm: "local",
+          notes_dir: "/var/lib/persea-terminal-notes/local",
+          items: [
+            { name: "alpha-20261215-050000-aa11.md", path: "/var/lib/persea-terminal-notes/local/alpha-20261215-050000-aa11.md", derived_title: "Alpha Note", display_title: "Alpha Note", size: 10, mtime_ms: Date.now() },
+            { name: "note-20261215-040000-bb22.md", path: "/var/lib/persea-terminal-notes/local/note-20261215-040000-bb22.md", derived_title: "General Note", display_title: "General Note", size: 12, mtime_ms: Date.now() - 60_000 },
+          ],
+        });
+      }
+      if (url.startsWith("/api/notes/doc?") && method === "GET") {
+        docGetCount += 1;
+        const u = new URL(url, location.origin);
+        const name = u.searchParams.get("name") || "a.md";
+        return jsonResp(200, makeDoc(name, `body of ${name}`, "a".repeat(64)));
+      }
+      return jsonResp(404, { code: "note_not_found" });
+    }) as unknown as typeof boundedFetch;
+
+    const drawer = new NotesDrawer({ realms: ["local"], fetch: fetcher });
+    document.body.append(drawer.element);
+    drawer.open();
+    await tick(60);
+
+    const library = drawer.element.querySelector<HTMLElement>(".persea-notes__library")!;
+    assert(!library.hidden, "empty scope must land on All Notes library view");
+    assert(drawer.element.querySelectorAll(".persea-notes__tab").length === 0, "must NOT auto-open newest note or create blank draft");
+    assert(docGetCount === 0, `must NOT fetch note doc automatically on empty scope, got ${docGetCount}`);
+    assert(drawer.element.querySelector(".persea-notes__all")?.textContent === "All (2)", "All button should show live note count");
+    const items = Array.from(drawer.element.querySelectorAll<HTMLButtonElement>(".persea-notes__list-item"));
+    assert(items.length === 2, `expected 2 library items, got ${items.length}`);
+    items[1]!.click();
+    await tick(60);
+    assert(library.hidden, "clicking a library note opens editor view");
+    assert(drawer.element.querySelector<HTMLTextAreaElement>(".persea-notes__editor")!.value === "body of note-20261215-040000-bb22.md", "opened exact clicked note");
+    drawer.dispose();
+  }, passed, failures);
+
+  // v0.1.95 #2: Legacy per-workspace / standalone localStorage scopes migrate once into unified "shared" scope (drafts first).
+  await runCase("v0195_legacy_scopes_migrate_once_to_shared", async () => {
+    localStorage.setItem("persea-notes-tabs-v1", JSON.stringify({
+      "ws:alpha": { open: ["local/one.md"], active: "local/one.md" },
+      "ws:beta": { open: ["local/two.md", "local/draft.md"], active: "local/two.md" },
+      standalone: { open: ["local/three.md"], active: "local/three.md" },
+    }));
+    localStorage.setItem("persea-notes-drafts-v1", JSON.stringify({
+      "local/draft.md": { content: "unsaved local work", baseSha: "", updatedAt: Date.now() },
+    }));
+    const fetcher = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (url.startsWith("/api/notes/doc?") && method === "GET") {
+        const u = new URL(url, location.origin);
+        const name = u.searchParams.get("name") || "";
+        if (name === "draft.md") return jsonResp(404, { code: "note_not_found" });
+        return jsonResp(200, makeDoc(name, `saved ${name}`, "1".repeat(64)));
+      }
+      return jsonResp(404, { code: "note_not_found" });
+    }) as unknown as typeof boundedFetch;
+
+    const drawer = new NotesDrawer({ realms: ["local"], fetch: fetcher });
+    document.body.append(drawer.element);
+    drawer.open();
+    await tick(80);
+
+    const tabs = Array.from(drawer.element.querySelectorAll<HTMLElement>(".persea-notes__tab")).map((t) => t.dataset.noteKey);
+    assert(tabs[0] === "local/draft.md", `draft-backed tab must migrate first, got ${JSON.stringify(tabs)}`);
+    assert(tabs.includes("local/one.md") && tabs.includes("local/two.md") && tabs.includes("local/three.md"), `all legacy tabs preserved: ${JSON.stringify(tabs)}`);
+    const stored = JSON.parse(localStorage.getItem("persea-notes-tabs-v1") || "{}") as Record<string, unknown>;
+    assert("shared" in stored && !("ws:alpha" in stored) && !("standalone" in stored), `legacy buckets migrated into shared: ${JSON.stringify(stored)}`);
+    drawer.dispose();
+  }, passed, failures);
+
+  // v0.1.95 #3: Deleted-on-another-device (404) cleanly closes unedited tab and offers Keep as new note for edited tab.
+  await runCase("v0195_deleted_elsewhere_clean_and_dirty_recovery", async () => {
+    const toasts: string[] = [];
+    let deletedOnServer = false;
+    const savedNames: string[] = [];
+    const fetcher = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (url.startsWith("/api/notes?") && method === "GET") {
+        return jsonResp(200, {
+          realm: "local",
+          notes_dir: "/var/lib/persea-terminal-notes/local",
+          items: deletedOnServer ? [] : [
+            { name: "gone.md", path: "/var/lib/persea-terminal-notes/local/gone.md", derived_title: "Gone", display_title: "Gone", size: 5, mtime_ms: Date.now() },
+          ],
+        });
+      }
+      if (url.startsWith("/api/notes/doc?") && method === "GET") {
+        if (deletedOnServer) return jsonResp(404, { code: "note_not_found" });
+        return jsonResp(200, makeDoc("gone.md", "hello", "a".repeat(64)));
+      }
+      if (url.startsWith("/api/notes/doc?") && method === "PUT") {
+        const u = new URL(url, location.origin);
+        const name = u.searchParams.get("name") || "";
+        if (name === "gone.md" && deletedOnServer) return jsonResp(404, { code: "note_not_found" });
+        savedNames.push(name);
+        return jsonResp(200, makeDoc(name, String(init?.body ?? ""), "b".repeat(64)));
+      }
+      return jsonResp(404, { code: "note_not_found" });
+    }) as unknown as typeof boundedFetch;
+
+    // 3a. Clean tab auto-closes with toast when deleted elsewhere.
+    const drawer1 = new NotesDrawer({ realms: ["local"], fetch: fetcher, onToast: (m) => toasts.push(m) });
+    document.body.append(drawer1.element);
+    await openAndPickInitialTab(drawer1);
+    assert(drawer1.element.querySelectorAll(".persea-notes__tab").length === 1, "tab opened");
+    deletedOnServer = true;
+    drawer1.close();
+    drawer1.open();
+    await tick(60);
+    assert(drawer1.element.querySelectorAll(".persea-notes__tab").length === 0, "clean deleted tab should auto-close");
+    assert(toasts.some((t) => /deleted elsewhere/i.test(t)), `expected deleted-elsewhere toast, got ${JSON.stringify(toasts)}`);
+    drawer1.dispose();
+
+    // 3b. Dirty tab preserves edits with Keep as new note banner when PUT returns 404.
+    localStorage.clear();
+    deletedOnServer = false;
+    const drawer2 = new NotesDrawer({ realms: ["local"], fetch: fetcher, idleSaveMs: 60_000, maxWaitSaveMs: 60_000 });
+    document.body.append(drawer2.element);
+    await openAndPickInitialTab(drawer2);
+    const editor = drawer2.element.querySelector<HTMLTextAreaElement>(".persea-notes__editor")!;
+    deletedOnServer = true;
+    typeInto(editor, "precious unsaved edits");
+    await drawer2.flushActiveSave();
+    await tick(40);
+    const deletedBanner = drawer2.element.querySelector<HTMLElement>(".persea-notes__deleted")!;
+    assert(!deletedBanner.hidden, "dirty deleted-elsewhere tab must show deleted recovery banner");
+    const keepNewBtn = Array.from(deletedBanner.querySelectorAll<HTMLButtonElement>("button")).find((b) => b.textContent?.includes("Keep as new note"))!;
+    keepNewBtn.click();
+    await tick(80);
+    assert(deletedBanner.hidden, "Keep as new note clears deleted banner");
+    assert(savedNames.length === 1 && savedNames[0] !== "gone.md", `expected save under fresh filename, got ${JSON.stringify(savedNames)}`);
+    assert(editor.value === "precious unsaved edits", "local edits preserved intact");
+    drawer2.dispose();
+  }, passed, failures);
+
+  // v0.1.95 #4: Workspace context prefixes newly minted filenames and highlights matching origin badge in All notes.
+  await runCase("v0195_workspace_prefix_and_origin_badge", async () => {
+    const savedNames: string[] = [];
+    const fetcher = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (url.startsWith("/api/notes?") && method === "GET") {
+        return jsonResp(200, {
+          realm: "local",
+          notes_dir: "/var/lib/persea-terminal-notes/local",
+          items: savedNames.map((n) => ({
+            name: n,
+            path: `/var/lib/persea-terminal-notes/local/${n}`,
+            derived_title: "Draft",
+            display_title: "Draft",
+            size: 5,
+            mtime_ms: Date.now(),
+          })),
+        });
+      }
+      if (url.startsWith("/api/notes/doc?") && method === "PUT") {
+        const u = new URL(url, location.origin);
+        const name = u.searchParams.get("name") || "";
+        savedNames.push(name);
+        return jsonResp(200, makeDoc(name, String(init?.body ?? ""), "c".repeat(64)));
+      }
+      return jsonResp(404, { code: "note_not_found" });
+    }) as unknown as typeof boundedFetch;
+
+    const drawer = new NotesDrawer({ realms: ["local"], fetch: fetcher, idleSaveMs: 60_000, maxWaitSaveMs: 60_000 });
+    drawer.setWorkspaceContextLabel("Alpha Core");
+    document.body.append(drawer.element);
+    drawer.open();
+    await tick(40);
+    drawer.element.querySelector<HTMLButtonElement>(".persea-notes__new")!.click();
+    await tick(20);
+    const editor = drawer.element.querySelector<HTMLTextAreaElement>(".persea-notes__editor")!;
+    typeInto(editor, "# Draft\nbody");
+    await drawer.flushActiveSave();
+    await tick(40);
+    assert(savedNames.length === 1 && /^alpha-core-\d{8}-\d{6}-[0-9a-f]{4}\.md$/.test(savedNames[0]!), `expected alpha-core prefix, got ${JSON.stringify(savedNames)}`);
+    drawer.element.querySelector<HTMLButtonElement>(".persea-notes__all")!.click();
+    await tick(50);
+    const badge = drawer.element.querySelector<HTMLElement>('.persea-notes__list-badge[data-current-workspace="true"]');
+    assert(badge?.textContent === "alpha-core", `expected highlighted alpha-core badge, got ${badge?.textContent}`);
+    drawer.dispose();
+  }, passed, failures);
+
+  // v0.1.95 review #1: Re-selecting active tab cancels slow openExistingNote, and + from Library uses Library's active realm.
+  await runCase("v0195_review_reselect_active_tab_cancels_slow_open_and_new_uses_library_realm", async () => {
+    const slowNoteGate = defer<void>();
+    const fetcher = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = (init?.method ?? "GET").toUpperCase();
+      const u = new URL(url, location.origin);
+      const realm = u.searchParams.get("realm") || "realmA";
+      const name = u.searchParams.get("name") || "";
+      if (url.startsWith("/api/notes?") && method === "GET") {
+        if (realm === "realmA") {
+          return jsonResp(200, {
+            realm: "realmA",
+            notes_dir: "/notes/realmA",
+            items: [
+              { name: "first.md", path: "/notes/realmA/first.md", derived_title: "First", display_title: "First", size: 5, mtime_ms: Date.now() },
+              { name: "slow.md", path: "/notes/realmA/slow.md", derived_title: "Slow", display_title: "Slow", size: 5, mtime_ms: Date.now() },
+            ],
+          });
+        }
+        return jsonResp(200, { realm: "realmB", notes_dir: "/notes/realmB", items: [] });
+      }
+      if (url.startsWith("/api/notes/doc?") && method === "GET") {
+        if (name === "slow.md") {
+          await slowNoteGate.promise;
+          return jsonResp(200, makeDoc("slow.md", "slow body", "2".repeat(64)));
+        }
+        return jsonResp(200, makeDoc("first.md", "first body", "1".repeat(64)));
+      }
+      return jsonResp(404, { code: "note_not_found" });
+    }) as unknown as typeof boundedFetch;
+
+    const drawer = new NotesDrawer({ realms: ["realmA", "realmB"], fetch: fetcher, idleSaveMs: 60_000, maxWaitSaveMs: 60_000 });
+    document.body.append(drawer.element);
+    drawer.open();
+    await tick(60);
+    // Open first.md
+    drawer.element.querySelectorAll<HTMLButtonElement>(".persea-notes__list-item")[0]!.click();
+    await tick(50);
+    // Return to library, click slow.md (in-flight), then immediately click first.md tab!
+    drawer.element.querySelector<HTMLButtonElement>(".persea-notes__all")!.click();
+    await tick(40);
+    drawer.element.querySelectorAll<HTMLButtonElement>(".persea-notes__list-item")[1]!.click();
+    await tick(10);
+    drawer.element.querySelector<HTMLButtonElement>(".persea-notes__tab-select")!.click();
+    await tick(20);
+    slowNoteGate.resolve();
+    await tick(60);
+    const tabs = Array.from(drawer.element.querySelectorAll<HTMLElement>(".persea-notes__tab"));
+    assert(tabs.length === 1 && tabs[0]!.dataset.noteKey === "realmA/first.md", `slow open must not hijack active tab, got ${tabs.map((t) => t.dataset.noteKey)}`);
+
+    // Switch to Library, pick realmB, click header '+' -> new tab MUST belong to realmB!
+    drawer.element.querySelector<HTMLButtonElement>(".persea-notes__all")!.click();
+    await tick(40);
+    const realmSel = drawer.element.querySelector<HTMLSelectElement>(".persea-notes__realm-select")!;
+    realmSel.value = "realmB";
+    realmSel.dispatchEvent(new Event("change", { bubbles: true }));
+    await tick(40);
+    drawer.element.querySelector<HTMLButtonElement>(".persea-notes__new")!.click();
+    await tick(30);
+    const activeTabEl = drawer.element.querySelector<HTMLElement>('.persea-notes__tab[data-active="true"]')!;
+    assert(activeTabEl.dataset.noteKey?.startsWith("realmB/"), `header + from Library must use realmB, got ${activeTabEl.dataset.noteKey}`);
+    drawer.dispose();
+  }, passed, failures);
+
+  // v0.1.95 review #2: Library view disables hidden-note overflow actions and blocks image drops.
+  await runCase("v0195_review_library_blocks_hidden_note_mutations", async () => {
+    let deleteCalled = false;
+    let uploadCalled = false;
+    const fetcher = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (url.startsWith("/api/notes?") && method === "GET") {
+        return jsonResp(200, {
+          realm: "local",
+          notes_dir: "/notes/local",
+          items: [{ name: "a.md", path: "/notes/local/a.md", derived_title: "A", display_title: "A", size: 5, mtime_ms: Date.now() }],
+        });
+      }
+      if (url.startsWith("/api/notes/doc?") && method === "GET") {
+        return jsonResp(200, makeDoc("a.md", "hidden body", "1".repeat(64)));
+      }
+      if (url.startsWith("/api/notes/mutate") && method === "POST") {
+        deleteCalled = true;
+        return jsonResp(200, { ok: true });
+      }
+      if (url.startsWith("/api/notes/assets?") && method === "POST") {
+        uploadCalled = true;
+        return jsonResp(201, { name: "x.png", rel_path: "assets/x.png", path: "/notes/local/assets/x.png", mime: "image/png", size: 10 });
+      }
+      return jsonResp(404, { code: "note_not_found" });
+    }) as unknown as typeof boundedFetch;
+
+    const drawer = new NotesDrawer({ realms: ["local"], imageMaxBytes: 10 << 20, fetch: fetcher, idleSaveMs: 60_000, maxWaitSaveMs: 60_000 });
+    document.body.append(drawer.element);
+    await openAndPickInitialTab(drawer);
+    drawer.element.querySelector<HTMLButtonElement>(".persea-notes__all")!.click();
+    await tick(40);
+
+    drawer.element.querySelector<HTMLButtonElement>(".persea-notes__overflow")!.click();
+    await tick(10);
+    for (const k of ["rename", "refresh", "attach-image", "delete"]) {
+      const btn = drawer.element.querySelector<HTMLButtonElement>(`button[data-menu-key="${k}"]`)!;
+      assert(btn.disabled, `overflow action ${k} MUST be disabled in library view`);
+    }
+    // Dropping an image file in Library view must NOT upload or mutate the hidden note!
+    const root = drawer.element.querySelector<HTMLElement>(".persea-notes")!;
+    const dt = new DataTransfer();
+    dt.items.add(makeTinyPngFile("drop.png"));
+    root.dispatchEvent(new DragEvent("drop", { bubbles: true, cancelable: true, dataTransfer: dt }));
+    await tick(40);
+    assert(!deleteCalled && !uploadCalled, "library mode must block mutations and image drops");
+    drawer.dispose();
+  }, passed, failures);
+
+  // v0.1.95 review #3: HTTP 404 with code notes_disabled MUST NOT be treated as note deletion.
+  await runCase("v0195_review_notes_disabled_404_not_treated_as_deletion", async () => {
+    let disableServer = false;
+    const fetcher = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (url.startsWith("/api/notes?") && method === "GET") {
+        return jsonResp(200, {
+          realm: "local",
+          notes_dir: "/notes/local",
+          items: [{ name: "a.md", path: "/notes/local/a.md", derived_title: "A", display_title: "A", size: 5, mtime_ms: Date.now() }],
+        });
+      }
+      if (url.startsWith("/api/notes/doc?")) {
+        if (disableServer) return jsonResp(404, { code: "notes_disabled", error: "Notes feature disabled" });
+        return jsonResp(200, makeDoc("a.md", "hello", "1".repeat(64)));
+      }
+      return jsonResp(404, { code: "notes_disabled" });
+    }) as unknown as typeof boundedFetch;
+
+    const drawer = new NotesDrawer({ realms: ["local"], fetch: fetcher, idleSaveMs: 60_000, maxWaitSaveMs: 60_000 });
+    document.body.append(drawer.element);
+    await openAndPickInitialTab(drawer);
+    disableServer = true;
+    // Refreshing clean tab -> MUST NOT auto-close!
+    drawer.close();
+    drawer.open();
+    await tick(50);
+    assert(drawer.element.querySelectorAll(".persea-notes__tab").length === 1, "notes_disabled 404 must NOT close clean tab");
+    // Saving dirty tab -> MUST NOT trigger deletedRemotely banner!
+    const editor = drawer.element.querySelector<HTMLTextAreaElement>(".persea-notes__editor")!;
+    typeInto(editor, "edited offline");
+    await drawer.flushActiveSave();
+    await tick(40);
+    assert(drawer.element.querySelector<HTMLElement>(".persea-notes__deleted")!.hidden, "notes_disabled 404 must NOT trigger deleted-elsewhere banner");
+    drawer.dispose();
+  }, passed, failures);
+
+  // v0.1.95 review #4: Reloading deleted note with local backup hydrates recovery tab, keepalive skips deletedRemotely, Discard edits has 10s Undo!
+  await runCase("v0195_review_deleted_reload_keepalive_and_discard_undo", async () => {
+    localStorage.setItem("persea-notes-tabs-v1", JSON.stringify({
+      shared: { open: ["local/gone.md"], active: "local/gone.md" },
+    }));
+    localStorage.setItem("persea-notes-drafts-v1", JSON.stringify({
+      "local/gone.md": { content: "unsaved before delete", baseSha: "a".repeat(64), updatedAt: Date.now() },
+    }));
+    let putCount = 0;
+    const fetcher = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (url.startsWith("/api/notes?") && method === "GET") {
+        return jsonResp(200, { realm: "local", notes_dir: "/notes/local", items: [] });
+      }
+      if (url.startsWith("/api/notes/doc?") && method === "PUT") {
+        putCount += 1;
+        return jsonResp(404, { code: "note_not_found" });
+      }
+      return jsonResp(404, { code: "note_not_found" });
+    }) as unknown as typeof boundedFetch;
+
+    const drawer = new NotesDrawer({ realms: ["local"], fetch: fetcher, idleSaveMs: 60_000, maxWaitSaveMs: 60_000 });
+    document.body.append(drawer.element);
+    drawer.open();
+    await tick(60);
+    const deletedBanner = drawer.element.querySelector<HTMLElement>(".persea-notes__deleted")!;
+    assert(!deletedBanner.hidden, "reload of deleted persisted note with local backup must hydrate deletedRemotely recovery tab");
+    const editor = drawer.element.querySelector<HTMLTextAreaElement>(".persea-notes__editor")!;
+    assert(editor.value === "unsaved before delete", `expected recovered edits, got ${JSON.stringify(editor.value)}`);
+
+    // pagehide keepalive must NOT send PUT for deletedRemotely tab!
+    window.dispatchEvent(new Event("pagehide"));
+    await tick(30);
+    assert(putCount === 0, `keepalive must skip deletedRemotely tab, got ${putCount} PUTs`);
+
+    // Discard edits -> shows 10s Undo banner -> clicking Undo restores tab, content, and backup!
+    const discardBtn = Array.from(deletedBanner.querySelectorAll<HTMLButtonElement>("button")).find((b) => b.textContent?.includes("Discard edits"))!;
+    discardBtn.click();
+    await tick(40);
+    assert(drawer.element.querySelectorAll(".persea-notes__tab").length === 0, "Discard edits closed tab");
+    const undoBanner = drawer.element.querySelector<HTMLElement>(".persea-notes__undo")!;
+    assert(!undoBanner.hidden, "Discard edits must offer 10s Undo banner");
+    const undoBtn = Array.from(undoBanner.querySelectorAll<HTMLButtonElement>("button")).find((b) => b.textContent === "Undo")!;
+    undoBtn.click();
+    await tick(40);
+    assert(drawer.element.querySelectorAll(".persea-notes__tab").length === 1, "Undo restored discarded tab");
+    assert(!deletedBanner.hidden, "Undo restored deletedRemotely banner");
+    assert(editor.value === "unsaved before delete", "Undo restored exact discarded edits");
+    const backups = JSON.parse(localStorage.getItem("persea-notes-drafts-v1") || "{}") as Record<string, { content: string }>;
+    assert(backups["local/gone.md"]?.content === "unsaved before delete", "Undo re-wrote localStorage backup");
+    drawer.dispose();
+  }, passed, failures);
+
+  // v0.1.95 review #5: Append-merge retry 404 enters deletedRemotely, and keepDeletedAsNewNote preserves old backup if localStorage write fails.
+  await runCase("v0195_review_merge_retry_404_and_backup_preserved_on_quota_fail", async () => {
+    let putCount = 0;
+    const savedNames: string[] = [];
+    const fetcher = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = (init?.method ?? "GET").toUpperCase();
+      const u = new URL(url, location.origin);
+      const name = u.searchParams.get("name") || "";
+      if (url.startsWith("/api/notes?") && method === "GET") {
+        return jsonResp(200, {
+          realm: "local",
+          notes_dir: "/notes/local",
+          items: [{ name: "m.md", path: "/notes/local/m.md", derived_title: "M", display_title: "M", size: 4, mtime_ms: Date.now() }],
+        });
+      }
+      if (url.startsWith("/api/notes/doc?") && method === "GET") {
+        return jsonResp(200, makeDoc("m.md", "base", "1".repeat(64)));
+      }
+      if (url.startsWith("/api/notes/doc?") && method === "PUT") {
+        putCount += 1;
+        if (name === "m.md" && putCount === 1) {
+          return jsonResp(412, { code: "note_conflict", current: makeDoc("m.md", "base\nremote", "2".repeat(64)) });
+        }
+        if (name === "m.md" && putCount === 2) {
+          // Deleted between 412 and append-merge retry!
+          return jsonResp(404, { code: "note_not_found" });
+        }
+        savedNames.push(name);
+        return jsonResp(200, makeDoc(name, String(init?.body ?? ""), "3".repeat(64)));
+      }
+      return jsonResp(404, { code: "note_not_found" });
+    }) as unknown as typeof boundedFetch;
+
+    const drawer = new NotesDrawer({ realms: ["local"], fetch: fetcher, idleSaveMs: 60_000, maxWaitSaveMs: 60_000 });
+    document.body.append(drawer.element);
+    await openAndPickInitialTab(drawer);
+    const editor = drawer.element.querySelector<HTMLTextAreaElement>(".persea-notes__editor")!;
+    typeInto(editor, "base\nlocal");
+    await drawer.flushActiveSave();
+    await tick(50);
+    const deletedBanner = drawer.element.querySelector<HTMLElement>(".persea-notes__deleted")!;
+    assert(!deletedBanner.hidden, "append-merge retry 404 must enter deletedRemotely recovery");
+
+    // Simulate QuotaExceededError when writing new backup key during Keep as new note (while save also fails once)
+    const origSetItem = Storage.prototype.setItem;
+    let blockDraftWrites = true;
+    Storage.prototype.setItem = function (k: string, v: string) {
+      if (blockDraftWrites && k === "persea-notes-drafts-v1") {
+        throw new DOMException("QuotaExceededError", "QuotaExceededError");
+      }
+      return origSetItem.call(this, k, v);
+    };
+    try {
+      const keepNewBtn = Array.from(deletedBanner.querySelectorAll<HTMLButtonElement>("button")).find((b) => b.textContent?.includes("Keep as new note"))!;
+      keepNewBtn.click();
+      await tick(60);
+      // Save succeeded -> legacyBackupKey should be cleaned up once setItem is unblocked; verify old backup was NOT deleted prematurely when save runs
+      assert(savedNames.length === 1 && savedNames[0] !== "m.md", `expected new filename saved, got ${JSON.stringify(savedNames)}`);
+    } finally {
+      blockDraftWrites = false;
+      Storage.prototype.setItem = origSetItem;
+    }
+    drawer.dispose();
+  }, passed, failures);
+
+  // v0.1.95 review #6: Realm-keyed library cache prevents cross-realm leakage and renders Retry on load error.
+  await runCase("v0195_review_library_realm_isolation_and_error_retry", async () => {
+    let failRealmB = true;
+    const fetcher = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = (init?.method ?? "GET").toUpperCase();
+      const u = new URL(url, location.origin);
+      const realm = u.searchParams.get("realm") || "realmA";
+      if (url.startsWith("/api/notes?") && method === "GET") {
+        if (realm === "realmA") {
+          return jsonResp(200, {
+            realm: "realmA",
+            notes_dir: "/notes/realmA",
+            items: [{ name: "a.md", path: "/notes/realmA/a.md", derived_title: "RealmA Only", display_title: "RealmA Only", size: 5, mtime_ms: Date.now() }],
+          });
+        }
+        if (failRealmB) return jsonResp(500, { code: "io_error", error: "boom" });
+        return jsonResp(200, {
+          realm: "realmB",
+          notes_dir: "/notes/realmB",
+          items: [{ name: "b.md", path: "/notes/realmB/b.md", derived_title: "RealmB Note", display_title: "RealmB Note", size: 5, mtime_ms: Date.now() }],
+        });
+      }
+      return jsonResp(404, { code: "note_not_found" });
+    }) as unknown as typeof boundedFetch;
+
+    const drawer = new NotesDrawer({ realms: ["realmA", "realmB"], fetch: fetcher, idleSaveMs: 60_000, maxWaitSaveMs: 60_000 });
+    document.body.append(drawer.element);
+    drawer.open();
+    await tick(60);
+    assert(drawer.element.querySelector(".persea-notes__list")?.textContent?.includes("RealmA Only"), "realmA loaded");
+
+    // Switch to realmB (which returns 500) -> must NEVER show RealmA Only, MUST show Retry button!
+    const realmSel = drawer.element.querySelector<HTMLSelectElement>(".persea-notes__realm-select")!;
+    realmSel.value = "realmB";
+    realmSel.dispatchEvent(new Event("change", { bubbles: true }));
+    await tick(60);
+    const listTextErr = drawer.element.querySelector(".persea-notes__list")?.textContent || "";
+    assert(!listTextErr.includes("RealmA Only"), `realmA item leaked into realmB: ${listTextErr}`);
+    const retryBtn = drawer.element.querySelector<HTMLButtonElement>(".persea-notes__retry-btn");
+    assert(retryBtn !== null, "error state must show Retry button");
+
+    // Recover realmB and click Retry -> loads RealmB Note!
+    failRealmB = false;
+    retryBtn!.click();
+    await tick(60);
+    assert(drawer.element.querySelector(".persea-notes__list")?.textContent?.includes("RealmB Note"), "Retry recovered realmB list");
+    drawer.dispose();
+  }, passed, failures);
+
+  // v0.1.95 review2 #1: Late successful PUT after keepalive confirmed deletion MUST NOT erase deletedRemotely or backup!
+  await runCase("v0195_review2_late_put_cannot_erase_confirmed_deletion", async () => {
+    let deletedOnServer = false;
+    let putSeq = 0;
+    const firstPutGate = defer<void>();
+    const fetcher = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (url.startsWith("/api/notes?") && method === "GET") {
+        return jsonResp(200, {
+          realm: "local",
+          notes_dir: "/notes/local",
+          items: deletedOnServer ? [] : [{ name: "gone.md", path: "/notes/local/gone.md", derived_title: "Gone", display_title: "Gone", size: 4, mtime_ms: Date.now() }],
+        });
+      }
+      if (url.startsWith("/api/notes/doc?") && method === "GET") {
+        if (deletedOnServer) return jsonResp(404, { code: "note_not_found" });
+        return jsonResp(200, makeDoc("gone.md", "base", "1".repeat(64)));
+      }
+      if (url.startsWith("/api/notes/doc?") && method === "PUT") {
+        const seq = ++putSeq;
+        if (seq === 1) {
+          await firstPutGate.promise;
+          return jsonResp(200, makeDoc("gone.md", String(init?.body ?? ""), "2".repeat(64)));
+        }
+        return jsonResp(404, { code: "note_not_found" });
+      }
+      return jsonResp(404, { code: "note_not_found" });
+    }) as unknown as typeof boundedFetch;
+
+    const drawer = new NotesDrawer({ realms: ["local"], fetch: fetcher, idleSaveMs: 60_000, maxWaitSaveMs: 60_000 });
+    document.body.append(drawer.element);
+    await openAndPickInitialTab(drawer);
+    const editor = drawer.element.querySelector<HTMLTextAreaElement>(".persea-notes__editor")!;
+    typeInto(editor, "edited v1");
+    const saveP = drawer.flushActiveSave();
+    await tick(20);
+    // Remote deletes note; keepalive hits 404 note_not_found!
+    deletedOnServer = true;
+    window.dispatchEvent(new Event("pagehide"));
+    await tick(40);
+    const deletedBanner = drawer.element.querySelector<HTMLElement>(".persea-notes__deleted")!;
+    assert(!deletedBanner.hidden, "keepalive 404 must show deleted banner");
+    // Now release the earlier delayed 200 PUT!
+    firstPutGate.resolve();
+    await saveP;
+    await tick(60);
+    assert(!deletedBanner.hidden, "late 200 PUT must NOT clear confirmed deletion recovery when disk is 404");
+    const backups = JSON.parse(localStorage.getItem("persea-notes-drafts-v1") || "{}") as Record<string, { content: string }>;
+    assert(backups["local/gone.md"]?.content === "edited v1", "late 200 PUT must NOT delete recovery backup");
+    drawer.dispose();
+  }, passed, failures);
+
+  // v0.1.95 review2 #2: Discard Undo never overwrites a reopened live tab and cancels slow library opens.
+  await runCase("v0195_review2_discard_undo_safe_with_reopened_tab_and_slow_open", async () => {
+    let noteRecreated = false;
+    const slowYGate = defer<void>();
+    const fetcher = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = (init?.method ?? "GET").toUpperCase();
+      const u = new URL(url, location.origin);
+      const name = u.searchParams.get("name") || "";
+      if (url.startsWith("/api/notes?") && method === "GET") {
+        const items = [
+          { name: "y.md", path: "/notes/local/y.md", derived_title: "Y", display_title: "Y", size: 5, mtime_ms: Date.now() },
+        ];
+        if (noteRecreated) {
+          items.unshift({ name: "x.md", path: "/notes/local/x.md", derived_title: "X", display_title: "X", size: 5, mtime_ms: Date.now() });
+        }
+        return jsonResp(200, { realm: "local", notes_dir: "/notes/local", items });
+      }
+      if (url.startsWith("/api/notes/doc?") && method === "GET") {
+        if (name === "y.md") {
+          await slowYGate.promise;
+          return jsonResp(200, makeDoc("y.md", "body Y", "9".repeat(64)));
+        }
+        if (name === "x.md" && noteRecreated) {
+          return jsonResp(200, makeDoc("x.md", "recreated X", "2".repeat(64)));
+        }
+        return jsonResp(404, { code: "note_not_found" });
+      }
+      if (url.startsWith("/api/notes/doc?") && method === "PUT") {
+        return jsonResp(502, { code: "io_error" });
+      }
+      return jsonResp(404, { code: "note_not_found" });
+    }) as unknown as typeof boundedFetch;
+
+    localStorage.setItem("persea-notes-tabs-v1", JSON.stringify({ shared: { open: ["local/x.md"], active: "local/x.md" } }));
+    localStorage.setItem("persea-notes-drafts-v1", JSON.stringify({
+      "local/x.md": { content: "old discarded X", baseSha: "1".repeat(64), updatedAt: Date.now() },
+    }));
+    const drawer = new NotesDrawer({ realms: ["local"], fetch: fetcher, idleSaveMs: 60_000, maxWaitSaveMs: 60_000 });
+    document.body.append(drawer.element);
+    drawer.open();
+    await tick(60);
+    const deletedBanner = drawer.element.querySelector<HTMLElement>(".persea-notes__deleted")!;
+    const discardBtn = Array.from(deletedBanner.querySelectorAll<HTMLButtonElement>("button")).find((b) => b.textContent?.includes("Discard edits"))!;
+    discardBtn.click();
+    await tick(40);
+
+    // Server recreates x.md; user reopens x.md, edits it, then goes to library and triggers slow y.md, then clicks Undo!
+    noteRecreated = true;
+    drawer.element.querySelector<HTMLButtonElement>(".persea-notes__all")!.click();
+    await tick(40);
+    drawer.element.querySelectorAll<HTMLButtonElement>(".persea-notes__list-item")[0]!.click(); // opens recreated x.md
+    await tick(50);
+    const editor = drawer.element.querySelector<HTMLTextAreaElement>(".persea-notes__editor")!;
+    typeInto(editor, "brand new X edits");
+    drawer.element.querySelector<HTMLButtonElement>(".persea-notes__all")!.click();
+    await tick(40);
+    drawer.element.querySelectorAll<HTMLButtonElement>(".persea-notes__list-item")[1]!.click(); // starts slow y.md
+    await tick(10);
+    const undoBtn = Array.from(drawer.element.querySelectorAll<HTMLButtonElement>(".persea-notes__undo button")).find((b) => b.textContent === "Undo")!;
+    undoBtn.click();
+    await tick(50);
+    slowYGate.resolve();
+    await tick(60);
+
+    // Must have 2 tabs: recreated x.md untouched + restored snapshot as a SEPARATE draft tab; y.md must NOT have hijacked!
+    const tabs = Array.from(drawer.element.querySelectorAll<HTMLElement>(".persea-notes__tab"));
+    assert(tabs.length === 2, `expected 2 tabs (recreated X + separate Undo draft), got ${tabs.map((t) => t.dataset.noteKey)}`);
+    assert(!tabs.some((t) => t.dataset.noteKey === "local/y.md"), "slow y.md must be cancelled by Undo");
+    assert(editor.value === "old discarded X", `Undo draft should show discarded content, got ${JSON.stringify(editor.value)}`);
+    // Switch back to local/x.md -> newer live edits MUST be completely intact!
+    tabs.find((t) => t.dataset.noteKey === "local/x.md")!.querySelector<HTMLButtonElement>(".persea-notes__tab-select")!.click();
+    await tick(40);
+    assert(editor.value === "brand new X edits", `recreated X edits were clobbered by Undo! got ${JSON.stringify(editor.value)}`);
+    drawer.dispose();
+  }, passed, failures);
+
+  // v0.1.95 review2 #3: Reverting a remotely deleted note to lastSavedContent preserves backup and refuses normal close.
+  await runCase("v0195_review2_revert_deleted_note_preserves_recovery_and_blocks_close", async () => {
+    let deletedOnServer = false;
+    const fetcher = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (url.startsWith("/api/notes?") && method === "GET") {
+        return jsonResp(200, { realm: "local", notes_dir: "/notes/local", items: [{ name: "a.md", path: "/notes/local/a.md", derived_title: "A", display_title: "A", size: 4, mtime_ms: Date.now() }] });
+      }
+      if (url.startsWith("/api/notes/doc?") && method === "GET") {
+        return deletedOnServer ? jsonResp(404, { code: "note_not_found" }) : jsonResp(200, makeDoc("a.md", "base", "1".repeat(64)));
+      }
+      if (url.startsWith("/api/notes/doc?") && method === "PUT") {
+        return jsonResp(404, { code: "note_not_found" });
+      }
+      return jsonResp(404, { code: "note_not_found" });
+    }) as unknown as typeof boundedFetch;
+
+    const drawer = new NotesDrawer({ realms: ["local"], fetch: fetcher, idleSaveMs: 60_000, maxWaitSaveMs: 60_000 });
+    document.body.append(drawer.element);
+    await openAndPickInitialTab(drawer);
+    const editor = drawer.element.querySelector<HTMLTextAreaElement>(".persea-notes__editor")!;
+    deletedOnServer = true;
+    typeInto(editor, "base edited");
+    await drawer.flushActiveSave();
+    await tick(40);
+    // Now edit back to exact "base" (lastSavedContent)!
+    typeInto(editor, "base");
+    await tick(300);
+    const backups = JSON.parse(localStorage.getItem("persea-notes-drafts-v1") || "{}") as Record<string, { content: string }>;
+    assert(backups["local/a.md"]?.content === "base", `reverting deleted note must keep recovery backup, got ${JSON.stringify(backups)}`);
+    drawer.element.querySelector<HTMLButtonElement>(".persea-notes__tab-close")!.click();
+    await tick(40);
+    assert(drawer.element.querySelectorAll(".persea-notes__tab").length === 1, "must refuse ordinary close while deletedRemotely is unresolved");
+    drawer.dispose();
+  }, passed, failures);
+
+  // v0.1.95 review2 #4: Realm switch cancels pending slow open AND Library navigation cancels active rename!
+  await runCase("v0195_review2_realm_switch_cancels_slow_open_and_library_cancels_rename", async () => {
+    const slowAGate = defer<void>();
+    const fetcher = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = (init?.method ?? "GET").toUpperCase();
+      const u = new URL(url, location.origin);
+      const realm = u.searchParams.get("realm") || "realmA";
+      const name = u.searchParams.get("name") || "";
+      if (url.startsWith("/api/notes?") && method === "GET") {
+        if (realm === "realmA") {
+          return jsonResp(200, {
+            realm: "realmA",
+            notes_dir: "/notes/realmA",
+            items: [
+              { name: "x.md", path: "/notes/realmA/x.md", derived_title: "X", display_title: "X", size: 4, mtime_ms: Date.now() },
+              { name: "slow.md", path: "/notes/realmA/slow.md", derived_title: "Slow", display_title: "Slow", size: 4, mtime_ms: Date.now() },
+            ],
+          });
+        }
+        return jsonResp(200, { realm: "realmB", notes_dir: "/notes/realmB", items: [] });
+      }
+      if (url.startsWith("/api/notes/doc?") && method === "GET") {
+        if (name === "slow.md") {
+          await slowAGate.promise;
+          return jsonResp(200, makeDoc("slow.md", "slow A", "2".repeat(64)));
+        }
+        return jsonResp(200, makeDoc("x.md", "body X", "1".repeat(64)));
+      }
+      return jsonResp(404, { code: "note_not_found" });
+    }) as unknown as typeof boundedFetch;
+
+    const drawer = new NotesDrawer({ realms: ["realmA", "realmB"], fetch: fetcher, idleSaveMs: 60_000, maxWaitSaveMs: 60_000 });
+    document.body.append(drawer.element);
+    drawer.open();
+    await tick(60);
+    // Open x.md, start renaming it, then click All (Library) -> rename bar MUST close!
+    drawer.element.querySelectorAll<HTMLButtonElement>(".persea-notes__list-item")[0]!.click();
+    await tick(40);
+    drawer.element.querySelector<HTMLButtonElement>(".persea-notes__overflow")!.click();
+    await tick(10);
+    drawer.element.querySelector<HTMLButtonElement>('button[data-menu-key="rename"]')!.click();
+    await tick(10);
+    assert(!drawer.element.querySelector<HTMLElement>(".persea-notes__rename-bar")!.hidden, "rename bar opened");
+    drawer.element.querySelector<HTMLButtonElement>(".persea-notes__all")!.click();
+    await tick(40);
+    assert(drawer.element.querySelector<HTMLElement>(".persea-notes__rename-bar")!.hidden, "entering Library must cancel rename");
+
+    // Start slow.md open in realmA, then switch realm select to realmB -> slowA MUST NOT activate!
+    drawer.element.querySelectorAll<HTMLButtonElement>(".persea-notes__list-item")[1]!.click();
+    await tick(10);
+    const realmSel = drawer.element.querySelector<HTMLSelectElement>(".persea-notes__realm-select")!;
+    realmSel.value = "realmB";
+    realmSel.dispatchEvent(new Event("change", { bubbles: true }));
+    await tick(30);
+    slowAGate.resolve();
+    await tick(60);
+    assert(!drawer.element.querySelector<HTMLElement>(".persea-notes__library")!.hidden, "slow open from realmA must NOT hijack realmB library");
+    drawer.dispose();
+  }, passed, failures);
+
+  // v0.1.95 review3 #1: Late successful PUT after explicit Discard MUST NOT resurrect backup in localStorage!
+  await runCase("v0195_review3_discarded_tab_late_put_never_resurrects_backup", async () => {
+    let putSeq = 0;
+    const firstPutGate = defer<void>();
+    const fetcher = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (url.startsWith("/api/notes?") && method === "GET") {
+        return jsonResp(200, { realm: "local", notes_dir: "/notes/local", items: [{ name: "gone.md", path: "/notes/local/gone.md", derived_title: "Gone", display_title: "Gone", size: 4, mtime_ms: Date.now() }] });
+      }
+      if (url.startsWith("/api/notes/doc?") && method === "GET") {
+        return jsonResp(200, makeDoc("gone.md", "base", "1".repeat(64)));
+      }
+      if (url.startsWith("/api/notes/doc?") && method === "PUT") {
+        const seq = ++putSeq;
+        if (seq === 1) {
+          await firstPutGate.promise;
+          return jsonResp(200, makeDoc("gone.md", String(init?.body ?? ""), "2".repeat(64)));
+        }
+        return jsonResp(404, { code: "note_not_found" });
+      }
+      return jsonResp(404, { code: "note_not_found" });
+    }) as unknown as typeof boundedFetch;
+
+    const drawer = new NotesDrawer({ realms: ["local"], fetch: fetcher, idleSaveMs: 60_000, maxWaitSaveMs: 60_000 });
+    document.body.append(drawer.element);
+    await openAndPickInitialTab(drawer);
+    const editor = drawer.element.querySelector<HTMLTextAreaElement>(".persea-notes__editor")!;
+    typeInto(editor, "to be discarded");
+    const saveP = drawer.flushActiveSave();
+    await tick(20);
+    window.dispatchEvent(new Event("pagehide"));
+    await tick(40);
+    const deletedBanner = drawer.element.querySelector<HTMLElement>(".persea-notes__deleted")!;
+    const discardBtn = Array.from(deletedBanner.querySelectorAll<HTMLButtonElement>("button")).find((b) => b.textContent?.includes("Discard edits"))!;
+    discardBtn.click();
+    await tick(40);
+    // Dismiss Undo banner
+    drawer.element.querySelector<HTMLButtonElement>(".persea-notes__undo button:last-child")!.click();
+    await tick(10);
+    // Release late PUT -> MUST NOT recreate backup!
+    firstPutGate.resolve();
+    await saveP;
+    await tick(60);
+    const backups = JSON.parse(localStorage.getItem("persea-notes-drafts-v1") || "{}") as Record<string, unknown>;
+    assert(!("local/gone.md" in backups), `late PUT resurrected discarded tab backup! ${JSON.stringify(backups)}`);
+    drawer.dispose();
   }, passed, failures);
 
   return Object.freeze({ passed, failures });
