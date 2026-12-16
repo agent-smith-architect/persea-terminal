@@ -227,15 +227,13 @@ body.ws-document[data-ws-theme="catppuccin-mocha"] {
 .ws-cell__body { position: relative; display: flex; flex: 1 1 0; min-width: 0; min-height: 0; }
 .ws-cell__mount { position: relative; flex: 1 1 0; min-width: 0; min-height: 0; overflow: auto; overscroll-behavior: contain; }
 .ws-cell__state { position: absolute; inset: 0; display: flex; flex-direction: column; justify-content: center; gap: .45rem; padding: .85rem 1.05rem; overflow: auto; background: var(--ws-overlay); }
-/* Workspace cells own stopped/displaced recovery actions whenever their state
- * card is showing, so a pane never exposes competing Take control buttons or
- * floating stage pills/notices behind or above the cell card. */
-.ws-cell[data-ws-surface="state"] .ws-cell__mount .persea-unified-notice,
-.ws-cell[data-ws-surface="state"] .ws-cell__mount .persea-unified-connection,
-.ws-cell[data-ws-surface="state"] .ws-cell__mount .persea-unified-paused,
-.ws-cell[data-ws-surface="state"] .ws-cell__mount .persea-unified-refusal,
-.ws-cell[data-ws-surface="state"] .ws-cell__mount .persea-unified-toast,
-.ws-cell[data-ws-surface="state"] .ws-cell__mount .persea-unified-search { display: none; }
+/* One speaker at a time. Over a live surface only the terminal shows notices.
+ * While the cell shows its state card or its sleep surface, only the cell does:
+ * isolation keeps every layer of the retained terminal (xterm stacks its rows
+ * at z-index 10) under the card, and the terminal's own notices stay silent. */
+.ws-cell:not([data-ws-surface="live"]) .ws-cell__mount { isolation: isolate; }
+.ws-cell:not([data-ws-surface="live"]) .persea-unified-notices { display: none; }
+.ws-cell:not([data-ws-surface="live"]) .persea-unified-loading { visibility: hidden; }
 .ws-cell__state[hidden] { display: none; }
 .ws-cell__state-headline { margin: 0; font-size: 1rem; font-weight: 650; color: var(--ws-fg); overflow-wrap: anywhere; }
 .ws-cell__state-detail { margin: 0; max-width: 34rem; font-size: .85rem; line-height: 1.45; color: var(--ws-muted); overflow-wrap: anywhere; }
@@ -246,19 +244,12 @@ body.ws-document[data-ws-theme="catppuccin-mocha"] {
 .ws-cell__state-actions[hidden] { display: none; }
 .ws-cell__notice { position: absolute; right: 0; bottom: 0; left: 0; z-index: 9; display: flex; flex-wrap: nowrap; align-items: baseline; gap: .5rem; max-height: min(2rem, 25%); overflow: hidden; padding: .3rem .6rem; border-top: 1px solid var(--ws-warn-border); border-left: 3px solid var(--ws-warn-border); background: var(--ws-warn-bg); color: var(--ws-warn-fg); font-size: .78rem; line-height: 1.35; white-space: nowrap; pointer-events: none; }
 .ws-cell__notice[hidden] { display: none; }
+/* The strip never covers a control: it yields to an open composer or key bar,
+ * and the corner pills of the stage move above it. */
+.ws-cell:has(.persea-unified-composer-dock[data-composer="open"], .persea-unified-keybar:not([hidden])) .ws-cell__notice { display: none; }
+.ws-cell[data-ws-detail] :is(.persea-unified-fit-chip, .persea-unified-scroll-bottom, .persea-unified-link-pill) { margin-bottom: 2rem; }
 .ws-cell__notice-badge { border-radius: 999px; padding: .05rem .45rem; background: color-mix(in srgb, var(--ws-warn-border) 25%, var(--ws-warn-bg)); color: var(--ws-warn-fg); font: 700 .68rem/1.4 ui-monospace, monospace; text-transform: uppercase; white-space: nowrap; }
 .ws-cell__notice-detail { flex: 0 1 auto; margin: 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
-.ws-cell__recovery-pill {
-  position: absolute; top: .45rem; right: .55rem; z-index: 10;
-  border: 1px solid var(--ws-warn-border); border-radius: 999px;
-  padding: .18rem .6rem;
-  background: color-mix(in srgb, var(--ws-warn-bg) 92%, transparent);
-  color: var(--ws-warn-fg);
-  font: 650 .72rem/1.35 system-ui, -apple-system, sans-serif;
-  box-shadow: 0 2px 8px rgba(0, 0, 0, .28);
-  pointer-events: none;
-}
-.ws-cell__recovery-pill[hidden] { display: none; }
 
 /* Sleeping workspace pane: single 32px top bar (44px coarse), zero bottom bar,
    1px dashed border cue, and pixel-matched terminal snapshot surface with full

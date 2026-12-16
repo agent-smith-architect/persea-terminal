@@ -286,12 +286,19 @@ function decodeInput(frame: Record<string, unknown>): string {
 // dropped. A queue would show up as bytes reappearing after the seal opens;
 // a drop shows up as bytes that are counted and never sent.
 function inputState(): Record<string, unknown> {
+  const resumeButton = document.querySelector<HTMLButtonElement>(".persea-unified-paused:not([hidden]) .persea-unified-paused__resume");
+  const resumeRect = resumeButton?.getBoundingClientRect();
+  const refusal = document.querySelector<HTMLElement>(".persea-unified-refusal:not([hidden])");
   return {
     sentText: inputFrames().map(decodeInput).join(""),
     inputFrameCount: inputFrames().length,
     frameOrder: sentFrames.map((frame) => frame.type),
     sealedInputBytes: (page as any)?.sealedInputBytes ?? -1,
     fitPending: (page as any)?.fitPending ?? null,
+    typingPaused: (page as any)?.typingPaused ?? null,
+    verticalFitDroppedBytes: (page as any)?.verticalFitDroppedBytes ?? -1,
+    refusalText: refusal?.textContent ?? "",
+    resumeClick: resumeRect && resumeRect.width > 0 ? { x: resumeRect.x + resumeRect.width / 2, y: resumeRect.y + resumeRect.height / 2 } : null,
     resizeRequests: resizeRequests(),
   };
 }

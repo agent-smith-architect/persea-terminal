@@ -287,7 +287,7 @@ async function zoomIsTerminalLocal(): Promise<CaseResult> {
   await delay(150);
   const afterReset = {
     resetVisibleBefore,
-    resetVisibleAfter: Boolean(resetBtn && !resetBtn.hidden),
+    resetVisibleAfter: resetBtn?.getAttribute("aria-disabled") !== "true",
     paneAFont: paneA.shell.dataset.fontBaseline,
     paneASource: paneA.shell.dataset.fontSource,
   };

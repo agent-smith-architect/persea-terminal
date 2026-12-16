@@ -197,6 +197,23 @@ func (s *Server) logTerminalFailure(code string, authority *proto.Authority) str
 	return code
 }
 
+func (s *Server) logBrowserLivenessFailure(authority *proto.Authority, cause string, connAge, proofAge time.Duration) string {
+	code := canonicalFailureCode("browser_liveness")
+	realm, server, session := "", "", ""
+	if authority != nil {
+		realm, server, session = authority.Realm, authority.Server, authority.SessionID
+	}
+	if connAge < 0 {
+		connAge = 0
+	}
+	if proofAge < 0 {
+		proofAge = 0
+	}
+	frontLogf("component=frontdoor event=terminal_failure code=%q realm=%q server=%q session=%q liveness_cause=%q conn_age_ms=%d proof_age_ms=%d",
+		code, realm, server, session, cause, connAge.Milliseconds(), proofAge.Milliseconds())
+	return code
+}
+
 // logOperationalRefusal records a broker refusal that did NOT end the
 // attachment. It is deliberately a different event from terminal_failure so a
 // journal grep for closes never counts a Fit that merely did not apply.
@@ -2500,14 +2517,16 @@ func (s *Server) terminal(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if s.browserProofTimeout <= 0 || s.browserProofNow == nil {
-		code := s.logTerminalFailure("browser_liveness", &a)
+		code := s.logBrowserLivenessFailure(&a, "config_invalid", 0, 0)
 		_ = writeWSCloseReason(writes, writerDone, code)
 		return
 	}
-	browserProofExpiry := s.browserProofNow().Add(s.browserProofTimeout)
+	connectedAt := s.browserProofNow()
+	lastProofAt := connectedAt
+	browserProofExpiry := connectedAt.Add(s.browserProofTimeout)
 	browserProofTimer, armed := newBrowserProofTimer(browserProofExpiry, s.browserProofNow)
 	if !armed {
-		code := s.logTerminalFailure("browser_liveness", &a)
+		code := s.logBrowserLivenessFailure(&a, "initial_timer_arm_failed", 0, 0)
 		_ = writeWSCloseReason(writes, writerDone, code)
 		return
 	}
@@ -2556,8 +2575,9 @@ func (s *Server) terminal(w http.ResponseWriter, r *http.Request) {
 		flow.record(size)
 		stall.outstanding()
 	})
-	closeRelayBrowserLiveness := func() {
-		code := s.logTerminalFailure("browser_liveness", &a)
+	closeRelayBrowserLiveness := func(cause string) {
+		now := s.browserProofNow()
+		code := s.logBrowserLivenessFailure(&a, cause, now.Sub(connectedAt), now.Sub(lastProofAt))
 		relay.closeWithReason(code)
 	}
 	// Pause the broker pong deadline ONLY while browser backpressure has
@@ -2636,7 +2656,7 @@ func (s *Server) terminal(w http.ResponseWriter, r *http.Request) {
 			relay.closeWithFrame(websocket.CloseNormalClosure, reason)
 			return
 		case <-browserProofTimer.C:
-			closeRelayBrowserLiveness()
+			closeRelayBrowserLiveness("proof_timer_expired")
 			return
 		case <-stall.timer.C:
 			code := s.logTerminalFailure("flow_stalled", &a)
@@ -2681,7 +2701,7 @@ func (s *Server) terminal(w http.ResponseWriter, r *http.Request) {
 			}
 			eventNow, validProof := requireBrowserProof()
 			if !validProof {
-				closeRelayBrowserLiveness()
+				closeRelayBrowserLiveness("proof_expired_on_read")
 				return
 			}
 			if stall.expired(eventNow) {
@@ -2720,16 +2740,17 @@ func (s *Server) terminal(w http.ResponseWriter, r *http.Request) {
 						return
 					}
 					if !advanceBrowserProof(browserProofTimer, &browserProofExpiry, eventNow, s.browserProofTimeout, s.browserProofNow) {
-						closeRelayBrowserLiveness()
+						closeRelayBrowserLiveness("proof_timer_rearm_failed")
 						return
 					}
+					lastProofAt = eventNow
 					pong, encodeErr := attachmentwire.EncodeTransportLiveness(attachmentwire.TransportLivenessFrame{Kind: attachmentwire.TransportLivenessPong, Nonce: liveness.Nonce}, attachmentwire.ServerToBrowser)
 					if encodeErr != nil {
 						s.logTerminalFailure("websocket_write", &a)
 						return
 					}
 					if _, validProof = requireBrowserProof(); !validProof {
-						closeRelayBrowserLiveness()
+						closeRelayBrowserLiveness("proof_expired_before_pong")
 						return
 					}
 					if !relay.enqueuePriority(websocket.TextMessage, pong) {
@@ -2857,7 +2878,7 @@ func (s *Server) terminal(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			if _, validProof := requireBrowserProof(); !validProof {
-				closeRelayBrowserLiveness()
+				closeRelayBrowserLiveness("proof_expired_on_broker_frame")
 				return
 			}
 			switch result.frame.Type {
@@ -2977,7 +2998,7 @@ func (s *Server) terminal(w http.ResponseWriter, r *http.Request) {
 			}
 		case <-brokerPing.C:
 			if _, validProof := requireBrowserProof(); !validProof {
-				closeRelayBrowserLiveness()
+				closeRelayBrowserLiveness("proof_expired_on_broker_ping")
 				return
 			}
 			if !boundBrokerWrite() || writeControl(c, proto.Control{Type: "ping"}) != nil {

@@ -58,16 +58,16 @@ const NOTICES: Readonly<Record<string, string>> = Object.freeze({
   resize_rejected: "Fit was refused",
   input_refused: "Input was refused — try again",
   observe_mode: "This view is read-only",
-  input_paused: "Catching up — what you typed was not sent",
+  input_paused: "Typing paused — what you typed was not sent",
   input_dropped: "Input was not sent — control changed",
   input_partial: "Only part of the input reached the terminal",
 });
 
-// Human-facing copy for the persistent typing-paused banner; the raw protocol
-// code ("input_paused") lives in data-refusal-code / title for diagnostics so
-// operators see clear language instead of raw snake_case identifiers.
-export function unifiedPausedNotice(): string {
-  return NOTICES.input_paused;
+// The persistent typing-paused notice. `uncertain` adds the other half after a
+// dropped connection: input sent before the pause was never confirmed. The raw
+// code stays in data-refusal-code for diagnostics.
+export function unifiedPausedNotice(uncertain = false): string {
+  return uncertain ? "Typing paused — check that your last input arrived" : NOTICES.input_paused;
 }
 
 // One sentence with the code beside it, so a report stays diagnosable. A

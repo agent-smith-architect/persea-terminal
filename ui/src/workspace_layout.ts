@@ -348,7 +348,6 @@ class CellView implements WorkspaceCell {
   private readonly notice = element("aside", "ws-cell__notice");
   private readonly noticeBadge = element("span", "ws-cell__notice-badge");
   private readonly noticeDetail = element("p", "ws-cell__notice-detail");
-  private readonly recoveryPill = element("aside", "ws-cell__recovery-pill");
   private readonly sleepControls = element("div", "ws-cell__sleep-controls");
   private readonly sleepMeta = element("span", "ws-cell__sleep-meta");
   private readonly sleepTimeEl = element("time", "ws-cell__sleep-time");
@@ -457,9 +456,6 @@ class CellView implements WorkspaceCell {
     this.notice.setAttribute("aria-live", "polite");
     this.notice.hidden = true;
     this.notice.append(this.noticeBadge, this.noticeDetail);
-    this.recoveryPill.setAttribute("role", "status");
-    this.recoveryPill.setAttribute("aria-live", "polite");
-    this.recoveryPill.hidden = true;
     this.sleepSurface.hidden = true;
     this.sleepScreen.setAttribute("role", "region");
     this.sleepScreen.tabIndex = 0;
@@ -467,7 +463,7 @@ class CellView implements WorkspaceCell {
     this.sleepSurface.append(this.sleepScreen);
     this.dropOverlay.setAttribute("aria-hidden", "true");
     const body = element("div", "ws-cell__body");
-    body.append(this.mount, this.slot, this.sleepSurface, this.notice, this.recoveryPill);
+    body.append(this.mount, this.slot, this.sleepSurface, this.notice);
     this.element.append(this.header, body, this.dropOverlay);
     this.setLeaf(this.currentLeaf);
     this.setState(this.current);
@@ -652,21 +648,6 @@ class CellView implements WorkspaceCell {
         this.sleepScreen.replaceChildren();
       }
       this.syncIdentityAriaLabels();
-    }
-    const showRecoveryPill = liveSurface && this.current.kind !== "live";
-    if (showRecoveryPill) {
-      const label = this.current.kind === "catching_up"
-        ? "Catching up…"
-        : this.current.kind === "reconnecting"
-          ? "Reconnecting…"
-          : this.current.kind === "reattaching"
-            ? "Reattaching…"
-            : "Connecting…";
-      this.recoveryPill.textContent = label;
-      this.recoveryPill.hidden = false;
-    } else {
-      this.recoveryPill.hidden = true;
-      this.recoveryPill.textContent = "";
     }
   }
 

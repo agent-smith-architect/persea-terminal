@@ -2371,7 +2371,7 @@ async function main() {
           slotHidden: slot ? slot.hidden : null,
           toolbarVis: toolbar ? getComputedStyle(toolbar).visibility : "",
           connText: conn?.textContent ?? "",
-          connPos: conn ? getComputedStyle(conn).position : "",
+          connPos: conn ? getComputedStyle(conn.closest(".persea-unified-notices")).position : "",
           stage: stage ? { top: stage.top, height: stage.height, width: stage.width } : null,
         };
       }, { timeout: 5000 }).then((h) => h.jsonValue());
@@ -2381,7 +2381,7 @@ async function main() {
       assert.equal(midDrop.retained, "true", "committed pane must retain surface across transient reconnect");
       assert.equal(midDrop.slotHidden, true, "ws-cell__state curtain must stay hidden during transient reconnect of a retained pane");
       assert.equal(midDrop.toolbarVis, "visible", "toolbar must remain visible during transient reconnect of a retained pane");
-      assert.equal(midDrop.connPos, "absolute", "connection status pill must be out-of-flow (position: absolute)");
+      assert.equal(midDrop.connPos, "absolute", "the notice column must be out-of-flow (position: absolute)");
       assert.ok(
         midDrop.stage
           && Math.abs(midDrop.stage.top - stageBeforeDrop.top) <= 0.5
@@ -2462,11 +2462,14 @@ async function main() {
       );
       assert.equal(connAfterCachedResume, "|", `cached-handle Cool Pool resume must not flash Reconnecting strip (got ${JSON.stringify(connAfterCachedResume)})`);
 
-      // 15d-iv. Quiet restore partial-command guard + honest pending phase & picker:
+      // 15d-iv. Quiet restore partial-command guard (NATURAL FOCUS — no manual
+      // xterm.focus() intervention!) + single-owner recovery notices + honest
+      // pending phase & picker:
       // Flip to BetaPool, cool AlphaPool, delay ws01 PREPARE by 600 ms, flip back to AlphaPool.
       // Verify ws01 cell honestly reports state=connecting (while surface=live keeps
-      // retained output visible) and session tag reads "pending" before COMMIT, typing
-      // "ab" pauses typing, typing "cd" after Control is still blocked, and clicking
+      // retained output visible), zero legacy `.ws-cell__recovery-pill` exists,
+      // natural focus already lands on ws01's `.xterm-helper-textarea`, typing "ab"
+      // pauses typing, typing "cd" after Control is still blocked, and clicking
       // "Resume typing" lets "abcd" go through cleanly.
       await coolAlphaWhileOnBeta();
       await control({ session: "ws01", holdPrepareMs: 600 });
@@ -2477,11 +2480,14 @@ async function main() {
         tagDot: document.querySelector('.ws-cell[data-ws-session="ws01"] .persea-unified-tag__dot')?.dataset.state ?? "",
         cellState: document.querySelector('.ws-cell[data-ws-session="ws01"]')?.dataset.wsState ?? "",
         cellSurface: document.querySelector('.ws-cell[data-ws-session="ws01"]')?.dataset.wsSurface ?? "",
+        legacyRecoveryPills: document.querySelectorAll(".ws-cell__recovery-pill").length,
+        activeIsWs01Xterm: document.activeElement === document.querySelector('.ws-cell[data-ws-session="ws01"] .xterm-helper-textarea'),
       }));
       assert.equal(quietRestoreHonesty.tagDot, "pending", `quiet restore must report session tag dot state=pending before MODE(CONTROL) (${JSON.stringify(quietRestoreHonesty)})`);
       assert.equal(quietRestoreHonesty.cellState, "connecting", `quiet restore must keep cell state=connecting (not fake live) before COMMIT (${JSON.stringify(quietRestoreHonesty)})`);
       assert.equal(quietRestoreHonesty.cellSurface, "live", `quiet restore must keep retained surface=live visible (${JSON.stringify(quietRestoreHonesty)})`);
-      await page.locator('.ws-cell[data-ws-session="ws01"] .xterm-helper-textarea').focus();
+      assert.equal(quietRestoreHonesty.legacyRecoveryPills, 0, `legacy duplicate .ws-cell__recovery-pill must not exist (${JSON.stringify(quietRestoreHonesty)})`);
+      assert.equal(quietRestoreHonesty.activeIsWs01Xterm, true, `switching to retained-live Cool-restoring pane must focus xterm naturally without manual focus (${JSON.stringify(quietRestoreHonesty)})`);
       await page.keyboard.type("ab");
       await page.waitForFunction(() => {
         const paused = document.querySelector('.ws-cell[data-ws-session="ws01"] .persea-unified-paused');
@@ -2502,6 +2508,46 @@ async function main() {
       const ws01InputsAfterResume = (await snap()).attachments.filter((a) => a.session === "ws01").flatMap((a) => a.inputs).join("");
       assert.equal(ws01InputsAfterResume.slice(ws01InputsBeforeGuard.length), "abcd",
         `retyped command after Resume typing did not arrive intact (got ${JSON.stringify(ws01InputsAfterResume.slice(ws01InputsBeforeGuard.length))})`);
+
+      // 15d-iv-b. Staggered bfcache restore + immediate workspace switch race:
+      // Focus ws02 in AlphaPool (ws01 + ws02) so pageshow resumes ws02 in wave 0
+      // while ws01 remains suspended on wave 1's staggered timer; dispatch
+      // pageshow + click SoloPool synchronously in one evaluate() so ws01 is
+      // guaranteed still suspended when it enters activeMatches, and assert
+      // it reaches live instead of staying stuck connecting.
+      await page.locator('.ws-cell[data-ws-session="ws02"] .xterm-helper-textarea').focus();
+      await page.waitForTimeout(40);
+      await page.evaluate(() => {
+        window.dispatchEvent(new PageTransitionEvent("pagehide", { persisted: true }));
+      });
+      await page.waitForTimeout(60);
+      const ws01AttachBeforeBfcache = (await snap()).attachments.filter((a) => a.session === "ws01").length;
+      const bfcachePreSwitch = await page.evaluate(() => {
+        const origSetTimeout = window.setTimeout.bind(window);
+        window.setTimeout = ((fn, delay, ...args) => {
+          const ms = typeof delay === "number" && delay >= 50 && delay <= 250 ? delay + 2500 : delay;
+          return origSetTimeout(fn, ms, ...args);
+        });
+        try {
+          window.dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true }));
+        } finally {
+          window.setTimeout = origSetTimeout;
+        }
+        return {
+          ws01StateBeforeClick: document.querySelector('.ws-cell[data-ws-session="ws01"]')?.dataset.wsState ?? "",
+        };
+      });
+      assert.equal(bfcachePreSwitch.ws01StateBeforeClick, "connecting",
+        `bfcache race precondition: ws01 must be in connecting/suspended state before tab switch (${JSON.stringify(bfcachePreSwitch)})`);
+      assert.equal((await snap()).attachments.filter((a) => a.session === "ws01").length, ws01AttachBeforeBfcache,
+        "bfcache race precondition: wave-1 must not have resumed ws01 before the trusted SoloPool click");
+      await page.locator('.ws-workspace-tab[data-ws-workspace="SoloPool"]').click();
+      await page.waitForFunction(() => document.querySelector(".ws-workspace-title")?.textContent === "SoloPool"
+        && document.querySelector('.ws-cell[data-ws-session="ws01"]')?.dataset.wsState === "live", null, { timeout: 8000 });
+      await page.locator('.ws-workspace-tab[data-ws-workspace="AlphaPool"]').click();
+      await page.waitForFunction(() => document.querySelector(".ws-workspace-title")?.textContent === "AlphaPool"
+        && document.querySelectorAll('.ws-cell[data-ws-state="live"] .xterm-rows').length === 2, null, { timeout: 10000 });
+      await page.locator('.ws-cell[data-ws-session="ws01"] .xterm-helper-textarea').focus();
 
       // 15d-v. Expired CSRF cookie during cached-handle Cool Pool switch via workspace
       // tab (without opening the switcher menu): must refresh /api/csrf and reach
@@ -5531,21 +5577,20 @@ async function main() {
       }, undefined, { timeout: 8000 });
       const catchingUpCheck = await page.evaluate(() => {
         const c1 = document.querySelector('.ws-cell[data-ws-session="ws01"]');
-        const pill = c1?.querySelector(".ws-cell__recovery-pill");
+        const pills = c1?.querySelectorAll(".ws-cell__recovery-pill").length;
         const tag = c1?.querySelector(".persea-unified-tag");
         const readiness = c1?.querySelector(".persea-unified-tag__readiness");
         return {
           surface: c1?.dataset.wsSurface ?? "",
-          pillHidden: pill?.hidden ?? true,
-          pillText: pill?.textContent?.trim() ?? "",
+          pills,
           tagReadiness: tag?.dataset.readiness ?? "",
           badgeHidden: readiness?.hidden ?? true,
           badgeText: readiness?.textContent?.trim() ?? "",
         };
       });
       assert.equal(catchingUpCheck.surface, "live", `catching_up after COMMIT must retain live surface (${JSON.stringify(catchingUpCheck)})`);
-      assert.equal(catchingUpCheck.pillHidden, false, `catching_up must show non-blanking recovery pill (${JSON.stringify(catchingUpCheck)})`);
-      assert.equal(catchingUpCheck.pillText, "Catching up\u2026");
+      assert.equal(catchingUpCheck.pills, 0, `the cell must not add a second status pill (${JSON.stringify(catchingUpCheck)})`);
+      await page.waitForFunction(() => document.querySelector('.ws-cell[data-ws-session="ws01"] .persea-unified-connection')?.textContent === "Loading history\u2026", undefined, { timeout: 2000 });
       assert.equal(catchingUpCheck.tagReadiness, "catching_up");
       assert.equal(catchingUpCheck.badgeHidden, false);
       assert.equal(catchingUpCheck.badgeText, "Catching up");
@@ -5554,16 +5599,16 @@ async function main() {
       await page.waitForFunction(() => document.querySelectorAll('.ws-cell[data-ws-state="live"] .xterm-rows').length === 2, undefined, { timeout: 10000 });
       const liveCheck = await page.evaluate(() => {
         const c1 = document.querySelector('.ws-cell[data-ws-session="ws01"]');
-        const pill = c1?.querySelector(".ws-cell__recovery-pill");
+        const pills = c1?.querySelectorAll(".ws-cell__recovery-pill").length;
         const tag = c1?.querySelector(".persea-unified-tag");
         const readiness = c1?.querySelector(".persea-unified-tag__readiness");
         return {
-          pillHidden: pill?.hidden ?? false,
+          pills,
           tagReadiness: tag?.dataset.readiness ?? "",
           badgeHidden: readiness?.hidden ?? false,
         };
       });
-      assert.equal(liveCheck.pillHidden, true);
+      assert.equal(liveCheck.pills, 0);
       assert.equal(liveCheck.tagReadiness, "control");
       assert.equal(liveCheck.badgeHidden, true);
 
@@ -6490,6 +6535,176 @@ async function main() {
       assert.equal(afterReload.ws02Now, ws02Before.valuenow);
 
       assert.deepEqual(errors, [], `v0.1.89 composer height isolation errors (${ENGINE}): ${JSON.stringify(errors)}`);
+      await ctx.close();
+    }
+
+    // 25. v0.1.96 P1 natural-focus early typing on cold initial workspace open
+    // AND explicit Wake: typing while PREPARE is held (with zero manual .focus()
+    // intervention) must pause typing so a post-CONTROL tail never executes.
+    if (!ONLY_OVERLAY && !ONLY_SIZING) {
+      await control({
+        reset: true,
+        sessions: ["ws01"],
+        preferences: { theme: "tokyo-night", revision: 1, stored: true, available: true },
+        workspace: { name: "ColdEarly", tree: leaf("ws01") },
+      });
+      await control({ session: "ws01", resumeSupported: true, holdPrepareMs: 800 });
+      const ctx = await browser.newContext(contextOptions({ viewport: { width: 1280, height: 800 } }));
+      const page = await ctx.newPage();
+      const errors = [];
+      page.on("pageerror", (e) => errors.push(String(e)));
+      page.on("console", (m) => { if (m.type() === "error") errors.push(m.text()); });
+
+      await page.goto(`${fixture.origin}/workspace?engine=unified-dev#name=ColdEarly`, { waitUntil: "load" });
+      await page.locator(".ws-landing__open").click();
+      await page.waitForSelector('.ws-cell[data-ws-session="ws01"]', { timeout: 5000 });
+      await page.keyboard.type("ab");
+      await control({ session: "ws01", holdPrepareMs: 0 });
+      await page.waitForFunction(() =>
+        document.querySelector('.ws-cell[data-ws-session="ws01"]')?.dataset.wsState === "live", null, { timeout: 8000 });
+      await page.keyboard.type("cd\r");
+      await page.waitForTimeout(150);
+      const afterColdInputs = (await snap()).attachments.filter((a) => a.session === "ws01").flatMap((a) => a.inputs).join("");
+      const coldPaused = await page.evaluate(() => {
+        const paused = document.querySelector('.ws-cell[data-ws-session="ws01"] .persea-unified-paused');
+        return Boolean(paused && !paused.hidden && getComputedStyle(paused).display !== "none");
+      });
+      assert.equal(coldPaused, true, `cold-open early typing did not pause typing (${ENGINE})`);
+      assert.equal(afterColdInputs, "", `cold-open early typing leaked truncated tail (${ENGINE}: ${JSON.stringify(afterColdInputs)})`);
+      await page.locator('.ws-cell[data-ws-session="ws01"] .persea-unified-paused__resume').click();
+      await page.waitForFunction(() => document.querySelector('.ws-cell[data-ws-session="ws01"] .persea-unified-paused')?.hidden === true, null, { timeout: 5000 });
+
+      // Sleep ws01, hold PREPARE, click Wake, and immediately type "ef" with
+      // zero manual .focus() -> must pause typing before "gh\r" reaches shell.
+      await page.locator('.ws-cell[data-ws-session="ws01"] .persea-unified-tag').click();
+      const sleepBtn = page.locator('.ws-cell[data-ws-session="ws01"] .persea-unified-identity__sleep-btn');
+      await sleepBtn.waitFor({ state: "visible", timeout: 5000 });
+      await sleepBtn.click();
+      await page.waitForFunction(() => document.querySelector('.ws-cell[data-ws-session="ws01"]')?.dataset.wsState === "sleeping", null, { timeout: 5000 });
+      await control({ session: "ws01", holdPrepareMs: 800 });
+      const beforeWakeInputs = (await snap()).attachments.filter((a) => a.session === "ws01").flatMap((a) => a.inputs).join("");
+      await page.locator('.ws-cell[data-ws-session="ws01"] [data-ws-affordance="wake"]').click();
+      await page.keyboard.type("ef");
+      await control({ session: "ws01", holdPrepareMs: 0 });
+      await page.waitForFunction(() =>
+        document.querySelector('.ws-cell[data-ws-session="ws01"]')?.dataset.wsState === "live", null, { timeout: 8000 });
+      await page.keyboard.type("gh\r");
+      await page.waitForTimeout(150);
+      const afterWakeInputs = (await snap()).attachments.filter((a) => a.session === "ws01").flatMap((a) => a.inputs).join("");
+      const wakePaused = await page.evaluate(() => {
+        const paused = document.querySelector('.ws-cell[data-ws-session="ws01"] .persea-unified-paused');
+        return Boolean(paused && !paused.hidden && getComputedStyle(paused).display !== "none");
+      });
+      assert.equal(wakePaused, true, `Wake early typing did not pause typing (${ENGINE})`);
+      assert.equal(afterWakeInputs, beforeWakeInputs, `Wake early typing leaked truncated tail (${ENGINE}: ${JSON.stringify(afterWakeInputs.slice(beforeWakeInputs.length))})`);
+      await page.locator('.ws-cell[data-ws-session="ws01"] .persea-unified-paused__resume').click();
+      await page.waitForFunction(() => document.querySelector('.ws-cell[data-ws-session="ws01"] .persea-unified-paused')?.hidden === true, null, { timeout: 5000 });
+
+      // Workspace transient reconnect (browser_liveness -> reconnecting): focus
+      // sits on pane header/tag chrome (not xterm) while reconnecting; typing
+      // "ab" must pause typing so post-CONTROL "cd\r" never executes.
+      await page.locator('.ws-cell[data-ws-session="ws01"] .persea-unified-tag').click();
+      await page.locator('.ws-cell[data-ws-session="ws01"] .persea-unified-tag').click();
+      await control({ session: "ws01", holdPrepareMs: 800 });
+      const beforeReconnectInputs = (await snap()).attachments.filter((a) => a.session === "ws01").flatMap((a) => a.inputs).join("");
+      await control({ session: "ws01", closeLive: "browser_liveness" });
+      await page.waitForFunction(() => {
+        const s = document.querySelector('.ws-cell[data-ws-session="ws01"]')?.dataset.wsState;
+        return s === "reconnecting" || s === "reattaching";
+      }, null, { timeout: 5000 });
+      await page.keyboard.type("ab");
+      await control({ session: "ws01", holdPrepareMs: 0 });
+      await page.waitForFunction(() =>
+        document.querySelector('.ws-cell[data-ws-session="ws01"]')?.dataset.wsState === "live", null, { timeout: 8000 });
+      await page.keyboard.type("cd\r");
+      await page.waitForTimeout(150);
+      const afterReconnectInputs = (await snap()).attachments.filter((a) => a.session === "ws01").flatMap((a) => a.inputs).join("");
+      const reconnectPaused = await page.evaluate(() => {
+        const paused = document.querySelector('.ws-cell[data-ws-session="ws01"] .persea-unified-paused');
+        return Boolean(paused && !paused.hidden && getComputedStyle(paused).display !== "none");
+      });
+      assert.equal(reconnectPaused, true, `workspace transient reconnect early typing did not pause typing (${ENGINE})`);
+      assert.equal(afterReconnectInputs, beforeReconnectInputs,
+        `workspace transient reconnect leaked truncated tail (${ENGINE}: ${JSON.stringify(afterReconnectInputs.slice(beforeReconnectInputs.length))})`);
+      await page.locator('.ws-cell[data-ws-session="ws01"] .persea-unified-paused__resume').click();
+      await page.waitForFunction(() => document.querySelector('.ws-cell[data-ws-session="ws01"] .persea-unified-paused')?.hidden === true, null, { timeout: 5000 });
+
+      // Take control on a displaced pane: the card stays up until the claim is
+      // answered, and what is typed meanwhile is lost all the same.
+      const beforeClaimInputs = (await snap()).attachments.filter((a) => a.session === "ws01").flatMap((a) => a.inputs).join("");
+      await control({ session: "ws01", foreignHolder: true, closeLive: "control_displaced" });
+      const claim = page.locator('.ws-cell[data-ws-session="ws01"] [data-ws-affordance="take_control"], .ws-cell[data-ws-session="ws01"] .persea-unified-notice__take-control').filter({ visible: true }).first();
+      await claim.waitFor({ state: "visible", timeout: 5000 });
+      await control({ session: "ws01", holdTakeoverMs: 600 });
+      await claim.click();
+      await page.keyboard.type("ab");
+      await page.waitForFunction(() =>
+        document.querySelector('.ws-cell[data-ws-session="ws01"]')?.dataset.wsState === "live"
+          && document.activeElement?.closest('.ws-cell[data-ws-session="ws01"] .persea-unified-terminal'), null, { timeout: 8000 });
+      await page.keyboard.type("cd\r");
+      await page.waitForTimeout(150);
+      const afterClaimInputs = (await snap()).attachments.filter((a) => a.session === "ws01").flatMap((a) => a.inputs).join("");
+      assert.equal(afterClaimInputs.slice(beforeClaimInputs.length).replace(/\x1b\[[IO]/g, ""), "",
+        `Take control on a displaced pane leaked a cut command (${ENGINE})`);
+      await page.locator('.ws-cell[data-ws-session="ws01"] .persea-unified-paused__resume').click();
+      await page.waitForFunction(() => document.querySelector('.ws-cell[data-ws-session="ws01"] .persea-unified-paused')?.hidden === true, null, { timeout: 5000 });
+
+      // Workspace reattaching (generation_refit -> reattaching): natural focus
+      // sits on pane chrome while reattaching; typing "xy" must pause typing so
+      // post-CONTROL "zw\r" never executes.
+      await page.locator('.ws-cell[data-ws-session="ws01"] .persea-unified-tag').click();
+      await page.locator('.ws-cell[data-ws-session="ws01"] .persea-unified-tag').click();
+      const beforeReattachInputs = (await snap()).attachments.filter((a) => a.session === "ws01").flatMap((a) => a.inputs).join("");
+      await control({ session: "ws01", holdPrepareMs: 800 });
+      await control({ session: "ws01", closeLive: "generation_refit" });
+      await page.waitForFunction(() =>
+        document.querySelector('.ws-cell[data-ws-session="ws01"]')?.dataset.wsState === "reattaching", null, { timeout: 5000 });
+      await page.keyboard.type("xy");
+      await control({ session: "ws01", holdPrepareMs: 0 });
+      await page.waitForFunction(() =>
+        document.querySelector('.ws-cell[data-ws-session="ws01"]')?.dataset.wsState === "live", null, { timeout: 8000 });
+      await page.keyboard.type("zw\r");
+      await page.waitForTimeout(150);
+      const afterReattachInputs = (await snap()).attachments.filter((a) => a.session === "ws01").flatMap((a) => a.inputs).join("");
+      const reattachPaused = await page.evaluate(() => {
+        const paused = document.querySelector('.ws-cell[data-ws-session="ws01"] .persea-unified-paused');
+        return Boolean(paused && !paused.hidden && getComputedStyle(paused).display !== "none");
+      });
+      assert.equal(reattachPaused, true, `workspace reattaching early typing did not pause typing (${ENGINE})`);
+      assert.equal(afterReattachInputs, beforeReattachInputs,
+        `workspace reattaching leaked truncated tail (${ENGINE}: ${JSON.stringify(afterReattachInputs.slice(beforeReattachInputs.length))})`);
+
+      // Quick Shell: keys typed while the shell is being created must not press
+      // the opener again (Space closes the drawer), reach the pane behind it, or
+      // leave their tail in the new shell.
+      await control({
+        reset: true,
+        sessions: ["ws01"],
+        canCreateEphemeral: true,
+        preferences: { theme: "tokyo-night", revision: 1, stored: true, available: true },
+        workspace: { name: "ShellEarly", tree: leaf("ws01") },
+      });
+      await page.goto("about:blank");
+      await page.goto(`${fixture.origin}/workspace?engine=unified-dev#name=ShellEarly`, { waitUntil: "load" });
+      await page.locator(".ws-landing__open").click();
+      await page.waitForFunction(() =>
+        document.querySelector('.ws-cell[data-ws-session="ws01"]')?.dataset.wsState === "live", null, { timeout: 8000 });
+      await control({ holdEphemeralCreateMs: 500 });
+      await page.locator(".ws-workspace-quick-shell").click();
+      await page.keyboard.type("echo truncated", { delay: 45 });
+      await page.waitForFunction(() =>
+        Boolean(document.activeElement?.closest(".persea-quick-shell .persea-unified-terminal")), null, { timeout: 8000 });
+      await page.keyboard.type(" tail\r");
+      await page.waitForTimeout(150);
+      const shellInputs = (await snap()).attachments.flatMap((a) => a.inputs).join("");
+      const shellPaused = await page.evaluate(() => {
+        const paused = document.querySelector(".persea-quick-shell .persea-unified-paused");
+        return Boolean(paused && !paused.hidden && paused.getClientRects().length > 0);
+      });
+      assert.equal(shellInputs, "", `Quick Shell early typing leaked (${ENGINE}: ${JSON.stringify(shellInputs)})`);
+      assert.equal(shellPaused, true, `Quick Shell early typing did not pause typing (${ENGINE})`);
+
+      assert.deepEqual(errors, [], `v0.1.96 cold-open/Wake early typing errors (${ENGINE}): ${JSON.stringify(errors)}`);
       await ctx.close();
     }
 

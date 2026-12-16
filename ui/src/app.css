@@ -103,7 +103,9 @@ body,
      keeps enabled component edges above the binding 3:1 floor. */
   --persea-chrome-control-border: var(--persea-accent);
   --persea-chrome-control-bg: color-mix(in srgb, var(--persea-accent) 12%, var(--persea-chrome-bg));
+  --persea-control-line: color-mix(in srgb, var(--persea-chrome-fg) 50%, var(--persea-chrome-bg));
 }
+.persea-unified-terminal[data-theme="rose-pine-dawn"] { --persea-control-line: color-mix(in srgb, var(--persea-chrome-fg) 68%, var(--persea-chrome-bg)); }
 
 body[data-persea-theme] { background: var(--persea-page-bg, #16181c); }
 

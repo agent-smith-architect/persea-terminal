@@ -316,11 +316,11 @@ async function main() {
         };
       });
       assert(viewEvidence.width <= 352.5, `${shape.name}: View popover exceeds the compact 22rem bound: ${JSON.stringify(viewEvidence)}`);
-      assert(JSON.stringify(viewEvidence.zoom) === JSON.stringify(["Zoom out", "Zoom in"]), `${shape.name}: View zoom order is wrong: ${JSON.stringify(viewEvidence)}`);
+      assert(JSON.stringify(viewEvidence.zoom) === JSON.stringify(["Zoom out", "Both", "Zoom in"]), `${shape.name}: View zoom order is wrong: ${JSON.stringify(viewEvidence)}`);
       assert(JSON.stringify(viewEvidence.textFit) === JSON.stringify([
         { text: "Both", fit: "both", pressed: "true" },
-        { text: "Width", fit: "width", pressed: "false" },
         { text: "Height", fit: "height", pressed: "false" },
+        { text: "Width", fit: "width", pressed: "false" },
       ]), `${shape.name}: View text-fit controls are wrong: ${JSON.stringify(viewEvidence)}`);
       assert(viewEvidence.textHeading?.includes("Text size") && viewEvidence.textHeading.includes("this view only"),
         `${shape.name}: Text size section heading missing scope: ${JSON.stringify(viewEvidence)}`);
@@ -332,20 +332,61 @@ async function main() {
       // row of Columns, Rows and a single Apply.
       const rowsBtnIdx = viewEvidence.size?.indexOf("↕ ") ?? -1;
       const colsBtnIdx = viewEvidence.size?.indexOf("↔ ") ?? -1;
-      const colsLabelIdx = colsBtnIdx >= 0 ? (viewEvidence.size?.indexOf("Cols", colsBtnIdx + 6) ?? -1) : -1;
-      const rowsLabelIdx = colsLabelIdx >= 0 ? (viewEvidence.size?.indexOf("Rows", colsLabelIdx) ?? -1) : -1;
+      const rowsLabelIdx = colsBtnIdx >= 0 ? (viewEvidence.size?.indexOf("Rows", colsBtnIdx) ?? -1) : -1;
+      const colsLabelIdx = rowsLabelIdx >= 0 ? (viewEvidence.size?.indexOf("Cols", rowsLabelIdx) ?? -1) : -1;
       assert(viewEvidence.size?.includes("tmux window")
         && viewEvidence.size.includes("all clients")
         && /↕ (Rows (→|=) \d+|Fit rows)/.test(viewEvidence.size)
         && /↔ (Cols (→|=) \d+|Fit cols)/.test(viewEvidence.size)
         && rowsBtnIdx >= 0 && colsBtnIdx > rowsBtnIdx
-        && colsLabelIdx > colsBtnIdx
-        && rowsLabelIdx > colsLabelIdx
+        && rowsLabelIdx > colsBtnIdx
+        && colsLabelIdx > rowsLabelIdx
         && viewEvidence.size.endsWith("Apply")
         && !viewEvidence.size.includes("Refit")
         && !viewEvidence.size.includes("Terminal size"),
       `${shape.name}: compact geometry actions are absent, duplicated, or unordered: ${JSON.stringify(viewEvidence)}`);
       assert(viewEvidence.inputs.length === 2 && viewEvidence.inputs.every((input) => input.em <= 6.1), `${shape.name}: size inputs exceed 6ch: ${JSON.stringify(viewEvidence.inputs)}`);
+      // Visual geometry checks for the redesigned View popover:
+      // 1) Text size row 1 is strictly `−` · `Both` · `+`, row 2 is `Height` · `Width` · `Reset`.
+      // 2) `Reset` stays in layout with `aria-disabled="true"` at default, enables after zoom,
+      //    and restores default cleanly without dropping focus to body.
+      // 3) tmux window puts `Rows` strictly to the left of `Cols` in BOTH Fit actions and inputs.
+      const popoverGeom = await page.evaluate(() => {
+        const pop = document.querySelector(".persea-unified-view-popover");
+        const box = (sel) => pop?.querySelector(sel)?.getBoundingClientRect().toJSON() ?? null;
+        const reset = pop?.querySelector(".persea-unified-view-popover__font-reset");
+        return {
+          pop: pop?.getBoundingClientRect().toJSON() ?? null,
+          scrollWidth: pop?.scrollWidth ?? 0,
+          clientWidth: pop?.clientWidth ?? 0,
+          minus: box('[aria-label="Zoom out"]'),
+          both: box('[data-text-fit="both"]'),
+          plus: box('[aria-label="Zoom in"]'),
+          height: box('[data-text-fit="height"]'),
+          width: box('[data-text-fit="width"]'),
+          resetBox: reset?.getBoundingClientRect().toJSON() ?? null,
+          resetAriaDisabled: reset?.getAttribute("aria-disabled") ?? null,
+          fitRows: box(".persea-unified-size__fit"),
+          fitCols: box(".persea-unified-size__fit-width"),
+          rowsInput: box('[aria-label="Rows"]'),
+          colsInput: box('[aria-label="Columns"]'),
+        };
+      });
+      assert(popoverGeom.scrollWidth <= popoverGeom.clientWidth + 1, `${shape.name}: View popover overflows horizontally: ${JSON.stringify(popoverGeom)}`);
+      assert(popoverGeom.minus && popoverGeom.both && popoverGeom.plus
+        && popoverGeom.minus.right <= popoverGeom.both.left + 1
+        && popoverGeom.both.right <= popoverGeom.plus.left + 1,
+      `${shape.name}: Text size row 1 not ordered − · Both · +: ${JSON.stringify(popoverGeom)}`);
+      assert(popoverGeom.height && popoverGeom.width && popoverGeom.resetBox
+        && popoverGeom.height.top >= popoverGeom.both.bottom - 1
+        && popoverGeom.height.right <= popoverGeom.width.left + 1
+        && popoverGeom.width.right <= popoverGeom.resetBox.left + 1
+        && popoverGeom.resetAriaDisabled === "true",
+      `${shape.name}: Text size row 2 (Height · Width · Reset) geometry/disabled state wrong: ${JSON.stringify(popoverGeom)}`);
+      assert(popoverGeom.fitRows && popoverGeom.fitCols && popoverGeom.fitRows.right <= popoverGeom.fitCols.left + 1,
+        `${shape.name}: tmux Fit Rows must sit left of Fit Cols: ${JSON.stringify(popoverGeom)}`);
+      assert(popoverGeom.rowsInput && popoverGeom.colsInput && popoverGeom.rowsInput.right <= popoverGeom.colsInput.left + 1,
+        `${shape.name}: tmux Rows input must sit left of Cols input: ${JSON.stringify(popoverGeom)}`);
       // preference pickers live on the dashboard, not in View.
       assert(viewEvidence.themes === 0, `${shape.name}: a preference picker leaked into the View popover`);
       assert(sameBoxes(beforeViewBoxes, await shellBoxes()), `${shape.name}: opening View moved toolbar/xterm boxes`);
@@ -402,6 +443,21 @@ async function main() {
         assert(await page.evaluate(() => document.activeElement === document.querySelector(".persea-unified-view-disclosure")),
           `${shape.name}: Escape from inside View did not restore disclosure focus`);
       }
+      // Verify Zoom in enables Reset, clicking Reset returns aria-disabled="true"
+      // while keeping focus inside the popover (never dropping focus to body).
+      await viewButton.click();
+      await popover.waitFor({ state: "visible" });
+      await popover.getByRole("button", { name: "Zoom in", exact: true }).click();
+      await page.waitForFunction(() => document.querySelector(".persea-unified-view-popover__font-reset")?.getAttribute("aria-disabled") !== "true");
+      await popover.locator(".persea-unified-view-popover__font-reset").click();
+      const afterReset = await page.evaluate(() => ({
+        resetAriaDisabled: document.querySelector(".persea-unified-view-popover__font-reset")?.getAttribute("aria-disabled") ?? null,
+        focusInPopover: Boolean(document.querySelector(".persea-unified-view-popover")?.contains(document.activeElement)),
+      }));
+      assert(afterReset.resetAriaDisabled === "true" && afterReset.focusInPopover,
+        `${shape.name}: Reset did not preserve focus or return to aria-disabled: ${JSON.stringify(afterReset)}`);
+      await page.keyboard.press("Escape");
+      assert(!await popover.isVisible(), `${shape.name}: Escape after Reset did not close View popover`);
       const beforeSheetResizes = await resizeCount();
       await page.getByRole("button", { name: "Quick actions", exact: true }).click();
       const sheet = page.locator(".persea-unified-sheet");
@@ -590,7 +646,7 @@ async function main() {
         await popover.waitFor({ state: "visible" });
         await popover.locator(".persea-unified-view-popover__font-reset").click();
         await page.waitForFunction(() => document.querySelector(".persea-unified-terminal")?.dataset.fontFit === "both");
-        assert(await popover.locator(".persea-unified-view-popover__font-reset").isHidden(), `${shape.name}: Reset did not hide after restoring default Fit both`);
+        assert(await popover.locator(".persea-unified-view-popover__font-reset").getAttribute("aria-disabled") === "true", `${shape.name}: Reset did not dim after restoring default Fit both`);
         const afterTextFitSnap = await snapshot();
         assert(await resizeCount() === beforeTextFitResizes && afterTextFitSnap.counters.refits === beforeTextFitRefits && afterTextFitSnap.counters.preferencesPut === beforeTextFitPuts,
           `${shape.name}: local text-fit modes emitted unexpected tmux resize/refit or server preference PUT`);

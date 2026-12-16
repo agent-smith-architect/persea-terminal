@@ -70,7 +70,14 @@
   background: color-mix(in srgb, var(--persea-accent, #8fc7ff) 18%, var(--persea-chrome-bg, #1b1e25));
   box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--persea-accent, #8fc7ff) 48%, transparent);
 }
+/* --- View popover -----------------------------------------------------------
+   Both sections share one three-column grid: the vertical axis, the horizontal
+   axis, then the action that ends the section. Fit rows sits above Rows and Fit
+   cols above Cols, and no control changes place while the popover is open. */
 .persea-unified-view-popover {
+  --view-control: 2rem;
+  --view-side: 5rem;
+  container: persea-view / inline-size;
   position: absolute;
   top: calc(100% + 0.25rem);
   right: 0.5rem;
@@ -78,235 +85,132 @@
   display: grid;
   box-sizing: border-box;
   width: min(19.5rem, calc(100% - 1rem), calc(100vw - 1rem));
-  max-width: min(calc(100% - 1rem), calc(100vw - 1rem));
-  max-height: min(16.25rem, calc(100vh - 1rem));
+  max-height: min(22.5rem, calc(100vh - 1rem));
   overflow: auto;
   overscroll-behavior: contain;
   gap: 0.45rem;
-  padding: 0.45rem 0.5rem;
+  padding: 0.45rem 0.5rem 0.5rem;
   border: 1px solid color-mix(in srgb, var(--persea-chrome-fg, #f3f4f6) 72%, var(--persea-chrome-bg, #1b1e25));
-  border-radius: 0.5rem;
+  border-radius: 0.6rem;
   background: var(--persea-chrome-bg, #1b1e25);
   color: var(--persea-chrome-fg, #f3f4f6);
   box-shadow: 0 10px 28px rgb(0 0 0 / 45%);
+  font: 500 0.75rem/1.2 system-ui, -apple-system, sans-serif;
+  font-variant-numeric: tabular-nums;
 }
 .persea-unified-view-popover[hidden] { display: none; }
-.persea-unified-view-popover__text {
+.persea-unified-view-popover__text,
+.persea-unified-size {
   display: grid;
   gap: 0.3rem;
   min-width: 0;
+}
+.persea-unified-size {
+  padding-block-start: 0.45rem;
+  border-block-start: 1px solid color-mix(in srgb, var(--persea-chrome-fg, #f3f4f6) 28%, transparent);
 }
 .persea-unified-view-popover__section-head {
   display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 0.35rem;
-  min-width: 0;
-}
-.persea-unified-view-popover__heading {
-  display: flex;
   align-items: baseline;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-size: 0.72rem;
-  line-height: 1.2;
-}
-.persea-unified-view-popover__title {
-  flex: 0 0 auto;
-  font-weight: 700;
-  color: var(--persea-chrome-fg, #f3f4f6);
-}
-.persea-unified-view-popover__scope {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  font-weight: 500;
-  color: var(--persea-chrome-muted-fg, #c5d5ec);
-}
-.persea-unified-view-popover__scope--tmux {
-  color: color-mix(in srgb, #f59e0b 78%, var(--persea-chrome-fg, #f3f4f6));
-}
-.persea-unified-terminal[data-theme="rose-pine-dawn"] .persea-unified-view-popover__scope--tmux {
-  color: #9a4a06;
-}
-.persea-unified-view-popover__zoom {
-  display: grid;
-  grid-template-columns: 2.5rem minmax(0, 1fr) 2.5rem;
-  align-items: center;
-  gap: 0.3rem;
+  justify-content: space-between;
+  gap: 0.5rem;
   min-width: 0;
 }
-.persea-unified-view-popover__zoom button {
-  min-width: 2.25rem;
-  min-height: 2rem;
-  height: 2rem;
-  padding: 0.2rem 0.35rem;
-}
-.persea-unified-view-popover__zoom-symbol { font-size: 0; }
-.persea-unified-view-popover__zoom-symbol::before { font-size: 0.78rem; font-weight: 700; line-height: 1; }
-.persea-unified-view-popover__zoom-out::before { content: "A\2212"; }
-.persea-unified-view-popover__zoom-in::before { content: "A+"; }
+.persea-unified-view-popover__heading,
 .persea-unified-view-popover__font-readout {
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
-  white-space: nowrap;
-  text-align: center;
-  font-size: 0.74rem;
-  font-variant-numeric: tabular-nums;
-  line-height: 1.2;
-  color: var(--persea-chrome-fg, #f3f4f6);
+  white-space: pre;
 }
-.persea-unified-view-popover__font-reset {
-  flex: 0 0 auto;
-  min-width: 2.5rem;
-  min-height: 2rem;
-  height: 2rem;
-  padding: 0.15rem 0.45rem;
-  font-size: 0.72rem;
-}
-.persea-unified-view-popover__font-reset[hidden] { display: none; }
-.persea-unified-text-fit {
+.persea-unified-view-popover__heading { flex: 0 0 auto; max-width: 100%; }
+.persea-unified-view-popover__title { font-weight: 700; }
+.persea-unified-view-popover__scope { color: var(--persea-chrome-muted-fg, #c5d5ec); }
+.persea-unified-view-popover__scope--tmux { color: color-mix(in srgb, #f59e0b 78%, var(--persea-chrome-fg, #f3f4f6)); }
+.persea-unified-terminal[data-theme="rose-pine-dawn"] .persea-unified-view-popover__scope--tmux { color: #9a4a06; }
+.persea-unified-view-popover__zoom,
+.persea-unified-text-fit,
+.persea-unified-size__actions,
+.persea-unified-size__form {
   display: grid;
-  grid-template-columns: auto minmax(0, 1fr);
-  align-items: center;
-  gap: 0.35rem;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) var(--view-side);
+  gap: 0.3rem;
   min-width: 0;
 }
-.persea-unified-text-fit__label {
-  font-size: 0.72rem;
+.persea-unified-view-popover__zoom { grid-template-columns: var(--view-side) minmax(0, 1fr) var(--view-side); }
+/* One size for every control. The selector outranks the compact toolbar rules
+   of a workspace cell, which are meant for the toolbar's own buttons. */
+.persea-unified-terminal .persea-unified-toolbar .persea-unified-view-popover :is(button, label) {
+  box-sizing: border-box;
+  min-width: 0;
+  height: var(--view-control);
+  min-height: 0;
+  padding: 0 0.3rem;
+  border: 1px solid var(--persea-control-line);
+  border-radius: 0.4rem;
+  font: inherit;
   font-weight: 600;
   white-space: nowrap;
+}
+.persea-unified-terminal .persea-unified-toolbar .persea-unified-view-popover .persea-unified-view-popover__zoom-symbol { font-size: 0; }
+.persea-unified-view-popover__zoom-symbol::before { font-size: 1.05rem; line-height: 1; }
+.persea-unified-view-popover__zoom-out::before { content: "\2212"; }
+.persea-unified-view-popover__zoom-in::before { content: "+"; }
+.persea-unified-text-fit__btn[data-text-fit="height"]::before { content: "\2195\00a0"; }
+.persea-unified-text-fit__btn[data-text-fit="width"]::before { content: "\2194\00a0"; }
+/* A typed size is one box: caption, then the number. The line is a shadow, so
+   the input keeps the full control height. */
+.persea-unified-terminal .persea-unified-toolbar .persea-unified-view-popover label {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 0 0 0.45rem;
+  border: 0;
+  box-shadow: inset 0 0 0 1px var(--persea-control-line);
+  background: var(--persea-terminal-bg, #111318);
   color: var(--persea-chrome-muted-fg, #c5d5ec);
 }
-.persea-unified-text-fit__group {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 0.2rem;
-  min-width: 0;
+.persea-unified-terminal .persea-unified-toolbar .persea-unified-view-popover label:focus-within {
+  box-shadow: inset 0 0 0 2px var(--persea-accent, #8fc7ff);
 }
-.persea-unified-text-fit__btn {
-  min-width: 2.25rem;
-  min-height: 2rem;
-  height: 2rem;
-  padding: 0.15rem 0.25rem;
-  font-size: 0.73rem;
-  font-weight: 600;
-  text-align: center;
-  white-space: nowrap;
-}
-.persea-unified-view-popover .persea-unified-size {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  align-items: center;
-  width: auto;
-  min-width: 0;
-  gap: 0.3rem;
-  padding-block: 0.4rem 0;
-  padding-inline-start: 0.45rem;
-  /* Visual separation from local Text size: top divider plus subtle amber
-     accent bar signaling session-wide tmux mutation. */
-  border-block-start: 1px solid color-mix(in srgb, var(--persea-chrome-fg, #f3f4f6) 28%, transparent);
-  border-inline-start: 2px solid color-mix(in srgb, #f59e0b 65%, transparent);
-}
-.persea-unified-terminal[data-theme="rose-pine-dawn"] .persea-unified-view-popover .persea-unified-size {
-  border-inline-start-color: color-mix(in srgb, #b45309 65%, transparent);
-}
-/* two rows, read top-down. First the fit-to-view actions, then
-   the explicit form with both numbers side by side and one Apply. Every
-   action stays under the 132px coarse / 120px fine ceiling. */
-.persea-unified-view-popover .persea-unified-size label { min-width: 0; }
-.persea-unified-view-popover .persea-unified-size__actions {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 8.25rem));
-  gap: 0.35rem;
-  min-width: 0;
-}
-/* One flex row: each label is a real box (caption + input) so the card's
-   containment probes can measure it; Apply closes the row. */
-.persea-unified-view-popover .persea-unified-size__form {
-  display: flex;
-  flex-wrap: nowrap;
-  align-items: center;
-  gap: 0.35rem;
-  min-width: 0;
-}
-.persea-unified-view-popover .persea-unified-size__form label {
-  display: inline-flex;
-  align-items: center;
-  gap: 0.3rem;
-  flex: 0 0 auto;
-  min-width: 0;
-}
-/* three digits wide, 16px text (the iOS focus-zoom floor),
-   40px tall on a fine pointer and the 44px touch law on a coarse one. */
-.persea-unified-view-popover .persea-unified-size__form input { flex: 0 0 3.4rem; }
-.persea-unified-view-popover .persea-unified-size__caption {
-  white-space: nowrap;
-  font-size: 0.8125rem;
-}
-.persea-unified-view-popover .persea-unified-size input {
+.persea-unified-size input {
   box-sizing: border-box;
-  inline-size: 3.4rem;
+  flex: 0 0 auto;
   width: 3.4rem;
-  min-width: 0;
-  padding: 0.2rem 0.4rem;
+  height: 100%;
+  padding: 0 0.5rem 0 0;
+  border: 0;
+  outline: 0;
+  background: none;
+  color: var(--persea-chrome-fg, #f3f4f6);
+  /* 16px is the iOS focus-zoom floor. */
+  font: 16px/1.2 ui-monospace, monospace;
   text-align: end;
 }
-.persea-unified-view-popover .persea-unified-size button {
-  min-width: 2.75rem;
-  min-height: 2.75rem;
-  height: 2.75rem;
-  width: auto;
-  max-width: 7.5rem;
-  padding: 0.2rem 0.5rem;
-  font-size: 0.75rem;
-  font-variant-numeric: tabular-nums;
-  white-space: nowrap;
-}
-.persea-unified-view-popover .persea-unified-size__actions button {
-  width: 100%;
-  max-width: 8.25rem;
-}
-.persea-unified-view-popover .persea-unified-size__form button { flex: 0 0 auto; }
-.persea-unified-view-popover .persea-unified-size__reason {
-  grid-column: 1 / -1;
+.persea-unified-size input:disabled { opacity: 0.65; }
+.persea-unified-size__reason {
   margin: 0;
-  min-height: 1.25rem;
   color: var(--persea-chrome-muted-fg, #c5d5ec);
-  font: 0.75rem/1.35 system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  font-size: 0.75rem;
+  line-height: 1.35;
 }
-.persea-unified-view-popover .persea-unified-size__reason[hidden] { display: none; }
-.persea-unified-view-popover__appearance {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  align-items: center;
-  gap: 0.35rem;
+.persea-unified-size__reason[hidden] { display: none; }
+@media (pointer: coarse) {
+  .persea-unified-view-popover {
+    --view-control: 44px;
+    gap: 0.4rem;
+    padding: 0.4rem 0.45rem 0.45rem;
+  }
+  .persea-unified-size { padding-block-start: 0.4rem; }
 }
-.persea-unified-view-popover .persea-unified-preference {
-  display: grid;
-  grid-template-columns: auto minmax(0, 1fr);
-  align-items: center;
-  gap: 0.3rem;
-  min-width: 0;
-}
-.persea-unified-view-popover .persea-unified-preference__label {
-  white-space: nowrap;
-}
-.persea-unified-view-popover .persea-unified-preference select {
-  justify-self: stretch;
-  width: 100%;
-  max-width: none;
-  min-width: 0;
-  min-height: 2rem;
-  height: 2rem;
-}
-.persea-unified-preference-status--view {
-  grid-column: 1 / -1;
-  max-width: none;
-  margin: 0;
+/* Too narrow for three columns: the ending action takes its own row. */
+@container persea-view (max-width: 17.5rem) {
+  .persea-unified-text-fit,
+  .persea-unified-size__actions,
+  .persea-unified-size__form { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .persea-unified-view-popover__zoom { grid-template-columns: 2.75rem minmax(0, 1fr) 2.75rem; }
+  .persea-unified-view-popover__font-reset,
+  .persea-unified-size__primary { grid-column: 1 / -1; }
 }
 
 @media (pointer: fine), (pointer: none) {
@@ -334,16 +238,6 @@
     min-height: 24px;
     height: 24px;
     padding: 0.08rem 0.42rem;
-  }
-  .ws-cell .ws-cell__mount .persea-unified-toolbar .persea-unified-view-popover button {
-    min-height: 2rem;
-    height: 2rem;
-    padding: 0.15rem 0.35rem;
-  }
-  .ws-cell .ws-cell__mount .persea-unified-toolbar .persea-unified-view-popover .persea-unified-size button {
-    min-height: 2.5rem;
-    height: 2.5rem;
-    padding: 0.2rem 0.5rem;
   }
 }
 
@@ -382,43 +276,11 @@
     min-height: 44px;
     font-variant-numeric: tabular-nums;
   }
-  .persea-unified-view-popover__zoom button,
-  .persea-unified-text-fit__btn,
-  .persea-unified-view-popover__font-reset,
-  .persea-unified-view-popover .persea-unified-size input,
-  .persea-unified-view-popover .persea-unified-size button,
-  .persea-unified-view-popover .persea-unified-preference select { min-height: 44px; }
-  .persea-unified-view-popover__zoom button,
-  .persea-unified-text-fit__btn,
-  .persea-unified-view-popover__font-reset,
-  .persea-unified-view-popover .persea-unified-size input,
-  .persea-unified-view-popover .persea-unified-size button,
-  .persea-unified-view-popover .persea-unified-preference select { height: 44px; }
-  .persea-unified-view-popover__zoom {
-    grid-template-columns: 44px minmax(0, 1fr) 44px;
-  }
-  .persea-unified-view-popover__zoom button,
-  .persea-unified-text-fit__btn,
-  .persea-unified-view-popover__font-reset,
-  .persea-unified-view-popover .persea-unified-size button { min-width: 44px; }
-  .persea-unified-view-popover {
-    gap: 0.35rem;
-    padding: 0.4rem 0.45rem;
-    max-height: min(18.75rem, calc(100vh - 1rem));
-  }
-  .persea-unified-view-popover__text,
-  .persea-unified-view-popover .persea-unified-size {
-    gap: 0.25rem;
-  }
-  .persea-unified-view-popover .persea-unified-size {
-    padding-block-start: 0.3rem;
-  }
 }
 
 @media (pointer: coarse) and (max-width: 719px) {
   .persea-unified-toolbar,
   .persea-unified-toolbar__controls { gap: 4px; }
-  .persea-unified-view-popover .persea-unified-size input { inline-size: 4rem; }
 }
 
 /* A workspace folds the real toolbar into the pane header. Keep its opened
@@ -435,6 +297,12 @@
 }
 .ws-cell .persea-unified-view-popover {
   width: min(22rem, calc(100% - 1rem), calc(100vw - 1rem));
+}
+@media (pointer: fine), (pointer: none) {
+  .ws-cell .persea-unified-view-popover {
+    right: calc(0.35rem - var(--ws-pane-trail));
+    width: min(22rem, calc(100% + var(--ws-pane-lead) + var(--ws-pane-trail) - 0.7rem));
+  }
 }
 .ws-cell:has(.persea-unified-view-popover:not([hidden])) .persea-unified-toolbar,
 .ws-cell:has(.persea-unified-identity__details:not([hidden])) .persea-unified-toolbar {

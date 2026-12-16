@@ -533,8 +533,8 @@ async function main() {
           && geometry.measures.inputs[0].box.right <= geometry.measures.inputs[1].box.left
           && geometry.measures.inputs[1].box.right <= geometry.measures.apply.box.left,
         `${shape.name}: Columns, Rows and Apply are not one aligned row: ${JSON.stringify(geometry.measures)}`);
-        assert(geometry.measures.captions.join(",") === "Cols,Rows"
-          && geometry.measures.inputs.map((input) => input.name).join(",") === "Columns,Rows"
+        assert(geometry.measures.captions.join(",") === "Rows,Cols"
+          && geometry.measures.inputs.map((input) => input.name).join(",") === "Rows,Columns"
           && geometry.measures.apply.text === "Apply",
         `${shape.name}: geometry form does not read Columns, Rows, Apply: ${JSON.stringify(geometry.measures)}`);
         assert(geometry.measures.actions.length === 2

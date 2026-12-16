@@ -90,6 +90,22 @@ async function main() {
     const current = await snapshot();
     return current.attachments[current.attachments.length - 1];
   };
+  // Keys go to whatever has the focus, exactly as an operator's would.
+  const typeNatural = async (tab, text) => {
+    for (const character of text) {
+      const isEnter = character === "\r";
+      await tab.cdp.send("Input.dispatchKeyEvent", {
+        type: "keyDown",
+        text: character,
+        key: isEnter ? "Enter" : character,
+        unmodifiedText: character,
+      });
+      await tab.cdp.send("Input.dispatchKeyEvent", {
+        type: "keyUp",
+        key: isEnter ? "Enter" : character,
+      });
+    }
+  };
   const firstInputIndex = (frames) => frames.findIndex((frame) => frame.startsWith("INPUT:"));
 
   const debugPort = await freePort();
@@ -181,10 +197,24 @@ async function main() {
     if (!r1Live.state) {
       fail("input-before-control", "after the control grant the page did not reach live control", { evidence: evidence.r1, state: r1Live.last });
     } else {
+      // The early "k" was dropped, so typing stays paused until the operator
+      // resumes it: the rest of a half-lost command must not reach the shell.
+      const resumeRect = `(() => { const b = document.querySelector(".persea-unified-paused:not([hidden]) .persea-unified-paused__resume"); if (!b) return null; const r = b.getBoundingClientRect(); return r.width > 0 ? { x: r.x + r.width / 2, y: r.y + r.height / 2 } : null; })()`;
+      const printable = (inputs) => inputs.filter((input) => !/^\x1b\[[IO]$/.test(input));
       await tabA.type("j");
       await delay(150);
       r1Attachment = await lastAttachment();
-      if (!r1Attachment.inputs.includes("j")) fail("input-before-control", "typed input after the grant was not delivered", r1Attachment);
+      const resumePoint = await tabA.evaluate(resumeRect);
+      if (printable(r1Attachment.inputs).length > 0 || !resumePoint) {
+        fail("input-before-control", "a keystroke dropped before the grant did not pause typing", { resumePoint, inputs: r1Attachment.inputs });
+      } else {
+        await tabA.trustedClick(resumePoint);
+        for (let attempt = 0; attempt < 40 && await tabA.evaluate(resumeRect); attempt += 1) await delay(50);
+        await tabA.type("j");
+        await delay(150);
+        r1Attachment = await lastAttachment();
+        if (printable(r1Attachment.inputs).join("") !== "j") fail("input-before-control", "typed input after Resume typing was not delivered exactly once", r1Attachment);
+      }
     }
 
     // --- consumed-handle-reopen consumed handle, fresh document (tab restored / URL reopened) ------
@@ -601,7 +631,9 @@ async function main() {
       assert(r13Live.state, `R13 precondition: fresh open did not reach live control: ${JSON.stringify(r13Live.last)}`);
 
       // (a) HTTP response is ambiguous while the original socket stays open:
-      //     input stays sealed while uncertain, bounded watchdog recovers, and typing resumes!
+      //     input stays sealed while uncertain, dropping "q" pauses typing so follow-up
+      //     keystrokes cannot form a truncated command, bounded watchdog recovers, and
+      //     Resume typing restores delivery.
       await control({ dropRefitHttp: "no_refit" });
       const beforeR13a = await snapshot();
       await triggerWidthRefit(100);
@@ -616,9 +648,21 @@ async function main() {
       }, 6_000);
       assert(r13aReattached.ok, `R13a: uncertain width refit did not auto-recover within deadline: ${JSON.stringify(r13aReattached.snap.counters)}`);
       await tabA.waitUntil(isLive, 4_000);
+      const r13aResumeRect = `(() => { const b = document.querySelector(".persea-unified-paused:not([hidden]) .persea-unified-paused__resume"); if (!b) return null; const r = b.getBoundingClientRect(); return r.width > 0 ? { x: r.x + r.width / 2, y: r.y + r.height / 2 } : null; })()`;
       await tabA.evaluate(`document.querySelector(".xterm-helper-textarea")?.focus({ preventScroll: true })`);
       await tabA.type("z");
       await delay(150);
+      const pausedR13a = await snapshot();
+      const pausedInputsR13a = (pausedR13a.attachments[pausedR13a.attachments.length - 1]?.inputs ?? []).filter((input) => !/^\x1b\[[IO]$/.test(input));
+      const r13aResumePoint = await tabA.evaluate(r13aResumeRect);
+      if (pausedInputsR13a.includes("z") || !r13aResumePoint) {
+        fail("uncertain-refit-pause", "dropping input during uncertain refit did not hold typing paused until Resume", { pausedInputsR13a, r13aResumePoint });
+      } else {
+        await tabA.trustedClick(r13aResumePoint);
+        for (let attempt = 0; attempt < 40 && await tabA.evaluate(r13aResumeRect); attempt += 1) await delay(50);
+        await tabA.type("z");
+        await delay(150);
+      }
       const afterR13a = await snapshot();
       const r13aNew = afterR13a.attachments[afterR13a.attachments.length - 1];
       evidence.r13a = {
@@ -628,7 +672,7 @@ async function main() {
         oldInputs: afterR13a.attachments[beforeR13a.attachments.length - 1]?.inputs ?? [],
       };
       if (evidence.r13a.oldInputs.includes("q")) fail("uncertain-refit-seal", "input typed during uncertain refit leaked to ambiguous socket", evidence.r13a);
-      if (!evidence.r13a.newInputs.includes("z")) fail("uncertain-refit-recover", "typing remained permanently disabled after uncertain refit recovery", evidence.r13a);
+      if (!evidence.r13a.newInputs.includes("z")) fail("uncertain-refit-recover", "typing remained permanently disabled after uncertain refit recovery and Resume", evidence.r13a);
 
       // (b) HTTP response is ambiguous AFTER broker already closed with generation_refit and rotated source:
       //     successor PREPARE with new source must be accepted without ACTIVE_TUPLE_MISMATCH!
@@ -650,6 +694,44 @@ async function main() {
       await delay(150);
       const r13bLast = await lastAttachment();
       if (!r13bLast.inputs.includes("k")) fail("uncertain-refit-successor-input", "input after uncertain refit successor did not deliver", { inputs: r13bLast.inputs });
+
+      // (c) Width refit with NATURAL focus (no manual .focus() on xterm):
+      //     Apply closes View popover and leaves focus on <body> while the
+      //     predecessor still holds CONTROL. Typing "ab" before successor
+      //     attaches must pause typing so post-CONTROL "cd\r" never executes.
+      await control({ dropRefitHttp: "no_refit" });
+      const beforeR13c = await snapshot();
+      await triggerWidthRefit(104);
+      const refitSentC = await waitSnapshotUntil((s) => s.counters.refits > beforeR13c.counters.refits, 3_000);
+      assert(refitSentC.ok, "R13c: width refit HTTP request was not issued");
+      await delay(80);
+      const focusAfterApply = await tabA.evaluate(`document.activeElement?.tagName ?? ""`);
+      assert(focusAfterApply === "BODY", `R13c precondition: expected natural BODY focus after Apply, got ${focusAfterApply}`);
+      await typeNatural(tabA, "ab");
+      const r13cReattached = await waitSnapshotUntil((s) => {
+        const latest = s.attachments[s.attachments.length - 1];
+        return s.attachments.length > beforeR13c.attachments.length && latest?.live && latest?.mode === "CONTROL";
+      }, 6_000);
+      assert(r13cReattached.ok, `R13c: natural-focus width refit did not recover: ${JSON.stringify(r13cReattached.snap.counters)}`);
+      await tabA.waitUntil(isLive, 4_000);
+      await typeNatural(tabA, "cd\r");
+      await delay(150);
+      const r13cResumeRect = `(() => { const b = document.querySelector(".persea-unified-paused:not([hidden]) .persea-unified-paused__resume"); if (!b) return null; const r = b.getBoundingClientRect(); return r.width > 0 ? { x: r.x + r.width / 2, y: r.y + r.height / 2 } : null; })()`;
+      const r13cResumePoint = await tabA.evaluate(r13cResumeRect);
+      const r13cSnap = await snapshot();
+      const r13cOldInputs = (r13cSnap.attachments[beforeR13c.attachments.length - 1]?.inputs ?? []).filter((input) => !/^\x1b\[[IO]$/.test(input));
+      const r13cNewInputs = (r13cSnap.attachments[r13cSnap.attachments.length - 1]?.inputs ?? []).filter((input) => !/^\x1b\[[IO]$/.test(input));
+      evidence.r13c = { focusAfterApply, r13cResumePoint, r13cOldInputs, r13cNewInputs };
+      if (!r13cResumePoint || r13cNewInputs.length > 0 || r13cOldInputs.includes("a")) {
+        fail("width-refit-natural-focus", "typing on <body> after Apply during width refit did not pause typing before successor CONTROL", evidence.r13c);
+      } else {
+        await tabA.trustedClick(r13cResumePoint);
+        for (let attempt = 0; attempt < 40 && await tabA.evaluate(r13cResumeRect); attempt += 1) await delay(50);
+        await typeNatural(tabA, "ok");
+        await delay(150);
+        const r13cFinal = (await lastAttachment()).inputs.filter((input) => !/^\x1b\[[IO]$/.test(input)).join("");
+        if (r13cFinal !== "ok") fail("width-refit-natural-focus-resume", "input after Resume typing did not deliver cleanly", { r13cFinal });
+      }
     }
 
     // --- R14: P1-2 generation_recovering auto-recovers while generation_failed stays terminal ---
@@ -714,6 +796,226 @@ async function main() {
       const foreignAfter = afterR15Claim.attachments.find((a) => a.handlePurpose === "foreign-control");
       if (!r15Claimed.state || foreignAfter?.closeReason !== "control_displaced") {
         fail("explicit-takeover-after-refusal", "explicit Take control after passive reclaim refusal did not claim lease", { claimed: Boolean(r15Claimed.state), foreignAfter });
+      }
+    }
+
+    // --- R16: Standalone initial mount with slow font loading captures early <body> typing ---
+    {
+      await control({ reset: true, holdFontsMs: 1_100 });
+      await tabA.cdp.send("Network.clearBrowserCache");
+      const r16Handle = await freshControlHandle();
+      const beforeR16 = await snapshot();
+      await tabA.cdp.send("Page.navigate", { url: "about:blank" });
+      await delay(80);
+      await tabA.cdp.send("Page.navigate", { url: unifiedURL(r16Handle) });
+      // Wait until mountUnifiedTerminal() has actually started (/api/preferences
+      // requested) while fonts are still held so .persea-unified-terminal has NOT
+      // mounted yet.
+      let readyBeforeMount = false;
+      for (let attempt = 0; attempt < 80; attempt += 1) {
+        const snapNow = await snapshot();
+        if (snapNow.counters.preferencesGet > beforeR16.counters.preferencesGet) {
+          readyBeforeMount = true;
+          break;
+        }
+        await delay(20);
+      }
+      assert(readyBeforeMount, "R16 precondition: mountUnifiedTerminal never started preferences fetch");
+      const stillUnmountedBeforeType = await tabA.evaluate(`!document.querySelector(".persea-unified-terminal")`);
+      assert(stillUnmountedBeforeType, "R16 precondition: terminal mounted before typing started");
+      await typeNatural(tabA, "ab");
+      const r16Live = await tabA.waitUntil(isLive, 8_000);
+      assert(r16Live.state, `R16: standalone terminal did not reach live control after delayed fonts: ${JSON.stringify(r16Live.last)}`);
+      await typeNatural(tabA, "cd\r");
+      await delay(150);
+      const r16ResumeRect = `(() => { const b = document.querySelector(".persea-unified-paused:not([hidden]) .persea-unified-paused__resume"); if (!b) return null; const r = b.getBoundingClientRect(); return r.width > 0 ? { x: r.x + r.width / 2, y: r.y + r.height / 2 } : null; })()`;
+      const r16ResumePoint = await tabA.evaluate(r16ResumeRect);
+      const r16Inputs = (await lastAttachment()).inputs.filter((input) => !/^\x1b\[[IO]$/.test(input));
+      evidence.r16 = { stillUnmountedBeforeType, r16ResumePoint, r16Inputs };
+      if (!r16ResumePoint || r16Inputs.length > 0) {
+        fail("standalone-premount-early-typing", "keystrokes typed during delayed font/preference startup did not pause typing before CONTROL", evidence.r16);
+      } else {
+        await tabA.trustedClick(r16ResumePoint);
+        for (let attempt = 0; attempt < 40 && await tabA.evaluate(r16ResumeRect); attempt += 1) await delay(50);
+        await typeNatural(tabA, "ok");
+        await delay(150);
+        const r16After = (await lastAttachment()).inputs.filter((input) => !/^\x1b\[[IO]$/.test(input)).join("");
+        if (r16After !== "ok") fail("standalone-premount-early-typing-resume", "input after Resume typing did not deliver cleanly", { r16After });
+      }
+    }
+
+    // --- R17: a key typed while any route to Control still waits for the server
+    // is lost, so typing pauses; a key held down since the page was opened is not typing ---
+    {
+      const adoptURL = (mode) => `${origin}/terminal?engine=unified-dev#${new URLSearchParams({
+        engine: "unified-dev", adopt: "1", ...(mode === "observe" ? { mode } : {}), history: "1000", name: "alpha", draft_scope: fixture.draftScope,
+      }).toString()}`;
+      const visiblePoint = (selector, text = "") => `(() => {
+        const node = [...document.querySelectorAll(${JSON.stringify(selector)})].find((item) => item.getClientRects().length > 0 && item.textContent.includes(${JSON.stringify(text)}));
+        if (!node) return null;
+        const r = node.getBoundingClientRect();
+        return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
+      })()`;
+      const resume = visiblePoint(".persea-unified-paused__resume");
+      const waitPoint = async (expression) => {
+        for (let attempt = 0; attempt < 120; attempt += 1) {
+          const point = await tabA.evaluate(expression);
+          if (point) return point;
+          await delay(25);
+        }
+        return null;
+      };
+      const open = async (url) => {
+        await tabA.cdp.send("Page.navigate", { url: "about:blank" });
+        await delay(80);
+        await tabA.cdp.send("Page.navigate", { url });
+      };
+      const routes = {
+        adopt_link: async () => {
+          await control({ reset: true, holdInventoryMs: 900 });
+          await open(adoptURL("control"));
+          assert(await waitPoint(visiblePoint(".adopt-launch")), "R17: the session check never showed");
+        },
+        read_only_take_control: async () => {
+          await control({ reset: true });
+          await open(adoptURL("observe"));
+          const take = await waitPoint(visiblePoint("a", "Take control"));
+          assert(take, "R17: the read-only page offered no Take control");
+          await delay(300);
+          await control({ holdInventoryMs: 600 });
+          await tabA.trustedClick(take);
+        },
+        read_only_take_control_inventory_fallback: async () => {
+          await control({ reset: true });
+          await open(adoptURL("observe"));
+          const take = await waitPoint(visiblePoint("a", "Take control"));
+          assert(take, "R17: the read-only page offered no Take control for fallback");
+          await delay(300);
+          await control({ holdInventoryMs: 500, recoveringInventoryOnce: true });
+          await tabA.trustedClick(take);
+        },
+        failure_card_take_control: async () => {
+          await control({ reset: true });
+          await open(unifiedURL(await freshControlHandle()));
+          assert((await tabA.waitUntil(isLive)).state, "R17: the terminal never went live");
+          await control({ closeLive: "browser_liveness", holdLeaseA: true });
+          const card = await tabA.waitUntil((state) => hasNotice(state) && Boolean(state.takePoint), 8_000);
+          assert(card.state, "R17: the failure card offered no Take control");
+          await control({ holdTakeoverMs: 600 });
+          await tabA.trustedClick(card.state.takePoint);
+        },
+        failure_card_take_control_xterm_click: async () => {
+          await control({ reset: true });
+          await open(unifiedURL(await freshControlHandle()));
+          assert((await tabA.waitUntil(isLive)).state, "R17: the terminal never went live");
+          await control({ closeLive: "browser_liveness", holdLeaseA: true });
+          const card = await tabA.waitUntil((state) => hasNotice(state) && Boolean(state.takePoint), 8_000);
+          assert(card.state, "R17: the failure card offered no Take control");
+          await control({ holdTakeoverMs: 600 });
+          await tabA.trustedClick(card.state.takePoint);
+          // Clicking xterm during the in-flight takeover focuses .xterm-helper-textarea;
+          // typing into xterm directly must still pause typing before Control arrives.
+          const xtermPt = await tabA.evaluate(`(() => {
+            const el = document.querySelector(".persea-unified-xterm");
+            if (!el) return null;
+            const r = el.getBoundingClientRect();
+            return { x: r.x + r.width / 2, y: r.y + r.height - 20 };
+          })()`);
+          assert(xtermPt, "R17: missing xterm target for takeover click");
+          await tabA.trustedClick(xtermPt);
+        },
+      };
+      const humanInput = async () => (await snapshot()).attachments.flatMap((a) => a.inputs).filter((input) => !/^\x1b\[[IO]$/.test(input)).join("");
+      evidence.r17 = {};
+      for (const [route, start] of Object.entries(routes)) {
+        await start();
+        await typeNatural(tabA, "ab");
+        const live = await tabA.waitUntil((state) => isLive(state) && state.phase === "live", 8_000);
+        assert(live.state, `R17 ${route}: did not reach live control: ${JSON.stringify(live.last)}`);
+        for (let attempt = 0; attempt < 80 && (await lastAttachment()).mode !== "CONTROL"; attempt += 1) await delay(25);
+        await delay(100);
+        await typeNatural(tabA, "cd\r");
+        await delay(150);
+        const point = await tabA.evaluate(resume);
+        evidence.r17[route] = { paused: Boolean(point), inputs: await humanInput() };
+        if (!point || evidence.r17[route].inputs !== "") {
+          fail(`early-typing-${route}`, "the rest of a command reached the shell without its beginning", evidence.r17[route]);
+          continue;
+        }
+        await tabA.trustedClick(point);
+        for (let attempt = 0; attempt < 40 && await tabA.evaluate(resume); attempt += 1) await delay(50);
+        await typeNatural(tabA, "ok");
+        await delay(150);
+        if (await humanInput() !== "ok") fail(`early-typing-${route}-resume`, "input after Resume typing was not delivered", { inputs: await humanInput() });
+      }
+      const heldKeyRoutes = {
+        adopt_link: routes.adopt_link,
+        direct_link: async () => {
+          await control({ reset: true, holdPrepareMs: 700 });
+          await open(unifiedURL(await freshControlHandle()));
+          assert(await waitPoint(visiblePoint(".persea-unified-terminal")), "R17: the terminal never mounted");
+        },
+      };
+      for (const [route, start] of Object.entries(heldKeyRoutes)) {
+        await start();
+        for (let repeat = 0; repeat < 4; repeat += 1) {
+          await tabA.cdp.send("Input.dispatchKeyEvent", { type: "keyDown", key: "Enter", code: "Enter", text: "\r", unmodifiedText: "\r", autoRepeat: true });
+          await delay(30);
+        }
+        await tabA.cdp.send("Input.dispatchKeyEvent", { type: "keyUp", key: "Enter", code: "Enter" });
+        assert((await tabA.waitUntil((state) => isLive(state) && state.phase === "live", 8_000)).state, `R17 ${route}: the held-key open never went live`);
+        await delay(150);
+        const paused = Boolean(await tabA.evaluate(resume));
+        evidence.r17[`${route}_held_key_paused`] = paused;
+        if (paused) fail(`early-typing-held-key-${route}`, "a key held down since before the page opened paused typing", evidence.r17);
+      }
+    }
+
+    // --- R18: Abandoned asynchronous terminal mount on Back navigation never acquires Control ---
+    {
+      await control({ reset: true });
+      await tabA.cdp.send("Network.clearBrowserCache");
+      await tabA.cdp.send("Page.navigate", { url: "about:blank" });
+      await delay(80);
+      await tabA.navigate(`${origin}/terminal?engine=unified-dev`);
+      let dashReady = false;
+      for (let attempt = 0; attempt < 80; attempt += 1) {
+        if (await tabA.evaluate(`document.querySelector(".dashboard") !== null`)) { dashReady = true; break; }
+        await delay(25);
+      }
+      assert(dashReady, "R18 precondition: Dashboard did not mount at /terminal?engine=unified-dev");
+      await control({ holdFontsMs: 1_000 });
+      const r18Handle = await freshControlHandle();
+      const beforeR18 = await snapshot();
+      const targetHash = new URLSearchParams({
+        handle: r18Handle, mode: "control", history: "1000", name: "alpha", draft_scope: fixture.draftScope, engine: "unified-dev",
+      }).toString();
+      await tabA.evaluate(`location.hash = ${JSON.stringify(targetHash)}`);
+      let mountStarted = false;
+      for (let attempt = 0; attempt < 80; attempt += 1) {
+        if ((await snapshot()).counters.preferencesGet > beforeR18.counters.preferencesGet) { mountStarted = true; break; }
+        await delay(20);
+      }
+      assert(mountStarted, "R18 precondition: in-flight mountUnifiedTerminal did not start");
+      const unmountedBeforeBack = await tabA.evaluate(`document.querySelector(".persea-unified-terminal") === null`);
+      assert(unmountedBeforeBack, "R18 precondition: terminal mounted before Back navigation");
+      await tabA.evaluate(`history.back()`);
+      let returnedToDash = false;
+      for (let attempt = 0; attempt < 80; attempt += 1) {
+        if (await tabA.evaluate(`document.querySelector(".dashboard") !== null`)) { returnedToDash = true; break; }
+        await delay(25);
+      }
+      assert(returnedToDash, "R18: Back navigation did not return to Dashboard");
+      await delay(1_300);
+      const afterR18 = await snapshot();
+      const stillDashboard = await tabA.evaluate(`document.querySelector(".dashboard") !== null && document.querySelector(".persea-unified-terminal") === null`);
+      evidence.r18 = {
+        stillDashboard,
+        websocketsDelta: afterR18.counters.websockets - beforeR18.counters.websockets,
+        attachmentsDelta: afterR18.attachments.length - beforeR18.attachments.length,
+      };
+      if (!stillDashboard || evidence.r18.websocketsDelta !== 0 || evidence.r18.attachmentsDelta !== 0) {
+        fail("abandoned-async-mount-back-navigation", "abandoned async mount after Back navigation opened a WebSocket or replaced the active route", evidence.r18);
       }
     }
 

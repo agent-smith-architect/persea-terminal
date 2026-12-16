@@ -178,6 +178,9 @@ export type UnifiedPaneObserver = Readonly<{
   // Every decoded server frame the transport handed to the page, with the
   // page's verdict.
   frame?(generation: number, frame: Readonly<{ type: string; kind?: string; columns?: number; rows?: number; mode?: string; reason?: string }>, verdict: "ENQUEUED" | "STALE" | "CLOSED"): void;
+  // Fired once MODE(CONTROL/OBSERVE) has actually taken effect on the page
+  // after queued backlog writes and flow acknowledgements have drained.
+  modeApplied?(generation: number, mode: "control" | "observe"): void;
   transportClosed?(generation: number, reason: string): void;
   reconnectStatus?(status: ReconnectStatus): void;
   operationalRefusal?(generation: number, code: string): void;
@@ -587,6 +590,9 @@ export class UnifiedPaneController {
         this.lastControlHandleIdentity = null;
         if (this.currentIdentity.session) this.host.onSessionCommitted?.(this.currentIdentity.session);
       },
+      onModeApplied: (mode, generation) => {
+        try { this.host.observer?.modeApplied?.(generation, mode); } catch { /* observation has no product authority */ }
+      },
       ...(options.claimFocusOnCommit ? { claimFocusOnCommit: options.claimFocusOnCommit } : {}),
       ...(options.snippets ? { snippets: options.snippets } : {}),
       ...(options.preferences ? { preferences: options.preferences } : {}),
@@ -819,6 +825,21 @@ export class UnifiedPaneController {
   requestControlTakeover(): void {
     if (this.disposed) return;
     this.page.requestControlTakeover();
+  }
+
+  // True while the pane is gating human input (awaiting admission/CONTROL, or
+  // sealing input across an active resize or width refit).
+  isInputGated(): boolean {
+    return !this.disposed && this.page.isInputGated();
+  }
+
+  // Records that the operator typed into a pending host surface (such as a
+  // connecting, waking, or reconnecting cell header, or <body> during a refit)
+  // before input can safely be delivered, latching the typing-paused safety gate
+  // so later tail keystrokes cannot run truncated.
+  notePendingHumanInputDropped(): void {
+    if (this.disposed) return;
+    this.page.notePendingHumanInputDropped();
   }
 
   // Ends the pane: detaches its transport and disposes its page (xterm).

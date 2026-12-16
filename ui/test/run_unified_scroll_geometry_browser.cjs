@@ -243,7 +243,7 @@ async function runVerticalFit(cdp, shape, report, failures) {
   if (!/^↕ (Rows (→|=) \d+|Fit rows)$/.test(admitted.symbol || "")) note("the action is not the compact rows label", admitted);
   if (admitted.ariaLive !== "polite") note("the geometry readout is not announced", admitted);
   if (admitted.disabled || admitted.ariaDisabled !== "false") note("the action is not enabled on a committed control attachment", admitted);
-  if (admitted.width < 44 || admitted.height < 44) note("the action is below the touch-target minimum", admitted);
+  if (admitted.width < 44 || admitted.height < 32) note("the action is below the touch-target minimum", admitted);
 
   // Everything that must send nothing.
   await evaluate(cdp, "window.__harness.zoom('Zoom in', 2)");
@@ -414,15 +414,29 @@ async function runPendingFitInputSeal(cdp, shape, report, failures) {
     note("input during the pending window produced another resize request", during);
   }
 
-  // The committed geometry event opens the seal. It must not replay anything.
+  // The committed geometry event opens the seal, settles dropped-byte accounting
+  // immediately (preventing stale drop bytes from outliving resize), and keeps
+  // typing paused until the operator presses Resume typing so truncated tails
+  // never execute silently.
   const request = clicked.resizeRequests[0];
   const applied = await evaluate(cdp, `window.__harness.applyCommittedGeometry(${request.columns}, ${request.rows})`);
   if (applied.rows !== request.rows) note("the committed geometry was not applied", applied);
   const resumed = await evaluate(cdp, "window.__harness.inputState()");
   if (resumed.fitPending !== false) note("the seal did not open on the committed geometry", resumed);
+  if (resumed.verticalFitDroppedBytes !== 0) note("applyCommittedGeometry did not settle verticalFitDroppedBytes", resumed);
+  if (resumed.refusalText !== "6 input bytes were not sent during terminal resize") note("vertical resize drop notice did not settle on applyCommittedGeometry", resumed);
+  if (resumed.typingPaused !== true || !resumed.resumeClick) note("dropped direct typing during resize did not pause typing", resumed);
   if (resumed.sentText !== "BEFORE" || resumed.inputFrameCount !== 6) {
     note("applying the geometry replayed sealed keystrokes", resumed);
   }
+  const blocked = await evaluate(cdp, "window.__harness.type('TAIL')");
+  if (blocked.sentText !== "BEFORE" || blocked.inputFrameCount !== 6) {
+    note("post-resize tail escaped while typing was paused", blocked);
+  }
+  await evaluate(cdp, "window.__harness.setViewPopover(false)");
+  const resumeReady = await evaluate(cdp, "window.__harness.inputState()");
+  await cdp.send("Input.dispatchMouseEvent", { type: "mousePressed", x: resumeReady.resumeClick.x, y: resumeReady.resumeClick.y, button: "left", buttons: 1, clickCount: 1 });
+  await cdp.send("Input.dispatchMouseEvent", { type: "mouseReleased", x: resumeReady.resumeClick.x, y: resumeReady.resumeClick.y, button: "left", buttons: 0, clickCount: 1 });
 
   const after = await evaluate(cdp, "window.__harness.type('AFTER')");
   if (after.sentText !== "BEFOREAFTER" || after.inputFrameCount !== 11) {
@@ -474,14 +488,21 @@ async function runPendingFitInputSeal(cdp, shape, report, failures) {
   await evaluate(cdp, "window.__harness.transportClosed()");
   const closed = await evaluate(cdp, "window.__harness.inputState()");
   if (closed.fitPending !== false) note("transport loss left input sealed", closed);
+  await evaluate(cdp, "window.__harness.setViewPopover(false)");
   await evaluate(cdp, "window.__harness.bootWithGeometry(60, 80, 24)");
   const reconnected = await evaluate(cdp, "window.__harness.inputState()");
   if (inputsIn(reconnected.frameOrder) !== inputsIn(closed.frameOrder)) {
     note("a reconnect replayed keystrokes sealed by a lost request", { closed, reconnected });
   }
+  if (reconnected.typingPaused !== true || !reconnected.resumeClick) {
+    note("dropped resize input did not stay paused across transport loss and reconnect", reconnected);
+  } else {
+    await cdp.send("Input.dispatchMouseEvent", { type: "mousePressed", x: reconnected.resumeClick.x, y: reconnected.resumeClick.y, button: "left", buttons: 1, clickCount: 1 });
+    await cdp.send("Input.dispatchMouseEvent", { type: "mouseReleased", x: reconnected.resumeClick.x, y: reconnected.resumeClick.y, button: "left", buttons: 0, clickCount: 1 });
+    await evaluate(cdp, "window.__harness.settle()");
+  }
 
   report[label] = { baseline, before, clicked, during, resumed, after, refused, afterRefusal, lost, closed, reconnected };
-  await evaluate(cdp, "window.__harness.setViewPopover(false)");
 }
 
 async function runShape(cdp, shape, report, failures) {

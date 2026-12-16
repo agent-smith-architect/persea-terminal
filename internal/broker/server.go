@@ -117,17 +117,20 @@ func (s *Server) fileStageDeadline() time.Duration {
 	return FileStageTimeout
 }
 
+var errUnifiedWriterClosed = fmt.Errorf("unified writer closed: %w", terminal.ErrClosed)
+
 type unifiedAttachmentFrameWriter struct {
-	mu         sync.Mutex
-	downstream *attachmentFrameWriter
-	provider   *UnifiedDevPaneEffects
-	session    string
+	mu               sync.Mutex
+	downstream       *attachmentFrameWriter
+	provider         *UnifiedDevPaneEffects
+	session          string
 	epoch            *terminal.Epoch
 	prepared         bool
 	wirePrepared     bool
 	onInitialFailure func(string)
 	live             bool
-	closing    bool
+	closing          bool
+	terminatedReason proto.SubscriberCloseReason
 	source     string
 	epochID    uint64
 	cut        uint64
@@ -442,7 +445,7 @@ func (writer *unifiedAttachmentFrameWriter) WriteFrame(ctx context.Context, raw 
 			return nil
 		}
 		if writer.closing {
-			return terminal.ErrClosed
+			return errUnifiedWriterClosed
 		}
 		historyLimit := writer.historyLimit
 		if !writer.historyLimitSet {
@@ -540,7 +543,7 @@ func (writer *unifiedAttachmentFrameWriter) WriteFrame(ctx context.Context, raw 
 			return nil
 		}
 		if checkVerdict() {
-			return terminal.ErrClosed
+			return errUnifiedWriterClosed
 		}
 		encoded, err := attachmentwire.Encode(frame, attachmentwire.ServerToBrowser)
 		if err != nil {
@@ -561,7 +564,7 @@ func (writer *unifiedAttachmentFrameWriter) WriteFrame(ctx context.Context, raw 
 			writer.releaseSnapshotPayloadLocked()
 			for writer.delivered.Sequence < writer.admissionTarget {
 				if checkVerdict() {
-					return terminal.ErrClosed
+					return errUnifiedWriterClosed
 				}
 				events, charge, rejoined, err := writer.provider.readCatchUpBounded(writer.tail, writer.delivered, recordingAdmissionReadBytes)
 				if err != nil {
@@ -591,6 +594,9 @@ func (writer *unifiedAttachmentFrameWriter) WriteFrame(ctx context.Context, raw 
 		go writer.streamTail()
 		return nil
 	default:
+		if writer.closing || checkVerdict() {
+			return errUnifiedWriterClosed
+		}
 		return writer.downstream.WriteFrame(ctx, raw)
 	}
 }
@@ -874,12 +880,23 @@ func (writer *unifiedAttachmentFrameWriter) terminateLocked(reason proto.Subscri
 		return
 	}
 	writer.closing = true
+	writer.terminatedReason = reason
 	detail := ""
 	if limit != "" {
 		detail = fmt.Sprintf(" limit=%q", string(limit))
 	}
 	brokerLogf("component=broker event=subscriber_closed reason=%q%s session=%q epoch=%d", string(reason), detail, writer.session, writer.epochID)
 	_ = writer.downstream.wire.control(proto.Control{Type: "error", Code: string(reason), Msg: "unified subscriber closed"})
+}
+
+func (writer *unifiedAttachmentFrameWriter) terminatedReasonValue() proto.SubscriberCloseReason {
+	if writer == nil {
+		return ""
+	}
+	writer.mu.Lock()
+	reason := writer.terminatedReason
+	writer.mu.Unlock()
+	return reason
 }
 
 // writeEventLocked projects one committed journal event onto the browser wire.
@@ -948,7 +965,7 @@ func (writer *unifiedAttachmentFrameWriter) writeCheckpointBacklogLocked(stopped
 	at := terminal.StreamPosition{Sequence: uint64(writer.checkpointAt.Sequence), Offset: uint64(writer.checkpointAt.Offset)}
 	for len(remaining) > 0 {
 		if stopped() {
-			return terminal.ErrClosed
+			return errUnifiedWriterClosed
 		}
 		take := min(len(remaining), unifiedLiveFrameBytes)
 		chunk := remaining[:take]
@@ -983,7 +1000,7 @@ func (writer *unifiedAttachmentFrameWriter) writeBacklogEventsLocked(events []un
 			return nil
 		}
 		if stopped() {
-			return terminal.ErrClosed
+			return errUnifiedWriterClosed
 		}
 		err := writer.writeLiveLocked(run.data, run.at)
 		run.data = run.data[:0]
@@ -1795,6 +1812,108 @@ func logAttachment(code string, authority *proto.Authority, epoch uint64) {
 		realm, server, session = authority.Realm, authority.Server, authority.SessionID
 	}
 	brokerLogf("component=broker event=attachment_failure code=%q realm=%q server=%q session=%q epoch=%d", code, realm, server, session, epoch)
+}
+
+func isExpectedClosedConnLeaf(err error) bool {
+	return err == errUnifiedWriterClosed ||
+		err == net.ErrClosed ||
+		err == io.EOF ||
+		err == io.ErrClosedPipe ||
+		err == syscall.EPIPE ||
+		err == syscall.ECONNRESET
+}
+
+// allEgressErrorsExpectedClose returns true iff err contains at least one
+// non-sentinel leaf error and EVERY leaf error in the joined/wrapped error tree
+// is an expected closed-writer/closed-connection error. Any mixed failure (such
+// as an egress drain deadline joined alongside errUnifiedWriterClosed) returns false.
+func allEgressErrorsExpectedClose(err error) bool {
+	if err == nil {
+		return false
+	}
+	var walk func(e error) (leaves int, ok bool)
+	walk = func(e error) (int, bool) {
+		if e == nil || e == terminal.ErrFinalizeEgress {
+			return 0, true
+		}
+		if isExpectedClosedConnLeaf(e) {
+			return 1, true
+		}
+		if multi, hasMulti := e.(interface{ Unwrap() []error }); hasMulti {
+			total := 0
+			for _, child := range multi.Unwrap() {
+				n, childOK := walk(child)
+				if !childOK {
+					return 0, false
+				}
+				total += n
+			}
+			return total, true
+		}
+		if inner := errors.Unwrap(e); inner != nil {
+			return walk(inner)
+		}
+		return 0, false
+	}
+	leaves, ok := walk(err)
+	return ok && leaves > 0
+}
+
+// classifyFinalizeError assigns a bounded cause string to an Epoch.Finalize
+// failure and decides whether it is strictly a benign egress writer-close error
+// after an expected generation handoff with complete shadow cleanup and release.
+func classifyFinalizeError(err error, termReason proto.SubscriberCloseReason) (cause string, benignHandoff bool) {
+	hasCleanup := errors.Is(err, terminal.ErrFinalizeCleanup)
+	hasRelease := errors.Is(err, terminal.ErrFinalizeRelease)
+	hasInput := errors.Is(err, terminal.ErrFinalizeInput)
+	hasEnd := errors.Is(err, terminal.ErrFinalizeEnd)
+	hasEgress := errors.Is(err, terminal.ErrFinalizeEgress)
+	hasTimeout := errors.Is(err, context.DeadlineExceeded)
+	hasCanceled := errors.Is(err, context.Canceled)
+
+	switch {
+	case hasCleanup:
+		return "cleanup_failed", false
+	case hasRelease:
+		return "release_failed", false
+	case hasTimeout:
+		return "timeout", false
+	case hasCanceled:
+		return "canceled", false
+	case hasInput:
+		return "input_failed", false
+	case hasEnd:
+		return "end_failed", false
+	case hasEgress:
+		isHandoff := termReason == proto.SubscriberClosedGenerationRotated || termReason == proto.SubscriberClosedGenerationRefit
+		if isHandoff && allEgressErrorsExpectedClose(err) {
+			return "egress_writer_closed", true
+		}
+		return "egress_failed", false
+	default:
+		return "unknown", false
+	}
+}
+
+func logAttachmentFinalize(err error, unifiedWriter *unifiedAttachmentFrameWriter, authority *proto.Authority, epoch uint64) {
+	realm, server, session := "", "", ""
+	if authority != nil {
+		realm, server, session = authority.Realm, authority.Server, authority.SessionID
+	}
+	termReason := unifiedWriter.terminatedReasonValue()
+	cause, benign := classifyFinalizeError(err, termReason)
+	if benign {
+		brokerLogf("component=broker event=attachment_finalize_closed cause=%q reason=%q realm=%q server=%q session=%q epoch=%d",
+			cause, string(termReason), realm, server, session, epoch)
+		return
+	}
+	if termReason != "" {
+		brokerLogf("component=broker event=attachment_failure code=%q cause=%q reason=%q realm=%q server=%q session=%q epoch=%d",
+			"finalize_failed", cause, string(termReason), realm, server, session, epoch)
+		return
+	}
+	brokerLogf("component=broker event=attachment_failure code=%q cause=%q realm=%q server=%q session=%q epoch=%d",
+		"finalize_failed", cause, realm, server, session, epoch)
 }
 
 func Run(socketPath string, cfg config.Broker) error {
@@ -3016,7 +3135,7 @@ func (s *Server) attachValidated(conn net.Conn, writer *lockedWriter, server con
 		finalizeCtx, stop := context.WithTimeout(context.Background(), 3*time.Second)
 		defer stop()
 		if err := epoch.Finalize(finalizeCtx); err != nil {
-			logAttachment("finalize_failed", ctrl.Authority, epochID)
+			logAttachmentFinalize(err, unifiedWriter, ctrl.Authority, epochID)
 		}
 		cancel()
 	}()

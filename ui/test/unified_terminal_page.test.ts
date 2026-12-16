@@ -560,7 +560,7 @@ async function main(): Promise<void> {
       const resume = notice?.querySelector<HTMLElement>(".persea-unified-paused__resume");
       return !!notice && !notice.hidden && getComputedStyle(notice).display !== "none" && !!resume && resume.getClientRects().length > 0
         && notice.dataset.refusalCode === "input_paused"
-        && notice.querySelector(".persea-unified-paused__message")?.textContent === "Catching up — what you typed was not sent";
+        && notice.querySelector(".persea-unified-paused__message")?.textContent?.startsWith("Typing paused — ");
     });
     const caughtUp = async () => steadyIn((await pageState()).rows) + 25 >= steadyIn(capture());
     // Resume typing once the broker must admit the next key. Its quiet period
@@ -591,21 +591,18 @@ async function main(): Promise<void> {
       // even on this link.
       assert(record.commitAt - record.opened < ATTEMPT_DEADLINE_MS, `${stage}: admission took ${record.commitAt - record.opened} ms`);
       // The backlog is still streaming, so input is sealed: a key typed now
-      // must be dropped, never sent, and the page says why.
+      // must be dropped, never sent, and pause typing so later characters
+      // arriving after Control cannot execute a truncated command.
       if (!record.modeAt) {
         await xterm.focus();
         await page.keyboard.type("z");
         if (!record.modeAt) {
-          if (resumes) {
-            await until(`${stage}: dropped key paused typing`, () => page.evaluate(() => {
-              const notice = document.querySelector<HTMLElement>(".persea-unified-paused");
-              return !!notice && !notice.hidden
-                && notice.dataset.refusalCode === "input_paused"
-                && notice.querySelector(".persea-unified-paused__message")?.textContent === "Catching up — what you typed was not sent";
-            }), 2_000);
-          } else {
-            await until(`${stage}: dropped key explained`, () => page.evaluate(() => document.querySelector(".persea-unified-refusal:not([hidden])")?.textContent === "Input not sent — history is still loading"), 2_000);
-          }
+          await until(`${stage}: dropped key paused typing`, () => page.evaluate(() => {
+            const notice = document.querySelector<HTMLElement>(".persea-unified-paused");
+            return !!notice && !notice.hidden
+              && notice.dataset.refusalCode === "input_paused"
+              && notice.querySelector(".persea-unified-paused__message")?.textContent?.startsWith("Typing paused — ");
+          }), 2_000);
         }
       }
       await until(`${stage}: control grant`, () => record.modeAt, Math.ceil(2 * HISTORY_BYTES / rate * 1000) + 60_000);

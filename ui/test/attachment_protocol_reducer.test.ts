@@ -15,7 +15,7 @@ import {
   ADMISSION_DEADLINE_MS, CLOSE_CLIENT_FAULT, CLOSE_CLIENT_PROTOCOL_FAULT, CLOSE_ORDERLY,
   HISTORY_DEPTH_PENDING_TIMEOUT_MS, MAX_RECONNECT_ATTEMPTS, MAX_RECONNECT_ATTEMPT_MS, MAX_RECONNECT_ELAPSED_MS,
   OFFLINE_EARLY_RETRY_MS, OFFLINE_EARLY_WINDOW_MS, OFFLINE_RETRY_MS, OFFLINE_WAKE_JITTER_MS, OFFLINE_WAKE_SPACING_MS, OPEN_DEADLINE_MS, STABLE_CONNECTION_MS, WebSocketAttachmentTransport,
-  type AttachmentWebSocket, type HistoryDepthOutcome, type ReconnectRuntime,
+  type AttachmentWebSocket, type HistoryDepthOutcome, type ReconnectRuntime, type ReconnectStatus,
 } from "../src/websocket_attachment_transport";
 import {
   LivenessWorkerTimerPool, TRANSPORT_LIVENESS_PREFIX, decodeServerLivenessFrame, encodeBrowserLivenessPing, resolveLivenessWorkerURL,
@@ -3050,6 +3050,174 @@ test("attach_depth_map_prunes_retired_generations", async () => {
   const depthMap = (transport as unknown as { attachDepthByGeneration: Map<number, unknown> }).attachDepthByGeneration;
   assert(depthMap.size <= 1, `retired generation entries leaked in attachDepthByGeneration (size=${depthMap.size})`);
   transport.detach("destroyed");
+});
+
+test("hidden_liveness_loss_defers_reconnect_until_visible", async () => {
+  for (const closeMode of ["browser_liveness", "liveness_timeout"] as const) {
+    const sockets: TransportFakeSocket[] = [];
+    const reconnect = new FakeReconnectClock();
+    const liveness = new FakeLivenessClock();
+    const statuses: ReconnectStatus[] = [];
+    let pageVisible = true;
+    const wakeListeners = new Set<() => void>();
+    const runtime: ReconnectRuntime = {
+      ...reconnect.runtime,
+      visible: () => pageVisible,
+      subscribeWake: (callback) => {
+        wakeListeners.add(callback);
+        return () => { wakeListeners.delete(callback); };
+      },
+    };
+    const triggerWake = () => { for (const fn of [...wakeListeners]) fn(); };
+    let mintCalls = 0;
+    const transport = new WebSocketAttachmentTransport(
+      "ws://example.test/ws",
+      () => { const s = new TransportFakeSocket(0); sockets.push(s); return s as unknown as AttachmentWebSocket; },
+      ["persea-terminal.v3", "persea-handle.initial"],
+      async () => {
+        mintCalls += 1;
+        return { url: "ws://example.test/ws", protocols: ["persea-terminal.v3", `persea-handle.fresh-${mintCalls}`] };
+      },
+      () => 0,
+      runtime,
+      liveness.runtime,
+    );
+    transport.bind({
+      openTransport: () => {},
+      receiveDecoded: () => "ENQUEUED",
+      transportClosed: () => {},
+      reconnectStatus: (status) => { statuses.push(status); },
+    });
+    const gen = transport.connect();
+    const s1 = sockets[0]!;
+    s1.readyState = 1;
+    s1.emit("open", {});
+    s1.emit("message", { data: encodeServerFrame(prepare()) });
+    transport.connectionCommitted(gen);
+    transport.connectionCaughtUp(gen);
+
+    // Hide the tab and trigger liveness loss (either server close or client timeout).
+    pageVisible = false;
+    if (closeMode === "browser_liveness") {
+      s1.readyState = 3;
+      s1.emit("close", { code: 1011, reason: "browser_liveness" });
+    } else {
+      liveness.advance(25_000);
+    }
+
+    // Even after 10 minutes hidden + spurious online wakes while hidden, zero
+    // reconnect attempts may fire and the transport must NOT fall into OFFLINE.
+    await reconnect.advance(600_000);
+    triggerWake();
+    await reconnect.advance(60_000);
+    equal(mintCalls, 0, `${closeMode}: hidden liveness loss must defer reconnect until visible`);
+    equal(sockets.length, 1, `${closeMode}: no new socket while hidden`);
+    assert(statuses.every((s) => s.state !== "OFFLINE"), `${closeMode}: hidden wait must not burn fast budget into OFFLINE (${JSON.stringify(statuses)})`);
+
+    // Returning to visibility schedules attempt 1 cleanly in the fast phase.
+    pageVisible = true;
+    triggerWake();
+    await reconnect.advance(1_000);
+    equal(mintCalls, 1, `${closeMode}: visibility return must resume reconnect`);
+    equal(sockets.length, 2, `${closeMode}: new socket opened after visibility return`);
+    transport.detach("destroyed");
+
+    // Returning to visibility briefly (50ms) and hiding again BEFORE the wake
+    // jitter timer fires must NOT mint an endpoint while hidden; it re-defers
+    // cleanly until the tab actually stays visible when the attempt begins.
+    let mintCalls2 = 0;
+    const transport2 = new WebSocketAttachmentTransport(
+      "ws://example.test/ws",
+      () => { const s = new TransportFakeSocket(0); sockets.push(s); return s as unknown as AttachmentWebSocket; },
+      ["persea-terminal.v3", "persea-handle.initial2"],
+      async () => {
+        mintCalls2 += 1;
+        return { url: "ws://example.test/ws", protocols: ["persea-terminal.v3", `persea-handle.fresh2-${mintCalls2}`] };
+      },
+      () => 0.5, // 500ms wake jitter
+      runtime,
+      liveness.runtime,
+    );
+    transport2.bind({
+      openTransport: () => {},
+      receiveDecoded: () => "ENQUEUED",
+      transportClosed: () => {},
+      reconnectStatus: () => {},
+    });
+    pageVisible = true;
+    const gen2 = transport2.connect();
+    const s2 = sockets[sockets.length - 1]!;
+    s2.readyState = 1;
+    s2.emit("open", {});
+    s2.emit("message", { data: encodeServerFrame(prepare()) });
+    transport2.connectionCommitted(gen2);
+    transport2.connectionCaughtUp(gen2);
+    pageVisible = false;
+    if (closeMode === "browser_liveness") {
+      s2.readyState = 3;
+      s2.emit("close", { code: 1011, reason: "browser_liveness" });
+    } else {
+      liveness.advance(25_000);
+    }
+    pageVisible = true;
+    triggerWake();
+    await reconnect.advance(50);
+    pageVisible = false;
+    await reconnect.advance(10_000);
+    equal(mintCalls2, 0, `${closeMode}: wake-jitter timer must NOT mint after tab hid again`);
+    pageVisible = true;
+    triggerWake();
+    await reconnect.advance(1_500);
+    equal(mintCalls2, 1, `${closeMode}: re-deferred wake must mint once visible again`);
+    transport2.detach("destroyed");
+
+    // P2: A 90s OS sleep DURING the wake-jitter window (while the tab remains
+    // visible) must NOT burn the fast-phase budget into OFFLINE at attempt 0;
+    // loss accounting starts only when the visible attempt actually begins.
+    let mintCalls3 = 0;
+    const statuses3: ReconnectStatus[] = [];
+    const transport3 = new WebSocketAttachmentTransport(
+      "ws://example.test/ws",
+      () => { const s = new TransportFakeSocket(0); sockets.push(s); return s as unknown as AttachmentWebSocket; },
+      ["persea-terminal.v3", "persea-handle.initial3"],
+      async () => {
+        mintCalls3 += 1;
+        return { url: "ws://example.test/ws", protocols: ["persea-terminal.v3", `persea-handle.fresh3-${mintCalls3}`] };
+      },
+      () => 0.5, // 500ms wake jitter
+      runtime,
+      liveness.runtime,
+    );
+    transport3.bind({
+      openTransport: () => {},
+      receiveDecoded: () => "ENQUEUED",
+      transportClosed: () => {},
+      reconnectStatus: (status) => { statuses3.push(status); },
+    });
+    pageVisible = true;
+    const gen3 = transport3.connect();
+    const s3 = sockets[sockets.length - 1]!;
+    s3.readyState = 1;
+    s3.emit("open", {});
+    s3.emit("message", { data: encodeServerFrame(prepare()) });
+    transport3.connectionCommitted(gen3);
+    transport3.connectionCaughtUp(gen3);
+    pageVisible = false;
+    if (closeMode === "browser_liveness") {
+      s3.readyState = 3;
+      s3.emit("close", { code: 1011, reason: "browser_liveness" });
+    } else {
+      liveness.advance(25_000);
+    }
+    pageVisible = true;
+    triggerWake();
+    reconnect.suspend(90_000);
+    await reconnect.advance(1_000);
+    equal(mintCalls3, 1, `${closeMode}: 90s suspend during wake jitter must still run attempt 1 immediately`);
+    assert(statuses3.every((s) => s.state !== "OFFLINE"), `${closeMode}: 90s suspend during wake jitter must not jump to OFFLINE (${JSON.stringify(statuses3)})`);
+    assert(statuses3.some((s) => s.state === "ATTEMPTING" && s.attempt === 1), `${closeMode}: expected ATTEMPTING attempt 1 after wake-jitter suspend (${JSON.stringify(statuses3)})`);
+    transport3.detach("destroyed");
+  }
 });
 
 async function main(): Promise<void> {

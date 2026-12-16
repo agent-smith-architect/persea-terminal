@@ -1,161 +1,177 @@
 /* Unified refusal notices, quick actions, sheets, and toasts. */
 
-/* Operational refusals: a passing notice over the terminal, out of the grid
-   flow so it never changes the viewport height the Fit measures. */
+/* --- Pane notices -----------------------------------------------------------
+   One out-of-flow column over the stage holds every passing surface of the
+   terminal. The column decides position, order and spacing, so no notice knows
+   about another one and none can cover another one. It is absolutely placed in
+   the stage grid area: it never changes the height that Fit measures. */
 .persea-unified-terminal { position: relative; }
-.persea-unified-refusal {
+.persea-unified-notices {
+  --persea-notice-bg: var(--persea-chrome-bg, #1b1e25);
+  --persea-notice-fg: var(--persea-chrome-fg, #f3f4f6);
+  --persea-notice-line: color-mix(in srgb, var(--persea-chrome-fg, #f3f4f6) 28%, var(--persea-chrome-bg, #1b1e25));
+  --persea-notice-shadow: 0 8px 24px rgb(0 0 0 / 34%);
+  --persea-attention-bg: color-mix(in srgb, var(--persea-chrome-bg, #1b1e25) 92%, #f5b95b);
+  --persea-attention-fg: #f7ecd9;
+  --persea-attention-line: color-mix(in srgb, #f5b95b 46%, var(--persea-chrome-bg, #1b1e25));
+  --persea-attention-dot: #f5b95b;
+  --persea-attention-btn-bg: #e4a84c;
+  --persea-attention-btn-hover: #eeb966;
+  --persea-attention-btn-fg: #1a1308;
+  --persea-attention-btn-line: #f2c276;
   grid-row: 4 / 5;
   grid-column: 1 / 2;
   position: absolute;
-  /* Anchored to the stage grid area so it always clears any toolbar height;
-     the offset is the typing-paused notice's height while it is shown, so a
-     passing notice lands below it instead of covering its button. */
-  top: calc(0.5rem + var(--persea-unified-paused-offset, 0px));
-  left: 50%;
-  transform: translateX(-50%);
-  z-index: 7;
-  max-width: calc(100% - 1.5rem);
-  box-sizing: border-box;
-  padding: 0.36rem 0.82rem;
-  border: 1px solid color-mix(in srgb, #f5b95b 44%, var(--persea-chrome-bg, #1b1e25));
-  border-radius: 999px;
-  background: color-mix(in srgb, var(--persea-chrome-bg, #1b1e25) 92%, #f5b95b);
-  color: #f7ecd9;
-  font: 500 0.8125rem/1.35 system-ui, -apple-system, sans-serif;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  box-shadow: 0 8px 24px rgb(0 0 0 / 34%);
-  backdrop-filter: blur(10px);
-  -webkit-backdrop-filter: blur(10px);
-  pointer-events: none;
-}
-.persea-unified-refusal[hidden] { display: none; }
-.persea-unified-terminal[data-theme="rose-pine-dawn"] .persea-unified-refusal {
-  border-color: rgba(180, 120, 28, 0.42);
-  background: #fff8ed;
-  color: #5c3807;
-  box-shadow: 0 8px 22px rgba(87, 82, 121, 0.14);
-}
-
-/* Typing paused: the one refusal that stays until the operator answers it.
-   Uses the same theme-aware frosted capsule language as the connection pill,
-   wraps cleanly on narrow viewports so what was lost is always readable, and
-   keeps a 44 px touch target on coarse pointers while staying sleek on desktop.
-   It stands aside while the reconnect pill or a failure notice is up: both sit
-   where it would, and typing is off then anyway. */
-.persea-unified-paused {
-  grid-row: 4 / 5;
-  grid-column: 1 / 2;
-  position: absolute;
-  top: 0.5rem;
-  left: 50%;
-  transform: translateX(-50%);
-  z-index: 7;
+  inset: 0;
+  /* Above Select (8), so a refusal is readable there too. Quick actions is a
+     later sibling with the same index and stays on top. */
+  z-index: 9;
   display: flex;
+  flex-direction: column;
   align-items: center;
-  gap: 0.6rem;
-  width: max-content;
-  max-width: calc(100% - 1.5rem);
+  gap: 0.375rem;
   box-sizing: border-box;
-  padding: 0.3rem 0.35rem 0.3rem 0.8rem;
-  border: 1px solid color-mix(in srgb, #f5b95b 46%, var(--persea-chrome-bg, #1b1e25));
-  border-radius: 0.75rem;
-  background: color-mix(in srgb, var(--persea-chrome-bg, #1b1e25) 92%, #f5b95b);
-  color: #f7ecd9;
+  padding: 0.5rem 0.65rem;
+  overflow: hidden;
+  pointer-events: none;
   font: 500 0.8125rem/1.35 system-ui, -apple-system, sans-serif;
-  box-shadow: 0 10px 28px rgb(0 0 0 / 38%);
-  backdrop-filter: blur(10px);
-  -webkit-backdrop-filter: blur(10px);
+  overflow-wrap: anywhere;
+  container: persea-notices / inline-size;
 }
+.persea-unified-notices button { overflow-wrap: normal; }
+.persea-unified-terminal[data-theme="rose-pine-dawn"] .persea-unified-notices {
+  --persea-notice-shadow: 0 8px 22px rgb(87 82 121 / 14%);
+  --persea-attention-bg: #fff8ed;
+  --persea-attention-fg: #5c3807;
+  --persea-attention-line: rgb(180 120 28 / 42%);
+  --persea-attention-dot: #d48c28;
+  --persea-attention-btn-bg: #9a5b13;
+  --persea-attention-btn-hover: #824b0e;
+  --persea-attention-btn-fg: #fffaf3;
+  --persea-attention-btn-line: #7c470c;
+}
+.persea-unified-notices > * {
+  flex: 0 0 auto;
+  box-sizing: border-box;
+  max-width: 100%;
+}
+/* Shared capsule. Text wraps: a notice that says what was lost is never cut. */
+.persea-unified-connection,
+.persea-unified-paused,
+.persea-unified-refusal,
+.persea-unified-toast {
+  padding: 0.3rem 0.8rem;
+  border: 1px solid var(--persea-attention-line);
+  border-radius: 0.875rem;
+  background: var(--persea-attention-bg);
+  color: var(--persea-attention-fg);
+  box-shadow: var(--persea-notice-shadow);
+}
+.persea-unified-toast {
+  border-color: var(--persea-notice-line);
+  background: var(--persea-notice-bg);
+  color: var(--persea-notice-fg);
+}
+.persea-unified-connection::before,
 .persea-unified-paused::before {
   content: "";
   flex: 0 0 auto;
   width: 0.45rem;
   height: 0.45rem;
   border-radius: 50%;
-  background: #f5b95b;
+  background: var(--persea-attention-dot);
+}
+/* The dot moves only while the system works; a paused notice waits for you. */
+.persea-unified-connection::before {
+  display: inline-block;
+  margin-right: 0.45rem;
+  vertical-align: 0.08em;
   animation: persea-connection-pulse 1.5s ease-in-out infinite;
 }
-@media (prefers-reduced-motion: reduce) {
-  .persea-unified-paused::before { animation: none; }
+@keyframes persea-connection-pulse {
+  50% { opacity: 0.35; }
 }
-.persea-unified-paused[hidden],
-.persea-unified-connection:not(:empty) ~ .persea-unified-paused,
-.persea-unified-notice:not([hidden]) ~ .persea-unified-paused { display: none; }
+@media (prefers-reduced-motion: reduce) {
+  .persea-unified-connection::before { animation: none; }
+}
+.persea-unified-paused {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  padding: 0.3rem 0.35rem 0.3rem 0.8rem;
+  pointer-events: auto;
+}
 .persea-unified-paused__message {
   flex: 1 1 auto;
   min-width: 0;
-  overflow-wrap: anywhere;
 }
-/* Coarse pointers keep a full 44 px touch target; on a narrow page the label
-   can wrap inside it so the message keeps most of the width. */
 .persea-unified-paused__resume {
-  flex: 0 1 auto;
-  min-width: 44px;
-  min-height: 44px;
+  flex: 0 0 auto;
+  min-height: 28px;
   box-sizing: border-box;
-  padding: 0.25rem 0.85rem;
-  border: 1px solid #f2c276;
-  border-radius: 0.5rem;
-  background: #e4a84c;
-  color: #1a1308;
+  padding: 0.2rem 0.75rem;
+  border: 1px solid var(--persea-attention-btn-line);
+  border-radius: 0.6rem;
+  background: var(--persea-attention-btn-bg);
+  color: var(--persea-attention-btn-fg);
   font: inherit;
   font-weight: 600;
   line-height: 1.2;
   cursor: pointer;
   touch-action: manipulation;
-  transition: background-color 0.14s ease, border-color 0.14s ease, opacity 0.14s ease;
 }
-.persea-unified-paused__resume:hover {
-  background: #eeb966;
-  border-color: #f8d49a;
-}
-.persea-unified-paused__resume:active {
-  background: #d4973c;
-}
-.persea-unified-paused__resume:disabled {
-  opacity: 0.72;
-  cursor: wait;
-}
+.persea-unified-paused__resume:hover { background: var(--persea-attention-btn-hover); }
 .persea-unified-paused__resume:focus-visible {
-  outline: 2px solid #f8d49a;
-  outline-offset: 2px;
+  outline: 2px solid var(--persea-attention-fg);
+  outline-offset: 1px;
 }
-@media (pointer: fine), (pointer: none) {
-  .persea-unified-paused {
-    padding: 0.28rem 0.32rem 0.28rem 0.75rem;
-    border-radius: 999px;
-  }
-  .persea-unified-paused__resume {
-    min-width: auto;
-    min-height: 30px;
-    padding: 0.25rem 0.78rem;
-    border-radius: 999px;
-    white-space: nowrap;
-  }
+.persea-unified-paused__resume[aria-disabled="true"] { cursor: progress; }
+.persea-unified-paused__resume[aria-disabled="true"]:hover { background: var(--persea-attention-btn-bg); }
+@media (pointer: coarse) {
+  .persea-unified-paused__resume { min-width: 44px; min-height: 44px; }
 }
-.persea-unified-terminal[data-theme="rose-pine-dawn"] .persea-unified-paused {
-  border-color: rgba(180, 120, 28, 0.42);
-  background: #fff8ed;
-  color: #5c3807;
-  box-shadow: 0 10px 26px rgba(87, 82, 121, 0.16);
+@container persea-notices (max-width: 20rem) {
+  .persea-unified-paused__resume { flex-shrink: 1; }
 }
-.persea-unified-terminal[data-theme="rose-pine-dawn"] .persea-unified-paused::before {
-  background: #d48c28;
+.persea-unified-toast[data-action="present"] {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  padding-right: 0.35rem;
 }
-.persea-unified-terminal[data-theme="rose-pine-dawn"] .persea-unified-paused__resume {
-  border-color: #7c470c;
-  background: #9a5b13;
-  color: #fffaf3;
+.persea-unified-toast__text { min-width: 0; }
+.persea-unified-toast__action {
+  flex: 0 0 auto;
+  min-height: 28px;
+  box-sizing: border-box;
+  padding: 0.2rem 0.75rem;
+  border: 1px solid var(--persea-control-line);
+  border-radius: 0.6rem;
+  background: color-mix(in srgb, var(--persea-chrome-fg, #f3f4f6) 10%, var(--persea-chrome-bg, #1b1e25));
+  color: inherit;
+  font: inherit;
+  font-weight: 600;
+  line-height: 1.2;
+  cursor: pointer;
+  pointer-events: auto;
+  touch-action: manipulation;
 }
-.persea-unified-terminal[data-theme="rose-pine-dawn"] .persea-unified-paused__resume:hover {
-  border-color: #653808;
-  background: #824b0e;
+.persea-unified-toast__action:hover { background: color-mix(in srgb, var(--persea-chrome-fg, #f3f4f6) 18%, var(--persea-chrome-bg, #1b1e25)); }
+.persea-unified-toast__action:focus-visible {
+  outline: 2px solid var(--persea-accent, #8fc7ff);
+  outline-offset: 1px;
 }
-.persea-unified-terminal[data-theme="rose-pine-dawn"] .persea-unified-paused__resume:focus-visible {
-  outline-color: #9a5b13;
+@media (pointer: coarse) {
+  .persea-unified-toast__action { min-width: 44px; min-height: 44px; }
 }
+/* Who may speak. A lost connection outranks the typing pause, because Resume
+   cannot work until the terminal is back; the pill then carries the pause. A
+   failure card outranks everything it explains. */
+.persea-unified-notices > [hidden],
+.persea-unified-connection:empty,
+.persea-unified-connection:not(:empty) ~ .persea-unified-paused,
+.persea-unified-notice:not([hidden]) ~ :is(.persea-unified-search, .persea-unified-connection, .persea-unified-paused) { display: none; }
+.persea-unified-connection:not(:empty):has(~ .persea-unified-paused:not([hidden]))::after { content: " · typing paused"; }
 
 /* --- Quick actions: the bottom sheet ---------------------------------------
    The sheet is the control surface both pointers share, opened by the one
@@ -969,78 +985,6 @@
 .persea-unified-identity__sessions .persea-session-switcher__list,
 .persea-unified-identity__sessions .persea-session-switcher__workspaces { min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
 
-/* Transient, non-blocking notices — same posture as the refusal strip,
-   including its place below a typing-paused notice. */
-.persea-unified-toast {
-  grid-row: 4 / 5;
-  grid-column: 1 / 2;
-  position: absolute;
-  top: calc(0.5rem + var(--persea-unified-paused-offset, 0px));
-  left: 50%;
-  transform: translateX(-50%);
-  z-index: 7;
-  max-width: calc(100% - 1.5rem);
-  box-sizing: border-box;
-  padding: 0.45rem 0.8rem;
-  border: 1px solid #28755b;
-  border-radius: 0.4rem;
-  background: #14503d;
-  color: #d9ffe9;
-  font-size: 0.85rem;
-  line-height: 1.35;
-  width: max-content;
-  white-space: normal;
-  overflow-wrap: anywhere;
-  pointer-events: none;
-}
-.persea-unified-toast[hidden] { display: none; }
-.persea-unified-toast[data-action="present"]:not([hidden]) {
-  display: inline-flex;
-  align-items: center;
-  gap: 0.5rem;
-  padding: 0.25rem 0.35rem 0.25rem 0.75rem;
-  border-radius: 999px;
-  box-shadow: 0 6px 20px rgb(0 0 0 / 35%);
-  pointer-events: none;
-}
-.persea-unified-toast__text {
-  min-width: 0;
-  font-size: 0.8rem;
-  font-weight: 500;
-  line-height: 1.25;
-}
-.persea-unified-toast__action {
-  flex: 0 0 auto;
-  min-height: 28px;
-  padding: 0.15rem 0.65rem;
-  border: 1px solid rgb(217 255 233 / 38%);
-  border-radius: 999px;
-  background: rgb(255 255 255 / 14%);
-  color: #e9fff3;
-  font: 600 0.76rem/1 system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-  cursor: pointer;
-  pointer-events: auto;
-  touch-action: manipulation;
-}
-.persea-unified-toast__action:hover {
-  background: rgb(255 255 255 / 24%);
-}
-.persea-unified-toast__action:focus-visible {
-  outline: 2px solid #d9ffe9;
-  outline-offset: -2px;
-}
-@media (pointer: coarse) {
-  .persea-unified-toast[data-action="present"]:not([hidden]) {
-    padding: 0.15rem 0.2rem 0.15rem 0.75rem;
-  }
-  .persea-unified-toast__action {
-    min-width: 44px;
-    min-height: 44px;
-    padding: 0.2rem 0.75rem;
-    font-size: 0.82rem;
-  }
-}
-
 /* Clickable terminal links: pointer-transparent underline rectangles,
    floating hover tooltip, and compact out-of-flow touch action pill. */
 .persea-unified-live-search {
@@ -1071,35 +1015,21 @@
   box-shadow: inset 0 0 0 1.5px #9a5b13;
 }
 
-/* Terminal output Find capsule: floats out of grid flow in the stage top-right
-   so opening/closing never shifts layout or resizes tmux. */
+/* Terminal output Find capsule: the first row of the notice column, at its
+   right edge, so every notice lands below it. */
 .persea-unified-search {
-  grid-row: 4 / 5;
-  grid-column: 1 / 2;
-  position: absolute;
-  top: 0.45rem;
-  right: 0.65rem;
-  z-index: 8;
-  display: inline-flex;
+  align-self: flex-end;
+  display: flex;
   align-items: center;
   flex-wrap: wrap;
   gap: 0.3rem;
-  max-width: calc(100% - 1.3rem);
-  box-sizing: border-box;
   padding: 0.28rem 0.35rem 0.28rem 0.55rem;
-  border: 1px solid color-mix(in srgb, var(--persea-chrome-fg, #e6edf3) 22%, var(--persea-chrome-bg, #1b1e25));
-  border-radius: 0.7rem;
-  background: color-mix(in srgb, var(--persea-chrome-bg, #1b1e25) 92%, #000000);
-  color: var(--persea-chrome-fg, #e6edf3);
-  font: 500 0.8125rem/1.3 system-ui, -apple-system, sans-serif;
-  box-shadow: 0 10px 28px rgb(0 0 0 / 40%);
-  backdrop-filter: blur(10px);
-  -webkit-backdrop-filter: blur(10px);
-}
-.persea-unified-search[hidden],
-.persea-unified-notice:not([hidden]) ~ .persea-unified-search { display: none; }
-.persea-unified-connection:not(:empty) ~ .persea-unified-search {
-  top: 2.4rem;
+  border: 1px solid var(--persea-notice-line);
+  border-radius: 0.875rem;
+  background: var(--persea-notice-bg);
+  color: var(--persea-notice-fg);
+  box-shadow: var(--persea-notice-shadow);
+  pointer-events: auto;
 }
 .persea-unified-search[data-search-invalid="true"] {
   border-color: rgba(248, 113, 113, 0.65);
@@ -1117,9 +1047,7 @@
   font: inherit;
   outline: none;
 }
-.persea-unified-search__input::placeholder {
-  color: color-mix(in srgb, var(--persea-chrome-fg, #e6edf3) 50%, transparent);
-}
+.persea-unified-search__input::placeholder { color: var(--persea-chrome-muted-fg, #c5d5ec); }
 .persea-unified-search__count {
   flex: 0 0 auto;
   min-width: 2.8rem;
@@ -1127,12 +1055,12 @@
   text-align: right;
   font-size: 0.75rem;
   font-variant-numeric: tabular-nums;
-  color: color-mix(in srgb, var(--persea-chrome-fg, #e6edf3) 72%, transparent);
+  color: var(--persea-chrome-muted-fg, #c5d5ec);
   white-space: nowrap;
 }
 .persea-unified-search[data-search-invalid="true"] .persea-unified-search__count,
 .persea-unified-search[data-search-empty="true"] .persea-unified-search__count {
-  color: #f8b4a0;
+  color: var(--persea-chrome-danger-fg, #ffb4ab);
 }
 .persea-unified-search__controls {
   display: inline-flex;
@@ -1181,22 +1109,6 @@
     min-width: 44px;
     min-height: 44px;
   }
-}
-.persea-unified-terminal[data-theme="rose-pine-dawn"] .persea-unified-search {
-  border-color: rgba(87, 82, 121, 0.28);
-  background: rgba(255, 250, 243, 0.96);
-  color: #575279;
-  box-shadow: 0 10px 26px rgba(87, 82, 121, 0.16);
-}
-.persea-unified-terminal[data-theme="rose-pine-dawn"] .persea-unified-search__input::placeholder {
-  color: rgba(87, 82, 121, 0.56);
-}
-.persea-unified-terminal[data-theme="rose-pine-dawn"] .persea-unified-search__count {
-  color: rgba(87, 82, 121, 0.78);
-}
-.persea-unified-terminal[data-theme="rose-pine-dawn"] .persea-unified-search[data-search-invalid="true"] .persea-unified-search__count,
-.persea-unified-terminal[data-theme="rose-pine-dawn"] .persea-unified-search[data-search-empty="true"] .persea-unified-search__count {
-  color: #b4637a;
 }
 .persea-unified-terminal[data-theme="rose-pine-dawn"] .persea-unified-search__toggle[aria-pressed="true"] {
   border-color: rgba(154, 91, 19, 0.55);
