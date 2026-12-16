@@ -39,6 +39,7 @@ type MockCellSpec = Readonly<{
   invisible?: boolean;
   underline?: boolean;
   fgPalette?: number;
+  fgRgb?: number;
 }>;
 
 type MockRowSpec = Readonly<{
@@ -51,13 +52,14 @@ function makeBufferCell(spec: MockCellSpec | undefined): IBufferCell {
   const width = spec?.width ?? 1;
   const inv = spec?.invisible ? 1 : 0;
   const underline = spec?.underline ? 1 : 0;
-  const hasFgPalette = spec?.fgPalette !== undefined;
-  const fgColor = spec?.fgPalette ?? 0;
+  const hasFgRgb = spec?.fgRgb !== undefined;
+  const hasFgPalette = !hasFgRgb && spec?.fgPalette !== undefined;
+  const fgColor = hasFgRgb ? spec!.fgRgb! : (spec?.fgPalette ?? 0);
   return {
     getWidth: () => width,
     getChars: () => chars,
     getCode: () => (chars ? chars.codePointAt(0) ?? 0 : 0),
-    getFgColorMode: () => (hasFgPalette ? 1 : 0),
+    getFgColorMode: () => (hasFgRgb ? 2 : hasFgPalette ? 1 : 0),
     getBgColorMode: () => 0,
     getFgColor: () => fgColor,
     getBgColor: () => 0,
@@ -70,13 +72,13 @@ function makeBufferCell(spec: MockCellSpec | undefined): IBufferCell {
     isInvisible: () => inv,
     isStrikethrough: () => 0,
     isOverline: () => 0,
-    isFgRGB: () => false,
+    isFgRGB: () => hasFgRgb,
     isBgRGB: () => false,
     isFgPalette: () => hasFgPalette,
     isBgPalette: () => false,
-    isFgDefault: () => !hasFgPalette,
+    isFgDefault: () => !hasFgPalette && !hasFgRgb,
     isBgDefault: () => true,
-    isAttributeDefault: () => !underline && !hasFgPalette && !inv,
+    isAttributeDefault: () => !underline && !hasFgPalette && !hasFgRgb && !inv,
   };
 }
 
@@ -465,7 +467,7 @@ assertEqual(resolveSingleSelectedUrl("javascript:alert(1)"), undefined);
 // 13. TUI hard-wrapped URLs and Unix paths (styled & unstyled) + anti-false-positive guards.
 {
   function styledRow(
-    parts: ReadonlyArray<Readonly<{ text: string; underline?: boolean; fgPalette?: number }>>,
+    parts: ReadonlyArray<Readonly<{ text: string; underline?: boolean; fgPalette?: number; fgRgb?: number }>>,
     cols: number,
     isWrapped = false,
   ): MockRowSpec {
@@ -477,6 +479,7 @@ assertEqual(resolveSingleSelectedUrl("javascript:alert(1)"), undefined);
           width: 1,
           ...(part.underline ? { underline: true } : {}),
           ...(part.fgPalette !== undefined ? { fgPalette: part.fgPalette } : {}),
+          ...(part.fgRgb !== undefined ? { fgRgb: part.fgRgb } : {}),
         });
       }
     }
@@ -705,6 +708,344 @@ assertEqual(resolveSingleSelectedUrl("javascript:alert(1)"), undefined);
   const coloredListSrc = bufferLineSource(makeMockBuffer(guardCols, coloredPathList), guardCols);
   assertEqual(resolveLinkAt(coloredListSrc, 0, 5, fileOpts)?.copyText, "/etc/hosts", "adjacent colored paths must NOT merge");
 
+  // Style discontinuities near the right margin (prevEndCol >= cols - 4) must NEVER
+  // fall through into unstyled Gate 3 heuristics and swallow prose or em-dashes.
+  const marginCols = 117;
+  const exactMarginUrl = "https://reports.example.org/app/project_demo_tok1234/reports/2026-01-01_sample-report-layout-overview/index.html";
+  assertEqual(2 + exactMarginUrl.length, marginCols - 3, "fixture URL ends at cols - 3 (114/117)");
+  const prPrefix = "  All 17 checks on PR #137 ";
+  const prMarginUrl = "https://github.com/example-org/example-terminal-repo-demo/pull/137/checks/889900112233";
+  assertEqual(prPrefix.length + prMarginUrl.length, marginCols - 4, "PR URL fixture ends at cols - 4 (113/117)");
+
+  const styleGuardRows: MockRowSpec[] = [
+    // 0-1: Underlined URL at cols - 3 followed by unstyled em-dash prose clause
+    styledRow([{ text: "  " }, { text: exactMarginUrl, underline: true }], marginCols),
+    styledRow([{ text: "  \u2014 Section 3 now includes the full overview and attribution." }], marginCols),
+    // 2-3: Underlined URL at cols - 3 followed by unstyled lowercase conjunction
+    styledRow([{ text: "  " }, { text: exactMarginUrl, underline: true }], marginCols),
+    styledRow([{ text: "  and clarified metrics across the index." }], marginCols),
+    // 4-5: Underlined extensionless PR URL at cols - 4 (113/117) followed by unstyled lowercase verb
+    styledRow([
+      { text: prPrefix },
+      { text: prMarginUrl, underline: true },
+    ], marginCols),
+    styledRow([{ text: "  passed. Merging and publishing the release next." }], marginCols),
+    // 6-7: Colored URL at cols - 3 followed by unstyled prose
+    styledRow([{ text: "  " }, { text: exactMarginUrl, fgPalette: 12 }], marginCols),
+    styledRow([{ text: "  and verified live." }], marginCols),
+    // 8-9: Underlined URL at cols - 3 followed by underlined multi-word lowercase heading
+    styledRow([{ text: "  " }, { text: exactMarginUrl, underline: true }], marginCols),
+    styledRow([{ text: "  " }, { text: "v2 release notes", underline: true }], marginCols),
+    // 10-11: Unstyled URL at cols - 3 followed by underlined word
+    styledRow([{ text: "  " }, { text: exactMarginUrl }], marginCols),
+    styledRow([{ text: "  " }, { text: "details", underline: true }], marginCols),
+    // 12-13: Underlined URL with fgPalette 12 followed by underlined word with different fgPalette 9
+    styledRow([{ text: "  " }, { text: exactMarginUrl, underline: true, fgPalette: 12 }], marginCols),
+    styledRow([{ text: "  " }, { text: "extra", underline: true, fgPalette: 9 }], marginCols),
+    // 14-15: Genuine underlined wrap ending in a digit before sentence period (`pull/12\n  3. Next`)
+    styledRow([
+      { text: "  See the complete release notes on PR " },
+      { text: "https://github.com/example-org/example-terminal-repo-demo-long-name/pull/12", underline: true },
+    ], marginCols),
+    styledRow([
+      { text: "  " },
+      { text: "3", underline: true },
+      { text: ". Next we deploy live." },
+    ], marginCols),
+    // 16-17: Colored URL with fgPalette 196 (#ff0000) followed by RGB 0xff0000 continuation (distinct SGR identities)
+    styledRow([{ text: "  " }, { text: exactMarginUrl, fgPalette: 196 }], marginCols),
+    styledRow([{ text: "  " }, { text: "extra", fgRgb: 0xff0000 }], marginCols),
+    // 18-19: Colored URL at cols - 3 followed by same-color `v2 release notes` prose (must NOT fall through)
+    styledRow([{ text: "  " }, { text: exactMarginUrl, fgPalette: 12 }], marginCols),
+    styledRow([{ text: "  " }, { text: "v2 release notes", fgPalette: 12 }], marginCols),
+  ];
+  const styleGuardSrc = bufferLineSource(makeMockBuffer(marginCols, styleGuardRows), marginCols);
+  const emDashHit = resolveLinkAt(styleGuardSrc, 0, 20);
+  assertEqual(emDashHit?.url, exactMarginUrl, "underlined URL at margin must NOT swallow em-dash on next row");
+  assertEqual(emDashHit?.segments.length, 1);
+  assertEqual(resolveLinkAt(styleGuardSrc, 1, 2), undefined, "clicking unstyled em-dash on next row must NOT walk back into underlined URL");
+
+  const andHit = resolveLinkAt(styleGuardSrc, 2, 20);
+  assertEqual(andHit?.url, exactMarginUrl, "underlined URL at margin must NOT swallow lowercase prose on next row");
+  assertEqual(andHit?.segments.length, 1);
+  assertEqual(resolveLinkAt(styleGuardSrc, 3, 2), undefined, "clicking unstyled prose word on next row must NOT walk back into underlined URL");
+
+  assertEqual(
+    resolveLinkAt(styleGuardSrc, 4, 40)?.url,
+    prMarginUrl,
+    "underlined extensionless URL at cols - 4 (113/117) must NOT swallow `passed.`",
+  );
+  assertEqual(resolveLinkAt(styleGuardSrc, 6, 20)?.url, exactMarginUrl, "colored URL at margin must NOT swallow unstyled prose");
+  assertEqual(resolveLinkAt(styleGuardSrc, 8, 20)?.url, exactMarginUrl, "underlined URL at margin must NOT swallow underlined multi-word heading");
+  assertEqual(resolveLinkAt(styleGuardSrc, 10, 20)?.url, exactMarginUrl, "unstyled URL at margin must NOT swallow underlined token");
+  assertEqual(resolveLinkAt(styleGuardSrc, 12, 20)?.url, exactMarginUrl, "underlined URL with distinct fg color must NOT merge across color change");
+  assertEqual(
+    resolveLinkAt(styleGuardSrc, 14, 40)?.url,
+    "https://github.com/example-org/example-terminal-repo-demo-long-name/pull/123",
+    "genuine underlined digit wrap before `. Next` must still resolve",
+  );
+  assertEqual(
+    resolveLinkAt(styleGuardSrc, 16, 20)?.url,
+    exactMarginUrl,
+    "palette-196 URL must NOT merge with RGB-0xff0000 token despite identical CSS color",
+  );
+  assertEqual(
+    resolveLinkAt(styleGuardSrc, 18, 20)?.url,
+    exactMarginUrl,
+    "colored URL at margin must NOT swallow same-color `v2 release notes` prose",
+  );
+
+  // Frozen snapshot parity for underlined margin URL followed by unstyled em-dash,
+  // AND palette-196 vs RGB-0xff0000 `fgKey` identity parity with live xterm buffer.
+  const frozenMarginSnap: FrozenTerminalSnapshot = {
+    bufferType: "normal",
+    columns: marginCols,
+    rows: 4,
+    baseY: 0,
+    viewportY: 0,
+    fontFamily: "monospace",
+    fontSizePixels: 14,
+    rowHeightPixels: 18,
+    lines: [
+      {
+        text: `  ${exactMarginUrl}`,
+        isWrapped: false,
+        segments: [
+          { text: "  ", style: {} },
+          { text: exactMarginUrl, style: { underline: true } },
+        ],
+      },
+      {
+        text: "  \u2014 Section 3 now includes the full overview.",
+        isWrapped: false,
+        segments: [
+          { text: "  \u2014 Section 3 now includes the full overview.", style: {} },
+        ],
+      },
+      {
+        text: `  ${exactMarginUrl}`,
+        isWrapped: false,
+        segments: [
+          { text: "  ", style: {} },
+          { text: exactMarginUrl, style: { foreground: "#ff0000", fgKey: "p:196" } },
+        ],
+      },
+      {
+        text: "  extra",
+        isWrapped: false,
+        segments: [
+          { text: "  ", style: {} },
+          { text: "extra", style: { foreground: "#ff0000", fgKey: "r:16711680" } },
+        ],
+      },
+    ],
+  };
+  const frozenMarginSrc = frozenLineSource(frozenMarginSnap);
+  assertEqual(resolveLinkAt(frozenMarginSrc, 0, 20)?.url, exactMarginUrl, "frozenLineSource must not swallow unstyled em-dash");
+  assertEqual(resolveLinkAt(frozenMarginSrc, 1, 2), undefined, "frozenLineSource must not walk back from unstyled em-dash");
+  assertEqual(
+    resolveLinkAt(frozenMarginSrc, 2, 20)?.url,
+    exactMarginUrl,
+    "frozenLineSource must match live buffer on palette-196 vs RGB-0xff0000 fgKey distinction",
+  );
+
+  // Inverse-video default-foreground parity: an inverse-video underlined URL
+  // (where rendered CSS foreground becomes theme background, yet fgKey is explicitly
+  // empty `""`) followed by a normally underlined continuation must resolve identically
+  // across live buffer and frozen snapshot.
+  const invUrlPart1 = "https://example.org/inverse-wrap-url-reaching-wrap-column/part-";
+  const invUrlPart2 = "tail/index.html";
+  const invFrozenSnap: FrozenTerminalSnapshot = {
+    bufferType: "normal",
+    columns: 80,
+    rows: 2,
+    baseY: 0,
+    viewportY: 0,
+    fontFamily: "monospace",
+    fontSizePixels: 14,
+    rowHeightPixels: 18,
+    lines: [
+      {
+        text: `  ${invUrlPart1}`,
+        isWrapped: false,
+        segments: [
+          { text: "  ", style: { fgKey: "" } },
+          { text: invUrlPart1, style: { foreground: "#0b0f14", background: "#e6edf3", fgKey: "", inverse: true, underline: true } },
+        ],
+      },
+      {
+        text: `  ${invUrlPart2}`,
+        isWrapped: false,
+        segments: [
+          { text: "  ", style: { fgKey: "" } },
+          { text: invUrlPart2, style: { fgKey: "", underline: true } },
+        ],
+      },
+    ],
+  };
+  const invFrozenSrc = frozenLineSource(invFrozenSnap);
+  assertEqual(
+    resolveLinkAt(invFrozenSrc, 0, 10)?.url,
+    `${invUrlPart1}${invUrlPart2}`,
+    "frozen inverse-video default-fg underlined URL must match live parity via explicit empty fgKey",
+  );
+
+  // Unstyled Gate 3 anti-false-positives + preserved genuine unstyled wraps.
+  const jsMarginUrl = "https://reports.example.org/app/project_demo_tok1234/reports/2026-01-01_sample-report-layout-overview/src/app.js";
+  const tsMarginUrl = "https://reports.example.org/app/project_demo_tok1234/reports/2026-01-01_sample-report-layout-overview/src/app.ts";
+  assertEqual(2 + jsMarginUrl.length, marginCols - 3, "jsMarginUrl ends at cols - 3 (114/117)");
+  assertEqual(2 + tsMarginUrl.length, marginCols - 3, "tsMarginUrl ends at cols - 3 (114/117)");
+  const flushSlashUrl = "https://reports.example.org/app/project_demo_tok1234/reports/2026-01-01_sample-report-layout-overview/guide/v100/";
+  assertEqual(2 + flushSlashUrl.length, marginCols - 2, "flushSlashUrl ends at cols - 2 (115/117)");
+
+  const unstyledGuardRows: MockRowSpec[] = [
+    // 0-1: Unstyled complete .html at cols - 3 + em-dash
+    asciiRow(`  ${exactMarginUrl}`, marginCols, false),
+    asciiRow("  \u2014 Section 3 details", marginCols, false),
+    // 2-3: Unstyled complete .html at cols - 3 + lowercase prose
+    asciiRow(`  ${exactMarginUrl}`, marginCols, false),
+    asciiRow("  and clarified metrics across the index", marginCols, false),
+    // 4-5: Unstyled complete .html at cols - 3 + parenthetical metadata
+    asciiRow(`  ${exactMarginUrl}`, marginCols, false),
+    asciiRow("  (HTTP 200, comments=1)", marginCols, false),
+    // 6-7: Unstyled complete .html at cols - 3 + `and/or` prose
+    asciiRow(`  ${exactMarginUrl}`, marginCols, false),
+    asciiRow("  and/or secondary pages", marginCols, false),
+    // 8-9: Unstyled extensionless URL at cols - 4 (113/117) + lowercase verb
+    asciiRow(`${prPrefix}${prMarginUrl}`, marginCols, false),
+    asciiRow("  passed. Next we tag the release.", marginCols, false),
+    // 10-11: Unstyled extensionless URL at cols - 4 (113/117) + bracketed citation
+    asciiRow(`${prPrefix}${prMarginUrl}`, marginCols, false),
+    asciiRow("  [1]", marginCols, false),
+    // 12-13: Unstyled extensionless URL at cols - 4 (113/117) + numbered list item
+    asciiRow(`${prPrefix}${prMarginUrl}`, marginCols, false),
+    asciiRow("  2. Next deploy live.", marginCols, false),
+    // 14-15: Unstyled directory URL ending in `/` + prose
+    asciiRow("  See https://reports.example.org/app/project_demo_tok1234/reports/2026-01-01_sample-guide/", marginCols, false),
+    asciiRow("  and check the figures.", marginCols, false),
+    // 16-17: Unstyled directory URL ending in `/` + collapsed transcript banner (`+1 line`)
+    asciiRow("    \"url\":\"https://github.com/example-org/example-repo-with-long-name-for-margin-test/", marginCols, false),
+    asciiRow("    +1 line (^t to view transcript)", marginCols, false),
+    // 18-19: Unstyled genuine split incomplete extension (`index.ht` + `ml (HTTP 200)`)
+    asciiRow("  https://reports.example.org/app/project_demo_tok1234/reports/2026-01-01_sample-report-layout-overview/index.ht", marginCols, false),
+    asciiRow("  ml (HTTP 200)", marginCols, false),
+    // 20-21: Unstyled genuine split extension with fragment at margin (`index.htm` + `l#top`)
+    asciiRow("  https://reports.example.org/app/project_demo_tok1234/reports/2026-01-01_sample-report-layout-overview1/index.htm", marginCols, false),
+    asciiRow("  l#top (HTTP 200)", marginCols, false),
+    // 22-23: Unstyled genuine fragment continuation right after `.html` (`index.html` + `#stage1-ref`)
+    asciiRow(`  ${exactMarginUrl}`, marginCols, false),
+    asciiRow("  #stage1-ref (HTTP 200)", marginCols, false),
+    // 24-25: Unstyled genuine trailing `/` + structured path segment
+    asciiRow("    \"url\":\"https://github.com/example-org/example-repo-with-long-name-for-margin-test/actions/", marginCols, false),
+    asciiRow("    runs/46421110592\"}", marginCols, false),
+    // 26-27: Unstyled flush right-edge mid-word break onto standalone non-sentence token
+    asciiRow("  https://reports.example.org/app/project_demo_tok1234/reports/2026-01-01_sample-report-layout-overview/very-long-seg", marginCols, false),
+    asciiRow("  ment", marginCols, false),
+    // 28-29: Complete `.md` well short of right margin followed by `x is ...` must NOT falsely merge into `.mdx`
+    asciiRow("  See https://reports.example.org/app/project_demo_tok1234/reports/2026-01-01/README.md", marginCols, false),
+    asciiRow("  x is the input parameter.", marginCols, false),
+    // 30-31: Complete `.js` at margin + `on Monday` prose must NOT falsely merge into `.json`
+    asciiRow(`  ${jsMarginUrl}`, marginCols, false),
+    asciiRow("  on Monday we review it.", marginCols, false),
+    // 32-33: Complete `.ts` at margin + `x is defined` prose must NOT falsely merge into `.tsx`
+    asciiRow(`  ${tsMarginUrl}`, marginCols, false),
+    asciiRow("  x is defined above.", marginCols, false),
+    // 34-35: Flush-right `/` + `docs (HTTP 200)` must still resolve to `…/docs`
+    asciiRow(`  ${flushSlashUrl}`, marginCols, false),
+    asciiRow("  docs (HTTP 200)", marginCols, false),
+    // 36-37: Unstyled `.html` at margin + `v2 release notes` prose must NOT falsely merge
+    asciiRow(`  ${exactMarginUrl}`, marginCols, false),
+    asciiRow("  v2 release notes", marginCols, false),
+  ];
+  const unstyledGuardSrc = bufferLineSource(makeMockBuffer(marginCols, unstyledGuardRows), marginCols);
+  assertEqual(resolveLinkAt(unstyledGuardSrc, 0, 20)?.url, exactMarginUrl, "unstyled margin URL must NOT swallow em-dash");
+  assertEqual(resolveLinkAt(unstyledGuardSrc, 2, 20)?.url, exactMarginUrl, "unstyled margin URL must NOT swallow lowercase prose");
+  assertEqual(resolveLinkAt(unstyledGuardSrc, 4, 20)?.url, exactMarginUrl, "unstyled margin URL must NOT swallow `(HTTP`");
+  assertEqual(resolveLinkAt(unstyledGuardSrc, 6, 20)?.url, exactMarginUrl, "unstyled margin URL must NOT swallow `and/or`");
+  assertEqual(
+    resolveLinkAt(unstyledGuardSrc, 8, 40)?.url,
+    prMarginUrl,
+    "unstyled extensionless margin URL at cols - 4 (113/117) must NOT swallow `passed.`",
+  );
+  assertEqual(
+    resolveLinkAt(unstyledGuardSrc, 10, 40)?.url,
+    prMarginUrl,
+    "unstyled extensionless margin URL at cols - 4 must NOT swallow `[1]`",
+  );
+  assertEqual(
+    resolveLinkAt(unstyledGuardSrc, 12, 40)?.url,
+    prMarginUrl,
+    "unstyled extensionless margin URL at cols - 4 must NOT swallow numbered list `2.`",
+  );
+  assertEqual(
+    resolveLinkAt(unstyledGuardSrc, 14, 20)?.url,
+    "https://reports.example.org/app/project_demo_tok1234/reports/2026-01-01_sample-guide/",
+    "unstyled directory URL ending in `/` must NOT swallow prose `and`",
+  );
+  assertEqual(
+    resolveLinkAt(unstyledGuardSrc, 16, 20)?.url,
+    "https://github.com/example-org/example-repo-with-long-name-for-margin-test/",
+    "unstyled truncated URL ending in `/` must NOT swallow `+1 line` transcript banner",
+  );
+  assertEqual(resolveLinkAt(unstyledGuardSrc, 18, 20)?.url, exactMarginUrl, "unstyled split `.ht` + `ml` must still resolve");
+  assertEqual(resolveLinkAt(unstyledGuardSrc, 19, 2)?.url, exactMarginUrl, "unstyled split `.ht` + `ml` bottom row must still resolve");
+  assertEqual(
+    resolveLinkAt(unstyledGuardSrc, 20, 20)?.url,
+    "https://reports.example.org/app/project_demo_tok1234/reports/2026-01-01_sample-report-layout-overview1/index.html#top",
+    "unstyled split `.htm` + `l#top` at margin must still resolve",
+  );
+  assertEqual(resolveLinkAt(unstyledGuardSrc, 22, 20)?.url, `${exactMarginUrl}#stage1-ref`, "unstyled `.html` + `#stage1-ref` must still resolve");
+  assertEqual(
+    resolveLinkAt(unstyledGuardSrc, 24, 20)?.url,
+    "https://github.com/example-org/example-repo-with-long-name-for-margin-test/actions/runs/46421110592",
+    "unstyled trailing `/` + structured `runs/46421110592` must still resolve",
+  );
+  assertEqual(
+    resolveLinkAt(unstyledGuardSrc, 26, 20)?.url,
+    "https://reports.example.org/app/project_demo_tok1234/reports/2026-01-01_sample-report-layout-overview/very-long-segment",
+    "unstyled flush right-edge mid-word wrap onto standalone token must still resolve",
+  );
+  assertEqual(
+    resolveLinkAt(unstyledGuardSrc, 28, 20)?.url,
+    "https://reports.example.org/app/project_demo_tok1234/reports/2026-01-01/README.md",
+    "complete `.md` well short of margin must NOT falsely merge `x` into `.mdx`",
+  );
+  assertEqual(resolveLinkAt(unstyledGuardSrc, 30, 20)?.url, jsMarginUrl, "complete `.js` at margin + `on Monday` must NOT merge into `.json`");
+  assertEqual(resolveLinkAt(unstyledGuardSrc, 32, 20)?.url, tsMarginUrl, "complete `.ts` at margin + `x is defined` must NOT merge into `.tsx`");
+  assertEqual(resolveLinkAt(unstyledGuardSrc, 34, 20)?.url, `${flushSlashUrl}docs`, "flush-right `/` + `docs (HTTP 200)` must resolve to `…/docs`");
+  assertEqual(resolveLinkAt(unstyledGuardSrc, 36, 20)?.url, exactMarginUrl, "unstyled `.html` at margin + `v2 release notes` must NOT merge");
+
+  // 3-row backward-walk symmetry: `…/file` → `.ht` → `ml?foo=…` must resolve
+  // identically from row 0, row 1, AND row 2.
+  const threeRowCols = 40;
+  const threeRowBase = "https://example.org/alpha/beta/file";
+  assertEqual(2 + threeRowBase.length, threeRowCols - 3, "3-row base ends at cols - 3");
+  const threeRowSpec: MockRowSpec[] = [
+    asciiRow(`  ${threeRowBase}`, threeRowCols, false),
+    asciiRow("  .ht", threeRowCols, false),
+    asciiRow("  ml?foo=bar123456789012345678901234", threeRowCols, false),
+  ];
+  const threeRowSrc = bufferLineSource(makeMockBuffer(threeRowCols, threeRowSpec), threeRowCols);
+  const expectedThreeRowUrl = `${threeRowBase}.html?foo=bar123456789012345678901234`;
+  assertEqual(resolveLinkAt(threeRowSrc, 0, 10)?.url, expectedThreeRowUrl, "3-row split extension resolves from row 0");
+  assertEqual(resolveLinkAt(threeRowSrc, 1, 3)?.url, expectedThreeRowUrl, "3-row split extension resolves from row 1");
+  assertEqual(resolveLinkAt(threeRowSrc, 2, 4)?.url, expectedThreeRowUrl, "3-row split extension resolves from row 2 (backward walk parity)");
+
+  const inlineDashLine = "  https://example.org/guide/index.html\u2014 and https://example.org/guide/index.html\u2013 and https://en.wikipedia.org/wiki/2020\u20132025 and https://en.wikipedia.org/wiki/A\u2014B";
+  const inlineDashSrc = bufferLineSource(makeMockBuffer(180, [asciiRow(inlineDashLine, 180, false)]), 180);
+  assertEqual(resolveLinkAt(inlineDashSrc, 0, 10)?.url, "https://example.org/guide/index.html", "trailing em-dash must be trimmed");
+  assertEqual(resolveLinkAt(inlineDashSrc, 0, inlineDashLine.indexOf("index.html\u2013"))?.url, "https://example.org/guide/index.html", "trailing en-dash must be trimmed");
+  assertEqual(
+    resolveLinkAt(inlineDashSrc, 0, inlineDashLine.indexOf("2020\u20132025"))?.raw,
+    "https://en.wikipedia.org/wiki/2020\u20132025",
+    "internal en-dash inside URL path must be preserved",
+  );
+  assertEqual(
+    resolveLinkAt(inlineDashSrc, 0, inlineDashLine.indexOf("A\u2014B"))?.raw,
+    "https://en.wikipedia.org/wiki/A\u2014B",
+    "internal em-dash inside literal URL must be preserved",
+  );
+
   // 13g. Smart copy unwrapping helper for multi-line single-link selections.
   assertEqual(
     unwrapHardWrappedLinkSelection("https://reports.example.\n  org/app/project_demo/reports/index.html"),
@@ -739,6 +1080,14 @@ assertEqual(resolveSingleSelectedUrl("javascript:alert(1)"), undefined);
   assertEqual(unwrapHardWrappedLinkSelection("/etc/hosts\n/etc/passwd"), undefined, "two separate paths must not merge");
   assertEqual(unwrapHardWrappedLinkSelection("/opt/foo\nbar"), undefined, "short non-wrapped path + word must not merge");
   assertEqual(unwrapHardWrappedLinkSelection("const x = 1;\nconst y = 2;"), undefined, "code lines must not unwrap");
+  assertEqual(unwrapHardWrappedLinkSelection("https://example.org/guide/index.html\n  \u2014"), undefined, "URL + em-dash must not unwrap");
+  assertEqual(unwrapHardWrappedLinkSelection("https://example.org/guide/index.html\n  and"), undefined, "complete .html URL + plain word must not unwrap");
+  assertEqual(unwrapHardWrappedLinkSelection("https://example.org/very-long-\n  path/index.html\n  and"), undefined, "3-line wrapped .html URL + trailing plain word must not unwrap");
+  assertEqual(unwrapHardWrappedLinkSelection("/srv/workspace/project/docs/architecture/README.md\n  and"), undefined, "complete .md path + plain word must not unwrap");
+  assertEqual(unwrapHardWrappedLinkSelection("https://example.org/guide/index.ht\n  ml"), "https://example.org/guide/index.html", "split .ht + ml selection must unwrap");
+  assertEqual(unwrapHardWrappedLinkSelection("https://example.org/guide/index.htm\n  l#top"), "https://example.org/guide/index.html#top", "split .htm + l#top selection must unwrap");
+  assertEqual(unwrapHardWrappedLinkSelection("https://example.org/guide/index.html\n  #section-2"), "https://example.org/guide/index.html#section-2", "URL + #fragment selection must unwrap");
+  assertEqual(unwrapHardWrappedLinkSelection("/srv/workspace/project/docs/architecture/README.md\n  :42"), "/srv/workspace/project/docs/architecture/README.md:42", "path + :line selection must unwrap");
 }
 
 // 14. Relative file path candidate parsing, priority, and bounded stat verifier.

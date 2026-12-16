@@ -760,6 +760,7 @@ function startFixture(ui, options = {}) {
     holdHandleMs: 0,
     holdInventoryMs: 0,
     holdInventoryAfter: 0,
+    recoveringInventoryOnce: false,
     holdTakeoverMs: 0,
     holdLeaseRefusalMs: 0,
     holdFontsMs: 0,
@@ -836,6 +837,7 @@ function startFixture(ui, options = {}) {
     state.holdHandleMs = 0;
     state.holdInventoryMs = 0;
     state.holdInventoryAfter = 0;
+    state.recoveringInventoryOnce = false;
     state.holdTakeoverMs = 0;
     state.holdLeaseRefusalMs = 0;
     state.failSessionBConnections = 0;
@@ -1007,6 +1009,7 @@ function startFixture(ui, options = {}) {
         if (typeof input.holdHandleMs === "number") state.holdHandleMs = input.holdHandleMs;
         if (typeof input.holdInventoryMs === "number") state.holdInventoryMs = input.holdInventoryMs;
         if (typeof input.holdInventoryAfter === "number") state.holdInventoryAfter = input.holdInventoryAfter;
+        if (typeof input.recoveringInventoryOnce === "boolean") state.recoveringInventoryOnce = input.recoveringInventoryOnce;
         if (typeof input.holdTakeoverMs === "number") state.holdTakeoverMs = input.holdTakeoverMs;
         if (typeof input.holdLeaseRefusalMs === "number") state.holdLeaseRefusalMs = input.holdLeaseRefusalMs;
         if (typeof input.failSessionBConnections === "number") state.failSessionBConnections = input.failSessionBConnections;
@@ -1317,6 +1320,17 @@ function startFixture(ui, options = {}) {
       }
       response.setHeader("Content-Type", "application/json");
       response.setHeader("Set-Cookie", `__Host-persea-terminal-csrf=${CSRF_TOKEN}; Path=/; Secure; SameSite=Strict`);
+      if (state.recoveringInventoryOnce) {
+        state.recoveringInventoryOnce = false;
+        const prevSessionState = state.sessionState;
+        state.sessionState = "recovering";
+        try {
+          response.end(JSON.stringify(inventory()));
+        } finally {
+          state.sessionState = prevSessionState;
+        }
+        return;
+      }
       response.end(JSON.stringify(inventory()));
       return;
     }
@@ -1700,6 +1714,12 @@ function startFixture(ui, options = {}) {
       if (text.startsWith(LIVENESS_PREFIX)) {
         const nonce = text.slice(LIVENESS_PREFIX.length + "PING ".length);
         socket.sendText(`${LIVENESS_PREFIX}PONG ${nonce}`);
+        return;
+      }
+      if (text.startsWith("PERSEA-INPUT-RESUME/1")) {
+        attachment.frames.push("INPUT_RESUME");
+        if (attachment.mode !== "CONTROL") { closeWith(1011, "observe_mode"); return; }
+        socket.sendText("PERSEA-INPUT-RESUME/1 RESUMED");
         return;
       }
       let value;

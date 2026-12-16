@@ -842,6 +842,7 @@ type PaneRuntime = {
   transportGeneration: number;
   projectionDetail?: UnifiedInventoryDetail;
   initialClaimIntent?: boolean;
+  pendingTypingDropped?: boolean;
   sleepTarget?: SessionPreviewTarget;
 };
 
@@ -988,6 +989,7 @@ export class WorkspacePage {
   private opened = false;
   private torndown = false;
   private suspendedAt?: number;
+  private lastSuspendedAt?: number;
   // ONE snippets/clips service for the whole workspace document (clipboard): six
   // panes subscribe to it and share its single poll loop, and each pane's own
   // controller is what routes a snippet action to that pane's terminal.
@@ -2085,6 +2087,10 @@ export class WorkspacePage {
     this.applyFocusMarks();
     this.renderWorkspaceStrip();
     this.renderPanePicker();
+    const initialCoarse = this.win.matchMedia?.("(pointer: coarse)").matches === true;
+    if (!initialCoarse && this.designated && !this.chromeOwnsFocus()) {
+      this.focusPane(this.designated, false);
+    }
     await Promise.all([this.preferences.load(), ensureTerminalFontsLoaded()]);
     if (this.torndown) return;
     const navGen = this.navigationGeneration;
@@ -2189,6 +2195,49 @@ export class WorkspacePage {
 
   private handleCaptureKeyDown(event: KeyboardEvent): void {
     if (!event.isTrusted || this.torndown || event.isComposing || this.editing || this.savingAs) return;
+    if (
+      !event.repeat
+      && !event.ctrlKey
+      && !event.metaKey
+      && !event.altKey
+      && (event.key.length === 1 || event.key === "Enter" || event.key === "Backspace")
+    ) {
+      const target = event.target;
+      if (
+        target instanceof HTMLElement
+        && !this.shortcutActive
+        && !target.classList.contains("xterm-helper-textarea")
+        && !target.closest(".persea-unified-select, .persea-unified-reader")
+        && !(target.matches("input, textarea, select") || target.isContentEditable)
+        && !(target.closest("button, a") && (event.key === "Enter" || event.key === " "))
+      ) {
+        // No widget has focus (Safari never focuses a pressed button, and a Wake
+        // button that hides drops focus to <body>): the pending designated pane
+        // will claim focus at its grant, so this key was typed for it.
+        const cellEl = target.closest<HTMLElement>(".ws-cell")
+          ?? ((target === this.win.document.body || target === this.win.document.documentElement) && this.designated !== undefined && !this.chromeOwnsFocus()
+            ? this.panes.get(this.designated)?.cell.element : undefined);
+        if (cellEl) {
+          for (const pane of this.panes.values()) {
+            if (pane.cell.element !== cellEl) continue;
+            const stateKind = pane.cell.state().kind;
+            const awaitingAutomaticRecovery = !pane.live && (
+              stateKind === "resolving"
+              || stateKind === "connecting"
+              || stateKind === "catching_up"
+              || stateKind === "reconnecting"
+              || stateKind === "reattaching"
+              || this.wakingKeys.has(pane.cell.key)
+            );
+            if (awaitingAutomaticRecovery || pane.controller?.isInputGated() === true) {
+              if (pane.controller) pane.controller.notePendingHumanInputDropped();
+              else pane.pendingTypingDropped = true;
+            }
+            break;
+          }
+        }
+      }
+    }
     if (event.code !== "F6" || !event.altKey || !event.shiftKey || event.ctrlKey || event.metaKey) return;
     if (typeof event.getModifierState === "function" && event.getModifierState("AltGraph")) return;
     if (this.panes.size <= 1 && this.view?.zoomedKey() === undefined && !this.switcherTrigger) return;
@@ -3860,6 +3909,7 @@ export class WorkspacePage {
     }
 
     const navGen = ++this.navigationGeneration;
+    this.clearResumeTimers();
     this.wakingKeys.clear();
     this.cancelAllSleepPreviews();
     const destEntries = verdict.value;
@@ -4030,13 +4080,9 @@ export class WorkspacePage {
 
     // Phase 3: Commit destination layout, metadata, URL, and focus synchronously,
     // preserving scroll anchors across DOM moves, then present & resume restored
-    // Cool Pool panes once destination workspace ownership is fully committed.
+    // Cool Pool and still-suspended active-match panes once destination workspace
+    // ownership is fully committed.
     this.updateViewPreservingScroll(destTree);
-    for (const { pane } of activeMatches) {
-      if (pane.controller && !pane.controller.isPresented()) {
-        pane.controller.setPresented(true);
-      }
-    }
     this.workingTree = destTree;
     this.scratchId = undefined;
     this.record = target;
@@ -4047,11 +4093,20 @@ export class WorkspacePage {
     this.quickShellDrawer?.setWorkspaceScope(this.currentQuickShellScope());
     this.notesDrawer?.setWorkspaceContextLabel(target.name);
     const nextFontContext = this.currentFontScopeContext();
-    for (const { pane } of activeMatches) {
-      pane.controller?.setFontScopeContext(nextFontContext);
-    }
     let switchBatchReadAfter: number | undefined;
     const sharedBatchReadAfter = (): number => (switchBatchReadAfter ??= nextInventoryReadOrder());
+    for (const { pane } of activeMatches) {
+      pane.controller?.setFontScopeContext(nextFontContext);
+      if (pane.controller?.isSuspended()) {
+        try {
+          this.resumePooledPane(pane, this.lastSuspendedAt, sharedBatchReadAfter);
+        } catch {
+          pane.cell.setState(Object.freeze({ kind: "failed", reason: "attach_failed" }));
+        }
+      } else if (pane.controller && !pane.controller.isPresented()) {
+        pane.controller.setPresented(true);
+      }
+    }
     for (const { pane, parkedAt } of restoredPooledPanes) {
       pane.controller?.setFontScopeContext(nextFontContext);
       try {
@@ -4099,7 +4154,12 @@ export class WorkspacePage {
     this.renderPanePicker();
     if (this.designated && !this.fileDrawer?.containsFocus() && !this.quickShellDrawer?.containsFocus() && !this.dashboardOverlay?.isOpen) {
       const designatedPane = this.panes.get(this.designated);
-      this.focusPane(this.designated, !coarse && Boolean(designatedPane?.live));
+      const focusTerminal = !coarse && (
+        Boolean(designatedPane?.live)
+        || (designatedPane?.cell.element.dataset.wsSurface === "live"
+          && designatedPane?.controller?.capabilityMode() === "control")
+      );
+      this.focusPane(this.designated, focusTerminal);
     }
     this.dashboardOverlay?.syncContext();
 
@@ -4182,6 +4242,7 @@ export class WorkspacePage {
     const nextScratchId = generateScratchId(this.win);
     this.switchRequestGeneration += 1;
     this.navigationGeneration += 1;
+    this.clearResumeTimers();
     this.flushParkedPanes("undo");
     this.undoStack.length = 0;
 
@@ -4201,8 +4262,16 @@ export class WorkspacePage {
       this.panes.set(nextKey, activePane);
     }
     this.updateViewPreservingScroll(nextTree);
-    if (surviving && activePane.controller && !activePane.controller.isPresented()) {
-      activePane.controller.setPresented(true);
+    if (surviving && activePane.controller) {
+      if (activePane.controller.isSuspended()) {
+        try {
+          this.resumePooledPane(activePane, this.lastSuspendedAt);
+        } catch {
+          activePane.cell.setState(Object.freeze({ kind: "failed", reason: "attach_failed" }));
+        }
+      } else if (!activePane.controller.isPresented()) {
+        activePane.controller.setPresented(true);
+      }
     }
     this.workingTree = nextTree;
     this.record = undefined;
@@ -4733,6 +4802,7 @@ export class WorkspacePage {
     // a blank resolving card before live output presents.
     const prevFrame = this.existingSleepFrame(pane);
     this.wakingKeys.add(key);
+    this.designated = key;
     pane.initialClaimIntent = false;
     pane.cell.setRetainedSleepSurface(prevFrame !== undefined);
     pane.cell.setState(Object.freeze({
@@ -4740,6 +4810,11 @@ export class WorkspacePage {
       ...(prevFrame ? { frame: prevFrame } : {}),
       waking: true,
     }));
+    this.applyFocusMarks();
+    const wakeCoarse = this.win.matchMedia?.("(pointer: coarse)").matches === true;
+    if (!wakeCoarse && !this.chromeOwnsFocus()) {
+      this.focusPane(key, false);
+    }
     this.renderPanePicker();
     const snapshot = await this.paneSnapshot(pane);
     if (!snapshot || !this.paneCanAttach(pane, navGen) || !this.wakingKeys.has(key)) return;
@@ -5040,31 +5115,34 @@ export class WorkspacePage {
               ...(pane.projectionDetail ? { detail: pane.projectionDetail } : {}),
             }));
             if (isActive) this.schedulePanePickerRender();
-          } else if (frame.type === "MODE") {
-            pane.live = true;
-            pane.lastClose = undefined;
-            pane.controlMode = frame.mode === "OBSERVE" ? "observe" : "control";
-            pane.committedIncarnation = pane.identity?.incarnationKey;
-            if (isActive && (this.wakingKeys.has(pane.cell.key) || readSleepingPaneKeys(this.currentSleepScope(), this.win).has(pane.cell.key))) {
-              this.wakingKeys.delete(pane.cell.key);
-              pane.initialClaimIntent = undefined;
-              setPaneSleepingPreference(this.currentSleepScope(), pane.cell.key, false, this.win);
-            }
-            pane.cell.setRetainedSleepSurface(false);
-            pane.cell.setRetainedSurface(this.hasRetainedSurface(pane));
-            pane.cell.setState(Object.freeze({
-              kind: "live" as const,
-              columns: pane.columns,
-              rows: pane.rows,
-              mode: pane.controlMode,
-              ...(pane.projectionDetail ? { detail: pane.projectionDetail } : {}),
-            }));
-            if (isActive) {
-              this.schedulePanePickerRender();
-              this.renderWorkspaceStrip();
-            }
           } else if (frame.type === "END") {
             this.handlePaneTransportEnd(pane, frame.reason ?? "attachment_failed");
+          }
+        },
+        modeApplied: (generation: number, mode: "control" | "observe") => {
+          if (generation !== pane.transportGeneration) return;
+          const isActive = this.panes.get(pane.cell.key) === pane;
+          pane.live = true;
+          pane.lastClose = undefined;
+          pane.controlMode = mode;
+          pane.committedIncarnation = pane.identity?.incarnationKey;
+          if (isActive && (this.wakingKeys.has(pane.cell.key) || readSleepingPaneKeys(this.currentSleepScope(), this.win).has(pane.cell.key))) {
+            this.wakingKeys.delete(pane.cell.key);
+            pane.initialClaimIntent = undefined;
+            setPaneSleepingPreference(this.currentSleepScope(), pane.cell.key, false, this.win);
+          }
+          pane.cell.setRetainedSleepSurface(false);
+          pane.cell.setRetainedSurface(this.hasRetainedSurface(pane));
+          pane.cell.setState(Object.freeze({
+            kind: "live" as const,
+            columns: pane.columns,
+            rows: pane.rows,
+            mode: pane.controlMode,
+            ...(pane.projectionDetail ? { detail: pane.projectionDetail } : {}),
+          }));
+          if (isActive) {
+            this.schedulePanePickerRender();
+            this.renderWorkspaceStrip();
           }
         },
         transportClosed: (generation: number, reason: string) => {
@@ -5185,6 +5263,10 @@ export class WorkspacePage {
       ...this.paneHostPolicy(pane),
     });
     pane.controller = controller;
+    if (pane.pendingTypingDropped) {
+      pane.pendingTypingDropped = false;
+      controller.notePendingHumanInputDropped();
+    }
     controller.updateProjectionDetail(identity.incarnationKey, pane.projectionDetail);
     controller.connect();
   }
@@ -7591,7 +7673,9 @@ export class WorkspacePage {
     this.wakingKeys.clear();
     this.unsubscribePreviewCache?.();
     this.unsubscribePreviewCache = undefined;
-    this.suspendedAt = Date.now();
+    const now = Date.now();
+    this.suspendedAt = now;
+    this.lastSuspendedAt = now;
     this.flushParkedPanes();
     for (const pane of this.panes.values()) pane.controller?.suspend();
     this.quickShellDrawer?.suspend();

@@ -10,6 +10,16 @@ import (
 	"time"
 )
 
+// Bounded phase sentinel errors wrapped by Epoch.Finalize so callers can
+// classify teardown failures without parsing error strings.
+var (
+	ErrFinalizeEnd     = errors.New("finalize end")
+	ErrFinalizeInput   = errors.New("finalize input")
+	ErrFinalizeEgress  = errors.New("finalize egress")
+	ErrFinalizeRelease = errors.New("finalize attachment release")
+	ErrFinalizeCleanup = errors.New("finalize shadow cleanup")
+)
+
 type Config struct {
 	QuietInterval   time.Duration
 	MaximumInterval time.Duration
@@ -1087,7 +1097,7 @@ func (e *Epoch) Finalize(ctx context.Context) error {
 	defer e.cleanupMu.Unlock()
 	if !e.cleanup.complete && e.cleanup.err != nil && !e.cleanup.reported {
 		e.cleanup.reported = true
-		return errors.Join(e.cleanup.teardownErr, e.cleanup.err)
+		return errors.Join(e.cleanup.teardownErr, fmt.Errorf("%w: %w", ErrFinalizeCleanup, e.cleanup.err))
 	}
 	if !e.cleanup.complete {
 		e.mu.Lock()
@@ -1098,7 +1108,7 @@ func (e *Epoch) Finalize(ctx context.Context) error {
 	if e.cleanup.complete {
 		return e.cleanup.teardownErr
 	}
-	return errors.Join(e.cleanup.teardownErr, e.cleanup.err)
+	return errors.Join(e.cleanup.teardownErr, fmt.Errorf("%w: %w", ErrFinalizeCleanup, e.cleanup.err))
 }
 
 func (e *Epoch) finalizeCauseLocked() error {
@@ -1423,12 +1433,22 @@ func (e *Epoch) teardown() {
 	terminal := e.terminal
 	e.mu.Unlock()
 	e.cleanupMu.Lock()
-	teardownErr := errors.Join(terminal.endErr, inputErr, egressErr)
+	wrapPhase := func(phase, err error) error {
+		if err == nil {
+			return nil
+		}
+		return fmt.Errorf("%w: %w", phase, err)
+	}
+	teardownErr := errors.Join(
+		wrapPhase(ErrFinalizeEnd, terminal.endErr),
+		wrapPhase(ErrFinalizeInput, inputErr),
+		wrapPhase(ErrFinalizeEgress, egressErr),
+	)
 	cleanupCtx, cancel := context.WithTimeout(context.Background(), e.cutTimeout)
 	e.executeCleanupLocked(cleanupCtx, terminal.ownership)
 	cancel()
 	if e.attachments != nil {
-		teardownErr = errors.Join(teardownErr, e.attachments.ReleaseAttachment(e))
+		teardownErr = errors.Join(teardownErr, wrapPhase(ErrFinalizeRelease, e.attachments.ReleaseAttachment(e)))
 	}
 	e.cleanup.teardownErr = teardownErr
 	e.cleanupMu.Unlock()

@@ -1,5 +1,7 @@
 export type FrozenTerminalCellStyle = Readonly<{
   foreground?: string;
+  /** Exact terminal foreground identity (`p:<index>` or `r:<rgb>`) for live/frozen link parity. */
+  fgKey?: string;
   background?: string;
   bold?: true;
   dim?: true;

@@ -240,6 +240,10 @@
   }
 }
 
+/* The link bar is what the operator just asked for: the corner pills that it
+   would cover step aside until it closes. */
+.persea-unified-stage:has(> .persea-unified-link-pill:not([hidden])) > :is(.persea-unified-fit-chip, .persea-unified-scroll-bottom) { visibility: hidden; }
+
 /* Initial replay honesty. This is an inert overlay in the stage, not a grid
    row, so it cannot move the toolbar, change the Fit measurement, focus the
    terminal or intercept input. preferences supplies these custom properties; their
@@ -270,6 +274,7 @@
   align-items: flex-start;
   text-align: start;
 }
+.persea-unified-notices:has(> .persea-unified-paused:not([hidden])) ~ .persea-unified-stage .persea-unified-loading { padding-top: 4.75rem; }
 .persea-unified-loading__identity { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font: 600 0.82rem/1.3 ui-monospace, monospace; }
 .persea-unified-loading__detail { opacity: 0.72; font-size: 0.78rem; line-height: 1.3; }
 
@@ -290,20 +295,6 @@
   color: var(--persea-terminal-fg, #f3f4f6);
 }
 .persea-unified-select[hidden] { display: none; }
-.persea-unified-select__status {
-  position: absolute;
-  z-index: 1;
-  inset: 0.35rem 0.5rem auto;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  padding: 0.25rem 0.4rem;
-  border-radius: 0.3rem;
-  background: var(--persea-chrome-bg, #1b1e25);
-  color: var(--persea-chrome-muted-fg, #c5d5ec);
-  font-size: 0.76rem;
-}
-.persea-unified-select__status:empty { display: none; }
 .persea-unified-select__body {
   min-width: 0;
   min-height: 0;
@@ -358,144 +349,53 @@
 }
 @keyframes persea-frozen-cell-blink { 50% { opacity: 0; } }
 
-/* Out of grid flow, anchored to row 4 (.persea-unified-stage's exact grid
-   area): a calm, unobtrusive floating status pill over the top-right corner of
-   the stage so reconnecting or loading history never shrinks the viewport,
-   triggers ResizeObserver, overlaps any toolbar height, or shifts the outline. */
-.persea-unified-connection {
-  grid-row: 4 / 5;
-  grid-column: 1 / 2;
-  position: absolute;
-  top: 0.45rem;
-  right: 0.65rem;
-  z-index: 6;
+/* Failure card: the first item of the notice column. It scrolls inside itself
+   on a short pane instead of leaving the stage. */
+.persea-unified-notice {
+  flex: 0 1 auto;
+  width: min(34rem, 100%);
+  min-height: 0;
+  margin: 0;
+  overflow: auto;
+  padding: 0.9rem 1.1rem;
+  border: 1px solid var(--persea-notice-line);
+  border-radius: 0.875rem;
+  background: var(--persea-notice-bg);
+  color: var(--persea-notice-fg);
+  box-shadow: var(--persea-notice-shadow);
+  font-weight: 400;
+  pointer-events: auto;
+}
+.persea-unified-notice__headline { margin: 0 0 0.35rem; font-size: 1rem; }
+.persea-unified-notice__detail { margin: 0 0 0.4rem; }
+.persea-unified-notice__code { margin: 0 0 0.75rem; color: var(--persea-chrome-muted-fg, #c5d5ec); font: 0.75rem/1.4 ui-monospace, monospace; }
+.persea-unified-notice__actions { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; }
+.persea-unified-notice__actions > * {
   display: inline-flex;
   align-items: center;
-  gap: 0.42rem;
-  max-width: calc(100% - 1.3rem);
   box-sizing: border-box;
-  padding: 0.24rem 0.68rem 0.24rem 0.56rem;
-  border: 1px solid color-mix(in srgb, #f5b95b 42%, var(--persea-chrome-bg, #1b1e25));
-  border-radius: 999px;
-  background: color-mix(in srgb, var(--persea-chrome-bg, #1b1e25) 88%, #2e2412);
-  color: #fde3b4;
-  font: 500 0.76rem/1.25 system-ui, -apple-system, sans-serif;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  box-shadow: 0 6px 18px rgb(0 0 0 / 32%);
-  backdrop-filter: blur(8px);
-  -webkit-backdrop-filter: blur(8px);
-  pointer-events: none;
+  min-height: 32px;
+  padding: 0.3rem 0.75rem;
+  border: 1px solid var(--persea-control-line);
+  border-radius: 0.6rem;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-weight: 600;
+  text-decoration: none;
+  cursor: pointer;
 }
-/* When the top-right connection pill is active, position passing refusals and
-   toasts in a dedicated lower lane so both remain readable with zero overlap
-   at any window or split-pane width. */
-.persea-unified-connection:not(:empty) ~ .persea-unified-refusal,
-.persea-unified-connection:not(:empty) ~ .persea-unified-toast {
-  top: calc(2.4rem + var(--persea-unified-paused-offset, 0px));
-}
-.persea-unified-connection::before {
-  content: "";
-  flex: 0 0 auto;
-  width: 0.45rem;
-  height: 0.45rem;
-  border-radius: 50%;
-  background: #f5b95b;
-  animation: persea-connection-pulse 1.5s ease-in-out infinite;
-}
-@keyframes persea-connection-pulse {
-  0%, 100% { opacity: 1; }
-  50% { opacity: 0.35; }
-}
-@media (prefers-reduced-motion: reduce) {
-  .persea-unified-connection::before { animation: none; }
-}
-.persea-unified-connection:empty { display: none; }
-.persea-unified-terminal[data-theme="rose-pine-dawn"] .persea-unified-connection {
-  border-color: rgba(180, 120, 28, 0.42);
-  background: rgba(255, 250, 243, 0.92);
-  color: #7c4d0e;
-  box-shadow: 0 6px 18px rgba(87, 82, 121, 0.14);
-}
-.persea-unified-terminal[data-theme="rose-pine-dawn"] .persea-unified-connection::before {
-  background: #d48c28;
-}
-
-.persea-unified-notice {
-  grid-row: 4 / 5;
-  grid-column: 1 / 2;
-  position: absolute;
-  top: 0.75rem;
-  left: 50%;
-  transform: translateX(-50%);
-  z-index: 8;
-  margin: 0;
-  max-width: 34rem;
-  width: calc(100% - 2rem);
-  max-height: calc(100% - 1.5rem);
-  overflow: auto;
-  box-sizing: border-box;
-  padding: 1rem 1.25rem;
-  border: 1px solid #4a3d57;
-  border-radius: 0.55rem;
-  background: color-mix(in srgb, #1d1a24 94%, transparent);
-  box-shadow: 0 14px 36px rgb(0 0 0 / 52%);
-  backdrop-filter: blur(8px);
-  -webkit-backdrop-filter: blur(8px);
-}
-.persea-unified-terminal[data-theme="rose-pine-dawn"] .persea-unified-notice {
-  border-color: rgba(87, 82, 121, 0.28);
-  background: rgba(255, 250, 243, 0.96);
-  color: #575279;
-  box-shadow: 0 14px 36px rgba(87, 82, 121, 0.18);
-}
-.persea-unified-terminal[data-theme="rose-pine-dawn"] .persea-unified-notice__detail { color: #575279; }
-.persea-unified-terminal[data-theme="rose-pine-dawn"] .persea-unified-notice__code { color: #575279; }
-.persea-unified-terminal[data-theme="rose-pine-dawn"] .persea-unified-notice__take-control,
-.persea-unified-terminal[data-theme="rose-pine-dawn"] .persea-unified-notice__reconnect {
-  color: #fffaf3;
-  background: #286983;
-  border-color: #286983;
-}
-.persea-unified-terminal[data-theme="rose-pine-dawn"] .persea-unified-notice__observe {
-  color: #575279;
-  background: #f2e9e1;
-  border-color: rgba(87, 82, 121, 0.34);
-}
-.persea-unified-terminal[data-theme="rose-pine-dawn"] .persea-unified-notice__dashboard { color: #286983; }
-
-.persea-unified-notice[hidden] { display: none; }
-.persea-unified-notice__headline { margin: 0 0 0.4rem; font-size: 1.05rem; }
-.persea-unified-notice__detail { margin: 0 0 0.5rem; color: #c9cedd; }
-.persea-unified-notice__code { margin: 0 0 0.8rem; color: #8b93a7; font: 0.78rem/1.4 ui-monospace, monospace; }
-.persea-unified-notice__actions { display: flex; flex-wrap: wrap; align-items: center; gap: 0.6rem; }
-
+.persea-unified-notice__actions > [hidden] { display: none; }
 .persea-unified-notice__take-control,
 .persea-unified-notice__reconnect {
-  color: inherit;
-  background: #14503d;
-  border: 1px solid #28755b;
-  border-radius: 0.35rem;
-  padding: 0.45rem 0.75rem;
+  border-color: var(--persea-accent, #8fc7ff);
+  background: var(--persea-accent, #8fc7ff);
+  color: var(--persea-page-bg, #0b0f14);
 }
-.persea-unified-notice__observe {
-  display: inline-flex;
-  align-items: center;
-  color: #e6edf3;
-  background: #232b3a;
-  border: 1px solid #596883;
-  border-radius: 0.35rem;
-  padding: 0.45rem 0.75rem;
-  text-decoration: none;
+.persea-unified-notice__actions > :focus-visible { outline: 2px solid var(--persea-accent, #8fc7ff); outline-offset: 2px; }
+@media (pointer: coarse) {
+  .persea-unified-notice__actions > * { min-width: 44px; min-height: 44px; }
 }
-.persea-unified-notice__observe:hover { border-color: #9fd1ff; }
-.persea-unified-notice__observe:focus-visible { outline: 2px solid #9fd1ff; outline-offset: 2px; }
-
-.persea-unified-notice__take-control[hidden],
-.persea-unified-notice__observe[hidden],
-.persea-unified-notice__reconnect[hidden] { display: none; }
-.persea-unified-notice__dashboard { color: #9fd1ff; }
 
 .persea-unified-terminal[data-image-drop="active"] .persea-unified-scroll { position: relative; outline: 2px dashed var(--persea-accent, #8fc7ff); outline-offset: -4px; }
 .persea-unified-terminal[data-image-drop="active"] .persea-unified-scroll::after {

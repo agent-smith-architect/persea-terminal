@@ -472,6 +472,166 @@ assertOk(!concealedCopy.plain.includes("SECRET") && !concealedCopy.html.includes
   assertOk(parenSingleRich);
   assertEqual(parenSingleRich.plain, "(https://docs.example.org/guides/very-long-section/index.html)");
   assertOk(parenSingleRich.html.includes("(https://docs.example.org/guides/very-long-section/index.html)"));
+
+  // Style discontinuity veto: an underlined extensionless URL followed by unstyled
+  // prose (`passed.`) or a foreground-color change MUST NOT merge in either the
+  // styled pass or the text-only fallback, matching live hover/click behavior.
+  function makeStyledCopyLine(
+    parts: ReadonlyArray<Readonly<{ text: string; underline?: boolean; fgPalette?: number; fgRgb?: number }>>,
+    lineCols: number,
+  ) {
+    const cells: Array<ReturnType<typeof fakeCell>> = [];
+    for (const part of parts) {
+      for (const ch of part.text) {
+        const base = fakeCell(ch, part.fgRgb);
+        cells.push({
+          ...base,
+          isUnderline: () => Boolean(part.underline),
+          isFgDefault: () => (part.fgPalette === undefined && part.fgRgb === undefined),
+          isFgPalette: () => part.fgPalette !== undefined,
+          isFgRGB: () => part.fgRgb !== undefined,
+          getFgColor: () => (part.fgPalette ?? part.fgRgb ?? 0),
+        });
+      }
+    }
+    while (cells.length < lineCols) cells.push(fakeCell(" "));
+    return {
+      isWrapped: false,
+      getCell: (col: number) => cells[col] ?? fakeCell(" "),
+    };
+  }
+
+  const vetoCols = 117;
+  const prUrl = "https://github.com/example-org/example-terminal-repo-demo/pull/137/checks/889900112233";
+  const vetoLines = [
+    makeStyledCopyLine([
+      { text: "  All 17 checks on PR #137 " },
+      { text: prUrl, underline: true },
+    ], vetoCols),
+    makeStyledCopyLine([
+      { text: "  passed. Merging next." },
+    ], vetoCols),
+  ];
+  const rawVetoSelection = `  All 17 checks on PR #137 ${prUrl}\n  passed. Merging next.`;
+  const vetoTerm = {
+    cols: vetoCols,
+    options: { fontFamily: "monospace", fontSize: 14, theme: { background: "#0b0f14", foreground: "#e6edf3" } },
+    hasSelection: () => true,
+    getSelection: () => rawVetoSelection,
+    getSelectionPosition: () => ({ start: { x: 0, y: 0 }, end: { x: 23, y: 1 } }),
+    buffer: { active: { length: vetoLines.length, getLine: (row: number) => vetoLines[row] } },
+  } as unknown as Terminal;
+  const vetoRich = extractLiveSelectionRichCopy(vetoTerm, 14);
+  assertOk(vetoRich, "styled discontinuity copy must still succeed");
+  assertEqual(
+    vetoRich.plain,
+    rawVetoSelection,
+    "underlined PR URL followed by unstyled `passed.` must NOT merge during rich copy",
+  );
+  assertOk(!vetoRich.html.includes("889900112233passed."), "HTML rich copy must NOT merge across underline break");
+
+  // Single-URL selection crossing an underline/color discontinuity must ALSO veto
+  // the fallback unwrapHardWrappedLinkSelection path (including palette 196 vs RGB red).
+  const colorSplitLines = [
+    makeStyledCopyLine([{ text: "  " }, { text: prUrl, underline: true, fgPalette: 196 }], vetoCols),
+    makeStyledCopyLine([{ text: "  " }, { text: "extra", underline: true, fgRgb: 0xff0000 }], vetoCols),
+  ];
+  const rawColorSplit = `${prUrl}\n  extra`;
+  const colorSplitTerm = {
+    cols: vetoCols,
+    options: { fontFamily: "monospace", fontSize: 14, theme: { background: "#0b0f14", foreground: "#e6edf3" } },
+    hasSelection: () => true,
+    getSelection: () => rawColorSplit,
+    getSelectionPosition: () => ({ start: { x: 2, y: 0 }, end: { x: 7, y: 1 } }),
+    buffer: { active: { length: colorSplitLines.length, getLine: (row: number) => colorSplitLines[row] } },
+  } as unknown as Terminal;
+  const colorSplitRich = extractLiveSelectionRichCopy(colorSplitTerm, 14);
+  assertOk(colorSplitRich);
+  assertEqual(
+    colorSplitRich.plain,
+    rawColorSplit,
+    "palette-196 underlined URL + RGB-0xff0000 continuation must veto both styled and fallback unwrapping",
+  );
+
+  // Frozen snapshot parity for the exact same palette-196 vs RGB-0xff0000 discontinuity.
+  const frozenColorSplit: FrozenTerminalSnapshot = {
+    bufferType: "normal",
+    columns: vetoCols,
+    rows: 2,
+    baseY: 0,
+    viewportY: 0,
+    fontFamily: "monospace",
+    fontSizePixels: 14,
+    rowHeightPixels: 18,
+    lines: [
+      {
+        text: `  ${prUrl}`,
+        copyText: `  ${prUrl}`,
+        isWrapped: false,
+        segments: [
+          { text: "  ", style: {} },
+          { text: prUrl, style: { underline: true, foreground: "#ff0000", fgKey: "p:196" } },
+        ],
+      },
+      {
+        text: "  extra",
+        copyText: "  extra",
+        isWrapped: false,
+        segments: [
+          { text: "  ", style: {} },
+          { text: "extra", style: { underline: true, foreground: "#ff0000", fgKey: "r:16711680" } },
+        ],
+      },
+    ],
+  };
+  const frozenColorCopy = extractFrozenRangeRichCopy(
+    frozenColorSplit,
+    { row: 0, offset: 2 },
+    { row: 1, offset: 7 },
+    { background: "#0b0f14", foreground: "#e6edf3" },
+  );
+  assertOk(frozenColorCopy);
+  assertEqual(
+    frozenColorCopy.plain,
+    rawColorSplit,
+    "frozen rich copy must match live rich copy on palette vs RGB fgKey discontinuity",
+  );
+
+  // Inverse-video default-fg underlined URL + normally underlined continuation
+  // must unwrap cleanly in BOTH live and frozen rich copy via explicit empty fgKey.
+  const invPart1 = "https://example.org/inverse-wrap-url-reaching-wrap-column/part-";
+  const invPart2 = "tail/index.html";
+  const invLiveLines = [
+    {
+      isWrapped: false,
+      getCell: (col: number) => {
+        const text = `  ${invPart1}`;
+        if (col < 2 || col >= text.length) return fakeCell(col < text.length ? text[col]! : " ");
+        const base = fakeCell(text[col]!);
+        return { ...base, isUnderline: () => true, isInverse: () => true };
+      },
+    },
+    {
+      isWrapped: false,
+      getCell: (col: number) => {
+        const text = `  ${invPart2}`;
+        if (col < 2 || col >= text.length) return fakeCell(col < text.length ? text[col]! : " ");
+        const base = fakeCell(text[col]!);
+        return { ...base, isUnderline: () => true };
+      },
+    },
+  ];
+  const invLiveTerm = {
+    cols: 80,
+    options: { fontFamily: "monospace", fontSize: 14, theme: { background: "#0b0f14", foreground: "#e6edf3" } },
+    hasSelection: () => true,
+    getSelection: () => `${invPart1}\n  ${invPart2}`,
+    getSelectionPosition: () => ({ start: { x: 2, y: 0 }, end: { x: 2 + invPart2.length, y: 1 } }),
+    buffer: { active: { length: invLiveLines.length, getLine: (row: number) => invLiveLines[row] } },
+  } as unknown as Terminal;
+  const invLiveRich = extractLiveSelectionRichCopy(invLiveTerm, 14);
+  assertOk(invLiveRich);
+  assertEqual(invLiveRich.plain, `${invPart1}${invPart2}`, "live inverse-video default-fg underlined wrap must unwrap cleanly");
 }
 
 console.log("terminal_rich_copy: PASS");

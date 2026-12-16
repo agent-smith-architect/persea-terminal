@@ -33,7 +33,7 @@ function mount(name: string): Mounted {
     claimFocusOnCommit: () => false,
   });
   const state = page as any;
-  state.showToast = (text: string) => { toasts.push(text); };
+  state.showStickyNotice = (text: string) => { toasts.push(text); };
   return { root, page, state, sent, finalized, toasts };
 }
 

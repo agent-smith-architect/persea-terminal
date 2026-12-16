@@ -55,7 +55,7 @@ import { extractFrozenRangeRichCopy, extractLiveSelectionRichCopy, frozenStyleKe
 import { TerminalHistoryBackdrop, applyFrozenCellStyle } from "./terminal_history_backdrop";
 import { TerminalReaderSplit, type ReaderSplitSyncState } from "./terminal_reader_split";
 import { isAutomatedTerminalReply, isTerminalQueryReply, shouldScrollToBottomOnTerminalData } from "./terminal_input_scroll";
-import { bufferLineSource, buildBuiltInFileUrl, formatFileLinkLabel, frozenLineSource, hasFileLinkDestination, normalizeAbsoluteDirPath, parseRelativePathCandidate, parseSafeHttpUrl, resolveLinkAt, resolveOscLinkUri, resolveSingleSelectedLink, unwrapHardWrappedLinkSelection, type FileLinkTarget, type LinkResolveOptions, type LinkSegment, type ResolvedTerminalLink } from "./terminal_links";
+import { MAX_LINK_CHARS, bufferLineSource, buildBuiltInFileUrl, cellFgStyleKey, formatFileLinkLabel, frozenLineSource, hasFileLinkDestination, normalizeAbsoluteDirPath, parseRelativePathCandidate, parseSafeHttpUrl, resolveLinkAt, resolveOscLinkUri, resolveSingleSelectedLink, unwrapHardWrappedLinkSelection, type FileLinkTarget, type LinkResolveOptions, type LinkSegment, type ResolvedTerminalLink } from "./terminal_links";
 import { TerminalLinkUI, isApplePlatform, isLinkActivationModifier, isLinkActivationModifierKey, openSafeExternalUrl, type LinkAnchorRect } from "./terminal_links_ui";
 import { RelativeFileStatVerifier, statMatchesTarget, type StatVerifyResult } from "./terminal_links_stat";
 import { flattenSearchSegments, formatSearchCountLabel, pickInitialMatchIndex, searchTerminalBuffer, stepSearchMatchIndex, type SearchHighlightSegment, type TerminalSearchMatch } from "./terminal_search";
@@ -89,10 +89,8 @@ const MAX_CATCH_UP_FAILURES = 3;
 // A cross-device reopen may auto-take control this many times before it stops
 // fighting, so two devices reopening each other cannot ping-pong forever.
 const MAX_AUTO_TAKEOVERS = 3;
-const INPUT_SATURATED_NOTICE = "Input not sent — the connection is busy";
 const CANCEL = Uint8Array.of(0x18);
 type InputSend = Readonly<{ result: PortSendResult; ordinal: number }>;
-const INPUT_CATCHING_UP_NOTICE = "Input not sent — history is still loading";
 // The history backlog follows COMMIT and the first MODE marks its end. On a
 // slow link that takes long enough to notice, so the strip says so before a
 // refused keystroke has to.
@@ -139,15 +137,15 @@ export type { CommitFocusContext } from "./unified_focus_claim";
 
 // How long the transient toast stays up.
 const TOAST_MS = 3_000;
-// The space between the typing-paused notice and a passing notice below it.
-const PAUSED_NOTICE_GAP_PX = 6;
+// How often a pending Resume typing press asks the broker again.
+const TYPING_RESUME_RETRY_MS = 500;
 const UNIFIED_EXPLAINERS: ReadonlyArray<Readonly<{ topic: UnifiedExplainerTopic; title: string; detail: string }>> = Object.freeze([
   Object.freeze({ topic: "copy", title: "Copy", detail: "Copies the selection to this device and adds it to your shared Clipboard. Copying selected Persea text with the device’s Copy command also shares it; copies made in other apps can be pasted or saved from Clipboard." }),
   Object.freeze({ topic: "select", title: "Select", detail: "Freezes a selectable copy of the terminal so you can select text with your finger (a long press on the terminal does the same). Tap blank terminal space to return to typing, or tap Select again or press Escape to leave without copying." }),
   Object.freeze({ topic: "paste", title: "Paste / Copy", detail: "Opens Clipboard with Paste from this device at the top and your shared items below. Pasting text never appends Enter (unsafe multiline text and images open in the composer for review); Save from device stores an item without pasting. While text is selected, this control becomes Copy." }),
   Object.freeze({ topic: "fit", title: "tmux Fit rows / cols", detail: "Changes the real tmux window size for all connected clients. Rows resizes in place; Cols rebuilds this session at the column count that fits the visible width. Both run only when you tap them and fix the tmux window at the new size. To give sizing back to other clients, run tmux set-option -wu window-size in that window." }),
   Object.freeze({ topic: "view", title: "Text size and tmux size", detail: "Opens two separate controls: Text size (this pane only, never resizes tmux) and tmux window (resizes the real tmux session for all connected clients)." }),
-  Object.freeze({ topic: "size", title: "tmux window size", detail: "Type columns and rows, then Apply. A row-only change resizes in place; a column change rebuilds this session at that width, carrying the rows you typed. Like Fit rows / cols, Apply fixes the tmux window at that size for every terminal attached to this session." }),
+  Object.freeze({ topic: "size", title: "tmux window size", detail: "Type rows and columns, then Apply. A row-only change resizes in place; a column change rebuilds this session at that width, carrying the rows you typed. Like Fit rows / cols, Apply fixes the tmux window at that size for every terminal attached to this session." }),
   Object.freeze({ topic: "sessions", title: "Sessions", detail: "Choose a named session for this terminal view, or return to the Dashboard." }),
 ]);
 
@@ -392,7 +390,6 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   private activeOscLink?: Readonly<{ url: string; raw: string; copyText: string; kind: "url" | "file"; file?: FileLinkTarget; range: IBufferRange; snapshotText: string; generation: number }>;
   private lastLinkPointer?: Readonly<{ surface: "terminal" | "reader" | "select"; clientX: number; clientY: number }>;
   private quietResumeActive = false;
-  private pauseOnPreControlDrop = false;
   private quietResumeTimer?: number;
   private quietResumePendingStatus?: string;
   private pendingDesktopLink?: Readonly<{
@@ -665,12 +662,22 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   // the operator presses Resume typing (see pauseTyping).
   private typingPaused = false;
   private typingResumePending = false;
+  private typingResumeTimer?: ReturnType<typeof setTimeout>;
+  // Input sent before the pause has no result: the paused notice says so.
+  private pausedUncertain = false;
   // Background auto-resume state used only when a non-user terminal protocol
   // reply (never human typing) was refused with input_paused by the broker.
   private silentResumePending = false;
   private silentResumeAttempts = 0;
   private silentResumeGeneration = 0;
   private silentResumeTimer?: unknown;
+  // FIFO queue of in-flight INPUT_RESUME requests on the current generation so
+  // resume requests are serialized and a stale silent or cancelled manual reply
+  // can never unpause human typing.
+  private readonly resumeInFlightQueue: Array<"silent" | "manual" | "cancelled"> = [];
+  // True only inside deliverText() (Composer Insert / Snippet / Paste), where
+  // the caller owns the whole atomic payload and keeps the draft on NOT_SENT.
+  private inManagedDelivery = false;
   // What became of the INPUT frames this generation sent (input_results.ts):
   // how many the transport accepted, how many have a result, which ordinals
   // carried genuine user input, and the composer Inserts waiting for theirs.
@@ -690,7 +697,6 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   private readonly reconnectButton: HTMLButtonElement;
   private takeoverPending = false;
   private firstCommitPublished = false;
-  private sessionCommittedOnce = false;
   // The control grant, mirroring the legacy page: input is refused by the
   // broker until a MODE_REQUEST → MODE(CONTROL) round-trip completes, and the
   // front door turns that refusal into a socket close. sendInput, the composer,
@@ -836,7 +842,6 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   private sessionSwitchPending = false;
   private readonly selectOverlay: HTMLElement;
   private readonly selectBody: HTMLElement;
-  private readonly selectStatus: HTMLElement;
   private readonly selectContextButton: HTMLButtonElement;
   private readonly selectWord: HTMLSpanElement;
   private readonly pasteWord: HTMLSpanElement;
@@ -1115,8 +1120,6 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     fontResetButton.type = "button";
     fontResetButton.className = "persea-unified-view-popover__font-reset";
     fontResetButton.textContent = "Reset";
-    fontResetButton.hidden = true;
-    textSectionHead.append(textHeading, fontResetButton);
 
     const viewZoom = document.createElement("div");
     viewZoom.className = "persea-unified-view-popover__zoom";
@@ -1135,16 +1138,10 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     zoomIn.textContent = "Zoom in";
     zoomIn.setAttribute("aria-label", "Zoom in");
     zoomIn.title = "Increase text size (this view only)";
-    viewZoom.append(zoomOut, fontReadout, zoomIn);
+    textSectionHead.append(textHeading, fontReadout);
 
     const textFitRow = document.createElement("div");
     textFitRow.className = "persea-unified-text-fit";
-    textFitRow.setAttribute("role", "group");
-    textFitRow.setAttribute("aria-label", "Fit text");
-    const textFitLabel = document.createElement("span");
-    textFitLabel.className = "persea-unified-text-fit__label";
-    textFitLabel.setAttribute("aria-hidden", "true");
-    textFitLabel.textContent = "Fit text";
     const makeTextFitButton = (mode: TerminalFontFit, label: string, ariaLabel: string, title: string): HTMLButtonElement => {
       const btn = document.createElement("button");
       btn.type = "button";
@@ -1159,10 +1156,8 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     const fitTextBoth = makeTextFitButton("both", "Both", "Fit text (both)", "Fit text to width and height (this view only)");
     const fitTextWidth = makeTextFitButton("width", "Width", "Fit text (width)", "Fit text to width; scroll vertically (this view only)");
     const fitTextHeight = makeTextFitButton("height", "Height", "Fit text (height)", "Fit text to height; scroll horizontally if needed (this view only)");
-    const textFitGroup = document.createElement("div");
-    textFitGroup.className = "persea-unified-text-fit__group";
-    textFitGroup.append(fitTextBoth, fitTextWidth, fitTextHeight);
-    textFitRow.append(textFitLabel, textFitGroup);
+    viewZoom.append(zoomOut, fitTextBoth, zoomIn);
+    textFitRow.append(fitTextHeight, fitTextWidth, fontResetButton);
     textSection.append(textSectionHead, viewZoom, textFitRow);
 
     this.textSectionScope = textScope;
@@ -1883,14 +1878,9 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     selectOverlay.className = "persea-unified-select";
     selectOverlay.hidden = true;
     selectOverlay.setAttribute("aria-label", "Frozen terminal selection");
-    const selectStatus = document.createElement("span");
-    selectStatus.className = "persea-unified-select__status";
-    selectStatus.textContent = "";
-    selectStatus.setAttribute("role", "status");
-    selectStatus.setAttribute("aria-live", "polite");
     const selectBody = document.createElement("div");
     selectBody.className = "persea-unified-select__body";
-    selectOverlay.append(selectStatus, selectBody);
+    selectOverlay.append(selectBody);
     stage.append(viewport, readerSplit.panel, readerSplit.divider, fitWidthChip, scrollBottomButton, loading, quick.dock, selectOverlay);
     this.linkUI = new TerminalLinkUI({
       stage,
@@ -1905,7 +1895,6 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     });
     this.selectOverlay = selectOverlay;
     this.selectBody = selectBody;
-    this.selectStatus = selectStatus;
     this.cleanupListeners.push(bindFrozenSelectionInput(selectBody,
       () => !this.closed && this.selectMode ? this.selectEpoch : undefined,
       () => this.exitSelectMode(true),
@@ -2080,17 +2069,37 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       }, () => !this.closed, () => this.keyInteractionGeneration),
     );
 
-    shell.append(toolbar, connectionStatus, notice, stage, composerDock, this.keysPanel.element, keyBar, paused, refusal, toast, searchBar, copyStatus);
-    // A passing notice shown while typing is paused goes below the paused
-    // notice instead of covering its button: the strip and the toast read
-    // this offset, which is zero while the paused notice is not shown.
-    const pausedResize = new ResizeObserver(() => {
-      if (this.closed || !this.presented) return;
-      const height = paused.getBoundingClientRect().height;
-      shell.style.setProperty("--persea-unified-paused-offset", height > 0 ? `${Math.ceil(height) + PAUSED_NOTICE_GAP_PX}px` : "0px");
-    });
-    pausedResize.observe(paused);
-    this.cleanupListeners.push(() => pausedResize.disconnect());
+    // Until the grant claims focus (or while a pending resize/width-refit gates
+    // input), a typed key can land on <body>, <html>, or non-editable toolbar
+    // chrome and be lost without the terminal hearing it; its tail must not run
+    // as a command.
+    if (!this.workspaceCellMode) {
+      const onEarlyKey = (event: KeyboardEvent): void => {
+        if (this.closed || !this.presented || !event.isTrusted || event.isComposing || event.repeat || event.ctrlKey || event.metaKey || event.altKey) return;
+        const target = event.target;
+        if (!(target instanceof HTMLElement) || !this.isInputGated()) return;
+        if (
+          target !== document.body
+          && target !== document.documentElement
+          && (!this.shell.contains(target) || target.classList.contains("xterm-helper-textarea") || target.closest(".persea-unified-select, .persea-unified-reader"))
+        ) return;
+        if (target.matches("input, textarea, select") || target.isContentEditable) return;
+        if (target.closest("button, a") && (event.key === "Enter" || event.key === " ")) return;
+        if (event.key.length !== 1 && event.key !== "Enter" && event.key !== "Backspace") return;
+        this.notePendingHumanInputDropped();
+      };
+      window.addEventListener("keydown", onEarlyKey, true);
+      this.cleanupListeners.push(() => window.removeEventListener("keydown", onEarlyKey, true));
+    }
+
+    // Every passing surface lives in one column over the stage; the order here
+    // is the order on screen (see .persea-unified-notices).
+    const notices = document.createElement("div");
+    notices.className = "persea-unified-notices";
+    notices.setAttribute("role", "group");
+    notices.setAttribute("aria-label", "Terminal notifications");
+    notices.append(notice, searchBar, connectionStatus, paused, refusal, toast);
+    shell.append(toolbar, notices, stage, composerDock, this.keysPanel.element, keyBar, copyStatus);
     const keysPointerDown = (event: PointerEvent): void => { this.keysPointers.add(event.pointerId); };
     const keysPointerEnd = (event: PointerEvent): void => {
       // Wait until the activation handler has completed before moving controls.
@@ -2255,6 +2264,15 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     });
     this.terminal.attachCustomKeyEventHandler((event) => {
       if (this.syntheticKeyDepth > 0) return true;
+      if (!this.closed && !this.selectMode && this.typingPaused && event.key === "Tab"
+        && !event.ctrlKey && !event.altKey && !event.metaKey && this.pausedResumeButton.getClientRects().length > 0) {
+        // Nothing typed is sent while paused, so Tab is free to reach the one way out.
+        if (event.type === "keydown") {
+          event.preventDefault();
+          this.pausedResumeButton.focus({ preventScroll: true });
+        }
+        return false;
+      }
       if (!this.closed && !this.selectMode && !event.isComposing && this.isTerminalSearchShortcut(event)) {
         if (event.type === "keydown") {
           event.preventDefault();
@@ -2874,7 +2892,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       bindGenerationFencedClickActivation(fitTextBoth, () => this.requestTextFit("both"), () => !this.closed, () => this.keyInteractionGeneration),
       bindGenerationFencedClickActivation(fitTextWidth, () => this.requestTextFit("width"), () => !this.closed, () => this.keyInteractionGeneration),
       bindGenerationFencedClickActivation(fitTextHeight, () => this.requestTextFit("height"), () => !this.closed, () => this.keyInteractionGeneration),
-      bindGenerationFencedClickActivation(fontResetButton, () => this.resetFontToDefault(), () => !this.closed, () => this.keyInteractionGeneration),
+      bindGenerationFencedClickActivation(fontResetButton, () => this.resetFontToDefault(), () => !this.closed && fontResetButton.getAttribute("aria-disabled") !== "true", () => this.keyInteractionGeneration),
     );
     this.syncFontPresentation();
     // These top-row controls share one tap/long-press recognizer. The committed
@@ -2914,7 +2932,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
         this.pasteCopyFailed = false;
       }
       this.historyBackdrop.syncSelection(this.terminal.getSelectionPosition());
-      this.renderSheetState();
+      if (this.sheetOpen) this.renderSheetState();
       // A mouse selection turns the Paste slot into Copy on a fine pointer too.
       this.renderContextualSelectionState();
     }));
@@ -3228,7 +3246,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       openLinkTile,
       (event) => {
         if (!event.isTrusted || this.closed || openLinkTile.disabled) return;
-        const selected = resolveSingleSelectedLink(this.contextualSelectionText(), this.linkResolveOptions());
+        const selected = this.resolveContextualSelectedLink();
         if (!selected) return;
         this.setSheet(false);
         if (selected.relative) {
@@ -3627,7 +3645,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     setAvailability(this.sheetHideKeyboardTile, keyboardVisible ? "" : "Keyboard is closed");
     this.sheetHideKeyboardTile.hidden = !keyboardVisible;
     const linkOpts = this.linkResolveOptions();
-    const selectedLink = resolveSingleSelectedLink(this.contextualSelectionText(), linkOpts);
+    const selectedLink = this.resolveContextualSelectedLink(linkOpts);
     const linkUnavailableReason = hasFileLinkDestination(linkOpts) ? "Select a single HTTP(S) URL or file path" : "Select a single HTTP(S) URL";
     setAvailability(this.sheetOpenLinkTile, selectedLink ? "" : linkUnavailableReason);
     this.sheetOpenLinkTile.hidden = !selectedLink;
@@ -4153,8 +4171,10 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
           foreground = background ?? theme.background;
           background = originalForeground;
         }
+        const fgKey = cell.isInvisible() ? "" : cellFgStyleKey(cell);
         const style: FrozenTerminalCellStyle = Object.freeze({
           ...(foreground ? { foreground } : {}),
+          fgKey,
           ...(background ? { background } : {}),
           ...(cell.isBold() ? { bold: true as const } : {}),
           ...(cell.isDim() ? { dim: true as const } : {}),
@@ -4355,7 +4375,6 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.viewport.inert = true;
     this.viewport.setAttribute("aria-hidden", "true");
     this.selectOverlay.hidden = false;
-    this.selectStatus.textContent = "";
     this.selectBody.scrollTop = this.viewport.scrollTop;
     this.selectBody.scrollLeft = this.viewport.scrollLeft;
     if (cell) this.selectFrozenCell(this.selectSnapshot, cell);
@@ -4410,7 +4429,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       this.iosBackspace.onXtermOperationComplete();
     }
     this.renderContextualSelectionState();
-    this.renderSheetState();
+    if (this.sheetOpen) this.renderSheetState();
   }
 
   private frozenPoint(node: Node, offset: number): FrozenTerminalPoint | undefined {
@@ -4450,10 +4469,9 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.selectSelectionRange = value === "" ? undefined : nextRange;
     if (changed) {
       this.selectCopyAttempt += 1;
-      this.selectStatus.textContent = "";
     }
     this.renderContextualSelectionState();
-    this.renderSheetState();
+    if (this.sheetOpen) this.renderSheetState();
   }
 
   // Select is a toggle: the second tap always leaves the frozen overlay, with
@@ -4468,6 +4486,33 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   private contextualSelectionText(): string {
     if (this.selectMode) return this.selectSelectionValue;
     return this.terminal.hasSelection() ? this.terminal.getSelection() : "";
+  }
+
+  // Style-aware single-link resolution for the Open link sheet action: multi-line
+  // selections reuse the rich-copy unwrapper so an explicit underline/color
+  // discontinuity vetoes joining across rows just like hover, click, and copy.
+  private resolveContextualSelectedLink(options = this.linkResolveOptions()): ReturnType<typeof resolveSingleSelectedLink> {
+    const raw = this.contextualSelectionText();
+    // This runs on every selection change: a selection far longer than any link
+    // or spanning dozens of sparse rows never needs the styled rows built.
+    if (!raw || raw.length > MAX_LINK_CHARS * 2) return undefined;
+    const trimmed = raw.trim();
+    if (!trimmed) return undefined;
+    // A line break around the link (a triple click takes one) joins nothing.
+    if (trimmed.includes("\n")) {
+      let newlines = 0;
+      for (let i = 0; i < trimmed.length; i += 1) {
+        if (trimmed.charCodeAt(i) === 10 && ++newlines > 16) return undefined;
+      }
+      const rich = this.selectMode
+        ? this.frozenSelectionRichCopy()
+        : extractLiveSelectionRichCopy(this.terminal, this.renderedFontSize());
+      if (rich) {
+        const plain = rich.plain.trim();
+        return plain.includes("\n") ? undefined : resolveSingleSelectedLink(plain, options);
+      }
+    }
+    return resolveSingleSelectedLink(trimmed, options);
   }
 
   private renderContextualSelectionState(): void {
@@ -4590,7 +4635,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     void this.copyToClips(copyText, rich?.html).then((result) => {
       if (!this.selectMode || epoch !== this.selectEpoch || attempt !== this.selectCopyAttempt) return;
       if (!result.local) {
-        this.selectStatus.textContent = "Copy failed · selection remains frozen";
+        this.showRefusalNotice("Copy failed · selection remains frozen");
         this.showPasteSlotCopyFailed();
         return;
       }
@@ -4969,6 +5014,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.lastQueuedWrite = undefined;
     this.pendingProtocolReplies.length = 0;
     this.clearSilentInputResume();
+    this.resumeInFlightQueue.length = 0;
     this.resolveWriteDrainWaiters();
     this.resetTypingResumePending();
     this.lastLiveSyncAt = -Infinity;
@@ -4982,10 +5028,6 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.modeReceived = false;
     this.modeFrameSeen = false;
     this.modeOrderSerial++;
-    // Any transport opened after the current session has already committed is
-    // a recovery admission: guard human typing between COMMIT and MODE(CONTROL)
-    // so a dropped prefix can never leave a truncated command tail to execute.
-    if (this.sessionCommittedOnce) this.pauseOnPreControlDrop = true;
     // The ordinary vertical Fit is socket-local and never resent. An explicit
     // width refit is different: transportClosed classified whether this is its
     // typed generation_refit handoff or a terminal/unrelated close, so its
@@ -5036,7 +5078,6 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       this.autoTakeoverAttempts = 0;
       this.claimIntent = false;
       this.controlLostAt = undefined;
-      this.sessionCommittedOnce = true;
       if (!this.firstCommitPublished) {
         this.firstCommitPublished = true;
         this.options.onFirstCommit?.();
@@ -5111,7 +5152,11 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
           this.options.port.connectionCaughtUp?.(generation);
         }
         this.modeReceived = true;
-        this.pauseOnPreControlDrop = false;
+        this.options.onModeApplied?.(this.controlGranted ? "control" : "observe", generation);
+        if (firstMode) {
+          this.armStickyNoticeDismiss();
+          this.requestTypingResume();
+        }
         if (firstMode && this.options.capabilityMode === "control") {
           if (this.controlGranted && this.claimFocusOnCommit()) {
             this.focusTerminalPreservingKeyboard();
@@ -5222,8 +5267,8 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     if (closeClass !== "internal") {
       this.admittedViaTakeover = false;
       if (!this.pendingStickyNotice) this.hideRefusalNotice();
+      else this.pauseStickyNoticeDismiss();
       this.closePresentationOverlays(true);
-      if (this.sessionCommittedOnce) this.pauseOnPreControlDrop = true;
     }
     if (closeClass === "transient" && this.committed && this.options.capabilityMode === "control"
       && this.presented && document.visibilityState === "visible") {
@@ -5233,11 +5278,12 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       // lease cleanly; any lease_held on restore belongs to another holder.
       this.controlLostAt = undefined;
     }
+    this.committed = false;
+    this.resetTypingResumePending();
     this.retireInput(true);
     this.pendingProtocolReplies.length = 0;
     this.clearSilentInputResume();
-    this.resetTypingResumePending();
-    this.committed = false;
+    this.resumeInFlightQueue.length = 0;
     this.controlGranted = false;
     this.modeFrameSeen = false;
     this.modeOrderSerial++;
@@ -5582,7 +5628,8 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     inputs.waiting.clear();
     for (const deliver of waiting) deliver("uncertain");
     if (notify && unansweredUserOutsideComposer > 0) {
-      this.showStickyNotice(INPUT_UNCERTAIN_NOTICE);
+      if (this.typingPaused) this.setTypingPaused(true, true);
+      else this.showStickyNotice(INPUT_UNCERTAIN_NOTICE);
     }
   }
 
@@ -5602,11 +5649,34 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   // its notice stands aside only while the reconnect or failure surface is up
   // (see the stylesheet). Only Resume typing, a session switch
   // (replaceSessionPresentation) or closing the page (destroy) clears it.
+  // True while a Control terminal is currently dropping direct human input
+  // (pre-admission/reconnecting before CONTROL, or a pending resize/width refit).
+  isInputGated(): boolean {
+    if (this.closed || this.options.capabilityMode !== "control") return false;
+    // A failure card means no grant is coming, unless its Take control was just
+    // pressed: the card stays up until the claim is answered.
+    if (!this.noticePanel.hidden && !this.takeoverPending) return false;
+    return !this.prepared || !this.committed || !this.controlGranted
+      || this.pendingRefit !== undefined || this.fitPending || this.refitPending;
+  }
+
+  // Host-driven safety hook when the operator typed into a pending host surface
+  // (such as a connecting/waking/reconnecting workspace cell header or <body>
+  // during startup or geometry refit) before input can safely be delivered.
+  notePendingHumanInputDropped(): void {
+    if (!this.isInputGated()) return;
+    this.pauseTyping();
+  }
+
   private pauseTyping(): void {
     this.pendingProtocolReplies.length = 0;
     this.clearSilentInputResume();
     if (this.typingPaused) return;
-    this.setTypingPaused(true);
+    // One surface per fact: the paused notice takes over a pending "check that
+    // it arrived", which would otherwise leave while typing is still off.
+    const uncertain = this.pendingStickyNotice === INPUT_UNCERTAIN_NOTICE;
+    if (uncertain) this.hideRefusalNotice(true);
+    this.setTypingPaused(true, uncertain);
     this.updateGeometryControl();
   }
 
@@ -5623,6 +5693,9 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   private scheduleSilentInputResume(generation: number): void {
     if (this.closed || this.typingPaused || this.options.capabilityMode !== "control") return;
     if (generation !== this.generation || !this.committed || !this.controlGranted) return;
+    // Never auto-resume while any human input ordinal is still unsettled or any
+    // resume request is already in flight on this generation.
+    if (this.inputs.userOrdinals.size > 0 || this.resumeInFlightQueue.length > 0) return;
     const request = this.options.port.requestInputResume;
     if (request === undefined) return;
     if (this.silentResumeGeneration !== generation) {
@@ -5632,6 +5705,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     if (this.silentResumePending || this.silentResumeTimer !== undefined) return;
     const attempt = (): void => {
       if (this.closed || this.typingPaused || generation !== this.generation || !this.committed || !this.controlGranted) return;
+      if (this.inputs.userOrdinals.size > 0 || this.resumeInFlightQueue.length > 0) return;
       if (this.writesInFlight > 0) {
         this.writeDrainWaiters.push(() => {
           if (!this.closed && !this.typingPaused && generation === this.generation) attempt();
@@ -5642,6 +5716,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       const result = request.call(this.options.port, generation);
       if (result === "ACCEPTED") {
         this.silentResumePending = true;
+        this.resumeInFlightQueue.push("silent");
         this.silentResumeAttempts += 1;
       } else if (result === "SATURATED" && this.silentResumeAttempts < 4) {
         this.silentResumeAttempts += 1;
@@ -5657,39 +5732,59 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   private resumeTyping(): void {
     if (this.closed || this.options.capabilityMode !== "control" || !this.typingPaused || this.typingResumePending) return;
     this.clearSilentInputResume();
-    const request = this.options.port.requestInputResume;
-    if (request === undefined) {
+    if (this.options.port.requestInputResume === undefined) {
       this.setTypingPaused(false);
       this.updateGeometryControl();
       this.focusTerminalPreservingKeyboard();
       return;
     }
-    if (!this.committed || !this.controlGranted) {
-      this.pausedMessage.textContent = "Still catching up — wait a moment, then press Resume typing";
-      return;
+    // One press is enough. It stays pending until the broker can answer it, and
+    // a key typed after it (sendInput) or a lost connection withdraws it.
+    this.typingResumePending = true;
+    this.pausedResumeButton.setAttribute("aria-disabled", "true");
+    this.pausedResumeButton.textContent = "Resuming…";
+    this.focusTerminalPreservingKeyboard();
+    this.requestTypingResume();
+  }
+
+  // Also called by the first MODE, for a press made while history was loading.
+  private requestTypingResume(): void {
+    if (this.closed || !this.typingResumePending || !this.committed || !this.controlGranted) return;
+    // Serialize resume requests: if a prior silent or cancelled manual resume is
+    // still awaiting its broker reply, wait for it to drain before sending ours.
+    if (this.resumeInFlightQueue.length > 0) return;
+    if (this.options.port.requestInputResume?.(this.generation) === "ACCEPTED") {
+      this.resumeInFlightQueue.push("manual");
+    } else {
+      this.retryTypingResume();
     }
-    const result = request.call(this.options.port, this.generation);
-    if (result === "ACCEPTED") {
-      this.typingResumePending = true;
-      this.pausedResumeButton.disabled = true;
-      this.pausedResumeButton.textContent = "Checking…";
-      return;
-    }
-    if (result === "SATURATED") {
-      this.pausedMessage.textContent = "Still catching up — wait a moment, then press Resume typing";
-    }
+  }
+
+  private retryTypingResume(): void {
+    if (this.typingResumeTimer !== undefined) clearTimeout(this.typingResumeTimer);
+    this.typingResumeTimer = setTimeout(() => {
+      this.typingResumeTimer = undefined;
+      this.requestTypingResume();
+    }, TYPING_RESUME_RETRY_MS);
   }
 
   inputResumeResult(generation: number, outcome: InputResumeOutcome): void {
     if (this.closed || generation !== this.generation) return;
-    if (!this.typingPaused) {
-      if (!this.silentResumePending || generation !== this.silentResumeGeneration) return;
+    const kind = this.resumeInFlightQueue.shift();
+    if (kind === undefined) return;
+    if (kind === "silent") {
       this.silentResumePending = false;
+      if (this.typingPaused) {
+        if (this.typingResumePending && this.resumeInFlightQueue.length === 0) {
+          this.requestTypingResume();
+        }
+        return;
+      }
       if (outcome === "resumed") {
         this.clearSilentInputResume();
         return;
       }
-      if (this.silentResumeAttempts < 4 && this.silentResumeTimer === undefined) {
+      if (this.silentResumeAttempts < 4 && this.silentResumeTimer === undefined && this.inputs.userOrdinals.size === 0) {
         this.silentResumeTimer = browserTransportLivenessRuntime.setTimeout(() => {
           this.silentResumeTimer = undefined;
           this.scheduleSilentInputResume(generation);
@@ -5697,43 +5792,42 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       }
       return;
     }
-    // Only clear a human typing pause in response to an explicit operator
-    // Resume press — never from a stale in-flight silent auto-resume reply.
-    if (!this.typingResumePending) return;
-    this.resetTypingResumePending();
-    if (outcome === "resumed") {
-      this.setTypingPaused(false);
-      this.updateGeometryControl();
-      // Only return focus to xterm if the operator did not intentionally move
-      // focus elsewhere (e.g. composer or session switcher) while awaiting the
-      // server confirmation.
-      const active = document.activeElement;
-      if (!active || active === document.body || this.pausedNotice.contains(active) || active === this.terminal.textarea) {
-        this.focusTerminalPreservingKeyboard();
+    if (kind === "cancelled") {
+      if (this.typingPaused && this.typingResumePending && this.resumeInFlightQueue.length === 0) {
+        this.requestTypingResume();
       }
       return;
     }
-    this.pausedMessage.textContent = "Still catching up — wait a moment, then press Resume typing";
+    // kind === "manual": only clear a human typing pause when still pending.
+    if (!this.typingPaused || !this.typingResumePending) return;
+    if (outcome !== "resumed") {
+      this.retryTypingResume();
+      return;
+    }
+    this.setTypingPaused(false);
+    this.updateGeometryControl();
   }
 
   private resetTypingResumePending(): void {
+    if (this.typingResumeTimer !== undefined) clearTimeout(this.typingResumeTimer);
+    this.typingResumeTimer = undefined;
     this.typingResumePending = false;
-    this.pausedResumeButton.disabled = false;
+    for (let i = 0; i < this.resumeInFlightQueue.length; i += 1) {
+      if (this.resumeInFlightQueue[i] === "manual") this.resumeInFlightQueue[i] = "cancelled";
+    }
+    this.pausedResumeButton.removeAttribute("aria-disabled");
     this.pausedResumeButton.textContent = "Resume typing";
   }
 
-  private setTypingPaused(paused: boolean): void {
+  private setTypingPaused(paused: boolean, uncertain = false): void {
     this.resetTypingResumePending();
     this.typingPaused = paused;
-    this.pausedMessage.textContent = paused ? unifiedPausedNotice() : "";
-    if (paused) {
-      this.pausedNotice.dataset.refusalCode = "input_paused";
-      this.pausedNotice.title = "input_paused";
-    } else {
-      delete this.pausedNotice.dataset.refusalCode;
-      this.pausedNotice.removeAttribute("title");
-    }
+    this.pausedUncertain = paused && uncertain;
+    this.pausedMessage.textContent = paused ? unifiedPausedNotice(uncertain) : "";
+    if (paused) this.pausedNotice.dataset.refusalCode = "input_paused";
+    else delete this.pausedNotice.dataset.refusalCode;
     this.pausedNotice.hidden = !paused;
+    this.renderSessionTag();
   }
 
   private showRefusalNotice(text: string): void {
@@ -5743,12 +5837,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.refusalStrip.hidden = false;
     this.refusalTimer = setTimeout(() => {
       this.refusalTimer = undefined;
-      if (this.closed) return;
-      if (this.pendingStickyNotice && this.refusalStrip.textContent === this.pendingStickyNotice) {
-        this.pendingStickyNotice = undefined;
-      }
-      this.refusalStrip.hidden = true;
-      this.refusalStrip.textContent = "";
+      if (!this.closed) this.hideRefusalNotice();
     }, REFUSAL_NOTICE_MS);
   }
 
@@ -5757,6 +5846,9 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   // starts its auto-dismiss clock once actually visible to the operator.
   private showStickyNotice(text: string): void {
     if (this.closed) return;
+    // Delivery uncertainty outranks secondary sticky notices (such as resize
+    // drop counts): never overwrite a pending uncertainty warning.
+    if (this.pendingStickyNotice === INPUT_UNCERTAIN_NOTICE && text !== INPUT_UNCERTAIN_NOTICE) return;
     this.pendingStickyNotice = text;
     if (this.refusalTimer !== undefined) {
       clearTimeout(this.refusalTimer);
@@ -5764,24 +5856,34 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     }
     this.refusalStrip.textContent = text;
     this.refusalStrip.hidden = false;
-    if (this.presented && document.visibilityState === "visible") {
-      this.armStickyNoticeDismiss();
-    }
+    this.armStickyNoticeDismiss();
     this.renderSessionTag();
   }
 
   private armStickyNoticeDismiss(): void {
-    if (!this.pendingStickyNotice || this.closed) return;
+    // Its clock runs only while the operator can act on it: on screen, and with
+    // the terminal they must check caught up again. The first MODE calls this.
+    if (!this.pendingStickyNotice || this.refusalStrip.textContent !== this.pendingStickyNotice || this.connectionPhase() !== "live"
+      || !this.presented || document.visibilityState !== "visible") return;
     if (this.refusalTimer !== undefined) clearTimeout(this.refusalTimer);
     const expected = this.pendingStickyNotice;
     this.refusalTimer = setTimeout(() => {
       this.refusalTimer = undefined;
       if (this.closed || this.pendingStickyNotice !== expected) return;
+      if (this.connectionPhase() !== "live" || !this.presented || document.visibilityState !== "visible") return;
       this.pendingStickyNotice = undefined;
       this.refusalStrip.hidden = true;
       this.refusalStrip.textContent = "";
       this.renderSessionTag();
     }, REFUSAL_NOTICE_MS);
+  }
+
+  private pauseStickyNoticeDismiss(): void {
+    if (!this.pendingStickyNotice || this.refusalStrip.textContent !== this.pendingStickyNotice) return;
+    if (this.refusalTimer !== undefined) {
+      clearTimeout(this.refusalTimer);
+      this.refusalTimer = undefined;
+    }
   }
 
   private hideRefusalNotice(clearSticky = false): void {
@@ -5793,6 +5895,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     if (this.pendingStickyNotice) {
       this.refusalStrip.textContent = this.pendingStickyNotice;
       this.refusalStrip.hidden = false;
+      this.armStickyNoticeDismiss();
       return;
     }
     this.refusalStrip.hidden = true;
@@ -5895,7 +5998,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     }
     this.noticePanel.hidden = false;
     this.shownNotice = code;
-    this.pauseOnPreControlDrop = false;
+    this.pauseStickyNoticeDismiss();
     this.connectionStatus.textContent = "";
     this.renderSessionTag();
   }
@@ -5903,6 +6006,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   private hideFailureNotice(): void {
     this.noticePanel.hidden = true;
     this.shownNotice = undefined;
+    this.armStickyNoticeDismiss();
     this.renderSessionTag();
   }
 
@@ -5957,7 +6061,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.claimIntent = true;
     this.controlLostAt = undefined;
     this.closePresentationOverlays();
-    this.hideRefusalNotice();
+    this.hideRefusalNotice(true);
     this.exitSelectMode();
     this.readerSplit.reset();
     this.endpointOperation += 1;
@@ -5987,18 +6091,17 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.composer?.rescope(value.composerStorageScope, value.stageImage, this.fontScope());
     this.prepared = undefined;
     this.committed = false;
-    this.sessionCommittedOnce = false;
     this.controlGranted = false;
     this.modeReceived = false;
     this.modeFrameSeen = false;
     this.modeOrderSerial++;
     this.pendingProtocolReplies.length = 0;
     this.clearSilentInputResume();
+    this.resumeInFlightQueue.length = 0;
     if (this.searchOpen) this.closeSearch(false);
     // Catch-up failures describe the previous session's history, and so does
     // a typing pause: the typing it reported was lost in that session.
     this.catchUpFailures = 0;
-    this.pauseOnPreControlDrop = false;
     this.setTypingPaused(false);
     this.fitPending = false;
     // A session identity commit is the terminal owner for a pending refit on
@@ -6136,9 +6239,9 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.historyBackdrop.dispose();
     this.readerSplit.dispose();
     this.endQuietResume(false);
-    this.pauseOnPreControlDrop = false;
     this.pendingProtocolReplies.length = 0;
     this.clearSilentInputResume();
+    this.resumeInFlightQueue.length = 0;
     this.modeOrderSerial++;
     this.linkUI.dispose();
     this.cancelRelativeHover();
@@ -6401,7 +6504,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   private applyCommittedGeometry(frame: Prepare): void {
     const anchor = this.captureAnchor();
     this.applyTerminalGeometry(frame.columns, frame.rows);
-    this.fitPending = false;
+    this.settleVerticalFitSeal();
     this.syncNativeScroll(anchor.following, anchor);
     this.updateGeometryControl();
   }
@@ -6532,7 +6635,6 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     if (this.closed) return;
     this.endQuietResume(false);
     this.quietResumeActive = true;
-    this.pauseOnPreControlDrop = true;
     this.quietResumePendingStatus = undefined;
     this.connectionStatus.textContent = "";
     this.quietResumeTimer = window.setTimeout(() => {
@@ -6880,7 +6982,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
 
   private readinessState(phase: "live" | "pending" | "down"): Readonly<{ code: string; label: string }> {
     if (phase === "down") return Object.freeze({ code: "attention", label: "Needs attention" });
-    if (this.pendingRefit?.uncertain || this.pendingStickyNotice !== undefined) {
+    if (this.pendingRefit?.uncertain || this.pendingStickyNotice !== undefined || this.pausedUncertain) {
       return Object.freeze({ code: "check_input", label: "Check last input" });
     }
     if (phase === "pending") {
@@ -7050,7 +7152,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
         fitWidthMeasurement === undefined
           ? "Resize tmux window width to fit this view (affects all clients)"
           : `Rebuild this session at ${fitWidthMeasurement} columns to fit the visible width`);
-      this.renderGeometryAvailability(form.apply, applyAvailability, "Apply the typed tmux columns and rows (affects all clients)");
+      this.renderGeometryAvailability(form.apply, applyAvailability, "Apply the typed tmux rows and columns (affects all clients)");
       const currentAction = form.reason.dataset.action as UnifiedGeometryAction | undefined;
       if (currentAction !== undefined && !form.reason.hidden) {
         const current = currentAction === "fit_rows" ? fitRowsAvailability
@@ -7395,7 +7497,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     apply.type = "button";
     apply.className = "persea-unified-size__primary";
     apply.textContent = "Apply";
-    apply.title = "Apply the typed columns and rows";
+    apply.title = "Apply the typed rows and columns";
     const reason = document.createElement("output");
     reason.id = `persea-unified-geometry-reason-${(geometrySerial += 1)}`;
     reason.className = "persea-unified-size__reason";
@@ -7435,7 +7537,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       () => columns.removeEventListener("input", onInput),
       () => rows.removeEventListener("input", onInput),
     );
-    form.append(columnsField.label, rowsField.label, apply);
+    form.append(rowsField.label, columnsField.label, apply);
     root.append(tmuxHead, actions, form, reason);
     this.geometryForms.push(view);
     return root;
@@ -7602,7 +7704,6 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
 	  if (!suppressToast && pending.droppedBytes > 0) {
 	    const msg = `${pending.droppedBytes} input bytes were not sent during width refit`;
 	    this.showStickyNotice(msg);
-	    this.showToast(msg);
 	  }
 	  return pending;
 	}
@@ -8325,6 +8426,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     if (!presented) {
       this.saveScrollAnchor();
       this.presented = false;
+      this.pauseStickyNoticeDismiss();
       this.needsRendererRefresh = true;
       this.composer?.setPresented(false);
       this.cancelLiveScrollSync();
@@ -8364,9 +8466,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.restoreScrollAnchor();
     this.composer?.setPresented(true);
     this.evaluateKeyboardState();
-    if (this.pendingStickyNotice && document.visibilityState === "visible") {
-      this.armStickyNoticeDismiss();
-    }
+    this.armStickyNoticeDismiss();
     if (this.prepared) this.scheduleAutoFitFont();
     else this.scheduleReconcile();
   }
@@ -9040,13 +9140,13 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
         : "Default";
       this.fontReadout.textContent = `${resolved.px} px \u00b7 ${scopeText}`;
     }
-    const showReset = terminalFontOverrideDiffersFromDefault(this.fontOverride, this.defaultFont);
-    this.fontResetButton.hidden = !showReset;
-    if (showReset) {
-      const defLabel = this.defaultFont === null ? "Fit both" : `${this.defaultFont} px`;
-      this.fontResetButton.title = `Reset to default (${defLabel})`;
-      this.fontResetButton.setAttribute("aria-label", `Reset to default (${defLabel})`);
-    }
+    // Reset keeps its place and dims, so nothing moves under the finger that
+    // pressed + or a fit mode.
+    const canReset = terminalFontOverrideDiffersFromDefault(this.fontOverride, this.defaultFont);
+    const defLabel = this.defaultFont === null ? "Fit both" : `${this.defaultFont} px`;
+    this.fontResetButton.setAttribute("aria-disabled", canReset ? "false" : "true");
+    this.fontResetButton.title = canReset ? `Reset to default (${defLabel})` : `Already at default (${defLabel})`;
+    this.fontResetButton.setAttribute("aria-label", `Reset to default (${defLabel})`);
   }
 
   // The resize path. An explicit font size is not a starting point the viewport
@@ -9413,49 +9513,64 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   // The seal opens again when the committed geometry event has been applied,
   // which is the first moment the page knows the resize the click asked for is
   // durable truth.
+  // Direct human keystrokes dropped while input is gated (including while a
+  // takeover claim is in flight from a visible failure card) pause typing so
+  // subsequent tail bytes cannot run truncated once Control lands.
+  private mayPauseOnDirectHumanDrop(userInitiated: boolean): boolean {
+    return userInitiated
+      && !this.inManagedDelivery
+      && !this.selectMode
+      && this.options.capabilityMode === "control"
+      && (this.noticePanel.hidden === true || this.takeoverPending);
+  }
+
   private sendInput(data: Uint8Array, userInitiated = true, automatedReply = false): void {
     if (data.byteLength === 0) return;
     this.traceInput("send", { bytes: data.byteLength, text: traceText(INPUT_TRACE_DECODER.decode(data)) });
+	// A key typed after Resume typing was pressed is lost too, so that press no
+	// longer marks where the operator's text begins: they must press again.
+	if (userInitiated && this.typingPaused) this.resetTypingResumePending();
 	// The refit operation owns attempted input across the transport gap too.
 	// Charge before connectivity/grant guards: after generation_refit those
 	// guards are intentionally false, but the seal remains authoritative until
 	// its exact successor or terminal owner settles it.
 	if (this.pendingRefit) {
       this.sealedInputBytes += data.byteLength;
-	  this.pendingRefit.droppedBytes += data.byteLength;
+	  // Focus, mouse and query replies are not something the operator typed.
+	  if (userInitiated) this.pendingRefit.droppedBytes += data.byteLength;
+	  if (this.mayPauseOnDirectHumanDrop(userInitiated)) {
+	    this.pauseTyping();
+	  }
       return;
     }
 	if (this.selectMode || this.options.capabilityMode !== "control") return;
 	if (!this.prepared || !this.committed) {
-	  // A retained terminal keeps output visible and may hold keyboard focus
-	  // before the restored socket reaches COMMIT. Pause typing on the first
-	  // user keystroke dropped during catch-up so subsequent characters typed
-	  // after Control arrives cannot send a truncated command silently.
-	  if (userInitiated && this.sessionCommittedOnce && this.noticePanel.hidden) this.pauseTyping();
+	  // Any human keystroke dropped before COMMIT (during initial admission,
+	  // sleep/wake, takeover claim, or Cool/reconnect catch-up) latches typing
+	  // paused so later tail characters arriving after Control cannot execute a
+	  // truncated command.
+	  if (this.mayPauseOnDirectHumanDrop(userInitiated)) this.pauseTyping();
 	  return;
 	}
 	if (!this.controlGranted) {
 	  if (!userInitiated) return;
-	  if (this.pauseOnPreControlDrop) {
-	    this.pauseTyping();
-	    return;
-	  }
-	  // Control follows the history backlog, which a slow link can take a
-	  // while to deliver. A keystroke typed before it is dropped, and the
-	  // operator is told why.
-	  if (!this.modeReceived) this.showRefusalNotice(INPUT_CATCHING_UP_NOTICE);
+	  if (this.mayPauseOnDirectHumanDrop(userInitiated)) this.pauseTyping();
+	  return;
+	}
+	if (this.fitPending || this.refitPending) {
+	  this.sealedInputBytes += data.byteLength;
+	  if (this.fitPending && userInitiated) this.verticalFitDroppedBytes += data.byteLength;
+	  if (this.mayPauseOnDirectHumanDrop(userInitiated)) this.pauseTyping();
 	  return;
 	}
 	// Typing paused (see pauseTyping): dropped, never queued, until the
 	// operator presses Resume typing. The paused notice is already showing.
 	if (this.typingPaused) return;
-	if (this.fitPending || this.refitPending) {
-	  this.sealedInputBytes += data.byteLength;
-	  if (this.fitPending) this.verticalFitDroppedBytes += data.byteLength;
-	  return;
-	}
     const inputs = this.inputs;
-    if (inputs.retired || inputs.generation !== this.generation) return;
+    if (inputs.retired || inputs.generation !== this.generation) {
+      if (this.mayPauseOnDirectHumanDrop(userInitiated)) this.pauseTyping();
+      return;
+    }
     if (automatedReply && this.writesInFlight > 0) {
       // Defer automated protocol replies (e.g. DECSET 1004 focus reports or
       // OSC 10/11 color reports emitted synchronously during xterm._innerWrite)
@@ -9471,15 +9586,18 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       }
     }
     // Input is never queued for later, so a send the transport could not
-    // accept is lost: say so rather than let the keystroke vanish. An
-    // accepted send is numbered for its result (inputResult).
+    // accept is lost: pause direct human typing so subsequent characters cannot
+    // execute a truncated command once the link clears (Composer / snippet
+    // deliveries handle their own atomic NOT_SENT state without pausing).
     const result = this.send({ type: "INPUT", version: 1, source: this.prepared.source, epoch: this.prepared.epoch, data });
     if (result === "ACCEPTED") {
       inputs.sent += 1;
       if (userInitiated) inputs.userOrdinals.add(inputs.sent);
     }
     this.lastInputSend = Object.freeze({ result, ordinal: inputs.sent });
-    if (result === "SATURATED") this.showRefusalNotice(INPUT_SATURATED_NOTICE);
+    if (result !== "ACCEPTED" && userInitiated && !this.inManagedDelivery) {
+      this.pauseTyping();
+    }
   }
 
   private enqueuePendingProtocolReply(data: Uint8Array): void {
@@ -9831,11 +9949,14 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     if (focusFirst) this.terminal.focus();
     this.lastInputSend = undefined;
     const prevUserKey = this.inUserKeyEvent;
+    const prevManagedDelivery = this.inManagedDelivery;
     this.inUserKeyEvent = true;
+    this.inManagedDelivery = true;
     try {
     this.terminal.paste(text);
     this.iosBackspace.onXtermOperationComplete();
     } finally {
+      this.inManagedDelivery = prevManagedDelivery;
       this.inUserKeyEvent = prevUserKey;
     }
     const sent = this.lastInputSend as InputSend | undefined;
@@ -11362,7 +11483,8 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       if (document.hidden) {
         this.gestureScrollSuppressed = false;
         this.clearHoverAndPending();
-      }
+        this.pauseStickyNoticeDismiss();
+      } else this.armStickyNoticeDismiss();
     };
 
     this.viewport.addEventListener("mousemove", onSurfaceTouchCompatMouse, true);

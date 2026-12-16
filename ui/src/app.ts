@@ -141,12 +141,85 @@ let routeBootGeneration = 0;
 let popStateInstalled = false;
 
 function disposeAllRouteMounts(): void {
+  terminalMountGeneration += 1;
   activeWorkspaceRouter?.dispose();
   activeWorkspaceRouter = undefined;
   activeTerminalMount?.cleanup();
   activeTerminalMount = undefined;
   activeRouteCleanup?.();
   activeRouteCleanup = undefined;
+}
+
+// Keys typed while a Control terminal is on its way (session lookup, adoption,
+// preferences and fonts) reach no terminal. Whoever makes the operator wait holds
+// this guard and hands its verdict to the mount, which pauses typing: the rest of
+// the command must not reach the shell without its beginning.
+type EarlyTypingGuard = Readonly<{ dropped(): boolean; reset(): void; dispose(): void }>;
+
+function guardEarlyTyping(): EarlyTypingGuard {
+  let dropped = false;
+  const onKeyDown = (event: KeyboardEvent): void => {
+    // An auto-repeat is the press that opened this page still held down.
+    if (!event.isTrusted || event.isComposing || event.repeat || event.ctrlKey || event.metaKey || event.altKey) return;
+    if (event.key.length !== 1 && event.key !== "Enter" && event.key !== "Backspace") return;
+    const target = event.target;
+    if (!(target instanceof HTMLElement)) return;
+    // A read-only terminal being replaced drops its keys too.
+    if (!target.classList.contains("xterm-helper-textarea") && (target.matches("input, textarea, select") || target.isContentEditable)) return;
+    if (target.closest("button, a") && (event.key === "Enter" || event.key === " ")) return;
+    dropped = true;
+  };
+  window.addEventListener("keydown", onKeyDown, true);
+  return Object.freeze({
+    dropped: () => dropped,
+    reset: () => { dropped = false; },
+    dispose: () => window.removeEventListener("keydown", onKeyDown, true),
+  });
+}
+
+// Single-use same-tab handoff so an early-typing drop survives a fallback
+// navigation (for example read-only Take control -> adopt route when the first
+// inventory lookup fails or returns recovering).
+const PENDING_EARLY_TYPING_STORAGE_KEY = "persea-terminal.pending-early-typing.v1";
+const PENDING_EARLY_TYPING_TTL_MS = 15_000;
+let pendingEarlyTypingMemory: Readonly<{ scope: string; at: number }> | undefined;
+
+function stashPendingEarlyTyping(scope: string): void {
+  const entry = Object.freeze({ scope, at: Date.now() });
+  pendingEarlyTypingMemory = entry;
+  const storage = safeSessionStorage(window);
+  if (!storage) return;
+  try {
+    storage.setItem(PENDING_EARLY_TYPING_STORAGE_KEY, JSON.stringify(entry));
+  } catch {
+    /* keep in-memory fallback */
+  }
+}
+
+function takePendingEarlyTyping(scope: string | null): boolean {
+  const now = Date.now();
+  const mem = pendingEarlyTypingMemory;
+  pendingEarlyTypingMemory = undefined;
+  let stored: { scope?: unknown; at?: unknown } | undefined;
+  const storage = safeSessionStorage(window);
+  if (storage) {
+    try {
+      const raw = storage.getItem(PENDING_EARLY_TYPING_STORAGE_KEY);
+      storage.removeItem(PENDING_EARLY_TYPING_STORAGE_KEY);
+      if (raw) stored = JSON.parse(raw) as { scope?: unknown; at?: unknown };
+    } catch {
+      /* ignore corrupt or unavailable storage */
+    }
+  }
+  if (!scope) return false;
+  if (mem && mem.scope === scope && now - mem.at <= PENDING_EARLY_TYPING_TTL_MS) return true;
+  return Boolean(
+    stored
+    && stored.scope === scope
+    && typeof stored.at === "number"
+    && Number.isFinite(stored.at)
+    && now - stored.at <= PENDING_EARLY_TYPING_TTL_MS,
+  );
 }
 
 type MountUnifiedTerminalOptions = Readonly<{
@@ -167,6 +240,7 @@ type MountUnifiedTerminalOptions = Readonly<{
   stagedCandidate?: PendingSessionIdentity;
   preferences?: OperatorPreferencesService;
   initialInventory?: DashboardInventory;
+  earlyTypingDropped?: boolean;
 }>;
 
 async function mountUnifiedTerminal(params: MountUnifiedTerminalOptions): Promise<void> {
@@ -175,6 +249,13 @@ async function mountUnifiedTerminal(params: MountUnifiedTerminalOptions): Promis
   activeTerminalMount = undefined;
 
   const { root, styleNonce, mode, engine, handle, draftScopeFragment, claimIntent } = params;
+  const carriedEarlyTyping = params.earlyTypingDropped === true || (mode === "control" && takePendingEarlyTyping(draftScopeFragment));
+  // Until UnifiedPaneController installs its own guard.
+  const earlyTyping = mode === "control" ? guardEarlyTyping() : undefined;
+  const stopEarlyTyping = (): void => earlyTyping?.dispose();
+  if (earlyTyping) {
+    activeTerminalMount = Object.freeze({ generation: mountGen, cleanup: stopEarlyTyping, detachForPromotion: stopEarlyTyping });
+  }
   let historyRows = params.historyRows;
   let currentScope = draftScopeFragment;
   let currentName = params.sourceLabel;
@@ -211,11 +292,19 @@ async function mountUnifiedTerminal(params: MountUnifiedTerminalOptions): Promis
   // Failure resolves to bounded defaults; it never blocks attachment use.
   const preferences = params.preferences ?? new OperatorPreferencesService();
   const capabilities = readDocumentCapabilities(document);
-  await Promise.all([
-    params.preferences ? Promise.resolve() : preferences.load(),
-    ensureTerminalFontsLoaded(),
-  ]);
+  try {
+    await Promise.all([
+      params.preferences ? Promise.resolve() : preferences.load(),
+      ensureTerminalFontsLoaded(),
+    ]);
+  } catch (error) {
+    stopEarlyTyping();
+    snippets.dispose();
+    committedSession.abandon();
+    throw error;
+  }
   if (mountGen !== terminalMountGeneration) {
+    stopEarlyTyping();
     snippets.dispose();
     committedSession.abandon();
     return;
@@ -507,11 +596,13 @@ async function mountUnifiedTerminal(params: MountUnifiedTerminalOptions): Promis
     modeSwitchAbort?.abort();
     const abort = new AbortController();
     modeSwitchAbort = abort;
+    const early = targetMode === "control" ? guardEarlyTyping() : undefined;
     try {
       const inventory = await fetchInventory(abort.signal);
       if (promoting || abort.signal.aborted || mountGen !== terminalMountGeneration) return;
       const resolved = resolveDraftScope(inventory, scope);
       if (resolved.kind !== "found" || resolved.session.unified?.state !== "open") {
+        if (targetMode === "control" && early?.dropped() === true) stashPendingEarlyTyping(scope);
         window.location.assign(linkForMode(targetMode));
         return;
       }
@@ -539,10 +630,14 @@ async function mountUnifiedTerminal(params: MountUnifiedTerminalOptions): Promis
         ...(targetMode === "control" ? { stagedCandidate: pendingIdentityFromSession(session) } : {}),
         preferences,
         initialInventory: inventory,
+        earlyTypingDropped: early?.dropped() === true,
       });
     } catch {
       if (promoting || abort.signal.aborted || mountGen !== terminalMountGeneration) return;
+      if (targetMode === "control" && early?.dropped() === true) stashPendingEarlyTyping(scope);
       window.location.assign(linkForMode(targetMode));
+    } finally {
+      early?.dispose();
     }
   };
 
@@ -697,6 +792,8 @@ async function mountUnifiedTerminal(params: MountUnifiedTerminalOptions): Promis
     },
   });
   mountedController = controller;
+  stopEarlyTyping();
+  if (carriedEarlyTyping || earlyTyping?.dropped() === true) controller.notePendingHumanInputDropped();
 
   const onPageHide = (event: PageTransitionEvent): void => {
     committedSession.abandon();
@@ -921,16 +1018,23 @@ async function mountAdoptEntry(
 ): Promise<void> {
   const abort = new AbortController();
   const preferences = new OperatorPreferencesService();
+  let carriedEarlyTyping = mode === "control" && takePendingEarlyTyping(draftScope);
+  const early = mode === "control" ? guardEarlyTyping() : undefined;
+  activeRouteCleanup = () => early?.dispose();
   await Promise.all([
     preferences.load().catch(() => undefined),
     ensureTerminalFontsLoaded(),
   ]);
-  if (abort.signal.aborted || routeGen !== routeBootGeneration) return;
+  if (abort.signal.aborted || routeGen !== routeBootGeneration) {
+    early?.dispose();
+    return;
+  }
   document.body.dataset.perseaTheme = preferences.snapshot().preferences.theme;
   const disposeTap = installTapFeedback(document);
   activeRouteCleanup = () => {
     abort.abort();
     disposeTap();
+    early?.dispose();
   };
   // Hand off directly to mountUnifiedTerminal without rewriting #handle=... or
   // recursing through boot(): a reload cannot clobber the freshly resolved
@@ -941,6 +1045,7 @@ async function mountAdoptEntry(
     if (abort.signal.aborted || routeGen !== routeBootGeneration) return;
     activeRouteCleanup = undefined;
     disposeTap();
+    early?.dispose();
     const resolvedHistory = readTerminalScrollbackRows(session.draftScope, requestedHistory);
     window.history.replaceState(
       window.history.state,
@@ -965,6 +1070,7 @@ async function mountAdoptEntry(
       ...(explicitAction && mode === "control" ? { stagedCandidate: pendingIdentityFromSession(session) } : {}),
       preferences,
       ...(resolvedInventory ? { initialInventory: resolvedInventory } : {}),
+      earlyTypingDropped: carriedEarlyTyping || early?.dropped() === true,
     });
   };
 
@@ -999,18 +1105,24 @@ async function mountAdoptEntry(
   let inventory;
   try {
     inventory = await fetchInventory(abort.signal);
-    if (abort.signal.aborted || routeGen !== routeBootGeneration) return;
+    if (abort.signal.aborted || routeGen !== routeBootGeneration) {
+      early?.dispose();
+      return;
+    }
   } catch {
+    early?.dispose();
     if (abort.signal.aborted || routeGen !== routeBootGeneration) return;
     detail.textContent = "Could not load the live session list right now.";
     return;
   }
   const resolved = resolveDraftScope(inventory, draftScope);
   if (resolved.kind === "missing") {
+    early?.dispose();
     detail.textContent = "This session is no longer running or has restarted.";
     return;
   }
   if (resolved.kind === "ambiguous") {
+    early?.dispose();
     detail.textContent = "More than one live session matched this link. Open it from the Dashboard.";
     return;
   }
@@ -1026,6 +1138,7 @@ async function mountAdoptEntry(
     return;
   }
   if (session.unified?.state !== "adoptable") {
+    early?.dispose();
     detail.textContent = session.unified
       ? unifiedBlockedMessage(session.unified.state)
       : "Browser access is unavailable for this session.";
@@ -1042,11 +1155,15 @@ async function mountAdoptEntry(
   openBtn.addEventListener("click", async (event) => {
     if (!event.isTrusted || openBtn.disabled) return;
     openBtn.disabled = true;
+    // The press starts a new command; what was typed at the card is behind it.
+    carriedEarlyTyping = false;
+    early?.reset();
     status.textContent = "Opening…";
     try {
       // Re-resolve the exact incarnation right before mutating so a stale
       // confirmation card can never adopt a replacement session after a restart.
-      const freshInventory = await fetchInventory(new AbortController().signal);
+      const freshInventory = await fetchInventory(abort.signal);
+      if (abort.signal.aborted || routeGen !== routeBootGeneration) return;
       const freshResolved = resolveDraftScope(freshInventory, draftScope);
       if (freshResolved.kind === "missing") {
         status.textContent = "This session is no longer running or has restarted.";
@@ -1068,6 +1185,7 @@ async function mountAdoptEntry(
         return;
       }
       const csrf = await refreshCSRFToken(undefined, boundedFetch);
+      if (abort.signal.aborted || routeGen !== routeBootGeneration) return;
       const authority = authorityFromDraftScope(freshSession.draftScope);
       const response = await boundedFetch("/api/session-adoptions", {
         method: "POST",
@@ -1081,10 +1199,13 @@ async function mountAdoptEntry(
         }),
         cache: "no-store",
         credentials: "same-origin",
+        signal: abort.signal,
       });
+      if (abort.signal.aborted || routeGen !== routeBootGeneration) return;
       if (!response.ok) throw new Error(adoptFailureMessage(await response.text().catch(() => ""), response.status));
       await mountResolved(freshSession, true, freshInventory);
     } catch (error) {
+      if (abort.signal.aborted || routeGen !== routeBootGeneration) return;
       status.textContent = error instanceof RequestTimeoutError
         ? "No reply from the server. Check your connection and try again."
         : error instanceof Error ? error.message : "The session could not be opened.";

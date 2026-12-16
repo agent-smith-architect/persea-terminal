@@ -446,6 +446,116 @@ async function desktopSingleTerminalCase(browser, fixture, api, control, snapsho
       );
     });
 
+    // Underlined URLs ending near the right margin (cols - 3) followed by unstyled
+    // em-dash or lowercase prose on the next hard-wrapped line must NOT swallow them.
+    const marginPadPrefix = `${fixture.origin}/__fixture/link-target?c=`;
+    const fillLen = Math.max(1, cols - 3 - 2 - marginPadPrefix.length);
+    const marginCleanUrl = `${marginPadPrefix}${"a".repeat(fillLen)}`;
+    const marginCleanUrl2 = `${marginPadPrefix}${"b".repeat(fillLen)}`;
+    const utf8Live = (s) => Buffer.from(s, "utf8").toString("binary");
+    await control({
+      writeLive: utf8Live(
+        `\r\n  \u001b[4m${marginCleanUrl}\u001b[0m   \r\n  \u2014 Section 3 overview\r\n`
+        + `  \u001b[4m${marginCleanUrl2}\u001b[0m   \r\n  and clarified metrics\r\n`,
+      ),
+    });
+    await page.waitForFunction(() => document.querySelector(".xterm-rows")?.textContent?.includes("and clarified metrics"));
+    await delay(80);
+    const marginGrid = await measureTerminalGrid(page, cols, rows);
+    const marginUrlIdx = marginGrid.liveRows.findIndex((r) => r.text.includes(marginCleanUrl));
+    const marginDashIdx = marginGrid.liveRows.findIndex((r) => r.text.includes("Section 3 overview"));
+    const marginUrl2Idx = marginGrid.liveRows.findIndex((r) => r.text.includes(marginCleanUrl2));
+    const marginAndIdx = marginGrid.liveRows.findIndex((r) => r.text.includes("and clarified metrics"));
+    check(
+      marginUrlIdx >= 0 && marginDashIdx === marginUrlIdx + 1
+      && marginUrl2Idx === marginDashIdx + 1 && marginAndIdx === marginUrl2Idx + 1,
+      "margin URL, em-dash, and prose rows not aligned",
+      marginGrid.liveRows,
+    );
+
+    const marginUrlPoint = {
+      x: marginGrid.screen.left + marginGrid.cellW * 12,
+      y: marginGrid.liveRows[marginUrlIdx].top + marginGrid.liveRows[marginUrlIdx].height / 2,
+    };
+    const marginDashPoint = {
+      x: marginGrid.screen.left + marginGrid.cellW * 2.5,
+      y: marginGrid.liveRows[marginDashIdx].top + marginGrid.liveRows[marginDashIdx].height / 2,
+    };
+    const marginUrl2Point = {
+      x: marginGrid.screen.left + marginGrid.cellW * 12,
+      y: marginGrid.liveRows[marginUrl2Idx].top + marginGrid.liveRows[marginUrl2Idx].height / 2,
+    };
+    const marginAndPoint = {
+      x: marginGrid.screen.left + marginGrid.cellW * 3,
+      y: marginGrid.liveRows[marginAndIdx].top + marginGrid.liveRows[marginAndIdx].height / 2,
+    };
+
+    await page.mouse.move(marginUrlPoint.x, marginUrlPoint.y);
+    await page.keyboard.down("Control");
+    try {
+      await eventually(async () => {
+        const state = await page.evaluate(() => ({
+          statusVisible: !document.querySelector(".persea-unified-link-status")?.hidden,
+          statusTarget: document.querySelector(".persea-unified-link-status")?.dataset.linkTarget || "",
+          liveBars: document.querySelectorAll(".persea-unified-live-links .persea-unified-link-bar").length,
+        }));
+        check(
+          state.statusVisible && state.statusTarget === marginCleanUrl && state.liveBars === 1,
+          "underlined margin URL followed by unstyled em-dash must highlight only 1 row with exact URL",
+          { state, marginCleanUrl },
+        );
+      });
+      await page.mouse.move(marginDashPoint.x, marginDashPoint.y);
+      await eventually(async () => {
+        const state = await page.evaluate(() => ({
+          statusVisible: !document.querySelector(".persea-unified-link-status")?.hidden,
+          liveBars: document.querySelectorAll(".persea-unified-live-links .persea-unified-link-bar").length,
+        }));
+        check(
+          !state.statusVisible && state.liveBars === 0,
+          "Ctrl-hover on unstyled em-dash below underlined margin URL must not resolve a link",
+          { state },
+        );
+      });
+      await page.mouse.move(marginUrl2Point.x, marginUrl2Point.y);
+      await eventually(async () => {
+        const state = await page.evaluate(() => ({
+          statusVisible: !document.querySelector(".persea-unified-link-status")?.hidden,
+          statusTarget: document.querySelector(".persea-unified-link-status")?.dataset.linkTarget || "",
+          liveBars: document.querySelectorAll(".persea-unified-live-links .persea-unified-link-bar").length,
+        }));
+        check(
+          state.statusVisible && state.statusTarget === marginCleanUrl2 && state.liveBars === 1,
+          "underlined margin URL followed by unstyled `and` must highlight only 1 row with exact URL",
+          { state, marginCleanUrl2 },
+        );
+      });
+      await page.mouse.move(marginAndPoint.x, marginAndPoint.y);
+      await eventually(async () => {
+        const state = await page.evaluate(() => ({
+          statusVisible: !document.querySelector(".persea-unified-link-status")?.hidden,
+          liveBars: document.querySelectorAll(".persea-unified-live-links .persea-unified-link-bar").length,
+        }));
+        check(
+          !state.statusVisible && state.liveBars === 0,
+          "Ctrl-hover on unstyled `and` below underlined margin URL must not resolve a link",
+          { state },
+        );
+      });
+    } finally {
+      await page.keyboard.up("Control");
+    }
+
+    const marginPopups = [];
+    const onMarginPage = (p) => marginPopups.push(p);
+    context.on("page", onMarginPage);
+    await page.keyboard.down("Control");
+    await page.mouse.click(marginUrlPoint.x, marginUrlPoint.y);
+    await page.keyboard.up("Control");
+    await eventually(() => check(marginPopups.length === 1, "Ctrl+Click on underlined margin URL must open 1 tab", { count: marginPopups.length }));
+    context.off("page", onMarginPage);
+    await verifyOpenedTab(marginPopups[0], marginCleanUrl, page, originalUrl, "margin-em-dash-guard");
+
     checkConsole("desktop single terminal");
     console.log("terminal links chromium: desktop single-terminal PASS");
   } finally {
@@ -1896,6 +2006,124 @@ async function hardeningRegressionsCase(browser, fixture, api, control, snapshot
         }
       }
       await zoomPage.evaluate(() => { document.documentElement.style.zoom = ""; });
+      // 9. P2 Open-link sheet action style-aware veto: selecting a flush-margin
+      //    underlined URL followed by unstyled `passed.` must NOT enable Open
+      //    link for `…/pull/137passed`, whereas a genuinely continuous wrapped
+      //    underlined URL across two rows DOES enable Open link.
+      const prUrl = "https://github.com/example-org/example-terminal-repo-demo/pull/137";
+      const wrapPrefix = "https://example.com/wrapped-link-prefix-for-open-link-tile/";
+      const wrapTail = "tail-segment-42";
+      const cols = await zoomPage.evaluate(() => document.querySelectorAll(".xterm-rows > div")[0]?.textContent?.length || 80);
+      const padPr = " ".repeat(Math.max(0, cols - prUrl.length - 1));
+      const padWrap = " ".repeat(Math.max(0, cols - wrapPrefix.length));
+      await control({
+        writeLive: `\r\n${padWrap}\u001b[4m${wrapPrefix}\r\n${wrapTail}\u001b[24m\r\n${padPr}\u001b[4m${prUrl}\u001b[24m\r\n  passed.\r\n`,
+      });
+      await zoomPage.waitForFunction(() => (document.querySelector(".xterm-rows")?.textContent || "").includes("passed."));
+      await zoomPage.locator(".persea-unified-select-context").click();
+      await zoomPage.locator(".persea-unified-select").waitFor({ state: "visible" });
+      const selectRangeBetween = async (startNeedle, endNeedle) => {
+        await zoomPage.evaluate(([s, e]) => {
+          const rows = [...document.querySelectorAll(".persea-unified-select__row")];
+          const first = rows.find((el) => (el.textContent || "").includes(s));
+          const second = rows.find((el) => (el.textContent || "").includes(e));
+          if (!first || !second) throw new Error(`select rows missing for ${s} -> ${e}`);
+          const range = document.createRange();
+          const firstStart = Math.max(0, (first.textContent || "").indexOf(s));
+          const firstText = first.firstChild?.nodeType === Node.TEXT_NODE ? first.firstChild : first;
+          const findTextNode = (node, offset) => {
+            const walker = document.createTreeWalker(node, NodeFilter.SHOW_TEXT);
+            let rem = offset;
+            let cur = walker.nextNode();
+            while (cur) {
+              const len = cur.nodeValue?.length ?? 0;
+              if (rem <= len) return { node: cur, offset: rem };
+              rem -= len;
+              cur = walker.nextNode();
+            }
+            return { node, offset: 0 };
+          };
+          const startPos = firstText === first ? findTextNode(first, firstStart) : { node: firstText, offset: firstStart };
+          range.setStart(startPos.node, startPos.offset);
+          range.setEnd(second, second.childNodes.length);
+          const sel = window.getSelection();
+          sel?.removeAllRanges();
+          sel?.addRange(range);
+          document.dispatchEvent(new Event("selectionchange"));
+        }, [startNeedle, endNeedle]);
+      };
+      // Positive control: continuous underlined wrap enables Open link with full URL
+      await selectRangeBetween("https://example.com/wrapped-link-prefix", "tail-segment-42");
+      await zoomPage.locator('[aria-label="Quick actions"]').click();
+      await zoomPage.locator(".persea-unified-sheet").waitFor({ state: "visible" });
+      const genuineOpenLink = await zoomPage.evaluate(() => {
+        const tiles = [...document.querySelectorAll(".persea-unified-sheet__tile")];
+        const tile = tiles.find((el) => (el.textContent || "").includes("Open link"));
+        return {
+          visible: Boolean(tile && !tile.hidden && getComputedStyle(tile).display !== "none"),
+          title: tile?.title ?? "",
+        };
+      });
+      check(
+        genuineOpenLink.visible && genuineOpenLink.title.includes(`${wrapPrefix}${wrapTail}`),
+        `${ENGINE} Open-link sheet tile must enable for genuinely continuous wrapped URL`,
+        genuineOpenLink,
+      );
+      await zoomPage.locator('[aria-label="Quick actions"]').click();
+      await zoomPage.locator(".persea-unified-sheet").waitFor({ state: "hidden" });
+      if (!(await zoomPage.locator(".persea-unified-select").isVisible())) {
+        await zoomPage.locator(".persea-unified-select-context").click();
+        await zoomPage.locator(".persea-unified-select").waitFor({ state: "visible" });
+      }
+      // Negative check: style-discontinuous URL + unstyled `passed.` must veto Open link
+      await selectRangeBetween("https://github.com/example-org/", "passed.");
+      await zoomPage.locator('[aria-label="Quick actions"]').click();
+      await zoomPage.locator(".persea-unified-sheet").waitFor({ state: "visible" });
+      const vetoedOpenLink = await zoomPage.evaluate(() => {
+        const tiles = [...document.querySelectorAll(".persea-unified-sheet__tile")];
+        const tile = tiles.find((el) => (el.textContent || "").includes("Open link"));
+        return {
+          visible: Boolean(tile && !tile.hidden && getComputedStyle(tile).display !== "none"),
+          title: tile?.title ?? "",
+        };
+      });
+      check(
+        !vetoedOpenLink.visible,
+        `${ENGINE} Open-link sheet tile must veto style-discontinuous multi-line selection`,
+        vetoedOpenLink,
+      );
+      // A triple click on a URL row takes the line break with it: still one link.
+      await zoomPage.locator('[aria-label="Quick actions"]').click();
+      await zoomPage.locator(".persea-unified-sheet").waitFor({ state: "hidden" });
+      if (await zoomPage.locator(".persea-unified-select").isVisible()) {
+        await zoomPage.locator(".persea-unified-select-context").click();
+        await zoomPage.locator(".persea-unified-select").waitFor({ state: "hidden" });
+      }
+      const tripleUrl = "https://example.com/triple-click-row";
+      await control({ writeLive: `\r\n${tripleUrl}\r\nnext line\r\n` });
+      await zoomPage.waitForFunction(() => (document.querySelector(".xterm-rows")?.textContent || "").includes("triple-click-row"));
+      await zoomPage.locator(".persea-unified-select-context").click();
+      await zoomPage.locator(".persea-unified-select").waitFor({ state: "visible" });
+      await selectRangeBetween(tripleUrl, "triple-click-row");
+      await zoomPage.evaluate(() => {
+        const range = window.getSelection().getRangeAt(0).cloneRange();
+        const row = range.startContainer.parentElement.closest(".persea-unified-select__row");
+        range.setEnd(row.nextElementSibling, 0);
+        window.getSelection().removeAllRanges();
+        window.getSelection().addRange(range);
+        document.dispatchEvent(new Event("selectionchange"));
+      });
+      await zoomPage.locator('[aria-label="Quick actions"]').click();
+      await zoomPage.locator(".persea-unified-sheet").waitFor({ state: "visible" });
+      const tripleOpenLink = await zoomPage.evaluate(() => {
+        const tile = [...document.querySelectorAll(".persea-unified-sheet__tile")].find((el) => (el.textContent || "").includes("Open link"));
+        return { visible: Boolean(tile && !tile.hidden && getComputedStyle(tile).display !== "none"), title: tile?.title ?? "", selection: window.getSelection()?.toString() ?? "" };
+      });
+      check(
+        tripleOpenLink.visible && tripleOpenLink.title.includes(tripleUrl),
+        `${ENGINE} Open-link sheet tile must stay available when the selection includes the line break`,
+        tripleOpenLink,
+      );
       checkConsole(`hardening-zoom ${ENGINE}`);
     } finally {
       await zoomCtx.close();

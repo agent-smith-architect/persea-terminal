@@ -588,7 +588,7 @@ async function main() {
       await page.waitForFunction(() => document.querySelector(".persea-unified-toolbar-paste")?.dataset.pasteState === "copy");
       await page.evaluate(() => { window.__terminal_interactionClipboard.fail = true; });
       const screenCopy = pasteAction(); const screenCopyReadyBox = await screenCopy.boundingBox(); await screenCopy.click();
-      await page.waitForFunction(() => document.querySelector(".persea-unified-select__status")?.textContent?.includes("Copy failed"));
+      await page.waitForFunction(() => document.querySelector(".persea-unified-refusal")?.textContent?.includes("Copy failed"));
       assert(await overlay.isVisible() && await screenCopy.getAttribute("data-paste-state") === "failed" && await selectAction().getAttribute("data-select-state") === "selecting", `${shape.name}: failed Copy exited or lost its range`);
       assert(sameBox(screenCopyReadyBox, await screenCopy.boundingBox()), `${shape.name}: Copy slot box changed on failure`);
       await fitsBox(pasteAction(), "failed");
@@ -729,6 +729,20 @@ async function main() {
 	    throw new Error(`${shape.name}: width refit did not publish successor geometry: ${JSON.stringify({ diagnostic, fixtureState })}; ${error}`);
 	  }
 	  await page.waitForFunction(() => document.querySelector(".xterm-rows")?.textContent?.includes("fixture-live"));
+	  const droppedRefitBytes = shape.name === "desktop" && refitLifecycleEnabled("c3") ? 50 : 13;
+	  const refitDropToast = page.locator(".persea-unified-refusal:not([hidden])");
+	  const actualRefitDropToast = await refitDropToast.textContent();
+	  assert(actualRefitDropToast === `${droppedRefitBytes} input bytes were not sent during width refit`, `${shape.name}: successful refit did not settle its dropped input exactly once: ${JSON.stringify(actualRefitDropToast)}`);
+	  // Direct human input dropped during width refit also pauses typing so a
+	  // subsequent command tail cannot execute truncated until Resume typing.
+	  await helper.evaluate((node) => node.focus({ preventScroll: true }));
+	  await page.keyboard.type("REFIT_BLOCKED;");
+	  await delay(100);
+	  assert(!(await inputTranscript()).includes("REFIT_BLOCKED;"), `${shape.name}: post-refit tail bypassed typing pause after refit drop`);
+	  const refitResume = page.locator(".persea-unified-paused:not([hidden]) .persea-unified-paused__resume");
+	  await refitResume.waitFor({ state: "visible", timeout: 3_000 });
+	  await refitResume.click();
+	  await page.waitForFunction(() => document.querySelector(".persea-unified-paused")?.hidden === true, { timeout: 5_000 });
 	  await helper.evaluate((node) => node.focus({ preventScroll: true }));
 	  await page.keyboard.type("REFIT_POST;");
 	  for (let attempt = 0; attempt < 100 && !(await inputTranscript()).includes("REFIT_POST;"); attempt += 1) await delay(20);
@@ -739,11 +753,7 @@ async function main() {
 	  assert(refitOperation?.successor && refitOperation.successor !== refitOperation.source, `${shape.name}: broker did not name one distinct successor source: ${JSON.stringify(refitOperation)}`);
 	  assert(await resizes() === beforeRefitResizes, `${shape.name}: width refit emitted an attachment RESIZE_REQUEST`);
 	  const refitInputs = await inputTranscript();
-	  assert(refitInputs.includes("REFIT_PRE;") && refitInputs.includes("REFIT_POST;") && !refitInputs.includes("REFIT_DURING;") && !refitInputs.includes("REFIT_WRONG_COMMIT;"), `${shape.name}: refit input seal violated ordering/drop contract: ${JSON.stringify(refitInputs)}`);
-	  const droppedRefitBytes = shape.name === "desktop" && refitLifecycleEnabled("c3") ? 50 : 13;
-	  const refitDropToast = page.locator(".persea-unified-toast:not([hidden])");
-	  const actualRefitDropToast = await refitDropToast.textContent();
-	  assert(actualRefitDropToast === `${droppedRefitBytes} input bytes were not sent during width refit`, `${shape.name}: successful refit did not settle its dropped input exactly once: ${JSON.stringify(actualRefitDropToast)}`);
+	  assert(refitInputs.includes("REFIT_PRE;") && refitInputs.includes("REFIT_POST;") && !refitInputs.includes("REFIT_DURING;") && !refitInputs.includes("REFIT_WRONG_COMMIT;") && !refitInputs.includes("REFIT_BLOCKED;"), `${shape.name}: refit input seal violated ordering/drop contract: ${JSON.stringify(refitInputs)}`);
 	  if (!shape.touch) {
 	    view = await openView();
 	    const successorFit = view.locator(".persea-unified-size__fit");

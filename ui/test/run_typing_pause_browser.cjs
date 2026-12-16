@@ -15,7 +15,8 @@ const MODULE = process.env.PERSEA_PLAYWRIGHT_MODULE || require.resolve("playwrig
 const EVIDENCE = path.resolve(process.env.PERSEA_TYPING_PAUSE_EVIDENCE_DIR || path.join(process.env.TMPDIR || "/tmp", `persea-typing_pause-${ENGINE}`));
 const NONCE = "AAAAAAAAAAAAAAAAAAAAAA";
 const CSP = `default-src 'self'; script-src 'self' 'nonce-${NONCE}'; style-src 'self' 'nonce-${NONCE}'; connect-src 'self'; img-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'`;
-const PAUSED_MESSAGE = "Catching up — what you typed was not sent";
+const PAUSED_MESSAGE = "Typing paused — what you typed was not sent";
+const PAUSED_UNCERTAIN_MESSAGE = "Typing paused — check that your last input arrived";
 const PAUSED_REASON = "Typing is paused. Press Resume typing first.";
 // The passing-notice lifetime, read from the source so the check cannot drift.
 const REFUSAL_NOTICE_MS = Number(fs.readFileSync(path.join(UI, "src/unified_refusal_notice.ts"), "utf8").match(/REFUSAL_NOTICE_MS = ([\d_]+);/)[1].replaceAll("_", ""));
@@ -127,9 +128,9 @@ async function main() {
       // Trusted activation as the shape's pointer makes it.
       const press = (locator, options = {}) => shape.touch ? locator.tap(options) : locator.click(options);
       const caseEvidence = { shape: shape.name };
-      const expectPaused = (value, label) => {
+      const expectPaused = (value, label, message = PAUSED_MESSAGE) => {
         assert(value.paused.shown && value.paused.hidden === false, `${shape.name}: ${label}: the paused notice is not shown: ${JSON.stringify(value.paused)}`);
-        assert(value.paused.message === PAUSED_MESSAGE, `${shape.name}: ${label}: paused message ${JSON.stringify(value.paused.message)}`);
+        assert(value.paused.message === message, `${shape.name}: ${label}: paused message ${JSON.stringify(value.paused.message)}`);
         assert(value.paused.refusalCode === "input_paused", `${shape.name}: ${label}: refusalCode ${JSON.stringify(value.paused.refusalCode)}`);
         assert(value.paused.buttonText === "Resume typing" && value.paused.buttonType === "button", `${shape.name}: ${label}: Resume button ${JSON.stringify(value.paused.buttonText)}`);
       };
@@ -274,7 +275,7 @@ async function main() {
           `${shape.name}: the paused notice did not stand aside for the reconnect strip: ${JSON.stringify({ connection: reconnecting.connection, paused: reconnecting.paused })}`);
         const readmitted = await page.evaluate(() => window.__typing_pause.readmit());
         assert(readmitted.connection === "", `${shape.name}: reconnect strip left after readmission`);
-        expectPaused(readmitted, "after a reconnect of the same session");
+        expectPaused(readmitted, "after a reconnect of the same session", PAUSED_UNCERTAIN_MESSAGE);
         await focusTerminal();
         await page.keyboard.type("d");
         assert(JSON.stringify(await inputs()) === JSON.stringify(sentAfterResume), `${shape.name}: a reconnect cleared the pause`);
@@ -599,9 +600,10 @@ async function inputResults(browser, origin) {
   const ackBacklogIdx = value.timeline.indexOf("ack:backlog");
   const ackModeIdx = value.timeline.indexOf("ack:mode");
   const caughtUpIdx = value.timeline.indexOf("caught_up");
-  assert(ackCommitIdx >= 0 && ackBacklogIdx > ackCommitIdx && ackModeIdx > ackBacklogIdx && caughtUpIdx > ackModeIdx,
-    `backlog/MODE ACK did not precede control grant: ${JSON.stringify(value.timeline)}`);
-  checked.push("backlog CPR suppression & MODE ACK order"); progress(checked.at(-1));
+  const modeAppliedIdx = value.timeline.indexOf("mode_applied:control");
+  assert(ackCommitIdx >= 0 && ackBacklogIdx > ackCommitIdx && ackModeIdx > ackBacklogIdx && caughtUpIdx > ackModeIdx && modeAppliedIdx > ackModeIdx,
+    `backlog/MODE ACK did not precede control grant and onModeApplied: ${JSON.stringify(value.timeline)}`);
+  checked.push("backlog CPR suppression & MODE ACK / onModeApplied order"); progress(checked.at(-1));
 
   // Live VT queries (\x1b[6n, DA1/DA2, etc.) are already answered by tmux in
   // control mode (-CC) and must NOT emit duplicate replies over INPUT.
@@ -661,6 +663,211 @@ async function inputResults(browser, origin) {
   value = await call("closeTransport", "transport_error");
   assert(!value.strip.shown, `unanswered non-user focus-in drew uncertain-input notice: ${JSON.stringify(value.strip)}`);
   checked.push("non-user close silent"); progress(checked.at(-1));
+
+  // P1 #2a: Silent resume MUST NOT fire while a human input ordinal is still
+  // unsettled (`focus -> human A -> focus refused(through=1)`), and once human
+  // A is refused, typing pauses cleanly.
+  await call("reset", "results-silent-race", { resumeGate: true });
+  await call("admit");
+  await call("live", "\x1b[?1004h", "focus-race");
+  await focusTerminal();
+  await until("focus-in ordinal 1 sent", async () => (await state()).inputs.some((item) => item === "\x1b[I" || item === "\x1b[O"));
+  await call("live", "\x1b[?1004l", "focus-race-off");
+  await until("focus-race-off acked", async () => (await state()).timeline.includes("ack:focus-race-off"));
+  const countBeforeHumanA = (await state()).inputs.length;
+  await focusTerminal();
+  await page.keyboard.type("A");
+  await until("human A sent", async () => (await state()).inputs.includes("A"));
+  for (let idx = 0; idx < countBeforeHumanA; idx += 1) {
+    value = await call("refuse", "input_paused");
+    assert(value.resumeRequests === 0 && !value.paused.shown,
+      `silent resume fired while human input ordinal was still unsettled: ${JSON.stringify({ idx, inputs: value.inputs, resumeRequests: value.resumeRequests, paused: value.paused })}`);
+  }
+  value = await call("refuse", "input_paused");
+  assert(value.paused.shown && value.paused.hidden === false,
+    `subsequent human refusal did not pause typing: ${JSON.stringify(value.paused)}`);
+  checked.push("silent resume blocked with unsettled human input"); progress(checked.at(-1));
+
+  // P1 #2b: Resume serialization — if a silent resume is already in flight when
+  // human typing pauses AND the operator clicks Resume typing before the silent
+  // reply arrives, the stale silent "resumed" reply must NOT clear the pause
+  // and must trigger the serialized manual requestInputResume instead.
+  await call("reset", "results-resume-serial", { resumeGate: true });
+  await call("admit");
+  await call("live", "\x1b[?1004h", "serial-focus");
+  await until("serial focus-in sent", async () => (await state()).inputs.some((item) => item === "\x1b[I" || item === "\x1b[O"));
+  value = await call("answer", "input_paused");
+  assert(value.resumeRequests === 1, `expected 1 silent resume in flight: ${JSON.stringify(value)}`);
+  await call("live", "\x1b[?1004l", "serial-focus-off");
+  await until("serial focus-off acked", async () => (await state()).timeline.includes("ack:serial-focus-off"));
+  await focusTerminal();
+  await page.keyboard.type("z");
+  await until("human z sent", async () => (await state()).inputs.includes("z"));
+  value = await call("answer", "input_paused");
+  assert(value.paused.shown, `human refusal did not pause typing: ${JSON.stringify(value)}`);
+  await page.getByRole("button", { name: "Resume typing", exact: true }).click();
+  value = await state();
+  assert(value.resumeRequests === 1 && value.paused.buttonText === "Resuming…",
+    `manual Resume did not serialize behind in-flight silent resume: ${JSON.stringify(value)}`);
+  value = await call("sendInputResumeResult", "resumed");
+  assert(value.paused.shown && value.resumeRequests === 2,
+    `stale silent reply cleared pause or failed to dispatch serialized manual resume: ${JSON.stringify(value)}`);
+  // Typing a key withdraws manual #2; clicking Resume again serializes #3 behind #2's cancelled reply.
+  await focusTerminal();
+  await page.keyboard.type("k");
+  value = await state();
+  assert(value.paused.shown && value.paused.buttonText === "Resume typing", "key during Resuming did not withdraw manual resume");
+  await page.getByRole("button", { name: "Resume typing", exact: true }).click();
+  value = await state();
+  assert(value.resumeRequests === 2 && value.paused.buttonText === "Resuming…", "second manual Resume did not wait for cancelled reply");
+  value = await call("sendInputResumeResult", "resumed");
+  assert(value.paused.shown && value.resumeRequests === 3,
+    `cancelled manual reply cleared pause instead of dispatching fresh manual resume: ${JSON.stringify(value)}`);
+  value = await call("sendInputResumeResult", "resumed");
+  assert(!value.paused.shown && value.paused.hidden === true,
+    `fresh manual reply did not clear pause: ${JSON.stringify(value)}`);
+  checked.push("resume request serialization & cancellation"); progress(checked.at(-1));
+
+  // P1 #1a: Standalone natural-focus early typing BEFORE CONTROL (focus sits on
+  // <body>, NO manual focusTerminal()!) must pause typing so a post-CONTROL tail
+  // never reaches the shell, and Tab from xterm reaches Resume typing.
+  await call("reset", "results-body-early-drop", { resumeGate: false });
+  await call("admitCommitOnly");
+  await page.evaluate(() => {
+    if (document.activeElement instanceof HTMLElement && document.activeElement !== document.body) {
+      document.activeElement.blur();
+    }
+  });
+  await page.keyboard.type("ab");
+  value = await state();
+  assert(value.paused.shown && value.inputs.length === 0,
+    `early typing on <body> before CONTROL did not pause typing: ${JSON.stringify(value)}`);
+  await call("grantMode", "CONTROL");
+  await focusTerminal();
+  await page.keyboard.type("cd");
+  value = await state();
+  assert(value.paused.shown && value.inputs.length === 0,
+    `post-CONTROL tail escaped after early <body> drop: ${JSON.stringify(value)}`);
+  // Keyboard accessibility: Tab inside xterm while paused focuses Resume typing.
+  await page.keyboard.press("Tab");
+  const tabFocusedResume = await page.evaluate(() => document.activeElement?.classList.contains("persea-unified-paused__resume") === true);
+  assert(tabFocusedResume, "Tab inside xterm while typingPaused did not focus Resume typing");
+  await page.keyboard.press("Enter");
+  value = await state();
+  assert(!value.paused.shown, `Enter on focused Resume typing did not clear pause: ${JSON.stringify(value)}`);
+
+  // P1 #1b: Direct human typing dropped while focused pre-CONTROL OR on
+  // transport SATURATED must pause typing so later tail bytes cannot execute.
+  await call("reset", "results-initial-drop", { resumeGate: false });
+  await call("admitCommitOnly");
+  await focusTerminal();
+  await page.keyboard.type("ab");
+  value = await state();
+  assert(value.paused.shown && value.inputs.length === 0,
+    `pre-CONTROL initial drop did not pause typing: ${JSON.stringify(value)}`);
+  await call("grantMode", "CONTROL");
+  await page.keyboard.type("cd");
+  value = await state();
+  assert(value.paused.shown && value.inputs.length === 0,
+    `post-CONTROL tail escaped while paused after initial drop: ${JSON.stringify(value)}`);
+  await page.getByRole("button", { name: "Resume typing", exact: true }).click();
+  await page.keyboard.type("ok");
+  value = await state();
+  assert(value.inputs.join("") === "ok", `typing after Resume did not deliver: ${JSON.stringify(value.inputs)}`);
+
+  await call("setPortResult", "SATURATED");
+  await page.keyboard.type("x");
+  value = await state();
+  assert(value.paused.shown, `direct human typing on SATURATED did not pause typing: ${JSON.stringify(value)}`);
+  await call("setPortResult", "ACCEPTED");
+  await page.keyboard.type("y");
+  value = await state();
+  assert(value.inputs.join("") === "ok", `tail keystroke escaped after SATURATED drop: ${JSON.stringify(value.inputs)}`);
+  checked.push("dropped human input safety (body-early, Tab-resume, initial & SATURATED)"); progress(checked.at(-1));
+
+  // P1 #2: Vertical resize drop settles on applyCommittedGeometry, pauses typing,
+  // and MUST NOT leave stale dropped bytes that overwrite INPUT_UNCERTAIN_NOTICE
+  // on a subsequent disconnect.
+  await call("reset", "results-resize-uncertainty", { resumeGate: false });
+  await call("admit");
+  await call("beginVerticalResizeSeal");
+  await focusTerminal();
+  await page.keyboard.type("ab");
+  value = await call("applyCommittedResize", 80, 30);
+  await until("vertical resize settled notice", async () => (await state()).strip.text === "2 input bytes were not sent during terminal resize", 2_000);
+  value = await state();
+  assert(value.paused.shown, `resize drop did not pause typing: ${JSON.stringify(value)}`);
+  await page.keyboard.type("cd");
+  assert((await state()).inputs.length === 0, "post-resize tail escaped while paused");
+  await page.getByRole("button", { name: "Resume typing", exact: true }).click();
+  await page.keyboard.type("u");
+  await until("unanswered input sent", async () => (await state()).inputs.join("") === "u");
+  await call("closeTransport", "transport_error");
+  value = await state();
+  assert(value.strip.shown && value.strip.text.includes("check that it arrived"),
+    `subsequent disconnect uncertainty was overwritten by stale resize notice: ${JSON.stringify(value.strip)}`);
+  checked.push("resize seal settlement & uncertainty preservation"); progress(checked.at(-1));
+
+  // A resize that dropped only xterm's own focus report lost nothing the
+  // operator typed: no drop count, no pause.
+  await call("reset", "results-resize-focus-report", { resumeGate: false });
+  await call("admit");
+  await call("live", "\x1b[?1004h");
+  await page.evaluate(() => { if (document.activeElement instanceof HTMLElement) document.activeElement.blur(); });
+  await call("beginVerticalResizeSeal");
+  await focusTerminal();
+  await call("applyCommittedResize", 80, 31);
+  await page.waitForTimeout(250);
+  value = await state();
+  assert(!value.strip.shown && !value.paused.shown,
+    `a focus report dropped during resize was reported as lost typing: ${JSON.stringify({ strip: value.strip, paused: value.paused.shown })}`);
+  checked.push("resize ignores automatic replies"); progress(checked.at(-1));
+
+  // P2: Sticky uncertainty dismissal pauses while unpresented (parked) and only
+  // counts down once re-presented, and the unified notice column carries its
+  // region landmark without overlapping Find or shifting terminal stage geometry.
+  await call("reset", "results-sticky-park", { resumeGate: false });
+  await call("admit");
+  const stageBeforeNotices = await page.evaluate(() => document.querySelector(".persea-unified-stage")?.getBoundingClientRect().toJSON());
+  const noticesLandmark = await page.evaluate(() => {
+    const el = document.querySelector(".persea-unified-notices");
+    return { role: el?.getAttribute("role"), label: el?.getAttribute("aria-label") };
+  });
+  assert(noticesLandmark.role === "group" && noticesLandmark.label === "Terminal notifications",
+    `notices column missing region landmark: ${JSON.stringify(noticesLandmark)}`);
+  await focusTerminal();
+  await page.keyboard.type("q");
+  await call("closeTransport", "transport_error");
+  await call("readmit");
+  value = await state();
+  assert(value.strip.shown && value.strip.text.includes("check that it arrived"),
+    `sticky uncertainty notice did not appear after unanswered disconnect: ${JSON.stringify(value.strip)}`);
+  await call("setPresented", false);
+  await page.waitForTimeout(REFUSAL_NOTICE_MS + 200);
+  await call("setPresented", true);
+  value = await state();
+  assert(value.strip.shown && value.strip.text.includes("check that it arrived"),
+    `sticky uncertainty notice expired while unpresented/parked: ${JSON.stringify(value.strip)}`);
+  await until("sticky notice dismisses after visible dwell", async () => !(await state()).strip.shown, REFUSAL_NOTICE_MS + 1_500);
+  // Find + Resume typing simultaneously open: zero bounding-box overlap & zero stage shift.
+  await focusTerminal();
+  await page.keyboard.type("w");
+  await call("refuse", "input_paused");
+  await page.evaluate(() => {
+    const btn = document.querySelector('.persea-unified-toolbar [aria-label="Find in terminal"]');
+    if (btn instanceof HTMLElement) btn.click();
+  });
+  const stackGeom = await page.evaluate(() => {
+    const search = document.querySelector(".persea-unified-search")?.getBoundingClientRect().toJSON();
+    const paused = document.querySelector(".persea-unified-paused")?.getBoundingClientRect().toJSON();
+    const stage = document.querySelector(".persea-unified-stage")?.getBoundingClientRect().toJSON();
+    return { search, paused, stage };
+  });
+  assert(stackGeom.search && stackGeom.paused && stackGeom.paused.top >= stackGeom.search.bottom - 0.5,
+    `Find and Resume typing overlapped in unified notice stack: ${JSON.stringify(stackGeom)}`);
+  assert(JSON.stringify(stackGeom.stage) === JSON.stringify(stageBeforeNotices),
+    `Unified notice stack shifted terminal stage geometry: ${JSON.stringify({ before: stageBeforeNotices, after: stackGeom.stage })}`);
+  checked.push("sticky visible-time dismissal & notice stack geometry"); progress(checked.at(-1));
 
   assert(errors.length === 0, `browser errors: ${JSON.stringify(errors)}`);
   await context.close();

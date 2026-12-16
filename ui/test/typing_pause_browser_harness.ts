@@ -149,6 +149,9 @@ function reset(name = "pause-one", options?: { resumeGate?: boolean }): Record<s
     composerStorageScope: `typing-pause-${sessionName}`,
     rememberSource: () => undefined,
     claimFocusOnCommit: () => false,
+    onModeApplied: (mode) => {
+      timeline.push(`mode_applied:${mode}`);
+    },
   });
   page.openTransport(generation);
   return snapshot();
@@ -167,6 +170,42 @@ async function admit(): Promise<Record<string, unknown>> {
   }
   current.receiveDecoded(generation, frame({ type: "COMMIT", cut }));
   current.receiveDecoded(generation, frame({ type: "MODE", mode: "CONTROL" }));
+  return snapshot();
+}
+
+async function admitCommitOnly(): Promise<Record<string, unknown>> {
+  const current = mounted();
+  const readyBefore = sent.filter((entry) => entry.type === "READY").length;
+  current.receiveDecoded(generation, frame({ type: "PREPARE", cut, kind: "INITIAL", columns: 80, rows: 24, history: [], truncated: false, replay: encoder.encode(`TYPING-PAUSE-REPLAY-${sessionName}\r\n$ `) }));
+  const deadline = performance.now() + 5_000;
+  while (sent.filter((entry) => entry.type === "READY").length === readyBefore) {
+    if (performance.now() > deadline) throw new Error("replay write did not settle");
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  current.receiveDecoded(generation, frame({ type: "COMMIT", cut }));
+  return snapshot();
+}
+
+function grantMode(mode: "CONTROL" | "OBSERVE" = "CONTROL"): Record<string, unknown> {
+  mounted().receiveDecoded(generation, frame({ type: "MODE", mode }));
+  return snapshot();
+}
+
+function setPresented(presented: boolean): Record<string, unknown> {
+  mounted().setPresented(presented);
+  return snapshot();
+}
+
+function beginVerticalResizeSeal(): Record<string, unknown> {
+  (mounted() as any).fitPending = true;
+  return snapshot();
+}
+
+function applyCommittedResize(columns: number, rows: number): Record<string, unknown> {
+  mounted().receiveDecoded(generation, frame({
+    type: "PREPARE", cut, kind: "RESIZE", columns, rows,
+    history: [], truncated: false, replay: new Uint8Array(),
+  }));
   return snapshot();
 }
 
@@ -360,6 +399,11 @@ declare global {
     __typing_pause: {
       reset(name?: string, options?: { resumeGate?: boolean }): Record<string, unknown>;
       admit(): Promise<Record<string, unknown>>;
+      admitCommitOnly(): Promise<Record<string, unknown>>;
+      grantMode(mode?: "CONTROL" | "OBSERVE"): Record<string, unknown>;
+      setPresented(presented: boolean): Record<string, unknown>;
+      beginVerticalResizeSeal(): Record<string, unknown>;
+      applyCommittedResize(columns: number, rows: number): Record<string, unknown>;
       admitWithBacklog(backlogText: string): Promise<Record<string, unknown>>;
       testLiveUnderClampedSetTimeout(text: string): Promise<{ elapsedMs: number; acked: boolean }>;
       sendInputResumeResult(outcome: "resumed" | "still_paused"): Record<string, unknown>;
@@ -383,5 +427,5 @@ declare global {
   }
 }
 
-window.__typing_pause = { reset, admit, admitWithBacklog, testLiveUnderClampedSetTimeout, sendInputResumeResult, clearTimeline, refuse, answer, rawResult, setPortResult, live, closeTransport, readmit, switchSession, paste, insertText, composerAvailability, injectComposer, setTheme, destroy, snapshot };
+window.__typing_pause = { reset, admit, admitCommitOnly, grantMode, setPresented, beginVerticalResizeSeal, applyCommittedResize, admitWithBacklog, testLiveUnderClampedSetTimeout, sendInputResumeResult, clearTimeline, refuse, answer, rawResult, setPortResult, live, closeTransport, readmit, switchSession, paste, insertText, composerAvailability, injectComposer, setTheme, destroy, snapshot };
 document.body.dataset.typingPauseReady = "true";

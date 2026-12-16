@@ -503,6 +503,7 @@ export class QuickShellDrawer {
   private openState = false;
   private shortState = false;
   private pendingInitialFocus = false;
+  private earlyTypingDropped = false;
   private inFlightActions = 0;
   private mutationSeq = 0;
   private readonly scrappedTombstones = new Map<string, number>();
@@ -528,6 +529,7 @@ export class QuickShellDrawer {
   private closeWatcher?: CloseWatcherLike;
   private closeWatcherHandler?: () => void;
   private syncChannel?: BroadcastChannel;
+  private readonly syncSurfaceResizeObserver: (observe: boolean) => void;
 
   constructor(private readonly options: QuickShellDrawerOptions) {
     this.win = options.win ?? window;
@@ -541,6 +543,7 @@ export class QuickShellDrawer {
     const doc = this.win.document;
     const aside = doc.createElement("aside");
     aside.className = "persea-quick-shell";
+    aside.tabIndex = -1;
     aside.setAttribute("role", "region");
     aside.setAttribute("aria-label", "Quick shell");
     if (this.phoneFullScreen) {
@@ -1040,6 +1043,21 @@ export class QuickShellDrawer {
     };
     doc.addEventListener("focusin", onDocumentFocusIn);
 
+    // Typed while the new shell is still being created: the opener (or <body>)
+    // has the focus, so the terminal never hears these keys.
+    const onEarlyKey = (event: KeyboardEvent): void => {
+      if (!this.openState || !this.pendingInitialFocus || !event.isTrusted || event.isComposing || event.repeat) return;
+      if (event.ctrlKey || event.metaKey || event.altKey) return;
+      if (event.key.length !== 1 && event.key !== "Enter" && event.key !== "Backspace") return;
+      const target = event.target;
+      if (!(target instanceof HTMLElement) || target.closest(".persea-unified-terminal, input, textarea, select") || target.isContentEditable) return;
+      if ((event.key === "Enter" || event.key === " ") && target.closest("button, a")) return;
+      const controller = this.activeEntry()?.instance?.controller;
+      if (controller && !controller.state().disposed) controller.notePendingHumanInputDropped();
+      else this.earlyTypingDropped = true;
+    };
+    this.win.addEventListener("keydown", onEarlyKey, true);
+
     const onViewportChange = () => {
       if (!this.disposed) {
         this.applyViewportInsets();
@@ -1082,18 +1100,40 @@ export class QuickShellDrawer {
     vv?.addEventListener("scroll", onViewportChange);
 
     let resizeObserver: ResizeObserver | undefined;
+    let resizeFrame: number | undefined;
+    let resizeObserving = false;
     if (typeof ResizeObserver === "function") {
       resizeObserver = new ResizeObserver(() => {
-        if (!this.disposed && this.openState) {
-          this.updateShortState();
-          this.syncPaneToolsSlotGeometry();
-        }
+        if (this.disposed || !this.openState || resizeFrame !== undefined) return;
+        resizeFrame = this.win.requestAnimationFrame(() => {
+          resizeFrame = undefined;
+          if (!this.disposed && this.openState) {
+            this.updateShortState();
+            this.syncPaneToolsSlotGeometry();
+          }
+        });
       });
-      resizeObserver.observe(surface);
-      resizeObserver.observe(header);
-      resizeObserver.observe(paneToolsSlot);
-      resizeObserver.observe(minimizeBtn);
     }
+    this.syncSurfaceResizeObserver = (observe: boolean) => {
+      if (!resizeObserver) return;
+      if (observe) {
+        if (resizeObserving || this.disposed) return;
+        resizeObserving = true;
+        resizeObserver.observe(surface);
+        resizeObserver.observe(header);
+        resizeObserver.observe(paneToolsSlot);
+        resizeObserver.observe(minimizeBtn);
+        return;
+      }
+      if (resizeFrame !== undefined) {
+        this.win.cancelAnimationFrame(resizeFrame);
+        resizeFrame = undefined;
+      }
+      if (resizeObserving) {
+        resizeObserving = false;
+        resizeObserver.disconnect();
+      }
+    };
 
     // Cross-tab lightweight UI sync (never carries handles/authorities, never attaches WebSockets)
     const BroadcastCtor = (this.win as unknown as { BroadcastChannel?: typeof BroadcastChannel }).BroadcastChannel;
@@ -1194,6 +1234,7 @@ export class QuickShellDrawer {
       () => aside.removeEventListener("keydown", onAsideKeyDown),
       () => doc.removeEventListener("pointerdown", onDocPointerDown),
       () => doc.removeEventListener("focusin", onDocumentFocusIn),
+      () => this.win.removeEventListener("keydown", onEarlyKey, true),
       () => this.win.removeEventListener("resize", onViewportChange),
       () => this.win.removeEventListener("online", onForegroundDiscovery),
       () => this.win.removeEventListener("pageshow", onPageShow),
@@ -1201,7 +1242,7 @@ export class QuickShellDrawer {
       () => doc.removeEventListener("visibilitychange", onForegroundDiscovery),
       () => vv?.removeEventListener("resize", onViewportChange),
       () => vv?.removeEventListener("scroll", onViewportChange),
-      () => resizeObserver?.disconnect(),
+      () => this.syncSurfaceResizeObserver(false),
       () => resizeHandle.removeEventListener("pointerdown", onPointerDown),
       () => resizeHandle.removeEventListener("pointermove", onPointerMove),
       () => resizeHandle.removeEventListener("pointerup", finishDrag),
@@ -2201,8 +2242,11 @@ export class QuickShellDrawer {
     // erase whether a text-entry element (and software keyboard) was active.
     const allowFocus = this.shouldAutoFocusTerminal();
     this.pendingInitialFocus = allowFocus;
+    this.earlyTypingDropped = false;
     this.prefs = this.readPrefs();
     this.showSurface();
+    // Leave the opener: keys typed before the shell is ready must not press it again (Space closes the drawer).
+    if (allowFocus && !this.isCoarsePointer()) this.element.focus({ preventScroll: true });
     if (this.workspaceScope) {
       this.openByScope.set(this.workspaceScope, true);
     }
@@ -2919,6 +2963,10 @@ export class QuickShellDrawer {
     this.emptyPanel.hidden = true;
     if (!willShowNow) {
       controller.setPresented(false);
+    }
+    if (this.earlyTypingDropped) {
+      this.earlyTypingDropped = false;
+      if (willShowNow) controller.notePendingHumanInputDropped();
     }
     controller.connect();
     this.applyActiveEntryPresentation(this.openState && (allowFocus || this.pendingInitialFocus));
@@ -4190,6 +4238,7 @@ export class QuickShellDrawer {
     }
     this.updateShortState();
     this.syncPaneToolsSlotGeometry();
+    this.syncSurfaceResizeObserver(true);
     if (!wasOpen) {
       this.installCloseWatcher();
       this.options.onPresentationChange?.(true);
@@ -4199,6 +4248,7 @@ export class QuickShellDrawer {
   private hideSurface(): void {
     const wasOpen = this.openState;
     this.openState = false;
+    this.syncSurfaceResizeObserver(false);
     this.pendingInitialFocus = false;
     this.teardownCloseWatcher();
     delete this.element.dataset.open;

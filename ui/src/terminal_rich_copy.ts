@@ -7,6 +7,7 @@ import {
   type FrozenTerminalSnapshot,
 } from "./frozen_terminal_snapshot";
 import {
+  cellFgStyleKey,
   HARD_WRAP_CLOSING_TAIL_CHARS,
   HARD_WRAP_NEXT_BULLET_RE,
   HARD_WRAP_STRICT_JOINER_CHARS,
@@ -64,7 +65,7 @@ export function paletteColor(index: number, theme: Readonly<Record<string, strin
 
 export function frozenStyleKey(style: FrozenTerminalCellStyle): string {
   return [
-    style.foreground, style.background, style.bold, style.dim, style.italic,
+    style.foreground, style.fgKey, style.background, style.bold, style.dim, style.italic,
     style.underline, style.inverse, style.strikethrough, style.invisible,
     style.blink, style.overline,
   ].join("|");
@@ -240,8 +241,10 @@ export function extractCellStyle(
     foreground = background ?? theme.background ?? DEFAULT_THEME_BG;
     background = originalForeground;
   }
+  const fgKey = cell.isInvisible() ? "" : cellFgStyleKey(cell);
   return Object.freeze({
     ...(foreground ? { foreground } : {}),
+    fgKey,
     ...(background ? { background } : {}),
     ...(cell.isBold() ? { bold: true as const } : {}),
     ...(cell.isDim() ? { dim: true as const } : {}),
@@ -350,18 +353,22 @@ const UNDERLINED_WRAP_CLOSING_BRACKETS = new Set([")", "]", "}"]);
 function segmentsVisibleChars(segments: readonly FrozenTerminalSegment[]): Readonly<{
   text: string;
   underline: readonly boolean[];
+  fg: readonly string[];
 }> {
   let text = "";
   const underline: boolean[] = [];
+  const fg: string[] = [];
   for (const seg of segments) {
     const visible = seg.style.invisible ? " ".repeat(seg.text.length) : seg.text.replace(/\u00a0/g, " ");
     const isUnderlined = seg.style.underline === true && seg.style.invisible !== true;
+    const fgKey = seg.style.invisible === true ? "" : (seg.style.fgKey ?? seg.style.foreground ?? "");
     text += visible;
     for (let i = 0; i < visible.length; i += 1) {
       underline.push(isUnderlined);
+      fg.push(fgKey);
     }
   }
-  return { text, underline };
+  return { text, underline, fg };
 }
 
 function trimSegmentsTrailingSpaces(segments: readonly FrozenTerminalSegment[]): FrozenTerminalSegment[] {
@@ -459,6 +466,7 @@ function unwrapUnderlinedWrappedUrlsInStyledRows(
     if (trailUnderlined) {
       let joinedToken = trailToken;
       let prevLineTrimEnd = trimEnd;
+      let prevTrailFg = firstInfo.fg[trimEnd - 1] ?? "";
       let consumed = 0;
       const pendingContinuations: FrozenTerminalSegment[][] = [];
 
@@ -483,6 +491,7 @@ function unwrapUnderlinedWrappedUrlsInStyledRows(
         if (HARD_WRAP_NEXT_BULLET_RE.test(nextInfo.text.slice(nextLeadStart, nextTrimEnd))) break;
         if (/^(?:https?|file):\/\//i.test(nextToken)) break;
         if (nextInfo.underline[nextLeadStart] !== true) break;
+        if ((nextInfo.fg[nextLeadStart] ?? "") !== prevTrailFg) break;
         // Reject underlined multi-word headings/phrases where underline crosses spaces.
         if (nextLeadEnd < nextTrimEnd && nextInfo.underline[nextLeadEnd] === true) break;
 
@@ -501,6 +510,7 @@ function unwrapUnderlinedWrappedUrlsInStyledRows(
 
         joinedToken += nextToken;
         prevLineTrimEnd = nextTrimEnd;
+        prevTrailFg = nextInfo.fg[nextTrimEnd - 1] ?? prevTrailFg;
         pendingContinuations.push(nextSegs);
         consumed += 1;
         // Stop if the continuation line had trailing text after the URL token.
@@ -537,6 +547,35 @@ function unwrapUnderlinedWrappedUrlsInStyledRows(
   };
 }
 
+function hasStyledHardWrapDiscontinuity(rows: readonly StyledCopyRow[]): boolean {
+  const logicalLines: FrozenTerminalSegment[][] = [];
+  for (const row of rows) {
+    if (row.isWrapped && logicalLines.length > 0) {
+      appendMergedSegments(logicalLines[logicalLines.length - 1]!, row.segments);
+    } else {
+      const next: FrozenTerminalSegment[] = [];
+      appendMergedSegments(next, row.segments);
+      logicalLines.push(next);
+    }
+  }
+  if (logicalLines.length < 2) return false;
+  for (let i = 0; i < logicalLines.length - 1; i += 1) {
+    const prevInfo = segmentsVisibleChars(logicalLines[i]!);
+    const nextInfo = segmentsVisibleChars(logicalLines[i + 1]!);
+    let prevEnd = prevInfo.text.length;
+    while (prevEnd > 0 && prevInfo.text[prevEnd - 1] === " ") prevEnd -= 1;
+    let nextStart = 0;
+    while (nextStart < nextInfo.text.length && nextInfo.text[nextStart] === " ") nextStart += 1;
+    if (prevEnd === 0 || nextStart >= nextInfo.text.length) continue;
+    const prevU = prevInfo.underline[prevEnd - 1] === true;
+    const nextU = nextInfo.underline[nextStart] === true;
+    const prevFg = prevInfo.fg[prevEnd - 1] ?? "";
+    const nextFg = nextInfo.fg[nextStart] ?? "";
+    if (prevU !== nextU || prevFg !== nextFg) return true;
+  }
+  return false;
+}
+
 function unwrapRichCopyWrappedLinks(
   styledRows: readonly StyledCopyRow[],
   rawPlain: string,
@@ -547,6 +586,10 @@ function unwrapRichCopyWrappedLinks(
       rows: underlined.rows,
       plain: styledRowsPlainVisible(underlined.rows),
     };
+  }
+
+  if (hasStyledHardWrapDiscontinuity(styledRows)) {
+    return { rows: styledRows, plain: rawPlain };
   }
 
   const singleUnwrapped = unwrapHardWrappedLinkSelection(rawPlain);
