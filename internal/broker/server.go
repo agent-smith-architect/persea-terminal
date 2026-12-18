@@ -1814,55 +1814,119 @@ func logAttachment(code string, authority *proto.Authority, epoch uint64) {
 	brokerLogf("component=broker event=attachment_failure code=%q realm=%q server=%q session=%q epoch=%d", code, realm, server, session, epoch)
 }
 
-func isExpectedClosedConnLeaf(err error) bool {
-	return err == errUnifiedWriterClosed ||
-		err == net.ErrClosed ||
-		err == io.EOF ||
+func isExpectedPeerBrokenLeaf(err error) bool {
+	return err == io.EOF ||
 		err == io.ErrClosedPipe ||
 		err == syscall.EPIPE ||
 		err == syscall.ECONNRESET
 }
 
-// allEgressErrorsExpectedClose returns true iff err contains at least one
-// non-sentinel leaf error and EVERY leaf error in the joined/wrapped error tree
-// is an expected closed-writer/closed-connection error. Any mixed failure (such
-// as an egress drain deadline joined alongside errUnifiedWriterClosed) returns false.
-func allEgressErrorsExpectedClose(err error) bool {
+func isExpectedClosedConnLeaf(err error) bool {
+	return err == errUnifiedWriterClosed ||
+		err == net.ErrClosed ||
+		isExpectedPeerBrokenLeaf(err)
+}
+
+func isPeerDisconnectReadError(err error) bool {
+	return errors.Is(err, io.EOF) ||
+		errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, syscall.ECONNRESET) ||
+		errors.Is(err, syscall.EPIPE)
+}
+
+type finalizePhase uint8
+
+const (
+	finalizePhaseNone finalizePhase = iota
+	finalizePhaseEnd
+	finalizePhaseEgress
+)
+
+// finalizeErrorsExpectedClose returns true iff err contains at least one
+// ErrFinalizeEgress leaf, EVERY leaf under ErrFinalizeEgress is an expected
+// closed-connection error (or strictly a kernel/peer-gone error when
+// allowLocalWriterClose is false), EVERY leaf under ErrFinalizeEnd (when
+// present) is strictly terminal.ErrClosed (i.e. END could not be enqueued only
+// because egress was already closed), and NO untagged or unexpected error
+// branches exist anywhere in the tree.
+func finalizeErrorsExpectedClose(err error, expectEnd bool, allowLocalWriterClose bool) bool {
 	if err == nil {
 		return false
 	}
-	var walk func(e error) (leaves int, ok bool)
-	walk = func(e error) (int, bool) {
-		if e == nil || e == terminal.ErrFinalizeEgress {
-			return 0, true
+	var walk func(e error, phase finalizePhase) (endLeaves, egressLeaves int, ok bool)
+	walk = func(e error, phase finalizePhase) (int, int, bool) {
+		if e == nil {
+			return 0, 0, true
 		}
-		if isExpectedClosedConnLeaf(e) {
-			return 1, true
+		if e == terminal.ErrFinalizeEnd || e == terminal.ErrFinalizeEgress {
+			return 0, 0, true
+		}
+		if phase == finalizePhaseEnd && e == terminal.ErrClosed {
+			return 1, 0, true
+		}
+		if phase == finalizePhaseEgress {
+			if allowLocalWriterClose && isExpectedClosedConnLeaf(e) {
+				return 0, 1, true
+			}
+			if !allowLocalWriterClose && isExpectedPeerBrokenLeaf(e) {
+				return 0, 1, true
+			}
 		}
 		if multi, hasMulti := e.(interface{ Unwrap() []error }); hasMulti {
-			total := 0
-			for _, child := range multi.Unwrap() {
-				n, childOK := walk(child)
-				if !childOK {
-					return 0, false
+			children := multi.Unwrap()
+			seenEnd, seenEgress := false, false
+			for _, child := range children {
+				if child == terminal.ErrFinalizeEnd {
+					seenEnd = true
+				} else if child == terminal.ErrFinalizeEgress {
+					seenEgress = true
 				}
-				total += n
 			}
-			return total, true
+			if seenEnd && seenEgress {
+				return 0, 0, false
+			}
+			nextPhase := phase
+			if seenEnd {
+				if phase != finalizePhaseNone && phase != finalizePhaseEnd {
+					return 0, 0, false
+				}
+				nextPhase = finalizePhaseEnd
+			} else if seenEgress {
+				if phase != finalizePhaseNone && phase != finalizePhaseEgress {
+					return 0, 0, false
+				}
+				nextPhase = finalizePhaseEgress
+			}
+			totalEnd, totalEgress := 0, 0
+			for _, child := range children {
+				nEnd, nEgress, childOK := walk(child, nextPhase)
+				if !childOK {
+					return 0, 0, false
+				}
+				totalEnd += nEnd
+				totalEgress += nEgress
+			}
+			return totalEnd, totalEgress, true
 		}
 		if inner := errors.Unwrap(e); inner != nil {
-			return walk(inner)
+			return walk(inner, phase)
 		}
-		return 0, false
+		return 0, 0, false
 	}
-	leaves, ok := walk(err)
-	return ok && leaves > 0
+	endLeaves, egressLeaves, ok := walk(err, finalizePhaseNone)
+	if !ok || egressLeaves == 0 {
+		return false
+	}
+	if expectEnd && endLeaves == 0 {
+		return false
+	}
+	return true
 }
 
 // classifyFinalizeError assigns a bounded cause string to an Epoch.Finalize
-// failure and decides whether it is strictly a benign egress writer-close error
-// after an expected generation handoff with complete shadow cleanup and release.
-func classifyFinalizeError(err error, termReason proto.SubscriberCloseReason) (cause string, benignHandoff bool) {
+// failure and decides whether it is strictly a benign closed-writer or
+// peer-disconnected error with complete shadow cleanup and release.
+func classifyFinalizeError(err error, termReason proto.SubscriberCloseReason, peerDisconnected bool) (cause string, benign bool) {
 	hasCleanup := errors.Is(err, terminal.ErrFinalizeCleanup)
 	hasRelease := errors.Is(err, terminal.ErrFinalizeRelease)
 	hasInput := errors.Is(err, terminal.ErrFinalizeInput)
@@ -1882,29 +1946,40 @@ func classifyFinalizeError(err error, termReason proto.SubscriberCloseReason) (c
 		return "canceled", false
 	case hasInput:
 		return "input_failed", false
-	case hasEnd:
-		return "end_failed", false
 	case hasEgress:
 		isHandoff := termReason == proto.SubscriberClosedGenerationRotated || termReason == proto.SubscriberClosedGenerationRefit
-		if isHandoff && allEgressErrorsExpectedClose(err) {
+		if isHandoff && finalizeErrorsExpectedClose(err, hasEnd, true) {
 			return "egress_writer_closed", true
 		}
+		if termReason == "" && ((peerDisconnected && finalizeErrorsExpectedClose(err, hasEnd, true)) || finalizeErrorsExpectedClose(err, hasEnd, false)) {
+			return "peer_closed", true
+		}
+		if hasEnd {
+			return "end_failed", false
+		}
 		return "egress_failed", false
+	case hasEnd:
+		return "end_failed", false
 	default:
 		return "unknown", false
 	}
 }
 
-func logAttachmentFinalize(err error, unifiedWriter *unifiedAttachmentFrameWriter, authority *proto.Authority, epoch uint64) {
+func logAttachmentFinalize(err error, unifiedWriter *unifiedAttachmentFrameWriter, authority *proto.Authority, epoch uint64, peerDisconnected bool) {
 	realm, server, session := "", "", ""
 	if authority != nil {
 		realm, server, session = authority.Realm, authority.Server, authority.SessionID
 	}
 	termReason := unifiedWriter.terminatedReasonValue()
-	cause, benign := classifyFinalizeError(err, termReason)
+	cause, benign := classifyFinalizeError(err, termReason, peerDisconnected)
 	if benign {
-		brokerLogf("component=broker event=attachment_finalize_closed cause=%q reason=%q realm=%q server=%q session=%q epoch=%d",
-			cause, string(termReason), realm, server, session, epoch)
+		if termReason != "" {
+			brokerLogf("component=broker event=attachment_finalize_closed cause=%q reason=%q realm=%q server=%q session=%q epoch=%d",
+				cause, string(termReason), realm, server, session, epoch)
+			return
+		}
+		brokerLogf("component=broker event=attachment_finalize_closed cause=%q realm=%q server=%q session=%q epoch=%d",
+			cause, realm, server, session, epoch)
 		return
 	}
 	if termReason != "" {
@@ -3128,6 +3203,7 @@ func (s *Server) attachValidated(conn net.Conn, writer *lockedWriter, server con
 		epochOwnsReader = true
 	}
 	delayed.setConsumer(epoch.PTYBytes, func(e error) { _ = epoch.Fault(e) })
+	peerDisconnected := false
 	defer func() {
 		if unifiedWriter != nil {
 			unifiedWriter.stopOutput()
@@ -3135,7 +3211,7 @@ func (s *Server) attachValidated(conn net.Conn, writer *lockedWriter, server con
 		finalizeCtx, stop := context.WithTimeout(context.Background(), 3*time.Second)
 		defer stop()
 		if err := epoch.Finalize(finalizeCtx); err != nil {
-			logAttachmentFinalize(err, unifiedWriter, ctrl.Authority, epochID)
+			logAttachmentFinalize(err, unifiedWriter, ctrl.Authority, epochID, peerDisconnected)
 		}
 		cancel()
 	}()
@@ -3193,11 +3269,15 @@ func (s *Server) attachValidated(conn net.Conn, writer *lockedWriter, server con
 		releaseIngress()
 		frame, err = proto.ReadFrameWithAdmission(conn, admitFrame)
 		if err != nil {
+			if isPeerDisconnectReadError(err) {
+				peerDisconnected = true
+			}
 			return
 		}
 		if frame.Type == proto.FrameControl {
 			m, e := proto.DecodeClientControl(frame.Payload)
 			if e == nil && m.Type == "detach" {
+				peerDisconnected = true
 				_ = writer.control(proto.Control{Type: "exit", Reason: "detached"})
 				return
 			}

@@ -97,7 +97,7 @@ const KNOWN_SINGLE_FILE_EXTS: ReadonlySet<string> = new Set([
   "sh", "bash", "zsh", "fish", "ps1", "sql", "graphql", "proto",
   "css", "scss", "sass", "less", "html", "htm", "svg", "xml", "xsl",
   "csv", "tsv", "log", "diff", "patch", "lock", "nix", "tf", "hcl",
-  "vue", "svelte", "astro", "tex", "bib", "ipynb",
+  "vue", "svelte", "astro", "tex", "bib", "ipynb", "j2", "jinja", "jinja2", "twig",
   "pdf", "png", "jpg", "jpeg", "gif", "webp", "avif", "mp4", "webm", "wasm",
 ]);
 const KNOWN_EXTENSIONLESS_FILES: ReadonlySet<string> = new Set([
@@ -111,7 +111,7 @@ export const HARD_WRAP_TOKEN_STOP_RE = /[\s<>"'`\u2500-\u257f]/u;
 export const HARD_WRAP_NEXT_BULLET_RE = /^(?:[\u2022\u25e6\u25aa\u25b8\u25cf\u2023\u2043]|[*+-](?:\s|$)|-{2,}(?:\s|$)|[\u2013\u2014\u2015\u2212\u00b7\u2026|\u2192\u21d2\u00bb](?:\s|$)|>\s|[\u2500-\u257f]|\+\d+\s+[Ll]ines?(?:\s|$))/u;
 export const HARD_WRAP_CLOSING_TAIL_CHARS: ReadonlySet<string> = new Set([",", ";", ">", "\"", "'", "`", "!", "\u2014", "\u2015", "\u2026"]);
 export const HARD_WRAP_STRICT_JOINER_CHARS: ReadonlySet<string> = new Set(["/", "-", "_", "?", "&", "=", "#", "%", "+", "~", ":"]);
-const HARD_WRAP_KNOWN_EXT_RE = /^(?:html?|php|aspx?|jsp|jsonl?|json5|xml|ya?ml|toml|pdf|png|jpe?g|gif|svg|webp|mdx?|txt|csv|tsv|m?js|cjs|mts|cts|tsx?|jsx|css|scss|pyi?|go|rs|sh|bash|zsh|sql|zip|tar|gz|tgz|log|ini|conf|cfg|env)$/i;
+const HARD_WRAP_KNOWN_EXT_RE = /^(?:html?|php|aspx?|jsp|jsonl?|json5|xml|ya?ml|toml|pdf|png|jpe?g|gif|svg|webp|mdx?|txt|csv|tsv|m?js|cjs|mts|cts|tsx?|jsx|css|scss|pyi?|go|rs|sh|bash|zsh|sql|zip|tar|gz|tgz|log|ini|conf|cfg|env|j2|jinja2?|twig)$/i;
 const SIMPLE_TRAILING_PUNCT = new Set([".", ",", ";", ":", "!", "?", "'", "\"", "\u2013", "\u2014", "\u2015", "\u2026", "\u00b7", "\u2022", "\u00bb", "\u201d", "\u2019", "\u200b"]);
 const OPENING_BRACKETS: Readonly<Record<string, string>> = Object.freeze({
   "(": ")",
