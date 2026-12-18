@@ -650,6 +650,29 @@ assertEqual(resolveSingleSelectedUrl("javascript:alert(1)"), undefined);
   assertEqual(pathBot?.copyText, pathTop?.copyText);
   assertEqual(resolveLinkAt(pathSrc, 1, 22, fileOpts), undefined, "trailing prose after wrapped path must not become part of the link");
 
+  // 13c2. Template extension (.j2) joins across a dot-wrap AND terminates at the right margin without swallowing next-line prose.
+  const j2Line = "  /srv/provision/roles/app/templates/service.json.j2";
+  const j2Cols = j2Line.length;
+  const j2Rows: MockRowSpec[] = [
+    asciiRow(j2Line, j2Cols, false),
+    asciiRow("  v2_rendered cleanly", j2Cols, false),
+  ];
+  const j2Src = bufferLineSource(makeMockBuffer(j2Cols, j2Rows), j2Cols);
+  const j2Hit = resolveLinkAt(j2Src, 0, 20, fileOpts);
+  assertEqual(j2Hit?.kind, "file");
+  assertEqual(j2Hit?.copyText, "/srv/provision/roles/app/templates/service.json.j2");
+  assertEqual(resolveLinkAt(j2Src, 1, 5, fileOpts), undefined, "next-line token after flush .j2 path must not be swallowed");
+
+  const j2DotLine = "  /srv/provision/roles/app/templates/service.json.";
+  const j2DotCols = j2DotLine.length;
+  const j2DotRows: MockRowSpec[] = [
+    asciiRow(j2DotLine, j2DotCols, false),
+    asciiRow("  j2 rendered cleanly", j2DotCols, false),
+  ];
+  const j2DotSrc = bufferLineSource(makeMockBuffer(j2DotCols, j2DotRows), j2DotCols);
+  assertEqual(resolveLinkAt(j2DotSrc, 0, 20, fileOpts)?.copyText, "/srv/provision/roles/app/templates/service.json.j2");
+  assertEqual(resolveLinkAt(j2DotSrc, 1, 2, fileOpts)?.copyText, "/srv/provision/roles/app/templates/service.json.j2");
+
   // 13d. Unstyled TUI hard-wrap (Claude Code / plain text overflow after hyphen or flush right edge).
   const plainCols = 60;
   const plainRows: MockRowSpec[] = [
@@ -1119,6 +1142,18 @@ assertEqual(resolveSingleSelectedUrl("javascript:alert(1)"), undefined);
   assertDeepEqual(
     parseRelativePathCandidate(".gitignore", "/srv/repo"),
     { path: "/srv/repo/.gitignore" },
+  );
+  assertDeepEqual(
+    parseRelativePathCandidate("service.json.j2", "/srv/repo"),
+    { path: "/srv/repo/service.json.j2" },
+  );
+  assertDeepEqual(
+    parseRelativePathCandidate("template.jinja2:12", "/srv/repo"),
+    { path: "/srv/repo/template.jinja2", line: 12 },
+  );
+  assertDeepEqual(
+    parseRelativePathCandidate("layout.twig", "/srv/repo"),
+    { path: "/srv/repo/layout.twig" },
   );
   assertDeepEqual(
     parseRelativePathCandidate("ui/src/workspace_page.ts:42:7", "/srv/repo"),
