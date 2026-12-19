@@ -158,6 +158,8 @@ export type QuickShellDrawerOptions = Readonly<{
   onTargetsDiscovered?: (targets: readonly EphemeralTarget[]) => void;
   onStateChange?: (state: QuickShellStateChange) => void;
   onPresentationChange?: (open: boolean) => void;
+  onDockChange?: (dock: QuickShellDock, explicitByUser: boolean) => void;
+  resolveOpenDock?: (homeDock: QuickShellDock) => QuickShellDock;
   onRestoreWorkspaceFocus?: () => void;
   onPromoted?: (event: QuickShellPromotedEvent) => void;
   onToast?: (message: string) => void;
@@ -476,6 +478,7 @@ export class QuickShellDrawer {
   private readonly cleanup: Array<() => void> = [];
 
   private prefs: QuickShellPrefs;
+  private activeDock: QuickShellDock;
   private workspaceScope?: string;
   private targets: readonly EphemeralTarget[] = Object.freeze([]);
   private serverMeta = new Map<string, ServerMeta>();
@@ -537,6 +540,7 @@ export class QuickShellDrawer {
     this.workspaceScope = options.workspaceScope;
     this.parkedIdleMs = Math.max(0, options.parkedIdleMs ?? QUICK_SHELL_PARKED_IDLE_MS);
     this.prefs = this.readPrefs();
+    this.activeDock = this.prefs.dock;
     this.hintActiveByScope = readAndMigrateActiveHints(this.win);
     this.phoneFullScreen = options.phoneFullScreen ?? (workspacePosture(stablePostureEnvironment(this.win)) === "phone");
 
@@ -684,7 +688,7 @@ export class QuickShellDrawer {
         btn.setAttribute("aria-pressed", "false");
         btn.append(createDockIcon(doc, dock));
         btn.addEventListener("click", () => {
-          this.setDock(dock, true);
+          this.setDock(dock, { persist: true });
           if (inPopover) this.closeLayoutMenu(false);
         });
         registerDockBtn(dock, btn);
@@ -703,7 +707,7 @@ export class QuickShellDrawer {
     layoutBtn.title = "Quick shell dock and size";
     layoutBtn.setAttribute("aria-expanded", "false");
     if (this.phoneFullScreen) layoutBtn.hidden = true;
-    layoutBtn.append(createDockIcon(doc, this.prefs.dock));
+    layoutBtn.append(createDockIcon(doc, this.activeDock));
     layoutBtn.addEventListener("click", (event) => {
       event.stopPropagation();
       this.toggleLayoutMenu();
@@ -1166,7 +1170,7 @@ export class QuickShellDrawer {
     };
     const onPointerMove = (event: PointerEvent) => {
       if (this.dragPointerId === undefined || event.pointerId !== this.dragPointerId) return;
-      const dock = this.prefs.dock;
+      const dock = this.activeDock;
       if (dock === "bottom") {
         const vh = this.win.innerHeight;
         if (!(vh > 0)) return;
@@ -1197,7 +1201,7 @@ export class QuickShellDrawer {
     };
     const onHandleKeyDown = (event: KeyboardEvent) => {
       if (this.phoneFullScreen) return;
-      const dock = this.prefs.dock;
+      const dock = this.activeDock;
       if (dock === "bottom") {
         if (event.key !== "ArrowUp" && event.key !== "ArrowDown") return;
         event.preventDefault();
@@ -1255,7 +1259,14 @@ export class QuickShellDrawer {
   get isLive(): boolean { return this.liveEntryCount() > 0; }
   get liveCount(): number { return this.liveEntryCount(); }
   get isMinimized(): boolean { return !this.openState && this.isLive; }
-  get dock(): QuickShellDock { return this.prefs.dock; }
+  get dock(): QuickShellDock { return this.activeDock; }
+  get homeDock(): QuickShellDock { return this.prefs.dock; }
+  get rightPct(): number { return this.prefs.rightPct; }
+  get isPhone(): boolean { return this.phoneFullScreen; }
+
+  renderedWidthPx(): number {
+    return this.element.getBoundingClientRect().width;
+  }
 
   private liveEntryCount(): number {
     let n = 0;
@@ -2243,7 +2254,12 @@ export class QuickShellDrawer {
     const allowFocus = this.shouldAutoFocusTerminal();
     this.pendingInitialFocus = allowFocus;
     this.earlyTypingDropped = false;
+    const wasOpen = this.openState;
     this.prefs = this.readPrefs();
+    if (!wasOpen) {
+      this.activeDock = this.options.resolveOpenDock?.(this.prefs.dock) ?? this.prefs.dock;
+      this.applyGeometry();
+    }
     this.showSurface();
     // Leave the opener: keys typed before the shell is ready must not press it again (Space closes the drawer).
     if (allowFocus && !this.isCoarsePointer()) this.element.focus({ preventScroll: true });
@@ -2339,7 +2355,7 @@ export class QuickShellDrawer {
     await this.launchNew(allowFocus);
   }
 
-  minimize(): void {
+  minimize(restoreFocus = true): void {
     if (this.disposed || !this.openState) return;
     this.pendingInitialFocus = false;
     if (this.workspaceScope) {
@@ -2356,7 +2372,9 @@ export class QuickShellDrawer {
     this.hideSurface();
     this.syncControls();
     this.emitState();
-    this.options.onRestoreWorkspaceFocus?.();
+    if (restoreFocus) {
+      this.options.onRestoreWorkspaceFocus?.();
+    }
   }
 
   suspend(): void {
@@ -4266,16 +4284,24 @@ export class QuickShellDrawer {
     }
   }
 
-  private setDock(dock: QuickShellDock, persist: boolean): void {
-    this.prefs = Object.freeze({ ...this.prefs, dock });
+  setDock(dock: QuickShellDock, opts?: Readonly<{ persist?: boolean }>): void {
+    const persist = opts?.persist !== false;
+    const changed = dock !== this.activeDock;
+    this.activeDock = dock;
+    if (persist) {
+      this.prefs = Object.freeze({ ...this.prefs, dock });
+      this.savePrefs();
+    }
     this.applyGeometry();
-    if (persist) this.savePrefs();
+    if (changed || persist) {
+      this.options.onDockChange?.(dock, persist);
+    }
   }
 
   private setSizePct(rawPct: number, persist: boolean): void {
-    const clamped = clampQuickShellSize(this.prefs.dock, rawPct);
+    const clamped = clampQuickShellSize(this.activeDock, rawPct);
     this.prefs = Object.freeze(
-      isVerticalEdgeDock(this.prefs.dock)
+      isVerticalEdgeDock(this.activeDock)
         ? { ...this.prefs, bottomPct: clamped }
         : { ...this.prefs, rightPct: clamped },
     );
@@ -4291,7 +4317,7 @@ export class QuickShellDrawer {
     if (vv && vv.height > 0 && this.win.innerHeight > 0) {
       const vvTop = Math.max(0, Math.round(vv.offsetTop));
       const bottomInset = Math.max(0, Math.round(this.win.innerHeight - (vv.offsetTop + vv.height)));
-      const maxH = Math.max(180, Math.round((vv.height - (this.prefs.dock === "top" ? topPx : 0)) * 0.85));
+      const maxH = Math.max(180, Math.round((vv.height - (this.activeDock === "top" ? topPx : 0)) * 0.85));
       this.element.style.setProperty("--persea-qs-vv-top", `${vvTop}px`);
       this.element.style.setProperty("--persea-qs-bottom-inset", `${bottomInset}px`);
       this.element.style.setProperty("--persea-qs-max-h", `${maxH}px`);
@@ -4304,7 +4330,7 @@ export class QuickShellDrawer {
 
   private applyGeometry(): void {
     this.applyViewportInsets();
-    const dock = this.prefs.dock;
+    const dock = this.activeDock;
     const vertical = isVerticalEdgeDock(dock);
     const pct = vertical ? this.prefs.bottomPct : this.prefs.rightPct;
     const unit = vertical ? "dvh" : "vw";

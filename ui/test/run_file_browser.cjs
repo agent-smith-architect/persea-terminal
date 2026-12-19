@@ -526,6 +526,10 @@ async function main() {
 
       await page.locator(".persea-file-drawer__flip").click();
       assert.equal(await drawer.getAttribute("data-side"), "left");
+      await page.waitForFunction(() => {
+        const el = document.querySelector(".persea-file-drawer");
+        return Boolean(el && getComputedStyle(el).transform === "none" && el.getAnimations().length === 0);
+      });
       const boxLeft = await drawer.boundingBox();
       assert.ok(boxLeft.x <= 2, `flipped left drawer should dock at x=0, got ${boxLeft.x}`);
 

@@ -184,7 +184,20 @@ trusted **Open workspace** click.
   to activate a pane directly, `S` or `Shift+←`/`→` to swap adjacent panes, `U`
   to undo the last layout change, `R` to toggle **Reader split** on the focused
   pane, `Z` to toggle maximize on the focused pill, `W` to open the workspace
-  switcher, `N` to toggle the **Notes** drawer (when enabled on a realm), and `Escape` to return focus to the designated pane.
+  switcher, `F` to toggle the **Files** drawer (when enabled on a realm), `N` to
+  toggle the **Notes** drawer (when enabled on a realm), `T` to toggle **Quick
+  Shell**, and `Escape` to return focus to the designated pane.
+- **Side-panel auto-shift & coordination:** when a single side-docked panel
+  (**Files**, **Notes**, or left/right **Quick Shell**) is open on desktop,
+  selecting a covered pane via a pane pill, keyboard shortcut, Dashboard
+  focus action, Send-to-composer, or switching focus to another pane shifts that
+  panel temporarily to the opposite side without overwriting its saved dock
+  preference or resizing terminals. While a covering panel (**Files**, **Notes**,
+  or non-bottom **Quick Shell**) is open in a multi-pane workspace, pane pills
+  appear inline in the header at constant height so switching panes stays one
+  click away. Flipping a side panel with `⇄` (or Quick Shell's dock button)
+  onto an occupied opposite side swaps the two open side panels when the other
+  edge is free.
 - **Sibling-live switcher safety:** inside a workspace pane's session switcher,
   sessions already live in another pane are marked **In pane**; clicking one
   focuses that sibling pane instead of displacing its control lease, while

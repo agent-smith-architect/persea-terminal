@@ -1399,3 +1399,34 @@ body[data-persea-theme="rose-pine-dawn"] .persea-quick-shell {
     padding: 2px;
   }
 }
+
+@media (prefers-reduced-motion: no-preference) and (min-width: 720px) and (pointer: fine) {
+  .persea-quick-shell[data-open="true"][data-dock="right"]:not([data-phone="true"]) {
+    animation: persea-qs-in-r 150ms cubic-bezier(.2, .8, .2, 1);
+  }
+  .persea-quick-shell[data-open="true"][data-dock="left"]:not([data-phone="true"]) {
+    animation: persea-qs-in-l 150ms cubic-bezier(.2, .8, .2, 1);
+  }
+  .persea-quick-shell[data-open="true"][data-dock="top"]:not([data-phone="true"]) {
+    animation: persea-qs-in-t 150ms cubic-bezier(.2, .8, .2, 1);
+  }
+  .persea-quick-shell[data-open="true"][data-dock="bottom"]:not([data-phone="true"]) {
+    animation: persea-qs-in-b 150ms cubic-bezier(.2, .8, .2, 1);
+  }
+}
+
+@keyframes persea-qs-in-r {
+  from { opacity: 0; transform: translateX(12px); }
+}
+
+@keyframes persea-qs-in-l {
+  from { opacity: 0; transform: translateX(-12px); }
+}
+
+@keyframes persea-qs-in-t {
+  from { opacity: 0; transform: translateY(-12px); }
+}
+
+@keyframes persea-qs-in-b {
+  from { opacity: 0; transform: translateY(12px); }
+}
