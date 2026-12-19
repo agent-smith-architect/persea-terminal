@@ -76,7 +76,8 @@ import { compareWorkspaceRecords, consumeWorkspaceAutoOpen, readWorkspaceOrder, 
 import { nextInventoryReadOrder } from "./inventory_read_order";
 import { readDocumentCapabilities } from "./capabilities";
 import { UsageGaugeWidget } from "./usage_gauge";
-import { FilePreviewDrawer, type DrawerSide } from "./file_preview_drawer";
+import { FilePreviewDrawer } from "./file_preview_drawer";
+import { chooseAutoShift, claimSide, estimatePanelWidthPx, placeOnOpen, type HorizontalRect, type HorizontalSide, type SidePanelAdapter } from "./panel_placement";
 import type { ReviewComposerBridge } from "./file_review_notes";
 import { NotesDrawer } from "./notes_drawer";
 import { QuickShellDrawer, type QuickShellPromotedEvent, type QuickShellStateChange } from "./quick_shell_drawer";
@@ -1826,7 +1827,7 @@ export class WorkspacePage {
         filesBtn.type = "button";
         filesBtn.append(filesTreeIcon("ws-header-icon", this.win.document), this.win.document.createTextNode("Files"));
         filesBtn.setAttribute("aria-pressed", String(this.fileDrawer?.isOpen === true));
-        filesBtn.title = "Open file browser drawer";
+        filesBtn.title = "Open file browser drawer (Alt+Shift+F6, then F)";
         filesBtn.addEventListener("click", () => { this.closeDashboardOverlay(false); this.toggleFileDrawer(); });
         this.filesButton = filesBtn;
         trailing.push(filesBtn);
@@ -2302,6 +2303,12 @@ export class WorkspacePage {
       void this.toggleQuickShellFromShortcut();
       return;
     }
+    if ((event.key === "f" || event.key === "F") && this.fileBrowserRealms.length > 0) {
+      event.preventDefault();
+      this.closeDashboardOverlay(false);
+      this.toggleFileDrawer();
+      return;
+    }
     if ((event.key === "n" || event.key === "N") && this.noteRealms.length > 0) {
       event.preventDefault();
       this.closeDashboardOverlay(false);
@@ -2400,6 +2407,15 @@ export class WorkspacePage {
       this.pickerOverlayOpen = false;
       this.syncPanePickerVisibility();
       void this.toggleQuickShellFromShortcut();
+      return;
+    }
+    if ((event.key === "f" || event.key === "F") && this.fileBrowserRealms.length > 0) {
+      event.preventDefault();
+      event.stopPropagation();
+      this.pickerOverlayOpen = false;
+      this.syncPanePickerVisibility();
+      this.closeDashboardOverlay(false);
+      this.toggleFileDrawer();
       return;
     }
     if ((event.key === "n" || event.key === "N") && this.noteRealms.length > 0) {
@@ -2673,9 +2689,14 @@ export class WorkspacePage {
     const coarse = this.win.matchMedia?.("(pointer: coarse)").matches === true;
     const zoomed = this.view?.zoomedKey() !== undefined;
     const multiPane = paneCount > 1;
+    const panelPills = multiPane && !zoomed && !coarse && this.hasCoveringPanelOpen();
+    if (this.headerEl) {
+      if (panelPills) this.headerEl.dataset.wsPanelPills = "true";
+      else delete this.headerEl.dataset.wsPanelPills;
+    }
     let mode: "inline" | "overlay" | "hidden" = "hidden";
     if (multiPane) {
-      if (zoomed || coarse) {
+      if (zoomed || coarse || panelPills) {
         mode = "inline";
         this.pickerOverlayOpen = false;
       } else if (this.pickerOverlayOpen) {
@@ -2734,6 +2755,7 @@ export class WorkspacePage {
     }
     this.applyFocusMarks();
     this.renderPanePicker();
+    this.keepPaneVisible(key);
     const coarse = this.win.matchMedia?.("(pointer: coarse)").matches === true;
     this.focusPane(key, !coarse);
   }
@@ -3197,9 +3219,10 @@ export class WorkspacePage {
       return;
     }
 
-    // While zoomed, CSS collapses the strip to the active workspace tab alone so
-    // zoomed pane pills + Restore grid have clear room.
-    if (header.dataset.wsZoomed === "true") {
+    // While zoomed or showing inline pane pills beside an open covering panel,
+    // CSS collapses the strip to the active workspace tab alone so header height
+    // stays constant and pane pills have clear room.
+    if (header.dataset.wsZoomed === "true" || header.dataset.wsPanelPills === "true") {
       for (const tab of tabs) tab.hidden = false;
       const otherTabs = tabs.filter((tab) => tab.dataset.wsCurrent !== "true");
       const otherCount = otherTabs.length;
@@ -5632,15 +5655,20 @@ export class WorkspacePage {
     const cellElement = target.closest(".ws-cell");
     if (!(cellElement instanceof HTMLElement)) return;
     let changed = false;
+    let paneKey: string | undefined;
     for (const pane of this.panes.values()) {
       if (pane.cell.element === cellElement) {
+        paneKey = pane.cell.key;
         changed = this.designated !== pane.cell.key;
         this.designated = pane.cell.key;
         break;
       }
     }
     this.applyFocusMarks();
-    if (changed) this.renderPanePicker();
+    if (changed && paneKey) {
+      this.renderPanePicker();
+      this.keepPaneVisible(paneKey);
+    }
   }
 
   private applyFocusMarks(): void {
@@ -7803,7 +7831,31 @@ export class WorkspacePage {
           });
         },
         canSplitPromoted: () => this.canSplitPromotedSession(),
-        onStateChange: (state) => this.syncQuickShellButton(state),
+        resolveOpenDock: (homeDock) => {
+          if (homeDock !== "left" && homeDock !== "right") return homeDock;
+          const vw = this.win.innerWidth || 0;
+          const coarse = this.win.matchMedia?.("(pointer: coarse)").matches === true;
+          if (coarse || vw <= 719 || this.quickShellDrawer?.isPhone) return homeDock;
+          const est = estimatePanelWidthPx(this.quickShellDrawer?.rightPct ?? 52, 420, 0.85, vw);
+          return this.placeSidePanelOnOpen("quick-shell", homeDock, est) ?? homeDock;
+        },
+        onDockChange: (dock, explicitByUser) => {
+          if (explicitByUser && this.quickShellDrawer?.isOpen && !this.quickShellDrawer.isPhone
+            && (dock === "left" || dock === "right")) {
+            claimSide(this.sidePanelAdapters(), "quick-shell", dock, "move");
+          }
+          this.syncPanelHeaderPills();
+        },
+        onPresentationChange: (open) => {
+          const qs = this.quickShellDrawer;
+          if (open && qs && !qs.isPhone && (qs.dock === "left" || qs.dock === "right")) {
+            claimSide(this.sidePanelAdapters(), "quick-shell", qs.dock, "open");
+          }
+          this.syncPanelHeaderPills();
+        },
+        onStateChange: (state) => {
+          this.syncQuickShellButton(state);
+        },
         onRestoreWorkspaceFocus: () => {
           if (this.torndown || !this.designated) return;
           const coarse = this.win.matchMedia?.("(pointer: coarse)").matches === true;
@@ -7817,17 +7869,19 @@ export class WorkspacePage {
           onOpenFile: (target: FileLinkTarget, anchor?: Readonly<{ clientX?: number; activationToken?: number }>) => {
             const activePane = this.designated ? this.panes.get(this.designated) : this.panes.values().next().value;
             if (!activePane) return false;
-            return this.openFileInDrawer(activePane, target, anchor);
+            return this.openFileInDrawer(activePane, target, anchor, this.quickShellHorizontalRect());
           },
           onBrowseFiles: (realm: string, startPath?: string) => {
             const fd = this.ensureFileDrawer();
             if (!fd || !this.fileBrowserRealms.includes(realm)) return false;
-            const preferredSide = this.preferredDrawerSide();
+            const est = estimatePanelWidthPx(fd.widthPct, 320, 0.85, this.win.innerWidth || 0);
+            const preferredSide = !fd.isOpen
+              ? this.placeSidePanelOnOpen("files", fd.homeSide, est, { sourceRect: this.quickShellHorizontalRect() })
+              : undefined;
             fd.open({ realm, ...(startPath ? { path: startPath } : {}) }, {
               focus: true,
               ...(preferredSide ? { preferredSide } : {}),
             });
-            this.closeSameSideSiblingDrawer("files");
             return true;
           },
         } : {}),
@@ -8041,6 +8095,7 @@ export class WorkspacePage {
               this.applyFocusMarks();
               this.renderPanePicker();
             }
+            this.keepPaneVisible(paneKey);
           },
         });
       },
@@ -8057,10 +8112,13 @@ export class WorkspacePage {
         topAnchor: () => this.root.querySelector<HTMLElement>(".ws-workspace-header"),
         onOpenChange: (open) => {
           this.filesButton?.setAttribute("aria-pressed", String(open));
-          if (open) this.closeSameSideSiblingDrawer("files");
+          if (open && this.fileDrawer) claimSide(this.sidePanelAdapters(), "files", this.fileDrawer.side, "open");
+          this.syncPanelHeaderPills();
         },
-        onSideChange: () => {
-          if (this.fileDrawer?.isOpen) this.closeSameSideSiblingDrawer("files");
+        onSideChange: (side, explicitByUser) => {
+          if (explicitByUser && this.fileDrawer?.isOpen) {
+            claimSide(this.sidePanelAdapters(), "files", side, "move");
+          }
         },
         composerBridge: this.buildWorkspaceComposerBridge(() => this.fileDrawer),
       });
@@ -8078,10 +8136,13 @@ export class WorkspacePage {
         topAnchor: () => this.root.querySelector<HTMLElement>(".ws-workspace-header"),
         onOpenChange: (open) => {
           this.notesButton?.setAttribute("aria-pressed", String(open));
-          if (open) this.closeSameSideSiblingDrawer("notes");
+          if (open && this.notesDrawer) claimSide(this.sidePanelAdapters(), "notes", this.notesDrawer.side, "open");
+          this.syncPanelHeaderPills();
         },
-        onSideChange: () => {
-          if (this.notesDrawer?.isOpen) this.closeSameSideSiblingDrawer("notes");
+        onSideChange: (side, explicitByUser) => {
+          if (explicitByUser && this.notesDrawer?.isOpen) {
+            claimSide(this.sidePanelAdapters(), "notes", side, "move");
+          }
         },
         onToast: (message) => this.showQuickShellToast(message),
         composerBridge: this.buildWorkspaceComposerBridge(() => this.notesDrawer),
@@ -8183,33 +8244,122 @@ export class WorkspacePage {
     }
   }
 
-  private preferredDrawerSide(pane?: PaneRuntime, anchorClientX?: number): DrawerSide | undefined {
-    const vw = this.win.innerWidth || 0;
-    if (!(vw > 0)) return undefined;
-    if (typeof anchorClientX === "number" && Number.isFinite(anchorClientX)) {
-      if (Math.abs(anchorClientX - vw / 2) < vw * 0.05) return undefined;
-      return anchorClientX < vw / 2 ? "right" : "left";
-    }
-    const targetPane = pane ?? (this.designated ? this.panes.get(this.designated) : undefined);
-    if (!targetPane) return undefined;
-    const rect = targetPane.cell.element.getBoundingClientRect();
-    if (!(rect.width > 0)) return undefined;
-    // Full-width / maximized / centered panes have no opposite horizontal half:
-    // let the drawer fall back to its saved manual side or default side.
-    if (rect.width >= vw * 0.75) return undefined;
-    const centerX = rect.left + rect.width / 2;
-    if (Math.abs(centerX - vw / 2) < vw * 0.05) return undefined;
-    return centerX < vw / 2 ? "right" : "left";
+  private sidePanelAdapters(): readonly SidePanelAdapter[] {
+    return [
+      {
+        id: "files",
+        isOpen: () => Boolean(this.fileDrawer?.isOpen),
+        side: () => this.fileDrawer?.isOpen ? this.fileDrawer.side : undefined,
+        moveTo: (side) => this.fileDrawer?.setSide(side, false),
+        dismiss: () => this.fileDrawer?.close(),
+      },
+      {
+        id: "notes",
+        isOpen: () => Boolean(this.notesDrawer?.isOpen),
+        side: () => this.notesDrawer?.isOpen ? this.notesDrawer.side : undefined,
+        moveTo: (side) => this.notesDrawer?.setSide(side, false),
+        dismiss: () => this.notesDrawer?.close(),
+      },
+      {
+        id: "quick-shell",
+        isOpen: () => Boolean(this.quickShellDrawer?.isOpen),
+        side: () => (
+          this.quickShellDrawer?.isOpen
+          && !this.quickShellDrawer.isPhone
+          && (this.quickShellDrawer.dock === "left" || this.quickShellDrawer.dock === "right")
+            ? this.quickShellDrawer.dock
+            : undefined
+        ),
+        moveTo: (side) => this.quickShellDrawer?.setDock(side, { persist: false }),
+        dismiss: () => {
+          const qs = this.quickShellDrawer;
+          if (qs) qs.minimize(qs.containsFocus());
+        },
+      },
+    ];
   }
 
-  private closeSameSideSiblingDrawer(opened: "files" | "notes"): void {
-    if (opened === "files") {
-      if (this.fileDrawer?.isOpen && this.notesDrawer?.isOpen && this.notesDrawer.side === this.fileDrawer.side) {
-        this.notesDrawer.close();
-      }
-    } else if (this.notesDrawer?.isOpen && this.fileDrawer?.isOpen && this.fileDrawer.side === this.notesDrawer.side) {
-      this.fileDrawer.close();
+  private quickShellHorizontalRect(): HorizontalRect | undefined {
+    const qs = this.quickShellDrawer;
+    if (!qs?.isOpen || qs.isPhone || (qs.dock !== "left" && qs.dock !== "right")) return undefined;
+    const rect = qs.element.getBoundingClientRect();
+    return rect.width > 0 ? rect : undefined;
+  }
+
+  private hasCoveringPanelOpen(): boolean {
+    if (this.fileDrawer?.isOpen || this.notesDrawer?.isOpen) return true;
+    return Boolean(this.quickShellDrawer?.isOpen && !this.quickShellDrawer.isPhone && this.quickShellDrawer.dock !== "bottom");
+  }
+
+  private syncPanelHeaderPills(): void {
+    const hadPanelPills = this.headerEl?.dataset.wsPanelPills === "true";
+    this.syncPanePickerVisibility();
+    const hasPanelPills = this.headerEl?.dataset.wsPanelPills === "true";
+    if (hadPanelPills !== hasPanelPills) {
+      this.renderWorkspaceStrip();
     }
+  }
+
+  private placeSidePanelOnOpen(
+    moverId: string,
+    homeSide: HorizontalSide,
+    estimatedWidthPx: number,
+    opts?: Readonly<{ pane?: PaneRuntime; sourceRect?: HorizontalRect; anchorClientX?: number }>,
+  ): HorizontalSide | undefined {
+    const vw = this.win.innerWidth || 0;
+    const coarse = this.win.matchMedia?.("(pointer: coarse)").matches === true;
+    if (!(vw > 0) || coarse || vw <= 719) return undefined;
+    let paneRect: HorizontalRect | undefined;
+    if (opts?.sourceRect && opts.sourceRect.width > 0) {
+      paneRect = opts.sourceRect;
+    } else if (this.view?.zoomedKey() === undefined) {
+      const targetPane = opts?.pane ?? (this.designated ? this.panes.get(this.designated) : undefined);
+      const rect = targetPane?.cell.element.getBoundingClientRect();
+      if (rect && rect.width > 0) paneRect = rect;
+    }
+    const occupiedSides = new Set<HorizontalSide>();
+    for (const panel of this.sidePanelAdapters()) {
+      if (panel.id === moverId || !panel.isOpen()) continue;
+      const side = panel.side();
+      if (side) occupiedSides.add(side);
+    }
+    return placeOnOpen({
+      ...(paneRect ? { pane: paneRect } : {}),
+      panelWidthPx: estimatedWidthPx,
+      viewportWidth: vw,
+      occupiedSides,
+      ...(opts?.anchorClientX !== undefined ? { anchorClientX: opts.anchorClientX } : {}),
+      homeSide,
+    });
+  }
+
+  private keepPaneVisible(key: string): void {
+    if (this.torndown || this.view?.zoomedKey() !== undefined) return;
+    const vw = this.win.innerWidth || 0;
+    const coarse = this.win.matchMedia?.("(pointer: coarse)").matches === true;
+    if (coarse || vw <= 719) return;
+    const pane = this.panes.get(key);
+    if (!pane) return;
+    const rect = pane.cell.element.getBoundingClientRect();
+    if (!(rect.width > 0)) return;
+    const move = chooseAutoShift(
+      this.sidePanelAdapters(),
+      rect,
+      vw,
+      (panel) => {
+        if (panel.id === "files") {
+          const w = this.fileDrawer?.renderedWidthPx() ?? 0;
+          return w > 0 ? w : estimatePanelWidthPx(this.fileDrawer?.widthPct ?? 50, 320, 0.85, vw);
+        }
+        if (panel.id === "notes") {
+          const w = this.notesDrawer?.renderedWidthPx() ?? 0;
+          return w > 0 ? w : estimatePanelWidthPx(this.notesDrawer?.widthPct ?? 50, 320, 0.85, vw);
+        }
+        const w = this.quickShellDrawer?.renderedWidthPx() ?? 0;
+        return w > 0 ? w : estimatePanelWidthPx(this.quickShellDrawer?.rightPct ?? 52, 420, 0.85, vw);
+      },
+    );
+    if (move) move.panel.moveTo(move.side);
   }
 
   private toggleFileDrawer(): void {
@@ -8217,9 +8367,11 @@ export class WorkspacePage {
     if (!drawer) return;
     const activePane = this.designated ? this.panes.get(this.designated) : undefined;
     const activeRealm = activePane?.identity?.selector.realm ?? activePane?.leaf.session.realm;
-    const preferredSide = !drawer.isOpen ? this.preferredDrawerSide(activePane) : undefined;
+    const est = estimatePanelWidthPx(drawer.widthPct, 320, 0.85, this.win.innerWidth || 0);
+    const preferredSide = !drawer.isOpen
+      ? this.placeSidePanelOnOpen("files", drawer.homeSide, est, { pane: activePane })
+      : undefined;
     drawer.toggle(activeRealm, preferredSide ? { preferredSide } : undefined);
-    if (drawer.isOpen) this.closeSameSideSiblingDrawer("files");
   }
 
   private toggleNotesDrawer(): void {
@@ -8227,22 +8379,32 @@ export class WorkspacePage {
     if (!drawer) return;
     const activePane = this.designated ? this.panes.get(this.designated) : undefined;
     const activeRealm = activePane?.identity?.selector.realm ?? activePane?.leaf.session.realm;
-    const preferredSide = !drawer.isOpen ? this.preferredDrawerSide(activePane) : undefined;
+    const est = estimatePanelWidthPx(drawer.widthPct, 320, 0.85, this.win.innerWidth || 0);
+    const preferredSide = !drawer.isOpen
+      ? this.placeSidePanelOnOpen("notes", drawer.homeSide, est, { pane: activePane })
+      : undefined;
     drawer.toggle(activeRealm, preferredSide ? { preferredSide } : undefined);
-    if (drawer.isOpen) this.closeSameSideSiblingDrawer("notes");
   }
 
   private openFileInDrawer(
     pane: PaneRuntime,
     target: FileLinkTarget,
     anchor?: Readonly<{ clientX?: number; activationToken?: number }>,
+    sourceRect?: HorizontalRect,
   ): boolean {
     if (!target.realm || !this.fileBrowserRealms.includes(target.realm)) return false;
     const drawer = this.ensureFileDrawer();
     if (!drawer) return false;
-    // Auto-dock opposite the triggering pane's horizontal half so the clicked
-    // terminal stays visible side-by-side by default.
-    const preferredSide = this.preferredDrawerSide(pane, anchor?.clientX);
+    // Auto-dock opposite the triggering pane's horizontal half (or Quick Shell
+    // when triggered from a side-docked Quick Shell) so the source stays visible.
+    const est = estimatePanelWidthPx(drawer.widthPct, 320, 0.85, this.win.innerWidth || 0);
+    const preferredSide = !drawer.isOpen
+      ? this.placeSidePanelOnOpen("files", drawer.homeSide, est, {
+        pane,
+        ...(sourceRect ? { sourceRect } : {}),
+        ...(anchor?.clientX !== undefined ? { anchorClientX: anchor.clientX } : {}),
+      })
+      : undefined;
     drawer.open({
       realm: target.realm,
       path: target.path,
@@ -8252,7 +8414,6 @@ export class WorkspacePage {
       ...(preferredSide ? { preferredSide } : {}),
       ...(anchor?.activationToken !== undefined ? { activationToken: anchor.activationToken } : {}),
     });
-    if (drawer.isOpen) this.closeSameSideSiblingDrawer("files");
     return true;
   }
 

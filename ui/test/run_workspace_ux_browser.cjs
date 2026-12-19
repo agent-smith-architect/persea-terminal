@@ -3534,6 +3534,10 @@ async function main() {
       for (const targetDock of ["top", "left", "right", "bottom"]) {
         await clickDock(page, targetDock);
         assert.equal(await drawer.getAttribute("data-dock"), targetDock, `dock button must dock Quick Shell to ${targetDock}`);
+        await page.waitForFunction(() => {
+          const el = document.querySelector(".persea-quick-shell");
+          return Boolean(el && getComputedStyle(el).transform === "none" && el.getAnimations().length === 0);
+        });
         const dockCheck = await page.evaluate((expected) => {
           const el = document.querySelector(".persea-quick-shell");
           const rect = el?.getBoundingClientRect();
@@ -3778,6 +3782,10 @@ async function main() {
       await drawer.waitFor({ state: "visible" });
       await waitFixture("reattached existing shell after fault cleared", (data) =>
         data.ephemeralShells.length === 1 && data.ephemeralShells[0].liveAttachments === 1, 8000);
+      await page.waitForFunction(() => {
+        const el = document.querySelector(".persea-quick-shell");
+        return Boolean(el && getComputedStyle(el).transform === "none" && el.getAnimations().length === 0);
+      });
 
       // Harmonized 1 -> 2 -> 1 chrome invariants & multi-shell lifecycle:
       // Single-shell and multi-shell states MUST share one always-present tab strip with ZERO

@@ -932,6 +932,10 @@ func (unit *unifiedDevUnit) commitRotation(ctx context.Context, decoder *control
 	if err = rotation.refitStage(refitFailureCommitJournal); err != nil {
 		return err
 	}
+	// Read predecessor byte pressure before journal.Commit() invalidates
+	// oldKey and Unlock() republishes the snapshot without it.
+	// readRotationPressure never acquires journalMu.
+	pressure, pressureErr := effects.readRotationPressure(rotation.oldKey)
 	effects.journalMu.Lock()
 	rotation.journal.Commit()
 	effects.forgetCheckpointLocked(rotation.oldKey)
@@ -972,6 +976,12 @@ func (unit *unifiedDevUnit) commitRotation(ctx context.Context, decoder *control
 	if rotation.refit {
 		effects.recordExplicitRefitSuccess(rotation.session, rotation.newKey)
 	}
+	logicalBytes, logicalCap, physicalBytes, physicalCap := pressure.logical, pressure.logicalCap, pressure.physical, pressure.physicalCap
+	if pressureErr != nil || (logicalCap == 0 && physicalCap == 0) {
+		logicalBytes, logicalCap, physicalBytes, physicalCap = -1, -1, -1, -1
+	}
+	brokerLogf("component=broker event=rotation_ok realm=%q server=%q session=%q refit=%t logical_bytes=%d logical_cap=%d physical_bytes=%d physical_cap=%d",
+		effects.cfg.Realm, effects.server.Label, rotation.session, rotation.refit, logicalBytes, logicalCap, physicalBytes, physicalCap)
 	return nil
 }
 

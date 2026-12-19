@@ -217,6 +217,7 @@ export class NotesDrawer {
   private readonly allBtn: HTMLButtonElement;
   private readonly previewBtn: HTMLButtonElement;
   private readonly sendBtn: HTMLButtonElement;
+  private readonly flipBtn: HTMLButtonElement;
   private readonly overflowBtn: HTMLButtonElement;
   private readonly closeBtn: HTMLButtonElement;
 
@@ -401,6 +402,13 @@ export class NotesDrawer {
     });
     this.sendBtn = sendBtn;
 
+    const flipBtn = this.makeBtn("\u21c4", "Dock notes on left side", "persea-notes__btn persea-notes__btn--icon persea-notes__flip");
+    flipBtn.addEventListener("click", () => {
+      const next: DrawerSide = this.side === "right" ? "left" : "right";
+      this.setSide(next, true);
+    });
+    this.flipBtn = flipBtn;
+
     const overflowBtn = this.makeBtn("\u22ef", "Note options", "persea-notes__btn persea-notes__btn--icon persea-notes__overflow");
     overflowBtn.setAttribute("aria-haspopup", "menu");
     overflowBtn.setAttribute("aria-expanded", "false");
@@ -413,7 +421,8 @@ export class NotesDrawer {
     closeBtn.addEventListener("click", () => this.close());
     this.closeBtn = closeBtn;
 
-    controls.append(previewBtn, sendBtn, overflowBtn, closeBtn);
+    controls.append(previewBtn, sendBtn, flipBtn, overflowBtn, closeBtn);
+    this.syncFlipButton(this.drawer.currentPrefs);
     header.append(tabsWrap, newBtn, allBtn, controls);
 
     // --- Inline rename bar ---
@@ -782,7 +791,11 @@ export class NotesDrawer {
 
   get isOpen(): boolean { return this.drawer.isOpen; }
   get side(): DrawerSide { return this.drawer.side; }
+  get homeSide(): DrawerSide { return this.drawer.homeSide; }
   get widthPct(): number { return this.drawer.widthPct; }
+
+  renderedWidthPx(): number { return this.drawer.renderedWidthPx(); }
+  setSide(side: DrawerSide, explicitByUser = true): void { this.drawer.setSide(side, explicitByUser); }
 
   isCoveringViewport(): boolean { return this.drawer.isCoveringViewport(); }
   containsFocus(): boolean { return this.drawer.containsFocus(); }
@@ -5007,14 +5020,6 @@ export class NotesDrawer {
       pctBtn.addEventListener("click", () => this.drawer.setWidthPct(pct, true));
       dockRow.append(pctBtn);
     }
-    const opposite: DrawerSide = this.drawer.side === "left" ? "right" : "left";
-    const flipBtn = this.makeBtn(`Dock ${opposite}`, `Dock notes on ${opposite} side`, "persea-notes__btn");
-    flipBtn.dataset.menuKey = "dock:flip";
-    flipBtn.addEventListener("click", () => {
-      this.drawer.setSide(opposite, true);
-      this.renderOverflowMenu("dock:flip");
-    });
-    dockRow.append(flipBtn);
     dockSection.append(dockLabel, dockRow);
 
     // Danger zone: Delete
@@ -5035,7 +5040,16 @@ export class NotesDrawer {
     }
   }
 
-  private syncOverflowGeometry(_prefs: DrawerPrefs): void {
+  private syncFlipButton(prefs: DrawerPrefs): void {
+    if (!this.flipBtn) return;
+    const opposite: DrawerSide = prefs.side === "right" ? "left" : "right";
+    const label = `Dock notes on ${opposite} side`;
+    this.flipBtn.title = label;
+    this.flipBtn.setAttribute("aria-label", label);
+  }
+
+  private syncOverflowGeometry(prefs: DrawerPrefs): void {
+    this.syncFlipButton(prefs);
     if (this.openPopover === "overflow") {
       this.renderOverflowMenu();
     }

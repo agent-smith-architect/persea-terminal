@@ -49,4 +49,9 @@ with CLI agents by file path.
   drawer (left-dock default), native `<textarea>` + safe Markdown preview,
   SSD-friendly debounced saves (2s idle / 15s max-wait + bounded local recovery
   drafts), non-destructive conflict bar (`Keep both` / `Overwrite` /
-  `Reload disk`), 10s Delete Undo, and realm-checked Send to Terminal Composer.
+  `Reload disk`), 10s Delete Undo, header `⇄` left/right dock flip, and
+  realm-checked Send to Terminal Composer. When another side panel (**Files** or
+  left/right **Quick Shell**) is open on the opposite edge, clicking `⇄` swaps
+  them while keeping both open; when Notes is the sole open side panel in a
+  multi-pane workspace, selecting a covered pane temporarily shifts Notes to the
+  opposite side without overwriting its saved side preference.

@@ -113,3 +113,20 @@ body[data-persea-theme="rose-pine-dawn"] .persea-docked-drawer[data-side="left"]
     box-shadow: none;
   }
 }
+
+@media (prefers-reduced-motion: no-preference) and (min-width: 720px) and (pointer: fine) {
+  .persea-docked-drawer[data-open="true"][data-side="right"] {
+    animation: persea-panel-in-r 150ms cubic-bezier(.2, .8, .2, 1);
+  }
+  .persea-docked-drawer[data-open="true"][data-side="left"] {
+    animation: persea-panel-in-l 150ms cubic-bezier(.2, .8, .2, 1);
+  }
+}
+
+@keyframes persea-panel-in-r {
+  from { opacity: 0; transform: translateX(12px); }
+}
+
+@keyframes persea-panel-in-l {
+  from { opacity: 0; transform: translateX(-12px); }
+}

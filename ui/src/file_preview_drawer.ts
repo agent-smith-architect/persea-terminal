@@ -149,7 +149,10 @@ export class FilePreviewDrawer {
 
   get isOpen(): boolean { return this.drawer.isOpen; }
   get side(): DrawerSide { return this.drawer.side; }
+  get homeSide(): DrawerSide { return this.drawer.homeSide; }
   get widthPct(): number { return this.drawer.widthPct; }
+
+  renderedWidthPx(): number { return this.drawer.renderedWidthPx(); }
 
   /** True when the drawer overlays almost the entire viewport (e.g. phones). */
   isCoveringViewport(): boolean { return this.drawer.isCoveringViewport(); }

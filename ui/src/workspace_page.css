@@ -53,7 +53,8 @@ body.ws-document {
   overflow: hidden;
 }
 .ws-workspace-tab[hidden] { display: none; }
-.ws-workspace-header[data-ws-zoomed="true"] .ws-workspace-tab:not([data-ws-current="true"]) {
+.ws-workspace-header[data-ws-zoomed="true"] .ws-workspace-tab:not([data-ws-current="true"]),
+.ws-workspace-header[data-ws-panel-pills="true"] .ws-workspace-tab:not([data-ws-current="true"]) {
   display: none;
 }
 .ws-workspace-header a.ws-workspace-tab,

@@ -33,6 +33,7 @@ import { mountFilePage } from "./file_page";
 import { FilePreviewDrawer } from "./file_preview_drawer";
 import type { ReviewComposerBridge } from "./file_review_notes";
 import { NotesDrawer } from "./notes_drawer";
+import { claimSide, estimatePanelWidthPx, placeOnOpen, type HorizontalSide, type SidePanelAdapter } from "./panel_placement";
 import {
   discoverEphemeralShells,
   extractEphemeralTargetsFromInventory,
@@ -398,14 +399,60 @@ async function mountUnifiedTerminal(params: MountUnifiedTerminalOptions): Promis
     },
   });
 
-  const closeSameSideSibling = (opened: "files" | "notes"): void => {
-    if (opened === "files") {
-      if (fileDrawer?.isOpen && notesDrawer?.isOpen && notesDrawer.side === fileDrawer.side) {
-        notesDrawer.close();
-      }
-    } else if (notesDrawer?.isOpen && fileDrawer?.isOpen && fileDrawer.side === notesDrawer.side) {
-      fileDrawer.close();
+  const sidePanelAdapters = (): readonly SidePanelAdapter[] => [
+    {
+      id: "files",
+      isOpen: () => Boolean(fileDrawer?.isOpen),
+      side: () => fileDrawer?.isOpen ? fileDrawer.side : undefined,
+      moveTo: (side) => fileDrawer?.setSide(side, false),
+      dismiss: () => fileDrawer?.close(),
+    },
+    {
+      id: "notes",
+      isOpen: () => Boolean(notesDrawer?.isOpen),
+      side: () => notesDrawer?.isOpen ? notesDrawer.side : undefined,
+      moveTo: (side) => notesDrawer?.setSide(side, false),
+      dismiss: () => notesDrawer?.close(),
+    },
+    {
+      id: "quick-shell",
+      isOpen: () => Boolean(quickShellDrawer?.isOpen),
+      side: () => (
+        quickShellDrawer?.isOpen
+        && !quickShellDrawer.isPhone
+        && (quickShellDrawer.dock === "left" || quickShellDrawer.dock === "right")
+          ? quickShellDrawer.dock
+          : undefined
+      ),
+      moveTo: (side) => quickShellDrawer?.setDock(side, { persist: false }),
+      dismiss: () => {
+        if (quickShellDrawer) quickShellDrawer.minimize(quickShellDrawer.containsFocus());
+      },
+    },
+  ];
+
+  const placeStandaloneSidePanel = (
+    moverId: string,
+    homeSide: HorizontalSide,
+    estimatedWidthPx: number,
+    anchorClientX?: number,
+  ): HorizontalSide | undefined => {
+    const vw = window.innerWidth || 0;
+    const coarse = window.matchMedia?.("(pointer: coarse)").matches === true;
+    if (!(vw > 0) || coarse || vw <= 719) return undefined;
+    const occupiedSides = new Set<HorizontalSide>();
+    for (const panel of sidePanelAdapters()) {
+      if (panel.id === moverId || !panel.isOpen()) continue;
+      const side = panel.side();
+      if (side) occupiedSides.add(side);
     }
+    return placeOnOpen({
+      panelWidthPx: estimatedWidthPx,
+      viewportWidth: vw,
+      occupiedSides,
+      ...(anchorClientX !== undefined ? { anchorClientX } : {}),
+      homeSide,
+    });
   };
 
   fileDrawer = capabilities.fileBrowserRealms.length > 0
@@ -414,8 +461,14 @@ async function mountUnifiedTerminal(params: MountUnifiedTerminalOptions): Promis
       reviewRealms: capabilities.reviewRealms,
       win: window,
       topAnchor: () => root.querySelector<HTMLElement>(".persea-unified-toolbar"),
-      onOpenChange: (open) => { if (open) closeSameSideSibling("files"); },
-      onSideChange: () => { if (fileDrawer?.isOpen) closeSameSideSibling("files"); },
+      onOpenChange: (open) => {
+        if (open && fileDrawer) claimSide(sidePanelAdapters(), "files", fileDrawer.side, "open");
+      },
+      onSideChange: (side, explicitByUser) => {
+        if (explicitByUser && fileDrawer?.isOpen) {
+          claimSide(sidePanelAdapters(), "files", side, "move");
+        }
+      },
       ...(mode === "control" ? { composerBridge: buildStandaloneComposerBridge(() => fileDrawer) } : {}),
     })
     : undefined;
@@ -426,8 +479,14 @@ async function mountUnifiedTerminal(params: MountUnifiedTerminalOptions): Promis
       imageMaxBytes: capabilities.noteImageMaxBytes,
       win: window,
       topAnchor: () => root.querySelector<HTMLElement>(".persea-unified-toolbar"),
-      onOpenChange: (open) => { if (open) closeSameSideSibling("notes"); },
-      onSideChange: () => { if (notesDrawer?.isOpen) closeSameSideSibling("notes"); },
+      onOpenChange: (open) => {
+        if (open && notesDrawer) claimSide(sidePanelAdapters(), "notes", notesDrawer.side, "open");
+      },
+      onSideChange: (side, explicitByUser) => {
+        if (explicitByUser && notesDrawer?.isOpen) {
+          claimSide(sidePanelAdapters(), "notes", side, "move");
+        }
+      },
       onToast: showStandaloneToast,
       ...(mode === "control" ? { composerBridge: buildStandaloneComposerBridge(() => notesDrawer) } : {}),
     })
@@ -510,6 +569,10 @@ async function mountUnifiedTerminal(params: MountUnifiedTerminalOptions): Promis
           }
         },
         onPresentationChange: (open) => {
+          if (open && quickShellDrawer && !quickShellDrawer.isPhone
+            && (quickShellDrawer.dock === "left" || quickShellDrawer.dock === "right")) {
+            claimSide(sidePanelAdapters(), "quick-shell", quickShellDrawer.dock, "open");
+          }
           if (!phoneQuickShellTakeover) return;
           if (open) {
             if (fileDrawer?.isOpen) fileDrawer.close();
@@ -521,6 +584,17 @@ async function mountUnifiedTerminal(params: MountUnifiedTerminalOptions): Promis
             if (mountedController && !mountedController.state().disposed) {
               mountedController.setPresented(true);
             }
+          }
+        },
+        resolveOpenDock: (homeDock) => {
+          if (homeDock !== "left" && homeDock !== "right") return homeDock;
+          const est = estimatePanelWidthPx(quickShellDrawer?.rightPct ?? 52, 420, 0.85, window.innerWidth || 0);
+          return placeStandaloneSidePanel("quick-shell", homeDock, est) ?? homeDock;
+        },
+        onDockChange: (dock, explicitByUser) => {
+          if (explicitByUser && quickShellDrawer?.isOpen && !quickShellDrawer.isPhone
+            && (dock === "left" || dock === "right")) {
+            claimSide(sidePanelAdapters(), "quick-shell", dock, "move");
           }
         },
         onStateChange: (state) => {
@@ -541,17 +615,35 @@ async function mountUnifiedTerminal(params: MountUnifiedTerminalOptions): Promis
           beginFileActivation: () => fileDrawer.beginActivation(),
           onOpenFile: (target, anchor) => {
             if (!target.realm || !capabilities.fileBrowserRealms.includes(target.realm)) return false;
+            const preferredSide = !fileDrawer.isOpen
+              ? (quickShellDrawer?.isOpen && !quickShellDrawer.isPhone
+                && (quickShellDrawer.dock === "left" || quickShellDrawer.dock === "right")
+                ? (quickShellDrawer.dock === "left" ? "right" : "left")
+                : placeStandaloneSidePanel("files", fileDrawer.homeSide, estimatePanelWidthPx(fileDrawer.widthPct, 320, 0.85, window.innerWidth || 0)))
+              : undefined;
             fileDrawer.open({
               realm: target.realm,
               path: target.path,
               ...(target.line !== undefined ? { line: target.line } : {}),
               ...(target.endLine !== undefined ? { endLine: target.endLine } : {}),
-            }, anchor?.activationToken !== undefined ? { activationToken: anchor.activationToken } : undefined);
+            }, {
+              ...(anchor?.activationToken !== undefined ? { activationToken: anchor.activationToken } : {}),
+              ...(preferredSide ? { preferredSide } : {}),
+            });
             return true;
           },
           onBrowseFiles: (realm: string, startPath?: string) => {
             if (!capabilities.fileBrowserRealms.includes(realm)) return false;
-            fileDrawer.open({ realm, ...(startPath ? { path: startPath } : {}) }, { focus: true });
+            const preferredSide = !fileDrawer.isOpen
+              ? (quickShellDrawer?.isOpen && !quickShellDrawer.isPhone
+                && (quickShellDrawer.dock === "left" || quickShellDrawer.dock === "right")
+                ? (quickShellDrawer.dock === "left" ? "right" : "left")
+                : placeStandaloneSidePanel("files", fileDrawer.homeSide, estimatePanelWidthPx(fileDrawer.widthPct, 320, 0.85, window.innerWidth || 0)))
+              : undefined;
+            fileDrawer.open({ realm, ...(startPath ? { path: startPath } : {}) }, {
+              focus: true,
+              ...(preferredSide ? { preferredSide } : {}),
+            });
             return true;
           },
         } : {}),
@@ -679,30 +771,38 @@ async function mountUnifiedTerminal(params: MountUnifiedTerminalOptions): Promis
       beginFileActivation: () => fileDrawer.beginActivation(),
       onOpenFile: (target, anchor) => {
         if (!target.realm || !capabilities.fileBrowserRealms.includes(target.realm)) return false;
+        const preferredSide = !fileDrawer.isOpen
+          ? placeStandaloneSidePanel(
+            "files",
+            fileDrawer.homeSide,
+            estimatePanelWidthPx(fileDrawer.widthPct, 320, 0.85, window.innerWidth || 0),
+            anchor?.clientX,
+          )
+          : undefined;
         fileDrawer.open({
           realm: target.realm,
           path: target.path,
           ...(target.line !== undefined ? { line: target.line } : {}),
           ...(target.endLine !== undefined ? { endLine: target.endLine } : {}),
-        }, anchor?.activationToken !== undefined ? { activationToken: anchor.activationToken } : undefined);
-        if (fileDrawer.isOpen && notesDrawer?.isOpen && notesDrawer.side === fileDrawer.side) {
-          notesDrawer.close();
-        }
+        }, {
+          ...(anchor?.activationToken !== undefined ? { activationToken: anchor.activationToken } : {}),
+          ...(preferredSide ? { preferredSide } : {}),
+        });
         return true;
       },
       onBrowseFiles: (realm: string) => {
-        fileDrawer.toggle(realm);
-        if (fileDrawer.isOpen && notesDrawer?.isOpen && notesDrawer.side === fileDrawer.side) {
-          notesDrawer.close();
-        }
+        const preferredSide = !fileDrawer.isOpen
+          ? placeStandaloneSidePanel("files", fileDrawer.homeSide, estimatePanelWidthPx(fileDrawer.widthPct, 320, 0.85, window.innerWidth || 0))
+          : undefined;
+        fileDrawer.toggle(realm, preferredSide ? { preferredSide } : undefined);
       },
     } : {}),
     ...(notesDrawer ? {
       onOpenNotes: (realm: string) => {
-        notesDrawer.toggle(realm);
-        if (notesDrawer.isOpen && fileDrawer?.isOpen && fileDrawer.side === notesDrawer.side) {
-          fileDrawer.close();
-        }
+        const preferredSide = !notesDrawer.isOpen
+          ? placeStandaloneSidePanel("notes", notesDrawer.homeSide, estimatePanelWidthPx(notesDrawer.widthPct, 320, 0.85, window.innerWidth || 0))
+          : undefined;
+        notesDrawer.toggle(realm, preferredSide ? { preferredSide } : undefined);
       },
     } : {}),
     ...(mode === "control" ? {

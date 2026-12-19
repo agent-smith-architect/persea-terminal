@@ -787,6 +787,7 @@ body[data-persea-theme="rose-pine-dawn"] .persea-notes__editor::placeholder {
     min-height: 40px;
   }
 
+  .persea-notes__flip,
   .persea-notes__dock-section {
     display: none;
   }

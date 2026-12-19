@@ -202,7 +202,17 @@ export class DockedDrawer {
     resizeHandle.addEventListener("pointercancel", finishDrag);
     resizeHandle.addEventListener("keydown", onHandleKeyDown);
 
+    const onDocFocusIn = (event: FocusEvent) => {
+      if (!this.openState) return;
+      const target = event.target;
+      if (target instanceof HTMLElement && !aside.contains(target)) {
+        this.previousFocus = target;
+      }
+    };
+    doc.addEventListener("focusin", onDocFocusIn);
+
     this.cleanup.push(
+      () => doc.removeEventListener("focusin", onDocFocusIn),
       () => aside.removeEventListener("keydown", onAsideKeyDown),
       () => resizeHandle.removeEventListener("pointerdown", onPointerDown),
       () => resizeHandle.removeEventListener("pointermove", onPointerMove),
@@ -229,9 +239,14 @@ export class DockedDrawer {
 
   get isOpen(): boolean { return this.openState; }
   get side(): DrawerSide { return this.activeSide; }
+  get homeSide(): DrawerSide { return this.prefs.side; }
   get widthPct(): number { return this.prefs.widthPct; }
   get currentPrefs(): DrawerPrefs {
     return Object.freeze({ ...this.prefs, side: this.activeSide });
+  }
+
+  renderedWidthPx(): number {
+    return this.element.getBoundingClientRect().width;
   }
 
   isCoveringViewport(): boolean {
