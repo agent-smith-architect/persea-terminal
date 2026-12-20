@@ -2485,6 +2485,7 @@ func unifiedE2E1OpenStream(t *testing.T, socket string, authority proto.Authorit
 	if err := conn.SetReadDeadline(time.Now().Add(20 * time.Second)); err != nil {
 		t.Fatal(err)
 	}
+	var consumedFrames uint64
 	read := func() terminal.Frame {
 		for {
 			raw, err := proto.ReadFrame(conn)
@@ -2495,6 +2496,7 @@ func unifiedE2E1OpenStream(t *testing.T, socket string, authority proto.Authorit
 			if raw.Type != proto.FrameAttachment {
 				continue
 			}
+			consumedFrames++
 			frame, err := attachmentwire.Decode(raw.Payload, attachmentwire.ServerToBrowser)
 			if err != nil {
 				conn.Close()
@@ -2534,6 +2536,14 @@ func unifiedE2E1OpenStream(t *testing.T, socket string, authority proto.Authorit
 		case frame.Type == terminal.FramePrepare && frame.Kind == terminal.CutResize:
 			stream.order = append(stream.order, fmt.Sprintf("GEOMETRY %dx%d", frame.Columns, frame.Rows))
 		case frame.Type == terminal.FrameMode && frame.Mode == terminal.ModeControl:
+			// Acknowledge the admission/replay attachment frames already read so
+			// long multi-reload E2E loops do not trip the 10s unreceipted-input
+			// freshness window on slower tmux versions.
+			receipt, rerr := proto.MarshalControl(proto.Control{Type: "consumed", Frames: consumedFrames})
+			if rerr != nil || proto.WriteFrame(conn, proto.FrameControl, receipt) != nil {
+				conn.Close()
+				t.Fatalf("%s: consumed receipt: %v", unifiedE2E1FitRed, rerr)
+			}
 			return conn, prepared, stream
 		}
 	}
