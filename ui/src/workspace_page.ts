@@ -64,8 +64,11 @@ import {
 import { renderWorkspaceDiagram } from "./workspace_diagram";
 import { agentsIcon, chevronDownIcon, dashboardIcon, filesTreeIcon, notesIcon, shellIcon, workspaceFolderIcon } from "./workspace_icons";
 import { AgentsMenu } from "./agents_menu";
+import type { AgentInsertTarget } from "./agent_row";
 import type { AgentGroupCurrentWorkspace } from "./agent_groups";
 import { readAgentPreferences } from "./agent_preferences";
+import type { AgentRegistryRecord } from "./agent_registry_client";
+import { unifiedAdoptURL } from "./terminal_adopt_url";
 import {
   WorkspaceAPI, WorkspaceAPIError, validateWorkspaceDescription, validateWorkspaceTags, workspaceAPIMessage,
   type WorkspaceMetadataInput, type WorkspaceRecord,
@@ -1918,16 +1921,24 @@ export class WorkspacePage {
         onFocusCurrentPane: (session) => {
           this.focusSiblingByScope(session.draftScope);
         },
-        onInsertRef: (text) => {
+        onInsertRef: (text: string, _session?: DashboardSession, expectedScope?: string) => {
           const bridge = this.buildWorkspaceComposerBridge(() => undefined);
-          const targetId = bridge.getDefaultTargetId?.();
-          if (!targetId) return false;
+          const currentTargetId = bridge.getDefaultTargetId?.();
+          if (!currentTargetId || !expectedScope || currentTargetId !== expectedScope) return false;
           this.agentsMenu?.close(false);
-          const res = bridge.insertIntoComposer(text, targetId);
+          const res = bridge.insertIntoComposer(text, expectedScope);
           return res === "staged_durable" || res === "staged_ephemeral";
         },
-        canInsertRef: () => Boolean(this.buildWorkspaceComposerBridge(() => undefined).getDefaultTargetId?.()),
+        canInsertRef: () => Boolean(this.focusedInsertTarget()),
         insertDisabledTitle: () => "Focus a live control pane to insert",
+        getDestinationRealm: () => this.focusedPaneRealm(),
+        getInsertTarget: () => this.focusedInsertTarget(),
+        onActivatePastTerminal: (record: AgentRegistryRecord) => {
+          this.activatePastAgentTerminal(record);
+        },
+        onOpenAllAgents: () => {
+          this.ensureDashboardOverlay()?.open({ section: "agents" });
+        },
         onOpenAgentSettings: () => {
           this.ensureDashboardOverlay()?.open();
         },
@@ -5241,6 +5252,7 @@ export class WorkspacePage {
       workspaceNamesForSession: (target: DashboardSession) => this.workspaceNamesForSession(target),
       activeWorkspaceLabel: () => this.isScratch() ? "this workspace" : (this.record?.name ?? this.workspaceName),
       agentGroupOrder: () => ({ current: this.currentAgentGroupWorkspace(), saved: this.orderedWorkspaces() }),
+      onOpenAllAgents: () => { this.ensureDashboardOverlay()?.open({ section: "agents" }); },
       beforeSessionSwitch: (target: DashboardSession) => {
         this.retireParkedMatching((entry) => entry.pane.identity?.incarnationKey === target.draftScope);
       },
@@ -8337,6 +8349,58 @@ export class WorkspacePage {
       ?? this.panes.values().next().value;
   }
 
+  private focusedPaneRealm(): string | undefined {
+    const pane = (this.designated ? this.panes.get(this.designated) : undefined)
+      ?? this.activePaneForSplit();
+    return pane?.identity?.selector.realm ?? pane?.leaf.session.realm;
+  }
+
+  private focusedInsertTarget(): AgentInsertTarget | undefined {
+    const bridge = this.buildWorkspaceComposerBridge(() => undefined);
+    const scope = bridge.getDefaultTargetId?.();
+    if (!scope || !this.designated) return undefined;
+    const pane = this.panes.get(this.designated);
+    if (!pane?.controller || pane.controller.state().disposed || pane.controller.capabilityMode() !== "control") {
+      return undefined;
+    }
+    const realm = pane.identity?.selector.realm ?? pane.leaf.session.realm;
+    if (!realm) return undefined;
+    const source = pane.controller.activeSource();
+    return Object.freeze({ realm, ...(source ? { source } : {}), scope });
+  }
+
+  private activatePastAgentTerminal(record: AgentRegistryRecord): void {
+    const last = record.terminals[0];
+    if (!last || !last.alive) return;
+    const session = this.allInventorySessions().find(
+      (s) => s.realm === last.realm && s.server === last.server && s.name === last.name,
+    );
+    if (!session) return;
+    const currentWs = this.currentAgentGroupWorkspace();
+    if (currentWs?.liveScopes.has(session.draftScope)) {
+      this.focusSiblingByScope(session.draftScope);
+      return;
+    }
+    const saved = this.orderedWorkspaces().find(
+      (ws) => ws.workspaceId !== this.record?.workspaceId && leafEntries(ws.tree).some(
+        (entry) =>
+          entry.leaf.session.realm === session.realm
+          && entry.leaf.session.server === session.server
+          && entry.leaf.session.name === session.name,
+      ),
+    );
+    if (saved) {
+      void this.switchToWorkspace(saved, { focusDraftScope: session.draftScope });
+      return;
+    }
+    if (session.unified === undefined || session.unified.state === "open" || session.unified.state === "adoptable") {
+      try {
+        const url = unifiedAdoptURL(this.win.location.href, session, readScrollbackRows(), "control");
+        this.win.open(url, "_blank", "noopener");
+      } catch { /* ignore invalid URL */ }
+    }
+  }
+
   private workspaceNamesForSession(session: DashboardSession): readonly string[] {
     const out: string[] = [];
     for (const rec of this.workspacesList) {
@@ -8474,6 +8538,8 @@ export class WorkspacePage {
           if (queue?.hasPendingChanges()) return "Saving…";
           return undefined;
         },
+        activeRealm: () => this.focusedPaneRealm(),
+        getInsertTarget: () => this.focusedInsertTarget(),
         activeSessionScopes: () => {
           const scopes = new Set<string>();
           for (const pane of this.panes.values()) {
@@ -8496,14 +8562,14 @@ export class WorkspacePage {
           this.splitPaneWithSession(targetPane, session, "row");
           return true;
         },
-        onInsertReference: (text: string, _session: DashboardSession, beforeFocus?: () => void) => {
-          // Require the explicitly designated Control pane — never silently fall
-          // back to an arbitrary pane in another realm.
+        onInsertReference: (text: string, _session?: DashboardSession, beforeFocus?: () => void, expectedScope?: string) => {
+          // Require the explicitly designated Control pane AND exact captured
+          // incarnation target — never silently insert into a different pane or realm.
           const bridge = this.buildWorkspaceComposerBridge(() => undefined);
-          const targetId = bridge.getDefaultTargetId?.();
-          if (!targetId) return false;
+          const currentTargetId = bridge.getDefaultTargetId?.();
+          if (!currentTargetId || !expectedScope || currentTargetId !== expectedScope) return false;
           beforeFocus?.();
-          const res = bridge.insertIntoComposer(text, targetId);
+          const res = bridge.insertIntoComposer(text, expectedScope);
           return res === "staged_durable" || res === "staged_ephemeral";
         },
         onWorkspacesMutated: (records: readonly WorkspaceRecord[]) => {

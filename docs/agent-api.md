@@ -8,7 +8,7 @@ Every agent operation runs inside the same single-operator security boundary as 
 
 1. **Two authenticated access paths:**
    - **Tailscale HTTPS (always available):** `/api/agent/v1/...` sits behind the existing front-door `s.secure` boundary (`Tailscale-User-Login` matching `ingress.operator_login`, `CanonicalHost`, same-origin `Origin` and `Sec-Fetch-Site` checks, and the `__Host-persea-terminal-csrf` double-submit token via `GET /api/csrf`).
-   - **Local `AF_UNIX` agent socket (opt-in, disabled by default):** When `front.agent_api.enabled` is set to `true` in `/etc/persea-terminal/host.json`, the front door also serves `/api/agent/v1/...` on `/var/lib/persea-terminal-agent/agent.sock` (mode `0600` when only the front user is allowed, or `0660` inside a `2710` `front.user:front.group` directory when additional host UIDs are allowed). Every connection is authenticated via `SO_PEERCRED` against `allowed_uids`. Browser-only routes (`/api/session-metadata`, `/api/agent-takeover`, `/api/aliases`, etc.) are **not** mounted on the local Unix socket.
+   - **Local `AF_UNIX` agent socket (opt-in, disabled by default):** When `front.agent_api.enabled` is set to `true` in `/etc/persea-terminal/host.json`, the front door also serves `/api/agent/v1/...` on `/var/lib/persea-terminal-agent/agent.sock` (mode `0600` when only the front user is allowed, or `0660` inside a `2710` `front.user:front.group` directory when additional host UIDs are allowed). Every connection is authenticated via `SO_PEERCRED` against `allowed_uids`. Realm-scoped routes (`overview`, `describe`, `snapshot`, `agent-sessions`, `workflows`, `sessions/{realm}/...`, `occupancy-notify`) are strictly scoped to realms whose `broker_uid` matches the caller's UID (multiple realms sharing the same Unix UID are mutually accessible to that UID; cross-UID access is denied). Operator-level shared clipboard (`/api/agent/v1/clipboard`) and review endpoints (`/api/agent/v1/reviews*`) remain shared across allowlisted host UIDs. Browser-only routes (`/api/session-metadata`, `/api/agent-takeover`, `/api/aliases`, etc.) are **not** mounted on the local Unix socket.
 2. **Human always wins:**
    - Any WebSocket terminal keystroke from a human browser immediately clears active agent leases on that session and pauses agent writes for a 10-second quiet window (`409 human_active`).
    - Clicking **Take over** on a session card in the Dashboard immediately pauses agent writes for 10 minutes (`409 human_active`) until the operator clicks **Resume API** or the pause expires.
@@ -36,14 +36,18 @@ All endpoints return `Cache-Control: no-store` and `application/json`. Mutating 
 
 | Method & Path | Purpose |
 |---|---|
-| `GET /api/agent/v1/overview` | Combined view of all saved workflows (with resolved live member status) and all live sessions across realms (`pane_command`, `pane_path`, `alternate_screen`, `role`, `note`, `protected`, `agent_active`, `human_active`, `human_paused`, `alias`, `output_activity`, plus optional live coding-agent occupant metadata `agent`, `workspaces`, and incarnation-pinned `reference`). Optional query params: `q=<substring>` (filters sessions and workflows), `agent=any\|<provider>` (filters to sessions with a live verified coding-agent occupant), `role=primary\|subagent\|worker\|ephemeral` (filters by occupant role), `workspace=<name\|id>` (filters to sessions belonging to a saved workspace), `preview=1` (includes up to 24 recent pane previews). |
-| `GET /api/agent/v1/describe` | Read-only incarnation-pinned resolution for a `persea:v1:...` handoff reference (`?ref=persea:v1:...`). Returns `status` (`live`, `conversation_changed`, `session_ended`, or `evidence_incomplete`) plus current pane metadata and a shell-safe `snapshot_command` only when `status == "live"`. |
-| `GET /api/agent/v1/snapshot` | Read-only incarnation-pinned pane capture (`?ref=persea:v1:...`, optional `format=plain\|ansi`, `lines=1..10000`). Revalidates the pinned session incarnation and conversation ID before reading (`409 conversation_changed`, `410 stale_target`, `503 evidence_incomplete`). |
+| `GET /api/agent/v1/overview` | Combined view of saved workflows belonging to allowed realms (with resolved live member status) and all live sessions across allowed realms (`pane_command`, `pane_path`, `alternate_screen`, `role`, `note`, `protected`, `agent_active`, `human_active`, `human_paused`, `alias`, `output_activity`, plus optional live coding-agent occupant metadata `agent`, `workspaces`, and `reference` — a durable `ag_...` handle that follows the conversation across terminal incarnations when registered, or an incarnation-pinned `persea:v1:...` token otherwise). Optional query params: `q=<substring>` (filters sessions and workflows), `agent=any\|<provider>` (filters to sessions with a live verified coding-agent occupant), `role=primary\|subagent\|worker\|ephemeral` (filters by occupant role), `workspace=<name\|id>` (filters to sessions belonging to a saved workspace), `preview=1` (includes up to 24 recent pane previews). |
+| `GET /api/agent/v1/describe` | Read-only resolution for a short registry handle (`?ref=ag_...`) or legacy incarnation-pinned reference (`?ref=persea:v1:...`). Handles follow a conversation across terminal exits and re-entry; returns `status` (`live`, `ended`, `unknown`), `resolution` (`matched`, `moved_terminal`, `ambiguous`, `ended`, `evidence_incomplete`), user-editable `alias` & `description`, `first_seen_at`, `last_active_at`, `ended_at`, terminal/workspace visit history, and a shell-safe `snapshot_command` only when freshly corroborated and uniquely live. |
+| `GET /api/agent/v1/snapshot` | Read-only conversation-guarded pane capture (`?ref=ag_...` or `?ref=persea:v1:...`, optional `visit=N`, `format=plain\|ansi`, `lines=1..5000`). Uses capability-negotiated broker-side `agent_snapshot` verification (live process corroboration before/after plus atomic tmux pre/post `@persea_agent` marker verification) so mid-capture conversation swaps fail closed (`409 conversation_changed`, `409 multiple_live_visits`, `410 agent_ended` / `stale_target`, `503 evidence_incomplete`, `503 agent_snapshot_unsupported` on older brokers during rolling upgrades). Note: tmux pane scrollback may still retain lines emitted by prior occupants before the current conversation started. |
+| `GET /api/agent/v1/agent-sessions` | Paginated listing of durable live and past agent sessions (`status=live\|past\|all`, `kind`, `role`, `terminal`, `workspace`, `since`, `q`, `limit=1..100`, `cursor`). Scoped to matching broker UID over the local Unix socket. |
+| `GET /api/agent/v1/agent-sessions/{handle}` | Full detail descriptor (including terminal visit timeline and workspace history) for one registered `ag_...` handle. |
+| `PATCH /api/agent/v1/agent-sessions/{handle}` | Update an agent session's user-editable `alias` (max 80 chars) and/or `description` (max 512 chars), with optional `If-Match` revision guard (`409 revision_conflict`). |
+| `POST /api/agent/v1/occupancy-notify` | Local Unix socket only (not mounted on HTTPS). Best-effort lifecycle hint from `persea-terminal agent mark` so short-lived sessions and generation-fenced clears reconcile promptly. |
 | `GET /api/agent/v1/workflows` | List saved workspaces/workflows. |
 | `POST /api/agent/v1/workflows` | Create a saved workflow (`version: 1`, `name`, `tree`, optional `description`, optional `tags`). |
 | `PUT /api/agent/v1/workflows/{id}` | Update a workflow (`If-Match: "<revision>"`). |
 | `DELETE /api/agent/v1/workflows/{id}` | Delete a saved workflow (`If-Match: "<revision>"`; tmux sessions remain running). |
-| `GET /api/agent/v1/sessions/{realm}/{server}/{name}/snapshot` | Read-only pane capture. Query params: `format=plain\|ansi` (default `plain`), `lines=1..10000` (default `200`). Returns `realm`, `server`, `name`, `session_id`, `pane`, `width`, `height`, `alternate_on`, `pane_command`, `pane_path`, `frozen_at`, `lines`, `history_rows`, `truncated`, `format`, `text`. |
+| `GET /api/agent/v1/sessions/{realm}/{server}/{name}/snapshot` | Read-only pane capture. Query params: `format=plain\|ansi` (default `plain`), `lines=1..5000` (default `200`). Returns `realm`, `server`, `name`, `session_id`, `pane`, `width`, `height`, `alternate_on`, `pane_command`, `pane_path`, `frozen_at`, `lines`, `history_rows`, `truncated`, `format`, `text`. |
 | `POST /api/agent/v1/sessions/{realm}/{server}/{name}/wait` | Bounded server-side wait until `match` (substring), `regex` (RE2, max 256 bytes), `expect_command`, `command_changed_from`, or `idle_ms` (max 30000) succeeds, or `timeout_ms` (default 10000, max 60000) expires. Optional `lines` (1..2000, default 200). Returns `matched`, `reason` (`match`, `command`, `idle`, `timeout`), `elapsed_ms`, `pane_command`, `pane_path`, `alternate_on`, `truncated`, `text`. |
 | `POST /api/agent/v1/sessions/{realm}/{server}/{name}/input` | Send guarded input (`text`, `keys`, `enter`, optional `agent_id`, `expect_command`, `expect_normal_screen`). Max 4096 encoded bytes per call. Supported `keys` names: `enter`/`return`, `tab`, `escape`/`esc`, `backspace`, `space`, `up`, `down`, `left`, `right`, `home`, `end`, `pageup`, `pagedown`, `delete`, `ctrl-a`, `ctrl-b`, `ctrl-c`, `ctrl-d`, `ctrl-e`, `ctrl-k`, `ctrl-l`, `ctrl-r`, `ctrl-u`, `ctrl-w`, `ctrl-z`. Returns `200` on delivery, `403 session_protected`, `409 human_active`, `409 precondition_failed`, or `410 stale_target`. |
 | `PUT /api/agent/v1/sessions/{realm}/{server}/{name}/metadata` | Set optional `role`, `note`, and/or `protected: true`. Clearing `protected` from `true` to `false` is refused with `403 session_protected`. |
@@ -58,6 +62,8 @@ Mounted on the Tailscale HTTPS handler only (never on the local Unix socket):
 - `GET /api/session-metadata` — list persisted session roles, notes, and protection flags.
 - `PUT /api/session-metadata` — update a session's `role`, `note`, and `protected` flag (including unlocking `protected: false`).
 - `POST /api/agent-takeover` — pause agent writes for a session (`{ realm, server, name }`) or resume them (`{ realm, server, name, resume: true }`).
+- `GET /api/agent-sessions`, `GET /api/agent-sessions/{handle}`, `PATCH /api/agent-sessions/{handle}`, `DELETE /api/agent-sessions/{handle}` — browse live and historical agent sessions, edit custom agent aliases/descriptions, and remove past records.
+- `POST /api/agent-sessions/{handle}/ref` — build a fresh `persea.agent-session/v1` JSON descriptor on demand and stage it into the destination realm's private staging directory (`0600`, TTL-reaped), returning concise 2-line handoff text and structured JSON. Cross-realm staging requires a live server-resolved `destination_source` binding plus explicit `allow_cross_realm: true` and strips `launch_cwd` fields; when staging is disabled or unavailable, it degrades cleanly to handle-only handoff text (`degraded_reason` from a closed allowlist).
 
 ## Built-in CLI (`persea-terminal agent`)
 
@@ -82,21 +88,24 @@ Commands that target a session (`read`, `wait`, `send`, `note`) accept any of:
 ### Examples
 
 ```sh
-# Inspect workflows and live sessions (with optional agent/role/workspace filters)
+# Inspect workflows, live sessions, and durable agent history
 persea-terminal agent overview
 persea-terminal agent overview --agent any --workspace Backend --json
+persea-terminal agent sessions --status all
+persea-terminal agent sessions --status past --terminal term-a --json
 persea-terminal agent find backend --preview
 
-# Resolve an incarnation-pinned handoff reference read-only
-persea-terminal agent describe persea:v1:<ref> --json
+# Resolve a short registry handle (or legacy persea:v1:... ref) read-only, or edit its alias/description
+persea-terminal agent describe ag_k7v2aaab --json
+persea-terminal agent annotate ag_k7v2aaab --alias "Registry Lead" --description "Tracks agent sessions"
 
 # Opt-in local pane metadata publisher (no agent API socket required; see contrib/agent-hooks/)
 persea-terminal agent mark --check
 persea-terminal agent mark --kind antigravity --id <conv-id> --state working --cwd "$PWD" --quiet
 
-# Read recent output from a session (or an incarnation-pinned persea:v1:... reference)
+# Read recent output from a session, short registry handle, or legacy persea:v1:... reference
 persea-terminal agent read api --lines 80
-persea-terminal agent read persea:v1:<ref> --lines 80
+persea-terminal agent read ag_k7v2aaab --lines 80
 persea-terminal agent read deploy-lane:api-server --ansi
 
 # Send a guarded command and wait for completion

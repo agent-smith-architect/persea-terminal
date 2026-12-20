@@ -13,6 +13,8 @@ import { unifiedAdoptURL } from "./terminal_adopt_url";
 import { workspaceURL } from "./workspace_url";
 import { renderWorkspaceDiagram } from "./workspace_diagram";
 import {
+  arrowRightIcon,
+  chevronDownIcon,
   previewEyeIcon,
   refreshIcon,
   sortIcon,
@@ -24,6 +26,7 @@ import { leafEntries } from "./workspace_model";
 import type { WorkspaceRecord } from "./workspace_api";
 import {
   agentProviderDescriptor,
+  formatAgentTime,
   formatAgentTooltip,
   isSubagentRole,
   presentAgentState,
@@ -37,9 +40,23 @@ import {
   type AgentTone,
   type AgentWorkspaceGroup,
 } from "./agent_groups";
-import { agentShortcutHint, createAgentRow, renderAgentGroupHead, type AgentRowHandle } from "./agent_row";
+import {
+  fetchAgentSessions,
+  filterPastAgentRecords,
+  type AgentRegistryRecord,
+} from "./agent_registry_client";
+import {
+  agentShortcutHint,
+  createAgentRow,
+  createPastAgentRow,
+  renderAgentGroupHead,
+  type AgentInsertTarget,
+  type AgentRowHandle,
+  type PastAgentRowHandle,
+} from "./agent_row";
 import {
   isAgentOccupantEnabled,
+  isAgentProviderEnabled,
   isAgentVisibleInAgentsView,
   readAgentPreferences,
   subscribeAgentPreferences,
@@ -268,13 +285,60 @@ export type SessionSwitcherViewOptions = Readonly<{
   loadWorkspaces?: (signal: AbortSignal) => Promise<readonly WorkspaceRecord[]>;
   // Optional reference-insertion callback (stages a formatted agent/session
   // handoff block into the current terminal's composer without sending to PTY).
-  insertReference?: (text: string, session: DashboardSession) => boolean;
+  insertReference?: (text: string, session?: DashboardSession, expectedScope?: string) => boolean;
+  // Optional destination realm used when materializing short-handle ref files.
+  getDestinationRealm?: () => string | undefined;
+  getInsertTarget?: () => AgentInsertTarget | undefined;
+  // Optional handler for the "All agents & history" footer link.
+  onOpenAllAgents?: () => void;
   // Optional saved-workspace lookup for per-workspace search & handoff context.
   workspaceNamesForSession?: (session: DashboardSession) => readonly string[];
   activeWorkspaceLabel?: () => string | undefined;
   // Optional live/saved workspace order source for grouping the Agents tab.
   agentGroupOrder?: () => AgentGroupOrderSource | undefined;
 }>;
+
+const SWITCHER_PAST_EXPANDED_STORAGE_KEY = "persea-terminal.session-switcher.past-expanded.v1";
+const SWITCHER_PAST_STALE_MS = 15_000;
+const SWITCHER_PAST_RECENT_WINDOW_SEC = 24 * 3600;
+const SWITCHER_PAST_RECENT_LIMIT = 3;
+const SWITCHER_PAST_SEARCH_LIMIT = 10;
+
+function readSwitcherPastExpanded(fallback: boolean): boolean {
+  try {
+    const raw = window.localStorage.getItem(SWITCHER_PAST_EXPANDED_STORAGE_KEY);
+    if (raw === "true") return true;
+    if (raw === "false") return false;
+  } catch { /* ignore storage refusal */ }
+  return fallback;
+}
+
+function writeSwitcherPastExpanded(expanded: boolean): void {
+  try {
+    window.localStorage.setItem(SWITCHER_PAST_EXPANDED_STORAGE_KEY, expanded ? "true" : "false");
+  } catch { /* ignore storage refusal */ }
+}
+
+function filterSwitcherPastAgents(
+  records: readonly AgentRegistryRecord[],
+  prefs: AgentPreferences,
+  showSubagents: boolean,
+  query: string,
+  nowMs: number,
+): readonly AgentRegistryRecord[] {
+  const nowSec = Math.floor(nowMs / 1000);
+  const trimmed = query.trim();
+  const isSearching = trimmed !== "";
+  const pool = isSearching
+    ? records
+    : records.filter((r) => (r.endedAt ?? 0) > 0 && (nowSec - (r.endedAt ?? 0)) <= SWITCHER_PAST_RECENT_WINDOW_SEC);
+  return filterPastAgentRecords(pool, {
+    isProviderEnabled: (kind) => isAgentProviderEnabled(kind, prefs),
+    showSubagents,
+    query: trimmed,
+    maxItems: isSearching ? SWITCHER_PAST_SEARCH_LIMIT : SWITCHER_PAST_RECENT_LIMIT,
+  }).visible;
+}
 
 let previewPanelSerial = 0;
 let switcherOptionSerial = 0;
@@ -349,7 +413,10 @@ export type SessionSwitcherHostCallbacks = Readonly<{
   canSplitSession?: (session: DashboardSession, direction: "row" | "column") => boolean;
   splitSession?: (session: DashboardSession, direction: "row" | "column") => void;
   loadWorkspaces?: (signal: AbortSignal) => Promise<readonly WorkspaceRecord[]>;
-  insertReference?: (text: string, session: DashboardSession) => boolean;
+  insertReference?: (text: string, session?: DashboardSession, expectedScope?: string) => boolean;
+  getDestinationRealm?: () => string | undefined;
+  getInsertTarget?: () => AgentInsertTarget | undefined;
+  onOpenAllAgents?: () => void;
   workspaceNamesForSession?: (session: DashboardSession) => readonly string[];
   activeWorkspaceLabel?: () => string | undefined;
   agentGroupOrder?: () => AgentGroupOrderSource | undefined;
@@ -360,6 +427,10 @@ type GroupedAgentEntry = Readonly<{
   session: DashboardSession;
   tone: AgentTone;
 }>;
+
+type SwitcherAgentNavEntry =
+  | Readonly<{ kind: "live"; key: string; row: SessionSwitcherRow; handle: AgentRowHandle }>
+  | Readonly<{ kind: "past"; key: string; record: AgentRegistryRecord; session?: DashboardSession; canNavigate: boolean; handle: PastAgentRowHandle }>;
 
 export class SessionSwitcherView {
   readonly search: HTMLInputElement;
@@ -390,12 +461,27 @@ export class SessionSwitcherView {
   private readonly workspaceItemDisposers: (() => void)[] = [];
   private renderedWorkspaceItems: Array<Readonly<{ record: WorkspaceRecord; link: HTMLAnchorElement; href: string }>> = [];
   private readonly agentRowHandles = new Map<string, AgentRowHandle>();
+  private readonly pastRowHandles = new Map<string, { key: string; handle: PastAgentRowHandle }>();
   private renderedAgentEntries: Array<Readonly<{ row: SessionSwitcherRow; handle: AgentRowHandle }>> = [];
+  private renderedPastEntries: Array<Readonly<{ record: AgentRegistryRecord; session?: DashboardSession; canNavigate: boolean; handle: PastAgentRowHandle }>> = [];
+  private pastSectionEl?: HTMLElement;
+  private pastToggleBtn?: HTMLButtonElement;
+  private pastToggleLabelEl?: HTMLSpanElement;
+  private pastToggleCountEl?: HTMLSpanElement;
+  private pastRowsHostEl?: HTMLDivElement;
+  private pastAgents: readonly AgentRegistryRecord[] = [];
+  private pastAgentsFetchedAtMs = 0;
+  private pastAgentsAbort?: AbortController;
+  private pastAgentsInflight?: Promise<void>;
+  private pastExpanded = readSwitcherPastExpanded(true);
+  private pastSearchCollapsed = false;
+  private disposed = false;
   private agentPinnedOrder: ReadonlyMap<string, number> | undefined;
   private cachedSavedRecords?: readonly WorkspaceRecord[];
   private cachedSavedIdsIndex?: (session: Pick<DashboardSession, "realm" | "server" | "name">) => readonly string[];
   private cachedSavedNameById?: ReadonlyMap<string, string>;
   private keyboardActiveScope: string | undefined;
+  private keyboardActivePastHandle: string | undefined;
   private keyboardActiveWorkspaceId: string | undefined;
   // Set when the panel opens in Name sort. The first render that shows the
   // current session in a visible list brings it into view, once, so the
@@ -424,6 +510,9 @@ export class SessionSwitcherView {
       ...(options.splitSession ? { splitSession: options.splitSession } : {}),
       ...(options.loadWorkspaces ? { loadWorkspaces: options.loadWorkspaces } : {}),
       ...(options.insertReference ? { insertReference: options.insertReference } : {}),
+      ...(options.getDestinationRealm ? { getDestinationRealm: options.getDestinationRealm } : {}),
+      ...(options.getInsertTarget ? { getInsertTarget: options.getInsertTarget } : {}),
+      ...(options.onOpenAllAgents ? { onOpenAllAgents: options.onOpenAllAgents } : {}),
       ...(options.workspaceNamesForSession ? { workspaceNamesForSession: options.workspaceNamesForSession } : {}),
       ...(options.activeWorkspaceLabel ? { activeWorkspaceLabel: options.activeWorkspaceLabel } : {}),
       ...(options.agentGroupOrder ? { agentGroupOrder: options.agentGroupOrder } : {}),
@@ -480,9 +569,29 @@ export class SessionSwitcherView {
     this.agentList = agentList;
     const agentFooter = document.createElement("div");
     agentFooter.className = "persea-session-switcher__agent-foot";
-    agentFooter.textContent = agentShortcutHint(false);
     agentFooter.hidden = true;
+    const allAgentsLink = document.createElement("button");
+    allAgentsLink.type = "button";
+    allAgentsLink.className = "persea-agents-menu__all-link";
+    allAgentsLink.append(document.createTextNode("All agents & history "), arrowRightIcon());
+    const agentFootHint = document.createElement("span");
+    agentFootHint.className = "persea-agents-menu__foot-hint";
+    agentFootHint.textContent = agentShortcutHint(false);
+    agentFooter.append(allAgentsLink, agentFootHint);
     this.agentFooter = agentFooter;
+    this.cleanup.push(bindTapActivation(
+      allAgentsLink,
+      () => {
+        if (this.hostCallbacks.onOpenAllAgents) {
+          this.hostCallbacks.onOpenAllAgents();
+        } else {
+          window.location.assign("/#section=agents");
+        }
+      },
+      () => undefined,
+      () => allAgentsLink.isConnected,
+      this.options.interactionGeneration,
+    ));
     const controls = document.createElement("div");
     controls.className = "persea-session-switcher__controls";
     controls.append(this.search, this.sortButton, this.agentSubagentsButton, this.refresh);
@@ -546,6 +655,7 @@ export class SessionSwitcherView {
     options.root.append(modes, controls, liveStatus, this.list, this.agentList, this.agentFooter, wsList);
     const onSearchInput = (): void => {
       this.clearKeyboardActive();
+      if (this.search.value.trim() === "") this.pastSearchCollapsed = false;
       if (this.viewMode === "workspaces") this.renderWorkspaces();
       else this.render();
     };
@@ -556,7 +666,7 @@ export class SessionSwitcherView {
       if (this.viewMode !== "agents" || !event.isTrusted || event.isComposing || event.keyCode === 229 || event.altKey) {
         return false;
       }
-      const active = this.activeAgentEntry();
+      const active = this.activeAgentNavEntry();
       if (event.key === "Enter" && event.shiftKey && !event.ctrlKey && !event.metaKey && !event.repeat) {
         if (!active) return false;
         event.preventDefault();
@@ -594,7 +704,7 @@ export class SessionSwitcherView {
       if (event.key === "ArrowDown" || event.key === "ArrowUp" || event.key === "Home" || event.key === "End") {
         const hasActive = this.viewMode === "workspaces"
           ? this.keyboardActiveWorkspaceId !== undefined
-          : this.keyboardActiveScope !== undefined;
+          : (this.keyboardActiveScope !== undefined || this.keyboardActivePastHandle !== undefined);
         if ((event.key === "Home" || event.key === "End") && this.search.value !== "" && !hasActive) return;
         const moved = this.moveKeyboardActive(event.key);
         if (moved) event.preventDefault();
@@ -618,9 +728,17 @@ export class SessionSwitcherView {
         return;
       }
       if (this.viewMode === "agents") {
-        const active = this.activeAgentEntry();
+        const active = this.activeAgentNavEntry();
         if (active) {
           event.preventDefault();
+          if (active.kind === "past") {
+            if (active.canNavigate && active.session) {
+              this.activateSessionTarget(active.session);
+            } else {
+              this.liveStatus.textContent = active.handle.blockedMessage ?? "Terminal closed \u2014 copy its ref instead";
+            }
+            return;
+          }
           if (active.row.selectable && !active.row.current) {
             this.activateSessionTarget(active.row.session);
           }
@@ -651,9 +769,15 @@ export class SessionSwitcherView {
       if (this.viewMode !== "agents" || !event.isTrusted || event.isComposing || event.keyCode === 229) return;
       const targetEl = event.target instanceof HTMLElement ? event.target : null;
       const rowEl = targetEl?.closest<HTMLElement>(".persea-agent-row");
+      const pastHandle = rowEl?.dataset.agentHandle;
       const scope = rowEl?.dataset.sessionScope;
-      if (scope) {
+      if (pastHandle) {
+        this.keyboardActivePastHandle = pastHandle;
+        this.keyboardActiveScope = undefined;
+        this.syncKeyboardActiveDom(false);
+      } else if (scope) {
         this.keyboardActiveScope = scope;
+        this.keyboardActivePastHandle = undefined;
         this.syncKeyboardActiveDom(false);
       }
       if (handleAgentShortcut(event, false)) return;
@@ -661,7 +785,7 @@ export class SessionSwitcherView {
       if (event.key === "ArrowDown" || event.key === "ArrowUp" || event.key === "Home" || event.key === "End") {
         if (this.moveKeyboardActive(event.key)) {
           event.preventDefault();
-          this.activeAgentEntry()?.handle.mainLink.focus({ preventScroll: true });
+          this.activeAgentNavEntry()?.handle.mainLink.focus({ preventScroll: true });
         }
       }
     };
@@ -686,7 +810,10 @@ export class SessionSwitcherView {
     if (mode === "agents" && !this.agentPrefs.enabled) return;
     if (this.viewMode === mode) {
       this.syncModesChrome();
-      if (mode === "agents") this.maybeLoadWorkspacesForAgents();
+      if (mode === "agents") {
+        this.maybeLoadWorkspacesForAgents();
+        void this.loadPastAgents(false);
+      }
       return;
     }
     this.viewMode = mode;
@@ -698,6 +825,7 @@ export class SessionSwitcherView {
       else this.renderWorkspaces();
     } else if (mode === "agents") {
       this.maybeLoadWorkspacesForAgents();
+      void this.loadPastAgents(false);
       this.render();
     } else {
       this.render();
@@ -709,6 +837,34 @@ export class SessionSwitcherView {
     if (!this.hostCallbacks.loadWorkspaces) return;
     if (this.workspacesLoaded || this.workspacesLoading || this.workspacesError !== "") return;
     void this.loadWorkspaces(false);
+  }
+
+  private loadPastAgents(force: boolean): Promise<void> {
+    if (this.disposed) return Promise.resolve();
+    if (!force && this.pastAgentsFetchedAtMs > 0 && (Date.now() - this.pastAgentsFetchedAtMs) <= SWITCHER_PAST_STALE_MS) {
+      return Promise.resolve();
+    }
+    if (this.pastAgentsInflight) return this.pastAgentsInflight;
+    this.pastAgentsAbort?.abort();
+    const controller = new AbortController();
+    this.pastAgentsAbort = controller;
+    const promise = fetchAgentSessions(
+      { status: "past", since: "7d", limit: 25, refresh: false },
+      undefined,
+      controller.signal,
+    ).then((res) => {
+      if (this.disposed || controller.signal.aborted) return;
+      this.pastAgents = res.items;
+      this.pastAgentsFetchedAtMs = Date.now();
+      if (this.viewMode === "agents") preserveFocus(() => this.render());
+    }).catch(() => {
+      // Tolerate history fetch failure silently so live agent list renders cleanly.
+    }).finally(() => {
+      if (this.pastAgentsAbort === controller) this.pastAgentsAbort = undefined;
+      if (this.pastAgentsInflight === promise) this.pastAgentsInflight = undefined;
+    });
+    this.pastAgentsInflight = promise;
+    return promise;
   }
 
   private syncModesChrome(): void {
@@ -915,9 +1071,45 @@ export class SessionSwitcherView {
     this.options.select(target);
   }
 
-  private activeAgentEntry(): Readonly<{ row: SessionSwitcherRow; handle: AgentRowHandle }> | undefined {
-    if (this.keyboardActiveScope === undefined) return undefined;
-    return this.renderedAgentEntries.find((entry) => entry.row.session.draftScope === this.keyboardActiveScope);
+  private allAgentNavEntries(): SwitcherAgentNavEntry[] {
+    const out: SwitcherAgentNavEntry[] = [];
+    for (const entry of this.renderedAgentEntries) {
+      out.push({ kind: "live", key: entry.row.session.draftScope, row: entry.row, handle: entry.handle });
+    }
+    for (const entry of this.renderedPastEntries) {
+      out.push({
+        kind: "past",
+        key: `past:${entry.record.handle}`,
+        record: entry.record,
+        ...(entry.session ? { session: entry.session } : {}),
+        canNavigate: entry.canNavigate,
+        handle: entry.handle,
+      });
+    }
+    return out;
+  }
+
+  private activeAgentNavEntry(): SwitcherAgentNavEntry | undefined {
+    if (this.keyboardActivePastHandle !== undefined) {
+      const found = this.renderedPastEntries.find((entry) => entry.record.handle === this.keyboardActivePastHandle);
+      if (found) {
+        return {
+          kind: "past",
+          key: `past:${found.record.handle}`,
+          record: found.record,
+          ...(found.session ? { session: found.session } : {}),
+          canNavigate: found.canNavigate,
+          handle: found.handle,
+        };
+      }
+    }
+    if (this.keyboardActiveScope !== undefined) {
+      const found = this.renderedAgentEntries.find((entry) => entry.row.session.draftScope === this.keyboardActiveScope);
+      if (found) {
+        return { kind: "live", key: found.row.session.draftScope, row: found.row, handle: found.handle };
+      }
+    }
+    return undefined;
   }
 
   private resolvedAgentGroupSource(): AgentGroupOrderSource {
@@ -975,6 +1167,7 @@ export class SessionSwitcherView {
 
   private clearKeyboardActive(): void {
     this.keyboardActiveScope = undefined;
+    this.keyboardActivePastHandle = undefined;
     this.keyboardActiveWorkspaceId = undefined;
     this.syncKeyboardActiveDom(false);
   }
@@ -996,24 +1189,35 @@ export class SessionSwitcherView {
       else nextIdx = currentIdx < 0 ? items.length - 1 : (currentIdx - 1 + items.length) % items.length;
       this.keyboardActiveWorkspaceId = items[nextIdx]!.record.workspaceId;
       this.keyboardActiveScope = undefined;
+      this.keyboardActivePastHandle = undefined;
       this.syncKeyboardActiveDom(true);
       return true;
     }
     if (this.viewMode === "agents") {
-      const items = this.renderedAgentEntries;
+      const items = this.allAgentNavEntries();
       if (items.length === 0) {
         this.clearKeyboardActive();
         return false;
       }
-      const currentIdx = this.keyboardActiveScope !== undefined
-        ? items.findIndex((entry) => entry.row.session.draftScope === this.keyboardActiveScope)
+      const currentKey = this.keyboardActivePastHandle !== undefined
+        ? `past:${this.keyboardActivePastHandle}`
+        : this.keyboardActiveScope;
+      const currentIdx = currentKey !== undefined
+        ? items.findIndex((entry) => entry.key === currentKey)
         : -1;
       let nextIdx: number;
       if (key === "Home") nextIdx = 0;
       else if (key === "End") nextIdx = items.length - 1;
       else if (key === "ArrowDown") nextIdx = currentIdx < 0 ? 0 : (currentIdx + 1) % items.length;
       else nextIdx = currentIdx < 0 ? items.length - 1 : (currentIdx - 1 + items.length) % items.length;
-      this.keyboardActiveScope = items[nextIdx]!.row.session.draftScope;
+      const nextItem = items[nextIdx]!;
+      if (nextItem.kind === "past") {
+        this.keyboardActivePastHandle = nextItem.record.handle;
+        this.keyboardActiveScope = undefined;
+      } else {
+        this.keyboardActiveScope = nextItem.row.session.draftScope;
+        this.keyboardActivePastHandle = undefined;
+      }
       this.keyboardActiveWorkspaceId = undefined;
       this.syncKeyboardActiveDom(true);
       return true;
@@ -1032,6 +1236,7 @@ export class SessionSwitcherView {
     else if (key === "ArrowDown") nextIdx = currentIdx < 0 ? 0 : (currentIdx + 1) % items.length;
     else nextIdx = currentIdx < 0 ? items.length - 1 : (currentIdx - 1 + items.length) % items.length;
     this.keyboardActiveScope = items[nextIdx]!.row.session.draftScope;
+    this.keyboardActivePastHandle = undefined;
     this.keyboardActiveWorkspaceId = undefined;
     this.syncKeyboardActiveDom(true);
     return true;
@@ -1043,6 +1248,9 @@ export class SessionSwitcherView {
     }
     for (const handle of this.agentRowHandles.values()) {
       handle.setKeyboardActive(false);
+    }
+    for (const entry of this.pastRowHandles.values()) {
+      entry.handle.setKeyboardActive(false);
     }
     for (const item of this.renderedWorkspaceItems) {
       delete item.link.dataset.keyboardActive;
@@ -1064,8 +1272,8 @@ export class SessionSwitcherView {
       return;
     }
     if (this.viewMode === "agents") {
-      if (this.keyboardActiveScope !== undefined) {
-        const active = this.activeAgentEntry();
+      if (this.keyboardActiveScope !== undefined || this.keyboardActivePastHandle !== undefined) {
+        const active = this.activeAgentNavEntry();
         if (active && active.handle.mainLink.isConnected) {
           active.handle.setKeyboardActive(true);
           this.search.setAttribute("aria-activedescendant", active.handle.mainLink.id);
@@ -1075,6 +1283,7 @@ export class SessionSwitcherView {
           return;
         }
         this.keyboardActiveScope = undefined;
+        this.keyboardActivePastHandle = undefined;
       }
       this.search.removeAttribute("aria-activedescendant");
       return;
@@ -1124,6 +1333,8 @@ export class SessionSwitcherView {
   requestRefreshSort(): void {
     this.pinnedOrder = undefined;
     this.agentPinnedOrder = undefined;
+    this.pastAgentsFetchedAtMs = 0;
+    if (this.viewMode === "agents") void this.loadPastAgents(true);
     for (const scope of Array.from(this.previewSnapshots.keys())) {
       if (scope !== this.openPreviewScope) {
         this.previewSnapshots.delete(scope);
@@ -1175,6 +1386,7 @@ export class SessionSwitcherView {
     this.previewErrors.clear();
     if (this.viewMode === "agents") {
       this.maybeLoadWorkspacesForAgents();
+      void this.loadPastAgents(false);
       preserveFocus(() => this.render());
       this.agentList.scrollTop = 0;
       this.options.surface.scrollTop = 0;
@@ -1198,6 +1410,10 @@ export class SessionSwitcherView {
     this.popoverOpen = false;
     this.pinnedOrder = undefined;
     this.agentPinnedOrder = undefined;
+    this.pastSearchCollapsed = false;
+    this.pastAgentsAbort?.abort();
+    this.pastAgentsAbort = undefined;
+    this.pastAgentsInflight = undefined;
     this.clearKeyboardActive();
     this.closePreview();
     this.previewSnapshots.clear();
@@ -1209,6 +1425,7 @@ export class SessionSwitcherView {
   }
 
   dispose(): void {
+    this.disposed = true;
     this.onClose();
     for (const dispose of this.workspaceItemDisposers.splice(0)) dispose();
     for (const dispose of this.cleanup.splice(0)) dispose();
@@ -1216,7 +1433,10 @@ export class SessionSwitcherView {
     this.rowNodes.clear();
     for (const handle of this.agentRowHandles.values()) handle.dispose();
     this.agentRowHandles.clear();
+    for (const entry of this.pastRowHandles.values()) entry.handle.dispose();
+    this.pastRowHandles.clear();
     this.renderedAgentEntries = [];
+    this.renderedPastEntries = [];
   }
 
   // Graceful Escape unwinding innermost-first: collapse open preview -> clear
@@ -1228,6 +1448,7 @@ export class SessionSwitcherView {
     }
     if (this.search.value !== "") {
       this.search.value = "";
+      this.pastSearchCollapsed = false;
       this.clearKeyboardActive();
       if (this.viewMode === "workspaces") this.renderWorkspaces();
       else this.render();
@@ -1393,6 +1614,61 @@ export class SessionSwitcherView {
     entry.previewNotice.textContent = errorMessage || (busy && snapshot ? "Refreshing preview…" : "");
   }
 
+  private ensurePastSection(): Readonly<{
+    section: HTMLElement;
+    toggleBtn: HTMLButtonElement;
+    labelEl: HTMLSpanElement;
+    countEl: HTMLSpanElement;
+    rowsHost: HTMLDivElement;
+  }> {
+    if (!this.pastSectionEl || !this.pastToggleBtn || !this.pastToggleLabelEl || !this.pastToggleCountEl || !this.pastRowsHostEl) {
+      const section = document.createElement("section");
+      section.className = "persea-agent-group persea-agent-group--past";
+      section.dataset.groupKey = "__past__";
+      section.dataset.groupKind = "past";
+      section.setAttribute("role", "group");
+      const toggleBtn = document.createElement("button");
+      toggleBtn.type = "button";
+      toggleBtn.className = "persea-agent-group__toggle";
+      const chev = chevronDownIcon("persea-agent-group__chev");
+      const labelEl = document.createElement("span");
+      labelEl.className = "persea-agent-group__name";
+      const meta = document.createElement("span");
+      meta.className = "persea-agent-group__meta";
+      const countEl = document.createElement("span");
+      countEl.className = "persea-pill";
+      meta.append(countEl);
+      toggleBtn.append(chev, labelEl, meta);
+      const rowsHost = document.createElement("div");
+      rowsHost.className = "persea-agent-group__rows";
+      section.append(toggleBtn, rowsHost);
+
+      this.cleanup.push(bindTapActivation(toggleBtn, () => {
+        if (this.disposed) return;
+        if (this.search.value.trim() !== "") {
+          this.pastSearchCollapsed = !this.pastSearchCollapsed;
+        } else {
+          this.pastExpanded = !this.pastExpanded;
+          writeSwitcherPastExpanded(this.pastExpanded);
+        }
+        this.render();
+      }, () => undefined, () => toggleBtn.isConnected, this.options.interactionGeneration));
+
+      this.pastSectionEl = section;
+      this.pastToggleBtn = toggleBtn;
+      this.pastToggleLabelEl = labelEl;
+      this.pastToggleCountEl = countEl;
+      this.pastRowsHostEl = rowsHost;
+    }
+    return {
+      section: this.pastSectionEl,
+      toggleBtn: this.pastToggleBtn,
+      labelEl: this.pastToggleLabelEl,
+      countEl: this.pastToggleCountEl,
+      rowsHost: this.pastRowsHostEl,
+    };
+  }
+
   private renderAgents(rows: readonly SessionSwitcherRow[]): void {
     const nowMs = Date.now();
     const source = this.resolvedAgentGroupSource();
@@ -1480,10 +1756,12 @@ export class SessionSwitcherView {
             onActivate: (session) => {
               this.activateSessionTarget(session);
             },
-            onInsertRef: (text, session) => this.hostCallbacks.insertReference?.(text, session) ?? false,
+            onInsertRef: (text, session, expectedScope) => this.hostCallbacks.insertReference?.(text, session, expectedScope) ?? false,
             onAnnounce: (message) => {
               this.liveStatus.textContent = message;
             },
+            getDestinationRealm: () => this.hostCallbacks.getDestinationRealm?.(),
+            ...(this.hostCallbacks.getInsertTarget ? { getInsertTarget: this.hostCallbacks.getInsertTarget } : {}),
           });
           this.agentRowHandles.set(scope, handle);
         } else {
@@ -1496,7 +1774,107 @@ export class SessionSwitcherView {
       nextSections.push(section);
     }
 
+    const showSubagents = this.agentsShowSubagentsOverride ?? this.agentPrefs.showSubagents;
+    const isSearching = this.search.value.trim() !== "";
+    const visiblePast = filterSwitcherPastAgents(
+      this.pastAgents,
+      this.agentPrefs,
+      showSubagents,
+      this.search.value,
+      nowMs,
+    );
+    const seenPastHandles = new Set<string>();
+    const nextRenderedPast: Array<Readonly<{ record: AgentRegistryRecord; session?: DashboardSession; canNavigate: boolean; handle: PastAgentRowHandle }>> = [];
+    if (visiblePast.length > 0) {
+      const { section, toggleBtn, labelEl, countEl, rowsHost } = this.ensurePastSection();
+      const headingText = isSearching
+        ? `Past \u00b7 ${visiblePast.length} ${visiblePast.length === 1 ? "match" : "matches"}`
+        : "Recently ended";
+      const expanded = isSearching ? !this.pastSearchCollapsed : this.pastExpanded;
+      section.setAttribute("aria-label", headingText);
+      labelEl.textContent = headingText;
+      countEl.textContent = String(visiblePast.length);
+      toggleBtn.setAttribute("aria-expanded", String(expanded));
+      rowsHost.hidden = !expanded;
+
+      const desiredPastEls: HTMLElement[] = [];
+      const currentScope = this.options.currentDraftScope();
+      for (const record of visiblePast) {
+        seenPastHandles.add(record.handle);
+        const lastTerm = record.terminals[0];
+        const liveSession = lastTerm && lastTerm.alive
+          ? this.inventory.sessions.find((s) => s.realm === lastTerm.realm && s.server === lastTerm.server && s.name === lastTerm.name)
+          : undefined;
+        const isCurrent = liveSession !== undefined && liveSession.draftScope === currentScope;
+        const siblingLive = liveSession !== undefined && !isCurrent && this.hostCallbacks.siblingLiveScopes?.().has(liveSession.draftScope) === true;
+        const selectable = liveSession !== undefined
+          && !isCurrent
+          && (liveSession.unified?.state === "open" || liveSession.unified?.state === "adoptable");
+        const blockedReason: "current" | "busy" | "closed" | undefined = selectable
+          ? undefined
+          : isCurrent
+            ? "current"
+            : (liveSession ? "busy" : "closed");
+        const href = selectable && liveSession
+          ? unifiedAdoptURL(
+              window.location.href,
+              liveSession,
+              undefined,
+              siblingLive ? "observe" : "control",
+            )
+          : undefined;
+
+        const endedLabel = record.endedAt ? formatAgentTime(record.endedAt, nowMs) : "";
+        const cacheKey = `${record.handle}|${record.revision}|${endedLabel}|${selectable ? "1" : "0"}|${blockedReason ?? ""}|${href ?? ""}|${canInsertRef ? "1" : "0"}`;
+        let cached = this.pastRowHandles.get(record.handle);
+        if (!cached || cached.key !== cacheKey) {
+          cached?.handle.dispose();
+          const rowHandle = createPastAgentRow({
+            record,
+            rowId: `persea-switcher-opt-${++switcherOptionSerial}`,
+            ...(href ? { href } : {}),
+            canNavigate: selectable,
+            ...(blockedReason ? { blockedReason } : {}),
+            canInsertRef,
+            insertDisabledTitle: "Focus a live pane to insert",
+            nowMs,
+          }, {
+            onActivate: () => {
+              if (liveSession && selectable) this.activateSessionTarget(liveSession);
+            },
+            onInsertRef: (text, _rec, expectedScope) => this.hostCallbacks.insertReference?.(text, undefined, expectedScope) ?? false,
+            onAnnounce: (message) => {
+              this.liveStatus.textContent = message;
+            },
+            getDestinationRealm: () => this.hostCallbacks.getDestinationRealm?.(),
+            ...(this.hostCallbacks.getInsertTarget ? { getInsertTarget: this.hostCallbacks.getInsertTarget } : {}),
+          });
+          cached = { key: cacheKey, handle: rowHandle };
+          this.pastRowHandles.set(record.handle, cached);
+        }
+        desiredPastEls.push(cached.handle.element);
+        if (expanded) {
+          nextRenderedPast.push(Object.freeze({
+            record,
+            ...(liveSession ? { session: liveSession } : {}),
+            canNavigate: selectable,
+            handle: cached.handle,
+          }));
+        }
+      }
+      if (expanded) reconcileChildren(rowsHost, desiredPastEls);
+      nextSections.push(section);
+    }
+
+    for (const [handleKey, entry] of Array.from(this.pastRowHandles.entries())) {
+      if (!seenPastHandles.has(handleKey)) {
+        entry.handle.dispose();
+        this.pastRowHandles.delete(handleKey);
+      }
+    }
+
     this.renderedAgentEntries = nextRendered;
+    this.renderedPastEntries = nextRenderedPast;
     if (nextSections.length === 0) {
       const empty = document.createElement("p");
       empty.className = "persea-session-switcher__empty";

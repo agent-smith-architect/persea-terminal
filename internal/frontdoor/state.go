@@ -246,6 +246,17 @@ func (s *sourceBindingStore) resolve(operator, source string) (proto.Authority, 
 	return entry.authority, nil
 }
 
+func (s *sourceBindingStore) resolveActive(operator, source string) (proto.Authority, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.pruneLocked()
+	entry, ok := s.entries[sourceBindingKey(operator, source)]
+	if !ok || entry.active == 0 {
+		return proto.Authority{}, errInvalidSourceBinding
+	}
+	return entry.authority, nil
+}
+
 func (s *sourceBindingStore) release(key string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

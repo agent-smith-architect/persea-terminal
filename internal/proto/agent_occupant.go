@@ -28,6 +28,33 @@ const (
 	// AgentRefPrefix identifies version-1 incarnation-pinned session references.
 	AgentRefPrefix = "persea:v1:"
 
+	// AgentHandlePrefix identifies compact opaque registry handles (`ag_<8 base32>`).
+	AgentHandlePrefix = "ag_"
+
+	// AgentHandleLen is the exact byte length of a valid handle (`ag_` + 8 chars).
+	AgentHandleLen = 11
+
+	// AgentWitnessEvidence values distinguish corroborated occupancy from
+	// confirmed absence vs inconclusive inspection (e.g. /proc error or busy pane).
+	AgentWitnessCorroborated = "corroborated"
+	AgentWitnessAbsent       = "absent"
+	AgentWitnessUnavailable  = "unavailable"
+
+	// Broker capabilities negotiated via hello_ok for mixed-version safety.
+	BrokerCapabilityAgentWitness  = "agent_witness"
+	BrokerCapabilityAgentSnapshot = "agent_snapshot"
+
+	// ControlAgentSnapshot is a capability-negotiated broker RPC that validates
+	// authority, pane, generation, and conversation identity around capture.
+	ControlAgentSnapshot = "agent_snapshot"
+
+	// ControlAgentProbe is a capability-negotiated broker RPC (gated under
+	// BrokerCapabilityAgentSnapshot) that checks whether a specific pane still
+	// carries a corroborated conversation marker even when it is not the
+	// session's active pane.
+	ControlAgentProbe   = "agent_probe"
+	ControlAgentProbeOK = "agent_probe_ok"
+
 	AgentPresenceReported = "reported"
 	AgentPresenceDetected = "detected"
 
@@ -63,16 +90,65 @@ type AgentMarker struct {
 // AgentOccupant is the validated, public browser/API projection of an observed
 // interactive or scoped coding agent occupying a session's active pane. It
 // never carries raw markers, process witnesses, transcript paths, URLs, or
-// executable commands.
+// executable commands. Optional registry summary fields (Handle, Alias,
+// FirstSeenAt, LastActiveAt, Revision) are enriched solely by the front door.
 type AgentOccupant struct {
-	Kind       string `json:"kind"`
-	ID         string `json:"id,omitempty"`
-	Role       string `json:"role,omitempty"`
-	State      string `json:"state,omitempty"`
-	Presence   string `json:"presence"`
-	LaunchCWD  string `json:"launch_cwd,omitempty"`
-	Title      string `json:"title,omitempty"`
-	ReportedAt int64  `json:"reported_at,omitempty"`
+	Kind         string `json:"kind"`
+	ID           string `json:"id,omitempty"`
+	Role         string `json:"role,omitempty"`
+	State        string `json:"state,omitempty"`
+	Presence     string `json:"presence"`
+	LaunchCWD    string `json:"launch_cwd,omitempty"`
+	Title        string `json:"title,omitempty"`
+	ReportedAt   int64  `json:"reported_at,omitempty"`
+	Handle       string `json:"handle,omitempty"`
+	Alias        string `json:"alias,omitempty"`
+	FirstSeenAt  int64  `json:"first_seen_at,omitempty"`
+	LastActiveAt int64  `json:"last_active_at,omitempty"`
+	Revision     uint64 `json:"revision,omitempty"`
+}
+
+// AgentWitness is the private broker-to-front-door occupancy witness attached
+// to inventory rows only when negotiated via BrokerCapabilityAgentWitness.
+// It is never forwarded verbatim to browser or external API responses.
+type AgentWitness struct {
+	PaneID    string `json:"pane_id,omitempty"`
+	MarkerGen string `json:"marker_gen,omitempty"`
+	Evidence  string `json:"evidence,omitempty"`
+}
+
+// Valid reports whether an AgentWitness obeys closed wire bounds.
+func (w *AgentWitness) Valid() bool {
+	if w == nil {
+		return true
+	}
+	if w.PaneID != "" && !ValidAgentPaneID(w.PaneID) {
+		return false
+	}
+	if w.MarkerGen != "" && !ValidAgentGen(w.MarkerGen) {
+		return false
+	}
+	switch w.Evidence {
+	case "":
+		return w.MarkerGen == ""
+	case AgentWitnessCorroborated:
+		return w.PaneID != ""
+	case AgentWitnessAbsent:
+		return w.MarkerGen == ""
+	case AgentWitnessUnavailable:
+		return true
+	default:
+		return false
+	}
+}
+
+// Clone returns a shallow copy of the witness (nil-safe).
+func (w *AgentWitness) Clone() *AgentWitness {
+	if w == nil {
+		return nil
+	}
+	cp := *w
+	return &cp
 }
 
 // AgentSessionRef is a non-secret, incarnation-pinned handoff reference encoded
@@ -112,6 +188,46 @@ func NormalizeAgentKind(raw string) string {
 		return ""
 	}
 	return s
+}
+
+// CanonicalAgentKind normalizes known provider aliases to their single
+// canonical registry slug while preserving arbitrary valid custom slugs.
+func CanonicalAgentKind(raw string) string {
+	s := NormalizeAgentKind(raw)
+	switch s {
+	case "agy":
+		return "antigravity"
+	case "claude-code", "claudecode":
+		return "claude"
+	case "openai-codex":
+		return "codex"
+	case "cursor-agent":
+		return "cursor"
+	case "grokbuild":
+		return "grok-build"
+	default:
+		return s
+	}
+}
+
+// ValidAgentHandle checks the strict opaque handle grammar `^ag_[a-z2-7]{8}$`.
+func ValidAgentHandle(handle string) bool {
+	if len(handle) != AgentHandleLen || !strings.HasPrefix(handle, AgentHandlePrefix) {
+		return false
+	}
+	for i := len(AgentHandlePrefix); i < len(handle); i++ {
+		c := handle[i]
+		if !((c >= 'a' && c <= 'z') || (c >= '2' && c <= '7')) {
+			return false
+		}
+	}
+	return true
+}
+
+// HasReservedAgentHandlePrefix reports whether raw uses the reserved `ag_`
+// namespace so callers never fall back to tmux session names or aliases.
+func HasReservedAgentHandlePrefix(raw string) bool {
+	return strings.HasPrefix(strings.TrimSpace(raw), AgentHandlePrefix)
 }
 
 // ValidAgentID validates an opaque conversation/session identifier:
@@ -356,6 +472,18 @@ func (a *AgentOccupant) Valid() bool {
 		}
 	}
 	if a.ReportedAt < 0 {
+		return false
+	}
+	if a.Handle != "" && !ValidAgentHandle(a.Handle) {
+		return false
+	}
+	if a.Alias != "" {
+		clean, ok := SanitizeAgentText(a.Alias, 80)
+		if !ok || clean != a.Alias {
+			return false
+		}
+	}
+	if a.FirstSeenAt < 0 || a.LastActiveAt < 0 {
 		return false
 	}
 	return true

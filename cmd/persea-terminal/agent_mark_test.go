@@ -144,6 +144,7 @@ func TestAgentMarkLiveTmuxAtomicFencingWithoutForce(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(tmp) })
+	t.Setenv("PERSEA_AGENT_SOCKET", filepath.Join(tmp, "no-agent.sock"))
 	sock := filepath.Join(tmp, "tmux.sock")
 
 	run := func(args ...string) string {
@@ -195,18 +196,53 @@ func TestAgentMarkLiveTmuxAtomicFencingWithoutForce(t *testing.T) {
 
 	// Atomic tmux if-shell CAS check: stale gen-A clear is a no-op; exact gen-B clear removes it!
 	uid := uint32(os.Getuid())
-	if err := runFencedTmuxMutation(sock, paneID, uid, "gen-A", true, ""); err != nil {
+	mutatedA, err := runFencedTmuxMutation(sock, paneID, uid, "gen-A", true, "")
+	if err != nil {
 		t.Fatalf("fenced clear gen-A error: %v", err)
+	}
+	if mutatedA {
+		t.Fatalf("expected stale gen-A fenced clear to report mutated=false")
 	}
 	stillThere := run("display-message", "-p", "-t", paneID, "#{"+proto.AgentMarkerOption+"}")
 	if !strings.Contains(stillThere, "conv-B") {
 		t.Fatalf("atomic CAS clear for stale gen-A erased conv-B: %q", stillThere)
 	}
-	if err := runFencedTmuxMutation(sock, paneID, uid, "gen-B", true, ""); err != nil {
+	mutatedB, err := runFencedTmuxMutation(sock, paneID, uid, "gen-B", true, "")
+	if err != nil {
 		t.Fatalf("fenced clear gen-B error: %v", err)
+	}
+	if !mutatedB {
+		t.Fatalf("expected exact gen-B fenced clear to report mutated=true")
 	}
 	afterClear := run("display-message", "-p", "-t", paneID, "#{"+proto.AgentMarkerOption+"}")
 	if afterClear != "" {
 		t.Fatalf("expected atomic CAS clear of gen-B to remove marker, got %q", afterClear)
+	}
+
+	// Real-tmux generation-less legacy CAS clear tests (P1-5):
+	// 1. Must NOT match a numeric prefix (pid=12 vs pid=1234, start=56 vs start=5678).
+	legacyJSON := `{"v":1,"kind":"claude","id":"leg-1","pane":"` + paneID + `","pid":1234,"start":5678}`
+	run("set-option", "-p", "-t", paneID, proto.AgentMarkerOption, legacyJSON)
+	if m, err := runFencedLegacyClear(sock, paneID, uid, 12, 5678); err != nil || m {
+		t.Fatalf("numeric prefix PID 12 matched 1234: mutated=%v err=%v", m, err)
+	}
+	if m, err := runFencedLegacyClear(sock, paneID, uid, 1234, 56); err != nil || m {
+		t.Fatalf("numeric prefix start 56 matched 5678: mutated=%v err=%v", m, err)
+	}
+	// 2. Exact match clears legacy generation-less marker cleanly.
+	if m, err := runFencedLegacyClear(sock, paneID, uid, 1234, 5678); err != nil || !m {
+		t.Fatalf("exact legacy CAS clear failed: mutated=%v err=%v", m, err)
+	}
+	if got := run("display-message", "-p", "-t", paneID, "#{"+proto.AgentMarkerOption+"}"); got != "" {
+		t.Fatalf("legacy marker remained after exact CAS clear: %q", got)
+	}
+	// 3. Must NOT clear a newer marker that carries a generation field.
+	genJSON := `{"v":1,"kind":"claude","id":"new-2","pane":"` + paneID + `","pid":1234,"start":5678,"gen":"gen-new"}`
+	run("set-option", "-p", "-t", paneID, proto.AgentMarkerOption, genJSON)
+	if m, err := runFencedLegacyClear(sock, paneID, uid, 1234, 5678); err != nil || m {
+		t.Fatalf("legacy CAS cleared generation-bearing marker: mutated=%v err=%v", m, err)
+	}
+	if got := run("display-message", "-p", "-t", paneID, "#{"+proto.AgentMarkerOption+"}"); !strings.Contains(got, "gen-new") {
+		t.Fatalf("generation-bearing marker was removed: %q", got)
 	}
 }

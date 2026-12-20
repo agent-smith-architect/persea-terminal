@@ -45,6 +45,9 @@ func (s *Server) registerAgentRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/agent/v1/overview", s.withAgentLimit(s.agentOverview))
 	mux.HandleFunc("GET /api/agent/v1/describe", s.withAgentLimit(s.agentDescribe))
 	mux.HandleFunc("GET /api/agent/v1/snapshot", s.withAgentLimit(s.agentRefSnapshot))
+	mux.HandleFunc("GET /api/agent/v1/agent-sessions", s.withAgentLimit(s.listAgentSessions))
+	mux.HandleFunc("GET /api/agent/v1/agent-sessions/{handle}", s.withAgentLimit(s.getAgentSessionDetail))
+	mux.HandleFunc("PATCH /api/agent/v1/agent-sessions/{handle}", s.withAgentLimit(s.patchAgentSession))
 	mux.HandleFunc("GET /api/agent/v1/workflows", s.withAgentLimit(s.agentListWorkflows))
 	mux.HandleFunc("POST /api/agent/v1/workflows", s.withAgentLimit(s.agentCreateWorkflow))
 	mux.HandleFunc("PUT /api/agent/v1/workflows/{id}", s.withAgentLimit(s.agentUpdateWorkflow))
@@ -69,6 +72,8 @@ func (s *Server) registerAgentRoutes(mux *http.ServeMux) {
 func (s *Server) agentSocketHandler() http.Handler {
 	mux := http.NewServeMux()
 	s.registerAgentRoutes(mux)
+	// Socket-only best-effort lifecycle notification from `persea-terminal agent mark`.
+	mux.HandleFunc("POST /api/agent/v1/occupancy-notify", s.withAgentLimit(s.agentOccupancyNotify))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if _, ok := agentPeerFromContext(r.Context()); !ok {
 			w.Header().Set("Cache-Control", "no-store")
@@ -178,18 +183,34 @@ func collectWorkspaceLeaves(node WorkspaceNode, out *[]WorkspaceNode) {
 	}
 }
 
-func (s *Server) fetchAllRealmInventories(ctx context.Context) []realmInventoryResult {
-	results := make([]realmInventoryResult, len(s.cfg.Realms))
+func (s *Server) agentRealmAllowed(ctx context.Context, realm config.Realm) bool {
+	if peer, ok := agentPeerFromContext(ctx); ok {
+		return realm.BrokerUID == peer.uid
+	}
+	return true
+}
+
+func (s *Server) fetchAllowedRealmInventories(ctx context.Context) ([]config.Realm, []realmInventoryResult) {
+	allowed := make([]config.Realm, 0, len(s.cfg.Realms))
+	for _, realm := range s.cfg.Realms {
+		if s.agentRealmAllowed(ctx, realm) {
+			allowed = append(allowed, realm)
+		}
+	}
+	results := make([]realmInventoryResult, len(allowed))
 	var wg sync.WaitGroup
-	wg.Add(len(s.cfg.Realms))
-	for i, realm := range s.cfg.Realms {
+	wg.Add(len(allowed))
+	for i, realm := range allowed {
 		go func() {
 			defer wg.Done()
-			results[i] = fetchRealmInventoryCtx(ctx, realm)
+			started := s.inventoryClock.Add(1)
+			res := fetchRealmInventoryCtx(ctx, realm)
+			res.fetch = realmFetch{started: started, ended: s.inventoryClock.Add(1)}
+			results[i] = res
 		}()
 	}
 	wg.Wait()
-	return results
+	return allowed, results
 }
 
 func (s *Server) agentOverview(w http.ResponseWriter, r *http.Request) {
@@ -206,23 +227,17 @@ func (s *Server) agentOverview(w http.ResponseWriter, r *http.Request) {
 	roleFilter := strings.ToLower(strings.TrimSpace(query.Get("role")))
 	workspaceFilter := strings.ToLower(strings.TrimSpace(query.Get("workspace")))
 
-	results := s.fetchAllRealmInventories(r.Context())
+	allowedRealms, results := s.fetchAllowedRealmInventories(r.Context())
 	wsBySession := s.workspaceNamesBySession()
-	aliasByAuth := map[string]string{}
-	if s.aliases != nil && s.aliasErr == nil {
-		for _, rec := range s.aliases.list() {
-			if rec.State == "active" {
-				aliasByAuth[authorityKey(rec.Incarnation)] = rec.DisplayAlias
-			}
-		}
-	}
+	wsRefsBySession := s.workspaceRefsBySession()
+	aliasByAuth := s.activeAliasMap()
 
 	var liveForReconcile []aliasSession
 	liveByKey := map[string]agentSessionOverview{}
-	realms := make([]agentRealmOverview, 0, len(s.cfg.Realms))
+	realms := make([]agentRealmOverview, 0, len(allowedRealms))
 	previewBudget := agentOverviewPreviewCap
 
-	for i, realm := range s.cfg.Realms {
+	for i, realm := range allowedRealms {
 		rv := agentRealmOverview{Name: realm.Name, DisplayName: realm.DisplayLabel(), Servers: []agentServerOverview{}}
 		res := results[i]
 		if res.err != nil {
@@ -230,6 +245,7 @@ func (s *Server) agentOverview(w http.ResponseWriter, r *http.Request) {
 			realms = append(realms, rv)
 			continue
 		}
+		agentSummaries, _, _ := s.observeRealmAgentInventory(realm, res, res.fetch, aliasByAuth, wsRefsBySession, nil)
 		for _, bs := range res.servers {
 			sv := agentServerOverview{
 				Label:     bs.Label,
@@ -248,7 +264,12 @@ func (s *Server) agentOverview(w http.ResponseWriter, r *http.Request) {
 				auth := ss.Authority
 				act := s.sessionActivityForSession(realm.Name, bs.Label, ss.Name, &auth)
 				occ := bindAgentOccupant(ss.Agent)
+				applyLiveSummaryToOccupant(occ, ss.Authority, agentSummaries)
 				wsNames := wsBySession[sessionMetadataKey(realm.Name, bs.Label, ss.Name)]
+				refStr := encodeSessionReference(ss.Authority, ss.Name, occ)
+				if occ != nil && occ.Handle != "" {
+					refStr = occ.Handle
+				}
 				item := agentSessionOverview{
 					Realm:            realm.Name,
 					Server:           bs.Label,
@@ -274,7 +295,7 @@ func (s *Server) agentOverview(w http.ResponseWriter, r *http.Request) {
 					HumanPaused:      act.HumanPaused,
 					Agent:            occ,
 					Workspaces:       wsNames,
-					Reference:        encodeSessionReference(ss.Authority, ss.Name, occ),
+					Reference:        refStr,
 				}
 				liveByKey[sessionMetadataKey(item.Realm, item.Server, item.Name)] = item
 				if !sessionMatchesOverviewFilters(item, filter, agentFilter, roleFilter, workspaceFilter) {
@@ -296,7 +317,7 @@ func (s *Server) agentOverview(w http.ResponseWriter, r *http.Request) {
 		s.sessionMetadata.reconcile(liveForReconcile)
 	}
 
-	workflows := s.buildAgentWorkflows(liveByKey, filter)
+	workflows := s.buildAgentWorkflows(r.Context(), liveByKey, filter)
 	writeAgentJSON(w, http.StatusOK, map[string]any{
 		"version":      agentAPIVersion,
 		"generated_at": time.Now().UTC().Format(time.RFC3339),
@@ -364,7 +385,25 @@ func workflowMatchesAgentQuery(wf agentWorkflowOverview, q string) bool {
 	return strings.Contains(strings.ToLower(strings.Join(parts, "\n")), q)
 }
 
-func (s *Server) buildAgentWorkflows(liveByKey map[string]agentSessionOverview, filter string) []agentWorkflowOverview {
+func (s *Server) agentWorkspaceAllowed(ctx context.Context, tree WorkspaceNode) bool {
+	if _, isSocket := agentPeerFromContext(ctx); !isSocket {
+		return true
+	}
+	var leaves []WorkspaceNode
+	collectWorkspaceLeaves(tree, &leaves)
+	for _, leaf := range leaves {
+		if leaf.Session == nil {
+			continue
+		}
+		realm, ok := s.findRealmConfig(leaf.Session.Realm)
+		if !ok || !s.agentRealmAllowed(ctx, realm) {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *Server) buildAgentWorkflows(ctx context.Context, liveByKey map[string]agentSessionOverview, filter string) []agentWorkflowOverview {
 	if s.workspaces == nil || s.workspaceErr != nil {
 		return []agentWorkflowOverview{}
 	}
@@ -374,6 +413,9 @@ func (s *Server) buildAgentWorkflows(liveByKey map[string]agentSessionOverview, 
 	}
 	out := make([]agentWorkflowOverview, 0, len(records))
 	for _, rec := range records {
+		if !s.agentWorkspaceAllowed(ctx, rec.Tree) {
+			continue
+		}
 		var leaves []WorkspaceNode
 		collectWorkspaceLeaves(rec.Tree, &leaves)
 		members := make([]agentWorkflowMember, 0, len(leaves))
@@ -427,7 +469,21 @@ func (s *Server) agentListWorkflows(w http.ResponseWriter, r *http.Request) {
 		writeAgentError(w, http.StatusServiceUnavailable, "workspace_store_unavailable", "")
 		return
 	}
-	writeAgentJSON(w, http.StatusOK, map[string]any{"version": workspaceStoreVersion, "items": records})
+	allowed := make([]WorkspaceRecord, 0, len(records))
+	for _, rec := range records {
+		if s.agentWorkspaceAllowed(r.Context(), rec.Tree) {
+			allowed = append(allowed, rec)
+		}
+	}
+	writeAgentJSON(w, http.StatusOK, map[string]any{"version": workspaceStoreVersion, "items": allowed})
+}
+
+func (s *Server) writeAgentWorkspaceError(w http.ResponseWriter, r *http.Request, err error, record WorkspaceRecord) {
+	if errors.Is(err, errWorkspaceConflict) && !s.agentWorkspaceAllowed(r.Context(), record.Tree) {
+		writeAgentError(w, http.StatusConflict, "workspace_conflict", "workspace name or revision conflicts with an existing workspace")
+		return
+	}
+	writeWorkspaceError(w, err, record)
 }
 
 func (s *Server) agentCreateWorkflow(w http.ResponseWriter, r *http.Request) {
@@ -442,6 +498,10 @@ func (s *Server) agentCreateWorkflow(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	if !s.agentWorkspaceAllowed(r.Context(), mut.tree) {
+		writeAgentError(w, http.StatusForbidden, "realm_forbidden", "workflow contains a session in an unauthorized realm")
+		return
+	}
 	desc := ""
 	if mut.description != nil {
 		desc = *mut.description
@@ -452,7 +512,7 @@ func (s *Server) agentCreateWorkflow(w http.ResponseWriter, r *http.Request) {
 	}
 	record, err := s.workspaces.createWithMeta(mut.name, desc, tags, mut.tree)
 	if err != nil {
-		writeWorkspaceError(w, err, record)
+		s.writeAgentWorkspaceError(w, r, err, record)
 		return
 	}
 	writeWorkspace(w, http.StatusCreated, record)
@@ -475,9 +535,16 @@ func (s *Server) agentUpdateWorkflow(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	record, err := s.workspaces.updateWithMeta(r.PathValue("id"), mut.name, mut.description, mut.tags, mut.tree, revision)
+	if !s.agentWorkspaceAllowed(r.Context(), mut.tree) {
+		writeAgentError(w, http.StatusForbidden, "realm_forbidden", "workflow contains a session in an unauthorized realm")
+		return
+	}
+	allow := func(existing WorkspaceRecord) bool {
+		return s.agentWorkspaceAllowed(r.Context(), existing.Tree)
+	}
+	record, err := s.workspaces.updateWithMetaAuthorized(r.PathValue("id"), mut.name, mut.description, mut.tags, mut.tree, revision, allow)
 	if err != nil {
-		writeWorkspaceError(w, err, record)
+		s.writeAgentWorkspaceError(w, r, err, record)
 		return
 	}
 	writeWorkspace(w, http.StatusOK, record)
@@ -492,9 +559,12 @@ func (s *Server) agentDeleteWorkflow(w http.ResponseWriter, r *http.Request) {
 	if !s.workspaceStoreReady(w) {
 		return
 	}
-	record, err := s.workspaces.delete(r.PathValue("id"), revision)
+	allow := func(existing WorkspaceRecord) bool {
+		return s.agentWorkspaceAllowed(r.Context(), existing.Tree)
+	}
+	record, err := s.workspaces.deleteAuthorized(r.PathValue("id"), revision, allow)
 	if err != nil {
-		writeWorkspaceError(w, err, record)
+		s.writeAgentWorkspaceError(w, r, err, record)
 		return
 	}
 	w.Header().Set("Cache-Control", "no-store")
@@ -519,7 +589,7 @@ func (s *Server) resolveAgentSessionByIDOrName(ctx context.Context, realmName, s
 			break
 		}
 	}
-	if !found {
+	if !found || !s.agentRealmAllowed(ctx, realm) {
 		return resolvedAgentSession{}, http.StatusNotFound, "realm_not_found"
 	}
 	if serverLabel == "" || sessionName == "" {
@@ -1048,7 +1118,8 @@ func (s *Server) agentUpdateSessionMetadata(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	realmName, serverLabel, sessionName := r.PathValue("realm"), r.PathValue("server"), r.PathValue("name")
-	if !s.hasRealm(realmName) {
+	realmCfg, ok := s.findRealmConfig(realmName)
+	if !ok || !s.agentRealmAllowed(r.Context(), realmCfg) {
 		writeAgentError(w, http.StatusNotFound, "realm_not_found", "")
 		return
 	}
@@ -1119,7 +1190,11 @@ func (s *Server) agentCreateSession(w http.ResponseWriter, r *http.Request) {
 			break
 		}
 	}
-	if !found || req.Server == "" || req.Name == "" {
+	if !found || !s.agentRealmAllowed(r.Context(), realm) {
+		writeAgentError(w, http.StatusNotFound, "realm_not_found", "")
+		return
+	}
+	if req.Server == "" || req.Name == "" {
 		writeAgentError(w, http.StatusBadRequest, "invalid_request", "realm, server, and name are required")
 		return
 	}

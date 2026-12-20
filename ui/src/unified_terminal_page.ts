@@ -20,8 +20,10 @@ import "./chrome_controls.css";
 import "./terminal_menu.css";
 import "./scrollback_control.css";
 import { AgentsMenu, type AgentsMenuSummary } from "./agents_menu";
+import type { AgentInsertTarget } from "./agent_row";
 import type { AgentGroupOrderSource } from "./agent_groups";
 import { readAgentPreferences } from "./agent_preferences";
+import type { AgentRegistryRecord } from "./agent_registry_client";
 import type { WorkspaceRecord } from "./workspace_api";
 import { createScrollbackControl, readScrollbackRows, readTerminalScrollbackRows, saveTerminalScrollbackRows, terminalScrollbackOverride, type ScrollbackRows } from "./scrollback_preferences";
 import { clampTerminalFontPx, overrideForTerminalFontFit, readTerminalFontOverride, resolveTerminalFontMode, resolvedTerminalFontEqual, saveTerminalFontOverride, terminalFontOverrideDiffersFromDefault, terminalFontScope, type ResolvedTerminalFont, type TerminalFontFit, type TerminalFontOverride } from "./terminal_font_preferences";
@@ -1487,14 +1489,34 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
           onSelectSession: (session) => {
             void this.selectSession(session);
           },
-          onInsertRef: (text) => {
+          onInsertRef: (text: string, _session?: DashboardSession, expectedScope?: string) => {
+            const currentScope = this.currentInsertTarget()?.scope;
+            if (!expectedScope || !currentScope || expectedScope !== currentScope) return false;
             const res = this.stageComposerText(text, {
               focus: true,
               beforeFocus: () => { this.agentsMenu?.close(false); },
             });
             return res === "staged_durable" || res === "staged_ephemeral";
           },
-          canInsertRef: () => !this.closed && Boolean(this.composer),
+          canInsertRef: () => Boolean(this.currentInsertTarget()),
+          getDestinationRealm: () => this.currentPaneRealm(),
+          getInsertTarget: () => this.currentInsertTarget(),
+          onActivatePastTerminal: (record: AgentRegistryRecord) => {
+            const last = record.terminals[0];
+            if (!last || !last.alive) return;
+            const session = (this.sessionInventory?.sessions ?? []).find(
+              (s) => s.realm === last.realm && s.server === last.server && s.name === last.name,
+            );
+            if (!session) return;
+            const currentScope = this.options.sessionSwitch?.currentDraftScope() ?? null;
+            if (session.draftScope === currentScope) return;
+            if (session.unified?.state === "open" || session.unified?.state === "adoptable") {
+              void this.selectSession(session);
+            }
+          },
+          onOpenAllAgents: () => {
+            window.location.assign("/#section=agents");
+          },
           onBeforeOpen: () => {
             this.claimPopover("none");
             if (!this.agentsWorkspacesLoaded && switchOpts.loadWorkspaces) {
@@ -7038,6 +7060,17 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     return scopeRealm ?? this.paneRealm;
   }
 
+  private currentInsertTarget(): AgentInsertTarget | undefined {
+    if (this.closed || !this.composer) return undefined;
+    const realm = this.currentPaneRealm();
+    if (!realm) return undefined;
+    const scope = this.options.sessionSwitch?.currentDraftScope()
+      ?? this.sessionDraftScope
+      ?? `op:${this.endpointOperation}`;
+    const source = this.prepared?.source;
+    return Object.freeze({ realm, ...(source ? { source } : {}), scope });
+  }
+
   private linkResolveOptions(): LinkResolveOptions | undefined {
     const realm = this.currentPaneRealm();
     const hasBuiltIn = Boolean(realm && this.fileBrowserRealms.includes(realm));
@@ -8559,7 +8592,16 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       ...(callbacks.workspaceNamesForSession ? { workspaceNamesForSession: callbacks.workspaceNamesForSession } : {}),
       ...(callbacks.activeWorkspaceLabel ? { activeWorkspaceLabel: callbacks.activeWorkspaceLabel } : {}),
       ...(this.agentGroupOrderCb ? { agentGroupOrder: this.agentGroupOrderCb } : {}),
-      insertReference: (text: string) => {
+      getDestinationRealm: () => this.currentPaneRealm(),
+      getInsertTarget: () => this.currentInsertTarget(),
+      onOpenAllAgents: () => {
+        this.setIdentityDetails(false);
+        if (callbacks.onOpenAllAgents) callbacks.onOpenAllAgents();
+        else window.location.assign("/#section=agents");
+      },
+      insertReference: (text: string, _session?: DashboardSession, expectedScope?: string) => {
+        const currentScope = this.currentInsertTarget()?.scope;
+        if (!expectedScope || !currentScope || expectedScope !== currentScope) return false;
         const res = this.stageComposerText(text, {
           focus: true,
           beforeFocus: () => { this.setIdentityDetails(false); },

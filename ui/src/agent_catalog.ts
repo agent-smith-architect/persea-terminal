@@ -14,6 +14,11 @@ export type SessionAgentOccupant = Readonly<{
   launchCwd?: string;
   title?: string;
   reportedAt?: number;
+  handle?: string;
+  alias?: string;
+  firstSeenAt?: number;
+  lastActiveAt?: number;
+  revision?: number;
 }>;
 
 export type AgentProviderDescriptor = Readonly<{
@@ -26,7 +31,7 @@ export type AgentProviderDescriptor = Readonly<{
 
 export const BUILTIN_AGENT_PROVIDERS: readonly AgentProviderDescriptor[] = Object.freeze([
   Object.freeze({ kind: "antigravity", label: "Antigravity", monogram: "AG", accent: "ag", builtIn: true }),
-  Object.freeze({ kind: "claude", label: "Claude Code", monogram: "CL", accent: "cl", builtIn: true }),
+  Object.freeze({ kind: "claude", label: "Claude Code", monogram: "CC", accent: "cc", builtIn: true }),
   Object.freeze({ kind: "codex", label: "Codex", monogram: "CX", accent: "cx", builtIn: true }),
   Object.freeze({ kind: "cursor", label: "Cursor", monogram: "CR", accent: "cr", builtIn: true }),
   Object.freeze({ kind: "grok-build", label: "Grok Build", monogram: "GB", accent: "gb", builtIn: true }),
@@ -51,6 +56,11 @@ const PROVIDER_ALIASES = new Map<string, string>([
 
 const AGENT_KIND_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 const AGENT_ID_RE = /^[\x21-\x7e]{1,128}$/;
+const AGENT_HANDLE_RE = /^ag_[a-z2-7]{8}$/;
+
+export function validAgentHandle(raw: unknown): raw is string {
+  return typeof raw === "string" && AGENT_HANDLE_RE.test(raw);
+}
 // Transient "working" claims decay to "Present" after 15 minutes of silence
 // (both hook silence and terminal output silence). "attention" NEVER decays so
 // a waiting permission prompt stays prominently surfaced until resolved.
@@ -100,6 +110,69 @@ export function formatRelativeAge(unixSeconds: number | undefined, nowMs = Date.
   if (delta < 3600) return `${Math.floor(delta / 60)}m ago`;
   if (delta < 86_400) return `${Math.floor(delta / 3600)}h ago`;
   return `${Math.floor(delta / 86_400)}d ago`;
+}
+
+/**
+ * Formats a compact, locale-aware timestamp for agent cards and details:
+ * <45s "now", <60m "12m ago", <24h "3h ago", <7d "Tue 14:05", older "Dec 3"
+ * (or "Dec 3, 2025" in a different calendar year).
+ */
+export function formatAgentTime(unixSeconds: number | undefined, nowMs = Date.now()): string {
+  if (!unixSeconds || !Number.isFinite(unixSeconds) || unixSeconds <= 0) return "";
+  const tsMs = Math.floor(unixSeconds) * 1000;
+  const deltaSec = Math.max(0, Math.floor((nowMs - tsMs) / 1000));
+  if (deltaSec < 45) return "now";
+  if (deltaSec < 3600) return `${Math.floor(deltaSec / 60)}m ago`;
+  if (deltaSec < 86_400) return `${Math.floor(deltaSec / 3600)}h ago`;
+  const date = new Date(tsMs);
+  const nowDate = new Date(nowMs);
+  if (deltaSec < 7 * 86_400) {
+    try {
+      return new Intl.DateTimeFormat(undefined, { weekday: "short", hour: "2-digit", minute: "2-digit", hour12: false }).format(date);
+    } catch {
+      return `${Math.floor(deltaSec / 86_400)}d ago`;
+    }
+  }
+  const sameYear = date.getFullYear() === nowDate.getFullYear();
+  try {
+    return new Intl.DateTimeFormat(
+      undefined,
+      sameYear ? { month: "short", day: "numeric" } : { month: "short", day: "numeric", year: "numeric" },
+    ).format(date);
+  } catch {
+    return date.toISOString().slice(0, 10);
+  }
+}
+
+export function formatAgentDateTimeTooltip(unixSeconds: number | undefined): string {
+  if (!unixSeconds || !Number.isFinite(unixSeconds) || unixSeconds <= 0) return "";
+  const date = new Date(Math.floor(unixSeconds) * 1000);
+  try {
+    return new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" }).format(date);
+  } catch {
+    return date.toISOString();
+  }
+}
+
+/**
+ * Canonical agent display title precedence:
+ * 1. User-editable agent alias
+ * 2. Provider-reported title
+ * 3. "<Provider> in <terminal>" fallback (never bare tmux name alone when terminal pill shows it).
+ */
+export function agentDisplayTitle(opts: Readonly<{
+  alias?: string;
+  title?: string;
+  providerKind: string;
+  terminalName?: string;
+}>): string {
+  const alias = opts.alias?.trim();
+  if (alias) return alias;
+  const title = opts.title?.trim();
+  if (title) return title;
+  const provider = agentProviderDescriptor(opts.providerKind).label;
+  const term = opts.terminalName?.trim();
+  return term ? `${provider} in ${term}` : provider;
 }
 
 export type AgentStatePresentation = Readonly<{
@@ -176,6 +249,26 @@ export function parseAgentOccupant(value: unknown): SessionAgentOccupant | undef
   if (typeof v.reported_at === "number" && Number.isSafeInteger(v.reported_at) && v.reported_at > 0) {
     reportedAt = v.reported_at;
   }
+  let handle: string | undefined;
+  if (validAgentHandle(v.handle)) {
+    handle = v.handle;
+  }
+  let alias: string | undefined;
+  if (typeof v.alias === "string" && v.alias.length > 0 && v.alias.length <= 160) {
+    alias = v.alias;
+  }
+  let firstSeenAt: number | undefined;
+  if (typeof v.first_seen_at === "number" && Number.isSafeInteger(v.first_seen_at) && v.first_seen_at > 0) {
+    firstSeenAt = v.first_seen_at;
+  }
+  let lastActiveAt: number | undefined;
+  if (typeof v.last_active_at === "number" && Number.isSafeInteger(v.last_active_at) && v.last_active_at > 0) {
+    lastActiveAt = v.last_active_at;
+  }
+  let revision: number | undefined;
+  if (typeof v.revision === "number" && Number.isSafeInteger(v.revision) && v.revision > 0) {
+    revision = v.revision;
+  }
   return Object.freeze({
     kind,
     ...(rawWire !== kind ? { wireKind: rawWire } : {}),
@@ -186,6 +279,11 @@ export function parseAgentOccupant(value: unknown): SessionAgentOccupant | undef
     ...(launchCwd ? { launchCwd } : {}),
     ...(title ? { title } : {}),
     ...(reportedAt ? { reportedAt } : {}),
+    ...(handle ? { handle } : {}),
+    ...(alias ? { alias } : {}),
+    ...(firstSeenAt ? { firstSeenAt } : {}),
+    ...(lastActiveAt ? { lastActiveAt } : {}),
+    ...(revision ? { revision } : {}),
   });
 }
 
@@ -272,55 +370,120 @@ export function encodePerseaSessionRef(session: Pick<AgentReferableSession, "dra
 }
 
 /**
- * Formats a concise, self-describing plain-text reference suitable for staging
- * in the Composer. Executable commands use ONLY the strict, shell-safe
- * incarnation-pinned `persea:v1:...` token (never raw tmux session names).
+ * Formats a concise, human-readable fallback reference with ZERO base64 blobs.
+ * Registered conversations emit compact short-handle commands (`ag_...`);
+ * unregistered/detected occupants emit a clean informational summary only.
  */
 export function formatAgentHandoffBlock(
   session: AgentReferableSession,
   workspaces: readonly string[] = [],
 ): string {
+  const termName = sanitizeHandoffLine(session.name);
+  const termAlias = session.aliases[0]?.displayAlias ? sanitizeHandoffLine(session.aliases[0].displayAlias) : "";
+  const termLabel = termAlias && termAlias !== termName ? `${termAlias} (${termName})` : termName;
+
+  if (session.agent?.handle && validAgentHandle(session.agent.handle)) {
+    const provider = agentProviderDescriptor(session.agent.kind);
+    const roleText = agentRoleLabel(session.agent.role);
+    const provPart = roleText ? `${provider.label} ${roleText.toLowerCase()}` : provider.label;
+    const displayName = session.agent.alias || session.agent.title;
+    const stateInfo = presentAgentState(session.agent, Date.now(), session.outputActivity);
+    const parts = [
+      `Persea agent ${session.agent.handle}`,
+      provPart,
+      displayName ? `"${sanitizeHandoffLine(displayName)}"` : "",
+      stateInfo.label,
+      termLabel,
+    ].filter(Boolean);
+    return [
+      parts.join(" · "),
+      `persea-terminal agent describe ${session.agent.handle} --json`,
+      `persea-terminal agent read ${session.agent.handle} --lines 80`,
+    ].join("\n");
+  }
+
   const lines: string[] = [];
-  const aliasPart = session.aliases[0]?.displayAlias
-    ? ` (${sanitizeHandoffLine(session.aliases[0].displayAlias)})`
-    : "";
-  lines.push(session.agent ? "Persea agent session reference" : "Persea terminal session reference");
-  lines.push(`Terminal: ${sanitizeHandoffLine(`${session.realm}/${session.server}/${session.name}`)}${aliasPart}`);
   if (session.agent) {
     const provider = agentProviderDescriptor(session.agent.kind);
     const roleText = agentRoleLabel(session.agent.role);
-    const idPart = session.agent.id ? ` · ${session.agent.id}` : " (ID unknown)";
-    const rolePart = roleText ? ` [${roleText}]` : "";
-    lines.push(`Agent: ${provider.label}${rolePart}${idPart}`);
-    if (session.agent.title) lines.push(`Title: ${sanitizeHandoffLine(session.agent.title)}`);
+    const provPart = roleText ? `${provider.label} [${roleText}]` : provider.label;
+    const idPart = session.agent.id ? ` · ${session.agent.id}` : " (ID unavailable)";
+    lines.push(`Persea agent · ${provPart}${idPart} · ${termLabel}`);
+  } else {
+    lines.push(`Persea terminal · ${sanitizeHandoffLine(`${session.realm}/${session.server}/${session.name}`)}${termAlias ? ` (${termAlias})` : ""}`);
   }
   const projectDir = session.agent?.launchCwd || session.panePath;
   if (projectDir) lines.push(`Project: ${sanitizeHandoffLine(projectDir)}`);
-  if (session.agent?.launchCwd && session.panePath && session.panePath !== session.agent.launchCwd) {
-    lines.push(`Pane CWD: ${sanitizeHandoffLine(session.panePath)}`);
-  }
   if (workspaces.length > 0) lines.push(`Workspaces: ${workspaces.map(sanitizeHandoffLine).join(", ")}`);
-  if (session.note) lines.push(`Note: ${sanitizeHandoffLine(session.note)}`);
-  const ref = encodePerseaSessionRef(session);
-  if (ref) {
-    lines.push(`Lookup: persea-terminal agent describe ${ref} --json`);
-    lines.push(`Read output: persea-terminal agent read ${ref} --lines 80`);
-  }
   return lines.join("\n");
 }
 
 /**
- * Generates an on-demand structured JSON descriptor for Copy JSON without
- * maintaining persistent per-session JSON files on disk.
+ * Generates an on-demand structured JSON descriptor for Copy JSON fallback.
+ * - For registered live agents (valid `ag_` handle + `agent.id`), emits the
+ *   canonical `persea.agent-session/v1` shape matching server materialization
+ *   and `buildAgentRecordDescriptorJSON`.
+ * - For plain terminals or unregistered/process-detected sessions, emits the
+ *   distinct `persea.terminal-snapshot/v1` schema so consumers never see two
+ *   incompatible formats sharing one schema identifier.
  */
 export function buildAgentDescriptorJSON(
   session: AgentReferableSession,
   workspaces: readonly string[] = [],
   nowMs = Date.now(),
 ): string {
-  const ref = encodePerseaSessionRef(session);
+  const handle = session.agent?.handle && validAgentHandle(session.agent.handle) ? session.agent.handle : undefined;
+  const nowIso = new Date(nowMs).toISOString();
+  const nowSec = Math.floor(nowMs / 1000);
+  if (handle && session.agent && session.agent.id) {
+    const prov = agentProviderDescriptor(session.agent.kind);
+    const firstSec = session.agent.firstSeenAt ?? nowSec;
+    const lastSec = session.agent.lastActiveAt ?? session.agent.reportedAt ?? nowSec;
+    const term = {
+      realm: session.realm,
+      server: session.server,
+      name: session.name,
+      ...(session.aliases[0]?.displayAlias ? { alias: session.aliases[0].displayAlias } : {}),
+      visits: 1,
+      first_seen_at: firstSec,
+      last_seen_at: lastSec,
+      alive: true,
+    };
+    const descriptor: Record<string, unknown> = {
+      schema: "persea.agent-session/v1",
+      generated_at: nowIso,
+      handle,
+      realm: session.realm,
+      provider: {
+        kind: prov.kind,
+        label: prov.label,
+        monogram: prov.monogram,
+      },
+      agent_id: session.agent.id,
+      ...(session.agent.role ? { role: session.agent.role } : {}),
+      ...(session.agent.alias ? { alias: session.agent.alias } : {}),
+      ...(session.agent.title ? { title: session.agent.title } : {}),
+      ...(session.agent.launchCwd ? { launch_cwd: session.agent.launchCwd } : {}),
+      status: "live",
+      live_state: session.agent.state,
+      first_seen_at: new Date(firstSec * 1000).toISOString(),
+      last_active_at: new Date(lastSec * 1000).toISOString(),
+      current_terminals: [term],
+      last_terminal: term,
+      terminals: [term],
+      current_workspaces: [],
+      workspaces: [],
+      visit_count: 1,
+      visits: [],
+      commands: {
+        describe: `persea-terminal agent describe ${handle} --json`,
+        read: `persea-terminal agent read ${handle} --lines 80`,
+      },
+    };
+    return JSON.stringify(descriptor, null, 2);
+  }
   const descriptor: Record<string, unknown> = {
-    version: 1,
+    schema: "persea.terminal-snapshot/v1",
     terminal: {
       realm: session.realm,
       server: session.server,
@@ -334,6 +497,11 @@ export function buildAgentDescriptorJSON(
     },
     ...(session.agent
       ? {
+        provider: {
+          kind: session.agent.kind,
+          label: agentProviderDescriptor(session.agent.kind).label,
+          monogram: agentProviderDescriptor(session.agent.kind).monogram,
+        },
         agent: {
           kind: session.agent.kind,
           label: agentProviderDescriptor(session.agent.kind).label,
@@ -341,21 +509,16 @@ export function buildAgentDescriptorJSON(
           role: session.agent.role ?? "primary",
           presence: session.agent.presence,
           state: session.agent.state,
+          ...(session.agent.alias ? { alias: session.agent.alias } : {}),
           ...(session.agent.launchCwd ? { launch_cwd: session.agent.launchCwd } : {}),
           ...(session.agent.title ? { title: session.agent.title } : {}),
-          ...(session.agent.reportedAt ? { reported_at: session.agent.reportedAt } : {}),
+          ...(session.agent.firstSeenAt ? { first_seen_at: new Date(session.agent.firstSeenAt * 1000).toISOString() } : {}),
+          ...(session.agent.lastActiveAt ? { last_active_at: new Date(session.agent.lastActiveAt * 1000).toISOString() } : {}),
         },
       }
       : {}),
     workspaces: [...workspaces],
-    ...(ref
-      ? {
-        reference: ref,
-        describe_command: `persea-terminal agent describe ${ref} --json`,
-        snapshot_command: `persea-terminal agent read ${ref} --lines 80`,
-      }
-      : {}),
-    observed_at: new Date(nowMs).toISOString(),
+    generated_at: nowIso,
   };
   return JSON.stringify(descriptor, null, 2);
 }
@@ -382,9 +545,12 @@ export function formatAgentTooltip(
       state.ageLabel ? `(${state.ageLabel})` : "",
     ].filter(Boolean).join(" ");
     parts.push(headline);
+    if (session.agent.handle) parts.push(`Handle: ${session.agent.handle}`);
+    if (session.agent.alias) parts.push(`Alias: ${session.agent.alias}`);
     if (session.agent.id) parts.push(`ID: ${session.agent.id}`);
     else parts.push("ID: unknown (detected from foreground command)");
-    if (session.agent.title) parts.push(`Title: ${session.agent.title}`);
+    if (session.agent.title && session.agent.title !== session.agent.alias) parts.push(`Title: ${session.agent.title}`);
+    if (session.agent.firstSeenAt) parts.push(`Started: ${formatAgentDateTimeTooltip(session.agent.firstSeenAt)}`);
     if (session.agent.launchCwd) parts.push(`Launch dir: ${session.agent.launchCwd}`);
   }
   if (session.panePath && session.panePath !== session.agent?.launchCwd) {
@@ -423,6 +589,8 @@ export function sessionMatchesAgentSearch(
       session.agent.state,
     );
     if (session.agent.id) haystacks.push(session.agent.id);
+    if (session.agent.handle) haystacks.push(session.agent.handle);
+    if (session.agent.alias) haystacks.push(session.agent.alias);
     if (session.agent.role) haystacks.push(session.agent.role, agentRoleLabel(session.agent.role));
     if (session.agent.launchCwd) haystacks.push(session.agent.launchCwd);
     if (session.agent.title) haystacks.push(session.agent.title);

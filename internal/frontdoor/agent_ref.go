@@ -16,25 +16,19 @@ func bindAgentOccupant(a *proto.AgentOccupant) *proto.AgentOccupant {
 	if a == nil || !a.Valid() {
 		return nil
 	}
-	return a.Clone()
+	cp := a.Clone()
+	// Clear front-door-only registry summary fields so a broker can never supply
+	// handle, alias, timestamps, or revision.
+	cp.Handle = ""
+	cp.Alias = ""
+	cp.FirstSeenAt = 0
+	cp.LastActiveAt = 0
+	cp.Revision = 0
+	return cp
 }
 
 func canonicalAgentFilterKind(raw string) string {
-	s := strings.ToLower(strings.TrimSpace(raw))
-	switch s {
-	case "agy":
-		return "antigravity"
-	case "claude-code", "claudecode":
-		return "claude"
-	case "openai-codex":
-		return "codex"
-	case "cursor-agent":
-		return "cursor"
-	case "grokbuild":
-		return "grok-build"
-	default:
-		return s
-	}
+	return proto.CanonicalAgentKind(raw)
 }
 
 func encodeSessionReference(authority proto.Authority, name string, agent *proto.AgentOccupant) string {
@@ -138,13 +132,17 @@ func (s *Server) agentDescribe(w http.ResponseWriter, r *http.Request) {
 		writeAgentError(w, http.StatusBadRequest, "missing_ref", "ref query parameter is required")
 		return
 	}
+	if proto.HasReservedAgentHandlePrefix(rawRef) {
+		s.agentDescribeHandle(w, r, rawRef)
+		return
+	}
 	ref, err := proto.DecodeAgentSessionRef(rawRef)
 	if err != nil {
 		writeAgentError(w, http.StatusBadRequest, "invalid_ref", err.Error())
 		return
 	}
 	realm, ok := s.findRealmConfig(ref.Authority.Realm)
-	if !ok || ref.Authority.UID != realm.BrokerUID {
+	if !ok || ref.Authority.UID != realm.BrokerUID || !s.agentRealmAllowed(r.Context(), realm) {
 		writeAgentError(w, http.StatusNotFound, "realm_not_found", "")
 		return
 	}
@@ -286,19 +284,14 @@ func (s *Server) agentDescribe(w http.ResponseWriter, r *http.Request) {
 func (s *Server) agentRefSnapshot(w http.ResponseWriter, r *http.Request) {
 	query := r.URL.Query()
 	for k, vals := range query {
-		if (k != "ref" && k != "lines" && k != "format") || len(vals) != 1 {
-			writeAgentError(w, http.StatusBadRequest, "invalid_request", "supported query parameters are ref, lines, and format")
+		if (k != "ref" && k != "lines" && k != "format" && k != "visit") || len(vals) != 1 {
+			writeAgentError(w, http.StatusBadRequest, "invalid_request", "supported query parameters are ref, visit, lines, and format")
 			return
 		}
 	}
 	rawRef := strings.TrimSpace(query.Get("ref"))
 	if rawRef == "" {
 		writeAgentError(w, http.StatusBadRequest, "missing_ref", "ref query parameter is required")
-		return
-	}
-	ref, err := proto.DecodeAgentSessionRef(rawRef)
-	if err != nil {
-		writeAgentError(w, http.StatusBadRequest, "invalid_ref", err.Error())
 		return
 	}
 	lines := agentDefaultSnapLines
@@ -318,8 +311,26 @@ func (s *Server) agentRefSnapshot(w http.ResponseWriter, r *http.Request) {
 		writeAgentError(w, http.StatusBadRequest, "invalid_format", "format must be plain or ansi")
 		return
 	}
+	var visitNum uint32
+	if rawVisit := strings.TrimSpace(query.Get("visit")); rawVisit != "" {
+		v, err := strconv.ParseUint(rawVisit, 10, 32)
+		if err != nil || v == 0 {
+			writeAgentError(w, http.StatusBadRequest, "invalid_visit", "visit must be a positive integer")
+			return
+		}
+		visitNum = uint32(v)
+	}
+	if proto.HasReservedAgentHandlePrefix(rawRef) {
+		s.agentSnapshotHandle(w, r, rawRef, visitNum, lines, format)
+		return
+	}
+	ref, err := proto.DecodeAgentSessionRef(rawRef)
+	if err != nil {
+		writeAgentError(w, http.StatusBadRequest, "invalid_ref", err.Error())
+		return
+	}
 	realm, ok := s.findRealmConfig(ref.Authority.Realm)
-	if !ok || ref.Authority.UID != realm.BrokerUID {
+	if !ok || ref.Authority.UID != realm.BrokerUID || !s.agentRealmAllowed(r.Context(), realm) {
 		writeAgentError(w, http.StatusNotFound, "realm_not_found", "")
 		return
 	}
@@ -340,13 +351,52 @@ func (s *Server) agentRefSnapshot(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	meta, data, bounded, err := s.fetchSessionSnapshotCtx(r.Context(), ss.Authority, lines)
-	if err != nil {
-		if meta.Code == "stale_target" {
-			writeAgentError(w, http.StatusGone, "stale_target", "")
+	var meta proto.Control
+	var data []byte
+	var bounded bool
+	if ref.AgentKind != "" || ref.AgentID != "" {
+		paneID, markerGen := "", ""
+		if ss.AgentWitness != nil && ss.AgentWitness.Valid() {
+			paneID = ss.AgentWitness.PaneID
+			markerGen = ss.AgentWitness.MarkerGen
+		}
+		expectKind := ref.AgentKind
+		if expectKind == "" && liveAgent != nil {
+			expectKind = liveAgent.Kind
+		}
+		expectID := ref.AgentID
+		if expectID == "" && liveAgent != nil {
+			expectID = liveAgent.ID
+		}
+		if !proto.ValidAgentPaneID(paneID) || !proto.ValidAgentGen(markerGen) || !proto.ValidAgentKind(expectKind) || !proto.ValidAgentID(expectID) {
+			writeAgentError(w, http.StatusServiceUnavailable, "evidence_incomplete", "corroborated pane and marker generation witness required for conversation-guarded snapshots")
 			return
 		}
-		writeAgentError(w, http.StatusBadGateway, "snapshot_failed", "")
+		meta, data, bounded, err = s.fetchGuardedAgentSnapshotCtx(
+			r.Context(),
+			ss.Authority,
+			paneID,
+			markerGen,
+			expectKind,
+			expectID,
+			lines,
+		)
+	} else {
+		meta, data, bounded, err = s.fetchSessionSnapshotCtx(r.Context(), ss.Authority, lines)
+	}
+	if err != nil {
+		switch meta.Code {
+		case "stale_target":
+			writeAgentError(w, http.StatusGone, "stale_target", "")
+		case "conversation_changed":
+			writeAgentError(w, http.StatusConflict, "conversation_changed", "the referenced conversation no longer occupies this terminal pane")
+		case "evidence_incomplete":
+			writeAgentError(w, http.StatusServiceUnavailable, "evidence_incomplete", "")
+		case "agent_snapshot_unsupported":
+			writeAgentError(w, http.StatusServiceUnavailable, "agent_snapshot_unsupported", "broker upgrade required for guarded agent snapshots")
+		default:
+			writeAgentError(w, http.StatusBadGateway, "snapshot_failed", "")
+		}
 		return
 	}
 	text := string(data)

@@ -239,6 +239,9 @@ func (c *agentClient) resolveTarget(ctx context.Context, raw string) (sessionTar
 	if len(parts) == 3 && parts[0] != "" && parts[1] != "" && parts[2] != "" {
 		return sessionTarget{realm: parts[0], server: parts[1], name: parts[2]}, nil
 	}
+	if proto.HasReservedAgentHandlePrefix(raw) {
+		return sessionTarget{}, fmt.Errorf("%q uses the reserved agent handle prefix (%s); use `agent describe`/`agent read` or pass explicit realm/server/name for a terminal", raw, proto.AgentHandlePrefix)
+	}
 	status, body, err := c.do(ctx, http.MethodGet, "/api/agent/v1/overview", nil, nil)
 	if err != nil {
 		return sessionTarget{}, err
@@ -370,7 +373,7 @@ func runAgentCommand(args []string, stdout, stderr io.Writer) error {
 	}
 	rest := global.Args()
 	if len(rest) == 0 {
-		return errors.New("usage: persea-terminal agent [--socket path | --url https://...] [--json] <overview|find|describe|mark|read|wait|send|note|workflows|create|clipboard> [flags]")
+		return errors.New("usage: persea-terminal agent [--socket path | --url https://...] [--json] <overview|find|sessions|describe|annotate|mark|read|wait|send|note|workflows|create|clipboard> [flags]")
 	}
 	sub := rest[0]
 	subArgs := rest[1:]
@@ -524,6 +527,178 @@ func runAgentCommand(args []string, stdout, stderr io.Writer) error {
 		}
 		return nil
 
+	case "sessions":
+		fs := flag.NewFlagSet("sessions", flag.ContinueOnError)
+		fs.SetOutput(stderr)
+		statusFilter := fs.String("status", "all", "filter status: live, past, or all")
+		kindFilter := fs.String("kind", "", "filter by provider slug")
+		terminalFilter := fs.String("terminal", "", "filter by terminal name or realm/server/name")
+		wsFilter := fs.String("workspace", "", "filter by workspace ID or name")
+		sinceFilter := fs.String("since", "", "filter by recent duration (e.g. 24h, 7d, 30d)")
+		qFilter := fs.String("q", "", "substring search query")
+		cursor := fs.String("cursor", "", "pagination cursor from previous next_cursor")
+		limit := fs.Int("limit", 50, "maximum items (1..100)")
+		subJSON := fs.Bool("json", *jsonOut, "output raw JSON")
+		pos, err := parseInterspersedFlags(fs, subArgs)
+		if err != nil {
+			return err
+		}
+		if len(pos) > 0 && *qFilter == "" {
+			*qFilter = strings.Join(pos, " ")
+		}
+		params := url.Values{}
+		if *statusFilter != "" {
+			params.Set("status", *statusFilter)
+		}
+		if *kindFilter != "" {
+			params.Set("kind", *kindFilter)
+		}
+		if *terminalFilter != "" {
+			params.Set("terminal", *terminalFilter)
+		}
+		if *wsFilter != "" {
+			params.Set("workspace", *wsFilter)
+		}
+		if *sinceFilter != "" {
+			params.Set("since", *sinceFilter)
+		}
+		if *qFilter != "" {
+			params.Set("q", *qFilter)
+		}
+		if *cursor != "" {
+			params.Set("cursor", *cursor)
+		}
+		if *limit > 0 {
+			params.Set("limit", fmt.Sprintf("%d", *limit))
+		}
+		path := "/api/agent/v1/agent-sessions"
+		if enc := params.Encode(); enc != "" {
+			path += "?" + enc
+		}
+		status, body, err := client.do(ctx, http.MethodGet, path, nil, nil)
+		if err != nil {
+			return err
+		}
+		if status != http.StatusOK {
+			return fmt.Errorf("sessions failed (HTTP %d): %s", status, strings.TrimSpace(string(body)))
+		}
+		if *subJSON {
+			_, _ = stdout.Write(body)
+			return nil
+		}
+		var listing struct {
+			Items []struct {
+				Handle      string `json:"handle"`
+				Status      string `json:"status"`
+				Alias       string `json:"alias"`
+				Title       string `json:"title"`
+				Description string `json:"description"`
+				Provider    struct {
+					Label    string `json:"label"`
+					Monogram string `json:"monogram"`
+				} `json:"provider"`
+				Terminals []struct {
+					Name  string `json:"name"`
+					Alias string `json:"alias"`
+					Alive bool   `json:"alive"`
+				} `json:"terminals"`
+				VisitCount uint32 `json:"visit_count"`
+			} `json:"items"`
+			Counts struct {
+				Live int `json:"live"`
+				Past int `json:"past"`
+			} `json:"counts"`
+			NextCursor string `json:"next_cursor"`
+		}
+		if err := json.Unmarshal(body, &listing); err != nil {
+			return err
+		}
+		fmt.Fprintf(stdout, "Agents (%d live, %d past):\n", listing.Counts.Live, listing.Counts.Past)
+		for _, item := range listing.Items {
+			name := item.Alias
+			if name == "" {
+				name = item.Title
+			}
+			if name == "" {
+				name = item.Provider.Label
+			}
+			term := ""
+			if len(item.Terminals) > 0 {
+				term = item.Terminals[0].Name
+				if item.Terminals[0].Alias != "" {
+					term = item.Terminals[0].Alias + " (" + term + ")"
+				}
+			}
+			fmt.Fprintf(stdout, "  %s  [%s]  %-5s  %s", item.Handle, item.Provider.Monogram, item.Status, name)
+			if term != "" {
+				fmt.Fprintf(stdout, "  @ %s", term)
+			}
+			if item.VisitCount > 1 {
+				fmt.Fprintf(stdout, "  (%d visits)", item.VisitCount)
+			}
+			fmt.Fprintln(stdout)
+			if item.Description != "" {
+				fmt.Fprintf(stdout, "      %s\n", item.Description)
+			}
+		}
+		if listing.NextCursor != "" {
+			fmt.Fprintf(stdout, "Next cursor: %s (pass --cursor %s)\n", listing.NextCursor, listing.NextCursor)
+		}
+		return nil
+
+	case "annotate":
+		fs := flag.NewFlagSet("annotate", flag.ContinueOnError)
+		fs.SetOutput(stderr)
+		var setAlias, setDesc bool
+		var aliasVal, descVal string
+		fs.Func("alias", "set or clear (empty string) custom agent alias", func(v string) error {
+			setAlias = true
+			aliasVal = v
+			return nil
+		})
+		fs.Func("description", "set or clear (empty string) custom agent description", func(v string) error {
+			setDesc = true
+			descVal = v
+			return nil
+		})
+		ifMatch := fs.String("if-match", "", "optional revision precondition")
+		subJSON := fs.Bool("json", *jsonOut, "output raw JSON")
+		pos, err := parseInterspersedFlags(fs, subArgs)
+		if err != nil {
+			return err
+		}
+		if len(pos) != 1 || (!setAlias && !setDesc) {
+			return errors.New("usage: persea-terminal agent annotate <ag_...> [--alias text] [--description text] [--if-match rev] [--json]")
+		}
+		handle := strings.TrimSpace(pos[0])
+		if !proto.ValidAgentHandle(handle) {
+			return fmt.Errorf("invalid agent handle %q", handle)
+		}
+		payload := map[string]any{}
+		if setAlias {
+			payload["alias"] = aliasVal
+		}
+		if setDesc {
+			payload["description"] = descVal
+		}
+		headers := map[string]string{}
+		if *ifMatch != "" {
+			headers["If-Match"] = *ifMatch
+		}
+		status, body, err := client.do(ctx, http.MethodPatch, "/api/agent/v1/agent-sessions/"+url.PathEscape(handle), payload, headers)
+		if err != nil {
+			return err
+		}
+		if status != http.StatusOK {
+			return fmt.Errorf("annotate failed (HTTP %d): %s", status, strings.TrimSpace(string(body)))
+		}
+		if *subJSON {
+			_, _ = stdout.Write(body)
+			return nil
+		}
+		fmt.Fprintf(stdout, "Updated %s\n", handle)
+		return nil
+
 	case "describe":
 		fs := flag.NewFlagSet("describe", flag.ContinueOnError)
 		fs.SetOutput(stderr)
@@ -533,10 +708,14 @@ func runAgentCommand(args []string, stdout, stderr io.Writer) error {
 			return err
 		}
 		if len(pos) != 1 {
-			return errors.New("usage: persea-terminal agent describe <persea:v1:...> [--json]")
+			return errors.New("usage: persea-terminal agent describe <ag_...|persea:v1:...> [--json]")
 		}
 		ref := strings.TrimSpace(pos[0])
-		if _, err := proto.DecodeAgentSessionRef(ref); err != nil {
+		if proto.HasReservedAgentHandlePrefix(ref) {
+			if !proto.ValidAgentHandle(ref) {
+				return fmt.Errorf("invalid agent handle %q", ref)
+			}
+		} else if _, err := proto.DecodeAgentSessionRef(ref); err != nil {
 			return fmt.Errorf("invalid reference: %w", err)
 		}
 		path := "/api/agent/v1/describe?ref=" + url.QueryEscape(ref)
@@ -552,38 +731,78 @@ func runAgentCommand(args []string, stdout, stderr io.Writer) error {
 			return nil
 		}
 		var desc struct {
-			Status            string               `json:"status"`
-			ConversationMatch bool                 `json:"conversation_match"`
-			Terminal          map[string]any       `json:"terminal"`
-			Agent             *proto.AgentOccupant `json:"agent"`
-			Workspaces        []string             `json:"workspaces"`
-			SnapshotCommand   string               `json:"snapshot_command"`
-			ObservedAt        string               `json:"observed_at"`
+			Handle            string  `json:"handle"`
+			Status            string  `json:"status"`
+			Resolution        string  `json:"resolution"`
+			ConversationMatch bool    `json:"conversation_match"`
+			Alias             string  `json:"alias"`
+			Description       string  `json:"description"`
+			Title             string  `json:"title"`
+			FirstSeenAt       string  `json:"first_seen_at"`
+			LastActiveAt      string  `json:"last_active_at"`
+			EndedAt           *string `json:"ended_at"`
+			Provider          *struct {
+				Kind  string `json:"kind"`
+				Label string `json:"label"`
+			} `json:"provider"`
+			AgentID  string         `json:"agent_id"`
+			Terminal map[string]any `json:"terminal"`
+			LastTerm *struct {
+				Realm  string `json:"realm"`
+				Server string `json:"server"`
+				Name   string `json:"name"`
+				Alias  string `json:"alias"`
+				Alive  bool   `json:"alive"`
+			} `json:"last_terminal"`
+			Agent           *proto.AgentOccupant `json:"agent"`
+			Workspaces      json.RawMessage      `json:"workspaces"`
+			SnapshotCommand string               `json:"snapshot_command"`
+			ObservedAt      string               `json:"observed_at"`
 		}
 		if err := json.Unmarshal(body, &desc); err != nil {
 			return err
 		}
-		fmt.Fprintf(stdout, "Status: %s (conversation_match=%v)\n", desc.Status, desc.ConversationMatch)
-		if desc.Terminal != nil {
-			fmt.Fprintf(stdout, "Terminal: %v/%v/%v (%v)\n", desc.Terminal["realm"], desc.Terminal["server"], desc.Terminal["name"], desc.Terminal["session_id"])
-			if alias, _ := desc.Terminal["alias"].(string); alias != "" {
-				fmt.Fprintf(stdout, "Alias: %s\n", alias)
+		if desc.Handle != "" {
+			fmt.Fprintf(stdout, "Handle: %s  Status: %s", desc.Handle, desc.Status)
+			if desc.Resolution != "" {
+				fmt.Fprintf(stdout, " (%s)", desc.Resolution)
 			}
-			if p, _ := desc.Terminal["pane_path"].(string); p != "" {
-				fmt.Fprintf(stdout, "Pane CWD: %s\n", p)
+			fmt.Fprintln(stdout)
+			if desc.Alias != "" {
+				fmt.Fprintf(stdout, "Alias: %s\n", desc.Alias)
 			}
-		}
-		if desc.Agent != nil {
-			fmt.Fprintf(stdout, "Agent: %s (%s) state=%s presence=%s\n", desc.Agent.Kind, desc.Agent.ID, desc.Agent.State, desc.Agent.Presence)
-			if desc.Agent.Role != "" {
-				fmt.Fprintf(stdout, "Agent Role: %s\n", desc.Agent.Role)
+			if desc.Description != "" {
+				fmt.Fprintf(stdout, "Description: %s\n", desc.Description)
 			}
-			if desc.Agent.LaunchCWD != "" {
-				fmt.Fprintf(stdout, "Launch CWD: %s\n", desc.Agent.LaunchCWD)
+			if desc.Provider != nil {
+				fmt.Fprintf(stdout, "Agent: %s (%s)\n", desc.Provider.Label, desc.AgentID)
 			}
-		}
-		if len(desc.Workspaces) > 0 {
-			fmt.Fprintf(stdout, "Workspaces: %s\n", strings.Join(desc.Workspaces, ", "))
+			if desc.FirstSeenAt != "" {
+				fmt.Fprintf(stdout, "Started: %s  Last active: %s\n", desc.FirstSeenAt, desc.LastActiveAt)
+			}
+			if desc.LastTerm != nil {
+				fmt.Fprintf(stdout, "Terminal: %s/%s/%s (alive=%v)\n", desc.LastTerm.Realm, desc.LastTerm.Server, desc.LastTerm.Name, desc.LastTerm.Alive)
+			}
+		} else {
+			fmt.Fprintf(stdout, "Status: %s (conversation_match=%v)\n", desc.Status, desc.ConversationMatch)
+			if desc.Terminal != nil {
+				fmt.Fprintf(stdout, "Terminal: %v/%v/%v (%v)\n", desc.Terminal["realm"], desc.Terminal["server"], desc.Terminal["name"], desc.Terminal["session_id"])
+				if alias, _ := desc.Terminal["alias"].(string); alias != "" {
+					fmt.Fprintf(stdout, "Alias: %s\n", alias)
+				}
+				if p, _ := desc.Terminal["pane_path"].(string); p != "" {
+					fmt.Fprintf(stdout, "Pane CWD: %s\n", p)
+				}
+			}
+			if desc.Agent != nil {
+				fmt.Fprintf(stdout, "Agent: %s (%s) state=%s presence=%s\n", desc.Agent.Kind, desc.Agent.ID, desc.Agent.State, desc.Agent.Presence)
+				if desc.Agent.Role != "" {
+					fmt.Fprintf(stdout, "Agent Role: %s\n", desc.Agent.Role)
+				}
+				if desc.Agent.LaunchCWD != "" {
+					fmt.Fprintf(stdout, "Launch CWD: %s\n", desc.Agent.LaunchCWD)
+				}
+			}
 		}
 		if desc.SnapshotCommand != "" {
 			fmt.Fprintf(stdout, "Read output: %s\n", desc.SnapshotCommand)
@@ -594,6 +813,7 @@ func runAgentCommand(args []string, stdout, stderr io.Writer) error {
 		fs := flag.NewFlagSet("read", flag.ContinueOnError)
 		fs.SetOutput(stderr)
 		lines := fs.Int("lines", 200, "history lines to read")
+		visit := fs.Uint("visit", 0, "optional live visit number when an agent has multiple live visits")
 		ansi := fs.Bool("ansi", false, "preserve ANSI escape sequences")
 		subJSON := fs.Bool("json", *jsonOut, "output raw JSON")
 		pos, err := parseInterspersedFlags(fs, subArgs)
@@ -601,21 +821,29 @@ func runAgentCommand(args []string, stdout, stderr io.Writer) error {
 			return err
 		}
 		if len(pos) != 1 {
-			return errors.New("usage: persea-terminal agent read <target|persea:v1:...> [--lines 200] [--ansi] [--json]")
+			return errors.New("usage: persea-terminal agent read <ag_...|target|persea:v1:...> [--visit N] [--lines 200] [--ansi] [--json]")
 		}
 		format := "plain"
 		if *ansi {
 			format = "ansi"
 		}
+		rawTarget := strings.TrimSpace(pos[0])
 		var path string
-		if strings.HasPrefix(strings.TrimSpace(pos[0]), proto.AgentRefPrefix) {
-			ref := strings.TrimSpace(pos[0])
-			if _, err := proto.DecodeAgentSessionRef(ref); err != nil {
+		if proto.HasReservedAgentHandlePrefix(rawTarget) {
+			if !proto.ValidAgentHandle(rawTarget) {
+				return fmt.Errorf("invalid agent handle %q", rawTarget)
+			}
+			path = fmt.Sprintf("/api/agent/v1/snapshot?ref=%s&lines=%d&format=%s", url.QueryEscape(rawTarget), *lines, format)
+			if *visit > 0 {
+				path += fmt.Sprintf("&visit=%d", *visit)
+			}
+		} else if strings.HasPrefix(rawTarget, proto.AgentRefPrefix) {
+			if _, err := proto.DecodeAgentSessionRef(rawTarget); err != nil {
 				return fmt.Errorf("invalid reference: %w", err)
 			}
-			path = fmt.Sprintf("/api/agent/v1/snapshot?ref=%s&lines=%d&format=%s", url.QueryEscape(ref), *lines, format)
+			path = fmt.Sprintf("/api/agent/v1/snapshot?ref=%s&lines=%d&format=%s", url.QueryEscape(rawTarget), *lines, format)
 		} else {
-			target, err := client.resolveTarget(ctx, pos[0])
+			target, err := client.resolveTarget(ctx, rawTarget)
 			if err != nil {
 				return err
 			}

@@ -99,6 +99,14 @@ func isDeadProcState(state string) bool {
 	return state == "Z" || state == "X" || state == "x"
 }
 
+type markerCorroboration int
+
+const (
+	markerAbsent markerCorroboration = iota
+	markerCorroborated
+	markerUnavailable
+)
+
 // resolveAgentOccupant validates an optional pane-scoped @persea_agent marker
 // against the actual pane ID, live non-zombie process witness, UID, and bounded
 // ancestry to panePID. If no live corroborated marker is present, falls back
@@ -113,16 +121,42 @@ func resolveAgentOccupant(
 	paneCommand string,
 	rawMarker string,
 ) *proto.AgentOccupant {
+	occ, _ := resolveAgentOccupantWithWitness(ctx, inspector, expectedUID, paneID, panePID, paneCommand, rawMarker)
+	return occ
+}
+
+// resolveAgentOccupantWithWitness returns both the public AgentOccupant and
+// the private broker-to-frontdoor AgentWitness (pane ID, marker generation,
+// and corroborated/absent/unavailable evidence classification).
+func resolveAgentOccupantWithWitness(
+	ctx context.Context,
+	inspector agentProcInspector,
+	expectedUID uint32,
+	paneID string,
+	panePID int,
+	paneCommand string,
+	rawMarker string,
+) (*proto.AgentOccupant, *proto.AgentWitness) {
 	if inspector == nil {
 		inspector = linuxAgentProcInspector{}
 	}
+	witness := &proto.AgentWitness{Evidence: proto.AgentWitnessAbsent}
+	if proto.ValidAgentPaneID(paneID) {
+		witness.PaneID = paneID
+	}
+	if !proto.ValidAgentPaneID(paneID) || panePID <= 0 {
+		witness.Evidence = proto.AgentWitnessUnavailable
+	}
 	if rawMarker != "" && proto.ValidAgentPaneID(paneID) && panePID > 0 {
 		if m, ok := proto.DecodeAgentMarker([]byte(rawMarker)); ok && m.Pane == paneID {
-			if corroboratedMarker(ctx, inspector, expectedUID, panePID, m) {
+			switch corroborateMarkerStatus(ctx, inspector, expectedUID, panePID, m) {
+			case markerCorroborated:
 				state := m.State
 				if state == "" {
 					state = proto.AgentStateUnknown
 				}
+				witness.MarkerGen = m.Gen
+				witness.Evidence = proto.AgentWitnessCorroborated
 				return &proto.AgentOccupant{
 					Kind:       m.Kind,
 					ID:         m.ID,
@@ -132,7 +166,9 @@ func resolveAgentOccupant(
 					LaunchCWD:  m.LaunchCWD,
 					Title:      m.Title,
 					ReportedAt: m.ReportedAt,
-				}
+				}, witness
+			case markerUnavailable:
+				witness.Evidence = proto.AgentWitnessUnavailable
 			}
 		}
 	}
@@ -141,9 +177,71 @@ func resolveAgentOccupant(
 			Kind:     kind,
 			State:    proto.AgentStateUnknown,
 			Presence: proto.AgentPresenceDetected,
-		}
+		}, witness
 	}
-	return nil
+	return nil, witness
+}
+
+func isDefinitiveProcAbsence(err error) bool {
+	if err == nil {
+		return false
+	}
+	return errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ESRCH)
+}
+
+func corroborateMarkerStatus(
+	ctx context.Context,
+	inspector agentProcInspector,
+	expectedUID uint32,
+	panePID int,
+	m proto.AgentMarker,
+) markerCorroboration {
+	info, err := inspector.Inspect(ctx, m.PID)
+	if err != nil {
+		if isDefinitiveProcAbsence(err) {
+			return markerAbsent
+		}
+		return markerUnavailable
+	}
+	if isDeadProcState(info.State) || info.StartTime != m.Start || info.UID != expectedUID {
+		return markerAbsent
+	}
+	if m.PID == panePID {
+		return markerCorroborated
+	}
+	cur := info.PPID
+	seen := map[int]bool{m.PID: true}
+	for depth := 0; depth < maxAgentAncestryDepth && cur > 1; depth++ {
+		if cur == panePID {
+			pinfo, err := inspector.Inspect(ctx, panePID)
+			if err != nil {
+				if isDefinitiveProcAbsence(err) {
+					return markerAbsent
+				}
+				return markerUnavailable
+			}
+			if isDeadProcState(pinfo.State) || pinfo.UID != expectedUID {
+				return markerAbsent
+			}
+			return markerCorroborated
+		}
+		if seen[cur] {
+			return markerAbsent
+		}
+		seen[cur] = true
+		parent, err := inspector.Inspect(ctx, cur)
+		if err != nil {
+			if isDefinitiveProcAbsence(err) {
+				return markerAbsent
+			}
+			return markerUnavailable
+		}
+		if isDeadProcState(parent.State) || parent.UID != expectedUID {
+			return markerAbsent
+		}
+		cur = parent.PPID
+	}
+	return markerAbsent
 }
 
 func corroboratedMarker(
@@ -153,31 +251,7 @@ func corroboratedMarker(
 	panePID int,
 	m proto.AgentMarker,
 ) bool {
-	info, err := inspector.Inspect(ctx, m.PID)
-	if err != nil || isDeadProcState(info.State) || info.StartTime != m.Start || info.UID != expectedUID {
-		return false
-	}
-	if m.PID == panePID {
-		return true
-	}
-	cur := info.PPID
-	seen := map[int]bool{m.PID: true}
-	for depth := 0; depth < maxAgentAncestryDepth && cur > 1; depth++ {
-		if cur == panePID {
-			pinfo, err := inspector.Inspect(ctx, panePID)
-			return err == nil && !isDeadProcState(pinfo.State) && pinfo.UID == expectedUID
-		}
-		if seen[cur] {
-			return false
-		}
-		seen[cur] = true
-		parent, err := inspector.Inspect(ctx, cur)
-		if err != nil || isDeadProcState(parent.State) || parent.UID != expectedUID {
-			return false
-		}
-		cur = parent.PPID
-	}
-	return false
+	return corroborateMarkerStatus(ctx, inspector, expectedUID, panePID, m) == markerCorroborated
 }
 
 // detectAgentKindFromCommand maps ONLY unambiguous foreground binary names to
@@ -205,15 +279,17 @@ func detectAgentKindFromCommand(paneCommand string) string {
 	}
 }
 
-// stripServerAgentProjections clears optional Agent projections from the last
-// server that still carries any (marking AgentTruncated=true), so ordinary
-// terminal rows are preserved without repeated per-session JSON marshaling.
+// stripServerAgentProjections clears optional Agent and AgentWitness
+// projections from the last server that still carries any (marking
+// AgentTruncated=true), so ordinary terminal rows are preserved without
+// repeated per-session JSON marshaling.
 func stripServerAgentProjections(servers []proto.ServerInventory) bool {
 	for i := len(servers) - 1; i >= 0; i-- {
 		stripped := false
 		for j := range servers[i].Sessions {
-			if servers[i].Sessions[j].Agent != nil {
+			if servers[i].Sessions[j].Agent != nil || servers[i].Sessions[j].AgentWitness != nil {
 				servers[i].Sessions[j].Agent = nil
+				servers[i].Sessions[j].AgentWitness = nil
 				stripped = true
 			}
 		}

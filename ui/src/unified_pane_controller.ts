@@ -253,6 +253,7 @@ export type UnifiedPaneHostPolicy = Readonly<{
   workspaceNamesForSession?: (session: DashboardSession) => readonly string[];
   activeWorkspaceLabel?: () => string | undefined;
   agentGroupOrder?: () => AgentGroupOrderSource | undefined;
+  onOpenAllAgents?: () => void;
   beginFileActivation?: UnifiedTerminalPageOptions["beginFileActivation"];
   onOpenFile?: UnifiedTerminalPageOptions["onOpenFile"];
   onBrowseFiles?: UnifiedTerminalPageOptions["onBrowseFiles"];
@@ -351,6 +352,7 @@ export type UnifiedPaneControllerOptions = Readonly<{
   workspaceNamesForSession?: (session: DashboardSession) => readonly string[];
   activeWorkspaceLabel?: () => string | undefined;
   agentGroupOrder?: () => AgentGroupOrderSource | undefined;
+  onOpenAllAgents?: () => void;
   beginFileActivation?: UnifiedTerminalPageOptions["beginFileActivation"];
   onOpenFile?: UnifiedTerminalPageOptions["onOpenFile"];
   onBrowseFiles?: UnifiedTerminalPageOptions["onBrowseFiles"];
@@ -505,6 +507,7 @@ export class UnifiedPaneController {
         ...(options.workspaceNamesForSession ? { workspaceNamesForSession: options.workspaceNamesForSession } : {}),
         ...(options.activeWorkspaceLabel ? { activeWorkspaceLabel: options.activeWorkspaceLabel } : {}),
         ...(options.agentGroupOrder ? { agentGroupOrder: options.agentGroupOrder } : {}),
+        ...(options.onOpenAllAgents ? { onOpenAllAgents: options.onOpenAllAgents } : {}),
       }) } : {}),
       ...(options.initialClaimIntent !== undefined ? { initialClaimIntent: options.initialClaimIntent } : {}),
       ...(options.watchReadOnly ? { watchReadOnly: options.watchReadOnly } : {}),
@@ -875,6 +878,10 @@ export class UnifiedPaneController {
     return this.options.capabilityMode;
   }
 
+  activeSource(): string | undefined {
+    return this.currentSource ?? undefined;
+  }
+
   toggleReaderSplit(): boolean {
     if (this.disposed) return false;
     return this.page.toggleReaderSplit();
@@ -919,6 +926,7 @@ export class UnifiedPaneController {
       ...(next.workspaceNamesForSession ? { workspaceNamesForSession: next.workspaceNamesForSession } : {}),
       ...(next.activeWorkspaceLabel ? { activeWorkspaceLabel: next.activeWorkspaceLabel } : {}),
       ...(next.agentGroupOrder ? { agentGroupOrder: next.agentGroupOrder } : {}),
+      ...(next.onOpenAllAgents ? { onOpenAllAgents: next.onOpenAllAgents } : {}),
       ...(next.beginFileActivation ? { beginFileActivation: next.beginFileActivation } : {}),
       ...(next.onOpenFile ? { onOpenFile: next.onOpenFile } : {}),
       ...(next.onBrowseFiles ? { onBrowseFiles: next.onBrowseFiles } : {}),

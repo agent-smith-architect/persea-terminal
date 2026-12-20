@@ -70,20 +70,32 @@ func invocationSentinel(label string) (string, error) {
 	return "PERSEA_" + hex.EncodeToString(nonce[:]) + "_" + label, nil
 }
 
-func guardedSnapshotArgv(s config.TmuxServer, want proto.Authority, paneID string, depth int, metadataSentinel, staleSentinel string) ([]string, error) {
-	if !validSessionID(want.SessionID) {
-		return nil, errStaleTarget
-	}
-	if !validPaneID(paneID) {
+var errConversationChanged = errors.New("conversation changed")
+
+func buildGuardedSnapshotArgv(s config.TmuxServer, want proto.Authority, paneID string, depth int, preLine, metadata, staleSentinel string) ([]string, error) {
+	if !validSessionID(want.SessionID) || !validPaneID(paneID) {
 		return nil, errStaleTarget
 	}
 	if depth < 1 || depth > SnapshotLineLimit {
 		return nil, fmt.Errorf("invalid snapshot depth")
 	}
-	metadata := metadataSentinel + "|#{pane_id}|#{pane_width}|#{pane_height}|#{alternate_on}|#{history_size}|#{session_id}"
 	success := fmt.Sprintf("capture-pane -p -e -S -%d -t %s ; display-message -p -t %s -F %s", depth, paneID, paneID, shellQuote(metadata))
+	if preLine != "" {
+		success = fmt.Sprintf("display-message -p -t %s -F %s ; %s", paneID, shellQuote(preLine), success)
+	}
 	staleCommand := "display-message -p " + staleSentinel
 	return tmuxArgv(s, "if-shell", "-t", paneID, incarnationCondition(want), success, staleCommand), nil
+}
+
+func guardedSnapshotArgv(s config.TmuxServer, want proto.Authority, paneID string, depth int, metadataSentinel, staleSentinel string) ([]string, error) {
+	metadata := metadataSentinel + "|#{pane_id}|#{pane_width}|#{pane_height}|#{alternate_on}|#{history_size}|#{session_id}"
+	return buildGuardedSnapshotArgv(s, want, paneID, depth, "", metadata, staleSentinel)
+}
+
+func guardedAgentSnapshotArgv(s config.TmuxServer, want proto.Authority, paneID string, depth int, preSentinel, metadataSentinel, staleSentinel string) ([]string, error) {
+	preLine := preSentinel + "|" + boundedAgentMarkerFormat
+	metadata := metadataSentinel + "|#{pane_id}|#{pane_width}|#{pane_height}|#{alternate_on}|#{history_size}|#{session_id}|" + boundedAgentMarkerFormat
+	return buildGuardedSnapshotArgv(s, want, paneID, depth, preLine, metadata, staleSentinel)
 }
 
 func guardedAttachArgv(s config.TmuxServer, want proto.Authority, mode, staleSentinel string) ([]string, error) {
@@ -264,6 +276,138 @@ func revalidateSnapshotTarget(s config.TmuxServer, want proto.Authority, paneID 
 	}
 	return nil
 }
+
+func guardedAgentSnapshot(s config.TmuxServer, want proto.Authority, paneID string, expectedRawMarker string, depth int) (snapshotCapture, error) {
+	if expectedRawMarker == "" {
+		return snapshotCapture{}, errConversationChanged
+	}
+	staleSentinel, err := invocationSentinel("STALE")
+	if err != nil {
+		return snapshotCapture{}, err
+	}
+	preSentinel, err := invocationSentinel("PREM")
+	if err != nil {
+		return snapshotCapture{}, err
+	}
+	metadataSentinel, err := invocationSentinel("META")
+	if err != nil {
+		return snapshotCapture{}, err
+	}
+	argv, err := guardedAgentSnapshotArgv(s, want, paneID, depth, preSentinel, metadataSentinel, staleSentinel)
+	if err != nil {
+		return snapshotCapture{}, err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
+	var out firstLineAndTailBuffer
+	out.firstMax = 8192
+	out.tail.max = SnapshotByteLimit + proto.MaxData + 8192
+	var stderr limitedBuffer
+	stderr.max = 64 * 1024
+	cmd.Stdout = &out
+	cmd.Stderr = &stderr
+	runErr := cmd.Run()
+	firstLine := strings.TrimSuffix(out.firstLineString(), "\n")
+	if strings.TrimSpace(firstLine) == staleSentinel {
+		return snapshotCapture{}, errStaleTarget
+	}
+	if runErr != nil {
+		return snapshotCapture{}, classifySnapshotFailure(s, want, paneID, runErr)
+	}
+	prePrefix := preSentinel + "|"
+	if !strings.HasPrefix(firstLine, prePrefix) {
+		return snapshotCapture{}, classifySnapshotFailure(s, want, paneID, errStaleTarget)
+	}
+	preMarker := firstLine[len(prePrefix):]
+	if preMarker != expectedRawMarker {
+		return snapshotCapture{}, errConversationChanged
+	}
+	capture, postMarker, err := parseAgentSnapshotCapture(out.tail.String(), out.tail.truncated, want, metadataSentinel)
+	if err != nil {
+		return snapshotCapture{}, classifySnapshotFailure(s, want, paneID, err)
+	}
+	if postMarker != expectedRawMarker {
+		return snapshotCapture{}, errConversationChanged
+	}
+	return capture, nil
+}
+
+func parseAgentSnapshotCapture(out string, truncated bool, want proto.Authority, sentinel string) (snapshotCapture, string, error) {
+	marker := sentinel + "|"
+	index := strings.LastIndex(out, "\n"+marker)
+	dataEnd := index + 1
+	if index < 0 && strings.HasPrefix(out, marker) {
+		dataEnd = 0
+		index = 0
+	}
+	if index < 0 {
+		return snapshotCapture{}, "", errStaleTarget
+	}
+	line := strings.TrimSuffix(out[dataEnd:], "\n")
+	if strings.Contains(line, "\n") {
+		return snapshotCapture{}, "", errStaleTarget
+	}
+	fields := strings.SplitN(line, "|", 8)
+	if len(fields) != 8 || fields[0] != sentinel || !validPaneID(fields[1]) || fields[1] == "" || fields[6] != want.SessionID {
+		return snapshotCapture{}, "", errStaleTarget
+	}
+	width, widthErr := strconv.Atoi(fields[2])
+	height, heightErr := strconv.Atoi(fields[3])
+	historySize, historyErr := strconv.Atoi(fields[5])
+	if widthErr != nil || heightErr != nil || historyErr != nil || width < 1 || width > 1000 || height < 1 || height > 1000 || historySize < 0 || (fields[4] != "0" && fields[4] != "1") {
+		return snapshotCapture{}, "", errStaleTarget
+	}
+	return snapshotCapture{
+		Output:      out[:dataEnd],
+		Truncated:   truncated,
+		PaneID:      fields[1],
+		Width:       width,
+		Height:      height,
+		Alternate:   fields[4] == "1",
+		HistorySize: historySize,
+	}, fields[7], nil
+}
+
+// firstLineAndTailBuffer captures the first line (up to firstMax bytes) before
+// forwarding all subsequent bytes into tail, so an atomic pre-capture marker
+// line is never evicted even when pane scrollback exceeds the tail byte cap.
+type firstLineAndTailBuffer struct {
+	first    bytes.Buffer
+	firstMax int
+	gotFirst bool
+	tail     tailLimitedBuffer
+}
+
+func (b *firstLineAndTailBuffer) Write(p []byte) (int, error) {
+	if b.gotFirst {
+		return b.tail.Write(p)
+	}
+	if idx := bytes.IndexByte(p, '\n'); idx >= 0 {
+		chunk := p[:idx+1]
+		if remain := b.firstMax - b.first.Len(); remain > 0 {
+			if len(chunk) > remain {
+				chunk = chunk[:remain]
+			}
+			_, _ = b.first.Write(chunk)
+		}
+		b.gotFirst = true
+		if idx+1 < len(p) {
+			_, _ = b.tail.Write(p[idx+1:])
+		}
+		return len(p), nil
+	}
+	if remain := b.firstMax - b.first.Len(); remain > 0 {
+		chunk := p
+		if len(chunk) > remain {
+			chunk = chunk[:remain]
+		}
+		_, _ = b.first.Write(chunk)
+	}
+	return len(p), nil
+}
+
+func (b *firstLineAndTailBuffer) firstLineString() string { return b.first.String() }
 
 func parseSnapshotCapture(out string, truncated bool, want proto.Authority, sentinel string) (snapshotCapture, error) {
 	marker := sentinel + "|"

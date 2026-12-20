@@ -184,7 +184,7 @@ trusted **Open workspace** click.
   to activate a pane directly, `S` or `Shift+←`/`→` to swap adjacent panes, `U`
   to undo the last layout change, `R` to toggle **Reader split** on the focused
   pane, `Z` to toggle maximize on the focused pill, `W` to open the workspace
-  switcher, `A` to toggle the workspace-grouped **Agents** header dropdown (with `Enter` to focus or switch workspace, `Shift+Enter` to insert a reference into the active pane's Composer, `Ctrl/Cmd+C` to copy ref, and `Ctrl/Cmd+Shift+C` to copy JSON), `F` to toggle the **Files** drawer (when enabled on a realm), `N` to
+  switcher, `A` to toggle the workspace-grouped **Agents** header dropdown (with live workspace groups, a collapsible **Recently ended** section, **All agents & history →** jump into the Dashboard overlay's **Agents** section, `Enter` to focus or switch workspace, `Shift+Enter` to insert a materialized file/handle reference into the active pane's Composer, `Ctrl/Cmd+C` to copy ref, and `Ctrl/Cmd+Shift+C` to copy JSON), `F` to toggle the **Files** drawer (when enabled on a realm), `N` to
   toggle the **Notes** drawer (when enabled on a realm), `T` to toggle **Quick
   Shell**, and `Escape` to return focus to the designated pane.
 - **Side-panel auto-shift & coordination:** when a single side-docked panel

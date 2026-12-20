@@ -1,14 +1,17 @@
 import {
   BUILTIN_AGENT_PROVIDERS,
+  agentDisplayTitle,
   agentProviderDescriptor,
   buildAgentDescriptorJSON,
   canonicalAgentKind,
   encodePerseaSessionRef,
   formatAgentHandoffBlock,
+  formatAgentTime,
   formatAgentTooltip,
   parseAgentOccupant,
   presentAgentState,
   sessionMatchesAgentSearch,
+  validAgentHandle,
   type AgentReferableSession,
 } from "../src/agent_catalog";
 import {
@@ -38,8 +41,21 @@ function equal<T>(actual: T, expected: T, message?: string): void {
   equal(canonicalAgentKind("agy"), "antigravity");
   equal(canonicalAgentKind("grokbuild"), "grok-build");
   equal(agentProviderDescriptor("antigravity").monogram, "AG");
+  equal(agentProviderDescriptor("claude").monogram, "CC");
   equal(agentProviderDescriptor("opencode").monogram, "OC");
   equal(agentProviderDescriptor("persea").monogram, "PS");
+  equal(validAgentHandle("ag_k7v2aaab"), true);
+  equal(validAgentHandle("ag_bad"), false);
+  equal(validAgentHandle("persea:v1:abc"), false);
+
+  // Title precedence and compact time thresholds.
+  equal(agentDisplayTitle({ alias: "Registry", title: "Raw", providerKind: "claude", terminalName: "term-a" }), "Registry");
+  equal(agentDisplayTitle({ title: "Raw", providerKind: "claude", terminalName: "term-a" }), "Raw");
+  equal(agentDisplayTitle({ providerKind: "claude", terminalName: "term-a" }), "Claude Code in term-a");
+  const nowSec = 1_790_000_000;
+  equal(formatAgentTime(nowSec - 20, nowSec * 1000), "now");
+  equal(formatAgentTime(nowSec - 12 * 60, nowSec * 1000), "12m ago");
+  equal(formatAgentTime(nowSec - 3 * 3600, nowSec * 1000), "3h ago");
 
   // Prototype-colliding valid slugs MUST NOT crash parsing, prefs, or descriptor lookup.
   for (const hostile of ["constructor", "tostring", "valueof", "hasownproperty", "__proto__"]) {
@@ -73,11 +89,19 @@ function equal<T>(actual: T, expected: T, message?: string): void {
     launch_cwd: "/workspace/example-app",
     title: "Parser refactor",
     reported_at: 1_790_000_000,
+    handle: "ag_k7v2aaab",
+    alias: "Parser lead",
+    first_seen_at: 1_789_999_000,
+    last_active_at: 1_790_000_000,
+    revision: 3,
   });
   assert(parsed !== undefined, "valid occupant parses");
   equal(parsed!.kind, "antigravity");
   equal(parsed!.wireKind, "agy", "preserves exact broker wire kind for references");
   equal(parsed!.role, "subagent");
+  equal(parsed!.handle, "ag_k7v2aaab", "parses short registry handle");
+  equal(parsed!.alias, "Parser lead", "parses custom agent alias");
+  equal(parsed!.revision, 3, "parses registry revision");
   equal(presentAgentState(parsed!, 1_790_000_030 * 1000).label, "Working");
   // After 20 minutes with NO recent output, working decays to Present.
   equal(presentAgentState(parsed!, (1_790_000_000 + 20 * 60) * 1000).label, "Present");
@@ -116,31 +140,49 @@ function equal<T>(actual: T, expected: T, message?: string): void {
       kind: "antigravity",
       wireKind: "agy",
       id: "00000000-0000-4000-8000-000000000001",
+      handle: "ag_k7v2aaab",
+      alias: "Fix `backtick` $(subshell)",
       state: "idle",
       presence: "reported",
       launchCwd: "/workspace/example-app",
       title: "Fix `backtick` $(subshell)",
       reportedAt: 1_790_000_000,
+      firstSeenAt: 1_789_999_000,
+      lastActiveAt: 1_790_000_000,
+      revision: 2,
     },
   };
   const ref = encodePerseaSessionRef(session);
-  assert(ref && ref.startsWith("persea:v1:"), "encodes persea:v1 reference");
+  assert(ref && ref.startsWith("persea:v1:"), "legacy persea:v1 encoder remains valid");
   const decodedPayload = JSON.parse(atob(ref!.slice("persea:v1:".length).replace(/-/g, "+").replace(/_/g, "/"))) as Record<string, unknown>;
   equal(decodedPayload.agent_kind, "agy", "reference preserves wireKind so Go validation matches");
 
   const handoff = formatAgentHandoffBlock(session, ["Backend", "Release"]);
-  assert(handoff.includes(`Lookup: persea-terminal agent describe ${ref} --json`), "handoff uses pinned describe ref");
-  assert(handoff.includes(`Read output: persea-terminal agent read ${ref} --lines 80`), "handoff uses incarnation-pinned read ref (no raw name)");
+  assert(!handoff.includes("persea:v1:"), "handoff must NEVER emit ugly base64 persea:v1 blobs");
+  assert(handoff.includes("persea-terminal agent describe ag_k7v2aaab --json"), "handoff uses crisp short handle describe command");
+  assert(handoff.includes("persea-terminal agent read ag_k7v2aaab --lines 80"), "handoff uses crisp short handle read command");
   assert(!handoff.includes("$(subshell)") && !handoff.includes("`backtick`"), "shell metacharacters neutralized in handoff");
 
   const jsonDesc = JSON.parse(buildAgentDescriptorJSON(session, ["Backend"])) as Record<string, unknown>;
-  equal(jsonDesc.reference, ref);
-  equal(jsonDesc.snapshot_command, `persea-terminal agent read ${ref} --lines 80`);
-  assert(Array.isArray(jsonDesc.workspaces) && (jsonDesc.workspaces as string[])[0] === "Backend", "JSON descriptor workspaces");
+  equal(jsonDesc.schema, "persea.agent-session/v1");
+  equal(jsonDesc.handle, "ag_k7v2aaab");
+  equal(jsonDesc.agent_id, "00000000-0000-4000-8000-000000000001");
+  equal(jsonDesc.status, "live");
+  const cmds = jsonDesc.commands as Record<string, string>;
+  equal(cmds.describe, "persea-terminal agent describe ag_k7v2aaab --json");
+  equal(cmds.read, "persea-terminal agent read ag_k7v2aaab --lines 80");
+  assert(Array.isArray(jsonDesc.current_terminals) && (jsonDesc.current_terminals as Array<Record<string, unknown>>)[0]?.name === session.name, "canonical persea.agent-session/v1 current_terminals");
+  assert(!("terminal" in jsonDesc) && !("agent" in jsonDesc), "registered agent JSON must not mix legacy nested terminal/agent fields");
+
+  // Unregistered / plain terminal fallback uses distinct schema identifier.
+  const plainDesc = JSON.parse(buildAgentDescriptorJSON({ ...session, agent: undefined }, ["Backend"])) as Record<string, unknown>;
+  equal(plainDesc.schema, "persea.terminal-snapshot/v1");
+  assert(Array.isArray(plainDesc.workspaces) && (plainDesc.workspaces as string[])[0] === "Backend", "plain terminal snapshot workspaces");
 
   const tip = formatAgentTooltip(session, ["Backend"], 1_790_000_060 * 1000);
-  assert(tip.includes("Antigravity") && tip.includes("Launch dir:") && tip.includes("Pane dir:") && tip.includes("Workspaces: Backend"), "rich tooltip includes launch+pane dirs and workspaces");
+  assert(tip.includes("Antigravity") && tip.includes("Handle: ag_k7v2aaab") && tip.includes("Launch dir:") && tip.includes("Pane dir:") && tip.includes("Workspaces: Backend"), "rich tooltip includes handle, launch+pane dirs and workspaces");
 
+  assert(sessionMatchesAgentSearch(session, "ag_k7v2aaab", ["Backend"]), "search matches short handle");
   assert(sessionMatchesAgentSearch(session, "00000000-0000", ["Backend"]), "search matches conversation ID");
   assert(sessionMatchesAgentSearch(session, "example-app", ["Backend"]), "search matches launch_cwd");
   assert(sessionMatchesAgentSearch(session, "antigravity", ["Backend"]), "search matches provider");

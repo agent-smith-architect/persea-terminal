@@ -680,9 +680,12 @@ async function main() {
       const previewAlign = await page.evaluate(() => getComputedStyle(document.querySelector(".session-preview-row-screen")).textAlign);
       assert.equal(previewAlign, "left", `dashboard mini-preview must be left-aligned (got ${previewAlign})`);
 
-      // Keyboard navigation on tabs: ArrowRight moves focus to Workspaces WITHOUT firing /api/workspaces; Enter activates
+      // Keyboard navigation on tabs: ArrowRight moves focus to Agents then Workspaces WITHOUT firing /api/workspaces; Enter activates
       const readsBeforeArrow = (await snap()).counters.workspaceReads;
       await page.locator('.dashboard-navigation button').first().focus();
+      await page.keyboard.press("ArrowRight");
+      const focusedAgents = await page.evaluate(() => document.activeElement?.textContent);
+      assert.equal(focusedAgents, "Agents");
       await page.keyboard.press("ArrowRight");
       const focusedTab = await page.evaluate(() => document.activeElement?.textContent);
       assert.equal(focusedTab, "Workspaces");
@@ -5836,7 +5839,7 @@ async function main() {
       // Escape unwinding hierarchy: nested dialog -> inner Dashboard state -> overlay -> restore focus to Dashboard button.
       await dashBtn.click();
       await page.waitForFunction(() => document.querySelector(".ws-dashboard-overlay")?.dataset.open === "true");
-      const searchInput = page.locator(".ws-dashboard-overlay .dashboard-search-input");
+      const searchInput = page.locator(".ws-dashboard-overlay #dashboard-sessions .dashboard-search-input");
       await searchInput.fill("ws05");
       assert.equal(await searchInput.inputValue(), "ws05");
       await page.keyboard.press("Escape");

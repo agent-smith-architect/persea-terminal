@@ -151,6 +151,8 @@ type Server struct {
 	workspaceErr            error
 	sessionMetadata         *sessionMetadataStore
 	sessionMetadataErr      error
+	agentRegistry           *agentRegistryStore
+	agentRegistryErr        error
 	agentActivity           *agentActivityTracker
 	agentLimiter            operatorLimiter
 	diagnostic              *diagnosticTraceStore
@@ -357,6 +359,7 @@ func Run(cfg config.Front, staticDir string) error {
 	}
 	defer s.diagnostic.close()
 	defer s.clipboardImages.close()
+	defer s.agentRegistry.close()
 	s.logUnavailableStores()
 	ln, cleanup, err := listenIngressForRun(cfg.Ingress)
 	if err != nil {
@@ -402,6 +405,11 @@ func Run(cfg config.Front, staticDir string) error {
 		defer close(clipboardDone)
 		s.maintainClipboard(shutdownContext, clipboardTicks.C)
 	}()
+	agentRegistryDone := make(chan struct{})
+	go func() {
+		defer close(agentRegistryDone)
+		s.maintainAgentRegistry(shutdownContext)
+	}()
 	shutdownDone := make(chan struct{})
 	go func() {
 		defer close(shutdownDone)
@@ -419,6 +427,7 @@ func Run(cfg config.Front, staticDir string) error {
 	}
 	stopSignals()
 	<-clipboardDone
+	<-agentRegistryDone
 	<-shutdownDone
 	var agentErr, agentCleanupErr error
 	if agentServeDone != nil {
@@ -489,6 +498,9 @@ func (s *Server) logUnavailableStores() {
 	}
 	if s.sessionMetadataErr != nil {
 		frontLogf("component=frontdoor event=store_unavailable store=%q reason=%q", "session_metadata", s.sessionMetadataErr.Error())
+	}
+	if s.agentRegistryErr != nil {
+		frontLogf("component=frontdoor event=store_unavailable store=%q reason=%q", "agent_registry", s.agentRegistryErr.Error())
 	}
 }
 
@@ -577,6 +589,7 @@ func newServer(cfg config.Front, staticDir, listen string) *Server {
 	s.clipboardImages, s.clipboardImageErr = openClipboardImageStore(cfg.SnippetStorePath, cfg.ImageUploadMaxBytes)
 	s.clipboardPreferences, s.clipboardPreferencesErr = openClipboardPreferencesStore(cfg.SnippetStorePath)
 	s.sessionMetadata, s.sessionMetadataErr = openSessionMetadataStore(cfg.AliasStorePath)
+	s.agentRegistry, s.agentRegistryErr = openAgentRegistryStore(cfg.AliasStorePath)
 	s.agentActivity = newAgentActivityTracker(time.Now)
 	s.assets = loadAssetVersions(staticDir)
 	return s
@@ -641,6 +654,11 @@ func (s *Server) handler() http.Handler {
 	mux.HandleFunc("DELETE /api/workspaces/{id}", s.deleteWorkspace)
 	mux.HandleFunc("GET /api/session-metadata", s.getSessionMetadata)
 	mux.HandleFunc("PUT /api/session-metadata", s.putSessionMetadata)
+	mux.HandleFunc("GET /api/agent-sessions", s.listAgentSessions)
+	mux.HandleFunc("GET /api/agent-sessions/{handle}", s.getAgentSessionDetail)
+	mux.HandleFunc("PATCH /api/agent-sessions/{handle}", s.patchAgentSession)
+	mux.HandleFunc("DELETE /api/agent-sessions/{handle}", s.deleteAgentSession)
+	mux.HandleFunc("POST /api/agent-sessions/{handle}/ref", s.materializeAgentSessionRef)
 	mux.HandleFunc("POST /api/agent-takeover", s.agentTakeover)
 	s.registerAgentRoutes(mux)
 	if s.cfg.DiagnosticTraceDir != "" && s.cfg.Ingress.PeerUIDConfigured && s.diagnostic != nil {
@@ -886,8 +904,13 @@ func fetchRealmInventoryCtx(ctx context.Context, realm config.Realm) realmInvent
 		return realmInventoryResult{err: err}
 	}
 	defer c.Close()
-	if err = hello(c); err == nil {
-		err = writeControl(c, proto.Control{Type: "inventory"})
+	caps, err := helloCaps(c)
+	if err == nil {
+		invReq := proto.Control{Type: "inventory"}
+		if caps.HasCapability(proto.BrokerCapabilityAgentWitness) {
+			invReq.Mode = proto.BrokerCapabilityAgentWitness
+		}
+		err = writeControl(c, invReq)
 	}
 	if err != nil {
 		return realmInventoryResult{err: err}
@@ -934,6 +957,8 @@ func (s *Server) inventory(w http.ResponseWriter, r *http.Request) {
 		operator = id.operator
 	}
 	expires := time.Now().Add(time.Duration(s.cfg.HandleTTLSeconds) * time.Second).UnixMilli()
+	aliasByAuth := s.activeAliasMap()
+	wsBySession := s.workspaceRefsBySession()
 	for i, realm := range s.cfg.Realms {
 		rv := realmView{Name: realm.Name, DisplayName: realm.DisplayLabel(), Servers: []serverView{}}
 		result := results[i]
@@ -942,6 +967,9 @@ func (s *Server) inventory(w http.ResponseWriter, r *http.Request) {
 			views = append(views, rv)
 			continue
 		}
+		// Observe into the durable agent registry BEFORE handle-capacity
+		// truncation so every valid session is recorded accurately.
+		agentSummaries, _, _ := s.observeRealmAgentInventory(realm, result, result.fetch, aliasByAuth, wsBySession, nil)
 		valid := true
 		for _, bs := range result.servers {
 			sv := serverView{Label: bs.Label, Status: bs.Status, Error: bs.Error, CanCreate: bs.CanCreate, CanStageImages: bs.CanStageImages, CanCreateEphemeral: bs.CanCreateEphemeral, Sessions: []*sessionView{}}
@@ -975,6 +1003,8 @@ func (s *Server) inventory(w http.ResponseWriter, r *http.Request) {
 				meta, _, _ := s.sessionMetadata.lookup(realm.Name, bs.Label, ss.Name, &ss.Authority)
 				authCopy := ss.Authority
 				act := s.sessionActivityForSession(realm.Name, bs.Label, ss.Name, &authCopy)
+				occ := bindAgentOccupant(ss.Agent)
+				applyLiveSummaryToOccupant(occ, ss.Authority, agentSummaries)
 				v := &sessionView{
 					Handles:          capabilityHandles{Alias: ha, Observe: ho, Control: hc},
 					Realm:            realm.Name,
@@ -1000,7 +1030,7 @@ func (s *Server) inventory(w http.ResponseWriter, r *http.Request) {
 					HumanPaused:      act.HumanPaused,
 					ExpiresAt:        expires,
 					Unified:          bindUnifiedSession(ss.Unified),
-					Agent:            bindAgentOccupant(ss.Agent),
+					Agent:            occ,
 					authority:        ss.Authority,
 				}
 				if !s.cfg.Ingress.PeerUIDConfigured {
