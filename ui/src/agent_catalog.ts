@@ -181,6 +181,22 @@ export type AgentStatePresentation = Readonly<{
   ageLabel: string;
 }>;
 
+export function effectiveLiveAgentActivity(
+  agent: Pick<SessionAgentOccupant, "reportedAt" | "lastActiveAt"> | undefined,
+  outputActivitySeconds?: number,
+  nowMs = Date.now(),
+): number | undefined {
+  const maxSec = Math.floor(nowMs / 1000) + 60;
+  const valid = (v: number | undefined): number =>
+    v !== undefined && Number.isFinite(v) && v > 0 && v <= maxSec ? Math.floor(v) : 0;
+  const best = Math.max(
+    valid(agent?.lastActiveAt),
+    valid(agent?.reportedAt),
+    valid(outputActivitySeconds),
+  );
+  return best > 0 ? best : undefined;
+}
+
 export function presentAgentState(
   agent: SessionAgentOccupant,
   nowMs = Date.now(),
@@ -550,7 +566,7 @@ export function formatAgentTooltip(
     if (session.agent.id) parts.push(`ID: ${session.agent.id}`);
     else parts.push("ID: unknown (detected from foreground command)");
     if (session.agent.title && session.agent.title !== session.agent.alias) parts.push(`Title: ${session.agent.title}`);
-    if (session.agent.firstSeenAt) parts.push(`Started: ${formatAgentDateTimeTooltip(session.agent.firstSeenAt)}`);
+    if (session.agent.firstSeenAt) parts.push(`First seen: ${formatAgentDateTimeTooltip(session.agent.firstSeenAt)}`);
     if (session.agent.launchCwd) parts.push(`Launch dir: ${session.agent.launchCwd}`);
   }
   if (session.panePath && session.panePath !== session.agent?.launchCwd) {

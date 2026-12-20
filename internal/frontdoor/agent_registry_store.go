@@ -150,12 +150,13 @@ type agentUnresolvedPane struct {
 }
 
 type agentRealmObservation struct {
-	Realm           string
-	BrokerUID       uint32
-	Fetch           realmFetch
-	CompleteServers map[string]bool
-	Sessions        []agentObservedSession
-	ClearedHint     *agentClearedHint
+	Realm                  string
+	BrokerUID              uint32
+	Fetch                  realmFetch
+	CompleteServers        map[string]bool
+	CompleteSessionServers map[string]bool
+	Sessions               []agentObservedSession
+	ClearedHint            *agentClearedHint
 }
 
 type agentRegistryFilter struct {
@@ -180,23 +181,24 @@ type agentRegistryCounts struct {
 }
 
 type agentRegistryStore struct {
-	mu               sync.Mutex
-	file             *durableFile
-	now              func() time.Time
-	namespace        string
-	nextHandle       uint64
-	maxBytes         int
-	byHandle         map[string]*AgentRegistryRecord
-	byIdentity       map[agentIdentityKey]string
-	missingSince     map[string]map[uint32]time.Time // handle -> visit -> first missing time
-	realmLastEnded   map[string]uint64
-	realmLastSeen    map[string]time.Time
-	dirtyLifecycle   bool
-	dirtyActivity    bool
-	lastFlush        time.Time
-	persistDegraded  bool
-	notifyFlush      chan struct{}
-	writeCountForTst uint64
+	mu                sync.Mutex
+	file              *durableFile
+	now               func() time.Time
+	namespace         string
+	nextHandle        uint64
+	maxBytes          int
+	byHandle          map[string]*AgentRegistryRecord
+	byIdentity        map[agentIdentityKey]string
+	missingSince      map[string]map[uint32]time.Time // handle -> visit -> first missing time
+	liveAuthsByServer map[string]map[string]string    // "realm\x00server" -> authorityKey -> current terminal name (volatile cache)
+	realmLastEnded    map[string]uint64
+	realmLastSeen     map[string]time.Time
+	dirtyLifecycle    bool
+	dirtyActivity     bool
+	lastFlush         time.Time
+	persistDegraded   bool
+	notifyFlush       chan struct{}
+	writeCountForTst  uint64
 }
 
 func validAgentRegistryNamespace(ns string) bool {
@@ -362,17 +364,18 @@ func openAgentRegistryStore(aliasPath string) (*agentRegistryStore, error) {
 		return nil, err
 	}
 	store := &agentRegistryStore{
-		file:           file,
-		now:            time.Now,
-		namespace:      ns,
-		nextHandle:     1,
-		maxBytes:       agentRegistryMaxBytes,
-		byHandle:       map[string]*AgentRegistryRecord{},
-		byIdentity:     map[agentIdentityKey]string{},
-		missingSince:   map[string]map[uint32]time.Time{},
-		realmLastEnded: map[string]uint64{},
-		realmLastSeen:  map[string]time.Time{},
-		notifyFlush:    make(chan struct{}, 1),
+		file:              file,
+		now:               time.Now,
+		namespace:         ns,
+		nextHandle:        1,
+		maxBytes:          agentRegistryMaxBytes,
+		byHandle:          map[string]*AgentRegistryRecord{},
+		byIdentity:        map[agentIdentityKey]string{},
+		missingSince:      map[string]map[uint32]time.Time{},
+		liveAuthsByServer: map[string]map[string]string{},
+		realmLastEnded:    map[string]uint64{},
+		realmLastSeen:     map[string]time.Time{},
+		notifyFlush:       make(chan struct{}, 1),
 	}
 	data, exists, err := file.read()
 	if err == nil && exists {
@@ -677,6 +680,7 @@ func (s *agentRegistryStore) observeRealm(obs agentRealmObservation) (map[string
 	paneOccupant := map[string]agentIdentityKey{}
 	// Track live session authorities, active panes, and witness states.
 	liveAuths := map[string]bool{}
+	liveAuthsBySrv := map[string]map[string]string{}
 	activePaneByAuth := map[string]string{}
 	sessionUnavailable := map[string]bool{}
 	for _, sess := range sessions {
@@ -685,6 +689,10 @@ func (s *agentRegistryStore) observeRealm(obs agentRealmObservation) (map[string
 		}
 		ak := authorityKey(sess.Authority)
 		liveAuths[ak] = true
+		if liveAuthsBySrv[sess.Server] == nil {
+			liveAuthsBySrv[sess.Server] = map[string]string{}
+		}
+		liveAuthsBySrv[sess.Server][ak] = sess.Terminal
 		if sess.Witness != nil && sess.Witness.Valid() {
 			if sess.Witness.PaneID != "" {
 				activePaneByAuth[ak] = sess.Witness.PaneID
@@ -692,6 +700,33 @@ func (s *agentRegistryStore) observeRealm(obs agentRealmObservation) (map[string
 			if sess.Witness.Evidence == proto.AgentWitnessUnavailable {
 				sessionUnavailable[ak] = true
 			}
+		}
+	}
+	// Refresh volatile live-authority cache so refresh=0 list queries preserve
+	// incarnation-pinned terminal liveness and current renamed session names
+	// without extra broker round-trips.
+	completeSessServers := obs.CompleteSessionServers
+	if len(completeSessServers) == 0 {
+		completeSessServers = obs.CompleteServers
+	}
+	for srv := range completeSessServers {
+		cacheKey := obs.Realm + "\x00" + srv
+		if auths := liveAuthsBySrv[srv]; len(auths) > 0 {
+			s.liveAuthsByServer[cacheKey] = auths
+		} else {
+			delete(s.liveAuthsByServer, cacheKey)
+		}
+	}
+	for srv, auths := range liveAuthsBySrv {
+		if completeSessServers[srv] {
+			continue
+		}
+		cacheKey := obs.Realm + "\x00" + srv
+		if s.liveAuthsByServer[cacheKey] == nil {
+			s.liveAuthsByServer[cacheKey] = map[string]string{}
+		}
+		for ak, name := range auths {
+			s.liveAuthsByServer[cacheKey][ak] = name
 		}
 	}
 
@@ -1320,6 +1355,36 @@ func (s *agentRegistryStore) reconcilePaneProbe(pane agentUnresolvedPane, eviden
 		s.dirtyLifecycle = true
 		s.signalFlushLocked()
 	}
+}
+
+func (s *agentRegistryStore) cachedLiveAuths(targetRealm string, allowedRealms map[string]bool) (map[string]bool, map[string]string) {
+	alive := map[string]bool{}
+	names := map[string]string{}
+	if s == nil {
+		return alive, names
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for cacheKey, auths := range s.liveAuthsByServer {
+		sep := strings.IndexByte(cacheKey, 0)
+		if sep <= 0 {
+			continue
+		}
+		realm := cacheKey[:sep]
+		if targetRealm != "" && realm != targetRealm {
+			continue
+		}
+		if allowedRealms != nil && !allowedRealms[realm] {
+			continue
+		}
+		for ak, termName := range auths {
+			alive[ak] = true
+			if termName != "" {
+				names[ak] = termName
+			}
+		}
+	}
+	return alive, names
 }
 
 func (s *agentRegistryStore) currentLiveSummariesLocked(obs agentRealmObservation) map[string]agentLiveSummary {

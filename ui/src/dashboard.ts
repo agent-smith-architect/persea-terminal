@@ -104,6 +104,7 @@ import {
   agentProviderDescriptor,
   agentRoleLabel,
   buildAgentDescriptorJSON,
+  effectiveLiveAgentActivity,
   formatAgentDateTimeTooltip,
   formatAgentHandoffBlock,
   formatAgentTime,
@@ -720,6 +721,7 @@ export class Dashboard {
   private agentRegistryError = "";
   private agentRegistryNextCursor?: string;
   private agentRegistrySerial = 0;
+  private agentProjectionEpoch = 0;
   private readonly agentDetailsCache = new Map<string, AgentRegistryRecord>();
   private readonly agentDetailsLoading = new Set<string>();
   private readonly expandedAgents = new Set<string>();
@@ -4755,13 +4757,29 @@ export class Dashboard {
     }
   }
 
+  private mergeDetailRecord(detail: AgentRegistryRecord, startedEpoch: number): AgentRegistryRecord {
+    const prev = this.agentRegistryRecords.get(detail.handle);
+    let effective = detail;
+    if (prev && Number(detail.revision) === Number(prev.revision) && startedEpoch < this.agentProjectionEpoch) {
+      // A newer list refresh committed while this detail fetch was in-flight:
+      // keep the fresher list projection's live/terminal status and attach
+      // only visit history from the delayed detail response.
+      effective = Object.freeze({ ...prev, ...(detail.visits ? { visits: detail.visits } : {}) });
+    }
+    this.agentDetailsCache.set(detail.handle, effective);
+    if (!prev || Number(detail.revision) >= Number(prev.revision)) {
+      this.agentRegistryRecords.set(detail.handle, effective);
+    }
+    return effective;
+  }
+
   private async loadAgentDetailForDeepLink(handle: string): Promise<void> {
     if (this.destroyed || !validAgentHandle(handle)) return;
+    const startedEpoch = this.agentProjectionEpoch;
     try {
       const detail = await fetchAgentSessionDetail(handle, this.fetcher);
       if (this.destroyed || !detail) return;
-      this.agentRegistryRecords.set(detail.handle, detail);
-      this.agentDetailsCache.set(detail.handle, detail);
+      this.mergeDetailRecord(detail, startedEpoch);
       if (!this.agentsPanel.hidden) this.renderAgentsSection();
     } catch { /* best-effort deep link lookup */ }
   }
@@ -4770,14 +4788,11 @@ export class Dashboard {
     if (this.destroyed || !validAgentHandle(handle)) return;
     if (this.agentDetailsCache.has(handle) || this.agentDetailsLoading.has(handle)) return;
     this.agentDetailsLoading.add(handle);
+    const startedEpoch = this.agentProjectionEpoch;
     try {
       const detail = await fetchAgentSessionDetail(handle, this.fetcher);
       if (this.destroyed || !detail) return;
-      this.agentDetailsCache.set(handle, detail);
-      const prev = this.agentRegistryRecords.get(handle);
-      if (!prev || Number(detail.revision) >= Number(prev.revision)) {
-        this.agentRegistryRecords.set(handle, detail);
-      }
+      this.mergeDetailRecord(detail, startedEpoch);
       // Patch ONLY this card's details in place so keyboard focus on ⓘ or any
       // sibling card never drops to <body> (P0-1).
       if (!this.agentsPanel.hidden && this.expandedAgents.has(handle)) {
@@ -4814,9 +4829,11 @@ export class Dashboard {
       for (const rec of resp.items) {
         const cachedDetail = this.agentDetailsCache.get(rec.handle);
         if (cachedDetail && cachedDetail.revision === rec.revision && cachedDetail.visits && !rec.visits) {
-          nextMap.set(rec.handle, Object.freeze({ ...rec, visits: cachedDetail.visits }));
+          const merged = Object.freeze({ ...rec, visits: cachedDetail.visits });
+          nextMap.set(rec.handle, merged);
+          this.agentDetailsCache.set(rec.handle, merged);
         } else {
-          if (cachedDetail && cachedDetail.revision !== rec.revision) this.agentDetailsCache.delete(rec.handle);
+          if (cachedDetail) this.agentDetailsCache.delete(rec.handle);
           nextMap.set(rec.handle, rec);
         }
       }
@@ -4830,6 +4847,7 @@ export class Dashboard {
         }
       }
       this.agentRegistryRecords = nextMap;
+      this.agentProjectionEpoch += 1;
       this.agentRegistryCounts = resp.counts;
       if (this.agentPastPageLimit <= AGENT_PAST_PAGE_STEP || !this.agentRegistryNextCursor) {
         this.agentRegistryNextCursor = resp.nextCursor;
@@ -4859,7 +4877,18 @@ export class Dashboard {
       try {
         const resp = await fetchAgentSessions({ status: "past", limit: 50, cursor }, this.fetcher);
         if (this.destroyed || loadSerial !== this.agentLoadMoreSerial) return;
-        for (const rec of resp.items) this.agentRegistryRecords.set(rec.handle, rec);
+        for (const rec of resp.items) {
+          const cachedDetail = this.agentDetailsCache.get(rec.handle);
+          if (cachedDetail && cachedDetail.revision === rec.revision && cachedDetail.visits && !rec.visits) {
+            const merged = Object.freeze({ ...rec, visits: cachedDetail.visits });
+            this.agentRegistryRecords.set(rec.handle, merged);
+            this.agentDetailsCache.set(rec.handle, merged);
+          } else {
+            if (cachedDetail) this.agentDetailsCache.delete(rec.handle);
+            this.agentRegistryRecords.set(rec.handle, rec);
+          }
+        }
+        this.agentProjectionEpoch += 1;
         this.agentRegistryCounts = resp.counts;
         this.agentRegistryNextCursor = resp.nextCursor;
       } catch {
@@ -4919,9 +4948,18 @@ export class Dashboard {
     }
   }
 
-  private findLiveSessionByTerminal(realm: string, server: string, name: string): DashboardSession | undefined {
+  private findLiveSessionByTerminal(realm: string, server: string, name: string, draftScope?: string): DashboardSession | undefined {
     const inv = this.inventory;
     if (!inv) return undefined;
+    if (draftScope) {
+      for (const r of inv.realms) {
+        for (const s of r.servers) {
+          const match = s.sessions.find((item) => item.draftScope === draftScope);
+          if (match) return match;
+        }
+      }
+      return undefined;
+    }
     const r = inv.realms.find((item) => item.name === realm);
     const s = r?.servers.find((item) => item.label === server);
     return s?.sessions.find((item) => item.name === name);
@@ -5025,14 +5063,27 @@ export class Dashboard {
           const occ = session.agent;
           const handle = occ.handle;
           if (handle) seenLiveHandles.add(handle);
-          const reg = handle ? (this.agentDetailsCache.get(handle) ?? this.agentRegistryRecords.get(handle)) : undefined;
+          const reg = handle ? this.agentRegistryRecords.get(handle) : undefined;
           const role = occ.role ?? reg?.role;
           if (isSubagentRole(role)) totalLiveSubagents += 1;
           const provider = agentProviderDescriptor(occ.kind);
           const stateInfo = presentAgentState(occ, nowMs, session.outputActivity);
           const alias = occ.alias ?? reg?.alias;
           const title = occ.title ?? reg?.title;
-          const displayTitle = agentDisplayTitle({ alias, title, providerKind: occ.kind, terminalName: session.name });
+          const displayTitle = agentDisplayTitle({
+            alias,
+            title,
+            providerKind: occ.kind,
+            terminalName: session.aliases[0]?.displayAlias || session.name,
+          });
+          const liveLastActiveAt = effectiveLiveAgentActivity(
+            {
+              ...(occ.reportedAt ? { reportedAt: occ.reportedAt } : {}),
+              ...((occ.lastActiveAt ?? reg?.lastActiveAt) ? { lastActiveAt: occ.lastActiveAt ?? reg?.lastActiveAt } : {}),
+            },
+            session.outputActivity,
+            nowMs,
+          );
           live.push(Object.freeze({
             key: handle ?? session.draftScope,
             ...(handle ? { handle } : {}),
@@ -5048,9 +5099,7 @@ export class Dashboard {
             displayTitle,
             ...(occ.launchCwd ?? reg?.launchCwd ? { launchCwd: occ.launchCwd ?? reg?.launchCwd } : {}),
             ...(occ.firstSeenAt ?? reg?.firstSeenAt ? { firstSeenAt: occ.firstSeenAt ?? reg?.firstSeenAt } : {}),
-            ...(occ.lastActiveAt ?? reg?.lastActiveAt ?? session.outputActivity ?? occ.reportedAt
-              ? { lastActiveAt: occ.lastActiveAt ?? reg?.lastActiveAt ?? session.outputActivity ?? occ.reportedAt }
-              : {}),
+            ...(liveLastActiveAt !== undefined ? { lastActiveAt: liveLastActiveAt } : {}),
             ...(reg?.revision ?? (occ.revision ? String(occ.revision) : undefined)
               ? { revision: reg?.revision ?? String(occ.revision) }
               : {}),
@@ -5071,15 +5120,17 @@ export class Dashboard {
       if (seenLiveHandles.has(rawRec.handle)) continue;
       if (rawRec.status === "live") continue;
       if (!isAgentProviderEnabled(rawRec.provider.kind, this.agentPrefs)) continue;
-      const rec = this.agentDetailsCache.get(rawRec.handle) ?? rawRec;
+      const rec = rawRec;
       const lastTerm = rec.terminals[0];
-      const liveTermSession = lastTerm ? this.findLiveSessionByTerminal(lastTerm.realm, lastTerm.server, lastTerm.name) : undefined;
-      const terminalAlive = Boolean(liveTermSession ?? lastTerm?.alive);
+      const terminalAlive = Boolean(lastTerm?.alive);
+      const liveTermSession = terminalAlive && lastTerm
+        ? this.findLiveSessionByTerminal(lastTerm.realm, lastTerm.server, lastTerm.name, lastTerm.draftScope)
+        : undefined;
       const displayTitle = agentDisplayTitle({
         alias: rec.alias,
         title: rec.title,
         providerKind: rec.provider.kind,
-        terminalName: lastTerm?.name,
+        terminalName: lastTerm?.alias || lastTerm?.name,
       });
       past.push(Object.freeze({
         key: rec.handle,
@@ -5551,7 +5602,7 @@ export class Dashboard {
       }
       if (entry.firstSeenAt) {
         const part = element("span", "agent-card__meta-part");
-        part.append(document.createTextNode("started\u00a0"), makeTimeEl(entry.firstSeenAt, formatAgentTime(entry.firstSeenAt, nowMs)));
+        part.append(document.createTextNode("first seen\u00a0"), makeTimeEl(entry.firstSeenAt, formatAgentTime(entry.firstSeenAt, nowMs)));
         metaParts.push(part);
       }
       if (entry.terminalName) {
@@ -5582,7 +5633,7 @@ export class Dashboard {
       }
       if (entry.firstSeenAt) {
         const part = element("span", "agent-card__meta-part");
-        part.append(document.createTextNode("started\u00a0"), makeTimeEl(entry.firstSeenAt, formatAgentTime(entry.firstSeenAt, nowMs)));
+        part.append(document.createTextNode("first seen\u00a0"), makeTimeEl(entry.firstSeenAt, formatAgentTime(entry.firstSeenAt, nowMs)));
         metaParts.push(part);
       }
       if (entry.terminalName) {
@@ -5598,12 +5649,12 @@ export class Dashboard {
     meta.append(metaInner);
 
     const actions = element("div", "session-secondary-actions agent-card__actions");
-    const fallbackText = entry.liveSession
+    const fallbackText = entry.status === "live" && entry.liveSession
       ? formatAgentHandoffBlock(entry.liveSession, this.workspaceNamesForSession(entry.liveSession))
       : entry.record
         ? formatRecordFallbackRefText(entry.record)
         : `Persea agent · ${entry.providerLabel}`;
-    const sourceRealm = entry.liveSession?.realm ?? entry.record?.realm;
+    const sourceRealm = (entry.status === "live" ? entry.liveSession?.realm : undefined) ?? entry.record?.realm ?? entry.liveSession?.realm;
 
     // Order actions as ⓘ · [Insert ref] · Copy ref · Open (matching Sessions).
     const uniqueSuffix = (entry.liveSession?.draftScope ?? entry.status).replace(/[^a-zA-Z0-9_-]/g, "").slice(-10);
@@ -5795,7 +5846,7 @@ export class Dashboard {
     const roleLabel = agentRoleLabel(entry.role);
     factRows.push(["Provider", roleLabel ? `${entry.providerLabel} (${roleLabel})` : entry.providerLabel]);
     if (entry.agentId) factRows.push(["Agent ID", element("code", "agent-card__code", entry.agentId)]);
-    if (entry.firstSeenAt) factRows.push(["Started", makeTimeEl(entry.firstSeenAt, `${formatAgentDateTimeTooltip(entry.firstSeenAt)} (${formatAgentTime(entry.firstSeenAt, nowMs)})`)]);
+    if (entry.firstSeenAt) factRows.push(["First seen", makeTimeEl(entry.firstSeenAt, `${formatAgentDateTimeTooltip(entry.firstSeenAt)} (${formatAgentTime(entry.firstSeenAt, nowMs)})`)]);
     if (entry.lastActiveAt) factRows.push(["Last active", makeTimeEl(entry.lastActiveAt, `${formatAgentDateTimeTooltip(entry.lastActiveAt)} (${formatAgentTime(entry.lastActiveAt, nowMs)})`)]);
     if (entry.status === "past" && entry.endedAt) factRows.push(["Ended", makeTimeEl(entry.endedAt, `${formatAgentDateTimeTooltip(entry.endedAt)} (${formatAgentTime(entry.endedAt, nowMs)})`)]);
     if (entry.launchCwd) factRows.push(["Launch dir", entry.launchCwd]);
@@ -5823,7 +5874,7 @@ export class Dashboard {
       const ul = element("ul", "agent-card__terminals");
       for (const term of terminals) {
         const li = element("li", "agent-card__terminal-item");
-        const liveSess = term.alive ? this.findLiveSessionByTerminal(term.realm, term.server, term.name) : undefined;
+        const liveSess = term.alive ? this.findLiveSessionByTerminal(term.realm, term.server, term.name, term.draftScope) : undefined;
         const alive = Boolean(liveSess);
         const relTime = formatAgentTime(term.lastSeenAt, nowMs);
         const seenPhrase = relTime === "now" ? "active now" : `seen ${relTime}`;
@@ -6301,8 +6352,13 @@ export class Dashboard {
       const stateText = rec.status === "live" && rec.live
         ? (rec.live.state === "attention" ? "Needs attention" : rec.live.state === "working" ? "Working" : rec.live.state === "idle" ? "Idle" : "Live")
         : (rec.endedAt ? `Ended ${formatAgentTime(rec.endedAt, nowMs)}` : "Ended");
-      // P1-5: show THIS terminal's visit count, not the agent's global visit total.
-      const termVisits = rec.terminals.find((t) => t.realm === session.realm && t.server === session.server && t.name === session.name)?.visits ?? rec.visitCount;
+      // P1-5: show THIS terminal incarnation's visit count (matching draftScope
+      // before name so same-name closed incarnations never shadow the live one).
+      const termVisits = (
+        rec.terminals.find((t) => t.draftScope === session.draftScope)
+        ?? rec.terminals.find((t) => !t.draftScope && t.realm === session.realm && t.server === session.server && t.name === session.name)
+        ?? rec.terminals.find((t) => t.realm === session.realm && t.server === session.server && t.name === session.name)
+      )?.visits ?? rec.visitCount;
       const meta = element("span", "session-agents__meta", `${stateText} · ${formatAgentVisitCount(termVisits)}`);
       const copyBtn = element("button", "dashboard-icon-button session-agents__copy");
       copyBtn.type = "button";

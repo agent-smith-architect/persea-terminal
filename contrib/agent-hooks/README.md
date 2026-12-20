@@ -15,12 +15,17 @@ lifecycle events.
 - **Zero effect outside tmux:** hooks exit immediately when `$TMUX` / `$TMUX_PANE`
   are unset.
 - **No sub-agent overwrite:** `persea-terminal agent mark` verifies the invoking
-  agent process owns the pane's controlling TTY (`#{pane_tty}`) and is not
-  nested beneath an already-marked parent agent. Background / headless
-  sub-agents inheriting `$TMUX_PANE` are refused automatically.
+  agent process owns the pane's controlling TTY (`#{pane_tty}`), is not nested
+  beneath an already-marked parent agent, and refuses same-PID `subagent`/`worker`
+  overwrites of an active primary occupant. `persea-agent-hook.sh` also ignores
+  `SubagentStart`, background/nested hook payloads, in-process Antigravity
+  sub-agent/swarm hooks that do not match the invoking `agy` process's open
+  presence lock FD, and any shell with `PERSEA_AGENT_HOOK_DISABLE=1`.
 - **Dedicated tmux sub-agents & swarms:** set `PERSEA_AGENT_ROLE=subagent` (or
   `worker`) in the environment of a dedicated sub-agent tmux session so it
   registers cleanly with a visible scope badge and can be filtered in the UI.
+  For headless non-interactive sub-agent runners sharing a parent tmux pane,
+  export `PERSEA_AGENT_HOOK_DISABLE=1`.
 - **No extra daemons or persistent JSON files:** handoff references (`persea:v1:...`)
   and JSON descriptors are generated on demand.
 
@@ -72,7 +77,7 @@ Add under `"hooks"`:
 
 ### 3. Codex (`codex`) — `~/.codex/hooks.json`
 
-Add entries to `SessionStart`, `UserPromptSubmit`, and `Stop` invoking:
+Add entries to `SessionStart`, `UserPromptSubmit`, `Stop`, and `SessionEnd` invoking:
 
 ```sh
 ~/.local/lib/persea-terminal/persea-agent-hook.sh --provider codex

@@ -50,8 +50,8 @@ finish() {
   exit 0
 }
 
-# Fast-path exit outside tmux: zero process overhead when not inside a tmux pane.
-if [ -z "${TMUX:-}" ] || [ -z "${TMUX_PANE:-}" ] || [ -z "$PROVIDER" ]; then
+# Fast-path exit when explicitly disabled (e.g. headless sub-agent wrappers) or outside tmux.
+if [ "${PERSEA_AGENT_HOOK_DISABLE:-}" = "1" ] || [ -z "${TMUX:-}" ] || [ -z "${TMUX_PANE:-}" ] || [ -z "$PROVIDER" ]; then
   finish
 fi
 
@@ -73,7 +73,13 @@ PARSED="$(printf '%s' "$PAYLOAD" | jq -r '
       (.hookEventName // .hook_event_name // .event // ""),
       (.conversationId // .conversation_id // .sessionId // .session_id // .thread_id // ""),
       (.cwd // (if (.workspacePaths | type) == "array" and (.workspacePaths | length) > 0 then .workspacePaths[0] else "" end) // ""),
-      ((.is_background_agent // .isBackgroundAgent // false) | tostring)
+      (
+        (
+          ([.is_background_agent, .isBackgroundAgent, .is_subagent, .isSubagent] | any(. == true or . == "true"))
+        ) or (
+          ([.parent_conversation_id, .parentConversationId, .parent_session_id, .parentSessionId, .parent_thread_id, .parentThreadId, .subagent_id, .subagentId] | any(type == "string" and length > 0))
+        ) | tostring
+      )
     ] | map(tostring | gsub("[\r\n\t]"; " ")) | .[]
   end
 ' 2>/dev/null || true)"
@@ -99,6 +105,78 @@ if [ "$IS_BG" = "true" ]; then
   finish
 fi
 
+# Antigravity (`agy`) executes lifecycle hooks for in-process sub-agents and
+# swarm workers from the SAME interactive `agy` process (inheriting $TMUX_PANE)
+# without flagging them in hook JSON. Interactive primary conversations hold an
+# open FD on `<presence_dir>/<conv_id>.lock`, whereas in-process sub-agents
+# never acquire a presence lock. If the invoking `agy` process holds one or
+# more open presence lock FDs and none matches CONV_ID, skip cleanly so
+# sub-agents and swarm workers never clobber the pane's primary occupant.
+agy_verify_primary_conversation() {
+  local conv_id="${1,,}"
+  local proc_root="${PERSEA_PROC_ROOT:-/proc}"
+  local presence_dir="${PERSEA_AGY_PRESENCE_DIR:-${HOME}/.gemini/antigravity-cli/presence}"
+  local owner_pid="${PERSEA_AGY_HOOK_OWNER_PID:-}"
+
+  if [ -z "$owner_pid" ]; then
+    local cur="${PPID:-0}"
+    local hop=0
+    local stat_line comm rest ppid
+    while [ "$hop" -lt 8 ] && [ "$cur" -gt 1 ] && [ -r "$proc_root/$cur/stat" ]; do
+      IFS= read -r stat_line < "$proc_root/$cur/stat" || break
+      comm="${stat_line#*(}"
+      comm="${comm%)*}"
+      case "$comm" in
+        agy|antigravity)
+          owner_pid="$cur"
+          break
+          ;;
+        sh|bash|dash|zsh|ash|ksh|fish|env|timeout)
+          ;;
+        *)
+          # Stop at any non-wrapper intermediate process so we only inspect
+          # the directly invoking Antigravity process.
+          break
+          ;;
+      esac
+      rest="${stat_line##*) }"
+      read -r _ ppid _ <<< "$rest" || break
+      case "$ppid" in
+        ''|*[!0-9]*) break ;;
+      esac
+      [ "$ppid" = "$cur" ] && break
+      cur="$ppid"
+      hop=$((hop + 1))
+    done
+  fi
+
+  [ -n "$owner_pid" ] && [ -d "$proc_root/$owner_pid/fd" ] || return 0
+
+  local has_lock=0
+  local matched=0
+  local target base stem
+  while IFS= read -r target; do
+    case "$target" in
+      "$presence_dir"/*.lock|*/antigravity-cli/presence/*.lock)
+        base="${target##*/}"
+        stem="${base%.lock}"
+        if [[ "$stem" =~ ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$ ]]; then
+          has_lock=1
+          if [ -n "$conv_id" ] && [ "${stem,,}" = "$conv_id" ]; then
+            matched=1
+            break
+          fi
+        fi
+        ;;
+    esac
+  done < <(readlink "$proc_root/$owner_pid/fd"/* 2>/dev/null || true)
+
+  if [ "$has_lock" -eq 1 ] && [ "$matched" -eq 0 ]; then
+    return 1
+  fi
+  return 0
+}
+
 ACTION="mark"
 STATE=""
 UPDATE_ONLY=0
@@ -106,7 +184,7 @@ case "$EVENT" in
   SessionStart|sessionStart|session_start)
     STATE="idle"
     ;;
-  PreInvocation|UserPromptSubmit|beforeSubmitPrompt|user_prompt_submit|SubagentStart|subagent_start)
+  PreInvocation|UserPromptSubmit|beforeSubmitPrompt|user_prompt_submit)
     STATE="working"
     ;;
   Notification|PermissionRequest|notification|permission_request)
@@ -121,8 +199,16 @@ case "$EVENT" in
     ACTION="clear"
     ;;
   *)
-    # Unrecognized event: exit cleanly without overwriting an active state.
+    # Unrecognized or sub-agent event: exit cleanly without overwriting active state.
     finish
+    ;;
+esac
+
+case "$PROVIDER" in
+  antigravity|agy)
+    if ! agy_verify_primary_conversation "$CONV_ID"; then
+      finish
+    fi
     ;;
 esac
 

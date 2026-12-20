@@ -4,6 +4,7 @@ import {
   agentProviderDescriptor,
   buildAgentDescriptorJSON,
   canonicalAgentKind,
+  effectiveLiveAgentActivity,
   encodePerseaSessionRef,
   formatAgentHandoffBlock,
   formatAgentTime,
@@ -107,6 +108,10 @@ function equal<T>(actual: T, expected: T, message?: string): void {
   equal(presentAgentState(parsed!, (1_790_000_000 + 20 * 60) * 1000).label, "Present");
   // After 20 minutes WITH recent terminal output, working stays Working!
   equal(presentAgentState(parsed!, (1_790_000_000 + 20 * 60) * 1000, 1_790_000_000 + 19 * 60).label, "Working");
+  // effectiveLiveAgentActivity picks newest valid timestamp across lastActiveAt, reportedAt, and outputActivity (clamping future skew).
+  equal(effectiveLiveAgentActivity(parsed!, 1_790_000_120, 1_790_000_200 * 1000), 1_790_000_120);
+  equal(effectiveLiveAgentActivity({ lastActiveAt: 1_790_000_180, reportedAt: 1_790_000_050 }, 1_790_000_100, 1_790_000_200 * 1000), 1_790_000_180);
+  equal(effectiveLiveAgentActivity({ lastActiveAt: 1_790_999_999, reportedAt: 1_790_000_050 }, undefined, 1_790_000_200 * 1000), 1_790_000_050);
 
   // Attention NEVER decays after 15+ minutes.
   const waiting = parseAgentOccupant({
@@ -180,7 +185,7 @@ function equal<T>(actual: T, expected: T, message?: string): void {
   assert(Array.isArray(plainDesc.workspaces) && (plainDesc.workspaces as string[])[0] === "Backend", "plain terminal snapshot workspaces");
 
   const tip = formatAgentTooltip(session, ["Backend"], 1_790_000_060 * 1000);
-  assert(tip.includes("Antigravity") && tip.includes("Handle: ag_k7v2aaab") && tip.includes("Launch dir:") && tip.includes("Pane dir:") && tip.includes("Workspaces: Backend"), "rich tooltip includes handle, launch+pane dirs and workspaces");
+  assert(tip.includes("Antigravity") && tip.includes("Handle: ag_k7v2aaab") && tip.includes("First seen:") && tip.includes("Launch dir:") && tip.includes("Pane dir:") && tip.includes("Workspaces: Backend"), "rich tooltip includes handle, first seen, launch+pane dirs and workspaces");
 
   assert(sessionMatchesAgentSearch(session, "ag_k7v2aaab", ["Backend"]), "search matches short handle");
   assert(sessionMatchesAgentSearch(session, "00000000-0000", ["Backend"]), "search matches conversation ID");

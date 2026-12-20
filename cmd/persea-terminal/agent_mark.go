@@ -683,6 +683,16 @@ func runAgentMarkCommand(args []string, stdout, stderr io.Writer) error {
 	if !ok {
 		return fail(fmt.Errorf("invalid --role %q (allowed: primary, subagent, worker, ephemeral)", rawRole))
 	}
+	// Never let an in-process sub-agent or worker role overwrite or downgrade an
+	// already-marked live primary conversation on the exact same process (even
+	// if the incoming mark omitted or echoed --id).
+	if existing != nil &&
+		existing.PID == candidate.PID &&
+		existing.Start == candidate.StartTime &&
+		(existing.Role == "" || existing.Role == proto.AgentRolePrimary) &&
+		(normRole == proto.AgentRoleSubagent || normRole == proto.AgentRoleWorker) {
+		return fail(fmt.Errorf("refusing to overwrite primary occupant on pane %s with %s role from same pid %d", paneID, normRole, candidate.PID))
+	}
 	normState := strings.ToLower(strings.TrimSpace(*state))
 	if normState == "" {
 		normState = proto.AgentStateUnknown

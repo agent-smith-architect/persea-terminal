@@ -1803,7 +1803,9 @@ export class SessionSwitcherView {
         seenPastHandles.add(record.handle);
         const lastTerm = record.terminals[0];
         const liveSession = lastTerm && lastTerm.alive
-          ? this.inventory.sessions.find((s) => s.realm === lastTerm.realm && s.server === lastTerm.server && s.name === lastTerm.name)
+          ? (lastTerm.draftScope
+            ? this.inventory.sessions.find((s) => s.draftScope === lastTerm.draftScope)
+            : this.inventory.sessions.find((s) => s.realm === lastTerm.realm && s.server === lastTerm.server && s.name === lastTerm.name))
           : undefined;
         const isCurrent = liveSession !== undefined && liveSession.draftScope === currentScope;
         const siblingLive = liveSession !== undefined && !isCurrent && this.hostCallbacks.siblingLiveScopes?.().has(liveSession.draftScope) === true;
