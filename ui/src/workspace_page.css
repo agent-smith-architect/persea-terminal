@@ -146,9 +146,11 @@ body.ws-document {
 }
 .ws-workspace-header button.ws-workspace-switcher__trigger {
   flex: 0 0 auto;
-  min-height: 26px;
-  padding: .1rem .4rem;
+  height: var(--pc-h);
+  min-height: var(--pc-h);
+  padding: 0 .42rem;
   border-color: transparent;
+  border-radius: var(--pc-r);
   background: transparent;
   color: var(--ws-muted);
   font-size: .75rem;
@@ -187,9 +189,11 @@ body.ws-document {
 .ws-workspace-switcher__overflow[hidden] { display: none; }
 .ws-workspace-header button.ws-workspace-edit {
   flex: 0 0 auto;
-  min-height: 26px;
-  padding: .1rem .42rem;
+  height: var(--pc-h);
+  min-height: var(--pc-h);
+  padding: 0 .48rem;
   border-color: transparent;
+  border-radius: var(--pc-r);
   background: transparent;
   color: var(--ws-muted);
   font-size: .75rem;
@@ -234,9 +238,10 @@ body.ws-document {
 .ws-workspace-scratch-badge[hidden] { display: none; }
 .ws-workspace-switcher__chevron {
   flex: 0 0 auto;
+  display: block;
+  width: 12px;
+  height: 12px;
   color: currentColor;
-  font-size: .76rem;
-  line-height: 1;
 }
 
 /* Workspace switcher popover: positioned below the header without shifting layout. */
@@ -509,7 +514,7 @@ body.ws-document {
 .ws-workspace-switcher__reset-order:hover { border-color: var(--ws-accent); color: var(--ws-fg); }
 .ws-workspace-switcher__reset-order:focus-visible { outline: 2px solid var(--ws-accent); outline-offset: 2px; }
 .ws-workspace-header__spacer { flex: 1 1 auto; min-width: .25rem; }
-.ws-workspace-header__actions { display: flex; flex: 0 0 auto; align-items: center; gap: .35rem; }
+.ws-workspace-header__actions { display: flex; flex: 0 0 auto; align-items: center; gap: 6px; }
 .ws-workspace-header button,
 .ws-workspace-header a {
   box-sizing: border-box;
@@ -517,10 +522,11 @@ body.ws-document {
   align-items: center;
   justify-content: center;
   gap: .3rem;
-  min-height: 28px;
+  height: var(--pc-h);
+  min-height: var(--pc-h);
   border: 1px solid var(--ws-border-strong);
-  border-radius: .38rem;
-  padding: .15rem .5rem;
+  border-radius: var(--pc-r);
+  padding: 0 .55rem;
   color: var(--ws-fg);
   background: var(--ws-chrome);
   font: inherit;
@@ -561,18 +567,36 @@ body.ws-document {
 .ws-workspace-zoom[aria-pressed="true"],
 .ws-workspace-files[aria-pressed="true"],
 .ws-workspace-notes[aria-pressed="true"],
-.ws-workspace-quick-shell[aria-pressed="true"] {
+.ws-workspace-quick-shell[aria-pressed="true"],
+.ws-workspace-agents[aria-expanded="true"] {
   border-color: var(--ws-accent);
   background: color-mix(in srgb, var(--ws-accent) 18%, var(--ws-chrome));
   color: var(--ws-fg);
 }
-.ws-workspace-quick-shell,
-.ws-workspace-files,
-.ws-workspace-notes,
 .ws-workspace-dashboard {
   display: inline-flex;
   align-items: center;
   gap: 5px;
+  height: var(--pc-h);
+  padding: 0 10px;
+  font-weight: 600;
+}
+@media (max-width: 720px) {
+  .ws-workspace-header a.ws-workspace-dashboard {
+    padding: 0 6px;
+    min-width: var(--pc-h);
+  }
+  .ws-workspace-dashboard__label {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+    border: 0;
+  }
 }
 .ws-header-icon {
   width: 14px;
@@ -584,6 +608,7 @@ body.ws-document {
 .ws-workspace-quick-shell__dot {
   width: 6px;
   height: 6px;
+  flex: 0 0 6px;
   border-radius: 999px;
   background: #f59e0b;
   box-shadow: 0 0 0 2px rgba(245, 158, 11, 0.28);
@@ -609,7 +634,7 @@ body.ws-document {
 body[data-ws-theme="rose-pine-dawn"] .ws-workspace-quick-shell__count {
   color: #b45309;
 }
-.ws-workspace-quick-shell[data-ws-quick-shell-live="true"] {
+.ws-workspace-header button.ws-workspace-quick-shell[data-ws-quick-shell-live="true"] {
   border-style: dashed;
   border-color: color-mix(in srgb, #f59e0b 75%, var(--ws-border));
 }
@@ -655,8 +680,9 @@ body[data-ws-theme="rose-pine-dawn"] .ws-workspace-quick-shell__count {
 .ws-workspace-header button.ws-pane-pill {
   flex: 0 1 auto;
   max-width: 13rem;
-  min-height: 25px;
-  padding: .1rem .52rem;
+  height: var(--pc-h-sm);
+  min-height: var(--pc-h-sm);
+  padding: 0 .52rem;
   border: 1px solid var(--ws-border);
   border-radius: 999px;
   background: var(--ws-bg);

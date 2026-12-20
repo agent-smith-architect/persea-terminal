@@ -70,7 +70,7 @@ async function main() {
       const now = Math.floor(Date.now() / 1000);
       [60, 5, -3600, 60, undefined, 30].forEach((ago, i) => { if (ago === undefined) delete fixture.state.sessions[i].output_activity; else fixture.state.sessions[i].output_activity = now - ago; });
       await refreshed();
-      assert((await page.locator('.dashboard-sort-toggle').textContent()) === 'Sort: Output', `${shape.name}: default sort must be Output`);
+      assert((await page.locator('.dashboard-sort-toggle').textContent()) === 'Output', `${shape.name}: default sort must be Output`);
       assert((await listed()).join(',') === 'tm3,tm7,tm2,tm5,tm4,tm6', `${shape.name}: default All order is not latest output first: ${await listed()}`);
       assert(await page.locator('.dashboard-results').textContent() === '6 live sessions', `${shape.name}: All is not a full list`);
       // The edited row moves to the top, then (another row) down past a neighbour.
@@ -95,10 +95,10 @@ async function main() {
       const reads = () => fixture.state.requests.filter(r => r.path !== '/api/session-previews').length, beforeSwitch = reads();
       await page.locator('.dashboard-sort-toggle').click();
       assert(reads() === beforeSwitch, `${shape.name}: sort toggle made a request of its own`);
-      assert((await page.locator('.dashboard-sort-toggle').textContent()) === 'Sort: Name', `${shape.name}: sort toggle did not switch to Name`);
+      assert((await page.locator('.dashboard-sort-toggle').textContent()) === 'Name', `${shape.name}: sort toggle did not switch to Name`);
       assert((await listed()).join(',') === 'tm2,tm3,tm4,tm5,tm6,tm7', `${shape.name}: Name sort lost alphabetical order: ${await listed()}`);
       await page.locator('.dashboard-sort-toggle').click();
-      assert((await page.locator('.dashboard-sort-toggle').textContent()) === 'Sort: Output', `${shape.name}: sort toggle did not return to Output`);
+      assert((await page.locator('.dashboard-sort-toggle').textContent()) === 'Output', `${shape.name}: sort toggle did not return to Output`);
 
       // Main list pagination when > 10 sessions exist on a server.
       phase = `${shape.name}:main-pagination`;

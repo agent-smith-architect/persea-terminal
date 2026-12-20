@@ -99,14 +99,14 @@ Session rows share their metadata wording with the terminal's session menu:
   agents can read protected sessions but cannot send input or unlock them.
 - **Agent sessions index and handoff:** when a live pane publishes verified
   coding-agent metadata through `persea-terminal agent mark` (see
-  `contrib/agent-hooks/`), regular session rows show a provider monogram and
-  state tooltip, and the Sessions filter bar exposes an **Agents** view with
-  workspace and sub-agent (`Sub-agents`) filters plus **Insert ref**,
-  **Copy ref**, and **Copy JSON** handoff actions (`persea:v1:...` references).
-  **Settings → Agent sessions** lets each device toggle the index, choose
-  whether the Dashboard opens directly on **Agents**, show or hide sub-agents
-  by default, and enable or disable individual coding-agent providers (all
-  enabled by default, including custom lowercase slugs).
+  `contrib/agent-hooks/`), regular session rows show a neutral provider monogram
+  with a state dot and hover tooltip, and the Sessions segmented bar exposes a
+  workspace-grouped **Agents** view with workspace and `Sub-agents` filters plus
+  **Insert ref**, **Copy ref**, and **Copy JSON** handoff actions
+  (`persea:v1:...` references). **Settings → Agent sessions** lets each device
+  toggle the index, choose whether the Dashboard opens directly on **Agents**,
+  include sub-agents by default, and enable or disable individual coding-agent
+  providers (all enabled by default, including custom lowercase slugs).
 - **API input and Take over:** while an agent is actively writing through the
   Agent API, the session row shows an **API input** pill with a one-click
   **Take over** button (`/api/agent-takeover`) that immediately pauses API

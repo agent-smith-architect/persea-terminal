@@ -1,3 +1,4 @@
+import "./chrome_controls.css";
 import { installTapFeedback } from "./tap_feedback";
 import { hasDraft, preserveFocus, reconcileChildren } from "./dashboard_dom";
 import { compareSessionNames, knownOutputTime, sessionMetadata, SESSION_METADATA_HELP } from "./session_metadata";
@@ -23,7 +24,26 @@ import { clearTerminalFontContext, pruneWorkspaceFontContexts, workspaceFontCont
 import { defaultSessionState, landingMemoryState, parseDefaultSessionPreference, newOperationId, pendingIdentityFromSession, readLastSession, stagePendingSession, type DefaultSessionPreference, type DefaultSessionState, type LastSessionRecord } from "./session_memory";
 import { PANE_CAP, addLeaf, arrangeWithPreset, availablePresetsForCount, leaf, leafEntries, presetLabel, removeLeaf, sameSession, sessionKey, type SessionSelector, type WorkspaceLayoutPreset, type WorkspaceNode } from "./workspace_model";
 import { renderWorkspaceDiagram } from "./workspace_diagram";
-import { filesTreeIcon, workspaceFolderIcon } from "./workspace_icons";
+import {
+  arrowRightIcon,
+  copyIcon,
+  filesTreeIcon,
+  insertIcon,
+  sortIcon,
+  starIcon,
+  workspaceFolderIcon,
+} from "./workspace_icons";
+import {
+  UNASSIGNED_AGENT_GROUP_KEY,
+  UNASSIGNED_AGENT_GROUP_LABEL,
+  buildSavedWorkspaceIdsIndex,
+  compactDirectoryTail,
+  compactRelativeAge,
+  groupAgentsByWorkspace,
+  savedWorkspaceGroupSpecs,
+  type AgentGroupCurrentWorkspace,
+  type AgentWorkspaceGroup,
+} from "./agent_groups";
 import {
   COMPOSER_FONT_SIZE_MAX,
   COMPOSER_FONT_SIZE_MIN,
@@ -514,8 +534,21 @@ function clearAliasReloadFlag(event: Event): void {
 type PagerView = Readonly<{ el: HTMLElement; prev: HTMLButtonElement; next: HTMLButtonElement; status: HTMLElement }>;
 type SessionRow = Readonly<{ el: HTMLElement; update(session: DashboardSession): void; dispose(): void; current(): DashboardSession }>;
 type SessionView = Readonly<{ el: HTMLElement; session: DashboardSession }>;
-type ServerView = Readonly<{ el: HTMLElement; body: HTMLElement; toggle: HTMLButtonElement; pager: PagerView; key: string; label: string; hasError: boolean; sessions: readonly SessionView[] }>;
+type ServerView = Readonly<{ el: HTMLElement; body: HTMLElement; grid: HTMLElement; toggle: HTMLButtonElement; pager: PagerView; key: string; label: string; hasError: boolean; sessions: readonly SessionView[] }>;
 type RealmView = Readonly<{ el: HTMLElement; hasError: boolean; servers: readonly ServerView[] }>;
+type AgentGroupView = Readonly<{
+  el: HTMLElement;
+  toggle: HTMLButtonElement;
+  iconHost: HTMLElement;
+  titleEl: HTMLElement;
+  currentPill: HTMLElement;
+  countPill: HTMLElement;
+  openLink: HTMLAnchorElement;
+  body: HTMLElement;
+  grid: HTMLElement;
+  pager: PagerView;
+  key: string;
+}>;
 
 export type WorkspaceSwitchOutcome = "switched" | "current" | "blocked" | "conflict";
 
@@ -550,6 +583,7 @@ export class Dashboard {
   private overlayWorkspaceBadge?: HTMLElement;
   private overlaySaveBadge?: HTMLElement;
   private workspacesLoaded = false;
+  private workspacesLoading = false;
   private workspaceSerial = 0;
   private lastUpdated?: number;
   private refreshPending = false;
@@ -572,9 +606,14 @@ export class Dashboard {
   private workspaceFilterId = "";
   private showSubagentsFilter?: boolean;
   private readonly listModes = element("div", "dashboard-list-modes");
+  private readonly segmentedModes = element("div", "dashboard-segmented");
   private readonly secondaryFilters = element("div", "dashboard-secondary-filters");
   private readonly workspaceFilterSelect = element("select", "dashboard-workspace-filter");
   private readonly subagentsToggle = element("button", "dashboard-subagents-toggle");
+  private readonly agentGroupsCard = element("section", "realm-card agent-groups-card");
+  private readonly agentGroupNodes = new Map<string, AgentGroupView>();
+  private readonly agentGroupPages = new Map<string, number>();
+  private agentExtraWorkspaces = new Map<string, readonly string[]>();
   private syncAgentSettings?: () => void;
   private lastWorkspaceFilterSignature = "";
   private cachedWorkspaceIndexSource?: readonly WorkspaceRecord[];
@@ -763,12 +802,13 @@ export class Dashboard {
     try { this.collapsedGroups = readCollapsedGroups(window.localStorage); } catch { /* collapse is only a device hint */ }
     this.readDeviceHints();
     const search = element("div", "dashboard-search");
+    const searchWrap = element("div", "dashboard-search-wrap");
     this.searchInput.type = "search"; this.searchInput.name = "session-filter"; this.searchInput.placeholder = "Filter sessions, agents, projects…"; this.searchInput.autocomplete = "off";
     this.searchInput.setAttribute("aria-label", "Filter sessions by name or alias");
-    this.searchInput.addEventListener("input", () => { this.keyboardActiveCardId = undefined; this.filterQuery = this.searchInput.value; this.serverPages.clear(); this.applyPresentation(); });
+    this.searchInput.addEventListener("input", () => { this.keyboardActiveCardId = undefined; this.filterQuery = this.searchInput.value; this.serverPages.clear(); this.agentGroupPages.clear(); this.applyPresentation(); });
     this.searchInput.addEventListener("blur", () => { this.keyboardActiveCardId = undefined; this.syncSearchKeyboardActiveDom(false); });
     const clear = element("button", "dashboard-search-clear", "×"); clear.type = "button"; clear.setAttribute("aria-label", "Clear session filter");
-    clear.addEventListener("click", () => { this.keyboardActiveCardId = undefined; this.searchInput.value = ""; this.filterQuery = ""; this.serverPages.clear(); this.applyPresentation(); this.searchInput.focus(); });
+    clear.addEventListener("click", () => { this.keyboardActiveCardId = undefined; this.searchInput.value = ""; this.filterQuery = ""; this.serverPages.clear(); this.agentGroupPages.clear(); this.applyPresentation(); this.searchInput.focus(); });
     this.searchInput.addEventListener("keydown", (event) => {
       if (!event.isTrusted || event.isComposing || event.keyCode === 229) return;
       if (event.key === "Escape") {
@@ -817,7 +857,10 @@ export class Dashboard {
         event.preventDefault();
       }
     });
-    search.append(this.searchInput, clear, this.refreshButton);
+    searchWrap.append(this.searchInput, clear);
+    search.append(searchWrap, this.refreshButton);
+    this.agentGroupsCard.hidden = true;
+    this.agentGroupsCard.setAttribute("aria-label", "Agent sessions by workspace");
     this.status.setAttribute("role", "status"); this.status.setAttribute("aria-live", "polite"); this.workspacePanel.setAttribute("aria-label", "Workspaces");
     if (isOverlay) {
       this.root.classList.add("dashboard", "dashboard--overlay");
@@ -854,17 +897,21 @@ export class Dashboard {
       this.listMode = "agents";
     }
     this.listModes.setAttribute("aria-label", "Session lists");
+    this.segmentedModes.setAttribute("role", "group");
+    this.segmentedModes.setAttribute("aria-label", "Filter mode");
     for (const [mode, label] of LIST_MODES) {
       const button = element("button", undefined, label); button.type = "button"; button.dataset.mode = mode;
       if (mode === "agents" && !this.agentPrefs.enabled) button.hidden = true;
-      button.addEventListener("click", () => { this.listMode = mode; this.serverPages.clear(); if (this.inventory) preserveFocus(() => this.render(this.inventory!)); else this.applyPresentation(); });
-      this.listModes.append(button);
+      button.addEventListener("click", () => { this.listMode = mode; this.serverPages.clear(); this.agentGroupPages.clear(); if (this.inventory) preserveFocus(() => this.render(this.inventory!)); else this.applyPresentation(); });
+      this.segmentedModes.append(button);
     }
+    this.listModes.append(this.segmentedModes);
     this.workspaceFilterSelect.setAttribute("aria-label", "Filter by workspace");
     this.workspaceFilterSelect.title = "Filter sessions by workspace";
     this.workspaceFilterSelect.addEventListener("change", () => {
       this.workspaceFilterId = this.workspaceFilterSelect.value;
       this.serverPages.clear();
+      this.agentGroupPages.clear();
       this.applyPresentation();
     });
     this.subagentsToggle.type = "button";
@@ -872,6 +919,7 @@ export class Dashboard {
       const current = this.showSubagentsFilter ?? this.agentPrefs.showSubagents;
       this.showSubagentsFilter = !current;
       this.serverPages.clear();
+      this.agentGroupPages.clear();
       this.applyPresentation();
     });
     this.secondaryFilters.append(this.workspaceFilterSelect, this.subagentsToggle);
@@ -888,6 +936,7 @@ export class Dashboard {
     this.sortToggle.addEventListener("click", () => {
       this.sortMode = this.sortMode === "output" ? "name" : "output";
       this.serverPages.clear();
+      this.agentGroupPages.clear();
       this.syncSortToggle();
       if (this.inventory) preserveFocus(() => this.render(this.inventory!));
     });
@@ -1092,6 +1141,7 @@ export class Dashboard {
       this.searchInput.value = "";
       this.filterQuery = "";
       this.serverPages.clear();
+      this.agentGroupPages.clear();
       this.applyPresentation();
       this.searchInput.focus({ preventScroll: true });
       return true;
@@ -1121,7 +1171,7 @@ export class Dashboard {
     const heading = element("summary", "dashboard-appearance__summary", "Keyboard");
     const body = element("div", "dashboard-settings-body");
     const note = element("p", "dashboard-appearance__note", "Customize the key bar, favorites and prefixes. Shared defaults apply to every terminal, with optional customization for this device.");
-    const open = element("button", "dashboard-refresh", "Customize keyboard"); open.type = "button";
+    const open = element("button", "dashboard-settings-action", "Customize keyboard"); open.type = "button";
     const editor = new KeyboardSettings();
     this.cleanup.push(() => editor.dispose());
     open.addEventListener("click", () => editor.open(open));
@@ -1137,7 +1187,7 @@ export class Dashboard {
     const note = element("p", "dashboard-appearance__note", "Index live coding agents across tmux panes, show hover tooltips, and copy structured handoff references. All providers are enabled by default and new harnesses are discovered automatically.");
 
     const toggleRow = (labelText: string, onChange: (checked: boolean) => void): Readonly<{ label: HTMLLabelElement; input: HTMLInputElement }> => {
-      const label = element("label", "dashboard-agent-toggle");
+      const label = element("label", "dashboard-check");
       const input = element("input");
       input.type = "checkbox";
       input.addEventListener("change", () => onChange(input.checked));
@@ -1145,15 +1195,17 @@ export class Dashboard {
       return { label, input };
     };
 
-    const enabledToggle = toggleRow("Show agent sessions, badges & tooltips", (checked) => {
+    const togglesGrid = element("div", "dashboard-check-grid");
+    const enabledToggle = toggleRow("Show agents, badges & tooltips", (checked) => {
       writeAgentPreferences({ ...this.agentPrefs, enabled: checked });
     });
-    const defaultAgentsToggle = toggleRow("Open Dashboard on Agents view by default", (checked) => {
+    const defaultAgentsToggle = toggleRow("Start Dashboard on Agents", (checked) => {
       writeAgentPreferences({ ...this.agentPrefs, defaultDashboardToAgents: checked });
     });
-    const subagentsToggle = toggleRow("Include sub-agents & workers in Agents view", (checked) => {
+    const subagentsToggle = toggleRow("Include sub-agents", (checked) => {
       writeAgentPreferences({ ...this.agentPrefs, showSubagents: checked });
     });
+    togglesGrid.append(enabledToggle.label, defaultAgentsToggle.label, subagentsToggle.label);
 
     const providersWrap = element("div", "dashboard-agent-providers");
     const providersHeading = element("span", "dashboard-appearance__caption", "Enabled agent harnesses");
@@ -1178,7 +1230,7 @@ export class Dashboard {
       }
       const kinds = knownAgentProviderKinds(observed);
       const enabledCount = kinds.filter((kind) => isAgentProviderEnabled(kind, prefs)).length;
-      assignText(summaryMeta, !prefs.enabled ? "Off" : `${enabledCount}/${kinds.length} active`);
+      assignText(summaryMeta, !prefs.enabled ? "Off" : `On · ${enabledCount}/${kinds.length}`);
 
       const focusedProvider = document.activeElement instanceof HTMLElement && providersList.contains(document.activeElement)
         ? document.activeElement.dataset.provider
@@ -1192,10 +1244,8 @@ export class Dashboard {
         btn.disabled = !prefs.enabled;
         btn.setAttribute("aria-pressed", String(active));
         btn.dataset.provider = kind;
-        btn.dataset.agentAccent = desc.accent;
         btn.title = `${active ? "Disable" : "Enable"} ${desc.label} agent metadata`;
         const mono = element("span", "agent-monogram", desc.monogram);
-        mono.dataset.agentAccent = desc.accent;
         mono.setAttribute("aria-hidden", "true");
         btn.append(mono, element("span", undefined, desc.label));
         btn.addEventListener("click", () => {
@@ -1211,7 +1261,7 @@ export class Dashboard {
     this.syncAgentSettings = sync;
     sync();
 
-    body.append(note, enabledToggle.label, defaultAgentsToggle.label, subagentsToggle.label, providersWrap);
+    body.append(note, togglesGrid, providersWrap);
     card.append(summary, body);
     return card;
   }
@@ -1241,8 +1291,16 @@ export class Dashboard {
     return this.cachedWorkspacesBySession.get(sessionKey({ realm: session.realm, server: session.server, name: session.name })) ?? [];
   }
 
-  private sessionInWorkspace(session: Pick<DashboardSession, "realm" | "server" | "name">, workspaceId: string): boolean {
+  private sessionInWorkspace(session: Pick<DashboardSession, "realm" | "server" | "name" | "draftScope">, workspaceId: string): boolean {
     if (!workspaceId) return true;
+    const activeId = this.host.kind === "overlay" ? this.host.activeWorkspaceId() : undefined;
+    const inActive = this.host.kind === "overlay" && this.host.activeSessionScopes().has(session.draftScope);
+    if (workspaceId === UNASSIGNED_AGENT_GROUP_KEY) {
+      if (inActive) return false;
+      this.ensureWorkspaceSessionIndex();
+      return (this.cachedWorkspaceIdsBySession.get(sessionKey({ realm: session.realm, server: session.server, name: session.name }))?.size ?? 0) === 0;
+    }
+    if (activeId && workspaceId === activeId && inActive) return true;
     this.ensureWorkspaceSessionIndex();
     return this.cachedWorkspaceIdsBySession.get(sessionKey({ realm: session.realm, server: session.server, name: session.name }))?.has(workspaceId) ?? false;
   }
@@ -1259,6 +1317,9 @@ export class Dashboard {
     for (const rec of records) {
       if (activeId && rec.workspaceId === activeId) continue;
       entries.push({ value: rec.workspaceId, label: rec.name });
+    }
+    if (activeId || records.length > 0) {
+      entries.push({ value: UNASSIGNED_AGENT_GROUP_KEY, label: UNASSIGNED_AGENT_GROUP_LABEL });
     }
     const sig = JSON.stringify(entries);
     if (sig !== this.lastWorkspaceFilterSignature) {
@@ -1298,7 +1359,10 @@ export class Dashboard {
   private syncSortToggle(): void {
     const byOutput = this.sortMode === "output";
     this.sortToggle.dataset.sort = this.sortMode;
-    this.sortToggle.textContent = byOutput ? "Sort: Output" : "Sort: Name";
+    this.sortToggle.replaceChildren(
+      sortIcon("dashboard-action-icon"),
+      element("span", undefined, byOutput ? "Output" : "Name"),
+    );
     this.sortToggle.title = byOutput ? "Latest output first — click to sort by name" : "Sorted by name — click to sort by latest output";
     this.sortToggle.setAttribute("aria-label", byOutput ? "Sort order: latest output first. Switch to name order" : "Sort order: name. Switch to latest output first");
   }
@@ -1327,7 +1391,7 @@ export class Dashboard {
       element("span", undefined, `Quick Shell width (${QUICK_SHELL_MIN_COLS}\u2013${QUICK_SHELL_MAX_COLS} cols)`),
       qsColsInput,
     );
-    const qsColsSave = element("button", "dashboard-refresh dashboard-sessions-setting__save", "Save width");
+    const qsColsSave = element("button", "dashboard-settings-action dashboard-sessions-setting__save", "Save width");
     qsColsSave.type = "button";
     qsCustomRow.append(qsColsField, qsColsSave);
 
@@ -1395,7 +1459,7 @@ export class Dashboard {
         commitCustomCols();
       }
     });
-    const resetBtn = element("button", "dashboard-refresh", "Reset Quick Shell layout");
+    const resetBtn = element("button", "dashboard-settings-action", "Reset Quick Shell layout");
     resetBtn.type = "button";
     resetBtn.addEventListener("click", () => {
       resetQuickShellLayout(window);
@@ -1472,7 +1536,7 @@ export class Dashboard {
     rowsInput.min = String(SESSION_CREATE_MIN_ROWS); rowsInput.max = String(SESSION_CREATE_MAX_ROWS);
     rowsInput.setAttribute("aria-label", "Custom rows");
     rowsField.append(element("span", undefined, `Rows (${SESSION_CREATE_MIN_ROWS}\u2013${SESSION_CREATE_MAX_ROWS})`), rowsInput);
-    const customSave = element("button", "dashboard-refresh", "Save size");
+    const customSave = element("button", "dashboard-settings-action", "Save size");
     customSave.type = "button";
     customRow.append(colsField, rowsField, customSave);
     const setCustomVisible = (visible: boolean): void => {
@@ -1850,6 +1914,7 @@ export class Dashboard {
       if (inventory.favoritesRevision !== undefined && inventory.favoritesRevision > this.favorites.snapshot().revision) void this.favorites.load(true, inventory.favoritesRevision);
       const shouldLoadWorkspaces = reason === "manual" || reason === "mutation"
         || !this.workspacePanel.hidden
+        || this.listMode === "agents"
         || (reason === "initial" && (this.host.kind === "page" || !this.workspacesLoaded));
       if (shouldLoadWorkspaces) void this.refreshWorkspaces();
       this.status.textContent = "";
@@ -1871,6 +1936,7 @@ export class Dashboard {
 
   private async refreshWorkspaces(): Promise<void> {
     const serial = ++this.workspaceSerial;
+    this.workspacesLoading = true;
     try {
       const list = await this.workspaceAPI.list();
       if (serial !== this.workspaceSerial || this.destroyed) return;
@@ -1894,6 +1960,8 @@ export class Dashboard {
       this.workspaceStatus.replaceChildren(status, retry);
       this.workspaceStatus.dataset.refreshFailure = "true";
       if (!this.workspaceStatus.isConnected) this.workspacePanel.append(this.workspaceStatus);
+    } finally {
+      if (serial === this.workspaceSerial) this.workspacesLoading = false;
     }
   }
 
@@ -2924,7 +2992,7 @@ export class Dashboard {
       reconcileChildren(section, [title, failure, ...servers.map(server => server.el)]);
       view.push({ el: section, hasError: !!realm.error, servers });
     }
-    reconcileChildren(this.content, view.map(realm => realm.el));
+    reconcileChildren(this.content, [...view.map(realm => realm.el), this.agentGroupsCard]);
     const singleGroup = inventory.realms.length === 1 && inventory.realms[0]!.servers.length === 1;
     if (singleGroup) this.content.dataset.singleGroup = "true";
     else delete this.content.dataset.singleGroup;
@@ -3088,8 +3156,111 @@ export class Dashboard {
       control.removeAttribute("aria-disabled");
       control.removeAttribute("aria-busy");
       if (control instanceof HTMLButtonElement) control.disabled = false;
+      if (!this.destroyed && this.inventory) this.applyPresentation();
     }
   }
+  private isCardPinnedInPlace(el: HTMLElement): boolean {
+    return el.dataset.openPending === "true" || el.querySelector("dialog[open]") !== null;
+  }
+
+  private watchPinnedCard(card: HTMLElement): void {
+    if (card.dataset.reconcileWatching === "true") return;
+    const openDialog = card.querySelector<HTMLDialogElement>("dialog[open]");
+    if (!openDialog) return;
+    card.dataset.reconcileWatching = "true";
+    openDialog.addEventListener("close", () => {
+      delete card.dataset.reconcileWatching;
+      if (!this.destroyed) queueMicrotask(() => { if (!this.destroyed) this.applyPresentation(); });
+    }, { once: true });
+  }
+
+  private safeReconcileCards(parent: HTMLElement, desired: readonly HTMLElement[]): readonly HTMLElement[] {
+    const pinnedHere = Array.from(parent.children).filter(
+      (child): child is HTMLElement => child instanceof HTMLElement && child.classList.contains("session-card") && this.isCardPinnedInPlace(child),
+    );
+    for (const card of pinnedHere) this.watchPinnedCard(card);
+    const movableDesired = desired.filter((card) => {
+      if (card.parentElement !== null && card.parentElement !== parent && this.isCardPinnedInPlace(card)) {
+        this.watchPinnedCard(card);
+        return false;
+      }
+      return true;
+    });
+    const finalDesired = [...movableDesired];
+    for (const pinned of pinnedHere) {
+      if (!movableDesired.includes(pinned)) finalDesired.push(pinned);
+    }
+    reconcileChildren(parent, finalDesired);
+    return pinnedHere;
+  }
+
+  private ensureAgentGroupView(group: AgentWorkspaceGroup<{ session: DashboardSession; tone: ReturnType<typeof presentAgentState>["tone"]; el: HTMLElement }>): AgentGroupView {
+    let view = this.agentGroupNodes.get(group.key);
+    if (!view) {
+      const section = element("section", "agent-group");
+      section.dataset.groupKey = group.key;
+      const head = element("div", "agent-group__head");
+      const toggle = element("button", "server-collapse agent-group__collapse");
+      toggle.type = "button";
+      const collapseKey = `agents:${group.key}`;
+      toggle.addEventListener("click", () => {
+        if (this.collapsedGroups.has(collapseKey)) this.collapsedGroups.delete(collapseKey);
+        else this.collapsedGroups.add(collapseKey);
+        writeCollapsedGroups(window.localStorage, this.collapsedGroups);
+        this.applyPresentation();
+      });
+      const iconHost = element("span", "agent-group__icon");
+      const titleEl = element("h3", "agent-group__name");
+      const currentPill = element("span", "dashboard-pill dashboard-pill--accent", "Current");
+      currentPill.hidden = true;
+      const headEnd = element("div", "agent-group__head-end");
+      const countPill = element("span", "dashboard-pill agent-group__count");
+      const openLink = element("a", "agent-group__open");
+      openLink.append(arrowRightIcon("dashboard-control-icon"));
+      openLink.hidden = true;
+      openLink.addEventListener("click", (event) => {
+        if (!event.isTrusted || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+        const wsId = openLink.dataset.workspaceId;
+        if (wsId) {
+          try { stageWorkspaceOpenIntent(window.sessionStorage, wsId); } catch { /* best-effort direct open */ }
+        }
+      });
+      headEnd.append(countPill, openLink);
+      head.append(toggle, iconHost, titleEl, currentPill, headEnd);
+      const body = element("div", "agent-group__body");
+      const grid = element("div", "session-grid");
+      const pager = this.createPager(`agents in ${group.label}`, (delta) => {
+        const current = this.agentGroupPages.get(group.key) ?? 0;
+        this.agentGroupPages.set(group.key, Math.max(0, current + delta));
+        this.applyPresentation();
+      });
+      body.append(grid, pager.el);
+      section.append(head, body);
+      view = { el: section, toggle, iconHost, titleEl, currentPill, countPill, openLink, body, grid, pager, key: group.key };
+      this.agentGroupNodes.set(group.key, view);
+    }
+    return view;
+  }
+
+  private syncAgentLineExtras(card: HTMLElement, extras: readonly string[]): void {
+    const line = card.querySelector<HTMLElement>(".session-agent-line");
+    if (!line) return;
+    let extraEl = line.querySelector<HTMLElement>(".session-agent-line__extra");
+    if (extras.length === 0) {
+      extraEl?.remove();
+      return;
+    }
+    const text = `+${extras.length}`;
+    const title = `Also in: ${extras.join(", ")}`;
+    if (!extraEl) {
+      extraEl = element("span", "session-agent-line__part session-agent-line__extra", text);
+      line.append(extraEl);
+    } else if (extraEl.textContent !== text) {
+      assignText(extraEl, text);
+    }
+    if (extraEl.title !== title) extraEl.title = title;
+  }
+
   // Filtering, pagination, and collapsing are presentation only: they toggle
   // visibility on the rendered inventory and never change what was fetched or
   // parsed. Applying them to existing nodes preserves in-progress edits.
@@ -3117,10 +3288,17 @@ export class Dashboard {
       }
     }
 
+    if (!this.workspacesLoaded && !this.workspacesLoading && this.inventory && ((agentsEnabled && totalAgents > 0) || this.listMode === "agents")) {
+      void this.refreshWorkspaces();
+    }
+
     this.subagentsToggle.hidden = this.listMode !== "agents" || totalSubagents === 0;
     if (!this.subagentsToggle.hidden) {
       this.subagentsToggle.setAttribute("aria-pressed", String(includeSubagents));
-      assignText(this.subagentsToggle, `Sub-agents (${totalSubagents})`);
+      this.subagentsToggle.replaceChildren(
+        element("span", undefined, "Sub-agents"),
+        element("span", "dashboard-pill", String(totalSubagents)),
+      );
       this.subagentsToggle.title = includeSubagents ? "Hide sub-agent and worker sessions" : "Show sub-agent and worker sessions";
     }
     this.secondaryFilters.hidden = (this.workspaceFilterSelect.hidden && this.subagentsToggle.hidden)
@@ -3128,53 +3306,202 @@ export class Dashboard {
 
     let matched = 0;
     let soleMatchedScope: string | undefined;
-    this.view.forEach((realm) => {
-      realm.servers.forEach((server) => {
-        const matchingIndices: number[] = [];
-        server.sessions.forEach((item, xi) => {
-          const scope = item.el.dataset.sessionScope ?? "";
-          const wsNames = this.workspaceNamesForSession(item.session);
-          const queryMatch = !queryActive || sessionMatchesAgentSearch(item.session, this.filterQuery, wsNames);
-          const workspaceMatch = this.sessionInWorkspace(item.session, this.workspaceFilterId);
-          const modeMatch = this.listMode === "pinned"
-            ? this.isFavorite(scope)
-            : this.listMode === "recent"
-              ? this.recentAt(scope) > 0
-              : this.listMode === "agents"
-                ? isAgentVisibleInAgentsView(item.session.agent, prefs, includeSubagents)
-                : true;
-          if (queryMatch && workspaceMatch && modeMatch) {
-            matchingIndices.push(xi);
-            matched += 1;
-            soleMatchedScope = matched === 1 ? scope : undefined;
+
+    if (this.listMode === "agents") {
+      const nowMs = Date.now();
+      const matchedItems: Array<{ session: DashboardSession; tone: ReturnType<typeof presentAgentState>["tone"]; el: HTMLElement }> = [];
+      for (const realm of this.view) {
+        let realmHasPinned = false;
+        for (const server of realm.servers) {
+          const pinnedHere = this.safeReconcileCards(server.grid, []);
+          for (const card of Array.from(server.grid.children)) {
+            if (card instanceof HTMLElement && card.classList.contains("session-card")) {
+              card.hidden = !this.isCardPinnedInPlace(card);
+            }
           }
-        });
-        const totalPages = totalPageCount(matchingIndices.length, SESSION_PAGE_SIZE);
-        const page = clampPage(this.serverPages.get(server.key) ?? 0, matchingIndices.length, SESSION_PAGE_SIZE);
-        if (page === 0) this.serverPages.delete(server.key);
-        else this.serverPages.set(server.key, page);
+          const serverHasPinned = pinnedHere.length > 0;
+          server.el.hidden = !serverHasPinned;
+          if (serverHasPinned) realmHasPinned = true;
+          for (const item of server.sessions) {
+            const scope = item.el.dataset.sessionScope ?? "";
+            const wsNames = this.workspaceNamesForSession(item.session);
+            const queryMatch = !queryActive || sessionMatchesAgentSearch(item.session, this.filterQuery, wsNames);
+            const workspaceMatch = this.sessionInWorkspace(item.session, this.workspaceFilterId);
+            const modeMatch = isAgentVisibleInAgentsView(item.session.agent, prefs, includeSubagents);
+            if (queryMatch && workspaceMatch && modeMatch && item.session.agent) {
+              const tone = presentAgentState(item.session.agent, nowMs, item.session.outputActivity).tone;
+              matchedItems.push({ session: item.session, tone, el: item.el });
+              matched += 1;
+              soleMatchedScope = matched === 1 ? scope : undefined;
+            }
+          }
+        }
+        realm.el.hidden = !realmHasPinned;
+      }
+
+      const activeId = this.host.kind === "overlay" ? this.host.activeWorkspaceId() : undefined;
+      const activeName = this.host.kind === "overlay" ? (this.host.activeWorkspaceName() ?? "Current workspace") : undefined;
+      const liveScopes = this.host.kind === "overlay" ? this.host.activeSessionScopes() : undefined;
+      const currentWs: AgentGroupCurrentWorkspace | undefined = this.host.kind === "overlay" && liveScopes && liveScopes.size > 0
+        ? Object.freeze({
+            id: activeId ?? "scratch",
+            name: activeName ?? "Current workspace",
+            scratch: !activeId,
+            liveScopes,
+          })
+        : undefined;
+      let savedSpecs = savedWorkspaceGroupSpecs(this.workspaceRecords, activeId);
+      if (this.workspaceFilterId && this.workspaceFilterId !== UNASSIGNED_AGENT_GROUP_KEY && this.workspaceFilterId !== activeId) {
+        const prioritized = savedSpecs.find((s) => s.id === this.workspaceFilterId);
+        if (prioritized) savedSpecs = [prioritized, ...savedSpecs.filter((s) => s.id !== this.workspaceFilterId)];
+      }
+      const groups = groupAgentsByWorkspace(matchedItems, {
+        current: currentWs,
+        saved: savedSpecs,
+        savedIdsForSession: buildSavedWorkspaceIdsIndex(this.workspaceRecords),
+      });
+
+      const nextExtras = new Map<string, readonly string[]>();
+      const groupEls: HTMLElement[] = [];
+      const activeGroupKeys = new Set<string>();
+      for (const group of groups) {
+        activeGroupKeys.add(group.key);
+        const gv = this.ensureAgentGroupView(group);
+        gv.el.dataset.groupKind = group.kind;
+        const folderVariant = group.kind === "current" ? (group.scratch ? "scratch" : "open") : "closed";
+        if (gv.iconHost.dataset.variant !== folderVariant) {
+          gv.iconHost.dataset.variant = folderVariant;
+          gv.iconHost.replaceChildren(workspaceFolderIcon(folderVariant, "agent-group__folder-icon"));
+        }
+        if (gv.titleEl.textContent !== group.label) assignText(gv.titleEl, group.label);
+        gv.titleEl.title = group.label;
+        gv.currentPill.hidden = group.kind !== "current";
+        assignText(gv.countPill, String(group.items.length));
+        const showOpenLink = this.host.kind === "page" && group.kind === "saved" && group.workspaceId !== undefined;
+        gv.openLink.hidden = !showOpenLink;
+        if (showOpenLink && group.workspaceId) {
+          gv.openLink.href = workspaceURL(window.location.href, group.label);
+          gv.openLink.dataset.workspaceId = group.workspaceId;
+          gv.openLink.setAttribute("aria-label", `Open workspace ${group.label}`);
+          gv.openLink.title = `Open workspace ${group.label}`;
+        }
+
+        const totalPages = totalPageCount(group.items.length, SESSION_PAGE_SIZE);
+        const page = clampPage(this.agentGroupPages.get(group.key) ?? 0, group.items.length, SESSION_PAGE_SIZE);
+        if (page === 0) this.agentGroupPages.delete(group.key);
+        else this.agentGroupPages.set(group.key, page);
         const start = page * SESSION_PAGE_SIZE;
         const end = start + SESSION_PAGE_SIZE;
-        const visibleSet = new Set(matchingIndices.slice(start, end));
-        server.sessions.forEach((item, xi) => {
-          const keepPinnedOpen = item.el.dataset.openPending === "true" || item.el.querySelector("dialog[open]") !== null;
-          item.el.hidden = !visibleSet.has(xi) && !keepPinnedOpen;
-        });
-        server.pager.el.hidden = totalPages <= 1;
-        server.pager.prev.disabled = page <= 0;
-        server.pager.next.disabled = page >= totalPages - 1;
-        if (totalPages > 1) {
-          const shownEnd = Math.min(matchingIndices.length, end);
-          assignText(server.pager.status, `${start + 1}–${shownEnd} of ${matchingIndices.length} · Page ${page + 1} / ${totalPages}`);
+        const visibleSet = new Set(group.items.slice(start, end).map((item) => item.el));
+        for (const item of group.items) {
+          const extras = group.extraWorkspaces.get(item.session.draftScope) ?? [];
+          nextExtras.set(item.session.draftScope, extras);
+          this.syncAgentLineExtras(item.el, extras);
+          const keepPinnedOpen = this.isCardPinnedInPlace(item.el);
+          item.el.hidden = !visibleSet.has(item.el) && !keepPinnedOpen;
         }
-        server.el.hidden = !server.hasError && (queryActive || subset) && matchingIndices.length === 0;
-        const collapsed = effectiveCollapse(this.collapsedGroups.has(server.key), queryActive);
-        server.body.hidden = collapsed;
-        server.toggle.setAttribute("aria-expanded", String(!collapsed));
-        assignText(server.toggle, collapsed ? "▸" : "▾");
+        this.safeReconcileCards(gv.grid, group.items.map((item) => item.el));
+
+        gv.pager.el.hidden = totalPages <= 1;
+        gv.pager.prev.disabled = page <= 0;
+        gv.pager.next.disabled = page >= totalPages - 1;
+        if (totalPages > 1) {
+          const shownEnd = Math.min(group.items.length, end);
+          assignText(gv.pager.status, `${start + 1}–${shownEnd} of ${group.items.length} · Page ${page + 1} / ${totalPages}`);
+        }
+        const collapseKey = `agents:${group.key}`;
+        const collapsed = effectiveCollapse(this.collapsedGroups.has(collapseKey), queryActive);
+        gv.body.hidden = collapsed;
+        gv.toggle.setAttribute("aria-expanded", String(!collapsed));
+        gv.toggle.setAttribute("aria-label", `Toggle agents in ${group.label}`);
+        assignText(gv.toggle, collapsed ? "▸" : "▾");
+        gv.el.hidden = false;
+        groupEls.push(gv.el);
+      }
+      this.agentExtraWorkspaces = nextExtras;
+
+      for (const [key, gv] of this.agentGroupNodes) {
+        if (activeGroupKeys.has(key)) continue;
+        const pinnedHere = this.safeReconcileCards(gv.grid, []);
+        if (pinnedHere.length > 0) {
+          for (const card of Array.from(gv.grid.children)) {
+            if (card instanceof HTMLElement && card.classList.contains("session-card")) card.hidden = !this.isCardPinnedInPlace(card);
+          }
+          gv.el.hidden = false;
+          groupEls.push(gv.el);
+        } else {
+          this.agentGroupNodes.delete(key);
+        }
+      }
+      reconcileChildren(this.agentGroupsCard, groupEls);
+      this.agentGroupsCard.hidden = groupEls.length === 0;
+    } else {
+      this.agentExtraWorkspaces = new Map();
+      this.view.forEach((realm) => {
+        realm.servers.forEach((server) => {
+          const desiredEls = server.sessions.map((item) => item.el);
+          this.safeReconcileCards(server.grid, desiredEls.length ? desiredEls : [element("p", "empty", "No live sessions")]);
+          const matchingIndices: number[] = [];
+          server.sessions.forEach((item, xi) => {
+            const scope = item.el.dataset.sessionScope ?? "";
+            const wsNames = this.workspaceNamesForSession(item.session);
+            const queryMatch = !queryActive || sessionMatchesAgentSearch(item.session, this.filterQuery, wsNames);
+            const workspaceMatch = this.sessionInWorkspace(item.session, this.workspaceFilterId);
+            const modeMatch = this.listMode === "pinned"
+              ? this.isFavorite(scope)
+              : this.listMode === "recent"
+                ? this.recentAt(scope) > 0
+                : true;
+            if (queryMatch && workspaceMatch && modeMatch) {
+              matchingIndices.push(xi);
+              matched += 1;
+              soleMatchedScope = matched === 1 ? scope : undefined;
+            }
+          });
+          const totalPages = totalPageCount(matchingIndices.length, SESSION_PAGE_SIZE);
+          const page = clampPage(this.serverPages.get(server.key) ?? 0, matchingIndices.length, SESSION_PAGE_SIZE);
+          if (page === 0) this.serverPages.delete(server.key);
+          else this.serverPages.set(server.key, page);
+          const start = page * SESSION_PAGE_SIZE;
+          const end = start + SESSION_PAGE_SIZE;
+          const visibleSet = new Set(matchingIndices.slice(start, end));
+          server.sessions.forEach((item, xi) => {
+            const keepPinnedOpen = this.isCardPinnedInPlace(item.el);
+            item.el.hidden = !visibleSet.has(xi) && !keepPinnedOpen;
+          });
+          server.pager.el.hidden = totalPages <= 1;
+          server.pager.prev.disabled = page <= 0;
+          server.pager.next.disabled = page >= totalPages - 1;
+          if (totalPages > 1) {
+            const shownEnd = Math.min(matchingIndices.length, end);
+            assignText(server.pager.status, `${start + 1}–${shownEnd} of ${matchingIndices.length} · Page ${page + 1} / ${totalPages}`);
+          }
+          server.el.hidden = !server.hasError && (queryActive || subset) && matchingIndices.length === 0;
+          const collapsed = effectiveCollapse(this.collapsedGroups.has(server.key), queryActive);
+          server.body.hidden = collapsed;
+          server.toggle.setAttribute("aria-expanded", String(!collapsed));
+          assignText(server.toggle, collapsed ? "▸" : "▾");
+        });
+        realm.el.hidden = !realm.hasError && realm.servers.every(server => server.el.hidden);
       });
-      realm.el.hidden = !realm.hasError && realm.servers.every(server => server.el.hidden);
-    });
+
+      const retainedGroups: HTMLElement[] = [];
+      for (const [key, gv] of this.agentGroupNodes) {
+        const pinnedHere = this.safeReconcileCards(gv.grid, []);
+        if (pinnedHere.length > 0) {
+          for (const card of Array.from(gv.grid.children)) {
+            if (card instanceof HTMLElement && card.classList.contains("session-card")) card.hidden = !this.isCardPinnedInPlace(card);
+          }
+          gv.el.hidden = false;
+          retainedGroups.push(gv.el);
+        } else {
+          this.agentGroupNodes.delete(key);
+        }
+      }
+      reconcileChildren(this.agentGroupsCard, retainedGroups);
+      this.agentGroupsCard.hidden = retainedGroups.length === 0;
+    }
+
     this.lastMatchedCount = matched;
     this.lastSoleMatchedScope = matched === 1 ? soleMatchedScope : undefined;
     const total = this.inventory?.realms.reduce((sum, realm) => sum + realm.servers.reduce((n, server) => n + server.sessions.length, 0), 0) ?? 0;
@@ -3192,10 +3519,10 @@ export class Dashboard {
           : this.listMode === "pinned"
             ? "No favorites are live. Use the star beside Open to save a session across your devices."
             : this.workspaceFilterId !== ""
-              ? "No live sessions belong to this workspace."
+              ? (this.workspaceFilterId === UNASSIGNED_AGENT_GROUP_KEY ? "No live standalone sessions outside workspaces." : "No live sessions belong to this workspace.")
               : "No recent sessions are live on this device yet.";
     }
-    for (const button of Array.from(this.listModes.children)) {
+    for (const button of Array.from(this.segmentedModes.children)) {
       const mode = (button as HTMLElement).dataset.mode;
       if (!mode) continue;
       if (mode === "agents") {
@@ -3277,19 +3604,20 @@ export class Dashboard {
       toggle.addEventListener("click", () => { if (this.collapsedGroups.has(key)) this.collapsedGroups.delete(key); else this.collapsedGroups.add(key); writeCollapsedGroups(window.localStorage, this.collapsedGroups); this.applyPresentation(); });
       header.append(toggle, element("h3", undefined, server.label), element("span", "server-status"));
       const body = element("div", "server-body");
+      const grid = element("div", "session-grid");
       const pager = this.createPager(`${server.realm} · ${server.label} sessions`, (delta) => {
         const current = this.serverPages.get(key) ?? 0;
         this.serverPages.set(key, Math.max(0, current + delta));
         this.applyPresentation();
       });
-      body.append(element("div", "session-grid"), pager.el);
+      body.append(grid, pager.el);
       section.append(header, element("p", "failure"), body);
-      previous = { el: section, body, toggle, pager, key, label: server.label, hasError: false, sessions: [] };
+      previous = { el: section, body, grid, toggle, pager, key, label: server.label, hasError: false, sessions: [] };
     }
     const status = previous.el.querySelector<HTMLElement>(".server-status")!;
     status.textContent = server.status === "ok" ? String(server.sessions.length) : "Unavailable"; status.className = `server-status status-${server.status}`;
     const failure = previous.el.querySelector<HTMLElement>(".failure")!; failure.textContent = server.error ?? ""; failure.hidden = !server.error;
-    const grid = previous.body.querySelector<HTMLElement>(".session-grid")!;
+    const grid = previous.grid;
     const live = [...server.sessions];
     for (const row of this.sessionNodes.values()) {
       const current = row.current();
@@ -3307,7 +3635,9 @@ export class Dashboard {
       }
       return compareSessionNames(a, b);
     }).map(session => ({ el: this.renderSession(session), session }));
-    reconcileChildren(grid, sessions.length ? sessions.map(item => item.el) : [element("p", "empty", "No live sessions")]);
+    if (this.listMode !== "agents") {
+      this.safeReconcileCards(grid, sessions.length ? sessions.map(item => item.el) : [element("p", "empty", "No live sessions")]);
+    }
     const result = { ...previous, hasError: !!server.error, sessions };
     this.serverNodes.set(key, result); return result;
   }
@@ -3679,22 +4009,24 @@ export class Dashboard {
     agentMonogram.hidden = true;
     const name = element("h4", "session-name", session.name); name.title = session.name;
     const alias = element("span", "alias-badge");
+    const agentScopePill = element("span", "dashboard-pill session-agent-scope-pill");
+    agentScopePill.hidden = true;
     const recreatedBadge = element("span", "session-recreated-badge", "Recreated");
     recreatedBadge.title = "Started again with a new session identity since you last opened it";
     recreatedBadge.hidden = true;
     const editAlias = element("button", "session-alias-edit dashboard-icon-button"); editAlias.type = "button"; editAlias.append(dashboardIcon("edit"));
     editAlias.setAttribute("aria-label", `Edit alias for ${session.name}`); editAlias.title = "Edit alias"; editAlias.setAttribute("aria-haspopup", "dialog");
-    const names = element("div", "session-names"); names.append(agentMonogram, name, alias, recreatedBadge, editAlias);
-    const agentSummary = element("div", "session-agent-summary");
-    agentSummary.hidden = true;
+    const names = element("div", "session-names"); names.append(agentMonogram, name, alias, agentScopePill, recreatedBadge, editAlias);
+    const agentLine = element("div", "session-agent-line");
+    agentLine.hidden = true;
     const agentBadges = element("div", "session-agent-badges");
     agentBadges.hidden = true;
     const metadata = element("span", "session-metadata"); metadata.title = SESSION_METADATA_HELP;
-    title.append(names, agentSummary, agentBadges);
+    title.append(names, agentBadges);
     const unifiedStatus = element("span", "session-unified-status");
     unifiedStatus.setAttribute("role", "status");
     const open = element("div", "session-actions session-open");
-    row.append(title, metadata, unifiedStatus);
+    row.append(title, agentLine, metadata, unifiedStatus);
     const detail = element("div", "session-detail");
     detail.hidden = !expanded;
     const facts = element("dl", "session-facts");
@@ -3711,7 +4043,82 @@ export class Dashboard {
     const preview = this.renderPreview(session, () => session, cache === this.sessionNodes);
     const history = element("p", "session-history-origin");
     const pin = this.createFavoriteButton(() => session);
-    const secondaryActions = element("div", "session-secondary-actions"); secondaryActions.append(preview.rowButton, pin, disclosure);
+    const detailRefBar = element("div", "session-ref-actions");
+    const detailRefStatus = element("output", "session-ref-status");
+    detailRefStatus.setAttribute("role", "status");
+    const refButtonTimers = new Map<HTMLElement, ReturnType<typeof setTimeout>>();
+    let detailStatusTimer: ReturnType<typeof setTimeout> | undefined;
+    const clearRefTimers = (): void => {
+      for (const timer of refButtonTimers.values()) clearTimeout(timer);
+      refButtonTimers.clear();
+      if (detailStatusTimer !== undefined) { clearTimeout(detailStatusTimer); detailStatusTimer = undefined; }
+    };
+    const flashRefFeedback = (msg: string, ok: boolean, target?: HTMLElement): void => {
+      if (detailStatusTimer !== undefined) { clearTimeout(detailStatusTimer); detailStatusTimer = undefined; }
+      assignText(detailRefStatus, msg);
+      detailStatusTimer = setTimeout(() => { assignText(detailRefStatus, ""); detailStatusTimer = undefined; }, 1800);
+      if (target) {
+        const prevTimer = refButtonTimers.get(target);
+        if (prevTimer !== undefined) clearTimeout(prevTimer);
+        const labelSpan = target.querySelector<HTMLElement>(".session-ref-btn__label");
+        const orig = target.dataset.origLabel ?? (labelSpan ? labelSpan.textContent : target.textContent) ?? "";
+        target.dataset.origLabel = orig;
+        target.dataset.feedback = ok ? "ok" : "err";
+        if (labelSpan) assignText(labelSpan, msg);
+        else assignText(target, msg);
+        refButtonTimers.set(target, setTimeout(() => {
+          if (labelSpan) assignText(labelSpan, orig);
+          else assignText(target, orig);
+          delete target.dataset.feedback;
+          refButtonTimers.delete(target);
+        }, 1800));
+      }
+    };
+    const makeRefButton = (
+      kind: "insert" | "copy",
+      labelText: string,
+      actionKey: string,
+      titleText: string,
+      onClick: (btn: HTMLButtonElement) => void,
+      extraClass?: string,
+    ): HTMLButtonElement => {
+      const btn = element("button", extraClass ? `session-ref-btn ${extraClass}` : "session-ref-btn");
+      btn.type = "button";
+      btn.dataset.refAction = actionKey;
+      btn.title = titleText;
+      btn.setAttribute("aria-label", labelText);
+      btn.append(kind === "insert" ? insertIcon() : copyIcon(), element("span", "session-ref-btn__label", labelText));
+      btn.addEventListener("click", () => onClick(btn));
+      return btn;
+    };
+    const rowRefActions: HTMLButtonElement[] = [];
+    if (this.host.kind === "overlay" && this.host.onInsertReference) {
+      rowRefActions.push(makeRefButton(
+        "insert",
+        "Insert ref",
+        "insert",
+        "Stage a structured reference to this session in the active Control terminal's Composer",
+        (btn) => {
+          if (this.host.kind !== "overlay" || !this.host.onInsertReference) return;
+          const ok = this.host.onInsertReference(formatAgentHandoffBlock(session, this.workspaceNamesForSession(session)), session);
+          flashRefFeedback(ok ? "Inserted" : "Select an active Control pane", ok, btn);
+        },
+        "session-ref-btn--primary session-agent-row-action",
+      ));
+    }
+    rowRefActions.push(makeRefButton(
+      "copy",
+      "Copy ref",
+      "copy-ref",
+      "Copy structured handoff reference for pasting into any agent",
+      (btn) => {
+        void copyTextDeviceLocal(formatAgentHandoffBlock(session, this.workspaceNamesForSession(session))).then((ok) => {
+          flashRefFeedback(ok ? "Copied" : "Copy failed", ok, btn);
+        });
+      },
+      "session-agent-row-action",
+    ));
+    const secondaryActions = element("div", "session-secondary-actions"); secondaryActions.append(...rowRefActions, preview.rowButton, pin, disclosure);
     const rowActions = element("div", "session-row-actions"); rowActions.append(secondaryActions, open); row.append(rowActions);
     const info = element("section", "session-information");
     const infoHeading = element("h3", undefined, "Session information"); infoHeading.id = `session-info-${domId}`;
@@ -3724,7 +4131,7 @@ export class Dashboard {
     const noteInput = element("input"); noteInput.name = "note"; noteInput.type = "text"; noteInput.maxLength = 512; noteInput.autocomplete = "off";
     noteInput.placeholder = "Context for you or agents";
     noteLabel.append(noteInput);
-    const protectLabel = element("label", "session-agent-protect");
+    const protectLabel = element("label", "dashboard-check");
     const protectInput = element("input"); protectInput.name = "protected"; protectInput.type = "checkbox";
     protectLabel.append(protectInput, element("span", undefined, "Protect from agents (read-only)"));
     const saveAgentMeta = element("button", undefined, "Save notes"); saveAgentMeta.type = "submit";
@@ -3735,72 +4142,65 @@ export class Dashboard {
       event.preventDefault();
       void this.saveSessionMetadata(session, roleInput, noteInput, protectInput, saveAgentMeta, agentMetaStatus);
     });
-    const detailRefBar = element("div", "session-ref-actions");
-    const detailRefStatus = element("output", "session-ref-status");
-    detailRefStatus.setAttribute("role", "status");
-    const refButtonTimers = new Map<HTMLElement, ReturnType<typeof setTimeout>>();
-    let detailStatusTimer: ReturnType<typeof setTimeout> | undefined;
-    const clearRefTimers = (): void => {
-      for (const timer of refButtonTimers.values()) clearTimeout(timer);
-      refButtonTimers.clear();
-      if (detailStatusTimer !== undefined) { clearTimeout(detailStatusTimer); detailStatusTimer = undefined; }
-    };
-    const flashRefFeedback = (msg: string, target?: HTMLElement): void => {
-      if (detailStatusTimer !== undefined) { clearTimeout(detailStatusTimer); detailStatusTimer = undefined; }
-      assignText(detailRefStatus, msg);
-      detailStatusTimer = setTimeout(() => { assignText(detailRefStatus, ""); detailStatusTimer = undefined; }, 1800);
-      if (target) {
-        const prevTimer = refButtonTimers.get(target);
-        if (prevTimer !== undefined) clearTimeout(prevTimer);
-        const orig = target.dataset.origLabel ?? target.textContent ?? "";
-        target.dataset.origLabel = orig;
-        target.textContent = msg;
-        refButtonTimers.set(target, setTimeout(() => {
-          target.textContent = orig;
-          refButtonTimers.delete(target);
-        }, 1800));
-      }
-    };
-    const makeRefButtons = (): HTMLElement[] => {
-      const btns: HTMLElement[] = [];
-      if (this.host.kind === "overlay" && this.host.onInsertReference) {
-        const insertBtn = element("button", "session-ref-btn session-ref-btn--primary", "Insert ref");
-        insertBtn.type = "button";
-        insertBtn.dataset.refAction = "insert";
-        insertBtn.title = "Stage a structured reference to this session in the active Control terminal's Composer";
-        insertBtn.addEventListener("click", () => {
+    const detailRefButtons: HTMLElement[] = [];
+    if (this.host.kind === "overlay" && this.host.onInsertReference) {
+      detailRefButtons.push(makeRefButton(
+        "insert",
+        "Insert ref",
+        "insert",
+        "Stage a structured reference to this session in the active Control terminal's Composer",
+        (btn) => {
           if (this.host.kind !== "overlay" || !this.host.onInsertReference) return;
           const ok = this.host.onInsertReference(formatAgentHandoffBlock(session, this.workspaceNamesForSession(session)), session);
-          flashRefFeedback(ok ? "Inserted" : "Select an active Control pane", insertBtn);
+          flashRefFeedback(ok ? "Inserted" : "Select an active Control pane", ok, btn);
+        },
+        "session-ref-btn--primary",
+      ));
+    }
+    detailRefButtons.push(
+      makeRefButton(
+        "copy",
+        "Copy ref",
+        "copy-ref",
+        "Copy structured handoff reference for pasting into any agent",
+        (btn) => {
+          void copyTextDeviceLocal(formatAgentHandoffBlock(session, this.workspaceNamesForSession(session))).then((ok) => {
+            flashRefFeedback(ok ? "Copied" : "Copy failed", ok, btn);
+          });
+        },
+      ),
+      makeRefButton(
+        "copy",
+        "Copy JSON",
+        "copy-json",
+        "Copy on-demand machine-readable JSON descriptor",
+        (btn) => {
+          void copyTextDeviceLocal(buildAgentDescriptorJSON(session, this.workspaceNamesForSession(session))).then((ok) => {
+            flashRefFeedback(ok ? "Copied" : "Copy failed", ok, btn);
+          });
+        },
+      ),
+    );
+    const copyIdBtn = makeRefButton(
+      "copy",
+      "Copy ID",
+      "copy-id",
+      "Copy full conversation ID",
+      (btn) => {
+        const id = session.agent?.id;
+        if (!id) return;
+        void copyTextDeviceLocal(id).then((ok) => {
+          flashRefFeedback(ok ? "Copied ID" : "Copy failed", ok, btn);
         });
-        btns.push(insertBtn);
-      }
-      const copyRefBtn = element("button", "session-ref-btn", "Copy ref");
-      copyRefBtn.type = "button";
-      copyRefBtn.dataset.refAction = "copy-ref";
-      copyRefBtn.title = "Copy structured handoff reference for pasting into any agent";
-      copyRefBtn.addEventListener("click", () => {
-        void copyTextDeviceLocal(formatAgentHandoffBlock(session, this.workspaceNamesForSession(session))).then((ok) => {
-          flashRefFeedback(ok ? "Copied" : "Copy failed", copyRefBtn);
-        });
-      });
-      const copyJsonBtn = element("button", "session-ref-btn", "Copy JSON");
-      copyJsonBtn.type = "button";
-      copyJsonBtn.dataset.refAction = "copy-json";
-      copyJsonBtn.title = "Copy on-demand machine-readable JSON descriptor";
-      copyJsonBtn.addEventListener("click", () => {
-        void copyTextDeviceLocal(buildAgentDescriptorJSON(session, this.workspaceNamesForSession(session))).then((ok) => {
-          flashRefFeedback(ok ? "Copied" : "Copy failed", copyJsonBtn);
-        });
-      });
-      btns.push(copyRefBtn, copyJsonBtn);
-      return btns;
-    };
-    detailRefBar.append(...makeRefButtons(), detailRefStatus);
+      },
+    );
+    copyIdBtn.hidden = true;
+    detailRefButtons.push(copyIdBtn);
+    detailRefBar.append(...detailRefButtons, detailRefStatus);
     info.setAttribute("aria-labelledby", infoHeading.id); info.append(infoHeading, detailRefBar, facts, agentEditor, history);
     detail.id = `session-detail-${domId}`; disclosure.setAttribute("aria-controls", detail.id);
     detail.append(info, preview.el);
-    let aliasVersion = ""; let actionVersion = ""; let agentMetaVersion = ""; let agentBadgeVersion = ""; let agentSummaryVersion = "";
+    let aliasVersion = ""; let actionVersion = ""; let agentMetaVersion = ""; let agentBadgeVersion = ""; let agentLineVersion = "";
     let baseUnifiedStatus = ""; let renderedFavError = "";
     const update = (next: DashboardSession): void => {
       if (article.dataset.openPending === "true") return;
@@ -3825,7 +4225,6 @@ export class Dashboard {
         agentMonogram.hidden = false;
         agentMonogram.textContent = provider.monogram;
         agentMonogram.setAttribute("role", "img");
-        agentMonogram.dataset.agentAccent = provider.accent;
         agentMonogram.dataset.agentTone = stateInfo.tone;
         agentMonogram.title = tooltip;
         agentMonogram.setAttribute("aria-label", `${provider.label} · ${stateInfo.label}${stateInfo.ageLabel ? ` (${stateInfo.ageLabel})` : ""}`);
@@ -3838,82 +4237,85 @@ export class Dashboard {
         delete article.dataset.agentKind;
       }
 
-      // Enriched Agent-first summary (prominent in Agents mode); key includes
-      // computed tone + label + relative age bucket so freshness stays accurate
-      // across background refreshes and preserves focus inside the summary.
-      const nextSummaryKey = JSON.stringify([
-        visibleAgent ?? null,
-        stateInfo ?? null,
+      if (isSubagentRole(visibleAgent?.role)) {
+        agentScopePill.textContent = agentRoleLabel(visibleAgent?.role);
+        agentScopePill.hidden = false;
+      } else {
+        agentScopePill.hidden = true;
+      }
+
+      copyIdBtn.hidden = !visibleAgent?.id;
+      if (visibleAgent?.id) {
+        copyIdBtn.title = `Copy full conversation ID: ${visibleAgent.id}`;
+        copyIdBtn.setAttribute("aria-label", `Copy conversation ID ${visibleAgent.id}`);
+      }
+
+      const extras = this.agentExtraWorkspaces.get(session.draftScope) ?? [];
+      const compactAge = visibleAgent ? compactRelativeAge(visibleAgent.reportedAt, nowMs) : "";
+      const dir = visibleAgent ? (visibleAgent.launchCwd || session.panePath) : undefined;
+      const dirTail = compactDirectoryTail(dir, 2);
+      const nextAgentLineKey = JSON.stringify([
+        visibleAgent?.state ?? "",
+        visibleAgent?.presence ?? "",
+        visibleAgent?.role ?? "",
+        visibleAgent?.title ?? "",
+        visibleAgent?.id ?? "",
+        stateInfo?.label ?? "",
+        stateInfo?.tone ?? "",
+        compactAge,
+        Boolean(session.protected),
+        Boolean(session.humanPaused),
+        dir ?? "",
         session.panePath ?? "",
-        wsNames,
-        this.host.kind === "overlay" ? this.host.activeSessionScopes().has(session.draftScope) : false,
+        extras,
       ]);
-      if (nextSummaryKey !== agentSummaryVersion) {
-        const focusedAction = document.activeElement instanceof HTMLElement && agentSummary.contains(document.activeElement)
-          ? (document.activeElement.dataset.refAction ?? (document.activeElement.classList.contains("session-agent-summary__id") ? "copy-id" : undefined))
-          : undefined;
-        agentSummaryVersion = nextSummaryKey;
+      if (nextAgentLineKey !== agentLineVersion) {
+        agentLineVersion = nextAgentLineKey;
         if (visibleAgent && stateInfo) {
-          const provider = agentProviderDescriptor(visibleAgent.kind);
-          const roleText = agentRoleLabel(visibleAgent.role);
-          const metaLine = element("div", "session-agent-summary__meta");
-          metaLine.append(element("span", "session-agent-summary__provider", provider.label));
-          if (visibleAgent.id) {
-            const idBtn = element("button", "session-agent-summary__id", shortAgentID(visibleAgent.id, 12));
-            idBtn.type = "button";
-            idBtn.title = `Copy full conversation ID: ${visibleAgent.id}`;
-            idBtn.setAttribute("aria-label", `Copy conversation ID ${visibleAgent.id}`);
-            idBtn.addEventListener("click", () => {
-              void copyTextDeviceLocal(visibleAgent.id!).then((ok) => flashRefFeedback(ok ? "Copied ID" : "Copy failed", idBtn));
-            });
-            metaLine.append(idBtn);
-          } else {
-            metaLine.append(element("span", "session-agent-summary__id-unknown", "ID unknown"));
+          const parts: HTMLElement[] = [];
+          const statePart = element("span", "session-agent-line__part session-agent-line__state", stateInfo.label);
+          statePart.dataset.agentTone = stateInfo.tone;
+          parts.push(statePart);
+          if (compactAge) parts.push(element("span", "session-agent-line__part", compactAge));
+          if (isSubagentRole(visibleAgent.role)) {
+            parts.push(element("span", "session-agent-line__part session-agent-line__role", agentRoleLabel(visibleAgent.role)));
           }
-          const statePill = element("span", "session-agent-summary__state", stateInfo.ageLabel ? `${stateInfo.label} · ${stateInfo.ageLabel}` : stateInfo.label);
-          statePill.dataset.agentTone = stateInfo.tone;
-          metaLine.append(statePill);
-          if (roleText) {
-            const rolePill = element("span", "session-agent-badge session-agent-badge--scope", roleText);
-            metaLine.append(rolePill);
-          }
-          const lines: HTMLElement[] = [metaLine];
+          if (session.protected) parts.push(element("span", "session-agent-line__part", "Protected"));
+          if (session.humanPaused) parts.push(element("span", "session-agent-line__part", "Paused"));
           if (visibleAgent.title) {
-            const titleEl = element("div", "session-agent-summary__title", visibleAgent.title);
-            titleEl.title = visibleAgent.title;
-            lines.push(titleEl);
+            const titlePart = element("span", "session-agent-line__part session-agent-line__title", visibleAgent.title);
+            titlePart.title = visibleAgent.title;
+            parts.push(titlePart);
           }
-          const dir = visibleAgent.launchCwd || session.panePath;
-          if (dir) {
-            const dirEl = element("div", "session-agent-summary__dir", dir);
-            dirEl.title = visibleAgent.launchCwd && session.panePath && session.panePath !== visibleAgent.launchCwd
+          if (dirTail && dir) {
+            const dirPart = element("span", "session-agent-line__part", dirTail);
+            dirPart.title = visibleAgent.launchCwd && session.panePath && session.panePath !== visibleAgent.launchCwd
               ? `Launch: ${visibleAgent.launchCwd}\nCurrent pane: ${session.panePath}`
               : dir;
-            lines.push(dirEl);
+            parts.push(dirPart);
           }
-          if (wsNames.length > 0) {
-            const wsRow = element("div", "session-agent-summary__workspaces");
-            for (const wsName of wsNames) {
-              const chip = element("span", "session-agent-summary__ws-chip", wsName);
-              chip.title = `Saved in workspace ${wsName}`;
-              wsRow.append(chip);
-            }
-            lines.push(wsRow);
+          if (visibleAgent.id) {
+            const idPart = element("span", "session-agent-line__part");
+            const codeEl = element("code", "session-agent-line__code", shortAgentID(visibleAgent.id, 10));
+            idPart.title = `ID: ${visibleAgent.id}`;
+            idPart.append(codeEl);
+            parts.push(idPart);
           }
-          const refRow = element("div", "session-agent-summary__actions");
-          refRow.append(...makeRefButtons());
-          lines.push(refRow);
-          agentSummary.replaceChildren(...lines);
-          agentSummary.hidden = false;
-          if (focusedAction) {
-            const restoreTarget = focusedAction === "copy-id"
-              ? agentSummary.querySelector<HTMLElement>(".session-agent-summary__id")
-              : agentSummary.querySelector<HTMLElement>(`button[data-ref-action="${focusedAction}"]`);
-            restoreTarget?.focus({ preventScroll: true });
+          if (extras.length > 0) {
+            const extraPart = element("span", "session-agent-line__part session-agent-line__extra", `+${extras.length}`);
+            extraPart.title = `Also in: ${extras.join(", ")}`;
+            parts.push(extraPart);
           }
+          const spaced: (Node | string)[] = [];
+          parts.forEach((part, idx) => {
+            if (idx > 0) spaced.push(" ");
+            spaced.push(part);
+          });
+          agentLine.replaceChildren(...spaced);
+          agentLine.hidden = false;
         } else {
-          agentSummary.replaceChildren();
-          agentSummary.hidden = true;
+          agentLine.replaceChildren();
+          agentLine.hidden = true;
         }
       }
 
@@ -3921,7 +4323,7 @@ export class Dashboard {
       if (nextBadgeKey !== agentBadgeVersion) {
         agentBadgeVersion = nextBadgeKey;
         const badges: HTMLElement[] = [];
-        if (visibleAgent?.role) {
+        if (visibleAgent?.role && !isSubagentRole(visibleAgent.role)) {
           badges.push(element("span", "session-agent-badge session-agent-badge--scope", agentRoleLabel(visibleAgent.role)));
         }
         if (session.role) badges.push(element("span", "session-agent-badge", session.role));
@@ -4167,7 +4569,11 @@ export class Dashboard {
 
   private updateFavoriteButton(button: HTMLButtonElement, session: DashboardSession): void {
     const state = this.favorites.snapshot(); const selected = state.favorites.includes(session.draftScope);
-    button.textContent = selected ? "★" : "☆"; button.setAttribute("aria-pressed", String(selected));
+    if (button.dataset.starFilled !== String(selected)) {
+      button.dataset.starFilled = String(selected);
+      button.replaceChildren(starIcon(selected, "dashboard-control-icon"));
+    }
+    button.setAttribute("aria-pressed", String(selected));
     button.setAttribute("aria-label", `${selected ? "Remove" : "Add"} ${session.name} ${selected ? "from" : "to"} favorites`);
     button.title = state.available ? "Favorites are shared across your devices" : state.loaded ? "Favorites are temporarily unavailable" : "Loading favorites";
     button.disabled = !state.available;

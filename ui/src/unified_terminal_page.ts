@@ -15,9 +15,14 @@ import { bindExplainedTapActivation, bindGenerationFencedClickActivation, bindTa
 import { classifySnippetBody, isStorableSnippetBody, parseOSC52, type SnippetOutcome } from "./snippet_client";
 import { ClipboardPanel } from "./clipboard_panel";
 import { clipboardIcon } from "./clipboard_icons";
-import { dashboardIcon as createDashboardIcon, filesTreeIcon, notesIcon } from "./workspace_icons";
+import { dashboardIcon as createDashboardIcon, agentsIcon, chevronDownIcon, filesTreeIcon, moonIcon, notesIcon, shellIcon } from "./workspace_icons";
+import "./chrome_controls.css";
 import "./terminal_menu.css";
 import "./scrollback_control.css";
+import { AgentsMenu, type AgentsMenuSummary } from "./agents_menu";
+import type { AgentGroupOrderSource } from "./agent_groups";
+import { readAgentPreferences } from "./agent_preferences";
+import type { WorkspaceRecord } from "./workspace_api";
 import { createScrollbackControl, readScrollbackRows, readTerminalScrollbackRows, saveTerminalScrollbackRows, terminalScrollbackOverride, type ScrollbackRows } from "./scrollback_preferences";
 import { clampTerminalFontPx, overrideForTerminalFontFit, readTerminalFontOverride, resolveTerminalFontMode, resolvedTerminalFontEqual, saveTerminalFontOverride, terminalFontOverrideDiffersFromDefault, terminalFontScope, type ResolvedTerminalFont, type TerminalFontFit, type TerminalFontOverride } from "./terminal_font_preferences";
 import { DEFAULT_COMPOSER_FONT_SIZE, type OperatorPreferenceSnapshot, type OperatorPreferenceSubscription } from "./operator_preferences";
@@ -380,6 +385,16 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   private quickShellToolbarDot?: HTMLSpanElement;
   private quickShellToolbarCount?: HTMLSpanElement;
   private quickShellTile?: HTMLButtonElement;
+  private agentsToolbarGroup?: HTMLDivElement;
+  private agentsToolbarBtn?: HTMLButtonElement;
+  private agentsMenu?: AgentsMenu;
+  private agentsTile?: HTMLButtonElement;
+  private agentsWorkspaceCache: readonly WorkspaceRecord[] = Object.freeze([]);
+  private agentsWorkspacesLoaded = false;
+  private agentsWorkspacesLoad?: Promise<readonly WorkspaceRecord[]>;
+  private sessionInventoryFetchedAtMs = 0;
+  private standaloneAgentsPrimed = false;
+  private agentGroupOrderCb?: () => AgentGroupOrderSource | undefined;
   private quickShellState: UnifiedQuickShellUIState = Object.freeze({
     available: false,
     open: false,
@@ -921,6 +936,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       ...(options.sessionSwitch?.splitSession ? { splitSession: options.sessionSwitch.splitSession } : {}),
       ...(options.sessionSwitch?.loadWorkspaces ? { loadWorkspaces: options.sessionSwitch.loadWorkspaces } : {}),
     });
+    this.agentGroupOrderCb = options.sessionSwitch?.agentGroupOrder;
     this.claimIntent = options.initialClaimIntent ?? true;
     this.scrollbackScope = options.scrollbackScope ?? options.composerStorageScope;
     this.fontScopeContext = options.fontScopeContext;
@@ -1025,9 +1041,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     const sleepButton = document.createElement("button");
     sleepButton.type = "button";
     sleepButton.className = "persea-unified-identity__bar-btn persea-unified-identity__sleep-btn";
-    const sleepIcon = document.createElement("span");
-    sleepIcon.setAttribute("aria-hidden", "true");
-    sleepIcon.textContent = "\u263e";
+    const sleepIcon = moonIcon("persea-unified-icon");
     sleepButton.append(sleepIcon, "Sleep pane");
     sleepButton.title = "Disconnect this pane and show a frozen snapshot until woken";
     sleepButton.setAttribute("aria-label", "Sleep pane");
@@ -1329,42 +1343,63 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.onBrowseFilesCb = options.onBrowseFiles;
     this.onOpenNotesCb = options.onOpenNotes;
     this.onQuickShellCb = options.onQuickShell;
-    if (!options.workspaceCell && (options.onBrowseFiles || options.onOpenNotes || options.onQuickShell)) {
-      const standaloneExtras: HTMLElement[] = [];
-      if (options.onBrowseFiles) {
-        const filesBtn = document.createElement("button");
-        filesBtn.type = "button";
-        filesBtn.className = "persea-unified-files";
-        filesBtn.append(filesTreeIcon("persea-unified-icon"), document.createTextNode("Files"));
-        filesBtn.title = "Open file browser drawer";
-        filesBtn.setAttribute("aria-label", "Open file browser drawer");
-        filesBtn.hidden = true;
+    let mountedAgentsMenu: AgentsMenu | undefined;
+    if (!options.workspaceCell && (options.onQuickShell || options.onOpenNotes || options.onBrowseFiles || options.sessionSwitch)) {
+      const toolsGroup = document.createElement("div");
+      toolsGroup.className = "persea-unified-toolbar__group";
+      toolsGroup.dataset.group = "tools";
+      if (options.onQuickShell) {
+        const quickShellBtn = document.createElement("button");
+        quickShellBtn.type = "button";
+        quickShellBtn.className = "persea-unified-quick-shell persea-tool";
+        quickShellBtn.dataset.tool = "shell";
+        const shellLabel = document.createElement("span");
+        shellLabel.className = "persea-tool__label";
+        shellLabel.textContent = "Shell";
+        const quickShellDot = document.createElement("span");
+        quickShellDot.className = "persea-unified-quick-shell__dot";
+        quickShellDot.setAttribute("aria-hidden", "true");
+        quickShellDot.hidden = true;
+        const quickShellCount = document.createElement("span");
+        quickShellCount.className = "persea-unified-quick-shell__count";
+        quickShellCount.setAttribute("aria-hidden", "true");
+        quickShellCount.hidden = true;
+        quickShellBtn.append(shellIcon("persea-tool__icon"), shellLabel, quickShellDot, quickShellCount);
+        quickShellBtn.title = "Open quick shell";
+        quickShellBtn.setAttribute("aria-label", "Open quick shell");
+        quickShellBtn.setAttribute("aria-pressed", "false");
+        quickShellBtn.hidden = true;
         this.cleanupListeners.push(bindTapActivation(
-          filesBtn,
+          quickShellBtn,
           () => {
-            const realm = this.currentPaneRealm();
-            if (realm && this.fileBrowserRealms.includes(realm)) {
-              this.onBrowseFilesCb?.(realm);
-            }
+            this.agentsMenu?.close(false);
+            this.onQuickShellCb?.();
           },
           () => undefined,
-          () => !this.closed && !filesBtn.hidden,
+          () => !this.closed && !quickShellBtn.hidden,
           () => this.keyInteractionGeneration,
         ));
-        this.filesToolbarBtn = filesBtn;
-        standaloneExtras.push(filesBtn);
+        this.quickShellToolbarBtn = quickShellBtn;
+        this.quickShellToolbarDot = quickShellDot;
+        this.quickShellToolbarCount = quickShellCount;
+        toolsGroup.append(quickShellBtn);
       }
       if (options.onOpenNotes) {
         const notesBtn = document.createElement("button");
         notesBtn.type = "button";
-        notesBtn.className = "persea-unified-notes";
-        notesBtn.append(notesIcon("persea-unified-icon"), document.createTextNode("Notes"));
+        notesBtn.className = "persea-unified-notes persea-tool";
+        notesBtn.dataset.tool = "notes";
+        const notesLabel = document.createElement("span");
+        notesLabel.className = "persea-tool__label";
+        notesLabel.textContent = "Notes";
+        notesBtn.append(notesIcon("persea-tool__icon"), notesLabel);
         notesBtn.title = "Open Notes drawer";
         notesBtn.setAttribute("aria-label", "Open Notes drawer");
         notesBtn.hidden = true;
         this.cleanupListeners.push(bindTapActivation(
           notesBtn,
           () => {
+            this.agentsMenu?.close(false);
             const paneRealm = this.currentPaneRealm();
             const realm = paneRealm && this.noteRealms.includes(paneRealm) ? paneRealm : this.noteRealms[0];
             if (realm) {
@@ -1376,40 +1411,107 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
           () => this.keyInteractionGeneration,
         ));
         this.notesToolbarBtn = notesBtn;
-        standaloneExtras.push(notesBtn);
+        toolsGroup.append(notesBtn);
       }
-      if (options.onQuickShell) {
-        const quickShellBtn = document.createElement("button");
-        quickShellBtn.type = "button";
-        quickShellBtn.className = "persea-unified-quick-shell";
-        const quickShellDot = document.createElement("span");
-        quickShellDot.className = "persea-unified-quick-shell__dot";
-        quickShellDot.setAttribute("aria-hidden", "true");
-        quickShellDot.hidden = true;
-        const quickShellCount = document.createElement("span");
-        quickShellCount.className = "persea-unified-quick-shell__count";
-        quickShellCount.setAttribute("aria-hidden", "true");
-        quickShellCount.hidden = true;
-        quickShellBtn.append(quickShellDot, document.createTextNode(">_ Shell"), quickShellCount);
-        quickShellBtn.title = "Open quick shell";
-        quickShellBtn.setAttribute("aria-label", "Open quick shell");
-        quickShellBtn.setAttribute("aria-pressed", "false");
-        quickShellBtn.hidden = true;
+      if (options.onBrowseFiles) {
+        const filesBtn = document.createElement("button");
+        filesBtn.type = "button";
+        filesBtn.className = "persea-unified-files persea-tool";
+        filesBtn.dataset.tool = "files";
+        const filesLabel = document.createElement("span");
+        filesLabel.className = "persea-tool__label";
+        filesLabel.textContent = "Files";
+        filesBtn.append(filesTreeIcon("persea-tool__icon"), filesLabel);
+        filesBtn.title = "Open file browser drawer";
+        filesBtn.setAttribute("aria-label", "Open file browser drawer");
+        filesBtn.hidden = true;
         this.cleanupListeners.push(bindTapActivation(
-          quickShellBtn,
+          filesBtn,
           () => {
-            this.onQuickShellCb?.();
+            this.agentsMenu?.close(false);
+            const realm = this.currentPaneRealm();
+            if (realm && this.fileBrowserRealms.includes(realm)) {
+              this.onBrowseFilesCb?.(realm);
+            }
           },
           () => undefined,
-          () => !this.closed && !quickShellBtn.hidden,
+          () => !this.closed && !filesBtn.hidden,
           () => this.keyInteractionGeneration,
         ));
-        this.quickShellToolbarBtn = quickShellBtn;
-        this.quickShellToolbarDot = quickShellDot;
-        this.quickShellToolbarCount = quickShellCount;
-        standaloneExtras.push(quickShellBtn);
+        this.filesToolbarBtn = filesBtn;
+        toolsGroup.append(filesBtn);
       }
-      controls.append(selectContext, paste, ...standaloneExtras, geometryReadout, quickActions, composerToggle);
+      if (options.sessionSwitch) {
+        const switchOpts = options.sessionSwitch;
+        const agentsBtn = document.createElement("button");
+        agentsBtn.type = "button";
+        agentsBtn.className = "persea-unified-agents persea-tool";
+        agentsBtn.dataset.tool = "agents";
+        agentsBtn.hidden = true;
+        const agentsLabel = document.createElement("span");
+        agentsLabel.className = "persea-tool__label";
+        agentsLabel.textContent = "Agents";
+        const agentsDot = document.createElement("span");
+        agentsDot.className = "persea-tool__dot";
+        agentsDot.setAttribute("aria-hidden", "true");
+        agentsBtn.append(agentsIcon("persea-tool__icon"), agentsLabel, agentsDot, chevronDownIcon("persea-tool__caret"));
+        this.cleanupListeners.push(bindTapActivation(
+          agentsBtn,
+          () => {
+            this.agentsMenu?.toggle();
+          },
+          () => undefined,
+          () => !this.closed && !agentsBtn.hidden,
+          () => this.keyInteractionGeneration,
+        ));
+        const agentsMenu = new AgentsMenu({
+          doc: document,
+          win: window,
+          host: "standalone",
+          trigger: agentsBtn,
+          getSessions: () => this.sessionInventory?.sessions ?? [],
+          getInventoryAgeMs: () => this.sessionInventoryFetchedAtMs > 0
+            ? Math.max(0, Date.now() - this.sessionInventoryFetchedAtMs)
+            : Number.POSITIVE_INFINITY,
+          getCurrentWorkspace: () => this.agentGroupOrderCb?.()?.current,
+          getSavedWorkspaces: () => this.agentGroupOrderCb?.()?.saved ?? this.agentsWorkspaceCache,
+          getCurrentDraftScope: () => this.options.sessionSwitch?.currentDraftScope() ?? null,
+          isSelectable: (session) => session.unified?.state === "open" || session.unified?.state === "adoptable",
+          onRefresh: async () => {
+            const [invOk] = await Promise.all([
+              this.loadSessionInventory(true),
+              this.loadWorkspacesForAgentsMenu(true),
+            ]);
+            return invOk;
+          },
+          onSelectSession: (session) => {
+            void this.selectSession(session);
+          },
+          onInsertRef: (text) => {
+            const res = this.stageComposerText(text, {
+              focus: true,
+              beforeFocus: () => { this.agentsMenu?.close(false); },
+            });
+            return res === "staged_durable" || res === "staged_ephemeral";
+          },
+          canInsertRef: () => !this.closed && Boolean(this.composer),
+          onBeforeOpen: () => {
+            this.claimPopover("none");
+            if (!this.agentsWorkspacesLoaded && switchOpts.loadWorkspaces) {
+              void this.loadWorkspacesForAgentsMenu(false);
+            }
+          },
+          onVisibilityChange: (summary) => {
+            this.syncAgentsTile(summary);
+          },
+        });
+        this.agentsToolbarBtn = agentsBtn;
+        this.agentsMenu = agentsMenu;
+        mountedAgentsMenu = agentsMenu;
+        toolsGroup.append(agentsBtn);
+      }
+      this.agentsToolbarGroup = toolsGroup;
+      controls.append(selectContext, paste, toolsGroup, geometryReadout, quickActions, composerToggle);
     } else {
       controls.append(selectContext, paste, geometryReadout, quickActions, composerToggle);
     }
@@ -1423,7 +1525,8 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     const explainerBody = document.createElement("div");
     explainerBody.className = "persea-unified-explainer__body";
     explainer.append(explainerHeading, explainerBody);
-    toolbar.append(identity, controls, viewPopover, explainer);
+    if (mountedAgentsMenu) toolbar.append(identity, controls, viewPopover, explainer, mountedAgentsMenu.element);
+    else toolbar.append(identity, controls, viewPopover, explainer);
     this.explainerPopover = explainer;
     this.explainerHeading = explainerHeading;
     this.explainerBody = explainerBody;
@@ -1431,7 +1534,11 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     // The popover closes on a pointer landing outside the toolbar or on
     // Escape; it stays open across its own controls so zoom can be repeated.
     const onToolbarOutsidePointer = (event: PointerEvent) => {
-      if (toolbar.contains(event.target as Node | null)) return;
+      const target = event.target as Node | null;
+      if (this.agentsMenu?.isOpen() && !this.agentsMenu.containsTarget(target) && !this.agentsToolbarBtn?.contains(target)) {
+        this.agentsMenu.close(false);
+      }
+      if (toolbar.contains(target)) return;
       if (this.viewPopoverOpen) this.setViewPopover(false);
       if (!this.identityDetails.hidden) this.setIdentityDetails(false);
       if (!this.explainerPopover.hidden) this.closeExplainer();
@@ -1442,6 +1549,12 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
         event.preventDefault();
         event.stopPropagation();
         event.stopImmediatePropagation();
+        return;
+      }
+      if (this.agentsMenu?.isOpen()) {
+        event.preventDefault();
+        event.stopPropagation();
+        this.agentsMenu.handleEscape();
         return;
       }
       if (!this.explainerPopover.hidden) {
@@ -3258,23 +3371,21 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       () => !this.closed && !openLinkTile.disabled,
       () => this.keyInteractionGeneration,
     ));
-    const browseFilesTile = tile(filesTreeIcon("persea-unified-sheet-icon"), "Browse files", "Open file browser drawer");
-    browseFilesTile.hidden = true;
-    browseFilesTile.classList.add("persea-unified-sheet__browse-files");
+    const quickShellTile = tile(shellIcon("persea-unified-sheet-icon"), "Quick shell", "Open ephemeral quick shell");
+    quickShellTile.hidden = true;
+    quickShellTile.classList.add("persea-unified-sheet__quick-shell");
     this.cleanupListeners.push(bindGenerationFencedClickActivation(
-      browseFilesTile,
+      quickShellTile,
       (event) => {
-        if (!event.isTrusted || this.closed || browseFilesTile.hidden) return;
-        const realm = this.currentPaneRealm();
-        if (!realm || !this.fileBrowserRealms.includes(realm)) return;
+        if (!event.isTrusted || this.closed || quickShellTile.hidden) return;
         this.setSheet(false);
-        this.onBrowseFilesCb?.(realm);
+        this.onQuickShellCb?.();
       },
-      () => !this.closed && !browseFilesTile.hidden,
+      () => !this.closed && !quickShellTile.hidden,
       () => this.keyInteractionGeneration,
     ));
-    this.browseFilesTile = browseFilesTile;
-    this.syncFilesToolbarButton();
+    this.quickShellTile = quickShellTile;
+    this.syncQuickShellControls();
     const notesTile = tile(notesIcon("persea-unified-sheet-icon"), "Notes", "Open durable Markdown notes");
     notesTile.hidden = true;
     notesTile.classList.add("persea-unified-sheet__notes");
@@ -3293,24 +3404,41 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     ));
     this.notesTile = notesTile;
     this.syncNotesToolbarButton();
-    const quickShellTile = tile(">_", "Quick shell", "Open ephemeral quick shell");
-    quickShellTile.hidden = true;
-    quickShellTile.classList.add("persea-unified-sheet__quick-shell");
+    const browseFilesTile = tile(filesTreeIcon("persea-unified-sheet-icon"), "Browse files", "Open file browser drawer");
+    browseFilesTile.hidden = true;
+    browseFilesTile.classList.add("persea-unified-sheet__browse-files");
     this.cleanupListeners.push(bindGenerationFencedClickActivation(
-      quickShellTile,
+      browseFilesTile,
       (event) => {
-        if (!event.isTrusted || this.closed || quickShellTile.hidden) return;
+        if (!event.isTrusted || this.closed || browseFilesTile.hidden) return;
+        const realm = this.currentPaneRealm();
+        if (!realm || !this.fileBrowserRealms.includes(realm)) return;
         this.setSheet(false);
-        this.onQuickShellCb?.();
+        this.onBrowseFilesCb?.(realm);
       },
-      () => !this.closed && !quickShellTile.hidden,
+      () => !this.closed && !browseFilesTile.hidden,
       () => this.keyInteractionGeneration,
     ));
-    this.quickShellTile = quickShellTile;
-    this.syncQuickShellControls();
+    this.browseFilesTile = browseFilesTile;
+    this.syncFilesToolbarButton();
+    const agentsTile = tile(agentsIcon("persea-unified-sheet-icon"), "Agents", "Switch to an agent session");
+    agentsTile.hidden = true;
+    agentsTile.classList.add("persea-unified-sheet__agents");
+    this.cleanupListeners.push(bindGenerationFencedClickActivation(
+      agentsTile,
+      (event) => {
+        if (!event.isTrusted || this.closed || agentsTile.hidden) return;
+        this.setSheet(false);
+        this.openAgentSwitcher();
+      },
+      () => !this.closed && !agentsTile.hidden,
+      () => this.keyInteractionGeneration,
+    ));
+    this.agentsTile = agentsTile;
+    this.syncAgentsTile();
     const actionsGrid = document.createElement("div");
     actionsGrid.className = "persea-unified-sheet__grid";
-    actionsGrid.append(keys, imageTile, findTile, readerSplitTile, browseFilesTile, notesTile, quickShellTile, keyboardSettings, help, hideKeyboardTile, openLinkTile);
+    actionsGrid.append(keys, imageTile, findTile, readerSplitTile, quickShellTile, notesTile, browseFilesTile, agentsTile, keyboardSettings, help, hideKeyboardTile, openLinkTile);
     const scrollback = document.createElement("section"); scrollback.className = "persea-unified-sheet__scrollback";
     const scrollbackStatus = document.createElement("output"); scrollbackStatus.setAttribute("role", "status");
     const chooseHistory = (rows: ScrollbackRows, inherit: boolean): void => {
@@ -3541,11 +3669,53 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.onScrollbackChangedCb?.(rows);
   }
 
-  private async loadSessionInventory(refresh: boolean): Promise<void> {
+  private syncAgentsTile(summary?: AgentsMenuSummary): void {
+    const tile = this.agentsTile;
+    if (!tile) return;
+    if (this.workspaceCellMode || !this.options.sessionSwitch) {
+      tile.hidden = true;
+      delete tile.dataset.attention;
+      return;
+    }
+    const info = summary ?? this.agentsMenu?.summary();
+    const visible = Boolean(info && info.visible && info.total > 0);
+    tile.hidden = !visible;
+    if (info?.attention) tile.dataset.attention = "true";
+    else delete tile.dataset.attention;
+    const label = info && info.total > 0
+      ? (info.attentionCount > 0 ? `Agents (${info.total}, ${info.attentionCount} need attention)` : `Agents (${info.total})`)
+      : "Agents";
+    tile.title = label;
+    tile.setAttribute("aria-label", label);
+  }
+
+  private loadWorkspacesForAgentsMenu(force: boolean): Promise<readonly WorkspaceRecord[]> {
+    const loader = this.options.sessionSwitch?.loadWorkspaces;
+    if (!loader || this.closed) return Promise.resolve(this.agentsWorkspaceCache);
+    if (this.agentsWorkspacesLoad && !force) return this.agentsWorkspacesLoad;
+    const controller = new AbortController();
+    const request = loader(controller.signal).then((items) => {
+      if (!this.closed) {
+        this.agentsWorkspaceCache = Object.freeze([...items]);
+        this.agentsWorkspacesLoaded = true;
+        this.agentsMenu?.sync();
+      }
+      return this.agentsWorkspaceCache;
+    }).catch(() => this.agentsWorkspaceCache).finally(() => {
+      if (this.agentsWorkspacesLoad === request) this.agentsWorkspacesLoad = undefined;
+    });
+    this.agentsWorkspacesLoad = request;
+    return request;
+  }
+
+  private async loadSessionInventory(refresh: boolean): Promise<boolean> {
     const source = this.options.aliasSession ?? this.options.sessionSwitch;
-    if (this.closed || !source) return;
+    if (this.closed || !source) return false;
     if (this.sessionInventoryRequest) {
-      if (this.sessionInventoryReadAfter === this.aliasFence) return this.sessionInventoryRequest;
+      if (this.sessionInventoryReadAfter === this.aliasFence) {
+        await this.sessionInventoryRequest;
+        return this.sessionInventoryLoaded;
+      }
       // That request may predate the latest alias save. Stop waiting for it;
       // a shared read it joined still serves its other callers.
       this.sessionInventoryAbort?.abort();
@@ -3555,6 +3725,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.identitySessionStatus.textContent = loading;
     const controller = new AbortController();
     this.sessionInventoryAbort = controller;
+    let ok = false;
     let request: Promise<void> | undefined;
     request = (async () => {
       try {
@@ -3562,8 +3733,12 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
         if (this.closed || controller.signal.aborted || this.sessionInventoryAbort !== controller) return;
         this.sessionInventory = inventory;
         this.sessionInventoryLoaded = true;
+        this.sessionInventoryFetchedAtMs = Date.now();
+        ok = true;
         if ((inventory.readOrder ?? 0) > this.aliasFence) this.updateAliasSession(inventory);
         this.identitySessionSwitcher?.setInventory(inventory);
+        this.agentsMenu?.sync();
+        this.syncAgentsTile();
         if (this.identitySessionSwitcher && inventory.favoritesRevision !== undefined
           && (!this.sessionFavoritesLoaded || inventory.favoritesRevision > this.sessionFavoritesRevision)) {
           void this.loadSessionFavorites(inventory.favoritesRevision);
@@ -3580,6 +3755,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     })();
     this.sessionInventoryRequest = request;
     await request;
+    return ok;
   }
 
   private async selectSession(session: DashboardSession): Promise<void> {
@@ -5081,6 +5257,10 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       if (!this.firstCommitPublished) {
         this.firstCommitPublished = true;
         this.options.onFirstCommit?.();
+        if (!this.workspaceCellMode && this.options.sessionSwitch && !this.sessionInventoryLoaded && !this.standaloneAgentsPrimed && readAgentPreferences().enabled) {
+          this.standaloneAgentsPrimed = true;
+          void this.loadSessionInventory(false);
+        }
       }
       this.options.onCommit?.(generation);
       this.endQuietResume(false);
@@ -6252,6 +6432,8 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.liveSearchLayer.remove();
     this.liveLinkLayer.remove();
     this.clipboardPanel?.dispose();
+    this.agentsMenu?.dispose();
+    this.agentsMenu = undefined;
     this.preferenceSubscription?.dispose();
     this.preferenceSubscription = undefined;
     for (const feedback of this.copyFeedback.values()) feedback.dispose();
@@ -7372,6 +7554,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     if (!this.identityDetails.hidden) this.setIdentityDetails(false, true);
     if (this.sheetOpen) this.setSheet(false, true);
     if (!this.explainerPopover.hidden) this.closeExplainer(true);
+    this.agentsMenu?.close(false);
     this.popoverOwner = "none";
   }
 
@@ -7380,6 +7563,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     if (owner !== "tag" && !this.identityDetails.hidden) this.setIdentityDetails(false, true);
     if (owner !== "sheet" && this.sheetOpen) this.setSheet(false, true);
     if (owner !== "explainer" && !this.explainerPopover.hidden) this.closeExplainer(true);
+    this.agentsMenu?.close(false);
     this.popoverOwner = owner;
   }
 
@@ -8374,6 +8558,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       ...(callbacks.loadWorkspaces ? { loadWorkspaces: callbacks.loadWorkspaces } : {}),
       ...(callbacks.workspaceNamesForSession ? { workspaceNamesForSession: callbacks.workspaceNamesForSession } : {}),
       ...(callbacks.activeWorkspaceLabel ? { activeWorkspaceLabel: callbacks.activeWorkspaceLabel } : {}),
+      ...(this.agentGroupOrderCb ? { agentGroupOrder: this.agentGroupOrderCb } : {}),
       insertReference: (text: string) => {
         const res = this.stageComposerText(text, {
           focus: true,
@@ -8639,8 +8824,21 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       this.quickShellToolbarBtn.hidden = true;
       this.quickShellToolbarBtn.remove();
     }
+    if (workspaceCell && this.agentsToolbarBtn) {
+      this.agentsToolbarBtn.hidden = true;
+      this.agentsToolbarBtn.remove();
+    }
+    if (workspaceCell && this.agentsMenu) {
+      this.agentsMenu.dispose();
+      this.agentsMenu = undefined;
+    }
+    if (workspaceCell && this.agentsToolbarGroup) {
+      this.agentsToolbarGroup.remove();
+      this.agentsToolbarGroup = undefined;
+    }
     if (workspaceCell) {
       this.syncQuickShellControls();
+      this.syncAgentsTile();
     }
     if (this.shell.parentElement !== nextRoot) {
       nextRoot.replaceChildren(this.shell);
@@ -8661,6 +8859,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     loadWorkspaces?: SessionSwitcherHostCallbacks["loadWorkspaces"];
     workspaceNamesForSession?: SessionSwitcherHostCallbacks["workspaceNamesForSession"];
     activeWorkspaceLabel?: SessionSwitcherHostCallbacks["activeWorkspaceLabel"];
+    agentGroupOrder?: () => AgentGroupOrderSource | undefined;
     beginFileActivation?: UnifiedTerminalPageOptions["beginFileActivation"];
     onOpenFile?: UnifiedTerminalPageOptions["onOpenFile"];
     onBrowseFiles?: UnifiedTerminalPageOptions["onBrowseFiles"];
@@ -8697,6 +8896,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       ...(next.workspaceNamesForSession ? { workspaceNamesForSession: next.workspaceNamesForSession } : {}),
       ...(next.activeWorkspaceLabel ? { activeWorkspaceLabel: next.activeWorkspaceLabel } : {}),
     });
+    this.agentGroupOrderCb = next.agentGroupOrder;
     this.identitySessionSwitcher?.setHostCallbacks(this.buildSwitcherHostCallbacks());
   }
 

@@ -10,6 +10,7 @@ import type { DashboardSession } from "./dashboard";
 import type { WorkspaceRecord } from "./workspace_api";
 import type { WidthRefitAttempt } from "./unified_terminal_geometry_types";
 import type { FileLinkTarget } from "./terminal_links";
+import type { AgentGroupOrderSource } from "./agent_groups";
 
 // The slice of VisualViewport the page consumes. Injected so a harness can
 // drive keyboard open/close; production passes nothing and the page reads
@@ -139,6 +140,7 @@ export type UnifiedTerminalPageOptions = Readonly<{
     loadWorkspaces?(signal: AbortSignal): Promise<readonly WorkspaceRecord[]>;
     workspaceNamesForSession?(session: DashboardSession): readonly string[];
     activeWorkspaceLabel?(): string | undefined;
+    agentGroupOrder?(): AgentGroupOrderSource | undefined;
   }>;
   // Focus-claim policy consulted on every COMMIT, AFTER the MODE_REQUEST has
   // been sent (that order is load-bearing, abd2dce) and only for the one

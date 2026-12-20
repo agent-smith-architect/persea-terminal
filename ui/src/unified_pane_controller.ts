@@ -29,6 +29,7 @@ import type { OperatorPreferencePort } from "./operator_preferences";
 import type { CommitFocusPolicy } from "./unified_focus_claim";
 import type { UnifiedInventoryDetail } from "./unified_close_policy";
 import type { SleepSnapshotFrame } from "./sleep_snapshot";
+import type { AgentGroupOrderSource } from "./agent_groups";
 import type { WorkspaceRecord } from "./workspace_api";
 import { UnifiedTerminalPage, type TakeoverUIState, type UnifiedQuickShellUIState, type UnifiedTerminalPageOptions, type WidthRefitAttempt, type WidthRefitResult } from "./unified_terminal_page";
 import type { ReviewComposerStageResult } from "./file_review_notes";
@@ -251,6 +252,7 @@ export type UnifiedPaneHostPolicy = Readonly<{
   loadWorkspaces?: (signal: AbortSignal) => Promise<readonly WorkspaceRecord[]>;
   workspaceNamesForSession?: (session: DashboardSession) => readonly string[];
   activeWorkspaceLabel?: () => string | undefined;
+  agentGroupOrder?: () => AgentGroupOrderSource | undefined;
   beginFileActivation?: UnifiedTerminalPageOptions["beginFileActivation"];
   onOpenFile?: UnifiedTerminalPageOptions["onOpenFile"];
   onBrowseFiles?: UnifiedTerminalPageOptions["onBrowseFiles"];
@@ -348,6 +350,7 @@ export type UnifiedPaneControllerOptions = Readonly<{
   loadWorkspaces?: (signal: AbortSignal) => Promise<readonly WorkspaceRecord[]>;
   workspaceNamesForSession?: (session: DashboardSession) => readonly string[];
   activeWorkspaceLabel?: () => string | undefined;
+  agentGroupOrder?: () => AgentGroupOrderSource | undefined;
   beginFileActivation?: UnifiedTerminalPageOptions["beginFileActivation"];
   onOpenFile?: UnifiedTerminalPageOptions["onOpenFile"];
   onBrowseFiles?: UnifiedTerminalPageOptions["onBrowseFiles"];
@@ -501,6 +504,7 @@ export class UnifiedPaneController {
         ...(options.loadWorkspaces ? { loadWorkspaces: options.loadWorkspaces } : {}),
         ...(options.workspaceNamesForSession ? { workspaceNamesForSession: options.workspaceNamesForSession } : {}),
         ...(options.activeWorkspaceLabel ? { activeWorkspaceLabel: options.activeWorkspaceLabel } : {}),
+        ...(options.agentGroupOrder ? { agentGroupOrder: options.agentGroupOrder } : {}),
       }) } : {}),
       ...(options.initialClaimIntent !== undefined ? { initialClaimIntent: options.initialClaimIntent } : {}),
       ...(options.watchReadOnly ? { watchReadOnly: options.watchReadOnly } : {}),
@@ -914,6 +918,7 @@ export class UnifiedPaneController {
       ...(next.loadWorkspaces ? { loadWorkspaces: next.loadWorkspaces } : {}),
       ...(next.workspaceNamesForSession ? { workspaceNamesForSession: next.workspaceNamesForSession } : {}),
       ...(next.activeWorkspaceLabel ? { activeWorkspaceLabel: next.activeWorkspaceLabel } : {}),
+      ...(next.agentGroupOrder ? { agentGroupOrder: next.agentGroupOrder } : {}),
       ...(next.beginFileActivation ? { beginFileActivation: next.beginFileActivation } : {}),
       ...(next.onOpenFile ? { onOpenFile: next.onOpenFile } : {}),
       ...(next.onBrowseFiles ? { onBrowseFiles: next.onBrowseFiles } : {}),

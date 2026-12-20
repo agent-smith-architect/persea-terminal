@@ -11,39 +11,61 @@
 }
 
 .persea-usage-gauge .persea-usage-pill {
+  box-sizing: border-box;
   display: inline-flex;
   align-items: center;
   gap: 6px;
   min-width: 0;
-  min-height: 26px;
-  height: 26px;
-  padding: 0 9px;
-  border-radius: 999px;
-  border: 1px solid rgba(148, 163, 184, 0.28);
-  background: rgba(15, 23, 42, 0.45);
-  color: inherit;
-  font: 500 11.5px/1 ui-sans-serif, system-ui, -apple-system, sans-serif;
+  min-height: var(--pc-h, 28px);
+  height: var(--pc-h, 28px);
+  padding: 0 var(--pc-px, 8px);
+  border-radius: var(--pc-r, 6px);
+  border: 1px solid var(--pc-border-strong, rgba(148, 163, 184, 0.28));
+  background: var(--pc-chrome, rgba(15, 23, 42, 0.45));
+  color: var(--pc-fg, inherit);
+  font: 550 12px/1 Inter, ui-sans-serif, system-ui, sans-serif;
   font-variant-numeric: tabular-nums;
   letter-spacing: 0.01em;
   cursor: pointer;
   white-space: nowrap;
-  transition: border-color 120ms ease, background-color 120ms ease;
+  transition: border-color 120ms ease, background-color 120ms ease, color 120ms ease;
+}
+
+.persea-usage-gauge--workspace .persea-usage-pill {
+  border-color: transparent;
+  background: transparent;
+  color: var(--pc-muted);
+}
+
+.persea-usage-gauge--workspace .persea-usage-pill:hover {
+  border-color: var(--pc-border-strong);
+  background: var(--pc-chrome);
+  color: var(--pc-fg);
 }
 
 .persea-usage-gauge--dashboard .persea-usage-pill {
-  min-height: 36px;
-  height: 36px;
+  min-height: 44px;
+  height: 44px;
   padding: 0 12px;
-  font-size: 12px;
+  border-radius: 0.6rem;
+  border-color: var(--dashboard-border);
+  background: var(--dashboard-chrome);
+  color: var(--dashboard-fg);
+  font-size: 12.5px;
 }
 
 .persea-usage-pill:hover {
-  border-color: rgba(148, 163, 184, 0.55);
-  background: rgba(30, 41, 59, 0.7);
+  border-color: var(--pc-border-strong, rgba(148, 163, 184, 0.55));
+  background: var(--pc-chrome, rgba(30, 41, 59, 0.7));
+}
+
+.persea-usage-gauge--dashboard .persea-usage-pill:hover {
+  border-color: var(--dashboard-accent);
+  background: var(--dashboard-chrome);
 }
 
 .persea-usage-pill:focus-visible {
-  outline: 2px solid #60a5fa;
+  outline: 2px solid var(--pc-accent, #60a5fa);
   outline-offset: 2px;
 }
 
@@ -764,6 +786,7 @@
 @media (pointer: coarse) {
   .persea-usage-gauge .persea-usage-pill {
     min-height: 44px;
+    height: 44px;
     padding: 0 12px;
   }
   .persea-usage-popover .persea-usage-popover__icon-btn {
@@ -783,8 +806,17 @@
 }
 
 /* Light terminal themes */
-body[data-ws-theme="rose-pine-dawn"] .persea-usage-gauge .persea-usage-pill,
-body[data-persea-theme="rose-pine-dawn"] .persea-usage-gauge .persea-usage-pill {
+body[data-ws-theme="rose-pine-dawn"] .persea-usage-gauge--workspace .persea-usage-pill {
+  background: transparent;
+  border-color: transparent;
+  color: var(--pc-muted);
+}
+body[data-ws-theme="rose-pine-dawn"] .persea-usage-gauge--workspace .persea-usage-pill:hover {
+  background: var(--pc-chrome);
+  border-color: var(--pc-border-strong);
+  color: var(--pc-fg);
+}
+body[data-persea-theme="rose-pine-dawn"] .persea-usage-gauge:not(.persea-usage-gauge--workspace):not(.persea-usage-gauge--dashboard) .persea-usage-pill {
   background: rgba(87, 82, 121, 0.08);
   border-color: rgba(87, 82, 121, 0.24);
   color: #575279;

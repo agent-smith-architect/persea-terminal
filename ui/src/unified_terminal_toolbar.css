@@ -20,21 +20,24 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 1rem;
-  padding: 0.5rem 0.75rem;
+  gap: 0.75rem;
+  padding: 4px 10px;
   background: #1b1e25;
   border-bottom: 1px solid #343844;
   min-width: 0;
 }
 
 .persea-unified-toolbar button {
+  box-sizing: border-box;
   flex: none;
   white-space: nowrap;
+  height: var(--pc-h, 28px);
+  min-height: var(--pc-h, 28px);
   color: inherit;
   background: #282d38;
   border: 1px solid #596171;
-  border-radius: 0.35rem;
-  padding: 0.35rem 0.65rem;
+  border-radius: var(--pc-r, 6px);
+  padding: 0 0.6rem;
 }
 
 .persea-unified-toolbar button.persea-unified-copy[data-selection="ready"] {
@@ -127,7 +130,7 @@ button[data-copy-state="failed"] {
   min-width: 0;
   max-width: 20rem;
   overflow: hidden;
-  padding: 0.3rem 0.5rem;
+  padding: 0 0.5rem;
   font: 0.78rem/1.3 ui-monospace, monospace;
 }
 
@@ -342,14 +345,24 @@ button[data-copy-state="failed"] {
   }
   .ws-cell .ws-cell__mount .persea-unified-toolbar__controls {
     gap: 0.22rem;
+    transition: opacity 120ms ease;
+  }
+  .ws-cell:not([data-ws-designated="true"]):not(:hover):not(:focus-within) .persea-unified-toolbar__controls {
+    opacity: 0.55;
+  }
+  .ws-cell .ws-cell__mount .persea-unified-toolbar button {
+    box-sizing: border-box;
+    height: var(--pc-h-sm, 24px);
+    min-height: 0;
+    border-radius: var(--pc-r, 6px);
   }
   .ws-cell .ws-cell__mount .persea-unified-toolbar button.persea-unified-tag {
     box-sizing: border-box;
     min-width: 0;
     max-width: none;
-    min-height: 24px;
-    height: 24px;
-    padding: 0.08rem 0.42rem;
+    height: var(--pc-h-sm, 24px);
+    min-height: 0;
+    padding: 0 0.42rem;
     font-size: 0.74rem;
     line-height: 1.1;
   }
@@ -360,9 +373,40 @@ button[data-copy-state="failed"] {
      even in a 6-pane 1280px grid. */
   .ws-cell .ws-cell__mount .persea-unified-toolbar button.persea-unified-copy { inline-size: 4.55rem; min-width: 4.55rem; padding-inline: 0.25rem; }
   .ws-cell .ws-cell__mount .persea-unified-toolbar button.persea-unified-toolbar-paste { inline-size: 4.15rem; min-width: 4.15rem; padding-inline: 0.25rem; }
-  .ws-cell .ws-cell__mount .persea-unified-toolbar button.persea-unified-view-disclosure { min-width: 3.4rem; padding-inline: 0.3rem; }
+  .ws-cell .ws-cell__mount .persea-unified-toolbar button.persea-unified-view-disclosure {
+    min-width: 3.4rem;
+    padding-inline: 0.3rem;
+    border-color: transparent;
+    background: transparent;
+    color: var(--pc-muted);
+  }
   .ws-cell .ws-cell__mount .persea-unified-toolbar button.persea-unified-quick-actions,
-  .ws-cell .ws-cell__mount .persea-unified-toolbar button.persea-unified-composer-toggle { min-width: 26px; padding-inline: 0.25rem; }
+  .ws-cell .ws-cell__mount .persea-unified-toolbar button.persea-unified-composer-toggle {
+    min-width: 26px;
+    padding-inline: 0.25rem;
+    border-color: transparent;
+    background: transparent;
+    color: var(--pc-muted);
+  }
+  .ws-cell .ws-cell__mount .persea-unified-toolbar button.persea-unified-view-disclosure:hover:not(:disabled),
+  .ws-cell .ws-cell__mount .persea-unified-toolbar button.persea-unified-quick-actions:hover:not(:disabled),
+  .ws-cell .ws-cell__mount .persea-unified-toolbar button.persea-unified-composer-toggle:hover:not(:disabled) {
+    border-color: var(--pc-border-strong);
+    background: var(--pc-chrome);
+    color: var(--pc-fg);
+  }
+  .ws-cell .ws-cell__zoom {
+    box-sizing: border-box;
+    height: var(--pc-h-sm, 24px);
+    min-height: 0;
+    border-color: transparent;
+    border-radius: var(--pc-r, 6px);
+    background: transparent;
+  }
+  .ws-cell .ws-cell__zoom:hover {
+    border-color: var(--ws-border-strong);
+    background: var(--ws-chrome);
+  }
   .ws-cell .ws-cell__mount .persea-unified-toolbar button > svg,
   .ws-cell .ws-cell__mount .persea-unified-toolbar button .persea-unified-toolbar__word > svg { width: 15px; height: 15px; }
   .ws-cell__mount .persea-unified-terminal .persea-unified-identity {
@@ -479,6 +523,15 @@ button[data-copy-state="failed"] {
    makes the PAGE scroll sideways. That is the harder failure: horizontal
    overflow breaks the terminal's whole geometry contract, while a missing chip
    costs a name that the reconnect strip and failure notice still carry. */
+.persea-unified-toolbar__group[data-group="tools"]:has(> :not([hidden]))::before,
+.persea-unified-toolbar__group[data-group="tools"]:has(> :not([hidden]))::after {
+  content: "";
+  width: 1px;
+  height: 16px;
+  margin-inline: 2px;
+  background: var(--pc-border);
+  flex: 0 0 1px;
+}
 /* Standalone desktop Quick Shell trigger (hidden on phones where ||| owns it). */
 .persea-unified-toolbar button.persea-unified-quick-shell {
   display: inline-flex;
@@ -498,6 +551,7 @@ button[data-copy-state="failed"] {
 .persea-unified-quick-shell__dot {
   width: 6px;
   height: 6px;
+  flex: 0 0 6px;
   border-radius: 999px;
   background: #f59e0b;
   box-shadow: 0 0 0 2px rgba(245, 158, 11, 0.28);
@@ -522,14 +576,32 @@ button[data-copy-state="failed"] {
   color: #b45309;
 }
 .persea-unified-toolbar button.persea-unified-files,
-.persea-unified-toolbar button.persea-unified-notes {
+.persea-unified-toolbar button.persea-unified-notes,
+.persea-unified-toolbar button.persea-unified-agents {
   display: inline-flex;
   align-items: center;
   gap: 5px;
 }
 .persea-unified-toolbar button.persea-unified-files[hidden],
-.persea-unified-toolbar button.persea-unified-notes[hidden] {
+.persea-unified-toolbar button.persea-unified-notes[hidden],
+.persea-unified-toolbar button.persea-unified-agents[hidden] {
   display: none;
+}
+.persea-unified-sheet__agents {
+  position: relative;
+}
+.persea-unified-sheet__agents[data-attention="true"]::after {
+  content: "";
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--agent-attention);
+}
+@container (max-width: 719px) {
+  .persea-unified-toolbar button.persea-unified-agents { display: none; }
 }
 
 @container (max-width: 300px) {
@@ -603,6 +675,8 @@ button[data-copy-state="failed"] {
     .persea-unified-toolbar button.persea-unified-files { display: none; }
     .persea-unified-toolbar button.persea-unified-notes { display: none; }
     .persea-unified-toolbar button.persea-unified-quick-shell { display: none; }
+    .persea-unified-toolbar button.persea-unified-agents { display: none; }
+    .persea-unified-toolbar__group[data-group="tools"] { display: none; }
     .persea-unified-toolbar > .persea-unified-toolbar__controls > .persea-unified-geometry:not(.persea-unified-geometry--phone) {
       display: none;
     }
@@ -612,8 +686,7 @@ button[data-copy-state="failed"] {
 /* The one-time fit hint beside ↕: dismiss-only (its tap retires it; it never
    emits a resize). Quiet colours, one line, never wraps the toolbar. */
 .persea-unified-toolbar button.persea-unified-fit-hint {
-  min-height: 2.75rem;
-  padding: 0.35rem 0.6rem;
+  padding: 0 0.6rem;
   border-color: #5c4a1e;
   background: #3a2d12;
   color: #ffd9a0;
@@ -635,11 +708,21 @@ button[data-copy-state="failed"] {
 .persea-unified-toolbar button.persea-unified-fit-height,
 .persea-unified-toolbar button.persea-unified-composer-toggle,
 .persea-unified-toolbar button.persea-unified-toolbar__more {
-  min-width: 2.75rem;
-  min-height: 2.75rem;
-  padding: 0.25rem 0.5rem;
+  min-width: var(--pc-h, 28px);
+  padding: 0 0.45rem;
   line-height: 1;
   font-size: 1rem;
+}
+
+@media (pointer: coarse) {
+  .persea-unified-toolbar button.persea-unified-fit-hint,
+  .persea-unified-toolbar button.persea-unified-fit-height,
+  .persea-unified-toolbar button.persea-unified-composer-toggle,
+  .persea-unified-toolbar button.persea-unified-toolbar__more {
+    min-width: 2.75rem;
+    min-height: 2.75rem;
+    height: 2.75rem;
+  }
 }
 
 .persea-unified-toolbar button.persea-unified-fit-height[aria-disabled="true"] {
