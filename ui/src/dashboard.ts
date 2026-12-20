@@ -78,6 +78,32 @@ import { unifiedInventoryDetail, type UnifiedInventoryDetail } from "./unified_c
 import { effectiveCollapse, filterSessionList, normalizeSessionFilter, sessionListPresentation, sessionMatchesFilter, type SessionListPresentation, type SessionListRealm, type SessionListServer } from "./session_switcher";
 export { effectiveCollapse, filterSessionList, normalizeSessionFilter, sessionListPresentation, sessionMatchesFilter } from "./session_switcher";
 export type { SessionListPresentation, SessionListRealm, SessionListServer } from "./session_switcher";
+import {
+  agentProviderDescriptor,
+  agentRoleLabel,
+  buildAgentDescriptorJSON,
+  formatAgentHandoffBlock,
+  formatAgentTooltip,
+  isSubagentRole,
+  parseAgentOccupant,
+  presentAgentState,
+  sessionMatchesAgentSearch,
+  shortAgentID,
+  type SessionAgentOccupant,
+} from "./agent_catalog";
+export type { SessionAgentOccupant } from "./agent_catalog";
+import {
+  isAgentOccupantEnabled,
+  isAgentProviderEnabled,
+  isAgentVisibleInAgentsView,
+  knownAgentProviderKinds,
+  readAgentPreferences,
+  setAgentProviderEnabled,
+  subscribeAgentPreferences,
+  writeAgentPreferences,
+  type AgentPreferences,
+} from "./agent_preferences";
+import { copyTextDeviceLocal } from "./terminal_links_ui";
 
 export type AttachmentMode = "observe" | "control";
 export { HISTORY_CHOICES };
@@ -102,11 +128,11 @@ export type UnifiedSessionProjection =
   | Readonly<{ state: "blocked_alt_screen" | "blocked_multi_pane" | "blocked_multi_window" | "blocked_foreign_server" | "slots_exhausted" | "unavailable" }>;
 // Presentation filters of the session list. Sorting defaults to latest output
 // activity first and can be toggled to alphabetical name order without refetching.
-const LIST_MODES = [["all", "All"], ["pinned", "Favorites"], ["recent", "Recent"]] as const;
+const LIST_MODES = [["all", "All"], ["agents", "Agents"], ["pinned", "Favorites"], ["recent", "Recent"]] as const;
 type ListMode = typeof LIST_MODES[number][0];
 type SessionSortMode = "output" | "name";
 export type SessionAgentActivity = Readonly<{ agentId: string; startedAt: number; lastWriteAt: number; expiresAt: number }>;
-export type DashboardSession = Readonly<{ handles: Readonly<{ alias: string; observe: string; control: string }>; realm: string; uid: number; server: string; serverStatus: string; sessionId: string; name: string; width: number; height: number; attached: number; activity: number; outputActivity?: number; paneCommand?: string; panePath?: string; panePathLossy?: true; alternateScreen?: boolean; role?: string; note?: string; protected?: boolean; metadataRevision?: number; agentActive?: SessionAgentActivity; humanPaused?: boolean; aliases: readonly DashboardAlias[]; draftScope: string; unified?: UnifiedSessionProjection; canStageImages?: true }>;
+export type DashboardSession = Readonly<{ handles: Readonly<{ alias: string; observe: string; control: string }>; realm: string; uid: number; server: string; serverStatus: string; sessionId: string; name: string; width: number; height: number; attached: number; activity: number; outputActivity?: number; paneCommand?: string; panePath?: string; panePathLossy?: true; alternateScreen?: boolean; role?: string; note?: string; protected?: boolean; metadataRevision?: number; agentActive?: SessionAgentActivity; humanPaused?: boolean; agent?: SessionAgentOccupant; aliases: readonly DashboardAlias[]; draftScope: string; unified?: UnifiedSessionProjection; canStageImages?: true }>;
 
 /** Returns a lossless working directory suitable for relative file-link resolution. */
 export function resolvablePanePath(session: Pick<DashboardSession, "panePath" | "panePathLossy"> | undefined): string | undefined {
@@ -278,7 +304,8 @@ const matchingAliases = aliasesByAuthority.get(authority.key) ?? [];
         const metadataRevision = session.metadata_revision === undefined ? undefined : integer(session.metadata_revision, `${path}.metadata_revision`);
         const agentActive = parseAgentActivity(session.agent_active, `${path}.agent_active`);
         const humanPaused = boolean(session.human_paused, `${path}.human_paused`);
-        return { handles:{alias:string(handles.alias,`${path}.handles.alias`),observe:string(handles.observe,`${path}.handles.observe`),control:string(handles.control,`${path}.handles.control`)}, realm: sessionRealm, uid: authority.uid, server: sessionServer, serverStatus: string(session.server_status, `${path}.server_status`), sessionId: string(session.session_id, `${path}.session_id`), name: sessionName, width: integer(session.width, `${path}.width`, 1), height: integer(session.height, `${path}.height`, 1), attached: integer(session.attached, `${path}.attached`), activity: integer(session.activity, `${path}.activity`), ...(session.output_activity === undefined ? {} : { outputActivity: integer(session.output_activity, `${path}.output_activity`) }), ...(paneCommand ? { paneCommand } : {}), ...(panePath ? { panePath } : {}), ...(panePathLossy ? { panePathLossy: true as const } : {}), ...(alternateScreen ? { alternateScreen: true } : {}), ...(role ? { role } : {}), ...(note ? { note } : {}), ...(isProtected ? { protected: true } : {}), ...(metadataRevision !== undefined ? { metadataRevision } : {}), ...(agentActive ? { agentActive } : {}), ...(humanPaused ? { humanPaused: true } : {}), aliases: matchingAliases.map(({ incarnationKey: _key, ...alias }) => alias), draftScope: authority.key, ...(unified ? { unified } : {}), ...(canStageImages ? { canStageImages: true as const } : {}) };
+        const agent = parseAgentOccupant(session.agent);
+        return { handles:{alias:string(handles.alias,`${path}.handles.alias`),observe:string(handles.observe,`${path}.handles.observe`),control:string(handles.control,`${path}.handles.control`)}, realm: sessionRealm, uid: authority.uid, server: sessionServer, serverStatus: string(session.server_status, `${path}.server_status`), sessionId: string(session.session_id, `${path}.session_id`), name: sessionName, width: integer(session.width, `${path}.width`, 1), height: integer(session.height, `${path}.height`, 1), attached: integer(session.attached, `${path}.attached`), activity: integer(session.activity, `${path}.activity`), ...(session.output_activity === undefined ? {} : { outputActivity: integer(session.output_activity, `${path}.output_activity`) }), ...(paneCommand ? { paneCommand } : {}), ...(panePath ? { panePath } : {}), ...(panePathLossy ? { panePathLossy: true as const } : {}), ...(alternateScreen ? { alternateScreen: true } : {}), ...(role ? { role } : {}), ...(note ? { note } : {}), ...(isProtected ? { protected: true } : {}), ...(metadataRevision !== undefined ? { metadataRevision } : {}), ...(agentActive ? { agentActive } : {}), ...(humanPaused ? { humanPaused: true } : {}), ...(agent ? { agent } : {}), aliases: matchingAliases.map(({ incarnationKey: _key, ...alias }) => alias), draftScope: authority.key, ...(unified ? { unified } : {}), ...(canStageImages ? { canStageImages: true as const } : {}) };
       });
       const unifiedDev = parseUnifiedDev(server.unified_dev, `${sp}.unified_dev`);
       return { realm: name, label, status, ...(serverError ? { error: serverError } : {}), canCreate: boolean(server.can_create, `${sp}.can_create`), ...(canCreateEphemeral ? { canCreateEphemeral: true as const } : {}), sessions, ...(unifiedDev ? { unifiedDev } : {}) };
@@ -486,7 +513,7 @@ function clearAliasReloadFlag(event: Event): void {
 
 type PagerView = Readonly<{ el: HTMLElement; prev: HTMLButtonElement; next: HTMLButtonElement; status: HTMLElement }>;
 type SessionRow = Readonly<{ el: HTMLElement; update(session: DashboardSession): void; dispose(): void; current(): DashboardSession }>;
-type SessionView = Readonly<{ el: HTMLElement; session: Pick<DashboardSession, "name" | "aliases"> }>;
+type SessionView = Readonly<{ el: HTMLElement; session: DashboardSession }>;
 type ServerView = Readonly<{ el: HTMLElement; body: HTMLElement; toggle: HTMLButtonElement; pager: PagerView; key: string; label: string; hasError: boolean; sessions: readonly SessionView[] }>;
 type RealmView = Readonly<{ el: HTMLElement; hasError: boolean; servers: readonly ServerView[] }>;
 
@@ -510,6 +537,7 @@ export type DashboardHost =
       onEditActiveWorkspace: () => void;
       onFocusActiveSession: (session: DashboardSession) => boolean;
       onAddSessionPane: (session: DashboardSession) => boolean;
+      onInsertReference?: (text: string, session: DashboardSession) => boolean;
       onWorkspacesMutated?: (records: readonly WorkspaceRecord[]) => void;
     }>;
 
@@ -540,7 +568,18 @@ export class Dashboard {
   private readonly favoritesStatus = element("p", "dashboard-favorites-status");
   private listMode: ListMode = "all";
   private sortMode: SessionSortMode = "output";
+  private agentPrefs: AgentPreferences = readAgentPreferences();
+  private workspaceFilterId = "";
+  private showSubagentsFilter?: boolean;
   private readonly listModes = element("div", "dashboard-list-modes");
+  private readonly secondaryFilters = element("div", "dashboard-secondary-filters");
+  private readonly workspaceFilterSelect = element("select", "dashboard-workspace-filter");
+  private readonly subagentsToggle = element("button", "dashboard-subagents-toggle");
+  private syncAgentSettings?: () => void;
+  private lastWorkspaceFilterSignature = "";
+  private cachedWorkspaceIndexSource?: readonly WorkspaceRecord[];
+  private cachedWorkspacesBySession = new Map<string, readonly string[]>();
+  private cachedWorkspaceIdsBySession = new Map<string, ReadonlySet<string>>();
   private readonly sortToggle = element("button", "dashboard-sort-toggle");
   private readonly newSession = element("button", "dashboard-create-shortcut", "+ New session");
   private readonly refreshButton = element("button", "dashboard-refresh dashboard-icon-button", "↻");
@@ -724,7 +763,7 @@ export class Dashboard {
     try { this.collapsedGroups = readCollapsedGroups(window.localStorage); } catch { /* collapse is only a device hint */ }
     this.readDeviceHints();
     const search = element("div", "dashboard-search");
-    this.searchInput.type = "search"; this.searchInput.name = "session-filter"; this.searchInput.placeholder = "Filter sessions"; this.searchInput.autocomplete = "off";
+    this.searchInput.type = "search"; this.searchInput.name = "session-filter"; this.searchInput.placeholder = "Filter sessions, agents, projects…"; this.searchInput.autocomplete = "off";
     this.searchInput.setAttribute("aria-label", "Filter sessions by name or alias");
     this.searchInput.addEventListener("input", () => { this.keyboardActiveCardId = undefined; this.filterQuery = this.searchInput.value; this.serverPages.clear(); this.applyPresentation(); });
     this.searchInput.addEventListener("blur", () => { this.keyboardActiveCardId = undefined; this.syncSearchKeyboardActiveDom(false); });
@@ -803,14 +842,47 @@ export class Dashboard {
     this.resultStatus.setAttribute("role", "status");
     this.emptyResults.hidden = true;
     const reset = element("button", undefined, "Clear filter"); reset.type = "button";
-    reset.addEventListener("click", () => { this.listMode = "all"; clear.click(); });
+    reset.addEventListener("click", () => {
+      this.listMode = "all";
+      this.workspaceFilterId = "";
+      this.workspaceFilterSelect.value = "";
+      this.showSubagentsFilter = undefined;
+      clear.click();
+    });
     this.emptyResults.append(element("p", undefined, "No sessions match this filter."), reset);
+    if (this.agentPrefs.enabled && this.agentPrefs.defaultDashboardToAgents) {
+      this.listMode = "agents";
+    }
     this.listModes.setAttribute("aria-label", "Session lists");
     for (const [mode, label] of LIST_MODES) {
       const button = element("button", undefined, label); button.type = "button"; button.dataset.mode = mode;
-      button.addEventListener("click", () => { this.listMode = mode; this.serverPages.clear(); if (this.inventory) preserveFocus(() => this.render(this.inventory!)); });
+      if (mode === "agents" && !this.agentPrefs.enabled) button.hidden = true;
+      button.addEventListener("click", () => { this.listMode = mode; this.serverPages.clear(); if (this.inventory) preserveFocus(() => this.render(this.inventory!)); else this.applyPresentation(); });
       this.listModes.append(button);
     }
+    this.workspaceFilterSelect.setAttribute("aria-label", "Filter by workspace");
+    this.workspaceFilterSelect.title = "Filter sessions by workspace";
+    this.workspaceFilterSelect.addEventListener("change", () => {
+      this.workspaceFilterId = this.workspaceFilterSelect.value;
+      this.serverPages.clear();
+      this.applyPresentation();
+    });
+    this.subagentsToggle.type = "button";
+    this.subagentsToggle.addEventListener("click", () => {
+      const current = this.showSubagentsFilter ?? this.agentPrefs.showSubagents;
+      this.showSubagentsFilter = !current;
+      this.serverPages.clear();
+      this.applyPresentation();
+    });
+    this.secondaryFilters.append(this.workspaceFilterSelect, this.subagentsToggle);
+    this.secondaryFilters.hidden = true;
+    this.cleanup.push(subscribeAgentPreferences((next) => {
+      this.agentPrefs = next;
+      if (!next.enabled && this.listMode === "agents") this.listMode = "all";
+      this.syncAgentSettings?.();
+      if (this.inventory) preserveFocus(() => this.render(this.inventory!));
+      else this.applyPresentation();
+    }));
     this.sortToggle.type = "button";
     this.syncSortToggle();
     this.sortToggle.addEventListener("click", () => {
@@ -864,10 +936,10 @@ export class Dashboard {
       }
     };
     document.addEventListener("keydown", onKeydown); this.cleanup.push(() => document.removeEventListener("keydown", onKeydown));
-    const toolbar = element("div", "dashboard-toolbar"); this.listModes.append(this.resultStatus); toolbar.append(search, this.listModes);
+    const toolbar = element("div", "dashboard-toolbar"); this.listModes.append(this.resultStatus); toolbar.append(search, this.listModes, this.secondaryFilters);
     this.favoritesStatus.setAttribute("role", "status");
     this.sessionsPanel.append(toolbar, this.favoritesStatus, this.emptyResults, this.content);
-    this.settingsPanel.append(this.sessionsCard(scrollback.label), this.appearanceCard(), this.startupSizingCard(), this.keyboardCard(), this.aliasArchive);
+    this.settingsPanel.append(this.sessionsCard(scrollback.label), this.agentsCard(), this.appearanceCard(), this.startupSizingCard(), this.keyboardCard(), this.aliasArchive);
     const navigation = element("nav", "dashboard-navigation"); navigation.setAttribute("aria-label", "Dashboard sections");
     const panels = [{ label: "Sessions", panel: this.sessionsPanel }, { label: "Workspaces", panel: this.workspacePanel }, { label: "Settings", panel: this.settingsPanel }];
     for (const { label, panel } of panels) {
@@ -877,11 +949,11 @@ export class Dashboard {
       button.addEventListener("click", () => {
         titles.querySelector("h1")!.textContent = label;
         for (const entry of panels) entry.panel.hidden = entry.panel !== panel;
-        this.landing.hidden = panel !== this.sessionsPanel || !this.landingHasContent;
+        this.landing.hidden = panel !== this.sessionsPanel || !this.landingHasContent || this.listMode === "agents";
         this.creationPanel.hidden = true; this.newSession.setAttribute("aria-expanded", "false");
         this.newSession.hidden = panel !== this.sessionsPanel || this.createTargets.size === 0;
         if (panel === this.workspacePanel || (panel === this.settingsPanel && !this.workspacesLoaded)) void this.refreshWorkspaces();
-        if (panel === this.settingsPanel) this.syncQuickShellSettings?.();
+        if (panel === this.settingsPanel) { this.syncQuickShellSettings?.(); this.syncAgentSettings?.(); }
         this.landingFocusPending = false;
         for (const sibling of Array.from(navigation.children)) sibling.setAttribute("aria-current", String(sibling === button ? "page" : "false"));
       });
@@ -1054,6 +1126,157 @@ export class Dashboard {
     this.cleanup.push(() => editor.dispose());
     open.addEventListener("click", () => editor.open(open));
     body.append(note, open); card.append(heading, body); return card;
+  }
+
+  private agentsCard(): HTMLElement {
+    const card = element("details", "dashboard-settings-panel dashboard-agents-settings");
+    const summary = element("summary", "dashboard-appearance__summary");
+    const summaryMeta = element("span", "dashboard-appearance__summary-meta");
+    summary.append(element("span", undefined, "Agent sessions"), summaryMeta);
+    const body = element("div", "dashboard-settings-body dashboard-agents-settings-body");
+    const note = element("p", "dashboard-appearance__note", "Index live coding agents across tmux panes, show hover tooltips, and copy structured handoff references. All providers are enabled by default and new harnesses are discovered automatically.");
+
+    const toggleRow = (labelText: string, onChange: (checked: boolean) => void): Readonly<{ label: HTMLLabelElement; input: HTMLInputElement }> => {
+      const label = element("label", "dashboard-agent-toggle");
+      const input = element("input");
+      input.type = "checkbox";
+      input.addEventListener("change", () => onChange(input.checked));
+      label.append(input, element("span", undefined, labelText));
+      return { label, input };
+    };
+
+    const enabledToggle = toggleRow("Show agent sessions, badges & tooltips", (checked) => {
+      writeAgentPreferences({ ...this.agentPrefs, enabled: checked });
+    });
+    const defaultAgentsToggle = toggleRow("Open Dashboard on Agents view by default", (checked) => {
+      writeAgentPreferences({ ...this.agentPrefs, defaultDashboardToAgents: checked });
+    });
+    const subagentsToggle = toggleRow("Include sub-agents & workers in Agents view", (checked) => {
+      writeAgentPreferences({ ...this.agentPrefs, showSubagents: checked });
+    });
+
+    const providersWrap = element("div", "dashboard-agent-providers");
+    const providersHeading = element("span", "dashboard-appearance__caption", "Enabled agent harnesses");
+    const providersList = element("div", "dashboard-agent-provider-chips");
+    providersWrap.append(providersHeading, providersList);
+
+    const sync = (): void => {
+      const prefs = this.agentPrefs;
+      enabledToggle.input.checked = prefs.enabled;
+      defaultAgentsToggle.input.checked = prefs.defaultDashboardToAgents;
+      defaultAgentsToggle.input.disabled = !prefs.enabled;
+      subagentsToggle.input.checked = prefs.showSubagents;
+      subagentsToggle.input.disabled = !prefs.enabled;
+
+      const observed = new Set<string>();
+      for (const realm of this.inventory?.realms ?? []) {
+        for (const srv of realm.servers) {
+          for (const sess of srv.sessions) {
+            if (sess.agent?.kind) observed.add(sess.agent.kind);
+          }
+        }
+      }
+      const kinds = knownAgentProviderKinds(observed);
+      const enabledCount = kinds.filter((kind) => isAgentProviderEnabled(kind, prefs)).length;
+      assignText(summaryMeta, !prefs.enabled ? "Off" : `${enabledCount}/${kinds.length} active`);
+
+      const focusedProvider = document.activeElement instanceof HTMLElement && providersList.contains(document.activeElement)
+        ? document.activeElement.dataset.provider
+        : undefined;
+      const chips: HTMLElement[] = [];
+      for (const kind of kinds) {
+        const desc = agentProviderDescriptor(kind);
+        const active = isAgentProviderEnabled(kind, prefs);
+        const btn = element("button", "dashboard-agent-provider-chip");
+        btn.type = "button";
+        btn.disabled = !prefs.enabled;
+        btn.setAttribute("aria-pressed", String(active));
+        btn.dataset.provider = kind;
+        btn.dataset.agentAccent = desc.accent;
+        btn.title = `${active ? "Disable" : "Enable"} ${desc.label} agent metadata`;
+        const mono = element("span", "agent-monogram", desc.monogram);
+        mono.dataset.agentAccent = desc.accent;
+        mono.setAttribute("aria-hidden", "true");
+        btn.append(mono, element("span", undefined, desc.label));
+        btn.addEventListener("click", () => {
+          writeAgentPreferences(setAgentProviderEnabled(this.agentPrefs, kind, !active));
+        });
+        chips.push(btn);
+      }
+      providersList.replaceChildren(...chips);
+      if (focusedProvider) {
+        providersList.querySelector<HTMLButtonElement>(`button[data-provider="${focusedProvider}"]`)?.focus({ preventScroll: true });
+      }
+    };
+    this.syncAgentSettings = sync;
+    sync();
+
+    body.append(note, enabledToggle.label, defaultAgentsToggle.label, subagentsToggle.label, providersWrap);
+    card.append(summary, body);
+    return card;
+  }
+
+  private ensureWorkspaceSessionIndex(): void {
+    if (this.cachedWorkspaceIndexSource === this.workspaceRecords) return;
+    this.cachedWorkspaceIndexSource = this.workspaceRecords;
+    const namesMap = new Map<string, string[]>();
+    const idsMap = new Map<string, Set<string>>();
+    for (const rec of this.workspaceRecords) {
+      for (const entry of leafEntries(rec.tree)) {
+        const k = sessionKey(entry.leaf.session);
+        let names = namesMap.get(k);
+        if (!names) { names = []; namesMap.set(k, names); }
+        if (!names.includes(rec.name)) names.push(rec.name);
+        let ids = idsMap.get(k);
+        if (!ids) { ids = new Set(); idsMap.set(k, ids); }
+        ids.add(rec.workspaceId);
+      }
+    }
+    this.cachedWorkspacesBySession = namesMap;
+    this.cachedWorkspaceIdsBySession = idsMap;
+  }
+
+  private workspaceNamesForSession(session: Pick<DashboardSession, "realm" | "server" | "name">): readonly string[] {
+    this.ensureWorkspaceSessionIndex();
+    return this.cachedWorkspacesBySession.get(sessionKey({ realm: session.realm, server: session.server, name: session.name })) ?? [];
+  }
+
+  private sessionInWorkspace(session: Pick<DashboardSession, "realm" | "server" | "name">, workspaceId: string): boolean {
+    if (!workspaceId) return true;
+    this.ensureWorkspaceSessionIndex();
+    return this.cachedWorkspaceIdsBySession.get(sessionKey({ realm: session.realm, server: session.server, name: session.name }))?.has(workspaceId) ?? false;
+  }
+
+  private syncWorkspaceFilterOptions(): void {
+    const records = this.workspaceRecords;
+    const prev = this.workspaceFilterId;
+    const activeId = this.host.kind === "overlay" ? this.host.activeWorkspaceId() : undefined;
+    const activeName = this.host.kind === "overlay" ? (this.host.activeWorkspaceName() ?? "Current workspace") : undefined;
+    const entries: Array<Readonly<{ value: string; label: string }>> = [{ value: "", label: "All workspaces" }];
+    if (activeId) {
+      entries.push({ value: activeId, label: `This workspace (${activeName})` });
+    }
+    for (const rec of records) {
+      if (activeId && rec.workspaceId === activeId) continue;
+      entries.push({ value: rec.workspaceId, label: rec.name });
+    }
+    const sig = JSON.stringify(entries);
+    if (sig !== this.lastWorkspaceFilterSignature) {
+      this.lastWorkspaceFilterSignature = sig;
+      const options = entries.map((entry) => {
+        const opt = element("option", undefined, entry.label);
+        opt.value = entry.value;
+        return opt;
+      });
+      this.workspaceFilterSelect.replaceChildren(...options);
+    }
+    if (prev && entries.some((entry) => entry.value === prev)) {
+      if (this.workspaceFilterSelect.value !== prev) this.workspaceFilterSelect.value = prev;
+    } else {
+      this.workspaceFilterId = "";
+      if (this.workspaceFilterSelect.value !== "") this.workspaceFilterSelect.value = "";
+    }
+    this.workspaceFilterSelect.hidden = entries.length <= 1;
   }
   private createPager(subject: string, onStep: (delta: -1 | 1) => void, compact = false): PagerView {
     const nav = element("nav", compact ? "dashboard-pager dashboard-pager--compact" : "dashboard-pager");
@@ -1656,6 +1879,8 @@ export class Dashboard {
       pruneWorkspaceFontContexts(new Set(list.items.map((item) => item.workspaceId)));
       if (this.workspaceStatus.dataset.refreshFailure === "true") { this.workspaceStatus.replaceChildren(); delete this.workspaceStatus.dataset.refreshFailure; }
       preserveFocus(() => this.renderWorkspaces());
+      this.syncWorkspaceFilterOptions();
+      if (this.inventory) preserveFocus(() => this.render(this.inventory!));
       this.syncStartupWorkspaceOptions?.();
       this.maybeRedirectStartWorkspace();
       if (this.host.kind === "overlay") this.host.onWorkspacesMutated?.(this.workspaceRecords);
@@ -2791,7 +3016,7 @@ export class Dashboard {
     this.recentSection.hidden = recentEls.length === 0 && notes.length === 0;
     this.defaultSection.hidden = defaultEls.length === 0 && defaultNotes.length === 0;
     this.landingHasContent = !this.recentSection.hidden || !this.defaultSection.hidden;
-    this.landing.hidden = this.sessionsPanel.hidden || !this.landingHasContent;
+    this.landing.hidden = this.sessionsPanel.hidden || !this.landingHasContent || this.listMode === "agents";
     const primary = (!this.recentSection.hidden ? recentEls[0] : undefined)?.querySelector<HTMLElement>(".session-open-action") ?? defaultEls[0]?.querySelector<HTMLElement>(".session-open-action");
     // A PWA/resume launch focuses once; it never activates or stages an action.
     if (!this.landing.hidden && this.landingFocusPending && primary) { this.landingFocusPending = false; primary.focus(); }
@@ -2869,24 +3094,56 @@ export class Dashboard {
   // visibility on the rendered inventory and never change what was fetched or
   // parsed. Applying them to existing nodes preserves in-progress edits.
   private applyPresentation(): void {
-    // Favorites and Recent show a subset; All shows every session.
-    const subset = this.listMode === "pinned" || this.listMode === "recent";
-    const presentation = sessionListPresentation(
-      this.view.map((realm) => ({ hasError: realm.hasError, servers: realm.servers.map((server) => ({ key: server.key, hasError: server.hasError, sessions: server.sessions.map((item) => item.session) })) })),
-      this.filterQuery,
-      this.collapsedGroups,
-    );
+    this.syncWorkspaceFilterOptions();
+    const prefs = this.agentPrefs;
+    const agentsEnabled = prefs.enabled;
+    if (!agentsEnabled && this.listMode === "agents") this.listMode = "all";
+    this.sessionsPanel.dataset.viewMode = this.listMode;
+    this.landing.hidden = this.sessionsPanel.hidden || !this.landingHasContent || this.listMode === "agents";
+    const includeSubagents = this.showSubagentsFilter ?? prefs.showSubagents;
+    const subset = this.listMode === "pinned" || this.listMode === "recent" || this.listMode === "agents" || this.workspaceFilterId !== "";
+    const queryActive = normalizeSessionFilter(this.filterQuery) !== "";
+
+    let totalAgents = 0;
+    let totalSubagents = 0;
+    for (const realm of this.view) {
+      for (const server of realm.servers) {
+        for (const item of server.sessions) {
+          if (isAgentOccupantEnabled(item.session.agent, prefs)) {
+            totalAgents += 1;
+            if (isSubagentRole(item.session.agent.role)) totalSubagents += 1;
+          }
+        }
+      }
+    }
+
+    this.subagentsToggle.hidden = this.listMode !== "agents" || totalSubagents === 0;
+    if (!this.subagentsToggle.hidden) {
+      this.subagentsToggle.setAttribute("aria-pressed", String(includeSubagents));
+      assignText(this.subagentsToggle, `Sub-agents (${totalSubagents})`);
+      this.subagentsToggle.title = includeSubagents ? "Hide sub-agent and worker sessions" : "Show sub-agent and worker sessions";
+    }
+    this.secondaryFilters.hidden = (this.workspaceFilterSelect.hidden && this.subagentsToggle.hidden)
+      || (this.listMode !== "agents" && this.workspaceFilterId === "");
+
     let matched = 0;
     let soleMatchedScope: string | undefined;
-    this.view.forEach((realm, ri) => {
-      const realmPresentation = presentation.realms[ri];
-      realm.servers.forEach((server, si) => {
-        const serverPresentation = realmPresentation.servers[si];
+    this.view.forEach((realm) => {
+      realm.servers.forEach((server) => {
         const matchingIndices: number[] = [];
         server.sessions.forEach((item, xi) => {
           const scope = item.el.dataset.sessionScope ?? "";
-          const included = this.listMode === "pinned" ? this.isFavorite(scope) : this.listMode === "recent" ? this.recentAt(scope) > 0 : true;
-          if (serverPresentation.sessions[xi] && included) {
+          const wsNames = this.workspaceNamesForSession(item.session);
+          const queryMatch = !queryActive || sessionMatchesAgentSearch(item.session, this.filterQuery, wsNames);
+          const workspaceMatch = this.sessionInWorkspace(item.session, this.workspaceFilterId);
+          const modeMatch = this.listMode === "pinned"
+            ? this.isFavorite(scope)
+            : this.listMode === "recent"
+              ? this.recentAt(scope) > 0
+              : this.listMode === "agents"
+                ? isAgentVisibleInAgentsView(item.session.agent, prefs, includeSubagents)
+                : true;
+          if (queryMatch && workspaceMatch && modeMatch) {
             matchingIndices.push(xi);
             matched += 1;
             soleMatchedScope = matched === 1 ? scope : undefined;
@@ -2910,22 +3167,43 @@ export class Dashboard {
           const shownEnd = Math.min(matchingIndices.length, end);
           assignText(server.pager.status, `${start + 1}–${shownEnd} of ${matchingIndices.length} · Page ${page + 1} / ${totalPages}`);
         }
-        server.el.hidden = !server.hasError && (normalizeSessionFilter(this.filterQuery) !== "" || subset) && matchingIndices.length === 0;
-        server.body.hidden = serverPresentation.collapsed;
-        server.toggle.setAttribute("aria-expanded", String(!serverPresentation.collapsed));
-        assignText(server.toggle, serverPresentation.collapsed ? "▸" : "▾");
+        server.el.hidden = !server.hasError && (queryActive || subset) && matchingIndices.length === 0;
+        const collapsed = effectiveCollapse(this.collapsedGroups.has(server.key), queryActive);
+        server.body.hidden = collapsed;
+        server.toggle.setAttribute("aria-expanded", String(!collapsed));
+        assignText(server.toggle, collapsed ? "▸" : "▾");
       });
       realm.el.hidden = !realm.hasError && realm.servers.every(server => server.el.hidden);
     });
     this.lastMatchedCount = matched;
     this.lastSoleMatchedScope = matched === 1 ? soleMatchedScope : undefined;
     const total = this.inventory?.realms.reduce((sum, realm) => sum + realm.servers.reduce((n, server) => n + server.sessions.length, 0), 0) ?? 0;
-    const label = normalizeSessionFilter(this.filterQuery) || subset ? `${matched} of ${total} sessions` : `${total} live session${total === 1 ? "" : "s"}`;
+    const label = this.listMode === "agents"
+      ? `${matched} agent${matched === 1 ? "" : "s"}`
+      : (queryActive || subset ? `${matched} of ${total} sessions` : `${total} live session${total === 1 ? "" : "s"}`);
     if (this.resultStatus.textContent !== label) this.resultStatus.textContent = label;
-    this.emptyResults.hidden = (!normalizeSessionFilter(this.filterQuery) && !subset) || matched > 0;
+    this.emptyResults.hidden = (!queryActive && !subset) || matched > 0;
     const emptyText = this.emptyResults.querySelector("p");
-    if (emptyText) emptyText.textContent = normalizeSessionFilter(this.filterQuery) ? "No sessions match this filter." : this.listMode === "pinned" ? "No favorites are live. Use the star beside Open to save a session across your devices." : "No recent sessions are live on this device yet.";
-    for (const button of Array.from(this.listModes.children)) if ((button as HTMLElement).dataset.mode) button.setAttribute("aria-pressed", String((button as HTMLElement).dataset.mode === this.listMode));
+    if (emptyText) {
+      emptyText.textContent = queryActive
+        ? "No sessions match this filter."
+        : this.listMode === "agents"
+          ? (totalAgents === 0 ? "No active coding agents reported yet. Enable hooks or open an agent in tmux to populate this view." : "No matching agents in this workspace or scope filter.")
+          : this.listMode === "pinned"
+            ? "No favorites are live. Use the star beside Open to save a session across your devices."
+            : this.workspaceFilterId !== ""
+              ? "No live sessions belong to this workspace."
+              : "No recent sessions are live on this device yet.";
+    }
+    for (const button of Array.from(this.listModes.children)) {
+      const mode = (button as HTMLElement).dataset.mode;
+      if (!mode) continue;
+      if (mode === "agents") {
+        (button as HTMLElement).hidden = !agentsEnabled || (totalAgents === 0 && this.listMode !== "agents");
+        button.setAttribute("aria-label", totalAgents > 0 ? `Agents (${totalAgents})` : "Agents");
+      }
+      button.setAttribute("aria-pressed", String(mode === this.listMode));
+    }
     this.sortToggle.hidden = this.listMode === "recent";
     this.syncSearchKeyboardActiveDom(false);
   }
@@ -3397,6 +3675,8 @@ export class Dashboard {
     disclosure.setAttribute("aria-label", `Session information for ${session.name}`); disclosure.title = "Session information";
     disclosure.setAttribute("aria-expanded", String(expanded));
     const title = element("div", "session-title");
+    const agentMonogram = element("span", "agent-monogram session-agent-monogram");
+    agentMonogram.hidden = true;
     const name = element("h4", "session-name", session.name); name.title = session.name;
     const alias = element("span", "alias-badge");
     const recreatedBadge = element("span", "session-recreated-badge", "Recreated");
@@ -3404,11 +3684,13 @@ export class Dashboard {
     recreatedBadge.hidden = true;
     const editAlias = element("button", "session-alias-edit dashboard-icon-button"); editAlias.type = "button"; editAlias.append(dashboardIcon("edit"));
     editAlias.setAttribute("aria-label", `Edit alias for ${session.name}`); editAlias.title = "Edit alias"; editAlias.setAttribute("aria-haspopup", "dialog");
-    const names = element("div", "session-names"); names.append(name, alias, recreatedBadge, editAlias);
+    const names = element("div", "session-names"); names.append(agentMonogram, name, alias, recreatedBadge, editAlias);
+    const agentSummary = element("div", "session-agent-summary");
+    agentSummary.hidden = true;
     const agentBadges = element("div", "session-agent-badges");
     agentBadges.hidden = true;
     const metadata = element("span", "session-metadata"); metadata.title = SESSION_METADATA_HELP;
-    title.append(names, agentBadges);
+    title.append(names, agentSummary, agentBadges);
     const unifiedStatus = element("span", "session-unified-status");
     unifiedStatus.setAttribute("role", "status");
     const open = element("div", "session-actions session-open");
@@ -3453,15 +3735,80 @@ export class Dashboard {
       event.preventDefault();
       void this.saveSessionMetadata(session, roleInput, noteInput, protectInput, saveAgentMeta, agentMetaStatus);
     });
-    info.setAttribute("aria-labelledby", infoHeading.id); info.append(infoHeading, facts, agentEditor, history);
+    const detailRefBar = element("div", "session-ref-actions");
+    const detailRefStatus = element("output", "session-ref-status");
+    detailRefStatus.setAttribute("role", "status");
+    const refButtonTimers = new Map<HTMLElement, ReturnType<typeof setTimeout>>();
+    let detailStatusTimer: ReturnType<typeof setTimeout> | undefined;
+    const clearRefTimers = (): void => {
+      for (const timer of refButtonTimers.values()) clearTimeout(timer);
+      refButtonTimers.clear();
+      if (detailStatusTimer !== undefined) { clearTimeout(detailStatusTimer); detailStatusTimer = undefined; }
+    };
+    const flashRefFeedback = (msg: string, target?: HTMLElement): void => {
+      if (detailStatusTimer !== undefined) { clearTimeout(detailStatusTimer); detailStatusTimer = undefined; }
+      assignText(detailRefStatus, msg);
+      detailStatusTimer = setTimeout(() => { assignText(detailRefStatus, ""); detailStatusTimer = undefined; }, 1800);
+      if (target) {
+        const prevTimer = refButtonTimers.get(target);
+        if (prevTimer !== undefined) clearTimeout(prevTimer);
+        const orig = target.dataset.origLabel ?? target.textContent ?? "";
+        target.dataset.origLabel = orig;
+        target.textContent = msg;
+        refButtonTimers.set(target, setTimeout(() => {
+          target.textContent = orig;
+          refButtonTimers.delete(target);
+        }, 1800));
+      }
+    };
+    const makeRefButtons = (): HTMLElement[] => {
+      const btns: HTMLElement[] = [];
+      if (this.host.kind === "overlay" && this.host.onInsertReference) {
+        const insertBtn = element("button", "session-ref-btn session-ref-btn--primary", "Insert ref");
+        insertBtn.type = "button";
+        insertBtn.dataset.refAction = "insert";
+        insertBtn.title = "Stage a structured reference to this session in the active Control terminal's Composer";
+        insertBtn.addEventListener("click", () => {
+          if (this.host.kind !== "overlay" || !this.host.onInsertReference) return;
+          const ok = this.host.onInsertReference(formatAgentHandoffBlock(session, this.workspaceNamesForSession(session)), session);
+          flashRefFeedback(ok ? "Inserted" : "Select an active Control pane", insertBtn);
+        });
+        btns.push(insertBtn);
+      }
+      const copyRefBtn = element("button", "session-ref-btn", "Copy ref");
+      copyRefBtn.type = "button";
+      copyRefBtn.dataset.refAction = "copy-ref";
+      copyRefBtn.title = "Copy structured handoff reference for pasting into any agent";
+      copyRefBtn.addEventListener("click", () => {
+        void copyTextDeviceLocal(formatAgentHandoffBlock(session, this.workspaceNamesForSession(session))).then((ok) => {
+          flashRefFeedback(ok ? "Copied" : "Copy failed", copyRefBtn);
+        });
+      });
+      const copyJsonBtn = element("button", "session-ref-btn", "Copy JSON");
+      copyJsonBtn.type = "button";
+      copyJsonBtn.dataset.refAction = "copy-json";
+      copyJsonBtn.title = "Copy on-demand machine-readable JSON descriptor";
+      copyJsonBtn.addEventListener("click", () => {
+        void copyTextDeviceLocal(buildAgentDescriptorJSON(session, this.workspaceNamesForSession(session))).then((ok) => {
+          flashRefFeedback(ok ? "Copied" : "Copy failed", copyJsonBtn);
+        });
+      });
+      btns.push(copyRefBtn, copyJsonBtn);
+      return btns;
+    };
+    detailRefBar.append(...makeRefButtons(), detailRefStatus);
+    info.setAttribute("aria-labelledby", infoHeading.id); info.append(infoHeading, detailRefBar, facts, agentEditor, history);
     detail.id = `session-detail-${domId}`; disclosure.setAttribute("aria-controls", detail.id);
     detail.append(info, preview.el);
-    let aliasVersion = ""; let actionVersion = ""; let agentMetaVersion = ""; let agentBadgeVersion = "";
+    let aliasVersion = ""; let actionVersion = ""; let agentMetaVersion = ""; let agentBadgeVersion = ""; let agentSummaryVersion = "";
     let baseUnifiedStatus = ""; let renderedFavError = "";
     const update = (next: DashboardSession): void => {
       if (article.dataset.openPending === "true") return;
       session = next;
-      name.textContent = session.aliases[0]?.displayAlias ?? session.name; name.title = name.textContent;
+      const nowMs = Date.now();
+      const wsNames = this.workspaceNamesForSession(session);
+      const visibleAgent = isAgentOccupantEnabled(session.agent, this.agentPrefs) ? session.agent : undefined;
+      name.textContent = session.aliases[0]?.displayAlias ?? session.name; name.title = visibleAgent ? formatAgentTooltip(session, wsNames, nowMs) : name.textContent;
       editAlias.setAttribute("aria-label", `Edit alias for ${session.name}`);
       disclosure.setAttribute("aria-label", `Session information for ${session.name}`);
       aliasHeading.textContent = `Alias for ${session.name}`;
@@ -3469,21 +3816,127 @@ export class Dashboard {
       alias.textContent = session.aliases.length ? session.name : ""; alias.title = alias.textContent; alias.hidden = !alias.textContent;
       const showRecreated = (prefix === "recent:" || this.listMode === "recent") && this.recentRecreated.has(session.draftScope);
       recreatedBadge.hidden = !showRecreated;
-      const nextBadgeKey = JSON.stringify([session.role ?? "", !!session.protected, session.agentActive?.agentId ?? "", !!session.humanPaused]);
+
+      // Agent monogram badge + rich hover/focus tooltip (on ALL views when enabled).
+      const stateInfo = visibleAgent ? presentAgentState(visibleAgent, nowMs, session.outputActivity) : undefined;
+      if (visibleAgent && stateInfo) {
+        const provider = agentProviderDescriptor(visibleAgent.kind);
+        const tooltip = formatAgentTooltip(session, wsNames, nowMs);
+        agentMonogram.hidden = false;
+        agentMonogram.textContent = provider.monogram;
+        agentMonogram.setAttribute("role", "img");
+        agentMonogram.dataset.agentAccent = provider.accent;
+        agentMonogram.dataset.agentTone = stateInfo.tone;
+        agentMonogram.title = tooltip;
+        agentMonogram.setAttribute("aria-label", `${provider.label} · ${stateInfo.label}${stateInfo.ageLabel ? ` (${stateInfo.ageLabel})` : ""}`);
+        article.dataset.hasAgent = "true";
+        article.dataset.agentKind = visibleAgent.kind;
+      } else {
+        agentMonogram.hidden = true;
+        agentMonogram.removeAttribute("role");
+        delete article.dataset.hasAgent;
+        delete article.dataset.agentKind;
+      }
+
+      // Enriched Agent-first summary (prominent in Agents mode); key includes
+      // computed tone + label + relative age bucket so freshness stays accurate
+      // across background refreshes and preserves focus inside the summary.
+      const nextSummaryKey = JSON.stringify([
+        visibleAgent ?? null,
+        stateInfo ?? null,
+        session.panePath ?? "",
+        wsNames,
+        this.host.kind === "overlay" ? this.host.activeSessionScopes().has(session.draftScope) : false,
+      ]);
+      if (nextSummaryKey !== agentSummaryVersion) {
+        const focusedAction = document.activeElement instanceof HTMLElement && agentSummary.contains(document.activeElement)
+          ? (document.activeElement.dataset.refAction ?? (document.activeElement.classList.contains("session-agent-summary__id") ? "copy-id" : undefined))
+          : undefined;
+        agentSummaryVersion = nextSummaryKey;
+        if (visibleAgent && stateInfo) {
+          const provider = agentProviderDescriptor(visibleAgent.kind);
+          const roleText = agentRoleLabel(visibleAgent.role);
+          const metaLine = element("div", "session-agent-summary__meta");
+          metaLine.append(element("span", "session-agent-summary__provider", provider.label));
+          if (visibleAgent.id) {
+            const idBtn = element("button", "session-agent-summary__id", shortAgentID(visibleAgent.id, 12));
+            idBtn.type = "button";
+            idBtn.title = `Copy full conversation ID: ${visibleAgent.id}`;
+            idBtn.setAttribute("aria-label", `Copy conversation ID ${visibleAgent.id}`);
+            idBtn.addEventListener("click", () => {
+              void copyTextDeviceLocal(visibleAgent.id!).then((ok) => flashRefFeedback(ok ? "Copied ID" : "Copy failed", idBtn));
+            });
+            metaLine.append(idBtn);
+          } else {
+            metaLine.append(element("span", "session-agent-summary__id-unknown", "ID unknown"));
+          }
+          const statePill = element("span", "session-agent-summary__state", stateInfo.ageLabel ? `${stateInfo.label} · ${stateInfo.ageLabel}` : stateInfo.label);
+          statePill.dataset.agentTone = stateInfo.tone;
+          metaLine.append(statePill);
+          if (roleText) {
+            const rolePill = element("span", "session-agent-badge session-agent-badge--scope", roleText);
+            metaLine.append(rolePill);
+          }
+          const lines: HTMLElement[] = [metaLine];
+          if (visibleAgent.title) {
+            const titleEl = element("div", "session-agent-summary__title", visibleAgent.title);
+            titleEl.title = visibleAgent.title;
+            lines.push(titleEl);
+          }
+          const dir = visibleAgent.launchCwd || session.panePath;
+          if (dir) {
+            const dirEl = element("div", "session-agent-summary__dir", dir);
+            dirEl.title = visibleAgent.launchCwd && session.panePath && session.panePath !== visibleAgent.launchCwd
+              ? `Launch: ${visibleAgent.launchCwd}\nCurrent pane: ${session.panePath}`
+              : dir;
+            lines.push(dirEl);
+          }
+          if (wsNames.length > 0) {
+            const wsRow = element("div", "session-agent-summary__workspaces");
+            for (const wsName of wsNames) {
+              const chip = element("span", "session-agent-summary__ws-chip", wsName);
+              chip.title = `Saved in workspace ${wsName}`;
+              wsRow.append(chip);
+            }
+            lines.push(wsRow);
+          }
+          const refRow = element("div", "session-agent-summary__actions");
+          refRow.append(...makeRefButtons());
+          lines.push(refRow);
+          agentSummary.replaceChildren(...lines);
+          agentSummary.hidden = false;
+          if (focusedAction) {
+            const restoreTarget = focusedAction === "copy-id"
+              ? agentSummary.querySelector<HTMLElement>(".session-agent-summary__id")
+              : agentSummary.querySelector<HTMLElement>(`button[data-ref-action="${focusedAction}"]`);
+            restoreTarget?.focus({ preventScroll: true });
+          }
+        } else {
+          agentSummary.replaceChildren();
+          agentSummary.hidden = true;
+        }
+      }
+
+      const nextBadgeKey = JSON.stringify([session.role ?? "", !!session.protected, session.agentActive?.agentId ?? "", !!session.humanPaused, visibleAgent?.role ?? ""]);
       if (nextBadgeKey !== agentBadgeVersion) {
         agentBadgeVersion = nextBadgeKey;
         const badges: HTMLElement[] = [];
+        if (visibleAgent?.role) {
+          badges.push(element("span", "session-agent-badge session-agent-badge--scope", agentRoleLabel(visibleAgent.role)));
+        }
         if (session.role) badges.push(element("span", "session-agent-badge", session.role));
         if (session.protected) badges.push(element("span", "session-agent-badge session-agent-badge--protected", "Protected"));
         if (session.agentActive) {
-          badges.push(element("span", "session-agent-badge session-agent-badge--active", `Agent active · ${session.agentActive.agentId}`));
+          const apiBadge = element("span", "session-agent-badge session-agent-badge--active", `API input · ${session.agentActive.agentId}`);
+          apiBadge.title = "Recent input sent via Persea's agent API";
+          badges.push(apiBadge);
           const takeoverBtn = element("button", "session-takeover-btn", "Take over");
           takeoverBtn.type = "button";
           takeoverBtn.addEventListener("click", () => void this.triggerAgentTakeover(session, false, takeoverBtn));
           badges.push(takeoverBtn);
         } else if (session.humanPaused) {
-          badges.push(element("span", "session-agent-badge session-agent-badge--paused", "Agents paused"));
-          const resumeBtn = element("button", "session-takeover-btn", "Resume agents");
+          badges.push(element("span", "session-agent-badge session-agent-badge--paused", "API input paused"));
+          const resumeBtn = element("button", "session-takeover-btn", "Resume API");
           resumeBtn.type = "button";
           resumeBtn.addEventListener("click", () => void this.triggerAgentTakeover(session, true, resumeBtn));
           badges.push(resumeBtn);
@@ -3499,6 +3952,12 @@ export class Dashboard {
         ["Session", session.name],
         ["Session id", session.sessionId],
         ["Identity", `${session.realm} · UID ${session.uid} · ${session.server}`],
+        ...(visibleAgent ? [
+          ["Agent", `${agentProviderDescriptor(visibleAgent.kind).label}${visibleAgent.role ? ` (${agentRoleLabel(visibleAgent.role)})` : ""} · ${presentAgentState(visibleAgent).label}`] as [string, string],
+          ...(visibleAgent.id ? [["Conversation id", visibleAgent.id] as [string, string]] : []),
+          ...(visibleAgent.launchCwd ? [["Agent launch dir", visibleAgent.launchCwd] as [string, string]] : []),
+        ] : []),
+        ...(wsNames.length > 0 ? [["Workspaces", wsNames.join(", ")] as [string, string]] : []),
         ["Size", `${session.width} × ${session.height}`],
         ["Attached clients", String(session.attached)],
         ...(session.paneCommand ? [["Command", session.paneCommand] as [string, string]] : []),
@@ -3578,6 +4037,7 @@ export class Dashboard {
     // The row cache owns the disposer: a removed row is disposed and dropped
     // with its cache entry, and destroy() disposes the rows still cached.
     const dispose = (): void => {
+      clearRefTimers();
       preview.dispose();
       aliasDialog.close();
       // Detach form inputs before dropping the dialog so Chromium's AutofillAgent

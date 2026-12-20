@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"persea-terminal/internal/config"
+	"persea-terminal/internal/proto"
 )
 
 const agentCSRFCookieName = "__Host-persea-terminal-csrf"
@@ -176,21 +177,24 @@ type cliOverview struct {
 			Error     string `json:"error,omitempty"`
 			CanCreate bool   `json:"can_create"`
 			Sessions  []struct {
-				Realm           string   `json:"realm"`
-				Server          string   `json:"server"`
-				SessionID       string   `json:"session_id"`
-				Name            string   `json:"name"`
-				Alias           string   `json:"alias,omitempty"`
-				Width           int      `json:"width"`
-				Height          int      `json:"height"`
-				PaneCommand     string   `json:"pane_command,omitempty"`
-				PanePath        string   `json:"pane_path,omitempty"`
-				AlternateScreen bool     `json:"alternate_screen,omitempty"`
-				Role            string   `json:"role,omitempty"`
-				Note            string   `json:"note,omitempty"`
-				Protected       bool     `json:"protected,omitempty"`
-				HumanPaused     bool     `json:"human_paused,omitempty"`
-				PreviewLines    []string `json:"preview_lines,omitempty"`
+				Realm           string               `json:"realm"`
+				Server          string               `json:"server"`
+				SessionID       string               `json:"session_id"`
+				Name            string               `json:"name"`
+				Alias           string               `json:"alias,omitempty"`
+				Width           int                  `json:"width"`
+				Height          int                  `json:"height"`
+				PaneCommand     string               `json:"pane_command,omitempty"`
+				PanePath        string               `json:"pane_path,omitempty"`
+				AlternateScreen bool                 `json:"alternate_screen,omitempty"`
+				Role            string               `json:"role,omitempty"`
+				Note            string               `json:"note,omitempty"`
+				Protected       bool                 `json:"protected,omitempty"`
+				HumanPaused     bool                 `json:"human_paused,omitempty"`
+				Agent           *proto.AgentOccupant `json:"agent,omitempty"`
+				Workspaces      []string             `json:"workspaces,omitempty"`
+				Reference       string               `json:"reference,omitempty"`
+				PreviewLines    []string             `json:"preview_lines,omitempty"`
 			} `json:"sessions"`
 		} `json:"servers"`
 	} `json:"realms"`
@@ -366,15 +370,20 @@ func runAgentCommand(args []string, stdout, stderr io.Writer) error {
 	}
 	rest := global.Args()
 	if len(rest) == 0 {
-		return errors.New("usage: persea-terminal agent [--socket path | --url https://...] [--json] <overview|find|read|wait|send|note|workflows|create|clipboard> [flags]")
+		return errors.New("usage: persea-terminal agent [--socket path | --url https://...] [--json] <overview|find|describe|mark|read|wait|send|note|workflows|create|clipboard> [flags]")
+	}
+	sub := rest[0]
+	subArgs := rest[1:]
+	// `agent mark` is an opt-in local pane-metadata publisher that talks only to
+	// the caller's existing tmux server and requires no frontdoor/agent API.
+	if sub == "mark" {
+		return runAgentMarkCommand(subArgs, stdout, stderr)
 	}
 	client, err := newAgentClient(*socket, *rawURL, *agentID)
 	if err != nil {
 		return err
 	}
 	ctx := context.Background()
-	sub := rest[0]
-	subArgs := rest[1:]
 
 	switch sub {
 	case "overview", "find":
@@ -382,6 +391,9 @@ func runAgentCommand(args []string, stdout, stderr io.Writer) error {
 		fs.SetOutput(stderr)
 		preview := fs.Bool("preview", false, "include recent pane preview lines")
 		q := fs.String("q", "", "filter query")
+		agentKind := fs.String("agent", "", "filter by agent provider slug (or 'any')")
+		agentRole := fs.String("role", "", "filter by agent role (primary, subagent, worker, ephemeral)")
+		workspace := fs.String("workspace", "", "filter by saved workspace name")
 		subJSON := fs.Bool("json", *jsonOut, "output raw JSON")
 		pos, err := parseInterspersedFlags(fs, subArgs)
 		if err != nil {
@@ -397,6 +409,15 @@ func runAgentCommand(args []string, stdout, stderr io.Writer) error {
 		}
 		if queryVal != "" {
 			params.Set("q", queryVal)
+		}
+		if *agentKind != "" {
+			params.Set("agent", *agentKind)
+		}
+		if *agentRole != "" {
+			params.Set("role", *agentRole)
+		}
+		if *workspace != "" {
+			params.Set("workspace", *workspace)
 		}
 		path := "/api/agent/v1/overview"
 		if enc := params.Encode(); enc != "" {
@@ -466,6 +487,20 @@ func runAgentCommand(args []string, stdout, stderr io.Writer) error {
 					if s.AlternateScreen {
 						flags = append(flags, "alt-screen")
 					}
+					if s.Agent != nil {
+						agentTag := "agent=" + s.Agent.Kind
+						if s.Agent.ID != "" {
+							shortID := s.Agent.ID
+							if len(shortID) > 12 {
+								shortID = shortID[:12]
+							}
+							agentTag += ":" + shortID
+						}
+						if s.Agent.Role != "" {
+							agentTag += "/" + s.Agent.Role
+						}
+						flags = append(flags, agentTag)
+					}
 					nameLabel := fmt.Sprintf("%s/%s/%s", s.Realm, s.Server, s.Name)
 					if s.Alias != "" {
 						nameLabel += fmt.Sprintf(" (%s)", s.Alias)
@@ -489,6 +524,72 @@ func runAgentCommand(args []string, stdout, stderr io.Writer) error {
 		}
 		return nil
 
+	case "describe":
+		fs := flag.NewFlagSet("describe", flag.ContinueOnError)
+		fs.SetOutput(stderr)
+		subJSON := fs.Bool("json", *jsonOut, "output raw JSON")
+		pos, err := parseInterspersedFlags(fs, subArgs)
+		if err != nil {
+			return err
+		}
+		if len(pos) != 1 {
+			return errors.New("usage: persea-terminal agent describe <persea:v1:...> [--json]")
+		}
+		ref := strings.TrimSpace(pos[0])
+		if _, err := proto.DecodeAgentSessionRef(ref); err != nil {
+			return fmt.Errorf("invalid reference: %w", err)
+		}
+		path := "/api/agent/v1/describe?ref=" + url.QueryEscape(ref)
+		status, body, err := client.do(ctx, http.MethodGet, path, nil, nil)
+		if err != nil {
+			return err
+		}
+		if status != http.StatusOK {
+			return fmt.Errorf("describe failed (HTTP %d): %s", status, strings.TrimSpace(string(body)))
+		}
+		if *subJSON {
+			_, _ = stdout.Write(body)
+			return nil
+		}
+		var desc struct {
+			Status            string               `json:"status"`
+			ConversationMatch bool                 `json:"conversation_match"`
+			Terminal          map[string]any       `json:"terminal"`
+			Agent             *proto.AgentOccupant `json:"agent"`
+			Workspaces        []string             `json:"workspaces"`
+			SnapshotCommand   string               `json:"snapshot_command"`
+			ObservedAt        string               `json:"observed_at"`
+		}
+		if err := json.Unmarshal(body, &desc); err != nil {
+			return err
+		}
+		fmt.Fprintf(stdout, "Status: %s (conversation_match=%v)\n", desc.Status, desc.ConversationMatch)
+		if desc.Terminal != nil {
+			fmt.Fprintf(stdout, "Terminal: %v/%v/%v (%v)\n", desc.Terminal["realm"], desc.Terminal["server"], desc.Terminal["name"], desc.Terminal["session_id"])
+			if alias, _ := desc.Terminal["alias"].(string); alias != "" {
+				fmt.Fprintf(stdout, "Alias: %s\n", alias)
+			}
+			if p, _ := desc.Terminal["pane_path"].(string); p != "" {
+				fmt.Fprintf(stdout, "Pane CWD: %s\n", p)
+			}
+		}
+		if desc.Agent != nil {
+			fmt.Fprintf(stdout, "Agent: %s (%s) state=%s presence=%s\n", desc.Agent.Kind, desc.Agent.ID, desc.Agent.State, desc.Agent.Presence)
+			if desc.Agent.Role != "" {
+				fmt.Fprintf(stdout, "Agent Role: %s\n", desc.Agent.Role)
+			}
+			if desc.Agent.LaunchCWD != "" {
+				fmt.Fprintf(stdout, "Launch CWD: %s\n", desc.Agent.LaunchCWD)
+			}
+		}
+		if len(desc.Workspaces) > 0 {
+			fmt.Fprintf(stdout, "Workspaces: %s\n", strings.Join(desc.Workspaces, ", "))
+		}
+		if desc.SnapshotCommand != "" {
+			fmt.Fprintf(stdout, "Read output: %s\n", desc.SnapshotCommand)
+		}
+		return nil
+
 	case "read":
 		fs := flag.NewFlagSet("read", flag.ContinueOnError)
 		fs.SetOutput(stderr)
@@ -500,20 +601,29 @@ func runAgentCommand(args []string, stdout, stderr io.Writer) error {
 			return err
 		}
 		if len(pos) != 1 {
-			return errors.New("usage: persea-terminal agent read <target> [--lines 200] [--ansi] [--json]")
-		}
-		target, err := client.resolveTarget(ctx, pos[0])
-		if err != nil {
-			return err
-		}
-		if target.sessionID != "" {
-			_ = target.sessionID
+			return errors.New("usage: persea-terminal agent read <target|persea:v1:...> [--lines 200] [--ansi] [--json]")
 		}
 		format := "plain"
 		if *ansi {
 			format = "ansi"
 		}
-		path := fmt.Sprintf("%s/snapshot?lines=%d&format=%s", target.apiPrefix(), *lines, format)
+		var path string
+		if strings.HasPrefix(strings.TrimSpace(pos[0]), proto.AgentRefPrefix) {
+			ref := strings.TrimSpace(pos[0])
+			if _, err := proto.DecodeAgentSessionRef(ref); err != nil {
+				return fmt.Errorf("invalid reference: %w", err)
+			}
+			path = fmt.Sprintf("/api/agent/v1/snapshot?ref=%s&lines=%d&format=%s", url.QueryEscape(ref), *lines, format)
+		} else {
+			target, err := client.resolveTarget(ctx, pos[0])
+			if err != nil {
+				return err
+			}
+			if target.sessionID != "" {
+				_ = target.sessionID
+			}
+			path = fmt.Sprintf("%s/snapshot?lines=%d&format=%s", target.apiPrefix(), *lines, format)
+		}
 		status, body, err := client.do(ctx, http.MethodGet, path, nil, nil)
 		if err != nil {
 			return err

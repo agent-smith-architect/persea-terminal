@@ -20,18 +20,18 @@ const (
 	ControlFileRefused  = "file_refused"
 
 	// Read-only realm-confined file browser RPCs.
-	ControlFileRoots       = "file_roots"
-	ControlFileRootsResult = "file_roots_result"
-	ControlFileStat        = "file_stat"
-	ControlFileStatResult  = "file_stat_result"
-	ControlFileList        = "file_list"
-	ControlFileListDone    = "file_list_done"
-	ControlFileRead        = "file_read"
-	ControlFileReadMeta    = "file_read_meta"
-	ControlFileReadDone    = "file_read_done"
-	ControlFileDetect      = "file_detect"
+	ControlFileRoots        = "file_roots"
+	ControlFileRootsResult  = "file_roots_result"
+	ControlFileStat         = "file_stat"
+	ControlFileStatResult   = "file_stat_result"
+	ControlFileList         = "file_list"
+	ControlFileListDone     = "file_list_done"
+	ControlFileRead         = "file_read"
+	ControlFileReadMeta     = "file_read_meta"
+	ControlFileReadDone     = "file_read_done"
+	ControlFileDetect       = "file_detect"
 	ControlFileDetectResult = "file_detect_result"
-	ControlFileError       = "file_error"
+	ControlFileError        = "file_error"
 
 	FileErrorDisabled         = "disabled"
 	FileErrorOutsideRoots     = "outside_roots"
@@ -50,14 +50,14 @@ const (
 	ImageRefusalIO              = "io"
 
 	// Broker-owned ephemeral shell RPCs (scoped strictly to @persea_ephemeral=1).
-	ControlEphemeralCreate         = "ephemeral_create"
-	ControlEphemeralCreateOk       = "ephemeral_create_ok"
-	ControlEphemeralCreateRefused  = "ephemeral_create_refused"
-	ControlEphemeralList           = "ephemeral_list"
-	ControlEphemeralListOk         = "ephemeral_list_ok"
-	ControlEphemeralScrap          = "ephemeral_scrap"
-	ControlEphemeralScrapOk        = "ephemeral_scrap_ok"
-	ControlEphemeralScrapRefused   = "ephemeral_scrap_refused"
+	ControlEphemeralCreate          = "ephemeral_create"
+	ControlEphemeralCreateOk        = "ephemeral_create_ok"
+	ControlEphemeralCreateRefused   = "ephemeral_create_refused"
+	ControlEphemeralList            = "ephemeral_list"
+	ControlEphemeralListOk          = "ephemeral_list_ok"
+	ControlEphemeralScrap           = "ephemeral_scrap"
+	ControlEphemeralScrapOk         = "ephemeral_scrap_ok"
+	ControlEphemeralScrapRefused    = "ephemeral_scrap_refused"
 	ControlEphemeralPromote         = "ephemeral_promote"
 	ControlEphemeralPromoteOk       = "ephemeral_promote_ok"
 	ControlEphemeralPromoteRefused  = "ephemeral_promote_refused"
@@ -204,6 +204,7 @@ type Session struct {
 	PanePathLossy   bool                 `json:"pane_path_lossy,omitempty"`
 	AlternateScreen bool                 `json:"alternate_screen,omitempty"`
 	Unified         *UnifiedSessionState `json:"unified,omitempty"`
+	Agent           *AgentOccupant       `json:"agent,omitempty"`
 }
 
 const (
@@ -268,9 +269,13 @@ type ServerInventory struct {
 	// CanCreateEphemeral reports whether this realm's broker allows creating
 	// broker-owned ephemeral shells on this server. Same UI-advice-only rule:
 	// the broker re-decides on every ephemeral_create request.
-	CanCreateEphemeral bool              `json:"can_create_ephemeral,omitempty"`
-	Sessions           []Session         `json:"sessions,omitempty"`
-	UnifiedDev         *UnifiedDevLaunch `json:"unified_dev,omitempty"`
+	CanCreateEphemeral bool `json:"can_create_ephemeral,omitempty"`
+	// AgentTruncated indicates optional agent occupancy projections were
+	// omitted to preserve ordinary session rows under tmux stdout or control
+	// frame limits.
+	AgentTruncated bool              `json:"agent_truncated,omitempty"`
+	Sessions       []Session         `json:"sessions,omitempty"`
+	UnifiedDev     *UnifiedDevLaunch `json:"unified_dev,omitempty"`
 }
 
 // EphemeralServerStatus reports the per-server health and configured bounds of
@@ -305,14 +310,14 @@ type FileRootInfo struct {
 }
 
 type FileStatInfo struct {
-	RootLabel      string `json:"root_label"`
-	RootPath       string `json:"root_path"`
-	Path           string `json:"path"`
-	RelPath        string `json:"rel_path"`
-	Name           string `json:"name"`
-	Kind           string `json:"kind"`
-	Size           int64  `json:"size"`
-	ModTime        string `json:"mod_time,omitempty"`
+	RootLabel        string `json:"root_label"`
+	RootPath         string `json:"root_path"`
+	Path             string `json:"path"`
+	RelPath          string `json:"rel_path"`
+	Name             string `json:"name"`
+	Kind             string `json:"kind"`
+	Size             int64  `json:"size"`
+	ModTime          string `json:"mod_time,omitempty"`
 	SniffedMIME      string `json:"sniffed_mime,omitempty"`
 	IsBinary         bool   `json:"is_binary,omitempty"`
 	MaxInlineBytes   int64  `json:"max_inline_bytes,omitempty"`
@@ -402,13 +407,13 @@ type Control struct {
 	ExpectNormalScreen bool   `json:"expect_normal_screen,omitempty"`
 	PaneCommand        string `json:"pane_command,omitempty"`
 	// Read-only file browser RPC fields.
-	FilePath    string         `json:"file_path,omitempty"`
-	ExpectedSHA string         `json:"expected_sha,omitempty"`
-	Offset      int64          `json:"offset,omitempty"`
-	Limit       int64          `json:"limit,omitempty"`
-	Download    bool           `json:"download,omitempty"`
-	FileRoots   []FileRootInfo `json:"file_roots,omitempty"`
-	FileStat    *FileStatInfo  `json:"file_stat,omitempty"`
+	FilePath        string         `json:"file_path,omitempty"`
+	ExpectedSHA     string         `json:"expected_sha,omitempty"`
+	Offset          int64          `json:"offset,omitempty"`
+	Limit           int64          `json:"limit,omitempty"`
+	Download        bool           `json:"download,omitempty"`
+	FileRoots       []FileRootInfo `json:"file_roots,omitempty"`
+	FileStat        *FileStatInfo  `json:"file_stat,omitempty"`
 	TotalBytes      int64          `json:"total_bytes,omitempty"`
 	IsBinary        bool           `json:"is_binary,omitempty"`
 	SniffedMIME     string         `json:"sniffed_mime,omitempty"`

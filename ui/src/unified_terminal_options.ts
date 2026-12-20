@@ -137,6 +137,8 @@ export type UnifiedTerminalPageOptions = Readonly<{
     canSplitSession?(session: DashboardSession, direction: "row" | "column"): boolean;
     splitSession?(session: DashboardSession, direction: "row" | "column"): void;
     loadWorkspaces?(signal: AbortSignal): Promise<readonly WorkspaceRecord[]>;
+    workspaceNamesForSession?(session: DashboardSession): readonly string[];
+    activeWorkspaceLabel?(): string | undefined;
   }>;
   // Focus-claim policy consulted on every COMMIT, AFTER the MODE_REQUEST has
   // been sent (that order is load-bearing, abd2dce) and only for the one

@@ -97,11 +97,21 @@ Session rows share their metadata wording with the terminal's session menu:
   optional operator notes and a read-only agent lock in `session-metadata.json`
   (`/api/session-metadata`). Only the browser UI can clear a protection lock;
   agents can read protected sessions but cannot send input or unlock them.
-- **Agent activity and Take over:** while an agent is actively writing to a
-  session, the session row shows an **Agent active** pill with a one-click
-  **Take over** button (`/api/agent-takeover`) that immediately pauses agent
-  writes for that session until the operator clicks **Resume agents** or the
-  pause expires. Any human keystroke in an open terminal also pauses agent
+- **Agent sessions index and handoff:** when a live pane publishes verified
+  coding-agent metadata through `persea-terminal agent mark` (see
+  `contrib/agent-hooks/`), regular session rows show a provider monogram and
+  state tooltip, and the Sessions filter bar exposes an **Agents** view with
+  workspace and sub-agent (`Sub-agents`) filters plus **Insert ref**,
+  **Copy ref**, and **Copy JSON** handoff actions (`persea:v1:...` references).
+  **Settings → Agent sessions** lets each device toggle the index, choose
+  whether the Dashboard opens directly on **Agents**, show or hide sub-agents
+  by default, and enable or disable individual coding-agent providers (all
+  enabled by default, including custom lowercase slugs).
+- **API input and Take over:** while an agent is actively writing through the
+  Agent API, the session row shows an **API input** pill with a one-click
+  **Take over** button (`/api/agent-takeover`) that immediately pauses API
+  writes for that session until the operator clicks **Resume API** or the
+  pause expires. Any human keystroke in an open terminal also pauses API
   writes immediately. See [Agent API and CLI](../docs/agent-api.md).
 
 There is no eight-hour limit. The old **quiet** label used `session_activity`,

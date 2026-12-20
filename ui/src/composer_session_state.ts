@@ -13,6 +13,11 @@ function resolveStorage(storage?: StorageLike | null): StorageLike | undefined {
   if (storage === null) return undefined;
   if (storage !== undefined) return storage;
   try {
+    if (typeof window !== "undefined") return window.localStorage;
+  } catch {
+    // Fall back to tab-scoped sessionStorage when localStorage is blocked.
+  }
+  try {
     return typeof window !== "undefined" ? window.sessionStorage : undefined;
   } catch {
     return undefined;

@@ -152,6 +152,8 @@ func TestNoDestructiveOrImplicitResizeProductCallsites(t *testing.T) {
 	issuerSeamChecked, verticalFitAuthorityChecked := false, false
 	blockingBoundaryCallsites, blockingBoundaryHelpers := 0, 0
 	rotationRestoreBoundaryChecked := false
+	agentMarkerWriteFiles := 0
+	agentMarkerWriteShapeChecked := false
 	for _, dir := range []string{filepath.Join(root, "cmd"), filepath.Join(root, "internal"), filepath.Join(root, "ui", "src")} {
 		_ = filepath.WalkDir(dir, func(path string, d os.DirEntry, e error) error {
 			if e != nil {
@@ -298,6 +300,14 @@ func TestNoDestructiveOrImplicitResizeProductCallsites(t *testing.T) {
 			if strings.HasPrefix(path, uiSourceRoot+string(os.PathSeparator)) && bytes.Contains(b, []byte("inner"+"HTML")) {
 				t.Fatalf("unsafe DOM sink in %s", path)
 			}
+			if bytes.Contains(b, []byte("set-option")) && (bytes.Contains(b, []byte("AgentMarkerOption")) || bytes.Contains(b, []byte("@persea_"+"agent"))) {
+				if !strings.HasSuffix(path, filepath.Join("cmd", "persea-terminal", "agent_mark.go")) {
+					t.Fatalf("@persea_agent write escaped opt-in local publisher: %s", path)
+				}
+				agentMarkerWriteFiles++
+				agentMarkerWriteShapeChecked = bytes.Contains(b, []byte(`"set-option", "-p", "-t", paneID, proto.AgentMarkerOption`)) &&
+					bytes.Contains(b, []byte(`"set-option", "-p", "-u", "-t", paneID, proto.AgentMarkerOption`))
+			}
 
 			return nil
 		})
@@ -349,6 +359,9 @@ func TestNoDestructiveOrImplicitResizeProductCallsites(t *testing.T) {
 	// that blocking helper, including the pinned rotation rollback path.
 	if blockingBoundaryCallsites != 1 || blockingBoundaryHelpers != 1 || !rotationRestoreBoundaryChecked {
 		t.Fatalf("blocking retention Boundary product callsites: boundary=%d helper=%d rotation_restore=%v", blockingBoundaryCallsites, blockingBoundaryHelpers, rotationRestoreBoundaryChecked)
+	}
+	if agentMarkerWriteFiles != 1 || !agentMarkerWriteShapeChecked {
+		t.Fatalf("opt-in @persea_agent publisher confinement: files=%d shape=%v", agentMarkerWriteFiles, agentMarkerWriteShapeChecked)
 	}
 }
 

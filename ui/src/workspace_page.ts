@@ -2320,6 +2320,12 @@ export class WorkspacePage {
       this.toggleDashboardOverlay();
       return;
     }
+    if (event.key === "a" || event.key === "A") {
+      event.preventDefault();
+      this.closeDashboardOverlay(false);
+      this.openActivePaneAgentSwitcher();
+      return;
+    }
     if (event.key === "Escape") {
       event.preventDefault();
       const targetKey = this.designated;
@@ -2433,6 +2439,15 @@ export class WorkspacePage {
       this.pickerOverlayOpen = false;
       this.syncPanePickerVisibility();
       this.toggleDashboardOverlay();
+      return;
+    }
+    if (event.key === "a" || event.key === "A") {
+      event.preventDefault();
+      event.stopPropagation();
+      this.pickerOverlayOpen = false;
+      this.syncPanePickerVisibility();
+      this.closeDashboardOverlay(false);
+      this.openActivePaneAgentSwitcher();
       return;
     }
     if (event.key === "Escape") {
@@ -5065,6 +5080,8 @@ export class WorkspacePage {
       focusSibling: (target: DashboardSession) => this.focusSiblingByScope(target.draftScope),
       canSplitSession: (target: DashboardSession, direction: SplitDirection) => this.canSplitPaneWithSession(pane, target, direction),
       splitSession: (target: DashboardSession, direction: SplitDirection) => this.splitPaneWithSession(pane, target, direction),
+      workspaceNamesForSession: (target: DashboardSession) => this.workspaceNamesForSession(target),
+      activeWorkspaceLabel: () => this.isScratch() ? "this workspace" : (this.record?.name ?? this.workspaceName),
       beforeSessionSwitch: (target: DashboardSession) => {
         this.retireParkedMatching((entry) => entry.pane.identity?.incarnationKey === target.draftScope);
       },
@@ -8157,6 +8174,29 @@ export class WorkspacePage {
       ?? this.panes.values().next().value;
   }
 
+  private workspaceNamesForSession(session: DashboardSession): readonly string[] {
+    const out: string[] = [];
+    for (const rec of this.workspacesList) {
+      for (const entry of leafEntries(rec.tree)) {
+        if (
+          entry.leaf.session.realm === session.realm
+          && entry.leaf.session.server === session.server
+          && entry.leaf.session.name === session.name
+        ) {
+          if (!out.includes(rec.name)) out.push(rec.name);
+        }
+      }
+    }
+    return out;
+  }
+
+  private openActivePaneAgentSwitcher(): void {
+    const pane = this.activePaneForSplit();
+    if (!pane?.controller || pane.controller.state().disposed || !pane.controller.openAgentSwitcher()) {
+      this.showQuickShellToast("Wake or focus a live pane to open Agents.");
+    }
+  }
+
   private ensureDashboardOverlay(): WorkspaceDashboardOverlay | undefined {
     if (this.torndown || !this.options.workspaceAPI) return undefined;
     if (!this.dashboardOverlay) {
@@ -8209,6 +8249,16 @@ export class WorkspacePage {
           if (!targetPane || !this.canSplitPaneWithSession(targetPane, session, "row")) return false;
           this.splitPaneWithSession(targetPane, session, "row");
           return true;
+        },
+        onInsertReference: (text: string, _session: DashboardSession, beforeFocus?: () => void) => {
+          // Require the explicitly designated Control pane — never silently fall
+          // back to an arbitrary pane in another realm.
+          const bridge = this.buildWorkspaceComposerBridge(() => undefined);
+          const targetId = bridge.getDefaultTargetId?.();
+          if (!targetId) return false;
+          beforeFocus?.();
+          const res = bridge.insertIntoComposer(text, targetId);
+          return res === "staged_durable" || res === "staged_ephemeral";
         },
         onWorkspacesMutated: (records: readonly WorkspaceRecord[]) => {
           if (this.torndown) return;

@@ -53,8 +53,8 @@ export function attachmentProtocols(handle: string, mode: AttachmentMode, histor
   return ["persea-terminal.v3", `persea-handle.${handle}`, `persea-mode.${mode}`, `persea-csrf.${csrf}`, `persea-history.${historyRows}`, `persea-engine.${engine}`, ...(resume ? [resume] : [])];
 }
 
-function takeoverProtocols(handle: string, historyRows: number, engine: UnifiedEngine, resume?: string): string[] {
-  return [...attachmentProtocols(handle, "control", historyRows, engine, resume), "persea-takeover.v1"];
+function takeoverProtocols(handle: string, historyRows: number, engine: UnifiedEngine, resume?: string, csrf = csrfToken()): string[] {
+  return [...attachmentProtocols(handle, "control", historyRows, engine, resume, csrf), "persea-takeover.v1"];
 }
 
 function randomRequestID(): string {
@@ -87,7 +87,8 @@ export async function freshHandle(source: string, purpose: AttachmentMode, signa
 
 export async function freshEndpoint(mode: AttachmentMode, historyRows: HistoryChoice, signal: AbortSignal, source: string, engine: UnifiedEngine): Promise<AttachmentEndpoint> {
   const handle = await freshHandle(source, mode, signal);
-  return Object.freeze({ url: attachmentURL(handle, mode), protocols: Object.freeze(attachmentProtocols(handle, mode, historyRows, engine)) });
+  const csrf = await refreshCSRFToken(signal);
+  return Object.freeze({ url: attachmentURL(handle, mode), protocols: Object.freeze(attachmentProtocols(handle, mode, historyRows, engine, undefined, csrf)) });
 }
 
 class TakeoverRequestError extends Error {
@@ -133,7 +134,8 @@ export async function takeoverEndpoint(
   }
   const handle = parseFreshHandle(await response.json());
   const resumeProtocol = await resume?.();
-  return Object.freeze({ handle, url: attachmentURL(handle, "control"), protocols: Object.freeze(takeoverProtocols(handle, historyRows, engine, resumeProtocol)) });
+  const wsCsrf = await refreshCSRFToken(signal);
+  return Object.freeze({ handle, url: attachmentURL(handle, "control"), protocols: Object.freeze(takeoverProtocols(handle, historyRows, engine, resumeProtocol, wsCsrf)) });
 }
 
 // Fetches one inventory snapshot directly. The single terminal's resolver:
@@ -247,6 +249,8 @@ export type UnifiedPaneHostPolicy = Readonly<{
   beforeSessionSwitch?: (session: DashboardSession) => void;
   onHandleConsumed?: (handle: string, snapshotGeneration: number) => void;
   loadWorkspaces?: (signal: AbortSignal) => Promise<readonly WorkspaceRecord[]>;
+  workspaceNamesForSession?: (session: DashboardSession) => readonly string[];
+  activeWorkspaceLabel?: () => string | undefined;
   beginFileActivation?: UnifiedTerminalPageOptions["beginFileActivation"];
   onOpenFile?: UnifiedTerminalPageOptions["onOpenFile"];
   onBrowseFiles?: UnifiedTerminalPageOptions["onBrowseFiles"];
@@ -342,6 +346,8 @@ export type UnifiedPaneControllerOptions = Readonly<{
   beforeSessionSwitch?: (session: DashboardSession) => void;
   onHandleConsumed?: (handle: string, snapshotGeneration: number) => void;
   loadWorkspaces?: (signal: AbortSignal) => Promise<readonly WorkspaceRecord[]>;
+  workspaceNamesForSession?: (session: DashboardSession) => readonly string[];
+  activeWorkspaceLabel?: () => string | undefined;
   beginFileActivation?: UnifiedTerminalPageOptions["beginFileActivation"];
   onOpenFile?: UnifiedTerminalPageOptions["onOpenFile"];
   onBrowseFiles?: UnifiedTerminalPageOptions["onBrowseFiles"];
@@ -493,6 +499,8 @@ export class UnifiedPaneController {
         ...(options.canSplitSession ? { canSplitSession: options.canSplitSession } : {}),
         ...(options.splitSession ? { splitSession: options.splitSession } : {}),
         ...(options.loadWorkspaces ? { loadWorkspaces: options.loadWorkspaces } : {}),
+        ...(options.workspaceNamesForSession ? { workspaceNamesForSession: options.workspaceNamesForSession } : {}),
+        ...(options.activeWorkspaceLabel ? { activeWorkspaceLabel: options.activeWorkspaceLabel } : {}),
       }) } : {}),
       ...(options.initialClaimIntent !== undefined ? { initialClaimIntent: options.initialClaimIntent } : {}),
       ...(options.watchReadOnly ? { watchReadOnly: options.watchReadOnly } : {}),
@@ -771,11 +779,13 @@ export class UnifiedPaneController {
       this.snapshotGeneration = Math.max(this.snapshotGeneration, options.snapshotGeneration);
       this.transport.attachAgain({
         directEndpoint: async (signal) => {
-          const tokenOrPromise = csrfTokenOrRefresh(signal);
-          const csrf = typeof tokenOrPromise === "string" ? tokenOrPromise : await tokenOrPromise;
           if (!this.page.flushAndHasIdleWrites()) {
             await this.page.waitForWritesToDrain(250, signal);
           }
+          if (operation !== this.operationToken || this.disposed || signal.aborted) {
+            throw new DOMException("endpoint superseded", "AbortError");
+          }
+          const csrf = await refreshCSRFToken(signal);
           if (operation !== this.operationToken || this.disposed || signal.aborted) {
             throw new DOMException("endpoint superseded", "AbortError");
           }
@@ -902,6 +912,8 @@ export class UnifiedPaneController {
       ...(next.canSplitSession ? { canSplitSession: next.canSplitSession } : {}),
       ...(next.splitSession ? { splitSession: next.splitSession } : {}),
       ...(next.loadWorkspaces ? { loadWorkspaces: next.loadWorkspaces } : {}),
+      ...(next.workspaceNamesForSession ? { workspaceNamesForSession: next.workspaceNamesForSession } : {}),
+      ...(next.activeWorkspaceLabel ? { activeWorkspaceLabel: next.activeWorkspaceLabel } : {}),
       ...(next.beginFileActivation ? { beginFileActivation: next.beginFileActivation } : {}),
       ...(next.onOpenFile ? { onOpenFile: next.onOpenFile } : {}),
       ...(next.onBrowseFiles ? { onBrowseFiles: next.onBrowseFiles } : {}),
@@ -938,6 +950,11 @@ export class UnifiedPaneController {
   showNoticeToast(message: string): void {
     if (this.disposed) return;
     this.page.showNoticeToast(message);
+  }
+
+  openAgentSwitcher(): boolean {
+    if (this.disposed) return false;
+    return this.page.openAgentSwitcher();
   }
 
   setQuickShellState(state: UnifiedQuickShellUIState): void {
@@ -1105,11 +1122,11 @@ export class UnifiedPaneController {
     });
   }
 
-  private prepareSessionSwitch(session: DashboardSession, abort: AbortController): PreparedSessionSwitch {
+  private prepareSessionSwitch(session: DashboardSession, abort: AbortController, csrf = csrfToken()): PreparedSessionSwitch {
     const identity = this.runtimeIdentity(session);
     const historyRows = readTerminalScrollbackRows(session.draftScope);
     // Another session's stream: nothing to resume.
-    const endpoint = this.buildEndpoint(session.handles.control, historyRows, false);
+    const endpoint = this.buildEndpoint(session.handles.control, historyRows, false, csrf);
     const presentation = Object.freeze({
       sessionName: session.name,
       // The tag names the session B is now bound to, alias included, so an
@@ -1255,8 +1272,10 @@ export class UnifiedPaneController {
         }
       }
       if (operation !== this.operationToken || this.disposed) return Object.freeze({ ok: false, message: "Switch superseded" });
+      const switchCsrf = await refreshCSRFToken(switchAbort.signal);
+      if (operation !== this.operationToken || this.disposed || switchAbort.signal.aborted) return Object.freeze({ ok: false, message: "Switch superseded" });
 
-      const prepared = this.prepareSessionSwitch(session, switchAbort);
+      const prepared = this.prepareSessionSwitch(session, switchAbort, switchCsrf);
       this.host.beforeSessionSwitch?.(session);
       this.observeSessionSwitch("precomputed");
       this.commitSessionSwitch(prepared);
@@ -1335,7 +1354,11 @@ export class UnifiedPaneController {
     }
     this.recordControlHandle(minted, identity);
     this.observeAuthorityResult("source_remint", "recorded", operation, identity);
-    return this.buildEndpoint(minted);
+    const csrf = await refreshCSRFToken(signal);
+    if (operation !== this.operationToken || this.disposed || signal.aborted) {
+      throw new DOMException("endpoint superseded", "AbortError");
+    }
+    return this.buildEndpoint(minted, undefined, true, csrf);
   }
 
   // Identity re-mint: used when no source binding is available (a reopened
@@ -1444,7 +1467,11 @@ export class UnifiedPaneController {
     this.host.onHandleConsumed?.(minted, snapshot.generation);
     this.observeAuthorityResult("identity_remint", "recorded", operation, key);
     this.host.observer?.identityResolve?.("minted");
-    return this.buildEndpoint(minted);
+    const csrf = await refreshCSRFToken(signal);
+    if (operation !== this.operationToken || this.disposed || signal.aborted) {
+      throw new DOMException("identity superseded", "AbortError");
+    }
+    return this.buildEndpoint(minted, undefined, true, csrf);
   }
 
   // A forwarding sink: every transport callback reaches the page unchanged

@@ -1,0 +1,176 @@
+import {
+  BUILTIN_AGENT_PROVIDERS,
+  canonicalAgentKind,
+  isSubagentRole,
+  type SessionAgentOccupant,
+} from "./agent_catalog";
+
+export const AGENT_PREFS_STORAGE_KEY = "persea-terminal.agent-prefs.v1";
+
+export type AgentPreferences = Readonly<{
+  enabled: boolean;
+  defaultDashboardToAgents: boolean;
+  showSubagents: boolean;
+  disabledProviders: readonly string[];
+}>;
+
+export const DEFAULT_AGENT_PREFERENCES: AgentPreferences = Object.freeze({
+  enabled: true,
+  defaultDashboardToAgents: false,
+  showSubagents: true,
+  disabledProviders: Object.freeze([]),
+});
+
+type StorageLike = Pick<Storage, "getItem" | "setItem">;
+
+const listeners = new Set<(prefs: AgentPreferences) => void>();
+
+function resolveStorage(storage?: StorageLike | null): StorageLike | undefined {
+  if (storage === null) return undefined;
+  if (storage !== undefined) return storage;
+  try {
+    return typeof window !== "undefined" ? window.localStorage : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export function normalizeAgentPreferences(raw: unknown): AgentPreferences {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return DEFAULT_AGENT_PREFERENCES;
+  const obj = raw as Record<string, unknown>;
+  const enabled = typeof obj.enabled === "boolean" ? obj.enabled : DEFAULT_AGENT_PREFERENCES.enabled;
+  const defaultDashboardToAgents = typeof obj.defaultDashboardToAgents === "boolean"
+    ? obj.defaultDashboardToAgents
+    : DEFAULT_AGENT_PREFERENCES.defaultDashboardToAgents;
+  const showSubagents = typeof obj.showSubagents === "boolean"
+    ? obj.showSubagents
+    : DEFAULT_AGENT_PREFERENCES.showSubagents;
+  const disabled: string[] = [];
+  if (Array.isArray(obj.disabledProviders)) {
+    const seen = new Set<string>();
+    for (const item of obj.disabledProviders) {
+      if (typeof item !== "string") continue;
+      const kind = canonicalAgentKind(item);
+      if (!kind || seen.has(kind)) continue;
+      seen.add(kind);
+      disabled.push(kind);
+      if (disabled.length >= 64) break;
+    }
+  }
+  disabled.sort();
+  return Object.freeze({
+    enabled,
+    defaultDashboardToAgents,
+    showSubagents,
+    disabledProviders: Object.freeze(disabled),
+  });
+}
+
+export function readAgentPreferences(storage?: StorageLike | null): AgentPreferences {
+  const store = resolveStorage(storage);
+  if (!store) return DEFAULT_AGENT_PREFERENCES;
+  try {
+    const raw = store.getItem(AGENT_PREFS_STORAGE_KEY);
+    if (!raw) return DEFAULT_AGENT_PREFERENCES;
+    return normalizeAgentPreferences(JSON.parse(raw));
+  } catch {
+    return DEFAULT_AGENT_PREFERENCES;
+  }
+}
+
+export function writeAgentPreferences(
+  prefs: AgentPreferences,
+  storage?: StorageLike | null,
+): AgentPreferences {
+  const normalized = normalizeAgentPreferences(prefs);
+  const store = resolveStorage(storage);
+  if (store) {
+    try {
+      store.setItem(AGENT_PREFS_STORAGE_KEY, JSON.stringify(normalized));
+    } catch {
+      // Best-effort device preference.
+    }
+  }
+  for (const listener of listeners) {
+    try { listener(normalized); } catch { /* isolate subscribers */ }
+  }
+  return normalized;
+}
+
+export function subscribeAgentPreferences(
+  listener: (prefs: AgentPreferences) => void,
+  win?: Pick<Window, "addEventListener" | "removeEventListener" | "localStorage">,
+): () => void {
+  listeners.add(listener);
+  const target = win ?? (typeof window !== "undefined" ? window : undefined);
+  const onStorage = (event: StorageEvent): void => {
+    if (event.key !== null && event.key !== AGENT_PREFS_STORAGE_KEY) return;
+    listener(readAgentPreferences(target?.localStorage));
+  };
+  target?.addEventListener("storage", onStorage);
+  return () => {
+    listeners.delete(listener);
+    target?.removeEventListener("storage", onStorage);
+  };
+}
+
+export function isAgentProviderEnabled(kind: string, prefs: AgentPreferences): boolean {
+  if (!prefs.enabled) return false;
+  const canonical = canonicalAgentKind(kind);
+  if (!canonical) return false;
+  return !prefs.disabledProviders.includes(canonical);
+}
+
+export function setAgentProviderEnabled(
+  prefs: AgentPreferences,
+  kind: string,
+  enabled: boolean,
+): AgentPreferences {
+  const canonical = canonicalAgentKind(kind);
+  if (!canonical) return prefs;
+  const next = new Set(prefs.disabledProviders);
+  if (enabled) next.delete(canonical);
+  else next.add(canonical);
+  return normalizeAgentPreferences({
+    ...prefs,
+    disabledProviders: [...next],
+  });
+}
+
+export function isAgentOccupantEnabled(
+  agent: SessionAgentOccupant | undefined,
+  prefs: AgentPreferences,
+): agent is SessionAgentOccupant {
+  if (!agent || !prefs.enabled) return false;
+  return isAgentProviderEnabled(agent.kind, prefs);
+}
+
+export function isAgentVisibleInAgentsView(
+  agent: SessionAgentOccupant | undefined,
+  prefs: AgentPreferences,
+  includeSubagentsOverride?: boolean,
+): agent is SessionAgentOccupant {
+  if (!isAgentOccupantEnabled(agent, prefs)) return false;
+  const showSub = includeSubagentsOverride ?? prefs.showSubagents;
+  if (!showSub && isSubagentRole(agent.role)) return false;
+  return true;
+}
+
+/**
+ * Returns the ordered list of built-in provider slugs plus any dynamically
+ * observed custom provider slugs so Dashboard Settings adapts automatically
+ * to future harnesses without requiring code changes.
+ */
+export function knownAgentProviderKinds(observedKinds: Iterable<string> = []): readonly string[] {
+  const out = BUILTIN_AGENT_PROVIDERS.map((p) => p.kind);
+  const seen = new Set(out);
+  const extras: string[] = [];
+  for (const raw of observedKinds) {
+    const kind = canonicalAgentKind(raw);
+    if (!kind || seen.has(kind)) continue;
+    seen.add(kind);
+    extras.push(kind);
+  }
+  extras.sort();
+  return Object.freeze([...out, ...extras]);
+}
