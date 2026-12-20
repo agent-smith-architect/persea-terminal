@@ -334,7 +334,8 @@ async function runWorkspaceAgentsGate(browser) {
 }
 
 async function runStandaloneInsertScopeRaceGate(browser) {
-  const fixture = await startWorkspaceFixture(UI, { tls: false });
+  const useTLS = ENGINE === "webkit";
+  const fixture = await startWorkspaceFixture(UI, { tls: useTLS });
   const nowSec = Math.floor(Date.now() / 1000);
   try {
     const control = (body) => postControlJSON(`${fixture.origin}/__fixture/control`, body);
