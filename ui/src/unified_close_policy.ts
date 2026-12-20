@@ -117,6 +117,8 @@ export const UNIFIED_TERMINAL_REASONS: ReadonlySet<string> = new Set([
   "unified_unavailable", "stale_target", "attach_failed", "bad_mode", "bad_history", "protocol",
   "bad_control", "bad_frame", "history_failed",
   "snapshot_failed",
+  "conversation_changed",
+  "evidence_incomplete",
   "generation_failed",
   "refit_faulted",
   // Front-door-typed refusals of this attachment, including the attachment

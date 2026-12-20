@@ -82,7 +82,7 @@
   --dashboard-chrome: var(--ws-chrome, #24272e);
   --dashboard-fg: var(--ws-fg, #e4e6ea);
   --dashboard-accent: var(--ws-accent, #5a9eff);
-  --dashboard-muted: color-mix(in srgb, var(--dashboard-fg) 76%, var(--dashboard-bg));
+  --dashboard-muted: color-mix(in srgb, var(--dashboard-fg) 84%, var(--dashboard-bg));
   --dashboard-border: color-mix(in srgb, var(--dashboard-fg) 22%, var(--dashboard-bg));
   min-height: 0;
   padding: clamp(0.85rem, 2vw, 1.35rem);

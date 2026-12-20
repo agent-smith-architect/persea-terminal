@@ -590,6 +590,13 @@ function startWorkspaceFixture(ui, options = {}) {
       response.end(JSON.stringify(state.usagePayload));
       return;
     }
+    if (request.method === "GET" && url.pathname === "/api/agent-sessions") {
+      state.requestsByPath[url.pathname] = (state.requestsByPath[url.pathname] || 0) + 1;
+      response.setHeader("Cache-Control", "no-store");
+      response.setHeader("Content-Type", "application/json");
+      response.end(JSON.stringify({ items: [], counts: { live: 0, past: 0, subagents: 0 } }));
+      return;
+    }
     if ((request.method === "GET" || request.method === "POST") && url.pathname.startsWith("/api/files/")) {
       state.requestsByPath[url.pathname] = (state.requestsByPath[url.pathname] || 0) + 1;
       response.setHeader("Cache-Control", "no-store");

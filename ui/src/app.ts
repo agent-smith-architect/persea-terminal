@@ -1366,6 +1366,28 @@ async function bootCurrentRoute(): Promise<void> {
   }
   const query = fragment;
   const seen = new Set<string>();
+  const isDashboardRoute = window.location.pathname !== "/terminal"
+    && !query.has("handle")
+    && !query.has("engine")
+    && !query.has("adopt");
+  if (isDashboardRoute && query.has("section")) {
+    const allowedDashboard = new Set(["section", "agent", "terminal"]);
+    const dashboardSections = new Set(["sessions", "agents", "workspaces", "settings"]);
+    query.forEach((_value, key) => {
+      if (!allowedDashboard.has(key) || seen.has(key)) {
+        throw new Error("dashboard fragment fields must be unique and known");
+      }
+      seen.add(key);
+    });
+    const sectionValue = query.get("section");
+    if (!sectionValue || !dashboardSections.has(sectionValue)) {
+      throw new Error("dashboard section must be known");
+    }
+    const dashboard = new Dashboard(root);
+    dashboard.mount();
+    activeRouteCleanup = () => dashboard.destroy();
+    return;
+  }
   // `open_id` (session memory, operation-owned-candidate) names the one staged last-session candidate this
   // navigation may claim. It carries no authority: it selects a local storage
   // entry, and the page still needs a valid handle, an agreeing draft scope and

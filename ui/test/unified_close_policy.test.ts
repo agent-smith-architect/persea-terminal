@@ -181,6 +181,7 @@ for (const reason of UNIFIED_INTERNAL_REASONS) assert.equal(classifyUnifiedClose
     attach_failed: "terminal", bad_control: "terminal", bad_frame: "terminal",
     bad_history: "terminal", bad_mode: "terminal", history_failed: "terminal",
     protocol: "terminal", snapshot_failed: "terminal",
+    conversation_changed: "terminal", evidence_incomplete: "terminal",
     stale_target: "terminal", unified_unavailable: "terminal",
     // Broker typed subscriber closes (internal/proto SubscriberCloseReason):
     // this attachment's view of the journal ended; the session did not.

@@ -1,6 +1,8 @@
 import "./dashboard.css";
 import "./workspace_dashboard_overlay.css";
-import { Dashboard, type DashboardHost, type DashboardInventory, type DashboardSession, type WorkspaceSwitchOutcome } from "./dashboard";
+import { Dashboard, type DashboardHost, type DashboardInventory, type DashboardOpenTarget, type DashboardSession, type WorkspaceSwitchOutcome } from "./dashboard";
+export type { DashboardOpenTarget } from "./dashboard";
+import type { AgentInsertTarget } from "./agent_row";
 import type { OperatorPreferencesService } from "./operator_preferences";
 import type { SnippetService } from "./snippet_client";
 import type { WorkspaceAPI, WorkspaceRecord } from "./workspace_api";
@@ -23,7 +25,9 @@ export type WorkspaceDashboardOverlayOptions = Readonly<{
   onEditActiveWorkspace: () => void;
   onFocusActiveSession: (session: DashboardSession) => boolean;
   onAddSessionPane: (session: DashboardSession) => boolean;
-  onInsertReference?: (text: string, session: DashboardSession, beforeFocus?: () => void) => boolean;
+  activeRealm?: () => string | undefined;
+  getInsertTarget?: () => AgentInsertTarget | undefined;
+  onInsertReference?: (text: string, session?: DashboardSession, beforeFocus?: () => void, expectedScope?: string) => boolean;
   onWorkspacesMutated?: (records: readonly WorkspaceRecord[]) => void;
   onStateChange?: (open: boolean) => void;
   onRestoreFocus?: (reason: "escape" | "scrim" | "close" | "toggle" | "action") => void;
@@ -123,8 +127,17 @@ export class WorkspaceDashboardOverlay {
     this.dashboard?.syncOverlayContext();
   }
 
-  open(): void {
-    if (this.disposed || this.opened) return;
+  open(target?: DashboardOpenTarget): void {
+    if (this.disposed) return;
+    if (this.opened) {
+      if (target) {
+        this.dashboard?.navigateToSection(target);
+        this.win.queueMicrotask(() => {
+          if (this.opened && !this.disposed) this.dashboard?.focusOverlayEntry();
+        });
+      }
+      return;
+    }
     this.opened = true;
     this.syncTheme();
     this.syncTopOffset();
@@ -160,12 +173,17 @@ export class WorkspaceDashboardOverlay {
           if (ok) this.close("action", false);
           return ok;
         },
+        ...(this.options.activeRealm ? { activeRealm: this.options.activeRealm } : {}),
+        ...(this.options.getInsertTarget ? { getInsertTarget: this.options.getInsertTarget } : {}),
         ...(this.options.onInsertReference
           ? {
-            onInsertReference: (text: string, session: DashboardSession) => {
+            onInsertReference: (text: string, session?: DashboardSession, beforeFocus?: () => void, expectedScope?: string) => {
               // Remove overlay inertness via beforeFocus BEFORE Composer calls
               // textarea.focus() so Chromium & WebKit actually grant focus.
-              return this.options.onInsertReference!(text, session, () => this.close("action", false));
+              return this.options.onInsertReference!(text, session, () => {
+                this.close("action", false);
+                beforeFocus?.();
+              }, expectedScope);
             },
           }
           : {}),
@@ -187,6 +205,9 @@ export class WorkspaceDashboardOverlay {
       this.dashboard.resume();
     } else {
       this.dashboard.syncOverlayContext();
+    }
+    if (target) {
+      this.dashboard.navigateToSection(target);
     }
     this.options.onStateChange?.(true);
     this.win.queueMicrotask(() => {

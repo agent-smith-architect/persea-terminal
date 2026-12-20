@@ -38,18 +38,20 @@ var operationalAttachmentCodes = map[string]struct{}{
 }
 
 var fatalAttachmentCodes = map[string]struct{}{
-	"attach_failed":       {},
-	"attachment_failed":   {},
-	"bad_attachment":      {},
-	"bad_control":         {},
-	"bad_frame":           {},
-	"bad_history":         {},
-	"bad_mode":            {},
-	"history_failed":      {},
-	"protocol":            {},
-	"snapshot_failed":     {},
-	"stale_target":        {},
-	"unified_unavailable": {},
+	"attach_failed":        {},
+	"attachment_failed":    {},
+	"bad_attachment":       {},
+	"bad_control":          {},
+	"bad_frame":            {},
+	"bad_history":          {},
+	"bad_mode":             {},
+	"conversation_changed": {},
+	"evidence_incomplete":  {},
+	"history_failed":       {},
+	"protocol":             {},
+	"snapshot_failed":      {},
+	"stale_target":         {},
+	"unified_unavailable":  {},
 	// Subscriber close reasons (below) are FATAL to the attachment they end
 	// and RECONNECTABLE to the browser; every member of that set is also a
 	// member of this one, and a test holds the two in agreement.

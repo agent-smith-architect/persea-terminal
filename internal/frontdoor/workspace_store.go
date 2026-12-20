@@ -554,6 +554,10 @@ func (store *workspaceStore) update(id, name string, tree WorkspaceNode, revisio
 }
 
 func (store *workspaceStore) updateWithMeta(id, name string, description *string, tags *[]string, tree WorkspaceNode, revision uint64) (WorkspaceRecord, error) {
+	return store.updateWithMetaAuthorized(id, name, description, tags, tree, revision, nil)
+}
+
+func (store *workspaceStore) updateWithMetaAuthorized(id, name string, description *string, tags *[]string, tree WorkspaceNode, revision uint64, allow func(WorkspaceRecord) bool) (WorkspaceRecord, error) {
 	store.mu.Lock()
 	defer store.mu.Unlock()
 	if err := store.availableLocked(); err != nil {
@@ -561,6 +565,9 @@ func (store *workspaceStore) updateWithMeta(id, name string, description *string
 	}
 	current, ok := store.records[id]
 	if !ok {
+		return WorkspaceRecord{}, errWorkspaceNotFound
+	}
+	if allow != nil && !allow(current) {
 		return WorkspaceRecord{}, errWorkspaceNotFound
 	}
 	if current.Revision != revision {
@@ -600,6 +607,10 @@ func (store *workspaceStore) updateWithMeta(id, name string, description *string
 }
 
 func (store *workspaceStore) delete(id string, revision uint64) (WorkspaceRecord, error) {
+	return store.deleteAuthorized(id, revision, nil)
+}
+
+func (store *workspaceStore) deleteAuthorized(id string, revision uint64, allow func(WorkspaceRecord) bool) (WorkspaceRecord, error) {
 	store.mu.Lock()
 	defer store.mu.Unlock()
 	if err := store.availableLocked(); err != nil {
@@ -607,6 +618,9 @@ func (store *workspaceStore) delete(id string, revision uint64) (WorkspaceRecord
 	}
 	current, ok := store.records[id]
 	if !ok {
+		return WorkspaceRecord{}, errWorkspaceNotFound
+	}
+	if allow != nil && !allow(current) {
 		return WorkspaceRecord{}, errWorkspaceNotFound
 	}
 	if current.Revision != revision {

@@ -10,6 +10,8 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -18,6 +20,7 @@ import (
 	"syscall"
 	"time"
 
+	"persea-terminal/internal/config"
 	"persea-terminal/internal/proto"
 )
 
@@ -350,6 +353,7 @@ func randomMarkGen(pid int, start uint64) string {
 }
 
 type paneMarkContext struct {
+	sessionID   string
 	panePID     int
 	paneTTY     string
 	rawMarker   string
@@ -361,14 +365,14 @@ func readPaneMarkContext(sock, paneID string, expectedUID uint32) (paneMarkConte
 	_, _ = rand.Read(nonce[:])
 	sep := "PMK" + hex.EncodeToString(nonce[:])
 	boundedOpt := fmt.Sprintf("#{?#{e|<:#{n:%s},%d},#{%s},}", proto.AgentMarkerOption, proto.MaxAgentMarkerBytes+1, proto.AgentMarkerOption)
-	format := "#{pane_pid}" + sep + "#{pane_tty}" + sep + boundedOpt + sep + "#{" + agentMarkEphemeralOpt + "}"
+	format := "#{pane_pid}" + sep + "#{pane_tty}" + sep + boundedOpt + sep + "#{" + agentMarkEphemeralOpt + "}" + sep + "#{session_id}"
 	out, err := runLocalTmux(sock, expectedUID, "display-message", "-p", "-t", paneID, format)
 	if err != nil {
 		return paneMarkContext{}, fmt.Errorf("query tmux pane %s: %w", paneID, err)
 	}
 	out = strings.TrimRight(out, "\r\n")
-	parts := strings.SplitN(out, sep, 4)
-	if len(parts) != 4 {
+	parts := strings.SplitN(out, sep, 5)
+	if len(parts) != 5 {
 		return paneMarkContext{}, errors.New("unexpected tmux pane context output")
 	}
 	pid, err := strconv.Atoi(parts[0])
@@ -376,6 +380,7 @@ func readPaneMarkContext(sock, paneID string, expectedUID uint32) (paneMarkConte
 		return paneMarkContext{}, errors.New("invalid tmux pane_pid")
 	}
 	return paneMarkContext{
+		sessionID:   parts[4],
 		panePID:     pid,
 		paneTTY:     parts[1],
 		rawMarker:   parts[2],
@@ -386,7 +391,8 @@ func readPaneMarkContext(sock, paneID string, expectedUID uint32) (paneMarkConte
 // runFencedTmuxMutation performs an atomic compare-and-swap inside tmux's
 // single-threaded server loop using `if-shell -F` so an overlapping publisher
 // racing between readPaneMarkContext and set-option cannot be overwritten.
-func runFencedTmuxMutation(sock, paneID string, expectedUID uint32, expectedGen string, clear bool, encodedValue string) error {
+// Returns mutated=true only when the conditional branch actually executed.
+func runFencedTmuxMutation(sock, paneID string, expectedUID uint32, expectedGen string, clear bool, encodedValue string) (bool, error) {
 	var cond string
 	if expectedGen == "" {
 		cond = fmt.Sprintf("#{==:#{%s},}", proto.AgentMarkerOption)
@@ -395,16 +401,98 @@ func runFencedTmuxMutation(sock, paneID string, expectedUID uint32, expectedGen 
 		// inside the JSON option atomically fences against any newer generation.
 		cond = fmt.Sprintf("#{m:*\"gen\":\"%s\"*,#{%s}}", expectedGen, proto.AgentMarkerOption)
 	}
+	var nonce [6]byte
+	_, _ = rand.Read(nonce[:])
+	sentinel := "PMK_OK_" + hex.EncodeToString(nonce[:])
 	var cmdStr string
 	if clear {
-		cmdStr = fmt.Sprintf("set-option -p -u -t %s %s", paneID, proto.AgentMarkerOption)
+		cmdStr = fmt.Sprintf("set-option -p -u -t %s %s ; display-message -p %s", paneID, proto.AgentMarkerOption, sentinel)
 	} else {
 		// Quote JSON value safely for tmux command parser (single quotes; escape any literal single quote).
 		escaped := strings.ReplaceAll(encodedValue, "'", "'\\''")
-		cmdStr = fmt.Sprintf("set-option -p -t %s %s '%s'", paneID, proto.AgentMarkerOption, escaped)
+		cmdStr = fmt.Sprintf("set-option -p -t %s %s '%s' ; display-message -p %s", paneID, proto.AgentMarkerOption, escaped, sentinel)
 	}
-	_, err := runLocalTmux(sock, expectedUID, "if-shell", "-F", "-t", paneID, cond, cmdStr)
-	return err
+	out, err := runLocalTmux(sock, expectedUID, "if-shell", "-F", "-t", paneID, cond, cmdStr)
+	if err != nil {
+		return false, err
+	}
+	return strings.TrimSpace(out) == sentinel, nil
+}
+
+// runFencedLegacyClear removes a generation-less legacy marker atomically only
+// if @persea_agent still belongs to expectedPID and has no "gen" field, so a
+// newly started conversation arriving during pre-clear notification cannot be
+// clobbered.
+func runFencedLegacyClear(sock, paneID string, expectedUID uint32, expectedPID int, expectedStart uint64) (bool, error) {
+	if expectedPID <= 0 {
+		return false, nil
+	}
+	opt := proto.AgentMarkerOption
+	// Escape literal `,` (#,) and `}` (#}) inside tmux #{m:...} patterns so
+	// tmux does not misparse the delimiter or closing brace.
+	pidMatch := fmt.Sprintf("#{||:#{m:*\"pid\":%d#,*,#{%s}},#{m:*\"pid\":%d#}*,#{%s}}}", expectedPID, opt, expectedPID, opt)
+	startMatch := fmt.Sprintf("#{||:#{m:*\"start\":%d#,*,#{%s}},#{m:*\"start\":%d#}*,#{%s}}}", expectedStart, opt, expectedStart, opt)
+	noGen := fmt.Sprintf("#{==:#{m:*\"gen\":*,#{%s}},0}", opt)
+	cond := fmt.Sprintf("#{&&:%s,#{&&:%s,%s}}", pidMatch, startMatch, noGen)
+	var nonce [6]byte
+	_, _ = rand.Read(nonce[:])
+	sentinel := "PMK_OK_" + hex.EncodeToString(nonce[:])
+	cmdStr := fmt.Sprintf("set-option -p -u -t %s %s ; display-message -p %s", paneID, opt, sentinel)
+	out, err := runLocalTmux(sock, expectedUID, "if-shell", "-F", "-t", paneID, cond, cmdStr)
+	if err != nil {
+		return false, err
+	}
+	return strings.TrimSpace(out) == sentinel, nil
+}
+
+// notifyFrontdoorOccupancy sends a bounded, best-effort local AF_UNIX hint to
+// the front door so short-lived conversations and immediate exits reconcile
+// promptly without waiting for a browser poll. It never fails `agent mark`.
+func notifyFrontdoorOccupancy(event, sessionID, paneID, gen string) {
+	sockPath := strings.TrimSpace(os.Getenv("PERSEA_AGENT_SOCKET"))
+	if sockPath == "" {
+		if info, err := os.Stat(config.DefaultAgentSocketPath); err == nil && info.Mode()&os.ModeSocket != 0 {
+			sockPath = config.DefaultAgentSocketPath
+		}
+	}
+	if sockPath == "" {
+		return
+	}
+	payload := map[string]any{
+		"version":    1,
+		"event":      event,
+		"pane_id":    paneID,
+		"generation": gen,
+	}
+	if sessionID != "" {
+		payload["session_id"] = sessionID
+	}
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 220*time.Millisecond)
+	defer cancel()
+	dialer := &net.Dialer{Timeout: 100 * time.Millisecond}
+	client := &http.Client{
+		Transport: &http.Transport{
+			DialContext: func(dctx context.Context, _, _ string) (net.Conn, error) {
+				return dialer.DialContext(dctx, "unix", sockPath)
+			},
+		},
+		Timeout: 220 * time.Millisecond,
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://localhost/api/agent/v1/occupancy-notify", bytes.NewReader(body))
+	if err != nil {
+		return
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := client.Do(req)
+	if err != nil {
+		return
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1024))
+	_ = resp.Body.Close()
 }
 
 func runAgentMarkCommand(args []string, stdout, stderr io.Writer) error {
@@ -541,15 +629,36 @@ func runAgentMarkCommand(args []string, stdout, stderr io.Writer) error {
 		if !clearMarkerAllowed(*existing, candidate, explicitGen, idVal, *force) {
 			return nil
 		}
-		if existing.Gen != "" && !*force {
-			if err := runFencedTmuxMutation(sock, paneID, uid, existing.Gen, true, ""); err != nil {
+		// Give the front door one fast chance to observe the live marker before
+		// removal so short-lived sessions between polls are still recorded.
+		notifyFrontdoorOccupancy("published", pctx.sessionID, paneID, existing.Gen)
+		if !*force {
+			if existing.Gen != "" {
+				mutated, err := runFencedTmuxMutation(sock, paneID, uid, existing.Gen, true, "")
+				if err != nil {
+					return fail(fmt.Errorf("clear %s: %w", proto.AgentMarkerOption, err))
+				}
+				if mutated {
+					notifyFrontdoorOccupancy("cleared", pctx.sessionID, paneID, existing.Gen)
+				}
+				return nil
+			}
+			// Legacy generation-less marker: compare-and-swap on pid+start and
+			// absence of "gen" so a newer marker written during the pre-clear
+			// notify cannot be clobbered.
+			mutated, err := runFencedLegacyClear(sock, paneID, uid, existing.PID, existing.Start)
+			if err != nil {
 				return fail(fmt.Errorf("clear %s: %w", proto.AgentMarkerOption, err))
+			}
+			if mutated {
+				notifyFrontdoorOccupancy("cleared", pctx.sessionID, paneID, "")
 			}
 			return nil
 		}
 		if _, err := runLocalTmux(sock, uid, "set-option", "-p", "-u", "-t", paneID, proto.AgentMarkerOption); err != nil {
 			return fail(fmt.Errorf("clear %s: %w", proto.AgentMarkerOption, err))
 		}
+		notifyFrontdoorOccupancy("cleared", pctx.sessionID, paneID, existing.Gen)
 		return nil
 	}
 
@@ -664,8 +773,12 @@ func runAgentMarkCommand(args []string, stdout, stderr io.Writer) error {
 		return fail(errors.New("encoded marker failed self-validation"))
 	}
 	if *updateOnly && existing != nil && existing.Gen != "" {
-		if err := runFencedTmuxMutation(sock, paneID, uid, existing.Gen, false, string(encoded)); err != nil {
+		mutated, err := runFencedTmuxMutation(sock, paneID, uid, existing.Gen, false, string(encoded))
+		if err != nil {
 			return fail(fmt.Errorf("write %s: %w", proto.AgentMarkerOption, err))
+		}
+		if mutated {
+			notifyFrontdoorOccupancy("published", pctx.sessionID, paneID, effGen)
 		}
 		return nil
 	}
@@ -675,5 +788,6 @@ func runAgentMarkCommand(args []string, stdout, stderr io.Writer) error {
 	if _, err := runLocalTmux(sock, uid, "set-option", "-p", "-t", paneID, proto.AgentMarkerOption, buf.String()); err != nil {
 		return fail(fmt.Errorf("write %s: %w", proto.AgentMarkerOption, err))
 	}
+	notifyFrontdoorOccupancy("published", pctx.sessionID, paneID, effGen)
 	return nil
 }

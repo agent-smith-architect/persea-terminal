@@ -16,6 +16,7 @@ async function startCohesionFixture(ui = path.resolve(__dirname, '..')) {
     requests: [], sessions: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12].map(n => session('local', n)),
     others: [session('smith', 1, { name: 'automation', unified: { state: 'adoptable' } }), session('smith', 2, { name: 'notes' })],
     aliases: [], favorites: { version: 1, favorites: [], revision: 0, available: true },
+    agentSessions: [],
     inventoryStatus: 200, favoritesStatus: 200, previewStatus: 200, aliasStatus: 200,
     stoppedRealms: [], createRefusal: '',
     previewDelay: 0, inventoryDelay: 0, favoriteDelay: 0, previewVersion: 1, nextID: 100, aliasCommitThenFail: false,
@@ -50,6 +51,57 @@ async function startCohesionFixture(ui = path.resolve(__dirname, '..')) {
       json(res, 200, state.preferences, state.preferences.revision); return true;
     }
     if (url.pathname === '/api/workspaces') { json(res, 200, { version: 1, items: [] }); return true; }
+    if (url.pathname === '/api/agent-sessions') {
+      const status = url.searchParams.get('status') || 'all';
+      const terminal = url.searchParams.get('terminal') || '';
+      const allItems = state.agentSessions.slice();
+      const filtered = allItems.filter(item => {
+        if (status === 'live' && item.status !== 'live') return false;
+        if ((status === 'past' || status === 'ended') && item.status !== 'past') return false;
+        if (terminal && !(item.terminals || []).some(t => `${t.realm}/${t.server}/${t.name}` === terminal || t.name === terminal)) return false;
+        return true;
+      });
+      const counts = {
+        live: allItems.filter(i => i.status === 'live').length,
+        past: allItems.filter(i => i.status !== 'live').length,
+        subagents: allItems.filter(i => i.role === 'subagent' || i.role === 'worker').length,
+      };
+      json(res, 200, { items: filtered, counts }); return true;
+    }
+    if (url.pathname.startsWith('/api/agent-sessions/')) {
+      const rest = url.pathname.slice('/api/agent-sessions/'.length);
+      const isRef = rest.endsWith('/ref');
+      const handle = decodeURIComponent(isRef ? rest.slice(0, -4) : rest);
+      const item = state.agentSessions.find(i => i.handle === handle);
+      if (!item) { json(res, 404, { error: 'agent_not_found' }); return true; }
+      if (isRef && req.method === 'POST') {
+        const body = await read(req);
+        const destRealm = body.destination_realm || item.realm || 'local';
+        const stagedPath = body.skip_file ? '' : `/var/lib/persea-terminal-staging/${destRealm}/file-${'a'.repeat(32)}.json`;
+        const label = item.alias || item.title || item.provider.label;
+        const text = stagedPath
+          ? `Persea agent ${item.handle} · ${item.provider.label} · "${label}" · ${item.status === 'live' ? 'Working' : 'Ended'}\nRef file: ${stagedPath} (describe: persea-terminal agent describe ${item.handle} --json)`
+          : `Persea agent ${item.handle} · ${item.provider.label} · "${label}"\npersea-terminal agent describe ${item.handle} --json`;
+        json(res, stagedPath ? 201 : 200, { handle: item.handle, destination_realm: destRealm, file_staged: Boolean(stagedPath), ...(stagedPath ? { path: stagedPath, expires_at: new Date(Date.now() + 6 * 3600 * 1000).toISOString() } : {}), text, descriptor: { schema: 'persea.agent-session/v1', ...item } });
+        return true;
+      }
+      if (req.method === 'GET') { json(res, 200, item); return true; }
+      if (req.method === 'PATCH') {
+        const body = await read(req);
+        if (req.headers['if-match'] && req.headers['if-match'] !== `"${item.revision}"`) {
+          json(res, 409, { error: 'revision_conflict', record: item }); return true;
+        }
+        if (body.alias !== undefined) item.alias = body.alias;
+        if (body.description !== undefined) item.description = body.description;
+        item.revision = String(Number(item.revision || '1') + 1);
+        json(res, 200, item); return true;
+      }
+      if (req.method === 'DELETE') {
+        if (item.status === 'live') { json(res, 409, { error: 'agent_live' }); return true; }
+        state.agentSessions = state.agentSessions.filter(i => i.handle !== handle);
+        res.writeHead(204); res.end(); return true;
+      }
+    }
     if (url.pathname === '/api/session-previews') {
       if (state.previewDelay) await wait(state.previewDelay);
       const rows = ['> persea dashboard', '', '✓ Build passed', '✓ Shared favorites synchronized', `Snapshot ${state.previewVersion}`, '<img src=x onerror=alert(1)>', '', '$'];

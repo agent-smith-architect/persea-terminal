@@ -1,7 +1,6 @@
 # Dashboard and session discovery
 
-The dashboard opens on Sessions. [Workspaces](workspaces.md) and Settings have separate views.
-The header has one New session action and the shared Clipboard. New session
+The dashboard top navigation separates **Sessions**, **Agents**, [Workspaces](workspaces.md), and **Settings**. By default it opens on Sessions (or directly on Agents when **Start Dashboard on Agents** is enabled in Settings). The header has one New session action (on Sessions), one ↻ Refresh button (on Sessions and Agents), and the shared Clipboard. New session
 expands a single form above the list: choose the user/server explicitly when
 more than one is available, supply a required tmux name, and optionally supply
 a display alias. Creation uses the selected user's existing creation API and
@@ -33,17 +32,10 @@ There is no second information disclosure. A single-server user
 heading shows the user's display name; multiple servers retain their labels so
 the choice stays clear.
 
-Recent appears above the filter with the hint “Opened on this device”. It pages
-through recently opened sessions that are still running (three per page, newest
-first) with compact inline page controls (`‹ 1 / N ›`) whenever more than three
-are live. Each uses the same row as the main list, including Preview, favorite,
-information, alias editing and Open. A session can appear in both places; each
-row keeps its own focus, open preview and alias draft during inventory refreshes.
-Recent uses the inventory and preview snapshots the list already loads.
+Recent sessions are browsed directly inside **Sessions → Recent** (newest first) without duplicating a separate top Recent pane. A single compact resume note appears above the toolbar only when a remembered session has ended, is ambiguous across multiple matches, or is blocked. A configured default is offered under **Default session** only on first-run devices with no recent live session. Opening the dashboard with `?resume=1`, including from the installed app, switches Sessions to **Recent** for that load and focuses the first Recent row's Open action (or the default's Open action); it never activates it.
 
 Settings has a Sessions card with Default scrollback (saved on this device).
-Refresh is the ↻ button beside the filter; the live count follows the All,
-Favorites and Recent filters.
+The live count follows the All, Favorites and Recent filters.
 
 By default (`Sort: Output`), each server group sorts favorites first, then
 sessions by latest output first (sessions whose output time is unknown — absent
@@ -60,10 +52,7 @@ and modal.
 Recent first looks for the exact session previously opened. After a restart, it
 can show a single running session with the same name in the same realm and server.
 It never chooses between multiple matches. Ended, ambiguous and blocked sessions
-keep their short explanations. A configured default is offered as a normal row
-under “Default session” only when there is no recent live session. Opening the
-dashboard with `?resume=1`, including from the installed app, focuses the first
-Recent row's Open action (or the default's Open action); it never activates it.
+keep their short explanation above the Sessions toolbar.
 
 The dashboard uses one scoped control and spacing system: 44px minimum targets,
 clear primary actions, a bounded desktop width, and reflow for phones and enlarged
@@ -97,16 +86,25 @@ Session rows share their metadata wording with the terminal's session menu:
   optional operator notes and a read-only agent lock in `session-metadata.json`
   (`/api/session-metadata`). Only the browser UI can clear a protection lock;
   agents can read protected sessions but cannot send input or unlock them.
-- **Agent sessions index and handoff:** when a live pane publishes verified
-  coding-agent metadata through `persea-terminal agent mark` (see
-  `contrib/agent-hooks/`), regular session rows show a neutral provider monogram
-  with a state dot and hover tooltip, and the Sessions segmented bar exposes a
-  workspace-grouped **Agents** view with workspace and `Sub-agents` filters plus
-  **Insert ref**, **Copy ref**, and **Copy JSON** handoff actions
-  (`persea:v1:...` references). **Settings → Agent sessions** lets each device
-  toggle the index, choose whether the Dashboard opens directly on **Agents**,
-  include sub-agents by default, and enable or disable individual coding-agent
-  providers (all enabled by default, including custom lowercase slugs).
+- **Agent sessions registry, history, and file refs:** when a live pane
+  publishes verified coding-agent metadata through `persea-terminal agent mark`
+  (see `contrib/agent-hooks/`), the front door tracks each conversation durably
+  in `agent-registry.json` under a short, non-recycled opaque handle (`ag_...`),
+  recording `first_seen_at`, `last_active_at`, `ended_at`, terminal visit
+  history, and workspace membership snapshots across exits and terminal
+  switches. The top-level **Agents** Dashboard section (`Sessions · Agents ·
+  Workspaces · Settings`) provides **Live / Past / All**, workspace, terminal,
+  and `Sub-agents` filters, provider monograms (`AG`, `CC`, `CX`, `CR`, `GB`,
+  `OC`, `PS`), inline editing of per-agent **alias** and **description**,
+  expandable terminal/workspace traceability, safe removal of past records, and
+  on-demand JSON descriptor file materialization (**Insert ref**, **Copy ref**,
+  **Copy JSON**) with crisp short-handle references instead of raw base64 blobs.
+  Expanding a Session card's details on **Sessions** also shows the agents that
+  have run in that terminal and deep-links straight into **Agents**.
+  **Settings → Agent sessions** lets each device toggle the index, choose
+  **Start Dashboard on Agents**, include sub-agents by default, and enable or
+  disable individual coding-agent providers (all enabled by default, including
+  custom lowercase slugs).
 - **API input and Take over:** while an agent is actively writing through the
   Agent API, the session row shows an **API input** pill with a one-click
   **Take over** button (`/api/agent-takeover`) that immediately pauses API

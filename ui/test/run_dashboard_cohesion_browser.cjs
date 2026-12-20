@@ -40,19 +40,17 @@ async function main() {
     const remembered = fixture.state.sessions[0];
     await context.addInitScript(record => localStorage.setItem('persea-terminal.last-session.v1', JSON.stringify(record)), { draftScope: scope(remembered), name: remembered.name, realm: remembered.realm, server: remembered.server, at: Date.now() });
     await page.clock.install({ time: new Date() }); await page.goto(fixture.origin); await ready(page);
-    await check('consistent rows and Recent have explicit matching actions and live metadata', async () => {
-      assert(await page.locator('.unified-dev-launch, .session-legacy, .session-detail-actions').count() === 0, 'Development or legacy entry point remains');
+    await check('consistent rows have explicit matching actions and live metadata without duplicate Recent pane', async () => {
+      assert(await page.locator('.unified-dev-launch, .session-legacy, .session-detail-actions, .dashboard-recent').count() === 0, 'Development, legacy, or duplicate Recent landing pane remains');
       assert(await page.locator('.session-create').count() === 1, 'Creation has duplicate entry forms');
       assert((await page.locator('.server-heading h2').allTextContents()).join(',') === 'local_operator,other_operator', 'Infrastructure labels leaked into single-server user headings');
       const actions = page.locator('.session-open-action');
       for (const action of await actions.all()) { assert(await action.locator('svg').count() === 1 && await action.innerText() === 'Open', 'Open controls differ'); }
-      assert(await page.locator('.dashboard-recent-heading p').innerText() === 'Opened on this device', 'Recent selection is unexplained');
-      assert((await page.locator('.dashboard-recent-rows .session-metadata').innerText()) === (await row('qt1').locator('.session-metadata').innerText()), 'Recent omitted live metadata');
       const before = page.url(), requests = fixture.state.requests.filter(request => request.method !== 'GET').length;
-      await page.locator('.dashboard-recent-rows .session-name').click();
-      assert(page.url() === before && fixture.state.requests.filter(request => request.method !== 'GET').length === requests, 'Passive Recent body performed an action');
+      await row('qt1').locator('.session-name').click();
+      assert(page.url() === before && fixture.state.requests.filter(request => request.method !== 'GET').length === requests, 'Passive row body performed an action');
       assert(await row('qt1').locator('.session-pin').isVisible() && await row('qt1').locator('.session-detail').isHidden(), 'Favorite requires Details');
-      const countAtEnd = await page.locator('.dashboard-list-modes').evaluate(group => { const count = group.querySelector('.dashboard-results').getBoundingClientRect(), lastChip = [...group.querySelectorAll('button')].at(-1).getBoundingClientRect(); return count.left >= lastChip.right && count.right <= group.getBoundingClientRect().right + 1; });
+      const countAtEnd = await page.locator('#dashboard-sessions .dashboard-list-modes').evaluate(group => { const count = group.querySelector('.dashboard-results').getBoundingClientRect(), lastChip = [...group.querySelectorAll('button')].at(-1).getBoundingClientRect(); return count.left >= lastChip.right && count.right <= group.getBoundingClientRect().right + 1; });
       assert(countAtEnd, 'Live count is not at the end of the chip row');
       assert((await page.locator('.dashboard-status').textContent()) === '', 'Unexplained refresh timestamp remains');
     });
@@ -127,19 +125,22 @@ async function main() {
       } finally { await phoneContext.close(); }
       for (const width of [320, 390, 1440]) {
         await page.setViewportSize({ width, height: 900 });
-        const aligned = await page.evaluate(() => { const recent = document.querySelector('.dashboard-recent-rows .session-card'), main = [...document.querySelectorAll('.dashboard-content .session-card')].find(row => row.dataset.sessionScope === recent.dataset.sessionScope); const layout = row => { const box = row.getBoundingClientRect(), action = row.querySelector('.session-open-action').getBoundingClientRect(), name = row.querySelector('.session-title').getBoundingClientRect(); return [action.top - box.top, name.top - box.top, action.height]; }; const a = layout(recent), b = layout(main); return a.every((value, i) => Math.abs(value - b[i]) < 2); });
-        assert(aligned, `Recent action layout differs from the main row at ${width}`);
+        const navFit = await page.locator('.dashboard-navigation').evaluate(nav => [...nav.children].every(el => {
+          const r = el.getBoundingClientRect();
+          return r.height >= 43.9 && r.right <= innerWidth + 1;
+        }) && document.documentElement.scrollWidth <= innerWidth + 1);
+        assert(navFit, `4-tab dashboard navigation overflows at ${width}`);
       }
       await page.setViewportSize({ width: 1280, height: 960 });
       // Keyboard shortcuts: / focuses the session filter, Escape clears it,
       // and Escape closes the New session panel when open.
       await page.locator('h1').click();
       await page.keyboard.press('/');
-      assert(await page.locator('.dashboard-search-input').evaluate(node => node === document.activeElement), 'Pressing / did not focus the session filter');
+      assert(await page.locator('#dashboard-sessions .dashboard-search-input').evaluate(node => node === document.activeElement), 'Pressing / did not focus the session filter');
       await page.keyboard.type('qt10');
-      assert(await page.locator('.dashboard-search-input').inputValue() === 'qt10', 'Filter input did not accept text after / shortcut');
+      assert(await page.locator('#dashboard-sessions .dashboard-search-input').inputValue() === 'qt10', 'Filter input did not accept text after / shortcut');
       await page.keyboard.press('Escape');
-      assert(await page.locator('.dashboard-search-input').inputValue() === '', 'Escape inside session filter did not clear it');
+      assert(await page.locator('#dashboard-sessions .dashboard-search-input').inputValue() === '', 'Escape inside session filter did not clear it');
       await page.getByRole('button', { name: 'New session', exact: true }).click();
       assert(await page.locator('#dashboard-create').isVisible(), 'New session panel did not open');
       await page.keyboard.press('Escape');
@@ -150,10 +151,10 @@ async function main() {
       try {
         await enterPage.route('**/terminal**', route => route.fulfill({ status: 200, contentType: 'text/html', body: '<!doctype html><title>Terminal</title>' }));
         await enterPage.goto(fixture.origin); await ready(enterPage);
-        await enterPage.locator('.dashboard-search-input').fill('qt10');
+        await enterPage.locator('#dashboard-sessions .dashboard-search-input').fill('qt10');
         await Promise.all([
           enterPage.waitForURL(url => url.pathname === '/terminal' && url.hash.includes('name=qt10')),
-          enterPage.locator('.dashboard-search-input').press('Enter'),
+          enterPage.locator('#dashboard-sessions .dashboard-search-input').press('Enter'),
         ]);
       } finally { await enterCtx.close(); }
     });
@@ -167,10 +168,11 @@ async function main() {
         const choice = opening.getByRole('combobox', { name: 'Scrollback rows', exact: true });
         await choice.selectOption('5000');
         for (const action of await opening.locator('a.session-open-action').all()) assert(new URLSearchParams(new URL(await action.getAttribute('href'), fixture.origin).hash.slice(1)).get('history') === '5000', 'An Open action ignored the selected scrollback');
-        await opening.reload(); await ready(opening);
-        await opening.locator('.dashboard-navigation').getByRole('button', { name: 'Settings', exact: true }).click();
+        await opening.reload();
+        await choice.waitFor();
         assert(await choice.inputValue() === '5000', 'Scrollback choice did not persist');
         await opening.locator('.dashboard-navigation').getByRole('button', { name: 'Sessions', exact: true }).click();
+        await ready(opening);
         let adoption;
         await opening.route('**/api/session-adoptions', async route => { adoption = route.request().postDataJSON(); await route.fulfill({ status: 200, contentType: 'application/json', body: '{}' }); });
         await opening.route('**/terminal?**', route => route.fulfill({ status: 200, contentType: 'text/html', body: '<!doctype html><title>Opened</title>' }));

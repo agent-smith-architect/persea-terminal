@@ -1,0 +1,1212 @@
+package frontdoor
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"persea-terminal/internal/broker"
+	"persea-terminal/internal/config"
+	"persea-terminal/internal/proto"
+)
+
+func testRegistryAuthority(realm, server, sessionID string, created int64) proto.Authority {
+	return proto.Authority{
+		Realm:          realm,
+		Server:         server,
+		UID:            uint32(os.Getuid()),
+		SelectorKind:   "socket_name",
+		SelectorValue:  server,
+		BootID:         "boot-test-1",
+		ServerPID:      1234,
+		ServerStart:    5678,
+		SessionID:      sessionID,
+		SessionCreated: created,
+	}
+}
+
+func newTestAgentRegistryStore(t *testing.T) (*agentRegistryStore, string, *time.Time) {
+	t.Helper()
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	aliasPath := filepath.Join(dir, "aliases.json")
+	store, err := openAgentRegistryStore(aliasPath)
+	if err != nil {
+		t.Fatalf("openAgentRegistryStore: %v", err)
+	}
+	t.Cleanup(func() { store.close() })
+	clock := time.Date(2026, 12, 20, 9, 0, 0, 0, time.UTC)
+	store.now = func() time.Time { return clock }
+	return store, filepath.Join(dir, "agent-registry.json"), &clock
+}
+
+func TestAgentRegistryLifecycleABATerminalHopAndZeroIdleWrites(t *testing.T) {
+	store, regPath, clock := newTestAgentRegistryStore(t)
+	uid := uint32(os.Getuid())
+	authA := testRegistryAuthority("local", "default", "$1", 1700000001)
+	authB := testRegistryAuthority("local", "default", "$2", 1700000002)
+	wsEng := []AgentWorkspaceRef{{ID: "ws-eng", Name: "Engineering"}}
+	wsArch := []AgentWorkspaceRef{{ID: "ws-arch", Name: "Architecture"}}
+
+	// 1. Start Agent A (agy -> canonical antigravity) in term-a.
+	sums, _, _, err := store.observeRealm(agentRealmObservation{
+		Realm:           "local",
+		BrokerUID:       uid,
+		Fetch:           realmFetch{started: 1, ended: 2},
+		CompleteServers: map[string]bool{"default": true},
+		Sessions: []agentObservedSession{{
+			Server:        "default",
+			Terminal:      "term-a",
+			TerminalAlias: "Main",
+			Authority:     authA,
+			Agent: &proto.AgentOccupant{
+				Kind:       "agy",
+				ID:         "conv-A",
+				State:      proto.AgentStateWorking,
+				Presence:   proto.AgentPresenceReported,
+				LaunchCWD:  "/tmp/project",
+				Title:      "Task A",
+				ReportedAt: clock.Unix(),
+			},
+			Witness:    &proto.AgentWitness{PaneID: "%1", MarkerGen: "gen-A1", Evidence: proto.AgentWitnessCorroborated},
+			Workspaces: wsEng,
+		}},
+	})
+	if err != nil {
+		t.Fatalf("observe A1: %v", err)
+	}
+	sumA := sums[agentSummaryKey(authA, "antigravity", "conv-A")]
+	if !proto.ValidAgentHandle(sumA.Handle) {
+		t.Fatalf("invalid handle allocated: %q", sumA.Handle)
+	}
+	// New handle allocation MUST already be durably persisted before returning
+	// (P0-3 crash-safe non-recycling).
+	writesAfterInit := store.writeCountForTst
+	if writesAfterInit == 0 {
+		t.Fatalf("expected synchronous durable write on new handle allocation")
+	}
+
+	// 2. 10,000 identical inventory reconciliations MUST produce ZERO disk writes!
+	for i := 0; i < 10000; i++ {
+		c := uint64(3 + i*2)
+		_, _, _, err := store.observeRealm(agentRealmObservation{
+			Realm:           "local",
+			BrokerUID:       uid,
+			Fetch:           realmFetch{started: c, ended: c + 1},
+			CompleteServers: map[string]bool{"default": true},
+			Sessions: []agentObservedSession{{
+				Server:        "default",
+				Terminal:      "term-a",
+				TerminalAlias: "Main",
+				Authority:     authA,
+				Agent: &proto.AgentOccupant{
+					Kind:       "antigravity",
+					ID:         "conv-A",
+					State:      proto.AgentStateWorking,
+					Presence:   proto.AgentPresenceReported,
+					LaunchCWD:  "/tmp/project",
+					Title:      "Task A",
+					ReportedAt: clock.Unix(),
+				},
+				Witness:    &proto.AgentWitness{PaneID: "%1", MarkerGen: "gen-A1", Evidence: proto.AgentWitnessCorroborated},
+				Workspaces: wsEng,
+			}},
+		})
+		if err != nil {
+			t.Fatalf("identical observe %d: %v", i, err)
+		}
+		if err := store.flushIfDue(false); err != nil {
+			t.Fatalf("flush %d: %v", i, err)
+		}
+	}
+	if store.writeCountForTst != writesAfterInit {
+		t.Fatalf("expected 0 writes on 10,000 identical reconciliations, got %d", store.writeCountForTst-writesAfterInit)
+	}
+
+	// 3. Operator annotates Agent A (alias + description) synchronously.
+	aliasVal := "Registry Architect"
+	descVal := "Builds durable agent history"
+	rev1 := uint64(1)
+	annotated, err := store.annotate(sumA.Handle, &rev1, nil, &aliasVal, &descVal)
+	if err != nil {
+		t.Fatalf("annotate A: %v", err)
+	}
+	if annotated.Revision != 2 || annotated.Alias != aliasVal || annotated.Description != descVal {
+		t.Fatalf("unexpected annotated record: %+v", annotated)
+	}
+	// Activity tick must NOT bump annotation Revision.
+	*clock = clock.Add(2 * time.Minute)
+	_, _, _, err = store.observeRealm(agentRealmObservation{
+		Realm:           "local",
+		BrokerUID:       uid,
+		Fetch:           realmFetch{started: 30000, ended: 30001},
+		CompleteServers: map[string]bool{"default": true},
+		Sessions: []agentObservedSession{{
+			Server:        "default",
+			Terminal:      "term-a",
+			TerminalAlias: "Main",
+			Authority:     authA,
+			Agent: &proto.AgentOccupant{
+				Kind:       "antigravity",
+				ID:         "conv-A",
+				State:      proto.AgentStateWorking,
+				Presence:   proto.AgentPresenceReported,
+				ReportedAt: clock.Unix(),
+			},
+			Witness:    &proto.AgentWitness{PaneID: "%1", MarkerGen: "gen-A1", Evidence: proto.AgentWitnessCorroborated},
+			Workspaces: wsEng,
+		}},
+	})
+	if err != nil {
+		t.Fatalf("activity observe: %v", err)
+	}
+	recCheck, _, _ := store.get(sumA.Handle)
+	if recCheck.Revision != 2 {
+		t.Fatalf("activity tick mutated annotation revision: got %d want 2", recCheck.Revision)
+	}
+	// Stale revision conflict returns current record cleanly.
+	otherAlias := "Stale edit"
+	conflictRec, err := store.annotate(sumA.Handle, &rev1, nil, &otherAlias, nil)
+	if err != errAgentRegistryConflict || conflictRec.Revision != 2 || conflictRec.Alias != aliasVal {
+		t.Fatalf("expected conflict with latest record, got err=%v rec=%+v", err, conflictRec)
+	}
+
+	// 4. Agent B replaces Agent A in term-a -> A closes immediately ("replaced"), B opens new handle.
+	*clock = clock.Add(1 * time.Minute)
+	sumsB, _, _, err := store.observeRealm(agentRealmObservation{
+		Realm:           "local",
+		BrokerUID:       uid,
+		Fetch:           realmFetch{started: 30002, ended: 30003},
+		CompleteServers: map[string]bool{"default": true},
+		Sessions: []agentObservedSession{{
+			Server:        "default",
+			Terminal:      "term-a",
+			TerminalAlias: "Main",
+			Authority:     authA,
+			Agent: &proto.AgentOccupant{
+				Kind:       "claude",
+				ID:         "conv-B",
+				State:      proto.AgentStateWorking,
+				Presence:   proto.AgentPresenceReported,
+				ReportedAt: clock.Unix(),
+			},
+			Witness:    &proto.AgentWitness{PaneID: "%1", MarkerGen: "gen-B1", Evidence: proto.AgentWitnessCorroborated},
+			Workspaces: wsEng,
+		}},
+	})
+	if err != nil {
+		t.Fatalf("observe B: %v", err)
+	}
+	sumB := sumsB[agentSummaryKey(authA, "claude", "conv-B")]
+	if sumB.Handle == "" || sumB.Handle == sumA.Handle {
+		t.Fatalf("expected distinct handle for B, got %q vs A %q", sumB.Handle, sumA.Handle)
+	}
+	recA, _, _ := store.get(sumA.Handle)
+	if recA.Status != "ended" || recA.EndedAt == nil || recA.Visits[0].EndReason != "replaced" {
+		t.Fatalf("expected A ended(replaced), got status=%s visit=%+v", recA.Status, recA.Visits)
+	}
+
+	// 5. Agent B disappears -> first observation starts grace window, stays live; >=5s later closes!
+	*clock = clock.Add(10 * time.Second)
+	_, _, _, _ = store.observeRealm(agentRealmObservation{
+		Realm:           "local",
+		BrokerUID:       uid,
+		Fetch:           realmFetch{started: 30004, ended: 30005},
+		CompleteServers: map[string]bool{"default": true},
+		Sessions: []agentObservedSession{{
+			Server: "default", Terminal: "term-a", Authority: authA,
+			Witness: &proto.AgentWitness{PaneID: "%1", Evidence: proto.AgentWitnessAbsent},
+		}},
+	})
+	recB, _, _ := store.get(sumB.Handle)
+	if recB.Status != "live" || !recB.Unverified {
+		t.Fatalf("expected B live+unverified during disappearance grace, got status=%s unverified=%v", recB.Status, recB.Unverified)
+	}
+	// Incomplete server observation must NOT close B either.
+	*clock = clock.Add(10 * time.Second)
+	_, _, _, _ = store.observeRealm(agentRealmObservation{
+		Realm:           "local",
+		BrokerUID:       uid,
+		Fetch:           realmFetch{started: 30006, ended: 30007},
+		CompleteServers: map[string]bool{}, // incomplete / truncated
+		Sessions:        nil,
+	})
+	recB, _, _ = store.get(sumB.Handle)
+	if recB.Status != "live" {
+		t.Fatalf("incomplete server closed B prematurely")
+	}
+	// Complete second observation past grace closes B.
+	_, _, _, _ = store.observeRealm(agentRealmObservation{
+		Realm:           "local",
+		BrokerUID:       uid,
+		Fetch:           realmFetch{started: 30008, ended: 30009},
+		CompleteServers: map[string]bool{"default": true},
+		Sessions: []agentObservedSession{{
+			Server: "default", Terminal: "term-a", Authority: authA,
+			Witness: &proto.AgentWitness{PaneID: "%1", Evidence: proto.AgentWitnessAbsent},
+		}},
+	})
+	recB, _, _ = store.get(sumB.Handle)
+	if recB.Status != "ended" || recB.EndedAt == nil {
+		t.Fatalf("expected B ended after grace window, got %+v", recB)
+	}
+
+	// 6. Agent A re-enters in a DIFFERENT terminal term-b (workspace Architecture):
+	// must keep SAME handle, alias, description, first_seen_at, and append Visit 2!
+	*clock = clock.Add(5 * time.Minute)
+	_, _, _, err = store.observeRealm(agentRealmObservation{
+		Realm:           "local",
+		BrokerUID:       uid,
+		Fetch:           realmFetch{started: 30010, ended: 30011},
+		CompleteServers: map[string]bool{"default": true},
+		Sessions: []agentObservedSession{{
+			Server:        "default",
+			Terminal:      "term-b",
+			TerminalAlias: "Review",
+			Authority:     authB,
+			Agent: &proto.AgentOccupant{
+				Kind:       "antigravity",
+				ID:         "conv-A",
+				State:      proto.AgentStateAttention,
+				Presence:   proto.AgentPresenceReported,
+				ReportedAt: clock.Unix(),
+			},
+			Witness:    &proto.AgentWitness{PaneID: "%9", MarkerGen: "gen-A2", Evidence: proto.AgentWitnessCorroborated},
+			Workspaces: wsArch,
+		}},
+	})
+	if err != nil {
+		t.Fatalf("re-enter A in term-b: %v", err)
+	}
+	recA, _, _ = store.get(sumA.Handle)
+	if recA.Status != "live" || recA.EndedAt != nil || recA.VisitCount != 2 || len(recA.Visits) != 2 {
+		t.Fatalf("expected A resumed live with 2 visits, got %+v", recA)
+	}
+	if recA.Alias != aliasVal || recA.Description != descVal {
+		t.Fatalf("re-entry lost alias/description: %+v", recA)
+	}
+	if recA.Visits[0].Terminal != "term-a" || recA.Visits[1].Terminal != "term-b" {
+		t.Fatalf("unexpected visit terminals: %+v", recA.Visits)
+	}
+
+	// 7. Delete refuses live A, deletes ended B, never recycles B's handle!
+	if err := store.deletePast(sumA.Handle, nil, nil); err != errAgentRegistryLive {
+		t.Fatalf("expected errAgentRegistryLive deleting live A, got %v", err)
+	}
+	if err := store.deletePast(sumB.Handle, nil, nil); err != nil {
+		t.Fatalf("delete past B failed: %v", err)
+	}
+	if _, found, _ := store.get(sumB.Handle); found {
+		t.Fatalf("deleted B still present")
+	}
+
+	// Workspace rename containing Unicode format char (Cf, U+200B) merged into
+	// an existing visit MUST be sanitized so persist + reload never fails closed (P0-2)!
+	_, _, _, _ = store.observeRealm(agentRealmObservation{
+		Realm:           "local",
+		BrokerUID:       uid,
+		Fetch:           realmFetch{started: 30012, ended: 30013},
+		CompleteServers: map[string]bool{"default": true},
+		Sessions: []agentObservedSession{{
+			Server:        "default",
+			Terminal:      "term-b",
+			TerminalAlias: "Review",
+			Authority:     authB,
+			Agent: &proto.AgentOccupant{
+				Kind:       "antigravity",
+				ID:         "conv-A",
+				State:      proto.AgentStateAttention,
+				Presence:   proto.AgentPresenceReported,
+				ReportedAt: clock.Unix(),
+			},
+			Witness:    &proto.AgentWitness{PaneID: "%9", MarkerGen: "gen-A2", Evidence: proto.AgentWitnessCorroborated},
+			Workspaces: []AgentWorkspaceRef{{ID: "ws-arch", Name: "Arch\u200bRenamed"}},
+		}},
+	})
+
+	// 8. Persistence across reload: previously live A starts Unverified until
+	// a complete observation confirms it. Incomplete evidence must KEEP it
+	// Unverified (P1-1)!
+	if err := store.flushIfDue(true); err != nil {
+		t.Fatalf("final flush: %v", err)
+	}
+	reloaded, err := openAgentRegistryStore(filepath.Join(filepath.Dir(regPath), "aliases.json"))
+	if err != nil {
+		t.Fatalf("reload store: %v", err)
+	}
+	defer reloaded.close()
+	reA, found, err := reloaded.get(sumA.Handle)
+	if err != nil || !found || !reA.Unverified || reA.Alias != aliasVal {
+		t.Fatalf("unexpected reloaded A: found=%v err=%v rec=%+v", found, err, reA)
+	}
+	// Incomplete inventory must NOT clear Unverified!
+	_, _, _, _ = reloaded.observeRealm(agentRealmObservation{
+		Realm:           "local",
+		BrokerUID:       uid,
+		Fetch:           realmFetch{started: 1, ended: 2},
+		CompleteServers: map[string]bool{},
+		Sessions:        nil,
+	})
+	reA, _, _ = reloaded.get(sumA.Handle)
+	if !reA.Unverified {
+		t.Fatalf("incomplete inventory cleared Unverified flag prematurely")
+	}
+}
+
+func TestAgentRegistryCrashSafeHandlesAndLoadValidation(t *testing.T) {
+	store, regPath, clock := newTestAgentRegistryStore(t)
+	uid := uint32(os.Getuid())
+	authA := testRegistryAuthority("local", "default", "$1", 1700000001)
+	authB := testRegistryAuthority("local", "default", "$2", 1700000002)
+
+	// Allocate handle A WITHOUT calling flushIfDue — simulate immediate crash!
+	sumsA, _, _, err := store.observeRealm(agentRealmObservation{
+		Realm:           "local",
+		BrokerUID:       uid,
+		Fetch:           realmFetch{started: 1, ended: 2},
+		CompleteServers: map[string]bool{"default": true},
+		Sessions: []agentObservedSession{{
+			Server: "default", Terminal: "term-a", Authority: authA,
+			Agent:   &proto.AgentOccupant{Kind: "claude", ID: "crash-A", State: proto.AgentStateWorking, Presence: proto.AgentPresenceReported, ReportedAt: clock.Unix()},
+			Witness: &proto.AgentWitness{PaneID: "%1", MarkerGen: "gen-crash-a", Evidence: proto.AgentWitnessCorroborated},
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	handleA := sumsA[agentSummaryKey(authA, "claude", "crash-A")].Handle
+
+	// Re-open store directly from disk (simulating SIGKILL before delayed flush).
+	aliasPath := filepath.Join(filepath.Dir(regPath), "aliases.json")
+	restarted, err := openAgentRegistryStore(aliasPath)
+	if err != nil {
+		t.Fatalf("reopen after crash: %v", err)
+	}
+	defer restarted.close()
+	restarted.now = func() time.Time { return *clock }
+
+	// Allocate handle B on restarted store -> MUST get a distinct handle, NEVER recycle handleA!
+	sumsB, _, _, err := restarted.observeRealm(agentRealmObservation{
+		Realm:           "local",
+		BrokerUID:       uid,
+		Fetch:           realmFetch{started: 1, ended: 2},
+		CompleteServers: map[string]bool{"default": true},
+		Sessions: []agentObservedSession{{
+			Server: "default", Terminal: "term-b", Authority: authB,
+			Agent:   &proto.AgentOccupant{Kind: "codex", ID: "crash-B", State: proto.AgentStateWorking, Presence: proto.AgentPresenceReported, ReportedAt: clock.Unix()},
+			Witness: &proto.AgentWitness{PaneID: "%2", MarkerGen: "gen-crash-b", Evidence: proto.AgentWitnessCorroborated},
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	handleB := sumsB[agentSummaryKey(authB, "codex", "crash-B")].Handle
+	if handleB == "" || handleB == handleA {
+		t.Fatalf("handle recycled across restart: A=%q B=%q", handleA, handleB)
+	}
+
+	// Corrupt next_handle to <= max allocated sequence -> MUST fail closed on load!
+	raw, err := os.ReadFile(regPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wire agentRegistryFile
+	if err := json.Unmarshal(raw, &wire); err != nil {
+		t.Fatal(err)
+	}
+	wire.NextHandle = 1
+	corrupt, _ := json.Marshal(wire)
+	if err := os.WriteFile(regPath, corrupt, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := openAgentRegistryStore(aliasPath); err == nil {
+		t.Fatalf("expected corrupted next_handle counter behind allocated handles to fail closed")
+	}
+
+	// Corrupt namespace mismatch on an item handle -> MUST fail closed on load!
+	wire.NextHandle = 100
+	wire.Namespace = "zzz"
+	if strings.HasPrefix(wire.Items[0].Handle, "ag_zzz") {
+		wire.Namespace = "aaa"
+	}
+	corruptNS, _ := json.Marshal(wire)
+	if err := os.WriteFile(regPath, corruptNS, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := openAgentRegistryStore(aliasPath); err == nil {
+		t.Fatalf("expected foreign-namespace handle to fail closed")
+	}
+}
+
+func TestAgentRegistryByteBudgetTrimAndEviction(t *testing.T) {
+	store, _, clock := newTestAgentRegistryStore(t)
+	uid := uint32(os.Getuid())
+	// Tight byte cap forces deterministic trimming & eviction well before 2,048 records.
+	store.maxBytes = 4096
+
+	for i := 0; i < 12; i++ {
+		*clock = clock.Add(10 * time.Second)
+		auth := testRegistryAuthority("local", "default", fmt.Sprintf("$%d", i+1), 1700000100+int64(i))
+		id := fmt.Sprintf("ended-conv-%02d", i)
+		c := uint64(i*4 + 1)
+		_, _, _, _ = store.observeRealm(agentRealmObservation{
+			Realm:           "local",
+			BrokerUID:       uid,
+			Fetch:           realmFetch{started: c, ended: c + 1},
+			CompleteServers: map[string]bool{"default": true},
+			Sessions: []agentObservedSession{{
+				Server: "default", Terminal: fmt.Sprintf("term-%d", i), Authority: auth,
+				Agent: &proto.AgentOccupant{
+					Kind: "claude", ID: id, State: proto.AgentStateWorking,
+					Presence: proto.AgentPresenceReported, LaunchCWD: "/tmp/very/long/project/path/for/budget/test",
+					ReportedAt: clock.Unix(),
+				},
+				Witness: &proto.AgentWitness{PaneID: "%1", MarkerGen: fmt.Sprintf("gen-%d", i), Evidence: proto.AgentWitnessCorroborated},
+			}},
+		})
+		// End via cleared hint immediately so records are ended & evictable.
+		*clock = clock.Add(1 * time.Second)
+		_, _, _, _ = store.observeRealm(agentRealmObservation{
+			Realm:           "local",
+			BrokerUID:       uid,
+			Fetch:           realmFetch{started: c + 2, ended: c + 3},
+			CompleteServers: map[string]bool{"default": true},
+			ClearedHint:     &agentClearedHint{Server: "default", SessionID: auth.SessionID, PaneID: "%1", MarkerGen: fmt.Sprintf("gen-%d", i)},
+		})
+		if err := store.flushIfDue(true); err != nil {
+			t.Fatalf("byte-budget flush failed at record %d: %v", i, err)
+		}
+	}
+	if store.persistDegraded {
+		t.Fatalf("expected deterministic eviction to keep store healthy under byte budget")
+	}
+
+	// Transactional rollback test (P0-2 & P0-3): when a two-terminal new
+	// allocation fails persistence (tight budget with protected live records),
+	// EVERY summary for the rejected handle is removed AND previously committed
+	// records/visits remain 100% intact!
+	store2, _, clock2 := newTestAgentRegistryStore(t)
+	authKeep := testRegistryAuthority("local", "default", "$50", 1700000050)
+	sumsKeep, _, _, _ := store2.observeRealm(agentRealmObservation{
+		Realm: "local", BrokerUID: uid, Fetch: realmFetch{started: 1, ended: 2},
+		CompleteServers: map[string]bool{"default": true},
+		Sessions: []agentObservedSession{{
+			Server: "default", Terminal: "term-keep", Authority: authKeep,
+			Agent:   &proto.AgentOccupant{Kind: "claude", ID: "keep-1", State: proto.AgentStateWorking, Presence: proto.AgentPresenceReported, ReportedAt: clock2.Unix()},
+			Witness: &proto.AgentWitness{PaneID: "%50", MarkerGen: "gen-k1", Evidence: proto.AgentWitnessCorroborated},
+		}},
+	})
+	keepHandle := sumsKeep[agentSummaryKey(authKeep, "claude", "keep-1")].Handle
+	// Also add an ended unannotated record so we verify transactional rollback
+	// does NOT permanently evict it when a subsequent allocation fails!
+	authEnd := testRegistryAuthority("local", "default", "$51", 1700000051)
+	sumsEnd, _, _, _ := store2.observeRealm(agentRealmObservation{
+		Realm: "local", BrokerUID: uid, Fetch: realmFetch{started: 3, ended: 4},
+		CompleteServers: map[string]bool{"default": true},
+		Sessions: []agentObservedSession{
+			{
+				Server: "default", Terminal: "term-keep", Authority: authKeep,
+				Agent:   &proto.AgentOccupant{Kind: "claude", ID: "keep-1", State: proto.AgentStateWorking, Presence: proto.AgentPresenceReported, ReportedAt: clock2.Unix()},
+				Witness: &proto.AgentWitness{PaneID: "%50", MarkerGen: "gen-k1", Evidence: proto.AgentWitnessCorroborated},
+			},
+			{
+				Server: "default", Terminal: "term-end", Authority: authEnd,
+				Agent:   &proto.AgentOccupant{Kind: "codex", ID: "end-1", State: proto.AgentStateWorking, Presence: proto.AgentPresenceReported, ReportedAt: clock2.Unix()},
+				Witness: &proto.AgentWitness{PaneID: "%51", MarkerGen: "gen-e1", Evidence: proto.AgentWitnessCorroborated},
+			},
+		},
+	})
+	endHandle := sumsEnd[agentSummaryKey(authEnd, "codex", "end-1")].Handle
+	_, _, _, _ = store2.observeRealm(agentRealmObservation{
+		Realm: "local", BrokerUID: uid, Fetch: realmFetch{started: 5, ended: 6},
+		CompleteServers: map[string]bool{"default": true},
+		Sessions: []agentObservedSession{{
+			Server: "default", Terminal: "term-keep", Authority: authKeep,
+			Agent:   &proto.AgentOccupant{Kind: "claude", ID: "keep-1", State: proto.AgentStateWorking, Presence: proto.AgentPresenceReported, ReportedAt: clock2.Unix()},
+			Witness: &proto.AgentWitness{PaneID: "%50", MarkerGen: "gen-k1", Evidence: proto.AgentWitnessCorroborated},
+		}},
+		ClearedHint: &agentClearedHint{Server: "default", SessionID: authEnd.SessionID, PaneID: "%51", MarkerGen: "gen-e1"},
+	})
+	_ = store2.flushIfDue(true)
+	// Shrink byte limit below even 1 live record so the next two-terminal
+	// allocation MUST fail persistence after trying to evict endHandle on the candidate!
+	store2.maxBytes = 100
+	authNew1 := testRegistryAuthority("local", "default", "$52", 1700000052)
+	authNew2 := testRegistryAuthority("local", "default", "$53", 1700000053)
+	sumsFail, _, _, _ := store2.observeRealm(agentRealmObservation{
+		Realm: "local", BrokerUID: uid, Fetch: realmFetch{started: 7, ended: 8},
+		CompleteServers: map[string]bool{"default": true},
+		Sessions: []agentObservedSession{
+			{
+				Server: "default", Terminal: "term-keep", Authority: authKeep,
+				Agent:   &proto.AgentOccupant{Kind: "claude", ID: "keep-1", State: proto.AgentStateWorking, Presence: proto.AgentPresenceReported, ReportedAt: clock2.Unix()},
+				Witness: &proto.AgentWitness{PaneID: "%50", MarkerGen: "gen-k1", Evidence: proto.AgentWitnessCorroborated},
+			},
+			{
+				Server: "default", Terminal: "term-n1", Authority: authNew1,
+				Agent:   &proto.AgentOccupant{Kind: "antigravity", ID: "fail-two", State: proto.AgentStateWorking, Presence: proto.AgentPresenceReported, ReportedAt: clock2.Unix()},
+				Witness: &proto.AgentWitness{PaneID: "%52", MarkerGen: "gen-n1", Evidence: proto.AgentWitnessCorroborated},
+			},
+			{
+				Server: "default", Terminal: "term-n2", Authority: authNew2,
+				Agent:   &proto.AgentOccupant{Kind: "antigravity", ID: "fail-two", State: proto.AgentStateWorking, Presence: proto.AgentPresenceReported, ReportedAt: clock2.Unix()},
+				Witness: &proto.AgentWitness{PaneID: "%53", MarkerGen: "gen-n2", Evidence: proto.AgentWitnessCorroborated},
+			},
+		},
+	})
+	if _, leaked1 := sumsFail[agentSummaryKey(authNew1, "antigravity", "fail-two")]; leaked1 {
+		t.Fatalf("failed allocation leaked handle on first terminal summary")
+	}
+	if _, leaked2 := sumsFail[agentSummaryKey(authNew2, "antigravity", "fail-two")]; leaked2 {
+		t.Fatalf("failed allocation leaked handle on second terminal summary")
+	}
+	if _, okKeep, _ := store2.get(keepHandle); !okKeep {
+		t.Fatalf("previously committed live record lost after failed persist")
+	}
+	if _, okEnd, _ := store2.get(endHandle); !okEnd {
+		t.Fatalf("transactional rollback lost previously committed ended record after failed persist")
+	}
+	// P1-3: failed allocation against a full/tight registry MUST NOT leave
+	// dirtyLifecycle=true to cause repeated flushes of unchanged surviving records.
+	if store2.dirtyLifecycle {
+		t.Fatalf("rejected allocation left dirtyLifecycle=true")
+	}
+}
+
+func TestAgentRegistryMultiVisitZeroWritesOverlapFenceAndPaneSwitch(t *testing.T) {
+	store, _, clock := newTestAgentRegistryStore(t)
+	uid := uint32(os.Getuid())
+	auth1 := testRegistryAuthority("local", "default", "$10", 1700000010)
+	auth2 := testRegistryAuthority("local", "default", "$11", 1700000011)
+
+	// 1. Same conversation live in TWO terminals with differing titles & launch CWDs!
+	obsTwo := func(started, ended uint64) agentRealmObservation {
+		return agentRealmObservation{
+			Realm:           "local",
+			BrokerUID:       uid,
+			Fetch:           realmFetch{started: started, ended: ended},
+			CompleteServers: map[string]bool{"default": true},
+			Sessions: []agentObservedSession{
+				{
+					Server: "default", Terminal: "term-a", Authority: auth1,
+					Agent:   &proto.AgentOccupant{Kind: "codex", ID: "shared-conv", State: proto.AgentStateWorking, Presence: proto.AgentPresenceReported, LaunchCWD: "/tmp/dir-a", Title: "Title A", ReportedAt: clock.Unix()},
+					Witness: &proto.AgentWitness{PaneID: "%1", MarkerGen: "gen-1", Evidence: proto.AgentWitnessCorroborated},
+				},
+				{
+					Server: "default", Terminal: "term-b", Authority: auth2,
+					Agent:   &proto.AgentOccupant{Kind: "codex", ID: "shared-conv", State: proto.AgentStateWorking, Presence: proto.AgentPresenceReported, LaunchCWD: "/tmp/dir-b", Title: "Title B", ReportedAt: clock.Unix()},
+					Witness: &proto.AgentWitness{PaneID: "%2", MarkerGen: "gen-2", Evidence: proto.AgentWitnessCorroborated},
+				},
+			},
+		}
+	}
+	sums, _, _, err := store.observeRealm(obsTwo(10, 11))
+	if err != nil {
+		t.Fatal(err)
+	}
+	handle := sums[agentSummaryKey(auth1, "codex", "shared-conv")].Handle
+	_ = store.flushIfDue(true)
+	writesBefore := store.writeCountForTst
+
+	// 2,000 identical multi-visit inventories MUST produce ZERO disk writes (P1-5)!
+	for i := 0; i < 2000; i++ {
+		c := uint64(12 + i*2)
+		_, _, _, err := store.observeRealm(obsTwo(c, c+1))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := store.flushIfDue(false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if store.writeCountForTst != writesBefore {
+		t.Fatalf("multi-visit identical inventories caused %d spurious writes", store.writeCountForTst-writesBefore)
+	}
+
+	// 2. Overlapping stale fetch (started BEFORE last ended) MUST be rejected with accepted=false (P1-2)!
+	_, _, acceptedStale, _ := store.observeRealm(agentRealmObservation{
+		Realm:           "local",
+		BrokerUID:       uid,
+		Fetch:           realmFetch{started: 100, ended: 999999}, // started before lastEnded!
+		CompleteServers: map[string]bool{"default": true},
+		Sessions:        nil,
+	})
+	if acceptedStale {
+		t.Fatalf("expected overlapping stale fetch to report accepted=false")
+	}
+	rec, _, _ := store.get(handle)
+	if rec.Status != "live" || len(store.missingSince[handle]) != 0 {
+		t.Fatalf("overlapping stale fetch mutated registry state: %+v missing=%v", rec, store.missingSince[handle])
+	}
+
+	// 3. Active-pane switch in auth1 (%1 -> %99) MUST treat visit on %1 as unresolved,
+	// return it in unresolvedPanes, and NEVER falsely end it past 5s grace (P1-3)!
+	*clock = clock.Add(30 * time.Second)
+	_, unresolved, _, _ := store.observeRealm(agentRealmObservation{
+		Realm:           "local",
+		BrokerUID:       uid,
+		Fetch:           realmFetch{started: 50000, ended: 50001},
+		CompleteServers: map[string]bool{"default": true},
+		Sessions: []agentObservedSession{
+			{
+				Server: "default", Terminal: "term-a", Authority: auth1,
+				Witness: &proto.AgentWitness{PaneID: "%99", Evidence: proto.AgentWitnessAbsent}, // active pane changed!
+			},
+			{
+				Server: "default", Terminal: "term-b", Authority: auth2,
+				Witness: &proto.AgentWitness{PaneID: "%2", Evidence: proto.AgentWitnessAbsent},
+			},
+		},
+	})
+	if len(unresolved) != 1 || unresolved[0].PaneID != "%1" || unresolved[0].Handle != handle {
+		t.Fatalf("expected 1 unresolved pane-switch check for %%1, got %+v", unresolved)
+	}
+	// Repeat 10s later -> visit on %1 MUST STILL stay open, while visit on %2 closes!
+	*clock = clock.Add(10 * time.Second)
+	_, unresolved2, _, _ := store.observeRealm(agentRealmObservation{
+		Realm:           "local",
+		BrokerUID:       uid,
+		Fetch:           realmFetch{started: 50002, ended: 50003},
+		CompleteServers: map[string]bool{"default": true},
+		Sessions: []agentObservedSession{
+			{
+				Server: "default", Terminal: "term-a", Authority: auth1,
+				Witness: &proto.AgentWitness{PaneID: "%99", Evidence: proto.AgentWitnessAbsent},
+			},
+			{
+				Server: "default", Terminal: "term-b", Authority: auth2,
+				Witness: &proto.AgentWitness{PaneID: "%2", Evidence: proto.AgentWitnessAbsent},
+			},
+		},
+	})
+	rec, _, _ = store.get(handle)
+	if rec.Status != "live" || rec.Visits[0].EndedAt != nil || rec.Visits[1].EndedAt == nil {
+		t.Fatalf("pane-switch visit %%1 was falsely closed or %%2 did not close: status=%s visits=%+v", rec.Status, rec.Visits)
+	}
+	// Stale probe from older fetch clock (50001 < 50003) MUST NOT close the visit (P1-4)!
+	store.reconcilePaneProbe(unresolved[0], proto.AgentWitnessAbsent)
+	rec, _, _ = store.get(handle)
+	if rec.Status != "live" || rec.Visits[0].EndedAt != nil {
+		t.Fatalf("stale pane probe closed visit %+v", rec)
+	}
+	// Current-clock (50003) targeted pane probe reporting absent closes %1 cleanly.
+	if len(unresolved2) != 1 {
+		t.Fatalf("expected 1 current unresolved pane, got %+v", unresolved2)
+	}
+	store.reconcilePaneProbe(unresolved2[0], proto.AgentWitnessAbsent)
+	rec, _, _ = store.get(handle)
+	if rec.Status != "ended" || rec.Visits[0].EndedAt == nil {
+		t.Fatalf("reconcilePaneProbe(absent) did not end visit: %+v", rec)
+	}
+
+	// 4. 33 simultaneous open visits MUST NOT evict open visits (P1-5)!
+	var sess33 []agentObservedSession
+	for i := 0; i < 33; i++ {
+		a := testRegistryAuthority("local", "default", fmt.Sprintf("$%d", 200+i), 1700000200+int64(i))
+		sess33 = append(sess33, agentObservedSession{
+			Server: "default", Terminal: fmt.Sprintf("t-%d", i), Authority: a,
+			Agent:   &proto.AgentOccupant{Kind: "claude", ID: "flood-33", State: proto.AgentStateWorking, Presence: proto.AgentPresenceReported, ReportedAt: clock.Unix()},
+			Witness: &proto.AgentWitness{PaneID: fmt.Sprintf("%%%d", 10+i), MarkerGen: fmt.Sprintf("g-%d", i), Evidence: proto.AgentWitnessCorroborated},
+		})
+	}
+	sums33, _, _, _ := store.observeRealm(agentRealmObservation{
+		Realm: "local", BrokerUID: uid, Fetch: realmFetch{started: 60000, ended: 60001},
+		CompleteServers: map[string]bool{"default": true}, Sessions: sess33,
+	})
+	h33 := sums33[agentSummaryKey(sess33[0].Authority, "claude", "flood-33")].Handle
+	rec33, _, _ := store.get(h33)
+	if len(rec33.Visits) != agentRegistryMaxVisits || rec33.VisitCount != agentRegistryMaxVisits || !rec33.HistoryTruncated {
+		t.Fatalf("expected 32 retained open visits with HistoryTruncated, got len=%d count=%d trunc=%v", len(rec33.Visits), rec33.VisitCount, rec33.HistoryTruncated)
+	}
+}
+
+func TestAgentRegistryCorruptionFailsClosed(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	regPath := filepath.Join(dir, "agent-registry.json")
+	if err := os.WriteFile(regPath, []byte("{corrupt json"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := openAgentRegistryStore(filepath.Join(dir, "aliases.json")); err == nil {
+		t.Fatalf("expected corrupted agent-registry.json to fail closed")
+	}
+	raw, err := os.ReadFile(regPath)
+	if err != nil || string(raw) != "{corrupt json" {
+		t.Fatalf("corrupted file was modified: %q err=%v", string(raw), err)
+	}
+}
+
+func TestAgentRegistryPeerUIDAuthorizationMatrix(t *testing.T) {
+	stateDir := t.TempDir()
+	if err := os.Chmod(stateDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	ownUID := uint32(os.Getuid())
+	otherUID := ownUID + 1
+	cfg := config.Front{
+		Ingress: config.Ingress{CanonicalHost: "localhost:43210"},
+		Realms: []config.Realm{
+			{Name: "own", Socket: filepath.Join(stateDir, "own.sock"), BrokerUID: ownUID, BrokerUIDConfigured: true},
+			{Name: "other", Socket: filepath.Join(stateDir, "other.sock"), BrokerUID: otherUID, BrokerUIDConfigured: true},
+		},
+		AliasStorePath:     filepath.Join(stateDir, "aliases.json"),
+		WorkspaceStorePath: filepath.Join(stateDir, "workspaces.json"),
+		HandleTTLSeconds:   60,
+		HandleCapacity:     64,
+	}
+	srv := newServer(cfg, ".", "localhost:43210")
+	t.Cleanup(func() { srv.agentRegistry.close() })
+
+	// Seed a workflow referencing the foreign realm so we verify workflow
+	// listing, overview, update, and delete enforce peer-UID boundaries (P0-1).
+	foreignWF, err := srv.workspaces.createWithMeta("Foreign WS", "", nil, WorkspaceNode{
+		Kind:      "leaf",
+		OnMissing: "offer",
+		Session:   &WorkspaceSession{Realm: "other", Server: "default", Name: "secret-term"},
+	})
+	if err != nil {
+		t.Fatalf("seed foreign workspace: %v", err)
+	}
+
+	otherAuth := testRegistryAuthority("other", "default", "$9", 1700000009)
+	otherAuth.UID = otherUID
+	sums, _, _, _ := srv.agentRegistry.observeRealm(agentRealmObservation{
+		Realm: "other", BrokerUID: otherUID, Fetch: realmFetch{started: 1, ended: 2},
+		CompleteServers: map[string]bool{"default": true},
+		Sessions: []agentObservedSession{{
+			Server: "default", Terminal: "secret-term", Authority: otherAuth,
+			Agent:   &proto.AgentOccupant{Kind: "claude", ID: "secret-conv", State: proto.AgentStateWorking, Presence: proto.AgentPresenceReported, ReportedAt: time.Now().Unix()},
+			Witness: &proto.AgentWitness{PaneID: "%9", MarkerGen: "gen-sec", Evidence: proto.AgentWitnessCorroborated},
+		}},
+	})
+	otherHandle := sums[agentSummaryKey(otherAuth, "claude", "secret-conv")].Handle
+	legacyOtherRef, _ := proto.EncodeAgentSessionRef(proto.AgentSessionRef{Version: 1, Authority: otherAuth, Name: "secret-term"})
+
+	sockHandler := srv.agentSocketHandler()
+	doAsOwnPeer := func(method, target string, body string) *httptest.ResponseRecorder {
+		var rdr io.Reader
+		if body != "" {
+			rdr = strings.NewReader(body)
+		}
+		req := httptest.NewRequest(method, "http://localhost"+target, rdr)
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		req = req.WithContext(context.WithValue(req.Context(), agentPeerKey{}, agentPeerIdentity{uid: ownUID}))
+		rec := httptest.NewRecorder()
+		sockHandler.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 1. Overview must NOT include "other" realm at all.
+	ov := doAsOwnPeer(http.MethodGet, "/api/agent/v1/overview", "")
+	if ov.Code != http.StatusOK || strings.Contains(ov.Body.String(), `"other"`) {
+		t.Fatalf("peer UID saw foreign realm in overview: %d %s", ov.Code, ov.Body.String())
+	}
+	// 2. agent-sessions list must NOT return otherHandle.
+	ls := doAsOwnPeer(http.MethodGet, "/api/agent/v1/agent-sessions?refresh=0", "")
+	if ls.Code != http.StatusOK || strings.Contains(ls.Body.String(), otherHandle) {
+		t.Fatalf("peer UID saw foreign handle in list: %d %s", ls.Code, ls.Body.String())
+	}
+	// 3. agent-sessions detail, PATCH, describe (handle & legacy), snapshot (handle & legacy), and session routes must return 404.
+	for _, tc := range []struct {
+		method, path, body string
+	}{
+		{http.MethodGet, "/api/agent/v1/agent-sessions/" + otherHandle, ""},
+		{http.MethodPatch, "/api/agent/v1/agent-sessions/" + otherHandle, `{"alias":"pwned"}`},
+		{http.MethodGet, "/api/agent/v1/describe?ref=" + url.QueryEscape(otherHandle), ""},
+		{http.MethodGet, "/api/agent/v1/describe?ref=" + url.QueryEscape(legacyOtherRef), ""},
+		{http.MethodGet, "/api/agent/v1/snapshot?ref=" + url.QueryEscape(otherHandle), ""},
+		{http.MethodGet, "/api/agent/v1/snapshot?ref=" + url.QueryEscape(legacyOtherRef), ""},
+		{http.MethodGet, "/api/agent/v1/sessions/other/default/secret-term/snapshot", ""},
+		{http.MethodPut, "/api/agent/v1/sessions/other/default/secret-term/metadata", `{"role":"pwned"}`},
+		{http.MethodPost, "/api/agent/v1/sessions", `{"realm":"other","server":"default","name":"hack"}`},
+	} {
+		rec := doAsOwnPeer(tc.method, tc.path, tc.body)
+		if rec.Code != http.StatusNotFound {
+			t.Fatalf("%s %s expected 404 for cross-UID peer, got %d %s", tc.method, tc.path, rec.Code, rec.Body.String())
+		}
+	}
+	// 4. Workflows referencing foreign realm must be hidden from list & overview and protected from create/delete.
+	wfList := doAsOwnPeer(http.MethodGet, "/api/agent/v1/workflows", "")
+	if wfList.Code != http.StatusOK || strings.Contains(wfList.Body.String(), foreignWF.WorkspaceID) {
+		t.Fatalf("peer UID saw foreign workflow in list: %d %s", wfList.Code, wfList.Body.String())
+	}
+	wfCreate := doAsOwnPeer(http.MethodPost, "/api/agent/v1/workflows", `{"version":1,"name":"Cross","tree":{"kind":"leaf","on_missing":"offer","session":{"realm":"other","server":"default","name":"secret-term"}}}`)
+	if wfCreate.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 creating workflow in foreign realm, got %d %s", wfCreate.Code, wfCreate.Body.String())
+	}
+	delReq := httptest.NewRequest(http.MethodDelete, "http://localhost/api/agent/v1/workflows/"+foreignWF.WorkspaceID, nil)
+	delReq.Header.Set("If-Match", fmt.Sprintf(`"%d"`, foreignWF.Revision))
+	delReq = delReq.WithContext(context.WithValue(delReq.Context(), agentPeerKey{}, agentPeerIdentity{uid: ownUID}))
+	delRec := httptest.NewRecorder()
+	sockHandler.ServeHTTP(delRec, delReq)
+	if delRec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 deleting foreign workflow, got %d %s", delRec.Code, delRec.Body.String())
+	}
+	// P0-1: Creating an authorized workflow whose name collides with a foreign
+	// workflow MUST return 409 WITHOUT disclosing the foreign WorkspaceRecord!
+	dupName := doAsOwnPeer(http.MethodPost, "/api/agent/v1/workflows", `{"version":1,"name":"Foreign WS","tree":{"kind":"leaf","on_missing":"offer","session":{"realm":"own","server":"default","name":"my-term"}}}`)
+	if dupName.Code != http.StatusConflict || strings.Contains(dupName.Body.String(), "secret-term") || strings.Contains(dupName.Body.String(), foreignWF.WorkspaceID) {
+		t.Fatalf("duplicate-name conflict disclosed foreign workflow: %d %s", dupName.Code, dupName.Body.String())
+	}
+}
+
+func TestAgentRegistryHTTPDeleteOutageCrossRealmAndRealBrokerStagingSnapshot(t *testing.T) {
+	if _, err := exec.LookPath("tmux"); err != nil {
+		t.Skip("tmux not installed")
+	}
+	dir, err := os.MkdirTemp("/tmp", "pt-agreg-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+
+	tmuxSock := filepath.Join(dir, "tmux.sock")
+	tmuxServer := config.TmuxServer{Label: "default", SocketPath: tmuxSock}
+	if out, err := exec.Command("tmux", "-u", "-f", "/dev/null", "-S", tmuxSock, "new-session", "-d", "-s", "term-a", "-x", "80", "-y", "24", "sh -c 'echo SENTINEL_CONV_A; sleep 30'").CombinedOutput(); err != nil {
+		t.Fatalf("start tmux: %v (%s)", err, string(out))
+	}
+	t.Cleanup(func() { _ = exec.Command("tmux", "-S", tmuxSock, "kill-server").Run() })
+
+	stagingRoot := filepath.Join(dir, "staging")
+	realmStagingDir := filepath.Join(stagingRoot, "main")
+	if err := os.MkdirAll(realmStagingDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	brokerSock := filepath.Join(dir, "broker.sock")
+	bcfg := config.Broker{
+		Realm:              "main",
+		FrontUID:           uint32(os.Getuid()),
+		FrontUIDConfigured: true,
+		Servers:            []config.TmuxServer{tmuxServer},
+	}
+	bcfgPath := filepath.Join(dir, "broker.json")
+	braw, _ := json.Marshal(bcfg)
+	_ = os.WriteFile(bcfgPath, braw, 0600)
+	loaded, err := config.LoadBroker(bcfgPath)
+	if err != nil {
+		t.Fatalf("LoadBroker: %v", err)
+	}
+	loaded.ImageStagingRoot = stagingRoot
+	loaded.ImageStagingDir = realmStagingDir
+	ln, err := net.Listen("unix", brokerSock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	brokerDone := make(chan struct{})
+	go func() {
+		defer close(brokerDone)
+		_ = broker.Serve(ln, loaded)
+	}()
+	t.Cleanup(func() {
+		_ = ln.Close()
+		<-brokerDone
+	})
+
+	// Attach a real corroborated @persea_agent marker to term-a's pane PID!
+	metaOut, err := exec.Command("tmux", "-S", tmuxSock, "display-message", "-p", "-t", "term-a", "#{pane_id}\t#{pane_pid}").CombinedOutput()
+	if err != nil {
+		t.Fatalf("pane meta: %v %s", err, string(metaOut))
+	}
+	parts := strings.Split(strings.TrimSpace(string(metaOut)), "\t")
+	paneID := parts[0]
+	panePID, _ := strconv.Atoi(parts[1])
+	// Read pane PID start time from /proc/<pid>/stat (field 22).
+	statRaw, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", panePID))
+	if err != nil {
+		t.Fatalf("read /proc/%d/stat: %v", panePID, err)
+	}
+	rparen := strings.LastIndexByte(string(statRaw), ')')
+	statFields := strings.Fields(string(statRaw)[rparen+2:])
+	paneStart, _ := strconv.ParseUint(statFields[19], 10, 64)
+
+	setMarker := func(kind, id, gen string) {
+		m := proto.AgentMarker{
+			Version: 1, Kind: kind, ID: id, State: proto.AgentStateWorking,
+			Pane: paneID, PID: panePID, Start: paneStart, Gen: gen,
+			LaunchCWD: "/tmp/real-work", ReportedAt: time.Now().Unix(),
+		}
+		mb, _ := json.Marshal(m)
+		if out, err := exec.Command("tmux", "-S", tmuxSock, "set-option", "-p", "-t", paneID, proto.AgentMarkerOption, string(mb)).CombinedOutput(); err != nil {
+			t.Fatalf("set marker: %v %s", err, string(out))
+		}
+	}
+	setMarker("claude", "real-conv-A", "gen-real-A")
+
+	stateDir := filepath.Join(dir, "state")
+	_ = os.Mkdir(stateDir, 0700)
+	staticDir := filepath.Join(dir, "static")
+	_ = os.Mkdir(staticDir, 0700)
+	uid := uint32(os.Getuid())
+	cfg := config.Front{
+		Ingress: config.Ingress{
+			SocketPath:        filepath.Join(dir, "front.sock"),
+			PeerUID:           uid,
+			PeerUIDConfigured: true,
+			CanonicalHost:     "127.0.0.1:8443",
+			OperatorLogin:     "operator@example.com",
+			MaxConnections:    16,
+		},
+		Realms: []config.Realm{
+			{Name: "main", DisplayName: "Main", Socket: brokerSock, BrokerUID: uid, BrokerUIDConfigured: true},
+			{Name: "second", DisplayName: "Second", Socket: filepath.Join(dir, "missing-second.sock"), BrokerUID: uid, BrokerUIDConfigured: true},
+		},
+		AliasStorePath:   filepath.Join(stateDir, "aliases.json"),
+		ImageStagingRoot: stagingRoot,
+		HandleTTLSeconds: 120,
+		HandleCapacity:   64,
+	}
+	srv := newServer(cfg, staticDir, cfg.Ingress.CanonicalHost)
+	t.Cleanup(func() { srv.agentRegistry.close() })
+	h := srv.handler()
+
+	csrfRec := doSecuredFrontRequest(h, uid, http.MethodGet, "/api/csrf", nil, nil, "", nil)
+	var csrfCookieObj *http.Cookie
+	for _, c := range csrfRec.Result().Cookies() {
+		if c.Name == csrfCookie {
+			csrfCookieObj = c
+		}
+	}
+	csrf := csrfCookieObj.Value
+
+	// 1. List refreshes live broker inventory -> discovers real-conv-A and assigns ag_ handle!
+	listRec := doSecuredFrontRequest(h, uid, http.MethodGet, "/api/agent-sessions", nil, csrfCookieObj, csrf, nil)
+	if listRec.Code != http.StatusOK {
+		t.Fatalf("GET /api/agent-sessions: %d %s", listRec.Code, listRec.Body.String())
+	}
+	var listResp struct {
+		Items []publicAgentSessionView `json:"items"`
+	}
+	_ = json.Unmarshal(listRec.Body.Bytes(), &listResp)
+	if len(listResp.Items) != 1 || listResp.Items[0].Provider.Monogram != "CC" || listResp.Items[0].Status != "live" {
+		t.Fatalf("unexpected live agent list: %+v", listResp.Items)
+	}
+	handle := listResp.Items[0].Handle
+
+	// 2. Real broker file staging on POST /api/agent-sessions/{handle}/ref!
+	refRec := doSecuredFrontRequest(h, uid, http.MethodPost, "/api/agent-sessions/"+handle+"/ref", map[string]any{}, csrfCookieObj, csrf, nil)
+	if refRec.Code != http.StatusCreated {
+		t.Fatalf("expected 201 Created for real staged ref, got %d %s", refRec.Code, refRec.Body.String())
+	}
+	var refResp struct {
+		FileStaged bool               `json:"file_staged"`
+		Path       string             `json:"path"`
+		Text       string             `json:"text"`
+		Descriptor agentRefDescriptor `json:"descriptor"`
+	}
+	_ = json.Unmarshal(refRec.Body.Bytes(), &refResp)
+	if !refResp.FileStaged || !strings.HasPrefix(refResp.Path, realmStagingDir+"/") || !strings.HasSuffix(refResp.Path, ".json") {
+		t.Fatalf("unexpected staged ref response: %+v", refResp)
+	}
+	if strings.Contains(refResp.Text, "persea:v1:") || !strings.Contains(refResp.Text, refResp.Path) {
+		t.Fatalf("unexpected handoff text: %q", refResp.Text)
+	}
+	st, err := os.Stat(refResp.Path)
+	if err != nil || st.Mode().Perm() != 0600 {
+		t.Fatalf("staged file mode must be 0600: err=%v mode=%v", err, st.Mode().Perm())
+	}
+	stagedBytes, err := os.ReadFile(refResp.Path)
+	if err != nil || !strings.Contains(string(stagedBytes), `"persea.agent-session/v1"`) {
+		t.Fatalf("staged JSON missing schema: err=%v content=%q", err, string(stagedBytes))
+	}
+
+	// 3. Cross-realm staging security checks (P0-2):
+	// Reject simultaneous destination_source & destination_realm.
+	badBoth := doSecuredFrontRequest(h, uid, http.MethodPost, "/api/agent-sessions/"+handle+"/ref", map[string]any{
+		"destination_source": "src", "destination_realm": "second",
+	}, csrfCookieObj, csrf, nil)
+	if badBoth.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 when both destination_source and destination_realm set, got %d", badBoth.Code)
+	}
+	// Reject bare cross-realm destination_realm without binding.
+	badCross := doSecuredFrontRequest(h, uid, http.MethodPost, "/api/agent-sessions/"+handle+"/ref", map[string]any{
+		"destination_realm": "second",
+	}, csrfCookieObj, csrf, nil)
+	if badCross.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for cross-realm staging without binding, got %d %s", badCross.Code, badCross.Body.String())
+	}
+
+	// 4. Real broker conversation-guarded agent_snapshot succeeds while conv-A matches!
+	snapRec := doSecuredFrontRequest(h, uid, http.MethodGet, "/api/agent/v1/snapshot?ref="+url.QueryEscape(handle)+"&lines=20", nil, csrfCookieObj, csrf, nil)
+	if snapRec.Code != http.StatusOK || !strings.Contains(snapRec.Body.String(), "SENTINEL_CONV_A") {
+		t.Fatalf("expected guarded snapshot to succeed with SENTINEL_CONV_A, got %d %s", snapRec.Code, snapRec.Body.String())
+	}
+
+	// 5. Swap pane to conv-B -> handle snapshot MUST fail closed (410 agent_ended after refresh)!
+	setMarker("codex", "real-conv-B", "gen-real-B")
+	swapSnap := doSecuredFrontRequest(h, uid, http.MethodGet, "/api/agent/v1/snapshot?ref="+url.QueryEscape(handle)+"&lines=20", nil, csrfCookieObj, csrf, nil)
+	if swapSnap.Code != http.StatusGone && swapSnap.Code != http.StatusConflict {
+		t.Fatalf("expected 410 or 409 after conversation swap, got %d %s", swapSnap.Code, swapSnap.Body.String())
+	}
+
+	// 6. Malformed reserved `ag_` handle returns 400 invalid_ref.
+	badDesc := doSecuredFrontRequest(h, uid, http.MethodGet, "/api/agent/v1/describe?ref=ag_bad", nil, csrfCookieObj, csrf, nil)
+	if badDesc.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for malformed ag_ handle, got %d %s", badDesc.Code, badDesc.Body.String())
+	}
+
+	// 7. DELETE during broker outage MUST return 503 and preserve ended record (P1-7),
+	// AND materializing a descriptor for a previously live agent (conv-B) during
+	// broker outage MUST downgrade status to "unknown" and omit commands.read (R4 P1-3)!
+	listAfterSwap := doSecuredFrontRequest(h, uid, http.MethodGet, "/api/agent-sessions?status=live", nil, csrfCookieObj, csrf, nil)
+	var liveSwapResp struct {
+		Items []publicAgentSessionView `json:"items"`
+	}
+	_ = json.Unmarshal(listAfterSwap.Body.Bytes(), &liveSwapResp)
+	if len(liveSwapResp.Items) != 1 || liveSwapResp.Items[0].AgentID != "real-conv-B" {
+		t.Fatalf("expected real-conv-B live before broker shutdown, got %+v", liveSwapResp.Items)
+	}
+	handleB := liveSwapResp.Items[0].Handle
+
+	_ = ln.Close()
+	<-brokerDone
+	delOutage := doSecuredFrontRequest(h, uid, http.MethodDelete, "/api/agent-sessions/"+handle, nil, csrfCookieObj, csrf, nil)
+	if delOutage.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 broker_unavailable deleting during broker outage, got %d %s", delOutage.Code, delOutage.Body.String())
+	}
+	if _, found, _ := srv.agentRegistry.get(handle); !found {
+		t.Fatalf("record was deleted during broker outage")
+	}
+
+	outageRef := doSecuredFrontRequest(h, uid, http.MethodPost, "/api/agent-sessions/"+handleB+"/ref", map[string]any{"skip_file": true}, csrfCookieObj, csrf, nil)
+	if outageRef.Code != http.StatusOK {
+		t.Fatalf("expected 200 for skip_file ref during outage, got %d %s", outageRef.Code, outageRef.Body.String())
+	}
+	var outageRefResp struct {
+		Descriptor agentRefDescriptor `json:"descriptor"`
+	}
+	_ = json.Unmarshal(outageRef.Body.Bytes(), &outageRefResp)
+	if outageRefResp.Descriptor.Status != "unknown" || outageRefResp.Descriptor.Commands.Read != "" || len(outageRefResp.Descriptor.CurrentTerminals) != 0 {
+		t.Fatalf("materialized descriptor during broker outage must downgrade to unknown without read command: %+v", outageRefResp.Descriptor)
+	}
+}
+
+func TestAgentRegistryRollbackPreservesExistingActivityCheckpoint(t *testing.T) {
+	store, regPath, clock := newTestAgentRegistryStore(t)
+	uid := uint32(os.Getuid())
+	now := *clock
+	auth0 := testRegistryAuthority("local", "default", "$1", 1700000001)
+	initialSessions := make([]agentObservedSession, 0, agentRegistryMaxRecords)
+	for i := 0; i < agentRegistryMaxRecords; i++ {
+		auth := testRegistryAuthority("local", "default", fmt.Sprintf("$%d", i+1), int64(1700000001+i))
+		initialSessions = append(initialSessions, agentObservedSession{
+			Server:    "default",
+			Terminal:  fmt.Sprintf("term-%d", i),
+			Authority: auth,
+			Agent: &proto.AgentOccupant{
+				Kind:       "claude",
+				ID:         fmt.Sprintf("protected-%04d", i),
+				Presence:   proto.AgentPresenceReported,
+				State:      proto.AgentStateWorking,
+				ReportedAt: now.Add(-3 * time.Minute).Unix(),
+			},
+			Witness: &proto.AgentWitness{PaneID: "%1", MarkerGen: fmt.Sprintf("gen-%d", i), Evidence: proto.AgentWitnessCorroborated},
+		})
+	}
+	if _, _, _, err := store.observeRealm(agentRealmObservation{
+		Realm:           "local",
+		BrokerUID:       uid,
+		Fetch:           realmFetch{started: 1, ended: 2},
+		CompleteServers: map[string]bool{"default": true},
+		Sessions:        initialSessions,
+	}); err != nil {
+		t.Fatalf("seed full registry: %v", err)
+	}
+	store.mu.Lock()
+	store.lastFlush = now // inside 5-min activity throttle window
+	store.dirtyLifecycle = false
+	store.dirtyActivity = false
+	store.mu.Unlock()
+
+	// Next observation updates protected-0000's ReportedAt AND attempts to admit
+	// an extra record past capacity (rejected + rolled back).
+	*clock = now.Add(time.Second)
+	updatedRep := now.Add(-10 * time.Second).Unix()
+	batch2 := make([]agentObservedSession, 0, agentRegistryMaxRecords+1)
+	batch2 = append(batch2, initialSessions...)
+	batch2[0] = agentObservedSession{
+		Server:    "default",
+		Terminal:  "term-0",
+		Authority: auth0,
+		Agent: &proto.AgentOccupant{
+			Kind:       "claude",
+			ID:         "protected-0000",
+			Presence:   proto.AgentPresenceReported,
+			State:      proto.AgentStateWorking,
+			ReportedAt: updatedRep,
+		},
+		Witness: &proto.AgentWitness{PaneID: "%1", MarkerGen: "gen-0", Evidence: proto.AgentWitnessCorroborated},
+	}
+	overflowAuth := testRegistryAuthority("local", "default", "$9999", 1700099999)
+	batch2 = append(batch2, agentObservedSession{
+		Server:    "default",
+		Terminal:  "term-overflow",
+		Authority: overflowAuth,
+		Agent: &proto.AgentOccupant{
+			Kind:       "codex",
+			ID:         "overflow-rejected",
+			Presence:   proto.AgentPresenceReported,
+			State:      proto.AgentStateWorking,
+			ReportedAt: updatedRep,
+		},
+		Witness: &proto.AgentWitness{PaneID: "%9", MarkerGen: "gen-overflow", Evidence: proto.AgentWitnessCorroborated},
+	})
+
+	sums, _, accepted, err := store.observeRealm(agentRealmObservation{
+		Realm:           "local",
+		BrokerUID:       uid,
+		Fetch:           realmFetch{started: 3, ended: 4},
+		CompleteServers: map[string]bool{"default": true},
+		Sessions:        batch2,
+	})
+	if err != nil {
+		t.Fatalf("observe batch2: %v", err)
+	}
+	if !accepted {
+		t.Fatalf("expected observation to be accepted")
+	}
+	if _, leaked := sums[agentSummaryKey(overflowAuth, "codex", "overflow-rejected")]; leaked {
+		t.Fatalf("rolled-back overflow handle leaked into summaries")
+	}
+	store.mu.Lock()
+	if store.dirtyLifecycle {
+		store.mu.Unlock()
+		t.Fatalf("expected dirtyLifecycle=false after capacity rollback")
+	}
+	if !store.dirtyActivity {
+		store.mu.Unlock()
+		t.Fatalf("expected dirtyActivity=true preserved for surviving existing record after capacity rollback")
+	}
+	aliasPath := filepath.Join(filepath.Dir(regPath), "aliases.json")
+	handle0 := sums[agentSummaryKey(auth0, "claude", "protected-0000")].Handle
+	store.mu.Unlock()
+
+	// Close must flush dirtyActivity so reloading recovers updatedRep!
+	store.close()
+	reloaded, err := openAgentRegistryStore(aliasPath)
+	if err != nil {
+		t.Fatalf("reopen registry: %v", err)
+	}
+	defer reloaded.close()
+	found, ok, err := reloaded.get(handle0)
+	if err != nil || !ok || found.LastActiveAt.Unix() != updatedRep {
+		t.Fatalf("reloaded protected-0000 did not persist activity update across rollback+close: ok=%v err=%v got=%+v want=%d", ok, err, found, updatedRep)
+	}
+}

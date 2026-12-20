@@ -1283,6 +1283,12 @@ function startFixture(ui, options = {}) {
       response.end("[]\n");
       return;
     }
+    if (request.method === "GET" && url.pathname === "/api/agent-sessions") {
+      response.setHeader("Cache-Control", "no-store");
+      response.setHeader("Content-Type", "application/json");
+      response.end(JSON.stringify({ items: [], counts: { live: 0, past: 0, subagents: 0 } }) + "\n");
+      return;
+    }
     if (request.method === "GET" && url.pathname === "/api/session-previews") {
       // A thumbnail read must not call inventory(), which would mint handles.
       const sessions = [

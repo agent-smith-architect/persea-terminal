@@ -378,7 +378,10 @@ const INIT_SCRIPT = `
 const STATE_EXPRESSION = `(() => {
   const record = window.__perseaSessionMemory || { opens: 0, sockets: 0, serviceWorkerRegistrations: 0, cspViolations: [] };
   const landing = document.querySelector(".dashboard-landing");
-  const action = landing ? landing.querySelector(".session-open-action") : null;
+  const defaultOpen = landing && !landing.hidden ? landing.querySelector(".dashboard-default-session .session-open-action") : null;
+  const recentModeActive = document.querySelector('#dashboard-sessions .dashboard-list-modes button[data-mode="recent"]')?.getAttribute("aria-pressed") === "true";
+  const firstSessionAction = document.querySelector("#dashboard-sessions .dashboard-content .session-card:not([hidden]) .session-open-action");
+  const action = defaultOpen || firstSessionAction;
   const box = action ? action.getBoundingClientRect() : null;
   const interactive = [...document.querySelectorAll("a[href], button, input, select, textarea")].filter((node) => {
     const rect = node.getBoundingClientRect();
@@ -387,14 +390,27 @@ const STATE_EXPRESSION = `(() => {
   const first = interactive[0] || null;
   let memory = null;
   try { memory = window.localStorage.getItem(${JSON.stringify(MEMORY_KEY)}); } catch { memory = "<unreadable>"; }
+  const resumeNote = document.querySelector("#dashboard-sessions .dashboard-resume-note");
+  const landingNotes = landing ? [...landing.querySelectorAll(".landing-note")].map((node) => node.textContent) : [];
+  const allNotes = [
+    ...(resumeNote && !resumeNote.hidden && resumeNote.textContent ? [resumeNote.textContent] : []),
+    ...landingNotes,
+  ];
+  const defaultVisible = Boolean(landing && !landing.hidden && landing.querySelector(".dashboard-default-session:not([hidden])"));
+  const visibleSessionLabels = [...document.querySelectorAll("#dashboard-sessions .dashboard-content .session-card:not([hidden]) .session-name")].map((node) => node.textContent);
+  const defaultLabels = defaultVisible ? [...landing.querySelectorAll(".dashboard-default-session .session-name")].map((node) => node.textContent) : [];
   return {
     href: window.location.href,
     ready: document.readyState,
     landingHidden: landing ? landing.hidden : null,
-    landingText: landing ? landing.textContent : "",
-    kicker: landing ? [...landing.querySelectorAll("h2")].filter((node) => node.getBoundingClientRect().height > 0).map((node) => node.textContent) : [],
-    label: landing ? [...landing.querySelectorAll(".session-name")].map((node) => node.textContent) : [],
-    notes: landing ? [...landing.querySelectorAll(".landing-note")].map((node) => node.textContent) : [],
+    recentModeActive,
+    landingText: (landing ? landing.textContent : "") + (resumeNote ? resumeNote.textContent : ""),
+    kicker: [
+      ...(defaultVisible ? ["Default session"] : []),
+      ...(recentModeActive && visibleSessionLabels.length > 0 ? ["Recent"] : []),
+    ],
+    label: defaultVisible ? defaultLabels : (recentModeActive ? visibleSessionLabels : []),
+    notes: allNotes,
     actionTag: action ? action.tagName : null,
     actionHref: action && action.tagName === "A" ? action.getAttribute("href") : null,
     actionAria: action ? action.getAttribute("aria-label") : null,
@@ -407,9 +423,9 @@ const STATE_EXPRESSION = `(() => {
     activeElementClass: document.activeElement ? String(document.activeElement.className) : "",
     activeElementIsAction: Boolean(action && document.activeElement === action),
     textEntryFocused: Boolean(document.activeElement && ["INPUT", "TEXTAREA"].includes(document.activeElement.tagName)),
-    filterValue: (document.querySelector(".dashboard-search-input") || { value: null }).value,
-    sessionRows: document.querySelectorAll(".dashboard-content .session-card").length,
-    visibleSessionRows: [...document.querySelectorAll(".dashboard-content .session-card")].filter((node) => node.getBoundingClientRect().height > 0).length,
+    filterValue: (document.querySelector("#dashboard-sessions .dashboard-search-input") || { value: null }).value,
+    sessionRows: document.querySelectorAll("#dashboard-sessions .dashboard-content .session-card").length,
+    visibleSessionRows: [...document.querySelectorAll("#dashboard-sessions .dashboard-content .session-card")].filter((node) => node.getBoundingClientRect().height > 0).length,
     xtermScreens: document.querySelectorAll(".xterm-screen").length,
     opens: record.opens,
     sockets: record.sockets,
@@ -856,9 +872,9 @@ async function main() {
       try {
         stack.reset();
         await page.seed([[MEMORY_KEY, memoryRecord(REMEMBERED.scope, REMEMBERED.name, Date.now() - 60_000)]]);
-        await page.goto(`${stack.origin}/`);
+        await page.goto(`${stack.origin}/?resume=1`);
         let state = await page.state();
-        assert(state.landingHidden === false, "a live remembered session produced no Recent row");
+        assert(state.recentModeActive === true, "a live remembered session did not open Recent mode on ?resume=1");
         assert(state.kicker.includes("Recent"), `expected Recent, saw ${JSON.stringify(state.kicker)}`);
         assert(state.actionAria === `Open ${REMEMBERED.name}`, `row accessible name is ${JSON.stringify(state.actionAria)}`);
         assert(state.label.includes(REMEMBERED.name), `card must show the session name: ${JSON.stringify(state.label)}`);
@@ -868,7 +884,7 @@ async function main() {
         stack.state.remembered = "absent";
         stack.state.successor = true;
         const mark = stack.mark();
-        await page.goto(`${stack.origin}/`);
+        await page.goto(`${stack.origin}/?resume=1`);
         state = await page.state();
         assert(state.kicker.includes("Recent") && state.label.includes(REMEMBERED.name), "a unique same-name successor was omitted from Recent");
         assert(!state.notes.some(note => note.includes("has ended")), "a live same-name successor was called ended");
@@ -878,7 +894,7 @@ async function main() {
         assertQuiet(state, "remember-exact-target successor");
 
         stack.state.successor = false;
-        await page.goto(`${stack.origin}/`);
+        await page.goto(`${stack.origin}/?resume=1`);
         state = await page.state();
         assert(state.label.length === 0 && state.notes.some(note => note.includes("has ended")), "a missing session did not produce an ended note");
         if (shot("phone_has_ended")) await page.screenshot(shot("phone_has_ended"));
@@ -887,9 +903,9 @@ async function main() {
         stack.state.remembered = "open";
         stack.state.successor = false;
         stack.state.duplicateRemembered = true;
-        await page.goto(`${stack.origin}/`);
+        await page.goto(`${stack.origin}/?resume=1`);
         state = await page.state();
-        assert(state.label.length === 0 && !state.actionHref, "an ambiguous identity produced a Recent row");
+        assert(!state.recentModeActive, "an ambiguous identity must not select Recent mode");
         assert(state.notes.some((note) => note.includes("more than one")), `expected an ambiguity notice, saw ${JSON.stringify(state.notes)}`);
         assert(state.filterValue === REMEMBERED.name, `the list was not filtered to the remembered name: ${state.filterValue}`);
       } finally { await page.close(); }
@@ -1009,9 +1025,9 @@ async function main() {
         stack.reset();
         await page.seed([[MEMORY_KEY, memoryRecord(REMEMBERED.scope, REMEMBERED.name, Date.now() - 60_000)]]);
         stack.state.remembered = "adoptable";
-        await page.goto(`${stack.origin}/`);
+        await page.goto(`${stack.origin}/?resume=1`);
         const mark = stack.mark();
-        await page.evaluate(`document.querySelector(".dashboard-landing .session-open-action").click()`);
+        await page.evaluate(`document.querySelector("#dashboard-sessions .session-open-action").click()`);
         await delay(400);
         state = await page.state();
         assert(!state.href.includes("/terminal"), "an untrusted click attached to a session");
@@ -1043,7 +1059,7 @@ async function main() {
         stack.state.defaultSession = "open";
         stack.state.preferenceDefault = { realm: "local", server: "private", name: DEFAULT_SESSION.name };
         await page.seed([[MEMORY_KEY, memoryRecord(REMEMBERED.scope, REMEMBERED.name, Date.now() - 60_000)]]);
-        await page.goto(`${stack.origin}/`);
+        await page.goto(`${stack.origin}/?resume=1`);
         state = await page.state();
         assert(state.kicker.includes("Recent") && !state.kicker.includes("Default session"), `precedence is wrong: ${JSON.stringify(state.kicker)}`);
 
@@ -1063,7 +1079,7 @@ async function main() {
         stack.state.preferenceDefault = { realm: "local", server: "private", name: DEFAULT_SESSION.name };
         await page.seed([[MEMORY_KEY, memoryRecord(REMEMBERED.scope, REMEMBERED.name, Date.now() - 60_000)]]);
         mark = stack.mark();
-        await page.goto(`${stack.origin}/`);
+        await page.goto(`${stack.origin}/?resume=1`);
         state = await page.state();
         assert(state.kicker.includes("Recent") && state.label.includes(REMEMBERED.name) && state.actionTag === null, "a blocked Recent row acquired an Open action or disappeared");
         assert(state.notes.some((note) => note.includes("full-screen app is active")), `expected the reviewed blocked reason, saw ${JSON.stringify(state.notes)}`);
@@ -1103,9 +1119,9 @@ async function main() {
           stack.reset();
           await page.seed([[MEMORY_KEY, raw]]);
           const mark = stack.mark();
-          await page.goto(`${stack.origin}/`);
+          await page.goto(`${stack.origin}/?resume=1`);
           const state = await page.state();
-          assert(state.label.length === 0 && state.actionTag === null, `hostile memory (${label}) produced a Recent row`);
+          assert(!state.recentModeActive && state.label.length === 0, `hostile memory (${label}) produced a Recent row`);
           assert(state.sessionRows === 1, `hostile memory (${label}) broke the ordinary list`);
           assert(!state.landingText.includes("cccccccccccccccccccccccccccccccccccccccccc0"), `hostile memory (${label}) reflected a token into the page`);
           assertNoAuthority(stack.ledgerSince(mark), `validate-stored-record ${label}`);

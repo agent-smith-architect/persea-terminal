@@ -46,6 +46,10 @@ func (s *Server) admitUpload(r *http.Request, maxBytes int) (func(), bool) {
 	if r.ContentLength >= 0 && r.ContentLength < reserve {
 		reserve = r.ContentLength
 	}
+	return s.admitUploadBytes(reserve)
+}
+
+func (s *Server) admitUploadBytes(reserve int64) (func(), bool) {
 	if reserve < 0 {
 		reserve = 0
 	}

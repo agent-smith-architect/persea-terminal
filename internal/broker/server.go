@@ -2275,7 +2275,15 @@ func (s *Server) handleConn(conn net.Conn) {
 				return
 			}
 			helloSeen = true
-			if writer.control(proto.Control{Type: "hello_ok", V: 1, Capabilities: []string{proto.BrokerCapabilityCreateSize}}) != nil {
+			if writer.control(proto.Control{
+				Type: "hello_ok",
+				V:    1,
+				Capabilities: []string{
+					proto.BrokerCapabilityCreateSize,
+					proto.BrokerCapabilityAgentWitness,
+					proto.BrokerCapabilityAgentSnapshot,
+				},
+			}) != nil {
 				return
 			}
 			continue
@@ -2393,7 +2401,7 @@ func (s *Server) handleConn(conn net.Conn) {
 				return
 			}
 		case "inventory":
-			s.inventory(writer)
+			s.inventoryWithWitness(writer, ctrl.Mode == proto.BrokerCapabilityAgentWitness)
 		case "create":
 			s.create(writer, ctrl)
 		case proto.ControlEphemeralCreate:
@@ -2473,6 +2481,12 @@ func (s *Server) handleConn(conn net.Conn) {
 		case "snapshot":
 			s.snapshot(writer, ctrl)
 			return
+		case proto.ControlAgentSnapshot:
+			s.agentSnapshot(writer, ctrl)
+			return
+		case proto.ControlAgentProbe:
+			s.agentProbe(writer, ctrl)
+			return
 		case "attach":
 			s.attach(conn, writer, ctrl)
 			return
@@ -2497,6 +2511,10 @@ func inventorySelectorKey(server config.TmuxServer) string {
 }
 
 func (s *Server) inventory(writer *lockedWriter) {
+	s.inventoryWithWitness(writer, false)
+}
+
+func (s *Server) inventoryWithWitness(writer *lockedWriter, includeWitness bool) {
 	result := make([]proto.ServerInventory, 0, len(s.config.Servers))
 	remaining := InventorySessionLimit
 	turn := 0
@@ -2555,7 +2573,7 @@ func (s *Server) inventory(writer *lockedWriter) {
 	}
 	reads.Wait()
 	for i, server := range s.config.Servers {
-		r := s.projectInventoryServer(server, remaining, snapshots[i])
+		r := s.projectInventoryServer(server, remaining, snapshots[i], includeWitness)
 		remaining -= len(r.Sessions)
 		result = append(result, r)
 	}
@@ -2611,7 +2629,7 @@ func (s *Server) inventoryServer(server config.TmuxServer, limit int) proto.Serv
 }
 
 func (s *Server) inventoryServerWithOwnerBudget(server config.TmuxServer, limit, budget int) proto.ServerInventory {
-	return s.projectInventoryServer(server, limit, s.readInventoryServer(server, budget))
+	return s.projectInventoryServer(server, limit, s.readInventoryServer(server, budget), false)
 }
 
 func (s *Server) readInventoryServer(server config.TmuxServer, budget int) inventoryServerSnapshot {
@@ -2744,7 +2762,7 @@ func (s *Server) readInventoryServer(server config.TmuxServer, budget int) inven
 	return snapshot
 }
 
-func (s *Server) projectInventoryServer(server config.TmuxServer, limit int, snapshot inventoryServerSnapshot) proto.ServerInventory {
+func (s *Server) projectInventoryServer(server config.TmuxServer, limit int, snapshot inventoryServerSnapshot, includeWitness bool) proto.ServerInventory {
 	r, inc, lines, paneFacts := snapshot.result, snapshot.inc, snapshot.lines, snapshot.paneFacts
 	r.Label = server.Label
 	if r.Status != "ok" {
@@ -2785,6 +2803,15 @@ func (s *Server) projectInventoryServer(server config.TmuxServer, limit int, sna
 		a.SessionID = d.ID
 		a.SessionCreated = d.Created
 		fact := paneFacts[d.ID]
+		agentOcc, agentWitness := resolveAgentOccupantWithWitness(
+			context.Background(),
+			nil,
+			inc.UID,
+			fact.paneID,
+			fact.panePID,
+			fact.command,
+			fact.agentMarker,
+		)
 		row := proto.Session{
 			Authority:       a,
 			Name:            d.Name,
@@ -2797,15 +2824,10 @@ func (s *Server) projectInventoryServer(server config.TmuxServer, limit int, sna
 			PanePath:        fact.path,
 			PanePathLossy:   fact.pathLossy,
 			AlternateScreen: p[7] == "1",
-			Agent: resolveAgentOccupant(
-				context.Background(),
-				nil,
-				inc.UID,
-				fact.paneID,
-				fact.panePID,
-				fact.command,
-				fact.agentMarker,
-			),
+			Agent:           agentOcc,
+		}
+		if includeWitness {
+			row.AgentWitness = agentWitness
 		}
 		if s.unified != nil {
 			row.Unified = s.unified.projectSession(server.Label, d.ID, parseUnifiedSessionFacts(p[7], p[8], p[9]))
@@ -2930,6 +2952,161 @@ func (s *Server) snapshot(writer *lockedWriter, ctrl proto.Control) {
 			return
 		}
 		_ = writer.control(proto.Control{Type: "error", Code: "snapshot_failed", Msg: err.Error()})
+		return
+	}
+	data, bounded := boundHistory([]byte(capture.Output), depth+capture.Height, SnapshotByteLimit)
+	historyRows := returnedHistoryRows(data, capture.Height, depth)
+	truncated := bounded || capture.Truncated || capture.HistorySize > depth
+	meta := proto.Control{Type: "snapshot_ok", Truncated: truncated, Alternate: capture.Alternate, Width: capture.Width, Height: capture.Height, Pane: capture.PaneID, FrozenAt: time.Now().UnixMilli(), Depth: depth, HistoryRows: &historyRows}
+	if writer.control(meta) != nil || writeDataChunks(writer, data) != nil {
+		return
+	}
+	_ = writer.control(proto.Control{Type: "snapshot_end"})
+}
+
+func (s *Server) verifyAgentPaneOccupancy(
+	server config.TmuxServer,
+	want proto.Authority,
+	paneID string,
+	expectGen string,
+	expectKind string,
+	expectID string,
+) (string, string, error) {
+	if !proto.ValidAgentPaneID(paneID) || !proto.ValidAgentGen(expectGen) || !proto.ValidAgentKind(expectKind) || !proto.ValidAgentID(expectID) {
+		return "evidence_incomplete", "", errors.New("incomplete conversation expectations")
+	}
+	nonce, err := invocationSentinel("AGSNAP")
+	if err != nil {
+		return "snapshot_failed", "", err
+	}
+	colSent := nonce + "C"
+	format := "#{session_id}" + colSent + "#{pane_id}" + colSent + "#{pane_pid}" + colSent + "#{pane_current_command}" + colSent + boundedAgentMarkerFormat
+	out, err := tmuxOutput(server, "list-panes", "-s", "-t", "="+want.SessionID, "-F", format)
+	if err != nil {
+		if errors.Is(err, errNoServer) {
+			return "stale_target", "", errStaleTarget
+		}
+		return "snapshot_failed", "", err
+	}
+	found := false
+	var panePID int
+	var paneCmd, rawMarker string
+	for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
+		if line == "" {
+			continue
+		}
+		parts := strings.SplitN(line, colSent, 5)
+		if len(parts) != 5 || parts[0] != want.SessionID || parts[1] != paneID {
+			continue
+		}
+		pid, perr := strconv.Atoi(parts[2])
+		if perr != nil || pid <= 0 {
+			return "evidence_incomplete", "", errors.New("invalid pane pid")
+		}
+		found = true
+		panePID = pid
+		paneCmd = sanitizePaneFact(parts[3], 64)
+		rawMarker = parts[4]
+		break
+	}
+	if !found {
+		return "stale_target", "", errStaleTarget
+	}
+	occ, witness := resolveAgentOccupantWithWitness(
+		context.Background(),
+		nil,
+		want.UID,
+		paneID,
+		panePID,
+		paneCmd,
+		rawMarker,
+	)
+	if witness != nil && witness.Evidence == proto.AgentWitnessUnavailable {
+		return "evidence_incomplete", "", errors.New("agent occupancy evidence unavailable")
+	}
+	if occ == nil || occ.Presence != proto.AgentPresenceReported {
+		return "conversation_changed", "", errors.New("agent no longer occupies pane")
+	}
+	if proto.CanonicalAgentKind(occ.Kind) != proto.CanonicalAgentKind(expectKind) {
+		return "conversation_changed", "", errors.New("agent provider changed")
+	}
+	if occ.ID != expectID {
+		return "conversation_changed", "", errors.New("agent conversation id changed")
+	}
+	if witness == nil || witness.MarkerGen == "" || witness.MarkerGen != expectGen {
+		return "conversation_changed", "", errors.New("agent marker generation changed")
+	}
+	return "", rawMarker, nil
+}
+
+// agentProbe verifies whether a specific pane (active or background) still
+// carries the corroborated agent conversation without capturing pane output.
+func (s *Server) agentProbe(writer *lockedWriter, ctrl proto.Control) {
+	server, err := s.configured(ctrl.Authority)
+	if err != nil {
+		stale(writer)
+		return
+	}
+	if _, err := revalidate(s.config.Realm, server, *ctrl.Authority); err != nil {
+		stale(writer)
+		return
+	}
+	code, _, verr := s.verifyAgentPaneOccupancy(server, *ctrl.Authority, ctrl.Pane, ctrl.AgentGen, ctrl.AgentKind, ctrl.AgentID)
+	switch code {
+	case "":
+		_ = writer.control(proto.Control{Type: proto.ControlAgentProbeOK, Mode: proto.AgentWitnessCorroborated})
+	case "conversation_changed", "stale_target":
+		_ = writer.control(proto.Control{Type: proto.ControlAgentProbeOK, Mode: proto.AgentWitnessAbsent})
+	case "evidence_incomplete":
+		_ = writer.control(proto.Control{Type: proto.ControlAgentProbeOK, Mode: proto.AgentWitnessUnavailable})
+	default:
+		_ = writer.control(proto.Control{Type: "error", Code: code, Msg: verr.Error()})
+	}
+}
+
+// agentSnapshot performs a conversation-guarded read-only pane snapshot:
+// validates terminal incarnation, corroborated live process occupancy, AND
+// exact pre/post @persea_agent marker equality inside tmux's atomic command
+// queue so mid-capture conversation swaps never leak successor output.
+func (s *Server) agentSnapshot(writer *lockedWriter, ctrl proto.Control) {
+	server, err := s.configured(ctrl.Authority)
+	if err != nil {
+		stale(writer)
+		return
+	}
+	if _, err := revalidate(s.config.Realm, server, *ctrl.Authority); err != nil {
+		stale(writer)
+		return
+	}
+	code, rawMarker, verr := s.verifyAgentPaneOccupancy(server, *ctrl.Authority, ctrl.Pane, ctrl.AgentGen, ctrl.AgentKind, ctrl.AgentID)
+	if code != "" {
+		if code == "stale_target" {
+			stale(writer)
+			return
+		}
+		_ = writer.control(proto.Control{Type: "error", Code: code, Msg: verr.Error()})
+		return
+	}
+	depth := effectiveSnapshotDepth(ctrl.Depth)
+	capture, err := guardedAgentSnapshot(server, *ctrl.Authority, ctrl.Pane, rawMarker, depth)
+	if err != nil {
+		if errors.Is(err, errStaleTarget) {
+			stale(writer)
+			return
+		}
+		if errors.Is(err, errConversationChanged) {
+			_ = writer.control(proto.Control{Type: "error", Code: "conversation_changed", Msg: err.Error()})
+			return
+		}
+		_ = writer.control(proto.Control{Type: "error", Code: "snapshot_failed", Msg: err.Error()})
+		return
+	}
+	if code, _, verr := s.verifyAgentPaneOccupancy(server, *ctrl.Authority, ctrl.Pane, ctrl.AgentGen, ctrl.AgentKind, ctrl.AgentID); code != "" {
+		if code == "stale_target" {
+			stale(writer)
+			return
+		}
+		_ = writer.control(proto.Control{Type: "error", Code: code, Msg: verr.Error()})
 		return
 	}
 	data, bounded := boundHistory([]byte(capture.Output), depth+capture.Height, SnapshotByteLimit)

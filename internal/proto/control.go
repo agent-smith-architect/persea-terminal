@@ -205,6 +205,7 @@ type Session struct {
 	AlternateScreen bool                 `json:"alternate_screen,omitempty"`
 	Unified         *UnifiedSessionState `json:"unified,omitempty"`
 	Agent           *AgentOccupant       `json:"agent,omitempty"`
+	AgentWitness    *AgentWitness        `json:"agent_witness,omitempty"`
 }
 
 const (
@@ -406,6 +407,10 @@ type Control struct {
 	ExpectCommand      string `json:"expect_command,omitempty"`
 	ExpectNormalScreen bool   `json:"expect_normal_screen,omitempty"`
 	PaneCommand        string `json:"pane_command,omitempty"`
+	// Guarded agent snapshot expectations (only on ControlAgentSnapshot).
+	AgentGen  string `json:"agent_gen,omitempty"`
+	AgentKind string `json:"agent_kind,omitempty"`
+	AgentID   string `json:"agent_id,omitempty"`
 	// Read-only file browser RPC fields.
 	FilePath        string         `json:"file_path,omitempty"`
 	ExpectedSHA     string         `json:"expected_sha,omitempty"`
@@ -500,7 +505,12 @@ func DecodeClientControl(payload []byte) (Control, error) {
 		if c.V != 1 {
 			return Control{}, fmt.Errorf("invalid hello")
 		}
-	case "inventory", "detach", "ping", "resume_input":
+	case "inventory":
+		allowed["mode"] = true
+		if c.Mode != "" && c.Mode != BrokerCapabilityAgentWitness {
+			return Control{}, fmt.Errorf("invalid inventory mode")
+		}
+	case "detach", "ping", "resume_input":
 	case "consumed":
 		allowed["frames"] = true
 		if c.Frames == 0 {
@@ -570,6 +580,41 @@ func DecodeClientControl(payload []byte) (Control, error) {
 		}
 		if _, present := fields["depth"]; present && c.Depth <= 0 {
 			return Control{}, fmt.Errorf("invalid snapshot depth")
+		}
+	case ControlAgentSnapshot:
+		allowed["authority"], allowed["depth"], allowed["pane"], allowed["agent_gen"], allowed["agent_kind"], allowed["agent_id"] = true, true, true, true, true, true
+		if c.Authority == nil || !c.Authority.Valid() {
+			return Control{}, fmt.Errorf("invalid agent_snapshot authority")
+		}
+		if _, present := fields["depth"]; present && c.Depth <= 0 {
+			return Control{}, fmt.Errorf("invalid agent_snapshot depth")
+		}
+		if !ValidAgentPaneID(c.Pane) {
+			return Control{}, fmt.Errorf("invalid agent_snapshot pane")
+		}
+		if !ValidAgentGen(c.AgentGen) {
+			return Control{}, fmt.Errorf("invalid agent_snapshot agent_gen")
+		}
+		if !ValidAgentKind(c.AgentKind) {
+			return Control{}, fmt.Errorf("invalid agent_snapshot agent_kind")
+		}
+		if !ValidAgentID(c.AgentID) {
+			return Control{}, fmt.Errorf("invalid agent_snapshot agent_id")
+		}
+	case ControlAgentProbe:
+		allowed["authority"], allowed["pane"], allowed["agent_gen"], allowed["agent_kind"], allowed["agent_id"] = true, true, true, true, true
+		if c.Authority == nil || !c.Authority.Valid() {
+			return Control{}, fmt.Errorf("invalid agent_probe authority")
+		}
+		if !ValidAgentPaneID(c.Pane) || !ValidAgentGen(c.AgentGen) || !ValidAgentKind(c.AgentKind) || !ValidAgentID(c.AgentID) {
+			return Control{}, fmt.Errorf("invalid agent_probe expectations")
+		}
+	case ControlAgentProbeOK:
+		allowed["mode"] = true
+		switch c.Mode {
+		case AgentWitnessCorroborated, AgentWitnessAbsent, AgentWitnessUnavailable:
+		default:
+			return Control{}, fmt.Errorf("invalid agent_probe_ok mode")
 		}
 	case "agent_input":
 		allowed["authority"], allowed["input_bytes"], allowed["expect_command"], allowed["expect_normal_screen"] = true, true, true, true
