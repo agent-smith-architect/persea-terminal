@@ -317,6 +317,66 @@ async function runWorkspaceAgentsGate(browser) {
     await page.keyboard.press("Escape");
     await page.waitForFunction(() => document.querySelector(".ws-dashboard-overlay")?.dataset.open === "false");
 
+    // 7b. Sleeping a pane with a live agent MUST keep it in its Current workspace
+    // group (never evicted to "Not in a workspace") in both Agents ▾ and
+    // Dashboard overlay → Agents, and clicking it wakes the sleeping pane in-place.
+    await page.locator('.ws-cell[data-ws-session="s2"] .persea-unified-tag').click();
+    const s2SleepBtn = page.locator('.ws-cell[data-ws-session="s2"] .persea-unified-identity__sleep-btn');
+    await s2SleepBtn.waitFor({ state: "visible", timeout: 5000 });
+    await s2SleepBtn.click();
+    await page.waitForFunction(() => document.querySelector('.ws-cell[data-ws-session="s2"]')?.dataset.wsState === "sleeping");
+
+    await page.locator(".ws-workspace-agents").click();
+    await menu.waitFor({ state: "visible" });
+    const sleepGrouping = await menu.evaluate((el) => {
+      const currentRows = Array.from(el.querySelectorAll('.persea-agent-group[data-group-kind="current"] .persea-agent-row__name')).map((n) => n.textContent);
+      const unassignedRows = Array.from(el.querySelectorAll('.persea-agent-group[data-group-kind="none"] .persea-agent-row__name')).map((n) => n.textContent);
+      const authLink = el.querySelector('.persea-agent-group[data-group-kind="current"] .persea-agent-row[data-session-scope] a.persea-agent-row__main[target="_blank"]');
+      return { currentRows, unassignedRows, hasBlankTargetInCurrent: Boolean(authLink) };
+    });
+    assert.ok(sleepGrouping.currentRows.includes("Auth Reviewer"), `Sleeping pane agent must remain in Current workspace group: ${JSON.stringify(sleepGrouping)}`);
+    assert.ok(!sleepGrouping.unassignedRows.includes("Auth Reviewer"), `Sleeping pane agent must not be evicted to Not in a workspace: ${JSON.stringify(sleepGrouping)}`);
+    assert.equal(sleepGrouping.hasBlankTargetInCurrent, false, "Sleeping pane agent in Current workspace must stay in-place (not target=_blank)");
+
+    // Open Dashboard overlay → Agents while s2 is sleeping: must also stay in Current group!
+    await menu.locator(".persea-agents-menu__all-link").click();
+    await menu.waitFor({ state: "hidden" });
+    await page.locator(".ws-dashboard-overlay #dashboard-agents:not([hidden])").waitFor({ state: "visible" });
+    const overlaySleepGrouping = await page.evaluate(() => {
+      const overlay = document.querySelector(".ws-dashboard-overlay #dashboard-agents");
+      const currentTitles = Array.from(overlay.querySelectorAll('.agent-group[data-group-kind="current"] .agent-card__title')).map((n) => n.textContent);
+      const noneTitles = Array.from(overlay.querySelectorAll('.agent-group[data-group-kind="none"] .agent-card__title')).map((n) => n.textContent);
+      return { currentTitles, noneTitles };
+    });
+    assert.ok(overlaySleepGrouping.currentTitles.includes("Auth Reviewer"), `Overlay must keep sleeping pane agent in Current workspace: ${JSON.stringify(overlaySleepGrouping)}`);
+    assert.ok(!overlaySleepGrouping.noneTitles.includes("Auth Reviewer"), `Overlay must not evict sleeping pane agent to Not in a workspace: ${JSON.stringify(overlaySleepGrouping)}`);
+    await page.keyboard.press("Escape");
+    await page.waitForFunction(() => document.querySelector(".ws-dashboard-overlay")?.dataset.open === "false");
+
+    // Clicking the sleeping pane agent in Agents ▾ focuses AND wakes s2 in-place!
+    await page.locator(".ws-workspace-agents").click();
+    await menu.waitFor({ state: "visible" });
+    await menu.locator('.persea-agent-group[data-group-kind="current"] .persea-agent-row', { hasText: "Auth Reviewer" }).locator(".persea-agent-row__main").click();
+    await menu.waitFor({ state: "hidden" });
+    await page.waitForFunction(() => document.querySelector('.ws-cell[data-ws-session="s2"]')?.dataset.wsState === "live", undefined, { timeout: 10000 });
+    await page.waitForFunction(() => document.querySelector('.ws-cell[data-ws-designated="true"]')?.dataset.wsSession === "s2");
+
+    // 7c. P1-1 regression: if a sleeping pane's session is killed & replaced by a
+    // brand-new incarnation under the same name BEFORE clicking it in Agents ▾,
+    // wakePane MUST refuse to attach to the replacement incarnation!
+    await page.locator('.ws-cell[data-ws-session="s2"] .persea-unified-tag').click();
+    await page.locator('.ws-cell[data-ws-session="s2"] .persea-unified-identity__sleep-btn').click();
+    await page.waitForFunction(() => document.querySelector('.ws-cell[data-ws-session="s2"]')?.dataset.wsState === "sleeping");
+    await page.locator(".ws-workspace-agents").click();
+    await menu.waitFor({ state: "visible" });
+    // Replace s2 on the server while the menu holds the stale incarnation!
+    await control({ replaceSession: "s2" });
+    await menu.locator('.persea-agent-group[data-group-kind="current"] .persea-agent-row', { hasText: "Auth Reviewer" }).locator(".persea-agent-row__main").click();
+    await menu.waitFor({ state: "hidden" });
+    await page.waitForFunction(() => (document.querySelector(".ws-workspace-notice")?.textContent || "").includes("Session changed before waking"), undefined, { timeout: 8000 });
+    const s2StateAfterMismatch = await page.evaluate(() => document.querySelector('.ws-cell[data-ws-session="s2"]')?.dataset.wsState);
+    assert.equal(s2StateAfterMismatch, "sleeping", `Mismatched replacement incarnation must keep s2 asleep, got: ${s2StateAfterMismatch}`);
+
     // 8. Enter on saved-workspace row switches to Frontend workspace and focuses s3.
     await page.locator(".ws-workspace-agents").click();
     await menu.waitFor({ state: "visible" });

@@ -3,6 +3,7 @@ import {
   agentProviderDescriptor,
   agentRoleLabel,
   buildAgentDescriptorJSON,
+  effectiveLiveAgentActivity,
   formatAgentDateTimeTooltip,
   formatAgentHandoffBlock,
   formatAgentTime,
@@ -395,7 +396,7 @@ export function createAgentRow(
     if (stateInfo) {
       parts.push(makePart(stateInfo.label, "persea-agent-row__state", stateInfo.tone));
     }
-    const age = compactRelativeAge(session.outputActivity ?? agent?.reportedAt, nowMs);
+    const age = compactRelativeAge(effectiveLiveAgentActivity(agent, session.outputActivity, nowMs), nowMs);
     if (age) parts.push(makePart(age));
     if (session.protected) parts.push(makePart("Protected"));
     else if (session.humanPaused) parts.push(makePart("Paused"));
@@ -591,7 +592,7 @@ export function createPastAgentRow(
     `${record.provider.label} · ${endedText}`,
     `Handle: ${record.handle}`,
     record.description ? `Note: ${record.description}` : "",
-    record.firstSeenAt ? `Started: ${formatAgentDateTimeTooltip(record.firstSeenAt)}` : "",
+    record.firstSeenAt ? `First seen: ${formatAgentDateTimeTooltip(record.firstSeenAt)}` : "",
     model.canNavigate && lastTerm
       ? `Last terminal: ${lastTerm.name}`
       : (lastTerm ? `${blockedMessage} (${lastTerm.name})` : blockedMessage),

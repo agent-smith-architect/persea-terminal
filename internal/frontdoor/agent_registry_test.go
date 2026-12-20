@@ -1210,3 +1210,286 @@ func TestAgentRegistryRollbackPreservesExistingActivityCheckpoint(t *testing.T) 
 		t.Fatalf("reloaded protected-0000 did not persist activity update across rollback+close: ok=%v err=%v got=%+v want=%d", ok, err, found, updatedRep)
 	}
 }
+
+func TestAgentRegistryCachedLiveLookupOnRefreshZero(t *testing.T) {
+	store, _, clock := newTestAgentRegistryStore(t)
+	uid := uint32(os.Getuid())
+	now := *clock
+
+	authOrig := testRegistryAuthority("local", "default", "$10", 1700000100)
+	authRecreated := testRegistryAuthority("local", "default", "$11", 1700000200)
+	authOtherRealm := testRegistryAuthority("other", "default", "$20", 1700000300)
+
+	// 1. Agent A runs in term-live ($10), and another realm also has a live session.
+	sums, _, _, err := store.observeRealm(agentRealmObservation{
+		Realm:                  "local",
+		BrokerUID:              uid,
+		Fetch:                  realmFetch{started: 1, ended: 2},
+		CompleteServers:        map[string]bool{"default": true},
+		CompleteSessionServers: map[string]bool{"default": true},
+		Sessions: []agentObservedSession{{
+			Server:    "default",
+			Terminal:  "term-live",
+			Authority: authOrig,
+			Agent: &proto.AgentOccupant{
+				Kind:       "antigravity",
+				ID:         "conv-past-live",
+				Presence:   proto.AgentPresenceReported,
+				State:      proto.AgentStateWorking,
+				ReportedAt: now.Unix(),
+			},
+			Witness: &proto.AgentWitness{PaneID: "%1", MarkerGen: "gen-1", Evidence: proto.AgentWitnessCorroborated},
+		}},
+	})
+	if err != nil {
+		t.Fatalf("observe local 1: %v", err)
+	}
+	handle := sums[agentSummaryKey(authOrig, "antigravity", "conv-past-live")].Handle
+	if _, _, _, err := store.observeRealm(agentRealmObservation{
+		Realm:                  "other",
+		BrokerUID:              uid + 1,
+		Fetch:                  realmFetch{started: 1, ended: 2},
+		CompleteServers:        map[string]bool{"default": true},
+		CompleteSessionServers: map[string]bool{"default": true},
+		Sessions: []agentObservedSession{{
+			Server:    "default",
+			Terminal:  "other-term",
+			Authority: authOtherRealm,
+		}},
+	}); err != nil {
+		t.Fatalf("observe other: %v", err)
+	}
+
+	// 2. Agent A exits cleanly while term-live ($10) stays open at a bash prompt.
+	*clock = now.Add(2 * time.Second)
+	if _, _, _, err := store.observeRealm(agentRealmObservation{
+		Realm:                  "local",
+		BrokerUID:              uid,
+		Fetch:                  realmFetch{started: 3, ended: 4},
+		CompleteServers:        map[string]bool{"default": true},
+		CompleteSessionServers: map[string]bool{"default": true},
+		Sessions: []agentObservedSession{{
+			Server:    "default",
+			Terminal:  "term-live",
+			Authority: authOrig,
+		}},
+		ClearedHint: &agentClearedHint{Server: "default", SessionID: "$10", PaneID: "%1", MarkerGen: "gen-1"},
+	}); err != nil {
+		t.Fatalf("observe clear: %v", err)
+	}
+
+	// Cached live lookup (used by refresh=0) MUST report $10 alive AND enforce realm scope!
+	cachedLocal, cachedNames := store.cachedLiveAuths("local", map[string]bool{"local": true})
+	if !cachedLocal[authorityKey(authOrig)] || cachedNames[authorityKey(authOrig)] != "term-live" {
+		t.Fatalf("expected original live terminal incarnation to be alive with name term-live in cached lookup")
+	}
+	if cachedLocal[authorityKey(authOtherRealm)] {
+		t.Fatalf("cross-realm authority leaked into local cached lookup")
+	}
+	rec, found, err := store.get(handle)
+	if err != nil || !found || rec.Status != "ended" {
+		t.Fatalf("expected ended record, got found=%v err=%v status=%s", found, err, rec.Status)
+	}
+	view := projectAgentRecord(rec, false, true, liveSessionLookupResult{aliveByAuth: cachedLocal, nameByAuth: cachedNames}, map[string][]AgentWorkspaceRef{})
+	if len(view.Terminals) != 1 || !view.Terminals[0].Alive || view.Terminals[0].DraftScope != authorityDraftScopeString(authOrig) {
+		t.Fatalf("expected past agent terminal alive=true with incarnation draft_scope via cached lookup, got %+v", view.Terminals)
+	}
+	// Descriptor projection (includeDraftScope=false) MUST NEVER leak draft_scope.
+	descView := projectAgentRecord(rec, false, false, liveSessionLookupResult{aliveByAuth: cachedLocal, nameByAuth: cachedNames}, map[string][]AgentWorkspaceRef{})
+	if descView.Terminals[0].DraftScope != "" {
+		t.Fatalf("non-browser projection must omit draft_scope, got %q", descView.Terminals[0].DraftScope)
+	}
+
+	// 2b. Rename original $10 from "term-live" -> "term-renamed" AND reuse "term-live"
+	// on a new incarnation $11: cached lookup MUST project $10 with current name
+	// "term-renamed" and $10's draft_scope (never pointing to unrelated $11)!
+	*clock = now.Add(5 * time.Second)
+	if _, _, _, err := store.observeRealm(agentRealmObservation{
+		Realm:                  "local",
+		BrokerUID:              uid,
+		Fetch:                  realmFetch{started: 5, ended: 6},
+		CompleteServers:        map[string]bool{"default": true},
+		CompleteSessionServers: map[string]bool{"default": true},
+		Sessions: []agentObservedSession{
+			{Server: "default", Terminal: "term-renamed", Authority: authOrig},
+			{Server: "default", Terminal: "term-live", Authority: authRecreated},
+		},
+	}); err != nil {
+		t.Fatalf("observe rename+reuse: %v", err)
+	}
+	cachedRenamed, renamedNames := store.cachedLiveAuths("local", map[string]bool{"local": true})
+	viewRenamed := projectAgentRecord(rec, false, true, liveSessionLookupResult{aliveByAuth: cachedRenamed, nameByAuth: renamedNames}, map[string][]AgentWorkspaceRef{})
+	if len(viewRenamed.Terminals) != 1 || !viewRenamed.Terminals[0].Alive || viewRenamed.Terminals[0].Name != "term-renamed" || viewRenamed.Terminals[0].DraftScope != authorityDraftScopeString(authOrig) {
+		t.Fatalf("rename+reuse must project current name term-renamed and original $10 draft_scope: %+v", viewRenamed.Terminals)
+	}
+
+	// 3. Original $10 exits and only the brand-new $11 remains with the old name "term-live":
+	// incarnation-pinned cached lookup MUST mark the old agent's terminal alive=false!
+	*clock = now.Add(10 * time.Second)
+	if _, _, _, err := store.observeRealm(agentRealmObservation{
+		Realm:                  "local",
+		BrokerUID:              uid,
+		Fetch:                  realmFetch{started: 7, ended: 8},
+		CompleteServers:        map[string]bool{"default": true},
+		CompleteSessionServers: map[string]bool{"default": true},
+		Sessions: []agentObservedSession{{
+			Server:    "default",
+			Terminal:  "term-live",
+			Authority: authRecreated,
+		}},
+	}); err != nil {
+		t.Fatalf("observe recreated: %v", err)
+	}
+	cachedAfterRecreate, afterNames := store.cachedLiveAuths("", map[string]bool{"local": true})
+	if cachedAfterRecreate[authorityKey(authOrig)] {
+		t.Fatalf("killed original incarnation $10 must no longer be cached alive")
+	}
+	if !cachedAfterRecreate[authorityKey(authRecreated)] || afterNames[authorityKey(authRecreated)] != "term-live" {
+		t.Fatalf("recreated incarnation $11 should be cached alive")
+	}
+	viewAfter := projectAgentRecord(rec, false, true, liveSessionLookupResult{aliveByAuth: cachedAfterRecreate, nameByAuth: afterNames}, map[string][]AgentWorkspaceRef{})
+	if len(viewAfter.Terminals) != 1 || viewAfter.Terminals[0].Alive || viewAfter.Terminals[0].DraftScope != "" {
+		t.Fatalf("recreated same-name terminal must NOT make ended agent terminal alive=true: %+v", viewAfter.Terminals)
+	}
+
+	// 4. P1-2 regression: an agent visited older live $10 ("old-name") first and
+	// later visited newer closed $11 ("closed-name"). Renaming $10 to "closed-name"
+	// MUST keep the two incarnations separate so terminals[0] stays closed $11
+	// rather than merging older $10 into terminals[0]!
+	*clock = now.Add(20 * time.Second)
+	authOlder := testRegistryAuthority("local", "default", "$30", 1700000400)
+	authNewer := testRegistryAuthority("local", "default", "$31", 1700000500)
+	t1 := now.Add(20 * time.Second)
+	t2 := now.Add(30 * time.Second)
+	t3 := now.Add(40 * time.Second)
+	multiVisitRec := AgentRegistryRecord{
+		Handle:       "ag_aaabbbcc",
+		Realm:        "local",
+		BrokerUID:    uid,
+		Kind:         "claude",
+		AgentID:      "conv-multi",
+		Revision:     1,
+		FirstSeenAt:  t1,
+		LastActiveAt: t3,
+		EndedAt:      &t3,
+		Status:       "ended",
+		VisitCount:   2,
+		Visits: []AgentVisitRecord{
+			{Visit: 1, Server: "default", Terminal: "old-name", StartedAt: t1, LastActiveAt: t2, EndedAt: &t2, Authority: authOlder},
+			{Visit: 2, Server: "default", Terminal: "closed-name", StartedAt: t2, LastActiveAt: t3, EndedAt: &t3, Authority: authNewer},
+		},
+	}
+	liveRenameCollision := liveSessionLookupResult{
+		aliveByAuth: map[string]bool{authorityKey(authOlder): true},
+		nameByAuth:  map[string]string{authorityKey(authOlder): "closed-name"},
+	}
+	multiView := projectAgentRecord(multiVisitRec, false, true, liveRenameCollision, map[string][]AgentWorkspaceRef{})
+	if len(multiView.Terminals) != 2 {
+		t.Fatalf("distinct incarnations sharing a renamed terminal name must not merge: %+v", multiView.Terminals)
+	}
+	if multiView.Terminals[0].Alive || multiView.Terminals[0].DraftScope != "" {
+		t.Fatalf("newest terminal (closed $31) must remain alive=false, got %+v", multiView.Terminals[0])
+	}
+	if !multiView.Terminals[1].Alive || multiView.Terminals[1].DraftScope != authorityDraftScopeString(authOlder) {
+		t.Fatalf("older live terminal ($30) must retain its own live entry and draft_scope, got %+v", multiView.Terminals[1])
+	}
+
+	// 5. Same-second sub-second ordering & authority-pinned current_terminals:
+	// Two distinct incarnations ending 500ms apart in the same Unix second must
+	// ALWAYS sort deterministically (newer closed visit first) across 100 runs,
+	// and buildAgentRefDescriptor must match current_terminals strictly by
+	// authority (never pulling an unrelated live same-name terminal).
+	sameSecBase := now.Truncate(time.Second).Add(60 * time.Second)
+	tOlderEnd := sameSecBase.Add(100 * time.Millisecond)
+	tNewerEnd := sameSecBase.Add(600 * time.Millisecond)
+	sameSecRec := AgentRegistryRecord{
+		Handle:       "ag_aaabbbcd",
+		Realm:        "local",
+		BrokerUID:    uid,
+		Kind:         "claude",
+		AgentID:      "conv-same-sec",
+		Revision:     1,
+		FirstSeenAt:  sameSecBase,
+		LastActiveAt: tNewerEnd,
+		EndedAt:      &tNewerEnd,
+		Status:       "ended",
+		VisitCount:   2,
+		Visits: []AgentVisitRecord{
+			{Visit: 1, Server: "default", Terminal: "old-name", StartedAt: sameSecBase, LastActiveAt: tOlderEnd, EndedAt: &tOlderEnd, Authority: authOlder},
+			{Visit: 2, Server: "default", Terminal: "closed-name", StartedAt: tOlderEnd, LastActiveAt: tNewerEnd, EndedAt: &tNewerEnd, Authority: authNewer},
+		},
+	}
+	for iter := 0; iter < 100; iter++ {
+		v := projectAgentRecord(sameSecRec, false, true, liveRenameCollision, map[string][]AgentWorkspaceRef{})
+		if len(v.Terminals) != 2 || v.Terminals[0].Alive || !v.Terminals[1].Alive {
+			t.Fatalf("iter %d: same-second projection selected wrong terminal order: %+v", iter, v.Terminals)
+		}
+	}
+	// Missing open visit on $31 ("shared-name") during disappearance grace while
+	// older closed visit on $30 was renamed to "shared-name" and is live:
+	// current_terminals must NOT claim $30 as current!
+	graceRec := AgentRegistryRecord{
+		Handle:       "ag_aaabbbce",
+		Realm:        "local",
+		BrokerUID:    uid,
+		Kind:         "claude",
+		AgentID:      "conv-grace",
+		Revision:     1,
+		FirstSeenAt:  sameSecBase,
+		LastActiveAt: tNewerEnd,
+		Status:       "live",
+		VisitCount:   2,
+		Visits: []AgentVisitRecord{
+			{Visit: 1, Server: "default", Terminal: "old-name", StartedAt: sameSecBase, LastActiveAt: tOlderEnd, EndedAt: &tOlderEnd, Authority: authOlder},
+			{Visit: 2, Server: "default", Terminal: "shared-name", StartedAt: tOlderEnd, LastActiveAt: tNewerEnd, EndedAt: nil, Authority: authNewer},
+		},
+	}
+	graceDesc := buildAgentRefDescriptor(graceRec, liveSessionLookupResult{
+		aliveByAuth: map[string]bool{authorityKey(authOlder): true},
+		nameByAuth:  map[string]string{authorityKey(authOlder): "shared-name"},
+		allComplete: true,
+	}, map[string][]AgentWorkspaceRef{}, tNewerEnd, false)
+	if len(graceDesc.CurrentTerminals) != 0 {
+		t.Fatalf("closed older live incarnation sharing a renamed name must not appear in current_terminals: %+v", graceDesc.CurrentTerminals)
+	}
+	// 6. One older open live terminal behind 9 newer closed incarnations MUST
+	// still appear in buildAgentRefDescriptor().CurrentTerminals!
+	manyVisits := make([]AgentVisitRecord, 0, 10)
+	authOpenOld := testRegistryAuthority("local", "default", "$40", 1700000600)
+	manyVisits = append(manyVisits, AgentVisitRecord{
+		Visit: 1, Server: "default", Terminal: "live-old",
+		StartedAt: sameSecBase, LastActiveAt: sameSecBase, Authority: authOpenOld,
+	})
+	for i := 0; i < 9; i++ {
+		ts := sameSecBase.Add(time.Duration(i+1) * time.Second)
+		manyVisits = append(manyVisits, AgentVisitRecord{
+			Visit: uint32(i + 2), Server: "default", Terminal: fmt.Sprintf("closed-%d", i),
+			StartedAt: ts, LastActiveAt: ts, EndedAt: &ts,
+			Authority: testRegistryAuthority("local", "default", fmt.Sprintf("$%d", 50+i), int64(1700000700+i)),
+		})
+	}
+	manyRec := AgentRegistryRecord{
+		Handle:       "ag_aaabbbcf",
+		Realm:        "local",
+		BrokerUID:    uid,
+		Kind:         "claude",
+		AgentID:      "conv-many-closed",
+		Revision:     1,
+		FirstSeenAt:  sameSecBase,
+		LastActiveAt: sameSecBase.Add(9 * time.Second),
+		Status:       "live",
+		VisitCount:   10,
+		Visits:       manyVisits,
+	}
+	manyDesc := buildAgentRefDescriptor(manyRec, liveSessionLookupResult{
+		aliveByAuth: map[string]bool{authorityKey(authOpenOld): true},
+		nameByAuth:  map[string]string{authorityKey(authOpenOld): "live-old"},
+		allComplete: true,
+	}, map[string][]AgentWorkspaceRef{}, sameSecBase.Add(10*time.Second), false)
+	if len(manyDesc.Terminals) != 8 {
+		t.Fatalf("expected summary terminals capped at 8, got %d", len(manyDesc.Terminals))
+	}
+	if len(manyDesc.CurrentTerminals) != 1 || manyDesc.CurrentTerminals[0].Name != "live-old" || !manyDesc.CurrentTerminals[0].Alive {
+		t.Fatalf("open live terminal behind 9 newer closed terminals must still appear in current_terminals: %+v", manyDesc.CurrentTerminals)
+	}
+}

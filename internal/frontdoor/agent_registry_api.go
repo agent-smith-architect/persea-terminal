@@ -35,6 +35,7 @@ type publicAgentTerminal struct {
 	Server      string `json:"server"`
 	Name        string `json:"name"`
 	Alias       string `json:"alias,omitempty"`
+	DraftScope  string `json:"draft_scope,omitempty"`
 	Visits      int    `json:"visits"`
 	FirstSeenAt int64  `json:"first_seen_at"`
 	LastSeenAt  int64  `json:"last_seen_at"`
@@ -258,10 +259,14 @@ func (s *Server) observeRealmAgentInventory(
 		return nil, nil, false
 	}
 	completeServers := map[string]bool{}
+	completeSessionServers := map[string]bool{}
 	var sessions []agentObservedSession
 	for _, bs := range res.servers {
-		if bs.Status == "ok" && bs.Error == "" && !bs.AgentTruncated {
-			completeServers[bs.Label] = true
+		if bs.Status == "ok" && bs.Error == "" {
+			completeSessionServers[bs.Label] = true
+			if !bs.AgentTruncated {
+				completeServers[bs.Label] = true
+			}
 		}
 		for _, ss := range bs.Sessions {
 			if !ss.Authority.Valid() || ss.Authority.Realm != realm.Name || ss.Authority.Server != bs.Label || ss.Authority.UID != realm.BrokerUID {
@@ -283,12 +288,13 @@ func (s *Server) observeRealmAgentInventory(
 		}
 	}
 	summaries, unresolved, accepted, err := s.agentRegistry.observeRealm(agentRealmObservation{
-		Realm:           realm.Name,
-		BrokerUID:       realm.BrokerUID,
-		Fetch:           fetch,
-		CompleteServers: completeServers,
-		Sessions:        sessions,
-		ClearedHint:     clearedHint,
+		Realm:                  realm.Name,
+		BrokerUID:              realm.BrokerUID,
+		Fetch:                  fetch,
+		CompleteServers:        completeServers,
+		CompleteSessionServers: completeSessionServers,
+		Sessions:               sessions,
+		ClearedHint:            clearedHint,
 	})
 	if err != nil {
 		return nil, nil, false
@@ -350,6 +356,7 @@ func (s *Server) probeAgentPaneCtx(ctx context.Context, pane agentUnresolvedPane
 
 type liveSessionLookupResult struct {
 	aliveByAuth map[string]bool
+	nameByAuth  map[string]string
 	aliasByAuth map[string]string
 	allComplete bool
 }
@@ -357,7 +364,32 @@ type liveSessionLookupResult struct {
 func emptyLiveSessionLookup() liveSessionLookupResult {
 	return liveSessionLookupResult{
 		aliveByAuth: map[string]bool{},
+		nameByAuth:  map[string]string{},
 		aliasByAuth: map[string]string{},
+		allComplete: false,
+	}
+}
+
+func (s *Server) cachedLiveSessionLookup(ctx context.Context, targetRealm string) liveSessionLookupResult {
+	allowed := map[string]bool{}
+	for _, r := range s.cfg.Realms {
+		if s.agentRealmAllowed(ctx, r) {
+			allowed[r.Name] = true
+		}
+	}
+	alive, names := s.agentRegistry.cachedLiveAuths(targetRealm, allowed)
+	aliases := map[string]string{}
+	if len(alive) > 0 {
+		for ak, al := range s.activeAliasMap() {
+			if alive[ak] {
+				aliases[ak] = al
+			}
+		}
+	}
+	return liveSessionLookupResult{
+		aliveByAuth: alive,
+		nameByAuth:  names,
+		aliasByAuth: aliases,
 		allComplete: false,
 	}
 }
@@ -365,6 +397,7 @@ func emptyLiveSessionLookup() liveSessionLookupResult {
 func (s *Server) liveSessionLookup(ctx context.Context, targetRealm string, probeUnresolved bool) liveSessionLookupResult {
 	out := liveSessionLookupResult{
 		aliveByAuth: map[string]bool{},
+		nameByAuth:  map[string]string{},
 		aliasByAuth: map[string]string{},
 		allComplete: true,
 	}
@@ -413,9 +446,12 @@ func (s *Server) liveSessionLookup(ctx context.Context, targetRealm string, prob
 			out.allComplete = false
 		}
 		for _, bs := range res.servers {
-			if bs.Status != "ok" || bs.Error != "" || bs.AgentTruncated {
+			if bs.Status != "ok" || bs.Error != "" {
 				out.allComplete = false
 				continue
+			}
+			if bs.AgentTruncated {
+				out.allComplete = false
 			}
 			for _, ss := range bs.Sessions {
 				if !ss.Authority.Valid() {
@@ -426,6 +462,9 @@ func (s *Server) liveSessionLookup(ctx context.Context, targetRealm string, prob
 				}
 				ak := authorityKey(ss.Authority)
 				out.aliveByAuth[ak] = true
+				if ss.Name != "" {
+					out.nameByAuth[ak] = ss.Name
+				}
 				if al := aliasByAuth[ak]; al != "" {
 					out.aliasByAuth[ak] = al
 				}
@@ -444,6 +483,14 @@ func (s *Server) liveSessionLookup(ctx context.Context, targetRealm string, prob
 	return out
 }
 
+type projectedTerminalAgg struct {
+	ak       string
+	pub      publicAgentTerminal
+	lastSeen time.Time
+	maxVisit uint32
+	hasOpen  bool
+}
+
 func projectAgentRecord(
 	rec AgentRegistryRecord,
 	includeVisits bool,
@@ -451,6 +498,17 @@ func projectAgentRecord(
 	live liveSessionLookupResult,
 	wsBySession map[string][]AgentWorkspaceRef,
 ) publicAgentSessionView {
+	view, _ := projectAgentRecordWithTerminals(rec, includeVisits, includeDraftScope, live, wsBySession)
+	return view
+}
+
+func projectAgentRecordWithTerminals(
+	rec AgentRegistryRecord,
+	includeVisits bool,
+	includeDraftScope bool,
+	live liveSessionLookupResult,
+	wsBySession map[string][]AgentWorkspaceRef,
+) (publicAgentSessionView, []projectedTerminalAgg) {
 	effStatus := "past"
 	if rec.Status == "live" {
 		if rec.Unverified {
@@ -461,60 +519,81 @@ func projectAgentRecord(
 	}
 
 	// Aggregate terminals (newest first, up to 8) and workspaces with visit counts.
-	// Terminal liveness is strictly incarnation-bound (authorityKey), never
-	// joined on mutable session names, so a recreated same-name terminal is
-	// never confused with an ended historical session.
-	termMap := map[string]*publicAgentTerminal{}
+	// Terminal liveness and aggregation are strictly incarnation-bound (authorityKey),
+	// never joined on mutable session names, so a recreated or renamed same-name
+	// terminal is never confused with an ended historical session.
+	termMap := map[string]*projectedTerminalAgg{}
 	wsMap := map[string]*publicAgentWorkspace{}
 	var latestLiveVisit *AgentVisitRecord
 	openLiveVisits := 0
 
 	for i := range rec.Visits {
 		v := &rec.Visits[i]
-		if v.EndedAt == nil {
+		isOpen := v.EndedAt == nil
+		if isOpen {
 			openLiveVisits++
 			latestLiveVisit = v
 		}
 		ak := authorityKey(v.Authority)
 		visitAlive := live.aliveByAuth[ak]
+		visitName := v.Terminal
 		visitAlias := v.TerminalAlias
 		if visitAlive {
+			if liveName := live.nameByAuth[ak]; liveName != "" {
+				visitName = liveName
+			}
 			if liveAl := live.aliasByAuth[ak]; liveAl != "" {
 				visitAlias = liveAl
 			}
 		}
-		tKey := sessionMetadataKey(rec.Realm, v.Server, v.Terminal)
-		t, ok := termMap[tKey]
+		visitLast := v.LastActiveAt
+		if v.EndedAt != nil && v.EndedAt.After(visitLast) {
+			visitLast = *v.EndedAt
+		}
+		agg, ok := termMap[ak]
 		if !ok {
-			t = &publicAgentTerminal{
-				Realm:       rec.Realm,
-				Server:      v.Server,
-				Name:        v.Terminal,
-				Alias:       visitAlias,
-				Visits:      0,
-				FirstSeenAt: v.StartedAt.Unix(),
-				LastSeenAt:  v.LastActiveAt.Unix(),
-				Alive:       visitAlive,
+			agg = &projectedTerminalAgg{
+				ak:       ak,
+				lastSeen: visitLast,
+				maxVisit: v.Visit,
+				pub: publicAgentTerminal{
+					Realm:       rec.Realm,
+					Server:      v.Server,
+					Name:        visitName,
+					Alias:       visitAlias,
+					Visits:      0,
+					FirstSeenAt: v.StartedAt.Unix(),
+					LastSeenAt:  visitLast.Unix(),
+					Alive:       visitAlive,
+				},
 			}
-			termMap[tKey] = t
+			termMap[ak] = agg
 		}
-		t.Visits++
-		if v.StartedAt.Unix() < t.FirstSeenAt {
-			t.FirstSeenAt = v.StartedAt.Unix()
+		agg.pub.Visits++
+		if isOpen {
+			agg.hasOpen = true
 		}
-		if v.LastActiveAt.Unix() > t.LastSeenAt {
-			t.LastSeenAt = v.LastActiveAt.Unix()
+		if v.Visit > agg.maxVisit {
+			agg.maxVisit = v.Visit
 		}
-		if v.EndedAt != nil && v.EndedAt.Unix() > t.LastSeenAt {
-			t.LastSeenAt = v.EndedAt.Unix()
+		if v.StartedAt.Unix() < agg.pub.FirstSeenAt {
+			agg.pub.FirstSeenAt = v.StartedAt.Unix()
+		}
+		if visitLast.After(agg.lastSeen) {
+			agg.lastSeen = visitLast
+			agg.pub.LastSeenAt = visitLast.Unix()
 		}
 		if visitAlive {
-			t.Alive = true
+			agg.pub.Alive = true
+			agg.pub.Name = visitName
 			if visitAlias != "" {
-				t.Alias = visitAlias
+				agg.pub.Alias = visitAlias
 			}
-		} else if !t.Alive && visitAlias != "" {
-			t.Alias = visitAlias
+			if includeDraftScope && v.Authority.Valid() {
+				agg.pub.DraftScope = authorityDraftScopeString(v.Authority)
+			}
+		} else if !agg.pub.Alive && visitAlias != "" {
+			agg.pub.Alias = visitAlias
 		}
 		for _, w := range v.Workspaces {
 			wsEntry, wok := wsMap[w.ID]
@@ -529,18 +608,31 @@ func projectAgentRecord(
 		}
 	}
 
-	terminals := make([]publicAgentTerminal, 0, len(termMap))
-	for _, t := range termMap {
-		terminals = append(terminals, *t)
+	aggs := make([]projectedTerminalAgg, 0, len(termMap))
+	for _, agg := range termMap {
+		aggs = append(aggs, *agg)
 	}
-	sort.Slice(terminals, func(i, j int) bool {
-		if terminals[i].LastSeenAt != terminals[j].LastSeenAt {
-			return terminals[i].LastSeenAt > terminals[j].LastSeenAt
+	// Deterministic full-precision ordering: sub-second lastSeen DESC, highest
+	// visit number DESC, then authority key ASC (never dependent on map order).
+	sort.Slice(aggs, func(i, j int) bool {
+		if !aggs[i].lastSeen.Equal(aggs[j].lastSeen) {
+			return aggs[i].lastSeen.After(aggs[j].lastSeen)
 		}
-		return terminals[i].Name < terminals[j].Name
+		if aggs[i].maxVisit != aggs[j].maxVisit {
+			return aggs[i].maxVisit > aggs[j].maxVisit
+		}
+		return aggs[i].ak < aggs[j].ak
 	})
-	if len(terminals) > 8 {
-		terminals = terminals[:8]
+	// Cap summary terminals to 8 while returning the full sorted aggregate
+	// slice so buildAgentRefDescriptor never drops a live open terminal behind
+	// 8+ newer closed incarnations.
+	summaryCount := len(aggs)
+	if summaryCount > 8 {
+		summaryCount = 8
+	}
+	terminals := make([]publicAgentTerminal, summaryCount)
+	for i := 0; i < summaryCount; i++ {
+		terminals[i] = aggs[i].pub
 	}
 
 	workspaces := make([]publicAgentWorkspace, 0, len(wsMap))
@@ -647,7 +739,7 @@ func projectAgentRecord(
 		HistoryTruncated:  rec.HistoryTruncated,
 		Visits:            visits,
 		Commands:          cmds,
-	}
+	}, aggs
 }
 
 func buildAgentRefDescriptor(
@@ -657,7 +749,7 @@ func buildAgentRefDescriptor(
 	now time.Time,
 	omitLaunchPaths bool,
 ) agentRefDescriptor {
-	view := projectAgentRecord(rec, true, false, live, wsBySession)
+	view, termAggs := projectAgentRecordWithTerminals(rec, true, false, live, wsBySession)
 	cmds := view.Commands
 	status := "ended"
 	liveState := ""
@@ -686,15 +778,9 @@ func buildAgentRefDescriptor(
 	}
 	curTerms := make([]publicAgentTerminal, 0)
 	if status == "live" {
-		openSet := map[string]bool{}
-		for _, v := range rec.Visits {
-			if v.EndedAt == nil {
-				openSet[sessionMetadataKey(rec.Realm, v.Server, v.Terminal)] = true
-			}
-		}
-		for _, t := range view.Terminals {
-			if openSet[sessionMetadataKey(t.Realm, t.Server, t.Name)] {
-				curTerms = append(curTerms, t)
+		for _, agg := range termAggs {
+			if agg.hasOpen && agg.pub.Alive {
+				curTerms = append(curTerms, agg.pub)
 			}
 		}
 	}
@@ -894,10 +980,14 @@ func (s *Server) listAgentSessions(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Refresh live inventory so terminal `alive` flags and recent transitions
-	// are fresh. (Skip only if explicitly requested with refresh=0.)
-	live := emptyLiveSessionLookup()
+	// are fresh. When refresh=0 is requested, reuse the registry's cached
+	// incarnation-pinned live authorities so past-agent terminal liveness stays
+	// accurate without triggering extra broker round-trips.
+	var live liveSessionLookupResult
 	if q.Get("refresh") != "0" {
 		live = s.liveSessionLookup(r.Context(), strings.TrimSpace(q.Get("realm")), false)
+	} else {
+		live = s.cachedLiveSessionLookup(r.Context(), strings.TrimSpace(q.Get("realm")))
 	}
 	wsBySession := s.workspaceRefsBySession()
 
@@ -1016,7 +1106,8 @@ func (s *Server) patchAgentSession(w http.ResponseWriter, r *http.Request) {
 		case errors.Is(err, errAgentRegistryConflict):
 			wsBySession := s.workspaceRefsBySession()
 			isBrowser := !strings.HasPrefix(r.URL.Path, "/api/agent/v1/")
-			view := projectAgentRecord(updated, false, isBrowser, emptyLiveSessionLookup(), wsBySession)
+			live := s.cachedLiveSessionLookup(r.Context(), updated.Realm)
+			view := projectAgentRecord(updated, false, isBrowser, live, wsBySession)
 			writeAgentJSON(w, http.StatusConflict, map[string]any{
 				"error":  "revision_conflict",
 				"record": view,
@@ -1030,7 +1121,8 @@ func (s *Server) patchAgentSession(w http.ResponseWriter, r *http.Request) {
 	}
 	wsBySession := s.workspaceRefsBySession()
 	isBrowser := !strings.HasPrefix(r.URL.Path, "/api/agent/v1/")
-	view := projectAgentRecord(updated, true, isBrowser, emptyLiveSessionLookup(), wsBySession)
+	live := s.cachedLiveSessionLookup(r.Context(), updated.Realm)
+	view := projectAgentRecord(updated, true, isBrowser, live, wsBySession)
 	writeAgentJSON(w, http.StatusOK, view)
 }
 

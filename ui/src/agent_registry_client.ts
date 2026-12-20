@@ -21,6 +21,7 @@ export type AgentRegistryTerminal = Readonly<{
   server: string;
   name: string;
   alias?: string;
+  draftScope?: string;
   visits: number;
   firstSeenAt: number;
   lastSeenAt: number;
@@ -209,6 +210,7 @@ export function parseAgentRegistryRecord(raw: unknown): AgentRegistryRecord | un
         server: tServer,
         name: tName,
         ...(str(t.alias) ? { alias: str(t.alias) } : {}),
+        ...(str(t.draft_scope) ? { draftScope: str(t.draft_scope) } : {}),
         visits: num(t.visits) ?? 1,
         firstSeenAt: num(t.first_seen_at) ?? firstSeenAt,
         lastSeenAt: num(t.last_seen_at) ?? lastActiveAt,
@@ -481,7 +483,7 @@ export function formatRecordFallbackRefText(record: AgentRegistryRecord): string
  */
 export function buildAgentRecordDescriptorJSON(record: AgentRegistryRecord, nowMs = Date.now()): string {
   const iso = (sec: number): string => new Date(sec * 1000).toISOString();
-  const terminals = record.terminals.map((t) => ({
+  const mapTerminal = (t: AgentRegistryTerminal) => ({
     realm: t.realm,
     server: t.server,
     name: t.name,
@@ -490,9 +492,16 @@ export function buildAgentRecordDescriptorJSON(record: AgentRegistryRecord, nowM
     first_seen_at: t.firstSeenAt,
     last_seen_at: t.lastSeenAt,
     alive: t.alive,
-  }));
-  const currentTerminals = record.status === "live"
-    ? terminals.filter((t) => record.live && t.server === record.live.server && t.name === record.live.terminal)
+  });
+  const terminals = record.terminals.map(mapTerminal);
+  const currentTerminals = record.status === "live" && record.live
+    ? record.terminals
+      .filter((t) => t.alive && (
+        record.live!.draftScope && t.draftScope
+          ? t.draftScope === record.live!.draftScope
+          : (t.server === record.live!.server && t.name === record.live!.terminal)
+      ))
+      .map(mapTerminal)
     : [];
   const descriptor: Record<string, unknown> = {
     schema: "persea.agent-session/v1",

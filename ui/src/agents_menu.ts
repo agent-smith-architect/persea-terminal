@@ -116,6 +116,9 @@ function findLiveSessionForPastRecord(
 ): DashboardSession | undefined {
   const last = record.terminals[0];
   if (!last || !last.alive) return undefined;
+  if (last.draftScope) {
+    return sessions.find((s) => s.draftScope === last.draftScope);
+  }
   return sessions.find((s) => s.realm === last.realm && s.server === last.server && s.name === last.name);
 }
 

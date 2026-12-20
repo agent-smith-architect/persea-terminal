@@ -21,7 +21,7 @@ run_case() {
   shift 2
   : > "$LOG"
   local out
-  out="$(printf '%s' "$payload" | env MOCK_LOG="$LOG" PERSEA_TERMINAL_BIN="$MOCK_BIN" TMUX="/tmp/tmux-1000/default,1,0" TMUX_PANE="%5" "$HOOK" "$@")"
+  out="$(printf '%s' "$payload" | env MOCK_LOG="$LOG" PERSEA_TERMINAL_BIN="$MOCK_BIN" PERSEA_PROC_ROOT="$TMP/empty_proc" TMUX="/tmp/tmux-1000/default,1,0" TMUX_PANE="%5" "$HOOK" "$@")"
   printf '%s\t%s\n' "$out" "$(cat "$LOG")"
 }
 
@@ -47,5 +47,56 @@ res="$(run_case "unknown-event" '{"hookEventName":"SomeFutureEvent","conversatio
 
 # 6. Malformed trailing `--provider` without value MUST exit immediately without hanging.
 timeout 2 bash -c "printf '{}' | env MOCK_LOG='$LOG' PERSEA_TERMINAL_BIN='$MOCK_BIN' TMUX=/tmp/sock,1,0 TMUX_PANE=%5 '$HOOK' --provider" || { echo "FAIL 6: hung or errored"; exit 1; }
+
+# 7. SubagentStart MUST NOT overwrite the pane's primary occupant.
+res="$(run_case "subagent-start" '{"hook_event_name":"SubagentStart","session_id":"sub-1"}' --provider claude)"
+[ "$res" = $'\t' ] || { echo "FAIL 7: $res"; exit 1; }
+
+# 8. Nested parentConversationId / is_subagent payloads MUST be ignored.
+res="$(run_case "parent-conv" '{"hookEventName":"PreInvocation","conversationId":"sub-2","parentConversationId":"main-1"}' --provider antigravity --emit-json)"
+[ "$res" = $'{}\t' ] || { echo "FAIL 8: $res"; exit 1; }
+res="$(run_case "is-subagent" '{"hook_event_name":"UserPromptSubmit","session_id":"sub-3","is_subagent":true}' --provider codex)"
+[ "$res" = $'\t' ] || { echo "FAIL 8b: $res"; exit 1; }
+res="$(run_case "bg-string-true" '{"hookEventName":"PreInvocation","conversationId":"sub-4","isBackgroundAgent":"true"}' --provider antigravity --emit-json)"
+[ "$res" = $'{}\t' ] || { echo "FAIL 8c: $res"; exit 1; }
+res="$(run_case "bg-false-with-subagent-true" '{"hook_event_name":"UserPromptSubmit","session_id":"sub-5","is_background_agent":"false","is_subagent":true}' --provider codex)"
+[ "$res" = $'\t' ] || { echo "FAIL 8d: $res"; exit 1; }
+res="$(run_case "empty-parent-with-camel-parent" '{"hookEventName":"PreInvocation","conversationId":"sub-6","parent_conversation_id":"","parentConversationId":"main-1"}' --provider antigravity --emit-json)"
+[ "$res" = $'{}\t' ] || { echo "FAIL 8e: $res"; exit 1; }
+
+# 9. PERSEA_AGENT_HOOK_DISABLE=1 MUST suppress registration cleanly.
+: > "$LOG"
+out="$(printf '{"hookEventName":"PreInvocation","conversationId":"conv-9"}' | env MOCK_LOG="$LOG" PERSEA_TERMINAL_BIN="$MOCK_BIN" PERSEA_AGENT_HOOK_DISABLE=1 TMUX="/tmp/tmux-1000/default,1,0" TMUX_PANE="%5" "$HOOK" --provider antigravity --emit-json)"
+[ "$out" = "{}" ] && [ ! -s "$LOG" ] || { echo "FAIL 9: out=$out log=$(cat "$LOG")"; exit 1; }
+
+# 10. Antigravity in-process sub-agent isolation via presence lock FD witness.
+FAKE_PROC="$TMP/proc"
+FAKE_PRESENCE="$TMP/presence"
+mkdir -p "$FAKE_PROC/4242/fd" "$FAKE_PRESENCE"
+MAIN_UUID="11111111-2222-3333-4444-555555555555"
+SUB_UUID="aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+: > "$FAKE_PRESENCE/$MAIN_UUID.lock"
+ln -s "$FAKE_PRESENCE/$MAIN_UUID.lock" "$FAKE_PROC/4242/fd/39"
+
+# 10a. Matching primary UUID MUST mark.
+: > "$LOG"
+out="$(printf '{"hookEventName":"PreInvocation","conversationId":"%s","cwd":"/workspace/app"}' "$MAIN_UUID" | env MOCK_LOG="$LOG" PERSEA_TERMINAL_BIN="$MOCK_BIN" PERSEA_PROC_ROOT="$FAKE_PROC" PERSEA_AGY_PRESENCE_DIR="$FAKE_PRESENCE" PERSEA_AGY_HOOK_OWNER_PID=4242 TMUX="/tmp/tmux-1000/default,1,0" TMUX_PANE="%5" "$HOOK" --provider antigravity --emit-json)"
+[ "$out" = "{}" ] && [ "$(cat "$LOG")" = "agent mark --kind antigravity --state working --quiet --id $MAIN_UUID --cwd /workspace/app" ] || { echo "FAIL 10a: out=$out log=$(cat "$LOG")"; exit 1; }
+
+# 10b. Different in-process sub-agent UUID from the SAME agy PID MUST be ignored!
+: > "$LOG"
+out="$(printf '{"hookEventName":"PreInvocation","conversationId":"%s","cwd":"/workspace/app"}' "$SUB_UUID" | env MOCK_LOG="$LOG" PERSEA_TERMINAL_BIN="$MOCK_BIN" PERSEA_PROC_ROOT="$FAKE_PROC" PERSEA_AGY_PRESENCE_DIR="$FAKE_PRESENCE" PERSEA_AGY_HOOK_OWNER_PID=4242 TMUX="/tmp/tmux-1000/default,1,0" TMUX_PANE="%5" "$HOOK" --provider antigravity --emit-json)"
+[ "$out" = "{}" ] && [ ! -s "$LOG" ] || { echo "FAIL 10b: out=$out log=$(cat "$LOG")"; exit 1; }
+
+# 10b2. ID-less Antigravity SessionEnd while owner holds a primary lock MUST NOT clear!
+: > "$LOG"
+out="$(printf '{"hookEventName":"SessionEnd"}' | env MOCK_LOG="$LOG" PERSEA_TERMINAL_BIN="$MOCK_BIN" PERSEA_PROC_ROOT="$FAKE_PROC" PERSEA_AGY_PRESENCE_DIR="$FAKE_PRESENCE" PERSEA_AGY_HOOK_OWNER_PID=4242 TMUX="/tmp/tmux-1000/default,1,0" TMUX_PANE="%5" "$HOOK" --provider antigravity --emit-json)"
+[ "$out" = "{}" ] && [ ! -s "$LOG" ] || { echo "FAIL 10b2: out=$out log=$(cat "$LOG")"; exit 1; }
+
+# 10c. When owner agy PID holds zero presence locks (fail-open compatibility), mark succeeds.
+rm -f "$FAKE_PROC/4242/fd/39"
+: > "$LOG"
+out="$(printf '{"hookEventName":"SessionStart","conversationId":"%s","cwd":"/workspace/app"}' "$MAIN_UUID" | env MOCK_LOG="$LOG" PERSEA_TERMINAL_BIN="$MOCK_BIN" PERSEA_PROC_ROOT="$FAKE_PROC" PERSEA_AGY_PRESENCE_DIR="$FAKE_PRESENCE" PERSEA_AGY_HOOK_OWNER_PID=4242 TMUX="/tmp/tmux-1000/default,1,0" TMUX_PANE="%5" "$HOOK" --provider antigravity --emit-json)"
+[ "$out" = "{}" ] && [ "$(cat "$LOG")" = "agent mark --kind antigravity --state idle --quiet --id $MAIN_UUID --cwd /workspace/app" ] || { echo "FAIL 10c: out=$out log=$(cat "$LOG")"; exit 1; }
 
 echo "contrib/agent-hooks fixture tests PASS"

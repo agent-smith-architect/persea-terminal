@@ -245,4 +245,32 @@ func TestAgentMarkLiveTmuxAtomicFencingWithoutForce(t *testing.T) {
 	if got := run("display-message", "-p", "-t", paneID, "#{"+proto.AgentMarkerOption+"}"); !strings.Contains(got, "gen-new") {
 		t.Fatalf("generation-bearing marker was removed: %q", got)
 	}
+
+	// Same-PID sub-agent / worker role MUST NOT overwrite an active primary
+	// conversation on the same pane process.
+	if err := runAgentCommand([]string{
+		"mark", "--tmux-socket", sock, "--pane", paneID, "--pid", strconv.Itoa(panePID),
+		"--kind", "antigravity", "--id", "primary-conv", "--state", "working", "--gen", "gen-prim", "--force",
+	}, &out, &errBuf); err != nil {
+		t.Fatalf("mark primary failed: %v", err)
+	}
+	if err := runAgentCommand([]string{
+		"mark", "--tmux-socket", sock, "--pane", paneID, "--pid", strconv.Itoa(panePID),
+		"--kind", "antigravity", "--id", "sub-conv", "--role", "subagent", "--state", "working", "--quiet", "--force",
+	}, &out, &errBuf); err != nil {
+		t.Fatalf("quiet same-pid subagent should return nil, got: %v", err)
+	}
+	if got := run("display-message", "-p", "-t", paneID, "#{"+proto.AgentMarkerOption+"}"); !strings.Contains(got, "primary-conv") || strings.Contains(got, "sub-conv") {
+		t.Fatalf("same-pid subagent clobbered active primary conversation: %q", got)
+	}
+	// ID-less same-PID worker mark MUST NOT downgrade the live primary's role either!
+	if err := runAgentCommand([]string{
+		"mark", "--tmux-socket", sock, "--pane", paneID, "--pid", strconv.Itoa(panePID),
+		"--kind", "antigravity", "--role", "worker", "--state", "working", "--quiet", "--force",
+	}, &out, &errBuf); err != nil {
+		t.Fatalf("quiet same-pid id-less worker should return nil, got: %v", err)
+	}
+	if got := run("display-message", "-p", "-t", paneID, "#{"+proto.AgentMarkerOption+"}"); !strings.Contains(got, "primary-conv") || strings.Contains(got, `"role":"worker"`) {
+		t.Fatalf("same-pid id-less worker downgraded active primary conversation: %q", got)
+	}
 }
