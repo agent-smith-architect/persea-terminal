@@ -82,13 +82,14 @@ async function main() {
       assert((await menu.locator('.persea-session-switcher__meta:visible').count()) === 0, 'Selectable rows must stay compact single-line');
       assert(await menu.locator('.persea-session-switcher__item:has(.persea-session-switcher__row[aria-current="true"]) .persea-session-switcher__preview-btn').isHidden(), 'Current session row must hide the preview eye button');
       assert(previewRequests === 0, 'Opening the switcher must not passively prefetch previews');
-      const geometry = await menu.evaluate(node => {
+      const minTargetPx = width < 1000 ? 43.9 : 23.9;
+      const geometry = await menu.evaluate((node, minPx) => {
         const box = el => { const r = el.getBoundingClientRect(); return { top: r.top, bottom: r.bottom, left: r.left, right: r.right, width: r.width, height: r.height }; };
         const list = node.querySelector('.persea-session-switcher__list'), search = node.querySelector('.persea-session-switcher__search');
         const before = box(search); list.scrollTop = list.scrollHeight; const after = box(search);
         const targets = [...node.querySelectorAll('button,input,summary')].filter(el => el.getClientRects().length && !el.closest('[hidden]'));
-        return { menu: box(node), list: box(list), searchBefore: before, searchAfter: after, scroll: list.scrollTop, scrollRange: list.scrollHeight - list.clientHeight, viewport: { width: innerWidth, height: innerHeight }, small: targets.filter(el => { const r = box(el); return r.width < 43.9 || r.height < 43.9; }).map(el => el.getAttribute('aria-label') || el.textContent) };
-      });
+        return { menu: box(node), list: box(list), searchBefore: before, searchAfter: after, scroll: list.scrollTop, scrollRange: list.scrollHeight - list.clientHeight, viewport: { width: innerWidth, height: innerHeight }, small: targets.filter(el => { const r = box(el); return r.width < minPx || r.height < minPx; }).map(el => el.getAttribute('aria-label') || el.textContent) };
+      }, minTargetPx);
       assert(geometry.menu.left >= 0 && geometry.menu.right <= width + 1 && geometry.menu.bottom <= height + 1, `Menu escaped viewport at ${width}: ${JSON.stringify(geometry)}`);
       // A list longer than the page fills the page: the menu stops only a
       // small margin above the bottom edge, not at a fixed height.
@@ -106,7 +107,7 @@ async function main() {
       assert(previewRequests === 1, `Expected 1 on-demand preview request, got ${previewRequests}`);
       assert(await menu.locator('.persea-session-switcher__preview:visible').count() === 1, 'Expected exactly one expanded inline preview');
       const previewTargets = await menu.evaluate(node => [...node.querySelectorAll('.persea-session-switcher__preview:not([hidden]) button')].map(el => { const r = el.getBoundingClientRect(); return { label: el.getAttribute('aria-label'), w: r.width, h: r.height }; }));
-      assert(previewTargets.every(t => t.w >= 43.9 && t.h >= 43.9), `Preview controls below 44px at ${width}: ${JSON.stringify(previewTargets)}`);
+      assert(previewTargets.every(t => t.w >= minTargetPx && t.h >= minTargetPx), `Preview controls below ${Math.round(minTargetPx)}px at ${width}: ${JSON.stringify(previewTargets)}`);
       const previewQt2 = menu.getByRole('button', { name: 'Preview output of qt2', exact: true });
       const previewReply2 = page.waitForResponse(response => response.url().includes('/api/session-previews') && response.url().includes('session_id=%24101'));
       await previewQt2.click();

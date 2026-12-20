@@ -18,6 +18,7 @@
 // into the tree model; it consumes the page's focus hook as a veto only.
 import { installTapFeedback } from "./tap_feedback";
 import { boundedFetch, RequestTimeoutError } from "./bounded_fetch";
+import "./chrome_controls.css";
 import "./workspace_page.css";
 import { csrfTokenOrRefresh, refreshCSRFToken } from "./csrf_refresh";
 import { authorityFromDraftScope, filterSessionList, resolvablePanePath, resolveDraftScope, unifiedBlockedMessage, unifiedTerminalURL, type DashboardInventory, type DashboardSession, type HistoryChoice, type WorkspaceSwitchOutcome } from "./dashboard";
@@ -61,7 +62,10 @@ import {
   type PaneAffordance, type PaneIdentity, type PaneState, type PhoneLeafEntry, type WorkspaceCell, type WorkspacePosture, type WorkspaceTreeChangePhase, type WorkspaceWeightChange,
 } from "./workspace_layout";
 import { renderWorkspaceDiagram } from "./workspace_diagram";
-import { dashboardIcon, filesTreeIcon, notesIcon, workspaceFolderIcon } from "./workspace_icons";
+import { agentsIcon, chevronDownIcon, dashboardIcon, filesTreeIcon, notesIcon, shellIcon, workspaceFolderIcon } from "./workspace_icons";
+import { AgentsMenu } from "./agents_menu";
+import type { AgentGroupCurrentWorkspace } from "./agent_groups";
+import { readAgentPreferences } from "./agent_preferences";
 import {
   WorkspaceAPI, WorkspaceAPIError, validateWorkspaceDescription, validateWorkspaceTags, workspaceAPIMessage,
   type WorkspaceMetadataInput, type WorkspaceRecord,
@@ -1079,6 +1083,10 @@ export class WorkspacePage {
   private quickShellProbed = false;
   private quickShellFocusedBeforeChord = false;
   private usageGauge?: UsageGaugeWidget;
+  private usagePopoverEl?: HTMLElement;
+  private usagePopoverToggleHandler?: () => void;
+  private agentsButton?: HTMLButtonElement;
+  private agentsMenu?: AgentsMenu;
   private preferenceSub?: OperatorPreferenceSubscription;
   private stopWatchingPreferences?: () => void;
   private disposeTap?: () => void;
@@ -1210,7 +1218,7 @@ export class WorkspacePage {
   }
 
   private chromeOwnsFocus(): boolean {
-    if (this.editing || this.savingAs || this.switcherOpen) return true;
+    if (this.editing || this.savingAs || this.switcherOpen || this.agentsMenu?.isOpen()) return true;
     if (this.fileDrawer?.containsFocus()) return true;
     if (this.notesDrawer?.containsFocus()) return true;
     if (this.quickShellDrawer?.containsFocus()) return true;
@@ -1687,8 +1695,7 @@ export class WorkspacePage {
       const overflowBadge = element("span", "ws-workspace-switcher__overflow");
       overflowBadge.hidden = true;
       this.switcherOverflowBadge = overflowBadge;
-      const chevron = element("span", "ws-workspace-switcher__chevron", "▾");
-      chevron.setAttribute("aria-hidden", "true");
+      const chevron = chevronDownIcon("ws-workspace-switcher__chevron", this.win.document);
       switcherTrigger.append(overflowBadge, chevron);
       switcherTrigger.addEventListener("click", (event) => {
         if (!event.isTrusted || this.torndown) return;
@@ -1792,7 +1799,7 @@ export class WorkspacePage {
 
       const dashboard = element("a", "ws-workspace-dashboard");
       dashboard.href = "/";
-      dashboard.append(dashboardIcon("ws-header-icon", this.win.document), this.win.document.createTextNode("Dashboard"));
+      dashboard.append(dashboardIcon("ws-header-icon", this.win.document), element("span", "ws-workspace-dashboard__label", "Dashboard"));
       dashboard.setAttribute("aria-haspopup", "dialog");
       dashboard.setAttribute("aria-expanded", "false");
       dashboard.title = "Open Dashboard overlay (Alt+Shift+F6, then D · Cmd/Ctrl-click for full page)";
@@ -1803,58 +1810,168 @@ export class WorkspacePage {
         this.toggleDashboardOverlay();
       });
       this.dashboardButton = dashboard;
-      const trailing: HTMLElement[] = [saveLayout, undoLayout, revertLayout, saveSwitch, zoom];
-      const quickShellBtn = element("button", "ws-workspace-quick-shell");
+
+      const layoutGroup = element("div", "ws-header-group");
+      layoutGroup.dataset.group = "layout";
+      layoutGroup.append(saveLayout, undoLayout, revertLayout, saveSwitch, zoom);
+
+      const toolsGroup = element("div", "ws-header-group");
+      toolsGroup.dataset.group = "tools";
+
+      const quickShellBtn = element("button", "ws-workspace-quick-shell persea-tool");
       quickShellBtn.type = "button";
+      quickShellBtn.dataset.tool = "shell";
       const quickShellDot = element("span", "ws-workspace-quick-shell__dot");
       quickShellDot.setAttribute("aria-hidden", "true");
       quickShellDot.hidden = true;
       const quickShellCount = element("span", "ws-workspace-quick-shell__count");
       quickShellCount.setAttribute("aria-hidden", "true");
       quickShellCount.hidden = true;
-      quickShellBtn.append(quickShellDot, this.win.document.createTextNode(">_ Shell"), quickShellCount);
+      quickShellBtn.append(
+        shellIcon("persea-tool__icon", this.win.document),
+        element("span", "persea-tool__label", "Shell"),
+        quickShellDot,
+        quickShellCount,
+      );
       quickShellBtn.setAttribute("aria-pressed", String(this.quickShellDrawer?.isOpen === true));
       quickShellBtn.setAttribute("aria-label", "Open quick shell");
       quickShellBtn.title = "Open ephemeral quick shell (Alt+Shift+F6, then T)";
       quickShellBtn.hidden = this.quickShellTargets.length === 0;
-      quickShellBtn.addEventListener("click", () => { this.closeDashboardOverlay(false); void this.toggleQuickShell(); });
+      quickShellBtn.addEventListener("click", () => {
+        this.closeDashboardOverlay(false);
+        this.agentsMenu?.close(false);
+        void this.toggleQuickShell();
+      });
       this.quickShellButton = quickShellBtn;
       this.quickShellDot = quickShellDot;
       this.quickShellCount = quickShellCount;
-      trailing.push(quickShellBtn);
-      if (this.fileBrowserRealms.length > 0) {
-        const filesBtn = element("button", "ws-workspace-files");
-        filesBtn.type = "button";
-        filesBtn.append(filesTreeIcon("ws-header-icon", this.win.document), this.win.document.createTextNode("Files"));
-        filesBtn.setAttribute("aria-pressed", String(this.fileDrawer?.isOpen === true));
-        filesBtn.title = "Open file browser drawer (Alt+Shift+F6, then F)";
-        filesBtn.addEventListener("click", () => { this.closeDashboardOverlay(false); this.toggleFileDrawer(); });
-        this.filesButton = filesBtn;
-        trailing.push(filesBtn);
-      }
+      toolsGroup.append(quickShellBtn);
+
       if (this.noteRealms.length > 0) {
-        const notesBtn = element("button", "ws-workspace-notes");
+        const notesBtn = element("button", "ws-workspace-notes persea-tool");
         notesBtn.type = "button";
-        notesBtn.append(notesIcon("ws-header-icon", this.win.document), this.win.document.createTextNode("Notes"));
+        notesBtn.dataset.tool = "notes";
+        notesBtn.append(notesIcon("persea-tool__icon", this.win.document), element("span", "persea-tool__label", "Notes"));
         notesBtn.setAttribute("aria-pressed", String(this.notesDrawer?.isOpen === true));
         notesBtn.title = "Open Notes drawer (Alt+Shift+F6, then N)";
-        notesBtn.addEventListener("click", () => { this.closeDashboardOverlay(false); this.toggleNotesDrawer(); });
+        notesBtn.addEventListener("click", () => {
+          this.closeDashboardOverlay(false);
+          this.agentsMenu?.close(false);
+          this.toggleNotesDrawer();
+        });
         this.notesButton = notesBtn;
-        trailing.push(notesBtn);
+        toolsGroup.append(notesBtn);
       }
+      if (this.fileBrowserRealms.length > 0) {
+        const filesBtn = element("button", "ws-workspace-files persea-tool");
+        filesBtn.type = "button";
+        filesBtn.dataset.tool = "files";
+        filesBtn.append(filesTreeIcon("persea-tool__icon", this.win.document), element("span", "persea-tool__label", "Files"));
+        filesBtn.setAttribute("aria-pressed", String(this.fileDrawer?.isOpen === true));
+        filesBtn.title = "Open file browser drawer (Alt+Shift+F6, then F)";
+        filesBtn.addEventListener("click", () => {
+          this.closeDashboardOverlay(false);
+          this.agentsMenu?.close(false);
+          this.toggleFileDrawer();
+        });
+        this.filesButton = filesBtn;
+        toolsGroup.append(filesBtn);
+      }
+
+      const agentsBtn = element("button", "ws-workspace-agents persea-tool");
+      agentsBtn.type = "button";
+      agentsBtn.dataset.tool = "agents";
+      agentsBtn.hidden = true;
+      const agentsDot = element("span", "persea-tool__dot");
+      agentsDot.setAttribute("aria-hidden", "true");
+      agentsBtn.append(
+        agentsIcon("persea-tool__icon", this.win.document),
+        element("span", "persea-tool__label", "Agents"),
+        agentsDot,
+        chevronDownIcon("persea-tool__caret", this.win.document),
+      );
+      agentsBtn.addEventListener("click", (event) => {
+        if (!event.isTrusted || this.torndown) return;
+        this.agentsMenu?.toggle();
+      });
+      this.agentsButton = agentsBtn;
+      toolsGroup.append(agentsBtn);
+
+      this.agentsMenu?.dispose();
+      const agentsMenu = new AgentsMenu({
+        doc: this.win.document,
+        win: this.win,
+        host: "workspace",
+        trigger: agentsBtn,
+        getSessions: () => this.allInventorySessions(),
+        getInventoryAgeMs: () => this.inventory.latestAgeMs(),
+        getCurrentWorkspace: () => this.currentAgentGroupWorkspace(),
+        getSavedWorkspaces: () => this.orderedWorkspaces(),
+        getActiveDraftScope: () => {
+          const pane = this.designated ? this.panes.get(this.designated) : undefined;
+          return pane?.identity?.incarnationKey ?? null;
+        },
+        onRefresh: () => this.refreshInventoryForAgentsMenu(),
+        onOpenWorkspace: (rec, focusDraftScope) => {
+          void this.switchToWorkspace(rec, { focusDraftScope });
+        },
+        onFocusCurrentPane: (session) => {
+          this.focusSiblingByScope(session.draftScope);
+        },
+        onInsertRef: (text) => {
+          const bridge = this.buildWorkspaceComposerBridge(() => undefined);
+          const targetId = bridge.getDefaultTargetId?.();
+          if (!targetId) return false;
+          this.agentsMenu?.close(false);
+          const res = bridge.insertIntoComposer(text, targetId);
+          return res === "staged_durable" || res === "staged_ephemeral";
+        },
+        canInsertRef: () => Boolean(this.buildWorkspaceComposerBridge(() => undefined).getDefaultTargetId?.()),
+        insertDisabledTitle: () => "Focus a live control pane to insert",
+        onOpenAgentSettings: () => {
+          this.ensureDashboardOverlay()?.open();
+        },
+        onBeforeOpen: () => {
+          this.closeDashboardOverlay(false);
+          this.closeUsagePopover();
+          if (this.switcherOpen) this.setWorkspaceSwitcherOpen(false);
+          if (this.editing) this.finishEditing("implicit");
+          if (this.savingAs) this.cancelSavingAs();
+          if (this.pickerOverlayOpen) {
+            this.pickerOverlayOpen = false;
+            this.syncPanePickerVisibility();
+          }
+        },
+        onVisibilityChange: () => {
+          this.updateWorkspaceStripOverflow();
+        },
+      });
+      this.agentsMenu = agentsMenu;
+
+      const globalGroup = element("div", "ws-header-group");
+      globalGroup.dataset.group = "global";
       if (readDocumentCapabilities(this.win.document).usageGauge) {
+        if (this.usagePopoverEl && this.usagePopoverToggleHandler) {
+          this.usagePopoverEl.removeEventListener("toggle", this.usagePopoverToggleHandler);
+        }
         this.usageGauge?.dispose();
         const usageGauge = new UsageGaugeWidget({
           variant: "workspace",
           win: this.win,
           onLayoutChanged: () => this.updateWorkspaceStripOverflow(),
         });
+        const onUsageToggle = () => {
+          if (usageGauge.isOpen()) this.agentsMenu?.close(false);
+        };
+        usageGauge.popover.addEventListener("toggle", onUsageToggle);
+        this.usagePopoverEl = usageGauge.popover;
+        this.usagePopoverToggleHandler = onUsageToggle;
         this.usageGauge = usageGauge;
-        trailing.push(usageGauge.element);
+        globalGroup.append(usageGauge.element);
       }
-      trailing.push(dashboard);
-      actions.append(...trailing);
-      header.append(srHeading, navCluster, picker, notice, headerSaveState, spacer, actions);
+      globalGroup.append(dashboard);
+      actions.append(layoutGroup, toolsGroup, globalGroup);
+      header.append(srHeading, navCluster, picker, notice, headerSaveState, spacer, actions, agentsMenu.element);
 
       if (typeof ResizeObserver !== "undefined") {
         this.headerResizeObserver = new ResizeObserver(() => {
@@ -2102,6 +2219,7 @@ export class WorkspacePage {
     if (this.torndown || navGen !== this.navigationGeneration) return;
     this.syncQuickShellTargets(snapshot.inventory);
     this.syncAllPaneIdentities(snapshot);
+    this.agentsMenu?.sync();
     this.presentationGeneration = snapshot.generation;
     const liveAttach = this.attachTargetsBounded(initialTargets, snapshot, navGen, allowAdopt);
     for (const sleeper of sleepingPanes) {
@@ -2187,6 +2305,7 @@ export class WorkspacePage {
     this.renderPanePicker();
     this.syncQuickShellTargets(snapshot.inventory);
     this.syncAllPaneIdentities(snapshot);
+    this.agentsMenu?.sync();
     this.presentationGeneration = snapshot.generation;
     await this.attachTargetsBounded(newTargets, snapshot, navGen, true);
     if (this.torndown || navGen !== this.navigationGeneration) return;
@@ -2243,6 +2362,7 @@ export class WorkspacePage {
     if (typeof event.getModifierState === "function" && event.getModifierState("AltGraph")) return;
     if (this.panes.size <= 1 && this.view?.zoomedKey() === undefined && !this.switcherTrigger) return;
     if (this.usageGauge?.isOpen()) return;
+    if (this.agentsMenu?.isOpen()) return;
     if (this.dashboardOverlay?.isOpen) return;
     if (this.win.document.querySelector("dialog[open], .ws-dashboard-overlay:popover-open, .ws-dashboard-overlay[data-open=\"true\"], .persea-unified-view-popover:not([hidden]), .persea-unified-identity__details:not([hidden]), .persea-unified-sheet:not([hidden])")) return;
     const target = event.target;
@@ -2323,7 +2443,7 @@ export class WorkspacePage {
     if (event.key === "a" || event.key === "A") {
       event.preventDefault();
       this.closeDashboardOverlay(false);
-      this.openActivePaneAgentSwitcher();
+      this.toggleAgentsMenu();
       return;
     }
     if (event.key === "Escape") {
@@ -2447,7 +2567,7 @@ export class WorkspacePage {
       this.pickerOverlayOpen = false;
       this.syncPanePickerVisibility();
       this.closeDashboardOverlay(false);
-      this.openActivePaneAgentSwitcher();
+      this.toggleAgentsMenu();
       return;
     }
     if (event.key === "Escape") {
@@ -2867,6 +2987,7 @@ export class WorkspacePage {
     }
     this.renderPanePicker();
     this.renderWorkspaceStrip();
+    this.agentsMenu?.sync();
     if (this.switcherOpen) this.renderWorkspaceSwitcherList();
   }
 
@@ -3024,13 +3145,23 @@ export class WorkspacePage {
       this.pickerOverlayOpen = false;
       this.syncPanePickerVisibility();
     }
+    if (this.agentsMenu?.isOpen() && !this.agentsMenu.containsTarget(target) && !this.agentsButton?.contains(target)) {
+      this.agentsMenu.close(false);
+    }
     if (!this.switcherOpen) return;
     if (this.switcherMenu?.contains(target) || this.switcherTrigger?.contains(target)) return;
     this.setWorkspaceSwitcherOpen(false);
   }
 
   private handleSwitcherEscapeKeyDown(event: KeyboardEvent): void {
-    if (!this.switcherOpen || this.torndown || event.key !== "Escape" || event.isComposing || event.keyCode === 229) return;
+    if (this.torndown || event.key !== "Escape" || event.isComposing || event.keyCode === 229) return;
+    if (this.agentsMenu?.isOpen()) {
+      event.preventDefault();
+      event.stopPropagation();
+      this.agentsMenu.handleEscape();
+      return;
+    }
+    if (!this.switcherOpen) return;
     event.preventDefault();
     event.stopPropagation();
     if (this.switcherSearch && this.switcherSearch.value !== "") {
@@ -3044,6 +3175,7 @@ export class WorkspacePage {
 
   private setWorkspaceSwitcherOpen(open: boolean, focusSearch = false): void {
     if (!this.switcherMenu || !this.switcherTrigger || this.torndown) return;
+    if (open) this.agentsMenu?.close(false);
     if (open && this.editing) this.finishEditing("implicit");
     if (open && this.savingAs) this.cancelSavingAs();
     if (open && this.pickerOverlayOpen) {
@@ -3077,6 +3209,7 @@ export class WorkspacePage {
       this.workspacesList = this.mergeForwardWorkspaceList(list.items);
       this.evictDeletedWorkspaces(list.items);
       this.renderWorkspaceStrip();
+      this.agentsMenu?.sync();
       if (this.switcherOpen) this.renderWorkspaceSwitcherList();
     } catch {
       /* keep cached workspace list on transient failure */
@@ -3622,6 +3755,7 @@ export class WorkspacePage {
     }
     if (refreshUi && !this.torndown) {
       this.renderWorkspaceStrip();
+      this.agentsMenu?.sync();
       if (this.switcherOpen) this.renderWorkspaceSwitcherList();
     }
   }
@@ -3692,6 +3826,7 @@ export class WorkspacePage {
     }
     if (demoted && !this.torndown) {
       this.renderWorkspaceStrip();
+      this.agentsMenu?.sync();
       if (this.switcherOpen) this.renderWorkspaceSwitcherList();
     }
   }
@@ -3896,8 +4031,9 @@ export class WorkspacePage {
   // delta catch-up, departing desktop saved-workspace panes suspend cleanly
   // (releasing server control leases immediately), cold leaves attach
   // concurrently, and api.list() reconciles in the background.
-  async switchToWorkspace(target: WorkspaceRecord, options?: Readonly<{ fromOverlay?: boolean }>): Promise<WorkspaceSwitchOutcome> {
+  async switchToWorkspace(target: WorkspaceRecord, options?: Readonly<{ fromOverlay?: boolean; focusDraftScope?: string }>): Promise<WorkspaceSwitchOutcome> {
     if (this.torndown || this.saving || !this.opened || !this.view || !this.options.workspaceAPI) return "blocked";
+    this.agentsMenu?.close(false);
     // If the departing workspace's save queue is in conflict, keep the operator
     // here and surface the conflict row so one click resolves it instead of
     // leaving a silent background conflict.
@@ -4180,16 +4316,36 @@ export class WorkspacePage {
       }
       newTargets.push({ entry, pane });
     }
+    const focusDraftScope = options?.focusDraftScope;
+    let requestedFocusKey: string | undefined;
+    if (focusDraftScope) {
+      for (const [key, pane] of this.panes) {
+        if (pane.identity?.incarnationKey === focusDraftScope) {
+          requestedFocusKey = key;
+          break;
+        }
+      }
+      if (!requestedFocusKey && cachedSnapshot) {
+        for (const entry of destEntries) {
+          const resolved = resolveLeaf(cachedSnapshot, entry.leaf.session);
+          if (resolved.kind === "resolved" && resolved.identity.incarnationKey === focusDraftScope && this.panes.has(entry.key)) {
+            requestedFocusKey = entry.key;
+            break;
+          }
+        }
+      }
+    }
     const preferredDesignated = useSavedState && savedState.designated && this.panes.has(savedState.designated)
       ? savedState.designated
       : undefined;
-    this.designated = preferredDesignated ?? nextDesignated ?? destEntries.find((e) => !destSleepingKeys.has(e.key))?.key ?? destEntries[0]?.key;
+    this.designated = requestedFocusKey ?? preferredDesignated ?? nextDesignated ?? destEntries.find((e) => !destSleepingKeys.has(e.key))?.key ?? destEntries[0]?.key;
     this.setHeaderNotice("");
     this.syncAllPaneIdentities(cachedSnapshot);
     this.syncSleepPresentation();
     this.applyFocusMarks();
     this.renderWorkspaceStrip();
     this.renderPanePicker();
+    this.agentsMenu?.sync();
     if (this.designated && !this.fileDrawer?.containsFocus() && !this.quickShellDrawer?.containsFocus() && !this.dashboardOverlay?.isOpen) {
       const designatedPane = this.panes.get(this.designated);
       const focusTerminal = !coarse && (
@@ -4347,6 +4503,7 @@ export class WorkspacePage {
     // Cancel any pending workspace switch so a slow navigation response can
     // never race or paint over the Save as workspace drawer.
     this.switchRequestGeneration += 1;
+    this.agentsMenu?.close(false);
     this.setWorkspaceSwitcherOpen(false);
     this.savingAs = true;
     this.saveAsName = this.suggestScratchWorkspaceName(tree);
@@ -4798,6 +4955,7 @@ export class WorkspacePage {
     }
     this.renderPanePicker();
     this.renderWorkspaceStrip();
+    this.agentsMenu?.sync();
     if (this.switcherOpen) this.renderWorkspaceSwitcherList();
     this.dashboardOverlay?.syncContext();
   }
@@ -5082,6 +5240,7 @@ export class WorkspacePage {
       splitSession: (target: DashboardSession, direction: SplitDirection) => this.splitPaneWithSession(pane, target, direction),
       workspaceNamesForSession: (target: DashboardSession) => this.workspaceNamesForSession(target),
       activeWorkspaceLabel: () => this.isScratch() ? "this workspace" : (this.record?.name ?? this.workspaceName),
+      agentGroupOrder: () => ({ current: this.currentAgentGroupWorkspace(), saved: this.orderedWorkspaces() }),
       beforeSessionSwitch: (target: DashboardSession) => {
         this.retireParkedMatching((entry) => entry.pane.identity?.incarnationKey === target.draftScope);
       },
@@ -5635,6 +5794,7 @@ export class WorkspacePage {
     }
     if (retiredWorkspace && !this.torndown) {
       this.renderWorkspaceStrip();
+      this.agentsMenu?.sync();
       if (this.switcherOpen) this.renderWorkspaceSwitcherList();
     }
   }
@@ -5868,6 +6028,7 @@ export class WorkspacePage {
     if (this.torndown) return;
     if (this.record?.workspaceId !== workspaceId) {
       this.renderWorkspaceStrip();
+      this.agentsMenu?.sync();
       if (this.switcherOpen) this.renderWorkspaceSwitcherList();
       return;
     }
@@ -6563,6 +6724,7 @@ export class WorkspacePage {
     // immediate pagehide/reload keepalive flush has a synchronous token.
     void refreshCSRFToken().catch(() => undefined);
     this.editing = true;
+    this.agentsMenu?.close(false);
     const current = this.workingTree ?? this.view.tree();
     const entryDurable = snapshotOfRecord(record);
     const entryDeviceWeights = readDeviceWeights(safeLocalStorage(this.win), record.workspaceId);
@@ -7936,6 +8098,7 @@ export class WorkspacePage {
   private async toggleQuickShell(): Promise<void> {
     const drawer = this.ensureQuickShellDrawer();
     if (!drawer) return;
+    this.agentsMenu?.close(false);
     await drawer.toggle();
   }
 
@@ -8190,6 +8353,89 @@ export class WorkspacePage {
     return out;
   }
 
+  private allInventorySessions(): readonly DashboardSession[] {
+    const snap = this.inventory.latest();
+    if (!snap) return [];
+    const out: DashboardSession[] = [];
+    for (const realm of snap.inventory.realms) {
+      for (const server of realm.servers) {
+        for (const session of server.sessions) out.push(session);
+      }
+    }
+    return out;
+  }
+
+  private currentAgentGroupWorkspace(): AgentGroupCurrentWorkspace | undefined {
+    const liveScopes = new Set<string>();
+    const leafOrder: string[] = [];
+    const tree = this.workingTree ?? this.view?.tree();
+    if (tree) {
+      for (const entry of leafEntries(tree)) {
+        const pane = this.panes.get(entry.key);
+        const scope = pane?.identity?.incarnationKey;
+        if (!scope) continue;
+        liveScopes.add(scope);
+        leafOrder.push(scope);
+      }
+    } else {
+      for (const pane of this.panes.values()) {
+        const scope = pane.identity?.incarnationKey;
+        if (!scope) continue;
+        liveScopes.add(scope);
+        leafOrder.push(scope);
+      }
+    }
+    const id = this.isScratch() ? (this.scratchId ?? "scratch") : (this.record?.workspaceId ?? this.workspaceName);
+    const name = this.isScratch() ? "Scratch workspace" : (this.record?.name ?? this.workspaceName);
+    return Object.freeze({
+      id,
+      name,
+      scratch: this.isScratch(),
+      liveScopes,
+      leafOrder: Object.freeze(leafOrder),
+    });
+  }
+
+  private async refreshInventoryForAgentsMenu(): Promise<boolean> {
+    try {
+      const latest = this.inventory.latest();
+      const snap = await this.inventory.snapshot(undefined, latest?.generation ?? -1);
+      if (!this.torndown) {
+        this.syncAllPaneIdentities(snap);
+        this.renderPanePicker();
+        this.renderWorkspaceStrip();
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  private closeUsagePopover(): void {
+    const popover = this.usagePopoverEl;
+    if (!popover || !this.usageGauge?.isOpen()) return;
+    try {
+      if (typeof popover.hidePopover === "function" && popover.hasAttribute("popover")) {
+        popover.hidePopover();
+        return;
+      }
+    } catch { /* fall through */ }
+    popover.hidden = true;
+  }
+
+  private toggleAgentsMenu(): void {
+    if (this.torndown) return;
+    if (!readAgentPreferences(safeLocalStorage(this.win) ?? null).enabled) {
+      this.showQuickShellToast("Agents view is disabled in Dashboard Settings.");
+      return;
+    }
+    if (this.agentsMenu) {
+      this.agentsMenu.toggle();
+      return;
+    }
+    this.openActivePaneAgentSwitcher();
+  }
+
   private openActivePaneAgentSwitcher(): void {
     const pane = this.activePaneForSplit();
     if (!pane?.controller || pane.controller.state().disposed || !pane.controller.openAgentSwitcher()) {
@@ -8284,6 +8530,7 @@ export class WorkspacePage {
       return;
     }
     this.setWorkspaceSwitcherOpen(false);
+    this.agentsMenu?.close(false);
     const overlay = this.ensureDashboardOverlay();
     overlay?.open();
   }
@@ -8415,6 +8662,7 @@ export class WorkspacePage {
   private toggleFileDrawer(): void {
     const drawer = this.ensureFileDrawer();
     if (!drawer) return;
+    this.agentsMenu?.close(false);
     const activePane = this.designated ? this.panes.get(this.designated) : undefined;
     const activeRealm = activePane?.identity?.selector.realm ?? activePane?.leaf.session.realm;
     const est = estimatePanelWidthPx(drawer.widthPct, 320, 0.85, this.win.innerWidth || 0);
@@ -8427,6 +8675,7 @@ export class WorkspacePage {
   private toggleNotesDrawer(): void {
     const drawer = this.ensureNotesDrawer();
     if (!drawer) return;
+    this.agentsMenu?.close(false);
     const activePane = this.designated ? this.panes.get(this.designated) : undefined;
     const activeRealm = activePane?.identity?.selector.realm ?? activePane?.leaf.session.realm;
     const est = estimatePanelWidthPx(drawer.widthPct, 320, 0.85, this.win.innerWidth || 0);
@@ -8548,8 +8797,16 @@ export class WorkspacePage {
     this.stopWatchingPreferences = undefined;
     this.disposeTap?.();
     this.disposeTap = undefined;
+    if (this.usagePopoverEl && this.usagePopoverToggleHandler) {
+      this.usagePopoverEl.removeEventListener("toggle", this.usagePopoverToggleHandler);
+    }
+    this.usagePopoverEl = undefined;
+    this.usagePopoverToggleHandler = undefined;
     this.usageGauge?.dispose();
     this.usageGauge = undefined;
+    this.agentsMenu?.dispose();
+    this.agentsMenu = undefined;
+    this.agentsButton = undefined;
     this.dashboardOverlay?.dispose();
     this.dashboardOverlay = undefined;
     this.dashboardButton = undefined;
