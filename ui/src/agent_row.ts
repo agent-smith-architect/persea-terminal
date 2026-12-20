@@ -70,7 +70,7 @@ function setFeedbackIcon(
 /**
  * Shared 2-line compact agent row (44px fine, 52px coarse) used by both the
  * top-bar Agents dropdown and the pane SessionSwitcher's Agents tab.
- * Zero innerHTML, fixed action slot so titles align identically across rows.
+ * Uses DOM node creation only with a fixed action slot so titles align identically across rows.
  */
 export function createAgentRow(
   initial: AgentRowModel,

@@ -6,6 +6,8 @@
 
 const assert = require("node:assert/strict");
 const crypto = require("node:crypto");
+const http = require("node:http");
+const https = require("node:https");
 const path = require("node:path");
 const { startFixture } = require("./unified_reopen_fixture.cjs");
 const { startWorkspaceFixture } = require("./workspace_fixture.cjs");
@@ -34,17 +36,36 @@ function makeAuthority(n) {
   };
 }
 
+function postControlJSON(url, body) {
+  return new Promise((resolve, reject) => {
+    const parsed = new URL(url);
+    const payload = JSON.stringify(body);
+    const transport = parsed.protocol === "https:" ? https : http;
+    const req = transport.request(parsed, {
+      method: "POST",
+      rejectUnauthorized: false,
+      headers: { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(payload) },
+    }, (res) => {
+      const chunks = [];
+      res.on("data", (chunk) => chunks.push(chunk));
+      res.on("end", () => {
+        if (res.statusCode !== 200) {
+          reject(new Error(`fixture control returned ${res.statusCode}: ${Buffer.concat(chunks).toString("utf8")}`));
+          return;
+        }
+        resolve(JSON.parse(Buffer.concat(chunks).toString("utf8")));
+      });
+    });
+    req.on("error", reject);
+    req.write(payload);
+    req.end();
+  });
+}
+
 async function runWorkspaceAgentsGate(browser) {
   const useTLS = ENGINE === "webkit";
   const fixture = await startWorkspaceFixture(UI, { tls: useTLS, playwrightScreenshotStyle: true });
-  const control = async (body) => {
-    const res = await fetch(`${fixture.origin}/__fixture/control`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body),
-    });
-    assert.equal(res.status, 200, `fixture control returned ${res.status}`);
-  };
+  const control = (body) => postControlJSON(`${fixture.origin}/__fixture/control`, body);
   const leaf = (name) => ({ kind: "leaf", session: { realm: "local", server: "private", name }, on_missing: "offer" });
   const nowSec = Math.floor(Date.now() / 1000);
 
