@@ -51,12 +51,22 @@ func TestRecordingFoundingPermitSurvivesCallerTimeout(t *testing.T) {
 	})
 	first := fixture.startPaneCommand(t, "permit-first", "sleep 60")
 	second := fixture.startPaneCommand(t, "permit-second", "sleep 60")
-	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	done := make(chan error, 1)
 	go func() { _, err := fixture.effects.AdoptSession(ctx, first); done <- err }()
-	<-entered
-	if err := <-done; !errors.Is(err, context.DeadlineExceeded) {
+	select {
+	case <-entered:
+		cancel()
+	case err := <-done:
+		close(release)
+		t.Fatalf("AdoptSession returned before readiness edge: %v", err)
+	case <-time.After(10 * time.Second):
+		cancel()
+		close(release)
+		t.Fatal("timed out waiting for readiness edge")
+	}
+	if err := <-done; !errors.Is(err, context.Canceled) {
 		close(release)
 		t.Fatal(err)
 	}
