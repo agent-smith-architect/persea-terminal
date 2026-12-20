@@ -23,6 +23,7 @@ export type WorkspaceDashboardOverlayOptions = Readonly<{
   onEditActiveWorkspace: () => void;
   onFocusActiveSession: (session: DashboardSession) => boolean;
   onAddSessionPane: (session: DashboardSession) => boolean;
+  onInsertReference?: (text: string, session: DashboardSession, beforeFocus?: () => void) => boolean;
   onWorkspacesMutated?: (records: readonly WorkspaceRecord[]) => void;
   onStateChange?: (open: boolean) => void;
   onRestoreFocus?: (reason: "escape" | "scrim" | "close" | "toggle" | "action") => void;
@@ -159,6 +160,15 @@ export class WorkspaceDashboardOverlay {
           if (ok) this.close("action", false);
           return ok;
         },
+        ...(this.options.onInsertReference
+          ? {
+            onInsertReference: (text: string, session: DashboardSession) => {
+              // Remove overlay inertness via beforeFocus BEFORE Composer calls
+              // textarea.focus() so Chromium & WebKit actually grant focus.
+              return this.options.onInsertReference!(text, session, () => this.close("action", false));
+            },
+          }
+          : {}),
         onWorkspacesMutated: this.options.onWorkspacesMutated,
       });
       this.dashboard = new Dashboard(this.dashboardRoot, undefined, this.options.preferences, host);

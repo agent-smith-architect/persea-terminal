@@ -8337,6 +8337,15 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     return this.composer.appendDraftText(text, opts);
   }
 
+  /** Opens the terminal switcher popover directly on the Agents tab (Alt+Shift+F6, A). */
+  openAgentSwitcher(): boolean {
+    if (this.closed || !this.identitySessionSwitcher) return false;
+    this.setIdentityDetails(true);
+    this.identitySessionSwitcher.setViewMode("agents");
+    this.identitySessionSwitcher.search.focus({ preventScroll: true });
+    return true;
+  }
+
   committedGeometry(): Readonly<{ columns: number; rows: number; committed: boolean }> {
     return Object.freeze({ columns: this.committedColumns, rows: this.committedRows, committed: this.committed });
   }
@@ -8363,6 +8372,15 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
         },
       } : {}),
       ...(callbacks.loadWorkspaces ? { loadWorkspaces: callbacks.loadWorkspaces } : {}),
+      ...(callbacks.workspaceNamesForSession ? { workspaceNamesForSession: callbacks.workspaceNamesForSession } : {}),
+      ...(callbacks.activeWorkspaceLabel ? { activeWorkspaceLabel: callbacks.activeWorkspaceLabel } : {}),
+      insertReference: (text: string) => {
+        const res = this.stageComposerText(text, {
+          focus: true,
+          beforeFocus: () => { this.setIdentityDetails(false); },
+        });
+        return res === "staged_durable" || res === "staged_ephemeral";
+      },
     });
   }
 
@@ -8641,6 +8659,8 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     canSplitSession?: SessionSwitcherHostCallbacks["canSplitSession"];
     splitSession?: SessionSwitcherHostCallbacks["splitSession"];
     loadWorkspaces?: SessionSwitcherHostCallbacks["loadWorkspaces"];
+    workspaceNamesForSession?: SessionSwitcherHostCallbacks["workspaceNamesForSession"];
+    activeWorkspaceLabel?: SessionSwitcherHostCallbacks["activeWorkspaceLabel"];
     beginFileActivation?: UnifiedTerminalPageOptions["beginFileActivation"];
     onOpenFile?: UnifiedTerminalPageOptions["onOpenFile"];
     onBrowseFiles?: UnifiedTerminalPageOptions["onBrowseFiles"];
@@ -8674,6 +8694,8 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       ...(next.canSplitSession ? { canSplitSession: next.canSplitSession } : {}),
       ...(next.splitSession ? { splitSession: next.splitSession } : {}),
       ...(next.loadWorkspaces ? { loadWorkspaces: next.loadWorkspaces } : {}),
+      ...(next.workspaceNamesForSession ? { workspaceNamesForSession: next.workspaceNamesForSession } : {}),
+      ...(next.activeWorkspaceLabel ? { activeWorkspaceLabel: next.activeWorkspaceLabel } : {}),
     });
     this.identitySessionSwitcher?.setHostCallbacks(this.buildSwitcherHostCallbacks());
   }

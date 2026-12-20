@@ -1,0 +1,212 @@
+package main
+
+import (
+	"bytes"
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+
+	"persea-terminal/internal/proto"
+)
+
+func TestSelectAgentCandidateForegroundAndNestedParentGuard(t *testing.T) {
+	t.Parallel()
+	const paneTTY = uint64(34821)
+	procs := map[int]procStatEntry{
+		100: {PID: 100, Comm: "bash", State: "S", PPID: 1, PGRP: 100, TTYNr: paneTTY, TPGID: 200, StartTime: 1000, UID: 1000},
+		200: {PID: 200, Comm: "agy", State: "S", PPID: 100, PGRP: 200, TTYNr: paneTTY, TPGID: 200, StartTime: 2000, UID: 1000},
+		201: {PID: 201, Comm: "sh", State: "S", PPID: 200, PGRP: 200, TTYNr: 0, TPGID: 0, StartTime: 2010, UID: 1000},
+		202: {PID: 202, Comm: "persea-agy-hook", State: "S", PPID: 201, PGRP: 200, TTYNr: 0, TPGID: 0, StartTime: 2020, UID: 1000},
+		// Background child sharing paneTTY with different process group (PGRP 250 != TPGID 200):
+		250: {PID: 250, Comm: "codex", State: "S", PPID: 100, PGRP: 250, TTYNr: paneTTY, TPGID: 200, StartTime: 2500, UID: 1000},
+		// Headless sub-agent chain spawned by interactive agy (PID 200):
+		300: {PID: 300, Comm: "sh", State: "S", PPID: 200, PGRP: 300, TTYNr: 0, TPGID: 0, StartTime: 3000, UID: 1000},
+		301: {PID: 301, Comm: "agy", State: "S", PPID: 300, PGRP: 300, TTYNr: 0, TPGID: 0, StartTime: 3010, UID: 1000},
+		302: {PID: 302, Comm: "sh", State: "S", PPID: 301, PGRP: 300, TTYNr: 0, TPGID: 0, StartTime: 3020, UID: 1000},
+		303: {PID: 303, Comm: "persea-agy-hook", State: "S", PPID: 302, PGRP: 300, TTYNr: 0, TPGID: 0, StartTime: 3030, UID: 1000},
+		// Nested interactive child sharing paneTTY beneath already-marked agy:
+		400: {PID: 400, Comm: "codex", State: "S", PPID: 200, PGRP: 200, TTYNr: paneTTY, TPGID: 200, StartTime: 4000, UID: 1000},
+		401: {PID: 401, Comm: "sh", State: "S", PPID: 400, PGRP: 200, TTYNr: paneTTY, TPGID: 200, StartTime: 4010, UID: 1000},
+	}
+	reader := func(pid int) (procStatEntry, error) {
+		e, ok := procs[pid]
+		if !ok {
+			return procStatEntry{}, errors.New("not found")
+		}
+		return e, nil
+	}
+
+	// 1. Interactive foreground agy hook -> eligible.
+	chain, ok := collectAncestorsToPane(202, 100, 1000, reader)
+	if !ok {
+		t.Fatal("expected interactive hook chain to reach pane_pid")
+	}
+	cand := selectAgentCandidate(chain, false)
+	if cand.PID != 200 || !isForegroundOnPaneTTY(cand, 100, paneTTY, nil) {
+		t.Fatalf("expected foreground agy pid 200, got %+v", cand)
+	}
+
+	// 2. Background process sharing controlling TTY -> refused by foreground check.
+	bgChain, ok := collectAncestorsToPane(250, 100, 1000, reader)
+	if !ok {
+		t.Fatal("expected bg chain to reach pane_pid")
+	}
+	if isForegroundOnPaneTTY(selectAgentCandidate(bgChain, true), 100, paneTTY, nil) {
+		t.Fatal("background process sharing pane TTY must be refused")
+	}
+
+	// 3. Headless sub-agent hook -> refused (TTYNr == 0).
+	subChain, ok := collectAncestorsToPane(303, 100, 1000, reader)
+	if !ok {
+		t.Fatal("expected sub-agent chain to reach pane_pid")
+	}
+	if isForegroundOnPaneTTY(selectAgentCandidate(subChain, false), 100, paneTTY, nil) {
+		t.Fatal("headless sub-agent must be refused")
+	}
+
+	// 4. Nested child sharing foreground TTY beneath live marked parent -> blocked.
+	nestedChain, ok := collectAncestorsToPane(401, 100, 1000, reader)
+	if !ok {
+		t.Fatal("expected nested chain")
+	}
+	nestedCand := selectAgentCandidate(nestedChain, false)
+	parentMarker := &proto.AgentMarker{Version: 1, Kind: "antigravity", ID: "parent-conv", Pane: "%5", PID: 200, Start: 2000}
+	if !hasLiveMarkedParent(nestedChain, nestedCand, parentMarker, reader) {
+		t.Fatal("expected nested child blocked by live marked parent")
+	}
+	if hasLiveMarkedParent(chain, cand, parentMarker, reader) {
+		t.Fatal("parent updating itself must not be blocked")
+	}
+}
+
+func TestStrictGenerationAndConversationFencing(t *testing.T) {
+	t.Parallel()
+	candP1 := procStatEntry{PID: 200, StartTime: 2000}
+	candP2 := procStatEntry{PID: 300, StartTime: 3000}
+	markerB := proto.AgentMarker{Version: 1, Kind: "antigravity", ID: "conv-B", Pane: "%5", PID: 200, Start: 2000, Gen: "gen-B"}
+
+	// Delayed clear from conv-A / gen-A on the SAME PID must be REJECTED.
+	if clearMarkerAllowed(markerB, candP1, "gen-A", "conv-A", false) {
+		t.Fatal("stale gen-A/conv-A clear on same PID must be rejected")
+	}
+	if clearMarkerAllowed(markerB, candP1, "", "conv-A", false) {
+		t.Fatal("stale conv-A clear on same PID must be rejected")
+	}
+	// Delayed clear from old process P1 after conv-A resumed in new process P2 must be REJECTED.
+	markerResumed := proto.AgentMarker{Version: 1, Kind: "antigravity", ID: "conv-A", Pane: "%5", PID: 300, Start: 3000, Gen: "gen-P2"}
+	if clearMarkerAllowed(markerResumed, candP1, "", "conv-A", false) {
+		t.Fatal("old process P1 must not clear resumed conv-A in P2")
+	}
+	// Exact matching clear succeeds.
+	if !clearMarkerAllowed(markerB, candP1, "gen-B", "conv-B", false) {
+		t.Fatal("exact matching clear should succeed")
+	}
+	if !clearMarkerAllowed(markerResumed, candP2, "gen-P2", "conv-A", false) {
+		t.Fatal("exact matching resumed clear should succeed")
+	}
+
+	// Delayed Stop (--update-only) for conv-A on SAME PID must NOT overwrite conv-B.
+	if updateOnlyAllowed(&markerB, candP1, "antigravity", "", "conv-A") {
+		t.Fatal("delayed Stop for conv-A must not overwrite conv-B on same PID")
+	}
+	if updateOnlyAllowed(&markerB, candP1, "antigravity", "gen-A", "conv-B") {
+		t.Fatal("mismatched generation update-only must be rejected")
+	}
+	if !updateOnlyAllowed(&markerB, candP1, "antigravity", "gen-B", "conv-B") {
+		t.Fatal("matching update-only should succeed")
+	}
+}
+
+func TestAgentMarkQuietOutsideTmuxDoesNotRequireAgentSocket(t *testing.T) {
+	t.Setenv("TMUX", "")
+	t.Setenv("TMUX_PANE", "")
+	t.Setenv("PERSEA_AGENT_SOCKET", "")
+	t.Setenv("PERSEA_URL", "")
+	var out, errBuf bytes.Buffer
+	if err := runAgentCommand([]string{"mark", "--kind", "antigravity", "--id", "c1", "--quiet"}, &out, &errBuf); err != nil {
+		t.Fatalf("expected --quiet outside tmux to succeed silently, got: %v", err)
+	}
+	if err := runAgentCommand([]string{"mark", "--kind", "antigravity", "--id", "c1"}, &out, &errBuf); err == nil {
+		t.Fatal("expected non-quiet mark outside tmux to fail")
+	}
+}
+
+func TestAgentMarkLiveTmuxAtomicFencingWithoutForce(t *testing.T) {
+	if _, err := exec.LookPath("tmux"); err != nil {
+		t.Skip("tmux not installed")
+	}
+	tmp, err := os.MkdirTemp("", "ptmark-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(tmp) })
+	sock := filepath.Join(tmp, "tmux.sock")
+
+	run := func(args ...string) string {
+		t.Helper()
+		cmd := exec.Command("tmux", append([]string{"-S", sock, "-f", "/dev/null"}, args...)...)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("tmux %v failed: %v (%s)", args, err, string(out))
+		}
+		return strings.TrimSpace(string(out))
+	}
+	run("new-session", "-d", "-s", "demo", "sleep 30")
+	t.Cleanup(func() { _ = exec.Command("tmux", "-S", sock, "kill-server").Run() })
+
+	meta := run("display-message", "-p", "-t", "demo", "#{pane_id}\t#{pane_pid}")
+	parts := strings.Split(meta, "\t")
+	paneID := parts[0]
+	panePID, _ := strconv.Atoi(parts[1])
+
+	// Register conv-A / gen-A.
+	var out, errBuf bytes.Buffer
+	if err := runAgentCommand([]string{
+		"mark", "--tmux-socket", sock, "--pane", paneID, "--pid", strconv.Itoa(panePID),
+		"--kind", "antigravity", "--id", "conv-A", "--role", "subagent", "--state", "working",
+		"--cwd", "/tmp", "--title", "Task A", "--gen", "gen-A", "--force",
+	}, &out, &errBuf); err != nil {
+		t.Fatalf("mark A failed: %v", err)
+	}
+	// Replace with conv-B / gen-B on the exact same pane PID (simulating /new).
+	if err := runAgentCommand([]string{
+		"mark", "--tmux-socket", sock, "--pane", paneID, "--pid", strconv.Itoa(panePID),
+		"--kind", "antigravity", "--id", "conv-B", "--state", "working", "--gen", "gen-B", "--force",
+	}, &out, &errBuf); err != nil {
+		t.Fatalf("mark B failed: %v", err)
+	}
+
+	// Delayed Stop (--update-only) for conv-A MUST NOT overwrite conv-B!
+	if err := runAgentCommand([]string{
+		"mark", "--tmux-socket", sock, "--pane", paneID, "--pid", strconv.Itoa(panePID),
+		"--kind", "antigravity", "--id", "conv-A", "--state", "idle", "--update-only", "--force",
+	}, &out, &errBuf); err != nil {
+		t.Fatalf("update-only stale returned unexpected error: %v", err)
+	}
+	raw := run("display-message", "-p", "-t", paneID, "#{"+proto.AgentMarkerOption+"}")
+	m, ok := proto.DecodeAgentMarker([]byte(raw))
+	if !ok || m.ID != "conv-B" || m.State != proto.AgentStateWorking || m.Gen != "gen-B" {
+		t.Fatalf("delayed conv-A Stop clobbered conv-B: raw=%q decoded=%+v", raw, m)
+	}
+
+	// Atomic tmux if-shell CAS check: stale gen-A clear is a no-op; exact gen-B clear removes it!
+	uid := uint32(os.Getuid())
+	if err := runFencedTmuxMutation(sock, paneID, uid, "gen-A", true, ""); err != nil {
+		t.Fatalf("fenced clear gen-A error: %v", err)
+	}
+	stillThere := run("display-message", "-p", "-t", paneID, "#{"+proto.AgentMarkerOption+"}")
+	if !strings.Contains(stillThere, "conv-B") {
+		t.Fatalf("atomic CAS clear for stale gen-A erased conv-B: %q", stillThere)
+	}
+	if err := runFencedTmuxMutation(sock, paneID, uid, "gen-B", true, ""); err != nil {
+		t.Fatalf("fenced clear gen-B error: %v", err)
+	}
+	afterClear := run("display-message", "-p", "-t", paneID, "#{"+proto.AgentMarkerOption+"}")
+	if afterClear != "" {
+		t.Fatalf("expected atomic CAS clear of gen-B to remove marker, got %q", afterClear)
+	}
+}

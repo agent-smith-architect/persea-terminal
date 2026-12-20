@@ -35,6 +35,12 @@ import {
   readComposerSessionOpen,
   saveComposerSessionOpen,
 } from "./composer_session_state";
+import {
+  MAX_COMPOSER_DRAFT_AGE_MS,
+  deleteStoredComposerDraft,
+  readStoredComposerDraft,
+  writeStoredComposerDraft,
+} from "./composer_draft_store";
 import type { ReviewComposerStageResult } from "./file_review_notes";
 import type { InputDelivery } from "./input_results";
 import { bindKeyboardPreservingActivation } from "./keyboard_preserving_button";
@@ -137,8 +143,8 @@ const DRAFT_STORAGE_PREFIX = "persea-terminal.composer.draft.v1.";
 // CSS-free for standalone esbuild test harnesses).
 const MAX_COMPOSER_INPUT_BYTES = 262_144;
 const MAX_STORED_BYTES = 128 * 1024;
-const MAX_STORED_AGE_MS = 24 * 60 * 60 * 1000;
-const SAVE_DEBOUNCE_MS = 400;
+const MAX_STORED_AGE_MS = MAX_COMPOSER_DRAFT_AGE_MS;
+const SAVE_DEBOUNCE_MS = 200;
 const HISTORY_CLEAR_ARM_GUARD_MS = 400;
 const SMART_PUNCTUATION = /[\u2014\u2013\u201c\u201d\u2018\u2019]/;
 const SMART_PUNCTUATION_GLOBAL = /[\u2014\u2013\u201c\u201d\u2018\u2019]/g;
@@ -248,6 +254,8 @@ export class Composer {
   private lastSentTextLength = 0;
   private lastDraftPresence: boolean | undefined;
   private storageDegraded = false;
+  private draftDirty = false;
+  private lastSyncedDraftAt = 0;
   private saveTimer: number | undefined;
   private measureFrame: number | undefined;
   private focusRevealFrame: number | undefined;
@@ -603,6 +611,11 @@ export class Composer {
     this.applyMode();
     this.options.page.style.setProperty("--persea-composer-font-size", `${this.fontSize}px`);
     this.options.page.dataset.composerFont = String(this.fontSize);
+    // Reopen silently (without focusing the textarea / popping the mobile
+    // keyboard) only when a non-empty persisted draft was actually recovered.
+    if (this.currentScope !== undefined && this.textValue.length > 0) {
+      this.setOpen(true, false);
+    }
     this.render();
 
     this.unsubscribeHistory = subscribeComposerHistory(this.onHistoryStoreChange);
@@ -610,6 +623,7 @@ export class Composer {
     document.addEventListener("visibilitychange", this.onVisibilityChange);
     window.addEventListener("blur", this.endTextareaGestures);
     window.addEventListener("pagehide", this.onPageHide);
+    this.textarea.addEventListener("blur", this.onTextareaBlur);
     this.resizeObserver = typeof ResizeObserver === "function"
       ? new ResizeObserver(() => {
         if (!this.presented || !this.panel.isConnected) return;
@@ -699,10 +713,12 @@ export class Composer {
     this.deliveryNotice = "";
     delete this.panel.dataset.sentReopened;
     this.storageDegraded = this.storageKey === undefined;
+    this.draftDirty = false;
+    this.lastSyncedDraftAt = 0;
     this.restoreStoredDraft();
     this.syncResizeTarget(this.options.preferences());
     this.contentState = this.hasInsertableContent() ? "draft" : "empty";
-    this.setOpen(readComposerSessionOpen(storageScope), false);
+    this.setOpen(this.textValue.length > 0 || readComposerSessionOpen(storageScope), false);
     this.render();
   }
 
@@ -797,7 +813,7 @@ export class Composer {
     if (this.contentState !== "guard") {
       this.contentState = availability.canInject ? "draft" : "blocked";
     }
-    const persisted = this.flushStoredDraft();
+    const persisted = this.flushStoredDraft(true);
     this.render();
     this.scheduleInsetPublication();
     if (opts?.focus) {
@@ -992,6 +1008,7 @@ export class Composer {
     document.removeEventListener("visibilitychange", this.onVisibilityChange);
     window.removeEventListener("blur", this.endTextareaGestures);
     window.removeEventListener("pagehide", this.onPageHide);
+    this.textarea.removeEventListener("blur", this.onTextareaBlur);
     this.textarea.removeEventListener("input", this.onInput);
     this.textarea.removeEventListener("keydown", this.onTextareaKeydown);
     this.textarea.removeEventListener("focus", this.onTextareaFocus);
@@ -1207,6 +1224,9 @@ export class Composer {
     if (result !== "SENT") {
       this.pendingInsert = undefined;
       this.contentState = "blocked";
+      // Settle any pending debounced draft flush BEFORE showing the refusal
+      // notice so a timer firing 100ms later cannot overwrite the refusal text.
+      this.flushStoredDraft();
       this.render(result === "REFUSED_DESTROYED" ? "This page is closed."
         : result === "NOT_SENT" ? "Not sent \u2014 the connection is not ready. Your text is kept."
           : result === "TOO_LARGE" ? "Too long to insert at once. Your text is kept."
@@ -1659,6 +1679,7 @@ export class Composer {
   }
 
   private scheduleStoredDraft(): void {
+    this.draftDirty = true;
     if (this.saveTimer !== undefined) window.clearTimeout(this.saveTimer);
     this.saveTimer = window.setTimeout(() => {
       this.saveTimer = undefined;
@@ -1666,45 +1687,56 @@ export class Composer {
     }, SAVE_DEBOUNCE_MS);
   }
 
-  private flushStoredDraft(): boolean {
+  private flushStoredDraft(force = false): boolean {
     if (this.saveTimer !== undefined) {
       window.clearTimeout(this.saveTimer);
       this.saveTimer = undefined;
     }
+    // Never let an unmodified or empty sibling tab erase or resurrect a draft
+    // written or sent by another tab on the same session incarnation.
+    if (!force && !this.draftDirty) {
+      return !this.storageDegraded;
+    }
+    const wasDegraded = this.storageDegraded;
     const text = this.text();
     if (text.length === 0) {
+      this.draftDirty = false;
+      this.lastSyncedDraftAt = Date.now();
       this.deleteStoredDraft();
       return true;
     }
     if (!this.storageKey) {
       this.storageDegraded = true;
-      this.render();
+      if (!wasDegraded) this.render();
       return false;
     }
-    const value = JSON.stringify({ text, mode: this.mode, size: this.size, savedAt: Date.now() } satisfies StoredDraft);
+    const savedAt = Date.now();
+    const value = JSON.stringify({ text, mode: this.mode, size: this.size, savedAt } satisfies StoredDraft);
     if (new TextEncoder().encode(value).byteLength > MAX_STORED_BYTES) {
       this.storageDegraded = true;
       this.storageFailures += 1;
-      this.render();
+      if (!wasDegraded) this.render();
       return false;
     }
-    try {
-      window.sessionStorage.setItem(this.storageKey, value);
-      this.storageDegraded = false;
+    const result = writeStoredComposerDraft(this.storageKey, value, savedAt);
+    if (result.stored) {
+      this.draftDirty = false;
+      this.lastSyncedDraftAt = savedAt;
+      this.storageDegraded = !result.durable;
       this.storageWrites += 1;
-      return true;
-    } catch {
-      this.storageDegraded = true;
-      this.storageFailures += 1;
-      this.render();
-      return false;
+      if (this.storageDegraded !== wasDegraded) this.render();
+      return result.durable;
     }
+    this.storageDegraded = true;
+    this.storageFailures += 1;
+    if (!wasDegraded) this.render();
+    return false;
   }
 
   private restoreStoredDraft(): void {
     if (!this.storageKey) return;
     try {
-      const raw = window.sessionStorage.getItem(this.storageKey);
+      const { raw, durable } = readStoredComposerDraft(this.storageKey);
       if (raw === null) return;
       const parsed = JSON.parse(raw) as Partial<StoredDraft>;
       if (typeof parsed.text !== "string"
@@ -1715,28 +1747,30 @@ export class Composer {
         throw new Error("stored composer draft is malformed");
       }
       if (Date.now() - parsed.savedAt > MAX_STORED_AGE_MS || parsed.savedAt > Date.now() + 60_000) {
-        window.sessionStorage.removeItem(this.storageKey);
+        deleteStoredComposerDraft(this.storageKey);
         return;
       }
       if (new TextEncoder().encode(raw).byteLength > MAX_STORED_BYTES) {
-        window.sessionStorage.removeItem(this.storageKey);
+        deleteStoredComposerDraft(this.storageKey);
         throw new Error("stored composer draft is oversized");
       }
       this.setText(parsed.text);
       this.mode = "code";
       if (this.heightOverride === null) this.size = parsed.size;
+      this.draftDirty = false;
+      this.lastSyncedDraftAt = parsed.savedAt;
+      this.storageDegraded = !durable;
     } catch {
-      try { window.sessionStorage.removeItem(this.storageKey); } catch { /* already degraded */ }
+      try { deleteStoredComposerDraft(this.storageKey); } catch { /* already degraded */ }
       this.storageDegraded = true;
       this.storageFailures += 1;
     }
   }
 
   private deleteStoredDraft(): void {
+    this.draftDirty = false;
     if (!this.storageKey) return;
-    try {
-      window.sessionStorage.removeItem(this.storageKey);
-    } catch {
+    if (!deleteStoredComposerDraft(this.storageKey)) {
       this.storageDegraded = true;
       this.storageFailures += 1;
     }
@@ -2446,6 +2480,38 @@ export class Composer {
 
   private readonly onWindowStorage = (event: StorageEvent): void => {
     if (this.destroyed) return;
+    if (this.storageKey && (event.key === null || event.key === this.storageKey)) {
+      // Cross-tab draft synchronization: if this tab has no unpersisted local
+      // edits, honor deletions (e.g. another tab sent the draft) and newer
+      // writes so sent text is never resurrected and newer drafts stay current.
+      if (!this.draftDirty && this.pendingInsert === undefined) {
+        if (event.newValue === null) {
+          if (this.textValue.length > 0) {
+            this.setText("");
+            this.lastSyncedDraftAt = Date.now();
+            this.contentState = this.hasInsertableContent() ? "draft" : "empty";
+            this.render();
+          }
+        } else {
+          try {
+            const parsed = JSON.parse(event.newValue) as Partial<StoredDraft>;
+            if (
+              typeof parsed.text === "string"
+              && typeof parsed.savedAt === "number"
+              && Number.isFinite(parsed.savedAt)
+              && parsed.savedAt > this.lastSyncedDraftAt
+              && Date.now() - parsed.savedAt <= MAX_STORED_AGE_MS
+            ) {
+              this.setText(parsed.text);
+              this.lastSyncedDraftAt = parsed.savedAt;
+              this.contentState = this.hasInsertableContent() ? "draft" : "empty";
+              this.render();
+            }
+          } catch { /* ignore malformed foreign storage entry */ }
+        }
+      }
+      if (event.key === this.storageKey) return;
+    }
     if (event.key !== null && event.key !== COMPOSER_HISTORY_STORAGE_KEY) return;
     this.resetHistoryBrowse();
     if (this.historyOpen) this.renderHistoryPopover();
@@ -2458,6 +2524,10 @@ export class Composer {
     }
   };
   private readonly onPageHide = (): void => { this.flushStoredDraft(); };
+
+  private readonly onTextareaBlur = (): void => {
+    if (!this.destroyed) this.flushStoredDraft();
+  };
   private readonly onTextareaPointerDown: EventListener = (event) => {
     this.textareaPointers.add((event as PointerEvent).pointerId);
     this.resetHistoryBrowse();

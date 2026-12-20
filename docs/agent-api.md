@@ -11,7 +11,7 @@ Every agent operation runs inside the same single-operator security boundary as 
    - **Local `AF_UNIX` agent socket (opt-in, disabled by default):** When `front.agent_api.enabled` is set to `true` in `/etc/persea-terminal/host.json`, the front door also serves `/api/agent/v1/...` on `/var/lib/persea-terminal-agent/agent.sock` (mode `0600` when only the front user is allowed, or `0660` inside a `2710` `front.user:front.group` directory when additional host UIDs are allowed). Every connection is authenticated via `SO_PEERCRED` against `allowed_uids`. Browser-only routes (`/api/session-metadata`, `/api/agent-takeover`, `/api/aliases`, etc.) are **not** mounted on the local Unix socket.
 2. **Human always wins:**
    - Any WebSocket terminal keystroke from a human browser immediately clears active agent leases on that session and pauses agent writes for a 10-second quiet window (`409 human_active`).
-   - Clicking **Take over** on a session card in the Dashboard immediately pauses agent writes for 10 minutes (`409 human_active`) until the operator clicks **Resume agents** or the pause expires.
+   - Clicking **Take over** on a session card in the Dashboard immediately pauses agent writes for 10 minutes (`409 human_active`) until the operator clicks **Resume API** or the pause expires.
 3. **Protection lock and trust boundary:**
    - Checking **Protect from agents (read-only)** on a session in the Dashboard (`PUT /api/session-metadata`) binds a protection lock to the session's full incarnation (surviving tmux renames) and blocks all agent writes (`403 session_protected`). If `session-metadata.json` fails to load or faults, agent writes fail closed (`503 session_metadata_unavailable`).
    - `/api/agent/v1/sessions/.../metadata` allows setting `protected: true` but refuses clearing `protected: true` to `false` (`403 session_protected`).
@@ -36,7 +36,9 @@ All endpoints return `Cache-Control: no-store` and `application/json`. Mutating 
 
 | Method & Path | Purpose |
 |---|---|
-| `GET /api/agent/v1/overview` | Combined view of all saved workflows (with resolved live member status) and all live sessions across realms (`pane_command`, `pane_path`, `alternate_screen`, `role`, `note`, `protected`, `agent_active`, `human_active`, `human_paused`, `alias`, `output_activity`). Optional query params: `q=<substring>` (filters sessions and workflows), `preview=1` (includes up to 24 recent pane previews). |
+| `GET /api/agent/v1/overview` | Combined view of all saved workflows (with resolved live member status) and all live sessions across realms (`pane_command`, `pane_path`, `alternate_screen`, `role`, `note`, `protected`, `agent_active`, `human_active`, `human_paused`, `alias`, `output_activity`, plus optional live coding-agent occupant metadata `agent`, `workspaces`, and incarnation-pinned `reference`). Optional query params: `q=<substring>` (filters sessions and workflows), `agent=any\|<provider>` (filters to sessions with a live verified coding-agent occupant), `role=primary\|subagent\|worker\|ephemeral` (filters by occupant role), `workspace=<name\|id>` (filters to sessions belonging to a saved workspace), `preview=1` (includes up to 24 recent pane previews). |
+| `GET /api/agent/v1/describe` | Read-only incarnation-pinned resolution for a `persea:v1:...` handoff reference (`?ref=persea:v1:...`). Returns `status` (`live`, `conversation_changed`, `session_ended`, or `evidence_incomplete`) plus current pane metadata and a shell-safe `snapshot_command` only when `status == "live"`. |
+| `GET /api/agent/v1/snapshot` | Read-only incarnation-pinned pane capture (`?ref=persea:v1:...`, optional `format=plain\|ansi`, `lines=1..10000`). Revalidates the pinned session incarnation and conversation ID before reading (`409 conversation_changed`, `410 stale_target`, `503 evidence_incomplete`). |
 | `GET /api/agent/v1/workflows` | List saved workspaces/workflows. |
 | `POST /api/agent/v1/workflows` | Create a saved workflow (`version: 1`, `name`, `tree`, optional `description`, optional `tags`). |
 | `PUT /api/agent/v1/workflows/{id}` | Update a workflow (`If-Match: "<revision>"`). |
@@ -80,12 +82,21 @@ Commands that target a session (`read`, `wait`, `send`, `note`) accept any of:
 ### Examples
 
 ```sh
-# Inspect workflows and live sessions
+# Inspect workflows and live sessions (with optional agent/role/workspace filters)
 persea-terminal agent overview
+persea-terminal agent overview --agent any --workspace Backend --json
 persea-terminal agent find backend --preview
 
-# Read recent output from a session
+# Resolve an incarnation-pinned handoff reference read-only
+persea-terminal agent describe persea:v1:<ref> --json
+
+# Opt-in local pane metadata publisher (no agent API socket required; see contrib/agent-hooks/)
+persea-terminal agent mark --check
+persea-terminal agent mark --kind antigravity --id <conv-id> --state working --cwd "$PWD" --quiet
+
+# Read recent output from a session (or an incarnation-pinned persea:v1:... reference)
 persea-terminal agent read api --lines 80
+persea-terminal agent read persea:v1:<ref> --lines 80
 persea-terminal agent read deploy-lane:api-server --ansi
 
 # Send a guarded command and wait for completion

@@ -52,23 +52,23 @@ var (
 )
 
 type Server struct {
-	socketPath          string
-	config              config.Broker
-	images              *imageStager
-	files               *fileBrowser
-	reviews             *reviewStore
-	notes               *noteStore
-	ephemeral           *ephemeralManager
-	panes               *paneRegistry
-	birth               sessionBirthEffect
-	unified             *UnifiedDevPaneEffects
-	inventoryTurn       atomic.Uint64
-	imageStageTimeout   time.Duration
-	stageMu             sync.Mutex
-	stageInFlightBytes  int64
-	stageInFlightCount  int
-	stageByteLimit      int64
-	stageCountLimit     int
+	socketPath         string
+	config             config.Broker
+	images             *imageStager
+	files              *fileBrowser
+	reviews            *reviewStore
+	notes              *noteStore
+	ephemeral          *ephemeralManager
+	panes              *paneRegistry
+	birth              sessionBirthEffect
+	unified            *UnifiedDevPaneEffects
+	inventoryTurn      atomic.Uint64
+	imageStageTimeout  time.Duration
+	stageMu            sync.Mutex
+	stageInFlightBytes int64
+	stageInFlightCount int
+	stageByteLimit     int64
+	stageCountLimit    int
 }
 
 func (s *Server) admitStagePayload(size int64) (func(), bool) {
@@ -131,13 +131,13 @@ type unifiedAttachmentFrameWriter struct {
 	live             bool
 	closing          bool
 	terminatedReason proto.SubscriberCloseReason
-	source     string
-	epochID    uint64
-	cut        uint64
-	backlog         []unifiedjournal.Event
-	admissionTarget int64
-	tail            *unifiedDevSubscriber
-	cancel     func()
+	source           string
+	epochID          uint64
+	cut              uint64
+	backlog          []unifiedjournal.Event
+	admissionTarget  int64
+	tail             *unifiedDevSubscriber
+	cancel           func()
 	// delivered is the last committed event this writer has written, from the
 	// snapshot, the live queue or a catch-up read. Set at PREPARE and owned by
 	// streamTail afterwards; a catch-up read starts after it.
@@ -2574,6 +2574,13 @@ func inventoryPayload(servers []proto.ServerInventory) ([]byte, error) {
 		if err != nil || len(payload) <= proto.MaxControl {
 			return payload, err
 		}
+		// Preserve ordinary terminal sessions before dropping any row: strip
+		// optional agent occupancy metadata per server first when approaching
+		// the control-frame cap, marking AgentTruncated so callers distinguish
+		// omitted metadata from changed conversations.
+		if stripServerAgentProjections(servers) {
+			continue
+		}
 		trimmed := false
 		for i := len(servers) - 1; i >= 0; i-- {
 			if n := len(servers[i].Sessions); n > 0 {
@@ -2655,19 +2662,24 @@ func (s *Server) readInventoryServer(server config.TmuxServer, budget int) inven
 		visibleFilter = "#{&&:" + visibleFilter + ",#{||:#{==:#{m:" + ephemeralSessionPrefix + strings.Repeat("[0-9a-f]", ephemeralNonceHexLength) + ",#{session_name}},0},#{!=:#{" + ephemeralMarkerOption + "},1}}}"
 	}
 	fixedFormat := "#{session_id}\t#{session_name}\t#{window_width}\t#{window_height}\t#{session_attached}\t#{session_activity}\t#{session_created}\t#{alternate_on}\t#{window_panes}\t#{session_windows}\t#{W:#{window_activity} }\t" + shadowMarkerFlags
-	var format string
-	var args []string
-	if budget <= 0 {
-		// Only the selected server needs hidden-row metadata. Avoid expanding
-		// it for every configured selector while retaining every visible row.
-		format = rowSent + fixedFormat + colSent + "#{pane_current_command}" + colSent + "#{pane_current_path}" + endSent
-		args = []string{"list-sessions", "-F", format, "-f", visibleFilter}
-	} else {
+	visibleSuffix := colSent + "#{pane_current_command}" + colSent + "#{pane_current_path}" + colSent + "#{pane_id}" + colSent + "#{pane_pid}" + colSent + boundedAgentMarkerFormat
+	baselineSuffix := colSent + "#{pane_current_command}" + colSent + "#{pane_current_path}"
+	buildListArgs := func(suffix string) []string {
+		if budget <= 0 {
+			// Only the selected server needs hidden-row metadata. Avoid expanding
+			// it for every configured selector while retaining every visible row.
+			return []string{"list-sessions", "-F", rowSent + fixedFormat + suffix + endSent, "-f", visibleFilter}
+		}
 		// Conditional expansion skips free-text pane facts for shadow rows.
-		format = rowSent + fixedFormat + "#{?" + visibleFilter + "," + colSent + "#{pane_current_command}" + colSent + "#{pane_current_path},}" + endSent
-		args = []string{"list-sessions", "-F", format}
+		return []string{"list-sessions", "-F", rowSent + fixedFormat + "#{?" + visibleFilter + "," + suffix + ",}" + endSent}
 	}
-	out, err := tmuxOutput(server, args...)
+	out, err := tmuxOutput(server, buildListArgs(visibleSuffix)...)
+	if err != nil && strings.Contains(err.Error(), "exceeded output limit") {
+		// Enriched agent metadata pushed tmux stdout over its 1 MiB cap: retry
+		// with the baseline listing so ordinary sessions stay accessible.
+		r.AgentTruncated = true
+		out, err = tmuxOutput(server, buildListArgs(baselineSuffix)...)
+	}
 	if err != nil {
 		r.Status = "error"
 		r.Error = err.Error()
@@ -2694,19 +2706,29 @@ func (s *Server) readInventoryServer(server config.TmuxServer, budget int) inven
 		if endIdx < 0 {
 			continue
 		}
-		parts := strings.SplitN(chunk[:endIdx], colSent, 3)
+		parts := strings.SplitN(chunk[:endIdx], colSent, 6)
 		fixed := parts[0]
 		snapshot.lines = append(snapshot.lines, fixed)
-		if len(parts) == 3 {
+		if len(parts) >= 3 {
 			if tabIdx := strings.IndexByte(fixed, '\t'); tabIdx > 0 {
 				sid := fixed[:tabIdx]
 				if validSessionID(sid) {
 					sanitizedPath := sanitizePaneFact(parts[2], 256)
-					snapshot.paneFacts[sid] = sessionPaneFact{
+					fact := sessionPaneFact{
 						command:   sanitizePaneFact(parts[1], 64),
 						path:      sanitizedPath,
 						pathLossy: sanitizedPath != parts[2],
 					}
+					if len(parts) == 6 {
+						if proto.ValidAgentPaneID(parts[3]) {
+							fact.paneID = parts[3]
+						}
+						if pid, err := strconv.Atoi(parts[4]); err == nil && pid > 0 {
+							fact.panePID = pid
+						}
+						fact.agentMarker = parts[5]
+					}
+					snapshot.paneFacts[sid] = fact
 				}
 			}
 		} else if tabIdx := strings.IndexByte(fixed, '\t'); tabIdx > 0 {
@@ -2775,6 +2797,15 @@ func (s *Server) projectInventoryServer(server config.TmuxServer, limit int, sna
 			PanePath:        fact.path,
 			PanePathLossy:   fact.pathLossy,
 			AlternateScreen: p[7] == "1",
+			Agent: resolveAgentOccupant(
+				context.Background(),
+				nil,
+				inc.UID,
+				fact.paneID,
+				fact.panePID,
+				fact.command,
+				fact.agentMarker,
+			),
 		}
 		if s.unified != nil {
 			row.Unified = s.unified.projectSession(server.Label, d.ID, parseUnifiedSessionFacts(p[7], p[8], p[9]))

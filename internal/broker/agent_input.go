@@ -24,9 +24,12 @@ import (
 var expectCommandRE = regexp.MustCompile(`^[A-Za-z0-9._+@:/ -]{1,128}$`)
 
 type sessionPaneFact struct {
-	command   string
-	path      string
-	pathLossy bool
+	command     string
+	path        string
+	pathLossy   bool
+	paneID      string
+	panePID     int
+	agentMarker string
 }
 
 // sanitizePaneFact strips control/format characters, normalizes invalid UTF-8,

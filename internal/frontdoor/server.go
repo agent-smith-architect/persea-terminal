@@ -230,34 +230,35 @@ func writeWSCloseReason(writes chan<- wsWrite, writerDone <-chan struct{}, code 
 }
 
 type sessionView struct {
-	Handles        capabilityHandles   `json:"handles"`
-	Handle         string              `json:"handle,omitempty"`
-	Realm          string              `json:"realm"`
-	Server         string              `json:"server"`
-	ServerStatus   string              `json:"server_status"`
-	SessionID      string              `json:"session_id"`
-	Name           string              `json:"name"`
-	Width          int                 `json:"width"`
-	Height         int                 `json:"height"`
-	Attached       int                 `json:"attached"`
-	Activity        int64               `json:"activity"`
-	OutputActivity  int64               `json:"output_activity,omitempty"`
-	PaneCommand     string              `json:"pane_command,omitempty"`
-	PanePath        string              `json:"pane_path,omitempty"`
-	PanePathLossy   bool                `json:"pane_path_lossy,omitempty"`
-	AlternateScreen bool                `json:"alternate_screen,omitempty"`
-	Authority       proto.Authority     `json:"authority"`
-	Alias           string              `json:"alias,omitempty"`
-	AliasState      string              `json:"alias_state,omitempty"`
-	Role             string              `json:"role,omitempty"`
-	Note             string              `json:"note,omitempty"`
-	Protected        bool                `json:"protected,omitempty"`
-	MetadataRevision uint64              `json:"metadata_revision,omitempty"`
-	AgentActive      *AgentActivityView  `json:"agent_active,omitempty"`
-	HumanPaused      bool                `json:"human_paused,omitempty"`
-	ExpiresAt       int64               `json:"expires_at"`
-	Unified         *unifiedSessionView `json:"unified,omitempty"`
-	authority       proto.Authority
+	Handles          capabilityHandles    `json:"handles"`
+	Handle           string               `json:"handle,omitempty"`
+	Realm            string               `json:"realm"`
+	Server           string               `json:"server"`
+	ServerStatus     string               `json:"server_status"`
+	SessionID        string               `json:"session_id"`
+	Name             string               `json:"name"`
+	Width            int                  `json:"width"`
+	Height           int                  `json:"height"`
+	Attached         int                  `json:"attached"`
+	Activity         int64                `json:"activity"`
+	OutputActivity   int64                `json:"output_activity,omitempty"`
+	PaneCommand      string               `json:"pane_command,omitempty"`
+	PanePath         string               `json:"pane_path,omitempty"`
+	PanePathLossy    bool                 `json:"pane_path_lossy,omitempty"`
+	AlternateScreen  bool                 `json:"alternate_screen,omitempty"`
+	Authority        proto.Authority      `json:"authority"`
+	Alias            string               `json:"alias,omitempty"`
+	AliasState       string               `json:"alias_state,omitempty"`
+	Role             string               `json:"role,omitempty"`
+	Note             string               `json:"note,omitempty"`
+	Protected        bool                 `json:"protected,omitempty"`
+	MetadataRevision uint64               `json:"metadata_revision,omitempty"`
+	AgentActive      *AgentActivityView   `json:"agent_active,omitempty"`
+	HumanPaused      bool                 `json:"human_paused,omitempty"`
+	ExpiresAt        int64                `json:"expires_at"`
+	Unified          *unifiedSessionView  `json:"unified,omitempty"`
+	Agent            *proto.AgentOccupant `json:"agent,omitempty"`
+	authority        proto.Authority
 }
 type unifiedSessionView struct {
 	State  string `json:"state"`
@@ -281,7 +282,7 @@ type serverView struct {
 	CanStageImages     bool                  `json:"can_stage_images,omitempty"`
 	CanCreateEphemeral bool                  `json:"can_create_ephemeral,omitempty"`
 	Sessions           []*sessionView        `json:"sessions"`
-	UnifiedDev     *unifiedDevLaunchView `json:"unified_dev,omitempty"`
+	UnifiedDev         *unifiedDevLaunchView `json:"unified_dev,omitempty"`
 	// complete is true when the list holds every session on the server, so a
 	// session that is not in it is gone.
 	complete bool
@@ -816,6 +817,7 @@ func hello(c net.Conn) error {
 	_, err := helloCaps(c)
 	return err
 }
+
 type ctxBoundConn struct {
 	net.Conn
 	stop func() bool
@@ -998,6 +1000,7 @@ func (s *Server) inventory(w http.ResponseWriter, r *http.Request) {
 					HumanPaused:      act.HumanPaused,
 					ExpiresAt:        expires,
 					Unified:          bindUnifiedSession(ss.Unified),
+					Agent:            bindAgentOccupant(ss.Agent),
 					authority:        ss.Authority,
 				}
 				if !s.cfg.Ingress.PeerUIDConfigured {

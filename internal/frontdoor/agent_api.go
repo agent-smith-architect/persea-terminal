@@ -43,6 +43,8 @@ func (s *Server) withAgentLimit(next http.HandlerFunc) http.HandlerFunc {
 
 func (s *Server) registerAgentRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/agent/v1/overview", s.withAgentLimit(s.agentOverview))
+	mux.HandleFunc("GET /api/agent/v1/describe", s.withAgentLimit(s.agentDescribe))
+	mux.HandleFunc("GET /api/agent/v1/snapshot", s.withAgentLimit(s.agentRefSnapshot))
 	mux.HandleFunc("GET /api/agent/v1/workflows", s.withAgentLimit(s.agentListWorkflows))
 	mux.HandleFunc("POST /api/agent/v1/workflows", s.withAgentLimit(s.agentCreateWorkflow))
 	mux.HandleFunc("PUT /api/agent/v1/workflows/{id}", s.withAgentLimit(s.agentUpdateWorkflow))
@@ -105,29 +107,32 @@ func writeAgentError(w http.ResponseWriter, status int, code, detail string) {
 }
 
 type agentSessionOverview struct {
-	Realm            string              `json:"realm"`
-	Server           string              `json:"server"`
-	ServerStatus     string              `json:"server_status"`
-	SessionID        string              `json:"session_id"`
-	Name             string              `json:"name"`
-	Alias            string              `json:"alias,omitempty"`
-	Width            int                 `json:"width"`
-	Height           int                 `json:"height"`
-	Attached         int                 `json:"attached"`
-	Activity         int64               `json:"activity"`
-	OutputActivity   int64               `json:"output_activity,omitempty"`
-	PaneCommand      string              `json:"pane_command,omitempty"`
-	PanePath         string              `json:"pane_path,omitempty"`
-	AlternateScreen  bool                `json:"alternate_screen,omitempty"`
-	Unified          *unifiedSessionView `json:"unified,omitempty"`
-	Role             string              `json:"role,omitempty"`
-	Note             string              `json:"note,omitempty"`
-	Protected        bool                `json:"protected,omitempty"`
-	MetadataRevision uint64              `json:"metadata_revision,omitempty"`
-	AgentActive      *AgentActivityView  `json:"agent_active,omitempty"`
-	HumanActive      bool                `json:"human_active,omitempty"`
-	HumanPaused      bool                `json:"human_paused,omitempty"`
-	PreviewLines     []string            `json:"preview_lines,omitempty"`
+	Realm            string               `json:"realm"`
+	Server           string               `json:"server"`
+	ServerStatus     string               `json:"server_status"`
+	SessionID        string               `json:"session_id"`
+	Name             string               `json:"name"`
+	Alias            string               `json:"alias,omitempty"`
+	Width            int                  `json:"width"`
+	Height           int                  `json:"height"`
+	Attached         int                  `json:"attached"`
+	Activity         int64                `json:"activity"`
+	OutputActivity   int64                `json:"output_activity,omitempty"`
+	PaneCommand      string               `json:"pane_command,omitempty"`
+	PanePath         string               `json:"pane_path,omitempty"`
+	AlternateScreen  bool                 `json:"alternate_screen,omitempty"`
+	Unified          *unifiedSessionView  `json:"unified,omitempty"`
+	Role             string               `json:"role,omitempty"`
+	Note             string               `json:"note,omitempty"`
+	Protected        bool                 `json:"protected,omitempty"`
+	MetadataRevision uint64               `json:"metadata_revision,omitempty"`
+	AgentActive      *AgentActivityView   `json:"agent_active,omitempty"`
+	HumanActive      bool                 `json:"human_active,omitempty"`
+	HumanPaused      bool                 `json:"human_paused,omitempty"`
+	Agent            *proto.AgentOccupant `json:"agent,omitempty"`
+	Workspaces       []string             `json:"workspaces,omitempty"`
+	Reference        string               `json:"reference,omitempty"`
+	PreviewLines     []string             `json:"preview_lines,omitempty"`
 }
 
 type agentServerOverview struct {
@@ -190,15 +195,19 @@ func (s *Server) fetchAllRealmInventories(ctx context.Context) []realmInventoryR
 func (s *Server) agentOverview(w http.ResponseWriter, r *http.Request) {
 	query := r.URL.Query()
 	for k, vals := range query {
-		if (k != "preview" && k != "q") || len(vals) != 1 {
-			writeAgentError(w, http.StatusBadRequest, "invalid_request", "supported query parameters are preview and q")
+		if (k != "preview" && k != "q" && k != "agent" && k != "role" && k != "workspace") || len(vals) != 1 {
+			writeAgentError(w, http.StatusBadRequest, "invalid_request", "supported query parameters are preview, q, agent, role, and workspace")
 			return
 		}
 	}
 	wantPreview := query.Get("preview") == "1" || query.Get("preview") == "true"
 	filter := strings.ToLower(strings.TrimSpace(query.Get("q")))
+	agentFilter := strings.ToLower(strings.TrimSpace(query.Get("agent")))
+	roleFilter := strings.ToLower(strings.TrimSpace(query.Get("role")))
+	workspaceFilter := strings.ToLower(strings.TrimSpace(query.Get("workspace")))
 
 	results := s.fetchAllRealmInventories(r.Context())
+	wsBySession := s.workspaceNamesBySession()
 	aliasByAuth := map[string]string{}
 	if s.aliases != nil && s.aliasErr == nil {
 		for _, rec := range s.aliases.list() {
@@ -238,6 +247,8 @@ func (s *Server) agentOverview(w http.ResponseWriter, r *http.Request) {
 				meta, _, _ := s.sessionMetadata.lookup(realm.Name, bs.Label, ss.Name, &ss.Authority)
 				auth := ss.Authority
 				act := s.sessionActivityForSession(realm.Name, bs.Label, ss.Name, &auth)
+				occ := bindAgentOccupant(ss.Agent)
+				wsNames := wsBySession[sessionMetadataKey(realm.Name, bs.Label, ss.Name)]
 				item := agentSessionOverview{
 					Realm:            realm.Name,
 					Server:           bs.Label,
@@ -261,9 +272,12 @@ func (s *Server) agentOverview(w http.ResponseWriter, r *http.Request) {
 					AgentActive:      act.AgentActive,
 					HumanActive:      act.HumanActive,
 					HumanPaused:      act.HumanPaused,
+					Agent:            occ,
+					Workspaces:       wsNames,
+					Reference:        encodeSessionReference(ss.Authority, ss.Name, occ),
 				}
-				if filter != "" && !sessionMatchesAgentQuery(item, filter) {
-					liveByKey[sessionMetadataKey(item.Realm, item.Server, item.Name)] = item
+				liveByKey[sessionMetadataKey(item.Realm, item.Server, item.Name)] = item
+				if !sessionMatchesOverviewFilters(item, filter, agentFilter, roleFilter, workspaceFilter) {
 					continue
 				}
 				if wantPreview && previewBudget > 0 {
@@ -272,7 +286,6 @@ func (s *Server) agentOverview(w http.ResponseWriter, r *http.Request) {
 						item.PreviewLines = trimTrailingEmptyLines(outcome.rows)
 					}
 				}
-				liveByKey[sessionMetadataKey(item.Realm, item.Server, item.Name)] = item
 				sv.Sessions = append(sv.Sessions, item)
 			}
 			rv.Servers = append(rv.Servers, sv)
@@ -292,11 +305,54 @@ func (s *Server) agentOverview(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func sessionMatchesOverviewFilters(s agentSessionOverview, q, agentFilter, roleFilter, workspaceFilter string) bool {
+	if agentFilter != "" {
+		if s.Agent == nil {
+			return false
+		}
+		if agentFilter != "any" && agentFilter != "*" && canonicalAgentFilterKind(s.Agent.Kind) != canonicalAgentFilterKind(agentFilter) {
+			return false
+		}
+	}
+	if roleFilter != "" {
+		if s.Agent == nil {
+			return false
+		}
+		effRole := s.Agent.Role
+		if effRole == "" {
+			effRole = proto.AgentRolePrimary
+		}
+		if effRole != roleFilter {
+			return false
+		}
+	}
+	if workspaceFilter != "" {
+		matched := false
+		for _, ws := range s.Workspaces {
+			if strings.ToLower(ws) == workspaceFilter || strings.Contains(strings.ToLower(ws), workspaceFilter) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return false
+		}
+	}
+	if q != "" && !sessionMatchesAgentQuery(s, q) {
+		return false
+	}
+	return true
+}
+
 func sessionMatchesAgentQuery(s agentSessionOverview, q string) bool {
-	haystack := strings.ToLower(strings.Join([]string{
+	parts := []string{
 		s.Realm, s.Server, s.Name, s.Alias, s.Role, s.Note, s.PaneCommand, s.PanePath,
-	}, "\n"))
-	return strings.Contains(haystack, q)
+	}
+	if s.Agent != nil {
+		parts = append(parts, s.Agent.Kind, s.Agent.ID, s.Agent.Role, s.Agent.State, s.Agent.LaunchCWD, s.Agent.Title)
+	}
+	parts = append(parts, s.Workspaces...)
+	return strings.Contains(strings.ToLower(strings.Join(parts, "\n")), q)
 }
 
 func workflowMatchesAgentQuery(wf agentWorkflowOverview, q string) bool {
@@ -511,25 +567,35 @@ func (s *Server) resolveAgentSessionByIDOrName(ctx context.Context, realmName, s
 }
 
 func (s *Server) resolvePinnedAgentSession(ctx context.Context, realm config.Realm, pinned proto.Authority) (proto.Session, int, string) {
+	ss, _, status, code := s.resolvePinnedAgentSessionWithMeta(ctx, realm, pinned)
+	return ss, status, code
+}
+
+func (s *Server) resolvePinnedAgentSessionWithMeta(ctx context.Context, realm config.Realm, pinned proto.Authority) (proto.Session, bool, int, string) {
 	res := fetchRealmInventoryCtx(ctx, realm)
 	if res.err != nil {
-		return proto.Session{}, http.StatusServiceUnavailable, "broker_unavailable"
+		return proto.Session{}, false, http.StatusServiceUnavailable, "broker_unavailable"
 	}
 	for _, bs := range res.servers {
 		if bs.Label != pinned.Server {
 			continue
 		}
 		if bs.Status != "ok" {
-			return proto.Session{}, http.StatusServiceUnavailable, "server_unavailable"
+			return proto.Session{}, false, http.StatusServiceUnavailable, "server_unavailable"
 		}
 		for _, ss := range bs.Sessions {
 			if ss.Authority == pinned {
-				return ss, http.StatusOK, ""
+				return ss, bs.AgentTruncated, http.StatusOK, ""
 			}
 		}
-		return proto.Session{}, http.StatusGone, "stale_target"
+		if bs.Error != "" {
+			// Server inventory was truncated (e.g. session limit reached); absence
+			// does not establish that the pinned session ended.
+			return proto.Session{}, bs.AgentTruncated, http.StatusServiceUnavailable, "inventory_incomplete"
+		}
+		return proto.Session{}, bs.AgentTruncated, http.StatusGone, "stale_target"
 	}
-	return proto.Session{}, http.StatusGone, "stale_target"
+	return proto.Session{}, false, http.StatusGone, "stale_target"
 }
 
 func (s *Server) fetchSessionSnapshotCtx(ctx context.Context, a proto.Authority, depth int) (proto.Control, []byte, bool, error) {
