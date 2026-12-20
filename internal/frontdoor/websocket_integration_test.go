@@ -759,6 +759,8 @@ func TestFailedBrokerAttachRollsBackLease(t *testing.T) {
 		t.Fatalf("first attach close reason=%q", reason)
 	}
 	_ = failed.Close()
+	// Client close returns before the server's lease-release defer runs.
+	waitForNoLease(t, front.leases, a)
 	next := dialTerminalWS(t, front, addr, handle, "control")
 	if message := readWSAttachment(t, next); message.Type != terminal.FrameLive {
 		t.Fatalf("failed attach leaked lease: %+v", message)

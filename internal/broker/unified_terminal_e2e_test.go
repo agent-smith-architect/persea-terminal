@@ -715,6 +715,13 @@ func TestUnifiedTerminalE2E1InteractiveShellRoundTrip(t *testing.T) {
 	if len(prepared.Replay) == 0 {
 		t.Fatalf("E2E1/SHELL_VISIBLE: prepare=%+v err=%v", prepared, err)
 	}
+	ackConsumed := func(c net.Conn, frames uint64) {
+		receipt, rerr := proto.MarshalControl(proto.Control{Type: "consumed", Frames: frames})
+		if rerr != nil || proto.WriteFrame(c, proto.FrameControl, receipt) != nil {
+			t.Fatalf("consumed receipt: %v", rerr)
+		}
+	}
+	ackConsumed(conn, stream.frames)
 	input, err := attachmentwire.Encode(terminal.Frame{Version: terminal.ProtocolVersion, Type: terminal.FrameInput, Source: prepared.Source, Epoch: prepared.Epoch, Data: []byte("printf 'E2E1-SHELL-ROUNDTRIP\\n'\n")}, attachmentwire.BrowserToServer)
 	if err != nil || proto.WriteFrame(conn, proto.FrameAttachment, input) != nil {
 		t.Fatalf("input: %v", err)
@@ -766,6 +773,7 @@ func TestUnifiedTerminalE2E1InteractiveShellRoundTrip(t *testing.T) {
 		unifiedE2E1Detach(t, conn)
 		_ = conn.Close()
 		conn, prepared, stream = unifiedE2E1OpenStream(t, listener.Addr().String(), authority)
+		ackConsumed(conn, stream.frames)
 		visible = append([]byte(nil), stream.text...)
 		last := append(append([]byte(nil), prefix...), '4')
 		if err := conn.SetReadDeadline(time.Now().Add(8 * time.Second)); err != nil {
@@ -2402,10 +2410,11 @@ func TestUnifiedTerminalE2E1ObserverKeepsGate1IncompleteUTF8Negative(t *testing.
 const unifiedE2E1FitRed = "E2E1/EXPLICIT_VERTICAL_FIT"
 
 type unifiedE2E1FitStream struct {
-	t     *testing.T
-	conn  net.Conn
-	order []string
-	text  []byte
+	t      *testing.T
+	conn   net.Conn
+	order  []string
+	text   []byte
+	frames uint64
 }
 
 func (stream *unifiedE2E1FitStream) readUntil(satisfied func() bool, what string) {
@@ -2485,6 +2494,7 @@ func unifiedE2E1OpenStream(t *testing.T, socket string, authority proto.Authorit
 	if err := conn.SetReadDeadline(time.Now().Add(20 * time.Second)); err != nil {
 		t.Fatal(err)
 	}
+	var consumedFrames uint64
 	read := func() terminal.Frame {
 		for {
 			raw, err := proto.ReadFrame(conn)
@@ -2495,6 +2505,7 @@ func unifiedE2E1OpenStream(t *testing.T, socket string, authority proto.Authorit
 			if raw.Type != proto.FrameAttachment {
 				continue
 			}
+			consumedFrames++
 			frame, err := attachmentwire.Decode(raw.Payload, attachmentwire.ServerToBrowser)
 			if err != nil {
 				conn.Close()
@@ -2534,6 +2545,7 @@ func unifiedE2E1OpenStream(t *testing.T, socket string, authority proto.Authorit
 		case frame.Type == terminal.FramePrepare && frame.Kind == terminal.CutResize:
 			stream.order = append(stream.order, fmt.Sprintf("GEOMETRY %dx%d", frame.Columns, frame.Rows))
 		case frame.Type == terminal.FrameMode && frame.Mode == terminal.ModeControl:
+			stream.frames = consumedFrames
 			return conn, prepared, stream
 		}
 	}
