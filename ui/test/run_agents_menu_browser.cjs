@@ -181,7 +181,7 @@ async function runWorkspaceAgentsGate(browser) {
       if (u.pathname.endsWith("/ref") && route.request().method() === "POST") {
         const handle = decodeURIComponent(u.pathname.slice("/api/agent-sessions/".length, -4));
         const stagedPath = `/var/lib/persea-terminal-staging/local/file-${"a".repeat(32)}.json`;
-        const text = `Persea agent ${handle} · Antigravity · "API Lead" · Working · s1\nRef file: ${stagedPath} (describe: persea-terminal agent describe ${handle} --json)`;
+        const text = `persea-agent handle=${handle} kind=antigravity name="API Lead" tmux=s1 sid=11111111-2222-3333-4444-555555555555 json=${stagedPath}`;
         await route.fulfill({
           status: 201,
           contentType: "application/json",
@@ -197,7 +197,78 @@ async function runWorkspaceAgentsGate(browser) {
         });
         return;
       }
-      await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(pastAgents[0]) });
+      const handle = decodeURIComponent(u.pathname.slice("/api/agent-sessions/".length));
+      if (route.request().method() === "PATCH") {
+        const body = route.request().postDataJSON() || {};
+        const liveEntry = Object.values(agentsByName).find((a) => a.handle === handle);
+        const pastEntry = pastAgents.find((p) => p.handle === handle);
+        if (liveEntry) {
+          if (body.alias !== undefined) liveEntry.alias = body.alias;
+          liveEntry.revision = (liveEntry.revision || 1) + 1;
+          if (body.parent_handle !== undefined) {
+            liveEntry.lineage = body.parent_handle
+              ? { parent_handle: body.parent_handle, parent_label: "Auth Reviewer", kind: body.lineage_kind || "fork", source: "manual" }
+              : undefined;
+          }
+          await route.fulfill({
+            status: 200,
+            contentType: "application/json",
+            body: JSON.stringify({
+              handle,
+              realm: "local",
+              provider: { kind: liveEntry.kind, label: liveEntry.kind === "antigravity" ? "Antigravity" : "Claude Code", monogram: liveEntry.kind === "antigravity" ? "AG" : "CC" },
+              agent_id: liveEntry.id,
+              alias: liveEntry.alias,
+              description: body.description || "",
+              status: "live",
+              first_seen_at: liveEntry.first_seen_at,
+              last_active_at: liveEntry.last_active_at,
+              revision: String(liveEntry.revision),
+              ...(liveEntry.lineage ? { lineage: liveEntry.lineage } : {}),
+              terminals: [],
+              workspaces: [],
+              current_workspaces: [],
+              visit_count: 1,
+              commands: { describe: `persea-terminal agent describe ${handle} --json` },
+            }),
+          });
+          return;
+        }
+        if (pastEntry) {
+          if (body.alias !== undefined) pastEntry.alias = body.alias;
+          if (body.description !== undefined) pastEntry.description = body.description;
+          pastEntry.revision = String(Number(pastEntry.revision || "1") + 1);
+          await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(pastEntry) });
+          return;
+        }
+      }
+      const liveEntry = Object.values(agentsByName).find((a) => a.handle === handle);
+      if (liveEntry) {
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({
+            handle,
+            realm: "local",
+            provider: { kind: liveEntry.kind, label: liveEntry.kind === "antigravity" ? "Antigravity" : "Claude Code", monogram: liveEntry.kind === "antigravity" ? "AG" : "CC" },
+            agent_id: liveEntry.id,
+            alias: liveEntry.alias,
+            description: "Initial note",
+            status: "live",
+            first_seen_at: liveEntry.first_seen_at,
+            last_active_at: liveEntry.last_active_at,
+            revision: String(liveEntry.revision || 1),
+            ...(liveEntry.lineage ? { lineage: liveEntry.lineage } : {}),
+            terminals: [],
+            workspaces: [],
+            current_workspaces: [],
+            visit_count: 1,
+            commands: { describe: `persea-terminal agent describe ${handle} --json` },
+          }),
+        });
+        return;
+      }
+      await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(pastAgents.find((p) => p.handle === handle) || pastAgents[0]) });
     });
 
     await page.goto(`${fixture.origin}/workspace?engine=unified-dev#name=Backend`);
@@ -305,8 +376,36 @@ async function runWorkspaceAgentsGate(browser) {
     await menu.waitFor({ state: "hidden" });
     await page.waitForFunction(() => (document.querySelector('.ws-cell[data-ws-designated="true"] .attachment-page__composer-textarea')?.value || "").includes("ag_k7v2aaab"));
     const insertedVal = await page.locator('.ws-cell[data-ws-designated="true"] .attachment-page__composer-textarea').inputValue();
-    assert.ok(insertedVal.includes("Ref file: /var/lib/persea-terminal-staging/local/file-"), `Expected materialized ref file path, got: ${insertedVal}`);
+    assert.ok(insertedVal.includes("json=/var/lib/persea-terminal-staging/local/file-"), `Expected 1-line materialized ref path, got: ${insertedVal}`);
+    assert.ok(!insertedVal.includes("\n") && !insertedVal.includes("\r"), `Composer ref must be strictly 1 line: ${JSON.stringify(insertedVal)}`);
     assert.ok(!insertedVal.includes("persea:v1:"), `Composer ref must NEVER contain base64 persea:v1 blobs: ${insertedVal}`);
+
+    // 6b. Inline editing directly inside Agents ▾: Escape closes ONLY editor, draft restores, Save patches alias + fork parent with zero inline styles!
+    await page.locator(".ws-workspace-agents").click();
+    await menu.waitFor({ state: "visible" });
+    const apiRow = menu.locator(".persea-agent-row", { hasText: "API Lead" });
+    await apiRow.locator('button[data-ref-action="edit"]').click();
+    const inlineForm = menu.locator("form.persea-agent-edit");
+    await inlineForm.waitFor({ state: "visible" });
+    await inlineForm.locator('input[name="alias"]').fill("API Architect");
+    // Pressing Escape inside editor closes ONLY editor, leaving Agents ▾ open!
+    await page.keyboard.press("Escape");
+    await inlineForm.waitFor({ state: "hidden" });
+    assert.equal(await menu.isVisible(), true, "First Escape inside inline editor must keep Agents menu open");
+    // Reopen editor -> draft must be restored!
+    await apiRow.locator('button[data-ref-action="edit"]').click();
+    await inlineForm.waitFor({ state: "visible" });
+    assert.equal(await inlineForm.locator('input[name="alias"]').inputValue(), "API Architect", "Inline edit draft must restore on reopen");
+    await inlineForm.locator('select[name="parent_handle"]').waitFor({ state: "visible" });
+    await page.waitForFunction(() => !document.querySelector('form.persea-agent-edit select[name="parent_handle"]')?.disabled);
+    await inlineForm.locator('select[name="parent_handle"]').selectOption("ag_k7v2aaac");
+    await inlineForm.locator('button[type="submit"]').click();
+    await inlineForm.waitFor({ state: "hidden" });
+    await page.waitForFunction(() => (document.querySelector(".persea-agents-menu .persea-agent-row__name")?.textContent || "") === "API Architect");
+    const zeroInlineStylesMenu = await menu.evaluate((el) => el.querySelectorAll("[style]").length);
+    assert.equal(zeroInlineStylesMenu, 0, "Agents menu and inline editor must have ZERO inline style attributes");
+    await page.keyboard.press("Escape");
+    await menu.waitFor({ state: "hidden" });
 
     // 7. Clicking "All agents & history" opens the Dashboard overlay directly on #dashboard-agents!
     await page.locator(".ws-workspace-agents").click();
@@ -332,11 +431,13 @@ async function runWorkspaceAgentsGate(browser) {
       const currentRows = Array.from(el.querySelectorAll('.persea-agent-group[data-group-kind="current"] .persea-agent-row__name')).map((n) => n.textContent);
       const unassignedRows = Array.from(el.querySelectorAll('.persea-agent-group[data-group-kind="none"] .persea-agent-row__name')).map((n) => n.textContent);
       const authLink = el.querySelector('.persea-agent-group[data-group-kind="current"] .persea-agent-row[data-session-scope] a.persea-agent-row__main[target="_blank"]');
-      return { currentRows, unassignedRows, hasBlankTargetInCurrent: Boolean(authLink) };
+      const sleepPills = Array.from(el.querySelectorAll('.persea-agent-group[data-group-kind="current"] .persea-pill--sleep')).map((n) => n.textContent?.trim());
+      return { currentRows, unassignedRows, hasBlankTargetInCurrent: Boolean(authLink), sleepPills };
     });
     assert.ok(sleepGrouping.currentRows.includes("Auth Reviewer"), `Sleeping pane agent must remain in Current workspace group: ${JSON.stringify(sleepGrouping)}`);
     assert.ok(!sleepGrouping.unassignedRows.includes("Auth Reviewer"), `Sleeping pane agent must not be evicted to Not in a workspace: ${JSON.stringify(sleepGrouping)}`);
     assert.equal(sleepGrouping.hasBlankTargetInCurrent, false, "Sleeping pane agent in Current workspace must stay in-place (not target=_blank)");
+    assert.ok(sleepGrouping.sleepPills.includes("Asleep"), `Sleeping pane agent must display Asleep pill: ${JSON.stringify(sleepGrouping)}`);
 
     // Open Dashboard overlay → Agents while s2 is sleeping: must also stay in Current group!
     await menu.locator(".persea-agents-menu__all-link").click();
@@ -356,7 +457,7 @@ async function runWorkspaceAgentsGate(browser) {
     // Clicking the sleeping pane agent in Agents ▾ focuses AND wakes s2 in-place!
     await page.locator(".ws-workspace-agents").click();
     await menu.waitFor({ state: "visible" });
-    await menu.locator('.persea-agent-group[data-group-kind="current"] .persea-agent-row', { hasText: "Auth Reviewer" }).locator(".persea-agent-row__main").click();
+    await menu.locator('.persea-agent-group[data-group-kind="current"] .persea-agent-row', { has: page.locator(".persea-agent-row__name", { hasText: "Auth Reviewer" }) }).locator(".persea-agent-row__main").click();
     await menu.waitFor({ state: "hidden" });
     await page.waitForFunction(() => document.querySelector('.ws-cell[data-ws-session="s2"]')?.dataset.wsState === "live", undefined, { timeout: 10000 });
     await page.waitForFunction(() => document.querySelector('.ws-cell[data-ws-designated="true"]')?.dataset.wsSession === "s2");
@@ -371,7 +472,7 @@ async function runWorkspaceAgentsGate(browser) {
     await menu.waitFor({ state: "visible" });
     // Replace s2 on the server while the menu holds the stale incarnation!
     await control({ replaceSession: "s2" });
-    await menu.locator('.persea-agent-group[data-group-kind="current"] .persea-agent-row', { hasText: "Auth Reviewer" }).locator(".persea-agent-row__main").click();
+    await menu.locator('.persea-agent-group[data-group-kind="current"] .persea-agent-row', { has: page.locator(".persea-agent-row__name", { hasText: "Auth Reviewer" }) }).locator(".persea-agent-row__main").click();
     await menu.waitFor({ state: "hidden" });
     await page.waitForFunction(() => (document.querySelector(".ws-workspace-notice")?.textContent || "").includes("Session changed before waking"), undefined, { timeout: 8000 });
     const s2StateAfterMismatch = await page.evaluate(() => document.querySelector('.ws-cell[data-ws-session="s2"]')?.dataset.wsState);
@@ -432,7 +533,7 @@ async function runStandaloneInsertScopeRaceGate(browser) {
         }
         const handle = decodeURIComponent(u.pathname.slice("/api/agent-sessions/".length, -4));
         const stagedPath = `/var/lib/persea-terminal-staging/local/file-${"b".repeat(32)}.json`;
-        const text = `Persea agent ${handle} · Session One\nRef file: ${stagedPath}`;
+        const text = `persea-agent handle=${handle} kind=claude name="Session One" tmux=s1 sid=conv-s1 json=${stagedPath}`;
         await route.fulfill({
           status: 201,
           contentType: "application/json",
@@ -529,6 +630,7 @@ async function runDashboardAgentsGate(browser) {
       agent_id: "77777777-6666-5555-4444-333333333333", role: "subagent",
       status: "live", first_seen_at: nowSec - 1200, last_active_at: nowSec - 15, revision: "1",
       live: { state: "attention", presence: "reported", server: "default", terminal: "s2", visit: 1 },
+      lineage: { parent_handle: "ag_k7v2aaab", kind: "fork", source: "auto", root_handle: "ag_k7v2aaab", parent: { handle: "ag_k7v2aaab", label: "API Lead", provider: { kind: "claude", label: "Claude Code", monogram: "CC" } } },
       terminals: [{ realm: "local", server: "default", name: "s2", visits: 1, first_seen_at: nowSec - 1200, last_seen_at: nowSec - 15, alive: true }],
       workspaces: [],
       current_workspaces: [],
@@ -586,10 +688,20 @@ async function runDashboardAgentsGate(browser) {
       }
       if (url.pathname === "/api/agent-sessions") {
         const term = url.searchParams.get("terminal") || "";
-        const items = agentRecords.filter((r) => !term || r.terminals.some((t) => `${t.realm}/${t.server}/${t.name}` === term || t.name === term));
+        const lineageOnly = url.searchParams.get("lineage") === "1";
+        let items = agentRecords.filter((r) => !term || r.terminals.some((t) => `${t.realm}/${t.server}/${t.name}` === term || t.name === term));
+        let standalone = 0;
+        if (lineageOnly) {
+          const linked = new Set();
+          for (const r of items) {
+            if (r.lineage?.parent_handle) { linked.add(r.handle); linked.add(r.lineage.parent_handle); }
+          }
+          standalone = items.filter((r) => !linked.has(r.handle)).length;
+          items = items.filter((r) => linked.has(r.handle));
+        }
         json(res, 200, {
           items,
-          counts: { live: agentRecords.filter((r) => r.status === "live").length, past: agentRecords.filter((r) => r.status !== "live").length, subagents: 1 },
+          counts: { live: agentRecords.filter((r) => r.status === "live").length, past: agentRecords.filter((r) => r.status !== "live").length, subagents: 1, ...(lineageOnly ? { standalone } : {}) },
         });
         return true;
       }
@@ -601,7 +713,7 @@ async function runDashboardAgentsGate(browser) {
         if (!rec) { json(res, 404, { error: "agent_not_found" }); return true; }
         if (isRef && req.method === "POST") {
           const stagedPath = `/var/lib/persea-terminal-staging/local/file-${"b".repeat(32)}.json`;
-          json(res, 201, { handle, destination_realm: "local", file_staged: true, path: stagedPath, text: `Persea agent ${handle}\nRef file: ${stagedPath}`, descriptor: { schema: "persea.agent-session/v1", ...rec } });
+          json(res, 201, { handle, destination_realm: "local", file_staged: true, path: stagedPath, text: `persea-agent handle=${handle} kind=${rec.provider.kind} json=${stagedPath}`, descriptor: { schema: "persea.agent-session/v1", ...rec } });
           return true;
         }
         if (req.method === "GET") { json(res, 200, rec); return true; }
@@ -616,6 +728,11 @@ async function runDashboardAgentsGate(browser) {
           }
           if (body.alias !== undefined) rec.alias = body.alias;
           if (body.description !== undefined) rec.description = body.description;
+          if (body.parent_handle !== undefined) {
+            rec.lineage = body.parent_handle
+              ? { parent_handle: body.parent_handle, kind: body.lineage_kind || "fork", source: "manual" }
+              : undefined;
+          }
           rec.revision = String(Number(rec.revision) + 1);
           if (handle === "ag_k7v2aaab") sessions[0].agent.alias = rec.alias;
           json(res, 200, rec);
@@ -677,11 +794,53 @@ async function runDashboardAgentsGate(browser) {
       }
 
       if (vp.width === 1440) {
-        // Test Edit dialog: 409 conflict preserves draft, then Save succeeds (200).
+        // Test Lineage view: toggle [Lineage], verify pure-CSS tree-rail forest, collapse, standalone count, and ZERO inline style attributes!
+        await page.locator('#dashboard-agents .dashboard-agent-view-toggle button[data-agent-view="lineage"]').click();
+        await page.locator("#dashboard-agents ul.agent-lineage .lineage-node").first().waitFor({ state: "visible" });
+        const lineageAudit = await page.evaluate(() => {
+          const nodes = Array.from(document.querySelectorAll("#dashboard-agents .lineage-node"));
+          const inlineStyleCount = document.querySelector("#dashboard-agents").querySelectorAll("[style]").length;
+          // Verify P1-3 fix: action buttons must stay strictly inside the action slot (no overlap with line1!).
+          const overlaps = nodes.filter((n) => {
+            const l1 = n.querySelector(".persea-agent-row__line1")?.getBoundingClientRect();
+            const acts = n.querySelector(".persea-agent-row__actions")?.getBoundingClientRect();
+            return Boolean(l1 && acts && acts.left < l1.right - 1);
+          }).length;
+          return {
+            nodeKeys: nodes.map((n) => n.dataset.nodeKey),
+            inlineStyleCount,
+            overlaps,
+            footText: document.querySelector("#dashboard-agents .agent-lineage__foot")?.textContent || "",
+            docOverflow: document.documentElement.scrollWidth > window.innerWidth + 1,
+          };
+        });
+        assert.deepEqual(lineageAudit.nodeKeys, ["ag_k7v2aaab", "ag_k7v2aaac"], `expected parent -> fork lineage forest: ${JSON.stringify(lineageAudit)}`);
+        assert.equal(lineageAudit.inlineStyleCount, 0, "Dashboard Agents Lineage view must have ZERO inline style attributes");
+        assert.equal(lineageAudit.overlaps, 0, `Dashboard Lineage action buttons overlapped text column: ${JSON.stringify(lineageAudit)}`);
+        assert.equal(lineageAudit.docOverflow, false, "Lineage view must not overflow horizontally");
+        assert.ok(lineageAudit.footText.includes("2 standalone"), `expected standalone footer count, got: ${lineageAudit.footText}`);
+        // Collapse root -> hides child AND preserves keyboard focus on the toggle button (Opus P1-1)!
+        const rootToggle = page.locator('#dashboard-agents .lineage-node[data-node-key="ag_k7v2aaab"] button.lineage-toggle');
+        await rootToggle.focus();
+        await page.keyboard.press("Enter");
+        assert.equal(await page.locator("#dashboard-agents .lineage-node").count(), 1, "Collapsing lineage root must hide its fork child");
+        const toggleStillFocused = await page.evaluate(() => {
+          const el = document.activeElement;
+          return Boolean(el && el.classList.contains("lineage-toggle") && el.closest(".lineage-node")?.dataset.nodeKey === "ag_k7v2aaab");
+        });
+        assert.equal(toggleStillFocused, true, "Collapsing a Lineage node must keep keyboard focus on its toggle button");
+        await page.keyboard.press("Enter");
+        assert.equal(await page.locator("#dashboard-agents .lineage-node").count(), 2, "Expanding lineage root must restore its fork child");
+        // Switch back to List view for edit/delete checks.
+        await page.locator('#dashboard-agents .dashboard-agent-view-toggle button[data-agent-view="list"]').click();
+        await page.locator("#dashboard-agents .agent-card").first().waitFor({ state: "visible" });
+
+        // Test Edit dialog: 409 conflict preserves draft, then Save succeeds (200), includes Fork of selector.
         await page.locator('#dashboard-agents .dashboard-segmented button[data-status-mode="live"]').click();
         await page.locator('#dashboard-agents .agent-card[data-agent-handle="ag_k7v2aaab"] .agent-card__edit').click();
         const editDialog = page.locator("dialog.agent-edit-dialog");
         await editDialog.waitFor({ state: "visible" });
+        assert.equal(await editDialog.locator('select[name="parent_handle"]').isVisible(), true, "Dashboard Edit dialog must include Fork of parent selector");
         const aliasInput = editDialog.locator('input[name="alias"]');
         const descInput = editDialog.locator('textarea[name="description"]');
         await aliasInput.fill("Registry Lead");

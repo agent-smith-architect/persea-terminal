@@ -1,8 +1,8 @@
 import {
-  agentDisplayTitle,
   agentProviderDescriptor,
-  agentRoleLabel,
+  formatAgentRefLine,
   validAgentHandle,
+  type AgentLineageKind,
   type AgentRole,
   type AgentState,
 } from "./agent_catalog";
@@ -61,6 +61,23 @@ export type AgentRegistryLive = Readonly<{
   visit?: number;
 }>;
 
+export type AgentRegistryLineageParent = Readonly<{
+  handle: string;
+  label: string;
+  provider: AgentRegistryProvider;
+}>;
+
+export type AgentRegistryLineage = Readonly<{
+  parentHandle?: string;
+  parentLabel?: string;
+  parentAgentId?: string;
+  kind?: AgentLineageKind;
+  source?: "auto" | "manual";
+  rootHandle?: string;
+  childHandles?: readonly string[];
+  parent?: AgentRegistryLineageParent;
+}>;
+
 export type AgentRegistryRecord = Readonly<{
   handle: string;
   realm: string;
@@ -77,6 +94,7 @@ export type AgentRegistryRecord = Readonly<{
   endedAt?: number;
   revision: string;
   live?: AgentRegistryLive;
+  lineage?: AgentRegistryLineage;
   terminals: readonly AgentRegistryTerminal[];
   workspaces: readonly AgentRegistryWorkspace[];
   currentWorkspaces: readonly AgentRegistryWorkspaceRef[];
@@ -90,6 +108,7 @@ export type AgentRegistryCounts = Readonly<{
   live: number;
   past: number;
   subagents: number;
+  standalone?: number;
 }>;
 
 export type AgentSessionsListResponse = Readonly<{
@@ -110,7 +129,18 @@ export type AgentSessionsQuery = Readonly<{
   limit?: number;
   cursor?: string;
   refresh?: boolean;
+  lineage?: boolean;
 }>;
+
+export const AGENT_PATCHED_EVENT = "persea:agent-patched";
+
+export function dispatchAgentPatched(record: AgentRegistryRecord, target: EventTarget = window): void {
+  try {
+    target.dispatchEvent(new CustomEvent<AgentRegistryRecord>(AGENT_PATCHED_EVENT, { detail: record }));
+  } catch {
+    // ignore in minimal test environments
+  }
+}
 
 export type AgentRefMaterializeResult =
   | Readonly<{
@@ -292,6 +322,55 @@ export function parseAgentRegistryRecord(raw: unknown): AgentRegistryRecord | un
       ? String(o.revision)
       : "1";
 
+  let lineage: AgentRegistryLineage | undefined;
+  if (o.lineage && typeof o.lineage === "object" && !Array.isArray(o.lineage)) {
+    const ln = o.lineage as Record<string, unknown>;
+    const parentHandle = validAgentHandle(ln.parent_handle) ? ln.parent_handle : undefined;
+    const parentAgentId = str(ln.parent_agent_id);
+    const rawKind = ln.kind;
+    const lKind: AgentLineageKind | undefined =
+      rawKind === "fork" || rawKind === "spawn" || rawKind === "continuation" ? rawKind : undefined;
+    const lSource: "auto" | "manual" | undefined =
+      ln.source === "auto" || ln.source === "manual" ? ln.source : undefined;
+    const rootHandle = validAgentHandle(ln.root_handle) ? ln.root_handle : undefined;
+    const childHandles: string[] = [];
+    if (Array.isArray(ln.child_handles)) {
+      for (const ch of ln.child_handles) {
+        if (validAgentHandle(ch)) childHandles.push(ch);
+      }
+    }
+    let parent: AgentRegistryLineageParent | undefined;
+    if (ln.parent && typeof ln.parent === "object" && !Array.isArray(ln.parent)) {
+      const pObj = ln.parent as Record<string, unknown>;
+      if (validAgentHandle(pObj.handle)) {
+        const pProvRaw = (pObj.provider && typeof pObj.provider === "object" ? pObj.provider : {}) as Record<string, unknown>;
+        const pDesc = agentProviderDescriptor(str(pProvRaw.kind) ?? "agent");
+        parent = Object.freeze({
+          handle: pObj.handle,
+          label: str(pObj.label) ?? pObj.handle,
+          provider: Object.freeze({
+            kind: pDesc.kind,
+            label: str(pProvRaw.label) ?? pDesc.label,
+            monogram: str(pProvRaw.monogram) ?? pDesc.monogram,
+          }),
+        });
+      }
+    }
+    if (parentHandle || parentAgentId || childHandles.length > 0 || rootHandle) {
+      const parentLabel = parent?.label ?? str(ln.parent_label);
+      lineage = Object.freeze({
+        ...(parentHandle ? { parentHandle } : {}),
+        ...(parentLabel ? { parentLabel } : {}),
+        ...(parentAgentId ? { parentAgentId } : {}),
+        ...(lKind ? { kind: lKind } : {}),
+        ...(lSource ? { source: lSource } : {}),
+        ...(rootHandle ? { rootHandle } : {}),
+        ...(childHandles.length > 0 ? { childHandles: Object.freeze(childHandles) } : {}),
+        ...(parent ? { parent } : {}),
+      });
+    }
+  }
+
   return Object.freeze({
     handle: o.handle,
     realm,
@@ -308,6 +387,7 @@ export function parseAgentRegistryRecord(raw: unknown): AgentRegistryRecord | un
     ...(num(o.ended_at) !== undefined ? { endedAt: num(o.ended_at) } : {}),
     revision,
     ...(live ? { live } : {}),
+    ...(lineage ? { lineage } : {}),
     terminals: Object.freeze(terminals),
     workspaces: Object.freeze(workspaces),
     currentWorkspaces: Object.freeze(currentWorkspaces),
@@ -335,6 +415,7 @@ export async function fetchAgentSessions(
   if (query.limit) params.set("limit", String(query.limit));
   if (query.cursor) params.set("cursor", query.cursor);
   if (query.refresh === false) params.set("refresh", "0");
+  if (query.lineage) params.set("lineage", "1");
   const qs = params.toString();
   const res = await fetcher(qs ? `/api/agent-sessions?${qs}` : "/api/agent-sessions", {
     cache: "no-store",
@@ -355,6 +436,7 @@ export async function fetchAgentSessions(
     live: num(rawCounts.live) ?? 0,
     past: num(rawCounts.past) ?? 0,
     subagents: num(rawCounts.subagents) ?? 0,
+    ...(num(rawCounts.standalone) !== undefined ? { standalone: num(rawCounts.standalone) } : {}),
   });
   return Object.freeze({
     items: Object.freeze(items),
@@ -381,7 +463,12 @@ export async function fetchAgentSessionDetail(
 export async function patchAgentSession(
   handle: string,
   revision: string,
-  patch: Readonly<{ alias?: string; description?: string }>,
+  patch: Readonly<{
+    alias?: string;
+    description?: string;
+    parentHandle?: string;
+    lineageKind?: AgentLineageKind | "";
+  }>,
   fetcher: FetchLike = boundedFetch,
 ): Promise<AgentPatchResult> {
   if (!validAgentHandle(handle)) {
@@ -392,6 +479,8 @@ export async function patchAgentSession(
     const body: Record<string, string> = {};
     if (patch.alias !== undefined) body.alias = patch.alias;
     if (patch.description !== undefined) body.description = patch.description;
+    if (patch.parentHandle !== undefined) body.parent_handle = patch.parentHandle;
+    if (patch.lineageKind !== undefined) body.lineage_kind = patch.lineageKind;
     const res = await fetcher(`/api/agent-sessions/${encodeURIComponent(handle)}`, {
       method: "PATCH",
       headers: {
@@ -461,19 +550,19 @@ export async function deleteAgentSession(
 }
 
 export function formatRecordFallbackRefText(record: AgentRegistryRecord): string {
-  const roleText = agentRoleLabel(record.role);
-  const prov = roleText ? `${record.provider.label} ${roleText.toLowerCase()}` : record.provider.label;
-  const label = agentDisplayTitle({
-    alias: record.alias,
-    title: record.title,
-    providerKind: record.provider.kind,
-    terminalName: record.terminals[0]?.name,
+  const tmuxName = record.status === "live"
+    ? (record.live?.terminal ?? record.terminals[0]?.name)
+    : record.terminals[0]?.name;
+  return formatAgentRefLine({
+    handle: record.handle,
+    kind: record.provider.kind,
+    ...(record.role ? { role: record.role } : {}),
+    ...(record.alias ? { name: record.alias } : {}),
+    ...(tmuxName ? { tmux: tmuxName } : {}),
+    tmuxIsLast: record.status !== "live",
+    sid: record.agentId,
+    describeCmd: record.commands.describe,
   });
-  const statePart = record.status === "live" ? "Live" : "Ended";
-  const line1 = `Persea agent ${record.handle} · ${prov} · "${label.replace(/[\r\n\t`]+/g, " ")}" · ${statePart}`;
-  return record.commands.read
-    ? `${line1}\n${record.commands.describe}\n${record.commands.read}`
-    : `${line1}\n${record.commands.describe}`;
 }
 
 /**
@@ -524,6 +613,19 @@ export function buildAgentRecordDescriptorJSON(record: AgentRegistryRecord, nowM
     first_seen_at: iso(record.firstSeenAt),
     last_active_at: iso(record.lastActiveAt),
     ...(record.endedAt !== undefined ? { ended_at: iso(record.endedAt) } : {}),
+    ...(record.lineage
+      ? {
+        lineage: {
+          ...(record.lineage.parentHandle ? { parent_handle: record.lineage.parentHandle } : {}),
+          ...(record.lineage.parentAgentId ? { parent_agent_id: record.lineage.parentAgentId } : {}),
+          ...(record.lineage.kind ? { kind: record.lineage.kind } : {}),
+          ...(record.lineage.source ? { source: record.lineage.source } : {}),
+          ...(record.lineage.rootHandle ? { root_handle: record.lineage.rootHandle } : {}),
+          ...(record.lineage.childHandles && record.lineage.childHandles.length > 0 ? { child_handles: [...record.lineage.childHandles] } : {}),
+          ...(record.lineage.parent ? { parent: { handle: record.lineage.parent.handle, label: record.lineage.parent.label, provider: { ...record.lineage.parent.provider } } } : {}),
+        },
+      }
+      : {}),
     current_terminals: currentTerminals,
     ...(terminals[0] ? { last_terminal: terminals[0] } : {}),
     terminals,
@@ -589,6 +691,9 @@ export function filterPastAgentRecords(
         rec.provider.kind,
         rec.agentId,
         rec.launchCwd ?? "",
+        rec.lineage?.parentHandle ?? "",
+        rec.lineage?.parent?.label ?? "",
+        rec.lineage?.parentAgentId ?? "",
         ...rec.terminals.map((t) => `${t.name} ${t.alias ?? ""}`),
         ...rec.workspaces.map((w) => w.name),
       ].join("\n").toLowerCase();

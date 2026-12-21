@@ -11,6 +11,7 @@ __pycache__/
 evidence/
 compass-out/
 graphify-out/
+internal/broker/.rotation-static-*
 
 # Machine-local notes for a coding agent. The tracked AGENTS.md is the shared
 # contract; anything specific to one operator's environment belongs here.

@@ -41,6 +41,7 @@ import {
   type AgentWorkspaceGroup,
 } from "./agent_groups";
 import {
+  AGENT_PATCHED_EVENT,
   fetchAgentSessions,
   filterPastAgentRecords,
   type AgentRegistryRecord,
@@ -53,6 +54,7 @@ import {
   type AgentInsertTarget,
   type AgentRowHandle,
   type PastAgentRowHandle,
+  type PastAgentRowModel,
 } from "./agent_row";
 import {
   isAgentOccupantEnabled,
@@ -461,7 +463,7 @@ export class SessionSwitcherView {
   private readonly workspaceItemDisposers: (() => void)[] = [];
   private renderedWorkspaceItems: Array<Readonly<{ record: WorkspaceRecord; link: HTMLAnchorElement; href: string }>> = [];
   private readonly agentRowHandles = new Map<string, AgentRowHandle>();
-  private readonly pastRowHandles = new Map<string, { key: string; handle: PastAgentRowHandle }>();
+  private readonly pastRowHandles = new Map<string, PastAgentRowHandle>();
   private renderedAgentEntries: Array<Readonly<{ row: SessionSwitcherRow; handle: AgentRowHandle }>> = [];
   private renderedPastEntries: Array<Readonly<{ record: AgentRegistryRecord; session?: DashboardSession; canNavigate: boolean; handle: PastAgentRowHandle }>> = [];
   private pastSectionEl?: HTMLElement;
@@ -652,6 +654,19 @@ export class SessionSwitcherView {
         else this.render();
       }),
     );
+    const onAgentPatched = (event: Event): void => {
+      const rec = (event as CustomEvent<AgentRegistryRecord>).detail;
+      if (!rec?.handle) return;
+      let pastChanged = false;
+      this.pastAgents = this.pastAgents.map((item) => {
+        if (item.handle !== rec.handle) return item;
+        pastChanged = true;
+        return rec;
+      });
+      if (pastChanged && this.viewMode === "agents") this.render();
+    };
+    window.addEventListener(AGENT_PATCHED_EVENT, onAgentPatched);
+    this.cleanup.push(() => window.removeEventListener(AGENT_PATCHED_EVENT, onAgentPatched));
     options.root.append(modes, controls, liveStatus, this.list, this.agentList, this.agentFooter, wsList);
     const onSearchInput = (): void => {
       this.clearKeyboardActive();
@@ -735,7 +750,7 @@ export class SessionSwitcherView {
             if (active.canNavigate && active.session) {
               this.activateSessionTarget(active.session);
             } else {
-              this.liveStatus.textContent = active.handle.blockedMessage ?? "Terminal closed \u2014 copy its ref instead";
+              this.liveStatus.textContent = active.handle.blockedMessage() ?? "Terminal closed \u2014 copy its ref instead";
             }
             return;
           }
@@ -1249,8 +1264,8 @@ export class SessionSwitcherView {
     for (const handle of this.agentRowHandles.values()) {
       handle.setKeyboardActive(false);
     }
-    for (const entry of this.pastRowHandles.values()) {
-      entry.handle.setKeyboardActive(false);
+    for (const handle of this.pastRowHandles.values()) {
+      handle.setKeyboardActive(false);
     }
     for (const item of this.renderedWorkspaceItems) {
       delete item.link.dataset.keyboardActive;
@@ -1433,7 +1448,7 @@ export class SessionSwitcherView {
     this.rowNodes.clear();
     for (const handle of this.agentRowHandles.values()) handle.dispose();
     this.agentRowHandles.clear();
-    for (const entry of this.pastRowHandles.values()) entry.handle.dispose();
+    for (const handle of this.pastRowHandles.values()) handle.dispose();
     this.pastRowHandles.clear();
     this.renderedAgentEntries = [];
     this.renderedPastEntries = [];
@@ -1826,21 +1841,19 @@ export class SessionSwitcherView {
             )
           : undefined;
 
-        const endedLabel = record.endedAt ? formatAgentTime(record.endedAt, nowMs) : "";
-        const cacheKey = `${record.handle}|${record.revision}|${endedLabel}|${selectable ? "1" : "0"}|${blockedReason ?? ""}|${href ?? ""}|${canInsertRef ? "1" : "0"}`;
-        let cached = this.pastRowHandles.get(record.handle);
-        if (!cached || cached.key !== cacheKey) {
-          cached?.handle.dispose();
-          const rowHandle = createPastAgentRow({
-            record,
-            rowId: `persea-switcher-opt-${++switcherOptionSerial}`,
-            ...(href ? { href } : {}),
-            canNavigate: selectable,
-            ...(blockedReason ? { blockedReason } : {}),
-            canInsertRef,
-            insertDisabledTitle: "Focus a live pane to insert",
-            nowMs,
-          }, {
+        const pastModel: PastAgentRowModel = {
+          record,
+          rowId: `persea-switcher-opt-${++switcherOptionSerial}`,
+          ...(href ? { href } : {}),
+          canNavigate: selectable,
+          ...(blockedReason ? { blockedReason } : {}),
+          canInsertRef,
+          insertDisabledTitle: "Focus a live pane to insert",
+          nowMs,
+        };
+        let rowHandle = this.pastRowHandles.get(record.handle);
+        if (!rowHandle) {
+          rowHandle = createPastAgentRow(pastModel, {
             onActivate: () => {
               if (liveSession && selectable) this.activateSessionTarget(liveSession);
             },
@@ -1851,16 +1864,17 @@ export class SessionSwitcherView {
             getDestinationRealm: () => this.hostCallbacks.getDestinationRealm?.(),
             ...(this.hostCallbacks.getInsertTarget ? { getInsertTarget: this.hostCallbacks.getInsertTarget } : {}),
           });
-          cached = { key: cacheKey, handle: rowHandle };
-          this.pastRowHandles.set(record.handle, cached);
+          this.pastRowHandles.set(record.handle, rowHandle);
+        } else {
+          rowHandle.update({ ...pastModel, rowId: rowHandle.mainLink.id });
         }
-        desiredPastEls.push(cached.handle.element);
+        desiredPastEls.push(rowHandle.element);
         if (expanded) {
           nextRenderedPast.push(Object.freeze({
             record,
             ...(liveSession ? { session: liveSession } : {}),
             canNavigate: selectable,
-            handle: cached.handle,
+            handle: rowHandle,
           }));
         }
       }
@@ -1868,9 +1882,9 @@ export class SessionSwitcherView {
       nextSections.push(section);
     }
 
-    for (const [handleKey, entry] of Array.from(this.pastRowHandles.entries())) {
+    for (const [handleKey, handle] of Array.from(this.pastRowHandles.entries())) {
       if (!seenPastHandles.has(handleKey)) {
-        entry.handle.dispose();
+        handle.dispose();
         this.pastRowHandles.delete(handleKey);
       }
     }

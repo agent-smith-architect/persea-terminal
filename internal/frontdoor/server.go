@@ -907,7 +907,9 @@ func fetchRealmInventoryCtx(ctx context.Context, realm config.Realm) realmInvent
 	caps, err := helloCaps(c)
 	if err == nil {
 		invReq := proto.Control{Type: "inventory"}
-		if caps.HasCapability(proto.BrokerCapabilityAgentWitness) {
+		if caps.HasCapability(proto.BrokerCapabilityAgentWitnessV2) {
+			invReq.Mode = proto.BrokerCapabilityAgentWitnessV2
+		} else if caps.HasCapability(proto.BrokerCapabilityAgentWitness) {
 			invReq.Mode = proto.BrokerCapabilityAgentWitness
 		}
 		err = writeControl(c, invReq)

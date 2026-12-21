@@ -80,8 +80,8 @@ async function startCohesionFixture(ui = path.resolve(__dirname, '..')) {
         const stagedPath = body.skip_file ? '' : `/var/lib/persea-terminal-staging/${destRealm}/file-${'a'.repeat(32)}.json`;
         const label = item.alias || item.title || item.provider.label;
         const text = stagedPath
-          ? `Persea agent ${item.handle} · ${item.provider.label} · "${label}" · ${item.status === 'live' ? 'Working' : 'Ended'}\nRef file: ${stagedPath} (describe: persea-terminal agent describe ${item.handle} --json)`
-          : `Persea agent ${item.handle} · ${item.provider.label} · "${label}"\npersea-terminal agent describe ${item.handle} --json`;
+          ? `persea-agent handle=${item.handle} kind=${item.provider.kind} name="${label}" json=${stagedPath}`
+          : `persea-agent handle=${item.handle} kind=${item.provider.kind} name="${label}" describe="persea-terminal agent describe ${item.handle} --json"`;
         json(res, stagedPath ? 201 : 200, { handle: item.handle, destination_realm: destRealm, file_staged: Boolean(stagedPath), ...(stagedPath ? { path: stagedPath, expires_at: new Date(Date.now() + 6 * 3600 * 1000).toISOString() } : {}), text, descriptor: { schema: 'persea.agent-session/v1', ...item } });
         return true;
       }

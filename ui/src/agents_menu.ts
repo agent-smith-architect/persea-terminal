@@ -7,7 +7,8 @@ import {
   type AgentPreferences,
 } from "./agent_preferences";
 import {
-  formatAgentTime,
+  agentDisplayTitle,
+  agentProviderDescriptor,
   isSubagentRole,
   presentAgentState,
   sessionMatchesAgentSearch,
@@ -21,19 +22,29 @@ import {
   type AgentWorkspaceGroup,
 } from "./agent_groups";
 import {
+  AGENT_PATCHED_EVENT,
+  fetchAgentSessionDetail,
   fetchAgentSessions,
   filterPastAgentRecords,
   type AgentRegistryRecord,
 } from "./agent_registry_client";
+import {
+  createAgentEditForm,
+  type AgentEditDraft,
+  type AgentEditFormHandle,
+  type AgentParentOption,
+} from "./agent_edit_form";
 import {
   agentShortcutHint,
   createAgentRow,
   createPastAgentRow,
   renderAgentGroupHead,
   type AgentInsertTarget,
+  type AgentPaneState,
   type AgentRowHandle,
   type AgentRowModel,
   type PastAgentRowHandle,
+  type PastAgentRowModel,
 } from "./agent_row";
 import type { DashboardSession } from "./dashboard";
 import { readScrollbackRows } from "./scrollback_preferences";
@@ -64,6 +75,7 @@ export type AgentsMenuOptions = Readonly<{
   getSavedWorkspaces: () => readonly WorkspaceRecord[];
   getActiveDraftScope?: () => string | null;
   getCurrentDraftScope?: () => string | null;
+  getPaneState?: (scope: string) => AgentPaneState | undefined;
   isSelectable?: (session: DashboardSession) => boolean;
   onRefresh: () => Promise<boolean>;
   onOpenWorkspace?: (record: WorkspaceRecord, focusDraftScope: string) => void;
@@ -75,6 +87,7 @@ export type AgentsMenuOptions = Readonly<{
   getDestinationRealm?: () => string | undefined;
   getInsertTarget?: () => AgentInsertTarget | undefined;
   onActivatePastTerminal?: (record: AgentRegistryRecord, event: MouseEvent) => void;
+  onAgentPatched?: (record: AgentRegistryRecord) => void;
   onOpenAllAgents?: () => void;
   onOpenAgentSettings?: () => void;
   onBeforeOpen?: () => void;
@@ -82,7 +95,8 @@ export type AgentsMenuOptions = Readonly<{
   onVisibilityChange?: (summary: AgentsMenuSummary) => void;
 }>;
 
-const STALE_OPEN_REFRESH_MS = 15_000;
+const OPEN_REVALIDATE_MIN_AGE_MS = 2_000;
+const OPEN_POLL_INTERVAL_MS = 5_000;
 const PAGE_JUMP_ROWS = 8;
 const PAST_EXPANDED_STORAGE_KEY = "persea-terminal.agents-menu.past-expanded.v1";
 const PAST_RECENT_WINDOW_SEC = 24 * 3600;
@@ -171,9 +185,12 @@ export class AgentsMenu {
   private readonly liveEl: HTMLDivElement;
 
   private readonly rows = new Map<string, AgentRowHandle>();
-  private readonly pastRows = new Map<string, { key: string; handle: PastAgentRowHandle }>();
+  private readonly pastRows = new Map<string, PastAgentRowHandle>();
   private readonly groupEls = new Map<string, HTMLElement>();
   private readonly rowGroupByScope = new Map<string, AgentWorkspaceGroup<AgentGroupableItem>>();
+  private readonly lastHandleByScope = new Map<string, string>();
+  private readonly editDrafts = new Map<string, AgentEditDraft>();
+  private readonly patchedRecords = new Map<string, AgentRegistryRecord>();
   private orderedScopes: string[] = [];
   private orderedNavEntries: NavEntry[] = [];
   private pastSectionEl?: HTMLElement;
@@ -181,6 +198,11 @@ export class AgentsMenu {
   private pastToggleLabelEl?: HTMLSpanElement;
   private pastToggleCountEl?: HTMLSpanElement;
   private pastRowsHostEl?: HTMLDivElement;
+
+  private editingHandle?: string;
+  private editingForm?: AgentEditFormHandle;
+  private editDetailAbort?: AbortController;
+  private openPollTimer?: ReturnType<typeof setInterval>;
 
   private prefs: AgentPreferences;
   private subagentsOverride?: boolean;
@@ -200,6 +222,7 @@ export class AgentsMenu {
   private lastSummaryKey = "";
   private lastEmptyKey = "";
   private readonly unsubscribePrefs: () => void;
+  private readonly onGlobalAgentPatched: (event: Event) => void;
 
   constructor(private readonly options: AgentsMenuOptions) {
     this.doc = options.doc ?? document;
@@ -212,7 +235,7 @@ export class AgentsMenu {
     this.pastExpanded = readPastExpandedPref(storage, true);
 
     const root = this.doc.createElement("section");
-    root.className = "persea-agents-menu";
+    root.className = "persea-agents-menu persea-agent-surface";
     root.id = this.menuId;
     root.tabIndex = -1;
     root.hidden = true;
@@ -276,7 +299,7 @@ export class AgentsMenu {
     });
     const footHint = this.doc.createElement("span");
     footHint.className = "persea-agents-menu__foot-hint";
-    footHint.textContent = agentShortcutHint(false);
+    footHint.textContent = agentShortcutHint(true);
     footEl.append(allLink, footHint);
 
     const liveEl = this.doc.createElement("div");
@@ -320,10 +343,11 @@ export class AgentsMenu {
     refreshBtn.addEventListener("click", () => {
       if (this.disposed) return;
       this.pinnedOrder = undefined;
-      void this.refresh();
+      void this.refresh(false);
     });
     root.addEventListener("focusin", (event) => {
       const target = event.target;
+      if (target instanceof Element && target.closest(".persea-agent-edit")) return;
       const row = target instanceof Element ? target.closest<HTMLElement>(".persea-agent-row") : null;
       const pastHandle = row?.dataset.agentHandle;
       const scope = row?.dataset.sessionScope;
@@ -342,6 +366,14 @@ export class AgentsMenu {
       }
     });
     root.addEventListener("keydown", (event) => this.handleKeyDown(event));
+
+    this.onGlobalAgentPatched = (event: Event) => {
+      if (this.disposed) return;
+      const detail = (event as CustomEvent<AgentRegistryRecord>).detail;
+      if (!detail || !detail.handle) return;
+      this.applyPatchedRecord(detail, false);
+    };
+    this.win.addEventListener(AGENT_PATCHED_EVENT, this.onGlobalAgentPatched);
 
     this.unsubscribePrefs = subscribeAgentPreferences((next) => {
       if (this.disposed) return;
@@ -442,14 +474,17 @@ export class AgentsMenu {
       this.search.focus({ preventScroll: true });
     }
     this.options.onOpenChange?.(true);
+    this.startOpenPolling();
     void this.loadPastAgents(false);
-    if (this.options.getInventoryAgeMs() > STALE_OPEN_REFRESH_MS) {
-      void this.refresh();
+    if (this.options.getInventoryAgeMs() >= OPEN_REVALIDATE_MIN_AGE_MS) {
+      void this.refresh(true);
     }
   }
 
   close(restoreFocus = false): void {
     if (this.disposed || !this.openState) return;
+    this.stopOpenPolling();
+    this.closeEditor(false);
     this.openState = false;
     this.element.hidden = true;
     this.trigger.setAttribute("aria-expanded", "false");
@@ -475,6 +510,11 @@ export class AgentsMenu {
 
   handleEscape(): boolean {
     if (!this.openState || this.disposed) return false;
+    if (this.editingHandle) {
+      if (this.editingForm?.isSaving()) return true;
+      this.closeEditor(true);
+      return true;
+    }
     if (this.search.value !== "") {
       this.search.value = "";
       this.activeNavKey = undefined;
@@ -488,13 +528,34 @@ export class AgentsMenu {
     return true;
   }
 
-  refresh(): Promise<void> {
+  private startOpenPolling(): void {
+    this.stopOpenPolling();
+    this.openPollTimer = setInterval(() => {
+      if (this.disposed || !this.openState) {
+        this.stopOpenPolling();
+        return;
+      }
+      if (this.doc.visibilityState === "hidden") return;
+      if (this.editingForm?.isSaving()) return;
+      void this.refresh(true);
+    }, OPEN_POLL_INTERVAL_MS);
+  }
+
+  private stopOpenPolling(): void {
+    if (this.openPollTimer !== undefined) {
+      clearInterval(this.openPollTimer);
+      this.openPollTimer = undefined;
+    }
+  }
+
+  refresh(quiet = false): Promise<void> {
     if (this.disposed) return Promise.resolve();
     void this.loadPastAgents(true);
     if (this.inflightRefresh) return this.inflightRefresh;
-    this.refreshBtn.disabled = true;
+    this.refreshBtn.dataset.busy = "true";
+    this.refreshBtn.disabled = !quiet;
     this.refreshFailed = false;
-    this.statusEl.textContent = "Refreshing\u2026";
+    if (!quiet) this.statusEl.textContent = "";
     const promise = this.options.onRefresh().then((ok) => {
       if (this.disposed) return;
       this.refreshFailed = !ok;
@@ -511,6 +572,7 @@ export class AgentsMenu {
       }
     }).finally(() => {
       if (this.inflightRefresh === promise) this.inflightRefresh = undefined;
+      delete this.refreshBtn.dataset.busy;
       this.refreshBtn.disabled = false;
     });
     this.inflightRefresh = promise;
@@ -519,7 +581,7 @@ export class AgentsMenu {
 
   private loadPastAgents(force: boolean): Promise<void> {
     if (this.disposed) return Promise.resolve();
-    if (!force && this.pastAgentsFetchedAtMs > 0 && (Date.now() - this.pastAgentsFetchedAtMs) <= STALE_OPEN_REFRESH_MS) {
+    if (!force && this.pastAgentsFetchedAtMs > 0 && (Date.now() - this.pastAgentsFetchedAtMs) <= OPEN_REVALIDATE_MIN_AGE_MS) {
       return Promise.resolve();
     }
     if (this.pastAgentsInflight) return this.pastAgentsInflight;
@@ -532,8 +594,18 @@ export class AgentsMenu {
       controller.signal,
     ).then((res) => {
       if (this.disposed || controller.signal.aborted) return;
-      this.pastAgents = res.items;
+      this.pastAgents = res.items.map((item) => {
+        const patched = this.patchedRecords.get(item.handle);
+        if (patched && Number(patched.revision) > Number(item.revision)) return patched;
+        if (patched && Number(item.revision) >= Number(patched.revision)) this.patchedRecords.delete(item.handle);
+        return item;
+      });
       this.pastAgentsFetchedAtMs = Date.now();
+      if (this.editingForm && this.editingHandle) {
+        this.editingForm.updateParentOptions(this.buildParentOptions(this.editingHandle));
+        const serverRec = this.pastAgents.find((r) => r.handle === this.editingHandle);
+        if (serverRec) this.editingForm.noteExternalRevision(serverRec.revision);
+      }
       if (this.openState) this.render();
     }).catch(() => {
       // Gracefully keep live agent list rendering cleanly when history fetch fails.
@@ -549,18 +621,277 @@ export class AgentsMenu {
     if (this.disposed) return;
     this.disposed = true;
     this.openState = false;
+    this.stopOpenPolling();
+    this.closeEditor(false);
     this.pastAgentsAbort?.abort();
     this.pastAgentsAbort = undefined;
     this.pastAgentsInflight = undefined;
+    this.win.removeEventListener(AGENT_PATCHED_EVENT, this.onGlobalAgentPatched);
     this.unsubscribePrefs();
     for (const handle of this.rows.values()) handle.dispose();
     this.rows.clear();
-    for (const entry of this.pastRows.values()) entry.handle.dispose();
+    for (const handle of this.pastRows.values()) handle.dispose();
     this.pastRows.clear();
     this.groupEls.clear();
     this.rowGroupByScope.clear();
+    this.lastHandleByScope.clear();
+    this.editDrafts.clear();
+    this.patchedRecords.clear();
     this.orderedNavEntries = [];
     this.element.remove();
+  }
+
+  private buildParentOptions(excludeHandle: string): readonly AgentParentOption[] {
+    const seen = new Set<string>([excludeHandle]);
+    const options: AgentParentOption[] = [];
+    for (const session of this.options.getSessions()) {
+      const occ = session.agent;
+      if (!occ?.handle || seen.has(occ.handle)) continue;
+      seen.add(occ.handle);
+      const patched = this.patchedRecords.get(occ.handle);
+      const provider = agentProviderDescriptor(occ.kind);
+      const label = agentDisplayTitle({
+        alias: patched?.alias ?? occ.alias,
+        title: patched?.title ?? occ.title,
+        providerKind: occ.kind,
+        terminalName: session.aliases[0]?.displayAlias || session.name,
+      });
+      options.push(Object.freeze({
+        handle: occ.handle,
+        label,
+        providerLabel: provider.label,
+        status: "live" as const,
+      }));
+    }
+    for (const rec of this.pastAgents) {
+      if (seen.has(rec.handle)) continue;
+      seen.add(rec.handle);
+      const label = agentDisplayTitle({
+        alias: rec.alias,
+        title: rec.title,
+        providerKind: rec.provider.kind,
+        terminalName: rec.terminals[0]?.alias || rec.terminals[0]?.name,
+      });
+      options.push(Object.freeze({
+        handle: rec.handle,
+        label,
+        providerLabel: rec.provider.label,
+        status: "past" as const,
+      }));
+    }
+    return options;
+  }
+
+  private applyPatchedRecord(record: AgentRegistryRecord, fromLocalSave: boolean): void {
+    this.patchedRecords.set(record.handle, record);
+    let updatedPast = false;
+    const nextPast = this.pastAgents.map((r) => {
+      if (r.handle !== record.handle) return r;
+      updatedPast = true;
+      return record;
+    });
+    if (updatedPast) this.pastAgents = nextPast;
+    if (fromLocalSave) {
+      this.options.onAgentPatched?.(record);
+    } else if (this.editingHandle === record.handle && this.editingForm) {
+      this.editingForm.noteExternalRevision(record.revision);
+    }
+    if (this.openState) this.render();
+  }
+
+  private findRowHandleByAgentHandle(handle: string): AgentRowHandle | PastAgentRowHandle | undefined {
+    const pastRow = this.pastRows.get(handle);
+    if (pastRow) return pastRow;
+    for (const session of this.options.getSessions()) {
+      if (session.agent?.handle === handle) {
+        return this.rows.get(session.draftScope);
+      }
+    }
+    return undefined;
+  }
+
+  private findEditButtonForHandle(handle: string): HTMLButtonElement | undefined {
+    return this.findRowHandleByAgentHandle(handle)?.editButton;
+  }
+
+  private closeEditor(restoreFocus: boolean): void {
+    const prevHandle = this.editingHandle;
+    if (!prevHandle) return;
+    if (this.editingForm) {
+      if (this.editingForm.isDirty()) {
+        this.editDrafts.set(prevHandle, this.editingForm.currentDraft());
+      } else {
+        this.editDrafts.delete(prevHandle);
+      }
+      this.editingForm.element.remove();
+      this.editingForm.dispose();
+    }
+    this.editDetailAbort?.abort();
+    this.editDetailAbort = undefined;
+    this.editingHandle = undefined;
+    this.editingForm = undefined;
+    if (this.openState) this.render();
+    if (restoreFocus && this.openState) {
+      const btn = this.findEditButtonForHandle(prevHandle);
+      if (btn && btn.isConnected) {
+        btn.focus({ preventScroll: true });
+      } else if (!this.isCoarsePointer()) {
+        this.search.focus({ preventScroll: true });
+      }
+    }
+  }
+
+  private openEditorForLive(session: DashboardSession): void {
+    const occ = session.agent;
+    const handle = occ?.handle;
+    if (!occ || !handle) return;
+    if (this.editingHandle === handle) {
+      this.closeEditor(true);
+      return;
+    }
+    if (this.editingHandle) this.closeEditor(false);
+
+    const patched = this.patchedRecords.get(handle);
+    const provider = agentProviderDescriptor(occ.kind);
+    const displayLabel = agentDisplayTitle({
+      alias: patched?.alias ?? occ.alias,
+      title: patched?.title ?? occ.title,
+      providerKind: occ.kind,
+      terminalName: session.aliases[0]?.displayAlias || session.name,
+    });
+    const rowHandle = this.rows.get(session.draftScope);
+    const initialAlias = patched?.alias ?? occ.alias;
+    const initialDesc = patched?.description;
+    const initialLineage = patched?.lineage ?? occ.lineage;
+    const hasFullDetail = patched !== undefined;
+    const restoredDraft = this.editDrafts.get(handle);
+
+    const formHandle = createAgentEditForm({
+      handle,
+      displayLabel,
+      layout: "inline",
+      ...(initialAlias !== undefined ? { initialAlias } : {}),
+      ...(initialDesc !== undefined ? { initialDescription: initialDesc } : {}),
+      ...(initialLineage?.parentHandle ? { initialParentHandle: initialLineage.parentHandle } : {}),
+      ...(initialLineage?.parentAgentId ? { initialParentAgentId: initialLineage.parentAgentId } : {}),
+      ...(initialLineage?.kind ? { initialLineageKind: initialLineage.kind } : {}),
+      initialRevision: patched?.revision ?? String(occ.revision ?? 1),
+      aliasPlaceholder: occ.title || `${provider.label} agent`,
+      parentOptions: this.buildParentOptions(handle),
+      loadingDetail: !hasFullDetail,
+      ...(restoredDraft ? { restoredDraft } : {}),
+      onDraftChange: (draft) => {
+        if (draft) this.editDrafts.set(handle, draft);
+        else this.editDrafts.delete(handle);
+      },
+      onCopyRef: () => this.findRowHandleByAgentHandle(handle)?.triggerCopyRef(),
+      onCopyJSON: () => this.findRowHandleByAgentHandle(handle)?.triggerCopyJSON(),
+      onSaved: (record) => {
+        this.editDrafts.delete(handle);
+        this.editingForm?.element.remove();
+        this.editingForm?.dispose();
+        this.editingForm = undefined;
+        this.editingHandle = undefined;
+        this.applyPatchedRecord(record, true);
+        this.findRowHandleByAgentHandle(handle)?.flashEditSaved();
+        this.announce("Saved");
+        const btn = this.findEditButtonForHandle(handle);
+        if (btn && btn.isConnected) btn.focus({ preventScroll: true });
+      },
+      onCancel: () => this.closeEditor(true),
+      doc: this.doc,
+      win: this.win,
+    });
+
+    this.editingHandle = handle;
+    this.editingForm = formHandle;
+    this.render();
+    formHandle.focusPrimary(!restoredDraft);
+
+    this.hydrateEditorDetail(handle, formHandle);
+  }
+
+  private openEditorForPast(record: AgentRegistryRecord): void {
+    const handle = record.handle;
+    if (this.editingHandle === handle) {
+      this.closeEditor(true);
+      return;
+    }
+    if (this.editingHandle) this.closeEditor(false);
+
+    const eff = this.patchedRecords.get(handle) ?? record;
+    const displayLabel = agentDisplayTitle({
+      alias: eff.alias,
+      title: eff.title,
+      providerKind: eff.provider.kind,
+      terminalName: eff.terminals[0]?.alias || eff.terminals[0]?.name,
+    });
+    const rowHandle = this.pastRows.get(handle);
+    const restoredDraft = this.editDrafts.get(handle);
+
+    const formHandle = createAgentEditForm({
+      handle,
+      displayLabel,
+      layout: "inline",
+      ...(eff.alias !== undefined ? { initialAlias: eff.alias } : {}),
+      ...(eff.description !== undefined ? { initialDescription: eff.description } : {}),
+      ...(eff.lineage?.parentHandle ? { initialParentHandle: eff.lineage.parentHandle } : {}),
+      ...(eff.lineage?.parentAgentId ? { initialParentAgentId: eff.lineage.parentAgentId } : {}),
+      ...(eff.lineage?.kind ? { initialLineageKind: eff.lineage.kind } : {}),
+      initialRevision: eff.revision,
+      aliasPlaceholder: eff.title || `${eff.provider.label} agent`,
+      parentOptions: this.buildParentOptions(handle),
+      loadingDetail: false,
+      ...(restoredDraft ? { restoredDraft } : {}),
+      onDraftChange: (draft) => {
+        if (draft) this.editDrafts.set(handle, draft);
+        else this.editDrafts.delete(handle);
+      },
+      onCopyRef: () => this.findRowHandleByAgentHandle(handle)?.triggerCopyRef(),
+      onCopyJSON: () => this.findRowHandleByAgentHandle(handle)?.triggerCopyJSON(),
+      onSaved: (saved) => {
+        this.editDrafts.delete(handle);
+        this.editingForm?.element.remove();
+        this.editingForm?.dispose();
+        this.editingForm = undefined;
+        this.editingHandle = undefined;
+        this.applyPatchedRecord(saved, true);
+        this.findRowHandleByAgentHandle(handle)?.flashEditSaved();
+        this.announce("Saved");
+        const btn = this.findEditButtonForHandle(handle);
+        if (btn && btn.isConnected) btn.focus({ preventScroll: true });
+      },
+      onCancel: () => this.closeEditor(true),
+      doc: this.doc,
+      win: this.win,
+    });
+
+    this.editingHandle = handle;
+    this.editingForm = formHandle;
+    this.render();
+    formHandle.focusPrimary(!restoredDraft);
+
+    this.hydrateEditorDetail(handle, formHandle);
+  }
+
+  private hydrateEditorDetail(handle: string, formHandle: AgentEditFormHandle): void {
+    this.editDetailAbort?.abort();
+    const controller = new AbortController();
+    this.editDetailAbort = controller;
+    void fetchAgentSessionDetail(handle, undefined, controller.signal).then((detail) => {
+      if (this.disposed || controller.signal.aborted || this.editingForm !== formHandle) return;
+      if (detail) {
+        formHandle.hydrateDetail(detail, false);
+        formHandle.updateParentOptions(this.buildParentOptions(handle));
+      } else {
+        formHandle.hydrateDetail(undefined, true);
+      }
+    }).catch(() => {
+      if (this.disposed || controller.signal.aborted || this.editingForm !== formHandle) return;
+      formHandle.hydrateDetail(undefined, true);
+    }).finally(() => {
+      if (this.editDetailAbort === controller) this.editDetailAbort = undefined;
+    });
   }
 
   private announce(message: string): void {
@@ -657,14 +988,24 @@ export class AgentsMenu {
   private handleKeyDown(event: KeyboardEvent): void {
     if (this.disposed || !this.openState || event.isComposing || event.keyCode === 229) return;
     const target = event.target;
-    const isSearch = target === this.search;
-    const isButton = target instanceof HTMLButtonElement && !target.classList.contains("persea-agent-row__act");
-    const isCopyShortcut = (event.ctrlKey || event.metaKey) && !event.altKey && (event.key === "c" || event.key === "C");
-
+    const inEditor = target instanceof Element && target.closest(".persea-agent-edit") !== null;
     if (event.key === "Escape") {
       event.preventDefault();
       event.stopPropagation();
       this.handleEscape();
+      return;
+    }
+    if (inEditor) return;
+
+    const isSearch = target === this.search;
+    const isButton = target instanceof HTMLButtonElement && !target.classList.contains("persea-agent-row__act");
+    const isCopyShortcut = (event.ctrlKey || event.metaKey) && !event.altKey && (event.key === "c" || event.key === "C");
+
+    if (event.key === "F2" && !event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey) {
+      const entry = this.resolveTargetNavEntry(true);
+      if (!entry) return;
+      event.preventDefault();
+      entry.handle.triggerEdit();
       return;
     }
 
@@ -707,7 +1048,7 @@ export class AgentsMenu {
       event.preventDefault();
       if (entry.kind === "past") {
         if (!entry.canNavigate) {
-          this.announce(entry.handle.blockedMessage ?? "Terminal closed \u2014 copy its ref instead");
+          this.announce(entry.handle.blockedMessage() ?? "Terminal closed \u2014 copy its ref instead");
           return;
         }
         if (entry.handle.mainLink.target === "_blank") {
@@ -775,8 +1116,8 @@ export class AgentsMenu {
     for (const [scope, handle] of this.rows) {
       if (!this.keyboardActive || scope !== this.activeNavKey) handle.setKeyboardActive(false);
     }
-    for (const [pastHandle, entry] of this.pastRows) {
-      if (!this.keyboardActive || `past:${pastHandle}` !== this.activeNavKey) entry.handle.setKeyboardActive(false);
+    for (const [pastHandle, handle] of this.pastRows) {
+      if (!this.keyboardActive || `past:${pastHandle}` !== this.activeNavKey) handle.setKeyboardActive(false);
     }
   }
 
@@ -907,6 +1248,26 @@ export class AgentsMenu {
     const isSearching = trimmedQuery !== "";
     const desiredTopEls: HTMLElement[] = [];
 
+    const activeEditorEl = this.editingForm?.element;
+    const focusedInsideEditor = Boolean(
+      activeEditorEl && this.doc.activeElement instanceof HTMLElement && activeEditorEl.contains(this.doc.activeElement),
+    );
+    const savedFocusEl = focusedInsideEditor ? (this.doc.activeElement as HTMLElement) : null;
+    const savedSelStart = savedFocusEl instanceof HTMLInputElement || savedFocusEl instanceof HTMLTextAreaElement
+      ? savedFocusEl.selectionStart
+      : null;
+    const savedSelEnd = savedFocusEl instanceof HTMLInputElement || savedFocusEl instanceof HTMLTextAreaElement
+      ? savedFocusEl.selectionEnd
+      : null;
+    const restoreEditorFocus = (): void => {
+      if (savedFocusEl && savedFocusEl.isConnected && this.doc.activeElement !== savedFocusEl) {
+        savedFocusEl.focus({ preventScroll: true });
+        if ((savedFocusEl instanceof HTMLInputElement || savedFocusEl instanceof HTMLTextAreaElement) && savedSelStart !== null && savedSelEnd !== null) {
+          try { savedFocusEl.setSelectionRange(savedSelStart, savedSelEnd); } catch { /* ignore */ }
+        }
+      }
+    };
+
     if (groups.length === 0) {
       for (const handle of this.rows.values()) handle.dispose();
       this.rows.clear();
@@ -914,18 +1275,19 @@ export class AgentsMenu {
       this.orderedScopes = [];
 
       if (visiblePast.length === 0) {
-        for (const entry of this.pastRows.values()) entry.handle.dispose();
+        for (const handle of this.pastRows.values()) handle.dispose();
         this.pastRows.clear();
         this.orderedNavEntries = [];
         this.activeNavKey = undefined;
         this.syncActiveRowDom(false);
 
-        const emptyKey = totalAgents === 0
+        const emptyKey = `${this.editingHandle ? `ed:${this.editingHandle}:` : ""}${totalAgents === 0
           ? `none:${Boolean(this.options.onOpenAgentSettings)}`
           : isSearching
             ? `query:${trimmedQuery}`
-            : "subagents-hidden";
-        if (this.lastEmptyKey === emptyKey && this.listEl.firstElementChild?.classList.contains("persea-agents-menu__empty")) {
+            : "subagents-hidden"}`;
+        if (this.lastEmptyKey === emptyKey && this.listEl.querySelector(".persea-agents-menu__empty") !== null) {
+          restoreEditorFocus();
           return;
         }
         this.lastEmptyKey = emptyKey;
@@ -973,7 +1335,12 @@ export class AgentsMenu {
           });
           empty.append(msg, showBtn);
         }
-        this.listEl.replaceChildren(empty);
+        if (this.editingHandle && activeEditorEl) {
+          this.listEl.replaceChildren(activeEditorEl, empty);
+          restoreEditorFocus();
+        } else {
+          this.listEl.replaceChildren(empty);
+        }
         return;
       }
       this.lastEmptyKey = "";
@@ -982,6 +1349,7 @@ export class AgentsMenu {
     }
 
     let rowIndex = 0;
+    let editorMounted = false;
 
     for (const group of groups) {
       seenGroups.add(group.key);
@@ -1037,14 +1405,41 @@ export class AgentsMenu {
           try { href = unifiedAdoptURL(this.win.location.href, session, scrollback, "control"); } catch { href = "#"; }
         }
 
+        const occHandle = session.agent?.handle;
+        const patched = occHandle ? this.patchedRecords.get(occHandle) : undefined;
+        if (patched && session.agent?.revision && session.agent.revision >= Number(patched.revision)) {
+          this.patchedRecords.delete(occHandle!);
+        }
+        const effectiveSession = patched && session.agent
+          ? Object.freeze({
+            ...session,
+            agent: Object.freeze({
+              ...session.agent,
+              ...(patched.alias ? { alias: patched.alias } : { alias: undefined }),
+              ...(patched.lineage ? { lineage: patched.lineage } : { lineage: undefined }),
+              revision: Number(patched.revision) || session.agent.revision,
+            }),
+          })
+          : session;
+
+        const isEditingThis = Boolean(occHandle && this.editingHandle === occHandle && this.editingForm);
+        const paneState = this.options.getPaneState?.(scope);
+        const prevHandleForScope = this.lastHandleByScope.get(scope);
+        const handleChanged = Boolean(prevHandleForScope && occHandle && prevHandleForScope !== occHandle);
+        if (occHandle) this.lastHandleByScope.set(scope, occHandle);
+
         const model: AgentRowModel = {
-          session,
+          session: effectiveSession,
           rowId: buildRowId(this.menuId, scope, rowIndex++),
           href,
           selectable,
           current: isCurrent,
           currentLabel: isWorkspaceHost ? "Active" : "Current",
           inPane,
+          ...(paneState ? { paneState } : {}),
+          ...(patched?.alias !== undefined ? { aliasOverride: patched.alias } : {}),
+          editing: isEditingThis,
+          ...(isEditingThis && this.editingForm ? { editFormId: this.editingForm.element.id } : {}),
           workspaceNames: allNames,
           extraWorkspaces: group.extraWorkspaces.get(scope) ?? [],
           showServerLabel,
@@ -1063,6 +1458,7 @@ export class AgentsMenu {
               this.activateSession(targetSession, targetGroup);
             },
             ...(this.options.onInsertRef ? { onInsertRef: this.options.onInsertRef } : {}),
+            onEdit: (targetSession) => this.openEditorForLive(targetSession),
             onAnnounce: (msg) => this.announce(msg),
             ...(this.options.getDestinationRealm ? { getDestinationRealm: this.options.getDestinationRealm } : {}),
             ...(this.options.getInsertTarget ? { getInsertTarget: this.options.getInsertTarget } : {}),
@@ -1070,8 +1466,13 @@ export class AgentsMenu {
           this.rows.set(scope, handle);
         } else {
           handle.update(model);
+          if (handleChanged) handle.flashChanged();
         }
         desiredRowEls.push(handle.element);
+        if (isEditingThis && activeEditorEl) {
+          desiredRowEls.push(activeEditorEl);
+          editorMounted = true;
+        }
         nextNavEntries.push({ kind: "live", key: scope, handle, scope });
       }
 
@@ -1100,6 +1501,7 @@ export class AgentsMenu {
       if (!seenScopes.has(scope)) {
         handle.dispose();
         this.rows.delete(scope);
+        this.lastHandleByScope.delete(scope);
       }
     }
     for (const [key, el] of Array.from(this.groupEls.entries())) {
@@ -1115,7 +1517,8 @@ export class AgentsMenu {
       const headingText = isSearching
         ? `Past \u00b7 ${visiblePast.length} ${visiblePast.length === 1 ? "match" : "matches"}`
         : "Recently ended";
-      const expanded = isSearching ? !this.pastSearchCollapsed : this.pastExpanded;
+      const editingPastHere = Boolean(this.editingHandle && visiblePast.some((r) => r.handle === this.editingHandle));
+      const expanded = editingPastHere || (isSearching ? !this.pastSearchCollapsed : this.pastExpanded);
       section.setAttribute("aria-label", headingText);
       labelEl.textContent = headingText;
       countEl.textContent = String(visiblePast.length);
@@ -1125,7 +1528,8 @@ export class AgentsMenu {
       const desiredPastEls: HTMLElement[] = [];
       for (const record of visiblePast) {
         seenPastHandles.add(record.handle);
-        const liveSession = findLiveSessionForPastRecord(record, sessions);
+        const effRecord = this.patchedRecords.get(record.handle) ?? record;
+        const liveSession = findLiveSessionForPastRecord(effRecord, sessions);
         const isWorkspaceHost = this.options.host === "workspace";
         let canNavigate = false;
         let blockedReason: "current" | "busy" | "closed" | undefined;
@@ -1165,38 +1569,45 @@ export class AgentsMenu {
           blockedReason = "closed";
         }
 
-        const endedLabel = record.endedAt ? formatAgentTime(record.endedAt, nowMs) : "";
-        const cacheKey = `${record.handle}|${record.revision}|${endedLabel}|${canNavigate ? "1" : "0"}|${blockedReason ?? ""}|${openInNewTab ? "1" : "0"}|${href ?? ""}|${canInsert ? "1" : "0"}`;
-        let cached = this.pastRows.get(record.handle);
-        if (!cached || cached.key !== cacheKey) {
-          cached?.handle.dispose();
-          const rowHandle = createPastAgentRow({
-            record,
-            rowId: buildRowId(this.menuId, `past-${record.handle}`, rowIndex++),
-            ...(href ? { href } : {}),
-            canNavigate,
-            ...(blockedReason ? { blockedReason } : {}),
-            canInsertRef: canInsert,
-            ...(insertDisabledTitle ? { insertDisabledTitle } : {}),
-            openInNewTab,
-            nowMs,
-          }, {
+        const isEditingThis = Boolean(this.editingHandle === effRecord.handle && this.editingForm && !editorMounted);
+        const pastModel: PastAgentRowModel = {
+          record: effRecord,
+          rowId: buildRowId(this.menuId, `past-${effRecord.handle}`, rowIndex++),
+          ...(href ? { href } : {}),
+          canNavigate,
+          ...(blockedReason ? { blockedReason } : {}),
+          editing: isEditingThis,
+          ...(isEditingThis && this.editingForm ? { editFormId: this.editingForm.element.id } : {}),
+          canInsertRef: canInsert,
+          ...(insertDisabledTitle ? { insertDisabledTitle } : {}),
+          openInNewTab,
+          nowMs,
+        };
+        let rowHandle = this.pastRows.get(effRecord.handle);
+        if (!rowHandle) {
+          rowHandle = createPastAgentRow(pastModel, {
             onActivate: (rec, evt) => this.activatePastRecord(rec, evt),
             ...(this.options.onInsertRef ? { onInsertRef: (text, _rec, expectedScope) => this.options.onInsertRef!(text, undefined, expectedScope) } : {}),
+            onEdit: (rec) => this.openEditorForPast(rec),
             onAnnounce: (msg) => this.announce(msg),
             ...(this.options.getDestinationRealm ? { getDestinationRealm: this.options.getDestinationRealm } : {}),
             ...(this.options.getInsertTarget ? { getInsertTarget: this.options.getInsertTarget } : {}),
           }, this.doc);
-          cached = { key: cacheKey, handle: rowHandle };
-          this.pastRows.set(record.handle, cached);
+          this.pastRows.set(effRecord.handle, rowHandle);
+        } else {
+          rowHandle.update({ ...pastModel, rowId: rowHandle.mainLink.id });
         }
-        desiredPastEls.push(cached.handle.element);
+        desiredPastEls.push(rowHandle.element);
+        if (isEditingThis && activeEditorEl) {
+          desiredPastEls.push(activeEditorEl);
+          editorMounted = true;
+        }
         if (expanded) {
           nextNavEntries.push({
             kind: "past",
-            key: `past:${record.handle}`,
-            handle: cached.handle,
-            record,
+            key: `past:${effRecord.handle}`,
+            handle: rowHandle,
+            record: effRecord,
             canNavigate,
           });
         }
@@ -1222,11 +1633,17 @@ export class AgentsMenu {
       desiredTopEls.push(section);
     }
 
-    for (const [handleKey, entry] of Array.from(this.pastRows.entries())) {
+    for (const [handleKey, handle] of Array.from(this.pastRows.entries())) {
       if (!seenPastHandles.has(handleKey)) {
-        entry.handle.dispose();
+        handle.dispose();
         this.pastRows.delete(handleKey);
       }
+    }
+
+    // If the edited agent disappeared (e.g. filtered out by search or ended before past fetch caught up),
+    // keep the editor mounted at the top of the list so the user never loses unsaved input!
+    if (this.editingHandle && activeEditorEl && !editorMounted) {
+      desiredTopEls.unshift(activeEditorEl);
     }
 
     // Replace empty-state placeholder if present, else reconcile sections in place.
@@ -1260,5 +1677,6 @@ export class AgentsMenu {
       this.keyboardActive = false;
     }
     this.syncActiveRowDom(false);
+    restoreEditorFocus();
   }
 }

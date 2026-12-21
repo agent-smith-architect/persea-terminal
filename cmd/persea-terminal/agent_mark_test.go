@@ -273,4 +273,85 @@ func TestAgentMarkLiveTmuxAtomicFencingWithoutForce(t *testing.T) {
 	if got := run("display-message", "-p", "-t", paneID, "#{"+proto.AgentMarkerOption+"}"); !strings.Contains(got, "primary-conv") || strings.Contains(got, `"role":"worker"`) {
 		t.Fatalf("same-pid id-less worker downgraded active primary conversation: %q", got)
 	}
+
+	// Verify --parent-id and --relation are persisted into @persea_agent and preserved.
+	if err := runAgentCommand([]string{
+		"mark", "--tmux-socket", sock, "--pane", paneID, "--pid", strconv.Itoa(panePID),
+		"--kind", "claude", "--id", "forked-child-1", "--parent-id", "parent-conv-0", "--relation", "fork",
+		"--state", "working", "--gen", "gen-fork", "--force",
+	}, &out, &errBuf); err != nil {
+		t.Fatalf("mark with --parent-id failed: %v", err)
+	}
+	gotFork := run("display-message", "-p", "-t", paneID, "#{"+proto.AgentMarkerOption+"}")
+	if !strings.Contains(gotFork, `"parent_id":"parent-conv-0"`) || !strings.Contains(gotFork, `"rel":"fork"`) {
+		t.Fatalf("expected parent_id and rel in @persea_agent, got: %q", gotFork)
+	}
+}
+
+func TestPerseaAgentHookForkVsSubagentClassification(t *testing.T) {
+	hookPath := filepath.Join("..", "..", "contrib", "agent-hooks", "persea-agent-hook.sh")
+	if _, err := os.Stat(hookPath); err != nil {
+		t.Fatalf("hook script missing: %v", err)
+	}
+	// Stub persea-terminal binary to capture the exact arguments passed by the hook.
+	stubDir := t.TempDir()
+	argsFile := filepath.Join(stubDir, "args.txt")
+	stubBin := filepath.Join(stubDir, "persea-terminal")
+	stubScript := "#!/usr/bin/env bash\nprintf '%s\\n' \"$@\" > " + argsFile + "\n"
+	if err := os.WriteFile(stubBin, []byte(stubScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	runHook := func(provider, payload string) string {
+		_ = os.Remove(argsFile)
+		cmd := exec.Command("bash", hookPath, "--provider", provider)
+		cmd.Env = append(os.Environ(),
+			"PERSEA_TERMINAL_BIN="+stubBin,
+			"TMUX=/tmp/tmux-1000/default,123,0",
+			"TMUX_PANE=%42",
+		)
+		cmd.Stdin = strings.NewReader(payload)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("hook %s failed: %v\n%s", provider, err, string(out))
+		}
+		raw, err := os.ReadFile(argsFile)
+		if err != nil {
+			return ""
+		}
+		return string(raw)
+	}
+
+	// 1. Forked Claude session passes --parent-id and --relation fork (NOT rejected as subagent!).
+	forkArgs := runHook("claude", `{"hookEventName":"SessionStart","session_id":"child-uuid-1","forked_from_id":"parent-uuid-0","source":"fork","cwd":"/srv/app"}`)
+	if !strings.Contains(forkArgs, "--parent-id\nparent-uuid-0\n") || !strings.Contains(forkArgs, "--relation\nfork\n") {
+		t.Fatalf("expected fork parent_id & relation args, got:\n%s", forkArgs)
+	}
+
+	// 2. Explicit Claude subagent (with agent_id) MUST NOT overwrite pane primary marker!
+	subArgs := runHook("claude", `{"hookEventName":"SessionStart","session_id":"sub-uuid-1","agent_id":"task-42","parent_session_id":"parent-uuid-0","cwd":"/srv/app"}`)
+	if subArgs != "" {
+		t.Fatalf("Claude subagent with agent_id must be skipped, got:\n%s", subArgs)
+	}
+
+	// 3. Explicit subagent flag on Antigravity MUST be skipped.
+	agySubArgs := runHook("antigravity", `{"hookEventName":"SessionStart","conversation_id":"sub-agy-1","is_subagent":true,"parent_conversation_id":"parent-agy-0"}`)
+	if agySubArgs != "" {
+		t.Fatalf("Antigravity is_subagent=true must be skipped, got:\n%s", agySubArgs)
+	}
+
+	// 4. Forked Antigravity session preserves forkedFromSessionId as --parent-id.
+	agyForkArgs := runHook("antigravity", `{"hookEventName":"SessionStart","conversation_id":"fork-agy-1","forkedFromSessionId":"root-agy-0","cwd":"/srv/app"}`)
+	if !strings.Contains(agyForkArgs, "--parent-id\nroot-agy-0\n") || !strings.Contains(agyForkArgs, "--relation\nfork\n") {
+		t.Fatalf("expected Antigravity forkedFromSessionId args, got:\n%s", agyForkArgs)
+	}
+
+	// 5. P2-7: conflicting explicit fork + generic parent drops ambiguous lineage; worker role skips!
+	conflictArgs := runHook("claude", `{"hookEventName":"SessionStart","session_id":"child-2","forked_from_id":"parent-A","parent_session_id":"parent-B","source":"fork","cwd":"/srv/app"}`)
+	if strings.Contains(conflictArgs, "--parent-id") {
+		t.Fatalf("conflicting fork/generic parents must not publish ambiguous lineage:\n%s", conflictArgs)
+	}
+	workerArgs := runHook("claude", `{"hookEventName":"SessionStart","session_id":"worker-1","role":"worker","source":"fork","forked_from_id":"parent-A","cwd":"/srv/app"}`)
+	if workerArgs != "" {
+		t.Fatalf("worker role hook must skip even with source=fork, got:\n%s", workerArgs)
+	}
 }

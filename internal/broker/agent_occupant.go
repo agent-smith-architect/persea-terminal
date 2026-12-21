@@ -103,6 +103,7 @@ type markerCorroboration int
 
 const (
 	markerAbsent markerCorroboration = iota
+	markerDeadProc
 	markerCorroborated
 	markerUnavailable
 )
@@ -157,16 +158,31 @@ func resolveAgentOccupantWithWitness(
 				}
 				witness.MarkerGen = m.Gen
 				witness.Evidence = proto.AgentWitnessCorroborated
+				witness.Source = proto.AgentWitnessSourceHook
+				witness.ProcessPID = m.PID
+				witness.ProcessStart = m.Start
+				witness.ReadEligible = m.Gen != ""
 				return &proto.AgentOccupant{
-					Kind:       m.Kind,
-					ID:         m.ID,
-					Role:       m.Role,
-					State:      state,
-					Presence:   proto.AgentPresenceReported,
-					LaunchCWD:  m.LaunchCWD,
-					Title:      m.Title,
-					ReportedAt: m.ReportedAt,
+					Kind:          m.Kind,
+					ID:            m.ID,
+					Role:          m.Role,
+					State:         state,
+					Presence:      proto.AgentPresenceReported,
+					LaunchCWD:     m.LaunchCWD,
+					Title:         m.Title,
+					ParentAgentID: m.ParentID,
+					LineageKind:   m.Relation,
+					ReportedAt:    m.ReportedAt,
 				}, witness
+			case markerDeadProc:
+				// Only definitively dead/reused marker processes emit DeadPID/
+				// DeadStart so frontdoor closes confirmed-dead visits immediately
+				// without conflating ancestry failures with process death.
+				witness.DeadPID = m.PID
+				witness.DeadStart = m.Start
+			case markerAbsent:
+				// Process is alive or ancestry did not corroborate; keep
+				// Evidence=absent without asserting process death.
 			case markerUnavailable:
 				witness.Evidence = proto.AgentWitnessUnavailable
 			}
@@ -180,6 +196,141 @@ func resolveAgentOccupantWithWitness(
 		}, witness
 	}
 	return nil, witness
+}
+
+func applyDiscoveredAgent(
+	paneID string,
+	occ *proto.AgentOccupant,
+	witness *proto.AgentWitness,
+	disc discoveredAgent,
+) (*proto.AgentOccupant, *proto.AgentWitness) {
+	if disc.ID == "" || disc.PID <= 0 || disc.Start == 0 || !proto.ValidAgentPaneID(paneID) {
+		return occ, witness
+	}
+	procGen := fmt.Sprintf("proc-%d-%d", disc.PID, disc.Start)
+	// Case 1: corroborated live hook marker on the same PID.
+	if occ != nil && occ.Presence == proto.AgentPresenceReported && witness != nil && witness.Evidence == proto.AgentWitnessCorroborated {
+		if disc.Source != proto.AgentWitnessSourceProcess ||
+			witness.ProcessPID != disc.PID ||
+			witness.ProcessStart != disc.Start ||
+			proto.CanonicalAgentKind(occ.Kind) != proto.CanonicalAgentKind(disc.Kind) {
+			return occ, witness
+		}
+		// Same process, DIFFERENT authoritative provider session ID (e.g. in-process /clear or /fork):
+		// replace stale hook identity and suspend guarded reads until hook catches up.
+		if disc.ID != occ.ID {
+			state := disc.State
+			if state == "" {
+				state = proto.AgentStateUnknown
+			}
+			nextOcc := &proto.AgentOccupant{
+				Kind:          disc.Kind,
+				ID:            disc.ID,
+				Role:          occ.Role,
+				State:         state,
+				Presence:      proto.AgentPresenceReported,
+				LaunchCWD:     disc.LaunchCWD,
+				Title:         disc.Title,
+				ParentAgentID: disc.ParentAgentID,
+				LineageKind:   disc.LineageKind,
+				ReportedAt:    disc.ReportedAt,
+			}
+			if nextOcc.LaunchCWD == "" {
+				nextOcc.LaunchCWD = occ.LaunchCWD
+			}
+			nextW := &proto.AgentWitness{
+				PaneID:       paneID,
+				MarkerGen:    procGen,
+				Evidence:     proto.AgentWitnessCorroborated,
+				Source:       disc.Source,
+				ProcessPID:   disc.PID,
+				ProcessStart: disc.Start,
+				ReadEligible: false,
+			}
+			return nextOcc, nextW
+		}
+		// Same conversation: preserve hook fence & ReadEligible, enrich missing optional fields.
+		cp := occ.Clone()
+		if cp.Title == "" && disc.Title != "" {
+			cp.Title = disc.Title
+		}
+		if cp.LaunchCWD == "" && disc.LaunchCWD != "" {
+			cp.LaunchCWD = disc.LaunchCWD
+		}
+		if cp.ParentAgentID == "" && disc.ParentAgentID != "" {
+			cp.ParentAgentID = disc.ParentAgentID
+			cp.LineageKind = disc.LineageKind
+		}
+		if (cp.State == "" || cp.State == proto.AgentStateUnknown) && disc.State != "" {
+			cp.State = disc.State
+		}
+		return cp, witness
+	}
+
+	// Case 2: no live corroborated hook marker -> promote local foreground witness.
+	state := disc.State
+	if state == "" {
+		state = proto.AgentStateUnknown
+	}
+	nextOcc := &proto.AgentOccupant{
+		Kind:          disc.Kind,
+		ID:            disc.ID,
+		State:         state,
+		Presence:      proto.AgentPresenceReported,
+		LaunchCWD:     disc.LaunchCWD,
+		Title:         disc.Title,
+		ParentAgentID: disc.ParentAgentID,
+		LineageKind:   disc.LineageKind,
+		ReportedAt:    disc.ReportedAt,
+	}
+	nextW := &proto.AgentWitness{
+		PaneID:       paneID,
+		MarkerGen:    procGen,
+		Evidence:     proto.AgentWitnessCorroborated,
+		Source:       disc.Source,
+		ProcessPID:   disc.PID,
+		ProcessStart: disc.Start,
+		ReadEligible: false,
+	}
+	return nextOcc, nextW
+}
+
+// stripAgentV2Fields clears fields introduced in agent_witness_v2 so older V1
+// front-door decoders with DisallowUnknownFields remain wire-compatible and
+// never misinterpret process/inferred synthetic generations as hook-fenced.
+func stripAgentV2Fields(occ *proto.AgentOccupant, witness *proto.AgentWitness, paneCommand string) (*proto.AgentOccupant, *proto.AgentWitness) {
+	if witness != nil && (witness.Source == proto.AgentWitnessSourceProcess || witness.Source == proto.AgentWitnessSourceInferred) {
+		var fallbackOcc *proto.AgentOccupant
+		if kind := detectAgentKindFromCommand(paneCommand); kind != "" {
+			fallbackOcc = &proto.AgentOccupant{
+				Kind:     kind,
+				State:    proto.AgentStateUnknown,
+				Presence: proto.AgentPresenceDetected,
+			}
+		}
+		var fallbackWitness *proto.AgentWitness
+		if witness.PaneID != "" {
+			fallbackWitness = &proto.AgentWitness{
+				PaneID:   witness.PaneID,
+				Evidence: proto.AgentWitnessAbsent,
+			}
+		}
+		return fallbackOcc, fallbackWitness
+	}
+	if occ != nil {
+		occ.ParentAgentID = ""
+		occ.LineageKind = ""
+		occ.Lineage = nil
+	}
+	if witness != nil {
+		witness.Source = ""
+		witness.ProcessPID = 0
+		witness.ProcessStart = 0
+		witness.ReadEligible = false
+		witness.DeadPID = 0
+		witness.DeadStart = 0
+	}
+	return occ, witness
 }
 
 func isDefinitiveProcAbsence(err error) bool {
@@ -196,15 +347,18 @@ func corroborateMarkerStatus(
 	panePID int,
 	m proto.AgentMarker,
 ) markerCorroboration {
+	if inspector == nil {
+		inspector = linuxAgentProcInspector{}
+	}
 	info, err := inspector.Inspect(ctx, m.PID)
 	if err != nil {
 		if isDefinitiveProcAbsence(err) {
-			return markerAbsent
+			return markerDeadProc
 		}
 		return markerUnavailable
 	}
 	if isDeadProcState(info.State) || info.StartTime != m.Start || info.UID != expectedUID {
-		return markerAbsent
+		return markerDeadProc
 	}
 	if m.PID == panePID {
 		return markerCorroborated

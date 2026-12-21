@@ -30,6 +30,8 @@ type sessionPaneFact struct {
 	paneID      string
 	panePID     int
 	agentMarker string
+	title       string
+	titleLossy  bool
 }
 
 // sanitizePaneFact strips control/format characters, normalizes invalid UTF-8,

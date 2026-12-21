@@ -18,13 +18,14 @@ import (
 )
 
 const (
-	agentRegistryStoreVersion          = 1
+	agentRegistryStoreVersion          = 2
 	agentRegistryMaxBytes              = 8 << 20
 	agentRegistryMaxRecords            = 2048
 	agentRegistryMaxVisits             = 32
 	agentRegistryMaxWorkspacesPerVisit = 16
 	agentRegistryAliasMaxRunes         = 80
 	agentRegistryDescriptionMaxRunes   = 512
+	agentRegistryMaxLineageDepth       = 32
 	agentRegistryDisappearGrace        = 5 * time.Second
 	agentRegistryLifecycleFlushDelay   = 2 * time.Second
 	agentRegistryActivityFlushInterval = 5 * time.Minute
@@ -33,13 +34,14 @@ const (
 )
 
 var (
-	errAgentRegistryUnavailable = errors.New("agent registry unavailable")
-	errAgentRegistryNotFound    = errors.New("agent not found")
-	errAgentRegistryValidation  = errors.New("invalid agent registry mutation")
-	errAgentRegistryConflict    = errors.New("agent revision conflict")
-	errAgentRegistryLive        = errors.New("agent is currently live")
-	errAgentRegistryFull        = errors.New("agent registry full")
-	errAgentRegistryForbidden   = errors.New("agent access forbidden")
+	errAgentRegistryUnavailable    = errors.New("agent registry unavailable")
+	errAgentRegistryNotFound       = errors.New("agent not found")
+	errAgentRegistryValidation     = errors.New("invalid agent registry mutation")
+	errAgentRegistryInvalidLineage = errors.New("invalid agent lineage mutation")
+	errAgentRegistryConflict       = errors.New("agent revision conflict")
+	errAgentRegistryLive           = errors.New("agent is currently live")
+	errAgentRegistryFull           = errors.New("agent registry full")
+	errAgentRegistryForbidden      = errors.New("agent access forbidden")
 )
 
 // AgentWorkspaceRef snapshots a workspace ID and display name so historical
@@ -68,6 +70,10 @@ type AgentVisitRecord struct {
 	Authority                 proto.Authority     `json:"authority"`
 	PaneID                    string              `json:"pane_id,omitempty"`
 	MarkerGen                 string              `json:"marker_gen,omitempty"`
+	WitnessSource             string              `json:"witness_source,omitempty"`
+	ProcessPID                int                 `json:"process_pid,omitempty"`
+	ProcessStart              uint64              `json:"process_start,omitempty"`
+	ReadEligible              bool                `json:"read_eligible,omitempty"`
 	ReportedAt                int64               `json:"reported_at,omitempty"`
 }
 
@@ -75,29 +81,45 @@ type AgentVisitRecord struct {
 // terminal switches. Alias and Description belong to the conversation, not to
 // any single tmux session.
 type AgentRegistryRecord struct {
-	Handle           string             `json:"handle"`
-	Realm            string             `json:"realm"`
-	BrokerUID        uint32             `json:"broker_uid"`
-	Kind             string             `json:"kind"`
-	AgentID          string             `json:"agent_id"`
-	Role             string             `json:"role,omitempty"`
-	Alias            string             `json:"alias,omitempty"`
-	Description      string             `json:"description,omitempty"`
-	Title            string             `json:"title,omitempty"`
-	LaunchCWD        string             `json:"launch_cwd,omitempty"`
-	Revision         uint64             `json:"revision"`
-	FirstSeenAt      time.Time          `json:"first_seen_at"`
-	LastActiveAt     time.Time          `json:"last_active_at"`
-	EndedAt          *time.Time         `json:"ended_at,omitempty"`
-	Status           string             `json:"status"`
-	VisitCount       uint32             `json:"visit_count"`
-	HistoryTruncated bool               `json:"history_truncated,omitempty"`
-	Visits           []AgentVisitRecord `json:"visits"`
+	Handle             string             `json:"handle"`
+	Realm              string             `json:"realm"`
+	BrokerUID          uint32             `json:"broker_uid"`
+	Kind               string             `json:"kind"`
+	AgentID            string             `json:"agent_id"`
+	Role               string             `json:"role,omitempty"`
+	Alias              string             `json:"alias,omitempty"`
+	Description        string             `json:"description,omitempty"`
+	Title              string             `json:"title,omitempty"`
+	LaunchCWD          string             `json:"launch_cwd,omitempty"`
+	ParentAgentID      string             `json:"parent_agent_id,omitempty"`
+	LineageKind        string             `json:"lineage_kind,omitempty"`
+	ManualParentHandle string             `json:"manual_parent_handle,omitempty"`
+	ManualLineageKind  string             `json:"manual_lineage_kind,omitempty"`
+	LineageUnlinked    bool               `json:"lineage_unlinked,omitempty"`
+	Revision           uint64             `json:"revision"`
+	FirstSeenAt        time.Time          `json:"first_seen_at"`
+	LastActiveAt       time.Time          `json:"last_active_at"`
+	EndedAt            *time.Time         `json:"ended_at,omitempty"`
+	Status             string             `json:"status"`
+	VisitCount         uint32             `json:"visit_count"`
+	HistoryTruncated   bool               `json:"history_truncated,omitempty"`
+	Visits             []AgentVisitRecord `json:"visits"`
 
 	// Volatile live-only presentation fields (never persisted to disk).
 	LiveState    string `json:"-"`
 	LivePresence string `json:"-"`
 	Unverified   bool   `json:"-"`
+}
+
+type resolvedAgentLineage struct {
+	ParentHandle  string
+	ParentAgentID string
+	Kind          string
+	Source        string // "auto" | "manual"
+	RootHandle    string
+	ChildHandles  []string
+	ParentLabel   string
+	ParentKind    string
 }
 
 type agentRegistryFile struct {
@@ -119,6 +141,7 @@ type agentLiveSummary struct {
 	FirstSeenAt  int64
 	LastActiveAt int64
 	Revision     uint64
+	Lineage      *proto.AgentOccupantLineage
 }
 
 type agentObservedSession struct {
@@ -172,12 +195,14 @@ type agentRegistryFilter struct {
 	Limit       int
 	Cursor      string
 	ShowSubOnly bool
+	LineageOnly bool
 }
 
 type agentRegistryCounts struct {
-	Live      int `json:"live"`
-	Past      int `json:"past"`
-	Subagents int `json:"subagents"`
+	Live       int `json:"live"`
+	Past       int `json:"past"`
+	Subagents  int `json:"subagents"`
+	Standalone int `json:"standalone,omitempty"`
 }
 
 type agentRegistryStore struct {
@@ -382,7 +407,7 @@ func openAgentRegistryStore(aliasPath string) (*agentRegistryStore, error) {
 		var wire agentRegistryFile
 		if decErr := decodeStrict(data, &wire); decErr != nil {
 			err = fmt.Errorf("%w: %v", errAgentRegistryUnavailable, decErr)
-		} else if wire.Version != agentRegistryStoreVersion || !validAgentRegistryNamespace(wire.Namespace) || wire.NextHandle == 0 || wire.NextHandle > agentRegistryMaxHandleSeq+1 || len(wire.Items) > agentRegistryMaxRecords {
+		} else if (wire.Version != 1 && wire.Version != agentRegistryStoreVersion) || !validAgentRegistryNamespace(wire.Namespace) || wire.NextHandle == 0 || wire.NextHandle > agentRegistryMaxHandleSeq+1 || len(wire.Items) > agentRegistryMaxRecords {
 			err = fmt.Errorf("%w: invalid registry header", errAgentRegistryUnavailable)
 		} else {
 			store.namespace = wire.Namespace
@@ -411,6 +436,15 @@ func openAgentRegistryStore(aliasPath string) (*agentRegistryStore, error) {
 					break
 				}
 				rec := cloneAgentRecord(&item)
+				// Records loaded from v1 schema had only hook-fenced visits.
+				if wire.Version == 1 {
+					for i := range rec.Visits {
+						if rec.Visits[i].WitnessSource == "" && rec.Visits[i].MarkerGen != "" {
+							rec.Visits[i].WitnessSource = proto.AgentWitnessSourceHook
+							rec.Visits[i].ReadEligible = true
+						}
+					}
+				}
 				// Records previously persisted as live start unverified across
 				// front-door restarts until a complete realm observation confirms
 				// or closes them.
@@ -422,6 +456,45 @@ func openAgentRegistryStore(aliasPath string) (*agentRegistryStore, error) {
 			}
 			if err == nil && maxSeq >= store.nextHandle {
 				err = fmt.Errorf("%w: next_handle counter behind allocated handles", errAgentRegistryUnavailable)
+			}
+			// Scrub any dangling or cyclic manual parent links cleanly on reload.
+			if err == nil {
+				for _, rec := range store.byHandle {
+					if rec.ManualParentHandle != "" {
+						parent, ok := store.byHandle[rec.ManualParentHandle]
+						if !ok || parent.Handle == rec.Handle || parent.Realm != rec.Realm || parent.BrokerUID != rec.BrokerUID {
+							rec.ManualParentHandle = ""
+							rec.ManualLineageKind = ""
+						}
+					}
+				}
+				for _, rec := range store.byHandle {
+					if rec.ManualParentHandle == "" {
+						continue
+					}
+					seen := map[string]bool{rec.Handle: true}
+					cur := rec.ManualParentHandle
+					cyclic := false
+					for depth := 0; depth < agentRegistryMaxLineageDepth && cur != ""; depth++ {
+						if seen[cur] {
+							cyclic = true
+							break
+						}
+						seen[cur] = true
+						pRec, ok := store.byHandle[cur]
+						if !ok {
+							break
+						}
+						cur = pRec.ManualParentHandle
+					}
+					if cur != "" {
+						cyclic = true
+					}
+					if cyclic {
+						rec.ManualParentHandle = ""
+						rec.ManualLineageKind = ""
+					}
+				}
 			}
 		}
 	}
@@ -469,6 +542,18 @@ func validateLoadedAgentRecord(rec *AgentRegistryRecord) error {
 			return errors.New("invalid launch_cwd")
 		}
 	}
+	if rec.ParentAgentID != "" && (!proto.ValidAgentID(rec.ParentAgentID) || rec.ParentAgentID == rec.AgentID) {
+		return errors.New("invalid parent_agent_id")
+	}
+	if !proto.ValidAgentLineageKind(rec.LineageKind) {
+		return errors.New("invalid lineage_kind")
+	}
+	if rec.ManualParentHandle != "" && (!proto.ValidAgentHandle(rec.ManualParentHandle) || rec.ManualParentHandle == rec.Handle) {
+		return errors.New("invalid manual_parent_handle")
+	}
+	if !proto.ValidAgentLineageKind(rec.ManualLineageKind) {
+		return errors.New("invalid manual_lineage_kind")
+	}
 	if rec.Status != "live" && rec.Status != "ended" {
 		return errors.New("invalid status")
 	}
@@ -508,6 +593,17 @@ func validateLoadedAgentRecord(rec *AgentRegistryRecord) error {
 		}
 		if v.MarkerGen != "" && !proto.ValidAgentGen(v.MarkerGen) {
 			return errors.New("invalid visit gen")
+		}
+		switch v.WitnessSource {
+		case "", proto.AgentWitnessSourceHook, proto.AgentWitnessSourceProcess, proto.AgentWitnessSourceInferred:
+		default:
+			return errors.New("invalid visit witness_source")
+		}
+		if v.ProcessPID < 0 || (v.ProcessPID == 0) != (v.ProcessStart == 0) {
+			return errors.New("invalid visit process witness")
+		}
+		if v.ReadEligible && v.WitnessSource != "" && v.WitnessSource != proto.AgentWitnessSourceHook {
+			return errors.New("invalid visit read_eligible for non-hook witness")
 		}
 		if v.LaunchCWD != "" {
 			clean, ok := proto.SanitizeAgentPath(v.LaunchCWD)
@@ -678,6 +774,13 @@ func (s *agentRegistryStore) observeRealm(obs agentRealmObservation) (map[string
 	// Track corroborated occupants by (authorityKey, paneID) to close replaced
 	// conversations immediately without waiting for the disappearance grace.
 	paneOccupant := map[string]agentIdentityKey{}
+	type deadProcRef struct {
+		pid   int
+		start uint64
+	}
+	// Track definitively dead marker PIDs observed by the broker per pane so
+	// confirmed process exits end immediately without waiting out the 5s grace.
+	deadProcByPane := map[string]deadProcRef{}
 	// Track live session authorities, active panes, and witness states.
 	liveAuths := map[string]bool{}
 	liveAuthsBySrv := map[string]map[string]string{}
@@ -696,6 +799,12 @@ func (s *agentRegistryStore) observeRealm(obs agentRealmObservation) (map[string
 		if sess.Witness != nil && sess.Witness.Valid() {
 			if sess.Witness.PaneID != "" {
 				activePaneByAuth[ak] = sess.Witness.PaneID
+				if sess.Witness.DeadPID > 0 && sess.Witness.DeadStart > 0 {
+					deadProcByPane[ak+"\x00"+sess.Witness.PaneID] = deadProcRef{
+						pid:   sess.Witness.DeadPID,
+						start: sess.Witness.DeadStart,
+					}
+				}
 			}
 			if sess.Witness.Evidence == proto.AgentWitnessUnavailable {
 				sessionUnavailable[ak] = true
@@ -783,9 +892,26 @@ func (s *agentRegistryStore) observeRealm(obs agentRealmObservation) (map[string
 		idKey := agentIdentityKey{realm: obs.Realm, kind: canonKind, id: occ.ID}
 		paneID := ""
 		markerGen := ""
+		witnessSource := ""
+		procPID := 0
+		procStart := uint64(0)
+		readEligible := false
 		if sess.Witness != nil {
 			paneID = sess.Witness.PaneID
 			markerGen = sess.Witness.MarkerGen
+			witnessSource = sess.Witness.Source
+			procPID = sess.Witness.ProcessPID
+			procStart = sess.Witness.ProcessStart
+			if witnessSource == "" {
+				// Legacy V1 broker without witness_source: corroborated markers
+				// with a generation came strictly from hook-fenced @persea_agent.
+				if markerGen != "" {
+					witnessSource = proto.AgentWitnessSourceHook
+					readEligible = true
+				}
+			} else {
+				readEligible = sess.Witness.ReadEligible
+			}
 		}
 		ak := authorityKey(sess.Authority)
 		if paneID != "" {
@@ -813,19 +939,25 @@ func (s *agentRegistryStore) observeRealm(obs agentRealmObservation) (map[string
 			if repTime, ok := effectiveObservedActivityTime(now, occ.ReportedAt); ok && repTime.Before(firstAt) {
 				firstAt = repTime
 			}
+			linKind := occ.LineageKind
+			if occ.ParentAgentID != "" && linKind == "" {
+				linKind = proto.AgentLineageFork
+			}
 			rec = &AgentRegistryRecord{
-				Handle:       newHandle,
-				Realm:        obs.Realm,
-				BrokerUID:    obs.BrokerUID,
-				Kind:         canonKind,
-				AgentID:      occ.ID,
-				Role:         occ.Role,
-				Title:        occ.Title,
-				LaunchCWD:    occ.LaunchCWD,
-				Revision:     1,
-				FirstSeenAt:  firstAt,
-				LastActiveAt: firstAt,
-				Status:       "live",
+				Handle:        newHandle,
+				Realm:         obs.Realm,
+				BrokerUID:     obs.BrokerUID,
+				Kind:          canonKind,
+				AgentID:       occ.ID,
+				Role:          occ.Role,
+				Title:         occ.Title,
+				LaunchCWD:     occ.LaunchCWD,
+				ParentAgentID: occ.ParentAgentID,
+				LineageKind:   linKind,
+				Revision:      1,
+				FirstSeenAt:   firstAt,
+				LastActiveAt:  firstAt,
+				Status:        "live",
 			}
 			s.byHandle[newHandle] = rec
 			s.byIdentity[idKey] = newHandle
@@ -843,13 +975,27 @@ func (s *agentRegistryStore) observeRealm(obs agentRealmObservation) (map[string
 				existingDirty = true
 			}
 		}
+		// Record provider-discovered parent ancestry if not yet captured (never
+		// overriding an explicit manual link or manual unlink decision).
+		if occ.ParentAgentID != "" && occ.ParentAgentID != rec.AgentID && rec.ParentAgentID == "" {
+			rec.ParentAgentID = occ.ParentAgentID
+			if occ.LineageKind != "" {
+				rec.LineageKind = occ.LineageKind
+			} else {
+				rec.LineageKind = proto.AgentLineageFork
+			}
+			markLifecycleDirty()
+		}
 
 		// Update volatile live state.
 		rec.LiveState = occ.State
 		rec.LivePresence = occ.Presence
 		rec.Unverified = false
 
-		// Find matching open visit (same terminal incarnation + pane + generation).
+		// Find matching open visit (same terminal incarnation + pane).
+		// Upgrade in-place when transitioning between process/inferred witness
+		// and hook witness on the EXACT same live (PID, Start) so hook arrival
+		// after broker discovery never creates a spurious "restarted" visit.
 		var matchedVisit *AgentVisitRecord
 		for i := len(rec.Visits) - 1; i >= 0; i-- {
 			v := &rec.Visits[i]
@@ -859,19 +1005,22 @@ func (s *agentRegistryStore) observeRealm(obs agentRealmObservation) (map[string
 			if authorityKey(v.Authority) != ak {
 				continue
 			}
-			// If pane matches and generation matches (or neither had a gen), reuse visit.
-			if v.PaneID == paneID && (v.MarkerGen == markerGen || v.MarkerGen == "" || markerGen == "") {
+			if v.PaneID != paneID {
+				continue
+			}
+			sameGen := v.MarkerGen == markerGen || v.MarkerGen == "" || markerGen == ""
+			sameLiveProc := procPID > 0 && procStart > 0 && v.ProcessPID == procPID && v.ProcessStart == procStart
+			isWitnessUpgrade := sameLiveProc && (v.WitnessSource != proto.AgentWitnessSourceHook || witnessSource != proto.AgentWitnessSourceHook)
+			if sameGen || isWitnessUpgrade {
 				matchedVisit = v
 				break
 			}
-			// Same pane, different non-empty marker generation -> conversation restarted in same pane.
-			if v.PaneID == paneID && v.MarkerGen != "" && markerGen != "" && v.MarkerGen != markerGen {
-				endT := now
-				v.EndedAt = &endT
-				v.EndReason = "restarted"
-				s.clearMissingVisitLocked(rec.Handle, v.Visit)
-				markLifecycleDirty()
-			}
+			// Same pane, genuinely different process or different hook generation -> restarted.
+			endT := now
+			v.EndedAt = &endT
+			v.EndReason = "restarted"
+			s.clearMissingVisitLocked(rec.Handle, v.Visit)
+			markLifecycleDirty()
 		}
 
 		if matchedVisit == nil {
@@ -925,6 +1074,10 @@ func (s *agentRegistryStore) observeRealm(obs agentRealmObservation) (map[string
 				Authority:                 sess.Authority,
 				PaneID:                    paneID,
 				MarkerGen:                 markerGen,
+				WitnessSource:             witnessSource,
+				ProcessPID:                procPID,
+				ProcessStart:              procStart,
+				ReadEligible:              readEligible,
 				ReportedAt:                occ.ReportedAt,
 			}
 			rec.Visits = append(rec.Visits, visit)
@@ -946,8 +1099,21 @@ func (s *agentRegistryStore) observeRealm(obs agentRealmObservation) (map[string
 				matchedVisit.TerminalAlias = cleanTerminalAlias
 				markLifecycleDirty()
 			}
-			if matchedVisit.MarkerGen == "" && markerGen != "" {
+			if markerGen != "" && matchedVisit.MarkerGen != markerGen {
 				matchedVisit.MarkerGen = markerGen
+				markLifecycleDirty()
+			}
+			if witnessSource != "" && matchedVisit.WitnessSource != witnessSource {
+				matchedVisit.WitnessSource = witnessSource
+				markLifecycleDirty()
+			}
+			if procPID > 0 && (matchedVisit.ProcessPID != procPID || matchedVisit.ProcessStart != procStart) {
+				matchedVisit.ProcessPID = procPID
+				matchedVisit.ProcessStart = procStart
+				markLifecycleDirty()
+			}
+			if matchedVisit.ReadEligible != readEligible {
+				matchedVisit.ReadEligible = readEligible
 				markLifecycleDirty()
 			}
 			if occ.LaunchCWD != "" && matchedVisit.LaunchCWD != occ.LaunchCWD {
@@ -1134,6 +1300,25 @@ func (s *agentRegistryStore) observeRealm(obs agentRealmObservation) (map[string
 					continue
 				}
 			}
+			// Immediate close #3: confirmed death of the exact previously observed
+			// process (marker PID returned ENOENT/ESRCH/zombie or start-tick reuse).
+			if v.PaneID != "" && v.ProcessPID > 0 && v.ProcessStart > 0 {
+				if dead, ok := deadProcByPane[ak+"\x00"+v.PaneID]; ok && dead.pid == v.ProcessPID && dead.start == v.ProcessStart {
+					endT := now
+					if v.LastActiveAt.After(endT) {
+						endT = v.LastActiveAt
+					}
+					v.EndedAt = &endT
+					v.EndReason = "exited"
+					if endT.After(latestEnded) {
+						latestEnded = endT
+					}
+					s.clearMissingVisitLocked(rec.Handle, v.Visit)
+					lifecycleDirty = true
+					existingDirty = true
+					continue
+				}
+			}
 			// Active-pane switch protection: inventory observes only the
 			// session's active pane. If the session authority is still alive
 			// and focused on a different pane, treat this visit as unresolved
@@ -1234,6 +1419,24 @@ func (s *agentRegistryStore) observeRealm(obs agentRealmObservation) (map[string
 		}
 	}
 
+	attachLineageSummaries := func() {
+		linMap := s.computeLineageMapLocked()
+		for sk, sum := range summaries {
+			if ln, ok := linMap[sum.Handle]; ok && (ln.ParentHandle != "" || ln.ParentAgentID != "") {
+				sum.Lineage = &proto.AgentOccupantLineage{
+					ParentHandle:  ln.ParentHandle,
+					ParentLabel:   ln.ParentLabel,
+					ParentAgentID: ln.ParentAgentID,
+					Kind:          ln.Kind,
+					Source:        ln.Source,
+				}
+			} else {
+				sum.Lineage = nil
+			}
+			summaries[sk] = sum
+		}
+	}
+
 	// Crash-safe handle allocation: persist synchronously whenever any new
 	// handle was minted before exposing it in summaries or API responses.
 	if len(newlyAllocated) > 0 {
@@ -1255,6 +1458,9 @@ func (s *agentRegistryStore) observeRealm(obs agentRealmObservation) (map[string
 					delete(summaries, sk)
 				}
 			}
+			// Recompute lineage strictly from the restored committed registry
+			// so rolled-back parent handles never leak into surviving children.
+			attachLineageSummaries()
 			// P1-3 / R4 P1-2: restore prior lifecycle dirty state while preserving
 			// genuine lifecycle AND activity mutations on surviving records (with
 			// the five-minute activity throttle), never looping flushes for pure
@@ -1270,8 +1476,18 @@ func (s *agentRegistryStore) observeRealm(obs agentRealmObservation) (map[string
 			}
 			return summaries, unresolvedPanes, true, nil
 		}
+		// Prune any summaries for records evicted during capacity fitting and
+		// compute lineage strictly from the committed registry state.
+		for sk, sum := range summaries {
+			if _, ok := s.byHandle[sum.Handle]; !ok {
+				delete(summaries, sk)
+			}
+		}
+		attachLineageSummaries()
 		return summaries, unresolvedPanes, true, nil
 	}
+
+	attachLineageSummaries()
 
 	if lifecycleDirty {
 		s.dirtyLifecycle = true
@@ -1389,6 +1605,7 @@ func (s *agentRegistryStore) cachedLiveAuths(targetRealm string, allowedRealms m
 
 func (s *agentRegistryStore) currentLiveSummariesLocked(obs agentRealmObservation) map[string]agentLiveSummary {
 	out := make(map[string]agentLiveSummary)
+	linMap := s.computeLineageMapLocked()
 	for _, sess := range obs.Sessions {
 		occ := sess.Agent
 		if occ == nil || !occ.Valid() || occ.Presence != proto.AgentPresenceReported || !proto.ValidAgentID(occ.ID) {
@@ -1397,17 +1614,196 @@ func (s *agentRegistryStore) currentLiveSummariesLocked(obs agentRealmObservatio
 		canon := proto.CanonicalAgentKind(occ.Kind)
 		if handle, ok := s.byIdentity[agentIdentityKey{realm: obs.Realm, kind: canon, id: occ.ID}]; ok {
 			if rec := s.byHandle[handle]; rec != nil && rec.BrokerUID == obs.BrokerUID {
-				out[agentSummaryKey(sess.Authority, occ.Kind, occ.ID)] = agentLiveSummary{
+				sum := agentLiveSummary{
 					Handle:       rec.Handle,
 					Alias:        rec.Alias,
 					FirstSeenAt:  rec.FirstSeenAt.Unix(),
 					LastActiveAt: rec.LastActiveAt.Unix(),
 					Revision:     rec.Revision,
 				}
+				if ln, hasLin := linMap[rec.Handle]; hasLin && (ln.ParentHandle != "" || ln.ParentAgentID != "") {
+					sum.Lineage = &proto.AgentOccupantLineage{
+						ParentHandle:  ln.ParentHandle,
+						ParentLabel:   ln.ParentLabel,
+						ParentAgentID: ln.ParentAgentID,
+						Kind:          ln.Kind,
+						Source:        ln.Source,
+					}
+				}
+				out[agentSummaryKey(sess.Authority, occ.Kind, occ.ID)] = sum
 			}
 		}
 	}
 	return out
+}
+
+func recordDisplayLabel(rec *AgentRegistryRecord) string {
+	if rec == nil {
+		return ""
+	}
+	if rec.Alias != "" {
+		return rec.Alias
+	}
+	if rec.Title != "" {
+		return rec.Title
+	}
+	if len(rec.Visits) > 0 {
+		last := rec.Visits[len(rec.Visits)-1]
+		if last.TerminalAlias != "" {
+			return last.TerminalAlias
+		}
+		if last.Terminal != "" {
+			return last.Terminal
+		}
+	}
+	return rec.Handle
+}
+
+func effectiveParentOfLocked(
+	byHandle map[string]*AgentRegistryRecord,
+	byIdentity map[agentIdentityKey]string,
+	rec *AgentRegistryRecord,
+) (parentHandle, parentAgentID, kind, source string) {
+	if rec == nil || rec.LineageUnlinked {
+		return "", "", "", ""
+	}
+	if rec.ManualParentHandle != "" {
+		if parent, ok := byHandle[rec.ManualParentHandle]; ok && parent.Handle != rec.Handle && parent.Realm == rec.Realm && parent.BrokerUID == rec.BrokerUID {
+			k := rec.ManualLineageKind
+			if k == "" {
+				k = proto.AgentLineageFork
+			}
+			return parent.Handle, parent.AgentID, k, "manual"
+		}
+	}
+	if rec.ParentAgentID != "" && rec.ParentAgentID != rec.AgentID {
+		k := rec.LineageKind
+		if k == "" {
+			k = proto.AgentLineageFork
+		}
+		if ph, ok := byIdentity[agentIdentityKey{realm: rec.Realm, kind: rec.Kind, id: rec.ParentAgentID}]; ok && ph != rec.Handle {
+			if parent, pok := byHandle[ph]; pok && parent.Realm == rec.Realm && parent.BrokerUID == rec.BrokerUID {
+				return parent.Handle, rec.ParentAgentID, k, "auto"
+			}
+		}
+		return "", rec.ParentAgentID, k, "auto"
+	}
+	return "", "", "", ""
+}
+
+func (s *agentRegistryStore) computeLineageMapLocked() map[string]resolvedAgentLineage {
+	out := make(map[string]resolvedAgentLineage, len(s.byHandle))
+	children := make(map[string][]string)
+
+	// Pass 1: resolve direct effective parent for every record, rejecting cycles.
+	for handle, rec := range s.byHandle {
+		ph, pid, kind, source := effectiveParentOfLocked(s.byHandle, s.byIdentity, rec)
+		if ph != "" {
+			// Verify cycle freedom up to agentRegistryMaxLineageDepth.
+			cyclic := false
+			seen := map[string]bool{handle: true}
+			cur := ph
+			for depth := 0; depth < agentRegistryMaxLineageDepth && cur != ""; depth++ {
+				if seen[cur] {
+					cyclic = true
+					break
+				}
+				seen[cur] = true
+				curRec, ok := s.byHandle[cur]
+				if !ok {
+					break
+				}
+				nextH, _, _, _ := effectiveParentOfLocked(s.byHandle, s.byIdentity, curRec)
+				cur = nextH
+			}
+			// Fail closed if depth budget was exhausted with an unresolved ancestor
+			// (catches cycles longer than agentRegistryMaxLineageDepth).
+			if cur != "" {
+				cyclic = true
+			}
+			if cyclic {
+				ph = ""
+				if source == "manual" {
+					pid, kind, source = "", "", ""
+				}
+			}
+		}
+		if ph == "" && pid == "" {
+			continue
+		}
+		entry := resolvedAgentLineage{
+			ParentHandle:  ph,
+			ParentAgentID: pid,
+			Kind:          kind,
+			Source:        source,
+		}
+		if ph != "" {
+			if pRec, ok := s.byHandle[ph]; ok {
+				entry.ParentLabel = recordDisplayLabel(pRec)
+				entry.ParentKind = pRec.Kind
+			}
+			children[ph] = append(children[ph], handle)
+		}
+		out[handle] = entry
+	}
+
+	// Pass 2: attach deterministic child lists and root handles.
+	for ph, list := range children {
+		sort.Slice(list, func(i, j int) bool {
+			ri, rj := s.byHandle[list[i]], s.byHandle[list[j]]
+			if ri != nil && rj != nil && !ri.FirstSeenAt.Equal(rj.FirstSeenAt) {
+				return ri.FirstSeenAt.Before(rj.FirstSeenAt)
+			}
+			return list[i] < list[j]
+		})
+		entry := out[ph]
+		entry.ChildHandles = list
+		out[ph] = entry
+	}
+	for handle, entry := range out {
+		if entry.ParentHandle == "" && len(entry.ChildHandles) == 0 && entry.ParentAgentID == "" {
+			delete(out, handle)
+			continue
+		}
+		root := handle
+		seen := map[string]bool{handle: true}
+		cur := entry.ParentHandle
+		for depth := 0; depth < agentRegistryMaxLineageDepth && cur != ""; depth++ {
+			if seen[cur] {
+				break
+			}
+			seen[cur] = true
+			root = cur
+			cur = out[cur].ParentHandle
+		}
+		if root != handle || len(entry.ChildHandles) > 0 {
+			entry.RootHandle = root
+		}
+		out[handle] = entry
+	}
+	return out
+}
+
+func (s *agentRegistryStore) lineageMap() map[string]resolvedAgentLineage {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.file.fault != nil {
+		return nil
+	}
+	return s.computeLineageMapLocked()
+}
+
+func clearDeletedParentLinksLocked(byHandle map[string]*AgentRegistryRecord, deletedHandle string) {
+	for _, child := range byHandle {
+		if child.ManualParentHandle == deletedHandle {
+			child.ManualParentHandle = ""
+			child.ManualLineageKind = ""
+			child.Revision++
+		}
+	}
 }
 
 func trimOneClosedVisitLocked(rec *AgentRegistryRecord) bool {
@@ -1435,10 +1831,11 @@ func trimClosedVisitsLocked(rec *AgentRegistryRecord) {
 func evictOldestEndedUnannotatedFromCandidate(
 	byHandle map[string]*AgentRegistryRecord,
 	byIdentity map[agentIdentityKey]string,
+	protectedHandles map[string]bool,
 ) bool {
 	var candidate *AgentRegistryRecord
 	for _, rec := range byHandle {
-		if rec.Status != "ended" || rec.Unverified || rec.Alias != "" || rec.Description != "" {
+		if rec.Status != "ended" || rec.Unverified || rec.Alias != "" || rec.Description != "" || rec.ManualParentHandle != "" || rec.LineageUnlinked || protectedHandles[rec.Handle] {
 			continue
 		}
 		if candidate == nil || rec.LastActiveAt.Before(candidate.LastActiveAt) ||
@@ -1451,6 +1848,7 @@ func evictOldestEndedUnannotatedFromCandidate(
 	}
 	delete(byHandle, candidate.Handle)
 	delete(byIdentity, agentIdentityKey{realm: candidate.Realm, kind: candidate.Kind, id: candidate.AgentID})
+	clearDeletedParentLinksLocked(byHandle, candidate.Handle)
 	return true
 }
 
@@ -1497,9 +1895,10 @@ func (s *agentRegistryStore) cloneCandidateLocked() (map[string]*AgentRegistryRe
 func (s *agentRegistryStore) fitCandidateWithinBudgetsLocked(
 	candByHandle map[string]*AgentRegistryRecord,
 	candByIdentity map[agentIdentityKey]string,
+	protectedHandles map[string]bool,
 ) ([]byte, error) {
 	for len(candByHandle) > agentRegistryMaxRecords {
-		if !evictOldestEndedUnannotatedFromCandidate(candByHandle, candByIdentity) {
+		if !evictOldestEndedUnannotatedFromCandidate(candByHandle, candByIdentity, protectedHandles) {
 			return nil, errAgentRegistryFull
 		}
 	}
@@ -1538,7 +1937,7 @@ func (s *agentRegistryStore) fitCandidateWithinBudgetsLocked(
 			continue
 		}
 		// Step 2: evict oldest ended, unannotated record.
-		if evictOldestEndedUnannotatedFromCandidate(candByHandle, candByIdentity) {
+		if evictOldestEndedUnannotatedFromCandidate(candByHandle, candByIdentity, protectedHandles) {
 			continue
 		}
 		return nil, errStoreOversized
@@ -1546,8 +1945,12 @@ func (s *agentRegistryStore) fitCandidateWithinBudgetsLocked(
 }
 
 func (s *agentRegistryStore) persistLocked() error {
+	return s.persistLockedWithProtected(nil)
+}
+
+func (s *agentRegistryStore) persistLockedWithProtected(protectedHandles map[string]bool) error {
 	candByHandle, candByIdentity := s.cloneCandidateLocked()
-	b, err := s.fitCandidateWithinBudgetsLocked(candByHandle, candByIdentity)
+	b, err := s.fitCandidateWithinBudgetsLocked(candByHandle, candByIdentity, protectedHandles)
 	if err != nil {
 		s.persistDegraded = true
 		return err
@@ -1612,15 +2015,17 @@ func (s *agentRegistryStore) get(handle string) (AgentRegistryRecord, bool, erro
 	return cloneAgentRecord(rec), true, nil
 }
 
-// annotate updates a registered agent's user-editable alias and/or description
-// synchronously with optimistic revision concurrency. Identical edits succeed
-// without writing to disk.
+// annotate updates a registered agent's user-editable alias, description,
+// and/or manual parent lineage link synchronously with optimistic revision
+// concurrency. Identical edits succeed without writing to disk.
 func (s *agentRegistryStore) annotate(
 	handle string,
 	expectedRev *uint64,
 	brokerUIDFilter *uint32,
 	alias *string,
 	description *string,
+	parentHandle *string,
+	lineageKind *string,
 ) (AgentRegistryRecord, error) {
 	if s == nil {
 		return AgentRegistryRecord{}, errAgentRegistryUnavailable
@@ -1641,6 +2046,31 @@ func (s *agentRegistryStore) annotate(
 		cleanDesc, ok = sanitizeSingleParagraphText(*description, agentRegistryDescriptionMaxRunes)
 		if !ok {
 			return AgentRegistryRecord{}, fmt.Errorf("%w: invalid description", errAgentRegistryValidation)
+		}
+	}
+	var cleanParent string
+	var cleanRel string
+	updatingLineage := parentHandle != nil || lineageKind != nil
+	if updatingLineage {
+		if parentHandle == nil {
+			return AgentRegistryRecord{}, fmt.Errorf("%w: lineage_kind requires parent_handle", errAgentRegistryInvalidLineage)
+		}
+		cleanParent = strings.TrimSpace(*parentHandle)
+		if cleanParent != "" && !proto.ValidAgentHandle(cleanParent) {
+			return AgentRegistryRecord{}, fmt.Errorf("%w: invalid parent_handle", errAgentRegistryInvalidLineage)
+		}
+		if lineageKind != nil {
+			rel, ok := proto.NormalizeAgentLineageKind(*lineageKind)
+			if !ok {
+				return AgentRegistryRecord{}, fmt.Errorf("%w: invalid lineage_kind", errAgentRegistryInvalidLineage)
+			}
+			cleanRel = rel
+		}
+		if cleanParent == "" && cleanRel != "" {
+			return AgentRegistryRecord{}, fmt.Errorf("%w: cannot set lineage_kind when unlinking parent", errAgentRegistryInvalidLineage)
+		}
+		if cleanParent != "" && cleanRel == "" {
+			cleanRel = proto.AgentLineageFork
 		}
 	}
 	s.mu.Lock()
@@ -1666,27 +2096,85 @@ func (s *agentRegistryStore) annotate(
 	if description != nil {
 		newDesc = cleanDesc
 	}
-	if newAlias == rec.Alias && newDesc == rec.Description {
+	newManualParent := rec.ManualParentHandle
+	newManualKind := rec.ManualLineageKind
+	newUnlinked := rec.LineageUnlinked
+	if updatingLineage {
+		if cleanParent == "" {
+			newManualParent = ""
+			newManualKind = ""
+			newUnlinked = true
+		} else {
+			if cleanParent == rec.Handle {
+				return AgentRegistryRecord{}, fmt.Errorf("%w: agent cannot be its own parent", errAgentRegistryInvalidLineage)
+			}
+			target, tok := s.byHandle[cleanParent]
+			if !tok || target.Realm != rec.Realm || target.BrokerUID != rec.BrokerUID {
+				return AgentRegistryRecord{}, fmt.Errorf("%w: parent handle not found in this realm", errAgentRegistryInvalidLineage)
+			}
+			// Walk ancestors of target to reject cycles and excessive depth.
+			seen := map[string]bool{rec.Handle: true}
+			cur := target.Handle
+			depth := 0
+			for cur != "" {
+				if seen[cur] {
+					return AgentRegistryRecord{}, fmt.Errorf("%w: lineage cycle detected", errAgentRegistryInvalidLineage)
+				}
+				if depth >= agentRegistryMaxLineageDepth {
+					return AgentRegistryRecord{}, fmt.Errorf("%w: lineage depth limit exceeded", errAgentRegistryInvalidLineage)
+				}
+				seen[cur] = true
+				depth++
+				curRec, cok := s.byHandle[cur]
+				if !cok {
+					break
+				}
+				nextH, _, _, _ := effectiveParentOfLocked(s.byHandle, s.byIdentity, curRec)
+				cur = nextH
+			}
+			newManualParent = cleanParent
+			newManualKind = cleanRel
+			newUnlinked = false
+		}
+	}
+	if newAlias == rec.Alias &&
+		newDesc == rec.Description &&
+		newManualParent == rec.ManualParentHandle &&
+		newManualKind == rec.ManualLineageKind &&
+		newUnlinked == rec.LineageUnlinked {
 		return cloneAgentRecord(rec), nil
 	}
-	// Copy-on-write candidate so persistence failure preserves prior state.
+	// Copy-on-write rollback so persistence failure preserves prior state.
 	prevAlias, prevDesc, prevRev := rec.Alias, rec.Description, rec.Revision
+	prevMP, prevMK, prevUnl := rec.ManualParentHandle, rec.ManualLineageKind, rec.LineageUnlinked
 	rec.Alias = newAlias
 	rec.Description = newDesc
+	rec.ManualParentHandle = newManualParent
+	rec.ManualLineageKind = newManualKind
+	rec.LineageUnlinked = newUnlinked
 	rec.Revision++
-	if err := s.persistLocked(); err != nil {
+	protected := map[string]bool{handle: true}
+	if newManualParent != "" {
+		protected[newManualParent] = true
+	}
+	if err := s.persistLockedWithProtected(protected); err != nil {
 		rec.Alias, rec.Description, rec.Revision = prevAlias, prevDesc, prevRev
-		if errors.Is(err, errStoreOversized) {
+		rec.ManualParentHandle, rec.ManualLineageKind, rec.LineageUnlinked = prevMP, prevMK, prevUnl
+		if errors.Is(err, errStoreOversized) || errors.Is(err, errAgentRegistryFull) {
 			return AgentRegistryRecord{}, errAgentRegistryFull
 		}
 		return AgentRegistryRecord{}, errAgentRegistryUnavailable
 	}
-	return cloneAgentRecord(rec), nil
+	committed, ok := s.byHandle[handle]
+	if !ok || (newManualParent != "" && committed.ManualParentHandle != newManualParent) {
+		return AgentRegistryRecord{}, errAgentRegistryFull
+	}
+	return cloneAgentRecord(committed), nil
 }
 
 // deletePast forgets a confirmed ended record synchronously. Live or
 // unverified records are refused with errAgentRegistryLive. Handles are never
-// recycled.
+// recycled. Clears any manual parent links on children atomically.
 func (s *agentRegistryStore) deletePast(handle string, expectedRev *uint64, brokerUIDFilter *uint32) error {
 	if s == nil {
 		return errAgentRegistryUnavailable
@@ -1712,12 +2200,36 @@ func (s *agentRegistryStore) deletePast(handle string, expectedRev *uint64, brok
 	if expectedRev != nil && *expectedRev != rec.Revision {
 		return errAgentRegistryConflict
 	}
+	type childBackup struct {
+		rec      *AgentRegistryRecord
+		mp, mk   string
+		revision uint64
+	}
+	var updatedChildren []childBackup
+	for _, child := range s.byHandle {
+		if child.ManualParentHandle == handle {
+			updatedChildren = append(updatedChildren, childBackup{
+				rec:      child,
+				mp:       child.ManualParentHandle,
+				mk:       child.ManualLineageKind,
+				revision: child.Revision,
+			})
+			child.ManualParentHandle = ""
+			child.ManualLineageKind = ""
+			child.Revision++
+		}
+	}
 	idKey := agentIdentityKey{realm: rec.Realm, kind: rec.Kind, id: rec.AgentID}
 	delete(s.byHandle, handle)
 	delete(s.byIdentity, idKey)
 	if err := s.persistLocked(); err != nil {
 		s.byHandle[handle] = rec
 		s.byIdentity[idKey] = handle
+		for _, b := range updatedChildren {
+			b.rec.ManualParentHandle = b.mp
+			b.rec.ManualLineageKind = b.mk
+			b.rec.Revision = b.revision
+		}
 		return errAgentRegistryUnavailable
 	}
 	delete(s.missingSince, handle)
@@ -1829,27 +2341,36 @@ func recordMatchesFilter(rec *AgentRegistryRecord, f agentRegistryFilter, now ti
 	return true
 }
 
-func (s *agentRegistryStore) list(f agentRegistryFilter) ([]AgentRegistryRecord, string, agentRegistryCounts, error) {
+func (s *agentRegistryStore) list(f agentRegistryFilter) ([]AgentRegistryRecord, map[string]resolvedAgentLineage, string, agentRegistryCounts, error) {
 	if s == nil {
-		return nil, "", agentRegistryCounts{}, errAgentRegistryUnavailable
+		return nil, nil, "", agentRegistryCounts{}, errAgentRegistryUnavailable
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.file.fault != nil {
-		return nil, "", agentRegistryCounts{}, errAgentRegistryUnavailable
+		return nil, nil, "", agentRegistryCounts{}, errAgentRegistryUnavailable
 	}
 	now := s.now().UTC()
+	maxLim := 100
+	if f.LineageOnly {
+		maxLim = 500
+	}
 	limit := f.Limit
 	if limit <= 0 {
-		limit = 50
+		if f.LineageOnly {
+			limit = 500
+		} else {
+			limit = 50
+		}
 	}
-	if limit > 100 {
-		limit = 100
+	if limit > maxLim {
+		limit = maxLim
 	}
 	statusMode := f.Status
 	if statusMode == "" {
 		statusMode = "all"
 	}
+	linMap := s.computeLineageMapLocked()
 	var counts agentRegistryCounts
 	matched := make([]*AgentRegistryRecord, 0, len(s.byHandle))
 	for _, rec := range s.byHandle {
@@ -1866,6 +2387,14 @@ func (s *agentRegistryStore) list(f agentRegistryFilter) ([]AgentRegistryRecord,
 			counts.Live++
 		} else {
 			counts.Past++
+		}
+		if f.LineageOnly {
+			ln, hasLin := linMap[rec.Handle]
+			inChain := hasLin && (ln.ParentHandle != "" || ln.ParentAgentID != "" || len(ln.ChildHandles) > 0)
+			if !inChain {
+				counts.Standalone++
+				continue
+			}
 		}
 		if !recordMatchesFilter(rec, f, now) {
 			continue
@@ -1914,7 +2443,21 @@ func (s *agentRegistryStore) list(f agentRegistryFilter) ([]AgentRegistryRecord,
 	if end < len(matched) {
 		nextCursor = strconv.Itoa(end)
 	}
-	return out, nextCursor, counts, nil
+	return out, linMap, nextCursor, counts, nil
+}
+
+func (s *agentRegistryStore) realmHasLiveRecords(realm string) bool {
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, rec := range s.byHandle {
+		if rec.Realm == realm && rec.Status == "live" {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *agentRegistryStore) realmNeedsRecovery(realm string, maxAge time.Duration) bool {

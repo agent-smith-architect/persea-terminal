@@ -1,3 +1,7 @@
+declare function require(name: string): unknown;
+const fs = require("node:fs") as { readFileSync(file: string, encoding: "utf8"): string };
+const path = require("node:path") as { join(...parts: string[]): string };
+const nodeProcess = require("node:process") as { cwd(): string };
 import {
   BUILTIN_AGENT_PROVIDERS,
   agentDisplayTitle,
@@ -7,6 +11,7 @@ import {
   effectiveLiveAgentActivity,
   encodePerseaSessionRef,
   formatAgentHandoffBlock,
+  formatAgentRefLine,
   formatAgentTime,
   formatAgentTooltip,
   parseAgentOccupant,
@@ -163,10 +168,65 @@ function equal<T>(actual: T, expected: T, message?: string): void {
   equal(decodedPayload.agent_kind, "agy", "reference preserves wireKind so Go validation matches");
 
   const handoff = formatAgentHandoffBlock(session, ["Backend", "Release"]);
+  assert(!handoff.includes("\n") && !handoff.includes("\r"), "handoff must be strictly 1 line");
   assert(!handoff.includes("persea:v1:"), "handoff must NEVER emit ugly base64 persea:v1 blobs");
-  assert(handoff.includes("persea-terminal agent describe ag_k7v2aaab --json"), "handoff uses crisp short handle describe command");
-  assert(handoff.includes("persea-terminal agent read ag_k7v2aaab --lines 80"), "handoff uses crisp short handle read command");
+  assert(handoff.startsWith("persea-agent handle=ag_k7v2aaab kind=antigravity "), `unexpected 1-line handoff: ${handoff}`);
+  assert(handoff.includes('describe="persea-terminal agent describe ag_k7v2aaab --json"'), "handoff uses crisp short handle describe command");
   assert(!handoff.includes("$(subshell)") && !handoff.includes("`backtick`"), "shell metacharacters neutralized in handoff");
+
+  // Cross-language golden parity with Go formatAgentRefLine.
+  const goldenPath = path.join(nodeProcess.cwd(), "..", "internal", "frontdoor", "testdata", "agent_ref_line.golden.json");
+  const goldenCases = JSON.parse(fs.readFileSync(goldenPath, "utf8")) as Array<{
+    name: string;
+    input: {
+      handle?: string;
+      kind?: string;
+      role?: string;
+      name?: string;
+      tmux?: string;
+      tmux_is_last?: boolean;
+      server?: string;
+      sid?: string;
+      json_path?: string;
+      describe_cmd?: string;
+      cwd?: string;
+    };
+    expected: string;
+  }>;
+  assert(goldenCases.length >= 6, "golden vectors loaded");
+  for (const tc of goldenCases) {
+    const actual = formatAgentRefLine({
+      ...(tc.input.handle !== undefined ? { handle: tc.input.handle } : {}),
+      ...(tc.input.kind !== undefined ? { kind: tc.input.kind } : {}),
+      ...(tc.input.role !== undefined ? { role: tc.input.role } : {}),
+      ...(tc.input.name !== undefined ? { name: tc.input.name } : {}),
+      ...(tc.input.tmux !== undefined ? { tmux: tc.input.tmux } : {}),
+      ...(tc.input.tmux_is_last !== undefined ? { tmuxIsLast: tc.input.tmux_is_last } : {}),
+      ...(tc.input.server !== undefined ? { server: tc.input.server } : {}),
+      ...(tc.input.sid !== undefined ? { sid: tc.input.sid } : {}),
+      ...(tc.input.json_path !== undefined ? { jsonPath: tc.input.json_path } : {}),
+      ...(tc.input.describe_cmd !== undefined ? { describeCmd: tc.input.describe_cmd } : {}),
+      ...(tc.input.cwd !== undefined ? { cwd: tc.input.cwd } : {}),
+    });
+    equal(actual, tc.expected, `golden vector ${tc.name}`);
+  }
+
+  // Parse lineage fields on live occupant + match parent in search.
+  const withLineage = parseAgentOccupant({
+    kind: "codex",
+    id: "01a2991c-0001-7000-8000-000000000001",
+    presence: "reported",
+    state: "working",
+    handle: "ag_k7v2aaac",
+    lineage: {
+      parent_handle: "ag_k7v2aaab",
+      parent_label: "API Lead",
+      kind: "fork",
+      source: "auto",
+    },
+  });
+  assert(withLineage?.lineage?.parentHandle === "ag_k7v2aaab" && withLineage?.lineage?.kind === "fork", "parses occupant lineage");
+  assert(sessionMatchesAgentSearch({ ...session, agent: withLineage }, "api lead", []), "search matches lineage parent label");
 
   const jsonDesc = JSON.parse(buildAgentDescriptorJSON(session, ["Backend"])) as Record<string, unknown>;
   equal(jsonDesc.schema, "persea.agent-session/v1");

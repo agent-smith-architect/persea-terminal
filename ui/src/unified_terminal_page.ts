@@ -23,7 +23,7 @@ import { AgentsMenu, type AgentsMenuSummary } from "./agents_menu";
 import type { AgentInsertTarget } from "./agent_row";
 import type { AgentGroupOrderSource } from "./agent_groups";
 import { readAgentPreferences } from "./agent_preferences";
-import type { AgentRegistryRecord } from "./agent_registry_client";
+import { AGENT_PATCHED_EVENT, type AgentRegistryRecord } from "./agent_registry_client";
 import type { WorkspaceRecord } from "./workspace_api";
 import { createScrollbackControl, readScrollbackRows, readTerminalScrollbackRows, saveTerminalScrollbackRows, terminalScrollbackOverride, type ScrollbackRows } from "./scrollback_preferences";
 import { clampTerminalFontPx, overrideForTerminalFontFit, readTerminalFontOverride, resolveTerminalFontMode, resolvedTerminalFontEqual, saveTerminalFontOverride, terminalFontOverrideDiffersFromDefault, terminalFontScope, type ResolvedTerminalFont, type TerminalFontFit, type TerminalFontOverride } from "./terminal_font_preferences";
@@ -1514,6 +1514,9 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
               void this.selectSession(session);
             }
           },
+          onAgentPatched: (record: AgentRegistryRecord) => {
+            this.applyAgentPatchedToInventory(record);
+          },
           onOpenAllAgents: () => {
             window.location.assign("/#section=agents");
           },
@@ -1530,6 +1533,13 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
         this.agentsToolbarBtn = agentsBtn;
         this.agentsMenu = agentsMenu;
         mountedAgentsMenu = agentsMenu;
+        const onGlobalAgentPatched = (event: Event): void => {
+          if (this.closed) return;
+          const record = (event as CustomEvent<AgentRegistryRecord>).detail;
+          if (record?.handle) this.applyAgentPatchedToInventory(record);
+        };
+        window.addEventListener(AGENT_PATCHED_EVENT, onGlobalAgentPatched);
+        this.cleanupListeners.push(() => window.removeEventListener(AGENT_PATCHED_EVENT, onGlobalAgentPatched));
         toolsGroup.append(agentsBtn);
       }
       this.agentsToolbarGroup = toolsGroup;
@@ -3780,6 +3790,47 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     return ok;
   }
 
+  private applyAgentPatchedToInventory(record: AgentRegistryRecord): void {
+    const inv = this.sessionInventory;
+    if (!inv) return;
+    let changed = false;
+    const patchList = (sessions: readonly DashboardSession[]): readonly DashboardSession[] => {
+      let listChanged = false;
+      const next = sessions.map((session) => {
+        if (session.agent?.handle !== record.handle) return session;
+        listChanged = true;
+        const nextRev = Number.parseInt(record.revision, 10);
+        const { alias: _prevAlias, lineage: _prevLineage, ...rest } = session.agent;
+        return {
+          ...session,
+          agent: Object.freeze({
+            ...rest,
+            ...(record.alias ? { alias: record.alias } : {}),
+            ...(record.lineage ? { lineage: record.lineage } : {}),
+            ...(Number.isSafeInteger(nextRev) && nextRev > 0 ? { revision: nextRev } : {}),
+          }),
+        };
+      });
+      if (!listChanged) return sessions;
+      changed = true;
+      return Object.freeze(next);
+    };
+    const nextSessions = patchList(inv.sessions);
+    const nextGroups = inv.groups?.map((g) => {
+      const updated = patchList(g.sessions);
+      return updated === g.sessions ? g : Object.freeze({ ...g, sessions: updated });
+    });
+    if (!changed) return;
+    this.sessionInventory = Object.freeze({
+      ...inv,
+      sessions: nextSessions,
+      ...(nextGroups ? { groups: Object.freeze(nextGroups) } : {}),
+    });
+    this.identitySessionSwitcher?.setInventory(this.sessionInventory);
+    this.agentsMenu?.sync();
+    this.syncAgentsTile();
+  }
+
   private async selectSession(session: DashboardSession): Promise<void> {
     if (this.closed || !this.options.sessionSwitch) return;
     if (this.sessionSwitchPending) {
@@ -3796,7 +3847,10 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
         this.identitySessionStatus.textContent = result.message;
         return;
       }
+      this.sessionInventoryFetchedAtMs = 0;
       this.identitySessionSwitcher?.render();
+      this.agentsMenu?.sync();
+      if (this.agentsMenu?.isOpen()) void this.agentsMenu.refresh(true);
       this.setIdentityDetails(false);
     } finally {
       this.sessionSwitchPending = false;

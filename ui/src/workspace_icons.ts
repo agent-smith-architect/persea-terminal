@@ -25,6 +25,13 @@ const MOON_PATH = "M19 14.5A7.5 7.5 0 0 1 9.5 5a7.5 7.5 0 1 0 9.5 9.5z";
 const CHECK_PATH = "M5.5 12.5l4.2 4.2L18.5 7.5";
 const EXTERNAL_LINK_PATH = "M14 4.5h5.5V10 M10.5 13.5l9-9 M18.5 13.5v4.5a1.5 1.5 0 0 1-1.5 1.5H6A1.5 1.5 0 0 1 4.5 18V7A1.5 1.5 0 0 1 6 5.5h4.5";
 const ARROW_RIGHT_PATH = "M5 12h14 M13 6l6 6-6 6";
+const EDIT_PENCIL_PATH = "M16.5 4.5l3 3L8 19l-4 1 1-4L16.5 4.5z";
+const MORE_DOTS_PATH = "M6 12h.01 M12 12h.01 M18 12h.01";
+const FORK_BRANCH_PATH = "M7 5a2 2 0 1 0 0 4 2 2 0 0 0 0-4z M17 5a2 2 0 1 0 0 4 2 2 0 0 0 0-4z M7 15a2 2 0 1 0 0 4 2 2 0 0 0 0-4z M7 9v6 M17 9v1a3 3 0 0 1-3 3H7";
+const SPAWN_ARROW_PATH = "M6 5v7a3 3 0 0 0 3 3h9 M14 11l4 4-4 4";
+const CONTINUATION_PATH = "M19 11a7 7 0 0 0-12.5-4L5 8.5 M5 4.5v4h4 M5 13a7 7 0 0 0 12.5 4L19 15.5 M19 19.5v-4h-4";
+const LIST_VIEW_PATH = "M8 6h12 M8 12h12 M8 18h12 M4 6h.01 M4 12h.01 M4 18h.01";
+const LINEAGE_VIEW_PATH = "M6 5v14 M6 9h5 M6 16h5 M11 7.5h7v3h-7z M11 14.5h7v3h-7z";
 
 function createStrokeIcon(
   pathD: string,
@@ -155,4 +162,34 @@ export function externalLinkIcon(className?: string, doc: Document = document): 
 
 export function arrowRightIcon(className?: string, doc: Document = document): SVGSVGElement {
   return createStrokeIcon(ARROW_RIGHT_PATH, "persea-ui-icon persea-ui-icon--arrow-right", className, doc);
+}
+
+export function editIcon(className?: string, doc: Document = document): SVGSVGElement {
+  return createStrokeIcon(EDIT_PENCIL_PATH, "persea-ui-icon persea-ui-icon--edit", className, doc);
+}
+
+export function moreDotsIcon(className?: string, doc: Document = document): SVGSVGElement {
+  const svg = createStrokeIcon(MORE_DOTS_PATH, "persea-ui-icon persea-ui-icon--more", className, doc);
+  svg.setAttribute("stroke-width", "2.6");
+  return svg;
+}
+
+export function forkIcon(className?: string, doc: Document = document): SVGSVGElement {
+  return createStrokeIcon(FORK_BRANCH_PATH, "persea-ui-icon persea-ui-icon--fork", className, doc);
+}
+
+export function spawnIcon(className?: string, doc: Document = document): SVGSVGElement {
+  return createStrokeIcon(SPAWN_ARROW_PATH, "persea-ui-icon persea-ui-icon--spawn", className, doc);
+}
+
+export function continuationIcon(className?: string, doc: Document = document): SVGSVGElement {
+  return createStrokeIcon(CONTINUATION_PATH, "persea-ui-icon persea-ui-icon--continuation", className, doc);
+}
+
+export function listViewIcon(className?: string, doc: Document = document): SVGSVGElement {
+  return createStrokeIcon(LIST_VIEW_PATH, "persea-ui-icon persea-ui-icon--list-view", className, doc);
+}
+
+export function lineageViewIcon(className?: string, doc: Document = document): SVGSVGElement {
+  return createStrokeIcon(LINEAGE_VIEW_PATH, "persea-ui-icon persea-ui-icon--lineage-view", className, doc);
 }

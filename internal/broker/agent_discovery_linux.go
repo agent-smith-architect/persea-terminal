@@ -1,0 +1,1261 @@
+//go:build linux
+
+package broker
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/url"
+	"os"
+	"os/user"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/gorilla/websocket"
+
+	"persea-terminal/internal/proto"
+)
+
+const (
+	maxProcScanEntries       = 65536
+	maxFDScanEntries         = 4096
+	maxClaudeSessionBytes    = 16 << 10
+	codexDaemonBudget        = 300 * time.Millisecond
+	codexDaemonMaxFrameBytes = 256 << 10
+	codexMaxLoadedThreads    = 32
+)
+
+type discoveryOutcome uint8
+
+const (
+	discoveryNotPresent discoveryOutcome = iota
+	discoveryMatched
+	discoveryUnavailable
+)
+
+var agyPresenceUUIDRE = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
+
+type fullProcInfo struct {
+	PID       int
+	PPID      int
+	PGRP      int
+	TTYNr     uint64
+	TPGID     int
+	Comm      string
+	State     string
+	StartTime uint64
+	UID       uint32
+}
+
+type discoveredAgent struct {
+	Kind          string
+	ID            string
+	State         string
+	LaunchCWD     string
+	Title         string
+	ParentAgentID string
+	LineageKind   string
+	ReportedAt    int64
+	Source        string // proto.AgentWitnessSourceProcess or proto.AgentWitnessSourceInferred
+	PID           int
+	Start         uint64
+}
+
+type codexLoadedThread struct {
+	ID             string
+	CWD            string
+	NormCWD        string
+	Name           string
+	State          string
+	ParentAgentID  string
+	LineageKind    string
+	UpdatedAt      int64
+	Ephemeral      bool
+	ThreadSource   string
+}
+
+type discoveryCandidate struct {
+	Key        string // physical pane dedupe key: selectorKey + "\x00" + paneID
+	PaneID     string
+	PanePID    int
+	Kind       string
+	PaneTitle  string
+	TitleLossy bool
+	// Live hook marker info when reconciling an existing live marker for in-process changes.
+	LiveMarker *proto.AgentMarker
+}
+
+type agentDiscoveryEnv struct {
+	procRoot         string
+	homeDir          string
+	expectedUID      uint32
+	queryCodexDaemon func(ctx context.Context, homeDir string, expectedUID uint32) ([]codexLoadedThread, bool)
+}
+
+func defaultAgentDiscoveryEnv(expectedUID uint32) agentDiscoveryEnv {
+	home := homeDirForUID(expectedUID)
+	return agentDiscoveryEnv{
+		procRoot:         "/proc",
+		homeDir:          home,
+		expectedUID:      expectedUID,
+		queryCodexDaemon: queryCodexDaemonThreads,
+	}
+}
+
+func homeDirForUID(uid uint32) string {
+	if uint32(os.Geteuid()) == uid {
+		if h, err := os.UserHomeDir(); err == nil && filepath.IsAbs(h) {
+			return filepath.Clean(h)
+		}
+	}
+	if u, err := user.LookupId(strconv.FormatUint(uint64(uid), 10)); err == nil && filepath.IsAbs(u.HomeDir) {
+		return filepath.Clean(u.HomeDir)
+	}
+	return ""
+}
+
+func readFullProcStat(procRoot string, pid int) (fullProcInfo, error) {
+	if pid <= 0 {
+		return fullProcInfo{}, errors.New("invalid pid")
+	}
+	procDir := filepath.Join(procRoot, strconv.Itoa(pid))
+	fi, err := os.Stat(procDir)
+	if err != nil {
+		return fullProcInfo{}, err
+	}
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	if !ok {
+		return fullProcInfo{}, errors.New("missing process uid")
+	}
+	raw, err := os.ReadFile(filepath.Join(procDir, "stat"))
+	if err != nil {
+		return fullProcInfo{}, err
+	}
+	s := string(raw)
+	openIdx := strings.IndexByte(s, '(')
+	closeIdx := strings.LastIndexByte(s, ')')
+	if openIdx < 0 || closeIdx <= openIdx {
+		return fullProcInfo{}, errors.New("malformed /proc stat")
+	}
+	comm := s[openIdx+1 : closeIdx]
+	fields := strings.Fields(s[closeIdx+1:])
+	if len(fields) <= 19 {
+		return fullProcInfo{}, errors.New("short /proc stat")
+	}
+	// After ")": fields[0]=state(3), [1]=ppid(4), [2]=pgrp(5), [4]=tty_nr(7), [5]=tpgid(8), [19]=starttime(22).
+	state := fields[0]
+	ppid, err := strconv.Atoi(fields[1])
+	if err != nil || ppid < 0 {
+		return fullProcInfo{}, errors.New("invalid ppid")
+	}
+	pgrp, err := strconv.Atoi(fields[2])
+	if err != nil {
+		return fullProcInfo{}, errors.New("invalid pgrp")
+	}
+	ttyNrSigned, err := strconv.ParseInt(fields[4], 10, 64)
+	if err != nil {
+		return fullProcInfo{}, errors.New("invalid tty_nr")
+	}
+	tpgid, err := strconv.Atoi(fields[5])
+	if err != nil {
+		return fullProcInfo{}, errors.New("invalid tpgid")
+	}
+	start, err := strconv.ParseUint(fields[19], 10, 64)
+	if err != nil || start == 0 {
+		return fullProcInfo{}, errors.New("invalid start time")
+	}
+	var ttyNr uint64
+	if ttyNrSigned > 0 {
+		ttyNr = uint64(ttyNrSigned)
+	}
+	return fullProcInfo{
+		PID:       pid,
+		PPID:      ppid,
+		PGRP:      pgrp,
+		TTYNr:     ttyNr,
+		TPGID:     tpgid,
+		Comm:      comm,
+		State:     state,
+		StartTime: start,
+		UID:       st.Uid,
+	}, nil
+}
+
+func scanUIDProcesses(ctx context.Context, procRoot string, expectedUID uint32) (map[int]fullProcInfo, bool) {
+	if ctx != nil && ctx.Err() != nil {
+		return nil, false
+	}
+	dir, err := os.Open(procRoot)
+	if err != nil {
+		return nil, false
+	}
+	defer dir.Close()
+	table := make(map[int]fullProcInfo, 128)
+	scanned := 0
+	for {
+		if ctx != nil && ctx.Err() != nil {
+			return nil, false
+		}
+		entries, readErr := dir.ReadDir(256)
+		for _, entry := range entries {
+			if !entry.IsDir() {
+				continue
+			}
+			name := entry.Name()
+			if len(name) == 0 || name[0] < '1' || name[0] > '9' {
+				continue
+			}
+			pid, err := strconv.Atoi(name)
+			if err != nil || pid <= 0 {
+				continue
+			}
+			scanned++
+			if scanned > maxProcScanEntries {
+				return nil, false
+			}
+			// Pre-filter by directory UID before opening /proc/<pid>/stat so we
+			// skip unrelated users cheaply and cleanly.
+			fi, err := os.Stat(filepath.Join(procRoot, name))
+			if err != nil {
+				continue
+			}
+			st, ok := fi.Sys().(*syscall.Stat_t)
+			if !ok || st.Uid != expectedUID {
+				continue
+			}
+			info, err := readFullProcStat(procRoot, pid)
+			if err != nil || info.UID != expectedUID {
+				continue
+			}
+			table[pid] = info
+		}
+		if errors.Is(readErr, io.EOF) {
+			break
+		}
+		if readErr != nil {
+			return nil, false
+		}
+	}
+	return table, true
+}
+
+// findUniqueForegroundAgentProc finds the single live foreground process of
+// expectedKind descending from panePID on panePID's controlling TTY. Reading
+// tty_nr directly from /proc/<panePID>/stat avoids any dependency on host
+// /dev/pts visibility under PrivateDevices=yes systemd sandboxes.
+// It distinguishes definitive absence (discoveryNotPresent) from ambiguous
+// multi-process ownership or unreadable pane state (discoveryUnavailable).
+func findUniqueForegroundAgentProc(
+	table map[int]fullProcInfo,
+	panePID int,
+	expectedKind string,
+	expectedUID uint32,
+) (fullProcInfo, discoveryOutcome) {
+	paneInfo, ok := table[panePID]
+	if !ok {
+		return fullProcInfo{}, discoveryUnavailable
+	}
+	if isDeadProcState(paneInfo.State) || paneInfo.UID != expectedUID || paneInfo.TTYNr == 0 || paneInfo.TPGID <= 0 {
+		return fullProcInfo{}, discoveryNotPresent
+	}
+	var matched fullProcInfo
+	matchCount := 0
+	for _, p := range table {
+		if isDeadProcState(p.State) || p.UID != expectedUID {
+			continue
+		}
+		if p.TTYNr != paneInfo.TTYNr || p.TPGID != paneInfo.TPGID || p.PGRP != paneInfo.TPGID {
+			continue
+		}
+		if detectAgentKindFromCommand(p.Comm) != expectedKind {
+			continue
+		}
+		if !descendsFromPane(table, p.PID, panePID, expectedUID) {
+			continue
+		}
+		matched = p
+		matchCount++
+		if matchCount > 1 {
+			return fullProcInfo{}, discoveryUnavailable
+		}
+	}
+	if matchCount != 1 {
+		return fullProcInfo{}, discoveryNotPresent
+	}
+	return matched, discoveryMatched
+}
+
+func descendsFromPane(table map[int]fullProcInfo, pid, panePID int, expectedUID uint32) bool {
+	if pid == panePID {
+		return true
+	}
+	cur := pid
+	seen := map[int]bool{pid: true}
+	for depth := 0; depth < maxAgentAncestryDepth && cur > 1; depth++ {
+		info, ok := table[cur]
+		if !ok || isDeadProcState(info.State) || info.UID != expectedUID {
+			return false
+		}
+		if info.PPID == panePID {
+			pinfo, pok := table[panePID]
+			return pok && !isDeadProcState(pinfo.State) && pinfo.UID == expectedUID
+		}
+		if seen[info.PPID] {
+			return false
+		}
+		seen[info.PPID] = true
+		cur = info.PPID
+	}
+	return false
+}
+
+func confirmPaneAndProcAlive(procRoot string, panePID int, expectedUID uint32, want fullProcInfo) bool {
+	return confirmPaneProc(procRoot, panePID, expectedUID, want, true)
+}
+
+func confirmPaneProc(procRoot string, panePID int, expectedUID uint32, want fullProcInfo, requireForeground bool) bool {
+	paneCur, err := readFullProcStat(procRoot, panePID)
+	if err != nil || isDeadProcState(paneCur.State) || paneCur.UID != expectedUID || paneCur.TTYNr == 0 {
+		return false
+	}
+	if requireForeground && paneCur.TPGID <= 0 {
+		return false
+	}
+	cur, err := readFullProcStat(procRoot, want.PID)
+	if err != nil {
+		return false
+	}
+	if isDeadProcState(cur.State) || cur.UID != expectedUID || cur.StartTime != want.StartTime || cur.TTYNr != paneCur.TTYNr {
+		return false
+	}
+	if requireForeground {
+		return cur.TPGID == paneCur.TPGID && cur.PGRP == paneCur.TPGID
+	}
+	return true
+}
+
+func validFullAbsPath(raw string) (string, bool) {
+	if raw == "" || !filepath.IsAbs(raw) {
+		return "", false
+	}
+	for i := 0; i < len(raw); i++ {
+		if raw[i] < 0x20 || raw[i] == 0x7f {
+			return "", false
+		}
+	}
+	return filepath.Clean(raw), true
+}
+
+func readRawProcCWD(procRoot string, pid int) string {
+	target, err := os.Readlink(filepath.Join(procRoot, strconv.Itoa(pid), "cwd"))
+	if err != nil {
+		return ""
+	}
+	clean, ok := validFullAbsPath(target)
+	if !ok {
+		return ""
+	}
+	return clean
+}
+
+func readProcCWD(procRoot string, pid int) string {
+	target, err := os.Readlink(filepath.Join(procRoot, strconv.Itoa(pid), "cwd"))
+	if err != nil {
+		return ""
+	}
+	clean, ok := proto.SanitizeAgentPath(target)
+	if !ok {
+		return ""
+	}
+	return clean
+}
+
+func evalCleanPath(p string) string {
+	if p == "" {
+		return ""
+	}
+	clean := filepath.Clean(p)
+	if resolved, err := filepath.EvalSymlinks(clean); err == nil && resolved != "" {
+		return filepath.Clean(resolved)
+	}
+	return clean
+}
+
+// resolveAntigravityProcess checks open FDs of an `agy` process for a single
+// valid UUID lock under `<home>/.gemini/antigravity-cli/presence/`.
+func resolveAntigravityProcess(ctx context.Context, env agentDiscoveryEnv, panePID int, fg fullProcInfo, requireForeground bool) (discoveredAgent, discoveryOutcome) {
+	if env.homeDir == "" {
+		return discoveredAgent{}, discoveryUnavailable
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return discoveredAgent{}, discoveryUnavailable
+	}
+	presenceDir := filepath.Join(env.homeDir, ".gemini", "antigravity-cli", "presence")
+	pfi, err := os.Lstat(presenceDir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return discoveredAgent{}, discoveryNotPresent
+		}
+		return discoveredAgent{}, discoveryUnavailable
+	}
+	if !pfi.IsDir() || pfi.Mode()&os.ModeSymlink != 0 {
+		return discoveredAgent{}, discoveryUnavailable
+	}
+	if pst, ok := pfi.Sys().(*syscall.Stat_t); !ok || pst.Uid != env.expectedUID {
+		return discoveredAgent{}, discoveryUnavailable
+	}
+
+	fdDir := filepath.Join(env.procRoot, strconv.Itoa(fg.PID), "fd")
+	f, err := os.Open(fdDir)
+	if err != nil {
+		if isDefinitiveProcAbsence(err) {
+			return discoveredAgent{}, discoveryNotPresent
+		}
+		return discoveredAgent{}, discoveryUnavailable
+	}
+	defer f.Close()
+	foundUUID := ""
+	scanned := 0
+	for {
+		if ctx != nil && ctx.Err() != nil {
+			return discoveredAgent{}, discoveryUnavailable
+		}
+		entries, readErr := f.ReadDir(256)
+		for _, entry := range entries {
+			scanned++
+			if scanned > maxFDScanEntries {
+				return discoveredAgent{}, discoveryUnavailable
+			}
+			target, err := os.Readlink(filepath.Join(fdDir, entry.Name()))
+			if err != nil {
+				if errors.Is(err, os.ErrNotExist) {
+					continue
+				}
+				return discoveredAgent{}, discoveryUnavailable
+			}
+			if strings.HasSuffix(target, " (deleted)") {
+				continue
+			}
+			if filepath.Dir(target) != presenceDir || !strings.HasSuffix(target, ".lock") {
+				continue
+			}
+			stem := strings.TrimSuffix(filepath.Base(target), ".lock")
+			if !agyPresenceUUIDRE.MatchString(stem) {
+				continue
+			}
+			lfi, err := os.Lstat(target)
+			if err != nil || !lfi.Mode().IsRegular() || lfi.Mode()&os.ModeSymlink != 0 {
+				continue
+			}
+			if lst, ok := lfi.Sys().(*syscall.Stat_t); !ok || lst.Uid != env.expectedUID {
+				continue
+			}
+			norm := strings.ToLower(stem)
+			if foundUUID == "" {
+				foundUUID = norm
+			} else if foundUUID != norm {
+				// Multiple distinct presence locks on one process: ambiguous.
+				return discoveredAgent{}, discoveryUnavailable
+			}
+		}
+		if errors.Is(readErr, io.EOF) {
+			break
+		}
+		if readErr != nil {
+			return discoveredAgent{}, discoveryUnavailable
+		}
+	}
+	if foundUUID == "" {
+		if !confirmPaneProc(env.procRoot, panePID, env.expectedUID, fg, requireForeground) {
+			return discoveredAgent{}, discoveryNotPresent
+		}
+		// presenceDir exists and is UID-owned while agy is still alive with no
+		// open lock (e.g., mid-switch between conversations): treat as
+		// inconclusive so guarded snapshots fail closed rather than trusting a
+		// stale hook marker.
+		return discoveredAgent{}, discoveryUnavailable
+	}
+	if !confirmPaneProc(env.procRoot, panePID, env.expectedUID, fg, requireForeground) {
+		return discoveredAgent{}, discoveryNotPresent
+	}
+	return discoveredAgent{
+		Kind:      "antigravity",
+		ID:        foundUUID,
+		State:     proto.AgentStateUnknown,
+		LaunchCWD: readProcCWD(env.procRoot, fg.PID),
+		Source:    proto.AgentWitnessSourceProcess,
+		PID:       fg.PID,
+		Start:     fg.StartTime,
+	}, discoveryMatched
+}
+
+// resolveClaudeProcess reads `<home>/.claude/sessions/<pid>.json` with strict
+// ownership, regular-file, PID, and /proc start-tick corroboration.
+func resolveClaudeProcess(ctx context.Context, env agentDiscoveryEnv, panePID int, fg fullProcInfo, paneID string, requireForeground bool) (discoveredAgent, discoveryOutcome) {
+	if env.homeDir == "" {
+		return discoveredAgent{}, discoveryUnavailable
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return discoveredAgent{}, discoveryUnavailable
+	}
+	sessionsDir := filepath.Join(env.homeDir, ".claude", "sessions")
+	dfi, err := os.Lstat(sessionsDir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return discoveredAgent{}, discoveryNotPresent
+		}
+		return discoveredAgent{}, discoveryUnavailable
+	}
+	if !dfi.IsDir() || dfi.Mode()&os.ModeSymlink != 0 {
+		return discoveredAgent{}, discoveryUnavailable
+	}
+	if dst, ok := dfi.Sys().(*syscall.Stat_t); !ok || dst.Uid != env.expectedUID {
+		return discoveredAgent{}, discoveryUnavailable
+	}
+
+	sessionFile := filepath.Join(sessionsDir, fmt.Sprintf("%d.json", fg.PID))
+	lfi, err := os.Lstat(sessionFile)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			if !confirmPaneProc(env.procRoot, panePID, env.expectedUID, fg, requireForeground) {
+				return discoveredAgent{}, discoveryNotPresent
+			}
+			// sessionsDir exists and is UID-owned while claude is still alive
+			// without <pid>.json (e.g., mid-rewrite or vanished metadata): fail
+			// closed for reconciliation instead of trusting a potentially stale
+			// hook marker.
+			return discoveredAgent{}, discoveryUnavailable
+		}
+		return discoveredAgent{}, discoveryUnavailable
+	}
+	if !lfi.Mode().IsRegular() || lfi.Mode()&os.ModeSymlink != 0 || lfi.Size() > maxClaudeSessionBytes {
+		return discoveredAgent{}, discoveryUnavailable
+	}
+	if lst, ok := lfi.Sys().(*syscall.Stat_t); !ok || lst.Uid != env.expectedUID {
+		return discoveredAgent{}, discoveryUnavailable
+	}
+	f, err := os.OpenFile(sessionFile, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			if !confirmPaneProc(env.procRoot, panePID, env.expectedUID, fg, requireForeground) {
+				return discoveredAgent{}, discoveryNotPresent
+			}
+			return discoveredAgent{}, discoveryUnavailable
+		}
+		return discoveredAgent{}, discoveryUnavailable
+	}
+	defer f.Close()
+	ffi, err := f.Stat()
+	if err != nil || !ffi.Mode().IsRegular() || ffi.Size() > maxClaudeSessionBytes {
+		return discoveredAgent{}, discoveryUnavailable
+	}
+	if fst, ok := ffi.Sys().(*syscall.Stat_t); !ok || fst.Uid != env.expectedUID {
+		return discoveredAgent{}, discoveryUnavailable
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, maxClaudeSessionBytes+1))
+	if err != nil || len(raw) == 0 || len(raw) > maxClaudeSessionBytes {
+		return discoveredAgent{}, discoveryUnavailable
+	}
+
+	var doc struct {
+		PID                 int             `json:"pid"`
+		ProcStart           json.RawMessage `json:"procStart"`
+		SessionID           string          `json:"sessionId"`
+		CWD                 string          `json:"cwd"`
+		Kind                string          `json:"kind"`
+		Tmux                string          `json:"tmux"`
+		Name                string          `json:"name"`
+		Status              string          `json:"status"`
+		UpdatedAt           int64           `json:"updatedAt"`
+		ForkedFromSessionID string          `json:"forkedFromSessionId"`
+		ForkedFrom          string          `json:"forkedFrom"`
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		return discoveredAgent{}, discoveryUnavailable
+	}
+	procStartStr := strings.TrimSpace(string(doc.ProcStart))
+	if len(procStartStr) >= 2 && procStartStr[0] == '"' && procStartStr[len(procStartStr)-1] == '"' {
+		var unquoted string
+		if err := json.Unmarshal(doc.ProcStart, &unquoted); err != nil {
+			return discoveredAgent{}, discoveryUnavailable
+		}
+		procStartStr = strings.TrimSpace(unquoted)
+	}
+	if doc.PID != fg.PID || procStartStr != strconv.FormatUint(fg.StartTime, 10) {
+		return discoveredAgent{}, discoveryUnavailable
+	}
+	if doc.Kind != "interactive" {
+		return discoveredAgent{}, discoveryNotPresent
+	}
+	if !proto.ValidAgentID(doc.SessionID) {
+		return discoveredAgent{}, discoveryUnavailable
+	}
+	// If tmux metadata is present, verify its pane ID suffix is well-formed and matches paneID.
+	if doc.Tmux != "" && paneID != "" {
+		pct := strings.LastIndexByte(doc.Tmux, '%')
+		if pct < 0 {
+			return discoveredAgent{}, discoveryUnavailable
+		}
+		suffix := doc.Tmux[pct:]
+		if !proto.ValidAgentPaneID(suffix) {
+			return discoveredAgent{}, discoveryUnavailable
+		}
+		if suffix != paneID {
+			return discoveredAgent{}, discoveryNotPresent
+		}
+	}
+	if !confirmPaneProc(env.procRoot, panePID, env.expectedUID, fg, requireForeground) {
+		return discoveredAgent{}, discoveryNotPresent
+	}
+
+	state := proto.AgentStateUnknown
+	switch strings.ToLower(strings.TrimSpace(doc.Status)) {
+	case "busy", "working", "running":
+		state = proto.AgentStateWorking
+	case "idle":
+		state = proto.AgentStateIdle
+	case "waiting", "attention", "permission":
+		state = proto.AgentStateAttention
+	}
+	var cleanCWD string
+	if doc.CWD != "" {
+		if p, ok := proto.SanitizeAgentPath(doc.CWD); ok {
+			cleanCWD = p
+		}
+	}
+	if cleanCWD == "" {
+		cleanCWD = readProcCWD(env.procRoot, fg.PID)
+	}
+	var cleanTitle string
+	if doc.Name != "" {
+		if t, ok := proto.SanitizeAgentText(doc.Name, 96); ok {
+			cleanTitle = t
+		}
+	}
+	repAt := doc.UpdatedAt
+	if repAt > 1_000_000_000_000 {
+		repAt /= 1000
+	}
+	if repAt < 0 {
+		repAt = 0
+	}
+	parentID := ""
+	linKind := ""
+	candParent := strings.TrimSpace(doc.ForkedFromSessionID)
+	if candParent == "" {
+		candParent = strings.TrimSpace(doc.ForkedFrom)
+	}
+	if candParent != "" && proto.ValidAgentID(candParent) && candParent != doc.SessionID {
+		parentID = candParent
+		linKind = proto.AgentLineageFork
+	}
+
+	return discoveredAgent{
+		Kind:          "claude",
+		ID:            doc.SessionID,
+		State:         state,
+		LaunchCWD:     cleanCWD,
+		Title:         cleanTitle,
+		ParentAgentID: parentID,
+		LineageKind:   linKind,
+		ReportedAt:    repAt,
+		Source:        proto.AgentWitnessSourceProcess,
+		PID:           fg.PID,
+		Start:         fg.StartTime,
+	}, discoveryMatched
+}
+
+func verifyUnixPeerUID(conn *net.UnixConn, expectedUID uint32) error {
+	raw, err := conn.SyscallConn()
+	if err != nil {
+		return err
+	}
+	var peerUID uint32
+	var sockErr error
+	ctrlErr := raw.Control(func(fd uintptr) {
+		ucred, err := syscall.GetsockoptUcred(int(fd), syscall.SOL_SOCKET, syscall.SO_PEERCRED)
+		if err != nil {
+			sockErr = err
+			return
+		}
+		peerUID = ucred.Uid
+	})
+	if ctrlErr != nil {
+		return ctrlErr
+	}
+	if sockErr != nil {
+		return sockErr
+	}
+	if peerUID != expectedUID {
+		return fmt.Errorf("peer uid %d does not match expected %d", peerUID, expectedUID)
+	}
+	return nil
+}
+
+// queryCodexDaemonThreads queries the local same-UID Codex app-server control
+// socket over AF_UNIX WebSocket JSON-RPC to list currently loaded threads and
+// their lightweight metadata (never requesting turns or transcript content).
+func queryCodexDaemonThreads(ctx context.Context, homeDir string, expectedUID uint32) ([]codexLoadedThread, bool) {
+	if homeDir == "" {
+		return nil, false
+	}
+	sockPath := filepath.Join(homeDir, ".codex", "app-server-control", "app-server-control.sock")
+	fi, err := os.Stat(sockPath)
+	if err != nil || fi.Mode()&os.ModeSocket == 0 {
+		return nil, false
+	}
+	if st, ok := fi.Sys().(*syscall.Stat_t); !ok || st.Uid != expectedUID {
+		return nil, false
+	}
+
+	deadline := time.Now().Add(codexDaemonBudget)
+	if ctx != nil {
+		if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
+			deadline = d
+		}
+	}
+	remaining := time.Until(deadline)
+	if remaining <= 10*time.Millisecond {
+		return nil, false
+	}
+
+	d := net.Dialer{Timeout: min(120*time.Millisecond, remaining)}
+	rawConn, err := d.Dial("unix", sockPath)
+	if err != nil {
+		return nil, false
+	}
+	defer rawConn.Close()
+	unixConn, ok := rawConn.(*net.UnixConn)
+	if !ok {
+		return nil, false
+	}
+	if err := verifyUnixPeerUID(unixConn, expectedUID); err != nil {
+		return nil, false
+	}
+	if err := rawConn.SetDeadline(deadline); err != nil {
+		return nil, false
+	}
+
+	wsURL := &url.URL{Scheme: "ws", Host: "localhost", Path: "/"}
+	wsConn, _, err := websocket.NewClient(rawConn, wsURL, nil, 4096, 4096)
+	if err != nil {
+		return nil, false
+	}
+	defer wsConn.Close()
+	// Gorilla WebSocket clears netConn's deadline right after handshake; re-apply
+	// both deadlines and wire context cancellation so a hung daemon never stalls
+	// broker inventory or probes.
+	if err := wsConn.SetReadDeadline(deadline); err != nil {
+		return nil, false
+	}
+	if err := wsConn.SetWriteDeadline(deadline); err != nil {
+		return nil, false
+	}
+	if ctx != nil {
+		done := make(chan struct{})
+		defer close(done)
+		go func() {
+			select {
+			case <-ctx.Done():
+				_ = wsConn.Close()
+			case <-done:
+			}
+		}()
+	}
+	wsConn.SetReadLimit(codexDaemonMaxFrameBytes)
+
+	type rpcMsg struct {
+		JSONRPC string          `json:"jsonrpc,omitempty"`
+		ID      *int            `json:"id,omitempty"`
+		Method  string          `json:"method,omitempty"`
+		Params  any             `json:"params,omitempty"`
+		Result  json.RawMessage `json:"result,omitempty"`
+		Error   json.RawMessage `json:"error,omitempty"`
+	}
+	sendRPC := func(id *int, method string, params any) error {
+		return wsConn.WriteJSON(rpcMsg{
+			JSONRPC: "2.0",
+			ID:      id,
+			Method:  method,
+			Params:  params,
+		})
+	}
+	readRPC := func(wantID int) (json.RawMessage, error) {
+		for reads := 0; reads < 32; reads++ {
+			msgType, payload, err := wsConn.ReadMessage()
+			if err != nil {
+				return nil, err
+			}
+			if msgType != websocket.TextMessage {
+				continue
+			}
+			var m rpcMsg
+			if err := json.Unmarshal(payload, &m); err != nil {
+				continue
+			}
+			if m.ID != nil && *m.ID == wantID {
+				if len(m.Error) > 0 && string(m.Error) != "null" {
+					return nil, errors.New("rpc error")
+				}
+				return m.Result, nil
+			}
+		}
+		return nil, errors.New("rpc response not found")
+	}
+
+	id1 := 1
+	if err := sendRPC(&id1, "initialize", map[string]any{
+		"clientInfo":   map[string]any{"name": "persea-terminal", "version": "1"},
+		"capabilities": map[string]any{},
+	}); err != nil {
+		return nil, false
+	}
+	if _, err := readRPC(1); err != nil {
+		return nil, false
+	}
+	if err := sendRPC(nil, "initialized", map[string]any{}); err != nil {
+		return nil, false
+	}
+
+	id2 := 2
+	if err := sendRPC(&id2, "thread/loaded/list", map[string]any{}); err != nil {
+		return nil, false
+	}
+	listRaw, err := readRPC(2)
+	if err != nil {
+		return nil, false
+	}
+	var listResp struct {
+		Data       []string `json:"data"`
+		NextCursor *string  `json:"nextCursor"`
+	}
+	if err := json.Unmarshal(listRaw, &listResp); err != nil {
+		return nil, false
+	}
+	if (listResp.NextCursor != nil && *listResp.NextCursor != "") || len(listResp.Data) > codexMaxLoadedThreads {
+		// Incomplete pagination cannot guarantee uniqueness.
+		return nil, false
+	}
+
+	threads := make([]codexLoadedThread, 0, len(listResp.Data))
+	for i, tid := range listResp.Data {
+		if !proto.ValidAgentID(tid) {
+			continue
+		}
+		reqID := 10 + i
+		if err := sendRPC(&reqID, "thread/read", map[string]any{
+			"threadId":     tid,
+			"includeTurns": false,
+		}); err != nil {
+			return nil, false
+		}
+		rawThread, err := readRPC(reqID)
+		if err != nil {
+			return nil, false
+		}
+		var readResp struct {
+			Thread struct {
+				ID                 string `json:"id"`
+				CWD                string `json:"cwd"`
+				Name               string `json:"name"`
+				Ephemeral          bool   `json:"ephemeral"`
+				ThreadSource       string `json:"threadSource"`
+				ForkedFromID       string `json:"forkedFromId"`
+				ParentThreadID     string `json:"parentThreadId"`
+				AttachedToThreadID string `json:"attachedToThreadId"`
+				UpdatedAt          int64  `json:"updatedAt"`
+				Status             struct {
+					Type        string   `json:"type"`
+					ActiveFlags []string `json:"activeFlags"`
+				} `json:"status"`
+			} `json:"thread"`
+		}
+		if err := json.Unmarshal(rawThread, &readResp); err != nil {
+			return nil, false
+		}
+		t := readResp.Thread
+		if !proto.ValidAgentID(t.ID) {
+			continue
+		}
+		if t.Ephemeral {
+			continue
+		}
+		srcLower := strings.ToLower(strings.TrimSpace(t.ThreadSource))
+		if srcLower != "" && srcLower != "user" {
+			continue
+		}
+		fullCWD := ""
+		if t.CWD != "" {
+			if p, ok := validFullAbsPath(t.CWD); ok {
+				fullCWD = p
+			}
+		}
+		cleanCWD := ""
+		if t.CWD != "" {
+			if p, ok := proto.SanitizeAgentPath(t.CWD); ok {
+				cleanCWD = p
+			}
+		}
+		cleanName := ""
+		if t.Name != "" {
+			if s, ok := proto.SanitizeAgentText(t.Name, 96); ok {
+				cleanName = s
+			}
+		}
+		state := mapCodexThreadStatus(t.Status.Type, t.Status.ActiveFlags)
+		parentID := ""
+		linKind := ""
+		if t.ForkedFromID != "" && proto.ValidAgentID(t.ForkedFromID) && t.ForkedFromID != t.ID {
+			parentID = t.ForkedFromID
+			linKind = proto.AgentLineageFork
+		} else if t.ParentThreadID != "" && proto.ValidAgentID(t.ParentThreadID) && t.ParentThreadID != t.ID {
+			parentID = t.ParentThreadID
+			linKind = proto.AgentLineageSpawn
+		}
+		updatedAt := t.UpdatedAt
+		if updatedAt > 1_000_000_000_000 {
+			updatedAt /= 1000
+		}
+		if updatedAt < 0 {
+			updatedAt = 0
+		}
+		threads = append(threads, codexLoadedThread{
+			ID:            t.ID,
+			CWD:           cleanCWD,
+			NormCWD:       evalCleanPath(fullCWD),
+			Name:          cleanName,
+			State:         state,
+			ParentAgentID: parentID,
+			LineageKind:   linKind,
+			UpdatedAt:     updatedAt,
+			Ephemeral:     t.Ephemeral,
+			ThreadSource:  srcLower,
+		})
+	}
+	return threads, true
+}
+
+func mapCodexThreadStatus(statusType string, activeFlags []string) string {
+	for _, flag := range activeFlags {
+		fl := strings.ToLower(strings.TrimSpace(flag))
+		if strings.Contains(fl, "wait") || strings.Contains(fl, "approv") || strings.Contains(fl, "permiss") || strings.Contains(fl, "input") || strings.Contains(fl, "elicit") {
+			return proto.AgentStateAttention
+		}
+	}
+	switch strings.ToLower(strings.TrimSpace(statusType)) {
+	case "active", "running", "in_progress", "working":
+		return proto.AgentStateWorking
+	case "idle", "notloaded", "completed":
+		return proto.AgentStateIdle
+	case "waiting", "attention", "needs_input":
+		return proto.AgentStateAttention
+	default:
+		return proto.AgentStateUnknown
+	}
+}
+
+func codexTitleMatches(paneTitle, threadName string) bool {
+	pt := strings.TrimSpace(paneTitle)
+	tn := strings.TrimSpace(threadName)
+	if pt == "" || tn == "" {
+		return false
+	}
+	if pt == tn {
+		return true
+	}
+	// Codex TUI sets terminal OSC title to "<thread name> | <workspace dir>".
+	return strings.HasPrefix(pt, tn+" | ")
+}
+
+func codexTitleCompatible(paneTitle string, titleLossy bool, threadName, threadCWD string) bool {
+	pt := strings.TrimSpace(paneTitle)
+	if pt == "" {
+		return true
+	}
+	lower := strings.ToLower(pt)
+	if lower == "codex" || strings.HasPrefix(lower, "codex ") || strings.HasPrefix(lower, "codex |") {
+		return true
+	}
+	if threadCWD != "" && pt == filepath.Base(threadCWD) {
+		return true
+	}
+	if threadName != "" {
+		if codexTitleMatches(pt, threadName) {
+			return true
+		}
+		if titleLossy && strings.HasPrefix(threadName, pt) {
+			return true
+		}
+		// Pane title explicitly names a different thread: refuse to bind.
+		return false
+	}
+	return true
+}
+
+type codexPaneCandidate struct {
+	cand    discoveryCandidate
+	fg      fullProcInfo
+	cwd     string
+	normCWD string
+}
+
+func matchCodexPanes(
+	env agentDiscoveryEnv,
+	panes []codexPaneCandidate,
+	threads []codexLoadedThread,
+	reservedThreadIDs map[string]bool,
+) map[string]discoveredAgent {
+	out := map[string]discoveredAgent{}
+	if len(panes) == 0 || len(threads) == 0 {
+		return out
+	}
+
+	usedPane := map[string]bool{}
+	usedThread := map[string]bool{}
+	for tid := range reservedThreadIDs {
+		usedThread[tid] = true
+	}
+
+	// Pass 1: exact (normalized full CWD, non-lossy pane title matching thread.Name) 1-to-1 bijection.
+	paneMatches := make(map[string][]int, len(panes))
+	threadMatches := make(map[int][]string, len(threads))
+	for _, p := range panes {
+		if p.normCWD == "" || p.cand.TitleLossy || strings.TrimSpace(p.cand.PaneTitle) == "" {
+			continue
+		}
+		for ti, th := range threads {
+			if usedThread[th.ID] || th.NormCWD == "" || th.Name == "" {
+				continue
+			}
+			if p.normCWD == th.NormCWD && codexTitleMatches(p.cand.PaneTitle, th.Name) {
+				paneMatches[p.cand.Key] = append(paneMatches[p.cand.Key], ti)
+				threadMatches[ti] = append(threadMatches[ti], p.cand.Key)
+			}
+		}
+	}
+	for _, p := range panes {
+		tIdxs := paneMatches[p.cand.Key]
+		if len(tIdxs) != 1 {
+			continue
+		}
+		ti := tIdxs[0]
+		if len(threadMatches[ti]) != 1 {
+			continue
+		}
+		if !confirmPaneAndProcAlive(env.procRoot, p.cand.PanePID, env.expectedUID, p.fg) {
+			continue
+		}
+		th := threads[ti]
+		out[p.cand.Key] = discoveredAgent{
+			Kind:          "codex",
+			ID:            th.ID,
+			State:         th.State,
+			LaunchCWD:     th.CWD,
+			Title:         th.Name,
+			ParentAgentID: th.ParentAgentID,
+			LineageKind:   th.LineageKind,
+			ReportedAt:    th.UpdatedAt,
+			Source:        proto.AgentWitnessSourceInferred,
+			PID:           p.fg.PID,
+			Start:         p.fg.StartTime,
+		}
+		usedPane[p.cand.Key] = true
+		usedThread[th.ID] = true
+	}
+
+	// Pass 2: unique remaining 1-to-1 normalized full CWD bijection with non-conflicting title.
+	panesByCWD := map[string][]codexPaneCandidate{}
+	for _, p := range panes {
+		if usedPane[p.cand.Key] || p.normCWD == "" {
+			continue
+		}
+		panesByCWD[p.normCWD] = append(panesByCWD[p.normCWD], p)
+	}
+	threadsByCWD := map[string][]codexLoadedThread{}
+	for _, th := range threads {
+		if usedThread[th.ID] || th.NormCWD == "" {
+			continue
+		}
+		threadsByCWD[th.NormCWD] = append(threadsByCWD[th.NormCWD], th)
+	}
+	for normCWD, pList := range panesByCWD {
+		tList := threadsByCWD[normCWD]
+		if len(pList) != 1 || len(tList) != 1 {
+			continue
+		}
+		p := pList[0]
+		th := tList[0]
+		if !codexTitleCompatible(p.cand.PaneTitle, p.cand.TitleLossy, th.Name, th.CWD) {
+			continue
+		}
+		if !confirmPaneAndProcAlive(env.procRoot, p.cand.PanePID, env.expectedUID, p.fg) {
+			continue
+		}
+		out[p.cand.Key] = discoveredAgent{
+			Kind:          "codex",
+			ID:            th.ID,
+			State:         th.State,
+			LaunchCWD:     th.CWD,
+			Title:         th.Name,
+			ParentAgentID: th.ParentAgentID,
+			LineageKind:   th.LineageKind,
+			ReportedAt:    th.UpdatedAt,
+			Source:        proto.AgentWitnessSourceInferred,
+			PID:           p.fg.PID,
+			Start:         p.fg.StartTime,
+		}
+	}
+	return out
+}
+
+// discoverBatchAgents lazily resolves foreground local witnesses across a
+// deduplicated set of physical panes in one broker inventory request.
+func discoverBatchAgents(ctx context.Context, env agentDiscoveryEnv, candidates []discoveryCandidate) map[string]discoveredAgent {
+	results := map[string]discoveredAgent{}
+	if len(candidates) == 0 || env.homeDir == "" {
+		return results
+	}
+	table, ok := scanUIDProcesses(ctx, env.procRoot, env.expectedUID)
+	if !ok {
+		return results
+	}
+
+	var codexPanes []codexPaneCandidate
+	reservedCodexThreads := map[string]bool{}
+	for _, cand := range candidates {
+		if cand.Kind == "codex" && cand.LiveMarker != nil {
+			if cand.LiveMarker.ID != "" {
+				reservedCodexThreads[cand.LiveMarker.ID] = true
+			}
+			continue
+		}
+		fg, fgOutcome := findUniqueForegroundAgentProc(table, cand.PanePID, cand.Kind, env.expectedUID)
+		if fgOutcome != discoveryMatched {
+			continue
+		}
+		switch cand.Kind {
+		case "antigravity":
+			if disc, outcome := resolveAntigravityProcess(ctx, env, cand.PanePID, fg, true); outcome == discoveryMatched {
+				results[cand.Key] = disc
+			}
+		case "claude":
+			if disc, outcome := resolveClaudeProcess(ctx, env, cand.PanePID, fg, cand.PaneID, true); outcome == discoveryMatched {
+				results[cand.Key] = disc
+			}
+		case "codex":
+			rawCWD := readRawProcCWD(env.procRoot, fg.PID)
+			codexPanes = append(codexPanes, codexPaneCandidate{
+				cand:    cand,
+				fg:      fg,
+				cwd:     readProcCWD(env.procRoot, fg.PID),
+				normCWD: evalCleanPath(rawCWD),
+			})
+		}
+	}
+
+	if len(codexPanes) > 0 && env.queryCodexDaemon != nil {
+		if threads, ok := env.queryCodexDaemon(ctx, env.homeDir, env.expectedUID); ok && len(threads) > 0 {
+			for k, disc := range matchCodexPanes(env, codexPanes, threads, reservedCodexThreads) {
+				results[k] = disc
+			}
+		}
+	}
+	return results
+}
+
+// discoverSinglePaneAgent resolves one pane for targeted agent_probe or guarded
+// snapshot reconciliation, returning a structured outcome distinguishing match,
+// definite absence, and inconclusive/unavailable evidence. Inferred multi-pane
+// Codex daemon heuristics are never executed without the full pane universe.
+func discoverSinglePaneAgent(ctx context.Context, env agentDiscoveryEnv, paneID string, panePID int, targetKind, paneTitle string, titleLossy bool) (discoveredAgent, discoveryOutcome) {
+	_ = paneTitle
+	_ = titleLossy
+	canon := proto.CanonicalAgentKind(targetKind)
+	switch canon {
+	case "antigravity", "claude":
+	case "codex":
+		// Bijection matching requires the complete multi-pane universe; refuse
+		// single-pane inference and treat evidence as unavailable instead.
+		return discoveredAgent{}, discoveryUnavailable
+	default:
+		return discoveredAgent{}, discoveryNotPresent
+	}
+	table, ok := scanUIDProcesses(ctx, env.procRoot, env.expectedUID)
+	if !ok {
+		return discoveredAgent{}, discoveryUnavailable
+	}
+	fg, fgOutcome := findUniqueForegroundAgentProc(table, panePID, canon, env.expectedUID)
+	if fgOutcome != discoveryMatched {
+		return discoveredAgent{}, fgOutcome
+	}
+	if canon == "antigravity" {
+		return resolveAntigravityProcess(ctx, env, panePID, fg, true)
+	}
+	return resolveClaudeProcess(ctx, env, panePID, fg, paneID, true)
+}
+
+// reconcileHookedAgentPane verifies a corroborated live Claude or Antigravity
+// hook process against the pane's current process tree in a single /proc scan:
+//   - Ambiguous foreground same-provider processes (matchCount > 1) -> discoveryUnavailable.
+//   - A different foreground same-provider process (fg != hookPID/hookStart) -> discoveryUnavailable
+//     (regardless of whether the nested process has metadata), so a stale background
+//     hook can never expose a nested foreground session's output.
+//   - The hooked process itself in foreground -> resolve its live metadata.
+//   - Zero foreground same-provider processes (e.g., agent yielded foreground to a
+//     child shell tool) -> reconcile the hooked process directly if it is a real
+//     matching provider binary.
+func reconcileHookedAgentPane(
+	ctx context.Context,
+	env agentDiscoveryEnv,
+	paneID string,
+	panePID int,
+	targetKind string,
+	hookPID int,
+	hookStart uint64,
+) (discoveredAgent, discoveryOutcome) {
+	if hookPID <= 0 || hookStart == 0 {
+		return discoveredAgent{}, discoveryUnavailable
+	}
+	canon := proto.CanonicalAgentKind(targetKind)
+	if canon != "antigravity" && canon != "claude" {
+		return discoveredAgent{}, discoveryNotPresent
+	}
+	table, ok := scanUIDProcesses(ctx, env.procRoot, env.expectedUID)
+	if !ok {
+		return discoveredAgent{}, discoveryUnavailable
+	}
+	fg, fgOutcome := findUniqueForegroundAgentProc(table, panePID, canon, env.expectedUID)
+	switch fgOutcome {
+	case discoveryUnavailable:
+		return discoveredAgent{}, discoveryUnavailable
+	case discoveryMatched:
+		if fg.PID != hookPID || fg.StartTime != hookStart {
+			return discoveredAgent{}, discoveryUnavailable
+		}
+		if canon == "antigravity" {
+			return resolveAntigravityProcess(ctx, env, panePID, fg, true)
+		}
+		return resolveClaudeProcess(ctx, env, panePID, fg, paneID, true)
+	}
+	// No foreground process of canon found; reconcile the hooked process directly
+	// if it is still alive and is actually a matching provider process.
+	hp, ok := table[hookPID]
+	if !ok || isDeadProcState(hp.State) || hp.UID != env.expectedUID || hp.StartTime != hookStart {
+		return discoveredAgent{}, discoveryNotPresent
+	}
+	if detectAgentKindFromCommand(hp.Comm) != canon {
+		return discoveredAgent{}, discoveryNotPresent
+	}
+	if canon == "antigravity" {
+		return resolveAntigravityProcess(ctx, env, panePID, hp, false)
+	}
+	return resolveClaudeProcess(ctx, env, panePID, hp, paneID, false)
+}

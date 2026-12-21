@@ -141,7 +141,7 @@ func TestAgentRegistryLifecycleABATerminalHopAndZeroIdleWrites(t *testing.T) {
 	aliasVal := "Registry Architect"
 	descVal := "Builds durable agent history"
 	rev1 := uint64(1)
-	annotated, err := store.annotate(sumA.Handle, &rev1, nil, &aliasVal, &descVal)
+	annotated, err := store.annotate(sumA.Handle, &rev1, nil, &aliasVal, &descVal, nil, nil)
 	if err != nil {
 		t.Fatalf("annotate A: %v", err)
 	}
@@ -180,7 +180,7 @@ func TestAgentRegistryLifecycleABATerminalHopAndZeroIdleWrites(t *testing.T) {
 	}
 	// Stale revision conflict returns current record cleanly.
 	otherAlias := "Stale edit"
-	conflictRec, err := store.annotate(sumA.Handle, &rev1, nil, &otherAlias, nil)
+	conflictRec, err := store.annotate(sumA.Handle, &rev1, nil, &otherAlias, nil, nil, nil)
 	if err != errAgentRegistryConflict || conflictRec.Revision != 2 || conflictRec.Alias != aliasVal {
 		t.Fatalf("expected conflict with latest record, got err=%v rec=%+v", err, conflictRec)
 	}
@@ -1290,12 +1290,12 @@ func TestAgentRegistryCachedLiveLookupOnRefreshZero(t *testing.T) {
 	if err != nil || !found || rec.Status != "ended" {
 		t.Fatalf("expected ended record, got found=%v err=%v status=%s", found, err, rec.Status)
 	}
-	view := projectAgentRecord(rec, false, true, liveSessionLookupResult{aliveByAuth: cachedLocal, nameByAuth: cachedNames}, map[string][]AgentWorkspaceRef{})
+	view := projectAgentRecord(rec, false, true, liveSessionLookupResult{aliveByAuth: cachedLocal, nameByAuth: cachedNames}, map[string][]AgentWorkspaceRef{}, nil)
 	if len(view.Terminals) != 1 || !view.Terminals[0].Alive || view.Terminals[0].DraftScope != authorityDraftScopeString(authOrig) {
 		t.Fatalf("expected past agent terminal alive=true with incarnation draft_scope via cached lookup, got %+v", view.Terminals)
 	}
 	// Descriptor projection (includeDraftScope=false) MUST NEVER leak draft_scope.
-	descView := projectAgentRecord(rec, false, false, liveSessionLookupResult{aliveByAuth: cachedLocal, nameByAuth: cachedNames}, map[string][]AgentWorkspaceRef{})
+	descView := projectAgentRecord(rec, false, false, liveSessionLookupResult{aliveByAuth: cachedLocal, nameByAuth: cachedNames}, map[string][]AgentWorkspaceRef{}, nil)
 	if descView.Terminals[0].DraftScope != "" {
 		t.Fatalf("non-browser projection must omit draft_scope, got %q", descView.Terminals[0].DraftScope)
 	}
@@ -1318,7 +1318,7 @@ func TestAgentRegistryCachedLiveLookupOnRefreshZero(t *testing.T) {
 		t.Fatalf("observe rename+reuse: %v", err)
 	}
 	cachedRenamed, renamedNames := store.cachedLiveAuths("local", map[string]bool{"local": true})
-	viewRenamed := projectAgentRecord(rec, false, true, liveSessionLookupResult{aliveByAuth: cachedRenamed, nameByAuth: renamedNames}, map[string][]AgentWorkspaceRef{})
+	viewRenamed := projectAgentRecord(rec, false, true, liveSessionLookupResult{aliveByAuth: cachedRenamed, nameByAuth: renamedNames}, map[string][]AgentWorkspaceRef{}, nil)
 	if len(viewRenamed.Terminals) != 1 || !viewRenamed.Terminals[0].Alive || viewRenamed.Terminals[0].Name != "term-renamed" || viewRenamed.Terminals[0].DraftScope != authorityDraftScopeString(authOrig) {
 		t.Fatalf("rename+reuse must project current name term-renamed and original $10 draft_scope: %+v", viewRenamed.Terminals)
 	}
@@ -1347,7 +1347,7 @@ func TestAgentRegistryCachedLiveLookupOnRefreshZero(t *testing.T) {
 	if !cachedAfterRecreate[authorityKey(authRecreated)] || afterNames[authorityKey(authRecreated)] != "term-live" {
 		t.Fatalf("recreated incarnation $11 should be cached alive")
 	}
-	viewAfter := projectAgentRecord(rec, false, true, liveSessionLookupResult{aliveByAuth: cachedAfterRecreate, nameByAuth: afterNames}, map[string][]AgentWorkspaceRef{})
+	viewAfter := projectAgentRecord(rec, false, true, liveSessionLookupResult{aliveByAuth: cachedAfterRecreate, nameByAuth: afterNames}, map[string][]AgentWorkspaceRef{}, nil)
 	if len(viewAfter.Terminals) != 1 || viewAfter.Terminals[0].Alive || viewAfter.Terminals[0].DraftScope != "" {
 		t.Fatalf("recreated same-name terminal must NOT make ended agent terminal alive=true: %+v", viewAfter.Terminals)
 	}
@@ -1383,7 +1383,7 @@ func TestAgentRegistryCachedLiveLookupOnRefreshZero(t *testing.T) {
 		aliveByAuth: map[string]bool{authorityKey(authOlder): true},
 		nameByAuth:  map[string]string{authorityKey(authOlder): "closed-name"},
 	}
-	multiView := projectAgentRecord(multiVisitRec, false, true, liveRenameCollision, map[string][]AgentWorkspaceRef{})
+	multiView := projectAgentRecord(multiVisitRec, false, true, liveRenameCollision, map[string][]AgentWorkspaceRef{}, nil)
 	if len(multiView.Terminals) != 2 {
 		t.Fatalf("distinct incarnations sharing a renamed terminal name must not merge: %+v", multiView.Terminals)
 	}
@@ -1420,7 +1420,7 @@ func TestAgentRegistryCachedLiveLookupOnRefreshZero(t *testing.T) {
 		},
 	}
 	for iter := 0; iter < 100; iter++ {
-		v := projectAgentRecord(sameSecRec, false, true, liveRenameCollision, map[string][]AgentWorkspaceRef{})
+		v := projectAgentRecord(sameSecRec, false, true, liveRenameCollision, map[string][]AgentWorkspaceRef{}, nil)
 		if len(v.Terminals) != 2 || v.Terminals[0].Alive || !v.Terminals[1].Alive {
 			t.Fatalf("iter %d: same-second projection selected wrong terminal order: %+v", iter, v.Terminals)
 		}
@@ -1448,7 +1448,7 @@ func TestAgentRegistryCachedLiveLookupOnRefreshZero(t *testing.T) {
 		aliveByAuth: map[string]bool{authorityKey(authOlder): true},
 		nameByAuth:  map[string]string{authorityKey(authOlder): "shared-name"},
 		allComplete: true,
-	}, map[string][]AgentWorkspaceRef{}, tNewerEnd, false)
+	}, map[string][]AgentWorkspaceRef{}, nil, tNewerEnd, false)
 	if len(graceDesc.CurrentTerminals) != 0 {
 		t.Fatalf("closed older live incarnation sharing a renamed name must not appear in current_terminals: %+v", graceDesc.CurrentTerminals)
 	}
@@ -1485,11 +1485,687 @@ func TestAgentRegistryCachedLiveLookupOnRefreshZero(t *testing.T) {
 		aliveByAuth: map[string]bool{authorityKey(authOpenOld): true},
 		nameByAuth:  map[string]string{authorityKey(authOpenOld): "live-old"},
 		allComplete: true,
-	}, map[string][]AgentWorkspaceRef{}, sameSecBase.Add(10*time.Second), false)
+	}, map[string][]AgentWorkspaceRef{}, nil, sameSecBase.Add(10*time.Second), false)
 	if len(manyDesc.Terminals) != 8 {
 		t.Fatalf("expected summary terminals capped at 8, got %d", len(manyDesc.Terminals))
 	}
 	if len(manyDesc.CurrentTerminals) != 1 || manyDesc.CurrentTerminals[0].Name != "live-old" || !manyDesc.CurrentTerminals[0].Alive {
 		t.Fatalf("open live terminal behind 9 newer closed terminals must still appear in current_terminals: %+v", manyDesc.CurrentTerminals)
+	}
+}
+
+func TestAgentRegistryWitnessUpgradeDeadPIDLineageAndReadEligible(t *testing.T) {
+	store, path, now := newTestAgentRegistryStore(t)
+	uid := uint32(os.Getuid())
+	authA := testRegistryAuthority("local", "default", "$100", 1700001000)
+	authB := testRegistryAuthority("local", "default", "$101", 1700001001)
+	authC := testRegistryAuthority("local", "default", "$102", 1700001002)
+	var fetchSeq uint64
+	nextFetch := func() realmFetch {
+		fetchSeq += 2
+		return realmFetch{started: fetchSeq - 1, ended: fetchSeq}
+	}
+
+	// 1. Observe process-discovered Antigravity agent (PID 500, Start 9001, ReadEligible=false per security invariant).
+	sums1, _, _, err := store.observeRealm(agentRealmObservation{
+		Realm:           "local",
+		BrokerUID:       uid,
+		Fetch:           nextFetch(),
+		CompleteServers: map[string]bool{"default": true},
+		Sessions: []agentObservedSession{{
+			Server:    "default",
+			Terminal:  "pane-a",
+			Authority: authA,
+			Agent: &proto.AgentOccupant{
+				Kind:       "antigravity",
+				ID:         "conv-root-001",
+				State:      proto.AgentStateWorking,
+				Presence:   proto.AgentPresenceReported,
+				LaunchCWD:  "/srv/app",
+				ReportedAt: now.Unix(),
+			},
+			Witness: &proto.AgentWitness{
+				PaneID:       "%1",
+				Evidence:     proto.AgentWitnessCorroborated,
+				Source:       proto.AgentWitnessSourceProcess,
+				ProcessPID:   500,
+				ProcessStart: 9001,
+				ReadEligible: false,
+			},
+		}},
+	})
+	if err != nil {
+		t.Fatalf("observe process witness: %v", err)
+	}
+	parentHandle := sums1[agentSummaryKey(authA, "antigravity", "conv-root-001")].Handle
+	recA, ok, err := store.get(parentHandle)
+	if err != nil || !ok {
+		t.Fatalf("expected parent handle in store: ok=%v err=%v", ok, err)
+	}
+	if recA.VisitCount != 1 {
+		t.Fatalf("expected initial visit_count=1, got %d", recA.VisitCount)
+	}
+
+	// 2. Upgrade in-place from process witness to hook witness on same (PID, Start): MUST NOT create a second visit!
+	*now = now.Add(5 * time.Second)
+	if _, _, _, err := store.observeRealm(agentRealmObservation{
+		Realm:           "local",
+		BrokerUID:       uid,
+		Fetch:           nextFetch(),
+		CompleteServers: map[string]bool{"default": true},
+		Sessions: []agentObservedSession{{
+			Server:    "default",
+			Terminal:  "pane-a",
+			Authority: authA,
+			Agent: &proto.AgentOccupant{
+				Kind:       "antigravity",
+				ID:         "conv-root-001",
+				State:      proto.AgentStateIdle,
+				Presence:   proto.AgentPresenceReported,
+				LaunchCWD:  "/srv/app",
+				ReportedAt: now.Unix(),
+			},
+			Witness: &proto.AgentWitness{
+				PaneID:       "%1",
+				MarkerGen:    "gen-hook-1",
+				Evidence:     proto.AgentWitnessCorroborated,
+				Source:       proto.AgentWitnessSourceHook,
+				ProcessPID:   500,
+				ProcessStart: 9001,
+				ReadEligible: true,
+			},
+		}},
+	}); err != nil {
+		t.Fatalf("observe hook upgrade: %v", err)
+	}
+	recA, _, _ = store.get(parentHandle)
+	if recA.VisitCount != 1 {
+		t.Fatalf("process->hook upgrade on same (PID,Start) must not increment visit_count, got %d", recA.VisitCount)
+	}
+
+	// 3. Observe inferred child forked from conv-root-001 (same provider) with ReadEligible=false!
+	*now = now.Add(5 * time.Second)
+	sums3, _, _, err := store.observeRealm(agentRealmObservation{
+		Realm:           "local",
+		BrokerUID:       uid,
+		Fetch:           nextFetch(),
+		CompleteServers: map[string]bool{"default": true},
+		Sessions: []agentObservedSession{
+			{
+				Server:    "default",
+				Terminal:  "pane-a",
+				Authority: authA,
+				Agent: &proto.AgentOccupant{
+					Kind:       "antigravity",
+					ID:         "conv-root-001",
+					State:      proto.AgentStateIdle,
+					Presence:   proto.AgentPresenceReported,
+					ReportedAt: now.Unix(),
+				},
+				Witness: &proto.AgentWitness{
+					PaneID:       "%1",
+					MarkerGen:    "gen-hook-1",
+					Evidence:     proto.AgentWitnessCorroborated,
+					Source:       proto.AgentWitnessSourceHook,
+					ProcessPID:   500,
+					ProcessStart: 9001,
+					ReadEligible: true,
+				},
+			},
+			{
+				Server:    "default",
+				Terminal:  "pane-b",
+				Authority: authB,
+				Agent: &proto.AgentOccupant{
+					Kind:          "antigravity",
+					ID:            "conv-child-002",
+					State:         proto.AgentStateAttention,
+					Presence:      proto.AgentPresenceReported,
+					ParentAgentID: "conv-root-001",
+					LineageKind:   proto.AgentLineageFork,
+					ReportedAt:    now.Unix(),
+				},
+				Witness: &proto.AgentWitness{
+					PaneID:       "%2",
+					Evidence:     proto.AgentWitnessCorroborated,
+					Source:       proto.AgentWitnessSourceInferred,
+					ProcessPID:   600,
+					ProcessStart: 9002,
+					ReadEligible: false,
+				},
+			},
+			{
+				Server:    "default",
+				Terminal:  "pane-c",
+				Authority: authC,
+				Agent: &proto.AgentOccupant{
+					Kind:       "claude",
+					ID:         "conv-solo-003",
+					State:      proto.AgentStateIdle,
+					Presence:   proto.AgentPresenceReported,
+					ReportedAt: now.Unix(),
+				},
+				Witness: &proto.AgentWitness{
+					PaneID:       "%3",
+					MarkerGen:    "gen-solo",
+					Evidence:     proto.AgentWitnessCorroborated,
+					Source:       proto.AgentWitnessSourceHook,
+					ProcessPID:   700,
+					ProcessStart: 9003,
+					ReadEligible: true,
+				},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("observe child + solo: %v", err)
+	}
+	childHandle := sums3[agentSummaryKey(authB, "antigravity", "conv-child-002")].Handle
+	recB, ok, err := store.get(childHandle)
+	if err != nil || !ok {
+		t.Fatalf("expected child handle in store: ok=%v err=%v", ok, err)
+	}
+	lmap := store.lineageMap()
+	linB := lmap[childHandle]
+	if linB.ParentHandle != parentHandle || linB.Kind != proto.AgentLineageFork || linB.Source != "auto" {
+		t.Fatalf("expected auto lineage link to %s, got %+v", parentHandle, linB)
+	}
+	// ReadEligible=false must omit commands.read in projection + ref descriptor!
+	viewB := projectAgentRecord(recB, false, false, liveSessionLookupResult{
+		aliveByAuth: map[string]bool{authorityKey(authB): true},
+		allComplete: true,
+	}, map[string][]AgentWorkspaceRef{}, lmap)
+	if viewB.Commands.Read != "" {
+		t.Fatalf("ReadEligible=false agent must not advertise commands.read, got %q", viewB.Commands.Read)
+	}
+	descB := buildAgentRefDescriptor(recB, liveSessionLookupResult{
+		aliveByAuth: map[string]bool{authorityKey(authB): true},
+		allComplete: true,
+	}, map[string][]AgentWorkspaceRef{}, nil, *now, false)
+	if descB.Commands.Read != "" {
+		t.Fatalf("ReadEligible=false descriptor must omit commands.read, got %+v", descB.Commands)
+	}
+
+	// 4. Lineage list filter returns both parent and child, counts standalone accurately.
+	lineageItems, _, _, lineageCounts, err := store.list(agentRegistryFilter{Status: "all", LineageOnly: true, Limit: 500})
+	if err != nil {
+		t.Fatalf("list lineage: %v", err)
+	}
+	if len(lineageItems) != 2 || lineageCounts.Standalone != 1 {
+		t.Fatalf("expected 2 lineage items and 1 standalone, got items=%d standalone=%d", len(lineageItems), lineageCounts.Standalone)
+	}
+
+	// 5. Cycle detection: linking parent -> child must fail validation!
+	revA := recA.Revision
+	if _, err := store.annotate(parentHandle, &revA, nil, nil, nil, &childHandle, nil); err == nil {
+		t.Fatal("expected cycle rejection when linking parent to its own child")
+	}
+
+	// 6. Manual unlink sets LineageUnlinked so subsequent auto observation does NOT re-link!
+	emptyParent := ""
+	recB, _, _ = store.get(childHandle)
+	revB := recB.Revision
+	unlinked, err := store.annotate(childHandle, &revB, nil, nil, nil, &emptyParent, nil)
+	if err != nil {
+		t.Fatalf("manual unlink failed: %v", err)
+	}
+	if unlinked.ManualParentHandle != "" || !unlinked.LineageUnlinked {
+		t.Fatalf("expected LineageUnlinked=true and empty ManualParentHandle, got %+v", unlinked)
+	}
+	*now = now.Add(2 * time.Second)
+	_, _, _, _ = store.observeRealm(agentRealmObservation{
+		Realm:           "local",
+		BrokerUID:       uid,
+		Fetch:           nextFetch(),
+		CompleteServers: map[string]bool{"default": true},
+		Sessions: []agentObservedSession{{
+			Server:    "default",
+			Terminal:  "pane-b",
+			Authority: authB,
+			Agent: &proto.AgentOccupant{
+				Kind:          "antigravity",
+				ID:            "conv-child-002",
+				State:         proto.AgentStateIdle,
+				Presence:      proto.AgentPresenceReported,
+				ParentAgentID: "conv-root-001",
+				LineageKind:   proto.AgentLineageFork,
+				ReportedAt:    now.Unix(),
+			},
+			Witness: &proto.AgentWitness{
+				PaneID:       "%2",
+				Evidence:     proto.AgentWitnessCorroborated,
+				Source:       proto.AgentWitnessSourceInferred,
+				ProcessPID:   600,
+				ProcessStart: 9002,
+				ReadEligible: false,
+			},
+		}},
+	})
+	if linAfterUnlink := store.lineageMap()[childHandle]; linAfterUnlink.ParentHandle != "" {
+		t.Fatalf("auto witness must not override explicit manual unlink, got %+v", linAfterUnlink)
+	}
+
+	// 7. Re-link manually, then verify confirmed DeadPID closes visit immediately (zero grace wait!).
+	recB, _, _ = store.get(childHandle)
+	revB = recB.Revision
+	if _, err := store.annotate(childHandle, &revB, nil, nil, nil, &parentHandle, nil); err != nil {
+		t.Fatalf("manual re-link failed: %v", err)
+	}
+	*now = now.Add(1 * time.Second) // Only 1s elapsed (< 12s grace), yet DeadPID matches!
+	_, _, _, _ = store.observeRealm(agentRealmObservation{
+		Realm:           "local",
+		BrokerUID:       uid,
+		Fetch:           nextFetch(),
+		CompleteServers: map[string]bool{"default": true},
+		Sessions: []agentObservedSession{{
+			Server:    "default",
+			Terminal:  "pane-b",
+			Authority: authB,
+			Witness: &proto.AgentWitness{
+				PaneID:    "%2",
+				Evidence:  proto.AgentWitnessAbsent,
+				DeadPID:   600,
+				DeadStart: 9002,
+			},
+		}},
+	})
+	recB, _, _ = store.get(childHandle)
+	if recB.Status != "ended" || len(recB.Visits) == 0 || recB.Visits[len(recB.Visits)-1].EndReason != "exited" {
+		t.Fatalf("confirmed dead PID must immediately end visit with end_reason=exited, got status=%q visits=%+v", recB.Status, recB.Visits)
+	}
+
+	// 8. Deleting parent cleans up child's dangling ManualParentHandle while preserving ParentAgentID.
+	*now = now.Add(30 * time.Second)
+	_, _, _, _ = store.observeRealm(agentRealmObservation{
+		Realm:           "local",
+		BrokerUID:       uid,
+		Fetch:           nextFetch(),
+		CompleteServers: map[string]bool{"default": true},
+		Sessions:        []agentObservedSession{},
+	})
+	recA, _, _ = store.get(parentHandle)
+	revA = recA.Revision
+	if err := store.deletePast(parentHandle, &revA, nil); err != nil {
+		t.Fatalf("delete past parent failed: %v", err)
+	}
+	recB, _, _ = store.get(childHandle)
+	if recB.ManualParentHandle != "" || recB.ParentAgentID != "conv-root-001" {
+		t.Fatalf("expected child ManualParentHandle cleared and ParentAgentID preserved on parent delete, got manualParent=%q parentAgentID=%q", recB.ManualParentHandle, recB.ParentAgentID)
+	}
+
+	// 9. Verify persisted schema v2 reloads cleanly AND legacy schema v1 migrates cleanly on load.
+	aliasPath := filepath.Join(filepath.Dir(path), "aliases.json")
+	reloaded, err := openAgentRegistryStore(aliasPath)
+	if err != nil {
+		t.Fatalf("reload v2 store: %v", err)
+	}
+	t.Cleanup(func() { reloaded.close() })
+	if _, ok, err := reloaded.get(childHandle); err != nil || !ok {
+		t.Fatalf("expected child record after v2 reload: ok=%v err=%v", ok, err)
+	}
+	rawV2, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read v2 file: %v", err)
+	}
+	v1Raw := strings.Replace(string(rawV2), `"version": 2`, `"version": 1`, 1)
+	v1Raw = strings.Replace(v1Raw, `"version":2`, `"version":1`, 1)
+	if err := os.WriteFile(path, []byte(v1Raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	migrated, err := openAgentRegistryStore(aliasPath)
+	if err != nil {
+		t.Fatalf("migrate v1 store: %v", err)
+	}
+	t.Cleanup(func() { migrated.close() })
+	if rec, ok, err := migrated.get(childHandle); err != nil || !ok || rec.AgentID != "conv-child-002" {
+		t.Fatalf("v1 -> v2 migration failed: ok=%v err=%v rec=%+v", ok, err, rec)
+	}
+
+	// 10. P2-2 regression: 33-node automatic lineage cycle fails closed (zero cyclic edges survive!).
+	cycStore, _, cycNow := newTestAgentRegistryStore(t)
+	var cycSessions []agentObservedSession
+	for i := 0; i < 33; i++ {
+		id := fmt.Sprintf("cyc-%02d", i)
+		parentID := fmt.Sprintf("cyc-%02d", (i+1)%33)
+		cycSessions = append(cycSessions, agentObservedSession{
+			Server:    "default",
+			Terminal:  fmt.Sprintf("t-%02d", i),
+			Authority: testRegistryAuthority("local", "default", fmt.Sprintf("$%d", 200+i), int64(1700002000+i)),
+			Agent: &proto.AgentOccupant{
+				Kind:          "codex",
+				ID:            id,
+				State:         proto.AgentStateIdle,
+				Presence:      proto.AgentPresenceReported,
+				ParentAgentID: parentID,
+				LineageKind:   proto.AgentLineageFork,
+				ReportedAt:    cycNow.Unix(),
+			},
+			Witness: &proto.AgentWitness{
+				PaneID:       fmt.Sprintf("%%%d", 10+i),
+				Evidence:     proto.AgentWitnessCorroborated,
+				Source:       proto.AgentWitnessSourceInferred,
+				ProcessPID:   1000 + i,
+				ProcessStart: uint64(5000 + i),
+				ReadEligible: false,
+			},
+		})
+	}
+	if _, _, _, err := cycStore.observeRealm(agentRealmObservation{
+		Realm:           "local",
+		BrokerUID:       uid,
+		Fetch:           realmFetch{started: 1, ended: 2},
+		CompleteServers: map[string]bool{"default": true},
+		Sessions:        cycSessions,
+	}); err != nil {
+		t.Fatalf("observe 33-cycle: %v", err)
+	}
+	for h, ln := range cycStore.lineageMap() {
+		if ln.ParentHandle != "" {
+			t.Fatalf("33-node automatic lineage cycle survived on %s -> %s", h, ln.ParentHandle)
+		}
+	}
+
+	// 11. P2-9 regression: bindAgentOccupant must strip broker-supplied Lineage projection!
+	bound := bindAgentOccupant(&proto.AgentOccupant{
+		Kind:     "codex",
+		ID:       "id-1",
+		Presence: proto.AgentPresenceReported,
+		Lineage:  &proto.AgentOccupantLineage{ParentHandle: "ag_abcaaaab", Kind: proto.AgentLineageFork},
+	})
+	if bound == nil || bound.Lineage != nil {
+		t.Fatalf("bindAgentOccupant must clear broker-supplied Lineage, got %+v", bound)
+	}
+}
+
+func TestUnavailableBackgroundProbeScopedPerHandleAndAuthority(t *testing.T) {
+	dir, err := os.MkdirTemp("/tmp", "ptfd-probe-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+
+	uid := uint32(os.Getuid())
+	authA := testRegistryAuthority("main", "default", "$1", 1700001001)
+	authA.UID = uid
+	authB := testRegistryAuthority("main", "default", "$2", 1700001002)
+	authB.UID = uid
+	authPastCC := testRegistryAuthority("main", "default", "$3", 1700001003)
+	authPastCC.UID = uid
+	authPastCX := testRegistryAuthority("main", "default", "$4", 1700001004)
+	authPastCX.UID = uid
+
+	brokerSock := filepath.Join(dir, "broker.sock")
+	ln, err := net.Listen("unix", brokerSock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+
+	// Minimal mock broker: inventory reports live hook-backed Claude on $1/%1 and
+	// an active non-agent pane on $2 (leaving Codex on background pane %2 unresolved).
+	// agent_probe for $2/%2 returns AgentWitnessUnavailable (as single-pane Codex probes do).
+	// agent_snapshot for $1/%1 succeeds with "claude snapshot ok".
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				for {
+					frame, err := proto.ReadFrame(conn)
+					if err != nil || frame.Type != proto.FrameControl {
+						return
+					}
+					ctrl, err := proto.DecodeControl(frame.Payload)
+					if err != nil {
+						return
+					}
+					switch ctrl.Type {
+					case "hello":
+						_ = writeControl(conn, proto.Control{
+							Type: "hello_ok",
+							V:    1,
+							Capabilities: []string{
+								proto.BrokerCapabilityAgentWitness,
+								proto.BrokerCapabilityAgentWitnessV2,
+								proto.BrokerCapabilityAgentSnapshot,
+							},
+						})
+					case "inventory":
+						_ = writeControl(conn, proto.Control{
+							Type: "inventory_ok",
+							Servers: []proto.ServerInventory{{
+								Label:  "default",
+								Status: "ok",
+								Sessions: []proto.Session{
+									{
+										Authority: authA,
+										Name:      "pane-claude",
+										Agent: &proto.AgentOccupant{
+											Kind:     "claude",
+											ID:       "claude-live-1",
+											State:    proto.AgentStateIdle,
+											Presence: proto.AgentPresenceReported,
+										},
+										AgentWitness: &proto.AgentWitness{
+											PaneID:       "%1",
+											MarkerGen:    "gen-claude-1",
+											Evidence:     proto.AgentWitnessCorroborated,
+											Source:       proto.AgentWitnessSourceHook,
+											ProcessPID:   501,
+											ProcessStart: 9001,
+											ReadEligible: true,
+										},
+									},
+									{
+										Authority: authB,
+										Name:      "pane-codex-bg",
+										AgentWitness: &proto.AgentWitness{
+											PaneID:   "%99",
+											Evidence: proto.AgentWitnessAbsent,
+										},
+									},
+								},
+							}},
+						})
+					case proto.ControlAgentProbe:
+						_ = writeControl(conn, proto.Control{
+							Type: proto.ControlAgentProbeOK,
+							Mode: proto.AgentWitnessUnavailable,
+						})
+					case proto.ControlAgentSnapshot:
+						if ctrl.Pane == "%1" && ctrl.AgentID == "claude-live-1" && ctrl.AgentGen == "gen-claude-1" {
+							rows := 1
+							_ = writeControl(conn, proto.Control{
+								Type:        "snapshot_ok",
+								Width:       80,
+								Height:      24,
+								Pane:        "%1",
+								FrozenAt:    time.Now().UnixMilli(),
+								Depth:       ctrl.Depth,
+								HistoryRows: &rows,
+							})
+							_ = proto.WriteFrame(conn, proto.FrameData, []byte("claude snapshot ok\n"))
+							_ = writeControl(conn, proto.Control{Type: "snapshot_end"})
+						} else {
+							_ = writeControl(conn, proto.Control{Type: "error", Code: "evidence_incomplete"})
+						}
+					default:
+						return
+					}
+				}
+			}(c)
+		}
+	}()
+
+	stateDir := filepath.Join(dir, "state")
+	_ = os.Mkdir(stateDir, 0o700)
+	staticDir := filepath.Join(dir, "static")
+	_ = os.Mkdir(staticDir, 0o700)
+	cfg := config.Front{
+		Ingress: config.Ingress{
+			SocketPath:        filepath.Join(dir, "front.sock"),
+			PeerUID:           uid,
+			PeerUIDConfigured: true,
+			CanonicalHost:     "127.0.0.1:8443",
+			OperatorLogin:     "operator@example.com",
+			MaxConnections:    16,
+		},
+		Realms: []config.Realm{
+			{Name: "main", DisplayName: "Main", Socket: brokerSock, BrokerUID: uid, BrokerUIDConfigured: true},
+		},
+		AliasStorePath:   filepath.Join(stateDir, "aliases.json"),
+		HandleTTLSeconds: 120,
+		HandleCapacity:   64,
+	}
+	srv := newServer(cfg, staticDir, cfg.Ingress.CanonicalHost)
+	t.Cleanup(func() { srv.agentRegistry.close() })
+
+	// Seed live Claude A, background inferred Codex B (%2 on $2), and two past records.
+	baseNow := time.Now().UTC().Add(-2 * time.Minute)
+	srv.agentRegistry.now = func() time.Time { return baseNow }
+	sums, _, _, err := srv.agentRegistry.observeRealm(agentRealmObservation{
+		Realm:           "main",
+		BrokerUID:       uid,
+		Fetch:           realmFetch{started: 1, ended: 2},
+		CompleteServers: map[string]bool{"default": true},
+		Sessions: []agentObservedSession{
+			{
+				Server:    "default",
+				Terminal:  "pane-claude",
+				Authority: authA,
+				Agent:     &proto.AgentOccupant{Kind: "claude", ID: "claude-live-1", State: proto.AgentStateIdle, Presence: proto.AgentPresenceReported},
+				Witness:   &proto.AgentWitness{PaneID: "%1", MarkerGen: "gen-claude-1", Evidence: proto.AgentWitnessCorroborated, Source: proto.AgentWitnessSourceHook, ProcessPID: 501, ProcessStart: 9001, ReadEligible: true},
+			},
+			{
+				Server:    "default",
+				Terminal:  "pane-codex-bg",
+				Authority: authB,
+				Agent:     &proto.AgentOccupant{Kind: "codex", ID: "codex-bg-1", State: proto.AgentStateIdle, Presence: proto.AgentPresenceReported},
+				Witness:   &proto.AgentWitness{PaneID: "%2", MarkerGen: "proc-601-9002", Evidence: proto.AgentWitnessCorroborated, Source: proto.AgentWitnessSourceInferred, ProcessPID: 601, ProcessStart: 9002, ReadEligible: false},
+			},
+			{
+				Server:    "default",
+				Terminal:  "past-cc",
+				Authority: authPastCC,
+				Agent:     &proto.AgentOccupant{Kind: "claude", ID: "claude-past-1", State: proto.AgentStateIdle, Presence: proto.AgentPresenceReported},
+				Witness:   &proto.AgentWitness{PaneID: "%3", MarkerGen: "gen-past-cc", Evidence: proto.AgentWitnessCorroborated, Source: proto.AgentWitnessSourceHook, ProcessPID: 701, ProcessStart: 9003, ReadEligible: true},
+			},
+			{
+				Server:    "default",
+				Terminal:  "past-cx",
+				Authority: authPastCX,
+				Agent:     &proto.AgentOccupant{Kind: "codex", ID: "codex-past-1", State: proto.AgentStateIdle, Presence: proto.AgentPresenceReported},
+				Witness:   &proto.AgentWitness{PaneID: "%4", MarkerGen: "proc-801-9004", Evidence: proto.AgentWitnessCorroborated, Source: proto.AgentWitnessSourceInferred, ProcessPID: 801, ProcessStart: 9004, ReadEligible: false},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("seed registry: %v", err)
+	}
+	handleA := sums[agentSummaryKey(authA, "claude", "claude-live-1")].Handle
+	handleB := sums[agentSummaryKey(authB, "codex", "codex-bg-1")].Handle
+	handlePastCC := sums[agentSummaryKey(authPastCC, "claude", "claude-past-1")].Handle
+	handlePastCX := sums[agentSummaryKey(authPastCX, "codex", "codex-past-1")].Handle
+
+	// End past-cc and past-cx by omitting their sessions after grace elapses.
+	srv.agentRegistry.now = func() time.Time { return baseNow.Add(1 * time.Minute) }
+	_, _, _, err = srv.agentRegistry.observeRealm(agentRealmObservation{
+		Realm:           "main",
+		BrokerUID:       uid,
+		Fetch:           realmFetch{started: 3, ended: 4},
+		CompleteServers: map[string]bool{"default": true},
+		Sessions: []agentObservedSession{
+			{
+				Server:    "default",
+				Terminal:  "pane-claude",
+				Authority: authA,
+				Agent:     &proto.AgentOccupant{Kind: "claude", ID: "claude-live-1", State: proto.AgentStateIdle, Presence: proto.AgentPresenceReported},
+				Witness:   &proto.AgentWitness{PaneID: "%1", MarkerGen: "gen-claude-1", Evidence: proto.AgentWitnessCorroborated, Source: proto.AgentWitnessSourceHook, ProcessPID: 501, ProcessStart: 9001, ReadEligible: true},
+			},
+			{
+				Server:    "default",
+				Terminal:  "pane-codex-bg",
+				Authority: authB,
+				Agent:     &proto.AgentOccupant{Kind: "codex", ID: "codex-bg-1", State: proto.AgentStateIdle, Presence: proto.AgentPresenceReported},
+				Witness:   &proto.AgentWitness{PaneID: "%2", MarkerGen: "proc-601-9002", Evidence: proto.AgentWitnessCorroborated, Source: proto.AgentWitnessSourceInferred, ProcessPID: 601, ProcessStart: 9002, ReadEligible: false},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("end past sessions: %v", err)
+	}
+	srv.agentRegistry.now = time.Now
+	srv.inventoryClock.Store(10)
+
+	// 1. Live Claude A describe + snapshot MUST succeed despite background Codex B probing unavailable!
+	descReqA := httptest.NewRequest(http.MethodGet, "/api/agent/v1/ref/describe", nil)
+	descReqA = descReqA.WithContext(context.WithValue(descReqA.Context(), agentPeerKey{}, agentPeerIdentity{uid: uid}))
+	descRecA := httptest.NewRecorder()
+	srv.agentDescribeHandle(descRecA, descReqA, handleA)
+	if descRecA.Code != http.StatusOK {
+		t.Fatalf("expected 200 describing live Claude A, got %d %s", descRecA.Code, descRecA.Body.String())
+	}
+	var descBodyA struct {
+		Status            string `json:"status"`
+		ConversationMatch bool   `json:"conversation_match"`
+		SnapshotCommand   string `json:"snapshot_command"`
+	}
+	_ = json.Unmarshal(descRecA.Body.Bytes(), &descBodyA)
+	if descBodyA.Status != "live" || !descBodyA.ConversationMatch || descBodyA.SnapshotCommand == "" {
+		t.Fatalf("unrelated background Codex probe poisoned live Claude A describe: %+v", descBodyA)
+	}
+
+	snapReqA := httptest.NewRequest(http.MethodGet, "/api/agent/v1/ref/snapshot", nil)
+	snapReqA = snapReqA.WithContext(context.WithValue(snapReqA.Context(), agentPeerKey{}, agentPeerIdentity{uid: uid}))
+	snapRecA := httptest.NewRecorder()
+	srv.agentSnapshotHandle(snapRecA, snapReqA, handleA, 0, 80, "plain")
+	if snapRecA.Code != http.StatusOK || !strings.Contains(snapRecA.Body.String(), "claude snapshot ok") {
+		t.Fatalf("unrelated background Codex probe broke live Claude A snapshot: %d %s", snapRecA.Code, snapRecA.Body.String())
+	}
+
+	// 2. Background inferred Codex B MUST still fail closed (unknown on describe, 503 on snapshot).
+	descReqB := httptest.NewRequest(http.MethodGet, "/api/agent/v1/ref/describe", nil)
+	descReqB = descReqB.WithContext(context.WithValue(descReqB.Context(), agentPeerKey{}, agentPeerIdentity{uid: uid}))
+	descRecB := httptest.NewRecorder()
+	srv.agentDescribeHandle(descRecB, descReqB, handleB)
+	var descBodyB struct {
+		Status            string `json:"status"`
+		Resolution        string `json:"resolution"`
+		ConversationMatch bool   `json:"conversation_match"`
+	}
+	_ = json.Unmarshal(descRecB.Body.Bytes(), &descBodyB)
+	if descBodyB.Status != "unknown" || descBodyB.Resolution != "evidence_incomplete" || descBodyB.ConversationMatch {
+		t.Fatalf("expected background Codex B describe to fail closed, got %+v", descBodyB)
+	}
+
+	snapReqB := httptest.NewRequest(http.MethodGet, "/api/agent/v1/ref/snapshot", nil)
+	snapReqB = snapReqB.WithContext(context.WithValue(snapReqB.Context(), agentPeerKey{}, agentPeerIdentity{uid: uid}))
+	snapRecB := httptest.NewRecorder()
+	srv.agentSnapshotHandle(snapRecB, snapReqB, handleB, 0, 80, "plain")
+	if snapRecB.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 on unavailable background Codex B snapshot, got %d %s", snapRecB.Code, snapRecB.Body.String())
+	}
+
+	// 3. Deleting past Claude succeeds while deleting past Codex fails closed when a Codex probe is unavailable.
+	h := srv.handler()
+	csrfRec := doSecuredFrontRequest(h, uid, http.MethodGet, "/api/csrf", nil, nil, "", nil)
+	var csrfCookieObj *http.Cookie
+	for _, c := range csrfRec.Result().Cookies() {
+		if c.Name == csrfCookie {
+			csrfCookieObj = c
+		}
+	}
+	csrf := csrfCookieObj.Value
+
+	delPastCX := doSecuredFrontRequest(h, uid, http.MethodDelete, "/api/agent-sessions/"+handlePastCX, nil, csrfCookieObj, csrf, nil)
+	if delPastCX.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 deleting past Codex while background Codex probe is unavailable, got %d %s", delPastCX.Code, delPastCX.Body.String())
+	}
+	delPastCC := doSecuredFrontRequest(h, uid, http.MethodDelete, "/api/agent-sessions/"+handlePastCC, nil, csrfCookieObj, csrf, nil)
+	if delPastCC.Code != http.StatusNoContent {
+		t.Fatalf("expected 204 deleting past Claude while unrelated background Codex probe is unavailable, got %d %s", delPastCC.Code, delPastCC.Body.String())
 	}
 }

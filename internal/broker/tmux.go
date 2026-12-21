@@ -20,6 +20,7 @@ import (
 
 var errNoServer = errors.New("tmux server is not running")
 var errStaleTarget = errors.New("stale target")
+var errTmuxOutputLimit = errors.New("tmux output exceeds limit")
 
 func selector(s config.TmuxServer) []string {
 	if s.SocketName != "" {
@@ -162,7 +163,7 @@ func tmuxOutputBounded(ctx context.Context, s config.TmuxServer, maxBytes int, a
 		return "", &tmuxCommandError{command: args[0], message: msg}
 	}
 	if out.overflow {
-		return "", fmt.Errorf("tmux output exceeds limit")
+		return "", errTmuxOutputLimit
 	}
 	return out.String(), nil
 }

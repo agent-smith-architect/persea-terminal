@@ -21,7 +21,9 @@ import {
 import { compactDirectoryTail, compactRelativeAge, type AgentGroupableItem, type AgentWorkspaceGroup } from "./agent_groups";
 import { isApplePlatform } from "./terminal_links_ui";
 import type { DashboardSession } from "./dashboard";
-import { checkIcon, copyIcon, insertIcon, workspaceFolderIcon } from "./workspace_icons";
+import { checkIcon, continuationIcon, copyIcon, editIcon, forkIcon, insertIcon, moonIcon, moreDotsIcon, spawnIcon, workspaceFolderIcon } from "./workspace_icons";
+
+export type AgentPaneState = "live" | "sleeping" | "waking";
 
 export type AgentRowModel = Readonly<{
   session: DashboardSession;
@@ -31,6 +33,10 @@ export type AgentRowModel = Readonly<{
   current: boolean;
   currentLabel?: string; // "Active" (workspace focused pane) | "Current" (standalone)
   inPane?: boolean;      // true if open in sibling pane of same workspace
+  paneState?: AgentPaneState;
+  aliasOverride?: string;
+  editing?: boolean;
+  editFormId?: string;
   workspaceNames: readonly string[];
   extraWorkspaces: readonly string[];
   showServerLabel?: boolean;
@@ -50,6 +56,7 @@ export type AgentInsertTarget = Readonly<{
 export type AgentRowCallbacks = Readonly<{
   onActivate: (session: DashboardSession, event: MouseEvent) => void;
   onInsertRef?: (text: string, session: DashboardSession, expectedScope?: string) => boolean;
+  onEdit?: (session: DashboardSession, trigger: HTMLButtonElement) => void;
   onAnnounce?: (message: string) => void;
   getDestinationRealm?: () => string | undefined;
   getInsertTarget?: () => AgentInsertTarget | undefined;
@@ -58,13 +65,72 @@ export type AgentRowCallbacks = Readonly<{
 export type AgentRowHandle = Readonly<{
   element: HTMLDivElement;
   mainLink: HTMLAnchorElement;
+  editButton?: HTMLButtonElement;
   update: (model: AgentRowModel) => void;
   setKeyboardActive: (active: boolean) => void;
   triggerInsertRef: () => void;
   triggerCopyRef: () => void;
   triggerCopyJSON: () => void;
+  triggerEdit: () => void;
+  flashEditSaved: () => void;
+  flashChanged: () => void;
   dispose: () => void;
 }>;
+
+function truncateLabel(raw: string, maxChars: number): string {
+  const chars = Array.from(raw.trim());
+  if (chars.length <= maxChars) return raw.trim();
+  return `${chars.slice(0, Math.max(1, maxChars - 1)).join("")}\u2026`;
+}
+
+function makeEditButton(doc: Document): HTMLButtonElement {
+  const btn = doc.createElement("button");
+  btn.type = "button";
+  btn.className = "persea-agent-row__act";
+  btn.dataset.refAction = "edit";
+  const fineSpan = doc.createElement("span");
+  fineSpan.className = "persea-agent-row__edit-fine";
+  const fineLabel = doc.createElement("span");
+  fineLabel.className = "persea-sr-only";
+  fineSpan.append(editIcon(undefined, doc), fineLabel);
+  const coarseSpan = doc.createElement("span");
+  coarseSpan.className = "persea-agent-row__edit-coarse";
+  const coarseLabel = doc.createElement("span");
+  coarseLabel.className = "persea-sr-only";
+  coarseSpan.append(moreDotsIcon(undefined, doc), coarseLabel);
+  btn.append(fineSpan, coarseSpan);
+  return btn;
+}
+
+function setEditButtonLabels(btn: HTMLButtonElement, displayName: string): void {
+  const fineLabel = btn.querySelector<HTMLElement>(".persea-agent-row__edit-fine .persea-sr-only");
+  const coarseLabel = btn.querySelector<HTMLElement>(".persea-agent-row__edit-coarse .persea-sr-only");
+  if (fineLabel) fineLabel.textContent = `Edit ${displayName}`;
+  if (coarseLabel) coarseLabel.textContent = `Actions for ${displayName}`;
+  btn.title = `Edit ${displayName} (F2)`;
+}
+
+function makeLineageCuePart(
+  lineage: Readonly<{ parentHandle?: string; parentLabel?: string; parentAgentId?: string; kind?: "fork" | "spawn" | "continuation" }>,
+  doc: Document,
+): HTMLSpanElement | undefined {
+  const rawLabel = lineage.parentLabel || lineage.parentHandle || shortAgentID(lineage.parentAgentId, 8);
+  if (!rawLabel) return undefined;
+  const span = doc.createElement("span");
+  span.className = "persea-agent-row__part persea-agent-row__part--dir persea-agent-row__lineage";
+  const icon = lineage.kind === "spawn"
+    ? spawnIcon("persea-agent-row__lineage-icon", doc)
+    : lineage.kind === "continuation"
+      ? continuationIcon("persea-agent-row__lineage-icon", doc)
+      : forkIcon("persea-agent-row__lineage-icon", doc);
+  span.append(icon, doc.createTextNode(truncateLabel(rawLabel, 14)));
+  const relWord = lineage.kind === "spawn" ? "Spawned from" : lineage.kind === "continuation" ? "Continued from" : "Forked from";
+  const fullRef = lineage.parentLabel && lineage.parentHandle
+    ? `${lineage.parentLabel} (${lineage.parentHandle})`
+    : rawLabel;
+  span.title = `${relWord} ${fullRef}`;
+  return span;
+}
 
 function setFeedbackIcon(
   btn: HTMLButtonElement,
@@ -148,17 +214,64 @@ export function createAgentRow(
   copyBtn.dataset.refAction = "copy";
   copyBtn.append(copyIcon(undefined, doc));
 
-  actions.append(insertBtn, copyBtn);
+  const editBtn = callbacks.onEdit ? makeEditButton(doc) : undefined;
+  if (editBtn) {
+    root.dataset.actionCount = "3";
+    actions.append(insertBtn, copyBtn, editBtn);
+  } else {
+    actions.append(insertBtn, copyBtn);
+  }
   root.append(mainLink, actions);
 
   let insertTimer: ReturnType<typeof setTimeout> | undefined;
   let copyTimer: ReturnType<typeof setTimeout> | undefined;
+  let editTimer: ReturnType<typeof setTimeout> | undefined;
+  let changeTimer: ReturnType<typeof setTimeout> | undefined;
   let insertBusy = false;
   let copyBusy = false;
 
   const clearTimers = (): void => {
     if (insertTimer !== undefined) { clearTimeout(insertTimer); insertTimer = undefined; }
     if (copyTimer !== undefined) { clearTimeout(copyTimer); copyTimer = undefined; }
+    if (editTimer !== undefined) { clearTimeout(editTimer); editTimer = undefined; }
+    if (changeTimer !== undefined) { clearTimeout(changeTimer); changeTimer = undefined; }
+  };
+
+  const restoreEditIcon = (): void => {
+    if (!editBtn) return;
+    delete editBtn.dataset.feedback;
+    const fineSpan = doc.createElement("span");
+    fineSpan.className = "persea-agent-row__edit-fine";
+    fineSpan.append(editIcon(undefined, doc));
+    const coarseSpan = doc.createElement("span");
+    coarseSpan.className = "persea-agent-row__edit-coarse";
+    coarseSpan.append(moreDotsIcon(undefined, doc));
+    editBtn.replaceChildren(fineSpan, coarseSpan);
+  };
+
+  const flashEditSaved = (): void => {
+    if (!editBtn) return;
+    if (editTimer !== undefined) clearTimeout(editTimer);
+    editBtn.dataset.feedback = "ok";
+    editBtn.replaceChildren(checkIcon(undefined, doc));
+    editTimer = setTimeout(() => {
+      editTimer = undefined;
+      restoreEditIcon();
+    }, 1200);
+  };
+
+  const flashChanged = (): void => {
+    if (changeTimer !== undefined) clearTimeout(changeTimer);
+    root.dataset.changed = "true";
+    changeTimer = setTimeout(() => {
+      changeTimer = undefined;
+      delete root.dataset.changed;
+    }, 1250);
+  };
+
+  const triggerEdit = (): void => {
+    if (!callbacks.onEdit || !editBtn || !model.session.agent?.handle) return;
+    callbacks.onEdit(model.session, editBtn);
   };
 
   const flashButton = (
@@ -312,6 +425,12 @@ export function createAgentRow(
     triggerCopyRef();
   });
 
+  editBtn?.addEventListener("click", (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    triggerEdit();
+  });
+
   const makePart = (text: string, extraClass?: string, tone?: string, title?: string): HTMLSpanElement => {
     const span = doc.createElement("span");
     span.className = extraClass ? `persea-agent-row__part ${extraClass}` : "persea-agent-row__part";
@@ -335,9 +454,10 @@ export function createAgentRow(
     const agent = session.agent;
     const provider = agent ? agentProviderDescriptor(agent.kind) : undefined;
     const stateInfo = agent ? presentAgentState(agent, nowMs, session.outputActivity) : undefined;
+    const effectiveAlias = next.aliasOverride !== undefined ? next.aliasOverride : agent?.alias;
     const primaryName = agent
       ? agentDisplayTitle({
-        alias: agent.alias,
+        alias: effectiveAlias,
         title: agent.title,
         providerKind: agent.kind,
         terminalName: session.aliases[0]?.displayAlias || session.name,
@@ -347,8 +467,12 @@ export function createAgentRow(
     const showTmux = Boolean(secondaryTmux);
 
     root.dataset.sessionScope = session.draftScope;
+    if (agent?.handle) root.dataset.agentHandle = agent.handle;
+    else delete root.dataset.agentHandle;
     if (next.current) root.dataset.current = "true";
     else delete root.dataset.current;
+    if (next.editing) root.dataset.editing = "true";
+    else delete root.dataset.editing;
 
     mainLink.id = next.rowId;
     mainLink.href = next.href;
@@ -362,8 +486,10 @@ export function createAgentRow(
     if (!next.selectable) mainLink.setAttribute("aria-disabled", "true");
     else mainLink.removeAttribute("aria-disabled");
 
-    const tooltip = formatAgentTooltip(session, next.workspaceNames, nowMs);
-    mainLink.title = tooltip;
+    const baseTooltip = formatAgentTooltip(session, next.workspaceNames, nowMs);
+    mainLink.title = next.paneState === "sleeping"
+      ? `${baseTooltip}\nPane asleep \u2014 Enter wakes it`
+      : baseTooltip;
 
     if (provider && stateInfo) {
       mono.hidden = false;
@@ -380,7 +506,14 @@ export function createAgentRow(
 
     // Pills on line 1 (non-interactive status tags only).
     const pills: HTMLElement[] = [];
-    if (next.current && next.currentLabel) {
+    if (next.paneState === "sleeping") {
+      const sleepPill = doc.createElement("span");
+      sleepPill.className = "persea-pill persea-pill--sleep";
+      sleepPill.append(moonIcon("persea-pill__icon", doc), doc.createTextNode("Asleep"));
+      pills.push(sleepPill);
+    } else if (next.paneState === "waking") {
+      pills.push(makePill("Waking\u2026"));
+    } else if (next.current && next.currentLabel) {
       pills.push(makePill(next.currentLabel, "accent"));
     } else if (next.inPane) {
       pills.push(makePill("In pane"));
@@ -391,7 +524,7 @@ export function createAgentRow(
     pillsWrap.replaceChildren(...pills);
 
     // Priority-ordered line 2 parts: keep state, age, and handle crisp (flex: none)
-    // and place the shrinkable directory tail last so handles never truncate to "a…".
+    // and place shrinkable lineage & directory tails last so handles never truncate to "a…".
     const parts: HTMLElement[] = [];
     if (stateInfo) {
       parts.push(makePart(stateInfo.label, "persea-agent-row__state", stateInfo.tone));
@@ -402,7 +535,11 @@ export function createAgentRow(
     else if (session.humanPaused) parts.push(makePart("Paused"));
     if (agent?.handle) parts.push(makePart(agent.handle, "persea-agent-row__id"));
     else if (agent?.id) parts.push(makePart(shortAgentID(agent.id, 10), "persea-agent-row__id"));
-    if (agent?.title && agent.alias && agent.title !== agent.alias) {
+    if (agent?.lineage) {
+      const linPart = makeLineageCuePart(agent.lineage, doc);
+      if (linPart) parts.push(linPart);
+    }
+    if (agent?.title && effectiveAlias && agent.title !== effectiveAlias) {
       parts.push(makePart(agent.title, "persea-agent-row__part--dir"));
     }
     const dirTail = compactDirectoryTail(agent?.launchCwd || session.panePath, 2);
@@ -415,7 +552,7 @@ export function createAgentRow(
     }
     line2.replaceChildren(...parts);
 
-    // Fixed action slot: Insert ref (when callback provided) + Copy ref.
+    // Fixed action slot: Insert ref + Copy ref + Edit (when callback provided).
     insertBtn.hidden = !callbacks.onInsertRef;
     if (callbacks.onInsertRef) {
       if (next.canInsertRef) {
@@ -429,6 +566,26 @@ export function createAgentRow(
     }
     copyBtn.title = `Copy reference to ${primaryName}`;
     copyBtn.setAttribute("aria-label", `Copy reference to ${primaryName}`);
+    if (editBtn) {
+      const canEdit = Boolean(agent?.handle);
+      if (canEdit) {
+        delete editBtn.dataset.placeholder;
+        editBtn.disabled = false;
+        editBtn.tabIndex = 0;
+        editBtn.removeAttribute("aria-hidden");
+        editBtn.setAttribute("aria-expanded", String(Boolean(next.editing)));
+        if (next.editFormId) editBtn.setAttribute("aria-controls", next.editFormId);
+        else editBtn.removeAttribute("aria-controls");
+        setEditButtonLabels(editBtn, primaryName);
+      } else {
+        editBtn.dataset.placeholder = "true";
+        editBtn.disabled = true;
+        editBtn.tabIndex = -1;
+        editBtn.setAttribute("aria-hidden", "true");
+        editBtn.removeAttribute("aria-expanded");
+        editBtn.removeAttribute("aria-controls");
+      }
+    }
   };
 
   update(initial);
@@ -436,6 +593,7 @@ export function createAgentRow(
   return Object.freeze({
     element: root,
     mainLink,
+    ...(editBtn ? { editButton: editBtn } : {}),
     update,
     setKeyboardActive: (active: boolean) => {
       if (active) root.dataset.keyboardActive = "true";
@@ -444,6 +602,9 @@ export function createAgentRow(
     triggerInsertRef,
     triggerCopyRef,
     triggerCopyJSON,
+    triggerEdit,
+    flashEditSaved,
+    flashChanged,
     dispose: clearTimers,
   });
 }
@@ -504,9 +665,11 @@ export function renderAgentGroupHead<T extends AgentGroupableItem>(
 /**
  * Shared platform-aware desktop keyboard shortcut hint for Agents menus/tabs.
  */
-export function agentShortcutHint(_includeEsc = true): string {
+export function agentShortcutHint(includeEdit = false): string {
   const mod = isApplePlatform() ? "\u2318" : "Ctrl+";
-  return `\u21b5 Go \u00b7 \u21e7\u21b5 Insert ref \u00b7 ${mod}C Copy ref`;
+  return includeEdit
+    ? `\u21b5 Go \u00b7 \u21e7\u21b5 Insert \u00b7 ${mod}C Copy \u00b7 F2 Edit`
+    : `\u21b5 Go \u00b7 \u21e7\u21b5 Insert ref \u00b7 ${mod}C Copy ref`;
 }
 
 export type PastAgentRowModel = Readonly<{
@@ -515,6 +678,8 @@ export type PastAgentRowModel = Readonly<{
   href?: string;
   canNavigate: boolean;
   blockedReason?: "current" | "busy" | "closed";
+  editing?: boolean;
+  editFormId?: string;
   canInsertRef: boolean;
   insertDisabledTitle?: string;
   openInNewTab?: boolean;
@@ -524,6 +689,7 @@ export type PastAgentRowModel = Readonly<{
 export type PastAgentRowCallbacks = Readonly<{
   onActivate?: (record: AgentRegistryRecord, event: MouseEvent) => void;
   onInsertRef?: (text: string, record: AgentRegistryRecord, expectedScope?: string) => boolean;
+  onEdit?: (record: AgentRegistryRecord, trigger: HTMLButtonElement) => void;
   onAnnounce?: (message: string) => void;
   getDestinationRealm?: () => string | undefined;
   getInsertTarget?: () => AgentInsertTarget | undefined;
@@ -532,104 +698,52 @@ export type PastAgentRowCallbacks = Readonly<{
 export type PastAgentRowHandle = Readonly<{
   element: HTMLDivElement;
   mainLink: HTMLAnchorElement;
+  editButton?: HTMLButtonElement;
   record: () => AgentRegistryRecord;
-  blockedMessage?: string;
+  blockedMessage: () => string | undefined;
+  update: (model: PastAgentRowModel) => void;
   setKeyboardActive: (active: boolean) => void;
   triggerInsertRef: () => void;
   triggerCopyRef: () => void;
   triggerCopyJSON: () => void;
+  triggerEdit: () => void;
+  flashEditSaved: () => void;
   dispose: () => void;
 }>;
 
 /**
- * Compact 2-line past-agent row (matching live agent row grid so both full
- * title and full 8-char `ag_...` handle stay legible without clipping) shared
- * by the top-bar Agents dropdown and the pane SessionSwitcher's Agents tab.
+ * Compact 2-line past-agent row (matching live agent row grid with in-place
+ * updates so minute ticks never rebuild the row or blur an open inline editor).
  */
 export function createPastAgentRow(
   initial: PastAgentRowModel,
   callbacks: PastAgentRowCallbacks,
   doc: Document = document,
 ): PastAgentRowHandle {
-  const model = initial;
-  const { record } = model;
-  const nowMs = model.nowMs ?? Date.now();
-  const lastTerm = record.terminals[0];
-  const displayTitle = agentDisplayTitle({
-    alias: record.alias,
-    title: record.title,
-    providerKind: record.provider.kind,
-    terminalName: lastTerm?.alias || lastTerm?.name,
-  });
+  let model = initial;
+  let currentBlockedMessage: string | undefined;
 
   const root = doc.createElement("div");
   root.className = "persea-agent-row persea-agent-row--past";
-  root.dataset.agentHandle = record.handle;
   root.dataset.agentStatus = "past";
 
   const mainLink = doc.createElement("a");
   mainLink.className = "persea-agent-row__main";
-  mainLink.id = model.rowId;
-  if (model.canNavigate && model.href) {
-    mainLink.href = model.href;
-    if (model.openInNewTab) {
-      mainLink.target = "_blank";
-      mainLink.rel = "noopener";
-    }
-  } else {
-    mainLink.href = "#";
-    mainLink.setAttribute("aria-disabled", "true");
-  }
-
-  const blockedReason = model.canNavigate ? undefined : (model.blockedReason ?? (lastTerm?.alive ? "busy" : "closed"));
-  const blockedMessage = blockedReason === "current"
-    ? "Already in this terminal"
-    : blockedReason === "busy"
-      ? "Terminal is open elsewhere"
-      : "Terminal closed — copy its ref instead";
-  const endedText = record.endedAt ? `Ended ${formatAgentTime(record.endedAt, nowMs)}` : "Ended";
-  const tooltipLines = [
-    `${record.provider.label} · ${endedText}`,
-    `Handle: ${record.handle}`,
-    record.description ? `Note: ${record.description}` : "",
-    record.firstSeenAt ? `First seen: ${formatAgentDateTimeTooltip(record.firstSeenAt)}` : "",
-    model.canNavigate && lastTerm
-      ? `Last terminal: ${lastTerm.name}`
-      : (lastTerm ? `${blockedMessage} (${lastTerm.name})` : blockedMessage),
-  ].filter(Boolean);
-  mainLink.title = tooltipLines.join("\n");
 
   const mono = doc.createElement("span");
   mono.className = "persea-agent-mono persea-agent-row__mono";
   mono.dataset.agentTone = "ended";
   mono.setAttribute("role", "img");
-  mono.setAttribute("aria-label", `${record.provider.label}, Ended`);
-  mono.textContent = record.provider.monogram;
 
   const line1 = doc.createElement("span");
   line1.className = "persea-agent-row__line1";
   const titleEl = doc.createElement("span");
-  titleEl.className = blockedReason === "closed"
-    ? "persea-agent-row__name persea-agent-row__name--muted"
-    : "persea-agent-row__name";
-  titleEl.textContent = displayTitle;
-  line1.append(titleEl);
-  if (lastTerm && lastTerm.name && lastTerm.name !== displayTitle) {
-    const tmuxEl = doc.createElement("span");
-    tmuxEl.className = "persea-agent-row__tmux";
-    tmuxEl.textContent = lastTerm.name;
-    line1.append(tmuxEl);
-  }
+  const tmuxEl = doc.createElement("span");
+  tmuxEl.className = "persea-agent-row__tmux";
+  line1.append(titleEl, tmuxEl);
 
   const line2 = doc.createElement("span");
   line2.className = "persea-agent-row__line2";
-  const endedPart = doc.createElement("span");
-  endedPart.className = "persea-agent-row__part";
-  endedPart.textContent = endedText;
-  const handlePart = doc.createElement("span");
-  handlePart.className = "persea-agent-row__part persea-agent-row__id";
-  handlePart.textContent = record.handle;
-  line2.append(endedPart, handlePart);
 
   mainLink.append(mono, line1, line2);
 
@@ -641,37 +755,55 @@ export function createPastAgentRow(
   insertBtn.className = "persea-agent-row__act";
   insertBtn.dataset.refAction = "insert";
   insertBtn.append(insertIcon(undefined, doc));
-  insertBtn.hidden = !callbacks.onInsertRef;
-  if (callbacks.onInsertRef) {
-    if (model.canInsertRef) {
-      insertBtn.title = `Insert ref ${record.handle} into Composer (Shift+Enter)`;
-    } else {
-      insertBtn.setAttribute("aria-disabled", "true");
-      insertBtn.title = model.insertDisabledTitle ?? "Focus a live pane to insert";
-    }
-    insertBtn.setAttribute("aria-label", `Insert ref ${record.handle} into Composer`);
-  }
 
   const copyBtn = doc.createElement("button");
   copyBtn.type = "button";
   copyBtn.className = "persea-agent-row__act";
   copyBtn.dataset.refAction = "copy";
   copyBtn.append(copyIcon(undefined, doc));
-  copyBtn.title = `Copy ref ${record.handle}`;
-  copyBtn.setAttribute("aria-label", `Copy ref ${record.handle}`);
 
-  actions.append(insertBtn, copyBtn);
+  const editBtn = callbacks.onEdit ? makeEditButton(doc) : undefined;
+  if (editBtn) {
+    root.dataset.actionCount = "3";
+    actions.append(insertBtn, copyBtn, editBtn);
+  } else {
+    actions.append(insertBtn, copyBtn);
+  }
   root.append(mainLink, actions);
 
   let insertTimer: ReturnType<typeof setTimeout> | undefined;
   let copyTimer: ReturnType<typeof setTimeout> | undefined;
+  let editTimer: ReturnType<typeof setTimeout> | undefined;
   let insertBusy = false;
   let copyBusy = false;
-  const fallbackText = formatRecordFallbackRefText(record);
 
   const clearTimers = (): void => {
     if (insertTimer !== undefined) { clearTimeout(insertTimer); insertTimer = undefined; }
     if (copyTimer !== undefined) { clearTimeout(copyTimer); copyTimer = undefined; }
+    if (editTimer !== undefined) { clearTimeout(editTimer); editTimer = undefined; }
+  };
+
+  const restoreEditIcon = (): void => {
+    if (!editBtn) return;
+    delete editBtn.dataset.feedback;
+    const fineSpan = doc.createElement("span");
+    fineSpan.className = "persea-agent-row__edit-fine";
+    fineSpan.append(editIcon(undefined, doc));
+    const coarseSpan = doc.createElement("span");
+    coarseSpan.className = "persea-agent-row__edit-coarse";
+    coarseSpan.append(moreDotsIcon(undefined, doc));
+    editBtn.replaceChildren(fineSpan, coarseSpan);
+  };
+
+  const flashEditSaved = (): void => {
+    if (!editBtn) return;
+    if (editTimer !== undefined) clearTimeout(editTimer);
+    editBtn.dataset.feedback = "ok";
+    editBtn.replaceChildren(checkIcon(undefined, doc));
+    editTimer = setTimeout(() => {
+      editTimer = undefined;
+      restoreEditIcon();
+    }, 1200);
   };
 
   const flash = (btn: HTMLButtonElement, kind: "insert" | "copy", state: "ok" | "degraded" | "err", message: string): void => {
@@ -690,6 +822,8 @@ export function createPastAgentRow(
 
   const triggerInsertRef = (): void => {
     if (insertBusy) return;
+    const record = model.record;
+    const fallbackText = formatRecordFallbackRefText(record);
     if (!callbacks.onInsertRef || !model.canInsertRef) {
       flash(insertBtn, "insert", "err", model.insertDisabledTitle ?? "Focus a live pane to insert");
       return;
@@ -752,9 +886,10 @@ export function createPastAgentRow(
 
   const triggerCopyRef = (): void => {
     if (copyBusy) return;
+    const record = model.record;
+    const fallbackText = formatRecordFallbackRefText(record);
     copyBusy = true;
     const pendingTimer = setTimeout(() => setFeedbackIcon(copyBtn, "copy", "pending", doc), 150);
-    // Copy ref stages within the agent's own realm (never cross-realm).
     void copyAgentRefWithMaterialization({
       handle: record.handle,
       fallbackText,
@@ -768,6 +903,7 @@ export function createPastAgentRow(
 
   const triggerCopyJSON = (): void => {
     if (copyBusy) return;
+    const record = model.record;
     copyBusy = true;
     void copyAgentRefWithMaterialization({
       handle: record.handle,
@@ -779,16 +915,21 @@ export function createPastAgentRow(
     });
   };
 
+  const triggerEdit = (): void => {
+    if (!callbacks.onEdit || !editBtn) return;
+    callbacks.onEdit(model.record, editBtn);
+  };
+
   mainLink.addEventListener("click", (event) => {
     if (!model.canNavigate) {
       event.preventDefault();
-      callbacks.onAnnounce?.(blockedMessage);
+      if (currentBlockedMessage) callbacks.onAnnounce?.(currentBlockedMessage);
       return;
     }
     if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0) return;
     if (model.openInNewTab) return;
     event.preventDefault();
-    callbacks.onActivate?.(record, event);
+    callbacks.onActivate?.(model.record, event);
   });
 
   insertBtn.addEventListener("click", (event) => {
@@ -801,12 +942,134 @@ export function createPastAgentRow(
     event.stopPropagation();
     triggerCopyRef();
   });
+  editBtn?.addEventListener("click", (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    triggerEdit();
+  });
+
+  const update = (next: PastAgentRowModel): void => {
+    model = next;
+    const { record } = next;
+    const nowMs = next.nowMs ?? Date.now();
+    const lastTerm = record.terminals[0];
+    const displayTitle = agentDisplayTitle({
+      alias: record.alias,
+      title: record.title,
+      providerKind: record.provider.kind,
+      terminalName: lastTerm?.alias || lastTerm?.name,
+    });
+
+    root.dataset.agentHandle = record.handle;
+    if (next.editing) root.dataset.editing = "true";
+    else delete root.dataset.editing;
+
+    mainLink.id = next.rowId;
+    if (next.canNavigate && next.href) {
+      mainLink.href = next.href;
+      mainLink.removeAttribute("aria-disabled");
+      if (next.openInNewTab) {
+        mainLink.target = "_blank";
+        mainLink.rel = "noopener";
+      } else {
+        mainLink.removeAttribute("target");
+        mainLink.removeAttribute("rel");
+      }
+    } else {
+      mainLink.href = "#";
+      mainLink.setAttribute("aria-disabled", "true");
+      mainLink.removeAttribute("target");
+      mainLink.removeAttribute("rel");
+    }
+
+    const blockedReason = next.canNavigate ? undefined : (next.blockedReason ?? (lastTerm?.alive ? "busy" : "closed"));
+    currentBlockedMessage = blockedReason === undefined
+      ? undefined
+      : blockedReason === "current"
+        ? "Already in this terminal"
+        : blockedReason === "busy"
+          ? "Terminal is open elsewhere"
+          : "Terminal closed \u2014 copy its ref instead";
+    const endedText = record.endedAt ? `Ended ${formatAgentTime(record.endedAt, nowMs)}` : "Ended";
+    const tooltipLines = [
+      `${record.provider.label} \u00b7 ${endedText}`,
+      `Handle: ${record.handle}`,
+      record.description ? `Note: ${record.description}` : "",
+      record.lineage?.parentHandle || record.lineage?.parentAgentId
+        ? `${record.lineage.kind === "spawn" ? "Spawned from" : record.lineage.kind === "continuation" ? "Continued from" : "Forked from"}: ${record.lineage.parent?.label ?? record.lineage.parentHandle ?? shortAgentID(record.lineage.parentAgentId, 12)}`
+        : "",
+      record.firstSeenAt ? `First seen: ${formatAgentDateTimeTooltip(record.firstSeenAt)}` : "",
+      next.canNavigate && lastTerm
+        ? `Last terminal: ${lastTerm.name}`
+        : (lastTerm && currentBlockedMessage ? `${currentBlockedMessage} (${lastTerm.name})` : (currentBlockedMessage ?? "")),
+    ].filter(Boolean);
+    mainLink.title = tooltipLines.join("\n");
+
+    mono.setAttribute("aria-label", `${record.provider.label}, Ended`);
+    mono.textContent = record.provider.monogram;
+
+    titleEl.className = blockedReason === "closed"
+      ? "persea-agent-row__name persea-agent-row__name--muted"
+      : "persea-agent-row__name";
+    titleEl.textContent = displayTitle;
+    if (lastTerm && lastTerm.name && lastTerm.name !== displayTitle) {
+      tmuxEl.textContent = lastTerm.name;
+      tmuxEl.hidden = false;
+    } else {
+      tmuxEl.textContent = "";
+      tmuxEl.hidden = true;
+    }
+
+    const parts: HTMLElement[] = [];
+    const endedPart = doc.createElement("span");
+    endedPart.className = "persea-agent-row__part";
+    endedPart.textContent = endedText;
+    parts.push(endedPart);
+    const handlePart = doc.createElement("span");
+    handlePart.className = "persea-agent-row__part persea-agent-row__id";
+    handlePart.textContent = record.handle;
+    parts.push(handlePart);
+    if (record.lineage && (record.lineage.parentHandle || record.lineage.parentAgentId)) {
+      const linPart = makeLineageCuePart({
+        ...(record.lineage.parentHandle ? { parentHandle: record.lineage.parentHandle } : {}),
+        ...(record.lineage.parent?.label ? { parentLabel: record.lineage.parent.label } : {}),
+        ...(record.lineage.parentAgentId ? { parentAgentId: record.lineage.parentAgentId } : {}),
+        ...(record.lineage.kind ? { kind: record.lineage.kind } : {}),
+      }, doc);
+      if (linPart) parts.push(linPart);
+    }
+    line2.replaceChildren(...parts);
+
+    insertBtn.hidden = !callbacks.onInsertRef;
+    if (callbacks.onInsertRef) {
+      if (next.canInsertRef) {
+        insertBtn.removeAttribute("aria-disabled");
+        insertBtn.title = `Insert ref ${record.handle} into Composer (Shift+Enter)`;
+      } else {
+        insertBtn.setAttribute("aria-disabled", "true");
+        insertBtn.title = next.insertDisabledTitle ?? "Focus a live pane to insert";
+      }
+      insertBtn.setAttribute("aria-label", `Insert ref ${record.handle} into Composer`);
+    }
+    copyBtn.title = `Copy ref ${record.handle}`;
+    copyBtn.setAttribute("aria-label", `Copy ref ${record.handle}`);
+    if (editBtn) {
+      editBtn.setAttribute("aria-expanded", String(Boolean(next.editing)));
+      if (next.editFormId) editBtn.setAttribute("aria-controls", next.editFormId);
+      else editBtn.removeAttribute("aria-controls");
+      setEditButtonLabels(editBtn, displayTitle);
+    }
+  };
+
+  update(initial);
 
   return Object.freeze({
     element: root,
     mainLink,
-    record: () => record,
-    ...(!model.canNavigate ? { blockedMessage } : {}),
+    ...(editBtn ? { editButton: editBtn } : {}),
+    record: () => model.record,
+    blockedMessage: () => currentBlockedMessage,
+    update,
     setKeyboardActive: (active: boolean) => {
       if (active) root.dataset.keyboardActive = "true";
       else delete root.dataset.keyboardActive;
@@ -814,6 +1077,8 @@ export function createPastAgentRow(
     triggerInsertRef,
     triggerCopyRef,
     triggerCopyJSON,
+    triggerEdit,
+    flashEditSaved,
     dispose: clearTimers,
   });
 }

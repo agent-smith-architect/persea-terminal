@@ -41,8 +41,20 @@ const (
 	AgentWitnessUnavailable  = "unavailable"
 
 	// Broker capabilities negotiated via hello_ok for mixed-version safety.
-	BrokerCapabilityAgentWitness  = "agent_witness"
-	BrokerCapabilityAgentSnapshot = "agent_snapshot"
+	BrokerCapabilityAgentWitness   = "agent_witness"
+	BrokerCapabilityAgentWitnessV2 = "agent_witness_v2"
+	BrokerCapabilityAgentSnapshot  = "agent_snapshot"
+
+	// AgentWitnessSource values distinguish hook-published markers from local
+	// foreground process witnesses and daemon-inferred identities.
+	AgentWitnessSourceHook     = "hook"
+	AgentWitnessSourceProcess  = "process"
+	AgentWitnessSourceInferred = "inferred"
+
+	// AgentLineageKind values classify parent-child agent relationships.
+	AgentLineageFork         = "fork"
+	AgentLineageSpawn        = "spawn"
+	AgentLineageContinuation = "continuation"
 
 	// ControlAgentSnapshot is a capability-negotiated broker RPC that validates
 	// authority, pane, generation, and conversation identity around capture.
@@ -84,37 +96,60 @@ type AgentMarker struct {
 	Gen        string `json:"gen,omitempty"`
 	LaunchCWD  string `json:"launch_cwd,omitempty"`
 	Title      string `json:"title,omitempty"`
+	ParentID   string `json:"parent_id,omitempty"`
+	Relation   string `json:"rel,omitempty"`
 	ReportedAt int64  `json:"reported_at,omitempty"`
+}
+
+// AgentOccupantLineage carries compact resolved parent lineage metadata
+// enriched by the front door for live dropdown and switcher projections.
+type AgentOccupantLineage struct {
+	ParentHandle  string `json:"parent_handle,omitempty"`
+	ParentLabel   string `json:"parent_label,omitempty"`
+	ParentAgentID string `json:"parent_agent_id,omitempty"`
+	Kind          string `json:"kind,omitempty"`
+	Source        string `json:"source,omitempty"`
 }
 
 // AgentOccupant is the validated, public browser/API projection of an observed
 // interactive or scoped coding agent occupying a session's active pane. It
 // never carries raw markers, process witnesses, transcript paths, URLs, or
 // executable commands. Optional registry summary fields (Handle, Alias,
-// FirstSeenAt, LastActiveAt, Revision) are enriched solely by the front door.
+// FirstSeenAt, LastActiveAt, Revision, Lineage) are enriched solely by the
+// front door.
 type AgentOccupant struct {
-	Kind         string `json:"kind"`
-	ID           string `json:"id,omitempty"`
-	Role         string `json:"role,omitempty"`
-	State        string `json:"state,omitempty"`
-	Presence     string `json:"presence"`
-	LaunchCWD    string `json:"launch_cwd,omitempty"`
-	Title        string `json:"title,omitempty"`
-	ReportedAt   int64  `json:"reported_at,omitempty"`
-	Handle       string `json:"handle,omitempty"`
-	Alias        string `json:"alias,omitempty"`
-	FirstSeenAt  int64  `json:"first_seen_at,omitempty"`
-	LastActiveAt int64  `json:"last_active_at,omitempty"`
-	Revision     uint64 `json:"revision,omitempty"`
+	Kind          string                `json:"kind"`
+	ID            string                `json:"id,omitempty"`
+	Role          string                `json:"role,omitempty"`
+	State         string                `json:"state,omitempty"`
+	Presence      string                `json:"presence"`
+	LaunchCWD     string                `json:"launch_cwd,omitempty"`
+	Title         string                `json:"title,omitempty"`
+	ParentAgentID string                `json:"parent_agent_id,omitempty"`
+	LineageKind   string                `json:"lineage_kind,omitempty"`
+	ReportedAt    int64                 `json:"reported_at,omitempty"`
+	Handle        string                `json:"handle,omitempty"`
+	Alias         string                `json:"alias,omitempty"`
+	FirstSeenAt   int64                 `json:"first_seen_at,omitempty"`
+	LastActiveAt  int64                 `json:"last_active_at,omitempty"`
+	Revision      uint64                `json:"revision,omitempty"`
+	Lineage       *AgentOccupantLineage `json:"lineage,omitempty"`
 }
 
 // AgentWitness is the private broker-to-front-door occupancy witness attached
-// to inventory rows only when negotiated via BrokerCapabilityAgentWitness.
-// It is never forwarded verbatim to browser or external API responses.
+// to inventory rows only when negotiated via BrokerCapabilityAgentWitness or
+// BrokerCapabilityAgentWitnessV2. It is never forwarded verbatim to browser or
+// external API responses.
 type AgentWitness struct {
-	PaneID    string `json:"pane_id,omitempty"`
-	MarkerGen string `json:"marker_gen,omitempty"`
-	Evidence  string `json:"evidence,omitempty"`
+	PaneID       string `json:"pane_id,omitempty"`
+	MarkerGen    string `json:"marker_gen,omitempty"`
+	Evidence     string `json:"evidence,omitempty"`
+	Source       string `json:"source,omitempty"`
+	ProcessPID   int    `json:"process_pid,omitempty"`
+	ProcessStart uint64 `json:"process_start,omitempty"`
+	ReadEligible bool   `json:"read_eligible,omitempty"`
+	DeadPID      int    `json:"dead_pid,omitempty"`
+	DeadStart    uint64 `json:"dead_start,omitempty"`
 }
 
 // Valid reports whether an AgentWitness obeys closed wire bounds.
@@ -128,15 +163,47 @@ func (w *AgentWitness) Valid() bool {
 	if w.MarkerGen != "" && !ValidAgentGen(w.MarkerGen) {
 		return false
 	}
+	if w.ProcessPID < 0 || w.DeadPID < 0 {
+		return false
+	}
+	if (w.ProcessPID == 0) != (w.ProcessStart == 0) {
+		return false
+	}
+	if (w.DeadPID == 0) != (w.DeadStart == 0) {
+		return false
+	}
+	switch w.Source {
+	case "", AgentWitnessSourceHook, AgentWitnessSourceProcess, AgentWitnessSourceInferred:
+	default:
+		return false
+	}
+	if w.ReadEligible {
+		if w.Evidence != AgentWitnessCorroborated || w.MarkerGen == "" {
+			return false
+		}
+		if w.Source != AgentWitnessSourceHook {
+			return false
+		}
+	}
+	switch w.Source {
+	case AgentWitnessSourceProcess, AgentWitnessSourceInferred:
+		if w.Evidence != AgentWitnessCorroborated || w.ProcessPID <= 0 || w.ProcessStart == 0 || w.ReadEligible {
+			return false
+		}
+	case AgentWitnessSourceHook:
+		if w.Evidence != AgentWitnessCorroborated || w.MarkerGen == "" {
+			return false
+		}
+	}
 	switch w.Evidence {
 	case "":
-		return w.MarkerGen == ""
+		return w.MarkerGen == "" && w.Source == "" && w.ProcessPID == 0 && w.DeadPID == 0 && !w.ReadEligible
 	case AgentWitnessCorroborated:
-		return w.PaneID != ""
+		return w.PaneID != "" && w.DeadPID == 0
 	case AgentWitnessAbsent:
-		return w.MarkerGen == ""
+		return w.MarkerGen == "" && w.Source == "" && w.ProcessPID == 0 && !w.ReadEligible
 	case AgentWitnessUnavailable:
-		return true
+		return w.Source == "" && w.ProcessPID == 0 && w.DeadPID == 0 && !w.ReadEligible
 	default:
 		return false
 	}
@@ -281,6 +348,25 @@ func ValidAgentState(state string) bool {
 // ValidAgentPresence validates the closed evidence confidence vocabulary.
 func ValidAgentPresence(presence string) bool {
 	return presence == AgentPresenceReported || presence == AgentPresenceDetected
+}
+
+// ValidAgentLineageKind validates the closed lineage relation vocabulary.
+func ValidAgentLineageKind(kind string) bool {
+	switch kind {
+	case "", AgentLineageFork, AgentLineageSpawn, AgentLineageContinuation:
+		return true
+	default:
+		return false
+	}
+}
+
+// NormalizeAgentLineageKind trims/lowercases a lineage relation kind.
+func NormalizeAgentLineageKind(raw string) (string, bool) {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if !ValidAgentLineageKind(s) {
+		return "", false
+	}
+	return s, true
 }
 
 // ValidAgentPaneID checks a tmux pane ID of the form "%<digits>".
@@ -442,6 +528,19 @@ func DecodeAgentMarker(raw []byte) (AgentMarker, bool) {
 		}
 		m.Title = cleanTitle
 	}
+	if m.ParentID != "" {
+		if !ValidAgentID(m.ParentID) || (m.ID != "" && m.ParentID == m.ID) {
+			return AgentMarker{}, false
+		}
+	}
+	rel, ok := NormalizeAgentLineageKind(m.Relation)
+	if !ok {
+		return AgentMarker{}, false
+	}
+	if m.ParentID == "" && rel != "" {
+		return AgentMarker{}, false
+	}
+	m.Relation = rel
 	if m.ReportedAt < 0 {
 		return AgentMarker{}, false
 	}
@@ -471,6 +570,17 @@ func (a *AgentOccupant) Valid() bool {
 			return false
 		}
 	}
+	if a.ParentAgentID != "" {
+		if !ValidAgentID(a.ParentAgentID) || (a.ID != "" && a.ParentAgentID == a.ID) {
+			return false
+		}
+	}
+	if !ValidAgentLineageKind(a.LineageKind) {
+		return false
+	}
+	if a.ParentAgentID == "" && a.LineageKind != "" {
+		return false
+	}
 	if a.ReportedAt < 0 {
 		return false
 	}
@@ -486,15 +596,39 @@ func (a *AgentOccupant) Valid() bool {
 	if a.FirstSeenAt < 0 || a.LastActiveAt < 0 {
 		return false
 	}
+	if a.Lineage != nil {
+		if a.Lineage.ParentHandle != "" && !ValidAgentHandle(a.Lineage.ParentHandle) {
+			return false
+		}
+		if a.Lineage.ParentAgentID != "" && !ValidAgentID(a.Lineage.ParentAgentID) {
+			return false
+		}
+		if a.Lineage.ParentLabel != "" {
+			clean, ok := SanitizeAgentText(a.Lineage.ParentLabel, 96)
+			if !ok || clean != a.Lineage.ParentLabel {
+				return false
+			}
+		}
+		if !ValidAgentLineageKind(a.Lineage.Kind) {
+			return false
+		}
+		if a.Lineage.Source != "" && a.Lineage.Source != "auto" && a.Lineage.Source != "manual" {
+			return false
+		}
+	}
 	return true
 }
 
-// Clone returns a shallow copy of the occupant (nil-safe).
+// Clone returns a deep copy of the occupant (nil-safe).
 func (a *AgentOccupant) Clone() *AgentOccupant {
 	if a == nil {
 		return nil
 	}
 	cp := *a
+	if a.Lineage != nil {
+		ln := *a.Lineage
+		cp.Lineage = &ln
+	}
 	return &cp
 }
 
