@@ -278,6 +278,7 @@ export class WorkspaceInventory {
   private readonly consumedHandles = new Set<string>();
   private current?: InventorySnapshot;
   private currentFetchedAtMs = 0;
+  private agentMetadataDirty = false;
   private inflight?: Readonly<{ readOrder: number; promise: Promise<InventorySnapshot> }>;
   private requests = 0;
 
@@ -295,7 +296,8 @@ export class WorkspaceInventory {
   requestCount(): number { return this.requests; }
   latest(): InventorySnapshot | undefined { return this.current; }
   latestAgeMs(): number { return this.current && this.currentFetchedAtMs > 0 ? Math.max(0, Date.now() - this.currentFetchedAtMs) : Number.POSITIVE_INFINITY; }
-  invalidate(): void { this.currentFetchedAtMs = 0; }
+  agentInventoryAgeMs(): number { return this.agentMetadataDirty ? Number.POSITIVE_INFINITY : this.latestAgeMs(); }
+  invalidateAgentMetadata(): void { this.agentMetadataDirty = true; }
   patchAgentRecord(record: AgentRegistryRecord): boolean {
     if (!this.current) return false;
     let changed = false;
@@ -437,6 +439,7 @@ export class WorkspaceInventory {
           this.consumedHandles.clear();
           this.current = Object.freeze({ generation: ++this.generation, readOrder, inventory });
           this.currentFetchedAtMs = startedAtMs;
+          this.agentMetadataDirty = false;
         }
         return this.current;
       }).finally(() => { if (this.inflight?.promise === promise) this.inflight = undefined; });
@@ -1951,7 +1954,7 @@ export class WorkspacePage {
         host: "workspace",
         trigger: agentsBtn,
         getSessions: () => this.allInventorySessions(),
-        getInventoryAgeMs: () => this.inventory.latestAgeMs(),
+        getInventoryAgeMs: () => this.inventory.agentInventoryAgeMs(),
         getCurrentWorkspace: () => this.currentAgentGroupWorkspace(),
         getSavedWorkspaces: () => this.orderedWorkspaces(),
         getActiveDraftScope: () => {
@@ -8617,7 +8620,7 @@ export class WorkspacePage {
 
   private notifyPaneLifecycleForAgents(invalidateInventory: boolean): void {
     if (this.torndown) return;
-    if (invalidateInventory) this.inventory.invalidate();
+    if (invalidateInventory) this.inventory.invalidateAgentMetadata();
     this.agentsMenu?.sync();
     this.dashboardOverlay?.syncContext();
     if (invalidateInventory && this.agentsMenu?.isOpen()) {
