@@ -26,6 +26,7 @@ var expectCommandRE = regexp.MustCompile(`^[A-Za-z0-9._+@:/ -]{1,128}$`)
 type sessionPaneFact struct {
 	command     string
 	path        string
+	rawPath     string
 	pathLossy   bool
 	paneID      string
 	panePID     int

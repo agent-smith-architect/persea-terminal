@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"syscall"
 	"testing"
 	"time"
 
@@ -673,5 +674,163 @@ func TestSupersededHookMarkerFailsClosedAndMissingMetadataUnavailable(t *testing
 	_ = os.Remove(filepath.Join(sessionsDir, "752.json"))
 	if _, out := reconcileHookedAgentPane(context.Background(), env, "%6", 750, "claude", 751, 77040); out != discoveryUnavailable {
 		t.Fatalf("expected discoveryUnavailable when nested foreground claude in separate pgrp owns pane (without metadata), got %v", out)
+	}
+}
+
+func TestDiscoverAntigravityViaProcLocksFallback(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("chmod 0000 does not trigger EACCES when running as root")
+	}
+	root := t.TempDir()
+	procRoot := filepath.Join(root, "proc")
+	homeDir := filepath.Join(root, "home")
+	projectDir := filepath.Join(root, "proj")
+	presenceDir := filepath.Join(homeDir, ".gemini", "antigravity-cli", "presence")
+	for _, d := range []string{procRoot, presenceDir, projectDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	uuid1 := "bf2d070e-473e-4cb9-b8d4-431580f5e1c2"
+	uuid2 := "a32391d0-8c0c-4473-ada0-e9b648b943fc"
+	lock1 := filepath.Join(presenceDir, uuid1+".lock")
+	lock2 := filepath.Join(presenceDir, uuid2+".lock")
+	if err := os.WriteFile(lock1, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(lock2, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fi1, err := os.Lstat(lock1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fi2, err := os.Lstat(lock2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st1 := fi1.Sys().(*syscall.Stat_t)
+	st2 := fi2.Sys().(*syscall.Stat_t)
+	maj1, min1 := linuxDevMajor(uint64(st1.Dev)), linuxDevMinor(uint64(st1.Dev))
+	maj2, min2 := linuxDevMajor(uint64(st2.Dev)), linuxDevMinor(uint64(st2.Dev))
+
+	locksContent := fmt.Sprintf(
+		"1: FLOCK  ADVISORY  WRITE 801 %02x:%02x:%d 0 EOF\n"+
+			"2: POSIX  ADVISORY  READ 801 %02x:%02x:%d 0 EOF\n"+
+			"3: -> FLOCK  ADVISORY  WRITE 801 %02x:%02x:%d 0 EOF\n"+
+			"4: FLOCK  ADVISORY  WRITE 802 %02x:%02x:%d 0 EOF\n"+
+			"5: FLOCK  ADVISORY  WRITE 802 %02x:%02x:%d 0 EOF\n",
+		maj1, min1, st1.Ino,
+		maj2, min2, st2.Ino,
+		maj2, min2, st2.Ino,
+		maj1, min1, st1.Ino,
+		maj2, min2, st2.Ino,
+	)
+	if err := os.WriteFile(filepath.Join(procRoot, "locks"), []byte(locksContent), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	uid := uint32(os.Geteuid())
+	const ttyBase = 35100
+	// PID 801: unique FLOCK match (POSIX & blocked waiter on lock2 ignored); no /proc/cwd -> fallback to PaneRawPath.
+	writeFakeProc(t, procRoot, 800, 1, 800, ttyBase, 801, "bash", 1000, "", nil)
+	writeFakeProc(t, procRoot, 801, 800, 801, ttyBase, 801, "agy", 2000, "", nil)
+	// PID 802: two distinct FLOCK presence locks -> ambiguous -> discoveryUnavailable.
+	writeFakeProc(t, procRoot, 810, 1, 810, ttyBase+1, 802, "bash", 1001, "", nil)
+	writeFakeProc(t, procRoot, 802, 810, 802, ttyBase+1, 802, "agy", 2001, "", nil)
+	// PID 803: zero FLOCK presence locks -> discoveryUnavailable.
+	writeFakeProc(t, procRoot, 820, 1, 820, ttyBase+2, 803, "bash", 1002, "", nil)
+	writeFakeProc(t, procRoot, 803, 820, 803, ttyBase+2, 803, "agy", 2002, "", nil)
+
+	for _, pid := range []int{801, 802, 803} {
+		fdDir := filepath.Join(procRoot, strconv.Itoa(pid), "fd")
+		if err := os.Chmod(fdDir, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(fdDir, 0o755) })
+	}
+
+	env := agentDiscoveryEnv{
+		procRoot:    procRoot,
+		homeDir:     homeDir,
+		expectedUID: uid,
+	}
+	got := discoverBatchAgents(context.Background(), env, []discoveryCandidate{
+		{Key: "p1", PaneID: "%1", PanePID: 800, Kind: "antigravity", PaneRawPath: projectDir},
+		{Key: "p2", PaneID: "%2", PanePID: 810, Kind: "antigravity", PaneRawPath: projectDir},
+		{Key: "p3", PaneID: "%3", PanePID: 820, Kind: "antigravity", PaneRawPath: projectDir},
+	})
+	d1, ok := got["p1"]
+	if !ok || d1.ID != uuid1 || d1.LaunchCWD != projectDir || d1.PID != 801 || d1.Start != 2000 {
+		t.Fatalf("expected p1 resolved via /proc/locks fallback with PaneRawPath CWD, got %+v", got)
+	}
+	if _, ok := got["p2"]; ok {
+		t.Fatalf("ambiguous 2-lock /proc/locks process must not resolve: %+v", got["p2"])
+	}
+	if _, ok := got["p3"]; ok {
+		t.Fatalf("unlocking agy process must not resolve: %+v", got["p3"])
+	}
+	if disc, out := discoverSinglePaneAgent(context.Background(), env, "%1", 800, "antigravity", "", false); out != discoveryMatched || disc.ID != uuid1 {
+		t.Fatalf("expected single-pane /proc/locks match, got out=%v disc=%+v", out, disc)
+	}
+	if _, out := discoverSinglePaneAgent(context.Background(), env, "%2", 810, "antigravity", "", false); out != discoveryUnavailable {
+		t.Fatalf("expected discoveryUnavailable for ambiguous /proc/locks, got %v", out)
+	}
+	if _, out := discoverSinglePaneAgent(context.Background(), env, "%3", 820, "antigravity", "", false); out != discoveryUnavailable {
+		t.Fatalf("expected discoveryUnavailable for unlocked live agy, got %v", out)
+	}
+}
+
+func TestCodexDiscoveryPaneRawPathFallback(t *testing.T) {
+	root := t.TempDir()
+	procRoot := filepath.Join(root, "proc")
+	homeDir := filepath.Join(root, "home")
+	longBase := filepath.Join(root, "long",
+		"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+		"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+		"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+		"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd")
+	longA := filepath.Join(longBase, "dirA")
+	longB := filepath.Join(longBase, "dirB")
+	for _, d := range []string{procRoot, homeDir, longA, longB} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	uid := uint32(os.Geteuid())
+	// Intentionally pass empty cwd so /proc/901/cwd does not exist (simulating cross-GID EACCES).
+	writeFakeProc(t, procRoot, 900, 1, 900, 35200, 901, "bash", 1000, "", nil)
+	writeFakeProc(t, procRoot, 901, 900, 901, 35200, 901, "codex", 2000, "", nil)
+
+	env := agentDiscoveryEnv{
+		procRoot:    procRoot,
+		homeDir:     homeDir,
+		expectedUID: uid,
+		queryCodexDaemon: func(context.Context, string, uint32) ([]codexLoadedThread, bool) {
+			return []codexLoadedThread{
+				{
+					ID:      "01a2991c-0010-7000-8000-000000000010",
+					CWD:     longA[:256],
+					NormCWD: evalCleanPath(longA),
+					Name:    "Cross GID task",
+					State:   proto.AgentStateIdle,
+				},
+				{
+					ID:      "01a2991c-0011-7000-8000-000000000011",
+					CWD:     longB[:256],
+					NormCWD: evalCleanPath(longB),
+					Name:    "Other dir task",
+					State:   proto.AgentStateIdle,
+				},
+			}, true
+		},
+	}
+	got := discoverBatchAgents(context.Background(), env, []discoveryCandidate{
+		{Key: "cxFallback", PaneID: "%1", PanePID: 900, Kind: "codex", PaneRawPath: longA, PaneTitle: "Cross GID task | dirA"},
+	})
+	d, ok := got["cxFallback"]
+	if !ok || d.ID != "01a2991c-0010-7000-8000-000000000010" || d.PID != 901 || d.Start != 2000 {
+		t.Fatalf("expected Codex match via PaneRawPath fallback, got %+v", got)
 	}
 }

@@ -2667,13 +2667,14 @@ func (s *Server) inventoryWithWitness(writer *lockedWriter, witnessMode string) 
 				hasUID = true
 			}
 			candidates = append(candidates, discoveryCandidate{
-				Key:        physKey,
-				PaneID:     fact.paneID,
-				PanePID:    fact.panePID,
-				Kind:       targetKind,
-				PaneTitle:  fact.title,
-				TitleLossy: fact.titleLossy,
-				LiveMarker: liveMarker,
+				Key:         physKey,
+				PaneID:      fact.paneID,
+				PanePID:     fact.panePID,
+				Kind:        targetKind,
+				PaneRawPath: fact.rawPath,
+				PaneTitle:   fact.title,
+				TitleLossy:  fact.titleLossy,
+				LiveMarker:  liveMarker,
 			})
 		}
 	}
@@ -2846,6 +2847,7 @@ func (s *Server) readInventoryServer(server config.TmuxServer, budget int) inven
 					fact := sessionPaneFact{
 						command:   sanitizePaneFact(parts[1], 64),
 						path:      sanitizedPath,
+						rawPath:   parts[2],
 						pathLossy: sanitizedPath != parts[2],
 					}
 					if len(parts) >= 6 {
