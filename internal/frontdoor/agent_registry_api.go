@@ -17,9 +17,11 @@ import (
 )
 
 const (
-	agentRegistryRecoveryInterval = 60 * time.Second
-	agentRegistryRecoveryMaxAge   = 55 * time.Second
-	agentRefDescriptorMaxBytes    = 128 << 10
+	agentRegistryRecoveryInterval     = 60 * time.Second
+	agentRegistryRecoveryMaxAge       = 55 * time.Second
+	agentRegistryLiveRecoveryInterval = 10 * time.Second
+	agentRegistryLiveRecoveryMaxAge   = 9 * time.Second
+	agentRefDescriptorMaxBytes        = 128 << 10
 )
 
 var errBrokerAgentSnapshotUnsupported = errors.New("broker does not support guarded agent snapshots")
@@ -75,6 +77,22 @@ type publicAgentLiveView struct {
 	Visit      uint32 `json:"visit,omitempty"`
 }
 
+type publicAgentLineageParent struct {
+	Handle   string              `json:"handle"`
+	Label    string              `json:"label"`
+	Provider publicAgentProvider `json:"provider"`
+}
+
+type publicAgentLineage struct {
+	ParentHandle  string                    `json:"parent_handle,omitempty"`
+	ParentAgentID string                    `json:"parent_agent_id,omitempty"`
+	Kind          string                    `json:"kind,omitempty"`
+	Source        string                    `json:"source,omitempty"`
+	RootHandle    string                    `json:"root_handle,omitempty"`
+	ChildHandles  []string                  `json:"child_handles,omitempty"`
+	Parent        *publicAgentLineageParent `json:"parent,omitempty"`
+}
+
 // publicAgentSessionView is the unified projection returned by browser APIs,
 // agent API listings, and detail endpoints.
 type publicAgentSessionView struct {
@@ -93,6 +111,7 @@ type publicAgentSessionView struct {
 	EndedAt           *int64                 `json:"ended_at,omitempty"`
 	Revision          string                 `json:"revision"`
 	Live              *publicAgentLiveView   `json:"live,omitempty"`
+	Lineage           *publicAgentLineage    `json:"lineage,omitempty"`
 	Terminals         []publicAgentTerminal  `json:"terminals"`
 	Workspaces        []publicAgentWorkspace `json:"workspaces"`
 	CurrentWorkspaces []AgentWorkspaceRef    `json:"current_workspaces,omitempty"`
@@ -122,6 +141,7 @@ type agentRefDescriptor struct {
 	FirstSeenAt       string                 `json:"first_seen_at"`
 	LastActiveAt      string                 `json:"last_active_at"`
 	EndedAt           *string                `json:"ended_at,omitempty"`
+	Lineage           *publicAgentLineage    `json:"lineage,omitempty"`
 	CurrentTerminals  []publicAgentTerminal  `json:"current_terminals"`
 	LastTerminal      *publicAgentTerminal   `json:"last_terminal,omitempty"`
 	Terminals         []publicAgentTerminal  `json:"terminals"`
@@ -312,6 +332,10 @@ func applyLiveSummaryToOccupant(occ *proto.AgentOccupant, auth proto.Authority, 
 		occ.FirstSeenAt = sum.FirstSeenAt
 		occ.LastActiveAt = sum.LastActiveAt
 		occ.Revision = sum.Revision
+		if sum.Lineage != nil {
+			ln := *sum.Lineage
+			occ.Lineage = &ln
+		}
 	}
 }
 
@@ -355,18 +379,40 @@ func (s *Server) probeAgentPaneCtx(ctx context.Context, pane agentUnresolvedPane
 }
 
 type liveSessionLookupResult struct {
-	aliveByAuth map[string]bool
-	nameByAuth  map[string]string
-	aliasByAuth map[string]string
-	allComplete bool
+	aliveByAuth           map[string]bool
+	nameByAuth            map[string]string
+	aliasByAuth           map[string]string
+	unavailableAuths      map[string]bool
+	unavailableHandles    map[string]bool
+	unavailableProbeKinds map[string]bool
+	inventoryUnavailable  bool
+	allComplete           bool
+}
+
+func (l liveSessionLookupResult) completeForRecord(rec AgentRegistryRecord) bool {
+	if !l.allComplete {
+		return false
+	}
+	if l.unavailableHandles[rec.Handle] {
+		return false
+	}
+	for _, v := range rec.Visits {
+		if v.EndedAt == nil && l.unavailableAuths[authorityKey(v.Authority)] {
+			return false
+		}
+	}
+	return true
 }
 
 func emptyLiveSessionLookup() liveSessionLookupResult {
 	return liveSessionLookupResult{
-		aliveByAuth: map[string]bool{},
-		nameByAuth:  map[string]string{},
-		aliasByAuth: map[string]string{},
-		allComplete: false,
+		aliveByAuth:           map[string]bool{},
+		nameByAuth:            map[string]string{},
+		aliasByAuth:           map[string]string{},
+		unavailableAuths:      map[string]bool{},
+		unavailableHandles:    map[string]bool{},
+		unavailableProbeKinds: map[string]bool{},
+		allComplete:           false,
 	}
 }
 
@@ -387,19 +433,25 @@ func (s *Server) cachedLiveSessionLookup(ctx context.Context, targetRealm string
 		}
 	}
 	return liveSessionLookupResult{
-		aliveByAuth: alive,
-		nameByAuth:  names,
-		aliasByAuth: aliases,
-		allComplete: false,
+		aliveByAuth:           alive,
+		nameByAuth:            names,
+		aliasByAuth:           aliases,
+		unavailableAuths:      map[string]bool{},
+		unavailableHandles:    map[string]bool{},
+		unavailableProbeKinds: map[string]bool{},
+		allComplete:           false,
 	}
 }
 
 func (s *Server) liveSessionLookup(ctx context.Context, targetRealm string, probeUnresolved bool) liveSessionLookupResult {
 	out := liveSessionLookupResult{
-		aliveByAuth: map[string]bool{},
-		nameByAuth:  map[string]string{},
-		aliasByAuth: map[string]string{},
-		allComplete: true,
+		aliveByAuth:           map[string]bool{},
+		nameByAuth:            map[string]string{},
+		aliasByAuth:           map[string]string{},
+		unavailableAuths:      map[string]bool{},
+		unavailableHandles:    map[string]bool{},
+		unavailableProbeKinds: map[string]bool{},
+		allComplete:           true,
 	}
 	aliasByAuth := s.activeAliasMap()
 	wsBySession := s.workspaceRefsBySession()
@@ -457,10 +509,11 @@ func (s *Server) liveSessionLookup(ctx context.Context, targetRealm string, prob
 				if !ss.Authority.Valid() {
 					continue
 				}
-				if ss.AgentWitness != nil && ss.AgentWitness.Evidence == proto.AgentWitnessUnavailable {
-					out.allComplete = false
-				}
 				ak := authorityKey(ss.Authority)
+				if ss.AgentWitness != nil && ss.AgentWitness.Evidence == proto.AgentWitnessUnavailable {
+					out.unavailableAuths[ak] = true
+					out.inventoryUnavailable = true
+				}
 				out.aliveByAuth[ak] = true
 				if ss.Name != "" {
 					out.nameByAuth[ak] = ss.Name
@@ -474,7 +527,11 @@ func (s *Server) liveSessionLookup(ctx context.Context, targetRealm string, prob
 			for _, u := range unresolved {
 				ev := s.probeAgentPaneCtx(ctx, u)
 				if ev == proto.AgentWitnessUnavailable {
-					out.allComplete = false
+					out.unavailableHandles[u.Handle] = true
+					out.unavailableAuths[authorityKey(u.Authority)] = true
+					if canon := proto.CanonicalAgentKind(u.Kind); canon != "" {
+						out.unavailableProbeKinds[canon] = true
+					}
 				}
 				s.agentRegistry.reconcilePaneProbe(u, ev)
 			}
@@ -491,14 +548,43 @@ type projectedTerminalAgg struct {
 	hasOpen  bool
 }
 
+func buildPublicLineage(handle string, linMap map[string]resolvedAgentLineage) *publicAgentLineage {
+	if len(linMap) == 0 {
+		return nil
+	}
+	ln, ok := linMap[handle]
+	if !ok || (ln.ParentHandle == "" && ln.ParentAgentID == "" && len(ln.ChildHandles) == 0) {
+		return nil
+	}
+	pub := &publicAgentLineage{
+		ParentHandle:  ln.ParentHandle,
+		ParentAgentID: ln.ParentAgentID,
+		Kind:          ln.Kind,
+		Source:        ln.Source,
+		RootHandle:    ln.RootHandle,
+	}
+	if len(ln.ChildHandles) > 0 {
+		pub.ChildHandles = append([]string(nil), ln.ChildHandles...)
+	}
+	if ln.ParentHandle != "" {
+		pub.Parent = &publicAgentLineageParent{
+			Handle:   ln.ParentHandle,
+			Label:    ln.ParentLabel,
+			Provider: publicProviderInfo(ln.ParentKind),
+		}
+	}
+	return pub
+}
+
 func projectAgentRecord(
 	rec AgentRegistryRecord,
 	includeVisits bool,
 	includeDraftScope bool,
 	live liveSessionLookupResult,
 	wsBySession map[string][]AgentWorkspaceRef,
+	linMap map[string]resolvedAgentLineage,
 ) publicAgentSessionView {
-	view, _ := projectAgentRecordWithTerminals(rec, includeVisits, includeDraftScope, live, wsBySession)
+	view, _ := projectAgentRecordWithTerminals(rec, includeVisits, includeDraftScope, live, wsBySession, linMap)
 	return view
 }
 
@@ -508,6 +594,7 @@ func projectAgentRecordWithTerminals(
 	includeDraftScope bool,
 	live liveSessionLookupResult,
 	wsBySession map[string][]AgentWorkspaceRef,
+	linMap map[string]resolvedAgentLineage,
 ) (publicAgentSessionView, []projectedTerminalAgg) {
 	effStatus := "past"
 	if rec.Status == "live" {
@@ -666,7 +753,10 @@ func projectAgentRecordWithTerminals(
 	cmds := publicAgentCommands{
 		Describe: fmt.Sprintf("persea-terminal agent describe %s --json", rec.Handle),
 	}
-	if effStatus == "live" && openLiveVisits == 1 && latestLiveVisit != nil && latestLiveVisit.PaneID != "" && latestLiveVisit.MarkerGen != "" {
+	// Only emit actionable guarded read commands when the open live visit is
+	// backed by a read-eligible hook fence (suppress for process/inferred witnesses).
+	visitReadEligible := latestLiveVisit != nil && (latestLiveVisit.ReadEligible || (latestLiveVisit.WitnessSource == "" && latestLiveVisit.MarkerGen != ""))
+	if effStatus == "live" && openLiveVisits == 1 && visitReadEligible && latestLiveVisit.PaneID != "" && latestLiveVisit.MarkerGen != "" {
 		cmds.Read = fmt.Sprintf("persea-terminal agent read %s --lines 80", rec.Handle)
 	}
 
@@ -732,6 +822,7 @@ func projectAgentRecordWithTerminals(
 		EndedAt:           endedUnix,
 		Revision:          strconv.FormatUint(rec.Revision, 10),
 		Live:              liveView,
+		Lineage:           buildPublicLineage(rec.Handle, linMap),
 		Terminals:         terminals,
 		Workspaces:        workspaces,
 		CurrentWorkspaces: currentWorkspaces,
@@ -746,15 +837,16 @@ func buildAgentRefDescriptor(
 	rec AgentRegistryRecord,
 	live liveSessionLookupResult,
 	wsBySession map[string][]AgentWorkspaceRef,
+	linMap map[string]resolvedAgentLineage,
 	now time.Time,
 	omitLaunchPaths bool,
 ) agentRefDescriptor {
-	view, termAggs := projectAgentRecordWithTerminals(rec, true, false, live, wsBySession)
+	view, termAggs := projectAgentRecordWithTerminals(rec, true, false, live, wsBySession, linMap)
 	cmds := view.Commands
 	status := "ended"
 	liveState := ""
 	if view.Status == "live" {
-		if !live.allComplete {
+		if !live.completeForRecord(rec) {
 			// Incomplete or discarded live refresh cannot corroborate a
 			// previously live agent: downgrade to unknown and suppress
 			// actionable read commands across both describe and materialized
@@ -818,6 +910,7 @@ func buildAgentRefDescriptor(
 		FirstSeenAt:       rec.FirstSeenAt.UTC().Format(time.RFC3339),
 		LastActiveAt:      rec.LastActiveAt.UTC().Format(time.RFC3339),
 		EndedAt:           endedStr,
+		Lineage:           view.Lineage,
 		CurrentTerminals:  curTerms,
 		LastTerminal:      lastTerm,
 		Terminals:         view.Terminals,
@@ -831,61 +924,25 @@ func buildAgentRefDescriptor(
 }
 
 func formatAgentRefHandoffText(desc agentRefDescriptor, stagedPath string) string {
-	var parts []string
-	parts = append(parts, "Persea agent "+desc.Handle)
-	prov := desc.Provider.Label
-	if desc.Role == proto.AgentRoleSubagent {
-		prov += " sub-agent"
-	} else if desc.Role == proto.AgentRoleWorker {
-		prov += " worker"
+	tmuxName := ""
+	tmuxIsLast := false
+	if desc.Status == "live" && len(desc.CurrentTerminals) > 0 {
+		tmuxName = desc.CurrentTerminals[0].Name
+	} else if desc.LastTerminal != nil {
+		tmuxName = desc.LastTerminal.Name
+		tmuxIsLast = desc.Status != "live"
 	}
-	parts = append(parts, prov)
-	displayTitle := desc.Alias
-	if displayTitle == "" {
-		displayTitle = desc.Title
-	}
-	if displayTitle != "" {
-		if clean := sanitizeHandoffTextPart(displayTitle, 80); clean != "" {
-			parts = append(parts, `"`+clean+`"`)
-		}
-	}
-	switch desc.Status {
-	case "live":
-		switch desc.LiveState {
-		case proto.AgentStateWorking:
-			parts = append(parts, "Working")
-		case proto.AgentStateAttention:
-			parts = append(parts, "Needs attention")
-		case proto.AgentStateIdle:
-			parts = append(parts, "Idle")
-		default:
-			parts = append(parts, "Live")
-		}
-	case "ended":
-		parts = append(parts, "Ended")
-	default:
-		parts = append(parts, "Unknown")
-	}
-	if desc.LastTerminal != nil {
-		termLabel := sanitizeHandoffTextPart(desc.LastTerminal.Name, 64)
-		if desc.LastTerminal.Alias != "" {
-			if al := sanitizeHandoffTextPart(desc.LastTerminal.Alias, 64); al != "" && al != termLabel {
-				termLabel = al + " (" + termLabel + ")"
-			}
-		}
-		if termLabel != "" {
-			parts = append(parts, termLabel)
-		}
-	}
-	line1 := strings.Join(parts, " · ")
-	if stagedPath != "" {
-		return line1 + "\nRef file: " + stagedPath + " (describe: " + desc.Commands.Describe + ")"
-	}
-	lines := []string{line1, desc.Commands.Describe}
-	if desc.Commands.Read != "" {
-		lines = append(lines, desc.Commands.Read)
-	}
-	return strings.Join(lines, "\n")
+	return formatAgentRefLine(agentRefLineFields{
+		Handle:      desc.Handle,
+		Kind:        desc.Provider.Kind,
+		Role:        desc.Role,
+		Name:        desc.Alias,
+		Tmux:        tmuxName,
+		TmuxIsLast:  tmuxIsLast,
+		SID:         desc.AgentID,
+		JSONPath:    stagedPath,
+		DescribeCmd: desc.Commands.Describe,
+	})
 }
 
 func parseSinceDuration(raw string) (time.Duration, bool) {
@@ -946,7 +1003,7 @@ func (s *Server) listAgentSessions(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	for k, vals := range q {
 		switch k {
-		case "status", "q", "workspace", "terminal", "kind", "role", "realm", "since", "limit", "cursor", "refresh":
+		case "status", "q", "workspace", "terminal", "kind", "role", "realm", "since", "limit", "cursor", "refresh", "lineage":
 			if len(vals) != 1 {
 				writeAgentError(w, http.StatusBadRequest, "invalid_request", "duplicate query parameter "+k)
 				return
@@ -964,16 +1021,30 @@ func (s *Server) listAgentSessions(w http.ResponseWriter, r *http.Request) {
 		writeAgentError(w, http.StatusBadRequest, "invalid_status", "status must be live, past, or all")
 		return
 	}
+	lineageOnly := false
+	if rawLin := strings.TrimSpace(q.Get("lineage")); rawLin != "" {
+		if rawLin == "1" || rawLin == "true" {
+			lineageOnly = true
+		} else if rawLin != "0" && rawLin != "false" {
+			writeAgentError(w, http.StatusBadRequest, "invalid_lineage", "lineage must be 0 or 1")
+			return
+		}
+	}
 	since, ok := parseSinceDuration(q.Get("since"))
 	if !ok {
 		writeAgentError(w, http.StatusBadRequest, "invalid_since", "invalid since duration")
 		return
 	}
+	maxLim := 100
 	limit := 50
+	if lineageOnly {
+		maxLim = 500
+		limit = 500
+	}
 	if rawLim := strings.TrimSpace(q.Get("limit")); rawLim != "" {
 		n, err := strconv.Atoi(rawLim)
-		if err != nil || n < 1 || n > 100 {
-			writeAgentError(w, http.StatusBadRequest, "invalid_limit", "limit must be between 1 and 100")
+		if err != nil || n < 1 || n > maxLim {
+			writeAgentError(w, http.StatusBadRequest, "invalid_limit", fmt.Sprintf("limit must be between 1 and %d", maxLim))
 			return
 		}
 		limit = n
@@ -994,18 +1065,19 @@ func (s *Server) listAgentSessions(w http.ResponseWriter, r *http.Request) {
 	isBrowser := !strings.HasPrefix(r.URL.Path, "/api/agent/v1/")
 	peerUID := s.agentRegistryPeerUIDFilter(r)
 
-	items, nextCursor, counts, err := s.agentRegistry.list(agentRegistryFilter{
-		Realm:     strings.TrimSpace(q.Get("realm")),
-		BrokerUID: peerUID,
-		Status:    status,
-		Kind:      strings.TrimSpace(q.Get("kind")),
-		Role:      strings.TrimSpace(q.Get("role")),
-		Workspace: strings.TrimSpace(q.Get("workspace")),
-		Terminal:  strings.TrimSpace(q.Get("terminal")),
-		Query:     strings.TrimSpace(q.Get("q")),
-		Since:     since,
-		Limit:     limit,
-		Cursor:    strings.TrimSpace(q.Get("cursor")),
+	items, linMap, nextCursor, counts, err := s.agentRegistry.list(agentRegistryFilter{
+		Realm:       strings.TrimSpace(q.Get("realm")),
+		BrokerUID:   peerUID,
+		Status:      status,
+		Kind:        strings.TrimSpace(q.Get("kind")),
+		Role:        strings.TrimSpace(q.Get("role")),
+		Workspace:   strings.TrimSpace(q.Get("workspace")),
+		Terminal:    strings.TrimSpace(q.Get("terminal")),
+		Query:       strings.TrimSpace(q.Get("q")),
+		Since:       since,
+		Limit:       limit,
+		Cursor:      strings.TrimSpace(q.Get("cursor")),
+		LineageOnly: lineageOnly,
 	})
 	if err != nil {
 		writeAgentError(w, http.StatusServiceUnavailable, "agent_registry_unavailable", "")
@@ -1013,7 +1085,7 @@ func (s *Server) listAgentSessions(w http.ResponseWriter, r *http.Request) {
 	}
 	projected := make([]publicAgentSessionView, 0, len(items))
 	for _, rec := range items {
-		projected = append(projected, projectAgentRecord(rec, false, isBrowser, live, wsBySession))
+		projected = append(projected, projectAgentRecord(rec, false, isBrowser, live, wsBySession, linMap))
 	}
 	resp := map[string]any{
 		"items":  projected,
@@ -1052,8 +1124,9 @@ func (s *Server) getAgentSessionDetail(w http.ResponseWriter, r *http.Request) {
 		rec = refreshed
 	}
 	wsBySession := s.workspaceRefsBySession()
+	linMap := s.agentRegistry.lineageMap()
 	isBrowser := !strings.HasPrefix(r.URL.Path, "/api/agent/v1/")
-	view := projectAgentRecord(rec, true, isBrowser, live, wsBySession)
+	view := projectAgentRecord(rec, true, isBrowser, live, wsBySession, linMap)
 	writeAgentJSON(w, http.StatusOK, view)
 }
 
@@ -1076,8 +1149,10 @@ func (s *Server) patchAgentSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct {
-		Alias       *string `json:"alias"`
-		Description *string `json:"description"`
+		Alias        *string `json:"alias"`
+		Description  *string `json:"description"`
+		ParentHandle *string `json:"parent_handle"`
+		LineageKind  *string `json:"lineage_kind"`
 	}
 	if err := decodeBoundedJSON(w, r, 4096, &body); err != nil {
 		if errors.Is(err, errRequestTooLarge) {
@@ -1087,16 +1162,22 @@ func (s *Server) patchAgentSession(w http.ResponseWriter, r *http.Request) {
 		writeAgentError(w, http.StatusBadRequest, "invalid_request", "")
 		return
 	}
-	if body.Alias == nil && body.Description == nil {
-		writeAgentError(w, http.StatusBadRequest, "invalid_request", "alias or description is required")
+	if body.Alias == nil && body.Description == nil && body.ParentHandle == nil && body.LineageKind == nil {
+		writeAgentError(w, http.StatusBadRequest, "invalid_request", "alias, description, or lineage field is required")
+		return
+	}
+	if (body.ParentHandle != nil || body.LineageKind != nil) && expectedRev == nil {
+		writeAgentError(w, http.StatusPreconditionRequired, "if_match_required", "If-Match revision header is required for lineage updates")
 		return
 	}
 	peerUID := s.agentRegistryPeerUIDFilter(r)
-	updated, err := s.agentRegistry.annotate(handle, expectedRev, peerUID, body.Alias, body.Description)
+	updated, err := s.agentRegistry.annotate(handle, expectedRev, peerUID, body.Alias, body.Description, body.ParentHandle, body.LineageKind)
 	if err != nil {
 		switch {
 		case errors.Is(err, errAgentRegistryNotFound), errors.Is(err, errAgentRegistryForbidden):
 			writeAgentError(w, http.StatusNotFound, "agent_not_found", "")
+		case errors.Is(err, errAgentRegistryInvalidLineage):
+			writeAgentError(w, http.StatusBadRequest, "invalid_lineage", err.Error())
 		case errors.Is(err, errAgentRegistryValidation):
 			code := "invalid_description"
 			if strings.Contains(err.Error(), "alias") {
@@ -1105,9 +1186,10 @@ func (s *Server) patchAgentSession(w http.ResponseWriter, r *http.Request) {
 			writeAgentError(w, http.StatusBadRequest, code, err.Error())
 		case errors.Is(err, errAgentRegistryConflict):
 			wsBySession := s.workspaceRefsBySession()
+			linMap := s.agentRegistry.lineageMap()
 			isBrowser := !strings.HasPrefix(r.URL.Path, "/api/agent/v1/")
 			live := s.cachedLiveSessionLookup(r.Context(), updated.Realm)
-			view := projectAgentRecord(updated, false, isBrowser, live, wsBySession)
+			view := projectAgentRecord(updated, false, isBrowser, live, wsBySession, linMap)
 			writeAgentJSON(w, http.StatusConflict, map[string]any{
 				"error":  "revision_conflict",
 				"record": view,
@@ -1120,9 +1202,10 @@ func (s *Server) patchAgentSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	wsBySession := s.workspaceRefsBySession()
+	linMap := s.agentRegistry.lineageMap()
 	isBrowser := !strings.HasPrefix(r.URL.Path, "/api/agent/v1/")
 	live := s.cachedLiveSessionLookup(r.Context(), updated.Realm)
-	view := projectAgentRecord(updated, true, isBrowser, live, wsBySession)
+	view := projectAgentRecord(updated, true, isBrowser, live, wsBySession, linMap)
 	writeAgentJSON(w, http.StatusOK, view)
 }
 
@@ -1153,7 +1236,7 @@ func (s *Server) deleteAgentSession(w http.ResponseWriter, r *http.Request) {
 	// require complete fresh negative evidence so an agent that resumed during
 	// a broker outage can never be deleted.
 	live := s.liveSessionLookup(r.Context(), rec.Realm, true)
-	if !live.allComplete {
+	if !live.allComplete || live.inventoryUnavailable || live.unavailableHandles[handle] || live.unavailableProbeKinds[proto.CanonicalAgentKind(rec.Kind)] {
 		writeAgentError(w, http.StatusServiceUnavailable, "broker_unavailable", "unable to verify agent liveness before removal")
 		return
 	}
@@ -1296,7 +1379,8 @@ func (s *Server) materializeAgentSessionRef(w http.ResponseWriter, r *http.Reque
 		}
 	}
 
-	desc := buildAgentRefDescriptor(rec, live, wsBySession, time.Now().UTC(), crossRealm)
+	linMap := s.agentRegistry.lineageMap()
+	desc := buildAgentRefDescriptor(rec, live, wsBySession, linMap, time.Now().UTC(), crossRealm)
 	rawJSON, err := json.MarshalIndent(desc, "", "  ")
 	if err != nil || len(rawJSON) > agentRefDescriptorMaxBytes {
 		writeAgentError(w, http.StatusInternalServerError, "descriptor_failed", "")
@@ -1512,7 +1596,8 @@ func (s *Server) agentDescribeHandle(w http.ResponseWriter, r *http.Request, han
 		rec = refreshed
 	}
 	wsBySession := s.workspaceRefsBySession()
-	desc := buildAgentRefDescriptor(rec, live, wsBySession, time.Now().UTC(), false)
+	linMap := s.agentRegistry.lineageMap()
+	desc := buildAgentRefDescriptor(rec, live, wsBySession, linMap, time.Now().UTC(), false)
 
 	resolution := "ended"
 	if desc.Status == "unknown" {
@@ -1527,6 +1612,7 @@ func (s *Server) agentDescribeHandle(w http.ResponseWriter, r *http.Request, han
 		}
 	}
 
+	recComplete := live.completeForRecord(rec)
 	resp := map[string]any{
 		"version":            agentAPIVersion,
 		"schema":             desc.Schema,
@@ -1534,7 +1620,7 @@ func (s *Server) agentDescribeHandle(w http.ResponseWriter, r *http.Request, han
 		"realm":              desc.Realm,
 		"status":             desc.Status,
 		"resolution":         resolution,
-		"conversation_match": desc.Status == "live" && resolution != "ambiguous" && live.allComplete,
+		"conversation_match": desc.Status == "live" && resolution != "ambiguous" && recComplete,
 		"provider":           desc.Provider,
 		"agent_id":           desc.AgentID,
 		"role":               desc.Role,
@@ -1557,7 +1643,10 @@ func (s *Server) agentDescribeHandle(w http.ResponseWriter, r *http.Request, han
 		"commands":           desc.Commands,
 		"observed_at":        desc.GeneratedAt,
 	}
-	if desc.Commands.Read != "" && live.allComplete {
+	if desc.Lineage != nil {
+		resp["lineage"] = desc.Lineage
+	}
+	if desc.Commands.Read != "" && recComplete {
 		resp["snapshot_command"] = desc.Commands.Read
 	}
 	writeAgentJSON(w, http.StatusOK, resp)
@@ -1592,7 +1681,7 @@ func (s *Server) agentSnapshotHandle(w http.ResponseWriter, r *http.Request, han
 	if refreshed, ok, gerr := s.agentRegistry.get(handle); gerr == nil && ok {
 		rec = refreshed
 	}
-	if !live.allComplete || rec.Unverified {
+	if !live.completeForRecord(rec) || rec.Unverified {
 		writeAgentError(w, http.StatusServiceUnavailable, "evidence_incomplete", "unable to verify current agent occupancy")
 		return
 	}
@@ -1629,6 +1718,10 @@ func (s *Server) agentSnapshotHandle(w http.ResponseWriter, r *http.Request, han
 		return
 	} else {
 		chosen = openVisits[0]
+	}
+	if !chosen.ReadEligible && !(chosen.WitnessSource == "" && chosen.MarkerGen != "") {
+		writeAgentError(w, http.StatusServiceUnavailable, "evidence_incomplete", "guarded output snapshots require a hook-fenced marker witness")
+		return
 	}
 	if !proto.ValidAgentPaneID(chosen.PaneID) || !proto.ValidAgentGen(chosen.MarkerGen) {
 		writeAgentError(w, http.StatusServiceUnavailable, "evidence_incomplete", "corroborated pane and marker generation witness required")
@@ -1690,7 +1783,7 @@ func (s *Server) maintainAgentRegistry(ctx context.Context) {
 	if s.agentRegistry == nil || s.agentRegistryErr != nil {
 		return
 	}
-	recovery := time.NewTicker(agentRegistryRecoveryInterval)
+	recovery := time.NewTicker(agentRegistryLiveRecoveryInterval)
 	defer recovery.Stop()
 	var flushTimer *time.Timer
 	var flushC <-chan time.Time
@@ -1756,7 +1849,11 @@ func (s *Server) maintainAgentRegistry(ctx context.Context) {
 			aliasByAuth := s.activeAliasMap()
 			wsBySession := s.workspaceRefsBySession()
 			for _, realm := range s.cfg.Realms {
-				if !s.agentRegistry.realmNeedsRecovery(realm.Name, agentRegistryRecoveryMaxAge) {
+				maxAge := agentRegistryRecoveryMaxAge
+				if s.agentRegistry.realmHasLiveRecords(realm.Name) {
+					maxAge = agentRegistryLiveRecoveryMaxAge
+				}
+				if !s.agentRegistry.realmNeedsRecovery(realm.Name, maxAge) {
 					continue
 				}
 				scanCtx, cancel := context.WithTimeout(ctx, 3*time.Second)

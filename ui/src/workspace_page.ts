@@ -64,10 +64,10 @@ import {
 import { renderWorkspaceDiagram } from "./workspace_diagram";
 import { agentsIcon, chevronDownIcon, dashboardIcon, filesTreeIcon, notesIcon, shellIcon, workspaceFolderIcon } from "./workspace_icons";
 import { AgentsMenu } from "./agents_menu";
-import type { AgentInsertTarget } from "./agent_row";
+import type { AgentInsertTarget, AgentPaneState } from "./agent_row";
 import type { AgentGroupCurrentWorkspace } from "./agent_groups";
 import { readAgentPreferences } from "./agent_preferences";
-import type { AgentRegistryRecord } from "./agent_registry_client";
+import { AGENT_PATCHED_EVENT, type AgentRegistryRecord } from "./agent_registry_client";
 import { unifiedAdoptURL } from "./terminal_adopt_url";
 import {
   WorkspaceAPI, WorkspaceAPIError, validateWorkspaceDescription, validateWorkspaceTags, workspaceAPIMessage,
@@ -294,7 +294,46 @@ export class WorkspaceInventory {
 
   requestCount(): number { return this.requests; }
   latest(): InventorySnapshot | undefined { return this.current; }
-  latestAgeMs(): number { return this.current ? Math.max(0, Date.now() - this.currentFetchedAtMs) : Number.POSITIVE_INFINITY; }
+  latestAgeMs(): number { return this.current && this.currentFetchedAtMs > 0 ? Math.max(0, Date.now() - this.currentFetchedAtMs) : Number.POSITIVE_INFINITY; }
+  invalidate(): void { this.currentFetchedAtMs = 0; }
+  patchAgentRecord(record: AgentRegistryRecord): boolean {
+    if (!this.current) return false;
+    let changed = false;
+    const realms = this.current.inventory.realms.map((realm) => {
+      let realmChanged = false;
+      const servers = realm.servers.map((server) => {
+        let serverChanged = false;
+        const sessions = server.sessions.map((session) => {
+          if (session.agent?.handle !== record.handle) return session;
+          serverChanged = true;
+          const nextRev = Number.parseInt(record.revision, 10);
+          const { alias: _prevAlias, lineage: _prevLineage, ...rest } = session.agent;
+          return {
+            ...session,
+            agent: Object.freeze({
+              ...rest,
+              ...(record.alias ? { alias: record.alias } : {}),
+              ...(record.lineage ? { lineage: record.lineage } : {}),
+              ...(Number.isSafeInteger(nextRev) && nextRev > 0 ? { revision: nextRev } : {}),
+            }),
+          };
+        });
+        if (!serverChanged) return server;
+        realmChanged = true;
+        return { ...server, sessions };
+      });
+      if (!realmChanged) return realm;
+      changed = true;
+      return { ...realm, servers };
+    });
+    if (changed) {
+      this.current = Object.freeze({
+        ...this.current,
+        inventory: { ...this.current.inventory, realms },
+      });
+    }
+    return changed;
+  }
 
   handleTtlMs(): number {
     const inv = this.current?.inventory;
@@ -1901,7 +1940,11 @@ export class WorkspacePage {
       this.agentsButton = agentsBtn;
       toolsGroup.append(agentsBtn);
 
-      this.agentsMenu?.dispose();
+      if (this.onAgentPatchedListener) {
+      this.win.removeEventListener(AGENT_PATCHED_EVENT, this.onAgentPatchedListener);
+      this.onAgentPatchedListener = undefined;
+    }
+    this.agentsMenu?.dispose();
       const agentsMenu = new AgentsMenu({
         doc: this.win.document,
         win: this.win,
@@ -1914,6 +1957,12 @@ export class WorkspacePage {
         getActiveDraftScope: () => {
           const pane = this.designated ? this.panes.get(this.designated) : undefined;
           return pane?.identity?.incarnationKey ?? null;
+        },
+        getPaneState: (scope: string) => this.paneStateForScope(scope),
+        onAgentPatched: (record: AgentRegistryRecord) => {
+          if (this.inventory.patchAgentRecord(record)) {
+            this.agentsMenu?.sync();
+          }
         },
         onRefresh: () => this.refreshInventoryForAgentsMenu(),
         onOpenWorkspace: (rec, focusDraftScope) => {
@@ -1959,6 +2008,17 @@ export class WorkspacePage {
         },
       });
       this.agentsMenu = agentsMenu;
+      if (this.onAgentPatchedListener) {
+        this.win.removeEventListener(AGENT_PATCHED_EVENT, this.onAgentPatchedListener);
+      }
+      this.onAgentPatchedListener = (event: Event) => {
+        if (this.torndown) return;
+        const record = (event as CustomEvent<AgentRegistryRecord>).detail;
+        if (record?.handle && this.inventory.patchAgentRecord(record)) {
+          this.agentsMenu?.sync();
+        }
+      };
+      this.win.addEventListener(AGENT_PATCHED_EVENT, this.onAgentPatchedListener);
 
       const globalGroup = element("div", "ws-header-group");
       globalGroup.dataset.group = "global";
@@ -3852,6 +3912,7 @@ export class WorkspacePage {
     }
     pane.cell.setState(paneStateFromClose(reason));
     this.renderPanePicker();
+    this.notifyPaneLifecycleForAgents(true);
   }
 
   // Demotes any Warm workspace panes whose wall-clock idle TTL elapsed while
@@ -5004,9 +5065,8 @@ export class WorkspacePage {
     }
     this.renderPanePicker();
     this.renderWorkspaceStrip();
-    this.agentsMenu?.sync();
+    this.notifyPaneLifecycleForAgents(true);
     if (this.switcherOpen) this.renderWorkspaceSwitcherList();
-    this.dashboardOverlay?.syncContext();
   }
 
   private refreshSleepingPaneManual(pane: PaneRuntime): void {
@@ -5065,6 +5125,7 @@ export class WorkspacePage {
       this.focusPane(key, false);
     }
     this.renderPanePicker();
+    this.notifyPaneLifecycleForAgents(true);
     const snapshot = await this.paneSnapshot(pane);
     if (!snapshot || !this.paneCanAttach(pane, navGen) || !this.wakingKeys.has(key)) return;
     if (pane.wakeExpectedIncarnation) {
@@ -5352,6 +5413,7 @@ export class WorkspacePage {
         this.designated = pane.cell.key;
         this.applyFocusMarks();
         this.renderPanePicker();
+        this.notifyPaneLifecycleForAgents(true);
       },
       // terminal's hook is a VETO: the page's pointer rule decides whether a
       // COMMIT may claim focus at all; this policy only withholds it from
@@ -5430,6 +5492,7 @@ export class WorkspacePage {
           if (isActive) {
             this.schedulePanePickerRender();
             this.renderWorkspaceStrip();
+            this.notifyPaneLifecycleForAgents(true);
           }
         },
         transportClosed: (generation: number, reason: string) => {
@@ -8538,6 +8601,30 @@ export class WorkspacePage {
     });
   }
 
+  private onAgentPatchedListener?: (event: Event) => void;
+
+  private paneStateForScope(scope: string): AgentPaneState | undefined {
+    const snap = this.inventory.latest();
+    for (const pane of this.panes.values()) {
+      if (this.resolvedPaneScope(pane, snap) !== scope) continue;
+      if (pane.cell.state().kind === "sleeping") {
+        return this.wakingKeys.has(pane.cell.key) ? "waking" : "sleeping";
+      }
+      if (pane.live) return "live";
+    }
+    return undefined;
+  }
+
+  private notifyPaneLifecycleForAgents(invalidateInventory: boolean): void {
+    if (this.torndown) return;
+    if (invalidateInventory) this.inventory.invalidate();
+    this.agentsMenu?.sync();
+    this.dashboardOverlay?.syncContext();
+    if (invalidateInventory && this.agentsMenu?.isOpen()) {
+      void this.agentsMenu.refresh(true);
+    }
+  }
+
   private async refreshInventoryForAgentsMenu(): Promise<boolean> {
     try {
       const latest = this.inventory.latest();
@@ -8950,6 +9037,10 @@ export class WorkspacePage {
     this.usagePopoverToggleHandler = undefined;
     this.usageGauge?.dispose();
     this.usageGauge = undefined;
+    if (this.onAgentPatchedListener) {
+      this.win.removeEventListener(AGENT_PATCHED_EVENT, this.onAgentPatchedListener);
+      this.onAgentPatchedListener = undefined;
+    }
     this.agentsMenu?.dispose();
     this.agentsMenu = undefined;
     this.agentsButton = undefined;

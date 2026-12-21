@@ -43,6 +43,7 @@ const (
 	defaultBrokerStageInFlightBytes = int64(64 << 20)
 	defaultBrokerStageConcurrent    = 2
 	stagingReapInterval             = 15 * time.Minute
+	maxSupersededAgentGens          = 512
 )
 
 var (
@@ -69,6 +70,41 @@ type Server struct {
 	stageInFlightCount int
 	stageByteLimit     int64
 	stageCountLimit    int
+	supersededMu       sync.Mutex
+	supersededGens     map[string]struct{}
+	supersededOrder    []string
+}
+
+func (s *Server) recordSupersededMarkerGen(paneID, markerGen string) {
+	if s == nil || paneID == "" || markerGen == "" {
+		return
+	}
+	key := paneID + "\x00" + markerGen
+	s.supersededMu.Lock()
+	defer s.supersededMu.Unlock()
+	if s.supersededGens == nil {
+		s.supersededGens = make(map[string]struct{}, 32)
+	}
+	if _, exists := s.supersededGens[key]; exists {
+		return
+	}
+	if len(s.supersededOrder) >= maxSupersededAgentGens {
+		evict := s.supersededOrder[0]
+		s.supersededOrder = s.supersededOrder[1:]
+		delete(s.supersededGens, evict)
+	}
+	s.supersededGens[key] = struct{}{}
+	s.supersededOrder = append(s.supersededOrder, key)
+}
+
+func (s *Server) isSupersededMarkerGen(paneID, markerGen string) bool {
+	if s == nil || paneID == "" || markerGen == "" {
+		return false
+	}
+	s.supersededMu.Lock()
+	defer s.supersededMu.Unlock()
+	_, ok := s.supersededGens[paneID+"\x00"+markerGen]
+	return ok
 }
 
 func (s *Server) admitStagePayload(size int64) (func(), bool) {
@@ -2281,6 +2317,7 @@ func (s *Server) handleConn(conn net.Conn) {
 				Capabilities: []string{
 					proto.BrokerCapabilityCreateSize,
 					proto.BrokerCapabilityAgentWitness,
+					proto.BrokerCapabilityAgentWitnessV2,
 					proto.BrokerCapabilityAgentSnapshot,
 				},
 			}) != nil {
@@ -2401,7 +2438,7 @@ func (s *Server) handleConn(conn net.Conn) {
 				return
 			}
 		case "inventory":
-			s.inventoryWithWitness(writer, ctrl.Mode == proto.BrokerCapabilityAgentWitness)
+			s.inventoryWithWitness(writer, ctrl.Mode)
 		case "create":
 			s.create(writer, ctrl)
 		case proto.ControlEphemeralCreate:
@@ -2511,10 +2548,12 @@ func inventorySelectorKey(server config.TmuxServer) string {
 }
 
 func (s *Server) inventory(writer *lockedWriter) {
-	s.inventoryWithWitness(writer, false)
+	s.inventoryWithWitness(writer, "")
 }
 
-func (s *Server) inventoryWithWitness(writer *lockedWriter, includeWitness bool) {
+func (s *Server) inventoryWithWitness(writer *lockedWriter, witnessMode string) {
+	includeWitness := witnessMode == proto.BrokerCapabilityAgentWitness || witnessMode == proto.BrokerCapabilityAgentWitnessV2
+	witnessV2 := witnessMode == proto.BrokerCapabilityAgentWitnessV2
 	result := make([]proto.ServerInventory, 0, len(s.config.Servers))
 	remaining := InventorySessionLimit
 	turn := 0
@@ -2572,8 +2611,80 @@ func (s *Server) inventoryWithWitness(writer *lockedWriter, includeWitness bool)
 		}()
 	}
 	reads.Wait()
+
+	// Collect deduplicated physical pane candidates across all read groups and
+	// run broker-local foreground witness discovery at most ONCE per inventory
+	// request (lazy: skipped completely when no pane needs discovery).
+	var discovered map[string]discoveredAgent
+	seenPhys := map[string]bool{}
+	var candidates []discoveryCandidate
+	var discUID uint32
+	hasUID := false
+	for _, group := range groups {
+		if len(group.indices) == 0 {
+			continue
+		}
+		snap := snapshots[group.indices[0]]
+		if snap.result.Status != "ok" {
+			continue
+		}
+		selKey := inventorySelectorKey(group.representative)
+		for _, fact := range snap.paneFacts {
+			if !proto.ValidAgentPaneID(fact.paneID) || fact.panePID <= 0 {
+				continue
+			}
+			physKey := selKey + "\x00" + fact.paneID
+			if seenPhys[physKey] {
+				continue
+			}
+			seenPhys[physKey] = true
+			cmdKind := detectAgentKindFromCommand(fact.command)
+			var liveMarker *proto.AgentMarker
+			if fact.agentMarker != "" {
+				if m, ok := proto.DecodeAgentMarker([]byte(fact.agentMarker)); ok && m.Pane == fact.paneID {
+					if corroborateMarkerStatus(context.Background(), nil, snap.inc.UID, fact.panePID, m) == markerCorroborated {
+						cp := m
+						liveMarker = &cp
+					}
+				}
+			}
+			// Run provider discovery when:
+			//  1. No live corroborated hook marker exists and foreground cmd is a supported provider, OR
+			//  2. Live hook marker is Claude/Antigravity (for /clear or /fork reconciliation), OR
+			//  3. Live hook marker is Codex (to reserve its thread ID from unmatched Codex panes).
+			targetKind := cmdKind
+			if liveMarker != nil {
+				canon := proto.CanonicalAgentKind(liveMarker.Kind)
+				if canon != "claude" && canon != "antigravity" && canon != "codex" {
+					continue
+				}
+				targetKind = canon
+			} else if targetKind != "antigravity" && targetKind != "claude" && targetKind != "codex" {
+				continue
+			}
+			if !hasUID {
+				discUID = snap.inc.UID
+				hasUID = true
+			}
+			candidates = append(candidates, discoveryCandidate{
+				Key:        physKey,
+				PaneID:     fact.paneID,
+				PanePID:    fact.panePID,
+				Kind:       targetKind,
+				PaneTitle:  fact.title,
+				TitleLossy: fact.titleLossy,
+				LiveMarker: liveMarker,
+			})
+		}
+	}
+	if len(candidates) > 0 && hasUID {
+		discCtx, cancel := context.WithTimeout(context.Background(), codexDaemonBudget+150*time.Millisecond)
+		discovered = discoverBatchAgents(discCtx, defaultAgentDiscoveryEnv(discUID), candidates)
+		cancel()
+	}
+
 	for i, server := range s.config.Servers {
-		r := s.projectInventoryServer(server, remaining, snapshots[i], includeWitness)
+		r := s.projectInventoryServer(server, remaining, snapshots[i], includeWitness, witnessV2, discovered)
 		remaining -= len(r.Sessions)
 		result = append(result, r)
 	}
@@ -2629,7 +2740,7 @@ func (s *Server) inventoryServer(server config.TmuxServer, limit int) proto.Serv
 }
 
 func (s *Server) inventoryServerWithOwnerBudget(server config.TmuxServer, limit, budget int) proto.ServerInventory {
-	return s.projectInventoryServer(server, limit, s.readInventoryServer(server, budget), false)
+	return s.projectInventoryServer(server, limit, s.readInventoryServer(server, budget), false, false, nil)
 }
 
 func (s *Server) readInventoryServer(server config.TmuxServer, budget int) inventoryServerSnapshot {
@@ -2680,7 +2791,7 @@ func (s *Server) readInventoryServer(server config.TmuxServer, budget int) inven
 		visibleFilter = "#{&&:" + visibleFilter + ",#{||:#{==:#{m:" + ephemeralSessionPrefix + strings.Repeat("[0-9a-f]", ephemeralNonceHexLength) + ",#{session_name}},0},#{!=:#{" + ephemeralMarkerOption + "},1}}}"
 	}
 	fixedFormat := "#{session_id}\t#{session_name}\t#{window_width}\t#{window_height}\t#{session_attached}\t#{session_activity}\t#{session_created}\t#{alternate_on}\t#{window_panes}\t#{session_windows}\t#{W:#{window_activity} }\t" + shadowMarkerFlags
-	visibleSuffix := colSent + "#{pane_current_command}" + colSent + "#{pane_current_path}" + colSent + "#{pane_id}" + colSent + "#{pane_pid}" + colSent + boundedAgentMarkerFormat
+	visibleSuffix := colSent + "#{pane_current_command}" + colSent + "#{pane_current_path}" + colSent + "#{pane_id}" + colSent + "#{pane_pid}" + colSent + boundedAgentMarkerFormat + colSent + "#{=160:pane_title}"
 	baselineSuffix := colSent + "#{pane_current_command}" + colSent + "#{pane_current_path}"
 	buildListArgs := func(suffix string) []string {
 		if budget <= 0 {
@@ -2692,7 +2803,7 @@ func (s *Server) readInventoryServer(server config.TmuxServer, budget int) inven
 		return []string{"list-sessions", "-F", rowSent + fixedFormat + "#{?" + visibleFilter + "," + suffix + ",}" + endSent}
 	}
 	out, err := tmuxOutput(server, buildListArgs(visibleSuffix)...)
-	if err != nil && strings.Contains(err.Error(), "exceeded output limit") {
+	if err != nil && errors.Is(err, errTmuxOutputLimit) {
 		// Enriched agent metadata pushed tmux stdout over its 1 MiB cap: retry
 		// with the baseline listing so ordinary sessions stay accessible.
 		r.AgentTruncated = true
@@ -2724,7 +2835,7 @@ func (s *Server) readInventoryServer(server config.TmuxServer, budget int) inven
 		if endIdx < 0 {
 			continue
 		}
-		parts := strings.SplitN(chunk[:endIdx], colSent, 6)
+		parts := strings.SplitN(chunk[:endIdx], colSent, 7)
 		fixed := parts[0]
 		snapshot.lines = append(snapshot.lines, fixed)
 		if len(parts) >= 3 {
@@ -2737,7 +2848,7 @@ func (s *Server) readInventoryServer(server config.TmuxServer, budget int) inven
 						path:      sanitizedPath,
 						pathLossy: sanitizedPath != parts[2],
 					}
-					if len(parts) == 6 {
+					if len(parts) >= 6 {
 						if proto.ValidAgentPaneID(parts[3]) {
 							fact.paneID = parts[3]
 						}
@@ -2745,6 +2856,11 @@ func (s *Server) readInventoryServer(server config.TmuxServer, budget int) inven
 							fact.panePID = pid
 						}
 						fact.agentMarker = parts[5]
+					}
+					if len(parts) == 7 {
+						sanitizedTitle := sanitizePaneFact(parts[6], 160)
+						fact.title = sanitizedTitle
+						fact.titleLossy = sanitizedTitle != parts[6] || len([]rune(parts[6])) >= 160
 					}
 					snapshot.paneFacts[sid] = fact
 				}
@@ -2762,7 +2878,14 @@ func (s *Server) readInventoryServer(server config.TmuxServer, budget int) inven
 	return snapshot
 }
 
-func (s *Server) projectInventoryServer(server config.TmuxServer, limit int, snapshot inventoryServerSnapshot, includeWitness bool) proto.ServerInventory {
+func (s *Server) projectInventoryServer(
+	server config.TmuxServer,
+	limit int,
+	snapshot inventoryServerSnapshot,
+	includeWitness bool,
+	witnessV2 bool,
+	discovered map[string]discoveredAgent,
+) proto.ServerInventory {
 	r, inc, lines, paneFacts := snapshot.result, snapshot.inc, snapshot.lines, snapshot.paneFacts
 	r.Label = server.Label
 	if r.Status != "ok" {
@@ -2772,6 +2895,7 @@ func (s *Server) projectInventoryServer(server config.TmuxServer, limit int, sna
 		r.Status, r.Error = "error", err.Error()
 		return r
 	}
+	selKey := inventorySelectorKey(server)
 	visible := 0
 	for _, line := range lines {
 		if line == "" {
@@ -2812,6 +2936,39 @@ func (s *Server) projectInventoryServer(server config.TmuxServer, limit int, sna
 			fact.command,
 			fact.agentMarker,
 		)
+		prevHookGen := ""
+		if agentOcc != nil && agentOcc.Presence == proto.AgentPresenceReported &&
+			agentWitness != nil && agentWitness.Evidence == proto.AgentWitnessCorroborated &&
+			agentWitness.Source == proto.AgentWitnessSourceHook {
+			prevHookGen = agentWitness.MarkerGen
+		}
+		if len(discovered) > 0 && fact.paneID != "" {
+			if disc, ok := discovered[selKey+"\x00"+fact.paneID]; ok {
+				agentOcc, agentWitness = applyDiscoveredAgent(fact.paneID, agentOcc, agentWitness, disc)
+				if prevHookGen != "" && (agentWitness == nil || agentWitness.MarkerGen != prevHookGen) {
+					s.recordSupersededMarkerGen(fact.paneID, prevHookGen)
+				}
+			}
+		}
+		if prevHookGen != "" && agentWitness != nil && agentWitness.Source == proto.AgentWitnessSourceHook &&
+			agentWitness.MarkerGen == prevHookGen && s.isSupersededMarkerGen(fact.paneID, prevHookGen) {
+			if kind := detectAgentKindFromCommand(fact.command); kind != "" {
+				agentOcc = &proto.AgentOccupant{
+					Kind:     kind,
+					State:    proto.AgentStateUnknown,
+					Presence: proto.AgentPresenceDetected,
+				}
+			} else {
+				agentOcc = nil
+			}
+			agentWitness = &proto.AgentWitness{
+				PaneID:   fact.paneID,
+				Evidence: proto.AgentWitnessUnavailable,
+			}
+		}
+		if !witnessV2 {
+			agentOcc, agentWitness = stripAgentV2Fields(agentOcc, agentWitness, fact.command)
+		}
 		row := proto.Session{
 			Authority:       a,
 			Name:            d.Name,
@@ -2971,16 +3128,20 @@ func (s *Server) verifyAgentPaneOccupancy(
 	expectGen string,
 	expectKind string,
 	expectID string,
+	allowProcessWitness bool,
 ) (string, string, error) {
 	if !proto.ValidAgentPaneID(paneID) || !proto.ValidAgentGen(expectGen) || !proto.ValidAgentKind(expectKind) || !proto.ValidAgentID(expectID) {
 		return "evidence_incomplete", "", errors.New("incomplete conversation expectations")
+	}
+	if s.isSupersededMarkerGen(paneID, expectGen) {
+		return "conversation_changed", "", errors.New("agent marker generation was superseded")
 	}
 	nonce, err := invocationSentinel("AGSNAP")
 	if err != nil {
 		return "snapshot_failed", "", err
 	}
 	colSent := nonce + "C"
-	format := "#{session_id}" + colSent + "#{pane_id}" + colSent + "#{pane_pid}" + colSent + "#{pane_current_command}" + colSent + boundedAgentMarkerFormat
+	format := "#{session_id}" + colSent + "#{pane_id}" + colSent + "#{pane_pid}" + colSent + "#{pane_current_command}" + colSent + boundedAgentMarkerFormat + colSent + "#{=160:pane_title}"
 	out, err := tmuxOutput(server, "list-panes", "-s", "-t", "="+want.SessionID, "-F", format)
 	if err != nil {
 		if errors.Is(err, errNoServer) {
@@ -2990,13 +3151,14 @@ func (s *Server) verifyAgentPaneOccupancy(
 	}
 	found := false
 	var panePID int
-	var paneCmd, rawMarker string
+	var paneCmd, rawMarker, paneTitle string
+	var titleLossy bool
 	for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
 		if line == "" {
 			continue
 		}
-		parts := strings.SplitN(line, colSent, 5)
-		if len(parts) != 5 || parts[0] != want.SessionID || parts[1] != paneID {
+		parts := strings.SplitN(line, colSent, 6)
+		if len(parts) < 5 || parts[0] != want.SessionID || parts[1] != paneID {
 			continue
 		}
 		pid, perr := strconv.Atoi(parts[2])
@@ -3007,6 +3169,10 @@ func (s *Server) verifyAgentPaneOccupancy(
 		panePID = pid
 		paneCmd = sanitizePaneFact(parts[3], 64)
 		rawMarker = parts[4]
+		if len(parts) == 6 {
+			paneTitle = sanitizePaneFact(parts[5], 160)
+			titleLossy = paneTitle != parts[5] || len([]rune(parts[5])) >= 160
+		}
 		break
 	}
 	if !found {
@@ -3021,13 +3187,63 @@ func (s *Server) verifyAgentPaneOccupancy(
 		paneCmd,
 		rawMarker,
 	)
+	// Always reconcile live local foreground evidence for Claude/Antigravity
+	// using the same provider-selection rule as inventory (live marker kind
+	// first, then foreground command). Refuse guarded reads when required
+	// reconciliation is inconclusive, and preserve unavailable evidence on
+	// single-pane probes that cannot reconstruct a multi-pane Codex universe.
+	canonExpect := proto.CanonicalAgentKind(expectKind)
+	fgCmdKind := detectAgentKindFromCommand(paneCmd)
+	reconcileKind := fgCmdKind
+	hasLiveHook := occ != nil && occ.Presence == proto.AgentPresenceReported && witness != nil && witness.Evidence == proto.AgentWitnessCorroborated && witness.Source == proto.AgentWitnessSourceHook
+	if hasLiveHook {
+		reconcileKind = proto.CanonicalAgentKind(occ.Kind)
+		if fgCmdKind != "" && fgCmdKind != reconcileKind {
+			return "evidence_incomplete", "", errors.New("different foreground agent provider occupies pane")
+		}
+	}
+	needsHookReconcile := hasLiveHook && (reconcileKind == "claude" || reconcileKind == "antigravity")
+	if needsHookReconcile {
+		pCtx, cancel := context.WithTimeout(context.Background(), codexDaemonBudget+100*time.Millisecond)
+		disc, outcome := reconcileHookedAgentPane(pCtx, defaultAgentDiscoveryEnv(want.UID), paneID, panePID, reconcileKind, witness.ProcessPID, witness.ProcessStart)
+		cancel()
+		switch outcome {
+		case discoveryMatched:
+			prevHookGen := witness.MarkerGen
+			occ, witness = applyDiscoveredAgent(paneID, occ, witness, disc)
+			if prevHookGen != "" && (witness == nil || witness.MarkerGen != prevHookGen) {
+				s.recordSupersededMarkerGen(paneID, prevHookGen)
+			}
+		case discoveryUnavailable:
+			return "evidence_incomplete", "", errors.New("agent occupancy reconciliation unavailable")
+		}
+	} else if !hasLiveHook && (allowProcessWitness || canonExpect == "claude" || canonExpect == "antigravity") {
+		targetKind := reconcileKind
+		if targetKind == "" {
+			targetKind = canonExpect
+		}
+		pCtx, cancel := context.WithTimeout(context.Background(), codexDaemonBudget+100*time.Millisecond)
+		disc, outcome := discoverSinglePaneAgent(pCtx, defaultAgentDiscoveryEnv(want.UID), paneID, panePID, targetKind, paneTitle, titleLossy)
+		cancel()
+		switch outcome {
+		case discoveryMatched:
+			occ, witness = applyDiscoveredAgent(paneID, occ, witness, disc)
+		case discoveryUnavailable:
+			if allowProcessWitness {
+				return "evidence_incomplete", "", errors.New("agent occupancy reconciliation unavailable")
+			}
+		}
+	}
+	if hasLiveHook && witness != nil && witness.Source == proto.AgentWitnessSourceHook && s.isSupersededMarkerGen(paneID, witness.MarkerGen) {
+		return "conversation_changed", "", errors.New("agent marker generation was superseded")
+	}
 	if witness != nil && witness.Evidence == proto.AgentWitnessUnavailable {
 		return "evidence_incomplete", "", errors.New("agent occupancy evidence unavailable")
 	}
 	if occ == nil || occ.Presence != proto.AgentPresenceReported {
 		return "conversation_changed", "", errors.New("agent no longer occupies pane")
 	}
-	if proto.CanonicalAgentKind(occ.Kind) != proto.CanonicalAgentKind(expectKind) {
+	if proto.CanonicalAgentKind(occ.Kind) != canonExpect {
 		return "conversation_changed", "", errors.New("agent provider changed")
 	}
 	if occ.ID != expectID {
@@ -3035,6 +3251,9 @@ func (s *Server) verifyAgentPaneOccupancy(
 	}
 	if witness == nil || witness.MarkerGen == "" || witness.MarkerGen != expectGen {
 		return "conversation_changed", "", errors.New("agent marker generation changed")
+	}
+	if !allowProcessWitness && !witness.ReadEligible {
+		return "evidence_incomplete", "", errors.New("guarded snapshot requires hook-fenced marker witness")
 	}
 	return "", rawMarker, nil
 }
@@ -3051,7 +3270,7 @@ func (s *Server) agentProbe(writer *lockedWriter, ctrl proto.Control) {
 		stale(writer)
 		return
 	}
-	code, _, verr := s.verifyAgentPaneOccupancy(server, *ctrl.Authority, ctrl.Pane, ctrl.AgentGen, ctrl.AgentKind, ctrl.AgentID)
+	code, _, verr := s.verifyAgentPaneOccupancy(server, *ctrl.Authority, ctrl.Pane, ctrl.AgentGen, ctrl.AgentKind, ctrl.AgentID, true)
 	switch code {
 	case "":
 		_ = writer.control(proto.Control{Type: proto.ControlAgentProbeOK, Mode: proto.AgentWitnessCorroborated})
@@ -3078,7 +3297,7 @@ func (s *Server) agentSnapshot(writer *lockedWriter, ctrl proto.Control) {
 		stale(writer)
 		return
 	}
-	code, rawMarker, verr := s.verifyAgentPaneOccupancy(server, *ctrl.Authority, ctrl.Pane, ctrl.AgentGen, ctrl.AgentKind, ctrl.AgentID)
+	code, rawMarker, verr := s.verifyAgentPaneOccupancy(server, *ctrl.Authority, ctrl.Pane, ctrl.AgentGen, ctrl.AgentKind, ctrl.AgentID, false)
 	if code != "" {
 		if code == "stale_target" {
 			stale(writer)
@@ -3101,7 +3320,7 @@ func (s *Server) agentSnapshot(writer *lockedWriter, ctrl proto.Control) {
 		_ = writer.control(proto.Control{Type: "error", Code: "snapshot_failed", Msg: err.Error()})
 		return
 	}
-	if code, _, verr := s.verifyAgentPaneOccupancy(server, *ctrl.Authority, ctrl.Pane, ctrl.AgentGen, ctrl.AgentKind, ctrl.AgentID); code != "" {
+	if code, _, verr := s.verifyAgentPaneOccupancy(server, *ctrl.Authority, ctrl.Pane, ctrl.AgentGen, ctrl.AgentKind, ctrl.AgentID, false); code != "" {
 		if code == "stale_target" {
 			stale(writer)
 			return

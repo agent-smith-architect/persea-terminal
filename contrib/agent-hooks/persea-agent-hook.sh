@@ -65,21 +65,51 @@ if [ -z "$PAYLOAD" ]; then
   finish
 fi
 
-# Emit exactly four newline-separated lines (with embedded newlines scrubbed)
-# and read with `IFS= read -r` so empty fields NEVER collapse or shift positions.
+# Emit seven newline-separated lines (with embedded newlines scrubbed) and read
+# with `IFS= read -r` so empty fields NEVER collapse or shift positions.
+# Classification order:
+#   1. Explicit sub-agent / background / worker markers -> skip immediately.
+#   2. Explicit fork ancestry (`forked_from_id`, `forkedFromId`, `forkedFromSessionId`,
+#      `forked_from`, `forkedFrom`) -> preserve as `--parent-id <id> --relation fork`
+#      (unless conflicting distinct parent IDs appear).
+#   3. Generic `parent_*` fields without `source == "fork"` -> sub-agent skip;
+#      with `source == "fork"` -> preserve as fork ancestry.
 PARSED="$(printf '%s' "$PAYLOAD" | jq -r '
   if type != "object" then empty else
+    (
+      [.forked_from_id, .forkedFromId, .forkedFromSessionId, .forked_from, .forkedFrom]
+      | map(select(type == "string" and length > 0)) | unique
+    ) as $explicit_forks |
+    (
+      [.parent_conversation_id, .parentConversationId, .parent_session_id, .parentSessionId, .parent_thread_id, .parentThreadId]
+      | map(select(type == "string" and length > 0)) | unique
+    ) as $generic_parents |
+    ((.source // .session_source // .sessionSource // "") | tostring | ascii_downcase) as $src |
+    ((.role // .agent_role // .agentRole // "") | tostring | ascii_downcase) as $role_hint |
+    (($explicit_forks + $generic_parents) | unique) as $all_parents |
+    (
+      ([.is_background_agent, .isBackgroundAgent, .is_subagent, .isSubagent] | any(. == true or . == "true"))
+      or ([.subagent_id, .subagentId, .agent_id, .agentId] | any(type == "string" and length > 0))
+      or ($role_hint == "subagent" or $role_hint == "worker" or $role_hint == "background" or $role_hint == "teammate")
+      or (($generic_parents | length) > 0 and $src != "fork" and ($explicit_forks | length) == 0)
+    ) as $is_bg |
+    (
+      if ($all_parents | length) > 1 then ""
+      elif ($explicit_forks | length) == 1 then $explicit_forks[0]
+      elif $src == "fork" and ($generic_parents | length) == 1 then $generic_parents[0]
+      else ""
+      end
+    ) as $fork_parent |
+    (
+      if ($fork_parent | length) > 0 then "fork" else "" end
+    ) as $rel |
     [
       (.hookEventName // .hook_event_name // .event // ""),
       (.conversationId // .conversation_id // .sessionId // .session_id // .thread_id // ""),
       (.cwd // (if (.workspacePaths | type) == "array" and (.workspacePaths | length) > 0 then .workspacePaths[0] else "" end) // ""),
-      (
-        (
-          ([.is_background_agent, .isBackgroundAgent, .is_subagent, .isSubagent] | any(. == true or . == "true"))
-        ) or (
-          ([.parent_conversation_id, .parentConversationId, .parent_session_id, .parentSessionId, .parent_thread_id, .parentThreadId, .subagent_id, .subagentId] | any(type == "string" and length > 0))
-        ) | tostring
-      )
+      ($is_bg | tostring),
+      $fork_parent,
+      $rel
     ] | map(tostring | gsub("[\r\n\t]"; " ")) | .[]
   end
 ' 2>/dev/null || true)"
@@ -92,11 +122,15 @@ EVENT=""
 CONV_ID=""
 HOOK_CWD=""
 IS_BG=""
+PARENT_ID=""
+RELATION=""
 {
   IFS= read -r EVENT || true
   IFS= read -r CONV_ID || true
   IFS= read -r HOOK_CWD || true
   IFS= read -r IS_BG || true
+  IFS= read -r PARENT_ID || true
+  IFS= read -r RELATION || true
 } <<EOF
 $PARSED
 EOF
@@ -233,6 +267,12 @@ if [ -n "$HOOK_CWD" ]; then
 fi
 if [ -n "$ROLE_ARG" ]; then
   ARGS+=(--role "$ROLE_ARG")
+fi
+if [ -n "$PARENT_ID" ] && [ "$PARENT_ID" != "$CONV_ID" ]; then
+  ARGS+=(--parent-id "$PARENT_ID")
+  if [ -n "$RELATION" ]; then
+    ARGS+=(--relation "$RELATION")
+  fi
 fi
 
 "$BIN" "${ARGS[@]}" >/dev/null 2>&1 || true

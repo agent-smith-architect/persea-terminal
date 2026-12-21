@@ -18,12 +18,13 @@ func bindAgentOccupant(a *proto.AgentOccupant) *proto.AgentOccupant {
 	}
 	cp := a.Clone()
 	// Clear front-door-only registry summary fields so a broker can never supply
-	// handle, alias, timestamps, or revision.
+	// handle, alias, timestamps, revision, or resolved lineage projections.
 	cp.Handle = ""
 	cp.Alias = ""
 	cp.FirstSeenAt = 0
 	cp.LastActiveAt = 0
 	cp.Revision = 0
+	cp.Lineage = nil
 	return cp
 }
 
@@ -260,12 +261,16 @@ func (s *Server) agentDescribe(w http.ResponseWriter, r *http.Request) {
 		"observed_at":        now,
 	}
 	// Only emit an actionable read command and refreshed reference when the
-	// requested terminal + conversation are corroborated live and unchanged.
+	// requested terminal + conversation are corroborated live, unchanged, and
+	// backed by a read-eligible hook fence (when broker reports witness source).
+	readEligible := ss.AgentWitness == nil || ss.AgentWitness.Source == "" || ss.AgentWitness.ReadEligible
 	if describeStatus == "live" && convMatch {
 		freshRef := encodeSessionReference(ss.Authority, ss.Name, liveAgent)
 		if freshRef != "" {
 			resp["reference"] = freshRef
-			resp["snapshot_command"] = fmt.Sprintf("persea-terminal agent read %s --lines 80", freshRef)
+			if readEligible {
+				resp["snapshot_command"] = fmt.Sprintf("persea-terminal agent read %s --lines 80", freshRef)
+			}
 		}
 	}
 	if len(reqAgent) > 0 {
@@ -356,9 +361,13 @@ func (s *Server) agentRefSnapshot(w http.ResponseWriter, r *http.Request) {
 	var bounded bool
 	if ref.AgentKind != "" || ref.AgentID != "" {
 		paneID, markerGen := "", ""
+		readEligible := true
 		if ss.AgentWitness != nil && ss.AgentWitness.Valid() {
 			paneID = ss.AgentWitness.PaneID
 			markerGen = ss.AgentWitness.MarkerGen
+			if ss.AgentWitness.Source != "" && !ss.AgentWitness.ReadEligible {
+				readEligible = false
+			}
 		}
 		expectKind := ref.AgentKind
 		if expectKind == "" && liveAgent != nil {
@@ -368,7 +377,7 @@ func (s *Server) agentRefSnapshot(w http.ResponseWriter, r *http.Request) {
 		if expectID == "" && liveAgent != nil {
 			expectID = liveAgent.ID
 		}
-		if !proto.ValidAgentPaneID(paneID) || !proto.ValidAgentGen(markerGen) || !proto.ValidAgentKind(expectKind) || !proto.ValidAgentID(expectID) {
+		if !readEligible || !proto.ValidAgentPaneID(paneID) || !proto.ValidAgentGen(markerGen) || !proto.ValidAgentKind(expectKind) || !proto.ValidAgentID(expectID) {
 			writeAgentError(w, http.StatusServiceUnavailable, "evidence_incomplete", "corroborated pane and marker generation witness required for conversation-guarded snapshots")
 			return
 		}

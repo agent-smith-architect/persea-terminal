@@ -507,7 +507,7 @@ func DecodeClientControl(payload []byte) (Control, error) {
 		}
 	case "inventory":
 		allowed["mode"] = true
-		if c.Mode != "" && c.Mode != BrokerCapabilityAgentWitness {
+		if c.Mode != "" && c.Mode != BrokerCapabilityAgentWitness && c.Mode != BrokerCapabilityAgentWitnessV2 {
 			return Control{}, fmt.Errorf("invalid inventory mode")
 		}
 	case "detach", "ping", "resume_input":

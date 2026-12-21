@@ -27,16 +27,29 @@ import { renderWorkspaceDiagram } from "./workspace_diagram";
 import {
   arrowRightIcon,
   checkIcon,
+  continuationIcon,
   copyIcon,
   filesTreeIcon,
+  forkIcon,
   insertIcon,
+  lineageViewIcon,
+  listViewIcon,
   refreshIcon,
   shellIcon,
   sortIcon,
+  spawnIcon,
   starIcon,
   workspaceFolderIcon,
 } from "./workspace_icons";
 import type { AgentInsertTarget } from "./agent_row";
+import {
+  createAgentEditForm,
+  type AgentParentOption,
+} from "./agent_edit_form";
+import {
+  buildLineageForest,
+  renderLineageForestDOM,
+} from "./agent_lineage_view";
 import {
   UNASSIGNED_AGENT_GROUP_KEY,
   UNASSIGNED_AGENT_GROUP_LABEL,
@@ -120,6 +133,7 @@ import {
 } from "./agent_catalog";
 export type { SessionAgentOccupant } from "./agent_catalog";
 import {
+  AGENT_PATCHED_EVENT,
   buildAgentRecordDescriptorJSON,
   copyAgentRefWithMaterialization,
   deleteAgentSession,
@@ -127,7 +141,6 @@ import {
   fetchAgentSessions,
   formatRecordFallbackRefText,
   materializeAgentRef,
-  patchAgentSession,
   type AgentRegistryCounts,
   type AgentRegistryRecord,
 } from "./agent_registry_client";
@@ -170,13 +183,37 @@ const LIST_MODES = [["all", "All"], ["pinned", "Favorites"], ["recent", "Recent"
 type ListMode = typeof LIST_MODES[number][0];
 type SessionSortMode = "output" | "name";
 export type DashboardSection = "sessions" | "agents" | "workspaces" | "settings";
+export type DashboardAgentViewMode = "list" | "lineage";
 export type DashboardOpenTarget = Readonly<{
   section?: DashboardSection;
   agent?: string;
   terminal?: string;
+  view?: DashboardAgentViewMode;
 }>;
 const AGENT_PAST_PAGE_STEP = 10;
 const TERMINAL_AGENTS_CACHE_MS = 60_000;
+const AGENT_VIEW_STORAGE_KEY = "persea-terminal.dashboard.agent-view.v1";
+const LINEAGE_COLLAPSED_STORAGE_KEY = "persea-terminal.dashboard.lineage-collapsed.v1";
+function readAgentViewPref(): DashboardAgentViewMode {
+  try {
+    return window.localStorage.getItem(AGENT_VIEW_STORAGE_KEY) === "lineage" ? "lineage" : "list";
+  } catch { return "list"; }
+}
+function writeAgentViewPref(mode: DashboardAgentViewMode): void {
+  try { window.localStorage.setItem(AGENT_VIEW_STORAGE_KEY, mode); } catch { /* ignore */ }
+}
+function readCollapsedLineageHandles(): Set<string> {
+  try {
+    const raw = window.localStorage.getItem(LINEAGE_COLLAPSED_STORAGE_KEY);
+    if (!raw) return new Set();
+    const parsed: unknown = JSON.parse(raw);
+    if (Array.isArray(parsed)) return new Set(parsed.filter((x): x is string => typeof x === "string"));
+  } catch { /* ignore */ }
+  return new Set();
+}
+function writeCollapsedLineageHandles(set: ReadonlySet<string>): void {
+  try { window.localStorage.setItem(LINEAGE_COLLAPSED_STORAGE_KEY, JSON.stringify(Array.from(set).slice(-200))); } catch { /* ignore */ }
+}
 function isDashboardSection(value: string | null): value is DashboardSection {
   return value === "sessions" || value === "agents" || value === "workspaces" || value === "settings";
 }
@@ -188,11 +225,14 @@ function parseDashboardHash(hash: string): DashboardOpenTarget | undefined {
   const sec = params.get("section");
   const agent = params.get("agent");
   const terminal = params.get("terminal");
-  if (!isDashboardSection(sec) && !agent && !terminal) return undefined;
+  const view = params.get("view");
+  const parsedView: DashboardAgentViewMode | undefined = view === "lineage" ? "lineage" : view === "list" ? "list" : undefined;
+  if (!isDashboardSection(sec) && !agent && !terminal && !parsedView) return undefined;
   return Object.freeze({
     ...(isDashboardSection(sec) ? { section: sec } : {}),
     ...(agent && validAgentHandle(agent) ? { agent } : {}),
     ...(terminal ? { terminal } : {}),
+    ...(parsedView ? { view: parsedView } : {}),
   });
 }
 function makeTimeEl(unixSeconds: number | undefined, text: string): HTMLElement {
@@ -697,6 +737,7 @@ export class Dashboard {
   private readonly listModes = element("div", "dashboard-list-modes");
   private readonly segmentedModes = element("div", "dashboard-segmented");
   private readonly agentSearchInput = element("input", "dashboard-search-input dashboard-agent-search");
+  private readonly agentViewSegmented = element("div", "dashboard-segmented dashboard-agent-view-toggle");
   private readonly agentSegmentedModes = element("div", "dashboard-segmented");
   private readonly agentSubagentsToggle = element("button", "dashboard-subagents-toggle");
   private readonly agentWorkspaceFilterSelect = element("select", "dashboard-workspace-filter dashboard-agent-workspace-filter");
@@ -707,6 +748,7 @@ export class Dashboard {
   private readonly agentEmptyState = element("div", "dashboard-empty");
   private readonly agentGroupNodes = new Map<string, AgentGroupView>();
   private lastAgentWorkspaceFilterSignature = "";
+  private agentViewMode: DashboardAgentViewMode = readAgentViewPref();
   private agentStatusFilter: "live" | "past" | "all" = "live";
   private agentSearchQuery = "";
   private agentWorkspaceFilterId = "";
@@ -721,6 +763,13 @@ export class Dashboard {
   private agentRegistryError = "";
   private agentRegistryNextCursor?: string;
   private agentRegistrySerial = 0;
+  private agentLineageRecords: readonly AgentRegistryRecord[] = [];
+  private agentLineageStandaloneCount = 0;
+  private agentLineageLoaded = false;
+  private agentLineageLoading = false;
+  private agentLineageSerial = 0;
+  private readonly collapsedLineageHandles = readCollapsedLineageHandles();
+  private readonly expandedLineageHandles = new Set<string>();
   private agentProjectionEpoch = 0;
   private readonly agentDetailsCache = new Map<string, AgentRegistryRecord>();
   private readonly agentDetailsLoading = new Set<string>();
@@ -858,6 +907,25 @@ export class Dashboard {
       images: new ClipboardImages({ fetch, origin: deviceOrigin(window) }),
       preferences: new ClipboardPreferencesService({ fetch }),
     });
+    const onAgentPatched = (event: Event): void => {
+      if (this.destroyed) return;
+      const record = (event as CustomEvent<AgentRegistryRecord>).detail;
+      if (!record?.handle) return;
+      const prevDetail = this.agentDetailsCache.get(record.handle);
+      const merged = prevDetail?.visits && !record.visits
+        ? Object.freeze({ ...record, visits: prevDetail.visits })
+        : record;
+      this.agentRegistryRecords.set(record.handle, merged);
+      if (prevDetail) this.agentDetailsCache.set(record.handle, merged);
+      this.terminalAgentsCache.clear();
+      this.applyAgentPatchToInventory(merged);
+      if (this.agentLineageLoaded) {
+        void this.refreshAgentLineage(true);
+      }
+      if (!this.agentsPanel.hidden) this.renderAgentsSection();
+    };
+    window.addEventListener(AGENT_PATCHED_EVENT, onAgentPatched);
+    this.cleanup.push(() => window.removeEventListener(AGENT_PATCHED_EVENT, onAgentPatched));
   }
   mount(): void {
     this.mountContent();
@@ -4613,6 +4681,32 @@ export class Dashboard {
 
     const filters = element("div", "dashboard-list-modes dashboard-agent-filters");
     filters.setAttribute("aria-label", "Agent filters");
+
+    this.agentViewSegmented.setAttribute("role", "group");
+    this.agentViewSegmented.setAttribute("aria-label", "Agent view");
+    const viewChoices: ReadonlyArray<Readonly<[DashboardAgentViewMode, string, () => SVGSVGElement]>> = [
+      ["list", "List", () => listViewIcon()],
+      ["lineage", "Lineage", () => lineageViewIcon()],
+    ];
+    for (const [viewMode, label, makeIcon] of viewChoices) {
+      const btn = element("button");
+      btn.type = "button";
+      btn.dataset.agentView = viewMode;
+      btn.setAttribute("aria-pressed", String(viewMode === this.agentViewMode));
+      btn.append(makeIcon(), element("span", undefined, label));
+      btn.addEventListener("click", () => {
+        if (this.agentViewMode === viewMode) return;
+        this.agentViewMode = viewMode;
+        writeAgentViewPref(viewMode);
+        this.syncAgentUrlHash();
+        if (viewMode === "lineage" && !this.agentLineageLoaded && !this.agentLineageLoading) {
+          void this.refreshAgentLineage(false);
+        }
+        this.renderAgentsSection();
+      });
+      this.agentViewSegmented.append(btn);
+    }
+
     this.agentSegmentedModes.setAttribute("role", "group");
     this.agentSegmentedModes.setAttribute("aria-label", "Agent status");
     const statusChoices: ReadonlyArray<Readonly<["live" | "past" | "all", string]>> = [
@@ -4665,6 +4759,7 @@ export class Dashboard {
     this.agentResultStatus.setAttribute("role", "status");
     // Keep .dashboard-results the last child inside .dashboard-list-modes.
     filters.append(
+      this.agentViewSegmented,
       this.agentSegmentedModes,
       this.agentSubagentsToggle,
       this.agentWorkspaceFilterSelect,
@@ -4730,6 +4825,12 @@ export class Dashboard {
       this.syncAgentSettings?.();
     }
     if (section === "agents") {
+      if (target.view) {
+        this.agentViewMode = target.view;
+        writeAgentViewPref(target.view);
+      } else if (target.agent) {
+        this.agentViewMode = "list";
+      }
       if (!this.workspacesLoaded && !this.workspacesLoading && this.inventory) void this.refreshWorkspaces();
       if (target.terminal !== undefined) {
         this.agentTerminalFilter = target.terminal;
@@ -4753,7 +4854,62 @@ export class Dashboard {
       if (!this.agentRegistryLoaded && !this.agentRegistryLoading) {
         void this.refreshAgentRegistry(false);
       }
+      if (this.agentViewMode === "lineage" && !this.agentLineageLoaded && !this.agentLineageLoading) {
+        void this.refreshAgentLineage(false);
+      }
+      this.syncAgentUrlHash(target.agent, target.terminal);
       this.renderAgentsSection();
+    }
+  }
+
+  private syncAgentUrlHash(agentHandle?: string, terminal?: string): void {
+    if (this.host.kind !== "page" || this.activeSection !== "agents") return;
+    const parts = ["section=agents"];
+    if (this.agentViewMode === "lineage") parts.push("view=lineage");
+    if (agentHandle) parts.push(`agent=${encodeURIComponent(agentHandle)}`);
+    const effTerminal = terminal !== undefined ? terminal : this.agentTerminalFilter;
+    if (effTerminal) parts.push(`terminal=${encodeURIComponent(effTerminal)}`);
+    const nextHash = `#${parts.join("&")}`;
+    if (window.location.hash !== nextHash) {
+      try {
+        const url = new URL(window.location.href);
+        url.hash = nextHash;
+        window.history.replaceState(null, "", url.toString());
+      } catch { /* ignore history restrictions */ }
+    }
+  }
+
+  private async refreshAgentLineage(force = false): Promise<void> {
+    if (this.destroyed) return;
+    if (this.agentLineageLoading && !force) return;
+    const serial = ++this.agentLineageSerial;
+    this.agentLineageLoading = true;
+    try {
+      const resp = await fetchAgentSessions({ lineage: true, status: "all", limit: 500 }, this.fetcher);
+      if (serial !== this.agentLineageSerial || this.destroyed) return;
+      this.agentLineageRecords = resp.items;
+      this.agentLineageStandaloneCount = resp.counts.standalone ?? 0;
+      for (const rec of resp.items) {
+        const prev = this.agentRegistryRecords.get(rec.handle);
+        if (!prev || Number(rec.revision) >= Number(prev.revision)) {
+          const cached = this.agentDetailsCache.get(rec.handle);
+          const merged = cached && cached.revision === rec.revision && cached.visits && !rec.visits
+            ? Object.freeze({ ...rec, visits: cached.visits })
+            : rec;
+          this.agentRegistryRecords.set(rec.handle, merged);
+        }
+      }
+      this.agentLineageLoaded = true;
+      if (!this.agentsPanel.hidden && this.agentViewMode === "lineage") {
+        this.renderAgentsSection();
+      }
+    } catch {
+      if (serial !== this.agentLineageSerial || this.destroyed) return;
+      if (!this.agentsPanel.hidden && this.agentViewMode === "lineage") {
+        this.renderAgentsSection();
+      }
+    } finally {
+      if (serial === this.agentLineageSerial) this.agentLineageLoading = false;
     }
   }
 
@@ -4856,6 +5012,7 @@ export class Dashboard {
       this.agentRegistryError = "";
       this.terminalAgentsCache.clear();
       this.syncAgentSettings?.();
+      if (this.agentViewMode === "lineage") void this.refreshAgentLineage(true);
       if (!this.agentsPanel.hidden) this.renderAgentsSection();
     } catch {
       if (serial !== this.agentRegistrySerial || this.destroyed) return;
@@ -4996,13 +5153,15 @@ export class Dashboard {
           if (session.agent?.handle !== record.handle) return session;
           serverChanged = true;
           const nextAlias = record.alias;
+          const nextLineage = record.lineage;
           const nextRev = Number.parseInt(record.revision, 10);
-          const { alias: _prevAlias, ...restAgent } = session.agent;
+          const { alias: _prevAlias, lineage: _prevLineage, ...restAgent } = session.agent;
           return {
             ...session,
             agent: Object.freeze({
               ...restAgent,
               ...(nextAlias ? { alias: nextAlias } : {}),
+              ...(nextLineage ? { lineage: nextLineage } : {}),
               ...(Number.isSafeInteger(nextRev) && nextRev > 0 ? { revision: nextRev } : {}),
             }),
           };
@@ -5249,6 +5408,11 @@ export class Dashboard {
       this.agentSubagentsToggle.title = includeSubagents ? "Hide sub-agent and worker sessions" : "Show sub-agent and worker sessions";
     }
 
+    for (const btn of Array.from(this.agentViewSegmented.children)) {
+      const vm = (btn as HTMLElement).dataset.agentView;
+      btn.setAttribute("aria-pressed", String(vm === this.agentViewMode));
+    }
+    this.agentSegmentedModes.hidden = this.agentViewMode === "lineage";
     for (const btn of Array.from(this.agentSegmentedModes.children)) {
       const mode = (btn as HTMLElement).dataset.statusMode;
       btn.setAttribute("aria-pressed", String(mode === this.agentStatusFilter));
@@ -5266,6 +5430,11 @@ export class Dashboard {
     const queryTrimmed = this.agentSearchQuery.trim();
     const queryLower = queryTrimmed.toLowerCase();
     const hasFilter = queryLower !== "" || this.agentWorkspaceFilterId !== "" || this.agentTerminalFilter !== "";
+
+    if (this.agentViewMode === "lineage") {
+      this.renderAgentLineageSection(allLive, allPast, includeSubagents, queryLower, hasFilter, nowMs);
+      return;
+    }
 
     const matchedLive = this.agentStatusFilter === "past"
       ? []
@@ -5643,6 +5812,35 @@ export class Dashboard {
       }
       if (entry.handle) {
         addMetaPart(element("code", "agent-card__code", entry.handle));
+      }
+    }
+    const entryLineage = entry.liveSession?.agent?.lineage ?? entry.record?.lineage;
+    if (entryLineage && (entryLineage.parentHandle || entryLineage.parentAgentId)) {
+      const parentText = entryLineage.parentLabel || entryLineage.parentHandle || shortAgentID(entryLineage.parentAgentId, 8);
+      if (parentText) {
+        const lSpan = element("span", "agent-card__lineage");
+        const lIcon = entryLineage.kind === "spawn"
+          ? spawnIcon("agent-card__lineage-icon")
+          : entryLineage.kind === "continuation"
+            ? continuationIcon("agent-card__lineage-icon")
+            : forkIcon("agent-card__lineage-icon");
+        lSpan.append(lIcon);
+        if (entryLineage.parentHandle) {
+          const lBtn = element("button", "agent-card__lineage-link", parentText);
+          lBtn.type = "button";
+          lBtn.title = `View lineage (parent ${entryLineage.parentHandle})`;
+          lBtn.addEventListener("click", () => {
+            this.agentViewMode = "lineage";
+            writeAgentViewPref("lineage");
+            this.syncAgentUrlHash();
+            if (!this.agentLineageLoaded && !this.agentLineageLoading) void this.refreshAgentLineage(false);
+            this.renderAgentsSection();
+          });
+          lSpan.append(lBtn);
+        } else {
+          lSpan.append(document.createTextNode(parentText));
+        }
+        addMetaPart(lSpan);
       }
     }
     metaInner.append(...metaParts);
@@ -6063,6 +6261,200 @@ export class Dashboard {
     container.replaceChildren(...children);
   }
 
+  private renderAgentLineageSection(
+    allLive: readonly UnifiedAgentEntry[],
+    allPast: readonly UnifiedAgentEntry[],
+    includeSubagents: boolean,
+    queryLower: string,
+    hasFilter: boolean,
+    nowMs: number,
+  ): void {
+    const enabledRecords = this.agentLineageRecords.filter((rec) => isAgentProviderEnabled(rec.provider.kind, this.agentPrefs));
+    const entryByHandle = new Map<string, UnifiedAgentEntry>();
+    for (const e of allLive) if (e.handle) entryByHandle.set(e.handle, e);
+    for (const e of allPast) if (e.handle && !entryByHandle.has(e.handle)) entryByHandle.set(e.handle, e);
+
+    let matchedHandles: Set<string> | undefined;
+    if (hasFilter || !includeSubagents) {
+      matchedHandles = new Set<string>();
+      for (const rec of enabledRecords) {
+        if (!includeSubagents && isSubagentRole(rec.role)) continue;
+        const entry = entryByHandle.get(rec.handle);
+        if (entry) {
+          if (this.agentEntryMatchesFilters(entry, queryLower, includeSubagents)) {
+            matchedHandles.add(rec.handle);
+          }
+          continue;
+        }
+        if (this.agentTerminalFilter && !rec.terminals.some((t) => `${t.realm}/${t.server}/${t.name}` === this.agentTerminalFilter)) {
+          continue;
+        }
+        if (this.agentWorkspaceFilterId) {
+          if (this.agentWorkspaceFilterId === UNASSIGNED_AGENT_GROUP_KEY) {
+            if (rec.workspaces.length > 0 || rec.currentWorkspaces.length > 0) continue;
+          } else {
+            const hit = rec.workspaces.some((w) => w.id === this.agentWorkspaceFilterId)
+              || rec.currentWorkspaces.some((w) => w.id === this.agentWorkspaceFilterId);
+            if (!hit) continue;
+          }
+        }
+        if (queryLower) {
+          const fields = [rec.handle, rec.alias ?? "", rec.description ?? "", rec.title ?? "", rec.agentId, rec.provider.label, rec.launchCwd ?? ""];
+          if (!fields.some((f) => f.toLowerCase().includes(queryLower))) continue;
+        }
+        matchedHandles.add(rec.handle);
+      }
+    }
+
+    const activeBefore = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const activeNodeKey = activeBefore?.closest<HTMLElement>(".lineage-node")?.dataset.nodeKey;
+    const activeFocusSlot = activeBefore?.dataset.focusSlot;
+
+    const forest = buildLineageForest(enabledRecords, {
+      collapsedHandles: this.collapsedLineageHandles,
+      expandedHandles: this.expandedLineageHandles,
+      ...(matchedHandles ? { matchedHandles } : {}),
+    });
+
+    const countLabel = this.agentLineageLoading && !this.agentLineageLoaded
+      ? "Loading lineage\u2026"
+      : `${forest.treeCount} ${forest.treeCount === 1 ? "chain" : "chains"} \u00b7 ${forest.chainRecordCount} agents`;
+    if (this.agentResultStatus.textContent !== countLabel) assignText(this.agentResultStatus, countLabel);
+    this.agentEmptyState.hidden = true;
+
+    const canInsertRef = this.host.kind === "overlay" && Boolean(this.host.onInsertReference && this.host.getInsertTarget?.());
+    const collapsedLookup = new Map(forest.nodes.map((n) => [n.key, n.collapsed]));
+    const treeDom = renderLineageForestDOM(
+      forest,
+      {
+        standaloneCount: this.agentLineageStandaloneCount,
+        hasFilter,
+        nowMs,
+        canInsertRef,
+        doc: document,
+      },
+      {
+        onToggleCollapse: (key) => {
+          const currentlyCollapsed = collapsedLookup.get(key) === true;
+          if (currentlyCollapsed) {
+            this.collapsedLineageHandles.delete(key);
+            this.expandedLineageHandles.add(key);
+          } else {
+            this.expandedLineageHandles.delete(key);
+            this.collapsedLineageHandles.add(key);
+          }
+          writeCollapsedLineageHandles(this.collapsedLineageHandles);
+          this.renderAgentsSection();
+        },
+        onActivateRecord: (rec) => {
+          this.navigateToSection({ section: "agents", agent: rec.handle });
+        },
+        ...(this.host.kind === "overlay" && this.host.onInsertReference ? {
+          onInsertRef: (rec, btn) => {
+            if (this.host.kind !== "overlay" || !this.host.onInsertReference) return;
+            const target = this.host.getInsertTarget?.();
+            if (!target?.scope) {
+              this.announceTransientStatus("Select an active Control pane");
+              return;
+            }
+            btn.dataset.feedback = "pending";
+            void materializeAgentRef(rec.handle, {
+              ...(target.source ? { destinationSource: target.source } : {}),
+              fetcher: this.fetcher,
+            }).then((res) => {
+              delete btn.dataset.feedback;
+              if (this.host.kind !== "overlay" || !this.host.onInsertReference) return;
+              const text = res.ok ? res.text : formatRecordFallbackRefText(rec);
+              const ok = this.host.onInsertReference(text, undefined, undefined, target.scope);
+              this.announceTransientStatus(ok ? `Inserted ref ${rec.handle}` : "Target pane changed — insertion cancelled");
+            });
+          },
+        } : {}),
+        onCopyRef: (rec, btn) => {
+          btn.dataset.feedback = "pending";
+          void copyAgentRefWithMaterialization({
+            handle: rec.handle,
+            fallbackText: formatRecordFallbackRefText(rec),
+            mode: "ref",
+            fetcher: this.fetcher,
+          }).then((outcome) => {
+            btn.dataset.feedback = outcome.state;
+            this.announceTransientStatus(outcome.message);
+            setTimeout(() => { delete btn.dataset.feedback; }, 1_400);
+          });
+        },
+        onEditRecord: (rec, triggerBtn) => {
+          const entry = entryByHandle.get(rec.handle) ?? Object.freeze({
+            key: rec.handle,
+            handle: rec.handle,
+            status: rec.status === "live" ? "live" as const : "past" as const,
+            providerKind: rec.provider.kind,
+            providerLabel: rec.provider.label,
+            monogram: rec.provider.monogram,
+            agentId: rec.agentId,
+            ...(rec.role ? { role: rec.role } : {}),
+            ...(rec.alias ? { alias: rec.alias } : {}),
+            ...(rec.description ? { description: rec.description } : {}),
+            ...(rec.title ? { title: rec.title } : {}),
+            displayTitle: agentDisplayTitle({ alias: rec.alias, title: rec.title, providerKind: rec.provider.kind, terminalName: rec.terminals[0]?.name }),
+            firstSeenAt: rec.firstSeenAt,
+            lastActiveAt: rec.lastActiveAt,
+            ...(rec.endedAt !== undefined ? { endedAt: rec.endedAt } : {}),
+            revision: rec.revision,
+            tone: rec.status === "live" ? "working" as const : "ended" as const,
+            stateLabel: rec.status === "live" ? "Live" : "Ended",
+            terminalAlive: Boolean(rec.terminals[0]?.alive),
+            record: rec,
+          });
+          this.openAgentEditDialog(entry, triggerBtn);
+        },
+        onShowList: () => {
+          this.agentViewMode = "list";
+          writeAgentViewPref("list");
+          this.syncAgentUrlHash();
+          this.renderAgentsSection();
+        },
+        onAnnounce: (msg) => this.announceTransientStatus(msg),
+      },
+    );
+    this.agentListContainer.replaceChildren(treeDom);
+    if (activeBefore && !activeBefore.isConnected && activeNodeKey) {
+      const nodeEl = this.agentListContainer.querySelector<HTMLElement>(`.lineage-node[data-node-key="${CSS.escape(activeNodeKey)}"]`);
+      const target = (activeFocusSlot
+        ? nodeEl?.querySelector<HTMLElement>(`[data-focus-slot="${CSS.escape(activeFocusSlot)}"]`)
+        : null)
+        ?? nodeEl?.querySelector<HTMLElement>('[data-focus-slot="toggle"], [data-focus-slot="main"]');
+      target?.focus({ preventScroll: true });
+    }
+  }
+
+  private buildDashboardParentOptions(excludeHandle: string): readonly AgentParentOption[] {
+    const seen = new Set<string>([excludeHandle]);
+    const opts: AgentParentOption[] = [];
+    const { live, past } = this.buildAgentEntries(Date.now());
+    for (const e of live) {
+      if (!e.handle || seen.has(e.handle)) continue;
+      seen.add(e.handle);
+      opts.push(Object.freeze({ handle: e.handle, label: e.displayTitle, providerLabel: e.providerLabel, status: "live" as const }));
+    }
+    for (const e of past) {
+      if (!e.handle || seen.has(e.handle)) continue;
+      seen.add(e.handle);
+      opts.push(Object.freeze({ handle: e.handle, label: e.displayTitle, providerLabel: e.providerLabel, status: "past" as const }));
+    }
+    for (const rec of this.agentLineageRecords) {
+      if (seen.has(rec.handle)) continue;
+      seen.add(rec.handle);
+      opts.push(Object.freeze({
+        handle: rec.handle,
+        label: agentDisplayTitle({ alias: rec.alias, title: rec.title, providerKind: rec.provider.kind, terminalName: rec.terminals[0]?.name }),
+        providerLabel: rec.provider.label,
+        status: rec.status === "live" ? "live" as const : "past" as const,
+      }));
+    }
+    return opts;
+  }
+
   private openAgentEditDialog(entry: UnifiedAgentEntry, triggerBtn: HTMLElement): void {
     const handle = entry.handle;
     if (!handle) return;
@@ -6073,12 +6465,6 @@ export class Dashboard {
     }
     this.agentEditReturnFocus = triggerBtn;
     const triggerSlot = triggerBtn.dataset.focusSlot || "edit";
-
-    let currentRevision = entry.revision ?? entry.record?.revision ?? "1";
-    let baselineAlias = (entry.alias ?? "").trim();
-    let baselineDesc = (entry.description ?? "").trim();
-    let sawConflict = false;
-    let saving = false;
 
     const dialog = element("dialog", "session-alias-dialog agent-edit-dialog");
     this.agentEditDialog = dialog;
@@ -6104,97 +6490,58 @@ export class Dashboard {
       contextLine.append(element("span", undefined, " · started "), makeTimeEl(entry.firstSeenAt, formatAgentTime(entry.firstSeenAt)));
     }
 
-    const form = element("form", "agent-edit-dialog__form");
-    const aliasWrap = element("div", "agent-edit-dialog__field");
-    const aliasLabel = element("label", undefined, "Alias");
-    const aliasId = `agent-edit-alias-${handle}`;
-    const aliasHintId = `agent-edit-alias-hint-${handle}`;
-    aliasLabel.htmlFor = aliasId;
-    const aliasInput = element("input");
-    aliasInput.id = aliasId;
-    aliasInput.type = "text";
-    aliasInput.name = "alias";
-    aliasInput.maxLength = 80;
-    aliasInput.autocomplete = "off";
-    aliasInput.value = entry.alias ?? "";
-    aliasInput.placeholder = entry.title || `${entry.providerLabel} agent`;
-    aliasInput.setAttribute("aria-describedby", aliasHintId);
-    const aliasHint = element("span", "agent-edit-dialog__hint", "Shown in Dashboard, Agents menu, and copied refs.");
-    aliasHint.id = aliasHintId;
-    aliasWrap.append(aliasLabel, aliasInput, aliasHint);
-
-    const descWrap = element("div", "agent-edit-dialog__field");
-    const descHead = element("div", "agent-edit-dialog__desc-head");
-    const descLabel = element("label", undefined, "Description");
-    const descId = `agent-edit-desc-${handle}`;
-    descLabel.htmlFor = descId;
-    const counter = element("span", "agent-edit-dialog__counter", `${(entry.description ?? "").length}/512`);
-    descHead.append(descLabel, counter);
-    const descInput = document.createElement("textarea");
-    descInput.id = descId;
-    descInput.name = "description";
-    descInput.maxLength = 512;
-    descInput.rows = 3;
-    descInput.value = entry.description ?? "";
-    descInput.placeholder = "Optional single-paragraph summary of what this agent is doing";
-    descWrap.append(descHead, descInput);
-
-    const statusOut = element("output", "agent-edit-dialog__status");
-    statusOut.setAttribute("role", "status");
-    statusOut.setAttribute("aria-live", "polite");
-
-    const actions = element("div", "agent-edit-dialog__actions");
-    const cancelBtn = element("button", undefined, "Cancel");
-    cancelBtn.type = "button";
-    const saveBtn = element("button", "agent-edit-dialog__save", "Save");
-    saveBtn.type = "submit";
-    saveBtn.disabled = true;
-    actions.append(cancelBtn, saveBtn);
-
-    const hasUnsavedEdits = (): boolean =>
-      aliasInput.value.trim() !== baselineAlias || descInput.value.trim() !== baselineDesc;
-
-    const syncDirty = (): void => {
-      assignText(counter, `${descInput.value.length}/512`);
-      saveBtn.disabled = !saving && !sawConflict && !hasUnsavedEdits();
-    };
-    const normalizeDescNewlines = (): void => {
-      const raw = descInput.value;
-      if (!/[\r\n]/.test(raw)) return;
-      const start = descInput.selectionStart ?? raw.length;
-      const normalized = raw.replace(/[\r\n]+/g, " ");
-      descInput.value = normalized;
-      try { descInput.setSelectionRange(Math.min(start, normalized.length), Math.min(start, normalized.length)); } catch { /* ignore */ }
-    };
-    aliasInput.addEventListener("input", syncDirty);
-    descInput.addEventListener("input", () => {
-      normalizeDescNewlines();
-      syncDirty();
-    });
-    descInput.addEventListener("paste", (event) => {
-      const text = event.clipboardData?.getData("text/plain");
-      if (!text || !/[\r\n]/.test(text)) return;
-      event.preventDefault();
-      const cleaned = text.replace(/[\r\n]+/g, " ");
-      const start = descInput.selectionStart ?? descInput.value.length;
-      const end = descInput.selectionEnd ?? descInput.value.length;
-      const next = `${descInput.value.slice(0, start)}${cleaned}${descInput.value.slice(end)}`.slice(0, 512);
-      descInput.value = next;
-      const caret = Math.min(start + cleaned.length, next.length);
-      try { descInput.setSelectionRange(caret, caret); } catch { /* ignore */ }
-      syncDirty();
+    const initialLineage = entry.record?.lineage ?? entry.liveSession?.agent?.lineage;
+    const formHandle = createAgentEditForm({
+      handle,
+      displayLabel: entry.displayTitle,
+      layout: "dialog",
+      ...(entry.alias !== undefined ? { initialAlias: entry.alias } : {}),
+      ...(entry.description !== undefined ? { initialDescription: entry.description } : {}),
+      ...(initialLineage?.parentHandle ? { initialParentHandle: initialLineage.parentHandle } : {}),
+      ...(initialLineage?.parentAgentId ? { initialParentAgentId: initialLineage.parentAgentId } : {}),
+      ...(initialLineage?.kind ? { initialLineageKind: initialLineage.kind } : {}),
+      initialRevision: entry.revision ?? entry.record?.revision ?? "1",
+      aliasPlaceholder: entry.title || `${entry.providerLabel} agent`,
+      parentOptions: this.buildDashboardParentOptions(handle),
+      loadingDetail: false,
+      fetcher: this.fetcher,
+      onSaved: (record) => {
+        if (this.destroyed) return;
+        const prevDetail = this.agentDetailsCache.get(handle);
+        const merged = prevDetail?.visits && !record.visits
+          ? Object.freeze({ ...record, visits: prevDetail.visits })
+          : record;
+        this.agentRegistryRecords.set(handle, merged);
+        if (prevDetail) this.agentDetailsCache.set(handle, merged);
+        this.terminalAgentsCache.clear();
+        this.applyAgentPatchToInventory(merged);
+        if (this.agentLineageLoaded || this.agentViewMode === "lineage") {
+          void this.refreshAgentLineage(true);
+        }
+        this.renderAgentsSection();
+        this.announceTransientStatus("Saved");
+        dialog.close();
+      },
+      onCancel: () => dialog.close(),
+      doc: document,
+      win: window,
     });
 
-    closeBtn.addEventListener("click", () => dialog.close());
-    cancelBtn.addEventListener("click", () => dialog.close());
+    closeBtn.addEventListener("click", () => {
+      if (!formHandle.isSaving()) dialog.close();
+    });
+    dialog.addEventListener("cancel", (event) => {
+      if (formHandle.isSaving()) event.preventDefault();
+    });
     dialog.addEventListener("click", (event) => {
-      if (event.target !== dialog || hasUnsavedEdits() || saving) return;
+      if (event.target !== dialog || formHandle.isDirty() || formHandle.isSaving()) return;
       const bounds = dialog.getBoundingClientRect();
       if (event.clientX < bounds.left || event.clientX > bounds.right || event.clientY < bounds.top || event.clientY > bounds.bottom) {
         dialog.close();
       }
     });
     dialog.addEventListener("close", () => {
+      formHandle.dispose();
       const returnTo = this.agentEditReturnFocus;
       dialog.remove();
       if (this.agentEditDialog === dialog) this.agentEditDialog = undefined;
@@ -6210,74 +6557,18 @@ export class Dashboard {
       }
     });
 
-    form.addEventListener("submit", (event) => {
-      event.preventDefault();
-      if (saveBtn.disabled || saving) return;
-      const nextAlias = aliasInput.value.trim();
-      const nextDesc = descInput.value.trim();
-      const patch: { alias?: string; description?: string } = {};
-      if (nextAlias !== baselineAlias) patch.alias = nextAlias;
-      if (nextDesc !== baselineDesc) patch.description = nextDesc;
-      if (patch.alias === undefined && patch.description === undefined) {
-        dialog.close();
-        return;
-      }
-      saving = true;
-      saveBtn.dataset.busy = "true";
-      saveBtn.setAttribute("aria-disabled", "true");
-      aliasInput.readOnly = descInput.readOnly = true;
-      assignText(statusOut, "Saving…");
-      void patchAgentSession(handle, currentRevision, patch, this.fetcher).then((res) => {
-        if (this.destroyed) return;
-        saving = false;
-        delete saveBtn.dataset.busy;
-        saveBtn.removeAttribute("aria-disabled");
-        aliasInput.readOnly = descInput.readOnly = false;
-        if (res.ok) {
-          const prevDetail = this.agentDetailsCache.get(handle);
-          const merged = prevDetail?.visits && !res.record.visits
-            ? Object.freeze({ ...res.record, visits: prevDetail.visits })
-            : res.record;
-          this.agentRegistryRecords.set(handle, merged);
-          if (prevDetail) this.agentDetailsCache.set(handle, merged);
-          this.terminalAgentsCache.clear();
-          this.applyAgentPatchToInventory(merged);
-          this.renderAgentsSection();
-          this.announceTransientStatus("Saved");
-          dialog.close();
-          return;
-        }
-        if (res.kind === "conflict") {
-          sawConflict = true;
-          currentRevision = res.record.revision;
-          const serverAlias = (res.record.alias ?? "").trim();
-          const serverDesc = (res.record.description ?? "").trim();
-          // P1-6 / Opus R2 P2: compare against the previous baseline before
-          // updating baselines so even back-to-back 409 conflicts preserve
-          // another device's changes to fields the user has not touched.
-          if (aliasInput.value.trim() === baselineAlias) aliasInput.value = serverAlias;
-          if (descInput.value.trim() === baselineDesc) descInput.value = serverDesc;
-          baselineAlias = serverAlias;
-          baselineDesc = serverDesc;
-          assignText(
-            statusOut,
-            serverAlias
-              ? `Changed elsewhere (now \u201c${serverAlias}\u201d). Untouched fields refreshed; save again to apply your edits.`
-              : "Changed elsewhere. Untouched fields refreshed; save again to apply your edits.",
-          );
-          syncDirty();
-          return;
-        }
-        assignText(statusOut, res.message);
-      });
-    });
-
-    form.append(aliasWrap, descWrap, statusOut, actions);
-    dialog.append(headRow, contextLine, form);
+    dialog.append(headRow, contextLine, formHandle.element);
     this.root.append(dialog);
-    syncDirty();
     dialog.showModal();
-    aliasInput.focus();
+    formHandle.focusPrimary(false);
+
+    if (!entry.record) {
+      void fetchAgentSessionDetail(handle, this.fetcher).then((detail) => {
+        if (this.destroyed || !dialog.open || !detail) return;
+        formHandle.hydrateDetail(detail, false);
+        formHandle.updateParentOptions(this.buildDashboardParentOptions(handle));
+      }).catch(() => { /* keep initial values */ });
+    }
   }
 
   private ensureTerminalAgentsLoaded(session: DashboardSession, container: HTMLElement): void {

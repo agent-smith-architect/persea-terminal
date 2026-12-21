@@ -419,11 +419,11 @@ func runFencedTmuxMutation(sock, paneID string, expectedUID uint32, expectedGen 
 	return strings.TrimSpace(out) == sentinel, nil
 }
 
-// runFencedLegacyClear removes a generation-less legacy marker atomically only
-// if @persea_agent still belongs to expectedPID and has no "gen" field, so a
-// newly started conversation arriving during pre-clear notification cannot be
-// clobbered.
-func runFencedLegacyClear(sock, paneID string, expectedUID uint32, expectedPID int, expectedStart uint64) (bool, error) {
+// runFencedLegacyClear removes or replaces a generation-less legacy marker
+// atomically only if @persea_agent still belongs to expectedPID/expectedStart
+// and has no "gen" field, so a newly started conversation arriving concurrently
+// cannot be clobbered.
+func runFencedLegacyMutation(sock, paneID string, expectedUID uint32, expectedPID int, expectedStart uint64, clear bool, encodedValue string) (bool, error) {
 	if expectedPID <= 0 {
 		return false, nil
 	}
@@ -437,12 +437,22 @@ func runFencedLegacyClear(sock, paneID string, expectedUID uint32, expectedPID i
 	var nonce [6]byte
 	_, _ = rand.Read(nonce[:])
 	sentinel := "PMK_OK_" + hex.EncodeToString(nonce[:])
-	cmdStr := fmt.Sprintf("set-option -p -u -t %s %s ; display-message -p %s", paneID, opt, sentinel)
+	var cmdStr string
+	if clear {
+		cmdStr = fmt.Sprintf("set-option -p -u -t %s %s ; display-message -p %s", paneID, opt, sentinel)
+	} else {
+		escaped := strings.ReplaceAll(encodedValue, "'", "'\\''")
+		cmdStr = fmt.Sprintf("set-option -p -t %s %s '%s' ; display-message -p %s", paneID, opt, escaped, sentinel)
+	}
 	out, err := runLocalTmux(sock, expectedUID, "if-shell", "-F", "-t", paneID, cond, cmdStr)
 	if err != nil {
 		return false, err
 	}
 	return strings.TrimSpace(out) == sentinel, nil
+}
+
+func runFencedLegacyClear(sock, paneID string, expectedUID uint32, expectedPID int, expectedStart uint64) (bool, error) {
+	return runFencedLegacyMutation(sock, paneID, expectedUID, expectedPID, expectedStart, true, "")
 }
 
 // notifyFrontdoorOccupancy sends a bounded, best-effort local AF_UNIX hint to
@@ -504,6 +514,8 @@ func runAgentMarkCommand(args []string, stdout, stderr io.Writer) error {
 	state := fs.String("state", "", "activity state: working, idle, attention, unknown")
 	launchCWD := fs.String("cwd", "", "directory where the agent session launched")
 	title := fs.String("title", "", "optional short plain-text session title")
+	parentID := fs.String("parent-id", "", "optional parent conversation/session ID (for forks or spawns)")
+	relation := fs.String("relation", "", "optional lineage relation: fork, spawn, continuation (requires --parent-id)")
 	gen := fs.String("gen", "", "launch-generation fencing token")
 	explicitPID := fs.Int("pid", 0, "explicit agent process PID (must belong to target pane)")
 	tmuxSocket := fs.String("tmux-socket", "", "explicit tmux socket path (defaults to $TMUX)")
@@ -738,6 +750,25 @@ func runAgentMarkCommand(args []string, stdout, stderr io.Writer) error {
 		idVal = existing.ID
 	}
 
+	parentVal := strings.TrimSpace(*parentID)
+	relVal, relOK := proto.NormalizeAgentLineageKind(*relation)
+	if !relOK {
+		return fail(fmt.Errorf("invalid --relation %q (allowed: fork, spawn, continuation)", *relation))
+	}
+	if parentVal != "" {
+		if !proto.ValidAgentID(parentVal) || (idVal != "" && parentVal == idVal) {
+			return fail(errors.New("invalid --parent-id value"))
+		}
+		if relVal == "" {
+			relVal = proto.AgentLineageFork
+		}
+	} else if relVal != "" {
+		return fail(errors.New("--relation requires --parent-id"))
+	} else if sameOwnerConv && existing.ParentID != "" {
+		parentVal = existing.ParentID
+		relVal = existing.Relation
+	}
+
 	// Preserve existing generation when updating the exact same process +
 	// conversation; mint a fresh generation on any new process or conversation
 	// switch (e.g. `/new`) so delayed hooks from the previous conversation fence cleanly.
@@ -762,6 +793,8 @@ func runAgentMarkCommand(args []string, stdout, stderr io.Writer) error {
 		Gen:        effGen,
 		LaunchCWD:  cwdVal,
 		Title:      titleVal,
+		ParentID:   parentVal,
+		Relation:   relVal,
 		ReportedAt: time.Now().Unix(),
 	}
 	encoded, err := json.Marshal(marker)
@@ -776,23 +809,62 @@ func runAgentMarkCommand(args []string, stdout, stderr io.Writer) error {
 		marker.LaunchCWD = ""
 		encoded, _ = json.Marshal(marker)
 	}
+	if len(encoded) > proto.MaxAgentMarkerBytes && marker.ParentID != "" {
+		marker.ParentID = ""
+		marker.Relation = ""
+		encoded, _ = json.Marshal(marker)
+	}
 	if len(encoded) > proto.MaxAgentMarkerBytes {
 		return fail(fmt.Errorf("marker exceeds %d bytes", proto.MaxAgentMarkerBytes))
 	}
 	if _, ok := proto.DecodeAgentMarker(encoded); !ok {
 		return fail(errors.New("encoded marker failed self-validation"))
 	}
-	if *updateOnly && existing != nil && existing.Gen != "" {
-		mutated, err := runFencedTmuxMutation(sock, paneID, uid, existing.Gen, false, string(encoded))
-		if err != nil {
-			return fail(fmt.Errorf("write %s: %w", proto.AgentMarkerOption, err))
+	// Fence normal writes against concurrent replacement so a delayed hook
+	// publication can never overwrite a newer occupant that won the pane.
+	if !*force {
+		// Revalidate candidate liveness right before fenced mutation so a
+		// hook from an already-exited process cannot race ahead of a successor.
+		if curStat, err := readProcStatEntry(candidate.PID); err != nil || curStat.StartTime != candidate.StartTime || curStat.UID != uid || curStat.State == "Z" || curStat.State == "X" {
+			return fail(errors.New("candidate agent process exited before marker publication"))
 		}
-		if mutated {
-			notifyFrontdoorOccupancy("published", pctx.sessionID, paneID, effGen)
+		if existing != nil && existing.Gen != "" {
+			mutated, err := runFencedTmuxMutation(sock, paneID, uid, existing.Gen, false, string(encoded))
+			if err != nil {
+				return fail(fmt.Errorf("write %s: %w", proto.AgentMarkerOption, err))
+			}
+			if mutated {
+				notifyFrontdoorOccupancy("published", pctx.sessionID, paneID, effGen)
+			}
+			return nil
 		}
-		return nil
+		if existing != nil && existing.Gen == "" {
+			mutated, err := runFencedLegacyMutation(sock, paneID, uid, existing.PID, existing.Start, false, string(encoded))
+			if err != nil {
+				return fail(fmt.Errorf("write %s: %w", proto.AgentMarkerOption, err))
+			}
+			if mutated {
+				notifyFrontdoorOccupancy("published", pctx.sessionID, paneID, effGen)
+			}
+			return nil
+		}
+		if pctx.rawMarker == "" {
+			mutated, err := runFencedTmuxMutation(sock, paneID, uid, "", false, string(encoded))
+			if err != nil {
+				return fail(fmt.Errorf("write %s: %w", proto.AgentMarkerOption, err))
+			}
+			if mutated {
+				notifyFrontdoorOccupancy("published", pctx.sessionID, paneID, effGen)
+			}
+			return nil
+		}
+		// Non-empty raw marker that failed local decoding (e.g. a newer
+		// schema during rolling upgrade or corruption): refuse to clobber
+		// unconditionally without --force.
+		return fail(errors.New("refusing unfenced overwrite of unrecognized existing marker without --force"))
 	}
-	// Guarded direct pane-option write (checked by internal/broker/broker_test.go).
+	// Guarded direct pane-option write (used for --force; checked by
+	// internal/broker/broker_test.go).
 	var buf bytes.Buffer
 	buf.Write(encoded)
 	if _, err := runLocalTmux(sock, uid, "set-option", "-p", "-t", paneID, proto.AgentMarkerOption, buf.String()); err != nil {

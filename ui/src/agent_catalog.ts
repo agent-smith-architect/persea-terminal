@@ -1,6 +1,15 @@
 export type AgentPresence = "reported" | "detected";
 export type AgentRole = "primary" | "subagent" | "worker" | "ephemeral";
 export type AgentState = "working" | "idle" | "attention" | "unknown";
+export type AgentLineageKind = "fork" | "spawn" | "continuation";
+
+export type SessionAgentLineage = Readonly<{
+  parentHandle?: string;
+  parentLabel?: string;
+  parentAgentId?: string;
+  kind?: AgentLineageKind;
+  source?: "auto" | "manual";
+}>;
 
 export type SessionAgentOccupant = Readonly<{
   kind: string;
@@ -19,6 +28,7 @@ export type SessionAgentOccupant = Readonly<{
   firstSeenAt?: number;
   lastActiveAt?: number;
   revision?: number;
+  lineage?: SessionAgentLineage;
 }>;
 
 export type AgentProviderDescriptor = Readonly<{
@@ -285,6 +295,27 @@ export function parseAgentOccupant(value: unknown): SessionAgentOccupant | undef
   if (typeof v.revision === "number" && Number.isSafeInteger(v.revision) && v.revision > 0) {
     revision = v.revision;
   }
+  let lineage: SessionAgentLineage | undefined;
+  if (v.lineage && typeof v.lineage === "object" && !Array.isArray(v.lineage)) {
+    const ln = v.lineage as Record<string, unknown>;
+    const parentHandle = validAgentHandle(ln.parent_handle) ? ln.parent_handle : undefined;
+    const parentLabel = typeof ln.parent_label === "string" && ln.parent_label.length > 0 && ln.parent_label.length <= 160 ? ln.parent_label : undefined;
+    const parentAgentId = typeof ln.parent_agent_id === "string" && AGENT_ID_RE.test(ln.parent_agent_id) ? ln.parent_agent_id : undefined;
+    const rawKind = ln.kind;
+    const lKind: AgentLineageKind | undefined =
+      rawKind === "fork" || rawKind === "spawn" || rawKind === "continuation" ? rawKind : undefined;
+    const lSource: "auto" | "manual" | undefined =
+      ln.source === "auto" || ln.source === "manual" ? ln.source : undefined;
+    if (parentHandle || parentAgentId) {
+      lineage = Object.freeze({
+        ...(parentHandle ? { parentHandle } : {}),
+        ...(parentLabel ? { parentLabel } : {}),
+        ...(parentAgentId ? { parentAgentId } : {}),
+        ...(lKind ? { kind: lKind } : {}),
+        ...(lSource ? { source: lSource } : {}),
+      });
+    }
+  }
   return Object.freeze({
     kind,
     ...(rawWire !== kind ? { wireKind: rawWire } : {}),
@@ -300,6 +331,7 @@ export function parseAgentOccupant(value: unknown): SessionAgentOccupant | undef
     ...(firstSeenAt ? { firstSeenAt } : {}),
     ...(lastActiveAt ? { lastActiveAt } : {}),
     ...(revision ? { revision } : {}),
+    ...(lineage ? { lineage } : {}),
   });
 }
 
@@ -355,14 +387,170 @@ function parseAuthorityTuple(draftScope: string): Readonly<{
   }
 }
 
-function sanitizeHandoffLine(raw: string): string {
-  return raw
-    .replace(/[\r\n\t]+/g, " ")
-    // Neutralize shell command-substitution tokens so descriptive fields cannot
-    // look executable if an operator ever pastes a block into a shell prompt.
-    .replace(/`/g, "'")
-    .replace(/\$\(/g, "$ (")
-    .trim();
+const AGENT_REF_LINE_MAX_RUNES = 512;
+const AGENT_REF_NAME_MAX_RUNES = 40;
+const AGENT_REF_TMUX_MAX_RUNES = 64;
+const AGENT_REF_CWD_MAX_RUNES = 120;
+const AGENT_REF_BARE_VAL_RE = /^[A-Za-z0-9._:@/+~,-]+$/;
+const AGENT_REF_SAFE_SID_RE = /^[A-Za-z0-9._:@/+-]{1,128}$/;
+
+export type AgentRefLineFields = Readonly<{
+  handle?: string;
+  kind?: string;
+  role?: string;
+  name?: string;
+  tmux?: string;
+  tmuxIsLast?: boolean;
+  server?: string;
+  sid?: string;
+  cwd?: string;
+  jsonPath?: string;
+  describeCmd?: string;
+}>;
+
+function isRefLineScrubbedCodePoint(cp: number): boolean {
+  if (cp < 0x20 || cp === 0x7f || (cp >= 0x80 && cp <= 0x9f)) return true;
+  if (
+    cp === 0x061c ||
+    (cp >= 0x200b && cp <= 0x200f) ||
+    cp === 0x2028 ||
+    cp === 0x2029 ||
+    (cp >= 0x202a && cp <= 0x202e) ||
+    (cp >= 0x2066 && cp <= 0x2069) ||
+    cp === 0xfeff
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function sanitizeRefLineValue(raw: string | undefined): string {
+  if (!raw) return "";
+  let out = "";
+  let lastSpace = false;
+  for (const ch of raw) {
+    const cp = ch.codePointAt(0) ?? 0;
+    if (cp === 0xfffd || isRefLineScrubbedCodePoint(cp) || /\s/.test(ch)) {
+      if (out.length > 0 && !lastSpace) {
+        out += " ";
+        lastSpace = true;
+      }
+      continue;
+    }
+    if (ch === "`") {
+      out += "'";
+      lastSpace = false;
+      continue;
+    }
+    out += ch;
+    lastSpace = false;
+  }
+  out = out.trim();
+  while (out.includes("$(")) {
+    out = out.replace("$(", "$ (");
+  }
+  return out;
+}
+
+function truncateRefRunes(value: string, maxRunes: number, ellipsis: boolean): string {
+  const runes = Array.from(value);
+  if (maxRunes <= 0 || runes.length <= maxRunes) return value;
+  if (ellipsis && maxRunes > 1) return `${runes.slice(0, maxRunes - 1).join("")}\u2026`;
+  return runes.slice(0, maxRunes).join("");
+}
+
+function truncateRefCWD(value: string, maxRunes: number): string {
+  const runes = Array.from(value);
+  if (maxRunes <= 0 || runes.length <= maxRunes) return value;
+  const tail = runes.slice(runes.length - (maxRunes - 1)).join("");
+  const slash = tail.indexOf("/");
+  if (slash >= 0 && slash < tail.length - 1) return `\u2026${tail.slice(slash)}`;
+  return `\u2026${tail}`;
+}
+
+function encodeRefLineToken(value: string): string {
+  if (AGENT_REF_BARE_VAL_RE.test(value)) return value;
+  return JSON.stringify(value);
+}
+
+/**
+ * Formats a strictly single-line, shell-safe, human- and machine-readable
+ * logfmt agent/terminal reference matching Go's `formatAgentRefLine`
+ * (`internal/frontdoor/testdata/agent_ref_line.golden.json`).
+ */
+export function formatAgentRefLine(fields: AgentRefLineFields): string {
+  const rawHandle = sanitizeRefLineValue(fields.handle);
+  const handle = validAgentHandle(rawHandle) ? rawHandle : "";
+  const kind = canonicalAgentKind(sanitizeRefLineValue(fields.kind));
+  const isAgent = handle !== "" || kind !== "";
+  const tag = isAgent ? "persea-agent" : "persea-terminal";
+
+  let role = "";
+  if (isAgent && fields.role) {
+    const r = fields.role.trim().toLowerCase();
+    if (r === "subagent" || r === "worker" || r === "ephemeral") role = r;
+  }
+  const name = truncateRefRunes(sanitizeRefLineValue(fields.name), AGENT_REF_NAME_MAX_RUNES, true);
+  const tmuxKey = fields.tmuxIsLast ? "last_tmux" : "tmux";
+  const tmuxVal = truncateRefRunes(sanitizeRefLineValue(fields.tmux), AGENT_REF_TMUX_MAX_RUNES, false);
+  const serverVal = handle === "" ? sanitizeRefLineValue(fields.server) : "";
+  const sidVal = isAgent && fields.sid && AGENT_REF_SAFE_SID_RE.test(fields.sid) ? fields.sid : "";
+  const cwdVal = handle === "" ? truncateRefCWD(sanitizeRefLineValue(fields.cwd), AGENT_REF_CWD_MAX_RUNES) : "";
+  let jsonPath = "";
+  let describeCmd = "";
+  if (handle !== "") {
+    const jp = sanitizeRefLineValue(fields.jsonPath);
+    if (jp) jsonPath = jp;
+    else {
+      const dc = sanitizeRefLineValue(fields.describeCmd);
+      describeCmd = dc || `persea-terminal agent describe ${handle} --json`;
+    }
+  }
+
+  const build = (
+    includeRole: boolean,
+    includeName: boolean,
+    includeCWD: boolean,
+    includeTmux: boolean,
+    includeSID: boolean,
+    useJSON: boolean,
+  ): string => {
+    const parts: string[] = [tag];
+    const add = (k: string, v: string): void => {
+      if (!v) return;
+      parts.push(`${k}=${encodeRefLineToken(v)}`);
+    };
+    if (handle) add("handle", handle);
+    if (kind) add("kind", kind);
+    if (includeRole && role) add("role", role);
+    if (includeName && name) add("name", name);
+    if (includeTmux && tmuxVal) add(tmuxKey, tmuxVal);
+    if (serverVal) add("server", serverVal);
+    if (includeSID && sidVal) add("sid", sidVal);
+    if (includeCWD && cwdVal) add("cwd", cwdVal);
+    if (useJSON && jsonPath) add("json", jsonPath);
+    else if (describeCmd) add("describe", describeCmd);
+    else if (handle) add("describe", `persea-terminal agent describe ${handle} --json`);
+    return parts.join(" ");
+  };
+
+  const steps: ReadonlyArray<readonly [boolean, boolean, boolean, boolean, boolean, boolean]> = [
+    [true, true, true, true, true, true],
+    [true, true, false, true, true, true],
+    [true, false, false, true, true, true],
+    [false, false, false, true, true, true],
+    [false, false, false, false, true, true],
+    [false, false, false, false, false, true],
+    [false, false, false, true, true, false],
+    [false, false, false, false, true, false],
+    [false, false, false, false, false, false],
+  ];
+  let line = "";
+  for (const [r, n, c, t, s, j] of steps) {
+    line = build(r, n, c, t, s, j);
+    if (Array.from(line).length <= AGENT_REF_LINE_MAX_RUNES) return line;
+  }
+  return line;
 }
 
 /**
@@ -386,52 +574,45 @@ export function encodePerseaSessionRef(session: Pick<AgentReferableSession, "dra
 }
 
 /**
- * Formats a concise, human-readable fallback reference with ZERO base64 blobs.
- * Registered conversations emit compact short-handle commands (`ag_...`);
- * unregistered/detected occupants emit a clean informational summary only.
+ * Formats a strictly 1-line fallback reference with ZERO base64 blobs and ZERO
+ * multi-line boilerplate.
  */
 export function formatAgentHandoffBlock(
   session: AgentReferableSession,
-  workspaces: readonly string[] = [],
+  _workspaces: readonly string[] = [],
+  opts?: Readonly<{ showServer?: boolean; omitCwd?: boolean }>,
 ): string {
-  const termName = sanitizeHandoffLine(session.name);
-  const termAlias = session.aliases[0]?.displayAlias ? sanitizeHandoffLine(session.aliases[0].displayAlias) : "";
-  const termLabel = termAlias && termAlias !== termName ? `${termAlias} (${termName})` : termName;
-
   if (session.agent?.handle && validAgentHandle(session.agent.handle)) {
-    const provider = agentProviderDescriptor(session.agent.kind);
-    const roleText = agentRoleLabel(session.agent.role);
-    const provPart = roleText ? `${provider.label} ${roleText.toLowerCase()}` : provider.label;
-    const displayName = session.agent.alias || session.agent.title;
-    const stateInfo = presentAgentState(session.agent, Date.now(), session.outputActivity);
-    const parts = [
-      `Persea agent ${session.agent.handle}`,
-      provPart,
-      displayName ? `"${sanitizeHandoffLine(displayName)}"` : "",
-      stateInfo.label,
-      termLabel,
-    ].filter(Boolean);
-    return [
-      parts.join(" · "),
-      `persea-terminal agent describe ${session.agent.handle} --json`,
-      `persea-terminal agent read ${session.agent.handle} --lines 80`,
-    ].join("\n");
+    return formatAgentRefLine({
+      handle: session.agent.handle,
+      kind: session.agent.kind,
+      ...(session.agent.role ? { role: session.agent.role } : {}),
+      ...(session.agent.alias ? { name: session.agent.alias } : {}),
+      tmux: session.name,
+      ...(session.agent.id ? { sid: session.agent.id } : {}),
+      describeCmd: `persea-terminal agent describe ${session.agent.handle} --json`,
+    });
   }
-
-  const lines: string[] = [];
+  const termAlias = session.aliases[0]?.displayAlias || undefined;
+  const serverVal = opts?.showServer ? `${session.realm}/${session.server}` : undefined;
+  const cwdVal = opts?.omitCwd ? undefined : (session.agent?.launchCwd || session.panePath);
   if (session.agent) {
-    const provider = agentProviderDescriptor(session.agent.kind);
-    const roleText = agentRoleLabel(session.agent.role);
-    const provPart = roleText ? `${provider.label} [${roleText}]` : provider.label;
-    const idPart = session.agent.id ? ` · ${session.agent.id}` : " (ID unavailable)";
-    lines.push(`Persea agent · ${provPart}${idPart} · ${termLabel}`);
-  } else {
-    lines.push(`Persea terminal · ${sanitizeHandoffLine(`${session.realm}/${session.server}/${session.name}`)}${termAlias ? ` (${termAlias})` : ""}`);
+    return formatAgentRefLine({
+      kind: session.agent.kind,
+      ...(session.agent.role ? { role: session.agent.role } : {}),
+      ...(termAlias && termAlias !== session.name ? { name: termAlias } : {}),
+      tmux: session.name,
+      ...(serverVal ? { server: serverVal } : {}),
+      ...(session.agent.id ? { sid: session.agent.id } : {}),
+      ...(cwdVal ? { cwd: cwdVal } : {}),
+    });
   }
-  const projectDir = session.agent?.launchCwd || session.panePath;
-  if (projectDir) lines.push(`Project: ${sanitizeHandoffLine(projectDir)}`);
-  if (workspaces.length > 0) lines.push(`Workspaces: ${workspaces.map(sanitizeHandoffLine).join(", ")}`);
-  return lines.join("\n");
+  return formatAgentRefLine({
+    ...(termAlias && termAlias !== session.name ? { name: termAlias } : {}),
+    tmux: session.name,
+    ...(serverVal ? { server: serverVal } : {}),
+    ...(cwdVal ? { cwd: cwdVal } : {}),
+  });
 }
 
 /**
@@ -566,6 +747,13 @@ export function formatAgentTooltip(
     if (session.agent.id) parts.push(`ID: ${session.agent.id}`);
     else parts.push("ID: unknown (detected from foreground command)");
     if (session.agent.title && session.agent.title !== session.agent.alias) parts.push(`Title: ${session.agent.title}`);
+    if (session.agent.lineage?.parentHandle || session.agent.lineage?.parentAgentId) {
+      const rel = session.agent.lineage.kind === "spawn" ? "Spawned from" : session.agent.lineage.kind === "continuation" ? "Continued from" : "Forked from";
+      const parentDesc = session.agent.lineage.parentLabel
+        ? (session.agent.lineage.parentHandle ? `${session.agent.lineage.parentLabel} (${session.agent.lineage.parentHandle})` : session.agent.lineage.parentLabel)
+        : (session.agent.lineage.parentHandle ?? shortAgentID(session.agent.lineage.parentAgentId, 12));
+      parts.push(`${rel}: ${parentDesc}`);
+    }
     if (session.agent.firstSeenAt) parts.push(`First seen: ${formatAgentDateTimeTooltip(session.agent.firstSeenAt)}`);
     if (session.agent.launchCwd) parts.push(`Launch dir: ${session.agent.launchCwd}`);
   }
@@ -610,6 +798,9 @@ export function sessionMatchesAgentSearch(
     if (session.agent.role) haystacks.push(session.agent.role, agentRoleLabel(session.agent.role));
     if (session.agent.launchCwd) haystacks.push(session.agent.launchCwd);
     if (session.agent.title) haystacks.push(session.agent.title);
+    if (session.agent.lineage?.parentHandle) haystacks.push(session.agent.lineage.parentHandle);
+    if (session.agent.lineage?.parentLabel) haystacks.push(session.agent.lineage.parentLabel);
+    if (session.agent.lineage?.parentAgentId) haystacks.push(session.agent.lineage.parentAgentId);
   }
   haystacks.push(...workspaces);
   return haystacks.some((value) => value.toLowerCase().includes(normalized));

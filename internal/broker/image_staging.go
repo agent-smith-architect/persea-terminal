@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -21,7 +22,15 @@ const (
 	imageFileLimit = 64
 	imageByteLimit = int64(256 << 20)
 	imageTTL       = 6 * time.Hour
+	refJSONTTL     = 7 * 24 * time.Hour
 )
+
+func stagedTTLForName(name string) time.Duration {
+	if strings.HasPrefix(name, "file-") && strings.HasSuffix(name, ".json") {
+		return refJSONTTL
+	}
+	return imageTTL
+}
 
 var (
 	imageFinalName = regexp.MustCompile(`^img-[0-9a-f]{32}\.(png|jpg|gif|webp)$`)
@@ -283,9 +292,13 @@ func (s *imageStager) stageFile(ext string, data []byte) proto.Control {
 		return fileRefused(proto.ImageRefusalIO)
 	}
 	failed = false
+	ttl := imageTTL
+	if ext == ".json" {
+		ttl = refJSONTTL
+	}
 	return proto.Control{
 		Type: proto.ControlFileStaged, Path: finalPath, ID: id,
-		ExpiresAt: s.now().Add(imageTTL).Format(time.RFC3339Nano),
+		ExpiresAt: s.now().Add(ttl).Format(time.RFC3339Nano),
 	}
 }
 
@@ -306,7 +319,7 @@ func (s *imageStager) checkCapacityWithoutLiveEviction(incoming int64) error {
 		regular := info.Mode().IsRegular()
 		managed := regular && (imageFinalName.MatchString(entry.Name()) || imageTempName.MatchString(entry.Name()) ||
 			fileFinalName.MatchString(entry.Name()) || fileTempName.MatchString(entry.Name()))
-		if managed && info.ModTime().Before(now.Add(-imageTTL)) {
+		if managed && info.ModTime().Before(now.Add(-stagedTTLForName(entry.Name()))) {
 			if err := s.removeFile(path); err != nil {
 				return err
 			}
@@ -342,7 +355,7 @@ func (s *imageStager) evictForPendingTemp(skipName string, incoming int64) error
 		regular := info.Mode().IsRegular()
 		managed := regular && (imageFinalName.MatchString(entry.Name()) || imageTempName.MatchString(entry.Name()) ||
 			fileFinalName.MatchString(entry.Name()) || fileTempName.MatchString(entry.Name()))
-		if managed && info.ModTime().Before(now.Add(-imageTTL)) {
+		if managed && info.ModTime().Before(now.Add(-stagedTTLForName(entry.Name()))) {
 			if err := s.removeFile(path); err != nil {
 				return err
 			}
@@ -401,7 +414,7 @@ func (s *imageStager) reapAndAccount(incoming int64, enforceCapacity bool) (int,
 		regular := info.Mode().IsRegular()
 		managed := regular && (imageFinalName.MatchString(entry.Name()) || imageTempName.MatchString(entry.Name()) ||
 			fileFinalName.MatchString(entry.Name()) || fileTempName.MatchString(entry.Name()))
-		if managed && info.ModTime().Before(now.Add(-imageTTL)) {
+		if managed && info.ModTime().Before(now.Add(-stagedTTLForName(entry.Name()))) {
 			if err := s.removeFile(path); err != nil {
 				return 0, 0, err
 			}
