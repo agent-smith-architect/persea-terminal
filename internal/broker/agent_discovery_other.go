@@ -31,13 +31,14 @@ type discoveredAgent struct {
 }
 
 type discoveryCandidate struct {
-	Key        string
-	PaneID     string
-	PanePID    int
-	Kind       string
-	PaneTitle  string
-	TitleLossy bool
-	LiveMarker *proto.AgentMarker
+	Key         string
+	PaneID      string
+	PanePID     int
+	Kind        string
+	PaneRawPath string
+	PaneTitle   string
+	TitleLossy  bool
+	LiveMarker  *proto.AgentMarker
 }
 
 type agentDiscoveryEnv struct{}

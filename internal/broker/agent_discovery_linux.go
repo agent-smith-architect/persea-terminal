@@ -27,6 +27,8 @@ import (
 const (
 	maxProcScanEntries       = 65536
 	maxFDScanEntries         = 4096
+	maxProcLocksBytes        = 2 << 20
+	maxPresenceEntries       = 16384
 	maxClaudeSessionBytes    = 16 << 10
 	codexDaemonBudget        = 300 * time.Millisecond
 	codexDaemonMaxFrameBytes = 256 << 10
@@ -83,12 +85,13 @@ type codexLoadedThread struct {
 }
 
 type discoveryCandidate struct {
-	Key        string // physical pane dedupe key: selectorKey + "\x00" + paneID
-	PaneID     string
-	PanePID    int
-	Kind       string
-	PaneTitle  string
-	TitleLossy bool
+	Key         string // physical pane dedupe key: selectorKey + "\x00" + paneID
+	PaneID      string
+	PanePID     int
+	Kind        string
+	PaneRawPath string
+	PaneTitle   string
+	TitleLossy  bool
 	// Live hook marker info when reconciling an existing live marker for in-process changes.
 	LiveMarker *proto.AgentMarker
 }
@@ -389,9 +392,192 @@ func evalCleanPath(p string) string {
 	return clean
 }
 
-// resolveAntigravityProcess checks open FDs of an `agy` process for a single
-// valid UUID lock under `<home>/.gemini/antigravity-cli/presence/`.
-func resolveAntigravityProcess(ctx context.Context, env agentDiscoveryEnv, panePID int, fg fullProcInfo, requireForeground bool) (discoveredAgent, discoveryOutcome) {
+type procLockKey struct {
+	major uint32
+	minor uint32
+	ino   uint64
+}
+
+func linuxDevMajor(dev uint64) uint32 {
+	return uint32((dev>>8)&0xfff) | uint32((dev>>32)&^uint64(0xfff))
+}
+
+func linuxDevMinor(dev uint64) uint32 {
+	return uint32(dev&0xff) | uint32((dev>>12)&^uint64(0xff))
+}
+
+func parseProcLocksFLOCKForPID(raw []byte, wantPID int) map[procLockKey]bool {
+	locked := map[procLockKey]bool{}
+	for _, line := range strings.Split(string(raw), "\n") {
+		if line == "" {
+			continue
+		}
+		fields := strings.Fields(line)
+		// Active lock line: "<n>: FLOCK ADVISORY WRITE <pid> <hexMaj>:<hexMin>:<ino> <start> <end>"
+		// Blocked waiters have fields[1] == "->" and do not hold the lock yet.
+		if len(fields) < 6 || fields[1] != "FLOCK" {
+			continue
+		}
+		pid, err := strconv.Atoi(fields[4])
+		if err != nil || pid != wantPID {
+			continue
+		}
+		devParts := strings.Split(fields[5], ":")
+		if len(devParts) != 3 {
+			continue
+		}
+		maj, err1 := strconv.ParseUint(devParts[0], 16, 32)
+		minVal, err2 := strconv.ParseUint(devParts[1], 16, 32)
+		ino, err3 := strconv.ParseUint(devParts[2], 10, 64)
+		if err1 != nil || err2 != nil || err3 != nil || ino == 0 {
+			continue
+		}
+		locked[procLockKey{major: uint32(maj), minor: uint32(minVal), ino: ino}] = true
+	}
+	return locked
+}
+
+// resolveAntigravityViaProcLocks identifies the active presence lock held by
+// fgPID without requiring ptrace_may_access(PTRACE_MODE_READ_FSCREDS) on
+// /proc/<pid>/fd (which returns EACCES when the broker runs under a shared
+// service Group= that differs from the user's primary login GID).
+func resolveAntigravityViaProcLocks(
+	ctx context.Context,
+	env agentDiscoveryEnv,
+	presenceDir string,
+	fgPID int,
+) (string, discoveryOutcome) {
+	if ctx != nil && ctx.Err() != nil {
+		return "", discoveryUnavailable
+	}
+	locksFile, err := os.Open(filepath.Join(env.procRoot, "locks"))
+	if err != nil {
+		return "", discoveryUnavailable
+	}
+	raw, err := io.ReadAll(io.LimitReader(locksFile, maxProcLocksBytes+1))
+	_ = locksFile.Close()
+	if err != nil || len(raw) > maxProcLocksBytes {
+		return "", discoveryUnavailable
+	}
+	locked := parseProcLocksFLOCKForPID(raw, fgPID)
+	if len(locked) == 0 {
+		return "", discoveryNotPresent
+	}
+
+	dir, err := os.OpenFile(presenceDir, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_DIRECTORY, 0)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return "", discoveryNotPresent
+		}
+		return "", discoveryUnavailable
+	}
+	defer dir.Close()
+	dfi, err := dir.Stat()
+	if err != nil || !dfi.IsDir() {
+		return "", discoveryUnavailable
+	}
+	dst, ok := dfi.Sys().(*syscall.Stat_t)
+	if !ok || dst.Uid != env.expectedUID {
+		return "", discoveryUnavailable
+	}
+	presenceRoot, err := os.OpenRoot(presenceDir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return "", discoveryNotPresent
+		}
+		return "", discoveryUnavailable
+	}
+	defer presenceRoot.Close()
+	rfi, err := presenceRoot.Stat(".")
+	if err != nil || !rfi.IsDir() {
+		return "", discoveryUnavailable
+	}
+	rst, ok := rfi.Sys().(*syscall.Stat_t)
+	if !ok || rst.Uid != env.expectedUID || rst.Dev != dst.Dev || rst.Ino != dst.Ino {
+		return "", discoveryUnavailable
+	}
+
+	foundUUID := ""
+	scanned := 0
+	for {
+		if ctx != nil && ctx.Err() != nil {
+			return "", discoveryUnavailable
+		}
+		entries, readErr := dir.ReadDir(256)
+		for _, entry := range entries {
+			scanned++
+			if scanned > maxPresenceEntries {
+				return "", discoveryUnavailable
+			}
+			name := entry.Name()
+			if !strings.HasSuffix(name, ".lock") {
+				continue
+			}
+			stem := strings.TrimSuffix(name, ".lock")
+			if !agyPresenceUUIDRE.MatchString(stem) {
+				continue
+			}
+			// Descriptor-relative fstatat(..., AT_SYMLINK_NOFOLLOW) pinned to
+			// the validated presence directory FD; fail closed on any non-ENOENT
+			// stat error so unreadable candidates cannot mask multi-lock ambiguity.
+			lfi, err := presenceRoot.Lstat(name)
+			if err != nil {
+				if errors.Is(err, os.ErrNotExist) {
+					continue
+				}
+				return "", discoveryUnavailable
+			}
+			if !lfi.Mode().IsRegular() || lfi.Mode()&os.ModeSymlink != 0 {
+				continue
+			}
+			lst, ok := lfi.Sys().(*syscall.Stat_t)
+			if !ok {
+				return "", discoveryUnavailable
+			}
+			if lst.Uid != env.expectedUID {
+				continue
+			}
+			key := procLockKey{
+				major: linuxDevMajor(uint64(lst.Dev)),
+				minor: linuxDevMinor(uint64(lst.Dev)),
+				ino:   lst.Ino,
+			}
+			if !locked[key] {
+				continue
+			}
+			norm := strings.ToLower(stem)
+			if foundUUID == "" {
+				foundUUID = norm
+			} else if foundUUID != norm {
+				return "", discoveryUnavailable
+			}
+		}
+		if errors.Is(readErr, io.EOF) {
+			break
+		}
+		if readErr != nil {
+			return "", discoveryUnavailable
+		}
+	}
+	// Verify presenceDir was not replaced during the scan before accepting.
+	postFI, err := os.Lstat(presenceDir)
+	if err != nil || !postFI.IsDir() || postFI.Mode()&os.ModeSymlink != 0 {
+		return "", discoveryUnavailable
+	}
+	postSt, ok := postFI.Sys().(*syscall.Stat_t)
+	if !ok || postSt.Uid != env.expectedUID || postSt.Dev != dst.Dev || postSt.Ino != dst.Ino {
+		return "", discoveryUnavailable
+	}
+	if foundUUID == "" {
+		return "", discoveryNotPresent
+	}
+	return foundUUID, discoveryMatched
+}
+
+// resolveAntigravityProcess checks open FDs of an `agy` process (falling back
+// to /proc/locks when /proc/<pid>/fd returns EACCES under cross-GID broker
+// sandboxing) for a single valid UUID lock under `<home>/.gemini/antigravity-cli/presence/`.
+func resolveAntigravityProcess(ctx context.Context, env agentDiscoveryEnv, panePID int, fg fullProcInfo, paneRawPath string, requireForeground bool) (discoveredAgent, discoveryOutcome) {
 	if env.homeDir == "" {
 		return discoveredAgent{}, discoveryUnavailable
 	}
@@ -413,63 +599,100 @@ func resolveAntigravityProcess(ctx context.Context, env agentDiscoveryEnv, paneP
 		return discoveredAgent{}, discoveryUnavailable
 	}
 
+	foundUUID := ""
+	useProcLocks := false
 	fdDir := filepath.Join(env.procRoot, strconv.Itoa(fg.PID), "fd")
 	f, err := os.Open(fdDir)
 	if err != nil {
 		if isDefinitiveProcAbsence(err) {
 			return discoveredAgent{}, discoveryNotPresent
 		}
-		return discoveredAgent{}, discoveryUnavailable
-	}
-	defer f.Close()
-	foundUUID := ""
-	scanned := 0
-	for {
-		if ctx != nil && ctx.Err() != nil {
+		if errors.Is(err, os.ErrPermission) {
+			useProcLocks = true
+		} else {
 			return discoveredAgent{}, discoveryUnavailable
 		}
-		entries, readErr := f.ReadDir(256)
-		for _, entry := range entries {
-			scanned++
-			if scanned > maxFDScanEntries {
+	} else {
+		scanned := 0
+	fdLoop:
+		for {
+			if ctx != nil && ctx.Err() != nil {
+				_ = f.Close()
 				return discoveredAgent{}, discoveryUnavailable
 			}
-			target, err := os.Readlink(filepath.Join(fdDir, entry.Name()))
-			if err != nil {
-				if errors.Is(err, os.ErrNotExist) {
+			entries, readErr := f.ReadDir(256)
+			for _, entry := range entries {
+				scanned++
+				if scanned > maxFDScanEntries {
+					_ = f.Close()
+					return discoveredAgent{}, discoveryUnavailable
+				}
+				target, err := os.Readlink(filepath.Join(fdDir, entry.Name()))
+				if err != nil {
+					if errors.Is(err, os.ErrNotExist) {
+						continue
+					}
+					if errors.Is(err, os.ErrPermission) {
+						foundUUID = ""
+						useProcLocks = true
+						break fdLoop
+					}
+					_ = f.Close()
+					return discoveredAgent{}, discoveryUnavailable
+				}
+				if strings.HasSuffix(target, " (deleted)") {
 					continue
 				}
-				return discoveredAgent{}, discoveryUnavailable
+				if filepath.Dir(target) != presenceDir || !strings.HasSuffix(target, ".lock") {
+					continue
+				}
+				stem := strings.TrimSuffix(filepath.Base(target), ".lock")
+				if !agyPresenceUUIDRE.MatchString(stem) {
+					continue
+				}
+				lfi, err := os.Lstat(target)
+				if err != nil {
+					if errors.Is(err, os.ErrNotExist) {
+						continue
+					}
+					_ = f.Close()
+					return discoveredAgent{}, discoveryUnavailable
+				}
+				if !lfi.Mode().IsRegular() || lfi.Mode()&os.ModeSymlink != 0 {
+					continue
+				}
+				if lst, ok := lfi.Sys().(*syscall.Stat_t); !ok || lst.Uid != env.expectedUID {
+					continue
+				}
+				norm := strings.ToLower(stem)
+				if foundUUID == "" {
+					foundUUID = norm
+				} else if foundUUID != norm {
+					// Multiple distinct presence locks on one process: ambiguous.
+					_ = f.Close()
+					return discoveredAgent{}, discoveryUnavailable
+				}
 			}
-			if strings.HasSuffix(target, " (deleted)") {
-				continue
+			if errors.Is(readErr, io.EOF) {
+				break
 			}
-			if filepath.Dir(target) != presenceDir || !strings.HasSuffix(target, ".lock") {
-				continue
-			}
-			stem := strings.TrimSuffix(filepath.Base(target), ".lock")
-			if !agyPresenceUUIDRE.MatchString(stem) {
-				continue
-			}
-			lfi, err := os.Lstat(target)
-			if err != nil || !lfi.Mode().IsRegular() || lfi.Mode()&os.ModeSymlink != 0 {
-				continue
-			}
-			if lst, ok := lfi.Sys().(*syscall.Stat_t); !ok || lst.Uid != env.expectedUID {
-				continue
-			}
-			norm := strings.ToLower(stem)
-			if foundUUID == "" {
-				foundUUID = norm
-			} else if foundUUID != norm {
-				// Multiple distinct presence locks on one process: ambiguous.
+			if readErr != nil {
+				if errors.Is(readErr, os.ErrPermission) {
+					foundUUID = ""
+					useProcLocks = true
+					break
+				}
+				_ = f.Close()
 				return discoveredAgent{}, discoveryUnavailable
 			}
 		}
-		if errors.Is(readErr, io.EOF) {
-			break
-		}
-		if readErr != nil {
+		_ = f.Close()
+	}
+
+	if useProcLocks {
+		var lockOutcome discoveryOutcome
+		foundUUID, lockOutcome = resolveAntigravityViaProcLocks(ctx, env, presenceDir, fg.PID)
+		if lockOutcome == discoveryUnavailable {
 			return discoveredAgent{}, discoveryUnavailable
 		}
 	}
@@ -486,11 +709,17 @@ func resolveAntigravityProcess(ctx context.Context, env agentDiscoveryEnv, paneP
 	if !confirmPaneProc(env.procRoot, panePID, env.expectedUID, fg, requireForeground) {
 		return discoveredAgent{}, discoveryNotPresent
 	}
+	launchCWD := readProcCWD(env.procRoot, fg.PID)
+	if launchCWD == "" && paneRawPath != "" {
+		if clean, ok := proto.SanitizeAgentPath(paneRawPath); ok {
+			launchCWD = clean
+		}
+	}
 	return discoveredAgent{
 		Kind:      "antigravity",
 		ID:        foundUUID,
 		State:     proto.AgentStateUnknown,
-		LaunchCWD: readProcCWD(env.procRoot, fg.PID),
+		LaunchCWD: launchCWD,
 		Source:    proto.AgentWitnessSourceProcess,
 		PID:       fg.PID,
 		Start:     fg.StartTime,
@@ -1143,7 +1372,7 @@ func discoverBatchAgents(ctx context.Context, env agentDiscoveryEnv, candidates 
 		}
 		switch cand.Kind {
 		case "antigravity":
-			if disc, outcome := resolveAntigravityProcess(ctx, env, cand.PanePID, fg, true); outcome == discoveryMatched {
+			if disc, outcome := resolveAntigravityProcess(ctx, env, cand.PanePID, fg, cand.PaneRawPath, true); outcome == discoveryMatched {
 				results[cand.Key] = disc
 			}
 		case "claude":
@@ -1152,10 +1381,21 @@ func discoverBatchAgents(ctx context.Context, env agentDiscoveryEnv, candidates 
 			}
 		case "codex":
 			rawCWD := readRawProcCWD(env.procRoot, fg.PID)
+			if rawCWD == "" && cand.PaneRawPath != "" {
+				if p, ok := validFullAbsPath(cand.PaneRawPath); ok {
+					rawCWD = p
+				}
+			}
+			cleanCWD := readProcCWD(env.procRoot, fg.PID)
+			if cleanCWD == "" && rawCWD != "" {
+				if p, ok := proto.SanitizeAgentPath(rawCWD); ok {
+					cleanCWD = p
+				}
+			}
 			codexPanes = append(codexPanes, codexPaneCandidate{
 				cand:    cand,
 				fg:      fg,
-				cwd:     readProcCWD(env.procRoot, fg.PID),
+				cwd:     cleanCWD,
 				normCWD: evalCleanPath(rawCWD),
 			})
 		}
@@ -1197,7 +1437,7 @@ func discoverSinglePaneAgent(ctx context.Context, env agentDiscoveryEnv, paneID 
 		return discoveredAgent{}, fgOutcome
 	}
 	if canon == "antigravity" {
-		return resolveAntigravityProcess(ctx, env, panePID, fg, true)
+		return resolveAntigravityProcess(ctx, env, panePID, fg, "", true)
 	}
 	return resolveClaudeProcess(ctx, env, panePID, fg, paneID, true)
 }
@@ -1241,7 +1481,7 @@ func reconcileHookedAgentPane(
 			return discoveredAgent{}, discoveryUnavailable
 		}
 		if canon == "antigravity" {
-			return resolveAntigravityProcess(ctx, env, panePID, fg, true)
+			return resolveAntigravityProcess(ctx, env, panePID, fg, "", true)
 		}
 		return resolveClaudeProcess(ctx, env, panePID, fg, paneID, true)
 	}
@@ -1255,7 +1495,7 @@ func reconcileHookedAgentPane(
 		return discoveredAgent{}, discoveryNotPresent
 	}
 	if canon == "antigravity" {
-		return resolveAntigravityProcess(ctx, env, panePID, hp, false)
+		return resolveAntigravityProcess(ctx, env, panePID, hp, "", false)
 	}
 	return resolveClaudeProcess(ctx, env, panePID, hp, paneID, false)
 }
