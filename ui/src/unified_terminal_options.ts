@@ -142,6 +142,8 @@ export type UnifiedTerminalPageOptions = Readonly<{
     activeWorkspaceLabel?(): string | undefined;
     agentGroupOrder?(): AgentGroupOrderSource | undefined;
     onOpenAllAgents?(): void;
+    getFinishedKeys?(): ReadonlySet<string>;
+    onJumpNextAttention?(): void;
   }>;
   // Focus-claim policy consulted on every COMMIT, AFTER the MODE_REQUEST has
   // been sent (that order is load-bearing, abd2dce) and only for the one

@@ -10,6 +10,7 @@ import {
   canonicalAgentKind,
   effectiveLiveAgentActivity,
   encodePerseaSessionRef,
+  folderBasenameFromPath,
   formatAgentHandoffBlock,
   formatAgentRefLine,
   formatAgentTime,
@@ -54,10 +55,15 @@ function equal<T>(actual: T, expected: T, message?: string): void {
   equal(validAgentHandle("ag_bad"), false);
   equal(validAgentHandle("persea:v1:abc"), false);
 
-  // Title precedence and compact time thresholds.
-  equal(agentDisplayTitle({ alias: "Registry", title: "Raw", providerKind: "claude", terminalName: "term-a" }), "Registry");
-  equal(agentDisplayTitle({ title: "Raw", providerKind: "claude", terminalName: "term-a" }), "Raw");
+  // Title precedence, launchCwd automatic fallback, and compact time thresholds.
+  equal(agentDisplayTitle({ alias: "Registry", title: "Raw", providerKind: "claude", launchCwd: "/workspace/api", terminalName: "term-a" }), "Registry");
+  equal(agentDisplayTitle({ title: "Raw", providerKind: "claude", launchCwd: "/workspace/api", terminalName: "term-a" }), "Raw");
+  equal(agentDisplayTitle({ providerKind: "claude", launchCwd: "/workspace/api/", terminalName: "term-a" }), "Claude Code · api");
+  equal(agentDisplayTitle({ providerKind: "claude", launchCwd: "/workspace/api", branch: "feat/auth", terminalName: "term-a" }), "Claude Code · api (feat/auth)");
   equal(agentDisplayTitle({ providerKind: "claude", terminalName: "term-a" }), "Claude Code in term-a");
+  equal(folderBasenameFromPath("/workspace/team/backend-api/"), "backend-api");
+  equal(folderBasenameFromPath("/"), "");
+  equal(DEFAULT_AGENT_PREFERENCES.browserNotifications, false, "browserNotifications must default to opt-in false");
   const nowSec = 1_790_000_000;
   equal(formatAgentTime(nowSec - 20, nowSec * 1000), "now");
   equal(formatAgentTime(nowSec - 50, nowSec * 1000), "now", "45-59s must never produce 0m ago");

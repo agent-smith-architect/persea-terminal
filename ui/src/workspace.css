@@ -303,6 +303,11 @@ body.ws-document[data-ws-theme="catppuccin-mocha"] {
   line-height: 1;
 }
 .ws-cell__sleep-glyph[hidden] { display: none; }
+.ws-cell__agent {
+  flex: 0 0 auto;
+  margin-inline-end: .1rem;
+}
+.ws-cell__agent[hidden] { display: none; }
 .ws-cell[data-ws-surface="sleep"] .ws-cell__hint {
   flex: 0 1 auto;
   min-width: 4ch;
@@ -552,7 +557,8 @@ body.ws-document[data-ws-theme="catppuccin-mocha"] {
   .ws-cell__scope { flex: 1 1 0; }
   .ws-cell[data-ws-surface="live"]:has(.persea-unified-toolbar) .ws-cell__name,
   .ws-cell[data-ws-surface="live"]:has(.persea-unified-toolbar) .ws-cell__hint,
-  .ws-cell[data-ws-surface="live"]:has(.persea-unified-toolbar) .ws-cell__scope {
+  .ws-cell[data-ws-surface="live"]:has(.persea-unified-toolbar) .ws-cell__scope,
+  .ws-cell[data-ws-surface="live"]:has(.persea-unified-toolbar) .ws-cell__agent {
     position: absolute;
     left: 0;
     top: 0;
@@ -590,7 +596,7 @@ body.ws-document[data-ws-theme="catppuccin-mocha"] {
     left: 0;
     right: auto;
   }
-  .ws-cell__mount .persea-unified-toolbar button.persea-unified-tag { flex: 0 1 auto; min-width: 2.5rem; max-width: 7rem; }
+  .ws-cell__mount .persea-unified-toolbar button.persea-unified-tag { flex: 0 1 auto; min-width: 2.5rem; max-width: 9rem; }
   .ws-cell__mount .persea-unified-toolbar__controls { flex: 0 0 auto; justify-content: flex-end; gap: .2rem; }
   .ws-cell__mount .persea-unified-toolbar button { min-width: 28px; min-height: 24px; height: 24px; padding: .08rem .3rem; }
   .ws-cell__mount .persea-unified-toolbar button.persea-unified-fit-height,

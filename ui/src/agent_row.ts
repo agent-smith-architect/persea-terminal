@@ -34,6 +34,7 @@ export type AgentRowModel = Readonly<{
   currentLabel?: string; // "Active" (workspace focused pane) | "Current" (standalone)
   inPane?: boolean;      // true if open in sibling pane of same workspace
   paneState?: AgentPaneState;
+  finished?: boolean;    // transitioned working -> idle while pane was not viewed
   aliasOverride?: string;
   editing?: boolean;
   editFormId?: string;
@@ -442,7 +443,7 @@ export function createAgentRow(
     return span;
   };
 
-  const makePill = (text: string, variant?: "accent" | "warn"): HTMLSpanElement => {
+  const makePill = (text: string, variant?: "accent" | "warn" | "done"): HTMLSpanElement => {
     const pill = doc.createElement("span");
     pill.className = variant ? `persea-pill persea-pill--${variant}` : "persea-pill";
     pill.textContent = text;
@@ -462,6 +463,7 @@ export function createAgentRow(
         alias: effectiveAlias,
         title: agent.title,
         providerKind: agent.kind,
+        launchCwd: agent.launchCwd || session.panePath,
         terminalName: session.aliases[0]?.displayAlias || session.name,
       })
       : (session.aliases[0]?.displayAlias || session.name);
@@ -519,6 +521,9 @@ export function createAgentRow(
       pills.push(makePill(next.currentLabel, "accent"));
     } else if (next.inPane) {
       pills.push(makePill("In pane"));
+    }
+    if (next.finished && stateInfo?.tone !== "attention" && stateInfo?.tone !== "working") {
+      pills.push(makePill("Done", "done"));
     }
     const roleText = agentRoleLabel(agent?.role);
     if (roleText) pills.push(makePill(roleText));
@@ -961,6 +966,7 @@ export function createPastAgentRow(
       alias: record.alias,
       title: record.title,
       providerKind: record.provider.kind,
+      launchCwd: record.launchCwd,
       terminalName: lastTerm?.alias || lastTerm?.name,
     });
 

@@ -165,15 +165,32 @@ export function formatAgentDateTimeTooltip(unixSeconds: number | undefined): str
 }
 
 /**
+ * Extracts a meaningful folder basename from an absolute or relative path
+ * (returning "" for bare "/" or "~" so generic fallbacks stay clean).
+ */
+export function folderBasenameFromPath(raw: string | undefined): string {
+  if (!raw) return "";
+  const trimmed = raw.trim().replace(/\/+$/, "");
+  if (!trimmed || trimmed === "/" || trimmed === "~" || trimmed === ".") return "";
+  const slash = trimmed.lastIndexOf("/");
+  const base = slash >= 0 ? trimmed.slice(slash + 1) : trimmed;
+  if (!base || base === "~" || base === "." || base === "..") return "";
+  return base;
+}
+
+/**
  * Canonical agent display title precedence:
  * 1. User-editable agent alias
  * 2. Provider-reported title
- * 3. "<Provider> in <terminal>" fallback (never bare tmux name alone when terminal pill shows it).
+ * 3. Folder basename (with optional branch) when `launchCwd` is available: "<Provider> · <folder>"
+ * 4. "<Provider> in <terminal>" fallback (never bare tmux name alone when terminal pill shows it).
  */
 export function agentDisplayTitle(opts: Readonly<{
   alias?: string;
   title?: string;
   providerKind: string;
+  launchCwd?: string;
+  branch?: string;
   terminalName?: string;
 }>): string {
   const alias = opts.alias?.trim();
@@ -181,9 +198,25 @@ export function agentDisplayTitle(opts: Readonly<{
   const title = opts.title?.trim();
   if (title) return title;
   const provider = agentProviderDescriptor(opts.providerKind).label;
+  const folder = folderBasenameFromPath(opts.launchCwd);
+  if (folder) {
+    const branch = opts.branch?.trim();
+    return branch ? `${provider} \u00b7 ${folder} (${branch})` : `${provider} \u00b7 ${folder}`;
+  }
   const term = opts.terminalName?.trim();
   return term ? `${provider} in ${term}` : provider;
 }
+
+export type PaneAgentBadge = Readonly<{
+  kind: string;
+  monogram: string;
+  providerLabel: string;
+  tone: AgentStatePresentation["tone"];
+  stateLabel: string;
+  alias?: string;
+  finished: boolean;
+  tooltip: string;
+}>;
 
 export type AgentStatePresentation = Readonly<{
   label: string;

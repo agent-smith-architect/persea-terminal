@@ -66,7 +66,18 @@ import { agentsIcon, chevronDownIcon, dashboardIcon, filesTreeIcon, notesIcon, s
 import { AgentsMenu } from "./agents_menu";
 import type { AgentInsertTarget, AgentPaneState } from "./agent_row";
 import type { AgentGroupCurrentWorkspace } from "./agent_groups";
-import { readAgentPreferences } from "./agent_preferences";
+import { presentAgentState } from "./agent_catalog";
+import { isAgentOccupantEnabled, readAgentPreferences } from "./agent_preferences";
+import {
+  AgentActivityTracker,
+  buildPaneAgentBadge,
+  formatAttentionDocumentTitle,
+  isWindowFocusedForViewed,
+  maybeDispatchAgentNotifications,
+  orderedAttentionSessions,
+  pickNextAttentionSession,
+  shouldPollHiddenAgentNotifications,
+} from "./agent_activity_tracker";
 import { AGENT_PATCHED_EVENT, type AgentRegistryRecord } from "./agent_registry_client";
 import { unifiedAdoptURL } from "./terminal_adopt_url";
 import {
@@ -1132,7 +1143,12 @@ export class WorkspacePage {
   private usagePopoverEl?: HTMLElement;
   private usagePopoverToggleHandler?: () => void;
   private agentsButton?: HTMLButtonElement;
+  private nextAttentionButton?: HTMLButtonElement;
   private agentsMenu?: AgentsMenu;
+  private readonly agentTracker = new AgentActivityTracker();
+  private lastAttentionJumpScope?: string;
+  private workspaceBaseTitle = "Persea Terminal";
+  private workspaceAttentionCount = 0;
   private preferenceSub?: OperatorPreferenceSubscription;
   private stopWatchingPreferences?: () => void;
   private disposeTap?: () => void;
@@ -1160,6 +1176,14 @@ export class WorkspacePage {
   private readonly onWindowOnline = (): void => {
     if (this.torndown) return;
     for (const queue of this.saveQueues.values()) queue.onOnline();
+  };
+  private readonly onWindowFocus = (): void => {
+    if (this.torndown || !this.designated) return;
+    const pane = this.panes.get(this.designated);
+    if (pane && pane.cell.state().kind !== "sleeping") {
+      this.markPaneViewedForAgents(pane);
+    }
+    this.syncAgentAttentionAndBadges();
   };
   private readonly onVisibilityChange = (): void => {
     if (this.torndown) return;
@@ -1721,7 +1745,7 @@ export class WorkspacePage {
     this.layoutHostEl = layoutHost;
     if ((this.record || this.scratchId) && this.options.workspaceAPI) {
       const displayTitle = this.record?.name ?? "Scratch workspace";
-      this.win.document.title = `${displayTitle} · Persea Terminal`;
+      this.setWorkspaceDocumentTitle(`${displayTitle} · Persea Terminal`);
       const header = element("header", "ws-workspace-header");
       this.headerEl = header;
       const srHeading = element("h1", "ws-workspace-sr-heading", displayTitle);
@@ -1947,6 +1971,19 @@ export class WorkspacePage {
       this.agentsButton = agentsBtn;
       toolsGroup.append(agentsBtn);
 
+      const nextAttnBtn = element("button", "ws-workspace-next-attn persea-tool persea-tool--next-attn");
+      nextAttnBtn.type = "button";
+      nextAttnBtn.dataset.tool = "next-attention";
+      nextAttnBtn.hidden = true;
+      nextAttnBtn.title = "Jump to next waiting agent (Alt+Shift+F6, then J)";
+      nextAttnBtn.setAttribute("aria-label", "Jump to next waiting agent");
+      nextAttnBtn.addEventListener("click", (event) => {
+        if (!event.isTrusted || this.torndown) return;
+        this.jumpToNextAttentionAgent();
+      });
+      this.nextAttentionButton = nextAttnBtn;
+      toolsGroup.append(nextAttnBtn);
+
       if (this.onAgentPatchedListener) {
       this.win.removeEventListener(AGENT_PATCHED_EVENT, this.onAgentPatchedListener);
       this.onAgentPatchedListener = undefined;
@@ -1966,8 +2003,12 @@ export class WorkspacePage {
           return pane?.identity?.incarnationKey ?? null;
         },
         getPaneState: (scope: string) => this.paneStateForScope(scope),
+        getFinishedKeys: () => this.agentTracker.finishedKeys(),
+        onJumpNextAttention: () => this.jumpToNextAttentionAgent(),
         onAgentPatched: (record: AgentRegistryRecord) => {
           if (this.inventory.patchAgentRecord(record)) {
+            this.syncAgentAttentionAndBadges();
+            this.renderWorkspaceStrip();
             this.agentsMenu?.sync();
           }
         },
@@ -2022,6 +2063,8 @@ export class WorkspacePage {
         if (this.torndown) return;
         const record = (event as CustomEvent<AgentRegistryRecord>).detail;
         if (record?.handle && this.inventory.patchAgentRecord(record)) {
+          this.syncAgentAttentionAndBadges();
+          this.renderWorkspaceStrip();
           this.agentsMenu?.sync();
         }
       };
@@ -2195,6 +2238,7 @@ export class WorkspacePage {
       this.win.document.addEventListener("pointerdown", this.onDocumentPointerDown, true);
       this.win.document.addEventListener("keydown", this.onDocumentEscapeKeyDown, true);
       this.win.addEventListener("online", this.onWindowOnline);
+      this.win.addEventListener("focus", this.onWindowFocus);
     } else {
       this.root.append(layoutHost);
     }
@@ -2236,7 +2280,10 @@ export class WorkspacePage {
       this.presentationHooksInstalled = true;
       this.win.document.addEventListener("visibilitychange", this.onVisibilityChange);
       this.presentationTimer = this.win.setInterval(() => {
-        if (this.win.document.visibilityState !== "visible") return;
+        if (this.win.document.visibilityState !== "visible") {
+          const prefs = readAgentPreferences(safeLocalStorage(this.win) ?? null);
+          if (!shouldPollHiddenAgentNotifications(prefs, this.win)) return;
+        }
         void this.refreshPresentation();
       }, PRESENTATION_REFRESH_MS);
     }
@@ -2525,6 +2572,11 @@ export class WorkspacePage {
       this.toggleAgentsMenu();
       return;
     }
+    if (event.key === "j" || event.key === "J") {
+      event.preventDefault();
+      this.jumpToNextAttentionAgent();
+      return;
+    }
     if (event.key === "Escape") {
       event.preventDefault();
       const targetKey = this.designated;
@@ -2649,6 +2701,14 @@ export class WorkspacePage {
       this.toggleAgentsMenu();
       return;
     }
+    if (event.key === "j" || event.key === "J") {
+      event.preventDefault();
+      event.stopPropagation();
+      this.pickerOverlayOpen = false;
+      this.syncPanePickerVisibility();
+      this.jumpToNextAttentionAgent();
+      return;
+    }
     if (event.key === "Escape") {
       event.preventDefault();
       event.stopPropagation();
@@ -2692,6 +2752,7 @@ export class WorkspacePage {
     for (const pane of this.panes.values()) {
       this.syncPaneIdentity(pane, snap);
     }
+    this.syncAgentAttentionAndBadges(snap);
   }
 
   private resolveSleepFontMode = (cell: WorkspaceCell): ResolvedTerminalFont => {
@@ -2977,6 +3038,9 @@ export class WorkspacePage {
   private focusPane(key: string, focusTerminal: boolean): void {
     const pane = this.panes.get(key);
     if (!pane) return;
+    if (pane.cell.state().kind !== "sleeping") {
+      this.markPaneViewedForAgents(pane);
+    }
     if (focusTerminal) {
       const textarea = pane.cell.mount.querySelector<HTMLElement>(".xterm-helper-textarea");
       if (textarea) { textarea.focus({ preventScroll: true }); return; }
@@ -3047,6 +3111,8 @@ export class WorkspacePage {
     if (this.win.document.visibilityState === "visible") {
       this.syncAllPaneIdentities(current);
       this.refreshStaleSleepingPanes(current);
+    } else if (shouldPollHiddenAgentNotifications(readAgentPreferences(safeLocalStorage(this.win) ?? null), this.win)) {
+      this.syncAgentAttentionAndBadges(current);
     }
     if (current.generation <= this.presentationGeneration) return;
     this.presentationGeneration = current.generation;
@@ -3364,13 +3430,17 @@ export class WorkspacePage {
       const isCurrent = !this.isScratch() && item.workspaceId === this.record?.workspaceId;
       const poolState = !isCurrent ? this.workspacePoolState(item.workspaceId) : undefined;
       const readiness = this.workspaceReadiness(item, isCurrent);
+      const agentAttention = this.workspaceAgentAttentionCount(item, isCurrent);
 
       let tab = this.workspaceTabNodes.get(item.workspaceId);
       if (!tab) {
         tab = element("a", "ws-workspace-tab");
         const glyph = element("span", "ws-workspace-tab__glyph");
         const label = element("span", "ws-workspace-tab__label");
-        tab.append(glyph, label);
+        const agentAttn = element("span", "ws-workspace-tab__agent-attn");
+        agentAttn.setAttribute("aria-hidden", "true");
+        agentAttn.hidden = true;
+        tab.append(glyph, label, agentAttn);
         const workspaceId = item.workspaceId;
         tab.addEventListener("click", (event) => {
           if (!event.isTrusted || this.torndown) { event.preventDefault(); return; }
@@ -3391,14 +3461,17 @@ export class WorkspacePage {
       tab.dataset.wsWorkspaceId = item.workspaceId;
       const paneCount = leafEntries(item.tree).length;
       const readinessSuffix = readiness.summary ? `, ${readiness.summary}` : "";
+      const agentSuffix = agentAttention > 0
+        ? `, ${agentAttention === 1 ? "1 agent waiting" : `${agentAttention} agents waiting`}`
+        : "";
       const poolSummary = !readiness.summary && poolState === "warm"
         ? ", live for instant switch"
         : !readiness.summary && poolState === "cool"
           ? ", ready for instant switch"
           : "";
       const nextTitle = isCurrent
-        ? `Current workspace: ${item.name} (${paneCount} ${paneCount === 1 ? "pane" : "panes"}${readinessSuffix})`
-        : `Switch to workspace ${item.name} (${paneCount} ${paneCount === 1 ? "pane" : "panes"}${readinessSuffix}${poolSummary}) · Right-click for new tab`;
+        ? `Current workspace: ${item.name} (${paneCount} ${paneCount === 1 ? "pane" : "panes"}${readinessSuffix}${agentSuffix})`
+        : `Switch to workspace ${item.name} (${paneCount} ${paneCount === 1 ? "pane" : "panes"}${readinessSuffix}${agentSuffix}${poolSummary}) · Right-click for new tab`;
       if (tab.title !== nextTitle) tab.title = nextTitle;
 
       if (isCurrent) {
@@ -3412,6 +3485,15 @@ export class WorkspacePage {
       else delete tab.dataset.wsPooled;
       if (readiness.needsAttention) tab.dataset.wsAttention = "true";
       else delete tab.dataset.wsAttention;
+      if (agentAttention > 0) tab.dataset.wsAgentAttention = "true";
+      else delete tab.dataset.wsAgentAttention;
+      const agentAttnEl = tab.querySelector<HTMLElement>(".ws-workspace-tab__agent-attn");
+      if (agentAttnEl) {
+        agentAttnEl.hidden = agentAttention === 0;
+        if (agentAttention > 0 && agentAttnEl.textContent !== String(agentAttention)) {
+          agentAttnEl.textContent = String(agentAttention);
+        }
+      }
 
       const label = tab.querySelector<HTMLElement>(".ws-workspace-tab__label");
       if (label) {
@@ -3484,12 +3566,16 @@ export class WorkspacePage {
       const otherTabs = tabs.filter((tab) => tab.dataset.wsCurrent !== "true");
       const otherCount = otherTabs.length;
       const otherAttention = otherTabs.filter((tab) => tab.dataset.wsAttention === "true").length;
+      const otherAgentAttention = otherTabs.filter((tab) => tab.dataset.wsAgentAttention === "true").length;
       overflowBadge.hidden = otherCount === 0;
       if (otherCount > 0) overflowBadge.textContent = `+${otherCount}`;
       if (otherAttention > 0) overflowBadge.dataset.wsAttention = "true";
       else delete overflowBadge.dataset.wsAttention;
-      const attentionCopy = otherAttention > 0 ? `, ${otherAttention} needs attention` : "";
-      trigger.setAttribute("aria-label", otherCount > 0 ? `Switch workspace (${otherCount} more${attentionCopy})` : "Switch or reorder workspaces");
+      const statusParts: string[] = [];
+      if (otherAttention > 0) statusParts.push(`${otherAttention} disconnected`);
+      if (otherAgentAttention > 0) statusParts.push(`${otherAgentAttention} with waiting agents`);
+      const statusCopy = statusParts.length > 0 ? `, ${statusParts.join(", ")}` : "";
+      trigger.setAttribute("aria-label", otherCount > 0 ? `Switch workspace (${otherCount} more${statusCopy})` : "Switch or reorder workspaces");
       return;
     }
 
@@ -3528,7 +3614,7 @@ export class WorkspacePage {
       used += widths[activeIndex]!;
     }
     for (let i = 0; i < tabs.length; i++) {
-      if (keep.has(i) || tabs[i]!.dataset.wsAttention !== "true") continue;
+      if (keep.has(i) || (tabs[i]!.dataset.wsAttention !== "true" && tabs[i]!.dataset.wsAgentAttention !== "true")) continue;
       const needed = (used > 0 ? gap : 0) + widths[i]!;
       if (used + needed <= budget) {
         keep.add(i);
@@ -3546,12 +3632,14 @@ export class WorkspacePage {
 
     let hiddenCount = 0;
     let hiddenAttentionCount = 0;
+    let hiddenAgentAttentionCount = 0;
     for (let i = 0; i < tabs.length; i++) {
       const shouldHide = !keep.has(i);
       tabs[i]!.hidden = shouldHide;
       if (shouldHide) {
         hiddenCount += 1;
         if (tabs[i]!.dataset.wsAttention === "true") hiddenAttentionCount += 1;
+        if (tabs[i]!.dataset.wsAgentAttention === "true") hiddenAgentAttentionCount += 1;
       }
     }
     strip.classList.remove("ws-workspace-strip--measuring");
@@ -3561,8 +3649,11 @@ export class WorkspacePage {
       overflowBadge.hidden = false;
       if (hiddenAttentionCount > 0) overflowBadge.dataset.wsAttention = "true";
       else delete overflowBadge.dataset.wsAttention;
-      const attentionCopy = hiddenAttentionCount > 0 ? `, ${hiddenAttentionCount} needs attention` : "";
-      trigger.setAttribute("aria-label", `Switch workspace (${hiddenCount} more${attentionCopy})`);
+      const statusParts: string[] = [];
+      if (hiddenAttentionCount > 0) statusParts.push(`${hiddenAttentionCount} disconnected`);
+      if (hiddenAgentAttentionCount > 0) statusParts.push(`${hiddenAgentAttentionCount} with waiting agents`);
+      const statusCopy = statusParts.length > 0 ? `, ${statusParts.join(", ")}` : "";
+      trigger.setAttribute("aria-label", `Switch workspace (${hiddenCount} more${statusCopy})`);
     } else {
       overflowBadge.textContent = "";
       overflowBadge.hidden = true;
@@ -3805,7 +3896,7 @@ export class WorkspacePage {
           ? `Reconnecting ${reconnectingCount} of ${totalLeaves}`
           : `${reconnectingCount} reconnecting`);
       }
-      if (attentionCount > 0) parts.push(`${attentionCount} ${attentionCount === 1 ? "needs attention" : "need attention"}`);
+      if (attentionCount > 0) parts.push(`${attentionCount} disconnected`);
       if (connectingCount > 0) parts.push(`${connectingCount} connecting`);
       if (sleepingCount > 0) parts.push(`${sleepingCount} sleeping`);
     } else {
@@ -3839,7 +3930,7 @@ export class WorkspacePage {
         if (cached > 0) parts.push(`${cached} cached`);
         if (explicitSleepingCount > 0) parts.push(`${explicitSleepingCount} sleeping`);
         if (reconnecting > 0) parts.push(`${reconnecting} reconnecting`);
-        if (attention > 0) parts.push(`${attention} ${attention === 1 ? "needs attention" : "need attention"}`);
+        if (attention > 0) parts.push(`${attention} disconnected`);
         if (cold > 0 && parts.length > 0) parts.push(`${cold} idle`);
       }
     }
@@ -4372,7 +4463,7 @@ export class WorkspacePage {
     this.record = target;
     this.workspaceName = target.name;
     this.upsertWorkspaceRecord(target);
-    this.win.document.title = `${target.name} · Persea Terminal`;
+    this.setWorkspaceDocumentTitle(`${target.name} · Persea Terminal`);
     this.updateWorkspaceLocation(target.name, "push");
     this.quickShellDrawer?.setWorkspaceScope(this.currentQuickShellScope());
     this.notesDrawer?.setWorkspaceContextLabel(target.name);
@@ -4512,7 +4603,7 @@ export class WorkspacePage {
       this.record = authoritative;
       this.workspaceName = authoritative.name;
       this.notesDrawer?.setWorkspaceContextLabel(authoritative.name);
-      this.win.document.title = `${authoritative.name} · Persea Terminal`;
+      this.setWorkspaceDocumentTitle(`${authoritative.name} · Persea Terminal`);
       if (renamedRemotely) this.updateWorkspaceLocation(authoritative.name, "replace");
       if (changedRemotely) {
         const reconciledTree = applyStoredWeights(authoritative.tree, readDeviceWeights(safeLocalStorage(this.win), authoritative.workspaceId));
@@ -4593,7 +4684,7 @@ export class WorkspacePage {
       activePane.controller?.setFontScopeContext(this.currentFontScopeContext(), { carry: true });
     }
     const persisted = writeScratchArrangement(safeSessionStorage(this.win), nextScratchId, nextTree);
-    this.win.document.title = "Scratch workspace · Persea Terminal";
+    this.setWorkspaceDocumentTitle("Scratch workspace · Persea Terminal");
     this.updateScratchLocation(nextScratchId, "push");
     if (!surviving) {
       const cell = view.cell(nextKey);
@@ -4745,7 +4836,7 @@ export class WorkspacePage {
         this.editor.hidden = true;
         this.editor.replaceChildren();
       }
-      this.win.document.title = `${created.name} · Persea Terminal`;
+      this.setWorkspaceDocumentTitle(`${created.name} · Persea Terminal`);
       this.updateWorkspaceLocation(created.name, "replace");
       this.setHeaderNotice("");
       this.renderWorkspaceStrip();
@@ -5396,6 +5487,8 @@ export class WorkspacePage {
       activeWorkspaceLabel: () => this.isScratch() ? "this workspace" : (this.record?.name ?? this.workspaceName),
       agentGroupOrder: () => ({ current: this.currentAgentGroupWorkspace(), saved: this.orderedWorkspaces() }),
       onOpenAllAgents: () => { this.ensureDashboardOverlay()?.open({ section: "agents" }); },
+      getFinishedKeys: () => this.agentTracker.finishedKeys(),
+      onJumpNextAttention: () => this.jumpToNextAttentionAgent(),
       beforeSessionSwitch: (target: DashboardSession) => {
         this.retireParkedMatching((entry) => entry.pane.identity?.incarnationKey === target.draftScope);
       },
@@ -5625,6 +5718,7 @@ export class WorkspacePage {
       controller.notePendingHumanInputDropped();
     }
     controller.updateProjectionDetail(identity.incarnationKey, pane.projectionDetail);
+    this.syncSinglePaneAgentBadge(pane);
     controller.connect();
   }
 
@@ -6000,6 +6094,12 @@ export class WorkspacePage {
       }
     }
     this.applyFocusMarks();
+    if (paneKey) {
+      const focusedPane = this.panes.get(paneKey);
+      if (focusedPane && focusedPane.cell.state().kind !== "sleeping") {
+        this.markPaneViewedForAgents(focusedPane);
+      }
+    }
     if (changed && paneKey) {
       this.renderPanePicker();
       this.keepPaneVisible(paneKey);
@@ -6124,7 +6224,7 @@ export class WorkspacePage {
         this.record = ackRec;
         this.workspaceName = ackRec.name;
         this.notesDrawer?.setWorkspaceContextLabel(ackRec.name);
-        this.win.document.title = `${ackRec.name} · Persea Terminal`;
+        this.setWorkspaceDocumentTitle(`${ackRec.name} · Persea Terminal`);
         pruneSleepingLeaves({ kind: "saved", id: ackRec.workspaceId }, new Set(leafEntries(ackRec.tree).map((entry) => entry.key)), this.win);
         if (renamed && body.name === ackRec.name) {
           this.updateWorkspaceLocation(ackRec.name, "replace");
@@ -6498,7 +6598,7 @@ export class WorkspacePage {
     }
     this.applyLiveTree(remote.tree, true);
     this.view?.setDisabledSplits(new Set());
-    this.win.document.title = `${remote.name} · Persea Terminal`;
+    this.setWorkspaceDocumentTitle(`${remote.name} · Persea Terminal`);
     if (renamedElsewhere) this.updateWorkspaceLocation(remote.name, "replace");
     this.renderEditor();
     this.renderWorkspaceStrip();
@@ -6557,7 +6657,7 @@ export class WorkspacePage {
       this.notesDrawer?.setWorkspaceContextLabel(created.name);
       this.upsertWorkspaceRecord(created);
       this.ensureSaveQueue(created);
-      this.win.document.title = `${created.name} · Persea Terminal`;
+      this.setWorkspaceDocumentTitle(`${created.name} · Persea Terminal`);
       this.updateWorkspaceLocation(created.name, "replace");
       this.renderEditor();
       this.renderWorkspaceStrip();
@@ -8622,9 +8722,212 @@ export class WorkspacePage {
     return undefined;
   }
 
+  private setWorkspaceDocumentTitle(baseTitle: string): void {
+    this.workspaceBaseTitle = baseTitle;
+    this.applyWorkspaceDocumentTitle();
+  }
+
+  private applyWorkspaceDocumentTitle(): void {
+    const next = formatAttentionDocumentTitle(this.workspaceBaseTitle, this.workspaceAttentionCount);
+    if (this.win.document.title !== next) {
+      this.win.document.title = next;
+    }
+  }
+
+  private resolveSessionForPane(pane: PaneRuntime, snapshot?: InventorySnapshot): DashboardSession | undefined {
+    const snap = snapshot ?? this.inventory.latest();
+    if (!snap) return undefined;
+    if (pane.identity) {
+      const resolved = resolveLeaf(snap, pane.identity.selector);
+      if (resolved.kind === "resolved" && resolved.identity.incarnationKey === pane.identity.incarnationKey) {
+        return resolved.session;
+      }
+    }
+    const resolved = resolveLeaf(snap, pane.leaf.session);
+    if (resolved.kind !== "resolved") return undefined;
+    if (pane.sleepTarget && resolved.identity.sessionId !== pane.sleepTarget.sessionId) {
+      return undefined;
+    }
+    return resolved.session;
+  }
+
+  private workspaceAgentAttentionCount(item: WorkspaceRecord, isCurrent: boolean, snapshot?: InventorySnapshot): number {
+    const prefs = readAgentPreferences(safeLocalStorage(this.win) ?? null);
+    if (!prefs.enabled) return 0;
+    const snap = snapshot ?? this.inventory.latest();
+    if (!snap) return 0;
+    const nowMs = Date.now();
+    const countedScopes = new Set<string>();
+    if (isCurrent) {
+      for (const pane of this.panes.values()) {
+        const sess = this.resolveSessionForPane(pane, snap);
+        if (!sess || countedScopes.has(sess.draftScope)) continue;
+        if (!isAgentOccupantEnabled(sess.agent, prefs)) continue;
+        if (presentAgentState(sess.agent, nowMs, sess.outputActivity).tone === "attention") {
+          countedScopes.add(sess.draftScope);
+        }
+      }
+      return countedScopes.size;
+    }
+    for (const entry of leafEntries(item.tree)) {
+      const resolved = resolveLeaf(snap, entry.leaf.session);
+      if (resolved.kind !== "resolved") continue;
+      const sess = resolved.session;
+      if (countedScopes.has(sess.draftScope)) continue;
+      if (!isAgentOccupantEnabled(sess.agent, prefs)) continue;
+      if (presentAgentState(sess.agent, nowMs, sess.outputActivity).tone === "attention") {
+        countedScopes.add(sess.draftScope);
+      }
+    }
+    return countedScopes.size;
+  }
+
+  private syncSinglePaneAgentBadge(pane: PaneRuntime, snapshot?: InventorySnapshot): void {
+    const prefs = readAgentPreferences(safeLocalStorage(this.win) ?? null);
+    const sess = this.resolveSessionForPane(pane, snapshot);
+    const badge = sess
+      ? buildPaneAgentBadge(sess, prefs, this.agentTracker.isFinished(sess.agent?.handle ?? sess.draftScope))
+      : undefined;
+    pane.cell.setAgentBadge(badge);
+    pane.controller?.setAgentBadge(badge);
+  }
+
+  private markPaneViewedForAgents(pane: PaneRuntime): void {
+    const sess = this.resolveSessionForPane(pane);
+    const scope = sess?.draftScope ?? pane.identity?.incarnationKey;
+    const handle = sess?.agent?.handle;
+    const cleared = (handle ? this.agentTracker.markViewed(handle) : false)
+      || (scope ? this.agentTracker.markViewed(scope) : false);
+    if (cleared) {
+      this.syncSinglePaneAgentBadge(pane);
+      this.agentsMenu?.sync();
+    }
+  }
+
+  private syncAgentAttentionAndBadges(snapshot?: InventorySnapshot): void {
+    if (this.torndown) return;
+    const snap = snapshot ?? this.inventory.latest();
+    const prefs = readAgentPreferences(safeLocalStorage(this.win) ?? null);
+    const sessions = snap
+      ? snap.inventory.realms.flatMap((realm) => realm.servers.flatMap((server) => server.sessions))
+      : [];
+    const viewedScopes = new Set<string>();
+    const designatedPane = this.designated ? this.panes.get(this.designated) : undefined;
+    const designatedLiveScope = designatedPane && designatedPane.cell.state().kind !== "sleeping"
+      ? this.resolvedPaneScope(designatedPane, snap)
+      : undefined;
+    const windowFocused = isWindowFocusedForViewed(this.win.document);
+    if (windowFocused && !this.dashboardOverlay?.isOpen && designatedLiveScope) {
+      viewedScopes.add(designatedLiveScope);
+    }
+    const nowMs = Date.now();
+    const obs = this.agentTracker.observe(sessions, prefs, viewedScopes, nowMs);
+    this.workspaceAttentionCount = obs.attentionSessions.length;
+    this.applyWorkspaceDocumentTitle();
+
+    if (this.nextAttentionButton) {
+      const jumpableWaiting = prefs.enabled
+        ? (windowFocused && !this.dashboardOverlay?.isOpen && designatedLiveScope
+          ? obs.attentionSessions.filter((s) => s.draftScope !== designatedLiveScope)
+          : obs.attentionSessions)
+        : [];
+      const count = jumpableWaiting.length;
+      const wasHidden = this.nextAttentionButton.hidden;
+      this.nextAttentionButton.hidden = count === 0;
+      if (count > 0) {
+        const label = `${count} waiting`;
+        if (this.nextAttentionButton.textContent !== label) {
+          this.nextAttentionButton.textContent = label;
+        }
+        const tip = `Jump to next waiting agent (${count} waiting · Alt+Shift+F6, then J)`;
+        this.nextAttentionButton.title = tip;
+        this.nextAttentionButton.setAttribute("aria-label", tip);
+      } else if (this.nextAttentionButton.textContent !== "") {
+        this.nextAttentionButton.textContent = "";
+      }
+      if (wasHidden !== this.nextAttentionButton.hidden) {
+        this.updateWorkspaceStripOverflow();
+      }
+    }
+
+    for (const pane of this.panes.values()) {
+      const sess = this.resolveSessionForPane(pane, snap);
+      const badge = sess
+        ? buildPaneAgentBadge(sess, prefs, this.agentTracker.isFinished(sess.agent?.handle ?? sess.draftScope), nowMs)
+        : undefined;
+      pane.cell.setAgentBadge(badge);
+      pane.controller?.setAgentBadge(badge);
+    }
+
+    maybeDispatchAgentNotifications(obs, {
+      prefs,
+      doc: this.win.document,
+      win: this.win,
+      onActivate: (sess) => this.activateAgentSessionFromNotification(sess),
+    });
+  }
+
+  private activateAgentSessionFromNotification(session: DashboardSession): void {
+    if (this.torndown) return;
+    this.agentTracker.markViewed(session.agent?.handle ?? session.draftScope);
+    this.closeDashboardOverlay(false);
+    this.agentsMenu?.close(false);
+    if (this.focusSiblingByScope(session.draftScope)) return;
+    const saved = this.orderedWorkspaces().find((ws) => leafEntries(ws.tree).some(
+      (entry) =>
+        entry.leaf.session.realm === session.realm
+        && entry.leaf.session.server === session.server
+        && entry.leaf.session.name === session.name,
+    ));
+    if (saved) {
+      void this.switchToWorkspace(saved, { focusDraftScope: session.draftScope });
+      return;
+    }
+    this.ensureDashboardOverlay()?.open({ section: "agents", ...(session.agent?.handle ? { agent: session.agent.handle } : {}) });
+  }
+
+  private jumpToNextAttentionAgent(): void {
+    if (this.torndown) return;
+    const prefs = readAgentPreferences(safeLocalStorage(this.win) ?? null);
+    if (!prefs.enabled) return;
+    const sessions = this.allInventorySessions();
+    const ordered = orderedAttentionSessions(sessions, prefs);
+    if (ordered.length === 0) return;
+    const designatedPane = this.designated ? this.panes.get(this.designated) : undefined;
+    const currentScope = designatedPane ? this.resolvedPaneScope(designatedPane) : undefined;
+    const target = pickNextAttentionSession(ordered, currentScope, this.lastAttentionJumpScope);
+    if (!target) return;
+    this.lastAttentionJumpScope = target.draftScope;
+    this.closeDashboardOverlay(false);
+    this.agentsMenu?.close(false);
+    if (this.focusSiblingByScope(target.draftScope)) {
+      return;
+    }
+    const saved = this.orderedWorkspaces().find((ws) => leafEntries(ws.tree).some(
+      (entry) =>
+        entry.leaf.session.realm === target.realm
+        && entry.leaf.session.server === target.server
+        && entry.leaf.session.name === target.name,
+    ));
+    if (saved) {
+      void this.switchToWorkspace(saved, { focusDraftScope: target.draftScope });
+      return;
+    }
+    if (target.unified === undefined || target.unified.state === "open" || target.unified.state === "adoptable") {
+      try {
+        const url = unifiedAdoptURL(this.win.location.href, target, readScrollbackRows(), "control");
+        this.win.open(url, "_blank", "noopener");
+        return;
+      } catch { /* fall through */ }
+    }
+    this.ensureDashboardOverlay()?.open({ section: "agents", ...(target.agent?.handle ? { agent: target.agent.handle } : {}) });
+  }
+
   private notifyPaneLifecycleForAgents(invalidateInventory: boolean): void {
     if (this.torndown) return;
     if (invalidateInventory) this.inventory.invalidateAgentMetadata();
+    this.syncAgentAttentionAndBadges();
+    this.renderWorkspaceStrip();
     this.agentsMenu?.sync();
     this.dashboardOverlay?.syncContext();
     if (invalidateInventory && this.agentsMenu?.isOpen()) {
@@ -8755,6 +9058,11 @@ export class WorkspacePage {
         },
         onStateChange: (open: boolean) => {
           this.dashboardButton?.setAttribute("aria-expanded", String(open));
+          if (!open) {
+            this.syncAgentAttentionAndBadges();
+            this.renderWorkspaceStrip();
+            this.agentsMenu?.sync();
+          }
         },
         onRestoreFocus: () => {
           this.dashboardButton?.focus({ preventScroll: true });
@@ -8998,6 +9306,7 @@ export class WorkspacePage {
     this.win.removeEventListener("pagehide", this.onWindowPageHide);
     this.win.removeEventListener("pageshow", this.onWindowPageShow);
     this.win.removeEventListener("online", this.onWindowOnline);
+    this.win.removeEventListener("focus", this.onWindowFocus);
     this.win.document.removeEventListener("pointerdown", this.onDocumentPointerDown, true);
     this.win.document.removeEventListener("keydown", this.onDocumentEscapeKeyDown, true);
     this.win.document.removeEventListener("visibilitychange", this.onVisibilityChange);

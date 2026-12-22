@@ -5642,7 +5642,7 @@ async function main() {
       await page.waitForFunction(() => document.querySelector('.ws-workspace-tab[data-ws-current="true"]')?.dataset.wsWorkspace === "BetaReady"
         && document.querySelectorAll('.ws-cell[data-ws-state="live"] .xterm-rows').length === 2, undefined, { timeout: 5000 });
 
-      // Close ws04 terminally (generation_failed) -> BetaReady tab gets data-ws-attention="true", switcher shows "1 live · 1 needs attention".
+      // Close ws04 terminally (generation_failed) -> BetaReady tab gets data-ws-attention="true", switcher shows "1 live · 1 disconnected".
       await control({ session: "ws04", closeLive: "generation_failed" });
       await page.waitForFunction(() => document.querySelector('.ws-workspace-tab[data-ws-workspace="BetaReady"]')?.dataset.wsAttention === "true", undefined, { timeout: 5000 });
       await page.locator(".ws-workspace-switcher__trigger").click();
@@ -5652,7 +5652,7 @@ async function main() {
         alpha: document.querySelector('.ws-workspace-switcher__item[data-ws-workspace="AlphaReady"] .ws-workspace-switcher__readiness')?.textContent ?? "",
         alphaWarmTag: document.querySelector('.ws-workspace-switcher__item[data-ws-workspace="AlphaReady"] .ws-workspace-switcher__warm-tag')?.textContent ?? "",
       }));
-      assert.ok(mixedSummary.beta.includes("1 live") && mixedSummary.beta.includes("1 needs attention"), `BetaReady must show mixed readiness (${JSON.stringify(mixedSummary)})`);
+      assert.ok(mixedSummary.beta.includes("1 live") && mixedSummary.beta.includes("1 disconnected"), `BetaReady must show mixed readiness (${JSON.stringify(mixedSummary)})`);
       assert.ok(mixedSummary.alpha.includes("2 live"), `Warm AlphaReady must show '2 live' readiness (${JSON.stringify(mixedSummary)})`);
       assert.equal(mixedSummary.alphaWarmTag, "Live", "Existing Live warm-tag contract must remain intact");
       await page.keyboard.press("Escape");

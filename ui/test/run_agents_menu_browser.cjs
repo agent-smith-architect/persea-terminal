@@ -298,7 +298,7 @@ async function runWorkspaceAgentsGate(browser) {
         heights: items.map((el) => Math.round(el.getBoundingClientRect().height)),
       };
     });
-    assert.deepEqual(headerCheck.order, ["shell", "notes", "files", "agents", "persea-usage-pill", "ws-workspace-dashboard"], `wrong header tool order: ${JSON.stringify(headerCheck.order)}`);
+    assert.deepEqual(headerCheck.order, ["shell", "notes", "files", "agents", "next-attention", "persea-usage-pill", "ws-workspace-dashboard"], `wrong header tool order: ${JSON.stringify(headerCheck.order)}`);
     assert.ok(headerCheck.heights.every((h) => h === 28), `expected all header controls 28px: ${JSON.stringify(headerCheck.heights)}`);
 
     // 3. Open dropdown: check live workspace grouping, CC monogram, Recently ended section, and All agents & history link.
@@ -486,14 +486,76 @@ async function runWorkspaceAgentsGate(browser) {
     const s2StateAfterMismatch = await page.evaluate(() => document.querySelector('.ws-cell[data-ws-session="s2"]')?.dataset.wsState);
     assert.equal(s2StateAfterMismatch, "sleeping", `Mismatched replacement incarnation must keep s2 asleep, got: ${s2StateAfterMismatch}`);
 
-    // 8. Enter on saved-workspace row switches to Frontend workspace and focuses s3.
-    await page.locator(".ws-workspace-agents").click();
-    await menu.waitFor({ state: "visible" });
-    const frontendRow = menu.locator(".persea-agent-row", { hasText: "Frontend Build" }).locator(".persea-agent-row__main");
-    await frontendRow.focus();
-    await page.keyboard.press("Enter");
+    // 8. Wave 2 checks: pane-header badges (live + sleeping), workspace-tab amber agent attention pill
+    //    (decoupled from red connection attention), (1) document title prefix, "Done" finished badge
+    //    on unviewed working -> idle transition, and Next waiting agent jump button!
+    const wave2WorkspaceSignals = await page.evaluate(() => {
+      const s1Badge = document.querySelector('.ws-cell[data-ws-session="s1"] .persea-unified-tag__agent');
+      const s2SleepBadge = document.querySelector('.ws-cell[data-ws-session="s2"] .ws-cell__agent');
+      const frontendTab = document.querySelector('.ws-workspace-tab[data-ws-workspace="Frontend"]');
+      const nextBtn = document.querySelector(".ws-workspace-next-attn");
+      return {
+        s1Mono: s1Badge?.textContent || "",
+        s1Tone: s1Badge?.dataset.agentTone || "",
+        s1Visible: Boolean(s1Badge && !s1Badge.hidden),
+        s1TagAria: document.querySelector('.ws-cell[data-ws-session="s1"] .persea-unified-tag')?.getAttribute("aria-label") || "",
+        s2SleepMono: s2SleepBadge?.textContent || "",
+        s2SleepVisible: Boolean(s2SleepBadge && !s2SleepBadge.hidden),
+        frontendAgentAttn: frontendTab?.dataset.wsAgentAttention || "",
+        frontendConnAttn: frontendTab?.dataset.wsAttention || "",
+        frontendAttnCount: frontendTab?.querySelector(".ws-workspace-tab__agent-attn")?.textContent || "",
+        nextBtnHidden: nextBtn ? nextBtn.hidden : true,
+        nextBtnText: nextBtn?.textContent || "",
+        title: document.title,
+      };
+    });
+    assert.equal(wave2WorkspaceSignals.s1Mono, "AG", `Live s1 pane must show AG badge: ${JSON.stringify(wave2WorkspaceSignals)}`);
+    assert.equal(wave2WorkspaceSignals.s1Tone, "working", `Live s1 pane badge must show working tone: ${JSON.stringify(wave2WorkspaceSignals)}`);
+    assert.equal(wave2WorkspaceSignals.s1Visible, true, "Live s1 pane badge must be visible");
+    assert.ok(wave2WorkspaceSignals.s1TagAria.includes("Antigravity Working"), `Live s1 pane tag aria-label must announce agent state: ${wave2WorkspaceSignals.s1TagAria}`);
+    assert.equal(wave2WorkspaceSignals.s2SleepMono, "CC", `Sleeping s2 pane must show CC badge: ${JSON.stringify(wave2WorkspaceSignals)}`);
+    assert.equal(wave2WorkspaceSignals.s2SleepVisible, true, "Sleeping s2 pane badge must be visible");
+    assert.equal(wave2WorkspaceSignals.frontendAgentAttn, "true", `Frontend tab must show amber agent-attention pill: ${JSON.stringify(wave2WorkspaceSignals)}`);
+    assert.equal(wave2WorkspaceSignals.frontendConnAttn, "", `Frontend tab connection attention must stay decoupled: ${JSON.stringify(wave2WorkspaceSignals)}`);
+    assert.equal(wave2WorkspaceSignals.frontendAttnCount, "1", `Frontend tab agent-attention count must be 1: ${JSON.stringify(wave2WorkspaceSignals)}`);
+    assert.equal(wave2WorkspaceSignals.nextBtnHidden, false, `Header Next waiting button must be visible: ${JSON.stringify(wave2WorkspaceSignals)}`);
+    assert.equal(wave2WorkspaceSignals.nextBtnText, "1 waiting", `Header waiting button label for 1 waiting: ${JSON.stringify(wave2WorkspaceSignals)}`);
+    assert.ok(wave2WorkspaceSignals.title.startsWith("(1) Backend"), `Document title must carry (1) waiting count: ${wave2WorkspaceSignals.title}`);
+
+    // Clicking the compact header "1 waiting" button jumps straight across workspaces to waiting Frontend Build (s3)!
+    await page.locator(".ws-workspace-next-attn").click();
     await page.waitForFunction(() => document.querySelector('.ws-workspace-tab[data-ws-current="true"]')?.textContent?.includes("Frontend"));
     await page.waitForFunction(() => document.querySelector('.ws-cell[data-ws-designated="true"]')?.dataset.wsSession === "s3");
+    // Once focused on the ONLY waiting agent (s3), the header jump button hides cleanly (P2-5)!
+    await page.waitForFunction(() => document.querySelector(".ws-workspace-next-attn")?.hidden === true);
+
+    // P1 regression: simulate a hidden tab with opted-in browser notifications granted.
+    // While hidden, s1 transitions from working -> attention; the 30s background poll must run,
+    // update document.title to (2), AND dispatch a tagged Notification!
+    await page.evaluate(() => {
+      window.__testNotifs = [];
+      class FakeNotif {
+        static permission = "granted";
+        constructor(title, opts) { window.__testNotifs.push({ title, tag: opts?.tag, body: opts?.body }); }
+        close() {}
+      }
+      window.Notification = FakeNotif;
+      const raw = JSON.parse(localStorage.getItem("persea-terminal.agent-prefs.v1") || "{}");
+      raw.enabled = true;
+      raw.browserNotifications = true;
+      localStorage.setItem("persea-terminal.agent-prefs.v1", JSON.stringify(raw));
+      Object.defineProperty(document, "visibilityState", { configurable: true, get: () => "hidden" });
+      document.hasFocus = () => false;
+    });
+    agentsByName.s1 = { ...agentsByName.s1, state: "attention", reported_at: Math.floor(Date.now() / 1000) };
+    // Wait for the hidden presentation poll (max ~31s) or trigger fast verification if already polled.
+    await page.waitForFunction(() => Array.isArray(window.__testNotifs) && window.__testNotifs.length >= 1, undefined, { timeout: 36000 });
+    const hiddenNotifResult = await page.evaluate(() => ({
+      notifs: window.__testNotifs,
+      title: document.title,
+    }));
+    assert.ok(hiddenNotifResult.notifs.some((n) => n.tag === "persea-agent:ag_k7v2aaab"), `Hidden tab must dispatch notification for newly waiting agent: ${JSON.stringify(hiddenNotifResult)}`);
+    assert.ok(hiddenNotifResult.title.startsWith("(2) Frontend"), `Hidden tab must update document.title count: ${hiddenNotifResult.title}`);
 
     assert.deepEqual(errors, [], `unexpected workspace pageerrors: ${errors.join("; ")}`);
     await ctx.close();
@@ -516,6 +578,9 @@ async function runStandaloneInsertScopeRaceGate(browser) {
 
     let holdRefResolve = null;
     let holdNextRef = false;
+    let s1AgentState = "working";
+    let s1AgentAlias = "Session One";
+    let s1AgentRev = 1;
     await page.route("**/api/inventory", async (route) => {
       const resp = await route.fetch();
       const body = await resp.json();
@@ -523,7 +588,7 @@ async function runStandaloneInsertScopeRaceGate(browser) {
         for (const srv of realm.servers || []) {
           for (const sess of srv.sessions || []) {
             if (sess.name === "s1") {
-              sess.agent = { kind: "claude", id: "conv-s1", handle: "ag_k7v2aaab", alias: "Session One", first_seen_at: nowSec - 600, last_active_at: nowSec - 5, revision: 1, state: "working", presence: "reported", reported_at: nowSec - 5 };
+              sess.agent = { kind: "claude", id: "conv-s1", handle: "ag_k7v2aaab", alias: s1AgentAlias, first_seen_at: nowSec - 600, last_active_at: nowSec - 5, revision: s1AgentRev, state: s1AgentState, presence: "reported", reported_at: nowSec - 5 };
             } else if (sess.name === "s2") {
               sess.agent = { kind: "codex", id: "conv-s2", handle: "ag_k7v2aaac", alias: "Session Two", first_seen_at: nowSec - 300, last_active_at: nowSec - 10, revision: 1, state: "idle", presence: "reported", reported_at: nowSec - 10 };
             }
@@ -546,6 +611,32 @@ async function runStandaloneInsertScopeRaceGate(browser) {
           status: 201,
           contentType: "application/json",
           body: JSON.stringify({ handle, destination_realm: "local", file_staged: true, path: stagedPath, text, descriptor: { schema: "persea.agent-session/v1", handle } }),
+        });
+        return;
+      }
+      if (route.request().method() === "PATCH") {
+        const handle = decodeURIComponent(u.pathname.slice("/api/agent-sessions/".length));
+        const body = route.request().postDataJSON() || {};
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({
+            handle,
+            realm: "local",
+            provider: { kind: "claude", label: "Claude Code", monogram: "CC" },
+            agent_id: "conv-s1",
+            alias: body.alias || "Session One",
+            description: body.description || "",
+            status: "live",
+            first_seen_at: nowSec - 600,
+            last_active_at: nowSec - 5,
+            revision: "2",
+            terminals: [{ realm: "local", server: "private", name: "s1", visits: 1, first_seen_at: nowSec - 600, last_active_at: nowSec - 5, alive: true }],
+            workspaces: [],
+            current_workspaces: [],
+            visit_count: 1,
+            commands: { describe: `persea-terminal agent describe ${handle} --json` },
+          }),
         });
         return;
       }
@@ -572,8 +663,8 @@ async function runStandaloneInsertScopeRaceGate(browser) {
     await page.keyboard.press("Escape");
     await page.locator(".persea-unified-tag").click();
     const switcher = page.locator(".persea-session-switcher:visible");
-    await switcher.locator('.persea-session-switcher__row[aria-label="Switch to s2"]').waitFor({ state: "visible" });
-    await switcher.locator('.persea-session-switcher__row[aria-label="Switch to s2"]').click();
+    await switcher.locator('.persea-session-switcher__row[aria-label="Switch to s2 · Session Two"]').waitFor({ state: "visible" });
+    await switcher.locator('.persea-session-switcher__row[aria-label="Switch to s2 · Session Two"]').click();
     await page.waitForFunction(() => (document.querySelector(".persea-unified-tag")?.textContent || "").includes("s2"));
 
     // Release the delayed materialization from s1 — must NOT land in s2's Composer!
@@ -588,6 +679,106 @@ async function runStandaloneInsertScopeRaceGate(browser) {
     await menu.waitFor({ state: "visible" });
     await menu.locator(".persea-agent-row", { hasText: "Session One" }).locator('button[data-ref-action="insert"]').click();
     await page.waitForFunction(() => (document.querySelector(".attachment-page__composer-textarea")?.value || "").includes("ag_k7v2aaab"));
+
+    // Wave 2 mobile/standalone switcher parity: alias-first Sessions row + inline Edit inside SessionSwitcherView Agents tab!
+    await page.locator(".persea-unified-tag").click();
+    await switcher.waitFor({ state: "visible" });
+    const s1RowAlias = await switcher.locator('.persea-session-switcher__row[aria-label="Switch to s1 · Session One"] .persea-session-switcher__alias').textContent();
+    const s1RowTmux = await switcher.locator('.persea-session-switcher__row[aria-label="Switch to s1 · Session One"] .persea-session-switcher__session-name').textContent();
+    assert.equal(s1RowAlias, "Session One", `Switcher Sessions tab must lead with agent alias: got ${JSON.stringify(s1RowAlias)}`);
+    assert.equal(s1RowTmux, "s1", `Switcher Sessions tab must keep tmux name secondary: got ${JSON.stringify(s1RowTmux)}`);
+    await switcher.getByRole("tab", { name: /^Agents/ }).click();
+    const editBtn = switcher.locator('.persea-agent-row', { hasText: "Session One" }).locator('button[data-ref-action="edit"]');
+    await editBtn.waitFor({ state: "visible" });
+    await editBtn.click();
+    const inlineForm = switcher.locator("form.persea-agent-edit");
+    await inlineForm.waitFor({ state: "visible" });
+    await inlineForm.locator('input[name="alias"]').fill("Renamed In Switcher");
+    await inlineForm.locator('button[type="submit"]').click();
+    await inlineForm.waitFor({ state: "hidden" });
+    await page.waitForFunction(() => (document.querySelector(".persea-session-switcher")?.textContent || "").includes("Renamed In Switcher"));
+
+    // P2-1 + P2-3 regressions: remote rename (rev 3) + s1 entering attention -> Refresh must show remote alias AND unclipped "Next waiting" inline with Refresh!
+    s1AgentAlias = "Remote Renamed";
+    s1AgentRev = 3;
+    s1AgentState = "attention";
+    await switcher.locator(".persea-session-switcher__refresh").click();
+    await page.waitForFunction(() => (document.querySelector(".persea-session-switcher")?.textContent || "").includes("Remote Renamed"));
+    const switcherControlsAudit = await page.evaluate(() => {
+      const nextBtn = document.querySelector(".persea-session-switcher:not([hidden]) .persea-agents-menu__next-attn");
+      const refreshBtn = document.querySelector(".persea-session-switcher:not([hidden]) .persea-session-switcher__refresh");
+      const nr = nextBtn?.getBoundingClientRect();
+      const rr = refreshBtn?.getBoundingClientRect();
+      return {
+        nextHidden: nextBtn ? nextBtn.hidden : true,
+        nextW: nr ? Math.round(nr.width) : 0,
+        nextScrollW: nextBtn ? nextBtn.scrollWidth : 0,
+        sameRow: Boolean(nr && rr && Math.abs(nr.top - rr.top) <= 4),
+      };
+    });
+    assert.equal(switcherControlsAudit.nextHidden, false, `Switcher Next waiting button must appear: ${JSON.stringify(switcherControlsAudit)}`);
+    assert.ok(switcherControlsAudit.nextW >= switcherControlsAudit.nextScrollW - 2 && switcherControlsAudit.nextW >= 50, `Switcher Next waiting must not clip: ${JSON.stringify(switcherControlsAudit)}`);
+    assert.equal(switcherControlsAudit.sameRow, true, `Switcher Refresh must stay on same row as Next waiting: ${JSON.stringify(switcherControlsAudit)}`);
+    await page.keyboard.press("Escape");
+
+    // P2-2 regression: at narrow viewport (<=420px, e.g. 390px desktop & 320px phone), standalone tag hides badge + narrow toolbar hides next-attn so session name stays readable!
+    await page.setViewportSize({ width: 390, height: 844 });
+    const narrowTagAudit = await page.evaluate(() => {
+      const nameEl = document.querySelector(".persea-unified-tag__name");
+      const badgeEl = document.querySelector(".persea-unified-tag__agent");
+      const nextBtn = document.querySelector(".persea-unified-next-attn");
+      const nameRect = nameEl?.getBoundingClientRect();
+      return {
+        nameWidth: nameRect ? Math.round(nameRect.width) : 0,
+        badgeDisplay: badgeEl ? getComputedStyle(badgeEl).display : "",
+        nextBtnDisplay: nextBtn ? getComputedStyle(nextBtn).display : "",
+      };
+    });
+    assert.equal(narrowTagAudit.badgeDisplay, "none", `narrow standalone tag must hide badge: ${JSON.stringify(narrowTagAudit)}`);
+    assert.equal(narrowTagAudit.nextBtnDisplay, "none", `narrow standalone toolbar must hide next-attn button: ${JSON.stringify(narrowTagAudit)}`);
+    assert.ok(narrowTagAudit.nameWidth >= 12, `narrow standalone session name must remain readable: ${JSON.stringify(narrowTagAudit)}`);
+
+    // Also verify real 320px coarse-pointer phone viewport directly!
+    const phoneCtx = await browser.newContext({ viewport: { width: 320, height: 568 }, hasTouch: true, isMobile: true, ignoreHTTPSErrors: true });
+    try {
+      const phonePage = await phoneCtx.newPage();
+      await phonePage.route("**/api/inventory", async (route) => {
+        const resp = await route.fetch();
+        const body = await resp.json();
+        for (const realm of body.realms || []) {
+          for (const srv of realm.servers || []) {
+            for (const sess of srv.sessions || []) {
+              if (sess.name === "s1") {
+                sess.agent = { kind: "claude", id: "conv-s1", handle: "ag_k7v2aaab", alias: "Session One", first_seen_at: nowSec - 600, last_active_at: nowSec - 5, revision: 1, state: "attention", presence: "reported", reported_at: nowSec - 5 };
+              }
+            }
+          }
+        }
+        await route.fulfill({ response: resp, body: JSON.stringify(body) });
+      });
+      await phonePage.goto(fixture.origin);
+      await phonePage.locator("#dashboard-sessions .session-card").first().waitFor();
+      await phonePage.getByRole("link", { name: "Open s1" }).click();
+      await phonePage.waitForFunction(() => window.location.pathname === "/terminal");
+      await phonePage.locator(".xterm-rows").first().waitFor();
+      const phone320Audit = await phonePage.evaluate(() => {
+        const nameEl = document.querySelector(".persea-unified-tag__name");
+        const badgeEl = document.querySelector(".persea-unified-tag__agent");
+        const nextBtn = document.querySelector(".persea-unified-next-attn");
+        const nameRect = nameEl?.getBoundingClientRect();
+        return {
+          nameWidth: nameRect ? Math.round(nameRect.width) : 0,
+          badgeDisplay: badgeEl ? getComputedStyle(badgeEl).display : "",
+          nextBtnDisplay: nextBtn ? getComputedStyle(nextBtn).display : "",
+        };
+      });
+      assert.equal(phone320Audit.badgeDisplay, "none", `320px phone tag must hide badge: ${JSON.stringify(phone320Audit)}`);
+      assert.equal(phone320Audit.nextBtnDisplay, "none", `320px phone toolbar must hide next-attn: ${JSON.stringify(phone320Audit)}`);
+      assert.ok(phone320Audit.nameWidth >= 12, `320px phone session name must remain readable: ${JSON.stringify(phone320Audit)}`);
+    } finally {
+      await phoneCtx.close();
+    }
+
     assert.deepEqual(errors, [], `unexpected standalone pageerrors: ${errors.join("; ")}`);
     await ctx.close();
   } finally {
@@ -765,9 +956,18 @@ async function runDashboardAgentsGate(browser) {
       await page.goto(server.origin);
       await page.locator("#dashboard-sessions .session-card").first().waitFor();
 
-      // Attention dot on top-level Agents tab (because ag_k7v2aaac is in attention state).
+      // Attention dot on top-level Agents tab (because ag_k7v2aaac is in attention state) + (1) document title prefix + alias-first Sessions card!
       const agentsTab = page.locator('.dashboard-navigation button[aria-controls="dashboard-agents"]');
       assert.equal(await agentsTab.getAttribute("data-attention"), "true", `Agents tab should display attention dot at ${vp.width}px`);
+      const dashWave2 = await page.evaluate(() => ({
+        title: document.title,
+        firstSessionName: document.querySelector("#dashboard-sessions .session-card .session-name")?.textContent || "",
+        firstSessionTmux: document.querySelector("#dashboard-sessions .session-card .session-tmux-name")?.textContent || "",
+      }));
+      assert.ok(dashWave2.title.startsWith("(1) "), `Dashboard title must carry (1) waiting count at ${vp.width}px: ${dashWave2.title}`);
+      const expectedLeadingAlias = vp.width === 1440 ? "API Lead" : "Registry Lead";
+      assert.equal(dashWave2.firstSessionName, expectedLeadingAlias, `Sessions card must lead with agent alias at ${vp.width}px: ${JSON.stringify(dashWave2)}`);
+      assert.ok(dashWave2.firstSessionTmux.includes("API Shell") && dashWave2.firstSessionTmux.includes("s1"), `Sessions card must keep terminal alias & tmux name visible at ${vp.width}px: ${JSON.stringify(dashWave2)}`);
 
       await agentsTab.click();
       await page.locator("#dashboard-agents .agent-card").first().waitFor();
@@ -887,6 +1087,13 @@ async function runDashboardAgentsGate(browser) {
         await termHistoryLink.waitFor({ state: "visible" });
         await termHistoryLink.click();
         await page.locator('#dashboard-agents .agent-card[data-agent-handle="ag_k7v2aaad"] .agent-card__details:not([hidden])').waitFor({ state: "visible" });
+
+        // Wave 2 Settings check: Browser notifications opt-in toggle exists and defaults to unchecked!
+        await page.locator('.dashboard-navigation button[aria-controls="dashboard-settings"]').click();
+        await page.locator('#dashboard-settings details.dashboard-agents-settings summary').click();
+        const notifyToggle = page.locator('#dashboard-settings details.dashboard-agents-settings').getByLabel("Browser notifications (waiting & finished)");
+        await notifyToggle.waitFor({ state: "visible" });
+        assert.equal(await notifyToggle.isChecked(), false, "Browser notifications toggle must default to unchecked (opt-in)");
       }
       await ctx.close();
     }

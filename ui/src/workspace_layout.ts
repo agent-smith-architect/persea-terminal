@@ -14,6 +14,7 @@
 // ever carries a style attribute, so the shell renders under the base nonce'd
 // CSP.
 import "./workspace.css";
+import type { PaneAgentBadge } from "./agent_catalog";
 import { createFailureMessage, unifiedBlockedMessage, type UnifiedSessionProjection } from "./dashboard";
 import type { SessionPreview } from "./terminal_preview";
 import type { UnifiedThemeID } from "./unified_themes";
@@ -268,6 +269,7 @@ export type WorkspaceCell = Readonly<{
   setRetainedSurface(retained: boolean): void;
   setRetainedSleepSurface(retained: boolean): void;
   setSwitched(switched: boolean, viewingName?: string): void;
+  setAgentBadge(badge: PaneAgentBadge | undefined): void;
   state(): PaneState;
 }>;
 
@@ -337,6 +339,7 @@ class CellView implements WorkspaceCell {
   private readonly header = element("div", "ws-cell__header");
   private readonly dragGrip = element("button", "ws-cell__drag-grip", "⋮⋮");
   private readonly sleepGlyph = element("span", "ws-cell__sleep-glyph", "\u263e");
+  private readonly agentBadge = element("span", "persea-agent-mono ws-cell__agent");
   private readonly switchedTag = element("span", "ws-cell__switched", "Switched");
   private readonly zoomBtn = element("button", "ws-cell__zoom");
   private readonly badge = element("span", "ws-cell__badge");
@@ -405,6 +408,8 @@ class CellView implements WorkspaceCell {
     this.dragGrip.addEventListener("pointerdown", (event) => onGripPointerDown(this.currentKey, event));
     this.sleepGlyph.setAttribute("aria-hidden", "true");
     this.sleepGlyph.hidden = true;
+    this.agentBadge.hidden = true;
+    this.agentBadge.setAttribute("role", "img");
     this.zoomBtn.type = "button";
     this.zoomBtn.tabIndex = -1;
     this.zoomBtn.setAttribute("aria-pressed", "false");
@@ -439,6 +444,7 @@ class CellView implements WorkspaceCell {
     this.header.append(
       this.dragGrip,
       this.sleepGlyph,
+      this.agentBadge,
       this.hint,
       this.name,
       this.scope,
@@ -471,6 +477,27 @@ class CellView implements WorkspaceCell {
 
   get key(): string { return this.currentKey; }
   get leaf(): WorkspaceLeaf { return this.currentLeaf; }
+  setAgentBadge(badge: PaneAgentBadge | undefined): void {
+    if (!badge) {
+      this.agentBadge.hidden = true;
+      delete this.agentBadge.dataset.agentTone;
+      delete this.agentBadge.dataset.agentFinished;
+      delete this.element.dataset.wsAgentTone;
+      this.agentBadge.textContent = "";
+      this.agentBadge.removeAttribute("aria-label");
+      this.agentBadge.removeAttribute("title");
+      return;
+    }
+    this.agentBadge.hidden = false;
+    this.agentBadge.textContent = badge.monogram;
+    this.agentBadge.dataset.agentTone = badge.tone;
+    if (badge.finished) this.agentBadge.dataset.agentFinished = "true";
+    else delete this.agentBadge.dataset.agentFinished;
+    this.element.dataset.wsAgentTone = badge.tone;
+    this.agentBadge.setAttribute("aria-label", `${badge.providerLabel}, ${badge.stateLabel}`);
+    this.agentBadge.title = badge.tooltip;
+  }
+
   state(): PaneState { return this.current; }
 
   setKey(nextKey: string): void {
