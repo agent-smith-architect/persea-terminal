@@ -109,7 +109,8 @@ PARSED="$(printf '%s' "$PAYLOAD" | jq -r '
       (.cwd // (if (.workspacePaths | type) == "array" and (.workspacePaths | length) > 0 then .workspacePaths[0] else "" end) // ""),
       ($is_bg | tostring),
       $fork_parent,
-      $rel
+      $rel,
+      ((.notification_type // .notificationType // "") | tostring | ascii_downcase)
     ] | map(tostring | gsub("[\r\n\t]"; " ")) | .[]
   end
 ' 2>/dev/null || true)"
@@ -124,6 +125,7 @@ HOOK_CWD=""
 IS_BG=""
 PARENT_ID=""
 RELATION=""
+NOTIF_TYPE=""
 {
   IFS= read -r EVENT || true
   IFS= read -r CONV_ID || true
@@ -131,6 +133,7 @@ RELATION=""
   IFS= read -r IS_BG || true
   IFS= read -r PARENT_ID || true
   IFS= read -r RELATION || true
+  IFS= read -r NOTIF_TYPE || true
 } <<EOF
 $PARSED
 EOF
@@ -221,9 +224,26 @@ case "$EVENT" in
   PreInvocation|UserPromptSubmit|beforeSubmitPrompt|user_prompt_submit)
     STATE="working"
     ;;
-  Notification|PermissionRequest|notification|permission_request)
+  PermissionRequest|permission_request)
     STATE="attention"
     UPDATE_ONLY=1
+    ;;
+  Notification|notification)
+    case "$NOTIF_TYPE" in
+      permission_prompt|elicitation_dialog|action_required|input_required)
+        STATE="attention"
+        UPDATE_ONLY=1
+        ;;
+      idle_prompt)
+        STATE="idle"
+        UPDATE_ONLY=1
+        ;;
+      *)
+        # Ignore informational notifications (e.g. auth_success) so they do not
+        # trigger false "needs attention" badges.
+        finish
+        ;;
+    esac
     ;;
   Stop|stop)
     STATE="idle"

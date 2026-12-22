@@ -44,6 +44,7 @@ const (
 	defaultBrokerStageConcurrent    = 2
 	stagingReapInterval             = 15 * time.Minute
 	maxSupersededAgentGens          = 512
+	maxStickyCodexBindings          = 256
 )
 
 var (
@@ -73,6 +74,91 @@ type Server struct {
 	supersededMu       sync.Mutex
 	supersededGens     map[string]struct{}
 	supersededOrder    []string
+	stickyCodexMu      sync.Mutex
+	stickyCodex        map[string]stickyCodexBinding
+	stickyCodexOrder   []string
+}
+
+func (s *Server) snapshotStickyCodex() map[string]stickyCodexBinding {
+	if s == nil {
+		return nil
+	}
+	s.stickyCodexMu.Lock()
+	defer s.stickyCodexMu.Unlock()
+	if len(s.stickyCodex) == 0 {
+		return nil
+	}
+	out := make(map[string]stickyCodexBinding, len(s.stickyCodex))
+	for k, v := range s.stickyCodex {
+		out[k] = v
+	}
+	return out
+}
+
+func (s *Server) updateStickyCodex(matched map[string]discoveredAgent, seenCodexKeys map[string]bool) {
+	if s == nil {
+		return
+	}
+	s.stickyCodexMu.Lock()
+	defer s.stickyCodexMu.Unlock()
+	if s.stickyCodex == nil && len(matched) == 0 {
+		return
+	}
+	if s.stickyCodex == nil {
+		s.stickyCodex = make(map[string]stickyCodexBinding, 16)
+	}
+	// Evict panes that are no longer running Codex.
+	if len(s.stickyCodex) > 0 {
+		kept := s.stickyCodexOrder[:0]
+		for _, k := range s.stickyCodexOrder {
+			if _, ok := matched[k]; ok || seenCodexKeys[k] {
+				kept = append(kept, k)
+			} else {
+				delete(s.stickyCodex, k)
+			}
+		}
+		s.stickyCodexOrder = kept
+	}
+	for k, disc := range matched {
+		if disc.Kind != "codex" || disc.ID == "" || disc.PID <= 0 || disc.Start == 0 {
+			continue
+		}
+		if _, exists := s.stickyCodex[k]; !exists {
+			if len(s.stickyCodexOrder) >= maxStickyCodexBindings {
+				evict := s.stickyCodexOrder[0]
+				s.stickyCodexOrder = s.stickyCodexOrder[1:]
+				delete(s.stickyCodex, evict)
+			}
+			s.stickyCodexOrder = append(s.stickyCodexOrder, k)
+		}
+		s.stickyCodex[k] = stickyCodexBinding{PID: disc.PID, Start: disc.Start, ThreadID: disc.ID}
+	}
+}
+
+func (s *Server) consumeDeadStickyCodex(physKey string, uid uint32) (int, uint64, bool) {
+	if s == nil || physKey == "" {
+		return 0, 0, false
+	}
+	s.stickyCodexMu.Lock()
+	prev, ok := s.stickyCodex[physKey]
+	if ok {
+		delete(s.stickyCodex, physKey)
+	}
+	s.stickyCodexMu.Unlock()
+	if !ok || prev.PID <= 0 || prev.Start == 0 {
+		return 0, 0, false
+	}
+	info, err := (linuxAgentProcInspector{}).Inspect(context.Background(), prev.PID)
+	if err != nil {
+		if isDefinitiveProcAbsence(err) {
+			return prev.PID, prev.Start, true
+		}
+		return 0, 0, false
+	}
+	if isDeadProcState(info.State) || info.UID != uid || info.StartTime != prev.Start {
+		return prev.PID, prev.Start, true
+	}
+	return 0, 0, false
 }
 
 func (s *Server) recordSupersededMarkerGen(paneID, markerGen string) {
@@ -2615,8 +2701,9 @@ func (s *Server) inventoryWithWitness(writer *lockedWriter, witnessMode string) 
 	// Collect deduplicated physical pane candidates across all read groups and
 	// run broker-local foreground witness discovery at most ONCE per inventory
 	// request (lazy: skipped completely when no pane needs discovery).
-	var discovered map[string]discoveredAgent
+	var discovered batchDiscoveryResult
 	seenPhys := map[string]bool{}
+	seenCodexKeys := map[string]bool{}
 	var candidates []discoveryCandidate
 	var discUID uint32
 	hasUID := false
@@ -2627,6 +2714,10 @@ func (s *Server) inventoryWithWitness(writer *lockedWriter, witnessMode string) 
 		snap := snapshots[group.indices[0]]
 		if snap.result.Status != "ok" {
 			continue
+		}
+		if !hasUID {
+			discUID = snap.inc.UID
+			hasUID = true
 		}
 		selKey := inventorySelectorKey(group.representative)
 		for _, fact := range snap.paneFacts {
@@ -2662,6 +2753,9 @@ func (s *Server) inventoryWithWitness(writer *lockedWriter, witnessMode string) 
 			} else if targetKind != "antigravity" && targetKind != "claude" && targetKind != "codex" {
 				continue
 			}
+			if targetKind == "codex" {
+				seenCodexKeys[physKey] = true
+			}
 			if !hasUID {
 				discUID = snap.inc.UID
 				hasUID = true
@@ -2680,12 +2774,23 @@ func (s *Server) inventoryWithWitness(writer *lockedWriter, witnessMode string) 
 	}
 	if len(candidates) > 0 && hasUID {
 		discCtx, cancel := context.WithTimeout(context.Background(), codexDaemonBudget+150*time.Millisecond)
-		discovered = discoverBatchAgents(discCtx, defaultAgentDiscoveryEnv(discUID), candidates)
+		discovered = discoverBatchAgents(discCtx, defaultAgentDiscoveryEnv(discUID), candidates, s.snapshotStickyCodex())
 		cancel()
 	}
+	// Collect confirmed-dead sticky Codex processes on panes that exited back to a shell.
+	deadStickyCodex := map[string][2]uint64{}
+	for physKey := range seenPhys {
+		if seenCodexKeys[physKey] {
+			continue
+		}
+		if dpid, dstart, dead := s.consumeDeadStickyCodex(physKey, discUID); dead {
+			deadStickyCodex[physKey] = [2]uint64{uint64(dpid), dstart}
+		}
+	}
+	s.updateStickyCodex(discovered.Matched, seenCodexKeys)
 
 	for i, server := range s.config.Servers {
-		r := s.projectInventoryServer(server, remaining, snapshots[i], includeWitness, witnessV2, discovered)
+		r := s.projectInventoryServer(server, remaining, snapshots[i], includeWitness, witnessV2, discovered, deadStickyCodex)
 		remaining -= len(r.Sessions)
 		result = append(result, r)
 	}
@@ -2741,7 +2846,7 @@ func (s *Server) inventoryServer(server config.TmuxServer, limit int) proto.Serv
 }
 
 func (s *Server) inventoryServerWithOwnerBudget(server config.TmuxServer, limit, budget int) proto.ServerInventory {
-	return s.projectInventoryServer(server, limit, s.readInventoryServer(server, budget), false, false, nil)
+	return s.projectInventoryServer(server, limit, s.readInventoryServer(server, budget), false, false, batchDiscoveryResult{}, nil)
 }
 
 func (s *Server) readInventoryServer(server config.TmuxServer, budget int) inventoryServerSnapshot {
@@ -2886,7 +2991,8 @@ func (s *Server) projectInventoryServer(
 	snapshot inventoryServerSnapshot,
 	includeWitness bool,
 	witnessV2 bool,
-	discovered map[string]discoveredAgent,
+	discovered batchDiscoveryResult,
+	deadStickyCodex map[string][2]uint64,
 ) proto.ServerInventory {
 	r, inc, lines, paneFacts := snapshot.result, snapshot.inc, snapshot.lines, snapshot.paneFacts
 	r.Label = server.Label
@@ -2944,12 +3050,25 @@ func (s *Server) projectInventoryServer(
 			agentWitness.Source == proto.AgentWitnessSourceHook {
 			prevHookGen = agentWitness.MarkerGen
 		}
-		if len(discovered) > 0 && fact.paneID != "" {
-			if disc, ok := discovered[selKey+"\x00"+fact.paneID]; ok {
+		physKey := selKey + "\x00" + fact.paneID
+		if len(discovered.Matched) > 0 && fact.paneID != "" {
+			if disc, ok := discovered.Matched[physKey]; ok {
 				agentOcc, agentWitness = applyDiscoveredAgent(fact.paneID, agentOcc, agentWitness, disc)
 				if prevHookGen != "" && (agentWitness == nil || agentWitness.MarkerGen != prevHookGen) {
 					s.recordSupersededMarkerGen(fact.paneID, prevHookGen)
 				}
+			}
+		}
+		if fact.paneID != "" && discovered.Unavailable[physKey] && prevHookGen == "" {
+			if agentWitness == nil {
+				agentWitness = &proto.AgentWitness{PaneID: fact.paneID}
+			}
+			agentWitness.Evidence = proto.AgentWitnessUnavailable
+		}
+		if fact.paneID != "" && len(deadStickyCodex) > 0 && agentWitness != nil && agentWitness.Evidence == proto.AgentWitnessAbsent && agentWitness.DeadPID == 0 {
+			if dead, ok := deadStickyCodex[physKey]; ok {
+				agentWitness.DeadPID = int(dead[0])
+				agentWitness.DeadStart = dead[1]
 			}
 		}
 		if prevHookGen != "" && agentWitness != nil && agentWitness.Source == proto.AgentWitnessSourceHook &&
@@ -3204,7 +3323,7 @@ func (s *Server) verifyAgentPaneOccupancy(
 			return "evidence_incomplete", "", errors.New("different foreground agent provider occupies pane")
 		}
 	}
-	needsHookReconcile := hasLiveHook && (reconcileKind == "claude" || reconcileKind == "antigravity")
+	needsHookReconcile := hasLiveHook && (reconcileKind == "claude" || reconcileKind == "antigravity" || reconcileKind == "codex")
 	if needsHookReconcile {
 		pCtx, cancel := context.WithTimeout(context.Background(), codexDaemonBudget+100*time.Millisecond)
 		disc, outcome := reconcileHookedAgentPane(pCtx, defaultAgentDiscoveryEnv(want.UID), paneID, panePID, reconcileKind, witness.ProcessPID, witness.ProcessStart)

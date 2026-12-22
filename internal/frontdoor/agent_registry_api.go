@@ -91,6 +91,7 @@ type publicAgentLineage struct {
 	RootHandle    string                    `json:"root_handle,omitempty"`
 	ChildHandles  []string                  `json:"child_handles,omitempty"`
 	Parent        *publicAgentLineageParent `json:"parent,omitempty"`
+	HasAutoParent bool                      `json:"has_auto_parent,omitempty"`
 }
 
 // publicAgentSessionView is the unified projection returned by browser APIs,
@@ -379,14 +380,15 @@ func (s *Server) probeAgentPaneCtx(ctx context.Context, pane agentUnresolvedPane
 }
 
 type liveSessionLookupResult struct {
-	aliveByAuth           map[string]bool
-	nameByAuth            map[string]string
-	aliasByAuth           map[string]string
-	unavailableAuths      map[string]bool
-	unavailableHandles    map[string]bool
-	unavailableProbeKinds map[string]bool
-	inventoryUnavailable  bool
-	allComplete           bool
+	aliveByAuth               map[string]bool
+	nameByAuth                map[string]string
+	aliasByAuth               map[string]string
+	unavailableAuths          map[string]bool
+	unavailableHandles        map[string]bool
+	unavailableProbeKinds     map[string]bool
+	inventoryUnavailableKinds map[string]bool
+	inventoryUnavailableAny   bool
+	allComplete               bool
 }
 
 func (l liveSessionLookupResult) completeForRecord(rec AgentRegistryRecord) bool {
@@ -406,13 +408,14 @@ func (l liveSessionLookupResult) completeForRecord(rec AgentRegistryRecord) bool
 
 func emptyLiveSessionLookup() liveSessionLookupResult {
 	return liveSessionLookupResult{
-		aliveByAuth:           map[string]bool{},
-		nameByAuth:            map[string]string{},
-		aliasByAuth:           map[string]string{},
-		unavailableAuths:      map[string]bool{},
-		unavailableHandles:    map[string]bool{},
-		unavailableProbeKinds: map[string]bool{},
-		allComplete:           false,
+		aliveByAuth:               map[string]bool{},
+		nameByAuth:                map[string]string{},
+		aliasByAuth:               map[string]string{},
+		unavailableAuths:          map[string]bool{},
+		unavailableHandles:        map[string]bool{},
+		unavailableProbeKinds:     map[string]bool{},
+		inventoryUnavailableKinds: map[string]bool{},
+		allComplete:               false,
 	}
 }
 
@@ -433,25 +436,27 @@ func (s *Server) cachedLiveSessionLookup(ctx context.Context, targetRealm string
 		}
 	}
 	return liveSessionLookupResult{
-		aliveByAuth:           alive,
-		nameByAuth:            names,
-		aliasByAuth:           aliases,
-		unavailableAuths:      map[string]bool{},
-		unavailableHandles:    map[string]bool{},
-		unavailableProbeKinds: map[string]bool{},
-		allComplete:           false,
+		aliveByAuth:               alive,
+		nameByAuth:                names,
+		aliasByAuth:               aliases,
+		unavailableAuths:          map[string]bool{},
+		unavailableHandles:        map[string]bool{},
+		unavailableProbeKinds:     map[string]bool{},
+		inventoryUnavailableKinds: map[string]bool{},
+		allComplete:               false,
 	}
 }
 
 func (s *Server) liveSessionLookup(ctx context.Context, targetRealm string, probeUnresolved bool) liveSessionLookupResult {
 	out := liveSessionLookupResult{
-		aliveByAuth:           map[string]bool{},
-		nameByAuth:            map[string]string{},
-		aliasByAuth:           map[string]string{},
-		unavailableAuths:      map[string]bool{},
-		unavailableHandles:    map[string]bool{},
-		unavailableProbeKinds: map[string]bool{},
-		allComplete:           true,
+		aliveByAuth:               map[string]bool{},
+		nameByAuth:                map[string]string{},
+		aliasByAuth:               map[string]string{},
+		unavailableAuths:          map[string]bool{},
+		unavailableHandles:        map[string]bool{},
+		unavailableProbeKinds:     map[string]bool{},
+		inventoryUnavailableKinds: map[string]bool{},
+		allComplete:               true,
 	}
 	aliasByAuth := s.activeAliasMap()
 	wsBySession := s.workspaceRefsBySession()
@@ -512,7 +517,15 @@ func (s *Server) liveSessionLookup(ctx context.Context, targetRealm string, prob
 				ak := authorityKey(ss.Authority)
 				if ss.AgentWitness != nil && ss.AgentWitness.Evidence == proto.AgentWitnessUnavailable {
 					out.unavailableAuths[ak] = true
-					out.inventoryUnavailable = true
+					if ss.Agent != nil && ss.Agent.Kind != "" {
+						if canon := proto.CanonicalAgentKind(ss.Agent.Kind); canon != "" {
+							out.inventoryUnavailableKinds[canon] = true
+						} else {
+							out.inventoryUnavailableAny = true
+						}
+					} else {
+						out.inventoryUnavailableAny = true
+					}
 				}
 				out.aliveByAuth[ak] = true
 				if ss.Name != "" {
@@ -548,12 +561,11 @@ type projectedTerminalAgg struct {
 	hasOpen  bool
 }
 
-func buildPublicLineage(handle string, linMap map[string]resolvedAgentLineage) *publicAgentLineage {
-	if len(linMap) == 0 {
-		return nil
-	}
-	ln, ok := linMap[handle]
-	if !ok || (ln.ParentHandle == "" && ln.ParentAgentID == "" && len(ln.ChildHandles) == 0) {
+func buildPublicLineage(rec AgentRegistryRecord, linMap map[string]resolvedAgentLineage) *publicAgentLineage {
+	hasAutoOverride := rec.ParentAgentID != "" && (rec.ManualParentHandle != "" || rec.LineageUnlinked)
+	ln, ok := linMap[rec.Handle]
+	hasLin := ok && (ln.ParentHandle != "" || ln.ParentAgentID != "" || len(ln.ChildHandles) > 0)
+	if !hasLin && !hasAutoOverride {
 		return nil
 	}
 	pub := &publicAgentLineage{
@@ -562,6 +574,7 @@ func buildPublicLineage(handle string, linMap map[string]resolvedAgentLineage) *
 		Kind:          ln.Kind,
 		Source:        ln.Source,
 		RootHandle:    ln.RootHandle,
+		HasAutoParent: hasAutoOverride,
 	}
 	if len(ln.ChildHandles) > 0 {
 		pub.ChildHandles = append([]string(nil), ln.ChildHandles...)
@@ -822,7 +835,7 @@ func projectAgentRecordWithTerminals(
 		EndedAt:           endedUnix,
 		Revision:          strconv.FormatUint(rec.Revision, 10),
 		Live:              liveView,
-		Lineage:           buildPublicLineage(rec.Handle, linMap),
+		Lineage:           buildPublicLineage(rec, linMap),
 		Terminals:         terminals,
 		Workspaces:        workspaces,
 		CurrentWorkspaces: currentWorkspaces,
@@ -923,7 +936,7 @@ func buildAgentRefDescriptor(
 	}
 }
 
-func formatAgentRefHandoffText(desc agentRefDescriptor, stagedPath string) string {
+func formatAgentRefHandoffText(desc agentRefDescriptor, stagedPath, expiresAt string, crossRealm bool) string {
 	tmuxName := ""
 	tmuxIsLast := false
 	if desc.Status == "live" && len(desc.CurrentTerminals) > 0 {
@@ -932,8 +945,17 @@ func formatAgentRefHandoffText(desc agentRefDescriptor, stagedPath string) strin
 		tmuxName = desc.LastTerminal.Name
 		tmuxIsLast = desc.Status != "live"
 	}
+	expiresDate := ""
+	if expiresAt != "" {
+		if t, err := time.Parse(time.RFC3339, expiresAt); err == nil {
+			expiresDate = t.UTC().Format("2006-01-02")
+		} else if len(expiresAt) >= 10 && agentRefDateRE.MatchString(expiresAt[:10]) {
+			expiresDate = expiresAt[:10]
+		}
+	}
 	return formatAgentRefLine(agentRefLineFields{
 		Handle:      desc.Handle,
+		Realm:       desc.Realm,
 		Kind:        desc.Provider.Kind,
 		Role:        desc.Role,
 		Name:        desc.Alias,
@@ -941,6 +963,8 @@ func formatAgentRefHandoffText(desc agentRefDescriptor, stagedPath string) strin
 		TmuxIsLast:  tmuxIsLast,
 		SID:         desc.AgentID,
 		JSONPath:    stagedPath,
+		ExpiresDate: expiresDate,
+		CrossRealm:  crossRealm,
 		DescribeCmd: desc.Commands.Describe,
 	})
 }
@@ -1236,7 +1260,8 @@ func (s *Server) deleteAgentSession(w http.ResponseWriter, r *http.Request) {
 	// require complete fresh negative evidence so an agent that resumed during
 	// a broker outage can never be deleted.
 	live := s.liveSessionLookup(r.Context(), rec.Realm, true)
-	if !live.allComplete || live.inventoryUnavailable || live.unavailableHandles[handle] || live.unavailableProbeKinds[proto.CanonicalAgentKind(rec.Kind)] {
+	recKind := proto.CanonicalAgentKind(rec.Kind)
+	if !live.allComplete || live.inventoryUnavailableAny || live.inventoryUnavailableKinds[recKind] || live.unavailableHandles[handle] || live.unavailableProbeKinds[recKind] {
 		writeAgentError(w, http.StatusServiceUnavailable, "broker_unavailable", "unable to verify agent liveness before removal")
 		return
 	}
@@ -1411,7 +1436,7 @@ func (s *Server) materializeAgentSessionRef(w http.ResponseWriter, r *http.Reque
 		}
 	}
 
-	text := formatAgentRefHandoffText(desc, stagedPath)
+	text := formatAgentRefHandoffText(desc, stagedPath, expiresAt, crossRealm)
 	resp := map[string]any{
 		"handle":            rec.Handle,
 		"destination_realm": destRealm.Name,

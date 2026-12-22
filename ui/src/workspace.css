@@ -184,6 +184,7 @@ body.ws-document[data-ws-theme="catppuccin-mocha"] {
 .ws-root[data-ws-multi-pane="true"]:not([data-ws-editing="true"]) .ws-cell__zoom { display: inline-flex; }
 .ws-cell__badge + .ws-cell__zoom { margin-left: .25rem; }
 .ws-cell[data-ws-surface="live"]:not([data-ws-switched="true"]) .ws-cell__zoom { margin-left: auto; }
+.ws-cell[data-ws-surface="sleep"] .ws-cell__zoom { margin-left: .25rem; }
 .ws-cell[data-ws-switched="true"] { --ws-pane-trail: 4.35rem; }
 .ws-root[data-ws-multi-pane="true"]:not([data-ws-editing="true"]) .ws-cell[data-ws-switched="true"] { --ws-pane-trail: 6.1rem; }
 @media (pointer: coarse) {
@@ -435,6 +436,7 @@ body.ws-document[data-ws-theme="catppuccin-mocha"] {
   overscroll-behavior: contain;
   color: var(--wt-fg, var(--ws-fg));
   background: var(--wt-bg, var(--ws-surface));
+  opacity: .88;
   font: 400 14px/1 "Persea Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   user-select: text;
   -webkit-user-select: text;

@@ -18,10 +18,11 @@ export type AgentParentOption = Readonly<{
 export type AgentEditDraft = Readonly<{
   alias: string;
   description: string;
-  parentHandle: string; // "" = none/unlink, "__unregistered__" = keep auto unregistered
+  parentHandle: string; // "" = none/unlink, "auto" = reset to detected parent, "__unregistered__" = keep auto unregistered
   aliasTouched: boolean;
   descTouched: boolean;
   parentTouched: boolean;
+  baseRevision?: string;
 }>;
 
 export type AgentEditFormOptions = Readonly<{
@@ -33,14 +34,15 @@ export type AgentEditFormOptions = Readonly<{
   initialParentHandle?: string;
   initialParentAgentId?: string;
   initialLineageKind?: AgentLineageKind;
+  hasAutoParent?: boolean;
   initialRevision: string;
   aliasPlaceholder: string;
   parentOptions: readonly AgentParentOption[];
   loadingDetail?: boolean;
   restoredDraft?: AgentEditDraft;
   onDraftChange?: (draft: AgentEditDraft | undefined) => void;
-  onCopyRef?: () => void;
-  onCopyJSON?: () => void;
+  onCopyRef?: () => Promise<boolean> | boolean | void;
+  onCopyJSON?: () => Promise<boolean> | boolean | void;
   onSaved: (record: AgentRegistryRecord) => void;
   onCancel: () => void;
   fetcher?: typeof fetch;
@@ -62,6 +64,7 @@ export type AgentEditFormHandle = Readonly<{
 }>;
 
 const UNREGISTERED_PARENT_SENTINEL = "__unregistered__";
+const AUTO_PARENT_SENTINEL = "auto";
 let formSerial = 0;
 
 function normalizeSingleLine(raw: string): string {
@@ -73,13 +76,24 @@ export function createAgentEditForm(options: AgentEditFormOptions): AgentEditFor
   const win = options.win ?? window;
   const prefix = `persea-agent-edit-${++formSerial}`;
 
-  let currentRevision = options.initialRevision || "1";
+  const hasRestoredTouchedDraft = Boolean(
+    options.restoredDraft && (
+      options.restoredDraft.aliasTouched
+      || options.restoredDraft.descTouched
+      || options.restoredDraft.parentTouched
+    ),
+  );
+  let preserveDraftRevision = Boolean(hasRestoredTouchedDraft && options.restoredDraft?.baseRevision);
+  let currentRevision = (preserveDraftRevision && options.restoredDraft?.baseRevision)
+    ? options.restoredDraft.baseRevision
+    : (options.initialRevision || "1");
   let baselineAlias = (options.initialAlias ?? "").trim();
   let baselineDesc = (options.initialDescription ?? "").trim();
   let baselineParent = options.initialParentHandle
     ? options.initialParentHandle
     : (options.initialParentAgentId ? UNREGISTERED_PARENT_SENTINEL : "");
   let currentUnregisteredId = options.initialParentHandle ? undefined : options.initialParentAgentId;
+  let currentHasAutoParent = Boolean(options.hasAutoParent);
   let detailLoaded = !options.loadingDetail;
   let saving = false;
   let sawConflict = false;
@@ -144,8 +158,13 @@ export function createAgentEditForm(options: AgentEditFormOptions): AgentEditFor
 
   let currentParentOptions = options.parentOptions;
   let lastParentSig = "";
-  const parentOptionsSignature = (optsList: readonly AgentParentOption[], unregId: string | undefined, loaded: boolean): string =>
-    `${loaded ? 1 : 0}|${unregId ?? ""}|${optsList.map((o) => `${o.handle}:${o.status}:${o.label}`).join(",")}`;
+  const parentOptionsSignature = (
+    optsList: readonly AgentParentOption[],
+    unregId: string | undefined,
+    hasAuto: boolean,
+    loaded: boolean,
+  ): string =>
+    `${loaded ? 1 : 0}|${hasAuto ? 1 : 0}|${unregId ?? ""}|${optsList.map((o) => `${o.handle}:${o.status}:${o.label}`).join(",")}`;
 
   const populateParentSelect = (selectedValue: string): void => {
     const frag = doc.createDocumentFragment();
@@ -153,6 +172,13 @@ export function createAgentEditForm(options: AgentEditFormOptions): AgentEditFor
     noneOpt.value = "";
     noneOpt.textContent = detailLoaded ? "None" : "Loading\u2026";
     frag.append(noneOpt);
+
+    if (detailLoaded && currentHasAutoParent) {
+      const autoOpt = doc.createElement("option");
+      autoOpt.value = AUTO_PARENT_SENTINEL;
+      autoOpt.textContent = "Auto (detected parent)";
+      frag.append(autoOpt);
+    }
 
     if (currentUnregisteredId) {
       const extOpt = doc.createElement("option");
@@ -163,7 +189,9 @@ export function createAgentEditForm(options: AgentEditFormOptions): AgentEditFor
 
     const liveOpts = currentParentOptions.filter((o) => o.status === "live" && o.handle !== options.handle);
     const pastOpts = currentParentOptions.filter((o) => o.status === "past" && o.handle !== options.handle);
-    let hasSelected = selectedValue === "" || (selectedValue === UNREGISTERED_PARENT_SENTINEL && Boolean(currentUnregisteredId));
+    let hasSelected = selectedValue === ""
+      || (selectedValue === AUTO_PARENT_SENTINEL && detailLoaded && currentHasAutoParent)
+      || (selectedValue === UNREGISTERED_PARENT_SENTINEL && Boolean(currentUnregisteredId));
 
     const appendGroup = (label: string, items: readonly AgentParentOption[]): void => {
       if (items.length === 0) return;
@@ -189,7 +217,7 @@ export function createAgentEditForm(options: AgentEditFormOptions): AgentEditFor
     }
     parentSelect.replaceChildren(frag);
     parentSelect.value = selectedValue;
-    lastParentSig = parentOptionsSignature(currentParentOptions, currentUnregisteredId, detailLoaded);
+    lastParentSig = parentOptionsSignature(currentParentOptions, currentUnregisteredId, currentHasAutoParent, detailLoaded);
   };
 
   populateParentSelect(options.restoredDraft ? options.restoredDraft.parentHandle : baselineParent);
@@ -204,9 +232,11 @@ export function createAgentEditForm(options: AgentEditFormOptions): AgentEditFor
     copyRefBtn.dataset.editAction = "copy-ref";
     copyRefBtn.textContent = "Copy ref";
     copyRefBtn.addEventListener("click", () => {
-      options.onCopyRef?.();
-      copyRefBtn.dataset.feedback = "ok";
-      setTimeout(() => { delete copyRefBtn.dataset.feedback; }, 1_200);
+      void Promise.resolve(options.onCopyRef?.()).then((ok) => {
+        if (disposed) return;
+        copyRefBtn.dataset.feedback = ok === false ? "err" : "ok";
+        setTimeout(() => { if (!disposed) delete copyRefBtn.dataset.feedback; }, 1_200);
+      });
     });
     foot.append(copyRefBtn);
   }
@@ -217,9 +247,11 @@ export function createAgentEditForm(options: AgentEditFormOptions): AgentEditFor
     copyJsonBtn.dataset.editAction = "copy-json";
     copyJsonBtn.textContent = "Copy JSON";
     copyJsonBtn.addEventListener("click", () => {
-      options.onCopyJSON?.();
-      copyJsonBtn.dataset.feedback = "ok";
-      setTimeout(() => { delete copyJsonBtn.dataset.feedback; }, 1_200);
+      void Promise.resolve(options.onCopyJSON?.()).then((ok) => {
+        if (disposed) return;
+        copyJsonBtn.dataset.feedback = ok === false ? "err" : "ok";
+        setTimeout(() => { if (!disposed) delete copyJsonBtn.dataset.feedback; }, 1_200);
+      });
     });
     foot.append(copyJsonBtn);
   }
@@ -282,6 +314,7 @@ export function createAgentEditForm(options: AgentEditFormOptions): AgentEditFor
     aliasTouched,
     descTouched,
     parentTouched,
+    baseRevision: currentRevision,
   });
 
   const isDirty = (): boolean => {
@@ -355,7 +388,9 @@ export function createAgentEditForm(options: AgentEditFormOptions): AgentEditFor
     if (nextAlias !== baselineAlias) patch.alias = nextAlias;
     if (detailLoaded && nextDesc !== baselineDesc) patch.description = nextDesc;
     if (detailLoaded && nextParent !== baselineParent) {
-      if (nextParent !== UNREGISTERED_PARENT_SENTINEL) {
+      if (nextParent === AUTO_PARENT_SENTINEL) {
+        patch.parentHandle = AUTO_PARENT_SENTINEL;
+      } else if (nextParent !== UNREGISTERED_PARENT_SENTINEL) {
         patch.parentHandle = nextParent;
         patch.lineageKind = nextParent ? (options.initialLineageKind ?? "fork") : "";
       }
@@ -394,11 +429,14 @@ export function createAgentEditForm(options: AgentEditFormOptions): AgentEditFor
 
     if (res.ok) {
       sawConflict = false;
+      preserveDraftRevision = false;
       baselineAlias = (res.record.alias ?? "").trim();
       baselineDesc = (res.record.description ?? "").trim();
+      currentUnregisteredId = res.record.lineage?.parentHandle ? undefined : res.record.lineage?.parentAgentId;
+      currentHasAutoParent = Boolean(res.record.lineage?.hasAutoParent);
       baselineParent = res.record.lineage?.parentHandle
         ? res.record.lineage.parentHandle
-        : (res.record.lineage?.parentAgentId ? UNREGISTERED_PARENT_SENTINEL : "");
+        : (currentUnregisteredId ? UNREGISTERED_PARENT_SENTINEL : "");
       currentRevision = res.record.revision;
       setStatus("");
       options.onSaved(res.record);
@@ -407,11 +445,14 @@ export function createAgentEditForm(options: AgentEditFormOptions): AgentEditFor
 
     if (res.kind === "conflict") {
       sawConflict = true;
+      preserveDraftRevision = false;
       const serverAlias = (res.record.alias ?? "").trim();
       const serverDesc = (res.record.description ?? "").trim();
+      currentUnregisteredId = res.record.lineage?.parentHandle ? undefined : res.record.lineage?.parentAgentId;
+      currentHasAutoParent = Boolean(res.record.lineage?.hasAutoParent);
       const serverParent = res.record.lineage?.parentHandle
         ? res.record.lineage.parentHandle
-        : (res.record.lineage?.parentAgentId ? UNREGISTERED_PARENT_SENTINEL : "");
+        : (currentUnregisteredId ? UNREGISTERED_PARENT_SENTINEL : "");
       currentRevision = res.record.revision;
       if (!aliasTouched || normalizeSingleLine(aliasInput.value) === baselineAlias) {
         aliasInput.value = serverAlias;
@@ -478,16 +519,23 @@ export function createAgentEditForm(options: AgentEditFormOptions): AgentEditFor
       if (!record) {
         if (failed) {
           detailLoaded = false;
+          descInput.disabled = true;
+          parentSelect.disabled = true;
           descInput.placeholder = "Unavailable offline";
           setStatus("Couldn't load note or fork info \u2014 alias editing still works.", "warn");
         }
         return;
       }
       detailLoaded = true;
-      currentRevision = record.revision;
+      if (!preserveDraftRevision) {
+        currentRevision = record.revision;
+      } else if (record.revision !== currentRevision) {
+        setStatus("Changed elsewhere since your draft was saved.", "warn");
+      }
       const srvAlias = (record.alias ?? "").trim();
       const srvDesc = (record.description ?? "").trim();
       currentUnregisteredId = record.lineage?.parentHandle ? undefined : record.lineage?.parentAgentId;
+      currentHasAutoParent = Boolean(record.lineage?.hasAutoParent);
       const srvParent = record.lineage?.parentHandle
         ? record.lineage.parentHandle
         : (currentUnregisteredId ? UNREGISTERED_PARENT_SENTINEL : "");
@@ -506,7 +554,7 @@ export function createAgentEditForm(options: AgentEditFormOptions): AgentEditFor
       if (disposed) return;
       currentParentOptions = nextOptions;
       if (!detailLoaded || doc.activeElement === parentSelect) return;
-      const nextSig = parentOptionsSignature(nextOptions, currentUnregisteredId, detailLoaded);
+      const nextSig = parentOptionsSignature(nextOptions, currentUnregisteredId, currentHasAutoParent, detailLoaded);
       if (nextSig === lastParentSig) return;
       populateParentSelect(parentSelect.value);
     },

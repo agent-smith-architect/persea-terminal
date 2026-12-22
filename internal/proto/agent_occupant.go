@@ -203,7 +203,7 @@ func (w *AgentWitness) Valid() bool {
 	case AgentWitnessAbsent:
 		return w.MarkerGen == "" && w.Source == "" && w.ProcessPID == 0 && !w.ReadEligible
 	case AgentWitnessUnavailable:
-		return w.Source == "" && w.ProcessPID == 0 && w.DeadPID == 0 && !w.ReadEligible
+		return w.Source == "" && w.ProcessPID == 0 && !w.ReadEligible
 	default:
 		return false
 	}

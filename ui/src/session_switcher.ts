@@ -820,6 +820,10 @@ export class SessionSwitcherView {
     this.setViewMode("agents");
   }
 
+  focusAgentsTab(): void {
+    if (!this.agentsTab.hidden) this.agentsTab.focus({ preventScroll: true });
+  }
+
   setViewMode(mode: "sessions" | "agents" | "workspaces"): void {
     if (mode === "workspaces" && !this.hostCallbacks.loadWorkspaces) return;
     if (mode === "agents" && !this.agentPrefs.enabled) return;

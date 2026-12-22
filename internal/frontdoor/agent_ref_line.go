@@ -24,18 +24,23 @@ var (
 )
 
 type agentRefLineFields struct {
-	Handle       string `json:"handle,omitempty"`
-	Kind         string `json:"kind,omitempty"`
-	Role         string `json:"role,omitempty"`
-	Name         string `json:"name,omitempty"`
-	Tmux         string `json:"tmux,omitempty"`
-	TmuxIsLast   bool   `json:"tmux_is_last,omitempty"`
-	Server       string `json:"server,omitempty"`
-	SID          string `json:"sid,omitempty"`
-	CWD          string `json:"cwd,omitempty"`
-	JSONPath     string `json:"json_path,omitempty"`
-	DescribeCmd  string `json:"describe_cmd,omitempty"`
+	Handle      string `json:"handle,omitempty"`
+	Realm       string `json:"realm,omitempty"`
+	Kind        string `json:"kind,omitempty"`
+	Role        string `json:"role,omitempty"`
+	Name        string `json:"name,omitempty"`
+	Tmux        string `json:"tmux,omitempty"`
+	TmuxIsLast  bool   `json:"tmux_is_last,omitempty"`
+	Server      string `json:"server,omitempty"`
+	SID         string `json:"sid,omitempty"`
+	CWD         string `json:"cwd,omitempty"`
+	JSONPath    string `json:"json_path,omitempty"`
+	ExpiresDate string `json:"expires_date,omitempty"`
+	CrossRealm  bool   `json:"cross_realm,omitempty"`
+	DescribeCmd string `json:"describe_cmd,omitempty"`
 }
+
+var agentRefDateRE = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}$`)
 
 func isRefLineScrubbedRune(r rune) bool {
 	if r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) {
@@ -127,6 +132,7 @@ func formatAgentRefLine(f agentRefLineFields) string {
 	if handle != "" && !proto.ValidAgentHandle(handle) {
 		handle = ""
 	}
+	realm := sanitizeRefLineValue(f.Realm)
 	kind := proto.CanonicalAgentKind(sanitizeRefLineValue(f.Kind))
 	isAgent := handle != "" || kind != ""
 	tag := "persea-terminal"
@@ -158,15 +164,23 @@ func formatAgentRefLine(f agentRefLineFields) string {
 	if handle == "" {
 		cwdVal = truncateRefCWD(sanitizeRefLineValue(f.CWD), agentRefCWDMaxRunes)
 	}
-	jsonPath := ""
+	metadataJSONPath := ""
 	describeCmd := ""
+	expiresDate := ""
 	if handle != "" {
 		if jp := sanitizeRefLineValue(f.JSONPath); jp != "" {
-			jsonPath = jp
-		} else if dc := sanitizeRefLineValue(f.DescribeCmd); dc != "" {
-			describeCmd = dc
+			metadataJSONPath = jp
+		}
+		if f.CrossRealm {
+			if ed := sanitizeRefLineValue(f.ExpiresDate); agentRefDateRE.MatchString(ed) {
+				expiresDate = ed
+			}
 		} else {
-			describeCmd = "persea-terminal agent describe " + handle + " --json"
+			if dc := sanitizeRefLineValue(f.DescribeCmd); dc != "" {
+				describeCmd = dc
+			} else {
+				describeCmd = "persea-terminal agent describe " + handle + " --json"
+			}
 		}
 	}
 
@@ -180,6 +194,9 @@ func formatAgentRefLine(f agentRefLineFields) string {
 		}
 		if handle != "" {
 			add("handle", handle)
+		}
+		if realm != "" {
+			add("realm", realm)
 		}
 		if kind != "" {
 			add("kind", kind)
@@ -202,12 +219,22 @@ func formatAgentRefLine(f agentRefLineFields) string {
 		if includeCWD && cwdVal != "" {
 			add("cwd", cwdVal)
 		}
-		if useJSON && jsonPath != "" {
-			add("json", jsonPath)
-		} else if describeCmd != "" {
-			add("describe", describeCmd)
+		if f.CrossRealm && handle != "" {
+			if useJSON && metadataJSONPath != "" {
+				add("metadata_json", metadataJSONPath)
+				if expiresDate != "" {
+					add("expires", expiresDate)
+				}
+			} else {
+				add("lookup", "source_realm_only")
+			}
 		} else if handle != "" {
-			add("describe", "persea-terminal agent describe "+handle+" --json")
+			if describeCmd != "" {
+				add("describe", describeCmd)
+			}
+			if useJSON && metadataJSONPath != "" {
+				add("metadata_json", metadataJSONPath)
+			}
 		}
 		return strings.Join(parts, " ")
 	}

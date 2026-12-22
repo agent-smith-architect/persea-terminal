@@ -200,6 +200,7 @@ export class AgentsMenu {
   private pastRowsHostEl?: HTMLDivElement;
 
   private editingHandle?: string;
+  private editingRealm?: string;
   private editingForm?: AgentEditFormHandle;
   private editDetailAbort?: AbortController;
   private openPollTimer?: ReturnType<typeof setInterval>;
@@ -433,6 +434,11 @@ export class AgentsMenu {
     this.trigger.hidden = !info.visible;
     if (info.attention) this.trigger.dataset.attention = "true";
     else delete this.trigger.dataset.attention;
+    const countEl = this.trigger.querySelector<HTMLElement>(".persea-tool__count");
+    if (countEl) {
+      countEl.textContent = info.attentionCount > 0 ? String(info.attentionCount) : "";
+      countEl.hidden = info.attentionCount === 0;
+    }
     const label = info.total === 0
       ? "Agents"
       : info.attentionCount > 0
@@ -602,7 +608,7 @@ export class AgentsMenu {
       });
       this.pastAgentsFetchedAtMs = Date.now();
       if (this.editingForm && this.editingHandle) {
-        this.editingForm.updateParentOptions(this.buildParentOptions(this.editingHandle));
+        this.editingForm.updateParentOptions(this.buildParentOptions(this.editingHandle, this.editingRealm));
         const serverRec = this.pastAgents.find((r) => r.handle === this.editingHandle);
         if (serverRec) this.editingForm.noteExternalRevision(serverRec.revision);
       }
@@ -641,12 +647,47 @@ export class AgentsMenu {
     this.element.remove();
   }
 
-  private buildParentOptions(excludeHandle: string): readonly AgentParentOption[] {
-    const seen = new Set<string>([excludeHandle]);
+  private collectDescendants(rootHandle: string): Set<string> {
+    const childrenByParent = new Map<string, string[]>();
+    const addEdge = (child: string, parent: string | undefined): void => {
+      if (!parent || child === parent) return;
+      const list = childrenByParent.get(parent) ?? [];
+      list.push(child);
+      childrenByParent.set(parent, list);
+    };
+    for (const session of this.options.getSessions()) {
+      const occ = session.agent;
+      if (!occ?.handle) continue;
+      const patched = this.patchedRecords.get(occ.handle);
+      addEdge(occ.handle, (patched?.lineage ?? occ.lineage)?.parentHandle);
+    }
+    for (const rec of this.pastAgents) {
+      const eff = this.patchedRecords.get(rec.handle) ?? rec;
+      addEdge(eff.handle, eff.lineage?.parentHandle);
+    }
+    for (const rec of this.patchedRecords.values()) {
+      addEdge(rec.handle, rec.lineage?.parentHandle);
+    }
+    const excluded = new Set<string>([rootHandle]);
+    const queue = [rootHandle];
+    while (queue.length > 0) {
+      const cur = queue.shift()!;
+      for (const ch of childrenByParent.get(cur) ?? []) {
+        if (excluded.has(ch)) continue;
+        excluded.add(ch);
+        queue.push(ch);
+      }
+    }
+    return excluded;
+  }
+
+  private buildParentOptions(excludeHandle: string, targetRealm?: string): readonly AgentParentOption[] {
+    const seen = this.collectDescendants(excludeHandle);
     const options: AgentParentOption[] = [];
     for (const session of this.options.getSessions()) {
       const occ = session.agent;
       if (!occ?.handle || seen.has(occ.handle)) continue;
+      if (targetRealm && session.realm !== targetRealm) continue;
       seen.add(occ.handle);
       const patched = this.patchedRecords.get(occ.handle);
       const provider = agentProviderDescriptor(occ.kind);
@@ -665,6 +706,7 @@ export class AgentsMenu {
     }
     for (const rec of this.pastAgents) {
       if (seen.has(rec.handle)) continue;
+      if (targetRealm && rec.realm !== targetRealm) continue;
       seen.add(rec.handle);
       const label = agentDisplayTitle({
         alias: rec.alias,
@@ -729,6 +771,7 @@ export class AgentsMenu {
     this.editDetailAbort?.abort();
     this.editDetailAbort = undefined;
     this.editingHandle = undefined;
+    this.editingRealm = undefined;
     this.editingForm = undefined;
     if (this.openState) this.render();
     if (restoreFocus && this.openState) {
@@ -775,23 +818,25 @@ export class AgentsMenu {
       ...(initialLineage?.parentHandle ? { initialParentHandle: initialLineage.parentHandle } : {}),
       ...(initialLineage?.parentAgentId ? { initialParentAgentId: initialLineage.parentAgentId } : {}),
       ...(initialLineage?.kind ? { initialLineageKind: initialLineage.kind } : {}),
+      ...(patched?.lineage?.hasAutoParent ? { hasAutoParent: true } : {}),
       initialRevision: patched?.revision ?? String(occ.revision ?? 1),
       aliasPlaceholder: occ.title || `${provider.label} agent`,
-      parentOptions: this.buildParentOptions(handle),
+      parentOptions: this.buildParentOptions(handle, session.realm),
       loadingDetail: !hasFullDetail,
       ...(restoredDraft ? { restoredDraft } : {}),
       onDraftChange: (draft) => {
         if (draft) this.editDrafts.set(handle, draft);
         else this.editDrafts.delete(handle);
       },
-      onCopyRef: () => this.findRowHandleByAgentHandle(handle)?.triggerCopyRef(),
-      onCopyJSON: () => this.findRowHandleByAgentHandle(handle)?.triggerCopyJSON(),
+      onCopyRef: () => this.findRowHandleByAgentHandle(handle)?.triggerCopyRef() ?? false,
+      onCopyJSON: () => this.findRowHandleByAgentHandle(handle)?.triggerCopyJSON() ?? false,
       onSaved: (record) => {
         this.editDrafts.delete(handle);
         this.editingForm?.element.remove();
         this.editingForm?.dispose();
         this.editingForm = undefined;
         this.editingHandle = undefined;
+        this.editingRealm = undefined;
         this.applyPatchedRecord(record, true);
         this.findRowHandleByAgentHandle(handle)?.flashEditSaved();
         this.announce("Saved");
@@ -804,11 +849,12 @@ export class AgentsMenu {
     });
 
     this.editingHandle = handle;
+    this.editingRealm = session.realm;
     this.editingForm = formHandle;
     this.render();
     formHandle.focusPrimary(!restoredDraft);
 
-    this.hydrateEditorDetail(handle, formHandle);
+    this.hydrateEditorDetail(handle, session.realm, formHandle);
   }
 
   private openEditorForPast(record: AgentRegistryRecord): void {
@@ -838,23 +884,25 @@ export class AgentsMenu {
       ...(eff.lineage?.parentHandle ? { initialParentHandle: eff.lineage.parentHandle } : {}),
       ...(eff.lineage?.parentAgentId ? { initialParentAgentId: eff.lineage.parentAgentId } : {}),
       ...(eff.lineage?.kind ? { initialLineageKind: eff.lineage.kind } : {}),
+      ...(eff.lineage?.hasAutoParent ? { hasAutoParent: true } : {}),
       initialRevision: eff.revision,
       aliasPlaceholder: eff.title || `${eff.provider.label} agent`,
-      parentOptions: this.buildParentOptions(handle),
+      parentOptions: this.buildParentOptions(handle, eff.realm),
       loadingDetail: false,
       ...(restoredDraft ? { restoredDraft } : {}),
       onDraftChange: (draft) => {
         if (draft) this.editDrafts.set(handle, draft);
         else this.editDrafts.delete(handle);
       },
-      onCopyRef: () => this.findRowHandleByAgentHandle(handle)?.triggerCopyRef(),
-      onCopyJSON: () => this.findRowHandleByAgentHandle(handle)?.triggerCopyJSON(),
+      onCopyRef: () => this.findRowHandleByAgentHandle(handle)?.triggerCopyRef() ?? false,
+      onCopyJSON: () => this.findRowHandleByAgentHandle(handle)?.triggerCopyJSON() ?? false,
       onSaved: (saved) => {
         this.editDrafts.delete(handle);
         this.editingForm?.element.remove();
         this.editingForm?.dispose();
         this.editingForm = undefined;
         this.editingHandle = undefined;
+        this.editingRealm = undefined;
         this.applyPatchedRecord(saved, true);
         this.findRowHandleByAgentHandle(handle)?.flashEditSaved();
         this.announce("Saved");
@@ -867,14 +915,15 @@ export class AgentsMenu {
     });
 
     this.editingHandle = handle;
+    this.editingRealm = eff.realm;
     this.editingForm = formHandle;
     this.render();
     formHandle.focusPrimary(!restoredDraft);
 
-    this.hydrateEditorDetail(handle, formHandle);
+    this.hydrateEditorDetail(handle, eff.realm, formHandle);
   }
 
-  private hydrateEditorDetail(handle: string, formHandle: AgentEditFormHandle): void {
+  private hydrateEditorDetail(handle: string, realm: string | undefined, formHandle: AgentEditFormHandle): void {
     this.editDetailAbort?.abort();
     const controller = new AbortController();
     this.editDetailAbort = controller;
@@ -882,7 +931,7 @@ export class AgentsMenu {
       if (this.disposed || controller.signal.aborted || this.editingForm !== formHandle) return;
       if (detail) {
         formHandle.hydrateDetail(detail, false);
-        formHandle.updateParentOptions(this.buildParentOptions(handle));
+        formHandle.updateParentOptions(this.buildParentOptions(handle, detail.realm || realm));
       } else {
         formHandle.hydrateDetail(undefined, true);
       }

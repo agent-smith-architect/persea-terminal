@@ -153,9 +153,32 @@ function makeWorkspace(id: string, name: string, sessions: string[]): WorkspaceR
   const nowMs = 1_700_000_000_000;
   const nowSec = Math.floor(nowMs / 1000);
   assertEqual(compactRelativeAge(nowSec - 10, nowMs), "now");
+  assertEqual(compactRelativeAge(nowSec - 50, nowMs), "now", "45-59s must stay now, never 0m");
+  assertEqual(compactRelativeAge(nowSec - 60, nowMs), "1m");
   assertEqual(compactRelativeAge(nowSec - 180, nowMs), "3m");
   assertEqual(compactRelativeAge(nowSec - 7200, nowMs), "2h");
   assertEqual(compactRelativeAge(nowSec - 200_000, nowMs), "2d");
+}
+
+// 5. Attention-first ordering within workspace groups, then leafOrder for peers.
+{
+  const items: AgentGroupableItem[] = [
+    { session: makeSession("p1", { outputActivity: 500 }), tone: "working" },
+    { session: makeSession("p2", { outputActivity: 400 }), tone: "idle" },
+    { session: makeSession("p3", { outputActivity: 300 }), tone: "attention" },
+  ];
+  const groups = groupAgentsByWorkspace(items, {
+    current: {
+      id: "ws-att",
+      name: "Work",
+      scratch: false,
+      liveScopes: new Set(["scope:p1", "scope:p2", "scope:p3"]),
+      leafOrder: ["scope:p1", "scope:p2", "scope:p3"],
+    },
+    saved: [],
+    savedIdsForSession: () => [],
+  });
+  assertEqual(groups[0]!.items.map((i) => i.session.name), ["p3", "p1", "p2"]);
 }
 
 console.log("agent_groups.test.ts PASS");

@@ -755,23 +755,24 @@ class CellView implements WorkspaceCell {
       const shortTime = formatShortTime(frame.capturedAt);
       const fullTime = formatFullTime(frame.capturedAt);
       const baseMeta = fullTime ? `Captured ${fullTime}` : "Snapshot captured";
+      const snapLabel = shortTime ? `Snapshot ${shortTime}` : "Snapshot";
       if (waking) {
         this.sleepTimeEl.textContent = "Waking\u2026";
         this.sleepMetaSr.textContent = `${baseMeta} \u00b7 Waking\u2026`;
         this.sleepMeta.title = `${baseMeta} \u00b7 Reconnecting pane\u2026`;
         this.sleepMeta.dataset.wsSleepError = "false";
       } else if (loading) {
-        this.sleepTimeEl.textContent = shortTime || "\u2026";
+        this.sleepTimeEl.textContent = shortTime ? snapLabel : "Snapshot\u2026";
         this.sleepMetaSr.textContent = `${baseMeta} \u00b7 Refreshing\u2026`;
         this.sleepMeta.title = `${baseMeta} \u00b7 Refreshing snapshot\u2026`;
         this.sleepMeta.dataset.wsSleepError = "false";
       } else if (state.error) {
-        this.sleepTimeEl.textContent = shortTime ? `\u26a0 ${shortTime}` : "\u26a0";
+        this.sleepTimeEl.textContent = shortTime ? `\u26a0 ${snapLabel}` : "\u26a0 Snapshot";
         this.sleepMetaSr.textContent = `${baseMeta} \u00b7 ${state.error}`;
         this.sleepMeta.title = `${baseMeta} \u00b7 ${state.error}`;
         this.sleepMeta.dataset.wsSleepError = "true";
       } else {
-        this.sleepTimeEl.textContent = shortTime || "\u2014";
+        this.sleepTimeEl.textContent = snapLabel;
         this.sleepMetaSr.textContent = baseMeta;
         this.sleepMeta.title = baseMeta;
         this.sleepMeta.dataset.wsSleepError = "false";

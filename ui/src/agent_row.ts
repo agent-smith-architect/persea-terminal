@@ -69,8 +69,8 @@ export type AgentRowHandle = Readonly<{
   update: (model: AgentRowModel) => void;
   setKeyboardActive: (active: boolean) => void;
   triggerInsertRef: () => void;
-  triggerCopyRef: () => void;
-  triggerCopyJSON: () => void;
+  triggerCopyRef: () => Promise<boolean>;
+  triggerCopyJSON: () => Promise<boolean>;
   triggerEdit: () => void;
   flashEditSaved: () => void;
   flashChanged: () => void;
@@ -313,14 +313,14 @@ export function createAgentRow(
       return;
     }
     const handle = capturedSession.agent?.handle;
-    const fallbackText = formatAgentHandoffBlock(capturedSession, model.workspaceNames);
+    const destRealm = capturedTarget?.realm ?? callbacks.getDestinationRealm?.() ?? capturedSession.realm;
+    const crossRealm = destRealm !== capturedSession.realm;
+    const fallbackText = formatAgentHandoffBlock(capturedSession, model.workspaceNames, { crossRealm, omitCwd: crossRealm });
     if (!handle) {
       const ok = callbacks.onInsertRef(fallbackText, capturedSession, expectedScope);
       flashButton(insertBtn, "insert", ok ? "ok" : "err", ok ? "Inserted reference into Composer" : (model.insertDisabledTitle ?? "Could not insert reference"));
       return;
     }
-    const destRealm = capturedTarget?.realm ?? callbacks.getDestinationRealm?.() ?? capturedSession.realm;
-    const crossRealm = destRealm !== capturedSession.realm;
     let allowCrossRealm = false;
     if (crossRealm) {
       if (!capturedTarget?.source) {
@@ -374,13 +374,13 @@ export function createAgentRow(
     });
   };
 
-  const triggerCopyRef = (): void => {
-    if (copyBusy) return;
+  const triggerCopyRef = (): Promise<boolean> => {
+    if (copyBusy) return Promise.resolve(false);
     copyBusy = true;
     const pendingTimer = setTimeout(() => setFeedbackIcon(copyBtn, "copy", "pending", doc), 150);
     const fallbackText = formatAgentHandoffBlock(model.session, model.workspaceNames);
     // Copy ref stages within the agent's own realm (never cross-realm).
-    void copyAgentRefWithMaterialization({
+    return copyAgentRefWithMaterialization({
       handle: model.session.agent?.handle,
       fallbackText,
       mode: "ref",
@@ -388,20 +388,22 @@ export function createAgentRow(
       clearTimeout(pendingTimer);
       copyBusy = false;
       flashButton(copyBtn, "copy", outcome.state, outcome.message);
+      return outcome.state !== "err";
     });
   };
 
-  const triggerCopyJSON = (): void => {
-    if (copyBusy) return;
+  const triggerCopyJSON = (): Promise<boolean> => {
+    if (copyBusy) return Promise.resolve(false);
     copyBusy = true;
     const fallbackText = buildAgentDescriptorJSON(model.session, model.workspaceNames);
-    void copyAgentRefWithMaterialization({
+    return copyAgentRefWithMaterialization({
       handle: model.session.agent?.handle,
       fallbackText,
       mode: "json",
     }).then((outcome) => {
       copyBusy = false;
       flashButton(copyBtn, "copy", outcome.state, outcome.message);
+      return outcome.state !== "err";
     });
   };
 
@@ -704,8 +706,8 @@ export type PastAgentRowHandle = Readonly<{
   update: (model: PastAgentRowModel) => void;
   setKeyboardActive: (active: boolean) => void;
   triggerInsertRef: () => void;
-  triggerCopyRef: () => void;
-  triggerCopyJSON: () => void;
+  triggerCopyRef: () => Promise<boolean>;
+  triggerCopyJSON: () => Promise<boolean>;
   triggerEdit: () => void;
   flashEditSaved: () => void;
   dispose: () => void;
@@ -823,7 +825,6 @@ export function createPastAgentRow(
   const triggerInsertRef = (): void => {
     if (insertBusy) return;
     const record = model.record;
-    const fallbackText = formatRecordFallbackRefText(record);
     if (!callbacks.onInsertRef || !model.canInsertRef) {
       flash(insertBtn, "insert", "err", model.insertDisabledTitle ?? "Focus a live pane to insert");
       return;
@@ -836,6 +837,7 @@ export function createPastAgentRow(
     }
     const destRealm = capturedTarget?.realm ?? callbacks.getDestinationRealm?.() ?? record.realm;
     const crossRealm = destRealm !== record.realm;
+    const fallbackText = formatRecordFallbackRefText(record, { crossRealm });
     let allowCrossRealm = false;
     if (crossRealm) {
       if (!capturedTarget?.source) {
@@ -884,13 +886,13 @@ export function createPastAgentRow(
     });
   };
 
-  const triggerCopyRef = (): void => {
-    if (copyBusy) return;
+  const triggerCopyRef = (): Promise<boolean> => {
+    if (copyBusy) return Promise.resolve(false);
     const record = model.record;
     const fallbackText = formatRecordFallbackRefText(record);
     copyBusy = true;
     const pendingTimer = setTimeout(() => setFeedbackIcon(copyBtn, "copy", "pending", doc), 150);
-    void copyAgentRefWithMaterialization({
+    return copyAgentRefWithMaterialization({
       handle: record.handle,
       fallbackText,
       mode: "ref",
@@ -898,20 +900,22 @@ export function createPastAgentRow(
       clearTimeout(pendingTimer);
       copyBusy = false;
       flash(copyBtn, "copy", outcome.state, outcome.message);
+      return outcome.state !== "err";
     });
   };
 
-  const triggerCopyJSON = (): void => {
-    if (copyBusy) return;
+  const triggerCopyJSON = (): Promise<boolean> => {
+    if (copyBusy) return Promise.resolve(false);
     const record = model.record;
     copyBusy = true;
-    void copyAgentRefWithMaterialization({
+    return copyAgentRefWithMaterialization({
       handle: record.handle,
       fallbackText: buildAgentRecordDescriptorJSON(record),
       mode: "json",
     }).then((outcome) => {
       copyBusy = false;
       flash(copyBtn, "copy", outcome.state, outcome.message);
+      return outcome.state !== "err";
     });
   };
 

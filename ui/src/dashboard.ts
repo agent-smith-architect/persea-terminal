@@ -44,6 +44,7 @@ import {
 import type { AgentInsertTarget } from "./agent_row";
 import {
   createAgentEditForm,
+  type AgentEditDraft,
   type AgentParentOption,
 } from "./agent_edit_form";
 import {
@@ -648,7 +649,7 @@ type AgentGroupView = Readonly<{
 type UnifiedAgentEntry = Readonly<{
   key: string;
   handle?: string;
-  status: "live" | "past";
+  status: "live" | "past" | "unknown";
   providerKind: string;
   providerLabel: string;
   monogram: string;
@@ -686,6 +687,7 @@ export type DashboardHost =
       activeWorkspaceName: () => string | undefined;
       activeWorkspaceSaveLabel: () => string | undefined;
       activeSessionScopes: () => ReadonlySet<string>;
+      activeSessionLeafOrder?: () => readonly string[];
       canAddSessionPane: (session: DashboardSession) => boolean;
       onClose: () => void;
       onOpenWorkspace: (record: WorkspaceRecord) => Promise<WorkspaceSwitchOutcome>;
@@ -767,6 +769,7 @@ export class Dashboard {
   private agentLineageStandaloneCount = 0;
   private agentLineageLoaded = false;
   private agentLineageLoading = false;
+  private agentLineageError = "";
   private agentLineageSerial = 0;
   private readonly collapsedLineageHandles = readCollapsedLineageHandles();
   private readonly expandedLineageHandles = new Set<string>();
@@ -775,6 +778,7 @@ export class Dashboard {
   private readonly agentDetailsLoading = new Set<string>();
   private readonly expandedAgents = new Set<string>();
   private readonly pendingAgentDeleteConfirm = new Set<string>();
+  private readonly agentEditDrafts = new Map<string, AgentEditDraft>();
   private pendingAgentFocusHandle?: string;
   private agentEditDialog?: HTMLDialogElement;
   private agentEditReturnFocus?: HTMLElement;
@@ -837,7 +841,7 @@ export class Dashboard {
   private readonly onVisibility = (): void => { if (document.visibilityState === "visible") { this.syncScrollbackPreference(); void this.refresh("return"); } };
   private readonly onOnline = (): void => { if (this.refreshFailures > 0 && document.visibilityState === "visible") void this.refresh("retry"); };
   private readonly clipboard: ClipboardPanel;
-  private readonly gate = new RefreshGate(); private readonly status = element("p", "dashboard-status"); private readonly content = element("div", "dashboard-content"); private requestSerial = 0; private periodic?: number; private navigationReloadPending = false;
+  private readonly gate = new RefreshGate(); private readonly status = element("p", "dashboard-status"); private readonly content = element("div", "dashboard-content"); private requestSerial = 0; private periodic?: number; private agentPeriodic?: number; private navigationReloadPending = false;
   private readonly workspacePanel = element("section", "workspace-panel");
   private readonly workspaceAPI: WorkspaceAPI;
   private workspaceRecords: readonly WorkspaceRecord[] = [];
@@ -933,6 +937,7 @@ export class Dashboard {
       this.installPageLifecycle();
     } else {
       void this.loadDefaultPreference();
+      this.startPeriodicRefresh();
       void this.refresh("initial");
     }
   }
@@ -1217,7 +1222,32 @@ export class Dashboard {
       });
     }
     void this.loadDefaultPreference();
-    window.addEventListener("pageshow", this.onPageShow); window.addEventListener("hashchange", this.handleFragmentTransition); document.addEventListener("visibilitychange", this.onVisibility); window.addEventListener("online", this.onOnline); this.periodic = window.setInterval(() => { if (document.visibilityState === "visible") void this.refresh("background"); }, 60_000); void this.refresh("initial");
+    window.addEventListener("pageshow", this.onPageShow); window.addEventListener("hashchange", this.handleFragmentTransition); document.addEventListener("visibilitychange", this.onVisibility); window.addEventListener("online", this.onOnline); this.startPeriodicRefresh(); void this.refresh("initial");
+  }
+  private startPeriodicRefresh(): void {
+    this.stopPeriodicRefresh();
+    if (this.host.kind === "page") {
+      this.periodic = window.setInterval(() => {
+        if (this.destroyed || this.suspended || document.visibilityState !== "visible") return;
+        if (this.agentEditDialog?.open) return;
+        void this.refresh("background");
+      }, 60_000);
+    }
+    this.agentPeriodic = window.setInterval(() => {
+      if (this.destroyed || this.suspended || document.visibilityState !== "visible") return;
+      if (this.agentsPanel.hidden || this.agentEditDialog?.open) return;
+      void this.refresh("background");
+    }, 15_000);
+  }
+  private stopPeriodicRefresh(): void {
+    if (this.periodic !== undefined) {
+      window.clearInterval(this.periodic);
+      this.periodic = undefined;
+    }
+    if (this.agentPeriodic !== undefined) {
+      window.clearInterval(this.agentPeriodic);
+      this.agentPeriodic = undefined;
+    }
   }
   private maybeRedirectStartWorkspace(): void {
     if (this.host.kind !== "page" || !this.resumeLaunchPending || this.resumeUserInteracted || this.destroyed) return;
@@ -1251,6 +1281,7 @@ export class Dashboard {
   suspend(): void {
     if (this.destroyed || this.suspended) return;
     this.suspended = true;
+    this.stopPeriodicRefresh();
     window.clearTimeout(this.refreshRetry);
     this.refreshRetry = undefined;
     for (const control of this.previewVisibilityControls) control.suspend();
@@ -1259,6 +1290,7 @@ export class Dashboard {
   resume(): void {
     if (this.destroyed) return;
     this.suspended = false;
+    this.startPeriodicRefresh();
     this.syncScrollbackPreference();
     this.syncOverlayContext();
     for (const control of this.previewVisibilityControls) control.resume();
@@ -2068,7 +2100,7 @@ export class Dashboard {
   destroy(): void {
     this.destroyed = true; this.suspended = true; this.requestSerial += 1; this.workspaceSerial += 1; this.agentRegistrySerial += 1;
     window.removeEventListener("pageshow", this.onPageShow); document.removeEventListener("visibilitychange", this.onVisibility); window.removeEventListener("online", this.onOnline); window.removeEventListener("hashchange", this.handleFragmentTransition);
-    if (this.periodic !== undefined) window.clearInterval(this.periodic);
+    this.stopPeriodicRefresh();
     window.clearTimeout(this.refreshRetry);
     if (this.statusTransientTimer !== undefined) { clearTimeout(this.statusTransientTimer); this.statusTransientTimer = undefined; }
     for (const timer of this.agentRefTimers.values()) clearTimeout(timer);
@@ -2097,12 +2129,13 @@ export class Dashboard {
     const automatic = reason === "background" || reason === "return" || reason === "retry";
     if (automatic && (this.refreshPending || !this.gate.permitsBackgroundRefresh())) return;
     if (reason === "return") { this.readDeviceHints(); preserveFocus(() => this.renderLanding()); }
+    const minAutoIntervalMs = !this.agentsPanel.hidden ? 14_000 : 55_000;
+    if (automatic && this.refreshFailures === 0 && this.lastUpdated && Date.now() - this.lastUpdated < minAutoIntervalMs) return;
     if (this.host.kind !== "overlay" || reason === "initial" || reason === "manual") {
       void this.favorites.load(reason === "manual").then(() => {
         try { if (!this.destroyed) void this.favorites.migrateDevicePins(window.localStorage); } catch { /* device migration is optional */ }
       });
     }
-    if (automatic && this.refreshFailures === 0 && this.lastUpdated && Date.now() - this.lastUpdated < 55_000) return;
     window.clearTimeout(this.refreshRetry); this.refreshRetry = undefined;
     const serial = ++this.requestSerial;
     this.refreshPending = true;
@@ -2111,7 +2144,9 @@ export class Dashboard {
     try {
       let inventory: DashboardInventory;
       if (this.host.kind === "overlay") {
-        inventory = await this.host.readInventory(reason === "manual" || reason === "mutation");
+        inventory = await this.host.readInventory(
+          reason === "manual" || reason === "mutation" || (reason === "background" && !this.agentsPanel.hidden),
+        );
       } else {
         const response = await this.fetcher("/api/inventory", { cache: "no-store", credentials: "same-origin" });
         if (!response.ok) throw new Error(`Session refresh failed (${response.status}).`);
@@ -4884,6 +4919,7 @@ export class Dashboard {
     if (this.agentLineageLoading && !force) return;
     const serial = ++this.agentLineageSerial;
     this.agentLineageLoading = true;
+    this.agentLineageError = "";
     try {
       const resp = await fetchAgentSessions({ lineage: true, status: "all", limit: 500 }, this.fetcher);
       if (serial !== this.agentLineageSerial || this.destroyed) return;
@@ -4900,11 +4936,15 @@ export class Dashboard {
         }
       }
       this.agentLineageLoaded = true;
+      this.agentLineageError = "";
+      this.agentLineageLoading = false;
       if (!this.agentsPanel.hidden && this.agentViewMode === "lineage") {
         this.renderAgentsSection();
       }
     } catch {
       if (serial !== this.agentLineageSerial || this.destroyed) return;
+      this.agentLineageLoading = false;
+      this.agentLineageError = "Lineage could not be loaded. Check the connection and try again.";
       if (!this.agentsPanel.hidden && this.agentViewMode === "lineage") {
         this.renderAgentsSection();
       }
@@ -4955,8 +4995,8 @@ export class Dashboard {
         const cards = this.agentListContainer.querySelectorAll<HTMLElement>(`.agent-card[data-agent-handle="${CSS.escape(handle)}"]`);
         if (cards.length > 0) {
           const nowMs = Date.now();
-          const { live, past } = this.buildAgentEntries(nowMs);
-          const updatedEntry = [...live, ...past].find((e) => e.handle === handle);
+          const { live, unverified, past } = this.buildAgentEntries(nowMs);
+          const updatedEntry = [...live, ...unverified, ...past].find((e) => e.handle === handle);
           if (updatedEntry) {
             for (const card of cards) {
               const detailsEl = card.querySelector<HTMLElement>(".agent-card__details");
@@ -5032,7 +5072,9 @@ export class Dashboard {
       const loadSerial = ++this.agentLoadMoreSerial;
       const cursor = this.agentRegistryNextCursor;
       try {
-        const resp = await fetchAgentSessions({ status: "past", limit: 50, cursor }, this.fetcher);
+        // Use the same status="all" domain as refreshAgentRegistry so the cursor
+        // paginates cleanly without skipping past records beyond the first 100.
+        const resp = await fetchAgentSessions({ status: "all", limit: 50, cursor }, this.fetcher);
         if (this.destroyed || loadSerial !== this.agentLoadMoreSerial) return;
         for (const rec of resp.items) {
           const cachedDetail = this.agentDetailsCache.get(rec.handle);
@@ -5210,7 +5252,13 @@ export class Dashboard {
     }, ok === "ok" ? 1_400 : 2_400));
   }
 
-  private buildAgentEntries(nowMs: number): Readonly<{ live: UnifiedAgentEntry[]; past: UnifiedAgentEntry[]; totalLiveSubagents: number; totalPast: number }> {
+  private buildAgentEntries(nowMs: number): Readonly<{
+    live: UnifiedAgentEntry[];
+    unverified: UnifiedAgentEntry[];
+    past: UnifiedAgentEntry[];
+    totalLiveSubagents: number;
+    totalPast: number;
+  }> {
     const live: UnifiedAgentEntry[] = [];
     const seenLiveHandles = new Set<string>();
     let totalLiveSubagents = 0;
@@ -5274,6 +5322,7 @@ export class Dashboard {
       }
     }
 
+    const unverified: UnifiedAgentEntry[] = [];
     const past: UnifiedAgentEntry[] = [];
     for (const rawRec of this.agentRegistryRecords.values()) {
       if (seenLiveHandles.has(rawRec.handle)) continue;
@@ -5291,10 +5340,11 @@ export class Dashboard {
         providerKind: rec.provider.kind,
         terminalName: lastTerm?.alias || lastTerm?.name,
       });
-      past.push(Object.freeze({
+      const isUnknown = rec.status === "unknown";
+      const builtEntry: UnifiedAgentEntry = Object.freeze({
         key: rec.handle,
         handle: rec.handle,
-        status: "past" as const,
+        status: isUnknown ? "unknown" as const : "past" as const,
         providerKind: rec.provider.kind,
         providerLabel: rec.provider.label,
         monogram: rec.provider.monogram,
@@ -5309,17 +5359,20 @@ export class Dashboard {
         lastActiveAt: rec.lastActiveAt,
         ...(rec.endedAt !== undefined ? { endedAt: rec.endedAt } : {}),
         revision: rec.revision,
-        tone: "ended" as const,
-        stateLabel: "Ended",
+        tone: isUnknown ? "unknown" as const : "ended" as const,
+        stateLabel: isUnknown ? "Unverified" : "Ended",
         ...(lastTerm ? { terminalName: lastTerm.name, terminalKey: `${lastTerm.realm}/${lastTerm.server}/${lastTerm.name}` } : {}),
         terminalAlive,
         ...(liveTermSession ? { liveSession: liveTermSession } : {}),
         record: rec,
-      }));
+      });
+      if (isUnknown) unverified.push(builtEntry);
+      else past.push(builtEntry);
     }
+    unverified.sort((a, b) => (b.lastActiveAt ?? 0) - (a.lastActiveAt ?? 0));
     past.sort((a, b) => (b.endedAt ?? b.lastActiveAt ?? 0) - (a.endedAt ?? a.lastActiveAt ?? 0));
     const totalPast = Math.max(this.agentRegistryCounts.past, past.length);
-    return { live, past, totalLiveSubagents, totalPast };
+    return { live, unverified, past, totalLiveSubagents, totalPast };
   }
 
   private agentEntryMatchesFilters(entry: UnifiedAgentEntry, queryLower: string, includeSubagents: boolean): boolean {
@@ -5376,17 +5429,18 @@ export class Dashboard {
   private renderAgentsSection(): void {
     this.syncAgentWorkspaceFilterOptions();
     const nowMs = Date.now();
-    const { live: allLive, past: allPast, totalLiveSubagents, totalPast } = this.buildAgentEntries(nowMs);
+    const { live: allLive, unverified: allUnverified, past: allPast, totalLiveSubagents, totalPast } = this.buildAgentEntries(nowMs);
 
     // Handle deep-link target auto-adjustment so the requested agent becomes visible & expanded.
     if (this.pendingAgentFocusHandle) {
       const targetHandle = this.pendingAgentFocusHandle;
       const inLive = allLive.find((e) => e.handle === targetHandle);
+      const inUnverified = allUnverified.find((e) => e.handle === targetHandle);
       const inPastIdx = allPast.findIndex((e) => e.handle === targetHandle);
-      const targetEntry = inLive ?? (inPastIdx >= 0 ? allPast[inPastIdx] : undefined);
+      const targetEntry = inLive ?? inUnverified ?? (inPastIdx >= 0 ? allPast[inPastIdx] : undefined);
       if (targetEntry) {
         if (targetEntry.status === "past" && this.agentStatusFilter === "live") this.agentStatusFilter = "all";
-        if (targetEntry.status === "live" && this.agentStatusFilter === "past") this.agentStatusFilter = "all";
+        if (targetEntry.status !== "past" && this.agentStatusFilter === "past") this.agentStatusFilter = "all";
         if (isSubagentRole(targetEntry.role) && !(this.agentIncludeSubagents ?? this.agentPrefs.showSubagents)) {
           this.agentIncludeSubagents = true;
         }
@@ -5432,13 +5486,16 @@ export class Dashboard {
     const hasFilter = queryLower !== "" || this.agentWorkspaceFilterId !== "" || this.agentTerminalFilter !== "";
 
     if (this.agentViewMode === "lineage") {
-      this.renderAgentLineageSection(allLive, allPast, includeSubagents, queryLower, hasFilter, nowMs);
+      this.renderAgentLineageSection(allLive, [...allUnverified, ...allPast], includeSubagents, queryLower, hasFilter, nowMs);
       return;
     }
 
     const matchedLive = this.agentStatusFilter === "past"
       ? []
       : allLive.filter((e) => this.agentEntryMatchesFilters(e, queryLower, includeSubagents));
+    const matchedUnverified = this.agentStatusFilter === "past"
+      ? []
+      : allUnverified.filter((e) => this.agentEntryMatchesFilters(e, queryLower, includeSubagents));
     const matchedPast = this.agentStatusFilter === "live"
       ? []
       : allPast.filter((e) => this.agentEntryMatchesFilters(e, queryLower, includeSubagents));
@@ -5447,18 +5504,22 @@ export class Dashboard {
     let countLabel = "";
     if (hasFilter) {
       const denom = this.agentStatusFilter === "live"
-        ? allLive.length
+        ? allLive.length + allUnverified.length
         : this.agentStatusFilter === "past"
           ? totalPast
-          : allLive.length + totalPast;
-      const num = matchedLive.length + matchedPast.length;
+          : allLive.length + allUnverified.length + totalPast;
+      const num = matchedLive.length + matchedUnverified.length + matchedPast.length;
       countLabel = `${num} of ${denom}`;
     } else if (this.agentStatusFilter === "live") {
-      countLabel = `${matchedLive.length} live`;
+      countLabel = matchedUnverified.length > 0
+        ? `${matchedLive.length} live · ${matchedUnverified.length} unverified`
+        : `${matchedLive.length} live`;
     } else if (this.agentStatusFilter === "past") {
       countLabel = `${totalPast} past`;
     } else {
-      countLabel = `${matchedLive.length} live · ${totalPast} past`;
+      countLabel = matchedUnverified.length > 0
+        ? `${matchedLive.length} live · ${matchedUnverified.length} unverified · ${totalPast} past`
+        : `${matchedLive.length} live · ${totalPast} past`;
     }
     if (this.agentResultStatus.textContent !== countLabel) assignText(this.agentResultStatus, countLabel);
 
@@ -5490,8 +5551,15 @@ export class Dashboard {
       const activeId = this.host.kind === "overlay" ? this.host.activeWorkspaceId() : undefined;
       const activeName = this.host.kind === "overlay" ? (this.host.activeWorkspaceName() ?? "Current workspace") : undefined;
       const liveScopes = this.host.kind === "overlay" ? this.host.activeSessionScopes() : undefined;
+      const leafOrder = this.host.kind === "overlay" ? this.host.activeSessionLeafOrder?.() : undefined;
       const currentWs: AgentGroupCurrentWorkspace | undefined = this.host.kind === "overlay" && liveScopes && liveScopes.size > 0
-        ? Object.freeze({ id: activeId ?? "scratch", name: activeName ?? "Current workspace", scratch: !activeId, liveScopes })
+        ? Object.freeze({
+          id: activeId ?? "scratch",
+          name: activeName ?? "Current workspace",
+          scratch: !activeId,
+          liveScopes,
+          ...(leafOrder && leafOrder.length > 0 ? { leafOrder } : {}),
+        })
         : undefined;
       let savedSpecs = savedWorkspaceGroupSpecs(this.workspaceRecords, activeId);
       if (this.agentWorkspaceFilterId && this.agentWorkspaceFilterId !== UNASSIGNED_AGENT_GROUP_KEY && this.agentWorkspaceFilterId !== activeId) {
@@ -5575,6 +5643,40 @@ export class Dashboard {
       if (!activeGroupKeys.has(key)) this.agentGroupNodes.delete(key);
     }
 
+    // Unverified group (shown under Live and All so inconclusive inspection never hides active work).
+    if (matchedUnverified.length > 0) {
+      const unvSection = element("section", "realm-card agent-group agent-group--unverified");
+      unvSection.dataset.groupKey = "unverified";
+      const head = element("div", "agent-group__head");
+      const unvCollapseKey = "agents:unverified";
+      const unvCollapsed = effectiveCollapse(
+        this.collapsedGroups.has(unvCollapseKey),
+        queryLower !== "" || Boolean(this.pendingAgentFocusHandle),
+      );
+      const toggle = element("button", "server-collapse agent-group__collapse");
+      toggle.type = "button";
+      toggle.setAttribute("aria-expanded", String(!unvCollapsed));
+      toggle.setAttribute("aria-label", "Toggle unverified agents");
+      assignText(toggle, unvCollapsed ? "▸" : "▾");
+      toggle.addEventListener("click", () => {
+        if (this.collapsedGroups.has(unvCollapseKey)) this.collapsedGroups.delete(unvCollapseKey);
+        else this.collapsedGroups.add(unvCollapseKey);
+        writeCollapsedGroups(window.localStorage, this.collapsedGroups);
+        this.renderAgentsSection();
+      });
+      const titleEl = element("h3", "agent-group__name", "Unverified");
+      const headEnd = element("div", "agent-group__head-end");
+      headEnd.append(element("span", "dashboard-pill agent-group__count", String(matchedUnverified.length)));
+      head.append(toggle, titleEl, headEnd);
+      const body = element("div", "agent-group__body");
+      body.hidden = unvCollapsed;
+      const list = element("div", "agent-group__list");
+      list.replaceChildren(...matchedUnverified.map((entry) => this.createAgentCardElement(entry, [], nowMs)));
+      body.append(list);
+      unvSection.append(head, body);
+      sections.push(unvSection);
+    }
+
     // Collapsible Past group matching live workspace group chrome.
     if (matchedPast.length > 0) {
       const pastSection = element("section", "realm-card agent-group agent-group--past");
@@ -5621,7 +5723,7 @@ export class Dashboard {
     }
 
     // Empty states.
-    const totalShown = matchedLive.length + matchedPast.length;
+    const totalShown = matchedLive.length + matchedUnverified.length + matchedPast.length;
     if (totalShown === 0) {
       const emptyP = element("p", "dashboard-empty__text");
       const children: HTMLElement[] = [emptyP];
@@ -5629,8 +5731,8 @@ export class Dashboard {
         ? (this.agentStatusFilter === "past"
           ? allPast.filter((e) => isSubagentRole(e.role) && this.agentEntryMatchesFilters(e, queryLower, true)).length
           : this.agentStatusFilter === "live"
-            ? allLive.filter((e) => isSubagentRole(e.role) && this.agentEntryMatchesFilters(e, queryLower, true)).length
-            : [...allLive, ...allPast].filter((e) => isSubagentRole(e.role) && this.agentEntryMatchesFilters(e, queryLower, true)).length)
+            ? [...allLive, ...allUnverified].filter((e) => isSubagentRole(e.role) && this.agentEntryMatchesFilters(e, queryLower, true)).length
+            : [...allLive, ...allUnverified, ...allPast].filter((e) => isSubagentRole(e.role) && this.agentEntryMatchesFilters(e, queryLower, true)).length)
         : 0;
       if (hiddenSubCount > 0) {
         assignText(emptyP, `Only sub-agents match (${hiddenSubCount} hidden).`);
@@ -5770,7 +5872,7 @@ export class Dashboard {
         metaParts.push(part);
       }
       if (entry.firstSeenAt) {
-        const part = element("span", "agent-card__meta-part");
+        const part = element("span", "agent-card__meta-part agent-card__meta-first-seen");
         part.append(document.createTextNode("first seen\u00a0"), makeTimeEl(entry.firstSeenAt, formatAgentTime(entry.firstSeenAt, nowMs)));
         metaParts.push(part);
       }
@@ -5790,18 +5892,24 @@ export class Dashboard {
         extraEl.title = `Also in: ${extraWorkspaces.join(", ")}`;
       }
     } else {
-      const endedPart = element("span", "agent-card__meta-part");
-      if (entry.endedAt) {
-        endedPart.append(document.createTextNode("Ended\u00a0"), makeTimeEl(entry.endedAt, formatAgentTime(entry.endedAt, nowMs)));
+      if (entry.status === "unknown") {
+        const stateSpan = element("span", "agent-card__state", "Unverified");
+        stateSpan.dataset.agentTone = "unknown";
+        addMetaPart(stateSpan);
       } else {
-        endedPart.append(document.createTextNode("Ended"));
+        const endedPart = element("span", "agent-card__meta-part");
+        if (entry.endedAt) {
+          endedPart.append(document.createTextNode("Ended\u00a0"), makeTimeEl(entry.endedAt, formatAgentTime(entry.endedAt, nowMs)));
+        } else {
+          endedPart.append(document.createTextNode("Ended"));
+        }
+        metaParts.push(endedPart);
       }
-      metaParts.push(endedPart);
       if (isSubagentRole(entry.role)) {
         addMetaPart(element("span", undefined, agentRoleLabel(entry.role)), "agent-card__meta-role");
       }
       if (entry.firstSeenAt) {
-        const part = element("span", "agent-card__meta-part");
+        const part = element("span", "agent-card__meta-part agent-card__meta-first-seen");
         part.append(document.createTextNode("first seen\u00a0"), makeTimeEl(entry.firstSeenAt, formatAgentTime(entry.firstSeenAt, nowMs)));
         metaParts.push(part);
       }
@@ -5847,11 +5955,14 @@ export class Dashboard {
     meta.append(metaInner);
 
     const actions = element("div", "session-secondary-actions agent-card__actions");
-    const fallbackText = entry.status === "live" && entry.liveSession
-      ? formatAgentHandoffBlock(entry.liveSession, this.workspaceNamesForSession(entry.liveSession))
-      : entry.record
-        ? formatRecordFallbackRefText(entry.record)
-        : `Persea agent · ${entry.providerLabel}`;
+    const buildFallbackText = (crossRealm: boolean): string => (
+      entry.status === "live" && entry.liveSession
+        ? formatAgentHandoffBlock(entry.liveSession, this.workspaceNamesForSession(entry.liveSession), { crossRealm, omitCwd: crossRealm })
+        : entry.record
+          ? formatRecordFallbackRefText(entry.record, { crossRealm })
+          : `Persea agent · ${entry.providerLabel}`
+    );
+    const fallbackText = buildFallbackText(false);
     const sourceRealm = (entry.status === "live" ? entry.liveSession?.realm : undefined) ?? entry.record?.realm ?? entry.liveSession?.realm;
 
     // Order actions as ⓘ · [Insert ref] · Copy ref · Open (matching Sessions).
@@ -5878,63 +5989,13 @@ export class Dashboard {
       iconSlot.append(insertIcon());
       insertBtn.append(iconSlot, element("span", "session-ref-btn__label", "Insert ref"));
       insertBtn.addEventListener("click", () => {
-        if (this.host.kind !== "overlay" || !this.host.onInsertReference || insertBtn.dataset.busy === "true") return;
-        const capturedTarget = this.host.getInsertTarget?.();
-        const expectedScope = capturedTarget?.scope;
-        if (!expectedScope) {
-          this.flashAgentRefButton(insertBtn, "err", "Select an active Control pane");
-          return;
-        }
-        if (!entry.handle) {
-          const ok = this.host.onInsertReference(fallbackText, entry.liveSession, undefined, expectedScope);
-          this.flashAgentRefButton(insertBtn, ok ? "ok" : "err", ok ? "Inserted reference" : "Select an active Control pane");
-          return;
-        }
-        const destRealm = capturedTarget?.realm ?? this.host.activeRealm?.() ?? sourceRealm;
-        const crossRealm = Boolean(destRealm && sourceRealm && destRealm !== sourceRealm);
-        let allowCrossRealm = false;
-        if (crossRealm) {
-          if (!capturedTarget?.source) {
-            const ok = this.host.onInsertReference(fallbackText, entry.liveSession, undefined, expectedScope);
-            this.flashAgentRefButton(insertBtn, ok ? "degraded" : "err", ok ? "Cross-realm file skipped — inserted handle only" : "Select an active Control pane");
-            return;
-          }
-          if (typeof window !== "undefined" && typeof window.confirm === "function") {
-            allowCrossRealm = window.confirm(
-              `Stage agent reference ${entry.handle} from realm "${sourceRealm}" into realm "${destRealm}"? Launch paths are omitted across realms.`,
-            );
-          }
-          if (!allowCrossRealm) {
-            this.announceTransientStatus("Cross-realm staging cancelled");
-            return;
-          }
-        }
-        insertBtn.dataset.busy = "true";
-        insertBtn.setAttribute("aria-disabled", "true");
-        const matOpts = capturedTarget?.source
-          ? { destinationSource: capturedTarget.source, allowCrossRealm, fetcher: this.fetcher }
-          : { fetcher: this.fetcher };
-        void materializeAgentRef(entry.handle, matOpts).then((res) => {
-          delete insertBtn.dataset.busy;
-          insertBtn.removeAttribute("aria-disabled");
-          if (this.host.kind !== "overlay" || !this.host.onInsertReference) return;
-          if (res.ok) {
-            const ok = this.host.onInsertReference(res.text, entry.liveSession, undefined, expectedScope);
-            if (!ok) {
-              this.flashAgentRefButton(insertBtn, "err", "Target pane changed — insertion cancelled");
-              return;
-            }
-            this.flashAgentRefButton(
-              insertBtn,
-              res.fileStaged ? "ok" : "degraded",
-              res.fileStaged ? `Inserted ref ${entry.handle}` : "Ref file unavailable — inserted handle only",
-            );
-          } else if (res.kind === "not_found" || res.kind === "forbidden" || res.kind === "cross_realm_confirmation_required") {
-            this.flashAgentRefButton(insertBtn, "err", res.message);
-          } else {
-            const ok = this.host.onInsertReference(fallbackText, entry.liveSession, undefined, expectedScope);
-            this.flashAgentRefButton(insertBtn, ok ? "degraded" : "err", ok ? "Ref file unavailable — inserted handle only" : "Target pane changed — insertion cancelled");
-          }
+        this.insertAgentReference({
+          handle: entry.handle,
+          sourceRealm,
+          fallbackText: buildFallbackText,
+          liveSession: entry.liveSession,
+          btn: insertBtn,
+          mode: "card",
         });
       });
       actions.append(insertBtn);
@@ -5968,7 +6029,7 @@ export class Dashboard {
     if (entry.status === "live" && entry.liveSession?.unified) {
       this.renderUnifiedPrimary(entry.liveSession, entry.liveSession.unified, openSlot, actionStatus, () => entry.liveSession!);
       openSlot.querySelector<HTMLElement>("a, button")?.setAttribute("data-focus-slot", "open");
-    } else if (entry.status === "past" && entry.terminalAlive && entry.liveSession?.unified && (entry.liveSession.unified.state === "open" || entry.liveSession.unified.state === "adoptable")) {
+    } else if (entry.status !== "live" && entry.terminalAlive && entry.liveSession?.unified && (entry.liveSession.unified.state === "open" || entry.liveSession.unified.state === "adoptable")) {
       const termBtn = element("button", "action session-open-action agent-card__open-terminal");
       termBtn.type = "button";
       termBtn.dataset.focusSlot = "open";
@@ -6318,7 +6379,9 @@ export class Dashboard {
 
     const countLabel = this.agentLineageLoading && !this.agentLineageLoaded
       ? "Loading lineage\u2026"
-      : `${forest.treeCount} ${forest.treeCount === 1 ? "chain" : "chains"} \u00b7 ${forest.chainRecordCount} agents`;
+      : this.agentLineageError && forest.nodes.length === 0
+        ? "Lineage unavailable"
+        : `${forest.treeCount} ${forest.treeCount === 1 ? "chain" : "chains"} \u00b7 ${forest.chainRecordCount} agents`;
     if (this.agentResultStatus.textContent !== countLabel) assignText(this.agentResultStatus, countLabel);
     this.agentEmptyState.hidden = true;
 
@@ -6329,6 +6392,8 @@ export class Dashboard {
       {
         standaloneCount: this.agentLineageStandaloneCount,
         hasFilter,
+        loading: this.agentLineageLoading && !this.agentLineageLoaded,
+        ...(this.agentLineageError ? { error: this.agentLineageError } : {}),
         nowMs,
         canInsertRef,
         doc: document,
@@ -6351,22 +6416,13 @@ export class Dashboard {
         },
         ...(this.host.kind === "overlay" && this.host.onInsertReference ? {
           onInsertRef: (rec, btn) => {
-            if (this.host.kind !== "overlay" || !this.host.onInsertReference) return;
-            const target = this.host.getInsertTarget?.();
-            if (!target?.scope) {
-              this.announceTransientStatus("Select an active Control pane");
-              return;
-            }
-            btn.dataset.feedback = "pending";
-            void materializeAgentRef(rec.handle, {
-              ...(target.source ? { destinationSource: target.source } : {}),
-              fetcher: this.fetcher,
-            }).then((res) => {
-              delete btn.dataset.feedback;
-              if (this.host.kind !== "overlay" || !this.host.onInsertReference) return;
-              const text = res.ok ? res.text : formatRecordFallbackRefText(rec);
-              const ok = this.host.onInsertReference(text, undefined, undefined, target.scope);
-              this.announceTransientStatus(ok ? `Inserted ref ${rec.handle}` : "Target pane changed — insertion cancelled");
+            this.insertAgentReference({
+              handle: rec.handle,
+              sourceRealm: rec.realm,
+              fallbackText: (crossRealm) => formatRecordFallbackRefText(rec, { crossRealm }),
+              liveSession: entryByHandle.get(rec.handle)?.liveSession,
+              btn,
+              mode: "icon",
             });
           },
         } : {}),
@@ -6387,7 +6443,7 @@ export class Dashboard {
           const entry = entryByHandle.get(rec.handle) ?? Object.freeze({
             key: rec.handle,
             handle: rec.handle,
-            status: rec.status === "live" ? "live" as const : "past" as const,
+            status: rec.status === "live" ? "live" as const : rec.status === "unknown" ? "unknown" as const : "past" as const,
             providerKind: rec.provider.kind,
             providerLabel: rec.provider.label,
             monogram: rec.provider.monogram,
@@ -6401,8 +6457,8 @@ export class Dashboard {
             lastActiveAt: rec.lastActiveAt,
             ...(rec.endedAt !== undefined ? { endedAt: rec.endedAt } : {}),
             revision: rec.revision,
-            tone: rec.status === "live" ? "working" as const : "ended" as const,
-            stateLabel: rec.status === "live" ? "Live" : "Ended",
+            tone: rec.status === "live" ? "working" as const : rec.status === "unknown" ? "unknown" as const : "ended" as const,
+            stateLabel: rec.status === "live" ? "Live" : rec.status === "unknown" ? "Unverified" : "Ended",
             terminalAlive: Boolean(rec.terminals[0]?.alive),
             record: rec,
           });
@@ -6412,6 +6468,11 @@ export class Dashboard {
           this.agentViewMode = "list";
           writeAgentViewPref("list");
           this.syncAgentUrlHash();
+          this.renderAgentsSection();
+        },
+        onRetry: () => {
+          this.agentLineageError = "";
+          void this.refreshAgentLineage(true);
           this.renderAgentsSection();
         },
         onAnnounce: (msg) => this.announceTransientStatus(msg),
@@ -6428,22 +6489,137 @@ export class Dashboard {
     }
   }
 
-  private buildDashboardParentOptions(excludeHandle: string): readonly AgentParentOption[] {
-    const seen = new Set<string>([excludeHandle]);
+  private insertAgentReference(opts: Readonly<{
+    handle: string | undefined;
+    sourceRealm: string | undefined;
+    fallbackText: (crossRealm: boolean) => string;
+    liveSession: DashboardSession | undefined;
+    btn: HTMLButtonElement;
+    mode: "card" | "icon";
+  }>): void {
+    const { handle, sourceRealm, fallbackText, liveSession, btn, mode } = opts;
+    if (this.host.kind !== "overlay" || !this.host.onInsertReference || btn.dataset.busy === "true") return;
+    const report = (state: "ok" | "degraded" | "err", message: string): void => {
+      if (mode === "card") {
+        this.flashAgentRefButton(btn, state, message);
+        return;
+      }
+      btn.dataset.feedback = state;
+      this.announceTransientStatus(message);
+      setTimeout(() => { delete btn.dataset.feedback; }, state === "ok" ? 1_400 : 2_400);
+    };
+    const capturedTarget = this.host.getInsertTarget?.();
+    const expectedScope = capturedTarget?.scope;
+    if (!expectedScope) {
+      report("err", "Select an active Control pane");
+      return;
+    }
+    const destRealm = capturedTarget?.realm ?? this.host.activeRealm?.() ?? sourceRealm;
+    const crossRealm = Boolean(destRealm && sourceRealm && destRealm !== sourceRealm);
+    const resolvedFallback = fallbackText(crossRealm);
+    if (!handle) {
+      const ok = this.host.onInsertReference(resolvedFallback, liveSession, undefined, expectedScope);
+      report(ok ? "ok" : "err", ok ? "Inserted reference" : "Select an active Control pane");
+      return;
+    }
+    let allowCrossRealm = false;
+    if (crossRealm) {
+      if (!capturedTarget?.source) {
+        const ok = this.host.onInsertReference(resolvedFallback, liveSession, undefined, expectedScope);
+        report(ok ? "degraded" : "err", ok ? "Cross-realm file skipped — inserted handle only" : "Select an active Control pane");
+        return;
+      }
+      if (typeof window !== "undefined" && typeof window.confirm === "function") {
+        allowCrossRealm = window.confirm(
+          `Stage agent reference ${handle} from realm "${sourceRealm}" into realm "${destRealm}"? Launch paths are omitted across realms.`,
+        );
+      }
+      if (!allowCrossRealm) {
+        this.announceTransientStatus("Cross-realm staging cancelled");
+        return;
+      }
+    }
+    btn.dataset.busy = "true";
+    if (mode === "icon") btn.dataset.feedback = "pending";
+    btn.setAttribute("aria-disabled", "true");
+    const matOpts = capturedTarget?.source
+      ? { destinationSource: capturedTarget.source, allowCrossRealm, fetcher: this.fetcher }
+      : { fetcher: this.fetcher };
+    void materializeAgentRef(handle, matOpts).then((res) => {
+      delete btn.dataset.busy;
+      if (mode === "icon" && btn.dataset.feedback === "pending") delete btn.dataset.feedback;
+      btn.removeAttribute("aria-disabled");
+      if (this.host.kind !== "overlay" || !this.host.onInsertReference) return;
+      if (res.ok) {
+        const ok = this.host.onInsertReference(res.text, liveSession, undefined, expectedScope);
+        if (!ok) {
+          report("err", "Target pane changed — insertion cancelled");
+          return;
+        }
+        report(
+          res.fileStaged ? "ok" : "degraded",
+          res.fileStaged ? `Inserted ref ${handle}` : "Ref file unavailable — inserted handle only",
+        );
+      } else if (res.kind === "not_found" || res.kind === "forbidden" || res.kind === "cross_realm_confirmation_required") {
+        report("err", res.message);
+      } else {
+        const ok = this.host.onInsertReference(resolvedFallback, liveSession, undefined, expectedScope);
+        report(ok ? "degraded" : "err", ok ? "Ref file unavailable — inserted handle only" : "Target pane changed — insertion cancelled");
+      }
+    });
+  }
+
+  private collectDashboardDescendants(rootHandle: string): Set<string> {
+    const childrenByParent = new Map<string, string[]>();
+    const addEdge = (child: string, parent: string | undefined): void => {
+      if (!parent || child === parent) return;
+      const list = childrenByParent.get(parent) ?? [];
+      list.push(child);
+      childrenByParent.set(parent, list);
+    };
+    for (const rec of this.agentRegistryRecords.values()) addEdge(rec.handle, rec.lineage?.parentHandle);
+    for (const rec of this.agentLineageRecords) addEdge(rec.handle, rec.lineage?.parentHandle);
+    for (const realm of this.inventory?.realms ?? []) {
+      for (const srv of realm.servers) {
+        for (const sess of srv.sessions) {
+          if (sess.agent?.handle) addEdge(sess.agent.handle, sess.agent.lineage?.parentHandle);
+        }
+      }
+    }
+    const excluded = new Set<string>([rootHandle]);
+    const queue = [rootHandle];
+    while (queue.length > 0) {
+      const cur = queue.shift()!;
+      for (const ch of childrenByParent.get(cur) ?? []) {
+        if (excluded.has(ch)) continue;
+        excluded.add(ch);
+        queue.push(ch);
+      }
+    }
+    return excluded;
+  }
+
+  private buildDashboardParentOptions(excludeHandle: string, targetRealm?: string): readonly AgentParentOption[] {
+    const seen = this.collectDashboardDescendants(excludeHandle);
     const opts: AgentParentOption[] = [];
-    const { live, past } = this.buildAgentEntries(Date.now());
-    for (const e of live) {
+    const { live, unverified, past } = this.buildAgentEntries(Date.now());
+    for (const e of [...live, ...unverified]) {
       if (!e.handle || seen.has(e.handle)) continue;
+      const realm = e.liveSession?.realm ?? e.record?.realm;
+      if (targetRealm && realm && realm !== targetRealm) continue;
       seen.add(e.handle);
       opts.push(Object.freeze({ handle: e.handle, label: e.displayTitle, providerLabel: e.providerLabel, status: "live" as const }));
     }
     for (const e of past) {
       if (!e.handle || seen.has(e.handle)) continue;
+      const realm = e.record?.realm ?? e.liveSession?.realm;
+      if (targetRealm && realm && realm !== targetRealm) continue;
       seen.add(e.handle);
       opts.push(Object.freeze({ handle: e.handle, label: e.displayTitle, providerLabel: e.providerLabel, status: "past" as const }));
     }
     for (const rec of this.agentLineageRecords) {
       if (seen.has(rec.handle)) continue;
+      if (targetRealm && rec.realm !== targetRealm) continue;
       seen.add(rec.handle);
       opts.push(Object.freeze({
         handle: rec.handle,
@@ -6465,6 +6641,7 @@ export class Dashboard {
     }
     this.agentEditReturnFocus = triggerBtn;
     const triggerSlot = triggerBtn.dataset.focusSlot || "edit";
+    const targetRealm = entry.record?.realm ?? entry.liveSession?.realm;
 
     const dialog = element("dialog", "session-alias-dialog agent-edit-dialog");
     this.agentEditDialog = dialog;
@@ -6491,6 +6668,8 @@ export class Dashboard {
     }
 
     const initialLineage = entry.record?.lineage ?? entry.liveSession?.agent?.lineage;
+    const restoredDraft = this.agentEditDrafts.get(handle);
+    let clearDraftOnClose = false;
     const formHandle = createAgentEditForm({
       handle,
       displayLabel: entry.displayTitle,
@@ -6500,13 +6679,21 @@ export class Dashboard {
       ...(initialLineage?.parentHandle ? { initialParentHandle: initialLineage.parentHandle } : {}),
       ...(initialLineage?.parentAgentId ? { initialParentAgentId: initialLineage.parentAgentId } : {}),
       ...(initialLineage?.kind ? { initialLineageKind: initialLineage.kind } : {}),
+      ...(entry.record?.lineage?.hasAutoParent ? { hasAutoParent: true } : {}),
       initialRevision: entry.revision ?? entry.record?.revision ?? "1",
       aliasPlaceholder: entry.title || `${entry.providerLabel} agent`,
-      parentOptions: this.buildDashboardParentOptions(handle),
-      loadingDetail: false,
+      parentOptions: this.buildDashboardParentOptions(handle, targetRealm),
+      loadingDetail: !entry.record,
+      ...(restoredDraft ? { restoredDraft } : {}),
+      onDraftChange: (draft) => {
+        if (draft) this.agentEditDrafts.set(handle, draft);
+        else this.agentEditDrafts.delete(handle);
+      },
       fetcher: this.fetcher,
       onSaved: (record) => {
         if (this.destroyed) return;
+        clearDraftOnClose = true;
+        this.agentEditDrafts.delete(handle);
         const prevDetail = this.agentDetailsCache.get(handle);
         const merged = prevDetail?.visits && !record.visits
           ? Object.freeze({ ...record, visits: prevDetail.visits })
@@ -6522,7 +6709,11 @@ export class Dashboard {
         this.announceTransientStatus("Saved");
         dialog.close();
       },
-      onCancel: () => dialog.close(),
+      onCancel: () => {
+        clearDraftOnClose = true;
+        this.agentEditDrafts.delete(handle);
+        dialog.close();
+      },
       doc: document,
       win: window,
     });
@@ -6541,6 +6732,11 @@ export class Dashboard {
       }
     });
     dialog.addEventListener("close", () => {
+      if (!clearDraftOnClose && formHandle.isDirty()) {
+        this.agentEditDrafts.set(handle, formHandle.currentDraft());
+      } else if (clearDraftOnClose || !formHandle.isDirty()) {
+        this.agentEditDrafts.delete(handle);
+      }
       formHandle.dispose();
       const returnTo = this.agentEditReturnFocus;
       dialog.remove();
@@ -6564,10 +6760,17 @@ export class Dashboard {
 
     if (!entry.record) {
       void fetchAgentSessionDetail(handle, this.fetcher).then((detail) => {
-        if (this.destroyed || !dialog.open || !detail) return;
-        formHandle.hydrateDetail(detail, false);
-        formHandle.updateParentOptions(this.buildDashboardParentOptions(handle));
-      }).catch(() => { /* keep initial values */ });
+        if (this.destroyed || !dialog.open) return;
+        if (detail) {
+          formHandle.hydrateDetail(detail, false);
+          formHandle.updateParentOptions(this.buildDashboardParentOptions(handle, detail.realm || targetRealm));
+        } else {
+          formHandle.hydrateDetail(undefined, true);
+        }
+      }).catch(() => {
+        if (this.destroyed || !dialog.open) return;
+        formHandle.hydrateDetail(undefined, true);
+      });
     }
   }
 

@@ -30,9 +30,10 @@ const (
 	maxProcLocksBytes        = 2 << 20
 	maxPresenceEntries       = 16384
 	maxClaudeSessionBytes    = 16 << 10
-	codexDaemonBudget        = 300 * time.Millisecond
+	codexDaemonBudget        = 450 * time.Millisecond
 	codexDaemonMaxFrameBytes = 256 << 10
-	codexMaxLoadedThreads    = 32
+	codexMaxLoadedListIDs    = 96
+	codexMaxLoadedPages      = 4
 )
 
 type discoveryOutcome uint8
@@ -96,21 +97,75 @@ type discoveryCandidate struct {
 	LiveMarker *proto.AgentMarker
 }
 
+type stickyCodexBinding struct {
+	PID      int
+	Start    uint64
+	ThreadID string
+}
+
+type batchDiscoveryResult struct {
+	Matched     map[string]discoveredAgent
+	Unavailable map[string]bool
+}
+
 type agentDiscoveryEnv struct {
 	procRoot         string
 	homeDir          string
+	claudeConfigDir  string
+	codexHomeDir     string
 	expectedUID      uint32
-	queryCodexDaemon func(ctx context.Context, homeDir string, expectedUID uint32) ([]codexLoadedThread, bool)
+	queryCodexDaemon func(ctx context.Context, codexHomeDir string, expectedUID uint32) ([]codexLoadedThread, bool)
+}
+
+func resolveEnvAbsDir(envKey string, expectedUID uint32) string {
+	if uint32(os.Geteuid()) != expectedUID {
+		return ""
+	}
+	raw := strings.TrimSpace(os.Getenv(envKey))
+	if raw == "" || !filepath.IsAbs(raw) {
+		return ""
+	}
+	return filepath.Clean(raw)
 }
 
 func defaultAgentDiscoveryEnv(expectedUID uint32) agentDiscoveryEnv {
 	home := homeDirForUID(expectedUID)
+	claudeDir := resolveEnvAbsDir("CLAUDE_CONFIG_DIR", expectedUID)
+	if claudeDir == "" && home != "" {
+		claudeDir = filepath.Join(home, ".claude")
+	}
+	codexDir := resolveEnvAbsDir("CODEX_HOME", expectedUID)
+	if codexDir == "" && home != "" {
+		codexDir = filepath.Join(home, ".codex")
+	}
 	return agentDiscoveryEnv{
 		procRoot:         "/proc",
 		homeDir:          home,
+		claudeConfigDir:  claudeDir,
+		codexHomeDir:     codexDir,
 		expectedUID:      expectedUID,
 		queryCodexDaemon: queryCodexDaemonThreads,
 	}
+}
+
+func (e agentDiscoveryEnv) effectiveClaudeDir() string {
+	if e.claudeConfigDir != "" {
+		return e.claudeConfigDir
+	}
+	if e.homeDir != "" {
+		return filepath.Join(e.homeDir, ".claude")
+	}
+	return ""
+}
+
+func (e agentDiscoveryEnv) effectiveCodexDir() string {
+	if e.codexHomeDir != "" {
+		return e.codexHomeDir
+	}
+	if e.homeDir != "" {
+		return filepath.Join(e.homeDir, ".codex")
+	}
+	return ""
 }
 
 func homeDirForUID(uid uint32) string {
@@ -729,13 +784,14 @@ func resolveAntigravityProcess(ctx context.Context, env agentDiscoveryEnv, paneP
 // resolveClaudeProcess reads `<home>/.claude/sessions/<pid>.json` with strict
 // ownership, regular-file, PID, and /proc start-tick corroboration.
 func resolveClaudeProcess(ctx context.Context, env agentDiscoveryEnv, panePID int, fg fullProcInfo, paneID string, requireForeground bool) (discoveredAgent, discoveryOutcome) {
-	if env.homeDir == "" {
+	claudeDir := env.effectiveClaudeDir()
+	if claudeDir == "" {
 		return discoveredAgent{}, discoveryUnavailable
 	}
 	if ctx != nil && ctx.Err() != nil {
 		return discoveredAgent{}, discoveryUnavailable
 	}
-	sessionsDir := filepath.Join(env.homeDir, ".claude", "sessions")
+	sessionsDir := filepath.Join(claudeDir, "sessions")
 	dfi, err := os.Lstat(sessionsDir)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -873,6 +929,11 @@ func resolveClaudeProcess(ctx context.Context, env agentDiscoveryEnv, panePID in
 	if repAt > 1_000_000_000_000 {
 		repAt /= 1000
 	}
+	if repAt <= 0 {
+		if mt := ffi.ModTime().Unix(); mt > 0 {
+			repAt = mt
+		}
+	}
 	if repAt < 0 {
 		repAt = 0
 	}
@@ -932,12 +993,23 @@ func verifyUnixPeerUID(conn *net.UnixConn, expectedUID uint32) error {
 // queryCodexDaemonThreads queries the local same-UID Codex app-server control
 // socket over AF_UNIX WebSocket JSON-RPC to list currently loaded threads and
 // their lightweight metadata (never requesting turns or transcript content).
-func queryCodexDaemonThreads(ctx context.Context, homeDir string, expectedUID uint32) ([]codexLoadedThread, bool) {
-	if homeDir == "" {
+// codexHomeDir may be either the Codex home directory (`~/.codex` or custom
+// `CODEX_HOME`) or a legacy homeDir containing `.codex/`.
+func queryCodexDaemonThreads(ctx context.Context, codexHomeDir string, expectedUID uint32) ([]codexLoadedThread, bool) {
+	if codexHomeDir == "" {
 		return nil, false
 	}
-	sockPath := filepath.Join(homeDir, ".codex", "app-server-control", "app-server-control.sock")
+	sockPath := filepath.Join(codexHomeDir, "app-server-control", "app-server-control.sock")
 	fi, err := os.Stat(sockPath)
+	if err != nil {
+		// Backward-compatible fallback when callers pass user home dir directly.
+		altPath := filepath.Join(codexHomeDir, ".codex", "app-server-control", "app-server-control.sock")
+		if altFI, altErr := os.Stat(altPath); altErr == nil {
+			sockPath = altPath
+			fi = altFI
+			err = nil
+		}
+	}
 	if err != nil || fi.Mode()&os.ModeSocket == 0 {
 		return nil, false
 	}
@@ -1054,32 +1126,55 @@ func queryCodexDaemonThreads(ctx context.Context, homeDir string, expectedUID ui
 		return nil, false
 	}
 
-	id2 := 2
-	if err := sendRPC(&id2, "thread/loaded/list", map[string]any{}); err != nil {
-		return nil, false
+	loadedIDs := make([]string, 0, 32)
+	seenLoaded := map[string]bool{}
+	var cursor string
+	for page := 0; page < codexMaxLoadedPages; page++ {
+		listReqID := 2 + page
+		params := map[string]any{}
+		if cursor != "" {
+			params["cursor"] = cursor
+		}
+		if err := sendRPC(&listReqID, "thread/loaded/list", params); err != nil {
+			return nil, false
+		}
+		listRaw, err := readRPC(listReqID)
+		if err != nil {
+			return nil, false
+		}
+		var listResp struct {
+			Data       []string `json:"data"`
+			NextCursor *string  `json:"nextCursor"`
+		}
+		if err := json.Unmarshal(listRaw, &listResp); err != nil {
+			return nil, false
+		}
+		for _, tid := range listResp.Data {
+			if !seenLoaded[tid] {
+				seenLoaded[tid] = true
+				loadedIDs = append(loadedIDs, tid)
+				if len(loadedIDs) > codexMaxLoadedListIDs {
+					return nil, false
+				}
+			}
+		}
+		if listResp.NextCursor == nil || *listResp.NextCursor == "" {
+			cursor = ""
+			break
+		}
+		cursor = *listResp.NextCursor
 	}
-	listRaw, err := readRPC(2)
-	if err != nil {
-		return nil, false
-	}
-	var listResp struct {
-		Data       []string `json:"data"`
-		NextCursor *string  `json:"nextCursor"`
-	}
-	if err := json.Unmarshal(listRaw, &listResp); err != nil {
-		return nil, false
-	}
-	if (listResp.NextCursor != nil && *listResp.NextCursor != "") || len(listResp.Data) > codexMaxLoadedThreads {
+	if cursor != "" {
 		// Incomplete pagination cannot guarantee uniqueness.
 		return nil, false
 	}
 
-	threads := make([]codexLoadedThread, 0, len(listResp.Data))
-	for i, tid := range listResp.Data {
+	threads := make([]codexLoadedThread, 0, len(loadedIDs))
+	for i, tid := range loadedIDs {
 		if !proto.ValidAgentID(tid) {
 			continue
 		}
-		reqID := 10 + i
+		reqID := 100 + i
 		if err := sendRPC(&reqID, "thread/read", map[string]any{
 			"threadId":     tid,
 			"includeTurns": false,
@@ -1191,36 +1286,134 @@ func mapCodexThreadStatus(statusType string, activeFlags []string) string {
 	}
 }
 
+func isCodexSpinnerRune(r rune) bool {
+	if r >= 0x2800 && r <= 0x28ff { // Braille spinner glyphs (⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏ etc.)
+		return true
+	}
+	switch r {
+	case '◐', '◓', '◑', '◒', '◴', '◷', '◶', '◵',
+		'●', '◆', '◉', '•', '◦', '◌', '◎',
+		'⏳', '⌛', '⚡', '✓', '✔', '✗', '✕', '⚠', '🔔', '✳', '✽', '✶', '✢', '·':
+		return true
+	}
+	return false
+}
+
+// stripCodexTitleStatusPrefix removes transient Codex TUI status indicators
+// (Braille spinners, action-required banners, alert prefixes) from pane titles
+// or title segments without touching genuine thread names.
+func stripCodexTitleStatusPrefix(raw string) string {
+	s := strings.TrimSpace(raw)
+	for s != "" {
+		prev := s
+		// Strip leading spinner runes + variation selectors + whitespace.
+		runes := []rune(s)
+		i := 0
+		for i < len(runes) && (isCodexSpinnerRune(runes[i]) || runes[i] == 0xfe0f || runes[i] == ' ') {
+			i++
+		}
+		if i > 0 {
+			s = strings.TrimSpace(string(runes[i:]))
+		}
+		lower := strings.ToLower(s)
+		for _, prefix := range []string{
+			"[ ! ] action required",
+			"[!] action required",
+			"[ ! ]",
+			"[!]",
+			"action required",
+		} {
+			if strings.HasPrefix(lower, prefix) {
+				rest := strings.TrimSpace(s[len(prefix):])
+				// Only strip text prefix if it stands alone or is followed by a delimiter.
+				if rest == "" {
+					s = ""
+					break
+				}
+				for _, sep := range []string{"|", "-", ":", "·", "•", "—"} {
+					if strings.HasPrefix(rest, sep) {
+						rest = strings.TrimSpace(rest[len(sep):])
+						break
+					}
+				}
+				s = rest
+				break
+			}
+		}
+		if s == prev {
+			break
+		}
+	}
+	return strings.TrimSpace(s)
+}
+
+func isCodexGenericStatusTitle(paneTitle string) bool {
+	stripped := stripCodexTitleStatusPrefix(paneTitle)
+	if stripped == "" {
+		return true
+	}
+	lower := strings.ToLower(stripped)
+	if lower == "codex" || strings.HasPrefix(lower, "codex ") || strings.HasPrefix(lower, "codex |") {
+		return true
+	}
+	for _, seg := range strings.Split(paneTitle, "|") {
+		if stripCodexTitleStatusPrefix(seg) != "" {
+			return false
+		}
+	}
+	return true
+}
+
 func codexTitleMatches(paneTitle, threadName string) bool {
 	pt := strings.TrimSpace(paneTitle)
 	tn := strings.TrimSpace(threadName)
-	if pt == "" || tn == "" {
+	if tn == "" || pt == "" {
 		return false
 	}
-	if pt == tn {
+	// Compare raw titles first so thread names that legitimately start with
+	// symbols or status-like words (e.g. "⚡ Speed up build", "✓ Done checklist",
+	// "Action required docs") keep exact matching.
+	if pt == tn || strings.HasPrefix(pt, tn+" | ") {
 		return true
 	}
-	// Codex TUI sets terminal OSC title to "<thread name> | <workspace dir>".
-	return strings.HasPrefix(pt, tn+" | ")
+	for _, seg := range strings.Split(pt, " | ") {
+		if strings.TrimSpace(seg) == tn {
+			return true
+		}
+	}
+	// Fall back to prefix-stripped comparison on both sides for live Codex
+	// spinner / "[ ! ] Action Required" prefixes.
+	strippedFull := stripCodexTitleStatusPrefix(pt)
+	strippedTN := stripCodexTitleStatusPrefix(tn)
+	if strippedFull == tn || strings.HasPrefix(strippedFull, tn+" | ") {
+		return true
+	}
+	if strippedTN != "" && (strippedFull == strippedTN || strings.HasPrefix(strippedFull, strippedTN+" | ")) {
+		return true
+	}
+	for _, seg := range strings.Split(pt, " | ") {
+		strippedSeg := stripCodexTitleStatusPrefix(seg)
+		if strippedSeg == tn || (strippedTN != "" && strippedSeg == strippedTN) {
+			return true
+		}
+	}
+	return false
 }
 
 func codexTitleCompatible(paneTitle string, titleLossy bool, threadName, threadCWD string) bool {
 	pt := strings.TrimSpace(paneTitle)
-	if pt == "" {
+	if pt == "" || isCodexGenericStatusTitle(pt) {
 		return true
 	}
-	lower := strings.ToLower(pt)
-	if lower == "codex" || strings.HasPrefix(lower, "codex ") || strings.HasPrefix(lower, "codex |") {
-		return true
-	}
-	if threadCWD != "" && pt == filepath.Base(threadCWD) {
+	stripped := stripCodexTitleStatusPrefix(pt)
+	if threadCWD != "" && (pt == filepath.Base(threadCWD) || stripped == filepath.Base(threadCWD)) {
 		return true
 	}
 	if threadName != "" {
 		if codexTitleMatches(pt, threadName) {
 			return true
 		}
-		if titleLossy && strings.HasPrefix(threadName, pt) {
+		if titleLossy && (strings.HasPrefix(threadName, pt) || (stripped != "" && strings.HasPrefix(threadName, stripped))) {
 			return true
 		}
 		// Pane title explicitly names a different thread: refuse to bind.
@@ -1241,6 +1434,7 @@ func matchCodexPanes(
 	panes []codexPaneCandidate,
 	threads []codexLoadedThread,
 	reservedThreadIDs map[string]bool,
+	sticky map[string]stickyCodexBinding,
 ) map[string]discoveredAgent {
 	out := map[string]discoveredAgent{}
 	if len(panes) == 0 || len(threads) == 0 {
@@ -1252,12 +1446,59 @@ func matchCodexPanes(
 	for tid := range reservedThreadIDs {
 		usedThread[tid] = true
 	}
+	threadByID := make(map[string]codexLoadedThread, len(threads))
+	for _, th := range threads {
+		threadByID[th.ID] = th
+	}
+
+	// Pass 0: retain a confirmed sticky (PID, Start) -> ThreadID binding while
+	// the exact same Codex process is still foreground and its thread remains
+	// loaded in the daemon, preventing transient status titles from severing it.
+	if len(sticky) > 0 {
+		for _, p := range panes {
+			prev, ok := sticky[p.cand.Key]
+			if !ok || prev.PID != p.fg.PID || prev.Start != p.fg.StartTime || prev.ThreadID == "" {
+				continue
+			}
+			if usedThread[prev.ThreadID] {
+				continue
+			}
+			th, ok := threadByID[prev.ThreadID]
+			if !ok {
+				continue
+			}
+			if p.normCWD != "" && th.NormCWD != "" && p.normCWD != th.NormCWD {
+				continue
+			}
+			if !codexTitleCompatible(p.cand.PaneTitle, p.cand.TitleLossy, th.Name, th.CWD) {
+				continue
+			}
+			if !confirmPaneAndProcAlive(env.procRoot, p.cand.PanePID, env.expectedUID, p.fg) {
+				continue
+			}
+			out[p.cand.Key] = discoveredAgent{
+				Kind:          "codex",
+				ID:            th.ID,
+				State:         th.State,
+				LaunchCWD:     th.CWD,
+				Title:         th.Name,
+				ParentAgentID: th.ParentAgentID,
+				LineageKind:   th.LineageKind,
+				ReportedAt:    th.UpdatedAt,
+				Source:        proto.AgentWitnessSourceInferred,
+				PID:           p.fg.PID,
+				Start:         p.fg.StartTime,
+			}
+			usedPane[p.cand.Key] = true
+			usedThread[th.ID] = true
+		}
+	}
 
 	// Pass 1: exact (normalized full CWD, non-lossy pane title matching thread.Name) 1-to-1 bijection.
 	paneMatches := make(map[string][]int, len(panes))
 	threadMatches := make(map[int][]string, len(threads))
 	for _, p := range panes {
-		if p.normCWD == "" || p.cand.TitleLossy || strings.TrimSpace(p.cand.PaneTitle) == "" {
+		if usedPane[p.cand.Key] || p.normCWD == "" || p.cand.TitleLossy || strings.TrimSpace(p.cand.PaneTitle) == "" {
 			continue
 		}
 		for ti, th := range threads {
@@ -1271,6 +1512,9 @@ func matchCodexPanes(
 		}
 	}
 	for _, p := range panes {
+		if usedPane[p.cand.Key] {
+			continue
+		}
 		tIdxs := paneMatches[p.cand.Key]
 		if len(tIdxs) != 1 {
 			continue
@@ -1346,15 +1590,27 @@ func matchCodexPanes(
 }
 
 // discoverBatchAgents lazily resolves foreground local witnesses across a
-// deduplicated set of physical panes in one broker inventory request.
-func discoverBatchAgents(ctx context.Context, env agentDiscoveryEnv, candidates []discoveryCandidate) map[string]discoveredAgent {
-	results := map[string]discoveredAgent{}
-	if len(candidates) == 0 || env.homeDir == "" {
-		return results
+// deduplicated set of physical panes in one broker inventory request, tracking
+// both matched witnesses and panes whose local evidence was inconclusive/unavailable.
+func discoverBatchAgents(
+	ctx context.Context,
+	env agentDiscoveryEnv,
+	candidates []discoveryCandidate,
+	sticky map[string]stickyCodexBinding,
+) batchDiscoveryResult {
+	res := batchDiscoveryResult{
+		Matched:     map[string]discoveredAgent{},
+		Unavailable: map[string]bool{},
+	}
+	if len(candidates) == 0 || (env.homeDir == "" && env.claudeConfigDir == "" && env.codexHomeDir == "") {
+		return res
 	}
 	table, ok := scanUIDProcesses(ctx, env.procRoot, env.expectedUID)
 	if !ok {
-		return results
+		for _, cand := range candidates {
+			res.Unavailable[cand.Key] = true
+		}
+		return res
 	}
 
 	var codexPanes []codexPaneCandidate
@@ -1367,17 +1623,27 @@ func discoverBatchAgents(ctx context.Context, env agentDiscoveryEnv, candidates 
 			continue
 		}
 		fg, fgOutcome := findUniqueForegroundAgentProc(table, cand.PanePID, cand.Kind, env.expectedUID)
+		if fgOutcome == discoveryUnavailable {
+			res.Unavailable[cand.Key] = true
+			continue
+		}
 		if fgOutcome != discoveryMatched {
 			continue
 		}
 		switch cand.Kind {
 		case "antigravity":
-			if disc, outcome := resolveAntigravityProcess(ctx, env, cand.PanePID, fg, cand.PaneRawPath, true); outcome == discoveryMatched {
-				results[cand.Key] = disc
+			disc, outcome := resolveAntigravityProcess(ctx, env, cand.PanePID, fg, cand.PaneRawPath, true)
+			if outcome == discoveryMatched {
+				res.Matched[cand.Key] = disc
+			} else if outcome == discoveryUnavailable {
+				res.Unavailable[cand.Key] = true
 			}
 		case "claude":
-			if disc, outcome := resolveClaudeProcess(ctx, env, cand.PanePID, fg, cand.PaneID, true); outcome == discoveryMatched {
-				results[cand.Key] = disc
+			disc, outcome := resolveClaudeProcess(ctx, env, cand.PanePID, fg, cand.PaneID, true)
+			if outcome == discoveryMatched {
+				res.Matched[cand.Key] = disc
+			} else if outcome == discoveryUnavailable {
+				res.Unavailable[cand.Key] = true
 			}
 		case "codex":
 			rawCWD := readRawProcCWD(env.procRoot, fg.PID)
@@ -1402,13 +1668,23 @@ func discoverBatchAgents(ctx context.Context, env agentDiscoveryEnv, candidates 
 	}
 
 	if len(codexPanes) > 0 && env.queryCodexDaemon != nil {
-		if threads, ok := env.queryCodexDaemon(ctx, env.homeDir, env.expectedUID); ok && len(threads) > 0 {
-			for k, disc := range matchCodexPanes(env, codexPanes, threads, reservedCodexThreads) {
-				results[k] = disc
+		if threads, ok := env.queryCodexDaemon(ctx, env.effectiveCodexDir(), env.expectedUID); ok && len(threads) > 0 {
+			matchedCodex := matchCodexPanes(env, codexPanes, threads, reservedCodexThreads, sticky)
+			for k, disc := range matchedCodex {
+				res.Matched[k] = disc
+			}
+		}
+		// Any live foreground Codex pane that could not be matched cleanly
+		// (daemon timeout/pagination/title/ambiguity) must report unavailable
+		// rather than absent so an existing open visit does not falsely close
+		// as "disappeared".
+		for _, p := range codexPanes {
+			if _, ok := res.Matched[p.cand.Key]; !ok {
+				res.Unavailable[p.cand.Key] = true
 			}
 		}
 	}
-	return results
+	return res
 }
 
 // discoverSinglePaneAgent resolves one pane for targeted agent_probe or guarded
@@ -1465,7 +1741,7 @@ func reconcileHookedAgentPane(
 		return discoveredAgent{}, discoveryUnavailable
 	}
 	canon := proto.CanonicalAgentKind(targetKind)
-	if canon != "antigravity" && canon != "claude" {
+	if canon != "antigravity" && canon != "claude" && canon != "codex" {
 		return discoveredAgent{}, discoveryNotPresent
 	}
 	table, ok := scanUIDProcesses(ctx, env.procRoot, env.expectedUID)
@@ -1480,10 +1756,24 @@ func reconcileHookedAgentPane(
 		if fg.PID != hookPID || fg.StartTime != hookStart {
 			return discoveredAgent{}, discoveryUnavailable
 		}
+		if canon == "codex" {
+			// Hooked Codex process itself owns foreground; preserve hook fence
+			// without running single-pane Codex daemon inference.
+			return discoveredAgent{}, discoveryNotPresent
+		}
 		if canon == "antigravity" {
 			return resolveAntigravityProcess(ctx, env, panePID, fg, "", true)
 		}
 		return resolveClaudeProcess(ctx, env, panePID, fg, paneID, true)
+	}
+	if canon == "codex" {
+		// Hooked Codex is not in the foreground (e.g. suspended behind a tool
+		// or shell); fail closed for guarded reads if another process owns foreground.
+		hp, ok := table[hookPID]
+		if ok && !isDeadProcState(hp.State) && hp.UID == env.expectedUID && hp.StartTime == hookStart && detectAgentKindFromCommand(hp.Comm) == "codex" {
+			return discoveredAgent{}, discoveryUnavailable
+		}
+		return discoveredAgent{}, discoveryNotPresent
 	}
 	// No foreground process of canon found; reconcile the hooked process directly
 	// if it is still alive and is actually a matching provider process.

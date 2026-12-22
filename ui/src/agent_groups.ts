@@ -210,6 +210,8 @@ export function groupAgentsByWorkspace<T extends AgentGroupableItem>(
       if (!leafRank.has(s)) leafRank.set(s, idx);
     });
     const ordered = orderWithPin(currentItems, (a, b) => {
+      const attnDiff = Number(b.tone === "attention") - Number(a.tone === "attention");
+      if (attnDiff !== 0) return attnDiff;
       const ra = leafRank.get(a.session.draftScope) ?? Number.POSITIVE_INFINITY;
       const rb = leafRank.get(b.session.draftScope) ?? Number.POSITIVE_INFINITY;
       if (ra !== rb) return ra - rb;
@@ -236,6 +238,8 @@ export function groupAgentsByWorkspace<T extends AgentGroupableItem>(
       if (!leafRank.has(k)) leafRank.set(k, idx);
     });
     const ordered = orderWithPin(bucket.items, (a, b) => {
+      const attnDiff = Number(b.tone === "attention") - Number(a.tone === "attention");
+      if (attnDiff !== 0) return attnDiff;
       const ka = sessionKey({ realm: a.session.realm, server: a.session.server, name: a.session.name });
       const kb = sessionKey({ realm: b.session.realm, server: b.session.server, name: b.session.name });
       const ra = leafRank.get(ka) ?? Number.POSITIVE_INFINITY;
@@ -277,7 +281,7 @@ export function groupAgentsByWorkspace<T extends AgentGroupableItem>(
 export function compactRelativeAge(unixSeconds: number | undefined, nowMs = Date.now()): string {
   if (!unixSeconds || !Number.isFinite(unixSeconds) || unixSeconds <= 0) return "";
   const delta = Math.max(0, Math.floor(nowMs / 1000) - Math.floor(unixSeconds));
-  if (delta < 45) return "now";
+  if (delta < 60) return "now";
   if (delta < 3600) return `${Math.floor(delta / 60)}m`;
   if (delta < 86_400) return `${Math.floor(delta / 3600)}h`;
   return `${Math.floor(delta / 86_400)}d`;

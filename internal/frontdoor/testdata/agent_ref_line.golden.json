@@ -3,37 +3,68 @@
     "name": "registered_staged_json",
     "input": {
       "handle": "ag_k3m7p2qx",
+      "realm": "local",
       "kind": "codex",
       "name": "API lead",
       "tmux": "api-lead",
       "sid": "019a2b7c-5d1e-7f00-9c1a-2b3c4d5e6f70",
       "json_path": "/var/lib/persea-terminal-staging/local/file-9d2e.json"
     },
-    "expected": "persea-agent handle=ag_k3m7p2qx kind=codex name=\"API lead\" tmux=api-lead sid=019a2b7c-5d1e-7f00-9c1a-2b3c4d5e6f70 json=/var/lib/persea-terminal-staging/local/file-9d2e.json"
+    "expected": "persea-agent handle=ag_k3m7p2qx realm=local kind=codex name=\"API lead\" tmux=api-lead sid=019a2b7c-5d1e-7f00-9c1a-2b3c4d5e6f70 describe=\"persea-terminal agent describe ag_k3m7p2qx --json\" metadata_json=/var/lib/persea-terminal-staging/local/file-9d2e.json"
   },
   {
     "name": "registered_fallback_describe",
     "input": {
       "handle": "ag_k3m7p2qx",
+      "realm": "local",
       "kind": "antigravity",
       "role": "subagent",
       "tmux": "work-01",
       "sid": "a32391d0-8c0c-4473-ada0-e9b648b943fc",
       "describe_cmd": "persea-terminal agent describe ag_k3m7p2qx --json"
     },
-    "expected": "persea-agent handle=ag_k3m7p2qx kind=antigravity role=subagent tmux=work-01 sid=a32391d0-8c0c-4473-ada0-e9b648b943fc describe=\"persea-terminal agent describe ag_k3m7p2qx --json\""
+    "expected": "persea-agent handle=ag_k3m7p2qx realm=local kind=antigravity role=subagent tmux=work-01 sid=a32391d0-8c0c-4473-ada0-e9b648b943fc describe=\"persea-terminal agent describe ag_k3m7p2qx --json\""
   },
   {
     "name": "past_agent_last_tmux",
     "input": {
       "handle": "ag_k3m7p2qx",
+      "realm": "local",
       "kind": "claude",
       "tmux": "old-shell",
       "tmux_is_last": true,
       "sid": "74847b98-5699-4790-976b-1aaa84c1e8d1",
       "json_path": "/var/lib/persea-terminal-staging/local/file-abcd.json"
     },
-    "expected": "persea-agent handle=ag_k3m7p2qx kind=claude last_tmux=old-shell sid=74847b98-5699-4790-976b-1aaa84c1e8d1 json=/var/lib/persea-terminal-staging/local/file-abcd.json"
+    "expected": "persea-agent handle=ag_k3m7p2qx realm=local kind=claude last_tmux=old-shell sid=74847b98-5699-4790-976b-1aaa84c1e8d1 describe=\"persea-terminal agent describe ag_k3m7p2qx --json\" metadata_json=/var/lib/persea-terminal-staging/local/file-abcd.json"
+  },
+  {
+    "name": "cross_realm_staged_with_expires",
+    "input": {
+      "handle": "ag_k3m7p2qx",
+      "realm": "local",
+      "kind": "antigravity",
+      "name": "Terminal",
+      "tmux": "work-07",
+      "sid": "a32391d0-8c0c-4473-ada0-e9b648b943fc",
+      "json_path": "/var/lib/persea-terminal-staging/other/file-bf43.json",
+      "expires_date": "2026-12-29",
+      "cross_realm": true
+    },
+    "expected": "persea-agent handle=ag_k3m7p2qx realm=local kind=antigravity name=Terminal tmux=work-07 sid=a32391d0-8c0c-4473-ada0-e9b648b943fc metadata_json=/var/lib/persea-terminal-staging/other/file-bf43.json expires=2026-12-29"
+  },
+  {
+    "name": "cross_realm_no_file_source_realm_only",
+    "input": {
+      "handle": "ag_k3m7p2qx",
+      "realm": "local",
+      "kind": "antigravity",
+      "name": "Terminal",
+      "tmux": "work-07",
+      "sid": "a32391d0-8c0c-4473-ada0-e9b648b943fc",
+      "cross_realm": true
+    },
+    "expected": "persea-agent handle=ag_k3m7p2qx realm=local kind=antigravity name=Terminal tmux=work-07 sid=a32391d0-8c0c-4473-ada0-e9b648b943fc lookup=source_realm_only"
   },
   {
     "name": "unregistered_detected_with_cwd",
@@ -58,13 +89,14 @@
     "name": "hostile_shell_and_bidi_sanitization",
     "input": {
       "handle": "ag_k3m7p2qx",
+      "realm": "local",
       "kind": "codex",
       "name": "fix `rm -rf` $(id) \"q\" \\ \n\u202eend 🚀",
       "tmux": "pane-1",
       "sid": "bad\"quote",
       "json_path": "/tmp/ref.json"
     },
-    "expected": "persea-agent handle=ag_k3m7p2qx kind=codex name=\"fix 'rm -rf' $ (id) \\\"q\\\" \\\\ end 🚀\" tmux=pane-1 json=/tmp/ref.json"
+    "expected": "persea-agent handle=ag_k3m7p2qx realm=local kind=codex name=\"fix 'rm -rf' $ (id) \\\"q\\\" \\\\ end 🚀\" tmux=pane-1 describe=\"persea-terminal agent describe ag_k3m7p2qx --json\" metadata_json=/tmp/ref.json"
   },
   {
     "name": "long_alias_and_cwd_truncation",
@@ -80,24 +112,41 @@
     "name": "primary_role_omitted_and_quoted_spaces",
     "input": {
       "handle": "ag_k3m7p2qx",
+      "realm": "local",
       "kind": "claude",
       "role": "primary",
       "name": "zero\u200bwidth\u2028line",
       "tmux": "dev pane 1",
       "json_path": "/tmp/my staging/file.json"
     },
-    "expected": "persea-agent handle=ag_k3m7p2qx kind=claude name=\"zero width line\" tmux=\"dev pane 1\" json=\"/tmp/my staging/file.json\""
+    "expected": "persea-agent handle=ag_k3m7p2qx realm=local kind=claude name=\"zero width line\" tmux=\"dev pane 1\" describe=\"persea-terminal agent describe ag_k3m7p2qx --json\" metadata_json=\"/tmp/my staging/file.json\""
   },
   {
     "name": "hard_512_rune_cap_falls_back_to_describe",
     "input": {
       "handle": "ag_k3m7p2qx",
+      "realm": "local",
       "kind": "codex",
       "name": "Overflow test",
       "tmux": "pane-9",
       "sid": "019a2b7c-5d1e-7f00-9c1a-2b3c4d5e6f70",
       "json_path": "/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc/dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee/ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff/gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg/file-1234.json"
     },
-    "expected": "persea-agent handle=ag_k3m7p2qx kind=codex tmux=pane-9 sid=019a2b7c-5d1e-7f00-9c1a-2b3c4d5e6f70 describe=\"persea-terminal agent describe ag_k3m7p2qx --json\""
+    "expected": "persea-agent handle=ag_k3m7p2qx realm=local kind=codex tmux=pane-9 sid=019a2b7c-5d1e-7f00-9c1a-2b3c4d5e6f70 describe=\"persea-terminal agent describe ag_k3m7p2qx --json\""
+  },
+  {
+    "name": "cross_realm_overflow_falls_back_to_source_realm_only",
+    "input": {
+      "handle": "ag_k3m7p2qx",
+      "realm": "local",
+      "kind": "codex",
+      "name": "Overflow test",
+      "tmux": "pane-9",
+      "sid": "019a2b7c-5d1e-7f00-9c1a-2b3c4d5e6f70",
+      "json_path": "/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc/dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee/ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff/gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg/file-1234.json",
+      "expires_date": "2026-12-29",
+      "cross_realm": true
+    },
+    "expected": "persea-agent handle=ag_k3m7p2qx realm=local kind=codex tmux=pane-9 sid=019a2b7c-5d1e-7f00-9c1a-2b3c4d5e6f70 lookup=source_realm_only"
   }
 ]

@@ -724,7 +724,11 @@ func runAgentCommand(args []string, stdout, stderr io.Writer) error {
 			return err
 		}
 		if status != http.StatusOK {
-			return fmt.Errorf("describe failed (HTTP %d): %s", status, strings.TrimSpace(string(body)))
+			msg := strings.TrimSpace(string(body))
+			if status == http.StatusNotFound && strings.Contains(msg, "agent_not_found") {
+				return fmt.Errorf("describe failed (HTTP %d): %s (handle not found, or it belongs to another realm; check realm=)", status, msg)
+			}
+			return fmt.Errorf("describe failed (HTTP %d): %s", status, msg)
 		}
 		if *subJSON {
 			_, _ = stdout.Write(body)
@@ -857,7 +861,11 @@ func runAgentCommand(args []string, stdout, stderr io.Writer) error {
 			return err
 		}
 		if status != http.StatusOK {
-			return fmt.Errorf("read failed (HTTP %d): %s", status, strings.TrimSpace(string(body)))
+			msg := strings.TrimSpace(string(body))
+			if status == http.StatusNotFound && strings.Contains(msg, "agent_not_found") {
+				return fmt.Errorf("read failed (HTTP %d): %s (handle not found, or it belongs to another realm; check realm=)", status, msg)
+			}
+			return fmt.Errorf("read failed (HTTP %d): %s", status, msg)
 		}
 		if *subJSON {
 			_, _ = stdout.Write(body)

@@ -261,8 +261,13 @@ func applyDiscoveredAgent(
 			cp.ParentAgentID = disc.ParentAgentID
 			cp.LineageKind = disc.LineageKind
 		}
-		if (cp.State == "" || cp.State == proto.AgentStateUnknown) && disc.State != "" {
-			cp.State = disc.State
+		if disc.State != "" && disc.State != proto.AgentStateUnknown {
+			if cp.State == "" || cp.State == proto.AgentStateUnknown || (disc.ReportedAt > 0 && disc.ReportedAt > cp.ReportedAt) {
+				cp.State = disc.State
+				if disc.ReportedAt > cp.ReportedAt {
+					cp.ReportedAt = disc.ReportedAt
+				}
+			}
 		}
 		return cp, witness
 	}

@@ -227,7 +227,10 @@ export function buildLineageForest(
         return count;
       };
       const descendantCount = hasChildren ? countDescendants(key) : 0;
-      const collapsed = hasChildren && (
+      // When filtering/searching (matchedHandles active), always auto-expand
+      // ancestors that lead to matching descendants so search hits are never
+      // hidden inside previously collapsed parent nodes.
+      const collapsed = hasChildren && !opts.matchedHandles && (
         opts.collapsedHandles?.has(key)
           ? true
           : opts.expandedHandles?.has(key)
@@ -284,6 +287,7 @@ export type LineageViewCallbacks = Readonly<{
   onCopyRef?: (record: AgentRegistryRecord, btn: HTMLButtonElement) => void;
   onInsertRef?: (record: AgentRegistryRecord, btn: HTMLButtonElement) => void;
   onShowList: () => void;
+  onRetry?: () => void;
   onAnnounce?: (message: string) => void;
 }>;
 
@@ -292,6 +296,8 @@ export function renderLineageForestDOM(
   opts: Readonly<{
     standaloneCount: number;
     hasFilter: boolean;
+    loading?: boolean;
+    error?: string;
     nowMs?: number;
     canInsertRef?: boolean;
     doc?: Document;
@@ -307,9 +313,37 @@ export function renderLineageForestDOM(
     const empty = doc.createElement("div");
     empty.className = "dashboard-empty agent-lineage__empty";
     const heading = doc.createElement("strong");
-    heading.textContent = opts.hasFilter ? "No matching fork chains." : "No forks yet.";
     const p = doc.createElement("p");
     p.className = "dashboard-empty__text";
+    if (opts.loading) {
+      heading.textContent = "Loading lineage\u2026";
+      p.textContent = "Fetching fork and spawn relationships across live and past agent sessions.";
+      empty.append(heading, p);
+      wrapper.append(empty);
+      return wrapper;
+    }
+    if (opts.error) {
+      heading.textContent = "Couldn't load lineage.";
+      p.textContent = opts.error;
+      const actions = doc.createElement("div");
+      actions.className = "agent-lineage__empty-actions";
+      if (callbacks.onRetry) {
+        const retryBtn = doc.createElement("button");
+        retryBtn.type = "button";
+        retryBtn.textContent = "Retry";
+        retryBtn.addEventListener("click", () => callbacks.onRetry?.());
+        actions.append(retryBtn);
+      }
+      const listBtn = doc.createElement("button");
+      listBtn.type = "button";
+      listBtn.textContent = "Show List";
+      listBtn.addEventListener("click", () => callbacks.onShowList());
+      actions.append(listBtn);
+      empty.append(heading, p, actions);
+      wrapper.append(empty);
+      return wrapper;
+    }
+    heading.textContent = opts.hasFilter ? "No matching fork chains." : "No forks yet.";
     p.textContent = opts.hasFilter
       ? "Clear the filter or switch back to List view to see all agents."
       : "Forks appear here automatically when Codex, Claude Code, Antigravity, or OpenCode report a parent session, or when a hook passes --parent-id. To link one by hand, open Edit on an agent and set Fork of.";
@@ -430,6 +464,7 @@ export function renderLineageForestDOM(
     } else if (node.record) {
       const rec = node.record;
       const isLive = rec.status === "live";
+      const isUnknown = rec.status === "unknown";
       const lastTerm = rec.terminals[0];
       const title = agentDisplayTitle({
         alias: rec.alias,
@@ -437,22 +472,20 @@ export function renderLineageForestDOM(
         providerKind: rec.provider.kind,
         terminalName: lastTerm?.alias || lastTerm?.name,
       });
-      const tone = isLive
+      const liveState = isLive
         ? presentAgentState({
           kind: rec.provider.kind,
           state: rec.live?.state ?? "unknown",
           presence: "reported",
           reportedAt: rec.lastActiveAt,
-        }, nowMs).tone
-        : "ended";
-      const stateLabel = isLive
-        ? presentAgentState({
-          kind: rec.provider.kind,
-          state: rec.live?.state ?? "unknown",
-          presence: "reported",
-          reportedAt: rec.lastActiveAt,
-        }, nowMs).label
-        : (rec.endedAt ? `Ended ${formatAgentTime(rec.endedAt, nowMs)}` : "Ended");
+        }, nowMs)
+        : undefined;
+      const tone = liveState ? liveState.tone : isUnknown ? "unknown" : "ended";
+      const stateLabel = liveState
+        ? liveState.label
+        : isUnknown
+          ? "Unverified"
+          : (rec.endedAt ? `Ended ${formatAgentTime(rec.endedAt, nowMs)}` : "Ended");
 
       row.className = isLive ? "persea-agent-row" : "persea-agent-row persea-agent-row--past";
       row.dataset.agentHandle = rec.handle;
@@ -506,12 +539,6 @@ export function renderLineageForestDOM(
 
       const l2 = doc.createElement("span");
       l2.className = "persea-agent-row__line2";
-      if (node.depth > 0) {
-        const edgePart = doc.createElement("span");
-        edgePart.className = "persea-agent-row__part lineage-edge";
-        edgePart.append(lineageEdgeIcon(node.edgeKind, doc), doc.createTextNode(lineageEdgeLabel(node.edgeKind)));
-        l2.append(edgePart);
-      }
       const stPart = doc.createElement("span");
       stPart.className = "persea-agent-row__part persea-agent-row__state";
       stPart.dataset.agentTone = tone;
@@ -522,6 +549,12 @@ export function renderLineageForestDOM(
         agePart.className = "persea-agent-row__part";
         agePart.textContent = formatAgentTime(rec.lastActiveAt, nowMs);
         l2.append(agePart);
+      }
+      if (node.depth > 0) {
+        const edgePart = doc.createElement("span");
+        edgePart.className = "persea-agent-row__part lineage-edge";
+        edgePart.append(lineageEdgeIcon(node.edgeKind, doc), doc.createTextNode(lineageEdgeLabel(node.edgeKind)));
+        l2.append(edgePart);
       }
       const idPart = doc.createElement("span");
       idPart.className = "persea-agent-row__part persea-agent-row__id";

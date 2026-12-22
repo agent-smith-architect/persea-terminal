@@ -15,7 +15,7 @@ import { bindExplainedTapActivation, bindGenerationFencedClickActivation, bindTa
 import { classifySnippetBody, isStorableSnippetBody, parseOSC52, type SnippetOutcome } from "./snippet_client";
 import { ClipboardPanel } from "./clipboard_panel";
 import { clipboardIcon } from "./clipboard_icons";
-import { dashboardIcon as createDashboardIcon, agentsIcon, chevronDownIcon, filesTreeIcon, moonIcon, notesIcon, shellIcon } from "./workspace_icons";
+import { dashboardIcon as createDashboardIcon, agentsIcon, attachIcon, chevronDownIcon, closeIcon, externalLinkIcon, filesTreeIcon, hideKeyboardIcon, infoCircleIcon, keyboardIcon, moonIcon, notesIcon, searchIcon, shellIcon, slidersIcon, splitRightIcon } from "./workspace_icons";
 import "./chrome_controls.css";
 import "./terminal_menu.css";
 import "./scrollback_control.css";
@@ -1023,10 +1023,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     const identityInfoToggle = document.createElement("button");
     identityInfoToggle.type = "button";
     identityInfoToggle.className = "persea-unified-identity__bar-btn persea-unified-identity__info-toggle";
-    const infoIcon = document.createElement("span");
-    infoIcon.setAttribute("aria-hidden", "true");
-    infoIcon.textContent = "ⓘ";
-    identityInfoToggle.append(infoIcon, "Session info");
+    identityInfoToggle.append(infoCircleIcon("persea-unified-icon"), "Info");
     identityInfoToggle.title = "Show alias and current session details";
     identityInfoToggle.setAttribute("aria-label", "Session info");
     identityInfoToggle.setAttribute("aria-expanded", String(defaultInfoOpen));
@@ -1044,7 +1041,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     sleepButton.type = "button";
     sleepButton.className = "persea-unified-identity__bar-btn persea-unified-identity__sleep-btn";
     const sleepIcon = moonIcon("persea-unified-icon");
-    sleepButton.append(sleepIcon, "Sleep pane");
+    sleepButton.append(sleepIcon, "Sleep");
     sleepButton.title = "Disconnect this pane and show a frozen snapshot until woken";
     sleepButton.setAttribute("aria-label", "Sleep pane");
     sleepButton.hidden = !this.onSleepPaneCb;
@@ -1456,7 +1453,11 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
         const agentsDot = document.createElement("span");
         agentsDot.className = "persea-tool__dot";
         agentsDot.setAttribute("aria-hidden", "true");
-        agentsBtn.append(agentsIcon("persea-tool__icon"), agentsLabel, agentsDot, chevronDownIcon("persea-tool__caret"));
+        const agentsCount = document.createElement("span");
+        agentsCount.className = "persea-tool__count";
+        agentsCount.setAttribute("aria-hidden", "true");
+        agentsCount.hidden = true;
+        agentsBtn.append(agentsIcon("persea-tool__icon"), agentsLabel, agentsCount, agentsDot, chevronDownIcon("persea-tool__caret"));
         this.cleanupListeners.push(bindTapActivation(
           agentsBtn,
           () => {
@@ -3361,15 +3362,15 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     const bind = (button: HTMLButtonElement, action: (event: Event) => void | boolean): void => this.bindSheetTap(button, action);
     const heading = document.createElement("div"); heading.className = "persea-unified-sheet__menu-heading";
     const title = document.createElement("h2"); title.textContent = "Terminal";
-    const close = tile("×", "Close", "Close terminal menu"); bind(close, () => this.setSheet(false)); heading.append(title, close);
-    const keys = tile("⌨", "Keys", "Open Terminal Keys");
+    const close = tile(closeIcon("persea-unified-sheet-icon"), "Close", "Close terminal menu"); bind(close, () => this.setSheet(false)); heading.append(title, close);
+    const keys = tile(keyboardIcon("persea-unified-sheet-icon"), "Keys", "Open Terminal Keys");
     bind(keys, () => { this.setSheet(false); this.openKeys(); return false; });
-    const imageTile = tile("⊕", "Attach file", "Attach a file or image in the composer");
+    const imageTile = tile(attachIcon("persea-unified-sheet-icon"), "Attach file", "Attach a file or image in the composer");
     this.cleanupListeners.push(bindGenerationFencedClickActivation(imageTile, (event) => {
       if (!event.isTrusted || this.closed || !this.composer) return;
       if (this.composer.openImagePickerFromTrustedEvent(event)) this.setSheet(false);
     }, () => !this.closed, () => this.keyInteractionGeneration));
-    const hideKeyboardTile = tile("⌄", "Hide keyboard", "Hide keyboard");
+    const hideKeyboardTile = tile(hideKeyboardIcon("persea-unified-sheet-icon"), "Hide keyboard", "Hide keyboard");
     this.cleanupListeners.push(bindGenerationFencedClickActivation(hideKeyboardTile, (event) => {
       if (!event.isTrusted || this.closed) return;
       this.restoreKeyboardOnCommit = false;
@@ -3377,15 +3378,15 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       if (active instanceof HTMLElement && this.shell.contains(active)) active.blur();
       this.renderSheetState();
     }, () => !this.closed, () => this.keyInteractionGeneration));
-    const readerSplitTile = tile("◫", "Reader split", "Toggle read-only scrollback split view");
+    const readerSplitTile = tile(splitRightIcon("persea-unified-sheet-icon"), "Reader split", "Toggle read-only scrollback split view");
     readerSplitTile.setAttribute("aria-pressed", "false");
     bind(readerSplitTile, () => { this.setSheet(false); this.toggleReaderSplit(); return false; });
-    const findTile = tile("⌕", "Find", "Find in terminal (Ctrl+Shift+F)");
+    const findTile = tile(searchIcon("persea-unified-sheet-icon"), "Find", "Find in terminal (Ctrl+Shift+F)");
     bind(findTile, () => { this.setSheet(false); this.openSearch(); return false; });
-    const keyboardSettings = tile("⚙", "Keyboard settings", "Keyboard settings: shared defaults and this device");
+    const keyboardSettings = tile(slidersIcon("persea-unified-sheet-icon"), "Keyboard settings", "Keyboard settings: shared defaults and this device");
     bind(keyboardSettings, () => { this.setSheet(false); this.keysPanel.openSettings(); return false; });
-    const help = tile("ⓘ", "Help", "Explain terminal controls"); bind(help, () => { this.openExplainer(undefined, help); return false; });
-    const openLinkTile = tile("\u2197", "Open link", "Open selected link in new tab");
+    const help = tile(infoCircleIcon("persea-unified-sheet-icon"), "Help", "Explain terminal controls"); bind(help, () => { this.openExplainer(undefined, help); return false; });
+    const openLinkTile = tile(externalLinkIcon("persea-unified-sheet-icon"), "Open link", "Open selected link in new tab");
     openLinkTile.hidden = true;
     this.cleanupListeners.push(bindGenerationFencedClickActivation(
       openLinkTile,
@@ -8613,7 +8614,11 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     if (this.closed || !this.identitySessionSwitcher) return false;
     this.setIdentityDetails(true);
     this.identitySessionSwitcher.setViewMode("agents");
-    this.identitySessionSwitcher.search.focus({ preventScroll: true });
+    if (window.matchMedia?.("(pointer: coarse)").matches) {
+      this.identitySessionSwitcher.focusAgentsTab();
+    } else {
+      this.identitySessionSwitcher.search.focus({ preventScroll: true });
+    }
     return true;
   }
 
