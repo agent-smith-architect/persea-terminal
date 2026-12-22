@@ -1,7 +1,10 @@
 import {
   BUILTIN_AGENT_PROVIDERS,
+  FORK_SUPPORTED_PROVIDERS,
   canonicalAgentKind,
   isSubagentRole,
+  validateForkCommandPrefix,
+  type ForkSupportedProvider,
   type SessionAgentOccupant,
 } from "./agent_catalog";
 
@@ -13,6 +16,7 @@ export type AgentPreferences = Readonly<{
   showSubagents: boolean;
   browserNotifications: boolean;
   disabledProviders: readonly string[];
+  forkCommandPrefix: Readonly<Record<string, string>>;
 }>;
 
 export const DEFAULT_AGENT_PREFERENCES: AgentPreferences = Object.freeze({
@@ -21,6 +25,7 @@ export const DEFAULT_AGENT_PREFERENCES: AgentPreferences = Object.freeze({
   showSubagents: true,
   browserNotifications: false,
   disabledProviders: Object.freeze([]),
+  forkCommandPrefix: Object.freeze({}),
 });
 
 type StorageLike = Pick<Storage, "getItem" | "setItem">;
@@ -63,12 +68,43 @@ export function normalizeAgentPreferences(raw: unknown): AgentPreferences {
     }
   }
   disabled.sort();
+  const forkPrefixes: Record<string, string> = {};
+  if (obj.forkCommandPrefix && typeof obj.forkCommandPrefix === "object" && !Array.isArray(obj.forkCommandPrefix)) {
+    const rawMap = obj.forkCommandPrefix as Record<string, unknown>;
+    for (const key of FORK_SUPPORTED_PROVIDERS) {
+      const val = rawMap[key];
+      if (typeof val !== "string") continue;
+      const checked = validateForkCommandPrefix(val, key);
+      if (checked.ok && checked.value) {
+        forkPrefixes[key] = checked.value;
+      }
+    }
+  }
   return Object.freeze({
     enabled,
     defaultDashboardToAgents,
     showSubagents,
     browserNotifications,
     disabledProviders: Object.freeze(disabled),
+    forkCommandPrefix: Object.freeze(forkPrefixes),
+  });
+}
+
+export function setAgentForkCommandPrefix(
+  prefs: AgentPreferences,
+  provider: ForkSupportedProvider,
+  raw: string,
+): AgentPreferences {
+  const next: Record<string, string> = { ...prefs.forkCommandPrefix };
+  const checked = validateForkCommandPrefix(raw, provider);
+  if (!checked.ok || checked.value === "") {
+    delete next[provider];
+  } else {
+    next[provider] = checked.value;
+  }
+  return normalizeAgentPreferences({
+    ...prefs,
+    forkCommandPrefix: next,
   });
 }
 

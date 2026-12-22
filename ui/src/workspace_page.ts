@@ -63,7 +63,8 @@ import {
 } from "./workspace_layout";
 import { renderWorkspaceDiagram } from "./workspace_diagram";
 import { agentsIcon, chevronDownIcon, dashboardIcon, filesTreeIcon, notesIcon, shellIcon, workspaceFolderIcon } from "./workspace_icons";
-import { AgentsMenu } from "./agents_menu";
+import { AgentsMenu, type AgentsMenuPreviewTarget } from "./agents_menu";
+import { copyTextDeviceLocal } from "./terminal_links_ui";
 import type { AgentInsertTarget, AgentPaneState } from "./agent_row";
 import type { AgentGroupCurrentWorkspace } from "./agent_groups";
 import { presentAgentState } from "./agent_catalog";
@@ -1145,6 +1146,7 @@ export class WorkspacePage {
   private agentsButton?: HTMLButtonElement;
   private nextAttentionButton?: HTMLButtonElement;
   private agentsMenu?: AgentsMenu;
+  private agentPreviewTarget?: AgentsMenuPreviewTarget;
   private readonly agentTracker = new AgentActivityTracker();
   private lastAttentionJumpScope?: string;
   private workspaceBaseTitle = "Persea Terminal";
@@ -2034,8 +2036,11 @@ export class WorkspacePage {
         onActivatePastTerminal: (record: AgentRegistryRecord) => {
           this.activatePastAgentTerminal(record);
         },
-        onOpenAllAgents: () => {
-          this.ensureDashboardOverlay()?.open({ section: "agents" });
+        onPreviewTarget: (target) => {
+          this.setAgentPreviewTarget(target);
+        },
+        onOpenAllAgents: (query) => {
+          this.ensureDashboardOverlay()?.open({ section: "agents", ...(query ? { query } : {}) });
         },
         onOpenAgentSettings: () => {
           this.ensureDashboardOverlay()?.open();
@@ -3515,6 +3520,7 @@ export class WorkspacePage {
         this.workspaceTabNodes.delete(id);
       }
     }
+    this.applyAgentPreviewMark();
 
     // Reconcile DOM order in-place so focused/hovered tabs are never destroyed
     // on periodic inventory refreshes.
@@ -4234,6 +4240,7 @@ export class WorkspacePage {
   // concurrently, and api.list() reconciles in the background.
   async switchToWorkspace(target: WorkspaceRecord, options?: Readonly<{ fromOverlay?: boolean; focusDraftScope?: string }>): Promise<WorkspaceSwitchOutcome> {
     if (this.torndown || this.saving || !this.opened || !this.view || !this.options.workspaceAPI) return "blocked";
+    this.setAgentPreviewTarget(undefined);
     this.agentsMenu?.close(false);
     // If the departing workspace's save queue is in conflict, keep the operator
     // here and surface the conflict row so one click resolves it instead of
@@ -6110,6 +6117,37 @@ export class WorkspacePage {
     for (const pane of this.panes.values()) {
       if (pane.cell.key === this.designated) pane.cell.element.dataset.wsDesignated = "true";
       else delete pane.cell.element.dataset.wsDesignated;
+    }
+    this.applyAgentPreviewMark();
+  }
+
+  private setAgentPreviewTarget(target?: AgentsMenuPreviewTarget): void {
+    if (this.torndown) return;
+    this.agentPreviewTarget = target;
+    this.applyAgentPreviewMark();
+  }
+
+  private applyAgentPreviewMark(): void {
+    for (const pane of this.panes.values()) {
+      delete pane.cell.element.dataset.wsAgentPreview;
+    }
+    for (const tab of this.workspaceTabNodes.values()) {
+      delete tab.dataset.wsAgentPreview;
+    }
+    const target = this.agentPreviewTarget;
+    if (!target || this.torndown) return;
+    const snap = this.inventory.latest();
+    for (const pane of this.panes.values()) {
+      if (this.resolvedPaneScope(pane, snap) === target.scope) {
+        pane.cell.element.dataset.wsAgentPreview = "true";
+        return;
+      }
+    }
+    if (target.workspaceId) {
+      const tab = this.workspaceTabNodes.get(target.workspaceId);
+      if (tab && tab.dataset.wsCurrent !== "true") {
+        tab.dataset.wsAgentPreview = "true";
+      }
     }
   }
 
@@ -9050,6 +9088,20 @@ export class WorkspacePage {
           const res = bridge.insertIntoComposer(text, expectedScope);
           return res === "staged_durable" || res === "staged_ephemeral";
         },
+        onStageForkCommand: async (command: string, targetRealm?: string, beforeFocus?: () => void) => {
+          const drawer = this.ensureQuickShellDrawer();
+          if (!drawer) return "unavailable";
+          const outcome = await drawer.openAndStageCommand(command, targetRealm, beforeFocus);
+          if (outcome === "failed") {
+            const copied = await copyTextDeviceLocal(command).catch(() => false);
+            this.showQuickShellToast(
+              copied
+                ? "Couldn't stage fork command in Quick Shell — copied to clipboard instead."
+                : "Couldn't stage fork command in Quick Shell.",
+            );
+          }
+          return outcome;
+        },
         onWorkspacesMutated: (records: readonly WorkspaceRecord[]) => {
           if (this.torndown) return;
           this.workspacesList = [...records];
@@ -9275,6 +9327,13 @@ export class WorkspacePage {
       this.flushPendingWorkBeforeUnload(false);
     }
     this.torndown = true;
+    this.agentPreviewTarget = undefined;
+    for (const pane of this.panes.values()) {
+      delete pane.cell.element.dataset.wsAgentPreview;
+    }
+    for (const tab of this.workspaceTabNodes.values()) {
+      delete tab.dataset.wsAgentPreview;
+    }
     this.switchRequestGeneration += 1;
     this.navigationGeneration += 1;
     this.clearResumeTimers();

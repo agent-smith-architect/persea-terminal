@@ -628,30 +628,37 @@ export function renderAgentGroupHead<T extends AgentGroupableItem>(
   group: AgentWorkspaceGroup<T>,
   options?: AgentGroupHeadOptions,
   doc: Document = document,
+  existing?: HTMLDivElement,
 ): HTMLDivElement {
-  const head = doc.createElement("div");
+  const head = existing ?? doc.createElement("div");
   head.className = "persea-agent-group__head";
   const folderVariant = group.kind === "current"
     ? (group.scratch ? "scratch" : "open")
     : group.kind === "none"
       ? "scratch"
       : "closed";
-  head.append(workspaceFolderIcon(folderVariant, "persea-agent-group__icon", doc));
+  const sig = `${group.kind}|${group.scratch ? 1 : 0}|${group.label}|${options?.unassignedHint ?? ""}|${group.attention ? 1 : 0}|${group.items.length}`;
+  if (existing && head.dataset.headSig === sig) {
+    return head;
+  }
+  head.dataset.headSig = sig;
+  const children: HTMLElement[] = [];
+  children.push(workspaceFolderIcon(folderVariant, "persea-agent-group__icon", doc) as unknown as HTMLElement);
   const name = doc.createElement("span");
   name.className = "persea-agent-group__name";
   name.textContent = group.label;
-  head.append(name);
+  children.push(name);
   if (group.kind === "current") {
     const tag = doc.createElement("span");
     tag.className = group.scratch ? "persea-pill" : "persea-pill persea-pill--accent";
     tag.textContent = group.scratch ? "Unsaved" : "Current";
-    head.append(tag);
+    children.push(tag);
   }
   if (group.kind === "none" && options?.unassignedHint) {
     const hint = doc.createElement("span");
     hint.className = "persea-agent-group__hint";
     hint.textContent = options.unassignedHint;
-    head.append(hint);
+    children.push(hint);
   }
   const meta = doc.createElement("span");
   meta.className = "persea-agent-group__meta";
@@ -665,7 +672,8 @@ export function renderAgentGroupHead<T extends AgentGroupableItem>(
   count.className = "persea-pill";
   count.textContent = String(group.items.length);
   meta.append(count);
-  head.append(meta);
+  children.push(meta);
+  head.replaceChildren(...children);
   return head;
 }
 
@@ -687,6 +695,7 @@ export type PastAgentRowModel = Readonly<{
   blockedReason?: "current" | "busy" | "closed";
   editing?: boolean;
   editFormId?: string;
+  workspaceLabel?: string;
   canInsertRef: boolean;
   insertDisabledTitle?: string;
   openInNewTab?: boolean;
@@ -1035,6 +1044,13 @@ export function createPastAgentRow(
     endedPart.className = "persea-agent-row__part";
     endedPart.textContent = endedText;
     parts.push(endedPart);
+    if (next.workspaceLabel) {
+      const wsPart = doc.createElement("span");
+      wsPart.className = "persea-agent-row__part persea-agent-row__workspace";
+      wsPart.textContent = next.workspaceLabel;
+      wsPart.title = next.workspaceLabel;
+      parts.push(wsPart);
+    }
     const handlePart = doc.createElement("span");
     handlePart.className = "persea-agent-row__part persea-agent-row__id";
     handlePart.textContent = record.handle;

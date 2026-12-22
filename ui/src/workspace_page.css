@@ -1110,6 +1110,33 @@ body[data-ws-theme="rose-pine-dawn"] .ws-workspace-quick-shell__count {
   background: var(--ws-accent);
 }
 
+/* Spatial hover / keyboard preview ring triggered from the Agents dropdown.
+   Neutral foreground ring stays visually distinct from the focused accent
+   border & dot, paints above xterm without layout shift, and works identically
+   on live and sleeping panes across all 8 themes. */
+.ws-cell[data-ws-agent-preview="true"] {
+  position: relative;
+}
+.ws-cell[data-ws-agent-preview="true"]::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: 14;
+  pointer-events: none;
+  border-radius: inherit;
+  border: 3px solid var(--ws-fg);
+  box-shadow: inset 0 0 0 1px var(--ws-bg);
+}
+@media (forced-colors: active) {
+  .ws-cell[data-ws-agent-preview="true"]::after {
+    border-color: Highlight;
+  }
+}
+.ws-workspace-header a.ws-workspace-tab[data-ws-agent-preview="true"] {
+  outline: 2px solid var(--ws-fg);
+  outline-offset: -2px;
+}
+
 /* Calm, focused workspace launch landing card. */
 .ws-landing {
   box-sizing: border-box;
