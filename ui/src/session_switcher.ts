@@ -493,6 +493,7 @@ export class SessionSwitcherView {
   private pastToggleLabelEl?: HTMLSpanElement;
   private pastToggleCountEl?: HTMLSpanElement;
   private pastRowsHostEl?: HTMLDivElement;
+  private searchHistoryBtnEl?: HTMLButtonElement;
   private pastAgents: readonly AgentRegistryRecord[] = [];
   private pastAgentsFetchedAtMs = 0;
   private pastAgentsAbort?: AbortController;
@@ -2297,21 +2298,24 @@ export class SessionSwitcherView {
       nextSections.push(section);
     }
 
-    const makeSearchAllHistoryBtn = (): HTMLButtonElement => {
-      const btn = document.createElement("button");
-      btn.type = "button";
-      btn.className = "persea-agents-menu__history-link";
-      btn.textContent = "Search all history";
-      btn.addEventListener("click", () => {
-        if (this.disposed) return;
-        const q = this.search.value.trim();
-        if (this.hostCallbacks.onOpenAllAgents) {
-          this.hostCallbacks.onOpenAllAgents(q || undefined);
-        } else {
-          window.location.assign("/#section=agents");
-        }
-      });
-      return btn;
+    const ensureSearchAllHistoryBtn = (): HTMLButtonElement => {
+      if (!this.searchHistoryBtnEl) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "persea-agents-menu__history-link";
+        btn.textContent = "Search all history";
+        this.cleanup.push(bindTapActivation(btn, () => {
+          if (this.disposed) return;
+          const q = this.search.value.trim();
+          if (this.hostCallbacks.onOpenAllAgents) {
+            this.hostCallbacks.onOpenAllAgents(q || undefined);
+          } else {
+            window.location.assign("/#section=agents");
+          }
+        }, () => undefined, () => btn.isConnected, this.options.interactionGeneration));
+        this.searchHistoryBtnEl = btn;
+      }
+      return this.searchHistoryBtnEl;
     };
 
     if (this.editingHandle && activeEditorEl && !editorMounted) {
@@ -2341,9 +2345,9 @@ export class SessionSwitcherView {
         : hiddenSubagents
           ? "Sub-agents are hidden"
           : "No agents running";
-      reconcileChildren(this.agentList, isSearching ? [empty, makeSearchAllHistoryBtn()] : [empty]);
+      reconcileChildren(this.agentList, isSearching ? [empty, ensureSearchAllHistoryBtn()] : [empty]);
     } else {
-      if (isSearching) nextSections.push(makeSearchAllHistoryBtn());
+      if (isSearching) nextSections.push(ensureSearchAllHistoryBtn());
       reconcileChildren(this.agentList, nextSections);
     }
 
