@@ -5494,6 +5494,13 @@ export class WorkspacePage {
       activeWorkspaceLabel: () => this.isScratch() ? "this workspace" : (this.record?.name ?? this.workspaceName),
       agentGroupOrder: () => ({ current: this.currentAgentGroupWorkspace(), saved: this.orderedWorkspaces() }),
       onOpenAllAgents: () => { this.ensureDashboardOverlay()?.open({ section: "agents" }); },
+      onOpenAgent: (target) => {
+        this.ensureDashboardOverlay()?.open({
+          section: "agents",
+          ...(target.agent ? { agent: target.agent } : {}),
+          ...(target.terminal ? { terminal: target.terminal } : {}),
+        });
+      },
       getFinishedKeys: () => this.agentTracker.finishedKeys(),
       onJumpNextAttention: () => this.jumpToNextAttentionAgent(),
       beforeSessionSwitch: (target: DashboardSession) => {
@@ -8827,7 +8834,7 @@ export class WorkspacePage {
       ? buildPaneAgentBadge(sess, prefs, this.agentTracker.isFinished(sess.agent?.handle ?? sess.draftScope))
       : undefined;
     pane.cell.setAgentBadge(badge);
-    pane.controller?.setAgentBadge(badge);
+    pane.controller?.setAgentBadge(badge, sess);
   }
 
   private markPaneViewedForAgents(pane: PaneRuntime): void {
@@ -8894,7 +8901,7 @@ export class WorkspacePage {
         ? buildPaneAgentBadge(sess, prefs, this.agentTracker.isFinished(sess.agent?.handle ?? sess.draftScope), nowMs)
         : undefined;
       pane.cell.setAgentBadge(badge);
-      pane.controller?.setAgentBadge(badge);
+      pane.controller?.setAgentBadge(badge, sess);
     }
 
     maybeDispatchAgentNotifications(obs, {

@@ -14,6 +14,7 @@ const packageJSON = JSON.parse(packageSource) as { scripts?: Record<string, stri
 const terminal_interactionBrowser = fs.readFileSync(path.join(process.cwd(), "test", "run_terminal_interaction_browser.cjs"), "utf8");
 const composerSource = fs.readFileSync(path.join(process.cwd(), "src", "composer.ts"), "utf8");
 const sessionSwitcherSource = fs.readFileSync(path.join(process.cwd(), "src", "session_switcher.ts"), "utf8");
+const terminalIdentityAgentsSource = fs.readFileSync(path.join(process.cwd(), "src", "terminal_identity_agents.ts"), "utf8");
 const tapActivationSource = fs.readFileSync(path.join(process.cwd(), "src", "tap_activation.ts"), "utf8");
 
 const assert = (condition: boolean, message: string): void => {
@@ -29,6 +30,7 @@ for (const [owner, ownerSource] of Object.entries({
   unified: source,
   composer: composerSource,
   sessionSwitcher: sessionSwitcherSource,
+  terminalIdentityAgents: terminalIdentityAgentsSource,
 })) {
   assert(!/addEventListener\(\s*["']click["']/.test(ownerSource), `${owner} persistent activation bypassed the classified helpers`);
   assert(!ownerSource.includes("() => 0"), `${owner} persistent activation silently substituted generation zero`);
@@ -38,9 +40,12 @@ assert(composerSource.includes("interactionGeneration(): number;")
   && composerSource.includes("this.options.interactionGeneration"), "Composer must require and consume owner interaction authority");
 assert(sessionSwitcherSource.includes("interactionGeneration(): number;")
   && sessionSwitcherSource.includes("this.options.interactionGeneration"), "SessionSwitcher must require and consume owner interaction authority");
+assert(terminalIdentityAgentsSource.includes("interactionGeneration(): number;")
+  && terminalIdentityAgentsSource.includes("this.host.interactionGeneration"), "TerminalIdentityAgents must require and consume owner interaction authority");
 assert((source.match(/new SessionSwitcherView\(\{/g) ?? []).length === 1
-  && (source.match(/interactionGeneration: \(\) => this\.keyInteractionGeneration/g) ?? []).length >= 2,
-"the unified SessionSwitcher instance and Composer must receive page interaction authority");
+  && (source.match(/new TerminalIdentityAgents\(\{/g) ?? []).length === 1
+  && (source.match(/interactionGeneration: \(\) => this\.keyInteractionGeneration/g) ?? []).length >= 3,
+"the unified SessionSwitcher, TerminalIdentityAgents, and Composer must receive page interaction authority");
 assert(/bindTapActivation\(\s*composerToggle,/.test(source), "toolbar Composer must use the scroll-safe generation fence");
 assert(tapActivationSource.includes("const armedPointers = new Map<number,")
   && tapActivationSource.includes("armedPointers.get(event.pointerId)")
@@ -52,8 +57,8 @@ assert(tapActivationSource.includes("const armedPointers = new Map<number,")
 assert(!source.includes('className = "persea-unified-session-switch"'), "top-bar session switch must be absent");
 assert(source.includes("controls.append(selectContext, paste, geometryReadout, quickActions, composerToggle)"), "the compact primary row must contain contextual Select/Copy, Paste, committed size, Quick actions and Composer in order");
 assert(source.includes('document.createElement("div");\n    identityDetails.className = "persea-unified-identity__details"'), "tag popover must be a neutral shell");
-assert(source.includes("identityInfoDrawer.append(aliasEditor, identityFacts)")
-  && source.includes("identityDetails.append(identityBar, identityInfoDrawer, identitySessionList, identitySessionStatus)"), "disclosed facts and switcher must have separate hosts");
+assert(source.includes("identityInfoDrawer.append(aliasEditor, identityFacts, this.identityAgents.details)")
+  && source.includes("identityDetails.append(identityBar, this.identityAgents.strip, identityInfoDrawer, identitySessionList, identitySessionStatus, this.identityAgents.statusRegion)"), "disclosed facts and switcher must have separate hosts");
 assert(source.includes("private sessionInventoryRequest?: Promise<void>"), "inventory loading must be one shared single flight");
 assert(source.includes("this.identitySessionSwitcher?.setInventory(inventory)"), "tag switcher must consume the shared inventory projection");
 assert(/bindTapActivation\(\s*tag,/.test(source), "the tag opener must preserve terminal focus");

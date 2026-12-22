@@ -11,6 +11,7 @@ import type { WorkspaceRecord } from "./workspace_api";
 import type { WidthRefitAttempt } from "./unified_terminal_geometry_types";
 import type { FileLinkTarget } from "./terminal_links";
 import type { AgentGroupOrderSource } from "./agent_groups";
+import type { TerminalIdentityAgentOpenTarget } from "./terminal_identity_agents";
 
 // The slice of VisualViewport the page consumes. Injected so a harness can
 // drive keyboard open/close; production passes nothing and the page reads
@@ -167,6 +168,9 @@ export type UnifiedTerminalPageOptions = Readonly<{
   // Workspace-owned sleep action shown in the session identity popover.
   // Disconnecting/sleeping the pane is owned by WorkspacePage, never by the page itself.
   onSleepPane?(): void;
+  // Opens Dashboard -> Agents filtered to a specific agent handle or terminal
+  // (used by the terminal identity popover's active/earlier agent links).
+  onOpenAgent?(target: TerminalIdentityAgentOpenTarget): void;
   // Optional operator-configured external file preview endpoint advertised by
   // GET /api/capabilities. Absent leaves external preview fallback disabled.
   filePreviewUrl?: string;

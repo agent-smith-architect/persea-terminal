@@ -35,6 +35,7 @@ import type { AgentInsertTarget } from "./agent_row";
 import type { AgentGroupOrderSource } from "./agent_groups";
 import { readAgentPreferences } from "./agent_preferences";
 import { AGENT_PATCHED_EVENT, type AgentRegistryRecord } from "./agent_registry_client";
+import { TerminalIdentityAgents } from "./terminal_identity_agents";
 import type { WorkspaceRecord } from "./workspace_api";
 import { createScrollbackControl, readScrollbackRows, readTerminalScrollbackRows, saveTerminalScrollbackRows, terminalScrollbackOverride, type ScrollbackRows } from "./scrollback_preferences";
 import { clampTerminalFontPx, overrideForTerminalFontFit, readTerminalFontOverride, resolveTerminalFontMode, resolvedTerminalFontEqual, saveTerminalFontOverride, terminalFontOverrideDiffersFromDefault, terminalFontScope, type ResolvedTerminalFont, type TerminalFontFit, type TerminalFontOverride } from "./terminal_font_preferences";
@@ -389,6 +390,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   private onOpenNotesCb?: UnifiedTerminalPageOptions["onOpenNotes"];
   private onQuickShellCb?: UnifiedTerminalPageOptions["onQuickShell"];
   private onSleepPaneCb?: UnifiedTerminalPageOptions["onSleepPane"];
+  private onOpenAgentCb?: UnifiedTerminalPageOptions["onOpenAgent"];
   private identitySleepButton?: HTMLButtonElement;
   private filesToolbarBtn?: HTMLButtonElement;
   private browseFilesTile?: HTMLButtonElement;
@@ -629,6 +631,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   private readonly identityInfoDrawer: HTMLElement;
   private identityInfoOpen = false;
   private readonly identityFacts: HTMLDListElement;
+  private readonly identityAgents: TerminalIdentityAgents;
   private readonly identitySessionList: HTMLElement;
   private readonly identitySessionStatus: HTMLElement;
   private identitySessionSwitcher?: SessionSwitcherView;
@@ -1055,6 +1058,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     ));
     identityBar.append(identityInfoToggle);
     this.onSleepPaneCb = options.onSleepPane;
+    this.onOpenAgentCb = options.onOpenAgent;
     const sleepButton = document.createElement("button");
     sleepButton.type = "button";
     sleepButton.className = "persea-unified-identity__bar-btn persea-unified-identity__sleep-btn";
@@ -1076,8 +1080,33 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.identitySleepButton = sleepButton;
     identityBar.append(sleepButton);
     const aliasEditor = this.createAliasEditor();
-    identityInfoDrawer.append(aliasEditor, identityFacts);
-    identityDetails.append(identityBar, identityInfoDrawer, identitySessionList, identitySessionStatus);
+    this.identityAgents = new TerminalIdentityAgents({
+      currentScope: () => this.pinnedAliasScope() ?? this.sessionDraftScope ?? null,
+      isLive: () => !this.closed,
+      interactionGeneration: () => this.keyInteractionGeneration,
+      toast: (message) => this.showToast(message, 2_400),
+      openAgents: (target) => {
+        this.setIdentityDetails(false);
+        if (this.onOpenAgentCb) {
+          this.onOpenAgentCb(target);
+          return;
+        }
+        const params = new URLSearchParams({ section: "agents" });
+        if (target.agent) params.set("agent", target.agent);
+        else if (target.terminal) params.set("terminal", target.terminal);
+        window.location.assign(`/#${params.toString()}`);
+      },
+      workspaceNamesForSession: (session) => this.sessionSwitchHostCallbacks.workspaceNamesForSession?.(session) ?? [],
+      destinationRealm: () => this.currentPaneRealm(),
+      currentTerminalKey: () => {
+        const scope = this.pinnedAliasScope() ?? this.sessionDraftScope;
+        const parsed = scope ? sessionScopeIdentity(scope) : undefined;
+        if (!parsed || !this.sessionName) return undefined;
+        return Object.freeze({ realm: parsed.realm, server: parsed.server, name: this.sessionName });
+      },
+    });
+    identityInfoDrawer.append(aliasEditor, identityFacts, this.identityAgents.details);
+    identityDetails.append(identityBar, this.identityAgents.strip, identityInfoDrawer, identitySessionList, identitySessionStatus, this.identityAgents.statusRegion);
     const tag = document.createElement("button");
     tag.type = "button";
     tag.className = "persea-unified-tag";
@@ -3832,6 +3861,11 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
         if ((inventory.readOrder ?? 0) > this.aliasFence) this.updateAliasSession(inventory);
         this.identitySessionSwitcher?.setInventory(inventory);
         this.syncStandaloneAgentsState(inventory.sessions);
+        if (this.options.workspaceCell) {
+          const currentScope = this.pinnedAliasScope() ?? this.sessionDraftScope ?? null;
+          const currentSession = currentScope ? inventory.sessions.find((s) => s.draftScope === currentScope) : undefined;
+          if (currentSession) this.identityAgents.setLive(currentSession, this.paneAgentBadge);
+        }
         this.agentsMenu?.sync();
         this.syncAgentsTile();
         if (this.identitySessionSwitcher && inventory.favoritesRevision !== undefined
@@ -3898,7 +3932,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   private syncStandaloneAgentsState(sessions: readonly DashboardSession[]): void {
     if (this.closed || this.options.workspaceCell) return;
     const prefs = readAgentPreferences(window.localStorage);
-    const currentScope = this.options.sessionSwitch?.currentDraftScope() ?? this.sessionDraftScope ?? null;
+    const currentScope = this.pinnedAliasScope() ?? this.sessionDraftScope ?? null;
     const viewed = new Set<string>();
     if (currentScope && isWindowFocusedForViewed(document)) viewed.add(currentScope);
     const nowMs = Date.now();
@@ -3916,9 +3950,9 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     const currentSession = currentScope ? sessions.find((s) => s.draftScope === currentScope) : undefined;
     if (currentSession) {
       const finished = this.standaloneAgentTracker.isFinished(currentSession.agent?.handle ?? currentSession.draftScope);
-      this.setAgentBadge(buildPaneAgentBadge(currentSession, prefs, finished, nowMs));
+      this.setAgentBadge(buildPaneAgentBadge(currentSession, prefs, finished, nowMs), currentSession);
     } else {
-      this.setAgentBadge(undefined);
+      this.setAgentBadge(undefined, undefined);
     }
     this.renderSessionTag();
     maybeDispatchAgentNotifications(obs, {
@@ -3971,6 +4005,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       }
       this.sessionInventoryFetchedAtMs = 0;
       this.identitySessionSwitcher?.render();
+      if (this.sessionInventory) this.syncStandaloneAgentsState(this.sessionInventory.sessions);
       this.agentsMenu?.sync();
       if (this.agentsMenu?.isOpen()) void this.agentsMenu.refresh(true);
       this.setIdentityDetails(false);
@@ -6523,6 +6558,8 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.hideFailureNotice();
     this.loadingPanel.hidden = false;
     this.updateGeometryControl();
+    this.identityAgents.reset();
+    this.setAgentBadge(undefined, undefined);
     this.setIdentityInfo(this.options.sessionSwitch === undefined);
     this.identitySessionSwitcher?.render();
   }
@@ -6635,6 +6672,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.liveSearchLayer.remove();
     this.liveLinkLayer.remove();
     this.clipboardPanel?.dispose();
+    this.identityAgents.dispose();
     this.agentsMenu?.dispose();
     this.agentsMenu = undefined;
     this.preferenceSubscription?.dispose();
@@ -7376,9 +7414,10 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     });
   }
 
-  setAgentBadge(badge: PaneAgentBadge | undefined): void {
+  setAgentBadge(badge: PaneAgentBadge | undefined, session: DashboardSession | undefined): void {
     if (this.closed) return;
     this.paneAgentBadge = badge;
+    this.identityAgents.setLive(session, badge);
     if (!badge) {
       this.identityAgentBadge.hidden = true;
       delete this.identityAgentBadge.dataset.agentTone;
@@ -7461,9 +7500,10 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     const readiness = this.readinessState(phase);
     const rows: Array<readonly [string, string]> = [["Status", readiness.label]];
     if (scope) rows.push(["Server", `${scope.realm} \u00b7 ${scope.server}`]);
+    const showAliasRow = !(this.options.aliasSession || this.options.sessionSwitch);
     if (this.sessionName) rows.push(["Session", this.sessionName]);
-    if (this.sessionAlias) rows.push(["Alias", this.sessionAlias]);
-    if (scope) rows.push(["Session id", scope.sessionId]);
+    if (this.sessionAlias && showAliasRow) rows.push(["Alias", this.sessionAlias]);
+    if (scope) rows.push(["tmux ID", scope.sessionId]);
     if (this.committedColumns > 0 && this.committedRows > 0) {
       rows.push(["Size", `${this.committedColumns}\u00d7${this.committedRows}`]);
     }
@@ -7489,6 +7529,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.identityInfoDrawer.hidden = !open;
     this.identityInfoToggle.setAttribute("aria-expanded", String(open));
     if (open) this.renderIdentityDetails(this.connectionPhase());
+    this.identityAgents.setInfoVisible(!this.identityDetails.hidden && this.identityInfoOpen);
   }
 
   // Presentation only, exactly like the overflow popover: it writes its own
@@ -7499,6 +7540,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     // A press on a row of its session list belongs to the panel as shown.
     this.keyInteractionGeneration++;
     if (open && !coordinated) this.claimPopover("tag");
+    this.identityDetails.hidden = !open;
     if (open) {
       this.renderIdentityDetails(this.connectionPhase());
       if (this.options.aliasSession || this.options.sessionSwitch) void this.loadSessionInventory(true);
@@ -7506,7 +7548,6 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       this.identitySessionSwitcher?.onClose();
       this.setIdentityInfo(this.options.sessionSwitch === undefined);
     }
-    this.identityDetails.hidden = !open;
     if (open && this.workspaceCellMode) {
       const toolbarRect = this.identityTag.closest(".persea-unified-toolbar")?.getBoundingClientRect() ?? this.identityTag.getBoundingClientRect();
       const visibleBottom = this.visualViewportHeight ?? window.innerHeight;
@@ -7522,6 +7563,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       this.identityDetails.removeAttribute("data-workspace-align");
     }
     if (open) this.identitySessionSwitcher?.onOpen();
+    this.identityAgents.setInfoVisible(open && this.identityInfoOpen);
     this.identityTag.setAttribute("aria-expanded", open ? "true" : "false");
     if (!open && this.popoverOwner === "tag") this.popoverOwner = "none";
   }
@@ -9145,6 +9187,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     onOpenNotes?: UnifiedTerminalPageOptions["onOpenNotes"];
     onQuickShell?: UnifiedTerminalPageOptions["onQuickShell"];
     onSleepPane?: UnifiedTerminalPageOptions["onSleepPane"];
+    onOpenAgent?: UnifiedTerminalPageOptions["onOpenAgent"];
   }>): void {
     if (this.closed) return;
     this.claimFocusPolicy = next.claimFocusOnCommit;
@@ -9156,6 +9199,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.onOpenNotesCb = next.onOpenNotes;
     this.onQuickShellCb = next.onQuickShell;
     this.onSleepPaneCb = next.onSleepPane;
+    this.onOpenAgentCb = next.onOpenAgent;
     if (this.identitySleepButton) {
       this.identitySleepButton.hidden = !this.onSleepPaneCb;
     }
