@@ -183,26 +183,30 @@ type agentRealmObservation struct {
 }
 
 type agentRegistryFilter struct {
-	Realm       string
-	BrokerUID   *uint32
-	Status      string // "live" | "past" | "all"
-	Kind        string
-	Role        string
-	Workspace   string // workspace ID or name substring/exact
-	Terminal    string // "realm/server/name" or bare terminal name
-	Query       string
-	Since       time.Duration
-	Limit       int
-	Cursor      string
-	ShowSubOnly bool
-	LineageOnly bool
+	Realm               string
+	BrokerUID           *uint32
+	Status              string // "live" | "past" | "all"
+	Kind                string
+	Role                string
+	Workspace           string // workspace ID or name substring/exact
+	LastWorkspace       string // exact last-seen workspace ID or "__none__"
+	Terminal            string // "realm/server/name" or bare terminal name
+	TerminalIncarnation string // exact browser authority draft_scope JSON string
+	WorkspaceCatalog    map[string]string
+	Query               string
+	Since               time.Duration
+	Limit               int
+	Cursor              string
+	ShowSubOnly         bool
+	LineageOnly         bool
 }
 
 type agentRegistryCounts struct {
-	Live       int `json:"live"`
-	Past       int `json:"past"`
-	Subagents  int `json:"subagents"`
-	Standalone int `json:"standalone,omitempty"`
+	Live            int            `json:"live"`
+	Past            int            `json:"past"`
+	Subagents       int            `json:"subagents"`
+	Standalone      int            `json:"standalone,omitempty"`
+	PastByWorkspace map[string]int `json:"past_by_workspace,omitempty"`
 }
 
 type agentRegistryStore struct {
@@ -653,47 +657,113 @@ func sanitizeAgentWorkspaceRef(w AgentWorkspaceRef) (AgentWorkspaceRef, bool) {
 	return AgentWorkspaceRef{ID: cleanID, Name: cleanName}, true
 }
 
+// mergeVisitWorkspaces maintains a visit's workspace history in most-recent-first
+// order without adding a new persisted schema field (preserving strict-decode
+// rollback compatibility). Newly added memberships move to the very front,
+// still-present memberships stay ahead of removed ones while preserving their
+// prior relative recency order (updating names), and earlier historical
+// workspaces trail behind, capped at agentRegistryMaxWorkspacesPerVisit.
 func mergeVisitWorkspaces(existing, incoming []AgentWorkspaceRef) ([]AgentWorkspaceRef, bool, bool) {
 	if len(incoming) == 0 {
 		return existing, false, false
 	}
-	byID := make(map[string]int, len(existing))
-	out := make([]AgentWorkspaceRef, len(existing))
-	copy(out, existing)
-	for i, w := range out {
-		byID[w.ID] = i
-	}
-	changed := false
+	incomingByID := make(map[string]AgentWorkspaceRef, min(len(incoming), agentRegistryMaxWorkspacesPerVisit))
+	incomingOrder := make([]AgentWorkspaceRef, 0, min(len(incoming), agentRegistryMaxWorkspacesPerVisit))
 	truncated := false
 	for _, raw := range incoming {
 		w, ok := sanitizeAgentWorkspaceRef(raw)
 		if !ok {
 			continue
 		}
-		if idx, ok := byID[w.ID]; ok {
-			if out[idx].Name != w.Name {
-				out[idx].Name = w.Name
-				changed = true
-			}
+		if _, dup := incomingByID[w.ID]; dup {
 			continue
 		}
-		if len(out) >= agentRegistryMaxWorkspacesPerVisit {
+		// Cap incoming memberships at the per-visit budget so a terminal in >16
+		// workspaces simultaneously never oscillates across polls.
+		if len(incomingOrder) >= agentRegistryMaxWorkspacesPerVisit {
 			truncated = true
 			continue
 		}
-		byID[w.ID] = len(out)
+		incomingByID[w.ID] = w
+		incomingOrder = append(incomingOrder, w)
+	}
+	if len(incomingOrder) == 0 {
+		return existing, false, truncated
+	}
+	existingIDs := make(map[string]bool, len(existing))
+	for _, w := range existing {
+		existingIDs[w.ID] = true
+	}
+
+	out := make([]AgentWorkspaceRef, 0, min(len(existing)+len(incomingOrder), agentRegistryMaxWorkspacesPerVisit))
+	appendCapped := func(w AgentWorkspaceRef) {
+		if len(out) >= agentRegistryMaxWorkspacesPerVisit {
+			truncated = true
+			return
+		}
 		out = append(out, w)
-		changed = true
 	}
-	if changed {
-		sort.Slice(out, func(i, j int) bool {
-			if out[i].Name != out[j].Name {
-				return out[i].Name < out[j].Name
+	// 1. Newly joined workspaces first (most recent membership addition).
+	for _, w := range incomingOrder {
+		if !existingIDs[w.ID] {
+			appendCapped(w)
+		}
+	}
+	// 2. Currently active workspaces that were already present, preserving their
+	// relative recency order so alphabetically sorted multi-workspace snapshots
+	// never clobber recency or churn disk writes.
+	for _, w := range existing {
+		if cur, ok := incomingByID[w.ID]; ok {
+			appendCapped(cur)
+		}
+	}
+	// 3. Prior historical workspaces no longer currently containing this terminal.
+	for _, w := range existing {
+		if _, ok := incomingByID[w.ID]; !ok {
+			appendCapped(w)
+		}
+	}
+	changed := len(out) != len(existing)
+	if !changed {
+		for i := range out {
+			if out[i].ID != existing[i].ID || out[i].Name != existing[i].Name {
+				changed = true
+				break
 			}
-			return out[i].ID < out[j].ID
-		})
+		}
 	}
-	return out, changed, truncated
+	if !changed {
+		return existing, false, truncated
+	}
+	return out, true, truncated
+}
+
+// resolveRecordLastWorkspace returns the most recently observed workspace across
+// rec.Visits (newest visit first, index 0 within each visit). When wsCatalog is
+// non-nil, live workspace names are resolved by ID and missing IDs are flagged
+// deleted=true so renamed workspaces stay grouped under their live name and
+// deleted workspaces route to "Not in a workspace" with a "was: Name" cue.
+func resolveRecordLastWorkspace(rec *AgentRegistryRecord, wsCatalog map[string]string) (AgentWorkspaceRef, bool, bool) {
+	if rec == nil {
+		return AgentWorkspaceRef{}, false, false
+	}
+	for i := len(rec.Visits) - 1; i >= 0; i-- {
+		if len(rec.Visits[i].Workspaces) == 0 {
+			continue
+		}
+		ref := rec.Visits[i].Workspaces[0]
+		if wsCatalog != nil {
+			if liveName, ok := wsCatalog[ref.ID]; ok {
+				if liveName != "" {
+					ref.Name = liveName
+				}
+				return ref, true, false
+			}
+			return ref, true, true
+		}
+		return ref, true, false
+	}
+	return AgentWorkspaceRef{}, false, false
 }
 
 func (s *agentRegistryStore) clearMissingVisitLocked(handle string, visit uint32) {
@@ -1054,24 +1124,20 @@ func (s *agentRegistryStore) observeRealm(obs agentRealmObservation) (map[string
 				}
 			}
 			wsCopy := make([]AgentWorkspaceRef, 0, min(len(sess.Workspaces), agentRegistryMaxWorkspacesPerVisit))
+			wsSeen := make(map[string]bool, len(sess.Workspaces))
 			wsTrunc := false
 			for _, raw := range sess.Workspaces {
 				cleanWS, wsOK := sanitizeAgentWorkspaceRef(raw)
-				if !wsOK {
+				if !wsOK || wsSeen[cleanWS.ID] {
 					continue
 				}
+				wsSeen[cleanWS.ID] = true
 				if len(wsCopy) >= agentRegistryMaxWorkspacesPerVisit {
 					wsTrunc = true
 					break
 				}
 				wsCopy = append(wsCopy, cleanWS)
 			}
-			sort.Slice(wsCopy, func(i, j int) bool {
-				if wsCopy[i].Name != wsCopy[j].Name {
-					return wsCopy[i].Name < wsCopy[j].Name
-				}
-				return wsCopy[i].ID < wsCopy[j].ID
-			})
 			visit := AgentVisitRecord{
 				Visit:                     rec.VisitCount,
 				Server:                    sess.Server,
@@ -1110,8 +1176,10 @@ func (s *agentRegistryStore) observeRealm(obs agentRealmObservation) (map[string
 				matchedVisit.TerminalAlias = cleanTerminalAlias
 				markLifecycleDirty()
 			}
+			markerGenChanged := false
 			if markerGen != "" && matchedVisit.MarkerGen != markerGen {
 				matchedVisit.MarkerGen = markerGen
+				markerGenChanged = true
 				markLifecycleDirty()
 			}
 			if witnessSource != "" && matchedVisit.WitnessSource != witnessSource {
@@ -1127,7 +1195,7 @@ func (s *agentRegistryStore) observeRealm(obs agentRealmObservation) (map[string
 				matchedVisit.ReadEligible = readEligible
 				markLifecycleDirty()
 			}
-			if occ.LaunchCWD != "" && matchedVisit.LaunchCWD != occ.LaunchCWD {
+			if occ.LaunchCWD != "" && (matchedVisit.LaunchCWD == "" || (markerGenChanged && matchedVisit.LaunchCWD != occ.LaunchCWD)) {
 				matchedVisit.LaunchCWD = occ.LaunchCWD
 				markLifecycleDirty()
 			}
@@ -1168,7 +1236,7 @@ func (s *agentRegistryStore) observeRealm(obs agentRealmObservation) (map[string
 				visit: matchedVisit.Visit,
 				role:  occ.Role,
 				title: occ.Title,
-				cwd:   occ.LaunchCWD,
+				cwd:   matchedVisit.LaunchCWD,
 			}
 		}
 
@@ -2351,6 +2419,19 @@ func recordMatchesFilter(rec *AgentRegistryRecord, f agentRegistryFilter, now ti
 			return false
 		}
 	}
+	if f.LastWorkspace != "" {
+		lwNeedle := strings.TrimSpace(f.LastWorkspace)
+		ref, hasWS, deleted := resolveRecordLastWorkspace(rec, f.WorkspaceCatalog)
+		if lwNeedle == "__none__" || lwNeedle == "__unassigned__" {
+			if hasWS && !deleted {
+				return false
+			}
+		} else {
+			if !hasWS || deleted || ref.ID != lwNeedle {
+				return false
+			}
+		}
+	}
 	if f.Terminal != "" {
 		needle := strings.TrimSpace(f.Terminal)
 		parts := strings.Split(needle, "/")
@@ -2362,6 +2443,18 @@ func recordMatchesFilter(rec *AgentRegistryRecord, f agentRegistryFilter, now ti
 					break
 				}
 			} else if strings.EqualFold(v.Terminal, needle) || strings.EqualFold(v.TerminalAlias, needle) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return false
+		}
+	}
+	if f.TerminalIncarnation != "" {
+		matched := false
+		for _, v := range rec.Visits {
+			if v.Authority.Valid() && authorityDraftScopeString(v.Authority) == f.TerminalIncarnation {
 				matched = true
 				break
 			}
@@ -2432,6 +2525,15 @@ func (s *agentRegistryStore) list(f agentRegistryFilter) ([]AgentRegistryRecord,
 			counts.Live++
 		} else {
 			counts.Past++
+			if counts.PastByWorkspace == nil {
+				counts.PastByWorkspace = map[string]int{}
+			}
+			ref, hasWS, deleted := resolveRecordLastWorkspace(rec, f.WorkspaceCatalog)
+			if !hasWS || deleted {
+				counts.PastByWorkspace["__none__"]++
+			} else {
+				counts.PastByWorkspace[ref.ID]++
+			}
 		}
 		if f.LineageOnly {
 			ln, hasLin := linMap[rec.Handle]

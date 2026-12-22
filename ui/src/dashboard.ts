@@ -49,6 +49,7 @@ import {
 } from "./agent_edit_form";
 import {
   buildLineageForest,
+  lineageAncestorKeys,
   renderLineageForestDOM,
 } from "./agent_lineage_view";
 import {
@@ -770,6 +771,10 @@ export class Dashboard {
   private agentRegistryLoadingMore = false;
   private agentRegistryError = "";
   private agentRegistryNextCursor?: string;
+  private agentFilteredPastRecords = new Map<string, AgentRegistryRecord>();
+  private agentFilteredRecordsKey = "";
+  private agentFilteredNextCursor = new Map<string, string>();
+  private agentFilteredExhausted = new Set<string>();
   private agentRegistrySerial = 0;
   private agentLineageRecords: readonly AgentRegistryRecord[] = [];
   private agentLineageStandaloneCount = 0;
@@ -787,6 +792,9 @@ export class Dashboard {
   private readonly agentEditDrafts = new Map<string, AgentEditDraft>();
   private readonly agentTracker = new AgentActivityTracker();
   private pendingAgentFocusHandle?: string;
+  private pendingLineageFocusHandle?: string;
+  private highlightedLineageHandle?: string;
+  private lineageHighlightTimer?: ReturnType<typeof setTimeout>;
   private agentEditDialog?: HTMLDialogElement;
   private agentEditReturnFocus?: HTMLElement;
   private readonly terminalAgentsCache = new Map<string, Readonly<{ at: number; items: readonly AgentRegistryRecord[]; nextCursor?: string }>>();
@@ -2181,6 +2189,7 @@ export class Dashboard {
     this.stopPeriodicRefresh();
     window.clearTimeout(this.refreshRetry);
     if (this.statusTransientTimer !== undefined) { clearTimeout(this.statusTransientTimer); this.statusTransientTimer = undefined; }
+    if (this.lineageHighlightTimer !== undefined) { clearTimeout(this.lineageHighlightTimer); this.lineageHighlightTimer = undefined; }
     for (const timer of this.agentRefTimers.values()) clearTimeout(timer);
     this.agentRefTimers.clear();
     if (this.agentEditDialog) { this.agentEditDialog.close(); this.agentEditDialog.remove(); this.agentEditDialog = undefined; }
@@ -5137,6 +5146,26 @@ export class Dashboard {
       if (this.agentPastPageLimit <= AGENT_PAST_PAGE_STEP || !this.agentRegistryNextCursor) {
         this.agentRegistryNextCursor = resp.nextCursor;
       }
+      // Preserve loaded filtered past results across background 15s refreshes
+      // while the active filter key is unchanged so "Search older history"
+      // results never disappear under the user's cursor; refresh any matching
+      // handles in place and clear stale buckets only when the filter changed.
+      const currentKey = this.currentAgentFilterKey();
+      const hasActiveFilter = this.agentSearchQuery.trim() !== ""
+        || this.agentWorkspaceFilterId !== ""
+        || this.agentTerminalFilter !== "";
+      if (!hasActiveFilter || this.agentFilteredRecordsKey !== currentKey) {
+        this.agentFilteredPastRecords.clear();
+        this.agentFilteredRecordsKey = "";
+        this.agentFilteredNextCursor.clear();
+        this.agentFilteredExhausted.clear();
+      } else {
+        for (const [h, fresh] of nextMap) {
+          if (this.agentFilteredPastRecords.has(h)) {
+            this.agentFilteredPastRecords.set(h, fresh);
+          }
+        }
+      }
       this.agentRegistryLoaded = true;
       this.agentRegistryError = "";
       this.terminalAgentsCache.clear();
@@ -5152,9 +5181,68 @@ export class Dashboard {
     }
   }
 
+  private currentAgentFilterKey(): string {
+    return JSON.stringify([this.agentSearchQuery.trim().toLowerCase(), this.agentWorkspaceFilterId, this.agentTerminalFilter]);
+  }
+
   private async loadMorePastAgents(): Promise<void> {
     if (this.destroyed || this.agentRegistryLoadingMore) return;
     this.agentPastPageLimit += AGENT_PAST_PAGE_STEP;
+    const queryTrimmed = this.agentSearchQuery.trim();
+    const hasFilter = queryTrimmed !== "" || this.agentWorkspaceFilterId !== "" || this.agentTerminalFilter !== "";
+    if (hasFilter && this.agentRegistryNextCursor) {
+      const filterKey = this.currentAgentFilterKey();
+      if (!this.agentFilteredExhausted.has(filterKey)) {
+        this.agentRegistryLoadingMore = true;
+        const loadSerial = ++this.agentLoadMoreSerial;
+        const cursor = this.agentFilteredNextCursor.get(filterKey);
+        const wsParam = this.agentWorkspaceFilterId === UNASSIGNED_AGENT_GROUP_KEY
+          ? "__unassigned__"
+          : this.agentWorkspaceFilterId;
+        try {
+          const resp = await fetchAgentSessions({
+            status: "past",
+            limit: 50,
+            ...(queryTrimmed ? { q: queryTrimmed } : {}),
+            ...(wsParam ? { workspace: wsParam } : {}),
+            ...(this.agentTerminalFilter ? { terminal: this.agentTerminalFilter } : {}),
+            ...(cursor ? { cursor } : {}),
+          }, this.fetcher);
+          if (this.destroyed || loadSerial !== this.agentLoadMoreSerial) return;
+          if (this.agentFilteredRecordsKey !== filterKey) {
+            this.agentFilteredPastRecords.clear();
+            this.agentFilteredRecordsKey = filterKey;
+          }
+          for (const rec of resp.items) {
+            const cachedDetail = this.agentDetailsCache.get(rec.handle);
+            if (cachedDetail && cachedDetail.revision === rec.revision && cachedDetail.visits && !rec.visits) {
+              const merged = Object.freeze({ ...rec, visits: cachedDetail.visits });
+              this.agentFilteredPastRecords.set(rec.handle, merged);
+              this.agentDetailsCache.set(rec.handle, merged);
+            } else {
+              if (cachedDetail) this.agentDetailsCache.delete(rec.handle);
+              this.agentFilteredPastRecords.set(rec.handle, rec);
+            }
+          }
+          this.agentProjectionEpoch += 1;
+          this.agentRegistryCounts = resp.counts;
+          if (resp.nextCursor) {
+            this.agentFilteredNextCursor.set(filterKey, resp.nextCursor);
+          } else {
+            this.agentFilteredNextCursor.delete(filterKey);
+            this.agentFilteredExhausted.add(filterKey);
+          }
+        } catch {
+          if (loadSerial === this.agentLoadMoreSerial) {
+            this.announceTransientStatus("Couldn't load more past agents.");
+          }
+        } finally {
+          if (loadSerial === this.agentLoadMoreSerial) this.agentRegistryLoadingMore = false;
+        }
+      }
+      if (!this.destroyed && !this.agentsPanel.hidden) this.renderAgentsSection();
+      return;
+    }
     const pastCount = Array.from(this.agentRegistryRecords.values()).filter((r) => r.status !== "live").length;
     if (this.agentRegistryNextCursor && pastCount < this.agentPastPageLimit) {
       this.agentRegistryLoadingMore = true;
@@ -5427,10 +5515,22 @@ export class Dashboard {
 
     const unverified: UnifiedAgentEntry[] = [];
     const past: UnifiedAgentEntry[] = [];
-    for (const rawRec of this.agentRegistryRecords.values()) {
-      if (seenLiveHandles.has(rawRec.handle)) continue;
+    const activeFilterKey = this.currentAgentFilterKey();
+    const includeFilteredExtras = this.agentFilteredPastRecords.size > 0
+      && this.agentFilteredRecordsKey === activeFilterKey
+      && (this.agentSearchQuery.trim() !== "" || this.agentWorkspaceFilterId !== "" || this.agentTerminalFilter !== "");
+    const seenPastHandles = new Set<string>();
+    const combinedRecords: AgentRegistryRecord[] = Array.from(this.agentRegistryRecords.values());
+    if (includeFilteredExtras) {
+      for (const rec of this.agentFilteredPastRecords.values()) {
+        if (!this.agentRegistryRecords.has(rec.handle)) combinedRecords.push(rec);
+      }
+    }
+    for (const rawRec of combinedRecords) {
+      if (seenLiveHandles.has(rawRec.handle) || seenPastHandles.has(rawRec.handle)) continue;
       if (rawRec.status === "live") continue;
       if (!isAgentProviderEnabled(rawRec.provider.kind, this.agentPrefs)) continue;
+      seenPastHandles.add(rawRec.handle);
       const rec = rawRec;
       const lastTerm = rec.terminals[0];
       const terminalAlive = Boolean(lastTerm?.alive);
@@ -5814,9 +5914,11 @@ export class Dashboard {
       list.replaceChildren(...shown.map((entry) => this.createAgentCardElement(entry, [], nowMs)));
       body.append(list);
       const remainingLoaded = matchedPast.length - shown.length;
-      const hasMoreRemote = Boolean(this.agentRegistryNextCursor) && !hasFilter;
+      const filterKey = hasFilter ? this.currentAgentFilterKey() : "";
+      const hasMoreRemote = Boolean(this.agentRegistryNextCursor)
+        && (!hasFilter || !this.agentFilteredExhausted.has(filterKey));
       if (remainingLoaded > 0 || hasMoreRemote) {
-        const moreBtn = element("button", "agent-past-more", "Show 10 more");
+        const moreBtn = element("button", "agent-past-more", hasFilter && remainingLoaded <= 0 ? "Search older history" : "Show 10 more");
         moreBtn.type = "button";
         moreBtn.disabled = this.agentRegistryLoadingMore;
         moreBtn.addEventListener("click", () => void this.loadMorePastAgents());
@@ -5850,6 +5952,14 @@ export class Dashboard {
         children.push(showSubsBtn);
       } else if (hasFilter) {
         assignText(emptyP, queryTrimmed ? `No agents match \u201c${queryTrimmed}\u201d.` : "No agents match this filter.");
+        const filterKey = this.currentAgentFilterKey();
+        if (this.agentStatusFilter !== "live" && Boolean(this.agentRegistryNextCursor) && !this.agentFilteredExhausted.has(filterKey)) {
+          const searchOlderBtn = element("button", "agent-past-more", "Search older history");
+          searchOlderBtn.type = "button";
+          searchOlderBtn.disabled = this.agentRegistryLoadingMore;
+          searchOlderBtn.addEventListener("click", () => void this.loadMorePastAgents());
+          children.push(searchOlderBtn);
+        }
         const clearBtn = element("button", undefined, "Clear filter");
         clearBtn.type = "button";
         clearBtn.addEventListener("click", () => {
@@ -6046,10 +6156,15 @@ export class Dashboard {
           lBtn.type = "button";
           lBtn.title = `View lineage (parent ${entryLineage.parentHandle})`;
           lBtn.addEventListener("click", () => {
+            const target = entryLineage.parentHandle!;
+            this.pendingLineageFocusHandle = target;
             this.agentViewMode = "lineage";
             writeAgentViewPref("lineage");
             this.syncAgentUrlHash();
-            if (!this.agentLineageLoaded && !this.agentLineageLoading) void this.refreshAgentLineage(false);
+            const targetLoaded = this.agentLineageLoaded && this.agentLineageRecords.some((r) => r.handle === target);
+            if (!targetLoaded) {
+              void this.refreshAgentLineage(true);
+            }
             this.renderAgentsSection();
           });
           lSpan.append(lBtn);
@@ -6394,6 +6509,7 @@ export class Dashboard {
               this.pendingAgentDeleteConfirm.delete(handle);
               this.expandedAgents.delete(handle);
               this.agentRegistryRecords.delete(handle);
+              this.agentFilteredPastRecords.delete(handle);
               this.agentDetailsCache.delete(handle);
               this.agentRegistryCounts = Object.freeze({
                 ...this.agentRegistryCounts,
@@ -6412,6 +6528,7 @@ export class Dashboard {
             if (res.kind === "not_found") {
               this.pendingAgentDeleteConfirm.delete(handle);
               this.agentRegistryRecords.delete(handle);
+              this.agentFilteredPastRecords.delete(handle);
               this.agentDetailsCache.delete(handle);
               this.renderAgentsSection();
               this.announceTransientStatus(res.message);
@@ -6485,10 +6602,22 @@ export class Dashboard {
     const activeNodeKey = activeBefore?.closest<HTMLElement>(".lineage-node")?.dataset.nodeKey;
     const activeFocusSlot = activeBefore?.dataset.focusSlot;
 
+    if (this.pendingLineageFocusHandle) {
+      const targetHandle = this.pendingLineageFocusHandle;
+      const ancestors = lineageAncestorKeys(enabledRecords, targetHandle);
+      let collapseChanged = false;
+      for (const anc of ancestors) {
+        if (this.collapsedLineageHandles.delete(anc)) collapseChanged = true;
+        this.expandedLineageHandles.add(anc);
+      }
+      if (collapseChanged) writeCollapsedLineageHandles(this.collapsedLineageHandles);
+    }
+
     const forest = buildLineageForest(enabledRecords, {
       collapsedHandles: this.collapsedLineageHandles,
       expandedHandles: this.expandedLineageHandles,
       ...(matchedHandles ? { matchedHandles } : {}),
+      ...(this.pendingLineageFocusHandle ? { ensureVisibleHandle: this.pendingLineageFocusHandle } : {}),
     });
 
     const countLabel = this.agentLineageLoading && !this.agentLineageLoaded
@@ -6501,6 +6630,7 @@ export class Dashboard {
 
     const canInsertRef = this.host.kind === "overlay" && Boolean(this.host.onInsertReference && this.host.getInsertTarget?.());
     const collapsedLookup = new Map(forest.nodes.map((n) => [n.key, n.collapsed]));
+    const activeHighlight = this.pendingLineageFocusHandle ?? this.highlightedLineageHandle;
     const treeDom = renderLineageForestDOM(
       forest,
       {
@@ -6510,6 +6640,7 @@ export class Dashboard {
         ...(this.agentLineageError ? { error: this.agentLineageError } : {}),
         nowMs,
         canInsertRef,
+        ...(activeHighlight ? { highlightHandle: activeHighlight } : {}),
         doc: document,
       },
       {
@@ -6593,6 +6724,34 @@ export class Dashboard {
       },
     );
     this.agentListContainer.replaceChildren(treeDom);
+    if (this.pendingLineageFocusHandle) {
+      const targetHandle = this.pendingLineageFocusHandle;
+      const targetNode = this.agentListContainer.querySelector<HTMLElement>(
+        `.lineage-node[data-node-key="${CSS.escape(targetHandle)}"]`,
+      );
+      if (targetNode) {
+        this.pendingLineageFocusHandle = undefined;
+        this.highlightedLineageHandle = targetHandle;
+        targetNode.dataset.highlighted = "true";
+        if (this.lineageHighlightTimer !== undefined) clearTimeout(this.lineageHighlightTimer);
+        this.lineageHighlightTimer = setTimeout(() => {
+          this.lineageHighlightTimer = undefined;
+          if (this.highlightedLineageHandle === targetHandle) {
+            this.highlightedLineageHandle = undefined;
+          }
+          for (const el of this.agentListContainer.querySelectorAll<HTMLElement>('.lineage-node[data-highlighted="true"]')) {
+            delete el.dataset.highlighted;
+          }
+        }, 2_400);
+        targetNode.scrollIntoView({ block: "center" });
+        targetNode.querySelector<HTMLElement>('[data-focus-slot="main"], [data-focus-slot="toggle"]')?.focus({ preventScroll: true });
+        return;
+      }
+      // If lineage has finished loading and target isn't present (e.g. filtered out), clear pending.
+      if (this.agentLineageLoaded && !this.agentLineageLoading) {
+        this.pendingLineageFocusHandle = undefined;
+      }
+    }
     if (activeBefore && !activeBefore.isConnected && activeNodeKey) {
       const nodeEl = this.agentListContainer.querySelector<HTMLElement>(`.lineage-node[data-node-key="${CSS.escape(activeNodeKey)}"]`);
       const target = (activeFocusSlot

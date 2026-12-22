@@ -1290,12 +1290,12 @@ func TestAgentRegistryCachedLiveLookupOnRefreshZero(t *testing.T) {
 	if err != nil || !found || rec.Status != "ended" {
 		t.Fatalf("expected ended record, got found=%v err=%v status=%s", found, err, rec.Status)
 	}
-	view := projectAgentRecord(rec, false, true, liveSessionLookupResult{aliveByAuth: cachedLocal, nameByAuth: cachedNames}, map[string][]AgentWorkspaceRef{}, nil)
+	view := projectAgentRecord(rec, false, true, liveSessionLookupResult{aliveByAuth: cachedLocal, nameByAuth: cachedNames}, map[string][]AgentWorkspaceRef{}, nil, nil)
 	if len(view.Terminals) != 1 || !view.Terminals[0].Alive || view.Terminals[0].DraftScope != authorityDraftScopeString(authOrig) {
 		t.Fatalf("expected past agent terminal alive=true with incarnation draft_scope via cached lookup, got %+v", view.Terminals)
 	}
 	// Descriptor projection (includeDraftScope=false) MUST NEVER leak draft_scope.
-	descView := projectAgentRecord(rec, false, false, liveSessionLookupResult{aliveByAuth: cachedLocal, nameByAuth: cachedNames}, map[string][]AgentWorkspaceRef{}, nil)
+	descView := projectAgentRecord(rec, false, false, liveSessionLookupResult{aliveByAuth: cachedLocal, nameByAuth: cachedNames}, map[string][]AgentWorkspaceRef{}, nil, nil)
 	if descView.Terminals[0].DraftScope != "" {
 		t.Fatalf("non-browser projection must omit draft_scope, got %q", descView.Terminals[0].DraftScope)
 	}
@@ -1318,7 +1318,7 @@ func TestAgentRegistryCachedLiveLookupOnRefreshZero(t *testing.T) {
 		t.Fatalf("observe rename+reuse: %v", err)
 	}
 	cachedRenamed, renamedNames := store.cachedLiveAuths("local", map[string]bool{"local": true})
-	viewRenamed := projectAgentRecord(rec, false, true, liveSessionLookupResult{aliveByAuth: cachedRenamed, nameByAuth: renamedNames}, map[string][]AgentWorkspaceRef{}, nil)
+	viewRenamed := projectAgentRecord(rec, false, true, liveSessionLookupResult{aliveByAuth: cachedRenamed, nameByAuth: renamedNames}, map[string][]AgentWorkspaceRef{}, nil, nil)
 	if len(viewRenamed.Terminals) != 1 || !viewRenamed.Terminals[0].Alive || viewRenamed.Terminals[0].Name != "term-renamed" || viewRenamed.Terminals[0].DraftScope != authorityDraftScopeString(authOrig) {
 		t.Fatalf("rename+reuse must project current name term-renamed and original $10 draft_scope: %+v", viewRenamed.Terminals)
 	}
@@ -1347,7 +1347,7 @@ func TestAgentRegistryCachedLiveLookupOnRefreshZero(t *testing.T) {
 	if !cachedAfterRecreate[authorityKey(authRecreated)] || afterNames[authorityKey(authRecreated)] != "term-live" {
 		t.Fatalf("recreated incarnation $11 should be cached alive")
 	}
-	viewAfter := projectAgentRecord(rec, false, true, liveSessionLookupResult{aliveByAuth: cachedAfterRecreate, nameByAuth: afterNames}, map[string][]AgentWorkspaceRef{}, nil)
+	viewAfter := projectAgentRecord(rec, false, true, liveSessionLookupResult{aliveByAuth: cachedAfterRecreate, nameByAuth: afterNames}, map[string][]AgentWorkspaceRef{}, nil, nil)
 	if len(viewAfter.Terminals) != 1 || viewAfter.Terminals[0].Alive || viewAfter.Terminals[0].DraftScope != "" {
 		t.Fatalf("recreated same-name terminal must NOT make ended agent terminal alive=true: %+v", viewAfter.Terminals)
 	}
@@ -1383,7 +1383,7 @@ func TestAgentRegistryCachedLiveLookupOnRefreshZero(t *testing.T) {
 		aliveByAuth: map[string]bool{authorityKey(authOlder): true},
 		nameByAuth:  map[string]string{authorityKey(authOlder): "closed-name"},
 	}
-	multiView := projectAgentRecord(multiVisitRec, false, true, liveRenameCollision, map[string][]AgentWorkspaceRef{}, nil)
+	multiView := projectAgentRecord(multiVisitRec, false, true, liveRenameCollision, map[string][]AgentWorkspaceRef{}, nil, nil)
 	if len(multiView.Terminals) != 2 {
 		t.Fatalf("distinct incarnations sharing a renamed terminal name must not merge: %+v", multiView.Terminals)
 	}
@@ -1420,7 +1420,7 @@ func TestAgentRegistryCachedLiveLookupOnRefreshZero(t *testing.T) {
 		},
 	}
 	for iter := 0; iter < 100; iter++ {
-		v := projectAgentRecord(sameSecRec, false, true, liveRenameCollision, map[string][]AgentWorkspaceRef{}, nil)
+		v := projectAgentRecord(sameSecRec, false, true, liveRenameCollision, map[string][]AgentWorkspaceRef{}, nil, nil)
 		if len(v.Terminals) != 2 || v.Terminals[0].Alive || !v.Terminals[1].Alive {
 			t.Fatalf("iter %d: same-second projection selected wrong terminal order: %+v", iter, v.Terminals)
 		}
@@ -1448,7 +1448,7 @@ func TestAgentRegistryCachedLiveLookupOnRefreshZero(t *testing.T) {
 		aliveByAuth: map[string]bool{authorityKey(authOlder): true},
 		nameByAuth:  map[string]string{authorityKey(authOlder): "shared-name"},
 		allComplete: true,
-	}, map[string][]AgentWorkspaceRef{}, nil, tNewerEnd, false)
+	}, map[string][]AgentWorkspaceRef{}, nil, nil, tNewerEnd, false)
 	if len(graceDesc.CurrentTerminals) != 0 {
 		t.Fatalf("closed older live incarnation sharing a renamed name must not appear in current_terminals: %+v", graceDesc.CurrentTerminals)
 	}
@@ -1485,7 +1485,7 @@ func TestAgentRegistryCachedLiveLookupOnRefreshZero(t *testing.T) {
 		aliveByAuth: map[string]bool{authorityKey(authOpenOld): true},
 		nameByAuth:  map[string]string{authorityKey(authOpenOld): "live-old"},
 		allComplete: true,
-	}, map[string][]AgentWorkspaceRef{}, nil, sameSecBase.Add(10*time.Second), false)
+	}, map[string][]AgentWorkspaceRef{}, nil, nil, sameSecBase.Add(10*time.Second), false)
 	if len(manyDesc.Terminals) != 8 {
 		t.Fatalf("expected summary terminals capped at 8, got %d", len(manyDesc.Terminals))
 	}
@@ -1674,14 +1674,14 @@ func TestAgentRegistryWitnessUpgradeDeadPIDLineageAndReadEligible(t *testing.T) 
 	viewB := projectAgentRecord(recB, false, false, liveSessionLookupResult{
 		aliveByAuth: map[string]bool{authorityKey(authB): true},
 		allComplete: true,
-	}, map[string][]AgentWorkspaceRef{}, lmap)
+	}, map[string][]AgentWorkspaceRef{}, nil, lmap)
 	if viewB.Commands.Read != "" {
 		t.Fatalf("ReadEligible=false agent must not advertise commands.read, got %q", viewB.Commands.Read)
 	}
 	descB := buildAgentRefDescriptor(recB, liveSessionLookupResult{
 		aliveByAuth: map[string]bool{authorityKey(authB): true},
 		allComplete: true,
-	}, map[string][]AgentWorkspaceRef{}, nil, *now, false)
+	}, map[string][]AgentWorkspaceRef{}, nil, nil, *now, false)
 	if descB.Commands.Read != "" {
 		t.Fatalf("ReadEligible=false descriptor must omit commands.read, got %+v", descB.Commands)
 	}
@@ -2333,4 +2333,250 @@ func TestAgentRegistryDeadMarkerWithUnavailableWitness(t *testing.T) {
 	if err != nil || !ok || gotCodex.Visits[0].EndedAt != nil {
 		t.Fatalf("expected unmatched live Codex to remain open under Unavailable+DeadPID witness, got err=%v ok=%v visits=%+v", err, ok, gotCodex.Visits)
 	}
+}
+
+func TestAgentRegistryWave3ALastWorkspaceLaunchCWDAndIncarnationFilter(t *testing.T) {
+	t.Parallel()
+	store, regPath, clockPtr := newTestAgentRegistryStore(t)
+	now := *clockPtr
+	uid := uint32(os.Getuid())
+	auth1 := testRegistryAuthority("local", "default", "$1", 1700001000)
+	auth2 := testRegistryAuthority("local", "default", "$2", 1700002000)
+	auth3 := testRegistryAuthority("local", "default", "$3", 1700003000)
+	wsAlpha := []AgentWorkspaceRef{{ID: "ws-alpha", Name: "Alpha"}}
+	wsBeta := []AgentWorkspaceRef{{ID: "ws-beta", Name: "Beta"}}
+	wsDeleted := []AgentWorkspaceRef{{ID: "ws-gone", Name: "Old Project"}}
+
+	// 1. Agent 1 starts in Alpha with /srv/orig, then moves to Beta and reports drifted cwd /srv/orig/sub.
+	sums1, _, _, err := store.observeRealm(agentRealmObservation{
+		Realm:           "local",
+		BrokerUID:       uid,
+		Fetch:           realmFetch{started: 1, ended: 2},
+		CompleteServers: map[string]bool{"default": true},
+		Sessions: []agentObservedSession{
+			{
+				Server: "default", Terminal: "t1", Authority: auth1,
+				Workspaces: wsAlpha,
+				Agent:      &proto.AgentOccupant{Kind: "claude", ID: "conv-w3a-1", State: proto.AgentStateWorking, Presence: proto.AgentPresenceReported, LaunchCWD: "/srv/orig", ReportedAt: clockPtr.Unix()},
+				Witness:    &proto.AgentWitness{PaneID: "%1", MarkerGen: "gen-w3a-1", Source: proto.AgentWitnessSourceHook, Evidence: proto.AgentWitnessCorroborated, ReadEligible: true},
+			},
+			{
+				Server: "default", Terminal: "t2", Authority: auth2,
+				Workspaces: wsDeleted,
+				Agent:      &proto.AgentOccupant{Kind: "codex", ID: "conv-w3a-2", State: proto.AgentStateWorking, Presence: proto.AgentPresenceReported, LaunchCWD: "/srv/old", ReportedAt: clockPtr.Unix()},
+				Witness:    &proto.AgentWitness{PaneID: "%2", MarkerGen: "gen-w3a-2", Source: proto.AgentWitnessSourceHook, Evidence: proto.AgentWitnessCorroborated, ReadEligible: true},
+			},
+			{
+				Server: "default", Terminal: "t3", Authority: auth3,
+				Workspaces: nil,
+				Agent:      &proto.AgentOccupant{Kind: "codex", ID: "conv-w3a-3", State: proto.AgentStateWorking, Presence: proto.AgentPresenceReported, LaunchCWD: "/srv/none", ReportedAt: clockPtr.Unix()},
+				Witness:    &proto.AgentWitness{PaneID: "%3", MarkerGen: "gen-w3a-3", Source: proto.AgentWitnessSourceHook, Evidence: proto.AgentWitnessCorroborated, ReadEligible: true},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("observe 1: %v", err)
+	}
+	h1 := sums1[agentSummaryKey(auth1, "claude", "conv-w3a-1")].Handle
+	h2 := sums1[agentSummaryKey(auth2, "codex", "conv-w3a-2")].Handle
+	h3 := sums1[agentSummaryKey(auth3, "codex", "conv-w3a-3")].Handle
+
+	// Move t1 from Alpha -> Beta and send a drifted LaunchCWD.
+	*clockPtr = now.Add(5 * time.Second)
+	if _, _, _, err := store.observeRealm(agentRealmObservation{
+		Realm:           "local",
+		BrokerUID:       uid,
+		Fetch:           realmFetch{started: 3, ended: 4},
+		CompleteServers: map[string]bool{"default": true},
+		Sessions: []agentObservedSession{
+			{
+				Server: "default", Terminal: "t1", Authority: auth1,
+				Workspaces: wsBeta,
+				Agent:      &proto.AgentOccupant{Kind: "claude", ID: "conv-w3a-1", State: proto.AgentStateWorking, Presence: proto.AgentPresenceReported, LaunchCWD: "/srv/orig/sub", ReportedAt: clockPtr.Unix()},
+				Witness:    &proto.AgentWitness{PaneID: "%1", MarkerGen: "gen-w3a-1", Source: proto.AgentWitnessSourceHook, Evidence: proto.AgentWitnessCorroborated, ReadEligible: true},
+			},
+			{Server: "default", Terminal: "t2", Authority: auth2, Workspaces: wsDeleted},
+			{Server: "default", Terminal: "t3", Authority: auth3},
+		},
+	}); err != nil {
+		t.Fatalf("observe 2: %v", err)
+	}
+
+	// Verify most-recent-first ordering AND original LaunchCWD preservation!
+	rec1, ok, err := store.get(h1)
+	if err != nil || !ok {
+		t.Fatalf("get h1: ok=%v err=%v", ok, err)
+	}
+	if rec1.LaunchCWD != "/srv/orig" || rec1.Visits[0].LaunchCWD != "/srv/orig" {
+		t.Fatalf("launch_cwd drifted: rec=%q visit=%q", rec1.LaunchCWD, rec1.Visits[0].LaunchCWD)
+	}
+	if len(rec1.Visits[0].Workspaces) != 2 || rec1.Visits[0].Workspaces[0].ID != "ws-beta" || rec1.Visits[0].Workspaces[1].ID != "ws-alpha" {
+		t.Fatalf("expected most-recent-first workspaces [ws-beta, ws-alpha], got %+v", rec1.Visits[0].Workspaces)
+	}
+	// Multi-workspace membership test: terminal in Beta is ALSO added to Zeta
+	// (alphabetically after Beta). Even though incoming is sorted [Beta, Zeta],
+	// newly added Zeta MUST move to index 0, and repeating [Beta, Zeta] MUST
+	// produce zero disk writes!
+	wsBetaAndZeta := []AgentWorkspaceRef{{ID: "ws-beta", Name: "Beta"}, {ID: "ws-zeta", Name: "Zeta"}}
+	if _, _, _, err := store.observeRealm(agentRealmObservation{
+		Realm:           "local",
+		BrokerUID:       uid,
+		Fetch:           realmFetch{started: 5, ended: 6},
+		CompleteServers: map[string]bool{"default": true},
+		Sessions: []agentObservedSession{
+			{
+				Server: "default", Terminal: "t1", Authority: auth1,
+				Workspaces: wsBetaAndZeta,
+				Agent:      &proto.AgentOccupant{Kind: "claude", ID: "conv-w3a-1", State: proto.AgentStateWorking, Presence: proto.AgentPresenceReported, LaunchCWD: "/srv/orig/sub", ReportedAt: clockPtr.Unix()},
+				Witness:    &proto.AgentWitness{PaneID: "%1", MarkerGen: "gen-w3a-1", Source: proto.AgentWitnessSourceHook, Evidence: proto.AgentWitnessCorroborated, ReadEligible: true},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("observe multi-ws: %v", err)
+	}
+	rec1, _, _ = store.get(h1)
+	if len(rec1.Visits[0].Workspaces) != 3 || rec1.Visits[0].Workspaces[0].ID != "ws-zeta" || rec1.Visits[0].Workspaces[1].ID != "ws-beta" {
+		t.Fatalf("newly added Zeta must precede Beta despite alphabetical snapshot order, got %+v", rec1.Visits[0].Workspaces)
+	}
+	if err := store.flushIfDue(true); err != nil {
+		t.Fatalf("flush: %v", err)
+	}
+	writesBefore := store.writeCountForTst
+	if _, _, _, err := store.observeRealm(agentRealmObservation{
+		Realm:           "local",
+		BrokerUID:       uid,
+		Fetch:           realmFetch{started: 7, ended: 8},
+		CompleteServers: map[string]bool{"default": true},
+		Sessions: []agentObservedSession{
+			{
+				Server: "default", Terminal: "t1", Authority: auth1,
+				Workspaces: wsBetaAndZeta,
+				Agent:      &proto.AgentOccupant{Kind: "claude", ID: "conv-w3a-1", State: proto.AgentStateWorking, Presence: proto.AgentPresenceReported, LaunchCWD: "/srv/orig/sub", ReportedAt: clockPtr.Unix()},
+				Witness:    &proto.AgentWitness{PaneID: "%1", MarkerGen: "gen-w3a-1", Source: proto.AgentWitnessSourceHook, Evidence: proto.AgentWitnessCorroborated, ReadEligible: true},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("observe repeat multi-ws: %v", err)
+	}
+	if err := store.flushIfDue(false); err != nil {
+		t.Fatalf("flush repeat: %v", err)
+	}
+	if store.writeCountForTst != writesBefore {
+		t.Fatalf("identical multi-ws repeat caused %d spurious writes", store.writeCountForTst-writesBefore)
+	}
+	// Remove Zeta leaving only Beta -> Beta returns to index 0.
+	if _, _, _, err := store.observeRealm(agentRealmObservation{
+		Realm:           "local",
+		BrokerUID:       uid,
+		Fetch:           realmFetch{started: 9, ended: 10},
+		CompleteServers: map[string]bool{"default": true},
+		Sessions: []agentObservedSession{
+			{
+				Server: "default", Terminal: "t1", Authority: auth1,
+				Workspaces: wsBeta,
+				Agent:      &proto.AgentOccupant{Kind: "claude", ID: "conv-w3a-1", State: proto.AgentStateWorking, Presence: proto.AgentPresenceReported, LaunchCWD: "/srv/orig/sub", ReportedAt: clockPtr.Unix()},
+				Witness:    &proto.AgentWitness{PaneID: "%1", MarkerGen: "gen-w3a-1", Source: proto.AgentWitnessSourceHook, Evidence: proto.AgentWitnessCorroborated, ReadEligible: true},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("observe back to Beta: %v", err)
+	}
+
+	// End all three agents so we can test past_by_workspace + last_workspace filter!
+	for step := 0; step < 2; step++ {
+		*clockPtr = now.Add(time.Duration(20+step*10) * time.Second)
+		if _, _, _, err := store.observeRealm(agentRealmObservation{
+			Realm:           "local",
+			BrokerUID:       uid,
+			Fetch:           realmFetch{started: uint64(11 + step*2), ended: uint64(12 + step*2)},
+			CompleteServers: map[string]bool{"default": true},
+			Sessions: []agentObservedSession{
+				{Server: "default", Terminal: "t1", Authority: auth1, Workspaces: wsBeta},
+				{Server: "default", Terminal: "t2", Authority: auth2},
+				{Server: "default", Terminal: "t3", Authority: auth3},
+			},
+		}); err != nil {
+			t.Fatalf("observe end step %d: %v", step, err)
+		}
+	}
+
+	// Live catalog: ws-beta was renamed to "Beta Renamed", ws-gone was deleted.
+	wsCatalog := map[string]string{
+		"ws-alpha": "Alpha",
+		"ws-beta":  "Beta Renamed",
+	}
+
+	// Verify last_workspace projection: renamed resolves live name; deleted flags deleted=true; unassigned is nil.
+	rec1, _, _ = store.get(h1)
+	rec2, _, _ := store.get(h2)
+	rec3, _, _ := store.get(h3)
+	v1 := projectAgentRecord(rec1, false, true, emptyLiveSessionLookup(), nil, wsCatalog, nil)
+	if v1.LastWorkspace == nil || v1.LastWorkspace.ID != "ws-beta" || v1.LastWorkspace.Name != "Beta Renamed" || v1.LastWorkspace.Deleted {
+		t.Fatalf("expected renamed last_workspace ws-beta/'Beta Renamed', got %+v", v1.LastWorkspace)
+	}
+	v2 := projectAgentRecord(rec2, false, true, emptyLiveSessionLookup(), nil, wsCatalog, nil)
+	if v2.LastWorkspace == nil || v2.LastWorkspace.ID != "ws-gone" || v2.LastWorkspace.Name != "Old Project" || !v2.LastWorkspace.Deleted {
+		t.Fatalf("expected deleted last_workspace ws-gone/'Old Project' deleted=true, got %+v", v2.LastWorkspace)
+	}
+	// Fail-safe when catalog is nil (workspace store unavailable): must NOT mark deleted=true!
+	v2NoCat := projectAgentRecord(rec2, false, true, emptyLiveSessionLookup(), nil, nil, nil)
+	if v2NoCat.LastWorkspace == nil || v2NoCat.LastWorkspace.Deleted {
+		t.Fatalf("nil workspace catalog must not mark last_workspace deleted: %+v", v2NoCat.LastWorkspace)
+	}
+	v3 := projectAgentRecord(rec3, false, true, emptyLiveSessionLookup(), nil, wsCatalog, nil)
+	if v3.LastWorkspace != nil {
+		t.Fatalf("unassigned agent should have nil last_workspace, got %+v", v3.LastWorkspace)
+	}
+
+	// Verify past_by_workspace counts & exact last_workspace filtering.
+	itemsBeta, _, _, counts, err := store.list(agentRegistryFilter{
+		Status:           "past",
+		LastWorkspace:    "ws-beta",
+		WorkspaceCatalog: wsCatalog,
+	})
+	if err != nil {
+		t.Fatalf("list ws-beta: %v", err)
+	}
+	if len(itemsBeta) != 1 || itemsBeta[0].Handle != h1 {
+		t.Fatalf("expected only h1 for last_workspace=ws-beta, got %+v", itemsBeta)
+	}
+	if counts.PastByWorkspace["ws-beta"] != 1 || counts.PastByWorkspace["__none__"] != 2 || counts.PastByWorkspace["ws-gone"] != 0 {
+		t.Fatalf("unexpected past_by_workspace counts: %+v", counts.PastByWorkspace)
+	}
+
+	// __none__ matches BOTH unassigned (h3) and deleted-workspace (h2) past records!
+	itemsNone, _, _, _, err := store.list(agentRegistryFilter{
+		Status:           "past",
+		LastWorkspace:    "__none__",
+		WorkspaceCatalog: wsCatalog,
+	})
+	if err != nil {
+		t.Fatalf("list __none__: %v", err)
+	}
+	if len(itemsNone) != 2 {
+		t.Fatalf("expected 2 items for last_workspace=__none__ (unassigned + deleted), got %d", len(itemsNone))
+	}
+
+	// Verify terminal_incarnation exact matching (matches auth1 only, never auth2 or recreated same-name).
+	inc1 := authorityDraftScopeString(auth1)
+	itemsInc, _, _, _, err := store.list(agentRegistryFilter{
+		Status:              "all",
+		TerminalIncarnation: inc1,
+	})
+	if err != nil {
+		t.Fatalf("list incarnation: %v", err)
+	}
+	if len(itemsInc) != 1 || itemsInc[0].Handle != h1 {
+		t.Fatalf("expected only h1 for terminal_incarnation=%s, got %+v", inc1, itemsInc)
+	}
+
+	// Verify rollback-safe strict JSON persistence (no unknown fields introduced).
+	if err := store.flushIfDue(true); err != nil {
+		t.Fatalf("final flush: %v", err)
+	}
+	reloaded, err := openAgentRegistryStore(filepath.Join(filepath.Dir(regPath), "aliases.json"))
+	if err != nil {
+		t.Fatalf("strict reload failed: %v", err)
+	}
+	reloaded.close()
 }

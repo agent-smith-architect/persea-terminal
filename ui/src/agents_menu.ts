@@ -1354,10 +1354,10 @@ export class AgentsMenu {
         this.activeNavKey = undefined;
         this.syncActiveRowDom(false);
 
-        const emptyKey = `${this.editingHandle ? `ed:${this.editingHandle}:` : ""}${totalAgents === 0
-          ? `none:${Boolean(this.options.onOpenAgentSettings)}`
-          : isSearching
-            ? `query:${trimmedQuery}`
+        const emptyKey = `${this.editingHandle ? `ed:${this.editingHandle}:` : ""}${isSearching
+          ? `query:${trimmedQuery}`
+          : totalAgents === 0
+            ? `none:${Boolean(this.options.onOpenAgentSettings)}`
             : "subagents-hidden"}`;
         if (this.lastEmptyKey === emptyKey && this.listEl.querySelector(".persea-agents-menu__empty") !== null) {
           restoreEditorFocus();
@@ -1368,21 +1368,7 @@ export class AgentsMenu {
         const empty = this.doc.createElement("div");
         empty.className = "persea-agents-menu__empty";
         const msg = this.doc.createElement("p");
-        if (totalAgents === 0) {
-          msg.textContent = "No agents running. Start a coding agent in a tmux pane or enable lifecycle hooks.";
-          empty.append(msg);
-          if (this.options.onOpenAgentSettings) {
-            const settingsBtn = this.doc.createElement("button");
-            settingsBtn.type = "button";
-            settingsBtn.className = "persea-agents-menu__empty-btn";
-            settingsBtn.textContent = "Agent settings";
-            settingsBtn.addEventListener("click", () => {
-              this.close(false);
-              this.options.onOpenAgentSettings?.();
-            });
-            empty.append(settingsBtn);
-          }
-        } else if (isSearching) {
+        if (isSearching) {
           msg.textContent = `No agents match \u201c${trimmedQuery}\u201d.`;
           const clearBtn = this.doc.createElement("button");
           clearBtn.type = "button";
@@ -1396,6 +1382,20 @@ export class AgentsMenu {
             if (!this.isCoarsePointer()) this.search.focus({ preventScroll: true });
           });
           empty.append(msg, clearBtn);
+        } else if (totalAgents === 0) {
+          msg.textContent = "No agents running. Start a coding agent in a tmux pane or enable lifecycle hooks.";
+          empty.append(msg);
+          if (this.options.onOpenAgentSettings) {
+            const settingsBtn = this.doc.createElement("button");
+            settingsBtn.type = "button";
+            settingsBtn.className = "persea-agents-menu__empty-btn";
+            settingsBtn.textContent = "Agent settings";
+            settingsBtn.addEventListener("click", () => {
+              this.close(false);
+              this.options.onOpenAgentSettings?.();
+            });
+            empty.append(settingsBtn);
+          }
         } else {
           msg.textContent = "Sub-agents are hidden.";
           const showBtn = this.doc.createElement("button");

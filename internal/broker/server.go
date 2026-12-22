@@ -2798,7 +2798,7 @@ func (s *Server) inventoryWithWitness(writer *lockedWriter, witnessMode string) 
 	if err == nil {
 		err = writer.frame(proto.FrameControl, payload)
 	}
-	if err != nil {
+	if err != nil && !errors.Is(err, syscall.EPIPE) && !errors.Is(err, syscall.ECONNRESET) && !errors.Is(err, net.ErrClosed) {
 		brokerLogf("component=broker event=inventory_write_failed reason=%q", err)
 	}
 }

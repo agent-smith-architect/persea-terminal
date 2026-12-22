@@ -157,6 +157,13 @@ function makeRec(
   equal(d2Node.childCount, 20);
   const explicitlyExpanded = buildLineageForest(big, { collapsedHandles: new Set(), expandedHandles: new Set(["ag_big00002"]) });
   equal(explicitlyExpanded.nodes.length, 23, "explicit expandedHandles overrides default auto-collapse");
+
+  // Wave 3A: ensureVisibleHandle forces all collapsed ancestors along the path open.
+  const jumped = buildLineageForest(big, {
+    collapsedHandles: new Set(["ag_big00000", "ag_big00001", "ag_big00002"]),
+    ensureVisibleHandle: "ag_big00015",
+  });
+  assert(jumped.nodes.some((n) => n.key === "ag_big00015"), "ensureVisibleHandle reveals deeply nested target through collapsed ancestors");
 }
 
 console.log("agent_lineage unit tests PASS");
