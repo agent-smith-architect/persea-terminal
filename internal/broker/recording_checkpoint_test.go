@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -408,7 +409,7 @@ func TestDecModeTrackerTracksSplitSequencesAndDeclinesUnsupportedModes(t *testin
 		t.Fatalf("after modifyOtherKeys >4m reset: %+v", s)
 	}
 	// Kitty keyboard protocol push/set/OR/AND-NOT/pop + separate normal/alt stacks.
-	tr.feed([]byte("\x1b[>1u\x1b[>5u\x1b[=2;2u"))     // normal stack: [1, 7]
+	tr.feed([]byte("\x1b[>1u\x1b[>5u\x1b[=2;2u"))    // normal stack: [1, 7]
 	tr.feed([]byte("\x1b[?1049h\x1b[>3u\x1b[=1;3u")) // alt stack: [2]
 	if s := tr.snapshot(); s.unsupportedInputMode || s.normalKittyLen != 2 || s.normalKittyStack[0] != 1 || s.normalKittyStack[1] != 7 || s.altKittyLen != 1 || s.altKittyStack[0] != 2 {
 		t.Fatalf("after kitty normal+alt stack ops: %+v", s)
@@ -620,8 +621,8 @@ func TestParseCheckpointCaptureRejectsDriftAndFlowControlViolation(t *testing.T)
 	t.Parallel()
 	// historySize historyLimit cursorX cursorY alternate panes windows savedX savedY
 	validProbe := "0 2000 0 0 0 1 1 0 0"
-	// 11 mode flags + scrollTop scrollBottom columns rows
-	validModes := "1 0 0 0 0 1 0 0 0 0 0 0 23 80 24"
+	// 11 mode flags + scrollTop scrollBottom columns rows + bracket_paste_flag token
+	validModes := "1 0 0 0 0 1 0 0 0 0 0 0 23 80 24 b"
 	base := []string{
 		"4242|control-mode,utf8\n",
 		"",
@@ -659,5 +660,155 @@ func TestParseCheckpointCaptureRejectsDriftAndFlowControlViolation(t *testing.T)
 	multiWin[7] = multiWin[2]
 	if _, err := parseCheckpointCapture(multiWin, 4242, nil); !errors.Is(err, ErrUnifiedAdoptMultiWindow) {
 		t.Fatalf("expected multi-window rejection, got %v", err)
+	}
+}
+
+func TestParseAdoptionModesBracketPasteFlagAndBootstrap(t *testing.T) {
+	t.Parallel()
+	const prefix = "1 0 0 0 0 1 0 0 0 0 0 0 23 80 24"
+
+	// 1. b = unknown (older tmux < 3.8): known=false, bootstrap emits neither 2004h nor 2004l.
+	mUnknown, err := parseAdoptionModes(prefix + " b")
+	if err != nil || mUnknown.bracketPasteKnown || mUnknown.bracketPaste {
+		t.Fatalf("b (unknown): got modes=%+v err=%v", mUnknown, err)
+	}
+	bootUnk, _, err := synthesizeAdoptionBootstrap([]string{"hi"}, "", 2, 0, mUnknown)
+	if err != nil || bytes.Contains(bootUnk, []byte("\x1b[?2004h")) || bytes.Contains(bootUnk, []byte("\x1b[?2004l")) {
+		t.Fatalf("unknown bracket paste emitted explicit 2004 sequence: err=%v boot=%q", err, bootUnk)
+	}
+
+	// 2. b0 = off: known=true, bracketPaste=false, bootstrap emits \x1b[?2004l (and tab stops parse cleanly).
+	mOff, err := parseAdoptionModes(prefix + " b0 8,16")
+	if err != nil || !mOff.bracketPasteKnown || mOff.bracketPaste || len(mOff.tabs) != 2 {
+		t.Fatalf("b0 (off): got modes=%+v err=%v", mOff, err)
+	}
+	bootOff, _, err := synthesizeAdoptionBootstrap([]string{"hi"}, "", 2, 0, mOff)
+	if err != nil || !bytes.Contains(bootOff, []byte("\x1b[?2004l")) || bytes.Contains(bootOff, []byte("\x1b[?2004h")) {
+		t.Fatalf("b0 bootstrap did not emit ?2004l: err=%v boot=%q", err, bootOff)
+	}
+
+	// 3. b1 = on: known=true, bracketPaste=true, bootstrap emits \x1b[?2004h which seeds decModeTracker!
+	mOn, err := parseAdoptionModes(prefix + " b1")
+	if err != nil || !mOn.bracketPasteKnown || !mOn.bracketPaste {
+		t.Fatalf("b1 (on): got modes=%+v err=%v", mOn, err)
+	}
+	bootOn, _, err := synthesizeAdoptionBootstrap([]string{"hi"}, "", 2, 0, mOn)
+	if err != nil || !bytes.Contains(bootOn, []byte("\x1b[?2004h")) {
+		t.Fatalf("b1 bootstrap did not emit ?2004h: err=%v boot=%q", err, bootOn)
+	}
+	var tr decModeTracker
+	tr.feed(bootOn)
+	if !tr.snapshot().bracketedPaste {
+		t.Fatal("decModeTracker did not seed bracketedPaste=true from b1 bootstrap")
+	}
+
+	// 4. Checkpoint synthesize respects authoritative tmux b0 over stale tracker true,
+	// and falls back to tracker true when tmux returned b (unknown).
+	cpKnownOff := &unifiedCheckpoint{
+		activeRows: make([]string, 24),
+		modes:      mOff,
+		inputModes: decModeSnapshot{bracketedPaste: true},
+	}
+	cpOutOff, _, err := cpKnownOff.synthesize(0)
+	if err != nil || bytes.Contains(cpOutOff, []byte("\x1b[?2004h")) || !bytes.Contains(cpOutOff, []byte("\x1b[?2004l")) {
+		t.Fatalf("checkpoint with authoritative b0 emitted stale ?2004h: err=%v", err)
+	}
+	cpUnknown := &unifiedCheckpoint{
+		activeRows: make([]string, 24),
+		modes:      mUnknown,
+		inputModes: decModeSnapshot{bracketedPaste: true},
+	}
+	cpOutUnk, _, err := cpUnknown.synthesize(0)
+	if err != nil || !bytes.Contains(cpOutUnk, []byte("\x1b[?2004h")) {
+		t.Fatalf("checkpoint with unknown b did not fall back to tracker ?2004h: err=%v", err)
+	}
+
+	// 5. Malformed bracket-paste tokens must be rejected.
+	for _, bad := range []string{"", "x", "b2", "btrue", "1"} {
+		if _, err := parseAdoptionModes(strings.TrimSpace(prefix + " " + bad)); err == nil {
+			t.Fatalf("malformed bracket paste token %q was accepted", bad)
+		}
+	}
+}
+
+func TestAdoptionPreservesPreExistingBracketPasteMode(t *testing.T) {
+	t.Parallel()
+	fixture := newAdoptionFixture(t, 4)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	// Create a pane that turns on DECSET 2004 BEFORE adoption starts (simulating
+	// a pre-existing agent/shell session adopted after a broker restart), then
+	// produces compactable overwrite churn after adoption so a real checkpoint is
+	// served on cold open without re-emitting ?2004h.
+	gateFile := t.TempDir() + "/ready"
+	churnGate := t.TempDir() + "/churn"
+	cmd := fmt.Sprintf(`sh -c 'stty -echo; printf "\033[?2004hBP-READY\n"; touch %q; while [ ! -f %q ]; do sleep 0.05; done; j=1; while [ $j -le 300 ]; do printf "\rCHURN-%%04d-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" "$j"; j=$((j+1)); done; printf "\nBP-CHURN-DONE\n"; while :; do sleep 1; done'`, gateFile, churnGate)
+	sessionID := fixture.startPaneCommand(t, "bp-pre", cmd)
+	pollUntil(t, 5*time.Second, "pre-existing bracketed paste ready", func() bool {
+		_, err := os.Stat(gateFile)
+		return err == nil
+	})
+	// Check whether the installed tmux supports #{bracket_paste_flag} (3.8+ vs 3.4).
+	flagOut, err := tmuxCombinedOutput(fixture.disposable.path, "display-message", "-p", "-t", sessionID, "b#{bracket_paste_flag}")
+	if err != nil {
+		t.Fatalf("probe bracket_paste_flag: %v %s", err, flagOut)
+	}
+	flagStr := strings.TrimSpace(string(flagOut))
+	if flagStr == "b" {
+		t.Skip("installed tmux does not expose #{bracket_paste_flag}; unknown fallback covered by unit test")
+	}
+	if flagStr != "b1" {
+		t.Fatalf("expected tmux pane bracket_paste_flag=b1, got %q", flagStr)
+	}
+
+	fixture.effects.checkpointMinBytes = -1
+	fixture.effects.checkpointTriggerBytes = 1 << 30
+	adoption, err := fixture.effects.AdoptSession(ctx, sessionID)
+	if err != nil {
+		t.Fatalf("AdoptSession: %v", err)
+	}
+	if !bytes.Contains(fixture.journalBytes(t, adoption.Key), []byte("\x1b[?2004h")) {
+		t.Fatalf("adopted bootstrap dropped pre-existing bracketed paste mode \\x1b[?2004h")
+	}
+
+	// Trigger overwrite churn so a real compacted checkpoint is served on cold open,
+	// and verify the checkpoint preserves bracketed paste mode on tmux 3.8a!
+	if out, err := tmuxCombinedOutput(fixture.disposable.path, "run-shell", fmt.Sprintf("touch %q", churnGate)); err != nil {
+		t.Fatalf("release churn gate: %v %s", err, out)
+	}
+	pollUntil(t, 10*time.Second, "bp churn done", func() bool {
+		return bytes.Contains(fixture.journalBytes(t, adoption.Key), []byte("BP-CHURN-DONE"))
+	})
+	if err := fixture.effects.CaptureCheckpointNow(ctx, sessionID); err != nil {
+		t.Fatalf("CaptureCheckpointNow: %v", err)
+	}
+	opening, err := fixture.effects.openStreamWithHistory(sessionID, nil, true, nil, 50)
+	if err != nil {
+		t.Fatalf("openStreamWithHistory after checkpoint: %v", err)
+	}
+	defer closeOpeningForTest(opening)
+	if len(opening.checkpoint) == 0 {
+		t.Fatal("expected non-empty compacted checkpoint")
+	}
+	if !bytes.Contains(opening.checkpoint, []byte("\x1b[?2004h")) {
+		t.Fatalf("checkpoint dropped pre-existing bracketed paste mode \\x1b[?2004h")
+	}
+
+	// Verify adoption with bracketed paste explicitly OFF emits \x1b[?2004l (not ?2004h).
+	gateOff := t.TempDir() + "/ready-off"
+	cmdOff := fmt.Sprintf(`sh -c 'stty -echo; printf "\033[?2004lBP-OFF\n"; touch %q; while :; do sleep 1; done'`, gateOff)
+	sessionOff := fixture.startPaneCommand(t, "bp-off", cmdOff)
+	pollUntil(t, 5*time.Second, "bracketed paste off ready", func() bool {
+		_, err := os.Stat(gateOff)
+		return err == nil
+	})
+	adoptOff, err := fixture.effects.AdoptSession(ctx, sessionOff)
+	if err != nil {
+		t.Fatalf("AdoptSession (off): %v", err)
+	}
+	bootOff := fixture.journalBytes(t, adoptOff.Key)
+	if !bytes.Contains(bootOff, []byte("\x1b[?2004l")) || bytes.Contains(bootOff, []byte("\x1b[?2004h")) {
+		t.Fatalf("adopted off bootstrap did not preserve ?2004l")
 	}
 }

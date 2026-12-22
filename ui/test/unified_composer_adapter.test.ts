@@ -1,3 +1,4 @@
+import { needsMultilinePasteGuard, shouldFrameBracketedPaste } from "../src/composer";
 import { DEFAULT_PREFERENCES, createPreferencesStore, type PreferencesV1 } from "../src/preferences";
 import { unifiedComposerAvailability, withCompactDensity, withStoredDensity, type UnifiedComposerGate } from "../src/unified_composer_adapter";
 
@@ -173,6 +174,22 @@ function gate(overrides: Partial<UnifiedComposerGate>): UnifiedComposerGate {
   assert.equal(result.preferences.composer.density, "standard", "the shared store keeps its own density");
   assert.equal(result.preferences.composer.heightPercent.compact.compact, 25, "the compact height write lands");
   assert.equal(result.preferences.composer.heightPercent.standard.compact, null, "the standard branch stays untouched");
+}
+
+// --- multiline paste guard & bracketed framing predicates -------------------
+{
+  // Only newlines trip the guard when bracketed paste mode is off; tabs do NOT.
+  assert.equal(needsMultilinePasteGuard("echo hi", false), false, "single line never trips guard");
+  assert.equal(needsMultilinePasteGuard("col\tvalue", false), false, "tabs must not trip multiline guard");
+  assert.equal(needsMultilinePasteGuard("line 1\nline 2", false), true, "multiline with bracketed paste off trips guard");
+  assert.equal(needsMultilinePasteGuard("line 1\nline 2", true), false, "multiline with bracketed paste on bypasses guard");
+
+  // Framing wraps bracketed mode OR any multiline/tabbed text so tmux enforces
+  // the pane's true bracketed-paste flag even if xterm.js missed DECSET 2004.
+  assert.equal(shouldFrameBracketedPaste("echo hi", false), false, "plain single-line off is unframed");
+  assert.equal(shouldFrameBracketedPaste("echo hi", true), true, "bracketed mode on frames single-line");
+  assert.equal(shouldFrameBracketedPaste("col\tvalue", false), true, "tabbed text is always framed");
+  assert.equal(shouldFrameBracketedPaste("line 1\nline 2", false), true, "multiline text is always framed");
 }
 
 console.log("unified composer adapter tests PASS");

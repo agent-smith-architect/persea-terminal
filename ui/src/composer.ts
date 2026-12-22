@@ -138,6 +138,27 @@ type StoredDraft = Readonly<{
   savedAt: number;
 }>;
 
+const COMPOSER_GUARD_CONFIRM_DELAY_MS = 400;
+
+/**
+ * Shared multiline paste guard predicate used by both Composer and direct
+ * clipboard/snippet insertion. Only line breaks risk unintended Enter
+ * submission when bracketed paste mode is off — tabs never submit a line.
+ */
+export function needsMultilinePasteGuard(text: string, bracketedPasteMode: boolean): boolean {
+  return !bracketedPasteMode && text.includes("\n");
+}
+
+/**
+ * Whether terminal delivery frames the payload with DEC 2004 bracketed paste
+ * markers (`\x1b[200~...\x1b[201~`). Multiline and tabbed text are always
+ * framed so tmux enforces the pane's true bracketed-paste mode even when
+ * xterm.js has not seen the program's initial DECSET 2004.
+ */
+export function shouldFrameBracketedPaste(text: string, bracketedPasteMode: boolean): boolean {
+  return bracketedPasteMode || /[\n\t]/.test(text);
+}
+
 const DRAFT_STORAGE_PREFIX = "persea-terminal.composer.draft.v1.";
 // Must match attachment_protocol.MAX_INPUT_BYTES (kept local so Composer stays
 // CSS-free for standalone esbuild test harnesses).
@@ -216,10 +237,10 @@ export class Composer {
   private readonly historyList: HTMLUListElement;
   private readonly historyEmpty: HTMLDivElement;
   private readonly grip: HTMLDivElement;
+  private readonly guardActions: HTMLDivElement;
   private readonly status: HTMLOutputElement;
   private readonly fixButton: HTMLButtonElement;
   private readonly joinButton: HTMLButtonElement;
-  private readonly overrideButton: HTMLButtonElement;
   private readonly newButton: HTMLButtonElement;
   private readonly restoreButton: HTMLButtonElement;
   private readonly clearButton: HTMLButtonElement;
@@ -272,6 +293,9 @@ export class Composer {
   private drag: Readonly<{ pointerId: number; startY: number; startPercent: number; moved: boolean }> | undefined;
   private sends = 0;
   private guardTrips = 0;
+  private guardArmedAt = 0;
+  private sendButtonHeldKey: string | undefined;
+  private sendButtonArmedWhileHeld = false;
   private restores = 0;
   private storageWrites = 0;
   private storageFailures = 0;
@@ -521,11 +545,20 @@ export class Composer {
     this.textarea.addEventListener("wheel", this.onTextareaScrollIntent, { passive: true });
     this.textarea.addEventListener("touchmove", this.onTextareaScrollIntent, { passive: true });
 
-    const guardActions = document.createElement("div");
-    guardActions.className = "attachment-page__composer-guard-actions";
-    this.joinButton = this.button("Join lines", "Join draft lines with spaces", this.onJoin, () => this.restoreTextareaFocus());
-    this.overrideButton = this.button("Insert anyway", "Insert the multiline draft anyway", this.onOverride, options.refocusTerminal);
-    guardActions.append(this.joinButton, this.overrideButton);
+    this.guardActions = document.createElement("div");
+    this.guardActions.className = "attachment-page__composer-guard-actions";
+    this.guardActions.hidden = true;
+    const refocusOnlyAfterSent = (): void => {
+      if (this.contentState === "sent") options.refocusTerminal();
+    };
+    this.joinButton = this.button(
+      "Insert as one line",
+      "Insert a single-line copy without modifying this draft",
+      this.onInsertOneLine,
+      refocusOnlyAfterSent,
+    );
+    this.guardActions.append(this.joinButton);
+    const guardActions = this.guardActions;
 
     const footer = document.createElement("div");
     footer.className = "attachment-page__composer-footer";
@@ -547,8 +580,11 @@ export class Composer {
     this.restoreButton.classList.add("attachment-page__composer-restore");
     this.clearButton = this.button("Clear", "Clear composer draft", this.onClear, () => this.restoreTextareaFocus());
     this.clearButton.classList.add("attachment-page__composer-clear");
-    this.sendButton = this.button(this.symbolic ? "\u27a4" : "Insert \u25b8", "Insert into terminal without running it", this.onSend, options.refocusTerminal);
+    this.sendButton = this.button(this.symbolic ? "\u27a4" : "Insert \u25b8", "Insert into terminal without running it", this.onSend, refocusOnlyAfterSent);
     this.sendButton.classList.add("attachment-page__composer-send");
+    this.sendButton.addEventListener("keydown", this.onSendButtonKeydown, true);
+    this.sendButton.addEventListener("keyup", this.onSendButtonKeyup, true);
+    this.sendButton.addEventListener("blur", this.onSendButtonBlur);
     {
       this.chipStrip = document.createElement("ul");
       this.chipStrip.className = "attachment-page__composer-chips";
@@ -659,6 +695,25 @@ export class Composer {
     }
     this.setOpen(true);
     return true;
+  }
+
+  /** Opens the composer without claiming focus and arms the multiline guard so
+   * a clipboard handoff finishes in one confirming press. */
+  showMultilineGuardWithoutFocus(): boolean {
+    if (this.destroyed) return false;
+    const availability = this.options.availability();
+    if (availability.canInject && needsMultilinePasteGuard(this.composedText(), availability.bracketedPasteMode)) {
+      this.contentState = "guard";
+      this.guardArmedAt = Date.now();
+      this.guardTrips += 1;
+    }
+    this.setOpen(true);
+    this.render();
+    return true;
+  }
+
+  isGuardActive(): boolean {
+    return this.contentState === "guard";
   }
 
   openFromTrustedEvent(event: Event): boolean {
@@ -799,7 +854,7 @@ export class Composer {
     ], Date.now());
     const normalizedCombined = normalizeComposedText(combinedSerialized);
     const framedBytes = new TextEncoder().encode(normalizedCombined.replace(/\r?\n/g, "\r")).byteLength
-      + (availability.bracketedPasteMode ? 12 : 0);
+      + (shouldFrameBracketedPaste(normalizedCombined, availability.bracketedPasteMode) ? 12 : 0);
     if (framedBytes > MAX_COMPOSER_INPUT_BYTES) {
       return "too_large";
     }
@@ -1025,6 +1080,9 @@ export class Composer {
     this.textarea.removeEventListener("wheel", this.onTextareaScrollIntent);
     this.textarea.removeEventListener("touchmove", this.onTextareaScrollIntent);
     this.textarea.removeEventListener("paste", this.onPaste);
+    this.sendButton.removeEventListener("keydown", this.onSendButtonKeydown, true);
+    this.sendButton.removeEventListener("keyup", this.onSendButtonKeyup, true);
+    this.sendButton.removeEventListener("blur", this.onSendButtonBlur);
     this.fileInput?.removeEventListener("change", this.onFileInputChange);
     for (const cleanup of this.historyActivationCleanups.splice(0)) cleanup();
     for (const cleanup of this.renderedActivationCleanups.splice(0)) cleanup();
@@ -1152,7 +1210,7 @@ export class Composer {
     else this.removeInset();
   }
 
-  private send(event: Event, override: boolean, refocusTerminal = true): void {
+  private send(event: Event, refocusTerminal = true, flattenLines = false): void {
     if (!event.isTrusted || this.destroyed) return;
     event.preventDefault();
     // A held Insert changes nothing: the pending one still owns the
@@ -1200,12 +1258,33 @@ export class Composer {
       this.render();
       return;
     }
-    if (!override && /[\n\t]/.test(normalized) && !availability.bracketedPasteMode) {
-      this.contentState = "guard";
-      this.guardTrips += 1;
+    const payload = flattenLines ? normalized.replace(/\s*\n\s*/g, " ").trim() : normalized;
+    if (payload.length === 0) {
+      this.contentState = "empty";
       this.render();
       return;
     }
+    if (!flattenLines && needsMultilinePasteGuard(payload, availability.bracketedPasteMode)) {
+      if (this.contentState === "guard") {
+        // Second press confirms — ignore auto-repeat, a key still held from
+        // arming on the focused Insert button, or any press within 400 ms so
+        // holding Ctrl+Enter or Enter on the button can never skip the guard.
+        if ((event instanceof KeyboardEvent && event.repeat)
+          || this.sendButtonArmedWhileHeld
+          || (now - this.guardArmedAt) < COMPOSER_GUARD_CONFIRM_DELAY_MS) {
+          return;
+        }
+      } else {
+        this.contentState = "guard";
+        this.guardArmedAt = now;
+        this.guardTrips += 1;
+        if (this.sendButtonHeldKey !== undefined) this.sendButtonArmedWhileHeld = true;
+        this.render();
+        return;
+      }
+    }
+    this.guardArmedAt = 0;
+    this.sendButtonArmedWhileHeld = false;
     // The restore slot holds the text only: a staged path could outlive its
     // TTL, and restoring a chip whose file may be gone would lie. If the
     // operator loaded a history prompt over an unsent draft, keep that unsent
@@ -1220,7 +1299,7 @@ export class Composer {
     this.deliveryNotice = "";
     this.setHistoryOpen(false);
     this.resetHistoryBrowse();
-    const result = this.options.inject(normalized, event, (delivery) => this.delivered(pending, delivery));
+    const result = this.options.inject(payload, event, (delivery) => this.delivered(pending, delivery));
     if (result !== "SENT") {
       this.pendingInsert = undefined;
       this.contentState = "blocked";
@@ -1330,9 +1409,17 @@ export class Composer {
     const text = this.text();
     const hasContent = this.hasInsertableContent();
     const availability = this.options.availability();
-    if (!hasContent && this.contentState !== "sent") this.contentState = "empty";
-    else if (hasContent && this.contentState !== "guard" && !availability.canInject) this.contentState = "blocked";
-    else if (hasContent && (this.contentState === "empty" || this.contentState === "sent" || (this.contentState === "blocked" && availability.canInject))) this.contentState = "draft";
+    if (!hasContent && this.contentState !== "sent") {
+      this.contentState = "empty";
+      this.guardArmedAt = 0;
+    } else if (this.contentState === "guard" && !needsMultilinePasteGuard(this.composedText(), availability.bracketedPasteMode)) {
+      this.contentState = availability.canInject ? "draft" : "blocked";
+      this.guardArmedAt = 0;
+    } else if (hasContent && this.contentState !== "guard" && !availability.canInject) {
+      this.contentState = "blocked";
+    } else if (hasContent && (this.contentState === "empty" || this.contentState === "sent" || (this.contentState === "blocked" && availability.canInject))) {
+      this.contentState = "draft";
+    }
     if (this.contentState !== "sent") delete this.panel.dataset.sentReopened;
     this.panel.dataset.content = this.contentState;
     this.panel.dataset.mode = this.mode;
@@ -1346,7 +1433,7 @@ export class Composer {
     const restoreHint = this.restoredWithoutImages ? "Restored text only \u2014 attachments were not restored" : "";
     let stateStatus = "";
     if (forcedStatus) stateStatus = forcedStatus;
-    else if (this.contentState === "guard") stateStatus = "The program in the terminal does not accept pasted line breaks safely \u2014 each line would run on arrival.";
+    else if (this.contentState === "guard") stateStatus = availability.canInject ? "Line breaks may act as Enter here." : availability.reason;
     else if (this.contentState === "blocked") stateStatus = availability.reason;
     else if (this.contentState === "sent" && this.delivery !== "failed") {
       const verb = this.delivery === "pending" ? "Inserting" : "Inserted";
@@ -1356,8 +1443,10 @@ export class Composer {
     this.status.value = [this.deliveryNotice, stateStatus, pendingHint, uploadHint, failureHint, restoreHint, punctuationHint, storageHint].filter(Boolean).join(" \u00b7 ");
     this.status.hidden = this.status.value === "";
     this.fixButton.hidden = punctuationHint === "";
-    this.joinButton.hidden = this.contentState !== "guard";
-    this.overrideButton.hidden = this.contentState !== "guard";
+    const inGuard = this.contentState === "guard";
+    this.guardActions.hidden = !inGuard || !availability.canInject;
+    this.joinButton.hidden = !inGuard || !availability.canInject;
+    this.joinButton.disabled = !hasContent || !availability.canInject || uploadHint !== "" || this.pendingInsert !== undefined;
     this.newButton.hidden = !(this.contentState === "sent"
       && this.delivery === "written"
       && this.pendingInsert === undefined
@@ -1380,9 +1469,13 @@ export class Composer {
     const hasClearable = text.length > 0 || this.attachments.length > 0;
     this.clearButton.hidden = !hasClearable || this.pendingInsert !== undefined;
     this.clearButton.disabled = !hasClearable || this.pendingInsert !== undefined;
-    this.sendButton.disabled = !hasContent || !availability.canInject || this.contentState === "guard" || uploadHint !== "" || this.pendingInsert !== undefined;
+    this.sendButton.textContent = inGuard ? "Insert anyway" : (this.symbolic ? "\u27a4" : "Insert \u25b8");
+    const sendLabel = inGuard ? "Insert the multiline draft anyway" : "Insert into terminal without running it";
+    this.sendButton.setAttribute("aria-label", sendLabel);
+    this.sendButton.title = sendLabel;
+    this.sendButton.disabled = !hasContent || !availability.canInject || uploadHint !== "" || this.pendingInsert !== undefined;
     this.sendButton.setAttribute("aria-disabled", this.sendButton.disabled ? "true" : "false");
-    if (this.sendButton.disabled) this.sendButton.setAttribute("aria-describedby", this.status.id);
+    if (this.sendButton.disabled || inGuard) this.sendButton.setAttribute("aria-describedby", this.status.id);
     else this.sendButton.removeAttribute("aria-describedby");
     this.renderAttachments();
     if (this.lastDraftPresence !== hasContent) {
@@ -1835,14 +1928,46 @@ export class Composer {
     this.setOpen(false);
     if (event.type === "click") this.options.refocusTerminal();
   };
-  private readonly onSend: EventListener = (event) => { this.send(event, false, event.type === "click"); };
-  private readonly onOverride: EventListener = (event) => { this.send(event, true, event.type === "click"); };
+  private readonly onSendButtonKeydown: EventListener = (value) => {
+    const event = value as KeyboardEvent;
+    if (!event.isTrusted || this.destroyed) return;
+    if (event.key !== "Enter" && event.key !== " ") return;
+    if (event.repeat || this.sendButtonArmedWhileHeld) {
+      event.preventDefault();
+      event.stopPropagation();
+      return;
+    }
+    this.sendButtonHeldKey = event.key;
+  };
+  private readonly onSendButtonKeyup: EventListener = (value) => {
+    const event = value as KeyboardEvent;
+    if (event.key === this.sendButtonHeldKey || event.key === "Enter" || event.key === " ") {
+      this.sendButtonHeldKey = undefined;
+      this.sendButtonArmedWhileHeld = false;
+    }
+  };
+  private readonly onSendButtonBlur: EventListener = () => {
+    this.sendButtonHeldKey = undefined;
+    this.sendButtonArmedWhileHeld = false;
+  };
+  private readonly onSend: EventListener = (event) => {
+    // Only refocus the terminal on non-keyboard clicks after actual delivery
+    // (when triggered by keyboard Enter on the button, do NOT move focus while
+    // Enter is still physically held down or repeat Enters could hit the PTY).
+    const isKeyboardClick = event.type === "click" && (event as MouseEvent).detail === 0;
+    this.send(event, event.type === "click" && !isKeyboardClick);
+  };
+  private readonly onInsertOneLine: EventListener = (event) => {
+    const isKeyboardClick = event.type === "click" && (event as MouseEvent).detail === 0;
+    this.send(event, event.type === "click" && !isKeyboardClick, true);
+  };
   private readonly onInput: EventListener = () => {
     if (this.destroyed) return;
     this.noteTypographyInteraction();
     this.resetHistoryBrowse();
     this.setText(this.textarea.value);
     this.deliveryNotice = "";
+    this.guardArmedAt = 0;
     this.contentState = this.hasInsertableContent() ? "draft" : "empty";
     this.scheduleStoredDraft();
     this.render();
@@ -1862,7 +1987,7 @@ export class Composer {
       this.closeFromTrustedEvent(event);
     } else if (event.key === "Enter" && (event.ctrlKey || event.metaKey)) {
       event.preventDefault();
-      this.send(event, false);
+      this.send(event, true);
     } else if (
       (event.key === "ArrowUp" || event.key === "ArrowDown")
       && !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey
@@ -1880,14 +2005,6 @@ export class Composer {
     ) {
       this.resetHistoryBrowse();
     }
-  };
-  private readonly onJoin: EventListener = (event) => {
-    if (!event.isTrusted || this.destroyed) return;
-    this.resetHistoryBrowse();
-    this.setText(this.text().replace(/\n+/g, " ").replace(/\t/g, " "));
-    this.contentState = "draft";
-    this.scheduleStoredDraft();
-    this.render();
   };
   private readonly onFix: EventListener = (event) => {
     if (!event.isTrusted || this.destroyed) return;

@@ -506,7 +506,10 @@ func adoptionCompositeLine(pane string, requestedHistory ...int) string {
 	}
 	const probe = "#{history_size} #{history_limit} #{cursor_x} #{cursor_y} #{alternate_on} #{window_panes} #{session_windows} #{?alternate_on,#{alternate_saved_x},0} #{?alternate_on,#{alternate_saved_y},0}"
 	// pane_tabs is last because it is the only field that can be empty.
-	const modes = "#{cursor_flag} #{insert_flag} #{keypad_cursor_flag} #{keypad_flag} #{origin_flag} #{wrap_flag} #{mouse_standard_flag} #{mouse_button_flag} #{mouse_all_flag} #{mouse_utf8_flag} #{mouse_sgr_flag} #{scroll_region_upper} #{scroll_region_lower} #{pane_width} #{pane_height} #{pane_tabs}"
+	// b#{bracket_paste_flag} uses a non-empty prefix so tmux versions before
+	// bracket_paste_flag (e.g. 3.4) yield "b" (unknown) rather than shifting
+	// fields, while newer tmux (e.g. 3.8a) yields "b0" or "b1".
+	const modes = "#{cursor_flag} #{insert_flag} #{keypad_cursor_flag} #{keypad_flag} #{origin_flag} #{wrap_flag} #{mouse_standard_flag} #{mouse_button_flag} #{mouse_all_flag} #{mouse_utf8_flag} #{mouse_sgr_flag} #{scroll_region_upper} #{scroll_region_lower} #{pane_width} #{pane_height} b#{bracket_paste_flag} #{pane_tabs}"
 	target := shellQuote(pane)
 	return strings.Join([]string{
 		"list-clients -F " + shellQuote("#{client_pid}|#{client_flags}"),
@@ -552,6 +555,7 @@ func parseAdoptionProbe(text string) (adoptionProbe, error) {
 type adoptionModes struct {
 	cursorVisible, insert, keypadCursor, keypad, origin, wrap bool
 	mouseStandard, mouseButton, mouseAll, mouseUTF8, mouseSGR bool
+	bracketPasteKnown, bracketPaste                           bool
 	scrollTop, scrollBottom, columns, rows                    int
 	tabs                                                      []int
 }
@@ -559,8 +563,8 @@ type adoptionModes struct {
 func parseAdoptionModes(text string) (adoptionModes, error) {
 	invalid := errors.New("unified adoption mode probe returned an invalid shape")
 	fields := strings.Fields(text)
-	// 15 fields when the pane has no tab stops at all; 16 otherwise.
-	if len(fields) != 15 && len(fields) != 16 {
+	// 16 fields when the pane has no tab stops at all; 17 otherwise.
+	if len(fields) != 16 && len(fields) != 17 {
 		return adoptionModes{}, invalid
 	}
 	flags := make([]bool, 11)
@@ -581,17 +585,29 @@ func parseAdoptionModes(text string) (adoptionModes, error) {
 		}
 		numbers[index] = value
 	}
+	var bracketPasteKnown, bracketPaste bool
+	switch fields[15] {
+	case "b":
+	case "b0":
+		bracketPasteKnown = true
+	case "b1":
+		bracketPasteKnown = true
+		bracketPaste = true
+	default:
+		return adoptionModes{}, invalid
+	}
 	modes := adoptionModes{
 		cursorVisible: flags[0], insert: flags[1], keypadCursor: flags[2], keypad: flags[3],
 		origin: flags[4], wrap: flags[5],
 		mouseStandard: flags[6], mouseButton: flags[7], mouseAll: flags[8], mouseUTF8: flags[9], mouseSGR: flags[10],
+		bracketPasteKnown: bracketPasteKnown, bracketPaste: bracketPaste,
 		scrollTop: numbers[0], scrollBottom: numbers[1], columns: numbers[2], rows: numbers[3],
 	}
 	if modes.columns < 1 || modes.rows < 1 || modes.scrollBottom < modes.scrollTop || modes.scrollBottom >= modes.rows {
 		return adoptionModes{}, invalid
 	}
-	if len(fields) == 16 {
-		for _, column := range strings.Split(fields[15], ",") {
+	if len(fields) == 17 {
+		for _, column := range strings.Split(fields[16], ",") {
 			value, err := strconv.Atoi(column)
 			if err != nil || value < 0 {
 				return adoptionModes{}, invalid
@@ -718,6 +734,9 @@ func synthesizeAdoptionBootstrap(rows []string, pending string, cursorX, cursorY
 	set(&tail, modes.mouseAll, "\x1b[?1003h", "\x1b[?1003l")
 	set(&tail, modes.mouseUTF8, "\x1b[?1005h", "\x1b[?1005l")
 	set(&tail, modes.mouseSGR, "\x1b[?1006h", "\x1b[?1006l")
+	if modes.bracketPasteKnown {
+		set(&tail, modes.bracketPaste, "\x1b[?2004h", "\x1b[?2004l")
+	}
 	tail.WriteString("\x1b[3g")
 	for _, column := range modes.tabs {
 		fmt.Fprintf(&tail, "\x1b[%dG\x1bH", column+1)

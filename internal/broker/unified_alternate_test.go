@@ -365,7 +365,7 @@ func TestSynthesizeAdoptionAlternateCap(t *testing.T) {
 func TestInitialAlternateCaptureDriftAndShape(t *testing.T) {
 	t.Parallel()
 	probe := "1 2000 3 0 1 1 1 2 1\n"
-	responses := []string{"42|control-mode\n", "", probe, "HISTORY\nALT-TOP\nALT-LAST\n", "NORMAL\nSAVED\n", "\x1b[\n", "1 0 0 0 0 1 0 0 0 0 0 0 1 8 2 4\n", probe}
+	responses := []string{"42|control-mode\n", "", probe, "HISTORY\nALT-TOP\nALT-LAST\n", "NORMAL\nSAVED\n", "\x1b[\n", "1 0 0 0 0 1 0 0 0 0 0 0 1 8 2 b 4\n", probe}
 	bootstrap, geometry, _, err := parseInitialCapture(responses, 42, nil)
 	if err != nil || geometry.Columns != 8 || geometry.Rows != 2 || !bytes.HasSuffix(bootstrap, []byte("\x1b[")) {
 		t.Fatalf("initial alternate: geometry=%+v err=%v", geometry, err)

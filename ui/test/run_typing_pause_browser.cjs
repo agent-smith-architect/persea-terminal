@@ -1231,6 +1231,107 @@ async function composerHistory(browser, origin) {
     `20-entry history list collapsed instead of scrolling: ${JSON.stringify(scrollMetrics)}`);
   checked.push("20-entry scroll");
 
+  // 10b. Multiline paste guard UX (bracketed paste OFF -> ON, 400ms confirm delay,
+  // held-key protection on textarea AND focused button, non-destructive one-line,
+  // focus retention on guard trip, blocked status visibility, and live clear).
+  await call("reset", "paste-guard");
+  await call("admit");
+  await openComposer();
+  await composer.fill("  alpha\n    beta");
+  const inputsBeforeGuard = (await state()).inputs.length;
+  await composer.focus();
+  await insert();
+  let guardVal = await state();
+  assert(guardVal.inputs.length === inputsBeforeGuard, "first multiline press with bracketed paste off must not send");
+  assert(guardVal.composer.status.includes("Line breaks may act as Enter here."),
+    `unexpected guard status: ${guardVal.composer.status}`);
+  assert((await page.locator(".attachment-page__composer-send").textContent()) === "Insert anyway",
+    "guard must relabel primary button to Insert anyway");
+  assert(await page.locator(".attachment-page__composer-guard-actions button").isVisible(),
+    "Insert as one line button must appear in guard state");
+  // Clicking Insert to trip the guard MUST NOT move focus into the terminal!
+  const focusAfterGuardTrip = await page.evaluate(() => document.activeElement?.className ?? "");
+  assert(!focusAfterGuardTrip.includes("xterm-helper-textarea"),
+    `tripping guard stole focus to terminal: ${focusAfterGuardTrip}`);
+
+  // Immediate second press (<400 ms) AND sustained held Ctrl+Enter (>500 ms repeat)
+  // MUST NOT bypass the guard!
+  await insert();
+  assert((await state()).inputs.length === inputsBeforeGuard, "immediate second press within 400ms bypassed guard");
+  await composer.focus();
+  await page.keyboard.down("Control");
+  await page.keyboard.down("Enter");
+  await page.waitForTimeout(550);
+  await page.keyboard.up("Enter");
+  await page.keyboard.up("Control");
+  assert((await state()).inputs.length === inputsBeforeGuard, "sustained held Ctrl+Enter (>500ms) bypassed guard");
+
+  // Sustained held Enter (>550 ms) on the focused Insert button MUST NOT bypass the guard!
+  await composer.fill("alpha\nbeta");
+  await page.locator(".attachment-page__composer-send").focus();
+  await page.keyboard.down("Enter");
+  await page.waitForTimeout(550);
+  await page.keyboard.up("Enter");
+  assert((await state()).inputs.length === inputsBeforeGuard, "sustained held Enter on focused Insert button bypassed guard");
+  assert((await page.locator(".attachment-page__composer").getAttribute("data-content")) === "guard",
+    "held Enter on focused Insert button did not leave guard armed");
+
+  // "Insert as one line" flattens whitespace around line breaks in ONE click; if refused,
+  // the original multiline draft remains completely untouched!
+  await composer.fill("\n  alpha\n    beta");
+  await insert();
+  await page.locator(".attachment-page__composer-guard-actions button").click();
+  await until("one-line insert emitted", async () => (await state()).inputs.length === inputsBeforeGuard + 1);
+  guardVal = await state();
+  assert(guardVal.inputs[guardVal.inputs.length - 1] === "alpha beta",
+    `Insert as one line sent wrong payload: ${JSON.stringify(guardVal.inputs)}`);
+  await call("refuse", "input_refused");
+  guardVal = await state();
+  assert(guardVal.composer.draft === "\n  alpha\n    beta",
+    `Insert as one line flattened original draft on failure: ${JSON.stringify(guardVal.composer.draft)}`);
+
+  // Re-arm guard, wait >400 ms, then confirm via "Insert anyway" -> framed with \x1b[200~...\x1b[201~!
+  await composer.fill("alpha\nbeta");
+  const inputsBeforeConfirm = (await state()).inputs.length;
+  await insert();
+  await page.waitForTimeout(450);
+  await insert();
+  await until("forced multiline insert emitted", async () => (await state()).inputs.length === inputsBeforeConfirm + 1);
+  guardVal = await state();
+  assert(guardVal.inputs[guardVal.inputs.length - 1] === "\x1b[200~alpha\rbeta\x1b[201~",
+    `forced multiline insert was not bracketed-paste framed: ${JSON.stringify(guardVal.inputs[guardVal.inputs.length - 1])}`);
+  await call("answer");
+  await until("forced insert confirmed", async () => !(await state()).composer.open);
+
+  // Handoff into an ALREADY-OPEN composer arms guard visually on screen,
+  // and losing typing control surfaces the refusal reason instead of hiding it.
+  await openComposer();
+  const handoffResult = await page.evaluate(() => window.__typing_pause.insertText("one\ntwo"));
+  assert(handoffResult.result === "COMPOSER", `expected COMPOSER handoff, got ${JSON.stringify(handoffResult)}`);
+  assert((await page.locator(".attachment-page__composer").getAttribute("data-content")) === "guard",
+    "handoff into already-open composer did not render guard state");
+  await call("grantMode", "OBSERVE");
+  const observeAvail = await call("composerAvailability");
+  assert(!observeAvail.canInject && observeAvail.reason.length > 0, `expected unavailable reason in OBSERVE, got ${JSON.stringify(observeAvail)}`);
+  await until("blocked status shown when control lost during guard", async () => {
+    const snap = await state();
+    return snap.composer.sendDisabled === true && snap.composer.status === observeAvail.reason;
+  });
+  await call("grantMode", "CONTROL");
+  await until("guard status restored when control returns", async () => {
+    const snap = await state();
+    return snap.composer.sendDisabled === false && snap.composer.status.includes("Line breaks");
+  });
+
+  // Stale guard auto-clears live the instant the terminal emits \x1b[?2004h!
+  await call("live", "\x1b[?2004h");
+  await until("stale guard auto-cleared by live ?2004h", async () =>
+    (await page.locator(".attachment-page__composer").getAttribute("data-content")) === "draft",
+  );
+  assert((await page.locator(".attachment-page__composer-send").textContent()) !== "Insert anyway",
+    "send button label did not restore after stale guard cleared");
+  checked.push("multiline paste guard UX & framed forced insert");
+
   assert(errors.length === 0, `composer history desktop errors: ${JSON.stringify(errors)}`);
   await context.close();
 

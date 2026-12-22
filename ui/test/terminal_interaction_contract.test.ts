@@ -191,7 +191,9 @@ assert(/this\.pendingRefit = \{[\s\S]*?\};\n\s*this\.closePresentationOverlays\(
 // every programmatic text source converges on the one xterm paste
 // sink, and only that sink performs the post-paste router reconciliation.
 const deliverText = source.match(/private deliverText\([\s\S]*?\n  \}/)?.[0] ?? "";
-assert(deliverText.includes("this.terminal.paste(text);\n    this.iosBackspace.onXtermOperationComplete();"),
+assert(deliverText.includes("this.terminal.paste(text);")
+  && deliverText.includes("this.iosBackspace.onXtermOperationComplete();")
+  && deliverText.indexOf("this.terminal.paste(text);") < deliverText.indexOf("this.iosBackspace.onXtermOperationComplete();"),
   "programmatic paste must reconcile the iOS router synchronously at the sink");
 assert((source.match(/this\.iosBackspace\.onXtermOperationComplete\(\);/g) ?? []).length === 3
   && source.includes("const onRouterPaste = () => this.iosBackspace.onXtermOperationComplete();")
