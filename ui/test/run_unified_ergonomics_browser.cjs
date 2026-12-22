@@ -1177,14 +1177,21 @@ async function main() {
       if(result.delta!==expected || /[\r\n]$/.test(result.delta))fail('clipboard-send-no-return',`${label} Send changed the no-Return contract`,clipboard.f2[label]);
       if(result.state.activeKind==='xterm')fail('clipboard-touch-focus','coarse Send summoned native terminal input',result.state.activeKind);
     }
+    // Tabs never submit a line and now insert directly with bracketed paste framing.
+    {
+      const result=await send('col\tvalue');clipboard.f2.tabbed={delta:result.delta,draft:result.state.composerDraft};
+      if(result.delta!=='\x1b[200~col\tvalue\x1b[201~' || result.state.composerDraft!=='')fail('clipboard-send-no-return','tabbed Send did not deliver framed directly',clipboard.f2.tabbed);
+      if(result.state.activeKind==='xterm')fail('clipboard-touch-focus','coarse tabbed Send summoned native terminal input',result.state.activeKind);
+    }
     for(const keyboardOpen of [false,true]) {
       if(keyboardOpen){await closeClipboard();await tabA.evaluate(`document.querySelector('.xterm-helper-textarea')?.focus({preventScroll:true})`);await tabA.emulate(PHONE_KEYBOARD,true);await delay(100);}
-    for(const [label,body] of [['multi','line one\nline two'],['tabbed','col\tvalue']]) {
-      const result=await send(body);clipboard.f2[label]={delta:result.delta,draft:result.state.composerDraft};
-      if(result.delta!=='' || result.state.composerDraft!==body || !result.state.composerOpen)fail('clipboard-send-no-return',`${label} did not remain in this pane's guarded composer`,clipboard.f2[label]);
-      if(result.state.focusCalls!==result.beforeState.focusCalls || ['xterm','composer'].includes(result.state.activeKind) || result.state.visualViewportHeight!==result.beforeState.visualViewportHeight || Boolean(result.state.keyboardInset)!==Boolean(result.beforeState.keyboardInset))fail('clipboard-focus-ownership',`${label} guarded Send changed keyboard/focus state`,{keyboardOpen,before:result.beforeState,after:result.state});
+      const body='line one\nline two';
+      const result=await send(body);clipboard.f2.multi={delta:result.delta,draft:result.state.composerDraft};
+      if(result.delta!=='' || result.state.composerDraft!==body || !result.state.composerOpen)fail('clipboard-send-no-return','multi did not remain in this pane\'s guarded composer',clipboard.f2.multi);
+      const guardState=await tabA.evaluate(`document.querySelector('.attachment-page__composer')?.dataset.content`);
+      if(guardState!=='guard')fail('clipboard-send-no-return','multi clipboard handoff did not arm composer guard',guardState);
+      if(result.state.focusCalls!==result.beforeState.focusCalls || ['xterm','composer'].includes(result.state.activeKind) || result.state.visualViewportHeight!==result.beforeState.visualViewportHeight || Boolean(result.state.keyboardInset)!==Boolean(result.beforeState.keyboardInset))fail('clipboard-focus-ownership','multi guarded Send changed keyboard/focus state',{keyboardOpen,before:result.beforeState,after:result.state});
       await tabA.evaluate(`(() => {const node=document.querySelector('.attachment-page__composer-textarea');node.value='';node.dispatchEvent(new Event('input',{bubbles:true}));})()`);
-    }
       if(keyboardOpen){await closeClipboard();await tabA.tapTile('Hide keyboard');await tabA.emulate(PHONE,true);await delay(100);}
     }
     await control({writeLive:'\x1b[?2004h'});await delay(100);

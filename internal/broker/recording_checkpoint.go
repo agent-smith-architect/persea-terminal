@@ -152,7 +152,7 @@ func checkpointNonce() (string, error) {
 // I/O yields the tmux event loop between PRE and POST.
 func checkpointCompositeLine(pane, activeBuf, savedBuf, pendBuf, sentinel string, historyRows int) string {
 	const probe = "#{history_size} #{history_limit} #{cursor_x} #{cursor_y} #{alternate_on} #{window_panes} #{session_windows} #{?alternate_on,#{alternate_saved_x},0} #{?alternate_on,#{alternate_saved_y},0}"
-	const modes = "#{cursor_flag} #{insert_flag} #{keypad_cursor_flag} #{keypad_flag} #{origin_flag} #{wrap_flag} #{mouse_standard_flag} #{mouse_button_flag} #{mouse_all_flag} #{mouse_utf8_flag} #{mouse_sgr_flag} #{scroll_region_upper} #{scroll_region_lower} #{pane_width} #{pane_height} #{pane_tabs}"
+	const modes = "#{cursor_flag} #{insert_flag} #{keypad_cursor_flag} #{keypad_flag} #{origin_flag} #{wrap_flag} #{mouse_standard_flag} #{mouse_button_flag} #{mouse_all_flag} #{mouse_utf8_flag} #{mouse_sgr_flag} #{scroll_region_upper} #{scroll_region_lower} #{pane_width} #{pane_height} b#{bracket_paste_flag} #{pane_tabs}"
 	target := shellQuote(pane)
 	qActiveBuf, qSavedBuf, qPendBuf := shellQuote(activeBuf), shellQuote(savedBuf), shellQuote(pendBuf)
 	qSentinel := shellQuote(sentinel)
@@ -410,7 +410,7 @@ func (cp *unifiedCheckpoint) synthesize(historyLimit int) ([]byte, bool, error) 
 		return nil, false, err
 	}
 	var suffix []byte
-	if cp.inputModes.bracketedPaste {
+	if !cp.modes.bracketPasteKnown && cp.inputModes.bracketedPaste {
 		suffix = append(suffix, "\x1b[?2004h"...)
 	}
 	if cp.inputModes.sendFocus {

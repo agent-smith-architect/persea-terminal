@@ -7,7 +7,7 @@ import { Terminal, type IBuffer, type IBufferRange, type IMarker } from "@xterm/
 import type { FinalizeCause, PortSendResult } from "./attachment_port";
 import type { AttachmentTransportSink, ReconnectStatus } from "./websocket_attachment_transport";
 import { MAX_FIT_CELLS, MAX_FIT_ROWS, MAX_INPUT_BYTES, MIN_FIT_ROWS, validVerticalFit, validateServerFrame, type BrowserFrame, type Prepare, type ServerFrame, type StreamPosition } from "./attachment_protocol";
-import { Composer, normalizeComposedText, type ComposerAvailability, type ComposerInjectionResult } from "./composer";
+import { Composer, needsMultilinePasteGuard, normalizeComposedText, shouldFrameBracketedPaste, type ComposerAvailability, type ComposerInjectionResult } from "./composer";
 import { triageClipboardItems, type ComposerStagedImage } from "./composer_attachments";
 import { IOSBackspaceRouter, syntheticInsertTextEvent } from "./continuous_surface/ios_backspace_router";
 import type { LogicalKey } from "./continuous_surface/types";
@@ -542,6 +542,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   private nativeInputTimer?: number;
   private viewportPointerDown = false;
   private writesInFlight = 0;
+  private lastBracketedPasteMode = false;
   private lastQueuedWrite?: { generation: number; callbacks: Array<() => void>; afterAckCallbacks: Array<() => void> };
   // During initial history backlog catch-up (committed && !modeFrameSeen),
   // adjacent LIVE frames are coalesced into larger xterm writes (up to
@@ -5024,7 +5025,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
         // appends Return; individual receipts need not repeat it.
         return via === "paste" ? "Pasted" : via === "clip" ? "Clip inserted" : "Snippet inserted";
       case "COMPOSER":
-        return "Multi-line insert needs bracketed paste — opened in the composer instead";
+        return "Not pasted yet: line breaks may act as Enter. Review in the composer.";
       case "REFUSED_NO_CONTROL":
         return this.composerAvailability().reason;
       case "REFUSED_EMPTY":
@@ -5050,7 +5051,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     const normalized = normalizeComposedText(text);
     if (normalized === "") return "REFUSED_EMPTY";
     const availability = this.composerAvailability();
-    if (/[\n\t]/.test(normalized) && !availability.bracketedPasteMode) {
+    if (needsMultilinePasteGuard(normalized, availability.bracketedPasteMode)) {
       this.handOffToComposer(normalized, event);
       return "COMPOSER";
     }
@@ -5080,7 +5081,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     const existing = composer.textarea.value;
     composer.textarea.value = existing === "" ? text : `${existing}\n${text}`;
     composer.textarea.dispatchEvent(new Event("input", { bubbles: true }));
-    composer.showWithoutFocus();
+    composer.showMultilineGuardWithoutFocus();
   }
 
   private syncComposerToggleChrome(open: boolean, hasDraft: boolean): void {
@@ -5900,6 +5901,11 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       if (this.lastQueuedWrite === slot) this.lastQueuedWrite = undefined;
       this.writesInFlight--;
       applied();
+      const nextBP = this.terminal.modes.bracketedPasteMode;
+      if (nextBP !== this.lastBracketedPasteMode) {
+        this.lastBracketedPasteMode = nextBP;
+        if (this.composer?.isGuardActive()) this.composer.refreshAvailability();
+      }
       for (const callback of slot.callbacks) callback();
       for (const callback of slot.afterAckCallbacks) callback();
       if (this.writesInFlight === 0) {
@@ -10438,12 +10444,15 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     if (this.closed || this.selectMode) return "REFUSED_DESTROYED";
     const availability = this.composerAvailability();
     if (!availability.canInject) return "REFUSED_NO_CONTROL";
-    // One INPUT frame carries the whole paste, as xterm frames it: line
-    // breaks become CR, and bracketed paste adds its 12 marker bytes.
-    const framed = new TextEncoder().encode(text.replace(/\r?\n/g, "\r")).byteLength + (availability.bracketedPasteMode ? 12 : 0);
+    // One INPUT frame carries the whole paste: line breaks become CR, and
+    // bracketed paste markers wrap every bracketed, multiline, or tabbed insert
+    // so tmux enforces the pane's true bracketed-paste mode even when xterm.js
+    // has not seen an initial DECSET 2004.
+    const frameBracketed = shouldFrameBracketedPaste(text, availability.bracketedPasteMode);
+    const framed = new TextEncoder().encode(text.replace(/\r?\n/g, "\r")).byteLength + (frameBracketed ? 12 : 0);
     if (framed > MAX_INPUT_BYTES) return "TOO_LARGE";
-    // Focus can send its own report; only the paste's send counts. paste()
-    // sends synchronously through sendInput, which records the send.
+    // Focus can send its own report; only the paste's send counts. paste() /
+    // input() sends synchronously through sendInput, which records the send.
     if (focusFirst) this.terminal.focus();
     this.lastInputSend = undefined;
     const prevUserKey = this.inUserKeyEvent;
@@ -10451,8 +10460,13 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.inUserKeyEvent = true;
     this.inManagedDelivery = true;
     try {
-    this.terminal.paste(text);
-    this.iosBackspace.onXtermOperationComplete();
+      if (!availability.bracketedPasteMode && frameBracketed && !/\x1b/.test(text)) {
+        this.terminal.input(`\x1b[200~${text.replace(/\r?\n/g, "\r")}\x1b[201~`, true);
+        if (this.terminal.textarea) this.terminal.textarea.value = "";
+      } else {
+        this.terminal.paste(text);
+      }
+      this.iosBackspace.onXtermOperationComplete();
     } finally {
       this.inManagedDelivery = prevManagedDelivery;
       this.inUserKeyEvent = prevUserKey;
