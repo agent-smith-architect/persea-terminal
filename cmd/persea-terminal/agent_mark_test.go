@@ -354,4 +354,19 @@ func TestPerseaAgentHookForkVsSubagentClassification(t *testing.T) {
 	if workerArgs != "" {
 		t.Fatalf("worker role hook must skip even with source=fork, got:\n%s", workerArgs)
 	}
+
+	// Wave 1 P1-2: Notification filtering — only permission/elicitation trigger attention;
+	// idle_prompt maps to idle; informational auth_success is ignored.
+	permNotif := runHook("claude", `{"hookEventName":"Notification","session_id":"c-1","notification_type":"permission_prompt"}`)
+	if !strings.Contains(permNotif, "--state\nattention\n") {
+		t.Fatalf("permission_prompt Notification must emit attention, got:\n%s", permNotif)
+	}
+	idleNotif := runHook("claude", `{"hookEventName":"Notification","session_id":"c-1","notification_type":"idle_prompt"}`)
+	if !strings.Contains(idleNotif, "--state\nidle\n") {
+		t.Fatalf("idle_prompt Notification must emit idle, got:\n%s", idleNotif)
+	}
+	authNotif := runHook("claude", `{"hookEventName":"Notification","session_id":"c-1","notification_type":"auth_success"}`)
+	if authNotif != "" {
+		t.Fatalf("informational auth_success Notification must not emit attention, got:\n%s", authNotif)
+	}
 }

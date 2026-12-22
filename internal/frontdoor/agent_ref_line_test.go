@@ -13,6 +13,7 @@ type agentRefLineGoldenCase struct {
 	Name  string `json:"name"`
 	Input struct {
 		Handle      string `json:"handle"`
+		Realm       string `json:"realm"`
 		Kind        string `json:"kind"`
 		Role        string `json:"role"`
 		Name        string `json:"name"`
@@ -21,6 +22,8 @@ type agentRefLineGoldenCase struct {
 		Server      string `json:"server"`
 		SID         string `json:"sid"`
 		JSONPath    string `json:"json_path"`
+		ExpiresDate string `json:"expires_date"`
+		CrossRealm  bool   `json:"cross_realm"`
 		DescribeCmd string `json:"describe_cmd"`
 		CWD         string `json:"cwd"`
 	} `json:"input"`
@@ -43,6 +46,7 @@ func TestFormatAgentRefLineGolden(t *testing.T) {
 		t.Run(tc.Name, func(t *testing.T) {
 			got := formatAgentRefLine(agentRefLineFields{
 				Handle:      tc.Input.Handle,
+				Realm:       tc.Input.Realm,
 				Kind:        tc.Input.Kind,
 				Role:        tc.Input.Role,
 				Name:        tc.Input.Name,
@@ -51,6 +55,8 @@ func TestFormatAgentRefLineGolden(t *testing.T) {
 				Server:      tc.Input.Server,
 				SID:         tc.Input.SID,
 				JSONPath:    tc.Input.JSONPath,
+				ExpiresDate: tc.Input.ExpiresDate,
+				CrossRealm:  tc.Input.CrossRealm,
 				DescribeCmd: tc.Input.DescribeCmd,
 				CWD:         tc.Input.CWD,
 			})
@@ -71,6 +77,7 @@ func TestFormatAgentRefLineGolden(t *testing.T) {
 	hugePath := "/" + strings.Repeat("segment/", 58) + "file-0123456789abcdef0123456789abcdef.json"
 	got := formatAgentRefLine(agentRefLineFields{
 		Handle:   "ag_k3m7p2qx",
+		Realm:    "local",
 		Kind:     "codex",
 		Name:     "Long task",
 		Tmux:     "work-pane-1",
@@ -80,10 +87,10 @@ func TestFormatAgentRefLineGolden(t *testing.T) {
 	if utf8.RuneCountInString(got) > 512 {
 		t.Fatalf("huge path line exceeded 512 runes (%d): %q", utf8.RuneCountInString(got), got)
 	}
-	if strings.Contains(got, "json=") && !strings.Contains(got, hugePath) {
-		t.Fatalf("formatter must never truncate json path into a different path: %q", got)
+	if strings.Contains(got, "metadata_json=") && !strings.Contains(got, hugePath) {
+		t.Fatalf("formatter must never truncate metadata_json path into a different path: %q", got)
 	}
-	if !strings.Contains(got, "handle=ag_k3m7p2qx") {
-		t.Fatalf("fallback line lost handle: %q", got)
+	if !strings.Contains(got, "handle=ag_k3m7p2qx") || !strings.Contains(got, "realm=local") {
+		t.Fatalf("fallback line lost handle or realm: %q", got)
 	}
 }

@@ -1744,6 +1744,20 @@ func TestAgentRegistryWitnessUpgradeDeadPIDLineageAndReadEligible(t *testing.T) 
 	if linAfterUnlink := store.lineageMap()[childHandle]; linAfterUnlink.ParentHandle != "" {
 		t.Fatalf("auto witness must not override explicit manual unlink, got %+v", linAfterUnlink)
 	}
+	// Reset manual unlink back to automatic via parent_handle="auto".
+	autoReset := "auto"
+	recB, _, _ = store.get(childHandle)
+	revB = recB.Revision
+	resetRec, err := store.annotate(childHandle, &revB, nil, nil, nil, &autoReset, nil)
+	if err != nil {
+		t.Fatalf("reset to auto lineage failed: %v", err)
+	}
+	if resetRec.LineageUnlinked || resetRec.ManualParentHandle != "" {
+		t.Fatalf("expected LineageUnlinked=false and ManualParentHandle empty after auto reset, got %+v", resetRec)
+	}
+	if linAfterReset := store.lineageMap()[childHandle]; linAfterReset.ParentHandle != parentHandle || linAfterReset.Source != "auto" {
+		t.Fatalf("expected automatic parent %s restored after auto reset, got %+v", parentHandle, linAfterReset)
+	}
 
 	// 7. Re-link manually, then verify confirmed DeadPID closes visit immediately (zero grace wait!).
 	recB, _, _ = store.get(childHandle)
@@ -2167,5 +2181,156 @@ func TestUnavailableBackgroundProbeScopedPerHandleAndAuthority(t *testing.T) {
 	delPastCC := doSecuredFrontRequest(h, uid, http.MethodDelete, "/api/agent-sessions/"+handlePastCC, nil, csrfCookieObj, csrf, nil)
 	if delPastCC.Code != http.StatusNoContent {
 		t.Fatalf("expected 204 deleting past Claude while unrelated background Codex probe is unavailable, got %d %s", delPastCC.Code, delPastCC.Body.String())
+	}
+}
+
+func TestAgentRegistryDeadMarkerWithUnavailableWitness(t *testing.T) {
+	stateDir := filepath.Join(t.TempDir(), "state")
+	if err := os.Mkdir(stateDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	store, err := openAgentRegistryStore(filepath.Join(stateDir, "aliases.json"))
+	if err != nil {
+		t.Fatalf("openAgentRegistryStore: %v", err)
+	}
+	t.Cleanup(func() { store.close() })
+
+	t0 := time.Date(2026, 12, 22, 3, 0, 0, 0, time.UTC)
+	store.now = func() time.Time { return t0 }
+
+	auth := proto.Authority{
+		Realm:          "main",
+		Server:         "default",
+		UID:            1000,
+		SelectorKind:   "socket_name",
+		SelectorValue:  "default",
+		BootID:         "boot-1",
+		ServerPID:      100,
+		ServerStart:    1000,
+		SessionID:      "$6",
+		SessionCreated: 1790000000,
+	}
+
+	// Step 1: hooked Claude ran in %6 (PID 501 / start 9001).
+	sums, _, _, err := store.observeRealm(agentRealmObservation{
+		Realm:           "main",
+		BrokerUID:       1000,
+		Fetch:           realmFetch{started: 1, ended: 2},
+		CompleteServers: map[string]bool{"default": true},
+		Sessions: []agentObservedSession{
+			{
+				Server:    "default",
+				Terminal:  "pane-mix",
+				Authority: auth,
+				Agent: &proto.AgentOccupant{
+					Kind:       "claude",
+					ID:         "claude-exited-1",
+					State:      proto.AgentStateIdle,
+					Presence:   proto.AgentPresenceReported,
+					ReportedAt: t0.Unix(),
+				},
+				Witness: &proto.AgentWitness{
+					PaneID:       "%6",
+					MarkerGen:    "gen-c1",
+					Evidence:     proto.AgentWitnessCorroborated,
+					Source:       proto.AgentWitnessSourceHook,
+					ProcessPID:   501,
+					ProcessStart: 9001,
+					ReadEligible: true,
+				},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("observe step 1: %v", err)
+	}
+	handleClaude := sums[agentSummaryKey(auth, "claude", "claude-exited-1")].Handle
+
+	// Step 2: a Codex agent is observed running in %6 (PID 602 / start 9500).
+	t1 := t0.Add(10 * time.Second)
+	store.now = func() time.Time { return t1 }
+	sums2, _, _, err := store.observeRealm(agentRealmObservation{
+		Realm:           "main",
+		BrokerUID:       1000,
+		Fetch:           realmFetch{started: 3, ended: 4},
+		CompleteServers: map[string]bool{"default": true},
+		Sessions: []agentObservedSession{
+			{
+				Server:    "default",
+				Terminal:  "pane-mix",
+				Authority: auth,
+				Agent: &proto.AgentOccupant{
+					Kind:       "codex",
+					ID:         "01a2991c-0006-7000-8000-000000000006",
+					State:      proto.AgentStateWorking,
+					Presence:   proto.AgentPresenceReported,
+					ReportedAt: t1.Unix(),
+				},
+				Witness: &proto.AgentWitness{
+					PaneID:       "%6",
+					Evidence:     proto.AgentWitnessCorroborated,
+					Source:       proto.AgentWitnessSourceInferred,
+					ProcessPID:   602,
+					ProcessStart: 9500,
+				},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("observe step 2: %v", err)
+	}
+	handleCodex := sums2[agentSummaryKey(auth, "codex", "01a2991c-0006-7000-8000-000000000006")].Handle
+
+	// Re-open Claude's visit so we can verify DeadPID+Unavailable simultaneously
+	// closes the dead hooked Claude ("exited") while keeping unmatched Codex open!
+	store.mu.Lock()
+	claudeRec := store.byHandle[handleClaude]
+	claudeRec.Visits[0].EndedAt = nil
+	claudeRec.Visits[0].EndReason = ""
+	store.mu.Unlock()
+
+	// Step 3: 30s later (well past 5s grace), pane reports BOTH DeadPID=501 (dead prior hook)
+	// AND Evidence=AgentWitnessUnavailable (running Codex temporarily unmatched).
+	// Valid() MUST accept this combined witness; Claude closes as "exited" immediately,
+	// while Codex stays open (not falsely closed as "disappeared").
+	t2 := t1.Add(30 * time.Second)
+	store.now = func() time.Time { return t2 }
+	combinedW := &proto.AgentWitness{
+		PaneID:    "%6",
+		Evidence:  proto.AgentWitnessUnavailable,
+		DeadPID:   501,
+		DeadStart: 9001,
+	}
+	if !combinedW.Valid() {
+		t.Fatalf("expected DeadPID + AgentWitnessUnavailable witness to be valid")
+	}
+	for step := 0; step < 3; step++ {
+		store.now = func() time.Time { return t2.Add(time.Duration(step) * 10 * time.Second) }
+		_, _, _, err = store.observeRealm(agentRealmObservation{
+			Realm:           "main",
+			BrokerUID:       1000,
+			Fetch:           realmFetch{started: uint64(5 + step*2), ended: uint64(6 + step*2)},
+			CompleteServers: map[string]bool{"default": true},
+			Sessions: []agentObservedSession{
+				{
+					Server:    "default",
+					Terminal:  "pane-mix",
+					Authority: auth,
+					Witness:   combinedW,
+				},
+			},
+		})
+		if err != nil {
+			t.Fatalf("observe step 3.%d: %v", step, err)
+		}
+	}
+
+	gotClaude, ok, err := store.get(handleClaude)
+	if err != nil || !ok || gotClaude.Visits[0].EndedAt == nil || gotClaude.Visits[0].EndReason != "exited" {
+		t.Fatalf("expected dead hooked Claude to close immediately as exited, got err=%v ok=%v visits=%+v", err, ok, gotClaude.Visits)
+	}
+	gotCodex, ok, err := store.get(handleCodex)
+	if err != nil || !ok || gotCodex.Visits[0].EndedAt != nil {
+		t.Fatalf("expected unmatched live Codex to remain open under Unavailable+DeadPID witness, got err=%v ok=%v visits=%+v", err, ok, gotCodex.Visits)
 	}
 }

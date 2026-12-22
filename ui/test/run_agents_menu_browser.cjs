@@ -181,7 +181,7 @@ async function runWorkspaceAgentsGate(browser) {
       if (u.pathname.endsWith("/ref") && route.request().method() === "POST") {
         const handle = decodeURIComponent(u.pathname.slice("/api/agent-sessions/".length, -4));
         const stagedPath = `/var/lib/persea-terminal-staging/local/file-${"a".repeat(32)}.json`;
-        const text = `persea-agent handle=${handle} kind=antigravity name="API Lead" tmux=s1 sid=11111111-2222-3333-4444-555555555555 json=${stagedPath}`;
+        const text = `persea-agent handle=${handle} realm=local kind=antigravity name="API Lead" tmux=s1 sid=11111111-2222-3333-4444-555555555555 describe="persea-terminal agent describe ${handle} --json" metadata_json=${stagedPath}`;
         await route.fulfill({
           status: 201,
           contentType: "application/json",
@@ -376,9 +376,17 @@ async function runWorkspaceAgentsGate(browser) {
     await menu.waitFor({ state: "hidden" });
     await page.waitForFunction(() => (document.querySelector('.ws-cell[data-ws-designated="true"] .attachment-page__composer-textarea')?.value || "").includes("ag_k7v2aaab"));
     const insertedVal = await page.locator('.ws-cell[data-ws-designated="true"] .attachment-page__composer-textarea').inputValue();
-    assert.ok(insertedVal.includes("json=/var/lib/persea-terminal-staging/local/file-"), `Expected 1-line materialized ref path, got: ${insertedVal}`);
+    assert.ok(insertedVal.includes("metadata_json=/var/lib/persea-terminal-staging/local/file-"), `Expected 1-line materialized metadata_json ref path, got: ${insertedVal}`);
+    assert.ok(insertedVal.includes("realm=local"), `Expected realm= in materialized ref: ${insertedVal}`);
     assert.ok(!insertedVal.includes("\n") && !insertedVal.includes("\r"), `Composer ref must be strictly 1 line: ${JSON.stringify(insertedVal)}`);
     assert.ok(!insertedVal.includes("persea:v1:"), `Composer ref must NEVER contain base64 persea:v1 blobs: ${insertedVal}`);
+
+    // 6a. Agents button visibly shows amber attention count ("1") for s3 needing attention.
+    const attnBadge = await page.evaluate(() => {
+      const el = document.querySelector(".ws-workspace-agents .persea-tool__count");
+      return { hidden: el?.hidden ?? true, text: el?.textContent ?? "" };
+    });
+    assert.deepEqual(attnBadge, { hidden: false, text: "1" }, `Expected visible attention count 1 on Agents button, got: ${JSON.stringify(attnBadge)}`);
 
     // 6b. Inline editing directly inside Agents ▾: Escape closes ONLY editor, draft restores, Save patches alias + fork parent with zero inline styles!
     await page.locator(".ws-workspace-agents").click();
@@ -533,7 +541,7 @@ async function runStandaloneInsertScopeRaceGate(browser) {
         }
         const handle = decodeURIComponent(u.pathname.slice("/api/agent-sessions/".length, -4));
         const stagedPath = `/var/lib/persea-terminal-staging/local/file-${"b".repeat(32)}.json`;
-        const text = `persea-agent handle=${handle} kind=claude name="Session One" tmux=s1 sid=conv-s1 json=${stagedPath}`;
+        const text = `persea-agent handle=${handle} realm=local kind=claude name="Session One" tmux=s1 sid=conv-s1 describe="persea-terminal agent describe ${handle} --json" metadata_json=${stagedPath}`;
         await route.fulfill({
           status: 201,
           contentType: "application/json",
@@ -713,7 +721,7 @@ async function runDashboardAgentsGate(browser) {
         if (!rec) { json(res, 404, { error: "agent_not_found" }); return true; }
         if (isRef && req.method === "POST") {
           const stagedPath = `/var/lib/persea-terminal-staging/local/file-${"b".repeat(32)}.json`;
-          json(res, 201, { handle, destination_realm: "local", file_staged: true, path: stagedPath, text: `persea-agent handle=${handle} kind=${rec.provider.kind} json=${stagedPath}`, descriptor: { schema: "persea.agent-session/v1", ...rec } });
+          json(res, 201, { handle, destination_realm: "local", file_staged: true, path: stagedPath, text: `persea-agent handle=${handle} realm=${rec.realm} kind=${rec.provider.kind} describe="persea-terminal agent describe ${handle} --json" metadata_json=${stagedPath}`, descriptor: { schema: "persea.agent-session/v1", ...rec } });
           return true;
         }
         if (req.method === "GET") { json(res, 200, rec); return true; }
@@ -780,6 +788,11 @@ async function runDashboardAgentsGate(browser) {
       assert.deepEqual(liveStats.groups, ["Backend", "Not in a workspace"]);
       assert.ok(liveStats.monos.includes("CC"), `expected CC monogram in Dashboard Agents at ${vp.width}px: ${JSON.stringify(liveStats.monos)}`);
       assert.ok(liveStats.handles.includes("ag_k7v2aaab"), `expected ag_ handle on card: ${JSON.stringify(liveStats.handles)}`);
+      const lineageLinkHeight = await page.evaluate(() => {
+        const btn = document.querySelector("#dashboard-agents button.agent-card__lineage-link");
+        return btn ? Math.round(btn.getBoundingClientRect().height) : 0;
+      });
+      assert.ok(lineageLinkHeight > 0 && lineageLinkHeight <= 28, `Inline parent link button must not inflate to 44px button chrome at ${vp.width}px (got ${lineageLinkHeight}px)`);
 
       // Switch to Past -> verify ended cards & closed terminal alignment.
       await page.locator('#dashboard-agents .dashboard-segmented button[data-status-mode="past"]').click();

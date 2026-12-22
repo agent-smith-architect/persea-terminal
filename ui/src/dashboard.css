@@ -925,11 +925,21 @@ body[data-ws-theme="rose-pine-dawn"] .dashboard,
 .agent-card__lineage-icon {
   width: 12px; height: 12px; flex: 0 0 12px; display: inline-block; opacity: .85;
 }
-.agent-card__lineage-link {
+.dashboard button.agent-card__lineage-link {
+  position: relative;
+  min-height: 0; min-width: 0;
   border: 0; padding: 0; background: transparent; color: var(--dashboard-accent);
-  font: inherit; cursor: pointer; text-decoration: none;
+  font: inherit; line-height: inherit; cursor: pointer; text-decoration: none;
+  border-radius: 2px;
 }
-.agent-card__lineage-link:hover { text-decoration: underline; }
+.dashboard button.agent-card__lineage-link:hover { text-decoration: underline; background: transparent; }
+@media (pointer: coarse) {
+  .dashboard button.agent-card__lineage-link::after {
+    content: "";
+    position: absolute;
+    inset: -11px -6px;
+  }
+}
 
 .agent-lineage-wrap {
   container-type: inline-size;
@@ -1015,6 +1025,9 @@ body[data-ws-theme="rose-pine-dawn"] .dashboard,
 .persea-agent-mono--dashed {
   border-style: dashed; opacity: .82;
 }
+.agent-lineage__empty-actions {
+  display: flex; flex-wrap: wrap; justify-content: center; gap: .5rem;
+}
 .agent-lineage__foot {
   display: flex; align-items: center; gap: .35rem; padding: 0 .35rem;
   font-size: .8125rem; color: var(--dashboard-muted);
@@ -1026,6 +1039,17 @@ body[data-ws-theme="rose-pine-dawn"] .dashboard,
 .dashboard button.agent-lineage__show-list:hover { text-decoration: underline; }
 @container (max-width: 30rem) {
   .agent-lineage { --rail-w: 12px; padding: .25rem; }
+  .agent-lineage-wrap .persea-agent-row__id { display: none; }
+}
+@container (max-width: 24rem) {
+  .agent-lineage-wrap .lineage-edge { display: none; }
+}
+@media (max-width: 560px) {
+  .agent-card { padding: .38rem .5rem; }
+  .agent-card__meta-first-seen { display: none; }
+  .dashboard-agents { gap: .5rem; }
+  .agent-list { gap: .6rem; }
+  .agent-group__list { gap: .28rem; }
 }
 @media (pointer: coarse) {
   .lineage-node { grid-template-columns: auto 36px minmax(0, 1fr); }

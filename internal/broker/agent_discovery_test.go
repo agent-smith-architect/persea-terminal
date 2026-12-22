@@ -99,7 +99,7 @@ func TestDiscoverAntigravityPresenceLock(t *testing.T) {
 		{Key: "p1", PaneID: "%1", PanePID: 100, Kind: "antigravity"},
 		{Key: "p2", PaneID: "%2", PanePID: 101, Kind: "antigravity"},
 		{Key: "p3", PaneID: "%3", PanePID: 102, Kind: "antigravity"},
-	})
+	}, nil).Matched
 	d1, ok := got["p1"]
 	if !ok {
 		t.Fatalf("expected p1 antigravity discovery, got %+v", got)
@@ -163,7 +163,7 @@ func TestDiscoverClaudeSessionFileAndStrictValidation(t *testing.T) {
 		{Key: "c1", PaneID: "%19", PanePID: 300, Kind: "claude"},
 		{Key: "c2", PaneID: "%20", PanePID: 310, Kind: "claude"},
 		{Key: "c3", PaneID: "%21", PanePID: 320, Kind: "claude"},
-	})
+	}, nil).Matched
 	d1, ok := got["c1"]
 	if !ok {
 		t.Fatalf("expected c1 claude discovery, got %+v", got)
@@ -320,12 +320,16 @@ func TestCodexDaemonWebSocketAndMatchingRules(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 
-	got := discoverBatchAgents(ctx, env, []discoveryCandidate{
+	batchRes := discoverBatchAgents(ctx, env, []discoveryCandidate{
 		{Key: "cx1", PaneID: "%1", PanePID: 400, Kind: "codex", PaneTitle: "Check parser agent | a"},
 		{Key: "cx2", PaneID: "%2", PanePID: 410, Kind: "codex", PaneTitle: "codex"},
 		{Key: "cx3", PaneID: "%3", PanePID: 420, Kind: "codex", PaneTitle: "codex"},
 		{Key: "cx4", PaneID: "%4", PanePID: 430, Kind: "codex", PaneTitle: "codex"},
-	})
+	}, nil)
+	got := batchRes.Matched
+	if !batchRes.Unavailable["cx3"] || !batchRes.Unavailable["cx4"] {
+		t.Fatalf("expected ambiguous cx3/cx4 marked Unavailable so open visits do not flap, got %+v", batchRes.Unavailable)
+	}
 	d1, ok := got["cx1"]
 	if !ok {
 		t.Fatalf("expected cx1 match, got %+v", got)
@@ -350,9 +354,31 @@ func TestCodexDaemonWebSocketAndMatchingRules(t *testing.T) {
 	// Conflicting pane title in Pass 2 must refuse binding even when CWD is unique!
 	conflict := discoverBatchAgents(ctx, env, []discoveryCandidate{
 		{Key: "cxConflict", PaneID: "%5", PanePID: 410, Kind: "codex", PaneTitle: "Completely different task | b"},
+	}, nil)
+	if _, ok := conflict.Matched["cxConflict"]; ok {
+		t.Fatalf("conflicting pane title must refuse Pass 2 binding: %+v", conflict.Matched["cxConflict"])
+	}
+
+	// Wave 1 P1-1: Braille spinners and "[ ! ] Action Required" prefixes MUST still match!
+	spinnerRes := discoverBatchAgents(ctx, env, []discoveryCandidate{
+		{Key: "cxSpin", PaneID: "%1", PanePID: 400, Kind: "codex", PaneTitle: "⠋ Check parser agent | a"},
+		{Key: "cxAttn", PaneID: "%2", PanePID: 410, Kind: "codex", PaneTitle: "[ ! ] Action Required | Refactor auth | b"},
+	}, nil)
+	if spinnerRes.Matched["cxSpin"].ID != "01a2991c-0001-7000-8000-000000000001" {
+		t.Fatalf("spinner prefix broke Codex match: %+v", spinnerRes)
+	}
+	if spinnerRes.Matched["cxAttn"].ID != "01a2991c-0002-7000-8000-000000000002" {
+		t.Fatalf("[ ! ] Action Required prefix broke Codex match: %+v", spinnerRes)
+	}
+
+	// Wave 1 P1-1: Sticky PID binding keeps thread matched even when title turns into bare "[ ! ] Action Required"!
+	stickyRes := discoverBatchAgents(ctx, env, []discoveryCandidate{
+		{Key: "cx1", PaneID: "%1", PanePID: 400, Kind: "codex", PaneTitle: "[ ! ] Action Required"},
+	}, map[string]stickyCodexBinding{
+		"cx1": {PID: 401, Start: 2000, ThreadID: "01a2991c-0001-7000-8000-000000000001"},
 	})
-	if _, ok := conflict["cxConflict"]; ok {
-		t.Fatalf("conflicting pane title must refuse Pass 2 binding: %+v", conflict["cxConflict"])
+	if stickyRes.Matched["cx1"].ID != "01a2991c-0001-7000-8000-000000000001" || stickyRes.Matched["cx1"].State != proto.AgentStateAttention {
+		t.Fatalf("sticky PID binding failed during bare Action Required title: %+v", stickyRes)
 	}
 
 	// P1-3a: single-pane Codex probe must NEVER infer without the full pane universe.
@@ -364,7 +390,7 @@ func TestCodexDaemonWebSocketAndMatchingRules(t *testing.T) {
 	reserved := discoverBatchAgents(ctx, env, []discoveryCandidate{
 		{Key: "cxHook", PaneID: "%9", PanePID: 410, Kind: "codex", LiveMarker: &proto.AgentMarker{Kind: "codex", ID: "01a2991c-0002-7000-8000-000000000002"}},
 		{Key: "cxUnresolved", PaneID: "%2", PanePID: 410, Kind: "codex", PaneTitle: "codex"},
-	})
+	}, nil).Matched
 	if _, ok := reserved["cxUnresolved"]; ok {
 		t.Fatalf("unresolved Codex pane stole thread already reserved by live hook marker: %+v", reserved["cxUnresolved"])
 	}
@@ -395,14 +421,14 @@ func TestCodexDaemonWebSocketAndMatchingRules(t *testing.T) {
 			}}, true
 		},
 	}
-	if gotLong := discoverBatchAgents(ctx, envLong, []discoveryCandidate{{Key: "cxLong", PaneID: "%8", PanePID: 440, Kind: "codex", PaneTitle: "codex"}}); len(gotLong) != 0 {
+	if gotLong := discoverBatchAgents(ctx, envLong, []discoveryCandidate{{Key: "cxLong", PaneID: "%8", PanePID: 440, Kind: "codex", PaneTitle: "codex"}}, nil).Matched; len(gotLong) != 0 {
 		t.Fatalf("distinct >256-char CWDs collided: %+v", gotLong)
 	}
 
 	// P2-3: mismatched pane TPGID vs candidate TPGID must refuse foreground match.
 	writeFakeProc(t, procRoot, 450, 1, 450, baseTTY+5, 450, "bash", 1005, projB, nil) // pane TPGID is 450 (bash)
 	writeFakeProc(t, procRoot, 451, 450, 451, baseTTY+5, 451, "codex", 2005, projB, nil)
-	if gotMismatch := discoverBatchAgents(ctx, env, []discoveryCandidate{{Key: "cxTPGID", PaneID: "%10", PanePID: 450, Kind: "codex", PaneTitle: "codex"}}); len(gotMismatch) != 0 {
+	if gotMismatch := discoverBatchAgents(ctx, env, []discoveryCandidate{{Key: "cxTPGID", PaneID: "%10", PanePID: 450, Kind: "codex", PaneTitle: "codex"}}, nil).Matched; len(gotMismatch) != 0 {
 		t.Fatalf("mismatched pane/candidate TPGID must not match: %+v", gotMismatch)
 	}
 }
@@ -445,8 +471,8 @@ func TestCodexDaemonWebSocketPostHandshakeDeadline(t *testing.T) {
 	if ok || len(threads) != 0 {
 		t.Fatalf("expected stalled daemon to fail, got ok=%v threads=%+v", ok, threads)
 	}
-	if elapsed > 700*time.Millisecond {
-		t.Fatalf("post-handshake WebSocket read ignored 300ms deadline: elapsed=%v", elapsed)
+	if elapsed > 850*time.Millisecond {
+		t.Fatalf("post-handshake WebSocket read ignored codexDaemonBudget deadline: elapsed=%v", elapsed)
 	}
 }
 
@@ -628,7 +654,7 @@ func TestSupersededHookMarkerFailsClosedAndMissingMetadataUnavailable(t *testing
 	if _, out := discoverSinglePaneAgent(context.Background(), env, "%3", 720, "claude", "", false); out != discoveryUnavailable {
 		t.Fatalf("expected discoveryUnavailable for nested foreground claude processes, got %v", out)
 	}
-	if batch := discoverBatchAgents(context.Background(), env, []discoveryCandidate{{Key: "nested-cc", PaneID: "%3", PanePID: 720, Kind: "claude"}}); len(batch) != 0 {
+	if batch := discoverBatchAgents(context.Background(), env, []discoveryCandidate{{Key: "nested-cc", PaneID: "%3", PanePID: 720, Kind: "claude"}}, nil).Matched; len(batch) != 0 {
 		t.Fatalf("ambiguous nested foreground claude must not bind in batch discovery: %+v", batch)
 	}
 
@@ -760,7 +786,7 @@ func TestDiscoverAntigravityViaProcLocksFallback(t *testing.T) {
 		{Key: "p1", PaneID: "%1", PanePID: 800, Kind: "antigravity", PaneRawPath: projectDir},
 		{Key: "p2", PaneID: "%2", PanePID: 810, Kind: "antigravity", PaneRawPath: projectDir},
 		{Key: "p3", PaneID: "%3", PanePID: 820, Kind: "antigravity", PaneRawPath: projectDir},
-	})
+	}, nil).Matched
 	d1, ok := got["p1"]
 	if !ok || d1.ID != uuid1 || d1.LaunchCWD != projectDir || d1.PID != 801 || d1.Start != 2000 {
 		t.Fatalf("expected p1 resolved via /proc/locks fallback with PaneRawPath CWD, got %+v", got)
@@ -828,9 +854,42 @@ func TestCodexDiscoveryPaneRawPathFallback(t *testing.T) {
 	}
 	got := discoverBatchAgents(context.Background(), env, []discoveryCandidate{
 		{Key: "cxFallback", PaneID: "%1", PanePID: 900, Kind: "codex", PaneRawPath: longA, PaneTitle: "Cross GID task | dirA"},
-	})
+	}, nil).Matched
 	d, ok := got["cxFallback"]
 	if !ok || d.ID != "01a2991c-0010-7000-8000-000000000010" || d.PID != 901 || d.Start != 2000 {
 		t.Fatalf("expected Codex match via PaneRawPath fallback, got %+v", got)
+	}
+
+	// Wave 1 P1-2: newer Claude session-file state beats stale hook "working" state.
+	hookOcc := &proto.AgentOccupant{Kind: "claude", ID: "c-1", State: proto.AgentStateWorking, Presence: proto.AgentPresenceReported, ReportedAt: 1000}
+	hookW := &proto.AgentWitness{PaneID: "%1", MarkerGen: "gen-1", Evidence: proto.AgentWitnessCorroborated, Source: proto.AgentWitnessSourceHook, ProcessPID: 500, ProcessStart: 9000, ReadEligible: true}
+	freshDisc := discoveredAgent{Kind: "claude", ID: "c-1", State: proto.AgentStateIdle, ReportedAt: 1015, Source: proto.AgentWitnessSourceProcess, PID: 500, Start: 9000}
+	updatedOcc, updatedW := applyDiscoveredAgent("%1", hookOcc, hookW, freshDisc)
+	if updatedOcc.State != proto.AgentStateIdle || updatedOcc.ReportedAt != 1015 || !updatedW.ReadEligible {
+		t.Fatalf("expected newer session-file idle state to beat stale hook working state while keeping hook fence, got occ=%+v w=%+v", updatedOcc, updatedW)
+	}
+	// Older session-file state must NOT overwrite a newer hook state.
+	staleDisc := discoveredAgent{Kind: "claude", ID: "c-1", State: proto.AgentStateWorking, ReportedAt: 990, Source: proto.AgentWitnessSourceProcess, PID: 500, Start: 9000}
+	keptOcc, _ := applyDiscoveredAgent("%1", updatedOcc, updatedW, staleDisc)
+	if keptOcc.State != proto.AgentStateIdle {
+		t.Fatalf("older session-file state must not override newer hook state, got %+v", keptOcc)
+	}
+
+	// Wave 1 P2: nested foreground Codex process over suspended hooked Codex fails closed.
+	writeFakeProc(t, procRoot, 910, 1, 910, 35201, 912, "bash", 1001, "", nil)
+	writeFakeProc(t, procRoot, 911, 910, 911, 35201, 912, "codex", 2011, "", nil)
+	writeFakeProc(t, procRoot, 912, 911, 912, 35201, 912, "codex", 2012, "", nil)
+	if _, out := reconcileHookedAgentPane(context.Background(), env, "%9", 910, "codex", 911, 2011); out != discoveryUnavailable {
+		t.Fatalf("expected nested foreground codex over hooked codex to fail closed (discoveryUnavailable), got %v", out)
+	}
+
+	// Wave 1 P2: raw thread names with leading symbols or "Action required" still match.
+	for _, title := range []string{"⚡ Speed up build", "✓ Done checklist", "Action required docs"} {
+		if !codexTitleMatches(title, title) {
+			t.Fatalf("expected exact raw Codex title %q to match itself", title)
+		}
+		if !codexTitleMatches("⠋ "+title+" | repo", title) {
+			t.Fatalf("expected spinner-prefixed Codex title for %q to match", title)
+		}
 	}
 }

@@ -73,6 +73,7 @@ export type AgentRegistryLineage = Readonly<{
   parentAgentId?: string;
   kind?: AgentLineageKind;
   source?: "auto" | "manual";
+  hasAutoParent?: boolean;
   rootHandle?: string;
   childHandles?: readonly string[];
   parent?: AgentRegistryLineageParent;
@@ -332,6 +333,7 @@ export function parseAgentRegistryRecord(raw: unknown): AgentRegistryRecord | un
       rawKind === "fork" || rawKind === "spawn" || rawKind === "continuation" ? rawKind : undefined;
     const lSource: "auto" | "manual" | undefined =
       ln.source === "auto" || ln.source === "manual" ? ln.source : undefined;
+    const hasAutoParent = ln.has_auto_parent === true;
     const rootHandle = validAgentHandle(ln.root_handle) ? ln.root_handle : undefined;
     const childHandles: string[] = [];
     if (Array.isArray(ln.child_handles)) {
@@ -356,7 +358,7 @@ export function parseAgentRegistryRecord(raw: unknown): AgentRegistryRecord | un
         });
       }
     }
-    if (parentHandle || parentAgentId || childHandles.length > 0 || rootHandle) {
+    if (parentHandle || parentAgentId || childHandles.length > 0 || rootHandle || hasAutoParent) {
       const parentLabel = parent?.label ?? str(ln.parent_label);
       lineage = Object.freeze({
         ...(parentHandle ? { parentHandle } : {}),
@@ -364,6 +366,7 @@ export function parseAgentRegistryRecord(raw: unknown): AgentRegistryRecord | un
         ...(parentAgentId ? { parentAgentId } : {}),
         ...(lKind ? { kind: lKind } : {}),
         ...(lSource ? { source: lSource } : {}),
+        ...(hasAutoParent ? { hasAutoParent: true } : {}),
         ...(rootHandle ? { rootHandle } : {}),
         ...(childHandles.length > 0 ? { childHandles: Object.freeze(childHandles) } : {}),
         ...(parent ? { parent } : {}),
@@ -549,19 +552,23 @@ export async function deleteAgentSession(
   }
 }
 
-export function formatRecordFallbackRefText(record: AgentRegistryRecord): string {
+export function formatRecordFallbackRefText(
+  record: AgentRegistryRecord,
+  opts?: Readonly<{ crossRealm?: boolean }>,
+): string {
   const tmuxName = record.status === "live"
     ? (record.live?.terminal ?? record.terminals[0]?.name)
     : record.terminals[0]?.name;
   return formatAgentRefLine({
     handle: record.handle,
+    realm: record.realm,
     kind: record.provider.kind,
     ...(record.role ? { role: record.role } : {}),
     ...(record.alias ? { name: record.alias } : {}),
     ...(tmuxName ? { tmux: tmuxName } : {}),
     tmuxIsLast: record.status !== "live",
     sid: record.agentId,
-    describeCmd: record.commands.describe,
+    ...(opts?.crossRealm ? { crossRealm: true } : { describeCmd: record.commands.describe }),
   });
 }
 

@@ -1042,6 +1042,17 @@ func (s *agentRegistryStore) observeRealm(obs agentRealmObservation) (map[string
 			if repTime, ok := effectiveObservedActivityTime(now, occ.ReportedAt); ok && repTime.Before(startAt) && !repTime.Before(rec.FirstSeenAt) {
 				startAt = repTime
 			}
+			// Keep visit start times monotonic across sequential visits so a
+			// resumed or re-detected agent never opens a new visit earlier than
+			// its previous visit ended.
+			for i := range rec.Visits {
+				if rec.Visits[i].EndedAt != nil && startAt.Before(*rec.Visits[i].EndedAt) {
+					startAt = now
+					if startAt.Before(*rec.Visits[i].EndedAt) {
+						startAt = *rec.Visits[i].EndedAt
+					}
+				}
+			}
 			wsCopy := make([]AgentWorkspaceRef, 0, min(len(sess.Workspaces), agentRegistryMaxWorkspacesPerVisit))
 			wsTrunc := false
 			for _, raw := range sess.Workspaces {
@@ -1263,6 +1274,28 @@ func (s *agentRegistryStore) observeRealm(obs agentRealmObservation) (map[string
 				continue
 			}
 			ak := authorityKey(v.Authority)
+			// Immediate close #3 (evaluated before unavailable witness guard):
+			// confirmed death of the exact previously observed process (marker
+			// PID returned ENOENT/ESRCH/zombie or start-tick reuse). Even when
+			// a new foreground agent in the same pane is currently unmatched
+			// (unavailable), the dead prior agent is proven exited.
+			if v.PaneID != "" && v.ProcessPID > 0 && v.ProcessStart > 0 {
+				if dead, ok := deadProcByPane[ak+"\x00"+v.PaneID]; ok && dead.pid == v.ProcessPID && dead.start == v.ProcessStart {
+					endT := now
+					if v.LastActiveAt.After(endT) {
+						endT = v.LastActiveAt
+					}
+					v.EndedAt = &endT
+					v.EndReason = "exited"
+					if endT.After(latestEnded) {
+						latestEnded = endT
+					}
+					s.clearMissingVisitLocked(rec.Handle, v.Visit)
+					lifecycleDirty = true
+					existingDirty = true
+					continue
+				}
+			}
 			// Never infer termination from inconclusive process inspection.
 			if sessionUnavailable[ak] {
 				unresolvedOpen++
@@ -1291,25 +1324,6 @@ func (s *agentRegistryStore) observeRealm(obs agentRealmObservation) (map[string
 					endT := now
 					v.EndedAt = &endT
 					v.EndReason = "replaced"
-					if endT.After(latestEnded) {
-						latestEnded = endT
-					}
-					s.clearMissingVisitLocked(rec.Handle, v.Visit)
-					lifecycleDirty = true
-					existingDirty = true
-					continue
-				}
-			}
-			// Immediate close #3: confirmed death of the exact previously observed
-			// process (marker PID returned ENOENT/ESRCH/zombie or start-tick reuse).
-			if v.PaneID != "" && v.ProcessPID > 0 && v.ProcessStart > 0 {
-				if dead, ok := deadProcByPane[ak+"\x00"+v.PaneID]; ok && dead.pid == v.ProcessPID && dead.start == v.ProcessStart {
-					endT := now
-					if v.LastActiveAt.After(endT) {
-						endT = v.LastActiveAt
-					}
-					v.EndedAt = &endT
-					v.EndReason = "exited"
 					if endT.After(latestEnded) {
 						latestEnded = endT
 					}
@@ -2056,7 +2070,8 @@ func (s *agentRegistryStore) annotate(
 			return AgentRegistryRecord{}, fmt.Errorf("%w: lineage_kind requires parent_handle", errAgentRegistryInvalidLineage)
 		}
 		cleanParent = strings.TrimSpace(*parentHandle)
-		if cleanParent != "" && !proto.ValidAgentHandle(cleanParent) {
+		resetAutoLineage := strings.EqualFold(cleanParent, "auto")
+		if cleanParent != "" && !resetAutoLineage && !proto.ValidAgentHandle(cleanParent) {
 			return AgentRegistryRecord{}, fmt.Errorf("%w: invalid parent_handle", errAgentRegistryInvalidLineage)
 		}
 		if lineageKind != nil {
@@ -2066,10 +2081,10 @@ func (s *agentRegistryStore) annotate(
 			}
 			cleanRel = rel
 		}
-		if cleanParent == "" && cleanRel != "" {
-			return AgentRegistryRecord{}, fmt.Errorf("%w: cannot set lineage_kind when unlinking parent", errAgentRegistryInvalidLineage)
+		if (cleanParent == "" || resetAutoLineage) && cleanRel != "" {
+			return AgentRegistryRecord{}, fmt.Errorf("%w: cannot set lineage_kind when clearing or resetting parent", errAgentRegistryInvalidLineage)
 		}
-		if cleanParent != "" && cleanRel == "" {
+		if cleanParent != "" && !resetAutoLineage && cleanRel == "" {
 			cleanRel = proto.AgentLineageFork
 		}
 	}
@@ -2100,7 +2115,37 @@ func (s *agentRegistryStore) annotate(
 	newManualKind := rec.ManualLineageKind
 	newUnlinked := rec.LineageUnlinked
 	if updatingLineage {
-		if cleanParent == "" {
+		if strings.EqualFold(cleanParent, "auto") {
+			if rec.ParentAgentID != "" && rec.ParentAgentID != rec.AgentID {
+				autoKey := agentIdentityKey{realm: rec.Realm, kind: rec.Kind, id: rec.ParentAgentID}
+				if ph, ok := s.byIdentity[autoKey]; ok && ph != rec.Handle {
+					if autoParent, pok := s.byHandle[ph]; pok && autoParent.Realm == rec.Realm && autoParent.BrokerUID == rec.BrokerUID {
+						seen := map[string]bool{rec.Handle: true}
+						cur := autoParent.Handle
+						depth := 0
+						for cur != "" {
+							if seen[cur] {
+								return AgentRegistryRecord{}, fmt.Errorf("%w: lineage cycle detected", errAgentRegistryInvalidLineage)
+							}
+							if depth >= agentRegistryMaxLineageDepth {
+								return AgentRegistryRecord{}, fmt.Errorf("%w: lineage depth limit exceeded", errAgentRegistryInvalidLineage)
+							}
+							seen[cur] = true
+							depth++
+							curRec, cok := s.byHandle[cur]
+							if !cok {
+								break
+							}
+							nextH, _, _, _ := effectiveParentOfLocked(s.byHandle, s.byIdentity, curRec)
+							cur = nextH
+						}
+					}
+				}
+			}
+			newManualParent = ""
+			newManualKind = ""
+			newUnlinked = false
+		} else if cleanParent == "" {
 			newManualParent = ""
 			newManualKind = ""
 			newUnlinked = true

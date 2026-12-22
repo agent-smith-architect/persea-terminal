@@ -60,6 +60,8 @@ function equal<T>(actual: T, expected: T, message?: string): void {
   equal(agentDisplayTitle({ providerKind: "claude", terminalName: "term-a" }), "Claude Code in term-a");
   const nowSec = 1_790_000_000;
   equal(formatAgentTime(nowSec - 20, nowSec * 1000), "now");
+  equal(formatAgentTime(nowSec - 50, nowSec * 1000), "now", "45-59s must never produce 0m ago");
+  equal(formatAgentTime(nowSec - 60, nowSec * 1000), "1m ago");
   equal(formatAgentTime(nowSec - 12 * 60, nowSec * 1000), "12m ago");
   equal(formatAgentTime(nowSec - 3 * 3600, nowSec * 1000), "3h ago");
 
@@ -170,7 +172,7 @@ function equal<T>(actual: T, expected: T, message?: string): void {
   const handoff = formatAgentHandoffBlock(session, ["Backend", "Release"]);
   assert(!handoff.includes("\n") && !handoff.includes("\r"), "handoff must be strictly 1 line");
   assert(!handoff.includes("persea:v1:"), "handoff must NEVER emit ugly base64 persea:v1 blobs");
-  assert(handoff.startsWith("persea-agent handle=ag_k7v2aaab kind=antigravity "), `unexpected 1-line handoff: ${handoff}`);
+  assert(handoff.startsWith("persea-agent handle=ag_k7v2aaab realm=local kind=antigravity "), `unexpected 1-line handoff: ${handoff}`);
   assert(handoff.includes('describe="persea-terminal agent describe ag_k7v2aaab --json"'), "handoff uses crisp short handle describe command");
   assert(!handoff.includes("$(subshell)") && !handoff.includes("`backtick`"), "shell metacharacters neutralized in handoff");
 
@@ -180,6 +182,7 @@ function equal<T>(actual: T, expected: T, message?: string): void {
     name: string;
     input: {
       handle?: string;
+      realm?: string;
       kind?: string;
       role?: string;
       name?: string;
@@ -188,15 +191,18 @@ function equal<T>(actual: T, expected: T, message?: string): void {
       server?: string;
       sid?: string;
       json_path?: string;
+      expires_date?: string;
+      cross_realm?: boolean;
       describe_cmd?: string;
       cwd?: string;
     };
     expected: string;
   }>;
-  assert(goldenCases.length >= 6, "golden vectors loaded");
+  assert(goldenCases.length >= 12, "all 12 golden vectors loaded");
   for (const tc of goldenCases) {
     const actual = formatAgentRefLine({
       ...(tc.input.handle !== undefined ? { handle: tc.input.handle } : {}),
+      ...(tc.input.realm !== undefined ? { realm: tc.input.realm } : {}),
       ...(tc.input.kind !== undefined ? { kind: tc.input.kind } : {}),
       ...(tc.input.role !== undefined ? { role: tc.input.role } : {}),
       ...(tc.input.name !== undefined ? { name: tc.input.name } : {}),
@@ -205,6 +211,8 @@ function equal<T>(actual: T, expected: T, message?: string): void {
       ...(tc.input.server !== undefined ? { server: tc.input.server } : {}),
       ...(tc.input.sid !== undefined ? { sid: tc.input.sid } : {}),
       ...(tc.input.json_path !== undefined ? { jsonPath: tc.input.json_path } : {}),
+      ...(tc.input.expires_date !== undefined ? { expiresDate: tc.input.expires_date } : {}),
+      ...(tc.input.cross_realm !== undefined ? { crossRealm: tc.input.cross_realm } : {}),
       ...(tc.input.describe_cmd !== undefined ? { describeCmd: tc.input.describe_cmd } : {}),
       ...(tc.input.cwd !== undefined ? { cwd: tc.input.cwd } : {}),
     });
@@ -235,7 +243,7 @@ function equal<T>(actual: T, expected: T, message?: string): void {
   equal(jsonDesc.status, "live");
   const cmds = jsonDesc.commands as Record<string, string>;
   equal(cmds.describe, "persea-terminal agent describe ag_k7v2aaab --json");
-  equal(cmds.read, "persea-terminal agent read ag_k7v2aaab --lines 80");
+  equal(cmds.read, undefined, "client-side fallback descriptor must not fabricate agent read command");
   assert(Array.isArray(jsonDesc.current_terminals) && (jsonDesc.current_terminals as Array<Record<string, unknown>>)[0]?.name === session.name, "canonical persea.agent-session/v1 current_terminals");
   assert(!("terminal" in jsonDesc) && !("agent" in jsonDesc), "registered agent JSON must not mix legacy nested terminal/agent fields");
 

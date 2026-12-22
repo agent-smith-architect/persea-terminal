@@ -116,7 +116,7 @@ export function shortAgentID(id: string | undefined, max = 10): string {
 export function formatRelativeAge(unixSeconds: number | undefined, nowMs = Date.now()): string {
   if (!unixSeconds || !Number.isFinite(unixSeconds) || unixSeconds <= 0) return "";
   const delta = Math.max(0, Math.floor(nowMs / 1000) - Math.floor(unixSeconds));
-  if (delta < 45) return "just now";
+  if (delta < 60) return "just now";
   if (delta < 3600) return `${Math.floor(delta / 60)}m ago`;
   if (delta < 86_400) return `${Math.floor(delta / 3600)}h ago`;
   return `${Math.floor(delta / 86_400)}d ago`;
@@ -124,14 +124,14 @@ export function formatRelativeAge(unixSeconds: number | undefined, nowMs = Date.
 
 /**
  * Formats a compact, locale-aware timestamp for agent cards and details:
- * <45s "now", <60m "12m ago", <24h "3h ago", <7d "Tue 14:05", older "Dec 3"
+ * <60s "now", <60m "12m ago", <24h "3h ago", <7d "Tue 14:05", older "Dec 3"
  * (or "Dec 3, 2025" in a different calendar year).
  */
 export function formatAgentTime(unixSeconds: number | undefined, nowMs = Date.now()): string {
   if (!unixSeconds || !Number.isFinite(unixSeconds) || unixSeconds <= 0) return "";
   const tsMs = Math.floor(unixSeconds) * 1000;
   const deltaSec = Math.max(0, Math.floor((nowMs - tsMs) / 1000));
-  if (deltaSec < 45) return "now";
+  if (deltaSec < 60) return "now";
   if (deltaSec < 3600) return `${Math.floor(deltaSec / 60)}m ago`;
   if (deltaSec < 86_400) return `${Math.floor(deltaSec / 3600)}h ago`;
   const date = new Date(tsMs);
@@ -393,9 +393,11 @@ const AGENT_REF_TMUX_MAX_RUNES = 64;
 const AGENT_REF_CWD_MAX_RUNES = 120;
 const AGENT_REF_BARE_VAL_RE = /^[A-Za-z0-9._:@/+~,-]+$/;
 const AGENT_REF_SAFE_SID_RE = /^[A-Za-z0-9._:@/+-]{1,128}$/;
+const AGENT_REF_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 
 export type AgentRefLineFields = Readonly<{
   handle?: string;
+  realm?: string;
   kind?: string;
   role?: string;
   name?: string;
@@ -405,6 +407,8 @@ export type AgentRefLineFields = Readonly<{
   sid?: string;
   cwd?: string;
   jsonPath?: string;
+  expiresDate?: string;
+  crossRealm?: boolean;
   describeCmd?: string;
 }>;
 
@@ -481,6 +485,7 @@ function encodeRefLineToken(value: string): string {
 export function formatAgentRefLine(fields: AgentRefLineFields): string {
   const rawHandle = sanitizeRefLineValue(fields.handle);
   const handle = validAgentHandle(rawHandle) ? rawHandle : "";
+  const realm = sanitizeRefLineValue(fields.realm);
   const kind = canonicalAgentKind(sanitizeRefLineValue(fields.kind));
   const isAgent = handle !== "" || kind !== "";
   const tag = isAgent ? "persea-agent" : "persea-terminal";
@@ -496,12 +501,16 @@ export function formatAgentRefLine(fields: AgentRefLineFields): string {
   const serverVal = handle === "" ? sanitizeRefLineValue(fields.server) : "";
   const sidVal = isAgent && fields.sid && AGENT_REF_SAFE_SID_RE.test(fields.sid) ? fields.sid : "";
   const cwdVal = handle === "" ? truncateRefCWD(sanitizeRefLineValue(fields.cwd), AGENT_REF_CWD_MAX_RUNES) : "";
-  let jsonPath = "";
+  let metadataJSONPath = "";
   let describeCmd = "";
+  let expiresDate = "";
   if (handle !== "") {
     const jp = sanitizeRefLineValue(fields.jsonPath);
-    if (jp) jsonPath = jp;
-    else {
+    if (jp) metadataJSONPath = jp;
+    if (fields.crossRealm) {
+      const ed = sanitizeRefLineValue(fields.expiresDate);
+      if (AGENT_REF_DATE_RE.test(ed)) expiresDate = ed;
+    } else {
       const dc = sanitizeRefLineValue(fields.describeCmd);
       describeCmd = dc || `persea-terminal agent describe ${handle} --json`;
     }
@@ -521,6 +530,7 @@ export function formatAgentRefLine(fields: AgentRefLineFields): string {
       parts.push(`${k}=${encodeRefLineToken(v)}`);
     };
     if (handle) add("handle", handle);
+    if (realm) add("realm", realm);
     if (kind) add("kind", kind);
     if (includeRole && role) add("role", role);
     if (includeName && name) add("name", name);
@@ -528,9 +538,17 @@ export function formatAgentRefLine(fields: AgentRefLineFields): string {
     if (serverVal) add("server", serverVal);
     if (includeSID && sidVal) add("sid", sidVal);
     if (includeCWD && cwdVal) add("cwd", cwdVal);
-    if (useJSON && jsonPath) add("json", jsonPath);
-    else if (describeCmd) add("describe", describeCmd);
-    else if (handle) add("describe", `persea-terminal agent describe ${handle} --json`);
+    if (fields.crossRealm && handle) {
+      if (useJSON && metadataJSONPath) {
+        add("metadata_json", metadataJSONPath);
+        if (expiresDate) add("expires", expiresDate);
+      } else {
+        add("lookup", "source_realm_only");
+      }
+    } else if (handle) {
+      if (describeCmd) add("describe", describeCmd);
+      if (useJSON && metadataJSONPath) add("metadata_json", metadataJSONPath);
+    }
     return parts.join(" ");
   };
 
@@ -580,17 +598,18 @@ export function encodePerseaSessionRef(session: Pick<AgentReferableSession, "dra
 export function formatAgentHandoffBlock(
   session: AgentReferableSession,
   _workspaces: readonly string[] = [],
-  opts?: Readonly<{ showServer?: boolean; omitCwd?: boolean }>,
+  opts?: Readonly<{ showServer?: boolean; omitCwd?: boolean; crossRealm?: boolean }>,
 ): string {
   if (session.agent?.handle && validAgentHandle(session.agent.handle)) {
     return formatAgentRefLine({
       handle: session.agent.handle,
+      realm: session.realm,
       kind: session.agent.kind,
       ...(session.agent.role ? { role: session.agent.role } : {}),
       ...(session.agent.alias ? { name: session.agent.alias } : {}),
       tmux: session.name,
       ...(session.agent.id ? { sid: session.agent.id } : {}),
-      describeCmd: `persea-terminal agent describe ${session.agent.handle} --json`,
+      ...(opts?.crossRealm ? { crossRealm: true } : { describeCmd: `persea-terminal agent describe ${session.agent.handle} --json` }),
     });
   }
   const termAlias = session.aliases[0]?.displayAlias || undefined;
@@ -674,7 +693,6 @@ export function buildAgentDescriptorJSON(
       visits: [],
       commands: {
         describe: `persea-terminal agent describe ${handle} --json`,
-        read: `persea-terminal agent read ${handle} --lines 80`,
       },
     };
     return JSON.stringify(descriptor, null, 2);

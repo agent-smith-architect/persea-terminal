@@ -41,12 +41,23 @@ type discoveryCandidate struct {
 	LiveMarker  *proto.AgentMarker
 }
 
+type stickyCodexBinding struct {
+	PID      int
+	Start    uint64
+	ThreadID string
+}
+
+type batchDiscoveryResult struct {
+	Matched     map[string]discoveredAgent
+	Unavailable map[string]bool
+}
+
 type agentDiscoveryEnv struct{}
 
 func defaultAgentDiscoveryEnv(uint32) agentDiscoveryEnv { return agentDiscoveryEnv{} }
 
-func discoverBatchAgents(context.Context, agentDiscoveryEnv, []discoveryCandidate) map[string]discoveredAgent {
-	return nil
+func discoverBatchAgents(context.Context, agentDiscoveryEnv, []discoveryCandidate, map[string]stickyCodexBinding) batchDiscoveryResult {
+	return batchDiscoveryResult{}
 }
 
 func discoverSinglePaneAgent(context.Context, agentDiscoveryEnv, string, int, string, string, bool) (discoveredAgent, discoveryOutcome) {

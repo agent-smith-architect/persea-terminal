@@ -87,14 +87,18 @@ function makeRec(
   equal(forest.nodes[0]!.childCount, 2, "counts all descendants under collapsed root");
 }
 
-// 3. Filter keeps matching child AND renders unmatched ancestor as dimmed contextOnly.
+// 3. Filter keeps matching child AND renders unmatched ancestor as dimmed contextOnly (even if previously collapsed!).
 {
   const r = makeRec("ag_root0001", { firstSeenAt: 100 });
   const c1 = makeRec("ag_chld0001", { firstSeenAt: 200, parentHandle: "ag_root0001" });
   const c2 = makeRec("ag_chld0002", { firstSeenAt: 250, parentHandle: "ag_root0001" });
-  const forest = buildLineageForest([r, c1, c2], { matchedHandles: new Set(["ag_chld0002"]) });
-  equal(forest.nodes.length, 2, "root context + matched child only");
+  const forest = buildLineageForest([r, c1, c2], {
+    collapsedHandles: new Set(["ag_root0001"]),
+    matchedHandles: new Set(["ag_chld0002"]),
+  });
+  equal(forest.nodes.length, 2, "root context auto-expands so matched child is never hidden");
   equal(forest.nodes[0]!.key, "ag_root0001");
+  equal(forest.nodes[0]!.collapsed, false, "ancestor auto-expanded while filtering");
   equal(forest.nodes[0]!.contextOnly, true, "unmatched ancestor flagged contextOnly");
   equal(forest.nodes[1]!.key, "ag_chld0002");
   equal(forest.nodes[1]!.contextOnly, false);

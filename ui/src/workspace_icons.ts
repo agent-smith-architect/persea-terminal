@@ -32,6 +32,12 @@ const SPAWN_ARROW_PATH = "M6 5v7a3 3 0 0 0 3 3h9 M14 11l4 4-4 4";
 const CONTINUATION_PATH = "M19 11a7 7 0 0 0-12.5-4L5 8.5 M5 4.5v4h4 M5 13a7 7 0 0 0 12.5 4L19 15.5 M19 19.5v-4h-4";
 const LIST_VIEW_PATH = "M8 6h12 M8 12h12 M8 18h12 M4 6h.01 M4 12h.01 M4 18h.01";
 const LINEAGE_VIEW_PATH = "M6 5v14 M6 9h5 M6 16h5 M11 7.5h7v3h-7z M11 14.5h7v3h-7z";
+const KEYBOARD_PATH = "M3.5 6.5h17a1.5 1.5 0 0 1 1.5 1.5v8a1.5 1.5 0 0 1-1.5 1.5h-17A1.5 1.5 0 0 1 2 16V8a1.5 1.5 0 0 1 1.5-1.5z M6 10h.01 M9.5 10h.01 M13 10h.01 M16.5 10h.01 M7.5 14h9";
+const ATTACH_PATH = "M20 11.2l-8.2 8.2a4.5 4.5 0 0 1-6.4-6.4l8.8-8.8a3 3 0 0 1 4.2 4.2l-8.5 8.5a1.5 1.5 0 0 1-2.1-2.1l7.8-7.8";
+const HIDE_KEYBOARD_PATH = "M4 6h16a1.5 1.5 0 0 1 1.5 1.5v6A1.5 1.5 0 0 1 20 15H4a1.5 1.5 0 0 1-1.5-1.5v-6A1.5 1.5 0 0 1 4 6z M7 9.5h.01 M10.5 9.5h.01 M14 9.5h.01 M17 9.5h.01 M9 18.5l3 3 3-3";
+const SEARCH_PATH = "M11 4.5a6.5 6.5 0 1 0 0 13 6.5 6.5 0 0 0 0-13z M16 16l4 4";
+const SLIDERS_PATH = "M4 7h4 M12 7h8 M10 5v4 M4 17h10 M18 17h2 M16 15v4 M4 12h8 M16 12h4 M14 10v4";
+const INFO_CIRCLE_PATH = "M12 3.5a8.5 8.5 0 1 0 0 17 8.5 8.5 0 0 0 0-17z M12 11v5 M12 8h.01";
 
 function createStrokeIcon(
   pathD: string,
@@ -192,4 +198,28 @@ export function listViewIcon(className?: string, doc: Document = document): SVGS
 
 export function lineageViewIcon(className?: string, doc: Document = document): SVGSVGElement {
   return createStrokeIcon(LINEAGE_VIEW_PATH, "persea-ui-icon persea-ui-icon--lineage-view", className, doc);
+}
+
+export function keyboardIcon(className?: string, doc: Document = document): SVGSVGElement {
+  return createStrokeIcon(KEYBOARD_PATH, "persea-ui-icon persea-ui-icon--keyboard", className, doc);
+}
+
+export function attachIcon(className?: string, doc: Document = document): SVGSVGElement {
+  return createStrokeIcon(ATTACH_PATH, "persea-ui-icon persea-ui-icon--attach", className, doc);
+}
+
+export function hideKeyboardIcon(className?: string, doc: Document = document): SVGSVGElement {
+  return createStrokeIcon(HIDE_KEYBOARD_PATH, "persea-ui-icon persea-ui-icon--hide-keyboard", className, doc);
+}
+
+export function searchIcon(className?: string, doc: Document = document): SVGSVGElement {
+  return createStrokeIcon(SEARCH_PATH, "persea-ui-icon persea-ui-icon--search", className, doc);
+}
+
+export function slidersIcon(className?: string, doc: Document = document): SVGSVGElement {
+  return createStrokeIcon(SLIDERS_PATH, "persea-ui-icon persea-ui-icon--sliders", className, doc);
+}
+
+export function infoCircleIcon(className?: string, doc: Document = document): SVGSVGElement {
+  return createStrokeIcon(INFO_CIRCLE_PATH, "persea-ui-icon persea-ui-icon--info", className, doc);
 }

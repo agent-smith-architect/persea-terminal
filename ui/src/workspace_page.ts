@@ -1930,9 +1930,13 @@ export class WorkspacePage {
       agentsBtn.hidden = true;
       const agentsDot = element("span", "persea-tool__dot");
       agentsDot.setAttribute("aria-hidden", "true");
+      const agentsCount = element("span", "persea-tool__count");
+      agentsCount.setAttribute("aria-hidden", "true");
+      agentsCount.hidden = true;
       agentsBtn.append(
         agentsIcon("persea-tool__icon", this.win.document),
         element("span", "persea-tool__label", "Agents"),
+        agentsCount,
         agentsDot,
         chevronDownIcon("persea-tool__caret", this.win.document),
       );
@@ -8717,6 +8721,7 @@ export class WorkspacePage {
           }
           return scopes;
         },
+        activeSessionLeafOrder: () => this.currentAgentGroupWorkspace()?.leafOrder ?? [],
         canAddSessionPane: (session: DashboardSession) => {
           const targetPane = this.activePaneForSplit();
           return targetPane ? this.canSplitPaneWithSession(targetPane, session, "row") : false;
