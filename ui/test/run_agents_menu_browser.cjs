@@ -1338,6 +1338,564 @@ async function runDashboardAgentsGate(browser) {
   }
 }
 
+async function runTerminalIdentityAgentsGate(browser) {
+  const useTLS = ENGINE === "webkit";
+  const fixture = await startWorkspaceFixture(UI, { tls: useTLS, playwrightScreenshotStyle: true });
+  const control = (body) => postControlJSON(`${fixture.origin}/__fixture/control`, body);
+  const leaf = (name) => ({ kind: "leaf", session: { realm: "local", server: "private", name }, on_missing: "offer" });
+  const nowSec = Math.floor(Date.now() / 1000);
+  const s1Id = "0199b3f2-7c1e-7000-8000-abcdef1a9f3e";
+  const s1ReplacedId = "0199b3f2-9999-7000-8000-fedcba987654";
+  const s2Id = "0199b3f2-7c1e-7000-8000-000000999999";
+  const pastEndedId = "7c1e0000-1111-4000-8000-abcdef223344";
+  const movedAgentId = "bf2d0000-2222-4000-8000-abcdef556677";
+  let s1Alias = "Fix reconnect race";
+  let replaceS1WithClaude = false;
+  let movedTerminalName = "s2";
+  let holdS1History = false;
+  let releaseS1History = null;
+  let historyRequests = [];
+
+  try {
+    await control({
+      reset: true,
+      sessions: ["s1", "s2"],
+      workspace: {
+        name: "Backend",
+        tree: { kind: "split", direction: "row", weights: [50, 50], children: [leaf("s1"), leaf("s2")] },
+      },
+    });
+
+    const installClipboardSpy = async (ctx) => {
+      await ctx.addInitScript(() => {
+        window.__copiedTexts = [];
+        const recordText = (text) => { window.__copiedTexts.push(String(text)); };
+        Object.defineProperty(navigator, "clipboard", {
+          configurable: true,
+          value: {
+            writeText: async (text) => { recordText(text); },
+            write: async (items) => {
+              for (const item of items) {
+                if (item && typeof item.getType === "function") {
+                  const blob = await item.getType("text/plain");
+                  recordText(await blob.text());
+                }
+              }
+            },
+          },
+        });
+      });
+    };
+
+    const installRoutes = async (page) => {
+      const scopesByName = {};
+      await page.route("**/api/inventory", async (route) => {
+        const resp = await route.fetch();
+        const body = await resp.json();
+        for (const realm of body.realms || []) {
+          for (const srv of realm.servers || []) {
+            for (const sess of srv.sessions || []) {
+              const auth = sess.authority;
+              const scope = auth
+                ? JSON.stringify([auth.realm, auth.server, auth.selector_kind, auth.selector_value, auth.boot_id, auth.session_id, auth.uid, auth.server_pid, auth.server_start, auth.session_created])
+                : "";
+              scopesByName[sess.name] = scope;
+              if (sess.name === "s1") {
+                sess.agent = replaceS1WithClaude
+                  ? {
+                    kind: "claude",
+                    id: s1ReplacedId,
+                    handle: "ag_k7v2aaaz",
+                    alias: "Replacement Claude",
+                    state: "working",
+                    presence: "reported",
+                    launch_cwd: "/workspace/team/persea_terminal",
+                    first_seen_at: nowSec - 30,
+                    last_active_at: nowSec - 5,
+                    reported_at: nowSec - 5,
+                    revision: 1,
+                  }
+                  : {
+                    kind: "codex",
+                    id: s1Id,
+                    handle: "ag_k7v2aaab",
+                    alias: s1Alias,
+                    state: "working",
+                    presence: "reported",
+                    launch_cwd: "/workspace/team/persea_terminal",
+                    first_seen_at: nowSec - 1800,
+                    last_active_at: nowSec - 120,
+                    reported_at: nowSec - 120,
+                    revision: 1,
+                    lineage: { parent_handle: "ag_k7v2aaaa", parent_label: "Root Planner", kind: "fork", source: "auto" },
+                  };
+              } else if (sess.name === "s2") {
+                sess.agent = {
+                  kind: "antigravity",
+                  id: s2Id,
+                  handle: "ag_k7v2aaac",
+                  alias: "Migration check",
+                  state: "idle",
+                  presence: "reported",
+                  launch_cwd: "/workspace/team/persea_terminal",
+                  first_seen_at: nowSec - 900,
+                  last_active_at: nowSec - 60,
+                  reported_at: nowSec - 60,
+                  revision: 1,
+                };
+              }
+            }
+          }
+        }
+        await route.fulfill({ response: resp, body: JSON.stringify(body) });
+      });
+
+      await page.route("**/api/agent-sessions**", async (route) => {
+        const u = new URL(route.request().url());
+        if (u.pathname.endsWith("/ref") && route.request().method() === "POST") {
+          const handle = decodeURIComponent(u.pathname.slice("/api/agent-sessions/".length, -4));
+          const stagedPath = `/var/lib/persea-terminal-staging/local/file-${"c".repeat(32)}.json`;
+          const text = `persea-agent handle=${handle} realm=local kind=codex name="Fix reconnect race" tmux=s1 sid=${s1Id} metadata_json=${stagedPath}`;
+          await route.fulfill({
+            status: 201,
+            contentType: "application/json",
+            body: JSON.stringify({ handle, destination_realm: "local", file_staged: true, path: stagedPath, text, descriptor: { schema: "persea.agent-session/v1", handle } }),
+          });
+          return;
+        }
+        const inc = u.searchParams.get("terminal_incarnation") || "";
+        const refreshParam = u.searchParams.get("refresh");
+        historyRequests.push({ inc, refreshParam, url: route.request().url() });
+        if (inc && inc === scopesByName.s1 && holdS1History) {
+          holdS1History = false;
+          await new Promise((resolve) => { releaseS1History = resolve; });
+        }
+        if (inc && inc === scopesByName.s1) {
+          await route.fulfill({
+            status: 200,
+            contentType: "application/json",
+            body: JSON.stringify({
+              items: [
+                {
+                  handle: "ag_k7v2aaab",
+                  realm: "local",
+                  provider: { kind: "codex", label: "Codex", monogram: "CX" },
+                  agent_id: s1Id,
+                  alias: s1Alias,
+                  status: "live",
+                  first_seen_at: nowSec - 1800,
+                  last_active_at: nowSec - 120,
+                  revision: "1",
+                  live: { state: "working", presence: "reported", draft_scope: scopesByName.s1, server: "private", terminal: "s1" },
+                  terminals: [{ realm: "local", server: "private", name: "s1", draft_scope: scopesByName.s1, visits: 1, first_seen_at: nowSec - 1800, last_active_at: nowSec - 120, alive: true }],
+                  workspaces: [],
+                  current_workspaces: [],
+                  visit_count: 1,
+                  commands: { describe: "persea-terminal agent describe ag_k7v2aaab --json" },
+                },
+                {
+                  handle: "ag_k7v2aaad",
+                  realm: "local",
+                  provider: { kind: "claude", label: "Claude Code", monogram: "CC" },
+                  agent_id: pastEndedId,
+                  alias: "Schema review",
+                  status: "past",
+                  first_seen_at: nowSec - 9000,
+                  last_active_at: nowSec - 7200,
+                  ended_at: nowSec - 7200,
+                  revision: "1",
+                  terminals: [{ realm: "local", server: "private", name: "s1", draft_scope: scopesByName.s1, visits: 1, first_seen_at: nowSec - 9000, last_active_at: nowSec - 7200, alive: true }],
+                  workspaces: [],
+                  current_workspaces: [],
+                  visit_count: 1,
+                  commands: { describe: "persea-terminal agent describe ag_k7v2aaad --json" },
+                },
+                {
+                  handle: "ag_k7v2aaae",
+                  realm: "local",
+                  provider: { kind: "antigravity", label: "Antigravity", monogram: "AG" },
+                  agent_id: movedAgentId,
+                  alias: "Moved runner",
+                  status: "live",
+                  first_seen_at: nowSec - 12000,
+                  last_active_at: nowSec - 60,
+                  revision: "1",
+                  live: { state: "working", presence: "reported", draft_scope: scopesByName.s2, server: "private", terminal: movedTerminalName },
+                  terminals: [
+                    { realm: "local", server: "private", name: movedTerminalName, draft_scope: scopesByName.s2, visits: 1, first_seen_at: nowSec - 600, last_active_at: nowSec - 60, alive: true },
+                    { realm: "local", server: "private", name: "s1", draft_scope: scopesByName.s1, visits: 1, first_seen_at: nowSec - 12000, last_active_at: nowSec - 8000, alive: true },
+                  ],
+                  workspaces: [],
+                  current_workspaces: [],
+                  visit_count: 2,
+                  commands: { describe: "persea-terminal agent describe ag_k7v2aaae --json" },
+                },
+              ],
+              counts: { live: 2, past: 1, subagents: 0 },
+            }),
+          });
+          return;
+        }
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({ items: [], counts: { live: 2, past: 0, subagents: 0 } }),
+        });
+      });
+    };
+
+    // Part A: Standalone terminal (desktop + 320px coarse phone), exact clipboard copies,
+    // in-place refresh stability, lazy Info history fetch, and scope-race abort on switch.
+    {
+      const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 }, ignoreHTTPSErrors: true });
+      await installClipboardSpy(ctx);
+      const page = await ctx.newPage();
+      page.setDefaultTimeout(7000);
+      await installRoutes(page);
+
+      await page.goto(fixture.origin);
+      await page.locator("#dashboard-sessions .session-card").first().waitFor();
+      await page.locator("#dashboard-sessions .session-card", { hasText: "s1" }).locator("a.session-open-action").click();
+      await page.waitForFunction(() => window.location.pathname === "/terminal");
+      await page.locator(".xterm-rows").first().waitFor();
+
+      historyRequests = [];
+      await page.locator(".persea-unified-tag").click();
+      const strip = page.locator(".persea-unified-identity__agent-strip");
+      await strip.waitFor({ state: "visible" });
+      assert.equal(historyRequests.length, 0, "Opening popover with Info closed must not fetch /api/agent-sessions");
+
+      const stripIdBtn = strip.locator(".persea-unified-identity__agent-id-btn");
+      const stripRefBtn = strip.locator(".persea-unified-identity__agent-ref-btn");
+      assert.ok((await stripIdBtn.textContent()).includes("0199b3f2\u20261a9f3e"), "Strip ID button must show first8…last6");
+
+      // Refresh stability: capture DOM node reference, force inventory refresh, verify identical node (updated in place!).
+      await page.evaluate(() => {
+        window.__stripIdNode = document.querySelector(".persea-unified-identity__agent-id-btn");
+        window.__stripRefNode = document.querySelector(".persea-unified-identity__agent-ref-btn");
+      });
+      const invDone = page.waitForResponse((r) => r.url().endsWith("/api/inventory"));
+      await page.locator(".persea-session-switcher__refresh").click();
+      await invDone;
+      await page.waitForTimeout(60);
+      const sameNodes = await page.evaluate(() => (
+        document.querySelector(".persea-unified-identity__agent-id-btn") === window.__stripIdNode
+        && document.querySelector(".persea-unified-identity__agent-ref-btn") === window.__stripRefNode
+      ));
+      assert.equal(sameNodes, true, "Inventory refresh must update strip buttons in place rather than rebuilding them");
+
+      // Copy exact raw UUID from ID button and materialized ref from Copy ref button.
+      await stripIdBtn.click();
+      await page.waitForFunction(() => window.__copiedTexts.length === 1);
+      assert.equal(await page.evaluate(() => window.__copiedTexts[0]), s1Id, "ID button must copy exact raw agent session ID");
+      assert.equal(await stripIdBtn.getAttribute("data-copy-state"), "done", "ID button must show Copied feedback");
+
+      await stripRefBtn.click();
+      await page.waitForFunction(() => window.__copiedTexts.length === 2);
+      const copiedRef = await page.evaluate(() => window.__copiedTexts[1]);
+      assert.ok(copiedRef.includes("persea-agent handle=ag_k7v2aaab") && copiedRef.includes("metadata_json="), `Copy ref must copy materialized 1-line handoff ref: ${copiedRef}`);
+
+      // Expand Info -> triggers single lazy history fetch with refresh=0 and renders Agent facts + Earlier agents.
+      const infoToggle = page.getByRole("button", { name: "Session info", exact: true });
+      const histReply = page.waitForResponse((r) => r.url().includes("/api/agent-sessions") && r.url().includes("terminal_incarnation="));
+      await infoToggle.click();
+      await histReply;
+      assert.equal(historyRequests.length, 1, "Expanding Info must issue exactly one earlier-agents fetch");
+      assert.equal(historyRequests[0].refreshParam, "0", "Earlier-agents fetch must pass refresh=0");
+
+      const infoDrawer = page.locator(".persea-unified-identity__drawer");
+      await infoDrawer.locator(".persea-unified-identity__earlier-row").first().waitFor({ state: "visible" });
+      const infoText = await infoDrawer.innerText();
+      assert.ok(infoText.includes("tmux ID"), `Info facts must rename Session id to tmux ID: ${infoText}`);
+      assert.ok(infoText.includes(s1Id), `Info agent facts must show full selectable Session ID: ${infoText}`);
+      assert.ok(infoText.includes("Root Planner"), `Info agent facts must show Forked from lineage: ${infoText}`);
+      assert.ok(infoText.includes("Schema review"), `Info must show ended earlier agent: ${infoText}`);
+      assert.ok(infoText.includes("Moved runner") && infoText.includes("Now in s2"), `Info must show moved-elsewhere agent as Now in s2: ${infoText}`);
+
+      // Copy ID on earlier agent row copies exact past UUID AND survives inventory refresh in place (P1-2).
+      const earlierIdBtn = infoDrawer.locator(".persea-unified-identity__earlier-row", { hasText: "Schema review" }).locator(".persea-unified-identity__earlier-id-btn");
+      await earlierIdBtn.focus();
+      await page.evaluate(() => {
+        window.__earlierIdNode = document.querySelector('.persea-unified-identity__earlier-row[data-agent-handle="ag_k7v2aaad"] .persea-unified-identity__earlier-id-btn');
+      });
+      await earlierIdBtn.click();
+      await page.waitForFunction(() => window.__copiedTexts.length === 3);
+      assert.equal(await page.evaluate(() => window.__copiedTexts[2]), pastEndedId, "Earlier agent ID button must copy exact past session ID");
+      const invAgain = page.waitForResponse((r) => r.url().endsWith("/api/inventory"));
+      await page.locator(".persea-session-switcher__refresh").click();
+      await invAgain;
+      await page.waitForTimeout(60);
+      const earlierPreserved = await page.evaluate(() => {
+        const node = document.querySelector('.persea-unified-identity__earlier-row[data-agent-handle="ag_k7v2aaad"] .persea-unified-identity__earlier-id-btn');
+        return {
+          sameNode: node === window.__earlierIdNode && Boolean(node?.isConnected),
+          copyState: node?.getAttribute("data-copy-state") || "",
+        };
+      });
+      assert.equal(earlierPreserved.sameNode, true, "Inventory refresh must preserve earlier-agent row DOM nodes in place");
+      assert.equal(earlierPreserved.copyState, "done", "Inventory refresh must preserve earlier-agent Copied feedback");
+
+      // Live 9-theme WCAG AA contrast audit (>=4.5:1) on real visible strip, Info, earlier rows, attention, Copied, and Failed states (P2-5).
+      const themeContrastAudit = await page.evaluate(() => {
+        const root = document.querySelector(".persea-unified-terminal");
+        const themes = ["default", "persea-midnight", "rose-pine", "rose-pine-dawn", "solarized-dark", "gruvbox-dark", "one-dark", "dracula", "catppuccin-mocha"];
+        const srgb = (value) => {
+          const text = String(value);
+          const nums = (text.match(/[\d.]+(?:e[-+]?\d+)?/gi) ?? []).map(Number);
+          if (/^rgba?\(/i.test(text)) return nums.slice(0, 3);
+          if (/^color\(\s*srgb/i.test(text)) return nums.slice(0, 3).map((c) => c * 255);
+          return [];
+        };
+        const alphaOf = (value) => {
+          const text = String(value);
+          if (text === "transparent") return 0;
+          const nums = (text.match(/[\d.]+(?:e[-+]?\d+)?/gi) ?? []).map(Number);
+          return nums.length > 3 ? nums[3] : 1;
+        };
+        const lum = (value) => {
+          const rgb = srgb(value).map((c) => c / 255).map((c) => (c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4));
+          return rgb.length === 3 ? 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2] : NaN;
+        };
+        const ratio = (fg, bg) => {
+          const l1 = lum(fg);
+          const l2 = lum(bg);
+          return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+        };
+        const effBg = (node) => {
+          for (let el = node; el; el = el.parentElement) {
+            const st = getComputedStyle(el);
+            if (st.display === "contents") continue;
+            if (alphaOf(st.backgroundColor) > 0) return st.backgroundColor;
+          }
+          return getComputedStyle(document.documentElement).backgroundColor;
+        };
+        const selectors = [
+          ".persea-unified-identity__agent-title",
+          ".persea-unified-identity__agent-state",
+          ".persea-unified-identity__agent-id-btn",
+          ".persea-unified-identity__agent-ref-btn",
+          ".persea-unified-identity__agents-link",
+          ".persea-unified-identity__agent-full-id",
+          ".persea-unified-identity__earlier-title",
+          ".persea-unified-identity__earlier-meta",
+          ".persea-unified-identity__earlier-id-btn",
+        ];
+        const origTheme = root.dataset.theme || "";
+        const stateEl = document.querySelector(".persea-unified-identity__agent-state");
+        const idBtn = document.querySelector(".persea-unified-identity__agent-id-btn");
+        const origTone = stateEl.dataset.agentTone || "";
+        const origCopyState = idBtn.dataset.copyState || "";
+        const failures = [];
+        for (const theme of themes) {
+          root.dataset.theme = theme;
+          for (const sel of selectors) {
+            const el = document.querySelector(sel);
+            if (!el || el.hidden || el.closest("[hidden]")) {
+              failures.push({ theme, sel, reason: "not_visible" });
+              continue;
+            }
+            const r = ratio(getComputedStyle(el).color, effBg(el));
+            if (!(r >= 4.5)) failures.push({ theme, sel, ratio: r, fg: getComputedStyle(el).color, bg: effBg(el) });
+          }
+          stateEl.dataset.agentTone = "attention";
+          const attnRatio = ratio(getComputedStyle(stateEl).color, effBg(stateEl));
+          if (!(attnRatio >= 4.5)) failures.push({ theme, sel: "agent-state[attention]", ratio: attnRatio, fg: getComputedStyle(stateEl).color, bg: effBg(stateEl) });
+          stateEl.dataset.agentTone = origTone;
+          for (const st of ["done", "failed"]) {
+            idBtn.dataset.copyState = st;
+            const stRatio = ratio(getComputedStyle(idBtn).color, effBg(idBtn));
+            if (!(stRatio >= 4.5)) failures.push({ theme, sel: `agent-id-btn[${st}]`, ratio: stRatio, fg: getComputedStyle(idBtn).color, bg: effBg(idBtn) });
+          }
+          idBtn.dataset.copyState = origCopyState;
+        }
+        root.dataset.theme = origTheme;
+        return failures;
+      });
+      assert.deepEqual(themeContrastAudit, [], `9-theme live identity-agents contrast failures: ${JSON.stringify(themeContrastAudit)}`);
+
+      // Scope-race abort + immediate standalone badge sync on switch:
+      // Reset cache by switching s1 -> s2 while a slow s1 history response is in flight!
+      await infoToggle.click(); // close Info
+      // Switch to s2, verify badge immediately reflects AG (not stale CX), then switch back to s1 -> open Info (held) -> switch to s2 -> release s1!
+      await page.locator('.persea-session-switcher__row', { hasText: "s2" }).click();
+      await page.waitForFunction(() => (document.querySelector(".persea-unified-tag")?.textContent || "").includes("s2"));
+      await page.waitForFunction(() => (document.querySelector(".persea-unified-tag__agent")?.textContent || "") === "AG");
+
+      // Open popover on s2, switch back to s1 with held s1 history, expand Info, switch to s2 before s1 settles.
+      await page.locator(".persea-unified-tag").click();
+      await page.locator('.persea-session-switcher__row', { hasText: "s1" }).click();
+      await page.waitForFunction(() => (document.querySelector(".persea-unified-tag")?.textContent || "").includes("s1"));
+      holdS1History = true;
+      releaseS1History = null;
+      await page.locator(".persea-unified-tag").click();
+      await infoToggle.click();
+      await page.waitForTimeout(80);
+      await page.locator('.persea-session-switcher__row', { hasText: "s2" }).click();
+      await page.waitForFunction(() => (document.querySelector(".persea-unified-tag")?.textContent || "").includes("s2"));
+      if (releaseS1History) releaseS1History();
+      await page.waitForTimeout(150);
+      await page.locator(".persea-unified-tag").click();
+      await infoToggle.click();
+      await page.waitForTimeout(150);
+      const s2InfoText = await infoDrawer.innerText();
+      assert.ok(!s2InfoText.includes("Schema review"), `Delayed s1 earlier-agents response must never leak into s2 Info: ${s2InfoText}`);
+      await ctx.close();
+    }
+
+    // Part B: 320px narrow coarse-pointer phone geometry (strip + Info with long "Now in ..." row: >=44px targets, 0 clipping/overflow).
+    {
+      movedTerminalName = "backend-worker-main";
+      const phoneCtx = await browser.newContext({
+        viewport: { width: 320, height: 640 },
+        screen: { width: 320, height: 640 },
+        isMobile: true,
+        hasTouch: true,
+        ignoreHTTPSErrors: true,
+      });
+      await installClipboardSpy(phoneCtx);
+      const page = await phoneCtx.newPage();
+      page.setDefaultTimeout(7000);
+      await installRoutes(page);
+
+      await page.goto(fixture.origin);
+      await page.locator("#dashboard-sessions .session-card").first().waitFor();
+      await page.locator("#dashboard-sessions .session-card", { hasText: "s1" }).locator("a.session-open-action").click();
+      await page.waitForFunction(() => window.location.pathname === "/terminal");
+      await page.locator(".xterm-rows").first().waitFor();
+
+      await page.locator(".persea-unified-tag").click();
+      const strip = page.locator(".persea-unified-identity__agent-strip");
+      await strip.waitFor({ state: "visible" });
+      const phoneMetrics = await strip.evaluate((el) => {
+        const idBtn = el.querySelector(".persea-unified-identity__agent-id-btn");
+        const refBtn = el.querySelector(".persea-unified-identity__agent-ref-btn");
+        const ir = idBtn.getBoundingClientRect();
+        const rr = refBtn.getBoundingClientRect();
+        const sr = el.getBoundingClientRect();
+        return {
+          idH: ir.height,
+          refH: rr.height,
+          sameRow: Math.abs(ir.top - rr.top) <= 2,
+          noOverlap: ir.right <= rr.left + 1,
+          fitsViewport: sr.left >= 0 && sr.right <= window.innerWidth + 1 && rr.right <= sr.right + 1,
+          docOverflow: document.documentElement.scrollWidth > window.innerWidth + 1,
+        };
+      });
+      assert.equal(phoneMetrics.sameRow, true, `320px strip buttons must stay on one row: ${JSON.stringify(phoneMetrics)}`);
+      assert.equal(phoneMetrics.noOverlap, true, `320px strip buttons must not overlap: ${JSON.stringify(phoneMetrics)}`);
+      assert.equal(phoneMetrics.fitsViewport, true, `320px strip must fit inside viewport: ${JSON.stringify(phoneMetrics)}`);
+      assert.equal(phoneMetrics.docOverflow, false, `320px strip must not cause horizontal overflow: ${JSON.stringify(phoneMetrics)}`);
+      assert.ok(phoneMetrics.idH >= 43.9 && phoneMetrics.refH >= 43.9, `320px coarse targets must be >=44px: ${JSON.stringify(phoneMetrics)}`);
+
+      // Expand Info at 320px and verify earlier rows (including long "Now in backend-worker-main") stay >=44px and never clip/overflow (P1-3).
+      await page.getByRole("button", { name: "Session info", exact: true }).click();
+      await page.locator('.persea-unified-identity__earlier-row[data-agent-handle="ag_k7v2aaae"]').waitFor({ state: "visible" });
+      const earlierPhoneMetrics = await page.evaluate(() => {
+        const popover = document.querySelector(".persea-unified-identity__details");
+        const pr = popover.getBoundingClientRect();
+        const rows = Array.from(popover.querySelectorAll(".persea-unified-identity__earlier-row")).map((row) => {
+          const title = row.querySelector(".persea-unified-identity__earlier-title").getBoundingClientRect();
+          const btn = row.querySelector(".persea-unified-identity__earlier-id-btn").getBoundingClientRect();
+          return {
+            titleW: title.width,
+            titleH: title.height,
+            btnW: btn.width,
+            btnH: btn.height,
+            btnRightOk: btn.right <= pr.right + 1,
+            titleRightOk: title.right <= pr.right + 1,
+          };
+        });
+        return {
+          rows,
+          popoverOverflowX: popover.scrollWidth > popover.clientWidth + 1,
+          docOverflow: document.documentElement.scrollWidth > window.innerWidth + 1,
+        };
+      });
+      assert.equal(earlierPhoneMetrics.popoverOverflowX, false, `320px Info earlier rows overflowed popover: ${JSON.stringify(earlierPhoneMetrics)}`);
+      assert.equal(earlierPhoneMetrics.docOverflow, false, `320px Info earlier rows overflowed viewport: ${JSON.stringify(earlierPhoneMetrics)}`);
+      for (const r of earlierPhoneMetrics.rows) {
+        assert.ok(r.titleW >= 43.9 && r.titleH >= 43.9, `320px earlier title below 44px: ${JSON.stringify(r)}`);
+        assert.ok(r.btnW >= 43.9 && r.btnH >= 43.9 && r.btnRightOk, `320px earlier ID button below 44px or clipped: ${JSON.stringify(r)}`);
+      }
+      movedTerminalName = "s2";
+      await phoneCtx.close();
+    }
+
+    // Part C: Workspace pane strip + occupant replacement via poll (P1-1) + AGENT_PATCHED_EVENT + Open in Agents overlay jump.
+    {
+      replaceS1WithClaude = false;
+      const wsCtx = await browser.newContext({ viewport: { width: 1280, height: 800 }, ignoreHTTPSErrors: true });
+      await installClipboardSpy(wsCtx);
+      const page = await wsCtx.newPage();
+      page.setDefaultTimeout(7000);
+      await installRoutes(page);
+
+      await page.goto(`${fixture.origin}/workspace?engine=unified-dev#name=Backend`);
+      await page.locator(".ws-landing__open, .ws-workspace-header").first().waitFor();
+      if (await page.locator(".ws-landing__open").isVisible()) {
+        await page.locator(".ws-landing__open").click();
+      }
+      await page.waitForFunction(() => document.querySelectorAll('.ws-cell[data-ws-state="live"] .xterm-rows').length === 2);
+      await page.locator('.ws-cell[data-ws-session="s1"] .persea-unified-tag').click();
+      const s1Popover = page.locator('.ws-cell[data-ws-session="s1"] .persea-unified-identity__details');
+      const s1Strip = s1Popover.locator(".persea-unified-identity__agent-strip");
+      await s1Strip.waitFor({ state: "visible" });
+      assert.ok((await s1Strip.locator(".persea-unified-identity__agent-title").textContent()).includes("Fix reconnect race"));
+
+      // Dispatch AGENT_PATCHED_EVENT in workspace pane -> strip updates alias in place immediately!
+      await page.evaluate(() => {
+        window.dispatchEvent(new CustomEvent("persea:agent-patched", {
+          detail: {
+            handle: "ag_k7v2aaab",
+            realm: "local",
+            provider: { kind: "codex", label: "Codex", monogram: "CX" },
+            agentId: "0199b3f2-7c1e-7000-8000-abcdef1a9f3e",
+            alias: "Patched Workspace Alias",
+            status: "live",
+            firstSeenAt: Math.floor(Date.now() / 1000) - 1800,
+            lastActiveAt: Math.floor(Date.now() / 1000) - 10,
+            revision: "2",
+            terminals: [],
+            workspaces: [],
+            currentWorkspaces: [],
+            visitCount: 1,
+            historyTruncated: false,
+            commands: { describe: "persea-terminal agent describe ag_k7v2aaab --json" },
+          },
+        }));
+      });
+      await page.waitForFunction(() => (document.querySelector('.ws-cell[data-ws-session="s1"] .persea-unified-identity__agent-title')?.textContent || "") === "Patched Workspace Alias");
+
+      // P1-1 regression: replace s1 occupant from Codex -> Claude and trigger workspace inventory refresh
+      // (via Agents dropdown refresh, which runs workspace syncAgentAttentionAndBadges loop!).
+      replaceS1WithClaude = true;
+      await page.keyboard.press("Escape");
+      await page.locator(".ws-workspace-agents").click();
+      const invSwap = page.waitForResponse((r) => r.url().endsWith("/api/inventory"));
+      await page.locator(".persea-agents-menu__refresh").click();
+      await invSwap;
+      await page.keyboard.press("Escape");
+      await page.waitForFunction(() => (document.querySelector('.ws-cell[data-ws-session="s1"] .persea-unified-tag__agent')?.textContent || "") === "CC");
+      await page.locator('.ws-cell[data-ws-session="s1"] .persea-unified-tag').click();
+      await s1Strip.waitFor({ state: "visible" });
+      assert.equal(await s1Strip.locator(".persea-unified-identity__agent-title").textContent(), "Replacement Claude", "Workspace syncAgentAttentionAndBadges loop must update strip occupant");
+      await s1Strip.locator(".persea-unified-identity__agent-id-btn").click();
+      await page.waitForFunction(() => window.__copiedTexts.length === 1);
+      assert.equal(await page.evaluate(() => window.__copiedTexts[0]), s1ReplacedId, "Workspace strip ID button must copy the replacement Claude ID, never stale Codex ID");
+
+      // Expand Info -> click Open in Agents -> closes popover and opens Dashboard overlay to Agents!
+      await s1Popover.getByRole("button", { name: "Session info", exact: true }).click();
+      await s1Popover.locator(".persea-unified-identity__agent-section .persea-unified-identity__agents-link").click();
+      await s1Popover.waitFor({ state: "hidden" });
+      await page.locator(".ws-dashboard-overlay #dashboard-agents:not([hidden])").waitFor({ state: "visible" });
+      replaceS1WithClaude = false;
+      await wsCtx.close();
+    }
+  } finally {
+    await fixture.close();
+  }
+}
+
 async function main() {
   const browser = ENGINE === "webkit"
     ? await playwright.webkit.launch({ headless: true })
@@ -1346,6 +1904,7 @@ async function main() {
     await runWorkspaceAgentsGate(browser);
     await runStandaloneInsertScopeRaceGate(browser);
     await runDashboardAgentsGate(browser);
+    await runTerminalIdentityAgentsGate(browser);
     console.log(`run_agents_menu_browser (${ENGINE}): PASS`);
   } finally {
     await browser.close();

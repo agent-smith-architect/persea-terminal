@@ -4480,11 +4480,11 @@ export class Dashboard {
       this.updateFavoriteButton(pin, session);
       const rows: Array<[string, string]> = [
         ["Session", session.name],
-        ["Session id", session.sessionId],
+        ["tmux ID", session.sessionId],
         ["Identity", `${session.realm} · UID ${session.uid} · ${session.server}`],
         ...(visibleAgent ? [
           ["Agent", `${agentProviderDescriptor(visibleAgent.kind).label}${visibleAgent.role ? ` (${agentRoleLabel(visibleAgent.role)})` : ""} · ${presentAgentState(visibleAgent).label}`] as [string, string],
-          ...(visibleAgent.id ? [["Conversation id", visibleAgent.id] as [string, string]] : []),
+          ...(visibleAgent.id ? [["Agent session ID", visibleAgent.id] as [string, string]] : []),
           ...(visibleAgent.launchCwd ? [["Agent launch dir", visibleAgent.launchCwd] as [string, string]] : []),
         ] : []),
         ...(wsNames.length > 0 ? [["Workspaces", wsNames.join(", ")] as [string, string]] : []),

@@ -31,6 +31,7 @@ import type { UnifiedInventoryDetail } from "./unified_close_policy";
 import type { SleepSnapshotFrame } from "./sleep_snapshot";
 import type { AgentGroupOrderSource } from "./agent_groups";
 import type { PaneAgentBadge } from "./agent_catalog";
+import type { TerminalIdentityAgentOpenTarget } from "./terminal_identity_agents";
 import type { WorkspaceRecord } from "./workspace_api";
 import { UnifiedTerminalPage, type TakeoverUIState, type UnifiedQuickShellUIState, type UnifiedTerminalPageOptions, type WidthRefitAttempt, type WidthRefitResult } from "./unified_terminal_page";
 import type { ReviewComposerStageResult } from "./file_review_notes";
@@ -255,6 +256,7 @@ export type UnifiedPaneHostPolicy = Readonly<{
   activeWorkspaceLabel?: () => string | undefined;
   agentGroupOrder?: () => AgentGroupOrderSource | undefined;
   onOpenAllAgents?: () => void;
+  onOpenAgent?: (target: TerminalIdentityAgentOpenTarget) => void;
   getFinishedKeys?: () => ReadonlySet<string>;
   onJumpNextAttention?: () => void;
   beginFileActivation?: UnifiedTerminalPageOptions["beginFileActivation"];
@@ -356,6 +358,7 @@ export type UnifiedPaneControllerOptions = Readonly<{
   activeWorkspaceLabel?: () => string | undefined;
   agentGroupOrder?: () => AgentGroupOrderSource | undefined;
   onOpenAllAgents?: () => void;
+  onOpenAgent?: (target: TerminalIdentityAgentOpenTarget) => void;
   getFinishedKeys?: () => ReadonlySet<string>;
   onJumpNextAttention?: () => void;
   beginFileActivation?: UnifiedTerminalPageOptions["beginFileActivation"];
@@ -632,6 +635,7 @@ export class UnifiedPaneController {
       ...(options.onOpenNotes ? { onOpenNotes: options.onOpenNotes } : {}),
       ...(options.onQuickShell ? { onQuickShell: options.onQuickShell } : {}),
       ...(options.onSleepPane ? { onSleepPane: options.onSleepPane } : {}),
+      ...(options.onOpenAgent ? { onOpenAgent: options.onOpenAgent } : {}),
     });
     this.transport.bind(this.observingSink());
   }
@@ -942,12 +946,13 @@ export class UnifiedPaneController {
       ...(next.onOpenNotes ? { onOpenNotes: next.onOpenNotes } : {}),
       ...(next.onQuickShell ? { onQuickShell: next.onQuickShell } : {}),
       ...(next.onSleepPane ? { onSleepPane: next.onSleepPane } : {}),
+      ...(next.onOpenAgent ? { onOpenAgent: next.onOpenAgent } : {}),
     }));
   }
 
-  setAgentBadge(badge: PaneAgentBadge | undefined): void {
+  setAgentBadge(badge: PaneAgentBadge | undefined, session: DashboardSession | undefined): void {
     if (this.disposed) return;
-    this.page.setAgentBadge(badge);
+    this.page.setAgentBadge(badge, session);
   }
 
   hasVolatileComposerContent(): boolean {

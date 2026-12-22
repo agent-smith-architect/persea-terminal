@@ -44,12 +44,15 @@ async function main() {
       }
       let previewRequests = 0;
       let inventoryRequests = 0;
+      let agentHistoryRequests = 0;
       page.on('request', req => {
         if (req.url().includes('/api/session-previews')) previewRequests += 1;
         if (req.url().endsWith('/api/inventory')) inventoryRequests += 1;
+        if (req.url().includes('/api/agent-sessions')) agentHistoryRequests += 1;
       });
       await page.locator('.persea-unified-tag').click();
       const menu = page.locator('.persea-unified-identity__details'); await menu.locator('.persea-session-switcher__row').last().waitFor();
+      assert(agentHistoryRequests === 0, `Opening the identity menu with Info collapsed must not fetch /api/agent-sessions (got ${agentHistoryRequests})`);
       // Topbar SVG icon parity: Quick actions and Compose match Paste's 20x20 SVG icon box.
       const topbarIcons = await page.evaluate(() => {
         const measure = (sel) => {

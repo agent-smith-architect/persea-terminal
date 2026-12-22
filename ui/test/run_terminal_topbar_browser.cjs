@@ -440,7 +440,7 @@ async function main() {
       if (opened.tag.expanded !== "true") fail("the tag does not report its popover as expanded", evidence.u3);
       if (opened.tag.controls !== opened.popover.id) fail("the tag does not reference its popover", evidence.u3);
       const terms = opened.popover.rows.map((row) => row.term);
-      for (const wanted of ["Status", "Server", "Session", "Session id", "Size"]) {
+      for (const wanted of ["Status", "Server", "Session", "tmux ID", "Size"]) {
         if (!terms.includes(wanted)) fail(`the identity popover does not list ${wanted}`, evidence.u3);
       }
       const size = opened.popover.rows.find((row) => row.term === "Size");
