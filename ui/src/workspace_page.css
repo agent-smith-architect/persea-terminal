@@ -142,8 +142,23 @@ body.ws-document {
   width: 6px;
   height: 6px;
   border-radius: 50%;
-  background: var(--ws-warn-fg);
+  background: var(--ws-danger-fg);
 }
+.ws-workspace-tab__agent-attn {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 15px;
+  height: 15px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--agent-attention) 26%, transparent);
+  color: var(--agent-attention);
+  font: 700 10px/1 Inter, ui-sans-serif, system-ui, sans-serif;
+  font-variant-numeric: tabular-nums;
+}
+.ws-workspace-tab__agent-attn[hidden] { display: none; }
 .ws-workspace-header button.ws-workspace-switcher__trigger {
   flex: 0 0 auto;
   height: var(--pc-h);

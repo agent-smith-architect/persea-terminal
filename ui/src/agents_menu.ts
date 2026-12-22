@@ -76,6 +76,8 @@ export type AgentsMenuOptions = Readonly<{
   getActiveDraftScope?: () => string | null;
   getCurrentDraftScope?: () => string | null;
   getPaneState?: (scope: string) => AgentPaneState | undefined;
+  getFinishedKeys?: () => ReadonlySet<string>;
+  onJumpNextAttention?: () => void;
   isSelectable?: (session: DashboardSession) => boolean;
   onRefresh: () => Promise<boolean>;
   onOpenWorkspace?: (record: WorkspaceRecord, focusDraftScope: string) => void;
@@ -177,6 +179,7 @@ export class AgentsMenu {
   private readonly menuId: string;
   private readonly trigger: HTMLButtonElement;
   private readonly search: HTMLInputElement;
+  private readonly nextAttnBtn: HTMLButtonElement;
   private readonly subagentsBtn: HTMLButtonElement;
   private readonly subagentsCountEl: HTMLSpanElement;
   private readonly refreshBtn: HTMLButtonElement;
@@ -254,6 +257,14 @@ export class AgentsMenu {
     search.setAttribute("aria-label", "Filter agents");
     search.setAttribute("aria-controls", `${this.menuId}-list`);
 
+    const nextAttnBtn = this.doc.createElement("button");
+    nextAttnBtn.type = "button";
+    nextAttnBtn.className = "persea-agents-menu__next-attn";
+    nextAttnBtn.hidden = true;
+    nextAttnBtn.title = "Jump to next waiting agent (Alt+Shift+F6, then J)";
+    nextAttnBtn.setAttribute("aria-label", "Jump to next agent needing attention");
+    nextAttnBtn.textContent = "Next waiting";
+
     const subagentsBtn = this.doc.createElement("button");
     subagentsBtn.type = "button";
     subagentsBtn.className = "persea-agents-menu__subagents";
@@ -271,7 +282,7 @@ export class AgentsMenu {
     refreshBtn.title = "Refresh";
     refreshBtn.append(refreshIcon(undefined, this.doc));
 
-    bar.append(search, subagentsBtn, refreshBtn);
+    bar.append(search, nextAttnBtn, subagentsBtn, refreshBtn);
 
     const statusEl = this.doc.createElement("p");
     statusEl.className = "persea-agents-menu__status";
@@ -312,6 +323,7 @@ export class AgentsMenu {
 
     this.element = root;
     this.search = search;
+    this.nextAttnBtn = nextAttnBtn;
     this.subagentsBtn = subagentsBtn;
     this.subagentsCountEl = subagentsCountEl;
     this.refreshBtn = refreshBtn;
@@ -334,6 +346,11 @@ export class AgentsMenu {
       if (next instanceof Node && this.element.contains(next)) return;
       this.keyboardActive = false;
       this.syncActiveRowDom(false);
+    });
+    nextAttnBtn.addEventListener("click", () => {
+      if (this.disposed || !this.options.onJumpNextAttention) return;
+      this.close(false);
+      this.options.onJumpNextAttention();
     });
     subagentsBtn.addEventListener("click", () => {
       if (this.disposed) return;
@@ -438,6 +455,10 @@ export class AgentsMenu {
     if (countEl) {
       countEl.textContent = info.attentionCount > 0 ? String(info.attentionCount) : "";
       countEl.hidden = info.attentionCount === 0;
+    }
+    this.nextAttnBtn.hidden = !this.options.onJumpNextAttention || info.attentionCount === 0;
+    if (!this.nextAttnBtn.hidden) {
+      this.nextAttnBtn.textContent = info.attentionCount === 1 ? "Next waiting" : `Next (${info.attentionCount})`;
     }
     const label = info.total === 0
       ? "Agents"
@@ -695,6 +716,7 @@ export class AgentsMenu {
         alias: patched?.alias ?? occ.alias,
         title: patched?.title ?? occ.title,
         providerKind: occ.kind,
+        launchCwd: occ.launchCwd || session.panePath,
         terminalName: session.aliases[0]?.displayAlias || session.name,
       });
       options.push(Object.freeze({
@@ -712,6 +734,7 @@ export class AgentsMenu {
         alias: rec.alias,
         title: rec.title,
         providerKind: rec.provider.kind,
+        launchCwd: rec.launchCwd,
         terminalName: rec.terminals[0]?.alias || rec.terminals[0]?.name,
       });
       options.push(Object.freeze({
@@ -800,6 +823,7 @@ export class AgentsMenu {
       alias: patched?.alias ?? occ.alias,
       title: patched?.title ?? occ.title,
       providerKind: occ.kind,
+      launchCwd: occ.launchCwd || session.panePath,
       terminalName: session.aliases[0]?.displayAlias || session.name,
     });
     const rowHandle = this.rows.get(session.draftScope);
@@ -1455,9 +1479,10 @@ export class AgentsMenu {
         }
 
         const occHandle = session.agent?.handle;
-        const patched = occHandle ? this.patchedRecords.get(occHandle) : undefined;
+        let patched = occHandle ? this.patchedRecords.get(occHandle) : undefined;
         if (patched && session.agent?.revision && session.agent.revision >= Number(patched.revision)) {
           this.patchedRecords.delete(occHandle!);
+          patched = undefined;
         }
         const effectiveSession = patched && session.agent
           ? Object.freeze({
@@ -1473,6 +1498,8 @@ export class AgentsMenu {
 
         const isEditingThis = Boolean(occHandle && this.editingHandle === occHandle && this.editingForm);
         const paneState = this.options.getPaneState?.(scope);
+        const finishedKeys = this.options.getFinishedKeys?.();
+        const finished = Boolean(finishedKeys && ((occHandle && finishedKeys.has(occHandle)) || finishedKeys.has(scope)));
         const prevHandleForScope = this.lastHandleByScope.get(scope);
         const handleChanged = Boolean(prevHandleForScope && occHandle && prevHandleForScope !== occHandle);
         if (occHandle) this.lastHandleByScope.set(scope, occHandle);
@@ -1486,6 +1513,7 @@ export class AgentsMenu {
           currentLabel: isWorkspaceHost ? "Active" : "Current",
           inPane,
           ...(paneState ? { paneState } : {}),
+          ...(finished ? { finished: true } : {}),
           ...(patched?.alias !== undefined ? { aliasOverride: patched.alias } : {}),
           editing: isEditingThis,
           ...(isEditingThis && this.editingForm ? { editFormId: this.editingForm.element.id } : {}),

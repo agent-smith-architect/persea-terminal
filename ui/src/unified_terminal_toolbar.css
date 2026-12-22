@@ -166,6 +166,14 @@ button[data-copy-state="failed"] {
 .persea-unified-tag__dot[data-state="live"] { background: #2e9e4f; }
 .persea-unified-tag__dot[data-state="pending"] { background: #ad8408; }
 .persea-unified-tag__dot[data-state="down"] { background: #ee554f; }
+.persea-unified-tag__agent {
+  flex: none;
+}
+.persea-unified-tag .persea-agent-mono.persea-unified-tag__agent[hidden] { display: none; }
+/* On narrow phones, keep the session name readable rather than squeezing it to 0px beside the monogram badge. */
+@media (max-width: 420px) {
+  .persea-unified-tag .persea-agent-mono.persea-unified-tag__agent { display: none; }
+}
 
 .persea-unified-tag__name,
 .persea-unified-tag__alias {
@@ -601,7 +609,9 @@ button[data-copy-state="failed"] {
   background: var(--agent-attention);
 }
 @container (max-width: 719px) {
-  .persea-unified-toolbar button.persea-unified-agents { display: none; }
+  .persea-unified-toolbar button.persea-tool.persea-unified-agents,
+  .persea-unified-toolbar button.persea-tool.persea-unified-next-attn { display: none; }
+  .persea-unified-toolbar .persea-unified-toolbar__group[data-group="tools"]:not(:has(> :not([hidden]):not(.persea-unified-agents):not(.persea-unified-next-attn))) { display: none; }
 }
 
 @container (max-width: 300px) {
@@ -675,7 +685,8 @@ button[data-copy-state="failed"] {
     .persea-unified-toolbar button.persea-unified-files { display: none; }
     .persea-unified-toolbar button.persea-unified-notes { display: none; }
     .persea-unified-toolbar button.persea-unified-quick-shell { display: none; }
-    .persea-unified-toolbar button.persea-unified-agents { display: none; }
+    .persea-unified-toolbar button.persea-tool.persea-unified-agents,
+    .persea-unified-toolbar button.persea-tool.persea-unified-next-attn { display: none; }
     .persea-unified-toolbar__group[data-group="tools"] { display: none; }
     .persea-unified-toolbar > .persea-unified-toolbar__controls > .persea-unified-geometry:not(.persea-unified-geometry--phone) {
       display: none;

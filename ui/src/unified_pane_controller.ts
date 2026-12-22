@@ -30,6 +30,7 @@ import type { CommitFocusPolicy } from "./unified_focus_claim";
 import type { UnifiedInventoryDetail } from "./unified_close_policy";
 import type { SleepSnapshotFrame } from "./sleep_snapshot";
 import type { AgentGroupOrderSource } from "./agent_groups";
+import type { PaneAgentBadge } from "./agent_catalog";
 import type { WorkspaceRecord } from "./workspace_api";
 import { UnifiedTerminalPage, type TakeoverUIState, type UnifiedQuickShellUIState, type UnifiedTerminalPageOptions, type WidthRefitAttempt, type WidthRefitResult } from "./unified_terminal_page";
 import type { ReviewComposerStageResult } from "./file_review_notes";
@@ -254,6 +255,8 @@ export type UnifiedPaneHostPolicy = Readonly<{
   activeWorkspaceLabel?: () => string | undefined;
   agentGroupOrder?: () => AgentGroupOrderSource | undefined;
   onOpenAllAgents?: () => void;
+  getFinishedKeys?: () => ReadonlySet<string>;
+  onJumpNextAttention?: () => void;
   beginFileActivation?: UnifiedTerminalPageOptions["beginFileActivation"];
   onOpenFile?: UnifiedTerminalPageOptions["onOpenFile"];
   onBrowseFiles?: UnifiedTerminalPageOptions["onBrowseFiles"];
@@ -353,6 +356,8 @@ export type UnifiedPaneControllerOptions = Readonly<{
   activeWorkspaceLabel?: () => string | undefined;
   agentGroupOrder?: () => AgentGroupOrderSource | undefined;
   onOpenAllAgents?: () => void;
+  getFinishedKeys?: () => ReadonlySet<string>;
+  onJumpNextAttention?: () => void;
   beginFileActivation?: UnifiedTerminalPageOptions["beginFileActivation"];
   onOpenFile?: UnifiedTerminalPageOptions["onOpenFile"];
   onBrowseFiles?: UnifiedTerminalPageOptions["onBrowseFiles"];
@@ -508,6 +513,8 @@ export class UnifiedPaneController {
         ...(options.activeWorkspaceLabel ? { activeWorkspaceLabel: options.activeWorkspaceLabel } : {}),
         ...(options.agentGroupOrder ? { agentGroupOrder: options.agentGroupOrder } : {}),
         ...(options.onOpenAllAgents ? { onOpenAllAgents: options.onOpenAllAgents } : {}),
+        ...(options.getFinishedKeys ? { getFinishedKeys: options.getFinishedKeys } : {}),
+        ...(options.onJumpNextAttention ? { onJumpNextAttention: options.onJumpNextAttention } : {}),
       }) } : {}),
       ...(options.initialClaimIntent !== undefined ? { initialClaimIntent: options.initialClaimIntent } : {}),
       ...(options.watchReadOnly ? { watchReadOnly: options.watchReadOnly } : {}),
@@ -927,6 +934,8 @@ export class UnifiedPaneController {
       ...(next.activeWorkspaceLabel ? { activeWorkspaceLabel: next.activeWorkspaceLabel } : {}),
       ...(next.agentGroupOrder ? { agentGroupOrder: next.agentGroupOrder } : {}),
       ...(next.onOpenAllAgents ? { onOpenAllAgents: next.onOpenAllAgents } : {}),
+      ...(next.getFinishedKeys ? { getFinishedKeys: next.getFinishedKeys } : {}),
+      ...(next.onJumpNextAttention ? { onJumpNextAttention: next.onJumpNextAttention } : {}),
       ...(next.beginFileActivation ? { beginFileActivation: next.beginFileActivation } : {}),
       ...(next.onOpenFile ? { onOpenFile: next.onOpenFile } : {}),
       ...(next.onBrowseFiles ? { onBrowseFiles: next.onBrowseFiles } : {}),
@@ -934,6 +943,11 @@ export class UnifiedPaneController {
       ...(next.onQuickShell ? { onQuickShell: next.onQuickShell } : {}),
       ...(next.onSleepPane ? { onSleepPane: next.onSleepPane } : {}),
     }));
+  }
+
+  setAgentBadge(badge: PaneAgentBadge | undefined): void {
+    if (this.disposed) return;
+    this.page.setAgentBadge(badge);
   }
 
   hasVolatileComposerContent(): boolean {

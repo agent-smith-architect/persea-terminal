@@ -534,13 +534,22 @@
   background: var(--agent-attention);
 }
 .persea-session-switcher__controls {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto var(--pc-h);
+  display: flex;
+  flex-wrap: nowrap;
   gap: 6px;
   align-items: center;
 }
-.persea-session-switcher__controls:has(> .persea-session-switcher__sort[hidden]):has(> .persea-session-switcher__subagents[hidden]) {
-  grid-template-columns: minmax(0, 1fr) var(--pc-h);
+.persea-session-switcher__search {
+  flex: 1 1 0;
+}
+.persea-unified-toolbar .persea-session-switcher button.persea-session-switcher__sort,
+.persea-unified-toolbar .persea-session-switcher button.persea-session-switcher__subagents,
+.persea-unified-toolbar .persea-session-switcher button.persea-agents-menu__next-attn,
+.persea-unified-toolbar .persea-session-switcher button.persea-session-switcher__refresh {
+  flex: 0 0 auto;
+}
+.persea-unified-toolbar .persea-session-switcher button.persea-session-switcher__refresh {
+  width: var(--pc-h);
 }
 .persea-unified-toolbar .persea-session-switcher button.persea-session-switcher__sort[hidden],
 .persea-unified-toolbar .persea-session-switcher button.persea-session-switcher__subagents[hidden],

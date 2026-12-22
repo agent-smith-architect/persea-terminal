@@ -11,6 +11,7 @@ export type AgentPreferences = Readonly<{
   enabled: boolean;
   defaultDashboardToAgents: boolean;
   showSubagents: boolean;
+  browserNotifications: boolean;
   disabledProviders: readonly string[];
 }>;
 
@@ -18,6 +19,7 @@ export const DEFAULT_AGENT_PREFERENCES: AgentPreferences = Object.freeze({
   enabled: true,
   defaultDashboardToAgents: false,
   showSubagents: true,
+  browserNotifications: false,
   disabledProviders: Object.freeze([]),
 });
 
@@ -45,6 +47,9 @@ export function normalizeAgentPreferences(raw: unknown): AgentPreferences {
   const showSubagents = typeof obj.showSubagents === "boolean"
     ? obj.showSubagents
     : DEFAULT_AGENT_PREFERENCES.showSubagents;
+  const browserNotifications = typeof obj.browserNotifications === "boolean"
+    ? obj.browserNotifications
+    : DEFAULT_AGENT_PREFERENCES.browserNotifications;
   const disabled: string[] = [];
   if (Array.isArray(obj.disabledProviders)) {
     const seen = new Set<string>();
@@ -62,6 +67,7 @@ export function normalizeAgentPreferences(raw: unknown): AgentPreferences {
     enabled,
     defaultDashboardToAgents,
     showSubagents,
+    browserNotifications,
     disabledProviders: Object.freeze(disabled),
   });
 }

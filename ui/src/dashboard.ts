@@ -114,6 +114,12 @@ import { effectiveCollapse, filterSessionList, normalizeSessionFilter, sessionLi
 export { effectiveCollapse, filterSessionList, normalizeSessionFilter, sessionListPresentation, sessionMatchesFilter } from "./session_switcher";
 export type { SessionListPresentation, SessionListRealm, SessionListServer } from "./session_switcher";
 import {
+  AgentActivityTracker,
+  formatAttentionDocumentTitle,
+  maybeDispatchAgentNotifications,
+  shouldPollHiddenAgentNotifications,
+} from "./agent_activity_tracker";
+import {
   agentDisplayTitle,
   agentProviderDescriptor,
   agentRoleLabel,
@@ -779,6 +785,7 @@ export class Dashboard {
   private readonly expandedAgents = new Set<string>();
   private readonly pendingAgentDeleteConfirm = new Set<string>();
   private readonly agentEditDrafts = new Map<string, AgentEditDraft>();
+  private readonly agentTracker = new AgentActivityTracker();
   private pendingAgentFocusHandle?: string;
   private agentEditDialog?: HTMLDialogElement;
   private agentEditReturnFocus?: HTMLElement;
@@ -841,7 +848,7 @@ export class Dashboard {
   private readonly onVisibility = (): void => { if (document.visibilityState === "visible") { this.syncScrollbackPreference(); void this.refresh("return"); } };
   private readonly onOnline = (): void => { if (this.refreshFailures > 0 && document.visibilityState === "visible") void this.refresh("retry"); };
   private readonly clipboard: ClipboardPanel;
-  private readonly gate = new RefreshGate(); private readonly status = element("p", "dashboard-status"); private readonly content = element("div", "dashboard-content"); private requestSerial = 0; private periodic?: number; private agentPeriodic?: number; private navigationReloadPending = false;
+  private readonly gate = new RefreshGate(); private readonly status = element("p", "dashboard-status"); private readonly content = element("div", "dashboard-content"); private requestSerial = 0; private periodic?: number; private agentPeriodic?: number; private hiddenNotifPeriodic?: number; private hiddenNotifInFlight = false; private navigationReloadPending = false;
   private readonly workspacePanel = element("section", "workspace-panel");
   private readonly workspaceAPI: WorkspaceAPI;
   private workspaceRecords: readonly WorkspaceRecord[] = [];
@@ -1238,6 +1245,30 @@ export class Dashboard {
       if (this.agentsPanel.hidden || this.agentEditDialog?.open) return;
       void this.refresh("background");
     }, 15_000);
+    if (this.host.kind === "page") {
+      this.hiddenNotifPeriodic = window.setInterval(() => {
+        if (this.destroyed || this.suspended || document.visibilityState === "visible") return;
+        if (!shouldPollHiddenAgentNotifications(this.agentPrefs, window)) return;
+        void this.refreshHiddenAgentNotifications();
+      }, 30_000);
+    }
+  }
+  private async refreshHiddenAgentNotifications(): Promise<void> {
+    if (this.destroyed || this.suspended || this.hiddenNotifInFlight || this.refreshPending) return;
+    if (!shouldPollHiddenAgentNotifications(this.agentPrefs, window)) return;
+    this.hiddenNotifInFlight = true;
+    try {
+      const response = await this.fetcher("/api/inventory", { cache: "no-store", credentials: "same-origin" });
+      if (!response.ok || this.destroyed) return;
+      const parsed = parseInventory(await response.json());
+      if (this.destroyed) return;
+      this.inventory = parsed;
+      this.syncAgentsNavAttention();
+    } catch {
+      // Background hidden-tab notification poll is best-effort.
+    } finally {
+      this.hiddenNotifInFlight = false;
+    }
   }
   private stopPeriodicRefresh(): void {
     if (this.periodic !== undefined) {
@@ -1247,6 +1278,10 @@ export class Dashboard {
     if (this.agentPeriodic !== undefined) {
       window.clearInterval(this.agentPeriodic);
       this.agentPeriodic = undefined;
+    }
+    if (this.hiddenNotifPeriodic !== undefined) {
+      window.clearInterval(this.hiddenNotifPeriodic);
+      this.hiddenNotifPeriodic = undefined;
     }
   }
   private maybeRedirectStartWorkspace(): void {
@@ -1432,7 +1467,48 @@ export class Dashboard {
     const subagentsToggle = toggleRow("Include sub-agents", (checked) => {
       writeAgentPreferences({ ...this.agentPrefs, showSubagents: checked });
     });
-    togglesGrid.append(enabledToggle.label, defaultAgentsToggle.label, subagentsToggle.label);
+    const notifStatus = element("span", "dashboard-agents-settings__status");
+    notifStatus.setAttribute("role", "status");
+    notifStatus.setAttribute("aria-live", "polite");
+    const notifToggle = toggleRow("Browser notifications (waiting & finished)", (checked) => {
+      if (!checked) {
+        assignText(notifStatus, "");
+        writeAgentPreferences({ ...this.agentPrefs, browserNotifications: false });
+        return;
+      }
+      const NotificationCtor = (window as Window & { Notification?: typeof Notification }).Notification;
+      if (typeof NotificationCtor !== "function") {
+        notifToggle.input.checked = false;
+        assignText(notifStatus, "Browser notifications are not supported in this browser.");
+        return;
+      }
+      if (NotificationCtor.permission === "granted") {
+        assignText(notifStatus, "Enabled for waiting and finished agents when this tab is unfocused.");
+        writeAgentPreferences({ ...this.agentPrefs, browserNotifications: true });
+        return;
+      }
+      if (NotificationCtor.permission === "denied") {
+        notifToggle.input.checked = false;
+        assignText(notifStatus, "Notifications are blocked in browser site settings.");
+        return;
+      }
+      void NotificationCtor.requestPermission().then((perm) => {
+        if (this.destroyed) return;
+        if (perm === "granted") {
+          assignText(notifStatus, "Enabled for waiting and finished agents when this tab is unfocused.");
+          writeAgentPreferences({ ...this.agentPrefs, browserNotifications: true });
+        } else {
+          notifToggle.input.checked = false;
+          assignText(notifStatus, perm === "denied" ? "Notifications blocked by browser." : "Permission dismissed.");
+          writeAgentPreferences({ ...this.agentPrefs, browserNotifications: false });
+        }
+      }).catch(() => {
+        if (this.destroyed) return;
+        notifToggle.input.checked = false;
+        assignText(notifStatus, "Could not request notification permission.");
+      });
+    });
+    togglesGrid.append(enabledToggle.label, defaultAgentsToggle.label, subagentsToggle.label, notifToggle.label);
 
     const providersWrap = element("div", "dashboard-agent-providers");
     const providersHeading = element("span", "dashboard-appearance__caption", "Enabled agent harnesses");
@@ -1446,6 +1522,8 @@ export class Dashboard {
       defaultAgentsToggle.input.disabled = !prefs.enabled;
       subagentsToggle.input.checked = prefs.showSubagents;
       subagentsToggle.input.disabled = !prefs.enabled;
+      notifToggle.input.checked = prefs.browserNotifications;
+      notifToggle.input.disabled = !prefs.enabled;
 
       const observed = new Set<string>();
       for (const realm of this.inventory?.realms ?? []) {
@@ -1491,7 +1569,7 @@ export class Dashboard {
     this.syncAgentSettings = sync;
     sync();
 
-    body.append(note, togglesGrid, providersWrap);
+    body.append(note, togglesGrid, notifStatus, providersWrap);
     card.append(summary, body);
     return card;
   }
@@ -4235,12 +4313,23 @@ export class Dashboard {
       const nowMs = Date.now();
       const wsNames = this.workspaceNamesForSession(session);
       const visibleAgent = isAgentOccupantEnabled(session.agent, this.agentPrefs) ? session.agent : undefined;
-      name.textContent = session.aliases[0]?.displayAlias ?? session.name; name.title = visibleAgent ? formatAgentTooltip(session, wsNames, nowMs) : name.textContent;
+      const agentAlias = visibleAgent?.alias?.trim() || "";
+      const sessionAlias = session.aliases[0]?.displayAlias || "";
+      const primaryLabel = agentAlias || sessionAlias || session.name;
+      name.textContent = primaryLabel; name.title = visibleAgent ? formatAgentTooltip(session, wsNames, nowMs) : name.textContent;
       editAlias.setAttribute("aria-label", `Edit alias for ${session.name}`);
+      editAlias.title = agentAlias
+        ? `Edit terminal alias for ${session.name} (agent alias is edited in Agents)`
+        : `Edit alias for ${session.name}`;
       disclosure.setAttribute("aria-label", `Session information for ${session.name}`);
       aliasHeading.textContent = `Alias for ${session.name}`;
       alias.className = "session-tmux-name";
-      alias.textContent = session.aliases.length ? session.name : ""; alias.title = alias.textContent; alias.hidden = !alias.textContent;
+      const secondaryParts: string[] = [];
+      if (agentAlias && sessionAlias && sessionAlias !== agentAlias && sessionAlias !== session.name) {
+        secondaryParts.push(sessionAlias);
+      }
+      if (primaryLabel !== session.name) secondaryParts.push(session.name);
+      alias.textContent = secondaryParts.join(" · "); alias.title = alias.textContent; alias.hidden = !alias.textContent;
       const showRecreated = (prefix === "recent:" || this.listMode === "recent") && this.recentRecreated.has(session.draftScope);
       recreatedBadge.hidden = !showRecreated;
 
@@ -5124,19 +5213,32 @@ export class Dashboard {
     if (!this.agentPrefs.enabled || !this.inventory) {
       delete btn.dataset.attention;
       btn.removeAttribute("aria-label");
+      if (this.host.kind === "page" && !this.agentPrefs.enabled) {
+        document.title = "Persea Terminal";
+      }
       return;
     }
     const nowMs = Date.now();
-    let attentionCount = 0;
+    const allSessions: DashboardSession[] = [];
     for (const realm of this.inventory.realms) {
       for (const srv of realm.servers) {
-        for (const sess of srv.sessions) {
-          if (!isAgentOccupantEnabled(sess.agent, this.agentPrefs)) continue;
-          if (presentAgentState(sess.agent, nowMs, sess.outputActivity).tone === "attention") {
-            attentionCount += 1;
-          }
-        }
+        for (const sess of srv.sessions) allSessions.push(sess);
       }
+    }
+    const obs = this.agentTracker.observe(allSessions, this.agentPrefs, new Set(), nowMs);
+    const attentionCount = obs.attentionSessions.length;
+    if (this.host.kind === "page") {
+      document.title = formatAttentionDocumentTitle("Persea Terminal", attentionCount);
+      maybeDispatchAgentNotifications(obs, {
+        prefs: this.agentPrefs,
+        doc: document,
+        win: window,
+        onActivate: (sess) => {
+          this.agentTracker.markViewed(sess.agent?.handle ?? sess.draftScope);
+          if (sess.agent?.handle) this.navigateToSection({ section: "agents", agent: sess.agent.handle });
+          else this.navigateToSection({ section: "agents" });
+        },
+      });
     }
     if (attentionCount > 0) {
       btn.dataset.attention = "true";
@@ -5281,6 +5383,7 @@ export class Dashboard {
             alias,
             title,
             providerKind: occ.kind,
+            launchCwd: occ.launchCwd ?? reg?.launchCwd ?? session.panePath,
             terminalName: session.aliases[0]?.displayAlias || session.name,
           });
           const liveLastActiveAt = effectiveLiveAgentActivity(
@@ -5338,6 +5441,7 @@ export class Dashboard {
         alias: rec.alias,
         title: rec.title,
         providerKind: rec.provider.kind,
+        launchCwd: rec.launchCwd,
         terminalName: lastTerm?.alias || lastTerm?.name,
       });
       const isUnknown = rec.status === "unknown";
@@ -5834,6 +5938,10 @@ export class Dashboard {
     const titleEl = element("h4", "agent-card__title", entry.displayTitle);
     titleEl.title = entry.displayTitle;
     line1.append(titleEl);
+    if (entry.status === "live" && entry.tone !== "attention" && entry.tone !== "working"
+      && this.agentTracker.isFinished(entry.handle ?? entry.liveSession?.draftScope)) {
+      line1.append(element("span", "persea-pill persea-pill--done", "Done"));
+    }
     if (isSubagentRole(entry.role)) {
       line1.append(element("span", "persea-pill", agentRoleLabel(entry.role)));
     }
@@ -6028,7 +6136,13 @@ export class Dashboard {
     actionStatus.setAttribute("role", "status");
     if (entry.status === "live" && entry.liveSession?.unified) {
       this.renderUnifiedPrimary(entry.liveSession, entry.liveSession.unified, openSlot, actionStatus, () => entry.liveSession!);
-      openSlot.querySelector<HTMLElement>("a, button")?.setAttribute("data-focus-slot", "open");
+      const openControl = openSlot.querySelector<HTMLElement>("a, button");
+      openControl?.setAttribute("data-focus-slot", "open");
+      openControl?.addEventListener("click", () => {
+        if (this.agentTracker.markViewed(entry.handle ?? entry.liveSession?.draftScope)) {
+          this.renderAgentsSection();
+        }
+      });
     } else if (entry.status !== "live" && entry.terminalAlive && entry.liveSession?.unified && (entry.liveSession.unified.state === "open" || entry.liveSession.unified.state === "adoptable")) {
       const termBtn = element("button", "action session-open-action agent-card__open-terminal");
       termBtn.type = "button";

@@ -20,6 +20,17 @@ import "./chrome_controls.css";
 import "./terminal_menu.css";
 import "./scrollback_control.css";
 import { AgentsMenu, type AgentsMenuSummary } from "./agents_menu";
+import {
+  AgentActivityTracker,
+  buildPaneAgentBadge,
+  formatAttentionDocumentTitle,
+  isWindowFocusedForViewed,
+  maybeDispatchAgentNotifications,
+  orderedAttentionSessions,
+  pickNextAttentionSession,
+  shouldPollHiddenAgentNotifications,
+} from "./agent_activity_tracker";
+import type { PaneAgentBadge } from "./agent_catalog";
 import type { AgentInsertTarget } from "./agent_row";
 import type { AgentGroupOrderSource } from "./agent_groups";
 import { readAgentPreferences } from "./agent_preferences";
@@ -389,8 +400,13 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   private quickShellTile?: HTMLButtonElement;
   private agentsToolbarGroup?: HTMLDivElement;
   private agentsToolbarBtn?: HTMLButtonElement;
+  private nextAttnToolbarBtn?: HTMLButtonElement;
   private agentsMenu?: AgentsMenu;
   private agentsTile?: HTMLButtonElement;
+  private readonly standaloneAgentTracker = new AgentActivityTracker();
+  private paneAgentBadge?: PaneAgentBadge;
+  private standaloneLastAttentionJumpScope?: string;
+  private standaloneAttentionCount = 0;
   private agentsWorkspaceCache: readonly WorkspaceRecord[] = Object.freeze([]);
   private agentsWorkspacesLoaded = false;
   private agentsWorkspacesLoad?: Promise<readonly WorkspaceRecord[]>;
@@ -603,6 +619,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   // never latched, so it cannot disagree with the surfaces beside it.
   private readonly identityTag: HTMLButtonElement;
   private readonly identityDot: HTMLSpanElement;
+  private readonly identityAgentBadge: HTMLSpanElement;
   private readonly identityName: HTMLSpanElement;
   private readonly identityAlias: HTMLSpanElement;
   private readonly identityReadiness: HTMLSpanElement;
@@ -1071,6 +1088,10 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     // The dot is decoration: its meaning is in the tag's accessible name, so a
     // reader is never asked to interpret a colour.
     dot.setAttribute("aria-hidden", "true");
+    const agentBadge = document.createElement("span");
+    agentBadge.className = "persea-agent-mono persea-unified-tag__agent";
+    agentBadge.hidden = true;
+    agentBadge.setAttribute("role", "img");
     const tagLabels = document.createElement("span");
     tagLabels.className = "persea-unified-tag__labels";
     const tagName = document.createElement("span");
@@ -1082,7 +1103,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     tagReadiness.className = "persea-unified-tag__readiness";
     tagReadiness.hidden = true;
     tagLabels.append(tagAlias, tagName, tagReadiness);
-    tag.append(dot, tagLabels);
+    tag.append(dot, agentBadge, tagLabels);
     identity.append(tag, identityDetails);
     this.cleanupListeners.push(bindTapActivation(
       tag,
@@ -1093,6 +1114,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     ));
     this.identityTag = tag;
     this.identityDot = dot;
+    this.identityAgentBadge = agentBadge;
     this.identityName = tagName;
     this.identityAlias = tagAlias;
     this.identityReadiness = tagReadiness;
@@ -1479,6 +1501,8 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
           getCurrentWorkspace: () => this.agentGroupOrderCb?.()?.current,
           getSavedWorkspaces: () => this.agentGroupOrderCb?.()?.saved ?? this.agentsWorkspaceCache,
           getCurrentDraftScope: () => this.options.sessionSwitch?.currentDraftScope() ?? null,
+          getFinishedKeys: () => this.standaloneAgentTracker.finishedKeys(),
+          onJumpNextAttention: () => this.jumpToNextAttentionStandalone(),
           isSelectable: (session) => session.unified?.state === "open" || session.unified?.state === "adoptable",
           onRefresh: async () => {
             const [invOk] = await Promise.all([
@@ -1534,6 +1558,20 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
         this.agentsToolbarBtn = agentsBtn;
         this.agentsMenu = agentsMenu;
         mountedAgentsMenu = agentsMenu;
+        const nextAttnBtn = document.createElement("button");
+        nextAttnBtn.type = "button";
+        nextAttnBtn.className = "persea-unified-next-attn persea-tool persea-tool--next-attn";
+        nextAttnBtn.hidden = true;
+        nextAttnBtn.title = "Jump to next waiting agent";
+        nextAttnBtn.setAttribute("aria-label", "Jump to next agent needing attention");
+        this.cleanupListeners.push(bindTapActivation(
+          nextAttnBtn,
+          () => this.jumpToNextAttentionStandalone(),
+          () => undefined,
+          () => !this.closed && !nextAttnBtn.hidden,
+          () => this.keyInteractionGeneration,
+        ));
+        this.nextAttnToolbarBtn = nextAttnBtn;
         const onGlobalAgentPatched = (event: Event): void => {
           if (this.closed) return;
           const record = (event as CustomEvent<AgentRegistryRecord>).detail;
@@ -1541,7 +1579,29 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
         };
         window.addEventListener(AGENT_PATCHED_EVENT, onGlobalAgentPatched);
         this.cleanupListeners.push(() => window.removeEventListener(AGENT_PATCHED_EVENT, onGlobalAgentPatched));
-        toolsGroup.append(agentsBtn);
+        const standalonePollId = window.setInterval(() => {
+          if (this.closed || this.aliasBusy) return;
+          const prefs = readAgentPreferences(window.localStorage);
+          if (!prefs.enabled) return;
+          if (document.visibilityState !== "visible" && !shouldPollHiddenAgentNotifications(prefs, window)) return;
+          void this.loadSessionInventory(true);
+        }, 30_000);
+        this.cleanupListeners.push(() => window.clearInterval(standalonePollId));
+        const onStandaloneWindowFocus = (): void => {
+          if (this.closed) return;
+          const activeScope = this.options.sessionSwitch?.currentDraftScope() ?? this.sessionDraftScope ?? null;
+          if (!activeScope) return;
+          const curSess = this.sessionInventory?.sessions.find((s) => s.draftScope === activeScope);
+          const cleared = (curSess?.agent?.handle ? this.standaloneAgentTracker.markViewed(curSess.agent.handle) : false)
+            || this.standaloneAgentTracker.markViewed(activeScope);
+          if (cleared && this.sessionInventory) {
+            this.syncStandaloneAgentsState(this.sessionInventory.sessions);
+            this.agentsMenu?.sync();
+          }
+        };
+        window.addEventListener("focus", onStandaloneWindowFocus);
+        this.cleanupListeners.push(() => window.removeEventListener("focus", onStandaloneWindowFocus));
+        toolsGroup.append(agentsBtn, nextAttnBtn);
       }
       this.agentsToolbarGroup = toolsGroup;
       controls.append(selectContext, paste, toolsGroup, geometryReadout, quickActions, composerToggle);
@@ -3770,6 +3830,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
         ok = true;
         if ((inventory.readOrder ?? 0) > this.aliasFence) this.updateAliasSession(inventory);
         this.identitySessionSwitcher?.setInventory(inventory);
+        this.syncStandaloneAgentsState(inventory.sessions);
         this.agentsMenu?.sync();
         this.syncAgentsTile();
         if (this.identitySessionSwitcher && inventory.favoritesRevision !== undefined
@@ -3828,8 +3889,67 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       ...(nextGroups ? { groups: Object.freeze(nextGroups) } : {}),
     });
     this.identitySessionSwitcher?.setInventory(this.sessionInventory);
+    this.syncStandaloneAgentsState(this.sessionInventory.sessions);
     this.agentsMenu?.sync();
     this.syncAgentsTile();
+  }
+
+  private syncStandaloneAgentsState(sessions: readonly DashboardSession[]): void {
+    if (this.closed || this.options.workspaceCell) return;
+    const prefs = readAgentPreferences(window.localStorage);
+    const currentScope = this.options.sessionSwitch?.currentDraftScope() ?? this.sessionDraftScope ?? null;
+    const viewed = new Set<string>();
+    if (currentScope && isWindowFocusedForViewed(document)) viewed.add(currentScope);
+    const nowMs = Date.now();
+    const obs = this.standaloneAgentTracker.observe(sessions, prefs, viewed, nowMs);
+    this.standaloneAttentionCount = obs.attentionSessions.length;
+    if (this.nextAttnToolbarBtn) {
+      const otherWaiting = obs.attentionSessions.filter((s) => s.draftScope !== currentScope);
+      this.nextAttnToolbarBtn.hidden = otherWaiting.length === 0;
+      if (!this.nextAttnToolbarBtn.hidden) {
+        this.nextAttnToolbarBtn.textContent = `${otherWaiting.length} waiting`;
+      } else if (this.nextAttnToolbarBtn.textContent !== "") {
+        this.nextAttnToolbarBtn.textContent = "";
+      }
+    }
+    const currentSession = currentScope ? sessions.find((s) => s.draftScope === currentScope) : undefined;
+    if (currentSession) {
+      const finished = this.standaloneAgentTracker.isFinished(currentSession.agent?.handle ?? currentSession.draftScope);
+      this.setAgentBadge(buildPaneAgentBadge(currentSession, prefs, finished, nowMs));
+    } else {
+      this.setAgentBadge(undefined);
+    }
+    this.renderSessionTag();
+    maybeDispatchAgentNotifications(obs, {
+      prefs,
+      doc: document,
+      win: window,
+      onActivate: (session) => {
+        if (session.draftScope !== currentScope) void this.selectSession(session);
+      },
+    });
+  }
+
+  private jumpToNextAttentionStandalone(): void {
+    if (this.closed || !this.options.sessionSwitch) return;
+    const sessions = this.sessionInventory?.sessions ?? [];
+    const prefs = readAgentPreferences(window.localStorage);
+    const ordered = orderedAttentionSessions(sessions, prefs, Date.now());
+    const currentScope = this.options.sessionSwitch.currentDraftScope() ?? this.sessionDraftScope ?? null;
+    const target = pickNextAttentionSession(ordered, currentScope, this.standaloneLastAttentionJumpScope);
+    if (!target) return;
+    this.standaloneLastAttentionJumpScope = target.draftScope;
+    this.standaloneAgentTracker.markViewed(target.agent?.handle ?? target.draftScope);
+    if (target.draftScope === currentScope) {
+      this.setIdentityDetails(false);
+      this.showToast("This terminal's agent needs attention", 1_800);
+      return;
+    }
+    if (target.unified === undefined || target.unified.state === "open" || target.unified.state === "adoptable") {
+      void this.selectSession(target);
+    } else {
+      this.showToast(`${target.name} is open in another window`, 2_200);
+    }
   }
 
   private async selectSession(session: DashboardSession): Promise<void> {
@@ -7250,8 +7370,31 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     });
   }
 
+  setAgentBadge(badge: PaneAgentBadge | undefined): void {
+    if (this.closed) return;
+    this.paneAgentBadge = badge;
+    if (!badge) {
+      this.identityAgentBadge.hidden = true;
+      delete this.identityAgentBadge.dataset.agentTone;
+      delete this.identityAgentBadge.dataset.agentFinished;
+      this.identityAgentBadge.textContent = "";
+      this.identityAgentBadge.removeAttribute("aria-label");
+      this.identityAgentBadge.removeAttribute("title");
+      this.renderSessionTag();
+      return;
+    }
+    this.identityAgentBadge.hidden = false;
+    this.identityAgentBadge.textContent = badge.monogram;
+    this.identityAgentBadge.dataset.agentTone = badge.tone;
+    if (badge.finished) this.identityAgentBadge.dataset.agentFinished = "true";
+    else delete this.identityAgentBadge.dataset.agentFinished;
+    this.identityAgentBadge.setAttribute("aria-label", `${badge.providerLabel}, ${badge.stateLabel}`);
+    this.identityAgentBadge.title = badge.tooltip;
+    this.renderSessionTag();
+  }
+
   private readinessState(phase: "live" | "pending" | "down"): Readonly<{ code: string; label: string }> {
-    if (phase === "down") return Object.freeze({ code: "attention", label: "Needs attention" });
+    if (phase === "down") return Object.freeze({ code: "attention", label: "Disconnected" });
     if (this.pendingRefit?.uncertain || this.pendingStickyNotice !== undefined || this.pausedUncertain) {
       return Object.freeze({ code: "check_input", label: "Check last input" });
     }
@@ -7287,10 +7430,15 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.identityReadiness.hidden = !showBadge;
     this.identityReadiness.dataset.readiness = readiness.code;
     this.identityTag.dataset.hasAlias = String(alias !== "");
-    if (window.location.pathname === "/terminal") document.title = `${alias || name} · Persea Terminal`;
+    if (window.location.pathname === "/terminal") {
+      document.title = formatAttentionDocumentTitle(`${alias || name} · Persea Terminal`, this.standaloneAttentionCount);
+    }
     // The dot is decoration; the state is in the accessible name, so nothing
     // here asks a reader to interpret a colour.
-    const spoken = `Session ${name}${alias === "" ? "" : ` (${alias})`} \u2014 ${status}. Show session details`;
+    const agentSpoken = this.paneAgentBadge
+      ? `, ${this.paneAgentBadge.providerLabel} ${this.paneAgentBadge.stateLabel}`
+      : "";
+    const spoken = `Session ${name}${alias === "" ? "" : ` (${alias})`} \u2014 ${status}${agentSpoken}. Show session details`;
     this.identityTag.setAttribute("aria-label", spoken);
     this.identityTag.title = spoken;
     if (this.identityDetails.hidden) return;
@@ -8658,6 +8806,27 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
         if (callbacks.onOpenAllAgents) callbacks.onOpenAllAgents();
         else window.location.assign("/#section=agents");
       },
+      onAgentPatched: (record: AgentRegistryRecord) => {
+        this.applyAgentPatchedToInventory(record);
+      },
+      ...(callbacks.getFinishedKeys
+        ? { getFinishedKeys: callbacks.getFinishedKeys }
+        : (!this.options.workspaceCell ? { getFinishedKeys: () => this.standaloneAgentTracker.finishedKeys() } : {})),
+      ...(callbacks.onJumpNextAttention
+        ? {
+          onJumpNextAttention: () => {
+            this.setIdentityDetails(false);
+            callbacks.onJumpNextAttention?.();
+          },
+        }
+        : (!this.options.workspaceCell
+          ? {
+            onJumpNextAttention: () => {
+              this.setIdentityDetails(false);
+              this.jumpToNextAttentionStandalone();
+            },
+          }
+          : {})),
       insertReference: (text: string, _session?: DashboardSession, expectedScope?: string) => {
         const currentScope = this.currentInsertTarget()?.scope;
         if (!expectedScope || !currentScope || expectedScope !== currentScope) return false;
@@ -8961,6 +9130,9 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     workspaceNamesForSession?: SessionSwitcherHostCallbacks["workspaceNamesForSession"];
     activeWorkspaceLabel?: SessionSwitcherHostCallbacks["activeWorkspaceLabel"];
     agentGroupOrder?: () => AgentGroupOrderSource | undefined;
+    onOpenAllAgents?: () => void;
+    getFinishedKeys?: () => ReadonlySet<string>;
+    onJumpNextAttention?: () => void;
     beginFileActivation?: UnifiedTerminalPageOptions["beginFileActivation"];
     onOpenFile?: UnifiedTerminalPageOptions["onOpenFile"];
     onBrowseFiles?: UnifiedTerminalPageOptions["onBrowseFiles"];
@@ -8996,6 +9168,9 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       ...(next.loadWorkspaces ? { loadWorkspaces: next.loadWorkspaces } : {}),
       ...(next.workspaceNamesForSession ? { workspaceNamesForSession: next.workspaceNamesForSession } : {}),
       ...(next.activeWorkspaceLabel ? { activeWorkspaceLabel: next.activeWorkspaceLabel } : {}),
+      ...(next.onOpenAllAgents ? { onOpenAllAgents: next.onOpenAllAgents } : {}),
+      ...(next.getFinishedKeys ? { getFinishedKeys: next.getFinishedKeys } : {}),
+      ...(next.onJumpNextAttention ? { onJumpNextAttention: next.onJumpNextAttention } : {}),
     });
     this.agentGroupOrderCb = next.agentGroupOrder;
     this.identitySessionSwitcher?.setHostCallbacks(this.buildSwitcherHostCallbacks());

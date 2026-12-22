@@ -399,6 +399,7 @@ export function renderLineageForestDOM(
           alias: node.record.alias,
           title: node.record.title,
           providerKind: node.record.provider.kind,
+          launchCwd: node.record.launchCwd,
           terminalName: node.record.terminals[0]?.name,
         })
         : node.missingParentLabel || node.missingParentHandle || "unregistered parent";
@@ -470,6 +471,7 @@ export function renderLineageForestDOM(
         alias: rec.alias,
         title: rec.title,
         providerKind: rec.provider.kind,
+        launchCwd: rec.launchCwd,
         terminalName: lastTerm?.alias || lastTerm?.name,
       });
       const liveState = isLive

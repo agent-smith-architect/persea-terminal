@@ -334,8 +334,8 @@ body[data-ws-theme="rose-pine-dawn"] .dashboard,
 .dashboard-appearance__grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr)); gap: .8rem; }
 .dashboard-appearance__field { display: grid; min-width: 0; gap: .4rem; color: var(--dashboard-muted); font-size: .8125rem; }
 .dashboard-appearance__caption { color: var(--dashboard-muted); font-size: .8125rem; }
-.dashboard-appearance__note, .dashboard-appearance__status, .alias-record, .detached-aliases p { color: var(--dashboard-muted); font-size: .8125rem; overflow-wrap: anywhere; }
-.dashboard-appearance__status:empty { display: none; }
+.dashboard-appearance__note, .dashboard-appearance__status, .dashboard-agents-settings__status, .alias-record, .detached-aliases p { color: var(--dashboard-muted); font-size: .8125rem; overflow-wrap: anywhere; }
+.dashboard-appearance__status:empty, .dashboard-agents-settings__status:empty { display: none; }
 .dashboard-startup-custom { display: flex; flex-wrap: wrap; align-items: end; gap: .65rem; min-width: 0; }
 .dashboard-startup-custom-slot[hidden], .dashboard-startup-custom[hidden] { display: none; }
 .dashboard-startup-custom__field { display: grid; gap: .35rem; min-width: 0; color: var(--dashboard-muted); font-size: .8125rem; }
