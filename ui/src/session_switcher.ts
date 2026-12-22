@@ -300,7 +300,7 @@ export type SessionSwitcherViewOptions = Readonly<{
   getDestinationRealm?: () => string | undefined;
   getInsertTarget?: () => AgentInsertTarget | undefined;
   // Optional handler for the "All agents & history" footer link.
-  onOpenAllAgents?: () => void;
+  onOpenAllAgents?: (query?: string) => void;
   onAgentPatched?: (record: AgentRegistryRecord) => void;
   getFinishedKeys?: () => ReadonlySet<string>;
   onJumpNextAttention?: () => void;
@@ -429,7 +429,7 @@ export type SessionSwitcherHostCallbacks = Readonly<{
   insertReference?: (text: string, session?: DashboardSession, expectedScope?: string) => boolean;
   getDestinationRealm?: () => string | undefined;
   getInsertTarget?: () => AgentInsertTarget | undefined;
-  onOpenAllAgents?: () => void;
+  onOpenAllAgents?: (query?: string) => void;
   onAgentPatched?: (record: AgentRegistryRecord) => void;
   getFinishedKeys?: () => ReadonlySet<string>;
   onJumpNextAttention?: () => void;
@@ -487,6 +487,7 @@ export class SessionSwitcherView {
   private editDetailAbort?: AbortController;
   private renderedAgentEntries: Array<Readonly<{ row: SessionSwitcherRow; handle: AgentRowHandle }>> = [];
   private renderedPastEntries: Array<Readonly<{ record: AgentRegistryRecord; session?: DashboardSession; canNavigate: boolean; handle: PastAgentRowHandle }>> = [];
+  private renderedAgentNavOrder: SwitcherAgentNavEntry[] = [];
   private pastSectionEl?: HTMLElement;
   private pastToggleBtn?: HTMLButtonElement;
   private pastToggleLabelEl?: HTMLSpanElement;
@@ -1143,21 +1144,7 @@ export class SessionSwitcherView {
   }
 
   private allAgentNavEntries(): SwitcherAgentNavEntry[] {
-    const out: SwitcherAgentNavEntry[] = [];
-    for (const entry of this.renderedAgentEntries) {
-      out.push({ kind: "live", key: entry.row.session.draftScope, row: entry.row, handle: entry.handle });
-    }
-    for (const entry of this.renderedPastEntries) {
-      out.push({
-        kind: "past",
-        key: `past:${entry.record.handle}`,
-        record: entry.record,
-        ...(entry.session ? { session: entry.session } : {}),
-        canNavigate: entry.canNavigate,
-        handle: entry.handle,
-      });
-    }
-    return out;
+    return this.renderedAgentNavOrder.slice();
   }
 
   private activeAgentNavEntry(): SwitcherAgentNavEntry | undefined {
@@ -1509,6 +1496,7 @@ export class SessionSwitcherView {
     this.pastRowHandles.clear();
     this.renderedAgentEntries = [];
     this.renderedPastEntries = [];
+    this.renderedAgentNavOrder = [];
     this.editDrafts.clear();
     this.patchedRecords.clear();
   }
@@ -2050,17 +2038,147 @@ export class SessionSwitcherView {
       }
     }
 
+    const showSubagents = this.agentsShowSubagentsOverride ?? this.agentPrefs.showSubagents;
+    const isSearching = this.search.value.trim() !== "";
+    const visiblePast = filterSwitcherPastAgents(
+      this.pastAgents,
+      this.agentPrefs,
+      showSubagents,
+      this.search.value,
+      nowMs,
+    );
+    const savedNameById = new Map(source.saved.map((rec) => [rec.workspaceId, rec.name]));
+    const liveGroupKeyByWorkspaceId = new Map<string, string>();
+    for (const group of groups) {
+      if (group.workspaceId) liveGroupKeyByWorkspaceId.set(group.workspaceId, group.key);
+    }
+    const pastByLiveGroupKey = new Map<string, AgentRegistryRecord[]>();
+    const trailingPast: AgentRegistryRecord[] = [];
+    for (const rec of visiblePast) {
+      const lw = rec.lastWorkspace;
+      const targetGroupKey = lw && !lw.deleted ? liveGroupKeyByWorkspaceId.get(lw.id) : undefined;
+      if (targetGroupKey) {
+        let bucket = pastByLiveGroupKey.get(targetGroupKey);
+        if (!bucket) { bucket = []; pastByLiveGroupKey.set(targetGroupKey, bucket); }
+        bucket.push(rec);
+      } else {
+        trailingPast.push(rec);
+      }
+    }
+
     const activeEditorEl = this.editingForm?.element;
     let editorMounted = false;
     const nextSections: HTMLElement[] = [];
     const nextRendered: Array<Readonly<{ row: SessionSwitcherRow; handle: AgentRowHandle }>> = [];
+    const seenPastHandles = new Set<string>();
+    const nextRenderedPast: Array<Readonly<{ record: AgentRegistryRecord; session?: DashboardSession; canNavigate: boolean; handle: PastAgentRowHandle }>> = [];
+    const nextNavOrder: SwitcherAgentNavEntry[] = [];
+    const currentScope = this.options.currentDraftScope();
+
+    const renderPastRow = (
+      rawRecord: AgentRegistryRecord,
+      showWorkspaceLabel: boolean,
+      targetEls: HTMLElement[],
+      pushNav: boolean,
+    ): void => {
+      const record = this.patchedRecords.get(rawRecord.handle) ?? rawRecord;
+      seenPastHandles.add(record.handle);
+      const lastTerm = record.terminals[0];
+      const liveSession = lastTerm && lastTerm.alive
+        ? (lastTerm.draftScope
+          ? this.inventory.sessions.find((s) => s.draftScope === lastTerm.draftScope)
+          : this.inventory.sessions.find((s) => s.realm === lastTerm.realm && s.server === lastTerm.server && s.name === lastTerm.name))
+        : undefined;
+      const isCurrent = liveSession !== undefined && liveSession.draftScope === currentScope;
+      const siblingLive = liveSession !== undefined && !isCurrent && this.hostCallbacks.siblingLiveScopes?.().has(liveSession.draftScope) === true;
+      const selectable = liveSession !== undefined
+        && !isCurrent
+        && (liveSession.unified?.state === "open" || liveSession.unified?.state === "adoptable");
+      const blockedReason: "current" | "busy" | "closed" | undefined = selectable
+        ? undefined
+        : isCurrent
+          ? "current"
+          : (liveSession ? "busy" : "closed");
+      const href = selectable && liveSession
+        ? unifiedAdoptURL(
+            window.location.href,
+            liveSession,
+            undefined,
+            siblingLive ? "observe" : "control",
+          )
+        : undefined;
+
+      let workspaceLabel: string | undefined;
+      if (showWorkspaceLabel && record.lastWorkspace) {
+        workspaceLabel = record.lastWorkspace.deleted
+          ? `was: ${record.lastWorkspace.name}`
+          : (savedNameById.get(record.lastWorkspace.id) ?? record.lastWorkspace.name);
+      }
+
+      const isEditingThis = Boolean(this.editingHandle === record.handle && activeEditorEl && !editorMounted);
+      const pastModel: PastAgentRowModel = {
+        record,
+        rowId: `persea-switcher-opt-${++switcherOptionSerial}`,
+        ...(href ? { href } : {}),
+        canNavigate: selectable,
+        ...(blockedReason ? { blockedReason } : {}),
+        editing: isEditingThis,
+        ...(isEditingThis && activeEditorEl ? { editFormId: activeEditorEl.id } : {}),
+        ...(workspaceLabel ? { workspaceLabel } : {}),
+        canInsertRef,
+        insertDisabledTitle: "Focus a live pane to insert",
+        nowMs,
+      };
+      let rowHandle = this.pastRowHandles.get(record.handle);
+      if (!rowHandle) {
+        rowHandle = createPastAgentRow(pastModel, {
+          onActivate: () => {
+            if (liveSession && selectable) this.activateSessionTarget(liveSession);
+          },
+          onInsertRef: (text, _rec, expectedScope) => this.hostCallbacks.insertReference?.(text, undefined, expectedScope) ?? false,
+          onEdit: (targetRec) => this.openEditorForPast(targetRec),
+          onAnnounce: (message) => {
+            this.liveStatus.textContent = message;
+          },
+          getDestinationRealm: () => this.hostCallbacks.getDestinationRealm?.(),
+          ...(this.hostCallbacks.getInsertTarget ? { getInsertTarget: this.hostCallbacks.getInsertTarget } : {}),
+        });
+        this.pastRowHandles.set(record.handle, rowHandle);
+      } else {
+        rowHandle.update({ ...pastModel, rowId: rowHandle.mainLink.id });
+      }
+      targetEls.push(rowHandle.element);
+      if (isEditingThis && activeEditorEl) {
+        targetEls.push(activeEditorEl);
+        editorMounted = true;
+      }
+      if (pushNav) {
+        const pastItem = Object.freeze({
+          record,
+          ...(liveSession ? { session: liveSession } : {}),
+          canNavigate: selectable,
+          handle: rowHandle,
+        });
+        nextRenderedPast.push(pastItem);
+        nextNavOrder.push({
+          kind: "past",
+          key: `past:${record.handle}`,
+          record,
+          ...(liveSession ? { session: liveSession } : {}),
+          canNavigate: selectable,
+          handle: rowHandle,
+        });
+      }
+    };
+
     for (const group of groups) {
       const section = existingSections.get(group.key) ?? document.createElement("section");
       section.className = "persea-agent-group";
       section.dataset.groupKey = group.key;
       section.dataset.groupKind = group.kind;
 
-      const head = renderAgentGroupHead(group);
+      const existingHead = section.querySelector<HTMLDivElement>(":scope > .persea-agent-group__head") ?? undefined;
+      const head = renderAgentGroupHead(group, undefined, document, existingHead);
 
       const groupChildren: HTMLElement[] = [head];
       for (const item of group.items) {
@@ -2138,113 +2256,64 @@ export class SessionSwitcherView {
           editorMounted = true;
         }
         nextRendered.push(Object.freeze({ row, handle }));
+        nextNavOrder.push({ kind: "live", key: scope, row, handle });
+      }
+      const inlinePast = pastByLiveGroupKey.get(group.key);
+      if (inlinePast && inlinePast.length > 0) {
+        let divider = section.querySelector<HTMLDivElement>(":scope > .persea-agent-group__subdivider");
+        if (!divider) {
+          divider = document.createElement("div");
+          divider.className = "persea-agent-group__subdivider";
+          divider.setAttribute("aria-hidden", "true");
+          divider.textContent = "Ended";
+        }
+        groupChildren.push(divider);
+        for (const rec of inlinePast) {
+          renderPastRow(rec, false, groupChildren, true);
+        }
       }
       reconcileChildren(section, groupChildren);
       nextSections.push(section);
     }
 
-    const showSubagents = this.agentsShowSubagentsOverride ?? this.agentPrefs.showSubagents;
-    const isSearching = this.search.value.trim() !== "";
-    const visiblePast = filterSwitcherPastAgents(
-      this.pastAgents,
-      this.agentPrefs,
-      showSubagents,
-      this.search.value,
-      nowMs,
-    );
-    const seenPastHandles = new Set<string>();
-    const nextRenderedPast: Array<Readonly<{ record: AgentRegistryRecord; session?: DashboardSession; canNavigate: boolean; handle: PastAgentRowHandle }>> = [];
-    if (visiblePast.length > 0) {
+    if (trailingPast.length > 0) {
       const { section, toggleBtn, labelEl, countEl, rowsHost } = this.ensurePastSection();
       const headingText = isSearching
-        ? `Past \u00b7 ${visiblePast.length} ${visiblePast.length === 1 ? "match" : "matches"}`
+        ? `Past \u00b7 ${trailingPast.length} ${trailingPast.length === 1 ? "match" : "matches"}`
         : "Recently ended";
-      const editingPastHere = Boolean(this.editingHandle && visiblePast.some((r) => r.handle === this.editingHandle));
+      const editingPastHere = Boolean(this.editingHandle && trailingPast.some((r) => r.handle === this.editingHandle));
       const expanded = editingPastHere || (isSearching ? !this.pastSearchCollapsed : this.pastExpanded);
       section.setAttribute("aria-label", headingText);
       labelEl.textContent = headingText;
-      countEl.textContent = String(visiblePast.length);
+      countEl.textContent = String(trailingPast.length);
       toggleBtn.setAttribute("aria-expanded", String(expanded));
       rowsHost.hidden = !expanded;
 
       const desiredPastEls: HTMLElement[] = [];
-      const currentScope = this.options.currentDraftScope();
-      for (const rawRecord of visiblePast) {
-        const record = this.patchedRecords.get(rawRecord.handle) ?? rawRecord;
-        seenPastHandles.add(record.handle);
-        const lastTerm = record.terminals[0];
-        const liveSession = lastTerm && lastTerm.alive
-          ? (lastTerm.draftScope
-            ? this.inventory.sessions.find((s) => s.draftScope === lastTerm.draftScope)
-            : this.inventory.sessions.find((s) => s.realm === lastTerm.realm && s.server === lastTerm.server && s.name === lastTerm.name))
-          : undefined;
-        const isCurrent = liveSession !== undefined && liveSession.draftScope === currentScope;
-        const siblingLive = liveSession !== undefined && !isCurrent && this.hostCallbacks.siblingLiveScopes?.().has(liveSession.draftScope) === true;
-        const selectable = liveSession !== undefined
-          && !isCurrent
-          && (liveSession.unified?.state === "open" || liveSession.unified?.state === "adoptable");
-        const blockedReason: "current" | "busy" | "closed" | undefined = selectable
-          ? undefined
-          : isCurrent
-            ? "current"
-            : (liveSession ? "busy" : "closed");
-        const href = selectable && liveSession
-          ? unifiedAdoptURL(
-              window.location.href,
-              liveSession,
-              undefined,
-              siblingLive ? "observe" : "control",
-            )
-          : undefined;
-
-        const isEditingThis = Boolean(this.editingHandle === record.handle && activeEditorEl && !editorMounted);
-        const pastModel: PastAgentRowModel = {
-          record,
-          rowId: `persea-switcher-opt-${++switcherOptionSerial}`,
-          ...(href ? { href } : {}),
-          canNavigate: selectable,
-          ...(blockedReason ? { blockedReason } : {}),
-          editing: isEditingThis,
-          ...(isEditingThis && activeEditorEl ? { editFormId: activeEditorEl.id } : {}),
-          canInsertRef,
-          insertDisabledTitle: "Focus a live pane to insert",
-          nowMs,
-        };
-        let rowHandle = this.pastRowHandles.get(record.handle);
-        if (!rowHandle) {
-          rowHandle = createPastAgentRow(pastModel, {
-            onActivate: () => {
-              if (liveSession && selectable) this.activateSessionTarget(liveSession);
-            },
-            onInsertRef: (text, _rec, expectedScope) => this.hostCallbacks.insertReference?.(text, undefined, expectedScope) ?? false,
-            onEdit: (targetRec) => this.openEditorForPast(targetRec),
-            onAnnounce: (message) => {
-              this.liveStatus.textContent = message;
-            },
-            getDestinationRealm: () => this.hostCallbacks.getDestinationRealm?.(),
-            ...(this.hostCallbacks.getInsertTarget ? { getInsertTarget: this.hostCallbacks.getInsertTarget } : {}),
-          });
-          this.pastRowHandles.set(record.handle, rowHandle);
-        } else {
-          rowHandle.update({ ...pastModel, rowId: rowHandle.mainLink.id });
-        }
-        desiredPastEls.push(rowHandle.element);
-        if (isEditingThis && activeEditorEl) {
-          desiredPastEls.push(activeEditorEl);
-          editorMounted = true;
-        }
-        if (expanded) {
-          nextRenderedPast.push(Object.freeze({
-            record,
-            ...(liveSession ? { session: liveSession } : {}),
-            canNavigate: selectable,
-            handle: rowHandle,
-          }));
-        }
+      for (const rawRecord of trailingPast) {
+        renderPastRow(rawRecord, true, desiredPastEls, expanded);
       }
       if (expanded) reconcileChildren(rowsHost, desiredPastEls);
       nextSections.push(section);
     }
+
+    const makeSearchAllHistoryBtn = (): HTMLButtonElement => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "persea-agents-menu__history-link";
+      btn.textContent = "Search all history";
+      btn.addEventListener("click", () => {
+        if (this.disposed) return;
+        const q = this.search.value.trim();
+        if (this.hostCallbacks.onOpenAllAgents) {
+          this.hostCallbacks.onOpenAllAgents(q || undefined);
+        } else {
+          window.location.assign("/#section=agents");
+        }
+      });
+      return btn;
+    };
+
     if (this.editingHandle && activeEditorEl && !editorMounted) {
       nextSections.unshift(activeEditorEl);
     }
@@ -2258,6 +2327,7 @@ export class SessionSwitcherView {
 
     this.renderedAgentEntries = nextRendered;
     this.renderedPastEntries = nextRenderedPast;
+    this.renderedAgentNavOrder = nextNavOrder;
     if (nextSections.length === 0) {
       const hiddenSubagents = !showSubagents && (
         this.inventory.sessions.some((s) => isAgentOccupantEnabled(s.agent, this.agentPrefs) && isSubagentRole(s.agent.role))
@@ -2271,8 +2341,9 @@ export class SessionSwitcherView {
         : hiddenSubagents
           ? "Sub-agents are hidden"
           : "No agents running";
-      reconcileChildren(this.agentList, [empty]);
+      reconcileChildren(this.agentList, isSearching ? [empty, makeSearchAllHistoryBtn()] : [empty]);
     } else {
+      if (isSearching) nextSections.push(makeSearchAllHistoryBtn());
       reconcileChildren(this.agentList, nextSections);
     }
 

@@ -861,6 +861,54 @@ body[data-persea-theme="rose-pine-dawn"],
 .persea-agent-row__name--muted {
   color: var(--pc-muted);
 }
+.persea-agent-row__workspace {
+  color: var(--pc-muted);
+  max-width: 14ch;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.persea-agent-group__subdivider {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 4px 8px 2px;
+  color: var(--pc-muted);
+  font: 600 10.5px/1 Inter, ui-sans-serif, system-ui, sans-serif;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+.persea-agent-group__subdivider::after {
+  content: "";
+  flex: 1 1 auto;
+  height: 1px;
+  background: var(--pc-border);
+  opacity: 0.7;
+}
+.persea-agent-surface button.persea-agents-menu__history-link {
+  justify-self: start;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 28px;
+  margin: 4px 6px 2px;
+  padding: 2px 6px;
+  border: 0;
+  border-radius: var(--pc-r);
+  background: transparent;
+  color: var(--pc-accent);
+  font: 600 12px/1.2 Inter, ui-sans-serif, system-ui, sans-serif;
+  cursor: pointer;
+}
+.persea-agent-surface button.persea-agents-menu__history-link:hover {
+  background: var(--pc-chrome);
+  text-decoration: underline;
+}
+@media (pointer: coarse) {
+  .persea-agent-surface button.persea-agents-menu__history-link {
+    min-height: 44px;
+    padding: 4px 10px;
+  }
+}
 
 .persea-agent-row:hover {
   background: color-mix(in srgb, var(--pc-fg) 6%, transparent);

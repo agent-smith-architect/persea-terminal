@@ -608,8 +608,20 @@ export function renderLineageForestDOM(
       if (node.depth > 0) {
         const edgePart = doc.createElement("span");
         edgePart.className = "persea-agent-row__part lineage-edge";
-        edgePart.append(lineageEdgeIcon(node.edgeKind, doc), doc.createTextNode(lineageEdgeLabel(node.edgeKind)));
+        const edgeLabel = doc.createElement("span");
+        edgeLabel.className = "lineage-edge__label";
+        edgeLabel.textContent = lineageEdgeLabel(node.edgeKind);
+        edgePart.append(lineageEdgeIcon(node.edgeKind, doc), edgeLabel);
+        edgePart.title = lineageEdgeLabel(node.edgeKind);
         l2.append(edgePart);
+      }
+      if (rec.lastWorkspace) {
+        const wsPart = doc.createElement("span");
+        wsPart.className = "persea-agent-row__part persea-agent-row__workspace";
+        const wsText = rec.lastWorkspace.deleted ? `was: ${rec.lastWorkspace.name}` : rec.lastWorkspace.name;
+        wsPart.textContent = wsText;
+        wsPart.title = rec.lastWorkspace.deleted ? `Deleted workspace: ${rec.lastWorkspace.name}` : `Last seen in ${rec.lastWorkspace.name}`;
+        l2.append(wsPart);
       }
       const idPart = doc.createElement("span");
       idPart.className = "persea-agent-row__part persea-agent-row__id";

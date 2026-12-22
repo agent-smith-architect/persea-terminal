@@ -4,9 +4,11 @@ const path = require("node:path") as { join(...parts: string[]): string };
 const nodeProcess = require("node:process") as { cwd(): string };
 import {
   BUILTIN_AGENT_PROVIDERS,
+  FORK_SUPPORTED_PROVIDERS,
   agentDisplayTitle,
   agentProviderDescriptor,
   buildAgentDescriptorJSON,
+  buildSafeAgentForkCommand,
   canonicalAgentKind,
   effectiveLiveAgentActivity,
   encodePerseaSessionRef,
@@ -15,10 +17,12 @@ import {
   formatAgentRefLine,
   formatAgentTime,
   formatAgentTooltip,
+  isForkSupportedProvider,
   parseAgentOccupant,
   presentAgentState,
   sessionMatchesAgentSearch,
   validAgentHandle,
+  validateForkCommandPrefix,
   type AgentReferableSession,
 } from "../src/agent_catalog";
 import {
@@ -28,11 +32,12 @@ import {
   isAgentVisibleInAgentsView,
   knownAgentProviderKinds,
   readAgentPreferences,
+  setAgentForkCommandPrefix,
   setAgentProviderEnabled,
   writeAgentPreferences,
 } from "../src/agent_preferences";
 
-function assert(condition: unknown, message: string): void {
+function assert(condition: unknown, message: string): asserts condition {
   if (!condition) throw new Error(`Assertion failed: ${message}`);
 }
 
@@ -292,6 +297,55 @@ function equal<T>(actual: T, expected: T, message?: string): void {
   const hideSub = writeAgentPreferences({ ...DEFAULT_AGENT_PREFERENCES, showSubagents: false }, store);
   equal(isAgentVisibleInAgentsView({ kind: "codex", role: "subagent", state: "working", presence: "reported" }, hideSub), false);
   equal(isAgentVisibleInAgentsView({ kind: "codex", state: "working", presence: "reported" }, hideSub), true);
+
+  // 5. Wave 3B safe fork command builder & custom prefix sanitization.
+  equal(FORK_SUPPORTED_PROVIDERS.join(","), "codex,claude");
+  equal(isForkSupportedProvider("codex"), true);
+  equal(isForkSupportedProvider("claude-code"), true);
+  equal(isForkSupportedProvider("antigravity"), false);
+  equal(isForkSupportedProvider("opencode"), false);
+
+  const uuid = "11111111-2222-3333-4444-555555555555";
+  const codexCmd = buildSafeAgentForkCommand({ providerKind: "codex", agentId: uuid, launchCwd: "/workspace/team/api" });
+  assert(codexCmd.ok, "valid codex fork command succeeds");
+  equal(codexCmd.command, `cd -- '/workspace/team/api' && codex fork ${uuid}`);
+
+  const claudeCmd = buildSafeAgentForkCommand({ providerKind: "claude-code", agentId: uuid, launchCwd: "/workspace/team/it's here" });
+  assert(claudeCmd.ok, "POSIX single-quote escaping in launchCwd succeeds");
+  equal(claudeCmd.command, `cd -- '/workspace/team/it'\\''s here' && claude --resume ${uuid} --fork-session`);
+
+  const customPrefCmd = buildSafeAgentForkCommand({
+    providerKind: "codex",
+    agentId: uuid,
+    launchCwd: "/workspace/app",
+    customPrefix: "/usr/local/bin/codex --profile fast",
+  });
+  assert(customPrefCmd.ok, "safe custom prefix allowed");
+  equal(customPrefCmd.command, `cd -- '/workspace/app' && /usr/local/bin/codex --profile fast fork ${uuid}`);
+
+  // Rejections: unsupported provider, non-UUID, missing/relative/truncated (>=256) cwd, control chars, shell metachars, unsafe flags.
+  equal(buildSafeAgentForkCommand({ providerKind: "antigravity", agentId: uuid, launchCwd: "/workspace/app" }).ok, false, "unsupported provider rejected");
+  equal(buildSafeAgentForkCommand({ providerKind: "codex", agentId: "not-a-uuid", launchCwd: "/workspace/app" }).ok, false, "non-UUID agent ID rejected");
+  equal(buildSafeAgentForkCommand({ providerKind: "codex", agentId: uuid, launchCwd: "" }).ok, false, "empty cwd rejected");
+  equal(buildSafeAgentForkCommand({ providerKind: "codex", agentId: uuid, launchCwd: "relative/dir" }).ok, false, "relative cwd rejected");
+  equal(buildSafeAgentForkCommand({ providerKind: "codex", agentId: uuid, launchCwd: `/${"a".repeat(255)}` }).ok, false, "256-char possibly truncated cwd rejected");
+  equal(buildSafeAgentForkCommand({ providerKind: "codex", agentId: uuid, launchCwd: "/tmp/bad\nline" }).ok, false, "newline in cwd rejected");
+  equal(validateForkCommandPrefix("codex; touch /tmp/x").ok, false, "semicolon injection rejected");
+  equal(validateForkCommandPrefix("codex $(id)").ok, false, "subshell injection rejected");
+  equal(validateForkCommandPrefix("claude --dangerously-skip-permissions").ok, false, "permission-bypass flag rejected");
+  equal(validateForkCommandPrefix("codex --dangerously-bypass-approvals-and-sandbox").ok, false, "codex sandbox-bypass flag rejected by allowlist");
+  equal(validateForkCommandPrefix("claude --permission-mode bypassPermissions", "claude").ok, false, "claude permission-mode bypass rejected by allowlist");
+  equal(validateForkCommandPrefix("claude -p foo", "claude").ok, false, "claude -p (--print) rejected by per-provider allowlist");
+  equal(validateForkCommandPrefix("claude --model=opus", "claude").ok, true, "claude --model=opus accepted");
+  equal(validateForkCommandPrefix("codex -c model=gpt-5", "codex").ok, true, "codex -c key=value accepted");
+  equal(validateForkCommandPrefix("--flag-first").ok, false, "leading flag without executable rejected");
+
+  const withPrefix = writeAgentPreferences(setAgentForkCommandPrefix(def, "codex", "codex --profile review"), store);
+  equal(withPrefix.forkCommandPrefix.codex, "codex --profile review");
+  const rereadPref = readAgentPreferences(store);
+  equal(rereadPref.forkCommandPrefix.codex, "codex --profile review", "fork prefix persists");
+  const rejectedPref = setAgentForkCommandPrefix(rereadPref, "codex", "codex && evil");
+  equal(rejectedPref.forkCommandPrefix.codex, undefined, "invalid fork prefix never persisted");
 }
 
 console.log("agent_catalog & agent_preferences unit tests PASS");

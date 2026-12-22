@@ -1391,6 +1391,95 @@ export class QuickShellDrawer {
     return active.instance.controller.stageComposerText(text, opts);
   }
 
+  /**
+   * Opens or launches an idle Quick Shell with an empty Composer draft strictly
+   * inside `targetRealm` (when specified) and stages a command into its
+   * Composer for review without auto-executing. Returns:
+   * - `"staged"` when the command was staged in the target realm's Quick Shell,
+   * - `"unavailable"` when `targetRealm` has no ephemeral shell target (without
+   *   closing the caller's overlay), or
+   * - `"failed"` when the overlay closed to open/launch Quick Shell but launch
+   *   or staging did not complete (so caller can notify via visible toast).
+   */
+  async openAndStageCommand(
+    command: string,
+    targetRealm?: string,
+    beforeFocus?: () => void,
+  ): Promise<"staged" | "unavailable" | "failed"> {
+    if (this.disposed || !command) return "unavailable";
+    if (this.targets.length === 0) {
+      try {
+        const listed = await listEphemeralShells(this.fetcher);
+        if (this.disposed) return "unavailable";
+        this.reconcileServerState(listed, { fromDiscovery: false });
+      } catch {
+        return "unavailable";
+      }
+    }
+    const matchedTarget = targetRealm
+      ? this.targets.find((t) => t.realm === targetRealm)
+      : this.targets[0];
+    if (!matchedTarget) return "unavailable";
+
+    beforeFocus?.();
+    const wasOpen = this.openState;
+    this.prefs = this.readPrefs();
+    if (!wasOpen) {
+      this.activeDock = this.options.resolveOpenDock?.(this.prefs.dock) ?? this.prefs.dock;
+      this.applyGeometry();
+    }
+    this.showSurface();
+    if (this.workspaceScope) {
+      this.openByScope.set(this.workspaceScope, true);
+    }
+
+    // Reuse ONLY an idle shell in the exact target realm whose Composer draft
+    // is empty; never append onto an existing draft or hijack a busy shell.
+    const isReusableIdleEmpty = (entry: QuickShellEntry | undefined): entry is QuickShellEntry => {
+      if (!entry || entry.provisional) return false;
+      if (entry.targetRealm !== matchedTarget.realm) return false;
+      if (entry.state === "blocked" || entry.state === "unreachable") return false;
+      if (entry.summary?.busy === true) return false;
+      const draft = entry.paneHost.querySelector<HTMLTextAreaElement>(".attachment-page__composer-textarea")?.value ?? "";
+      return draft.trim() === "";
+    };
+    const active = this.activeEntry();
+    const matchingEntry = isReusableIdleEmpty(active)
+      ? active
+      : this.entries.find((e) => isReusableIdleEmpty(e));
+
+    let capturedEntryId: string | undefined;
+    if (matchingEntry) {
+      capturedEntryId = matchingEntry.id;
+      if (matchingEntry.instance && !matchingEntry.instance.controller.state().disposed) {
+        this.activeId = matchingEntry.id;
+        this.claimUnscopedEntriesForCurrentScope();
+        this.emptyPanel.hidden = true;
+        this.applyActiveEntryPresentation(false);
+        this.renderTabs();
+        this.syncControls();
+        this.emitState();
+      } else {
+        await this.selectEntry(matchingEntry.id, false);
+      }
+    } else {
+      capturedEntryId = await this.launchNew(false, matchedTarget);
+    }
+
+    if (this.disposed || !capturedEntryId) return "failed";
+    const ready = this.entries.find((e) => e.id === capturedEntryId);
+    if (!ready || ready.targetRealm !== matchedTarget.realm || !ready.instance || ready.instance.controller.state().disposed) {
+      return "failed";
+    }
+    const currentDraft = ready.paneHost.querySelector<HTMLTextAreaElement>(".attachment-page__composer-textarea")?.value ?? "";
+    if (currentDraft.trim() !== "") return "failed";
+    this.activeId = ready.id;
+    this.applyActiveEntryPresentation(false);
+    this.renderTabs();
+    const staged = ready.instance.controller.stageComposerText(command, { focus: true });
+    return staged === "staged_durable" || staged === "staged_ephemeral" ? "staged" : "failed";
+  }
+
   setTargets(targets: readonly EphemeralTarget[]): void {
     // Merge discovered maxSessions metadata into updated target list without dropping caps.
     this.targets = Object.freeze(targets.map((t) => {
@@ -2639,8 +2728,8 @@ export class QuickShellDrawer {
   private async launchNew(
     allowFocus = this.shouldAutoFocusTerminal(),
     explicitTarget?: Readonly<{ realm: string; server: string }>,
-  ): Promise<void> {
-    if (this.disposed || this.busyAction) return;
+  ): Promise<string | undefined> {
+    if (this.disposed || this.busyAction) return undefined;
     const target = this.pickLaunchTarget(explicitTarget);
     if (!target) {
       if (this.entries.length === 0) {
@@ -2648,7 +2737,7 @@ export class QuickShellDrawer {
       } else {
         this.notifyToast("Quick shell is unavailable on this host.");
       }
-      return;
+      return undefined;
     }
     if (explicitTarget) {
       this.selectedTargetKey = `${target.realm}\0${target.server}`;
@@ -2775,6 +2864,7 @@ export class QuickShellDrawer {
 
       this.mountControllerOnEntry(provisional, shell, allowFocus);
       this.broadcastSync({ type: "changed", senderId: this.senderId });
+      return provisional.id;
     } catch {
       rollbackProvisional();
       if (!this.disposed && !abort.signal.aborted) {
@@ -2948,6 +3038,16 @@ export class QuickShellDrawer {
         if (
           activeEl instanceof Node
           && (this.tablistEl.contains(activeEl) || this.realmMenuEl.contains(activeEl) || this.layoutMenuEl.contains(activeEl))
+        ) {
+          this.pendingInitialFocus = false;
+          return false;
+        }
+        // Never steal focus from the Composer textarea or any editable control
+        // outside xterm's own helper textarea (e.g. a staged fork command).
+        if (
+          activeEl instanceof HTMLElement
+          && !activeEl.classList.contains("xterm-helper-textarea")
+          && (activeEl instanceof HTMLTextAreaElement || activeEl instanceof HTMLInputElement || activeEl.isContentEditable)
         ) {
           this.pendingInitialFocus = false;
           return false;

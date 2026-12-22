@@ -121,21 +121,26 @@ import {
   shouldPollHiddenAgentNotifications,
 } from "./agent_activity_tracker";
 import {
+  FORK_SUPPORTED_PROVIDERS,
   agentDisplayTitle,
   agentProviderDescriptor,
   agentRoleLabel,
   buildAgentDescriptorJSON,
+  buildSafeAgentForkCommand,
+  canonicalAgentKind,
   effectiveLiveAgentActivity,
   formatAgentDateTimeTooltip,
   formatAgentHandoffBlock,
   formatAgentTime,
   formatAgentTooltip,
+  isForkSupportedProvider,
   isSubagentRole,
   parseAgentOccupant,
   presentAgentState,
   sessionMatchesAgentSearch,
   shortAgentID,
   validAgentHandle,
+  validateForkCommandPrefix,
   type AgentRole,
   type SessionAgentOccupant,
 } from "./agent_catalog";
@@ -157,6 +162,7 @@ import {
   isAgentProviderEnabled,
   knownAgentProviderKinds,
   readAgentPreferences,
+  setAgentForkCommandPrefix,
   setAgentProviderEnabled,
   subscribeAgentPreferences,
   writeAgentPreferences,
@@ -197,6 +203,7 @@ export type DashboardOpenTarget = Readonly<{
   agent?: string;
   terminal?: string;
   view?: DashboardAgentViewMode;
+  query?: string;
 }>;
 const AGENT_PAST_PAGE_STEP = 10;
 const TERMINAL_AGENTS_CACHE_MS = 60_000;
@@ -704,6 +711,7 @@ export type DashboardHost =
       activeRealm?: () => string | undefined;
       getInsertTarget?: () => AgentInsertTarget | undefined;
       onInsertReference?: (text: string, session?: DashboardSession, beforeFocus?: () => void, expectedScope?: string) => boolean;
+      onStageForkCommand?: (command: string, targetRealm?: string) => Promise<"staged" | "unavailable" | "failed">;
       onWorkspacesMutated?: (records: readonly WorkspaceRecord[]) => void;
     }>;
 
@@ -762,8 +770,24 @@ export class Dashboard {
   private agentSearchQuery = "";
   private agentWorkspaceFilterId = "";
   private agentTerminalFilter = "";
+  private agentTerminalIncarnationFilter?: Readonly<{ draftScope: string; label: string }>;
+  private agentIncarnationRecords = new Map<string, AgentRegistryRecord>();
+  private agentIncarnationLoadedScope = "";
+  private agentIncarnationLoading = false;
+  private agentIncarnationSerial = 0;
   private agentIncludeSubagents?: boolean;
   private agentPastPageLimit = AGENT_PAST_PAGE_STEP;
+  private readonly expandedAgentPastDrawers = new Set<string>();
+  private readonly collapsedAgentPastDrawersDuringFilter = new Set<string>();
+  private readonly expandedPastOnlyGroups = new Set<string>();
+  private readonly deepLinkedAgentGroups = new Set<string>();
+  private readonly agentPastLimitByGroup = new Map<string, number>();
+  private readonly agentGroupPastRecords = new Map<string, AgentRegistryRecord>();
+  private readonly agentGroupPastCursor = new Map<string, string>();
+  private readonly agentGroupPastLoading = new Set<string>();
+  private readonly agentGroupPastExhausted = new Set<string>();
+  private lastPastCountByWorkspace: Readonly<Record<string, number>> = Object.freeze({});
+  private pendingPastFocusTarget?: Readonly<{ workspaceKey: string; previousShownCount: number }>;
   private agentRegistryRecords = new Map<string, AgentRegistryRecord>();
   private agentRegistryCounts: AgentRegistryCounts = { live: 0, past: 0, subagents: 0 };
   private agentRegistryLoaded = false;
@@ -1523,6 +1547,43 @@ export class Dashboard {
     const providersList = element("div", "dashboard-agent-provider-chips");
     providersWrap.append(providersHeading, providersList);
 
+    const forkWrap = element("div", "dashboard-agent-fork-prefs");
+    const forkHeading = element("span", "dashboard-appearance__caption", "Fork command prefix (optional)");
+    const forkGrid = element("div", "dashboard-agent-fork-grid");
+    const forkStatus = element("span", "dashboard-agents-settings__status");
+    forkStatus.setAttribute("role", "status");
+    forkStatus.setAttribute("aria-live", "polite");
+    const forkInputs = new Map<string, HTMLInputElement>();
+    for (const provider of FORK_SUPPORTED_PROVIDERS) {
+      const desc = agentProviderDescriptor(provider);
+      const field = element("label", "dashboard-agent-fork-field");
+      const caption = element("span", undefined, desc.label);
+      const input = element("input", "dashboard-agent-fork-input");
+      input.type = "text";
+      input.placeholder = provider;
+      input.maxLength = 64;
+      input.autocomplete = "off";
+      input.spellcheck = false;
+      input.dataset.forkProvider = provider;
+      input.setAttribute("aria-label", `${desc.label} fork command prefix`);
+      const commitPrefix = (): void => {
+        const checked = validateForkCommandPrefix(input.value, provider);
+        if (!checked.ok) {
+          assignText(forkStatus, checked.reason);
+          input.setAttribute("aria-invalid", "true");
+          return;
+        }
+        input.removeAttribute("aria-invalid");
+        assignText(forkStatus, checked.value ? `Saved ${desc.label} fork prefix.` : `Reset ${desc.label} fork prefix to default.`);
+        writeAgentPreferences(setAgentForkCommandPrefix(this.agentPrefs, provider, checked.value));
+      };
+      input.addEventListener("change", commitPrefix);
+      field.append(caption, input);
+      forkGrid.append(field);
+      forkInputs.set(provider, input);
+    }
+    forkWrap.append(forkHeading, forkGrid, forkStatus);
+
     const sync = (): void => {
       const prefs = this.agentPrefs;
       enabledToggle.input.checked = prefs.enabled;
@@ -1532,6 +1593,13 @@ export class Dashboard {
       subagentsToggle.input.disabled = !prefs.enabled;
       notifToggle.input.checked = prefs.browserNotifications;
       notifToggle.input.disabled = !prefs.enabled;
+      for (const [provider, input] of forkInputs) {
+        input.disabled = !prefs.enabled;
+        if (document.activeElement !== input) {
+          input.value = prefs.forkCommandPrefix[provider] ?? "";
+          input.removeAttribute("aria-invalid");
+        }
+      }
 
       const observed = new Set<string>();
       for (const realm of this.inventory?.realms ?? []) {
@@ -1577,7 +1645,7 @@ export class Dashboard {
     this.syncAgentSettings = sync;
     sync();
 
-    body.append(note, togglesGrid, notifStatus, providersWrap);
+    body.append(note, togglesGrid, notifStatus, providersWrap, forkWrap);
     card.append(summary, body);
     return card;
   }
@@ -4792,12 +4860,14 @@ export class Dashboard {
     this.agentSearchInput.addEventListener("input", () => {
       this.agentSearchQuery = this.agentSearchInput.value;
       this.agentPastPageLimit = AGENT_PAST_PAGE_STEP;
+      this.collapsedAgentPastDrawersDuringFilter.clear();
       this.renderAgentsSection();
     });
     clear.addEventListener("click", () => {
       this.agentSearchInput.value = "";
       this.agentSearchQuery = "";
       this.agentPastPageLimit = AGENT_PAST_PAGE_STEP;
+      this.collapsedAgentPastDrawersDuringFilter.clear();
       this.renderAgentsSection();
       this.agentSearchInput.focus();
     });
@@ -4883,6 +4953,9 @@ export class Dashboard {
     clearChip.setAttribute("aria-label", "Clear terminal filter");
     clearChip.addEventListener("click", () => {
       this.agentTerminalFilter = "";
+      this.agentTerminalIncarnationFilter = undefined;
+      this.agentIncarnationRecords.clear();
+      this.agentIncarnationLoadedScope = "";
       this.agentPastPageLimit = AGENT_PAST_PAGE_STEP;
       this.renderAgentsSection();
       this.agentSearchInput.focus({ preventScroll: true });
@@ -4965,8 +5038,18 @@ export class Dashboard {
         this.agentViewMode = "list";
       }
       if (!this.workspacesLoaded && !this.workspacesLoading && this.inventory) void this.refreshWorkspaces();
+      if (target.query !== undefined) {
+        this.agentSearchQuery = target.query;
+        this.agentSearchInput.value = target.query;
+        this.agentStatusFilter = "all";
+        this.agentPastPageLimit = AGENT_PAST_PAGE_STEP;
+        this.collapsedAgentPastDrawersDuringFilter.clear();
+      }
       if (target.terminal !== undefined) {
         this.agentTerminalFilter = target.terminal;
+        this.agentTerminalIncarnationFilter = undefined;
+        this.agentIncarnationRecords.clear();
+        this.agentIncarnationLoadedScope = "";
         this.agentWorkspaceFilterId = "";
         this.agentWorkspaceFilterSelect.value = "";
         this.agentStatusFilter = "all";
@@ -5141,6 +5224,19 @@ export class Dashboard {
         }
       }
       this.agentRegistryRecords = nextMap;
+      for (const [h, fresh] of nextMap) {
+        if (this.agentGroupPastRecords.has(h)) {
+          this.agentGroupPastRecords.set(h, fresh);
+        }
+      }
+      const nextByWs = resp.counts.pastByWorkspace ?? {};
+      for (const wsKey of Array.from(this.agentGroupPastExhausted)) {
+        if ((nextByWs[wsKey] ?? 0) > (this.lastPastCountByWorkspace[wsKey] ?? 0)) {
+          this.agentGroupPastExhausted.delete(wsKey);
+          this.agentGroupPastCursor.delete(wsKey);
+        }
+      }
+      this.lastPastCountByWorkspace = nextByWs;
       this.agentProjectionEpoch += 1;
       this.agentRegistryCounts = resp.counts;
       if (this.agentPastPageLimit <= AGENT_PAST_PAGE_STEP || !this.agentRegistryNextCursor) {
@@ -5182,7 +5278,187 @@ export class Dashboard {
   }
 
   private currentAgentFilterKey(): string {
-    return JSON.stringify([this.agentSearchQuery.trim().toLowerCase(), this.agentWorkspaceFilterId, this.agentTerminalFilter]);
+    return JSON.stringify([
+      this.agentSearchQuery.trim().toLowerCase(),
+      this.agentWorkspaceFilterId,
+      this.agentTerminalFilter,
+      this.agentTerminalIncarnationFilter?.draftScope ?? "",
+    ]);
+  }
+
+  private async loadPastForWorkspaceGroup(workspaceKey: string, bumpPage: boolean, previousShownCount?: number): Promise<void> {
+    if (this.destroyed || this.agentGroupPastLoading.has(workspaceKey)) return;
+    const currentLimit = this.agentPastLimitByGroup.get(workspaceKey) ?? AGENT_PAST_PAGE_STEP;
+    const nextLimit = bumpPage ? currentLimit + AGENT_PAST_PAGE_STEP : currentLimit;
+    this.agentPastLimitByGroup.set(workspaceKey, nextLimit);
+    if (previousShownCount !== undefined) {
+      this.pendingPastFocusTarget = Object.freeze({ workspaceKey, previousShownCount });
+    }
+    this.agentGroupPastLoading.add(workspaceKey);
+    if (!this.agentsPanel.hidden) this.renderAgentsSection();
+    const cursor = this.agentGroupPastCursor.get(workspaceKey);
+    try {
+      const resp = await fetchAgentSessions({
+        status: "past",
+        lastWorkspace: workspaceKey,
+        limit: 50,
+        ...(cursor ? { cursor } : {}),
+      }, this.fetcher);
+      if (this.destroyed) return;
+      for (const rec of resp.items) {
+        const cachedDetail = this.agentDetailsCache.get(rec.handle);
+        const merged = cachedDetail && cachedDetail.revision === rec.revision && cachedDetail.visits && !rec.visits
+          ? Object.freeze({ ...rec, visits: cachedDetail.visits })
+          : rec;
+        if (cachedDetail && cachedDetail.revision !== rec.revision) this.agentDetailsCache.delete(rec.handle);
+        this.agentGroupPastRecords.set(rec.handle, merged);
+      }
+      this.agentProjectionEpoch += 1;
+      this.agentRegistryCounts = resp.counts;
+      this.lastPastCountByWorkspace = resp.counts.pastByWorkspace ?? this.lastPastCountByWorkspace;
+      if (resp.nextCursor) {
+        this.agentGroupPastCursor.set(workspaceKey, resp.nextCursor);
+        this.agentGroupPastExhausted.delete(workspaceKey);
+      } else {
+        this.agentGroupPastCursor.delete(workspaceKey);
+        this.agentGroupPastExhausted.add(workspaceKey);
+      }
+    } catch {
+      this.pendingPastFocusTarget = undefined;
+      this.announceTransientStatus("Couldn't load more past agents.");
+    } finally {
+      this.agentGroupPastLoading.delete(workspaceKey);
+      if (!this.destroyed && !this.agentsPanel.hidden) this.renderAgentsSection();
+    }
+  }
+
+  private async loadTerminalIncarnationAgents(draftScope: string): Promise<void> {
+    if (this.destroyed || !draftScope) return;
+    const serial = ++this.agentIncarnationSerial;
+    this.agentIncarnationLoading = true;
+    try {
+      const resp = await fetchAgentSessions({
+        status: "all",
+        terminalIncarnation: draftScope,
+        limit: 100,
+      }, this.fetcher);
+      if (this.destroyed || serial !== this.agentIncarnationSerial) return;
+      const next = new Map<string, AgentRegistryRecord>();
+      for (const rec of resp.items) {
+        next.set(rec.handle, rec);
+      }
+      this.agentIncarnationRecords = next;
+      this.agentIncarnationLoadedScope = draftScope;
+    } catch {
+      if (serial === this.agentIncarnationSerial) {
+        this.announceTransientStatus("Couldn't load terminal history.");
+      }
+    } finally {
+      if (serial === this.agentIncarnationSerial) {
+        this.agentIncarnationLoading = false;
+        if (!this.destroyed && !this.agentsPanel.hidden) this.renderAgentsSection();
+      }
+    }
+  }
+
+  private jumpToLineageHandle(targetHandle: string): void {
+    this.pendingLineageFocusHandle = targetHandle;
+    this.agentViewMode = "lineage";
+    writeAgentViewPref("lineage");
+    this.syncAgentUrlHash();
+    const targetLoaded = this.agentLineageLoaded && this.agentLineageRecords.some((r) => r.handle === targetHandle);
+    if (!targetLoaded) {
+      void this.refreshAgentLineage(true);
+    }
+    this.renderAgentsSection();
+  }
+
+  private resolveRecordWorkspacePlacement(
+    entry: UnifiedAgentEntry,
+    currentWs: AgentGroupCurrentWorkspace | undefined,
+    workspaceById: ReadonlyMap<string, WorkspaceRecord>,
+  ): Readonly<{
+    groupKey: string;
+    workspaceKey: string;
+    kind: "current" | "saved" | "none";
+    workspaceId?: string;
+    label: string;
+    scratch: boolean;
+    deletedWorkspaceName?: string;
+  }> {
+    const lw = entry.record?.lastWorkspace;
+    if (lw) {
+      if (lw.deleted) {
+        return Object.freeze({
+          groupKey: UNASSIGNED_AGENT_GROUP_KEY,
+          workspaceKey: UNASSIGNED_AGENT_GROUP_KEY,
+          kind: "none" as const,
+          label: UNASSIGNED_AGENT_GROUP_LABEL,
+          scratch: false,
+          deletedWorkspaceName: lw.name,
+        });
+      }
+      if (currentWs && !currentWs.scratch && currentWs.id === lw.id) {
+        return Object.freeze({
+          groupKey: `current:${lw.id}`,
+          workspaceKey: lw.id,
+          kind: "current" as const,
+          workspaceId: lw.id,
+          label: currentWs.name,
+          scratch: false,
+        });
+      }
+      const saved = workspaceById.get(lw.id);
+      if (saved) {
+        return Object.freeze({
+          groupKey: `saved:${lw.id}`,
+          workspaceKey: lw.id,
+          kind: "saved" as const,
+          workspaceId: lw.id,
+          label: saved.name,
+          scratch: false,
+        });
+      }
+      return Object.freeze({
+        groupKey: UNASSIGNED_AGENT_GROUP_KEY,
+        workspaceKey: UNASSIGNED_AGENT_GROUP_KEY,
+        kind: "none" as const,
+        label: UNASSIGNED_AGENT_GROUP_LABEL,
+        scratch: false,
+        deletedWorkspaceName: lw.name,
+      });
+    }
+    const fallbackRef = entry.record?.currentWorkspaces[0] ?? entry.record?.workspaces[0];
+    if (fallbackRef) {
+      if (currentWs && !currentWs.scratch && currentWs.id === fallbackRef.id) {
+        return Object.freeze({
+          groupKey: `current:${fallbackRef.id}`,
+          workspaceKey: fallbackRef.id,
+          kind: "current" as const,
+          workspaceId: fallbackRef.id,
+          label: currentWs.name,
+          scratch: false,
+        });
+      }
+      const saved = workspaceById.get(fallbackRef.id);
+      if (saved) {
+        return Object.freeze({
+          groupKey: `saved:${fallbackRef.id}`,
+          workspaceKey: fallbackRef.id,
+          kind: "saved" as const,
+          workspaceId: fallbackRef.id,
+          label: saved.name,
+          scratch: false,
+        });
+      }
+    }
+    return Object.freeze({
+      groupKey: UNASSIGNED_AGENT_GROUP_KEY,
+      workspaceKey: UNASSIGNED_AGENT_GROUP_KEY,
+      kind: "none" as const,
+      label: UNASSIGNED_AGENT_GROUP_LABEL,
+      scratch: false,
+    });
   }
 
   private async loadMorePastAgents(): Promise<void> {
@@ -5196,14 +5472,14 @@ export class Dashboard {
         this.agentRegistryLoadingMore = true;
         const loadSerial = ++this.agentLoadMoreSerial;
         const cursor = this.agentFilteredNextCursor.get(filterKey);
-        const wsParam = this.agentWorkspaceFilterId === UNASSIGNED_AGENT_GROUP_KEY
-          ? "__unassigned__"
-          : this.agentWorkspaceFilterId;
+        const isUnassignedWs = this.agentWorkspaceFilterId === UNASSIGNED_AGENT_GROUP_KEY;
+        const wsParam = !isUnassignedWs ? this.agentWorkspaceFilterId : "";
         try {
           const resp = await fetchAgentSessions({
             status: "past",
             limit: 50,
             ...(queryTrimmed ? { q: queryTrimmed } : {}),
+            ...(isUnassignedWs ? { lastWorkspace: UNASSIGNED_AGENT_GROUP_KEY } : {}),
             ...(wsParam ? { workspace: wsParam } : {}),
             ...(this.agentTerminalFilter ? { terminal: this.agentTerminalFilter } : {}),
             ...(cursor ? { cursor } : {}),
@@ -5426,16 +5702,25 @@ export class Dashboard {
       else iconSlot.replaceChildren(element("span", "agent-ref-btn__bang", "!"));
     }
     if (labelSpan) {
-      assignText(labelSpan, ok === "ok" ? "Copied" : ok === "degraded" ? "Handle copied" : "Failed");
       if (btn.dataset.refAction === "insert") {
         assignText(labelSpan, ok === "ok" ? "Inserted" : ok === "degraded" ? "Handle inserted" : "Failed");
+      } else if (btn.dataset.refAction === "fork") {
+        assignText(labelSpan, ok === "err" ? "Failed" : "Copied");
+      } else {
+        assignText(labelSpan, ok === "ok" ? "Copied" : ok === "degraded" ? "Handle copied" : "Failed");
       }
     }
     this.announceTransientStatus(message);
     this.agentRefTimers.set(btn, setTimeout(() => {
       delete btn.dataset.feedback;
       if (iconSlot) {
-        iconSlot.replaceChildren(btn.dataset.refAction === "insert" ? insertIcon() : copyIcon());
+        iconSlot.replaceChildren(
+          btn.dataset.refAction === "insert"
+            ? insertIcon()
+            : btn.dataset.refAction === "fork"
+              ? forkIcon()
+              : copyIcon(),
+        );
       }
       if (labelSpan && btn.dataset.origLabel) assignText(labelSpan, btn.dataset.origLabel);
       this.agentRefTimers.delete(btn);
@@ -5521,9 +5806,19 @@ export class Dashboard {
       && (this.agentSearchQuery.trim() !== "" || this.agentWorkspaceFilterId !== "" || this.agentTerminalFilter !== "");
     const seenPastHandles = new Set<string>();
     const combinedRecords: AgentRegistryRecord[] = Array.from(this.agentRegistryRecords.values());
+    for (const rec of this.agentGroupPastRecords.values()) {
+      if (!this.agentRegistryRecords.has(rec.handle)) combinedRecords.push(rec);
+    }
+    if (this.agentTerminalIncarnationFilter && this.agentIncarnationLoadedScope === this.agentTerminalIncarnationFilter.draftScope) {
+      for (const rec of this.agentIncarnationRecords.values()) {
+        if (!this.agentRegistryRecords.has(rec.handle) && !this.agentGroupPastRecords.has(rec.handle)) {
+          combinedRecords.push(rec);
+        }
+      }
+    }
     if (includeFilteredExtras) {
       for (const rec of this.agentFilteredPastRecords.values()) {
-        if (!this.agentRegistryRecords.has(rec.handle)) combinedRecords.push(rec);
+        if (!this.agentRegistryRecords.has(rec.handle) && !this.agentGroupPastRecords.has(rec.handle)) combinedRecords.push(rec);
       }
     }
     for (const rawRec of combinedRecords) {
@@ -5581,6 +5876,15 @@ export class Dashboard {
 
   private agentEntryMatchesFilters(entry: UnifiedAgentEntry, queryLower: string, includeSubagents: boolean): boolean {
     if (!includeSubagents && isSubagentRole(entry.role)) return false;
+    if (this.agentTerminalIncarnationFilter) {
+      const targetScope = this.agentTerminalIncarnationFilter.draftScope;
+      if (entry.status === "live") {
+        if (entry.liveSession?.draftScope !== targetScope) return false;
+      } else {
+        const hitScope = entry.record?.terminals.some((t) => t.draftScope === targetScope) ?? false;
+        if (!hitScope) return false;
+      }
+    }
     if (this.agentTerminalFilter) {
       const hitHistory = entry.record?.terminals.some((t) => `${t.realm}/${t.server}/${t.name}` === this.agentTerminalFilter) ?? false;
       if (entry.status === "live") {
@@ -5593,10 +5897,17 @@ export class Dashboard {
       if (entry.status === "live" && entry.liveSession) {
         if (!this.sessionInWorkspace(entry.liveSession, this.agentWorkspaceFilterId)) return false;
       } else if (entry.record) {
+        const lw = entry.record.lastWorkspace;
+        const liveWsIds = new Set(this.workspaceRecords.map((r) => r.workspaceId));
         if (this.agentWorkspaceFilterId === UNASSIGNED_AGENT_GROUP_KEY) {
-          if (entry.record.workspaces.length > 0 || entry.record.currentWorkspaces.length > 0) return false;
+          if (lw) {
+            if (!lw.deleted && liveWsIds.has(lw.id)) return false;
+          } else if (entry.record.workspaces.length > 0 || entry.record.currentWorkspaces.length > 0) {
+            return false;
+          }
         } else {
-          const hit = entry.record.workspaces.some((w) => w.id === this.agentWorkspaceFilterId)
+          const hit = (lw !== undefined && !lw.deleted && lw.id === this.agentWorkspaceFilterId)
+            || entry.record.workspaces.some((w) => w.id === this.agentWorkspaceFilterId)
             || entry.record.currentWorkspaces.some((w) => w.id === this.agentWorkspaceFilterId);
           if (!hit) return false;
         }
@@ -5624,6 +5935,7 @@ export class Dashboard {
         for (const t of entry.record.terminals) haystacks.push(t.name, t.server, t.realm, ...(t.alias ? [t.alias] : []));
         for (const w of entry.record.workspaces) haystacks.push(w.name);
         for (const w of entry.record.currentWorkspaces) haystacks.push(w.name);
+        if (entry.record.lastWorkspace) haystacks.push(entry.record.lastWorkspace.name);
       }
       if (!haystacks.some((h) => h.toLowerCase().includes(queryLower))) return false;
     }
@@ -5635,7 +5947,20 @@ export class Dashboard {
     const nowMs = Date.now();
     const { live: allLive, unverified: allUnverified, past: allPast, totalLiveSubagents, totalPast } = this.buildAgentEntries(nowMs);
 
+    // Precompute exact earlier-ended agent counts per live terminal incarnation
+    // (matched strictly by draftScope, never mutable tmux session name).
+    const earlierCountByDraftScope = new Map<string, number>();
+    for (const entry of [...allUnverified, ...allPast]) {
+      const seenScopesForRec = new Set<string>();
+      for (const term of entry.record?.terminals ?? []) {
+        if (!term.draftScope || seenScopesForRec.has(term.draftScope)) continue;
+        seenScopesForRec.add(term.draftScope);
+        earlierCountByDraftScope.set(term.draftScope, (earlierCountByDraftScope.get(term.draftScope) ?? 0) + 1);
+      }
+    }
+
     // Handle deep-link target auto-adjustment so the requested agent becomes visible & expanded.
+    let deepLinkPastWorkspaceKey: string | undefined;
     if (this.pendingAgentFocusHandle) {
       const targetHandle = this.pendingAgentFocusHandle;
       const inLive = allLive.find((e) => e.handle === targetHandle);
@@ -5648,8 +5973,49 @@ export class Dashboard {
         if (isSubagentRole(targetEntry.role) && !(this.agentIncludeSubagents ?? this.agentPrefs.showSubagents)) {
           this.agentIncludeSubagents = true;
         }
-        if (inPastIdx >= 0 && inPastIdx >= this.agentPastPageLimit) {
-          this.agentPastPageLimit = Math.ceil((inPastIdx + 1) / AGENT_PAST_PAGE_STEP) * AGENT_PAST_PAGE_STEP;
+        if (inPastIdx >= 0) {
+          const wsByIdTmp = new Map(this.workspaceRecords.map((r) => [r.workspaceId, r]));
+          const activeIdTmp = this.host.kind === "overlay" ? this.host.activeWorkspaceId() : undefined;
+          const activeNameTmp = this.host.kind === "overlay" ? (this.host.activeWorkspaceName() ?? "Current workspace") : undefined;
+          const liveScopesTmp = this.host.kind === "overlay" ? this.host.activeSessionScopes() : undefined;
+          const curWsTmp: AgentGroupCurrentWorkspace | undefined = this.host.kind === "overlay" && liveScopesTmp && liveScopesTmp.size > 0
+            ? Object.freeze({ id: activeIdTmp ?? "scratch", name: activeNameTmp ?? "Current workspace", scratch: !activeIdTmp, liveScopes: liveScopesTmp })
+            : undefined;
+          const placement = this.resolveRecordWorkspacePlacement(targetEntry, curWsTmp, wsByIdTmp);
+          deepLinkPastWorkspaceKey = placement.workspaceKey;
+          this.expandedAgentPastDrawers.add(placement.workspaceKey);
+          this.expandedPastOnlyGroups.add(placement.groupKey);
+          this.deepLinkedAgentGroups.add(placement.groupKey);
+          this.collapsedGroups.delete(`agents:${placement.groupKey}`);
+          // Use within-group index (not global index) so deep-linking does not
+          // artificially inflate pagination limit beyond the group's own count.
+          let withinGroupIdx = 0;
+          for (let i = 0; i < inPastIdx; i += 1) {
+            const peer = allPast[i]!;
+            if (this.resolveRecordWorkspacePlacement(peer, curWsTmp, wsByIdTmp).workspaceKey === placement.workspaceKey) {
+              withinGroupIdx += 1;
+            }
+          }
+          const curLim = this.agentPastLimitByGroup.get(placement.workspaceKey) ?? AGENT_PAST_PAGE_STEP;
+          if (withinGroupIdx >= curLim) {
+            this.agentPastLimitByGroup.set(
+              placement.workspaceKey,
+              Math.ceil((withinGroupIdx + 1) / AGENT_PAST_PAGE_STEP) * AGENT_PAST_PAGE_STEP,
+            );
+          }
+        } else if (targetEntry.status === "live" && targetEntry.liveSession) {
+          const activeIdTmp = this.host.kind === "overlay" ? this.host.activeWorkspaceId() : undefined;
+          const liveScopesTmp = this.host.kind === "overlay" ? this.host.activeSessionScopes() : undefined;
+          if (liveScopesTmp?.has(targetEntry.liveSession.draftScope)) {
+            const gk = `current:${activeIdTmp ?? "scratch"}`;
+            this.deepLinkedAgentGroups.add(gk);
+            this.collapsedGroups.delete(`agents:${gk}`);
+          } else {
+            const wsIds = buildSavedWorkspaceIdsIndex(this.workspaceRecords)(targetEntry.liveSession);
+            const gk = wsIds[0] ? `saved:${wsIds[0]}` : UNASSIGNED_AGENT_GROUP_KEY;
+            this.deepLinkedAgentGroups.add(gk);
+            this.collapsedGroups.delete(`agents:${gk}`);
+          }
         }
       }
     }
@@ -5676,7 +6042,11 @@ export class Dashboard {
       btn.setAttribute("aria-pressed", String(mode === this.agentStatusFilter));
     }
 
-    if (this.agentTerminalFilter) {
+    if (this.agentTerminalIncarnationFilter) {
+      assignText(this.agentTerminalChipLabel, `Terminal: ${this.agentTerminalIncarnationFilter.label}`);
+      this.agentTerminalChip.title = `Timeline for terminal ${this.agentTerminalIncarnationFilter.label}`;
+      this.agentTerminalChip.hidden = false;
+    } else if (this.agentTerminalFilter) {
       const shortName = this.agentTerminalFilter.split("/").pop() || this.agentTerminalFilter;
       assignText(this.agentTerminalChipLabel, `Terminal: ${shortName}`);
       this.agentTerminalChip.title = this.agentTerminalFilter;
@@ -5687,7 +6057,10 @@ export class Dashboard {
 
     const queryTrimmed = this.agentSearchQuery.trim();
     const queryLower = queryTrimmed.toLowerCase();
-    const hasFilter = queryLower !== "" || this.agentWorkspaceFilterId !== "" || this.agentTerminalFilter !== "";
+    const hasFilter = queryLower !== ""
+      || this.agentWorkspaceFilterId !== ""
+      || this.agentTerminalFilter !== ""
+      || this.agentTerminalIncarnationFilter !== undefined;
 
     if (this.agentViewMode === "lineage") {
       this.renderAgentLineageSection(allLive, [...allUnverified, ...allPast], includeSubagents, queryLower, hasFilter, nowMs);
@@ -5735,23 +6108,43 @@ export class Dashboard {
     const activeGroupCollapse = activeBefore?.classList.contains("agent-group__collapse")
       ? activeBefore.closest<HTMLElement>(".agent-group")?.dataset.groupKey
       : undefined;
-    const activeWasLoadMore = Boolean(activeBefore?.classList.contains("agent-past-more"));
+    const activeDrawerToggleKey = activeBefore?.classList.contains("agent-past-drawer__toggle")
+      ? activeBefore.dataset.workspaceKey
+      : undefined;
+    const activeLoadMoreKey = activeBefore?.classList.contains("agent-past-more")
+      ? (activeBefore.dataset.workspaceKey ?? "__flat__")
+      : undefined;
 
     const sections: HTMLElement[] = [];
     if (this.agentRegistryError && this.agentStatusFilter !== "live") {
       sections.push(element("p", "failure", this.agentRegistryError));
     }
 
-    // Live workspace groups.
-    const activeGroupKeys = new Set<string>();
-    if (matchedLive.length > 0) {
-      const groupable = matchedLive
-        .filter((e): e is UnifiedAgentEntry & { liveSession: DashboardSession } => e.liveSession !== undefined)
-        .map((e) => ({
-          session: e.liveSession,
-          tone: (e.tone === "ended" ? "unknown" : e.tone) as ReturnType<typeof presentAgentState>["tone"],
-          entry: e,
-        }));
+    // Flat newest-first terminal timeline when filtering by a specific live
+    // terminal incarnation ("N earlier" chip) — avoids workspace wrapper nesting.
+    if (this.agentTerminalIncarnationFilter) {
+      const timelineEntries = [...matchedLive, ...matchedUnverified, ...matchedPast].sort((a, b) => {
+        if ((a.status === "live") !== (b.status === "live")) return a.status === "live" ? -1 : 1;
+        const ta = a.endedAt ?? a.lastActiveAt ?? 0;
+        const tb = b.endedAt ?? b.lastActiveAt ?? 0;
+        return tb - ta;
+      });
+      if (timelineEntries.length > 0) {
+        const timelineSec = element("section", "agent-timeline");
+        timelineSec.setAttribute("aria-label", `Agents in ${this.agentTerminalIncarnationFilter.label}`);
+        const list = element("div", "agent-group__list");
+        for (const entry of timelineEntries) {
+          const delName = entry.record?.lastWorkspace?.deleted ? entry.record.lastWorkspace.name : undefined;
+          list.append(this.createAgentCardElement(entry, [], nowMs, delName ? { deletedWorkspaceName: delName } : undefined));
+        }
+        timelineSec.append(list);
+        sections.push(timelineSec);
+      }
+      this.agentGroupNodes.clear();
+    } else {
+      // Unified workspace-grouped rendering across Live, Past, and All modes.
+      const workspaceById = new Map(this.workspaceRecords.map((r) => [r.workspaceId, r]));
+      const workspaceOrderById = new Map(this.workspaceRecords.map((r, idx) => [r.workspaceId, idx]));
       const activeId = this.host.kind === "overlay" ? this.host.activeWorkspaceId() : undefined;
       const activeName = this.host.kind === "overlay" ? (this.host.activeWorkspaceName() ?? "Current workspace") : undefined;
       const liveScopes = this.host.kind === "overlay" ? this.host.activeSessionScopes() : undefined;
@@ -5770,27 +6163,197 @@ export class Dashboard {
         const prioritized = savedSpecs.find((s) => s.id === this.agentWorkspaceFilterId);
         if (prioritized) savedSpecs = [prioritized, ...savedSpecs.filter((s) => s.id !== this.agentWorkspaceFilterId)];
       }
-      const groups = groupAgentsByWorkspace(groupable, {
-        current: currentWs,
-        saved: savedSpecs,
-        savedIdsForSession: buildSavedWorkspaceIdsIndex(this.workspaceRecords),
+
+      type WorkspaceAgentBucket = {
+        groupKey: string;
+        workspaceKey: string;
+        kind: "current" | "saved" | "none";
+        workspaceId?: string;
+        label: string;
+        scratch: boolean;
+        orderRank: number;
+        liveItems: Array<Readonly<{ entry: UnifiedAgentEntry; extraWorkspaces: readonly string[] }>>;
+        unverifiedItems: Array<Readonly<{ entry: UnifiedAgentEntry; deletedWorkspaceName?: string }>>;
+        pastItems: Array<Readonly<{ entry: UnifiedAgentEntry; deletedWorkspaceName?: string }>>;
+        latestPastEndedAt: number;
+        serverPastCount: number;
+      };
+      const buckets = new Map<string, WorkspaceAgentBucket>();
+      const ensureBucket = (spec: Readonly<{
+        groupKey: string;
+        workspaceKey: string;
+        kind: "current" | "saved" | "none";
+        workspaceId?: string;
+        label: string;
+        scratch: boolean;
+      }>): WorkspaceAgentBucket => {
+        let bucket = buckets.get(spec.groupKey);
+        if (!bucket) {
+          const orderRank = spec.kind === "current"
+            ? -1
+            : spec.kind === "saved" && spec.workspaceId
+              ? (workspaceOrderById.get(spec.workspaceId) ?? 10_000)
+              : 100_000;
+          bucket = {
+            groupKey: spec.groupKey,
+            workspaceKey: spec.workspaceKey,
+            kind: spec.kind,
+            ...(spec.workspaceId ? { workspaceId: spec.workspaceId } : {}),
+            label: spec.label,
+            scratch: spec.scratch,
+            orderRank,
+            liveItems: [],
+            unverifiedItems: [],
+            pastItems: [],
+            latestPastEndedAt: 0,
+            serverPastCount: 0,
+          };
+          buckets.set(spec.groupKey, bucket);
+        }
+        return bucket;
+      };
+
+      if (matchedLive.length > 0) {
+        const groupable = matchedLive
+          .filter((e): e is UnifiedAgentEntry & { liveSession: DashboardSession } => e.liveSession !== undefined)
+          .map((e) => ({
+            session: e.liveSession,
+            tone: (e.tone === "ended" ? "unknown" : e.tone) as ReturnType<typeof presentAgentState>["tone"],
+            entry: e,
+          }));
+        const liveGroups = groupAgentsByWorkspace(groupable, {
+          current: currentWs,
+          saved: savedSpecs,
+          savedIdsForSession: buildSavedWorkspaceIdsIndex(this.workspaceRecords),
+        });
+        for (const group of liveGroups) {
+          const workspaceKey = group.workspaceId ?? UNASSIGNED_AGENT_GROUP_KEY;
+          const bucket = ensureBucket({
+            groupKey: group.key,
+            workspaceKey,
+            kind: group.kind,
+            ...(group.workspaceId ? { workspaceId: group.workspaceId } : {}),
+            label: group.label,
+            scratch: group.scratch,
+          });
+          for (const item of group.items) {
+            bucket.liveItems.push(Object.freeze({
+              entry: item.entry,
+              extraWorkspaces: group.extraWorkspaces.get(item.session.draftScope) ?? [],
+            }));
+          }
+        }
+      }
+
+      for (const entry of matchedUnverified) {
+        const p = this.resolveRecordWorkspacePlacement(entry, currentWs, workspaceById);
+        const bucket = ensureBucket(p);
+        bucket.unverifiedItems.push(Object.freeze({
+          entry,
+          ...(p.deletedWorkspaceName ? { deletedWorkspaceName: p.deletedWorkspaceName } : {}),
+        }));
+      }
+
+      for (const entry of matchedPast) {
+        const p = this.resolveRecordWorkspacePlacement(entry, currentWs, workspaceById);
+        const bucket = ensureBucket(p);
+        bucket.pastItems.push(Object.freeze({
+          entry,
+          ...(p.deletedWorkspaceName ? { deletedWorkspaceName: p.deletedWorkspaceName } : {}),
+        }));
+        const ts = entry.endedAt ?? entry.lastActiveAt ?? 0;
+        if (ts > bucket.latestPastEndedAt) bucket.latestPastEndedAt = ts;
+      }
+
+      // Include server-known workspace past counts so workspaces whose past
+      // sessions sit beyond page 1 still surface accurately in All & Past modes.
+      const pastByWsCounts = !hasFilter && this.agentStatusFilter !== "live"
+        ? this.agentRegistryCounts.pastByWorkspace
+        : undefined;
+      if (pastByWsCounts) {
+        for (const [wsKey, rawCount] of Object.entries(pastByWsCounts)) {
+          if (rawCount <= 0) continue;
+          if (wsKey === UNASSIGNED_AGENT_GROUP_KEY) {
+            const b = ensureBucket({
+              groupKey: UNASSIGNED_AGENT_GROUP_KEY,
+              workspaceKey: UNASSIGNED_AGENT_GROUP_KEY,
+              kind: "none",
+              label: UNASSIGNED_AGENT_GROUP_LABEL,
+              scratch: false,
+            });
+            b.serverPastCount = Math.max(b.serverPastCount, rawCount);
+          } else if (currentWs && !currentWs.scratch && currentWs.id === wsKey) {
+            const b = ensureBucket({
+              groupKey: `current:${wsKey}`,
+              workspaceKey: wsKey,
+              kind: "current",
+              workspaceId: wsKey,
+              label: currentWs.name,
+              scratch: false,
+            });
+            b.serverPastCount = Math.max(b.serverPastCount, rawCount);
+          } else if (workspaceById.has(wsKey)) {
+            const wsRec = workspaceById.get(wsKey)!;
+            const b = ensureBucket({
+              groupKey: `saved:${wsKey}`,
+              workspaceKey: wsKey,
+              kind: "saved",
+              workspaceId: wsKey,
+              label: wsRec.name,
+              scratch: false,
+            });
+            b.serverPastCount = Math.max(b.serverPastCount, rawCount);
+          } else {
+            // Deleted workspace whose server past count hasn't been bucketed under __none__ yet.
+            const b = ensureBucket({
+              groupKey: UNASSIGNED_AGENT_GROUP_KEY,
+              workspaceKey: UNASSIGNED_AGENT_GROUP_KEY,
+              kind: "none",
+              label: UNASSIGNED_AGENT_GROUP_LABEL,
+              scratch: false,
+            });
+            b.serverPastCount += rawCount;
+          }
+        }
+      }
+
+      const orderedBuckets = Array.from(buckets.values()).filter((b) => {
+        const activeCount = b.liveItems.length + b.unverifiedItems.length;
+        const pastTotal = Math.max(b.pastItems.length, b.serverPastCount);
+        if (this.agentStatusFilter === "live") return activeCount > 0;
+        if (this.agentStatusFilter === "past") return pastTotal > 0;
+        return activeCount > 0 || pastTotal > 0;
       });
-      for (const group of groups) {
-        activeGroupKeys.add(group.key);
-        let gv = this.agentGroupNodes.get(group.key);
+      orderedBuckets.sort((a, b) => {
+        const aHasActive = a.liveItems.length + a.unverifiedItems.length > 0;
+        const bHasActive = b.liveItems.length + b.unverifiedItems.length > 0;
+        if (aHasActive !== bHasActive) return aHasActive ? -1 : 1;
+        if (aHasActive && bHasActive) {
+          return a.orderRank - b.orderRank || a.label.localeCompare(b.label);
+        }
+        // Past-only groups: keep deterministic workspace strip order (with
+        // "Not in a workspace" last) so expanding an unloaded group never
+        // causes groups to jump around under the operator's pointer.
+        if ((a.kind === "none") !== (b.kind === "none")) return a.kind === "none" ? 1 : -1;
+        return a.orderRank - b.orderRank || a.label.localeCompare(b.label);
+      });
+
+      const activeGroupKeys = new Set<string>();
+      for (const bucket of orderedBuckets) {
+        activeGroupKeys.add(bucket.groupKey);
+        const activeCount = bucket.liveItems.length + bucket.unverifiedItems.length;
+        const pastTotal = this.agentStatusFilter === "live"
+          ? 0
+          : Math.max(bucket.pastItems.length, hasFilter ? 0 : bucket.serverPastCount);
+        const isPastOnly = activeCount === 0 && pastTotal > 0;
+
+        let gv = this.agentGroupNodes.get(bucket.groupKey);
         if (!gv) {
           const section = element("section", "realm-card agent-group");
-          section.dataset.groupKey = group.key;
+          section.dataset.groupKey = bucket.groupKey;
           const head = element("div", "agent-group__head");
           const toggle = element("button", "server-collapse agent-group__collapse");
           toggle.type = "button";
-          const collapseKey = `agents:${group.key}`;
-          toggle.addEventListener("click", () => {
-            if (this.collapsedGroups.has(collapseKey)) this.collapsedGroups.delete(collapseKey);
-            else this.collapsedGroups.add(collapseKey);
-            writeCollapsedGroups(window.localStorage, this.collapsedGroups);
-            this.renderAgentsSection();
-          });
           const iconHost = element("span", "agent-group__icon");
           const titleEl = element("h3", "agent-group__name");
           const currentPill = element("span", "dashboard-pill dashboard-pill--accent", "Current");
@@ -5811,126 +6374,267 @@ export class Dashboard {
           const list = element("div", "agent-group__list");
           body.append(list);
           section.append(head, body);
-          gv = { el: section, toggle, iconHost, titleEl, currentPill, countPill, openLink, body, list, key: group.key };
-          this.agentGroupNodes.set(group.key, gv);
+          gv = { el: section, toggle, iconHost, titleEl, currentPill, countPill, openLink, body, list, key: bucket.groupKey };
+          this.agentGroupNodes.set(bucket.groupKey, gv);
         }
-        gv.el.dataset.groupKind = group.kind;
-        const folderVariant = group.kind === "current" ? (group.scratch ? "scratch" : "open") : "closed";
+
+        const collapseKey = `agents:${bucket.groupKey}`;
+        const defaultCollapsedPastOnly = this.agentStatusFilter === "all" && isPastOnly;
+        const hasDeepLinkInBucket = Boolean(
+          this.pendingAgentFocusHandle && (
+            bucket.liveItems.some((i) => i.entry.handle === this.pendingAgentFocusHandle)
+            || bucket.unverifiedItems.some((i) => i.entry.handle === this.pendingAgentFocusHandle)
+            || bucket.pastItems.some((i) => i.entry.handle === this.pendingAgentFocusHandle)
+          ),
+        );
+        const collapsed = defaultCollapsedPastOnly
+          ? (!hasFilter && !hasDeepLinkInBucket && !this.expandedPastOnlyGroups.has(bucket.groupKey))
+          : effectiveCollapse(
+            this.collapsedGroups.has(collapseKey) && !this.deepLinkedAgentGroups.has(bucket.groupKey),
+            queryLower !== "" || hasDeepLinkInBucket,
+          );
+
+        gv.toggle.onclick = () => {
+          if (defaultCollapsedPastOnly) {
+            if (this.expandedPastOnlyGroups.has(bucket.groupKey)) {
+              this.expandedPastOnlyGroups.delete(bucket.groupKey);
+            } else {
+              this.expandedPastOnlyGroups.add(bucket.groupKey);
+              if (bucket.pastItems.length === 0 && bucket.serverPastCount > 0 && !this.agentGroupPastExhausted.has(bucket.workspaceKey)) {
+                void this.loadPastForWorkspaceGroup(bucket.workspaceKey, false);
+              }
+            }
+          } else {
+            this.deepLinkedAgentGroups.delete(bucket.groupKey);
+            if (this.collapsedGroups.has(collapseKey)) this.collapsedGroups.delete(collapseKey);
+            else this.collapsedGroups.add(collapseKey);
+            writeCollapsedGroups(window.localStorage, this.collapsedGroups);
+          }
+          this.renderAgentsSection();
+        };
+
+        gv.el.dataset.groupKind = bucket.kind;
+        gv.el.dataset.pastOnly = isPastOnly ? "true" : "false";
+        const folderVariant = bucket.kind === "current" ? (bucket.scratch ? "scratch" : "open") : "closed";
         if (gv.iconHost.dataset.variant !== folderVariant) {
           gv.iconHost.dataset.variant = folderVariant;
           gv.iconHost.replaceChildren(workspaceFolderIcon(folderVariant, "agent-group__folder-icon"));
         }
-        assignText(gv.titleEl, group.label);
-        gv.titleEl.title = group.label;
-        gv.currentPill.hidden = group.kind !== "current";
-        assignText(gv.countPill, String(group.items.length));
-        const showOpenLink = this.host.kind === "page" && group.kind === "saved" && group.workspaceId !== undefined;
+        assignText(gv.titleEl, bucket.label);
+        gv.titleEl.title = bucket.label;
+        gv.currentPill.hidden = bucket.kind !== "current";
+        assignText(
+          gv.countPill,
+          isPastOnly && this.agentStatusFilter === "all"
+            ? `${pastTotal} past`
+            : String(this.agentStatusFilter === "past" ? pastTotal : activeCount),
+        );
+        const showOpenLink = this.host.kind === "page" && bucket.kind === "saved" && bucket.workspaceId !== undefined;
         gv.openLink.hidden = !showOpenLink;
-        if (showOpenLink && group.workspaceId) {
-          gv.openLink.href = workspaceURL(window.location.href, group.label);
-          gv.openLink.dataset.workspaceId = group.workspaceId;
-          gv.openLink.setAttribute("aria-label", `Open workspace ${group.label}`);
-          gv.openLink.title = `Open workspace ${group.label}`;
+        if (showOpenLink && bucket.workspaceId) {
+          gv.openLink.href = workspaceURL(window.location.href, bucket.label);
+          gv.openLink.dataset.workspaceId = bucket.workspaceId;
+          gv.openLink.setAttribute("aria-label", `Open workspace ${bucket.label}`);
+          gv.openLink.title = `Open workspace ${bucket.label}`;
         }
-        const cards = group.items.map((item) => this.createAgentCardElement(item.entry, group.extraWorkspaces.get(item.session.draftScope) ?? [], nowMs));
-        gv.list.replaceChildren(...cards);
-        const collapseKey = `agents:${group.key}`;
-        const collapsed = effectiveCollapse(this.collapsedGroups.has(collapseKey), queryLower !== "" || Boolean(this.pendingAgentFocusHandle));
+
+        const groupLimit = this.agentPastLimitByGroup.get(bucket.workspaceKey) ?? AGENT_PAST_PAGE_STEP;
+        const buildPastMoreButton = (): HTMLButtonElement | undefined => {
+          const shownCount = Math.min(bucket.pastItems.length, groupLimit);
+          const hasHiddenLoaded = bucket.pastItems.length > shownCount;
+          const wsLoading = this.agentGroupPastLoading.has(bucket.workspaceKey);
+          const wsExhausted = this.agentGroupPastExhausted.has(bucket.workspaceKey);
+          const filterKey = hasFilter ? this.currentAgentFilterKey() : "";
+          const hasMoreServer = hasFilter
+            ? (Boolean(this.agentRegistryNextCursor) && !this.agentFilteredExhausted.has(filterKey))
+            : (!wsExhausted && (bucket.pastItems.length < bucket.serverPastCount || Boolean(this.agentRegistryNextCursor && bucket.pastItems.length >= groupLimit)));
+          if (!hasHiddenLoaded && !hasMoreServer) return undefined;
+          const moreBtn = element(
+            "button",
+            "agent-past-more",
+            wsLoading || this.agentRegistryLoadingMore
+              ? "Loading\u2026"
+              : hasFilter && !hasHiddenLoaded
+                ? "Search older history"
+                : "Show 10 more",
+          );
+          moreBtn.type = "button";
+          moreBtn.dataset.workspaceKey = bucket.workspaceKey;
+          // Use aria-disabled (never native disabled) while loading so keyboard
+          // focus stays anchored on the button until the new rows arrive.
+          if (wsLoading || this.agentRegistryLoadingMore) {
+            moreBtn.setAttribute("aria-disabled", "true");
+            moreBtn.dataset.busy = "true";
+          }
+          moreBtn.addEventListener("click", () => {
+            if (this.agentGroupPastLoading.has(bucket.workspaceKey) || this.agentRegistryLoadingMore) return;
+            if (hasFilter) {
+              this.pendingPastFocusTarget = Object.freeze({ workspaceKey: bucket.workspaceKey, previousShownCount: shownCount });
+              this.agentPastLimitByGroup.set(bucket.workspaceKey, groupLimit + AGENT_PAST_PAGE_STEP);
+              void this.loadMorePastAgents();
+              return;
+            }
+            if (bucket.pastItems.length > shownCount || wsExhausted) {
+              this.pendingPastFocusTarget = Object.freeze({ workspaceKey: bucket.workspaceKey, previousShownCount: shownCount });
+              this.agentPastLimitByGroup.set(bucket.workspaceKey, groupLimit + AGENT_PAST_PAGE_STEP);
+              this.renderAgentsSection();
+              return;
+            }
+            void this.loadPastForWorkspaceGroup(bucket.workspaceKey, true, shownCount);
+          });
+          return moreBtn;
+        };
+
+        const appendEmptyPastExplanation = (targetList: HTMLElement): void => {
+          if (this.agentGroupPastLoading.has(bucket.workspaceKey)) {
+            targetList.append(element("p", "agent-past-drawer__loading", "Loading past agents\u2026"));
+            return;
+          }
+          const hiddenSubCountInGroup = !includeSubagents
+            ? allPast.filter((e) =>
+              isSubagentRole(e.role)
+              && this.resolveRecordWorkspacePlacement(e, currentWs, workspaceById).workspaceKey === bucket.workspaceKey
+              && this.agentEntryMatchesFilters(e, queryLower, true)).length
+            : 0;
+          if (hiddenSubCountInGroup > 0) {
+            const noteRow = element("div", "agent-past-drawer__empty");
+            noteRow.append(element("span", undefined, `${hiddenSubCountInGroup} hidden ${hiddenSubCountInGroup === 1 ? "sub-agent" : "sub-agents"}`));
+            const showBtn = element("button", "agent-past-drawer__show-subs", "Show sub-agents");
+            showBtn.type = "button";
+            showBtn.addEventListener("click", () => {
+              this.agentIncludeSubagents = true;
+              this.renderAgentsSection();
+            });
+            noteRow.append(showBtn);
+            targetList.append(noteRow);
+          } else if (!hasFilter && bucket.serverPastCount > 0 && !this.agentGroupPastExhausted.has(bucket.workspaceKey)) {
+            targetList.append(element("p", "agent-past-drawer__loading", "Past sessions not loaded yet \u2014 click Show 10 more to load."));
+          } else {
+            targetList.append(element("p", "agent-past-drawer__loading", "No visible past agents in this workspace (may be filtered by provider or sub-agent settings)."));
+          }
+        };
+
+        const bodyChildren: HTMLElement[] = [];
+        const cards: HTMLElement[] = [];
+        if (this.agentStatusFilter !== "past") {
+          for (const item of bucket.liveItems) {
+            const scope = item.entry.liveSession?.draftScope;
+            const earlierCount = scope ? (earlierCountByDraftScope.get(scope) ?? 0) : 0;
+            cards.push(this.createAgentCardElement(
+              item.entry,
+              item.extraWorkspaces,
+              nowMs,
+              earlierCount > 0 ? { earlierTerminalCount: earlierCount } : undefined,
+            ));
+          }
+          for (const item of bucket.unverifiedItems) {
+            cards.push(this.createAgentCardElement(
+              item.entry,
+              [],
+              nowMs,
+              item.deletedWorkspaceName ? { deletedWorkspaceName: item.deletedWorkspaceName } : undefined,
+            ));
+          }
+        }
+
+        if (this.agentStatusFilter === "past" || isPastOnly) {
+          const shownPast = bucket.pastItems.slice(0, groupLimit);
+          for (const item of shownPast) {
+            cards.push(this.createAgentCardElement(
+              item.entry,
+              [],
+              nowMs,
+              item.deletedWorkspaceName ? { deletedWorkspaceName: item.deletedWorkspaceName } : undefined,
+            ));
+          }
+          gv.list.replaceChildren(...cards);
+          if (shownPast.length === 0) {
+            appendEmptyPastExplanation(gv.list);
+          }
+          bodyChildren.push(gv.list);
+          const moreBtn = buildPastMoreButton();
+          if (moreBtn) bodyChildren.push(moreBtn);
+        } else {
+          gv.list.replaceChildren(...cards);
+          bodyChildren.push(gv.list);
+          // In All mode, workspaces with both live/unverified AND past sessions
+          // get a quiet collapsed-by-default inner drawer underneath live cards.
+          if (this.agentStatusFilter === "all" && pastTotal > 0) {
+            const drawerExpanded = hasFilter
+              ? !this.collapsedAgentPastDrawersDuringFilter.has(bucket.workspaceKey)
+              : (deepLinkPastWorkspaceKey === bucket.workspaceKey || this.expandedAgentPastDrawers.has(bucket.workspaceKey));
+            const drawer = element("div", "agent-past-drawer");
+            drawer.dataset.workspaceKey = bucket.workspaceKey;
+            const drawerToggle = element("button", "agent-past-drawer__toggle");
+            drawerToggle.type = "button";
+            drawerToggle.dataset.workspaceKey = bucket.workspaceKey;
+            drawerToggle.setAttribute("aria-expanded", String(drawerExpanded));
+            const lastEndedRel = bucket.latestPastEndedAt > 0 ? formatAgentTime(bucket.latestPastEndedAt, nowMs) : "";
+            const drawerText = lastEndedRel
+              ? `Past ${pastTotal} \u00b7 last ended ${lastEndedRel}`
+              : `Past ${pastTotal}`;
+            drawerToggle.append(
+              element("span", "agent-past-drawer__chev", drawerExpanded ? "\u25be" : "\u25b8"),
+              element("span", "agent-past-drawer__label", drawerText),
+            );
+            drawerToggle.addEventListener("click", () => {
+              if (hasFilter) {
+                if (this.collapsedAgentPastDrawersDuringFilter.has(bucket.workspaceKey)) {
+                  this.collapsedAgentPastDrawersDuringFilter.delete(bucket.workspaceKey);
+                } else {
+                  this.collapsedAgentPastDrawersDuringFilter.add(bucket.workspaceKey);
+                }
+              } else if (this.expandedAgentPastDrawers.has(bucket.workspaceKey)) {
+                this.expandedAgentPastDrawers.delete(bucket.workspaceKey);
+              } else {
+                this.expandedAgentPastDrawers.add(bucket.workspaceKey);
+                if (bucket.pastItems.length === 0 && bucket.serverPastCount > 0 && !this.agentGroupPastExhausted.has(bucket.workspaceKey)) {
+                  void this.loadPastForWorkspaceGroup(bucket.workspaceKey, false);
+                }
+              }
+              this.renderAgentsSection();
+            });
+            const drawerBody = element("div", "agent-past-drawer__body");
+            drawerBody.hidden = !drawerExpanded;
+            if (drawerExpanded) {
+              const drawerList = element("div", "agent-group__list");
+              const shownPast = bucket.pastItems.slice(0, groupLimit);
+              for (const item of shownPast) {
+                drawerList.append(this.createAgentCardElement(
+                  item.entry,
+                  [],
+                  nowMs,
+                  item.deletedWorkspaceName ? { deletedWorkspaceName: item.deletedWorkspaceName } : undefined,
+                ));
+              }
+              if (shownPast.length === 0) {
+                appendEmptyPastExplanation(drawerList);
+              }
+              drawerBody.append(drawerList);
+              const moreBtn = buildPastMoreButton();
+              if (moreBtn) drawerBody.append(moreBtn);
+            }
+            drawer.append(drawerToggle, drawerBody);
+            bodyChildren.push(drawer);
+          }
+        }
+
+        gv.body.replaceChildren(...bodyChildren);
         gv.body.hidden = collapsed;
         gv.toggle.setAttribute("aria-expanded", String(!collapsed));
-        gv.toggle.setAttribute("aria-label", `Toggle agents in ${group.label}`);
+        gv.toggle.setAttribute("aria-label", `Toggle agents in ${bucket.label}`);
         assignText(gv.toggle, collapsed ? "▸" : "▾");
         sections.push(gv.el);
       }
-    }
-    for (const key of Array.from(this.agentGroupNodes.keys())) {
-      if (!activeGroupKeys.has(key)) this.agentGroupNodes.delete(key);
-    }
 
-    // Unverified group (shown under Live and All so inconclusive inspection never hides active work).
-    if (matchedUnverified.length > 0) {
-      const unvSection = element("section", "realm-card agent-group agent-group--unverified");
-      unvSection.dataset.groupKey = "unverified";
-      const head = element("div", "agent-group__head");
-      const unvCollapseKey = "agents:unverified";
-      const unvCollapsed = effectiveCollapse(
-        this.collapsedGroups.has(unvCollapseKey),
-        queryLower !== "" || Boolean(this.pendingAgentFocusHandle),
-      );
-      const toggle = element("button", "server-collapse agent-group__collapse");
-      toggle.type = "button";
-      toggle.setAttribute("aria-expanded", String(!unvCollapsed));
-      toggle.setAttribute("aria-label", "Toggle unverified agents");
-      assignText(toggle, unvCollapsed ? "▸" : "▾");
-      toggle.addEventListener("click", () => {
-        if (this.collapsedGroups.has(unvCollapseKey)) this.collapsedGroups.delete(unvCollapseKey);
-        else this.collapsedGroups.add(unvCollapseKey);
-        writeCollapsedGroups(window.localStorage, this.collapsedGroups);
-        this.renderAgentsSection();
-      });
-      const titleEl = element("h3", "agent-group__name", "Unverified");
-      const headEnd = element("div", "agent-group__head-end");
-      headEnd.append(element("span", "dashboard-pill agent-group__count", String(matchedUnverified.length)));
-      head.append(toggle, titleEl, headEnd);
-      const body = element("div", "agent-group__body");
-      body.hidden = unvCollapsed;
-      const list = element("div", "agent-group__list");
-      list.replaceChildren(...matchedUnverified.map((entry) => this.createAgentCardElement(entry, [], nowMs)));
-      body.append(list);
-      unvSection.append(head, body);
-      sections.push(unvSection);
-    }
-
-    // Collapsible Past group matching live workspace group chrome.
-    if (matchedPast.length > 0) {
-      const pastSection = element("section", "realm-card agent-group agent-group--past");
-      pastSection.dataset.groupKey = "past";
-      const head = element("div", "agent-group__head");
-      const pastCollapseKey = "agents:past";
-      const pastCollapsed = effectiveCollapse(
-        this.collapsedGroups.has(pastCollapseKey),
-        queryLower !== "" || Boolean(this.pendingAgentFocusHandle),
-      );
-      const toggle = element("button", "server-collapse agent-group__collapse");
-      toggle.type = "button";
-      toggle.setAttribute("aria-expanded", String(!pastCollapsed));
-      toggle.setAttribute("aria-label", "Toggle past agents");
-      assignText(toggle, pastCollapsed ? "▸" : "▾");
-      toggle.addEventListener("click", () => {
-        if (this.collapsedGroups.has(pastCollapseKey)) this.collapsedGroups.delete(pastCollapseKey);
-        else this.collapsedGroups.add(pastCollapseKey);
-        writeCollapsedGroups(window.localStorage, this.collapsedGroups);
-        this.renderAgentsSection();
-      });
-      const titleEl = element("h3", "agent-group__name", "Past");
-      const headEnd = element("div", "agent-group__head-end");
-      const countPill = element("span", "dashboard-pill agent-group__count", String(hasFilter ? matchedPast.length : totalPast));
-      headEnd.append(countPill);
-      head.append(toggle, titleEl, headEnd);
-      const body = element("div", "agent-group__body");
-      body.hidden = pastCollapsed;
-      const list = element("div", "agent-group__list");
-      const shown = matchedPast.slice(0, this.agentPastPageLimit);
-      list.replaceChildren(...shown.map((entry) => this.createAgentCardElement(entry, [], nowMs)));
-      body.append(list);
-      const remainingLoaded = matchedPast.length - shown.length;
-      const filterKey = hasFilter ? this.currentAgentFilterKey() : "";
-      const hasMoreRemote = Boolean(this.agentRegistryNextCursor)
-        && (!hasFilter || !this.agentFilteredExhausted.has(filterKey));
-      if (remainingLoaded > 0 || hasMoreRemote) {
-        const moreBtn = element("button", "agent-past-more", hasFilter && remainingLoaded <= 0 ? "Search older history" : "Show 10 more");
-        moreBtn.type = "button";
-        moreBtn.disabled = this.agentRegistryLoadingMore;
-        moreBtn.addEventListener("click", () => void this.loadMorePastAgents());
-        body.append(moreBtn);
+      for (const key of Array.from(this.agentGroupNodes.keys())) {
+        if (!activeGroupKeys.has(key)) this.agentGroupNodes.delete(key);
       }
-      pastSection.append(head, body);
-      sections.push(pastSection);
     }
 
     // Empty states.
     const totalShown = matchedLive.length + matchedUnverified.length + matchedPast.length;
-    if (totalShown === 0) {
+    if (totalShown === 0 && sections.filter((s) => !s.classList.contains("failure")).length === 0) {
       const emptyP = element("p", "dashboard-empty__text");
       const children: HTMLElement[] = [emptyP];
       const hiddenSubCount = !includeSubagents
@@ -5940,7 +6644,9 @@ export class Dashboard {
             ? [...allLive, ...allUnverified].filter((e) => isSubagentRole(e.role) && this.agentEntryMatchesFilters(e, queryLower, true)).length
             : [...allLive, ...allUnverified, ...allPast].filter((e) => isSubagentRole(e.role) && this.agentEntryMatchesFilters(e, queryLower, true)).length)
         : 0;
-      if (hiddenSubCount > 0) {
+      if (this.agentTerminalIncarnationFilter && this.agentIncarnationLoading) {
+        assignText(emptyP, "Loading terminal agent history\u2026");
+      } else if (hiddenSubCount > 0) {
         assignText(emptyP, `Only sub-agents match (${hiddenSubCount} hidden).`);
         const showSubsBtn = element("button", undefined, `Show sub-agents (${hiddenSubCount})`);
         showSubsBtn.type = "button";
@@ -5953,7 +6659,7 @@ export class Dashboard {
       } else if (hasFilter) {
         assignText(emptyP, queryTrimmed ? `No agents match \u201c${queryTrimmed}\u201d.` : "No agents match this filter.");
         const filterKey = this.currentAgentFilterKey();
-        if (this.agentStatusFilter !== "live" && Boolean(this.agentRegistryNextCursor) && !this.agentFilteredExhausted.has(filterKey)) {
+        if (this.agentStatusFilter !== "live" && !this.agentTerminalIncarnationFilter && Boolean(this.agentRegistryNextCursor) && !this.agentFilteredExhausted.has(filterKey)) {
           const searchOlderBtn = element("button", "agent-past-more", "Search older history");
           searchOlderBtn.type = "button";
           searchOlderBtn.disabled = this.agentRegistryLoadingMore;
@@ -5968,6 +6674,9 @@ export class Dashboard {
           this.agentWorkspaceFilterId = "";
           this.agentWorkspaceFilterSelect.value = "";
           this.agentTerminalFilter = "";
+          this.agentTerminalIncarnationFilter = undefined;
+          this.agentIncarnationRecords.clear();
+          this.agentIncarnationLoadedScope = "";
           this.agentPastPageLimit = AGENT_PAST_PAGE_STEP;
           this.renderAgentsSection();
           this.agentSearchInput.focus({ preventScroll: true });
@@ -5999,8 +6708,24 @@ export class Dashboard {
 
     this.agentListContainer.replaceChildren(...sections);
 
-    // Fulfill deep-link focus/scroll once the target card is rendered.
-    if (this.pendingAgentFocusHandle) {
+    // Move keyboard focus onto the first newly appended past row once "Show 10 more" settles (P1-5).
+    if (this.pendingPastFocusTarget && !this.agentGroupPastLoading.has(this.pendingPastFocusTarget.workspaceKey) && !this.agentRegistryLoadingMore) {
+      const { workspaceKey, previousShownCount } = this.pendingPastFocusTarget;
+      this.pendingPastFocusTarget = undefined;
+      const drawerScope = this.agentListContainer.querySelector<HTMLElement>(
+        `.agent-past-drawer[data-workspace-key="${CSS.escape(workspaceKey)}"] .agent-past-drawer__body`,
+      );
+      const groupScope = drawerScope
+        ?? this.agentListContainer.querySelector<HTMLElement>(
+          `.agent-group[data-group-key="saved:${CSS.escape(workspaceKey)}"], .agent-group[data-group-key="current:${CSS.escape(workspaceKey)}"], .agent-group[data-group-key="${CSS.escape(workspaceKey)}"]`,
+        );
+      const pastCards = groupScope
+        ? groupScope.querySelectorAll<HTMLElement>('.agent-card[data-agent-status="past"]')
+        : [];
+      const firstNew = pastCards[previousShownCount]?.querySelector<HTMLElement>(".agent-card__disclosure");
+      const fallbackMore = this.agentListContainer.querySelector<HTMLElement>(`.agent-past-more[data-workspace-key="${CSS.escape(workspaceKey)}"]`);
+      (firstNew ?? fallbackMore)?.focus({ preventScroll: true });
+    } else if (this.pendingAgentFocusHandle) {
       const targetHandle = this.pendingAgentFocusHandle;
       const targetCard = this.agentListContainer.querySelector<HTMLElement>(`.agent-card[data-agent-handle="${CSS.escape(targetHandle)}"]`);
       if (targetCard) {
@@ -6015,21 +6740,29 @@ export class Dashboard {
           ? card?.querySelector<HTMLElement>(`[data-focus-slot="${CSS.escape(activeFocusSlot)}"]`)
           : null;
         (slotEl ?? card?.querySelector<HTMLElement>(".agent-card__disclosure"))?.focus({ preventScroll: true });
+      } else if (activeDrawerToggleKey) {
+        this.agentListContainer
+          .querySelector<HTMLButtonElement>(`.agent-past-drawer__toggle[data-workspace-key="${CSS.escape(activeDrawerToggleKey)}"]`)
+          ?.focus({ preventScroll: true });
       } else if (activeGroupCollapse) {
         this.agentListContainer
           .querySelector<HTMLButtonElement>(`.agent-group[data-group-key="${CSS.escape(activeGroupCollapse)}"] .agent-group__collapse`)
           ?.focus({ preventScroll: true });
-      } else if (activeWasLoadMore) {
-        const pastCards = this.agentListContainer.querySelectorAll<HTMLElement>('.agent-group[data-group-key="past"] .agent-card');
-        const firstNewIdx = Math.max(0, this.agentPastPageLimit - AGENT_PAST_PAGE_STEP);
-        const target = pastCards[firstNewIdx]?.querySelector<HTMLElement>(".agent-card__disclosure")
-          ?? this.agentListContainer.querySelector<HTMLElement>(".agent-past-more");
-        target?.focus({ preventScroll: true });
+      } else if (activeLoadMoreKey) {
+        const target = activeLoadMoreKey !== "__flat__"
+          ? this.agentListContainer.querySelector<HTMLElement>(`.agent-past-more[data-workspace-key="${CSS.escape(activeLoadMoreKey)}"]`)
+          : this.agentListContainer.querySelector<HTMLElement>(".agent-past-more");
+        (target ?? this.agentListContainer.querySelector<HTMLElement>(".agent-card__disclosure"))?.focus({ preventScroll: true });
       }
     }
   }
 
-  private createAgentCardElement(entry: UnifiedAgentEntry, extraWorkspaces: readonly string[], nowMs: number): HTMLElement {
+  private createAgentCardElement(
+    entry: UnifiedAgentEntry,
+    extraWorkspaces: readonly string[],
+    nowMs: number,
+    cardOpts?: Readonly<{ deletedWorkspaceName?: string; earlierTerminalCount?: number }>,
+  ): HTMLElement {
     const card = element("article", "agent-card");
     card.dataset.agentKey = entry.key;
     if (entry.handle) card.dataset.agentHandle = entry.handle;
@@ -6139,6 +6872,10 @@ export class Dashboard {
       if (entry.handle) {
         addMetaPart(element("code", "agent-card__code", entry.handle));
       }
+      if (cardOpts?.deletedWorkspaceName) {
+        const wasEl = addMetaPart(element("span", "agent-card__was-ws", `was: ${cardOpts.deletedWorkspaceName}`));
+        wasEl.title = `Deleted workspace: ${cardOpts.deletedWorkspaceName}`;
+      }
     }
     const entryLineage = entry.liveSession?.agent?.lineage ?? entry.record?.lineage;
     if (entryLineage && (entryLineage.parentHandle || entryLineage.parentAgentId)) {
@@ -6155,24 +6892,44 @@ export class Dashboard {
           const lBtn = element("button", "agent-card__lineage-link", parentText);
           lBtn.type = "button";
           lBtn.title = `View lineage (parent ${entryLineage.parentHandle})`;
-          lBtn.addEventListener("click", () => {
-            const target = entryLineage.parentHandle!;
-            this.pendingLineageFocusHandle = target;
-            this.agentViewMode = "lineage";
-            writeAgentViewPref("lineage");
-            this.syncAgentUrlHash();
-            const targetLoaded = this.agentLineageLoaded && this.agentLineageRecords.some((r) => r.handle === target);
-            if (!targetLoaded) {
-              void this.refreshAgentLineage(true);
-            }
-            this.renderAgentsSection();
-          });
+          lBtn.addEventListener("click", () => this.jumpToLineageHandle(entryLineage.parentHandle!));
           lSpan.append(lBtn);
         } else {
           lSpan.append(document.createTextNode(parentText));
         }
         addMetaPart(lSpan);
       }
+    }
+    const childCount = entry.record?.lineage?.childHandles?.length ?? 0;
+    if (entry.handle && childCount > 0) {
+      const forkChip = element("button", "agent-card__chip agent-card__chip--forks");
+      forkChip.type = "button";
+      forkChip.dataset.focusSlot = "forks-chip";
+      forkChip.title = `View ${childCount} ${childCount === 1 ? "child agent" : "child agents"} in Lineage`;
+      forkChip.setAttribute("aria-label", `View ${childCount} ${childCount === 1 ? "child agent" : "child agents"} in Lineage`);
+      forkChip.append(forkIcon("agent-card__chip-icon"), element("span", undefined, String(childCount)));
+      forkChip.addEventListener("click", () => this.jumpToLineageHandle(entry.handle!));
+      addMetaPart(forkChip);
+    }
+    if (cardOpts?.earlierTerminalCount && cardOpts.earlierTerminalCount > 0 && entry.liveSession) {
+      const count = cardOpts.earlierTerminalCount;
+      const scope = entry.liveSession.draftScope;
+      const label = entry.liveSession.aliases[0]?.displayAlias || entry.terminalName || "terminal";
+      const earlierChip = element("button", "agent-card__chip agent-card__chip--earlier", `${count} earlier`);
+      earlierChip.type = "button";
+      earlierChip.dataset.focusSlot = "earlier-chip";
+      earlierChip.title = `Show ${count} earlier ${count === 1 ? "agent" : "agents"} in ${label}`;
+      earlierChip.setAttribute("aria-label", `Show ${count} earlier ${count === 1 ? "agent" : "agents"} in ${label}`);
+      earlierChip.addEventListener("click", () => {
+        this.agentTerminalIncarnationFilter = Object.freeze({ draftScope: scope, label });
+        this.agentTerminalFilter = "";
+        this.agentWorkspaceFilterId = "";
+        this.agentWorkspaceFilterSelect.value = "";
+        this.agentStatusFilter = "all";
+        this.renderAgentsSection();
+        void this.loadTerminalIncarnationAgents(scope);
+      });
+      addMetaPart(earlierChip);
     }
     metaInner.append(...metaParts);
     meta.append(metaInner);
@@ -6469,6 +7226,100 @@ export class Dashboard {
       bar.append(idBtn);
     }
 
+    if (isForkSupportedProvider(entry.providerKind)) {
+      const canonical = canonicalAgentKind(entry.providerKind);
+      const forkCmd = buildSafeAgentForkCommand({
+        providerKind: entry.providerKind,
+        ...(entry.agentId ? { agentId: entry.agentId } : {}),
+        ...(entry.launchCwd ? { launchCwd: entry.launchCwd } : {}),
+        ...(this.agentPrefs.forkCommandPrefix[canonical] ? { customPrefix: this.agentPrefs.forkCommandPrefix[canonical] } : {}),
+      });
+      if (!forkCmd.ok) {
+        const disabledFork = element("button", "session-ref-btn agent-ref-btn agent-card__fork-btn");
+        disabledFork.type = "button";
+        disabledFork.disabled = true;
+        disabledFork.dataset.focusSlot = "fork";
+        disabledFork.title = forkCmd.reason;
+        disabledFork.setAttribute("aria-label", `Fork unavailable: ${forkCmd.reason}`);
+        const fIcon = element("span", "agent-ref-btn__icon");
+        fIcon.append(forkIcon());
+        disabledFork.append(fIcon, element("span", "session-ref-btn__label", "Fork\u2026"));
+        bar.append(disabledFork);
+      } else if (this.host.kind === "overlay" && this.host.onStageForkCommand) {
+        const stageFork = this.host.onStageForkCommand;
+        const sourceRealm = (entry.status === "live" ? entry.liveSession?.realm : undefined) ?? entry.record?.realm ?? entry.liveSession?.realm;
+        const forkBtn = element("button", "session-ref-btn session-ref-btn--primary agent-ref-btn agent-card__fork-btn");
+        forkBtn.type = "button";
+        forkBtn.dataset.refAction = "fork";
+        forkBtn.dataset.focusSlot = "fork";
+        forkBtn.title = `Stage fork command in Quick Shell: ${forkCmd.command}`;
+        forkBtn.setAttribute("aria-label", `Fork ${entry.displayTitle} in Quick Shell`);
+        const fIcon = element("span", "agent-ref-btn__icon");
+        fIcon.append(forkIcon());
+        forkBtn.append(fIcon, element("span", "session-ref-btn__label", "Fork\u2026"));
+        forkBtn.addEventListener("click", () => {
+          if (forkBtn.dataset.busy === "true") return;
+          forkBtn.dataset.busy = "true";
+          void Promise.resolve()
+            .then(() => stageFork(forkCmd.command, sourceRealm))
+            .catch(() => "failed" as const)
+            .then((outcome) => {
+              delete forkBtn.dataset.busy;
+              if (this.destroyed) return;
+              if (outcome === "staged") {
+                this.announceTransientStatus("Staged fork command in Quick Shell");
+                return;
+              }
+              if (outcome === "failed") {
+                // Overlay already closed to launch Quick Shell; host notified via toast.
+                return;
+              }
+              // Target realm has no Quick Shell target — overlay is still open, so
+              // copy immediately and flash feedback right on this button.
+              void copyTextDeviceLocal(forkCmd.command).then((copied) => {
+                this.flashAgentRefButton(
+                  forkBtn,
+                  copied ? "degraded" : "err",
+                  copied ? "Quick shell unavailable in this realm — copied fork command instead" : "Couldn't stage or copy fork command",
+                );
+              });
+            });
+        });
+        bar.append(forkBtn);
+
+        const copyForkBtn = element("button", "session-ref-btn agent-ref-btn agent-card__copy-fork-btn");
+        copyForkBtn.type = "button";
+        copyForkBtn.dataset.focusSlot = "copy-fork";
+        copyForkBtn.title = `Copy fork command: ${forkCmd.command}`;
+        copyForkBtn.setAttribute("aria-label", `Copy fork command for ${entry.displayTitle}`);
+        const cfIcon = element("span", "agent-ref-btn__icon");
+        cfIcon.append(copyIcon());
+        copyForkBtn.append(cfIcon, element("span", "session-ref-btn__label", "Copy fork cmd"));
+        copyForkBtn.addEventListener("click", () => {
+          void copyTextDeviceLocal(forkCmd.command).then((ok) => {
+            this.flashAgentRefButton(copyForkBtn, ok ? "ok" : "err", ok ? "Copied fork command" : "Copy failed");
+          });
+        });
+        bar.append(copyForkBtn);
+      } else {
+        const copyForkBtn = element("button", "session-ref-btn agent-ref-btn agent-card__fork-btn");
+        copyForkBtn.type = "button";
+        copyForkBtn.dataset.refAction = "fork";
+        copyForkBtn.dataset.focusSlot = "fork";
+        copyForkBtn.title = `Copy fork command: ${forkCmd.command}`;
+        copyForkBtn.setAttribute("aria-label", `Copy fork command for ${entry.displayTitle}`);
+        const fIcon = element("span", "agent-ref-btn__icon");
+        fIcon.append(forkIcon());
+        copyForkBtn.append(fIcon, element("span", "session-ref-btn__label", "Copy fork command"));
+        copyForkBtn.addEventListener("click", () => {
+          void copyTextDeviceLocal(forkCmd.command).then((ok) => {
+            this.flashAgentRefButton(copyForkBtn, ok ? "ok" : "err", ok ? "Copied fork command" : "Copy failed");
+          });
+        });
+        bar.append(copyForkBtn);
+      }
+    }
+
     if (entry.status === "past" && entry.handle && entry.revision) {
       const handle = entry.handle;
       const rev = entry.revision;
@@ -6508,12 +7359,27 @@ export class Dashboard {
               const nextHandle = allCards[idx + 1]?.dataset.agentHandle ?? allCards[idx - 1]?.dataset.agentHandle;
               this.pendingAgentDeleteConfirm.delete(handle);
               this.expandedAgents.delete(handle);
+              const removedRec = this.agentRegistryRecords.get(handle) ?? this.agentGroupPastRecords.get(handle);
               this.agentRegistryRecords.delete(handle);
               this.agentFilteredPastRecords.delete(handle);
+              this.agentGroupPastRecords.delete(handle);
+              this.agentIncarnationRecords.delete(handle);
               this.agentDetailsCache.delete(handle);
+              let nextPastByWs = this.agentRegistryCounts.pastByWorkspace;
+              if (nextPastByWs) {
+                const wsKey = removedRec?.lastWorkspace && !removedRec.lastWorkspace.deleted
+                  ? removedRec.lastWorkspace.id
+                  : UNASSIGNED_AGENT_GROUP_KEY;
+                if ((nextPastByWs[wsKey] ?? 0) > 0) {
+                  const copy = { ...nextPastByWs };
+                  copy[wsKey] = Math.max(0, (copy[wsKey] ?? 0) - 1);
+                  nextPastByWs = Object.freeze(copy);
+                }
+              }
               this.agentRegistryCounts = Object.freeze({
                 ...this.agentRegistryCounts,
                 past: Math.max(0, this.agentRegistryCounts.past - 1),
+                ...(nextPastByWs ? { pastByWorkspace: nextPastByWs } : {}),
               });
               this.terminalAgentsCache.clear();
               this.renderAgentsSection();
@@ -6529,6 +7395,8 @@ export class Dashboard {
               this.pendingAgentDeleteConfirm.delete(handle);
               this.agentRegistryRecords.delete(handle);
               this.agentFilteredPastRecords.delete(handle);
+              this.agentGroupPastRecords.delete(handle);
+              this.agentIncarnationRecords.delete(handle);
               this.agentDetailsCache.delete(handle);
               this.renderAgentsSection();
               this.announceTransientStatus(res.message);
@@ -6972,6 +7840,8 @@ export class Dashboard {
           ? Object.freeze({ ...record, visits: prevDetail.visits })
           : record;
         this.agentRegistryRecords.set(handle, merged);
+        if (this.agentGroupPastRecords.has(handle)) this.agentGroupPastRecords.set(handle, merged);
+        if (this.agentIncarnationRecords.has(handle)) this.agentIncarnationRecords.set(handle, merged);
         if (prevDetail) this.agentDetailsCache.set(handle, merged);
         this.terminalAgentsCache.clear();
         this.applyAgentPatchToInventory(merged);

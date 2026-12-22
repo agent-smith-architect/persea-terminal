@@ -817,6 +817,140 @@ export function formatAgentTooltip(
   return parts.join("\n");
 }
 
+export const FORK_SUPPORTED_PROVIDERS = Object.freeze(["codex", "claude"] as const);
+export type ForkSupportedProvider = (typeof FORK_SUPPORTED_PROVIDERS)[number];
+
+const FORK_UUID_RE = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
+const FORK_PREFIX_TOKEN_RE = /^[A-Za-z0-9._/@:+=-]+$/;
+// Per-provider allowlist of benign non-permission CLI flags permitted inside a
+// custom fork command prefix. Note: `-p` and `-c` are Codex profile/config
+// value flags, whereas in Claude Code they mean `--print`/`--continue`, so
+// each provider gets its own exact allowlist.
+const FORK_VALUE_FLAGS_BY_PROVIDER: Readonly<Record<ForkSupportedProvider, ReadonlySet<string>>> = Object.freeze({
+  codex: new Set(["--model", "-m", "--profile", "-p", "--config", "-c"]),
+  claude: new Set(["--model", "-m", "--effort", "--agent"]),
+});
+const FORK_BOOL_FLAGS_BY_PROVIDER: Readonly<Record<ForkSupportedProvider, ReadonlySet<string>>> = Object.freeze({
+  codex: new Set<string>(),
+  claude: new Set(["--verbose", "-v"]),
+});
+export const FORK_LAUNCH_CWD_MAX_LEN = 256;
+export const FORK_COMMAND_PREFIX_MAX_LEN = 64;
+
+export function isForkSupportedProvider(kind: string): kind is ForkSupportedProvider {
+  const canonical = canonicalAgentKind(kind);
+  return canonical === "codex" || canonical === "claude";
+}
+
+export type ForkPrefixValidation =
+  | Readonly<{ ok: true; value: string }>
+  | Readonly<{ ok: false; reason: string }>;
+
+/**
+ * Validates an optional user-configured CLI prefix for staged fork commands
+ * (e.g. "codex --profile review", "claude --model=opus").
+ * Rejects shell metacharacters, quotes, newlines, and non-allowlisted flags.
+ */
+export function validateForkCommandPrefix(raw: string, provider?: ForkSupportedProvider): ForkPrefixValidation {
+  const trimmed = raw.trim();
+  if (trimmed === "") return Object.freeze({ ok: true, value: "" });
+  if (trimmed.length > FORK_COMMAND_PREFIX_MAX_LEN) {
+    return Object.freeze({ ok: false, reason: `Command prefix must be ${FORK_COMMAND_PREFIX_MAX_LEN} characters or fewer.` });
+  }
+  if (/[\x00-\x1f\x7f;|&$`<>(){}'\"\\]/.test(trimmed)) {
+    return Object.freeze({ ok: false, reason: "Command prefix cannot contain shell metacharacters or quotes." });
+  }
+  const tokens = trimmed.split(/\s+/).filter(Boolean);
+  if (tokens.length === 0 || tokens.length > 4) {
+    return Object.freeze({ ok: false, reason: "Command prefix may have at most 4 whitespace-separated tokens." });
+  }
+  if (tokens[0]!.startsWith("-")) {
+    return Object.freeze({ ok: false, reason: "Command prefix must start with an executable name or path." });
+  }
+  const allowedValueFlags = provider
+    ? FORK_VALUE_FLAGS_BY_PROVIDER[provider]
+    : new Set(["--model", "-m", "--profile", "--config", "--effort", "--agent"]);
+  const allowedBoolFlags = provider
+    ? FORK_BOOL_FLAGS_BY_PROVIDER[provider]
+    : new Set(["--verbose", "-v"]);
+  for (let i = 0; i < tokens.length; i += 1) {
+    const tok = tokens[i]!;
+    if (!FORK_PREFIX_TOKEN_RE.test(tok)) {
+      return Object.freeze({ ok: false, reason: `Unsupported token "${tok}" in command prefix.` });
+    }
+    if (i === 0) continue;
+    const eqIdx = tok.indexOf("=");
+    if (eqIdx > 0 && tok.startsWith("-")) {
+      const flag = tok.slice(0, eqIdx).toLowerCase();
+      const val = tok.slice(eqIdx + 1);
+      if (!allowedValueFlags.has(flag) || !val) {
+        return Object.freeze({ ok: false, reason: `Flag "${flag}" is not allowed in fork command prefix.` });
+      }
+      continue;
+    }
+    if (tok.startsWith("-")) {
+      const lower = tok.toLowerCase();
+      if (allowedBoolFlags.has(lower)) continue;
+      if (allowedValueFlags.has(lower)) {
+        const nextTok = tokens[i + 1];
+        if (!nextTok || nextTok.startsWith("-") || !FORK_PREFIX_TOKEN_RE.test(nextTok)) {
+          return Object.freeze({ ok: false, reason: `Flag "${tok}" requires a plain value.` });
+        }
+        i += 1;
+        continue;
+      }
+      return Object.freeze({ ok: false, reason: `Flag "${tok}" is not allowed in fork command prefix.` });
+    }
+    return Object.freeze({ ok: false, reason: `Unexpected positional argument "${tok}" in command prefix.` });
+  }
+  return Object.freeze({ ok: true, value: tokens.join(" ") });
+}
+
+export type SafeAgentForkCommandResult =
+  | Readonly<{ ok: true; command: string; provider: ForkSupportedProvider }>
+  | Readonly<{ ok: false; reason: string }>;
+
+/**
+ * Builds a shell-safe, review-before-running fork command for Codex or Claude Code.
+ * Always requires a strict UUID agent session ID and an untruncated absolute
+ * launch directory (<256 chars, POSIX single-quoted). Never auto-executes.
+ */
+export function buildSafeAgentForkCommand(opts: Readonly<{
+  providerKind: string;
+  agentId?: string;
+  launchCwd?: string;
+  customPrefix?: string;
+}>): SafeAgentForkCommandResult {
+  const canonical = canonicalAgentKind(opts.providerKind);
+  if (canonical !== "codex" && canonical !== "claude") {
+    return Object.freeze({ ok: false, reason: "Fork command staging is supported for Codex and Claude Code only." });
+  }
+  const id = (opts.agentId ?? "").trim();
+  if (!FORK_UUID_RE.test(id)) {
+    return Object.freeze({ ok: false, reason: "Fork requires a valid UUID session ID from this agent." });
+  }
+  const cwd = opts.launchCwd ?? "";
+  if (!cwd || !cwd.startsWith("/")) {
+    return Object.freeze({ ok: false, reason: "Original launch directory is unavailable for this agent." });
+  }
+  if (cwd.length >= FORK_LAUNCH_CWD_MAX_LEN) {
+    return Object.freeze({ ok: false, reason: "Launch directory path may be truncated (256+ chars); fork manually." });
+  }
+  if (/[\x00-\x1f\x7f]/.test(cwd)) {
+    return Object.freeze({ ok: false, reason: "Launch directory contains unsupported control characters." });
+  }
+  const prefixCheck = validateForkCommandPrefix(opts.customPrefix ?? "", canonical);
+  if (!prefixCheck.ok) {
+    return Object.freeze({ ok: false, reason: prefixCheck.reason });
+  }
+  const prefix = prefixCheck.value || canonical;
+  const quotedCwd = `'${cwd.replace(/'/g, "'\\''")}'`;
+  const command = canonical === "codex"
+    ? `cd -- ${quotedCwd} && ${prefix} fork ${id}`
+    : `cd -- ${quotedCwd} && ${prefix} --resume ${id} --fork-session`;
+  return Object.freeze({ ok: true, command, provider: canonical });
+}
+
 export function sessionMatchesAgentSearch(
   session: AgentReferableSession,
   query: string,

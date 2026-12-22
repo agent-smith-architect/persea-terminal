@@ -176,6 +176,14 @@ async function runWorkspaceAgentsGate(browser) {
       });
     });
 
+    let backendWorkspaceId = "";
+    await page.route("**/api/workspaces", async (route) => {
+      const resp = await route.fetch();
+      const body = await resp.json();
+      const be = (body.items || []).find((w) => w.name === "Backend");
+      if (be?.workspace_id) backendWorkspaceId = be.workspace_id;
+      await route.fulfill({ response: resp, body: JSON.stringify(body) });
+    });
     await page.route("**/api/agent-sessions**", async (route) => {
       const u = new URL(route.request().url());
       if (u.pathname.endsWith("/ref") && route.request().method() === "POST") {
@@ -190,10 +198,41 @@ async function runWorkspaceAgentsGate(browser) {
         return;
       }
       if (u.pathname === "/api/agent-sessions") {
+        const items = backendWorkspaceId
+          ? [
+            ...pastAgents,
+            {
+              handle: "ag_k7v2aaah",
+              realm: "local",
+              provider: { kind: "codex", label: "Codex", monogram: "CX" },
+              agent_id: "55555555-6666-7777-8888-999999999999",
+              alias: "Backend Ended Worker",
+              status: "past",
+              first_seen_at: nowSec - 5400,
+              last_active_at: nowSec - 900,
+              ended_at: nowSec - 900,
+              revision: "1",
+              terminals: [{ realm: "local", server: "private", name: "s1", visits: 1, first_seen_at: nowSec - 5400, last_seen_at: nowSec - 900, alive: true }],
+              workspaces: [{ id: backendWorkspaceId, name: "Backend", visits: 1 }],
+              current_workspaces: [],
+              last_workspace: { id: backendWorkspaceId, name: "Backend" },
+              visit_count: 1,
+              commands: { describe: "persea-terminal agent describe ag_k7v2aaah --json" },
+            },
+          ]
+          : pastAgents;
         await route.fulfill({
           status: 200,
           contentType: "application/json",
-          body: JSON.stringify({ items: pastAgents, counts: { live: injectAgents ? 4 : 0, past: pastAgents.length, subagents: 1 } }),
+          body: JSON.stringify({
+            items,
+            counts: {
+              live: injectAgents ? 4 : 0,
+              past: items.length,
+              subagents: 1,
+              ...(backendWorkspaceId ? { past_by_workspace: { [backendWorkspaceId]: 1, __none__: pastAgents.length } } : {}),
+            },
+          }),
         });
         return;
       }
@@ -337,17 +376,95 @@ async function runWorkspaceAgentsGate(browser) {
     assert.ok(menuAudit.liveRowHeights.every((h) => h <= 46), `rows exceeded 46px on desktop: ${JSON.stringify(menuAudit.liveRowHeights)}`);
     assert.equal(menuAudit.widthsAllEqual, true, "row title widths must align identically");
     assert.equal(menuAudit.unassignedTarget, "_blank", "unassigned agent in workspace must open in new tab");
-    assert.equal(menuAudit.pastRowCount, 2, "Recently ended must show recent past agents");
+    assert.equal(menuAudit.pastRowCount, 3, "Past rows must include inline Backend ended row + 2 Recently ended rows");
+    const inlineEndedCheck = await menu.evaluate((el) => {
+      const currentGroup = el.querySelector('.persea-agent-group[data-group-kind="current"]');
+      return {
+        hasDivider: Boolean(currentGroup?.querySelector(".persea-agent-group__subdivider")),
+        inlinePastHandles: Array.from(currentGroup?.querySelectorAll(".persea-agent-row--past") || []).map((r) => r.dataset.agentHandle),
+        trailingPastHandles: Array.from(el.querySelectorAll('.persea-agent-group--past .persea-agent-row--past')).map((r) => r.dataset.agentHandle),
+      };
+    });
+    assert.equal(inlineEndedCheck.hasDivider, true, "Live workspace with matching last_workspace past agent must render Ended divider");
+    assert.deepEqual(inlineEndedCheck.inlinePastHandles, ["ag_k7v2aaah"], `Expected ag_k7v2aaah inside Current workspace group: ${JSON.stringify(inlineEndedCheck)}`);
+    assert.deepEqual(inlineEndedCheck.trailingPastHandles, ["ag_k7v2aaae", "ag_k7v2aaaf"], `Expected remaining past agents in Recently ended: ${JSON.stringify(inlineEndedCheck)}`);
     assert.equal(menuAudit.pastClosedDisabled, "true", "Past agent with closed terminal must be non-navigable");
     assert.ok(menuAudit.allLinkText && menuAudit.allLinkText.includes("All agents"), `expected All agents footer link, got ${menuAudit.allLinkText}`);
 
-    // 4. Collapse toggle on Recently ended persists across close/reopen.
+    // 3b. Spatial hover & keyboard preview highlight on workspace panes + saved workspace tabs!
+    // Hovering a live agent in Backend highlights s2's pane with data-ws-agent-preview="true";
+    // hovering an agent in Frontend highlights the Frontend workspace tab (never both at once);
+    // Arrow keys preview immediately; touch pointerover is ignored; close & switch leave zero marks!
+    const s2RowBox = await menu.locator('.persea-agent-group[data-group-kind="current"] .persea-agent-row', { hasText: "Auth Reviewer" }).boundingBox();
+    assert.ok(s2RowBox, "expected bounding box for Auth Reviewer row");
+    await page.mouse.move(s2RowBox.x + s2RowBox.width / 2, s2RowBox.y + s2RowBox.height / 2);
+    await page.waitForFunction(() => document.querySelector('.ws-cell[data-ws-session="s2"]')?.dataset.wsAgentPreview === "true", undefined, { timeout: 2000 });
+    const hoverPaneState = await page.evaluate(() => ({
+      s1Preview: document.querySelector('.ws-cell[data-ws-session="s1"]')?.dataset.wsAgentPreview || "",
+      s2Preview: document.querySelector('.ws-cell[data-ws-session="s2"]')?.dataset.wsAgentPreview || "",
+      anyTabPreview: document.querySelectorAll('.ws-workspace-tab[data-ws-agent-preview="true"]').length,
+      afterBorderWidth: getComputedStyle(document.querySelector('.ws-cell[data-ws-session="s2"]'), "::after").borderTopWidth,
+    }));
+    assert.equal(hoverPaneState.s1Preview, "", "only hovered pane should be previewed");
+    assert.equal(hoverPaneState.s2Preview, "true", "hovered current-workspace agent must highlight its pane");
+    assert.equal(hoverPaneState.anyTabPreview, 0, "pane and workspace tab must never both be highlighted");
+    assert.equal(hoverPaneState.afterBorderWidth, "3px", "preview ring ::after must render 3px border");
+
+    // Hovering an agent in another saved workspace (Frontend) clears pane preview and highlights the Frontend tab!
+    const s3RowBox = await menu.locator('.persea-agent-group[data-group-kind="saved"] .persea-agent-row', { hasText: "Frontend Build" }).boundingBox();
+    assert.ok(s3RowBox, "expected bounding box for Frontend Build row");
+    await page.mouse.move(s3RowBox.x + s3RowBox.width / 2, s3RowBox.y + s3RowBox.height / 2);
+    await page.waitForFunction(() => document.querySelector('.ws-workspace-tab[data-ws-workspace="Frontend"]')?.dataset.wsAgentPreview === "true", undefined, { timeout: 2000 });
+    const hoverTabState = await page.evaluate(() => ({
+      anyPanePreview: document.querySelectorAll('.ws-cell[data-ws-agent-preview="true"]').length,
+      frontendTabPreview: document.querySelector('.ws-workspace-tab[data-ws-workspace="Frontend"]')?.dataset.wsAgentPreview || "",
+    }));
+    assert.equal(hoverTabState.anyPanePreview, 0, "hovering saved-workspace agent must clear current pane preview");
+    assert.equal(hoverTabState.frontendTabPreview, "true", "hovering saved-workspace agent must highlight its workspace tab");
+
+    // Hovering a past agent WITHOUT exact draft_scope (ag_k7v2aaah only carries name="s1") must NOT guess by name!
+    const pastNameOnlyBox = await menu.locator('.persea-agent-row--past[data-agent-handle="ag_k7v2aaah"]').boundingBox();
+    assert.ok(pastNameOnlyBox, "expected bounding box for past row");
+    await page.mouse.move(pastNameOnlyBox.x + pastNameOnlyBox.width / 2, pastNameOnlyBox.y + pastNameOnlyBox.height / 2);
+    await page.waitForTimeout(120);
+    const pastNoScopePreview = await page.evaluate(() => document.querySelectorAll('[data-ws-agent-preview="true"]').length);
+    assert.equal(pastNoScopePreview, 0, "past agent without exact draft_scope must not highlight a pane by mutable name");
+
+    // Move mouse away from menu & verify keyboard ArrowDown previews s1 immediately and stays focused across manual Refresh (P1-6)!
+    await page.mouse.move(5, 5);
+    await page.waitForFunction(() => document.querySelectorAll('[data-ws-agent-preview="true"]').length === 0);
+    await menu.locator(".persea-agents-menu__search").focus();
+    await page.keyboard.press("ArrowDown");
+    await page.waitForFunction(() => document.querySelector('.ws-cell[data-ws-session="s1"]')?.dataset.wsAgentPreview === "true", undefined, { timeout: 2000 });
+    const rowFocusedBeforeRefresh = await page.evaluate(() => document.activeElement?.closest(".persea-agent-row")?.dataset.sessionScope || "");
+    assert.ok(rowFocusedBeforeRefresh.length > 0, "ArrowDown must focus the first agent row");
+    // Trigger an inventory refresh while row is focused -> DOM identity preserved, focus & preview never drop!
+    await page.evaluate(() => {
+      document.querySelector(".persea-agents-menu__refresh")?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    await page.waitForTimeout(200);
+    const afterRefreshState = await page.evaluate(() => ({
+      s1Preview: document.querySelector('.ws-cell[data-ws-session="s1"]')?.dataset.wsAgentPreview || "",
+      stillFocused: document.activeElement?.closest(".persea-agent-row")?.dataset.sessionScope || "",
+    }));
+    assert.equal(afterRefreshState.s1Preview, "true", "refresh during keyboard preview must not drop preview mark");
+    assert.equal(afterRefreshState.stillFocused, rowFocusedBeforeRefresh, "refresh must preserve DOM identity & focus on active row (P1-6)");
+
+    // Synthetic touch pointerover must be ignored completely!
+    await menu.locator('.persea-agent-row', { hasText: "Auth Reviewer" }).evaluate((el) => {
+      el.dispatchEvent(new PointerEvent("pointerover", { bubbles: true, pointerType: "touch", clientX: 200, clientY: 200 }));
+    });
+    await page.waitForTimeout(100);
+    assert.equal(await page.evaluate(() => document.querySelector('.ws-cell[data-ws-session="s2"]')?.dataset.wsAgentPreview || ""), "", "touch pointerover must be ignored");
+
+    // 4. Collapse toggle on Recently ended persists across close/reopen, AND closing clears all preview marks!
     const pastToggle = menu.locator(".persea-agent-group__toggle");
     assert.equal(await pastToggle.getAttribute("aria-expanded"), "true");
     await pastToggle.click();
     assert.equal(await pastToggle.getAttribute("aria-expanded"), "false");
     await page.keyboard.press("Escape");
     await menu.waitFor({ state: "hidden" });
+    assert.equal(await page.evaluate(() => document.querySelectorAll('[data-ws-agent-preview="true"]').length), 0, "closing Agents menu must leave zero preview marks");
     await page.locator(".ws-workspace-agents").click();
     await menu.waitFor({ state: "visible" });
     assert.equal(await pastToggle.getAttribute("aria-expanded"), "false", "Recently ended collapsed state must persist");
@@ -356,6 +473,7 @@ async function runWorkspaceAgentsGate(browser) {
     const search = menu.locator(".persea-agents-menu__search");
     await search.fill("Migration");
     assert.equal(await menu.locator(".persea-agent-row--past").count(), 1, "Search must find matching past agent");
+    assert.equal(await menu.locator(".persea-agents-menu__history-link").isVisible(), true, "Search must surface 'Search all history' link");
     assert.equal(await pastToggle.getAttribute("aria-expanded"), "true", "Search must auto-expand matching past agents");
     await search.evaluate((el) => el.setSelectionRange(0, 5));
     await page.keyboard.press("Control+c");
@@ -415,14 +533,30 @@ async function runWorkspaceAgentsGate(browser) {
     await page.keyboard.press("Escape");
     await menu.waitFor({ state: "hidden" });
 
-    // 7. Clicking "All agents & history" opens the Dashboard overlay directly on #dashboard-agents!
+    // 7. Clicking "All agents & history" opens the Dashboard overlay directly on #dashboard-agents,
+    //    and clicking "Fork…" on a Claude Code agent stages the fork command into Quick Shell Composer!
     await page.locator(".ws-workspace-agents").click();
     await menu.waitFor({ state: "visible" });
     await menu.locator(".persea-agents-menu__all-link").click();
     await menu.waitFor({ state: "hidden" });
     await page.locator(".ws-dashboard-overlay #dashboard-agents:not([hidden])").waitFor({ state: "visible" });
-    await page.keyboard.press("Escape");
+    const authCard = page.locator('.ws-dashboard-overlay #dashboard-agents .agent-card[data-agent-handle="ag_k7v2aaac"]');
+    await authCard.locator(".agent-card__disclosure").click();
+    const forkBtn = authCard.locator("button.agent-card__fork-btn");
+    await forkBtn.waitFor({ state: "visible" });
+    await forkBtn.click();
     await page.waitForFunction(() => document.querySelector(".ws-dashboard-overlay")?.dataset.open === "false");
+    await page.waitForFunction(() => (document.querySelector(".persea-quick-shell .attachment-page__composer-textarea")?.value || "").includes("--resume 22222222-3333-4444-5555-666666666666 --fork-session"), undefined, { timeout: 10000 });
+    // P1-1 verification: wait for Quick Shell live xterm connection to settle and verify xterm did NOT steal focus from Composer!
+    await page.waitForFunction(() => document.querySelector(".persea-quick-shell .xterm-rows") !== null, undefined, { timeout: 10000 });
+    await page.waitForTimeout(300);
+    const composerKeptFocus = await page.evaluate(() => document.activeElement?.classList.contains("attachment-page__composer-textarea") === true);
+    assert.equal(composerKeptFocus, true, "Quick Shell MODE(CONTROL) must NOT steal focus from staged fork Composer (P1-1)");
+    const stagedForkCmd = await page.locator(".persea-quick-shell .attachment-page__composer-textarea").inputValue();
+    assert.equal(stagedForkCmd, "cd -- '/workspace/team/backend-api' && claude --resume 22222222-3333-4444-5555-666666666666 --fork-session");
+    // Minimize Quick Shell before continuing workspace checks.
+    await page.locator(".persea-quick-shell__btn--minimize").click();
+    await page.waitForFunction(() => document.querySelector(".persea-quick-shell")?.dataset.open !== "true");
 
     // 7b. Sleeping a pane with a live agent MUST keep it in its Current workspace
     // group (never evicted to "Not in a workspace") in both Agents ▾ and
@@ -446,6 +580,13 @@ async function runWorkspaceAgentsGate(browser) {
     assert.ok(!sleepGrouping.unassignedRows.includes("Auth Reviewer"), `Sleeping pane agent must not be evicted to Not in a workspace: ${JSON.stringify(sleepGrouping)}`);
     assert.equal(sleepGrouping.hasBlankTargetInCurrent, false, "Sleeping pane agent in Current workspace must stay in-place (not target=_blank)");
     assert.ok(sleepGrouping.sleepPills.includes("Asleep"), `Sleeping pane agent must display Asleep pill: ${JSON.stringify(sleepGrouping)}`);
+
+    // Hovering a sleeping pane agent in Agents ▾ must highlight the sleeping pane cleanly!
+    const sleepingAuthBox = await menu.locator('.persea-agent-group[data-group-kind="current"] .persea-agent-row[data-agent-handle="ag_k7v2aaac"]').boundingBox();
+    assert.ok(sleepingAuthBox, "expected sleeping Auth Reviewer row box");
+    await page.mouse.move(sleepingAuthBox.x + sleepingAuthBox.width / 2, sleepingAuthBox.y + sleepingAuthBox.height / 2);
+    await page.waitForFunction(() => document.querySelector('.ws-cell[data-ws-session="s2"]')?.dataset.wsAgentPreview === "true", undefined, { timeout: 2000 });
+    assert.equal(await page.evaluate(() => document.querySelector('.ws-cell[data-ws-session="s2"]')?.dataset.wsState), "sleeping", "hover preview must never wake a sleeping pane");
 
     // Open Dashboard overlay → Agents while s2 is sleeping: must also stay in Current group!
     await menu.locator(".persea-agents-menu__all-link").click();
@@ -812,21 +953,26 @@ async function runDashboardAgentsGate(browser) {
   const workspaces = [
     { workspace_id: "1".repeat(32), name: "Backend", normalized_name: "backend", revision: 1, created_at: "2026-12-01T00:00:00Z", updated_at: "2026-12-01T00:00:00Z", tree: { kind: "leaf", session: { realm: "local", server: "default", name: "s1" }, on_missing: "offer" } },
   ];
+  const s1DraftScope = JSON.stringify(["local", "default", "socket_name", "default", "agents-menu-boot", "$1", 1000, 4242, 1000, 1790000001]);
   let agentRecords = [
     {
       handle: "ag_k7v2aaab", realm: "local", provider: { kind: "claude", label: "Claude Code", monogram: "CC" },
       agent_id: "11111111-2222-3333-4444-555555555555", alias: "API Lead", description: "Owns REST and registry APIs",
+      launch_cwd: "/workspace/team/backend-api",
       status: "live", first_seen_at: nowSec - 3600, last_active_at: nowSec - 10, revision: "1",
-      live: { state: "working", presence: "reported", server: "default", terminal: "s1", visit: 2 },
-      terminals: [{ realm: "local", server: "default", name: "s1", alias: "API Shell", visits: 2, first_seen_at: nowSec - 3600, last_seen_at: nowSec - 10, alive: true }],
+      live: { state: "working", presence: "reported", draft_scope: s1DraftScope, server: "default", terminal: "s1", visit: 2 },
+      lineage: { child_handles: ["ag_k7v2aaac"], root_handle: "ag_k7v2aaab" },
+      terminals: [{ realm: "local", server: "default", name: "s1", alias: "API Shell", draft_scope: s1DraftScope, visits: 2, first_seen_at: nowSec - 3600, last_seen_at: nowSec - 10, alive: true }],
       workspaces: [{ id: "1".repeat(32), name: "Backend", visits: 2 }],
       current_workspaces: [{ id: "1".repeat(32), name: "Backend" }],
+      last_workspace: { id: "1".repeat(32), name: "Backend" },
       visit_count: 2,
       commands: { describe: "persea-terminal agent describe ag_k7v2aaab --json", read: "persea-terminal agent read ag_k7v2aaab --lines 80" },
     },
     {
       handle: "ag_k7v2aaac", realm: "local", provider: { kind: "codex", label: "Codex", monogram: "CX" },
       agent_id: "77777777-6666-5555-4444-333333333333", role: "subagent",
+      launch_cwd: "/workspace/team/web-app",
       status: "live", first_seen_at: nowSec - 1200, last_active_at: nowSec - 15, revision: "1",
       live: { state: "attention", presence: "reported", server: "default", terminal: "s2", visit: 1 },
       lineage: { parent_handle: "ag_k7v2aaab", kind: "fork", source: "auto", root_handle: "ag_k7v2aaab", parent: { handle: "ag_k7v2aaab", label: "API Lead", provider: { kind: "claude", label: "Claude Code", monogram: "CC" } } },
@@ -839,20 +985,24 @@ async function runDashboardAgentsGate(browser) {
     {
       handle: "ag_k7v2aaad", realm: "local", provider: { kind: "antigravity", label: "Antigravity", monogram: "AG" },
       agent_id: "99999999-8888-7777-6666-555555555555", alias: "Past Release", description: "Deployed prior tag",
+      launch_cwd: "/workspace/team/backend-api",
       status: "past", first_seen_at: nowSec - 7200, last_active_at: nowSec - 2400, ended_at: nowSec - 2400, revision: "1",
-      terminals: [{ realm: "local", server: "default", name: "s1", alias: "API Shell", visits: 1, first_seen_at: nowSec - 7200, last_seen_at: nowSec - 2400, alive: true }],
+      terminals: [{ realm: "local", server: "default", name: "s1", alias: "API Shell", draft_scope: s1DraftScope, visits: 1, first_seen_at: nowSec - 7200, last_seen_at: nowSec - 2400, alive: true }],
       workspaces: [{ id: "1".repeat(32), name: "Backend", visits: 1 }],
       current_workspaces: [],
+      last_workspace: { id: "1".repeat(32), name: "Backend" },
       visit_count: 1,
       commands: { describe: "persea-terminal agent describe ag_k7v2aaad --json" },
     },
     {
       handle: "ag_k7v2aaae", realm: "local", provider: { kind: "claude", label: "Claude Code", monogram: "CC" },
       agent_id: "88888888-7777-6666-5555-444444444444", alias: "Closed Term Agent",
+      launch_cwd: "/workspace/team/legacy",
       status: "past", first_seen_at: nowSec - 10800, last_active_at: nowSec - 5400, ended_at: nowSec - 5400, revision: "1",
       terminals: [{ realm: "local", server: "default", name: "gone1", visits: 1, first_seen_at: nowSec - 10800, last_seen_at: nowSec - 5400, alive: false }],
       workspaces: [],
       current_workspaces: [],
+      last_workspace: { id: "9".repeat(32), name: "Legacy App", deleted: true },
       visit_count: 1,
       commands: { describe: "persea-terminal agent describe ag_k7v2aaae --json" },
     },
@@ -887,8 +1037,21 @@ async function runDashboardAgentsGate(browser) {
       }
       if (url.pathname === "/api/agent-sessions") {
         const term = url.searchParams.get("terminal") || "";
+        const termInc = url.searchParams.get("terminal_incarnation") || "";
+        const lastWs = url.searchParams.get("last_workspace") || "";
+        const statusParam = url.searchParams.get("status") || "all";
         const lineageOnly = url.searchParams.get("lineage") === "1";
-        let items = agentRecords.filter((r) => !term || r.terminals.some((t) => `${t.realm}/${t.server}/${t.name}` === term || t.name === term));
+        let items = agentRecords.filter((r) => {
+          if (statusParam === "past" && r.status === "live") return false;
+          if (statusParam === "live" && r.status !== "live") return false;
+          if (term && !r.terminals.some((t) => `${t.realm}/${t.server}/${t.name}` === term || t.name === term)) return false;
+          if (termInc && !r.terminals.some((t) => t.draft_scope === termInc)) return false;
+          if (lastWs) {
+            const key = r.last_workspace && !r.last_workspace.deleted ? r.last_workspace.id : "__none__";
+            if (key !== lastWs) return false;
+          }
+          return true;
+        });
         let standalone = 0;
         if (lineageOnly) {
           const linked = new Set();
@@ -898,9 +1061,21 @@ async function runDashboardAgentsGate(browser) {
           standalone = items.filter((r) => !linked.has(r.handle)).length;
           items = items.filter((r) => linked.has(r.handle));
         }
+        const pastByWs = {};
+        for (const r of agentRecords) {
+          if (r.status === "live") continue;
+          const key = r.last_workspace && !r.last_workspace.deleted ? r.last_workspace.id : "__none__";
+          pastByWs[key] = (pastByWs[key] || 0) + 1;
+        }
         json(res, 200, {
           items,
-          counts: { live: agentRecords.filter((r) => r.status === "live").length, past: agentRecords.filter((r) => r.status !== "live").length, subagents: 1, ...(lineageOnly ? { standalone } : {}) },
+          counts: {
+            live: agentRecords.filter((r) => r.status === "live").length,
+            past: agentRecords.filter((r) => r.status !== "live").length,
+            subagents: 1,
+            past_by_workspace: pastByWs,
+            ...(lineageOnly ? { standalone } : {}),
+          },
         });
         return true;
       }
@@ -994,9 +1169,21 @@ async function runDashboardAgentsGate(browser) {
       });
       assert.ok(lineageLinkHeight > 0 && lineageLinkHeight <= 28, `Inline parent link button must not inflate to 44px button chrome at ${vp.width}px (got ${lineageLinkHeight}px)`);
 
-      // Switch to Past -> verify ended cards & closed terminal alignment.
+      // Switch to Past -> verify ended cards are grouped by last-seen workspace + deleted workspace cue ("was: Legacy App")!
       await page.locator('#dashboard-agents .dashboard-segmented button[data-status-mode="past"]').click();
       await page.waitForFunction(() => document.querySelectorAll('#dashboard-agents .agent-card[data-agent-status="past"]').length >= 1);
+      const pastGroupedAudit = await page.evaluate(() => ({
+        groups: Array.from(document.querySelectorAll("#dashboard-agents .agent-group__name")).map((n) => n.textContent),
+        backendHandles: Array.from(document.querySelectorAll('#dashboard-agents .agent-group[data-group-kind="saved"] .agent-card')).map((c) => c.dataset.agentHandle),
+        noneHandles: Array.from(document.querySelectorAll('#dashboard-agents .agent-group[data-group-kind="none"] .agent-card')).map((c) => c.dataset.agentHandle),
+        wasWsTexts: Array.from(document.querySelectorAll("#dashboard-agents .agent-card__was-ws")).map((el) => el.textContent),
+      }));
+      assert.ok(pastGroupedAudit.groups.includes("Backend"), `Past mode must group under last-seen Backend workspace: ${JSON.stringify(pastGroupedAudit)}`);
+      assert.ok(pastGroupedAudit.backendHandles.includes("ag_k7v2aaad"), `ag_k7v2aaad must appear under Backend group: ${JSON.stringify(pastGroupedAudit)}`);
+      if (vp.width === 1440) {
+        assert.ok(pastGroupedAudit.noneHandles.includes("ag_k7v2aaae"), `Deleted workspace past agent must land in Not in a workspace: ${JSON.stringify(pastGroupedAudit)}`);
+        assert.ok(pastGroupedAudit.wasWsTexts.includes("was: Legacy App"), `Deleted workspace must show 'was: Legacy App' cue: ${JSON.stringify(pastGroupedAudit)}`);
+      }
       if (vp.width >= 1000) {
         const pastAlign = await page.evaluate(() => {
           const pastCards = Array.from(document.querySelectorAll('#dashboard-agents .agent-card[data-agent-status="past"]'));
@@ -1007,9 +1194,40 @@ async function runDashboardAgentsGate(browser) {
       }
 
       if (vp.width === 1440) {
-        // Test Lineage view: toggle [Lineage], verify pure-CSS tree-rail forest, collapse, standalone count, and ZERO inline style attributes!
-        await page.locator('#dashboard-agents .dashboard-agent-view-toggle button[data-agent-view="lineage"]').click();
-        await page.locator("#dashboard-agents ul.agent-lineage .lineage-node").first().waitFor({ state: "visible" });
+        // Wave 3B All mode: Backend shows live card + collapsed inner "Past 1" drawer; expanding opens ag_k7v2aaad and keeps focus!
+        await page.locator('#dashboard-agents .dashboard-segmented button[data-status-mode="all"]').click();
+        const backendDrawerBtn = page.locator(`#dashboard-agents .agent-past-drawer__toggle[data-workspace-key="${"1".repeat(32)}"]`);
+        await backendDrawerBtn.waitFor({ state: "visible" });
+        assert.equal(await backendDrawerBtn.getAttribute("aria-expanded"), "false", "All mode workspace past drawer must start collapsed");
+        assert.ok((await backendDrawerBtn.textContent() || "").includes("Past 1"), "Past drawer must show accurate count");
+        await backendDrawerBtn.focus();
+        await page.keyboard.press("Enter");
+        assert.equal(await backendDrawerBtn.getAttribute("aria-expanded"), "true", "Expanding inner past drawer must show ended agents");
+        assert.equal(await backendDrawerBtn.evaluate((el) => document.activeElement === el), true, "Expanding past drawer must preserve focus");
+        await page.locator('#dashboard-agents .agent-past-drawer__body .agent-card[data-agent-handle="ag_k7v2aaad"]').waitFor({ state: "visible" });
+
+        // Wave 3B "1 earlier" chip -> activates flat newest-first terminal timeline (no workspace wrappers) & clears cleanly!
+        const earlierChip = page.locator('#dashboard-agents .agent-card[data-agent-handle="ag_k7v2aaab"] button.agent-card__chip--earlier');
+        await earlierChip.waitFor({ state: "visible" });
+        assert.equal(await earlierChip.textContent(), "1 earlier");
+        await earlierChip.click();
+        await page.locator("#dashboard-agents .agent-timeline").waitFor({ state: "visible" });
+        const timelineAudit = await page.evaluate(() => ({
+          groups: document.querySelectorAll("#dashboard-agents .agent-group").length,
+          handles: Array.from(document.querySelectorAll("#dashboard-agents .agent-timeline .agent-card")).map((c) => c.dataset.agentHandle),
+          chipVisible: !document.querySelector("#dashboard-agents .dashboard-filter-chip")?.hidden,
+        }));
+        assert.equal(timelineAudit.groups, 0, "Terminal incarnation timeline must render flat without workspace cards");
+        assert.deepEqual(timelineAudit.handles, ["ag_k7v2aaab", "ag_k7v2aaad"], `Flat timeline must list live then earlier ended agents for that incarnation: ${JSON.stringify(timelineAudit)}`);
+        assert.equal(timelineAudit.chipVisible, true, "Terminal filter chip must appear in toolbar");
+        await page.locator("#dashboard-agents .dashboard-filter-chip__clear").click();
+        await page.locator("#dashboard-agents .agent-group").first().waitFor({ state: "visible" });
+
+        // Wave 3B parent fork-count chip (⑂ 1) -> jumps straight to Lineage & highlights ag_k7v2aaab!
+        const forksChip = page.locator('#dashboard-agents .agent-card[data-agent-handle="ag_k7v2aaab"] button.agent-card__chip--forks');
+        await forksChip.waitFor({ state: "visible" });
+        await forksChip.click();
+        await page.locator('#dashboard-agents ul.agent-lineage .lineage-node[data-node-key="ag_k7v2aaab"]').waitFor({ state: "visible" });
         const lineageAudit = await page.evaluate(() => {
           const nodes = Array.from(document.querySelectorAll("#dashboard-agents .lineage-node"));
           const inlineStyleCount = document.querySelector("#dashboard-agents").querySelectorAll("[style]").length;
@@ -1023,11 +1241,15 @@ async function runDashboardAgentsGate(browser) {
             nodeKeys: nodes.map((n) => n.dataset.nodeKey),
             inlineStyleCount,
             overlaps,
+            highlighted: document.querySelector('#dashboard-agents .lineage-node[data-node-key="ag_k7v2aaab"]')?.dataset.highlighted || "",
+            wsLabel: document.querySelector('#dashboard-agents .lineage-node[data-node-key="ag_k7v2aaab"] .persea-agent-row__workspace')?.textContent || "",
             footText: document.querySelector("#dashboard-agents .agent-lineage__foot")?.textContent || "",
             docOverflow: document.documentElement.scrollWidth > window.innerWidth + 1,
           };
         });
         assert.deepEqual(lineageAudit.nodeKeys, ["ag_k7v2aaab", "ag_k7v2aaac"], `expected parent -> fork lineage forest: ${JSON.stringify(lineageAudit)}`);
+        assert.equal(lineageAudit.highlighted, "true", "Jumping via fork-count chip must highlight target node in Lineage");
+        assert.equal(lineageAudit.wsLabel, "Backend", "Lineage node must show muted last workspace label");
         assert.equal(lineageAudit.inlineStyleCount, 0, "Dashboard Agents Lineage view must have ZERO inline style attributes");
         assert.equal(lineageAudit.overlaps, 0, `Dashboard Lineage action buttons overlapped text column: ${JSON.stringify(lineageAudit)}`);
         assert.equal(lineageAudit.docOverflow, false, "Lineage view must not overflow horizontally");
@@ -1048,8 +1270,15 @@ async function runDashboardAgentsGate(browser) {
         await page.locator('#dashboard-agents .dashboard-agent-view-toggle button[data-agent-view="list"]').click();
         await page.locator("#dashboard-agents .agent-card").first().waitFor({ state: "visible" });
 
-        // Test Edit dialog: 409 conflict preserves draft, then Save succeeds (200), includes Fork of selector.
+        // Wave 3B full-page Fork command button: shown on Claude Code, hidden on Antigravity!
         await page.locator('#dashboard-agents .dashboard-segmented button[data-status-mode="live"]').click();
+        const claudeCard = page.locator('#dashboard-agents .agent-card[data-agent-handle="ag_k7v2aaab"]');
+        await claudeCard.locator(".agent-card__disclosure").click();
+        await claudeCard.locator("button.agent-card__fork-btn").waitFor({ state: "visible" });
+        assert.ok((await claudeCard.locator("button.agent-card__fork-btn").getAttribute("title") || "").includes("claude --resume 11111111-2222-3333-4444-555555555555 --fork-session"));
+        await claudeCard.locator(".agent-card__disclosure").click();
+
+        // Test Edit dialog: 409 conflict preserves draft, then Save succeeds (200), includes Fork of selector.
         await page.locator('#dashboard-agents .agent-card[data-agent-handle="ag_k7v2aaab"] .agent-card__edit').click();
         const editDialog = page.locator("dialog.agent-edit-dialog");
         await editDialog.waitFor({ state: "visible" });
@@ -1088,12 +1317,19 @@ async function runDashboardAgentsGate(browser) {
         await termHistoryLink.click();
         await page.locator('#dashboard-agents .agent-card[data-agent-handle="ag_k7v2aaad"] .agent-card__details:not([hidden])').waitFor({ state: "visible" });
 
-        // Wave 2 Settings check: Browser notifications opt-in toggle exists and defaults to unchecked!
+        // Wave 2 + Wave 3B Settings check: Browser notifications opt-in toggle + Fork command prefix sanitization!
         await page.locator('.dashboard-navigation button[aria-controls="dashboard-settings"]').click();
         await page.locator('#dashboard-settings details.dashboard-agents-settings summary').click();
         const notifyToggle = page.locator('#dashboard-settings details.dashboard-agents-settings').getByLabel("Browser notifications (waiting & finished)");
         await notifyToggle.waitFor({ state: "visible" });
         assert.equal(await notifyToggle.isChecked(), false, "Browser notifications toggle must default to unchecked (opt-in)");
+        const codexPrefixInput = page.locator('#dashboard-settings input.dashboard-agent-fork-input[data-fork-provider="codex"]');
+        await codexPrefixInput.fill("codex; rm -rf /");
+        await codexPrefixInput.dispatchEvent("change");
+        assert.equal(await codexPrefixInput.getAttribute("aria-invalid"), "true", "Unsafe fork prefix must fail validation");
+        await codexPrefixInput.fill("codex --profile review");
+        await codexPrefixInput.dispatchEvent("change");
+        assert.equal(await codexPrefixInput.getAttribute("aria-invalid"), null, "Valid fork prefix must pass validation");
       }
       await ctx.close();
     }
