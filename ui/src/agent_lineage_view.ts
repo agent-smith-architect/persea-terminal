@@ -35,7 +35,6 @@ export type LineageTreeNode = Readonly<{
   childCount: number;
   collapsed: boolean;
   contextOnly: boolean;
-  continuationRunCount?: number;
 }>;
 
 export type LineageForestResult = Readonly<{
@@ -64,6 +63,43 @@ function computeDisplayRails(raw: readonly LineageRailKind[]): readonly LineageR
 }
 
 /**
+ * Returns every ancestor node key (registered handle, missing-parent key, or
+ * external parent key) above `targetHandle` in cycle-safe order so jumping to
+ * a node can persistently uncollapse its ancestors.
+ */
+export function lineageAncestorKeys(
+  records: readonly AgentRegistryRecord[],
+  targetHandle: string,
+): readonly string[] {
+  const byHandle = new Map<string, AgentRegistryRecord>();
+  for (const r of records) byHandle.set(r.handle, r);
+  const out: string[] = [];
+  const seen = new Set<string>([targetHandle]);
+  let cur: string | undefined = targetHandle;
+  while (cur) {
+    const rec = byHandle.get(cur);
+    const ln = rec?.lineage;
+    if (!ln) break;
+    if (ln.parentHandle && ln.parentHandle !== cur) {
+      if (byHandle.has(ln.parentHandle)) {
+        if (seen.has(ln.parentHandle)) break;
+        seen.add(ln.parentHandle);
+        out.push(ln.parentHandle);
+        cur = ln.parentHandle;
+        continue;
+      }
+      out.push(`missing:${ln.parentHandle}`);
+      break;
+    }
+    if (ln.parentAgentId && rec) {
+      out.push(`ext:${rec.provider.kind}:${ln.parentAgentId}`);
+    }
+    break;
+  }
+  return out;
+}
+
+/**
  * Builds a deterministic, cycle-safe pre-order outline forest from lineage
  * records (pure function, easy to unit-test).
  */
@@ -73,6 +109,7 @@ export function buildLineageForest(
     collapsedHandles?: ReadonlySet<string>;
     expandedHandles?: ReadonlySet<string>;
     matchedHandles?: ReadonlySet<string>;
+    ensureVisibleHandle?: string;
   }> = {},
 ): LineageForestResult {
   const byHandle = new Map<string, AgentRegistryRecord>();
@@ -194,6 +231,20 @@ export function buildLineageForest(
     return a.localeCompare(b);
   });
 
+  // If a specific node was jumped to (e.g. "View lineage (parent X)"), ensure
+  // every ancestor along its path is expanded even if previously collapsed.
+  const forcedExpandedKeys = new Set<string>();
+  if (opts.ensureVisibleHandle) {
+    let cur: string | undefined = opts.ensureVisibleHandle;
+    const seenAnc = new Set<string>();
+    while (cur && !seenAnc.has(cur)) {
+      seenAnc.add(cur);
+      const parent = parentOfKey.get(cur);
+      if (parent) forcedExpandedKeys.add(parent);
+      cur = parent;
+    }
+  }
+
   const nodes: LineageTreeNode[] = [];
   const emittedRecords = new Set<string>();
 
@@ -230,7 +281,7 @@ export function buildLineageForest(
       // When filtering/searching (matchedHandles active), always auto-expand
       // ancestors that lead to matching descendants so search hits are never
       // hidden inside previously collapsed parent nodes.
-      const collapsed = hasChildren && !opts.matchedHandles && (
+      const collapsed = hasChildren && !opts.matchedHandles && !forcedExpandedKeys.has(key) && (
         opts.collapsedHandles?.has(key)
           ? true
           : opts.expandedHandles?.has(key)
@@ -300,6 +351,7 @@ export function renderLineageForestDOM(
     error?: string;
     nowMs?: number;
     canInsertRef?: boolean;
+    highlightHandle?: string;
     doc?: Document;
   }>,
   callbacks: LineageViewCallbacks,
@@ -346,7 +398,7 @@ export function renderLineageForestDOM(
     heading.textContent = opts.hasFilter ? "No matching fork chains." : "No forks yet.";
     p.textContent = opts.hasFilter
       ? "Clear the filter or switch back to List view to see all agents."
-      : "Forks appear here automatically when Codex, Claude Code, Antigravity, or OpenCode report a parent session, or when a hook passes --parent-id. To link one by hand, open Edit on an agent and set Fork of.";
+      : "Forks appear here automatically for Codex and Claude Code when hooks are installed, or when a hook passes --parent-id. To link one by hand, open Edit on an agent and set Fork of.";
     const btn = doc.createElement("button");
     btn.type = "button";
     btn.textContent = "Show List";
@@ -366,6 +418,7 @@ export function renderLineageForestDOM(
     li.className = "lineage-node";
     li.dataset.depth = String(node.depth);
     li.dataset.nodeKey = node.key;
+    if (opts.highlightHandle && node.key === opts.highlightHandle) li.dataset.highlighted = "true";
     if (node.depth === 0 && i > 0) li.dataset.treeRoot = "true";
     if (node.edgeKind) li.dataset.edge = node.edgeKind;
     if (node.contextOnly) li.dataset.context = "true";

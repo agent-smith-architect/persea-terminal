@@ -278,13 +278,68 @@ func TestAgentMarkLiveTmuxAtomicFencingWithoutForce(t *testing.T) {
 	if err := runAgentCommand([]string{
 		"mark", "--tmux-socket", sock, "--pane", paneID, "--pid", strconv.Itoa(panePID),
 		"--kind", "claude", "--id", "forked-child-1", "--parent-id", "parent-conv-0", "--relation", "fork",
-		"--state", "working", "--gen", "gen-fork", "--force",
+		"--cwd", "/srv/original-launch", "--state", "working", "--gen", "gen-fork", "--force",
 	}, &out, &errBuf); err != nil {
 		t.Fatalf("mark with --parent-id failed: %v", err)
 	}
 	gotFork := run("display-message", "-p", "-t", paneID, "#{"+proto.AgentMarkerOption+"}")
 	if !strings.Contains(gotFork, `"parent_id":"parent-conv-0"`) || !strings.Contains(gotFork, `"rel":"fork"`) {
 		t.Fatalf("expected parent_id and rel in @persea_agent, got: %q", gotFork)
+	}
+
+	// Wave 3A: subsequent event for the SAME conversation with a drifted --cwd
+	// MUST preserve the original launch_cwd!
+	if err := runAgentCommand([]string{
+		"mark", "--tmux-socket", sock, "--pane", paneID, "--pid", strconv.Itoa(panePID),
+		"--kind", "claude", "--id", "forked-child-1", "--cwd", "/srv/original-launch/subdir",
+		"--state", "idle", "--update-only", "--force",
+	}, &out, &errBuf); err != nil {
+		t.Fatalf("same-conv update with drifted cwd failed: %v", err)
+	}
+	gotAfterDrift := run("display-message", "-p", "-t", paneID, "#{"+proto.AgentMarkerOption+"}")
+	mDrift, ok := proto.DecodeAgentMarker([]byte(gotAfterDrift))
+	if !ok || mDrift.LaunchCWD != "/srv/original-launch" {
+		t.Fatalf("same-conv update drifted launch_cwd: got %q (raw=%q)", mDrift.LaunchCWD, gotAfterDrift)
+	}
+	// --only-from-state attention MUST be a no-op while idle/working, and transition attention -> working!
+	if err := runAgentCommand([]string{
+		"mark", "--tmux-socket", sock, "--pane", paneID, "--pid", strconv.Itoa(panePID),
+		"--kind", "claude", "--id", "forked-child-1", "--state", "working",
+		"--update-only", "--only-from-state", "attention", "--force",
+	}, &out, &errBuf); err != nil {
+		t.Fatalf("only-from-state idle no-op failed: %v", err)
+	}
+	if mCheck, ok := proto.DecodeAgentMarker([]byte(run("display-message", "-p", "-t", paneID, "#{"+proto.AgentMarkerOption+"}"))); !ok || mCheck.State != proto.AgentStateIdle {
+		t.Fatalf("only-from-state attention unexpectedly mutated idle state: %+v", mCheck)
+	}
+	if err := runAgentCommand([]string{
+		"mark", "--tmux-socket", sock, "--pane", paneID, "--pid", strconv.Itoa(panePID),
+		"--kind", "claude", "--id", "forked-child-1", "--state", "attention", "--update-only", "--force",
+	}, &out, &errBuf); err != nil {
+		t.Fatalf("mark attention failed: %v", err)
+	}
+	if err := runAgentCommand([]string{
+		"mark", "--tmux-socket", sock, "--pane", paneID, "--pid", strconv.Itoa(panePID),
+		"--kind", "claude", "--id", "forked-child-1", "--state", "working",
+		"--update-only", "--only-from-state", "attention", "--force",
+	}, &out, &errBuf); err != nil {
+		t.Fatalf("only-from-state attention clear failed: %v", err)
+	}
+	if mCleared, ok := proto.DecodeAgentMarker([]byte(run("display-message", "-p", "-t", paneID, "#{"+proto.AgentMarkerOption+"}"))); !ok || mCleared.State != proto.AgentStateWorking {
+		t.Fatalf("only-from-state attention did not transition attention -> working: %+v", mCleared)
+	}
+	// Switching to a NEW conversation on the same PID captures its own launch_cwd.
+	if err := runAgentCommand([]string{
+		"mark", "--tmux-socket", sock, "--pane", paneID, "--pid", strconv.Itoa(panePID),
+		"--kind", "claude", "--id", "new-conv-2", "--cwd", "/srv/second-project",
+		"--state", "idle", "--force",
+	}, &out, &errBuf); err != nil {
+		t.Fatalf("new-conv mark failed: %v", err)
+	}
+	gotNewConv := run("display-message", "-p", "-t", paneID, "#{"+proto.AgentMarkerOption+"}")
+	mNew, ok := proto.DecodeAgentMarker([]byte(gotNewConv))
+	if !ok || mNew.LaunchCWD != "/srv/second-project" {
+		t.Fatalf("new conversation did not capture new launch_cwd: got %q", mNew.LaunchCWD)
 	}
 }
 

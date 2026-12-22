@@ -2259,10 +2259,18 @@ export class SessionSwitcherView {
     this.renderedAgentEntries = nextRendered;
     this.renderedPastEntries = nextRenderedPast;
     if (nextSections.length === 0) {
+      const hiddenSubagents = !showSubagents && (
+        this.inventory.sessions.some((s) => isAgentOccupantEnabled(s.agent, this.agentPrefs) && isSubagentRole(s.agent.role))
+        || this.pastAgents.some((r) => isAgentProviderEnabled(r.provider.kind, this.agentPrefs) && isSubagentRole(r.role))
+      );
       const empty = document.createElement("p");
       empty.className = "persea-session-switcher__empty";
       empty.setAttribute("role", "status");
-      empty.textContent = "No matching agents";
+      empty.textContent = isSearching
+        ? `No agents match \u201c${this.search.value.trim()}\u201d`
+        : hiddenSubagents
+          ? "Sub-agents are hidden"
+          : "No agents running";
       reconcileChildren(this.agentList, [empty]);
     } else {
       reconcileChildren(this.agentList, nextSections);

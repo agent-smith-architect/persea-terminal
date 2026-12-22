@@ -522,6 +522,7 @@ func runAgentMarkCommand(args []string, stdout, stderr io.Writer) error {
 	paneFlag := fs.String("pane", "", "explicit tmux pane ID (defaults to $TMUX_PANE)")
 	clearFlag := fs.Bool("clear", false, "clear @persea_agent strictly when PID, start time, generation, and ID match")
 	updateOnly := fs.Bool("update-only", false, "only update an existing marker owned by the same process and conversation (for delayed Stop/Notification hooks)")
+	onlyFromState := fs.String("only-from-state", "", "only apply update when the existing marker's state equals this value (e.g. attention)")
 	quiet := fs.Bool("quiet", false, "exit 0 silently when not in a valid foreground tmux pane (for hooks)")
 	check := fs.Bool("check", false, "inspect tmux pane context and print diagnostics without writing")
 	force := fs.Bool("force", false, "allow explicit --pane/--pid reconciliation without foreground TTY check")
@@ -678,8 +679,17 @@ func runAgentMarkCommand(args []string, stdout, stderr io.Writer) error {
 	if normKind == "" {
 		return fail(errors.New("valid --kind slug is required"))
 	}
+	onlyFrom := strings.ToLower(strings.TrimSpace(*onlyFromState))
+	if onlyFrom != "" && !proto.ValidAgentState(onlyFrom) {
+		return fail(fmt.Errorf("invalid --only-from-state %q (allowed: working, idle, attention, unknown)", *onlyFromState))
+	}
 	if *updateOnly {
 		if !updateOnlyAllowed(existing, candidate, normKind, explicitGen, idVal) {
+			return nil
+		}
+	}
+	if onlyFrom != "" {
+		if existing == nil || existing.State != onlyFrom {
 			return nil
 		}
 	}
@@ -719,12 +729,21 @@ func runAgentMarkCommand(args []string, stdout, stderr io.Writer) error {
 		existing.Kind == normKind &&
 		(idVal == "" || existing.ID == "" || existing.ID == idVal)
 
-	cwdVal := strings.TrimSpace(*launchCWD)
-	if cwdVal == "" {
-		if sameOwnerConv && existing.LaunchCWD != "" {
-			cwdVal = existing.LaunchCWD
-		} else if wd, err := os.Getwd(); err == nil {
-			cwdVal = wd
+	var cwdVal string
+	explicitCWD := strings.TrimSpace(*launchCWD)
+	cwdForceOverridden := false
+	if sameOwnerConv && existing.LaunchCWD != "" && (!*force || *updateOnly || explicitCWD == "") {
+		// Preserve the conversation's original launch directory across later
+		// lifecycle events (e.g. tool calls or shell cd) so resume/fork
+		// commands always launch in the directory where the session began.
+		// An explicit non-update `--force --cwd <path>` can still correct it.
+		cwdVal = existing.LaunchCWD
+	} else {
+		cwdVal = explicitCWD
+		if cwdVal == "" {
+			if wd, err := os.Getwd(); err == nil {
+				cwdVal = wd
+			}
 		}
 	}
 	if cwdVal != "" {
@@ -733,6 +752,9 @@ func runAgentMarkCommand(args []string, stdout, stderr io.Writer) error {
 			return fail(errors.New("invalid --cwd path"))
 		}
 		cwdVal = cleanCWD
+	}
+	if sameOwnerConv && *force && !*updateOnly && explicitCWD != "" && cwdVal != existing.LaunchCWD {
+		cwdForceOverridden = true
 	}
 
 	titleVal := strings.TrimSpace(*title)
@@ -770,11 +792,12 @@ func runAgentMarkCommand(args []string, stdout, stderr io.Writer) error {
 	}
 
 	// Preserve existing generation when updating the exact same process +
-	// conversation; mint a fresh generation on any new process or conversation
-	// switch (e.g. `/new`) so delayed hooks from the previous conversation fence cleanly.
+	// conversation; mint a fresh generation on any new process, conversation
+	// switch (e.g. `/new`), or explicit `--force --cwd` correction so delayed
+	// hooks fence cleanly and the registry picks up the corrected launch_cwd.
 	effGen := explicitGen
 	if effGen == "" {
-		if sameOwnerConv && existing.Gen != "" {
+		if sameOwnerConv && existing.Gen != "" && !cwdForceOverridden {
 			effGen = existing.Gen
 		} else {
 			effGen = randomMarkGen(candidate.PID, candidate.StartTime)

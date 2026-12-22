@@ -77,11 +77,21 @@ Add under `"hooks"`:
 
 ### 3. Codex (`codex`) — `~/.codex/hooks.json`
 
-Add entries to `SessionStart`, `UserPromptSubmit`, `Stop`, and `SessionEnd` invoking:
+Add entries to `SessionStart`, `UserPromptSubmit`, `PermissionRequest`,
+`PostToolUse`, `Stop`, and `SessionEnd` invoking:
 
 ```sh
 ~/.local/lib/persea-terminal/persea-agent-hook.sh --provider codex
 ```
+
+Notes for Codex hooks:
+- Pair `PermissionRequest` (`attention`) with `PostToolUse` (`working`) so a
+  "Needs attention" badge clears immediately once a tool approval is granted
+  rather than waiting for `Stop`. `PostToolUse` passes `--only-from-state attention`
+  so normal `working` tool calls exit immediately with zero tmux writes or
+  inventory refreshes.
+- Use `"timeout": 3` on `SessionEnd` so exiting a Codex session clears the pane
+  marker promptly without delaying shell return.
 
 ### 4. Cursor / Grok Build — `~/.cursor/hooks.json`
 
@@ -106,3 +116,17 @@ works automatically in both the Go core and UI with zero code changes:
 ```sh
 persea-terminal agent mark --kind persea --id "$SESSION_ID" --state working --cwd "$PWD" --quiet
 ```
+
+## Automatic fork detection
+
+When hooks are installed, `persea-agent-hook.sh` automatically captures fork
+parent IDs (`--parent-id <uuid> --relation fork`) for:
+- **Codex (`codex fork`)**: reads `payload.forked_from_id` from line 1 of
+  `transcript_path` on `SessionStart` (retrying on `UserPromptSubmit`).
+- **Claude Code (`/branch` and `claude --resume <uuid> --fork-session`)**:
+  reads `forkedFrom.sessionId` from `transcript_path` on `SessionStart` /
+  `UserPromptSubmit`, and inspects the invoking `claude` process's initial
+  `--resume <uuid> --fork-session` arguments on its first `SessionStart`.
+- **Any custom harness or wrapper**: pass `--parent-id <id> --relation fork`
+  directly to `persea-terminal agent mark`, or link conversations manually via
+  **Edit → Fork of** in the UI.

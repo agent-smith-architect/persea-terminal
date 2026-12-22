@@ -50,6 +50,12 @@ type publicAgentWorkspace struct {
 	Visits int    `json:"visits"`
 }
 
+type publicAgentLastWorkspace struct {
+	ID      string `json:"id"`
+	Name    string `json:"name"`
+	Deleted bool   `json:"deleted,omitempty"`
+}
+
 type publicAgentVisit struct {
 	Visit        uint32              `json:"visit"`
 	Server       string              `json:"server"`
@@ -97,61 +103,63 @@ type publicAgentLineage struct {
 // publicAgentSessionView is the unified projection returned by browser APIs,
 // agent API listings, and detail endpoints.
 type publicAgentSessionView struct {
-	Handle            string                 `json:"handle"`
-	Realm             string                 `json:"realm"`
-	Provider          publicAgentProvider    `json:"provider"`
-	AgentID           string                 `json:"agent_id"`
-	Role              string                 `json:"role,omitempty"`
-	Alias             string                 `json:"alias,omitempty"`
-	Description       string                 `json:"description,omitempty"`
-	Title             string                 `json:"title,omitempty"`
-	LaunchCWD         string                 `json:"launch_cwd,omitempty"`
-	Status            string                 `json:"status"` // "live" | "past" | "unknown"
-	FirstSeenAt       int64                  `json:"first_seen_at"`
-	LastActiveAt      int64                  `json:"last_active_at"`
-	EndedAt           *int64                 `json:"ended_at,omitempty"`
-	Revision          string                 `json:"revision"`
-	Live              *publicAgentLiveView   `json:"live,omitempty"`
-	Lineage           *publicAgentLineage    `json:"lineage,omitempty"`
-	Terminals         []publicAgentTerminal  `json:"terminals"`
-	Workspaces        []publicAgentWorkspace `json:"workspaces"`
-	CurrentWorkspaces []AgentWorkspaceRef    `json:"current_workspaces,omitempty"`
-	VisitCount        uint32                 `json:"visit_count"`
-	HistoryTruncated  bool                   `json:"history_truncated,omitempty"`
-	Visits            []publicAgentVisit     `json:"visits,omitempty"`
-	Commands          publicAgentCommands    `json:"commands"`
+	Handle            string                    `json:"handle"`
+	Realm             string                    `json:"realm"`
+	Provider          publicAgentProvider       `json:"provider"`
+	AgentID           string                    `json:"agent_id"`
+	Role              string                    `json:"role,omitempty"`
+	Alias             string                    `json:"alias,omitempty"`
+	Description       string                    `json:"description,omitempty"`
+	Title             string                    `json:"title,omitempty"`
+	LaunchCWD         string                    `json:"launch_cwd,omitempty"`
+	Status            string                    `json:"status"` // "live" | "past" | "unknown"
+	FirstSeenAt       int64                     `json:"first_seen_at"`
+	LastActiveAt      int64                     `json:"last_active_at"`
+	EndedAt           *int64                    `json:"ended_at,omitempty"`
+	Revision          string                    `json:"revision"`
+	Live              *publicAgentLiveView      `json:"live,omitempty"`
+	Lineage           *publicAgentLineage       `json:"lineage,omitempty"`
+	Terminals         []publicAgentTerminal     `json:"terminals"`
+	Workspaces        []publicAgentWorkspace    `json:"workspaces"`
+	CurrentWorkspaces []AgentWorkspaceRef       `json:"current_workspaces,omitempty"`
+	LastWorkspace     *publicAgentLastWorkspace `json:"last_workspace,omitempty"`
+	VisitCount        uint32                    `json:"visit_count"`
+	HistoryTruncated  bool                      `json:"history_truncated,omitempty"`
+	Visits            []publicAgentVisit        `json:"visits,omitempty"`
+	Commands          publicAgentCommands       `json:"commands"`
 }
 
 // agentRefDescriptor is the exported JSON schema written to on-demand
 // descriptor files and returned for Copy JSON. It deliberately omits private
 // broker witnesses, authorities, draft scopes, and capability handles.
 type agentRefDescriptor struct {
-	Schema            string                 `json:"schema"`
-	GeneratedAt       string                 `json:"generated_at"`
-	Handle            string                 `json:"handle"`
-	Realm             string                 `json:"realm"`
-	Provider          publicAgentProvider    `json:"provider"`
-	AgentID           string                 `json:"agent_id"`
-	Role              string                 `json:"role,omitempty"`
-	Alias             string                 `json:"alias,omitempty"`
-	Description       string                 `json:"description,omitempty"`
-	Title             string                 `json:"title,omitempty"`
-	LaunchCWD         string                 `json:"launch_cwd,omitempty"`
-	Status            string                 `json:"status"`
-	LiveState         string                 `json:"live_state,omitempty"`
-	FirstSeenAt       string                 `json:"first_seen_at"`
-	LastActiveAt      string                 `json:"last_active_at"`
-	EndedAt           *string                `json:"ended_at,omitempty"`
-	Lineage           *publicAgentLineage    `json:"lineage,omitempty"`
-	CurrentTerminals  []publicAgentTerminal  `json:"current_terminals"`
-	LastTerminal      *publicAgentTerminal   `json:"last_terminal,omitempty"`
-	Terminals         []publicAgentTerminal  `json:"terminals"`
-	CurrentWorkspaces []AgentWorkspaceRef    `json:"current_workspaces"`
-	Workspaces        []publicAgentWorkspace `json:"workspaces"`
-	VisitCount        uint32                 `json:"visit_count"`
-	HistoryTruncated  bool                   `json:"history_truncated,omitempty"`
-	Visits            []publicAgentVisit     `json:"visits"`
-	Commands          publicAgentCommands    `json:"commands"`
+	Schema            string                    `json:"schema"`
+	GeneratedAt       string                    `json:"generated_at"`
+	Handle            string                    `json:"handle"`
+	Realm             string                    `json:"realm"`
+	Provider          publicAgentProvider       `json:"provider"`
+	AgentID           string                    `json:"agent_id"`
+	Role              string                    `json:"role,omitempty"`
+	Alias             string                    `json:"alias,omitempty"`
+	Description       string                    `json:"description,omitempty"`
+	Title             string                    `json:"title,omitempty"`
+	LaunchCWD         string                    `json:"launch_cwd,omitempty"`
+	Status            string                    `json:"status"`
+	LiveState         string                    `json:"live_state,omitempty"`
+	FirstSeenAt       string                    `json:"first_seen_at"`
+	LastActiveAt      string                    `json:"last_active_at"`
+	EndedAt           *string                   `json:"ended_at,omitempty"`
+	Lineage           *publicAgentLineage       `json:"lineage,omitempty"`
+	CurrentTerminals  []publicAgentTerminal     `json:"current_terminals"`
+	LastTerminal      *publicAgentTerminal      `json:"last_terminal,omitempty"`
+	Terminals         []publicAgentTerminal     `json:"terminals"`
+	CurrentWorkspaces []AgentWorkspaceRef       `json:"current_workspaces"`
+	Workspaces        []publicAgentWorkspace    `json:"workspaces"`
+	LastWorkspace     *publicAgentLastWorkspace `json:"last_workspace,omitempty"`
+	VisitCount        uint32                    `json:"visit_count"`
+	HistoryTruncated  bool                      `json:"history_truncated,omitempty"`
+	Visits            []publicAgentVisit        `json:"visits"`
+	Commands          publicAgentCommands       `json:"commands"`
 }
 
 func publicProviderInfo(kind string) publicAgentProvider {
@@ -212,6 +220,21 @@ func sanitizeHandoffTextPart(raw string, maxRunes int) string {
 	clean = strings.ReplaceAll(clean, "`", "'")
 	clean = strings.ReplaceAll(clean, "$(", "$ (")
 	return strings.TrimSpace(clean)
+}
+
+func (s *Server) workspaceCatalog() map[string]string {
+	if s.workspaces == nil || s.workspaceErr != nil {
+		return nil
+	}
+	records, err := s.workspaces.list()
+	if err != nil {
+		return nil
+	}
+	out := make(map[string]string, len(records))
+	for _, rec := range records {
+		out[rec.WorkspaceID] = rec.Name
+	}
+	return out
 }
 
 func (s *Server) workspaceRefsBySession() map[string][]AgentWorkspaceRef {
@@ -595,9 +618,10 @@ func projectAgentRecord(
 	includeDraftScope bool,
 	live liveSessionLookupResult,
 	wsBySession map[string][]AgentWorkspaceRef,
+	wsCatalog map[string]string,
 	linMap map[string]resolvedAgentLineage,
 ) publicAgentSessionView {
-	view, _ := projectAgentRecordWithTerminals(rec, includeVisits, includeDraftScope, live, wsBySession, linMap)
+	view, _ := projectAgentRecordWithTerminals(rec, includeVisits, includeDraftScope, live, wsBySession, wsCatalog, linMap)
 	return view
 }
 
@@ -607,6 +631,7 @@ func projectAgentRecordWithTerminals(
 	includeDraftScope bool,
 	live liveSessionLookupResult,
 	wsBySession map[string][]AgentWorkspaceRef,
+	wsCatalog map[string]string,
 	linMap map[string]resolvedAgentLineage,
 ) (publicAgentSessionView, []projectedTerminalAgg) {
 	effStatus := "past"
@@ -819,6 +844,15 @@ func projectAgentRecordWithTerminals(
 		}
 	}
 
+	var lastWorkspace *publicAgentLastWorkspace
+	if ref, hasWS, deleted := resolveRecordLastWorkspace(&rec, wsCatalog); hasWS {
+		lastWorkspace = &publicAgentLastWorkspace{
+			ID:      ref.ID,
+			Name:    ref.Name,
+			Deleted: deleted,
+		}
+	}
+
 	return publicAgentSessionView{
 		Handle:            rec.Handle,
 		Realm:             rec.Realm,
@@ -839,6 +873,7 @@ func projectAgentRecordWithTerminals(
 		Terminals:         terminals,
 		Workspaces:        workspaces,
 		CurrentWorkspaces: currentWorkspaces,
+		LastWorkspace:     lastWorkspace,
 		VisitCount:        rec.VisitCount,
 		HistoryTruncated:  rec.HistoryTruncated,
 		Visits:            visits,
@@ -850,11 +885,12 @@ func buildAgentRefDescriptor(
 	rec AgentRegistryRecord,
 	live liveSessionLookupResult,
 	wsBySession map[string][]AgentWorkspaceRef,
+	wsCatalog map[string]string,
 	linMap map[string]resolvedAgentLineage,
 	now time.Time,
 	omitLaunchPaths bool,
 ) agentRefDescriptor {
-	view, termAggs := projectAgentRecordWithTerminals(rec, true, false, live, wsBySession, linMap)
+	view, termAggs := projectAgentRecordWithTerminals(rec, true, false, live, wsBySession, wsCatalog, linMap)
 	cmds := view.Commands
 	status := "ended"
 	liveState := ""
@@ -929,6 +965,7 @@ func buildAgentRefDescriptor(
 		Terminals:         view.Terminals,
 		CurrentWorkspaces: curWS,
 		Workspaces:        view.Workspaces,
+		LastWorkspace:     view.LastWorkspace,
 		VisitCount:        rec.VisitCount,
 		HistoryTruncated:  rec.HistoryTruncated,
 		Visits:            visits,
@@ -1027,7 +1064,7 @@ func (s *Server) listAgentSessions(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	for k, vals := range q {
 		switch k {
-		case "status", "q", "workspace", "terminal", "kind", "role", "realm", "since", "limit", "cursor", "refresh", "lineage":
+		case "status", "q", "workspace", "last_workspace", "terminal", "terminal_incarnation", "kind", "role", "realm", "since", "limit", "cursor", "refresh", "lineage":
 			if len(vals) != 1 {
 				writeAgentError(w, http.StatusBadRequest, "invalid_request", "duplicate query parameter "+k)
 				return
@@ -1085,23 +1122,34 @@ func (s *Server) listAgentSessions(w http.ResponseWriter, r *http.Request) {
 		live = s.cachedLiveSessionLookup(r.Context(), strings.TrimSpace(q.Get("realm")))
 	}
 	wsBySession := s.workspaceRefsBySession()
+	wsCatalog := s.workspaceCatalog()
 
 	isBrowser := !strings.HasPrefix(r.URL.Path, "/api/agent/v1/")
 	peerUID := s.agentRegistryPeerUIDFilter(r)
+	termInc := strings.TrimSpace(q.Get("terminal_incarnation"))
+	if termInc != "" {
+		if !isBrowser || len(termInc) > 512 {
+			writeAgentError(w, http.StatusBadRequest, "invalid_request", "invalid terminal_incarnation parameter")
+			return
+		}
+	}
 
 	items, linMap, nextCursor, counts, err := s.agentRegistry.list(agentRegistryFilter{
-		Realm:       strings.TrimSpace(q.Get("realm")),
-		BrokerUID:   peerUID,
-		Status:      status,
-		Kind:        strings.TrimSpace(q.Get("kind")),
-		Role:        strings.TrimSpace(q.Get("role")),
-		Workspace:   strings.TrimSpace(q.Get("workspace")),
-		Terminal:    strings.TrimSpace(q.Get("terminal")),
-		Query:       strings.TrimSpace(q.Get("q")),
-		Since:       since,
-		Limit:       limit,
-		Cursor:      strings.TrimSpace(q.Get("cursor")),
-		LineageOnly: lineageOnly,
+		Realm:               strings.TrimSpace(q.Get("realm")),
+		BrokerUID:           peerUID,
+		Status:              status,
+		Kind:                strings.TrimSpace(q.Get("kind")),
+		Role:                strings.TrimSpace(q.Get("role")),
+		Workspace:           strings.TrimSpace(q.Get("workspace")),
+		LastWorkspace:       strings.TrimSpace(q.Get("last_workspace")),
+		Terminal:            strings.TrimSpace(q.Get("terminal")),
+		TerminalIncarnation: termInc,
+		WorkspaceCatalog:    wsCatalog,
+		Query:               strings.TrimSpace(q.Get("q")),
+		Since:               since,
+		Limit:               limit,
+		Cursor:              strings.TrimSpace(q.Get("cursor")),
+		LineageOnly:         lineageOnly,
 	})
 	if err != nil {
 		writeAgentError(w, http.StatusServiceUnavailable, "agent_registry_unavailable", "")
@@ -1109,7 +1157,7 @@ func (s *Server) listAgentSessions(w http.ResponseWriter, r *http.Request) {
 	}
 	projected := make([]publicAgentSessionView, 0, len(items))
 	for _, rec := range items {
-		projected = append(projected, projectAgentRecord(rec, false, isBrowser, live, wsBySession, linMap))
+		projected = append(projected, projectAgentRecord(rec, false, isBrowser, live, wsBySession, wsCatalog, linMap))
 	}
 	resp := map[string]any{
 		"items":  projected,
@@ -1148,9 +1196,10 @@ func (s *Server) getAgentSessionDetail(w http.ResponseWriter, r *http.Request) {
 		rec = refreshed
 	}
 	wsBySession := s.workspaceRefsBySession()
+	wsCatalog := s.workspaceCatalog()
 	linMap := s.agentRegistry.lineageMap()
 	isBrowser := !strings.HasPrefix(r.URL.Path, "/api/agent/v1/")
-	view := projectAgentRecord(rec, true, isBrowser, live, wsBySession, linMap)
+	view := projectAgentRecord(rec, true, isBrowser, live, wsBySession, wsCatalog, linMap)
 	writeAgentJSON(w, http.StatusOK, view)
 }
 
@@ -1210,10 +1259,11 @@ func (s *Server) patchAgentSession(w http.ResponseWriter, r *http.Request) {
 			writeAgentError(w, http.StatusBadRequest, code, err.Error())
 		case errors.Is(err, errAgentRegistryConflict):
 			wsBySession := s.workspaceRefsBySession()
+			wsCatalog := s.workspaceCatalog()
 			linMap := s.agentRegistry.lineageMap()
 			isBrowser := !strings.HasPrefix(r.URL.Path, "/api/agent/v1/")
 			live := s.cachedLiveSessionLookup(r.Context(), updated.Realm)
-			view := projectAgentRecord(updated, false, isBrowser, live, wsBySession, linMap)
+			view := projectAgentRecord(updated, false, isBrowser, live, wsBySession, wsCatalog, linMap)
 			writeAgentJSON(w, http.StatusConflict, map[string]any{
 				"error":  "revision_conflict",
 				"record": view,
@@ -1226,10 +1276,11 @@ func (s *Server) patchAgentSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	wsBySession := s.workspaceRefsBySession()
+	wsCatalog := s.workspaceCatalog()
 	linMap := s.agentRegistry.lineageMap()
 	isBrowser := !strings.HasPrefix(r.URL.Path, "/api/agent/v1/")
 	live := s.cachedLiveSessionLookup(r.Context(), updated.Realm)
-	view := projectAgentRecord(updated, true, isBrowser, live, wsBySession, linMap)
+	view := projectAgentRecord(updated, true, isBrowser, live, wsBySession, wsCatalog, linMap)
 	writeAgentJSON(w, http.StatusOK, view)
 }
 
@@ -1405,7 +1456,8 @@ func (s *Server) materializeAgentSessionRef(w http.ResponseWriter, r *http.Reque
 	}
 
 	linMap := s.agentRegistry.lineageMap()
-	desc := buildAgentRefDescriptor(rec, live, wsBySession, linMap, time.Now().UTC(), crossRealm)
+	wsCatalog := s.workspaceCatalog()
+	desc := buildAgentRefDescriptor(rec, live, wsBySession, wsCatalog, linMap, time.Now().UTC(), crossRealm)
 	rawJSON, err := json.MarshalIndent(desc, "", "  ")
 	if err != nil || len(rawJSON) > agentRefDescriptorMaxBytes {
 		writeAgentError(w, http.StatusInternalServerError, "descriptor_failed", "")
@@ -1621,8 +1673,9 @@ func (s *Server) agentDescribeHandle(w http.ResponseWriter, r *http.Request, han
 		rec = refreshed
 	}
 	wsBySession := s.workspaceRefsBySession()
+	wsCatalog := s.workspaceCatalog()
 	linMap := s.agentRegistry.lineageMap()
-	desc := buildAgentRefDescriptor(rec, live, wsBySession, linMap, time.Now().UTC(), false)
+	desc := buildAgentRefDescriptor(rec, live, wsBySession, wsCatalog, linMap, time.Now().UTC(), false)
 
 	resolution := "ended"
 	if desc.Status == "unknown" {

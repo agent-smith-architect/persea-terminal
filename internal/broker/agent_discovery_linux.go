@@ -73,16 +73,16 @@ type discoveredAgent struct {
 }
 
 type codexLoadedThread struct {
-	ID             string
-	CWD            string
-	NormCWD        string
-	Name           string
-	State          string
-	ParentAgentID  string
-	LineageKind    string
-	UpdatedAt      int64
-	Ephemeral      bool
-	ThreadSource   string
+	ID            string
+	CWD           string
+	NormCWD       string
+	Name          string
+	State         string
+	ParentAgentID string
+	LineageKind   string
+	UpdatedAt     int64
+	Ephemeral     bool
+	ThreadSource  string
 }
 
 type discoveryCandidate struct {
@@ -851,17 +851,15 @@ func resolveClaudeProcess(ctx context.Context, env agentDiscoveryEnv, panePID in
 	}
 
 	var doc struct {
-		PID                 int             `json:"pid"`
-		ProcStart           json.RawMessage `json:"procStart"`
-		SessionID           string          `json:"sessionId"`
-		CWD                 string          `json:"cwd"`
-		Kind                string          `json:"kind"`
-		Tmux                string          `json:"tmux"`
-		Name                string          `json:"name"`
-		Status              string          `json:"status"`
-		UpdatedAt           int64           `json:"updatedAt"`
-		ForkedFromSessionID string          `json:"forkedFromSessionId"`
-		ForkedFrom          string          `json:"forkedFrom"`
+		PID       int             `json:"pid"`
+		ProcStart json.RawMessage `json:"procStart"`
+		SessionID string          `json:"sessionId"`
+		CWD       string          `json:"cwd"`
+		Kind      string          `json:"kind"`
+		Tmux      string          `json:"tmux"`
+		Name      string          `json:"name"`
+		Status    string          `json:"status"`
+		UpdatedAt int64           `json:"updatedAt"`
 	}
 	if err := json.Unmarshal(raw, &doc); err != nil {
 		return discoveredAgent{}, discoveryUnavailable
@@ -937,29 +935,16 @@ func resolveClaudeProcess(ctx context.Context, env agentDiscoveryEnv, panePID in
 	if repAt < 0 {
 		repAt = 0
 	}
-	parentID := ""
-	linKind := ""
-	candParent := strings.TrimSpace(doc.ForkedFromSessionID)
-	if candParent == "" {
-		candParent = strings.TrimSpace(doc.ForkedFrom)
-	}
-	if candParent != "" && proto.ValidAgentID(candParent) && candParent != doc.SessionID {
-		parentID = candParent
-		linKind = proto.AgentLineageFork
-	}
-
 	return discoveredAgent{
-		Kind:          "claude",
-		ID:            doc.SessionID,
-		State:         state,
-		LaunchCWD:     cleanCWD,
-		Title:         cleanTitle,
-		ParentAgentID: parentID,
-		LineageKind:   linKind,
-		ReportedAt:    repAt,
-		Source:        proto.AgentWitnessSourceProcess,
-		PID:           fg.PID,
-		Start:         fg.StartTime,
+		Kind:       "claude",
+		ID:         doc.SessionID,
+		State:      state,
+		LaunchCWD:  cleanCWD,
+		Title:      cleanTitle,
+		ReportedAt: repAt,
+		Source:     proto.AgentWitnessSourceProcess,
+		PID:        fg.PID,
+		Start:      fg.StartTime,
 	}, discoveryMatched
 }
 

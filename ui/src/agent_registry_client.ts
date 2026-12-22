@@ -39,6 +39,12 @@ export type AgentRegistryWorkspaceRef = Readonly<{
   name: string;
 }>;
 
+export type AgentRegistryLastWorkspace = Readonly<{
+  id: string;
+  name: string;
+  deleted?: boolean;
+}>;
+
 export type AgentRegistryVisit = Readonly<{
   visit: number;
   server: string;
@@ -99,6 +105,7 @@ export type AgentRegistryRecord = Readonly<{
   terminals: readonly AgentRegistryTerminal[];
   workspaces: readonly AgentRegistryWorkspace[];
   currentWorkspaces: readonly AgentRegistryWorkspaceRef[];
+  lastWorkspace?: AgentRegistryLastWorkspace;
   visitCount: number;
   historyTruncated: boolean;
   visits?: readonly AgentRegistryVisit[];
@@ -110,6 +117,7 @@ export type AgentRegistryCounts = Readonly<{
   past: number;
   subagents: number;
   standalone?: number;
+  pastByWorkspace?: Readonly<Record<string, number>>;
 }>;
 
 export type AgentSessionsListResponse = Readonly<{
@@ -122,7 +130,9 @@ export type AgentSessionsQuery = Readonly<{
   status?: "live" | "past" | "all";
   q?: string;
   workspace?: string;
+  lastWorkspace?: string;
   terminal?: string;
+  terminalIncarnation?: string;
   kind?: string;
   role?: string;
   realm?: string;
@@ -274,6 +284,20 @@ export function parseAgentRegistryRecord(raw: unknown): AgentRegistryRecord | un
     }
   }
 
+  let lastWorkspace: AgentRegistryLastWorkspace | undefined;
+  if (o.last_workspace && typeof o.last_workspace === "object" && !Array.isArray(o.last_workspace)) {
+    const lw = o.last_workspace as Record<string, unknown>;
+    const id = str(lw.id);
+    const name = str(lw.name);
+    if (id && name) {
+      lastWorkspace = Object.freeze({
+        id,
+        name,
+        ...(lw.deleted === true ? { deleted: true } : {}),
+      });
+    }
+  }
+
   let visits: AgentRegistryVisit[] | undefined;
   if (Array.isArray(o.visits)) {
     visits = [];
@@ -394,6 +418,7 @@ export function parseAgentRegistryRecord(raw: unknown): AgentRegistryRecord | un
     terminals: Object.freeze(terminals),
     workspaces: Object.freeze(workspaces),
     currentWorkspaces: Object.freeze(currentWorkspaces),
+    ...(lastWorkspace ? { lastWorkspace } : {}),
     visitCount: num(o.visit_count) ?? Math.max(1, terminals.length),
     historyTruncated: o.history_truncated === true,
     ...(visits ? { visits: Object.freeze(visits) } : {}),
@@ -410,7 +435,9 @@ export async function fetchAgentSessions(
   if (query.status) params.set("status", query.status);
   if (query.q) params.set("q", query.q);
   if (query.workspace) params.set("workspace", query.workspace);
+  if (query.lastWorkspace) params.set("last_workspace", query.lastWorkspace);
   if (query.terminal) params.set("terminal", query.terminal);
+  if (query.terminalIncarnation) params.set("terminal_incarnation", query.terminalIncarnation);
   if (query.kind) params.set("kind", query.kind);
   if (query.role) params.set("role", query.role);
   if (query.realm) params.set("realm", query.realm);
@@ -435,11 +462,21 @@ export async function fetchAgentSessions(
     }
   }
   const rawCounts = (raw.counts && typeof raw.counts === "object" ? raw.counts : {}) as Record<string, unknown>;
+  let pastByWorkspace: Record<string, number> | undefined;
+  if (rawCounts.past_by_workspace && typeof rawCounts.past_by_workspace === "object" && !Array.isArray(rawCounts.past_by_workspace)) {
+    const map: Record<string, number> = {};
+    for (const [k, v] of Object.entries(rawCounts.past_by_workspace as Record<string, unknown>)) {
+      const n = num(v);
+      if (k && n !== undefined && n >= 0) map[k] = n;
+    }
+    pastByWorkspace = Object.freeze(map);
+  }
   const counts: AgentRegistryCounts = Object.freeze({
     live: num(rawCounts.live) ?? 0,
     past: num(rawCounts.past) ?? 0,
     subagents: num(rawCounts.subagents) ?? 0,
     ...(num(rawCounts.standalone) !== undefined ? { standalone: num(rawCounts.standalone) } : {}),
+    ...(pastByWorkspace ? { pastByWorkspace } : {}),
   });
   return Object.freeze({
     items: Object.freeze(items),
@@ -638,6 +675,15 @@ export function buildAgentRecordDescriptorJSON(record: AgentRegistryRecord, nowM
     terminals,
     current_workspaces: record.currentWorkspaces.map((w) => ({ id: w.id, name: w.name })),
     workspaces: record.workspaces.map((w) => ({ id: w.id, name: w.name, visits: w.visits })),
+    ...(record.lastWorkspace
+      ? {
+        last_workspace: {
+          id: record.lastWorkspace.id,
+          name: record.lastWorkspace.name,
+          ...(record.lastWorkspace.deleted ? { deleted: true } : {}),
+        },
+      }
+      : {}),
     visit_count: record.visitCount,
     ...(record.historyTruncated ? { history_truncated: true } : {}),
     visits: (record.visits ?? []).map((v) => ({
