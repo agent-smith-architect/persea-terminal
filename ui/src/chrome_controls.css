@@ -172,15 +172,15 @@ body[data-persea-theme="rose-pine-dawn"],
 }
 .ws-workspace-header button.persea-tool--next-attn,
 .persea-unified-toolbar button.persea-tool--next-attn {
-  border-color: color-mix(in srgb, var(--agent-attention) 55%, transparent);
-  background: color-mix(in srgb, var(--agent-attention) 16%, var(--pc-chrome));
-  color: var(--agent-attention);
+  border-color: color-mix(in srgb, var(--agent-attention) 78%, var(--pc-border));
+  background: color-mix(in srgb, var(--agent-attention) 16%, var(--pc-bg));
+  color: var(--pc-fg);
   font-weight: 650;
 }
 .ws-workspace-header button.persea-tool--next-attn:hover:not(:disabled),
 .persea-unified-toolbar button.persea-tool--next-attn:hover:not(:disabled) {
   border-color: var(--agent-attention);
-  background: color-mix(in srgb, var(--agent-attention) 26%, var(--pc-chrome));
+  background: color-mix(in srgb, var(--agent-attention) 24%, var(--pc-bg));
   color: var(--pc-fg);
 }
 .persea-pill--done {
@@ -199,10 +199,10 @@ body[data-persea-theme="rose-pine-dawn"],
   height: var(--pc-h);
   min-height: var(--pc-h);
   padding: 0 8px;
-  border: 1px solid color-mix(in srgb, var(--agent-attention) 55%, transparent);
+  border: 1px solid color-mix(in srgb, var(--agent-attention) 78%, var(--pc-border));
   border-radius: var(--pc-r);
-  background: color-mix(in srgb, var(--agent-attention) 16%, var(--pc-chrome));
-  color: var(--agent-attention);
+  background: color-mix(in srgb, var(--agent-attention) 16%, var(--pc-bg));
+  color: var(--pc-fg);
   font: 650 11.5px/1 Inter, ui-sans-serif, system-ui, sans-serif;
   white-space: nowrap;
   cursor: pointer;
