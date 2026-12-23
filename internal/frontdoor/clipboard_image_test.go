@@ -63,7 +63,7 @@ func TestClipboardImageAPIContractAndIndependentTextStorage(t *testing.T) {
 		{"image/png", oraclePNG(t, 1, 1)}, {"image/jpeg", oracleJPEG(t)}, {"image/gif", oracleGIF(t)}, {"image/webp", oracleWebP()},
 	} {
 		clock = clock.Add(time.Second)
-		created := clipboardImageRequest(t, s, http.MethodPost, "", fixture.media, fixture.body, func(r *http.Request) { r.Header.Set(clipboardImageOriginHeader, " phone ") })
+		created := clipboardImageRequest(t, s, http.MethodPost, "", fixture.media, fixture.body, func(r *http.Request) { r.Header.Set(clipboardOriginHeader, " phone ") })
 		if created.Code != http.StatusCreated {
 			t.Fatalf("upload %s: %d %s", fixture.media, created.Code, created.Body.String())
 		}
@@ -160,11 +160,11 @@ func TestClipboardImageAPIAuthCSRFAndClosedRequestGrammar(t *testing.T) {
 		assertBoundedRefusal(t, name, clipboardImageRequest(t, s, http.MethodPost, "", "image/png", png, mutate), http.StatusUnsupportedMediaType)
 	}
 	for name, origin := range map[string]string{"control": "private\x00name", "long": strings.Repeat("x", 33), "invalid UTF8": string([]byte{0xff})} {
-		assertBoundedRefusal(t, name, clipboardImageRequest(t, s, http.MethodPost, "", "image/png", png, func(r *http.Request) { r.Header.Set(clipboardImageOriginHeader, origin) }), http.StatusBadRequest, "private")
+		assertBoundedRefusal(t, name, clipboardImageRequest(t, s, http.MethodPost, "", "image/png", png, func(r *http.Request) { r.Header.Set(clipboardOriginHeader, origin) }), http.StatusBadRequest, "private")
 	}
 	assertBoundedRefusal(t, "multiple origins", clipboardImageRequest(t, s, http.MethodPost, "", "image/png", png, func(r *http.Request) {
-		r.Header.Add(clipboardImageOriginHeader, "phone")
-		r.Header.Add(clipboardImageOriginHeader, "laptop")
+		r.Header.Add(clipboardOriginHeader, "phone")
+		r.Header.Add(clipboardOriginHeader, "laptop")
 	}), http.StatusBadRequest)
 	if items, err := s.clipboardImages.list(); err != nil || len(items) != 1 {
 		t.Fatal("refusals changed image store")
@@ -520,7 +520,7 @@ func TestClipboardImageAPILogsNoBodiesOrFilenames(t *testing.T) {
 	log.SetOutput(&output)
 	defer log.SetOutput(previous)
 	body := append(oraclePNG(t, 1, 1), []byte("PRIVATE-BODY-SENTINEL")...)
-	w := clipboardImageRequest(t, s, http.MethodPost, "", "image/png", body, func(r *http.Request) { r.Header.Set(clipboardImageOriginHeader, "PRIVATE-FILENAME.png") })
+	w := clipboardImageRequest(t, s, http.MethodPost, "", "image/png", body, func(r *http.Request) { r.Header.Set(clipboardOriginHeader, "PRIVATE-FILENAME.png") })
 	if w.Code != http.StatusCreated {
 		t.Fatal(w.Code)
 	}

@@ -1,9 +1,10 @@
-import { isStorableSnippetBody, snippetLabelFromBody, type SnippetOutcome, type SnippetRecord, type SnippetServicePort, type SnippetSnapshot } from "./snippet_client";
+import { SNIPPET_BODY_MAX_LABEL, SNIPPET_JSON_BODY_MAX_BYTES, SNIPPET_JSON_BODY_MAX_LABEL, SnippetTextError, exceedsUTF8Bytes, isStorableSnippetBody, snippetLabelFromBody, snippetPreviewText, snippetTextURL, type SnippetOutcome, type SnippetRecord, type SnippetServicePort, type SnippetSnapshot } from "./snippet_client";
 import { CLIPBOARD_IMAGE_TYPES, ClipboardImages, clipboardImageErrorMessage, clipboardImageFilename, clipboardImageURL, documentClipboardImages, type ClipboardImage, type ClipboardImagesSnapshot } from "./clipboard_images";
 import { ClipboardPreferencesService, documentClipboardPreferences } from "./clipboard_preferences";
 import { RETENTION_SECONDS, clipboardRetentionLabel, isClipboardRetentionSeconds, type ClipboardRetentionSeconds } from "./clipboard_retention";
 import { clipboardIcon, type ClipboardIcon } from "./clipboard_icons";
 import { ClipboardFeedback, type ClipboardNoticeKind } from "./clipboard_feedback";
+import { attachmentSizeLabel } from "./composer_attachments";
 import "./clipboard_panel.css";
 
 type Delivery = Readonly<{ accepted: boolean; message: string; afterClose?: () => void }>;
@@ -19,15 +20,27 @@ type Options = Readonly<{ text: SnippetServicePort; images?: ClipboardImages; pr
 type Item = Readonly<{ kind: "text"; record: SnippetRecord }> | Readonly<{ kind: "image"; record: ClipboardImage }>;
 type View = "list" | "text" | "image" | "add" | "settings";
 
+// Above this size a textarea stalls the page, and one terminal paste cannot
+// carry the text (attachment_protocol.MAX_INPUT_BYTES), so the panel shows a
+// read-only preview and offers the text as a file.
+const EDITABLE_TEXT_MAX_BYTES = 256 << 10;
+
+const TEXT_REFUSED = `Enter nonempty text up to ${SNIPPET_BODY_MAX_LABEL}, without terminal control characters.`;
+
 function el<K extends keyof HTMLElementTagNameMap>(tag: K, className = "", text = ""): HTMLElementTagNameMap[K] {
   const node = document.createElement(tag); node.className = className; node.textContent = text; return node;
 }
 function textOutcome(outcome: SnippetOutcome): string {
   if (outcome === "full") return "Your clipboard is full. Delete an item before adding another.";
-  if (outcome === "too_large") return "Shared text can contain up to 16 KB.";
+  if (outcome === "too_large") return `Shared text can contain up to ${SNIPPET_BODY_MAX_LABEL}.`;
   if (outcome === "conflict") return "This item changed on another device. Go back to the list to see the latest version.";
   if (outcome === "refused") return "This change could not be saved. Reload the page and try again.";
   return "Shared text is unavailable. Check your connection and try again.";
+}
+function textReadMessage(error: unknown): string {
+  const reason = error instanceof SnippetTextError ? error.reason : "unavailable";
+  if (reason === "gone") return "This item has expired or was deleted. Choose another item.";
+  return textOutcome(reason === "changed" ? "conflict" : "unavailable");
 }
 function remaining(expiresAt: string | null): string {
   if (!expiresAt) return "No expiry";
@@ -51,7 +64,7 @@ function live(item: Item): boolean { return !item.record.expiresAt || Date.parse
 function itemID(item: Item): string { return item.kind + ":" + item.record.id; }
 function textBody(value: string): string { return value.replace(/\r\n?/g, "\n"); }
 function itemTitle(item: Item): string {
-  return item.kind === "image" ? "Image" : snippetLabelFromBody(item.record.body) || "Text";
+  return item.kind === "image" ? "Image" : snippetLabelFromBody(snippetPreviewText(item.record)) || "Text";
 }
 function clipboardBlobToFile(blob: Blob, index: number): File {
   const ext = blob.type === "image/jpeg" ? "jpg" : blob.type === "image/gif" ? "gif" : blob.type === "image/webp" ? "webp" : "png";
@@ -159,9 +172,8 @@ export class ClipboardPanel {
     });
     this.element.addEventListener("copy", (event) => {
       if (!event.isTrusted || !(event.target instanceof HTMLTextAreaElement)) return;
-      const input = event.target, value = textBody(input.value.slice(input.selectionStart, input.selectionEnd));
-      // Copying an existing item is use, not a retention renewal.
-      if (value && isStorableSnippetBody(value) && !this.alreadyShared(value)) void this.options.text.createClip(value);
+      const input = event.target;
+      this.shareInBackground(textBody(input.value.slice(input.selectionStart, input.selectionEnd)));
     });
   }
   private button(label: string, action: (event: Event) => void, accessible = label): HTMLButtonElement {
@@ -293,7 +305,7 @@ export class ClipboardPanel {
   }
   private items(): Item[] {
     const query = this.query.toLocaleLowerCase().trim();
-    return this.allItems().filter((item) => !query || (item.kind === "text" ? item.record.label + "\n" + item.record.body + "\n" + item.record.origin : "image " + item.record.mediaType + " " + item.record.origin).toLocaleLowerCase().includes(query));
+    return this.allItems().filter((item) => !query || (item.kind === "text" ? item.record.label + "\n" + item.record.body + item.record.bodyPreview + "\n" + item.record.origin : "image " + item.record.mediaType + " " + item.record.origin).toLocaleLowerCase().includes(query));
   }
   private focusItem(id: string): void {
     const row = Array.from(this.list.children).find((node) => node instanceof HTMLElement && node.dataset.clipboardItem === id);
@@ -331,21 +343,21 @@ export class ClipboardPanel {
     for (const item of items) {
       const id = itemID(item), row = el("div", "persea-clipboard__item");
       row.dataset.clipboardItem = id; row.setAttribute("role", "listitem");
-      const open = this.button("", () => item.kind === "text" ? this.showText(item.record) : this.showImage(item.record), (item.kind === "text" ? "Edit text: " : "Preview ") + itemTitle(item));
+      const open = this.button("", () => item.kind === "text" ? this.showText(item.record) : this.showImage(item.record), (item.kind === "image" || item.record.bodyBytes > EDITABLE_TEXT_MAX_BYTES ? "Preview " : "Edit text: ") + itemTitle(item));
       open.className = "persea-clipboard__open"; open.dataset.clipboardFocus = id + ":open";
       if (item.kind === "image") {
         const thumbnail = el("img", "persea-clipboard__thumbnail"); thumbnail.src = clipboardImageURL(item.record); thumbnail.alt = ""; thumbnail.loading = "lazy";
         open.append(thumbnail);
       }
       const text = el("span", "persea-clipboard__item-content");
-      text.append(el("span", "persea-clipboard__preview", item.kind === "text" ? item.record.body : "Image"));
-      const kind = item.kind === "image" ? item.record.mediaType.replace("image/", "").toUpperCase() + " · " + Math.ceil(item.record.byteSize/1024) + " KB" : "Text";
+      text.append(el("span", "persea-clipboard__preview", item.kind === "text" ? snippetPreviewText(item.record) : "Image"));
+      const kind = item.kind === "image" ? item.record.mediaType.replace("image/", "").toUpperCase() + " · " + Math.ceil(item.record.byteSize/1024) + " KB" : item.record.bodyBytes ? "Text · " + attachmentSizeLabel(item.record.bodyBytes) : "Text";
       text.append(el("span", "persea-clipboard__meta", [kind, item.record.origin].filter(Boolean).join(" · ")));
       const chevron = el("span", "persea-clipboard__chevron"); chevron.append(clipboardIcon("chevron")); open.append(text, chevron);
       const remove = this.iconButton("trash", "Delete item", () => { void this.remove(item); });
       remove.classList.add("persea-clipboard__delete"); remove.dataset.clipboardFocus = id + ":delete";
       const actions = el("div", "persea-clipboard__row-actions");
-      const copy = this.iconButton("copy", "Copy to device", () => { void (item.kind === "text" ? this.copyText(item.record.body) : this.copyImage(item.record)); });
+      const copy = this.iconButton("copy", "Copy to device", () => { void (item.kind === "text" ? this.copyItemText(item.record) : this.copyImage(item.record)); });
       copy.dataset.clipboardFocus = id + ":copy";
       if (item.kind === "image" && (!navigator.clipboard?.write || typeof ClipboardItem === "undefined")) {
         copy.dataset.clipboardUnavailable = "true"; copy.title = "Open the image to download it; this browser cannot copy images.";
@@ -353,14 +365,14 @@ export class ClipboardPanel {
       actions.append(copy);
       if (this.options.terminal) {
         const reason = unavailableReason || (item.kind === "image" && !this.options.terminal.canAttach() ? "Image attachments are unavailable for this terminal." : "");
-        const accessible = item.kind === "text" ? "Paste text to terminal" : "Insert image";
+        const accessible = item.kind === "image" ? "Insert image" : this.attachesText(item.record) ? "Attach text as a file" : "Paste text to terminal";
         const paste = this.button("", (event) => {
           if (item.kind === "text") this.pasteText(item.record, event); else void this.attachImage(item.record, event);
         }, accessible);
         paste.className = "persea-clipboard__paste";
         paste.title = reason || accessible;
         paste.dataset.clipboardFocus = id + ":paste";
-        paste.append(clipboardIcon("paste"), el("span", "", item.kind === "text" ? "Paste" : "Insert"));
+        paste.append(clipboardIcon("paste"), el("span", "", item.kind === "image" ? "Insert" : this.attachesText(item.record) ? "Attach" : "Paste"));
         if (reason) { paste.dataset.clipboardUnavailable = "true"; }
         actions.append(paste);
       }
@@ -407,8 +419,27 @@ export class ClipboardPanel {
     this.notice(); this.footer.replaceChildren(); this.footer.classList.remove("persea-clipboard__footer--tools"); this.setBusy(false);
   }
   private showText(record: SnippetRecord): void {
+    if (record.bodyBytes > EDITABLE_TEXT_MAX_BYTES) this.showTextPreview(record);
+    else if (record.bodyBytes > 0) void this.withItemText(record, (text) => this.showTextEditor(record, text));
+    else this.showTextEditor(record, record.body);
+  }
+  private showTextPreview(record: SnippetRecord): void {
+    this.editorItem = "text:" + record.id; this.previewHeader("text", "Text");
+    const preview = el("p", "persea-clipboard__excerpt", snippetPreviewText(record) + "…");
+    const note = el("p", "persea-clipboard__note", `This is the start of ${attachmentSizeLabel(record.bodyBytes)} of text, too long to edit here. ${this.options.terminal ? "Copy, Download and Attach use" : "Copy and Download use"} all of it.`);
+    this.content.replaceChildren(preview, note);
+    const done = this.button("Done", () => this.showList("text:" + record.id)); done.dataset.clipboardDismiss = "true";
+    const copy = this.button("Copy", () => { void this.copyItemText(record); }, "Copy to device");
+    const download = el("a", "persea-clipboard__download", "Download"); download.href = snippetTextURL(record); download.download = "clipboard.txt"; download.setAttribute("aria-label", "Download text");
+    this.footer.append(done, copy, download);
+    if (this.options.terminal) {
+      const attach = this.destinationButton("Attach", (event) => this.pasteText(record, event)); attach.setAttribute("aria-label", "Attach text as a file");
+      this.footer.append(attach);
+    }
+  }
+  private showTextEditor(record: SnippetRecord, body: string): void {
     this.editorItem = "text:" + record.id; this.previewHeader("text", "Edit text");
-    const input = el("textarea", "persea-clipboard__text"); input.value = record.body; input.spellcheck = false; input.setAttribute("aria-label", "Clipboard text");
+    const input = el("textarea", "persea-clipboard__text"); input.value = body; input.spellcheck = false; input.setAttribute("aria-label", "Clipboard text");
     this.content.replaceChildren(input, el("p", "persea-clipboard__note", "Save updates this shared item and renews its expiry. It does not paste into the terminal."));
     const cancel = this.button("Cancel", () => this.showList("text:" + record.id)); cancel.dataset.clipboardDismiss = "true";
     if (this.options.terminal) {
@@ -461,10 +492,9 @@ export class ClipboardPanel {
         const body = textBody(input.value);
         const result = this.options.terminal!.send(body, event);
         if (result.accepted) {
-          const shouldShare = this.textSnapshot.status !== "unavailable" && isStorableSnippetBody(body) && !this.alreadyShared(body);
           this.close();
           result.afterClose?.();
-          if (shouldShare) void this.options.text.createClip(body).catch(() => undefined);
+          this.shareInBackground(body);
         } else {
           this.notice(result.message);
         }
@@ -513,7 +543,8 @@ export class ClipboardPanel {
   }
   private async saveText(record: SnippetRecord, value: string): Promise<void> {
     const body = textBody(value);
-    if (!isStorableSnippetBody(body)) { this.notice("Enter nonempty text up to 16 KB, without terminal control characters."); return; }
+    if (exceedsUTF8Bytes(body, SNIPPET_JSON_BODY_MAX_BYTES)) { this.notice(`Edited text can contain up to ${SNIPPET_JSON_BODY_MAX_LABEL}.`); return; }
+    if (!isStorableSnippetBody(body)) { this.notice(TEXT_REFUSED); return; }
     const lifetime = this.lifetime; this.setBusy(true);
     try {
       const outcome = await this.options.text.updateText(record, body);
@@ -525,7 +556,7 @@ export class ClipboardPanel {
   }
   private async addText(value: string): Promise<void> {
     const body = textBody(value);
-    if (!isStorableSnippetBody(body)) { this.notice("Enter nonempty text up to 16 KB, without terminal control characters."); return; }
+    if (!isStorableSnippetBody(body)) { this.notice(TEXT_REFUSED); return; }
     const lifetime = this.lifetime; this.setBusy(true);
     try {
       const outcome = await this.options.text.createClip(body);
@@ -538,8 +569,31 @@ export class ClipboardPanel {
   private pasteText(record: SnippetRecord, event: Event): void {
     const reason = this.unavailable(); if (reason) { this.notice(reason); return; }
     if (!live({ kind: "text", record })) { this.renderList(); this.notice("This item has expired. Choose another item."); return; }
-    const result = this.options.terminal!.send(record.body, event);
+    if (record.bodyBytes === 0) { this.deliverText(record.body, event); return; }
+    void this.withItemText(record, (text) => {
+      // The terminal may have changed while the text was on its way.
+      const currentReason = this.unavailable(); if (currentReason) { this.notice(currentReason); return; }
+      this.deliverText(text, event);
+    });
+  }
+  private deliverText(text: string, event: Event): void {
+    const result = this.options.terminal!.send(text, event);
     if (result.accepted) { this.close(); result.afterClose?.(); } else this.notice(result.message);
+  }
+  /** Whether pasting this item attaches a file instead of typing its text. */
+  private attachesText(record: SnippetRecord): boolean {
+    return record.bodyBytes > EDITABLE_TEXT_MAX_BYTES && this.options.terminal?.canAttach() === true;
+  }
+  /** Reads a large item, then continues only if this view is still current. */
+  private async withItemText(record: SnippetRecord, use: (text: string) => void): Promise<void> {
+    const lifetime = this.lifetime; this.setBusy(true); this.notice("Loading the text…", "progress");
+    try {
+      const text = await this.options.text.readText(record);
+      if (lifetime !== this.lifetime || !this.element.open) return;
+      this.setBusy(false); this.notice(); use(text);
+    } catch (error) {
+      if (lifetime === this.lifetime) { this.setBusy(false); this.notice(textReadMessage(error)); }
+    }
   }
   private async setExpiry(item: Item, seconds: ClipboardRetentionSeconds): Promise<void> {
     const lifetime = this.lifetime; this.setBusy(true); this.notice("Saving expiry…", "progress");
@@ -601,13 +655,11 @@ export class ClipboardPanel {
           if (texts.length) this.options.terminal.draftText?.(textBody(texts.join("\n")), event);
           // Share in the background after local delivery so store outages or
           // size limits never block pasting into the terminal.
-          const canShareText = this.textSnapshot.status !== "unavailable";
           const canShareImage = this.imageSnapshot.status !== "unavailable";
-          const sharedTexts = canShareText ? texts.map((value) => textBody(value)).filter((body) => isStorableSnippetBody(body) && !this.alreadyShared(body)) : [];
           this.close();
           acceptedResult.afterClose?.();
           if (canShareImage) for (const image of images) void this.images.add(image).catch(() => undefined);
-          for (const body of sharedTexts) void this.options.text.createClip(body).catch(() => undefined);
+          for (const value of texts) this.shareInBackground(textBody(value));
           return;
         }
         this.notice(lastFailure);
@@ -617,10 +669,9 @@ export class ClipboardPanel {
         const body = textBody(texts.join("\n"));
         const delivery = this.options.terminal.send(body, event);
         if (delivery.accepted) {
-          const shouldShare = this.textSnapshot.status !== "unavailable" && isStorableSnippetBody(body) && !this.alreadyShared(body);
           this.close();
           delivery.afterClose?.();
-          if (shouldShare) void this.options.text.createClip(body).catch(() => undefined);
+          this.shareInBackground(body);
         } else {
           this.notice(delivery.message);
         }
@@ -659,7 +710,7 @@ export class ClipboardPanel {
       for (const image of images) { await this.images.add(image); added++; if (lifetime !== this.lifetime) return; }
       for (const value of texts) {
         const body = textBody(value);
-        if (!isStorableSnippetBody(body)) { this.notice((added ? added + " item(s) added. " : "") + "Text must be at most 16 KB, without terminal control characters."); return; }
+        if (!isStorableSnippetBody(body)) { this.notice((added ? added + " item(s) added. " : "") + `Text must be at most ${SNIPPET_BODY_MAX_LABEL}, without terminal control characters.`); return; }
         const outcome = await this.options.text.createClip(body);
         if (lifetime !== this.lifetime) return;
         if (outcome !== "ok") { this.notice((added ? added + " item(s) added. " : "") + textOutcome(outcome)); return; }
@@ -680,8 +731,42 @@ export class ClipboardPanel {
     } catch { if (lifetime === this.lifetime) this.notice("Copy was refused. Open the text, select it, and use your device's Copy command."); }
     finally { if (lifetime === this.lifetime) this.setBusy(false); }
   }
-  private alreadyShared(body: string): boolean {
-    return this.allItems().some((item) => item.kind === "text" && item.record.body === body);
+  private async copyItemText(record: SnippetRecord): Promise<void> {
+    if (record.bodyBytes === 0) { await this.copyText(record.body); return; }
+    const lifetime = this.lifetime;
+    const text = this.options.text.readText(record); void text.catch(() => undefined);
+    try {
+      // As for images, Safari needs write() in the original gesture; the
+      // promised text may arrive later.
+      let write: Promise<void>;
+      if (typeof ClipboardItem === "function" && typeof navigator.clipboard?.write === "function") {
+        const representation = text.then((value) => new Blob([value], { type: "text/plain" })); void representation.catch(() => undefined);
+        write = navigator.clipboard.write([new ClipboardItem({ "text/plain": representation })]);
+      } else write = text.then((value) => navigator.clipboard.writeText(value));
+      this.setBusy(true); this.notice("Copying the text…", "progress"); await write;
+      this.options.text.acknowledgeClipboard(await text);
+      if (lifetime === this.lifetime) this.notice("Copied to this device.", "success");
+    } catch {
+      const message = await text.then(() => "Copy was refused. Open the text and use Download, or select it and use your device's Copy command.", textReadMessage);
+      if (lifetime === this.lifetime) this.notice(message);
+    } finally { if (lifetime === this.lifetime) this.setBusy(false); }
+  }
+  /** Shares text after its local use, so an outage never blocks that use. */
+  private shareInBackground(body: string): void {
+    if (this.textSnapshot.status === "unavailable" || !isStorableSnippetBody(body)) return;
+    // Using an existing item is not a retention renewal.
+    void this.alreadyShared(body).then((shared) => shared ? undefined : this.options.text.createClip(body)).catch(() => undefined);
+  }
+  private async alreadyShared(body: string): Promise<boolean> {
+    const records = this.allItems().flatMap((item) => item.kind === "text" ? [item.record] : []);
+    if (records.some((record) => record.bodyBytes === 0 && record.body === body)) return true;
+    if (!records.some((record) => record.bodyBytes > 0) || !globalThis.crypto?.subtle) return false;
+    const bytes = new TextEncoder().encode(body);
+    const candidates = records.filter((record) => record.bodyBytes === bytes.length);
+    if (!candidates.length) return false;
+    const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
+    const hash = Array.from(digest, (byte) => byte.toString(16).padStart(2, "0")).join("");
+    return candidates.some((record) => record.bodySHA256 === hash);
   }
   private async png(image: ClipboardImage): Promise<Blob> {
     const file = await this.images.file(image);

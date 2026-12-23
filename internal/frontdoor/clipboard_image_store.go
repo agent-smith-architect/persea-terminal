@@ -98,30 +98,7 @@ func newClipboardImageStore(path string, maxImageBytes int, now func() time.Time
 	if !filepath.IsAbs(path) || filepath.Clean(path) != path || maxImageBytes <= 0 || maxImageBytes > proto.MaxImage {
 		return nil, errClipboardImageUnavailable
 	}
-	parent := filepath.Dir(path)
-	if err := validateStoreParent(parent, "image clipboard", errClipboardImageUnavailable); err != nil {
-		return nil, errClipboardImageUnavailable
-	}
-	root, err := os.OpenRoot(parent)
-	if err != nil {
-		return nil, errClipboardImageUnavailable
-	}
-	err = root.Mkdir(filepath.Base(path), 0700)
-	if err != nil && !errors.Is(err, os.ErrExist) {
-		_ = root.Close()
-		return nil, errClipboardImageUnavailable
-	}
-	// Persist the new directory entry before any upload can be acknowledged.
-	dir, err := root.Open(".")
-	if err == nil {
-		err = dir.Sync()
-		_ = dir.Close()
-	}
-	_ = root.Close()
-	if err != nil {
-		return nil, errClipboardImageUnavailable
-	}
-	file, err := openDurableFile(filepath.Join(path, "record"), "image clipboard", proto.MaxImage+clipboardImageMetadataMaxBytes+8, errClipboardImageUnavailable)
+	file, err := openClipboardDirectory(path, "image clipboard", proto.MaxImage+clipboardImageMetadataMaxBytes+8, errClipboardImageUnavailable)
 	if err != nil {
 		return nil, errClipboardImageUnavailable
 	}
@@ -168,7 +145,7 @@ func (s *clipboardImageStore) directory() (*os.File, error) {
 	return dir, nil
 }
 
-func validClipboardImageFile(info os.FileInfo, maxBytes int) bool {
+func validClipboardFile(info os.FileInfo, maxBytes int) bool {
 	if info == nil || !info.Mode().IsRegular() || info.Mode().Perm() != 0600 || info.Size() < 0 || info.Size() > int64(maxBytes) {
 		return false
 	}
@@ -179,7 +156,7 @@ func validClipboardImageFile(info os.FileInfo, maxBytes int) bool {
 func (s *clipboardImageStore) readFile(id string) (clipboardImageRecord, []byte, error) {
 	var record clipboardImageRecord
 	info, err := s.file.fs.Lstat(id)
-	if err != nil || !validClipboardImageFile(info, s.file.maxBytes) {
+	if err != nil || !validClipboardFile(info, s.file.maxBytes) {
 		return record, nil, errClipboardImageUnavailable
 	}
 	f, err := s.file.fs.OpenFile(id, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
@@ -188,7 +165,7 @@ func (s *clipboardImageStore) readFile(id string) (clipboardImageRecord, []byte,
 	}
 	defer f.Close()
 	opened, err := f.Stat()
-	if err != nil || !validClipboardImageFile(opened, s.file.maxBytes) || !os.SameFile(info, opened) {
+	if err != nil || !validClipboardFile(opened, s.file.maxBytes) || !os.SameFile(info, opened) {
 		return record, nil, errClipboardImageUnavailable
 	}
 	data, err := io.ReadAll(io.LimitReader(f, int64(s.file.maxBytes)+1))
@@ -239,7 +216,7 @@ func (s *clipboardImageStore) load() error {
 		name := entry.Name()
 		if clipboardImageTempRE.MatchString(name) {
 			info, err := s.file.fs.Lstat(name)
-			if err != nil || !validClipboardImageFile(info, s.file.maxBytes) || s.file.fs.Remove(name) != nil {
+			if err != nil || !validClipboardFile(info, s.file.maxBytes) || s.file.fs.Remove(name) != nil {
 				return errClipboardImageUnavailable
 			}
 			removed = true
@@ -347,7 +324,7 @@ func (s *clipboardImageStore) reapLocked() error {
 	}
 	for id, record := range s.records {
 		info, err := s.file.fs.Lstat(id)
-		if err != nil || !validClipboardImageFile(info, s.file.maxBytes) {
+		if err != nil || !validClipboardFile(info, s.file.maxBytes) {
 			return errClipboardImageUnavailable
 		}
 		if record.expired(s.now()) {

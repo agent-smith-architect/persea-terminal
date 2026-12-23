@@ -7,12 +7,12 @@ import { Terminal, type IBuffer, type IBufferRange, type IMarker } from "@xterm/
 import type { FinalizeCause, PortSendResult } from "./attachment_port";
 import type { AttachmentTransportSink, ReconnectStatus } from "./websocket_attachment_transport";
 import { MAX_FIT_CELLS, MAX_FIT_ROWS, MAX_INPUT_BYTES, MIN_FIT_ROWS, validVerticalFit, validateServerFrame, type BrowserFrame, type Prepare, type ServerFrame, type StreamPosition } from "./attachment_protocol";
-import { Composer, needsMultilinePasteGuard, normalizeComposedText, shouldFrameBracketedPaste, type ComposerAvailability, type ComposerInjectionResult } from "./composer";
+import { Composer, needsMultilinePasteGuard, normalizeComposedText, pasteFrameBytes, shouldFrameBracketedPaste, type ComposerAvailability, type ComposerInjectionResult } from "./composer";
 import { triageClipboardItems, type ComposerStagedImage } from "./composer_attachments";
 import { IOSBackspaceRouter, syntheticInsertTextEvent } from "./continuous_surface/ios_backspace_router";
 import type { LogicalKey } from "./continuous_surface/types";
 import { bindExplainedTapActivation, bindGenerationFencedClickActivation, bindTapActivation } from "./tap_activation";
-import { classifySnippetBody, isStorableSnippetBody, parseOSC52, type SnippetOutcome } from "./snippet_client";
+import { SNIPPET_BODY_MAX_BYTES, SNIPPET_BODY_MAX_LABEL, SNIPPET_JSON_BODY_MAX_LABEL, classifySnippetBody, exceedsUTF8Bytes, isStorableSnippetBody, parseOSC52, type SnippetOutcome } from "./snippet_client";
 import { ClipboardPanel } from "./clipboard_panel";
 import { clipboardIcon } from "./clipboard_icons";
 import { dashboardIcon as createDashboardIcon, agentsIcon, attachIcon, chevronDownIcon, closeIcon, externalLinkIcon, filesTreeIcon, hideKeyboardIcon, infoCircleIcon, keyboardIcon, moonIcon, notesIcon, searchIcon, shellIcon, slidersIcon, splitRightIcon } from "./workspace_icons";
@@ -156,6 +156,8 @@ export type { CommitFocusContext } from "./unified_focus_claim";
 
 // How long the transient toast stays up.
 const TOAST_MS = 3_000;
+// Two sentences, one of them an instruction.
+const LONG_TOAST_MS = 6_000;
 // How often a pending Resume typing press asks the broker again.
 const TYPING_RESUME_RETRY_MS = 500;
 const UNIFIED_EXPLAINERS: ReadonlyArray<Readonly<{ topic: UnifiedExplainerTopic; title: string; detail: string }>> = Object.freeze([
@@ -175,14 +177,16 @@ const SNIPPET_REFUSALS: Readonly<Record<SnippetOutcome, string>> = Object.freeze
   ok: "",
   conflict: "Changed on another device — list refreshed",
   full: "The shared clipboard is full",
-  too_large: "Too large to save (16 KiB limit)",
+  too_large: `Too large to save (${SNIPPET_BODY_MAX_LABEL} limit)`,
   unavailable: "Shared clipboard unavailable",
   refused: "The server refused that change",
   unreachable: "Shared clipboard is unreachable",
 });
 
 // the local copy landed and only the STORE half was out of grammar.
-const CLIPS_TOO_LARGE_COPY_TEXT = "Copied to this device; too large for the shared clipboard";
+const CLIPS_TOO_LARGE_COPY_TEXT = `Copied to this device; over the ${SNIPPET_BODY_MAX_LABEL} shared clipboard limit`;
+const PASTE_LIMIT_TEXT = "Not pasted: the terminal paste limit is 256 KB.";
+const OSC_COPY_TOO_LARGE_TEXT = `A program's copy was over the ${SNIPPET_JSON_BODY_MAX_LABEL} limit and was not saved. Select the text to copy it.`;
 const CLIPS_UNSUPPORTED_COPY_TEXT = "Copied to this device; unsupported characters for the shared clipboard";
 
 // Relative-link working-directory freshness and retry throttle bounds.
@@ -2435,6 +2439,8 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       if (!this.closed && this.presented && !this.replaying && this.committed) {
         const verdict = parseOSC52(data);
         if (verdict.kind === "write") this.options.snippets?.publishOSC(verdict.body);
+        // The program believes its copy worked, so a dropped one must be said.
+        else if (verdict.reason === "oversize") this.showToast(OSC_COPY_TOO_LARGE_TEXT, LONG_TOAST_MS);
       }
       return true;
     }));
@@ -2684,7 +2690,6 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       pasteEvent.preventDefault();
       pasteEvent.stopImmediatePropagation();
       const text = data.getData("text/plain");
-      if (text) this.handOffToComposer(text, pasteEvent);
       let accepted = 0;
       for (const file of triage.allowed) {
         if (this.composer.addClipboardImage(file)) accepted++;
@@ -2693,6 +2698,19 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
         this.composer.addClipboardRefusedImage(refused);
       }
       if (accepted > 0) this.showToast(accepted === 1 ? "File added to the composer for review" : `${accepted} files added to the composer for review`);
+      // Last, so that a refusal of the text is the message that stays.
+      this.draftOrAttach(text, pasteEvent);
+    };
+    // xterm would send a text paste as one INPUT frame. One that cannot fit is
+    // taken here instead, so nothing partial is sent and typing stays on.
+    const onTerminalLargePaste = (event: Event): void => {
+      const pasteEvent = event as ClipboardEvent;
+      if (!pasteEvent.isTrusted || this.closed || this.options.capabilityMode === "observe") return;
+      const text = pasteEvent.clipboardData?.getData("text/plain") ?? "";
+      if (!this.exceedsOnePaste(text)) return;
+      pasteEvent.preventDefault();
+      pasteEvent.stopImmediatePropagation();
+      this.showToast(this.insertStatus(this.attachPastedText(text), "paste"), LONG_TOAST_MS);
     };
     // xterm's paste handler clears textarea.value synchronously; reconcile
     // after it has run (same-phase listener registered after xterm's own).
@@ -2708,6 +2726,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.anyCoarsePointerQuery?.addEventListener("change", onRouterPolicyChange);
     const routerPasteTarget = this.terminal.textarea;
     routerPasteTarget?.addEventListener("paste", onTerminalImagePaste, true);
+    routerPasteTarget?.addEventListener("paste", onTerminalLargePaste, true);
     routerPasteTarget?.addEventListener("paste", onRouterPaste);
     this.cleanupListeners.push(
       () => host.removeEventListener("beforeinput", onRouterBeforeInput, true),
@@ -2720,6 +2739,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       () => document.removeEventListener("selectionchange", onRouterSelectionChange),
       () => this.anyCoarsePointerQuery?.removeEventListener("change", onRouterPolicyChange),
       () => routerPasteTarget?.removeEventListener("paste", onTerminalImagePaste, true),
+      () => routerPasteTarget?.removeEventListener("paste", onTerminalLargePaste, true),
       () => routerPasteTarget?.removeEventListener("paste", onRouterPaste),
     );
     // Enter and Ctrl+C clear xterm's textarea synchronously; reseed after.
@@ -3308,9 +3328,9 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
         unavailable: () => { const state = this.composerAvailability(); return state.canInject ? "" : state.reason; },
         send: (text, event) => {
           const result = this.insertText(text, "paste", event);
-          const accepted = result === "SENT" || result === "COMPOSER";
+          const accepted = result === "SENT" || result === "COMPOSER" || result === "ATTACHED";
           const message = this.insertStatus(result, "paste");
-          if (accepted) this.showToast(message);
+          if (accepted) this.showToast(message, result === "ATTACHED" ? LONG_TOAST_MS : TOAST_MS);
           // The modal must close before terminal focus can be restored.
           // Cancel and the multiline review guard never resume terminal input.
           const afterClose = result === "SENT" && this.clipboardRestoreTerminalFocus
@@ -3319,8 +3339,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
           return { accepted, message, afterClose };
         },
         draftText: (text, event) => {
-          const normalized = normalizeComposedText(text);
-          if (normalized !== "") this.handOffToComposer(normalized, event);
+          this.draftOrAttach(text, event);
         },
         canAttach: () => this.composer?.canAttachImages ?? false,
         attach: (file) => {
@@ -4403,7 +4422,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     const bodyClass = classifySnippetBody(body);
     if (bodyClass !== "ok") {
       if (bodyClass === "too_large") {
-        this.showToast(local ? CLIPS_TOO_LARGE_COPY_TEXT : "This copy cannot be added to the shared clipboard (16 KB text limit).");
+        this.showToast(local ? CLIPS_TOO_LARGE_COPY_TEXT : `This copy is over the ${SNIPPET_BODY_MAX_LABEL} shared clipboard limit`);
         return "too_large";
       }
       this.showToast(local ? CLIPS_UNSUPPORTED_COPY_TEXT : "This copy contains unsupported characters for the shared clipboard.");
@@ -4418,7 +4437,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     if (outcome === "ok") {
       if (local === false) this.showToast("Saved to shared clipboard");
     } else {
-      this.showToast(local ? "Copied to this device; " + SNIPPET_REFUSALS[outcome].toLocaleLowerCase() : SNIPPET_REFUSALS[outcome]);
+      this.showToast(local ? "Copied to this device; " + SNIPPET_REFUSALS[outcome].charAt(0).toLowerCase() + SNIPPET_REFUSALS[outcome].slice(1) : SNIPPET_REFUSALS[outcome]);
     }
     return outcome;
   }
@@ -4462,7 +4481,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     const bodyClass = classifySnippetBody(body);
     if (bodyClass !== "ok") {
       if (bodyClass === "too_large") {
-        this.showToast(copied ? CLIPS_TOO_LARGE_COPY_TEXT : "This text is too large for the shared clipboard");
+        this.showToast(copied ? CLIPS_TOO_LARGE_COPY_TEXT : `This text is over the ${SNIPPET_BODY_MAX_LABEL} shared clipboard limit`);
         return { local: copied, store: "too-large" };
       }
       this.showToast(copied ? CLIPS_UNSUPPORTED_COPY_TEXT : "This text contains unsupported characters for the shared clipboard");
@@ -5076,6 +5095,12 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
         return via === "paste" ? "Pasted" : via === "clip" ? "Clip inserted" : "Snippet inserted";
       case "COMPOSER":
         return "Not pasted yet: line breaks may act as Enter. Review in the composer.";
+      case "ATTACHED":
+        return "Over the 256 KB paste limit, so it was attached as clipboard.txt. Press Insert to send its path.";
+      case "TOO_LARGE":
+        return this.composer?.canAttachImages
+          ? `Not pasted: over the 256 KB paste limit, and the composer cannot attach it. It takes 8 files, and text up to ${SNIPPET_BODY_MAX_LABEL}.`
+          : PASTE_LIMIT_TEXT;
       case "REFUSED_NO_CONTROL":
         return this.composerAvailability().reason;
       case "REFUSED_EMPTY":
@@ -5093,13 +5118,16 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
    * tabbed text with bracketed paste OFF sends nothing at all and lands in
    * this pane's composer draft, where the composer's own guard applies. On a
    * coarse pointer the delivery does not focus the helper textarea, so an
-   * insert never raises a keyboard the operator did not ask for.
+   * insert never raises a keyboard the operator did not ask for. Text that one
+   * INPUT frame cannot carry is attached to the composer as a file instead:
+   * splitting it could leave a program inside half a bracketed paste.
    */
   insertText(text: string, via: "snippet" | "clip" | "paste", event?: Event): InsertTextResult {
     if (this.closed) return "REFUSED_DESTROYED";
     void via;
     const normalized = normalizeComposedText(text);
     if (normalized === "") return "REFUSED_EMPTY";
+    if (this.exceedsOnePaste(normalized)) return this.attachPastedText(text);
     const availability = this.composerAvailability();
     if (needsMultilinePasteGuard(normalized, availability.bracketedPasteMode)) {
       this.handOffToComposer(normalized, event);
@@ -5108,6 +5136,25 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     if (!availability.canInject) return "REFUSED_NO_CONTROL";
     const coarse = this.coarsePointerQuery?.matches === true;
     return this.deliverText(normalized, !coarse) === "SENT" ? "SENT" : "REFUSED_NO_CONTROL";
+  }
+
+  private exceedsOnePaste(text: string): boolean {
+    // A UTF-16 unit is at most three bytes, so ordinary pastes skip encoding.
+    return text.length * 3 + 12 > MAX_INPUT_BYTES && pasteFrameBytes(text, this.terminal.modes.bracketedPasteMode) > MAX_INPUT_BYTES;
+  }
+
+  private attachPastedText(text: string): InsertTextResult {
+    if (exceedsUTF8Bytes(text, SNIPPET_BODY_MAX_BYTES)) return "TOO_LARGE";
+    const file = new File([text], "clipboard.txt", { type: "text/plain" });
+    return this.composer?.addClipboardImage(file) ? "ATTACHED" : "TOO_LARGE";
+  }
+
+  /** Text pasted along with files joins the draft, or the files if too long. */
+  private draftOrAttach(text: string, event?: Event): void {
+    const normalized = normalizeComposedText(text);
+    if (normalized === "") return;
+    if (this.exceedsOnePaste(normalized)) this.showToast(this.insertStatus(this.attachPastedText(text), "paste"), LONG_TOAST_MS);
+    else this.handOffToComposer(normalized, event);
   }
 
   /**
@@ -10147,6 +10194,12 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       for (let i = this.pendingProtocolReplies.length - 1; i >= 0; i--) {
         if (this.pendingProtocolReplies[i].isFocus) this.pendingProtocolReplies.splice(i, 1);
       }
+    }
+    // Larger than one frame can carry, so nothing is sent. The link is fine and
+    // no command was cut short, so typing stays on.
+    if (data.byteLength > MAX_INPUT_BYTES) {
+      this.showToast(PASTE_LIMIT_TEXT);
+      return;
     }
     // Input is never queued for later, so a send the transport could not
     // accept is lost: pause direct human typing so subsequent characters cannot

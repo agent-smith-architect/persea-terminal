@@ -119,7 +119,17 @@ func (c *agentClient) ensureCSRF(ctx context.Context) error {
 	return errors.New("csrf handshake did not return a CSRF cookie")
 }
 
+// agentResponseMaxBytes bounds a JSON reply; agentClipboardTextMaxBytes is the
+// largest clipboard item the server stores.
+const agentResponseMaxBytes = 4 << 20
+const agentClipboardTextMaxBytes = 16 << 20
+
 func (c *agentClient) do(ctx context.Context, method, path string, body any, extraHeaders map[string]string) (int, []byte, error) {
+	return c.doLimit(ctx, method, path, body, extraHeaders, agentResponseMaxBytes)
+}
+
+// doLimit fails on a reply above maxBytes. A cut reply would read as complete.
+func (c *agentClient) doLimit(ctx context.Context, method, path string, body any, extraHeaders map[string]string, maxBytes int64) (int, []byte, error) {
 	unsafe := method != http.MethodGet && method != http.MethodHead
 	if unsafe && !c.viaSocket {
 		if err := c.ensureCSRF(ctx); err != nil {
@@ -157,9 +167,12 @@ func (c *agentClient) do(ctx context.Context, method, path string, body any, ext
 		return 0, nil, err
 	}
 	defer resp.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
 	if err != nil {
 		return resp.StatusCode, nil, err
+	}
+	if int64(len(raw)) > maxBytes {
+		return resp.StatusCode, nil, fmt.Errorf("the reply is larger than %d MiB", maxBytes>>20)
 	}
 	return resp.StatusCode, raw, nil
 }
@@ -1269,6 +1282,9 @@ func runAgentCommand(args []string, stdout, stderr io.Writer) error {
 					Label   string `json:"label"`
 					Body    string `json:"body"`
 					Preview string `json:"preview"`
+
+					BodyBytes   int    `json:"body_bytes"`
+					BodyPreview string `json:"body_preview"`
 				} `json:"items"`
 			}
 			if err := json.Unmarshal(body, &res); err != nil {
@@ -1277,14 +1293,30 @@ func runAgentCommand(args []string, stdout, stderr io.Writer) error {
 			for _, item := range res.Items {
 				summary := item.Preview
 				if summary == "" {
-					summary = strings.ReplaceAll(item.Body, "\n", " ")
+					summary = strings.ReplaceAll(item.Body+item.BodyPreview, "\n", " ")
 					if len(summary) > 80 {
 						summary = summary[:80]
 					}
 				}
+				if item.BodyBytes > 0 {
+					summary += fmt.Sprintf(" (%d KiB; read it with clipboard get)", (item.BodyBytes+1023)>>10)
+				}
 				fmt.Fprintf(stdout, "%s  [%s]  %s  %s\n", item.ID, item.Kind, item.Label, summary)
 			}
 			return nil
+		case "get":
+			if len(cbArgs) != 1 || strings.HasPrefix(cbArgs[0], "-") {
+				return errors.New("usage: persea-terminal agent clipboard get <id>")
+			}
+			status, body, err := client.doLimit(ctx, http.MethodGet, "/api/agent/v1/clipboard/"+url.PathEscape(cbArgs[0])+"/text", nil, nil, agentClipboardTextMaxBytes)
+			if err != nil {
+				return err
+			}
+			if status != http.StatusOK {
+				return fmt.Errorf("clipboard get failed (HTTP %d): %s", status, strings.TrimSpace(string(body)))
+			}
+			_, err = stdout.Write(body)
+			return err
 		case "add":
 			fs := flag.NewFlagSet("clipboard add", flag.ContinueOnError)
 			fs.SetOutput(stderr)
@@ -1319,7 +1351,7 @@ func runAgentCommand(args []string, stdout, stderr io.Writer) error {
 			}
 			return nil
 		default:
-			return fmt.Errorf("unknown clipboard action %q (use list or add)", action)
+			return fmt.Errorf("unknown clipboard action %q (use list, get or add)", action)
 		}
 
 	case "review":

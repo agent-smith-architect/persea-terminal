@@ -1276,7 +1276,7 @@ async function main() {
 
     // Exact terminal-selection copying settles on the device without
     // waiting for or depending on shared storage, including cold/warm outages,
-    // failed mutation probes and text exceeding the store's 16KiB limit.
+    // failed mutation probes. Text over 16 KiB is shared whole as well.
     for(const mode of ['cold','503','transport']) {
       await freshClipboardPage(mode==='cold'?{snippetUnavailable:true}:{});await installClipboardStub();await openList('clips');
       if(mode==='cold')await waitClipboard(value=>/Shared text is unavailable/.test(value.text));
@@ -1296,10 +1296,12 @@ async function main() {
     await delay(1600);
     await freshClipboardPage();await installClipboardStub();await openList('clips');await closeClipboard();
     await control({writeLive:Array.from({length:320},(_,i)=>('large-'+i+' '+ 'x'.repeat(64))).join('\r\n')+'\r\n'});await delay(400);
-    const oversizeBefore=await store(),largeText=await copyTerminal();await delay(250);const oversizeAfter=await store();
-    const largeWrites=await tabA.evaluate('window.__clipboardDevice.writes');clipboard.f5.oversize={bytes:Buffer.byteLength(largeText),writes:largeWrites.length,mutations:oversizeAfter.mutations-oversizeBefore.mutations};
-    if(Buffer.byteLength(largeText)<=16*1024)fail('clipboard-store-recovery','oversize copy precondition did not exceed store limit',clipboard.f5.oversize);
-    else if(largeWrites.length!==1||largeWrites[0]!==largeText||oversizeAfter.mutations!==oversizeBefore.mutations)fail('clipboard-store-recovery','over-limit local Copy was lost or sent to shared storage',clipboard.f5.oversize);
+    const oversizeBefore=await store(),largeText=await copyTerminal();await delay(500);const oversizeAfter=await store();
+    const largeItem=(await (await fetch(origin+'/api/snippets')).json()).items.find(item=>item.body_bytes===Buffer.byteLength(largeText));
+    const largeStored=largeItem?await (await fetch(`${origin}/api/snippets/${largeItem.id}/text`)).text():'';
+    const largeWrites=await tabA.evaluate('window.__clipboardDevice.writes');clipboard.f5.oversize={bytes:Buffer.byteLength(largeText),writes:largeWrites.length,mutations:oversizeAfter.mutations-oversizeBefore.mutations,stored:largeStored.length};
+    if(Buffer.byteLength(largeText)<=16*1024)fail('clipboard-store-recovery','large copy precondition did not exceed the 16 KiB inline limit',clipboard.f5.oversize);
+    else if(largeWrites.length!==1||largeWrites[0]!==largeText||oversizeAfter.mutations!==oversizeBefore.mutations+1||largeStored!==largeText)fail('clipboard-store-recovery','a large local Copy was lost or not shared whole',clipboard.f5.oversize);
 
     // exercise the secured requester through Add text. Only the NEXT
     // mutation is damaged; concurrent document reads remain ordinary reads.
@@ -1307,7 +1309,7 @@ async function main() {
     await tabA.evaluate(`(() => {const original=window.fetch;window.__clipboardStrip=what=>{window.__clipboardLast=null;window.fetch=(input,init)=>{
       if(!String(input).includes('/api/snippets')||!init||!['POST','PATCH','DELETE','PUT'].includes(init.method))return original(input,init);
       const next={...init},headers={...init.headers};if(what==='csrf')delete headers['X-Persea-CSRF'];if(what==='content-type')delete headers['Content-Type'];if(what==='wrong-content-type')headers['Content-Type']='text/plain';next.headers=headers;
-      if(what==='unknown-field')next.body=JSON.stringify({...JSON.parse(String(init.body)),surprise:1});if(what==='trailing')next.body=String(init.body)+' x';if(what==='oversize')next.body=JSON.stringify({kind:'clip',body:'a'.repeat(200*1024)});
+      if(what==='unknown-field')next.body=JSON.stringify({...JSON.parse(String(init.body)),surprise:1});if(what==='trailing')next.body=String(init.body)+' x';if(what==='oversize')next.body=JSON.stringify({kind:'clip',body:'a'.repeat(3*1024*1024)});
       window.fetch=original;return original(input,next).then(async response=>{const text=await response.clone().text();window.__clipboardLast={status:response.status,length:text.length,text:text.slice(0,200),cache:response.headers.get('cache-control')};return response;});};};})()`);
     clipboard.f6.attacks=[];
     for(const attack of ['csrf','content-type','wrong-content-type','unknown-field','trailing','oversize']) {
@@ -1331,11 +1333,14 @@ async function main() {
       const offenders = sources.filter((name) => name !== "snippet_client.ts"
         && fs.readFileSync(path.join(UI, "src", name), "utf8").includes("/api/snippets"));
       const client = fs.readFileSync(path.join(UI, "src/snippet_client.ts"), "utf8");
-      const fetchSites = (client.match(/this\.fetcher\(/g) || []).length;
+      // One requester, which picks the slow-link transport for large bodies,
+      // plus one bounded download for large text.
+      const fetchSites = (client.match(/this\.(?:fetcher|transfer)\)?\(/g) || []).length;
+      const downloadSites = (client.match(/boundedTransferBlob\(/g) || []).length;
       const rawFetch = (client.match(/window\.fetch\(/g) || []).length;
-      clipboard.f6.fence = { offenders, fetchSites, rawFetch, sendSites: (client.match(/this\.send\(/g) || []).length };
+      clipboard.f6.fence = { offenders, fetchSites, downloadSites, rawFetch, sendSites: (client.match(/this\.send\(/g) || []).length };
       if (offenders.length !== 0) fail("clipboard-malformed-request", "a module outside snippet_client.ts names /api/snippets", offenders);
-      if (fetchSites !== 1) fail("clipboard-malformed-request", "snippet_client.ts does not have exactly one transport call site", clipboard.f6.fence);
+      if (fetchSites !== 1 || downloadSites !== 1) fail("clipboard-malformed-request", "snippet_client.ts does not have exactly one transport call site", clipboard.f6.fence);
       const boundedDefault = client.includes("this.fetcher = options.fetch ?? boundedFetch;");
       clipboard.f6.fence.boundedDefault = boundedDefault;
       if (rawFetch !== 0 || !boundedDefault) fail("clipboard-malformed-request", "snippet_client.ts reaches the network outside its injected fetcher, whose default is the bounded request", clipboard.f6.fence);
@@ -1376,15 +1381,20 @@ async function main() {
         ["bad-selection", `s;${b64("nope")}`],
         ["bad-base64", "c;not base64!"],
         ["bad-utf8", `c;${Buffer.from([0xff, 0xfe]).toString("base64")}`],
-        ["oversize", `c;${b64("a".repeat(16 * 1024 + 1))}`],
+        ["oversize", `c;${b64("a".repeat(1024 * 1024 + 1))}`],
         ["control-byte", `c;${b64("bad\x07bell")}`],
       ]) {
         const record = await oscProbe(name, payload);
         if (record.bytesDelta !== 0 || record.inputsDelta !== 0) fail("clipboard-osc-parser", `${name} put bytes into the pane`, record);
         if (record.oscPutsDelta !== 0) fail("clipboard-osc-parser", `${name} reached the store`, record);
+        // A program's copy that is too large says so; the rest stay silent.
+        record.toast = (await tabA.state()).toast;
+        if (/over the 1 MB limit/.test(record.toast) !== (name === "oversize")) fail("clipboard-osc-parser", `${name} did not report a copy over the limit correctly`, record);
+        if (name === "oversize") await delay(5_500);
       }
-      // Valid writes: ASCII, CJK, emoji and exactly 16 KiB each round-trip.
-      for (const [name, value] of [["ascii", "echo ascii"], ["cjk", "日本語のテキスト"], ["emoji", "🎉 done"], ["exact-16k", "a".repeat(16 * 1024)]]) {
+      // Valid writes: ASCII, CJK, emoji, exactly 16 KiB, one byte more, and
+      // exactly 1 MiB each round-trip.
+      for (const [name, value] of [["ascii", "echo ascii"], ["cjk", "日本語のテキスト"], ["emoji", "🎉 done"], ["exact-16k", "a".repeat(16 * 1024)], ["over-16k", "b".repeat(16 * 1024 + 1)], ["exact-1m", "c".repeat(1024 * 1024)]]) {
         const record = await oscProbe(name, `c;${b64(value)}`);
         const after = await store();
         record.stored = after.oscBody === value;

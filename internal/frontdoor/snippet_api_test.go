@@ -195,7 +195,7 @@ func TestSnippetAPIContract(t *testing.T) {
 	} {
 		assertBoundedRefusal(t, "PUT osc "+name, c.putOSC(body, nil), http.StatusBadRequest, snippetSecret)
 	}
-	assertBoundedRefusal(t, "PUT osc body over 16 KiB", c.putOSC(`{"body":"`+strings.Repeat("s", snippetBodyMaxBytes+1)+`"}`, nil), http.StatusRequestEntityTooLarge, "ssssssss")
+	assertBoundedRefusal(t, "PUT osc over the request bound", c.putOSC(`{"body":"`+strings.Repeat("s", snippetRequestMaxBytes)+`"}`, nil), http.StatusRequestEntityTooLarge, "ssssssss")
 	if w := c.delete(snippetOSCID, `{"revision":31}`, nil); w.Code != http.StatusNoContent {
 		t.Fatalf("delete osc record=%d %s", w.Code, w.Body.String())
 	}
@@ -278,18 +278,16 @@ func TestSnippetAPIContract(t *testing.T) {
 	} {
 		assertBoundedRefusal(t, "DELETE "+name, c.delete(snippet.ID, body, nil), http.StatusBadRequest, snippetSecret)
 	}
-	// 413: a decoded body over 16 KiB, and a raw request over the reader
-	// bound, are each refused without echo; a maximal body is accepted.
-	overBody := c.post(`{"kind":"snippet","label":"L","body":"`+strings.Repeat("s", snippetBodyMaxBytes+1)+`"}`, nil)
-	assertBoundedRefusal(t, "body over 16 KiB", overBody, http.StatusRequestEntityTooLarge, "ssssssss")
+	// 413: a request over the reader bound is refused without echo; a maximal
+	// inline body, escaped to twice its size, is accepted and echoed whole.
 	overRequest := c.post(`{"kind":"snippet","label":"L","body":"`+strings.Repeat("\\t", snippetRequestMaxBytes/2)+`"}`, nil)
 	assertBoundedRefusal(t, "request over reader bound", overRequest, http.StatusRequestEntityTooLarge, "\\t\\t\\t\\t")
-	escapedMax := c.post(`{"kind":"snippet","label":"Max","body":"`+strings.Repeat("\\n", snippetBodyMaxBytes)+`"}`, nil)
-	if escapedMax.Code != http.StatusCreated || len(decodeSnippet(t, escapedMax).Body) != snippetBodyMaxBytes {
+	escapedMax := c.post(`{"kind":"snippet","label":"Max","body":"`+strings.Repeat("\\n", snippetInlineMaxBytes)+`"}`, nil)
+	if escapedMax.Code != http.StatusCreated || len(decodeSnippet(t, escapedMax).Body) != snippetInlineMaxBytes {
 		t.Fatalf("maximal escaped body=%d %s", escapedMax.Code, escapedMax.Body.String()[:64])
 	}
-	overPatch := c.patch(snippet.ID, `{"body":"`+strings.Repeat("s", snippetBodyMaxBytes+1)+`","revision":2}`, nil)
-	assertBoundedRefusal(t, "PATCH body over 16 KiB", overPatch, http.StatusRequestEntityTooLarge, "ssssssss")
+	overPatch := c.patch(snippet.ID, `{"body":"`+strings.Repeat("s", snippetRequestMaxBytes)+`","revision":2}`, nil)
+	assertBoundedRefusal(t, "PATCH over the request bound", overPatch, http.StatusRequestEntityTooLarge, "ssssssss")
 	if got := decodeSnippetList(t, c.get()); len(got) != beforeRefusals+1 {
 		t.Fatalf("refusals mutated the store: %d records", len(got))
 	}
@@ -316,7 +314,7 @@ func TestSnippetAPIFileCapIsInsufficientStorage(t *testing.T) {
 	s.snippets.file.fileSync = func(*os.File) error { return nil }
 	s.snippets.file.dirSync = func(*os.File) error { return nil }
 	c := snippetClient{t, s}
-	big := strings.Repeat("y", snippetBodyMaxBytes)
+	big := strings.Repeat("y", snippetInlineMaxBytes)
 	var last *httptest.ResponseRecorder
 	for i := 0; i < snippetStoreMaxSnippets; i++ {
 		unique := strconv.Itoa(i) + big[len(strconv.Itoa(i)):]
@@ -363,7 +361,7 @@ func TestSnippetAPIStoreUnavailable(t *testing.T) {
 	})
 	for name, body := range map[string]string{
 		"duplicate_ids":   `{"version":1,"items":[{"id":"0123456789abcdef0123456789abcdef","kind":"snippet","label":"a","body":"b","pinned":false,"origin":"","revision":1,"created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z","expires_at":null},{"id":"0123456789abcdef0123456789abcdef","kind":"snippet","label":"c","body":"d","pinned":false,"origin":"","revision":1,"created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z","expires_at":null}]}`,
-		"unknown_version": `{"version":3,"items":[]}`,
+		"unknown_version": `{"version":4,"items":[]}`,
 		"duplicate_key":   `{"version":1,"items":[],"items":[]}`,
 	} {
 		t.Run(name, func(t *testing.T) {

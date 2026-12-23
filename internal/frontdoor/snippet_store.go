@@ -36,13 +36,20 @@ import (
 // wins. Its origin is sanitized presentation metadata naming the latest
 // writer and never chooses identity; the token "osc52" is refused as an
 // origin everywhere so no label can masquerade as the record.
+//
+// Text above snippetInlineMaxBytes is kept in its own file; see
+// snippet_bodies.go.
 
 const snippetStoreVersion = 2
+
+// snippetStoreLargeVersion marks an index that names separate text files. It
+// is written only while such an item exists, so an earlier release can open
+// the store again once the large items are gone.
+const snippetStoreLargeVersion = 3
 const snippetStoreMaxBytes = 1 << 20
 const snippetStoreMaxSnippets = 256
 const snippetClipRing = 20
 const snippetClipTTL = 30 * time.Minute
-const snippetBodyMaxBytes = 16 << 10
 const snippetLabelMaxRunes = 64
 const snippetOriginMaxRunes = 32
 const snippetPreviewRunes = 80
@@ -76,6 +83,10 @@ type SnippetRecord struct {
 	UpdatedAt        time.Time  `json:"updated_at"`
 	ExpiresAt        *time.Time `json:"expires_at"`
 	RetentionSeconds int        `json:"retention_seconds"`
+	// Large text only: Body is empty and these describe the separate file.
+	BodyBytes   int    `json:"body_bytes,omitempty"`
+	BodySHA256  string `json:"body_sha256,omitempty"`
+	BodyPreview string `json:"body_preview,omitempty"`
 }
 
 // snippetView is the list shape: the record plus, for clips, an 80-rune
@@ -93,6 +104,7 @@ type snippetStoreFile struct {
 type snippetStore struct {
 	mu      sync.Mutex
 	file    *durableFile
+	bodies  *snippetBodies
 	now     func() time.Time
 	records map[string]SnippetRecord
 }
@@ -140,6 +152,23 @@ func validSnippetBody(body string) error {
 	return nil
 }
 
+// validSnippetRecordText requires exactly one of the two forms setText makes.
+func validSnippetRecordText(r SnippetRecord) error {
+	if r.BodySHA256 == "" {
+		if r.BodyBytes != 0 || r.BodyPreview != "" || len(r.Body) > snippetInlineMaxBytes {
+			return errSnippetValidation
+		}
+		return validSnippetBody(r.Body)
+	}
+	if r.Body != "" || !snippetBodySHARE.MatchString(r.BodySHA256) || r.BodyBytes <= snippetInlineMaxBytes || r.BodyBytes > snippetBodyMaxBytes || utf8.RuneCountInString(r.BodyPreview) > snippetBodyPreviewRunes {
+		return errSnippetValidation
+	}
+	if r.BodyPreview == "" {
+		return nil // The text is all whitespace.
+	}
+	return validSnippetBody(r.BodyPreview)
+}
+
 // validSnippetRecord is the closed per-record grammar, shared by the request
 // path and the load path so a file can never hold what a request could not
 // create.
@@ -147,7 +176,7 @@ func validSnippetRecord(r SnippetRecord) error {
 	if (!snippetIDRE.MatchString(r.ID) && !isOSCSnippetID(r.ID)) || r.Revision == 0 || r.CreatedAt.IsZero() || r.UpdatedAt.Before(r.CreatedAt) {
 		return errSnippetValidation
 	}
-	if err := validSnippetBody(r.Body); err != nil {
+	if err := validSnippetRecordText(r); err != nil {
 		return err
 	}
 	if !validSnippetText(r.Origin, snippetOriginMaxRunes) || r.Origin != strings.TrimSpace(r.Origin) || r.Origin == snippetOSCID {
@@ -175,17 +204,12 @@ func validSnippetRecord(r SnippetRecord) error {
 }
 
 func snippetPreview(body string) string {
-	flat := strings.Map(func(r rune) rune {
+	return strings.Map(func(r rune) rune {
 		if r == '\n' || r == '\t' {
 			return ' '
 		}
 		return r
-	}, body)
-	if utf8.RuneCountInString(flat) <= snippetPreviewRunes {
-		return flat
-	}
-	runes := []rune(flat)
-	return string(runes[:snippetPreviewRunes])
+	}, snippetPrefix(body, snippetPreviewRunes))
 }
 
 func newSnippetStore(path string) (*snippetStore, error) {
@@ -197,11 +221,18 @@ func newSnippetStoreWithClock(path string, now func() time.Time) (*snippetStore,
 	if err != nil {
 		return nil, err
 	}
-	s := &snippetStore{file: file, now: now, records: map[string]SnippetRecord{}}
-	if err := s.load(); err != nil {
+	bodies, err := openSnippetBodies(path)
+	if err != nil {
 		_ = file.fs.(rootAliasFS).root.Close()
 		return nil, err
 	}
+	s := &snippetStore{file: file, bodies: bodies, now: now, records: map[string]SnippetRecord{}}
+	if err := s.load(); err != nil {
+		_ = file.fs.(rootAliasFS).root.Close()
+		bodies.close()
+		return nil, err
+	}
+	s.sweepLocked()
 	return s, nil
 }
 
@@ -221,10 +252,10 @@ func (s *snippetStore) load() error {
 	if err := decodeStrict(b, &f); err != nil {
 		return fmt.Errorf("invalid snippet store: %w", err)
 	}
-	if (f.Version != 1 && f.Version != snippetStoreVersion) || len(f.Items) > snippetStoreMaxSnippets+snippetClipRing+2 {
+	if (f.Version != 1 && f.Version != snippetStoreVersion && f.Version != snippetStoreLargeVersion) || len(f.Items) > snippetStoreMaxSnippets+snippetClipRing+2 {
 		return errors.New("unsupported or oversized snippet store")
 	}
-	snippets, clips, osc := 0, 0, 0
+	snippets, clips, osc, missing := 0, 0, 0, 0
 	for _, r := range f.Items {
 		if f.Version == 1 {
 			if (r.Kind == snippetKindSnippet && r.ExpiresAt != nil) || (r.Kind == snippetKindClip && (r.ExpiresAt == nil || r.Label != "")) {
@@ -233,6 +264,9 @@ func (s *snippetStore) load() error {
 			r.RetentionSeconds = legacyClipboardRetention(r.CreatedAt, r.ExpiresAt)
 		}
 		if err := validSnippetRecord(r); err != nil {
+			return errors.New("invalid snippet record")
+		}
+		if r.BodySHA256 != "" && f.Version != snippetStoreLargeVersion {
 			return errors.New("invalid snippet record")
 		}
 		if _, dup := s.records[r.ID]; dup {
@@ -245,16 +279,24 @@ func (s *snippetStore) load() error {
 		} else {
 			clips++
 		}
+		// One lost text file must not take the rest of the clipboard with it.
+		if r.BodySHA256 != "" && !s.bodies.holds(r.BodySHA256, r.BodyBytes) {
+			missing++
+			continue
+		}
 		s.records[r.ID] = r
+	}
+	if missing > 0 {
+		frontLogf("component=frontdoor event=clipboard_text_missing records=%d", missing)
 	}
 	clipLimit := snippetClipRing + 1
 	if f.Version == 1 {
 		clipLimit = snippetClipRing
 	}
-	if snippets > snippetStoreMaxSnippets || clips > clipLimit || osc > 1 {
+	if snippets > snippetStoreMaxSnippets || clips > clipLimit || osc > 1 || s.textBytesLocked() > snippetBodiesMaxTotalBytes {
 		return errors.New("snippet store exceeds its bounds")
 	}
-	changed := f.Version != snippetStoreVersion
+	changed := f.Version == 1
 	now := s.now().UTC()
 	for id, r := range s.records {
 		if s.expired(r, now) {
@@ -264,7 +306,7 @@ func (s *snippetStore) load() error {
 	}
 	// Version 1 exposed OSC's authority record. Preserve its content as a
 	// normal editable record while retaining the publication CAS internally.
-	if publication, ok := s.records[snippetOSCID]; f.Version == 1 && ok && s.duplicateLocked(publication.Body, "") == nil {
+	if publication, ok := s.records[snippetOSCID]; f.Version == 1 && ok && s.duplicateLocked(publication.textKey(), "") == nil {
 		id, err := newSnippetID()
 		if err != nil {
 			return err
@@ -288,10 +330,10 @@ func (s *snippetStore) load() error {
 		}
 		return ids[i] < ids[j]
 	})
-	seen := map[string]string{}
+	seen := map[snippetTextKey]string{}
 	for _, id := range ids {
 		r := s.records[id]
-		if prior, ok := seen[r.Body]; ok {
+		if prior, ok := seen[r.textKey()]; ok {
 			keep := s.records[prior]
 			keep.RetentionSeconds = longerClipboardRetention(keep.RetentionSeconds, r.RetentionSeconds)
 			if keep.RetentionSeconds == 0 {
@@ -312,13 +354,13 @@ func (s *snippetStore) load() error {
 			delete(s.records, id)
 			changed = true
 		} else {
-			seen[r.Body] = id
+			seen[r.textKey()] = id
 		}
 	}
 	if s.constrainPublicationLocked() {
 		changed = true
 	}
-	if changed {
+	if changed || missing > 0 || f.Version != s.versionLocked() {
 		return s.persistLocked()
 	}
 	return nil
@@ -333,17 +375,10 @@ func (s *snippetStore) reap() error {
 	}
 	for _, r := range s.records {
 		if s.expired(r, s.now().UTC()) {
-			before := s.snapshotLocked()
-			if err := s.persistLocked(); err != nil {
-				if s.file.fault == nil {
-					s.records = before
-				}
-				return err
-			}
-			break
+			return s.commitLocked(s.snapshotLocked(), "", nil)
 		}
 	}
-	return nil
+	return s.bodies.sweep(s.records)
 }
 
 // constrainPublicationLocked keeps private publication content within the
@@ -354,7 +389,7 @@ func (s *snippetStore) constrainPublicationLocked() bool {
 	if !ok {
 		return false
 	}
-	canonical := s.duplicateLocked(publication.Body, "")
+	canonical := s.duplicateLocked(publication.textKey(), "")
 	if canonical == nil {
 		delete(s.records, snippetOSCID)
 		return true
@@ -366,6 +401,15 @@ func (s *snippetStore) constrainPublicationLocked() bool {
 		return true
 	}
 	return false
+}
+
+func (s *snippetStore) versionLocked() int {
+	for _, r := range s.records {
+		if r.BodySHA256 != "" {
+			return snippetStoreLargeVersion
+		}
+	}
+	return snippetStoreVersion
 }
 
 // persistLocked drops expired clips, constrains private publication retention,
@@ -384,7 +428,7 @@ func (s *snippetStore) persistLocked() error {
 		list = append(list, r)
 	}
 	sort.Slice(list, func(i, j int) bool { return list[i].ID < list[j].ID })
-	b, err := json.Marshal(snippetStoreFile{Version: snippetStoreVersion, Items: list})
+	b, err := json.Marshal(snippetStoreFile{Version: s.versionLocked(), Items: list})
 	if err != nil {
 		return err
 	}
@@ -414,7 +458,7 @@ func (s *snippetStore) list() []snippetView {
 		}
 		v := snippetView{SnippetRecord: r}
 		if r.Kind == snippetKindClip {
-			v.Preview = snippetPreview(r.Body)
+			v.Preview = snippetPreview(r.Body + r.BodyPreview)
 		}
 		out = append(out, v)
 	}
@@ -464,16 +508,20 @@ func (s *snippetStore) create(kind, label, body string, pinned bool, origin stri
 	if len(retention) == 1 {
 		seconds = retention[0]
 	}
+	if err := validSnippetBody(body); err != nil {
+		return SnippetRecord{}, err
+	}
 	id, err := newSnippetID()
 	if err != nil {
 		return SnippetRecord{}, err
 	}
-	r := SnippetRecord{ID: id, Kind: kind, Label: label, Body: body, Pinned: pinned, Origin: origin, Revision: 1, CreatedAt: now, UpdatedAt: now, RetentionSeconds: seconds, ExpiresAt: clipboardExpiry(now, seconds, nil)}
+	r := SnippetRecord{ID: id, Kind: kind, Label: label, Pinned: pinned, Origin: origin, Revision: 1, CreatedAt: now, UpdatedAt: now, RetentionSeconds: seconds, ExpiresAt: clipboardExpiry(now, seconds, nil)}
+	text := r.setText(body)
 	if err := validSnippetRecord(r); err != nil {
 		return SnippetRecord{}, err
 	}
 	before := s.snapshotLocked()
-	if duplicate := s.duplicateLocked(body, ""); duplicate != nil {
+	if duplicate := s.duplicateLocked(r.textKey(), ""); duplicate != nil {
 		r = *duplicate
 		if r.Revision == ^uint64(0) {
 			return SnippetRecord{}, errSnippetStoreUnavailable
@@ -489,10 +537,7 @@ func (s *snippetStore) create(kind, label, body string, pinned bool, origin stri
 		s.records = before
 		return SnippetRecord{}, err
 	}
-	if err := s.persistLocked(); err != nil {
-		if s.file.fault == nil {
-			s.records = before
-		}
+	if err := s.commitLocked(before, r.BodySHA256, text); err != nil {
 		return SnippetRecord{}, err
 	}
 	return r, nil
@@ -500,10 +545,10 @@ func (s *snippetStore) create(kind, label, body string, pinned bool, origin stri
 
 // Exact bytes are the identity; OSC's separate publication state is never a
 // user-editable candidate. Migration guarantees at most one visible match.
-func (s *snippetStore) duplicateLocked(body, except string) *SnippetRecord {
+func (s *snippetStore) duplicateLocked(text snippetTextKey, except string) *SnippetRecord {
 	var found *SnippetRecord
 	for id, record := range s.records {
-		if id == except || isOSCSnippetID(id) || record.Body != body || s.expired(record, s.now().UTC()) {
+		if id == except || isOSCSnippetID(id) || record.textKey() != text || s.expired(record, s.now().UTC()) {
 			continue
 		}
 		if found == nil || record.ID < found.ID {
@@ -531,7 +576,7 @@ func (s *snippetStore) enforceCapacityLocked(now time.Time, keep string) error {
 			delete(s.records, id)
 			continue
 		}
-		if record.Kind != snippetKindClip || isOSCSnippetID(id) || (hasPublication && record.Body == publication.Body) {
+		if record.Kind != snippetKindClip || isOSCSnippetID(id) || (hasPublication && record.textKey() == publication.textKey()) {
 			continue
 		}
 		clips = append(clips, record)
@@ -547,8 +592,7 @@ func (s *snippetStore) enforceCapacityLocked(now time.Time, keep string) error {
 		if remaining <= snippetClipRing {
 			break
 		}
-		// Explicitly extended and permanent entries are never ring victims.
-		if record.ID == keep || record.RetentionSeconds != clipboardDefaultRetention || record.ExpiresAt == nil || record.ExpiresAt.After(now.Add(snippetClipTTL)) {
+		if !evictableClip(record, now, keep) {
 			continue
 		}
 		delete(s.records, record.ID)
@@ -556,6 +600,34 @@ func (s *snippetStore) enforceCapacityLocked(now time.Time, keep string) error {
 	}
 	if remaining > snippetClipRing {
 		return errSnippetStoreFull
+	}
+	return s.enforceTextBudgetLocked(now, keep)
+}
+
+// Explicitly extended and permanent entries are never evicted automatically.
+func evictableClip(record SnippetRecord, now time.Time, keep string) bool {
+	return record.ID != keep && record.RetentionSeconds == clipboardDefaultRetention && record.ExpiresAt != nil && !record.ExpiresAt.After(now.Add(snippetClipTTL))
+}
+
+// enforceTextBudgetLocked makes room for large text by evicting the oldest
+// large clips that the ring could evict. Evicting small ones would free nothing.
+func (s *snippetStore) enforceTextBudgetLocked(now time.Time, keep string) error {
+	publication, hasPublication := s.liveLocked(snippetOSCID, now)
+	for s.textBytesLocked() > snippetBodiesMaxTotalBytes {
+		var oldest *SnippetRecord
+		for id, record := range s.records {
+			if record.Kind != snippetKindClip || record.BodySHA256 == "" || isOSCSnippetID(id) || !evictableClip(record, now, keep) || (hasPublication && record.textKey() == publication.textKey()) {
+				continue
+			}
+			if oldest == nil || record.UpdatedAt.Before(oldest.UpdatedAt) || (record.UpdatedAt.Equal(oldest.UpdatedAt) && record.ID < oldest.ID) {
+				candidate := record
+				oldest = &candidate
+			}
+		}
+		if oldest == nil {
+			return errSnippetStoreFull
+		}
+		delete(s.records, oldest.ID)
 	}
 	return nil
 }
@@ -593,11 +665,15 @@ func (s *snippetStore) upsertOSC(body, origin string, expect *uint64, retention 
 	if currentRevision == ^uint64(0) {
 		return SnippetRecord{}, errSnippetStoreUnavailable
 	}
-	next := SnippetRecord{ID: snippetOSCID, Kind: snippetKindClip, Body: body, Origin: origin, Revision: currentRevision + 1, CreatedAt: now, UpdatedAt: now, RetentionSeconds: seconds, ExpiresAt: clipboardExpiry(now, seconds, nil)}
+	if err := validSnippetBody(body); err != nil {
+		return SnippetRecord{}, err
+	}
+	next := SnippetRecord{ID: snippetOSCID, Kind: snippetKindClip, Origin: origin, Revision: currentRevision + 1, CreatedAt: now, UpdatedAt: now, RetentionSeconds: seconds, ExpiresAt: clipboardExpiry(now, seconds, nil)}
+	text := next.setText(body)
 	if exists {
 		next.CreatedAt = current.CreatedAt
 		next.UpdatedAt = laterClipboardTime(now, current.UpdatedAt)
-		if body == current.Body {
+		if next.textKey() == current.textKey() {
 			next.RetentionSeconds = longerClipboardRetention(current.RetentionSeconds, seconds)
 			next.ExpiresAt = clipboardExpiry(next.UpdatedAt, next.RetentionSeconds, current.ExpiresAt)
 		}
@@ -606,7 +682,7 @@ func (s *snippetStore) upsertOSC(body, origin string, expect *uint64, retention 
 		return SnippetRecord{}, err
 	}
 	before := s.snapshotLocked()
-	canonical := s.duplicateLocked(body, "")
+	canonical := s.duplicateLocked(next.textKey(), "")
 	if canonical == nil {
 		id, err := newSnippetID()
 		if err != nil {
@@ -633,10 +709,7 @@ func (s *snippetStore) upsertOSC(body, origin string, expect *uint64, retention 
 		s.records = before
 		return SnippetRecord{}, err
 	}
-	if err := s.persistLocked(); err != nil {
-		if s.file.fault == nil {
-			s.records = before
-		}
+	if err := s.commitLocked(before, next.BodySHA256, text); err != nil {
 		return SnippetRecord{}, err
 	}
 	return next, nil
@@ -713,11 +786,15 @@ func (s *snippetStore) update(id string, change snippetUpdate, revision uint64) 
 		return SnippetRecord{}, errSnippetValidation
 	}
 	next := old
+	var text []byte
 	if change.Label != nil {
 		next.Label = strings.TrimSpace(*change.Label)
 	}
 	if change.Body != nil {
-		next.Body = *change.Body
+		if err := validSnippetBody(*change.Body); err != nil {
+			return SnippetRecord{}, err
+		}
+		text = next.setText(*change.Body)
 	}
 	if change.Pinned != nil {
 		next.Pinned = *change.Pinned
@@ -745,7 +822,7 @@ func (s *snippetStore) update(id string, change snippetUpdate, revision uint64) 
 	}
 	before := s.snapshotLocked()
 	if change.Body != nil {
-		if duplicate := s.duplicateLocked(next.Body, id); duplicate != nil {
+		if duplicate := s.duplicateLocked(next.textKey(), id); duplicate != nil {
 			if duplicate.Revision == ^uint64(0) {
 				return SnippetRecord{}, errSnippetStoreUnavailable
 			}
@@ -762,10 +839,13 @@ func (s *snippetStore) update(id string, change snippetUpdate, revision uint64) 
 		}
 	}
 	s.records[next.ID] = next
-	if err := s.persistLocked(); err != nil {
-		if s.file.fault == nil {
+	if change.Body != nil {
+		if err := s.enforceTextBudgetLocked(now, next.ID); err != nil {
 			s.records = before
+			return SnippetRecord{}, err
 		}
+	}
+	if err := s.commitLocked(before, next.BodySHA256, text); err != nil {
 		return SnippetRecord{}, err
 	}
 	return next, nil
@@ -787,14 +867,11 @@ func (s *snippetStore) delete(id string, revision uint64) (SnippetRecord, error)
 	before := s.snapshotLocked()
 	delete(s.records, id)
 	if isOSCSnippetID(id) {
-		if canonical := s.duplicateLocked(r.Body, ""); canonical != nil {
+		if canonical := s.duplicateLocked(r.textKey(), ""); canonical != nil {
 			delete(s.records, canonical.ID)
 		}
 	}
-	if err := s.persistLocked(); err != nil {
-		if s.file.fault == nil {
-			s.records = before
-		}
+	if err := s.commitLocked(before, "", nil); err != nil {
 		return SnippetRecord{}, err
 	}
 	return r, nil

@@ -59,6 +59,7 @@ func (s *Server) registerAgentRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/agent/v1/sessions", s.withAgentLimit(s.agentCreateSession))
 	mux.HandleFunc("GET /api/agent/v1/clipboard", s.withAgentLimit(s.agentListClipboard))
 	mux.HandleFunc("POST /api/agent/v1/clipboard", s.withAgentLimit(s.agentCreateClipboard))
+	mux.HandleFunc("GET /api/agent/v1/clipboard/{id}/text", s.withAgentLimit(s.agentGetClipboardText))
 	mux.HandleFunc("GET /api/agent/v1/reviews", s.withAgentLimit(s.agentListReviews))
 	mux.HandleFunc("GET /api/agent/v1/reviews/doc", s.withAgentLimit(s.agentGetReviewDoc))
 	mux.HandleFunc("POST /api/agent/v1/reviews/reply", s.withAgentLimit(s.handleAgentReviewAction("reply")))
@@ -1227,6 +1228,22 @@ func (s *Server) agentListClipboard(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// agentGetClipboardText returns one item's exact text. The list omits text
+// above 16 KiB, so this is how an agent reads a large item.
+func (s *Server) agentGetClipboardText(w http.ResponseWriter, r *http.Request) {
+	if s.snippetErr != nil || s.snippets == nil {
+		writeAgentError(w, http.StatusServiceUnavailable, "clipboard_unavailable", "")
+		return
+	}
+	switch err := s.serveSnippetText(w, r.PathValue("id")); {
+	case err == nil:
+	case errors.Is(err, errSnippetNotFound):
+		writeAgentError(w, http.StatusNotFound, "clipboard_item_not_found", "")
+	default:
+		writeAgentError(w, http.StatusServiceUnavailable, "clipboard_unavailable", "")
+	}
+}
+
 func (s *Server) agentCreateClipboard(w http.ResponseWriter, r *http.Request) {
 	if !jsonContentType(r) {
 		writeAgentError(w, http.StatusBadRequest, "invalid_request", "content-type must be application/json")
@@ -1243,7 +1260,10 @@ func (s *Server) agentCreateClipboard(w http.ResponseWriter, r *http.Request) {
 		Pinned bool   `json:"pinned,omitempty"`
 		Origin string `json:"origin,omitempty"`
 	}
-	if err := decodeBoundedJSON(w, r, snippetBodyMaxBytes+4096, &req); err != nil {
+	if r.ContentLength > snippetSmallRequestBytes {
+		s.extendImageTransferDeadlines(w, true, true)
+	}
+	if err := decodeBoundedJSON(w, r, snippetRequestMaxBytes, &req); err != nil {
 		if errors.Is(err, errRequestTooLarge) {
 			writeAgentError(w, http.StatusRequestEntityTooLarge, "request_too_large", "")
 		} else {

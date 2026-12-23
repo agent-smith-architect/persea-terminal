@@ -318,8 +318,9 @@ function cookieCSRF(request) {
 // everywhere. Knobs let a gate force the capacity, conflict and unavailable
 // paths the UI must render honestly.
 
-const SNIPPET_BODY_MAX = 16 * 1024;
-const SNIPPET_REQUEST_MAX = 128 * 1024;
+const SNIPPET_BODY_MAX = 16 * 1024 * 1024;
+const SNIPPET_INLINE_MAX = 16 * 1024;
+const SNIPPET_REQUEST_MAX = 2 * 1024 * 1024 + 64 * 1024;
 const SNIPPET_MAX_SNIPPETS = 256;
 const SNIPPET_CLIP_RING = 20;
 const SNIPPET_CLIP_TTL_MS = 30 * 60 * 1000;
@@ -332,6 +333,14 @@ function snippetPreview(body) {
   const flat = body.replace(/[\n\t]/g, " ");
   const runes = Array.from(flat);
   return runes.length <= 80 ? flat : runes.slice(0, 80).join("");
+}
+
+// Large text is answered by size, hash and preview, as the front door does.
+function wireRecord(record) {
+  const bytes = Buffer.byteLength(record.body, "utf8");
+  if (bytes <= SNIPPET_INLINE_MAX) return record;
+  return { ...record, body: "", body_bytes: bytes, body_sha256: crypto.createHash("sha256").update(record.body).digest("hex"),
+    body_preview: Array.from(record.body.slice(0, 1024).trimStart()).slice(0, 256).join("") };
 }
 
 function validText(value, maxRunes) {
@@ -390,7 +399,7 @@ function createSnippetStore(csrfToken) {
     // Milliseconds a mutation is held before answering: the optimistic-row probe.
     mutationDelayMs: 0,
     clockSkewMs: 0,
-    counters: { get: 0, post: 0, patch: 0, del: 0, oscPut: 0, refused: 0, mutations: 0 },
+    counters: { get: 0, textGet: 0, textPost: 0, post: 0, patch: 0, del: 0, oscPut: 0, refused: 0, mutations: 0 },
     getsInFlight: 0,
     getsInFlightPeak: 0,
   };
@@ -513,7 +522,7 @@ function createSnippetStore(csrfToken) {
     response.setHeader("Cache-Control", "no-store");
     response.setHeader("Content-Type", "application/json");
     response.writeHead(status);
-    response.end(JSON.stringify(payload));
+    response.end(JSON.stringify(payload.items ? { ...payload, items: payload.items.map(wireRecord) } : typeof payload.body === "string" ? wireRecord(payload) : payload));
   };
   const refuse = (response, status, text) => {
     state.counters.refused += 1;
@@ -528,6 +537,18 @@ function createSnippetStore(csrfToken) {
     const method = request.method;
     const path = url.pathname;
     const isCollection = path === "/api/snippets";
+    const textID = method === "GET" && /^\/api\/snippets\/([0-9a-f]{32})\/text$/.exec(path)?.[1];
+    if (textID) {
+      state.counters.textGet += 1;
+      const record = state.records.get(textID);
+      if (state.unavailable) { refuse(response, 503, "snippet store unavailable"); return; }
+      if (!record || !live(record)) { refuse(response, 404, "snippet not found"); return; }
+      const text = Buffer.from(record.body, "utf8");
+      response.writeHead(200, { "Content-Type": "text/plain; charset=utf-8", "X-Content-Type-Options": "nosniff", "Content-Disposition": 'attachment; filename="clipboard.txt"', "Content-Length": text.length });
+      response.end(text);
+      return;
+    }
+    const rawText = method === "POST" && path === "/api/snippets/text";
     const id = isCollection ? "" : path.slice("/api/snippets/".length);
     if (!isCollection && (id === "" || id.includes("/"))) { refuse(response, 404, "snippet not found"); return; }
     if (url.search !== "") { refuse(response, 400, "invalid snippet request"); return; }
@@ -545,11 +566,11 @@ function createSnippetStore(csrfToken) {
         return;
       }
       const contentType = request.headers["content-type"];
-      if (contentType !== "application/json") { refuse(response, 400, "invalid snippet request"); return; }
+      if (contentType !== (rawText ? "text/plain" : "application/json")) { refuse(response, 400, "invalid snippet request"); return; }
     }
     if (isCollection && method !== "GET" && method !== "POST") { response.setHeader("Allow", "GET, POST"); refuse(response, 405, "method not allowed"); return; }
     if (!isCollection && id === SNIPPET_OSC_ID && method !== "PUT" && method !== "DELETE") { response.setHeader("Allow", "PUT"); refuse(response, 405, "method not allowed"); return; }
-    if (!isCollection && id !== SNIPPET_OSC_ID && method !== "PATCH" && method !== "DELETE") { response.setHeader("Allow", "PATCH, DELETE"); refuse(response, 405, "method not allowed"); return; }
+    if (!isCollection && !rawText && id !== SNIPPET_OSC_ID && method !== "PATCH" && method !== "DELETE") { response.setHeader("Allow", "PATCH, DELETE"); refuse(response, 405, "method not allowed"); return; }
 
     if (method === "GET") {
       state.counters.get += 1;
@@ -572,8 +593,18 @@ function createSnippetStore(csrfToken) {
     if (state.mutationsUnavailable) { state.counters.mutations += 1; refuse(response, 503, "snippet store unavailable"); return; }
     // Transport loss: no response at all, the socket just goes away.
     if (state.mutationsDrop) { state.counters.mutations += 1; request.destroy(); return; }
-    const raw = await readBoundedBody(request, SNIPPET_REQUEST_MAX);
+    const raw = await readBoundedBody(request, rawText ? SNIPPET_BODY_MAX : SNIPPET_REQUEST_MAX);
     if (raw.tooLarge) { refuse(response, 413, "snippet too large"); return; }
+    if (rawText) {
+      state.counters.textPost += 1;
+      state.counters.mutations += 1;
+      if (bodyVerdict(raw.text) !== "ok") { refuse(response, 400, "invalid snippet request"); return; }
+      if (state.unavailable) { refuse(response, 503, "snippet store unavailable"); return; }
+      if (state.force507 > 0) { state.force507 -= 1; refuse(response, 507, "snippet store full"); return; }
+      const retention = request.headers["x-persea-clipboard-retention"];
+      try { send(response, 201, writeDirect({ kind: "clip", body: raw.text, origin: request.headers["x-persea-clipboard-origin"], retention_seconds: retention === undefined ? undefined : Number(retention) })); } catch { refuse(response, 507, "snippet store full"); }
+      return;
+    }
     let wire;
     try {
       wire = JSON.parse(raw.text);
@@ -1737,7 +1768,9 @@ function startFixture(ui, options = {}) {
         socket.sendAttachment(frame({ type: "COMMIT", cut }));
         socket.sendAttachment(frame({ type: "LIVE", cut, data: Buffer.from("fixture-live\r\n", "binary") }));
         attachment.writeLive = (data) => {
-          if (!socket.closed) socket.sendAttachment(frame({ type: "LIVE", cut, data: Buffer.from(data, liveEncoding) }));
+          // Output arrives in bounded frames, however much a program writes.
+          const bytes = Buffer.from(data, liveEncoding);
+          for (let offset = 0; offset < bytes.length && !socket.closed; offset += 32 << 10) socket.sendAttachment(frame({ type: "LIVE", cut, data: bytes.subarray(offset, offset + (32 << 10)) }));
         };
         attachment.emitResize = (columns, rows) => {
           if (!socket.closed) socket.sendAttachment(frame({ type: "PREPARE", cut, kind: "RESIZE", columns, rows, history: [], truncated: false, replay: "" }));

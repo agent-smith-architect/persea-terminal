@@ -638,6 +638,8 @@ func (s *Server) handler() http.Handler {
 	mux.HandleFunc("PUT /api/dashboard-preferences", s.dashboardPreferencesAPI)
 	mux.HandleFunc("GET /api/snippets", s.listSnippets)
 	mux.HandleFunc("POST /api/snippets", s.createSnippet)
+	mux.HandleFunc("POST /api/snippets/text", s.createSnippetText)
+	mux.HandleFunc("GET /api/snippets/{id}/text", s.getSnippetText)
 	mux.HandleFunc("PUT /api/snippets/osc52", s.upsertOSCSnippet)
 	mux.HandleFunc("PATCH /api/snippets/{id}", s.updateSnippet)
 	mux.HandleFunc("DELETE /api/snippets/{id}", s.deleteSnippet)

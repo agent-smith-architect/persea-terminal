@@ -24,6 +24,8 @@ import {
   deviceOrigin,
   isStorableSnippetBody,
   OSC_BASE64_MAX_CHARS,
+  SNIPPET_JSON_BODY_MAX_BYTES as OSC_LIMIT,
+  SnippetTextError,
   parseOSC52,
   sanitizeSnippetOrigin,
   snippetLabelFromBody,
@@ -60,11 +62,11 @@ const written = (data: string, body: string, message: string): void => {
 // A READ never writes and never replies: it is the whole reason the upstream
 // clipboard addon is rejected (it answers a read with 8 bytes into the pane).
 
-// clipboard-decoded-byte-cap comes FIRST on purpose: the corpus below also refuses a 16 KiB + 1
+// clipboard-decoded-byte-cap comes FIRST on purpose: the corpus below also refuses a 1 MiB + 1
 // body, and if that ran first it would abort the file before the cheaper,
 // more fundamental property — that such a body never reaches atob at all —
 // was ever checked.
-// --- clipboard-decoded-byte-cap: the 16 KiB bound is applied BEFORE atob decodes/allocates -------
+// --- clipboard-decoded-byte-cap: the 1 MiB bound is applied BEFORE atob decodes/allocates -------
 // The pinned xterm parser accepts up to 10,000,000 payload characters, all of
 // them chosen by whatever runs in the pane. Checking only the DECODED length
 // still lets a pane force multi-megabyte decode/allocation work on a phone, so
@@ -76,83 +78,83 @@ const written = (data: string, body: string, message: string): void => {
   globals.atob = (value: string): string => { atobCalls += 1; return realAtob(value); };
   const withSpy = (data: string): number => { atobCalls = 0; parseOSC52(data); return atobCalls; };
   try {
-    assert.equal(OSC_BASE64_MAX_CHARS, 21848, "the encoded bound is 4 * ceil(16384 / 3)");
+    assert.equal(OSC_BASE64_MAX_CHARS, 1_398_104, "the encoded bound is 4 * ceil(1048576 / 3)");
 
-    // 16384 and 16385 bytes both encode to exactly 21848 characters
-    // (4 * ceil(16385 / 3) === 4 * ceil(16384 / 3)), so the CHARACTER bound
+    // 1048576 and 1048577 bytes both encode to exactly 1398104 characters
+    // (4 * ceil(1048577 / 3) === 4 * ceil(1048576 / 3)), so the CHARACTER bound
     // cannot separate them — but the padding can, and the padding is part of
-    // the encoded string. 16 KiB pads with "==" (16384 % 3 === 1); 16 KiB + 1
-    // pads with "=" (16385 % 3 === 2). Deciding from the padding is exact and
+    // the encoded string. 1 MiB pads with "==" (1048576 % 3 === 1); 1 MiB + 1
+    // pads with "=" (1048577 % 3 === 2). Deciding from the padding is exact and
     // costs nothing, so one byte over the cap must never reach atob either.
-    const overCap = base64("a".repeat(16 * 1024 + 1));
-    assert.equal(overCap.length, OSC_BASE64_MAX_CHARS, "16 KiB + 1 encodes to exactly the bound, not past it");
-    assert.equal(overCap.endsWith("=") && !overCap.endsWith("=="), true, "16 KiB + 1 carries one padding character");
-    assert.equal(withSpy(`c;${overCap}`), 0, "16 KiB + 1 must be rejected from its padding, before atob");
-    ignored(`c;${overCap}`, "oversize", "16 KiB + 1 is refused as oversize");
+    const overCap = base64("a".repeat(OSC_LIMIT + 1));
+    assert.equal(overCap.length, OSC_BASE64_MAX_CHARS, "1 MiB + 1 encodes to exactly the bound, not past it");
+    assert.equal(overCap.endsWith("=") && !overCap.endsWith("=="), true, "1 MiB + 1 carries one padding character");
+    assert.equal(withSpy(`c;${overCap}`), 0, "1 MiB + 1 must be rejected from its padding, before atob");
+    ignored(`c;${overCap}`, "oversize", "1 MiB + 1 is refused as oversize");
 
-    // 16 KiB + 2 and + 3 close the padding cases: no padding at the bound,
+    // 1 MiB + 2 and + 3 close the padding cases: no padding at the bound,
     // and the next byte spills past the character cap entirely.
-    const overCapTwo = base64("a".repeat(16 * 1024 + 2));
-    assert.equal(overCapTwo.endsWith("="), false, "16 KiB + 2 carries no padding");
-    assert.equal(withSpy(`c;${overCapTwo}`), 0, "16 KiB + 2 must be rejected before atob");
-    ignored(`c;${overCapTwo}`, "oversize", "16 KiB + 2 is refused as oversize");
-    const overCapThree = base64("a".repeat(16 * 1024 + 3));
-    assert.equal(overCapThree.length > OSC_BASE64_MAX_CHARS, true, "16 KiB + 3 passes the character bound");
-    assert.equal(withSpy(`c;${overCapThree}`), 0, "16 KiB + 3 must be rejected before atob");
+    const overCapTwo = base64("a".repeat(OSC_LIMIT + 2));
+    assert.equal(overCapTwo.endsWith("="), false, "1 MiB + 2 carries no padding");
+    assert.equal(withSpy(`c;${overCapTwo}`), 0, "1 MiB + 2 must be rejected before atob");
+    ignored(`c;${overCapTwo}`, "oversize", "1 MiB + 2 is refused as oversize");
+    const overCapThree = base64("a".repeat(OSC_LIMIT + 3));
+    assert.equal(overCapThree.length > OSC_BASE64_MAX_CHARS, true, "1 MiB + 3 passes the character bound");
+    assert.equal(withSpy(`c;${overCapThree}`), 0, "1 MiB + 3 must be rejected before atob");
 
     // The boundary itself still decodes: the exact cap is storable.
-    const atCap = base64("a".repeat(16 * 1024));
-    assert.equal(atCap.endsWith("=="), true, "16 KiB carries two padding characters");
-    assert.equal(withSpy(`c;${atCap}`), 1, "exactly 16 KiB is decoded, not refused");
-    written(`c;${atCap}`, "a".repeat(16 * 1024), "exactly 16 KiB is a write, not a refusal");
+    const atCap = base64("a".repeat(OSC_LIMIT));
+    assert.equal(atCap.endsWith("=="), true, "1 MiB carries two padding characters");
+    assert.equal(withSpy(`c;${atCap}`), 1, "exactly 1 MiB is decoded, not refused");
+    written(`c;${atCap}`, "a".repeat(OSC_LIMIT), "exactly 1 MiB is a write, not a refusal");
 
     // One CHARACTER past the encoded bound never reaches atob. This is the
     // check that bounds the pane's worst case.
     const pastBound = "A".repeat(OSC_BASE64_MAX_CHARS + 4);
-    assert.equal(withSpy(`c;${pastBound}`), 0, "the 16 KiB limit must be applied before atob allocates/decodes the payload");
+    assert.equal(withSpy(`c;${pastBound}`), 0, "the 1 MiB limit must be applied before atob allocates/decodes the payload");
     ignored(`c;${pastBound}`, "oversize", "a payload past the encoded bound is refused as oversize");
 
     // A very large VALID base64 — the pane-controlled worst case.
-    const huge = "A".repeat(1_000_000);
-    assert.equal(withSpy(`c;${huge}`), 0, "a megabyte of valid base64 must not reach atob");
-    ignored(`c;${huge}`, "oversize", "a megabyte of valid base64 is refused as oversize");
+    const huge = "A".repeat(2_000_000);
+    assert.equal(withSpy(`c;${huge}`), 0, "two megabytes of valid base64 must not reach atob");
+    ignored(`c;${huge}`, "oversize", "two megabytes of valid base64 is refused as oversize");
 
     // Malformed AND large: still refused on length, before any validation cost.
-    const malformed = "!".repeat(1_000_000);
-    assert.equal(withSpy(`c;${malformed}`), 0, "a megabyte of malformed input must not reach atob");
+    const malformed = "!".repeat(2_000_000);
+    assert.equal(withSpy(`c;${malformed}`), 0, "two megabytes of malformed input must not reach atob");
     // ...and it is refused on LENGTH, not on content: the character bound runs
-    // before the grammar regex, so a megabyte is never scanned. Without that
+    // before the grammar regex, so two megabytes is never scanned. Without that
     // bound this same payload comes back as "base64" instead.
-    ignored(`c;${malformed}`, "oversize", "a megabyte of malformed input is refused on length, before its content is inspected");
+    ignored(`c;${malformed}`, "oversize", "two megabytes of malformed input is refused on length, before its content is inspected");
 
-    // The controls: exactly 16 KiB of CJK-dominant and of emoji text still
+    // The controls: exactly 1 MiB of CJK-dominant and of emoji text still
     // decode and store. The BOUNDARY is the point of these two, so each one's
-    // byte length is asserted before it is used — `"日".repeat((16*1024)/3)`
-    // silently truncated its fractional repeat count to 5461 characters and
-    // produced a 16,383-byte control, one byte short of the boundary it
+    // byte length is asserted before it is used — `"日".repeat((OSC_LIMIT)/3)`
+    // silently truncated its fractional repeat count to a whole number of characters and
+    // produced a 1,048,575-byte control, one byte short of the boundary it
     // claimed to sit on. A control that is not on the boundary tests nothing
     // the shorter bodies above have not already tested.
     const bytesOf = (value: string): number => new TextEncoder().encode(value).length;
     const cjkUnit = "日";                       // 3 bytes
-    const cjk = cjkUnit.repeat(Math.floor((16 * 1024) / 3)) + "a";   // 5461 * 3 + 1
-    assert.equal(bytesOf(cjk), 16 * 1024, "the CJK boundary control must be exactly 16 KiB");
+    const cjk = cjkUnit.repeat(Math.floor((OSC_LIMIT) / 3)) + "a";   // 349525 * 3 + 1
+    assert.equal(bytesOf(cjk), OSC_LIMIT, "the CJK boundary control must be exactly 1 MiB");
     const emojiUnit = "🎉";                     // 4 bytes
-    const emoji = emojiUnit.repeat((16 * 1024) / 4);
-    assert.equal(bytesOf(emoji), 16 * 1024, "the emoji boundary control must be exactly 16 KiB");
-    assert.ok(withSpy(`c;${base64(cjk)}`) === 1, "an exact-16 KiB CJK body still reaches atob");
-    written(`c;${base64(cjk)}`, cjk, "an exact-16 KiB CJK body still writes");
-    assert.ok(withSpy(`c;${base64(emoji)}`) === 1, "an exact-16 KiB emoji body still reaches atob");
-    written(`c;${base64(emoji)}`, emoji, "an exact-16 KiB emoji body still writes");
+    const emoji = emojiUnit.repeat((OSC_LIMIT) / 4);
+    assert.equal(bytesOf(emoji), OSC_LIMIT, "the emoji boundary control must be exactly 1 MiB");
+    assert.ok(withSpy(`c;${base64(cjk)}`) === 1, "an exact-1 MiB CJK body still reaches atob");
+    written(`c;${base64(cjk)}`, cjk, "an exact-1 MiB CJK body still writes");
+    assert.ok(withSpy(`c;${base64(emoji)}`) === 1, "an exact-1 MiB emoji body still reaches atob");
+    written(`c;${base64(emoji)}`, emoji, "an exact-1 MiB emoji body still writes");
     // ...and one byte past the boundary, in each encoding, is refused without
     // atob — the boundary is only meaningful if its far side is pinned too.
     const cjkOver = cjk + "a";
-    assert.equal(bytesOf(cjkOver), 16 * 1024 + 1, "the CJK over-boundary control must be 16 KiB + 1");
-    assert.equal(withSpy(`c;${base64(cjkOver)}`), 0, "16 KiB + 1 of CJK-dominant text must not reach atob");
-    ignored(`c;${base64(cjkOver)}`, "oversize", "16 KiB + 1 of CJK-dominant text is refused as oversize");
+    assert.equal(bytesOf(cjkOver), OSC_LIMIT + 1, "the CJK over-boundary control must be 1 MiB + 1");
+    assert.equal(withSpy(`c;${base64(cjkOver)}`), 0, "1 MiB + 1 of CJK-dominant text must not reach atob");
+    ignored(`c;${base64(cjkOver)}`, "oversize", "1 MiB + 1 of CJK-dominant text is refused as oversize");
     const emojiOver = emoji + "a";
-    assert.equal(bytesOf(emojiOver), 16 * 1024 + 1, "the emoji over-boundary control must be 16 KiB + 1");
-    assert.equal(withSpy(`c;${base64(emojiOver)}`), 0, "16 KiB + 1 of emoji text must not reach atob");
-    ignored(`c;${base64(emojiOver)}`, "oversize", "16 KiB + 1 of emoji text is refused as oversize");
+    assert.equal(bytesOf(emojiOver), OSC_LIMIT + 1, "the emoji over-boundary control must be 1 MiB + 1");
+    assert.equal(withSpy(`c;${base64(emojiOver)}`), 0, "1 MiB + 1 of emoji text must not reach atob");
+    ignored(`c;${base64(emojiOver)}`, "oversize", "1 MiB + 1 of emoji text is refused as oversize");
   } finally {
     globals.atob = realAtob;
   }
@@ -180,18 +182,24 @@ written(`p;${base64("echo hello")}`, "echo hello", "the primary selection must r
 written(`c;${base64("日本語のテキスト")}`, "日本語のテキスト", "CJK must round-trip");
 written(`c;${base64("🎉 done")}`, "🎉 done", "emoji must round-trip");
 written(`c;${base64("two\nlines\twith a tab")}`, "two\nlines\twith a tab", "newlines and tabs are storable");
-// The 16 KiB decoded cap, exactly.
-const exactly16k = "a".repeat(16 * 1024);
-written(`c;${base64(exactly16k)}`, exactly16k, "exactly 16 KiB must be accepted");
-ignored(`c;${base64(exactly16k + "a")}`, "oversize", "16 KiB + 1 must be ignored");
+// The 1 MiB decoded cap, exactly.
+const exactlyAtLimit = "a".repeat(OSC_LIMIT);
+written(`c;${base64(exactlyAtLimit)}`, exactlyAtLimit, "exactly 1 MiB must be accepted");
+ignored(`c;${base64(exactlyAtLimit + "a")}`, "oversize", "1 MiB + 1 must be ignored");
 // The store's grammar: a control byte the file cannot hold is never rewritten
 // to fit, and never spends a request that could only 400.
 ignored(`c;${base64("bad\u0007bell")}`, "grammar", "a control byte must be ignored");
 ignored(`c;${base64("crlf\r\n")}`, "grammar", "a carriage return must be ignored");
 
 assert.equal(isStorableSnippetBody(""), false, "an empty body is not storable");
-assert.equal(isStorableSnippetBody("a".repeat(16 * 1024)), true, "16 KiB is storable");
-assert.equal(isStorableSnippetBody("a".repeat(16 * 1024 + 1)), false, "16 KiB + 1 is not storable");
+assert.equal(isStorableSnippetBody("a".repeat(16 << 20)), true, "16 MiB is storable");
+assert.equal(classifySnippetBody("a".repeat((16 << 20) + 1)), "too_large", "16 MiB + 1 is not storable");
+// The limit counts UTF-8 bytes, not characters.
+assert.equal(classifySnippetBody("日".repeat(5_592_405) + "a"), "ok", "exactly 16 MiB of CJK text is storable");
+assert.equal(classifySnippetBody("日".repeat(5_592_405) + "ab"), "too_large", "one more byte is not");
+assert.equal(classifySnippetBody("a".repeat(100_000) + "\u001b[0m"), "unsupported", "a late control character is found");
+assert.equal(classifySnippetBody("a\ufffdb"), "unsupported", "a replacement character is refused");
+assert.equal(classifySnippetBody("a\u0085b"), "unsupported", "a C1 control is refused");
 assert.equal(isStorableSnippetBody("ok\ttab\nnewline"), true, "tab and newline are storable");
 assert.equal(isStorableSnippetBody("\u0000"), false, "NUL is not storable");
 assert.equal(isStorableSnippetBody("\u007f"), false, "DEL is not storable");
@@ -210,7 +218,7 @@ assert.equal(Array.from(sanitizeSnippetOrigin("y".repeat(64))).length, 32, "an o
 
 // --- a scriptable transport --------------------------------------------------
 
-type Call = Readonly<{ path: string; method: string; headers: Record<string, string>; body: string | undefined; credentials: string | undefined; cache: string | undefined }>;
+type Call = Readonly<{ path: string; method: string; headers: Record<string, string>; body: string | undefined; blob: Blob | undefined; credentials: string | undefined; cache: string | undefined }>;
 
 class Harness {
   readonly calls: Call[] = [];
@@ -272,6 +280,7 @@ class Harness {
       method: String(init.method),
       headers: { ...headers },
       body: typeof init.body === "string" ? init.body : undefined,
+      blob: init.body instanceof Blob ? init.body : undefined,
       credentials: init.credentials,
       cache: init.cache,
     }));
@@ -299,6 +308,7 @@ const json = (status: number, value: unknown): Response =>
 const record = (patch: Partial<SnippetRecord> & Pick<SnippetRecord, "id" | "kind">): SnippetRecord => Object.freeze({
   label: "", body: "body", pinned: false, origin: "", revision: 1,
   createdAt: "2026-08-27T10:00:00Z", updatedAt: "2026-08-27T10:00:00Z", expiresAt: null, retentionSeconds: 0, preview: "",
+  bodyBytes: 0, bodySHA256: "", bodyPreview: "",
   ...patch,
 });
 
@@ -435,6 +445,79 @@ blocks.push(async () => {
   // PATCH/DELETE carry the body revision, never an If-Match.
   assert.equal(JSON.parse(mutations[2].body ?? "{}").revision, 4, "PATCH must carry the record's revision");
   assert.equal(JSON.parse(mutations[3].body ?? "{}").revision, 4, "DELETE must carry the record's revision");
+});
+
+// --- large text: raw upload, listed by size, read on demand ------------------
+
+blocks.push(async () => {
+  const inline = "a".repeat(16 * 1024);
+  const large = inline + "日";
+  const id = "e".repeat(32);
+  const harness = new Harness();
+  await harness.service.createClip(inline, 86400);
+  assert.equal(harness.calls[0].path, "/api/snippets", "16 KiB travels as JSON");
+  assert.equal(JSON.parse(harness.calls[0].body ?? "{}").body, inline, "16 KiB is sent whole");
+
+  await harness.service.createClip(large, 86400);
+  const upload = harness.calls.find((call) => call.path === "/api/snippets/text");
+  assert.ok(upload !== undefined && upload.method === "POST" && upload.blob !== undefined, "larger text uses the raw route");
+  assert.equal(await upload!.blob!.text(), large, "the raw body is byte-exact");
+  assert.equal(upload!.headers["Content-Type"], "text/plain", "the raw body is plain text");
+  assert.equal(upload!.headers["X-Persea-CSRF"], "csrf-token", "the raw upload carries the CSRF header");
+  assert.equal(upload!.headers["X-Persea-Clipboard-Origin"], "phone", "the raw upload carries its origin");
+  assert.equal(upload!.headers["X-Persea-Clipboard-Retention"], "86400", "the raw upload carries its retention");
+  await harness.service.createClip(large);
+  assert.equal(harness.calls.filter((call) => call.path === "/api/snippets/text")[1].headers["X-Persea-Clipboard-Retention"], undefined as unknown as string, "no retention header means the shared default");
+
+  const bytes = encoder.encode(large).length;
+  harness.setRecords([wire({ id, kind: "clip", body: "", body_bytes: bytes, body_sha256: "f".repeat(64), body_preview: "aaaa" })]);
+  await harness.service.refresh();
+  const listed = harness.service.snapshot().clips[0];
+  assert.equal(listed.bodyBytes, bytes, "a large item is listed by size");
+  assert.equal(listed.body, "", "a large item is listed without its text");
+  assert.equal(listed.bodyPreview, "aaaa", "a large item is listed with a preview");
+
+  harness.reply(() => Promise.resolve(new Response(large)));
+  assert.equal(await harness.service.readText(listed), large, "readText returns the exact text");
+  const read = harness.calls.at(-1)!;
+  assert.equal(`${read.method} ${read.path} ${read.cache} ${read.credentials}`, `GET /api/snippets/${id}/text no-store same-origin`, "readText uses the item's own route");
+  const before = harness.calls.length;
+  assert.equal(await harness.service.readText(record({ id, kind: "clip", body: "small" })), "small", "small text needs no request");
+  assert.equal(harness.calls.length, before, "small text needs no request");
+
+  const failure = async (reply: () => Promise<Response>): Promise<string> => {
+    harness.reply(reply);
+    try { await harness.service.readText(listed); } catch (error) { return error instanceof SnippetTextError ? error.reason : String(error); }
+    return "read";
+  };
+  assert.equal(await failure(() => Promise.resolve(new Response("", { status: 404 }))), "gone", "a deleted item is gone");
+  assert.equal(await failure(() => Promise.resolve(new Response("", { status: 503 }))), "unavailable", "a 503 is an outage");
+  assert.equal(await failure(() => Promise.reject(new Error("offline"))), "unavailable", "a lost link is an outage");
+  // Text of another size is a newer version; it is never passed off as this one.
+  assert.equal(await failure(() => Promise.resolve(new Response("edited elsewhere"))), "changed", "a changed item is reported");
+  await settle();
+
+  // An edit is JSON, which holds less than an upload.
+  assert.equal(await harness.service.updateText(listed, "a".repeat(OSC_LIMIT + 1)), "too_large", "an edit past the JSON limit spends no request");
+  for (const patch of [{ body: "both" }, { body_sha256: "short" }, { body_bytes: -1 }, { body_bytes: 0 }]) {
+    harness.setRecords([wire({ id, kind: "clip", body: "", body_bytes: bytes, body_sha256: "f".repeat(64), body_preview: "aaaa", ...patch })]);
+    await harness.service.refresh();
+    assert.equal(harness.service.snapshot().status, "unavailable", `a malformed large record fails closed: ${JSON.stringify(patch)}`);
+  }
+});
+
+// An OSC 52 copy above the old 16 KiB limit reaches the device and the store.
+blocks.push(async () => {
+  const harness = new Harness();
+  const body = "line of output\n".repeat(4_000);
+  harness.clipboardRefuses = true;
+  harness.service.publishOSC(body);
+  harness.reply(() => Promise.resolve(json(200, wire({ id: OSC_SNIPPET_ID, kind: "clip", body: "", body_bytes: body.length, body_sha256: "a".repeat(64), body_preview: "line", revision: 7 }))));
+  harness.fire(750);
+  await settle(); await settle();
+  assert.equal(JSON.parse(harness.calls.find((call) => call.method === "PUT")?.body ?? "{}").body, body, "the whole copy is published");
+  assert.equal(harness.service.snapshot().clipboardHandoff?.body ?? "", body, "a refused device copy is handed off whole");
+  assert.equal(harness.service.snapshot().clipboardHandoff?.revision ?? 0, 7, "the publication revision is kept for large text");
 });
 
 // --- outcome mapping: conflict, capacity, unavailable -------------------------
@@ -820,7 +903,7 @@ blocks.push(async () => {
   // classifySnippetBody distinguishes oversize from unsupported control/U+FFFD runes.
   {
     assert.equal(classifySnippetBody(""), "empty");
-    assert.equal(classifySnippetBody("x".repeat(17_000)), "too_large");
+    assert.equal(classifySnippetBody("x".repeat((16 << 20) + 1)), "too_large");
     assert.equal(classifySnippetBody("bad\ufffdtext"), "unsupported");
     assert.equal(classifySnippetBody("hello\tworld\n"), "ok");
   }
