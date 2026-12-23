@@ -61,6 +61,7 @@
 }
 .persea-clipboard__item-content { display: flex; flex: 1; min-width: 0; flex-direction: column; gap: 5px; }
 .persea-clipboard__preview { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; overflow-wrap: anywhere; white-space: pre-wrap; font-size: 14px; }
+.persea-clipboard__excerpt { margin: 0; padding: 12px; border-radius: 12px; background: var(--clip-field); font-size: 14px; overflow-wrap: anywhere; white-space: pre-wrap; }
 .persea-clipboard__meta { display: block; color: var(--clip-muted); font-size: 12px; overflow-wrap: anywhere; }
 .persea-clipboard__chevron { flex: none; color: var(--clip-muted); }
 .persea-clipboard__chevron svg { width: 14px; height: 18px; }

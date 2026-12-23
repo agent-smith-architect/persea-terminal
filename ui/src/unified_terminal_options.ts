@@ -27,7 +27,9 @@ export type UnifiedViewportInsetSource = Readonly<{
 
 // How an insert ended, in the operator's terms. The sheet renders one fixed
 // sentence for each: nothing is ever dropped silently.
-export type InsertTextResult = "SENT" | "COMPOSER" | "REFUSED_NO_CONTROL" | "REFUSED_EMPTY" | "REFUSED_DESTROYED";
+// ATTACHED: too long for one paste, so it became a file in the composer.
+// TOO_LARGE: too long for one paste, and it could not be attached either.
+export type InsertTextResult = "SENT" | "COMPOSER" | "ATTACHED" | "TOO_LARGE" | "REFUSED_NO_CONTROL" | "REFUSED_EMPTY" | "REFUSED_DESTROYED";
 
 // Progress and failure state for a manual control-takeover claim so a host
 // surface that owns the Take control button (such as a workspace cell card)

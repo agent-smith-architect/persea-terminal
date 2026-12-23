@@ -21,6 +21,8 @@ func fastSnippetStore(t *testing.T, dir string) *snippetStore {
 	}
 	s.file.fileSync = func(*os.File) error { return nil }
 	s.file.dirSync = func(*os.File) error { return nil }
+	s.bodies.file.fileSync = s.file.fileSync
+	s.bodies.file.dirSync = s.file.dirSync
 	return s
 }
 
@@ -127,7 +129,7 @@ func uint64Ptr(v uint64) *uint64 { return &v }
 
 func TestSnippetStoreLimitsAndValidation(t *testing.T) {
 	s := fastSnippetStore(t, shortTestDir(t))
-	maxBody := strings.Repeat("x", snippetBodyMaxBytes-1) + "\n"
+	maxBody := strings.Repeat("x", snippetInlineMaxBytes-1) + "\n"
 	if _, err := s.create(snippetKindSnippet, strings.Repeat("l", snippetLabelMaxRunes), maxBody, false, strings.Repeat("o", snippetOriginMaxRunes)); err != nil {
 		t.Fatalf("maximal record refused: %v", err)
 	}
@@ -186,7 +188,7 @@ func TestSnippetStoreLimitsAndValidation(t *testing.T) {
 	// prior file.
 	bigDir := shortTestDir(t)
 	big := fastSnippetStore(t, bigDir)
-	bigBody := strings.Repeat("y", snippetBodyMaxBytes)
+	bigBody := strings.Repeat("y", snippetInlineMaxBytes)
 	var lastErr error
 	count := 0
 	for ; count < snippetStoreMaxSnippets; count++ {
@@ -466,7 +468,7 @@ func TestSnippetStorePersistenceFailureAlgebra(t *testing.T) {
 				t.Fatal(err)
 			}
 			for _, entry := range entries {
-				if entry.Name() != "snippets.json" {
+				if entry.Name() != "snippets.json" && entry.Name() != snippetBodiesDirectory {
 					t.Fatalf("residue after %s: %s", phase, entry.Name())
 				}
 			}
@@ -541,7 +543,7 @@ func TestSnippetStoreStrictFilesystemAndData(t *testing.T) {
 		tooManySnippets = append(tooManySnippets, snippetFixtureRecord(strings.Repeat("a", 32-len(id))+id, snippetKindSnippet, nil))
 	}
 	for name, body := range map[string][]byte{
-		"unknown-version":      []byte(`{"version":3,"items":[]}`),
+		"unknown-version":      []byte(`{"version":4,"items":[]}`),
 		"unknown-field":        []byte(`{"version":1,"items":[],"extra":1}`),
 		"duplicate-key":        []byte(`{"version":1,"version":1,"items":[]}`),
 		"folded-key":           []byte(`{"version":1,"items":[],"ITEMS":[]}`),

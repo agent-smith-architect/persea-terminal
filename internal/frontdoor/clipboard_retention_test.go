@@ -420,7 +420,7 @@ func TestClipboardRetentionDefaultPersistenceAndWireGrammar(t *testing.T) {
 		}
 	}
 	for _, value := range []string{"-1", "1", "1800.0", "01800", " 1800", "1800,1800"} {
-		w := clipboardImageRequest(t, s, http.MethodPost, "", "image/png", oraclePNG(t, 1, 2), func(r *http.Request) { r.Header.Set(clipboardImageRetentionHeader, value) })
+		w := clipboardImageRequest(t, s, http.MethodPost, "", "image/png", oraclePNG(t, 1, 2), func(r *http.Request) { r.Header.Set(clipboardRetentionHeader, value) })
 		if w.Code != 400 {
 			t.Fatalf("image retention %q accepted: %d", value, w.Code)
 		}

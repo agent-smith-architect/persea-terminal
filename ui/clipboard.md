@@ -77,7 +77,7 @@ must not make a freshly selected four-hour duration read as five hours.
   Direct terminal paste checks terminal authority before and after reading the
   device clipboard, delivers through the existing input/composer boundary, and
   independently shares storable content in the background so store outages or
-  the 16 KB shared-text cap never block local pasting. When an API is
+  the 16 MB shared-text limit never block local pasting. When an API is
   unavailable, Add text accepts native paste and Add image opens the device
   picker. Native image paste directly in the terminal (`Cmd+V`/`Ctrl+V`) or
   inside the dialog also stages/adds an image without intercepting plain-text
@@ -92,6 +92,28 @@ must not make a freshly selected four-hour duration read as five hours.
   Clipboard shows a persistent retry notice. Its Copy action is bound to that
   exact value and only retries local delivery. Failed, unrelated, and stale
   copies do not clear the notice; a matching successful copy does.
+- A program's own copy (OSC 52) can hold up to 1 MB. A larger one is not saved
+  anywhere, and a message says so. With its default settings tmux discards a
+  copy over about 768 KB before Persea sees it, so no message can appear.
+
+## Large text
+
+An item can hold up to 16 MB of text. The list never carries text over 16 KiB:
+such a row shows its first characters and its size, and Copy, Paste, Download,
+and Attach read the whole text when chosen. If the item was deleted or changed
+in the meantime, the action says so instead of using other text.
+
+Text over 256 KiB opens as a read-only preview with Copy, Download, and, in a
+terminal, Attach. Laying out more text than that in an editor stalls phones.
+Saved edits are limited to 1 MB.
+
+One terminal paste carries at most 256 KB, because it must reach the program as
+one input frame: splitting it could leave the program inside half a bracketed
+paste. Longer pastes, whether from the device, a native `Cmd+V`/`Ctrl+V`, or a
+shared item, are attached to the composer as `clipboard.txt`, and Insert sends
+its path. When the session cannot take attachments, a message states the limit.
+Neither case sends part of the text or pauses typing. The realm's upload limit
+still applies to the attached file, which shows the refusal if it is over.
 
 ## Terminal authority and cancellation
 

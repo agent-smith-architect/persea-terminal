@@ -14,12 +14,15 @@
 // controller that holds one — attaches, adopts, mints and navigates nothing.
 //
 // Every mutation goes through ONE secured requester (`send` below): same
-// origin, credentials included, the CSRF header, the exact JSON content type,
-// and `cache: "no-store"` on every method. There is exactly one `fetch` call
-// site in this module, and no other module in the UI speaks to /api/snippets.
+// origin, credentials included, the CSRF header, the exact content type, and
+// `cache: "no-store"` on every method. No other module in the UI fetches
+// /api/snippets.
+//
+// Text above SNIPPET_INLINE_MAX_BYTES is uploaded raw, listed by size and
+// preview only, and read on demand (`readText`), so polling stays small.
 
 import { refreshCSRFToken } from "./csrf_refresh";
-import { boundedFetch } from "./bounded_fetch";
+import { boundedFetch, boundedTransfer, boundedTransferBlob } from "./bounded_fetch";
 import { isClipboardRetentionSeconds, type ClipboardRetentionSeconds } from "./clipboard_retention";
 
 // --- Wire records ------------------------------------------------------------
@@ -41,13 +44,26 @@ export type SnippetRecord = Readonly<{
   retentionSeconds: ClipboardRetentionSeconds;
   /** Clips carry an 80-rune server-derived preview; snippets carry "". */
   preview: string;
+  /**
+   * Large text only (otherwise 0, "" and ""): `body` is empty, and these give
+   * the text's size, hash and first visible characters. `readText` reads it.
+   */
+  bodyBytes: number;
+  bodySHA256: string;
+  bodyPreview: string;
 }>;
 
 /** The fixed id of the one global, server-owned OSC 52 record. */
 export const OSC_SNIPPET_ID = "osc52";
 
 /** Server limits, mirrored so the UI can state them; the server is authority. */
-export const SNIPPET_BODY_MAX_BYTES = 16 << 10;
+export const SNIPPET_BODY_MAX_BYTES = 16 << 20;
+export const SNIPPET_BODY_MAX_LABEL = "16 MB";
+/** Text up to this size travels inside the list and JSON requests. */
+export const SNIPPET_INLINE_MAX_BYTES = 16 << 10;
+/** An edit or OSC 52 copy is JSON, which the server bounds more tightly. */
+export const SNIPPET_JSON_BODY_MAX_BYTES = 1 << 20;
+export const SNIPPET_JSON_BODY_MAX_LABEL = "1 MB";
 export const SNIPPET_MAX_SNIPPETS = 256;
 export const SNIPPET_CLIP_RING = 20;
 export const SNIPPET_LABEL_MAX_RUNES = 64;
@@ -126,24 +142,31 @@ export type SnippetOutcome =
 // --- Pure helpers (unit-pinned) ---------------------------------------------
 
 /**
+ * Whether text is over a UTF-8 byte limit. A UTF-16 unit is one to three
+ * bytes, so most answers need no encoding.
+ */
+export function exceedsUTF8Bytes(text: string, maxBytes: number): boolean {
+  if (text.length > maxBytes) return true;
+  return text.length * 3 > maxBytes && new TextEncoder().encode(text).length > maxBytes;
+}
+
+// eslint-disable-next-line no-control-regex
+const UNSUPPORTED_SNIPPET_CHARACTER = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\ufffd]/;
+
+/**
  * Classifies whether a body satisfies the server's closed storage grammar:
- * 1…16 KiB of valid UTF-8 whose only control runes are \n and \t (no U+FFFD).
+ * 1 byte to 16 MiB of valid UTF-8 whose only control runes are \n and \t (no
+ * U+FFFD).
  */
 export function classifySnippetBody(body: string): "ok" | "empty" | "too_large" | "unsupported" {
-  const bytes = new TextEncoder().encode(body).length;
-  if (bytes === 0) return "empty";
-  if (bytes > SNIPPET_BODY_MAX_BYTES) return "too_large";
-  for (const character of body) {
-    const code = character.codePointAt(0) ?? 0;
-    if (code === 0x0a || code === 0x09) continue;
-    if (code < 0x20 || (code >= 0x7f && code <= 0x9f) || code === 0xfffd) return "unsupported";
-  }
-  return "ok";
+  if (body === "") return "empty";
+  if (exceedsUTF8Bytes(body, SNIPPET_BODY_MAX_BYTES)) return "too_large";
+  return UNSUPPORTED_SNIPPET_CHARACTER.test(body) ? "unsupported" : "ok";
 }
 
 /**
- * Whether a body is storable at all: the server's closed grammar is 1…16 KiB
- * of valid UTF-8 whose only control runes are \n and \t. A body outside it
+ * Whether a body is storable at all: the server's closed grammar is up to
+ * 16 MiB of valid UTF-8 whose only control runes are \n and \t. A body outside it
  * can only ever produce a 400, so the client never spends a request on one —
  * and it never rewrites the operator's (or the pane's) bytes to make it fit.
  */
@@ -177,14 +200,14 @@ export type OSC52Verdict =
   | Readonly<{ kind: "write"; body: string }>;
 
 /**
- * The longest padded base64 that can decode to SNIPPET_BODY_MAX_BYTES:
- * 4 * ceil(16384 / 3) = 21848 characters. clipboard-decoded-byte-cap: the pinned xterm parser
+ * The longest padded base64 that can decode to SNIPPET_JSON_BODY_MAX_BYTES:
+ * 4 * ceil(1048576 / 3) = 1398104 characters. clipboard-decoded-byte-cap: the pinned xterm parser
  * accepts up to 10,000,000 payload characters, every one of them chosen by
  * whatever is running in the pane, so the bound has to be applied to the
  * ENCODED length before atob decodes and allocates. Checking only the decoded
  * length still lets a pane force multi-megabyte work on a phone.
  */
-export const OSC_BASE64_MAX_CHARS = 4 * Math.ceil(SNIPPET_BODY_MAX_BYTES / 3);
+export const OSC_BASE64_MAX_CHARS = 4 * Math.ceil(SNIPPET_JSON_BODY_MAX_BYTES / 3);
 
 /**
  * The EXACT decoded size of a grammar-valid base64 string, computed from the
@@ -206,13 +229,13 @@ type Base64Decoded = Uint8Array | "oversize" | "malformed";
 function decodeBase64Bytes(value: string): Base64Decoded {
   if (value.length > OSC_BASE64_MAX_CHARS) return "oversize";
   if (value.length === 0 || value.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(value)) return "malformed";
-  // 16,384 and 16,385 bytes encode to the SAME 21,848 characters, so
+  // 1,048,576 and 1,048,577 bytes encode to the SAME 1,398,104 characters, so
   // the coarse character cap above cannot separate them — only the padding
   // can. Decide the exact decoded size here, so a body one byte over the cap
   // is refused without atob ever allocating for it. This is the single
   // authority on the byte cap: there is deliberately no second check after
   // atob, because a check that can never fire cannot detect a regression anything.
-  if (decodedBase64Length(value) > SNIPPET_BODY_MAX_BYTES) return "oversize";
+  if (decodedBase64Length(value) > SNIPPET_JSON_BODY_MAX_BYTES) return "oversize";
   let binary: string;
   try {
     binary = atob(value);
@@ -227,7 +250,7 @@ function decodeBase64Bytes(value: string): Base64Decoded {
 /**
  * The OSC 52 parser contract. `data` is everything after
  * `ESC ] 52 ;`. A READ (`?`), an unknown selection, malformed base64, a
- * decoded value over 16 KiB, non-fatal-decodable UTF-8, and a body outside
+ * decoded value over 1 MiB, non-fatal-decodable UTF-8, and a body outside
  * the store's grammar are all *ignored*: the caller swallows them with `true`
  * and emits no reply — zero onData, zero wire bytes, zero persistence. Only
  * selections `c` and `p` write.
@@ -298,8 +321,13 @@ function parseRecord(value: unknown): SnippetRecord | undefined {
   if (!isClipboardRetentionSeconds(retentionSeconds) || (retentionSeconds === 0) !== (expiresAt === null)) return undefined;
   const preview = wire.preview === undefined ? "" : asString(wire.preview);
   if (preview === undefined) return undefined;
+  const bodyBytes = wire.body_bytes ?? 0;
+  const bodySHA256 = asString(wire.body_sha256 ?? "");
+  const bodyPreview = asString(wire.body_preview ?? "");
+  if (typeof bodyBytes !== "number" || !Number.isSafeInteger(bodyBytes) || bodyBytes < 0 || bodySHA256 === undefined || bodyPreview === undefined) return undefined;
+  if (bodyBytes === 0 ? bodySHA256 !== "" || bodyPreview !== "" : body !== "" || !/^[0-9a-f]{64}$/.test(bodySHA256)) return undefined;
   return Object.freeze({
-    id, kind, label, body, origin, revision, createdAt, updatedAt, expiresAt, retentionSeconds, preview,
+    id, kind, label, body, origin, revision, createdAt, updatedAt, expiresAt, retentionSeconds, preview, bodyBytes, bodySHA256, bodyPreview,
     pinned: wire.pinned,
   });
 }
@@ -333,6 +361,8 @@ export type SnippetServicePort = Readonly<{
   createSnippet(label: string, body: string): Promise<SnippetOutcome>;
   createClip(body: string, seconds?: ClipboardRetentionSeconds): Promise<SnippetOutcome>;
   updateText(record: SnippetRecord, body: string): Promise<SnippetOutcome>;
+  /** An item's exact text; rejects with SnippetTextError. */
+  readText(record: SnippetRecord): Promise<string>;
   setRetention(record: SnippetRecord, seconds: ClipboardRetentionSeconds): Promise<SnippetOutcome>;
   setPinned(record: SnippetRecord, pinned: boolean): Promise<SnippetOutcome>;
   remove(record: SnippetRecord): Promise<SnippetOutcome>;
@@ -360,6 +390,11 @@ export type SnippetStats = Readonly<{
 }>;
 
 type Timer = ReturnType<typeof setTimeout>;
+
+/** Why a large item's text could not be read. */
+export class SnippetTextError extends Error {
+  constructor(readonly reason: "gone" | "changed" | "unavailable") { super("Shared text could not be read"); }
+}
 
 export type SnippetServiceOptions = Readonly<{
   document?: Document;
@@ -396,6 +431,10 @@ export class SnippetService implements SnippetServicePort {
   private oscInFlight = false;
   private pollsInFlight = 0;
   private readonly fetcher: (input: string, init: RequestInit) => Promise<Response>;
+  /** The same requester with the longer deadline a file transfer needs. */
+  private readonly transfer: (input: string, init: RequestInit) => Promise<Response>;
+  /** For boundedTransferBlob, which applies that deadline itself. */
+  private readonly blobFetcher: (input: string, init: RequestInit) => Promise<Response>;
   private readonly csrf: () => string | Promise<string>;
   private readonly clipboard: Readonly<{ writeText(text: string): Promise<void> }> | undefined;
   private readonly origin: string;
@@ -412,6 +451,8 @@ export class SnippetService implements SnippetServicePort {
 
   constructor(options: SnippetServiceOptions = {}) {
     this.fetcher = options.fetch ?? boundedFetch;
+    this.transfer = options.fetch ?? boundedTransfer;
+    this.blobFetcher = options.fetch ?? ((input, init) => globalThis.fetch(input, init));
     this.csrf = options.csrf ?? (() => refreshCSRFToken(undefined, this.fetcher));
     this.clipboard = options.clipboard;
     this.origin = sanitizeSnippetOrigin(options.origin ?? "");
@@ -562,15 +603,46 @@ export class SnippetService implements SnippetServicePort {
 
   async createClip(body: string, seconds?: ClipboardRetentionSeconds): Promise<SnippetOutcome> {
     if (seconds !== undefined && !isClipboardRetentionSeconds(seconds)) return "refused";
+    if (exceedsUTF8Bytes(body, SNIPPET_INLINE_MAX_BYTES)) {
+      return this.mutate("/api/snippets/text", "POST", new Blob([body], { type: "text/plain" }), undefined, {
+        ...(seconds === undefined ? {} : { "X-Persea-Clipboard-Retention": String(seconds) }),
+        ...(this.origin ? { "X-Persea-Clipboard-Origin": this.origin } : {}),
+      });
+    }
     return this.mutate("/api/snippets", "POST", { kind: "clip", body, ...(seconds === undefined ? {} : { retention_seconds: seconds }), ...(this.origin ? { origin: this.origin } : {}) });
   }
 
   async updateText(record: SnippetRecord, body: string): Promise<SnippetOutcome> {
-    if (!isStorableSnippetBody(body)) return new TextEncoder().encode(body).length > SNIPPET_BODY_MAX_BYTES ? "too_large" : "refused";
+    if (exceedsUTF8Bytes(body, SNIPPET_JSON_BODY_MAX_BYTES)) return "too_large";
+    if (!isStorableSnippetBody(body)) return "refused";
     const label = snippetLabelFromBody(body);
     // Whitespace remains valid content. Preserve a legacy snippet's label
     // when there is no visible line from which to derive a replacement.
     return this.mutate(`/api/snippets/${record.id}`, "PATCH", { body, ...(record.kind === "snippet" && label ? { label } : {}), revision: record.revision });
+  }
+
+  async readText(record: SnippetRecord): Promise<string> {
+    if (record.bodyBytes === 0) return record.body;
+    if (this.disposed) throw new SnippetTextError("unavailable");
+    this.counters.requests += 1;
+    let result: Awaited<ReturnType<typeof boundedTransferBlob>>;
+    try {
+      result = await boundedTransferBlob(
+        snippetTextURL(record),
+        { method: "GET", cache: "no-store", credentials: "same-origin", headers: {}, signal: this.lifetimeAbort.signal },
+        (input, init) => this.blobFetcher(String(input), init ?? {}),
+      );
+    } catch {
+      throw new SnippetTextError("unavailable");
+    }
+    if (result.response.status === 404) throw new SnippetTextError("gone");
+    if (!result.response.ok) throw new SnippetTextError("unavailable");
+    // Another device may have edited the item since this record was listed.
+    if (result.blob.size !== record.bodyBytes) {
+      void this.refresh();
+      throw new SnippetTextError("changed");
+    }
+    return result.blob.text();
   }
 
   async setRetention(record: SnippetRecord, seconds: ClipboardRetentionSeconds): Promise<SnippetOutcome> {
@@ -710,7 +782,8 @@ export class SnippetService implements SnippetServicePort {
     let publicationRevision = 0;
     const outcome = await this.mutate("/api/snippets/osc52", "PUT", { body: item.body, ...(this.origin ? { origin: this.origin } : {}) }, (value) => {
       const record = parseRecord(value);
-      if (record?.id === OSC_SNIPPET_ID && record.body === item.body) publicationRevision = record.revision;
+      // A large item's response carries no text to compare.
+      if (record?.id === OSC_SNIPPET_ID && (record.bodyBytes > 0 || record.body === item.body)) publicationRevision = record.revision;
     });
     if (outcome !== "ok" || this.disposed) return;
     // Always retain the latest committed server record so a subsequent failed
@@ -737,10 +810,10 @@ export class SnippetService implements SnippetServicePort {
     if (outstanding !== undefined && outstanding.body === body) this.publish({ clipboardHandoff: undefined });
   }
 
-  private async mutate(path: string, method: string, body: unknown, accepted?: (value: unknown) => void): Promise<SnippetOutcome> {
+  private async mutate(path: string, method: string, body: unknown, accepted?: (value: unknown) => void, headers: Record<string, string> = {}): Promise<SnippetOutcome> {
     let outcome: SnippetOutcome;
     try {
-      const response = await this.send(path, method, body);
+      const response = await this.send(path, method, body, headers);
       outcome = classifyStatus(response.status);
       if (outcome === "ok" && accepted) accepted(await response.json().catch(() => undefined));
     } catch {
@@ -770,26 +843,28 @@ export class SnippetService implements SnippetServicePort {
 
   /**
    * THE secured requester. Every /api/snippets request — read and write —
-   * passes through here: same-origin credentials, `no-store`, the CSRF header
-   * and the exact JSON content type on mutations, and nothing else. This is
-   * the only fetch call site in the UI that names /api/snippets.
+   * passes through here: same-origin credentials, `no-store`, and on mutations
+   * the CSRF header and the exact content type. Only `readText`, which needs a
+   * single-pass download, fetches separately.
    */
-  private async send(path: string, method: string, body?: unknown): Promise<Response> {
+  private async send(path: string, method: string, body?: unknown, extraHeaders: Record<string, string> = {}): Promise<Response> {
     if (this.disposed) throw new DOMException("disposed", "AbortError");
-    const headers: Record<string, string> = {};
+    const headers: Record<string, string> = { ...extraHeaders };
+    const payload = body === undefined || body instanceof Blob ? body : JSON.stringify(body);
     if (body !== undefined) {
-      headers["Content-Type"] = "application/json";
+      headers["Content-Type"] = body instanceof Blob ? body.type : "application/json";
       headers["X-Persea-CSRF"] = await this.csrf();
       if (this.disposed) throw new DOMException("disposed", "AbortError");
     }
     this.counters.requests += 1;
-    return this.fetcher(path, {
+    const large = payload instanceof Blob || (payload !== undefined && payload.length > SNIPPET_INLINE_MAX_BYTES);
+    return (large ? this.transfer : this.fetcher)(path, {
       method,
       cache: "no-store",
       credentials: "same-origin",
       headers,
       signal: this.lifetimeAbort.signal,
-      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+      ...(payload === undefined ? {} : { body: payload }),
     });
   }
 
@@ -811,6 +886,15 @@ export class SnippetService implements SnippetServicePort {
     this.localOSCSerial += 1;
     this.listeners.clear();
   }
+}
+
+export function snippetTextURL(record: SnippetRecord): string {
+  return `/api/snippets/${record.id}/text`;
+}
+
+/** The start of an item's text, bounded so that rendering it stays cheap. */
+export function snippetPreviewText(record: SnippetRecord): string {
+  return record.bodyBytes > 0 ? record.bodyPreview : record.body.slice(0, 512);
 }
 
 function classifyStatus(status: number): SnippetOutcome {

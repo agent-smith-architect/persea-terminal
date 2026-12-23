@@ -27,8 +27,8 @@ async function main(){
       const pattern=/const cancel = this\.button\("Cancel", \(\) => this\.showList\("text:" \+ (\w+)\.id\)\);/;
       assert(pattern.test(source),"Cancel mutation anchor");source=source.replace(pattern,'const cancel = this.button("Cancel", (event) => { this.options.terminal?.send(input.value, event); this.showList("text:" + $1.id); });');
     }else if(mutant==="send"){
-      const pattern=/const result = this\.options\.terminal\.send\((\w+)\.body, event\);/;
-      assert(pattern.test(source),"Send mutation anchor");source=source.replace(pattern,'const result = this.options.terminal.send($1.body, event); this.options.terminal.send($1.body, event);');
+      const pattern=/const result = this\.options\.terminal\.send\((\w+), event\);/;
+      assert(pattern.test(source),"Send mutation anchor");source=source.replace(pattern,'const result = this.options.terminal.send($1, event); this.options.terminal.send($1, event);');
     }else if(mutant==="stale"){
       const index=source.indexOf("async attachImage("),from="if (lifetime !== this.lifetime || !this.element.open) return;";assert(index>=0&&source.slice(index).includes(from),"Stale mutation anchor");source=source.slice(0,index)+source.slice(index).replace(from,"/* mutation: stale image completion accepted */");
     }else if(mutant==="receipt-font"){
@@ -381,12 +381,74 @@ async function main(){
           for(const [body,urgency]of [["Orange countdown","near"],["Red countdown","soon"]]){
             const row=clipboard(dashboard).locator(".persea-clipboard__item").filter({hasText:body});await row.waitFor();assert(await row.locator(".persea-clipboard__expiry").getAttribute("data-urgency")===urgency,"Countdown urgency: "+body);
           }
-          await dashboard.getByLabel("Find a clipboard item",{exact:true}).fill("countdown");await shot(dashboard,"expiry-countdowns");for(const body of ["Orange countdown","Red countdown"])await clipboard(dashboard).locator(".persea-clipboard__item").filter({hasText:body}).getByRole("button",{name:"Delete item",exact:true}).click();await dashboard.getByLabel("Find a clipboard item",{exact:true}).fill("");assert((await inputs()).length===5,"Image retention and delete send no terminal input");
+          await dashboard.getByLabel("Find a clipboard item",{exact:true}).fill("countdown");await shot(dashboard,"expiry-countdowns");for(const body of ["Orange countdown","Red countdown"]){const row=clipboard(dashboard).locator(".persea-clipboard__item").filter({hasText:body});await row.getByRole("button",{name:"Delete item",exact:true}).click();await row.waitFor({state:"detached"});}await dashboard.getByLabel("Find a clipboard item",{exact:true}).fill("");assert((await inputs()).length===5,"Image retention and delete send no terminal input");
         });
         await check("clipboard mutation requests carry same-origin CSRF",async()=>{
           const stats=await get("/__clipboard/control"),writes=stats.requests.filter(r=>r.method!=="GET");
           assert(writes.length>=4&&writes.every(r=>r.csrf&&r.csrf===r.cookie&&r.origin===fixture.origin&&r.site==="same-origin"),"Shared text, images and staging all carry auth headers");
           const state=await get("/__fixture/control");assert(state.attachments.every(a=>a.resizes===0&&a.resizeRequests.length===0),"Clipboard actions must never resize terminal");
+        });
+        await check("large text is listed by size, previewed read-only and copied whole on another device",async()=>{
+          const body=Array.from({length:70000},(_,i)=>`Large line ${i} 日本語 output`).join("\n"),bytes=Buffer.byteLength(body),before=await inputs();
+          assert(bytes>2*1024*1024,"Large text precondition");activePage=dashboard;
+          // An earlier message floats over the button until it is dismissed.
+          const dismiss=button(dashboard,"Dismiss clipboard message");if(await dismiss.isVisible())await dismiss.click();await dashboard.locator(".persea-clipboard__feedback:not([data-visible='true'])").waitFor({state:"attached"});
+          await dashboard.evaluate(text=>{window.__clipboardMock.text=text;window.__clipboardMock.image=false;},body);await button(dashboard,"Paste from device").click();
+          await clipboard(dashboard).locator(".persea-clipboard__item").filter({hasText:"Large line 0"}).waitFor();
+          const list=await get("/api/snippets"),item=list.items.find(i=>i.body_bytes===bytes);
+          assert(item&&item.body===""&&JSON.stringify(list).length<64*1024,"The polled list carries the size, not the text");
+          activePage=terminal;await openTerminal();const row=clipboard(terminal).locator(`[data-clipboard-item="text:${item.id}"]`);await row.waitFor();
+          assert((await row.textContent()).length<1500,"A row shows a bounded preview");
+          await row.getByRole("button",{name:"Copy to device",exact:true}).click();
+          const write=await terminal.evaluate(()=>{const entry=window.__clipboardMock.writes.at(-1);return{kind:entry.kind,trusted:entry.trusted,active:entry.active};});assert(write.kind==="write"&&write.trusted&&write.active,"OS write starts inside the click, before the text arrives");
+          await until(()=>terminal.evaluate(text=>window.__clipboardMock.writes.at(-1)?.text===text,body),"The other device copies every byte");
+          await row.locator(".persea-clipboard__open").click();await clipboard(terminal).locator(".persea-clipboard__excerpt").waitFor();
+          assert(await terminal.getByLabel("Clipboard text",{exact:true}).count()===0,"Large text never opens in an editor");
+          const excerpt=(await clipboard(terminal).locator(".persea-clipboard__excerpt").innerText()).length;assert(excerpt>0&&excerpt<400,`Preview is bounded: ${excerpt}`);
+          const link=clipboard(terminal).getByRole("link",{name:"Download text",exact:true});assert(await link.getAttribute("download")==="clipboard.txt","Download names the file");
+          const file=await api.get(new URL(await link.getAttribute("href"),fixture.origin).href);assert(await file.text()===body,"Download serves every byte");
+          await shot(terminal,"large-text-preview");await button(terminal,"Done").click();
+          await row.getByRole("button",{name:"Delete item",exact:true}).click();await row.waitFor({state:"detached"});await button(terminal,"Close clipboard").click();
+          assert((await inputs()).length===before.length,"Large text views send no terminal input");await dashboard.evaluate(()=>{window.__clipboardMock.text="";});
+        });
+        if(width===1280)await check("a paste over 256 KB is attached as clipboard.txt, sends nothing and leaves typing on",async()=>{
+          activePage=terminal;const big=`Big paste ${"0123456789abcdef".repeat(20*1024)}`,toast=page=>page.locator(".persea-unified-toast");
+          const helper=page=>page.locator(".persea-unified-xterm .xterm-helper-textarea");
+          const stages=async()=>(await get("/__clipboard/control")).stages;
+          const staged=async(run,label)=>{
+            const count=(await stages()).length,sent=(await inputs()).length;await run();
+            await until(async()=>(await stages()).length===count+1,`${label} stages one file`);const file=(await stages()).at(-1);
+            assert(file.path.endsWith(".txt")&&Buffer.from(file.body,"base64").toString()===big,`${label} attaches the whole text as a text file`);
+            assert(/attached as clipboard\.txt/.test(await toast(terminal).innerText()),`${label} says what happened`);
+            await pause(150);assert((await inputs()).length===sent,`${label} sends no partial input`);
+            await terminal.getByText("clipboard.txt",{exact:false}).first().waitFor();await shot(terminal,"large-paste-attached");
+            await terminal.getByRole("button",{name:"Remove file 1 of 1",exact:true}).click();await terminal.getByRole("button",{name:"Hide composer — draft stays here",exact:true}).click();
+          };
+          const types=async(page,key,label)=>{const count=(await inputs()).length;await helper(page).evaluate(node=>node.focus({preventScroll:true}));await page.keyboard.press(key);await until(async()=>(await inputs()).length===count+1&&(await inputs()).at(-1)===key,label);};
+          // A real copy and paste: only a trusted paste event is honoured. Off
+          // macOS, Ctrl+V belongs to the terminal program.
+          const nativePaste=async(page,text)=>{
+            await page.evaluate(value=>{const node=document.createElement("textarea");node.id="native-paste-source";node.value=value;document.body.append(node);node.focus();node.select();},text);
+            const modifier=process.platform==="darwin"?"Meta":"Control";await page.keyboard.press(modifier+"+c");
+            await page.evaluate(()=>document.getElementById("native-paste-source").remove());await helper(page).evaluate(node=>node.focus({preventScroll:true}));await page.keyboard.press(process.platform==="darwin"?"Meta+v":"Shift+Insert");
+          };
+          await staged(async()=>{await openTerminal();await terminal.evaluate(text=>{window.__clipboardMock.text=text;window.__clipboardMock.image=false;},big);await button(terminal,"Paste from this device").click();await clipboard(terminal).waitFor({state:"hidden"});},"Panel paste");
+          await until(async()=>(await get("/api/snippets")).items.some(i=>i.body_bytes===big.length),"The pasted text is shared as well");
+          await staged(async()=>{await openTerminal();await clipboard(terminal).locator(".persea-clipboard__item").filter({hasText:"Big paste"}).getByRole("button",{name:"Attach text as a file",exact:true}).click();await clipboard(terminal).waitFor({state:"hidden"});},"Shared item");
+          await staged(()=>nativePaste(terminal,big),"Native paste");
+          await types(terminal,"k","Typing still works after an attached paste");
+          const fits="f".repeat(200*1024),sent=(await inputs()).length;await nativePaste(terminal,fits);
+          await until(async()=>(await inputs()).length===sent+1,"A paste under the limit is one input");assert((await inputs()).at(-1)===fits,"A paste under the limit is sent whole");
+          // Without attachments the same paste is refused, and nothing pauses.
+          // Use session B (`realms[1]`, enabled by `switchSessions: true`) so `plain` never steals `terminal`'s control lease on session A.
+          await control({imageStaging:false,sessionBState:"open"});const fresh=(await get("/api/inventory")).realms[1].servers[0].sessions[0],plain=await newPage("no-attachments");activePage=plain;
+          const grants=(await get("/__fixture/control")).attachments.length;
+          await plain.goto(`${fixture.origin}/terminal?engine=unified-dev#${new URLSearchParams({handle:fresh.handles.control,mode:"control",history:"1000",name:fresh.name,draft_scope:fixture.draftScopeB,engine:"unified-dev"})}`);await plain.waitForSelector(".persea-unified-xterm .xterm-helper-textarea");
+          await until(async()=>{const all=(await get("/__fixture/control")).attachments;return all.length>grants&&all.at(-1).mode==="CONTROL";},"plain control grant");await types(plain,"p","Typing is live before the refused paste");
+          const count=(await stages()).length,quiet=(await inputs()).length;await nativePaste(plain,big);
+          await until(async()=>await toast(plain).isVisible()&&(await toast(plain).innerText()).includes("Not pasted: the terminal paste limit is 256 KB."),"The refused paste states the limit");await shot(plain,"large-paste-refused");
+          await pause(150);assert((await inputs()).length===quiet&&(await stages()).length===count,"A refused paste sends and stages nothing");
+          await types(plain,"q","Typing still works after a refused paste");await plain.close();await control({imageStaging:true});activePage=terminal;
         });
         await check("image insertion closes composer on confirmation and shows floating receipt with New",async()=>{
           await openTerminal();

@@ -415,6 +415,14 @@ retry, and a faulted store requires restart. Disabling uploads preserves this
 cleanup. A package rollback preserves durable stores; it does not downgrade
 their schema. Keep the binary, UI, and configuration together when rolling back.
 
+Text over 16 KiB is kept in an owner-only `clipboard-text/` directory beside the
+snippets file, limited to 64 MiB in total. While such an item exists, the
+snippets file is version 3, which earlier releases refuse: after a rollback
+their shared text is unavailable, though nothing is lost. Before you start the
+earlier release, delete the large items (their rows show a size) or let them
+expire. The front then writes version 2 again, which you can confirm with
+`"version":2` in the snippets file. Earlier releases ignore the empty directory.
+
 ### Appearance preferences and rollback
 
 The appearance record in `preferences.json` carries `terminal_position`

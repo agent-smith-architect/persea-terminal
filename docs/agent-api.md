@@ -52,8 +52,9 @@ All endpoints return `Cache-Control: no-store` and `application/json`. Mutating 
 | `POST /api/agent/v1/sessions/{realm}/{server}/{name}/input` | Send guarded input (`text`, `keys`, `enter`, optional `agent_id`, `expect_command`, `expect_normal_screen`). Max 4096 encoded bytes per call. Supported `keys` names: `enter`/`return`, `tab`, `escape`/`esc`, `backspace`, `space`, `up`, `down`, `left`, `right`, `home`, `end`, `pageup`, `pagedown`, `delete`, `ctrl-a`, `ctrl-b`, `ctrl-c`, `ctrl-d`, `ctrl-e`, `ctrl-k`, `ctrl-l`, `ctrl-r`, `ctrl-u`, `ctrl-w`, `ctrl-z`. Returns `200` on delivery, `403 session_protected`, `409 human_active`, `409 precondition_failed`, or `410 stale_target`. |
 | `PUT /api/agent/v1/sessions/{realm}/{server}/{name}/metadata` | Set optional `role`, `note`, and/or `protected: true`. Clearing `protected` from `true` to `false` is refused with `403 session_protected`. |
 | `POST /api/agent/v1/sessions` | Create a new tmux session (`realm`, `server`, `name`) subject to the realm broker's existing `session_create` policy. |
-| `GET /api/agent/v1/clipboard` | List shared text clipboard clips and snippets. |
-| `POST /api/agent/v1/clipboard` | Add a shared text clipboard item (`body`, optional `kind`, `label`, `pinned`, `origin`). |
+| `GET /api/agent/v1/clipboard` | List shared text clipboard clips and snippets. An item over 16 KiB has an empty `body` plus `body_bytes`, `body_sha256`, and `body_preview`. |
+| `GET /api/agent/v1/clipboard/{id}/text` | Read one item's exact text as `text/plain`, whatever its size. Returns `404 clipboard_item_not_found` when it is absent or expired. |
+| `POST /api/agent/v1/clipboard` | Add a shared text clipboard item (`body`, optional `kind`, `label`, `pinned`, `origin`). The JSON request can be up to 2 MiB + 64 KiB. |
 
 ### Browser-only coordination routes
 
@@ -121,6 +122,8 @@ persea-terminal agent workflows list
 persea-terminal agent workflows create --name backend --description "API and tests" --tag backend --pane desk/primary/api:api --pane desk/primary/tests:tests
 persea-terminal agent create desk/primary/triage
 persea-terminal agent clipboard add --body "deployment summary"
+persea-terminal agent clipboard list
+persea-terminal agent clipboard get <id> > clipboard.txt
 ```
 
 ## Enabling the optional local Unix socket

@@ -42,6 +42,33 @@ requires CSRF, and refuses a stale revision with 412. Preferences persist in
 `clipboard-preferences.json` beside the snippets file. The initial default is
 1800 seconds. Missing or malformed persisted fields fail closed.
 
+## Large text
+
+Text of up to 16 KiB is stored in the snippets file. Larger text, up to 16 MiB,
+is stored in `clipboard-text/` beside it, in a file named by the SHA-256 of its
+bytes. The list and every mutation response describe such an item with an empty
+`body` and these fields, which smaller items omit:
+
+| Field | Meaning |
+| --- | --- |
+| `body_bytes` | Size of the text in bytes |
+| `body_sha256` | SHA-256 of the text, in lowercase hexadecimal |
+| `body_preview` | Up to 256 characters, starting at the first visible one |
+
+| Route | Request | Response |
+| --- | --- | --- |
+| `POST /api/snippets/text` | Raw `text/plain` body, CSRF; optional `X-Persea-Clipboard-Origin` and `X-Persea-Clipboard-Retention` | `201` item, including duplicate renewal |
+| `GET /api/snippets/{id}/text` | No query | `200` exact text of any item as `text/plain`, with `nosniff` and an attachment filename |
+
+JSON requests are limited to 2 MiB + 64 KiB, so text over about 1 MiB needs the
+raw route. Both text routes, and JSON requests over 128 KiB, get a longer
+transfer deadline for slow links.
+
+Distinct large text is limited to 64 MiB in total; items with the same text
+share one file and count once. When a new item needs room, the oldest large
+clips that automatic eviction may remove go first. If only protected items
+remain, the request returns 507 and nothing is removed.
+
 ## Image API
 
 All routes use the existing AF_UNIX ingress identity, single configured operator,
@@ -80,6 +107,17 @@ mismatched media; 429 shared limiter; 503 disabled/unavailable store; 507 capaci
 Error responses do not echo image bodies, origins, or filenames.
 
 ## Persistence and reclamation
+
+`clipboard-text/` follows the same owner, mode, symlink, and hard-link rules as
+the image directory below. A new text file is written and synced before the
+snippets file names it, and removed only after the snippets file no longer does,
+so a crash can leave an unused file but never an item without its text. Startup
+and the maintenance ticker remove unused files. An item whose file is missing or
+has the wrong size at startup is dropped, and the front logs only
+`event=clipboard_text_missing` with a count.
+
+The snippets file is written as version 3 only while it names a large item, and
+as version 2 otherwise. Earlier releases read version 2 only.
 
 The store lives in `clipboard-images/` beside the configured snippets file. The
 parent and image directory must be real owner-only 0700 directories. Image files

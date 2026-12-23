@@ -3,7 +3,10 @@ package frontdoor
 import (
 	"encoding/json"
 	"errors"
+	"io"
+	"mime"
 	"net/http"
+	"strconv"
 	"strings"
 )
 
@@ -14,11 +17,15 @@ import (
 // JSON value then EOF, and fixed bounded error text that never echoes a body,
 // a label or a preview.
 
-// snippetRequestMaxBytes bounds the raw request. A 16 KiB body whose every
-// byte is a JSON-escaped control character costs six bytes on the wire, so
-// the bound leaves room for a maximal body plus label, origin and framing
-// while staying far below the file cap.
-const snippetRequestMaxBytes = 128 << 10
+// snippetRequestMaxBytes bounds a JSON request. It leaves room for 1 MiB of
+// text (an OSC 52 copy, or an edit) whose every byte needs a two-byte escape,
+// plus label, origin and framing. Decoding JSON costs several times its size
+// in memory, so larger text uses POST /api/snippets/text, which is raw.
+const snippetRequestMaxBytes = 2<<20 + 64<<10
+
+// Requests above this size get the transfer deadlines of an image upload; the
+// server's 15-second default would cut off a slow link.
+const snippetSmallRequestBytes = 128 << 10
 
 func (s *Server) snippetIdentity(w http.ResponseWriter, r *http.Request) bool {
 	id, ok := identity(r)
@@ -83,7 +90,10 @@ func (s *Server) snippetStoreReady(w http.ResponseWriter) bool {
 	return true
 }
 
-func decodeSnippetRequest(w http.ResponseWriter, r *http.Request, dst any) bool {
+func (s *Server) decodeSnippetRequest(w http.ResponseWriter, r *http.Request, dst any) bool {
+	if r.ContentLength > snippetSmallRequestBytes {
+		s.extendImageTransferDeadlines(w, true, true)
+	}
 	if err := decodeBoundedJSON(w, r, snippetRequestMaxBytes, dst); err != nil {
 		if errors.Is(err, errRequestTooLarge) {
 			http.Error(w, "snippet too large", http.StatusRequestEntityTooLarge)
@@ -117,7 +127,7 @@ func (s *Server) createSnippet(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var wire snippetCreateWire
-	if !decodeSnippetRequest(w, r, &wire) {
+	if !s.decodeSnippetRequest(w, r, &wire) {
 		return
 	}
 	if wire.Kind == nil || wire.Body == nil {
@@ -167,6 +177,92 @@ func (s *Server) createSnippet(w http.ResponseWriter, r *http.Request) {
 	writeSnippet(w, http.StatusCreated, record)
 }
 
+// createSnippetText serves POST /api/snippets/text: one clip as a raw
+// text/plain body, with its origin and retention in headers. It is the route
+// for text of any size up to snippetBodyMaxBytes.
+func (s *Server) createSnippetText(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	if !s.snippetIdentity(w, r) {
+		return
+	}
+	if r.URL.RawQuery != "" || r.URL.ForceQuery || !plainTextContentType(r) {
+		http.Error(w, "invalid snippet request", http.StatusBadRequest)
+		return
+	}
+	if !s.snippetStoreReady(w) {
+		return
+	}
+	origin, retention, ok := s.clipboardUploadMetadata(w, r)
+	if !ok {
+		return
+	}
+	release, admitted := s.admitUpload(r, snippetBodyMaxBytes)
+	if !admitted {
+		http.Error(w, "too many concurrent uploads", http.StatusTooManyRequests)
+		return
+	}
+	defer release()
+	s.extendImageTransferDeadlines(w, true, true)
+	var body strings.Builder
+	if r.ContentLength > 0 {
+		body.Grow(int(min(r.ContentLength, snippetBodyMaxBytes)))
+	}
+	if _, err := io.Copy(&body, http.MaxBytesReader(w, r.Body, snippetBodyMaxBytes)); err != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			http.Error(w, "snippet too large", http.StatusRequestEntityTooLarge)
+		} else {
+			http.Error(w, "invalid snippet request", http.StatusBadRequest)
+		}
+		return
+	}
+	record, err := s.snippets.create(snippetKindClip, "", body.String(), false, origin, retention)
+	if err != nil {
+		writeSnippetError(w, err, SnippetRecord{})
+		return
+	}
+	writeSnippet(w, http.StatusCreated, record)
+}
+
+func plainTextContentType(r *http.Request) bool {
+	values := r.Header.Values("Content-Type")
+	if len(values) != 1 {
+		return false
+	}
+	media, params, err := mime.ParseMediaType(values[0])
+	charset, present := params["charset"]
+	return err == nil && media == "text/plain" && (!present || strings.EqualFold(charset, "utf-8"))
+}
+
+// getSnippetText serves GET /api/snippets/{id}/text: an item's exact text.
+func (s *Server) getSnippetText(w http.ResponseWriter, r *http.Request) {
+	if !s.snippetGate(w, r, http.MethodGet, "GET") || !s.snippetStoreReady(w) {
+		return
+	}
+	if err := s.serveSnippetText(w, r.PathValue("id")); err != nil {
+		writeSnippetError(w, err, SnippetRecord{})
+	}
+}
+
+// serveSnippetText streams an item from its file. A non-nil error means that
+// nothing was written yet. The text is untrusted terminal output, so it is
+// never rendered as a page.
+func (s *Server) serveSnippetText(w http.ResponseWriter, id string) error {
+	size, text, err := s.snippets.text(id)
+	if err != nil {
+		return err
+	}
+	defer text.Close()
+	s.extendImageTransferDeadlines(w, false, true)
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.Header().Set("Content-Disposition", `attachment; filename="clipboard.txt"`)
+	w.Header().Set("Content-Length", strconv.Itoa(size))
+	_, _ = io.Copy(w, text)
+	return nil
+}
+
 type snippetOSCWire struct {
 	Body   *string `json:"body"`
 	Origin *string `json:"origin"`
@@ -196,7 +292,7 @@ func (s *Server) upsertOSCSnippet(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var wire snippetOSCWire
-	if !decodeSnippetRequest(w, r, &wire) {
+	if !s.decodeSnippetRequest(w, r, &wire) {
 		return
 	}
 	expect, ok := parseOptionalIfMatch(r)
@@ -245,7 +341,7 @@ func (s *Server) updateSnippet(w http.ResponseWriter, r *http.Request) {
 	}
 	id := r.PathValue("id")
 	var wire snippetUpdateWire
-	if !decodeSnippetRequest(w, r, &wire) {
+	if !s.decodeSnippetRequest(w, r, &wire) {
 		return
 	}
 	if wire.Revision == nil || *wire.Revision == 0 {
@@ -277,7 +373,7 @@ func (s *Server) deleteSnippet(w http.ResponseWriter, r *http.Request) {
 	}
 	id := r.PathValue("id")
 	var wire snippetDeleteWire
-	if !decodeSnippetRequest(w, r, &wire) {
+	if !s.decodeSnippetRequest(w, r, &wire) {
 		return
 	}
 	if wire.Revision == nil || *wire.Revision == 0 {

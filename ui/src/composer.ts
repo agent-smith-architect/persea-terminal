@@ -171,6 +171,12 @@ export function shouldFrameBracketedPaste(text: string, bracketedPasteMode: bool
   return bracketedPasteMode || /[\n\t]/.test(text);
 }
 
+/** The size of the one INPUT frame that a paste of this text becomes. */
+export function pasteFrameBytes(text: string, bracketedPasteMode: boolean): number {
+  return new TextEncoder().encode(text.replace(/\r?\n/g, "\r")).byteLength
+    + (shouldFrameBracketedPaste(text, bracketedPasteMode) ? 12 : 0);
+}
+
 const DRAFT_STORAGE_PREFIX = "persea-terminal.composer.draft.v1.";
 // Must match attachment_protocol.MAX_INPUT_BYTES (kept local so Composer stays
 // CSS-free for standalone esbuild test harnesses).

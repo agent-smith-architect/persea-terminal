@@ -10,8 +10,38 @@ import (
 	"strings"
 )
 
-const clipboardImageOriginHeader = "X-Persea-Clipboard-Origin"
-const clipboardImageRetentionHeader = "X-Persea-Clipboard-Retention"
+// A raw image or text upload carries its metadata in these headers.
+const clipboardOriginHeader = "X-Persea-Clipboard-Origin"
+const clipboardRetentionHeader = "X-Persea-Clipboard-Retention"
+
+// clipboardUploadMetadata reads the optional origin and retention of a raw
+// upload; retention falls back to the shared default. It answers the request
+// itself when it reports false.
+func (s *Server) clipboardUploadMetadata(w http.ResponseWriter, r *http.Request) (string, int, bool) {
+	origins := r.Header.Values(clipboardOriginHeader)
+	origin := strings.TrimSpace(r.Header.Get(clipboardOriginHeader))
+	if len(origins) > 1 || !validClipboardImageOrigin(origin) {
+		http.Error(w, "invalid clipboard origin", http.StatusBadRequest)
+		return "", 0, false
+	}
+	retention, ready := s.clipboardDefault(w)
+	if !ready {
+		return "", 0, false
+	}
+	if values, present := r.Header[http.CanonicalHeaderKey(clipboardRetentionHeader)]; present {
+		value := 0
+		var err error
+		if len(values) == 1 {
+			value, err = strconv.Atoi(values[0])
+		}
+		if len(values) != 1 || err != nil || strconv.Itoa(value) != values[0] || !validClipboardRetention(value) {
+			http.Error(w, "invalid clipboard retention", http.StatusBadRequest)
+			return "", 0, false
+		}
+		retention = value
+	}
+	return origin, retention, true
+}
 
 func (s *Server) clipboardImageGate(w http.ResponseWriter, r *http.Request, method, allow string) bool {
 	w.Header().Set("Cache-Control", "no-store")
@@ -85,30 +115,12 @@ func (s *Server) createClipboardImage(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "unsupported image type", http.StatusUnsupportedMediaType)
 		return
 	}
-	origins := r.Header.Values(clipboardImageOriginHeader)
-	origin := strings.TrimSpace(r.Header.Get(clipboardImageOriginHeader))
-	if len(origins) > 1 || !validClipboardImageOrigin(origin) {
-		http.Error(w, "invalid clipboard origin", http.StatusBadRequest)
-		return
-	}
 	if !s.clipboardImageReady(w) {
 		return
 	}
-	retention, ready := s.clipboardDefault(w)
-	if !ready {
+	origin, retention, ok := s.clipboardUploadMetadata(w, r)
+	if !ok {
 		return
-	}
-	if values, present := r.Header[http.CanonicalHeaderKey(clipboardImageRetentionHeader)]; present {
-		if len(values) != 1 {
-			writeClipboardImageError(w, errClipboardImageRetention)
-			return
-		}
-		value, err := strconv.Atoi(values[0])
-		if err != nil || strconv.Itoa(value) != values[0] || !validClipboardRetention(value) {
-			writeClipboardImageError(w, errClipboardImageRetention)
-			return
-		}
-		retention = value
 	}
 	s.extendImageTransferDeadlines(w, true, true)
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, int64(s.cfg.ImageUploadMaxBytes)))

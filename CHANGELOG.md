@@ -4,6 +4,18 @@ Notable user-facing changes are recorded here. Releases use [Semantic Versioning
 
 ## Unreleased
 
+### Changed
+
+- **The shared clipboard holds text of up to 16 MB.** The limit was 16 KB, so an ordinary terminal copy could be refused. Up to 64 MB of large text is kept in total. Long items show their size and a short preview, and load in full only when you copy, paste, download, or attach them. Agents can read them with `persea-terminal agent clipboard get <id>`.
+- **A paste over 256 KB is attached as `clipboard.txt`** in the composer, ready to insert as a path. When the session cannot take attachments, a message states the limit.
+
+### Fixed
+
+- A paste too large for the terminal no longer pauses typing.
+- A program's own copy (OSC 52) can hold up to 1 MB instead of 16 KB, and a larger one that reaches Persea now shows a message instead of being dropped silently. By default tmux itself stops at about 768 KB.
+
+**Rolling back:** while the clipboard holds text over 16 KB, earlier releases cannot read shared text. Delete those items or let them expire first; see `deploy/README.md`.
+
 ## 0.1.59 — 2026-12-06
 
 ### Added
