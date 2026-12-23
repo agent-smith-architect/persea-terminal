@@ -418,6 +418,7 @@ type Control struct {
 	Limit           int64          `json:"limit,omitempty"`
 	Download        bool           `json:"download,omitempty"`
 	FileRoots       []FileRootInfo `json:"file_roots,omitempty"`
+	HomeDir         string         `json:"home_dir,omitempty"`
 	FileStat        *FileStatInfo  `json:"file_stat,omitempty"`
 	TotalBytes      int64          `json:"total_bytes,omitempty"`
 	IsBinary        bool           `json:"is_binary,omitempty"`
@@ -622,6 +623,10 @@ func DecodeClientControl(payload []byte) (Control, error) {
 			return Control{}, fmt.Errorf("invalid agent_input")
 		}
 	case ControlFileRoots:
+		allowed["mode"] = true
+		if c.Mode != "" && c.Mode != BrokerCapabilityFileHome {
+			return Control{}, fmt.Errorf("invalid file_roots mode")
+		}
 	case ControlFileStat, ControlFileList, ControlFileDetect:
 		allowed["file_path"] = true
 		if c.FilePath == "" || len(c.FilePath) > 4096 {

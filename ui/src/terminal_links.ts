@@ -39,6 +39,8 @@ export type ResolvedTerminalLink = Readonly<{
   file?: FileLinkTarget;
   /** True when matched from a relative path against `panePath` and requiring `/api/files/stat` verification. */
   relative?: true;
+  /** True when expanded from `~/...`; never rebased on a pane-directory refresh. */
+  home?: true;
   /** Raw relative token (including optional `:line[:col]` or `#L` anchor) for re-resolution if `panePath` refreshes. */
   relativeText?: string;
 }>;
@@ -50,6 +52,8 @@ export type LinkResolveOptions = Readonly<{
   fileBrowserRealms?: readonly string[];
   /** Optional active pane working directory used to resolve relative file path candidates. */
   panePath?: string;
+  /** Realm home directory used to expand own-home `~/...` candidates. */
+  homeDir?: string;
   /** Optional deprecated HTTP(S) base URL of an external file previewer. */
   filePreviewUrl?: string;
 }>;
@@ -81,11 +85,21 @@ const FILE_SCHEME_PREFIX_RE = /^file:\/\//i;
 // (U+2500..U+257F) so URLs adjacent to TUI borders never swallow border glyphs.
 const LITERAL_URL_RE = /https?:\/\/[^\s<>"'`\u2500-\u257f]+/giu;
 const LITERAL_FILE_URI_RE = /file:\/\/[^\s<>"'`\u2500-\u257f]+/giu;
-const LITERAL_UNIX_PATH_RE = /\/[^\s<>"'`\u2500-\u257f]+/gu;
+const LITERAL_UNIX_PATH_RE = /\/(?:(?![:,;]~?\/)[^\s<>"'`\u2500-\u257f])+/gu;
+const LITERAL_HOME_PATH_RE = /~\/(?:(?![:,;]~?\/)[^\s<>"'`\u2500-\u257f])+/gu;
+const HASH_ANCHOR_RE = /^L([1-9]\d{0,6})(?:C([1-9]\d{0,6}))?(?:-L?([1-9]\d{0,6})(?:C([1-9]\d{0,6}))?)?$/i;
+const COLON_ANCHOR_RE = /:([1-9]\d{0,6})(?::([1-9]\d{0,6}))?(?:[-\u2013](L?)([1-9]\d{0,6})(?::([1-9]\d{0,6}))?)?$/i;
+const DANGLING_COLON_RANGE_RE = /:([1-9]\d{0,6})(?::([1-9]\d{0,6}))?[-\u2013]L?$/i;
+const MALFORMED_COLON_ANCHOR_RE = /:\d[\d:L\u2013-]*$/i;
+const PAREN_ANCHOR_RE = /\.([A-Za-z][A-Za-z0-9]{0,9})(\(([1-9]\d{0,6})(?:,([1-9]\d{0,6}))?\))$/;
+const ANCHORED_PREFIX_RE = /^([^:]*[^:/]):([1-9]\d{0,6})(?::([1-9]\d{0,6})(?=[:,;)\]}|]))?(?:[-\u2013]L?([1-9]\d{0,6})(?::[1-9]\d{0,6})?)?(?=[:,;)\]}|])/;
+const COMPLETE_COLON_ANCHOR_END_RE = /[^/:]:[1-9]\d{0,6}(?::[1-9]\d{0,6})?(?:[-\u2013]L?[1-9]\d{0,6}(?::[1-9]\d{0,6})?)?$/i;
+const PARTIAL_COLON_ANCHOR_END_RE = /[^/:]:[1-9]\d{0,6}(?::[1-9]\d{0,6})?(?:[-\u2013]L?|:|[-\u2013]L?[1-9]\d{0,6}:)$/i;
+const ANCHOR_TAIL_RE = /^L?\d{1,7}(?::\d{1,7})?(?:[-\u2013]L?\d{1,7}(?::\d{1,7})?)?$/i;
 const LITERAL_RELATIVE_TOKEN_RE = /[^\s<>"'`\u2500-\u257f]+/gu;
 const ALLOWED_BEFORE_ABS_PATH_RE = /[\s(<[{"'`,;=:\u2500-\u257f\u2022\u25e6\u25aa\u25b8\u25cf]/u;
 const BARE_DOMAIN_SEGMENT_RE = /^(?:www\.)?[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*\.(?:com|org|net|io|dev|app|ai|edu|gov|co|uk|fr|de|eu|me|tv|gg|xyz|info|biz|cloud|tech|site|online|news|shop|blog|wiki)$/i;
-const RELATIVE_NUMERIC_RATIO_RE = /^\d+(?:\/\d+)+$/;
+const RELATIVE_NUMERIC_RATIO_RE = /^[+-]?\d+(?:\/[+-]?\d+)+$/;
 const RELATIVE_SEMVER_RE = /^v?\d+\.\d+(?:\.\d+)*$/i;
 const RELATIVE_PROTOCOL_VERSION_RE = /^(?:https?|tls|ssl|tcp|udp|ssh|dns|grpc|rest|html|xml|json|utf|iso|rfc|posix)\/\d/i;
 const RELATIVE_EXT_RE = /\.([A-Za-z][A-Za-z0-9]{0,9})$/;
@@ -232,6 +246,107 @@ function parsePositiveLine(value: string): number | undefined {
   return Number.isSafeInteger(num) && num >= 1 && num <= 1_000_000 ? num : undefined;
 }
 
+type LineAnchor = Readonly<{ base: string; line?: number; endLine?: number; col?: number; malformed?: true; nonLineHash?: true }>;
+
+function withinLineLimit(value: string | undefined): boolean {
+  return value === undefined || parsePositiveLine(value) !== undefined;
+}
+
+function hasEllipsisSegment(pathValue: string): boolean {
+  return pathValue.includes("\u2026") || pathValue.split("/").some((part) => /^\.{3,}$/.test(part));
+}
+
+function hasKnownFileNameLeaf(pathValue: string): boolean {
+  const leaf = pathValue.slice(pathValue.lastIndexOf("/") + 1);
+  if (KNOWN_EXTENSIONLESS_FILES.has(leaf)) return true;
+  const ext = RELATIVE_EXT_RE.exec(leaf);
+  return ext !== null && KNOWN_SINGLE_FILE_EXTS.has(ext[1]!.toLowerCase());
+}
+
+function splitLineAnchor(raw: string): LineAnchor {
+  const hashIdx = raw.indexOf("#");
+  if (hashIdx >= 0) {
+    const base = raw.slice(0, hashIdx);
+    const frag = raw.slice(hashIdx + 1);
+    const m = HASH_ANCHOR_RE.exec(frag);
+    if (m && [m[1], m[2], m[3], m[4]].every(withinLineLimit)) {
+      const line = parsePositiveLine(m[1]!)!;
+      const col = m[2] ? parsePositiveLine(m[2]) : undefined;
+      const end = m[3] ? parsePositiveLine(m[3]) : undefined;
+      return { base, line, ...(end !== undefined && end > line ? { endLine: end } : {}), ...(col !== undefined ? { col } : {}) };
+    }
+    if (/^L[\dLlCc\u2013-]*$/i.test(frag)) return { base, malformed: true };
+    return { base, nonLineHash: true };
+  }
+  if (/\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?$/.test(raw)) return { base: raw };
+  const m = COLON_ANCHOR_RE.exec(raw);
+  if (m) {
+    const base = raw.slice(0, m.index);
+    if (![m[1], m[2], m[4], m[5]].every(withinLineLimit)) {
+      return { base: raw, malformed: true };
+    }
+    const prevColon = MALFORMED_COLON_ANCHOR_RE.exec(base);
+    if (prevColon) {
+      const preBase = base.slice(0, prevColon.index);
+      return hasKnownFileNameLeaf(preBase) ? { base: raw, malformed: true } : { base: raw };
+    }
+    const line = parsePositiveLine(m[1]!)!;
+    const col = m[2] ? parsePositiveLine(m[2]) : undefined;
+    // `line:col-N` without an explicit end column is a column span on one line.
+    const columnSpan = m[2] !== undefined && m[3] === "" && m[5] === undefined;
+    const end = m[4] && !columnSpan ? parsePositiveLine(m[4]) : undefined;
+    return { base, line, ...(end !== undefined && end > line ? { endLine: end } : {}), ...(col !== undefined ? { col } : {}) };
+  }
+  const dangling = DANGLING_COLON_RANGE_RE.exec(raw);
+  if (dangling && withinLineLimit(dangling[1]) && withinLineLimit(dangling[2])) {
+    const base = raw.slice(0, dangling.index);
+    const prevColon = MALFORMED_COLON_ANCHOR_RE.exec(base);
+    if (prevColon) {
+      const preBase = base.slice(0, prevColon.index);
+      return hasKnownFileNameLeaf(preBase) ? { base: raw, malformed: true } : { base: raw };
+    }
+    const line = parsePositiveLine(dangling[1]!)!;
+    const col = dangling[2] ? parsePositiveLine(dangling[2]) : undefined;
+    return { base, line, ...(col !== undefined ? { col } : {}) };
+  }
+  const malformedColon = MALFORMED_COLON_ANCHOR_RE.exec(raw);
+  if (malformedColon) {
+    const preBase = raw.slice(0, malformedColon.index);
+    return hasKnownFileNameLeaf(preBase) ? { base: raw, malformed: true } : { base: raw };
+  }
+  const paren = PAREN_ANCHOR_RE.exec(raw);
+  if (paren && KNOWN_SINGLE_FILE_EXTS.has(paren[1]!.toLowerCase()) && withinLineLimit(paren[3]) && withinLineLimit(paren[4])) {
+    const col = paren[4] ? parsePositiveLine(paren[4]) : undefined;
+    return { base: raw.slice(0, raw.length - paren[2]!.length), line: parsePositiveLine(paren[3]!)!, ...(col !== undefined ? { col } : {}) };
+  }
+  return { base: raw };
+}
+
+function hasKnownFileLeaf(token: string): boolean {
+  return hasKnownFileNameLeaf(splitLineAnchor(token).base);
+}
+
+/** True for `user@host:/path` and `user@host:~/path`: the path belongs to another machine. */
+function isRemoteSpecBefore(text: string, pathStart: number): boolean {
+  if (text[pathStart - 1] !== ":") return false;
+  let i = pathStart - 2;
+  while (i >= 0 && !HARD_WRAP_TOKEN_STOP_RE.test(text[i]!)) i -= 1;
+  return /^[A-Za-z0-9_.-]+@[A-Za-z0-9_.[\]:-]+$/.test(stripLeadingOpenWrappers(text.slice(i + 1, pathStart - 1)));
+}
+
+/** `file.ts:12:import x` or `file.ts:12,40`: returns the leading `file.ts:12` when the file extension is known. */
+function anchoredPrefix(token: string): string | undefined {
+  // The whole token wins when it already is `path` + anchor; salvage only what is left.
+  const full = splitLineAnchor(trimLiteralUrlCandidate(token));
+  if (full.line !== undefined && !full.base.includes(":")) return undefined;
+  const m = ANCHORED_PREFIX_RE.exec(token);
+  if (!m || m[0].length >= token.length) return undefined;
+  const ext = RELATIVE_EXT_RE.exec(m[1]!);
+  const leaf = m[1]!.slice(m[1]!.lastIndexOf("/") + 1);
+  if (!(ext && KNOWN_SINGLE_FILE_EXTS.has(ext[1]!.toLowerCase())) && !KNOWN_EXTENSIONLESS_FILES.has(leaf)) return undefined;
+  return m[0];
+}
+
 function validateUnixPath(pathValue: string, allowSpaces = false, minSegments = 2): string | undefined {
   if (pathValue.length < 2 || pathValue.length > MAX_LINK_CHARS) return undefined;
   if (!pathValue.startsWith("/") || pathValue.startsWith("//")) return undefined;
@@ -249,34 +364,8 @@ function validateUnixPath(pathValue: string, allowSpaces = false, minSegments = 
 }
 
 function splitPathAndAnchor(raw: string, allowSpaces = false): FileLinkTarget | undefined {
-  let base = raw;
-  let line: number | undefined;
-  let endLine: number | undefined;
-  let col: number | undefined;
-
-  const hashIdx = base.indexOf("#");
-  if (hashIdx >= 0) {
-    const frag = base.slice(hashIdx + 1);
-    base = base.slice(0, hashIdx);
-    const rangeMatch = /^L([1-9]\d{0,6})(?:-L?([1-9]\d{0,6}))?$/i.exec(frag);
-    if (rangeMatch) {
-      line = parsePositiveLine(rangeMatch[1]!);
-      const parsedEnd = rangeMatch[2] ? parsePositiveLine(rangeMatch[2]) : undefined;
-      if (line !== undefined && parsedEnd !== undefined && parsedEnd > line) {
-        endLine = parsedEnd;
-      }
-    }
-  }
-
-  if (line === undefined) {
-    const colonMatch = /:([1-9]\d{0,6})(?::([1-9]\d{0,6}))?$/.exec(base);
-    if (colonMatch) {
-      line = parsePositiveLine(colonMatch[1]!);
-      col = colonMatch[2] ? parsePositiveLine(colonMatch[2]) : undefined;
-      base = base.slice(0, colonMatch.index);
-    }
-  }
-
+  const { base, line, endLine, col, malformed } = splitLineAnchor(raw);
+  if (malformed || hasEllipsisSegment(base)) return undefined;
   const validPath = validateUnixPath(base, allowSpaces);
   if (!validPath) return undefined;
   return Object.freeze({
@@ -284,6 +373,28 @@ function splitPathAndAnchor(raw: string, allowSpaces = false): FileLinkTarget | 
     ...(line !== undefined ? { line } : {}),
     ...(endLine !== undefined ? { endLine } : {}),
     ...(col !== undefined ? { col } : {}),
+  });
+}
+
+/** Expands an own-home `~/...` candidate against the advertised realm home directory. */
+export function parseHomePathCandidate(raw: string, homeDir: string | undefined): FileLinkTarget | undefined {
+  const home = normalizeAbsoluteDirPath(homeDir);
+  if (!home || home === "/" || !raw.startsWith("~/") || raw.length > MAX_LINK_CHARS) return undefined;
+  if (CONTROL_OR_SPACE_RE.test(raw) || raw.includes("\\") || /[\u2500-\u257f]/u.test(raw)) return undefined;
+  const { base, line, endLine, col, malformed, nonLineHash } = splitLineAnchor(raw);
+  if (malformed || nonLineHash || /[:?*{}$|]/.test(base) || hasEllipsisSegment(base)) return undefined;
+  const trailingSlash = base.endsWith("/");
+  if (trailingSlash && line !== undefined) return undefined;
+  const rest = base.slice(2).replace(/\/$/u, "");
+  if (rest.length === 0) return undefined;
+  const validPath = validateUnixPath(`${home}/${rest}`, true);
+  if (!validPath) return undefined;
+  return Object.freeze({
+    path: validPath,
+    ...(line !== undefined ? { line } : {}),
+    ...(endLine !== undefined ? { endLine } : {}),
+    ...(col !== undefined ? { col } : {}),
+    ...(trailingSlash ? { expectDir: true as const } : {}),
   });
 }
 
@@ -376,35 +487,8 @@ export function parseRelativePathCandidate(raw: string, baseDir: string): FileLi
     return undefined;
   }
 
-  let base = raw;
-  let line: number | undefined;
-  let endLine: number | undefined;
-  let col: number | undefined;
-
-  const hashIdx = base.indexOf("#");
-  if (hashIdx >= 0) {
-    const frag = base.slice(hashIdx + 1);
-    base = base.slice(0, hashIdx);
-    const rangeMatch = /^L([1-9]\d{0,6})(?:-L?([1-9]\d{0,6}))?$/i.exec(frag);
-    if (!rangeMatch) return undefined;
-    line = parsePositiveLine(rangeMatch[1]!);
-    const parsedEnd = rangeMatch[2] ? parsePositiveLine(rangeMatch[2]) : undefined;
-    if (line === undefined) return undefined;
-    if (parsedEnd !== undefined && parsedEnd > line) endLine = parsedEnd;
-  }
-
-  if (line === undefined) {
-    const colonMatch = /:([1-9]\d*)(?::([1-9]\d*))?$/.exec(base);
-    if (colonMatch) {
-      line = parsePositiveLine(colonMatch[1]!);
-      if (line === undefined) return undefined;
-      if (colonMatch[2] !== undefined) {
-        col = parsePositiveLine(colonMatch[2]);
-        if (col === undefined) return undefined;
-      }
-      base = base.slice(0, colonMatch.index);
-    }
-  }
+  const { base, line, endLine, col, malformed, nonLineHash } = splitLineAnchor(raw);
+  if (malformed || nonLineHash || hasEllipsisSegment(base)) return undefined;
 
   if (base.length === 0 || base.includes(":") || base.includes("?") || base.includes("#")) return undefined;
 
@@ -1052,6 +1136,7 @@ function canHardWrapSeamJoin(
   cols: number,
   accumulatedPrefix: string,
   allowFileLinks: boolean,
+  allowRelativeLinks = false,
 ): boolean {
   const prevToken = prevEdges.trailToken;
   const nextToken = nextEdges.leadToken;
@@ -1074,9 +1159,12 @@ function canHardWrapSeamJoin(
   const cleanPrefix = stripLeadingOpenWrappers(accumulatedPrefix);
   const prefixIsHttp = HTTP_SCHEME_PREFIX_RE.test(cleanPrefix);
   const prefixIsFile = FILE_SCHEME_PREFIX_RE.test(cleanPrefix);
-  const prefixIsPath = !prefixIsHttp && !prefixIsFile && cleanPrefix.startsWith("/") && !cleanPrefix.startsWith("//");
+  const prefixIsPath = !prefixIsHttp && !prefixIsFile
+    && ((cleanPrefix.startsWith("/") && !cleanPrefix.startsWith("//")) || cleanPrefix.startsWith("~/"));
 
-  if (!prefixIsHttp && !(allowFileLinks && (prefixIsFile || prefixIsPath))) {
+  const prefixIsRelative = allowRelativeLinks && !prefixIsHttp && !prefixIsFile && !prefixIsPath
+    && /^(?:\.{1,2}\/)*[A-Za-z0-9_.][A-Za-z0-9_.+@-]*\/[A-Za-z0-9_.+@/-]*(?::[\d:-]*|#[LlCc\d-]*)?$/.test(cleanPrefix);
+  if (!prefixIsHttp && !(allowFileLinks && (prefixIsFile || prefixIsPath || prefixIsRelative))) {
     return false;
   }
 
@@ -1084,22 +1172,68 @@ function canHardWrapSeamJoin(
   const nextTokenEndCol = nextLine.charEndCol[nextEdges.leadEnd - 1] ?? nextIndentCol;
   const nextTokenCols = Math.max(nextToken.length, nextTokenEndCol - nextIndentCol);
 
-  // Prevent adjacent path lines (e.g. `rg --files` / `ls -1`) from merging
-  // unless the prior path literally filled the right margin.
-  if (!prefixIsHttp && nextToken.startsWith("/") && prevEndCol < cols - 4) {
-    return false;
-  }
-
+  // Explicit ANSI underline or foreground-color transitions across a hard break
+  // signal that the TUI closed one styled span and began another (for example,
+  // an underlined link ending near the right margin followed by unstyled prose).
+  // Never fall through from a styled span into unstyled Gate 3 heuristics.
   const prevLastIdx = prevEdges.trailEnd - 1;
   const nextFirstIdx = nextEdges.leadStart;
   const prevUnderlined = prevLine.charUnderline[prevLastIdx] === true;
   const nextUnderlined = nextLine.charUnderline[nextFirstIdx] === true;
+  const prevFg = prevLine.charFgKey[prevLastIdx] ?? "";
+  const nextFg = nextLine.charFgKey[nextFirstIdx] ?? "";
+  if (prevUnderlined !== nextUnderlined || prevFg !== nextFg) return false;
+
+  // Reject numbered lists (e.g. `1. First`) and unclosed openers on non-underlined
+  // seams before any anchor or relative-path logic can treat them as line numbers or
+  // segments; explicit ANSI underline continuity (e.g. underlined `pull/12` + `3. Next`)
+  // is still handled by Gate 1 below.
+  if (!prevUnderlined && (NUMBERED_LIST_PREFIX_RE.test(nextVisibleTail) || startsWithUnclosedOpener(nextToken))) {
+    return false;
+  }
+
+  // Line anchors have their own seam grammar: a `:` or `:12-` tail joins only
+  // digits, and a finished `:12` joins only when the row broke mid-number.
+  if (!prefixIsHttp) {
+    const nextAnchorTail = nextToken.replace(/[),.;:!?\]}]+$/u, "");
+    if (prevLastChar === ":" || PARTIAL_COLON_ANCHOR_END_RE.test(cleanPrefix)) {
+      if (!ANCHOR_TAIL_RE.test(nextAnchorTail) || !COMPLETE_COLON_ANCHOR_END_RE.test(cleanPrefix + nextAnchorTail)) return false;
+    } else if (COMPLETE_COLON_ANCHOR_END_RE.test(cleanPrefix)) {
+      const nextIsAnchor = /^[-:\u2013]L?\d/i.test(nextAnchorTail) || (prevEndCol >= cols - 1 && ANCHOR_TAIL_RE.test(nextAnchorTail));
+      if (!nextIsAnchor || !COMPLETE_COLON_ANCHOR_END_RE.test(cleanPrefix + nextAnchorTail)) return false;
+    } else if (nextToken.startsWith("/") && /\/[^/]*\.([a-z0-9]{1,10})$/i.test(cleanPrefix)
+      && KNOWN_SINGLE_FILE_EXTS.has(/\.([a-z0-9]{1,10})$/i.exec(cleanPrefix)![1]!.toLowerCase())) {
+      return false;
+    }
+  }
+
+  // Prevent adjacent path lines (e.g. `rg --files` / `ls -1`) from merging
+  // unless the prior path literally filled the right margin.
+  if (!prefixIsHttp && nextToken.startsWith("~/")) {
+    return false;
+  }
+  if (!prefixIsHttp && nextToken.startsWith("/") && prevEndCol < cols - 4) {
+    return false;
+  }
+
+  // A relative prefix has no leading `/` to vouch for it: join only a visibly
+  // unfinished token near the right edge onto a tail that completes a file name,
+  // never stealing an opening-wrapper token or standalone absolute path.
+  if (prefixIsRelative) {
+    if (startsWithOpeningWrapper(nextToken) || nextToken.startsWith("/")) return false;
+    const tail = nextToken.replace(/[),.;:!?\]}]+$/u, "");
+    if (prevEndCol + nextTokenCols <= cols - 10) return false;
+    const anchorTail = /^[:#]L?\d/i.test(nextToken) || prevLastChar === ":" || PARTIAL_COLON_ANCHOR_END_RE.test(cleanPrefix);
+    const unfinished = /[/_.-]$/.test(cleanPrefix) || (!hasKnownFileLeaf(cleanPrefix) && prevEndCol >= cols - 10);
+    if (!anchorTail && !unfinished) return false;
+    if (/^\.{1,2}\//.test(tail) && !cleanPrefix.endsWith("/")) return false;
+    return hasKnownFileLeaf(anchoredPrefix(cleanPrefix + tail) ?? (cleanPrefix + tail));
+  }
+
   const underlineContinuesPastNext = nextEdges.leadEnd < nextEdges.trimEndLen
     && nextLine.charUnderline[nextEdges.leadEnd] === true;
   const bothUnderlined = prevUnderlined && nextUnderlined && !underlineContinuesPastNext;
 
-  const prevFg = prevLine.charFgKey[prevLastIdx] ?? "";
-  const nextFg = nextLine.charFgKey[nextFirstIdx] ?? "";
   const fgContinuesPastNext = nextFg !== ""
     && nextEdges.leadEnd < nextEdges.trimEndLen
     && nextLine.charFgKey[nextEdges.leadEnd] === nextFg;
@@ -1114,12 +1248,6 @@ function canHardWrapSeamJoin(
   const dotContinuationValid = prevHasIncompleteHost
     || /[/?#&=.]/.test(nextToken)
     || HARD_WRAP_KNOWN_EXT_RE.test(cleanNextForExt);
-
-  // Explicit ANSI underline or foreground-color transitions across a hard break
-  // signal that the TUI closed one styled span and began another (for example,
-  // an underlined link ending near the right margin followed by unstyled prose).
-  // Never fall through from a styled span into unstyled Gate 3 heuristics.
-  if (prevUnderlined !== nextUnderlined || prevFg !== nextFg) return false;
 
   // Gate 1: Explicit ANSI underline continuity across the wrap (e.g. TUI link styling).
   if (prevUnderlined) {
@@ -1137,9 +1265,6 @@ function canHardWrapSeamJoin(
 
   // Gate 3: Unstyled TUI hard-wrap where the continuation token overflowed
   // either the terminal width or a TUI's fixed prose wrap column (~76-80 cols).
-  if (NUMBERED_LIST_PREFIX_RE.test(nextVisibleTail) || startsWithUnclosedOpener(nextToken)) {
-    return false;
-  }
   const nextHasTrailingProse = nextEdges.leadEnd < nextEdges.trimEndLen;
   const unstyledWrapThreshold = Math.min(cols - 8, 72);
   if (prevEndCol + nextTokenCols <= unstyledWrapThreshold) return false;
@@ -1158,6 +1283,14 @@ function canHardWrapSeamJoin(
       && !PROSE_AFTER_SLASH_STOPWORDS.has(cleanNextForExt.toLowerCase());
   }
   if (prevEndsWithDot) return dotContinuationValid;
+  if (
+    !prefixIsHttp
+    && nextIndentCol <= 8
+    && (/^:[1-9]\d{0,6}(?::[1-9]\d{0,6})?(?:[-\u2013]L?[1-9]\d{0,6}(?::[1-9]\d{0,6})?)?$/i.test(cleanNextForExt)
+      || /^#L[1-9]\d{0,6}(?:C[1-9]\d{0,6})?(?:-L?[1-9]\d{0,6}(?:C[1-9]\d{0,6})?)?$/i.test(cleanNextForExt))
+  ) {
+    return true;
+  }
   if (
     nextIndentCol <= 8
     && !startsWithOpeningWrapper(nextToken)
@@ -1304,12 +1437,15 @@ function resolveLinkInLogicalText(
     if (rawStart > 0) {
       const prevChar = logicalText[rawStart - 1]!;
       if (!ALLOWED_BEFORE_ABS_PATH_RE.test(prevChar)) continue;
+      if (isRemoteSpecBefore(logicalText, rawStart)) { absPathSpans.push([rawStart, rawEnd]); continue; }
     }
     absPathSpans.push([rawStart, rawEnd]);
     if ((truncatedBefore && rawStart === 0) || (truncatedAfter && rawEnd === logicalText.length)) {
       continue;
     }
-    const trimmed = trimLiteralUrlCandidate(rawMatch);
+    let trimmed = trimLiteralUrlCandidate(rawMatch);
+    if (rawMatch[trimmed.length] === "\u2026" && !hasKnownFileLeaf(trimmed)) continue;
+    trimmed = anchoredPrefix(trimmed) ?? trimmed;
     const file = parseSafeUnixPathCandidate(trimmed);
     if (!file) continue;
     const dest = resolveFileDestination(file, options);
@@ -1332,7 +1468,41 @@ function resolveLinkInLogicalText(
   const builtInRealm = options?.realm && REALM_NAME_RE.test(options.realm) && options.fileBrowserRealms?.includes(options.realm)
     ? options.realm
     : undefined;
-  const baseDir = allowRelative && builtInRealm ? normalizeAbsoluteDirPath(options?.panePath) : undefined;
+  const homeDir = builtInRealm ? normalizeAbsoluteDirPath(options?.homeDir) : undefined;
+  if (homeDir) {
+    LITERAL_HOME_PATH_RE.lastIndex = 0;
+    while ((match = LITERAL_HOME_PATH_RE.exec(logicalText)) !== null) {
+      const rawStart = match.index;
+      const rawMatch = match[0];
+      const rawEnd = rawStart + rawMatch.length;
+      if (overlapsReserved(rawStart, rawEnd)) continue;
+      if (rawStart > 0 && !ALLOWED_BEFORE_ABS_PATH_RE.test(logicalText[rawStart - 1]!)) continue;
+      if (rawStart > 0 && isRemoteSpecBefore(logicalText, rawStart)) continue;
+      if ((truncatedBefore && rawStart === 0) || (truncatedAfter && rawEnd === logicalText.length)) continue;
+      let trimmed = trimLiteralUrlCandidate(rawMatch);
+      if (rawMatch[trimmed.length] === "\u2026" && !hasKnownFileLeaf(trimmed)) continue;
+      trimmed = anchoredPrefix(trimmed) ?? trimmed;
+      const file = parseHomePathCandidate(trimmed, homeDir);
+      if (!file) continue;
+      const dest = resolveFileDestination(file, options);
+      if (!dest) continue;
+      const segments = buildSegments(rawStart, rawStart + trimmed.length, charRow, charStartCol, charEndCol);
+      if (segments.some((seg) => seg.row === row && col >= seg.startCol && col < seg.endCol)) {
+        return Object.freeze({
+          url: dest.url,
+          raw: formatFileLinkLabel(dest.file),
+          copyText: dest.file.path,
+          kind: "file" as const,
+          source: "literal" as const,
+          segments,
+          file: dest.file,
+          relative: true as const,
+          home: true as const,
+        });
+      }
+    }
+  }
+  const baseDir = builtInRealm ? normalizeAbsoluteDirPath(options?.panePath) : undefined;
   if (!baseDir) return undefined;
 
   const overlapsAnyReserved = (start: number, end: number): boolean =>
@@ -1341,7 +1511,8 @@ function resolveLinkInLogicalText(
   LITERAL_RELATIVE_TOKEN_RE.lastIndex = 0;
   while ((match = LITERAL_RELATIVE_TOKEN_RE.exec(logicalText)) !== null) {
     const tokenStart = match.index;
-    const rawToken = match[0];
+    const glued = anchoredPrefix(stripLeadingOpenWrappers(match[0]));
+    const rawToken = glued !== undefined ? match[0].slice(0, match[0].indexOf(glued) + glued.length) : match[0];
     const tokenEnd = tokenStart + rawToken.length;
     if (overlapsAnyReserved(tokenStart, tokenEnd)) continue;
     if ((truncatedBefore && tokenStart === 0) || (truncatedAfter && tokenEnd === logicalText.length)) {
@@ -1352,6 +1523,9 @@ function resolveLinkInLogicalText(
     if (trimmed.length === 0) continue;
     const matchStart = tokenStart + normalizedToken.leadOffset;
     const matchEnd = matchStart + trimmed.length;
+    // Stitched rows accept only a relative token that really spans the seam and
+    // ends in a known file name, so a list of names is never glued together.
+    if (!allowRelative && (charRow[matchStart] === charRow[matchEnd - 1] || !hasKnownFileLeaf(trimmed))) continue;
     const file = parseRelativePathCandidate(trimmed, baseDir);
     if (!file) continue;
     const dest = resolveFileDestination(file, options);
@@ -1396,6 +1570,7 @@ export function resolveLinkAt(
 
   const anchorEdges = inspectLineEdgeTokens(anchor.text);
   const allowFileLinks = hasFileLinkDestination(options);
+  const allowRelativeLinks = Boolean(options?.realm && options.fileBrowserRealms?.includes(options.realm) && options.panePath);
 
   if (anchorEdges) {
     const colInTokenRange = (startIdx: number, endIdx: number): boolean => {
@@ -1450,7 +1625,7 @@ export function resolveLinkAt(
         for (let i = validStart; i < chain.length - 1; i += 1) {
           const cur = chain[i]!;
           const next = chain[i + 1]!;
-          if (!canHardWrapSeamJoin(cur.line, cur.edges, next.line, next.edges, source.cols, acc, allowFileLinks)) {
+          if (!canHardWrapSeamJoin(cur.line, cur.edges, next.line, next.edges, source.cols, acc, allowFileLinks, allowRelativeLinks)) {
             ok = false;
             break;
           }
@@ -1478,7 +1653,7 @@ export function resolveLinkAt(
           const nextLine = extractLogicalSoftLine(source, tail.line.lastRow + 1);
           const nextEdges = inspectLineEdgeTokens(nextLine.text);
           if (!nextEdges) break;
-          if (!canHardWrapSeamJoin(tail.line, tail.edges, nextLine, nextEdges, source.cols, accumulatedPrefix, allowFileLinks)) {
+          if (!canHardWrapSeamJoin(tail.line, tail.edges, nextLine, nextEdges, source.cols, accumulatedPrefix, allowFileLinks, allowRelativeLinks)) {
             break;
           }
           validated.push({ line: nextLine, edges: nextEdges });
@@ -1579,25 +1754,30 @@ export function unwrapHardWrappedLinkSelection(selectedText: string): string | u
     return parseSafeFileUri(candidate) ? joined : undefined;
   }
 
-  if (candidate.startsWith("/") && !candidate.startsWith("//")) {
+  if ((candidate.startsWith("/") && !candidate.startsWith("//")) || candidate.startsWith("~/")) {
     // Reject adjacent separate paths like "/etc/hosts\n/etc/passwd" or short
     // unrelated lines like "/opt/foo\nbar".
     let acc = stripLeadingOpenWrappers(trimmedLines[0]!);
     for (let i = 1; i < trimmedLines.length; i += 1) {
       const next = trimmedLines[i]!;
-      if (next.startsWith("/")) return undefined;
+      if (next.startsWith("/") || next.startsWith("~/")) return undefined;
       const prev = trimmedLines[i - 1]!;
       const prevLast = prev[prev.length - 1]!;
+      const cleanNext = next.replace(/[),.;:!?]+$/u, "");
+      if (prevLast === ":" || PARTIAL_COLON_ANCHOR_END_RE.test(acc)) {
+        if (!ANCHOR_TAIL_RE.test(cleanNext) || !COMPLETE_COLON_ANCHOR_END_RE.test(acc + cleanNext)) return undefined;
+      }
       if (!HARD_WRAP_STRICT_JOINER_CHARS.has(prevLast) && prevLast !== "." && prev.length < 40) {
         return undefined;
       }
-      const cleanNext = next.replace(/[),.;:!?]+$/u, "");
       if (hasCompleteKnownPathExtension(acc, next, cleanNext, false)) {
         return undefined;
       }
       acc += next;
     }
-    return parseSafeUnixPathCandidate(candidate) ? joined : undefined;
+    return candidate.startsWith("~/")
+      ? (parseHomePathCandidate(candidate, "/home/user") ? joined : undefined)
+      : (parseSafeUnixPathCandidate(candidate) ? joined : undefined);
   }
 
   return undefined;
@@ -1621,7 +1801,7 @@ export function resolveSingleSelectedUrl(selectedText: string): string | undefin
 export function resolveSingleSelectedLink(
   selectedText: string,
   options?: LinkResolveOptions,
-): Readonly<{ url: string; raw: string; copyText: string; kind: "url" | "file"; file?: FileLinkTarget; relative?: true; relativeText?: string }> | undefined {
+): Readonly<{ url: string; raw: string; copyText: string; kind: "url" | "file"; file?: FileLinkTarget; relative?: true; home?: true; relativeText?: string }> | undefined {
   const unwrapped = unwrapHardWrappedLinkSelection(selectedText);
   const candidate = unwrapSelectedCandidate(unwrapped ?? selectedText);
   if (!candidate) return undefined;
@@ -1634,9 +1814,14 @@ export function resolveSingleSelectedLink(
   let file = FILE_SCHEME_PREFIX_RE.test(candidate)
     ? parseSafeFileUri(candidate)
     : parseSafeUnixPathCandidate(candidate);
-  if (!file && options?.realm && REALM_NAME_RE.test(options.realm) && options.fileBrowserRealms?.includes(options.realm) && options.panePath) {
-    file = parseRelativePathCandidate(candidate, options.panePath);
-    if (file) relative = true;
+  let home = false;
+  if (!file && options?.realm && REALM_NAME_RE.test(options.realm) && options.fileBrowserRealms?.includes(options.realm)) {
+    file = parseHomePathCandidate(candidate, options.homeDir);
+    if (file) home = true;
+    else if (options.panePath) {
+      file = parseRelativePathCandidate(candidate, options.panePath);
+      if (file) relative = true;
+    }
   }
   if (!file) return undefined;
   const dest = resolveFileDestination(file, options);
@@ -1648,5 +1833,6 @@ export function resolveSingleSelectedLink(
     kind: "file" as const,
     file: dest.file,
     ...(relative ? { relative: true as const, relativeText: candidate } : {}),
+    ...(home ? { relative: true as const, home: true as const } : {}),
   });
 }

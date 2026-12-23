@@ -101,7 +101,7 @@ func TestFileBrowserSecurityAndOperations(t *testing.T) {
 	disabledSrv := &Server{}
 	{
 		var buf bytes.Buffer
-		disabledSrv.fileRoots(&lockedWriter{w: &buf})
+		disabledSrv.fileRoots(&lockedWriter{w: &buf}, proto.Control{Type: proto.ControlFileRoots})
 		ctrls, _ := readBrokerFrames(t, &buf)
 		if len(ctrls) != 1 || ctrls[0].Type != proto.ControlFileError || ctrls[0].Code != proto.FileErrorDisabled {
 			t.Fatalf("disabled fileRoots = %+v", ctrls)
@@ -121,9 +121,9 @@ func TestFileBrowserSecurityAndOperations(t *testing.T) {
 	// 1. Roots
 	{
 		var buf bytes.Buffer
-		srv.fileRoots(&lockedWriter{w: &buf})
+		srv.fileRoots(&lockedWriter{w: &buf}, proto.Control{Type: proto.ControlFileRoots})
 		ctrls, _ := readBrokerFrames(t, &buf)
-		if len(ctrls) != 1 || ctrls[0].Type != proto.ControlFileRootsResult || len(ctrls[0].FileRoots) != 1 || ctrls[0].FileRoots[0].Path != rootDir {
+		if len(ctrls) != 1 || ctrls[0].Type != proto.ControlFileRootsResult || len(ctrls[0].FileRoots) != 1 || ctrls[0].FileRoots[0].Path != rootDir || ctrls[0].HomeDir != "" {
 			t.Fatalf("fileRoots = %+v", ctrls)
 		}
 	}
@@ -291,5 +291,78 @@ func TestBrokerFileBrowserMediaCapRespectsSmallerDownloadLimit(t *testing.T) {
 	ctrls, data := readBrokerFrames(t, &buf)
 	if !ctrls[0].Truncated || len(data) != 1024 {
 		t.Fatalf("expected PDF > smaller download cap (1024) to truncate at 1024, got truncated=%v len=%d", ctrls[0].Truncated, len(data))
+	}
+}
+
+func TestBrokerFileRootsHomeDirDisclosure(t *testing.T) {
+	base := t.TempDir()
+	homeEqual := filepath.Join(base, "home-equal")
+	homeParent := filepath.Join(base, "home-parent")
+	rootInsideHome := filepath.Join(homeParent, "projects")
+	rootParent := filepath.Join(base, "root-parent")
+	homeInsideRoot := filepath.Join(rootParent, "alice")
+	unrelatedHome := filepath.Join(base, "unrelated")
+	symlinkHome := filepath.Join(base, "symlink-home")
+	for _, d := range []string{homeEqual, rootInsideHome, homeInsideRoot, unrelatedHome} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink(homeEqual, symlinkHome); err != nil {
+		t.Fatal(err)
+	}
+	realHomeEqual, err := filepath.EvalSymlinks(homeEqual)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name     string
+		rootPath string
+		home     string
+		mode     string
+		want     string
+	}{
+		{"equal_legacy_omits", homeEqual, homeEqual, "", ""},
+		{"equal_with_cap", homeEqual, homeEqual, proto.BrokerCapabilityFileHome, homeEqual},
+		{"home_inside_root", rootParent, homeInsideRoot, proto.BrokerCapabilityFileHome, homeInsideRoot},
+		{"home_contains_root", rootInsideHome, homeParent, proto.BrokerCapabilityFileHome, homeParent},
+		{"separate_home_omitted", homeEqual, unrelatedHome, proto.BrokerCapabilityFileHome, ""},
+		{"root_slash_omitted", homeEqual, "/", proto.BrokerCapabilityFileHome, ""},
+		{"symlink_home_resolved", realHomeEqual, symlinkHome, proto.BrokerCapabilityFileHome, realHomeEqual},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fb := newFileBrowser(&config.FileBrowser{
+				Enabled: true,
+				Roots:   []config.FileBrowserRoot{{Label: "r", Path: tc.rootPath}},
+			})
+			defer fb.Close()
+			fb.homeDirOverride = tc.home
+			srv := &Server{files: fb}
+
+			var buf bytes.Buffer
+			srv.fileRoots(&lockedWriter{w: &buf}, proto.Control{Type: proto.ControlFileRoots, Mode: tc.mode})
+			ctrls, _ := readBrokerFrames(t, &buf)
+			if len(ctrls) != 1 || ctrls[0].Type != proto.ControlFileRootsResult {
+				t.Fatalf("unexpected ctrls=%+v", ctrls)
+			}
+			if ctrls[0].HomeDir != tc.want {
+				t.Fatalf("HomeDir = %q, want %q", ctrls[0].HomeDir, tc.want)
+			}
+		})
+	}
+
+	// ~/ paths must still be rejected by fileStat (absolute-only contract).
+	fb := newFileBrowser(&config.FileBrowser{
+		Enabled: true,
+		Roots:   []config.FileBrowserRoot{{Label: "r", Path: homeEqual}},
+	})
+	defer fb.Close()
+	srv := &Server{files: fb}
+	var buf bytes.Buffer
+	srv.fileStat(&lockedWriter{w: &buf}, proto.Control{Type: proto.ControlFileStat, FilePath: "~/notes.md"})
+	ctrls, _ := readBrokerFrames(t, &buf)
+	if len(ctrls) != 1 || ctrls[0].Type != proto.ControlFileError || ctrls[0].Code != proto.FileErrorInvalidPath {
+		t.Fatalf("tilde stat = %+v, want invalid_path", ctrls)
 	}
 }

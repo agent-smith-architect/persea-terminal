@@ -884,18 +884,22 @@ async function runStandaloneInsertScopeRaceGate(browser) {
     try {
       const phonePage = await phoneCtx.newPage();
       await phonePage.route("**/api/inventory", async (route) => {
-        const resp = await route.fetch();
-        const body = await resp.json();
-        for (const realm of body.realms || []) {
-          for (const srv of realm.servers || []) {
-            for (const sess of srv.sessions || []) {
-              if (sess.name === "s1") {
-                sess.agent = { kind: "claude", id: "conv-s1", handle: "ag_k7v2aaab", alias: "Session One", first_seen_at: nowSec - 600, last_active_at: nowSec - 5, revision: 1, state: "attention", presence: "reported", reported_at: nowSec - 5 };
+        try {
+          const resp = await route.fetch();
+          const body = await resp.json();
+          for (const realm of body.realms || []) {
+            for (const srv of realm.servers || []) {
+              for (const sess of srv.sessions || []) {
+                if (sess.name === "s1") {
+                  sess.agent = { kind: "claude", id: "conv-s1", handle: "ag_k7v2aaab", alias: "Session One", first_seen_at: nowSec - 600, last_active_at: nowSec - 5, revision: 1, state: "attention", presence: "reported", reported_at: nowSec - 5 };
+                }
               }
             }
           }
+          await route.fulfill({ response: resp, body: JSON.stringify(body) });
+        } catch {
+          // Context may close while a background inventory poll is in flight.
         }
-        await route.fulfill({ response: resp, body: JSON.stringify(body) });
       });
       await phonePage.goto(fixture.origin);
       await phonePage.locator("#dashboard-sessions .session-card").first().waitFor();
@@ -1350,6 +1354,7 @@ async function runTerminalIdentityAgentsGate(browser) {
   const pastEndedId = "7c1e0000-1111-4000-8000-abcdef223344";
   const movedAgentId = "bf2d0000-2222-4000-8000-abcdef556677";
   let s1Alias = "Fix reconnect race";
+  let s1Revision = 1;
   let replaceS1WithClaude = false;
   let movedTerminalName = "s2";
   let holdS1History = false;
@@ -1390,64 +1395,68 @@ async function runTerminalIdentityAgentsGate(browser) {
     const installRoutes = async (page) => {
       const scopesByName = {};
       await page.route("**/api/inventory", async (route) => {
-        const resp = await route.fetch();
-        const body = await resp.json();
-        for (const realm of body.realms || []) {
-          for (const srv of realm.servers || []) {
-            for (const sess of srv.sessions || []) {
-              const auth = sess.authority;
-              const scope = auth
-                ? JSON.stringify([auth.realm, auth.server, auth.selector_kind, auth.selector_value, auth.boot_id, auth.session_id, auth.uid, auth.server_pid, auth.server_start, auth.session_created])
-                : "";
-              scopesByName[sess.name] = scope;
-              if (sess.name === "s1") {
-                sess.agent = replaceS1WithClaude
-                  ? {
-                    kind: "claude",
-                    id: s1ReplacedId,
-                    handle: "ag_k7v2aaaz",
-                    alias: "Replacement Claude",
-                    state: "working",
+        try {
+          const resp = await route.fetch();
+          const body = await resp.json();
+          for (const realm of body.realms || []) {
+            for (const srv of realm.servers || []) {
+              for (const sess of srv.sessions || []) {
+                const auth = sess.authority;
+                const scope = auth
+                  ? JSON.stringify([auth.realm, auth.server, auth.selector_kind, auth.selector_value, auth.boot_id, auth.session_id, auth.uid, auth.server_pid, auth.server_start, auth.session_created])
+                  : "";
+                scopesByName[sess.name] = scope;
+                if (sess.name === "s1") {
+                  sess.agent = replaceS1WithClaude
+                    ? {
+                      kind: "claude",
+                      id: s1ReplacedId,
+                      handle: "ag_k7v2aaaz",
+                      alias: "Replacement Claude",
+                      state: "working",
+                      presence: "reported",
+                      launch_cwd: "/workspace/team/persea_terminal",
+                      first_seen_at: nowSec - 30,
+                      last_active_at: nowSec - 5,
+                      reported_at: nowSec - 5,
+                      revision: 1,
+                    }
+                    : {
+                      kind: "codex",
+                      id: s1Id,
+                      handle: "ag_k7v2aaab",
+                      alias: s1Alias,
+                      state: "working",
+                      presence: "reported",
+                      launch_cwd: "/workspace/team/persea_terminal",
+                      first_seen_at: nowSec - 1800,
+                      last_active_at: nowSec - 120,
+                      reported_at: nowSec - 120,
+                      revision: s1Revision,
+                      lineage: { parent_handle: "ag_k7v2aaaa", parent_label: "Root Planner", kind: "fork", source: "auto" },
+                    };
+                } else if (sess.name === "s2") {
+                  sess.agent = {
+                    kind: "antigravity",
+                    id: s2Id,
+                    handle: "ag_k7v2aaac",
+                    alias: "Migration check",
+                    state: "idle",
                     presence: "reported",
                     launch_cwd: "/workspace/team/persea_terminal",
-                    first_seen_at: nowSec - 30,
-                    last_active_at: nowSec - 5,
-                    reported_at: nowSec - 5,
+                    first_seen_at: nowSec - 900,
+                    last_active_at: nowSec - 60,
+                    reported_at: nowSec - 60,
                     revision: 1,
-                  }
-                  : {
-                    kind: "codex",
-                    id: s1Id,
-                    handle: "ag_k7v2aaab",
-                    alias: s1Alias,
-                    state: "working",
-                    presence: "reported",
-                    launch_cwd: "/workspace/team/persea_terminal",
-                    first_seen_at: nowSec - 1800,
-                    last_active_at: nowSec - 120,
-                    reported_at: nowSec - 120,
-                    revision: 1,
-                    lineage: { parent_handle: "ag_k7v2aaaa", parent_label: "Root Planner", kind: "fork", source: "auto" },
                   };
-              } else if (sess.name === "s2") {
-                sess.agent = {
-                  kind: "antigravity",
-                  id: s2Id,
-                  handle: "ag_k7v2aaac",
-                  alias: "Migration check",
-                  state: "idle",
-                  presence: "reported",
-                  launch_cwd: "/workspace/team/persea_terminal",
-                  first_seen_at: nowSec - 900,
-                  last_active_at: nowSec - 60,
-                  reported_at: nowSec - 60,
-                  revision: 1,
-                };
+                }
               }
             }
           }
+          await route.fulfill({ response: resp, body: JSON.stringify(body) });
+        } catch {
+          // Context may close while a background inventory poll is in flight.
         }
-        await route.fulfill({ response: resp, body: JSON.stringify(body) });
       });
 
       await page.route("**/api/agent-sessions**", async (route) => {
@@ -1759,9 +1768,12 @@ async function runTerminalIdentityAgentsGate(browser) {
 
       await page.goto(fixture.origin);
       await page.locator("#dashboard-sessions .session-card").first().waitFor();
+      const termInv = page.waitForResponse((r) => r.url().endsWith("/api/inventory"));
       await page.locator("#dashboard-sessions .session-card", { hasText: "s1" }).locator("a.session-open-action").click();
       await page.waitForFunction(() => window.location.pathname === "/terminal");
       await page.locator(".xterm-rows").first().waitFor();
+      await page.waitForFunction(() => document.querySelector(".persea-unified-tag [data-state='live']") !== null);
+      await termInv;
 
       await page.locator(".persea-unified-tag").click();
       const strip = page.locator(".persea-unified-identity__agent-strip");
@@ -1843,6 +1855,8 @@ async function runTerminalIdentityAgentsGate(browser) {
       assert.ok((await s1Strip.locator(".persea-unified-identity__agent-title").textContent()).includes("Fix reconnect race"));
 
       // Dispatch AGENT_PATCHED_EVENT in workspace pane -> strip updates alias in place immediately!
+      s1Alias = "Patched Workspace Alias";
+      s1Revision = 2;
       await page.evaluate(() => {
         window.dispatchEvent(new CustomEvent("persea:agent-patched", {
           detail: {

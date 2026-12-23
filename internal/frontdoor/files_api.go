@@ -186,6 +186,36 @@ func allowedInlineImageMIME(mimeType string) bool {
 	}
 }
 
+func validatedFileHomeDir(raw string, roots []proto.FileRootInfo) string {
+	if raw == "" || len(raw) > 4096 || !strings.HasPrefix(raw, "/") {
+		return ""
+	}
+	for _, r := range raw {
+		if r < 0x20 || r == 0x7f {
+			return ""
+		}
+	}
+	for _, seg := range strings.Split(raw, "/") {
+		if seg == ".." {
+			return ""
+		}
+	}
+	clean := path.Clean(raw)
+	if !strings.HasPrefix(clean, "/") || clean == "/" {
+		return ""
+	}
+	for _, root := range roots {
+		rp := path.Clean(root.Path)
+		if rp == "" || rp == "/" {
+			continue
+		}
+		if clean == rp || strings.HasPrefix(clean, rp+"/") || strings.HasPrefix(rp, clean+"/") {
+			return clean
+		}
+	}
+	return ""
+}
+
 func (s *Server) getFileRoots(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	if _, ok := s.preferencesIdentity(w, r); !ok {
@@ -206,12 +236,25 @@ func (s *Server) getFileRoots(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), fileBrowserRPCTimeout)
 	defer cancel()
-	conn, err := s.dialFileBroker(ctx, realm, proto.Control{Type: proto.ControlFileRoots})
+	conn, err := dialContext(ctx, realm.Socket, realm.BrokerUID)
 	if err != nil {
 		writeFileAPIError(w, proto.FileErrorIO)
 		return
 	}
 	defer conn.Close()
+	caps, err := helloCaps(conn)
+	if err != nil {
+		writeFileAPIError(w, proto.FileErrorIO)
+		return
+	}
+	req := proto.Control{Type: proto.ControlFileRoots}
+	if caps.HasCapability(proto.BrokerCapabilityFileHome) {
+		req.Mode = proto.BrokerCapabilityFileHome
+	}
+	if err := writeControl(conn, req); err != nil {
+		writeFileAPIError(w, proto.FileErrorIO)
+		return
+	}
 	_ = conn.SetDeadline(time.Now().Add(fileBrowserRPCTimeout))
 	frame, err := proto.ReadFrame(conn)
 	if err != nil || frame.Type != proto.FrameControl {
@@ -235,12 +278,16 @@ func (s *Server) getFileRoots(w http.ResponseWriter, r *http.Request) {
 	if roots == nil {
 		roots = []proto.FileRootInfo{}
 	}
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusOK)
-	_ = json.NewEncoder(w).Encode(map[string]any{
+	resp := map[string]any{
 		"realm": realm.Name,
 		"roots": roots,
-	})
+	}
+	if homeDir := validatedFileHomeDir(ctrl.HomeDir, roots); homeDir != "" {
+		resp["home_dir"] = homeDir
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	_ = json.NewEncoder(w).Encode(resp)
 }
 
 func (s *Server) getFileStat(w http.ResponseWriter, r *http.Request) {

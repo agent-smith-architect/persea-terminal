@@ -44,6 +44,7 @@ const (
 	BrokerCapabilityAgentWitness   = "agent_witness"
 	BrokerCapabilityAgentWitnessV2 = "agent_witness_v2"
 	BrokerCapabilityAgentSnapshot  = "agent_snapshot"
+	BrokerCapabilityFileHome       = "file_home"
 
 	// AgentWitnessSource values distinguish hook-published markers from local
 	// foreground process witnesses and daemon-inferred identities.

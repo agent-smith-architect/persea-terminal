@@ -756,7 +756,11 @@ function startWorkspaceFixture(ui, options = {}) {
       }
       if (url.pathname === "/api/files/roots") {
         response.setHeader("Content-Type", "application/json");
-        response.end(JSON.stringify({ realm, roots: realmData.roots || [] }));
+        response.end(JSON.stringify({
+          realm,
+          roots: realmData.roots || [],
+          ...(realmData.home_dir ? { home_dir: realmData.home_dir } : {}),
+        }));
         return;
       }
       const entry = realmData.entries && realmData.entries[reqPath];
