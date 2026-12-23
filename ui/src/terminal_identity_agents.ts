@@ -450,11 +450,32 @@ export class TerminalIdentityAgents {
     if (this.disposed) return;
     const scope = this.host.currentScope();
     const matchedSession = scope && session && session.draftScope === scope ? session : undefined;
-    const prevHandle = this.liveSession?.agent?.handle;
-    this.liveSession = matchedSession;
-    this.liveBadge = matchedSession ? badge : undefined;
+    const prevAgent = this.liveSession?.agent;
+    const prevHandle = prevAgent?.handle;
+    let nextSession = matchedSession;
+    if (
+      nextSession?.agent
+      && prevAgent
+      && nextSession.agent.handle
+      && nextSession.agent.handle === prevAgent.handle
+      && (prevAgent.revision ?? 0) > (nextSession.agent.revision ?? 0)
+    ) {
+      // Preserve newer patched metadata when an older in-flight inventory poll settles after AGENT_PATCHED_EVENT.
+      const { alias: _oldAlias, lineage: _oldLineage, ...rest } = nextSession.agent;
+      nextSession = Object.freeze({
+        ...nextSession,
+        agent: Object.freeze({
+          ...rest,
+          ...(prevAgent.alias ? { alias: prevAgent.alias } : {}),
+          ...(prevAgent.lineage ? { lineage: prevAgent.lineage } : {}),
+          revision: prevAgent.revision,
+        }),
+      });
+    }
+    this.liveSession = nextSession;
+    this.liveBadge = nextSession ? badge : undefined;
     this.renderStrip();
-    const nextHandle = matchedSession?.agent?.handle;
+    const nextHandle = nextSession?.agent?.handle;
     // If an active occupant exited or was replaced by another agent, invalidate
     // the cached history so the departing agent appears promptly under Earlier.
     // Transitioning undefined -> initial handle on first load reuses the cache

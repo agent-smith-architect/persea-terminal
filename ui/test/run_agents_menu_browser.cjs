@@ -1354,6 +1354,7 @@ async function runTerminalIdentityAgentsGate(browser) {
   const pastEndedId = "7c1e0000-1111-4000-8000-abcdef223344";
   const movedAgentId = "bf2d0000-2222-4000-8000-abcdef556677";
   let s1Alias = "Fix reconnect race";
+  let s1Revision = 1;
   let replaceS1WithClaude = false;
   let movedTerminalName = "s2";
   let holdS1History = false;
@@ -1431,7 +1432,7 @@ async function runTerminalIdentityAgentsGate(browser) {
                       first_seen_at: nowSec - 1800,
                       last_active_at: nowSec - 120,
                       reported_at: nowSec - 120,
-                      revision: 1,
+                      revision: s1Revision,
                       lineage: { parent_handle: "ag_k7v2aaaa", parent_label: "Root Planner", kind: "fork", source: "auto" },
                     };
                 } else if (sess.name === "s2") {
@@ -1855,6 +1856,7 @@ async function runTerminalIdentityAgentsGate(browser) {
 
       // Dispatch AGENT_PATCHED_EVENT in workspace pane -> strip updates alias in place immediately!
       s1Alias = "Patched Workspace Alias";
+      s1Revision = 2;
       await page.evaluate(() => {
         window.dispatchEvent(new CustomEvent("persea:agent-patched", {
           detail: {
