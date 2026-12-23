@@ -397,7 +397,12 @@ func TestFilesAPIRootsHomeDirNegotiationAndValidation(t *testing.T) {
 
 	runMockBroker := func(t *testing.T, caps []string, replyHome string, wantMode string) *Server {
 		t.Helper()
-		sockPath := filepath.Join(t.TempDir(), "broker.sock")
+		sockDir, err := os.MkdirTemp("", "fdhome-*")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+		sockPath := filepath.Join(sockDir, "b.sock")
 		ln, err := net.Listen("unix", sockPath)
 		if err != nil {
 			t.Fatal(err)
