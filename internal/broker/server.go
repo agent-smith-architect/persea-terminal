@@ -2405,6 +2405,7 @@ func (s *Server) handleConn(conn net.Conn) {
 					proto.BrokerCapabilityAgentWitness,
 					proto.BrokerCapabilityAgentWitnessV2,
 					proto.BrokerCapabilityAgentSnapshot,
+					proto.BrokerCapabilityFileHome,
 				},
 			}) != nil {
 				return
@@ -2546,7 +2547,7 @@ func (s *Server) handleConn(conn net.Conn) {
 		case "agent_input":
 			s.agentInput(writer, ctrl)
 		case proto.ControlFileRoots:
-			s.fileRoots(writer)
+			s.fileRoots(writer, ctrl)
 			return
 		case proto.ControlFileStat:
 			s.fileStat(writer, ctrl)

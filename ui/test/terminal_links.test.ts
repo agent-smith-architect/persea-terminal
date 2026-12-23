@@ -8,6 +8,7 @@ import {
   buildFilePreviewUrl,
   frozenLineSource,
   normalizeAbsoluteDirPath,
+  parseHomePathCandidate,
   parseRelativePathCandidate,
   parseSafeFileUri,
   parseSafeHttpUrl,
@@ -22,6 +23,7 @@ import {
 } from "../src/terminal_links";
 
 import { RelativeFileStatVerifier, statMatchesTarget } from "../src/terminal_links_stat";
+import { ensureRealmHomeDirLoaded, getRealmHomeDir, resetRealmHomeDirCache } from "../src/realm_home_dirs";
 
 function assertEqual<T>(actual: T, expected: T, message?: string): void {
   if (actual !== expected) throw new Error(message ?? `expected ${JSON.stringify(expected)}, got ${JSON.stringify(actual)}`);
@@ -1370,10 +1372,14 @@ async function runStatVerifierTests(): Promise<void> {
   pending.shift()!.resolve();
   assertEqual(await p3, "dir");
 
-  // Directory-intent matching
+  // Directory-intent and line-anchor matching
   assertEqual(statMatchesTarget("file", true), false, "trailing-slash dir candidate must not match regular file");
   assertEqual(statMatchesTarget("dir", true), true);
   assertEqual(statMatchesTarget("file", false), true);
+  assertEqual(statMatchesTarget("dir", { line: 22 }), false, "line-anchored candidate must not match a directory");
+  assertEqual(statMatchesTarget("file", { line: 22 }), true, "line-anchored candidate matches regular file");
+  assertEqual(statMatchesTarget("dir", {}), true, "plain candidate matches directory");
+  assertEqual(statMatchesTarget("file", { expectDir: true }), false, "expectDir target rejects regular file");
 
   // Cache hit + LRU eviction (maxEntries=2 evicted a.md when folder landed)
   assertEqual(verifier.peek("local", "/srv/repo/folder"), "dir");
@@ -1446,6 +1452,411 @@ async function runStatVerifierTests(): Promise<void> {
   await new Promise((r) => setTimeout(r, 0));
   pending.shift()!.resolve();
   assertEqual(await pHoverQueued, "file");
+
+  // 16. Line anchors (:line, :line:col, ranges, dangling range, #L, paren, glued grep),
+  //     tilde ~/... home expansion, malformed/truncation/remote rejection, hard-wrap joins/non-joins,
+  //     and per-realm home_dir single-flight cache.
+  {
+    // 16a. Line anchors on absolute, relative, and home paths
+    assertDeepEqual(parseSafeUnixPathCandidate("/srv/repo/app.ts:22"), { path: "/srv/repo/app.ts", line: 22 });
+    assertDeepEqual(parseSafeUnixPathCandidate("/srv/repo/app.ts:22:5"), { path: "/srv/repo/app.ts", line: 22, col: 5 });
+    assertDeepEqual(parseSafeUnixPathCandidate("/srv/repo/app.ts:22-40"), { path: "/srv/repo/app.ts", line: 22, endLine: 40 });
+    assertDeepEqual(parseSafeUnixPathCandidate("/srv/repo/app.ts:22-L40"), { path: "/srv/repo/app.ts", line: 22, endLine: 40 });
+    assertDeepEqual(parseSafeUnixPathCandidate("/srv/repo/app.ts:22\u201340"), { path: "/srv/repo/app.ts", line: 22, endLine: 40 });
+    assertDeepEqual(parseSafeUnixPathCandidate("/srv/repo/app.ts:22:5-40:10"), { path: "/srv/repo/app.ts", line: 22, endLine: 40, col: 5 });
+    assertDeepEqual(parseSafeUnixPathCandidate("/srv/repo/app.ts:22:5-15"), { path: "/srv/repo/app.ts", line: 22, col: 5 }, "line:col-col is a single-line span");
+    assertDeepEqual(parseSafeUnixPathCandidate("/srv/repo/app.ts:22-"), { path: "/srv/repo/app.ts", line: 22 }, "dangling colon range falls back to start line");
+    assertDeepEqual(parseSafeUnixPathCandidate("/srv/repo/app.ts#L22"), { path: "/srv/repo/app.ts", line: 22 });
+    assertDeepEqual(parseSafeUnixPathCandidate("/srv/repo/app.ts#L22-L40"), { path: "/srv/repo/app.ts", line: 22, endLine: 40 });
+    assertDeepEqual(parseSafeUnixPathCandidate("/srv/repo/app.ts#L22C5-L40C10"), { path: "/srv/repo/app.ts", line: 22, endLine: 40, col: 5 });
+    assertDeepEqual(parseSafeUnixPathCandidate("/srv/repo/app.ts(12,5)"), { path: "/srv/repo/app.ts", line: 12, col: 5 });
+    assertDeepEqual(parseRelativePathCandidate("configs/openclaw.json:381-399", "/srv/repo"), {
+      path: "/srv/repo/configs/openclaw.json",
+      line: 381,
+      endLine: 399,
+    });
+    assertDeepEqual(parseRelativePathCandidate("src/app.ts(12,5)", "/srv/repo"), {
+      path: "/srv/repo/src/app.ts",
+      line: 12,
+      col: 5,
+    });
+    assertDeepEqual(parseRelativePathCandidate("src/app.ts:22-", "/srv/repo"), {
+      path: "/srv/repo/src/app.ts",
+      line: 22,
+    });
+
+    // Malformed colon & hash anchors rejected on all path types
+    for (const bad of [
+      "/srv/repo/app.ts:0",
+      "/srv/repo/app.ts:1000001",
+      "/srv/repo/app.ts:10000000",
+      "/srv/repo/app.ts:22--40",
+      "/srv/repo/app.ts:0:22",
+      "/srv/repo/app.ts:22:0",
+      "/srv/repo/app.ts:22:5:9",
+      "/srv/repo/app.ts#L0",
+      "/srv/repo/app.ts#L10-L1000001",
+      "/srv/repo/.../app.ts:22",
+      "/srv/repo/app\u2026:22",
+    ]) {
+      assertEqual(parseSafeUnixPathCandidate(bad), undefined, `must reject malformed abs path anchor: ${bad}`);
+    }
+    for (const badRel of [
+      "src/app.ts:0",
+      "src/app.ts:1000001",
+      "src/app.ts:10000000",
+      "src/app.ts:22--40",
+      "src/app.ts:0:22",
+      "src/app.ts#L10-L1000001",
+      "10/12:30-45",
+      "v1.2:3-4",
+      "10.0.0.1:22-40",
+      "example.com/x.md:3-4",
+      "sha256:12-34",
+      ".../f.md:22",
+      "src/ver\u2026",
+    ]) {
+      assertEqual(parseRelativePathCandidate(badRel, "/srv/repo"), undefined, `must reject malformed/false-positive relative token: ${badRel}`);
+    }
+
+    // 16b. Home-relative `~/...` expansion + negative cases
+    assertDeepEqual(parseHomePathCandidate("~/.agent/AGENTS.md", "/home/demo"), {
+      path: "/home/demo/.agent/AGENTS.md",
+    });
+    assertDeepEqual(parseHomePathCandidate("~/.agent/AGENTS.md:22-40", "/home/demo"), {
+      path: "/home/demo/.agent/AGENTS.md",
+      line: 22,
+      endLine: 40,
+    });
+    assertDeepEqual(parseHomePathCandidate("~/.agent/AGENTS.md:22-", "/home/demo"), {
+      path: "/home/demo/.agent/AGENTS.md",
+      line: 22,
+    });
+    assertDeepEqual(parseHomePathCandidate("~/notes/", "/home/demo"), {
+      path: "/home/demo/notes",
+      expectDir: true,
+    });
+    assertDeepEqual(parseHomePathCandidate("~/.config/app.json:10", "/Users/Jane Doe"), {
+      path: "/Users/Jane Doe/.config/app.json",
+      line: 10,
+    });
+    assertEqual(parseHomePathCandidate("~/AGENTS.md", undefined), undefined, "must require advertised homeDir");
+    assertEqual(parseHomePathCandidate("~/AGENTS.md", "/"), undefined, "must never expand against root /");
+    for (const badHome of [
+      "~/",
+      "~//x",
+      "~/../x",
+      "~/*.md",
+      "~5m",
+      "~other/x",
+      "user@h:~/x",
+      "~/:10",
+      "~/dir/:10",
+      "~/a.md:0",
+      "~/a.md:1000001",
+      "~/a.md:22--40",
+      "~/.../a.md",
+      "~/ver\u2026",
+    ]) {
+      assertEqual(parseHomePathCandidate(badHome, "/home/demo"), undefined, `must reject invalid home token: ${badHome}`);
+    }
+
+    // 16c. Buffer-level resolution: glued grep, ~/..., remote specs, joined path lists, truncation
+    const homeAndRelOpts = {
+      realm: "local",
+      fileBrowserRealms: ["local"],
+      panePath: "/srv/repo",
+      homeDir: "/home/demo",
+    };
+    const bufLines = [
+      "Read ~/.agent/AGENTS.md:22-40 and src/a.ts:12:import x plus src/app.ts(12,5): ok",
+      "Skip ~user/x and user@host:~/notes.md and user@host:/etc/hosts and .../f.md:22 and /opt/ver\u2026",
+      "PATH=/usr/bin:/usr/local/bin and /opt/repo/README.md\u2026 done",
+      "Grep /srv/repo/app.ts:12-20:const v = 1; and ~/.agent/cfg.toml:8:key=val",
+    ];
+    const lineCols = Math.max(...bufLines.map((l) => l.length)) + 4;
+    const bufSrc = bufferLineSource(makeMockBuffer(lineCols, bufLines.map((l) => asciiRow(l, lineCols, false))), lineCols);
+
+    const homeHit = resolveLinkAt(bufSrc, 0, bufLines[0]!.indexOf("AGENTS.md"), homeAndRelOpts);
+    assertEqual(homeHit?.kind, "file");
+    assertEqual(homeHit?.relative, true);
+    assertEqual(homeHit?.home, true);
+    assertEqual(homeHit?.file?.path, "/home/demo/.agent/AGENTS.md");
+    assertEqual(homeHit?.file?.line, 22);
+    assertEqual(homeHit?.file?.endLine, 40);
+    assertEqual(homeHit?.url, "/file?realm=local&path=%2Fhome%2Fdemo%2F.agent%2FAGENTS.md#L22-L40");
+
+    const grepRelHit = resolveLinkAt(bufSrc, 0, bufLines[0]!.indexOf("src/a.ts") + 3, homeAndRelOpts);
+    assertEqual(grepRelHit?.file?.path, "/srv/repo/src/a.ts");
+    assertEqual(grepRelHit?.file?.line, 12);
+    assertEqual(grepRelHit?.relative, true);
+    assertEqual(resolveLinkAt(bufSrc, 0, bufLines[0]!.indexOf("import") + 2, homeAndRelOpts), undefined, "glued grep code text after `:12:` must not link");
+
+    const parenRelHit = resolveLinkAt(bufSrc, 0, bufLines[0]!.indexOf("src/app.ts") + 4, homeAndRelOpts);
+    assertEqual(parenRelHit?.file?.path, "/srv/repo/src/app.ts");
+    assertEqual(parenRelHit?.file?.line, 12);
+
+    assertEqual(resolveLinkAt(bufSrc, 1, bufLines[1]!.indexOf("~user/x") + 2, homeAndRelOpts), undefined, "~user/x must not link");
+    assertEqual(resolveLinkAt(bufSrc, 1, bufLines[1]!.indexOf("~/notes.md") + 2, homeAndRelOpts), undefined, "user@host:~/notes.md must not link");
+    assertEqual(resolveLinkAt(bufSrc, 1, bufLines[1]!.indexOf("/etc/hosts") + 2, homeAndRelOpts), undefined, "user@host:/etc/hosts must not link");
+    assertEqual(resolveLinkAt(bufSrc, 1, bufLines[1]!.indexOf(".../f.md") + 4, homeAndRelOpts), undefined, ".../f.md:22 must not link");
+    assertEqual(resolveLinkAt(bufSrc, 1, bufLines[1]!.indexOf("/opt/ver") + 3, homeAndRelOpts), undefined, "/opt/ver… truncated path must not link");
+
+    assertEqual(resolveLinkAt(bufSrc, 2, bufLines[2]!.indexOf("/usr/bin") + 2, homeAndRelOpts)?.file?.path, "/usr/bin", "PATH list splits before :/usr/local/bin");
+    assertEqual(resolveLinkAt(bufSrc, 2, bufLines[2]!.indexOf("/usr/local/bin") + 3, homeAndRelOpts)?.file?.path, "/usr/local/bin");
+    assertEqual(resolveLinkAt(bufSrc, 2, bufLines[2]!.indexOf("/opt/repo/README.md") + 5, homeAndRelOpts)?.file?.path, "/opt/repo/README.md", "known filename followed by ellipsis still links");
+
+    const grepAbsHit = resolveLinkAt(bufSrc, 3, bufLines[3]!.indexOf("/srv/repo/app.ts") + 5, homeAndRelOpts);
+    assertEqual(grepAbsHit?.file?.path, "/srv/repo/app.ts");
+    assertEqual(grepAbsHit?.file?.line, 12);
+    assertEqual(grepAbsHit?.file?.endLine, 20);
+    const grepHomeHit = resolveLinkAt(bufSrc, 3, bufLines[3]!.indexOf("~/.agent/cfg.toml") + 5, homeAndRelOpts);
+    assertEqual(grepHomeHit?.file?.path, "/home/demo/.agent/cfg.toml");
+    assertEqual(grepHomeHit?.file?.line, 8);
+    assertEqual(grepHomeHit?.home, true);
+
+    // Selected ~/... path resolves with home: true
+    const selHome = resolveSingleSelectedLink("`~/.agent/AGENTS.md:22-40`", homeAndRelOpts);
+    assertEqual(selHome?.kind, "file");
+    assertEqual(selHome?.relative, true);
+    assertEqual(selHome?.home, true);
+    assertEqual(selHome?.file?.path, "/home/demo/.agent/AGENTS.md");
+    assertEqual(selHome?.file?.line, 22);
+    assertEqual(selHome?.file?.endLine, 40);
+
+    // 16d. Hard-wrap joins & non-joins for anchors, relative paths, and ~/...
+    const wrapCols = 44;
+    const joinCases: Array<{ rows: [string, string]; col0: number; col1: number; path: string; line?: number; endLine?: number; label: string }> = [
+      {
+        rows: ["  /srv/workspace/project/docs/README.md", "  :22-40"],
+        col0: 15, col1: 4, path: "/srv/workspace/project/docs/README.md", line: 22, endLine: 40,
+        label: ".md + :22-40 wrap",
+      },
+      {
+        rows: ["  /srv/workspace/project/docs/README.md:", "  22"],
+        col0: 15, col1: 2, path: "/srv/workspace/project/docs/README.md", line: 22,
+        label: ".md: + 22 wrap",
+      },
+      {
+        rows: ["  /srv/workspace/project/docs/guide.md:22-", "  40"],
+        col0: 15, col1: 2, path: "/srv/workspace/project/docs/guide.md", line: 22, endLine: 40,
+        label: ":22- + 40 wrap",
+      },
+      {
+        rows: ["  packages/ui/components/workspace/dir/", "  file.md:22"],
+        col0: 12, col1: 4, path: "/srv/repo/packages/ui/components/workspace/dir/file.md", line: 22,
+        label: "relative dir/ + file.md:22 wrap",
+      },
+      {
+        rows: ["  ~/.config/persea/workspaces/long-dir/", "  AGENTS.md:15"],
+        col0: 12, col1: 4, path: "/home/demo/.config/persea/workspaces/long-dir/AGENTS.md", line: 15,
+        label: "home ~/.../ + AGENTS.md:15 wrap",
+      },
+    ];
+    for (const tc of joinCases) {
+      const wSrc = bufferLineSource(
+        makeMockBuffer(wrapCols, [asciiRow(tc.rows[0], wrapCols, false), asciiRow(tc.rows[1], wrapCols, false)]),
+        wrapCols,
+      );
+      const hitTop = resolveLinkAt(wSrc, 0, tc.col0, homeAndRelOpts);
+      const hitBot = resolveLinkAt(wSrc, 1, tc.col1, homeAndRelOpts);
+      assertEqual(hitTop?.file?.path, tc.path, `${tc.label}: top row path`);
+      assertEqual(hitTop?.file?.line, tc.line, `${tc.label}: top row line`);
+      assertEqual(hitTop?.file?.endLine, tc.endLine, `${tc.label}: top row endLine`);
+      assertEqual(hitBot?.file?.path, tc.path, `${tc.label}: bottom row path`);
+      assertEqual(hitBot?.file?.line, tc.line, `${tc.label}: bottom row line`);
+      assertEqual(hitBot?.file?.endLine, tc.endLine, `${tc.label}: bottom row endLine`);
+    }
+
+    // Non-joins: prose after colon, prose after line number, date after line number, adjacent ~/ paths
+    const nonJoinRows: MockRowSpec[] = [
+      // 0-1: `.md:` + `the` prose
+      asciiRow("  /srv/workspace/project/docs/README.md:", wrapCols, false),
+      asciiRow("  the deployment completed.", wrapCols, false),
+      // 2-3: `:22` + `40 items`
+      asciiRow("  /srv/workspace/project/docs/README.md:22", wrapCols, false),
+      asciiRow("  40 items processed", wrapCols, false),
+      // 4-5: `:22` + ISO date
+      asciiRow("  /srv/workspace/project/docs/README.md:22", wrapCols, false),
+      asciiRow("  2026-12-23 release notes", wrapCols, false),
+      // 6-7: adjacent ~/... list items
+      asciiRow("  ~/.config/persea/alpha/Makefile", wrapCols, false),
+      asciiRow("  ~/.config/persea/beta/AGENTS.md", wrapCols, false),
+    ];
+    const nonJoinSrc = bufferLineSource(makeMockBuffer(wrapCols, nonJoinRows), wrapCols);
+    assertEqual(resolveLinkAt(nonJoinSrc, 0, 15, homeAndRelOpts)?.file?.path, "/srv/workspace/project/docs/README.md");
+    assertEqual(resolveLinkAt(nonJoinSrc, 0, 15, homeAndRelOpts)?.file?.line, undefined);
+    assertEqual(resolveLinkAt(nonJoinSrc, 1, 3, homeAndRelOpts), undefined, ".md: + the must NOT join");
+    assertEqual(resolveLinkAt(nonJoinSrc, 2, 15, homeAndRelOpts)?.file?.line, 22, ":22 + 40 items must keep line 22");
+    assertEqual(resolveLinkAt(nonJoinSrc, 3, 2, homeAndRelOpts), undefined, "40 items must NOT join onto :22");
+    assertEqual(resolveLinkAt(nonJoinSrc, 4, 15, homeAndRelOpts)?.file?.line, 22, ":22 + date must keep line 22");
+    assertEqual(resolveLinkAt(nonJoinSrc, 5, 4, homeAndRelOpts), undefined, "date must NOT join onto :22");
+    assertEqual(resolveLinkAt(nonJoinSrc, 6, 10, homeAndRelOpts)?.file?.path, "/home/demo/.config/persea/alpha/Makefile");
+    assertEqual(resolveLinkAt(nonJoinSrc, 7, 10, homeAndRelOpts)?.file?.path, "/home/demo/.config/persea/beta/AGENTS.md");
+
+    // Multi-line selection unwrapping for ~/...
+    assertEqual(
+      unwrapHardWrappedLinkSelection("~/.config/persea/workspaces/long-dir/\n  AGENTS.md:22-40"),
+      "~/.config/persea/workspaces/long-dir/AGENTS.md:22-40",
+    );
+    assertEqual(
+      unwrapHardWrappedLinkSelection("~/.config/persea/alpha/Makefile\n~/.config/persea/beta/AGENTS.md"),
+      undefined,
+      "adjacent ~/... lines must NOT unwrap together",
+    );
+
+    // 16e. Per-realm homeDir cache: single-flight, positive/empty caching, transient error retry, reset
+    resetRealmHomeDirCache();
+    let rootsFetches = 0;
+    let releaseFirst!: () => void;
+    const homeFetcher = async (input: RequestInfo | URL): Promise<Response> => {
+      const url = String(input);
+      rootsFetches += 1;
+      if (url.includes("realm=local")) {
+        await new Promise<void>((resolve) => { releaseFirst = resolve; });
+        return { ok: true, status: 200, json: async () => ({ roots: [{ path: "/home/demo" }], home_dir: "/home/demo/" }) } as unknown as Response;
+      }
+      if (url.includes("realm=nohome")) {
+        return { ok: true, status: 200, json: async () => ({ roots: [{ path: "/srv/repo" }] }) } as unknown as Response;
+      }
+      if (url.includes("realm=flaky")) {
+        if (rootsFetches <= 3) return { ok: false, status: 503, json: async () => ({}) } as unknown as Response;
+        return { ok: true, status: 200, json: async () => ({ home_dir: "/home/flaky" }) } as unknown as Response;
+      }
+      return { ok: false, status: 500, json: async () => ({}) } as unknown as Response;
+    };
+    const h1 = ensureRealmHomeDirLoaded("local", { fetcher: homeFetcher });
+    const h2 = ensureRealmHomeDirLoaded("local", { fetcher: homeFetcher });
+    assertEqual(rootsFetches, 1, "concurrent loads for same realm must single-flight");
+    releaseFirst();
+    assertEqual(await h1, "/home/demo");
+    assertEqual(await h2, "/home/demo");
+    assertEqual(getRealmHomeDir("local"), "/home/demo");
+    assertEqual(await ensureRealmHomeDirLoaded("local", { fetcher: homeFetcher }), "/home/demo");
+    assertEqual(rootsFetches, 1, "cached positive home_dir must not refetch");
+
+    assertEqual(await ensureRealmHomeDirLoaded("nohome", { fetcher: homeFetcher }), undefined);
+    assertEqual(rootsFetches, 2);
+    assertEqual(await ensureRealmHomeDirLoaded("nohome", { fetcher: homeFetcher }), undefined);
+    assertEqual(rootsFetches, 2, "cached omitted home_dir must not refetch");
+
+    let flakyClock = 1_000;
+    assertEqual(await ensureRealmHomeDirLoaded("flaky", { fetcher: homeFetcher, now: () => flakyClock }), undefined);
+    assertEqual(rootsFetches, 3, "transient HTTP error fails once");
+    flakyClock += 31_000;
+    assertEqual(await ensureRealmHomeDirLoaded("flaky", { fetcher: homeFetcher, now: () => flakyClock }), "/home/flaky", "transient HTTP error retries after backoff");
+    assertEqual(rootsFetches, 4);
+
+    resetRealmHomeDirCache();
+    assertEqual(getRealmHomeDir("local"), undefined, "resetRealmHomeDirCache clears stored entries");
+
+    // 16f. Opus review regressions: ReDoS timing, non-line hash & timestamp abs/file:// preservation,
+    //      relative hard-wrap safety checks, colon copy unwrapping, and 30s home_dir retry backoff.
+    {
+      // Blocker #1: flat malformed-colon regex must not backtrack on long dash runs.
+      const evilToken = `a:1${"-".repeat(5000)}x`;
+      const t0 = performance.now();
+      assertEqual(parseSafeUnixPathCandidate(`/srv/repo/${evilToken}`), undefined);
+      assertEqual(parseRelativePathCandidate(evilToken, "/srv/repo"), undefined);
+      const elapsed = performance.now() - t0;
+      assertEqual(elapsed < 50, true, `malformed colon regex took too long (${elapsed.toFixed(1)}ms)`);
+
+      // High #2: non-line `#fragment` and colon-timestamp filenames keep linking on abs & file://
+      assertDeepEqual(parseSafeUnixPathCandidate("/a/docs/README.md#usage"), { path: "/a/docs/README.md" });
+      assertDeepEqual(parseSafeUnixPathCandidate("/a/docs/spec.pdf#page=3"), { path: "/a/docs/spec.pdf" });
+      assertDeepEqual(parseSafeFileUri("file:///a/docs/README.md#usage"), { path: "/a/docs/README.md" });
+      assertEqual(
+        resolveOscLinkUri("file:///a/docs/README.md#usage", homeAndRelOpts)?.file?.path,
+        "/a/docs/README.md",
+        "OSC 8 file:// URI with non-line fragment must still resolve",
+      );
+      assertDeepEqual(
+        parseSafeUnixPathCandidate("/var/log/app-2026-12-23T10:00:00"),
+        { path: "/var/log/app-2026-12-23T10:00:00" },
+        "timestamped absolute filename with colons must still resolve",
+      );
+      assertDeepEqual(
+        parseSafeUnixPathCandidate("/var/log/app-2026-12-23T10:15:30"),
+        { path: "/var/log/app-2026-12-23T10:15:30" },
+        "non-zero timestamped absolute filename with colons must stay intact",
+      );
+
+      // High #3: relative hard-wrap safety checks (style, numbered list, open wrapper, absolute path)
+      const relSafetyCols = 40;
+      const coloredRelRows: MockRowSpec[] = [
+        {
+          cells: [
+            ...[..."  "].map((chars) => ({ chars })),
+            ...[..."packages/workspace/feature/docs/"].map((chars) => ({ chars, fgPalette: 12 })),
+          ],
+        },
+        asciiRow("  README.md explains this feature", relSafetyCols, false),
+      ];
+      const coloredRelSrc = bufferLineSource(makeMockBuffer(relSafetyCols, coloredRelRows), relSafetyCols);
+      assertEqual(
+        resolveLinkAt(coloredRelSrc, 0, 15, homeAndRelOpts)?.file?.path,
+        "/srv/repo/packages/workspace/feature/docs",
+        "colored relative dir must NOT join unstyled README.md on next line",
+      );
+      assertEqual(
+        resolveLinkAt(coloredRelSrc, 1, 5, homeAndRelOpts)?.file?.path,
+        "/srv/repo/README.md",
+        "unstyled README.md must stay standalone rather than joining colored dir above",
+      );
+
+      const relNonJoinRows: MockRowSpec[] = [
+        // 0-1: relative `a.ts:` + numbered list `1. First change`
+        asciiRow("  packages/workspace/feature/src/a.ts:", relSafetyCols, false),
+        asciiRow("  1. First change", relSafetyCols, false),
+        // 2-3: relative dir/ + opening paren `(README.md`
+        asciiRow("  packages/workspace/feature/src/docs/", relSafetyCols, false),
+        asciiRow("  (README.md)", relSafetyCols, false),
+        // 4-5: relative prefix + standalone absolute path on row 1
+        asciiRow("  packages/workspace/feature/src/app", relSafetyCols, false),
+        asciiRow("  /srv/other/b.md", relSafetyCols, false),
+      ];
+      const relNonJoinSrc = bufferLineSource(makeMockBuffer(relSafetyCols, relNonJoinRows), relSafetyCols);
+      assertEqual(resolveLinkAt(relNonJoinSrc, 0, 15, homeAndRelOpts)?.file?.line, undefined, "a.ts: + numbered list must NOT parse line 1");
+      assertEqual(resolveLinkAt(relNonJoinSrc, 1, 2, homeAndRelOpts), undefined, "numbered list item must NOT walk back into a.ts:");
+      assertEqual(resolveLinkAt(relNonJoinSrc, 2, 15, homeAndRelOpts)?.file?.path, "/srv/repo/packages/workspace/feature/src/docs");
+      assertEqual(resolveLinkAt(relNonJoinSrc, 3, 4, homeAndRelOpts)?.file?.path, "/srv/repo/README.md", "(README.md) must not join docs/");
+      assertEqual(
+        resolveLinkAt(relNonJoinSrc, 5, 6, homeAndRelOpts)?.file?.path,
+        "/srv/other/b.md",
+        "standalone absolute path on row 1 must never be stolen by relative prefix on row 0",
+      );
+
+      // Medium #4: colon-ending selection must NOT join non-anchor prose
+      assertEqual(
+        unwrapHardWrappedLinkSelection("/opt/workspace/project/docs/file.md:\n  the"),
+        undefined,
+        "file.md: + prose must NOT unwrap into file.md:the",
+      );
+      assertEqual(
+        unwrapHardWrappedLinkSelection("/opt/workspace/project/docs/file.md:\n  42"),
+        "/opt/workspace/project/docs/file.md:42",
+        "file.md: + line number must still unwrap cleanly",
+      );
+
+      // Medium #5: transient home_dir failure honors 30s backoff and retries automatically after backoff
+      let clock = 10_000;
+      let retryCalls = 0;
+      const retryFetcher = async (): Promise<Response> => {
+        retryCalls += 1;
+        if (retryCalls === 1) return { ok: false, status: 503, json: async () => ({}) } as unknown as Response;
+        return { ok: true, status: 200, json: async () => ({ home_dir: "/home/recovered" }) } as unknown as Response;
+      };
+      assertEqual(await ensureRealmHomeDirLoaded("retryrealm", { fetcher: retryFetcher, now: () => clock }), undefined);
+      assertEqual(retryCalls, 1);
+      clock += 5_000;
+      assertEqual(await ensureRealmHomeDirLoaded("retryrealm", { fetcher: retryFetcher, now: () => clock }), undefined);
+      assertEqual(retryCalls, 1, "must honor 30s backoff before retrying transient error");
+      clock += 26_000;
+      assertEqual(await ensureRealmHomeDirLoaded("retryrealm", { fetcher: retryFetcher, now: () => clock }), "/home/recovered");
+      assertEqual(retryCalls, 2, "must retry cleanly after 30s backoff");
+      resetRealmHomeDirCache();
+    }
+  }
 
   console.log("TERMINAL_LINKS_UNIT_PASS");
 }

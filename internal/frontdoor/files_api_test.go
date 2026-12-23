@@ -17,6 +17,7 @@ import (
 
 	"persea-terminal/internal/broker"
 	"persea-terminal/internal/config"
+	"persea-terminal/internal/proto"
 )
 
 func TestFilesAPIEndToEndSecurityAndStreaming(t *testing.T) {
@@ -384,4 +385,118 @@ func TestFilesAPISlowThrottledDownloadSurvivesPastSetupTimeout(t *testing.T) {
 	if !bytes.Equal(got.Bytes(), payload) {
 		t.Fatalf("throttled download mismatch: got %d bytes, want %d", got.Len(), len(payload))
 	}
+}
+
+func TestFilesAPIRootsHomeDirNegotiationAndValidation(t *testing.T) {
+	staticDir := t.TempDir()
+	base := t.TempDir()
+	rootDir := filepath.Join(base, "home-user")
+	if err := os.MkdirAll(rootDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	runMockBroker := func(t *testing.T, caps []string, replyHome string, wantMode string) *Server {
+		t.Helper()
+		sockPath := filepath.Join(t.TempDir(), "broker.sock")
+		ln, err := net.Listen("unix", sockPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = ln.Close() })
+		go func() {
+			for {
+				conn, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				go func(c net.Conn) {
+					defer c.Close()
+					f, err := proto.ReadFrame(c)
+					if err != nil || f.Type != proto.FrameControl {
+						return
+					}
+					if _, err := proto.DecodeClientControl(f.Payload); err != nil {
+						return
+					}
+					if err := writeControl(c, proto.Control{Type: "hello_ok", V: 1, Capabilities: caps}); err != nil {
+						return
+					}
+					f2, err := proto.ReadFrame(c)
+					if err != nil || f2.Type != proto.FrameControl {
+						return
+					}
+					req, err := proto.DecodeClientControl(f2.Payload)
+					if err != nil || req.Type != proto.ControlFileRoots || req.Mode != wantMode {
+						_ = writeControl(c, proto.Control{Type: proto.ControlFileError, Code: proto.FileErrorInvalidPath, Msg: "unexpected mode"})
+						return
+					}
+					_ = writeControl(c, proto.Control{
+						Type:      proto.ControlFileRootsResult,
+						FileRoots: []proto.FileRootInfo{{Label: "home", Path: rootDir}},
+						HomeDir:   replyHome,
+					})
+				}(conn)
+			}
+		}()
+		cfg := ergoFrontConfig(t)
+		cfg.Realms = []config.Realm{{
+			Name:                "r",
+			Socket:              sockPath,
+			BrokerUID:           uint32(os.Getuid()),
+			BrokerUIDConfigured: true,
+			FileBrowser:         true,
+		}}
+		return newServer(cfg, staticDir, cfg.Ingress.CanonicalHost)
+	}
+
+	t.Run("legacy_broker_without_file_home_cap", func(t *testing.T) {
+		s := runMockBroker(t, nil, "", "")
+		resp := ergoRequest(t, s, http.MethodGet, "http://localhost/api/files/roots?realm=r", "", nil, func(r *http.Request) {
+			r.Header.Set("Sec-Fetch-Site", "same-origin")
+		})
+		if resp.Code != http.StatusOK {
+			t.Fatalf("status=%d body=%s", resp.Code, resp.Body.String())
+		}
+		var out map[string]any
+		if err := json.Unmarshal(resp.Body.Bytes(), &out); err != nil {
+			t.Fatal(err)
+		}
+		if _, has := out["home_dir"]; has {
+			t.Fatalf("expected no home_dir from legacy broker, got %+v", out)
+		}
+	})
+
+	t.Run("capable_broker_returns_validated_home_dir", func(t *testing.T) {
+		s := runMockBroker(t, []string{proto.BrokerCapabilityFileHome}, rootDir, proto.BrokerCapabilityFileHome)
+		resp := ergoRequest(t, s, http.MethodGet, "http://localhost/api/files/roots?realm=r", "", nil, func(r *http.Request) {
+			r.Header.Set("Sec-Fetch-Site", "same-origin")
+		})
+		if resp.Code != http.StatusOK {
+			t.Fatalf("status=%d body=%s", resp.Code, resp.Body.String())
+		}
+		var out map[string]any
+		if err := json.Unmarshal(resp.Body.Bytes(), &out); err != nil {
+			t.Fatal(err)
+		}
+		if out["home_dir"] != rootDir {
+			t.Fatalf("home_dir=%v, want %q", out["home_dir"], rootDir)
+		}
+	})
+
+	t.Run("unmatched_home_dir_stripped_by_frontdoor", func(t *testing.T) {
+		s := runMockBroker(t, []string{proto.BrokerCapabilityFileHome}, "/etc/secret", proto.BrokerCapabilityFileHome)
+		resp := ergoRequest(t, s, http.MethodGet, "http://localhost/api/files/roots?realm=r", "", nil, func(r *http.Request) {
+			r.Header.Set("Sec-Fetch-Site", "same-origin")
+		})
+		if resp.Code != http.StatusOK {
+			t.Fatalf("status=%d body=%s", resp.Code, resp.Body.String())
+		}
+		var out map[string]any
+		if err := json.Unmarshal(resp.Body.Bytes(), &out); err != nil {
+			t.Fatal(err)
+		}
+		if _, has := out["home_dir"]; has {
+			t.Fatalf("unmatched home_dir should be stripped, got %+v", out)
+		}
+	})
 }

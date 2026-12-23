@@ -51,8 +51,15 @@ const DEFAULT_HIT_TTL_MS = 15_000;
 const DEFAULT_MISS_TTL_MS = 8_000;
 const DEFAULT_MAX_CONCURRENT = 2;
 
-export function statMatchesTarget(result: StatVerifyResult, expectDir?: boolean): boolean {
-  return expectDir ? result === "dir" : (result === "file" || result === "dir");
+export function statMatchesTarget(
+  result: StatVerifyResult,
+  target?: boolean | Readonly<{ expectDir?: boolean; line?: number }>,
+): boolean {
+  const expectDir = typeof target === "boolean" ? target : Boolean(target?.expectDir);
+  const hasLine = typeof target === "object" && target !== null && target.line !== undefined;
+  if (expectDir) return result === "dir";
+  if (hasLine) return result === "file";
+  return result === "file" || result === "dir";
 }
 
 /**

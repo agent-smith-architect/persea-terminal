@@ -1870,6 +1870,262 @@ async function main() {
       await context.close();
     }
 
+    // 13. Home-relative `~/...` links, `:start-end` range highlighting, 404/403 suppression,
+    //     home link immunity to pane `cd`, touch tap pill, deep-line chunk jump, and past-EOF banner.
+    {
+      const nowIso = new Date().toISOString();
+      const homeFiles = buildMockFiles();
+      const homeAgents = [
+        "# Agent Rules",
+        "Always check tests first.",
+        "Keep previews responsive.",
+        "End of rules.",
+        "",
+      ].join("\n");
+      homeFiles.local.home_dir = "/home/demo";
+      homeFiles.local.roots.push({ label: "home-agent", path: "/home/demo/.agent" });
+      homeFiles.local.entries["/home/demo/.agent"] = {
+        stat: { root_label: "home-agent", root_path: "/home/demo/.agent", path: "/home/demo/.agent", rel_path: ".", name: ".agent", kind: "dir", size: 0, mod_time: nowIso },
+        list: {
+          root_label: "home-agent",
+          root_path: "/home/demo/.agent",
+          path: "/home/demo/.agent",
+          truncated: false,
+          entries: [
+            { name: "AGENTS.md", path: "/home/demo/.agent/AGENTS.md", kind: "file", size: homeAgents.length, mod_time: nowIso },
+          ],
+        },
+      };
+      homeFiles.local.entries["/home/demo/.agent/AGENTS.md"] = {
+        stat: { root_label: "home-agent", root_path: "/home/demo/.agent", path: "/home/demo/.agent/AGENTS.md", rel_path: "AGENTS.md", name: "AGENTS.md", kind: "file", size: homeAgents.length, mod_time: nowIso, sniffed_mime: "text/plain; charset=utf-8", is_binary: false },
+        content: homeAgents,
+      };
+
+      await control({
+        reset: true,
+        sessions: ["ws01"],
+        fileBrowserRealms: ["local"],
+        fileBrowserData: homeFiles,
+      });
+      await control({ session: "ws01", panePath: "/srv/repo" });
+      const modifier = process.platform === "darwin" ? "Meta" : "Control";
+      const context = await browser.newContext({ viewport: { width: 1280, height: 820 }, ignoreHTTPSErrors: true });
+      const page = await context.newPage();
+      const errors = [];
+      page.on("pageerror", (e) => errors.push(`pageerror: ${e}`));
+      page.on("console", (m) => {
+        if (m.type() !== "error" && m.type() !== "warning") return;
+        const text = m.text();
+        if (m.type() === "error" && /Failed to load resource:.*(?:404|403)\b/.test(text)) return;
+        errors.push(`console.${m.type()}: ${text}`);
+      });
+      page.on("response", (r) => {
+        if (r.status() >= 400) {
+          const expectedMissing = r.status() === 404 && r.url().includes("/api/files/stat") && r.url().includes("missing.md");
+          const expectedForbidden = r.status() === 403 && r.url().includes("/api/files/stat") && r.url().includes("outside.md");
+          if (!expectedMissing && !expectedForbidden) errors.push(`HTTP ${r.status()} ${r.url()}`);
+        }
+      });
+
+      await page.goto(`${fixture.origin}/`);
+      await page.locator(".session-open-action").first().click();
+      await page.waitForSelector(".persea-unified-xterm .xterm-rows");
+      await page.waitForFunction(() => document.querySelector(".persea-unified-tag")?.querySelector("[data-state='live']") !== null);
+      await control({
+        session: "ws01",
+        writeLive: [
+          "",
+          "Home ~/.agent/AGENTS.md:2-3 and range src/app.ts:2-4",
+          "Bad ~/.agent/missing.md and ~/outside.md",
+          "Deep /srv/repo/src/large.ts:4995 and eof /srv/repo/src/app.ts:9999",
+          "",
+        ].join("\r\n"),
+      });
+      await page.waitForFunction(() => (document.querySelector(".xterm-rows")?.textContent || "").includes("app.ts:9999"));
+      await page.waitForTimeout(200);
+
+      const pointForNeedle = (needle) => page.evaluate((text) => {
+        const rows = [...document.querySelectorAll(".xterm-rows > div")];
+        const rowEl = rows.find((el) => (el.textContent || "").includes(text));
+        if (!rowEl) return null;
+        const r = rowEl.getBoundingClientRect();
+        const screen = document.querySelector(".xterm-screen").getBoundingClientRect();
+        const cellW = screen.width / 80;
+        const idx = (rowEl.textContent || "").indexOf(text);
+        return { x: r.left + (idx + Math.floor(text.length / 2)) * cellW, y: r.top + r.height / 2 };
+      }, needle);
+
+      // 13a. Missing ~/... (404) and outside-roots ~/... (403) stay unhighlighted.
+      for (const badNeedle of ["~/.agent/missing.md", "~/outside.md"]) {
+        const badPt = await pointForNeedle(badNeedle);
+        assert.ok(badPt, `missing token ${badNeedle}`);
+        await page.mouse.move(badPt.x, badPt.y);
+        await page.keyboard.down(modifier);
+        await page.waitForTimeout(240);
+        assert.equal(await page.locator(".persea-unified-link-status").isHidden(), true, `${badNeedle} must stay unhighlighted`);
+        await page.keyboard.up(modifier);
+      }
+
+      // 13b. ~/.agent/AGENTS.md:2-3 highlights with expanded path and opens drawer highlighting lines 2-3.
+      const homePt = await pointForNeedle("~/.agent/AGENTS.md:2-3");
+      assert.ok(homePt, "missing ~/.agent/AGENTS.md:2-3");
+      await page.mouse.move(homePt.x, homePt.y);
+      await page.keyboard.down(modifier);
+      await page.locator(".persea-unified-link-status:not([hidden])").waitFor({ state: "visible", timeout: 2_500 });
+      assert.equal(
+        await page.locator(".persea-unified-link-status").getAttribute("data-link-target"),
+        "/home/demo/.agent/AGENTS.md#L2-L3",
+      );
+      await page.mouse.down();
+      await page.mouse.up();
+      await page.keyboard.up(modifier);
+
+      const drawer = page.locator(".persea-file-drawer");
+      await drawer.waitFor({ state: "visible" });
+      await page.waitForSelector('.persea-file-drawer .persea-fb__line--target[data-line="2"]');
+      await page.waitForSelector('.persea-file-drawer .persea-fb__line--target[data-line="3"]');
+      assert.equal(
+        await page.locator(".persea-file-drawer__ext").getAttribute("href"),
+        "/file?realm=local&path=%2Fhome%2Fdemo%2F.agent%2FAGENTS.md#L2-L3",
+      );
+      await page.locator('.persea-file-drawer button[aria-label="Close file preview"]').click();
+      await drawer.waitFor({ state: "hidden" });
+
+      // 13c. Home link survives pane `cd /srv/docs` (never rebased onto panePath).
+      await control({ session: "ws01", panePath: "/srv/docs" });
+      await page.waitForTimeout(5_200);
+      await page.mouse.move(homePt.x, homePt.y);
+      await page.keyboard.down(modifier);
+      await page.mouse.down();
+      await page.mouse.up();
+      await page.keyboard.up(modifier);
+      await drawer.waitFor({ state: "visible" });
+      assert.equal(
+        await page.locator(".persea-file-drawer__ext").getAttribute("href"),
+        "/file?realm=local&path=%2Fhome%2Fdemo%2F.agent%2FAGENTS.md#L2-L3",
+      );
+      await page.locator('.persea-file-drawer button[aria-label="Close file preview"]').click();
+      await drawer.waitFor({ state: "hidden" });
+
+      // 13d. Relative `:2-4` range highlights lines 2, 3, and 4 after returning panePath to /srv/repo.
+      await control({ session: "ws01", panePath: "/srv/repo" });
+      const rangePt = await pointForNeedle("src/app.ts:2-4");
+      assert.ok(rangePt, "missing src/app.ts:2-4");
+      await page.mouse.move(rangePt.x, rangePt.y);
+      await page.keyboard.down(modifier);
+      await page.mouse.down();
+      await page.mouse.up();
+      await page.keyboard.up(modifier);
+      await drawer.waitFor({ state: "visible" });
+      await page.waitForSelector('.persea-file-drawer .persea-fb__line--target[data-line="2"]');
+      await page.waitForSelector('.persea-file-drawer .persea-fb__line--target[data-line="3"]');
+      await page.waitForSelector('.persea-file-drawer .persea-fb__line--target[data-line="4"]');
+      assert.equal(
+        await page.locator(".persea-file-drawer__ext").getAttribute("href"),
+        "/file?realm=local&path=%2Fsrv%2Frepo%2Fsrc%2Fapp.ts#L2-L4",
+      );
+      await page.locator('.persea-file-drawer button[aria-label="Close file preview"]').click();
+      await drawer.waitFor({ state: "hidden" });
+
+      // 13e. Deep line jump (line 4995 in 5000-line file) un-defers target chunk & scrolls into view.
+      const deepPt = await pointForNeedle("/srv/repo/src/large.ts:4995");
+      assert.ok(deepPt, "missing large.ts:4995");
+      await page.mouse.move(deepPt.x, deepPt.y);
+      await page.keyboard.down(modifier);
+      await page.mouse.down();
+      await page.mouse.up();
+      await page.keyboard.up(modifier);
+      await drawer.waitFor({ state: "visible" });
+      await page.waitForSelector('.persea-file-drawer .persea-fb__line--target[data-line="4995"]');
+      const deepCheck = await page.evaluate(async () => {
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        const row = document.querySelector('.persea-file-drawer .persea-fb__line--target[data-line="4995"]');
+        const chunk = row?.closest(".persea-fb__code-chunk");
+        const body = document.querySelector(".persea-file-drawer .persea-fb__body");
+        if (!row || !chunk || !body) return null;
+        const rr = row.getBoundingClientRect();
+        const br = body.getBoundingClientRect();
+        return {
+          deferred: chunk.classList.contains("persea-fb__code-chunk--deferred"),
+          visible: rr.bottom > br.top && rr.top < br.bottom,
+          text: row.textContent || "",
+        };
+      });
+      assert.ok(deepCheck && !deepCheck.deferred && deepCheck.visible && deepCheck.text.includes("marker4995"),
+        `${ENGINE}: deep line 4995 must un-defer target chunk and scroll into view: ${JSON.stringify(deepCheck)}`);
+      await page.locator('.persea-file-drawer button[aria-label="Close file preview"]').click();
+      await drawer.waitFor({ state: "hidden" });
+
+      // 13f. Past-EOF line anchor shows explicit info banner without error, and clicking
+      //      a valid line number clears the stale banner cleanly.
+      const eofPt = await pointForNeedle("/srv/repo/src/app.ts:9999");
+      assert.ok(eofPt, "missing app.ts:9999");
+      await page.mouse.move(eofPt.x, eofPt.y);
+      await page.keyboard.down(modifier);
+      await page.mouse.down();
+      await page.mouse.up();
+      await page.keyboard.up(modifier);
+      await drawer.waitFor({ state: "visible" });
+      await page.waitForFunction(() => (document.querySelector(".persea-file-drawer .persea-fb__banner")?.textContent || "").includes("Line 9999 is past the end of this file"));
+      assert.equal(await page.locator(".persea-file-drawer .persea-fb__banner").getAttribute("data-tone"), "info");
+      await page.locator('.persea-file-drawer .persea-fb__line[data-line="2"] .persea-fb__gutter').click();
+      assert.equal(await page.locator(".persea-file-drawer .persea-fb__banner").isHidden(), true, "clicking a valid line must clear stale past-EOF banner");
+      await page.locator('.persea-file-drawer button[aria-label="Close file preview"]').click();
+      await drawer.waitFor({ state: "hidden" });
+
+      assert.deepEqual(errors, [], `${ENGINE} home/range/deep-line desktop errors`);
+      await context.close();
+
+      // 13g. Mobile touch tap on ~/.agent/AGENTS.md:2-3 opens action pill & previews file.
+      const touchCtx = await browser.newContext({
+        viewport: { width: 390, height: 664 },
+        isMobile: true,
+        hasTouch: true,
+        deviceScaleFactor: 2,
+        ignoreHTTPSErrors: true,
+      });
+      const touchPage = await touchCtx.newPage();
+      const touchErrors = [];
+      attachConsoleGate(touchPage, touchErrors);
+      await touchPage.goto(`${fixture.origin}/`);
+      await touchPage.locator(".session-open-action").first().click();
+      await touchPage.waitForSelector(".persea-unified-xterm .xterm-rows");
+      await touchPage.waitForFunction(() => document.querySelector(".persea-unified-tag")?.querySelector("[data-state='live']") !== null);
+      await control({
+        session: "ws01",
+        writeLive: "\r\nTap ~/.agent/AGENTS.md:2-3 here\r\nline-below-1\r\nline-below-2\r\nline-below-3\r\nline-below-4\r\nprompt $ ",
+      });
+      await touchPage.waitForFunction(() => (document.querySelector(".xterm-rows")?.textContent || "").includes("prompt $"));
+      await touchPage.waitForTimeout(200);
+      await touchPage.evaluate(() => {
+        if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+      });
+      const touchPt = await touchPage.evaluate(() => {
+        const rows = [...document.querySelectorAll(".xterm-rows > div")];
+        const rowEl = rows.find((el) => (el.textContent || "").includes("Tap ~/.agent/AGENTS.md:2-3"));
+        if (!rowEl) return null;
+        const geomText = document.querySelector(".persea-unified-geometry")?.textContent || "";
+        const m = /(\d+)\s*[×x]\s*(\d+)/.exec(geomText);
+        const cols = m ? Number(m[1]) : 80;
+        const r = rowEl.getBoundingClientRect();
+        const screen = document.querySelector(".xterm-screen").getBoundingClientRect();
+        const cellW = screen.width / cols;
+        const idx = (rowEl.textContent || "").indexOf("~/.agent/AGENTS.md:2-3");
+        return { x: r.left + (idx + 8) * cellW, y: r.top + r.height / 2 };
+      });
+      assert.ok(touchPt, `${ENGINE}: missing touch home link coords`);
+      await touchPage.touchscreen.tap(touchPt.x, touchPt.y);
+      await touchPage.locator(".persea-unified-link-pill").waitFor({ state: "visible", timeout: 2_500 });
+      const pillLabel = await touchPage.locator(".persea-unified-link-pill__url").textContent();
+      assert.equal(pillLabel, "/home/demo/.agent/AGENTS.md#L2-L3");
+      await touchPage.locator(".persea-unified-link-pill__open").click();
+      await touchPage.locator(".persea-file-drawer").waitFor({ state: "visible" });
+      await touchPage.waitForSelector('.persea-file-drawer .persea-fb__line--target[data-line="2"]');
+      await touchPage.waitForSelector('.persea-file-drawer .persea-fb__line--target[data-line="3"]');
+      assert.deepEqual(touchErrors, [], `${ENGINE} touch home link errors`);
+      await touchCtx.close();
+    }
+
     console.log(`FILE_BROWSER_UI_PASS (${ENGINE})`);
   } finally {
     await browser.close();

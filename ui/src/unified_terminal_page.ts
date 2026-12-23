@@ -77,6 +77,7 @@ import { isAutomatedTerminalReply, isTerminalQueryReply, shouldScrollToBottomOnT
 import { MAX_LINK_CHARS, bufferLineSource, buildBuiltInFileUrl, cellFgStyleKey, formatFileLinkLabel, frozenLineSource, hasFileLinkDestination, normalizeAbsoluteDirPath, parseRelativePathCandidate, parseSafeHttpUrl, resolveLinkAt, resolveOscLinkUri, resolveSingleSelectedLink, unwrapHardWrappedLinkSelection, type FileLinkTarget, type LinkResolveOptions, type LinkSegment, type ResolvedTerminalLink } from "./terminal_links";
 import { TerminalLinkUI, isApplePlatform, isLinkActivationModifier, isLinkActivationModifierKey, openSafeExternalUrl, type LinkAnchorRect } from "./terminal_links_ui";
 import { RelativeFileStatVerifier, statMatchesTarget, type StatVerifyResult } from "./terminal_links_stat";
+import { ensureRealmHomeDirLoaded, getRealmHomeDir } from "./realm_home_dirs";
 import { flattenSearchSegments, formatSearchCountLabel, pickInitialMatchIndex, searchTerminalBuffer, stepSearchMatchIndex, type SearchHighlightSegment, type TerminalSearchMatch } from "./terminal_search";
 import { isDoubleTapWindow, pointToRectDistance, shouldTouchTapSummonKeyboard, touchLinkSlopOffsets, type TouchTapAnchor } from "./unified_touch_tap_policy";
 import { stablePostureEnvironment, workspacePosture } from "./workspace_posture";
@@ -433,6 +434,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     kind: "url" | "file";
     file?: FileLinkTarget;
     relative?: true;
+    home?: true;
     relativeText?: string;
     startX: number;
     startY: number;
@@ -7178,9 +7180,13 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
 
   private syncFilesToolbarButton(): void {
     const realm = this.currentPaneRealm();
+    const hasFileBrowser = Boolean(realm && this.fileBrowserRealms.includes(realm));
+    if (hasFileBrowser && realm) {
+      void ensureRealmHomeDirLoaded(realm);
+    }
     const available = !this.workspaceCellMode
       && Boolean(this.onBrowseFilesCb)
-      && Boolean(realm && this.fileBrowserRealms.includes(realm));
+      && hasFileBrowser;
     if (this.filesToolbarBtn) this.filesToolbarBtn.hidden = !available;
     if (this.browseFilesTile) this.browseFilesTile.hidden = !available;
   }
@@ -7309,11 +7315,20 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     const realm = this.currentPaneRealm();
     const hasBuiltIn = Boolean(realm && this.fileBrowserRealms.includes(realm));
     if (!hasBuiltIn && !this.filePreviewUrl) return undefined;
+    const homeDir = hasBuiltIn && realm ? getRealmHomeDir(realm) : undefined;
+    if (hasBuiltIn && realm && !homeDir) {
+      void ensureRealmHomeDirLoaded(realm);
+    }
     return Object.freeze({
       ...(hasBuiltIn && realm ? { realm, fileBrowserRealms: this.fileBrowserRealms } : {}),
       ...(hasBuiltIn && this.panePath ? { panePath: this.panePath } : {}),
+      ...(homeDir ? { homeDir } : {}),
       ...(this.filePreviewUrl ? { filePreviewUrl: this.filePreviewUrl } : {}),
     });
+  }
+
+  private isLinkBaseFresh(link: Readonly<{ home?: true }>): boolean {
+    return link.home === true || Date.now() - this.panePathUpdatedAtMs < PANE_PATH_ACTIVATION_MAX_AGE_MS;
   }
 
   private buildResolvedRelativeTarget(
@@ -7334,7 +7349,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   }
 
   private async verifyAndResolveRelativeLink(
-    item: Readonly<{ url: string; raw?: string; copyText?: string; kind: "url" | "file"; file?: FileLinkTarget; relative?: true; relativeText?: string }>,
+    item: Readonly<{ url: string; raw?: string; copyText?: string; kind: "url" | "file"; file?: FileLinkTarget; relative?: true; home?: true; relativeText?: string }>,
     allowRefresh: boolean,
   ): Promise<
     Readonly<
@@ -7353,7 +7368,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     let refreshedThisCall = false;
 
     const tryRefreshPanePath = async (minIntervalMs: number): Promise<boolean> => {
-      if (!allowRefresh || !item.relativeText || !this.options.refreshPanePath) return false;
+      if (item.home || !allowRefresh || !item.relativeText || !this.options.refreshPanePath) return false;
       if (Date.now() - this.panePathLastAttemptMs < minIntervalMs && !this.panePathRefreshInFlight) return false;
       refreshedThisCall = true;
       const res = await this.runCoalescedPanePathRefresh();
@@ -7368,7 +7383,9 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     // On explicit activation, refresh an aged working-directory observation
     // BEFORE accepting a positive stat so a routine `cd` between two folders
     // that both contain `README.md` opens the current directory's file.
-    if (allowRefresh && Date.now() - this.panePathUpdatedAtMs >= PANE_PATH_ACTIVATION_MAX_AGE_MS) {
+    // Home-expanded (`~/...`) links are anchored to the realm home directory and
+    // never depend on pane cwd.
+    if (!item.home && allowRefresh && Date.now() - this.panePathUpdatedAtMs >= PANE_PATH_ACTIVATION_MAX_AGE_MS) {
       await tryRefreshPanePath(PANE_PATH_REFRESH_MIN_INTERVAL_MS);
       if (this.closed) return Object.freeze({ kind: "aborted" as const });
     }
@@ -7381,7 +7398,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
 
     let statResult = await verifyOnce(activeFile);
     if (this.closed || statResult === "aborted") return Object.freeze({ kind: "aborted" as const });
-    if (statMatchesTarget(statResult, activeFile.expectDir)) {
+    if (statMatchesTarget(statResult, activeFile)) {
       const resolved = this.buildResolvedRelativeTarget(realm, activeFile);
       return resolved ? Object.freeze({ kind: "ok" as const, resolved }) : Object.freeze({ kind: "missing" as const });
     }
@@ -7390,13 +7407,13 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
 
     // Only retry directory refresh on an actual miss (or file-vs-dir mismatch),
     // never on 403/5xx outages, and honor the refresh throttle.
-    if (allowRefresh && !refreshedThisCall) {
+    if (!item.home && allowRefresh && !refreshedThisCall) {
       const changedDir = await tryRefreshPanePath(PANE_PATH_REFRESH_MIN_INTERVAL_MS);
       if (this.closed) return Object.freeze({ kind: "aborted" as const });
       if (changedDir) {
         statResult = await verifyOnce(activeFile);
         if (this.closed || statResult === "aborted") return Object.freeze({ kind: "aborted" as const });
-        if (statMatchesTarget(statResult, activeFile.expectDir)) {
+        if (statMatchesTarget(statResult, activeFile)) {
           const resolved = this.buildResolvedRelativeTarget(realm, activeFile);
           return resolved ? Object.freeze({ kind: "ok" as const, resolved }) : Object.freeze({ kind: "missing" as const });
         }
@@ -7408,7 +7425,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   }
 
   private activateRelativeLinkAsync(
-    item: Readonly<{ url: string; raw?: string; copyText?: string; kind: "url" | "file"; file?: FileLinkTarget; relative?: true; relativeText?: string }>,
+    item: Readonly<{ url: string; raw?: string; copyText?: string; kind: "url" | "file"; file?: FileLinkTarget; relative?: true; home?: true; relativeText?: string }>,
     clientX?: number,
   ): void {
     const token = ++this.relativeActionToken;
@@ -7420,7 +7437,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       if (outcome.kind === "ok") {
         this.activateResolvedLink(outcome.resolved, clientX, drawerToken);
       } else if (outcome.kind === "missing") {
-        this.showToast("File not found in working directory", 2_000);
+        this.showToast(item.home ? "File not found" : "File not found in working directory", 2_000);
       } else if (outcome.kind === "forbidden") {
         this.showToast("Path is outside configured file-browser roots", 2_200);
       } else if (outcome.kind === "error") {
@@ -11256,10 +11273,9 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
 
   private isFreshRelativeMiss(link: ResolvedTerminalLink): boolean {
     if (!link.relative || !link.file?.realm) return false;
-    const freshBase = Date.now() - this.panePathUpdatedAtMs < PANE_PATH_ACTIVATION_MAX_AGE_MS;
-    if (!freshBase) return false;
+    if (!this.isLinkBaseFresh(link)) return false;
     const cached = this.relativeStatVerifier.peek(link.file.realm, link.file.path);
-    return cached !== undefined && !statMatchesTarget(cached, link.file.expectDir);
+    return cached !== undefined && !statMatchesTarget(cached, link.file);
   }
 
   private resolveTouchLinkOnSurface(
@@ -11306,9 +11322,9 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       const candidate = this.resolveLinkOnSurface(surface, clientX + off.dx, clientY + off.dy);
       if (!candidate || this.isFreshRelativeMiss(candidate.link)) continue;
       if (liveMouseTracking && candidate.isLiveCell && candidate.link.relative && candidate.link.file?.realm) {
-        const freshBase = Date.now() - this.panePathUpdatedAtMs < PANE_PATH_ACTIVATION_MAX_AGE_MS;
+        const freshBase = this.isLinkBaseFresh(candidate.link);
         const cached = this.relativeStatVerifier.peek(candidate.link.file.realm, candidate.link.file.path);
-        const verifiedHit = freshBase && cached !== undefined && statMatchesTarget(cached, candidate.link.file.expectDir);
+        const verifiedHit = freshBase && cached !== undefined && statMatchesTarget(cached, candidate.link.file);
         if (!verifiedHit) continue;
       }
       const probeDist = Math.hypot(off.dx, off.dy);
@@ -11462,11 +11478,11 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       }
       if (hit.link.relative && hit.link.file?.realm) {
         const realm = hit.link.file.realm;
-        const targetPath = hit.link.file.path;
-        const expectDir = hit.link.file.expectDir;
+        const targetFile = hit.link.file;
+        const targetPath = targetFile.path;
         const cached = this.relativeStatVerifier.peek(realm, targetPath);
         if (cached !== undefined) {
-          if (statMatchesTarget(cached, expectDir)) {
+          if (statMatchesTarget(cached, targetFile)) {
             this.cancelRelativeHover();
             applyHoverVisuals(surface, hit);
           } else {
@@ -11487,7 +11503,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
           if (this.closed || !this.presented || !this.linkModifierHeld || token !== this.relativeHoverToken || gen !== this.generation || selEpoch !== this.selectEpoch) return;
           void this.relativeStatVerifier.verify(realm, targetPath, { priority: "hover" }).then((statRes) => {
             if (this.closed || !this.presented || !this.linkModifierHeld || token !== this.relativeHoverToken || gen !== this.generation || selEpoch !== this.selectEpoch) return;
-            if (!statMatchesTarget(statRes, expectDir)) {
+            if (!statMatchesTarget(statRes, targetFile)) {
               this.clearLinkHoverState();
               return;
             }
@@ -11553,6 +11569,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
         kind: hit.link.kind,
         ...(hit.link.file ? { file: hit.link.file } : {}),
         ...(hit.link.relative ? { relative: true as const } : {}),
+        ...(hit.link.home ? { home: true as const } : {}),
         ...(hit.link.relativeText ? { relativeText: hit.link.relativeText } : {}),
         startX: event.clientX,
         startY: event.clientY,
@@ -11591,8 +11608,8 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       this.linkUI.suppressNextWindowClick(250);
       if (pending.relative && pending.file?.realm) {
         const cached = this.relativeStatVerifier.peek(pending.file.realm, pending.file.path);
-        const freshBase = Date.now() - this.panePathUpdatedAtMs < PANE_PATH_ACTIVATION_MAX_AGE_MS;
-        if (freshBase && cached !== undefined && statMatchesTarget(cached, pending.file.expectDir)) {
+        const freshBase = this.isLinkBaseFresh(pending);
+        if (freshBase && cached !== undefined && statMatchesTarget(cached, pending.file)) {
           this.activateResolvedLink({
             url: pending.url,
             kind: pending.kind,
@@ -11604,6 +11621,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
             kind: pending.kind,
             file: pending.file,
             relative: true,
+            ...(pending.home ? { home: true as const } : {}),
             ...(pending.relativeText ? { relativeText: pending.relativeText } : {}),
           }, event.clientX);
         }
@@ -11692,9 +11710,9 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
           return;
         }
         if (current.link.relative && current.link.file?.realm) {
-          const freshBase = Date.now() - this.panePathUpdatedAtMs < PANE_PATH_ACTIVATION_MAX_AGE_MS;
+          const freshBase = this.isLinkBaseFresh(current.link);
           const cached = this.relativeStatVerifier.peek(current.link.file.realm, current.link.file.path);
-          const verifiedHit = freshBase && cached !== undefined && statMatchesTarget(cached, current.link.file.expectDir);
+          const verifiedHit = freshBase && cached !== undefined && statMatchesTarget(cached, current.link.file);
           const verifiedMiss = freshBase && cached !== undefined && !verifiedHit;
           if (verifiedMiss) {
             if (surface === "terminal" && !this.selectMode) {
@@ -11823,9 +11841,9 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       // Codex, Antigravity, tmux mouse mode). Taps on non-link cells are handled
       // by the touch keyboard gating policy above.
       if (hit.link.relative && hit.link.file?.realm) {
-        const freshBase = Date.now() - this.panePathUpdatedAtMs < PANE_PATH_ACTIVATION_MAX_AGE_MS;
+        const freshBase = this.isLinkBaseFresh(hit.link);
         const cached = this.relativeStatVerifier.peek(hit.link.file.realm, hit.link.file.path);
-        if (freshBase && cached !== undefined && !statMatchesTarget(cached, hit.link.file.expectDir)) {
+        if (freshBase && cached !== undefined && !statMatchesTarget(cached, hit.link.file)) {
           this.pendingTouchLink = undefined;
           return;
         }
@@ -11900,8 +11918,8 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
         const anchorPt = Object.freeze({ x: event.clientX, y: event.clientY });
         if (current.link.relative && current.link.file?.realm) {
           const cached = this.relativeStatVerifier.peek(current.link.file.realm, current.link.file.path);
-          const freshBase = Date.now() - this.panePathUpdatedAtMs < PANE_PATH_ACTIVATION_MAX_AGE_MS;
-          const verifiedHit = freshBase && cached !== undefined && statMatchesTarget(cached, current.link.file.expectDir);
+          const freshBase = this.isLinkBaseFresh(current.link);
+          const verifiedHit = freshBase && cached !== undefined && statMatchesTarget(cached, current.link.file);
           const verifiedMiss = freshBase && cached !== undefined && !verifiedHit;
           if (verifiedHit) {
             claimTouchRelease();

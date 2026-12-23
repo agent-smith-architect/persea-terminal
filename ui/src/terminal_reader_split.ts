@@ -41,6 +41,7 @@ export type TerminalReaderSplitOptions = Readonly<{
     kind: "url" | "file";
     file?: FileLinkTarget;
     relative?: true;
+    home?: true;
     relativeText?: string;
   }>, clientX?: number) => boolean;
 }>;
@@ -96,6 +97,7 @@ export class TerminalReaderSplit {
   private selectedLinkKind: "url" | "file" = "url";
   private selectedLinkFile?: FileLinkTarget;
   private selectedLinkRelative?: true;
+  private selectedLinkHome?: true;
   private selectedLinkRelativeText?: string;
 
   private openState = false;
@@ -219,6 +221,7 @@ export class TerminalReaderSplit {
         kind: this.selectedLinkKind,
         ...(this.selectedLinkFile ? { file: this.selectedLinkFile } : {}),
         ...(this.selectedLinkRelative ? { relative: true as const } : {}),
+        ...(this.selectedLinkHome ? { home: true as const } : {}),
         ...(this.selectedLinkRelativeText ? { relativeText: this.selectedLinkRelativeText } : {}),
       }, event.clientX)) {
         return;
@@ -535,6 +538,7 @@ export class TerminalReaderSplit {
     let kind: "url" | "file" = "url";
     let file: FileLinkTarget | undefined;
     let relative: true | undefined;
+    let home: true | undefined;
     let relativeText: string | undefined;
     if (hasSel) {
       const payload = this.extractSelectionRichCopy();
@@ -547,6 +551,7 @@ export class TerminalReaderSplit {
           kind = resolved.kind;
           file = resolved.file;
           relative = resolved.relative;
+          home = resolved.home;
           relativeText = resolved.relativeText;
         }
       }
@@ -557,6 +562,7 @@ export class TerminalReaderSplit {
     this.selectedLinkKind = kind;
     this.selectedLinkFile = file;
     this.selectedLinkRelative = relative;
+    this.selectedLinkHome = home;
     this.selectedLinkRelativeText = relativeText;
     this.openLinkBtn.hidden = url === "";
     this.openLinkBtn.textContent = kind === "file" ? "Preview file \u2197" : "Open link \u2197";

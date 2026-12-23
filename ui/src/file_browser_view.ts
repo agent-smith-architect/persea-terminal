@@ -648,6 +648,8 @@ export class FileBrowserView {
   private activePreviewText?: string;
   private activePrettyJsonText?: string;
   private activeTextTruncated = false;
+  private activeTruncationBanner = "";
+  private lineNoticeBannerActive = false;
   private activeFileKind: "none" | "dir" | "text" | "markdown" | "csv" | "tsv" | "json" | "image" | "pdf" | "binary" = "none";
   private activeFileName = "";
   private activeHighlightLang?: string;
@@ -1645,6 +1647,8 @@ export class FileBrowserView {
     this.activePreviewText = undefined;
     this.activePrettyJsonText = undefined;
     this.activeTextTruncated = false;
+    this.activeTruncationBanner = "";
+    this.lineNoticeBannerActive = false;
     this.activeFileKind = "none";
     this.activeFileName = "";
     this.activeHighlightLang = undefined;
@@ -2032,6 +2036,17 @@ export class FileBrowserView {
     this.statusBanner.hidden = true;
     this.statusBanner.textContent = "";
     delete this.statusBanner.dataset.tone;
+    this.lineNoticeBannerActive = false;
+  }
+
+  private clearLineNoticeBanner(): void {
+    if (!this.lineNoticeBannerActive) return;
+    this.lineNoticeBannerActive = false;
+    if (this.activeTruncationBanner) {
+      this.showBanner(this.activeTruncationBanner, "warn");
+    } else {
+      this.hideBanner();
+    }
   }
 
   private renderEmpty(message: string): void {
@@ -3118,10 +3133,8 @@ export class FileBrowserView {
     this.activeTextTruncated = truncated;
     this.activeFileName = stat.name;
     if (truncated) {
-      this.showBanner(
-        `Preview truncated at ${formatByteSize(rawBytes.length)} of ${formatByteSize(totalBytes)}. Use Download for the full file.`,
-        "warn",
-      );
+      this.activeTruncationBanner = `Preview truncated at ${formatByteSize(rawBytes.length)} of ${formatByteSize(totalBytes)}. Use Download for the full file.`;
+      this.showBanner(this.activeTruncationBanner, "warn");
       this.copyContentBtn.hidden = false;
       this.copyContentBtn.disabled = true;
       this.copyContentBtn.title = "Copy contents is disabled for truncated previews \u2014 use Download";
@@ -3301,6 +3314,7 @@ export class FileBrowserView {
   private renderCurrentText(explicitText?: string): void {
     const rawText = explicitText ?? this.activePreviewText;
     if (rawText === undefined) return;
+    this.clearLineNoticeBanner();
     this.syncViewToggleButton();
 
     if (this.activeFileKind === "markdown" && this.activeViewMode === "rendered") {
@@ -3355,6 +3369,7 @@ export class FileBrowserView {
     const contentEls: HTMLElement[] = new Array(lines.length);
     const chunkEls: HTMLElement[] = [];
     let scrollTarget: HTMLElement | undefined;
+    let scrollTargetChunkIdx = -1;
 
     for (let chunkIdx = 0, startIdx = 0; startIdx < lines.length; chunkIdx++, startIdx += CODE_CHUNK_LINES) {
       const endIdx = Math.min(lines.length, startIdx + CODE_CHUNK_LINES);
@@ -3373,7 +3388,10 @@ export class FileBrowserView {
         row.dataset.line = String(lineNum);
         if (startLine !== undefined && endLine !== undefined && lineNum >= startLine && lineNum <= endLine) {
           row.classList.add("persea-fb__line--target");
-          if (!scrollTarget) scrollTarget = row;
+          if (!scrollTarget) {
+            scrollTarget = row;
+            scrollTargetChunkIdx = chunkIdx;
+          }
         }
         const gutter = el("button", "persea-fb__gutter", String(lineNum), this.doc);
         gutter.type = "button";
@@ -3396,6 +3414,7 @@ export class FileBrowserView {
           }
           // Pretty-printed JSON line numbers do not map to raw disk lines; keep highlight visual-only.
           if (this.activeViewMode !== "pretty") {
+            this.clearLineNoticeBanner();
             this.activeLine = rangeStart;
             this.activeEndLine = rangeEnd;
             this.replaceCurrentHistoryEntry(this.currentLocation);
@@ -3420,7 +3439,27 @@ export class FileBrowserView {
     this.activeCodeRowEls = rowEls;
     this.activeCodeContentEls = contentEls;
     this.activeCodeChunkEls = chunkEls;
+    if (scrollTargetChunkIdx >= 0) {
+      for (let i = Math.max(0, scrollTargetChunkIdx - 1); i <= Math.min(chunkEls.length - 1, scrollTargetChunkIdx + 1); i++) {
+        chunkEls[i]?.classList.remove("persea-fb__code-chunk--deferred");
+      }
+    }
     this.docContent.replaceChildren(pre);
+
+    if (startLine !== undefined && !scrollTarget && lines.length > 0) {
+      this.lineNoticeBannerActive = true;
+      if (this.activeTextTruncated) {
+        this.showBanner(
+          `Line ${startLine} is beyond the preview limit (${lines.length.toLocaleString()} lines shown). Use Download for the full file.`,
+          "warn",
+        );
+      } else {
+        this.showBanner(
+          `Line ${startLine} is past the end of this file (${lines.length.toLocaleString()} ${lines.length === 1 ? "line" : "lines"}).`,
+          "info",
+        );
+      }
+    }
 
     if (this.activeHighlightLang) {
       this.startProgressiveCodeHighlighting(lines, this.activeHighlightLang, startLine);

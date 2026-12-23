@@ -50,6 +50,7 @@ type fileBrowser struct {
 	maxDownloadBytes int64
 	maxEntries       int
 	magika           *magikaDetector
+	homeDirOverride  string
 }
 
 func newFileBrowser(cfg *config.FileBrowser) *fileBrowser {
@@ -114,6 +115,52 @@ func (fb *fileBrowser) listRoots() []proto.FileRootInfo {
 		out = append(out, proto.FileRootInfo{Label: r.label, Path: r.path})
 	}
 	return out
+}
+
+func pathMatchesFileRoots(candidate string, roots []*browserRoot) bool {
+	if candidate == "" || candidate == "/" || !strings.HasPrefix(candidate, "/") {
+		return false
+	}
+	for _, r := range roots {
+		if r.path == "" || r.path == "/" {
+			continue
+		}
+		if candidate == r.path || strings.HasPrefix(candidate, r.path+"/") || strings.HasPrefix(r.path, candidate+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+// homeDirForClient returns the broker UID's home directory ONLY when it
+// coincides with, sits inside, or contains at least one configured file-browser
+// root (so `~/...` links can expand cleanly without disclosing unrelated home
+// paths). Never returns "/".
+func (fb *fileBrowser) homeDirForClient(uid uint32) string {
+	if fb == nil || len(fb.roots) == 0 {
+		return ""
+	}
+	home := fb.homeDirOverride
+	if home == "" {
+		home = homeDirForUID(uid)
+	}
+	if home == "" || !filepath.IsAbs(home) {
+		return ""
+	}
+	clean := filepath.Clean(home)
+	if clean == "/" {
+		return ""
+	}
+	if pathMatchesFileRoots(clean, fb.roots) {
+		return clean
+	}
+	if resolved, err := filepath.EvalSymlinks(clean); err == nil && filepath.IsAbs(resolved) {
+		cleanResolved := filepath.Clean(resolved)
+		if cleanResolved != "/" && pathMatchesFileRoots(cleanResolved, fb.roots) {
+			return cleanResolved
+		}
+	}
+	return ""
 }
 
 func validateRequestedFilePath(raw string) (string, bool) {
@@ -307,15 +354,19 @@ func statInfoFromFile(r *browserRoot, absPath, rel string, info os.FileInfo) *pr
 	}
 }
 
-func (s *Server) fileRoots(writer *lockedWriter) {
+func (s *Server) fileRoots(writer *lockedWriter, ctrl proto.Control) {
 	if s.files == nil {
 		_ = writer.control(proto.Control{Type: proto.ControlFileError, Code: proto.FileErrorDisabled, Msg: "file browser disabled"})
 		return
 	}
-	_ = writer.control(proto.Control{
+	resp := proto.Control{
 		Type:      proto.ControlFileRootsResult,
 		FileRoots: s.files.listRoots(),
-	})
+	}
+	if ctrl.Mode == proto.BrokerCapabilityFileHome {
+		resp.HomeDir = s.files.homeDirForClient(uint32(os.Geteuid()))
+	}
+	_ = writer.control(resp)
 }
 
 func (s *Server) fileStat(writer *lockedWriter, ctrl proto.Control) {
