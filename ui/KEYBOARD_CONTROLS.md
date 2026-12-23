@@ -64,6 +64,12 @@ before sending; no delayed sequence or transient-input replay queue exists.
 
 The top toolbar provides composer, selection, copy and font-fit controls.
 
+The composer's Insert (the button, or Ctrl/Cmd+Enter in the draft) puts the
+text in the terminal without running it. Hold Shift with any of these, or with
+"Insert as one line", to also press Enter. The text and Enter travel in one
+input frame, so Enter is never pressed without the whole text. The multiline
+warning still needs its second press, and that press decides about Enter.
+
 Shared defaults persist through `/api/keyboard-preferences`, separately from
 appearance settings. Revision/ETag comparison prevents silent concurrent
 overwrites. Explicit device overrides use `persea-terminal.keyboard-device.v1`

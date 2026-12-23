@@ -204,7 +204,32 @@ assert((source.match(/this\.iosBackspace\.onXtermOperationComplete\(\);/g) ?? []
   && source.includes("const onRouterPaste = () => this.iosBackspace.onXtermOperationComplete();")
   && source.includes("Selection/copy changes document selection"),
   "native paste, the one text-delivery sink, and coarse Select focus restoration must be the only router reconciliations");
-assert(source.includes("return this.deliverText(text, true, onDelivery)") && source.includes("return this.deliverText(normalized, !coarse)"),
+assert(source.includes("return this.deliverText(text, true, onDelivery, pressEnter)") && source.includes("return this.deliverText(normalized, !coarse)"),
   "Composer and explicit Clipboard Send must share the corrected delivery sink");
+
+// Enter is pressed for the operator only by a composer Insert that asked for
+// it. Snippets, clips, paste and key-bar text share the sink without the
+// argument, and the sink puts Enter in the same frame, after a closed paste.
+const deliverCalls = [...source.matchAll(/this\.deliverText\([^)]*\)/g)].map((match) => match[0]).sort();
+assert(JSON.stringify(deliverCalls) === JSON.stringify([
+  "this.deliverText(action.text, false)",
+  "this.deliverText(normalized, !coarse)",
+  "this.deliverText(text, true, onDelivery, pressEnter)",
+]), `only the Composer may pass pressEnter to the delivery sink: ${JSON.stringify(deliverCalls)}`);
+assert((source.match(/this\.injectComposerText\(/g) ?? []).length === 1
+  && source.includes("inject: (text, _event, onDelivery, pressEnter) => this.injectComposerText(text, onDelivery, pressEnter),"),
+  "the Composer's inject option must be the only caller of its delivery hook");
+assert((source.match(/pressEnter = false\): ComposerInjectionResult/g) ?? []).length === 2, "delivery must not press Enter by default");
+assert(deliverText.includes("const frameBracketed = pressEnter || shouldFrameBracketedPaste(")
+  && deliverText.includes('\\x1b[201~${pressEnter ? "\\r" : ""}`, true)')
+  && (deliverText.match(/this\.terminal\.(?:input|paste)\(/g) ?? []).length === 2,
+  "Insert and Enter must be one bracketed frame, never a second send");
+assert((composerSource.match(/asksForEnter\(/g) ?? []).length === 2
+  && composerSource.includes("const pressEnter = asksForEnter(event);")
+  && composerSource.includes("(delivery) => this.delivered(pending, delivery), pressEnter)"),
+  "Composer must read Enter from the activating event, never from its preview");
+const preservingButton = fs.readFileSync(path.join(process.cwd(), "src", "keyboard_preserving_button.ts"), "utf8");
+assert(preservingButton.includes("if (!event.isTrusted || event.button !== 0 || !isLive()) return;"),
+  "a keyboard-preserving button must act on the primary button only");
 
 process.stdout.write("terminal interaction structural contracts: PASS\n");

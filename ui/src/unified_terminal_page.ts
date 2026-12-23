@@ -716,6 +716,8 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   // True only inside deliverText() (Composer Insert / Snippet / Paste), where
   // the caller owns the whole atomic payload and keeps the draft on NOT_SENT.
   private inManagedDelivery = false;
+  // Whether the Enter now down was pressed in the terminal (see the key handler).
+  private terminalEnterDown = false;
   // What became of the INPUT frames this generation sent (input_results.ts):
   // how many the transport accepted, how many have a result, which ordinals
   // carried genuine user input, and the composer Inserts waiting for theirs.
@@ -2500,6 +2502,16 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     });
     this.terminal.attachCustomKeyEventHandler((event) => {
       if (this.syntheticKeyDepth > 0) return true;
+      // An Enter pressed elsewhere can still be down when the terminal takes
+      // focus (a composer Insert, Resume typing). Its repeats are not presses
+      // in the terminal and must not run what is at the prompt.
+      if (event.key === "Enter" && event.type !== "keypress") {
+        if (event.type === "keydown" && event.repeat && !this.terminalEnterDown) {
+          event.preventDefault();
+          return false;
+        }
+        this.terminalEnterDown = event.type === "keydown";
+      }
       if (!this.closed && !this.selectMode && this.typingPaused && event.key === "Tab"
         && !event.ctrlKey && !event.altKey && !event.metaKey && this.pausedResumeButton.getClientRects().length > 0) {
         // Nothing typed is sent while paused, so Tab is free to reach the one way out.
@@ -2653,7 +2665,10 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       this.iosBackspace.onCompositionEnd(event as CompositionEvent);
     };
     const onRouterFocusIn = (event: Event) => this.iosBackspace.onFocusIn(event as FocusEvent);
-    const onRouterBlur = (event: Event) => this.iosBackspace.onBlur(event as FocusEvent);
+    const onRouterBlur = (event: Event) => {
+      this.terminalEnterDown = false;
+      this.iosBackspace.onBlur(event as FocusEvent);
+    };
     const onRouterSelectionChange = () => this.iosBackspace.onSelectionChange();
     const onRouterPolicyChange = () => this.iosBackspace.onPolicyChange();
     // Intercept trusted image pastes directly in the terminal (e.g. Cmd+V /
@@ -3228,7 +3243,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       ...(this.fontScope() ? { heightScope: this.fontScope() } : {}),
       ...(options.stageImage ? { stageImage: options.stageImage } : {}),
       availability: () => this.composerAvailability(),
-      inject: (text, _event, onDelivery) => this.injectComposerText(text, onDelivery),
+      inject: (text, _event, onDelivery, pressEnter) => this.injectComposerText(text, onDelivery, pressEnter),
       refocusTerminal: () => this.focusTerminalPreservingKeyboard(),
       // The most height the panel may claim. Measured off the shell and the
       // rows around the viewport — never off the viewport's current height,
@@ -10470,8 +10485,8 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   // per its tracked mode, then emits through onData into sendInput — so mode
   // gating and the Fit seal apply unchanged (and can no longer bite: the
   // availability gate above was just consulted in the same tick).
-  private injectComposerText(text: string, onDelivery: (delivery: InputDelivery) => void): ComposerInjectionResult {
-    return this.deliverText(text, true, onDelivery);
+  private injectComposerText(text: string, onDelivery: (delivery: InputDelivery) => void, pressEnter = false): ComposerInjectionResult {
+    return this.deliverText(text, true, onDelivery, pressEnter);
   }
 
   // The single delivery point for every path that puts operator text in the
@@ -10484,7 +10499,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   // SENT means the transport accepted the frame, never that it arrived:
   // xterm's paste() emits onData synchronously, so the send's own result is
   // read back here, and onDelivery hears what became of it (inputResult).
-  private deliverText(text: string, focusFirst: boolean, onDelivery?: (delivery: InputDelivery) => void): ComposerInjectionResult {
+  private deliverText(text: string, focusFirst: boolean, onDelivery?: (delivery: InputDelivery) => void, pressEnter = false): ComposerInjectionResult {
     if (this.closed || this.selectMode) return "REFUSED_DESTROYED";
     const availability = this.composerAvailability();
     if (!availability.canInject) return "REFUSED_NO_CONTROL";
@@ -10492,8 +10507,14 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     // bracketed paste markers wrap every bracketed, multiline, or tabbed insert
     // so tmux enforces the pane's true bracketed-paste mode even when xterm.js
     // has not seen an initial DECSET 2004.
-    const frameBracketed = shouldFrameBracketedPaste(text, availability.bracketedPasteMode);
-    const framed = new TextEncoder().encode(text.replace(/\r?\n/g, "\r")).byteLength + (frameBracketed ? 12 : 0);
+    // pressEnter (the composer's Shift+Insert only) puts Enter in that same
+    // frame, after a paste that is always bracketed: without the markers a
+    // program that times keystrokes can take a fast Enter for pasted text, and
+    // tmux drops them for panes that did not ask for them. ESC could end the
+    // paste early, and the composer has already removed it, so refuse it here.
+    if (pressEnter && text.includes("\x1b")) return "NOT_SENT";
+    const frameBracketed = pressEnter || shouldFrameBracketedPaste(text, availability.bracketedPasteMode);
+    const framed = new TextEncoder().encode(text.replace(/\r?\n/g, "\r")).byteLength + (frameBracketed ? 12 : 0) + (pressEnter ? 1 : 0);
     if (framed > MAX_INPUT_BYTES) return "TOO_LARGE";
     // Focus can send its own report; only the paste's send counts. paste() /
     // input() sends synchronously through sendInput, which records the send.
@@ -10504,8 +10525,8 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.inUserKeyEvent = true;
     this.inManagedDelivery = true;
     try {
-      if (!availability.bracketedPasteMode && frameBracketed && !/\x1b/.test(text)) {
-        this.terminal.input(`\x1b[200~${text.replace(/\r?\n/g, "\r")}\x1b[201~`, true);
+      if (pressEnter || (!availability.bracketedPasteMode && frameBracketed && !/\x1b/.test(text))) {
+        this.terminal.input(`\x1b[200~${text.replace(/\r?\n/g, "\r")}\x1b[201~${pressEnter ? "\r" : ""}`, true);
         if (this.terminal.textarea) this.terminal.textarea.value = "";
       } else {
         this.terminal.paste(text);

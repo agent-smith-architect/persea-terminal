@@ -692,7 +692,7 @@ async function main() {
         const withComposer = await tab.evaluate(`(() => { const c = document.querySelector('.ws-cell[data-ws-session="ws04"] .attachment-page__composer textarea, .ws-cell[data-ws-session="ws04"] textarea:not(.xterm-helper-textarea)'); if (!c) return null; c.focus(); const r = c.getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; })()`);
         if (withComposer) {
           await tab.typeText("composer-ws04");
-          const insert = await tab.evaluate(`(() => { const b = document.querySelector('.ws-cell[data-ws-session="ws04"] button[title="Insert into terminal without running it"]'); if (!b) return null; const r = b.getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; })()`);
+          const insert = await tab.evaluate(`(() => { const b = document.querySelector('.ws-cell[data-ws-session="ws04"] button[aria-label="Insert into terminal without running it"]'); if (!b) return null; const r = b.getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; })()`);
           if (insert) await tab.trustedClick(insert);
           await delay(200);
           snap = await snapshot();

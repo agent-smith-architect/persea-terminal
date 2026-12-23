@@ -92,13 +92,16 @@ export function saveComposerSessionOpen(
 /**
  * Formats a concise human-readable confirmation for Composer insert progress
  * and completion ("Inserting 1,111 chars…", "Inserted 1 file", etc.).
+ * enterPressed marks a completed insert that also pressed Enter; it says what
+ * was typed, not that the program accepted it.
  */
 export function formatComposerInsertSummary(
   verb: "Inserting" | "Inserted",
   textLength: number,
   fileCount: number,
+  enterPressed = false,
 ): string {
-  const ellipsis = verb === "Inserting" ? "\u2026" : "";
+  const suffix = verb === "Inserting" ? "\u2026" : enterPressed ? " \u00b7 Enter pressed" : "";
   const safeText = Math.max(0, Math.floor(textLength));
   const safeFiles = Math.max(0, Math.floor(fileCount));
   const charPart = safeText > 0
@@ -107,8 +110,8 @@ export function formatComposerInsertSummary(
   const filePart = safeFiles > 0
     ? `${safeFiles.toLocaleString()} ${safeFiles === 1 ? "file" : "files"}`
     : "";
-  if (charPart && filePart) return `${verb} ${charPart} \u00b7 ${filePart}${ellipsis}`;
-  if (filePart) return `${verb} ${filePart}${ellipsis}`;
-  if (charPart) return `${verb} ${charPart}${ellipsis}`;
-  return `${verb}${ellipsis}`;
+  if (charPart && filePart) return `${verb} ${charPart} \u00b7 ${filePart}${suffix}`;
+  if (filePart) return `${verb} ${filePart}${suffix}`;
+  if (charPart) return `${verb} ${charPart}${suffix}`;
+  return `${verb}${suffix}`;
 }

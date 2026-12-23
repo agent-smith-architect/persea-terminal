@@ -15,7 +15,7 @@ export function bindKeyboardPreservingActivation(
   button.addEventListener("mousedown", blockFocus);
   button.addEventListener("touchstart", blockFocus, { passive: false });
   button.addEventListener("pointerdown", (event) => {
-    if (!event.isTrusted || !isLive()) return;
+    if (!event.isTrusted || event.button !== 0 || !isLive()) return;
     event.preventDefault();
     keyboardFence.revoke();
     activate(event);

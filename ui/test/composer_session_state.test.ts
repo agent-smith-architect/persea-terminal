@@ -86,6 +86,19 @@ function memoryStorage() {
   equal(formatComposerInsertSummary("Inserted", 42, 1), "Inserted 42 chars \u00b7 1 file");
   assert(formatComposerInsertSummary("Inserted", 1111, 0).includes("chars"), "large count uses chars");
   assert(!formatComposerInsertSummary("Inserted", 0, 1).includes("char"), "file-only omits char count");
+
+  // Enter pressed with the Insert: said once it is written, never while it is
+  // still on its way, and absent unless asked for.
+  equal(formatComposerInsertSummary("Inserted", 42, 0, true), "Inserted 42 chars \u00b7 Enter pressed");
+  equal(formatComposerInsertSummary("Inserted", 1, 0, true), "Inserted 1 char \u00b7 Enter pressed");
+  equal(formatComposerInsertSummary("Inserted", 0, 2, true), "Inserted 2 files \u00b7 Enter pressed");
+  equal(formatComposerInsertSummary("Inserted", 42, 1, true), "Inserted 42 chars \u00b7 1 file \u00b7 Enter pressed");
+  equal(formatComposerInsertSummary("Inserted", 0, 0, true), "Inserted \u00b7 Enter pressed");
+  equal(formatComposerInsertSummary("Inserting", 42, 1, true), "Inserting 42 chars \u00b7 1 file\u2026");
+  for (const [text, files] of [[42, 0], [0, 2], [42, 1], [0, 0]] as const) {
+    equal(formatComposerInsertSummary("Inserted", text, files, false), formatComposerInsertSummary("Inserted", text, files));
+    equal(formatComposerInsertSummary("Inserting", text, files, true), formatComposerInsertSummary("Inserting", text, files));
+  }
 }
 
 console.log("composer_session_state unit tests PASS");
