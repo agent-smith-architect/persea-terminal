@@ -375,6 +375,11 @@ function composerAvailability(): { canInject: boolean; reason: string } {
   return { canInject: availability.canInject, reason: availability.reason };
 }
 
+// Whether the terminal has seen the program turn bracketed paste on.
+function bracketedPaste(): boolean {
+  return (mounted() as unknown as { terminal: { modes: { bracketedPasteMode: boolean } } }).terminal.modes.bracketedPasteMode;
+}
+
 // The composer's own delivery hook, called as its Insert would call it.
 function injectComposer(text: string): Record<string, unknown> {
   return { result: privates().injectComposerText(text, () => undefined), ...snapshot() };
@@ -419,6 +424,7 @@ declare global {
       paste(text: string): Record<string, unknown>;
       insertText(text: string): Record<string, unknown>;
       composerAvailability(): { canInject: boolean; reason: string };
+      bracketedPaste(): boolean;
       injectComposer(text: string): Record<string, unknown>;
       setTheme(theme: string): Record<string, unknown>;
       destroy(): Record<string, unknown>;
@@ -427,5 +433,5 @@ declare global {
   }
 }
 
-window.__typing_pause = { reset, admit, admitCommitOnly, grantMode, setPresented, beginVerticalResizeSeal, applyCommittedResize, admitWithBacklog, testLiveUnderClampedSetTimeout, sendInputResumeResult, clearTimeline, refuse, answer, rawResult, setPortResult, live, closeTransport, readmit, switchSession, paste, insertText, composerAvailability, injectComposer, setTheme, destroy, snapshot };
+window.__typing_pause = { reset, admit, admitCommitOnly, grantMode, setPresented, beginVerticalResizeSeal, applyCommittedResize, admitWithBacklog, testLiveUnderClampedSetTimeout, sendInputResumeResult, clearTimeline, refuse, answer, rawResult, setPortResult, live, closeTransport, readmit, switchSession, paste, insertText, composerAvailability, bracketedPaste, injectComposer, setTheme, destroy, snapshot };
 document.body.dataset.typingPauseReady = "true";

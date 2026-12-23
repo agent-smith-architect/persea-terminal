@@ -20,6 +20,7 @@ const PAUSED_UNCERTAIN_MESSAGE = "Typing paused — check that your last input a
 const PAUSED_REASON = "Typing is paused. Press Resume typing first.";
 // The passing-notice lifetime, read from the source so the check cannot drift.
 const REFUSAL_NOTICE_MS = Number(fs.readFileSync(path.join(UI, "src/unified_refusal_notice.ts"), "utf8").match(/REFUSAL_NOTICE_MS = ([\d_]+);/)[1].replaceAll("_", ""));
+const MAX_INPUT_BYTES = Number(fs.readFileSync(path.join(UI, "src/attachment_protocol.ts"), "utf8").match(/MAX_INPUT_BYTES = ([\d_]+);/)?.[1].replaceAll("_", ""));
 const SHAPES = Object.freeze([
   { name: "desktop-1100", width: 1100, height: 760, touch: false },
   { name: "phone-390", width: 390, height: 844, touch: true },
@@ -61,6 +62,7 @@ async function until(label, read, timeout = 5_000) {
 async function main() {
   assert(MODULE && path.isAbsolute(MODULE), "PERSEA_PLAYWRIGHT_MODULE must name the installed Playwright module");
   assert(REFUSAL_NOTICE_MS > 0, "could not read REFUSAL_NOTICE_MS");
+  assert(MAX_INPUT_BYTES > 0, "could not read MAX_INPUT_BYTES");
   const playwright = require(MODULE);
   assert(playwright[ENGINE], `Playwright has no ${ENGINE} engine`);
   fs.mkdirSync(EVIDENCE, { recursive: true });
@@ -338,8 +340,9 @@ async function main() {
     }
     evidence.inputResults = await inputResults(browser, origin);
     evidence.composerHistory = await composerHistory(browser, origin);
+    evidence.insertAndEnter = await insertAndEnter(browser, origin);
     fs.writeFileSync(path.join(EVIDENCE, "typing-pause.json"), JSON.stringify(evidence, null, 2));
-    console.log(`typing pause ${ENGINE}: PASS (${evidence.shapes.length} layouts; keys, paste, insert and composer dropped while paused; notice outlasts ${REFUSAL_NOTICE_MS} ms; Resume, re-pause, reconnect, switch, close, themes; input results: ${evidence.inputResults.join(", ")}; composer history: ${evidence.composerHistory.join(", ")})`);
+    console.log(`typing pause ${ENGINE}: PASS (${evidence.shapes.length} layouts; keys, paste, insert and composer dropped while paused; notice outlasts ${REFUSAL_NOTICE_MS} ms; Resume, re-pause, reconnect, switch, close, themes; input results: ${evidence.inputResults.join(", ")}; composer history: ${evidence.composerHistory.join(", ")}; Insert and Enter: ${evidence.insertAndEnter.join(", ")})`);
   } finally {
     await browser?.close();
     await new Promise((resolve) => server.close(resolve));
@@ -1483,6 +1486,348 @@ async function composerHistory(browser, origin) {
     await shortCtx.close();
   }
   checked.push("short-viewport compact mode");
+
+  return checked;
+}
+
+// Shift with Insert inserts and presses Enter, as one input frame; without
+// Shift nothing runs. Also the presses that must never act: key repeats that
+// reach the terminal after focus moved to it, and any but the primary button.
+async function insertAndEnter(browser, origin) {
+  const checked = [];
+  const context = await browser.newContext({ viewport: { width: 1100, height: 760 } });
+  const page = await context.newPage();
+  const errors = [];
+  page.on("pageerror", (error) => errors.push(String(error)));
+  page.on("console", (message) => { if (message.type() === "error") errors.push(message.text()); });
+  await page.goto(origin, { waitUntil: "load" });
+  await page.waitForFunction(() => document.body?.dataset.typingPauseReady === "true");
+  await page.evaluate(() => { localStorage.clear(); sessionStorage.clear(); });
+
+  const call = (name, ...args) => page.evaluate(([method, values]) => window.__typing_pause[method](...values), [name, args]);
+  const state = () => call("snapshot");
+  const keyboard = page.keyboard;
+  const composer = page.locator(".attachment-page__composer-textarea");
+  const button = page.locator(".attachment-page__composer-send");
+  const oneLine = page.locator(".attachment-page__composer-guard-actions button");
+  const REST = "Insert into terminal without running it";
+  const ENTER = "Insert into terminal and press Enter";
+  const pasted = (text) => `\x1b[200~${text}\x1b[201~`;
+  const entered = (text) => `${pasted(text)}\r`;
+
+  // A fresh session with this draft. Bracketed paste is on unless a case is
+  // about the multiline guard. The pointer starts away from Insert.
+  let serial = 0;
+  let before = 0;
+  const fresh = async (text, bracketed = true) => {
+    await page.mouse.move(5, 400);
+    serial += 1;
+    await call("reset", `insert-enter-${serial}`);
+    await call("admit");
+    if (bracketed) {
+      await call("live", "\x1b[?2004h");
+      await until("bracketed paste on", async () => (await call("bracketedPaste")) === true);
+    }
+    if (!(await composer.isVisible())) await page.locator(".persea-unified-composer-toggle").click();
+    await composer.waitFor({ state: "visible" });
+    await composer.fill(text);
+    before = (await state()).inputs.length;
+  };
+  const frames = async () => (await state()).inputs.slice(before);
+  // Frames are sent in the press's own task, so what a press sent is already
+  // there; the pause gives anything extra time to show up.
+  const expectFrames = async (label, expected) => {
+    await page.waitForTimeout(60);
+    const actual = await frames();
+    assert(JSON.stringify(actual) === JSON.stringify(expected),
+      `${label}: expected ${JSON.stringify(expected)}, got ${JSON.stringify(actual)}`);
+  };
+  const look = () => button.evaluate((node) => ({
+    text: node.textContent, label: node.getAttribute("aria-label"), title: node.title,
+    background: getComputedStyle(node).backgroundColor, color: getComputedStyle(node).color,
+  }));
+  const expectPreview = async (label, on) => {
+    const seen = await look();
+    assert(seen.text === (on ? "\u21b5" : "\u27a4") && seen.label === (on ? ENTER : REST),
+      `${label}: preview must be ${on ? "on" : "off"}: ${JSON.stringify(seen)}`);
+    return seen;
+  };
+
+  // 1. A plain Insert never presses Enter; Shift does, in the same frame.
+  await fresh("hello");
+  await button.click();
+  await expectFrames("plain click", [pasted("hello")]);
+  await call("answer");
+  let value = await state();
+  assert(value.toast.text === "\u2713 Inserted 5 chars", `plain receipt: ${JSON.stringify(value.toast)}`);
+  await fresh("hello");
+  await button.click({ modifiers: ["Shift"] });
+  await expectFrames("Shift+click", [entered("hello")]);
+  value = await state();
+  assert(value.composer.status === "Inserting 5 chars\u2026", `Enter claimed before the result: ${JSON.stringify(value.composer)}`);
+  await call("answer");
+  value = await state();
+  assert(!value.composer.open && value.toast.shown && value.toast.text === "\u2713 Inserted 5 chars \u00b7 Enter pressed",
+    `Shift+click receipt: ${JSON.stringify(value.toast)}`);
+  // One line, before the terminal has seen the program turn bracketed paste
+  // on: the paste is still bracketed, so Enter cannot be taken for its text.
+  await fresh("hello", false);
+  await button.click({ modifiers: ["Shift"] });
+  await expectFrames("Shift+click before the mode is known", [entered("hello")]);
+  checked.push("Shift+click");
+
+  // 2. Keyboard: from the draft, and on the focused button.
+  for (const [chord, expected] of [
+    ["Control+Enter", pasted("hello")], ["Meta+Enter", pasted("hello")],
+    ["Control+Shift+Enter", entered("hello")], ["Meta+Shift+Enter", entered("hello")],
+  ]) {
+    await fresh("hello");
+    await composer.press(chord);
+    await expectFrames(`${chord} in the draft`, [expected]);
+  }
+  await fresh("hello");
+  await composer.press("Shift+Enter");
+  assert((await composer.inputValue()) === "hello\n", "Shift+Enter in the draft must stay a line break");
+  await expectFrames("Shift+Enter in the draft", []);
+  for (const [chord, expected] of [
+    ["Enter", pasted("hello")], ["Space", pasted("hello")],
+    ["Shift+Enter", entered("hello")], ["Shift+Space", entered("hello")],
+  ]) {
+    await fresh("hello");
+    await button.press(chord);
+    await expectFrames(`${chord} on Insert`, [expected]);
+  }
+  checked.push("keyboard parity");
+
+  // 3. A held key acts once. Insert moves focus to the terminal while Enter is
+  // still down; its repeats must not run what was inserted, and the next real
+  // press must still work, as must holding Enter in the terminal itself.
+  const hold = async (modifiers = []) => {
+    for (const key of modifiers) await keyboard.down(key);
+    for (let index = 0; index < 6; index += 1) { await keyboard.down("Enter"); await page.waitForTimeout(20); }
+    await keyboard.up("Enter");
+    for (const key of modifiers) await keyboard.up(key);
+  };
+  for (const [label, target, modifiers, expected] of [
+    ["held Ctrl+Enter", composer, ["Control"], pasted("hello")],
+    ["held Ctrl+Shift+Enter", composer, ["Control", "Shift"], entered("hello")],
+    ["held Enter on Insert", button, [], pasted("hello")],
+    ["held Shift+Enter on Insert", button, ["Shift"], entered("hello")],
+  ]) {
+    await fresh("hello");
+    await target.focus();
+    await hold(modifiers);
+    await expectFrames(label, [expected]);
+    assert((await state()).activeIsTerminal, `${label}: the terminal must have focus`);
+    await keyboard.press("Enter");
+    await expectFrames(`${label}, then a new Enter`, [expected, "\r"]);
+  }
+  before = (await state()).inputs.length;
+  await hold();
+  await expectFrames("Enter held in the terminal", Array(6).fill("\r"));
+  // An Enter pressed in the terminal but released elsewhere is over: it does
+  // not make a later held Insert's repeats the terminal's own.
+  await fresh("hello");
+  await page.locator(".xterm-helper-textarea").focus();
+  await keyboard.down("Enter");
+  await composer.focus();
+  await keyboard.up("Enter");
+  await hold(["Control"]);
+  await expectFrames("Enter released outside the terminal, then held Ctrl+Enter", ["\r", pasted("hello")]);
+  // Resume typing hands focus over the same way.
+  await fresh("");
+  await page.locator(".xterm-helper-textarea").focus();
+  await keyboard.type("h");
+  await call("refuse", "input_paused");
+  before = (await state()).inputs.length;
+  await page.locator(".persea-unified-paused__resume").focus();
+  await hold();
+  await expectFrames("held Enter on Resume typing", []);
+  assert((await state()).activeIsTerminal, "Resume typing must focus the terminal");
+  checked.push("held keys act once");
+
+  // 4. Only the primary button inserts.
+  for (const other of ["right", "middle"]) {
+    await fresh("hello");
+    await button.click({ button: other });
+    await expectFrames(`${other} click`, []);
+    await button.click({ button: other, modifiers: ["Shift"] });
+    await expectFrames(`Shift+${other} click`, []);
+    assert((await state()).composer.draft === "hello", `${other} click changed the draft`);
+  }
+  await keyboard.press("Escape");
+  checked.push("primary button only");
+
+  // 5. The preview: Shift while Insert is pointed at or focused, nothing else.
+  await fresh("hello");
+  const rest = await expectPreview("at rest", false);
+  assert(rest.title.startsWith(REST) && rest.title.includes("Shift"), `resting tooltip must mention Shift: ${rest.title}`);
+  const box = await button.boundingBox();
+  await composer.focus();
+  await keyboard.down("Shift");
+  await expectPreview("Shift while typing", false);
+  await button.hover();
+  const shown = await expectPreview("Shift, then hover", true);
+  assert(shown.background !== rest.background, `the preview must change colour: ${JSON.stringify(shown)}`);
+  assert(JSON.stringify(await button.boundingBox()) === JSON.stringify(box), "the preview moved or resized Insert");
+  await page.mouse.move(5, 400);
+  await expectPreview("pointer left", false);
+  await button.hover();
+  await expectPreview("pointer back", true);
+  await keyboard.up("Shift");
+  await expectPreview("Shift released", false);
+  await keyboard.down("Shift");
+  await expectPreview("hover, then Shift", true);
+  for (const theme of ["default", "persea-midnight", "rose-pine", "rose-pine-dawn", "solarized-dark", "gruvbox-dark", "one-dark", "dracula", "catppuccin-mocha"]) {
+    await call("setTheme", theme);
+    const themed = await look();
+    const ratio = contrast(themed.color, themed.background);
+    assert(themed.background !== rest.background && ratio >= 4.5, `${theme} preview contrast ${ratio.toFixed(2)} < 4.5: ${JSON.stringify(themed)}`);
+  }
+  await call("setTheme", "default");
+  // Events that can swallow the keyup clear it, with Shift still down.
+  for (const [label, type, target] of [["window blur", "blur", "window"], ["tab hidden", "visibilitychange", "document"]]) {
+    await keyboard.up("Shift");
+    await keyboard.down("Shift");
+    await expectPreview(`before ${label}`, true);
+    await page.evaluate(([name, where]) => (where === "window" ? window : document).dispatchEvent(new Event(name)), [type, target]);
+    await expectPreview(label, false);
+  }
+  await keyboard.up("Shift");
+  await page.mouse.move(5, 400);
+  await button.focus();
+  await keyboard.down("Shift");
+  await expectPreview("Shift on focused Insert", true);
+  await composer.focus();
+  await expectPreview("focus left Insert", false);
+  await button.focus();
+  await expectPreview("focused with Shift already down", true);
+  await composer.fill("");
+  await button.hover({ force: true });
+  await expectPreview("nothing to insert", false);
+  await keyboard.up("Shift");
+  // A session switch under a held Shift lands on the other session's draft.
+  await fresh("first draft");
+  const first = `insert-enter-${serial}`;
+  await call("switchSession", "insert-enter-other");
+  if (!(await composer.isVisible())) await page.locator(".persea-unified-composer-toggle").click();
+  await composer.fill("other draft");
+  await button.hover();
+  await keyboard.down("Shift");
+  await expectPreview("before the switch", true);
+  await call("switchSession", first);
+  await until("first draft is back", async () => {
+    const snap = await state();
+    return snap.composer.draft === "first draft" && snap.composer.sendDisabled === false;
+  });
+  await expectPreview("after the switch", false);
+  await keyboard.up("Shift");
+  checked.push("Shift preview & 9-theme contrast");
+
+  // 6. The multiline guard is confirmed as before, and only the confirming
+  // press decides about Enter.
+  await fresh("a\nb", false);
+  await button.click({ modifiers: ["Shift"] });
+  await expectFrames("Shift+click arms the guard", []);
+  assert((await button.textContent()) === "Insert anyway", "Shift+click must arm the guard");
+  await button.click({ modifiers: ["Shift"] });
+  await expectFrames("Shift+click again at once", []);
+  await page.waitForTimeout(450);
+  await button.click({ modifiers: ["Shift"] });
+  await expectFrames("Shift+click on Insert anyway", [entered("a\rb")]);
+  await fresh("a\nb", false);
+  await button.click({ modifiers: ["Shift"] });
+  await page.waitForTimeout(450);
+  await button.click();
+  await expectFrames("armed with Shift, confirmed without", [pasted("a\rb")]);
+  // Real key repeats, held past the confirm delay, never confirm it.
+  for (const modifiers of [["Control"], ["Control", "Shift"]]) {
+    await fresh("a\nb", false);
+    await composer.focus();
+    for (const key of modifiers) await keyboard.down(key);
+    for (let index = 0; index < 12; index += 1) { await keyboard.down("Enter"); await page.waitForTimeout(50); }
+    await keyboard.up("Enter");
+    for (const key of modifiers) await keyboard.up(key);
+    await expectFrames(`${modifiers.join("+")}+Enter held on the guard`, []);
+  }
+  await fresh("a\n  b", false);
+  await button.click();
+  await oneLine.click({ modifiers: ["Shift"] });
+  await expectFrames("Shift+click on Insert as one line", [entered("a b")]);
+  checked.push("multiline guard");
+
+  // 7. Shift never sends a bare Enter: spaces alone are refused and kept.
+  await fresh("   ");
+  await button.click({ modifiers: ["Shift"] });
+  await composer.press("Control+Shift+Enter");
+  await expectFrames("spaces only", []);
+  value = await state();
+  assert(value.composer.draft === "   " && value.composer.status.includes("only spaces"), `spaces only: ${JSON.stringify(value.composer)}`);
+  await fresh("");
+  await composer.press("Control+Shift+Enter");
+  await expectFrames("empty draft", []);
+  checked.push("no bare Enter");
+
+  // The paste markers and Enter count towards the one-frame limit, so a draft
+  // that would lose its Enter is refused whole.
+  const longest = MAX_INPUT_BYTES - 13;
+  await fresh("x".repeat(longest + 1), false);
+  await button.click({ modifiers: ["Shift"] });
+  value = await state();
+  assert(value.inputs.length === before && value.composer.draft.length === longest + 1 && value.composer.status.includes("Too long"),
+    `one byte too long: ${JSON.stringify({ sent: value.inputs.length - before, draft: value.composer.draft.length, status: value.composer.status })}`);
+  await composer.fill("x".repeat(longest));
+  await button.click({ modifiers: ["Shift"] });
+  const [whole, ...extra] = await frames();
+  assert(whole?.length === MAX_INPUT_BYTES && whole.endsWith("x\x1b[201~\r") && extra.length === 0,
+    `longest draft with Enter: ${JSON.stringify({ length: whole?.length, tail: whole?.slice(-12), extra: extra.length })}`);
+  checked.push("one-frame limit");
+
+  // 8. When it does not arrive: not accepted or refused, the draft is back and
+  // Enter was not pressed. A dropped connection cannot tell, so the text goes
+  // to Restore and the notice says it may have run.
+  await fresh("hello");
+  await call("setPortResult", "SATURATED");
+  await button.click({ modifiers: ["Shift"] });
+  await expectFrames("connection not ready", []);
+  assert((await state()).composer.draft === "hello", "a send that was not accepted must keep the draft");
+  await call("setPortResult", "ACCEPTED");
+  await fresh("hello");
+  await button.click({ modifiers: ["Shift"] });
+  value = await call("refuse", "input_refused");
+  assert(value.composer.draft === "hello" && value.composer.status.includes("Your text is back"), `refused: ${JSON.stringify(value.composer)}`);
+  await expectFrames("refused", [entered("hello")]);
+  for (const [modifiers, mayHaveRun] of [[["Shift"], true], [[], false]]) {
+    await fresh("hello");
+    await button.click({ modifiers });
+    value = await call("closeTransport", "transport_error");
+    assert(value.composer.draft === "" && value.composer.restoreShown
+      && value.composer.status.includes("Check before inserting again") === mayHaveRun
+      && value.composer.status.includes("may already have run") === mayHaveRun,
+      `dropped connection, Shift ${mayHaveRun}: ${JSON.stringify(value.composer)}`);
+  }
+  await page.locator(".attachment-page__composer-restore").click();
+  assert((await state()).composer.draft === "hello", "Restore lost the unconfirmed text");
+  checked.push("refused and dropped Inserts");
+
+  assert(errors.length === 0, `Insert and Enter errors: ${JSON.stringify(errors)}`);
+  await context.close();
+
+  // 9. A tap is a primary press, and never presses Enter.
+  const phone = await browser.newContext({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true, deviceScaleFactor: 2 });
+  const phonePage = await phone.newPage();
+  await phonePage.goto(origin, { waitUntil: "load" });
+  await phonePage.waitForFunction(() => document.body?.dataset.typingPauseReady === "true");
+  await phonePage.evaluate(async () => { window.__typing_pause.reset("insert-enter-phone"); await window.__typing_pause.admit(); });
+  await phonePage.locator(".persea-unified-composer-toggle").tap();
+  await phonePage.locator(".attachment-page__composer-textarea").fill("hello");
+  const tapBefore = await phonePage.evaluate(() => window.__typing_pause.snapshot().inputs.length);
+  await phonePage.locator(".attachment-page__composer-send").tap();
+  await phonePage.waitForTimeout(60);
+  const tapped = await phonePage.evaluate((from) => window.__typing_pause.snapshot().inputs.slice(from), tapBefore);
+  assert(JSON.stringify(tapped) === JSON.stringify(["hello"]), `tap on Insert: ${JSON.stringify(tapped)}`);
+  await phone.close();
+  checked.push("touch");
 
   return checked;
 }

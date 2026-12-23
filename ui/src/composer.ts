@@ -111,7 +111,9 @@ export type ComposerOptions = Readonly<{
   symbolicChrome?: boolean;
   interactionGeneration(): number;
   availability(): ComposerAvailability;
-  inject(text: string, event: Event, onDelivery: (delivery: InputDelivery) => void): ComposerInjectionResult;
+  // pressEnter ends the same input frame with Enter, so the terminal gets the
+  // whole text and then Enter, or no Enter at all.
+  inject(text: string, event: Event, onDelivery: (delivery: InputDelivery) => void, pressEnter: boolean): ComposerInjectionResult;
   refocusTerminal(): void;
   insetBudget(): number;
   commitOverlayInset(inset: number, stillCurrent: () => boolean): Promise<boolean>;
@@ -139,6 +141,16 @@ type StoredDraft = Readonly<{
 }>;
 
 const COMPOSER_GUARD_CONFIRM_DELAY_MS = 400;
+const INSERT_LABEL = "Insert into terminal without running it";
+const INSERT_ENTER_LABEL = "Insert into terminal and press Enter";
+const SHIFT_HINT = "Hold Shift to also press Enter";
+const SHIFT_HINT_BUTTON_EVENTS = Object.freeze(["pointerenter", "pointermove", "pointerleave", "focus"]);
+
+// Read from the press itself, never from the preview's state: a missed keyup
+// can leave the preview wrong for a moment but can never press Enter.
+function asksForEnter(event: Event): boolean {
+  return (event as MouseEvent | KeyboardEvent).shiftKey === true;
+}
 
 /**
  * Shared multiline paste guard predicate used by both Composer and direct
@@ -296,6 +308,9 @@ export class Composer {
   private guardArmedAt = 0;
   private sendButtonHeldKey: string | undefined;
   private sendButtonArmedWhileHeld = false;
+  // Display only (see onShiftHint); what an Insert does is read from its event.
+  private shiftDown = false;
+  private enterPreview = false;
   private restores = 0;
   private storageWrites = 0;
   private storageFailures = 0;
@@ -304,7 +319,7 @@ export class Composer {
   // While it waits, Insert and Restore are held back, so the same text cannot
   // go twice; a rescope abandons it. The notice says what happened to an
   // Insert that did not, or may not, have reached the terminal.
-  private pendingInsert: Readonly<{ text: string; images: number; scope: string; stashedDraft: string }> | undefined;
+  private pendingInsert: Readonly<{ text: string; images: number; scope: string; stashedDraft: string; enter: boolean }> | undefined;
   private delivery: "pending" | "written" | "failed" = "written";
   private deliveryNotice = "";
   private lastRestoreDroppedImages = false;
@@ -557,6 +572,7 @@ export class Composer {
       this.onInsertOneLine,
       refocusOnlyAfterSent,
     );
+    this.joinButton.title = `${this.joinButton.title}. ${SHIFT_HINT}`;
     this.guardActions.append(this.joinButton);
     const guardActions = this.guardActions;
 
@@ -580,11 +596,15 @@ export class Composer {
     this.restoreButton.classList.add("attachment-page__composer-restore");
     this.clearButton = this.button("Clear", "Clear composer draft", this.onClear, () => this.restoreTextareaFocus());
     this.clearButton.classList.add("attachment-page__composer-clear");
-    this.sendButton = this.button(this.symbolic ? "\u27a4" : "Insert \u25b8", "Insert into terminal without running it", this.onSend, refocusOnlyAfterSent);
+    this.sendButton = this.button(this.symbolic ? "\u27a4" : "Insert \u25b8", INSERT_LABEL, this.onSend, refocusOnlyAfterSent);
     this.sendButton.classList.add("attachment-page__composer-send");
     this.sendButton.addEventListener("keydown", this.onSendButtonKeydown, true);
     this.sendButton.addEventListener("keyup", this.onSendButtonKeyup, true);
     this.sendButton.addEventListener("blur", this.onSendButtonBlur);
+    for (const type of SHIFT_HINT_BUTTON_EVENTS) this.sendButton.addEventListener(type, this.onShiftHint);
+    window.addEventListener("keydown", this.onShiftHint, true);
+    window.addEventListener("keyup", this.onShiftHint, true);
+    window.addEventListener("blur", this.releaseShiftHint);
     {
       this.chipStrip = document.createElement("ul");
       this.chipStrip.className = "attachment-page__composer-chips";
@@ -740,6 +760,7 @@ export class Composer {
   ): void {
     if (this.destroyed) return;
     this.settleDrag();
+    this.shiftDown = false;
     const prevScope = this.currentScope;
     if (prevScope !== undefined) {
       const keepPrevOpen = this.openState && !(this.contentState === "sent" && !this.hasInsertableContent());
@@ -1083,6 +1104,10 @@ export class Composer {
     this.sendButton.removeEventListener("keydown", this.onSendButtonKeydown, true);
     this.sendButton.removeEventListener("keyup", this.onSendButtonKeyup, true);
     this.sendButton.removeEventListener("blur", this.onSendButtonBlur);
+    for (const type of SHIFT_HINT_BUTTON_EVENTS) this.sendButton.removeEventListener(type, this.onShiftHint);
+    window.removeEventListener("keydown", this.onShiftHint, true);
+    window.removeEventListener("keyup", this.onShiftHint, true);
+    window.removeEventListener("blur", this.releaseShiftHint);
     this.fileInput?.removeEventListener("change", this.onFileInputChange);
     for (const cleanup of this.historyActivationCleanups.splice(0)) cleanup();
     for (const cleanup of this.renderedActivationCleanups.splice(0)) cleanup();
@@ -1259,6 +1284,11 @@ export class Composer {
       return;
     }
     const payload = flattenLines ? normalized.replace(/\s*\n\s*/g, " ").trim() : normalized;
+    const pressEnter = asksForEnter(event);
+    if (pressEnter && payload.trim().length === 0) {
+      this.render("The draft is only spaces \u2014 nothing to run.");
+      return;
+    }
     if (payload.length === 0) {
       this.contentState = "empty";
       this.render();
@@ -1266,11 +1296,10 @@ export class Composer {
     }
     if (!flattenLines && needsMultilinePasteGuard(payload, availability.bracketedPasteMode)) {
       if (this.contentState === "guard") {
-        // Second press confirms — ignore auto-repeat, a key still held from
-        // arming on the focused Insert button, or any press within 400 ms so
-        // holding Ctrl+Enter or Enter on the button can never skip the guard.
-        if ((event instanceof KeyboardEvent && event.repeat)
-          || this.sendButtonArmedWhileHeld
+        // Second press confirms — ignore a key still held from arming on the
+        // focused Insert button, or any press within 400 ms (a held Ctrl+Enter
+        // never gets here: onTextareaKeydown drops its repeats).
+        if (this.sendButtonArmedWhileHeld
           || (now - this.guardArmedAt) < COMPOSER_GUARD_CONFIRM_DELAY_MS) {
           return;
         }
@@ -1294,12 +1323,13 @@ export class Composer {
       images: stagedCount(this.attachments),
       scope: this.currentScope ?? "",
       stashedDraft: this.replacedDraftUndo,
+      enter: pressEnter,
     });
     this.pendingInsert = pending;
     this.deliveryNotice = "";
     this.setHistoryOpen(false);
     this.resetHistoryBrowse();
-    const result = this.options.inject(payload, event, (delivery) => this.delivered(pending, delivery));
+    const result = this.options.inject(payload, event, (delivery) => this.delivered(pending, delivery), pressEnter);
     if (result !== "SENT") {
       this.pendingInsert = undefined;
       this.contentState = "blocked";
@@ -1340,7 +1370,7 @@ export class Composer {
   // Once confirmed written and untouched, the composer closes immediately to
   // reclaim terminal height and confirms via an out-of-flow receipt toast.
   private delivered(
-    pending: Readonly<{ text: string; images: number; scope: string; stashedDraft: string }>,
+    pending: Readonly<{ text: string; images: number; scope: string; stashedDraft: string; enter: boolean }>,
     delivery: InputDelivery,
   ): void {
     if (this.destroyed || this.pendingInsert !== pending) return;
@@ -1361,7 +1391,7 @@ export class Composer {
           this.mutatingHistory = false;
         }
       }
-      const summary = formatComposerInsertSummary("Inserted", this.lastSentTextLength, this.lastSentImages);
+      const summary = formatComposerInsertSummary("Inserted", this.lastSentTextLength, this.lastSentImages, pending.enter);
       const untouched = this.contentState === "sent"
         && this.text().length === 0
         && this.attachments.length === 0
@@ -1399,7 +1429,9 @@ export class Composer {
         ? "Not inserted \u2014 nothing reached the terminal. Restore brings the text back."
         : delivery === "partial"
           ? "Only part of this Insert reached the terminal \u2014 check it before inserting again. Restore brings the text back."
-          : "The connection dropped before the terminal confirmed this Insert \u2014 check it before inserting again. Restore brings the text back.";
+          : pending.enter
+            ? "The connection dropped before the terminal confirmed this Insert \u2014 it may already have run. Check before inserting again. Restore brings the text back."
+            : "The connection dropped before the terminal confirmed this Insert \u2014 check it before inserting again. Restore brings the text back.";
     }
     if (!this.openState) this.setOpen(true);
     this.render();
@@ -1469,12 +1501,10 @@ export class Composer {
     const hasClearable = text.length > 0 || this.attachments.length > 0;
     this.clearButton.hidden = !hasClearable || this.pendingInsert !== undefined;
     this.clearButton.disabled = !hasClearable || this.pendingInsert !== undefined;
-    this.sendButton.textContent = inGuard ? "Insert anyway" : (this.symbolic ? "\u27a4" : "Insert \u25b8");
-    const sendLabel = inGuard ? "Insert the multiline draft anyway" : "Insert into terminal without running it";
-    this.sendButton.setAttribute("aria-label", sendLabel);
-    this.sendButton.title = sendLabel;
     this.sendButton.disabled = !hasContent || !availability.canInject || uploadHint !== "" || this.pendingInsert !== undefined;
     this.sendButton.setAttribute("aria-disabled", this.sendButton.disabled ? "true" : "false");
+    this.enterPreview = this.wantsEnterPreview();
+    this.renderSendLabel();
     if (this.sendButton.disabled || inGuard) this.sendButton.setAttribute("aria-describedby", this.status.id);
     else this.sendButton.removeAttribute("aria-describedby");
     this.renderAttachments();
@@ -1483,6 +1513,20 @@ export class Composer {
       this.options.onDraftPresenceChange?.(hasContent);
     }
     this.scheduleAutoGrow();
+  }
+
+  private renderSendLabel(): void {
+    const inGuard = this.contentState === "guard";
+    const enter = this.enterPreview;
+    this.panel.dataset.enterPreview = String(enter);
+    // The guard label keeps its text: a wider one would move the button.
+    this.sendButton.textContent = inGuard ? "Insert anyway"
+      : this.symbolic ? (enter ? "\u21b5" : "\u27a4") : (enter ? "Insert \u21b5" : "Insert \u25b8");
+    const label = inGuard
+      ? (enter ? "Insert the multiline draft anyway and press Enter" : "Insert the multiline draft anyway")
+      : (enter ? INSERT_ENTER_LABEL : INSERT_LABEL);
+    this.sendButton.setAttribute("aria-label", label);
+    this.sendButton.title = enter ? label : `${label}. ${SHIFT_HINT}`;
   }
 
   // Chip strip re-render, bounded by the 8-attachment cap. Height changes
@@ -1949,7 +1993,33 @@ export class Composer {
   private readonly onSendButtonBlur: EventListener = () => {
     this.sendButtonHeldKey = undefined;
     this.sendButtonArmedWhileHeld = false;
+    this.syncEnterPreview();
   };
+  // Shows what Shift will do, only while Insert is pointed at or focused: Shift
+  // is also held for every capital letter typed into the draft.
+  private readonly onShiftHint = (event: Event): void => {
+    if (event instanceof KeyboardEvent) {
+      this.shiftDown = event.key === "Shift" ? event.type === "keydown" : event.shiftKey;
+    } else if (event instanceof PointerEvent) {
+      this.shiftDown = event.shiftKey;
+    }
+    this.syncEnterPreview(event.type === "pointerleave");
+  };
+  // Leaving the window, tab or session can swallow the keyup.
+  private readonly releaseShiftHint = (): void => {
+    this.shiftDown = false;
+    this.syncEnterPreview();
+  };
+  private wantsEnterPreview(pointerLeft = false): boolean {
+    return this.shiftDown && this.openState && !this.sendButton.disabled
+      && this.sendButton.matches(pointerLeft ? ":focus" : ":hover, :focus");
+  }
+  private syncEnterPreview(pointerLeft = false): void {
+    const enter = this.wantsEnterPreview(pointerLeft);
+    if (this.destroyed || this.enterPreview === enter) return;
+    this.enterPreview = enter;
+    this.renderSendLabel();
+  }
   private readonly onSend: EventListener = (event) => {
     // Only refocus the terminal on non-keyboard clicks after actual delivery
     // (when triggered by keyboard Enter on the button, do NOT move focus while
@@ -1987,7 +2057,8 @@ export class Composer {
       this.closeFromTrustedEvent(event);
     } else if (event.key === "Enter" && (event.ctrlKey || event.metaKey)) {
       event.preventDefault();
-      this.send(event, true);
+      // A held chord acts once.
+      if (!event.repeat) this.send(event, true);
     } else if (
       (event.key === "ArrowUp" || event.key === "ArrowDown")
       && !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey
@@ -2635,6 +2706,7 @@ export class Composer {
     this.render();
   };
   private readonly onVisibilityChange = (): void => {
+    this.releaseShiftHint();
     if (document.visibilityState === "hidden") {
       this.endTextareaGestures();
       this.flushStoredDraft();

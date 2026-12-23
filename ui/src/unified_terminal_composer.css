@@ -401,6 +401,10 @@
   padding-inline: .6rem;
   border-color: #e5a93c;
 }
+.persea-unified-composer-dock .attachment-page__composer[data-enter-preview="true"] .attachment-page__composer-send:not(:disabled) {
+  border-color: #5cc489;
+  background: #1c5f3a;
+}
 .persea-unified-composer-dock .attachment-page__composer .attachment-page__composer-send:disabled {
   border-color: color-mix(in srgb, var(--persea-chrome-fg, #f3f4f6) 20%, var(--persea-chrome-bg, #1b1e25));
   background: var(--persea-chrome-bg, #1b1e25);
