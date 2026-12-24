@@ -1856,6 +1856,241 @@ async function runStatVerifierTests(): Promise<void> {
       assertEqual(retryCalls, 2, "must retry cleanly after 30s backoff");
       resetRealmHomeDirCache();
     }
+
+    // 17. Quoted path words, `grep -n` output and rows cut at a TUI's wrap column.
+    {
+      type Expected = Readonly<{ path: string; line?: number; endLine?: number; relative?: true }>;
+      const sourcesFor = (rows: readonly MockRowSpec[], cols: number) => [
+        ["buffer", bufferLineSource(makeMockBuffer(cols, rows), cols)],
+        ["frozen", frozenLineSource(makeFrozenFromSpecs(cols, rows))],
+      ] as const;
+      /** Asserts that `visible` resolves to `expected` on every one of its cells, and nowhere beyond them. */
+      const assertWord = (text: string, visible: string, expected: Expected): void => {
+        const cols = text.length + 2;
+        const start = text.indexOf(visible);
+        for (const [name, source] of sourcesFor([asciiRow(text, cols)], cols)) {
+          for (let col = start; col < start + visible.length; col += 1) {
+            const hit = resolveLinkAt(source, 0, col, homeAndRelOpts);
+            assertDeepEqual(
+              { path: hit?.file?.path, line: hit?.file?.line, endLine: hit?.file?.endLine, relative: hit?.relative },
+              { path: expected.path, line: expected.line, endLine: expected.endLine, relative: expected.relative },
+              `${name} ${JSON.stringify(text)} col ${col}: got ${hit?.raw}`,
+            );
+            assertEqual(hit!.copyText, expected.path, `${text}: copies the unquoted path`);
+            assertDeepEqual(hit!.segments, [{ row: 0, startCol: start, endCol: start + visible.length }], `${text}: one highlight over the whole word`);
+          }
+          for (const col of [start - 1, start + visible.length]) {
+            if (col < 0) continue;
+            assertEqual(resolveLinkAt(source, 0, col, homeAndRelOpts)?.file?.path === expected.path, false, `${text}: link must end at the word`);
+          }
+        }
+      };
+      const linksIn = (rows: readonly string[], cols: number): string[] => {
+        const source = bufferLineSource(makeMockBuffer(cols, rows.map((row) => asciiRow(row, cols))), cols);
+        const found = new Set<string>();
+        rows.forEach((row, r) => {
+          for (let col = 0; col < row.length; col += 1) {
+            const hit = resolveLinkAt(source, r, col, homeAndRelOpts);
+            if (hit) found.add(hit.raw);
+          }
+        });
+        return [...found];
+      };
+
+      // 17a. A shell joins quoted and unquoted pieces into one word; so does the link.
+      const words: ReadonlyArray<readonly [string, string, Expected]> = [
+        ["grep -rn \"ucount\" '/srv/proj/app'/src/pkg --include=*.py", "'/srv/proj/app'/src/pkg", { path: "/srv/proj/app/src/pkg" }],
+        ["grep -n \"^#\" '/srv/proj/app/.private/run_v9'/README.md; ls", "'/srv/proj/app/.private/run_v9'/README.md", { path: "/srv/proj/app/.private/run_v9/README.md" }],
+        ["'/srv/proj/app/run_v10'/script.py | cut -c1-200; ls", "'/srv/proj/app/run_v10'/script.py", { path: "/srv/proj/app/run_v10/script.py" }],
+        ["(cd '/srv/proj/app'/.private; ls)", "'/srv/proj/app'/.private", { path: "/srv/proj/app/.private" }],
+        ["'/srv/proj/app'/src/file.py:243", "'/srv/proj/app'/src/file.py:243", { path: "/srv/proj/app/src/file.py", line: 243 }],
+        ["'/srv/proj/app'/src/file.py:243:  code", "'/srv/proj/app'/src/file.py:243", { path: "/srv/proj/app/src/file.py", line: 243 }],
+        ["see '/srv/proj/app'/file.py#L10-L20.", "'/srv/proj/app'/file.py#L10-L20", { path: "/srv/proj/app/file.py", line: 10, endLine: 20 }],
+        ["cat \"/srv/proj/app\"/src/file.py", "\"/srv/proj/app\"/src/file.py", { path: "/srv/proj/app/src/file.py" }],
+        ["cat /srv/proj/'sub dir'/file.py", "/srv/proj/'sub dir'/file.py", { path: "/srv/proj/sub dir/file.py" }],
+        ["cat '/srv/dir with space'/sub/file.py ok", "'/srv/dir with space'/sub/file.py", { path: "/srv/dir with space/sub/file.py" }],
+        ["cat '/a/b'\"/c/d.py\" ok", "'/a/b'\"/c/d.py\"", { path: "/a/b/c/d.py" }],
+        ["cat '/srv/web'/app/'(auth)'/page.tsx", "'/srv/web'/app/'(auth)'/page.tsx", { path: "/srv/web/app/(auth)/page.tsx" }],
+        ["cat ~/'sub dir'/file.py", "~/'sub dir'/file.py", { path: "/home/demo/sub dir/file.py", relative: true }],
+        ["cat ~/dir/'sub'/file.py", "~/dir/'sub'/file.py", { path: "/home/demo/dir/sub/file.py", relative: true }],
+        ["cat 'src'/pkg/module.py:10", "'src'/pkg/module.py:10", { path: "/srv/repo/src/pkg/module.py", line: 10, relative: true }],
+        ["bash -lc \"cat '/srv/proj/app'/src/x.py; ls\"", "'/srv/proj/app'/src/x.py", { path: "/srv/proj/app/src/x.py" }],
+        ["cat '/srv/proj/app'/a.py|head", "'/srv/proj/app'/a.py", { path: "/srv/proj/app/a.py" }],
+        ["Did you read '/srv/proj/app'/a.py?", "'/srv/proj/app'/a.py", { path: "/srv/proj/app/a.py" }],
+      ];
+      for (const [text, visible, expected] of words) assertWord(text, visible, expected);
+
+      // 17b. Everything else keeps its own links, or none: exact link set per line.
+      const lines: ReadonlyArray<readonly [string, readonly string[]]> = [
+        ["ls '/srv/a/b', '/srv/c/d'", ["/srv/a/b", "/srv/c/d"]],
+        ["[\"/srv/a/b.py\",\"/srv/c/d.py\"]", ["/srv/a/b.py", "/srv/c/d.py"]],
+        ["don't use '/srv/a/b' isn't it's '/srv/c/d'", ["/srv/a/b", "/srv/c/d"]],
+        ["'/srv/a/b's owner and '/srv/c/d'.", ["/srv/a/b", "/srv/c/d"]],
+        ["-I'/usr/local/include' f\"/srv/app/x.py missing\"", ["/usr/local/include", "/srv/app/x.py"]],
+        ["'hello'/world", []],
+        ["grep 'foo'/bar", []],
+        ["'hello there'/world/x.py", []],
+        ["cat \"$HOME\"/src/app/x.py \"$(pwd)\"/src/app/x.py", []],
+        ["'~'/sub/x.py \"~\"/sub/x.py '~/dir'/file.py ~'/dir'/x.py", []],
+        ["'/srv/proj/app\u2026)", []],
+        ["'/srv/proj/app'/src/p\u2026)", []],
+        ["'/srv/proj/app'/../etc/passwd", []],
+        ["'/srv/proj/app'//etc/passwd", []],
+        ["'/srv/proj/app'/*.log '/srv/proj/app'/$f/x '/srv/proj/app'/{a,b}", []],
+        ["'/srv/proj/app'/my\\ dir", []],
+        ["'/srv/proj/app'/\u2502", ["/srv/proj/app"]],
+        ["user@host:'/srv/proj'/app/x.py", []],
+        ["'some sentence about /a/b'", ["/a/b"]],
+        ["'some sentence about /a/b'/c/d", ["/a/b"]],
+        ["'/usr/bin/env python'", ["/usr/bin/env"]],
+        ["'/srv/run.sh now' '/srv/app was moved to x.py'", ["/srv/run.sh", "/srv/app", "/srv/repo/x.py"]],
+        ["'/srv/run.sh input.csv'", ["/srv/run.sh", "/srv/repo/input.csv"]],
+        ["'/srv/my docs/plan.md'", ["/srv/my docs/plan.md"]],
+        ["\"https://example.com/a\"/b/c/d.py", ["https://example.com/a"]],
+        ["cp /srv/a/b.py '/srv/c'/", ["/srv/a/b.py", "/srv/c"]],
+      ];
+      for (const [text, expected] of lines) assertDeepEqual(linksIn([text], text.length + 2), expected, `${text}: got ${JSON.stringify(linksIn([text], text.length + 2))}`);
+      const quotedNote = "say 'see /a/b'";
+      assertDeepEqual(
+        linksIn([quotedNote, "'/srv/proj/app'/x.py"], quotedNote.length + 10).concat(linksIn([quotedNote, "'/srv/q'/x"], quotedNote.length)),
+        ["/a/b", "/srv/proj/app/x.py", "/a/b", "/srv/q/x"],
+        "a closing quote must not open a word on the next row, even at the right edge",
+      );
+
+      // 17c. `grep -n` rows: matched text glued to the anchor, URLs after it, and `grep -C` context rows.
+      for (const glued of ["def foo():", "[\"Start\"]", "0", "/bar", "# comment", "'x'", "(a)", "https://example.com/a", "   code"]) {
+        for (const file of ["/srv/proj/app/module.py", "src/pkg/module.py"]) {
+          const path = file.startsWith("/") ? file : `/srv/repo/${file}`;
+          assertWord(`     ${file}:243:${glued}`, `${file}:243`, { path, line: 243, ...(file.startsWith("/") ? {} : { relative: true as const }) });
+        }
+      }
+      assertWord("     /srv/proj/app/module.py:243:12:foo", "/srv/proj/app/module.py:243:12", { path: "/srv/proj/app/module.py", line: 243 });
+      assertWord("     /srv/proj/app/module.py-244-    code", "/srv/proj/app/module.py-244", { path: "/srv/proj/app/module.py", line: 244 });
+
+      // 17d. The layout Claude Code draws, at every pane width: a tool call wraps at the pane
+      //      width with a 6-column indent, output 5 columns short of it with a 5-column indent.
+      //      Words longer than the row are cut; shorter ones move to the next row whole.
+      const wrapWords = (text: string, width: number): number[][] => {
+        const rows: number[][] = [[]];
+        let at = 0;
+        text.split(" ").forEach((word, index) => {
+          let row = rows.at(-1)!;
+          if (index > 0) {
+            if (row.length >= width) rows.push(row = []);
+            row.push(at - 1);
+          }
+          const cutHere = 1 + Math.floor((word.length - (width - row.length) - 1) / width);
+          if (word.length > width ? Math.floor((word.length - 1) / width) < cutHere : row.length > 0 && word.length > 0 && row.length + word.length > width) {
+            rows.push(row = []);
+          }
+          for (let i = 0; i < word.length; i += 1) {
+            if (row.length >= width) rows.push(row = []);
+            row.push(at + i);
+          }
+          at += word.length + 1;
+        });
+        return rows;
+      };
+      const layouts: ReadonlyArray<readonly ["call" | "output", string, string, Expected]> = [
+        ["call", "(grep -rn \"ucount\" '/srv/proj/app'/src/pkg --include=*.py | head; ls)", "'/srv/proj/app'/src/pkg", { path: "/srv/proj/app/src/pkg" }],
+        ["call", "(grep -n x '/srv/proj/app/.private/research/run_v9'/README.md; ls)", "'/srv/proj/app/.private/research/run_v9'/README.md", { path: "/srv/proj/app/.private/research/run_v9/README.md" }],
+        ["call", "(cat /srv/proj/app/'sub dir'/deeper/notes.md)", "/srv/proj/app/'sub dir'/deeper/notes.md", { path: "/srv/proj/app/sub dir/deeper/notes.md" }],
+        ["call", "(ls /srv/proj/app/src/pkg/deeper/tree --all)", "/srv/proj/app/src/pkg/deeper/tree", { path: "/srv/proj/app/src/pkg/deeper/tree" }],
+        ["output", "/srv/proj/app/src/pkg/module.py:243:            [\"Start\", \"ucount\"],", "/srv/proj/app/src/pkg/module.py:243", { path: "/srv/proj/app/src/pkg/module.py", line: 243 }],
+        ["output", "/srv/proj/app/src/pkg/module.py:1328:    #     col_count = 1", "/srv/proj/app/src/pkg/module.py:1328", { path: "/srv/proj/app/src/pkg/module.py", line: 1328 }],
+        ["output", "/srv/proj/app/src/pkg/module.py:243:def foo(a):", "/srv/proj/app/src/pkg/module.py:243", { path: "/srv/proj/app/src/pkg/module.py", line: 243 }],
+        ["output", "src/pkg/deeper/nested/module.py:243:   code", "src/pkg/deeper/nested/module.py:243", { path: "/srv/repo/src/pkg/deeper/nested/module.py", line: 243, relative: true }],
+        ["output", "/srv/proj/app/docs/guide/index.md", "/srv/proj/app/docs/guide/index.md", { path: "/srv/proj/app/docs/guide/index.md" }],
+      ];
+      for (let cols = 30; cols <= 124; cols += 1) {
+        for (const [kind, text, visible, expected] of layouts) {
+          const indent = kind === "call" ? 6 : 5;
+          const wrapped = wrapWords(text, kind === "call" ? cols - 6 : cols - 10);
+          // The same row twice, as consecutive matches print it: neither may swallow the other.
+          const drawn = [...wrapped, ...wrapped].map((row) => `${" ".repeat(indent)}${row.map((offset) => text[offset]).join("")}`);
+          const extracted = drawn.map((row) => {
+            const columns = Array.from({ length: cols }, (_, col) => col);
+            return { text: row.padEnd(cols), charStartCol: columns, charEndCol: columns.map((col) => col + 1) };
+          });
+          const source = { rowCount: drawn.length, cols, isWrapped: () => false, extractRow: (r: number) => extracted[r] };
+          const from = text.indexOf(visible);
+          drawn.forEach((_, r) => wrapped[r % wrapped.length]!.forEach((offset, x) => {
+            if (offset < from || offset >= from + visible.length || text[offset] === " ") return;
+            const hit = resolveLinkAt(source, r, indent + x, homeAndRelOpts);
+            assertDeepEqual(
+              [hit?.file?.path, hit?.file?.line, hit?.relative],
+              [expected.path, expected.line, expected.relative],
+              `${kind} at ${cols} cols, row ${r} col ${indent + x} of ${JSON.stringify(drawn)}: got ${hit?.raw}`,
+            );
+          }));
+        }
+      }
+
+      // 17e. Rows that only look cut: a list of paths, or the next word of a command.
+      const listCols = 40;
+      const exact = (path: string): string => `     ${path.padEnd(listCols - 10, "z")}`;
+      assertDeepEqual(
+        linksIn([exact("/srv/proj/app/src/a"), exact("/srv/proj/app/src/b")], listCols),
+        [exact("/srv/proj/app/src/a").trim(), exact("/srv/proj/app/src/b").trim()],
+        "paths that exactly fill their rows stay separate",
+      );
+      const quotedRow = `      ${"'/srv/proj'/app/".padEnd(listCols - 6, "q")}`;
+      assertDeepEqual(linksIn([quotedRow, "      '/opt/other'/b.py"], listCols), [quotedRow.trim().replaceAll("'", ""), "/opt/other/b.py"], "a row that opens a quote starts a new word");
+      assertDeepEqual(linksIn(["      tmux -S sock -f /srv/proj/dev/null".padEnd(listCols, " ").trimEnd(), "      new-session -d"], listCols), ["/srv/proj/dev/null"], "a word that fits its row was never cut");
+      assertDeepEqual(linksIn([`      ls ${"/srv/proj/app/".padEnd(listCols - 9, "q")}`, "      --all --color"], listCols), ["/srv/proj/app/".padEnd(listCols - 9, "q")], "a flag is the next word");
+
+      // 17f. Selections read the same way, and a list of quoted paths is never joined.
+      const selections: ReadonlyArray<readonly [string, string | undefined]> = [
+        ["/srv/proj/app/module.py:243", "/srv/proj/app/module.py:243"],
+        ["/srv/proj/app/module.py:243:", "/srv/proj/app/module.py:243"],
+        ["/srv/proj/app/module.py:243:def", "/srv/proj/app/module.py:243"],
+        ["'/srv/proj/app'/src/file.py", "/srv/proj/app/src/file.py"],
+        ["`'/srv/proj/app'/src/file.py:243:`", "/srv/proj/app/src/file.py:243"],
+        ["('/srv/proj/app'/src/file.py);", "/srv/proj/app/src/file.py"],
+        ["'/srv/a b'/'c d'", "/srv/a b/c d"],
+        ["~/'sub dir'/file.py", "/home/demo/sub dir/file.py"],
+        ["'~'/sub/x.py", undefined],
+        ["'/srv/proj/app'/../x", undefined],
+        ["'/srv/proj/app'/*.py", undefined],
+        ["/srv/proj/app'/src/x.py", undefined],
+        ["'/srv/a/b','/srv/c/d'", undefined],
+      ];
+      for (const [selected, expected] of selections) {
+        const hit = resolveSingleSelectedLink(selected, homeAndRelOpts);
+        assertEqual(hit?.raw, expected, `selection ${JSON.stringify(selected)}: got ${hit?.raw}`);
+      }
+      assertEqual(
+        unwrapHardWrappedLinkSelection("'/srv/proj/app'/src/\n      pkg/module.py:12"),
+        "'/srv/proj/app'/src/pkg/module.py:12",
+        "a copied quoted word keeps its quotes",
+      );
+      const longDir = "/srv/workspace/project/packages/analysis/one";
+      for (const separator of [",\n", "\n"]) {
+        assertEqual(unwrapHardWrappedLinkSelection(`'${longDir}'${separator}'${longDir}'`), undefined, "a list of quoted paths keeps its line breaks");
+      }
+
+      // 17g. No input makes the scanner or its patterns backtrack.
+      const hostile: ReadonlyArray<readonly [string, (n: number) => string]> = [
+        ["quotes", (n) => "'".repeat(n)],
+        ["alternating quotes", (n) => "'\"".repeat(n / 2)],
+        ["openers", (n) => "('/a".repeat(n / 4)],
+        ["unclosed", (n) => `"${" '/a/b".repeat(n / 6)}`],
+        ["quoted words", (n) => `'/a${" b".repeat(n / 2)}!`],
+        ["joined pieces", (n) => "a/'b'".repeat(n / 5)],
+        ["slashes", (n) => `${"/a".repeat(n / 2)}'`],
+        ["context rows", (n) => `${"a.py-1".repeat(n / 6)}`],
+        ["dots", (n) => `${".a".repeat(n / 2)}-1`],
+      ];
+      for (const [name, make] of hostile) {
+        const text = make(12_000);
+        const source = bufferLineSource(makeMockBuffer(text.length, [asciiRow(text, text.length)]), text.length);
+        const row = source.extractRow(0)!;
+        const t0 = performance.now();
+        resolveLinkAt({ rowCount: 1, cols: text.length, isWrapped: () => false, extractRow: () => row }, 0, text.length >> 1, homeAndRelOpts);
+        const elapsed = performance.now() - t0;
+        assertEqual(elapsed < 400, true, `${name}: 12k characters took ${elapsed.toFixed(1)}ms`);
+      }
+    }
   }
 
   console.log("TERMINAL_LINKS_UNIT_PASS");
