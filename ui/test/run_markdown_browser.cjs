@@ -3,8 +3,9 @@
 // Rich Markdown in both readers (Files on the strict /file page, Notes in a
 // workspace drawer), in Chromium and WebKit: native MathML with real layout,
 // the LaTeX fallback, aligned drawings, tables and Copy; review comments on a
-// formula; phone widths; no CSP violation, inline style or console message, and
-// no math-worker request for a document without formulas.
+// formula; phone widths; long documents that do not freeze the page; no CSP
+// violation, inline style or console message, and no math-worker request for a
+// document without formulas.
 
 const assert = require("node:assert/strict");
 const path = require("node:path");
@@ -34,6 +35,15 @@ const RICH = [
   FILLER,
 ].join("\n\n");
 const PLAIN = "# Plain\n\nIt costs $5 to $10, and `$$` is a shell's pid.\n\n```sh\necho $$\n```";
+
+const LONG = 128 * 1024;
+const LONG_DOCS = {
+  // A regular expression that looks for links takes seconds on this line.
+  "brackets.md": `# Brackets\n\n${"[".repeat(LONG)}`,
+  "long.md": "## Notes\n\nWords with a [link](https://example.test/a), some `code` and *emphasis*, then more of them until the line\nwraps, and then some more words after that.\n\n".repeat(LONG / 160),
+};
+/** Several times what a workstation needs, because CI machines are slower. */
+const RENDER_LIMIT_MS = { "brackets.md": 100, "long.md": 300 };
 
 async function launch() {
   return playwright[ENGINE].launch({
@@ -184,7 +194,8 @@ async function main() {
     fileBrowserData: {
       local: {
         roots: [{ label: "repo", path: "/srv/repo" }],
-        entries: { "/srv/repo/rich.md": mockFile("rich.md", RICH), "/srv/repo/plain.md": mockFile("plain.md", PLAIN) },
+        entries: Object.fromEntries(Object.entries({ "rich.md": RICH, "plain.md": PLAIN, ...LONG_DOCS })
+          .map(([name, content]) => [`/srv/repo/${name}`, mockFile(name, content)])),
       },
     },
   });
@@ -313,7 +324,29 @@ async function main() {
       await finish(label);
     }
 
-    // 4. Notes preview, in a drawer on a page that also runs terminals.
+    // 4. Long documents: rendering one must not hold the page up.
+    for (const [name, limit] of Object.entries(RENDER_LIMIT_MS)) {
+      const { page, finish } = await openPage(browser, { width: 1280, height: 840 });
+      await page.goto(fixture.origin + fileURL(name));
+      await page.locator(`${reader} :is(h1, h2)`).first().waitFor();
+      const times = await page.evaluate((selector) => {
+        const toggle = document.querySelector(".persea-fb__view-toggle");
+        return [0, 1, 2].map(() => {
+          toggle.click();
+          if (document.querySelector(selector)) throw new Error("still rendered");
+          const start = performance.now();
+          toggle.click();
+          const took = performance.now() - start;
+          if (!document.querySelector(selector)) throw new Error("not rendered");
+          return Math.round(took);
+        });
+      }, reader);
+      console.log(`   ${ENGINE} rendered ${name} (${LONG / 1024} KB) in ${times.join(", ")} ms`);
+      assert.ok(Math.min(...times) < limit, `${ENGINE}: ${name} rendered in ${times.join(", ")} ms`);
+      await finish(name);
+    }
+
+    // 5. Notes preview, in a drawer on a page that also runs terminals.
     {
       await control({
         seedNote: { realm: "local", name: "rich.md", title: "Rich note", content: RICH },

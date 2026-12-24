@@ -58,7 +58,7 @@ import {
 } from "./syntax_worker_client";
 import { formatStagedAttachmentTTL } from "./composer_attachments";
 import { browserClockExpiry, isStagedAttachmentPath } from "./image_staging_client";
-import { stagedFileName } from "./staged_files";
+import { publishStagedFileMissing, stagedFileName } from "./staged_files";
 import { decodeEditableText, StagedTextEditor, type EditableText } from "./staged_text_editor";
 import { copyTextDeviceLocal } from "./terminal_links_ui";
 import { chevronIcon, fileDocIcon, workspaceFolderIcon } from "./workspace_icons";
@@ -3001,7 +3001,7 @@ export class FileBrowserView {
   ): Promise<void> {
     if (this.isStale(seq) || signal.aborted) return;
     this.showDocSurface();
-    if (code === "not_found" && isStagedAttachmentPath(this.activePath)) {
+    if (this.isExpiredAttachment(code)) {
       this.renderExpiredAttachment();
       return;
     }
@@ -3039,7 +3039,16 @@ export class FileBrowserView {
     this.docContent.replaceChildren(box);
   }
 
+  private isExpiredAttachment(errorCode: string): boolean {
+    return errorCode === "not_found" && isStagedAttachmentPath(this.activePath, this.activeRealm);
+  }
+
   private renderExpiredAttachment(): void {
+    // The server may drop a file before its time to make room, so a composer
+    // can still hold this path and offer to insert it.
+    publishStagedFileMissing(this.activePath);
+    this.activeStaged = undefined;
+    this.resetFileButtons();
     const name = stagedFileName(this.activePath) ?? this.activePath.slice(this.activePath.lastIndexOf("/") + 1);
     this.renderSingleBreadcrumb(name);
     const box = el("div", "persea-fb__notice", undefined, this.doc);
@@ -3244,7 +3253,8 @@ export class FileBrowserView {
     if (!rawResp.ok) {
       const errInfo = await this.readErrorBody(rawResp);
       if (this.isStale(seq) || signal.aborted) return;
-      this.renderEmpty(errInfo.error);
+      if (this.isExpiredAttachment(errInfo.code)) this.renderExpiredAttachment();
+      else this.renderEmpty(errInfo.error);
       return;
     }
 

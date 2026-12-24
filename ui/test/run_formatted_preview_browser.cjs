@@ -54,6 +54,8 @@ const ANSWER = [
   "",
   "  > quoted, see [notes](./notes.md) and ![pic](./pic.png)",
 ];
+/** A link that an agent wrapped by itself, which the terminal's own Copy joins again. */
+const WRAPPED_LINK = ["Docs:", "https://example.test/docs/formatted-", "preview/index.html"];
 const FIRST = ["The estimate", "The estimate"];
 const LAST = ["quoted, see", "pic.png)"];
 
@@ -532,7 +534,8 @@ async function workspaceCase(browser) {
     await page.goto(`${fixture.origin}/workspace?engine=unified-dev#name=Alpha`);
     await page.getByRole("button", { name: /^Open workspace/ }).click();
     await page.waitForFunction(() => document.querySelectorAll('.ws-cell[data-ws-state="live"] .xterm-rows').length === 2);
-    await set({ session: "ws01", writeLive: screen([`• ${ANSWER[0]}`, ...ANSWER.slice(1), "", "https://example.test/a"]) });
+    const underlined = WRAPPED_LINK.slice(1).map((part) => `\x1b[4m${part}\x1b[24m`);
+    await set({ session: "ws01", writeLive: screen([`• ${ANSWER[0]}`, ...ANSWER.slice(1), "", "https://example.test/a", WRAPPED_LINK[0], ...underlined]) });
     const pane = page.locator('.ws-cell[data-ws-session="ws01"]');
     await pane.getByText("screen-ready").first().waitFor();
 
@@ -555,7 +558,18 @@ async function workspaceCase(browser) {
     await page.keyboard.press("Escape");
     await dialogOf(page).waitFor({ state: "detached" });
     assert.equal(await pane.locator(".persea-unified-reader").isVisible(), true, "Escape leaves the reader open");
-    const [linkStart, linkEnd] = [false, true].map((end) => pointAt(page, rows, ["https://", "https://example.test/a"], end));
+
+    await pane.locator(".persea-unified-reader__scroll").evaluate((el) => { el.scrollTop = el.scrollHeight; });
+    await drag(page, await pointAt(page, rows, ["Docs:", "Docs:"]), await pointAt(page, rows, ["preview/index.html", "preview/index.html"], true));
+    await readerPreview.click();
+    await dialogOf(page).waitFor();
+    assert.equal(await rawTextAfterToggle(page), WRAPPED_LINK.join("\n"), "Raw keeps the line break inside a wrapped link");
+    await control(page, "Copy").click();
+    await eventually(async () => assert.equal(await page.evaluate(() => window.__copied.at(-1)), WRAPPED_LINK.join("\n"), "and so does the preview's Copy"));
+    await page.keyboard.press("Escape");
+    await dialogOf(page).waitFor({ state: "detached" });
+
+    const [linkStart, linkEnd] = [false, true].map((end) => pointAt(page, rows, ["test/a", "https://example.test/a"], end));
     await drag(page, await linkStart, await linkEnd);
     await pane.locator(".persea-unified-reader__open-link").waitFor();
     assert.equal(await readerPreview.isVisible(), false, "a link by itself is opened, not formatted");

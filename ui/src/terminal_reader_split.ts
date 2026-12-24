@@ -2,7 +2,7 @@ import type { IBufferRange, Terminal } from "@xterm/xterm";
 import { TerminalHistoryBackdrop } from "./terminal_history_backdrop";
 import { resolveSingleSelectedLink, type FileLinkTarget, type LinkResolveOptions, type LinkSegment } from "./terminal_links";
 import { openSafeExternalUrl, type LinkAnchorRect } from "./terminal_links_ui";
-import { extractNormalBufferRangeRichCopy, type RichCopyPayload } from "./terminal_rich_copy";
+import { extractNormalBufferRangeRichCopy, extractNormalBufferRangeText, type RichCopyPayload } from "./terminal_rich_copy";
 import { bindTapActivation } from "./tap_activation";
 
 export type ReaderSplitOrientation = "top" | "left";
@@ -509,11 +509,13 @@ export class TerminalReaderSplit {
   }
 
   private previewSelection(): void {
-    const text = this.extractSelectionRichCopy()?.plain;
-    const start = this.currentBufferRange()?.start;
-    if (!text || !start) return;
-    const row = this.lastSyncState?.terminal.buffer.normal.getLine(start.y);
-    this.options.onPreview(text, row?.translateToString(false, 0, start.x) ?? "");
+    const terminal = (this.options.getSyncState() ?? this.lastSyncState)?.terminal;
+    const range = this.currentBufferRange();
+    if (!this.openState || this.options.isClosed() || !terminal || !range) return;
+    const text = extractNormalBufferRangeText(terminal, range);
+    if (!text) return;
+    const row = terminal.buffer.normal.getLine(range.start.y);
+    this.options.onPreview(text, row?.translateToString(false, 0, range.start.x) ?? "");
   }
 
   dispose(): void {

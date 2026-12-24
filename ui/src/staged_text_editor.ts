@@ -1,7 +1,7 @@
 import { boundedTransfer } from "./bounded_fetch";
 import { sha256HexBytes } from "./file_review_host";
-import { saveStagedText, StagedTextSaveError, type ImageStagingFetch, type StagedTextSaveFailure } from "./image_staging_client";
-import { publishStagedTextEdit } from "./staged_files";
+import { readStagedText, saveStagedText, StagedTextSaveError, type ImageStagingFetch, type StagedTextSaveFailure } from "./image_staging_client";
+import { publishStagedFileChanged, publishStagedFileMissing } from "./staged_files";
 import { copyTextDeviceLocal } from "./terminal_links_ui";
 
 export type EditableText = Readonly<{
@@ -79,11 +79,20 @@ type EditSession = {
   baseSha256: string;
   save?: AbortController;
   next?: () => void;
+  /** A save failed, so the file may hold something else than the preview shows. */
+  stale?: true;
 };
 
-// An edit whose view was torn down by in-page navigation. One is enough: a
-// second edit cannot start in the same view before the first is settled.
-let interrupted: Readonly<{ path: string; baseSha256: string; text: string }> | undefined;
+/**
+ * Edits whose view was torn down by in-page navigation, oldest first. Each is
+ * handed back once, when its file is edited again.
+ */
+const interrupted = new Map<string, Readonly<{ baseSha256: string; text: string }>>();
+const MAX_INTERRUPTED = 16;
+
+function draftKey(file: StagedTextFile): string {
+  return `${file.realm}\0${file.path}`;
+}
 
 const FAILURE_COPY: Readonly<Record<Exclude<StagedTextSaveFailure, "conflict" | "expired">, string>> = Object.freeze({
   too_large: "Not saved: the text is over the size limit.",
@@ -165,10 +174,13 @@ export class StagedTextEditor {
     this.element.hidden = false;
     this.actions.hidden = false;
     this.hidePrompt();
-    if (interrupted?.path === file.path && interrupted.text !== file.content.text) {
-      this.session.baseSha256 = interrupted.baseSha256;
-      this.textarea.value = interrupted.text;
-      interrupted = undefined;
+    // Taken out even when the file already holds this text: left in, it would
+    // come back over a later edit of the file.
+    const draft = interrupted.get(draftKey(file));
+    interrupted.delete(draftKey(file));
+    if (draft && draft.text !== file.content.text) {
+      this.session.baseSha256 = draft.baseSha256;
+      this.textarea.value = draft.text;
       this.showMessage("Your unsaved changes from before were restored.");
     } else if (file.content.mixedEol) {
       this.showMessage("This file mixes line-ending styles. Saving makes them all LF.");
@@ -192,7 +204,7 @@ export class StagedTextEditor {
     const session = this.session;
     if (!session) return true;
     if (!session.save && !this.dirty()) {
-      this.finish(false);
+      this.finish(false, true);
       return true;
     }
     session.next = proceed;
@@ -215,7 +227,8 @@ export class StagedTextEditor {
       return;
     }
     const { file } = session;
-    const content = encodeEditableText(this.textarea.value, file.content);
+    const text = this.textarea.value;
+    const content = encodeEditableText(text, file.content);
     if (content.byteLength > file.maxBytes) {
       session.next = undefined;
       this.showMessage(`Not saved: the text is ${this.options.formatSize(content.byteLength)}, over the ${this.options.formatSize(file.maxBytes)} edit limit.`);
@@ -230,15 +243,22 @@ export class StagedTextEditor {
     // keeps the keyboard inside the preview without raising a phone's.
     if (hadFocus) this.focus();
     try {
-      if (replaceNewer) session.baseSha256 = await this.currentSHA256(file, controller.signal);
-      await saveStagedText(file.realm, file.path, session.baseSha256, content, controller.signal, this.options.fetch ?? boundedTransfer);
-      publishStagedTextEdit({ path: file.path, content });
+      const { realm, path } = file;
+      const fetcher = this.options.fetch ?? boundedTransfer;
+      if (replaceNewer) session.baseSha256 = await sha256HexBytes(await readStagedText(realm, path, controller.signal, fetcher));
+      const { baseSha256 } = session;
+      await saveStagedText(realm, path, baseSha256, content, controller.signal, fetcher);
+      // The view may be gone by now, and have kept this very text as unsaved.
+      if (interrupted.get(draftKey(file))?.text === text) interrupted.delete(draftKey(file));
+      publishStagedFileChanged({ realm, path, baseSha256, content });
       if (this.session === session) this.finish(true);
     } catch (error) {
+      const kind = error instanceof StagedTextSaveError ? error.kind : "network";
+      if (kind === "expired") publishStagedFileMissing(file.path);
       if (this.session !== session) return;
       session.save = undefined;
+      session.stale = true;
       this.sync();
-      const kind = error instanceof StagedTextSaveError ? error.kind : "network";
       if (controller.signal.aborted) {
         session.next = undefined;
         this.showMessage("Stopped waiting. The save may still have gone through.");
@@ -254,7 +274,10 @@ export class StagedTextEditor {
   dispose(): void {
     const session = this.session;
     if (session && this.dirty()) {
-      interrupted = Object.freeze({ path: session.file.path, baseSha256: session.baseSha256, text: this.textarea.value });
+      const key = draftKey(session.file);
+      interrupted.delete(key);
+      interrupted.set(key, Object.freeze({ baseSha256: session.baseSha256, text: this.textarea.value }));
+      if (interrupted.size > MAX_INTERRUPTED) interrupted.delete(interrupted.keys().next().value!);
     }
     this.session = undefined;
     this.options.win.removeEventListener("beforeunload", this.onBeforeUnload);
@@ -284,11 +307,12 @@ export class StagedTextEditor {
     this.focus();
   }
 
-  private finish(saved: boolean): void {
+  /** `leaving`: the caller puts something else in place of the preview. */
+  private finish(saved: boolean, leaving = false): void {
     const session = this.session;
     if (!session) return;
     const hadFocus = this.options.hostHasFocus();
-    const { file, next } = session;
+    const { file, next, stale } = session;
     this.session = undefined;
     this.textarea.value = "";
     this.hidePrompt();
@@ -300,8 +324,9 @@ export class StagedTextEditor {
     // would fall out of the preview, and Escape with it.
     if (hadFocus) this.options.focusHost();
     if (saved) this.options.notify(`Saved ${file.name}`);
+    else if (stale) publishStagedFileChanged({ realm: file.realm, path: file.path });
     if (next) next();
-    else if (saved) this.options.reload(file);
+    else if (!leaving && (saved || stale)) this.options.reload(file);
   }
 
   private sync(): void {
@@ -327,16 +352,6 @@ export class StagedTextEditor {
     if (incoming <= replaced || this.textarea.value.length - replaced + incoming <= session.file.maxBytes) return;
     event.preventDefault();
     this.showMessage(`Not inserted: the text would go over the ${this.options.formatSize(session.file.maxBytes)} edit limit.`);
-  }
-
-  private async currentSHA256(file: StagedTextFile, signal: AbortSignal): Promise<string> {
-    const params = new URLSearchParams({ realm: file.realm, path: file.path });
-    const response = await (this.options.fetch ?? boundedTransfer)(`/api/files/raw?${params}`, {
-      method: "GET", cache: "no-store", credentials: "same-origin", signal,
-    }) as Response;
-    if (response.status === 404) throw new StagedTextSaveError("expired");
-    if (!response.ok || response.headers.get("X-Persea-File-Truncated") === "true") throw new StagedTextSaveError("unavailable");
-    return sha256HexBytes(new Uint8Array(await response.arrayBuffer()));
   }
 
   private showPrompt(kind: Prompt): void {

@@ -20,7 +20,9 @@ function markSourceLines(el: HTMLElement, startLine: number, endLine: number): v
 
 // --- Block recognition -------------------------------------------------------
 
-const FENCE_RE = /^ {0,3}(`{3,}|~{3,})(.*)$/;
+// Code between backticks on one line, such as ```x```, opens no fence.
+const FENCE_RE = /^ {0,3}(`{3,}(?!.*`)|~{3,})(.*)$/;
+const HEADING_RE = /^ {0,3}(#{1,6})\s+(.+)$/s;
 
 /** A header row with a `---|---` rule under it. */
 function startsTable(lines: readonly string[], at: number): boolean {
@@ -33,6 +35,8 @@ type DisplayMath = Readonly<{ tex: string; end: number }>;
 
 /** Separates `\[E = mc^2\]` from escaped brackets in prose, such as `\[NOT NULL\]`. */
 const TEX_SIGN_RE = /\\[A-Za-z]{2,}|(?<!\\)[\^_](?:\{|[A-Za-z0-9](?![A-Za-z0-9]))|\s[=<>]\s/;
+/** `$$` is also a shell's pid: `$$ is the shell, so kill $$` holds words side by side, and `$$ $! $$` more dollars. */
+const DOLLAR_PROSE_RE = /\$|[A-Za-z]{2}\s+[A-Za-z]{2}|^[^\p{L}\p{N}]*$/u;
 
 /**
  * Recognises display math that stands on its own lines: `\[ … \]` or `$$ … $$`.
@@ -64,7 +68,8 @@ function matchDisplayMath(lines: readonly string[], start: number): DisplayMath 
     body.push(last);
     const tex = body.join("\n").trim();
     if (!tex || /\]\(|:\/\//.test(tex)) return undefined;
-    if (!opensAlone && !TEX_SIGN_RE.test(tex)) return undefined;
+    const fillsLine = closer === "$$" && i === start && !DOLLAR_PROSE_RE.test(tex);
+    if (!opensAlone && !fillsLine && !TEX_SIGN_RE.test(tex)) return undefined;
     return { tex: `${tex}${tail[1]}`, end: i + 1 };
   }
   return undefined;
@@ -88,6 +93,14 @@ const COLUMN_RULE_RE = /^\s*[\u2500\u2501\u2550]{2,}(?:\s{2,}[\u2500\u2501\u2550
 /** Whether the line at `at` starts a fence, heading or table, even right after text. */
 function startsBlock(lines: readonly string[], at: number): boolean {
   return FENCE_RE.test(lines[at]!) || /^ {0,3}#{1,6}\s/.test(lines[at]!) || startsTable(lines, at);
+}
+
+/** Whether the line at `at` starts another block, although it has a `|` like the table rows above it. */
+function endsTable(lines: readonly string[], at: number, columns: number): boolean {
+  const line = lines[at]!;
+  return FENCE_RE.test(line) || HEADING_RE.test(line) || /^ {0,3}>/.test(line) || matchDisplayMath(lines, at) !== undefined
+    // Cells may hold drawn bars: `███ | 60%`.
+    || (drawingStrength(line) === 2 && splitTableRow(line).length !== columns);
 }
 
 function isSentence(line: string): boolean {
@@ -309,13 +322,13 @@ export function renderSafeMarkdown(
     }
 
     // ATX Heading (# .. ######)
-    const headingMatch = /^ {0,3}(#{1,6})\s+(.+?)\s*#*\s*$/.exec(line);
+    const headingMatch = HEADING_RE.exec(line);
     if (headingMatch) {
       const level = headingMatch[1]!.length;
       const tag = `h${Math.min(6, Math.max(1, level))}` as "h1" | "h2" | "h3" | "h4" | "h5" | "h6";
       const h = doc.createElement(tag);
       markSourceLines(h, lineOffset + i + 1, lineOffset + i + 1);
-      appendInline(h, headingMatch[2]!, doc, opts.onRelativeLink, opts.resolveImageSrc);
+      appendInline(h, trimClosingMarks(headingMatch[2]!), doc, opts.onRelativeLink, opts.resolveImageSrc);
       frag.append(h);
       i++;
       continue;
@@ -373,7 +386,8 @@ export function renderSafeMarkdown(
       const thead = doc.createElement("thead");
       const headRow = doc.createElement("tr");
       markSourceLines(headRow, tableStart, tableStart);
-      for (const cellText of splitTableRow(line)) {
+      const header = splitTableRow(line);
+      for (const cellText of header) {
         const th = doc.createElement("th");
         appendInline(th, cellText, doc, opts.onRelativeLink, opts.resolveImageSrc);
         headRow.append(th);
@@ -382,7 +396,7 @@ export function renderSafeMarkdown(
       table.append(thead);
       i += 2;
       const tbody = doc.createElement("tbody");
-      while (i < lines.length && lines[i]!.trim() !== "" && lines[i]!.includes("|")) {
+      while (i < lines.length && lines[i]!.trim() !== "" && lines[i]!.includes("|") && !endsTable(lines, i, header.length)) {
         const tr = doc.createElement("tr");
         markSourceLines(tr, lineOffset + i + 1, lineOffset + i + 1);
         for (const cellText of splitTableRow(lines[i]!)) {
@@ -395,6 +409,7 @@ export function renderSafeMarkdown(
       }
       table.append(tbody);
       frag.append(table);
+      textEnd = i;
       continue;
     }
 
@@ -447,6 +462,13 @@ export function renderSafeMarkdown(
   return frag;
 }
 
+/** Drops the optional marks that close a heading, as in `## Title ##`. */
+function trimClosingMarks(heading: string): string {
+  let end = heading.trimEnd().length;
+  while (end > 0 && heading[end - 1] === "#") end -= 1;
+  return heading.slice(0, end).trimEnd() || heading[0]!;
+}
+
 /** Splits on the pipes between cells, not on those in code spans or after `\`. */
 function splitTableRow(raw: string): string[] {
   const row = raw.trim();
@@ -471,7 +493,63 @@ function isSafeRelativeFileHref(href: string): boolean {
   return true;
 }
 
-const INLINE_TOKEN_RE = /(`[^`\n]+`|!\[[^\]]*\]\([^)\s]+\)|\[[^\]]+\]\([^)\s]+\)|\*\*[^*\n]+\*\*|__[^_\n]+__|(?<!\*)\*[^*\n]+\*(?!\*))/g;
+// --- Inline elements ---------------------------------------------------------
+
+/** Finds the next match of `re` at or after `from`. As long as `from` never moves back, all of `text` is read once. */
+function forwardFinder(text: string, re: RegExp): (from: number) => number {
+  let at = -1;
+  return (from) => {
+    if (at < from) {
+      re.lastIndex = from;
+      at = re.exec(text)?.index ?? text.length;
+    }
+    return at;
+  };
+}
+
+/**
+ * The `[start, end)` of every code span, image, link, strong and emphasised
+ * text. One pass over the text: a single regular expression would search the
+ * rest of it again at each `[` that starts no link, and stall on long lines.
+ */
+function inlineSpans(text: string): Array<readonly [number, number]> {
+  const nextTick = forwardFinder(text, /[`\n]/g);
+  const nextBracket = forwardFinder(text, /\]/g);
+  const nextURLEnd = forwardFinder(text, /[)\s]/g);
+  const nextStar = forwardFinder(text, /[*\n]/g);
+  const nextUnderscore = forwardFinder(text, /[_\n]/g);
+
+  /** Where `](url)` ends after a label from `from` on, or 0. */
+  const linkEnd = (from: number, minLabel: number): number => {
+    const label = nextBracket(from);
+    if (label < from + minLabel || text[label + 1] !== "(") return 0;
+    const url = nextURLEnd(label + 2);
+    return url > label + 2 && text[url] === ")" ? url + 1 : 0;
+  };
+  const spanEnd = (at: number): number => {
+    const mark = text[at]!;
+    if (mark === "!") return text[at + 1] === "[" ? linkEnd(at + 2, 0) : 0;
+    if (mark === "[") return linkEnd(at + 1, 1);
+    const next = mark === "`" ? nextTick : mark === "*" ? nextStar : nextUnderscore;
+    if (mark !== "`" && text[at + 1] === mark) {
+      const end = next(at + 2);
+      return end > at + 2 && text[end] === mark && text[end + 1] === mark ? end + 2 : 0;
+    }
+    if (mark === "_" || (mark === "*" && text[at - 1] === "*")) return 0;
+    const end = next(at + 1);
+    return end > at + 1 && text[end] === mark && !(mark === "*" && text[end + 1] === "*") ? end + 1 : 0;
+  };
+
+  const spans: Array<readonly [number, number]> = [];
+  const marks = /[`![*_]/g;
+  for (let match = marks.exec(text); match; match = marks.exec(text)) {
+    const end = spanEnd(match.index);
+    if (end === 0) continue;
+    spans.push([match.index, end]);
+    marks.lastIndex = end;
+  }
+  return spans;
+}
 
 function appendInline(
   parent: HTMLElement,
@@ -480,14 +558,12 @@ function appendInline(
   onRelativeLink?: (href: string) => void,
   resolveImageSrc?: (rawSrc: string) => string | undefined,
 ): void {
-  INLINE_TOKEN_RE.lastIndex = 0;
   let last = 0;
-  let match: RegExpExecArray | null;
-  while ((match = INLINE_TOKEN_RE.exec(text)) !== null) {
-    if (match.index > last) {
-      parent.append(doc.createTextNode(text.slice(last, match.index)));
+  for (const [start, end] of inlineSpans(text)) {
+    if (start > last) {
+      parent.append(doc.createTextNode(text.slice(last, start)));
     }
-    const token = match[0]!;
+    const token = text.slice(start, end);
     if (token.startsWith("`") && token.endsWith("`")) {
       const code = doc.createElement("code");
       code.textContent = token.slice(1, -1);
@@ -563,7 +639,7 @@ function appendInline(
     } else {
       parent.append(doc.createTextNode(token));
     }
-    last = match.index + token.length;
+    last = end;
   }
   if (last < text.length) {
     parent.append(doc.createTextNode(text.slice(last)));

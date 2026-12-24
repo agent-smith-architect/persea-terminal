@@ -1,5 +1,6 @@
 // The part of the DOM that the Markdown renderer, its previews and their dialog
-// use, for tests that run in Node. It has no way to parse HTML.
+// and the staged-text editor use, for tests that run in Node. It has no way to
+// parse HTML.
 
 const HTML_NS = "http://www.w3.org/1999/xhtml";
 const dataAttribute = (key: string | symbol): string => `data-${String(key).replace(/[A-Z]/g, (c) => `-${c.toLowerCase()}`)}`;
@@ -17,6 +18,7 @@ export class FakeNode {
   disabled = false;
   open = false;
   type = "";
+  value = "";
   private readonly listeners: Array<Readonly<{ type: string; run: () => void }>> = [];
 
   constructor(readonly tag: string, readonly namespaceURI = HTML_NS, private readonly data = "") {}
@@ -29,10 +31,13 @@ export class FakeNode {
 
   setAttribute(name: string, value: string): void { this.attrs.set(name, value); }
   getAttribute(name: string): string | null { return this.attrs.get(name) ?? null; }
+  removeAttribute(name: string): void { this.attrs.delete(name); }
+  toggleAttribute(name: string, on: boolean): void { if (on) this.attrs.set(name, ""); else this.attrs.delete(name); }
   addEventListener(type: string, run: () => void): void { this.listeners.push({ type, run }); }
   dispatch(type: string): void { for (const listener of this.listeners) if (listener.type === type) listener.run(); }
   click(): void { if (!this.disabled) this.dispatch("click"); }
   focus(): void { /* there is no focus to move */ }
+  setSelectionRange(): void { /* nor a caret */ }
   showModal(): void { this.open = true; }
   close(): void { if (this.open) { this.open = false; this.dispatch("close"); } }
   append(...nodes: FakeNode[]): void {
@@ -53,7 +58,7 @@ export class FakeNode {
     if (this.parent) this.parent.childNodes = this.parent.childNodes.filter((node) => node !== this);
     this.parent = undefined;
   }
-  replaceChildren(): void { this.childNodes = []; }
+  replaceChildren(...nodes: FakeNode[]): void { this.childNodes = []; this.append(...nodes); }
   replaceWith(node: FakeNode): void { this.before(node); this.remove(); }
   contains(node: FakeNode): boolean { return node === this || this.all().includes(node); }
   all(): FakeNode[] { return this.childNodes.flatMap((child) => [child, ...child.all()]); }

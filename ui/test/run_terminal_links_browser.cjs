@@ -1216,6 +1216,10 @@ async function agentToolOutputCase(browser, fixture, api, control) {
       `     ${longMatch.slice(outputRoom)}    # col_count = "count"`,
       `● Bash(cat ${longQuoted.slice(0, callRoom)}`,
       `      ${longQuoted.slice(callRoom)})`,
+      `  \x1b[38;5;248m⎿ \xa0\x1b[39m/srv/proj/app/config.py-244-    return x`,
+      `     /srv/logs/server.log-2026-12-24.gz`,
+      `● Bash(cat '/srv/proj/app/release notes/spring version`,
+      `      second/final plan.md')`,
     ];
     // The fixture sends one byte per character, so hand it the UTF-8 bytes of the TUI glyphs.
     const block = `\x1b[2J\x1b[H${lines.join("\r\n")}\r\nagent-block-end\r\n`;
@@ -1241,6 +1245,15 @@ async function agentToolOutputCase(browser, fixture, api, control) {
       ["# col_count", longMatch.slice(outputRoom), 1, `${longFile}:1328`],
       ["● Bash(cat", "'/srv", 0, longFile],
       [`${longQuoted.slice(callRoom)})`, longQuoted.slice(callRoom), 2, longFile],
+      ["config.py-244-", "/srv/proj", 2, "/srv/proj/app/config.py:244"],
+      ["config.py-244-", "-244-", 2, "/srv/proj/app/config.py:244"],
+      ["config.py-244-", "return", 1, null],
+      ["server.log", "server.log", 1, "/srv/logs/server.log-2026-12-24.gz"],
+      ["server.log", "-12-24.gz", 2, "/srv/logs/server.log-2026-12-24.gz"],
+      ["release notes", "/srv/proj", 1, "/srv/proj/app/release notes/spring version second/final plan.md"],
+      ["release notes", "version", 6, "/srv/proj/app/release notes/spring version second/final plan.md"],
+      ["second/final", "second", 0, "/srv/proj/app/release notes/spring version second/final plan.md"],
+      ["second/final", "plan.md", 3, "/srv/proj/app/release notes/spring version second/final plan.md"],
     ];
     const probeSurface = async (surface, rowSelector) => {
       // Points at the drawn glyph itself, since each surface lays its rows out at its own size.

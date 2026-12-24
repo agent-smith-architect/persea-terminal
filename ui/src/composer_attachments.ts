@@ -52,6 +52,8 @@ export type ComposerAttachment = {
   expiresAt?: string;
   error?: string;
   abort?: AbortController;
+  // Which reading of the staged file `file` is, once an edit made one needed.
+  reading?: number;
 };
 
 // The four image types that route through POST /api/session-images (with
@@ -219,14 +221,18 @@ export function attachmentFailureStatus(attachments: readonly ComposerAttachment
   return `${failed.toLocaleString()} of ${attachments.length.toLocaleString()} file${attachments.length === 1 ? "" : "s"} failed to upload`;
 }
 
-// Display-only label from File.name, truncated to 32 graphemes with a middle
-// ellipsis; a clipboard file with no name reads "pasted file". Never
-// transmitted anywhere.
-export function attachmentDisplayLabel(name: string | undefined): string {
+// Display-only name from File.name, without any folders in front; a clipboard
+// file with no name reads "pasted file". Never transmitted anywhere.
+export function attachmentFileName(name: string | undefined): string {
   const trimmed = (name ?? "").trim();
-  if (trimmed === "") return "pasted file";
-  const graphemes = splitGraphemes(trimmed);
-  if (graphemes.length <= 32) return trimmed;
+  return trimmed.slice(Math.max(trimmed.lastIndexOf("/"), trimmed.lastIndexOf("\\")) + 1).trim() || "pasted file";
+}
+
+// The same name for a chip, truncated to 32 graphemes with a middle ellipsis.
+export function attachmentDisplayLabel(name: string | undefined): string {
+  const full = attachmentFileName(name);
+  const graphemes = splitGraphemes(full);
+  if (graphemes.length <= 32) return full;
   return `${graphemes.slice(0, 15).join("")}…${graphemes.slice(-16).join("")}`;
 }
 

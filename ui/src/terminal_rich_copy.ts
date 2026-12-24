@@ -700,17 +700,13 @@ export function liveSelectionLead(terminal: Terminal): string {
 }
 
 /**
- * Extracts both plain text and styled rich HTML from an arbitrary cell range in
- * `terminal.buffer.normal` (used by the in-pane Reader Split, including while
- * an alternate-screen program owns `terminal.buffer.active`).
+ * Styled cells of a range in `terminal.buffer.normal` (used by the in-pane
+ * Reader Split, including while an alternate-screen program owns
+ * `terminal.buffer.active`), whichever end it was dragged from.
  */
-export function extractNormalBufferRangeRichCopy(
-  terminal: Terminal,
-  range: IBufferRange,
-  fontSizePixels?: number,
-): RichCopyPayload | undefined {
+function collectNormalBufferRows(terminal: Terminal, range: IBufferRange): readonly StyledCopyRow[] {
   const buffer = terminal.buffer.normal;
-  if (buffer.length <= 0 || terminal.cols <= 0) return undefined;
+  if (buffer.length <= 0 || terminal.cols <= 0) return [];
   const forward = range.start.y < range.end.y || (range.start.y === range.end.y && range.start.x <= range.end.x);
   const start = forward ? range.start : range.end;
   const end = forward ? range.end : range.start;
@@ -718,10 +714,8 @@ export function extractNormalBufferRangeRichCopy(
   const endRow = Math.max(startRow, Math.min(buffer.length - 1, end.y));
   const startCol = Math.max(0, Math.min(terminal.cols, start.x));
   const endCol = Math.max(0, Math.min(terminal.cols, end.x));
-  if (startRow === endRow && endCol <= startCol) return undefined;
-  const theme = (terminal.options.theme ?? {}) as Readonly<Record<string, string | undefined>>;
-  const drawBoldBright = terminal.options.drawBoldTextInBrightColors !== false;
-  const styledRows = collectLiveStyledRows(
+  if (startRow === endRow && endCol <= startCol) return [];
+  return collectLiveStyledRows(
     buffer,
     startRow,
     endRow,
@@ -731,11 +725,26 @@ export function extractNormalBufferRangeRichCopy(
       colTo: rowIndex === endRow ? endCol : terminal.cols,
     }),
     true,
-    theme,
-    drawBoldBright,
+    (terminal.options.theme ?? {}) as Readonly<Record<string, string | undefined>>,
+    terminal.options.drawBoldTextInBrightColors !== false,
   );
+}
+
+/** The text of a cell range in `terminal.buffer.normal` as its rows show it: a wrapped link keeps its line breaks. */
+export function extractNormalBufferRangeText(terminal: Terminal, range: IBufferRange): string {
+  return styledRowsPlainVisible(collectNormalBufferRows(terminal, range));
+}
+
+/** Extracts both plain text and styled rich HTML from an arbitrary cell range in `terminal.buffer.normal`. */
+export function extractNormalBufferRangeRichCopy(
+  terminal: Terminal,
+  range: IBufferRange,
+  fontSizePixels?: number,
+): RichCopyPayload | undefined {
+  const styledRows = collectNormalBufferRows(terminal, range);
   const rawPlain = styledRowsPlainVisible(styledRows);
   if (!rawPlain) return undefined;
+  const theme = (terminal.options.theme ?? {}) as Readonly<Record<string, string | undefined>>;
   const unwrapped = unwrapRichCopyWrappedLinks(styledRows, rawPlain);
   const html = renderStyledRowsToHtml(unwrapped.rows, {
     fontFamily: terminal.options.fontFamily,

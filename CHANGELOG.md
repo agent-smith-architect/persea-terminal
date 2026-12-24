@@ -6,7 +6,7 @@ Notable user-facing changes are recorded here. Releases use [Semantic Versioning
 
 ### Added
 
-- **Attached files open in the file preview.** Click a file in the composer, or its path in the terminal once inserted. The preview shows the name the file was attached under and how long it will be kept.
+- **Attached files open in the file preview.** Click a file in the composer, or its path in the terminal once inserted. The preview shows the name the file was attached under and how long it will be kept. If the server has already removed the file, the composer marks it as expired too, and Retry attaches it again.
 - **Attached text can be edited**, before or after its path is inserted: open it and choose Edit. Saving replaces the text at the same path and does not extend its life. If the file changed in the meantime, Persea asks before replacing it, and unsaved text is dropped only when you choose Discard. Text over 2 MB can be previewed and downloaded but not edited.
 
   Both need the file browser enabled for the realm. Files under the browser's own folders remain read-only.
@@ -23,9 +23,10 @@ Notable user-facing changes are recorded here. Releases use [Semantic Versioning
 
 ### Fixed
 
-- **File paths in Claude Code tool calls and output link correctly.** A path that is partly quoted, such as `'/srv/proj/app'/src/file.py:243`, is now one link to the whole file; it used to be cut at the quote, with a second link to a path that does not exist. A path or line number that Claude Code breaks across rows in a narrow pane opens the full path at the right line.
-- `grep -C` context rows (`file.py-244-…`) and `grep -n` rows whose text starts with a URL link to the file and line.
-- In Markdown, a table directly below a line of text is drawn as a table, and a `|` in inline code or after a backslash no longer splits its cell.
+- **File paths in Claude Code tool calls and output link correctly.** A path that is partly quoted, such as `'/srv/proj/app'/src/file.py:243`, is now one link to the whole file; it used to be cut at the quote, with a second link to a path that does not exist. A path or line number that Claude Code breaks across rows in a narrow pane opens the full path at the right line, and so does a quoted path with spaces.
+- `grep -C` context rows (`file.py-244-…`) and `grep -n` rows whose text starts with a URL link to the file and line. Names with the same dashes, such as `server.log-2026-12-24.gz`, stay whole.
+- In Markdown, a table directly below a line of text is drawn as a table, and a `|` in inline code or after a backslash no longer splits its cell. The table ends where a heading, quote, code block or formula starts, even if that line has a `|`.
+- A very long line in a Markdown file or note no longer freezes the page.
 - Box drawings line up in Notes, while editing and in the preview. Code blocks indented under a list item no longer show the list's indent.
 - A review comment on the source of a Mermaid diagram marks the diagram, and opening the comment scrolls to it, while the source is hidden.
 - In scrollback, Reader Split and Select, text after a symbol the terminal font lacks (`⎿`) or after wide characters lines up with its link underline and click area again.

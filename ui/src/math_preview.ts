@@ -10,6 +10,8 @@ const MAX_DEPTH = 64;
 
 const BOOT_TIMEOUT_MS = 8_000;
 const JOB_TIMEOUT_MS = 2_000;
+/** What is left to a formula whose render is cancelled: ample for one that works, and little for the next render to wait. */
+const CANCEL_GRACE_MS = 100;
 const IDLE_SHUTDOWN_MS = 60_000;
 /** One slow answer can be a suspended tab. A second ends the render. */
 const MAX_HANGS = 2;
@@ -230,25 +232,27 @@ export type MathPreviewClientOptions = Readonly<{
  * Replaces the LaTeX source in `[data-math]` blocks with native MathML.
  *
  * The worker starts with the first formula and stops after a minute without
- * work. Renders run one after another; a formula that is refused, too large or
- * too slow keeps its source, which stays in the DOM either way because review
- * notes are anchored to it.
+ * work. Renders run one after another, and a cancelled one makes way for the
+ * next. A formula that is refused, too large or too slow keeps its source, which
+ * stays in the DOM either way because review notes are anchored to it.
  */
 export class MathPreviewClient {
   private worker?: Worker;
+  private ready?: Promise<Worker | undefined>;
   private settleJob?: (markup?: string) => void;
   private settleBoot?: (ready: boolean) => void;
   private idleTimer?: ReturnType<typeof setTimeout>;
   private queue: Promise<void> = Promise.resolve();
   private seq = 0;
   private disposed = false;
-  private readonly runs = new WeakMap<HTMLElement, number>();
+  private readonly runs = new WeakMap<HTMLElement, AbortController>();
 
   constructor(private readonly win: Window, private readonly opts: MathPreviewClientOptions = {}) {}
 
   /** Cancels the render in progress for `container`, if any. */
   cleanupContainer(container: HTMLElement): void {
-    this.runs.set(container, (this.runs.get(container) ?? 0) + 1);
+    this.runs.get(container)?.abort();
+    this.runs.delete(container);
   }
 
   enhanceContainer(
@@ -257,13 +261,15 @@ export class MathPreviewClient {
   ): void {
     this.cleanupContainer(container);
     const blocks = Array.from(container.querySelectorAll<HTMLElement>("[data-math]"));
-    if (blocks.length === 0) return;
-    const run = this.runs.get(container);
-    const isCurrent = (): boolean =>
-      !this.disposed && this.runs.get(container) === run && opts.signal?.aborted !== true;
+    if (blocks.length === 0 || opts.signal?.aborted) return;
+    const run = new AbortController();
+    this.runs.set(container, run);
+    const cancel = (): void => run.abort();
+    opts.signal?.addEventListener("abort", cancel);
     this.queue = this.queue
-      .then(() => this.renderBlocks(blocks, isCurrent, opts.onEnhanced))
-      .catch(() => undefined);
+      .then(() => this.renderBlocks(blocks, run.signal, opts.onEnhanced))
+      .catch(() => undefined)
+      .finally(() => opts.signal?.removeEventListener("abort", cancel));
   }
 
   dispose(): void {
@@ -271,8 +277,12 @@ export class MathPreviewClient {
     this.stopWorker();
   }
 
-  private async renderBlocks(blocks: readonly HTMLElement[], isCurrent: () => boolean, onEnhanced?: () => void): Promise<void> {
+  private async renderBlocks(blocks: readonly HTMLElement[], signal: AbortSignal, onEnhanced?: () => void): Promise<void> {
+    const isCurrent = (): boolean => !this.disposed && !signal.aborted;
     if (!isCurrent()) return;
+    const cancelled = new Promise<undefined>((resolve) => {
+      signal.addEventListener("abort", () => resolve(undefined), { once: true });
+    });
     clearTimeout(this.idleTimer);
     const markups = new Map<string, string | undefined>();
     let hangs = 0;
@@ -280,9 +290,10 @@ export class MathPreviewClient {
       const tex = dataset.math ?? "";
       if (markups.has(tex)) continue;
       if (markups.size >= MAX_EXPRESSIONS || hangs >= MAX_HANGS) break;
-      const worker = this.worker ?? await this.startWorker();
+      // A worker that is still loading is as useful to the next render as to this one.
+      const worker = await Promise.race([this.readyWorker(), cancelled]);
       if (!worker || !isCurrent()) break;
-      markups.set(tex, await this.runJob(worker, tex));
+      markups.set(tex, await this.runJob(worker, tex, signal));
       if (!this.worker) hangs += 1;
       if (!isCurrent()) break;
     }
@@ -316,11 +327,12 @@ export class MathPreviewClient {
   }
 
   /** Resolves once the script has loaded and answered, so its download never counts against a formula. */
-  private startWorker(): Promise<Worker | undefined> {
+  private readyWorker(): Promise<Worker | undefined> {
+    if (this.ready) return this.ready;
     const worker = this.createWorker();
     if (!worker) return Promise.resolve(undefined);
     this.worker = worker;
-    return new Promise((resolve) => {
+    return this.ready = new Promise((resolve) => {
       const timer = setTimeout(() => this.stopWorker(), this.opts.bootTimeoutMs ?? BOOT_TIMEOUT_MS);
       this.settleBoot = (ready) => {
         clearTimeout(timer);
@@ -352,12 +364,21 @@ export class MathPreviewClient {
     }
   }
 
-  private runJob(worker: Worker, tex: string): Promise<string | undefined> {
+  private runJob(worker: Worker, tex: string, signal: AbortSignal): Promise<string | undefined> {
     if (new TextEncoder().encode(tex).byteLength > MAX_TEX_BYTES) return Promise.resolve(undefined);
     return new Promise((resolve) => {
-      const timer = setTimeout(() => this.stopWorker(), this.opts.jobTimeoutMs ?? JOB_TIMEOUT_MS);
+      // Nothing interrupts a worker in the middle of a formula: one that takes too long
+      // ends with its worker, which other readers would then have to start again.
+      const allow = (ms: number) => setTimeout(() => this.stopWorker(), ms);
+      let timer = allow(this.opts.jobTimeoutMs ?? JOB_TIMEOUT_MS);
+      const hurry = (): void => {
+        clearTimeout(timer);
+        timer = allow(CANCEL_GRACE_MS);
+      };
+      signal.addEventListener("abort", hurry);
       this.settleJob = (markup) => {
         clearTimeout(timer);
+        signal.removeEventListener("abort", hurry);
         this.settleJob = undefined;
         resolve(markup);
       };
@@ -369,6 +390,7 @@ export class MathPreviewClient {
     clearTimeout(this.idleTimer);
     this.worker?.terminate();
     this.worker = undefined;
+    this.ready = undefined;
     this.settleBoot?.(false);
     this.settleJob?.();
   }

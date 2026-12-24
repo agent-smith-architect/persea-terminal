@@ -50,9 +50,10 @@ const STAGED_MEDIA_TYPES = new Set(["image/png", "image/jpeg", "image/gif", "ima
 const STAGED_FILE_MEDIA_TYPE = /^[a-z0-9][a-z0-9!#$&^_.+-]{0,63}\/[a-z0-9][a-z0-9!#$&^_.+-]{0,127}$/;
 const IMAGE_ROUTE_MAX_BYTES = 10 * 1024 * 1024;
 
-/** True for a path the server would have chosen for an attachment. */
-export function isStagedAttachmentPath(path: string): boolean {
-  return path.length <= STAGED_IMAGE_PATH_MAX && (STAGED_FILE_PATH.test(path) || STAGED_IMAGE_PATH.test(path));
+/** True for a path the server would have chosen for an attachment in `realm`, which has a directory of its own. */
+export function isStagedAttachmentPath(path: string, realm: string): boolean {
+  return path.length <= STAGED_IMAGE_PATH_MAX && path.includes(`/${realm}/`)
+    && (STAGED_FILE_PATH.test(path) || STAGED_IMAGE_PATH.test(path));
 }
 
 function refusalKind(status: number): ImageStagingFailureKind {
@@ -276,7 +277,7 @@ export class StagedTextSaveError extends Error {
   }
 }
 
-async function saveFailure(response: ImageStagingResponse): Promise<StagedTextSaveFailure> {
+async function stagedTextFailure(response: ImageStagingResponse): Promise<StagedTextSaveFailure> {
   switch (response.status) {
     case 412: return "conflict";
     case 413: return "too_large";
@@ -291,6 +292,27 @@ async function saveFailure(response: ImageStagingResponse): Promise<StagedTextSa
     }
     default: return "unavailable";
   }
+}
+
+/** Reads what a staged text attachment holds now. Fails like a save does. */
+export async function readStagedText(
+  realm: string,
+  path: string,
+  signal?: AbortSignal,
+  fetcher: ImageStagingFetch = boundedTransfer,
+): Promise<Uint8Array> {
+  let response: Response;
+  try {
+    response = await fetcher(`/api/files/raw?${new URLSearchParams({ realm, path })}`, {
+      method: "GET", cache: "no-store", credentials: "same-origin", ...(signal ? { signal } : {}),
+    }) as Response;
+  } catch (error) {
+    if (signal?.aborted) throw error;
+    throw new StagedTextSaveError("network");
+  }
+  if (!response.ok) throw new StagedTextSaveError(await stagedTextFailure(response));
+  if (response.headers.get("X-Persea-File-Truncated") === "true") throw new StagedTextSaveError("unavailable");
+  return new Uint8Array(await response.arrayBuffer());
 }
 
 /**
@@ -329,7 +351,7 @@ export async function saveStagedText(
     if (signal.aborted) throw error;
     throw new StagedTextSaveError("network");
   }
-  if (response.status !== 200) throw new StagedTextSaveError(await saveFailure(response));
+  if (response.status !== 200) throw new StagedTextSaveError(await stagedTextFailure(response));
   const staged = await readStagedResponse(response, parseStagedFileResponse);
   if (!staged || staged.path !== path || staged.bytes !== content.byteLength) throw new StagedTextSaveError("network");
   return staged;
