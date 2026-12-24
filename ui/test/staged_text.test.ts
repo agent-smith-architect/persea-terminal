@@ -1,8 +1,9 @@
 import { attachmentDisplayLabel, attachmentFileName } from "../src/composer_attachments";
 import { sha256HexUtf8 } from "../src/file_review_host";
 import { isStagedAttachmentPath, saveStagedText, StagedTextSaveError, type CSRFSource, type ImageStagingFetch, type ImageStagingResponse } from "../src/image_staging_client";
-import { publishStagedFileChanged, publishStagedFileMissing, rememberStagedFileName, stagedFileName, subscribeStagedFiles } from "../src/staged_files";
+import { publishStagedFileChanged, publishStagedFileMissing, rememberStagedFileName, stagedFileName, subscribeStagedFiles, type StagedFileChange } from "../src/staged_files";
 import { decodeEditableText, encodeEditableText, StagedTextEditor, type StagedTextFile } from "../src/staged_text_editor";
+import { StagedTextFollower } from "../src/staged_text_follower";
 import { fakeDoc, type FakeNode } from "./fake_dom";
 
 const assert = {
@@ -13,6 +14,12 @@ const assert = {
   deepEqual(actual: unknown, expected: unknown, message?: string): void { this.equal(JSON.stringify(actual), JSON.stringify(expected), message); },
 };
 const bytes = (text: string): Uint8Array => new TextEncoder().encode(text);
+async function until(done: () => boolean): Promise<void> {
+  for (const end = Date.now() + 5_000; !done();) {
+    if (Date.now() > end) throw new Error("timed out");
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  }
+}
 const ID = "0123456789abcdef0123456789abcdef";
 const PATH = `/var/lib/persea-terminal-staging/local/file-${ID}.txt`;
 const BASE = "a".repeat(64);
@@ -184,6 +191,175 @@ async function testEvents(): Promise<void> {
   });
 }
 
+/** Follows an upload of `initial`. Each reading of the file waits until the test answers it. */
+function followUpload(initial: string, upload = new File([initial], "notes.md", { type: "text/markdown" })) {
+  const readings: Array<{ signal: AbortSignal; resolve(content: Uint8Array): void; reject(error: Error): void }> = [];
+  let begun = (): void => undefined;
+  const changes: boolean[] = [];
+  const follower: StagedTextFollower = new StagedTextFollower(PATH, upload, () => { changes.push(follower.isCertain); }, (_realm, _path, signal) =>
+    new Promise((resolve, reject) => {
+      readings.push({ signal, resolve, reject });
+      begun();
+    }));
+  /** Brings news up to the reading it leads to. */
+  const follow = async (change: Partial<StagedFileChange> = {}) => {
+    const at = readings.length;
+    const reads = new Promise<void>((resolve) => { begun = resolve; });
+    const over = follower.follow({ realm: "local", path: PATH, ...change });
+    await Promise.race([over, reads]);
+    return {
+      isGivenUp: () => readings[at]!.signal.aborted,
+      finds: async (text: string) => { readings[at]!.resolve(bytes(text)); await over; },
+      fails: async (kind: StagedTextSaveError["kind"]) => { readings[at]!.reject(new StagedTextSaveError(kind)); await over; },
+    };
+  };
+  return {
+    follower, follow, readings, changes,
+    save: async (base: string, text: string) => follow({ baseSha256: await sha256HexUtf8(base), content: bytes(text) }),
+    state: async () => [await follower.file.text(), follower.isCertain ? "certain" : "uncertain"],
+  };
+}
+
+async function testFollowerReadings(): Promise<void> {
+  for (const expiry of ["read", "told"] as const) {
+    const { follower, save, state } = followUpload("initial");
+    const older = await save("initial", "A");
+    const newer = await save("A", "B");
+    assert.deepEqual([older.isGivenUp(), newer.isGivenUp()], [true, false], "a newer save makes the older reading pointless");
+    if (expiry === "read") await newer.fails("expired");
+    else follower.end();
+    assert.equal(newer.isGivenUp(), true, "nothing is read once the file is gone");
+    await older.finds("A");
+    if (expiry === "told") await newer.finds("something else");
+    assert.deepEqual([follower.isGone, await state()], [true, ["B", "certain"]], `${expiry}: an answer that comes too late changes nothing`);
+    assert.deepEqual([follower.file.name, follower.file.type], ["notes.md", "text/markdown"]);
+  }
+
+  const { follower, save, state } = followUpload("initial");
+  const older = await save("initial", "A");
+  const newer = await save("A", "B");
+  await older.fails("expired");
+  assert.equal(follower.isGone, false, "nor does a refusal");
+  await newer.finds("C");
+  assert.deepEqual(await state(), ["C", "certain"], "the last reading knows best");
+  await (await save("C", "D")).fails("network");
+  assert.deepEqual([follower.isGone, await state()], [false, ["D", "certain"]], "without an answer the file may still be there");
+
+  // Two more saves at once, the last one large, and then the answer about the first.
+  const busy = followUpload("initial");
+  const reading = await busy.save("initial", "A");
+  const large = "C".repeat(16 << 20);
+  const news = await Promise.all([["A", "B"], ["B", large]].map(async ([base, text]) =>
+    ({ realm: "local", path: PATH, baseSha256: await sha256HexUtf8(base!), content: bytes(text!) })));
+  busy.changes.length = 0;
+  for (const change of news) void busy.follower.follow(change);
+  assert.deepEqual([reading.isGivenUp(), busy.follower.isCertain], [true, false], "a save counts as soon as it is heard of");
+  await reading.finds("A");
+  await until(() => busy.changes.length === 2);
+  assert.deepEqual(busy.changes, [false, true], "not certain until every text is hashed");
+  assert.equal(busy.follower.file.size, large.length);
+
+  // The operator changed the file on disk after attaching it, so its hash is out of reach.
+  const changed = new File(["initial"], "notes.md");
+  Object.defineProperty(changed, "arrayBuffer", { value: () => Promise.reject(new DOMException("changed", "NotReadableError")) });
+  const unreadable = followUpload("initial", changed);
+  const first = await unreadable.save("initial", "A");
+  assert.equal(unreadable.follower.isCertain, false);
+  await first.finds("A");
+  assert.deepEqual(await unreadable.state(), ["A", "certain"]);
+}
+
+async function testFollowerOrder(): Promise<void> {
+  // The second save is heard of first, and the file is gone at once.
+  const late = followUpload("initial");
+  await (await late.save("A", "B")).fails("expired");
+  assert.deepEqual([late.follower.isGone, await late.state()], [true, ["initial", "uncertain"]], "something newer exists, but is it the newest?");
+  await late.save("initial", "A");
+  assert.deepEqual(await late.state(), ["B", "certain"], "the missing save completes the chain");
+  assert.equal(late.readings.length, 1, "a file that is gone is not read again");
+
+  // Three saves heard of in every order, and the file read after any of them,
+  // finding any text that can be there by then, or never. The text is not called
+  // certain unless it is the newest one heard of, and in the end it always is.
+  const orders = (left: number[]): number[][] => left.length === 0 ? [[]]
+    : left.flatMap((n) => orders(left.filter((other) => other !== n)).map((rest) => [n, ...rest]));
+  let count = 0;
+  for (const order of orders([1, 2, 3])) {
+    const readings: Array<readonly [after: number, found: number]> = [[-1, 0]];
+    for (let after = 0; after <= 3; after += 1) {
+      for (let found = Math.max(0, ...order.slice(0, after)); found <= 3; found += 1) readings.push([after, found]);
+    }
+    for (const [after, found] of readings) {
+      count += 1;
+      const { follower, follow, save, state } = followUpload("0");
+      if (after < 0) follower.end();
+      let newest = 0;
+      for (let heard = 0; heard <= 3; heard += 1) {
+        const name = `${order}, read ${found} after ${after}, heard ${heard}`;
+        if (heard > 0) {
+          const n = order[heard - 1]!;
+          await save(String(n - 1), String(n));
+          newest = Math.max(newest, n);
+        }
+        if (heard === after) {
+          await (await follow()).finds(String(found));
+          newest = found;
+          follower.end();
+        }
+        const [text, certainty] = await state();
+        if (certainty === "certain") assert.equal(text, String(newest), name);
+        if (after < 0) assert.equal(certainty, newest === heard ? "certain" : "uncertain", name);
+        if (heard === after || heard === 3) assert.equal(certainty, "certain", name);
+      }
+    }
+  }
+  assert.equal(count, 56);
+
+  // "0>1" is the news that 1 was saved over 0, "=1" a reading that finds 1. The
+  // upload is 0, and the file is gone in the end.
+  for (const [news, ...known] of [
+    ["0>1 1>0 0>2", "2", "certain"], // an undo, heard of in order
+    ["0>1 =1 1>0", "0", "certain"], // the same after a reading
+    ["0>1 1>2 0>1", "2", "certain"], // a save announced twice
+    ["=2 0>1 1>2", "2", "certain"], // old news after a reading
+    // An undo with news out of order or missing: the texts alone would mislead.
+    ["1>0 0>1 0>2", "0", "uncertain"],
+    ["=1 1>0 0>1", "1", "uncertain"],
+    ["0>1 2>0", "1", "uncertain"],
+    ["0>1 1>2 3>1", "2", "uncertain"],
+    ["1>2 2>1", "0", "uncertain"],
+  ] as const) {
+    const { follower, follow, save, state } = followUpload("0");
+    for (const item of news.split(" ")) {
+      const [base, text] = item.split(/[>=]/) as [string, string];
+      if (base) await save(base, text);
+      else await (await follow()).finds(text);
+    }
+    follower.end();
+    assert.deepEqual(await state(), known, news);
+  }
+
+  // Old news that comes all at once changes nothing.
+  const read = followUpload("0");
+  for (const n of [1, 2]) await read.save(String(n - 1), String(n));
+  await (await read.save("2", "3")).finds("3");
+  read.follower.end();
+  await Promise.all([read.save("0", "1"), read.save("1", "2")]);
+  assert.deepEqual(await read.state(), ["3", "certain"]);
+
+  // More saves than are kept: only a reading helps.
+  for (const isGone of [true, false]) {
+    const many = followUpload("0");
+    let last = await many.save("0", "1");
+    for (let n = 1; n <= 16; n += 1) last = await many.save(String(n), String(n + 1));
+    assert.deepEqual(await many.state(), ["16", "uncertain"]);
+    if (isGone) many.follower.end();
+    else await last.finds("17");
+    await many.save("15", "16");
+    assert.deepEqual(await many.state(), isGone ? ["16", "uncertain"] : ["17", "certain"]);
+  }
+}
+
 /** One preview with an editor on a server that holds `disk`. */
 function makeEditor(disk: Map<string, string | undefined>) {
   const log: string[] = [];
@@ -269,12 +445,41 @@ async function testInterruptedEdits(): Promise<void> {
   await leaving.begin(pathOf(1));
   leaving.type("saved late");
   const saving = leaving.editor.save();
-  while (disk.get(pathOf(1)) !== "saved late") await new Promise((resolve) => setTimeout(resolve, 1));
+  await until(() => disk.get(pathOf(1)) === "saved late");
   leaving.editor.dispose();
   leaving.server.release();
   await saving;
   disk.set(pathOf(1), "edited on");
   assert.equal(await makeEditor(disk).begin(pathOf(1)), "edited on", "a saved text is no unsaved edit");
+
+  // The answer to that save may even come when the same words are an unsaved
+  // edit again: brought back and left once more, or typed anew over newer text.
+  for (const typed of [false, true]) {
+    disk.set(pathOf(1), "old");
+    const slow = makeEditor(disk);
+    slow.server.hold = true;
+    await slow.begin(pathOf(1));
+    slow.type("preferred text");
+    const answer = slow.editor.save();
+    await until(() => disk.get(pathOf(1)) === "preferred text");
+    slow.editor.dispose();
+    disk.set(pathOf(1), "other version");
+    const again = makeEditor(disk);
+    assert.equal(await again.begin(pathOf(1)), "preferred text");
+    if (typed) {
+      again.editor.escape();
+      again.press("discard");
+      assert.equal(await again.begin(pathOf(1)), "other version");
+      again.type("preferred text");
+    }
+    again.editor.dispose();
+    slow.server.release();
+    await answer;
+    const back = makeEditor(disk);
+    assert.equal(await back.begin(pathOf(1)), "preferred text", "the answer is about the first edit only");
+    await back.editor.save();
+    assert.equal(disk.get(pathOf(1)), typed ? "preferred text" : "other version", "each edit still replaces the text it was made to");
+  }
 
   for (let n = 1; n <= 17; n += 1) {
     disk.set(pathOf(n), "old");
@@ -347,6 +552,8 @@ async function main(): Promise<void> {
   testNames();
   testLongNames();
   await testEvents();
+  await testFollowerReadings();
+  await testFollowerOrder();
   // The editor sends the page's own CSRF token with a save.
   Object.assign(fakeDoc, { cookie: `__Host-persea-terminal-csrf=${"t".repeat(43)}` });
   Object.defineProperty(globalThis, "document", { configurable: true, value: fakeDoc });

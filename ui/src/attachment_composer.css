@@ -331,14 +331,15 @@
 }
 .attachment-page__composer-chip[data-status="uploading"] { opacity: .85; }
 .attachment-page__composer-chip[data-status="failed"] { border-color: #7a3b3b; color: #ffb4ab; }
-.attachment-page__composer-chip-label,
-.attachment-page__composer-chip-note {
+.attachment-page__composer-chip-label {
   overflow: hidden;
   min-width: 0;
+  max-width: 12rem;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.attachment-page__composer-chip-label { max-width: 12rem; }
+/* Says what went wrong and what to do; a phone has no tooltip for a cut text. */
+.attachment-page__composer-chip-note { min-width: 0; overflow-wrap: anywhere; }
 .attachment-page__composer-chip-size { flex: 0 0 auto; color: #7f98ab; }
 /* The name and size of a staged attachment are one button that previews it.
    It keeps the chip's colours and is told apart from Remove by its underlined

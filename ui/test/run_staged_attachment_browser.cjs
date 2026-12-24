@@ -10,7 +10,8 @@
 //   4. Over-limit text stays previewable and says why it cannot be edited.
 //   5. No file browser for the realm: the chip is a plain label.
 //   6. Phone, workspace, and standalone /file behave the same way.
-//   7. A file the server dropped before its time cannot be inserted any more.
+//   7. A file the server dropped before its time cannot be inserted any more,
+//      and is attached again only with the latest text.
 
 const assert = require("node:assert/strict");
 const path = require("node:path");
@@ -115,6 +116,24 @@ async function main() {
     await tab.locator(".persea-fb__edit-btn").click();
     return tab;
   };
+  // The server takes the next matching request from `page`, but its answer waits.
+  const holdAnswer = async (page, url) => {
+    let release, took;
+    const released = new Promise((resolve) => { release = resolve; });
+    const answer = { release, taken: new Promise((resolve) => { took = resolve; }) };
+    await page.route(url, async (route) => {
+      const response = await route.fetch();
+      // Delivered, or given up by the page.
+      answer.over = new Promise((resolve) => {
+        for (const event of ["requestfinished", "requestfailed"]) page.on(event, (request) => { if (request === route.request()) resolve(); });
+      });
+      took();
+      await released;
+      await route.fulfill({ response }).catch(() => undefined);
+    }, { times: 1 });
+    return answer;
+  };
+  const chipNote = (page) => page.locator(`${failedChip} .attachment-page__composer-chip-note`).textContent();
   const retry = async (page) => {
     await page.getByRole("button", { name: "Retry file 1 of 1" }).click();
     await page.locator(chipOpen).waitFor();
@@ -327,27 +346,20 @@ async function main() {
         // The server takes the first tab's save, but its answer is slow.
         const first = await editInTab(terminal, stagedPath, "base");
         await first.locator(editor).fill("first save\n");
-        let answer;
-        const slow = new Promise((resolve) => { answer = resolve; });
-        let taken;
-        const saved = new Promise((resolve) => { taken = resolve; });
-        await first.route("**/api/session-files?*", async (route) => {
-          const response = await route.fetch();
-          taken();
-          await slow;
-          await route.fulfill({ response });
-        });
+        const saving = await holdAnswer(first, "**/api/session-files?*");
         await first.keyboard.press("Control+s");
-        await saved;
+        await saving.taken;
         const second = await editInTab(terminal, stagedPath, "first save");
         const last = `${"second save ".repeat(300)}\n`;
         await second.locator(editor).fill(last);
         await second.keyboard.press("Control+s");
+        // This tab must be done with the file, or it is the one to find it gone.
+        await waitText(second, ".persea-fb__code", "second save");
         await waitChip(page, "Preview clipboard.txt, 4 KB");
 
         if (vanishes) await control({ stagedExpire: stagedPath });
         const readBack = page.waitForResponse(/\/api\/files\/raw\?/);
-        answer();
+        saving.release();
         await (await readBack).finished();
         if (!vanishes) {
           await waitText(first, ".persea-fb__code", "second save");
@@ -380,10 +392,85 @@ async function main() {
       await finish();
     });
 
+    await run("a slow answer about an older save does not come back once the file is gone", async () => {
+      await setup();
+      const terminal = await openPage({}, [404]);
+      const { page, finish } = terminal;
+      await openTerminal(page);
+      await attach(page, "clipboard.txt", Buffer.from("base\n"));
+      const [{ path: stagedPath }] = (await staged()).files;
+      const tab = await editInTab(terminal, stagedPath, "base");
+      const older = await holdAnswer(page, "**/api/files/raw?*");
+      await tab.locator(editor).fill("a".repeat(1500));
+      await tab.keyboard.press("Control+s");
+      await older.taken;
+      await waitChip(page, "Preview clipboard.txt, 2 KB");
+      await waitText(tab, ".persea-fb__code", "aaa");
+      await tab.locator(".persea-fb__edit-btn").click();
+      await tab.locator(editor).fill("b".repeat(4000));
+      await page.route("**/api/files/raw?*", async (route) => {
+        await control({ stagedExpire: stagedPath });
+        await route.continue();
+      });
+      await tab.keyboard.press("Control+s");
+      await page.locator(failedChip).waitFor();
+      older.release();
+      await older.over;
+      await page.waitForTimeout(100);
+      assert.equal(await page.locator(`${failedChip} .attachment-page__composer-chip-size`).textContent(), "4 KB");
+      assert.equal(await retry(page), "b".repeat(4000));
+      await finish();
+    });
+
+    await run("without the save before it, the latest text is not certain and Retry waits", async () => {
+      await setup();
+      const terminal = await openPage({}, [404]);
+      const { page, finish } = terminal;
+      await openTerminal(page);
+      await attach(page, "clipboard.txt", Buffer.from("initial"));
+      const [{ path: stagedPath }] = (await staged()).files;
+      const first = await editInTab(terminal, stagedPath, "initial");
+      await first.locator(editor).fill("first save\n");
+      const saving = await holdAnswer(first, "**/api/session-files?*");
+      await first.keyboard.press("Control+s");
+      await saving.taken;
+      const second = await editInTab(terminal, stagedPath, "first save");
+      const last = "last".repeat(1000);
+      await second.locator(editor).fill(last);
+      // The composer hears of the second save only, and cannot read the file any more.
+      await page.route("**/api/files/raw?*", async (route) => {
+        await control({ stagedExpire: stagedPath });
+        await route.continue();
+      });
+      await second.keyboard.press("Control+s");
+      await page.locator(failedChip).waitFor();
+      assert.equal(await chipNote(page), "Staged file expired \u2014 re-attach to upload latest text");
+      assert.deepEqual(await page.locator(`${failedChip} button`).evaluateAll((buttons) => buttons.map((button) => button.getAttribute("aria-label"))), ["Remove file 1 of 1"]);
+      saving.release();
+      await page.getByRole("button", { name: "Retry file 1 of 1" }).waitFor();
+      assert.equal(await chipNote(page), "Staged file expired \u2014 Retry");
+
+      // More news of the old file does not touch the new upload.
+      let send;
+      const held = new Promise((resolve) => { send = resolve; });
+      await page.route("**/api/session-files?*", async (route) => { await held; await route.continue(); }, { times: 1 });
+      await page.getByRole("button", { name: "Retry file 1 of 1" }).click();
+      const uploading = page.locator('.attachment-page__composer-chip[data-status="uploading"]');
+      await uploading.waitFor();
+      await second.evaluate((path) => new BroadcastChannel("persea-staged-text-v1").postMessage(
+        { realm: "local", path, baseSha256: "0".repeat(64), content: new TextEncoder().encode("old") }), stagedPath);
+      await page.waitForTimeout(100);
+      assert.equal(await uploading.count(), 1);
+      send();
+      await page.locator(chipOpen).waitFor();
+      assert.equal(content((await staged()).files.at(-1)).toString(), last);
+      await finish();
+    });
+
     await run("a file the server dropped early leaves the composer", async () => {
       await setup();
       const terminal = await openPage({}, [404]);
-      const { page, context, watch, finish } = terminal;
+      const { page, finish } = terminal;
       await openTerminal(page);
       for (const name of ["one", "two", "three"]) await attach(page, `${name}.txt`, Buffer.from(name));
       const paths = (await staged()).files.map((file) => file.path);
@@ -395,7 +482,7 @@ async function main() {
       await waitText(page, `${drawerSel} .persea-fb__notice-title`, "This attachment has expired");
       await failedCount(1);
       assert.deepEqual(await statuses(), ["failed", "staged", "staged"]);
-      assert.equal(await page.locator(`${failedChip} .attachment-page__composer-chip-note`).textContent(), "Staged file expired \u2014 Retry");
+      assert.equal(await chipNote(page), "Staged file expired \u2014 Retry");
 
       // Gone between the two requests of one preview.
       await page.route("**/api/files/stat?*", async (route) => {
@@ -410,13 +497,19 @@ async function main() {
         assert.equal(await page.locator(`${drawerSel} .persea-fb__${part}`).isVisible(), false, `${part} belongs to a file that is there`);
       }
 
-      // Found out in another tab.
+      // Found out in another tab. The composer gives up what it was still reading.
+      const tab = await editInTab(terminal, paths[2], "three");
+      const reading = await holdAnswer(page, "**/api/files/raw?*");
+      await tab.locator(editor).fill("three again");
+      await tab.keyboard.press("Control+s");
+      await reading.taken;
+      const givenUp = page.waitForEvent("requestfailed", (request) => request.url().includes("/api/files/raw"));
       await control({ stagedExpire: paths[2] });
-      const tab = await context.newPage();
-      watch(tab);
-      await tab.goto(`${fixture.origin}/file?realm=local&path=${encodeURIComponent(paths[2])}`);
+      await tab.reload();
       await waitText(tab, ".persea-fb__notice-title", "This attachment has expired");
       await failedCount(3);
+      await givenUp;
+      reading.release();
 
       // Retry gives the file a path that works, and only that one is inserted.
       await page.locator(".persea-file-drawer__close").click();
@@ -678,7 +771,32 @@ async function main() {
       assert.equal(await page.locator(".persea-fb__edit-prompt").isVisible(), false);
       await settled.press("Escape");
       await rewrite("a better idea\n");
-      assert.equal(await (await edit(one, "a better idea")).inputValue(), "a better idea\n");
+      const better = await edit(one, "a better idea");
+      assert.equal(await better.inputValue(), "a better idea\n");
+
+      // A save is still waiting for its answer when its view goes away. The
+      // operator finds newer text, and types the same words again over that:
+      // the late answer is about the first edit, not about this one.
+      await better.fill("preferred text\n");
+      const saving = await holdAnswer(page, "**/api/session-files?*");
+      await page.keyboard.press("Control+s");
+      await saving.taken;
+      await leave("Solo");
+      await rewrite("other version\n");
+      const restored = await edit(one, "other version");
+      assert.equal(await restored.inputValue(), "preferred text\n");
+      await restored.press("Escape");
+      await page.locator(".persea-fb__edit-discard").click();
+      await waitText(page, `${drawerSel} .persea-fb__code`, "other version");
+      await page.locator(`${drawerSel} .persea-fb__edit-btn`).click();
+      await page.locator(editor).fill("preferred text\n");
+      await leave("Other");
+      const heard = page.evaluate(() => new Promise((resolve) => {
+        new BroadcastChannel("persea-staged-text-v1").addEventListener("message", () => resolve());
+      }));
+      saving.release();
+      await heard;
+      assert.equal(await (await edit(one, "other version")).inputValue(), "preferred text\n");
       await finish();
     });
 

@@ -1,4 +1,5 @@
 import type { ComposerSegment } from "./composer";
+import type { StagedTextFollower } from "./staged_text_follower";
 
 // Pure attachment-domain logic for the composer's image staging: the
 // attachment model, clipboard triage, serialization inputs, and the closed
@@ -52,8 +53,9 @@ export type ComposerAttachment = {
   expiresAt?: string;
   error?: string;
   abort?: AbortController;
-  // Which reading of the staged file `file` is, once an edit made one needed.
-  reading?: number;
+  // Follows the edits of the staged file, and news of earlier ones after it
+  // has expired. A new upload gets a new one.
+  follower?: StagedTextFollower;
 };
 
 // The four image types that route through POST /api/session-images (with
@@ -203,6 +205,11 @@ export function stagedCount(attachments: readonly ComposerAttachment[]): number 
 
 export function failedCount(attachments: readonly ComposerAttachment[]): number {
   return attachments.filter((attachment) => attachment.status === "failed").length;
+}
+
+// Retry must not bring back an older text than the last one saved.
+export function canRetryAttachment({ file, follower }: ComposerAttachment): boolean {
+  return file !== undefined && follower?.isCertain !== false;
 }
 
 // Insert is disabled while any upload is in flight, with a persistent reason

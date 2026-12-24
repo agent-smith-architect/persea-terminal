@@ -9,6 +9,7 @@ import {
   attachmentFailureStatus,
   attachmentSizeLabel,
   attachmentUploadBlockReason,
+  canRetryAttachment,
   formatStagedAttachmentTTL,
   imageStagingFailureCopy,
   stagedArtifactSegments,
@@ -42,14 +43,13 @@ import {
   readStoredComposerDraft,
   writeStoredComposerDraft,
 } from "./composer_draft_store";
-import { sha256HexBytes } from "./file_review_host";
 import type { ReviewComposerStageResult } from "./file_review_notes";
-import { readStagedText, StagedTextSaveError } from "./image_staging_client";
 import type { InputDelivery } from "./input_results";
 import { bindKeyboardPreservingActivation } from "./keyboard_preserving_button";
 import { DEFAULT_COMPOSER_FONT_SIZE } from "./operator_preferences";
 import type { ComposerDensity, ComposerMode, ComposerPanelSize, PreferencesV1 } from "./preferences";
-import { rememberStagedFileName, subscribeStagedFiles, type StagedFileChange } from "./staged_files";
+import { rememberStagedFileName, subscribeStagedFiles } from "./staged_files";
+import { StagedTextFollower } from "./staged_text_follower";
 import { bindGenerationFencedClickActivation, bindTapActivation } from "./tap_activation";
 import { copyTextDeviceLocal } from "./terminal_links_ui";
 import {
@@ -384,7 +384,6 @@ export class Composer {
   private readonly historyActivationCleanups: Array<() => void> = [];
   private readonly unsubscribeHistory: () => void;
   private readonly unsubscribeStagedFiles: () => void;
-  private stagedReadings = 0;
   private fontSize: number;
 
   constructor(private readonly options: ComposerOptions) {
@@ -713,9 +712,11 @@ export class Composer {
 
     this.unsubscribeHistory = subscribeComposerHistory(this.onHistoryStoreChange);
     this.unsubscribeStagedFiles = subscribeStagedFiles({
-      changed: (change) => { void this.followStagedFile(change); },
+      changed: (change) => {
+        for (const { follower } of this.attachments) if (follower?.path === change.path) void follower.follow(change);
+      },
       missing: (path) => {
-        const attachment = this.stagedAttachment(path);
+        const attachment = this.attachments.find((candidate) => candidate.status === "staged" && candidate.path === path);
         if (!attachment) return;
         this.expireAttachment(attachment);
         this.render();
@@ -1610,7 +1611,7 @@ export class Composer {
   }
 
   private chipSignature(attachment: ComposerAttachment): string {
-    return JSON.stringify([attachment.status, attachment.error, attachment.file !== undefined, this.previewPath(attachment)]);
+    return JSON.stringify([attachment.status, attachment.error, canRetryAttachment(attachment), this.previewPath(attachment)]);
   }
 
   // Retires a chip's event-state fences with its node, so repeated upload
@@ -1672,7 +1673,7 @@ export class Composer {
       note.textContent = attachment.error ?? imageStagingFailureCopy("network");
       note.title = note.textContent;
       chip.append(note);
-      if (attachment.file) {
+      if (canRetryAttachment(attachment)) {
         retry = this.chipButton("Retry");
         bind(retry, () => this.retryAttachment(attachment));
         chip.append(retry);
@@ -1703,59 +1704,34 @@ export class Composer {
     labelControl(chip.remove, `Remove ${position}`);
   }
 
-  private stagedAttachment(path: string): ComposerAttachment | undefined {
-    return this.destroyed ? undefined
-      : this.attachments.find((candidate) => candidate.status === "staged" && candidate.path === path);
-  }
-
   // The server no longer has the file: its time is over, or it made room for
-  // others. The path must not reach a prompt any more, and Retry uploads the
-  // text as it was last.
+  // others. The path must not reach a prompt any more. Retry uploads the latest
+  // text, and is not offered while there may be a newer one than the composer has.
   private expireAttachment(attachment: ComposerAttachment): void {
+    if (attachment.status === "staged") this.attachmentFailures += 1;
     attachment.status = "failed";
     attachment.path = undefined;
-    attachment.error = "Staged file expired — Retry";
-    this.attachmentFailures += 1;
+    attachment.follower?.end();
+    attachment.error = canRetryAttachment(attachment)
+      ? "Staged file expired \u2014 Retry"
+      : "Staged file expired \u2014 re-attach to upload latest text";
   }
 
-  // An attachment was edited from the file preview, here or in another tab.
-  // Its path in the draft stays right, but Retry after expiry must upload the
-  // text as last saved, and saves are not heard of in the order the server
-  // took them. So the file is read back, and the latest reading wins.
-  private async followStagedFile({ realm, path, content, baseSha256 }: StagedFileChange): Promise<void> {
-    const attachment = this.stagedAttachment(path);
-    if (!attachment) return;
-    const { file, serverId } = attachment;
-    const isSameUpload = (): boolean =>
-      !this.destroyed && attachment.serverId === serverId && this.attachments.includes(attachment);
-
-    // A save on top of the very text held here can only be the next one. It
-    // counts at once: the file or the connection may be gone before the answer.
-    if (content && file) {
-      const held = await file.arrayBuffer().then((bytes) => sha256HexBytes(new Uint8Array(bytes))).catch(() => undefined);
-      if (held === baseSha256 && isSameUpload() && attachment.file === file) this.holdAttachmentText(attachment, content);
+  // An attachment was edited from the file preview, here or in another tab. Its
+  // path in the draft stays right, but Retry after expiry must upload the text
+  // as last saved.
+  private syncStagedFile(attachment: ComposerAttachment): void {
+    const { follower } = attachment;
+    if (this.destroyed || !follower || !this.attachments.includes(attachment)) return;
+    this.attachmentBytesTotal += follower.file.size - attachment.bytes;
+    attachment.bytes = follower.file.size;
+    attachment.file = follower.file;
+    if (attachment.status === "staged" && !follower.isGone) {
+      this.renderAttachments();
+      return;
     }
-    const reading = (this.stagedReadings += 1);
-    try {
-      const text = await readStagedText(realm, path);
-      if (!isSameUpload() || reading < (attachment.reading ?? 0)) return;
-      attachment.reading = reading;
-      this.holdAttachmentText(attachment, text);
-    } catch (error) {
-      const expired = error instanceof StagedTextSaveError && error.kind === "expired";
-      if (!expired || !isSameUpload() || attachment.status !== "staged") return;
-      this.expireAttachment(attachment);
-      this.render();
-    }
-  }
-
-  private holdAttachmentText(attachment: ComposerAttachment, content: Uint8Array): void {
-    this.attachmentBytesTotal += content.byteLength - attachment.bytes;
-    attachment.bytes = content.byteLength;
-    attachment.file = new File([content as BlobPart], attachment.file?.name ?? attachment.label, {
-      type: attachment.file?.type ?? "text/plain",
-    });
-    this.renderAttachments();
+    this.expireAttachment(attachment);
+    this.render();
   }
 
   private chipButton(text: string): HTMLButtonElement {
@@ -1780,7 +1756,7 @@ export class Composer {
   }
 
   private retryAttachment(attachment: ComposerAttachment): void {
-    if (this.destroyed || attachment.status !== "failed" || !attachment.file || !this.attachments.includes(attachment)) return;
+    if (this.destroyed || attachment.status !== "failed" || !attachment.file || !canRetryAttachment(attachment) || !this.attachments.includes(attachment)) return;
     this.startUpload(attachment, attachment.file);
     this.render();
   }
@@ -1835,6 +1811,7 @@ export class Composer {
     attachment.path = undefined;
     attachment.serverId = undefined;
     attachment.expiresAt = undefined;
+    attachment.follower = undefined;
     attachment.abort = controller;
     this.attachmentUploads += 1;
     void stageImage(file, controller.signal).then((staged) => {
@@ -1843,6 +1820,7 @@ export class Composer {
       attachment.path = staged.path;
       attachment.serverId = staged.id;
       attachment.expiresAt = staged.expiresAt;
+      attachment.follower = new StagedTextFollower(staged.path, file, () => this.syncStagedFile(attachment));
       attachment.abort = undefined;
       rememberStagedFileName(staged.path, attachmentFileName(file.name));
       this.render();

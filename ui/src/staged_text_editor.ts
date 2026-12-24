@@ -75,6 +75,7 @@ export type StagedTextEditorOptions = Readonly<{
 type Prompt = "unsaved" | "conflict" | "expired";
 
 type EditSession = {
+  readonly id: number;
   readonly file: StagedTextFile;
   baseSha256: string;
   save?: AbortController;
@@ -87,8 +88,9 @@ type EditSession = {
  * Edits whose view was torn down by in-page navigation, oldest first. Each is
  * handed back once, when its file is edited again.
  */
-const interrupted = new Map<string, Readonly<{ baseSha256: string; text: string }>>();
+const interrupted = new Map<string, Readonly<{ sessionId: number; baseSha256: string; text: string }>>();
 const MAX_INTERRUPTED = 16;
+let editSessionSerial = 0;
 
 function draftKey(file: StagedTextFile): string {
   return `${file.realm}\0${file.path}`;
@@ -168,7 +170,7 @@ export class StagedTextEditor {
   get file(): StagedTextFile | undefined { return this.session?.file; }
 
   begin(file: StagedTextFile): void {
-    this.session = { file, baseSha256: file.sha256 };
+    this.session = { id: (editSessionSerial += 1), file, baseSha256: file.sha256 };
     this.textarea.value = file.content.text;
     this.textarea.setAttribute("aria-label", `Edit ${file.name}`);
     this.element.hidden = false;
@@ -227,8 +229,7 @@ export class StagedTextEditor {
       return;
     }
     const { file } = session;
-    const text = this.textarea.value;
-    const content = encodeEditableText(text, file.content);
+    const content = encodeEditableText(this.textarea.value, file.content);
     if (content.byteLength > file.maxBytes) {
       session.next = undefined;
       this.showMessage(`Not saved: the text is ${this.options.formatSize(content.byteLength)}, over the ${this.options.formatSize(file.maxBytes)} edit limit.`);
@@ -248,8 +249,9 @@ export class StagedTextEditor {
       if (replaceNewer) session.baseSha256 = await sha256HexBytes(await readStagedText(realm, path, controller.signal, fetcher));
       const { baseSha256 } = session;
       await saveStagedText(realm, path, baseSha256, content, controller.signal, fetcher);
-      // The view may be gone by now, and have kept this very text as unsaved.
-      if (interrupted.get(draftKey(file))?.text === text) interrupted.delete(draftKey(file));
+      // The view may be gone by now, and have kept this text as unsaved. An edit
+      // begun since then is another one, even if it says the same.
+      if (interrupted.get(draftKey(file))?.sessionId === session.id) interrupted.delete(draftKey(file));
       publishStagedFileChanged({ realm, path, baseSha256, content });
       if (this.session === session) this.finish(true);
     } catch (error) {
@@ -276,7 +278,7 @@ export class StagedTextEditor {
     if (session && this.dirty()) {
       const key = draftKey(session.file);
       interrupted.delete(key);
-      interrupted.set(key, Object.freeze({ baseSha256: session.baseSha256, text: this.textarea.value }));
+      interrupted.set(key, Object.freeze({ sessionId: session.id, baseSha256: session.baseSha256, text: this.textarea.value }));
       if (interrupted.size > MAX_INTERRUPTED) interrupted.delete(interrupted.keys().next().value!);
     }
     this.session = undefined;

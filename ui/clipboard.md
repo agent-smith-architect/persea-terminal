@@ -151,7 +151,9 @@ copy.
 
 A saved edit updates the attachment in every open tab. The composer reads the
 file back after a save, so Retry after expiry uploads the text as last saved
-even if two tabs saved at almost the same time.
+even if two tabs saved at almost the same time. If the file is gone before the
+composer knows which text is the latest, it asks to attach the file again
+instead of offering Retry.
 
 The front door accepts the save as `PUT /api/session-files?realm=…&path=…` with
 the raw text, the CSRF header, and `If-Match` holding the SHA-256 of the text
