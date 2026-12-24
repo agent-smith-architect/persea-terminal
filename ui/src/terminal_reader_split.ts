@@ -33,6 +33,8 @@ export type TerminalReaderSplitOptions = Readonly<{
   syncEviction: () => void;
   onVisibilityChanged: (open: boolean) => void;
   copyRich: (plain: string, html: string | undefined) => Promise<boolean>;
+  /** Shows the selected text formatted; `lead` is what stands left of it on its first row. */
+  onPreview: (text: string, lead: string) => void;
   getLinkResolveOptions?: () => LinkResolveOptions | undefined;
   onActivateLink?: (item: Readonly<{
     url: string;
@@ -87,6 +89,7 @@ export class TerminalReaderSplit {
   private readonly liveBtn: HTMLButtonElement;
   private readonly openLinkBtn: HTMLButtonElement;
   private readonly copyBtn: HTMLButtonElement;
+  private readonly previewBtn: HTMLButtonElement;
   private readonly closeBtn: HTMLButtonElement;
   private readonly range: HTMLDivElement;
   private readonly backdrop: TerminalHistoryBackdrop;
@@ -149,6 +152,14 @@ export class TerminalReaderSplit {
     copyBtn.title = "Copy selected reader text";
     copyBtn.setAttribute("aria-label", "Copy reader selection");
 
+    const previewBtn = document.createElement("button");
+    previewBtn.type = "button";
+    previewBtn.className = "persea-unified-reader__btn persea-unified-reader__preview";
+    previewBtn.textContent = "Preview";
+    previewBtn.hidden = true;
+    previewBtn.title = "Preview formatted reader selection";
+    previewBtn.setAttribute("aria-label", "Preview formatted reader selection");
+
     const liveBtn = document.createElement("button");
     liveBtn.type = "button";
     liveBtn.className = "persea-unified-reader__btn persea-unified-reader__live";
@@ -171,7 +182,7 @@ export class TerminalReaderSplit {
     closeBtn.title = "Close reader split";
     closeBtn.setAttribute("aria-label", "Close reader split");
 
-    controls.append(openLinkBtn, copyBtn, liveBtn, orientBtn, closeBtn);
+    controls.append(openLinkBtn, previewBtn, copyBtn, liveBtn, orientBtn, closeBtn);
     bar.append(title, controls);
 
     const scroller = document.createElement("div");
@@ -202,6 +213,7 @@ export class TerminalReaderSplit {
     this.liveBtn = liveBtn;
     this.openLinkBtn = openLinkBtn;
     this.copyBtn = copyBtn;
+    this.previewBtn = previewBtn;
     this.closeBtn = closeBtn;
     this.scroller = scroller;
     this.range = range;
@@ -233,6 +245,7 @@ export class TerminalReaderSplit {
 
     this.cleanup.push(
       bindTapActivation(copyBtn, () => { void this.copySelection(); }, () => undefined, () => alive() && !copyBtn.disabled, gen),
+      bindTapActivation(previewBtn, () => this.previewSelection(), () => undefined, alive, gen),
       bindTapActivation(liveBtn, () => this.jumpToLive(), () => undefined, alive, gen),
       bindTapActivation(orientBtn, () => this.toggleOrientation(), () => undefined, alive, gen),
       bindTapActivation(closeBtn, () => this.setOpen(false), () => undefined, alive, gen),
@@ -495,6 +508,14 @@ export class TerminalReaderSplit {
     return copied;
   }
 
+  private previewSelection(): void {
+    const text = this.extractSelectionRichCopy()?.plain;
+    const start = this.currentBufferRange()?.start;
+    if (!text || !start) return;
+    const row = this.lastSyncState?.terminal.buffer.normal.getLine(start.y);
+    this.options.onPreview(text, row?.translateToString(false, 0, start.x) ?? "");
+  }
+
   dispose(): void {
     this.finishDrag();
     if (this.copyResetTimer !== undefined) clearTimeout(this.copyResetTimer);
@@ -565,6 +586,8 @@ export class TerminalReaderSplit {
     this.selectedLinkHome = home;
     this.selectedLinkRelativeText = relativeText;
     this.openLinkBtn.hidden = url === "";
+    // A link by itself has nothing to format, and a narrow bar has no room for both.
+    this.previewBtn.hidden = !hasSel || url !== "";
     this.openLinkBtn.textContent = kind === "file" ? "Preview file \u2197" : "Open link \u2197";
     this.openLinkBtn.setAttribute("aria-label", kind === "file" ? "Preview selected file in new tab" : "Open selected link in new tab");
     this.openLinkBtn.title = url

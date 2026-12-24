@@ -13,6 +13,9 @@ Notable user-facing changes are recorded here. Releases use [Semantic Versioning
 - **Formulas in Markdown**, in Files and in the Notes preview. LaTeX between `\[ … \]` or `$$ … $$` on lines of its own is drawn as a formula; a wide one scrolls sideways. A formula that cannot be drawn faithfully stays readable as LaTeX, and `$…$` or `\(…\)` inside a sentence stays text. A review comment on a formula quotes its LaTeX.
 - **Box drawings, trees and text plots outside a code block keep their shape** in Markdown. They no longer wrap, and scroll sideways when wide.
 - **Code blocks and drawings in Markdown have a Copy button**, and code blocks show their language. Copied text stays on the device; it does not enter the shared clipboard.
+- **Selected terminal text can be read formatted.** Select an agent's answer, open Quick actions and choose **Preview formatted**: headings, tables, code, drawings, Mermaid diagrams and formulas appear in a window over the terminal, without the margin that agents print. **Raw** shows the text as it was selected, and Copy puts that text on this device only. Reader Split has a **Preview** button for its own selection.
+
+  Nothing is sent to the terminal, stored or shared, and file paths and images in the text stay text. A selection over 128 KB is shown raw.
 
 ### Changed
 

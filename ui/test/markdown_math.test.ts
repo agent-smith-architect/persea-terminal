@@ -10,6 +10,7 @@ import {
   MathPreviewClient,
   resolveMathWorkerURL,
 } from "../src/math_preview";
+import { FakeNode, fakeDoc } from "./fake_dom";
 
 declare const process: { exit(code: number): void };
 
@@ -19,62 +20,7 @@ function assertEqual(actual: unknown, expected: unknown, message: string): void 
   if (a !== b) throw new Error(`${message}\n  expected ${b}\n  got      ${a}`);
 }
 
-// --- Fake DOM ----------------------------------------------------------------
-
-const HTML_NS = "http://www.w3.org/1999/xhtml";
 const MATHML_NS = "http://www.w3.org/1998/Math/MathML";
-const dataAttribute = (key: string | symbol): string => `data-${String(key).replace(/[A-Z]/g, (c) => `-${c.toLowerCase()}`)}`;
-
-/** Only what the renderer and the preview use. It has no way to parse HTML. */
-class FakeNode {
-  parent: FakeNode | undefined;
-  childNodes: FakeNode[] = [];
-  readonly attrs = new Map<string, string>();
-  readonly listeners: Array<() => void> = [];
-  readonly ownerDocument = fakeDoc;
-  readonly dataset = new Proxy({} as Record<string, string | undefined>, {
-    get: (_, key) => this.attrs.get(dataAttribute(key)),
-    set: (_, key, value) => { this.attrs.set(dataAttribute(key), String(value)); return true; },
-  });
-  hidden = false;
-  type = "";
-
-  constructor(readonly tag: string, readonly namespaceURI = HTML_NS, private readonly data = "") {}
-
-  get className(): string { return this.attrs.get("class") ?? ""; }
-  set className(value: string) { this.attrs.set("class", value); }
-  get textContent(): string { return this.data + this.childNodes.map((child) => child.textContent).join(""); }
-  set textContent(value: string) { this.childNodes = []; if (value) this.append(new FakeNode("#text", "", value)); }
-
-  setAttribute(name: string, value: string): void { this.attrs.set(name, value); }
-  addEventListener(_: string, listener: () => void): void { this.listeners.push(listener); }
-  click(): void { for (const listener of this.listeners) listener(); }
-  append(...nodes: FakeNode[]): void {
-    for (const node of nodes) {
-      const added = node.tag === "#fragment" ? node.childNodes : [node];
-      for (const child of added) child.parent = this;
-      this.childNodes.push(...added);
-    }
-  }
-  before(node: FakeNode): void {
-    node.parent = this.parent;
-    this.parent!.childNodes.splice(this.parent!.childNodes.indexOf(this), 0, node);
-  }
-  all(): FakeNode[] { return this.childNodes.flatMap((child) => [child, ...child.all()]); }
-  querySelectorAll(selector: string): FakeNode[] {
-    return this.all().filter((node) => selector.startsWith(".") ? node.className.split(" ").includes(selector.slice(1))
-      : selector.startsWith("[") ? node.attrs.has(selector.slice(1, -1))
-        : node.tag === selector);
-  }
-  querySelector(selector: string): FakeNode | null { return this.querySelectorAll(selector)[0] ?? null; }
-}
-
-const fakeDoc = {
-  createDocumentFragment: () => new FakeNode("#fragment"),
-  createElement: (tag: string) => new FakeNode(tag),
-  createElementNS: (ns: string, tag: string) => new FakeNode(tag, ns),
-  createTextNode: (text: string) => new FakeNode("#text", "", text),
-} as unknown as Document;
 
 function render(markdown: string): FakeNode {
   const root = new FakeNode("article");

@@ -157,7 +157,8 @@ const CELL_RE = /(?!\p{Emoji_Presentation})[\u1d2c-\u1d7f\u2070-\u20cf\u2100-\u2
 /** Above this a block is plain text: neither highlighted nor split into cells. */
 const MAX_STYLED_CHARS = 32_768;
 
-function appendDrawing(code: HTMLElement, text: string, doc: Document): void {
+/** Adds `text` so that its columns line up in a monospace block. */
+export function appendDrawing(code: HTMLElement, text: string, doc: Document): void {
   if (text.length > MAX_STYLED_CHARS) {
     code.textContent = text;
     return;

@@ -15,7 +15,7 @@ import { bindExplainedTapActivation, bindGenerationFencedClickActivation, bindTa
 import { SNIPPET_BODY_MAX_BYTES, SNIPPET_BODY_MAX_LABEL, SNIPPET_JSON_BODY_MAX_LABEL, classifySnippetBody, exceedsUTF8Bytes, isStorableSnippetBody, parseOSC52, type SnippetOutcome } from "./snippet_client";
 import { ClipboardPanel } from "./clipboard_panel";
 import { clipboardIcon } from "./clipboard_icons";
-import { dashboardIcon as createDashboardIcon, agentsIcon, attachIcon, chevronDownIcon, closeIcon, externalLinkIcon, filesTreeIcon, hideKeyboardIcon, infoCircleIcon, keyboardIcon, moonIcon, notesIcon, searchIcon, shellIcon, slidersIcon, splitRightIcon } from "./workspace_icons";
+import { dashboardIcon as createDashboardIcon, agentsIcon, attachIcon, chevronDownIcon, closeIcon, externalLinkIcon, filesTreeIcon, hideKeyboardIcon, infoCircleIcon, keyboardIcon, moonIcon, notesIcon, previewEyeIcon, searchIcon, shellIcon, slidersIcon, splitRightIcon } from "./workspace_icons";
 import "./chrome_controls.css";
 import "./terminal_menu.css";
 import "./scrollback_control.css";
@@ -64,13 +64,14 @@ import { computeHorizontalGridLayout, type HorizontalGridLayout } from "./termin
 export { computeHorizontalGridLayout, type HorizontalGridLayout } from "./terminal_fit";
 import { SLEEP_DEFAULT_COLOR, sleepRunStyleEqual, type SleepColor, type SleepRun, type SleepSnapshotFrame } from "./sleep_snapshot";
 import { fetchSessionPreview } from "./terminal_preview";
+import { openFormattedPreview, type FormattedPreview } from "./formatted_preview";
 import { DEFAULT_TERMINAL_POSITION, centersVertically, type TerminalPosition } from "./terminal_position";
 import { sessionScopeIdentity } from "./session_memory";
 import { CopyFeedback, type CopyFeedbackState } from "./copy_feedback";
 import { frozenRangeAtColumn, serializeFrozenRange, serializeFrozenScreen, type FrozenTerminalCellStyle, type FrozenTerminalPoint, type FrozenTerminalSegment, type FrozenTerminalSnapshot } from "./frozen_terminal_snapshot";
 import type { ReviewComposerStageResult } from "./file_review_notes";
 import { bindFrozenSelectionInput } from "./frozen_selection_input";
-import { extractFrozenRangeRichCopy, extractLiveSelectionRichCopy, frozenStyleKey, paletteColor, rgbColor } from "./terminal_rich_copy";
+import { extractFrozenRangeRichCopy, extractLiveSelectionRichCopy, frozenStyleKey, liveSelectionLead, paletteColor, rgbColor } from "./terminal_rich_copy";
 import { TerminalHistoryBackdrop, applyFrozenCellStyle, setCellText, type CellTypography } from "./terminal_history_backdrop";
 import { TerminalReaderSplit, type ReaderSplitSyncState } from "./terminal_reader_split";
 import { isAutomatedTerminalReply, isTerminalQueryReply, shouldScrollToBottomOnTerminalData } from "./terminal_input_scroll";
@@ -877,6 +878,8 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   private readonly sheetReaderSplitTile: HTMLButtonElement;
   private readonly sheetHideKeyboardTile: HTMLButtonElement;
   private readonly sheetOpenLinkTile: HTMLButtonElement;
+  private readonly sheetPreviewTile: HTMLButtonElement;
+  private formattedPreview?: FormattedPreview;
   private readonly sheetStatus: HTMLElement;
   private readonly clipboardPanel?: ClipboardPanel;
   private clipboardRestoreTerminalFocus = false;
@@ -1273,11 +1276,11 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     paste.setAttribute("aria-label", "Open clipboard");
     paste.setAttribute("aria-haspopup", "dialog");
     paste.dataset.pasteState = "paste";
-    // A tap on either box collapses the document selection before the action
+    // A tap on these boxes collapses the document selection before the action
     // runs; the gesture flag keeps the frozen selection value alive across it.
     const beginSelectContextGesture = () => { this.selectContextGesture = true; };
     const endSelectContextGesture = () => { setTimeout(() => { this.selectContextGesture = false; }, 0); };
-    for (const button of [selectContext, paste]) {
+    const keepSelectionDuringTap = (button: HTMLButtonElement): void => {
       button.addEventListener("pointerdown", beginSelectContextGesture, true);
       for (const type of ["pointerup", "pointercancel", "lostpointercapture"] as const) {
         button.addEventListener(type, endSelectContextGesture, true);
@@ -1287,7 +1290,9 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
         ...(["pointerup", "pointercancel", "lostpointercapture"] as const).map((type) =>
           () => button.removeEventListener(type, endSelectContextGesture, true)),
       );
-    }
+    };
+    keepSelectionDuringTap(selectContext);
+    keepSelectionDuringTap(paste);
     this.selectContextButton = selectContext;
     this.pasteSlotButton = paste;
     this.cleanupListeners.push(bindExplainedTapActivation(
@@ -1325,6 +1330,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     quickActions.title = "Quick actions";
     quickActions.setAttribute("aria-label", "Quick actions");
     quickActions.setAttribute("aria-expanded", "false");
+    keepSelectionDuringTap(quickActions);
     this.cleanupListeners.push(bindTapActivation(
       quickActions,
       () => this.setSheet(!this.sheetOpen),
@@ -2038,6 +2044,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
         }
         return this.activateResolvedLink(item, clientX);
       },
+      onPreview: (text, lead) => this.showFormattedPreview(text, lead),
     });
     this.readerSplit = readerSplit;
     this.filePreviewUrl = options.filePreviewUrl ? parseSafeHttpUrl(options.filePreviewUrl) : undefined;
@@ -2162,6 +2169,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.sheetReaderSplitTile = quick.readerSplitTile;
     this.sheetHideKeyboardTile = quick.hideKeyboardTile;
     this.sheetOpenLinkTile = quick.openLinkTile;
+    this.sheetPreviewTile = quick.previewTile;
     this.sheetStatus = quick.status;
     if (options.sessionSwitch) {
       const list = document.createElement("div");
@@ -3471,7 +3479,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   private buildQuickActions(opener: HTMLButtonElement): Readonly<{
     dock: HTMLElement; sheet: HTMLElement; status: HTMLElement;
     imageTile: HTMLButtonElement; readerSplitTile: HTMLButtonElement; hideKeyboardTile: HTMLButtonElement;
-    openLinkTile: HTMLButtonElement;
+    openLinkTile: HTMLButtonElement; previewTile: HTMLButtonElement;
   }> {
     const sheet = document.createElement("section");
     sheet.className = "persea-unified-sheet persea-unified-sheet--menu";
@@ -3534,6 +3542,13 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       () => !this.closed && !openLinkTile.disabled,
       () => this.keyInteractionGeneration,
     ));
+    const previewTile = tile(previewEyeIcon("persea-unified-sheet-icon"), "Preview formatted", "Preview formatted selection");
+    previewTile.hidden = true;
+    bind(previewTile, () => {
+      const text = this.contextualSelectionText();
+      if (/\S/.test(text)) this.showFormattedPreview(text, this.contextualSelectionLead());
+      return false;
+    });
     const quickShellTile = tile(shellIcon("persea-unified-sheet-icon"), "Quick shell", "Open ephemeral quick shell");
     quickShellTile.hidden = true;
     quickShellTile.classList.add("persea-unified-sheet__quick-shell");
@@ -3601,7 +3616,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.syncAgentsTile();
     const actionsGrid = document.createElement("div");
     actionsGrid.className = "persea-unified-sheet__grid";
-    actionsGrid.append(keys, imageTile, findTile, readerSplitTile, quickShellTile, notesTile, browseFilesTile, agentsTile, keyboardSettings, help, hideKeyboardTile, openLinkTile);
+    actionsGrid.append(keys, imageTile, findTile, readerSplitTile, quickShellTile, notesTile, browseFilesTile, agentsTile, keyboardSettings, help, hideKeyboardTile, openLinkTile, previewTile);
     const scrollback = document.createElement("section"); scrollback.className = "persea-unified-sheet__scrollback";
     const scrollbackStatus = document.createElement("output"); scrollbackStatus.setAttribute("role", "status");
     const chooseHistory = (rows: ScrollbackRows, inherit: boolean): void => {
@@ -3641,7 +3656,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     document.addEventListener("pointerdown", onOutsidePointer, true); document.addEventListener("keydown", onEscape, true);
     this.cleanupListeners.push(() => document.removeEventListener("pointerdown", onOutsidePointer, true), () => document.removeEventListener("keydown", onEscape, true));
     const dock = document.createElement("div"); dock.className = "persea-unified-quick"; dock.append(sheet);
-    return Object.freeze({ dock, sheet, status, imageTile, readerSplitTile, hideKeyboardTile, openLinkTile });
+    return Object.freeze({ dock, sheet, status, imageTile, readerSplitTile, hideKeyboardTile, openLinkTile, previewTile });
   }
 
   private createAliasEditor(): HTMLFormElement {
@@ -4074,7 +4089,10 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       this.syncScrollbackControl();
       this.renderSheetState();
     }
-    if (!open && this.popoverOwner === "sheet") this.popoverOwner = "none";
+    if (!open) {
+      if (this.popoverOwner === "sheet") this.popoverOwner = "none";
+      this.restoreFrozenSelection();
+    }
   }
 
   // Every tile that can be unavailable renders why, on the tile.
@@ -4093,8 +4111,10 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     const keyboardVisible = this.pageTextEntryFocused() || this.keyboardOpen;
     setAvailability(this.sheetHideKeyboardTile, keyboardVisible ? "" : "Keyboard is closed");
     this.sheetHideKeyboardTile.hidden = !keyboardVisible;
+    const selection = this.contextualSelectionText();
+    this.sheetPreviewTile.hidden = !/\S/.test(selection);
     const linkOpts = this.linkResolveOptions();
-    const selectedLink = this.resolveContextualSelectedLink(linkOpts);
+    const selectedLink = this.resolveContextualSelectedLink(linkOpts, selection);
     const linkUnavailableReason = hasFileLinkDestination(linkOpts) ? "Select a single HTTP(S) URL or file path" : "Select a single HTTP(S) URL";
     setAvailability(this.sheetOpenLinkTile, selectedLink ? "" : linkUnavailableReason);
     this.sheetOpenLinkTile.hidden = !selectedLink;
@@ -4263,6 +4283,8 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   private installNativeCopySharing(): void {
     const onCopy = (event: ClipboardEvent): void => {
       if (!event.isTrusted || event.defaultPrevented || this.closed || !this.presented) return;
+      // The selection stands behind the preview, whose copies stay on this device.
+      if (this.formattedPreview) return;
       const target = event.target;
       const isDocumentRootTarget = target === null || target === document || target === document.body || target === document.documentElement;
       const targetInShell = target instanceof Node && this.shell.contains(target);
@@ -4785,40 +4807,50 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
 
   private selectFrozenCell(snapshot: FrozenTerminalSnapshot, cell: Readonly<{ row: number; column: number }>): void {
     const line = snapshot.lines[cell.row];
-    const row = this.selectBody.querySelector<HTMLElement>(`.persea-unified-select__row[data-row="${cell.row}"]`);
-    if (!line || !row) return;
+    if (!line) return;
     const exact = frozenRangeAtColumn(line, cell.column);
     const start = exact?.start ?? line.columnOffsets?.[cell.column] ?? Math.min(line.text.length, cell.column);
     const end = exact?.end ?? line.columnOffsets?.[cell.column + 1] ?? Math.min(line.text.length, start + 1);
     if (start >= end || start >= line.text.length) return;
-    const domPoint = (offset: number): Readonly<{ node: Text; offset: number }> | undefined => {
+    this.selectFrozenRange(snapshot, { row: cell.row, offset: start }, { row: cell.row, offset: end });
+  }
+
+  private selectFrozenRange(snapshot: FrozenTerminalSnapshot, first: FrozenTerminalPoint, second: FrozenTerminalPoint): void {
+    const domPoint = (point: FrozenTerminalPoint): Readonly<{ node: Node; offset: number }> | undefined => {
+      const row = this.selectBody.querySelector<HTMLElement>(`.persea-unified-select__row[data-row="${point.row}"]`);
+      if (!row) return undefined;
       const walker = document.createTreeWalker(row, NodeFilter.SHOW_TEXT);
-      let remaining = offset;
+      let remaining = point.offset;
       for (let node = walker.nextNode(); node; node = walker.nextNode()) {
         const text = node as Text;
         if (remaining <= text.data.length) return Object.freeze({ node: text, offset: remaining });
         remaining -= text.data.length;
       }
-      return undefined;
+      // A blank row has no text to point into.
+      return Object.freeze({ node: row, offset: 0 });
     };
-    const first = domPoint(start);
-    const last = domPoint(end);
-    if (!first || !last) return;
-    const range = document.createRange();
-    range.setStart(first.node, first.offset);
-    range.setEnd(last.node, last.offset);
+    const from = domPoint(first);
+    const to = domPoint(second);
     const selection = window.getSelection();
-    if (!selection) return;
+    if (!from || !to || !selection) return;
+    const range = document.createRange();
+    range.setStart(from.node, from.offset);
+    range.setEnd(to.node, to.offset);
     this.selectContextGesture = true;
     selection.removeAllRanges();
     selection.addRange(range);
-    this.selectSelectionRange = Object.freeze({
-      first: Object.freeze({ row: cell.row, offset: start }),
-      second: Object.freeze({ row: cell.row, offset: end }),
-    });
-    this.selectSelectionValue = serializeFrozenRange(snapshot, this.selectSelectionRange.first, this.selectSelectionRange.second);
+    this.selectSelectionRange = Object.freeze({ first, second });
+    this.selectSelectionValue = serializeFrozenRange(snapshot, first, second);
     this.renderContextualSelectionState();
     setTimeout(() => { this.selectContextGesture = false; }, 0);
+  }
+
+  // Shows the frozen selection again when a tap on the sheet or the preview
+  // took the document selection away but its text was kept.
+  private restoreFrozenSelection(): void {
+    const range = this.selectSelectionRange;
+    if (!this.selectSnapshot || !range || window.getSelection()?.isCollapsed !== true) return;
+    this.selectFrozenRange(this.selectSnapshot, range.first, range.second);
   }
 
   private enterSelectMode(cell?: Readonly<{ row: number; column: number }>): void {
@@ -4932,7 +4964,10 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
         nextRange = Object.freeze({ first: start, second: end });
       }
     }
-    if (value === "" && this.selectContextGesture && this.selectSelectionValue !== "") return;
+    // The sheet and the preview act on the selection, so it outlives losing its
+    // highlight to a tap or to the dialog; closing them brings that back.
+    const inUse = this.selectContextGesture || this.sheetOpen || this.formattedPreview !== undefined;
+    if (value === "" && inUse && this.selectSelectionValue !== "") return;
     const changed = value !== this.selectSelectionValue;
     this.selectSelectionValue = value;
     this.selectSelectionRange = value === "" ? undefined : nextRange;
@@ -4957,11 +4992,33 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     return this.terminal.hasSelection() ? this.terminal.getSelection() : "";
   }
 
+  // What stands left of that selection on its first row.
+  private contextualSelectionLead(): string {
+    if (!this.selectMode) return liveSelectionLead(this.terminal);
+    const first = this.selectSelectionRange?.first;
+    return first ? this.selectSnapshot?.lines[first.row]?.text.slice(0, first.offset) ?? "" : "";
+  }
+
+  // The text is captured here: later output, a lost connection or a new
+  // selection does not change an open preview.
+  private showFormattedPreview(text: string, lead: string): void {
+    // Closing the preview returns focus to where it is now, and a tile of the
+    // sheet that is about to close could not take it.
+    if (this.sheet.contains(document.activeElement)) this.quickActionsToggle.focus({ preventScroll: true });
+    this.setSheet(false);
+    this.formattedPreview = openFormattedPreview(text, lead, () => {
+      this.formattedPreview = undefined;
+      this.restoreFrozenSelection();
+    });
+  }
+
   // Style-aware single-link resolution for the Open link sheet action: multi-line
   // selections reuse the rich-copy unwrapper so an explicit underline/color
   // discontinuity vetoes joining across rows just like hover, click, and copy.
-  private resolveContextualSelectedLink(options = this.linkResolveOptions()): ReturnType<typeof resolveSingleSelectedLink> {
-    const raw = this.contextualSelectionText();
+  private resolveContextualSelectedLink(
+    options = this.linkResolveOptions(),
+    raw = this.contextualSelectionText(),
+  ): ReturnType<typeof resolveSingleSelectedLink> {
     // This runs on every selection change: a selection far longer than any link
     // or spanning dozens of sparse rows never needs the styled rows built.
     if (!raw || raw.length > MAX_LINK_CHARS * 2) return undefined;
@@ -6566,6 +6623,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     if (this.closed) return;
     this.claimIntent = true;
     this.controlLostAt = undefined;
+    this.formattedPreview?.close();
     this.closePresentationOverlays();
     this.hideRefusalNotice(true);
     this.exitSelectMode();
@@ -6721,6 +6779,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
 
   destroy(): void {
     if (this.closed) return;
+    this.formattedPreview?.close();
     this.retireInput(false);
 	this.settlePendingRefit();
     this.selectRestoreKeyboard = false;
@@ -9070,6 +9129,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     if (this.closed || this.presented === presented) return;
     this.presentationEpoch += 1;
     if (!presented) {
+      this.formattedPreview?.close();
       this.saveScrollAnchor();
       this.presented = false;
       this.pauseStickyNoticeDismiss();

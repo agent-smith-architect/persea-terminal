@@ -684,6 +684,22 @@ export function extractLiveSelectionRichCopy(terminal: Terminal, fontSizePixels?
 }
 
 /**
+ * What stands left of the live selection on its first row. An Alt-drag
+ * rectangle has nothing there: it cuts all of its rows at the same column.
+ */
+export function liveSelectionLead(terminal: Terminal): string {
+  const position = terminal.getSelectionPosition();
+  if (!position) return "";
+  const { start, end } = position;
+  const cells = (row: number, from: number, to: number, trim: boolean): string =>
+    terminal.buffer.active.getLine(row)?.translateToString(trim, from, to).replace(/\u00a0/g, " ") ?? "";
+  const [left, right] = start.x < end.x ? [start.x, end.x] : [end.x, start.x];
+  const isRectangle = terminal.getSelection().split(/\r?\n/)
+    .every((line, i) => line === cells(start.y + i, left, right, true));
+  return isRectangle ? "" : cells(start.y, 0, start.x, false);
+}
+
+/**
  * Extracts both plain text and styled rich HTML from an arbitrary cell range in
  * `terminal.buffer.normal` (used by the in-pane Reader Split, including while
  * an alternate-screen program owns `terminal.buffer.active`).

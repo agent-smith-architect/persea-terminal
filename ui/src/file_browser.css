@@ -8,7 +8,10 @@
   pointer-events: none;
 }
 
-.persea-fb {
+/* The formatted preview of a terminal selection shares the reader's colours. */
+.persea-fb,
+.persea-formatted {
+  color-scheme: dark;
   --fb-bg: #0b0f14;
   --fb-surface: #11161f;
   --fb-surface-sub: #0f141c;
@@ -53,14 +56,15 @@
   --tok-hdr: #fde047;
   --tok-fn: #60a5fa;
   --tok-literal: #f59e0b;
+}
 
+.persea-fb {
   display: flex;
   flex-direction: column;
   height: 100%;
   min-height: 0;
   background: var(--fb-bg);
   color: var(--fb-fg);
-  color-scheme: dark;
   font: 400 13px/1.45 ui-sans-serif, system-ui, -apple-system, sans-serif;
 }
 
@@ -955,8 +959,8 @@
 }
 
 /* Complete Light theme (Rosé Pine Dawn) */
-body[data-ws-theme="rose-pine-dawn"] .persea-fb,
-body[data-persea-theme="rose-pine-dawn"] .persea-fb {
+body[data-ws-theme="rose-pine-dawn"] :is(.persea-fb, .persea-formatted),
+body[data-persea-theme="rose-pine-dawn"] :is(.persea-fb, .persea-formatted) {
   color-scheme: light;
   --fb-bg: #faf4ed;
   --fb-surface: #fffaf3;

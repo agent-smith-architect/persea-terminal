@@ -68,6 +68,10 @@ must not make a freshly selected four-hour duration read as five hours.
   the clipboard event and shares the plain text (composer and Clipboard editor
   copies remain plain text). Ctrl+C without a selection retains its terminal
   interrupt behavior.
+- **Preview formatted** in Quick actions, and **Preview** in Reader Split, show
+  the selected text as Markdown in a dialog. What is copied while it is open,
+  with a button or with `Cmd+C`/`Ctrl+C`, stays on this device and is not added
+  to the shared clipboard.
 - Copying outside Persea is pasted directly into a terminal with the central
   **Paste from this device** action at the top of Clipboard (or saved to the
   shared store without pasting via **Save from device**; on the Dashboard, the
