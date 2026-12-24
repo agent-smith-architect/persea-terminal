@@ -48,6 +48,17 @@ buildSync({
   legalComments: "none",
   outfile: "dist/syntax-worker.js",
 });
+buildSync({
+  absWorkingDir: __dirname,
+  entryPoints: ["src/math_worker.ts"],
+  bundle: true,
+  format: "iife",
+  platform: "browser",
+  minify: !development,
+  sourcemap: development,
+  legalComments: "none",
+  outfile: "dist/math-worker.js",
+});
 const isolateElkForWorker = {
   name: "isolate-elk-for-worker",
   setup(build) {
@@ -135,6 +146,9 @@ const notices = [
   "=== elkjs (Eclipse Public License 2.0) ===",
   fs.readFileSync(path.join(__dirname, "node_modules", "elkjs", "LICENSE.md"), "utf8").trim(),
   "",
+  "=== Temml ===",
+  fs.readFileSync(path.join(__dirname, "node_modules", "temml", "LICENSE"), "utf8").trim(),
+  "",
   "=== JetBrains Mono (SIL Open Font License 1.1) ===",
   fs.readFileSync(path.join(__dirname, "src", "fonts", "OFL-JetBrainsMono.txt"), "utf8").trim(),
   "",
@@ -142,7 +156,7 @@ const notices = [
 fs.writeFileSync(path.join(output, "THIRD_PARTY_NOTICES.txt"), notices);
 // These contain only release assets. HTML receives a per-response nonce and
 // session/API data must never enter a shared compressed representation.
-for (const file of ["app.js", "liveness-worker.js", "syntax-worker.js", "mermaid-worker.js", "app.css", "xterm.css"]) {
+for (const file of ["app.js", "liveness-worker.js", "syntax-worker.js", "mermaid-worker.js", "math-worker.js", "app.css", "xterm.css"]) {
   fs.writeFileSync(path.join(output, `${file}.gz`), gzipSync(fs.readFileSync(path.join(output, file))));
 }
 }

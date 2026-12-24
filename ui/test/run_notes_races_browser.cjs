@@ -50,6 +50,12 @@ async function main() {
       res.end(fs.readFileSync(bundlePath));
       return;
     }
+    // The editor uses the bundled font.
+    if (/^\/fonts\/[\w-]+\.woff2$/.test(req.url)) {
+      res.setHeader("Content-Type", "font/woff2");
+      res.end(fs.readFileSync(path.join(UI, "dist", req.url)));
+      return;
+    }
     if (req.url === "/favicon.ico") {
       res.statusCode = 204;
       res.end();

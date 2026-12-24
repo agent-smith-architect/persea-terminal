@@ -45,6 +45,10 @@ with CLI agents by file path.
 - [`ui/src/notes_paste.ts`](src/notes_paste.ts): Safe `parse5.parseFragment`
   HTML-to-Markdown paste converter (bounded input size, depth, and node count;
   ANSI escape stripping; dynamic code fences; strict HTTP(S) URL validation).
+- [`ui/src/markdown_render.ts`](src/markdown_render.ts) and
+  [`ui/src/math_preview.ts`](src/math_preview.ts): Markdown preview shared with
+  the file browser. Display math (`\[ … \]`, `$$ … $$`) becomes native MathML
+  through a lazy worker, and stays LaTeX when it cannot be drawn faithfully.
 - [`ui/src/notes_drawer.ts`](src/notes_drawer.ts): Workspace-scoped multi-tab
   drawer (left-dock default), native `<textarea>` + safe Markdown preview,
   SSD-friendly debounced saves (2s idle / 15s max-wait + bounded local recovery

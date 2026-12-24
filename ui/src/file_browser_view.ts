@@ -1,6 +1,7 @@
 import { boundedFetch } from "./bounded_fetch";
 import {
   applyCustomReviewHighlights,
+  atomicBlockAt,
   buildIndexedTextSurface,
   captureSelectionAnchor,
   clearCustomReviewHighlights,
@@ -38,6 +39,7 @@ import {
   type HostReviewThread,
 } from "./file_review_host";
 import { renderSafeMarkdown } from "./markdown_render";
+import { acquireMathPreviewClient, type SharedMathPreviewHandle } from "./math_preview";
 import { acquireMermaidPreviewClient, type SharedMermaidPreviewHandle } from "./mermaid_preview";
 import {
   computeChunkHighlightStates,
@@ -635,6 +637,7 @@ export class FileBrowserView {
   private readonly reviewSheet: HTMLDialogElement;
   private readonly syntaxWorker: SyntaxWorkerClient;
   private readonly mermaidHandle: SharedMermaidPreviewHandle;
+  private readonly mathHandle: SharedMathPreviewHandle;
   private readonly hostReviewClient: HostReviewClient;
   private readonly reviewTray: HTMLElement;
   private readonly reviewTrayTitle: HTMLSpanElement;
@@ -1614,6 +1617,7 @@ export class FileBrowserView {
     this.reviewSheet = reviewSheet;
     this.syntaxWorker = new SyntaxWorkerClient(this.win);
     this.mermaidHandle = acquireMermaidPreviewClient(this.win);
+    this.mathHandle = acquireMathPreviewClient(this.win);
     if (typeof MutationObserver === "function" && this.doc.body) {
       const themeObs = new MutationObserver(() => {
         if (this.disposed) return;
@@ -1847,6 +1851,7 @@ export class FileBrowserView {
     this.resetCodeHighlightState();
     this.syntaxWorker.dispose();
     this.mermaidHandle.release();
+    this.mathHandle.release();
     this.resetCopyFeedback();
     this.hideToast();
     if (this.vvFocusTimer !== undefined) {
@@ -3472,7 +3477,7 @@ export class FileBrowserView {
 
     if (this.activeFileKind === "markdown" && this.activeViewMode === "rendered") {
       this.resetCodeHighlightState();
-      const article = el("article", "persea-fb__markdown", undefined, this.doc);
+      const article = el("article", "persea-fb__markdown persea-md", undefined, this.doc);
       article.append(renderSafeMarkdown(rawText, {
         doc: this.doc,
         onRelativeLink: (href) => this.openRelativeLink(href),
@@ -3483,16 +3488,18 @@ export class FileBrowserView {
       this.activeCodeChunkEls = [];
       this.docContent.replaceChildren(article);
       this.refreshReviewSurfaceAndHighlights();
-      const mermaidAbort = new AbortController();
-      this.highlightAbort = mermaidAbort;
-      this.mermaidHandle.client.enhanceContainer(this.docContent, {
-        signal: mermaidAbort.signal,
+      const previewAbort = new AbortController();
+      this.highlightAbort = previewAbort;
+      const enhancement = {
+        signal: previewAbort.signal,
         onEnhanced: () => {
           if (!this.disposed && this.docContent.contains(article)) {
             this.refreshReviewSurfaceAndHighlights();
           }
         },
-      });
+      };
+      this.mermaidHandle.client.enhanceContainer(this.docContent, enhancement);
+      this.mathHandle.client.enhanceContainer(this.docContent, enhancement);
       return;
     }
 
@@ -3633,6 +3640,7 @@ export class FileBrowserView {
     this.highlightAbort?.abort();
     this.highlightAbort = undefined;
     this.mermaidHandle.client.cleanupContainer(this.docContent);
+    this.mathHandle.client.cleanupContainer(this.docContent);
     this.chunkObserver?.disconnect();
     this.chunkObserver = undefined;
     if (this.reviewRefreshRafId !== undefined) {
@@ -4311,10 +4319,14 @@ export class FileBrowserView {
     const bodyRect = this.body.getBoundingClientRect();
     const pillW = 196;
     const pillH = 34;
-    let top = firstRect.top - stageRect.top - pillH - 6;
+    // The symbols of a formula sit at several heights. Next to the first one, the
+    // pill would cover the others and end up under the pointer during a drag.
+    const formula = atomicBlockAt(range.startContainer);
+    const line = formula?.getBoundingClientRect() ?? firstRect;
+    let top = line.top - stageRect.top - pillH - 6;
     const visibleMinTop = this.body.scrollTop + 4;
     if (top < visibleMinTop) {
-      top = firstRect.bottom - stageRect.top + 6;
+      top = line.bottom - stageRect.top + 6;
     }
     const maxLeft = Math.max(8, bodyRect.width - pillW - 12);
     const rawLeft = firstRect.left - stageRect.left;
@@ -5282,7 +5294,9 @@ export class FileBrowserView {
     const resolved = this.resolvedReviewAnchors.get(note.id);
     if (!resolved || resolved.status === "file" || resolved.status === "unanchored") return;
     if (resolved.status === "exact") {
-      const targetEl = resolved.range.startContainer.parentElement ?? this.docContent;
+      const quoted = resolved.range.startContainer.parentElement ?? this.docContent;
+      // The source of a rendered formula or diagram is hidden; its wrapper is on screen.
+      const targetEl = quoted.closest("[hidden]")?.parentElement ?? quoted;
       targetEl.scrollIntoView({ block: "center", behavior: "smooth" });
     } else if (resolved.status === "lines") {
       resolved.scrollTarget.scrollIntoView({ block: "center", behavior: "smooth" });

@@ -1863,6 +1863,16 @@ async function main() {
         markerTopCheck.tops.some((t) => Math.abs(t - markerTopCheck.wrapperTop) <= 16),
         `${ENGINE}: Mermaid source comment marker must stay near wrapper top (${markerTopCheck.wrapperTop}), got ${JSON.stringify(markerTopCheck.tops)}`,
       );
+      assert.match(await firstBlock.getAttribute("class"), /persea-fb__note-block/, `${ENGINE}: a comment on hidden Mermaid source must mark its diagram`);
+      const diagramInView = () => {
+        const { top, bottom } = document.querySelector(".persea-mermaid").getBoundingClientRect();
+        return top >= 0 && bottom <= innerHeight;
+      };
+      await page.locator(".persea-fb__markdown p").last().scrollIntoViewIfNeeded();
+      assert.equal(await page.evaluate(diagramInView), false, `${ENGINE}: the commented diagram must start out of view`);
+      await page.locator(".persea-fb__notes-toggle-btn").click();
+      await page.locator(".persea-fb__review-card", { hasText: "Check frontdoor node" }).locator(".persea-fb__review-jump").click();
+      await page.waitForFunction(diagramInView);
 
       cspViolations.push(...(await page.evaluate(() => window.__cspViolations || [])));
       assert.deepEqual(cspViolations, [], `${ENGINE} Mermaid CSP violations: ${cspViolations.join(", ")}`);

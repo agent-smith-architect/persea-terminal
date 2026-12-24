@@ -8,6 +8,7 @@ import {
 } from "./docked_drawer";
 import type { ReviewComposerBridge } from "./file_review_notes";
 import { renderSafeMarkdown } from "./markdown_render";
+import { acquireMathPreviewClient, type SharedMathPreviewHandle } from "./math_preview";
 import { acquireMermaidPreviewClient, type SharedMermaidPreviewHandle } from "./mermaid_preview";
 import {
   ALLOWED_NOTE_IMAGE_MIMES,
@@ -245,7 +246,8 @@ export class NotesDrawer {
 
   private readonly cleanup: Array<() => void> = [];
   private readonly mermaidHandle: SharedMermaidPreviewHandle;
-  private previewMermaidAbort?: AbortController;
+  private readonly mathHandle: SharedMathPreviewHandle;
+  private previewAbort?: AbortController;
 
   private editorPrefs: NotesEditorPrefs;
   private currentScope: string;
@@ -305,6 +307,7 @@ export class NotesDrawer {
     this.notesId = `n${notesInstanceSeq}`;
     this.editorPrefs = this.readEditorPrefs();
     this.mermaidHandle = acquireMermaidPreviewClient(this.win);
+    this.mathHandle = acquireMathPreviewClient(this.win);
     if (typeof MutationObserver === "function" && this.doc.body) {
       const themeObs = new MutationObserver(() => {
         if (this.disposed || !this.drawer.isOpen || this.mode !== "preview") return;
@@ -341,7 +344,7 @@ export class NotesDrawer {
           this.hydrating = false;
           this.closePopovers();
           this.cancelRename();
-          this.clearPreviewMermaid();
+          this.clearPreviewEnhancements();
           void this.flushActiveSave();
         } else if (this.mode === "preview") {
           this.renderPreviewIfVisible();
@@ -618,7 +621,7 @@ export class NotesDrawer {
     this.editorEl = editor;
 
     const preview = this.doc.createElement("div");
-    preview.className = "persea-notes__preview";
+    preview.className = "persea-notes__preview persea-md";
     preview.hidden = true;
     preview.tabIndex = 0;
     preview.addEventListener("click", (event) => {
@@ -1515,11 +1518,12 @@ export class NotesDrawer {
     this.flushKeepaliveOnUnload();
     this.clearSaveTimers();
     this.clearUndoBanner();
-    this.clearPreviewMermaid();
+    this.clearPreviewEnhancements();
     this.hydrationGen += 1;
     this.disposed = true;
     for (const fn of this.cleanup.splice(0)) fn();
     this.mermaidHandle.release();
+    this.mathHandle.release();
     this.drawer.dispose();
     this.fontStyleEl.remove();
   }
@@ -5112,10 +5116,11 @@ export class NotesDrawer {
     activeWrap?.scrollIntoView?.({ inline: "nearest", block: "nearest" });
   }
 
-  private clearPreviewMermaid(): void {
-    this.previewMermaidAbort?.abort();
-    this.previewMermaidAbort = undefined;
+  private clearPreviewEnhancements(): void {
+    this.previewAbort?.abort();
+    this.previewAbort = undefined;
     this.mermaidHandle.client.cleanupContainer(this.previewEl);
+    this.mathHandle.client.cleanupContainer(this.previewEl);
   }
 
   private renderActiveTab(): void {
@@ -5126,7 +5131,7 @@ export class NotesDrawer {
     this.sendBtn.disabled = showLibrary || !tab;
     this.syncAllButtonLabel();
     if (this.hydrating) {
-      this.clearPreviewMermaid();
+      this.clearPreviewEnhancements();
       this.libraryViewEl.hidden = true;
       this.editorEl.hidden = true;
       this.previewEl.hidden = true;
@@ -5140,7 +5145,7 @@ export class NotesDrawer {
     if (showLibrary) {
       this.viewMode = "library";
       this.syncAllButtonLabel();
-      this.clearPreviewMermaid();
+      this.clearPreviewEnhancements();
       this.editorEl.hidden = true;
       this.previewEl.hidden = true;
       this.emptyEl.hidden = true;
@@ -5155,7 +5160,7 @@ export class NotesDrawer {
     this.pathEl.textContent = tab!.path || (tab!.dirty ? "Local draft (not yet saved to server)" : "Local draft (this device) \u2014 saves on edit");
     this.syncNoteFooterStatus(tab!);
     if (this.mode === "edit") {
-      this.clearPreviewMermaid();
+      this.clearPreviewEnhancements();
       this.previewEl.hidden = true;
       this.editorEl.hidden = false;
       this.syncEditorReadOnly();
@@ -5172,7 +5177,7 @@ export class NotesDrawer {
 
   private renderPreviewIfVisible(): void {
     if (this.mode !== "preview") return;
-    this.clearPreviewMermaid();
+    this.clearPreviewEnhancements();
     const tab = this.activeTab();
     this.previewEl.replaceChildren();
     if (!tab) return;
@@ -5188,8 +5193,9 @@ export class NotesDrawer {
       resolveImageSrc: (rawSrc) => this.resolvePreviewImageSrc(tab, rawSrc),
     }));
     const abort = new AbortController();
-    this.previewMermaidAbort = abort;
+    this.previewAbort = abort;
     this.mermaidHandle.client.enhanceContainer(this.previewEl, { signal: abort.signal });
+    this.mathHandle.client.enhanceContainer(this.previewEl, { signal: abort.signal });
     this.options.onPreviewRendered?.(this.previewEl);
   }
 

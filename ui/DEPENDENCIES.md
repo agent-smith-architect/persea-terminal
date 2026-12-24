@@ -56,3 +56,23 @@ When upgrading xterm:
 Application code in `openTerminalWithStyleNonce` temporarily intercepts style
 creation during `terminal.open` to attach the page's CSP nonce, and restores the
 original behavior in `finally`. Check this integration when upgrading xterm.
+
+## Temml integration
+
+`src/math_worker.ts` uses [Temml](https://temml.org) to turn LaTeX into MathML,
+which browsers draw themselves. The version is exact because two files depend on
+the markup it writes, not only on its API:
+
+- `src/math_preview.ts` rebuilds that markup from a closed list of elements,
+  attributes, classes and style declarations. A formula with anything else stays
+  LaTeX, so an upgrade can draw fewer formulas but cannot inject markup or styles.
+- `src/markdown_render.css` carries the rules of Temml's style sheet that these
+  classes need. Its fonts and style sheet are not shipped.
+
+When upgrading Temml:
+
+1. Compare `dist/Temml-Local.css` of both versions and port changes to the rules
+   we carry.
+2. Run `npm run test:markdown-math` and `npm run test:markdown-browser`.
+3. Look at accents, primes, `aligned`, `cases` and ruled arrays in Chromium and
+   in Safari. The tests check where things are, not whether they look right.

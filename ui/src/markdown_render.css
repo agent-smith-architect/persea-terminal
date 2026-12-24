@@ -1,0 +1,231 @@
+/*
+ * Rendered Markdown, shared by every reader of it (Files, Notes).
+ *
+ * The reader element carries `persea-md` and sets the palette:
+ *   --md-surface  --md-code-bg  --md-border  --md-muted
+ * Headings, links and spacing around the document stay with the reader.
+ */
+
+.persea-md {
+  --md-mono: "Persea Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+/* --- Code ---------------------------------------------------------------- */
+
+.persea-md code {
+  padding: 0.12em 0.35em;
+  border-radius: 4px;
+  background: var(--md-code-bg);
+  font-family: var(--md-mono);
+  font-size: 0.9em;
+}
+
+/* Box drawings only join up in the bundled font, without ligatures and with a
+ * line height below its 1.5 em line-drawing glyphs. */
+.persea-md-pre {
+  margin: 0.85em 0;
+  padding: 10px 12px;
+  border: 1px solid var(--md-border);
+  border-radius: 8px;
+  background: var(--md-surface);
+  overflow-x: auto;
+  font: 400 0.9em/1.45 var(--md-mono);
+  font-variant-ligatures: none;
+}
+
+.persea-md-pre code {
+  padding: 0;
+  border-radius: 0;
+  background: none;
+  font: inherit;
+}
+
+/* One terminal cell for a symbol that a fallback font may draw wider. */
+.persea-md-cell {
+  display: inline-block;
+  width: 1ch;
+  text-align: center;
+  font-variant-emoji: text;
+}
+
+.persea-md-code {
+  margin: 0.85em 0;
+  border: 1px solid var(--md-border);
+  border-radius: 8px;
+  background: var(--md-surface);
+  overflow: hidden;
+}
+
+.persea-md-code__bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 2px 4px 2px 12px;
+  border-bottom: 1px solid var(--md-border);
+  color: var(--md-muted);
+  font-size: 11px;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+.persea-md-code__label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 500;
+  letter-spacing: 0.02em;
+}
+
+.persea-md-code__status {
+  margin-left: auto;
+  white-space: nowrap;
+}
+
+.persea-md-code__copy {
+  appearance: none;
+  flex: none;
+  min-width: 44px;
+  min-height: 26px;
+  padding: 2px 8px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+
+.persea-md-code__copy:hover {
+  background: rgba(148, 163, 184, 0.16);
+}
+
+@media (pointer: coarse) {
+  .persea-md-code__bar {
+    padding-block: 0;
+  }
+
+  .persea-md-code__copy {
+    min-width: 56px;
+    min-height: 44px;
+  }
+}
+
+.persea-md-code > .persea-md-pre {
+  margin: 0;
+  border: 0;
+  border-radius: 0;
+  background: none;
+}
+
+/* --- Display math -------------------------------------------------------- */
+
+.persea-md-math {
+  margin: 0.85em 0;
+}
+
+.persea-md-math__source {
+  margin: 0;
+  font: 400 0.9em/1.45 var(--md-mono);
+  font-variant-ligatures: none;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.persea-md-math__source[hidden] {
+  display: none;
+}
+
+.persea-md-math__source code {
+  padding: 0;
+  background: none;
+  font: inherit;
+}
+
+/* Selected as one piece, as review notes quote it. Chromium could not even start
+ * a selection on a symbol otherwise. */
+.persea-md-math__stage {
+  overflow-x: auto;
+  overflow-y: hidden;
+  padding: 0.35em 1px;
+  -webkit-user-select: all;
+  user-select: all;
+}
+
+/* `margin: auto` centres a formula that fits and starts a wider one at the left
+ * edge, where its first symbols can still be scrolled to. */
+.persea-md-math__stage > math {
+  width: max-content;
+  margin: 0 auto;
+  font-size: 1.12em;
+}
+
+/* A numbered equation spans the column in Chromium, with its number at the edge.
+ * WebKit does not stretch the table, so there the number follows the formula. */
+.persea-md-math__stage > math:has(.persea-math-wide) {
+  width: 100%;
+  min-width: max-content;
+}
+
+/* Layout that Temml writes as inline styles; math_preview.ts maps each to a class. */
+.persea-math-depth-0 { math-depth: 0; }
+.persea-math-depth-2 { math-depth: 2; }
+.persea-math-bold { font-weight: bold; }
+.persea-math-thin-back { margin-left: -0.1667em; }
+.persea-math-box-pad { padding: 3pt; }
+.persea-math-box { border: 1px solid; }
+.persea-math-overline { padding-top: 0.1em; border-top: 0.065em solid; }
+.persea-math-underline { padding-bottom: 0.1em; border-bottom: 0.065em solid; }
+.persea-math-flush { padding: 0; }
+.persea-math-left-0 { padding-left: 0; }
+.persea-math-left-s { padding-left: 0.1389em; }
+.persea-math-left-1 { padding-left: 1em; }
+.persea-math-right-0 { padding-right: 0; }
+.persea-math-right-s { padding-right: 0.1389em; }
+.persea-math-rule-top { border-top: 0.06em solid; }
+.persea-math-rule-bottom { border-bottom: 0.06em solid; }
+.persea-math-rule-left { border-left: 0.06em solid; }
+.persea-math-rule-right { border-right: 0.06em solid; }
+.persea-math-wide { width: 100%; }
+.persea-math-side { width: 50%; text-align: right; }
+
+/* Classes that Temml writes itself, with the values of its own style sheet
+ * (MIT licence) except where noted. */
+.tml-left { text-align: left; }
+.tml-right { text-align: right; }
+.tml-jot > mtr > mtd { padding-block: 0.7ex; }
+.tml-small mtd { padding-block: 0.35ex; }
+.tml-sml-pad { padding-left: 0.05em; }
+.tml-med-pad { padding-left: 0.1em; }
+.tml-lrg-pad { padding-left: 0.15em; }
+/* Ours: keeps the number off the formula. */
+.tml-tag { padding-left: 1em; }
+/* Ours, in place of a font: the prime of a math font is already raised, and a
+ * superscript would raise it again. */
+.tml-prime { position: relative; top: 0.32em; left: -0.12em; }
+
+/* Each engine places accents differently, and Temml corrects them per engine. */
+@supports (not (-webkit-backdrop-filter: blur(1px))) and (not (-moz-appearance: none)) {
+  /* Chromium */
+  .tml-left { text-align: -webkit-left; }
+  .tml-right, .persea-math-side { text-align: -webkit-right; }
+  .chr-sml { transform: translate(0.07em, 0); }
+  .chr-med { transform: translate(0.14em, 0); }
+  .chr-lrg { transform: translate(0.21em, 0); }
+  .tml-hat-1 { transform: scale(1.9, 1); }
+  .tml-hat-2 { transform: scale(3.9, 1); }
+  .tml-hat-3 { transform: scale(5.8, 1); }
+  .tml-hat-4 { transform: scale(7.8, 1); }
+  .tml-tilde-2 { transform: scale(2, 1.1); }
+  .tml-tilde-3 { transform: scale(3, 1.1); }
+  .tml-tilde-4 { transform: scale(4, 1.1); }
+}
+
+@supports (-webkit-backdrop-filter: blur(1px)) {
+  /* WebKit. Offsets instead of Temml's transforms, which it does not paint on
+   * these elements until the page is laid out a second time. */
+  [class*="wbk-"] { position: relative; }
+  .wbk-acc, .wbk-sml-acc, .wbk-med-acc, .wbk-lrg-acc { top: 0.431em; }
+  .wbk-sml, .wbk-sml-acc, .wbk-sml-vec { left: 0.07em; }
+  .wbk-med, .wbk-med-acc, .wbk-med-vec { left: 0.14em; }
+  .wbk-lrg, .wbk-lrg-acc, .wbk-lrg-vec { left: 0.21em; }
+}

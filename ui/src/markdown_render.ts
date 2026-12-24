@@ -1,5 +1,7 @@
+import "./markdown_render.css";
 import { parseSafeHttpUrl } from "./terminal_links";
-import { detectSyntaxLanguage, renderHighlightedBlock } from "./syntax_highlight";
+import { copyTextDeviceLocal } from "./terminal_links_ui";
+import { detectSyntaxLanguage, renderHighlightedBlock, syntaxLanguageLabel } from "./syntax_highlight";
 
 export type MarkdownRenderOptions = Readonly<{
   doc?: Document;
@@ -14,6 +16,212 @@ export type MarkdownRenderOptions = Readonly<{
 function markSourceLines(el: HTMLElement, startLine: number, endLine: number): void {
   el.setAttribute("data-src-line-start", String(startLine));
   el.setAttribute("data-src-line-end", String(Math.max(startLine, endLine)));
+}
+
+// --- Block recognition -------------------------------------------------------
+
+const FENCE_RE = /^ {0,3}(`{3,}|~{3,})(.*)$/;
+
+/** A header row with a `---|---` rule under it. */
+function startsTable(lines: readonly string[], at: number): boolean {
+  if (at + 1 >= lines.length || !lines[at]!.includes("|")) return false;
+  const rule = lines[at + 1]!.trim().replace(/^\||\|$/g, "").split("|");
+  return rule.length > 1 && rule.every((cell) => /^\s*:?-{3,}:?\s*$/.test(cell));
+}
+
+type DisplayMath = Readonly<{ tex: string; end: number }>;
+
+/** Separates `\[E = mc^2\]` from escaped brackets in prose, such as `\[NOT NULL\]`. */
+const TEX_SIGN_RE = /\\[A-Za-z]{2,}|(?<!\\)[\^_](?:\{|[A-Za-z0-9](?![A-Za-z0-9]))|\s[=<>]\s/;
+
+/**
+ * Recognises display math that stands on its own lines: `\[ … \]` or `$$ … $$`.
+ * Everything else that merely contains a delimiter stays ordinary text.
+ */
+function matchDisplayMath(lines: readonly string[], start: number): DisplayMath | undefined {
+  const opening = /^ {0,3}(\\\[|\$\$)/.exec(lines[start]!);
+  if (!opening) return undefined;
+  const closer = opening[1] === "$$" ? "$$" : "\\]";
+  const opensAlone = lines[start]!.trim() === opening[1];
+  const body: string[] = [];
+  let hasBlank = false;
+  for (let i = start; i < lines.length; i++) {
+    const text = i === start ? lines[i]!.slice(opening[0].length) : lines[i]!;
+    // Same length without escapes: the `\[` in a `\\[4pt]` row gap is no delimiter.
+    const plain = text.replace(/\\[\\$]/g, "  ");
+    const at = plain.indexOf(closer);
+    if (at < 0) {
+      if (plain.includes("\\[") || /^ {0,3}(?:`{3}|~{3}|#{1,6}\s)/.test(text)) return undefined;
+      if (i > start && text.trim() === "") hasBlank = true;
+      // Blank lines are only safe to cross between delimiters on their own lines.
+      if (hasBlank && !opensAlone) return undefined;
+      body.push(text);
+      continue;
+    }
+    const tail = /^\s*([.,;]?)\s*$/.exec(text.slice(at + closer.length));
+    const last = text.slice(0, at);
+    if (!tail || (hasBlank && last.trim() !== "")) return undefined;
+    body.push(last);
+    const tex = body.join("\n").trim();
+    if (!tex || /\]\(|:\/\//.test(tex)) return undefined;
+    if (!opensAlone && !TEX_SIGN_RE.test(tex)) return undefined;
+    return { tex: `${tex}${tail[1]}`, end: i + 1 };
+  }
+  return undefined;
+}
+
+/**
+ * How much a line looks like part of a box drawing, chart or tree: 2 for shapes
+ * that prose does not contain, 1 for a lone vertical bar, 0 for none.
+ */
+function drawingStrength(line: string): 0 | 1 | 2 {
+  if (!/[\u2500-\u259f]/.test(line) || /^\s*(?:\||>|[-*+]\s|\d+[.)]\s)/.test(line)) return 0;
+  if (/^\s*[\u2500-\u259f]/.test(line)) return 2;
+  // A horizontal run, a corner joined to one, or a bar of block elements.
+  if (/[\u2500\u2501\u2550\u2504-\u250b\u254c\u254d]{3}|[\u250c-\u254b\u2552-\u2570][\u2500\u2501\u2550]|[\u2580-\u259f]{2}/.test(line)) return 2;
+  return /(?:^|\s)[\u2502\u2503\u2551\u2524\u251c\u253c](?:\s|$)/.test(line) ? 1 : 0;
+}
+
+/** `━━━━━  ━━━` rules off several columns, which only reads right when aligned. */
+const COLUMN_RULE_RE = /^\s*[\u2500\u2501\u2550]{2,}(?:\s{2,}[\u2500\u2501\u2550]{2,})+\s*$/;
+
+/** Whether the line at `at` starts a fence, heading or table, even right after text. */
+function startsBlock(lines: readonly string[], at: number): boolean {
+  return FENCE_RE.test(lines[at]!) || /^ {0,3}#{1,6}\s/.test(lines[at]!) || startsTable(lines, at);
+}
+
+function isSentence(line: string): boolean {
+  return /^\S/.test(line) && !/ {3}/.test(line) && (line.length > 100 || /.(?:[:.]|\*\*)\s*$/.test(line));
+}
+
+type TextRun = Readonly<{ end: number; drawing: boolean }>;
+
+/**
+ * Reads the lines from `start` up to a blank line or an interrupting block and
+ * decides whether together they are an unfenced drawing. One drawn line is not
+ * enough: `─────` under a title is only an underline.
+ */
+function scanTextRun(lines: readonly string[], start: number): TextRun {
+  let end = start;
+  let firstDrawn = -1;
+  let lastDrawn = -1;
+  let hasShape = false;
+  let hasColumns = false;
+  let dollarsOpen = false;
+  for (; end < lines.length && lines[end]!.trim() !== ""; end++) {
+    if (end > start && (startsBlock(lines, end) || (!dollarsOpen && matchDisplayMath(lines, end)))) break;
+    const text = lines[end]!.replace(/`[^`]*`/g, "");
+    // `so we get $$` opens math mid-line. The `$$` that closes it further down
+    // must not be read as an opener, or the prose after it would become math.
+    const dollars = text.replace(/\\[\\$]/g, "").match(/\$\$/g)?.length ?? 0;
+    if (dollars % 2 === 1) dollarsOpen = !dollarsOpen;
+    const strength = drawingStrength(text);
+    if (strength === 0) continue;
+    if (firstDrawn < 0) firstDrawn = end;
+    lastDrawn = end;
+    hasShape ||= strength === 2;
+    hasColumns ||= COLUMN_RULE_RE.test(text);
+  }
+  if (!(hasShape && lastDrawn > firstDrawn) && !(hasColumns && end - start > 1)) return { end, drawing: false };
+  // Titles, labels and axes next to the shapes belong to the drawing. Sentences
+  // above it, and sentences or list items below it, are text of their own.
+  for (let at = firstDrawn - 1; at >= start; at--) {
+    if (isSentence(lines[at]!)) return { end: at + 1, drawing: false };
+  }
+  for (let at = lastDrawn + 1; at < end; at++) {
+    if (isSentence(lines[at]!) || /^ {0,3}(?:>|[-*+]\s|\d+[.)]\s)/.test(lines[at]!)) return { end: at, drawing: true };
+  }
+  return { end, drawing: true };
+}
+
+/** Extends a drawing over single blank lines while what follows is drawn too. */
+function drawingEnd(lines: readonly string[], firstEnd: number): number {
+  let end = firstEnd;
+  while (end + 1 < lines.length && lines[end]!.trim() === "" && lines[end + 1]!.trim() !== "") {
+    if (startsBlock(lines, end + 1) || matchDisplayMath(lines, end + 1)) break;
+    const next = scanTextRun(lines, end + 1);
+    if (!next.drawing) break;
+    end = next.end;
+  }
+  return end;
+}
+
+// --- Block elements ----------------------------------------------------------
+
+/**
+ * Symbols that Persea Mono may lack: superscripts, arrows, shapes, circled
+ * numbers. A fallback font gives them another width, which would push the rest
+ * of the row out of line, so each gets one cell, as in a terminal.
+ */
+const CELL_RE = /(?!\p{Emoji_Presentation})[\u1d2c-\u1d7f\u2070-\u20cf\u2100-\u24ff\u25a0-\u27ff\u2900-\u297f\u2b00-\u2bff](?!\ufe0f)\ufe0e?/gu;
+/** Above this a block is plain text: neither highlighted nor split into cells. */
+const MAX_STYLED_CHARS = 32_768;
+
+function appendDrawing(code: HTMLElement, text: string, doc: Document): void {
+  if (text.length > MAX_STYLED_CHARS) {
+    code.textContent = text;
+    return;
+  }
+  let last = 0;
+  for (const match of text.matchAll(CELL_RE)) {
+    if (match.index > last) code.append(doc.createTextNode(text.slice(last, match.index)));
+    const cell = doc.createElement("span");
+    cell.className = "persea-md-cell";
+    cell.textContent = match[0];
+    code.append(cell);
+    last = match.index + match[0].length;
+  }
+  if (last < text.length) code.append(doc.createTextNode(text.slice(last)));
+}
+
+/** Frames code or a drawing with its name and a button that copies `text`. */
+function createCodeCard(doc: Document, pre: HTMLElement, label: string, text: string): HTMLElement {
+  const card = doc.createElement("div");
+  card.className = "persea-md-code";
+  const bar = doc.createElement("div");
+  bar.className = "persea-md-code__bar";
+  // Not part of the document: review notes must never quote or count it.
+  bar.setAttribute("data-review-ignore", "true");
+  const name = doc.createElement("span");
+  name.className = "persea-md-code__label";
+  name.textContent = label;
+  const status = doc.createElement("span");
+  status.className = "persea-md-code__status";
+  status.setAttribute("role", "status");
+  const copy = doc.createElement("button");
+  copy.type = "button";
+  copy.className = "persea-md-code__copy";
+  copy.textContent = "Copy";
+  copy.setAttribute("aria-label", `Copy ${label}`);
+  let reset: ReturnType<typeof setTimeout> | undefined;
+  copy.addEventListener("click", () => {
+    // Device-local on purpose: a file's contents never enter shared clips.
+    void copyTextDeviceLocal(text).then((ok) => {
+      status.textContent = ok ? "Copied" : "Copy failed";
+      clearTimeout(reset);
+      reset = setTimeout(() => { status.textContent = ""; }, 2_000);
+    });
+  });
+  bar.append(name, status, copy);
+  card.append(bar, pre);
+  return card;
+}
+
+/**
+ * Shows the LaTeX source. math_preview.ts replaces it with a formula when it
+ * can, and hides rather than removes it: review notes stay anchored to it.
+ */
+function createMathBlock(doc: Document, tex: string, source: string): HTMLElement {
+  const block = doc.createElement("div");
+  block.className = "persea-md-math";
+  block.setAttribute("data-math", tex);
+  const pre = doc.createElement("pre");
+  pre.className = "persea-md-math__source";
+  const code = doc.createElement("code");
+  code.textContent = source;
+  pre.append(code);
+  block.append(pre);
+  return block;
 }
 
 /**
@@ -36,6 +244,8 @@ export function renderSafeMarkdown(
   const frag = doc.createDocumentFragment();
   const lines = source.replace(/\r\n?/g, "\n").split("\n");
   let i = 0;
+  /** End of the run of plain text that `i` is in; stale once `i` reaches it. */
+  let textEnd = 0;
 
   while (i < lines.length) {
     const line = lines[i]!;
@@ -45,12 +255,15 @@ export function renderSafeMarkdown(
     }
 
     // Fenced code block (``` or ~~~)
-    const fenceMatch = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+    const fenceMatch = FENCE_RE.exec(line);
     if (fenceMatch) {
       const startLine = lineOffset + i + 1;
       const fenceChar = fenceMatch[1]![0]!;
       const fenceLen = fenceMatch[1]!.length;
       const langHint = (fenceMatch[2] ?? "").trim().split(/\s+/)[0] ?? "";
+      // A fence inside a list is indented with its code, and that indent is not
+      // code: copied Python would not run with it.
+      const indent = new RegExp(`^ {0,${line.indexOf(fenceChar)}}`);
       const codeLines: string[] = [];
       i++;
       while (i < lines.length) {
@@ -59,26 +272,29 @@ export function renderSafeMarkdown(
           i++;
           break;
         }
-        codeLines.push(lines[i]!);
+        codeLines.push(lines[i]!.replace(indent, ""));
         i++;
       }
       const endLine = lineOffset + i;
       const pre = doc.createElement("pre");
       pre.className = "persea-md-pre";
-      if (langHint.toLowerCase() === "mermaid") {
-        pre.dataset.fence = "mermaid";
-      }
+      const isMermaid = langHint.toLowerCase() === "mermaid";
+      if (isMermaid) pre.dataset.fence = "mermaid";
       markSourceLines(pre, startLine, endLine);
       const code = doc.createElement("code");
       const joined = codeLines.join("\n");
       const lang = langHint ? detectSyntaxLanguage(langHint) : undefined;
-      if (lang && codeLines.length <= 400 && joined.length <= 32_768) {
+      if (lang && codeLines.length <= 400 && joined.length <= MAX_STYLED_CHARS) {
         renderHighlightedBlock(code, joined, lang, doc);
+      } else if (!lang && /[\u2500-\u259f]/.test(joined)) {
+        appendDrawing(code, joined, doc);
       } else {
         code.textContent = joined;
       }
       pre.append(code);
-      frag.append(pre);
+      // The Mermaid preview adds its own frame, and an empty fence needs none.
+      if (isMermaid || !joined) frag.append(pre);
+      else frag.append(createCodeCard(doc, pre, lang ? syntaxLanguageLabel(lang) : langHint.slice(0, 32) || "Text", joined));
       continue;
     }
 
@@ -104,6 +320,33 @@ export function renderSafeMarkdown(
       continue;
     }
 
+    // Display math, or a drawing outside a fence
+    if (i >= textEnd) {
+      const math = matchDisplayMath(lines, i);
+      if (math) {
+        const block = createMathBlock(doc, math.tex, lines.slice(i, math.end).join("\n"));
+        markSourceLines(block, lineOffset + i + 1, lineOffset + math.end);
+        frag.append(block);
+        i = math.end;
+        continue;
+      }
+      const run = scanTextRun(lines, i);
+      if (run.drawing && !startsTable(lines, i)) {
+        const end = drawingEnd(lines, run.end);
+        const text = lines.slice(i, end).join("\n");
+        const pre = doc.createElement("pre");
+        pre.className = "persea-md-pre";
+        markSourceLines(pre, lineOffset + i + 1, lineOffset + end);
+        const code = doc.createElement("code");
+        appendDrawing(code, text, doc);
+        pre.append(code);
+        frag.append(createCodeCard(doc, pre, "Diagram", text));
+        i = end;
+        continue;
+      }
+      textEnd = run.end;
+    }
+
     // Blockquote
     if (/^ {0,3}>\s?/.test(line)) {
       const startLine = lineOffset + i + 1;
@@ -122,7 +365,7 @@ export function renderSafeMarkdown(
     }
 
     // Pipe table (header + separator row)
-    if (i + 1 < lines.length && line.includes("|") && /^\s*\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)+\|?\s*$/.test(lines[i + 1]!)) {
+    if (startsTable(lines, i)) {
       const tableStart = lineOffset + i + 1;
       const table = doc.createElement("table");
       table.className = "persea-md-table";
@@ -187,9 +430,8 @@ export function renderSafeMarkdown(
     const paraLines: string[] = [line];
     i++;
     while (
-      i < lines.length
-      && lines[i]!.trim() !== ""
-      && !/^ {0,3}(?:`{3,}|~{3,}|#{1,6}\s|>\s?|[-*+]\s|\d+[.)]\s|([-*_])(?:\s*\1){2,}\s*$)/.test(lines[i]!)
+      i < textEnd
+      && !/^ {0,3}(?:>\s?|[-*+]\s|\d+[.)]\s|([-*_])(?:\s*\1){2,}\s*$)/.test(lines[i]!)
     ) {
       paraLines.push(lines[i]!);
       i++;
@@ -204,9 +446,19 @@ export function renderSafeMarkdown(
   return frag;
 }
 
+/** Splits on the pipes between cells, not on those in code spans or after `\`. */
 function splitTableRow(raw: string): string[] {
-  const trimmed = raw.trim().replace(/^\|/, "").replace(/\|$/, "");
-  return trimmed.split("|").map((c) => c.trim());
+  const row = raw.trim();
+  const cells = [""];
+  let lastToken = "";
+  for (const [token] of row.matchAll(/`[^`]+`|\\\||[^|`\\]+|[^]/g)) {
+    if (token === "|") cells.push("");
+    else cells[cells.length - 1] += token.replace(/\\\|/g, "|");
+    lastToken = token;
+  }
+  if (row.startsWith("|")) cells.shift();
+  if (lastToken === "|" && cells.length > 1) cells.pop();
+  return cells.map((cell) => cell.trim());
 }
 
 function isSafeRelativeFileHref(href: string): boolean {

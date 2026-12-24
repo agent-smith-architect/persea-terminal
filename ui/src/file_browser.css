@@ -783,6 +783,10 @@
 
 /* Safe Markdown view */
 .persea-fb__markdown {
+  --md-surface: var(--fb-surface);
+  --md-code-bg: var(--fb-code-bg);
+  --md-border: var(--fb-border);
+  --md-muted: var(--fb-muted);
   max-width: 78ch;
   padding: 18px 20px 32px;
   color: var(--fb-fg);
@@ -816,26 +820,6 @@
 
 .persea-md-rel-link:hover {
   opacity: 0.85;
-}
-
-.persea-fb__markdown code {
-  padding: 0.12em 0.35em;
-  border-radius: 4px;
-  background: var(--fb-code-bg);
-  font: 400 0.9em/1.4 ui-monospace, SFMono-Regular, Menlo, monospace;
-}
-
-.persea-md-pre {
-  padding: 10px 12px;
-  border-radius: 8px;
-  background: var(--fb-surface);
-  border: 1px solid var(--fb-border);
-  overflow-x: auto;
-}
-
-.persea-md-pre code {
-  padding: 0;
-  background: transparent;
 }
 
 .persea-fb__markdown blockquote {
