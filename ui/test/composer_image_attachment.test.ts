@@ -8,6 +8,7 @@ import {
   attachmentFailureStatus,
   attachmentSizeLabel,
   attachmentUploadBlockReason,
+  canRetryAttachment,
   extractStagedFileExtension,
   formatStagedAttachmentTTL,
   imageStagingFailureCopy,
@@ -151,6 +152,8 @@ assert.equal(
   "Waiting for 2 file uploads",
   "plural upload reason drifted",
 );
+assert.equal(canRetryAttachment({ ...attachmentFixture("failed"), file: new File(["x"], "x.txt") }), true, "a failed upload cannot be tried again");
+assert.equal(canRetryAttachment(attachmentFixture("failed")), false, "Retry is offered with nothing to upload");
 assert.equal(attachmentFailureStatus([attachmentFixture("staged", "/a.png")]), "", "failure aggregate appears without failures");
 assert.equal(
   attachmentFailureStatus([attachmentFixture("failed"), attachmentFixture("staged", "/a.png"), attachmentFixture("staged", "/b.png")]),

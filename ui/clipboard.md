@@ -68,6 +68,10 @@ must not make a freshly selected four-hour duration read as five hours.
   the clipboard event and shares the plain text (composer and Clipboard editor
   copies remain plain text). Ctrl+C without a selection retains its terminal
   interrupt behavior.
+- **Preview formatted** in Quick actions, and **Preview** in Reader Split, show
+  the selected text as Markdown in a dialog. What is copied while it is open,
+  with a button or with `Cmd+C`/`Ctrl+C`, stays on this device and is not added
+  to the shared clipboard.
 - Copying outside Persea is pasted directly into a terminal with the central
   **Paste from this device** action at the top of Clipboard (or saved to the
   shared store without pasting via **Save from device**; on the Dashboard, the
@@ -126,7 +130,9 @@ the file browser the attachment is a plain label.
 The preview calls the file by the name it was attached under. That name never
 leaves the browser: this tab remembers it, and elsewhere the stored name
 (`file-<id>.txt`) appears. Attached files are temporary, so the preview shows
-how long is left and says so when one has expired.
+how long is left and says so when one has expired. The server may drop one early
+to make room for others. Once any tab finds a file gone, the composer marks the
+attachment as expired and does not insert its path; Retry attaches it again.
 
 Edit is offered for attached UTF-8 text of up to 2 MiB, and only there: files
 under a browser root are read-only. Larger text can still be previewed and
@@ -137,10 +143,17 @@ Saving never extends the file's life.
 
 Typed text is dropped only by Discard. Escape, closing the preview, and opening
 another file ask first when there are unsaved changes; closing the tab triggers
-the browser's own warning. If the file changed since it was opened, Save asks
-before replacing it. If it has expired, the text stays in the editor to copy.
-A saved edit updates the attachment in every open tab, and Retry after expiry
-uploads the edited text.
+the browser's own warning. Moving to another workspace in the same tab keeps the
+unsaved text of up to 16 files, and brings it back when the file is edited again.
+If the file changed since it was opened, Save asks before replacing it, and
+Discard shows the newer text. If it has expired, the text stays in the editor to
+copy.
+
+A saved edit updates the attachment in every open tab. The composer reads the
+file back after a save, so Retry after expiry uploads the text as last saved
+even if two tabs saved at almost the same time. If the file is gone before the
+composer knows which text is the latest, it asks to attach the file again
+instead of offering Retry.
 
 The front door accepts the save as `PUT /api/session-files?realm=…&path=…` with
 the raw text, the CSRF header, and `If-Match` holding the SHA-256 of the text

@@ -1966,6 +1966,45 @@ async function runStatVerifierTests(): Promise<void> {
       }
       assertWord("     /srv/proj/app/module.py:243:12:foo", "/srv/proj/app/module.py:243:12", { path: "/srv/proj/app/module.py", line: 243 });
       assertWord("     /srv/proj/app/module.py-244-    code", "/srv/proj/app/module.py-244", { path: "/srv/proj/app/module.py", line: 244 });
+      // File names hold the same dashes. Rotated logs and numbered files stay whole, and
+      // hovering a row and selecting it never disagree.
+      const dashed: ReadonlyArray<readonly [string, string]> = [
+        ["/srv/logs/server.log-2026-12-24.gz", "/srv/logs/server.log-2026-12-24.gz"],
+        ["/srv/logs/server.log-2026-12-24", "/srv/logs/server.log-2026-12-24"],
+        ["/srv/repo/a.py-1-test.txt", "/srv/repo/a.py-1-test.txt"],
+        ["/srv/repo/a.py-1-test", "/srv/repo/a.py-1-test"],
+        ["/srv/proj/a.csv-1-2", "/srv/proj/a.csv-1-2"],
+        ["/srv/proj/a.csv-1-2.", "/srv/proj/a.csv-1-2"],
+        ["src/a.py-1-test.txt", "/srv/repo/src/a.py-1-test.txt"],
+        ["/srv/repo/a.py-1-test.txt:3:foo", "/srv/repo/a.py-1-test.txt:3"],
+        ["/srv/proj/a.py-244-    return x", "/srv/proj/a.py:244"],
+        ["  \u23bf  /srv/proj/a.py-244-def foo():", "/srv/proj/a.py:244"],
+        ["  \u23bf  /srv/proj/a.py:243:def foo():", "/srv/proj/a.py:243"],
+        ["src/a.py-244-    return x", "/srv/repo/src/a.py:244"],
+        ["'/srv/proj'/a.py-244-    return x", "/srv/proj/a.py:244"],
+        ["/srv/proj/a.py-244-", "/srv/proj/a.py:244"],
+        ["/srv/proj/a.py-244-}", "/srv/proj/a.py:244"],
+        ["/srv/proj/a.py-244-import os", "/srv/proj/a.py:244"],
+        ["/srv/proj/a.py-244-os.path.join(a, b)", "/srv/proj/a.py:244"],
+        ["/srv/proj/a.js-3-module.exports = {", "/srv/proj/a.js:3"],
+        ["/srv/proj/a.yml-3-services:", "/srv/proj/a.yml:3"],
+        ["/srv/proj/a.csv-3-1,2,3", "/srv/proj/a.csv:3"],
+        ["/srv/logs/app.log-3-2026-12-24 10:00:00 INFO start", "/srv/logs/app.log:3"],
+        ["/srv/logs/app.log-3-192.168.1.1 - - GET", "/srv/logs/app.log:3"],
+        ["/srv/notes/a.md-3-1. First item", "/srv/notes/a.md:3"],
+        ["/srv/repo/a.py-1-b.py-244-    return x", "/srv/repo/a.py-1-b.py:244"],
+      ];
+      for (const [text, expected] of dashed) {
+        assertDeepEqual(linksIn([text], text.length + 2), [expected], `hover ${text}: got ${linksIn([text], text.length + 2)}`);
+        const selected = resolveSingleSelectedLink(text, homeAndRelOpts)?.raw;
+        assertEqual(selected, expected, `selection ${text}: got ${selected}`);
+      }
+      for (const [text, expected] of [
+        ["/srv/logs/server.log-2026-12-24.gz was rotated", ["/srv/logs/server.log-2026-12-24.gz"]],
+        ["/srv/logs/server.log-2026-12-24  /srv/logs/server.log-2026-12-23", ["/srv/logs/server.log-2026-12-24", "/srv/logs/server.log-2026-12-23"]],
+        ["/srv/repo/a.py-1-test.txt, /srv/b/c.py", ["/srv/repo/a.py-1-test.txt", "/srv/b/c.py"]],
+        ["/srv/logs/server.log-2026-12-24.gz\u2502", ["/srv/logs/server.log-2026-12-24.gz"]],
+      ] as const) assertDeepEqual(linksIn([text], text.length + 2), expected, `${text}: got ${linksIn([text], text.length + 2)}`);
 
       // 17d. The layout Claude Code draws, at every pane width: a tool call wraps at the pane
       //      width with a 6-column indent, output 5 columns short of it with a 5-column indent.
@@ -2001,6 +2040,12 @@ async function runStatVerifierTests(): Promise<void> {
         ["output", "/srv/proj/app/src/pkg/module.py:243:def foo(a):", "/srv/proj/app/src/pkg/module.py:243", { path: "/srv/proj/app/src/pkg/module.py", line: 243 }],
         ["output", "src/pkg/deeper/nested/module.py:243:   code", "src/pkg/deeper/nested/module.py:243", { path: "/srv/repo/src/pkg/deeper/nested/module.py", line: 243, relative: true }],
         ["output", "/srv/proj/app/docs/guide/index.md", "/srv/proj/app/docs/guide/index.md", { path: "/srv/proj/app/docs/guide/index.md" }],
+        ["output", "/srv/logs/archive/server.log-2026-12-24.gz", "/srv/logs/archive/server.log-2026-12-24.gz", { path: "/srv/logs/archive/server.log-2026-12-24.gz" }],
+        ["output", "/srv/proj/app/src/pkg/module.py-1-test", "/srv/proj/app/src/pkg/module.py-1-test", { path: "/srv/proj/app/src/pkg/module.py-1-test" }],
+        ["output", "/srv/proj/app/src/pkg/module.py-1328-def foo(a):", "/srv/proj/app/src/pkg/module.py-1328", { path: "/srv/proj/app/src/pkg/module.py", line: 1328 }],
+        ["call", "(cat '/srv/my docs/plan.md')", "/srv/my docs/plan.md", { path: "/srv/my docs/plan.md" }],
+        ["call", "(cat '/srv/my big project docs/spring release plan.md'; ls)", "/srv/my big project docs/spring release plan.md", { path: "/srv/my big project docs/spring release plan.md" }],
+        ["call", "(cat '/srv/my project/documentation-and-planning/release/quarterly plan.md')", "/srv/my project/documentation-and-planning/release/quarterly plan.md", { path: "/srv/my project/documentation-and-planning/release/quarterly plan.md" }],
       ];
       for (let cols = 30; cols <= 124; cols += 1) {
         for (const [kind, text, visible, expected] of layouts) {
@@ -2038,6 +2083,32 @@ async function runStatVerifierTests(): Promise<void> {
       assertDeepEqual(linksIn([quotedRow, "      '/opt/other'/b.py"], listCols), [quotedRow.trim().replaceAll("'", ""), "/opt/other/b.py"], "a row that opens a quote starts a new word");
       assertDeepEqual(linksIn(["      tmux -S sock -f /srv/proj/dev/null".padEnd(listCols, " ").trimEnd(), "      new-session -d"], listCols), ["/srv/proj/dev/null"], "a word that fits its row was never cut");
       assertDeepEqual(linksIn([`      ls ${"/srv/proj/app/".padEnd(listCols - 9, "q")}`, "      --all --color"], listCols), ["/srv/proj/app/".padEnd(listCols - 9, "q")], "a flag is the next word");
+
+      const brokenQuotes: ReadonlyArray<readonly [readonly string[], number, readonly string[]]> = [
+        [["cat '/srv/my", "      docs/plan.md'"], 24, ["/srv/my docs/plan.md"]],
+        [["cat \"/srv/my", "      docs/plan.md\""], 24, ["/srv/my docs/plan.md"]],
+        // The first row is exactly full, but no word is longer than a row, so none was cut.
+        [[`${"      cat -n notes.md".padEnd(32, " ")}'/srv/my`.padStart(40), "      docs/plan.md'"], 40, ["/srv/repo/notes.md", "/srv/my docs/plan.md"]],
+        // `docs/plan.md` had room on the first row, so the break was there before the TUI drew it.
+        [["cat '/srv/my", "      docs/plan.md'"], 40, ["/srv/my", "/srv/repo/docs/plan.md"]],
+        [["cat '/srv/my", "", "      docs/plan.md'"], 24, ["/srv/my", "/srv/repo/docs/plan.md"]],
+        [["cat '/srv/my", "      docs/plan.md\""], 24, ["/srv/my", "/srv/repo/docs/plan.md"]],
+        // Sentences, commands and lists between quotes keep the links they have on one row.
+        [["      echo '/srv/app was", "      moved to x.py'"], 30, ["/srv/app", "/srv/repo/x.py"]],
+        [["      sh -c '/srv/run.sh", "      reports/x.csv'"], 30, ["/srv/run.sh", "/srv/repo/reports/x.csv"]],
+        [["      '/usr/bin/env python", "      tools/x.py'"], 30, ["/usr/bin/env", "/srv/repo/tools/x.py"]],
+        [["      '/srv/tool build", "      --flag docs/plan.md'"], 30, ["/srv/tool", "/srv/repo/docs/plan.md"]],
+        [["      '/srv/a/first", "      /srv/b/second.md'"], 30, ["/srv/a/first", "/srv/b/second.md"]],
+        [["      '/srv/my notes and", "      some other text'"], 30, ["/srv/my"]],
+      ];
+      for (const [rows, cols, expected] of brokenQuotes) assertDeepEqual(linksIn(rows, cols), expected, `${JSON.stringify(rows)} at ${cols}: got ${JSON.stringify(linksIn(rows, cols))}`);
+      const styledRows = ["cat '/srv/my", "      docs/plan.md'"].map((row, r) => ({ cells: Array.from(row, (chars) => ({ chars, underline: r === 0 })) }));
+      const styled = bufferLineSource(makeMockBuffer(24, styledRows), 24);
+      assertDeepEqual(
+        [resolveLinkAt(styled, 0, 6, homeAndRelOpts)?.raw, resolveLinkAt(styled, 1, 8, homeAndRelOpts)?.raw],
+        ["/srv/my", "/srv/repo/docs/plan.md"],
+        "an underline that ends with the row ends the word",
+      );
 
       // 17f. Selections read the same way, and a list of quoted paths is never joined.
       const selections: ReadonlyArray<readonly [string, string | undefined]> = [
@@ -2080,6 +2151,8 @@ async function runStatVerifierTests(): Promise<void> {
         ["slashes", (n) => `${"/a".repeat(n / 2)}'`],
         ["context rows", (n) => `${"a.py-1".repeat(n / 6)}`],
         ["dots", (n) => `${".a".repeat(n / 2)}-1`],
+        ["dashed names", (n) => `${"a.py-1-".repeat(n / 7)} x`],
+        ["name then punctuation", (n) => `a.py-1-b${"),".repeat(n / 2)}x`],
       ];
       for (const [name, make] of hostile) {
         const text = make(12_000);

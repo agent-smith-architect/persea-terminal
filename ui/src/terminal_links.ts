@@ -162,7 +162,16 @@ const SHELL_WORD_BOUNDARY_RE = /[\s(<[{`,;=:|&!+\u2500-\u257f\u2022\u25e6\u25aa\
 const CLOSING_QUOTE_BEFORE_RE = /[\p{L}\p{N}_.\-%/~)}\]*?$\u2026]/u;
 const LEADING_QUOTED_TEXT_RE = /^[\p{L}\p{M}\p{N}_.+@%~/ -]*(?:["']|$)/u;
 /** `grep -C` context rows print `file.py-244-text`; the match rows beside them print `file.py:243:text`. */
-const GREP_CONTEXT_RE = /^ *(?:\u23bf *)?[^\s:<>"'`]*?\.([A-Za-z][A-Za-z0-9]{0,9})-([1-9]\d{0,6})-/u;
+const GREP_CONTEXT_RE = /^ *(?:\u23bf *)?[^\s:<>"'`\u2500-\u257f]*\.([A-Za-z][A-Za-z0-9]{0,9})-([1-9]\d{0,6})-/u;
+/** That text read as the rest of a file name: `server.log-2026-` goes on with `12-24.gz`. */
+const FILE_NAME_REST_RE = /^[\p{L}\p{N}_][\p{L}\p{M}\p{N}_.+@%~/-]*/u;
+const NOTHING_AFTER_NAME_RE = /^(?::[1-9]\d{0,6}){0,2}[,;!?)\]}"'`\u2026\u2500-\u257f]*\s*$/u;
+/** Code glued to the name: `foo(a)`, `x=1`, `1,2,3`. */
+const CODE_AFTER_NAME_RE = /^(?:[^\s,;:!?)\]}#<\u2500-\u257f]|[,;]\S)/u;
+/** Text that starts with digits of its own: a time, an address or a list number. */
+const NUMBERED_TEXT_RE = /^(?:(?:\d{4}[-/]\d\d[-/]\d\d[T ])?\d\d:\d\d|\d{1,3}(?:\.\d{1,3}){3}\s|\d+[.)]\s)/;
+/** `grep` rows and path lists start with a path, and `--` stands between groups of `grep -C` rows. */
+const ROW_START_RE = /^(?:--$|~?\/|[^\s<>"'`]*\.[A-Za-z][A-Za-z0-9]{0,9}[-:]\d)/;
 /** A row that starts with a flag or operator is the next shell word, never the rest of a file name. */
 const NEXT_SHELL_WORD_RE = /^(?:--[A-Za-z]|-[A-Za-z]{1,2}$|[&|;$])/;
 /** Claude Code indents tool output by 5 columns and cuts over-long words 5 columns before the right edge. */
@@ -803,15 +812,16 @@ function readShellWord(text: string, start: number, rowEnd: number, carry: strin
     if (!emptyAtSeam && !(joins && isQuotedPathText(content, rooted))) {
       return finish(!(value.endsWith("/") && SHELL_EXPANSION_START_RE.test(content)));
     }
-    if (close < 0) return carried ? finish(true) : finish(true, pos);
+    if (close < 0 && !carried) return finish(true, pos);
     if (!carried) quotes.push(pos);
-    quotes.push(close);
-    for (let i = from; spaced && i < close; i += 1) {
+    if (close >= 0) quotes.push(close);
+    for (let i = from; spaced && i < from + content.length; i += 1) {
       if (text[i] === " ") spaces.push(i);
     }
     value += content;
-    pos = close + 1;
+    pos = close < 0 ? rowEnd : close + 1;
     pieces += 1;
+    if (close < 0) return finish(true);
   }
 }
 
@@ -1318,7 +1328,11 @@ function applyOpenQuote(line: LogicalSoftLine, view: ShellQuoteView, end: number
  * Reads logical lines for one resolution. With `unquote`, quoted path words are
  * seen as the shell reads them, including a word whose quotes span hard-wrapped rows.
  */
-function createLogicalLineReader(source: LinkLineSource, unquote: boolean): (row: number, depth?: number) => LogicalSoftLine {
+function createLogicalLineReader(source: LinkLineSource, unquote: boolean): Readonly<{
+  read: (row: number) => LogicalSoftLine;
+  /** The next row's text when it may be the end of `line` that no longer fit; `""` when it starts a row of its own. */
+  wrappedAfter: (line: LogicalSoftLine) => string;
+}> {
   const rawLines = new Map<number, LogicalSoftLine>();
   const views = new Map<number, LogicalSoftLine>();
   const readRaw = (row: number): LogicalSoftLine => {
@@ -1332,45 +1346,67 @@ function createLogicalLineReader(source: LinkLineSource, unquote: boolean): (row
   const readRawAfter = (line: LogicalSoftLine): LogicalSoftLine | undefined =>
     (line.truncatedAfter || line.lastRow + 1 >= source.rowCount ? undefined : readRaw(line.lastRow + 1));
 
-  /** How the row break after `line` split a quoted word: mid-word at the wrap column, or at a space. */
+  /** How the row after `line` was broken off: inside a word, or at a space. */
   const breakAfter = (line: LogicalSoftLine): "cut" | "space" | undefined => {
     const next = readRawAfter(line);
-    const end = line.text.trimEnd().length;
-    if (!next || end === 0) return undefined;
-    const lead = next.text.length - next.text.trimStart().length;
-    const indentCol = next.charStartCol[lead] ?? 0;
-    const endCol = line.charEndCol[end - 1]!;
-    if (indentCol <= TOOL_CALL_INDENT_COLS && fillsWrapColumn(endCol, indentCol, source.cols, 0)) return "cut";
-    const nextWord = /^\S*/.exec(next.text.slice(lead))![0];
+    const edges = inspectLineEdgeTokens(line.text);
+    const nextEdges = next && inspectLineEdgeTokens(next.text);
+    if (!edges || !nextEdges || !hasSameStyleAcross(line, edges, next, nextEdges)) return undefined;
+    const indentCol = next.charStartCol[nextEdges.leadStart] ?? 0;
+    const endCol = line.charEndCol[edges.trailEnd - 1]!;
+    // A TUI, which indents, cuts only a word longer than its rows; the terminal cuts any.
+    if (indentCol <= TOOL_CALL_INDENT_COLS && fillsWrapColumn(endCol, indentCol, source.cols, 0)
+      && (indentCol === 0 || splitWordCols(line, edges, next, nextEdges) > endCol - indentCol)) {
+      return "cut";
+    }
+    const nextWord = /^\S*/.exec(next.text.slice(nextEdges.leadStart))![0];
     return endCol + nextWord.length >= source.cols - 10 ? "space" : undefined;
   };
 
-  /** What follows the closing quote when the quote left open on `line` closes within the next rows. */
-  const findQuoteClose = (line: LogicalSoftLine, quote: string): "path" | "end" | undefined => {
-    const firstBreak = breakAfter(line);
-    if (!firstBreak) return undefined;
-    let last = readRawAfter(line);
-    for (let step = 0; last && step < MAX_HARD_WRAP_ROWS; step += 1, last = readRawAfter(last)) {
+  const wrappedAfter = (line: LogicalSoftLine): string => {
+    const text = breakAfter(line) ? readRawAfter(line)!.text.trim() : "";
+    return ROW_START_RE.test(text) ? "" : text;
+  };
+
+  /** Follows a quote left open on `line`: the quoted text on the next rows, and what its closing quote is followed by. */
+  const readQuoteTail = (line: LogicalSoftLine, quote: string): Readonly<{ text: string; then: "path" | "end" }> | undefined => {
+    let text = "";
+    let last = line;
+    for (let step = 0; step < MAX_HARD_WRAP_ROWS; step += 1) {
+      const split = breakAfter(last);
+      if (!split) return undefined;
+      last = readRawAfter(last)!;
       const rest = last.text.trim();
       const close = rest.search(/["']/);
       const content = close < 0 ? rest : rest.slice(0, close);
-      if (rest === "" || (content === "" ? step === 0 && firstBreak !== "cut" : !isQuotedPathText(content, true))) return undefined;
+      if (content === "" ? split !== "cut" : !isQuotedPathText(content, true)) return undefined;
+      text += split === "space" ? ` ${content}` : content;
       if (close < 0) continue;
       const after = rest[close + 1] ?? " ";
       if (rest[close] !== quote || /[\p{L}\p{N}_]/u.test(after)) return undefined;
-      return after === "/" ? "path" : "end";
+      return { text, then: after === "/" ? "path" : "end" };
     }
     return undefined;
   };
 
-  const read = (row: number, depth = 0): LogicalSoftLine => {
+  /** Whether the quote that `open` leaves open on `line` closes on the next rows as part of one path. */
+  const isPathAcrossRows = (line: LogicalSoftLine, { word, at }: NonNullable<ShellQuoteView["open"]>): boolean => {
+    const tail = readQuoteTail(line, line.text[at]!);
+    if (!tail) return false;
+    if (tail.then === "path" || word.pieces > 0) return true;
+    // Quotes around the whole of it can hold any argument, so it has to read as a path like on one row.
+    const quoted = line.text.slice(at + 1).trimEnd() + tail.text;
+    return quoted.includes(" ") && isQuotedPathText(quoted, true) && isSpacedPathLiteral(quoted);
+  };
+
+  const readView = (row: number, depth: number): LogicalSoftLine => {
     const raw = readRaw(row);
     if (!unquote) return raw;
     const cached = views.get(row);
     if (cached) return cached;
     let carry = "";
     if (depth < MAX_HARD_WRAP_ROWS && raw.firstRow > 0 && !raw.truncatedBefore && LEADING_QUOTED_TEXT_RE.test(raw.text)) {
-      carry = read(raw.firstRow - 1, depth + 1).openQuote ?? "";
+      carry = readView(raw.firstRow - 1, depth + 1).openQuote ?? "";
     }
     const end = raw.text.trimEnd().length;
     // `'/a/b'` filling its row with `/c.py` on the next one is a single cut word.
@@ -1383,13 +1419,9 @@ function createLogicalLineReader(source: LinkLineSource, unquote: boolean): (row
       let openQuote = "";
       if (carry !== "" && !/["']/.test(raw.text)) {
         openQuote = carry;
-      } else if (view.open) {
-        const quote = raw.text[view.open.at]!;
-        const outcome = findQuoteClose(raw, quote);
-        if (outcome === "path" || (outcome === "end" && view.open.word.pieces > 0)) {
-          openQuote = quote;
-          applyOpenQuote(raw, view, end);
-        }
+      } else if (view.open && isPathAcrossRows(raw, view.open)) {
+        openQuote = raw.text[view.open.at]!;
+        applyOpenQuote(raw, view, end);
       }
       // The wrapper drops the space it breaks at, but inside quotes that space is part of the path.
       if (openQuote !== "" && breakAfter(raw) === "space") view.chars[end - 1] += QUOTED_SPACE;
@@ -1398,7 +1430,7 @@ function createLogicalLineReader(source: LinkLineSource, unquote: boolean): (row
     if (depth === 0) views.set(row, line);
     return line;
   };
-  return read;
+  return { read: (row) => readView(row, 0), wrappedAfter };
 }
 
 function inspectLineEdgeTokens(text: string): EdgeTokens | undefined {
@@ -1528,6 +1560,18 @@ function nextTokenHasUrlStructure(nextToken: string, cleanNext: string, nextHasT
   return false;
 }
 
+/**
+ * Explicit ANSI underline or foreground-color transitions across a hard break
+ * signal that the TUI closed one styled span and began another (for example, an
+ * underlined link ending near the right margin followed by unstyled prose).
+ */
+function hasSameStyleAcross(prevLine: LogicalSoftLine, prevEdges: EdgeTokens, nextLine: LogicalSoftLine, nextEdges: EdgeTokens): boolean {
+  const prev = prevEdges.trailEnd - 1;
+  const next = nextEdges.leadStart;
+  return (prevLine.charUnderline[prev] === true) === (nextLine.charUnderline[next] === true)
+    && (prevLine.charFgKey[prev] ?? "") === (nextLine.charFgKey[next] ?? "");
+}
+
 /** Columns that the space-delimited word around a row break occupies on both rows, quotes included. */
 function splitWordCols(prevLine: LogicalSoftLine, prevEdges: EdgeTokens, nextLine: LogicalSoftLine, nextEdges: EdgeTokens): number {
   const start = prevLine.text.lastIndexOf(" ", prevEdges.trailEnd - 1) + 1;
@@ -1591,17 +1635,12 @@ function canHardWrapSeamJoin(
   const nearWrapColumn = prevEndCol >= cols - 4 || cutsLongWord;
   const atWrapColumn = prevEndCol >= cols - 1 || cutsLongWord;
 
-  // Explicit ANSI underline or foreground-color transitions across a hard break
-  // signal that the TUI closed one styled span and began another (for example,
-  // an underlined link ending near the right margin followed by unstyled prose).
   // Never fall through from a styled span into unstyled Gate 3 heuristics.
-  const prevLastIdx = prevEdges.trailEnd - 1;
-  const nextFirstIdx = nextEdges.leadStart;
-  const prevUnderlined = prevLine.charUnderline[prevLastIdx] === true;
-  const nextUnderlined = nextLine.charUnderline[nextFirstIdx] === true;
-  const prevFg = prevLine.charFgKey[prevLastIdx] ?? "";
-  const nextFg = nextLine.charFgKey[nextFirstIdx] ?? "";
-  if (prevUnderlined !== nextUnderlined || prevFg !== nextFg) return false;
+  if (!hasSameStyleAcross(prevLine, prevEdges, nextLine, nextEdges)) return false;
+  const prevUnderlined = prevLine.charUnderline[prevEdges.trailEnd - 1] === true;
+  const nextUnderlined = nextLine.charUnderline[nextEdges.leadStart] === true;
+  const prevFg = prevLine.charFgKey[prevEdges.trailEnd - 1] ?? "";
+  const nextFg = nextLine.charFgKey[nextEdges.leadStart] ?? "";
   // An open quote that closes on the next rows proves the continuation; geometry cannot add to it.
   if (nextLine.continuesQuote) return !prefixIsHttp;
   if (!prefixIsHttp && !prevUnderlined && fitsOneRow) return false;
@@ -1777,10 +1816,30 @@ function stitchHardWrappedChain(
   });
 }
 
-/** Rewrites the `file.py-244-` separators of a `grep -C` row to `file.py:244:` without moving a column. */
-function normalizeGrepContext(text: string): string {
+/**
+ * Whether the text after `server.log-2026-` can be the rest of the file name.
+ * In doubt it is: a link to the wrong file is worse than one that finds nothing.
+ */
+function continuesFileName(rest: string): boolean {
+  const name = FILE_NAME_REST_RE.exec(rest)?.[0];
+  if (name === undefined) return false;
+  const after = rest.slice(name.length);
+  if (NOTHING_AFTER_NAME_RE.test(after)) return true;
+  if (CODE_AFTER_NAME_RE.test(after)) return false;
+  const ext = RELATIVE_EXT_RE.exec(name.replace(/\.+$/, ""))?.[1]!.toLowerCase();
+  if (ext !== undefined && (KNOWN_SINGLE_FILE_EXTS.has(ext) || HARD_WRAP_KNOWN_EXT_RE.test(ext))) return true;
+  return /^\d/.test(name) && !NUMBERED_TEXT_RE.test(rest);
+}
+
+/**
+ * Rewrites the `file.py-244-` separators of a `grep -C` row to `file.py:244:`
+ * without moving a column. Names like `server.log-2026-12-24.gz` stay whole.
+ * `wrappedText` reads what a TUI moved from this row to the next one.
+ */
+function normalizeGrepContext(text: string, wrappedText?: () => string): string {
   const m = GREP_CONTEXT_RE.exec(text);
   if (!m || !KNOWN_SINGLE_FILE_EXTS.has(m[1]!.toLowerCase())) return text;
+  if (continuesFileName(`${text.slice(m[0].length).trimEnd()} ${wrappedText?.() ?? ""}`)) return text;
   const separator = m[0].length - m[2]!.length - 2;
   return `${text.slice(0, separator)}:${m[2]}:${text.slice(m[0].length)}`;
 }
@@ -1796,9 +1855,10 @@ function resolveLinkInLogicalText(
   col: number,
   options?: LinkResolveOptions,
   allowRelative = true,
+  wrappedText?: () => string,
 ): ResolvedTerminalLink | undefined {
   if (sourceText.length === 0) return undefined;
-  const logicalText = hasFileLinkDestination(options) ? normalizeGrepContext(sourceText) : sourceText;
+  const logicalText = hasFileLinkDestination(options) ? normalizeGrepContext(sourceText, wrappedText) : sourceText;
 
   const urlSpans: Array<readonly [number, number]> = [];
   LITERAL_URL_RE.lastIndex = 0;
@@ -2013,7 +2073,7 @@ export function resolveLinkAt(
   if (row < 0 || row >= source.rowCount || col < 0 || col >= source.cols) return undefined;
 
   const allowFileLinks = hasFileLinkDestination(options);
-  const readLine = createLogicalLineReader(source, allowFileLinks);
+  const { read: readLine, wrappedAfter } = createLogicalLineReader(source, allowFileLinks);
   const anchor = readLine(row);
   if (anchor.text.length === 0) return undefined;
 
@@ -2048,14 +2108,7 @@ export function resolveLinkAt(
           const prevLine = readLine(head.line.firstRow - 1);
           const prevEdges = inspectLineEdgeTokens(prevLine.text);
           if (!prevEdges) break;
-          const prevLastIdx = prevEdges.trailEnd - 1;
-          const headFirstIdx = head.edges.leadStart;
-          if (
-            (prevLine.charUnderline[prevLastIdx] === true) !== (head.line.charUnderline[headFirstIdx] === true)
-            || (prevLine.charFgKey[prevLastIdx] ?? "") !== (head.line.charFgKey[headFirstIdx] ?? "")
-          ) {
-            break;
-          }
+          if (!hasSameStyleAcross(prevLine, prevEdges, head.line, head.edges)) break;
           chain.unshift({ line: prevLine, edges: prevEdges });
           stepsBack += 1;
           // Stop walking backward once the trailing token starts mid-line (it has
@@ -2124,6 +2177,7 @@ export function resolveLinkAt(
           col,
           options,
           false,
+          () => wrappedAfter(validated[validated.length - 1]!.line),
         );
         if (stitchedResult) return stitchedResult;
       }
@@ -2140,6 +2194,8 @@ export function resolveLinkAt(
     row,
     col,
     options,
+    true,
+    () => wrappedAfter(anchor),
   );
 }
 
@@ -2149,10 +2205,10 @@ function unwrapSelectedCandidate(selectedText: string): string {
   return normalizeCandidateToken(candidate, true).text.trim();
 }
 
-/** Normalizes a selected file path: quoted words read as the shell reads them, `:243:text` cut to `:243`. */
+/** Normalizes a selected file path the way hovering reads it: shell quotes removed, `:243:text` and `-244-text` cut to the line. */
 function selectedPathCandidate(selectedText: string): string {
-  const unquoted = unquoteSelectedPath(selectedText.trim());
-  const candidate = unquoted === undefined ? "" : unwrapSelectedCandidate(unquoted);
+  const unquoted = unquoteSelectedPath(selectedText.trim().replace(/^\u23bf\s*/u, ""));
+  const candidate = unquoted === undefined ? "" : unwrapSelectedCandidate(normalizeGrepContext(unquoted));
   // Leftover quotes mean a list (`'/a','/b'`) or half a word, not one path.
   if (/["`]|'.*'/.test(candidate)) return "";
   return anchoredPrefix(candidate) ?? candidate;

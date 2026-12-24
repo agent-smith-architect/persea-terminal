@@ -1,0 +1,124 @@
+/*
+ * A terminal selection shown as Markdown. The document has the styles and the
+ * colours of the Files reader (file_browser.css); this is the dialog around it.
+ */
+.persea-formatted {
+  box-sizing: border-box;
+  width: min(860px, calc(100vw - 32px));
+  max-width: none;
+  max-height: calc(100dvh - 40px);
+  /* Held at the top: the buttons stay put when formulas arrive or the view changes. */
+  margin: 20px auto auto;
+  padding: 0;
+  overflow: hidden;
+  border: 1px solid var(--fb-border-strong);
+  border-radius: 16px;
+  background: var(--fb-bg);
+  color: var(--fb-fg);
+  font: 14px/1.45 system-ui, sans-serif;
+  box-shadow: 0 20px 80px #0008;
+}
+.persea-formatted[open] { display: flex; flex-direction: column; }
+.persea-formatted::backdrop { background: #080c13bb; }
+
+.persea-formatted__header {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 8px 8px 20px;
+  border-bottom: 1px solid var(--fb-border);
+}
+.persea-formatted__header h2 {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+  overflow: hidden;
+  color: var(--fb-fg-strong);
+  font-size: 17px;
+  font-weight: 650;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.persea-formatted__header button {
+  min-width: 44px;
+  min-height: 44px;
+  padding: 7px 12px;
+  border: 1px solid var(--fb-border-strong);
+  border-radius: 8px;
+  background: var(--fb-btn-bg);
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+  touch-action: manipulation;
+}
+.persea-formatted__header button:disabled { opacity: 0.45; cursor: default; }
+.persea-formatted__view { display: flex; }
+.persea-formatted__view button:first-child { border-radius: 8px 0 0 8px; }
+.persea-formatted__view button:last-child { margin-left: -1px; border-radius: 0 8px 8px 0; }
+.persea-formatted__view button[aria-pressed="true"] {
+  position: relative;
+  border-color: var(--fb-accent-border);
+  background: var(--fb-accent-bg);
+}
+/* Wide enough for "Copied", so that the buttons next to it do not move. */
+.persea-formatted__header .persea-formatted__copy { min-width: 72px; }
+.persea-formatted__header .persea-formatted__close {
+  padding: 0;
+  border-color: transparent;
+  background: transparent;
+  font-size: 25px;
+  line-height: 1;
+}
+
+.persea-formatted__notice {
+  flex: none;
+  margin: 0;
+  padding: 8px 20px;
+  background: var(--fb-warn-bg);
+  color: var(--fb-warn-fg);
+}
+
+.persea-formatted__body {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 4px 20px 24px;
+}
+.persea-formatted button:focus-visible { outline: 2px solid var(--fb-accent); outline-offset: -2px; }
+/* Focused on opening, so that keys scroll it: a hairline is enough, and touch needs none. */
+.persea-formatted__body:focus-visible { outline: 0; }
+@media (hover: hover) {
+  .persea-formatted__body:focus-visible { outline: 1px solid var(--fb-accent-border); outline-offset: -1px; }
+}
+/* Raw text scrolls with the dialog: a scrollbar of its own would end up below its last line. */
+.persea-formatted__body > .persea-md-pre { margin: 0; padding: 14px 0; overflow: visible; }
+/* Prose keeps a readable width; code, drawings, tables and formulas use it all. */
+.persea-formatted__body > .persea-fb__markdown { max-width: none; padding: 0; overflow-wrap: break-word; }
+.persea-formatted__body :is(p, ul, ol, blockquote) { max-width: 78ch; }
+.persea-formatted__table { margin: 0.8em 0; overflow-x: auto; }
+.persea-formatted__table > table { margin: 0; }
+
+@media (max-width: 600px), (max-height: 500px) {
+  .persea-formatted {
+    width: 100%;
+    height: 100dvh;
+    max-height: none;
+    margin: 0;
+    border: 0;
+    border-radius: 0;
+  }
+  .persea-formatted__header {
+    padding: max(6px, env(safe-area-inset-top)) max(6px, env(safe-area-inset-right)) 6px max(14px, env(safe-area-inset-left));
+    gap: 6px;
+  }
+  .persea-formatted__notice { padding-inline: max(14px, env(safe-area-inset-left)) max(14px, env(safe-area-inset-right)); }
+  .persea-formatted__body {
+    padding: 0 max(14px, env(safe-area-inset-right)) max(20px, env(safe-area-inset-bottom)) max(14px, env(safe-area-inset-left));
+  }
+}
+/* The narrowest phones have room for the controls only; the title still names the dialog. */
+@media (max-width: 379px) {
+  .persea-formatted__header h2 { visibility: hidden; }
+}

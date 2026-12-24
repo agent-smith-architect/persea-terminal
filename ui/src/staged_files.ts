@@ -1,5 +1,6 @@
 // What the page knows about the composer's staged attachments beyond the
-// server's record: the name each had on this device, and which were edited.
+// server's record: the name each had on this device, which were edited, and
+// which are gone.
 
 const NAMES_KEY = "persea-terminal.staged-names.v1";
 const MAX_NAMES = 64;
@@ -38,28 +39,54 @@ export function stagedFileName(path: string): string | undefined {
   return readNames().find((entry) => entry[0] === path)?.[1];
 }
 
-export type StagedTextEdit = Readonly<{ path: string; content: Uint8Array }>;
+/** A staged file holds new text, or may do. */
+export type StagedFileChange = Readonly<{
+  realm: string;
+  path: string;
+  /** What was saved and the hash of the text it replaced, if this is known. */
+  content?: Uint8Array;
+  baseSha256?: string;
+}>;
 
-type EditListener = (edit: StagedTextEdit) => void;
+/** What a composer needs to hear about the files behind its attachments. */
+export type StagedFileListener = Readonly<{
+  changed(change: StagedFileChange): void;
+  /** The server no longer has the file, whatever its expiry said. */
+  missing(path: string): void;
+}>;
 
-const listeners = new Set<EditListener>();
+const listeners = new Set<StagedFileListener>();
 let channel: BroadcastChannel | undefined;
 
-function notifyListeners(edit: StagedTextEdit): void {
-  for (const listener of [...listeners]) listener(edit);
+type Message = StagedFileChange | Readonly<{ path: string; missing: true }>;
+
+function deliver(message: Message): void {
+  for (const listener of [...listeners]) {
+    if ("missing" in message) listener.missing(message.path);
+    else listener.changed(message);
+  }
 }
 
-// The preview's "Open" link edits in another tab, so a saved edit has to reach
-// the composer there too.
+// Another tab may run another version of this page.
+function readMessage(data: unknown): Message | undefined {
+  const { realm, path, content, baseSha256, missing } = (data ?? {}) as Partial<Record<string, unknown>>;
+  if (typeof path !== "string") return undefined;
+  if (missing === true) return { path, missing };
+  if (typeof realm !== "string") return undefined;
+  return content instanceof Uint8Array && typeof baseSha256 === "string"
+    ? { realm, path, content, baseSha256 }
+    : { realm, path };
+}
+
+// The preview's "Open" link shows a file in another tab, so news of it has to
+// reach the composer there too.
 function openChannel(): BroadcastChannel | undefined {
   if (channel || typeof window === "undefined" || typeof BroadcastChannel !== "function") return channel;
   try {
     channel = new BroadcastChannel(EDITS_CHANNEL);
     channel.addEventListener("message", (event: MessageEvent) => {
-      const edit = event.data as Partial<StagedTextEdit> | null;
-      if (typeof edit?.path === "string" && edit.content instanceof Uint8Array) {
-        notifyListeners({ path: edit.path, content: edit.content });
-      }
+      const message = readMessage(event.data);
+      if (message) deliver(message);
     });
   } catch {
     channel = undefined;
@@ -67,17 +94,26 @@ function openChannel(): BroadcastChannel | undefined {
   return channel;
 }
 
-/** Tells every composer in this browser that a staged file has new text. */
-export function publishStagedTextEdit(edit: StagedTextEdit): void {
-  notifyListeners(edit);
+function publish(message: Message): void {
+  deliver(message);
   try {
-    openChannel()?.postMessage(edit);
+    openChannel()?.postMessage(message);
   } catch {
-    // Other tabs keep the size they showed before.
+    // Other tabs keep what they knew before.
   }
 }
 
-export function subscribeStagedTextEdits(listener: EditListener): () => void {
+/** Tells every composer in this browser that a staged file has new text. */
+export function publishStagedFileChanged(change: StagedFileChange): void {
+  publish(change);
+}
+
+/** Tells every composer in this browser that a staged file is gone. */
+export function publishStagedFileMissing(path: string): void {
+  publish({ path, missing: true });
+}
+
+export function subscribeStagedFiles(listener: StagedFileListener): () => void {
   listeners.add(listener);
   openChannel();
   return () => {

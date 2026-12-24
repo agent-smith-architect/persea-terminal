@@ -3,6 +3,7 @@ import {
   extractFrozenRangeRichCopy,
   extractLiveSelectionRichCopy,
   extractNormalBufferRangeRichCopy,
+  extractNormalBufferRangeText,
   renderStyledRowsToHtml,
   richCopyFontFamily,
   sanitizeCssColor,
@@ -228,6 +229,8 @@ assertOk(!readerForward.html.includes("ALT_SCREEN"), "normal-buffer copy must ne
 const readerReversed = extractNormalBufferRangeRichCopy(readerTerminal, { start: { x: 5, y: 2 }, end: { x: 7, y: 0 } }, 14);
 assertEqual(readerReversed?.plain, readerForward.plain, "reversed reader range must normalize cleanly");
 assertEqual(extractNormalBufferRangeRichCopy(readerTerminal, { start: { x: 3, y: 1 }, end: { x: 3, y: 1 } }), undefined, "empty range must return undefined");
+assertEqual(extractNormalBufferRangeText(readerTerminal, { start: { x: 5, y: 2 }, end: { x: 7, y: 0 } }), readerForward.plain, "text alone reads the same cells, from either end");
+assertEqual(extractNormalBufferRangeText(readerTerminal, { start: { x: 3, y: 1 }, end: { x: 3, y: 1 } }), "", "an empty range has no text");
 
 // ANSI SGR 8 concealed (invisible) cells must be masked in BOTH plain text and rich HTML.
 const concealedLine = {
@@ -252,6 +255,7 @@ const concealedCopy = extractNormalBufferRangeRichCopy(concealedTerminal, { star
 assertOk(concealedCopy);
 assertEqual(concealedCopy.plain, "pub        end", "SGR 8 concealed text must be masked to spaces in plain text");
 assertOk(!concealedCopy.plain.includes("SECRET") && !concealedCopy.html.includes("SECRET"), "SGR 8 concealed text must never leak into plain or HTML");
+assertEqual(extractNormalBufferRangeText(concealedTerminal, { start: { x: 0, y: 0 }, end: { x: 14, y: 0 } }), concealedCopy.plain, "nor into text alone");
 
 // TUI hard-wrapped underlined URLs inside multi-line bullet lists unwrap cleanly
 // in BOTH plain text and rich HTML across live xterm and frozen snapshots,
@@ -328,6 +332,12 @@ assertOk(!concealedCopy.plain.includes("SECRET") && !concealedCopy.html.includes
       && bulletRich.html.includes("https://reports.example.org/app/demo/reports/2026-12-02_long-topic-explainer/index.html"),
     "rich HTML must also keep unwrapped underlined URLs contiguous",
   );
+
+  // Copy joins these URLs in the reader too; its preview shows the rows as they are.
+  const bulletReader = { ...bulletTerm, buffer: { normal: bulletTerm.buffer.active } } as unknown as Terminal;
+  const bulletRange = { start: { x: 0, y: 0 }, end: { x: 30, y: 4 } };
+  assertEqual(extractNormalBufferRangeRichCopy(bulletReader, bulletRange)?.plain, bulletRich.plain, "the reader's Copy joins wrapped URLs");
+  assertEqual(extractNormalBufferRangeText(bulletReader, bulletRange), rawBulletSelection, "text alone keeps the line breaks inside them");
 
   // Single unstyled wrapped URL selection unwraps in both plain text and HTML.
   const unstyledCols = 70;

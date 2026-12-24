@@ -684,17 +684,29 @@ export function extractLiveSelectionRichCopy(terminal: Terminal, fontSizePixels?
 }
 
 /**
- * Extracts both plain text and styled rich HTML from an arbitrary cell range in
- * `terminal.buffer.normal` (used by the in-pane Reader Split, including while
- * an alternate-screen program owns `terminal.buffer.active`).
+ * What stands left of the live selection on its first row. An Alt-drag
+ * rectangle has nothing there: it cuts all of its rows at the same column.
  */
-export function extractNormalBufferRangeRichCopy(
-  terminal: Terminal,
-  range: IBufferRange,
-  fontSizePixels?: number,
-): RichCopyPayload | undefined {
+export function liveSelectionLead(terminal: Terminal): string {
+  const position = terminal.getSelectionPosition();
+  if (!position) return "";
+  const { start, end } = position;
+  const cells = (row: number, from: number, to: number, trim: boolean): string =>
+    terminal.buffer.active.getLine(row)?.translateToString(trim, from, to).replace(/\u00a0/g, " ") ?? "";
+  const [left, right] = start.x < end.x ? [start.x, end.x] : [end.x, start.x];
+  const isRectangle = terminal.getSelection().split(/\r?\n/)
+    .every((line, i) => line === cells(start.y + i, left, right, true));
+  return isRectangle ? "" : cells(start.y, 0, start.x, false);
+}
+
+/**
+ * Styled cells of a range in `terminal.buffer.normal` (used by the in-pane
+ * Reader Split, including while an alternate-screen program owns
+ * `terminal.buffer.active`), whichever end it was dragged from.
+ */
+function collectNormalBufferRows(terminal: Terminal, range: IBufferRange): readonly StyledCopyRow[] {
   const buffer = terminal.buffer.normal;
-  if (buffer.length <= 0 || terminal.cols <= 0) return undefined;
+  if (buffer.length <= 0 || terminal.cols <= 0) return [];
   const forward = range.start.y < range.end.y || (range.start.y === range.end.y && range.start.x <= range.end.x);
   const start = forward ? range.start : range.end;
   const end = forward ? range.end : range.start;
@@ -702,10 +714,8 @@ export function extractNormalBufferRangeRichCopy(
   const endRow = Math.max(startRow, Math.min(buffer.length - 1, end.y));
   const startCol = Math.max(0, Math.min(terminal.cols, start.x));
   const endCol = Math.max(0, Math.min(terminal.cols, end.x));
-  if (startRow === endRow && endCol <= startCol) return undefined;
-  const theme = (terminal.options.theme ?? {}) as Readonly<Record<string, string | undefined>>;
-  const drawBoldBright = terminal.options.drawBoldTextInBrightColors !== false;
-  const styledRows = collectLiveStyledRows(
+  if (startRow === endRow && endCol <= startCol) return [];
+  return collectLiveStyledRows(
     buffer,
     startRow,
     endRow,
@@ -715,11 +725,26 @@ export function extractNormalBufferRangeRichCopy(
       colTo: rowIndex === endRow ? endCol : terminal.cols,
     }),
     true,
-    theme,
-    drawBoldBright,
+    (terminal.options.theme ?? {}) as Readonly<Record<string, string | undefined>>,
+    terminal.options.drawBoldTextInBrightColors !== false,
   );
+}
+
+/** The text of a cell range in `terminal.buffer.normal` as its rows show it: a wrapped link keeps its line breaks. */
+export function extractNormalBufferRangeText(terminal: Terminal, range: IBufferRange): string {
+  return styledRowsPlainVisible(collectNormalBufferRows(terminal, range));
+}
+
+/** Extracts both plain text and styled rich HTML from an arbitrary cell range in `terminal.buffer.normal`. */
+export function extractNormalBufferRangeRichCopy(
+  terminal: Terminal,
+  range: IBufferRange,
+  fontSizePixels?: number,
+): RichCopyPayload | undefined {
+  const styledRows = collectNormalBufferRows(terminal, range);
   const rawPlain = styledRowsPlainVisible(styledRows);
   if (!rawPlain) return undefined;
+  const theme = (terminal.options.theme ?? {}) as Readonly<Record<string, string | undefined>>;
   const unwrapped = unwrapRichCopyWrappedLinks(styledRows, rawPlain);
   const html = renderStyledRowsToHtml(unwrapped.rows, {
     fontFamily: terminal.options.fontFamily,

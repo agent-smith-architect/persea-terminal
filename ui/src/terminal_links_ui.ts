@@ -63,7 +63,8 @@ function copyTextLegacyFallback(text: string): boolean {
   field.value = text;
   field.setAttribute("readonly", "");
   field.setAttribute("aria-hidden", "true");
-  document.body.append(field);
+  // An open modal makes the rest of the page inert, where nothing can be selected.
+  (Array.from(document.querySelectorAll("dialog[open]")).at(-1) ?? document.body).append(field);
   field.select();
   try {
     return typeof document.execCommand === "function" && document.execCommand("copy");

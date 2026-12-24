@@ -10,6 +10,7 @@ import {
   MathPreviewClient,
   resolveMathWorkerURL,
 } from "../src/math_preview";
+import { FakeNode, fakeDoc } from "./fake_dom";
 
 declare const process: { exit(code: number): void };
 
@@ -19,62 +20,7 @@ function assertEqual(actual: unknown, expected: unknown, message: string): void 
   if (a !== b) throw new Error(`${message}\n  expected ${b}\n  got      ${a}`);
 }
 
-// --- Fake DOM ----------------------------------------------------------------
-
-const HTML_NS = "http://www.w3.org/1999/xhtml";
 const MATHML_NS = "http://www.w3.org/1998/Math/MathML";
-const dataAttribute = (key: string | symbol): string => `data-${String(key).replace(/[A-Z]/g, (c) => `-${c.toLowerCase()}`)}`;
-
-/** Only what the renderer and the preview use. It has no way to parse HTML. */
-class FakeNode {
-  parent: FakeNode | undefined;
-  childNodes: FakeNode[] = [];
-  readonly attrs = new Map<string, string>();
-  readonly listeners: Array<() => void> = [];
-  readonly ownerDocument = fakeDoc;
-  readonly dataset = new Proxy({} as Record<string, string | undefined>, {
-    get: (_, key) => this.attrs.get(dataAttribute(key)),
-    set: (_, key, value) => { this.attrs.set(dataAttribute(key), String(value)); return true; },
-  });
-  hidden = false;
-  type = "";
-
-  constructor(readonly tag: string, readonly namespaceURI = HTML_NS, private readonly data = "") {}
-
-  get className(): string { return this.attrs.get("class") ?? ""; }
-  set className(value: string) { this.attrs.set("class", value); }
-  get textContent(): string { return this.data + this.childNodes.map((child) => child.textContent).join(""); }
-  set textContent(value: string) { this.childNodes = []; if (value) this.append(new FakeNode("#text", "", value)); }
-
-  setAttribute(name: string, value: string): void { this.attrs.set(name, value); }
-  addEventListener(_: string, listener: () => void): void { this.listeners.push(listener); }
-  click(): void { for (const listener of this.listeners) listener(); }
-  append(...nodes: FakeNode[]): void {
-    for (const node of nodes) {
-      const added = node.tag === "#fragment" ? node.childNodes : [node];
-      for (const child of added) child.parent = this;
-      this.childNodes.push(...added);
-    }
-  }
-  before(node: FakeNode): void {
-    node.parent = this.parent;
-    this.parent!.childNodes.splice(this.parent!.childNodes.indexOf(this), 0, node);
-  }
-  all(): FakeNode[] { return this.childNodes.flatMap((child) => [child, ...child.all()]); }
-  querySelectorAll(selector: string): FakeNode[] {
-    return this.all().filter((node) => selector.startsWith(".") ? node.className.split(" ").includes(selector.slice(1))
-      : selector.startsWith("[") ? node.attrs.has(selector.slice(1, -1))
-        : node.tag === selector);
-  }
-  querySelector(selector: string): FakeNode | null { return this.querySelectorAll(selector)[0] ?? null; }
-}
-
-const fakeDoc = {
-  createDocumentFragment: () => new FakeNode("#fragment"),
-  createElement: (tag: string) => new FakeNode(tag),
-  createElementNS: (ns: string, tag: string) => new FakeNode(tag, ns),
-  createTextNode: (text: string) => new FakeNode("#text", "", text),
-} as unknown as Document;
 
 function render(markdown: string): FakeNode {
   const root = new FakeNode("article");
@@ -100,6 +46,9 @@ for (const [markdown, tex] of [
   ["   \\[\n   x\n   \\]", "x"],
   ["\\[\na = b\n\n+ c\n\\]", "a = b\n\n+ c"],
   ["$$x_1 + y$$.", "x_1 + y."],
+  ["$$a=b$$", "a=b"],
+  ["$$a+b=c$$", "a+b=c"],
+  ["  $$x$$", "x"],
   ["\\[\na \\\\[4pt]\nb\n\\]", "a \\\\[4pt]\nb"],
 ] as const) {
   const lines = markdown.split("\n").length;
@@ -118,6 +67,16 @@ for (const markdown of [
   "$$\nx^2\n# A heading\n$$",
   "\\[ DEFAULT expression |\n\nCONSTRAINT x_1\n\\]",
   "\\[[docs](https://example.test/a_b)\\]",
+  "$a=b$",
+  "$$100 and $$200",
+  "$$a=b$$ and $$c=d$$",
+  "Here $$a=b$$",
+  "$$ is the shell, so kill $$",
+  "$$ $! $$",
+  "$$ - $$",
+  "$$$$",
+  "$$a\n=b$$",
+  "\\[key=value\\]",
 ]) {
   assertEqual(render(markdown).querySelectorAll("[data-math]").length, 0, `not display math: ${markdown}`);
 }
@@ -174,7 +133,86 @@ assertEqual(cells("| a | b |\n|---|---|\n| `x | y` | p \\| q |"), ["a", "b", "x 
 assertEqual(cells("a | b | c\n---|---|---\n1 |  | 3"), ["a", "b", "c", "1", "", "3"], "outer pipes are optional and an empty cell is kept");
 assertEqual(blocks("a | b\nis how a shell pipes"), ["p 1-2 a | b is how a shell pipes"], "a pipe without a rule is prose");
 
+const TABLE = "a | b\n---|---\n1 | 2";
+for (const [next, block] of [
+  ["\\[P(A|B) = x\\]", "math 4-4 P(A|B) = x"],
+  ["$$P(A|B) = x$$", "math 4-4 P(A|B) = x"],
+  ["## a | b", "h2 4-4 a | b"],
+  ["> a | b", "blockquote 4-4 a | b"],
+  ["~~~sh | x\nls\n~~~", "Shell 4-6 ls"],
+  ["\u250c\u2500 a | b | c\n\u2514\u2500 d", "Diagram 4-5 \u250c\u2500 a | b | c\n\u2514\u2500 d"],
+] as const) {
+  assertEqual(blocks(`${TABLE}\n${next}`), ["table 1-1 ab12", block], `a table ends where another block starts: ${next}`);
+}
+assertEqual(blocks(`${TABLE}\n$$ | pid\n$$P(A|B)$$`), ["table 1-1 ab12$$pid", "math 5-5 P(A|B)"], "`$$` in a cell does not hide the formula below the table");
+for (const row of ["\u2588\u2588\u2588 | 60%", "```x``` | y", "$$ | the pid", "- | 5", "| # | 1 |", "| > 1 | $$x$$ |"]) {
+  assertEqual(render(`${TABLE}\n${row}`).querySelectorAll("td").length, 4, `still a row of the table: ${row}`);
+}
+
+// --- Headings and inline text ------------------------------------------------
+
+for (const [markdown, text] of [["# a", "a"], ["## a ##", "a"], ["# a # #", "a #"], ["#   a#", "a"], ["# #", "#"]] as const) {
+  assertEqual(render(markdown).childNodes.map((node) => [node.tag.slice(0, 1), node.textContent]), [["h", text]], `heading: ${markdown}`);
+}
+
+/** The inline grammar as one regular expression: exact, but far too slow for a long line. */
+const INLINE_RE = /`[^`\n]+`|!\[[^\]]*\]\([^)\s]+\)|\[[^\]]+\]\([^)\s]+\)|\*\*[^*\n]+\*\*|__[^_\n]+__|(?<!\*)\*[^*\n]+\*(?!\*)/g;
+
+/** What `text` should look like on the page, piece by piece. */
+function inlineByGrammar(text: string): string[] {
+  const pieces: string[] = [];
+  let last = 0;
+  for (const { 0: token, index } of text.matchAll(INLINE_RE)) {
+    pieces.push(`text ${text.slice(last, index)}`);
+    last = index + token.length;
+    const [, bang, label, href] = /^(!?)\[([^\]]*)\]\((.+)\)$/s.exec(token) ?? [];
+    if (href === undefined) pieces.push(token[0] === "`" ? `code ${token.slice(1, -1)}` : /^(\*\*|__)/.test(token) ? `strong ${token.slice(2, -2)}` : `em ${token.slice(1, -1)}`);
+    else if (href.includes("\\")) pieces.push(`text ${token}`);
+    else pieces.push(`text ${bang}`, `button ${bang ? label!.trim() || href : label}`);
+  }
+  return [...pieces, `text ${text.slice(last)}`].filter((piece) => piece !== "text ");
+}
+
+function testInline(): void {
+  // A fixed sequence, so that a failure repeats.
+  let seed = 7;
+  const next = (below: number): number => (seed = (seed * 48271) % 2147483647) % below;
+  const parts = ["`", "[", "]", "(", ")", "](", "![", "*", "**", "_", "__", "\\", " ", "a", "b"];
+  for (let round = 0; round < 20_000; round += 1) {
+    // The first word keeps the line a paragraph.
+    const text = `x ${Array.from({ length: 1 + next(16) }, () => parts[next(parts.length)]).join("")}.`;
+    const root = new FakeNode("article");
+    root.append(renderSafeMarkdown(text, { doc: fakeDoc, onRelativeLink: () => undefined }) as unknown as FakeNode);
+    const shown = root.childNodes[0]!.childNodes.map((node) => `${node.tag === "#text" ? "text" : node.tag} ${node.textContent}`);
+    assertEqual(shown, inlineByGrammar(text), `inline text: ${text}`);
+  }
+
+  // Each of these once made the renderer read the rest of the line again at every step.
+  const LONG = 128 * 1024;
+  const fill = (part: string): string => part.repeat(Math.ceil(LONG / part.length));
+  for (const [name, text] of [
+    ["[", fill("[")],
+    ["![", fill("![")],
+    ["[a](", fill("[a](")],
+    ["![a](b", fill("![a](b")],
+    ["a table cell of [", `${TABLE}\n${fill("[")} | x`],
+    ["a heading with a gap", `# a${fill(" ")}b`],
+    ["a heading of #", `# ${fill("#")}x`],
+    ["$$ and letters", `$$${fill("a")}$$`],
+  ] as const) {
+    const times = [0, 1, 2].map(() => {
+      const start = performance.now();
+      render(text);
+      return performance.now() - start;
+    });
+    assertEqual(Math.min(...times) < 100, true, `128 KB of ${name} took ${times.map(Math.round).join(", ")} ms`);
+  }
+}
+testInline();
+
 // --- Code --------------------------------------------------------------------
+
+assertEqual(blocks("```x``` is code\n\nNext"), ["p 1-1 ``x`` is code", "p 3-3 Next"], "code between backticks on one line opens no fence");
 
 assertEqual(
   blocks("1. Run:\n   ```python\n   def f():\n       return 1\n   ```\n2. Done"),
@@ -360,7 +398,7 @@ class FakeWorker {
 
 type Behaviour = ConstructorParameters<typeof FakeWorker>[0];
 
-function makeClient(behaviour: Behaviour = {}, limits: Readonly<{ idleShutdownMs?: number; bootTimeoutMs?: number }> = {}) {
+function makeClient(behaviour: Behaviour = {}, limits: Readonly<{ idleShutdownMs?: number; bootTimeoutMs?: number; jobTimeoutMs?: number }> = {}) {
   const workers: FakeWorker[] = [];
   const client = new MathPreviewClient({} as Window, {
     bootTimeoutMs: 40,
@@ -453,6 +491,60 @@ async function testClient(): Promise<void> {
     await settle();
     assertEqual([calls, root.querySelectorAll("math").length], [0, 0], `${cancel} drops an answer that comes too late`);
     client.dispose();
+  }
+  for (const cancel of ["cleanup", "abort"] as const) {
+    // One reader's formula never comes back, and the limits are far beyond this test's patience.
+    const { client, workers, enhance } = makeClient({ answers: (tex) => tex !== "s^1" }, { jobTimeoutMs: 60_000 });
+    const start = (root: FakeNode): (() => void) => {
+      const abort = new AbortController();
+      client.enhanceContainer(root as unknown as HTMLElement, { signal: abort.signal });
+      return () => (cancel === "abort" ? abort.abort() : client.cleanupContainer(root as unknown as HTMLElement));
+    };
+    const stopFirst = start(render("\\[ s^1 \\]\n\n\\[ x^1 \\]"));
+    const stopSecond = start(render("\\[ x^2 \\]"));
+    const other = enhance(render("\\[ x^3 \\]\n\n\\[ x^4 \\]"));
+    await until(() => workers[0]?.jobs.length === 1, "the slow formula is on its way");
+    stopSecond();
+    stopFirst();
+    assertEqual((await other).states, ["rendered", "rendered"], `${cancel}: another reader need not wait for a cancelled render`);
+    assertEqual(workers.map((worker) => [worker.jobs, worker.terminated]), [[["s^1"], true], [["x^3", "x^4"], false]], `${cancel}: cancelled formulas are not worked out`);
+    client.dispose();
+  }
+  {
+    const { client, workers, enhance } = makeClient({ answers: (tex) => tex !== "s^1" }, { jobTimeoutMs: 100 });
+    const abort = new AbortController();
+    client.enhanceContainer(render("\\[ s^1 \\]\n\n\\[ x^1 \\]") as unknown as HTMLElement, { signal: abort.signal });
+    const other = enhance(render("\\[ x^2 \\]"));
+    await until(() => workers[0]?.jobs.length === 1, "the formula is on its way");
+    abort.abort();
+    workers[0]!.answerHeld();
+    assertEqual((await other).states, ["rendered"], "a cancelled formula that is done in time");
+    // Longer than any time limit that could still be running.
+    for (let i = 0; i < 3; i += 1) await settle();
+    assertEqual(workers.map((worker) => [worker.jobs, worker.terminated]), [[["s^1", "x^2"], false]], "leaves its worker to the next reader");
+    client.dispose();
+  }
+  {
+    const { client, workers, enhance } = makeClient({ boots: false }, { bootTimeoutMs: 60_000 });
+    const abort = new AbortController();
+    client.enhanceContainer(render("\\[ x^1 \\]") as unknown as HTMLElement, { signal: abort.signal });
+    const other = enhance(render("\\[ x^2 \\]"));
+    await until(() => workers.length === 1, "the worker starts");
+    abort.abort();
+    await settle();
+    workers[0]!.onmessage!({ data: { id: 0 } });
+    assertEqual((await other).states, ["rendered"], "a worker still loading for a cancelled render");
+    assertEqual(workers.map((worker) => [worker.jobs, worker.terminated]), [[["x^2"], false]], "serves the next one");
+    client.dispose();
+  }
+  {
+    const { client, workers, enhance } = makeClient({ boots: false });
+    const abort = new AbortController();
+    client.enhanceContainer(render("\\[ x^1 \\]") as unknown as HTMLElement, { signal: abort.signal });
+    const other = enhance(render("\\[ x^2 \\]"));
+    await until(() => workers.length === 1, "the worker starts");
+    abort.abort();
+    assertEqual([(await other).states, workers.length], [["source"], 1], "a load that fails is waited for once, not once per render");
   }
   {
     const { workers, enhance } = makeClient({}, { idleShutdownMs: 20 });

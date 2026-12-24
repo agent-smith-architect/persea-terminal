@@ -458,6 +458,8 @@ async function main() {
       await page.goto(`${fixture.origin}/terminal?engine=unified-dev#${termHash}`);
       await page.waitForSelector(".xterm-rows");
       await page.locator(".persea-unified-files").waitFor({ state: "visible" });
+      // Output written before the terminal is live reaches nobody.
+      await page.waitForSelector(".persea-unified-tag [data-state='live']", { state: "attached" });
 
       await control({ session: "ws01", writeLive: "open /srv/repo/src/app.ts:2 now\r\n" });
       await page.waitForFunction(() => document.querySelector(".xterm-rows")?.textContent?.includes("/srv/repo/src/app.ts:2"));
@@ -812,7 +814,7 @@ async function main() {
         const unvStats = [];
         pageUnv.on("request", (req) => { if (req.url().includes("/api/files/stat")) unvStats.push(req.url()); });
         await pageUnv.goto(`${fixture.origin}/terminal?engine=unified-dev#${unverifiedHash}`);
-        await pageUnv.waitForSelector(".persea-unified-xterm .xterm-rows");
+        await pageUnv.waitForSelector(".persea-unified-tag [data-state='live']", { state: "attached" });
         await control({ session: "ws01", writeLive: "\r\nUnverified README.md check\r\n" });
         await pageUnv.waitForFunction(() => (document.querySelector(".xterm-rows")?.textContent || "").includes("Unverified README.md"));
         await pageUnv.waitForTimeout(200);
