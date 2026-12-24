@@ -15,6 +15,12 @@ Notable user-facing changes are recorded here. Releases use [Semantic Versioning
 
 - **The shared clipboard keeps up to 1 GB of large text**, up from 64 MB: 64 items of the largest size. Only the disk is used; the text is not held in memory.
 
+### Fixed
+
+- **File paths in Claude Code tool calls and output link correctly.** A path that is partly quoted, such as `'/srv/proj/app'/src/file.py:243`, is now one link to the whole file; it used to be cut at the quote, with a second link to a path that does not exist. A path or line number that Claude Code breaks across rows in a narrow pane opens the full path at the right line.
+- `grep -C` context rows (`file.py-244-…`) and `grep -n` rows whose text starts with a URL link to the file and line.
+- In scrollback, Reader Split and Select, text after a symbol the terminal font lacks (`⎿`) or after wide characters lines up with its link underline and click area again.
+
 **Rolling back:** 0.1.113 refuses to load a clipboard with more than 64 MB of large text. Delete large items or let them expire first; see `deploy/README.md`.
 
 ## 0.1.113 — 2026-12-23

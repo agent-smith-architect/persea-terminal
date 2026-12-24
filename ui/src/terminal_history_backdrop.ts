@@ -3,6 +3,7 @@ import type { FrozenTerminalCellStyle } from "./frozen_terminal_snapshot";
 import type { LinkSegment } from "./terminal_links";
 import type { SearchHighlightSegment } from "./terminal_search";
 import { extractCellStyle, frozenStyleKey } from "./terminal_rich_copy";
+import { measureGlyphAdvance } from "./terminal_typography";
 
 export type HistoryCellRun = Readonly<{
   text: string;
@@ -105,22 +106,67 @@ export function applyFrozenCellStyle(
   if (decorations.length > 0) element.style.textDecorationLine = decorations.join(" ");
 }
 
+export type CellTypography = Readonly<{ fontFamily: string; fontSizePx: number; cellWidthPx: number }>;
+
+/** Smallest spacing error worth its own element; a whole row of smaller ones stays within a cell. */
+const GLYPH_DRIFT_TOLERANCE_PX = 0.05;
+
+/**
+ * Fills a cell span so that every glyph starts on its own column. A glyph the
+ * terminal font lacks (`\u23bf`, some symbols, CJK) comes from a fallback font with
+ * another advance and would shift the rest of the row away from the column grid
+ * that hit testing and highlights use. Like xterm's renderer, give such a glyph
+ * the letter spacing that fills its columns.
+ */
+export function setCellText(
+  element: HTMLElement,
+  text: string,
+  style: FrozenTerminalCellStyle,
+  typography: CellTypography,
+  columnsAt: (offset: number) => number = () => 1,
+): void {
+  element.textContent = text;
+  if (/^[\u0000-\u00a0]*$/.test(text) || !(typography.cellWidthPx > 0)) return;
+  const cssFont = `${style.italic ? "italic " : ""}${style.bold ? "700 " : ""}${typography.fontSizePx}px ${typography.fontFamily}`;
+  const regular = measureGlyphAdvance(cssFont, "W");
+  if (regular === undefined) return;
+  const parts: Array<string | HTMLElement> = [];
+  let plainFrom = 0;
+  for (const match of text.matchAll(/[^\u0000-\u00a0]\p{M}*/gu)) {
+    const columns = columnsAt(match.index);
+    const advance = columns > 0 ? measureGlyphAdvance(cssFont, match[0]) : undefined;
+    if (advance === undefined) continue;
+    const spacing = columns * typography.cellWidthPx - advance;
+    if (Math.abs(spacing - (typography.cellWidthPx - regular)) <= GLYPH_DRIFT_TOLERANCE_PX) continue;
+    const glyph = document.createElement("span");
+    glyph.style.letterSpacing = `${spacing}px`;
+    glyph.textContent = match[0];
+    parts.push(text.slice(plainFrom, match.index), glyph);
+    plainFrom = match.index + match[0].length;
+  }
+  if (parts.length > 0) element.replaceChildren(...parts.filter((part) => part !== ""), text.slice(plainFrom));
+}
+
 export function renderRunsIntoRow(
   rowElement: HTMLElement,
   runs: readonly HistoryCellRun[],
   defaultForeground: string,
-  cellWidthPx: number,
+  typography: CellTypography,
   cellClassName: string,
 ): void {
   const fragment = document.createDocumentFragment();
   for (const run of runs) {
     const span = document.createElement("span");
     span.className = cellClassName;
-    span.textContent = run.text;
     applyFrozenCellStyle(span, run.style, defaultForeground);
-    if (run.cellSpan !== undefined && cellWidthPx > 0) {
-      span.style.display = "inline-block";
-      span.style.width = `${run.cellSpan * cellWidthPx}px`;
+    if (run.cellSpan !== undefined) {
+      span.textContent = run.text;
+      if (typography.cellWidthPx > 0) {
+        span.style.display = "inline-block";
+        span.style.width = `${run.cellSpan * typography.cellWidthPx}px`;
+      }
+    } else {
+      setCellText(span, run.text, run.style, typography);
     }
     fragment.append(span);
   }
@@ -356,6 +402,7 @@ export class TerminalHistoryBackdrop {
     const nextMutableFromAbs = params.evictionOffset + mutableFrom;
     const pauseMutable = params.pauseMutableRefresh === true;
 
+    const typography: CellTypography = { fontFamily: params.fontFamily, fontSizePx: params.fontSizePx, cellWidthPx: cellWidth };
     const toAppend = document.createDocumentFragment();
     for (let row = first; row < end; row += 1) {
       const absId = params.evictionOffset + row;
@@ -374,7 +421,7 @@ export class TerminalHistoryBackdrop {
           const runs = extractBufferLineRuns(params.buffer.getLine(row), cols, params.theme, params.drawBoldBright);
           const nextKey = runsContentKey(runs);
           if (existing.contentKey !== nextKey) {
-            renderRunsIntoRow(existing.element, runs, params.foreground || DEFAULT_FG, cellWidth, "persea-unified-history__cell");
+            renderRunsIntoRow(existing.element, runs, params.foreground || DEFAULT_FG, typography, "persea-unified-history__cell");
             existing.contentKey = nextKey;
           }
           if (crossedIntoHistory && !inLiveRegion) {
@@ -391,7 +438,7 @@ export class TerminalHistoryBackdrop {
       element.style.height = `${cellHeight}px`;
       element.style.lineHeight = `${cellHeight}px`;
       const runs = extractBufferLineRuns(params.buffer.getLine(row), cols, params.theme, params.drawBoldBright);
-      renderRunsIntoRow(element, runs, params.foreground || DEFAULT_FG, cellWidth, "persea-unified-history__cell");
+      renderRunsIntoRow(element, runs, params.foreground || DEFAULT_FG, typography, "persea-unified-history__cell");
       const contentKey = row >= mutableFrom ? runsContentKey(runs) : undefined;
       this.rendered.set(absId, { element, bufferRow: row, ...(contentKey !== undefined ? { contentKey } : {}) });
       toAppend.append(element);

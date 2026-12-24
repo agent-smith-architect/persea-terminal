@@ -146,6 +146,29 @@ const CLOSING_BRACKETS: Readonly<Record<string, string>> = Object.freeze({
   "}": "{",
 });
 const URL_SEGMENT_PUNCT_RE = /[/?&=#%._~:+-]/;
+/** Stands in for text that must not link: a stop character of every URL/path token. */
+const MASK_CHAR = "<";
+/** Noncharacter held in place of a quoted space while a path is matched; see `restoreQuotedSpaces`. */
+const QUOTED_SPACE = "\ufdd0";
+const BARE_PATH_RUN_RE = /[\p{L}\p{M}\p{N}_.+@%~/-]+/uy;
+const UNSPACED_RUN_RE = /[^\s<>"'`\u2500-\u257f]+/uy;
+const QUOTED_TIGHT_RE = /^[^\s<>"'`\\$;|&*?!\u2026\u2500-\u257f]+$/u;
+const QUOTED_SPACED_RE = /^[\p{L}\p{M}\p{N}_.+@%~/-]+(?: [\p{L}\p{M}\p{N}_.+@%~/-]+)*$/u;
+const QUOTED_ARGUMENT_RE = / (?:\/|-[A-Za-z-])|\/ /;
+const QUOTED_CONTINUATION_START_RE = /^[\p{L}\p{N}_.+@%~/([{-]/u;
+const SHELL_EXPANSION_START_RE = /^(?:[$*[{\\]|\?\S)/;
+const SHELL_OPERATOR_RE = /[|&;),]/;
+const SHELL_WORD_BOUNDARY_RE = /[\s(<[{`,;=:|&!+\u2500-\u257f\u2022\u25e6\u25aa\u25b8\u25cf]/u;
+const CLOSING_QUOTE_BEFORE_RE = /[\p{L}\p{N}_.\-%/~)}\]*?$\u2026]/u;
+const LEADING_QUOTED_TEXT_RE = /^[\p{L}\p{M}\p{N}_.+@%~/ -]*(?:["']|$)/u;
+/** `grep -C` context rows print `file.py-244-text`; the match rows beside them print `file.py:243:text`. */
+const GREP_CONTEXT_RE = /^ *(?:\u23bf *)?[^\s:<>"'`]*?\.([A-Za-z][A-Za-z0-9]{0,9})-([1-9]\d{0,6})-/u;
+/** A row that starts with a flag or operator is the next shell word, never the rest of a file name. */
+const NEXT_SHELL_WORD_RE = /^(?:--[A-Za-z]|-[A-Za-z]{1,2}$|[&|;$])/;
+/** Claude Code indents tool output by 5 columns and cuts over-long words 5 columns before the right edge. */
+const TOOL_OUTPUT_INSET_COLS = 5;
+/** Claude Code indents wrapped `Bash(...)` rows by 6 columns and uses the full width. */
+const TOOL_CALL_INDENT_COLS = 6;
 const NUMBERED_LIST_PREFIX_RE = /^\d+[.)]\s/;
 const PROSE_AFTER_SLASH_STOPWORDS: ReadonlySet<string> = new Set([
   "a", "an", "and", "are", "as", "at", "be", "been", "but", "by", "for", "from",
@@ -704,10 +727,221 @@ function normalizeCandidateToken(rawToken: string, trimInner = false): Readonly<
   return Object.freeze({ text: value, leadOffset });
 }
 
+const isQuoteChar = (ch: string | undefined): ch is "'" | "\"" => ch === "'" || ch === "\"";
+
+function matchRunAt(re: RegExp, text: string, index: number): string {
+  re.lastIndex = index;
+  return re.exec(text)?.[0] ?? "";
+}
+
+function restoreQuotedSpaces(target: FileLinkTarget): FileLinkTarget {
+  return target.path.includes(QUOTED_SPACE)
+    ? Object.freeze({ ...target, path: target.path.replaceAll(QUOTED_SPACE, " ") })
+    : target;
+}
+
+type ShellWord = Readonly<{
+  end: number;
+  value: string;
+  /** Number of quoted/unquoted pieces concatenated into the word. */
+  pieces: number;
+  /** Offsets of the quote characters the shell removes. */
+  quotes: readonly number[];
+  /** Offsets of spaces protected by quotes. */
+  spaces: readonly number[];
+  /** False when the word goes on with an expansion, so its literal path is unknown. */
+  literal: boolean;
+  /** Offset of a quote after the word that is still open where the row ends. */
+  openAt?: number;
+}>;
+
+const isBarePathText = (content: string): boolean => matchRunAt(BARE_PATH_RUN_RE, content, 0) === content;
+
+/** Accepts the inside of a quoted path piece: no metacharacters, and no spaces that suggest a command. */
+function isQuotedPathText(content: string, rooted: boolean): boolean {
+  if (!rooted) return isBarePathText(content);
+  return QUOTED_TIGHT_RE.test(content) || (QUOTED_SPACED_RE.test(content) && !QUOTED_ARGUMENT_RE.test(content));
+}
+
 /**
- * Extracts one physical xterm buffer row into visible text plus per-UTF-16-offset
- * terminal column bounds.
+ * Reads one POSIX shell word (`'/a/b'/c.py`, `/a/'b c'/d`, `'/a'"/b"`) from
+ * `start`, or from inside a quote opened on an earlier row when `carry` is set.
+ * Stops before anything that is not plainly path text, and before `closers`:
+ * quotes already known to close an earlier one.
  */
+function readShellWord(text: string, start: number, rowEnd: number, carry: string, closers: ReadonlySet<number>): ShellWord {
+  const quotes: number[] = [];
+  const spaces: number[] = [];
+  const rooted = carry !== "" || text[start] === "/" || (isQuoteChar(text[start]) && text[start + 1] === "/") || text.startsWith("~/", start);
+  let pos = start;
+  let value = "";
+  let pieces = 0;
+  const finish = (literal: boolean, openAt?: number): ShellWord =>
+    ({ end: pos, value, pieces, quotes, spaces, literal, ...(openAt !== undefined ? { openAt } : {}) });
+
+  for (;;) {
+    const carried = pieces === 0 && carry !== "";
+    if (!carried && !isQuoteChar(text[pos])) {
+      const run = matchRunAt(BARE_PATH_RUN_RE, text, pos);
+      if (run === "") return finish(!(pieces > 0 && SHELL_EXPANSION_START_RE.test(text.slice(pos, pos + 2))));
+      // `'/a/b's` is a quoted path plus prose; only `/` extends a lone quoted path.
+      if (pieces === 1 && quotes.length > 0 && carry === "" && run[0] !== "/") return finish(true);
+      value += run;
+      pos += run.length;
+      pieces += 1;
+      continue;
+    }
+    if (closers.has(pos)) return finish(true);
+    const from = carried ? pos : pos + 1;
+    const close = text.indexOf(carried ? carry : text[pos]!, from);
+    const content = text.slice(from, close < 0 ? Math.max(from, rowEnd) : close);
+    const spaced = content.includes(" ");
+    const joins = pieces === 0
+      || (QUOTED_CONTINUATION_START_RE.test(content)
+        && (value.endsWith("/") || (rooted && !spaced && (content[0] === "/" || isBarePathText(content)))));
+    const emptyAtSeam = content === "" && (carried || close < 0);
+    if (!emptyAtSeam && !(joins && isQuotedPathText(content, rooted))) {
+      return finish(!(value.endsWith("/") && SHELL_EXPANSION_START_RE.test(content)));
+    }
+    if (close < 0) return carried ? finish(true) : finish(true, pos);
+    if (!carried) quotes.push(pos);
+    quotes.push(close);
+    for (let i = from; spaced && i < close; i += 1) {
+      if (text[i] === " ") spaces.push(i);
+    }
+    value += content;
+    pos = close + 1;
+    pieces += 1;
+  }
+}
+
+/** Tells `'/srv/my docs/plan.md'` from a quoted command (`'/usr/bin/env python x.py'`) or sentence. */
+function isSpacedPathLiteral(value: string): boolean {
+  const head = value.slice(0, value.indexOf(" "));
+  return value.startsWith("/")
+    && hasKnownFileNameLeaf(value)
+    && !hasKnownFileNameLeaf(head)
+    && !/\/s?bin\//.test(head)
+    && !value.split(" ").some((word) => PROSE_AFTER_SLASH_STOPWORDS.has(word.toLowerCase()));
+}
+
+type ShellQuoteView = Readonly<{
+  /** Replacement for each UTF-16 unit; `""` removes a quote, and a wrapped-away space is appended to its unit. */
+  chars: string[];
+  /** Offsets of removed quotes that open a word (their column belongs to the next character). */
+  openers: Set<number>;
+  /** Trailing word with a quote still open at the end of the row; not applied to `chars`. */
+  open?: Readonly<{ start: number; word: ShellWord; at: number }>;
+}>;
+
+/**
+ * Rewrites terminal text the way a shell reads its quoted path words, so the
+ * URL/path matchers see `/a/b/c.py` for `'/a/b'/c.py`. Text after a closing
+ * quote is never the start of an absolute path: when the word cannot be read as
+ * one literal path (`"$DIR"/a/b`, `'/a'/*.py`, `'~'/x`) it is masked instead.
+ * Runs in linear time; returns `undefined` when the text needs no rewriting.
+ */
+function viewShellQuotes(text: string, carry = "", continuesNextRow = false): ShellQuoteView | undefined {
+  if (carry === "" && !/["'\ufdd0]/.test(text)) return undefined;
+
+  const chars = text.split("");
+  const openers = new Set<number>();
+  const closers = new Set<number>();
+  let open: ShellQuoteView["open"];
+  let rowEnd = text.length;
+  while (rowEnd > 0 && text[rowEnd - 1] === " ") rowEnd -= 1;
+  const mask = (from: number, to: number): void => {
+    for (let i = from; i < to; i += 1) chars[i] = MASK_CHAR;
+  };
+  for (let i = text.indexOf(QUOTED_SPACE); i >= 0; i = text.indexOf(QUOTED_SPACE, i + 1)) chars[i] = MASK_CHAR;
+
+  let rowStart = 0;
+  while (rowStart < rowEnd && text[rowStart] === " ") rowStart += 1;
+
+  /** Applies one word read from `start`; returns the offset to resume from, or -1 when nothing was rewritten. */
+  const applyWord = (start: number, word: ShellWord): number => {
+    if (word.openAt !== undefined) open ??= { start, word, at: word.openAt };
+    const splitAtRowEnd = continuesNextRow && word.end === rowEnd && word.quotes.length > 0 && word.value.startsWith("/");
+    if (word.pieces > 1 || splitAtRowEnd || (carry !== "" && start === rowStart)) {
+      if (!word.literal || (isQuoteChar(text[start]) && word.value.startsWith("~"))) {
+        const end = word.end + matchRunAt(UNSPACED_RUN_RE, text, word.end).length;
+        mask(start, end);
+        return end;
+      }
+      const before = text[start - 1];
+      for (const i of word.quotes) {
+        // Keep an opening quote whose neighbour would otherwise hide the path start.
+        if (i === start && before !== undefined && !ALLOWED_BEFORE_ABS_PATH_RE.test(before)) continue;
+        chars[i] = "";
+        if (i === start) openers.add(i);
+      }
+      for (const i of word.spaces) chars[i] = QUOTED_SPACE;
+      if (SHELL_OPERATOR_RE.test(text[word.end] ?? "") && word.end + 1 < rowEnd) chars[word.end] = MASK_CHAR;
+      return word.end;
+    }
+    if (word.spaces.length > 0 && isSpacedPathLiteral(word.value)) {
+      for (const i of word.spaces) chars[i] = QUOTED_SPACE;
+      return word.end;
+    }
+    return -1;
+  };
+
+  let index = rowStart;
+  if (carry !== "") index = applyWord(index, readShellWord(text, index, rowEnd, carry, closers));
+  while (index < rowEnd) {
+    const ch = text[index]!;
+    const before = text[index - 1];
+    const atBoundary = before === undefined || SHELL_WORD_BOUNDARY_RE.test(before);
+    if (isQuoteChar(ch)) {
+      if (atBoundary || isQuoteChar(before) || /(?:^|\s)-[A-Za-z]$/.test(text.slice(Math.max(0, index - 3), index))) {
+        const first = text[index + 1] ?? "";
+        const next = first === "-" ? -1 : applyWord(index, readShellWord(text, index, rowEnd, "", closers));
+        if (next >= 0) {
+          index = next;
+          continue;
+        }
+        const close = text.indexOf(ch, index + 1);
+        if (close > index + 1 && text[close - 1] !== " ") closers.add(close);
+      }
+      if (text[index + 1] === "/") {
+        const run = matchRunAt(UNSPACED_RUN_RE, text, index + 1);
+        const opensHere = text[index + 1 + run.length] === ch
+          || /(?:^|[^\p{L}\p{N}_])[fFrRbBuU]{1,2}$/u.test(text.slice(Math.max(0, index - 3), index));
+        if (closers.has(index) || (before !== undefined && CLOSING_QUOTE_BEFORE_RE.test(before) && !opensHere)) {
+          mask(index + 1, index + 1 + run.length);
+          index += 1 + run.length;
+          continue;
+        }
+      }
+      index += 1;
+      continue;
+    }
+    const run = matchRunAt(BARE_PATH_RUN_RE, text, index);
+    if (run === "") {
+      index += 1;
+      continue;
+    }
+    const startsPath = run[0] !== "-" && !run.startsWith("//") && (run[0] !== "~" || run[1] === "/");
+    if (atBoundary && startsPath && isQuoteChar(text[index + run.length])) {
+      const next = applyWord(index, readShellWord(text, index, rowEnd, "", closers));
+      if (next >= 0) {
+        index = next;
+        continue;
+      }
+    }
+    index += run.length;
+  }
+  return { chars, openers, ...(open ? { open } : {}) };
+}
+
+/** Reads the quoted path words of a selection; `undefined` when a word has no single literal path. */
+function unquoteSelectedPath(selection: string): string | undefined {
+  const view = viewShellQuotes(selection);
+  if (!view) return selection;
+  const text = view.chars.join("").replace(/<[|&;),.]*$/, "");
+  return text.includes(MASK_CHAR) && !selection.includes(MASK_CHAR) ? undefined : text;
+}
+
 /** Returns the canonical foreground style identity (`r:<rgb>`, `p:<index>`, or `""`) for a terminal cell. */
 export function cellFgStyleKey(cell: ReturnType<IBufferLine["getCell"]>): string {
   if (!cell) return "";
@@ -720,6 +954,10 @@ export function cellFgStyleKey(cell: ReturnType<IBufferLine["getCell"]>): string
   return "";
 }
 
+/**
+ * Extracts one physical xterm buffer row into visible text plus per-UTF-16-offset
+ * terminal column bounds.
+ */
 export function extractBufferLineForLinks(
   line: IBufferLine | undefined,
   cols: number,
@@ -945,6 +1183,12 @@ type LogicalSoftLine = Readonly<{
   charEndCol: readonly number[];
   charUnderline: readonly boolean[];
   charFgKey: readonly string[];
+  /** Quote left open at the end of the line by a path word that closes it on a later row. */
+  openQuote?: string;
+  /** True when the line starts inside the quote its previous row left open. */
+  continuesQuote?: true;
+  /** True when the first word opened with a quote the view removed, so it starts a new shell word. */
+  leadOpensQuote?: true;
 }>;
 
 type EdgeTokens = Readonly<{
@@ -1007,6 +1251,154 @@ function extractLogicalSoftLine(source: LinkLineSource, anchorRow: number): Logi
     charUnderline,
     charFgKey,
   });
+}
+
+/** True when a TUI that hard-wraps at a fixed column filled the row up to it, or ended at most `slack` columns short. */
+function fillsWrapColumn(endCol: number, nextIndentCol: number, cols: number, slack = 1): boolean {
+  return endCol >= cols - slack || (endCol === cols - TOOL_OUTPUT_INSET_COLS && nextIndentCol === TOOL_OUTPUT_INSET_COLS);
+}
+
+function applyShellQuoteView(line: LogicalSoftLine, view: ShellQuoteView, carried: boolean, openQuote: string): LogicalSoftLine {
+  let text = "";
+  const charRow: number[] = [];
+  const charStartCol: number[] = [];
+  const charEndCol: number[] = [];
+  const charUnderline: boolean[] = [];
+  const charFgKey: string[] = [];
+  let pending: number | undefined;
+  for (let i = 0; i < view.chars.length; i += 1) {
+    const row = line.charRow[i]!;
+    const last = charRow.length - 1;
+    if (view.chars[i] === "") {
+      // A removed quote stays part of the visible link: its column goes to a neighbour on the same row.
+      if (!view.openers.has(i) && charRow[last] === row) charEndCol[last] = Math.max(charEndCol[last]!, line.charEndCol[i]!);
+      else if (line.charRow[i + 1] === row) pending ??= line.charStartCol[i]!;
+      continue;
+    }
+    text += view.chars[i]!;
+    for (let unit = 0; unit < view.chars[i]!.length; unit += 1) {
+      charRow.push(row);
+      charStartCol.push(pending ?? line.charStartCol[i]!);
+      charEndCol.push(line.charEndCol[i]!);
+      charUnderline.push(line.charUnderline[i]!);
+      charFgKey.push(line.charFgKey[i]!);
+    }
+    pending = undefined;
+  }
+  const lead = line.text.length - line.text.trimStart().length;
+  return Object.freeze({
+    ...line,
+    text,
+    charRow,
+    charStartCol,
+    charEndCol,
+    charUnderline,
+    charFgKey,
+    ...(openQuote !== "" ? { openQuote } : {}),
+    ...(carried ? { continuesQuote: true as const } : {}),
+    ...(!carried && isQuoteChar(line.text[lead]) ? { leadOpensQuote: true as const } : {}),
+  });
+}
+
+/** Marks the still-open quoted piece of `view.open` as part of its word, up to `end`. */
+function applyOpenQuote(line: LogicalSoftLine, view: ShellQuoteView, end: number): void {
+  const { start, word, at } = view.open!;
+  const before = line.text[start - 1];
+  const keepsOpener = isQuoteChar(line.text[start]) && before !== undefined && !ALLOWED_BEFORE_ABS_PATH_RE.test(before);
+  for (let i = at + 1; i < end; i += 1) view.chars[i] = line.text[i] === " " ? QUOTED_SPACE : line.text[i]!;
+  for (const i of word.spaces) view.chars[i] = QUOTED_SPACE;
+  for (const i of [...word.quotes, at]) {
+    if (i === start && keepsOpener) continue;
+    view.chars[i] = "";
+    if (i === start) view.openers.add(i);
+  }
+}
+
+/**
+ * Reads logical lines for one resolution. With `unquote`, quoted path words are
+ * seen as the shell reads them, including a word whose quotes span hard-wrapped rows.
+ */
+function createLogicalLineReader(source: LinkLineSource, unquote: boolean): (row: number, depth?: number) => LogicalSoftLine {
+  const rawLines = new Map<number, LogicalSoftLine>();
+  const views = new Map<number, LogicalSoftLine>();
+  const readRaw = (row: number): LogicalSoftLine => {
+    let line = rawLines.get(row);
+    if (!line) {
+      line = extractLogicalSoftLine(source, row);
+      rawLines.set(row, line);
+    }
+    return line;
+  };
+  const readRawAfter = (line: LogicalSoftLine): LogicalSoftLine | undefined =>
+    (line.truncatedAfter || line.lastRow + 1 >= source.rowCount ? undefined : readRaw(line.lastRow + 1));
+
+  /** How the row break after `line` split a quoted word: mid-word at the wrap column, or at a space. */
+  const breakAfter = (line: LogicalSoftLine): "cut" | "space" | undefined => {
+    const next = readRawAfter(line);
+    const end = line.text.trimEnd().length;
+    if (!next || end === 0) return undefined;
+    const lead = next.text.length - next.text.trimStart().length;
+    const indentCol = next.charStartCol[lead] ?? 0;
+    const endCol = line.charEndCol[end - 1]!;
+    if (indentCol <= TOOL_CALL_INDENT_COLS && fillsWrapColumn(endCol, indentCol, source.cols, 0)) return "cut";
+    const nextWord = /^\S*/.exec(next.text.slice(lead))![0];
+    return endCol + nextWord.length >= source.cols - 10 ? "space" : undefined;
+  };
+
+  /** What follows the closing quote when the quote left open on `line` closes within the next rows. */
+  const findQuoteClose = (line: LogicalSoftLine, quote: string): "path" | "end" | undefined => {
+    const firstBreak = breakAfter(line);
+    if (!firstBreak) return undefined;
+    let last = readRawAfter(line);
+    for (let step = 0; last && step < MAX_HARD_WRAP_ROWS; step += 1, last = readRawAfter(last)) {
+      const rest = last.text.trim();
+      const close = rest.search(/["']/);
+      const content = close < 0 ? rest : rest.slice(0, close);
+      if (rest === "" || (content === "" ? step === 0 && firstBreak !== "cut" : !isQuotedPathText(content, true))) return undefined;
+      if (close < 0) continue;
+      const after = rest[close + 1] ?? " ";
+      if (rest[close] !== quote || /[\p{L}\p{N}_]/u.test(after)) return undefined;
+      return after === "/" ? "path" : "end";
+    }
+    return undefined;
+  };
+
+  const read = (row: number, depth = 0): LogicalSoftLine => {
+    const raw = readRaw(row);
+    if (!unquote) return raw;
+    const cached = views.get(row);
+    if (cached) return cached;
+    let carry = "";
+    if (depth < MAX_HARD_WRAP_ROWS && raw.firstRow > 0 && !raw.truncatedBefore && LEADING_QUOTED_TEXT_RE.test(raw.text)) {
+      carry = read(raw.firstRow - 1, depth + 1).openQuote ?? "";
+    }
+    const end = raw.text.trimEnd().length;
+    // `'/a/b'` filling its row with `/c.py` on the next one is a single cut word.
+    const continuesNextRow = isQuoteChar(raw.text[end - 1])
+      && breakAfter(raw) === "cut"
+      && readRawAfter(raw)!.text.trimStart().startsWith("/");
+    const view = viewShellQuotes(raw.text, carry, continuesNextRow);
+    let line = raw;
+    if (view) {
+      let openQuote = "";
+      if (carry !== "" && !/["']/.test(raw.text)) {
+        openQuote = carry;
+      } else if (view.open) {
+        const quote = raw.text[view.open.at]!;
+        const outcome = findQuoteClose(raw, quote);
+        if (outcome === "path" || (outcome === "end" && view.open.word.pieces > 0)) {
+          openQuote = quote;
+          applyOpenQuote(raw, view, end);
+        }
+      }
+      // The wrapper drops the space it breaks at, but inside quotes that space is part of the path.
+      if (openQuote !== "" && breakAfter(raw) === "space") view.chars[end - 1] += QUOTED_SPACE;
+      line = applyShellQuoteView(raw, view, carry !== "", openQuote);
+    }
+    if (depth === 0) views.set(row, line);
+    return line;
+  };
+  return read;
 }
 
 function inspectLineEdgeTokens(text: string): EdgeTokens | undefined {
@@ -1136,6 +1528,16 @@ function nextTokenHasUrlStructure(nextToken: string, cleanNext: string, nextHasT
   return false;
 }
 
+/** Columns that the space-delimited word around a row break occupies on both rows, quotes included. */
+function splitWordCols(prevLine: LogicalSoftLine, prevEdges: EdgeTokens, nextLine: LogicalSoftLine, nextEdges: EdgeTokens): number {
+  const start = prevLine.text.lastIndexOf(" ", prevEdges.trailEnd - 1) + 1;
+  const space = nextLine.text.indexOf(" ", nextEdges.leadStart);
+  const end = space < 0 ? nextLine.text.length : space;
+  const span = (line: LogicalSoftLine, from: number, to: number): number =>
+    (line.charRow[from] === line.charRow[to - 1] ? line.charEndCol[to - 1]! - line.charStartCol[from]! : to - from);
+  return span(prevLine, start, prevEdges.trailEnd) + span(nextLine, nextEdges.leadStart, end);
+}
+
 function canHardWrapSeamJoin(
   prevLine: LogicalSoftLine,
   prevEdges: EdgeTokens,
@@ -1149,6 +1551,7 @@ function canHardWrapSeamJoin(
   const prevToken = prevEdges.trailToken;
   const nextToken = nextEdges.leadToken;
   if (!prevToken || !nextToken) return false;
+  if (nextLine.leadOpensQuote && !prevToken.endsWith("/")) return false;
 
   const nextIndentCol = nextLine.charStartCol[nextEdges.leadStart] ?? 0;
   if (nextIndentCol > 16) return false;
@@ -1179,6 +1582,14 @@ function canHardWrapSeamJoin(
   const prevEndCol = prevLine.charEndCol[prevEdges.trailEnd - 1] ?? 0;
   const nextTokenEndCol = nextLine.charEndCol[nextEdges.leadEnd - 1] ?? nextIndentCol;
   const nextTokenCols = Math.max(nextToken.length, nextTokenEndCol - nextIndentCol);
+  // A fixed-column wrapper cuts only a word longer than its width, and the cut fills the row.
+  const wordCols = splitWordCols(prevLine, prevEdges, nextLine, nextEdges);
+  const cutsLongWord = fillsWrapColumn(prevEndCol, nextIndentCol, cols) && wordCols > prevEndCol - nextIndentCol;
+  // Claude Code moves a word that fits on one row to the next row whole, so two such halves are two words.
+  const fitsOneRow = (nextIndentCol === TOOL_CALL_INDENT_COLS && wordCols <= cols - TOOL_CALL_INDENT_COLS)
+    || (nextIndentCol === TOOL_OUTPUT_INSET_COLS && wordCols <= cols - 2 * TOOL_OUTPUT_INSET_COLS);
+  const nearWrapColumn = prevEndCol >= cols - 4 || cutsLongWord;
+  const atWrapColumn = prevEndCol >= cols - 1 || cutsLongWord;
 
   // Explicit ANSI underline or foreground-color transitions across a hard break
   // signal that the TUI closed one styled span and began another (for example,
@@ -1191,6 +1602,9 @@ function canHardWrapSeamJoin(
   const prevFg = prevLine.charFgKey[prevLastIdx] ?? "";
   const nextFg = nextLine.charFgKey[nextFirstIdx] ?? "";
   if (prevUnderlined !== nextUnderlined || prevFg !== nextFg) return false;
+  // An open quote that closes on the next rows proves the continuation; geometry cannot add to it.
+  if (nextLine.continuesQuote) return !prefixIsHttp;
+  if (!prefixIsHttp && !prevUnderlined && fitsOneRow) return false;
 
   // Reject numbered lists (e.g. `1. First`) and unclosed openers on non-underlined
   // seams before any anchor or relative-path logic can treat them as line numbers or
@@ -1202,13 +1616,17 @@ function canHardWrapSeamJoin(
 
   // Line anchors have their own seam grammar: a `:` or `:12-` tail joins only
   // digits, and a finished `:12` joins only when the row broke mid-number.
+  let splitsAnchor = false;
   if (!prefixIsHttp) {
-    const nextAnchorTail = nextToken.replace(/[),.;:!?\]}]+$/u, "");
+    if (NEXT_SHELL_WORD_RE.test(nextToken)) return false;
+    // `grep -n` glues the matched text to the anchor, so `:2` may continue as `43:def f():`.
+    const nextAnchorTail = /^\d{1,7}(?::\d{1,7})?(?=:)/.exec(nextToken)?.[0] ?? nextToken.replace(/[),.;:!?\]}]+$/u, "");
     if (prevLastChar === ":" || PARTIAL_COLON_ANCHOR_END_RE.test(cleanPrefix)) {
       if (!ANCHOR_TAIL_RE.test(nextAnchorTail) || !COMPLETE_COLON_ANCHOR_END_RE.test(cleanPrefix + nextAnchorTail)) return false;
     } else if (COMPLETE_COLON_ANCHOR_END_RE.test(cleanPrefix)) {
-      const nextIsAnchor = /^[-:\u2013]L?\d/i.test(nextAnchorTail) || (prevEndCol >= cols - 1 && ANCHOR_TAIL_RE.test(nextAnchorTail));
+      const nextIsAnchor = /^[-:\u2013]L?\d/i.test(nextAnchorTail) || (atWrapColumn && ANCHOR_TAIL_RE.test(nextAnchorTail));
       if (!nextIsAnchor || !COMPLETE_COLON_ANCHOR_END_RE.test(cleanPrefix + nextAnchorTail)) return false;
+      splitsAnchor = true;
     } else if (nextToken.startsWith("/") && /\/[^/]*\.([a-z0-9]{1,10})$/i.test(cleanPrefix)
       && KNOWN_SINGLE_FILE_EXTS.has(/\.([a-z0-9]{1,10})$/i.exec(cleanPrefix)![1]!.toLowerCase())) {
       return false;
@@ -1220,18 +1638,20 @@ function canHardWrapSeamJoin(
   if (!prefixIsHttp && nextToken.startsWith("~/")) {
     return false;
   }
-  if (!prefixIsHttp && nextToken.startsWith("/") && prevEndCol < cols - 4) {
-    return false;
+  if (!prefixIsHttp && nextToken.startsWith("/")) {
+    // Two rows under the same root (`/srv/a…` then `/srv/b…`) are a path list.
+    const root = /^\/[^/]+\//.exec(nextToken)?.[0];
+    if (!nearWrapColumn || (root !== undefined && cleanPrefix.startsWith(root))) return false;
   }
 
   // A relative prefix has no leading `/` to vouch for it: join only a visibly
   // unfinished token near the right edge onto a tail that completes a file name,
   // never stealing an opening-wrapper token or standalone absolute path.
   if (prefixIsRelative) {
-    if (startsWithOpeningWrapper(nextToken) || nextToken.startsWith("/")) return false;
+    if (startsWithOpeningWrapper(nextToken) || (nextToken.startsWith("/") && !(cutsLongWord && prevEndCol < cols - 1))) return false;
     const tail = nextToken.replace(/[),.;:!?\]}]+$/u, "");
     if (prevEndCol + nextTokenCols <= cols - 10) return false;
-    const anchorTail = /^[:#]L?\d/i.test(nextToken) || prevLastChar === ":" || PARTIAL_COLON_ANCHOR_END_RE.test(cleanPrefix);
+    const anchorTail = splitsAnchor || /^[:#]L?\d/i.test(nextToken) || prevLastChar === ":" || PARTIAL_COLON_ANCHOR_END_RE.test(cleanPrefix);
     const unfinished = /[/_.-]$/.test(cleanPrefix) || (!hasKnownFileLeaf(cleanPrefix) && prevEndCol >= cols - 10);
     if (!anchorTail && !unfinished) return false;
     if (/^\.{1,2}\//.test(tail) && !cleanPrefix.endsWith("/")) return false;
@@ -1255,7 +1675,7 @@ function canHardWrapSeamJoin(
   const cleanNextForExt = nextToken.replace(/[),.;:!?]+$/u, "");
   const dotContinuationValid = prevHasIncompleteHost
     || /[/?#&=.]/.test(nextToken)
-    || HARD_WRAP_KNOWN_EXT_RE.test(cleanNextForExt);
+    || HARD_WRAP_KNOWN_EXT_RE.test(prefixIsHttp ? cleanNextForExt : cleanNextForExt.split(/[:-]/, 1)[0]!);
 
   // Gate 1: Explicit ANSI underline continuity across the wrap (e.g. TUI link styling).
   if (prevUnderlined) {
@@ -1306,7 +1726,7 @@ function canHardWrapSeamJoin(
   ) {
     return true;
   }
-  if (prevEndCol < cols - 4 || nextIndentCol > 8 || /^[A-Z][a-z]+$/.test(cleanNextForExt)) {
+  if (!nearWrapColumn || nextIndentCol > 8 || /^[A-Z][a-z]+$/.test(cleanNextForExt)) {
     return false;
   }
   if (startsWithOpeningWrapper(nextToken)) return false;
@@ -1314,7 +1734,10 @@ function canHardWrapSeamJoin(
   if (nextHasUrlStructure || completesSplitKnownExtension(cleanPrefix, cleanNextForExt, true, nextHasTrailingProse)) {
     return true;
   }
-  return prevEndCol >= cols - 1 && !nextHasTrailingProse && !/[.,;:!?]$/.test(nextToken);
+  if (nextHasTrailingProse) {
+    return cutsLongWord && /^[\w.-]+$/.test(cleanNextForExt) && !PROSE_AFTER_SLASH_STOPWORDS.has(cleanNextForExt.toLowerCase());
+  }
+  return atWrapColumn && !/[.,;:!?]$/.test(nextToken);
 }
 
 function stitchHardWrappedChain(
@@ -1354,8 +1777,16 @@ function stitchHardWrappedChain(
   });
 }
 
+/** Rewrites the `file.py-244-` separators of a `grep -C` row to `file.py:244:` without moving a column. */
+function normalizeGrepContext(text: string): string {
+  const m = GREP_CONTEXT_RE.exec(text);
+  if (!m || !KNOWN_SINGLE_FILE_EXTS.has(m[1]!.toLowerCase())) return text;
+  const separator = m[0].length - m[2]!.length - 2;
+  return `${text.slice(0, separator)}:${m[2]}:${text.slice(m[0].length)}`;
+}
+
 function resolveLinkInLogicalText(
-  logicalText: string,
+  sourceText: string,
   charRow: readonly number[],
   charStartCol: readonly number[],
   charEndCol: readonly number[],
@@ -1366,7 +1797,8 @@ function resolveLinkInLogicalText(
   options?: LinkResolveOptions,
   allowRelative = true,
 ): ResolvedTerminalLink | undefined {
-  if (logicalText.length === 0) return undefined;
+  if (sourceText.length === 0) return undefined;
+  const logicalText = hasFileLinkDestination(options) ? normalizeGrepContext(sourceText) : sourceText;
 
   const urlSpans: Array<readonly [number, number]> = [];
   LITERAL_URL_RE.lastIndex = 0;
@@ -1435,13 +1867,20 @@ function resolveLinkInLogicalText(
   const overlapsReserved = (start: number, end: number): boolean =>
     urlSpans.some(([s, e]) => start < e && end > s) || fileSpans.some(([s, e]) => start < e && end > s);
 
+  // `grep -n` glues the matched text to `file.py:243:`; a URL there must not hide the path before it.
+  const isReservedPath = (start: number, rawMatch: string): boolean => {
+    if (!overlapsReserved(start, start + rawMatch.length)) return false;
+    const prefix = anchoredPrefix(rawMatch);
+    return prefix === undefined || overlapsReserved(start, start + prefix.length);
+  };
+
   const absPathSpans: Array<readonly [number, number]> = [];
   LITERAL_UNIX_PATH_RE.lastIndex = 0;
   while ((match = LITERAL_UNIX_PATH_RE.exec(logicalText)) !== null) {
     const rawStart = match.index;
     const rawMatch = match[0];
     const rawEnd = rawStart + rawMatch.length;
-    if (overlapsReserved(rawStart, rawEnd)) continue;
+    if (isReservedPath(rawStart, rawMatch)) continue;
     if (rawStart > 0) {
       const prevChar = logicalText[rawStart - 1]!;
       if (!ALLOWED_BEFORE_ABS_PATH_RE.test(prevChar)) continue;
@@ -1456,7 +1895,7 @@ function resolveLinkInLogicalText(
     trimmed = anchoredPrefix(trimmed) ?? trimmed;
     const file = parseSafeUnixPathCandidate(trimmed);
     if (!file) continue;
-    const dest = resolveFileDestination(file, options);
+    const dest = resolveFileDestination(restoreQuotedSpaces(file), options);
     if (!dest) continue;
     const matchEnd = rawStart + trimmed.length;
     const segments = buildSegments(rawStart, matchEnd, charRow, charStartCol, charEndCol);
@@ -1483,7 +1922,7 @@ function resolveLinkInLogicalText(
       const rawStart = match.index;
       const rawMatch = match[0];
       const rawEnd = rawStart + rawMatch.length;
-      if (overlapsReserved(rawStart, rawEnd)) continue;
+      if (isReservedPath(rawStart, rawMatch)) continue;
       if (rawStart > 0 && !ALLOWED_BEFORE_ABS_PATH_RE.test(logicalText[rawStart - 1]!)) continue;
       if (rawStart > 0 && isRemoteSpecBefore(logicalText, rawStart)) continue;
       if ((truncatedBefore && rawStart === 0) || (truncatedAfter && rawEnd === logicalText.length)) continue;
@@ -1492,7 +1931,7 @@ function resolveLinkInLogicalText(
       trimmed = anchoredPrefix(trimmed) ?? trimmed;
       const file = parseHomePathCandidate(trimmed, homeDir);
       if (!file) continue;
-      const dest = resolveFileDestination(file, options);
+      const dest = resolveFileDestination(restoreQuotedSpaces(file), options);
       if (!dest) continue;
       const segments = buildSegments(rawStart, rawStart + trimmed.length, charRow, charStartCol, charEndCol);
       if (segments.some((seg) => seg.row === row && col >= seg.startCol && col < seg.endCol)) {
@@ -1573,11 +2012,12 @@ export function resolveLinkAt(
   if (!Number.isSafeInteger(row) || !Number.isSafeInteger(col)) return undefined;
   if (row < 0 || row >= source.rowCount || col < 0 || col >= source.cols) return undefined;
 
-  const anchor = extractLogicalSoftLine(source, row);
+  const allowFileLinks = hasFileLinkDestination(options);
+  const readLine = createLogicalLineReader(source, allowFileLinks);
+  const anchor = readLine(row);
   if (anchor.text.length === 0) return undefined;
 
   const anchorEdges = inspectLineEdgeTokens(anchor.text);
-  const allowFileLinks = hasFileLinkDestination(options);
   const allowRelativeLinks = Boolean(options?.realm && options.fileBrowserRealms?.includes(options.realm) && options.panePath);
 
   if (anchorEdges) {
@@ -1605,7 +2045,7 @@ export function resolveLinkAt(
           if (head.line.firstRow <= 0 || head.line.truncatedBefore) break;
           const headLead = stripLeadingOpenWrappers(head.edges.leadToken);
           if (HTTP_SCHEME_PREFIX_RE.test(headLead) || FILE_SCHEME_PREFIX_RE.test(headLead)) break;
-          const prevLine = extractLogicalSoftLine(source, head.line.firstRow - 1);
+          const prevLine = readLine(head.line.firstRow - 1);
           const prevEdges = inspectLineEdgeTokens(prevLine.text);
           if (!prevEdges) break;
           const prevLastIdx = prevEdges.trailEnd - 1;
@@ -1658,7 +2098,7 @@ export function resolveLinkAt(
           // token, that link ended on this line and cannot continue further.
           if (validated.length > 1 && tail.edges.leadEnd < tail.edges.trimEndLen) break;
           if (tail.line.lastRow + 1 >= source.rowCount || tail.line.truncatedAfter) break;
-          const nextLine = extractLogicalSoftLine(source, tail.line.lastRow + 1);
+          const nextLine = readLine(tail.line.lastRow + 1);
           const nextEdges = inspectLineEdgeTokens(nextLine.text);
           if (!nextEdges) break;
           if (!canHardWrapSeamJoin(tail.line, tail.edges, nextLine, nextEdges, source.cols, accumulatedPrefix, allowFileLinks, allowRelativeLinks)) {
@@ -1707,6 +2147,15 @@ function unwrapSelectedCandidate(selectedText: string): string {
   const candidate = selectedText.trim();
   if (candidate.length === 0 || candidate.length > MAX_LINK_CHARS + 16) return "";
   return normalizeCandidateToken(candidate, true).text.trim();
+}
+
+/** Normalizes a selected file path: quoted words read as the shell reads them, `:243:text` cut to `:243`. */
+function selectedPathCandidate(selectedText: string): string {
+  const unquoted = unquoteSelectedPath(selectedText.trim());
+  const candidate = unquoted === undefined ? "" : unwrapSelectedCandidate(unquoted);
+  // Leftover quotes mean a list (`'/a','/b'`) or half a word, not one path.
+  if (/["`]|'.*'/.test(candidate)) return "";
+  return anchoredPrefix(candidate) ?? candidate;
 }
 
 /**
@@ -1762,7 +2211,8 @@ export function unwrapHardWrappedLinkSelection(selectedText: string): string | u
     return parseSafeFileUri(candidate) ? joined : undefined;
   }
 
-  if ((candidate.startsWith("/") && !candidate.startsWith("//")) || candidate.startsWith("~/")) {
+  const pathCandidate = selectedPathCandidate(joined);
+  if ((pathCandidate.startsWith("/") && !pathCandidate.startsWith("//")) || pathCandidate.startsWith("~/")) {
     // Reject adjacent separate paths like "/etc/hosts\n/etc/passwd" or short
     // unrelated lines like "/opt/foo\nbar".
     let acc = stripLeadingOpenWrappers(trimmedLines[0]!);
@@ -1772,6 +2222,7 @@ export function unwrapHardWrappedLinkSelection(selectedText: string): string | u
       const prev = trimmedLines[i - 1]!;
       const prevLast = prev[prev.length - 1]!;
       const cleanNext = next.replace(/[),.;:!?]+$/u, "");
+      if (isQuoteChar(prevLast)) return undefined;
       if (prevLast === ":" || PARTIAL_COLON_ANCHOR_END_RE.test(acc)) {
         if (!ANCHOR_TAIL_RE.test(cleanNext) || !COMPLETE_COLON_ANCHOR_END_RE.test(acc + cleanNext)) return undefined;
       }
@@ -1783,9 +2234,9 @@ export function unwrapHardWrappedLinkSelection(selectedText: string): string | u
       }
       acc += next;
     }
-    return candidate.startsWith("~/")
-      ? (parseHomePathCandidate(candidate, "/home/user") ? joined : undefined)
-      : (parseSafeUnixPathCandidate(candidate) ? joined : undefined);
+    return pathCandidate.startsWith("~/")
+      ? (parseHomePathCandidate(pathCandidate, "/home/user") ? joined : undefined)
+      : (parseSafeUnixPathCandidate(pathCandidate) ? joined : undefined);
   }
 
   return undefined;
@@ -1819,20 +2270,21 @@ export function resolveSingleSelectedLink(
   }
   if (!hasFileLinkDestination(options)) return undefined;
   let relative = false;
+  const pathCandidate = selectedPathCandidate(unwrapped ?? selectedText);
   let file = FILE_SCHEME_PREFIX_RE.test(candidate)
     ? parseSafeFileUri(candidate)
-    : parseSafeUnixPathCandidate(candidate);
+    : parseSafeUnixPathCandidate(pathCandidate);
   let home = false;
   if (!file && options?.realm && REALM_NAME_RE.test(options.realm) && options.fileBrowserRealms?.includes(options.realm)) {
-    file = parseHomePathCandidate(candidate, options.homeDir);
+    file = parseHomePathCandidate(pathCandidate, options.homeDir);
     if (file) home = true;
     else if (options.panePath) {
-      file = parseRelativePathCandidate(candidate, options.panePath);
+      file = parseRelativePathCandidate(pathCandidate, options.panePath);
       if (file) relative = true;
     }
   }
   if (!file) return undefined;
-  const dest = resolveFileDestination(file, options);
+  const dest = resolveFileDestination(restoreQuotedSpaces(file), options);
   if (!dest) return undefined;
   return Object.freeze({
     url: dest.url,
@@ -1840,7 +2292,7 @@ export function resolveSingleSelectedLink(
     copyText: dest.file.path,
     kind: "file" as const,
     file: dest.file,
-    ...(relative ? { relative: true as const, relativeText: candidate } : {}),
+    ...(relative ? { relative: true as const, relativeText: pathCandidate } : {}),
     ...(home ? { relative: true as const, home: true as const } : {}),
   });
 }

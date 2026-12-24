@@ -18,6 +18,8 @@
 //      device-local Copy writes exact URL, Open launches one tab with null opener &
 //      empty referrer, drag scrolls without pill/tab, long-press enters Select without
 //      pill, and zero console/page/CSP errors on every page including opened tabs.
+//   4. Claude Code tool output (Chromium + WebKit): quoted path words, `grep -n` rows and
+//      rows cut at the wrap column resolve alike live, in scrollback, Reader Split and Select.
 
 const path = require("node:path");
 const playwright = require(process.env.PERSEA_PLAYWRIGHT_MODULE || "playwright");
@@ -1184,6 +1186,175 @@ async function fileLinksCase(browser, fixture, api, control) {
   }
 }
 
+// Claude Code tool calls and `grep -n` output, byte-for-byte in the layout it draws:
+// calls wrap at the pane width with a 6-column indent, output is cut 5 columns short of
+// it with a 5-column indent. The same rows must resolve on all four surfaces.
+async function agentToolOutputCase(browser, fixture, api, control) {
+  const previewBase = `${fixture.origin}/__fixture/file-preview`;
+  const cols = 64;
+  const rows = 14;
+  await control({ reset: true, adopted: true, sessionState: "open", geometryA: { columns: cols, rows }, filePreviewUrl: previewBase });
+  const context = await browser.newContext({ viewport: { width: 1280, height: 820 }, ignoreHTTPSErrors: true });
+  const page = await context.newPage();
+  watch(page, `agent-tool-output-${ENGINE}`);
+  const modifier = process.platform === "darwin" ? "Meta" : "Control";
+  try {
+    await openTerminal(page, fixture, api);
+    const originalUrl = page.url();
+
+    const longFile = "/srv/proj/app/packages/analysis/src/pkg/nested/long_module.py";
+    const longMatch = `${longFile}:1328:`;
+    const longQuoted = `'/srv/proj/app/packages/analysis/src'${longFile.slice("/srv/proj/app/packages/analysis/src".length)}`;
+    const callRoom = cols - "● Bash(cat ".length;
+    const outputRoom = cols - 10;
+    const lines = [
+      `● Bash(grep -rn "ucount" '/srv/proj/app'/src/pkg --include=*.py`,
+      `      | head -12; cat '/srv/proj/app…)`,
+      `  \x1b[38;5;248m⎿ \xa0\x1b[39m/srv/proj/app/src/pkg/module.py:243:            ["Start"`,
+      `     /srv/proj/app/src/pkg/module.py:287:["Start", "ucount"],`,
+      `     ${longMatch.slice(0, outputRoom)}`,
+      `     ${longMatch.slice(outputRoom)}    # col_count = "count"`,
+      `● Bash(cat ${longQuoted.slice(0, callRoom)}`,
+      `      ${longQuoted.slice(callRoom)})`,
+    ];
+    // The fixture sends one byte per character, so hand it the UTF-8 bytes of the TUI glyphs.
+    const block = `\x1b[2J\x1b[H${lines.join("\r\n")}\r\nagent-block-end\r\n`;
+    await control({ writeLive: Buffer.from(block, "utf8").toString("latin1") });
+    await page.waitForFunction(() => (document.querySelector(".xterm-rows")?.textContent || "").includes("agent-block-end"));
+    await delay(100);
+    const cellW = (await measureTerminalGrid(page, cols, rows)).cellW;
+
+    // [row text to find, text whose first cell is probed, offset, expected readout or null]
+    const probes = [
+      ["grep -rn", "'/srv/proj/app'", 0, "/srv/proj/app/src/pkg"],
+      ["grep -rn", "/srv/proj/app", 6, "/srv/proj/app/src/pkg"],
+      ["grep -rn", "'/src/pkg", 0, "/srv/proj/app/src/pkg"],
+      ["grep -rn", "/src/pkg", 5, "/srv/proj/app/src/pkg"],
+      ["grep -rn", "--include", 3, null],
+      ["head -12", "/srv/proj", 4, null],
+      [":243:", "/srv/proj", 0, "/srv/proj/app/src/pkg/module.py:243"],
+      [":243:", ":243:", 3, "/srv/proj/app/src/pkg/module.py:243"],
+      [":243:", ":243:", 4, null],
+      [":287:", "module.py", 2, "/srv/proj/app/src/pkg/module.py:287"],
+      [":287:", "Start", 2, null],
+      [longMatch.slice(0, outputRoom), "/packages", 3, `${longFile}:1328`],
+      ["# col_count", longMatch.slice(outputRoom), 1, `${longFile}:1328`],
+      ["● Bash(cat", "'/srv", 0, longFile],
+      [`${longQuoted.slice(callRoom)})`, longQuoted.slice(callRoom), 2, longFile],
+    ];
+    const probeSurface = async (surface, rowSelector) => {
+      // Points at the drawn glyph itself, since each surface lays its rows out at its own size.
+      const locate = (rowText, needle, offset, scroll) => page.evaluate(({ rowSelector, rowText, needle, offset, scroll }) => {
+        const row = [...document.querySelectorAll(rowSelector)].find((el) => (el.textContent || "").replace(/\u00a0/g, " ").includes(rowText));
+        if (!row) return null;
+        if (scroll) row.scrollIntoView({ block: "center" });
+        let rest = row.textContent.indexOf(needle) + offset;
+        const walker = document.createTreeWalker(row, NodeFilter.SHOW_TEXT);
+        for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+          if (rest < node.nodeValue.length) {
+            const range = document.createRange();
+            range.setStart(node, rest);
+            range.setEnd(node, rest + 1);
+            const box = range.getBoundingClientRect();
+            return { x: box.left + box.width / 2, y: box.top + box.height / 2 };
+          }
+          rest -= node.nodeValue.length;
+        }
+        return null;
+      }, { rowSelector, rowText, needle, offset, scroll });
+      check(await locate(...probes[0].slice(0, 3), true), `${ENGINE} ${surface}: agent output missing`);
+      await delay(150);
+      for (const [rowText, needle, offset, expected] of probes) {
+        const point = await locate(rowText, needle, offset, false);
+        check(point, `${ENGINE} ${surface}: row missing`, { rowText });
+        await page.mouse.move(point.x, point.y);
+        await page.keyboard.down(modifier);
+        try {
+          await delay(30);
+          await eventually(async () => {
+            const target = await page.evaluate(() => {
+              const status = document.querySelector(".persea-unified-link-status");
+              return !status || status.hidden ? null : status.dataset.linkTarget || "";
+            });
+            check(target === expected, `${ENGINE} ${surface}: wrong link readout`, { rowText, needle, offset, target, expected });
+          }, 1_500);
+        } finally {
+          await page.keyboard.up(modifier);
+        }
+      }
+    };
+
+    await probeSurface("live", ".xterm-rows > div");
+
+    // The underline covers the whole shell word, quotes included, as one unbroken bar.
+    const callRow = await page.evaluate(() => {
+      const row = [...document.querySelectorAll(".xterm-rows > div")].find((el) => (el.textContent || "").includes("grep -rn"));
+      const box = row.getBoundingClientRect();
+      return { left: box.left, y: box.top + box.height / 2 };
+    });
+    const wordCol = lines[0].indexOf("'/srv");
+    await page.mouse.move(callRow.left + (wordCol + 3.5) * cellW, callRow.y);
+    await page.keyboard.down(modifier);
+    try {
+      await eventually(async () => {
+        const bars = await page.evaluate(() => [...document.querySelectorAll(".persea-unified-live-links .persea-unified-link-bar")]
+          .map((el) => el.getBoundingClientRect()).map((r) => ({ left: r.left, width: r.width })));
+        const expectedLeft = callRow.left + wordCol * cellW;
+        const expectedWidth = "'/srv/proj/app'/src/pkg".length * cellW;
+        check(
+          bars.length === 1 && Math.abs(bars[0].left - expectedLeft) <= 1.5 && Math.abs(bars[0].width - expectedWidth) <= 1.5,
+          `${ENGINE}: quoted path underline must cover the whole word once`,
+          { bars, expectedLeft, expectedWidth },
+        );
+      });
+    } finally {
+      await page.keyboard.up(modifier);
+    }
+
+    await control({ writeLive: `${Array.from({ length: rows + 1 }, (_, i) => `agent-pad-${i}`).join("\r\n")}\r\n` });
+    await page.waitForFunction((last) => (document.querySelector(".xterm-rows")?.textContent || "").includes(last), `agent-pad-${rows}`);
+    await delay(120);
+    await probeSurface("scrollback", ".persea-unified-scroll .persea-unified-history__row");
+
+    // Activating the second half of a cut row opens the whole path at its line.
+    const cutPoint = await page.evaluate(({ needle, cellW }) => {
+      const row = [...document.querySelectorAll(".persea-unified-scroll .persea-unified-history__row")].find((el) => (el.textContent || "").includes("# col_count"));
+      const box = row.getBoundingClientRect();
+      return { x: box.left + (row.textContent.indexOf(needle) + 1.5) * cellW, y: box.top + box.height / 2 };
+    }, { needle: longMatch.slice(outputRoom), cellW });
+    const [cutTab] = await Promise.all([
+      context.waitForEvent("page", { timeout: 5_000 }),
+      (async () => {
+        await page.keyboard.down(modifier);
+        try {
+          await page.mouse.click(cutPoint.x, cutPoint.y);
+        } finally {
+          await page.keyboard.up(modifier);
+        }
+      })(),
+    ]);
+    await verifyOpenedTab(cutTab, `${previewBase}?path=${encodeURIComponent(longFile)}&line=1328`, page, originalUrl, `${ENGINE} cut grep row`);
+
+    await page.locator(".persea-unified-quick-actions").click();
+    await page.locator(".persea-unified-sheet__tile", { hasText: "Reader split" }).click();
+    await page.locator(".persea-unified-reader").waitFor({ state: "visible" });
+    await delay(120);
+    await probeSurface("reader split", ".persea-unified-reader .persea-unified-history__row");
+    await page.locator(".persea-unified-reader__close").click();
+    await page.locator(".persea-unified-reader").waitFor({ state: "hidden" });
+
+    await page.locator(".persea-unified-select-context").click();
+    await page.locator(".persea-unified-select").waitFor({ state: "visible" });
+    await delay(120);
+    await probeSurface("frozen select", ".persea-unified-select__row");
+
+    checkConsole(`agent tool output ${ENGINE}`);
+    console.log(`terminal links ${ENGINE}: agent tool output PASS`);
+  } finally {
+    await context.close();
+  }
+}
+
 async function tallAgentMobileTapAndTailCase(browser, fixture, api, control) {
   const cols = 64;
   const rows = 60;
@@ -2145,6 +2316,7 @@ async function main() {
         await workspaceReaderAndFrozenSelectCase(browser);
       }
       await fileLinksCase(browser, fixture, api, control);
+      await agentToolOutputCase(browser, fixture, api, control);
       await touchFlowCase(browser, fixture, api, control, snapshot);
       await tallAgentMobileTapAndTailCase(browser, fixture, api, control);
       await hardeningRegressionsCase(browser, fixture, api, control, snapshot);

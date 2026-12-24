@@ -216,6 +216,31 @@ function getOffscreenMeasureContext(): OffscreenCanvasRenderingContext2D | null 
   return null;
 }
 
+const MAX_MEASURED_FONTS = 16;
+const MAX_MEASURED_GLYPHS = 4_096;
+const glyphAdvances = new Map<string, Map<string, number | undefined>>();
+
+/** Unspaced advance of `glyph` in CSS pixels, or `undefined` when the engine cannot measure text off-screen. */
+export function measureGlyphAdvance(cssFont: string, glyph: string): number | undefined {
+  // Metrics taken before the self-hosted font arrived belong to a fallback face.
+  const font = fontLoaded ? cssFont : `fallback ${cssFont}`;
+  let advances = glyphAdvances.get(font);
+  if (!advances || advances.size >= MAX_MEASURED_GLYPHS) {
+    if (glyphAdvances.size >= MAX_MEASURED_FONTS) glyphAdvances.clear();
+    advances = new Map();
+    glyphAdvances.set(font, advances);
+  }
+  if (advances.has(glyph)) return advances.get(glyph);
+  const ctx = getOffscreenMeasureContext();
+  let advance: number | undefined;
+  if (ctx) {
+    ctx.font = cssFont;
+    advance = ctx.measureText(glyph).width;
+  }
+  advances.set(glyph, advance);
+  return advance;
+}
+
 export type XtermGridProbe = Readonly<{
   measure: (fontSizePx: number) => Readonly<{ width: number; height: number; cellHeight: number }> | undefined;
   dispose: () => void;

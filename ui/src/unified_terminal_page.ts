@@ -71,7 +71,7 @@ import { frozenRangeAtColumn, serializeFrozenRange, serializeFrozenScreen, type 
 import type { ReviewComposerStageResult } from "./file_review_notes";
 import { bindFrozenSelectionInput } from "./frozen_selection_input";
 import { extractFrozenRangeRichCopy, extractLiveSelectionRichCopy, frozenStyleKey, paletteColor, rgbColor } from "./terminal_rich_copy";
-import { TerminalHistoryBackdrop, applyFrozenCellStyle } from "./terminal_history_backdrop";
+import { TerminalHistoryBackdrop, applyFrozenCellStyle, setCellText, type CellTypography } from "./terminal_history_backdrop";
 import { TerminalReaderSplit, type ReaderSplitSyncState } from "./terminal_reader_split";
 import { isAutomatedTerminalReply, isTerminalQueryReply, shouldScrollToBottomOnTerminalData } from "./terminal_input_scroll";
 import { MAX_LINK_CHARS, bufferLineSource, buildBuiltInFileUrl, cellFgStyleKey, formatFileLinkLabel, frozenLineSource, hasFileLinkDestination, normalizeAbsoluteDirPath, parseRelativePathCandidate, parseSafeHttpUrl, resolveLinkAt, resolveOscLinkUri, resolveSingleSelectedLink, unwrapHardWrappedLinkSelection, type FileLinkTarget, type LinkResolveOptions, type LinkSegment, type ResolvedTerminalLink } from "./terminal_links";
@@ -4725,6 +4725,11 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.selectBody.style.setProperty("--persea-select-grid-width", this.host.style.width);
     this.selectBody.style.setProperty("--persea-unified-pad-x", `${this.gridPadX}px`);
     const CHUNK_ROWS = 64;
+    const typography: CellTypography = {
+      fontFamily: snapshot.fontFamily,
+      fontSizePx: snapshot.fontSizePixels,
+      cellWidthPx: snapshot.cellWidthPixels ?? 0,
+    };
     const canvas = document.createElement("div");
     canvas.className = "persea-unified-select__canvas";
     canvas.style.height = `${snapshot.lines.length * snapshot.rowHeightPixels}px`;
@@ -4739,11 +4744,26 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
         row.className = "persea-unified-select__row";
         row.dataset.row = String(index);
         if (line.segments && line.segments.length > 0) {
+          let segmentStart = 0;
+          // Columns per glyph, keyed by text offset; built only for rows that hold a non-ASCII glyph.
+          let columnsByOffset: Map<number, number> | undefined;
+          const columnsAt = (offset: number): number => {
+            if (!line.columnRanges) return 1;
+            if (!columnsByOffset) {
+              columnsByOffset = new Map();
+              for (const range of line.columnRanges) {
+                if (range) columnsByOffset.set(range.start, (columnsByOffset.get(range.start) ?? 0) + 1);
+              }
+            }
+            return columnsByOffset.get(offset) ?? 0;
+          };
           for (const segment of line.segments) {
             const cell = document.createElement("span");
             cell.className = "persea-unified-select__cell";
             cell.dataset.style = frozenStyleKey(segment.style);
-            cell.textContent = segment.text;
+            const from = segmentStart;
+            setCellText(cell, segment.text, segment.style, typography, (offset) => columnsAt(from + offset));
+            segmentStart += segment.text.length;
             applyFrozenCellStyle(cell, segment.style, theme.foreground);
             row.append(cell);
           }
