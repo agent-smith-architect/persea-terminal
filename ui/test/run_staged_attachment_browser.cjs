@@ -503,6 +503,7 @@ async function main() {
       await tab.locator(editor).fill("three again");
       await tab.keyboard.press("Control+s");
       await reading.taken;
+      await waitText(tab, ".persea-fb__code", "three again");
       const givenUp = page.waitForEvent("requestfailed", (request) => request.url().includes("/api/files/raw"));
       await control({ stagedExpire: paths[2] });
       await tab.reload();
