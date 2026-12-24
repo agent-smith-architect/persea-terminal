@@ -83,6 +83,11 @@ func readImageControl(t *testing.T, conn net.Conn) proto.Control {
 
 func startImageBroker(t *testing.T, stagingDir string) string {
 	t.Helper()
+	return startConfiguredBroker(t, config.Broker{ImageStagingDir: stagingDir})
+}
+
+func startConfiguredBroker(t *testing.T, cfg config.Broker) string {
+	t.Helper()
 	socketDir, err := os.MkdirTemp("/tmp", "ptb-")
 	if err != nil {
 		t.Fatal(err)
@@ -100,10 +105,7 @@ func startImageBroker(t *testing.T, stagingDir string) string {
 		t.Fatal(err)
 	}
 	done := make(chan error, 1)
-	cfg := config.Broker{
-		Realm: "r", FrontUID: uint32(os.Getuid()), FrontUIDConfigured: true,
-		ImageStagingDir: stagingDir,
-	}
+	cfg.Realm, cfg.FrontUID, cfg.FrontUIDConfigured = "r", uint32(os.Getuid()), true
 	go func() { done <- Serve(listener, cfg) }()
 	t.Cleanup(func() {
 		_ = listener.Close()

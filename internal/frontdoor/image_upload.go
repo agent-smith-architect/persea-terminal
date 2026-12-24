@@ -395,13 +395,7 @@ func (s *Server) stageSessionFile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	mediaType := "application/octet-stream"
-	if len(body) > 0 {
-		if sniffed, _, sniffErr := mime.ParseMediaType(http.DetectContentType(body)); sniffErr == nil && sniffed != "" {
-			mediaType = sniffed
-		}
-	}
-
+	mediaType := stagedFileMediaType(body)
 	result, err := requestRealmFileStageWithTimeout(r.Context(), realm, ext, body, s.brokerFileStageDuration())
 	if err != nil {
 		http.Error(w, "file staging unavailable", http.StatusServiceUnavailable)
@@ -425,6 +419,15 @@ func (s *Server) stageSessionFile(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusCreated)
 	_ = json.NewEncoder(w).Encode(response)
+}
+
+func stagedFileMediaType(body []byte) string {
+	if len(body) > 0 {
+		if sniffed, _, err := mime.ParseMediaType(http.DetectContentType(body)); err == nil && sniffed != "" {
+			return sniffed
+		}
+	}
+	return "application/octet-stream"
 }
 
 func exactFileStageQuery(realms []config.Realm, query map[string][]string) (config.Realm, string, bool) {
@@ -454,6 +457,12 @@ func exactFileStageQuery(realms []config.Realm, query map[string][]string) (conf
 }
 
 func requestRealmFileStageWithTimeout(ctx context.Context, realm config.Realm, ext string, body []byte, stageTimeout time.Duration) (proto.Control, error) {
+	return requestRealmFileWrite(ctx, realm, proto.Control{Type: proto.ControlFileStage, FileExt: ext, Bytes: len(body)}, body, stageTimeout)
+}
+
+// requestRealmFileWrite sends one request followed by its file payload and
+// returns the broker's single reply.
+func requestRealmFileWrite(ctx context.Context, realm config.Realm, request proto.Control, body []byte, stageTimeout time.Duration) (proto.Control, error) {
 	conn, err := dial(realm.Socket, realm.BrokerUID)
 	if err != nil {
 		return proto.Control{}, err
@@ -482,7 +491,7 @@ func requestRealmFileStageWithTimeout(ctx context.Context, realm config.Realm, e
 	if err := conn.SetDeadline(time.Now().Add(stageTimeout)); err != nil {
 		return proto.Control{}, err
 	}
-	if err := writeControl(conn, proto.Control{Type: proto.ControlFileStage, FileExt: ext, Bytes: len(body)}); err != nil {
+	if err := writeControl(conn, request); err != nil {
 		return proto.Control{}, err
 	}
 	if err := proto.WriteFrame(conn, proto.FrameFile, body); err != nil {
@@ -509,13 +518,18 @@ func validStagedFile(result proto.Control, realm config.Realm, ext, stagingRoot 
 	if _, err := time.Parse(time.RFC3339Nano, result.ExpiresAt); err != nil {
 		return false
 	}
+	return validStagedFilePath(result.Path, realm, "file-"+result.ID+ext, stagingRoot)
+}
+
+// validStagedFilePath confines path to the realm's staging subtree, under the
+// exact basename.
+func validStagedFilePath(path string, realm config.Realm, basename, stagingRoot string) bool {
 	if stagingRoot == "" {
 		stagingRoot = config.DefaultImageStagingRoot
 	}
 	root := filepath.Join(stagingRoot, realm.Name)
-	clean := filepath.Clean(result.Path)
-	basename := "file-" + result.ID + ext
-	return len(clean) <= stagedPathMaxLen && filepath.IsAbs(clean) && clean == result.Path &&
+	clean := filepath.Clean(path)
+	return len(clean) <= stagedPathMaxLen && filepath.IsAbs(clean) && clean == path &&
 		stagedPathSegmentsRE.MatchString(clean) &&
 		strings.HasPrefix(clean, root+string(filepath.Separator)) && filepath.Base(clean) == basename
 }

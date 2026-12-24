@@ -108,6 +108,7 @@
 .persea-fb__path-form[hidden],
 .persea-fb__crumbs[hidden],
 .persea-fb__lang-badge[hidden],
+.persea-fb__staged-badge[hidden],
 .persea-fb__btn[hidden],
 .persea-fb__banner[hidden] {
   display: none;
@@ -146,7 +147,8 @@
 }
 
 .persea-fb__realm-badge,
-.persea-fb__lang-badge {
+.persea-fb__lang-badge,
+.persea-fb__staged-badge {
   padding: 2px 8px;
   border-radius: 999px;
   font-size: 11px;
@@ -157,7 +159,8 @@
   white-space: nowrap;
 }
 
-.persea-fb__lang-badge {
+.persea-fb__lang-badge,
+.persea-fb__staged-badge {
   background: var(--fb-surface);
   color: var(--fb-muted);
   border-color: var(--fb-border-strong);
@@ -395,6 +398,100 @@
 .persea-fb__banner[data-tone="info"] {
   background: var(--fb-info-bg);
   color: var(--fb-info-fg);
+}
+
+/* Editing a staged text attachment: the text area takes the preview's place,
+   and Save / Cancel replace the actions that belong to reading. */
+.persea-fb[data-editing] .persea-fb__actions > :not(.persea-fb__edit-actions, .persea-fb__staged-badge) {
+  display: none;
+}
+
+/* The pencil means "jump to a path"; beside an attachment's name it would
+   read as Edit. */
+.persea-fb[data-staged] .persea-fb__edit-path-btn {
+  display: none;
+}
+
+.persea-fb__edit-actions[data-asking] {
+  visibility: hidden;
+}
+
+.persea-fb__editor {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.persea-fb__edit-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.persea-fb__body[hidden],
+.persea-fb__editor[hidden],
+.persea-fb__edit-actions[hidden],
+.persea-fb__edit-prompt[hidden],
+.persea-fb__edit-prompt-buttons[hidden] {
+  display: none;
+}
+
+.persea-fb__edit-status {
+  color: var(--fb-muted);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.persea-fb__edit-prompt {
+  flex: 0 0 auto;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 12px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--fb-border);
+  background: var(--fb-warn-bg);
+  color: var(--fb-warn-fg);
+}
+
+.persea-fb__edit-prompt-text {
+  margin: 0;
+  flex: 1 1 14rem;
+  overflow-wrap: anywhere;
+}
+
+.persea-fb__edit-prompt-buttons {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.persea-fb__edit-text {
+  flex: 1 1 auto;
+  min-height: 0;
+  width: 100%;
+  box-sizing: border-box;
+  margin: 0;
+  padding: 10px 14px;
+  border: 0;
+  border-radius: 0;
+  resize: none;
+  background: var(--fb-bg);
+  color: var(--fb-fg-strong);
+  font: 400 12.5px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace;
+  tab-size: 4;
+  overflow-wrap: anywhere;
+  overscroll-behavior: contain;
+}
+
+.persea-fb__edit-text:focus-visible {
+  outline: 2px solid var(--fb-accent-border);
+  outline-offset: -2px;
+}
+
+.persea-fb__edit-text:read-only {
+  color: var(--fb-muted);
 }
 
 .persea-fb__body {
@@ -1058,6 +1155,9 @@ body[data-persea-theme="rose-pine-dawn"] .persea-file-drawer[data-side="left"] .
   .persea-fb__realm-select {
     font-size: 16px;
     min-height: 44px;
+  }
+  .persea-fb__edit-text {
+    font-size: 16px;
   }
 }
 

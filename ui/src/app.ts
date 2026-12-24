@@ -628,6 +628,7 @@ async function mountUnifiedTerminal(params: MountUnifiedTerminalOptions): Promis
               ...(target.endLine !== undefined ? { endLine: target.endLine } : {}),
             }, {
               ...(anchor?.activationToken !== undefined ? { activationToken: anchor.activationToken } : {}),
+              ...(anchor?.focus ? { focus: true } : {}),
               ...(preferredSide ? { preferredSide } : {}),
             });
             return true;
@@ -786,6 +787,7 @@ async function mountUnifiedTerminal(params: MountUnifiedTerminalOptions): Promis
           ...(target.endLine !== undefined ? { endLine: target.endLine } : {}),
         }, {
           ...(anchor?.activationToken !== undefined ? { activationToken: anchor.activationToken } : {}),
+          ...(anchor?.focus ? { focus: true } : {}),
           ...(preferredSide ? { preferredSide } : {}),
         });
         return true;

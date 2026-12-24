@@ -39,7 +39,8 @@ type browserRoot struct {
 }
 
 // fileBrowser serves read-only, root-confined file metadata, directory
-// listings, and bounded file reads under the broker's own Unix UID.
+// listings, and bounded file reads under the broker's own Unix UID. It has no
+// write path; staged attachments are edited only through imageStager.
 // Containment is kernel-enforced via Go's os.Root (openat2 RESOLVE_IN_ROOT on
 // Linux) plus O_NONBLOCK and fd fstat checks so symlinks cannot escape roots
 // and FIFOs/devices cannot hang or leak.
@@ -51,6 +52,9 @@ type fileBrowser struct {
 	maxEntries       int
 	magika           *magikaDetector
 	homeDirOverride  string
+	// staging, when set, makes this realm's own attachments readable by exact
+	// path. It is not a root: see staged_files.go.
+	staging *imageStager
 }
 
 func newFileBrowser(cfg *config.FileBrowser) *fileBrowser {
@@ -260,6 +264,32 @@ func openConfined(root *os.Root, rel string) (*os.File, os.FileInfo, string) {
 	return f, info, ""
 }
 
+// openReadable opens a file or directory under a configured root, or one
+// staged attachment. Listings, reviews and notes resolve roots directly, so
+// staging stays outside them.
+func (fb *fileBrowser) openReadable(absPath string) (f *os.File, info os.FileInfo, stat *proto.FileStatInfo, code, msg string) {
+	if fb.staging.ownsPath(absPath) {
+		f, info, code = fb.staging.open(path.Base(absPath))
+		if code != "" {
+			return nil, nil, nil, code, "open failed"
+		}
+		return f, info, stagedStatInfo(absPath, info, fb.maxPreviewBytes), "", ""
+	}
+	r, rel, ok := fb.resolveRoot(absPath)
+	if !ok {
+		return nil, nil, nil, proto.FileErrorOutsideRoots, "path outside configured roots"
+	}
+	root, code := fb.rootHandle(r)
+	if code != "" {
+		return nil, nil, nil, code, "root unavailable"
+	}
+	f, info, code = openConfined(root, rel)
+	if code != "" {
+		return nil, nil, nil, code, "open failed"
+	}
+	return f, info, statInfoFromFile(r, absPath, rel, info), "", ""
+}
+
 func isAVIFFtyp(sample []byte) bool {
 	if len(sample) < 16 || !bytes.Equal(sample[4:8], []byte("ftyp")) {
 		return false
@@ -379,22 +409,11 @@ func (s *Server) fileStat(writer *lockedWriter, ctrl proto.Control) {
 		_ = writer.control(proto.Control{Type: proto.ControlFileError, Code: proto.FileErrorInvalidPath, Msg: "invalid path"})
 		return
 	}
-	r, rel, ok := s.files.resolveRoot(absPath)
-	if !ok {
-		_ = writer.control(proto.Control{Type: proto.ControlFileError, Code: proto.FileErrorOutsideRoots, Msg: "path outside configured roots"})
-		return
-	}
-	root, code := s.files.rootHandle(r)
+	f, info, stat, code, msg := s.files.openReadable(absPath)
 	if code != "" {
-		_ = writer.control(proto.Control{Type: proto.ControlFileError, Code: code, Msg: "root unavailable"})
+		_ = writer.control(proto.Control{Type: proto.ControlFileError, Code: code, Msg: msg})
 		return
 	}
-	f, info, code := openConfined(root, rel)
-	if code != "" {
-		_ = writer.control(proto.Control{Type: proto.ControlFileError, Code: code, Msg: "stat failed"})
-		return
-	}
-	stat := statInfoFromFile(r, absPath, rel, info)
 	if info.Mode().IsRegular() {
 		buf := make([]byte, fileStatSniffBytes)
 		n, _ := f.Read(buf)
@@ -557,19 +576,9 @@ func (s *Server) fileRead(writer *lockedWriter, ctrl proto.Control) {
 		_ = writer.control(proto.Control{Type: proto.ControlFileError, Code: proto.FileErrorInvalidPath, Msg: "invalid byte range"})
 		return
 	}
-	r, rel, ok := s.files.resolveRoot(absPath)
-	if !ok {
-		_ = writer.control(proto.Control{Type: proto.ControlFileError, Code: proto.FileErrorOutsideRoots, Msg: "path outside configured roots"})
-		return
-	}
-	root, code := s.files.rootHandle(r)
+	f, info, stat, code, msg := s.files.openReadable(absPath)
 	if code != "" {
-		_ = writer.control(proto.Control{Type: proto.ControlFileError, Code: code, Msg: "root unavailable"})
-		return
-	}
-	f, info, code := openConfined(root, rel)
-	if code != "" {
-		_ = writer.control(proto.Control{Type: proto.ControlFileError, Code: code, Msg: "open failed"})
+		_ = writer.control(proto.Control{Type: proto.ControlFileError, Code: code, Msg: msg})
 		return
 	}
 	defer f.Close()
@@ -646,7 +655,7 @@ func (s *Server) fileRead(writer *lockedWriter, ctrl proto.Control) {
 
 	if err := writer.control(proto.Control{
 		Type:            proto.ControlFileReadMeta,
-		FileStat:        statInfoFromFile(r, absPath, rel, info),
+		FileStat:        stat,
 		TotalBytes:      info.Size(),
 		Truncated:       truncated,
 		IsBinary:        isBinary,
@@ -696,19 +705,9 @@ func (s *Server) fileDetect(writer *lockedWriter, ctrl proto.Control) {
 		_ = writer.control(proto.Control{Type: proto.ControlFileError, Code: proto.FileErrorInvalidPath, Msg: "invalid path"})
 		return
 	}
-	r, rel, ok := s.files.resolveRoot(absPath)
-	if !ok {
-		_ = writer.control(proto.Control{Type: proto.ControlFileError, Code: proto.FileErrorOutsideRoots, Msg: "path outside configured roots"})
-		return
-	}
-	root, code := s.files.rootHandle(r)
+	f, info, _, code, msg := s.files.openReadable(absPath)
 	if code != "" {
-		_ = writer.control(proto.Control{Type: proto.ControlFileError, Code: code, Msg: "root unavailable"})
-		return
-	}
-	f, info, code := openConfined(root, rel)
-	if code != "" {
-		_ = writer.control(proto.Control{Type: proto.ControlFileError, Code: code, Msg: "open failed"})
+		_ = writer.control(proto.Control{Type: proto.ControlFileError, Code: code, Msg: msg})
 		return
 	}
 	defer f.Close()

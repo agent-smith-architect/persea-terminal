@@ -2201,6 +2201,9 @@ func serve(listener net.Listener, cfg config.Broker, effects PaneEffects) error 
 		}
 	}
 	files := newFileBrowser(cfg.FileBrowser)
+	if files != nil {
+		files.staging = images
+	}
 	defer func() { _ = files.Close() }()
 	var reviews *reviewStore
 	if cfg.FileBrowser != nil && cfg.FileBrowser.Enabled && cfg.FileBrowser.Reviews && cfg.ReviewDir != "" {
@@ -2563,6 +2566,9 @@ func (s *Server) handleConn(conn net.Conn) {
 		case proto.ControlFileDetect:
 			_ = conn.SetDeadline(time.Now().Add(fileDetectTimeout + time.Second))
 			s.fileDetect(writer, ctrl)
+			return
+		case proto.ControlStagedTextPut:
+			s.stagedTextPut(conn, writer, ctrl)
 			return
 		case proto.ControlReviewList:
 			_ = conn.SetDeadline(time.Now().Add(reviewTransferTimeout))

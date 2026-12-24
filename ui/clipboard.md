@@ -115,6 +115,40 @@ its path. When the session cannot take attachments, a message states the limit.
 Neither case sends part of the text or pauses typing. The realm's upload limit
 still applies to the attached file, which shows the refusal if it is over.
 
+## Attached files
+
+When the realm has the file browser enabled, a file attached to the composer is
+a button that opens it in the file preview. The draft keeps its focus and
+selection; opened from the keyboard, the preview takes focus and returns it on
+close. The same file opens from its path in the terminal after Insert. Without
+the file browser the attachment is a plain label.
+
+The preview calls the file by the name it was attached under. That name never
+leaves the browser: this tab remembers it, and elsewhere the stored name
+(`file-<id>.txt`) appears. Attached files are temporary, so the preview shows
+how long is left and says so when one has expired.
+
+Edit is offered for attached UTF-8 text of up to 2 MiB, and only there: files
+under a browser root are read-only. Larger text can still be previewed and
+downloaded. Save (`Ctrl+S`/`Cmd+S`) replaces the text at the same path, so it
+works before and after Insert, and keeps the byte order mark and line endings.
+A file that mixes line endings is saved with LF, which the editor announces.
+Saving never extends the file's life.
+
+Typed text is dropped only by Discard. Escape, closing the preview, and opening
+another file ask first when there are unsaved changes; closing the tab triggers
+the browser's own warning. If the file changed since it was opened, Save asks
+before replacing it. If it has expired, the text stays in the editor to copy.
+A saved edit updates the attachment in every open tab, and Retry after expiry
+uploads the edited text.
+
+The front door accepts the save as `PUT /api/session-files?realm=…&path=…` with
+the raw text, the CSRF header, and `If-Match` holding the SHA-256 of the text
+the edit started from. The realm's broker replaces the file atomically, and
+only if it is a file it staged itself: a regular, owner-only `file-<id>` entry
+directly inside that realm's staging directory. A repeated save of the same
+text succeeds, so a lost response is safe to retry.
+
 ## Terminal authority and cancellation
 
 Opening or adding text enters an editor with Save and Cancel (plus an explicit

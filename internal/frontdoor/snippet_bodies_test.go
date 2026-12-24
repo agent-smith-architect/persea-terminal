@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"net"
@@ -14,6 +15,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -219,12 +221,17 @@ func TestSnippetLargeTextRollbackFormat(t *testing.T) {
 }
 
 func TestSnippetLargeTextBudget(t *testing.T) {
+	const itemBytes = 64 << 10
 	dir := shortTestDir(t)
 	s := fastSnippetStore(t, dir)
+	if s.maxTextBytes != snippetBodiesMaxTotalBytes {
+		t.Fatalf("a new store has budget %d", s.maxTextBytes)
+	}
+	s.maxTextBytes = 4 * itemBytes
 	clock := time.Date(2026, 8, 27, 12, 0, 0, 0, time.UTC)
 	s.now = func() time.Time { clock = clock.Add(time.Second); return clock }
 	add := func(tag string, seconds int) (SnippetRecord, error) {
-		return s.create(snippetKindClip, "", largeText(tag, snippetBodyMaxBytes), false, "", seconds)
+		return s.create(snippetKindClip, "", largeText(tag, itemBytes), false, "", seconds)
 	}
 	small, err := s.create(snippetKindClip, "", "small and oldest", false, "")
 	if err != nil {
@@ -242,7 +249,7 @@ func TestSnippetLargeTextBudget(t *testing.T) {
 		}
 		ids = append(ids, r.ID)
 	}
-	// 64 MiB is full. The next item evicts the oldest unprotected large clip,
+	// The budget is full. The next item evicts the oldest unprotected large clip,
 	// never the permanent one and never a small one that frees nothing.
 	if _, err := add("d", 86400); err != nil {
 		t.Fatal(err)
@@ -274,6 +281,71 @@ func TestSnippetLargeTextBudget(t *testing.T) {
 	}
 	if again, err := add("kept", 1800); err != nil || again.ID != kept.ID {
 		t.Fatalf("renewing an item needs no room: %v", err)
+	}
+}
+
+// The production budget holds 64 items of the largest size. The files are
+// sparse, so the test costs no disk either, and their content does not match
+// the index: a store that read them could not get through this in 8 MiB.
+func TestSnippetLargeTextFullBudgetStaysOnDisk(t *testing.T) {
+	const items = 64
+	dir := shortTestDir(t)
+	fastSnippetStore(t, dir)
+	now := time.Now().UTC().Add(-time.Minute)
+	expires := now.Add(snippetClipTTL)
+	f := snippetStoreFile{Version: snippetStoreLargeVersion}
+	for i := 0; i < items+1; i++ {
+		r := SnippetRecord{ID: fmt.Sprintf("%032x", i+1), Kind: snippetKindSnippet, Label: "kept", Revision: 1, CreatedAt: now, UpdatedAt: now,
+			BodyBytes: snippetBodyMaxBytes, BodySHA256: fmt.Sprintf("%064x", i+1), BodyPreview: "start"}
+		if i == 0 {
+			r.Kind, r.Label, r.RetentionSeconds, r.ExpiresAt = snippetKindClip, "", clipboardDefaultRetention, &expires
+		}
+		f.Items = append(f.Items, r)
+		path := filepath.Join(dir, snippetBodiesDirectory, r.BodySHA256)
+		if err := os.WriteFile(path, nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Truncate(path, snippetBodyMaxBytes); err != nil {
+			t.Fatal(err)
+		}
+	}
+	path := filepath.Join(dir, "snippets.json")
+	save := func() {
+		t.Helper()
+		index, err := json.Marshal(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, index, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	save()
+	if _, err := newSnippetStore(path); err == nil || len(textFiles(t, dir)) != items+1 {
+		t.Fatalf("a store past its budget must be refused untouched: %v files=%d", err, len(textFiles(t, dir)))
+	}
+	f.Items = f.Items[:items]
+	save()
+
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	s, err := newSnippetStore(path)
+	if err != nil || len(s.list()) != items {
+		t.Fatalf("a full store must load: %v", err)
+	}
+	if err := s.reap(); err != nil || len(textFiles(t, dir)) != items {
+		t.Fatalf("sweep: %v files=%d", err, len(textFiles(t, dir)))
+	}
+	// One more item needs room, and only the clip may make it.
+	if _, err := s.create(snippetKindSnippet, "new", largeText("new", 20<<10), false, ""); err != nil || len(textFiles(t, dir)) != items {
+		t.Fatalf("evict: %v files=%d", err, len(textFiles(t, dir)))
+	}
+	runtime.ReadMemStats(&after)
+	if used := after.TotalAlloc - before.TotalAlloc; used > 8<<20 {
+		t.Fatalf("handling a full store allocated %d bytes", used)
+	}
+	if _, err := s.create(snippetKindSnippet, "over", largeText("over", snippetBodyMaxBytes), false, ""); !errors.Is(err, errSnippetStoreFull) {
+		t.Fatalf("only kept items remain: %v", err)
 	}
 }
 

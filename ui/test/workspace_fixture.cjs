@@ -23,6 +23,7 @@ const https = require("https");
 const os = require("os");
 const path = require("path");
 const { Socket, subprotocols, cookieCSRF, createSnippetStore, readJSON, token, WS_GUID, LIVENESS_PREFIX, REFUSAL_PREFIX, PLAYWRIGHT_SCREENSHOT_STYLE_HASH, attachFlow } = require("./unified_reopen_fixture.cjs");
+const { createStagedFiles } = require("./staged_files_fixture.cjs");
 
 const STYLE_NONCE = "BBBBBBBBBBBBBBBBBBBBBB";
 const CSRF_TOKEN = "wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww";
@@ -193,6 +194,7 @@ function startWorkspaceFixture(ui, options = {}) {
     state.noteDocs = new Map(); // `${realm}/${name}` -> { realm, name, path, title, content, sha256, mtime_ms }
     state.noteTrash = new Map(); // `${realm}/${trashId}` -> { ...doc, trashId, deletedAt }
     state.noteAssets = new Map(); // `${realm}/${name}` -> { mime, bytes }
+    state.imageStaging = false;
     state.canCreateEphemeral = false;
     state.ephemeralListFault = false;
     state.ephemeralCreateError = "";
@@ -277,15 +279,21 @@ function startWorkspaceFixture(ui, options = {}) {
       });
     }
     return {
-      image_upload: false,
+      image_upload: state.imageStaging === true,
       handle_ttl_seconds: 120,
-      realms: [{ name: REALM, display_name: "Local realm", servers: [{ label: SERVER, status: "ok", can_create: true, can_stage_images: false, ...(state.canCreateEphemeral ? { can_create_ephemeral: true } : {}), sessions }] }],
+      realms: [{ name: REALM, display_name: "Local realm", servers: [{ label: SERVER, status: "ok", can_create: true, can_stage_images: state.imageStaging === true, ...(state.canCreateEphemeral ? { can_create_ephemeral: true } : {}), sessions }] }],
       aliases,
     };
   };
 
+  const staged = createStagedFiles({
+    authorized: (request) => request.headers["x-persea-csrf"] === CSRF_TOKEN && cookieCSRF(request) === CSRF_TOKEN,
+    browserEnabled: (realm) => state.fileBrowserRealms.includes(realm),
+  });
+
   const snapshot = () => ({
     counters: { ...state.counters, inventoryResponses },
+    staged: staged.snapshot(),
     snippets: snippets.stats(),
     preferences: { ...state.preferences },
     requestsByPath: { ...state.requestsByPath },
@@ -379,6 +387,7 @@ function startWorkspaceFixture(ui, options = {}) {
       response.end("<!doctype html><meta charset=\"utf-8\"><title>Link Target</title><main id=\"target\">ok</main>");
       return;
     }
+    if (url.pathname !== "/__fixture/control" && await staged.handle(request, response, url)) return;
     if (url.pathname === "/__fixture/control") {
       if (request.method === "POST") {
         const input = (await readJSON(request)) || {};
@@ -403,6 +412,8 @@ function startWorkspaceFixture(ui, options = {}) {
         if (input.clearWorkspaceWriteLog) state.workspaceWriteLog = [];
         if (typeof input.usageGauge === "boolean") state.usageGauge = input.usageGauge;
         if (input.usagePayload && typeof input.usagePayload === "object") state.usagePayload = input.usagePayload;
+        if (typeof input.imageStaging === "boolean") state.imageStaging = input.imageStaging;
+        staged.control(input);
         if (Array.isArray(input.fileBrowserRealms)) state.fileBrowserRealms = input.fileBrowserRealms.map(String);
         if (input.fileBrowserData && typeof input.fileBrowserData === "object") state.fileBrowserData = input.fileBrowserData;
         if (Array.isArray(input.reviewRealms)) state.reviewRealms = input.reviewRealms.map(String);

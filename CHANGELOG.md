@@ -4,6 +4,21 @@ Notable user-facing changes are recorded here. Releases use [Semantic Versioning
 
 ## Unreleased
 
+### Added
+
+- **Attached files open in the file preview.** Click a file in the composer, or its path in the terminal once inserted. The preview shows the name the file was attached under and how long it will be kept.
+- **Attached text can be edited**, before or after its path is inserted: open it and choose Edit. Saving replaces the text at the same path and does not extend its life. If the file changed in the meantime, Persea asks before replacing it, and unsaved text is dropped only when you choose Discard. Text over 2 MB can be previewed and downloaded but not edited.
+
+  Both need the file browser enabled for the realm. Files under the browser's own folders remain read-only.
+
+### Changed
+
+- **The shared clipboard keeps up to 1 GB of large text**, up from 64 MB: 64 items of the largest size. Only the disk is used; the text is not held in memory.
+
+**Rolling back:** 0.1.113 refuses to load a clipboard with more than 64 MB of large text. Delete large items or let them expire first; see `deploy/README.md`.
+
+## 0.1.113 — 2026-12-23
+
 ### Changed
 
 - **The shared clipboard holds text of up to 16 MB.** The limit was 16 KB, so an ordinary terminal copy could be refused. Up to 64 MB of large text is kept in total. Long items show their size and a short preview, and load in full only when you copy, paste, download, or attach them. Agents can read them with `persea-terminal agent clipboard get <id>`.

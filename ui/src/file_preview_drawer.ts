@@ -120,7 +120,7 @@ export class FilePreviewDrawer {
     closeBtn.textContent = "\u00d7";
     closeBtn.setAttribute("aria-label", "Close file preview");
     closeBtn.title = "Close file preview";
-    closeBtn.addEventListener("click", () => this.close());
+    closeBtn.addEventListener("click", () => this.requestClose());
 
     view.headerActionsSlot.append(presetGroup, flipBtn, openTabLink, closeBtn);
     this.view = view;
@@ -139,6 +139,10 @@ export class FilePreviewDrawer {
       ...(options.onOpenChange ? { onOpenChange: options.onOpenChange } : {}),
       ...(options.onSideChange ? { onSideChange: options.onSideChange } : {}),
       onGeometryChange: (prefs) => this.syncControls(prefs),
+      onEscape: () => {
+        this.requestClose();
+        return true;
+      },
     });
 
     this.drawer.content.append(view.element);
@@ -170,18 +174,15 @@ export class FilePreviewDrawer {
     });
     if (!shown) return false;
     void this.view.open(location);
-    if (opts?.focus) {
-      const target = this.element.querySelector<HTMLElement>(".persea-fb__body") ?? this.element;
-      target.focus({ preventScroll: true });
-    }
+    if (opts?.focus) this.view.focusContent();
     return true;
   }
 
   toggle(defaultRealm?: string, opts?: Readonly<{ preferredSide?: DrawerSide }>): boolean {
     if (this.disposed) return false;
     if (this.isOpen) {
-      this.close();
-      return false;
+      this.requestClose();
+      return this.isOpen;
     }
     const existing = this.view.currentLocation;
     const realm = defaultRealm && this.options.realms.includes(defaultRealm)
@@ -194,7 +195,13 @@ export class FilePreviewDrawer {
     return true;
   }
 
+  /** Hides the drawer. An unsaved edit stays in it and is there on reopening. */
   close(): void { this.drawer.close(); }
+
+  // The operator is done with the file, so an unsaved edit is asked about.
+  private requestClose(): void {
+    if (this.view.guardLeave(() => this.close())) this.close();
+  }
 
   setWidthPct(rawPct: number, persist = true): void { this.drawer.setWidthPct(rawPct, persist); }
 

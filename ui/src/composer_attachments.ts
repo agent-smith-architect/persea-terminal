@@ -40,10 +40,12 @@ export type ComposerAttachment = {
   readonly localId: string;
   // Held for Retry; released with the attachment. A clipboard item whose
   // File was not obtainable still renders a visible failed chip without one.
-  readonly file: File | undefined;
+  // Saving an edit of the staged text replaces both, so Retry never uploads
+  // the text as it was before the edit.
+  file: File | undefined;
+  bytes: number;
   // Display only, derived in the browser, never transmitted.
   readonly label: string;
-  readonly bytes: number;
   status: ComposerAttachmentStatus;
   path?: string;
   serverId?: string;

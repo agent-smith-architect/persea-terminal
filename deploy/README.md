@@ -152,6 +152,12 @@ directory (realm-owned `0700`) before units start; a missing directory fails
 broker start rather than silently disabling staging, and the broker's startup
 probe re-asserts ownership and mode.
 
+When a realm enables both staging and `file_browser`, the file preview can open
+that realm's staged files and edit staged text of up to 2 MiB in place. The
+staging directory does not become a browse root: it is never listed, only a
+staged file's exact path opens, and nothing under a browse root becomes
+writable. No manifest field or unit permission changes.
+
 Durable Markdown notes are opt-in per realm (`"notes": true`) and independent
 of `file_browser`. When enabled on one or more realms, the renderer derives
 each realm's store as `<notes-root>/<realm-id>` (default root
@@ -416,12 +422,14 @@ cleanup. A package rollback preserves durable stores; it does not downgrade
 their schema. Keep the binary, UI, and configuration together when rolling back.
 
 Text over 16 KiB is kept in an owner-only `clipboard-text/` directory beside the
-snippets file, limited to 64 MiB in total. While such an item exists, the
+snippets file, limited to 1 GiB in total. While such an item exists, the
 snippets file is version 3, which earlier releases refuse: after a rollback
 their shared text is unavailable, though nothing is lost. Before you start the
 earlier release, delete the large items (their rows show a size) or let them
 expire. The front then writes version 2 again, which you can confirm with
 `"version":2` in the snippets file. Earlier releases ignore the empty directory.
+Release 0.1.113 reads version 3 but refuses more than 64 MiB of large text;
+before going back to it, reduce the large items to below that.
 
 ### Appearance preferences and rollback
 

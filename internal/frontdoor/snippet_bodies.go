@@ -31,8 +31,11 @@ const snippetInlineMaxBytes = 16 << 10
 // widest supported terminal is about 10 MB of text.
 const snippetBodyMaxBytes = 16 << 20
 
-// snippetBodiesMaxTotalBytes bounds all large text together.
-const snippetBodiesMaxTotalBytes = 64 << 20
+// snippetBodiesMaxTotalBytes bounds all large text together: 64 items of the
+// largest size, so a full ring of clips leaves room for more than 40 kept ones.
+// The text is only on disk. Loading, listing, eviction and sweeping work from
+// the index and file metadata, so this costs no memory.
+const snippetBodiesMaxTotalBytes = 1 << 30
 
 const snippetBodyPreviewRunes = 256
 

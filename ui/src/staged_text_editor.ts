@@ -1,0 +1,402 @@
+import { boundedTransfer } from "./bounded_fetch";
+import { sha256HexBytes } from "./file_review_host";
+import { saveStagedText, StagedTextSaveError, type ImageStagingFetch, type StagedTextSaveFailure } from "./image_staging_client";
+import { publishStagedTextEdit } from "./staged_files";
+import { copyTextDeviceLocal } from "./terminal_links_ui";
+
+export type EditableText = Readonly<{
+  /** The text as a textarea holds it: LF line endings, no byte order mark. */
+  text: string;
+  bom: boolean;
+  eol: "\n" | "\r\n" | "\r";
+  /** The file mixes line-ending styles, which a textarea cannot represent. */
+  mixedEol: boolean;
+}>;
+
+/**
+ * Splits a file into editable text and what must be put back on save.
+ * Undefined when a round trip would change bytes the operator never touched:
+ * anything that is not valid UTF-8, or holds NUL.
+ */
+export function decodeEditableText(bytes: Uint8Array): EditableText | undefined {
+  const bom = bytes.length >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf;
+  let raw: string;
+  try {
+    raw = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bom ? bytes.subarray(3) : bytes);
+  } catch {
+    return undefined;
+  }
+  if (raw.includes("\0")) return undefined;
+  const count = (needle: string): number => raw.split(needle).length - 1;
+  const crlf = count("\r\n");
+  const styles = ([["\r\n", crlf], ["\n", count("\n") - crlf], ["\r", count("\r") - crlf]] as const).filter(([, n]) => n > 0);
+  return Object.freeze({
+    text: raw.replace(/\r\n?/g, "\n"),
+    bom,
+    eol: styles.length === 1 ? styles[0]![0] : "\n",
+    mixedEol: styles.length > 1,
+  });
+}
+
+export function encodeEditableText(text: string, original: EditableText): Uint8Array {
+  const body = new TextEncoder().encode(original.eol === "\n" ? text : text.replaceAll("\n", original.eol));
+  if (!original.bom) return body;
+  const out = new Uint8Array(body.length + 3);
+  out.set([0xef, 0xbb, 0xbf]);
+  out.set(body, 3);
+  return out;
+}
+
+export type StagedTextFile = Readonly<{
+  realm: string;
+  path: string;
+  name: string;
+  /** Hash of the bytes `content` was decoded from. */
+  sha256: string;
+  content: EditableText;
+  maxBytes: number;
+}>;
+
+export type StagedTextEditorOptions = Readonly<{
+  win: Window;
+  fetch?: ImageStagingFetch;
+  formatSize(bytes: number): string;
+  announce(message: string): void;
+  notify(message: string): void;
+  /** True when focus is inside the view that hosts the editor. */
+  hostHasFocus(): boolean;
+  focusHost(): void;
+  /** Editing is over: show the preview again. */
+  onFinish(): void;
+  /** The file has new text and the operator stays on it. */
+  reload(file: StagedTextFile): void;
+}>;
+
+type Prompt = "unsaved" | "conflict" | "expired";
+
+type EditSession = {
+  readonly file: StagedTextFile;
+  baseSha256: string;
+  save?: AbortController;
+  next?: () => void;
+};
+
+// An edit whose view was torn down by in-page navigation. One is enough: a
+// second edit cannot start in the same view before the first is settled.
+let interrupted: Readonly<{ path: string; baseSha256: string; text: string }> | undefined;
+
+const FAILURE_COPY: Readonly<Record<Exclude<StagedTextSaveFailure, "conflict" | "expired">, string>> = Object.freeze({
+  too_large: "Not saved: the text is over the size limit.",
+  not_text: "Not saved: only plain text can be saved here.",
+  busy: "Not saved: too many uploads at once. Try again.",
+  capacity: "Not saved: the server's file staging space is full.",
+  unavailable: "Not saved: editing is unavailable right now. Try again.",
+  network: "Not saved: the server did not answer. Try again.",
+});
+
+/**
+ * Edits one staged text attachment inside the file preview. It never touches
+ * a file-browser root: the only thing it can write is the staged file it was
+ * opened on, through saveStagedText. Typed text is dropped only by an explicit
+ * Discard.
+ */
+export class StagedTextEditor {
+  /** Prompt and text area; takes the place of the preview while editing. */
+  readonly element: HTMLDivElement;
+  /** Save, Cancel, and state; lives with the preview's other file actions. */
+  readonly actions: HTMLDivElement;
+
+  private readonly textarea: HTMLTextAreaElement;
+  private readonly prompt: HTMLDivElement;
+  private readonly promptText: HTMLParagraphElement;
+  private readonly promptButtons: HTMLDivElement;
+  private readonly saveButton: HTMLButtonElement;
+  private readonly cancelButton: HTMLButtonElement;
+  private readonly status: HTMLSpanElement;
+  private session?: EditSession;
+  private promptKind?: Prompt;
+
+  constructor(private readonly options: StagedTextEditorOptions) {
+    const doc = options.win.document;
+    this.saveButton = this.button("Save", "persea-fb__btn--primary persea-fb__edit-save", () => { void this.save(); });
+    this.saveButton.title = "Save (Ctrl/Cmd+S)";
+    this.cancelButton = this.button("Cancel", "persea-fb__edit-cancel", () => this.cancel());
+    this.status = doc.createElement("span");
+    this.status.className = "persea-fb__edit-status";
+    this.actions = doc.createElement("div");
+    this.actions.className = "persea-fb__edit-actions";
+    this.actions.hidden = true;
+    this.actions.append(this.saveButton, this.cancelButton, this.status);
+
+    this.promptText = doc.createElement("p");
+    this.promptText.className = "persea-fb__edit-prompt-text";
+    this.promptButtons = doc.createElement("div");
+    this.promptButtons.className = "persea-fb__edit-prompt-buttons";
+    this.prompt = doc.createElement("div");
+    this.prompt.className = "persea-fb__edit-prompt";
+    this.prompt.hidden = true;
+    this.prompt.setAttribute("role", "group");
+    this.prompt.append(this.promptText, this.promptButtons);
+
+    this.textarea = doc.createElement("textarea");
+    this.textarea.className = "persea-fb__edit-text";
+    this.textarea.spellcheck = false;
+    this.textarea.autocomplete = "off";
+    this.textarea.setAttribute("autocapitalize", "off");
+    this.textarea.setAttribute("autocorrect", "off");
+    this.textarea.addEventListener("input", () => {
+      if (!this.promptKind) this.hidePrompt();
+      this.sync();
+    });
+    this.textarea.addEventListener("beforeinput", (event) => this.refuseOversizeInsert(event));
+
+    this.element = doc.createElement("div");
+    this.element.className = "persea-fb__editor";
+    this.element.hidden = true;
+    this.element.append(this.prompt, this.textarea);
+  }
+
+  get file(): StagedTextFile | undefined { return this.session?.file; }
+
+  begin(file: StagedTextFile): void {
+    this.session = { file, baseSha256: file.sha256 };
+    this.textarea.value = file.content.text;
+    this.textarea.setAttribute("aria-label", `Edit ${file.name}`);
+    this.element.hidden = false;
+    this.actions.hidden = false;
+    this.hidePrompt();
+    if (interrupted?.path === file.path && interrupted.text !== file.content.text) {
+      this.session.baseSha256 = interrupted.baseSha256;
+      this.textarea.value = interrupted.text;
+      interrupted = undefined;
+      this.showMessage("Your unsaved changes from before were restored.");
+    } else if (file.content.mixedEol) {
+      this.showMessage("This file mixes line-ending styles. Saving makes them all LF.");
+    }
+    this.textarea.setSelectionRange(0, 0);
+    this.textarea.scrollTop = 0;
+    this.sync();
+    this.focus();
+  }
+
+  focus(): void {
+    this.textarea.focus({ preventScroll: true });
+  }
+
+  /**
+   * Asks to leave the editor. True when nothing would be lost: the edit is
+   * over and the caller goes on. Otherwise the operator is asked, and
+   * `proceed` runs once they saved or discarded.
+   */
+  requestClose(proceed: () => void): boolean {
+    const session = this.session;
+    if (!session) return true;
+    if (!session.save && !this.dirty()) {
+      this.finish(false);
+      return true;
+    }
+    session.next = proceed;
+    // While a save runs the answer decides: success goes on to `proceed`.
+    if (!session.save) this.showPrompt(this.promptKind ?? "unsaved");
+    return false;
+  }
+
+  /** Escape: closes a prompt first, then the editor; never drops text. */
+  escape(): void {
+    if (this.promptKind) this.keepEditing();
+    else this.cancel();
+  }
+
+  async save(replaceNewer = false): Promise<void> {
+    const session = this.session;
+    if (!session || session.save) return;
+    if (!this.dirty()) {
+      this.finish(false);
+      return;
+    }
+    const { file } = session;
+    const content = encodeEditableText(this.textarea.value, file.content);
+    if (content.byteLength > file.maxBytes) {
+      session.next = undefined;
+      this.showMessage(`Not saved: the text is ${this.options.formatSize(content.byteLength)}, over the ${this.options.formatSize(file.maxBytes)} edit limit.`);
+      return;
+    }
+    const controller = new AbortController();
+    session.save = controller;
+    const hadFocus = this.options.hostHasFocus();
+    this.hidePrompt();
+    this.sync();
+    // The pressed Save button is disabled or gone by now. The read-only text
+    // keeps the keyboard inside the preview without raising a phone's.
+    if (hadFocus) this.focus();
+    try {
+      if (replaceNewer) session.baseSha256 = await this.currentSHA256(file, controller.signal);
+      await saveStagedText(file.realm, file.path, session.baseSha256, content, controller.signal, this.options.fetch ?? boundedTransfer);
+      publishStagedTextEdit({ path: file.path, content });
+      if (this.session === session) this.finish(true);
+    } catch (error) {
+      if (this.session !== session) return;
+      session.save = undefined;
+      this.sync();
+      const kind = error instanceof StagedTextSaveError ? error.kind : "network";
+      if (controller.signal.aborted) {
+        session.next = undefined;
+        this.showMessage("Stopped waiting. The save may still have gone through.");
+      } else if (kind === "conflict" || kind === "expired") {
+        this.showPrompt(kind);
+      } else {
+        session.next = undefined;
+        this.showMessage(FAILURE_COPY[kind]);
+      }
+    }
+  }
+
+  dispose(): void {
+    const session = this.session;
+    if (session && this.dirty()) {
+      interrupted = Object.freeze({ path: session.file.path, baseSha256: session.baseSha256, text: this.textarea.value });
+    }
+    this.session = undefined;
+    this.options.win.removeEventListener("beforeunload", this.onBeforeUnload);
+  }
+
+  private readonly onBeforeUnload = (event: BeforeUnloadEvent): void => {
+    event.preventDefault();
+    // Engines without preventDefault support for this event read returnValue.
+    event.returnValue = "";
+  };
+
+  private dirty(): boolean {
+    return this.session !== undefined && this.textarea.value !== this.session.file.content.text;
+  }
+
+  private cancel(): void {
+    const session = this.session;
+    if (!session) return;
+    if (session.save) session.save.abort();
+    else if (this.dirty()) this.showPrompt("unsaved");
+    else this.finish(false);
+  }
+
+  private keepEditing(): void {
+    if (this.session) this.session.next = undefined;
+    this.hidePrompt();
+    this.focus();
+  }
+
+  private finish(saved: boolean): void {
+    const session = this.session;
+    if (!session) return;
+    const hadFocus = this.options.hostHasFocus();
+    const { file, next } = session;
+    this.session = undefined;
+    this.textarea.value = "";
+    this.hidePrompt();
+    this.element.hidden = true;
+    this.actions.hidden = true;
+    this.sync();
+    this.options.onFinish();
+    // The focused control is gone; without a new home for focus the keyboard
+    // would fall out of the preview, and Escape with it.
+    if (hadFocus) this.options.focusHost();
+    if (saved) this.options.notify(`Saved ${file.name}`);
+    if (next) next();
+    else if (saved) this.options.reload(file);
+  }
+
+  private sync(): void {
+    const saving = this.session?.save !== undefined;
+    const dirty = this.dirty();
+    this.textarea.readOnly = saving;
+    this.saveButton.disabled = saving || !dirty;
+    this.status.textContent = saving ? "Saving\u2026" : dirty ? "Unsaved changes" : "";
+    // Registered only while there is something to lose: a standing listener
+    // would keep the page out of the back/forward cache.
+    if (saving || dirty) this.options.win.addEventListener("beforeunload", this.onBeforeUnload);
+    else this.options.win.removeEventListener("beforeunload", this.onBeforeUnload);
+  }
+
+  // A paste far over the limit could never be saved and would freeze the tab
+  // while the text area lays it out. UTF-16 length never exceeds UTF-8 length,
+  // so this only refuses text that is certainly too large.
+  private refuseOversizeInsert(event: InputEvent): void {
+    const session = this.session;
+    if (!session || !event.cancelable) return;
+    const incoming = (event.data ?? event.dataTransfer?.getData("text/plain") ?? "").length;
+    const replaced = this.textarea.selectionEnd - this.textarea.selectionStart;
+    if (incoming <= replaced || this.textarea.value.length - replaced + incoming <= session.file.maxBytes) return;
+    event.preventDefault();
+    this.showMessage(`Not inserted: the text would go over the ${this.options.formatSize(session.file.maxBytes)} edit limit.`);
+  }
+
+  private async currentSHA256(file: StagedTextFile, signal: AbortSignal): Promise<string> {
+    const params = new URLSearchParams({ realm: file.realm, path: file.path });
+    const response = await (this.options.fetch ?? boundedTransfer)(`/api/files/raw?${params}`, {
+      method: "GET", cache: "no-store", credentials: "same-origin", signal,
+    }) as Response;
+    if (response.status === 404) throw new StagedTextSaveError("expired");
+    if (!response.ok || response.headers.get("X-Persea-File-Truncated") === "true") throw new StagedTextSaveError("unavailable");
+    return sha256HexBytes(new Uint8Array(await response.arrayBuffer()));
+  }
+
+  private showPrompt(kind: Prompt): void {
+    const name = this.session?.file.name ?? "";
+    const discard = (label: string): HTMLButtonElement => this.button(label, "persea-fb__edit-discard", () => this.finish(false));
+    const keep = this.button("Keep editing", "persea-fb__edit-keep", () => this.keepEditing());
+    const primary = "persea-fb__btn--primary persea-fb__edit-confirm";
+    this.promptKind = kind;
+    if (kind === "unsaved") {
+      this.renderPrompt(`${name} has unsaved changes.`, [
+        this.button("Save", primary, () => { void this.save(); }), discard("Discard"), keep,
+      ]);
+    } else if (kind === "conflict") {
+      this.renderPrompt(`${name} changed after you opened it. Saving now replaces the newer text.`, [
+        this.button("Replace it", primary, () => { void this.save(true); }), discard("Discard my changes"), keep,
+      ]);
+    } else {
+      this.renderPrompt(`${name} has expired and cannot be saved. Copy your text to keep it.`, [
+        this.button("Copy text", primary, () => this.copyText()), discard("Discard"), keep,
+      ]);
+    }
+  }
+
+  private showMessage(message: string): void {
+    this.promptKind = undefined;
+    this.renderPrompt(message, []);
+  }
+
+  private renderPrompt(message: string, buttons: readonly HTMLButtonElement[]): void {
+    this.promptText.textContent = message;
+    this.prompt.setAttribute("aria-label", message);
+    this.promptButtons.replaceChildren(...buttons);
+    this.promptButtons.hidden = buttons.length === 0;
+    this.prompt.hidden = false;
+    // One set of answers at a time: a question replaces Save and Cancel.
+    this.actions.toggleAttribute("data-asking", buttons.length > 0);
+    this.options.announce(message);
+    // Asked for from the terminal, the question must not pull the keyboard
+    // away from it.
+    if (buttons.length > 0 && this.options.hostHasFocus()) buttons[0]!.focus({ preventScroll: true });
+  }
+
+  private hidePrompt(): void {
+    this.promptKind = undefined;
+    this.prompt.hidden = true;
+    this.actions.removeAttribute("data-asking");
+  }
+
+  private copyText(): void {
+    void copyTextDeviceLocal(this.textarea.value).then((copied) => {
+      this.options.announce(copied ? "Text copied" : "Copy unavailable");
+    });
+  }
+
+  private button(label: string, className: string, activate: () => void): HTMLButtonElement {
+    const button = this.options.win.document.createElement("button");
+    button.type = "button";
+    button.className = `persea-fb__btn ${className}`;
+    button.textContent = label;
+    button.addEventListener("click", activate);
+    return button;
+  }
+}
