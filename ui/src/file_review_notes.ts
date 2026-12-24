@@ -569,6 +569,38 @@ function findNearestHeading(container: HTMLElement, targetNode: Node): string | 
   return best;
 }
 
+/** The rendered formula around `node`: `data-review-atomic` holds the drawing, then its hidden LaTeX. */
+export function atomicBlockAt(node: Node): Element | null | undefined {
+  const el = node.nodeType === Node.ELEMENT_NODE ? node as Element : node.parentElement;
+  return el?.closest("[data-review-atomic='true']");
+}
+
+/**
+ * Quotes a rendered formula whole or not at all, because no part of the drawing
+ * maps back to a part of the LaTeX. A boundary that only reaches its edge, as
+ * the end of a triple click on the paragraph above does, leaves it out.
+ */
+function snapToAtomicBlocks(range: Range): void {
+  const raw = range.cloneRange();
+  const isTouched = (block: Element): boolean => {
+    const drawn = raw.cloneRange();
+    drawn.selectNodeContents(block.firstElementChild ?? block);
+    if (raw.compareBoundaryPoints(Range.START_TO_START, drawn) > 0) drawn.setStart(raw.startContainer, raw.startOffset);
+    if (raw.compareBoundaryPoints(Range.END_TO_END, drawn) < 0) drawn.setEnd(raw.endContainer, raw.endOffset);
+    return drawn.toString().trim() !== "";
+  };
+  const first = atomicBlockAt(raw.startContainer);
+  if (first) {
+    if (isTouched(first)) range.setStartBefore(first);
+    else range.setStartAfter(first);
+  }
+  const last = atomicBlockAt(raw.endContainer);
+  if (last) {
+    if (isTouched(last)) range.setEndAfter(last);
+    else range.setEndBefore(last);
+  }
+}
+
 /**
  * Clips a browser Selection Range to `container` (handling triple-click ranges
  * whose endContainer lands at offset 0 of the following sibling block) and
@@ -603,6 +635,7 @@ export function captureSelectionAnchor(
   if (clipped.compareBoundaryPoints(Range.END_TO_END, bounds) > 0) {
     clipped.setEnd(bounds.endContainer, bounds.endOffset);
   }
+  snapToAtomicBlocks(clipped);
   if (clipped.collapsed) return undefined;
 
   const surface = opts?.surface ?? buildIndexedTextSurface(container, opts?.syntheticLines === true);
@@ -1057,6 +1090,8 @@ export function applyCustomReviewHighlights(
   const useCustom = supportsCustomHighlights(win);
   const baseRanges: Range[] = [];
   const activeRanges: Range[] = [];
+  // The source of a rendered formula or diagram: quoted, but not on screen.
+  const hiddenSources = container.querySelectorAll<HTMLElement>("pre[hidden]");
 
   for (const [id, res] of resolved) {
     const isActive = id === activeNoteId;
@@ -1069,6 +1104,10 @@ export function applyCustomReviewHighlights(
         if (block instanceof HTMLElement) {
           block.classList.add(isActive ? "persea-fb__note-block--active" : "persea-fb__note-block");
         }
+      }
+      for (const source of hiddenSources) {
+        if (!res.range.intersectsNode(source)) continue;
+        source.parentElement?.classList.add(isActive ? "persea-fb__note-block--active" : "persea-fb__note-block");
       }
     } else if (res.status === "lines") {
       for (const el of res.elements) {

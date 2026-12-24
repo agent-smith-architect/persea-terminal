@@ -417,6 +417,7 @@ async function main() {
       "/liveness-worker.js": path.join(UI, "dist/liveness-worker.js"),
       "/syntax-worker.js": path.join(UI, "dist/syntax-worker.js"),
       "/mermaid-worker.js": path.join(UI, "dist/mermaid-worker.js"),
+      "/math-worker.js": path.join(UI, "dist/math-worker.js"),
       "/app.css": path.join(UI, "dist/app.css"),
       "/xterm.css": path.join(UI, "dist/xterm.css"),
       // session memory installable shell. index.html links these, so a fixture that does not

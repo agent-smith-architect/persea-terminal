@@ -83,7 +83,7 @@ const BrokerWriteTimeout = 2 * time.Second
 // shell: a manifest and three icons, all REGULAR files in the release, all
 // hash-covered by the release MANIFEST. A release is judged by its own
 // binary, so an older release keeps its own (shorter) list.
-var requiredBundleFiles = []string{"index.html", "app.js", "liveness-worker.js", "syntax-worker.js", "mermaid-worker.js", "app.css", "xterm.css", "manifest.webmanifest", "icon-192.png", "icon-512.png", "apple-touch-icon.png"}
+var requiredBundleFiles = []string{"index.html", "app.js", "liveness-worker.js", "syntax-worker.js", "mermaid-worker.js", "math-worker.js", "app.css", "xterm.css", "manifest.webmanifest", "icon-192.png", "icon-512.png", "apple-touch-icon.png"}
 
 // Go has no built-in media type for .webmanifest, and an unmapped extension is
 // content-sniffed — a JSON manifest would be served as text/plain. Registering

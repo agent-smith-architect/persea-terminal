@@ -10,6 +10,9 @@ Notable user-facing changes are recorded here. Releases use [Semantic Versioning
 - **Attached text can be edited**, before or after its path is inserted: open it and choose Edit. Saving replaces the text at the same path and does not extend its life. If the file changed in the meantime, Persea asks before replacing it, and unsaved text is dropped only when you choose Discard. Text over 2 MB can be previewed and downloaded but not edited.
 
   Both need the file browser enabled for the realm. Files under the browser's own folders remain read-only.
+- **Formulas in Markdown**, in Files and in the Notes preview. LaTeX between `\[ … \]` or `$$ … $$` on lines of its own is drawn as a formula; a wide one scrolls sideways. A formula that cannot be drawn faithfully stays readable as LaTeX, and `$…$` or `\(…\)` inside a sentence stays text. A review comment on a formula quotes its LaTeX.
+- **Box drawings, trees and text plots outside a code block keep their shape** in Markdown. They no longer wrap, and scroll sideways when wide.
+- **Code blocks and drawings in Markdown have a Copy button**, and code blocks show their language. Copied text stays on the device; it does not enter the shared clipboard.
 
 ### Changed
 
@@ -19,6 +22,9 @@ Notable user-facing changes are recorded here. Releases use [Semantic Versioning
 
 - **File paths in Claude Code tool calls and output link correctly.** A path that is partly quoted, such as `'/srv/proj/app'/src/file.py:243`, is now one link to the whole file; it used to be cut at the quote, with a second link to a path that does not exist. A path or line number that Claude Code breaks across rows in a narrow pane opens the full path at the right line.
 - `grep -C` context rows (`file.py-244-…`) and `grep -n` rows whose text starts with a URL link to the file and line.
+- In Markdown, a table directly below a line of text is drawn as a table, and a `|` in inline code or after a backslash no longer splits its cell.
+- Box drawings line up in Notes, while editing and in the preview. Code blocks indented under a list item no longer show the list's indent.
+- A review comment on the source of a Mermaid diagram marks the diagram, and opening the comment scrolls to it, while the source is hidden.
 - In scrollback, Reader Split and Select, text after a symbol the terminal font lacks (`⎿`) or after wide characters lines up with its link underline and click area again.
 
 **Rolling back:** 0.1.113 refuses to load a clipboard with more than 64 MB of large text. Delete large items or let them expire first; see `deploy/README.md`.

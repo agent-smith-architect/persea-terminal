@@ -1,0 +1,489 @@
+// Shared Markdown renderer and formula preview: what counts as display math, a
+// drawing or a table; which formulas are drawn; and what the preview does when
+// the worker is slow, broken or no longer wanted. Real layout, CSP and review
+// selections are covered by run_file_browser.cjs and run_notes_browser.cjs.
+
+import { renderSafeMarkdown } from "../src/markdown_render";
+import {
+  acquireMathPreviewClient,
+  buildMathElement,
+  MathPreviewClient,
+  resolveMathWorkerURL,
+} from "../src/math_preview";
+
+declare const process: { exit(code: number): void };
+
+function assertEqual(actual: unknown, expected: unknown, message: string): void {
+  const a = JSON.stringify(actual);
+  const b = JSON.stringify(expected);
+  if (a !== b) throw new Error(`${message}\n  expected ${b}\n  got      ${a}`);
+}
+
+// --- Fake DOM ----------------------------------------------------------------
+
+const HTML_NS = "http://www.w3.org/1999/xhtml";
+const MATHML_NS = "http://www.w3.org/1998/Math/MathML";
+const dataAttribute = (key: string | symbol): string => `data-${String(key).replace(/[A-Z]/g, (c) => `-${c.toLowerCase()}`)}`;
+
+/** Only what the renderer and the preview use. It has no way to parse HTML. */
+class FakeNode {
+  parent: FakeNode | undefined;
+  childNodes: FakeNode[] = [];
+  readonly attrs = new Map<string, string>();
+  readonly listeners: Array<() => void> = [];
+  readonly ownerDocument = fakeDoc;
+  readonly dataset = new Proxy({} as Record<string, string | undefined>, {
+    get: (_, key) => this.attrs.get(dataAttribute(key)),
+    set: (_, key, value) => { this.attrs.set(dataAttribute(key), String(value)); return true; },
+  });
+  hidden = false;
+  type = "";
+
+  constructor(readonly tag: string, readonly namespaceURI = HTML_NS, private readonly data = "") {}
+
+  get className(): string { return this.attrs.get("class") ?? ""; }
+  set className(value: string) { this.attrs.set("class", value); }
+  get textContent(): string { return this.data + this.childNodes.map((child) => child.textContent).join(""); }
+  set textContent(value: string) { this.childNodes = []; if (value) this.append(new FakeNode("#text", "", value)); }
+
+  setAttribute(name: string, value: string): void { this.attrs.set(name, value); }
+  addEventListener(_: string, listener: () => void): void { this.listeners.push(listener); }
+  click(): void { for (const listener of this.listeners) listener(); }
+  append(...nodes: FakeNode[]): void {
+    for (const node of nodes) {
+      const added = node.tag === "#fragment" ? node.childNodes : [node];
+      for (const child of added) child.parent = this;
+      this.childNodes.push(...added);
+    }
+  }
+  before(node: FakeNode): void {
+    node.parent = this.parent;
+    this.parent!.childNodes.splice(this.parent!.childNodes.indexOf(this), 0, node);
+  }
+  all(): FakeNode[] { return this.childNodes.flatMap((child) => [child, ...child.all()]); }
+  querySelectorAll(selector: string): FakeNode[] {
+    return this.all().filter((node) => selector.startsWith(".") ? node.className.split(" ").includes(selector.slice(1))
+      : selector.startsWith("[") ? node.attrs.has(selector.slice(1, -1))
+        : node.tag === selector);
+  }
+  querySelector(selector: string): FakeNode | null { return this.querySelectorAll(selector)[0] ?? null; }
+}
+
+const fakeDoc = {
+  createDocumentFragment: () => new FakeNode("#fragment"),
+  createElement: (tag: string) => new FakeNode(tag),
+  createElementNS: (ns: string, tag: string) => new FakeNode(tag, ns),
+  createTextNode: (text: string) => new FakeNode("#text", "", text),
+} as unknown as Document;
+
+function render(markdown: string): FakeNode {
+  const root = new FakeNode("article");
+  root.append(renderSafeMarkdown(markdown, { doc: fakeDoc }) as unknown as FakeNode);
+  return root;
+}
+
+/** Every block as `kind first-last text`, where the lines are those review notes anchor to. */
+function blocks(markdown: string): string[] {
+  return render(markdown).childNodes.map((node) => {
+    const marked = node.attrs.has("data-src-line-start") ? node : node.querySelector("[data-src-line-start]")!;
+    const kind = node.attrs.has("data-math") ? "math" : node.querySelector(".persea-md-code__label")?.textContent ?? node.tag;
+    const text = node.attrs.get("data-math") ?? (node.querySelector("pre") ?? node).textContent;
+    return `${kind} ${marked.attrs.get("data-src-line-start")}-${marked.attrs.get("data-src-line-end")} ${text}`;
+  });
+}
+
+// --- Display math ------------------------------------------------------------
+
+for (const [markdown, tex] of [
+  ["\\[E = mc^2\\]", "E = mc^2"],
+  ["$$\n\\frac{a}{b}\n$$", "\\frac{a}{b}"],
+  ["   \\[\n   x\n   \\]", "x"],
+  ["\\[\na = b\n\n+ c\n\\]", "a = b\n\n+ c"],
+  ["$$x_1 + y$$.", "x_1 + y."],
+  ["\\[\na \\\\[4pt]\nb\n\\]", "a \\\\[4pt]\nb"],
+] as const) {
+  const lines = markdown.split("\n").length;
+  assertEqual(blocks(markdown), [`math 1-${lines} ${tex}`], `display math: ${markdown}`);
+  assertEqual(render(markdown).textContent, markdown, `the source stays readable: ${markdown}`);
+}
+
+for (const markdown of [
+  "It costs $5 to $10, or $x$ in all.",
+  "Inline \\(x^2\\) is not display math.",
+  "\\[NOT NULL\\]",
+  "$$ is the shell's own pid, unlike $!",
+  "\\[x^2\\] follows from the line above.",
+  "    \\[ x^2 \\]",
+  "\\[ x^2 is never closed",
+  "$$\nx^2\n# A heading\n$$",
+  "\\[ DEFAULT expression |\n\nCONSTRAINT x_1\n\\]",
+  "\\[[docs](https://example.test/a_b)\\]",
+]) {
+  assertEqual(render(markdown).querySelectorAll("[data-math]").length, 0, `not display math: ${markdown}`);
+}
+
+assertEqual(
+  blocks("So we get\n\\[ a^2 \\]\nwhere a is the radius."),
+  ["p 1-1 So we get", "math 2-2 a^2", "p 3-3 where a is the radius."],
+  "a formula splits the paragraph around it",
+);
+assertEqual(
+  blocks("We get $$\nx^2\n$$\nand then $$\ny^2\n$$\nin the end."),
+  ["p 1-7 We get $$ x^2 $$ and then $$ y^2 $$ in the end."],
+  "the closing $$ of math that opens mid-line does not turn the prose after it into math",
+);
+assertEqual(render("As said:\n\n> \\[ a^2 \\]").querySelector("[data-math]")!.dataset.srcLineStart, "3", "a quoted formula keeps its own line");
+
+// --- Drawings ----------------------------------------------------------------
+
+const BOX = "┌──────┐\n│ read │──▶ parse\n└──────┘";
+const PLOT = "  5 ┤      ★\n    │   ●  ↑\n  1 ┤ ●    ▼\n    └━━━━━━━━";
+const COLUMNS = "Mode     Time\n━━━━━━   ━━━━\nfast     1 s";
+
+assertEqual(
+  blocks(`The flow:\n${BOX}\nThen it returns.`),
+  ["p 1-1 The flow:", `Diagram 2-4 ${BOX}`, "p 5-5 Then it returns."],
+  "a box drawing is split from the sentences around it",
+);
+assertEqual(blocks(PLOT), [`Diagram 1-4 ${PLOT}`], "a plot keeps its axis labels and leading spaces");
+assertEqual(blocks(COLUMNS), [`Diagram 1-3 ${COLUMNS}`], "ruled columns stay aligned");
+assertEqual(blocks(`${BOX}\n\n${BOX}`), [`Diagram 1-7 ${BOX}\n\n${BOX}`], "one blank line does not cut a drawing in two");
+assertEqual(blocks("Title\n─────"), ["p 1-2 Title ─────"], "an underline is not a drawing");
+assertEqual(blocks("Use `┌─┐` for the top\nand `└─┘` for the bottom"), ["p 1-2 Use ┌─┐ for the top and └─┘ for the bottom"], "drawn characters in code spans are text");
+assertEqual(
+  render(PLOT).querySelectorAll(".persea-md-cell").map((cell) => cell.textContent),
+  ["★", "●", "↑", "●", "▼"],
+  "symbols a fallback font may draw wider each get one cell",
+);
+assertEqual(
+  render("┌─────┐\n│ ①⟶⬇ 1️⃣⏳ │\n└─────┘").querySelectorAll(".persea-md-cell").map((cell) => cell.textContent),
+  ["①", "⟶", "⬇"],
+  "emoji, which terminals draw two cells wide, are left alone",
+);
+
+// --- Tables ------------------------------------------------------------------
+
+const cells = (markdown: string): string[] => render(markdown).all().filter((n) => n.tag === "th" || n.tag === "td").map((n) => n.textContent);
+
+assertEqual(
+  blocks("Results:\n| a | b |\n|---|---|\n| 1 | 2 |"),
+  ["p 1-1 Results:", "table 2-2 ab12"],
+  "a table may follow a sentence directly",
+);
+assertEqual(cells("| a | b |\n|---|---|\n| `x | y` | p \\| q |"), ["a", "b", "x | y", "p | q"], "pipes in code and escaped pipes stay in their cell");
+assertEqual(cells("a | b | c\n---|---|---\n1 |  | 3"), ["a", "b", "c", "1", "", "3"], "outer pipes are optional and an empty cell is kept");
+assertEqual(blocks("a | b\nis how a shell pipes"), ["p 1-2 a | b is how a shell pipes"], "a pipe without a rule is prose");
+
+// --- Code --------------------------------------------------------------------
+
+assertEqual(
+  blocks("1. Run:\n   ```python\n   def f():\n       return 1\n   ```\n2. Done"),
+  ["ol 1-1 Run:", "Python 2-5 def f():\n    return 1", "ol 6-6 Done"],
+  "a fence in a list loses the list's indent, not its own",
+);
+assertEqual(blocks("```\nplain\n```"), ["Text 1-3 plain"], "an unlabelled fence is named Text");
+assertEqual(blocks("```zig\nx\n```"), ["zig 1-3 x"], "an unknown language keeps its name");
+assertEqual(render("```mermaid\ngraph TD\n```").querySelectorAll("button").length, 0, "Mermaid brings its own frame");
+assertEqual(render("```ts\nconst x = 1;\n```").querySelector(".persea-tok-kw")?.textContent, "const", "code stays highlighted");
+for (const bar of render("```ts\nx\n```").querySelectorAll(".persea-md-code__bar")) {
+  assertEqual(bar.dataset.reviewIgnore, "true", "review notes never quote the code bar");
+}
+
+async function testCopy(): Promise<void> {
+  const copied: string[] = [];
+  let accept = true;
+  Object.defineProperty(globalThis, "navigator", {
+    configurable: true,
+    value: { clipboard: { writeText: async (text: string) => { if (!accept) throw new Error("denied"); copied.push(text); } } },
+  });
+  const code = "if a < b:\n    print(\"★\")";
+  const root = render(`\`\`\`python\n${code}\n\`\`\`\n\n${PLOT}`);
+  const [copyCode, copyPlot] = root.querySelectorAll("button");
+  const status = root.querySelector(".persea-md-code__status")!;
+  copyCode!.click();
+  copyPlot!.click();
+  await until(() => status.textContent === "Copied", "Copy reports success");
+  assertEqual(copied, [code, PLOT], "Copy takes the original text, not the highlighted or padded one");
+  accept = false;
+  copyCode!.click();
+  await until(() => status.textContent === "Copy failed", "Copy reports a refusal");
+}
+
+// --- Formulas ----------------------------------------------------------------
+
+type Reply = { id: number; markup?: string; error?: string };
+type Job = { id: number; tex: string };
+const workerScope = globalThis as unknown as { postMessage: (reply: Reply) => void; onmessage: (event: { data: Job }) => void };
+const replies: Reply[] = [];
+
+/** Runs the code that ships in math-worker.js. */
+function askWorker(job: Job): Reply {
+  replies.length = 0;
+  workerScope.onmessage({ data: job });
+  return replies[0]!;
+}
+
+function draw(tex: string): FakeNode | undefined {
+  const { markup } = askWorker({ id: 1, tex });
+  return markup === undefined ? undefined : buildMathElement(markup, fakeDoc) as unknown as FakeNode | undefined;
+}
+
+function testFormulas(): void {
+  for (const [tex, text] of [
+    ["\\mathbb E[X_{isr}]", "𝔼[Xisr]"],
+    ["\\frac{\\binom{N-x}{m}}{\\binom Nm}", "(N−xm)(Nm)"],
+    ["\\vec{x} + \\hat\\theta", "x→+θˆ"],
+    ["\\overline{X} - \\underline{ab}", "X−ab"],
+    ["f'(x) = \\sum_{i=1}^{n} x_i^2", "f′(x)=∑i=1nxi2"],
+    ["a \\equiv b \\pmod p", "a≡b(modp)"],
+    ["\\boxed{x} \\tag{1}", "x(1)"],
+    ["\\left[\\begin{array}{c|c} a & b \\\\ \\hline c & d \\end{array}\\right]", "[abcd]"],
+    ["50\\% \\text{ of }x", "50% of x"],
+    ["\\mathop{\\mathbb{E}}_{x\\sim p}[f(x)]", "𝔼x∼p[f(x)]"],
+    ["\\mathop{\\mathrm{argmin}}_x f", "argminxf"],
+    ["\\begin{align} a &= b \\\\ c &= d \\end{align}", "a=bc=d"],
+  ] as const) {
+    const math = draw(tex);
+    assertEqual(math?.textContent.replace(/[\u2061\u00a0 ]/g, ""), text.replace(/ /g, ""), `drawn: ${tex}`);
+    for (const node of [math!, ...math!.all()]) {
+      if (node.tag === "#text") continue;
+      assertEqual([node.namespaceURI, node.attrs.has("style"), node.attrs.has("id")], [MATHML_NS, false, false], `${tex}: <${node.tag}>`);
+    }
+  }
+  const rows = (tex: string): number | undefined => draw(tex)?.querySelectorAll("mtr").length;
+  assertEqual(rows("x = 1 \\\\ y = 2"), 2, "a bare line break still separates two lines");
+  assertEqual(rows("\\begin{aligned} a &= b \\\\ c \\end{aligned}"), 2, "a row with fewer cells is drawn");
+  assertEqual(draw("a = b\n\n+ c")?.textContent, "a=b+c", "blank lines are only air");
+  assertEqual(
+    draw("\\vec{x} + \\hat{x}")!.querySelectorAll("mover").map(({ childNodes: [, accent] }) => [accent!.attrs.get("lspace"), accent!.attrs.get("rspace")]),
+    [["0em", "0em"], ["0em", "0em"]],
+    "an accent brings no operator spacing",
+  );
+
+  // Drawing part of these, or drawing them wrong, would misquote the author.
+  for (const tex of [
+    "\\pmb{x} + y",
+    "\\href{javascript:alert(1)}{x}",
+    "\\url{https://example.test}",
+    "\\includegraphics{https://example.test/x.png}",
+    "\\class{persea-md-code}{x}",
+    "\\style{position:fixed}{x}",
+    "\\cancel{x}",
+    "\\color{red} x",
+    "5% of x",
+    "\\def\\a{x}\\a",
+    "\\newcommand{\\a}{x}\\a",
+    "\\notacommand",
+    "\\frac{a}",
+    // Too long, too many macros, too much markup.
+    `${"x+".repeat(4_100)}x`,
+    "\\implies ".repeat(600),
+    `\\begin{matrix}${"&".repeat(4_000)}\\end{matrix}`,
+  ]) {
+    assertEqual(draw(tex) === undefined, true, `kept as source: ${tex.slice(0, 40)}`);
+  }
+}
+
+/** The worker is same-origin code, but its output is still not trusted. */
+function testAdapter(): void {
+  const math = (inner: string): string => `<math>${inner}</math>`;
+  const build = (markup: string, nodes?: number): FakeNode | undefined =>
+    buildMathElement(markup, fakeDoc, nodes === undefined ? undefined : { nodes }) as unknown as FakeNode | undefined;
+
+  assertEqual(build(math('<mi id="app" class="tml-prime">x</mi>'))?.childNodes[0]!.attrs.size, 1, "a plain formula is drawn, without its id");
+  for (const markup of [
+    "",
+    "x",
+    "<p>x</p>",
+    "<mi>x</mi>",
+    `${math("<mi>x</mi>")}<script>alert(1)</script>`,
+    math("<mi>x</mi>") + math("<mi>y</mi>"),
+    math("<script>alert(1)</script>"),
+    math("<mtext><img src=x onerror=alert(1)></mtext>"),
+    math("<mi onclick=alert(1)>x</mi>"),
+    math('<mrow href="javascript:alert(1)"><mi>x</mi></mrow>'),
+    math('<mi xlink:href="javascript:alert(1)">x</mi>'),
+    math('<annotation-xml encoding="text/html"><p>x</p></annotation-xml>'),
+    math("<maction><mi>x</mi></maction>"),
+    math("<semantics><mi>x</mi></semantics>"),
+    math("<mtext><mrow><mi>x</mi></mrow></mtext>"),
+    math('<mi style="background:url(//example.test)">x</mi>'),
+    math('<mi class="persea-md-code__copy">x</mi>'),
+    math('<mspace width="9999em"></mspace>'),
+    math("<mrow>text</mrow>"),
+    math("<mi>x</mi><!-- y -->"),
+    math("<mi>x</mi><mo></mo><mi>y</mi>"),
+    math(`${"<mrow>".repeat(70)}<mi>x</mi>${"</mrow>".repeat(70)}`),
+    "<svg><mi>x</mi></svg>",
+  ]) {
+    assertEqual(build(markup) === undefined, true, `refused: ${markup.slice(0, 60)}`);
+  }
+  assertEqual(build(math("<mi>x</mi>".repeat(8)), 9) !== undefined, true, "within the node budget");
+  assertEqual(build(math("<mi>x</mi>".repeat(9)), 9) === undefined, true, "over the node budget");
+
+  const page = "https://terminal.example/file?path=a";
+  assertEqual(resolveMathWorkerURL("/math-worker.js?v=1", page), "/math-worker.js?v=1", "the versioned worker");
+  for (const hint of ["https://evil.example/math-worker.js", "/syntax-worker.js", "", null]) {
+    assertEqual(resolveMathWorkerURL(hint, page) === undefined, true, `not the math worker: ${hint}`);
+  }
+}
+
+// --- Worker client -----------------------------------------------------------
+
+async function until(condition: () => boolean, what: string): Promise<void> {
+  for (const end = Date.now() + 3_000; !condition();) {
+    if (Date.now() > end) throw new Error(`timed out: ${what}`);
+    await new Promise((resolve) => setTimeout(resolve, 2));
+  }
+}
+
+class FakeWorker {
+  onmessage: ((event: { data: Reply }) => void) | null = null;
+  onerror: (() => void) | null = null;
+  terminated = false;
+  readonly jobs: string[] = [];
+  private readonly held: Job[] = [];
+
+  constructor(private readonly behaviour: Readonly<{ boots?: boolean; answers?: (tex: string) => boolean }>) {
+    if (behaviour.boots !== false) setTimeout(() => this.onmessage?.({ data: { id: 0 } }), 0);
+  }
+  postMessage(job: Job): void {
+    this.jobs.push(job.tex);
+    if (this.behaviour.answers?.(job.tex) === false) this.held.push(job);
+    else setTimeout(() => this.onmessage?.({ data: askWorker(job) }), 0);
+  }
+  answerHeld(): void {
+    for (const job of this.held.splice(0)) this.onmessage?.({ data: askWorker(job) });
+  }
+  terminate(): void { this.terminated = true; }
+}
+
+type Behaviour = ConstructorParameters<typeof FakeWorker>[0];
+
+function makeClient(behaviour: Behaviour = {}, limits: Readonly<{ idleShutdownMs?: number; bootTimeoutMs?: number }> = {}) {
+  const workers: FakeWorker[] = [];
+  const client = new MathPreviewClient({} as Window, {
+    bootTimeoutMs: 40,
+    jobTimeoutMs: 40,
+    ...limits,
+    workerFactory: () => {
+      workers.push(new FakeWorker(behaviour));
+      return workers.at(-1) as unknown as Worker;
+    },
+  });
+  /** Resolves with each formula's state once the render has settled. */
+  const enhance = async (root: FakeNode, signal?: AbortSignal): Promise<{ states: (string | undefined)[]; calls: number }> => {
+    let calls = 0;
+    const found = root.querySelectorAll("[data-math]");
+    client.enhanceContainer(root as unknown as HTMLElement, { onEnhanced: () => { calls += 1; }, ...(signal ? { signal } : {}) });
+    await until(() => found.every((block) => block.dataset.mathState), "every formula settles");
+    return { states: found.map((block) => block.dataset.mathState), calls };
+  };
+  return { client, workers, enhance };
+}
+
+const settle = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 60));
+
+async function testClient(): Promise<void> {
+  {
+    const { client, workers, enhance } = makeClient();
+    await enhance(render("No math, only `$$` and \\(x\\).\n\n```mermaid\ngraph TD\n```"));
+    assertEqual(workers.length, 0, "a page without display math never starts the worker");
+
+    const root = render("\\[ x^2 \\]\n\n\\[ \\pmb{y} = 1 \\]\n\n\\[ x^2 \\]");
+    const sources = root.querySelectorAll(".persea-md-math__source");
+    const texts = sources.map((source) => source.childNodes[0]!.childNodes[0]!);
+    const { states, calls } = await enhance(root);
+    assertEqual(states, ["rendered", "source", "rendered"], "what cannot be drawn stays source");
+    assertEqual(workers[0]!.jobs, ["x^2", "\\pmb{y} = 1"], "a repeated formula is worked out once");
+    assertEqual(calls, 1, "the page is told once, after all formulas");
+    assertEqual(sources.map((source) => source.hidden), [true, false, true], "only a drawn formula hides its source");
+    // Review notes hold ranges on these text nodes and count on their lines.
+    assertEqual(root.querySelectorAll(".persea-md-math__source").map((s, i) => s.childNodes[0]!.childNodes[0] === texts[i]), [true, true, true], "the source text nodes survive");
+    assertEqual(root.childNodes.map((block) => block.dataset.srcLineStart), ["1", "3", "5"], "source lines survive");
+    assertEqual(root.childNodes.map((block) => block.dataset.reviewAtomic), ["true", undefined, "true"], "a drawn formula is quoted whole");
+    for (const stage of root.querySelectorAll(".persea-md-math__stage")) {
+      assertEqual(stage.dataset.reviewIgnore, "true", "the drawing itself is not document text");
+    }
+    client.dispose();
+    assertEqual(workers.map((worker) => worker.terminated), [true], "dispose stops the worker");
+    client.enhanceContainer(render("\\[ x^2 \\]") as unknown as HTMLElement);
+    await settle();
+    assertEqual(workers.length, 1, "a disposed client starts nothing");
+  }
+  {
+    const { workers, enhance } = makeClient();
+    const { states } = await enhance(render(Array.from({ length: 66 }, (_, i) => `\\[ x_{${i}} \\]`).join("\n\n")));
+    assertEqual([states.filter((s) => s === "rendered").length, workers[0]!.jobs.length], [64, 64], "one render draws at most 64 formulas");
+  }
+  {
+    const { workers, enhance } = makeClient({ answers: (tex) => !tex.startsWith("s") });
+    const { states } = await enhance(render("\\[ s^1 \\]\n\n\\[ x^1 \\]\n\n\\[ s^2 \\]\n\n\\[ x^2 \\]"));
+    assertEqual(states, ["source", "rendered", "source", "source"], "a formula that hangs costs only itself; a second one ends the render");
+    assertEqual(workers.map((worker) => worker.terminated), [true, true], "a hung worker is replaced");
+    const again = await enhance(render("\\[ x^3 \\]"));
+    assertEqual(again.states, ["rendered"], "the next render starts afresh");
+  }
+  {
+    const { workers, enhance } = makeClient({ boots: false });
+    const { states, calls } = await enhance(render("\\[ x^2 \\]\n\n\\[ y^2 \\]"));
+    assertEqual([states, calls, workers.map((w) => w.terminated)], [["source", "source"], 0, [true]], "a worker that never loads leaves the source");
+  }
+  {
+    const { workers, enhance } = makeClient({ boots: false }, { bootTimeoutMs: 60_000 });
+    const pending = enhance(render("\\[ x^2 \\]"));
+    await until(() => workers.length === 1, "the worker starts");
+    workers[0]!.onerror!();
+    assertEqual((await pending).states, ["source"], "a worker that fails to load leaves the source at once");
+  }
+  for (const cancel of ["cleanup", "abort", "newer render"] as const) {
+    const { client, workers } = makeClient({ answers: () => false });
+    const root = render("\\[ x^2 \\]");
+    const abort = new AbortController();
+    let calls = 0;
+    client.enhanceContainer(root as unknown as HTMLElement, { signal: abort.signal, onEnhanced: () => { calls += 1; } });
+    await until(() => workers[0]?.jobs.length === 1, "the formula is on its way");
+    if (cancel === "cleanup") client.cleanupContainer(root as unknown as HTMLElement);
+    else if (cancel === "abort") abort.abort();
+    else {
+      root.childNodes = [];
+      client.enhanceContainer(root as unknown as HTMLElement);
+    }
+    workers[0]!.answerHeld();
+    await settle();
+    assertEqual([calls, root.querySelectorAll("math").length], [0, 0], `${cancel} drops an answer that comes too late`);
+    client.dispose();
+  }
+  {
+    const { workers, enhance } = makeClient({}, { idleShutdownMs: 20 });
+    await enhance(render("\\[ x^2 \\]"));
+    assertEqual(workers[0]!.terminated, false, "the worker stays warm for a moment");
+    await until(() => workers[0]!.terminated, "an idle worker stops");
+    assertEqual((await enhance(render("\\[ x^2 \\]"))).states, ["rendered"], "and comes back when needed");
+    assertEqual(workers.length, 2, "as a new worker");
+  }
+  {
+    const win = {} as Window;
+    const files = acquireMathPreviewClient(win);
+    const notes = acquireMathPreviewClient(win);
+    assertEqual(files.client === notes.client, true, "Files and Notes share one client");
+    files.release();
+    files.release();
+    assertEqual(acquireMathPreviewClient(win).client === notes.client, true, "releasing one keeps the other's");
+  }
+}
+
+async function main(): Promise<void> {
+  workerScope.postMessage = (reply) => { replies.push(reply); };
+  await import("../src/math_worker");
+  assertEqual(replies, [{ id: 0 }], "the worker says when it is ready");
+  await testCopy();
+  testFormulas();
+  testAdapter();
+  await testClient();
+  console.log("MARKDOWN_MATH_UNIT_PASS");
+  // The clients' idle timers would keep Node waiting for a minute.
+  process.exit(0);
+}
+
+void main();
