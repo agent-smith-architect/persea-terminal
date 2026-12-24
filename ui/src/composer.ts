@@ -46,6 +46,7 @@ import type { InputDelivery } from "./input_results";
 import { bindKeyboardPreservingActivation } from "./keyboard_preserving_button";
 import { DEFAULT_COMPOSER_FONT_SIZE } from "./operator_preferences";
 import type { ComposerDensity, ComposerMode, ComposerPanelSize, PreferencesV1 } from "./preferences";
+import { rememberStagedFileName, subscribeStagedTextEdits, type StagedTextEdit } from "./staged_files";
 import { bindGenerationFencedClickActivation, bindTapActivation } from "./tap_activation";
 import { copyTextDeviceLocal } from "./terminal_links_ui";
 import {
@@ -131,6 +132,25 @@ export type ComposerOptions = Readonly<{
   // promise resolves with the staged file's server-chosen absolute path and
   // rejects with an ImageStagingError carrying a closed refusal kind.
   stageImage?(file: File, signal: AbortSignal): Promise<ComposerStagedImage>;
+  // Opens a staged attachment in the host's file preview. While canPreview()
+  // is false (no file browser for this realm) chips are plain labels, never
+  // buttons that would do nothing.
+  attachmentPreview?: Readonly<{
+    canPreview(): boolean;
+    open(path: string, event: MouseEvent): void;
+  }>;
+}>;
+
+// A mounted chip. It is rebuilt only when `signature` changes, so a control
+// the operator has focused or is pressing survives unrelated renders.
+type ChipView = Readonly<{
+  signature: string;
+  element: HTMLLIElement;
+  size: HTMLSpanElement;
+  open?: HTMLButtonElement;
+  retry?: HTMLButtonElement;
+  remove: HTMLButtonElement;
+  cleanups: ReadonlyArray<() => void>;
 }>;
 
 type StoredDraft = Readonly<{
@@ -190,6 +210,12 @@ const SMART_PUNCTUATION_GLOBAL = /[\u2014\u2013\u201c\u201d\u2018\u2019]/g;
 
 let composerSerial = 0;
 let attachmentSerial = 0;
+
+function labelControl(button: HTMLButtonElement, label: string): void {
+  if (button.title === label) return;
+  button.setAttribute("aria-label", label);
+  button.title = label;
+}
 
 /**
  * Serializes a draft into one pasteable string. Normalization precedes
@@ -351,9 +377,10 @@ export class Composer {
   private insetPublicationCount = 0;
   private readonly focusScrollListeners = new Set<(event: ComposerFocusScrollEvent) => void>();
   private readonly activationCleanups: Array<() => void> = [];
-  private readonly renderedActivationCleanups: Array<() => void> = [];
+  private readonly chips = new Map<string, ChipView>();
   private readonly historyActivationCleanups: Array<() => void> = [];
   private readonly unsubscribeHistory: () => void;
+  private readonly unsubscribeEdits: () => void;
   private fontSize: number;
 
   constructor(private readonly options: ComposerOptions) {
@@ -681,6 +708,7 @@ export class Composer {
     this.render();
 
     this.unsubscribeHistory = subscribeComposerHistory(this.onHistoryStoreChange);
+    this.unsubscribeEdits = subscribeStagedTextEdits((edit) => this.applyAttachmentEdit(edit));
     window.addEventListener("storage", this.onWindowStorage);
     document.addEventListener("visibilitychange", this.onVisibilityChange);
     window.addEventListener("blur", this.endTextareaGestures);
@@ -930,6 +958,11 @@ export class Composer {
     return true;
   }
 
+  /** Re-reads whether staged attachments can be previewed. */
+  refreshAttachmentPreview(): void {
+    if (!this.destroyed) this.renderAttachments();
+  }
+
   refreshAvailability(): void {
     if (this.destroyed) return;
     if (this.hasInsertableContent() && !this.options.availability().canInject && this.contentState !== "guard") {
@@ -1086,6 +1119,7 @@ export class Composer {
     if (this.typographyRestoreFrame !== undefined) window.cancelAnimationFrame(this.typographyRestoreFrame);
     this.resizeObserver?.disconnect();
     this.unsubscribeHistory();
+    this.unsubscribeEdits();
     window.removeEventListener("storage", this.onWindowStorage);
     document.removeEventListener("visibilitychange", this.onVisibilityChange);
     window.removeEventListener("blur", this.endTextareaGestures);
@@ -1116,7 +1150,7 @@ export class Composer {
     window.removeEventListener("blur", this.releaseShiftHint);
     this.fileInput?.removeEventListener("change", this.onFileInputChange);
     for (const cleanup of this.historyActivationCleanups.splice(0)) cleanup();
-    for (const cleanup of this.renderedActivationCleanups.splice(0)) cleanup();
+    for (const id of [...this.chips.keys()]) this.dropChip(id);
     for (const cleanup of this.activationCleanups.splice(0)) cleanup();
     this.grip.removeEventListener("pointerdown", this.onGripPointerDown);
     this.grip.removeEventListener("pointermove", this.onGripPointerMove);
@@ -1540,28 +1574,57 @@ export class Composer {
   // publication mechanism exists here.
   private renderAttachments(): void {
     if (!this.chipStrip) return;
-    // Chip controls are replaced on every render. Retire their event-state
-    // fences before dropping the nodes so repeated upload progress renders
-    // cannot retain stale control provenance or listener closures.
-    for (const cleanup of this.renderedActivationCleanups.splice(0)) cleanup();
     if (this.attachButton) {
       const full = this.attachments.length >= MAX_COMPOSER_ATTACHMENTS;
       this.attachButton.disabled = full;
       this.attachButton.title = full ? ATTACHMENT_LIMIT_REASON : "Attach files";
       this.attachButton.setAttribute("aria-label", full ? ATTACHMENT_LIMIT_REASON : "Attach files");
     }
-    if (this.attachments.length === 0) {
-      delete this.panel.dataset.attachments;
-      this.chipStrip.hidden = true;
-      this.chipStrip.replaceChildren();
-      return;
-    }
-    this.panel.dataset.attachments = "present";
-    this.chipStrip.hidden = false;
-    this.chipStrip.replaceChildren(...this.attachments.map((attachment, index) => this.renderChip(attachment, index)));
+    const present = new Set(this.attachments.map((attachment) => attachment.localId));
+    for (const id of [...this.chips.keys()]) if (!present.has(id)) this.dropChip(id);
+    if (this.attachments.length === 0) delete this.panel.dataset.attachments;
+    else this.panel.dataset.attachments = "present";
+    this.chipStrip.hidden = this.attachments.length === 0;
+    this.attachments.forEach((attachment, index) => {
+      const signature = this.chipSignature(attachment);
+      let chip = this.chips.get(attachment.localId);
+      if (chip?.signature !== signature) {
+        const previous = chip;
+        chip = this.buildChip(attachment, signature);
+        if (previous) previous.element.replaceWith(chip.element);
+        else this.chipStrip!.append(chip.element);
+        this.dropChip(attachment.localId);
+        this.chips.set(attachment.localId, chip);
+      }
+      this.syncChip(chip, attachment, index);
+    });
   }
 
-  private renderChip(attachment: ComposerAttachment, index: number): HTMLLIElement {
+  private chipSignature(attachment: ComposerAttachment): string {
+    return JSON.stringify([attachment.status, attachment.error, attachment.file !== undefined, this.previewPath(attachment)]);
+  }
+
+  // Retires a chip's event-state fences with its node, so repeated upload
+  // renders cannot retain stale control provenance or listener closures.
+  private dropChip(localId: string): void {
+    const chip = this.chips.get(localId);
+    if (!chip) return;
+    this.chips.delete(localId);
+    for (const cleanup of chip.cleanups) cleanup();
+    chip.element.remove();
+  }
+
+  private previewPath(attachment: ComposerAttachment): string | undefined {
+    return attachment.status === "staged" && this.options.attachmentPreview?.canPreview()
+      ? attachment.path
+      : undefined;
+  }
+
+  private buildChip(attachment: ComposerAttachment, signature: string): ChipView {
+    const cleanups: Array<() => void> = [];
+    const bind = (button: HTMLButtonElement, activate: (event: MouseEvent) => void): void => {
+      cleanups.push(bindGenerationFencedClickActivation(button, activate, () => !this.destroyed, this.options.interactionGeneration));
+    };
     const chip = document.createElement("li");
     chip.className = "attachment-page__composer-chip";
     chip.dataset.status = attachment.status;
@@ -1572,14 +1635,28 @@ export class Composer {
     label.title = attachment.label;
     const size = document.createElement("span");
     size.className = "attachment-page__composer-chip-size";
-    size.textContent = attachmentSizeLabel(attachment.bytes);
-    chip.append(label, size);
+    const previewPath = this.previewPath(attachment);
+    let open: HTMLButtonElement | undefined;
+    if (previewPath === undefined) {
+      chip.append(label, size);
+    } else {
+      open = document.createElement("button");
+      open.type = "button";
+      open.className = "attachment-page__composer-chip-open";
+      open.append(label, size);
+      // Reading an attachment is an aside: a press leaves focus and selection
+      // in the draft.
+      open.addEventListener("mousedown", (event) => event.preventDefault());
+      bind(open, (event) => this.options.attachmentPreview?.open(previewPath, event));
+      chip.append(open);
+    }
     if (attachment.status === "uploading") {
       const busy = document.createElement("span");
       busy.className = "attachment-page__composer-chip-busy";
       busy.textContent = "\u27f3";
       chip.append(busy);
     }
+    let retry: HTMLButtonElement | undefined;
     if (attachment.status === "failed") {
       const note = document.createElement("span");
       note.className = "attachment-page__composer-chip-note";
@@ -1587,24 +1664,55 @@ export class Composer {
       note.title = note.textContent;
       chip.append(note);
       if (attachment.file) {
-        const retry = this.chipButton("Retry", `Retry file ${index + 1} of ${this.attachments.length}`);
-        this.renderedActivationCleanups.push(bindGenerationFencedClickActivation(retry, () => this.retryAttachment(attachment), () => !this.destroyed, this.options.interactionGeneration));
+        retry = this.chipButton("Retry");
+        bind(retry, () => this.retryAttachment(attachment));
         chip.append(retry);
       }
     }
-    const remove = this.chipButton("\u00d7", `Remove file ${index + 1} of ${this.attachments.length}`);
-    this.renderedActivationCleanups.push(bindGenerationFencedClickActivation(remove, () => this.removeAttachment(attachment), () => !this.destroyed, this.options.interactionGeneration));
+    const remove = this.chipButton("\u00d7");
+    bind(remove, () => this.removeAttachment(attachment));
     chip.append(remove);
-    return chip;
+    return Object.freeze({
+      signature,
+      element: chip,
+      size,
+      ...(open ? { open } : {}),
+      ...(retry ? { retry } : {}),
+      remove,
+      cleanups,
+    });
   }
 
-  private chipButton(text: string, label: string): HTMLButtonElement {
+  // The parts that change without replacing a control: the size after an
+  // edit, and the position in names like "Remove file 2 of 3".
+  private syncChip(chip: ChipView, attachment: ComposerAttachment, index: number): void {
+    const size = attachmentSizeLabel(attachment.bytes);
+    if (chip.size.textContent !== size) chip.size.textContent = size;
+    const position = `file ${index + 1} of ${this.attachments.length}`;
+    if (chip.open) labelControl(chip.open, `Preview ${attachment.label}, ${size}`);
+    if (chip.retry) labelControl(chip.retry, `Retry ${position}`);
+    labelControl(chip.remove, `Remove ${position}`);
+  }
+
+  // An edit saved from the file preview. The path in the draft stays right,
+  // and Retry after expiry must upload the edited text, never the text the
+  // operator changed.
+  private applyAttachmentEdit(edit: StagedTextEdit): void {
+    const attachment = this.attachments.find((candidate) => candidate.status === "staged" && candidate.path === edit.path);
+    if (this.destroyed || !attachment) return;
+    this.attachmentBytesTotal += edit.content.byteLength - attachment.bytes;
+    attachment.bytes = edit.content.byteLength;
+    attachment.file = new File([edit.content as BlobPart], attachment.file?.name ?? attachment.label, {
+      type: attachment.file?.type ?? "text/plain",
+    });
+    this.renderAttachments();
+  }
+
+  private chipButton(text: string): HTMLButtonElement {
     const button = document.createElement("button");
     button.type = "button";
     button.className = "attachment-page__composer-chip-button";
     button.textContent = text;
-    button.setAttribute("aria-label", label);
-    button.title = label;
     return button;
   }
 
@@ -1686,6 +1794,7 @@ export class Composer {
       attachment.serverId = staged.id;
       attachment.expiresAt = staged.expiresAt;
       attachment.abort = undefined;
+      rememberStagedFileName(staged.path, attachment.label);
       this.render();
     }).catch((error: unknown) => {
       if (this.destroyed || controller.signal.aborted || !this.attachments.includes(attachment)) return;

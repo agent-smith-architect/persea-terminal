@@ -33,6 +33,11 @@ const (
 	ControlFileDetectResult = "file_detect_result"
 	ControlFileError        = "file_error"
 
+	// ControlStagedTextPut replaces the text of one staged attachment. It is
+	// followed by exactly one FrameFile and answered by file_staged or
+	// file_error. It can name nothing outside the staging directory.
+	ControlStagedTextPut = "staged_text_put"
+
 	FileErrorDisabled         = "disabled"
 	FileErrorOutsideRoots     = "outside_roots"
 	FileErrorNotFound         = "not_found"
@@ -42,6 +47,10 @@ const (
 	FileErrorTooLarge         = "too_large"
 	FileErrorInvalidPath      = "invalid_path"
 	FileErrorIO               = "io"
+	// Staged text edits only.
+	FileErrorConflict = "conflict"
+	FileErrorNotText  = "not_text"
+	FileErrorCapacity = "capacity"
 
 	ImageRefusalImagesDisabled  = "images_disabled"
 	ImageRefusalTooLarge        = "too_large"
@@ -76,6 +85,10 @@ const (
 	EphemeralDefaultCols = 120
 	EphemeralDefaultRows = 36
 )
+
+// StagedTextMaxBytes bounds one edit of a staged text attachment, before and
+// after. It is a size a browser text field still handles comfortably.
+const StagedTextMaxBytes = 2 << 20
 
 // BrokerCapabilityCreateSize advertises that a broker accepts optional bounded
 // birth-only cols/rows on ordinary "create" requests.
@@ -323,6 +336,15 @@ type FileStatInfo struct {
 	IsBinary         bool   `json:"is_binary,omitempty"`
 	MaxInlineBytes   int64  `json:"max_inline_bytes,omitempty"`
 	MaxDownloadBytes int64  `json:"max_download_bytes,omitempty"`
+	// Staged is set only for an attachment in the realm's staging directory.
+	Staged *StagedFileInfo `json:"staged,omitempty"`
+}
+
+// StagedFileInfo describes a temporary attachment. EditMaxBytes is zero for
+// one that can never be edited, such as an image.
+type StagedFileInfo struct {
+	ExpiresAt    string `json:"expires_at"`
+	EditMaxBytes int64  `json:"edit_max_bytes,omitempty"`
 }
 
 type FileListEntry struct {
@@ -636,6 +658,11 @@ func DecodeClientControl(payload []byte) (Control, error) {
 		allowed["file_path"], allowed["offset"], allowed["limit"], allowed["download"] = true, true, true, true
 		if c.FilePath == "" || len(c.FilePath) > 4096 || c.Offset < 0 || c.Limit < 0 {
 			return Control{}, fmt.Errorf("invalid file_read")
+		}
+	case ControlStagedTextPut:
+		allowed["file_path"], allowed["expected_sha"], allowed["bytes"] = true, true, true
+		if c.FilePath == "" || len(c.FilePath) > 4096 || !ValidNoteSHA256(c.ExpectedSHA) || c.Bytes < 0 || c.Bytes > StagedTextMaxBytes {
+			return Control{}, fmt.Errorf("invalid staged_text_put")
 		}
 	case ControlReviewList:
 		allowed["file_path"], allowed["mode"] = true, true

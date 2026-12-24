@@ -54,6 +54,10 @@ import {
   SyntaxWorkerClient,
   type WorkerLineSpan,
 } from "./syntax_worker_client";
+import { formatStagedAttachmentTTL } from "./composer_attachments";
+import { browserClockExpiry, isStagedAttachmentPath } from "./image_staging_client";
+import { stagedFileName } from "./staged_files";
+import { decodeEditableText, StagedTextEditor, type EditableText } from "./staged_text_editor";
 import { copyTextDeviceLocal } from "./terminal_links_ui";
 import { chevronIcon, fileDocIcon, workspaceFolderIcon } from "./workspace_icons";
 import "./file_browser.css";
@@ -85,6 +89,12 @@ export type FileStat = Readonly<{
   is_binary?: boolean;
   max_inline_bytes?: number;
   max_download_bytes?: number;
+  /** Set for an attachment staged by the composer, which is no root's file. */
+  staged?: Readonly<{
+    expires_at: string;
+    /** Largest text that may be edited; absent when the file is never editable. */
+    edit_max_bytes?: number;
+  }>;
 }>;
 
 export type FileListEntry = Readonly<{
@@ -590,6 +600,9 @@ export class FileBrowserView {
   private readonly pathForm: HTMLFormElement;
   private readonly pathInput: HTMLInputElement;
   private readonly langBadge: HTMLSpanElement;
+  private readonly stagedBadge: HTMLSpanElement;
+  private readonly editBtn: HTMLButtonElement;
+  private readonly textEditor: StagedTextEditor;
   private readonly viewToggleBtn: HTMLButtonElement;
   private readonly findBtn: HTMLButtonElement;
   private readonly addNoteBtn: HTMLButtonElement;
@@ -650,6 +663,8 @@ export class FileBrowserView {
   private activeTextTruncated = false;
   private activeTruncationBanner = "";
   private lineNoticeBannerActive = false;
+  private activeStaged?: FileStat["staged"];
+  private activeEditable?: EditableText;
   private activeFileKind: "none" | "dir" | "text" | "markdown" | "csv" | "tsv" | "json" | "image" | "pdf" | "binary" = "none";
   private activeFileName = "";
   private activeHighlightLang?: string;
@@ -898,6 +913,30 @@ export class FileBrowserView {
     const langBadge = el("span", "persea-fb__lang-badge", undefined, this.doc);
     langBadge.hidden = true;
 
+    const stagedBadge = el("span", "persea-fb__staged-badge", undefined, this.doc);
+    stagedBadge.hidden = true;
+    stagedBadge.title = "Attached files are temporary. Ask for a copy elsewhere to keep one.";
+
+    const editBtn = el("button", "persea-fb__btn persea-fb__edit-btn", "Edit", this.doc);
+    editBtn.type = "button";
+    editBtn.hidden = true;
+    editBtn.addEventListener("click", () => this.beginTextEdit());
+
+    const textEditor = new StagedTextEditor({
+      win: this.win,
+      ...(options.fetch ? { fetch: options.fetch } : {}),
+      formatSize: formatByteSize,
+      announce: (message) => this.announceStatus(message),
+      notify: (message) => this.notify(message),
+      hostHasFocus: () => rootEl.contains(this.doc.activeElement),
+      focusHost: () => this.body.focus({ preventScroll: true }),
+      onFinish: () => {
+        delete rootEl.dataset.editing;
+        this.body.hidden = false;
+      },
+      reload: (file) => { void this.open({ realm: file.realm, path: file.path }, { historyMode: "none" }); },
+    });
+
     const viewToggleBtn = el("button", "persea-fb__btn persea-fb__view-toggle", "Raw", this.doc);
     viewToggleBtn.type = "button";
     viewToggleBtn.hidden = true;
@@ -982,7 +1021,7 @@ export class FileBrowserView {
     downloadLink.hidden = true;
     downloadLink.setAttribute("download", "");
 
-    fileActions.append(langBadge, viewToggleBtn, findBtn, addNoteBtn, notesToggleBtn, copyPathBtn, copyContentBtn, downloadLink);
+    fileActions.append(textEditor.actions, langBadge, stagedBadge, editBtn, viewToggleBtn, findBtn, addNoteBtn, notesToggleBtn, copyPathBtn, copyContentBtn, downloadLink);
     subBar.append(pathZone, fileActions);
 
     // In-file Find bar (hidden until activated)
@@ -1358,12 +1397,16 @@ export class FileBrowserView {
     reviewScroll.append(reviewImportBar, reviewFilterBar, reviewList, reviewFooter);
     reviewTray.append(reviewHead, reviewScroll);
 
-    rootEl.append(topBar, subBar, findBar, statusBanner, body, mobileSelBar, reviewTray, reviewSheet, toastEl, srStatusEl);
+    rootEl.append(topBar, subBar, findBar, statusBanner, textEditor.element, body, mobileSelBar, reviewTray, reviewSheet, toastEl, srStatusEl);
 
     // Keyboard shortcuts: standalone `/file` binds at document scope so Ctrl/Cmd+F
     // works right after load even when focus is on body; drawer stays rootEl-scoped
     // so terminal shortcuts beside the drawer are never hijacked.
     const onShortcutKeyDown = (event: KeyboardEvent) => {
+      if (this.textEditor.file) {
+        this.handleEditorKeyDown(event);
+        return;
+      }
       if (event.altKey && event.shiftKey && !event.ctrlKey && !event.metaKey && (event.code === "KeyN" || event.key.toLowerCase() === "n")) {
         if (!this.addNoteBtn.hidden) {
           event.preventDefault();
@@ -1536,6 +1579,9 @@ export class FileBrowserView {
     this.pathForm = pathForm;
     this.pathInput = pathInput;
     this.langBadge = langBadge;
+    this.stagedBadge = stagedBadge;
+    this.editBtn = editBtn;
+    this.textEditor = textEditor;
     this.viewToggleBtn = viewToggleBtn;
     this.findBtn = findBtn;
     this.addNoteBtn = addNoteBtn;
@@ -1616,8 +1662,32 @@ export class FileBrowserView {
     });
   }
 
+  /**
+   * Asks to leave the current file. True when no typed text is at stake;
+   * otherwise the operator is asked and `proceed` runs once they saved or
+   * discarded.
+   */
+  guardLeave(proceed: () => void): boolean {
+    return this.textEditor.requestClose(proceed);
+  }
+
+  /** Moves keyboard focus to the file: its editor if open, else its preview. */
+  focusContent(): void {
+    if (this.textEditor.file) this.textEditor.focus();
+    else this.body.focus({ preventScroll: true });
+  }
+
   async open(target: FileLocation, navOpts?: OpenNavOptions): Promise<void> {
     if (this.disposed) return;
+    const editing = this.textEditor.file;
+    if (editing) {
+      // The file being edited is already on screen, with what was typed.
+      if (target.path?.trim() === editing.path && target.realm === editing.realm) return;
+      if (!this.guardLeave(() => { void this.open(target, navOpts); })) {
+        if (this.realmSelect) this.realmSelect.value = this.activeRealm;
+        return;
+      }
+    }
     // Save outgoing realm's tree scroll offset ONCE against the actual rendered realm.
     if (!this.treePanel.hidden && this.treeRenderedRealm) {
       this.getTreeState(this.treeRenderedRealm).scrollTop = this.body.scrollTop;
@@ -1649,6 +1719,8 @@ export class FileBrowserView {
     this.activeTextTruncated = false;
     this.activeTruncationBanner = "";
     this.lineNoticeBannerActive = false;
+    this.activeStaged = undefined;
+    this.activeEditable = undefined;
     this.activeFileKind = "none";
     this.activeFileName = "";
     this.activeHighlightLang = undefined;
@@ -1708,13 +1780,24 @@ export class FileBrowserView {
         await this.renderErrorWithRoots(realm, errInfo.code, errInfo.error, seq, controller.signal);
         return;
       }
-      const stat = (await statResp.json()) as FileStat;
+      const reported = (await statResp.json()) as FileStat;
       if (this.isStale(seq) || controller.signal.aborted) return;
+      // An attachment goes by the name it was attached under, if this tab
+      // knows it; the server only has "file-<id>.txt".
+      const stat = reported.staged
+        ? { ...reported, name: stagedFileName(reported.path) ?? reported.name }
+        : reported;
+      this.activeStaged = stat.staged;
       this.activePath = stat.path;
       this.activeParentPath = computeParentWithinRoot(stat.root_path, stat.path);
       this.replaceCurrentHistoryEntry(this.currentLocation);
       this.syncNavButtons();
-      this.renderBreadcrumbs(stat.root_label, stat.root_path, stat.path);
+      if (stat.staged) {
+        this.renderSingleBreadcrumb(stat.name);
+        this.showStagedBadge(browserClockExpiry(stat.staged.expires_at, statResp.headers.get("Date")));
+      } else {
+        this.renderBreadcrumbs(stat.root_label, stat.root_path, stat.path);
+      }
       this.options.onLocationChanged?.(this.currentLocation);
 
       if (stat.kind === "dir") {
@@ -1732,18 +1815,15 @@ export class FileBrowserView {
     }
   }
 
-  goBack(): void {
-    if (this.historyIdx <= 0) return;
-    this.historyIdx--;
-    const target = this.history[this.historyIdx];
-    if (target) void this.open(target, { historyMode: "none" });
-  }
+  goBack(): void { this.stepHistory(-1); }
 
-  goForward(): void {
-    if (this.historyIdx < 0 || this.historyIdx >= this.history.length - 1) return;
-    this.historyIdx++;
-    const target = this.history[this.historyIdx];
-    if (target) void this.open(target, { historyMode: "none" });
+  goForward(): void { this.stepHistory(1); }
+
+  private stepHistory(delta: 1 | -1): void {
+    const target = this.history[this.historyIdx + delta];
+    if (!target || !this.guardLeave(() => this.stepHistory(delta))) return;
+    this.historyIdx += delta;
+    void this.open(target, { historyMode: "none" });
   }
 
   goUp(): void {
@@ -1774,6 +1854,7 @@ export class FileBrowserView {
       this.vvFocusTimer = undefined;
     }
     this.closeInlineDock();
+    this.textEditor.dispose();
     clearCustomReviewHighlights(this.win, this);
     for (const fn of this.cleanup.splice(0)) fn();
     this.dynamicStyleEl.remove();
@@ -2019,6 +2100,60 @@ export class FileBrowserView {
     this.notesToggleBtn.setAttribute("aria-expanded", "false");
     this.langBadge.hidden = true;
     this.langBadge.textContent = "";
+    this.stagedBadge.hidden = true;
+    this.editBtn.hidden = true;
+    delete this.element.dataset.staged;
+  }
+
+  private showStagedBadge(expiresAt: string): void {
+    const left = formatStagedAttachmentTTL([expiresAt]);
+    this.stagedBadge.textContent = left ? `Temporary, ${left} left` : "Temporary";
+    this.stagedBadge.hidden = false;
+    this.element.dataset.staged = "true";
+  }
+
+  // Only a staged text attachment offers Edit; a file under a browser root
+  // never does. The reason it is off is stated in the banner, because a
+  // disabled button cannot explain itself on a touch screen.
+  private offerTextEdit(limit: number, totalBytes: number, content: Uint8Array | undefined): void {
+    const tooLarge = content === undefined || totalBytes > limit;
+    this.activeEditable = tooLarge ? undefined : decodeEditableText(content);
+    this.editBtn.hidden = false;
+    this.editBtn.disabled = this.activeEditable === undefined;
+    this.editBtn.title = this.activeEditable ? "Edit this attachment" : "Read-only";
+    if (this.activeEditable) return;
+    const reason = tooLarge
+      ? `Attachments over ${formatByteSize(limit)} can't be edited here.`
+      : "Only UTF-8 text can be edited here.";
+    this.activeTruncationBanner = [this.activeTruncationBanner, reason].filter(Boolean).join(" ");
+    this.showBanner(this.activeTruncationBanner, this.activeTextTruncated ? "warn" : "info");
+  }
+
+  private beginTextEdit(): void {
+    const limit = this.activeStaged?.edit_max_bytes;
+    if (!limit || !this.activeEditable || !this.activeFileSha256 || this.textEditor.file) return;
+    this.closeFindBar(false);
+    this.body.hidden = true;
+    this.element.dataset.editing = "true";
+    this.textEditor.begin({
+      realm: this.activeRealm,
+      path: this.activePath,
+      name: this.activeFileName,
+      sha256: this.activeFileSha256,
+      content: this.activeEditable,
+      maxBytes: limit,
+    });
+  }
+
+  private handleEditorKeyDown(event: KeyboardEvent): void {
+    // Escape and Ctrl+S that belong to an input method are not commands.
+    if (event.isComposing || event.keyCode === 229) return;
+    const saves = (event.ctrlKey || event.metaKey) && !event.altKey && event.key.toLowerCase() === "s";
+    if (!saves && event.key !== "Escape") return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (saves) void this.textEditor.save();
+    else this.textEditor.escape();
   }
 
   private showLangBadge(label: string): void {
@@ -2861,6 +2996,10 @@ export class FileBrowserView {
   ): Promise<void> {
     if (this.isStale(seq) || signal.aborted) return;
     this.showDocSurface();
+    if (code === "not_found" && isStagedAttachmentPath(this.activePath)) {
+      this.renderExpiredAttachment();
+      return;
+    }
     this.renderSingleBreadcrumb(this.activePath || "Unavailable");
     const box = el("div", "persea-fb__notice", undefined, this.doc);
     const title = code === "outside_roots"
@@ -2892,6 +3031,17 @@ export class FileBrowserView {
       // keep error notice clean even if roots probe failed
     }
     if (this.isStale(seq) || signal.aborted) return;
+    this.docContent.replaceChildren(box);
+  }
+
+  private renderExpiredAttachment(): void {
+    const name = stagedFileName(this.activePath) ?? this.activePath.slice(this.activePath.lastIndexOf("/") + 1);
+    this.renderSingleBreadcrumb(name);
+    const box = el("div", "persea-fb__notice", undefined, this.doc);
+    box.append(
+      el("p", "persea-fb__notice-title", "This attachment has expired", this.doc),
+      el("p", "persea-fb__notice-sub", `${name} is no longer on the server. Attached files are temporary; attach it again if you still need it.`, this.doc),
+    );
     this.docContent.replaceChildren(box);
   }
 
@@ -3144,6 +3294,9 @@ export class FileBrowserView {
       this.copyContentBtn.title = "Copy full file contents to this device";
     }
 
+    const editLimit = stat.staged?.edit_max_bytes;
+    if (editLimit) this.offerTextEdit(editLimit, totalBytes, truncated ? undefined : rawBytes);
+
     const serverSyntaxLang = rawResp.headers.get("X-Persea-File-Syntax-Lang") || undefined;
     const detectAvailable = rawResp.headers.get("X-Persea-File-Detect-Available") === "true";
     this.activeHighlightLang = detectHighlightLanguage(stat.name, text.slice(0, 512), serverSyntaxLang);
@@ -3178,10 +3331,10 @@ export class FileBrowserView {
     }
 
     this.findBtn.hidden = false;
-    this.addNoteBtn.hidden = false;
+    this.addNoteBtn.hidden = !this.isReviewableTextFile();
     this.syncViewToggleButton();
     this.renderCurrentText(text);
-    this.loadReviewNotesForActiveFile(seq, signal);
+    if (this.isReviewableTextFile()) this.loadReviewNotesForActiveFile(seq, signal);
 
     if (!this.activeHighlightLang && detectAvailable && this.activeFileKind === "text") {
       void this.detectLanguageAsync(realm, stat.path, stat.name, seq, signal);
@@ -3688,7 +3841,10 @@ export class FileBrowserView {
 
   // --- Review System v2 (Host-Synced + In-Document Inline UX + Local Fallback) ---
 
+  // A staged attachment has no place for a review file beside it, and its text
+  // can simply be edited.
   private isReviewableTextFile(): boolean {
+    if (this.activeStaged) return false;
     return this.activeFileKind === "markdown"
       || this.activeFileKind === "text"
       || this.activeFileKind === "json"

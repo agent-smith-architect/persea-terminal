@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -49,6 +50,7 @@ type imageStager struct {
 	writeFile      func(*os.File, []byte) (int, error)
 	fileSync       func(*os.File) error
 	closeFile      func(*os.File) error
+	setTimes       func(string, time.Time, time.Time) error
 	renameFile     func(string, string) error
 	openDirectory  func() (*os.File, error)
 	dirSync        func(*os.File) error
@@ -96,6 +98,7 @@ func newImageStager(dir string) (*imageStager, error) {
 	s.writeFile = func(file *os.File, data []byte) (int, error) { return file.Write(data) }
 	s.fileSync = (*os.File).Sync
 	s.closeFile = (*os.File).Close
+	s.setTimes = os.Chtimes
 	s.renameFile = os.Rename
 	s.openDirectory = func() (*os.File, error) { return os.Open(dir) }
 	s.dirSync = (*os.File).Sync
@@ -224,82 +227,101 @@ func (s *imageStager) stageFile(ext string, data []byte) proto.Control {
 	if !proto.ValidStagedFileExtension(ext) {
 		return fileRefused(proto.ImageRefusalUnsupportedType)
 	}
-	incoming := int64(len(data))
-	// Phase 1: reap expired entries and confirm unmanaged files leave enough
-	// room, WITHOUT evicting live managed entries before the write succeeds.
-	if err := s.checkCapacityWithoutLiveEviction(incoming); err != nil {
+	id, err := s.publishFile(func(id string) string { return "file-" + id + ext }, data, nil)
+	if err != nil {
 		if err == errImageCapacity {
 			return fileRefused(proto.ImageRefusalCapacity)
 		}
 		return fileRefused(proto.ImageRefusalIO)
 	}
+	name := "file-" + id + ext
+	return proto.Control{
+		Type: proto.ControlFileStaged, Path: filepath.Join(s.dir, name), ID: id,
+		ExpiresAt: s.now().Add(stagedTTLForName(name)).Format(time.RFC3339Nano),
+	}
+}
+
+// publishFile durably writes data and renames it to finalName, which receives
+// the fresh random ID it returns. A non-nil replaced is the entry finalName
+// already names: it does not count against the quota it is about to leave, is
+// never evicted for its own replacement, and passes on its modification time,
+// so an edit does not extend how long the file is kept.
+func (s *imageStager) publishFile(finalName func(id string) string, data []byte, replaced os.FileInfo) (string, error) {
+	incoming := int64(len(data))
+	// Phase 1: reap expired entries and confirm unmanaged files leave enough
+	// room, WITHOUT evicting live managed entries before the write succeeds.
+	if err := s.checkCapacityWithoutLiveEviction(incoming); err != nil {
+		return "", err
+	}
 
 	rawID := make([]byte, 16)
 	if n, err := s.randomRead(rawID); err != nil || n != len(rawID) {
-		return fileRefused(proto.ImageRefusalIO)
+		return "", errImageIO
 	}
 	id := hex.EncodeToString(rawID)
 	tempBase := ".file-" + id + ".tmp"
 	tempPath := filepath.Join(s.dir, tempBase)
-	finalPath := filepath.Join(s.dir, "file-"+id+ext)
+	finalBase := finalName(id)
+	finalPath := filepath.Join(s.dir, finalBase)
 	flags := os.O_CREATE | os.O_EXCL | os.O_WRONLY | syscall.O_NOFOLLOW
 	file, err := s.openFile(tempPath, flags, 0600)
 	if err != nil {
-		return fileRefused(proto.ImageRefusalIO)
+		return "", err
 	}
 	failed := true
 	published := false
 	defer func() {
 		if failed {
 			_ = s.removeFile(tempPath)
-			if published {
+			// A replacement that is already in place is the only copy left.
+			if published && replaced == nil {
 				_ = s.removeFile(finalPath)
 			}
 		}
 	}()
 	if n, err := s.writeFile(file, data); err != nil || n != len(data) {
 		_ = s.closeFile(file)
-		return fileRefused(proto.ImageRefusalIO)
+		return "", errImageIO
+	}
+	if replaced != nil {
+		if err := s.setTimes(tempPath, time.Time{}, replaced.ModTime()); err != nil {
+			_ = s.closeFile(file)
+			return "", err
+		}
 	}
 	if err := s.fileSync(file); err != nil {
 		_ = s.closeFile(file)
-		return fileRefused(proto.ImageRefusalIO)
+		return "", err
 	}
 	if err := s.closeFile(file); err != nil {
-		return fileRefused(proto.ImageRefusalIO)
+		return "", err
 	}
 	// Phase 2: only after tempPath is durably written, evict oldest managed
 	// files (excluding tempBase) as needed to respect quota before publish.
-	if err := s.evictForPendingTemp(tempBase, incoming); err != nil {
-		if err == errImageCapacity {
-			return fileRefused(proto.ImageRefusalCapacity)
-		}
-		return fileRefused(proto.ImageRefusalIO)
+	skip := []string{tempBase}
+	if replaced != nil {
+		skip = append(skip, finalBase)
+	}
+	if err := s.evictForPendingTemp(incoming, skip...); err != nil {
+		return "", err
 	}
 	if err := s.renameFile(tempPath, finalPath); err != nil {
-		return fileRefused(proto.ImageRefusalIO)
+		return "", err
 	}
 	published = true
 	directory, err := s.openDirectory()
 	if err != nil {
-		return fileRefused(proto.ImageRefusalIO)
+		return "", err
 	}
 	if err := s.dirSync(directory); err != nil {
 		_ = s.closeDirectory(directory)
-		return fileRefused(proto.ImageRefusalIO)
+		return "", err
 	}
 	if err := s.closeDirectory(directory); err != nil {
-		return fileRefused(proto.ImageRefusalIO)
+		return "", err
 	}
 	failed = false
-	ttl := imageTTL
-	if ext == ".json" {
-		ttl = refJSONTTL
-	}
-	return proto.Control{
-		Type: proto.ControlFileStaged, Path: finalPath, ID: id,
-		ExpiresAt: s.now().Add(ttl).Format(time.RFC3339Nano),
-	}
+	return id, nil
 }
 
 func (s *imageStager) checkCapacityWithoutLiveEviction(incoming int64) error {
@@ -336,7 +358,7 @@ func (s *imageStager) checkCapacityWithoutLiveEviction(incoming int64) error {
 	return nil
 }
 
-func (s *imageStager) evictForPendingTemp(skipName string, incoming int64) error {
+func (s *imageStager) evictForPendingTemp(incoming int64, skip ...string) error {
 	entries, err := s.readDirectory()
 	if err != nil {
 		return err
@@ -344,7 +366,7 @@ func (s *imageStager) evictForPendingTemp(skipName string, incoming int64) error
 	now := s.now()
 	accounted := make([]imageEntry, 0, len(entries))
 	for _, entry := range entries {
-		if entry.Name() == skipName {
+		if slices.Contains(skip, entry.Name()) {
 			continue
 		}
 		path := filepath.Join(s.dir, entry.Name())
@@ -396,7 +418,10 @@ func (s *imageStager) evictForPendingTemp(skipName string, incoming int64) error
 	return nil
 }
 
-var errImageCapacity = fmt.Errorf("image staging capacity")
+var (
+	errImageCapacity = fmt.Errorf("image staging capacity")
+	errImageIO       = fmt.Errorf("image staging i/o")
+)
 
 func (s *imageStager) reapAndAccount(incoming int64, enforceCapacity bool) (int, int64, error) {
 	entries, err := s.readDirectory()

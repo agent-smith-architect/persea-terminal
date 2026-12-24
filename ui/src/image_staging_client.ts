@@ -8,7 +8,8 @@ import {
 import { boundedTransfer } from "./bounded_fetch";
 import { csrfToken, refreshCSRFToken } from "./csrf_refresh";
 
-// Browser client for POST /api/session-images and POST /api/session-files.
+// Browser client for POST /api/session-images, POST /api/session-files, and
+// PUT /api/session-files (saving an edited text attachment in place).
 // Raw body (no multipart, no filename field — the client filename never leaves
 // the browser; only an optional sanitized ASCII extension accompanies general
 // file uploads), current CSRF token with exactly one refresh-and-retry on 403,
@@ -48,6 +49,11 @@ const STAGED_IMAGE_ID = /^[0-9a-f]{32}$/;
 const STAGED_MEDIA_TYPES = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"]);
 const STAGED_FILE_MEDIA_TYPE = /^[a-z0-9][a-z0-9!#$&^_.+-]{0,63}\/[a-z0-9][a-z0-9!#$&^_.+-]{0,127}$/;
 const IMAGE_ROUTE_MAX_BYTES = 10 * 1024 * 1024;
+
+/** True for a path the server would have chosen for an attachment. */
+export function isStagedAttachmentPath(path: string): boolean {
+  return path.length <= STAGED_IMAGE_PATH_MAX && (STAGED_FILE_PATH.test(path) || STAGED_IMAGE_PATH.test(path));
+}
 
 function refusalKind(status: number): ImageStagingFailureKind {
   switch (status) {
@@ -112,6 +118,55 @@ export function parseStagedFileResponse(value: unknown): ComposerStagedImage {
   });
 }
 
+// Moves a server expiry onto the browser clock via the HTTP Date header, so a
+// skewed client clock neither overstates the remaining life nor trips the
+// pre-Insert expiry guard early.
+export function browserClockExpiry(expiresAt: string, dateHeader: string | null): string {
+  if (typeof dateHeader !== "string" || dateHeader.trim() === "") return expiresAt;
+  const serverNowMs = Date.parse(dateHeader);
+  const serverExpiryMs = Date.parse(expiresAt);
+  if (!Number.isFinite(serverNowMs) || !Number.isFinite(serverExpiryMs)) return expiresAt;
+  return new Date(Date.now() + Math.max(0, serverExpiryMs - serverNowMs)).toISOString();
+}
+
+// One mutation with the current CSRF token and exactly one refresh-and-retry
+// on 403. Transport failures propagate untranslated.
+async function sendWithCSRF(
+  send: (token: string) => Promise<ImageStagingResponse>,
+  signal: AbortSignal,
+  csrf: CSRFSource,
+): Promise<ImageStagingResponse> {
+  let refreshed = false;
+  let token: string;
+  try {
+    token = csrf.token();
+  } catch {
+    refreshed = true;
+    token = await csrf.refresh(signal);
+  }
+  const response = await send(token);
+  if (response.status !== 403 || refreshed) return response;
+  return send(await csrf.refresh(signal));
+}
+
+// The staged-file record from a success response, or undefined when its
+// headers or shape are not what the server sends.
+async function readStagedResponse(
+  response: ImageStagingResponse,
+  parse: (value: unknown) => ComposerStagedImage,
+): Promise<ComposerStagedImage | undefined> {
+  if (response.headers.get("Cache-Control") !== "no-store"
+    || response.headers.get("Content-Type")?.split(";", 1)[0]?.trim() !== "application/json") {
+    return undefined;
+  }
+  try {
+    const staged = parse(await response.json());
+    return Object.freeze({ ...staged, expiresAt: browserClockExpiry(staged.expiresAt, response.headers.get("Date")) });
+  } catch {
+    return undefined;
+  }
+}
+
 async function postStagedPayload(
   url: string,
   contentType: string,
@@ -121,32 +176,20 @@ async function postStagedPayload(
   csrf: CSRFSource,
   parse: (value: unknown) => ComposerStagedImage,
 ): Promise<ComposerStagedImage> {
-  const post = (token: string): Promise<ImageStagingResponse> => fetcher(
-    url,
-    {
-      method: "POST",
-      cache: "no-store",
-      credentials: "same-origin",
-      signal,
-      headers: { "Content-Type": contentType, "X-Persea-CSRF": token },
-      // The raw bytes and nothing else: no multipart wrapper, no filename.
-      body: file,
-    },
-  );
   let response: ImageStagingResponse;
   try {
-    let refreshed = false;
-    let token: string;
-    try {
-      token = csrf.token();
-    } catch {
-      refreshed = true;
-      token = await csrf.refresh(signal);
-    }
-    response = await post(token);
-    if (response.status === 403 && !refreshed) {
-      response = await post(await csrf.refresh(signal));
-    }
+    response = await sendWithCSRF((token) => fetcher(
+      url,
+      {
+        method: "POST",
+        cache: "no-store",
+        credentials: "same-origin",
+        signal,
+        headers: { "Content-Type": contentType, "X-Persea-CSRF": token },
+        // The raw bytes and nothing else: no multipart wrapper, no filename.
+        body: file,
+      },
+    ), signal, csrf);
   } catch (error) {
     // A removal-driven abort propagates untranslated so the caller can tell
     // it apart from a failure worth a chip.
@@ -156,32 +199,8 @@ async function postStagedPayload(
   if (response.status !== 201) {
     throw new ImageStagingError(refusalKind(response.status), response.status === 413 ? parseMaxUploadBytes(response) : undefined);
   }
-  if (response.headers.get("Cache-Control") !== "no-store"
-    || response.headers.get("Content-Type")?.split(";", 1)[0]?.trim() !== "application/json") {
-    throw new ImageStagingError("network");
-  }
-  let parsed: unknown;
-  try {
-    parsed = await response.json();
-  } catch {
-    throw new ImageStagingError("network");
-  }
-  const staged = parse(parsed);
-  // Anchor server-relative remaining TTL onto the browser clock via the HTTP
-  // Date header when present so a skewed client clock neither overstates the
-  // TTL nor trips the pre-Insert expiry guard early.
-  const dateHeader = response.headers.get("Date");
-  if (typeof dateHeader === "string" && dateHeader.trim() !== "") {
-    const serverNowMs = Date.parse(dateHeader);
-    const serverExpiryMs = Date.parse(staged.expiresAt);
-    if (Number.isFinite(serverNowMs) && Number.isFinite(serverExpiryMs)) {
-      const remainingMs = Math.max(0, serverExpiryMs - serverNowMs);
-      return Object.freeze({
-        ...staged,
-        expiresAt: new Date(Date.now() + remainingMs).toISOString(),
-      });
-    }
-  }
+  const staged = await readStagedResponse(response, parse);
+  if (!staged) throw new ImageStagingError("network");
   return staged;
 }
 
@@ -236,4 +255,82 @@ export async function stageSessionAttachment(
     return stageSessionImage(realm, file, signal, fetcher, csrf);
   }
   return stageSessionFile(realm, file, signal, fetcher, csrf);
+}
+
+// Why a save was refused. Closed, like ImageStagingFailureKind: the server's
+// message is never shown.
+export type StagedTextSaveFailure =
+  | "conflict"
+  | "expired"
+  | "too_large"
+  | "not_text"
+  | "busy"
+  | "capacity"
+  | "unavailable"
+  | "network";
+
+export class StagedTextSaveError extends Error {
+  constructor(readonly kind: StagedTextSaveFailure) {
+    super(kind);
+    this.name = "StagedTextSaveError";
+  }
+}
+
+async function saveFailure(response: ImageStagingResponse): Promise<StagedTextSaveFailure> {
+  switch (response.status) {
+    case 412: return "conflict";
+    case 413: return "too_large";
+    case 415: return "not_text";
+    case 429: return "busy";
+    case 507: return "capacity";
+    case 404: {
+      // 404 also means "no file browser for this realm"; only not_found says
+      // that the attachment itself is gone.
+      const body = await response.json().catch(() => undefined) as Readonly<{ code?: unknown }> | null | undefined;
+      return body?.code === "not_found" ? "expired" : "unavailable";
+    }
+    default: return "unavailable";
+  }
+}
+
+/**
+ * Replaces the text of a staged attachment. `baseSHA256` is the hash of the
+ * bytes the editor started from: the server refuses the save if the file holds
+ * anything else by now, except the very text being saved, so repeating a save
+ * whose answer was lost succeeds.
+ */
+export async function saveStagedText(
+  realm: string,
+  path: string,
+  baseSHA256: string,
+  content: Uint8Array,
+  signal: AbortSignal,
+  fetcher: ImageStagingFetch = boundedTransfer,
+  csrf: CSRFSource = defaultCSRF,
+): Promise<ComposerStagedImage> {
+  let response: ImageStagingResponse;
+  try {
+    response = await sendWithCSRF((token) => fetcher(
+      `/api/session-files?realm=${encodeURIComponent(realm)}&path=${encodeURIComponent(path)}`,
+      {
+        method: "PUT",
+        cache: "no-store",
+        credentials: "same-origin",
+        signal,
+        headers: {
+          "Content-Type": "application/octet-stream",
+          "If-Match": `"${baseSHA256}"`,
+          "X-Persea-CSRF": token,
+        },
+        body: content as BufferSource,
+      },
+    ), signal, csrf);
+  } catch (error) {
+    if (signal.aborted) throw error;
+    throw new StagedTextSaveError("network");
+  }
+  if (response.status !== 200) throw new StagedTextSaveError(await saveFailure(response));
+  const staged = await readStagedResponse(response, parseStagedFileResponse);
+  if (!staged || staged.path !== path || staged.bytes !== content.byteLength) throw new StagedTextSaveError("network");
+  return staged;
 }

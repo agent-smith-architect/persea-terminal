@@ -3264,6 +3264,10 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       ...(options.composerStorageScope ? { storageScope: options.composerStorageScope } : {}),
       ...(this.fontScope() ? { heightScope: this.fontScope() } : {}),
       ...(options.stageImage ? { stageImage: options.stageImage } : {}),
+      attachmentPreview: {
+        canPreview: () => this.currentFileBrowserRealm() !== undefined,
+        open: (path, event) => this.openStagedAttachment(path, event),
+      },
       availability: () => this.composerAvailability(),
       inject: (text, _event, onDelivery, pressEnter) => this.injectComposerText(text, onDelivery, pressEnter),
       refocusTerminal: () => this.focusTerminalPreservingKeyboard(),
@@ -7166,6 +7170,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.fileBrowserRealms = realms ? Object.freeze([...realms]) : Object.freeze([]);
     if (paneRealm !== undefined) this.paneRealm = paneRealm;
     this.syncFilesToolbarButton();
+    this.composer?.refreshAttachmentPreview();
   }
 
   setPanePath(panePath: string | undefined): void {
@@ -7226,14 +7231,13 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   }
 
   private syncFilesToolbarButton(): void {
-    const realm = this.currentPaneRealm();
-    const hasFileBrowser = Boolean(realm && this.fileBrowserRealms.includes(realm));
-    if (hasFileBrowser && realm) {
+    const realm = this.currentFileBrowserRealm();
+    if (realm) {
       void ensureRealmHomeDirLoaded(realm);
     }
     const available = !this.workspaceCellMode
       && Boolean(this.onBrowseFilesCb)
-      && hasFileBrowser;
+      && realm !== undefined;
     if (this.filesToolbarBtn) this.filesToolbarBtn.hidden = !available;
     if (this.browseFilesTile) this.browseFilesTile.hidden = !available;
   }
@@ -7323,15 +7327,17 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     item: Readonly<{ url: string; kind: "url" | "file"; file?: FileLinkTarget }>,
     clientX?: number,
     activationToken?: number,
+    focus = false,
   ): boolean {
     if (activationToken === undefined) {
       this.relativeActionToken += 1;
     }
     if (item.kind === "file" && item.file?.realm && this.onOpenFileCb) {
-      const anchor = clientX !== undefined || activationToken !== undefined
+      const anchor = clientX !== undefined || activationToken !== undefined || focus
         ? Object.freeze({
           ...(clientX !== undefined ? { clientX } : {}),
           ...(activationToken !== undefined ? { activationToken } : {}),
+          ...(focus ? { focus } : {}),
         })
         : undefined;
       if (this.onOpenFileCb(item.file, anchor)) {
@@ -7345,6 +7351,26 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   private currentPaneRealm(): string | undefined {
     const scopeRealm = this.sessionDraftScope ? sessionScopeIdentity(this.sessionDraftScope)?.realm : undefined;
     return scopeRealm ?? this.paneRealm;
+  }
+
+  private currentFileBrowserRealm(): string | undefined {
+    const realm = this.currentPaneRealm();
+    return realm && this.fileBrowserRealms.includes(realm) ? realm : undefined;
+  }
+
+  // A composer chip opens the same preview as a click on the path once it is
+  // in the terminal.
+  private openStagedAttachment(path: string, event: MouseEvent): void {
+    const realm = this.currentFileBrowserRealm();
+    const resolved = realm ? this.buildResolvedRelativeTarget(realm, { path }) : undefined;
+    if (this.closed || !resolved) return;
+    // On a phone the preview covers the page; the draft's keyboard would stay
+    // up and cover the preview.
+    if (window.matchMedia?.("(pointer: coarse)").matches && document.activeElement === this.composer?.textarea) {
+      this.composer?.textarea.blur();
+    }
+    const fromKeyboard = event.detail === 0;
+    this.activateResolvedLink(resolved, fromKeyboard ? undefined : event.clientX, undefined, fromKeyboard);
   }
 
   private currentInsertTarget(): AgentInsertTarget | undefined {

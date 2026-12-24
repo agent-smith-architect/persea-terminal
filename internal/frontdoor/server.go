@@ -669,6 +669,7 @@ func (s *Server) handler() http.Handler {
 	if s.cfg.ImageUploadMaxBytes > 0 {
 		mux.HandleFunc("POST /api/session-images", s.stageSessionImage)
 		mux.HandleFunc("POST /api/session-files", s.stageSessionFile)
+		mux.HandleFunc("PUT /api/session-files", s.replaceSessionFileText)
 	}
 	mux.HandleFunc("GET /api/snapshot", s.snapshot)
 	mux.HandleFunc("GET /ws", s.terminal)

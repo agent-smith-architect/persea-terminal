@@ -26,6 +26,14 @@ export type FileLinkTarget = Readonly<{
   expectDir?: true;
 }>;
 
+/** Where and how the file preview was asked for. */
+export type FileOpenAnchor = Readonly<{
+  clientX?: number;
+  activationToken?: number;
+  /** Move focus into the preview: it was opened from the keyboard. */
+  focus?: boolean;
+}>;
+
 export type ResolvedTerminalLink = Readonly<{
   /** Canonical normalized HTTP(S) URL or same-origin `/file` route to open. */
   url: string;

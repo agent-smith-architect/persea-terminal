@@ -64,8 +64,10 @@ JSON requests are limited to 2 MiB + 64 KiB, so text over about 1 MiB needs the
 raw route. Both text routes, and JSON requests over 128 KiB, get a longer
 transfer deadline for slow links.
 
-Distinct large text is limited to 64 MiB in total; items with the same text
-share one file and count once. When a new item needs room, the oldest large
+Distinct large text is limited to 1 GiB in total, which is 64 items of the
+largest size; items with the same text share one file and count once. The limit
+bounds disk use only: listing, eviction, and startup read the index and file
+sizes, never the text. When a new item needs room, the oldest large
 clips that automatic eviction may remove go first. If only protected items
 remain, the request returns 507 and nothing is removed.
 

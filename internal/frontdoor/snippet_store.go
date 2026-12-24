@@ -107,6 +107,8 @@ type snippetStore struct {
 	bodies  *snippetBodies
 	now     func() time.Time
 	records map[string]SnippetRecord
+	// maxTextBytes is snippetBodiesMaxTotalBytes outside tests.
+	maxTextBytes int
 }
 
 // snippetUpdate carries the optional PATCH fields; nil means "leave alone".
@@ -226,7 +228,7 @@ func newSnippetStoreWithClock(path string, now func() time.Time) (*snippetStore,
 		_ = file.fs.(rootAliasFS).root.Close()
 		return nil, err
 	}
-	s := &snippetStore{file: file, bodies: bodies, now: now, records: map[string]SnippetRecord{}}
+	s := &snippetStore{file: file, bodies: bodies, now: now, records: map[string]SnippetRecord{}, maxTextBytes: snippetBodiesMaxTotalBytes}
 	if err := s.load(); err != nil {
 		_ = file.fs.(rootAliasFS).root.Close()
 		bodies.close()
@@ -293,7 +295,7 @@ func (s *snippetStore) load() error {
 	if f.Version == 1 {
 		clipLimit = snippetClipRing
 	}
-	if snippets > snippetStoreMaxSnippets || clips > clipLimit || osc > 1 || s.textBytesLocked() > snippetBodiesMaxTotalBytes {
+	if snippets > snippetStoreMaxSnippets || clips > clipLimit || osc > 1 || s.textBytesLocked() > s.maxTextBytes {
 		return errors.New("snippet store exceeds its bounds")
 	}
 	changed := f.Version == 1
@@ -613,7 +615,7 @@ func evictableClip(record SnippetRecord, now time.Time, keep string) bool {
 // large clips that the ring could evict. Evicting small ones would free nothing.
 func (s *snippetStore) enforceTextBudgetLocked(now time.Time, keep string) error {
 	publication, hasPublication := s.liveLocked(snippetOSCID, now)
-	for s.textBytesLocked() > snippetBodiesMaxTotalBytes {
+	for s.textBytesLocked() > s.maxTextBytes {
 		var oldest *SnippetRecord
 		for id, record := range s.records {
 			if record.Kind != snippetKindClip || record.BodySHA256 == "" || isOSCSnippetID(id) || !evictableClip(record, now, keep) || (hasPublication && record.textKey() == publication.textKey()) {

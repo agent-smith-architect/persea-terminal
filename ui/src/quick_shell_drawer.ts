@@ -61,7 +61,7 @@ export {
   type QuickShellPrefs,
 };
 import type { SnippetServicePort } from "./snippet_client";
-import type { FileLinkTarget } from "./terminal_links";
+import type { FileLinkTarget, FileOpenAnchor } from "./terminal_links";
 import {
   migrateTerminalFontOverride,
   pruneQuickShellFontOverrides,
@@ -164,7 +164,7 @@ export type QuickShellDrawerOptions = Readonly<{
   onPromoted?: (event: QuickShellPromotedEvent) => void;
   onToast?: (message: string) => void;
   beginFileActivation?: () => number;
-  onOpenFile?: (target: FileLinkTarget, anchor?: Readonly<{ clientX?: number; activationToken?: number }>) => boolean;
+  onOpenFile?: (target: FileLinkTarget, anchor?: FileOpenAnchor) => boolean;
   onBrowseFiles?: (realm: string, startPath?: string) => boolean;
 }>;
 

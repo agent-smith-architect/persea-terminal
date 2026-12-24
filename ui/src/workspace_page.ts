@@ -102,7 +102,7 @@ import { NotesDrawer } from "./notes_drawer";
 import { QuickShellDrawer, type QuickShellPromotedEvent, type QuickShellStateChange } from "./quick_shell_drawer";
 import { WorkspaceDashboardOverlay } from "./workspace_dashboard_overlay";
 import { extractEphemeralTargetsFromInventory, type EphemeralTarget } from "./quick_shell_client";
-import type { FileLinkTarget } from "./terminal_links";
+import type { FileLinkTarget, FileOpenAnchor } from "./terminal_links";
 
 // --- Posture. Authored in workspace_posture.ts, which
 // the dashboard reads too so that its create affordance and this document's
@@ -5509,7 +5509,7 @@ export class WorkspacePage {
       onHandleConsumed: (handle: string, generation: number) => this.inventory.markHandleConsumed(handle, generation),
       ...(this.fileBrowserRealms.length > 0 ? {
         beginFileActivation: () => this.ensureFileDrawer()?.beginActivation() ?? 0,
-        onOpenFile: (target: FileLinkTarget, anchor?: Readonly<{ clientX?: number; activationToken?: number }>) => this.openFileInDrawer(pane, target, anchor),
+        onOpenFile: (target: FileLinkTarget, anchor?: FileOpenAnchor) => this.openFileInDrawer(pane, target, anchor),
       } : {}),
       onSleepPane: () => this.sleepPane(pane),
       // No single-terminal reload key, URL writer, watchReadOnly, or Workspaces
@@ -5719,7 +5719,7 @@ export class WorkspacePage {
       panePathKnown: true,
       ...(this.fileBrowserRealms.length > 0 ? {
         beginFileActivation: () => this.ensureFileDrawer()?.beginActivation() ?? 0,
-        onOpenFile: (target: FileLinkTarget, anchor?: Readonly<{ clientX?: number; activationToken?: number }>) => this.openFileInDrawer(pane, target, anchor),
+        onOpenFile: (target: FileLinkTarget, anchor?: FileOpenAnchor) => this.openFileInDrawer(pane, target, anchor),
       } : {}),
       onSleepPane: () => this.sleepPane(pane),
       ...(session.canStageImages ? { stageImage: (file: File, signal: AbortSignal) => stageSessionAttachment(session.realm, file, signal) } : {}),
@@ -8348,7 +8348,7 @@ export class WorkspacePage {
         onToast: (message) => this.showQuickShellToast(message),
         ...(this.fileBrowserRealms.length > 0 ? {
           beginFileActivation: () => this.ensureFileDrawer()?.beginActivation() ?? 0,
-          onOpenFile: (target: FileLinkTarget, anchor?: Readonly<{ clientX?: number; activationToken?: number }>) => {
+          onOpenFile: (target: FileLinkTarget, anchor?: FileOpenAnchor) => {
             const activePane = this.designated ? this.panes.get(this.designated) : this.panes.values().next().value;
             if (!activePane) return false;
             return this.openFileInDrawer(activePane, target, anchor, this.quickShellHorizontalRect());
@@ -9296,7 +9296,7 @@ export class WorkspacePage {
   private openFileInDrawer(
     pane: PaneRuntime,
     target: FileLinkTarget,
-    anchor?: Readonly<{ clientX?: number; activationToken?: number }>,
+    anchor?: FileOpenAnchor,
     sourceRect?: HorizontalRect,
   ): boolean {
     if (!target.realm || !this.fileBrowserRealms.includes(target.realm)) return false;
@@ -9320,6 +9320,7 @@ export class WorkspacePage {
     }, {
       ...(preferredSide ? { preferredSide } : {}),
       ...(anchor?.activationToken !== undefined ? { activationToken: anchor.activationToken } : {}),
+      ...(anchor?.focus ? { focus: true } : {}),
     });
     return true;
   }

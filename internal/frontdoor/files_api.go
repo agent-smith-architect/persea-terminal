@@ -114,6 +114,15 @@ func writeFileAPIError(w http.ResponseWriter, code string) {
 	case proto.FileErrorInvalidPath:
 		status = http.StatusBadRequest
 		msg = "invalid file path"
+	case proto.FileErrorConflict:
+		status = http.StatusPreconditionFailed
+		msg = "file changed since it was opened"
+	case proto.FileErrorNotText:
+		status = http.StatusUnsupportedMediaType
+		msg = "file is not UTF-8 text"
+	case proto.FileErrorCapacity:
+		status = http.StatusInsufficientStorage
+		msg = "file staging space is full"
 	default:
 		status = http.StatusBadGateway
 		msg = "file operation unavailable"
