@@ -2032,6 +2032,13 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
         }
         this.scheduleAutoFitFont();
       },
+      onOrientationChanged: () => {
+        this.clearLinkInteractions();
+        this.scheduleAutoFitFont();
+      },
+      onProjectionChanged: () => {
+        this.clearLinkInteractions();
+      },
       copyRich: async (plain, html) => {
         const result = await this.copyToClips(plain, html);
         return result.local;
@@ -9426,6 +9433,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       padXPx: this.gridPadX,
       fontFamily: this.terminal.options.fontFamily ?? terminalFontStack(this.activeTerminalFont),
       fontSizePx: this.renderedFontSize(),
+      explicitFontSize: this.resolvedFont().kind === "px",
       letterSpacing: this.renderedLetterSpacing(),
       background: xtermTheme.background ?? theme.background,
       foreground: xtermTheme.foreground ?? theme.foreground,

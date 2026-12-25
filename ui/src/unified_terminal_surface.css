@@ -135,6 +135,56 @@
   min-height: 100%;
   min-width: 100%;
 }
+.persea-unified-reader__folds {
+  position: absolute;
+  top: 0;
+  left: 0;
+  z-index: 4;
+  box-sizing: border-box;
+  pointer-events: none;
+}
+.persea-unified-reader__folds[hidden] { display: none; }
+.persea-unified-terminal:is([data-terminal-position="top-center"], [data-terminal-position="center"]) .persea-unified-reader__folds {
+  left: max(0px, calc((100% - var(--persea-unified-grid-width, 100%)) / 2));
+}
+.persea-unified-reader__fold-chip {
+  position: absolute;
+  top: 0;
+  box-sizing: border-box;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0 0.45rem;
+  border: 1px solid color-mix(in srgb, var(--persea-accent, #8fc7ff) 55%, var(--persea-chrome-bg, #1b1e25));
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--persea-accent, #8fc7ff) 16%, var(--persea-chrome-bg, #1b1e25));
+  color: var(--persea-chrome-fg, #f3f4f6);
+  font: 600 0.72em/1 system-ui, -apple-system, sans-serif;
+  white-space: nowrap;
+  cursor: pointer;
+  pointer-events: auto;
+  touch-action: manipulation;
+  -webkit-user-select: none;
+  user-select: none;
+}
+.persea-unified-reader__fold-chip[data-fold-state="expanded"] {
+  border-color: color-mix(in srgb, var(--persea-chrome-fg, #f3f4f6) 32%, var(--persea-chrome-bg, #1b1e25));
+  background: color-mix(in srgb, var(--persea-chrome-bg, #1b1e25) 92%, var(--persea-terminal-bg, #111318));
+  color: var(--persea-chrome-muted-fg, #c5d5ec);
+}
+.persea-unified-reader__fold-chip[data-docked="right"] {
+  background: var(--persea-chrome-bg, #1b1e25);
+  box-shadow: -10px 0 12px var(--persea-terminal-bg, #111318);
+}
+.persea-unified-reader__fold-chip:hover {
+  border-color: var(--persea-accent, #8fc7ff);
+  background: color-mix(in srgb, var(--persea-accent, #8fc7ff) 26%, var(--persea-chrome-bg, #1b1e25));
+  color: var(--persea-chrome-fg, #f3f4f6);
+}
+.persea-unified-reader__fold-chip:focus-visible {
+  outline: 2px solid var(--persea-accent, #8fc7ff);
+  outline-offset: 1px;
+}
 .persea-unified-reader__divider {
   position: relative;
   background: color-mix(in srgb, var(--persea-chrome-fg, #f3f4f6) 20%, var(--persea-terminal-bg, #111318));
