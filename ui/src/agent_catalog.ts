@@ -164,6 +164,40 @@ export function formatAgentDateTimeTooltip(unixSeconds: number | undefined): str
   }
 }
 
+export const AGENT_PATH_MAX_LEN = 256;
+
+/**
+ * Normalizes a directory path for equality comparisons (trims whitespace and
+ * trailing slashes except for root "/").
+ */
+export function normalizeComparablePath(raw: string | undefined): string {
+  if (!raw) return "";
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  if (trimmed === "/") return "/";
+  return trimmed.replace(/\/+$/, "") || "/";
+}
+
+/**
+ * Returns true when both paths are non-empty and point to distinct directories.
+ */
+export function pathsDiffer(a: string | undefined, b: string | undefined): boolean {
+  const na = normalizeComparablePath(a);
+  const nb = normalizeComparablePath(b);
+  return Boolean(na && nb && na !== nb);
+}
+
+/**
+ * Returns true when a directory path is safe to copy verbatim (non-empty, not
+ * marked lossy by the broker, and below the 256-char sanitization truncation cap).
+ */
+export function isAgentPathCopyable(raw: string | undefined, lossy?: boolean): boolean {
+  if (!raw || lossy) return false;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length >= AGENT_PATH_MAX_LEN) return false;
+  return true;
+}
+
 /**
  * Extracts a meaningful folder basename from an absolute or relative path
  * (returning "" for bare "/" or "~" so generic fallbacks stay clean).
@@ -834,6 +868,67 @@ const FORK_BOOL_FLAGS_BY_PROVIDER: Readonly<Record<ForkSupportedProvider, Readon
   codex: new Set<string>(),
   claude: new Set(["--verbose", "-v"]),
 });
+export const EPHEMERAL_LAUNCH_PROVIDERS = Object.freeze(["claude", "codex", "antigravity"] as const);
+export type EphemeralLaunchProvider = (typeof EPHEMERAL_LAUNCH_PROVIDERS)[number];
+
+export const DEFAULT_LAUNCH_COMMAND_BY_PROVIDER: Readonly<Record<EphemeralLaunchProvider, string>> = Object.freeze({
+  claude: "claude",
+  codex: "codex",
+  antigravity: "agy",
+});
+
+export const LAUNCH_COMMAND_MAX_LEN = 64;
+const LAUNCH_COMMAND_WORD_RE = /^(?:[A-Za-z0-9][A-Za-z0-9_./-]{0,63}|\/[A-Za-z0-9_./-]{1,63})$/;
+
+export type LaunchCommandValidation =
+  | Readonly<{ ok: true; value: string }>
+  | Readonly<{ ok: false; reason: string }>;
+
+/**
+ * Validates an operator-configured bare launcher command word (e.g. "ccdsk",
+ * "cxdsk", "agdsk", or "/usr/local/bin/codex"). Rejects whitespace, flags, and
+ * shell metacharacters so bypass flags stay strictly inside shell aliases.
+ */
+export function validateLaunchCommandWord(raw: string): LaunchCommandValidation {
+  const trimmed = raw.trim();
+  if (trimmed === "") return Object.freeze({ ok: true, value: "" });
+  if (trimmed.length > LAUNCH_COMMAND_MAX_LEN) {
+    return Object.freeze({ ok: false, reason: `Launch command must be ${LAUNCH_COMMAND_MAX_LEN} characters or fewer.` });
+  }
+  if (/\s/.test(trimmed)) {
+    return Object.freeze({ ok: false, reason: "Launch command must be a single command word (put flags in a shell alias like ccdsk/cxdsk/agdsk)." });
+  }
+  if (!LAUNCH_COMMAND_WORD_RE.test(trimmed)) {
+    return Object.freeze({ ok: false, reason: "Launch command may only contain letters, digits, '.', '_', '/', or '-' and must not start with '-'." });
+  }
+  return Object.freeze({ ok: true, value: trimmed });
+}
+
+export type BasedOnPastAgentCommandResult =
+  | Readonly<{ ok: true; command: string }>
+  | Readonly<{ ok: false; reason: string }>;
+
+/**
+ * Builds a shell-safe staged command for launching a fresh agent in a past
+ * agent's recorded launch directory (staged in Composer for operator review).
+ */
+export function buildBasedOnPastAgentCommand(opts: Readonly<{
+  provider: EphemeralLaunchProvider;
+  launchCwd?: string;
+  commandWord?: string;
+}>): BasedOnPastAgentCommandResult {
+  const cwd = opts.launchCwd?.trim() ?? "";
+  if (!cwd) return Object.freeze({ ok: false, reason: "Launch requires a recorded launch directory." });
+  if (!cwd.startsWith("/") || cwd.length >= FORK_LAUNCH_CWD_MAX_LEN || /[\x00-\x1f\x7f]/.test(cwd)) {
+    return Object.freeze({ ok: false, reason: "Launch directory is unavailable or may be truncated." });
+  }
+  const checked = validateLaunchCommandWord(opts.commandWord ?? "");
+  if (!checked.ok) return checked;
+  const cmd = checked.value || DEFAULT_LAUNCH_COMMAND_BY_PROVIDER[opts.provider];
+  const quotedCwd = `'${cwd.replace(/'/g, "'\\''")}'`;
+  return Object.freeze({ ok: true, command: `cd -- ${quotedCwd} && ${cmd}` });
+}
+
 export const FORK_LAUNCH_CWD_MAX_LEN = 256;
 export const FORK_COMMAND_PREFIX_MAX_LEN = 64;
 

@@ -98,6 +98,7 @@ export type AgentsMenuOptions = Readonly<{
   onAgentPatched?: (record: AgentRegistryRecord) => void;
   onPreviewTarget?: (target?: AgentsMenuPreviewTarget) => void;
   onOpenAllAgents?: (query?: string) => void;
+  onOpenLineage?: (handle: string) => void;
   onOpenAgentSettings?: () => void;
   onBeforeOpen?: () => void;
   onOpenChange?: (open: boolean) => void;
@@ -861,7 +862,7 @@ export class AgentsMenu {
         alias: patched?.alias ?? occ.alias,
         title: patched?.title ?? occ.title,
         providerKind: occ.kind,
-        launchCwd: occ.launchCwd || session.panePath,
+        launchCwd: occ.launchCwd,
         terminalName: session.aliases[0]?.displayAlias || session.name,
       });
       options.push(Object.freeze({
@@ -968,7 +969,7 @@ export class AgentsMenu {
       alias: patched?.alias ?? occ.alias,
       title: patched?.title ?? occ.title,
       providerKind: occ.kind,
-      launchCwd: occ.launchCwd || session.panePath,
+      launchCwd: occ.launchCwd,
       terminalName: session.aliases[0]?.displayAlias || session.name,
     });
     const rowHandle = this.rows.get(session.draftScope);
@@ -990,6 +991,9 @@ export class AgentsMenu {
       ...(patched?.lineage?.hasAutoParent ? { hasAutoParent: true } : {}),
       initialRevision: patched?.revision ?? String(occ.revision ?? 1),
       aliasPlaceholder: occ.title || `${provider.label} agent`,
+      ...(occ.launchCwd ? { launchCwd: occ.launchCwd } : {}),
+      ...(session.panePath ? { panePath: session.panePath } : {}),
+      ...(session.panePathLossy ? { panePathLossy: true } : {}),
       parentOptions: this.buildParentOptions(handle, session.realm),
       loadingDetail: !hasFullDetail,
       ...(restoredDraft ? { restoredDraft } : {}),
@@ -1056,6 +1060,7 @@ export class AgentsMenu {
       ...(eff.lineage?.hasAutoParent ? { hasAutoParent: true } : {}),
       initialRevision: eff.revision,
       aliasPlaceholder: eff.title || `${eff.provider.label} agent`,
+      ...(eff.launchCwd ? { launchCwd: eff.launchCwd } : {}),
       parentOptions: this.buildParentOptions(handle, eff.realm),
       loadingDetail: false,
       ...(restoredDraft ? { restoredDraft } : {}),
@@ -1699,6 +1704,12 @@ export class AgentsMenu {
           onActivate: (rec, evt) => this.activatePastRecord(rec, evt),
           ...(this.options.onInsertRef ? { onInsertRef: (text, _rec, expectedScope) => this.options.onInsertRef!(text, undefined, expectedScope) } : {}),
           onEdit: (rec) => this.openEditorForPast(rec),
+          ...(this.options.onOpenLineage ? {
+            onOpenLineage: (targetHandle: string) => {
+              this.close(false);
+              this.options.onOpenLineage!(targetHandle);
+            },
+          } : {}),
           onAnnounce: (msg) => this.announce(msg),
           ...(this.options.getDestinationRealm ? { getDestinationRealm: this.options.getDestinationRealm } : {}),
           ...(this.options.getInsertTarget ? { getInsertTarget: this.options.getInsertTarget } : {}),
@@ -1866,6 +1877,12 @@ export class AgentsMenu {
             },
             ...(this.options.onInsertRef ? { onInsertRef: this.options.onInsertRef } : {}),
             onEdit: (targetSession) => this.openEditorForLive(targetSession),
+            ...(this.options.onOpenLineage ? {
+              onOpenLineage: (targetHandle: string) => {
+                this.close(false);
+                this.options.onOpenLineage!(targetHandle);
+              },
+            } : {}),
             onAnnounce: (msg) => this.announce(msg),
             ...(this.options.getDestinationRealm ? { getDestinationRealm: this.options.getDestinationRealm } : {}),
             ...(this.options.getInsertTarget ? { getInsertTarget: this.options.getInsertTarget } : {}),

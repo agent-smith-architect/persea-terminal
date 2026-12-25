@@ -60,6 +60,7 @@ type AgentVisitRecord struct {
 	Server                    string              `json:"server"`
 	Terminal                  string              `json:"terminal"`
 	TerminalAlias             string              `json:"terminal_alias,omitempty"`
+	Ephemeral                 bool                `json:"ephemeral,omitempty"`
 	StartedAt                 time.Time           `json:"started_at"`
 	LastActiveAt              time.Time           `json:"last_active_at"`
 	EndedAt                   *time.Time          `json:"ended_at,omitempty"`
@@ -148,6 +149,7 @@ type agentObservedSession struct {
 	Server        string
 	Terminal      string
 	TerminalAlias string
+	Ephemeral     bool
 	Authority     proto.Authority
 	Agent         *proto.AgentOccupant
 	Witness       *proto.AgentWitness
@@ -448,6 +450,13 @@ func openAgentRegistryStore(aliasPath string) (*agentRegistryStore, error) {
 							rec.Visits[i].ReadEligible = true
 						}
 					}
+				}
+				// Ephemeral shell membership now lives on each terminal visit
+				// rather than on the conversation's role. Clear legacy
+				// role="ephemeral" values on load so promoted conversations
+				// never keep a sticky Quick Shell pill.
+				if rec.Role == proto.AgentRoleEphemeral {
+					rec.Role = ""
 				}
 				// Records previously persisted as live start unverified across
 				// front-door restarts until a complete realm observation confirms
@@ -959,6 +968,10 @@ func (s *agentRegistryStore) observeRealm(obs agentRealmObservation) (map[string
 		if canonKind == "" {
 			continue
 		}
+		occRole := occ.Role
+		if occRole == proto.AgentRoleEphemeral {
+			occRole = ""
+		}
 		idKey := agentIdentityKey{realm: obs.Realm, kind: canonKind, id: occ.ID}
 		paneID := ""
 		markerGen := ""
@@ -1019,7 +1032,7 @@ func (s *agentRegistryStore) observeRealm(obs agentRealmObservation) (map[string
 				BrokerUID:     obs.BrokerUID,
 				Kind:          canonKind,
 				AgentID:       occ.ID,
-				Role:          occ.Role,
+				Role:          occRole,
 				Title:         occ.Title,
 				LaunchCWD:     occ.LaunchCWD,
 				ParentAgentID: occ.ParentAgentID,
@@ -1143,6 +1156,7 @@ func (s *agentRegistryStore) observeRealm(obs agentRealmObservation) (map[string
 				Server:                    sess.Server,
 				Terminal:                  cleanTerminal,
 				TerminalAlias:             cleanTerminalAlias,
+				Ephemeral:                 sess.Ephemeral,
 				StartedAt:                 startAt,
 				LastActiveAt:              startAt,
 				LaunchCWD:                 occ.LaunchCWD,
@@ -1174,6 +1188,10 @@ func (s *agentRegistryStore) observeRealm(obs agentRealmObservation) (map[string
 			}
 			if matchedVisit.TerminalAlias != cleanTerminalAlias {
 				matchedVisit.TerminalAlias = cleanTerminalAlias
+				markLifecycleDirty()
+			}
+			if matchedVisit.Ephemeral != sess.Ephemeral {
+				matchedVisit.Ephemeral = sess.Ephemeral
 				markLifecycleDirty()
 			}
 			markerGenChanged := false
@@ -1234,7 +1252,7 @@ func (s *agentRegistryStore) observeRealm(obs agentRealmObservation) (map[string
 		if !hasPres || matchedVisit.Visit > prevPres.visit {
 			canonicalPres[rec.Handle] = observedPresentation{
 				visit: matchedVisit.Visit,
-				role:  occ.Role,
+				role:  occRole,
 				title: occ.Title,
 				cwd:   matchedVisit.LaunchCWD,
 			}
@@ -1267,6 +1285,10 @@ func (s *agentRegistryStore) observeRealm(obs agentRealmObservation) (map[string
 			continue
 		}
 		changed := false
+		if rec.Role == proto.AgentRoleEphemeral {
+			rec.Role = ""
+			changed = true
+		}
 		if pres.role != "" && rec.Role != pres.role {
 			rec.Role = pres.role
 			changed = true
@@ -2591,6 +2613,101 @@ func (s *agentRegistryStore) list(f agentRegistryFilter) ([]AgentRegistryRecord,
 		nextCursor = strconv.Itoa(end)
 	}
 	return out, linMap, nextCursor, counts, nil
+}
+
+func (s *agentRegistryStore) liveAuthorityForHandle(handle, realm, server string, brokerUID uint32) (proto.Authority, bool) {
+	if s == nil {
+		return proto.Authority{}, false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rec, ok := s.byHandle[handle]
+	if !ok || rec.Realm != realm || rec.BrokerUID != brokerUID || rec.Status != "live" {
+		return proto.Authority{}, false
+	}
+	var best *AgentVisitRecord
+	for i := range rec.Visits {
+		v := &rec.Visits[i]
+		if v.EndedAt != nil || v.Server != server || !v.Authority.Valid() {
+			continue
+		}
+		if best == nil || v.Visit > best.Visit {
+			best = v
+		}
+	}
+	if best == nil {
+		return proto.Authority{}, false
+	}
+	return best.Authority, true
+}
+
+func (s *agentRegistryStore) liveOccupantsByAuthority(realm string, brokerUID uint32) map[string]*proto.AgentOccupant {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	linMap := s.computeLineageMapLocked()
+	type candidate struct {
+		visit uint32
+		occ   *proto.AgentOccupant
+	}
+	chosen := map[string]candidate{}
+	for _, rec := range s.byHandle {
+		if rec.Realm != realm || rec.BrokerUID != brokerUID || rec.Status != "live" || rec.Unverified {
+			continue
+		}
+		for i := range rec.Visits {
+			v := &rec.Visits[i]
+			if v.EndedAt != nil || !v.Authority.Valid() {
+				continue
+			}
+			ak := authorityKey(v.Authority)
+			if prev, exists := chosen[ak]; exists && prev.visit >= v.Visit {
+				continue
+			}
+			state := rec.LiveState
+			if state == "" {
+				state = proto.AgentStateUnknown
+			}
+			presence := rec.LivePresence
+			if presence == "" {
+				presence = proto.AgentPresenceReported
+			}
+			occ := &proto.AgentOccupant{
+				Kind:         rec.Kind,
+				ID:           rec.AgentID,
+				Role:         rec.Role,
+				State:        state,
+				Presence:     presence,
+				LaunchCWD:    rec.LaunchCWD,
+				Title:        rec.Title,
+				Handle:       rec.Handle,
+				Alias:        rec.Alias,
+				FirstSeenAt:  rec.FirstSeenAt.Unix(),
+				LastActiveAt: rec.LastActiveAt.Unix(),
+				Revision:     rec.Revision,
+			}
+			if ln, ok := linMap[rec.Handle]; ok && (ln.ParentHandle != "" || ln.ParentAgentID != "") {
+				occ.Lineage = &proto.AgentOccupantLineage{
+					ParentHandle:  ln.ParentHandle,
+					ParentLabel:   ln.ParentLabel,
+					ParentAgentID: ln.ParentAgentID,
+					Kind:          ln.Kind,
+					Source:        ln.Source,
+				}
+			}
+			chosen[ak] = candidate{visit: v.Visit, occ: occ}
+		}
+	}
+	if len(chosen) == 0 {
+		return nil
+	}
+	out := make(map[string]*proto.AgentOccupant, len(chosen))
+	for ak, cand := range chosen {
+		out[ak] = cand.occ
+	}
+	return out
 }
 
 func (s *agentRegistryStore) realmHasLiveRecords(realm string) bool {

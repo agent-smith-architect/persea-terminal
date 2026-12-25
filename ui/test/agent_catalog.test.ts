@@ -4,10 +4,13 @@ const path = require("node:path") as { join(...parts: string[]): string };
 const nodeProcess = require("node:process") as { cwd(): string };
 import {
   BUILTIN_AGENT_PROVIDERS,
+  DEFAULT_LAUNCH_COMMAND_BY_PROVIDER,
+  EPHEMERAL_LAUNCH_PROVIDERS,
   FORK_SUPPORTED_PROVIDERS,
   agentDisplayTitle,
   agentProviderDescriptor,
   buildAgentDescriptorJSON,
+  buildBasedOnPastAgentCommand,
   buildSafeAgentForkCommand,
   canonicalAgentKind,
   effectiveLiveAgentActivity,
@@ -17,22 +20,29 @@ import {
   formatAgentRefLine,
   formatAgentTime,
   formatAgentTooltip,
+  isAgentPathCopyable,
   isForkSupportedProvider,
+  normalizeComparablePath,
   parseAgentOccupant,
+  pathsDiffer,
   presentAgentState,
   sessionMatchesAgentSearch,
   validAgentHandle,
   validateForkCommandPrefix,
+  validateLaunchCommandWord,
   type AgentReferableSession,
 } from "../src/agent_catalog";
 import {
   DEFAULT_AGENT_PREFERENCES,
+  effectiveAgentForkPrefix,
+  effectiveAgentLaunchCommand,
   isAgentOccupantEnabled,
   isAgentProviderEnabled,
   isAgentVisibleInAgentsView,
   knownAgentProviderKinds,
   readAgentPreferences,
   setAgentForkCommandPrefix,
+  setAgentLaunchCommand,
   setAgentProviderEnabled,
   writeAgentPreferences,
 } from "../src/agent_preferences";
@@ -346,6 +356,59 @@ function equal<T>(actual: T, expected: T, message?: string): void {
   equal(rereadPref.forkCommandPrefix.codex, "codex --profile review", "fork prefix persists");
   const rejectedPref = setAgentForkCommandPrefix(rereadPref, "codex", "codex && evil");
   equal(rejectedPref.forkCommandPrefix.codex, undefined, "invalid fork prefix never persisted");
+
+  // 6. First-class CWD helpers (copy safety & trailing-slash normalization).
+  equal(normalizeComparablePath("/srv/app///"), "/srv/app");
+  equal(normalizeComparablePath("/"), "/");
+  equal(pathsDiffer("/srv/app", "/srv/app/"), false, "trailing slash does not count as drift");
+  equal(pathsDiffer("/srv/app", "/srv/app/sub"), true, "distinct subdirs count as drift");
+  equal(pathsDiffer("/srv/app", ""), false, "missing path does not count as drift");
+  equal(isAgentPathCopyable("/srv/app"), true);
+  equal(isAgentPathCopyable("/srv/app", true), false, "lossy path must not be copyable");
+  equal(isAgentPathCopyable(`/${"a".repeat(255)}`), false, "256-char possibly truncated path must not be copyable");
+  equal(isAgentPathCopyable(""), false);
+
+  // 7. Ephemeral agent launcher command word validation, preferences & based-on-past builder.
+  equal(EPHEMERAL_LAUNCH_PROVIDERS.join(","), "claude,codex,antigravity");
+  equal(DEFAULT_LAUNCH_COMMAND_BY_PROVIDER.claude, "claude");
+  equal(DEFAULT_LAUNCH_COMMAND_BY_PROVIDER.codex, "codex");
+  equal(DEFAULT_LAUNCH_COMMAND_BY_PROVIDER.antigravity, "agy");
+
+  const validWord = validateLaunchCommandWord("ccdsk");
+  assert(validWord.ok && validWord.value === "ccdsk", "bare alias ccdsk accepted");
+  const validPath = validateLaunchCommandWord("/usr/local/bin/codex");
+  assert(validPath.ok && validPath.value === "/usr/local/bin/codex", "bare path accepted");
+  const blankWord = validateLaunchCommandWord("   ");
+  assert(blankWord.ok && blankWord.value === "", "blank resets to default");
+  equal(validateLaunchCommandWord("claude --dangerously-skip-permissions").ok, false, "flags rejected in bare command word");
+  equal(validateLaunchCommandWord("ccdsk; id").ok, false, "shell metachars rejected");
+  equal(validateLaunchCommandWord("ccdsk\nid").ok, false, "newlines rejected");
+  equal(validateLaunchCommandWord("-bad").ok, false, "leading dash rejected");
+  equal(validateLaunchCommandWord("a".repeat(65)).ok, false, "over-length command rejected");
+
+  const withLaunch = writeAgentPreferences(
+    setAgentLaunchCommand(setAgentLaunchCommand(DEFAULT_AGENT_PREFERENCES, "claude", "ccdsk"), "antigravity", "agdsk"),
+    store,
+  );
+  equal(effectiveAgentLaunchCommand(withLaunch, "claude"), "ccdsk");
+  equal(effectiveAgentLaunchCommand(withLaunch, "codex"), "codex");
+  equal(effectiveAgentLaunchCommand(withLaunch, "antigravity"), "agdsk");
+  equal(effectiveAgentForkPrefix(withLaunch, "claude"), "ccdsk", "fork prefix inherits launchCommand when unset");
+  equal(effectiveAgentForkPrefix(withLaunch, "codex"), undefined, "fork prefix stays undefined when both unset");
+  const withExplicitFork = setAgentForkCommandPrefix(withLaunch, "claude", "claude --model=opus");
+  equal(effectiveAgentForkPrefix(withExplicitFork, "claude"), "claude --model=opus", "explicit forkCommandPrefix overrides launchCommand");
+  const rereadLaunch = readAgentPreferences(store);
+  equal(rereadLaunch.launchCommand.claude, "ccdsk", "launchCommand persists across reloads");
+  equal(rereadLaunch.launchCommand.antigravity, "agdsk", "antigravity launchCommand persists across reloads");
+
+  const pastCmd = buildBasedOnPastAgentCommand({ provider: "claude", launchCwd: "/srv/team/my'app", commandWord: "ccdsk" });
+  assert(pastCmd.ok, "based-on-past builds safe cd && cmd");
+  equal(pastCmd.command, `cd -- '/srv/team/my'\\''app' && ccdsk`);
+  const pastDefault = buildBasedOnPastAgentCommand({ provider: "antigravity", launchCwd: "/srv/team/app" });
+  assert(pastDefault.ok && pastDefault.command === `cd -- '/srv/team/app' && agy`, "based-on-past uses default agy word");
+  equal(buildBasedOnPastAgentCommand({ provider: "codex", launchCwd: "" }).ok, false, "empty cwd rejected");
+  equal(buildBasedOnPastAgentCommand({ provider: "codex", launchCwd: "relative/dir" }).ok, false, "relative cwd rejected");
+  equal(buildBasedOnPastAgentCommand({ provider: "codex", launchCwd: "/srv/app", commandWord: "codex --bad" }).ok, false, "unsafe command word rejected");
 }
 
 console.log("agent_catalog & agent_preferences unit tests PASS");

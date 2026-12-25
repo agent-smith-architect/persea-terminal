@@ -21,6 +21,9 @@ export type AgentRegistryTerminal = Readonly<{
   server: string;
   name: string;
   alias?: string;
+  ephemeral?: boolean;
+  panePath?: string;
+  panePathLossy?: boolean;
   draftScope?: string;
   visits: number;
   firstSeenAt: number;
@@ -50,6 +53,7 @@ export type AgentRegistryVisit = Readonly<{
   server: string;
   terminal: string;
   alias?: string;
+  ephemeral?: boolean;
   startedAt: string;
   lastActiveAt: string;
   endedAt?: string;
@@ -64,6 +68,9 @@ export type AgentRegistryLive = Readonly<{
   draftScope?: string;
   server?: string;
   terminal?: string;
+  ephemeral?: boolean;
+  panePath?: string;
+  panePathLossy?: boolean;
   visit?: number;
 }>;
 
@@ -233,6 +240,9 @@ export function parseAgentRegistryRecord(raw: unknown): AgentRegistryRecord | un
       ...(str(lv.draft_scope) ? { draftScope: str(lv.draft_scope) } : {}),
       ...(str(lv.server) ? { server: str(lv.server) } : {}),
       ...(str(lv.terminal) ? { terminal: str(lv.terminal) } : {}),
+      ...(lv.ephemeral === true ? { ephemeral: true } : {}),
+      ...(str(lv.pane_path) ? { panePath: str(lv.pane_path) } : {}),
+      ...(lv.pane_path_lossy === true ? { panePathLossy: true } : {}),
       ...(num(lv.visit) ? { visit: num(lv.visit) } : {}),
     });
   }
@@ -251,6 +261,9 @@ export function parseAgentRegistryRecord(raw: unknown): AgentRegistryRecord | un
         server: tServer,
         name: tName,
         ...(str(t.alias) ? { alias: str(t.alias) } : {}),
+        ...(t.ephemeral === true ? { ephemeral: true } : {}),
+        ...(str(t.pane_path) ? { panePath: str(t.pane_path) } : {}),
+        ...(t.pane_path_lossy === true ? { panePathLossy: true } : {}),
         ...(str(t.draft_scope) ? { draftScope: str(t.draft_scope) } : {}),
         visits: num(t.visits) ?? 1,
         firstSeenAt: num(t.first_seen_at) ?? firstSeenAt,
@@ -325,6 +338,7 @@ export function parseAgentRegistryRecord(raw: unknown): AgentRegistryRecord | un
         server,
         terminal,
         ...(str(v.alias) ? { alias: str(v.alias) } : {}),
+        ...(v.ephemeral === true ? { ephemeral: true } : {}),
         startedAt,
         lastActiveAt: vLastActiveAt,
         ...(str(v.ended_at) ? { endedAt: str(v.ended_at) } : {}),

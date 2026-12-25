@@ -1,3 +1,4 @@
+import { parseAgentOccupant, type SessionAgentOccupant } from "./agent_catalog";
 import { boundedFetch } from "./bounded_fetch";
 import { csrfTokenOrRefresh } from "./csrf_refresh";
 import type { DashboardInventory, DashboardSession, UnifiedSessionProjection } from "./dashboard";
@@ -31,6 +32,8 @@ export type EphemeralShellSummary = Readonly<{
   busy: boolean;
   createdAt?: number;
   canStageImages?: true;
+  sourceApplied?: true;
+  agent?: SessionAgentOccupant;
   unified?: UnifiedSessionProjection;
 }>;
 
@@ -192,6 +195,7 @@ export function parseEphemeralShellSummary(raw: unknown): EphemeralShellSummary 
   const height = asSafeInt(obj.height, 1);
   const workspaceScope = typeof obj.workspace_scope === "string" && obj.workspace_scope.length > 0 ? obj.workspace_scope : undefined;
   const createdAt = asSafeInt(obj.created_at, 1);
+  const agent = parseAgentOccupant(obj.agent);
   const unified = parseUnifiedProjection(obj.unified);
   return Object.freeze({
     realm,
@@ -209,6 +213,8 @@ export function parseEphemeralShellSummary(raw: unknown): EphemeralShellSummary 
     busy: obj.busy === true,
     ...(createdAt !== undefined ? { createdAt } : {}),
     ...(obj.can_stage_images === true ? { canStageImages: true as const } : {}),
+    ...(obj.source_applied === true ? { sourceApplied: true as const } : {}),
+    ...(agent ? { agent } : {}),
     ...(unified ? { unified } : {}),
   });
 }
@@ -395,6 +401,8 @@ export async function createEphemeralShell(
     realm: string;
     server: string;
     sourceBinding?: string;
+    sourceAliasHandle?: string;
+    sourceAgent?: string;
     columns?: number;
     rows?: number;
     workspaceScope?: string;
@@ -408,6 +416,8 @@ export async function createEphemeralShell(
     server: opts.server,
   };
   if (opts.sourceBinding) payload.source_binding = opts.sourceBinding;
+  else if (opts.sourceAliasHandle) payload.source_alias_handle = opts.sourceAliasHandle;
+  else if (opts.sourceAgent) payload.source_agent = opts.sourceAgent;
   if (opts.columns !== undefined && opts.rows !== undefined) {
     payload.columns = opts.columns;
     payload.rows = opts.rows;

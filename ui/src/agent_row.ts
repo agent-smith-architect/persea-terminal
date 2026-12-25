@@ -8,6 +8,7 @@ import {
   formatAgentHandoffBlock,
   formatAgentTime,
   formatAgentTooltip,
+  pathsDiffer,
   presentAgentState,
   shortAgentID,
 } from "./agent_catalog";
@@ -34,6 +35,7 @@ export type AgentRowModel = Readonly<{
   currentLabel?: string; // "Active" (workspace focused pane) | "Current" (standalone)
   inPane?: boolean;      // true if open in sibling pane of same workspace
   paneState?: AgentPaneState;
+  ephemeral?: boolean;
   finished?: boolean;    // transitioned working -> idle while pane was not viewed
   aliasOverride?: string;
   editing?: boolean;
@@ -58,6 +60,7 @@ export type AgentRowCallbacks = Readonly<{
   onActivate: (session: DashboardSession, event: MouseEvent) => void;
   onInsertRef?: (text: string, session: DashboardSession, expectedScope?: string) => boolean;
   onEdit?: (session: DashboardSession, trigger: HTMLButtonElement) => void;
+  onOpenLineage?: (targetHandle: string) => void;
   onAnnounce?: (message: string) => void;
   getDestinationRealm?: () => string | undefined;
   getInsertTarget?: () => AgentInsertTarget | undefined;
@@ -133,6 +136,46 @@ function makeLineageCuePart(
   return span;
 }
 
+function makeLineageActionButton(doc: Document): HTMLButtonElement {
+  const btn = doc.createElement("button");
+  btn.type = "button";
+  btn.className = "persea-agent-row__act persea-agent-row__lineage-btn";
+  btn.dataset.refAction = "lineage";
+  btn.hidden = true;
+  btn.append(forkIcon(undefined, doc));
+  return btn;
+}
+
+function syncLineageActionButton(
+  btn: HTMLButtonElement | undefined,
+  lineage: Readonly<{ parentHandle?: string; parentLabel?: string; parentAgentId?: string; kind?: "fork" | "spawn" | "continuation" }> | undefined,
+  jumpHandle: string | undefined,
+  doc: Document,
+): void {
+  if (!btn) return;
+  const target = jumpHandle || lineage?.parentHandle;
+  const rawLabel = lineage?.parentLabel || lineage?.parentHandle || shortAgentID(lineage?.parentAgentId, 8);
+  if (!lineage || !target || !rawLabel) {
+    btn.hidden = true;
+    delete btn.dataset.lineageHandle;
+    return;
+  }
+  const relWord = lineage.kind === "spawn" ? "Spawned from" : lineage.kind === "continuation" ? "Continued from" : "Forked from";
+  const fullRef = lineage.parentLabel && lineage.parentHandle
+    ? `${lineage.parentLabel} (${lineage.parentHandle})`
+    : rawLabel;
+  const icon = lineage.kind === "spawn"
+    ? spawnIcon(undefined, doc)
+    : lineage.kind === "continuation"
+      ? continuationIcon(undefined, doc)
+      : forkIcon(undefined, doc);
+  btn.replaceChildren(icon);
+  btn.hidden = false;
+  btn.dataset.lineageHandle = target;
+  btn.title = `${relWord} ${fullRef} \u2014 view lineage`;
+  btn.setAttribute("aria-label", `${relWord} ${fullRef}, view lineage`);
+}
+
 function setFeedbackIcon(
   btn: HTMLButtonElement,
   kind: "insert" | "copy",
@@ -203,6 +246,7 @@ export function createAgentRow(
   const actions = doc.createElement("span");
   actions.className = "persea-agent-row__actions";
 
+  const lineageBtn = callbacks.onOpenLineage ? makeLineageActionButton(doc) : undefined;
   const insertBtn = doc.createElement("button");
   insertBtn.type = "button";
   insertBtn.className = "persea-agent-row__act";
@@ -216,6 +260,7 @@ export function createAgentRow(
   copyBtn.append(copyIcon(undefined, doc));
 
   const editBtn = callbacks.onEdit ? makeEditButton(doc) : undefined;
+  if (lineageBtn) actions.append(lineageBtn);
   if (editBtn) {
     root.dataset.actionCount = "3";
     actions.append(insertBtn, copyBtn, editBtn);
@@ -230,6 +275,13 @@ export function createAgentRow(
   let changeTimer: ReturnType<typeof setTimeout> | undefined;
   let insertBusy = false;
   let copyBusy = false;
+
+  lineageBtn?.addEventListener("click", (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    const target = lineageBtn.dataset.lineageHandle;
+    if (target) callbacks.onOpenLineage?.(target);
+  });
 
   const clearTimers = (): void => {
     if (insertTimer !== undefined) { clearTimeout(insertTimer); insertTimer = undefined; }
@@ -463,7 +515,7 @@ export function createAgentRow(
         alias: effectiveAlias,
         title: agent.title,
         providerKind: agent.kind,
-        launchCwd: agent.launchCwd || session.panePath,
+        launchCwd: agent.launchCwd,
         terminalName: session.aliases[0]?.displayAlias || session.name,
       })
       : (session.aliases[0]?.displayAlias || session.name);
@@ -526,7 +578,8 @@ export function createAgentRow(
       pills.push(makePill("Done", "done"));
     }
     const roleText = agentRoleLabel(agent?.role);
-    if (roleText) pills.push(makePill(roleText));
+    if (next.ephemeral) pills.push(makePill("Quick shell"));
+    if (roleText && roleText !== "Quick shell") pills.push(makePill(roleText));
     if (!next.current && !next.selectable && !next.openInNewTab) pills.push(makePill("No browser access"));
     pillsWrap.replaceChildren(...pills);
 
@@ -546,11 +599,24 @@ export function createAgentRow(
       const linPart = makeLineageCuePart(agent.lineage, doc);
       if (linPart) parts.push(linPart);
     }
+    syncLineageActionButton(lineageBtn, agent?.lineage, agent?.handle, doc);
     if (agent?.title && effectiveAlias && agent.title !== effectiveAlias) {
       parts.push(makePart(agent.title, "persea-agent-row__part--dir"));
     }
-    const dirTail = compactDirectoryTail(agent?.launchCwd || session.panePath, 2);
-    if (dirTail) parts.push(makePart(dirTail, "persea-agent-row__part--dir", undefined, agent?.launchCwd || session.panePath));
+    const launchDir = agent?.launchCwd?.trim() || "";
+    const liveDir = session.panePath?.trim() || "";
+    const cwdDrifted = pathsDiffer(launchDir, liveDir);
+    const primaryDir = launchDir || liveDir;
+    const dirTail = compactDirectoryTail(primaryDir, 2);
+    if (dirTail) {
+      const dirText = cwdDrifted ? `${dirTail} \u2197` : dirTail;
+      const dirTitle = cwdDrifted
+        ? `Launch dir: ${launchDir}\nNow in: ${liveDir}`
+        : launchDir
+          ? `Launch dir: ${launchDir}`
+          : `Now in: ${liveDir}`;
+      parts.push(makePart(dirText, cwdDrifted ? "persea-agent-row__part--dir persea-agent-row__cwd-drift" : "persea-agent-row__part--dir", undefined, dirTitle));
+    }
     if (next.extraWorkspaces.length > 0) {
       parts.push(makePart(`+${next.extraWorkspaces.length}`, undefined, undefined, `Also in: ${next.extraWorkspaces.join(", ")}`));
     }
@@ -706,6 +772,7 @@ export type PastAgentRowCallbacks = Readonly<{
   onActivate?: (record: AgentRegistryRecord, event: MouseEvent) => void;
   onInsertRef?: (text: string, record: AgentRegistryRecord, expectedScope?: string) => boolean;
   onEdit?: (record: AgentRegistryRecord, trigger: HTMLButtonElement) => void;
+  onOpenLineage?: (targetHandle: string) => void;
   onAnnounce?: (message: string) => void;
   getDestinationRealm?: () => string | undefined;
   getInsertTarget?: () => AgentInsertTarget | undefined;
@@ -766,6 +833,7 @@ export function createPastAgentRow(
   const actions = doc.createElement("span");
   actions.className = "persea-agent-row__actions";
 
+  const lineageBtn = callbacks.onOpenLineage ? makeLineageActionButton(doc) : undefined;
   const insertBtn = doc.createElement("button");
   insertBtn.type = "button";
   insertBtn.className = "persea-agent-row__act";
@@ -779,6 +847,7 @@ export function createPastAgentRow(
   copyBtn.append(copyIcon(undefined, doc));
 
   const editBtn = callbacks.onEdit ? makeEditButton(doc) : undefined;
+  if (lineageBtn) actions.append(lineageBtn);
   if (editBtn) {
     root.dataset.actionCount = "3";
     actions.append(insertBtn, copyBtn, editBtn);
@@ -792,6 +861,13 @@ export function createPastAgentRow(
   let editTimer: ReturnType<typeof setTimeout> | undefined;
   let insertBusy = false;
   let copyBusy = false;
+
+  lineageBtn?.addEventListener("click", (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    const target = lineageBtn.dataset.lineageHandle;
+    if (target) callbacks.onOpenLineage?.(target);
+  });
 
   const clearTimers = (): void => {
     if (insertTimer !== undefined) { clearTimeout(insertTimer); insertTimer = undefined; }
@@ -1056,13 +1132,27 @@ export function createPastAgentRow(
     handlePart.textContent = record.handle;
     parts.push(handlePart);
     if (record.lineage && (record.lineage.parentHandle || record.lineage.parentAgentId)) {
-      const linPart = makeLineageCuePart({
+      const pastLineage = {
         ...(record.lineage.parentHandle ? { parentHandle: record.lineage.parentHandle } : {}),
         ...(record.lineage.parent?.label ? { parentLabel: record.lineage.parent.label } : {}),
         ...(record.lineage.parentAgentId ? { parentAgentId: record.lineage.parentAgentId } : {}),
         ...(record.lineage.kind ? { kind: record.lineage.kind } : {}),
-      }, doc);
+      };
+      const linPart = makeLineageCuePart(pastLineage, doc);
       if (linPart) parts.push(linPart);
+      syncLineageActionButton(lineageBtn, pastLineage, record.handle, doc);
+    } else {
+      syncLineageActionButton(lineageBtn, undefined, undefined, doc);
+    }
+    if (record.launchCwd) {
+      const pastDirTail = compactDirectoryTail(record.launchCwd, 2);
+      if (pastDirTail) {
+        const dirPart = doc.createElement("span");
+        dirPart.className = "persea-agent-row__part persea-agent-row__part--dir";
+        dirPart.textContent = pastDirTail;
+        dirPart.title = `Launch dir: ${record.launchCwd}`;
+        parts.push(dirPart);
+      }
     }
     line2.replaceChildren(...parts);
 

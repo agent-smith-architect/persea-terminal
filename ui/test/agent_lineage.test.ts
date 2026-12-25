@@ -21,6 +21,9 @@ function makeRec(
     parentAgentId: string;
     kind: "fork" | "spawn" | "continuation";
     alias: string;
+    description: string;
+    launchCwd: string;
+    ephemeral: boolean;
   }> = {},
 ): AgentRegistryRecord {
   const first = opts.firstSeenAt ?? 1_790_000_000;
@@ -31,11 +34,14 @@ function makeRec(
     provider: Object.freeze({ kind: "codex", label: "Codex", monogram: "CX" }),
     agentId: `id-${handle}`,
     ...(opts.alias ? { alias: opts.alias } : {}),
+    ...(opts.description ? { description: opts.description } : {}),
+    ...(opts.launchCwd ? { launchCwd: opts.launchCwd } : {}),
     status: opts.status ?? "past",
     firstSeenAt: first,
     lastActiveAt: last,
     ...(opts.status === "live" ? {} : { endedAt: last }),
     revision: "1",
+    ...(opts.status === "live" && opts.ephemeral ? { live: Object.freeze({ state: "idle" as const, presence: "reported", ephemeral: true }) } : {}),
     ...((opts.parentHandle || opts.parentAgentId)
       ? {
         lineage: Object.freeze({
@@ -45,7 +51,9 @@ function makeRec(
         }),
       }
       : {}),
-    terminals: Object.freeze([]),
+    terminals: opts.ephemeral
+      ? Object.freeze([Object.freeze({ realm: "local", server: "default", name: `persea-ephem-${handle.slice(-6)}`, ephemeral: true, visits: 1, firstSeenAt: first, lastSeenAt: last, alive: opts.status === "live" })])
+      : Object.freeze([]),
     workspaces: Object.freeze([]),
     currentWorkspaces: Object.freeze([]),
     visitCount: 1,
@@ -164,6 +172,55 @@ function makeRec(
     ensureVisibleHandle: "ag_big00015",
   });
   assert(jumped.nodes.some((n) => n.key === "ag_big00015"), "ensureVisibleHandle reveals deeply nested target through collapsed ancestors");
+}
+
+// 7. PR B: parentCwd propagation, default-collapsed past trees, and ended unnamed ephemeral noise pruning.
+{
+  const records = [
+    makeRec("ag_live0001", { status: "live", firstSeenAt: 100, launchCwd: "/srv/app" }),
+    makeRec("ag_live0002", { status: "live", firstSeenAt: 110, parentHandle: "ag_live0001", launchCwd: "/srv/app/sub", ephemeral: true }),
+    makeRec("ag_ephm0003", { status: "past", firstSeenAt: 115, parentHandle: "ag_live0001", launchCwd: "/srv/app", ephemeral: true }),
+    makeRec("ag_ephm0004", { status: "past", firstSeenAt: 118, parentHandle: "ag_live0001", alias: "Kept note", ephemeral: true }),
+    makeRec("ag_past0001", { status: "past", firstSeenAt: 50, launchCwd: "/srv/old" }),
+    makeRec("ag_past0002", { status: "past", firstSeenAt: 60, parentHandle: "ag_past0001", launchCwd: "/srv/old" }),
+  ];
+
+  const pruned = buildLineageForest(records, {
+    defaultCollapsePastTrees: true,
+    hideEndedNoiseEphemeral: true,
+  });
+  equal(pruned.hiddenEphemeralCount, 1, "hides unnamed/undescribed childless ended ephemeral leaf");
+  assert(!pruned.nodes.some((n) => n.key === "ag_ephm0003"), "unnamed ended ephemeral leaf hidden");
+  assert(pruned.nodes.some((n) => n.key === "ag_ephm0004"), "aliased ended ephemeral leaf kept");
+  assert(pruned.nodes.some((n) => n.key === "ag_live0002"), "live ephemeral child kept");
+
+  const childLive = pruned.nodes.find((n) => n.key === "ag_live0002")!;
+  equal(childLive.parentCwd, "/srv/app", "propagates parent launchCwd to child node");
+
+  const pastRoot = pruned.nodes.find((n) => n.key === "ag_past0001")!;
+  equal(pastRoot.collapsed, true, "fully-past tree collapses at root by default");
+  assert(!pruned.nodes.some((n) => n.key === "ag_past0002"), "collapsed past child omitted until expanded");
+
+  const revealed = buildLineageForest(records, {
+    defaultCollapsePastTrees: true,
+    hideEndedNoiseEphemeral: true,
+    ensureVisibleHandle: "ag_past0002",
+  });
+  assert(revealed.nodes.some((n) => n.key === "ag_past0002"), "ensureVisibleHandle opens default-collapsed past tree");
+
+  // Regression: hiding subagents via matchedHandles with filterActive=false must
+  // NOT disable ended-ephemeral pruning or default collapse of fully-past trees.
+  const nonSubagentHandles = new Set(records.map((r) => r.handle));
+  const subagentFiltered = buildLineageForest(records, {
+    matchedHandles: nonSubagentHandles,
+    filterActive: false,
+    defaultCollapsePastTrees: true,
+    hideEndedNoiseEphemeral: true,
+  });
+  equal(subagentFiltered.hiddenEphemeralCount, 1, "subagent hiding (filterActive=false) still prunes ended ephemeral noise");
+  assert(!subagentFiltered.nodes.some((n) => n.key === "ag_eph00001"), "unnamed ended ephemeral leaf still hidden when filterActive=false");
+  const pastRootWithSubFilter = subagentFiltered.nodes.find((n) => n.key === "ag_past0001")!;
+  equal(pastRootWithSubFilter.collapsed, true, "fully-past tree still collapses by default when filterActive=false");
 }
 
 console.log("agent_lineage unit tests PASS");

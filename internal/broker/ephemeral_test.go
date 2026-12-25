@@ -1052,3 +1052,61 @@ func TestEphemeralBirthGeometryWorkspaceScopeMigrationAndPromoteCleanup(t *testi
 		t.Fatalf("promoted session must refuse ephemeral_set_scope with not_ephemeral: %+v", afterPromoteScope)
 	}
 }
+
+func TestEphemeralInventoryIsolationAndBusyReaperGuard(t *testing.T) {
+	if testing.Short() {
+		t.Skip("real tmux ephemeral inventory & busy reaper check")
+	}
+	h := newEphemeralTestHarness(t, 8, 4, 5*time.Minute)
+
+	// Create one ephemeral shell and run a foreground command inside it so it is busy.
+	resp := callBrokerControl(t, func(w *lockedWriter) {
+		h.server.ephemeralCreate(w, proto.Control{Type: proto.ControlEphemeralCreate, ServerLabel: "main"})
+	})
+	if resp.Type != proto.ControlEphemeralCreateOk || resp.Ephemeral == nil {
+		t.Fatalf("ephemeral_create failed: %+v", resp)
+	}
+	auth := resp.Ephemeral.Authority
+	ephemName := resp.Ephemeral.Name
+
+	// 1. Broker inventory MUST keep ephemeral sessions out of r.Sessions while exposing them in r.EphemeralSessions.
+	inv := callBrokerControl(t, func(w *lockedWriter) { h.server.inventory(w) })
+	if inv.Type != "inventory_ok" || len(inv.Servers) != 1 {
+		t.Fatalf("unexpected inventory: %+v", inv)
+	}
+	for _, s := range inv.Servers[0].Sessions {
+		if s.Authority.SessionID == auth.SessionID || s.Name == ephemName {
+			t.Fatalf("ephemeral session %s leaked into ordinary Sessions: %+v", ephemName, s)
+		}
+	}
+	foundEphem := false
+	for _, s := range inv.Servers[0].EphemeralSessions {
+		if s.Authority.SessionID == auth.SessionID && s.Name == ephemName {
+			foundEphem = true
+		}
+	}
+	if !foundEphem {
+		t.Fatalf("expected ephemeral session %s in EphemeralSessions, got %+v", ephemName, inv.Servers[0].EphemeralSessions)
+	}
+
+	// 2. Start a foreground sleep command so the pane is busy; reaping past grace MUST skip it!
+	h.disposable.run("send-keys", "-t", "="+auth.SessionID+":", "sleep 60", "Enter")
+	deadline := time.Now().Add(4 * time.Second)
+	for {
+		busy, _, err := inspectSessionBusy(h.tmuxServer, auth.SessionID)
+		if err == nil && busy {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for sleep 60 to mark ephemeral pane busy")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	h.now = h.now.Add(10 * time.Minute)
+	if reaped := h.server.reapDetachedEphemerals(); reaped != 0 {
+		t.Fatalf("busy ephemeral shell must not be reaped, got reaped=%d", reaped)
+	}
+	if _, err := details(h.tmuxServer, auth.SessionID); err != nil {
+		t.Fatalf("busy ephemeral shell was destroyed during reap: %v", err)
+	}
+}

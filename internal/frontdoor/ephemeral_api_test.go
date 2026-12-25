@@ -335,3 +335,183 @@ func TestEphemeralDocumentMetaTag(t *testing.T) {
 		t.Fatalf("expected persea-ephemeral-api meta tag, status=%d body=%q", w.Code, w.Body.String())
 	}
 }
+
+func TestEphemeralCreateSourceAliasHandleAndSourceAgentAndListAgent(t *testing.T) {
+	uid := uint32(os.Getuid())
+	ephemAuth := ephemeralTestAuthority("r", "s", "$9")
+	srcSessAuth := ephemeralTestAuthority("r", "s", "$3")
+	agentSessAuth := ephemeralTestAuthority("r", "s", "$5")
+	var seen []proto.Control
+	sock, drain := stubCreateBroker(t, func(ctrl proto.Control) proto.Control {
+		seen = append(seen, ctrl)
+		switch ctrl.Type {
+		case proto.ControlEphemeralCreate:
+			return proto.Control{
+				Type: proto.ControlEphemeralCreateOk,
+				Ephemeral: &proto.EphemeralSessionInfo{
+					Authority:     ephemAuth,
+					Name:          "persea-ephem-0123456789abcdef",
+					PanePath:      "/srv/project",
+					PaneCommand:   "bash",
+					SourceApplied: ctrl.SourceAuthority != nil,
+					Unified:       &proto.UnifiedSessionState{State: proto.UnifiedSessionOpen, Origin: proto.UnifiedOriginBirth},
+				},
+			}
+		case proto.ControlEphemeralList:
+			return proto.Control{
+				Type: proto.ControlEphemeralListOk,
+				EphemeralServers: []proto.EphemeralServerStatus{
+					{Server: "s", Status: "ok", MaxSessions: 12, DetachedTTLSeconds: 0},
+				},
+				EphemeralSessions: []proto.EphemeralSessionInfo{{
+					Authority:   ephemAuth,
+					Name:        "persea-ephem-0123456789abcdef",
+					PanePath:    "/srv/project",
+					PaneCommand: "claude",
+					Busy:        true,
+					Unified:     &proto.UnifiedSessionState{State: proto.UnifiedSessionOpen, Origin: proto.UnifiedOriginBirth},
+				}},
+			}
+		default:
+			return proto.Control{Type: "error", Code: "unexpected"}
+		}
+	})
+
+	stateDir := filepath.Join(t.TempDir(), "state")
+	if err := os.Mkdir(stateDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	aliasPath := filepath.Join(stateDir, "aliases.json")
+	cfg := config.Front{
+		Realms: []config.Realm{
+			{Name: "r", Socket: sock, BrokerUID: uid, BrokerUIDConfigured: true},
+		},
+		HandleTTLSeconds: 60,
+		HandleCapacity:   32,
+		AliasStorePath:   aliasPath,
+	}
+	srv := newServer(cfg, ".", "127.0.0.1:8080")
+	t.Cleanup(func() { srv.agentRegistry.close() })
+	h := srv.handler()
+
+	// Seed a live agent on agentSessAuth and another on ephemAuth (ephemeral visit).
+	sums, _, _, err := srv.agentRegistry.observeRealm(agentRealmObservation{
+		Realm:           "r",
+		BrokerUID:       uid,
+		Fetch:           realmFetch{started: 1, ended: 2},
+		CompleteServers: map[string]bool{"s": true},
+		Sessions: []agentObservedSession{
+			{
+				Server:    "s",
+				Terminal:  "work",
+				Authority: agentSessAuth,
+				Agent: &proto.AgentOccupant{
+					Kind: "codex", ID: "01a2991c-0005-7000-8000-000000000005",
+					State: proto.AgentStateWorking, Presence: proto.AgentPresenceReported, LaunchCWD: "/srv/agent-cwd",
+				},
+				Witness: &proto.AgentWitness{PaneID: "%5", MarkerGen: "gen-5", Source: proto.AgentWitnessSourceHook, Evidence: proto.AgentWitnessCorroborated, ReadEligible: true},
+			},
+			{
+				Server:    "s",
+				Terminal:  "persea-ephem-0123456789abcdef",
+				Ephemeral: true,
+				Authority: ephemAuth,
+				Agent: &proto.AgentOccupant{
+					Kind: "claude", ID: "claude-ephem-1",
+					State: proto.AgentStateIdle, Presence: proto.AgentPresenceReported, LaunchCWD: "/srv/project", Title: "Quick Claude",
+				},
+				Witness: &proto.AgentWitness{PaneID: "%9", MarkerGen: "gen-9", Source: proto.AgentWitnessSourceHook, Evidence: proto.AgentWitnessCorroborated, ReadEligible: true},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("seed registry: %v", err)
+	}
+	agentHandle := sums[agentSummaryKey(agentSessAuth, "codex", "01a2991c-0005-7000-8000-000000000005")].Handle
+
+	// 1. source_alias_handle resolves an "alias" capability handle to srcSessAuth ($3).
+	aliasH, err := srv.handles.mint(srcSessAuth, "", "alias")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctrlH, err := srv.handles.mint(srcSessAuth, "", "control")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body1, _ := json.Marshal(map[string]any{"realm": "r", "server": "s", "source_alias_handle": aliasH})
+	w1 := httptest.NewRecorder()
+	h.ServeHTTP(w1, httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8080/api/ephemeral-shells", bytes.NewReader(body1)))
+	if w1.Code != http.StatusCreated {
+		t.Fatalf("create via source_alias_handle status=%d body=%q", w1.Code, w1.Body.String())
+	}
+	_ = drain()
+	if len(seen) != 1 || seen[0].SourceAuthority == nil || seen[0].SourceAuthority.SessionID != "$3" {
+		t.Fatalf("expected SourceAuthority $3 from alias handle, got %+v", seen)
+	}
+	var created1 ephemeralShellView
+	if err := json.Unmarshal(w1.Body.Bytes(), &created1); err != nil || !created1.SourceApplied {
+		t.Fatalf("expected source_applied=true on create response, err=%v body=%q", err, w1.Body.String())
+	}
+	seen = nil
+
+	// 2. A "control" handle passed in source_alias_handle MUST NOT resolve (falls back to nil SourceAuthority).
+	body2, _ := json.Marshal(map[string]any{"realm": "r", "server": "s", "source_alias_handle": ctrlH})
+	w2 := httptest.NewRecorder()
+	h.ServeHTTP(w2, httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8080/api/ephemeral-shells", bytes.NewReader(body2)))
+	if w2.Code != http.StatusCreated {
+		t.Fatalf("create with non-alias handle status=%d", w2.Code)
+	}
+	_ = drain()
+	if len(seen) != 1 || seen[0].SourceAuthority != nil {
+		t.Fatalf("control handle must not resolve in source_alias_handle, got %+v", seen)
+	}
+	seen = nil
+
+	// 3. source_agent resolves a live agent handle to its live session authority ($5).
+	body3, _ := json.Marshal(map[string]any{"realm": "r", "server": "s", "source_agent": agentHandle})
+	w3 := httptest.NewRecorder()
+	h.ServeHTTP(w3, httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8080/api/ephemeral-shells", bytes.NewReader(body3)))
+	if w3.Code != http.StatusCreated {
+		t.Fatalf("create via source_agent status=%d body=%q", w3.Code, w3.Body.String())
+	}
+	_ = drain()
+	if len(seen) != 1 || seen[0].SourceAuthority == nil || seen[0].SourceAuthority.SessionID != "$5" {
+		t.Fatalf("expected SourceAuthority $5 from source_agent, got %+v", seen)
+	}
+
+	// 4. GET /api/ephemeral-shells enriches shells with their live registered agent occupant.
+	lw := httptest.NewRecorder()
+	h.ServeHTTP(lw, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8080/api/ephemeral-shells", nil))
+	_ = drain()
+	if lw.Code != http.StatusOK {
+		t.Fatalf("list status=%d body=%q", lw.Code, lw.Body.String())
+	}
+	var listed struct {
+		Shells []ephemeralShellView `json:"shells"`
+	}
+	if err := json.Unmarshal(lw.Body.Bytes(), &listed); err != nil {
+		t.Fatal(err)
+	}
+	if len(listed.Shells) != 1 || listed.Shells[0].Agent == nil || listed.Shells[0].Agent.Kind != "claude" || listed.Shells[0].Agent.Title != "Quick Claude" {
+		t.Fatalf("expected live agent on ephemeralShellView, got %+v", listed.Shells)
+	}
+
+	// 5. Discover-only GET /api/ephemeral-shells ALSO populates read-only agent metadata without minting a handle.
+	discReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8080/api/ephemeral-shells", nil)
+	discReq.Header.Set("X-Persea-Ephemeral-Discover", "1")
+	dw := httptest.NewRecorder()
+	h.ServeHTTP(dw, discReq)
+	_ = drain()
+	if dw.Code != http.StatusOK {
+		t.Fatalf("discover status=%d body=%q", dw.Code, dw.Body.String())
+	}
+	var discovered struct {
+		Shells []ephemeralShellView `json:"shells"`
+	}
+	if err := json.Unmarshal(dw.Body.Bytes(), &discovered); err != nil {
+		t.Fatal(err)
+	}
+	if len(discovered.Shells) != 1 || discovered.Shells[0].Handle != "" || discovered.Shells[0].Agent == nil || discovered.Shells[0].Agent.Title != "Quick Claude" {
+		t.Fatalf("expected handle-free discover view with live agent, got %+v", discovered.Shells)
+	}
+}

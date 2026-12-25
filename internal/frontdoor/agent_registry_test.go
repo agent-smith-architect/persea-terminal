@@ -2580,3 +2580,130 @@ func TestAgentRegistryWave3ALastWorkspaceLaunchCWDAndIncarnationFilter(t *testin
 	}
 	reloaded.close()
 }
+
+func TestAgentRegistryEphemeralVisitPromotionAndLegacyRoleScrub(t *testing.T) {
+	t.Parallel()
+	store, regPath, clockPtr := newTestAgentRegistryStore(t)
+	uid := uint32(os.Getuid())
+	auth := testRegistryAuthority("local", "default", "$42", 1700042000)
+
+	// 1. Observe an agent inside an ephemeral shell (even if a legacy hook passes role="ephemeral").
+	sums, _, _, err := store.observeRealm(agentRealmObservation{
+		Realm:           "local",
+		BrokerUID:       uid,
+		Fetch:           realmFetch{started: 1, ended: 2},
+		CompleteServers: map[string]bool{"default": true},
+		Sessions: []agentObservedSession{
+			{
+				Server:    "default",
+				Terminal:  "persea-ephem-0123456789abcdef",
+				Ephemeral: true,
+				Authority: auth,
+				Agent: &proto.AgentOccupant{
+					Kind:       "claude",
+					ID:         "conv-ephem-promote-1",
+					Role:       proto.AgentRoleEphemeral,
+					State:      proto.AgentStateWorking,
+					Presence:   proto.AgentPresenceReported,
+					LaunchCWD:  "/srv/app",
+					ReportedAt: clockPtr.Unix(),
+				},
+				Witness: &proto.AgentWitness{
+					PaneID:       "%42",
+					MarkerGen:    "gen-ephem-1",
+					Source:       proto.AgentWitnessSourceHook,
+					Evidence:     proto.AgentWitnessCorroborated,
+					ReadEligible: true,
+				},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("observe ephemeral: %v", err)
+	}
+	handle := sums[agentSummaryKey(auth, "claude", "conv-ephem-promote-1")].Handle
+	rec, ok, err := store.get(handle)
+	if err != nil || !ok {
+		t.Fatalf("get ephemeral handle: ok=%v err=%v", ok, err)
+	}
+	if rec.Role != "" {
+		t.Fatalf("ephemeral shell must not stamp sticky role=ephemeral on record, got %q", rec.Role)
+	}
+	if len(rec.Visits) != 1 || !rec.Visits[0].Ephemeral {
+		t.Fatalf("expected visit.Ephemeral=true, got %+v", rec.Visits)
+	}
+
+	// 2. Promote the session in place (same Authority/$42, renamed to "kept-dev", Ephemeral=false).
+	*clockPtr = clockPtr.Add(5 * time.Second)
+	if _, _, _, err := store.observeRealm(agentRealmObservation{
+		Realm:           "local",
+		BrokerUID:       uid,
+		Fetch:           realmFetch{started: 3, ended: 4},
+		CompleteServers: map[string]bool{"default": true},
+		Sessions: []agentObservedSession{
+			{
+				Server:    "default",
+				Terminal:  "kept-dev",
+				Ephemeral: false,
+				Authority: auth,
+				Agent: &proto.AgentOccupant{
+					Kind:       "claude",
+					ID:         "conv-ephem-promote-1",
+					State:      proto.AgentStateIdle,
+					Presence:   proto.AgentPresenceReported,
+					LaunchCWD:  "/srv/app",
+					ReportedAt: clockPtr.Unix(),
+				},
+				Witness: &proto.AgentWitness{
+					PaneID:       "%42",
+					MarkerGen:    "gen-ephem-1",
+					Source:       proto.AgentWitnessSourceHook,
+					Evidence:     proto.AgentWitnessCorroborated,
+					ReadEligible: true,
+				},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("observe promoted: %v", err)
+	}
+	rec2, ok, err := store.get(handle)
+	if err != nil || !ok {
+		t.Fatalf("get promoted: ok=%v err=%v", ok, err)
+	}
+	if rec2.Role != "" || len(rec2.Visits) != 1 || rec2.Visits[0].Ephemeral || rec2.Visits[0].Terminal != "kept-dev" {
+		t.Fatalf("promotion failed to update visit cleanly: role=%q visits=%+v", rec2.Role, rec2.Visits)
+	}
+
+	// 3. Projection carries live PanePath and PanePathLossy without mutating persisted LaunchCWD.
+	live := emptyLiveSessionLookup()
+	ak := authorityKey(auth)
+	live.aliveByAuth[ak] = true
+	live.nameByAuth[ak] = "kept-dev"
+	live.ephemeralByAuth[ak] = false
+	live.panePathByAuth[ak] = "/srv/app/subdir"
+	view := projectAgentRecord(rec2, true, true, live, nil, nil, nil)
+	if view.LaunchCWD != "/srv/app" || view.Live == nil || view.Live.PanePath != "/srv/app/subdir" || view.Live.Ephemeral {
+		t.Fatalf("unexpected live CWD projection: %+v", view)
+	}
+	if len(view.Terminals) != 1 || view.Terminals[0].PanePath != "/srv/app/subdir" || view.Terminals[0].Ephemeral {
+		t.Fatalf("unexpected terminal CWD/ephemeral projection: %+v", view.Terminals)
+	}
+
+	// 4. Legacy persisted role="ephemeral" on disk is scrubbed cleanly on reload.
+	store.mu.Lock()
+	store.byHandle[handle].Role = proto.AgentRoleEphemeral
+	store.dirtyLifecycle = true
+	store.mu.Unlock()
+	if err := store.flushIfDue(true); err != nil {
+		t.Fatalf("flush legacy role: %v", err)
+	}
+	reloaded, err := openAgentRegistryStore(filepath.Join(filepath.Dir(regPath), "aliases.json"))
+	if err != nil {
+		t.Fatalf("reload legacy role: %v", err)
+	}
+	defer reloaded.close()
+	gotReloaded, ok, err := reloaded.get(handle)
+	if err != nil || !ok || gotReloaded.Role != "" {
+		t.Fatalf("expected legacy role=ephemeral cleared on load, got ok=%v err=%v role=%q", ok, err, gotReloaded.Role)
+	}
+}

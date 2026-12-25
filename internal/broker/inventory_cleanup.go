@@ -20,12 +20,13 @@ const inventoryOwnerReadBudget = 4
 const inventoryServerReadConcurrency = 8
 
 type inventoryServerSnapshot struct {
-	result      proto.ServerInventory
-	inc         proto.Authority
-	lines       []string
-	paneFacts   map[string]sessionPaneFact
-	hiddenIDs   map[string]bool
-	ownerBudget int
+	result       proto.ServerInventory
+	inc          proto.Authority
+	lines        []string
+	paneFacts    map[string]sessionPaneFact
+	hiddenIDs    map[string]bool
+	ephemeralIDs map[string]bool
+	ownerBudget  int
 }
 
 type shadowInventoryRow struct {

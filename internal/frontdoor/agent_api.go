@@ -659,6 +659,11 @@ func (s *Server) resolvePinnedAgentSessionWithMeta(ctx context.Context, realm co
 				return ss, bs.AgentTruncated, http.StatusOK, ""
 			}
 		}
+		for _, ss := range bs.EphemeralSessions {
+			if ss.Authority == pinned {
+				return ss, bs.AgentTruncated, http.StatusOK, ""
+			}
+		}
 		if bs.Error != "" {
 			// Server inventory was truncated (e.g. session limit reached); absence
 			// does not establish that the pinned session ended.

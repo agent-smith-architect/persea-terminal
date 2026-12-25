@@ -25,10 +25,12 @@ type ephemeralShellView struct {
 	PanePathLossy  bool                `json:"pane_path_lossy,omitempty"`
 	PaneCommand    string              `json:"pane_command,omitempty"`
 	Busy           bool                `json:"busy,omitempty"`
-	CreatedAt      int64               `json:"created_at,omitempty"`
-	CanStageImages bool                `json:"can_stage_images,omitempty"`
-	Unified        *unifiedSessionView `json:"unified,omitempty"`
-	ExpiresAt      int64               `json:"expires_at,omitempty"`
+	CreatedAt      int64                `json:"created_at,omitempty"`
+	CanStageImages bool                 `json:"can_stage_images,omitempty"`
+	SourceApplied  bool                 `json:"source_applied,omitempty"`
+	Agent          *proto.AgentOccupant `json:"agent,omitempty"`
+	Unified        *unifiedSessionView  `json:"unified,omitempty"`
+	ExpiresAt      int64                `json:"expires_at,omitempty"`
 }
 
 func (s *Server) findRealm(name string) (config.Realm, bool) {
@@ -122,6 +124,10 @@ func (s *Server) listEphemeralShells(w http.ResponseWriter, r *http.Request) {
 			Status:      "ok",
 			Servers:     serverViews,
 		})
+		var liveAgents map[string]*proto.AgentOccupant
+		if s.agentRegistry != nil && s.agentRegistryErr == nil && s.agentRealmAllowed(r.Context(), realm) {
+			liveAgents = s.agentRegistry.liveOccupantsByAuthority(realm.Name, realm.BrokerUID)
+		}
 		for _, info := range res.shells {
 			if !info.Authority.Valid() || info.Authority.Realm != realm.Name || info.Authority.UID != realm.BrokerUID {
 				continue
@@ -150,6 +156,7 @@ func (s *Server) listEphemeralShells(w http.ResponseWriter, r *http.Request) {
 				Busy:           info.Busy,
 				CreatedAt:      info.CreatedAt,
 				CanStageImages: imageUpload && info.CanStageImages,
+				Agent:          liveAgents[authorityKey(info.Authority)],
 				Unified:        bindUnifiedSession(info.Unified),
 				ExpiresAt:      expires,
 			})
@@ -167,12 +174,14 @@ func (s *Server) listEphemeralShells(w http.ResponseWriter, r *http.Request) {
 func (s *Server) createEphemeralShell(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	var req struct {
-		Realm          string `json:"realm"`
-		Server         string `json:"server"`
-		SourceBinding  string `json:"source_binding"`
-		Columns        int    `json:"columns"`
-		Rows           int    `json:"rows"`
-		WorkspaceScope string `json:"workspace_scope"`
+		Realm             string `json:"realm"`
+		Server            string `json:"server"`
+		SourceBinding     string `json:"source_binding"`
+		SourceAliasHandle string `json:"source_alias_handle"`
+		SourceAgent       string `json:"source_agent"`
+		Columns           int    `json:"columns"`
+		Rows              int    `json:"rows"`
+		WorkspaceScope    string `json:"workspace_scope"`
 	}
 	if decodeAliasRequest(r, &req) != nil {
 		http.Error(w, "invalid ephemeral shell request", http.StatusBadRequest)
@@ -200,6 +209,18 @@ func (s *Server) createEphemeralShell(w http.ResponseWriter, r *http.Request) {
 	if req.SourceBinding != "" && sourceBindingRE.MatchString(req.SourceBinding) {
 		if resolved, err := s.bindings.resolve(operator, req.SourceBinding); err == nil &&
 			resolved.Realm == realm.Name && resolved.Server == req.Server && resolved.UID == realm.BrokerUID {
+			authCopy := resolved
+			sourceAuth = &authCopy
+		}
+	} else if req.SourceAliasHandle != "" {
+		if resolved, err := s.handles.resolve(req.SourceAliasHandle, operator, "alias"); err == nil &&
+			resolved.Realm == realm.Name && resolved.Server == req.Server && resolved.UID == realm.BrokerUID {
+			authCopy := resolved
+			sourceAuth = &authCopy
+		}
+	} else if req.SourceAgent != "" && proto.ValidAgentHandle(req.SourceAgent) &&
+		s.agentRegistry != nil && s.agentRegistryErr == nil && s.agentRealmAllowed(r.Context(), realm) {
+		if resolved, ok := s.agentRegistry.liveAuthorityForHandle(req.SourceAgent, realm.Name, req.Server, realm.BrokerUID); ok {
 			authCopy := resolved
 			sourceAuth = &authCopy
 		}
@@ -242,6 +263,7 @@ func (s *Server) createEphemeralShell(w http.ResponseWriter, r *http.Request) {
 		Busy:           info.Busy,
 		CreatedAt:      info.CreatedAt,
 		CanStageImages: s.cfg.ImageUploadMaxBytes > 0 && info.CanStageImages,
+		SourceApplied:  info.SourceApplied,
 		Unified:        bindUnifiedSession(info.Unified),
 		ExpiresAt:      expires,
 	})

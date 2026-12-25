@@ -1,9 +1,13 @@
 import {
   BUILTIN_AGENT_PROVIDERS,
+  DEFAULT_LAUNCH_COMMAND_BY_PROVIDER,
+  EPHEMERAL_LAUNCH_PROVIDERS,
   FORK_SUPPORTED_PROVIDERS,
   canonicalAgentKind,
   isSubagentRole,
   validateForkCommandPrefix,
+  validateLaunchCommandWord,
+  type EphemeralLaunchProvider,
   type ForkSupportedProvider,
   type SessionAgentOccupant,
 } from "./agent_catalog";
@@ -17,6 +21,7 @@ export type AgentPreferences = Readonly<{
   browserNotifications: boolean;
   disabledProviders: readonly string[];
   forkCommandPrefix: Readonly<Record<string, string>>;
+  launchCommand: Readonly<Record<string, string>>;
 }>;
 
 export const DEFAULT_AGENT_PREFERENCES: AgentPreferences = Object.freeze({
@@ -26,6 +31,7 @@ export const DEFAULT_AGENT_PREFERENCES: AgentPreferences = Object.freeze({
   browserNotifications: false,
   disabledProviders: Object.freeze([]),
   forkCommandPrefix: Object.freeze({}),
+  launchCommand: Object.freeze({}),
 });
 
 type StorageLike = Pick<Storage, "getItem" | "setItem">;
@@ -80,6 +86,18 @@ export function normalizeAgentPreferences(raw: unknown): AgentPreferences {
       }
     }
   }
+  const launchCommands: Record<string, string> = {};
+  if (obj.launchCommand && typeof obj.launchCommand === "object" && !Array.isArray(obj.launchCommand)) {
+    const rawMap = obj.launchCommand as Record<string, unknown>;
+    for (const key of EPHEMERAL_LAUNCH_PROVIDERS) {
+      const val = rawMap[key];
+      if (typeof val !== "string") continue;
+      const checked = validateLaunchCommandWord(val);
+      if (checked.ok && checked.value) {
+        launchCommands[key] = checked.value;
+      }
+    }
+  }
   return Object.freeze({
     enabled,
     defaultDashboardToAgents,
@@ -87,7 +105,41 @@ export function normalizeAgentPreferences(raw: unknown): AgentPreferences {
     browserNotifications,
     disabledProviders: Object.freeze(disabled),
     forkCommandPrefix: Object.freeze(forkPrefixes),
+    launchCommand: Object.freeze(launchCommands),
   });
+}
+
+export function setAgentLaunchCommand(
+  prefs: AgentPreferences,
+  provider: EphemeralLaunchProvider,
+  raw: string,
+): AgentPreferences {
+  const next: Record<string, string> = { ...prefs.launchCommand };
+  const checked = validateLaunchCommandWord(raw);
+  if (!checked.ok || checked.value === "") {
+    delete next[provider];
+  } else {
+    next[provider] = checked.value;
+  }
+  return normalizeAgentPreferences({
+    ...prefs,
+    launchCommand: next,
+  });
+}
+
+export function effectiveAgentLaunchCommand(
+  prefs: AgentPreferences,
+  provider: EphemeralLaunchProvider,
+): string {
+  return prefs.launchCommand[provider] || DEFAULT_LAUNCH_COMMAND_BY_PROVIDER[provider];
+}
+
+export function effectiveAgentForkPrefix(
+  prefs: AgentPreferences,
+  provider: string,
+): string | undefined {
+  const canonical = canonicalAgentKind(provider);
+  return prefs.forkCommandPrefix[canonical] || prefs.launchCommand[canonical] || undefined;
 }
 
 export function setAgentForkCommandPrefix(

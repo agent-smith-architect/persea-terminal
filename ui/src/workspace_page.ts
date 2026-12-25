@@ -2042,6 +2042,9 @@ export class WorkspacePage {
         onOpenAllAgents: (query) => {
           this.ensureDashboardOverlay()?.open({ section: "agents", ...(query ? { query } : {}) });
         },
+        onOpenLineage: (handle) => {
+          this.ensureDashboardOverlay()?.open({ section: "agents", view: "lineage", agent: handle });
+        },
         onOpenAgentSettings: () => {
           this.ensureDashboardOverlay()?.open();
         },
@@ -3116,6 +3119,9 @@ export class WorkspacePage {
     if (this.win.document.visibilityState === "visible") {
       this.syncAllPaneIdentities(current);
       this.refreshStaleSleepingPanes(current);
+      if (this.quickShellDrawer?.isOpen) {
+        void this.quickShellDrawer.refreshDiscovery();
+      }
     } else if (shouldPollHiddenAgentNotifications(readAgentPreferences(safeLocalStorage(this.win) ?? null), this.win)) {
       this.syncAgentAttentionAndBadges(current);
     }
@@ -5499,6 +5505,7 @@ export class WorkspacePage {
           section: "agents",
           ...(target.agent ? { agent: target.agent } : {}),
           ...(target.terminal ? { terminal: target.terminal } : {}),
+          ...(target.view ? { view: target.view } : {}),
         });
       },
       getFinishedKeys: () => this.agentTracker.finishedKeys(),
@@ -8306,10 +8313,31 @@ export class WorkspacePage {
           const realm = activePane?.identity?.selector.realm ?? activePane?.leaf.session.realm;
           const server = activePane?.identity?.selector.server ?? activePane?.leaf.session.server;
           const sourceBinding = activePane?.controller?.currentSourceBinding();
+          let panePath: string | undefined;
+          let panePathLossy: boolean | undefined;
+          if (activePane) {
+            const snap = this.inventory.latest();
+            const scope = this.resolvedPaneScope(activePane, snap);
+            if (snap && scope) {
+              outer: for (const r of snap.inventory.realms) {
+                for (const srv of r.servers) {
+                  for (const sess of srv.sessions) {
+                    if (sess.draftScope === scope) {
+                      panePath = sess.panePath;
+                      panePathLossy = sess.panePathLossy;
+                      break outer;
+                    }
+                  }
+                }
+              }
+            }
+          }
           return Object.freeze({
             ...(realm ? { realm } : {}),
             ...(server ? { server } : {}),
             ...(sourceBinding ? { sourceBinding } : {}),
+            ...(panePath ? { panePath } : {}),
+            ...(panePathLossy ? { panePathLossy: true } : {}),
           });
         },
         canSplitPromoted: () => this.canSplitPromotedSession(),
@@ -8345,6 +8373,9 @@ export class WorkspacePage {
           if (pane) this.focusPane(this.designated, !coarse && Boolean(pane.live));
         },
         onPromoted: (event) => { void this.handleQuickShellPromoted(event); },
+        onOpenLineage: (handle) => {
+          this.ensureDashboardOverlay()?.open({ section: "agents", agent: handle, view: "lineage" });
+        },
         onToast: (message) => this.showQuickShellToast(message),
         ...(this.fileBrowserRealms.length > 0 ? {
           beginFileActivation: () => this.ensureFileDrawer()?.beginActivation() ?? 0,
@@ -9108,6 +9139,16 @@ export class WorkspacePage {
             );
           }
           return outcome;
+        },
+        onFocusQuickShell: async (draftScope: string, opts?: Readonly<{ openKeep?: boolean }>, beforeFocus?: () => void) => {
+          const drawer = this.ensureQuickShellDrawer();
+          if (!drawer) return false;
+          return drawer.focusShellByDraftScope(draftScope, { ...(opts ?? {}), ...(beforeFocus ? { beforeFocus } : {}) });
+        },
+        onLaunchEphemeralAgent: async (req, beforeFocus) => {
+          const drawer = this.ensureQuickShellDrawer();
+          if (!drawer) return "unavailable";
+          return drawer.launchEphemeralAgent(req, beforeFocus);
         },
         onWorkspacesMutated: (records: readonly WorkspaceRecord[]) => {
           if (this.torndown) return;

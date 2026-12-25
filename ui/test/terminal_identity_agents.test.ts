@@ -35,6 +35,7 @@ const defaultPrefs: AgentPreferences = Object.freeze({
   browserNotifications: false,
   disabledProviders: Object.freeze([]),
   forkCommandPrefix: Object.freeze({}),
+  launchCommand: Object.freeze({}),
 });
 
 function makeRecord(overrides: Partial<AgentRegistryRecord> & Pick<AgentRegistryRecord, "handle" | "agentId">): AgentRegistryRecord {

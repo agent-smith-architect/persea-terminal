@@ -1,4 +1,5 @@
 import {
+  createEphemeralShell,
   discoverEphemeralShells,
   ephemeralDraftScope,
   ephemeralErrorMessage,
@@ -14,7 +15,7 @@ import {
 } from "../src/quick_shell_client";
 import { readDocumentCapabilities } from "../src/capabilities";
 import type { DashboardInventory } from "../src/dashboard";
-import { clampQuickShellCols, clampQuickShellSize, formatDetachedTtl, formatQuickShellTabLabel, parseQuickShellPrefs } from "../src/quick_shell_drawer";
+import { clampQuickShellCols, clampQuickShellSize, formatDetachedTtl, formatQuickShellTabLabel, parseQuickShellPrefs, suggestSessionName } from "../src/quick_shell_drawer";
 import { computeHorizontalGridLayout, computeNormalLiveTailTop, hasPoisonedDomLetterSpacing } from "../src/unified_terminal_page";
 
 function fail(message: string): never {
@@ -646,5 +647,94 @@ void (async () => {
     equal(sess?.width, 142, "synthetic inventory propagates real ephemeral width");
     equal(sess?.height, 38, "synthetic inventory propagates real ephemeral height");
   }
+
+  // PR C: Ephemeral shell occupant agent parsing, tab labels, Keep suggestion, and source_alias_handle / source_agent POST payload.
+  const agentShellSummary = parseEphemeralShellSummary({
+    realm: "local",
+    server: "default",
+    name: "persea-ephem-aabbccdd11223344",
+    session_id: "$25",
+    authority: { ...sampleAuth, session_id: "$25" },
+    pane_path: "/srv/sample-app/api",
+    pane_command: "claude",
+    busy: true,
+    agent: {
+      kind: "claude",
+      id: "11111111-2222-3333-4444-555555555555",
+      state: "working",
+      presence: "reported",
+      handle: "ag_abcd2345",
+      alias: "Auth Refactor",
+      title: "Fix OAuth",
+      lineage: { parent_handle: "ag_root2345", parent_label: "Main", kind: "fork" },
+    },
+  });
+  assert(agentShellSummary !== undefined, "ephemeral shell summary with agent parses");
+  equal(agentShellSummary.agent?.kind, "claude", "agent kind parsed on ephemeral summary");
+  equal(agentShellSummary.agent?.alias, "Auth Refactor", "agent alias parsed on ephemeral summary");
+  equal(agentShellSummary.agent?.lineage?.parentHandle, "ag_root2345", "agent lineage parent parsed on ephemeral summary");
+  equal(formatQuickShellTabLabel(agentShellSummary), "Auth Refactor", "tab label prefers agent alias");
+  equal(formatQuickShellTabLabel(agentShellSummary, true), "local · Auth Refactor", "tab label prefixes realm when showRealm=true");
+  equal(formatQuickShellTabLabel(agentShellSummary, false, null), "api (claude)", "disabled provider suppresses agent alias in tab label");
+  equal(suggestSessionName(agentShellSummary), "Auth-Refactor", "Keep suggestion prefers sanitized agent alias");
+  equal(suggestSessionName(agentShellSummary, null), "api", "disabled provider suppresses agent alias in Keep suggestion");
+
+  const withSourceApplied = parseEphemeralShellRecord({
+    realm: "local",
+    server: "default",
+    name: "persea-ephem-aabbccdd11223349",
+    session_id: "$29",
+    authority: { ...sampleAuth, session_id: "$29" },
+    handle: "handle-sa",
+    expires_at: Date.now() + 60_000,
+    pane_path: "/srv/sample-app/live-dir",
+    source_applied: true,
+  });
+  equal(withSourceApplied?.sourceApplied, true, "parseEphemeralShellRecord parses source_applied=true");
+
+  const untitledAgentShell = parseEphemeralShellSummary({
+    realm: "local",
+    server: "default",
+    name: "persea-ephem-aabbccdd11223345",
+    session_id: "$26",
+    authority: { ...sampleAuth, session_id: "$26" },
+    pane_path: "/srv/sample-app/worker",
+    pane_command: "codex",
+    busy: true,
+    agent: { kind: "codex", state: "idle", presence: "detected" },
+  });
+  assert(untitledAgentShell !== undefined, "untitled agent ephemeral summary parses");
+  equal(formatQuickShellTabLabel(untitledAgentShell), "worker", "untitled agent tab falls back to folder tail without duplicating command");
+  equal(suggestSessionName(untitledAgentShell), "worker", "untitled agent Keep suggestion falls back to folder tail");
+
+  // Verify createEphemeralShell sends source_alias_handle or source_agent exclusively when provided.
+  const sentBodies: Array<Record<string, unknown>> = [];
+  const createMockFetch = async (_input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+    sentBodies.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
+    return new Response(JSON.stringify({
+      realm: "local",
+      server: "default",
+      name: "persea-ephem-ccddeeff00112233",
+      session_id: "$27",
+      authority: { ...sampleAuth, session_id: "$27" },
+      handle: "handle-created",
+      expires_at: Date.now() + 60_000,
+      pane_path: "/srv/sample-app",
+    }), { status: 201, headers: { "Content-Type": "application/json" } });
+  };
+  const g = globalThis as { document?: unknown };
+  const prevDoc = g.document;
+  g.document = { cookie: `__Host-persea-terminal-csrf=${"A".repeat(43)}` };
+  try {
+    await createEphemeralShell({ realm: "local", server: "default", sourceAliasHandle: "alias-tok-1" }, createMockFetch as never);
+    await createEphemeralShell({ realm: "local", server: "default", sourceAgent: "ag_live2345" }, createMockFetch as never);
+  } finally {
+    if (prevDoc === undefined) delete g.document;
+    else g.document = prevDoc;
+  }
+  equal(sentBodies[0]?.source_alias_handle, "alias-tok-1", "createEphemeralShell sends source_alias_handle");
+  equal(sentBodies[0]?.source_agent, undefined, "source_alias_handle does not also send source_agent");
+  equal(sentBodies[1]?.source_agent, "ag_live2345", "createEphemeralShell sends source_agent");
+  equal(sentBodies[1]?.source_alias_handle, undefined, "source_agent does not also send source_alias_handle");
   console.log("quick shell client & prefs unit tests: PASS");
 })();

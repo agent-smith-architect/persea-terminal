@@ -287,9 +287,14 @@ type ServerInventory struct {
 	// AgentTruncated indicates optional agent occupancy projections were
 	// omitted to preserve ordinary session rows under tmux stdout or control
 	// frame limits.
-	AgentTruncated bool              `json:"agent_truncated,omitempty"`
-	Sessions       []Session         `json:"sessions,omitempty"`
-	UnifiedDev     *UnifiedDevLaunch `json:"unified_dev,omitempty"`
+	AgentTruncated bool      `json:"agent_truncated,omitempty"`
+	Sessions       []Session `json:"sessions,omitempty"`
+	// EphemeralSessions carries live broker-owned @persea_ephemeral=1 sessions
+	// strictly for internal agent discovery and registry observation. Callers
+	// must never merge them into ordinary session pickers, counts, or workspace
+	// lists.
+	EphemeralSessions []Session         `json:"ephemeral_sessions,omitempty"`
+	UnifiedDev        *UnifiedDevLaunch `json:"unified_dev,omitempty"`
 }
 
 // EphemeralServerStatus reports the per-server health and configured bounds of
@@ -315,6 +320,7 @@ type EphemeralSessionInfo struct {
 	Busy           bool                 `json:"busy,omitempty"`
 	CreatedAt      int64                `json:"created_at,omitempty"`
 	CanStageImages bool                 `json:"can_stage_images,omitempty"`
+	SourceApplied  bool                 `json:"source_applied,omitempty"`
 	Unified        *UnifiedSessionState `json:"unified,omitempty"`
 }
 

@@ -49,7 +49,7 @@ const DefaultSessionNamePattern = `^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$`
 // come from this file only: accepting a command or working directory over HTTP
 // would turn the front door into a remote execution service.
 const (
-	DefaultEphemeralMaxSessions        = 4
+	DefaultEphemeralMaxSessions        = 12
 	MaxEphemeralMaxSessions            = 32
 	DefaultEphemeralDetachedTTLSeconds = 0
 	MinEphemeralDetachedTTLSeconds     = 10

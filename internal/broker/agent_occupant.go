@@ -445,6 +445,10 @@ func detectAgentKindFromCommand(paneCommand string) string {
 func stripServerAgentProjections(servers []proto.ServerInventory) bool {
 	for i := len(servers) - 1; i >= 0; i-- {
 		stripped := false
+		if len(servers[i].EphemeralSessions) > 0 {
+			servers[i].EphemeralSessions = nil
+			stripped = true
+		}
 		for j := range servers[i].Sessions {
 			if servers[i].Sessions[j].Agent != nil || servers[i].Sessions[j].AgentWitness != nil {
 				servers[i].Sessions[j].Agent = nil
