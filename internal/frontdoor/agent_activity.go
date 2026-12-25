@@ -162,12 +162,21 @@ func (t *agentActivityTracker) waitSessionWritesSettled(keys ...string) {
 	}
 }
 
-func (t *agentActivityTracker) bumpHumanEpoch() {
+// invalidateAgentBadges atomically bumps humanEpoch (preventing any in-flight
+// write from creating a badge on completion) and clears existing agent badges
+// for keys so a newly protected session immediately stops advertising an active
+// agent.
+func (t *agentActivityTracker) invalidateAgentBadges(keys ...string) {
 	if t == nil {
 		return
 	}
 	t.mu.Lock()
 	t.humanEpoch++
+	for _, key := range keys {
+		if key != "" {
+			delete(t.agentBadges, key)
+		}
+	}
 	t.mu.Unlock()
 }
 

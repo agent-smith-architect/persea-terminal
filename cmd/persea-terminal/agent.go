@@ -1007,10 +1007,17 @@ func runAgentCommand(args []string, stdout, stderr io.Writer) error {
 		if *subJSON {
 			_, _ = stdout.Write(body)
 		}
-		if status == http.StatusGatewayTimeout {
-			return fmt.Errorf("send outcome unknown (HTTP %d): %s — inspect session output before retrying", status, strings.TrimSpace(string(body)))
-		}
 		if status != http.StatusOK {
+			var errMeta struct {
+				PartialDelivery bool `json:"partial_delivery"`
+			}
+			_ = json.Unmarshal(body, &errMeta)
+			if errMeta.PartialDelivery {
+				return fmt.Errorf("send partially delivered (HTTP %d): text delivered, Enter not confirmed (%s) — inspect session output before retrying", status, strings.TrimSpace(string(body)))
+			}
+			if status == http.StatusGatewayTimeout {
+				return fmt.Errorf("send outcome unknown (HTTP %d): %s — inspect session output before retrying", status, strings.TrimSpace(string(body)))
+			}
 			return fmt.Errorf("send refused (HTTP %d): %s", status, strings.TrimSpace(string(body)))
 		}
 		if !*subJSON {

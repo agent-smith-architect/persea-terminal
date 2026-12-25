@@ -486,8 +486,8 @@ func (s *Server) putSessionMetadata(w http.ResponseWriter, r *http.Request) {
 	// active agent badge and wait for any earlier in-flight agent write on this
 	// session to settle before returning 200 OK.
 	if req.Protected != nil && *req.Protected {
-		s.agentActivity.bumpHumanEpoch()
 		keys := s.activityKeysForSession(req.Realm, req.Server, req.Name, auth)
+		s.agentActivity.invalidateAgentBadges(keys...)
 		s.agentActivity.waitSessionWritesSettled(keys...)
 	}
 	w.Header().Set("Content-Type", "application/json")
