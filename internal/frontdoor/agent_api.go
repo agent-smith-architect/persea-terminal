@@ -1099,7 +1099,7 @@ func (s *Server) agentInput(w http.ResponseWriter, r *http.Request) {
 		if partial && bytes.ContainsAny(bodyPayload, "\r\n\x03\x04\x1a") {
 			// Step 1's body contained submit/interrupt bytes that may legitimately
 			// transition pane_current_command or alternate screen before the final
-			// CR arrives; incarnation, pane, copy-mode, and sync guards still run.
+			// CR arrives; incarnation, pane, pane_in_mode, and sync guards still run.
 			expectCommand, expectNormalScreen = "", false
 		}
 		c, dispatched, err := s.brokerRequestCtx(brokerCtx, a, proto.Control{
