@@ -309,6 +309,8 @@ export type SessionSwitcherViewOptions = Readonly<{
   activeWorkspaceLabel?: () => string | undefined;
   // Optional live/saved workspace order source for grouping the Agents tab.
   agentGroupOrder?: () => AgentGroupOrderSource | undefined;
+  sharedEditDrafts?: Map<string, AgentEditDraft>;
+  onEditorOpen?: () => void;
 }>;
 
 const SWITCHER_PAST_EXPANDED_STORAGE_KEY = "persea-terminal.session-switcher.past-expanded.v1";
@@ -436,6 +438,7 @@ export type SessionSwitcherHostCallbacks = Readonly<{
   workspaceNamesForSession?: (session: DashboardSession) => readonly string[];
   activeWorkspaceLabel?: () => string | undefined;
   agentGroupOrder?: () => AgentGroupOrderSource | undefined;
+  onEditorOpen?: () => void;
 }>;
 
 type GroupedAgentEntry = Readonly<{
@@ -479,7 +482,8 @@ export class SessionSwitcherView {
   private renderedWorkspaceItems: Array<Readonly<{ record: WorkspaceRecord; link: HTMLAnchorElement; href: string }>> = [];
   private readonly agentRowHandles = new Map<string, AgentRowHandle>();
   private readonly pastRowHandles = new Map<string, PastAgentRowHandle>();
-  private readonly editDrafts = new Map<string, AgentEditDraft>();
+  private readonly editDrafts: Map<string, AgentEditDraft>;
+  private readonly ownsEditDrafts: boolean;
   private readonly patchedRecords = new Map<string, AgentRegistryRecord>();
   private editingHandle?: string;
   private editingRealm?: string;
@@ -528,6 +532,8 @@ export class SessionSwitcherView {
   private readonly cleanup: (() => void)[] = [];
 
   constructor(private readonly options: SessionSwitcherViewOptions) {
+    this.editDrafts = options.sharedEditDrafts ?? new Map<string, AgentEditDraft>();
+    this.ownsEditDrafts = options.sharedEditDrafts === undefined;
     this.hostCallbacks = Object.freeze({
       ...(options.siblingLiveScopes ? { siblingLiveScopes: options.siblingLiveScopes } : {}),
       ...(options.focusSibling ? { focusSibling: options.focusSibling } : {}),
@@ -544,6 +550,7 @@ export class SessionSwitcherView {
       ...(options.workspaceNamesForSession ? { workspaceNamesForSession: options.workspaceNamesForSession } : {}),
       ...(options.activeWorkspaceLabel ? { activeWorkspaceLabel: options.activeWorkspaceLabel } : {}),
       ...(options.agentGroupOrder ? { agentGroupOrder: options.agentGroupOrder } : {}),
+      ...(options.onEditorOpen ? { onEditorOpen: options.onEditorOpen } : {}),
     });
     this.search = document.createElement("input");
     this.search.type = "search";
@@ -929,6 +936,9 @@ export class SessionSwitcherView {
       if (this.disposed || controller.signal.aborted) return;
       this.pastAgents = res.items;
       this.pastAgentsFetchedAtMs = Date.now();
+      if (this.editingForm && this.editingHandle) {
+        this.editingForm.updateParentOptions(this.buildParentOptions(this.editingHandle, this.editingRealm));
+      }
       if (this.viewMode === "agents") preserveFocus(() => this.render());
     }).catch(() => {
       // Tolerate history fetch failure silently so live agent list renders cleanly.
@@ -1498,7 +1508,7 @@ export class SessionSwitcherView {
     this.renderedAgentEntries = [];
     this.renderedPastEntries = [];
     this.renderedAgentNavOrder = [];
-    this.editDrafts.clear();
+    if (this.ownsEditDrafts) this.editDrafts.clear();
     this.patchedRecords.clear();
   }
 
@@ -1821,12 +1831,28 @@ export class SessionSwitcherView {
     return undefined;
   }
 
-  private closeEditor(restoreFocus: boolean): void {
+  getParentOptions(excludeHandle: string, targetRealm?: string): readonly AgentParentOption[] {
+    return this.buildParentOptions(excludeHandle, targetRealm);
+  }
+
+  ensurePastAgentsForParentOptions(onLoaded: () => void): void {
+    if (this.disposed) return;
+    void this.loadPastAgents(false).then(() => {
+      if (!this.disposed) onLoaded();
+    });
+  }
+
+  closeEditor(restoreFocus = false, discardDraft = false): void {
     const prevHandle = this.editingHandle;
     if (!prevHandle) return;
     if (this.editingForm) {
-      if (this.editingForm.isDirty()) this.editDrafts.set(prevHandle, this.editingForm.currentDraft());
-      else this.editDrafts.delete(prevHandle);
+      if (discardDraft) {
+        this.editDrafts.delete(prevHandle);
+      } else if (this.editingForm.isDirty()) {
+        this.editDrafts.set(prevHandle, this.editingForm.currentDraft());
+      } else {
+        this.editDrafts.delete(prevHandle);
+      }
       this.editingForm.element.remove();
       this.editingForm.dispose();
     }
@@ -1871,6 +1897,7 @@ export class SessionSwitcherView {
       return;
     }
     if (this.editingHandle) this.closeEditor(false);
+    this.hostCallbacks.onEditorOpen?.();
     const patched = this.patchedRecords.get(handle);
     const provider = agentProviderDescriptor(occ.kind);
     const displayLabel = agentDisplayTitle({
@@ -1894,6 +1921,9 @@ export class SessionSwitcherView {
       ...(patched?.lineage?.hasAutoParent ? { hasAutoParent: true } : {}),
       initialRevision: patched?.revision ?? String(occ.revision ?? 1),
       aliasPlaceholder: occ.title || `${provider.label} agent`,
+      ...(occ.launchCwd ? { launchCwd: occ.launchCwd } : {}),
+      ...(session.panePath ? { panePath: session.panePath } : {}),
+      ...(session.panePathLossy ? { panePathLossy: true } : {}),
       parentOptions: this.buildParentOptions(handle, session.realm),
       loadingDetail: patched === undefined,
       ...(restoredDraft ? { restoredDraft } : {}),
@@ -1918,7 +1948,7 @@ export class SessionSwitcherView {
         const btn = this.findAgentRowByHandle(handle)?.editButton;
         if (btn && btn.isConnected) btn.focus({ preventScroll: true });
       },
-      onCancel: () => this.closeEditor(true),
+      onCancel: () => this.closeEditor(true, true),
     });
     this.editingHandle = handle;
     this.editingRealm = session.realm;
@@ -1935,6 +1965,7 @@ export class SessionSwitcherView {
       return;
     }
     if (this.editingHandle) this.closeEditor(false);
+    this.hostCallbacks.onEditorOpen?.();
     const eff = this.patchedRecords.get(handle) ?? record;
     const displayLabel = agentDisplayTitle({
       alias: eff.alias,
@@ -1956,6 +1987,7 @@ export class SessionSwitcherView {
       ...(eff.lineage?.hasAutoParent ? { hasAutoParent: true } : {}),
       initialRevision: eff.revision,
       aliasPlaceholder: eff.title || `${eff.provider.label} agent`,
+      ...(eff.launchCwd ? { launchCwd: eff.launchCwd } : {}),
       parentOptions: this.buildParentOptions(handle, eff.realm),
       loadingDetail: false,
       ...(restoredDraft ? { restoredDraft } : {}),
@@ -1981,7 +2013,7 @@ export class SessionSwitcherView {
         const btn = this.findAgentRowByHandle(handle)?.editButton;
         if (btn && btn.isConnected) btn.focus({ preventScroll: true });
       },
-      onCancel: () => this.closeEditor(true),
+      onCancel: () => this.closeEditor(true, true),
     });
     this.editingHandle = handle;
     this.editingRealm = eff.realm;

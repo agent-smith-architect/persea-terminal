@@ -124,9 +124,18 @@ func encodeRefLineToken(val string) string {
 	return strings.TrimSuffix(buf.String(), "\n")
 }
 
-// formatAgentRefLine formats a strictly single-line, human-readable and
-// machine-parseable logfmt agent or terminal reference, shared identically
-// with TypeScript via internal/frontdoor/testdata/agent_ref_line.golden.json.
+func sanitizeRefNameBrackets(s string) string {
+	if !strings.ContainsAny(s, "[]") {
+		return s
+	}
+	return strings.NewReplacer("[", "(", "]", ")").Replace(s)
+}
+
+// formatAgentRefLine formats a strictly single-line, bracket-delimited,
+// human-readable and machine-parseable logfmt agent or terminal reference,
+// shared identically with TypeScript via
+// internal/frontdoor/testdata/agent_ref_line.golden.json.
+// An omitted `realm=` field implies `realm=local` (same-realm local default).
 func formatAgentRefLine(f agentRefLineFields) string {
 	handle := sanitizeRefLineValue(f.Handle)
 	if handle != "" && !proto.ValidAgentHandle(handle) {
@@ -135,10 +144,6 @@ func formatAgentRefLine(f agentRefLineFields) string {
 	realm := sanitizeRefLineValue(f.Realm)
 	kind := proto.CanonicalAgentKind(sanitizeRefLineValue(f.Kind))
 	isAgent := handle != "" || kind != ""
-	tag := "persea-terminal"
-	if isAgent {
-		tag = "persea-agent"
-	}
 
 	role := ""
 	if isAgent {
@@ -146,16 +151,20 @@ func formatAgentRefLine(f agentRefLineFields) string {
 			role = r
 		}
 	}
-	name := truncateRefRunes(sanitizeRefLineValue(f.Name), agentRefNameMaxRunes, true)
+	// Rewrite brackets BEFORE sanitizeRefLineValue so hostile "$[id]" becomes
+	// "$(id)" first and is then neutralized to "$ (id)" instead of recreating
+	// shell command substitution after neutralization.
+	name := truncateRefRunes(sanitizeRefLineValue(sanitizeRefNameBrackets(f.Name)), agentRefNameMaxRunes, true)
 	tmuxKey := "tmux"
 	if f.TmuxIsLast {
 		tmuxKey = "last_tmux"
 	}
-	tmuxVal := truncateRefRunes(sanitizeRefLineValue(f.Tmux), agentRefTmuxMaxRunes, false)
+	tmuxVal := truncateRefRunes(sanitizeRefLineValue(f.Tmux), agentRefTmuxMaxRunes, true)
 	serverVal := ""
 	if handle == "" {
 		serverVal = sanitizeRefLineValue(f.Server)
 	}
+	showRealm := realm != "" && serverVal == "" && (f.CrossRealm || realm != "local")
 	sidVal := ""
 	if isAgent && agentRefSafeSIDRE.MatchString(f.SID) {
 		sidVal = f.SID
@@ -184,31 +193,28 @@ func formatAgentRefLine(f agentRefLineFields) string {
 		}
 	}
 
-	build := func(includeRole, includeName, includeCWD, includeTmux, includeSID, useJSON bool) string {
-		parts := []string{tag}
+	build := func(includeRole, includeName, includeCWD, includeSID, useJSON bool) string {
+		parts := make([]string, 0, 10)
 		add := func(k, v string) {
 			if v == "" {
 				return
 			}
 			parts = append(parts, k+"="+encodeRefLineToken(v))
 		}
-		if handle != "" {
-			add("handle", handle)
-		}
-		if realm != "" {
-			add("realm", realm)
+		if tmuxVal != "" {
+			add(tmuxKey, tmuxVal)
 		}
 		if kind != "" {
-			add("kind", kind)
+			add("agent", kind)
+		}
+		if showRealm {
+			add("realm", realm)
 		}
 		if includeRole && role != "" {
 			add("role", role)
 		}
 		if includeName && name != "" {
 			add("name", name)
-		}
-		if includeTmux && tmuxVal != "" {
-			add(tmuxKey, tmuxVal)
 		}
 		if serverVal != "" {
 			add("server", serverVal)
@@ -218,6 +224,9 @@ func formatAgentRefLine(f agentRefLineFields) string {
 		}
 		if includeCWD && cwdVal != "" {
 			add("cwd", cwdVal)
+		}
+		if handle != "" {
+			add("handle", handle)
 		}
 		if f.CrossRealm && handle != "" {
 			if useJSON && metadataJSONPath != "" {
@@ -229,30 +238,34 @@ func formatAgentRefLine(f agentRefLineFields) string {
 				add("lookup", "source_realm_only")
 			}
 		} else if handle != "" {
-			if describeCmd != "" {
-				add("describe", describeCmd)
-			}
 			if useJSON && metadataJSONPath != "" {
 				add("metadata_json", metadataJSONPath)
+			} else if describeCmd != "" {
+				add("describe", describeCmd)
 			}
 		}
-		return strings.Join(parts, " ")
+		if len(parts) == 0 {
+			return ""
+		}
+		return "[" + strings.Join(parts, " ") + "]"
 	}
 
-	steps := [][6]bool{
-		{true, true, true, true, true, true},
-		{true, true, false, true, true, true},
-		{true, false, false, true, true, true},
-		{false, false, false, true, true, true},
-		{false, false, false, false, true, true},
-		{false, false, false, false, false, true},
-		{false, false, false, true, true, false},
-		{false, false, false, false, true, false},
-		{false, false, false, false, false, false},
+	// Progressive drop order under the 512-rune budget.
+	// tmux, agent, realm, and handle are never dropped; metadata_json is never truncated.
+	steps := [][5]bool{
+		{true, true, true, true, true},
+		{true, true, false, true, true},
+		{true, false, false, true, true},
+		{false, false, false, true, true},
+		{false, false, false, false, true},
+		{true, true, false, true, false},
+		{true, false, false, true, false},
+		{false, false, false, true, false},
+		{false, false, false, false, false},
 	}
 	var line string
 	for _, st := range steps {
-		line = build(st[0], st[1], st[2], st[3], st[4], st[5])
+		line = build(st[0], st[1], st[2], st[3], st[4])
 		if utf8.RuneCountInString(line) <= agentRefLineMaxRunes {
 			return line
 		}

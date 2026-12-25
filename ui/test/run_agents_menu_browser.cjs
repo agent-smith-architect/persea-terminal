@@ -216,7 +216,7 @@ async function runWorkspaceAgentsGate(browser) {
       if (u.pathname.endsWith("/ref") && route.request().method() === "POST") {
         const handle = decodeURIComponent(u.pathname.slice("/api/agent-sessions/".length, -4));
         const stagedPath = `/var/lib/persea-terminal-staging/local/file-${"a".repeat(32)}.json`;
-        const text = `persea-agent handle=${handle} realm=local kind=antigravity name="API Lead" tmux=s1 sid=11111111-2222-3333-4444-555555555555 describe="persea-terminal agent describe ${handle} --json" metadata_json=${stagedPath}`;
+        const text = `[tmux=s1 agent=antigravity name="API Lead" sid=11111111-2222-3333-4444-555555555555 handle=${handle} metadata_json=${stagedPath}]`;
         await route.fulfill({
           status: 201,
           contentType: "application/json",
@@ -521,10 +521,57 @@ async function runWorkspaceAgentsGate(browser) {
     await menu.waitFor({ state: "hidden" });
     await page.waitForFunction(() => (document.querySelector('.ws-cell[data-ws-designated="true"] .attachment-page__composer-textarea')?.value || "").includes("ag_k7v2aaab"));
     const insertedVal = await page.locator('.ws-cell[data-ws-designated="true"] .attachment-page__composer-textarea').inputValue();
-    assert.ok(insertedVal.includes("metadata_json=/var/lib/persea-terminal-staging/local/file-"), `Expected 1-line materialized metadata_json ref path, got: ${insertedVal}`);
-    assert.ok(insertedVal.includes("realm=local"), `Expected realm= in materialized ref: ${insertedVal}`);
+    assert.ok(insertedVal.startsWith("[tmux=s1 agent=antigravity ") && insertedVal.endsWith("]"), `Expected bracketed ref starting with tmux=s1 agent=antigravity, got: ${insertedVal}`);
+    assert.ok(insertedVal.includes("handle=ag_k7v2aaab metadata_json=/var/lib/persea-terminal-staging/local/file-"), `Expected handle before metadata_json ref path, got: ${insertedVal}`);
+    assert.ok(!insertedVal.includes("realm=local") && !insertedVal.includes("describe="), `Expected compact ref without redundant realm=local or describe=: ${insertedVal}`);
     assert.ok(!insertedVal.includes("\n") && !insertedVal.includes("\r"), `Composer ref must be strictly 1 line: ${JSON.stringify(insertedVal)}`);
     assert.ok(!insertedVal.includes("persea:v1:"), `Composer ref must NEVER contain base64 persea:v1 blobs: ${insertedVal}`);
+
+    // 6z. Inline cursor-position insertion: insert at caret in the middle of an existing draft
+    //     without newlines, place caret immediately after the ref, handle consecutive inserts,
+    //     and never erase selected text (inserts at selectionEnd).
+    {
+      const composerTa = page.locator('.ws-cell[data-ws-designated="true"] .attachment-page__composer-textarea');
+      await composerTa.fill("check please");
+      await composerTa.evaluate((el) => { el.focus(); el.setSelectionRange(6, 6); });
+      await page.locator(".ws-workspace-agents").click();
+      await menu.waitFor({ state: "visible" });
+      await menu.locator(".persea-agent-row", { hasText: "API Lead" }).locator('button[data-ref-action="insert"]').click();
+      await menu.waitFor({ state: "hidden" });
+      await page.waitForFunction(() => (document.querySelector('.ws-cell[data-ws-designated="true"] .attachment-page__composer-textarea')?.value || "").includes("ag_k7v2aaab"));
+      const midState = await composerTa.evaluate((el) => ({
+        value: el.value,
+        start: el.selectionStart,
+        end: el.selectionEnd,
+      }));
+      assert.ok(midState.value.startsWith("check [tmux=s1 agent=antigravity ") && midState.value.endsWith("] please"), `Inline insert must land at caret with single-space boundaries: ${JSON.stringify(midState.value)}`);
+      assert.ok(!midState.value.includes("\n") && !midState.value.includes("\r"), `Inline insert must not add newlines: ${JSON.stringify(midState.value)}`);
+      assert.equal(midState.start, midState.end, "Caret must be collapsed after inline insert");
+      assert.equal(midState.value.slice(midState.end), " please", `Caret must sit immediately after inserted ref before trailing space: ${JSON.stringify(midState)}`);
+
+      // Consecutive insert at the updated caret separates the two refs by one space.
+      await page.locator(".ws-workspace-agents").click();
+      await menu.waitFor({ state: "visible" });
+      await menu.locator(".persea-agent-row", { hasText: "Auth Reviewer" }).locator('button[data-ref-action="insert"]').click();
+      await menu.waitFor({ state: "hidden" });
+      await page.waitForFunction(() => (document.querySelector('.ws-cell[data-ws-designated="true"] .attachment-page__composer-textarea')?.value || "").includes("ag_k7v2aaac"));
+      const twoState = await composerTa.evaluate((el) => ({ value: el.value, end: el.selectionEnd }));
+      assert.ok(twoState.value.includes("ag_k7v2aaab") && twoState.value.includes("ag_k7v2aaac") && twoState.value.endsWith(" please"), `Consecutive inline insert must keep both refs and trailing text: ${JSON.stringify(twoState.value)}`);
+      assert.ok(!twoState.value.includes("  "), `Consecutive inline insert must not double-space: ${JSON.stringify(twoState.value)}`);
+      assert.equal(twoState.value.slice(twoState.end), " please", `Caret after consecutive insert must stay before trailing space: ${JSON.stringify(twoState)}`);
+
+      // Non-destructive insert with selected text: selecting "please" must NOT erase it.
+      await composerTa.fill("keep selected");
+      await composerTa.evaluate((el) => { el.focus(); el.setSelectionRange(5, 13); });
+      await page.locator(".ws-workspace-agents").click();
+      await menu.waitFor({ state: "visible" });
+      await menu.locator(".persea-agent-row", { hasText: "API Lead" }).locator('button[data-ref-action="insert"]').click();
+      await menu.waitFor({ state: "hidden" });
+      await page.waitForFunction(() => (document.querySelector('.ws-cell[data-ws-designated="true"] .attachment-page__composer-textarea')?.value || "").includes("ag_k7v2aaab"));
+      const selVal = await composerTa.inputValue();
+      assert.ok(selVal.startsWith("keep selected [tmux=s1 agent=antigravity ") && selVal.endsWith("]"), `Inline insert with active selection must insert at selectionEnd without deleting selection: ${JSON.stringify(selVal)}`);
+      await composerTa.fill("");
+    }
 
     // 6a. Agents button visibly shows amber attention count ("1") for s3 needing attention.
     const attnBadge = await page.evaluate(() => {
@@ -774,7 +821,7 @@ async function runStandaloneInsertScopeRaceGate(browser) {
         }
         const handle = decodeURIComponent(u.pathname.slice("/api/agent-sessions/".length, -4));
         const stagedPath = `/var/lib/persea-terminal-staging/local/file-${"b".repeat(32)}.json`;
-        const text = `persea-agent handle=${handle} realm=local kind=claude name="Session One" tmux=s1 sid=conv-s1 describe="persea-terminal agent describe ${handle} --json" metadata_json=${stagedPath}`;
+        const text = `[tmux=s1 agent=claude name="Session One" sid=conv-s1 handle=${handle} metadata_json=${stagedPath}]`;
         await route.fulfill({
           status: 201,
           contentType: "application/json",
@@ -847,6 +894,22 @@ async function runStandaloneInsertScopeRaceGate(browser) {
     await menu.waitFor({ state: "visible" });
     await menu.locator(".persea-agent-row", { hasText: "Session One" }).locator('button[data-ref-action="insert"]').click();
     await page.waitForFunction(() => (document.querySelector(".attachment-page__composer-textarea")?.value || "").includes("ag_k7v2aaab"));
+
+    // Standalone inline cursor insertion from SessionSwitcher Agents tab inside delimiters "compare ()".
+    {
+      const ta = page.locator(".attachment-page__composer-textarea");
+      await ta.fill("compare ()");
+      await ta.evaluate((el) => { el.focus(); el.setSelectionRange(9, 9); });
+      await page.locator(".persea-unified-tag").click();
+      await switcher.waitFor({ state: "visible" });
+      await switcher.getByRole("tab", { name: /^Agents/ }).click();
+      await switcher.locator(".persea-agent-row", { hasText: "Session One" }).locator('button[data-ref-action="insert"]').click();
+      await switcher.waitFor({ state: "hidden" });
+      await page.waitForFunction(() => (document.querySelector(".attachment-page__composer-textarea")?.value || "").includes("compare ([tmux=s1 "));
+      const inlineParens = await ta.inputValue();
+      assert.ok(inlineParens.startsWith("compare ([tmux=s1 agent=claude ") && inlineParens.endsWith("])"), `Switcher Agents tab inline insert must respect delimiter boundaries with no extra spaces/newlines: ${JSON.stringify(inlineParens)}`);
+      assert.ok(!inlineParens.includes("\n"), `Switcher inline insert must stay on one line: ${JSON.stringify(inlineParens)}`);
+    }
 
     // Wave 2 mobile/standalone switcher parity: alias-first Sessions row + inline Edit inside SessionSwitcherView Agents tab!
     await page.locator(".persea-unified-tag").click();
@@ -1118,7 +1181,7 @@ async function runDashboardAgentsGate(browser) {
         if (!rec) { json(res, 404, { error: "agent_not_found" }); return true; }
         if (isRef && req.method === "POST") {
           const stagedPath = `/var/lib/persea-terminal-staging/local/file-${"b".repeat(32)}.json`;
-          json(res, 201, { handle, destination_realm: "local", file_staged: true, path: stagedPath, text: `persea-agent handle=${handle} realm=${rec.realm} kind=${rec.provider.kind} describe="persea-terminal agent describe ${handle} --json" metadata_json=${stagedPath}`, descriptor: { schema: "persea.agent-session/v1", ...rec } });
+          json(res, 201, { handle, destination_realm: "local", file_staged: true, path: stagedPath, text: `[tmux=${rec.terminals?.[0]?.name || "s1"} agent=${rec.provider.kind} handle=${handle} metadata_json=${stagedPath}]`, descriptor: { schema: "persea.agent-session/v1", ...rec } });
           return true;
         }
         if (req.method === "GET") { json(res, 200, rec); return true; }
@@ -1491,13 +1554,68 @@ async function runTerminalIdentityAgentsGate(browser) {
         if (u.pathname.endsWith("/ref") && route.request().method() === "POST") {
           const handle = decodeURIComponent(u.pathname.slice("/api/agent-sessions/".length, -4));
           const stagedPath = `/var/lib/persea-terminal-staging/local/file-${"c".repeat(32)}.json`;
-          const text = `persea-agent handle=${handle} realm=local kind=codex name="Fix reconnect race" tmux=s1 sid=${s1Id} metadata_json=${stagedPath}`;
+          const text = `[tmux=s1 agent=codex name="${s1Alias}" sid=${s1Id} handle=${handle} metadata_json=${stagedPath}]`;
           await route.fulfill({
             status: 201,
             contentType: "application/json",
             body: JSON.stringify({ handle, destination_realm: "local", file_staged: true, path: stagedPath, text, descriptor: { schema: "persea.agent-session/v1", handle } }),
           });
           return;
+        }
+        const singleHandleMatch = /^\/api\/agent-sessions\/([^/]+)$/.exec(u.pathname);
+        if (singleHandleMatch) {
+          const handle = decodeURIComponent(singleHandleMatch[1]);
+          if (route.request().method() === "PATCH") {
+            const patchBody = JSON.parse(route.request().postData() || "{}");
+            if (handle === "ag_k7v2aaab") {
+              if (typeof patchBody.alias === "string") s1Alias = patchBody.alias;
+              s1Revision += 1;
+            }
+            const updated = {
+              handle,
+              realm: "local",
+              provider: { kind: "codex", label: "Codex", monogram: "CX" },
+              agent_id: s1Id,
+              alias: s1Alias,
+              description: typeof patchBody.description === "string" ? patchBody.description : "",
+              status: "live",
+              first_seen_at: nowSec - 1800,
+              last_active_at: nowSec - 120,
+              revision: String(s1Revision),
+              launch_cwd: "/workspace/team/persea_terminal",
+              live: { state: "working", presence: "reported", draft_scope: scopesByName.s1, server: "private", terminal: "s1" },
+              terminals: [{ realm: "local", server: "private", name: "s1", draft_scope: scopesByName.s1, visits: 1, first_seen_at: nowSec - 1800, last_active_at: nowSec - 120, alive: true }],
+              workspaces: [],
+              current_workspaces: [],
+              visit_count: 1,
+              commands: { describe: `persea-terminal agent describe ${handle} --json` },
+            };
+            await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(updated) });
+            return;
+          }
+          if (route.request().method() === "GET") {
+            const detail = {
+              handle,
+              realm: "local",
+              provider: { kind: "codex", label: "Codex", monogram: "CX" },
+              agent_id: s1Id,
+              alias: s1Alias,
+              description: "Initial note",
+              status: "live",
+              first_seen_at: nowSec - 1800,
+              last_active_at: nowSec - 120,
+              revision: String(s1Revision),
+              launch_cwd: "/workspace/team/persea_terminal",
+              live: { state: "working", presence: "reported", draft_scope: scopesByName.s1, server: "private", terminal: "s1" },
+              terminals: [{ realm: "local", server: "private", name: "s1", draft_scope: scopesByName.s1, visits: 1, first_seen_at: nowSec - 1800, last_active_at: nowSec - 120, alive: true }],
+              workspaces: [],
+              current_workspaces: [],
+              visit_count: 1,
+              commands: { describe: `persea-terminal agent describe ${handle} --json` },
+            };
+            await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(detail) });
+            return;
+          }
         }
         const inc = u.searchParams.get("terminal_incarnation") || "";
         const refreshParam = u.searchParams.get("refresh");
@@ -1629,7 +1747,7 @@ async function runTerminalIdentityAgentsGate(browser) {
       await stripRefBtn.click();
       await page.waitForFunction(() => window.__copiedTexts.length === 2);
       const copiedRef = await page.evaluate(() => window.__copiedTexts[1]);
-      assert.ok(copiedRef.includes("persea-agent handle=ag_k7v2aaab") && copiedRef.includes("metadata_json="), `Copy ref must copy materialized 1-line handoff ref: ${copiedRef}`);
+      assert.ok(copiedRef.startsWith("[tmux=s1 agent=codex ") && copiedRef.includes("handle=ag_k7v2aaab metadata_json=") && copiedRef.endsWith("]"), `Copy ref must copy materialized 1-line bracketed handoff ref: ${copiedRef}`);
 
       // Expand Info -> triggers single lazy history fetch with refresh=0 and renders Agent facts + Earlier agents.
       const infoToggle = page.getByRole("button", { name: "Session info", exact: true });
@@ -1710,6 +1828,7 @@ async function runTerminalIdentityAgentsGate(browser) {
           ".persea-unified-identity__agent-state",
           ".persea-unified-identity__agent-id-btn",
           ".persea-unified-identity__agent-ref-btn",
+          ".persea-unified-identity__agent-edit-btn",
           ".persea-unified-identity__agents-link",
           ".persea-unified-identity__agent-full-id",
           ".persea-unified-identity__earlier-title",
@@ -1748,6 +1867,61 @@ async function runTerminalIdentityAgentsGate(browser) {
         return failures;
       });
       assert.deepEqual(themeContrastAudit, [], `9-theme live identity-agents contrast failures: ${JSON.stringify(themeContrastAudit)}`);
+
+      // Inline agent editing directly from the strip in the terminal session-name dropdown:
+      // Escape stashes draft without closing popover, shared draft carries to Switcher Agents tab
+      // (mutually closing strip editor), Cancel discards draft, Save patches alias & updates strip immediately!
+      {
+        const stripEditBtn = strip.locator(".persea-unified-identity__agent-edit-btn");
+        await stripEditBtn.waitFor({ state: "visible" });
+        await stripEditBtn.click();
+        const stripForm = strip.locator("form.persea-agent-edit");
+        await stripForm.waitFor({ state: "visible" });
+        assert.equal(await stripEditBtn.getAttribute("aria-expanded"), "true");
+        assert.equal(await stripForm.locator("label").first().textContent(), "Agent alias", "Strip editor must label alias input as Agent alias");
+        await stripForm.locator('input[name="alias"]').fill("Strip Draft Alias");
+
+        // Escape keeps dirty draft, closes ONLY inline form, keeps popover open, returns focus to Edit button.
+        await page.keyboard.press("Escape");
+        await stripForm.waitFor({ state: "hidden" });
+        assert.equal(await strip.isVisible(), true, "Escape in strip editor must keep identity popover open");
+        assert.equal(await page.evaluate(() => document.activeElement?.classList.contains("persea-unified-identity__agent-edit-btn")), true, "Escape in strip editor must return focus to strip Edit button");
+
+        // Reopen strip editor -> dirty draft restored; then open Switcher Agents tab editor for the SAME handle ->
+        // strip editor closes automatically and shared draft appears in Switcher editor!
+        await stripEditBtn.click();
+        await stripForm.waitFor({ state: "visible" });
+        assert.equal(await stripForm.locator('input[name="alias"]').inputValue(), "Strip Draft Alias", "Reopening strip editor must restore Escape-stashed draft");
+
+        const popoverSwitcher = page.locator(".persea-session-switcher");
+        await popoverSwitcher.getByRole("tab", { name: /^Agents/ }).click();
+        const switcherEditBtn = popoverSwitcher.locator(".persea-agent-row", { hasText: "Fix reconnect race" }).locator('button[data-ref-action="edit"]');
+        await switcherEditBtn.click();
+        await stripForm.waitFor({ state: "hidden" });
+        const switcherForm = popoverSwitcher.locator("form.persea-agent-edit");
+        await switcherForm.waitFor({ state: "visible" });
+        assert.equal(await switcherForm.locator('input[name="alias"]').inputValue(), "Strip Draft Alias", "Shared draft must carry between strip editor and Switcher Agents tab");
+
+        // Cancel must DISCARD draft (not re-stash it!).
+        await switcherForm.locator('button[data-edit-action="cancel"]').click();
+        await switcherForm.waitFor({ state: "hidden" });
+        await popoverSwitcher.getByRole("tab", { name: /^Sessions/ }).click();
+        await stripEditBtn.click();
+        await stripForm.waitFor({ state: "visible" });
+        assert.equal(await stripForm.locator('input[name="alias"]').inputValue(), "Fix reconnect race", "Cancel must discard dirty draft cleanly");
+
+        // Save in strip editor updates alias in place immediately.
+        await stripForm.locator('input[name="alias"]').fill("Strip Saved Alias");
+        const patchDone = page.waitForResponse((r) => r.url().endsWith("/api/agent-sessions/ag_k7v2aaab") && r.request().method() === "PATCH");
+        await stripForm.locator('button[type="submit"]').click();
+        await patchDone;
+        await stripForm.waitFor({ state: "hidden" });
+        await page.waitForFunction(() => (document.querySelector(".persea-unified-identity__agent-title")?.textContent || "") === "Strip Saved Alias");
+        assert.equal(await stripEditBtn.getAttribute("aria-expanded"), "false");
+        // Reset mock alias back to original before Parts B & C.
+        s1Alias = "Fix reconnect race";
+        s1Revision = 1;
+      }
 
       // Scope-race abort + immediate standalone badge sync on switch:
       // Reset cache by switching s1 -> s2 while a slow s1 history response is in flight!
@@ -1808,15 +1982,19 @@ async function runTerminalIdentityAgentsGate(browser) {
       const phoneMetrics = await strip.evaluate((el) => {
         const idBtn = el.querySelector(".persea-unified-identity__agent-id-btn");
         const refBtn = el.querySelector(".persea-unified-identity__agent-ref-btn");
+        const editBtn = el.querySelector(".persea-unified-identity__agent-edit-btn");
         const ir = idBtn.getBoundingClientRect();
         const rr = refBtn.getBoundingClientRect();
+        const er = editBtn.getBoundingClientRect();
         const sr = el.getBoundingClientRect();
         return {
           idH: ir.height,
           refH: rr.height,
-          sameRow: Math.abs(ir.top - rr.top) <= 2,
-          noOverlap: ir.right <= rr.left + 1,
-          fitsViewport: sr.left >= 0 && sr.right <= window.innerWidth + 1 && rr.right <= sr.right + 1,
+          editW: er.width,
+          editH: er.height,
+          sameRow: Math.abs(ir.top - rr.top) <= 2 && Math.abs(rr.top - er.top) <= 2,
+          noOverlap: ir.right <= rr.left + 1 && rr.right <= er.left + 1,
+          fitsViewport: sr.left >= 0 && sr.right <= window.innerWidth + 1 && er.right <= sr.right + 1,
           docOverflow: document.documentElement.scrollWidth > window.innerWidth + 1,
         };
       });
@@ -1824,7 +2002,22 @@ async function runTerminalIdentityAgentsGate(browser) {
       assert.equal(phoneMetrics.noOverlap, true, `320px strip buttons must not overlap: ${JSON.stringify(phoneMetrics)}`);
       assert.equal(phoneMetrics.fitsViewport, true, `320px strip must fit inside viewport: ${JSON.stringify(phoneMetrics)}`);
       assert.equal(phoneMetrics.docOverflow, false, `320px strip must not cause horizontal overflow: ${JSON.stringify(phoneMetrics)}`);
-      assert.ok(phoneMetrics.idH >= 43.9 && phoneMetrics.refH >= 43.9, `320px coarse targets must be >=44px: ${JSON.stringify(phoneMetrics)}`);
+      assert.ok(phoneMetrics.idH >= 43.9 && phoneMetrics.refH >= 43.9 && phoneMetrics.editH >= 43.9 && phoneMetrics.editW >= 43.9, `320px coarse targets must be >=44px: ${JSON.stringify(phoneMetrics)}`);
+
+      // Tap Edit at 320px and verify inline editor fits popover with zero horizontal overflow.
+      await strip.locator(".persea-unified-identity__agent-edit-btn").click();
+      await strip.locator("form.persea-agent-edit").waitFor({ state: "visible" });
+      const phoneEditOverflow = await page.evaluate(() => {
+        const popover = document.querySelector(".persea-unified-identity__details");
+        return {
+          popoverOverflowX: popover.scrollWidth > popover.clientWidth + 1,
+          docOverflow: document.documentElement.scrollWidth > window.innerWidth + 1,
+        };
+      });
+      assert.equal(phoneEditOverflow.popoverOverflowX, false, `320px strip editor overflowed popover: ${JSON.stringify(phoneEditOverflow)}`);
+      assert.equal(phoneEditOverflow.docOverflow, false, `320px strip editor overflowed viewport: ${JSON.stringify(phoneEditOverflow)}`);
+      await page.keyboard.press("Escape");
+      await strip.locator("form.persea-agent-edit").waitFor({ state: "hidden" });
 
       // Expand Info at 320px and verify earlier rows (including long "Now in backend-worker-main") stay >=44px and never clip/overflow (P1-3).
       await page.getByRole("button", { name: "Session info", exact: true }).click();

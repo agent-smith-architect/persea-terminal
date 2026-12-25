@@ -134,6 +134,7 @@ import {
   effectiveLiveAgentActivity,
   formatAgentDateTimeTooltip,
   formatAgentHandoffBlock,
+  formatAgentRefLine,
   formatAgentTime,
   formatAgentTooltip,
   isAgentPathCopyable,
@@ -4359,15 +4360,19 @@ export class Dashboard {
             flashRefFeedback("Select an active Control pane", false, btn);
             return;
           }
-          const fallback = formatAgentHandoffBlock(session, this.workspaceNamesForSession(session));
+          const destRealm = capturedTarget?.realm ?? this.host.activeRealm?.() ?? session.realm;
+          const crossRealm = destRealm !== session.realm;
+          const fallback = formatAgentHandoffBlock(
+            session,
+            this.workspaceNamesForSession(session),
+            crossRealm ? { crossRealm: true, omitCwd: true } : undefined,
+          );
           const handle = session.agent?.handle;
           if (!handle) {
             const ok = this.host.onInsertReference(fallback, session, undefined, expectedScope);
             flashRefFeedback(ok ? "Inserted" : "Select an active Control pane", ok, btn);
             return;
           }
-          const destRealm = capturedTarget?.realm ?? this.host.activeRealm?.() ?? session.realm;
-          const crossRealm = destRealm !== session.realm;
           let allowCrossRealm = false;
           if (crossRealm) {
             if (!capturedTarget?.source) {
@@ -7183,7 +7188,12 @@ export class Dashboard {
         ? formatAgentHandoffBlock(entry.liveSession, this.workspaceNamesForSession(entry.liveSession), { crossRealm, omitCwd: crossRealm })
         : entry.record
           ? formatRecordFallbackRefText(entry.record, { crossRealm })
-          : `Persea agent · ${entry.providerLabel}`
+          : formatAgentRefLine({
+            kind: entry.providerKind,
+            ...(entry.displayTitle ? { name: entry.displayTitle } : {}),
+            ...(entry.handle ? { handle: entry.handle } : {}),
+            ...(crossRealm ? { crossRealm: true } : {}),
+          })
     );
     const fallbackText = buildFallbackText(false);
     const sourceRealm = (entry.status === "live" ? entry.liveSession?.realm : undefined) ?? entry.record?.realm ?? entry.liveSession?.realm;

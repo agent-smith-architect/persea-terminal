@@ -1469,7 +1469,7 @@ export class QuickShellDrawer {
 
   stageComposerText(
     text: string,
-    opts?: Readonly<{ focus?: boolean; beforeFocus?: () => void }>,
+    opts?: Readonly<{ focus?: boolean; beforeFocus?: () => void; placement?: "block" | "inline" }>,
   ): ReviewComposerStageResult {
     const active = this.activeEntry();
     if (this.disposed || !active?.instance || active.instance.controller.state().disposed) return "unavailable";

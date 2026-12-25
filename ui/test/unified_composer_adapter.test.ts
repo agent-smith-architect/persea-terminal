@@ -1,4 +1,4 @@
-import { needsMultilinePasteGuard, shouldFrameBracketedPaste } from "../src/composer";
+import { insertInlineComposerText, needsMultilinePasteGuard, shouldFrameBracketedPaste } from "../src/composer";
 import { DEFAULT_PREFERENCES, createPreferencesStore, type PreferencesV1 } from "../src/preferences";
 import { unifiedComposerAvailability, withCompactDensity, withStoredDensity, type UnifiedComposerGate } from "../src/unified_composer_adapter";
 
@@ -190,6 +190,79 @@ function gate(overrides: Partial<UnifiedComposerGate>): UnifiedComposerGate {
   assert.equal(shouldFrameBracketedPaste("echo hi", true), true, "bracketed mode on frames single-line");
   assert.equal(shouldFrameBracketedPaste("col\tvalue", false), true, "tabbed text is always framed");
   assert.equal(shouldFrameBracketedPaste("line 1\nline 2", false), true, "multiline text is always framed");
+}
+
+// --- inline cursor-position composer insertion ------------------------------
+{
+  // Empty draft: no extra whitespace, caret at end.
+  const rEmpty = insertInlineComposerText("", "[tmux=he7 agent=antigravity handle=ag_aaa]", 0);
+  assert.equal(rEmpty.usedBlock, false);
+  assert.equal(rEmpty.next, "[tmux=he7 agent=antigravity handle=ag_aaa]");
+  assert.equal(rEmpty.caret, rEmpty.next.length);
+
+  // Start of non-empty draft: trailing space added, caret stays before trailing space.
+  const rStart = insertInlineComposerText("please review", "ref1", 0);
+  assert.equal(rStart.next, "ref1 please review");
+  assert.equal(rStart.caret, 4, "caret must sit immediately after inserted token before trailing space");
+
+  // End of non-empty draft: leading space added.
+  const rEnd = insertInlineComposerText("check", "ref1", 5);
+  assert.equal(rEnd.next, "check ref1");
+  assert.equal(rEnd.caret, 10);
+
+  // Middle between words: before space, after space, and between two spaces.
+  const rMidBefore = insertInlineComposerText("check please", "ref1", 5);
+  assert.equal(rMidBefore.next, "check ref1 please");
+  assert.equal(rMidBefore.caret, 10);
+
+  const rMidAfter = insertInlineComposerText("check please", "ref1", 6);
+  assert.equal(rMidAfter.next, "check ref1 please");
+  assert.equal(rMidAfter.caret, 10);
+
+  const rMidBetween = insertInlineComposerText("check  please", "ref1", 6);
+  assert.equal(rMidBetween.next, "check ref1 please");
+  assert.equal(rMidBetween.caret, 10);
+
+  // Consecutive inline inserts using returned caret separate with one space.
+  const rSecond = insertInlineComposerText(rMidAfter.next, "ref2", rMidAfter.caret);
+  assert.equal(rSecond.next, "check ref1 ref2 please");
+  assert.equal(rSecond.caret, 15);
+
+  // Delimiters and prefix tokens skip redundant spaces.
+  assert.equal(insertInlineComposerText("see ()", "ref1", 5).next, "see (ref1)");
+  assert.equal(insertInlineComposerText("see []", "ref1", 5).next, "see [ref1]");
+  assert.equal(insertInlineComposerText("see {}", "ref1", 5).next, "see {ref1}");
+  assert.equal(insertInlineComposerText('see ""', "ref1", 5).next, 'see "ref1"');
+  assert.equal(insertInlineComposerText("see ''", "ref1", 5).next, "see 'ref1'");
+  assert.equal(insertInlineComposerText("see ``", "ref1", 5).next, "see `ref1`");
+  assert.equal(insertInlineComposerText('Fix "foo"', "ref1", 9).next, 'Fix "foo" ref1');
+  assert.equal(insertInlineComposerText("see `foo`", "ref1", 9).next, "see `foo` ref1");
+  assert.equal(insertInlineComposerText('"foo"', "ref1", 0).next, 'ref1 "foo"');
+  assert.equal(insertInlineComposerText('see "", thanks', "ref1", 5).next, 'see "ref1", thanks');
+  assert.equal(insertInlineComposerText("open @", "/tmp/note.md", 6).next, "open @/tmp/note.md");
+  assert.equal(insertInlineComposerText("ref=", "ag_1234", 4).next, "ref=ag_1234");
+  assert.equal(insertInlineComposerText("check, thanks", "ref1", 5).next, "check ref1, thanks");
+  assert.equal(insertInlineComposerText("check. next", "ref1", 5).next, "check ref1. next");
+  assert.equal(insertInlineComposerText("is it?", "ref1", 5).next, "is it ref1?");
+
+  // Surrounding whitespace on single-line token is trimmed.
+  const rTrim = insertInlineComposerText("hi there", "  ref1  ", 3);
+  assert.equal(rTrim.next, "hi ref1 there");
+  assert.equal(rTrim.caret, 7);
+
+  // Out-of-bounds caret clamps safely.
+  assert.equal(insertInlineComposerText("hi", "ref1", -10).next, "ref1 hi");
+  assert.equal(insertInlineComposerText("hi", "ref1", 999).next, "hi ref1");
+
+  // Multiline payloads fall back to block append cleanly.
+  const rMulti = insertInlineComposerText("draft", "line1\nline2", 2);
+  assert.equal(rMulti.usedBlock, true);
+  assert.equal(rMulti.next, "draft\n\nline1\nline2");
+  assert.equal(rMulti.caret, rMulti.next.length);
+
+  const rMultiCRLF = insertInlineComposerText("draft\n", "a\r\nb", 0);
+  assert.equal(rMultiCRLF.usedBlock, true);
+  assert.equal(rMultiCRLF.next, "draft\n\na\r\nb");
 }
 
 console.log("unified composer adapter tests PASS");

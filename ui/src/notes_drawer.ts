@@ -4410,7 +4410,7 @@ export class NotesDrawer {
       this.options.onToast?.(msg);
       return;
     }
-    const outcome = bridge.insertIntoComposer(tab.path, target.id);
+    const outcome = bridge.insertIntoComposer(tab.path, target.id, { placement: "inline" });
     if (outcome === "unavailable") {
       this.options.onToast?.("Target terminal changed or is unavailable.");
     } else if (outcome === "too_large") {
