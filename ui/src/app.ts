@@ -372,7 +372,11 @@ async function mountUnifiedTerminal(params: MountUnifiedTerminalOptions): Promis
       if (qsSummary) return qsSummary.id;
       return currentScope || `session:${currentName ?? "active"}`;
     },
-    insertIntoComposer: (text: string, targetId?: string) => {
+    insertIntoComposer: (
+      text: string,
+      targetId?: string,
+      opts?: Readonly<{ beforeFocus?: () => void; placement?: "block" | "inline" }>,
+    ) => {
       const drawer = getDrawer();
       const covering = drawer?.isCoveringViewport() ?? false;
       const qsSummary = quickShellDrawer?.activeShellSummary();
@@ -382,7 +386,13 @@ async function mountUnifiedTerminal(params: MountUnifiedTerminalOptions): Promis
       if (targetIsQuickShell && quickShellDrawer) {
         return quickShellDrawer.stageComposerText(text, {
           focus: true,
-          ...(covering ? { beforeFocus: () => { drawer?.close(); } } : {}),
+          ...(opts?.placement ? { placement: opts.placement } : {}),
+          ...((covering || opts?.beforeFocus) ? {
+            beforeFocus: () => {
+              opts?.beforeFocus?.();
+              if (covering) drawer?.close();
+            },
+          } : {}),
         });
       }
       if (!mountedController || mountedController.state().disposed) return "unavailable";
@@ -391,8 +401,10 @@ async function mountUnifiedTerminal(params: MountUnifiedTerminalOptions): Promis
       const mustMinimizeQuickShell = quickShellDrawer?.isOpen === true;
       return mountedController.stageComposerText(text, {
         focus: true,
-        ...((covering || mustMinimizeQuickShell) ? {
+        ...(opts?.placement ? { placement: opts.placement } : {}),
+        ...((covering || mustMinimizeQuickShell || opts?.beforeFocus) ? {
           beforeFocus: () => {
+            opts?.beforeFocus?.();
             if (covering) drawer?.close();
             if (mustMinimizeQuickShell) quickShellDrawer?.minimize();
           },

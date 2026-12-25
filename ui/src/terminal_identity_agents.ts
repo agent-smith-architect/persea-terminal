@@ -28,10 +28,17 @@ import {
 import {
   AGENT_PATCHED_EVENT,
   copyAgentRefWithMaterialization,
+  fetchAgentSessionDetail,
   fetchAgentSessions,
   type AgentRegistryRecord,
   type AgentRegistryTerminal,
 } from "./agent_registry_client";
+import {
+  createAgentEditForm,
+  type AgentEditDraft,
+  type AgentEditFormHandle,
+  type AgentParentOption,
+} from "./agent_edit_form";
 import type { boundedFetch } from "./bounded_fetch";
 import { CopyFeedback, type CopyFeedbackState } from "./copy_feedback";
 import { bindTapActivation } from "./tap_activation";
@@ -53,6 +60,11 @@ export type TerminalIdentityAgentsHost = Readonly<{
   workspaceNamesForSession?(session: DashboardSession): readonly string[];
   destinationRealm?(): string | undefined;
   currentTerminalKey?(): Readonly<{ realm: string; server: string; name: string }> | undefined;
+  sharedEditDrafts?: Map<string, AgentEditDraft>;
+  getParentOptions?(excludeHandle: string, realm?: string): readonly AgentParentOption[];
+  ensureParentOptionsLoaded?(onLoaded: () => void): void;
+  onEditorOpen?(): void;
+  onAgentPatched?(record: AgentRegistryRecord): void;
   fetcher?: typeof boundedFetch;
 }>;
 
@@ -254,6 +266,17 @@ export class TerminalIdentityAgents {
   private readonly stripNoId: HTMLSpanElement;
   private readonly stripIdBtn: CopyButtonParts;
   private readonly stripRefBtn: CopyButtonParts;
+  private readonly stripEditBtn: HTMLButtonElement;
+
+  // Inline agent-edit state (shared draft map with SessionSwitcherView when provided).
+  private readonly editDrafts: Map<string, AgentEditDraft>;
+  private readonly ownsEditDrafts: boolean;
+  private readonly patchedRecords = new Map<string, AgentRegistryRecord>();
+  private editingHandle?: string;
+  private editingRealm?: string;
+  private editingForm?: AgentEditFormHandle;
+  private editDetailAbort?: AbortController;
+  private editSavedTimer?: ReturnType<typeof setTimeout>;
 
   // Persistent Info -> Agent section DOM nodes.
   private readonly liveSection: HTMLElement;
@@ -299,6 +322,8 @@ export class TerminalIdentityAgents {
 
   constructor(private readonly host: TerminalIdentityAgentsHost) {
     this.prefs = readAgentPreferences(typeof window !== "undefined" ? window.localStorage : null);
+    this.editDrafts = host.sharedEditDrafts ?? new Map<string, AgentEditDraft>();
+    this.ownsEditDrafts = host.sharedEditDrafts === undefined;
 
     // Visually hidden polite status region for copy announcements.
     this.statusRegion = document.createElement("p");
@@ -340,7 +365,21 @@ export class TerminalIdentityAgents {
       "Copy ref",
       () => this.copyCurrentAgentRef(this.stripRefBtn),
     );
-    actions.append(this.stripIdBtn.button, this.stripNoId, this.stripRefBtn.button);
+    this.stripEditBtn = document.createElement("button");
+    this.stripEditBtn.type = "button";
+    this.stripEditBtn.className = "persea-unified-identity__agent-btn persea-unified-identity__agent-edit-btn";
+    this.stripEditBtn.textContent = "Edit";
+    this.stripEditBtn.setAttribute("aria-label", "Edit agent details");
+    this.stripEditBtn.setAttribute("aria-expanded", "false");
+    this.stripEditBtn.hidden = true;
+    this.disposers.push(bindTapActivation(
+      this.stripEditBtn,
+      () => this.toggleEditor(),
+      () => undefined,
+      () => !this.disposed && this.host.isLive() && !this.stripEditBtn.hidden,
+      () => this.host.interactionGeneration(),
+    ));
+    actions.append(this.stripIdBtn.button, this.stripNoId, this.stripRefBtn.button, this.stripEditBtn);
     this.strip.append(head, actions);
 
     // --- 2. Info drawer details (live agent facts + earlier agents in this terminal) ---
@@ -554,8 +593,58 @@ export class TerminalIdentityAgents {
     this.ensureHistoryLoaded();
   }
 
+  handleEscape(fallbackFocus?: HTMLElement): boolean {
+    if (!this.editingHandle) return false;
+    if (this.editingForm?.isSaving()) return true;
+    this.closeEditor(true, false, fallbackFocus);
+    return true;
+  }
+
+  onPopoverClose(): void {
+    if (this.editingHandle) this.closeEditor(false, false);
+  }
+
+  closeEditor(restoreFocus = false, discardDraft = false, fallbackFocus?: HTMLElement): void {
+    const prevHandle = this.editingHandle;
+    if (!prevHandle) return;
+    if (this.editingForm) {
+      if (discardDraft) {
+        this.editDrafts.delete(prevHandle);
+      } else if (this.editingForm.isDirty()) {
+        this.editDrafts.set(prevHandle, this.editingForm.currentDraft());
+      } else {
+        this.editDrafts.delete(prevHandle);
+      }
+      this.editingForm.element.remove();
+      this.editingForm.dispose();
+    }
+    this.editDetailAbort?.abort();
+    this.editDetailAbort = undefined;
+    this.editingHandle = undefined;
+    this.editingRealm = undefined;
+    this.editingForm = undefined;
+    this.stripEditBtn.setAttribute("aria-expanded", "false");
+    this.stripEditBtn.removeAttribute("aria-controls");
+    delete this.strip.dataset.editing;
+    if (!this.disposed) this.renderStrip();
+    if (restoreFocus && !this.disposed) {
+      if (this.stripEditBtn.isConnected && !this.stripEditBtn.hidden && !this.strip.hidden) {
+        this.stripEditBtn.focus({ preventScroll: true });
+      } else if (fallbackFocus?.isConnected) {
+        fallbackFocus.focus({ preventScroll: true });
+      }
+    }
+  }
+
   reset(): void {
     if (this.disposed) return;
+    this.closeEditor(false, false);
+    if (this.editSavedTimer !== undefined) {
+      clearTimeout(this.editSavedTimer);
+      this.editSavedTimer = undefined;
+    }
+    delete this.stripEditBtn.dataset.saved;
+    this.patchedRecords.clear();
     this.abortHistoryFetch();
     this.liveSession = undefined;
     this.liveBadge = undefined;
@@ -588,6 +677,13 @@ export class TerminalIdentityAgents {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    this.closeEditor(false, false);
+    if (this.editSavedTimer !== undefined) {
+      clearTimeout(this.editSavedTimer);
+      this.editSavedTimer = undefined;
+    }
+    if (this.ownsEditDrafts) this.editDrafts.clear();
+    this.patchedRecords.clear();
     this.abortHistoryFetch();
     this.clearLiveStaticDisposers();
     this.clearEarlierRows();
@@ -672,7 +768,18 @@ export class TerminalIdentityAgents {
   private renderStrip(): void {
     const live = this.visibleLiveOccupant();
     if (!live) {
+      // Keep the strip visible while an inline edit is active so a transient
+      // inventory poll omission cannot drop an in-progress edit.
+      if (this.editingHandle && this.editingForm) {
+        this.strip.hidden = false;
+        this.strip.dataset.editing = "true";
+        return;
+      }
       this.strip.hidden = true;
+      delete this.strip.dataset.editing;
+      this.stripEditBtn.hidden = true;
+      this.stripEditBtn.setAttribute("aria-expanded", "false");
+      this.stripEditBtn.removeAttribute("aria-controls");
       if (this.lastStripIdValue !== "") {
         this.lastStripIdValue = "";
         this.stripIdBtn.feedback.selectionChanged(false);
@@ -686,6 +793,12 @@ export class TerminalIdentityAgents {
     }
 
     const { session, agent } = live;
+    const handle = validAgentHandle(agent.handle) ? agent.handle : "";
+    if (this.editingHandle && this.editingHandle !== handle) {
+      // A different agent replaced the occupant mid-edit; stash draft & close cleanly.
+      this.closeEditor(false, false);
+    }
+
     const nowMs = Date.now();
     const provider = agentProviderDescriptor(agent.kind);
     const state = presentAgentState(agent, nowMs, session.outputActivity);
@@ -744,7 +857,6 @@ export class TerminalIdentityAgents {
       }
     }
 
-    const handle = validAgentHandle(agent.handle) ? agent.handle : "";
     const refKey = `${session.draftScope}\0${handle}\0${agentId}\0${agent.kind}`;
     this.stripRefBtn.button.hidden = false;
     this.stripRefBtn.button.disabled = false;
@@ -762,7 +874,140 @@ export class TerminalIdentityAgents {
       this.stripRefBtn.feedback.setReady(true);
     }
 
+    const isEditing = Boolean(handle && this.editingHandle === handle && this.editingForm);
+    this.stripEditBtn.hidden = !handle;
+    this.stripEditBtn.title = handle ? "Edit agent alias, note, and lineage" : "";
+    this.stripEditBtn.setAttribute("aria-expanded", String(isEditing));
+    if (isEditing && this.editingForm) {
+      this.stripEditBtn.setAttribute("aria-controls", this.editingForm.element.id);
+      this.strip.dataset.editing = "true";
+    } else {
+      this.stripEditBtn.removeAttribute("aria-controls");
+      delete this.strip.dataset.editing;
+    }
+
     this.strip.hidden = false;
+  }
+
+  private toggleEditor(): void {
+    const live = this.visibleLiveOccupant();
+    if (!live) {
+      if (this.editingHandle) this.closeEditor(false, false);
+      return;
+    }
+    const handle = validAgentHandle(live.agent.handle) ? live.agent.handle : "";
+    if (!handle) return;
+    if (this.editingHandle === handle) {
+      if (this.editingForm?.isSaving()) return;
+      this.closeEditor(true, false);
+      return;
+    }
+    this.openEditor(live.session, live.agent, handle);
+  }
+
+  private openEditor(session: DashboardSession, agent: SessionAgentOccupant, handle: string): void {
+    if (this.editingHandle) this.closeEditor(false, false);
+    this.host.onEditorOpen?.();
+    let patched = this.patchedRecords.get(handle);
+    if (patched && agent.revision && agent.revision > Number.parseInt(patched.revision, 10)) {
+      this.patchedRecords.delete(handle);
+      patched = undefined;
+    }
+    const provider = agentProviderDescriptor(agent.kind);
+    const displayLabel = agentDisplayTitle({
+      alias: patched?.alias ?? agent.alias,
+      title: patched?.title ?? agent.title,
+      providerKind: agent.kind,
+      launchCwd: agent.launchCwd || session.panePath,
+      terminalName: session.aliases[0]?.displayAlias || session.name,
+    });
+    const initialLineage = patched?.lineage ?? agent.lineage;
+    const restoredDraft = this.editDrafts.get(handle);
+    const formHandle = createAgentEditForm({
+      handle,
+      displayLabel,
+      layout: "inline",
+      aliasLabel: "Agent alias",
+      ...((patched?.alias ?? agent.alias) !== undefined ? { initialAlias: patched?.alias ?? agent.alias } : {}),
+      ...(patched?.description !== undefined ? { initialDescription: patched.description } : {}),
+      ...(initialLineage?.parentHandle ? { initialParentHandle: initialLineage.parentHandle } : {}),
+      ...(initialLineage?.parentAgentId ? { initialParentAgentId: initialLineage.parentAgentId } : {}),
+      ...(initialLineage?.kind ? { initialLineageKind: initialLineage.kind } : {}),
+      ...(patched?.lineage?.hasAutoParent ? { hasAutoParent: true } : {}),
+      initialRevision: patched?.revision ?? String(agent.revision ?? 1),
+      aliasPlaceholder: agent.title || `${provider.label} agent`,
+      ...(agent.launchCwd ? { launchCwd: agent.launchCwd } : {}),
+      ...(session.panePath ? { panePath: session.panePath } : {}),
+      ...(session.panePathLossy ? { panePathLossy: true } : {}),
+      parentOptions: this.host.getParentOptions?.(handle, session.realm) ?? [],
+      loadingDetail: patched === undefined,
+      ...(restoredDraft ? { restoredDraft } : {}),
+      onDraftChange: (draft) => {
+        if (draft) this.editDrafts.set(handle, draft);
+        else this.editDrafts.delete(handle);
+      },
+      onSaved: (saved) => {
+        this.editDrafts.delete(handle);
+        this.editingForm?.element.remove();
+        this.editingForm?.dispose();
+        this.editingForm = undefined;
+        this.editingHandle = undefined;
+        this.editingRealm = undefined;
+        this.editDetailAbort?.abort();
+        this.editDetailAbort = undefined;
+        this.patchedRecords.set(saved.handle, saved);
+        this.applyPatchedRecord(saved);
+        this.host.onAgentPatched?.(saved);
+        this.flashEditSaved();
+        this.announce("Saved agent details");
+        if (this.stripEditBtn.isConnected && !this.stripEditBtn.hidden) {
+          this.stripEditBtn.focus({ preventScroll: true });
+        }
+      },
+      onCancel: () => this.closeEditor(true, true),
+      ...(this.host.fetcher ? { fetcher: this.host.fetcher } : {}),
+    });
+
+    this.editingHandle = handle;
+    this.editingRealm = session.realm;
+    this.editingForm = formHandle;
+    this.strip.append(formHandle.element);
+    this.renderStrip();
+    formHandle.focusPrimary(!restoredDraft);
+    formHandle.element.scrollIntoView?.({ block: "nearest" });
+
+    this.host.ensureParentOptionsLoaded?.(() => {
+      if (this.disposed || this.editingForm !== formHandle || this.editingHandle !== handle) return;
+      formHandle.updateParentOptions(this.host.getParentOptions?.(handle, this.editingRealm) ?? []);
+    });
+
+    this.editDetailAbort?.abort();
+    const controller = new AbortController();
+    this.editDetailAbort = controller;
+    void fetchAgentSessionDetail(handle, this.host.fetcher, controller.signal).then((detail) => {
+      if (this.disposed || controller.signal.aborted || this.editingForm !== formHandle) return;
+      if (detail) {
+        this.patchedRecords.set(detail.handle, detail);
+        formHandle.hydrateDetail(detail, false);
+        formHandle.updateParentOptions(this.host.getParentOptions?.(handle, detail.realm || session.realm) ?? []);
+      } else {
+        formHandle.hydrateDetail(undefined, true);
+      }
+    }).catch(() => {
+      if (this.disposed || controller.signal.aborted || this.editingForm !== formHandle) return;
+      formHandle.hydrateDetail(undefined, true);
+    }).finally(() => {
+      if (this.editDetailAbort === controller) this.editDetailAbort = undefined;
+    });
+  }
+
+  private flashEditSaved(): void {
+    if (this.editSavedTimer !== undefined) clearTimeout(this.editSavedTimer);
+    this.stripEditBtn.dataset.saved = "true";
+    this.editSavedTimer = setTimeout(() => {
+      this.editSavedTimer = undefined;
+      if (!this.disposed) delete this.stripEditBtn.dataset.saved;
+    }, 1_200);
   }
 
   private renderDetails(): void {
@@ -1167,6 +1412,14 @@ export class TerminalIdentityAgents {
   }
 
   private applyPatchedRecord(record: AgentRegistryRecord): void {
+    this.patchedRecords.set(record.handle, record);
+    if (this.editingHandle === record.handle && this.editingForm) {
+      this.editingForm.noteExternalRevision(record.revision);
+    } else if (this.editingHandle && this.editingForm) {
+      this.editingForm.updateParentOptions(
+        this.host.getParentOptions?.(this.editingHandle, this.editingRealm) ?? [],
+      );
+    }
     let stripChanged = false;
     if (this.liveSession?.agent?.handle === record.handle) {
       const nextRev = Number.parseInt(record.revision, 10);

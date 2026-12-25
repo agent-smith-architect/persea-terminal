@@ -1291,14 +1291,59 @@
 }
 .persea-unified-identity__agent-strip button.persea-unified-identity__agent-id-btn,
 .persea-unified-terminal[data-theme] .persea-unified-toolbar button.persea-unified-identity__agent-id-btn {
-  flex: 1 1 auto;
+  flex: 1 1 0;
+  min-width: 44px;
   justify-content: flex-start;
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 0.72rem;
 }
 .persea-unified-identity__agent-strip button.persea-unified-identity__agent-ref-btn,
-.persea-unified-terminal[data-theme] .persea-unified-toolbar button.persea-unified-identity__agent-ref-btn {
+.persea-unified-terminal[data-theme] .persea-unified-toolbar button.persea-unified-identity__agent-ref-btn,
+.persea-unified-identity__agent-strip button.persea-unified-identity__agent-edit-btn,
+.persea-unified-terminal[data-theme] .persea-unified-toolbar button.persea-unified-identity__agent-edit-btn {
   flex: 0 0 auto;
+}
+.persea-unified-identity__agent-strip button.persea-unified-identity__agent-edit-btn[aria-expanded="true"],
+.persea-unified-terminal[data-theme] .persea-unified-toolbar button.persea-unified-identity__agent-edit-btn[aria-expanded="true"] {
+  border-color: var(--pc-accent);
+  background: color-mix(in srgb, var(--pc-accent) 18%, var(--pc-chrome));
+  color: var(--pc-fg);
+}
+.persea-unified-identity__agent-strip button.persea-unified-identity__agent-edit-btn[data-saved="true"],
+.persea-unified-terminal[data-theme] .persea-unified-toolbar button.persea-unified-identity__agent-edit-btn[data-saved="true"] {
+  border-color: color-mix(in srgb, var(--agent-working) 75%, var(--pc-border));
+  background: color-mix(in srgb, var(--agent-working) 18%, var(--pc-chrome));
+  color: var(--pc-fg);
+}
+.persea-unified-identity__agent-strip .persea-agent-edit {
+  box-sizing: border-box;
+  max-width: 100%;
+  margin: 2px 0 0;
+}
+.persea-unified-terminal[data-theme] .persea-unified-toolbar .persea-unified-identity__details .persea-agent-edit button.persea-agent-edit__save {
+  border-color: var(--pc-accent);
+  background: color-mix(in srgb, var(--pc-accent) 20%, var(--pc-chrome));
+  color: var(--pc-fg);
+  font-weight: 650;
+}
+.persea-unified-terminal[data-theme] .persea-unified-toolbar .persea-unified-identity__details .persea-agent-edit button.persea-agent-edit__aux {
+  background: transparent;
+  color: var(--pc-muted);
+}
+.persea-unified-terminal[data-theme] .persea-unified-toolbar .persea-unified-identity__details .persea-agent-edit button.persea-agent-edit__aux[data-feedback="ok"] {
+  color: var(--agent-working);
+  border-color: var(--agent-working);
+}
+.persea-unified-terminal[data-theme] .persea-unified-toolbar .persea-unified-identity__details .persea-agent-edit button.persea-agent-edit__aux[data-feedback="err"] {
+  color: var(--agent-attention);
+  border-color: var(--agent-attention);
+}
+@media (pointer: coarse) {
+  .persea-unified-identity__agent-strip button.persea-unified-identity__agent-edit-btn,
+  .persea-unified-terminal[data-theme] .persea-unified-toolbar button.persea-unified-identity__agent-edit-btn {
+    min-width: 44px;
+    padding: 0 8px;
+  }
 }
 .persea-unified-identity__agent-details button.persea-unified-identity__agent-icon-copy,
 .persea-unified-terminal[data-theme] .persea-unified-toolbar button.persea-unified-identity__agent-icon-copy {

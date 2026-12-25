@@ -1025,7 +1025,8 @@ body[data-persea-theme="rose-pine-dawn"],
   gap: 6px;
   margin-top: 2px;
 }
-.persea-agent-surface .persea-agent-edit button {
+.persea-agent-surface .persea-agent-edit button,
+.persea-unified-identity__details .persea-agent-edit button {
   box-sizing: border-box;
   height: var(--pc-h);
   min-height: var(--pc-h);
@@ -1037,29 +1038,35 @@ body[data-persea-theme="rose-pine-dawn"],
   font: 550 12px/1 Inter, ui-sans-serif, system-ui, sans-serif;
   cursor: pointer;
 }
-.persea-agent-surface .persea-agent-edit button:hover:not(:disabled) {
+.persea-agent-surface .persea-agent-edit button:hover:not(:disabled),
+.persea-unified-identity__details .persea-agent-edit button:hover:not(:disabled) {
   border-color: var(--pc-fg);
 }
-.persea-agent-surface .persea-agent-edit button.persea-agent-edit__save {
+.persea-agent-surface .persea-agent-edit button.persea-agent-edit__save,
+.persea-unified-identity__details .persea-agent-edit button.persea-agent-edit__save {
   border-color: var(--pc-accent);
   background: color-mix(in srgb, var(--pc-accent) 20%, var(--pc-chrome));
   font-weight: 650;
 }
-.persea-agent-surface .persea-agent-edit button.persea-agent-edit__aux {
+.persea-agent-surface .persea-agent-edit button.persea-agent-edit__aux,
+.persea-unified-identity__details .persea-agent-edit button.persea-agent-edit__aux {
   display: none;
   margin-right: auto;
   background: transparent;
   color: var(--pc-muted);
 }
-.persea-agent-surface .persea-agent-edit button.persea-agent-edit__aux[data-feedback="ok"] {
+.persea-agent-surface .persea-agent-edit button.persea-agent-edit__aux[data-feedback="ok"],
+.persea-unified-identity__details .persea-agent-edit button.persea-agent-edit__aux[data-feedback="ok"] {
   color: var(--agent-working);
   border-color: var(--agent-working);
 }
-.persea-agent-surface .persea-agent-edit button.persea-agent-edit__aux[data-feedback="err"] {
+.persea-agent-surface .persea-agent-edit button.persea-agent-edit__aux[data-feedback="err"],
+.persea-unified-identity__details .persea-agent-edit button.persea-agent-edit__aux[data-feedback="err"] {
   color: var(--agent-attention);
   border-color: var(--agent-attention);
 }
-.persea-agent-surface .persea-agent-edit button.persea-agent-edit__aux + .persea-agent-edit__aux {
+.persea-agent-surface .persea-agent-edit button.persea-agent-edit__aux + .persea-agent-edit__aux,
+.persea-unified-identity__details .persea-agent-edit button.persea-agent-edit__aux + .persea-agent-edit__aux {
   margin-right: 0;
 }
 @media (pointer: coarse) {
@@ -1074,7 +1081,8 @@ body[data-persea-theme="rose-pine-dawn"],
     min-height: 44px;
     padding: 8px 10px;
   }
-  .persea-agent-surface .persea-agent-edit button.persea-agent-edit__aux {
+  .persea-agent-surface .persea-agent-edit button.persea-agent-edit__aux,
+  .persea-unified-identity__details .persea-agent-edit button.persea-agent-edit__aux {
     display: inline-flex;
     align-items: center;
   }

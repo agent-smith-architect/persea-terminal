@@ -2026,7 +2026,7 @@ export class WorkspacePage {
           const currentTargetId = bridge.getDefaultTargetId?.();
           if (!currentTargetId || !expectedScope || currentTargetId !== expectedScope) return false;
           this.agentsMenu?.close(false);
-          const res = bridge.insertIntoComposer(text, expectedScope);
+          const res = bridge.insertIntoComposer(text, expectedScope, { placement: "inline" });
           return res === "staged_durable" || res === "staged_ephemeral";
         },
         canInsertRef: () => Boolean(this.focusedInsertTarget()),
@@ -8581,7 +8581,11 @@ export class WorkspacePage {
         }
         return undefined;
       },
-      insertIntoComposer: (text: string, targetId?: string) => {
+      insertIntoComposer: (
+        text: string,
+        targetId?: string,
+        opts?: Readonly<{ beforeFocus?: () => void; placement?: "block" | "inline" }>,
+      ) => {
         if (!targetId) return "unavailable";
         const sep = targetId.indexOf("\0");
         if (sep <= 0) return "unavailable";
@@ -8599,7 +8603,9 @@ export class WorkspacePage {
         const covering = drawer?.isCoveringViewport() ?? false;
         return pane.controller.stageComposerText(text, {
           focus: true,
+          ...(opts?.placement ? { placement: opts.placement } : {}),
           beforeFocus: () => {
+            opts?.beforeFocus?.();
             if (covering) drawer?.close();
             if (this.view?.zoomedKey() && this.view.zoomedKey() !== paneKey) {
               this.setWorkspaceZoom(paneKey);
@@ -9123,7 +9129,7 @@ export class WorkspacePage {
           const currentTargetId = bridge.getDefaultTargetId?.();
           if (!currentTargetId || !expectedScope || currentTargetId !== expectedScope) return false;
           beforeFocus?.();
-          const res = bridge.insertIntoComposer(text, expectedScope);
+          const res = bridge.insertIntoComposer(text, expectedScope, { placement: "inline" });
           return res === "staged_durable" || res === "staged_ephemeral";
         },
         onStageForkCommand: async (command: string, targetRealm?: string, beforeFocus?: () => void) => {

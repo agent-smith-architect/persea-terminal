@@ -59,6 +59,49 @@ import {
   type ComposerHeightOverride,
 } from "./terminal_font_preferences";
 
+export type InlineComposerInsertResult = Readonly<{
+  next: string;
+  caret: number;
+  usedBlock: boolean;
+}>;
+
+const INLINE_SKIP_LEFT_SPACE_RE = /[\s([{"'`@=]$/;
+const INLINE_SKIP_RIGHT_SPACE_RE = /^[\s)\]}"'`.,;:!?]/;
+
+/**
+ * Pure helper for inline cursor-position insertion into a Composer draft.
+ * Inserts single-line text at `insertAt` with smart single-space boundary
+ * padding, placing the returned `caret` right after the inserted token (before
+ * any auto-added trailing space). Multiline payloads automatically fall back
+ * to paragraph-separated block append (`usedBlock: true`).
+ */
+export function insertInlineComposerText(
+  existing: string,
+  rawInsert: string,
+  insertAt: number,
+): InlineComposerInsertResult {
+  const trimmed = rawInsert.trim();
+  if (trimmed.includes("\n") || trimmed.includes("\r")) {
+    const blockTrimmed = rawInsert.trimEnd();
+    const next = existing.length === 0
+      ? blockTrimmed
+      : existing.endsWith("\n\n")
+        ? `${existing}${blockTrimmed}`
+        : existing.endsWith("\n")
+          ? `${existing}\n${blockTrimmed}`
+          : `${existing}\n\n${blockTrimmed}`;
+    return Object.freeze({ next, caret: next.length, usedBlock: true });
+  }
+  const pos = Math.max(0, Math.min(insertAt, existing.length));
+  const left = existing.slice(0, pos);
+  const right = existing.slice(pos);
+  const prefix = left.length > 0 && !INLINE_SKIP_LEFT_SPACE_RE.test(left) ? " " : "";
+  const suffix = right.length > 0 && !INLINE_SKIP_RIGHT_SPACE_RE.test(right) ? " " : "";
+  const next = `${left}${prefix}${trimmed}${suffix}${right}`;
+  const caret = left.length + prefix.length + trimmed.length;
+  return Object.freeze({ next, caret, usedBlock: false });
+}
+
 // SENT: the connection took the text; the delivery callback says later what
 // became of it. NOT_SENT: it did not, and the draft is kept. TOO_LARGE: the
 // text does not fit one input frame.
@@ -889,15 +932,21 @@ export class Composer {
   }
 
   /**
-   * Appends structured text (such as file review notes) to the local Composer
-   * draft and reveals the Composer panel. Strictly draft-only: never sends
-   * terminal input, never presses Enter, preserves existing draft bytes
-   * verbatim, preserves pending delivery / recovery / guard invariants, and
-   * reports whether the combined payload fits PTY input and durable storage.
+   * Inserts structured text (file review notes, agent refs, note paths) into
+   * the local Composer draft and reveals the Composer panel. Strictly
+   * draft-only: never sends terminal input, never presses Enter, preserves
+   * pending delivery / recovery invariants, and reports whether the combined
+   * payload fits PTY input and durable storage.
+   *
+   * - `placement: "block"` (default): appends as a separated paragraph block.
+   * - `placement: "inline"`: inserts single-line text at the textarea's current
+   *   caret (`selectionEnd`, never overwriting selected text) with smart
+   *   boundary spacing and preserves scroll position; falls back to `"block"`
+   *   if the trimmed payload spans multiple lines.
    */
   appendDraftText(
     text: string,
-    opts?: Readonly<{ focus?: boolean; beforeFocus?: () => void }>,
+    opts?: Readonly<{ focus?: boolean; beforeFocus?: () => void; placement?: "block" | "inline" }>,
   ): ReviewComposerStageResult {
     if (this.destroyed || !text.trim()) return "unavailable";
     // Never overwrite or hide an unresolved delivery/Restore recovery prompt.
@@ -905,15 +954,26 @@ export class Composer {
       this.showWithoutFocus();
       return "recovery_pending";
     }
-    const trimmed = text.trimEnd();
     const existing = this.textValue;
-    const next = existing.length === 0
-      ? trimmed
-      : existing.endsWith("\n\n")
-        ? `${existing}${trimmed}`
-        : existing.endsWith("\n")
-          ? `${existing}\n${trimmed}`
-          : `${existing}\n\n${trimmed}`;
+    const rawSelectionEnd = typeof this.textarea.selectionEnd === "number"
+      ? this.textarea.selectionEnd
+      : existing.length;
+    const prevScrollTop = this.textarea.scrollTop;
+    const computed = opts?.placement === "inline"
+      ? insertInlineComposerText(existing, text, rawSelectionEnd)
+      : (() => {
+        const trimmed = text.trimEnd();
+        const blockNext = existing.length === 0
+          ? trimmed
+          : existing.endsWith("\n\n")
+            ? `${existing}${trimmed}`
+            : existing.endsWith("\n")
+              ? `${existing}\n${trimmed}`
+              : `${existing}\n\n${trimmed}`;
+        return Object.freeze({ next: blockNext, caret: blockNext.length, usedBlock: true });
+      })();
+    const next = computed.next;
+    const targetCaret = computed.caret;
 
     const availability = this.options.availability();
     const combinedSerialized = serializeComposerSegments([
@@ -929,11 +989,18 @@ export class Composer {
 
     this.setHistoryOpen(false);
     this.resetHistoryBrowse();
-    this.replacedDraftUndo = "";
+    if (computed.usedBlock) {
+      this.replacedDraftUndo = "";
+    }
     this.showWithoutFocus();
     this.setText(next);
-    // Preserve an active multiline guard; otherwise promote empty/sent -> draft/blocked.
-    if (this.contentState !== "guard") {
+    if (!computed.usedBlock) {
+      // Mutating draft content inline disarms any armed multiline guard so the
+      // next Insert press cannot send unreviewed changed text under an old arm.
+      this.guardArmedAt = 0;
+      this.contentState = availability.canInject ? "draft" : "blocked";
+    } else if (this.contentState !== "guard") {
+      // Preserve an active multiline guard on block append; otherwise promote empty/sent -> draft/blocked.
       this.contentState = availability.canInject ? "draft" : "blocked";
     }
     const persisted = this.flushStoredDraft(true);
@@ -942,7 +1009,12 @@ export class Composer {
     if (opts?.focus) {
       opts.beforeFocus?.();
       this.textarea.focus({ preventScroll: true });
-      this.textarea.setSelectionRange(next.length, next.length);
+    }
+    try {
+      this.textarea.setSelectionRange(targetCaret, targetCaret);
+    } catch { /* ignore */ }
+    if (!computed.usedBlock) {
+      this.textarea.scrollTop = prevScrollTop;
     }
     return persisted ? "staged_durable" : "staged_ephemeral";
   }

@@ -35,6 +35,7 @@ import type { AgentInsertTarget } from "./agent_row";
 import type { AgentGroupOrderSource } from "./agent_groups";
 import { readAgentPreferences } from "./agent_preferences";
 import { AGENT_PATCHED_EVENT, type AgentRegistryRecord } from "./agent_registry_client";
+import type { AgentEditDraft } from "./agent_edit_form";
 import { TerminalIdentityAgents } from "./terminal_identity_agents";
 import type { WorkspaceRecord } from "./workspace_api";
 import { createScrollbackControl, readScrollbackRows, readTerminalScrollbackRows, saveTerminalScrollbackRows, terminalScrollbackOverride, type ScrollbackRows } from "./scrollback_preferences";
@@ -639,6 +640,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   private identityInfoOpen = false;
   private readonly identityFacts: HTMLDListElement;
   private readonly identityAgents: TerminalIdentityAgents;
+  private readonly sharedAgentEditDrafts = new Map<string, AgentEditDraft>();
   private readonly identitySessionList: HTMLElement;
   private readonly identitySessionStatus: HTMLElement;
   private identitySessionSwitcher?: SessionSwitcherView;
@@ -1116,6 +1118,17 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
         if (!parsed || !this.sessionName) return undefined;
         return Object.freeze({ realm: parsed.realm, server: parsed.server, name: this.sessionName });
       },
+      sharedEditDrafts: this.sharedAgentEditDrafts,
+      getParentOptions: (excludeHandle, realm) => this.identitySessionSwitcher?.getParentOptions(excludeHandle, realm) ?? [],
+      ensureParentOptionsLoaded: (onLoaded) => {
+        this.identitySessionSwitcher?.ensurePastAgentsForParentOptions(onLoaded);
+      },
+      onEditorOpen: () => {
+        this.identitySessionSwitcher?.closeEditor(false);
+      },
+      onAgentPatched: (record) => {
+        this.applyAgentPatchedToInventory(record);
+      },
     });
     identityInfoDrawer.append(aliasEditor, identityFacts, this.identityAgents.details);
     identityDetails.append(identityBar, this.identityAgents.strip, identityInfoDrawer, identitySessionList, identitySessionStatus, this.identityAgents.statusRegion);
@@ -1564,6 +1577,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
             if (!expectedScope || !currentScope || expectedScope !== currentScope) return false;
             const res = this.stageComposerText(text, {
               focus: true,
+              placement: "inline",
               beforeFocus: () => { this.agentsMenu?.close(false); },
             });
             return res === "staged_durable" || res === "staged_ephemeral";
@@ -1718,6 +1732,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       if (!this.identityDetails.hidden) {
         event.preventDefault();
         event.stopPropagation();
+        if (this.identityAgents.handleEscape(tag)) return;
         if (this.identitySessionSwitcher?.handleEscape()) return;
         this.setIdentityDetails(false);
         tag.focus({ preventScroll: true });
@@ -2191,6 +2206,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
         interactionGeneration: () => this.keyInteractionGeneration,
         fetchPreview: (session, signal) => fetchSessionPreview(session, signal),
         theme: () => unifiedTheme(this.activeThemeID),
+        sharedEditDrafts: this.sharedAgentEditDrafts,
         ...this.buildSwitcherHostCallbacks(),
       });
       this.cleanupListeners.push(() => switcher.dispose());
@@ -6831,6 +6847,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     this.liveLinkLayer.remove();
     this.clipboardPanel?.dispose();
     this.identityAgents.dispose();
+    this.sharedAgentEditDrafts.clear();
     this.agentsMenu?.dispose();
     this.agentsMenu = undefined;
     this.preferenceSubscription?.dispose();
@@ -7740,6 +7757,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       this.renderIdentityDetails(this.connectionPhase());
       if (this.options.aliasSession || this.options.sessionSwitch) void this.loadSessionInventory(true);
     } else {
+      this.identityAgents.onPopoverClose();
       this.identitySessionSwitcher?.onClose();
       this.setIdentityInfo(this.options.sessionSwitch === undefined);
     }
@@ -8991,10 +9009,10 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     return this.readerSplit.open;
   }
 
-  /** Appends text into the pane's Composer draft without auto-sending to the PTY. */
+  /** Inserts text into the pane's Composer draft without auto-sending to the PTY. */
   stageComposerText(
     text: string,
-    opts?: Readonly<{ focus?: boolean; beforeFocus?: () => void }>,
+    opts?: Readonly<{ focus?: boolean; beforeFocus?: () => void; placement?: "block" | "inline" }>,
   ): ReviewComposerStageResult {
     if (this.closed || !this.composer) return "unavailable";
     return this.composer.appendDraftText(text, opts);
@@ -9070,6 +9088,9 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       onAgentPatched: (record: AgentRegistryRecord) => {
         this.applyAgentPatchedToInventory(record);
       },
+      onEditorOpen: () => {
+        this.identityAgents.closeEditor(false);
+      },
       ...(callbacks.getFinishedKeys
         ? { getFinishedKeys: callbacks.getFinishedKeys }
         : (!this.options.workspaceCell ? { getFinishedKeys: () => this.standaloneAgentTracker.finishedKeys() } : {})),
@@ -9093,6 +9114,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
         if (!expectedScope || !currentScope || expectedScope !== currentScope) return false;
         const res = this.stageComposerText(text, {
           focus: true,
+          placement: "inline",
           beforeFocus: () => { this.setIdentityDetails(false); },
         });
         return res === "staged_durable" || res === "staged_ephemeral";

@@ -32,6 +32,7 @@ export type AgentEditFormOptions = Readonly<{
   handle: string;
   displayLabel: string;
   layout: "inline" | "dialog";
+  aliasLabel?: string;
   initialAlias?: string;
   initialDescription?: string;
   initialParentHandle?: string;
@@ -303,9 +304,10 @@ export function createAgentEditForm(options: AgentEditFormOptions): AgentEditFor
 
   foot.append(cancelBtn, saveBtn);
 
+  const aliasFieldLabel = options.aliasLabel ?? "Alias";
   if (options.layout === "inline") {
     form.append(
-      makeFieldLabel(aliasId, "Alias"),
+      makeFieldLabel(aliasId, aliasFieldLabel),
       aliasInput,
       makeFieldLabel(descId, "Note"),
       descInput,
@@ -328,7 +330,7 @@ export function createAgentEditForm(options: AgentEditFormOptions): AgentEditFor
       return wrap;
     };
     form.append(
-      wrapField(makeFieldLabel(aliasId, "Alias"), aliasInput, "Up to 80 characters. Leave blank to use the default title."),
+      wrapField(makeFieldLabel(aliasId, aliasFieldLabel), aliasInput, "Up to 80 characters. Leave blank to use the default title."),
       wrapField(makeFieldLabel(descId, "Description"), descInput, "Single-paragraph context or handoff note (up to 512 characters)."),
       wrapField(makeFieldLabel(parentId, "Fork of"), parentSelect, "Link or unlink this agent's parent conversation in the Lineage view."),
       statusEl,

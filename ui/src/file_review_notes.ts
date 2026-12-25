@@ -51,10 +51,16 @@ export type ReviewComposerStageResult =
   | "recovery_pending"
   | "unavailable";
 
+export type ComposerInsertPlacement = "block" | "inline";
+
 export type ReviewComposerBridge = Readonly<{
   listTargets: () => readonly ReviewComposerTarget[];
   getDefaultTargetId?: () => string | undefined;
-  insertIntoComposer: (text: string, targetId?: string, opts?: Readonly<{ beforeFocus?: () => void }>) => ReviewComposerStageResult;
+  insertIntoComposer: (
+    text: string,
+    targetId?: string,
+    opts?: Readonly<{ beforeFocus?: () => void; placement?: ComposerInsertPlacement }>,
+  ) => ReviewComposerStageResult;
 }>;
 
 export type ResolvedAnchor =

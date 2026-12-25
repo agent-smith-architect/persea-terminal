@@ -905,7 +905,7 @@ export class UnifiedPaneController {
 
   stageComposerText(
     text: string,
-    opts?: Readonly<{ focus?: boolean; beforeFocus?: () => void }>,
+    opts?: Readonly<{ focus?: boolean; beforeFocus?: () => void; placement?: "block" | "inline" }>,
   ): ReviewComposerStageResult {
     if (this.disposed || this.options.capabilityMode !== "control") return "unavailable";
     return this.page.stageComposerText(text, opts);
