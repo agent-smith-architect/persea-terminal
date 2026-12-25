@@ -17,8 +17,11 @@ import {
   formatAgentRefLine,
   formatAgentTime,
   formatAgentTooltip,
+  isAgentPathCopyable,
   isForkSupportedProvider,
+  normalizeComparablePath,
   parseAgentOccupant,
+  pathsDiffer,
   presentAgentState,
   sessionMatchesAgentSearch,
   validAgentHandle,
@@ -346,6 +349,17 @@ function equal<T>(actual: T, expected: T, message?: string): void {
   equal(rereadPref.forkCommandPrefix.codex, "codex --profile review", "fork prefix persists");
   const rejectedPref = setAgentForkCommandPrefix(rereadPref, "codex", "codex && evil");
   equal(rejectedPref.forkCommandPrefix.codex, undefined, "invalid fork prefix never persisted");
+
+  // 6. First-class CWD helpers (copy safety & trailing-slash normalization).
+  equal(normalizeComparablePath("/srv/app///"), "/srv/app");
+  equal(normalizeComparablePath("/"), "/");
+  equal(pathsDiffer("/srv/app", "/srv/app/"), false, "trailing slash does not count as drift");
+  equal(pathsDiffer("/srv/app", "/srv/app/sub"), true, "distinct subdirs count as drift");
+  equal(pathsDiffer("/srv/app", ""), false, "missing path does not count as drift");
+  equal(isAgentPathCopyable("/srv/app"), true);
+  equal(isAgentPathCopyable("/srv/app", true), false, "lossy path must not be copyable");
+  equal(isAgentPathCopyable(`/${"a".repeat(255)}`), false, "256-char possibly truncated path must not be copyable");
+  equal(isAgentPathCopyable(""), false);
 }
 
 console.log("agent_catalog & agent_preferences unit tests PASS");

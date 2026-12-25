@@ -1392,6 +1392,37 @@ export class QuickShellDrawer {
   }
 
   /**
+   * Opens the Quick Shell drawer and selects the ephemeral shell matching
+   * `draftScope` (moving it into the current workspace scope if needed). When
+   * `opts.openKeep` is set, opens that tab's Keep/Promote bar directly.
+   */
+  async focusShellByDraftScope(
+    draftScope: string,
+    opts?: Readonly<{ openKeep?: boolean; beforeFocus?: () => void }>,
+  ): Promise<boolean> {
+    if (this.disposed || !draftScope) return false;
+    opts?.beforeFocus?.();
+    await this.open();
+    if (this.disposed) return false;
+    let entry = this.entries.find((e) => e.id === draftScope);
+    if (!entry) {
+      const other = this.otherScopeShells.find((s) => s.draftScope === draftScope);
+      if (other) {
+        await this.moveOtherShellHere(other);
+        if (this.disposed) return false;
+        entry = this.entries.find((e) => e.id === draftScope);
+      }
+    }
+    if (!entry) return false;
+    await this.selectEntry(entry.id, !opts?.openKeep);
+    if (this.disposed) return false;
+    if (opts?.openKeep && !this.keepOpen) {
+      this.toggleKeepBar();
+    }
+    return true;
+  }
+
+  /**
    * Opens or launches an idle Quick Shell with an empty Composer draft strictly
    * inside `targetRealm` (when specified) and stages a command into its
    * Composer for review without auto-executing. Returns:

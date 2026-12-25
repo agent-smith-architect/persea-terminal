@@ -1,4 +1,6 @@
 import {
+  isAgentPathCopyable,
+  pathsDiffer,
   shortAgentID,
   type AgentLineageKind,
 } from "./agent_catalog";
@@ -7,6 +9,7 @@ import {
   patchAgentSession,
   type AgentRegistryRecord,
 } from "./agent_registry_client";
+import { copyTextDeviceLocal } from "./terminal_links_ui";
 
 export type AgentParentOption = Readonly<{
   handle: string;
@@ -37,6 +40,9 @@ export type AgentEditFormOptions = Readonly<{
   hasAutoParent?: boolean;
   initialRevision: string;
   aliasPlaceholder: string;
+  launchCwd?: string;
+  panePath?: string;
+  panePathLossy?: boolean;
   parentOptions: readonly AgentParentOption[];
   loadingDetail?: boolean;
   restoredDraft?: AgentEditDraft;
@@ -254,6 +260,29 @@ export function createAgentEditForm(options: AgentEditFormOptions): AgentEditFor
       });
     });
     foot.append(copyJsonBtn);
+  }
+  const copyLaunchPath = options.launchCwd?.trim() || "";
+  const copyLivePath = options.panePath?.trim() || "";
+  const copyPathTarget = isAgentPathCopyable(copyLaunchPath)
+    ? { path: copyLaunchPath, label: "Copy launch dir" }
+    : isAgentPathCopyable(copyLivePath, options.panePathLossy)
+      ? { path: copyLivePath, label: "Copy live dir" }
+      : undefined;
+  if (options.layout === "inline" && copyPathTarget) {
+    const copyPathBtn = doc.createElement("button");
+    copyPathBtn.type = "button";
+    copyPathBtn.className = "persea-agent-edit__aux";
+    copyPathBtn.dataset.editAction = "copy-path";
+    copyPathBtn.textContent = pathsDiffer(copyLaunchPath, copyLivePath) ? "Copy launch dir" : "Copy path";
+    copyPathBtn.title = copyPathTarget.path;
+    copyPathBtn.addEventListener("click", () => {
+      void copyTextDeviceLocal(copyPathTarget.path).then((ok) => {
+        if (disposed) return;
+        copyPathBtn.dataset.feedback = ok ? "ok" : "err";
+        setTimeout(() => { if (!disposed) delete copyPathBtn.dataset.feedback; }, 1_200);
+      });
+    });
+    foot.append(copyPathBtn);
   }
 
   const cancelBtn = doc.createElement("button");

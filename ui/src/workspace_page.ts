@@ -2042,6 +2042,9 @@ export class WorkspacePage {
         onOpenAllAgents: (query) => {
           this.ensureDashboardOverlay()?.open({ section: "agents", ...(query ? { query } : {}) });
         },
+        onOpenLineage: (handle) => {
+          this.ensureDashboardOverlay()?.open({ section: "agents", view: "lineage", agent: handle });
+        },
         onOpenAgentSettings: () => {
           this.ensureDashboardOverlay()?.open();
         },
@@ -5499,6 +5502,7 @@ export class WorkspacePage {
           section: "agents",
           ...(target.agent ? { agent: target.agent } : {}),
           ...(target.terminal ? { terminal: target.terminal } : {}),
+          ...(target.view ? { view: target.view } : {}),
         });
       },
       getFinishedKeys: () => this.agentTracker.finishedKeys(),
@@ -9108,6 +9112,11 @@ export class WorkspacePage {
             );
           }
           return outcome;
+        },
+        onFocusQuickShell: async (draftScope: string, opts?: Readonly<{ openKeep?: boolean }>, beforeFocus?: () => void) => {
+          const drawer = this.ensureQuickShellDrawer();
+          if (!drawer) return false;
+          return drawer.focusShellByDraftScope(draftScope, { ...(opts ?? {}), ...(beforeFocus ? { beforeFocus } : {}) });
         },
         onWorkspacesMutated: (records: readonly WorkspaceRecord[]) => {
           if (this.torndown) return;

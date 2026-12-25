@@ -715,6 +715,22 @@ body[data-persea-theme="rose-pine-dawn"],
   align-items: center;
   gap: 3px;
 }
+.persea-agent-row__lineage--clickable {
+  cursor: pointer;
+  color: var(--pc-accent);
+  border-radius: 3px;
+}
+.persea-agent-row__lineage--clickable:hover {
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.persea-agent-row__lineage--clickable:focus-visible {
+  outline: 2px solid var(--pc-accent);
+  outline-offset: 1px;
+}
+.persea-agent-row__cwd-drift {
+  color: var(--pc-fg);
+}
 .persea-agent-row__lineage-icon {
   width: 11px;
   height: 11px;

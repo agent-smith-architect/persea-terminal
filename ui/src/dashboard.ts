@@ -133,9 +133,12 @@ import {
   formatAgentHandoffBlock,
   formatAgentTime,
   formatAgentTooltip,
+  isAgentPathCopyable,
   isForkSupportedProvider,
   isSubagentRole,
+  normalizeComparablePath,
   parseAgentOccupant,
+  pathsDiffer,
   presentAgentState,
   sessionMatchesAgentSearch,
   shortAgentID,
@@ -674,6 +677,10 @@ type UnifiedAgentEntry = Readonly<{
   title?: string;
   displayTitle: string;
   launchCwd?: string;
+  panePath?: string;
+  panePathLossy?: boolean;
+  ephemeral?: boolean;
+  ephemeralDraftScope?: string;
   firstSeenAt?: number;
   lastActiveAt?: number;
   endedAt?: number;
@@ -712,6 +719,7 @@ export type DashboardHost =
       getInsertTarget?: () => AgentInsertTarget | undefined;
       onInsertReference?: (text: string, session?: DashboardSession, beforeFocus?: () => void, expectedScope?: string) => boolean;
       onStageForkCommand?: (command: string, targetRealm?: string) => Promise<"staged" | "unavailable" | "failed">;
+      onFocusQuickShell?: (draftScope: string, opts?: Readonly<{ openKeep?: boolean }>) => Promise<boolean>;
       onWorkspacesMutated?: (records: readonly WorkspaceRecord[]) => void;
     }>;
 
@@ -760,6 +768,8 @@ export class Dashboard {
   private readonly agentWorkspaceFilterSelect = element("select", "dashboard-workspace-filter dashboard-agent-workspace-filter");
   private readonly agentTerminalChip = element("span", "dashboard-filter-chip");
   private readonly agentTerminalChipLabel = element("span", "dashboard-filter-chip__label");
+  private readonly agentFolderChip = element("span", "dashboard-filter-chip");
+  private readonly agentFolderChipLabel = element("span", "dashboard-filter-chip__label");
   private readonly agentResultStatus = element("p", "dashboard-results");
   private readonly agentListContainer = element("div", "agent-list");
   private readonly agentEmptyState = element("div", "dashboard-empty");
@@ -770,6 +780,7 @@ export class Dashboard {
   private agentSearchQuery = "";
   private agentWorkspaceFilterId = "";
   private agentTerminalFilter = "";
+  private agentFolderFilter = "";
   private agentTerminalIncarnationFilter?: Readonly<{ draftScope: string; label: string }>;
   private agentIncarnationRecords = new Map<string, AgentRegistryRecord>();
   private agentIncarnationLoadedScope = "";
@@ -808,6 +819,7 @@ export class Dashboard {
   private agentLineageSerial = 0;
   private readonly collapsedLineageHandles = readCollapsedLineageHandles();
   private readonly expandedLineageHandles = new Set<string>();
+  private showAllEndedEphemeralLineage = false;
   private agentProjectionEpoch = 0;
   private readonly agentDetailsCache = new Map<string, AgentRegistryRecord>();
   private readonly agentDetailsLoading = new Set<string>();
@@ -4962,6 +4974,19 @@ export class Dashboard {
     });
     this.agentTerminalChip.append(this.agentTerminalChipLabel, clearChip);
 
+    this.agentFolderChip.hidden = true;
+    this.agentFolderChip.dataset.filterKind = "folder";
+    const clearFolderChip = element("button", "dashboard-folder-chip__clear", "\u00d7");
+    clearFolderChip.type = "button";
+    clearFolderChip.setAttribute("aria-label", "Clear folder filter");
+    clearFolderChip.addEventListener("click", () => {
+      this.agentFolderFilter = "";
+      this.agentPastPageLimit = AGENT_PAST_PAGE_STEP;
+      this.renderAgentsSection();
+      this.agentSearchInput.focus({ preventScroll: true });
+    });
+    this.agentFolderChip.append(this.agentFolderChipLabel, clearFolderChip);
+
     this.agentResultStatus.setAttribute("role", "status");
     // Keep .dashboard-results the last child inside .dashboard-list-modes.
     filters.append(
@@ -4970,6 +4995,7 @@ export class Dashboard {
       this.agentSubagentsToggle,
       this.agentWorkspaceFilterSelect,
       this.agentTerminalChip,
+      this.agentFolderChip,
       this.agentResultStatus,
     );
     toolbar.append(search, filters);
@@ -5746,17 +5772,18 @@ export class Dashboard {
           const handle = occ.handle;
           if (handle) seenLiveHandles.add(handle);
           const reg = handle ? this.agentRegistryRecords.get(handle) : undefined;
-          const role = occ.role ?? reg?.role;
+          const role = occ.role ?? (reg?.role === "ephemeral" ? undefined : reg?.role);
           if (isSubagentRole(role)) totalLiveSubagents += 1;
           const provider = agentProviderDescriptor(occ.kind);
           const stateInfo = presentAgentState(occ, nowMs, session.outputActivity);
           const alias = occ.alias ?? reg?.alias;
           const title = occ.title ?? reg?.title;
+          const launchCwd = occ.launchCwd ?? reg?.launchCwd;
           const displayTitle = agentDisplayTitle({
             alias,
             title,
             providerKind: occ.kind,
-            launchCwd: occ.launchCwd ?? reg?.launchCwd ?? session.panePath,
+            launchCwd,
             terminalName: session.aliases[0]?.displayAlias || session.name,
           });
           const liveLastActiveAt = effectiveLiveAgentActivity(
@@ -5780,7 +5807,9 @@ export class Dashboard {
             ...(reg?.description ? { description: reg.description } : {}),
             ...(title ? { title } : {}),
             displayTitle,
-            ...(occ.launchCwd ?? reg?.launchCwd ? { launchCwd: occ.launchCwd ?? reg?.launchCwd } : {}),
+            ...(launchCwd ? { launchCwd } : {}),
+            ...(session.panePath ? { panePath: session.panePath } : {}),
+            ...(session.panePathLossy ? { panePathLossy: true } : {}),
             ...(occ.firstSeenAt ?? reg?.firstSeenAt ? { firstSeenAt: occ.firstSeenAt ?? reg?.firstSeenAt } : {}),
             ...(liveLastActiveAt !== undefined ? { lastActiveAt: liveLastActiveAt } : {}),
             ...(reg?.revision ?? (occ.revision ? String(occ.revision) : undefined)
@@ -5823,7 +5852,63 @@ export class Dashboard {
     }
     for (const rawRec of combinedRecords) {
       if (seenLiveHandles.has(rawRec.handle) || seenPastHandles.has(rawRec.handle)) continue;
-      if (rawRec.status === "live") continue;
+      if (rawRec.status === "live") {
+        // Surface live agents running inside Quick Shells (not part of ordinary srv.sessions).
+        if (!rawRec.live?.ephemeral) continue;
+        if (!isAgentProviderEnabled(rawRec.provider.kind, this.agentPrefs)) continue;
+        seenLiveHandles.add(rawRec.handle);
+        const rec = rawRec;
+        const role = rec.role === "ephemeral" ? undefined : rec.role;
+        if (isSubagentRole(role)) totalLiveSubagents += 1;
+        const lastTerm = rec.terminals[0];
+        const liveState = presentAgentState({
+          kind: rec.provider.kind,
+          state: rec.live?.state ?? "unknown",
+          presence: "reported",
+          reportedAt: rec.lastActiveAt,
+        }, nowMs);
+        const displayTitle = agentDisplayTitle({
+          alias: rec.alias,
+          title: rec.title,
+          providerKind: rec.provider.kind,
+          launchCwd: rec.launchCwd,
+          terminalName: lastTerm?.alias || lastTerm?.name,
+        });
+        const ephemTermName = rec.live?.terminal || lastTerm?.name;
+        const ephemServer = rec.live?.server || lastTerm?.server;
+        const ephemPanePath = rec.live?.panePath || lastTerm?.panePath;
+        const ephemPaneLossy = Boolean(rec.live?.panePathLossy || lastTerm?.panePathLossy);
+        const ephemScope = rec.live?.draftScope || lastTerm?.draftScope;
+        live.push(Object.freeze({
+          key: rec.handle,
+          handle: rec.handle,
+          status: "live" as const,
+          providerKind: rec.provider.kind,
+          providerLabel: rec.provider.label,
+          monogram: rec.provider.monogram,
+          agentId: rec.agentId,
+          ...(role ? { role } : {}),
+          ...(rec.alias ? { alias: rec.alias } : {}),
+          ...(rec.description ? { description: rec.description } : {}),
+          ...(rec.title ? { title: rec.title } : {}),
+          displayTitle,
+          ...(rec.launchCwd ? { launchCwd: rec.launchCwd } : {}),
+          ...(ephemPanePath ? { panePath: ephemPanePath } : {}),
+          ...(ephemPaneLossy ? { panePathLossy: true } : {}),
+          ephemeral: true,
+          ...(ephemScope ? { ephemeralDraftScope: ephemScope } : {}),
+          firstSeenAt: rec.firstSeenAt,
+          lastActiveAt: rec.lastActiveAt,
+          revision: rec.revision,
+          tone: liveState.tone,
+          stateLabel: liveState.label,
+          ...(ephemTermName ? { terminalName: ephemTermName } : {}),
+          ...(ephemTermName && ephemServer ? { terminalKey: `${rec.realm}/${ephemServer}/${ephemTermName}` } : {}),
+          terminalAlive: true,
+          record: rec,
+        }));
+        continue;
+      }
       if (!isAgentProviderEnabled(rawRec.provider.kind, this.agentPrefs)) continue;
       seenPastHandles.add(rawRec.handle);
       const rec = rawRec;
@@ -5884,6 +5969,12 @@ export class Dashboard {
         const hitScope = entry.record?.terminals.some((t) => t.draftScope === targetScope) ?? false;
         if (!hitScope) return false;
       }
+    }
+    if (this.agentFolderFilter) {
+      const targetDir = normalizeComparablePath(this.agentFolderFilter);
+      const launchMatch = normalizeComparablePath(entry.launchCwd) === targetDir;
+      const liveMatch = normalizeComparablePath(entry.panePath ?? entry.liveSession?.panePath) === targetDir;
+      if (!launchMatch && !liveMatch) return false;
     }
     if (this.agentTerminalFilter) {
       const hitHistory = entry.record?.terminals.some((t) => `${t.realm}/${t.server}/${t.name}` === this.agentTerminalFilter) ?? false;
@@ -6055,11 +6146,21 @@ export class Dashboard {
       this.agentTerminalChip.hidden = true;
     }
 
+    if (this.agentFolderFilter) {
+      const tail = this.agentFolderFilter.split("/").filter(Boolean).slice(-2).join("/") || this.agentFolderFilter;
+      assignText(this.agentFolderChipLabel, `Folder: ${tail}`);
+      this.agentFolderChip.title = `Same folder: ${this.agentFolderFilter}`;
+      this.agentFolderChip.hidden = false;
+    } else {
+      this.agentFolderChip.hidden = true;
+    }
+
     const queryTrimmed = this.agentSearchQuery.trim();
     const queryLower = queryTrimmed.toLowerCase();
     const hasFilter = queryLower !== ""
       || this.agentWorkspaceFilterId !== ""
       || this.agentTerminalFilter !== ""
+      || this.agentFolderFilter !== ""
       || this.agentTerminalIncarnationFilter !== undefined;
 
     if (this.agentViewMode === "lineage") {
@@ -6814,6 +6915,9 @@ export class Dashboard {
       const stateSpan = element("span", "agent-card__state", entry.stateLabel);
       stateSpan.dataset.agentTone = entry.tone;
       addMetaPart(stateSpan);
+      if (entry.ephemeral) {
+        addMetaPart(element("span", "persea-pill", "Quick shell"));
+      }
       if (isSubagentRole(entry.role)) {
         addMetaPart(element("span", undefined, agentRoleLabel(entry.role)), "agent-card__meta-role");
       }
@@ -6855,6 +6959,9 @@ export class Dashboard {
           endedPart.append(document.createTextNode("Ended"));
         }
         metaParts.push(endedPart);
+      }
+      if (entry.ephemeral) {
+        addMetaPart(element("span", "persea-pill", "Quick shell"));
       }
       if (isSubagentRole(entry.role)) {
         addMetaPart(element("span", undefined, agentRoleLabel(entry.role)), "agent-card__meta-role");
@@ -7006,7 +7113,24 @@ export class Dashboard {
     const openSlot = element("div", "session-open agent-card__open");
     const actionStatus = element("span", "session-unified-status agent-card__status");
     actionStatus.setAttribute("role", "status");
-    if (entry.status === "live" && entry.liveSession?.unified) {
+    if (entry.status === "live" && entry.ephemeral && entry.ephemeralDraftScope && this.host.kind === "overlay" && this.host.onFocusQuickShell) {
+      const focusQuickShell = this.host.onFocusQuickShell;
+      const scope = entry.ephemeralDraftScope;
+      const qsBtn = element("button", "action session-open-action agent-card__open-terminal");
+      qsBtn.type = "button";
+      qsBtn.dataset.focusSlot = "open";
+      qsBtn.append(
+        shellIcon("agent-card__term-icon"),
+        element("span", "agent-card__open-label--full", "Quick Shell"),
+        element("span", "agent-card__open-label--short", "Shell"),
+      );
+      qsBtn.title = "Open in Quick Shell";
+      qsBtn.setAttribute("aria-label", `Open ${entry.displayTitle} in Quick Shell`);
+      qsBtn.addEventListener("click", () => {
+        void focusQuickShell(scope);
+      });
+      openSlot.append(qsBtn);
+    } else if (entry.status === "live" && entry.liveSession?.unified) {
       this.renderUnifiedPrimary(entry.liveSession, entry.liveSession.unified, openSlot, actionStatus, () => entry.liveSession!);
       const openControl = openSlot.querySelector<HTMLElement>("a, button");
       openControl?.setAttribute("data-focus-slot", "open");
@@ -7094,7 +7218,41 @@ export class Dashboard {
     if (entry.firstSeenAt) factRows.push(["First seen", makeTimeEl(entry.firstSeenAt, `${formatAgentDateTimeTooltip(entry.firstSeenAt)} (${formatAgentTime(entry.firstSeenAt, nowMs)})`)]);
     if (entry.lastActiveAt) factRows.push(["Last active", makeTimeEl(entry.lastActiveAt, `${formatAgentDateTimeTooltip(entry.lastActiveAt)} (${formatAgentTime(entry.lastActiveAt, nowMs)})`)]);
     if (entry.status === "past" && entry.endedAt) factRows.push(["Ended", makeTimeEl(entry.endedAt, `${formatAgentDateTimeTooltip(entry.endedAt)} (${formatAgentTime(entry.endedAt, nowMs)})`)]);
-    if (entry.launchCwd) factRows.push(["Launch dir", entry.launchCwd]);
+    const makePathFactValue = (path: string, lossy: boolean | undefined, copyLabel: string): HTMLElement => {
+      const wrap = element("span", "agent-card__path-row");
+      wrap.append(element("code", "agent-card__path-code", path));
+      const copyable = isAgentPathCopyable(path, lossy);
+      const cpBtn = element("button", "agent-card__path-btn", "Copy");
+      cpBtn.type = "button";
+      cpBtn.disabled = !copyable;
+      cpBtn.title = copyable ? `Copy ${copyLabel}: ${path}` : "Path is lossy or truncated and cannot be copied";
+      cpBtn.addEventListener("click", () => {
+        void copyTextDeviceLocal(path).then((ok) => {
+          cpBtn.dataset.feedback = ok ? "ok" : "err";
+          this.announceTransientStatus(ok ? `Copied ${copyLabel}` : "Copy failed");
+          setTimeout(() => { delete cpBtn.dataset.feedback; }, 1_200);
+        });
+      });
+      const sameBtn = element("button", "agent-card__path-btn", "Same folder");
+      sameBtn.type = "button";
+      sameBtn.title = `Filter agents in ${path}`;
+      sameBtn.addEventListener("click", () => {
+        this.agentFolderFilter = path;
+        this.agentPastPageLimit = AGENT_PAST_PAGE_STEP;
+        this.renderAgentsSection();
+      });
+      wrap.append(cpBtn, sameBtn);
+      return wrap;
+    };
+    const launchDir = entry.launchCwd?.trim() || "";
+    const liveDir = (entry.panePath ?? entry.liveSession?.panePath ?? "").trim();
+    const liveDirLossy = Boolean(entry.panePathLossy ?? entry.liveSession?.panePathLossy);
+    if (launchDir) {
+      factRows.push(["Launch dir", makePathFactValue(launchDir, false, "launch dir")]);
+    }
+    if (liveDir && (!launchDir || pathsDiffer(launchDir, liveDir))) {
+      factRows.push(["Now in", makePathFactValue(liveDir, liveDirLossy, "live directory")]);
+    }
     for (const [k, v] of factRows) {
       const dd = element("dd");
       if (typeof v === "string") assignText(dd, v);
@@ -7320,6 +7478,17 @@ export class Dashboard {
       }
     }
 
+    if (entry.status === "live" && entry.ephemeral && entry.ephemeralDraftScope && this.host.kind === "overlay" && this.host.onFocusQuickShell) {
+      const keepFocus = this.host.onFocusQuickShell;
+      const scope = entry.ephemeralDraftScope;
+      const keepBtn = element("button", "session-ref-btn agent-ref-btn", "Keep as permanent\u2026");
+      keepBtn.type = "button";
+      keepBtn.title = "Promote this Quick Shell agent to a permanent tmux session";
+      keepBtn.addEventListener("click", () => {
+        void keepFocus(scope, { openKeep: true });
+      });
+      bar.append(keepBtn);
+    }
     if (entry.status === "past" && entry.handle && entry.revision) {
       const handle = entry.handle;
       const rev = entry.revision;
@@ -7446,6 +7615,12 @@ export class Dashboard {
           }
           continue;
         }
+        if (this.agentFolderFilter) {
+          const targetDir = normalizeComparablePath(this.agentFolderFilter);
+          const recLaunchMatch = normalizeComparablePath(rec.launchCwd) === targetDir;
+          const recLiveMatch = normalizeComparablePath(rec.live?.panePath) === targetDir;
+          if (!recLaunchMatch && !recLiveMatch) continue;
+        }
         if (this.agentTerminalFilter && !rec.terminals.some((t) => `${t.realm}/${t.server}/${t.name}` === this.agentTerminalFilter)) {
           continue;
         }
@@ -7486,6 +7661,8 @@ export class Dashboard {
       expandedHandles: this.expandedLineageHandles,
       ...(matchedHandles ? { matchedHandles } : {}),
       ...(this.pendingLineageFocusHandle ? { ensureVisibleHandle: this.pendingLineageFocusHandle } : {}),
+      defaultCollapsePastTrees: true,
+      hideEndedNoiseEphemeral: !this.showAllEndedEphemeralLineage,
     });
 
     const countLabel = this.agentLineageLoading && !this.agentLineageLoaded
@@ -7509,6 +7686,7 @@ export class Dashboard {
         nowMs,
         canInsertRef,
         ...(activeHighlight ? { highlightHandle: activeHighlight } : {}),
+        showingEndedEphemeral: this.showAllEndedEphemeralLineage,
         doc: document,
       },
       {
@@ -7525,7 +7703,74 @@ export class Dashboard {
           this.renderAgentsSection();
         },
         onActivateRecord: (rec) => {
-          this.navigateToSection({ section: "agents", agent: rec.handle });
+          if (rec.status === "live") {
+            const entry = entryByHandle.get(rec.handle);
+            const ephemScope = rec.live?.ephemeral ? (rec.live.draftScope ?? rec.terminals[0]?.draftScope) : undefined;
+            if (ephemScope && this.host.kind === "overlay" && this.host.onFocusQuickShell) {
+              void this.host.onFocusQuickShell(ephemScope);
+              return;
+            }
+            if (entry?.liveSession) {
+              if (this.host.kind === "overlay" && this.host.onFocusActiveSession(entry.liveSession)) {
+                return;
+              }
+              const dummyBtn = document.createElement("button");
+              const dummyStatus = document.createElement("span");
+              this.navigateOrOpenTerminal(entry.liveSession, dummyBtn, dummyStatus);
+              return;
+            }
+          }
+          this.navigateToSection({ section: "agents", agent: rec.handle, view: "list" });
+        },
+        onViewDetails: (rec) => {
+          this.navigateToSection({ section: "agents", agent: rec.handle, view: "list" });
+        },
+        onForkRecord: (rec, triggerBtn) => {
+          const canonical = canonicalAgentKind(rec.provider.kind);
+          const forkCmd = buildSafeAgentForkCommand({
+            providerKind: rec.provider.kind,
+            agentId: rec.agentId,
+            ...(rec.launchCwd ? { launchCwd: rec.launchCwd } : {}),
+            ...(this.agentPrefs.forkCommandPrefix[canonical] ? { customPrefix: this.agentPrefs.forkCommandPrefix[canonical] } : {}),
+          });
+          if (!forkCmd.ok) {
+            this.announceTransientStatus(forkCmd.reason);
+            return;
+          }
+          if (this.host.kind === "overlay" && this.host.onStageForkCommand) {
+            void this.host.onStageForkCommand(forkCmd.command, rec.realm).then((outcome) => {
+              if (this.destroyed) return;
+              if (outcome === "staged") {
+                this.announceTransientStatus("Staged fork command in Quick Shell");
+              } else if (outcome === "unavailable") {
+                void copyTextDeviceLocal(forkCmd.command).then((ok) => {
+                  this.announceTransientStatus(ok ? "Copied fork command (Quick Shell unavailable)" : "Couldn't stage or copy fork command");
+                });
+              }
+            });
+          } else {
+            void copyTextDeviceLocal(forkCmd.command).then((ok) => {
+              triggerBtn.dataset.feedback = ok ? "ok" : "err";
+              this.announceTransientStatus(ok ? "Copied fork command" : "Copy failed");
+              setTimeout(() => { delete triggerBtn.dataset.feedback; }, 1_200);
+            });
+          }
+        },
+        ...(this.host.kind === "overlay" && this.host.onFocusQuickShell ? {
+          onKeepEphemeral: (rec) => {
+            const ephemScope = rec.live?.draftScope ?? rec.terminals[0]?.draftScope;
+            if (ephemScope && this.host.kind === "overlay" && this.host.onFocusQuickShell) {
+              void this.host.onFocusQuickShell(ephemScope, { openKeep: true });
+            }
+          },
+        } : {}),
+        onFilterSameFolder: (folderPath) => {
+          this.agentFolderFilter = folderPath;
+          this.renderAgentsSection();
+        },
+        onToggleShowEndedEphemeral: () => {
+          this.showAllEndedEphemeralLineage = !this.showAllEndedEphemeralLineage;
+          this.renderAgentsSection();
         },
         ...(this.host.kind === "overlay" && this.host.onInsertReference ? {
           onInsertRef: (rec, btn) => {

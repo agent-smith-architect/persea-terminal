@@ -164,6 +164,40 @@ export function formatAgentDateTimeTooltip(unixSeconds: number | undefined): str
   }
 }
 
+export const AGENT_PATH_MAX_LEN = 256;
+
+/**
+ * Normalizes a directory path for equality comparisons (trims whitespace and
+ * trailing slashes except for root "/").
+ */
+export function normalizeComparablePath(raw: string | undefined): string {
+  if (!raw) return "";
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  if (trimmed === "/") return "/";
+  return trimmed.replace(/\/+$/, "") || "/";
+}
+
+/**
+ * Returns true when both paths are non-empty and point to distinct directories.
+ */
+export function pathsDiffer(a: string | undefined, b: string | undefined): boolean {
+  const na = normalizeComparablePath(a);
+  const nb = normalizeComparablePath(b);
+  return Boolean(na && nb && na !== nb);
+}
+
+/**
+ * Returns true when a directory path is safe to copy verbatim (non-empty, not
+ * marked lossy by the broker, and below the 256-char sanitization truncation cap).
+ */
+export function isAgentPathCopyable(raw: string | undefined, lossy?: boolean): boolean {
+  if (!raw || lossy) return false;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length >= AGENT_PATH_MAX_LEN) return false;
+  return true;
+}
+
 /**
  * Extracts a meaningful folder basename from an absolute or relative path
  * (returning "" for bare "/" or "~" so generic fallbacks stay clean).

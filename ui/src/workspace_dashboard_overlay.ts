@@ -30,6 +30,7 @@ export type WorkspaceDashboardOverlayOptions = Readonly<{
   getInsertTarget?: () => AgentInsertTarget | undefined;
   onInsertReference?: (text: string, session?: DashboardSession, beforeFocus?: () => void, expectedScope?: string) => boolean;
   onStageForkCommand?: (command: string, targetRealm?: string, beforeFocus?: () => void) => Promise<"staged" | "unavailable" | "failed">;
+  onFocusQuickShell?: (draftScope: string, opts?: Readonly<{ openKeep?: boolean }>, beforeFocus?: () => void) => Promise<boolean>;
   onWorkspacesMutated?: (records: readonly WorkspaceRecord[]) => void;
   onStateChange?: (open: boolean) => void;
   onRestoreFocus?: (reason: "escape" | "scrim" | "close" | "toggle" | "action") => void;
@@ -194,6 +195,14 @@ export class WorkspaceDashboardOverlay {
           ? {
             onStageForkCommand: (command: string, targetRealm?: string) =>
               this.options.onStageForkCommand!(command, targetRealm, () => {
+                this.close("action", false);
+              }),
+          }
+          : {}),
+        ...(this.options.onFocusQuickShell
+          ? {
+            onFocusQuickShell: (draftScope: string, opts?: Readonly<{ openKeep?: boolean }>) =>
+              this.options.onFocusQuickShell!(draftScope, opts, () => {
                 this.close("action", false);
               }),
           }

@@ -8,6 +8,7 @@ import {
   formatAgentHandoffBlock,
   formatAgentTime,
   formatAgentTooltip,
+  pathsDiffer,
   presentAgentState,
   shortAgentID,
 } from "./agent_catalog";
@@ -34,6 +35,7 @@ export type AgentRowModel = Readonly<{
   currentLabel?: string; // "Active" (workspace focused pane) | "Current" (standalone)
   inPane?: boolean;      // true if open in sibling pane of same workspace
   paneState?: AgentPaneState;
+  ephemeral?: boolean;
   finished?: boolean;    // transitioned working -> idle while pane was not viewed
   aliasOverride?: string;
   editing?: boolean;
@@ -58,6 +60,7 @@ export type AgentRowCallbacks = Readonly<{
   onActivate: (session: DashboardSession, event: MouseEvent) => void;
   onInsertRef?: (text: string, session: DashboardSession, expectedScope?: string) => boolean;
   onEdit?: (session: DashboardSession, trigger: HTMLButtonElement) => void;
+  onOpenLineage?: (targetHandle: string) => void;
   onAnnounce?: (message: string) => void;
   getDestinationRealm?: () => string | undefined;
   getInsertTarget?: () => AgentInsertTarget | undefined;
@@ -114,6 +117,8 @@ function setEditButtonLabels(btn: HTMLButtonElement, displayName: string): void 
 function makeLineageCuePart(
   lineage: Readonly<{ parentHandle?: string; parentLabel?: string; parentAgentId?: string; kind?: "fork" | "spawn" | "continuation" }>,
   doc: Document,
+  jumpHandle?: string,
+  onOpenLineage?: (handle: string) => void,
 ): HTMLSpanElement | undefined {
   const rawLabel = lineage.parentLabel || lineage.parentHandle || shortAgentID(lineage.parentAgentId, 8);
   if (!rawLabel) return undefined;
@@ -129,7 +134,28 @@ function makeLineageCuePart(
   const fullRef = lineage.parentLabel && lineage.parentHandle
     ? `${lineage.parentLabel} (${lineage.parentHandle})`
     : rawLabel;
-  span.title = `${relWord} ${fullRef}`;
+  const target = jumpHandle || lineage.parentHandle;
+  if (target && onOpenLineage) {
+    span.classList.add("persea-agent-row__lineage--clickable");
+    span.setAttribute("role", "button");
+    span.tabIndex = 0;
+    span.dataset.lineageHandle = target;
+    span.title = `${relWord} ${fullRef} \u2014 click to open Lineage`;
+    span.setAttribute("aria-label", `${relWord} ${fullRef}, view lineage`);
+    span.addEventListener("click", (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      onOpenLineage(target);
+    });
+    span.addEventListener("keydown", (ev) => {
+      if (ev.key !== "Enter" && ev.key !== " ") return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      onOpenLineage(target);
+    });
+  } else {
+    span.title = `${relWord} ${fullRef}`;
+  }
   return span;
 }
 
@@ -463,7 +489,7 @@ export function createAgentRow(
         alias: effectiveAlias,
         title: agent.title,
         providerKind: agent.kind,
-        launchCwd: agent.launchCwd || session.panePath,
+        launchCwd: agent.launchCwd,
         terminalName: session.aliases[0]?.displayAlias || session.name,
       })
       : (session.aliases[0]?.displayAlias || session.name);
@@ -526,7 +552,8 @@ export function createAgentRow(
       pills.push(makePill("Done", "done"));
     }
     const roleText = agentRoleLabel(agent?.role);
-    if (roleText) pills.push(makePill(roleText));
+    if (next.ephemeral) pills.push(makePill("Quick shell"));
+    if (roleText && roleText !== "Quick shell") pills.push(makePill(roleText));
     if (!next.current && !next.selectable && !next.openInNewTab) pills.push(makePill("No browser access"));
     pillsWrap.replaceChildren(...pills);
 
@@ -543,14 +570,26 @@ export function createAgentRow(
     if (agent?.handle) parts.push(makePart(agent.handle, "persea-agent-row__id"));
     else if (agent?.id) parts.push(makePart(shortAgentID(agent.id, 10), "persea-agent-row__id"));
     if (agent?.lineage) {
-      const linPart = makeLineageCuePart(agent.lineage, doc);
+      const linPart = makeLineageCuePart(agent.lineage, doc, agent.handle, callbacks.onOpenLineage);
       if (linPart) parts.push(linPart);
     }
     if (agent?.title && effectiveAlias && agent.title !== effectiveAlias) {
       parts.push(makePart(agent.title, "persea-agent-row__part--dir"));
     }
-    const dirTail = compactDirectoryTail(agent?.launchCwd || session.panePath, 2);
-    if (dirTail) parts.push(makePart(dirTail, "persea-agent-row__part--dir", undefined, agent?.launchCwd || session.panePath));
+    const launchDir = agent?.launchCwd?.trim() || "";
+    const liveDir = session.panePath?.trim() || "";
+    const cwdDrifted = pathsDiffer(launchDir, liveDir);
+    const primaryDir = launchDir || liveDir;
+    const dirTail = compactDirectoryTail(primaryDir, 2);
+    if (dirTail) {
+      const dirText = cwdDrifted ? `${dirTail} \u2197` : dirTail;
+      const dirTitle = cwdDrifted
+        ? `Launch dir: ${launchDir}\nNow in: ${liveDir}`
+        : launchDir
+          ? `Launch dir: ${launchDir}`
+          : `Now in: ${liveDir}`;
+      parts.push(makePart(dirText, cwdDrifted ? "persea-agent-row__part--dir persea-agent-row__cwd-drift" : "persea-agent-row__part--dir", undefined, dirTitle));
+    }
     if (next.extraWorkspaces.length > 0) {
       parts.push(makePart(`+${next.extraWorkspaces.length}`, undefined, undefined, `Also in: ${next.extraWorkspaces.join(", ")}`));
     }
@@ -706,6 +745,7 @@ export type PastAgentRowCallbacks = Readonly<{
   onActivate?: (record: AgentRegistryRecord, event: MouseEvent) => void;
   onInsertRef?: (text: string, record: AgentRegistryRecord, expectedScope?: string) => boolean;
   onEdit?: (record: AgentRegistryRecord, trigger: HTMLButtonElement) => void;
+  onOpenLineage?: (targetHandle: string) => void;
   onAnnounce?: (message: string) => void;
   getDestinationRealm?: () => string | undefined;
   getInsertTarget?: () => AgentInsertTarget | undefined;
@@ -1061,8 +1101,18 @@ export function createPastAgentRow(
         ...(record.lineage.parent?.label ? { parentLabel: record.lineage.parent.label } : {}),
         ...(record.lineage.parentAgentId ? { parentAgentId: record.lineage.parentAgentId } : {}),
         ...(record.lineage.kind ? { kind: record.lineage.kind } : {}),
-      }, doc);
+      }, doc, record.handle, callbacks.onOpenLineage);
       if (linPart) parts.push(linPart);
+    }
+    if (record.launchCwd) {
+      const pastDirTail = compactDirectoryTail(record.launchCwd, 2);
+      if (pastDirTail) {
+        const dirPart = doc.createElement("span");
+        dirPart.className = "persea-agent-row__part persea-agent-row__part--dir";
+        dirPart.textContent = pastDirTail;
+        dirPart.title = `Launch dir: ${record.launchCwd}`;
+        parts.push(dirPart);
+      }
     }
     line2.replaceChildren(...parts);
 

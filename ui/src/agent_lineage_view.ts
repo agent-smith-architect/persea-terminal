@@ -3,19 +3,23 @@ import {
   agentProviderDescriptor,
   agentRoleLabel,
   formatAgentTime,
+  isAgentPathCopyable,
+  isForkSupportedProvider,
+  pathsDiffer,
   presentAgentState,
   shortAgentID,
   type AgentLineageKind,
 } from "./agent_catalog";
+import { compactDirectoryTail } from "./agent_groups";
 import type { AgentRegistryRecord } from "./agent_registry_client";
 import { copyTextDeviceLocal } from "./terminal_links_ui";
 import {
   chevronDownIcon,
   continuationIcon,
   copyIcon,
-  editIcon,
   forkIcon,
   insertIcon,
+  moreDotsIcon,
   spawnIcon,
 } from "./workspace_icons";
 
@@ -35,12 +39,14 @@ export type LineageTreeNode = Readonly<{
   childCount: number;
   collapsed: boolean;
   contextOnly: boolean;
+  parentCwd?: string;
 }>;
 
 export type LineageForestResult = Readonly<{
   nodes: readonly LineageTreeNode[];
   treeCount: number;
   chainRecordCount: number;
+  hiddenEphemeralCount: number;
 }>;
 
 const MAX_VISIBLE_RAILS = 6;
@@ -110,6 +116,8 @@ export function buildLineageForest(
     expandedHandles?: ReadonlySet<string>;
     matchedHandles?: ReadonlySet<string>;
     ensureVisibleHandle?: string;
+    defaultCollapsePastTrees?: boolean;
+    hideEndedNoiseEphemeral?: boolean;
   }> = {},
 ): LineageForestResult {
   const byHandle = new Map<string, AgentRegistryRecord>();
@@ -188,6 +196,20 @@ export function buildLineageForest(
     markReachable(cand.handle);
   }
 
+  // Hide ended ephemeral-only leaf agents that have no alias, no description,
+  // and no children unless explicitly expanded, targeted, or searched.
+  const hiddenNoiseKeys = new Set<string>();
+  if (opts.hideEndedNoiseEphemeral && !opts.matchedHandles) {
+    for (const r of records) {
+      if (r.status === "live") continue;
+      if (r.handle === opts.ensureVisibleHandle) continue;
+      if (r.alias || r.description) continue;
+      if ((childrenByKey.get(r.handle)?.length ?? 0) > 0) continue;
+      const allTermsEphemeral = r.terminals.length > 0 && r.terminals.every((t) => t.ephemeral === true);
+      if (allTermsEphemeral) hiddenNoiseKeys.add(r.handle);
+    }
+  }
+
   // Filter visibility: if matchedHandles is provided, keep nodes matching or having a matching descendant.
   const visibleKeys = new Set<string>();
   const computeSubtreeStats = (rootKey: string): { hasLive: boolean; latest: number; size: number; anyMatch: boolean } => {
@@ -196,7 +218,7 @@ export function buildLineageForest(
     let size = 0;
     const seen = new Set<string>();
     const dfs = (k: string): boolean => {
-      if (seen.has(k)) return false;
+      if (seen.has(k) || hiddenNoiseKeys.has(k)) return false;
       seen.add(k);
       size += 1;
       const rec = byHandle.get(k);
@@ -220,7 +242,11 @@ export function buildLineageForest(
   for (const rk of roots) {
     const st = computeSubtreeStats(rk);
     rootStats.set(rk, st);
-    if (st.anyMatch) activeRoots.push(rk);
+    // Drop placeholder/root chains that became childless after noise pruning.
+    const visibleChildCount = (childrenByKey.get(rk) ?? []).filter((ch) => visibleKeys.has(ch)).length;
+    if (st.anyMatch && (visibleChildCount > 0 || (byHandle.has(rk) && opts.matchedHandles?.has(rk)))) {
+      activeRoots.push(rk);
+    }
   }
 
   activeRoots.sort((a, b) => {
@@ -250,10 +276,18 @@ export function buildLineageForest(
 
   for (const rootKey of activeRoots) {
     const stats = rootStats.get(rootKey)!;
-    const defaultCollapseDepth = stats.size > 20 ? 2 : 999;
+    const defaultCollapseDepth = (opts.defaultCollapsePastTrees && !stats.hasLive)
+      ? 0
+      : (stats.size > 20 ? 2 : 999);
     const visited = new Set<string>();
 
-    const walk = (key: string, depth: number, ancestorHasMore: readonly boolean[], isLastSibling: boolean): void => {
+    const walk = (
+      key: string,
+      depth: number,
+      ancestorHasMore: readonly boolean[],
+      isLastSibling: boolean,
+      parentCwd?: string,
+    ): void => {
       if (visited.has(key) || !visibleKeys.has(key)) return;
       visited.add(key);
 
@@ -312,31 +346,39 @@ export function buildLineageForest(
         childCount: descendantCount,
         collapsed,
         contextOnly,
+        ...(parentCwd ? { parentCwd } : {}),
       }));
 
       if (!collapsed) {
+        const nextParentCwd = rec?.launchCwd || parentCwd;
         const nextAncestors = depth === 0 ? [] : [...ancestorHasMore, !isLastSibling];
         for (let i = 0; i < visibleKids.length; i += 1) {
-          walk(visibleKids[i]!, depth + 1, nextAncestors, i === visibleKids.length - 1);
+          walk(visibleKids[i]!, depth + 1, nextAncestors, i === visibleKids.length - 1, nextParentCwd);
         }
       }
     };
-    walk(rootKey, 0, [], true);
+    walk(rootKey, 0, [], true, undefined);
   }
 
   return Object.freeze({
     nodes: Object.freeze(nodes),
     treeCount: activeRoots.length,
     chainRecordCount: emittedRecords.size,
+    hiddenEphemeralCount: hiddenNoiseKeys.size,
   });
 }
 
 export type LineageViewCallbacks = Readonly<{
   onToggleCollapse: (key: string) => void;
   onActivateRecord: (record: AgentRegistryRecord, event: MouseEvent) => void;
+  onViewDetails?: (record: AgentRegistryRecord) => void;
   onEditRecord?: (record: AgentRegistryRecord, trigger: HTMLButtonElement) => void;
+  onForkRecord?: (record: AgentRegistryRecord, trigger: HTMLButtonElement) => void;
+  onKeepEphemeral?: (record: AgentRegistryRecord, trigger: HTMLButtonElement) => void;
+  onFilterSameFolder?: (folderPath: string) => void;
   onCopyRef?: (record: AgentRegistryRecord, btn: HTMLButtonElement) => void;
   onInsertRef?: (record: AgentRegistryRecord, btn: HTMLButtonElement) => void;
+  onToggleShowEndedEphemeral?: () => void;
   onShowList: () => void;
   onRetry?: () => void;
   onAnnounce?: (message: string) => void;
@@ -352,6 +394,7 @@ export function renderLineageForestDOM(
     nowMs?: number;
     canInsertRef?: boolean;
     highlightHandle?: string;
+    showingEndedEphemeral?: boolean;
     doc?: Document;
   }>,
   callbacks: LineageViewCallbacks,
@@ -579,7 +622,14 @@ export function renderLineageForestDOM(
         l1.append(tm);
       }
       const roleText = agentRoleLabel(rec.role);
-      if (roleText) {
+      const isLiveEphemeral = Boolean(isLive && rec.live?.ephemeral);
+      if (isLiveEphemeral) {
+        const ephemPill = doc.createElement("span");
+        ephemPill.className = "persea-pill";
+        ephemPill.textContent = "Quick shell";
+        l1.append(ephemPill);
+      }
+      if (roleText && roleText !== "Quick shell") {
         const pill = doc.createElement("span");
         pill.className = "persea-pill";
         pill.textContent = roleText;
@@ -628,6 +678,34 @@ export function renderLineageForestDOM(
       idPart.textContent = rec.handle;
       l2.append(idPart);
 
+      const nodeLaunchDir = rec.launchCwd?.trim() || "";
+      const nodeLiveDir = (isLive ? rec.live?.panePath?.trim() : "") || "";
+      const showNodeCwd = Boolean(
+        nodeLaunchDir && (node.depth === 0 || !node.parentCwd || pathsDiffer(nodeLaunchDir, node.parentCwd)),
+      );
+      const showOnlyLiveDir = Boolean(!nodeLaunchDir && nodeLiveDir);
+      if (showNodeCwd || showOnlyLiveDir) {
+        const displayDir = showNodeCwd ? nodeLaunchDir : nodeLiveDir;
+        const drifted = pathsDiffer(nodeLaunchDir, nodeLiveDir);
+        const tail = compactDirectoryTail(displayDir, 2);
+        if (tail) {
+          const dirPart = doc.createElement("span");
+          dirPart.className = drifted
+            ? "persea-agent-row__part persea-agent-row__part--dir persea-agent-row__cwd-drift"
+            : "persea-agent-row__part persea-agent-row__part--dir";
+          dirPart.textContent = drifted ? `${tail} \u2197` : tail;
+          dirPart.title = drifted
+            ? `Launch dir: ${nodeLaunchDir}\nNow in: ${nodeLiveDir}`
+            : showNodeCwd
+              ? `Launch dir: ${nodeLaunchDir}`
+              : `Now in: ${nodeLiveDir}`;
+          l2.append(dirPart);
+        }
+      }
+
+      mainLink.title = isLive
+        ? (isLiveEphemeral ? `Open Quick Shell tab for ${title}` : `Jump to live terminal for ${title}`)
+        : `Open details for ${title}`;
       mainLink.append(mono, l1, l2);
       row.append(mainLink);
 
@@ -667,21 +745,110 @@ export function renderLineageForestDOM(
           });
           acts.append(cpBtn);
         }
-        if (callbacks.onEditRecord) {
-          const edBtn = doc.createElement("button");
-          edBtn.type = "button";
-          edBtn.className = "persea-agent-row__act";
-          edBtn.dataset.refAction = "edit";
-          edBtn.dataset.focusSlot = "edit";
-          edBtn.title = `Edit ${title}`;
-          edBtn.setAttribute("aria-label", `Edit ${title}`);
-          edBtn.append(editIcon(undefined, doc));
-          edBtn.addEventListener("click", (ev) => {
+        // Third slot: compact ⋯ menu holding View details, Edit, Fork, Copy path, Same folder, and Keep (ephemeral).
+        const moreWrap = doc.createElement("span");
+        moreWrap.className = "lineage-more-wrap";
+        const moreBtn = doc.createElement("button");
+        moreBtn.type = "button";
+        moreBtn.className = "persea-agent-row__act lineage-more-btn";
+        moreBtn.dataset.refAction = "more";
+        moreBtn.dataset.focusSlot = "more";
+        moreBtn.title = `More actions for ${title}`;
+        moreBtn.setAttribute("aria-label", `More actions for ${title}`);
+        moreBtn.setAttribute("aria-haspopup", "menu");
+        moreBtn.setAttribute("aria-expanded", "false");
+        moreBtn.append(moreDotsIcon(undefined, doc));
+
+        const menu = doc.createElement("div");
+        menu.className = "lineage-more-menu";
+        menu.setAttribute("role", "menu");
+        menu.hidden = true;
+
+        const closeMenu = (restoreFocus = false): void => {
+          if (menu.hidden) return;
+          menu.hidden = true;
+          moreBtn.setAttribute("aria-expanded", "false");
+          if (restoreFocus) moreBtn.focus({ preventScroll: true });
+        };
+        const addMenuItem = (label: string, onClick: () => void, titleText?: string): void => {
+          const item = doc.createElement("button");
+          item.type = "button";
+          item.className = "lineage-more-menu__item";
+          item.setAttribute("role", "menuitem");
+          item.textContent = label;
+          if (titleText) item.title = titleText;
+          item.addEventListener("click", (ev) => {
             ev.preventDefault();
             ev.stopPropagation();
-            callbacks.onEditRecord?.(rec, edBtn);
+            closeMenu(false);
+            onClick();
           });
-          acts.append(edBtn);
+          menu.append(item);
+        };
+
+        if (callbacks.onViewDetails) {
+          addMenuItem("View details", () => callbacks.onViewDetails?.(rec));
+        }
+        if (callbacks.onEditRecord) {
+          addMenuItem("Edit\u2026", () => callbacks.onEditRecord?.(rec, moreBtn));
+        }
+        if (callbacks.onForkRecord && isForkSupportedProvider(rec.provider.kind) && rec.agentId) {
+          addMenuItem("Fork\u2026", () => callbacks.onForkRecord?.(rec, moreBtn));
+        }
+        if (isLiveEphemeral && callbacks.onKeepEphemeral) {
+          addMenuItem("Keep as permanent\u2026", () => callbacks.onKeepEphemeral?.(rec, moreBtn));
+        }
+        if (isAgentPathCopyable(nodeLaunchDir)) {
+          addMenuItem(
+            pathsDiffer(nodeLaunchDir, nodeLiveDir) ? "Copy launch dir" : "Copy path",
+            () => {
+              void copyTextDeviceLocal(nodeLaunchDir).then((ok) => {
+                callbacks.onAnnounce?.(ok ? "Copied launch dir" : "Copy blocked");
+              });
+            },
+            nodeLaunchDir,
+          );
+        }
+        if (pathsDiffer(nodeLaunchDir, nodeLiveDir) && isAgentPathCopyable(nodeLiveDir, rec.live?.panePathLossy)) {
+          addMenuItem(
+            "Copy live dir",
+            () => {
+              void copyTextDeviceLocal(nodeLiveDir).then((ok) => {
+                callbacks.onAnnounce?.(ok ? "Copied live directory" : "Copy blocked");
+              });
+            },
+            nodeLiveDir,
+          );
+        }
+        const filterFolder = nodeLaunchDir || nodeLiveDir;
+        if (filterFolder && callbacks.onFilterSameFolder) {
+          addMenuItem("Filter same folder", () => callbacks.onFilterSameFolder?.(filterFolder), filterFolder);
+        }
+
+        if (menu.childElementCount > 0) {
+          moreBtn.addEventListener("click", (ev) => {
+            ev.preventDefault();
+            ev.stopPropagation();
+            const opening = menu.hidden;
+            for (const other of wrapper.querySelectorAll<HTMLElement>(".lineage-more-menu:not([hidden])")) {
+              other.hidden = true;
+              other.previousElementSibling?.setAttribute("aria-expanded", "false");
+            }
+            if (opening) {
+              menu.hidden = false;
+              moreBtn.setAttribute("aria-expanded", "true");
+              menu.querySelector<HTMLButtonElement>("button")?.focus({ preventScroll: true });
+            }
+          });
+          menu.addEventListener("keydown", (ev) => {
+            if (ev.key === "Escape") {
+              ev.preventDefault();
+              ev.stopPropagation();
+              closeMenu(true);
+            }
+          });
+          moreWrap.append(moreBtn, menu);
+          acts.append(moreWrap);
         }
         row.append(acts);
       }
@@ -691,19 +858,43 @@ export function renderLineageForestDOM(
     ul.append(li);
   }
 
+  wrapper.addEventListener("click", (ev) => {
+    const target = ev.target instanceof Element ? ev.target : null;
+    if (target?.closest(".lineage-more-wrap")) return;
+    for (const openMenu of wrapper.querySelectorAll<HTMLElement>(".lineage-more-menu:not([hidden])")) {
+      openMenu.hidden = true;
+      openMenu.previousElementSibling?.setAttribute("aria-expanded", "false");
+    }
+  });
+
   wrapper.append(ul);
 
-  if (opts.standaloneCount > 0) {
+  if (opts.standaloneCount > 0 || forest.hiddenEphemeralCount > 0 || opts.showingEndedEphemeral) {
     const foot = doc.createElement("div");
     foot.className = "agent-lineage__foot";
-    const info = doc.createElement("span");
-    info.textContent = `${opts.standaloneCount} standalone ${opts.standaloneCount === 1 ? "agent" : "agents"}`;
-    const listBtn = doc.createElement("button");
-    listBtn.type = "button";
-    listBtn.className = "agent-lineage__show-list";
-    listBtn.textContent = "Show in List";
-    listBtn.addEventListener("click", () => callbacks.onShowList());
-    foot.append(info, doc.createTextNode(" \u00b7 "), listBtn);
+    let added = false;
+    if (opts.standaloneCount > 0) {
+      const info = doc.createElement("span");
+      info.textContent = `${opts.standaloneCount} standalone ${opts.standaloneCount === 1 ? "agent" : "agents"}`;
+      const listBtn = doc.createElement("button");
+      listBtn.type = "button";
+      listBtn.className = "agent-lineage__show-list";
+      listBtn.textContent = "Show in List";
+      listBtn.addEventListener("click", () => callbacks.onShowList());
+      foot.append(info, doc.createTextNode(" \u00b7 "), listBtn);
+      added = true;
+    }
+    if ((forest.hiddenEphemeralCount > 0 || opts.showingEndedEphemeral) && callbacks.onToggleShowEndedEphemeral) {
+      if (added) foot.append(doc.createTextNode(" \u00b7 "));
+      const toggleEphem = doc.createElement("button");
+      toggleEphem.type = "button";
+      toggleEphem.className = "agent-lineage__show-list agent-lineage__toggle-ephem";
+      toggleEphem.textContent = opts.showingEndedEphemeral
+        ? "Hide ended quick-shell agents"
+        : `Show ${forest.hiddenEphemeralCount} ended quick-shell ${forest.hiddenEphemeralCount === 1 ? "agent" : "agents"}`;
+      toggleEphem.addEventListener("click", () => callbacks.onToggleShowEndedEphemeral?.());
+      foot.append(toggleEphem);
+    }
     wrapper.append(foot);
   }
 

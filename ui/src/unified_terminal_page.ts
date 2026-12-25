@@ -1105,6 +1105,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
         const params = new URLSearchParams({ section: "agents" });
         if (target.agent) params.set("agent", target.agent);
         else if (target.terminal) params.set("terminal", target.terminal);
+        if (target.view) params.set("view", target.view);
         window.location.assign(`/#${params.toString()}`);
       },
       workspaceNamesForSession: (session) => this.sessionSwitchHostCallbacks.workspaceNamesForSession?.(session) ?? [],

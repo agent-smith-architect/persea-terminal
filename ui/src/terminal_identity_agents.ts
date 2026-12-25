@@ -5,11 +5,12 @@ import {
   agentRoleLabel,
   canonicalAgentKind,
   effectiveLiveAgentActivity,
-  folderBasenameFromPath,
   formatAgentDateTimeTooltip,
   formatAgentHandoffBlock,
   formatAgentTime,
+  isAgentPathCopyable,
   isSubagentRole,
+  pathsDiffer,
   presentAgentState,
   validAgentHandle,
   type AgentLineageKind,
@@ -40,6 +41,7 @@ import { checkIcon, chevronIcon, copyIcon } from "./workspace_icons";
 export type TerminalIdentityAgentOpenTarget = Readonly<{
   agent?: string;
   terminal?: string;
+  view?: "list" | "lineage";
 }>;
 
 export type TerminalIdentityAgentsHost = Readonly<{
@@ -260,8 +262,16 @@ export class TerminalIdentityAgents {
   private readonly liveIdRow: HTMLDivElement;
   private readonly liveIdCode: HTMLElement;
   private readonly liveIdCopyBtn: CopyButtonParts;
+  private readonly liveLaunchDirRow: HTMLDivElement;
+  private readonly liveLaunchDirCode: HTMLElement;
+  private readonly liveLaunchDirCopyBtn: CopyButtonParts;
+  private readonly liveNowInRow: HTMLDivElement;
+  private readonly liveNowInCode: HTMLElement;
+  private readonly liveNowInCopyBtn: CopyButtonParts;
   private readonly liveStaticRows: HTMLDivElement;
   private liveStaticKey = "";
+  private currentLaunchDir = "";
+  private currentNowIn = "";
 
   // Persistent Info -> Earlier in this terminal section DOM nodes.
   private readonly earlierSection: HTMLElement;
@@ -381,9 +391,47 @@ export class TerminalIdentityAgents {
     this.liveIdRow.append(liveIdTerm, liveIdVal);
     this.liveIdRow.hidden = true;
 
+    // Persistent Launch dir row (full wrapping path + compact copy button).
+    this.liveLaunchDirRow = document.createElement("div");
+    this.liveLaunchDirRow.className = "persea-unified-identity__row persea-unified-identity__agent-id-row";
+    const launchTerm = document.createElement("dt");
+    launchTerm.textContent = "Launch dir";
+    const launchVal = document.createElement("dd");
+    launchVal.className = "persea-unified-identity__agent-id-val";
+    this.liveLaunchDirCode = document.createElement("code");
+    this.liveLaunchDirCode.className = "persea-unified-identity__agent-full-path";
+    this.liveLaunchDirCopyBtn = this.createCopyButton(
+      "persea-unified-identity__agent-btn persea-unified-identity__agent-icon-copy",
+      "Copy",
+      () => this.copyExplicitPath(this.currentLaunchDir, "launch dir", this.liveLaunchDirCopyBtn),
+      true,
+    );
+    launchVal.append(this.liveLaunchDirCode, this.liveLaunchDirCopyBtn.button);
+    this.liveLaunchDirRow.append(launchTerm, launchVal);
+    this.liveLaunchDirRow.hidden = true;
+
+    // Persistent Now in row (live pane CWD shown only when different from Launch dir or when Launch dir is absent).
+    this.liveNowInRow = document.createElement("div");
+    this.liveNowInRow.className = "persea-unified-identity__row persea-unified-identity__agent-id-row";
+    const nowTerm = document.createElement("dt");
+    nowTerm.textContent = "Now in";
+    const nowVal = document.createElement("dd");
+    nowVal.className = "persea-unified-identity__agent-id-val";
+    this.liveNowInCode = document.createElement("code");
+    this.liveNowInCode.className = "persea-unified-identity__agent-full-path";
+    this.liveNowInCopyBtn = this.createCopyButton(
+      "persea-unified-identity__agent-btn persea-unified-identity__agent-icon-copy",
+      "Copy",
+      () => this.copyExplicitPath(this.currentNowIn, "live path", this.liveNowInCopyBtn),
+      true,
+    );
+    nowVal.append(this.liveNowInCode, this.liveNowInCopyBtn.button);
+    this.liveNowInRow.append(nowTerm, nowVal);
+    this.liveNowInRow.hidden = true;
+
     this.liveStaticRows = document.createElement("div");
     this.liveStaticRows.className = "persea-unified-identity__agent-static-rows";
-    this.liveFacts.append(this.liveIdRow, this.liveStaticRows);
+    this.liveFacts.append(this.liveIdRow, this.liveLaunchDirRow, this.liveNowInRow, this.liveStaticRows);
     this.liveSection.append(liveHead, this.liveFacts);
 
     // Earlier in this terminal section.
@@ -519,6 +567,12 @@ export class TerminalIdentityAgents {
     this.stripIdBtn.feedback.selectionChanged(false);
     this.stripRefBtn.feedback.selectionChanged(false);
     this.liveIdCopyBtn.feedback.selectionChanged(false);
+    this.liveLaunchDirCopyBtn.feedback.selectionChanged(false);
+    this.liveNowInCopyBtn.feedback.selectionChanged(false);
+    this.currentLaunchDir = "";
+    this.currentNowIn = "";
+    this.liveLaunchDirRow.hidden = true;
+    this.liveNowInRow.hidden = true;
     this.clearEarlierRows();
     this.strip.hidden = true;
     this.liveSection.hidden = true;
@@ -537,6 +591,10 @@ export class TerminalIdentityAgents {
     this.stripRefBtn.disposeTap();
     this.liveIdCopyBtn.feedback.dispose();
     this.liveIdCopyBtn.disposeTap();
+    this.liveLaunchDirCopyBtn.feedback.dispose();
+    this.liveLaunchDirCopyBtn.disposeTap();
+    this.liveNowInCopyBtn.feedback.dispose();
+    this.liveNowInCopyBtn.disposeTap();
     for (const dispose of this.disposers.splice(0)) dispose();
   }
 
@@ -738,17 +796,49 @@ export class TerminalIdentityAgents {
       this.liveIdCode.textContent = "";
     }
 
-    const rows: Array<Readonly<{ term: string; value: string; code?: boolean; title?: string }>> = [];
+    const launchCwd = agent.launchCwd?.trim() || "";
+    const panePath = session.panePath?.trim() || "";
+    const showNowIn = Boolean(panePath && (!launchCwd || pathsDiffer(launchCwd, panePath)));
+
+    if (launchCwd) {
+      this.currentLaunchDir = launchCwd;
+      this.liveLaunchDirRow.hidden = false;
+      this.liveLaunchDirCode.textContent = launchCwd;
+      const copyable = isAgentPathCopyable(launchCwd);
+      this.liveLaunchDirCopyBtn.button.disabled = !copyable;
+      this.liveLaunchDirCopyBtn.button.title = copyable
+        ? `Copy launch dir: ${launchCwd}`
+        : "Path may be truncated and cannot be copied";
+      this.liveLaunchDirCopyBtn.button.setAttribute("aria-label", copyable ? `Copy launch dir ${launchCwd}` : "Launch dir cannot be copied");
+    } else {
+      this.currentLaunchDir = "";
+      this.liveLaunchDirRow.hidden = true;
+      this.liveLaunchDirCode.textContent = "";
+    }
+
+    if (showNowIn) {
+      this.currentNowIn = panePath;
+      this.liveNowInRow.hidden = false;
+      this.liveNowInCode.textContent = panePath;
+      const copyable = isAgentPathCopyable(panePath, session.panePathLossy);
+      this.liveNowInCopyBtn.button.disabled = !copyable;
+      this.liveNowInCopyBtn.button.title = copyable
+        ? `Copy live directory: ${panePath}`
+        : "Path is lossy or truncated and cannot be copied";
+      this.liveNowInCopyBtn.button.setAttribute("aria-label", copyable ? `Copy live directory ${panePath}` : "Live directory cannot be copied");
+    } else {
+      this.currentNowIn = "";
+      this.liveNowInRow.hidden = true;
+      this.liveNowInCode.textContent = "";
+    }
+
+    const rows: Array<Readonly<{ term: string; value: string; code?: boolean; title?: string; lineageHandle?: string }>> = [];
     rows.push(Object.freeze({
       term: "Provider",
       value: roleLabel ? `${provider.label} (${roleLabel})` : provider.label,
     }));
     if (validAgentHandle(agent.handle)) {
       rows.push(Object.freeze({ term: "Handle", value: agent.handle, code: true }));
-    }
-    if (agent.launchCwd) {
-      const folder = folderBasenameFromPath(agent.launchCwd) || agent.launchCwd;
-      rows.push(Object.freeze({ term: "Folder", value: folder, title: agent.launchCwd }));
     }
     if (agent.firstSeenAt) {
       const started = formatAgentTime(agent.firstSeenAt, nowMs);
@@ -765,15 +855,19 @@ export class TerminalIdentityAgents {
         || agent.lineage.parentHandle
         || (agent.lineage.parentAgentId ? shortenAgentId(agent.lineage.parentAgentId) : "");
       if (parentText) {
+        const lineageJump = validAgentHandle(agent.handle)
+          ? agent.handle
+          : (validAgentHandle(agent.lineage.parentHandle) ? agent.lineage.parentHandle : undefined);
         rows.push(Object.freeze({
           term: lineageLeadLabel(agent.lineage.kind),
           value: parentText,
           ...(agent.lineage.parentHandle && !agent.lineage.parentLabel ? { code: true } : {}),
+          ...(lineageJump ? { lineageHandle: lineageJump, title: `View lineage chain for ${parentText}` } : {}),
         }));
       }
     }
 
-    const key = rows.map((r) => `${r.term}:${r.value}:${r.title ?? ""}`).join("\n");
+    const key = rows.map((r) => `${r.term}:${r.value}:${r.title ?? ""}:${r.lineageHandle ?? ""}`).join("\n");
     if (this.liveStaticKey !== key) {
       this.liveStaticKey = key;
       this.liveStaticRows.replaceChildren(...rows.map((item) => {
@@ -783,7 +877,28 @@ export class TerminalIdentityAgents {
         dt.textContent = item.term;
         const dd = document.createElement("dd");
         if (item.title) dd.title = item.title;
-        if (item.code) {
+        if (item.lineageHandle) {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "persea-unified-identity__lineage-link";
+          if (item.title) btn.title = item.title;
+          if (item.code) {
+            const code = document.createElement("code");
+            code.className = "persea-unified-identity__agent-code";
+            code.textContent = item.value;
+            btn.append(code);
+          } else {
+            btn.textContent = item.value;
+          }
+          const targetHandle = item.lineageHandle;
+          btn.addEventListener("click", (ev) => {
+            ev.preventDefault();
+            ev.stopPropagation();
+            if (this.disposed || !this.host.isLive()) return;
+            this.host.openAgents({ agent: targetHandle, view: "lineage" });
+          });
+          dd.append(btn);
+        } else if (item.code) {
           const code = document.createElement("code");
           code.className = "persea-unified-identity__agent-code";
           code.textContent = item.value;
@@ -1074,6 +1189,22 @@ export class TerminalIdentityAgents {
 
     if (stripChanged) this.renderStrip();
     if (stripChanged || cacheChanged) this.renderDetails();
+  }
+
+  private copyExplicitPath(path: string, label: string, target: CopyButtonParts): void {
+    const clean = path.trim();
+    if (!clean) return;
+    const attempt = target.feedback.beginAttempt();
+    void copyTextDeviceLocal(clean).then((ok) => {
+      if (this.disposed) return;
+      target.feedback.settleAttempt(attempt, ok);
+      if (ok) {
+        this.announce(`Copied ${label}`);
+      } else {
+        this.announce("Copy failed");
+        this.host.toast("Copy blocked. Select the path in Info.");
+      }
+    });
   }
 
   private copyCurrentAgentId(target: CopyButtonParts): void {
