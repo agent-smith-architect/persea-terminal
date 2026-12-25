@@ -9433,6 +9433,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       padXPx: this.gridPadX,
       fontFamily: this.terminal.options.fontFamily ?? terminalFontStack(this.activeTerminalFont),
       fontSizePx: this.renderedFontSize(),
+      explicitFontSize: this.resolvedFont().kind === "px",
       letterSpacing: this.renderedLetterSpacing(),
       background: xtermTheme.background ?? theme.background,
       foreground: xtermTheme.foreground ?? theme.foreground,

@@ -15,11 +15,19 @@
 //   5. File links below a collapsed fold resolve and highlight at their exact
 //      projected visible row while resolving to the original source row; fold
 //      chips never interfere with link hit-testing.
-//   6. Explicit user orientation toggle after Compact ON is respected.
-//   7. Entering alternate screen automatically turns off/disables Compact.
-//   8. Toggling Compact OFF immediately disposes projection/chips, restores
+//   6. Explicit manual +/- font adjustments work in Compact Reader (and Reset
+//      restores the held pre-split font in auto-fit mode).
+//   7. Turning Compact OFF restores forced `"left"` -> `"top"` layout back to
+//      `"left"`, unless the user explicitly changed orientation while Compact
+//      was on.
+//   8. Entering alternate screen suspends Compact (hiding folds/chips while
+//      preserving preference and expanded fold IDs) and exiting alternate
+//      screen automatically restores Compact with expanded folds intact.
+//   9. Scrollback eviction during an active selection drag rebases frozen folds
+//      without hiding real output or exposing call arguments.
+//  10. Toggling Compact OFF immediately disposes projection/chips, restores
 //      normal Reader font/sync, and renders exact stock Reader Split.
-//   9. Zero extra WebSockets, zero RESIZE_REQUEST/refits, zero console/CSP/page errors.
+//  11. Zero extra WebSockets, zero RESIZE_REQUEST/refits, zero console/CSP/page errors.
 
 const assert = require("node:assert/strict");
 const path = require("node:path");
@@ -560,7 +568,142 @@ async function run() {
     await closeDrawer.click();
     await closeDrawer.waitFor({ state: "hidden" });
 
-    // 7. User explicit orientation switch after Compact ON must be respected!
+    // 6b. Manual +/- font adjustments work in Compact Reader instead of staying stuck at pre-split snapshot,
+    //     and Reset restores the held pre-split font in auto-fit mode!
+    await page.locator(".persea-unified-view-disclosure").click();
+    await page.locator(".persea-unified-view-popover__zoom-in").waitFor({ state: "visible" });
+    await page.locator(".persea-unified-view-popover__zoom-in").click();
+    let firstManualPx = 0;
+    await eventually(async () => {
+      const fonts = await page.evaluate(() => {
+        const readerHistory = document.querySelector(".persea-unified-reader .persea-unified-history");
+        return {
+          readerFont: readerHistory ? Number.parseFloat(getComputedStyle(readerHistory).fontSize) : 0,
+          liveFont: Number.parseFloat(getComputedStyle(document.querySelector(".xterm-rows")).fontSize),
+        };
+      });
+      assert.ok(
+        Math.abs(fonts.readerFont - fonts.liveFont) <= 0.2,
+        `manual Zoom in must update Compact Reader font (${fonts.readerFont}) to live explicit font (${fonts.liveFont})`,
+      );
+      firstManualPx = fonts.readerFont;
+    });
+    await page.locator(".persea-unified-view-popover__zoom-in").click();
+    await eventually(async () => {
+      const readerFont = await page.evaluate(() => Number.parseFloat(getComputedStyle(document.querySelector(".persea-unified-reader .persea-unified-history")).fontSize));
+      assert.ok(
+        Math.abs(readerFont - (firstManualPx + 1)) <= 0.2,
+        `second Zoom in must step Compact Reader font from ${firstManualPx} to ${firstManualPx + 1}, got ${readerFont}`,
+      );
+    });
+    await page.locator(".persea-unified-view-popover__zoom-out").click();
+    await eventually(async () => {
+      const readerFont = await page.evaluate(() => Number.parseFloat(getComputedStyle(document.querySelector(".persea-unified-reader .persea-unified-history")).fontSize));
+      assert.ok(
+        Math.abs(readerFont - firstManualPx) <= 0.2,
+        `Zoom out must step Compact Reader font back to ${firstManualPx}, got ${readerFont}`,
+      );
+    });
+    await page.locator(".persea-unified-view-popover__font-reset").click();
+    await eventually(async () => {
+      const readerFont = await page.evaluate(() => Number.parseFloat(getComputedStyle(document.querySelector(".persea-unified-reader .persea-unified-history")).fontSize));
+      assert.ok(
+        Math.abs(readerFont - preSplitFontPx) <= 0.2,
+        `Reset to auto-fit must restore Compact Reader held pre-split font (${preSplitFontPx}), got ${readerFont}`,
+      );
+    });
+    await page.locator(".persea-unified-view-disclosure").click();
+
+    // 6c. Turning Compact OFF restores forced "left" -> "top" layout back to "left"!
+    assert.equal(
+      await page.locator(".persea-unified-stage").getAttribute("data-reader-split"),
+      "top",
+      "Compact ON is still in auto-forced top layout before toggling off",
+    );
+    await page.locator(".persea-unified-reader__compact").click();
+    await eventually(async () => {
+      const orient = await page.locator(".persea-unified-stage").getAttribute("data-reader-split");
+      assert.equal(orient, "left", "toggling Compact OFF must restore pre-Compact left layout");
+    });
+    // Turn Compact ON again (forces "left" -> "top" again).
+    await page.locator(".persea-unified-reader__compact").click();
+    await eventually(async () => {
+      const orient = await page.locator(".persea-unified-stage").getAttribute("data-reader-split");
+      assert.equal(orient, "top", "toggling Compact ON from left switches back to top");
+    });
+    await page.locator(".persea-unified-reader__fold-chip").first().waitFor({ state: "visible" });
+
+    // 7. Entering alternate screen SUSPENDS Compact (preserving preference and expanded fold IDs)
+    //    and exiting alternate screen automatically RESTORES Compact with expanded folds intact!
+    await page.evaluate(() => {
+      const scroller = document.querySelector(".persea-unified-reader__scroll");
+      scroller.scrollTop = 0;
+    });
+    const expandBeforeAlt = page.locator(".persea-unified-reader__fold-chip", { hasText: "+5 rows" });
+    await expandBeforeAlt.waitFor({ state: "visible" });
+    await expandBeforeAlt.click();
+    await eventually(async () => {
+      const text = await page.locator(".persea-unified-reader").textContent();
+      assert.ok(text.includes("HIDDEN_CALL1_LINE_B"), "call #1 expanded before entering alt-screen");
+    });
+
+    await control({ writeLive: utf8ToLatin1("\x1b[?1049hALT_SCREEN_ACTIVE_99") });
+    await eventually(async () => {
+      const altState = await page.evaluate(() => {
+        const reader = document.querySelector(".persea-unified-reader");
+        const compactBtn = document.querySelector(".persea-unified-reader__compact");
+        return {
+          alt: reader?.dataset.altScreen,
+          compactAttr: reader?.dataset.compact,
+          pressed: compactBtn?.getAttribute("aria-pressed"),
+          disabled: compactBtn?.disabled,
+          chips: document.querySelectorAll(".persea-unified-reader__fold-chip").length,
+          sourceRowAttrs: document.querySelectorAll(".persea-unified-reader .persea-unified-history__row[data-source-row]").length,
+        };
+      });
+      assert.equal(altState.alt, "true", "alt-screen detected");
+      assert.equal(altState.compactAttr, "suspended", "alt-screen must suspend Compact rather than clearing it");
+      assert.equal(altState.pressed, "true", "Compact aria-pressed must stay true while suspended in alt-screen");
+      assert.equal(altState.disabled, true, "Compact button must disable on alt-screen");
+      assert.equal(altState.chips, 0, "alt-screen must hide all fold chips");
+      assert.equal(altState.sourceRowAttrs, 0, "alt-screen must bypass fold projection");
+    });
+
+    // Exit alternate screen -> Compact automatically restores with call #1 STILL expanded and call #2 STILL collapsed!
+    await control({ writeLive: utf8ToLatin1("\x1b[?1049l") });
+    await eventually(async () => {
+      const restoredAlt = await page.evaluate(() => {
+        const reader = document.querySelector(".persea-unified-reader");
+        const compactBtn = document.querySelector(".persea-unified-reader__compact");
+        const chips = [...document.querySelectorAll(".persea-unified-reader__fold-chip")].map((el) => el.textContent);
+        return {
+          alt: reader?.dataset.altScreen,
+          compactAttr: reader?.dataset.compact,
+          pressed: compactBtn?.getAttribute("aria-pressed"),
+          disabled: compactBtn?.disabled,
+          chips,
+          text: reader?.textContent || "",
+        };
+      });
+      assert.equal(restoredAlt.alt, "false", "exited alt-screen");
+      assert.equal(restoredAlt.compactAttr, "true", "exiting alt-screen automatically restores Compact");
+      assert.equal(restoredAlt.pressed, "true", "Compact aria-pressed remains true after alt-screen exit");
+      assert.equal(restoredAlt.disabled, false, "exiting alt-screen re-enables Compact button");
+      assert.ok(restoredAlt.chips.includes("\u22125 rows"), `call #1 must remain expanded across alt-screen, got ${JSON.stringify(restoredAlt.chips)}`);
+      assert.ok(restoredAlt.text.includes("HIDDEN_CALL1_LINE_B"), "call #1 expanded body preserved across alt-screen");
+    });
+    // Verify call #2 at bottom is still collapsed after alt-screen restore.
+    await page.locator(".persea-unified-reader__live").click();
+    await eventually(async () => {
+      const info = await page.evaluate(() => ({
+        chips: [...document.querySelectorAll(".persea-unified-reader__fold-chip")].map((el) => el.textContent),
+        text: document.querySelector(".persea-unified-reader")?.textContent || "",
+      }));
+      assert.ok(info.chips.includes("+3 rows"), `call #2 must remain collapsed after alt-screen restore, got ${JSON.stringify(info.chips)}`);
+      assert.ok(!info.text.includes("HIDDEN_CALL2_LINE_B"), "call #2 hidden lines remain folded after alt-screen restore");
+    });
+
+    // 8. User explicit orientation toggle while Compact ON is respected and prevents auto-restore on toggle OFF!
     await page.locator(".persea-unified-reader__orient").click();
     assert.equal(
       await page.locator(".persea-unified-stage").getAttribute("data-reader-split"),
@@ -574,39 +717,13 @@ async function run() {
       "left",
       "subsequent live sync must NOT override explicit user orientation",
     );
-
-    // 8. Entering alternate screen automatically turns off & disables Compact!
-    await control({ writeLive: utf8ToLatin1("\x1b[?1049hALT_SCREEN_ACTIVE_99") });
-    await eventually(async () => {
-      const altState = await page.evaluate(() => {
-        const reader = document.querySelector(".persea-unified-reader");
-        const compactBtn = document.querySelector(".persea-unified-reader__compact");
-        return {
-          alt: reader?.dataset.altScreen,
-          compactAttr: reader?.dataset.compact,
-          pressed: compactBtn?.getAttribute("aria-pressed"),
-          disabled: compactBtn?.disabled,
-          chips: document.querySelectorAll(".persea-unified-reader__fold-chip").length,
-        };
-      });
-      assert.equal(altState.alt, "true", "alt-screen detected");
-      assert.equal(altState.compactAttr, undefined, "alt-screen must turn off Compact");
-      assert.equal(altState.pressed, "false", "Compact aria-pressed must reset to false on alt-screen");
-      assert.equal(altState.disabled, true, "Compact button must disable on alt-screen");
-      assert.equal(altState.chips, 0, "alt-screen must clear all fold chips");
-    });
-
-    // Exit alternate screen -> Compact re-enables (still OFF by default!)
-    await control({ writeLive: utf8ToLatin1("\x1b[?1049l") });
-    await eventually(async () => {
-      const disabled = await page.locator(".persea-unified-reader__compact").isDisabled();
-      assert.equal(disabled, false, "exiting alt-screen re-enables Compact button");
-    });
-    assert.equal(await page.locator(".persea-unified-reader__compact").getAttribute("aria-pressed"), "false");
-
-    // 9. Toggle Compact ON again, then OFF -> restores exact raw stock Reader Split & font!
-    await page.locator(".persea-unified-reader__compact").click();
-    await page.locator(".persea-unified-reader__fold-chip").first().waitFor({ state: "visible" });
+    // Explicitly switch back to Top, then toggle Compact OFF -> must stay Top (user explicitly changed layout!).
+    await page.locator(".persea-unified-reader__orient").click();
+    assert.equal(
+      await page.locator(".persea-unified-stage").getAttribute("data-reader-split"),
+      "top",
+      "explicit user Top click while Compact ON must switch to top",
+    );
     await page.locator(".persea-unified-reader__compact").click();
 
     await eventually(async () => {
@@ -615,6 +732,7 @@ async function run() {
         scroller.scrollTop = 0;
       });
       const restored = await page.evaluate(() => {
+        const stage = document.querySelector(".persea-unified-stage");
         const reader = document.querySelector(".persea-unified-reader");
         const compactBtn = document.querySelector(".persea-unified-reader__compact");
         const readerHistory = document.querySelector(".persea-unified-reader .persea-unified-history");
@@ -622,6 +740,7 @@ async function run() {
         const liveFont = Number.parseFloat(getComputedStyle(document.querySelector(".xterm-rows")).fontSize);
         const sourceRowAttrs = document.querySelectorAll(".persea-unified-reader .persea-unified-history__row[data-source-row]").length;
         return {
+          orient: stage?.dataset.readerSplit,
           pressed: compactBtn?.getAttribute("aria-pressed"),
           compactAttr: reader?.dataset.compact,
           chips: document.querySelectorAll(".persea-unified-reader__fold-chip").length,
@@ -631,6 +750,7 @@ async function run() {
           text: reader?.textContent || "",
         };
       });
+      assert.equal(restored.orient, "top", "Compact OFF must keep explicit user Top layout instead of forcing left");
       assert.equal(restored.pressed, "false", "Compact OFF aria-pressed=false");
       assert.equal(restored.compactAttr, undefined, "Compact OFF clears data-compact");
       assert.equal(restored.chips, 0, "Compact OFF clears all fold chips");
@@ -641,6 +761,69 @@ async function run() {
       );
       assert.ok(restored.text.includes("HIDDEN_CALL1_LINE_B"), "Compact OFF restores exact raw lines");
     });
+
+    // 9. Scrollback eviction during an active selection drag rebases frozen folds without hiding real output or leaking args!
+    await page.locator(".persea-unified-reader__compact").click();
+    const fillRows = Array.from({ length: 1005 }, (_, i) => `FILL_RING_${String(i).padStart(4, "0")}`).join("\r\n");
+    const dragSurvivorCall = codexCall(GREEN_HEADER, [
+      '{"language":"python","code":"DRAG_SURV_HEAD\\n',
+      'DRAG_SURV_HIDDEN_1\\n',
+      'DRAG_SURV_HIDDEN_2\\n',
+      'DRAG_SURV_HIDDEN_3\\n',
+      'print(77)"}',
+    ]);
+    await control({
+      writeLive: utf8ToLatin1(`\x1b[0m\r\n${fillRows}\r\nDRAG_ANCHOR_ABOVE\r\n${dragSurvivorCall}\r\n\x1b[2m    \u2514 DRAG_SURV_RESULT_OK\x1b[0m\r\nDRAG_TAIL_BELOW\r\n`),
+    });
+    await page.waitForFunction(() => (document.querySelector(".xterm-rows")?.textContent || "").includes("DRAG_TAIL_BELOW"));
+    await page.locator(".persea-unified-reader__live").click();
+    await eventually(async () => {
+      const info = await page.evaluate(() => {
+        const reader = document.querySelector(".persea-unified-reader");
+        const compactBtn = document.querySelector(".persea-unified-reader__compact");
+        return {
+          compactAttr: reader?.dataset.compact,
+          pressed: compactBtn?.getAttribute("aria-pressed"),
+          chips: [...document.querySelectorAll(".persea-unified-reader__fold-chip")].map((el) => el.textContent),
+          text: reader?.textContent || "",
+        };
+      });
+      assert.ok(info.text.includes("DRAG_SURV_RESULT_OK"), `survivor result visible before drag eviction: ${JSON.stringify({ compactAttr: info.compactAttr, pressed: info.pressed, chips: info.chips })}`);
+      assert.ok(!info.text.includes("DRAG_SURV_HIDDEN_2"), `survivor call folded before drag eviction: ${JSON.stringify({ compactAttr: info.compactAttr, pressed: info.pressed, chips: info.chips })}`);
+    });
+
+    // Start an active selection drag (keep mouse button held down during eviction!).
+    const dragStart = await pointOnReaderRow(page, "DRAG_ANCHOR_ABOVE", false);
+    const dragMid = await pointOnReaderRow(page, "DRAG_SURV_RESULT_OK", true);
+    await page.mouse.move(dragStart.x, dragStart.y);
+    await page.mouse.down();
+    await page.mouse.move(dragMid.x, dragMid.y, { steps: 4 });
+    try {
+      // Push 12 new lines to trigger genuine scrollback ring eviction mid-drag!
+      const evictBurst = Array.from({ length: 12 }, (_, i) => `EVICT_MID_DRAG_${i}`).join("\r\n");
+      await control({ writeLive: utf8ToLatin1(`${evictBurst}\r\n`) });
+      await page.waitForFunction(() => (document.querySelector(".xterm-rows")?.textContent || "").includes("EVICT_MID_DRAG_11"));
+      await delay(120);
+
+      const midDragState = await page.evaluate(() => ({
+        text: document.querySelector(".persea-unified-reader")?.textContent || "",
+        chips: [...document.querySelectorAll(".persea-unified-reader__fold-chip")].map((el) => el.textContent),
+      }));
+      assert.ok(
+        midDragState.text.includes("DRAG_SURV_RESULT_OK"),
+        "scrollback eviction during drag must NEVER hide real output after a fold",
+      );
+      assert.ok(
+        !midDragState.text.includes("DRAG_SURV_HIDDEN_1") && !midDragState.text.includes("DRAG_SURV_HIDDEN_2"),
+        "scrollback eviction during drag must NEVER expose collapsed call arguments",
+      );
+      assert.ok(
+        midDragState.chips.includes("+4 rows"),
+        `collapsed fold chip must stay aligned across drag eviction, got ${JSON.stringify(midDragState.chips)}`,
+      );
+    } finally {
+      await page.mouse.up();
+    }
 
     // 10. Zero extra WebSockets, zero RESIZE_REQUEST/refits, zero console/page/CSP errors!
     const snapAfter = await snapshot();

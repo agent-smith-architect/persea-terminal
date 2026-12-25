@@ -1,7 +1,7 @@
 import type { IBuffer, IBufferCell, IBufferLine } from "@xterm/xterm";
 
 /** Maximum total rows spanned by a single foldable call candidate (`headerRow..closingRow` inclusive). */
-export const MAX_CALL_FOLD_ROWS = 64;
+export const MAX_CALL_FOLD_ROWS = 256;
 /** Maximum reconstructed UTF-8 JSON argument payload bytes per foldable call candidate. */
 export const MAX_CALL_FOLD_BYTES = 32 * 1024;
 
@@ -567,6 +567,41 @@ export function buildFoldProjection(
   });
 }
 
+/**
+ * Rebases an existing fold projection across `evictedDelta` evicted scrollback
+ * rows (dropping folds whose header scrolled off the top or whose range falls
+ * outside `[0, sourceCount)`) without scanning for new folds. Used to keep a
+ * drag-frozen projection aligned with live buffer indices across ring eviction.
+ */
+export function rebaseFoldProjection(
+  proj: FoldProjection,
+  evictedDelta: number,
+  sourceCount: number,
+  revision: number,
+): FoldProjection {
+  const total = Math.max(0, sourceCount);
+  const shifted: CallFold[] = [];
+  for (let i = 0; i < proj.folds.length; i += 1) {
+    const f = proj.folds[i]!;
+    const headerRow = f.headerRow - evictedDelta;
+    const invocationRow = f.invocationRow - evictedDelta;
+    const closingRow = f.closingRow - evictedDelta;
+    if (headerRow < 0 || invocationRow < 0 || closingRow >= total) continue;
+    shifted.push(evictedDelta === 0
+      ? f
+      : Object.freeze({
+          id: f.id,
+          headerRow,
+          invocationRow,
+          closingRow,
+          hiddenCount: f.hiddenCount,
+          invocationEndCol: f.invocationEndCol,
+          expanded: f.expanded,
+        }));
+  }
+  return buildFoldProjection(total, shifted, revision);
+}
+
 function foldsEqual(a: readonly CallFold[], b: readonly CallFold[]): boolean {
   if (a.length !== b.length) return false;
   for (let i = 0; i < a.length; i += 1) {
@@ -588,8 +623,8 @@ function foldsEqual(a: readonly CallFold[], b: readonly CallFold[]): boolean {
 
 /**
  * Stateful incremental fold tracker owned by an active Compact Reader Split pane.
- * Scans history once, then rescans only the live tail (with a 64-row lookback
- * across `mutableFrom` and any newly arrived burst lines), preserves per-call
+ * Scans history once, then rescans only the live tail (with a `MAX_CALL_FOLD_ROWS`-row
+ * lookback across `mutableFrom` and any newly arrived burst lines), preserves per-call
  * expansion across scrollback eviction via `evictionOffset + headerRow`, and
  * discards stale expansion IDs on column reflow, reset, or eviction overflow.
  */
@@ -654,6 +689,11 @@ export class CallFoldTracker {
     this.reset();
   }
 
+  rebaseFrozen(proj: FoldProjection, evictedDelta: number, sourceCount: number): FoldProjection {
+    this.revision += 1;
+    return rebaseFoldProjection(proj, evictedDelta, sourceCount, this.revision);
+  }
+
   sync(
     buffer: IBuffer,
     cols: number,
@@ -664,7 +704,10 @@ export class CallFoldTracker {
     const clampedMutable = Math.max(0, Math.min(total, mutableFrom));
 
     if (total === 0 || cols <= 0) {
-      const changed = this.lastSourceCount !== 0 || this.folds.length !== 0 || !this.cachedProjection;
+      const changed = this.lastSourceCount !== 0
+        || this.folds.length !== 0
+        || evictionOffset !== this.lastEvictionOffset
+        || !this.cachedProjection;
       this.folds = Object.freeze([]);
       this.lastCols = cols;
       this.lastEvictionOffset = evictionOffset;
@@ -765,6 +808,7 @@ export class CallFoldTracker {
 
     const changed = !this.cachedProjection
       || total !== this.lastSourceCount
+      || evictionOffset !== this.lastEvictionOffset
       || !foldsEqual(this.folds, nextFolds);
 
     this.folds = nextFolds;

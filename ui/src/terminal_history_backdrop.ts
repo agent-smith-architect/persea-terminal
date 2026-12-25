@@ -422,129 +422,87 @@ export class TerminalHistoryBackdrop {
     const typography: CellTypography = { fontFamily: params.fontFamily, fontSizePx: params.fontSizePx, cellWidthPx: cellWidth };
     const toAppend = document.createDocumentFragment();
 
+    let visibleAbsIds: Set<number> | undefined;
     if (proj) {
-      const visibleAbsIds = new Set<number>();
-      for (let visRow = first; visRow < end; visRow += 1) {
-        visibleAbsIds.add(params.evictionOffset + proj.sourceRow(visRow));
+      visibleAbsIds = new Set<number>();
+      for (let row = first; row < end; row += 1) {
+        visibleAbsIds.add(params.evictionOffset + proj.sourceRow(row));
       }
-      for (const [absId, entry] of this.rendered) {
-        if (!visibleAbsIds.has(absId)) {
-          entry.element.remove();
-          entry.element.replaceChildren();
-          delete entry.element.dataset.sourceRow;
-          delete entry.element.dataset.foldCollapsed;
-          if (this.pool.length < MAX_POOLED_ROWS) this.pool.push(entry.element);
-          this.rendered.delete(absId);
+    }
+    const minAbs = params.evictionOffset + first;
+    const maxAbs = params.evictionOffset + end;
+
+    for (const [absId, entry] of this.rendered) {
+      if (visibleAbsIds ? !visibleAbsIds.has(absId) : (absId < minAbs || absId >= maxAbs)) {
+        entry.element.remove();
+        entry.element.replaceChildren();
+        delete entry.element.dataset.sourceRow;
+        delete entry.element.dataset.foldCollapsed;
+        if (this.pool.length < MAX_POOLED_ROWS) this.pool.push(entry.element);
+        this.rendered.delete(absId);
+      }
+    }
+
+    for (let row = first; row < end; row += 1) {
+      const srcRow = proj ? proj.sourceRow(row) : row;
+      const absId = params.evictionOffset + srcRow;
+      const foldHere = proj ? proj.foldAt(row) : undefined;
+      const isCollapsedInvocation = foldHere !== undefined && !foldHere.expanded;
+      const existing = this.rendered.get(absId);
+      if (existing) {
+        if (existing.bufferRow !== row || heightChanged) {
+          existing.bufferRow = row;
+          existing.element.dataset.row = String(row);
+          existing.element.style.transform = `translateY(${row * cellHeight}px)`;
+          existing.element.style.height = `${cellHeight}px`;
+          existing.element.style.lineHeight = `${cellHeight}px`;
         }
-      }
-      for (let visRow = first; visRow < end; visRow += 1) {
-        const srcRow = proj.sourceRow(visRow);
-        const absId = params.evictionOffset + srcRow;
-        const foldHere = proj.foldAt(visRow);
-        const isCollapsedInvocation = foldHere !== undefined && !foldHere.expanded;
-        const existing = this.rendered.get(absId);
-        if (existing) {
-          if (existing.bufferRow !== visRow || heightChanged) {
-            existing.bufferRow = visRow;
-            existing.element.dataset.row = String(visRow);
-            existing.element.style.transform = `translateY(${visRow * cellHeight}px)`;
-            existing.element.style.height = `${cellHeight}px`;
-            existing.element.style.lineHeight = `${cellHeight}px`;
-          }
-          if (existing.element.dataset.sourceRow !== String(srcRow)) {
-            existing.element.dataset.sourceRow = String(srcRow);
+        if (proj) {
+          const srcAttr = String(srcRow);
+          if (existing.element.dataset.sourceRow !== srcAttr) {
+            existing.element.dataset.sourceRow = srcAttr;
           }
           if (isCollapsedInvocation) {
             existing.element.dataset.foldCollapsed = "true";
           } else if (existing.element.dataset.foldCollapsed !== undefined) {
             delete existing.element.dataset.foldCollapsed;
           }
-          const crossedIntoHistory = absId >= this.lastMutableFromAbs && absId < nextMutableFromAbs;
-          const inLiveRegion = srcRow >= mutableFrom;
-          if (!pauseMutable && (crossedIntoHistory || inLiveRegion)) {
-            const runs = extractBufferLineRuns(params.buffer.getLine(srcRow), cols, params.theme, params.drawBoldBright);
-            const nextKey = runsContentKey(runs);
-            if (existing.contentKey !== nextKey) {
-              renderRunsIntoRow(existing.element, runs, params.foreground || DEFAULT_FG, typography, "persea-unified-history__cell");
-              existing.contentKey = nextKey;
-            }
-            if (crossedIntoHistory && !inLiveRegion) {
-              existing.contentKey = undefined;
-            }
-          }
-          continue;
         }
-        const element = this.pool.pop() ?? document.createElement("div");
-        element.className = "persea-unified-history__row";
-        element.dataset.row = String(visRow);
+        const crossedIntoHistory = absId >= this.lastMutableFromAbs && absId < nextMutableFromAbs;
+        const inLiveRegion = srcRow >= mutableFrom;
+        if (!pauseMutable && (crossedIntoHistory || inLiveRegion)) {
+          const runs = extractBufferLineRuns(params.buffer.getLine(srcRow), cols, params.theme, params.drawBoldBright);
+          const nextKey = runsContentKey(runs);
+          if (existing.contentKey !== nextKey) {
+            renderRunsIntoRow(existing.element, runs, params.foreground || DEFAULT_FG, typography, "persea-unified-history__cell");
+            existing.contentKey = nextKey;
+          }
+          if (crossedIntoHistory && !inLiveRegion) {
+            // Now permanently immutable scrollback; drop mutable comparison key.
+            existing.contentKey = undefined;
+          }
+        }
+        continue;
+      }
+      const element = this.pool.pop() ?? document.createElement("div");
+      element.className = "persea-unified-history__row";
+      element.dataset.row = String(row);
+      if (proj) {
         element.dataset.sourceRow = String(srcRow);
         if (isCollapsedInvocation) element.dataset.foldCollapsed = "true";
         else delete element.dataset.foldCollapsed;
-        element.style.transform = `translateY(${visRow * cellHeight}px)`;
-        element.style.height = `${cellHeight}px`;
-        element.style.lineHeight = `${cellHeight}px`;
-        const runs = extractBufferLineRuns(params.buffer.getLine(srcRow), cols, params.theme, params.drawBoldBright);
-        renderRunsIntoRow(element, runs, params.foreground || DEFAULT_FG, typography, "persea-unified-history__cell");
-        const contentKey = srcRow >= mutableFrom ? runsContentKey(runs) : undefined;
-        this.rendered.set(absId, { element, bufferRow: visRow, ...(contentKey !== undefined ? { contentKey } : {}) });
-        toAppend.append(element);
-      }
-    } else {
-      const minAbs = params.evictionOffset + first;
-      const maxAbs = params.evictionOffset + end;
-
-      for (const [absId, entry] of this.rendered) {
-        if (absId < minAbs || absId >= maxAbs) {
-          entry.element.remove();
-          entry.element.replaceChildren();
-          delete entry.element.dataset.sourceRow;
-          delete entry.element.dataset.foldCollapsed;
-          if (this.pool.length < MAX_POOLED_ROWS) this.pool.push(entry.element);
-          this.rendered.delete(absId);
-        }
-      }
-
-      for (let row = first; row < end; row += 1) {
-        const absId = params.evictionOffset + row;
-        const existing = this.rendered.get(absId);
-        if (existing) {
-          if (existing.bufferRow !== row || heightChanged) {
-            existing.bufferRow = row;
-            existing.element.dataset.row = String(row);
-            existing.element.style.transform = `translateY(${row * cellHeight}px)`;
-            existing.element.style.height = `${cellHeight}px`;
-            existing.element.style.lineHeight = `${cellHeight}px`;
-          }
-          const crossedIntoHistory = absId >= this.lastMutableFromAbs && absId < nextMutableFromAbs;
-          const inLiveRegion = row >= mutableFrom;
-          if (!pauseMutable && (crossedIntoHistory || inLiveRegion)) {
-            const runs = extractBufferLineRuns(params.buffer.getLine(row), cols, params.theme, params.drawBoldBright);
-            const nextKey = runsContentKey(runs);
-            if (existing.contentKey !== nextKey) {
-              renderRunsIntoRow(existing.element, runs, params.foreground || DEFAULT_FG, typography, "persea-unified-history__cell");
-              existing.contentKey = nextKey;
-            }
-            if (crossedIntoHistory && !inLiveRegion) {
-              // Now permanently immutable scrollback; drop mutable comparison key.
-              existing.contentKey = undefined;
-            }
-          }
-          continue;
-        }
-        const element = this.pool.pop() ?? document.createElement("div");
-        element.className = "persea-unified-history__row";
-        element.dataset.row = String(row);
+      } else {
         delete element.dataset.sourceRow;
         delete element.dataset.foldCollapsed;
-        element.style.transform = `translateY(${row * cellHeight}px)`;
-        element.style.height = `${cellHeight}px`;
-        element.style.lineHeight = `${cellHeight}px`;
-        const runs = extractBufferLineRuns(params.buffer.getLine(row), cols, params.theme, params.drawBoldBright);
-        renderRunsIntoRow(element, runs, params.foreground || DEFAULT_FG, typography, "persea-unified-history__cell");
-        const contentKey = row >= mutableFrom ? runsContentKey(runs) : undefined;
-        this.rendered.set(absId, { element, bufferRow: row, ...(contentKey !== undefined ? { contentKey } : {}) });
-        toAppend.append(element);
       }
+      element.style.transform = `translateY(${row * cellHeight}px)`;
+      element.style.height = `${cellHeight}px`;
+      element.style.lineHeight = `${cellHeight}px`;
+      const runs = extractBufferLineRuns(params.buffer.getLine(srcRow), cols, params.theme, params.drawBoldBright);
+      renderRunsIntoRow(element, runs, params.foreground || DEFAULT_FG, typography, "persea-unified-history__cell");
+      const contentKey = srcRow >= mutableFrom ? runsContentKey(runs) : undefined;
+      this.rendered.set(absId, { element, bufferRow: row, ...(contentKey !== undefined ? { contentKey } : {}) });
+      toAppend.append(element);
     }
     if (toAppend.childNodes.length > 0) this.rowsLayer.append(toAppend);
     if (!pauseMutable) {

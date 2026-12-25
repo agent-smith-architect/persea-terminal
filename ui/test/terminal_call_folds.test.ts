@@ -4,6 +4,7 @@ import {
   MAX_CALL_FOLD_BYTES,
   MAX_CALL_FOLD_ROWS,
   buildFoldProjection,
+  rebaseFoldProjection,
   scanCallFolds,
   type FoldProjection,
 } from "../src/terminal_call_folds";
@@ -569,33 +570,82 @@ async function testNegativeFailOpenCases(): Promise<void> {
     term.dispose();
   }
 
-  // Exact 64-row boundary vs 65-row oversized candidate
-  const term64 = makeTerm(100, 80);
-  // 64 total rows = header (1) + invocation (1) + 62 continuation rows
-  const chunks64 = ['{"code":"start', ...Array.from({ length: 61 }, (_, i) => `line${i}`), 'end"}'];
-  await writeTerm(term64, codexHardWrappedCall({ argChunks: chunks64 }) + "\r\n");
-  const folds64 = scanCallFolds(term64.buffer.normal, term64.cols);
-  assertEqual(folds64.length, 1, `exactly ${MAX_CALL_FOLD_ROWS} rows must fold`);
-  assertEqual(folds64[0]!.closingRow - folds64[0]!.headerRow + 1, MAX_CALL_FOLD_ROWS, "exact 64-row span");
-  term64.dispose();
+  // Exact MAX_CALL_FOLD_ROWS (256) boundary vs 257-row oversized candidate
+  assertEqual(MAX_CALL_FOLD_ROWS, 256, "MAX_CALL_FOLD_ROWS must be 256");
+  const term256 = makeTerm(100, 80, 400);
+  // 256 total rows = header (1) + invocation (1) + 254 continuation rows
+  const chunks256 = ['{"code":"start', ...Array.from({ length: MAX_CALL_FOLD_ROWS - 3 }, (_, i) => `line${i}`), 'end"}'];
+  await writeTerm(term256, codexHardWrappedCall({ argChunks: chunks256 }) + "\r\n");
+  const folds256 = scanCallFolds(term256.buffer.normal, term256.cols);
+  assertEqual(folds256.length, 1, `exactly ${MAX_CALL_FOLD_ROWS} rows must fold`);
+  assertEqual(folds256[0]!.closingRow - folds256[0]!.headerRow + 1, MAX_CALL_FOLD_ROWS, "exact 256-row span");
+  term256.dispose();
 
-  const term65 = makeTerm(100, 80);
-  const chunks65 = ['{"code":"start', ...Array.from({ length: 62 }, (_, i) => `line${i}`), 'end"}'];
-  await writeTerm(term65, codexHardWrappedCall({ argChunks: chunks65 }) + "\r\n");
-  const folds65 = scanCallFolds(term65.buffer.normal, term65.cols);
-  assertEqual(folds65.length, 0, `oversized (${MAX_CALL_FOLD_ROWS + 1} rows) must fail open`);
-  term65.dispose();
+  const term257 = makeTerm(100, 80, 400);
+  const chunks257 = ['{"code":"start', ...Array.from({ length: MAX_CALL_FOLD_ROWS - 2 }, (_, i) => `line${i}`), 'end"}'];
+  await writeTerm(term257, codexHardWrappedCall({ argChunks: chunks257 }) + "\r\n");
+  const folds257 = scanCallFolds(term257.buffer.normal, term257.cols);
+  assertEqual(folds257.length, 0, `oversized (${MAX_CALL_FOLD_ROWS + 1} rows) must fail open`);
+  term257.dispose();
 
-  // Oversized (> 32 KiB) payload within <= 64 rows (wide cols = 800)
+  // Oversized (> 32 KiB) payload within <= 256 rows (wide cols = 800)
   const term32k = makeTerm(800, 80);
   const bigChunk = "x".repeat(750);
-  // 45 rows * 750 bytes = 33,750 bytes > 32,768 bytes, still <= 64 rows!
+  // 45 rows * 750 bytes = 33,750 bytes > 32,768 bytes, still <= 256 rows!
   const chunksBig = ['{"code":"', ...Array.from({ length: 45 }, () => bigChunk), '"}'];
   assert(chunksBig.join("").length > MAX_CALL_FOLD_BYTES, "test payload must exceed 32 KiB");
   await writeTerm(term32k, codexHardWrappedCall({ argChunks: chunksBig }) + "\r\n");
   const foldsBig = scanCallFolds(term32k.buffer.normal, term32k.cols);
   assertEqual(foldsBig.length, 0, `oversized (> ${MAX_CALL_FOLD_BYTES} bytes) must fail open`);
   term32k.dispose();
+}
+
+async function testNarrowColumnLongCallFolding(): Promise<void> {
+  // Narrow phone width (~45 cols) with a ~4 KiB call spanning >64 and <=256 rows.
+  const term = makeTerm(45, 24, 500);
+  const codeBody = Array.from({ length: 160 }, (_, i) => `row_${String(i).padStart(3, "0")}=compute_val(${i});`).join("\\n");
+  const payload = `{"language":"python","code":"${codeBody}"}`;
+  assert(payload.length < MAX_CALL_FOLD_BYTES, "narrow-column payload must stay under 32 KiB");
+  const raw = [
+    "NARROW_BEFORE",
+    GREEN_32_HEADER,
+    `\x1b[2m  \u2514 \x1b[0m\x1b[36mcontext-mode.ctx_execute\x1b[0m(\x1b[2m${payload}\x1b[0m)`,
+    "\x1b[2m    \u2514 NARROW_RESULT_OK\x1b[0m",
+    "NARROW_AFTER",
+  ].join("\r\n");
+  await writeTerm(term, raw + "\r\n");
+
+  const folds = scanCallFolds(term.buffer.normal, term.cols);
+  assertEqual(folds.length, 1, "narrow 45-col call > 64 rows (<= 256 rows, <= 32 KiB) must fold");
+  const span = folds[0]!.closingRow - folds[0]!.headerRow + 1;
+  assert(span > 64 && span <= MAX_CALL_FOLD_ROWS, `expected 64 < span <= ${MAX_CALL_FOLD_ROWS}, got ${span}`);
+  assert(folds[0]!.hiddenCount > 64, `expected hiddenCount > 64, got ${folds[0]!.hiddenCount}`);
+
+  const proj = buildFoldProjection(term.buffer.normal.length, folds, 1);
+  assertProjectionBijection(proj, "narrow-45-col");
+  const shown = visibleLines(term, proj);
+  assert(shown.includes("NARROW_BEFORE"), "line before narrow call visible");
+  assert(shown.includes("    \u2514 NARROW_RESULT_OK"), "result after narrow call visible");
+  assert(shown.includes("NARROW_AFTER"), "line after narrow call visible");
+  assert(!shown.some((l) => l.includes("row_040=compute_val")), "interior row of narrow call hidden");
+
+  // Incremental tracker must also detect a >64-row narrow call finishing across baseY.
+  const streamTerm = makeTerm(45, 20, 500);
+  const tracker = new CallFoldTracker();
+  const partialBody = Array.from({ length: 150 }, (_, i) => `seg_${String(i).padStart(3, "0")}=step(${i});`).join("\\n");
+  await writeTerm(
+    streamTerm,
+    `TOP_LINE\r\n${GREEN_32_HEADER}\r\n\x1b[2m  \u2514 \x1b[0mcontext-mode.ctx_execute(\x1b[2m{"code":"${partialBody}\x1b[0m`,
+  );
+  const pBefore = tracker.sync(streamTerm.buffer.normal, streamTerm.cols, 0, streamTerm.buffer.normal.baseY);
+  assertEqual(pBefore.folds.length, 0, "unclosed narrow >64-row call stays unfolded");
+  await writeTerm(streamTerm, '\x1b[2m_done"}\x1b[0m)\r\n\x1b[2m    \u2514 STREAM_OK\x1b[0m\r\n');
+  const pAfter = tracker.sync(streamTerm.buffer.normal, streamTerm.cols, 0, streamTerm.buffer.normal.baseY);
+  assertEqual(pAfter.folds.length, 1, "completed narrow >64-row call spanning baseY must fold incrementally");
+  assert(pAfter.folds[0]!.hiddenCount > 64, "completed narrow call hiddenCount > 64");
+  assertProjectionBijection(pAfter, "narrow-45-col-incremental");
+  streamTerm.dispose();
+  term.dispose();
 }
 
 async function testEvictionOffsetStabilityAndHeaderEviction(): Promise<void> {
@@ -671,7 +721,7 @@ async function testEvictionOffsetStabilityAndHeaderEviction(): Promise<void> {
 }
 
 async function testIncrementalInPlaceRedrawAndBaseYStraddle(): Promise<void> {
-  const term = makeTerm(100, 12, 200);
+  const term = makeTerm(100, 12, 600);
   const tracker = new CallFoldTracker();
 
   // Fill scrollback with 30 lines + a finished history call, then push a streaming unclosed call
@@ -705,14 +755,122 @@ async function testIncrementalInPlaceRedrawAndBaseYStraddle(): Promise<void> {
   const p3 = tracker.sync(term.buffer.normal, term.cols, 0, term.buffer.normal.baseY);
   assertEqual(p3.revision, p2.revision, "unchanged rescan keeps identical revision");
 
-  // Large burst (> 64 lines arriving between two syncs) must still scan every new call in the burst!
+  // Large burst (> MAX_CALL_FOLD_ROWS lines arriving between two syncs) must still scan every new call in the burst!
   const burstCall = codexHardWrappedCall({ argChunks: ['{"code":"burstA', 'burstB', 'burstC"}'] });
-  const postBurst = Array.from({ length: 90 }, (_, i) => `post-${i}`).join("\r\n");
+  const postBurst = Array.from({ length: MAX_CALL_FOLD_ROWS + 30 }, (_, i) => `post-${i}`).join("\r\n");
   await writeTerm(term, `\r\n${burstCall}\r\n${postBurst}\r\n`);
   const p4 = tracker.sync(term.buffer.normal, term.cols, 0, term.buffer.normal.baseY);
-  assertEqual(p4.folds.length, 3, "burst > 64 lines must not skip folds in the newly arrived gap");
+  assertEqual(p4.folds.length, 3, "burst > MAX_CALL_FOLD_ROWS lines must not skip folds in the newly arrived gap");
   assertProjectionBijection(p4, "incremental-burst");
   term.dispose();
+}
+
+async function testFrozenRebaseAndEvictionCacheInvalidation(): Promise<void> {
+  // 1) Frozen fold projection rebased across scrollback eviction during an active drag
+  const term = makeTerm(100, 10, 20); // capacity = 30 rows
+  const call1 = codexHardWrappedCall({ argChunks: ['{"code":"C1_A', 'C1_HIDDEN_1', 'C1_HIDDEN_2"}'] }); // 4 rows
+  const call2 = codexHardWrappedCall({ argChunks: ['{"code":"C2_A', 'C2_EXP_1', 'C2_EXP_2"}'] }); // 4 rows
+  const call3 = codexHardWrappedCall({ argChunks: ['{"code":"C3_A', 'C3_HIDDEN_1', 'C3_HIDDEN_2"}'] }); // 4 rows
+  await writeTerm(
+    term,
+    `LEAD_0\r\nLEAD_1\r\n${call1}\r\nRES_1\r\n${call2}\r\nRES_2\r\n${call3}\r\nRES_3\r\n`,
+  );
+
+  const tracker = new CallFoldTracker();
+  let evictionOffset = 0;
+  let prevLen = term.buffer.normal.length;
+  const pushLines = async (count: number): Promise<number> => {
+    const beforeEvict = evictionOffset;
+    const text = Array.from({ length: count }, (_, i) => `evict-${evictionOffset}-${i}`).join("\r\n") + "\r\n";
+    const marker = term.registerMarker(-term.buffer.normal.cursorY);
+    const beforeLine = marker.line;
+    await writeTerm(term, text);
+    const afterLen = term.buffer.normal.length;
+    if (afterLen === prevLen && marker.line >= 0) {
+      evictionOffset += Math.max(0, beforeLine - marker.line);
+    } else if (afterLen === prevLen && marker.line < 0) {
+      evictionOffset += count;
+    } else {
+      evictionOffset += Math.max(0, count - (afterLen - prevLen));
+    }
+    prevLen = afterLen;
+    marker.dispose();
+    return evictionOffset - beforeEvict;
+  };
+
+  // Fill to exact capacity so eviction starts on the next push.
+  const padToFull = 30 - term.buffer.normal.length;
+  if (padToFull > 0) await pushLines(padToFull);
+  assertEqual(evictionOffset, 0, "no eviction yet at exact capacity");
+
+  let frozen = tracker.sync(term.buffer.normal, term.cols, evictionOffset, term.buffer.normal.baseY);
+  assertEqual(frozen.folds.length, 3, "3 folds before drag");
+  const id2 = frozen.folds[1]!.id;
+  const id3 = frozen.folds[2]!.id;
+  tracker.toggleExpanded(id2);
+  frozen = tracker.sync(term.buffer.normal, term.cols, evictionOffset, term.buffer.normal.baseY);
+  assertEqual(frozen.folds[1]!.expanded, true, "call2 expanded before drag");
+  assertEqual(frozen.folds[2]!.expanded, false, "call3 collapsed before drag");
+
+  // Evict 2 lines ("LEAD_0", "LEAD_1") while drag is active: all 3 calls remain in buffer!
+  const delta1 = await pushLines(2);
+  assertEqual(delta1, 2, "evicted 2 lead lines during drag");
+  const rebased1 = tracker.rebaseFrozen(frozen, delta1, term.buffer.normal.length);
+  assert(rebased1.revision > frozen.revision, "rebaseFrozen bumps revision");
+  assertEqual(rebased1.folds.length, 3, "all 3 folds survive 2-line eviction");
+  assertEqual(rebased1.folds[0]!.headerRow, 0, "call1 shifted to row 0");
+  assertEqual(rebased1.folds[1]!.id, id2, "call2 id preserved");
+  assertEqual(rebased1.folds[1]!.expanded, true, "call2 expanded preserved");
+  assertEqual(rebased1.folds[2]!.id, id3, "call3 id preserved");
+  assertEqual(rebased1.folds[2]!.expanded, false, "call3 collapsed preserved");
+  assertProjectionBijection(rebased1, "frozen-rebase-all-survive");
+  const shown1 = visibleLines(term, rebased1);
+  assert(shown1.includes("RES_1") && shown1.includes("RES_2") && shown1.includes("RES_3"), "real output lines remain visible after drag eviction");
+  assert(shown1.some((l) => l.includes("C2_EXP_1")), "expanded call2 args stay visible");
+  assert(!shown1.some((l) => l.includes("C1_HIDDEN_1")), "call1 hidden args stay folded");
+  assert(!shown1.some((l) => l.includes("C3_HIDDEN_1")), "call3 hidden args stay folded");
+
+  // Evict 3 more lines so call1's header scrolls off the top while drag continues!
+  const delta2 = await pushLines(3);
+  assertEqual(delta2, 3, "evicted 3 more lines during drag");
+  const rebased2 = tracker.rebaseFrozen(rebased1, delta2, term.buffer.normal.length);
+  assert(rebased2.revision > rebased1.revision, "second rebaseFrozen bumps revision");
+  assertEqual(rebased2.folds.length, 2, "call1 dropped when header scrolled off top");
+  assertEqual(rebased2.folds[0]!.id, id2, "call2 is now first fold");
+  assertEqual(rebased2.folds[0]!.expanded, true, "call2 stays expanded");
+  assertEqual(rebased2.folds[1]!.id, id3, "call3 is second fold");
+  assertEqual(rebased2.folds[1]!.expanded, false, "call3 stays collapsed");
+  assertProjectionBijection(rebased2, "frozen-rebase-header-evicted");
+  const shown2 = visibleLines(term, rebased2);
+  assert(shown2.includes("RES_2") && shown2.includes("RES_3"), "real output still visible after call1 evicted");
+  assert(!shown2.some((l) => l.includes("C3_HIDDEN_1") || l.includes("C3_HIDDEN_2")), "call3 hidden args never leak during drag eviction");
+
+  // Direct pure helper check: out-of-range closingRow is also dropped safely
+  const truncated = rebaseFoldProjection(rebased2, 0, rebased2.folds[1]!.closingRow, 999);
+  assertEqual(truncated.folds.length, 1, "rebaseFoldProjection drops folds extending past sourceCount");
+
+  // Drag ends: tracker.sync catches up from pre-drag lastEvictionOffset with monotonic revision!
+  const postDrag = tracker.sync(term.buffer.normal, term.cols, evictionOffset, term.buffer.normal.baseY);
+  assert(postDrag.revision > rebased2.revision, "post-drag sync revision must stay strictly monotonic");
+  assertEqual(postDrag.folds.length, 2, "post-drag sync matches surviving 2 folds");
+  assertEqual(postDrag.folds[0]!.id, id2, "post-drag call2 id preserved");
+  assertEqual(postDrag.folds[0]!.expanded, true, "post-drag call2 expansion preserved");
+  assertProjectionBijection(postDrag, "post-drag-sync");
+  term.dispose();
+
+  // 2) Cache invalidation on evictionOffset change even when folds are empty and buffer.length is unchanged
+  const emptyTerm = makeTerm(80, 6, 4); // capacity 10
+  const emptyTracker = new CallFoldTracker();
+  await writeTerm(emptyTerm, Array.from({ length: 10 }, (_, i) => `plain-${i}`).join("\r\n") + "\r\n");
+  const lenAtCap = emptyTerm.buffer.normal.length;
+  const p0 = emptyTracker.sync(emptyTerm.buffer.normal, emptyTerm.cols, 0, emptyTerm.buffer.normal.baseY);
+  const pSame = emptyTracker.sync(emptyTerm.buffer.normal, emptyTerm.cols, 0, emptyTerm.buffer.normal.baseY);
+  assertEqual(pSame, p0, "identical evictionOffset & content reuses cached projection");
+  await writeTerm(emptyTerm, "plain-evict-1\r\nplain-evict-2\r\n");
+  assertEqual(emptyTerm.buffer.normal.length, lenAtCap, "buffer length stays constant at ring cap");
+  const pEvicted = emptyTracker.sync(emptyTerm.buffer.normal, emptyTerm.cols, 2, emptyTerm.buffer.normal.baseY);
+  assert(pEvicted !== p0 && pEvicted.revision > p0.revision, "evictionOffset change must invalidate cached projection even with 0 folds");
+  emptyTerm.dispose();
 }
 
 async function testNestedJsonAndDimWhitespace(): Promise<void> {
@@ -751,8 +909,10 @@ async function main(): Promise<void> {
   await testWideUnicodeAndCombiningMarks();
   await testColumnReflowSequence();
   await testNegativeFailOpenCases();
+  await testNarrowColumnLongCallFolding();
   await testEvictionOffsetStabilityAndHeaderEviction();
   await testIncrementalInPlaceRedrawAndBaseYStraddle();
+  await testFrozenRebaseAndEvictionCacheInvalidation();
   console.log("TERMINAL_CALL_FOLDS_UNIT_PASS");
 }
 

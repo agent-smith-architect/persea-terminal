@@ -17,6 +17,8 @@ export type ReaderSplitSyncState = Readonly<{
   padXPx?: number;
   fontFamily: string;
   fontSizePx: number;
+  /** True when the terminal is using an explicit manual/configured pixel font size rather than auto-fit. */
+  explicitFontSize?: boolean;
   letterSpacing: string;
   background: string;
   foreground: string;
@@ -122,7 +124,9 @@ export class TerminalReaderSplit {
 
   private openState = false;
   private compactState = false;
+  private inAltScreen = false;
   private orientation: ReaderSplitOrientation = "top";
+  private preCompactOrientation?: ReaderSplitOrientation;
   private sharePercent = DEFAULT_READER_SHARE;
   private followTail = false;
   private lastEvictionOffset = 0;
@@ -367,6 +371,8 @@ export class TerminalReaderSplit {
           })
         : undefined;
       this.openState = true;
+      this.inAltScreen = false;
+      this.preCompactOrientation = undefined;
       const stageWidth = this.options.stage.getBoundingClientRect().width;
       this.orientation = stageWidth >= 900 ? "left" : "top";
       this.panel.hidden = false;
@@ -390,6 +396,7 @@ export class TerminalReaderSplit {
       }
     } else {
       this.openState = false;
+      this.inAltScreen = false;
       this.finishDrag();
       this.clearSelection();
       this.disableCompactState();
@@ -424,9 +431,12 @@ export class TerminalReaderSplit {
       this.compactBtn.setAttribute("aria-pressed", "true");
       let orientationChanged = false;
       if (this.orientation === "left") {
+        this.preCompactOrientation = "left";
         this.orientation = "top";
         this.applyStageAttributes();
         orientationChanged = true;
+      } else {
+        this.preCompactOrientation = undefined;
       }
       if (orientationChanged) this.options.onOrientationChanged?.();
       else this.options.onProjectionChanged?.();
@@ -434,8 +444,16 @@ export class TerminalReaderSplit {
       return true;
     }
     if (!this.compactState) return false;
+    const restoreOrientation = this.preCompactOrientation;
     this.disableCompactState();
-    this.options.onProjectionChanged?.();
+    let orientationChanged = false;
+    if (restoreOrientation && this.orientation !== restoreOrientation) {
+      this.orientation = restoreOrientation;
+      this.applyStageAttributes();
+      orientationChanged = true;
+    }
+    if (orientationChanged) this.options.onOrientationChanged?.();
+    else this.options.onProjectionChanged?.();
     this.syncNow();
     return false;
   }
@@ -446,6 +464,7 @@ export class TerminalReaderSplit {
 
   toggleOrientation(): void {
     if (!this.openState) return;
+    this.preCompactOrientation = undefined;
     this.orientation = this.orientation === "top" ? "left" : "top";
     this.applyStageAttributes();
     this.options.onOrientationChanged?.();
@@ -516,19 +535,30 @@ export class TerminalReaderSplit {
     const normal = terminal.buffer.normal;
     const totalRows = normal.length;
     const inAltScreen = terminal.buffer.active.type === "alternate";
+    const altScreenChanged = this.inAltScreen !== inAltScreen;
+    this.inAltScreen = inAltScreen;
+    const compactActive = this.compactState && !inAltScreen;
     this.titleEl.textContent = inAltScreen ? "Reader · normal buffer" : "Reader";
     this.panel.dataset.altScreen = inAltScreen ? "true" : "false";
     this.compactBtn.disabled = inAltScreen;
     this.compactBtn.title = inAltScreen
-      ? "Compact view is unavailable while a full-screen program is active"
+      ? (this.compactState
+        ? "Compact view is paused while a full-screen program is active"
+        : "Compact view is unavailable while a full-screen program is active")
       : "Collapse verbose tool call arguments in reader";
-
-    if (inAltScreen && this.compactState) {
-      this.disableCompactState();
+    if (this.compactState) {
+      this.panel.dataset.compact = inAltScreen ? "suspended" : "true";
+      this.compactBtn.setAttribute("aria-pressed", "true");
+    } else {
+      delete this.panel.dataset.compact;
+      this.compactBtn.setAttribute("aria-pressed", "false");
+    }
+    if (this.compactState && altScreenChanged) {
       this.options.onProjectionChanged?.();
     }
 
-    if (this.lastCols > 0 && this.lastCols !== terminal.cols) {
+    const colsChanged = this.lastCols > 0 && this.lastCols !== terminal.cols;
+    if (colsChanged) {
       this.clearSelection();
     }
     this.lastCols = terminal.cols;
@@ -556,12 +586,21 @@ export class TerminalReaderSplit {
     const typo = this.resolveEffectiveTypography(state, padX);
     const { cellHeight, cellWidth, fontSizePx, letterSpacing, gridWidthPx } = typo;
 
+    const evictedDelta = evictionOffset - this.lastEvictionOffset;
     let nextProj: FoldProjection | undefined;
-    if (this.compactState) {
+    if (compactActive) {
       if (!this.foldTracker) this.foldTracker = new CallFoldTracker();
-      if (this.drag?.active === true && this.projection && this.projection.sourceCount <= totalRows) {
-        // Freeze fold projection updates during an active selection drag.
-        nextProj = this.projection;
+      if (this.drag?.active === true && this.projection && !colsChanged) {
+        if (evictionOffset === this.lastEvictionOffset && this.projection.sourceCount <= totalRows) {
+          // Freeze fold projection updates during an active selection drag.
+          nextProj = this.projection;
+        } else if (evictedDelta > 0) {
+          // Shift frozen fold row ranges across scrollback eviction so collapsed
+          // ranges never drift onto real output or expose call arguments mid-drag.
+          nextProj = this.foldTracker.rebaseFrozen(this.projection, evictedDelta, totalRows);
+        } else {
+          nextProj = this.foldTracker.sync(normal, terminal.cols, evictionOffset, normal.baseY);
+        }
       } else {
         nextProj = this.foldTracker.sync(normal, terminal.cols, evictionOffset, normal.baseY);
       }
@@ -577,7 +616,6 @@ export class TerminalReaderSplit {
     // cell-height changes (font refits / Compact pre-split font hold), and
     // fold projection transitions, and keep Live-following pinned to the
     // bottom across every height or extent change.
-    const evictedDelta = evictionOffset - this.lastEvictionOffset;
     const cellHeightChanged = prevCellHeight > 0 && Math.abs(cellHeight - prevCellHeight) >= 0.01;
     const projectionChanged = prevProj !== nextProj;
     const maxTop = Math.max(0, this.scroller.scrollHeight - this.scroller.clientHeight);
@@ -672,6 +710,7 @@ export class TerminalReaderSplit {
 
   dispose(): void {
     this.finishDrag();
+    this.inAltScreen = false;
     this.disableCompactState();
     this.lastSyncedProjection = undefined;
     this.preSplitFont = undefined;
@@ -685,8 +724,13 @@ export class TerminalReaderSplit {
     this.options.stage.style.removeProperty("--persea-reader-share");
   }
 
+  private isCompactActive(): boolean {
+    return this.compactState && !this.inAltScreen;
+  }
+
   private disableCompactState(): void {
     this.compactState = false;
+    this.preCompactOrientation = undefined;
     this.foldTracker?.reset();
     this.foldTracker = undefined;
     this.projection = undefined;
@@ -716,7 +760,7 @@ export class TerminalReaderSplit {
     letterSpacing: string;
     gridWidthPx: string;
   }> {
-    const held = this.compactState ? this.preSplitFont : undefined;
+    const held = this.isCompactActive() && !state.explicitFontSize ? this.preSplitFont : undefined;
     if (!held) {
       return {
         fontSizePx: state.fontSizePx,
@@ -789,7 +833,7 @@ export class TerminalReaderSplit {
   }
 
   private toggleFold(foldId: number): void {
-    if (!this.openState || !this.compactState || !this.foldTracker || this.options.isClosed()) return;
+    if (!this.openState || !this.isCompactActive() || !this.foldTracker || this.options.isClosed()) return;
     if (this.drag?.active === true) return;
     if (this.scroller.scrollHeight > this.scroller.clientHeight + 1) {
       this.followTail = false;
@@ -812,7 +856,7 @@ export class TerminalReaderSplit {
     padX: number,
     gridWidthPx: string,
   ): void {
-    if (!this.compactState || !proj || proj.folds.length === 0 || visibleRows <= 0) {
+    if (!this.isCompactActive() || !proj || proj.folds.length === 0 || visibleRows <= 0) {
       this.clearFoldChips();
       this.foldsLayer.hidden = true;
       return;
@@ -1019,7 +1063,7 @@ export class TerminalReaderSplit {
     if (!this.openState || this.options.isClosed()) return undefined;
     const state = this.lastSyncState;
     if (!state || !(this.lastCellHeight > 0) || !(this.lastCellWidth > 0)) return undefined;
-    if (this.compactState && typeof document !== "undefined") {
+    if (this.isCompactActive() && typeof document !== "undefined") {
       const hitEl = document.elementFromPoint(clientX, clientY);
       if (hitEl instanceof Element && hitEl.closest(".persea-unified-reader__fold-chip")) {
         return undefined;
@@ -1136,7 +1180,13 @@ export class TerminalReaderSplit {
     if (event.target instanceof Element && event.target.closest(".persea-unified-reader__fold-chip")) return;
     this.options.syncEviction();
     const state = this.options.getSyncState();
-    if (state) this.lastSyncState = state;
+    if (state) {
+      if (state.evictionOffset !== this.lastEvictionOffset) {
+        this.sync(state);
+      } else {
+        this.lastSyncState = state;
+      }
+    }
     if (!this.lastSyncState) return;
     const cell = this.cellAtClientPoint(event.clientX, event.clientY, !event.shiftKey && event.detail === 2 ? "cell" : "boundary");
     if (!cell) return;
