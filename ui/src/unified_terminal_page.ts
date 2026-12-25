@@ -3438,11 +3438,14 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   }
 
   private handleLateTerminalFontLoad(): void {
-    if (this.closed || this.activeTerminalFont !== "persea-mono") return;
-    // Toggle fontFamily through the fallback stack before restoring Persea Mono
-    // so xterm.js clears its internal WidthCache and remeasures loaded glyphs.
-    this.terminal.options.fontFamily = SYSTEM_MONO_STACK;
-    this.terminal.options.fontFamily = PERSEA_MONO_STACK;
+    if (this.closed) return;
+    // Toggle fontFamily through a distinct stack before restoring the active
+    // stack so xterm.js clears its internal WidthCache and remeasures loaded
+    // primary ("Persea Mono") and lazy fallback ("Persea Mono Math") glyphs
+    // regardless of whether Persea Mono or System monospace is selected.
+    const activeStack = terminalFontStack(this.activeTerminalFont);
+    this.terminal.options.fontFamily = activeStack === "monospace" ? "sans-serif" : "monospace";
+    this.terminal.options.fontFamily = activeStack;
     this.historyBackdrop.invalidate();
     this.readerSplit.invalidate();
     if (!this.presented) {
