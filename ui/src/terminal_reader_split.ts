@@ -129,6 +129,7 @@ export class TerminalReaderSplit {
   private preCompactOrientation?: ReaderSplitOrientation;
   private sharePercent = DEFAULT_READER_SHARE;
   private followTail = false;
+  private lastWrittenScrollTop = -1;
   private lastEvictionOffset = 0;
   private lastBufferLength = 0;
   private lastCellHeight = 0;
@@ -294,6 +295,7 @@ export class TerminalReaderSplit {
 
     const onScroll = () => {
       if (!this.openState) return;
+      this.lastWrittenScrollTop = this.scroller.scrollTop;
       this.followTail = this.isNearBottom();
       this.syncLiveButton();
       this.syncNow();
@@ -389,7 +391,7 @@ export class TerminalReaderSplit {
         const normal = state.terminal.buffer.normal;
         const targetRow = Math.max(0, normal.baseY - Math.min(normal.baseY, Math.floor(state.terminal.rows / 2)));
         const maxTop = Math.max(0, this.scroller.scrollHeight - this.scroller.clientHeight);
-        this.scroller.scrollTop = Math.max(0, Math.min(maxTop, READER_PAD_Y + targetRow * state.cellHeight));
+        this.writeScrollTop(Math.max(0, Math.min(maxTop, READER_PAD_Y + targetRow * state.cellHeight)));
         this.followTail = this.isNearBottom();
         this.syncLiveButton();
         this.sync(state);
@@ -397,6 +399,7 @@ export class TerminalReaderSplit {
     } else {
       this.openState = false;
       this.inAltScreen = false;
+      this.lastWrittenScrollTop = -1;
       this.finishDrag();
       this.clearSelection();
       this.disableCompactState();
@@ -475,7 +478,7 @@ export class TerminalReaderSplit {
     if (!this.openState) return;
     this.followTail = true;
     const maxTop = Math.max(0, this.scroller.scrollHeight - this.scroller.clientHeight);
-    this.scroller.scrollTop = maxTop;
+    this.writeScrollTop(maxTop);
     this.syncLiveButton();
     this.syncNow();
   }
@@ -495,6 +498,7 @@ export class TerminalReaderSplit {
   reset(): void {
     this.finishDrag();
     this.clearSelection();
+    this.lastWrittenScrollTop = -1;
     this.lastEvictionOffset = 0;
     this.lastBufferLength = 0;
     this.foldTracker?.reset();
@@ -563,6 +567,21 @@ export class TerminalReaderSplit {
     }
     this.lastCols = terminal.cols;
 
+    // If the scroller moved upward away from our last written position before
+    // the browser dispatched its async `scroll` event (common in WebKit/Safari
+    // when an upward scroll and a ResizeObserver/output sync land in the same
+    // frame), honor the upward scroll immediately instead of snapping back to
+    // the bottom.
+    if (
+      this.followTail
+      && this.lastWrittenScrollTop >= 0
+      && this.scroller.scrollTop < this.lastWrittenScrollTop - Math.max(4, this.lastCellHeight || 16)
+      && !this.isNearBottom()
+    ) {
+      this.followTail = false;
+      this.lastWrittenScrollTop = this.scroller.scrollTop;
+    }
+
     const prevCellHeight = this.lastCellHeight;
     const prevProj = this.lastSyncedProjection;
     const prevTopRow = prevCellHeight > 0
@@ -620,7 +639,7 @@ export class TerminalReaderSplit {
     const projectionChanged = prevProj !== nextProj;
     const maxTop = Math.max(0, this.scroller.scrollHeight - this.scroller.clientHeight);
     if (this.followTail) {
-      this.scroller.scrollTop = maxTop;
+      this.writeScrollTop(maxTop);
     } else if (evictedDelta > 0 || cellHeightChanged || projectionChanged) {
       const rawTargetSrc = prevTopSrcAbs - evictionOffset;
       let nextTopRow: number;
@@ -635,7 +654,9 @@ export class TerminalReaderSplit {
           nextTopRow = clampedSrc + prevTopFrac;
         }
       }
-      this.scroller.scrollTop = Math.max(0, Math.min(maxTop, READER_PAD_Y + nextTopRow * cellHeight));
+      this.writeScrollTop(Math.max(0, Math.min(maxTop, READER_PAD_Y + nextTopRow * cellHeight)));
+    } else {
+      this.lastWrittenScrollTop = this.scroller.scrollTop;
     }
     this.lastEvictionOffset = evictionOffset;
     this.lastBufferLength = totalRows;
@@ -990,6 +1011,11 @@ export class TerminalReaderSplit {
     this.divider.setAttribute("aria-valuemax", String(READER_SHARE_MAX));
   }
 
+  private writeScrollTop(value: number): void {
+    this.scroller.scrollTop = value;
+    this.lastWrittenScrollTop = this.scroller.scrollTop;
+  }
+
   private isNearBottom(): boolean {
     const maxTop = Math.max(0, this.scroller.scrollHeight - this.scroller.clientHeight);
     if (maxTop <= 1) return true;
@@ -1303,7 +1329,7 @@ export class TerminalReaderSplit {
       }
       const before = this.scroller.scrollTop;
       const maxTop = Math.max(0, this.scroller.scrollHeight - this.scroller.clientHeight);
-      this.scroller.scrollTop = Math.max(0, Math.min(maxTop, before + delta));
+      this.writeScrollTop(Math.max(0, Math.min(maxTop, before + delta)));
       if (this.scroller.scrollTop !== before) {
         this.followTail = this.isNearBottom();
         this.syncNow();
@@ -1445,9 +1471,9 @@ export class TerminalReaderSplit {
     const rowTop = READER_PAD_Y + focusVisRow * this.lastCellHeight;
     const rowBottom = rowTop + this.lastCellHeight;
     if (rowTop < this.scroller.scrollTop) {
-      this.scroller.scrollTop = Math.max(0, rowTop - READER_PAD_Y);
+      this.writeScrollTop(Math.max(0, rowTop - READER_PAD_Y));
     } else if (rowBottom > this.scroller.scrollTop + this.scroller.clientHeight) {
-      this.scroller.scrollTop = Math.max(0, rowBottom - this.scroller.clientHeight + READER_PAD_Y);
+      this.writeScrollTop(Math.max(0, rowBottom - this.scroller.clientHeight + READER_PAD_Y));
     }
     this.followTail = this.isNearBottom();
     this.syncLiveButton();
