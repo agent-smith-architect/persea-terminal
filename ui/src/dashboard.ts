@@ -121,11 +121,14 @@ import {
   shouldPollHiddenAgentNotifications,
 } from "./agent_activity_tracker";
 import {
+  DEFAULT_LAUNCH_COMMAND_BY_PROVIDER,
+  EPHEMERAL_LAUNCH_PROVIDERS,
   FORK_SUPPORTED_PROVIDERS,
   agentDisplayTitle,
   agentProviderDescriptor,
   agentRoleLabel,
   buildAgentDescriptorJSON,
+  buildBasedOnPastAgentCommand,
   buildSafeAgentForkCommand,
   canonicalAgentKind,
   effectiveLiveAgentActivity,
@@ -144,7 +147,9 @@ import {
   shortAgentID,
   validAgentHandle,
   validateForkCommandPrefix,
+  validateLaunchCommandWord,
   type AgentRole,
+  type EphemeralLaunchProvider,
   type SessionAgentOccupant,
 } from "./agent_catalog";
 export type { SessionAgentOccupant } from "./agent_catalog";
@@ -161,16 +166,20 @@ import {
   type AgentRegistryRecord,
 } from "./agent_registry_client";
 import {
+  effectiveAgentForkPrefix,
+  effectiveAgentLaunchCommand,
   isAgentOccupantEnabled,
   isAgentProviderEnabled,
   knownAgentProviderKinds,
   readAgentPreferences,
   setAgentForkCommandPrefix,
+  setAgentLaunchCommand,
   setAgentProviderEnabled,
   subscribeAgentPreferences,
   writeAgentPreferences,
   type AgentPreferences,
 } from "./agent_preferences";
+import type { EphemeralAgentLaunchOutcome, EphemeralAgentLaunchRequest } from "./quick_shell_drawer";
 import { copyTextDeviceLocal } from "./terminal_links_ui";
 
 export type AttachmentMode = "observe" | "control";
@@ -720,6 +729,7 @@ export type DashboardHost =
       onInsertReference?: (text: string, session?: DashboardSession, beforeFocus?: () => void, expectedScope?: string) => boolean;
       onStageForkCommand?: (command: string, targetRealm?: string) => Promise<"staged" | "unavailable" | "failed">;
       onFocusQuickShell?: (draftScope: string, opts?: Readonly<{ openKeep?: boolean }>) => Promise<boolean>;
+      onLaunchEphemeralAgent?: (req: EphemeralAgentLaunchRequest) => Promise<EphemeralAgentLaunchOutcome>;
       onWorkspacesMutated?: (records: readonly WorkspaceRecord[]) => void;
     }>;
 
@@ -1559,6 +1569,48 @@ export class Dashboard {
     const providersList = element("div", "dashboard-agent-provider-chips");
     providersWrap.append(providersHeading, providersList);
 
+    const launchWrap = element("div", "dashboard-agent-fork-prefs");
+    const launchHeading = element("span", "dashboard-appearance__caption", "Quick agent launch command (optional)");
+    const launchNote = element(
+      "p",
+      "dashboard-appearance__note",
+      "Single command word or shell alias (e.g. ccdsk, cxdsk, agdsk). Antigravity is launch-only; Claude and Codex also inherit this for Fork unless overridden below.",
+    );
+    const launchGrid = element("div", "dashboard-agent-fork-grid");
+    const launchStatus = element("span", "dashboard-agents-settings__status");
+    launchStatus.setAttribute("role", "status");
+    launchStatus.setAttribute("aria-live", "polite");
+    const launchInputs = new Map<EphemeralLaunchProvider, HTMLInputElement>();
+    for (const provider of EPHEMERAL_LAUNCH_PROVIDERS) {
+      const desc = agentProviderDescriptor(provider);
+      const field = element("label", "dashboard-agent-fork-field");
+      const caption = element("span", undefined, provider === "antigravity" ? `${desc.label} (launch only)` : desc.label);
+      const input = element("input", "dashboard-agent-fork-input");
+      input.type = "text";
+      input.placeholder = DEFAULT_LAUNCH_COMMAND_BY_PROVIDER[provider];
+      input.maxLength = 64;
+      input.autocomplete = "off";
+      input.spellcheck = false;
+      input.dataset.launchProvider = provider;
+      input.setAttribute("aria-label", `${desc.label} quick agent launch command`);
+      const commitLaunch = (): void => {
+        const checked = validateLaunchCommandWord(input.value);
+        if (!checked.ok) {
+          assignText(launchStatus, checked.reason);
+          input.setAttribute("aria-invalid", "true");
+          return;
+        }
+        input.removeAttribute("aria-invalid");
+        assignText(launchStatus, checked.value ? `Saved ${desc.label} launch command.` : `Reset ${desc.label} launch command to default.`);
+        writeAgentPreferences(setAgentLaunchCommand(this.agentPrefs, provider, checked.value));
+      };
+      input.addEventListener("change", commitLaunch);
+      field.append(caption, input);
+      launchGrid.append(field);
+      launchInputs.set(provider, input);
+    }
+    launchWrap.append(launchHeading, launchNote, launchGrid, launchStatus);
+
     const forkWrap = element("div", "dashboard-agent-fork-prefs");
     const forkHeading = element("span", "dashboard-appearance__caption", "Fork command prefix (optional)");
     const forkGrid = element("div", "dashboard-agent-fork-grid");
@@ -1605,6 +1657,13 @@ export class Dashboard {
       subagentsToggle.input.disabled = !prefs.enabled;
       notifToggle.input.checked = prefs.browserNotifications;
       notifToggle.input.disabled = !prefs.enabled;
+      for (const [provider, input] of launchInputs) {
+        input.disabled = !prefs.enabled;
+        if (document.activeElement !== input) {
+          input.value = prefs.launchCommand[provider] ?? "";
+          input.removeAttribute("aria-invalid");
+        }
+      }
       for (const [provider, input] of forkInputs) {
         input.disabled = !prefs.enabled;
         if (document.activeElement !== input) {
@@ -1657,7 +1716,7 @@ export class Dashboard {
     this.syncAgentSettings = sync;
     sync();
 
-    body.append(note, togglesGrid, notifStatus, providersWrap, forkWrap);
+    body.append(note, togglesGrid, notifStatus, providersWrap, launchWrap, forkWrap);
     card.append(summary, body);
     return card;
   }
@@ -4391,7 +4450,43 @@ export class Dashboard {
     copyIdBtn.hidden = true;
     detailRefButtons.push(copyIdBtn);
     detailRefBar.append(...detailRefButtons, detailRefStatus);
-    info.setAttribute("aria-labelledby", infoHeading.id); info.append(infoHeading, detailRefBar, facts, sessionAgentsSection, agentEditor, history);
+    const quickAgentBar = element("div", "session-ref-actions session-quick-agent-actions");
+    quickAgentBar.hidden = true;
+    if (this.host.kind === "overlay" && this.host.onLaunchEphemeralAgent) {
+      const launchAgent = this.host.onLaunchEphemeralAgent;
+      const labelEl = element("span", "session-ref-status", "Quick agent here:");
+      quickAgentBar.append(labelEl);
+      for (const provider of EPHEMERAL_LAUNCH_PROVIDERS) {
+        const desc = agentProviderDescriptor(provider);
+        const btn = element("button", "session-ref-btn agent-ref-btn");
+        btn.type = "button";
+        btn.dataset.quickAgentProvider = provider;
+        btn.textContent = `${desc.monogram} ${desc.label}`;
+        btn.addEventListener("click", () => {
+          if (btn.dataset.busy === "true") return;
+          btn.dataset.busy = "true";
+          const expectedCwd = resolvablePanePath(session);
+          void launchAgent({
+            provider,
+            mode: "based_on_live",
+            realm: session.realm,
+            server: session.server,
+            sourceAliasHandle: session.handles.alias,
+            ...(expectedCwd ? { expectedCwd } : {}),
+          }).then((outcome) => {
+            delete btn.dataset.busy;
+            if (this.destroyed) return;
+            if (outcome === "unavailable") {
+              flashRefFeedback(`Quick shell is unavailable in ${session.realm}`, false, btn);
+            }
+          }).catch(() => {
+            delete btn.dataset.busy;
+          });
+        });
+        quickAgentBar.append(btn);
+      }
+    }
+    info.setAttribute("aria-labelledby", infoHeading.id); info.append(infoHeading, detailRefBar, quickAgentBar, facts, sessionAgentsSection, agentEditor, history);
     detail.id = `session-detail-${domId}`; disclosure.setAttribute("aria-controls", detail.id);
     detail.append(info, preview.el);
     let aliasVersion = ""; let actionVersion = ""; let agentMetaVersion = ""; let agentBadgeVersion = "";
@@ -4453,6 +4548,22 @@ export class Dashboard {
       if (visibleAgent?.id) {
         copyIdBtn.title = `Copy full conversation ID: ${visibleAgent.id}`;
         copyIdBtn.setAttribute("aria-label", `Copy conversation ID ${visibleAgent.id}`);
+      }
+      if (this.host.kind === "overlay" && this.host.onLaunchEphemeralAgent && this.agentPrefs.enabled) {
+        let visibleCount = 0;
+        for (const btn of Array.from(quickAgentBar.querySelectorAll<HTMLButtonElement>("button[data-quick-agent-provider]"))) {
+          const prov = btn.dataset.quickAgentProvider as EphemeralLaunchProvider | undefined;
+          const show = Boolean(prov && isAgentProviderEnabled(prov, this.agentPrefs));
+          btn.hidden = !show;
+          if (show && prov) {
+            visibleCount += 1;
+            const cmd = effectiveAgentLaunchCommand(this.agentPrefs, prov);
+            btn.title = `Start ${agentProviderDescriptor(prov).label} (${cmd}) in a new Quick Shell in ${session.panePath ?? `${session.name}'s directory`}`;
+          }
+        }
+        quickAgentBar.hidden = visibleCount === 0;
+      } else {
+        quickAgentBar.hidden = true;
       }
 
       if (!detail.hidden) {
@@ -7386,11 +7497,12 @@ export class Dashboard {
 
     if (isForkSupportedProvider(entry.providerKind)) {
       const canonical = canonicalAgentKind(entry.providerKind);
+      const effectiveForkPrefix = effectiveAgentForkPrefix(this.agentPrefs, canonical);
       const forkCmd = buildSafeAgentForkCommand({
         providerKind: entry.providerKind,
         ...(entry.agentId ? { agentId: entry.agentId } : {}),
         ...(entry.launchCwd ? { launchCwd: entry.launchCwd } : {}),
-        ...(this.agentPrefs.forkCommandPrefix[canonical] ? { customPrefix: this.agentPrefs.forkCommandPrefix[canonical] } : {}),
+        ...(effectiveForkPrefix ? { customPrefix: effectiveForkPrefix } : {}),
       });
       if (!forkCmd.ok) {
         const disabledFork = element("button", "session-ref-btn agent-ref-btn agent-card__fork-btn");
@@ -7475,6 +7587,78 @@ export class Dashboard {
           });
         });
         bar.append(copyForkBtn);
+      }
+    }
+
+    if (this.host.kind === "overlay" && this.host.onLaunchEphemeralAgent && this.agentPrefs.enabled) {
+      const launchAgent = this.host.onLaunchEphemeralAgent;
+      const enabledProviders = EPHEMERAL_LAUNCH_PROVIDERS.filter((provider) => isAgentProviderEnabled(provider, this.agentPrefs));
+      if (enabledProviders.length > 0) {
+        const basedSec = element("section", "agent-card__section");
+        basedSec.append(element("h5", "agent-card__section-title", "Based on this agent"));
+        const basedBar = element("div", "session-ref-actions agent-card__detail-actions");
+        const isLive = entry.status === "live";
+        const targetRealm = (isLive ? entry.liveSession?.realm : undefined) ?? entry.record?.realm ?? entry.liveSession?.realm;
+        const targetServer = (isLive ? entry.liveSession?.server : undefined) ?? entry.record?.live?.server ?? entry.liveSession?.server;
+        for (const provider of enabledProviders) {
+          const desc = agentProviderDescriptor(provider);
+          const cmdWord = effectiveAgentLaunchCommand(this.agentPrefs, provider);
+          const btn = element("button", "session-ref-btn agent-ref-btn");
+          btn.type = "button";
+          btn.dataset.basedOnProvider = provider;
+          btn.textContent = `${desc.monogram} ${desc.label}`;
+          if (!isLive) {
+            const checkPast = buildBasedOnPastAgentCommand({
+              provider,
+              ...(launchDir ? { launchCwd: launchDir } : {}),
+              commandWord: cmdWord,
+            });
+            if (!checkPast.ok) {
+              btn.disabled = true;
+              btn.title = checkPast.reason;
+            } else {
+              btn.title = `Stage "${checkPast.command}" in a new Quick Shell`;
+            }
+          } else {
+            btn.title = `Start ${desc.label} (${cmdWord}) in a new Quick Shell in this agent's current directory`;
+          }
+          btn.addEventListener("click", () => {
+            if (btn.dataset.busy === "true") return;
+            btn.dataset.busy = "true";
+            const req: EphemeralAgentLaunchRequest = isLive
+              ? {
+                provider,
+                mode: "based_on_live",
+                ...(targetRealm ? { realm: targetRealm } : {}),
+                ...(targetServer ? { server: targetServer } : {}),
+                ...(entry.handle
+                  ? { sourceAgent: entry.handle }
+                  : entry.liveSession?.handles.alias
+                    ? { sourceAliasHandle: entry.liveSession.handles.alias }
+                    : {}),
+                ...(!liveDirLossy && liveDir ? { expectedCwd: liveDir } : {}),
+              }
+              : {
+                provider,
+                mode: "based_on_past",
+                ...(targetRealm ? { realm: targetRealm } : {}),
+                ...(targetServer ? { server: targetServer } : {}),
+                ...(launchDir ? { pastCwd: launchDir } : {}),
+              };
+            void launchAgent(req).then((outcome) => {
+              delete btn.dataset.busy;
+              if (this.destroyed) return;
+              if (outcome === "unavailable") {
+                this.flashAgentRefButton(btn, "err", "Quick shell is unavailable in this realm");
+              }
+            }).catch(() => {
+              delete btn.dataset.busy;
+            });
+          });
+          basedBar.append(btn);
+        }
+        basedSec.append(basedBar);
+        children.push(basedSec);
       }
     }
 
@@ -7727,11 +7911,12 @@ export class Dashboard {
         },
         onForkRecord: (rec, triggerBtn) => {
           const canonical = canonicalAgentKind(rec.provider.kind);
+          const effectiveForkPrefix = effectiveAgentForkPrefix(this.agentPrefs, canonical);
           const forkCmd = buildSafeAgentForkCommand({
             providerKind: rec.provider.kind,
             agentId: rec.agentId,
             ...(rec.launchCwd ? { launchCwd: rec.launchCwd } : {}),
-            ...(this.agentPrefs.forkCommandPrefix[canonical] ? { customPrefix: this.agentPrefs.forkCommandPrefix[canonical] } : {}),
+            ...(effectiveForkPrefix ? { customPrefix: effectiveForkPrefix } : {}),
           });
           if (!forkCmd.ok) {
             this.announceTransientStatus(forkCmd.reason);

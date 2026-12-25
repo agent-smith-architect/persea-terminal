@@ -911,6 +911,11 @@ export class UnifiedPaneController {
     return this.page.stageComposerText(text, opts);
   }
 
+  submitLaunchCommandWord(commandWord: string): boolean {
+    if (this.disposed || this.options.capabilityMode !== "control") return false;
+    return this.page.submitLaunchCommandWord(commandWord);
+  }
+
   // Swaps host-owned callbacks when a live single-terminal controller is
   // promoted into a workspace cell without closing its WebSocket or xterm.
   setHostPolicy(next: UnifiedPaneHostPolicy, snapshotGeneration?: number): void {

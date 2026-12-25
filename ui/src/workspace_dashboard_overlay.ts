@@ -4,6 +4,7 @@ import { Dashboard, type DashboardHost, type DashboardInventory, type DashboardO
 export type { DashboardOpenTarget } from "./dashboard";
 import type { AgentInsertTarget } from "./agent_row";
 import type { OperatorPreferencesService } from "./operator_preferences";
+import type { EphemeralAgentLaunchOutcome, EphemeralAgentLaunchRequest } from "./quick_shell_drawer";
 import type { SnippetService } from "./snippet_client";
 import type { WorkspaceAPI, WorkspaceRecord } from "./workspace_api";
 
@@ -31,6 +32,7 @@ export type WorkspaceDashboardOverlayOptions = Readonly<{
   onInsertReference?: (text: string, session?: DashboardSession, beforeFocus?: () => void, expectedScope?: string) => boolean;
   onStageForkCommand?: (command: string, targetRealm?: string, beforeFocus?: () => void) => Promise<"staged" | "unavailable" | "failed">;
   onFocusQuickShell?: (draftScope: string, opts?: Readonly<{ openKeep?: boolean }>, beforeFocus?: () => void) => Promise<boolean>;
+  onLaunchEphemeralAgent?: (req: EphemeralAgentLaunchRequest, beforeFocus?: () => void) => Promise<EphemeralAgentLaunchOutcome>;
   onWorkspacesMutated?: (records: readonly WorkspaceRecord[]) => void;
   onStateChange?: (open: boolean) => void;
   onRestoreFocus?: (reason: "escape" | "scrim" | "close" | "toggle" | "action") => void;
@@ -203,6 +205,14 @@ export class WorkspaceDashboardOverlay {
           ? {
             onFocusQuickShell: (draftScope: string, opts?: Readonly<{ openKeep?: boolean }>) =>
               this.options.onFocusQuickShell!(draftScope, opts, () => {
+                this.close("action", false);
+              }),
+          }
+          : {}),
+        ...(this.options.onLaunchEphemeralAgent
+          ? {
+            onLaunchEphemeralAgent: (req: EphemeralAgentLaunchRequest) =>
+              this.options.onLaunchEphemeralAgent!(req, () => {
                 this.close("action", false);
               }),
           }

@@ -30,7 +30,7 @@ import {
   pickNextAttentionSession,
   shouldPollHiddenAgentNotifications,
 } from "./agent_activity_tracker";
-import type { PaneAgentBadge } from "./agent_catalog";
+import { validateLaunchCommandWord, type PaneAgentBadge } from "./agent_catalog";
 import type { AgentInsertTarget } from "./agent_row";
 import type { AgentGroupOrderSource } from "./agent_groups";
 import { readAgentPreferences } from "./agent_preferences";
@@ -8988,6 +8988,21 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   ): ReviewComposerStageResult {
     if (this.closed || !this.composer) return "unavailable";
     return this.composer.appendDraftText(text, opts);
+  }
+
+  /**
+   * Sends a validated bare operator launcher command word (e.g. "ccdsk",
+   * "cxdsk", "agdsk") followed by CR over an active Control channel. Rejects
+   * whitespace, flags, or shell metacharacters as defense-in-depth.
+   */
+  submitLaunchCommandWord(commandWord: string): boolean {
+    if (this.closed || this.options.capabilityMode !== "control" || !this.controlGranted || this.typingPaused) {
+      return false;
+    }
+    const checked = validateLaunchCommandWord(commandWord);
+    if (!checked.ok || !checked.value) return false;
+    this.sendInput(new TextEncoder().encode(`${checked.value}\r`), true, false);
+    return true;
   }
 
   /** Opens the terminal switcher popover directly on the Agents tab (Alt+Shift+F6, A). */

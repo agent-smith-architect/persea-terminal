@@ -8310,10 +8310,31 @@ export class WorkspacePage {
           const realm = activePane?.identity?.selector.realm ?? activePane?.leaf.session.realm;
           const server = activePane?.identity?.selector.server ?? activePane?.leaf.session.server;
           const sourceBinding = activePane?.controller?.currentSourceBinding();
+          let panePath: string | undefined;
+          let panePathLossy: boolean | undefined;
+          if (activePane) {
+            const snap = this.inventory.latest();
+            const scope = this.resolvedPaneScope(activePane, snap);
+            if (snap && scope) {
+              outer: for (const r of snap.inventory.realms) {
+                for (const srv of r.servers) {
+                  for (const sess of srv.sessions) {
+                    if (sess.draftScope === scope) {
+                      panePath = sess.panePath;
+                      panePathLossy = sess.panePathLossy;
+                      break outer;
+                    }
+                  }
+                }
+              }
+            }
+          }
           return Object.freeze({
             ...(realm ? { realm } : {}),
             ...(server ? { server } : {}),
             ...(sourceBinding ? { sourceBinding } : {}),
+            ...(panePath ? { panePath } : {}),
+            ...(panePathLossy ? { panePathLossy: true } : {}),
           });
         },
         canSplitPromoted: () => this.canSplitPromotedSession(),
@@ -8349,6 +8370,9 @@ export class WorkspacePage {
           if (pane) this.focusPane(this.designated, !coarse && Boolean(pane.live));
         },
         onPromoted: (event) => { void this.handleQuickShellPromoted(event); },
+        onOpenLineage: (handle) => {
+          this.ensureDashboardOverlay()?.open({ section: "agents", agent: handle, view: "lineage" });
+        },
         onToast: (message) => this.showQuickShellToast(message),
         ...(this.fileBrowserRealms.length > 0 ? {
           beginFileActivation: () => this.ensureFileDrawer()?.beginActivation() ?? 0,
@@ -9117,6 +9141,11 @@ export class WorkspacePage {
           const drawer = this.ensureQuickShellDrawer();
           if (!drawer) return false;
           return drawer.focusShellByDraftScope(draftScope, { ...(opts ?? {}), ...(beforeFocus ? { beforeFocus } : {}) });
+        },
+        onLaunchEphemeralAgent: async (req, beforeFocus) => {
+          const drawer = this.ensureQuickShellDrawer();
+          if (!drawer) return "unavailable";
+          return drawer.launchEphemeralAgent(req, beforeFocus);
         },
         onWorkspacesMutated: (records: readonly WorkspaceRecord[]) => {
           if (this.torndown) return;

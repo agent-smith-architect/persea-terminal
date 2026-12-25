@@ -261,6 +261,8 @@ async function mountUnifiedTerminal(params: MountUnifiedTerminalOptions): Promis
   let currentScope = draftScopeFragment;
   let currentName = params.sourceLabel;
   let currentAlias = params.aliasLabel;
+  let currentPanePath = params.identityVerified ? params.panePath : undefined;
+  let currentPanePathLossy = false;
 
   const composerStorageScope = validateComposerStorageScope(draftScopeFragment);
   const committedSession = createCommittedSessionRecorder({
@@ -554,6 +556,8 @@ async function mountUnifiedTerminal(params: MountUnifiedTerminalOptions): Promis
             ...(realm ? { realm } : {}),
             ...(server ? { server } : {}),
             ...(sourceBinding ? { sourceBinding } : {}),
+            ...(currentPanePath ? { panePath: currentPanePath } : {}),
+            ...(currentPanePathLossy ? { panePathLossy: true } : {}),
           });
         },
         canSplitPromoted: () => {
@@ -886,8 +890,12 @@ async function mountUnifiedTerminal(params: MountUnifiedTerminalOptions): Promis
       currentScope = next.incarnationKey;
       currentName = session.name;
       currentAlias = session.aliases[0]?.displayAlias;
+      currentPanePath = session.panePath;
+      currentPanePathLossy = Boolean(session.panePathLossy);
     },
     onSessionCommitted: (session: DashboardSession) => {
+      currentPanePath = session.panePath;
+      currentPanePathLossy = Boolean(session.panePathLossy);
       if (mode !== "control") return;
       const identity = pendingIdentityFromSession(session);
       if (identity) writeLastSession(window.localStorage, Object.freeze({ ...identity, at: Date.now() }));
