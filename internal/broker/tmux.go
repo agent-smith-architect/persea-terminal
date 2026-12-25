@@ -73,6 +73,12 @@ func invocationSentinel(label string) (string, error) {
 
 var errConversationChanged = errors.New("conversation changed")
 
+func sessionContainsPaneCondition(want proto.Authority, paneID string) string {
+	return "#{&&:#{==:#{session_id}," + want.SessionID + "}," +
+		"#{&&:#{==:#{session_created}," + strconv.FormatInt(want.SessionCreated, 10) + "}," +
+		"#{m:*1*,#{W:#{P:#{==:#{pane_id}," + paneID + "}}}}}}"
+}
+
 func buildGuardedSnapshotArgv(s config.TmuxServer, want proto.Authority, paneID string, depth int, preLine, metadata, staleSentinel string) ([]string, error) {
 	if !validSessionID(want.SessionID) || !validPaneID(paneID) {
 		return nil, errStaleTarget
@@ -80,22 +86,36 @@ func buildGuardedSnapshotArgv(s config.TmuxServer, want proto.Authority, paneID 
 	if depth < 1 || depth > SnapshotLineLimit {
 		return nil, fmt.Errorf("invalid snapshot depth")
 	}
-	success := fmt.Sprintf("capture-pane -p -e -S -%d -t %s ; display-message -p -t %s -F %s", depth, paneID, paneID, shellQuote(metadata))
+	sessionTarget := "=" + want.SessionID + ":"
+	captureSeq := fmt.Sprintf("capture-pane -p -e -S -%d -t %s ; display-message -p -t %s -F %s", depth, paneID, paneID, shellQuote(metadata))
 	if preLine != "" {
-		success = fmt.Sprintf("display-message -p -t %s -F %s ; %s", paneID, shellQuote(preLine), success)
+		captureSeq = fmt.Sprintf("display-message -p -t %s -F %s ; %s", paneID, shellQuote(preLine), captureSeq)
 	}
 	staleCommand := "display-message -p " + staleSentinel
-	return tmuxArgv(s, "if-shell", "-t", paneID, incarnationCondition(want), success, staleCommand), nil
+	// Target the exact user session incarnation rather than a bare pane ID:
+	// when a unified Persea attachment links the window into a persea-attach-*
+	// shadow session, tmux resolves bare `-t %pane` format variables
+	// (`#{session_id}`, `#{session_created}`) against the newer shadow session.
+	// The nested C-level `if-shell -F` atomically verifies exact session_id,
+	// session_created, and pane membership in that session before capturing.
+	innerGuard := fmt.Sprintf(
+		"if-shell -F -t %s %s { %s } { %s }",
+		shellQuote(sessionTarget),
+		shellQuote(sessionContainsPaneCondition(want, paneID)),
+		captureSeq,
+		staleCommand,
+	)
+	return tmuxArgv(s, "if-shell", "-t", sessionTarget, incarnationCondition(want), innerGuard, staleCommand), nil
 }
 
 func guardedSnapshotArgv(s config.TmuxServer, want proto.Authority, paneID string, depth int, metadataSentinel, staleSentinel string) ([]string, error) {
-	metadata := metadataSentinel + "|#{pane_id}|#{pane_width}|#{pane_height}|#{alternate_on}|#{history_size}|#{session_id}"
+	metadata := metadataSentinel + "|#{pane_id}|#{pane_width}|#{pane_height}|#{alternate_on}|#{history_size}|" + want.SessionID
 	return buildGuardedSnapshotArgv(s, want, paneID, depth, "", metadata, staleSentinel)
 }
 
 func guardedAgentSnapshotArgv(s config.TmuxServer, want proto.Authority, paneID string, depth int, preSentinel, metadataSentinel, staleSentinel string) ([]string, error) {
 	preLine := preSentinel + "|" + boundedAgentMarkerFormat
-	metadata := metadataSentinel + "|#{pane_id}|#{pane_width}|#{pane_height}|#{alternate_on}|#{history_size}|#{session_id}|" + boundedAgentMarkerFormat
+	metadata := metadataSentinel + "|#{pane_id}|#{pane_width}|#{pane_height}|#{alternate_on}|#{history_size}|" + want.SessionID + "|" + boundedAgentMarkerFormat
 	return buildGuardedSnapshotArgv(s, want, paneID, depth, preLine, metadata, staleSentinel)
 }
 
@@ -221,6 +241,9 @@ func guardedSnapshot(s config.TmuxServer, want proto.Authority, paneID string, d
 	if err != nil {
 		return snapshotCapture{}, classifySnapshotFailure(s, want, paneID, err)
 	}
+	if capture.PaneID != paneID {
+		return snapshotCapture{}, errStaleTarget
+	}
 	return capture, nil
 }
 
@@ -327,6 +350,9 @@ func guardedAgentSnapshot(s config.TmuxServer, want proto.Authority, paneID stri
 	capture, postMarker, err := parseAgentSnapshotCapture(out.tail.String(), out.tail.truncated, want, metadataSentinel)
 	if err != nil {
 		return snapshotCapture{}, classifySnapshotFailure(s, want, paneID, err)
+	}
+	if capture.PaneID != paneID {
+		return snapshotCapture{}, errStaleTarget
 	}
 	if postMarker != expectedRawMarker {
 		return snapshotCapture{}, errConversationChanged

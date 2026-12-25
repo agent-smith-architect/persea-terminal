@@ -220,3 +220,71 @@ func TestGuardedAgentInputMatchesGuardsAndDeliversBytes(t *testing.T) {
 		t.Fatalf("expected stale_target, got outcome=%+v err=%v", res, err)
 	}
 }
+
+func TestGuardedAgentInputSucceedsWithLinkedShadowSessionAndRejectsInactivePane(t *testing.T) {
+	t.Parallel()
+	d := newDisposable(t)
+	d.tmux.Label = "main"
+	d.run("new-session", "-d", "-s", "work", "sh")
+	d.run("new-session", "-d", "-s", "other", "sh")
+
+	activePane := d.run("display-message", "-p", "-t", "=work:", "#{pane_id}")
+	winID := d.run("display-message", "-p", "-t", "=work:", "#{window_id}")
+	inactivePane := d.run("split-window", "-d", "-P", "-F", "#{pane_id}", "-t", "=work:", "sh")
+	otherPane := d.run("display-message", "-p", "-t", "=other:", "#{pane_id}")
+
+	srv := &Server{config: config.Broker{Realm: "test", Servers: []config.TmuxServer{d.tmux}}}
+	var work proto.Session
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		inv := srv.inventoryServer(d.tmux, 32)
+		for _, s := range inv.Sessions {
+			if s.Name == "work" {
+				work = s
+			}
+		}
+		if work.PaneCommand == "sh" || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if work.Authority.SessionID == "" {
+		t.Fatalf("work session missing")
+	}
+
+	// Create a linked persea-attach-* shadow session with a strictly later session_created.
+	for time.Now().Unix() <= work.Authority.SessionCreated {
+		time.Sleep(50 * time.Millisecond)
+	}
+	shadowName := "persea-attach-fedcba9876543210"
+	d.run("new-session", "-d", "-s", shadowName, "sh")
+	d.run("link-window", "-s", winID, "-t", shadowName+":1")
+	d.run("kill-window", "-t", shadowName+":0")
+	d.run("move-window", "-s", shadowName+":1", "-t", shadowName+":0")
+
+	// Delivery to activePane MUST succeed even with the linked shadow session.
+	marker := "LINKED_SHADOW_INPUT_OK"
+	res, err := runGuardedAgentInput(d.tmux, work.Authority, activePane, []byte("printf '"+marker+"\\n'\r"), "sh", true)
+	if err != nil || res.code != "" {
+		t.Fatalf("expected delivery ok with linked shadow session, got outcome=%+v err=%v", res, err)
+	}
+	waitDeadline := time.Now().Add(3 * time.Second)
+	for {
+		cap, capErr := guardedSnapshot(d.tmux, work.Authority, activePane, 30)
+		if capErr == nil && strings.Contains(cap.Output, marker) {
+			break
+		}
+		if time.Now().After(waitDeadline) {
+			t.Fatalf("marker %q never appeared in active pane output (last err=%v)", marker, capErr)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+
+	// Inactive split pane and other-session pane MUST still fail closed as stale_target.
+	if res, err := runGuardedAgentInput(d.tmux, work.Authority, inactivePane, []byte("echo NO\r"), "", false); err != nil || res.code != "stale_target" {
+		t.Fatalf("expected stale_target for inactive split pane, got outcome=%+v err=%v", res, err)
+	}
+	if res, err := runGuardedAgentInput(d.tmux, work.Authority, otherPane, []byte("echo NO\r"), "", false); err != nil || res.code != "stale_target" {
+		t.Fatalf("expected stale_target for other-session pane, got outcome=%+v err=%v", res, err)
+	}
+}
