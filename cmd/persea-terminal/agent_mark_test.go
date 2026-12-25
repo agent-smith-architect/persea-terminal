@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -544,5 +545,20 @@ func TestReadPaneMarkContextIgnoresLinkedAttachShadowSession(t *testing.T) {
 	}
 	if ephemCtx.sessionID != ephemMeta[0] || !ephemCtx.isEphemeral {
 		t.Fatalf("ephemeral pane resolved wrong session/ephemeral: got %+v want sessionID=%s isEphemeral=true", ephemCtx, ephemMeta[0])
+	}
+
+	// Regression: even with a max-size (~512B) marker and 8 attached shadow sessions,
+	// tmux-side filtering must stay well below agentMarkMaxTmuxOut (4096 bytes).
+	bigMarker := `{"v":1,"kind":"codex","id":"` + strings.Repeat("a", 420) + `","gen":"g1"}`
+	run("set-option", "-p", "-t", workMeta[3], proto.AgentMarkerOption, bigMarker)
+	for i := 0; i < 8; i++ {
+		linkShadow(fmt.Sprintf("persea-attach-999999999999990%d", i), workMeta[2])
+	}
+	bigCtx, err := readPaneMarkContext(sock, workMeta[3], uid)
+	if err != nil {
+		t.Fatalf("readPaneMarkContext(work) failed with 8 shadows + 512B marker: %v", err)
+	}
+	if bigCtx.sessionID != workMeta[0] || bigCtx.rawMarker != bigMarker {
+		t.Fatalf("unexpected context with 8 shadows: sessionID=%q want %q, marker len=%d want %d", bigCtx.sessionID, workMeta[0], len(bigCtx.rawMarker), len(bigMarker))
 	}
 }

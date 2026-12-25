@@ -385,7 +385,7 @@ func readPaneMarkContext(sock, paneID string, expectedUID uint32) (paneMarkConte
 		"#{pane_tty}" + colSep +
 		boundedOpt + colSep +
 		"#{" + agentMarkEphemeralOpt + "}"
-	filter := fmt.Sprintf("#{==:#{pane_id},%s}", paneID)
+	filter := fmt.Sprintf("#{&&:#{==:#{pane_id},%s},#{==:#{m:%s*,#{session_name}},0}}", paneID, attachmentShadowSessionPrefix)
 	out, err := runLocalTmux(sock, expectedUID, "list-panes", "-a", "-f", filter, "-F", format)
 	if err != nil {
 		return paneMarkContext{}, fmt.Errorf("query tmux pane %s: %w", paneID, err)
