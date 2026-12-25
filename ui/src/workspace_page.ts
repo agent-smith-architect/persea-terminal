@@ -3119,6 +3119,9 @@ export class WorkspacePage {
     if (this.win.document.visibilityState === "visible") {
       this.syncAllPaneIdentities(current);
       this.refreshStaleSleepingPanes(current);
+      if (this.quickShellDrawer?.isOpen) {
+        void this.quickShellDrawer.refreshDiscovery();
+      }
     } else if (shouldPollHiddenAgentNotifications(readAgentPreferences(safeLocalStorage(this.win) ?? null), this.win)) {
       this.syncAgentAttentionAndBadges(current);
     }

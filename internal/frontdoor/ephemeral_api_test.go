@@ -349,11 +349,12 @@ func TestEphemeralCreateSourceAliasHandleAndSourceAgentAndListAgent(t *testing.T
 			return proto.Control{
 				Type: proto.ControlEphemeralCreateOk,
 				Ephemeral: &proto.EphemeralSessionInfo{
-					Authority:   ephemAuth,
-					Name:        "persea-ephem-0123456789abcdef",
-					PanePath:    "/srv/project",
-					PaneCommand: "bash",
-					Unified:     &proto.UnifiedSessionState{State: proto.UnifiedSessionOpen, Origin: proto.UnifiedOriginBirth},
+					Authority:     ephemAuth,
+					Name:          "persea-ephem-0123456789abcdef",
+					PanePath:      "/srv/project",
+					PaneCommand:   "bash",
+					SourceApplied: ctrl.SourceAuthority != nil,
+					Unified:       &proto.UnifiedSessionState{State: proto.UnifiedSessionOpen, Origin: proto.UnifiedOriginBirth},
 				},
 			}
 		case proto.ControlEphemeralList:
@@ -447,6 +448,10 @@ func TestEphemeralCreateSourceAliasHandleAndSourceAgentAndListAgent(t *testing.T
 	if len(seen) != 1 || seen[0].SourceAuthority == nil || seen[0].SourceAuthority.SessionID != "$3" {
 		t.Fatalf("expected SourceAuthority $3 from alias handle, got %+v", seen)
 	}
+	var created1 ephemeralShellView
+	if err := json.Unmarshal(w1.Body.Bytes(), &created1); err != nil || !created1.SourceApplied {
+		t.Fatalf("expected source_applied=true on create response, err=%v body=%q", err, w1.Body.String())
+	}
 	seen = nil
 
 	// 2. A "control" handle passed in source_alias_handle MUST NOT resolve (falls back to nil SourceAuthority).
@@ -489,5 +494,24 @@ func TestEphemeralCreateSourceAliasHandleAndSourceAgentAndListAgent(t *testing.T
 	}
 	if len(listed.Shells) != 1 || listed.Shells[0].Agent == nil || listed.Shells[0].Agent.Kind != "claude" || listed.Shells[0].Agent.Title != "Quick Claude" {
 		t.Fatalf("expected live agent on ephemeralShellView, got %+v", listed.Shells)
+	}
+
+	// 5. Discover-only GET /api/ephemeral-shells ALSO populates read-only agent metadata without minting a handle.
+	discReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8080/api/ephemeral-shells", nil)
+	discReq.Header.Set("X-Persea-Ephemeral-Discover", "1")
+	dw := httptest.NewRecorder()
+	h.ServeHTTP(dw, discReq)
+	_ = drain()
+	if dw.Code != http.StatusOK {
+		t.Fatalf("discover status=%d body=%q", dw.Code, dw.Body.String())
+	}
+	var discovered struct {
+		Shells []ephemeralShellView `json:"shells"`
+	}
+	if err := json.Unmarshal(dw.Body.Bytes(), &discovered); err != nil {
+		t.Fatal(err)
+	}
+	if len(discovered.Shells) != 1 || discovered.Shells[0].Handle != "" || discovered.Shells[0].Agent == nil || discovered.Shells[0].Agent.Title != "Quick Claude" {
+		t.Fatalf("expected handle-free discover view with live agent, got %+v", discovered.Shells)
 	}
 }

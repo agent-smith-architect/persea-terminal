@@ -273,7 +273,7 @@ export function createAgentEditForm(options: AgentEditFormOptions): AgentEditFor
     copyPathBtn.type = "button";
     copyPathBtn.className = "persea-agent-edit__aux";
     copyPathBtn.dataset.editAction = "copy-path";
-    copyPathBtn.textContent = pathsDiffer(copyLaunchPath, copyLivePath) ? "Copy launch dir" : "Copy path";
+    copyPathBtn.textContent = pathsDiffer(copyLaunchPath, copyLivePath) ? copyPathTarget.label : "Copy path";
     copyPathBtn.title = copyPathTarget.path;
     copyPathBtn.addEventListener("click", () => {
       void copyTextDeviceLocal(copyPathTarget.path).then((ok) => {

@@ -207,6 +207,20 @@ function makeRec(
     ensureVisibleHandle: "ag_past0002",
   });
   assert(revealed.nodes.some((n) => n.key === "ag_past0002"), "ensureVisibleHandle opens default-collapsed past tree");
+
+  // Regression: hiding subagents via matchedHandles with filterActive=false must
+  // NOT disable ended-ephemeral pruning or default collapse of fully-past trees.
+  const nonSubagentHandles = new Set(records.map((r) => r.handle));
+  const subagentFiltered = buildLineageForest(records, {
+    matchedHandles: nonSubagentHandles,
+    filterActive: false,
+    defaultCollapsePastTrees: true,
+    hideEndedNoiseEphemeral: true,
+  });
+  equal(subagentFiltered.hiddenEphemeralCount, 1, "subagent hiding (filterActive=false) still prunes ended ephemeral noise");
+  assert(!subagentFiltered.nodes.some((n) => n.key === "ag_eph00001"), "unnamed ended ephemeral leaf still hidden when filterActive=false");
+  const pastRootWithSubFilter = subagentFiltered.nodes.find((n) => n.key === "ag_past0001")!;
+  equal(pastRootWithSubFilter.collapsed, true, "fully-past tree still collapses by default when filterActive=false");
 }
 
 console.log("agent_lineage unit tests PASS");

@@ -23,6 +23,33 @@ const ENGINE = process.env.PERSEA_AGENTS_MENU_ENGINE || process.env.PERSEA_ENGIN
 
 const token = () => crypto.randomBytes(32).toString("base64url");
 
+function getControlJSON(rawURL) {
+  return new Promise((resolve, reject) => {
+    const parsed = new URL(rawURL);
+    const mod = parsed.protocol === "https:" ? https : http;
+    const req = mod.request(parsed, {
+      method: "GET",
+      rejectUnauthorized: false,
+    }, (res) => {
+      let data = "";
+      res.on("data", (chunk) => { data += chunk; });
+      res.on("end", () => {
+        if (res.statusCode && res.statusCode >= 400) {
+          reject(new Error(`GET ${rawURL} failed (${res.statusCode}): ${data}`));
+          return;
+        }
+        try {
+          resolve(data ? JSON.parse(data) : {});
+        } catch (err) {
+          reject(err);
+        }
+      });
+    });
+    req.on("error", reject);
+    req.end();
+  });
+}
+
 function postControlJSON(rawURL, payload) {
   return new Promise((resolve, reject) => {
     const parsed = new URL(rawURL);
@@ -1910,6 +1937,259 @@ async function runTerminalIdentityAgentsGate(browser) {
   }
 }
 
+async function runEphemeralAgentLaunchGate(browser) {
+  const useTLS = ENGINE === "webkit";
+  const fixture = await startWorkspaceFixture(UI, { tls: useTLS, playwrightScreenshotStyle: true });
+  const control = (body) => postControlJSON(`${fixture.origin}/__fixture/control`, body);
+  const snap = () => getControlJSON(`${fixture.origin}/__fixture/control`);
+  const leaf = (name) => ({ kind: "leaf", session: { realm: "local", server: "private", name }, on_missing: "offer" });
+  const nowSec = Math.floor(Date.now() / 1000);
+
+  try {
+    await control({
+      reset: true,
+      canCreateEphemeral: true,
+      sessions: ["s1"],
+      workspace: { name: "Alpha", tree: leaf("s1") },
+    });
+
+    const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 }, ignoreHTTPSErrors: true });
+    const page = await ctx.newPage();
+    page.setDefaultTimeout(7000);
+
+    let nextCreateMode = "stale_source_applied";
+    let discoverAgentVisible = false;
+    let createPostCount = 0;
+
+    // Enrich s1 with pane_path=/srv/old-cwd so Quick Shell based_on_live has expectedCwd.
+    await page.route("**/api/inventory", async (route) => {
+      const resp = await route.fetch();
+      const body = await resp.json();
+      for (const r of body.realms || []) {
+        for (const srv of r.servers || []) {
+          for (const sess of srv.sessions || []) {
+            if (sess.name === "s1") {
+              sess.pane_path = "/srv/old-cwd";
+            }
+          }
+        }
+      }
+      await route.fulfill({ status: resp.status(), contentType: "application/json", body: JSON.stringify(body) });
+    });
+
+    // Intercept /api/ephemeral-shells to verify source_applied stale-dir guard, auto-send, and discover-only agent badge preservation.
+    await page.route("**/api/ephemeral-shells", async (route) => {
+      const req = route.request();
+      if (req.method() === "POST") {
+        createPostCount += 1;
+        const resp = await route.fetch();
+        const body = await resp.json();
+        if (nextCreateMode === "stale_source_applied") {
+          body.source_applied = true;
+          body.pane_path = "/srv/moved-after-cd";
+        } else if (nextCreateMode === "exact_match") {
+          body.source_applied = true;
+          body.pane_path = "/srv/old-cwd";
+        }
+        await route.fulfill({ status: resp.status(), contentType: "application/json", body: JSON.stringify(body) });
+        return;
+      }
+      if (req.method() === "GET") {
+        const resp = await route.fetch();
+        const body = await resp.json();
+        if (discoverAgentVisible && Array.isArray(body.shells)) {
+          for (const sh of body.shells) {
+            sh.agent = {
+              kind: "claude",
+              id: "11111111-2222-3333-4444-555555555555",
+              state: "working",
+              presence: "reported",
+              handle: "ag_ephm2345",
+              alias: "Quick Claude",
+            };
+          }
+        }
+        await route.fulfill({ status: resp.status(), contentType: "application/json", body: JSON.stringify(body) });
+        return;
+      }
+      await route.continue();
+    });
+
+    // Serve a live ephemeral agent record whose Quick Shell has already ended on server (for focusShellByDraftScope no-stray-shell test)
+    // plus a 2-node lineage chain for keyboard nav inside ⋯ menu.
+    await page.route("**/api/agent-sessions**", async (route) => {
+      const url = new URL(route.request().url());
+      const goneScope = JSON.stringify(["local", "private", "socket_name", "private", "boot-gone", "$999", 1000, 1, 1, 1]);
+      const items = [
+        {
+          handle: "ag_gone2345",
+          realm: "local",
+          provider: { kind: "claude", label: "Claude Code", monogram: "CC" },
+          agent_id: "11111111-2222-3333-4444-555555555599",
+          alias: "Ended Quick Agent",
+          status: "live",
+          first_seen_at: nowSec - 120,
+          last_active_at: nowSec - 5,
+          revision: "1",
+          launch_cwd: "/srv/old-cwd",
+          live: { server: "private", terminal: "persea-ephem-gone000000000001", ephemeral: true, draft_scope: goneScope, pane_path: "/srv/old-cwd" },
+          terminals: [{ realm: "local", server: "private", name: "persea-ephem-gone000000000001", visits: 1, first_seen_at: nowSec - 120, last_seen_at: nowSec - 5, alive: true, ephemeral: true, draft_scope: goneScope }],
+          workspaces: [],
+          current_workspaces: [],
+          visit_count: 1,
+          history_truncated: false,
+          commands: { describe: "persea-terminal agent describe ag_gone2345 --json" },
+        },
+        {
+          handle: "ag_root2345",
+          realm: "local",
+          provider: { kind: "claude", label: "Claude Code", monogram: "CC" },
+          agent_id: "11111111-2222-3333-4444-555555555501",
+          alias: "Root Planner",
+          status: "live",
+          first_seen_at: nowSec - 300,
+          last_active_at: nowSec - 10,
+          revision: "1",
+          launch_cwd: "/srv/old-cwd",
+          terminals: [{ realm: "local", server: "private", name: "s1", visits: 1, first_seen_at: nowSec - 300, last_seen_at: nowSec - 10, alive: true }],
+          workspaces: [],
+          current_workspaces: [],
+          visit_count: 1,
+          history_truncated: false,
+          commands: { describe: "persea-terminal agent describe ag_root2345 --json" },
+        },
+        {
+          handle: "ag_chld2345",
+          realm: "local",
+          provider: { kind: "claude", label: "Claude Code", monogram: "CC" },
+          agent_id: "11111111-2222-3333-4444-555555555502",
+          alias: "Child Fork",
+          status: "live",
+          first_seen_at: nowSec - 100,
+          last_active_at: nowSec - 2,
+          revision: "1",
+          launch_cwd: "/srv/old-cwd",
+          lineage: { parent_handle: "ag_root2345", kind: "fork", source: "auto" },
+          terminals: [{ realm: "local", server: "private", name: "s1", visits: 1, first_seen_at: nowSec - 100, last_seen_at: nowSec - 2, alive: true }],
+          workspaces: [],
+          current_workspaces: [],
+          visit_count: 1,
+          history_truncated: false,
+          commands: { describe: "persea-terminal agent describe ag_chld2345 --json" },
+        },
+      ];
+      if (url.searchParams.get("lineage") === "1") {
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({ items: items.slice(1), standalone_count: 1, counts: { live: 3, past: 0, unknown: 0 } }),
+        });
+        return;
+      }
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({ items, counts: { live: 3, past: 0, unknown: 0 } }),
+      });
+    });
+
+    await page.goto(`${fixture.origin}/workspace?engine=unified-dev#name=Alpha`);
+    await page.locator(".ws-landing__open, .ws-workspace-header").first().waitFor();
+    if (await page.locator(".ws-landing__open").isVisible()) {
+      await page.locator(".ws-landing__open").click();
+    }
+    await page.waitForFunction(() => document.querySelectorAll('.ws-cell[data-ws-state="live"] .xterm-rows').length === 1);
+
+    // 1. Open Dashboard overlay -> Settings -> configure ccdsk launch command, reject unsafe flags!
+    await page.locator(".ws-workspace-dashboard").click();
+    await page.locator(".ws-dashboard-overlay[data-open='true']").waitFor({ state: "visible" });
+    await page.locator('.ws-dashboard-overlay .dashboard-navigation button[aria-controls="dashboard-settings"]').click();
+    await page.locator(".ws-dashboard-overlay #dashboard-settings details.dashboard-agents-settings summary").click();
+    const claudeLaunchInput = page.locator('.ws-dashboard-overlay input[data-launch-provider="claude"]');
+    await claudeLaunchInput.waitFor({ state: "visible" });
+    await claudeLaunchInput.fill("claude --dangerously-skip-permissions");
+    await claudeLaunchInput.dispatchEvent("change");
+    assert.equal(await claudeLaunchInput.getAttribute("aria-invalid"), "true", "Flags must be rejected in bare launch command");
+    await claudeLaunchInput.fill("ccdsk");
+    await claudeLaunchInput.dispatchEvent("change");
+    assert.equal(await claudeLaunchInput.getAttribute("aria-invalid"), null, "Bare alias ccdsk must pass validation");
+
+    // 2. Dashboard Agents Lineage -> ⋯ menu ArrowDown/ArrowUp/Escape keyboard nav!
+    await page.locator('.ws-dashboard-overlay .dashboard-navigation button[aria-controls="dashboard-agents"]').click();
+    await page.locator('.ws-dashboard-overlay #dashboard-agents button[data-agent-view="lineage"]').click();
+    const childMoreBtn = page.locator('.ws-dashboard-overlay .lineage-node[data-node-key="ag_chld2345"] button.lineage-more-btn');
+    await childMoreBtn.waitFor({ state: "visible" });
+    await childMoreBtn.click();
+    const childMenu = page.locator('.ws-dashboard-overlay .lineage-node[data-node-key="ag_chld2345"] .lineage-more-menu');
+    await childMenu.waitFor({ state: "visible" });
+    const firstFocused = await page.evaluate(() => document.activeElement?.textContent);
+    await page.keyboard.press("ArrowDown");
+    const secondFocused = await page.evaluate(() => document.activeElement?.textContent);
+    assert.notEqual(secondFocused, firstFocused, "ArrowDown in Lineage ⋯ menu must move focus to next item");
+    await page.keyboard.press("Escape");
+    await childMenu.waitFor({ state: "hidden" });
+
+    // 3. P1-3 regression: clicking Quick Shell jump for an already-ended ephemeral agent must NOT create a stray shell!
+    await page.locator('.ws-dashboard-overlay #dashboard-agents button[data-agent-view="list"]').click();
+    const goneCard = page.locator('.ws-dashboard-overlay #dashboard-agents .agent-card[data-agent-handle="ag_gone2345"]');
+    await goneCard.waitFor({ state: "visible" });
+    const createsBeforeGone = createPostCount;
+    await goneCard.locator("button.agent-card__open-terminal").click();
+    await page.waitForTimeout(250);
+    assert.equal(createPostCount, createsBeforeGone, "focusShellByDraftScope on an ended ephemeral shell must NEVER auto-create a stray shell");
+
+    // 4. Open Quick Shell -> open ▾ menu -> launch Claude with source_applied=true & moved pane_path!
+    // Must stage ONLY bare "ccdsk" in Composer (NOT "cd -- '/srv/old-cwd' && ccdsk")!
+    await page.locator(".ws-workspace-quick-shell").click();
+    await page.locator(".persea-quick-shell__surface").waitFor({ state: "visible" });
+    await page.waitForFunction(() => document.querySelectorAll('.persea-quick-shell__tablist button[role="tab"]').length === 1);
+    const menuBtn = page.locator(".persea-quick-shell__btn--new-menu");
+    await menuBtn.waitFor({ state: "visible" });
+    await menuBtn.click();
+    const claudeMenuItem = page.locator('.persea-quick-shell__realm-menu button[data-launch-provider="claude"]');
+    await claudeMenuItem.waitFor({ state: "visible" });
+    assert.ok((await claudeMenuItem.textContent()).includes("ccdsk"), "New agent menu must show saved launch alias ccdsk");
+    nextCreateMode = "stale_source_applied";
+    await claudeMenuItem.click();
+    await page.waitForFunction(() => document.querySelectorAll('.persea-quick-shell__tablist button[role="tab"]').length === 2);
+    await page.waitForFunction(() => {
+      const ta = document.querySelector(".persea-quick-shell__pane:not([hidden]) .attachment-page__composer-textarea");
+      return ta && ta.value.trim() === "ccdsk";
+    }, undefined, { timeout: 5000 });
+    const stagedDraft = await page.evaluate(() => document.querySelector(".persea-quick-shell__pane:not([hidden]) .attachment-page__composer-textarea")?.value || "");
+    assert.equal(stagedDraft.trim(), "ccdsk", `source_applied stale CWD must stage bare ccdsk without stale cd, got ${JSON.stringify(stagedDraft)}`);
+
+    // 5. Launch Claude with exact_match -> auto-sends "ccdsk\r" once MODE(CONTROL) settles,
+    //    AND discover-only refresh preserves the [CC] monogram & alias!
+    nextCreateMode = "exact_match";
+    discoverAgentVisible = true;
+    await menuBtn.click();
+    await page.locator('.persea-quick-shell__realm-menu button[data-launch-provider="claude"]').click();
+    await page.waitForFunction(() => document.querySelectorAll('.persea-quick-shell__tablist button[role="tab"]').length === 3);
+    const inputDeadline = Date.now() + 5000;
+    let sawAutoSend = false;
+    while (Date.now() < inputDeadline) {
+      const st = await snap();
+      if ((st.attachments || []).some((a) => Array.isArray(a.inputs) && a.inputs.includes("ccdsk\r"))) {
+        sawAutoSend = true;
+        break;
+      }
+      await page.waitForTimeout(50);
+    }
+    assert.equal(sawAutoSend, true, "exact_match based_on_live must auto-send bare 'ccdsk\\r' over WS once MODE(CONTROL) settles");
+    await page.waitForFunction(() => {
+      const mono = document.querySelector('.persea-quick-shell__tab-item[data-active="true"] .persea-quick-shell__tab-agent');
+      return mono && !mono.hidden && mono.textContent === "CC";
+    }, undefined, { timeout: 6000 });
+    const tabText = await page.locator('.persea-quick-shell__tab-item[data-active="true"] .persea-quick-shell__tab-label').textContent();
+    assert.equal(tabText, "Quick Claude", "Discover-only refresh must populate and preserve Quick Shell agent alias on tab");
+
+    await ctx.close();
+  } finally {
+    await fixture.close();
+  }
+}
+
 async function main() {
   const browser = ENGINE === "webkit"
     ? await playwright.webkit.launch({ headless: true })
@@ -1919,6 +2199,7 @@ async function main() {
     await runStandaloneInsertScopeRaceGate(browser);
     await runDashboardAgentsGate(browser);
     await runTerminalIdentityAgentsGate(browser);
+    await runEphemeralAgentLaunchGate(browser);
     console.log(`run_agents_menu_browser (${ENGINE}): PASS`);
   } finally {
     await browser.close();

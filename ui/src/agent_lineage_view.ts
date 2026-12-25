@@ -115,6 +115,7 @@ export function buildLineageForest(
     collapsedHandles?: ReadonlySet<string>;
     expandedHandles?: ReadonlySet<string>;
     matchedHandles?: ReadonlySet<string>;
+    filterActive?: boolean;
     ensureVisibleHandle?: string;
     defaultCollapsePastTrees?: boolean;
     hideEndedNoiseEphemeral?: boolean;
@@ -198,8 +199,9 @@ export function buildLineageForest(
 
   // Hide ended ephemeral-only leaf agents that have no alias, no description,
   // and no children unless explicitly expanded, targeted, or searched.
+  const searchActive = opts.filterActive ?? Boolean(opts.matchedHandles);
   const hiddenNoiseKeys = new Set<string>();
-  if (opts.hideEndedNoiseEphemeral && !opts.matchedHandles) {
+  if (opts.hideEndedNoiseEphemeral && !searchActive) {
     for (const r of records) {
       if (r.status === "live") continue;
       if (r.handle === opts.ensureVisibleHandle) continue;
@@ -312,10 +314,10 @@ export function buildLineageForest(
         return count;
       };
       const descendantCount = hasChildren ? countDescendants(key) : 0;
-      // When filtering/searching (matchedHandles active), always auto-expand
-      // ancestors that lead to matching descendants so search hits are never
-      // hidden inside previously collapsed parent nodes.
-      const collapsed = hasChildren && !opts.matchedHandles && !forcedExpandedKeys.has(key) && (
+      // When filtering/searching (searchActive), always auto-expand ancestors
+      // that lead to matching descendants so search hits are never hidden
+      // inside previously collapsed parent nodes.
+      const collapsed = hasChildren && !searchActive && !forcedExpandedKeys.has(key) && (
         opts.collapsedHandles?.has(key)
           ? true
           : opts.expandedHandles?.has(key)
@@ -845,6 +847,27 @@ export function renderLineageForestDOM(
               ev.preventDefault();
               ev.stopPropagation();
               closeMenu(true);
+              return;
+            }
+            const items = Array.from(menu.querySelectorAll<HTMLButtonElement>('button[role="menuitem"]:not(:disabled)'));
+            if (items.length === 0) return;
+            const cur = items.indexOf(doc.activeElement as HTMLButtonElement);
+            if (ev.key === "ArrowDown") {
+              ev.preventDefault();
+              ev.stopPropagation();
+              items[(cur + 1 + items.length) % items.length]?.focus({ preventScroll: true });
+            } else if (ev.key === "ArrowUp") {
+              ev.preventDefault();
+              ev.stopPropagation();
+              items[(cur - 1 + items.length) % items.length]?.focus({ preventScroll: true });
+            } else if (ev.key === "Home") {
+              ev.preventDefault();
+              ev.stopPropagation();
+              items[0]?.focus({ preventScroll: true });
+            } else if (ev.key === "End") {
+              ev.preventDefault();
+              ev.stopPropagation();
+              items[items.length - 1]?.focus({ preventScroll: true });
             }
           });
           moreWrap.append(moreBtn, menu);

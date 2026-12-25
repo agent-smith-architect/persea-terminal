@@ -548,13 +548,13 @@ func (s *Server) findServer(label string) (config.TmuxServer, bool) {
 // accepts a raw client-supplied path; any lookup failure, control character,
 // invalid UTF-8, or non-directory path falls back cleanly to the realm's
 // configured StartDirectory.
-func (s *Server) resolveSourceStartDirectory(server config.TmuxServer, source *proto.Authority, fallback string) string {
+func (s *Server) resolveSourceStartDirectory(server config.TmuxServer, source *proto.Authority, fallback string) (string, bool) {
 	if source == nil || source.Realm != s.config.Realm || source.Server != server.Label {
-		return fallback
+		return fallback, false
 	}
 	d, err := revalidate(s.config.Realm, server, *source)
 	if err != nil {
-		return fallback
+		return fallback, false
 	}
 	var rawPath string
 	if pidStr, ok := sessionField(server, d.ID, "#{pane_pid}"); ok {
@@ -567,28 +567,28 @@ func (s *Server) resolveSourceStartDirectory(server config.TmuxServer, source *p
 	if rawPath == "" {
 		fieldPath, ok := sessionField(server, d.ID, "#{pane_current_path}")
 		if !ok {
-			return fallback
+			return fallback, false
 		}
 		rawPath = fieldPath
 	}
 	if !utf8.ValidString(rawPath) {
-		return fallback
+		return fallback, false
 	}
 	trimmed := strings.TrimSpace(rawPath)
 	for _, r := range trimmed {
 		if r < 0x20 || r == 0x7f {
-			return fallback
+			return fallback, false
 		}
 	}
 	dir := filepath.Clean(trimmed)
 	if dir == "" || !filepath.IsAbs(dir) {
-		return fallback
+		return fallback, false
 	}
 	info, err := os.Stat(dir)
 	if err != nil || !info.IsDir() {
-		return fallback
+		return fallback, false
 	}
-	return dir
+	return dir, true
 }
 
 func (s *Server) ephemeralCreate(writer *lockedWriter, ctrl proto.Control) {
@@ -630,7 +630,7 @@ func (s *Server) ephemeralCreate(writer *lockedWriter, ctrl proto.Control) {
 		refuse("create_failed", "could not generate ephemeral session name")
 		return
 	}
-	startDir := s.resolveSourceStartDirectory(server, ctrl.SourceAuthority, s.config.SessionCreate.StartDirectory)
+	startDir, sourceApplied := s.resolveSourceStartDirectory(server, ctrl.SourceAuthority, s.config.SessionCreate.StartDirectory)
 	cfgCols := s.config.SessionCreate.Columns
 	cfgRows := s.config.SessionCreate.Rows
 	cols, rows := cfgCols, cfgRows
@@ -702,6 +702,7 @@ func (s *Server) ephemeralCreate(writer *lockedWriter, ctrl proto.Control) {
 		Busy:           busy,
 		CreatedAt:      insp.createdAt,
 		CanStageImages: s.images != nil,
+		SourceApplied:  sourceApplied,
 		Unified:        unifiedState,
 	}
 	log.Printf("component=broker event=ephemeral_create_ok realm=%q server=%q session=%q", s.config.Realm, server.Label, sessionID)

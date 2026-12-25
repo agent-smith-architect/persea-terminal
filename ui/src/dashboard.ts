@@ -1448,6 +1448,14 @@ export class Dashboard {
       return true;
     }
     if (!this.agentsPanel.hidden) {
+      const openMoreMenu = this.agentListContainer.querySelector<HTMLElement>(".lineage-more-menu:not([hidden])");
+      if (openMoreMenu) {
+        openMoreMenu.hidden = true;
+        const trigger = openMoreMenu.previousElementSibling as HTMLElement | null;
+        trigger?.setAttribute("aria-expanded", "false");
+        trigger?.focus({ preventScroll: true });
+        return true;
+      }
       if (this.pendingAgentDeleteConfirm.size > 0) {
         this.pendingAgentDeleteConfirm.clear();
         this.renderAgentsSection();
@@ -6218,6 +6226,17 @@ export class Dashboard {
             this.deepLinkedAgentGroups.add(gk);
             this.collapsedGroups.delete(`agents:${gk}`);
           }
+        } else if (targetEntry.status === "live") {
+          const wsByIdTmp = new Map(this.workspaceRecords.map((r) => [r.workspaceId, r]));
+          const activeIdTmp = this.host.kind === "overlay" ? this.host.activeWorkspaceId() : undefined;
+          const activeNameTmp = this.host.kind === "overlay" ? (this.host.activeWorkspaceName() ?? "Current workspace") : undefined;
+          const liveScopesTmp = this.host.kind === "overlay" ? this.host.activeSessionScopes() : undefined;
+          const curWsTmp: AgentGroupCurrentWorkspace | undefined = this.host.kind === "overlay" && liveScopesTmp && liveScopesTmp.size > 0
+            ? Object.freeze({ id: activeIdTmp ?? "scratch", name: activeNameTmp ?? "Current workspace", scratch: !activeIdTmp, liveScopes: liveScopesTmp })
+            : undefined;
+          const p = this.resolveRecordWorkspacePlacement(targetEntry, curWsTmp, wsByIdTmp);
+          this.deepLinkedAgentGroups.add(p.groupKey);
+          this.collapsedGroups.delete(`agents:${p.groupKey}`);
         }
       }
     }
@@ -6454,6 +6473,12 @@ export class Dashboard {
               extraWorkspaces: group.extraWorkspaces.get(item.session.draftScope) ?? [],
             }));
           }
+        }
+        for (const entry of matchedLive) {
+          if (entry.liveSession !== undefined) continue;
+          const p = this.resolveRecordWorkspacePlacement(entry, currentWs, workspaceById);
+          const bucket = ensureBucket(p);
+          bucket.liveItems.push(Object.freeze({ entry, extraWorkspaces: [] }));
         }
       }
 
@@ -7620,7 +7645,7 @@ export class Dashboard {
               btn.title = `Stage "${checkPast.command}" in a new Quick Shell`;
             }
           } else {
-            btn.title = `Start ${desc.label} (${cmdWord}) in a new Quick Shell in this agent's current directory`;
+            btn.title = `Start ${desc.label} (${cmdWord}) in a new Quick Shell in this agent's terminal directory`;
           }
           btn.addEventListener("click", () => {
             if (btn.dataset.busy === "true") return;
@@ -7825,12 +7850,28 @@ export class Dashboard {
       }
     }
 
+    if (!this.pendingLineageFocusHandle && this.agentListContainer.querySelector(".lineage-more-menu:not([hidden])")) {
+      return;
+    }
+
     const activeBefore = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     const activeNodeKey = activeBefore?.closest<HTMLElement>(".lineage-node")?.dataset.nodeKey;
     const activeFocusSlot = activeBefore?.dataset.focusSlot;
 
     if (this.pendingLineageFocusHandle) {
       const targetHandle = this.pendingLineageFocusHandle;
+      const targetRec = enabledRecords.find((r) => r.handle === targetHandle);
+      if (
+        targetRec
+        && !this.showAllEndedEphemeralLineage
+        && targetRec.status !== "live"
+        && !targetRec.alias
+        && !targetRec.description
+        && targetRec.terminals.length > 0
+        && targetRec.terminals.every((t) => t.ephemeral === true)
+      ) {
+        this.showAllEndedEphemeralLineage = true;
+      }
       const ancestors = lineageAncestorKeys(enabledRecords, targetHandle);
       let collapseChanged = false;
       for (const anc of ancestors) {
@@ -7844,6 +7885,7 @@ export class Dashboard {
       collapsedHandles: this.collapsedLineageHandles,
       expandedHandles: this.expandedLineageHandles,
       ...(matchedHandles ? { matchedHandles } : {}),
+      filterActive: hasFilter,
       ...(this.pendingLineageFocusHandle ? { ensureVisibleHandle: this.pendingLineageFocusHandle } : {}),
       defaultCollapsePastTrees: true,
       hideEndedNoiseEphemeral: !this.showAllEndedEphemeralLineage,

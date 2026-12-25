@@ -320,6 +320,7 @@ type EphemeralSessionInfo struct {
 	Busy           bool                 `json:"busy,omitempty"`
 	CreatedAt      int64                `json:"created_at,omitempty"`
 	CanStageImages bool                 `json:"can_stage_images,omitempty"`
+	SourceApplied  bool                 `json:"source_applied,omitempty"`
 	Unified        *UnifiedSessionState `json:"unified,omitempty"`
 }
 

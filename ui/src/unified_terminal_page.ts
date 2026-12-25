@@ -8993,7 +8993,9 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
   /**
    * Sends a validated bare operator launcher command word (e.g. "ccdsk",
    * "cxdsk", "agdsk") followed by CR over an active Control channel. Rejects
-   * whitespace, flags, or shell metacharacters as defense-in-depth.
+   * whitespace, flags, or shell metacharacters as defense-in-depth, and verifies
+   * the transport actually accepted the frame (falling back cleanly without
+   * latching typingPaused if dropped during refit/select/uncommitted state).
    */
   submitLaunchCommandWord(commandWord: string): boolean {
     if (this.closed || this.options.capabilityMode !== "control" || !this.controlGranted || this.typingPaused) {
@@ -9001,8 +9003,9 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
     }
     const checked = validateLaunchCommandWord(commandWord);
     if (!checked.ok || !checked.value) return false;
-    this.sendInput(new TextEncoder().encode(`${checked.value}\r`), true, false);
-    return true;
+    const prevSend = this.lastInputSend;
+    this.sendInput(new TextEncoder().encode(`${checked.value}\r`), false, false);
+    return this.lastInputSend !== prevSend && this.lastInputSend?.result === "ACCEPTED";
   }
 
   /** Opens the terminal switcher popover directly on the Agents tab (Alt+Shift+F6, A). */

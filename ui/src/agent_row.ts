@@ -117,8 +117,6 @@ function setEditButtonLabels(btn: HTMLButtonElement, displayName: string): void 
 function makeLineageCuePart(
   lineage: Readonly<{ parentHandle?: string; parentLabel?: string; parentAgentId?: string; kind?: "fork" | "spawn" | "continuation" }>,
   doc: Document,
-  jumpHandle?: string,
-  onOpenLineage?: (handle: string) => void,
 ): HTMLSpanElement | undefined {
   const rawLabel = lineage.parentLabel || lineage.parentHandle || shortAgentID(lineage.parentAgentId, 8);
   if (!rawLabel) return undefined;
@@ -134,29 +132,48 @@ function makeLineageCuePart(
   const fullRef = lineage.parentLabel && lineage.parentHandle
     ? `${lineage.parentLabel} (${lineage.parentHandle})`
     : rawLabel;
-  const target = jumpHandle || lineage.parentHandle;
-  if (target && onOpenLineage) {
-    span.classList.add("persea-agent-row__lineage--clickable");
-    span.setAttribute("role", "button");
-    span.tabIndex = 0;
-    span.dataset.lineageHandle = target;
-    span.title = `${relWord} ${fullRef} \u2014 click to open Lineage`;
-    span.setAttribute("aria-label", `${relWord} ${fullRef}, view lineage`);
-    span.addEventListener("click", (ev) => {
-      ev.preventDefault();
-      ev.stopPropagation();
-      onOpenLineage(target);
-    });
-    span.addEventListener("keydown", (ev) => {
-      if (ev.key !== "Enter" && ev.key !== " ") return;
-      ev.preventDefault();
-      ev.stopPropagation();
-      onOpenLineage(target);
-    });
-  } else {
-    span.title = `${relWord} ${fullRef}`;
-  }
+  span.title = `${relWord} ${fullRef}`;
   return span;
+}
+
+function makeLineageActionButton(doc: Document): HTMLButtonElement {
+  const btn = doc.createElement("button");
+  btn.type = "button";
+  btn.className = "persea-agent-row__act persea-agent-row__lineage-btn";
+  btn.dataset.refAction = "lineage";
+  btn.hidden = true;
+  btn.append(forkIcon(undefined, doc));
+  return btn;
+}
+
+function syncLineageActionButton(
+  btn: HTMLButtonElement | undefined,
+  lineage: Readonly<{ parentHandle?: string; parentLabel?: string; parentAgentId?: string; kind?: "fork" | "spawn" | "continuation" }> | undefined,
+  jumpHandle: string | undefined,
+  doc: Document,
+): void {
+  if (!btn) return;
+  const target = jumpHandle || lineage?.parentHandle;
+  const rawLabel = lineage?.parentLabel || lineage?.parentHandle || shortAgentID(lineage?.parentAgentId, 8);
+  if (!lineage || !target || !rawLabel) {
+    btn.hidden = true;
+    delete btn.dataset.lineageHandle;
+    return;
+  }
+  const relWord = lineage.kind === "spawn" ? "Spawned from" : lineage.kind === "continuation" ? "Continued from" : "Forked from";
+  const fullRef = lineage.parentLabel && lineage.parentHandle
+    ? `${lineage.parentLabel} (${lineage.parentHandle})`
+    : rawLabel;
+  const icon = lineage.kind === "spawn"
+    ? spawnIcon(undefined, doc)
+    : lineage.kind === "continuation"
+      ? continuationIcon(undefined, doc)
+      : forkIcon(undefined, doc);
+  btn.replaceChildren(icon);
+  btn.hidden = false;
+  btn.dataset.lineageHandle = target;
+  btn.title = `${relWord} ${fullRef} \u2014 view lineage`;
+  btn.setAttribute("aria-label", `${relWord} ${fullRef}, view lineage`);
 }
 
 function setFeedbackIcon(
@@ -229,6 +246,7 @@ export function createAgentRow(
   const actions = doc.createElement("span");
   actions.className = "persea-agent-row__actions";
 
+  const lineageBtn = callbacks.onOpenLineage ? makeLineageActionButton(doc) : undefined;
   const insertBtn = doc.createElement("button");
   insertBtn.type = "button";
   insertBtn.className = "persea-agent-row__act";
@@ -242,6 +260,7 @@ export function createAgentRow(
   copyBtn.append(copyIcon(undefined, doc));
 
   const editBtn = callbacks.onEdit ? makeEditButton(doc) : undefined;
+  if (lineageBtn) actions.append(lineageBtn);
   if (editBtn) {
     root.dataset.actionCount = "3";
     actions.append(insertBtn, copyBtn, editBtn);
@@ -256,6 +275,13 @@ export function createAgentRow(
   let changeTimer: ReturnType<typeof setTimeout> | undefined;
   let insertBusy = false;
   let copyBusy = false;
+
+  lineageBtn?.addEventListener("click", (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    const target = lineageBtn.dataset.lineageHandle;
+    if (target) callbacks.onOpenLineage?.(target);
+  });
 
   const clearTimers = (): void => {
     if (insertTimer !== undefined) { clearTimeout(insertTimer); insertTimer = undefined; }
@@ -570,9 +596,10 @@ export function createAgentRow(
     if (agent?.handle) parts.push(makePart(agent.handle, "persea-agent-row__id"));
     else if (agent?.id) parts.push(makePart(shortAgentID(agent.id, 10), "persea-agent-row__id"));
     if (agent?.lineage) {
-      const linPart = makeLineageCuePart(agent.lineage, doc, agent.handle, callbacks.onOpenLineage);
+      const linPart = makeLineageCuePart(agent.lineage, doc);
       if (linPart) parts.push(linPart);
     }
+    syncLineageActionButton(lineageBtn, agent?.lineage, agent?.handle, doc);
     if (agent?.title && effectiveAlias && agent.title !== effectiveAlias) {
       parts.push(makePart(agent.title, "persea-agent-row__part--dir"));
     }
@@ -806,6 +833,7 @@ export function createPastAgentRow(
   const actions = doc.createElement("span");
   actions.className = "persea-agent-row__actions";
 
+  const lineageBtn = callbacks.onOpenLineage ? makeLineageActionButton(doc) : undefined;
   const insertBtn = doc.createElement("button");
   insertBtn.type = "button";
   insertBtn.className = "persea-agent-row__act";
@@ -819,6 +847,7 @@ export function createPastAgentRow(
   copyBtn.append(copyIcon(undefined, doc));
 
   const editBtn = callbacks.onEdit ? makeEditButton(doc) : undefined;
+  if (lineageBtn) actions.append(lineageBtn);
   if (editBtn) {
     root.dataset.actionCount = "3";
     actions.append(insertBtn, copyBtn, editBtn);
@@ -832,6 +861,13 @@ export function createPastAgentRow(
   let editTimer: ReturnType<typeof setTimeout> | undefined;
   let insertBusy = false;
   let copyBusy = false;
+
+  lineageBtn?.addEventListener("click", (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    const target = lineageBtn.dataset.lineageHandle;
+    if (target) callbacks.onOpenLineage?.(target);
+  });
 
   const clearTimers = (): void => {
     if (insertTimer !== undefined) { clearTimeout(insertTimer); insertTimer = undefined; }
@@ -1096,13 +1132,17 @@ export function createPastAgentRow(
     handlePart.textContent = record.handle;
     parts.push(handlePart);
     if (record.lineage && (record.lineage.parentHandle || record.lineage.parentAgentId)) {
-      const linPart = makeLineageCuePart({
+      const pastLineage = {
         ...(record.lineage.parentHandle ? { parentHandle: record.lineage.parentHandle } : {}),
         ...(record.lineage.parent?.label ? { parentLabel: record.lineage.parent.label } : {}),
         ...(record.lineage.parentAgentId ? { parentAgentId: record.lineage.parentAgentId } : {}),
         ...(record.lineage.kind ? { kind: record.lineage.kind } : {}),
-      }, doc, record.handle, callbacks.onOpenLineage);
+      };
+      const linPart = makeLineageCuePart(pastLineage, doc);
       if (linPart) parts.push(linPart);
+      syncLineageActionButton(lineageBtn, pastLineage, record.handle, doc);
+    } else {
+      syncLineageActionButton(lineageBtn, undefined, undefined, doc);
     }
     if (record.launchCwd) {
       const pastDirTail = compactDirectoryTail(record.launchCwd, 2);

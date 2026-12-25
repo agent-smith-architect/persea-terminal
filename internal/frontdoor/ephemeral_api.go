@@ -25,8 +25,9 @@ type ephemeralShellView struct {
 	PanePathLossy  bool                `json:"pane_path_lossy,omitempty"`
 	PaneCommand    string              `json:"pane_command,omitempty"`
 	Busy           bool                `json:"busy,omitempty"`
-	CreatedAt      int64               `json:"created_at,omitempty"`
+	CreatedAt      int64                `json:"created_at,omitempty"`
 	CanStageImages bool                 `json:"can_stage_images,omitempty"`
+	SourceApplied  bool                 `json:"source_applied,omitempty"`
 	Agent          *proto.AgentOccupant `json:"agent,omitempty"`
 	Unified        *unifiedSessionView  `json:"unified,omitempty"`
 	ExpiresAt      int64                `json:"expires_at,omitempty"`
@@ -124,7 +125,7 @@ func (s *Server) listEphemeralShells(w http.ResponseWriter, r *http.Request) {
 			Servers:     serverViews,
 		})
 		var liveAgents map[string]*proto.AgentOccupant
-		if !discoverOnly && s.agentRegistry != nil && s.agentRegistryErr == nil && s.agentRealmAllowed(r.Context(), realm) {
+		if s.agentRegistry != nil && s.agentRegistryErr == nil && s.agentRealmAllowed(r.Context(), realm) {
 			liveAgents = s.agentRegistry.liveOccupantsByAuthority(realm.Name, realm.BrokerUID)
 		}
 		for _, info := range res.shells {
@@ -262,6 +263,7 @@ func (s *Server) createEphemeralShell(w http.ResponseWriter, r *http.Request) {
 		Busy:           info.Busy,
 		CreatedAt:      info.CreatedAt,
 		CanStageImages: s.cfg.ImageUploadMaxBytes > 0 && info.CanStageImages,
+		SourceApplied:  info.SourceApplied,
 		Unified:        bindUnifiedSession(info.Unified),
 		ExpiresAt:      expires,
 	})

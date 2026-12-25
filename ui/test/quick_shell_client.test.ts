@@ -675,7 +675,22 @@ void (async () => {
   equal(agentShellSummary.agent?.lineage?.parentHandle, "ag_root2345", "agent lineage parent parsed on ephemeral summary");
   equal(formatQuickShellTabLabel(agentShellSummary), "Auth Refactor", "tab label prefers agent alias");
   equal(formatQuickShellTabLabel(agentShellSummary, true), "local · Auth Refactor", "tab label prefixes realm when showRealm=true");
+  equal(formatQuickShellTabLabel(agentShellSummary, false, null), "api (claude)", "disabled provider suppresses agent alias in tab label");
   equal(suggestSessionName(agentShellSummary), "Auth-Refactor", "Keep suggestion prefers sanitized agent alias");
+  equal(suggestSessionName(agentShellSummary, null), "api", "disabled provider suppresses agent alias in Keep suggestion");
+
+  const withSourceApplied = parseEphemeralShellRecord({
+    realm: "local",
+    server: "default",
+    name: "persea-ephem-aabbccdd11223349",
+    session_id: "$29",
+    authority: { ...sampleAuth, session_id: "$29" },
+    handle: "handle-sa",
+    expires_at: Date.now() + 60_000,
+    pane_path: "/srv/sample-app/live-dir",
+    source_applied: true,
+  });
+  equal(withSourceApplied?.sourceApplied, true, "parseEphemeralShellRecord parses source_applied=true");
 
   const untitledAgentShell = parseEphemeralShellSummary({
     realm: "local",

@@ -32,6 +32,7 @@ export type EphemeralShellSummary = Readonly<{
   busy: boolean;
   createdAt?: number;
   canStageImages?: true;
+  sourceApplied?: true;
   agent?: SessionAgentOccupant;
   unified?: UnifiedSessionProjection;
 }>;
@@ -212,6 +213,7 @@ export function parseEphemeralShellSummary(raw: unknown): EphemeralShellSummary 
     busy: obj.busy === true,
     ...(createdAt !== undefined ? { createdAt } : {}),
     ...(obj.can_stage_images === true ? { canStageImages: true as const } : {}),
+    ...(obj.source_applied === true ? { sourceApplied: true as const } : {}),
     ...(agent ? { agent } : {}),
     ...(unified ? { unified } : {}),
   });
