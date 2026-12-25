@@ -90,7 +90,13 @@ func TestFormatAgentRefLineGolden(t *testing.T) {
 	if strings.Contains(got, "metadata_json=") && !strings.Contains(got, hugePath) {
 		t.Fatalf("formatter must never truncate metadata_json path into a different path: %q", got)
 	}
-	if !strings.Contains(got, "handle=ag_k3m7p2qx") || !strings.Contains(got, "realm=local") {
-		t.Fatalf("fallback line lost handle or realm: %q", got)
+	if !strings.HasPrefix(got, "[tmux=work-pane-1 agent=codex ") || !strings.HasSuffix(got, "]") {
+		t.Fatalf("fallback line lost bracketed tmux/agent lead: %q", got)
+	}
+	if !strings.Contains(got, "handle=ag_k3m7p2qx") || !strings.Contains(got, `describe="persea-terminal agent describe ag_k3m7p2qx --json"`) {
+		t.Fatalf("fallback line lost handle or describe fallback: %q", got)
+	}
+	if strings.Contains(got, "realm=local") {
+		t.Fatalf("same-realm local ref must omit redundant realm=local: %q", got)
 	}
 }

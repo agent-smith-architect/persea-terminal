@@ -195,9 +195,9 @@ function gate(overrides: Partial<UnifiedComposerGate>): UnifiedComposerGate {
 // --- inline cursor-position composer insertion ------------------------------
 {
   // Empty draft: no extra whitespace, caret at end.
-  const rEmpty = insertInlineComposerText("", "persea-agent handle=ag_aaa", 0);
+  const rEmpty = insertInlineComposerText("", "[tmux=he7 agent=antigravity handle=ag_aaa]", 0);
   assert.equal(rEmpty.usedBlock, false);
-  assert.equal(rEmpty.next, "persea-agent handle=ag_aaa");
+  assert.equal(rEmpty.next, "[tmux=he7 agent=antigravity handle=ag_aaa]");
   assert.equal(rEmpty.caret, rEmpty.next.length);
 
   // Start of non-empty draft: trailing space added, caret stays before trailing space.

@@ -216,7 +216,7 @@ async function runWorkspaceAgentsGate(browser) {
       if (u.pathname.endsWith("/ref") && route.request().method() === "POST") {
         const handle = decodeURIComponent(u.pathname.slice("/api/agent-sessions/".length, -4));
         const stagedPath = `/var/lib/persea-terminal-staging/local/file-${"a".repeat(32)}.json`;
-        const text = `persea-agent handle=${handle} realm=local kind=antigravity name="API Lead" tmux=s1 sid=11111111-2222-3333-4444-555555555555 describe="persea-terminal agent describe ${handle} --json" metadata_json=${stagedPath}`;
+        const text = `[tmux=s1 agent=antigravity name="API Lead" sid=11111111-2222-3333-4444-555555555555 handle=${handle} metadata_json=${stagedPath}]`;
         await route.fulfill({
           status: 201,
           contentType: "application/json",
@@ -521,8 +521,9 @@ async function runWorkspaceAgentsGate(browser) {
     await menu.waitFor({ state: "hidden" });
     await page.waitForFunction(() => (document.querySelector('.ws-cell[data-ws-designated="true"] .attachment-page__composer-textarea')?.value || "").includes("ag_k7v2aaab"));
     const insertedVal = await page.locator('.ws-cell[data-ws-designated="true"] .attachment-page__composer-textarea').inputValue();
-    assert.ok(insertedVal.includes("metadata_json=/var/lib/persea-terminal-staging/local/file-"), `Expected 1-line materialized metadata_json ref path, got: ${insertedVal}`);
-    assert.ok(insertedVal.includes("realm=local"), `Expected realm= in materialized ref: ${insertedVal}`);
+    assert.ok(insertedVal.startsWith("[tmux=s1 agent=antigravity ") && insertedVal.endsWith("]"), `Expected bracketed ref starting with tmux=s1 agent=antigravity, got: ${insertedVal}`);
+    assert.ok(insertedVal.includes("handle=ag_k7v2aaab metadata_json=/var/lib/persea-terminal-staging/local/file-"), `Expected handle before metadata_json ref path, got: ${insertedVal}`);
+    assert.ok(!insertedVal.includes("realm=local") && !insertedVal.includes("describe="), `Expected compact ref without redundant realm=local or describe=: ${insertedVal}`);
     assert.ok(!insertedVal.includes("\n") && !insertedVal.includes("\r"), `Composer ref must be strictly 1 line: ${JSON.stringify(insertedVal)}`);
     assert.ok(!insertedVal.includes("persea:v1:"), `Composer ref must NEVER contain base64 persea:v1 blobs: ${insertedVal}`);
 
@@ -543,7 +544,7 @@ async function runWorkspaceAgentsGate(browser) {
         start: el.selectionStart,
         end: el.selectionEnd,
       }));
-      assert.ok(midState.value.startsWith("check persea-agent handle=ag_k7v2aaab ") && midState.value.endsWith(" please"), `Inline insert must land at caret with single-space boundaries: ${JSON.stringify(midState.value)}`);
+      assert.ok(midState.value.startsWith("check [tmux=s1 agent=antigravity ") && midState.value.endsWith("] please"), `Inline insert must land at caret with single-space boundaries: ${JSON.stringify(midState.value)}`);
       assert.ok(!midState.value.includes("\n") && !midState.value.includes("\r"), `Inline insert must not add newlines: ${JSON.stringify(midState.value)}`);
       assert.equal(midState.start, midState.end, "Caret must be collapsed after inline insert");
       assert.equal(midState.value.slice(midState.end), " please", `Caret must sit immediately after inserted ref before trailing space: ${JSON.stringify(midState)}`);
@@ -568,7 +569,7 @@ async function runWorkspaceAgentsGate(browser) {
       await menu.waitFor({ state: "hidden" });
       await page.waitForFunction(() => (document.querySelector('.ws-cell[data-ws-designated="true"] .attachment-page__composer-textarea')?.value || "").includes("ag_k7v2aaab"));
       const selVal = await composerTa.inputValue();
-      assert.ok(selVal.startsWith("keep selected persea-agent handle=ag_k7v2aaab"), `Inline insert with active selection must insert at selectionEnd without deleting selection: ${JSON.stringify(selVal)}`);
+      assert.ok(selVal.startsWith("keep selected [tmux=s1 agent=antigravity ") && selVal.endsWith("]"), `Inline insert with active selection must insert at selectionEnd without deleting selection: ${JSON.stringify(selVal)}`);
       await composerTa.fill("");
     }
 
@@ -820,7 +821,7 @@ async function runStandaloneInsertScopeRaceGate(browser) {
         }
         const handle = decodeURIComponent(u.pathname.slice("/api/agent-sessions/".length, -4));
         const stagedPath = `/var/lib/persea-terminal-staging/local/file-${"b".repeat(32)}.json`;
-        const text = `persea-agent handle=${handle} realm=local kind=claude name="Session One" tmux=s1 sid=conv-s1 describe="persea-terminal agent describe ${handle} --json" metadata_json=${stagedPath}`;
+        const text = `[tmux=s1 agent=claude name="Session One" sid=conv-s1 handle=${handle} metadata_json=${stagedPath}]`;
         await route.fulfill({
           status: 201,
           contentType: "application/json",
@@ -904,9 +905,9 @@ async function runStandaloneInsertScopeRaceGate(browser) {
       await switcher.getByRole("tab", { name: /^Agents/ }).click();
       await switcher.locator(".persea-agent-row", { hasText: "Session One" }).locator('button[data-ref-action="insert"]').click();
       await switcher.waitFor({ state: "hidden" });
-      await page.waitForFunction(() => (document.querySelector(".attachment-page__composer-textarea")?.value || "").includes("compare (persea-agent "));
+      await page.waitForFunction(() => (document.querySelector(".attachment-page__composer-textarea")?.value || "").includes("compare ([tmux=s1 "));
       const inlineParens = await ta.inputValue();
-      assert.ok(inlineParens.startsWith("compare (persea-agent handle=ag_k7v2aaab") && inlineParens.endsWith(")"), `Switcher Agents tab inline insert must respect delimiter boundaries with no extra spaces/newlines: ${JSON.stringify(inlineParens)}`);
+      assert.ok(inlineParens.startsWith("compare ([tmux=s1 agent=claude ") && inlineParens.endsWith("])"), `Switcher Agents tab inline insert must respect delimiter boundaries with no extra spaces/newlines: ${JSON.stringify(inlineParens)}`);
       assert.ok(!inlineParens.includes("\n"), `Switcher inline insert must stay on one line: ${JSON.stringify(inlineParens)}`);
     }
 
@@ -1180,7 +1181,7 @@ async function runDashboardAgentsGate(browser) {
         if (!rec) { json(res, 404, { error: "agent_not_found" }); return true; }
         if (isRef && req.method === "POST") {
           const stagedPath = `/var/lib/persea-terminal-staging/local/file-${"b".repeat(32)}.json`;
-          json(res, 201, { handle, destination_realm: "local", file_staged: true, path: stagedPath, text: `persea-agent handle=${handle} realm=${rec.realm} kind=${rec.provider.kind} describe="persea-terminal agent describe ${handle} --json" metadata_json=${stagedPath}`, descriptor: { schema: "persea.agent-session/v1", ...rec } });
+          json(res, 201, { handle, destination_realm: "local", file_staged: true, path: stagedPath, text: `[tmux=${rec.terminals?.[0]?.name || "s1"} agent=${rec.provider.kind} handle=${handle} metadata_json=${stagedPath}]`, descriptor: { schema: "persea.agent-session/v1", ...rec } });
           return true;
         }
         if (req.method === "GET") { json(res, 200, rec); return true; }
@@ -1553,7 +1554,7 @@ async function runTerminalIdentityAgentsGate(browser) {
         if (u.pathname.endsWith("/ref") && route.request().method() === "POST") {
           const handle = decodeURIComponent(u.pathname.slice("/api/agent-sessions/".length, -4));
           const stagedPath = `/var/lib/persea-terminal-staging/local/file-${"c".repeat(32)}.json`;
-          const text = `persea-agent handle=${handle} realm=local kind=codex name="${s1Alias}" tmux=s1 sid=${s1Id} metadata_json=${stagedPath}`;
+          const text = `[tmux=s1 agent=codex name="${s1Alias}" sid=${s1Id} handle=${handle} metadata_json=${stagedPath}]`;
           await route.fulfill({
             status: 201,
             contentType: "application/json",
@@ -1746,7 +1747,7 @@ async function runTerminalIdentityAgentsGate(browser) {
       await stripRefBtn.click();
       await page.waitForFunction(() => window.__copiedTexts.length === 2);
       const copiedRef = await page.evaluate(() => window.__copiedTexts[1]);
-      assert.ok(copiedRef.includes("persea-agent handle=ag_k7v2aaab") && copiedRef.includes("metadata_json="), `Copy ref must copy materialized 1-line handoff ref: ${copiedRef}`);
+      assert.ok(copiedRef.startsWith("[tmux=s1 agent=codex ") && copiedRef.includes("handle=ag_k7v2aaab metadata_json=") && copiedRef.endsWith("]"), `Copy ref must copy materialized 1-line bracketed handoff ref: ${copiedRef}`);
 
       // Expand Info -> triggers single lazy history fetch with refresh=0 and renders Agent facts + Earlier agents.
       const infoToggle = page.getByRole("button", { name: "Session info", exact: true });

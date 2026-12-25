@@ -544,10 +544,16 @@ function encodeRefLineToken(value: string): string {
   return JSON.stringify(value);
 }
 
+function sanitizeRefNameBrackets(value: string): string {
+  return value.includes("[") || value.includes("]")
+    ? value.replace(/\[/g, "(").replace(/\]/g, ")")
+    : value;
+}
+
 /**
- * Formats a strictly single-line, shell-safe, human- and machine-readable
- * logfmt agent/terminal reference matching Go's `formatAgentRefLine`
- * (`internal/frontdoor/testdata/agent_ref_line.golden.json`).
+ * Formats a strictly single-line, bracket-delimited, shell-safe, human- and
+ * machine-readable logfmt agent/terminal reference matching Go's
+ * `formatAgentRefLine` (`internal/frontdoor/testdata/agent_ref_line.golden.json`).
  */
 export function formatAgentRefLine(fields: AgentRefLineFields): string {
   const rawHandle = sanitizeRefLineValue(fields.handle);
@@ -555,17 +561,17 @@ export function formatAgentRefLine(fields: AgentRefLineFields): string {
   const realm = sanitizeRefLineValue(fields.realm);
   const kind = canonicalAgentKind(sanitizeRefLineValue(fields.kind));
   const isAgent = handle !== "" || kind !== "";
-  const tag = isAgent ? "persea-agent" : "persea-terminal";
 
   let role = "";
   if (isAgent && fields.role) {
     const r = fields.role.trim().toLowerCase();
     if (r === "subagent" || r === "worker" || r === "ephemeral") role = r;
   }
-  const name = truncateRefRunes(sanitizeRefLineValue(fields.name), AGENT_REF_NAME_MAX_RUNES, true);
+  const name = truncateRefRunes(sanitizeRefNameBrackets(sanitizeRefLineValue(fields.name)), AGENT_REF_NAME_MAX_RUNES, true);
   const tmuxKey = fields.tmuxIsLast ? "last_tmux" : "tmux";
-  const tmuxVal = truncateRefRunes(sanitizeRefLineValue(fields.tmux), AGENT_REF_TMUX_MAX_RUNES, false);
+  const tmuxVal = truncateRefRunes(sanitizeRefLineValue(fields.tmux), AGENT_REF_TMUX_MAX_RUNES, true);
   const serverVal = handle === "" ? sanitizeRefLineValue(fields.server) : "";
+  const showRealm = realm !== "" && serverVal === "" && (Boolean(fields.crossRealm) || realm !== "local");
   const sidVal = isAgent && fields.sid && AGENT_REF_SAFE_SID_RE.test(fields.sid) ? fields.sid : "";
   const cwdVal = handle === "" ? truncateRefCWD(sanitizeRefLineValue(fields.cwd), AGENT_REF_CWD_MAX_RUNES) : "";
   let metadataJSONPath = "";
@@ -587,24 +593,23 @@ export function formatAgentRefLine(fields: AgentRefLineFields): string {
     includeRole: boolean,
     includeName: boolean,
     includeCWD: boolean,
-    includeTmux: boolean,
     includeSID: boolean,
     useJSON: boolean,
   ): string => {
-    const parts: string[] = [tag];
+    const parts: string[] = [];
     const add = (k: string, v: string): void => {
       if (!v) return;
       parts.push(`${k}=${encodeRefLineToken(v)}`);
     };
-    if (handle) add("handle", handle);
-    if (realm) add("realm", realm);
-    if (kind) add("kind", kind);
+    if (tmuxVal) add(tmuxKey, tmuxVal);
+    if (kind) add("agent", kind);
+    if (showRealm) add("realm", realm);
     if (includeRole && role) add("role", role);
     if (includeName && name) add("name", name);
-    if (includeTmux && tmuxVal) add(tmuxKey, tmuxVal);
     if (serverVal) add("server", serverVal);
     if (includeSID && sidVal) add("sid", sidVal);
     if (includeCWD && cwdVal) add("cwd", cwdVal);
+    if (handle) add("handle", handle);
     if (fields.crossRealm && handle) {
       if (useJSON && metadataJSONPath) {
         add("metadata_json", metadataJSONPath);
@@ -613,26 +618,28 @@ export function formatAgentRefLine(fields: AgentRefLineFields): string {
         add("lookup", "source_realm_only");
       }
     } else if (handle) {
-      if (describeCmd) add("describe", describeCmd);
       if (useJSON && metadataJSONPath) add("metadata_json", metadataJSONPath);
+      else if (describeCmd) add("describe", describeCmd);
     }
-    return parts.join(" ");
+    return parts.length === 0 ? "" : `[${parts.join(" ")}]`;
   };
 
-  const steps: ReadonlyArray<readonly [boolean, boolean, boolean, boolean, boolean, boolean]> = [
-    [true, true, true, true, true, true],
-    [true, true, false, true, true, true],
-    [true, false, false, true, true, true],
-    [false, false, false, true, true, true],
-    [false, false, false, false, true, true],
-    [false, false, false, false, false, true],
-    [false, false, false, true, true, false],
-    [false, false, false, false, true, false],
-    [false, false, false, false, false, false],
+  // Progressive drop order under the 512-rune budget.
+  // tmux, agent, realm, and handle are never dropped; metadata_json is never truncated.
+  const steps: ReadonlyArray<readonly [boolean, boolean, boolean, boolean, boolean]> = [
+    [true, true, true, true, true],
+    [true, true, false, true, true],
+    [true, false, false, true, true],
+    [false, false, false, true, true],
+    [false, false, false, false, true],
+    [true, true, false, true, false],
+    [true, false, false, true, false],
+    [false, false, false, true, false],
+    [false, false, false, false, false],
   ];
   let line = "";
-  for (const [r, n, c, t, s, j] of steps) {
-    line = build(r, n, c, t, s, j);
+  for (const [r, n, c, s, j] of steps) {
+    line = build(r, n, c, s, j);
     if (Array.from(line).length <= AGENT_REF_LINE_MAX_RUNES) return line;
   }
   return line;
@@ -684,6 +691,7 @@ export function formatAgentHandoffBlock(
   const cwdVal = opts?.omitCwd ? undefined : (session.agent?.launchCwd || session.panePath);
   if (session.agent) {
     return formatAgentRefLine({
+      realm: session.realm,
       kind: session.agent.kind,
       ...(session.agent.role ? { role: session.agent.role } : {}),
       ...(termAlias && termAlias !== session.name ? { name: termAlias } : {}),
@@ -691,13 +699,16 @@ export function formatAgentHandoffBlock(
       ...(serverVal ? { server: serverVal } : {}),
       ...(session.agent.id ? { sid: session.agent.id } : {}),
       ...(cwdVal ? { cwd: cwdVal } : {}),
+      ...(opts?.crossRealm ? { crossRealm: true } : {}),
     });
   }
   return formatAgentRefLine({
+    realm: session.realm,
     ...(termAlias && termAlias !== session.name ? { name: termAlias } : {}),
     tmux: session.name,
     ...(serverVal ? { server: serverVal } : {}),
     ...(cwdVal ? { cwd: cwdVal } : {}),
+    ...(opts?.crossRealm ? { crossRealm: true } : {}),
   });
 }
 

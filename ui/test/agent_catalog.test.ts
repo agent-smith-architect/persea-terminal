@@ -193,8 +193,9 @@ function equal<T>(actual: T, expected: T, message?: string): void {
   const handoff = formatAgentHandoffBlock(session, ["Backend", "Release"]);
   assert(!handoff.includes("\n") && !handoff.includes("\r"), "handoff must be strictly 1 line");
   assert(!handoff.includes("persea:v1:"), "handoff must NEVER emit ugly base64 persea:v1 blobs");
-  assert(handoff.startsWith("persea-agent handle=ag_k7v2aaab realm=local kind=antigravity "), `unexpected 1-line handoff: ${handoff}`);
-  assert(handoff.includes('describe="persea-terminal agent describe ag_k7v2aaab --json"'), "handoff uses crisp short handle describe command");
+  assert(handoff.startsWith('[tmux="dev 1; $ (id)" agent=antigravity ') && handoff.endsWith("]"), `unexpected 1-line handoff: ${handoff}`);
+  assert(handoff.includes('handle=ag_k7v2aaab describe="persea-terminal agent describe ag_k7v2aaab --json"'), "handoff uses crisp short handle describe command");
+  assert(!handoff.includes("realm=local"), "same-realm local handoff must omit redundant realm=local");
   assert(!handoff.includes("$(subshell)") && !handoff.includes("`backtick`"), "shell metacharacters neutralized in handoff");
 
   // Cross-language golden parity with Go formatAgentRefLine.
@@ -219,7 +220,7 @@ function equal<T>(actual: T, expected: T, message?: string): void {
     };
     expected: string;
   }>;
-  assert(goldenCases.length >= 12, "all 12 golden vectors loaded");
+  assert(goldenCases.length >= 18, "all 18 golden vectors loaded");
   for (const tc of goldenCases) {
     const actual = formatAgentRefLine({
       ...(tc.input.handle !== undefined ? { handle: tc.input.handle } : {}),

@@ -418,6 +418,15 @@ assertEqual(resolveSingleSelectedUrl("javascript:alert(1)"), undefined);
     { row: 1, startCol: 0, endCol: 17 },
   ]);
 
+  // Bracketed compact agent ref: trailing `]` after metadata_json path strips cleanly.
+  const refLine = "[tmux=he7 agent=antigravity name=Terminal handle=ag_k7v2aaab metadata_json=/var/lib/persea-terminal-staging/local/file-1234.json]";
+  const refSrc = bufferLineSource(makeMockBuffer(refLine.length, [asciiRow(refLine, refLine.length)]), refLine.length);
+  const pathStart = refLine.indexOf("/var/lib/");
+  const refResolved = resolveLinkAt(refSrc, 0, pathStart + 10, { filePreviewUrl: previewBase });
+  assertEqual(refResolved?.kind, "file");
+  assertEqual(refResolved?.raw, "/var/lib/persea-terminal-staging/local/file-1234.json");
+  assertEqual(refResolved?.copyText, "/var/lib/persea-terminal-staging/local/file-1234.json");
+
   // False positives: relative word/path, HTTP(S) URLs, single segments must not mis-classify as file links.
   const fpCols = 64;
   const fpRow = asciiRow("rel foo/bar/baz.ts and https://example.com/a/b and /api end", fpCols);

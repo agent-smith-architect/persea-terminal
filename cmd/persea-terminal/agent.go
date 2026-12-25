@@ -739,7 +739,7 @@ func runAgentCommand(args []string, stdout, stderr io.Writer) error {
 		if status != http.StatusOK {
 			msg := strings.TrimSpace(string(body))
 			if status == http.StatusNotFound && strings.Contains(msg, "agent_not_found") {
-				return fmt.Errorf("describe failed (HTTP %d): %s (handle not found, or it belongs to another realm; check realm=)", status, msg)
+				return fmt.Errorf("describe failed (HTTP %d): %s (handle not found, or it belongs to another realm)", status, msg)
 			}
 			return fmt.Errorf("describe failed (HTTP %d): %s", status, msg)
 		}
