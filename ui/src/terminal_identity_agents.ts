@@ -269,6 +269,7 @@ export class TerminalIdentityAgents {
   private readonly liveNowInCode: HTMLElement;
   private readonly liveNowInCopyBtn: CopyButtonParts;
   private readonly liveStaticRows: HTMLDivElement;
+  private readonly liveStaticDisposers: Array<() => void> = [];
   private liveStaticKey = "";
   private currentLaunchDir = "";
   private currentNowIn = "";
@@ -580,10 +581,15 @@ export class TerminalIdentityAgents {
     this.details.hidden = true;
   }
 
+  private clearLiveStaticDisposers(): void {
+    for (const dispose of this.liveStaticDisposers.splice(0)) dispose();
+  }
+
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
     this.abortHistoryFetch();
+    this.clearLiveStaticDisposers();
     this.clearEarlierRows();
     this.stripIdBtn.feedback.dispose();
     this.stripIdBtn.disposeTap();
@@ -870,6 +876,7 @@ export class TerminalIdentityAgents {
     const key = rows.map((r) => `${r.term}:${r.value}:${r.title ?? ""}:${r.lineageHandle ?? ""}`).join("\n");
     if (this.liveStaticKey !== key) {
       this.liveStaticKey = key;
+      this.clearLiveStaticDisposers();
       this.liveStaticRows.replaceChildren(...rows.map((item) => {
         const row = document.createElement("div");
         row.className = "persea-unified-identity__row";
@@ -891,12 +898,13 @@ export class TerminalIdentityAgents {
             btn.textContent = item.value;
           }
           const targetHandle = item.lineageHandle;
-          btn.addEventListener("click", (ev) => {
-            ev.preventDefault();
-            ev.stopPropagation();
-            if (this.disposed || !this.host.isLive()) return;
-            this.host.openAgents({ agent: targetHandle, view: "lineage" });
-          });
+          this.liveStaticDisposers.push(bindTapActivation(
+            btn,
+            () => this.host.openAgents({ agent: targetHandle, view: "lineage" }),
+            () => undefined,
+            () => !this.disposed && this.host.isLive(),
+            this.host.interactionGeneration,
+          ));
           dd.append(btn);
         } else if (item.code) {
           const code = document.createElement("code");
