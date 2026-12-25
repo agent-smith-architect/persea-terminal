@@ -554,6 +554,7 @@ function sanitizeRefNameBrackets(value: string): string {
  * Formats a strictly single-line, bracket-delimited, shell-safe, human- and
  * machine-readable logfmt agent/terminal reference matching Go's
  * `formatAgentRefLine` (`internal/frontdoor/testdata/agent_ref_line.golden.json`).
+ * An omitted `realm=` field implies `realm=local` (same-realm local default).
  */
 export function formatAgentRefLine(fields: AgentRefLineFields): string {
   const rawHandle = sanitizeRefLineValue(fields.handle);
@@ -567,7 +568,9 @@ export function formatAgentRefLine(fields: AgentRefLineFields): string {
     const r = fields.role.trim().toLowerCase();
     if (r === "subagent" || r === "worker" || r === "ephemeral") role = r;
   }
-  const name = truncateRefRunes(sanitizeRefNameBrackets(sanitizeRefLineValue(fields.name)), AGENT_REF_NAME_MAX_RUNES, true);
+  // Rewrite brackets BEFORE sanitizeRefLineValue so hostile "$[id]" is
+  // neutralized to "$ (id)" instead of re-creating shell substitution.
+  const name = truncateRefRunes(sanitizeRefLineValue(sanitizeRefNameBrackets(fields.name ?? "")), AGENT_REF_NAME_MAX_RUNES, true);
   const tmuxKey = fields.tmuxIsLast ? "last_tmux" : "tmux";
   const tmuxVal = truncateRefRunes(sanitizeRefLineValue(fields.tmux), AGENT_REF_TMUX_MAX_RUNES, true);
   const serverVal = handle === "" ? sanitizeRefLineValue(fields.server) : "";

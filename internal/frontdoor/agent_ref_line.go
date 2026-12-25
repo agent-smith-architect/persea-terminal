@@ -135,6 +135,7 @@ func sanitizeRefNameBrackets(s string) string {
 // human-readable and machine-parseable logfmt agent or terminal reference,
 // shared identically with TypeScript via
 // internal/frontdoor/testdata/agent_ref_line.golden.json.
+// An omitted `realm=` field implies `realm=local` (same-realm local default).
 func formatAgentRefLine(f agentRefLineFields) string {
 	handle := sanitizeRefLineValue(f.Handle)
 	if handle != "" && !proto.ValidAgentHandle(handle) {
@@ -150,7 +151,10 @@ func formatAgentRefLine(f agentRefLineFields) string {
 			role = r
 		}
 	}
-	name := truncateRefRunes(sanitizeRefNameBrackets(sanitizeRefLineValue(f.Name)), agentRefNameMaxRunes, true)
+	// Rewrite brackets BEFORE sanitizeRefLineValue so hostile "$[id]" becomes
+	// "$(id)" first and is then neutralized to "$ (id)" instead of recreating
+	// shell command substitution after neutralization.
+	name := truncateRefRunes(sanitizeRefLineValue(sanitizeRefNameBrackets(f.Name)), agentRefNameMaxRunes, true)
 	tmuxKey := "tmux"
 	if f.TmuxIsLast {
 		tmuxKey = "last_tmux"

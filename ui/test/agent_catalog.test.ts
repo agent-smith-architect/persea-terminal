@@ -198,6 +198,13 @@ function equal<T>(actual: T, expected: T, message?: string): void {
   assert(!handoff.includes("realm=local"), "same-realm local handoff must omit redundant realm=local");
   assert(!handoff.includes("$(subshell)") && !handoff.includes("`backtick`"), "shell metacharacters neutralized in handoff");
 
+  // Cross-realm fallbacks (both registered and handle-less) must keep realm= and omit cwd=.
+  const crossReg = formatAgentHandoffBlock(session, [], { crossRealm: true, omitCwd: true });
+  assert(crossReg.includes("realm=local") && crossReg.includes("lookup=source_realm_only") && !crossReg.includes("describe=") && !crossReg.includes("cwd="), `cross-realm registered fallback wrong: ${crossReg}`);
+  const { handle: _h, ...unregAgent } = session.agent!;
+  const crossUnreg = formatAgentHandoffBlock({ ...session, agent: unregAgent }, [], { crossRealm: true, omitCwd: true });
+  assert(crossUnreg.includes("realm=local") && !crossUnreg.includes("cwd="), `cross-realm handle-less fallback wrong: ${crossUnreg}`);
+
   // Cross-language golden parity with Go formatAgentRefLine.
   const goldenPath = path.join(nodeProcess.cwd(), "..", "internal", "frontdoor", "testdata", "agent_ref_line.golden.json");
   const goldenCases = JSON.parse(fs.readFileSync(goldenPath, "utf8")) as Array<{
@@ -220,7 +227,7 @@ function equal<T>(actual: T, expected: T, message?: string): void {
     };
     expected: string;
   }>;
-  assert(goldenCases.length >= 18, "all 18 golden vectors loaded");
+  assert(goldenCases.length >= 21, "all 21 golden vectors loaded");
   for (const tc of goldenCases) {
     const actual = formatAgentRefLine({
       ...(tc.input.handle !== undefined ? { handle: tc.input.handle } : {}),

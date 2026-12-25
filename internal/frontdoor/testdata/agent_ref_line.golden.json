@@ -148,6 +148,43 @@
     "expected": "[tmux=he3 agent=codex name=\"(P1) Fix parser\" handle=ag_k3m7p2qx metadata_json=/tmp/ref.json]"
   },
   {
+    "name": "name_dollar_bracket_neutralized",
+    "input": {
+      "handle": "ag_k3m7p2qx",
+      "realm": "local",
+      "kind": "codex",
+      "name": "fix $[id]",
+      "tmux": "he3",
+      "json_path": "/tmp/ref.json"
+    },
+    "expected": "[tmux=he3 agent=codex name=\"fix $ (id)\" handle=ag_k3m7p2qx metadata_json=/tmp/ref.json]"
+  },
+  {
+    "name": "cross_realm_plain_terminal_with_server_omits_realm",
+    "input": {
+      "realm": "local",
+      "tmux": "build-01",
+      "name": "Build logs",
+      "server": "local/extra",
+      "cross_realm": true
+    },
+    "expected": "[tmux=build-01 name=\"Build logs\" server=local/extra]"
+  },
+  {
+    "name": "intermediate_budget_drops_name_keeping_role_and_metadata_json",
+    "input": {
+      "handle": "ag_k3m7p2qx",
+      "realm": "local",
+      "kind": "codex",
+      "role": "subagent",
+      "name": "This operator alias is forty chars wide!",
+      "tmux": "pane-9",
+      "sid": "019a2b7c-5d1e-7f00-9c1a-2b3c4d5e6f70",
+      "json_path": "/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc/dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee/fffffffffffffffffffffffffffffffffffffffffffff/file-1234.json"
+    },
+    "expected": "[tmux=pane-9 agent=codex role=subagent sid=019a2b7c-5d1e-7f00-9c1a-2b3c4d5e6f70 handle=ag_k3m7p2qx metadata_json=/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc/dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee/fffffffffffffffffffffffffffffffffffffffffffff/file-1234.json]"
+  },
+  {
     "name": "tmux_bracket_preserved_and_quoted",
     "input": {
       "handle": "ag_k3m7p2qx",

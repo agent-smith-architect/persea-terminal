@@ -134,6 +134,7 @@ import {
   effectiveLiveAgentActivity,
   formatAgentDateTimeTooltip,
   formatAgentHandoffBlock,
+  formatAgentRefLine,
   formatAgentTime,
   formatAgentTooltip,
   isAgentPathCopyable,
@@ -7187,7 +7188,12 @@ export class Dashboard {
         ? formatAgentHandoffBlock(entry.liveSession, this.workspaceNamesForSession(entry.liveSession), { crossRealm, omitCwd: crossRealm })
         : entry.record
           ? formatRecordFallbackRefText(entry.record, { crossRealm })
-          : `Persea agent · ${entry.providerLabel}`
+          : formatAgentRefLine({
+            kind: entry.providerKind,
+            ...(entry.displayTitle ? { name: entry.displayTitle } : {}),
+            ...(entry.handle ? { handle: entry.handle } : {}),
+            ...(crossRealm ? { crossRealm: true } : {}),
+          })
     );
     const fallbackText = buildFallbackText(false);
     const sourceRealm = (entry.status === "live" ? entry.liveSession?.realm : undefined) ?? entry.record?.realm ?? entry.liveSession?.realm;
