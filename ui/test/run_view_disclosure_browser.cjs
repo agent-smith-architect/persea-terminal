@@ -787,8 +787,12 @@ async function main() {
       const ctx1 = await browser.newContext({ viewport: { width: 1280, height: 800 }, ignoreHTTPSErrors: true });
       const p1 = await ctx1.newPage();
       const errs1 = [];
+      const mathFontRequests = [];
       p1.on("pageerror", (e) => errs1.push(String(e)));
       p1.on("console", (m) => { if (m.type() === "error") errs1.push(m.text()); });
+      p1.on("request", (req) => {
+        if (/PerseaMonoMath/i.test(req.url())) mathFontRequests.push(req.url());
+      });
       const url = `${fixture.origin}/terminal?engine=unified-dev#${new URLSearchParams({ handle: session.handles.control, mode: "control", history: "1000", name: session.name, draft_scope: fixture.draftScope, engine: "unified-dev" })}`;
       await p1.goto(url, { waitUntil: "load" });
       await p1.waitForFunction(() => document.querySelector(".xterm-rows")?.textContent?.includes("fixture-live"));
@@ -811,8 +815,89 @@ async function main() {
         };
       });
       assert(typo.regularLoaded && typo.boldLoaded && typo.fontFamily.includes("Persea Mono")
+        && typo.fontFamily.includes("Persea Mono Math")
         && typo.ligatures === "none" && typo.seamPx <= 0.5 && errs1.length === 0,
       `bundled typography check failed (${ENGINE}): ${JSON.stringify({ typo, errs1 })}`);
+      assert(mathFontRequests.length === 0,
+        `lazy Persea Mono Math fallback must not download on ASCII/box-drawing pages (${ENGINE}): ${JSON.stringify(mathFontRequests)}`);
+
+      // 1b. Lazy math/subscript fallback loads on demand for U+209B (ₛ), U+1D62 (ᵢ),
+      //     U+1D63 (ᵣ), bold subscripts, and extra math symbols (𝟙, ⊨, ∮), AND clears
+      //     xterm's WidthCache once FontFace.loaded resolves so columns stay aligned.
+      let releaseMathFonts;
+      const mathFontGate = new Promise((resolve) => { releaseMathFonts = resolve; });
+      let heldMathReqs = 0;
+      await p1.route(/PerseaMonoMath.*\.woff2/, async (route) => {
+        heldMathReqs += 1;
+        await mathFontGate;
+        await route.continue();
+      });
+      await p1.evaluate(() => {
+        const rows = document.querySelector(".xterm-rows");
+        window.__perseaMathFontRefreshes = 0;
+        const obs = new MutationObserver(() => {
+          window.__perseaMathFontRefreshes += 1;
+        });
+        obs.observe(rows, { attributes: true, attributeFilter: ["style"] });
+        window.__perseaMathFontObs = obs;
+      });
+      const mathLines = [
+        "AAAAAAAAAA|ref",
+        "ₛᵢᵣₛᵢᵣₛᵢᵣₛ|sub",
+        "⊨⊨⊨⊨⊨⊨⊨⊨⊨⊨|ent",
+        "𝟙𝟙𝟙𝟙𝟙𝟙𝟙𝟙𝟙𝟙|one",
+        "∮∮∮∮∮∮∮∮∮∮|int",
+        "\x1b[1mₛᵢᵣₛᵢᵣₛᵢᵣₛ|bsub\x1b[0m",
+        "𝔼[Xᵢₛᵣ] = \x1b[1mdᵢₛ\x1b[0m[ eₛᵣ Bᵢₛᵣ + bᵢₛᵣ ]  𝟙 ⊨",
+      ];
+      await control({ writeLive: Buffer.from(`\r\n${mathLines.join("\r\n")}\r\n`, "utf8").toString("binary") });
+      await p1.waitForFunction(() => document.querySelector(".xterm-rows")?.textContent?.includes("𝔼[Xᵢₛᵣ]"));
+      await p1.waitForFunction(() => true);
+      // Let initial render settle while math font is still in flight so xterm
+      // caches fallback widths before Persea Mono Math arrives.
+      await delay(120);
+      assert(heldMathReqs >= 2, `expected held lazy Persea Mono Math requests (${ENGINE}), got ${heldMathReqs}`);
+      const refreshesBeforeRelease = await p1.evaluate(() => window.__perseaMathFontRefreshes);
+      releaseMathFonts();
+      await p1.waitForFunction(() => (
+        document.fonts.check('400 14px "Persea Mono Math"', "ₛ")
+        && document.fonts.check('700 14px "Persea Mono Math"', "ₛ")
+        && document.fonts.check('400 14px "Persea Mono Math"', "𝟙")
+      ), null, { timeout: 8_000 });
+      await p1.waitForFunction(
+        (before) => window.__perseaMathFontRefreshes > before,
+        refreshesBeforeRelease,
+        { timeout: 5_000 },
+      );
+      await delay(100);
+      const colAlign = await p1.evaluate(() => {
+        window.__perseaMathFontObs?.disconnect();
+        const out = {};
+        for (const row of document.querySelector(".xterm-rows").children) {
+          const m = /\|(ref|sub|ent|one|int|bsub)/.exec(row.textContent || "");
+          if (!m) continue;
+          const walker = document.createTreeWalker(row, NodeFilter.SHOW_TEXT);
+          let node;
+          while ((node = walker.nextNode())) {
+            const idx = node.data.indexOf("|");
+            if (idx < 0) continue;
+            const range = document.createRange();
+            range.setStart(node, idx);
+            range.setEnd(node, idx + 1);
+            out[m[1]] = +(range.getBoundingClientRect().left - row.getBoundingClientRect().left).toFixed(2);
+            break;
+          }
+        }
+        return out;
+      });
+      for (const k of ["sub", "ent", "one", "int", "bsub"]) {
+        assert(
+          typeof colAlign.ref === "number" && typeof colAlign[k] === "number" && Math.abs(colAlign[k] - colAlign.ref) <= 2.5,
+          `column alignment drifted after Persea Mono Math loaded (${ENGINE}): ${JSON.stringify(colAlign)}`,
+        );
+      }
+      assert(mathFontRequests.length >= 2 && errs1.length === 0,
+        `lazy Persea Mono Math failed to fetch cleanly on demand (${ENGINE}): ${JSON.stringify({ mathFontRequests, errs1 })}`);
       await ctx1.close();
 
       // 2. Delayed font load (>1200ms boot gate timeout) + late load recovery

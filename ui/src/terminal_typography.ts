@@ -12,8 +12,9 @@ export const TERMINAL_FONT_LABELS: Readonly<Record<TerminalFontChoice, string>> 
 });
 
 export const PERSEA_MONO_FAMILY = "Persea Mono";
-export const PERSEA_MONO_STACK = '"Persea Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace';
-export const SYSTEM_MONO_STACK = "ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace";
+export const PERSEA_MONO_MATH_FAMILY = "Persea Mono Math";
+export const PERSEA_MONO_STACK = '"Persea Mono", "Persea Mono Math", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace';
+export const SYSTEM_MONO_STACK = 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Persea Mono Math", monospace';
 
 export function isTerminalFontChoice(value: unknown): value is TerminalFontChoice {
   return value === "persea-mono" || value === "system";
@@ -32,6 +33,28 @@ let fontLoadInFlight: Promise<boolean> | undefined;
 let fontLoaded = false;
 let loadingDoneBound = false;
 const lateLoadListeners = new Set<() => void>();
+const watchedMathFaces = new WeakSet<FontFace>();
+
+function watchMathFallbackFaces(fonts: FontFaceSet): void {
+  try {
+    fonts.forEach((face) => {
+      if (normalizeFontFamilyName(face.family) !== PERSEA_MONO_MATH_FAMILY) return;
+      if (watchedMathFaces.has(face)) return;
+      watchedMathFaces.add(face);
+      if (face.status === "loaded") return;
+      // Observing FontFace.loaded does NOT trigger a network fetch; it stays
+      // lazy until a glyph in unicode-range renders, and resolves in both
+      // Chromium and WebKit (unlike FontFaceSet "loadingdone" on WebKit).
+      void face.loaded.then(() => {
+        notifyLateLoad();
+      }).catch(() => {
+        /* fallback font load failure stays non-fatal */
+      });
+    });
+  } catch {
+    /* ignore degraded FontFaceSet implementations */
+  }
+}
 
 function notifyLateLoad(): void {
   cellMetricCache.clear();
@@ -107,6 +130,7 @@ function startFontLoad(): Promise<boolean> {
     return Promise.resolve(false);
   }
   const fonts = document.fonts;
+  watchMathFallbackFaces(fonts);
   if (hasLoadedPerseaMono(fonts)) {
     fontLoaded = true;
     return Promise.resolve(true);
@@ -114,6 +138,7 @@ function startFontLoad(): Promise<boolean> {
   if (!loadingDoneBound && typeof fonts.addEventListener === "function") {
     loadingDoneBound = true;
     fonts.addEventListener("loadingdone", () => {
+      watchMathFallbackFaces(fonts);
       if (!fontLoaded && hasLoadedRegularPerseaMono(fonts)) {
         fontLoaded = true;
         notifyLateLoad();
@@ -123,6 +148,7 @@ function startFontLoad(): Promise<boolean> {
   fontLoadInFlight = (async (): Promise<boolean> => {
     if (perseaMonoFaces(fonts).length === 0) {
       await waitForPendingStylesheets();
+      watchMathFallbackFaces(fonts);
     }
     if (hasLoadedPerseaMono(fonts)) {
       fontLoaded = true;
@@ -168,6 +194,9 @@ export async function ensureTerminalFontsLoaded(timeoutMs = 1_200): Promise<bool
  */
 export function onTerminalFontsLateLoad(callback: () => void): () => void {
   lateLoadListeners.add(callback);
+  if (typeof document !== "undefined" && "fonts" in document && document.fonts) {
+    watchMathFallbackFaces(document.fonts);
+  }
   return () => {
     lateLoadListeners.delete(callback);
   };
