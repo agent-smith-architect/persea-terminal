@@ -300,8 +300,15 @@ export class TerminalReaderSplit {
       const cur = this.scroller.scrollTop;
       const curMaxTop = Math.max(0, this.scroller.scrollHeight - this.scroller.clientHeight);
       const movedUp = this.lastWrittenScrollTop >= 0 && cur < this.lastWrittenScrollTop - 1 && cur < curMaxTop - 1;
+      const movedDown = this.lastWrittenScrollTop >= 0 && cur > this.lastWrittenScrollTop + 1;
       this.lastWrittenScrollTop = cur;
-      this.followTail = movedUp ? false : this.isNearBottom();
+      if (movedUp) {
+        this.followTail = false;
+      } else if (movedDown && this.isNearBottom()) {
+        this.followTail = true;
+      } else if (!this.isNearBottom()) {
+        this.followTail = false;
+      }
       this.syncLiveButton();
       this.syncNow();
     };
@@ -422,7 +429,7 @@ export class TerminalReaderSplit {
           : rawTargetRow;
         const maxTop = Math.max(0, this.scroller.scrollHeight - this.scroller.clientHeight);
         this.writeScrollTop(Math.max(0, Math.min(maxTop, READER_PAD_Y + targetVisRow * (this.lastCellHeight || state.cellHeight))));
-        this.followTail = this.isNearBottom();
+        this.followTail = maxTop > 1 && this.isNearBottom();
         this.syncLiveButton();
         this.sync(state);
       }

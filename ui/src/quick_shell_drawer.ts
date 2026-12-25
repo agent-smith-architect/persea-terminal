@@ -3641,9 +3641,19 @@ export class QuickShellDrawer {
         this.reconcileServerState(listed, { fromDiscovery: false });
       }
       if (this.isTombstoned(id)) return;
-      const liveEntry = this.entries.find((e) => e.id === id);
+      let liveEntry = this.entries.find((e) => e.id === id);
       const freshRecord = listed.shells.find((s) => s.draftScope === id);
       if (!liveEntry || !freshRecord) {
+        if (liveEntry) {
+          const srvStatus = ephemeralServerStatus(listed, liveEntry.targetRealm, liveEntry.targetServer);
+          if (srvStatus !== "error") {
+            // A concurrent sibling mutation (e.g. another tab's WebSocket exiting)
+            // bumped mutationSeq and skipped reconcileServerState, but the healthy
+            // server response still confirmed this unattached tab is gone.
+            this.removeEntry(id, false, srvStatus === "disabled");
+            liveEntry = undefined;
+          }
+        }
         if (!liveEntry) {
           // Stale unattached tab confirmed gone on server: quiet removal + toast, never auto-attach dormant sibling.
           await this.notifyDisappearedShell(id);
