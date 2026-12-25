@@ -559,9 +559,7 @@ func (s *Server) resolveSourceStartDirectory(server config.TmuxServer, source *p
 	var rawPath string
 	if pidStr, ok := sessionField(server, d.ID, "#{pane_pid}"); ok {
 		if panePID, err := strconv.Atoi(strings.TrimSpace(pidStr)); err == nil && panePID > 0 {
-			if target, err := os.Readlink(fmt.Sprintf("/proc/%d/cwd", panePID)); err == nil && target != "" {
-				rawPath = target
-			}
+			rawPath = resolvePaneForegroundCWD(panePID)
 		}
 	}
 	if rawPath == "" {

@@ -234,6 +234,27 @@ func readFullProcStat(procRoot string, pid int) (fullProcInfo, error) {
 	}, nil
 }
 
+// resolvePaneForegroundCWD returns the kernel working directory of the pane's
+// foreground process group (TPGID) when readable and different from panePID,
+// falling back to panePID's own /proc/<pid>/cwd. This matches tmux's foreground
+// pane_current_path without trusting terminal escape sequences (OSC 7).
+func resolvePaneForegroundCWD(panePID int) string {
+	if panePID <= 0 {
+		return ""
+	}
+	if stat, err := readFullProcStat("/proc", panePID); err == nil && stat.TPGID > 0 && stat.TPGID != panePID {
+		if target, err := os.Readlink(fmt.Sprintf("/proc/%d/cwd", stat.TPGID)); err == nil && target != "" {
+			if info, err := os.Stat(target); err == nil && info.IsDir() {
+				return target
+			}
+		}
+	}
+	if target, err := os.Readlink(fmt.Sprintf("/proc/%d/cwd", panePID)); err == nil && target != "" {
+		return target
+	}
+	return ""
+}
+
 func scanUIDProcesses(ctx context.Context, procRoot string, expectedUID uint32) (map[int]fullProcInfo, bool) {
 	if ctx != nil && ctx.Err() != nil {
 		return nil, false
