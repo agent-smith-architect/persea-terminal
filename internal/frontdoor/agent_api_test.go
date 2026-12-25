@@ -542,3 +542,94 @@ func TestStripANSITextAndEncodeAgentKeys(t *testing.T) {
 		t.Fatalf("expected unsupported key error")
 	}
 }
+
+func TestAgentInputSplitsEnterAndAbortsEnterOnHumanTakeover(t *testing.T) {
+	dir, brokerSock, tmuxSrv := startRealBrokerForAgentTest(t)
+	s, _ := newAgentTestFrontServer(t, dir, brokerSock)
+	s.agentInputEnterDelay = 250 * time.Millisecond
+	h := s.handler()
+	uid := uint32(os.Geteuid())
+
+	csrfRec := doSecuredFrontRequest(h, uid, http.MethodGet, "/api/csrf", nil, nil, "", nil)
+	if csrfRec.Code != http.StatusNoContent {
+		t.Fatalf("csrf GET failed: %d", csrfRec.Code)
+	}
+	var csrfCookieObj *http.Cookie
+	for _, c := range csrfRec.Result().Cookies() {
+		if c.Name == csrfCookie {
+			csrfCookieObj = c
+		}
+	}
+	if csrfCookieObj == nil {
+		t.Fatalf("missing CSRF cookie")
+	}
+	csrf := csrfCookieObj.Value
+
+	// Wait briefly for tmux's sh pane to become visible.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		ov := doSecuredFrontRequest(h, uid, http.MethodGet, "/api/agent/v1/overview", nil, csrfCookieObj, csrf, nil)
+		if ov.Code == http.StatusOK && strings.Contains(ov.Body.String(), `"pane_command":"sh"`) {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	// 1. Text + enter=true must pause for agentInputEnterDelay before submitting CR
+	//    so TUI paste-burst detectors do not swallow CR as a pasted newline.
+	cmdText := "printf 'SPLIT_ENTER_VERIFIED\\n'"
+	start := time.Now()
+	sendRec := doSecuredFrontRequest(h, uid, http.MethodPost, "/api/agent/v1/sessions/main/default/work/input", map[string]any{
+		"text":           cmdText,
+		"enter":          true,
+		"expect_command": "sh",
+		"agent_id":       "split-tester",
+	}, csrfCookieObj, csrf, nil)
+	elapsed := time.Since(start)
+	if sendRec.Code != http.StatusOK {
+		t.Fatalf("split enter send failed: %d %s", sendRec.Code, sendRec.Body.String())
+	}
+	if elapsed < 200*time.Millisecond {
+		t.Fatalf("expected >=200ms settle delay between text and Enter, got %v", elapsed)
+	}
+	var sendResp struct {
+		OK        bool `json:"ok"`
+		BytesSent int  `json:"bytes_sent"`
+	}
+	if err := json.Unmarshal(sendRec.Body.Bytes(), &sendResp); err != nil {
+		t.Fatal(err)
+	}
+	if !sendResp.OK || sendResp.BytesSent != len(cmdText)+1 {
+		t.Fatalf("unexpected split-enter response: %+v (want bytes_sent=%d)", sendResp, len(cmdText)+1)
+	}
+	waitRec := doSecuredFrontRequest(h, uid, http.MethodPost, "/api/agent/v1/sessions/main/default/work/wait", map[string]any{
+		"match":      "SPLIT_ENTER_VERIFIED",
+		"timeout_ms": 3000,
+	}, csrfCookieObj, csrf, nil)
+	if waitRec.Code != http.StatusOK {
+		t.Fatalf("split-enter output never appeared: %d %s", waitRec.Code, waitRec.Body.String())
+	}
+
+	// 2. If the operator takes over during the settle delay before CR is sent,
+	//    the front door must abort Enter with 409 human_active and never execute.
+	markerFile := filepath.Join(dir, "must_not_exist")
+	s.agentInputEnterDelay = 350 * time.Millisecond
+	go func() {
+		time.Sleep(100 * time.Millisecond)
+		s.agentActivity.humanTakeover("main", "default", "work", 5*time.Minute)
+	}()
+	abortRec := doSecuredFrontRequest(h, uid, http.MethodPost, "/api/agent/v1/sessions/main/default/work/input", map[string]any{
+		"text":           "touch " + markerFile,
+		"enter":          true,
+		"expect_command": "sh",
+		"agent_id":       "split-tester",
+	}, csrfCookieObj, csrf, nil)
+	if abortRec.Code != http.StatusConflict || !strings.Contains(abortRec.Body.String(), `"human_active"`) {
+		t.Fatalf("expected 409 human_active aborting Enter during settle delay, got %d %s", abortRec.Code, abortRec.Body.String())
+	}
+	time.Sleep(150 * time.Millisecond)
+	if _, err := os.Stat(markerFile); !os.IsNotExist(err) {
+		out, _ := exec.Command("tmux", "-S", tmuxSrv.SocketPath, "capture-pane", "-p", "-t", "work").CombinedOutput()
+		t.Fatalf("command executed despite human takeover before Enter (pane=%q)", string(out))
+	}
+}

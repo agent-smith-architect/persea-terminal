@@ -29,6 +29,11 @@ const (
 	agentMaxWaitRegexBytes  = 256
 	agentOverviewPreviewCap = 24
 	agentInputBrokerTimeout = 5 * time.Second
+	// agentInputEnterSettle pauses between delivering text/key bytes and a
+	// trailing Enter (CR) so interactive TUIs with paste-burst detection
+	// (such as Codex, Claude, or Antigravity) flush the text before CR arrives
+	// as a real submit keystroke rather than an embedded pasted newline.
+	agentInputEnterSettle = 200 * time.Millisecond
 )
 
 func (s *Server) withAgentLimit(next http.HandlerFunc) http.HandlerFunc {
@@ -994,6 +999,17 @@ func (s *Server) agentInput(w http.ResponseWriter, r *http.Request) {
 		writeAgentError(w, http.StatusBadRequest, "invalid_input", err.Error())
 		return
 	}
+	// Split trailing Enter from preceding text/keys so TUI paste-burst
+	// detectors flush the text before CR arrives as a submit keystroke.
+	splitEnter := req.Enter && (req.Text != "" || len(req.Keys) > 0)
+	var bodyPayload []byte
+	if splitEnter {
+		bodyPayload, err = encodeAgentInputBytes(req.Text, req.Keys, false)
+		if err != nil {
+			writeAgentError(w, http.StatusBadRequest, "invalid_input", err.Error())
+			return
+		}
+	}
 	realmName, serverLabel, sessionName := r.PathValue("realm"), r.PathValue("server"), r.PathValue("name")
 	caller := agentCallerLabel(r)
 
@@ -1043,75 +1059,136 @@ func (s *Server) agentInput(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Use a broker deadline strictly greater than the broker's 3s tmux timeout
-	// so normal broker refusals never look like transport timeouts.
-	brokerCtx, cancel := context.WithTimeout(r.Context(), agentInputBrokerTimeout)
-	defer cancel()
-	c, dispatched, err := s.brokerRequestCtx(brokerCtx, a, proto.Control{
-		Type:               "agent_input",
-		Authority:          &a,
-		InputBytes:         payload,
-		ExpectCommand:      req.ExpectCommand,
-		ExpectNormalScreen: req.ExpectNormalScreen,
-	})
-	if err != nil {
-		if dispatched {
+	sendStep := func(stepBytes []byte, detailOnTimeout string) (proto.Control, bool) {
+		// Use a broker deadline strictly greater than the broker's 3s tmux timeout
+		// so normal broker refusals never look like transport timeouts.
+		brokerCtx, cancel := context.WithTimeout(r.Context(), agentInputBrokerTimeout)
+		defer cancel()
+		c, dispatched, err := s.brokerRequestCtx(brokerCtx, a, proto.Control{
+			Type:               "agent_input",
+			Authority:          &a,
+			InputBytes:         stepBytes,
+			ExpectCommand:      req.ExpectCommand,
+			ExpectNormalScreen: req.ExpectNormalScreen,
+		})
+		if err != nil {
+			if dispatched {
+				frontLogf("component=frontdoor event=agent_input peer=%q realm=%q server=%q session=%q outcome=delivery_unknown", caller, realmName, serverLabel, sessionName)
+				writeAgentError(w, http.StatusGatewayTimeout, "delivery_unknown", detailOnTimeout)
+				return proto.Control{}, false
+			}
+			writeAgentError(w, http.StatusServiceUnavailable, "broker_unavailable", "")
+			return proto.Control{}, false
+		}
+		defer c.Close()
+
+		frame, err := readControlFrame(c)
+		if err != nil || frame.Type != proto.FrameControl {
 			frontLogf("component=frontdoor event=agent_input peer=%q realm=%q server=%q session=%q outcome=delivery_unknown", caller, realmName, serverLabel, sessionName)
-			writeAgentError(w, http.StatusGatewayTimeout, "delivery_unknown", "input was dispatched to the broker but acknowledgement was lost; inspect session output before retrying")
+			writeAgentError(w, http.StatusGatewayTimeout, "delivery_unknown", detailOnTimeout)
+			return proto.Control{}, false
+		}
+		resp, err := proto.DecodeControl(frame.Payload)
+		if err != nil {
+			frontLogf("component=frontdoor event=agent_input peer=%q realm=%q server=%q session=%q outcome=delivery_unknown", caller, realmName, serverLabel, sessionName)
+			writeAgentError(w, http.StatusGatewayTimeout, "delivery_unknown", "broker confirmation could not be decoded; inspect session output before retrying")
+			return proto.Control{}, false
+		}
+		switch resp.Type {
+		case "agent_input_ok":
+			return resp, true
+		case "agent_input_refused":
+			frontLogf("component=frontdoor event=agent_input peer=%q realm=%q server=%q session=%q outcome=%q", caller, realmName, serverLabel, sessionName, canonicalFailureCode(resp.Code))
+			switch resp.Code {
+			case "precondition_failed":
+				writeAgentJSON(w, http.StatusConflict, map[string]any{
+					"error":        "precondition_failed",
+					"pane_command": resp.PaneCommand,
+					"alternate_on": resp.Alternate,
+				})
+			case "stale_target":
+				writeAgentError(w, http.StatusGone, "stale_target", "")
+			case "bad_request":
+				writeAgentError(w, http.StatusBadRequest, "bad_request", "")
+			default:
+				writeAgentError(w, http.StatusBadGateway, "input_failed", "")
+			}
+			return proto.Control{}, false
+		default:
+			writeAgentError(w, http.StatusGatewayTimeout, "delivery_unknown", "unexpected broker reply; inspect session output before retrying")
+			return proto.Control{}, false
+		}
+	}
+
+	firstPayload := payload
+	if splitEnter {
+		firstPayload = bodyPayload
+	}
+	resp, okStep := sendStep(firstPayload, "input was dispatched to the broker but confirmation timed out; inspect session output before retrying")
+	if !okStep {
+		return
+	}
+	totalBytes := resp.Bytes
+
+	if splitEnter {
+		delay := s.agentInputEnterDelay
+		if delay <= 0 {
+			delay = agentInputEnterSettle
+		}
+		timer := time.NewTimer(delay)
+		select {
+		case <-timer.C:
+		case <-r.Context().Done():
+			timer.Stop()
+			frontLogf("component=frontdoor event=agent_input peer=%q realm=%q server=%q session=%q outcome=delivery_unknown", caller, realmName, serverLabel, sessionName)
+			writeAgentError(w, http.StatusGatewayTimeout, "delivery_unknown", "input text was delivered, but Enter was canceled before dispatch; inspect session output before retrying")
 			return
 		}
-		writeAgentError(w, http.StatusServiceUnavailable, "broker_unavailable", "")
-		return
-	}
-	defer c.Close()
-
-	frame, err := readControlFrame(c)
-	if err != nil || frame.Type != proto.FrameControl {
-		frontLogf("component=frontdoor event=agent_input peer=%q realm=%q server=%q session=%q outcome=delivery_unknown", caller, realmName, serverLabel, sessionName)
-		writeAgentError(w, http.StatusGatewayTimeout, "delivery_unknown", "input was dispatched to the broker but confirmation timed out; inspect session output before retrying")
-		return
-	}
-	resp, err := proto.DecodeControl(frame.Payload)
-	if err != nil {
-		frontLogf("component=frontdoor event=agent_input peer=%q realm=%q server=%q session=%q outcome=delivery_unknown", caller, realmName, serverLabel, sessionName)
-		writeAgentError(w, http.StatusGatewayTimeout, "delivery_unknown", "broker confirmation could not be decoded; inspect session output before retrying")
-		return
-	}
-	switch resp.Type {
-	case "agent_input_ok":
-		agentID := req.AgentID
-		if agentID == "" {
-			agentID = caller
+		// Re-check protection and human-wins gate before submitting Enter so an
+		// operator who typed, took over, or protected the session during the
+		// settle window never has their draft submitted.
+		meta2, ok2, lookupErr2 := s.sessionMetadata.lookup(realmName, serverLabel, sessionName, &a)
+		if lookupErr2 != nil {
+			frontLogf("component=frontdoor event=agent_input peer=%q realm=%q server=%q session=%q outcome=metadata_unavailable", caller, realmName, serverLabel, sessionName)
+			writeAgentError(w, http.StatusServiceUnavailable, "session_metadata_unavailable", "session protection store became unavailable before Enter; inspect session output")
+			return
 		}
-		// Only show the live agent badge if no human keystroke or takeover
-		// occurred while the broker call was in flight.
-		s.agentActivity.recordAgentWriteIfUnchanged(actKeys, agentID, epoch)
-		frontLogf("component=frontdoor event=agent_input peer=%q agent=%q realm=%q server=%q session=%q bytes=%d outcome=ok", caller, sanitizeAgentID(agentID), realmName, serverLabel, sessionName, len(payload))
-		writeAgentJSON(w, http.StatusOK, map[string]any{
-			"ok":           true,
-			"bytes_sent":   resp.Bytes,
-			"pane_command": resp.PaneCommand,
-			"alternate_on": resp.Alternate,
-		})
-	case "agent_input_refused":
-		frontLogf("component=frontdoor event=agent_input peer=%q realm=%q server=%q session=%q outcome=%q", caller, realmName, serverLabel, sessionName, canonicalFailureCode(resp.Code))
-		switch resp.Code {
-		case "precondition_failed":
+		if ok2 && meta2.Protected {
+			frontLogf("component=frontdoor event=agent_input peer=%q realm=%q server=%q session=%q outcome=session_protected", caller, realmName, serverLabel, sessionName)
+			writeAgentError(w, http.StatusForbidden, "session_protected", "session was protected before Enter was sent; inspect session output")
+			return
+		}
+		if allowed, retryMs := s.checkAgentWriteAllowedKeys(actKeys...); !allowed {
+			frontLogf("component=frontdoor event=agent_input peer=%q realm=%q server=%q session=%q outcome=human_active", caller, realmName, serverLabel, sessionName)
 			writeAgentJSON(w, http.StatusConflict, map[string]any{
-				"error":        "precondition_failed",
-				"pane_command": resp.PaneCommand,
-				"alternate_on": resp.Alternate,
+				"error":          "human_active",
+				"detail":         "operator became active before Enter was sent; inspect session output",
+				"retry_after_ms": retryMs,
 			})
-		case "stale_target":
-			writeAgentError(w, http.StatusGone, "stale_target", "")
-		case "bad_request":
-			writeAgentError(w, http.StatusBadRequest, "bad_request", "")
-		default:
-			writeAgentError(w, http.StatusBadGateway, "input_failed", "")
+			return
 		}
-	default:
-		writeAgentError(w, http.StatusGatewayTimeout, "delivery_unknown", "unexpected broker reply; inspect session output before retrying")
+		enterResp, okEnter := sendStep([]byte{'\r'}, "input text was delivered, but Enter confirmation timed out; inspect session output before retrying")
+		if !okEnter {
+			return
+		}
+		resp = enterResp
+		totalBytes += enterResp.Bytes
 	}
+
+	agentID := req.AgentID
+	if agentID == "" {
+		agentID = caller
+	}
+	// Only show the live agent badge if no human keystroke or takeover
+	// occurred while the broker call was in flight.
+	s.agentActivity.recordAgentWriteIfUnchanged(actKeys, agentID, epoch)
+	frontLogf("component=frontdoor event=agent_input peer=%q agent=%q realm=%q server=%q session=%q bytes=%d outcome=ok", caller, sanitizeAgentID(agentID), realmName, serverLabel, sessionName, totalBytes)
+	writeAgentJSON(w, http.StatusOK, map[string]any{
+		"ok":           true,
+		"bytes_sent":   totalBytes,
+		"pane_command": resp.PaneCommand,
+		"alternate_on": resp.Alternate,
+	})
 }
 
 func (s *Server) agentUpdateSessionMetadata(w http.ResponseWriter, r *http.Request) {

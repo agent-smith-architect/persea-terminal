@@ -163,6 +163,7 @@ type Server struct {
 	receiptInterval         time.Duration
 	brokerPingInterval      time.Duration
 	brokerPongTimeout       time.Duration
+	agentInputEnterDelay    time.Duration
 	imageTransferTimeout    time.Duration
 	brokerImageStageTimeout time.Duration
 	uploadMu                sync.Mutex
