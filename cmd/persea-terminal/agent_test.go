@@ -166,6 +166,10 @@ func TestAgentClientSecurityAndFailClosedResolution(t *testing.T) {
 			// #10: 504 delivery_unknown must report unknown outcome, never "refused".
 			w.WriteHeader(http.StatusGatewayTimeout)
 			_, _ = w.Write([]byte(`{"error":"delivery_unknown"}`))
+		case "/api/agent/v1/sessions/main/default/worker/input":
+			// Partial delivery (step 1 written, step 2 aborted) must never say "send refused".
+			w.WriteHeader(http.StatusConflict)
+			_, _ = w.Write([]byte(`{"error":"human_active","partial_delivery":true,"bytes_sent":2,"detail":"input text was delivered, but operator became active before Enter was sent; inspect session output before retrying","retry_after_ms":5000}`))
 		default:
 			http.NotFound(w, r)
 		}
@@ -181,6 +185,11 @@ func TestAgentClientSecurityAndFailClosedResolution(t *testing.T) {
 	err = runAgentCommand([]string{"--url", ts.URL, "send", "main/default/api", "--text", "hi", "--enter"}, &stdout, &stderr)
 	if err == nil || !strings.Contains(err.Error(), "outcome unknown") || strings.Contains(err.Error(), "send refused") {
 		t.Fatalf("expected delivery_unknown wording on HTTP 504, got: %v", err)
+	}
+
+	err = runAgentCommand([]string{"--url", ts.URL, "send", "main/default/worker", "--text", "hi", "--enter"}, &stdout, &stderr)
+	if err == nil || !strings.Contains(err.Error(), "partially delivered") || !strings.Contains(err.Error(), "text delivered, Enter not confirmed") || strings.Contains(err.Error(), "send refused") {
+		t.Fatalf("expected partial-delivery wording on partial HTTP 409, got: %v", err)
 	}
 }
 

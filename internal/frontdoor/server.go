@@ -164,6 +164,7 @@ type Server struct {
 	brokerPingInterval      time.Duration
 	brokerPongTimeout       time.Duration
 	agentInputEnterDelay    time.Duration
+	agentInputAfterBodyHook func()
 	imageTransferTimeout    time.Duration
 	brokerImageStageTimeout time.Duration
 	uploadMu                sync.Mutex

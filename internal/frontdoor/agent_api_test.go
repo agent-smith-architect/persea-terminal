@@ -577,7 +577,9 @@ func TestAgentInputSplitsEnterAndAbortsEnterOnHumanTakeover(t *testing.T) {
 
 	// 1. Text + enter=true must pause for agentInputEnterDelay before submitting CR
 	//    so TUI paste-burst detectors do not swallow CR as a pasted newline.
-	cmdText := "printf 'SPLIT_ENTER_VERIFIED\\n'"
+	//    Format the marker dynamically so /wait can only match executed output,
+	//    not the echoed command line itself.
+	cmdText := "printf 'SPLIT_%s\\n' ENTER_VERIFIED"
 	start := time.Now()
 	sendRec := doSecuredFrontRequest(h, uid, http.MethodPost, "/api/agent/v1/sessions/main/default/work/input", map[string]any{
 		"text":           cmdText,
@@ -607,29 +609,260 @@ func TestAgentInputSplitsEnterAndAbortsEnterOnHumanTakeover(t *testing.T) {
 		"timeout_ms": 3000,
 	}, csrfCookieObj, csrf, nil)
 	if waitRec.Code != http.StatusOK {
-		t.Fatalf("split-enter output never appeared: %d %s", waitRec.Code, waitRec.Body.String())
+		t.Fatalf("split-enter wait failed: %d %s", waitRec.Code, waitRec.Body.String())
+	}
+	var waitResp struct {
+		Matched bool   `json:"matched"`
+		Reason  string `json:"reason"`
+	}
+	if err := json.Unmarshal(waitRec.Body.Bytes(), &waitResp); err != nil {
+		t.Fatal(err)
+	}
+	if !waitResp.Matched || waitResp.Reason != "match" {
+		t.Fatalf("split-enter command did not execute: %+v (%s)", waitResp, waitRec.Body.String())
 	}
 
-	// 2. If the operator takes over during the settle delay before CR is sent,
-	//    the front door must abort Enter with 409 human_active and never execute.
-	markerFile := filepath.Join(dir, "must_not_exist")
-	s.agentInputEnterDelay = 350 * time.Millisecond
-	go func() {
-		time.Sleep(100 * time.Millisecond)
-		s.agentActivity.humanTakeover("main", "default", "work", 5*time.Minute)
-	}()
-	abortRec := doSecuredFrontRequest(h, uid, http.MethodPost, "/api/agent/v1/sessions/main/default/work/input", map[string]any{
-		"text":           "touch " + markerFile,
+	// 1b. Text + keys=["Enter"] (without enter=true) must also split the trailing
+	//     CR with the settle delay and execute the command.
+	keyCmd := "printf 'KEY_ENTER_%s\\n' VERIFIED"
+	startKey := time.Now()
+	keySendRec := doSecuredFrontRequest(h, uid, http.MethodPost, "/api/agent/v1/sessions/main/default/work/input", map[string]any{
+		"text":           keyCmd,
+		"keys":           []string{"Enter"},
+		"expect_command": "sh",
+		"agent_id":       "split-tester",
+	}, csrfCookieObj, csrf, nil)
+	if keySendRec.Code != http.StatusOK {
+		t.Fatalf("key-enter split send failed: %d %s", keySendRec.Code, keySendRec.Body.String())
+	}
+	if d := time.Since(startKey); d < 200*time.Millisecond {
+		t.Fatalf("expected >=200ms settle delay for text + keys:[Enter], got %v", d)
+	}
+	keyWaitRec := doSecuredFrontRequest(h, uid, http.MethodPost, "/api/agent/v1/sessions/main/default/work/wait", map[string]any{
+		"match":      "KEY_ENTER_VERIFIED",
+		"timeout_ms": 3000,
+	}, csrfCookieObj, csrf, nil)
+	waitResp = struct {
+		Matched bool   `json:"matched"`
+		Reason  string `json:"reason"`
+	}{}
+	if err := json.Unmarshal(keyWaitRec.Body.Bytes(), &waitResp); err != nil || !waitResp.Matched {
+		t.Fatalf("key-enter command did not execute: code=%d resp=%+v body=%s", keyWaitRec.Code, waitResp, keyWaitRec.Body.String())
+	}
+
+	// 1c. Multi-line body whose first line temporarily changes pane_current_command
+	//     (e.g. sleep 0.5) must still allow step 2 CR to succeed under expect_command=sh.
+	multiCmd := "sleep 0.5\nprintf 'MULTI_LINE_%s\\n' VERIFIED"
+	s.agentInputEnterDelay = 120 * time.Millisecond
+	multiSendRec := doSecuredFrontRequest(h, uid, http.MethodPost, "/api/agent/v1/sessions/main/default/work/input", map[string]any{
+		"text":           multiCmd,
 		"enter":          true,
 		"expect_command": "sh",
 		"agent_id":       "split-tester",
 	}, csrfCookieObj, csrf, nil)
-	if abortRec.Code != http.StatusConflict || !strings.Contains(abortRec.Body.String(), `"human_active"`) {
+	if multiSendRec.Code != http.StatusOK {
+		t.Fatalf("multi-line expect_command split send failed: %d %s", multiSendRec.Code, multiSendRec.Body.String())
+	}
+	multiWaitRec := doSecuredFrontRequest(h, uid, http.MethodPost, "/api/agent/v1/sessions/main/default/work/wait", map[string]any{
+		"match":      "MULTI_LINE_VERIFIED",
+		"timeout_ms": 4000,
+	}, csrfCookieObj, csrf, nil)
+	waitResp = struct {
+		Matched bool   `json:"matched"`
+		Reason  string `json:"reason"`
+	}{}
+	if err := json.Unmarshal(multiWaitRec.Body.Bytes(), &waitResp); err != nil || !waitResp.Matched {
+		t.Fatalf("multi-line command did not execute: code=%d resp=%+v body=%s", multiWaitRec.Code, waitResp, multiWaitRec.Body.String())
+	}
+
+	// 2. Single-step inputs (enter=true alone, or text without enter) must NOT
+	//    incur the split-Enter settle delay.
+	s.agentInputEnterDelay = 2 * time.Second
+	startEnterOnly := time.Now()
+	enterOnlyRec := doSecuredFrontRequest(h, uid, http.MethodPost, "/api/agent/v1/sessions/main/default/work/input", map[string]any{
+		"enter":          true,
+		"expect_command": "sh",
+		"agent_id":       "split-tester",
+	}, csrfCookieObj, csrf, nil)
+	if enterOnlyRec.Code != http.StatusOK {
+		t.Fatalf("enter-only send failed: %d %s", enterOnlyRec.Code, enterOnlyRec.Body.String())
+	}
+	if d := time.Since(startEnterOnly); d >= time.Second {
+		t.Fatalf("enter-only send unexpectedly slept for settle delay: %v", d)
+	}
+
+	startTextOnly := time.Now()
+	textOnlyRec := doSecuredFrontRequest(h, uid, http.MethodPost, "/api/agent/v1/sessions/main/default/work/input", map[string]any{
+		"text":           "# draft",
+		"enter":          false,
+		"expect_command": "sh",
+		"agent_id":       "split-tester",
+	}, csrfCookieObj, csrf, nil)
+	if textOnlyRec.Code != http.StatusOK {
+		t.Fatalf("text-only send failed: %d %s", textOnlyRec.Code, textOnlyRec.Body.String())
+	}
+	if d := time.Since(startTextOnly); d >= time.Second {
+		t.Fatalf("text-only send unexpectedly slept for settle delay: %v", d)
+	}
+	// Clear the unsubmitted draft line before the abort subtests.
+	if clearRec := doSecuredFrontRequest(h, uid, http.MethodPost, "/api/agent/v1/sessions/main/default/work/input", map[string]any{
+		"keys":           []string{"Ctrl-C"},
+		"expect_command": "sh",
+	}, csrfCookieObj, csrf, nil); clearRec.Code != http.StatusOK {
+		t.Fatalf("clear line failed: %d %s", clearRec.Code, clearRec.Body.String())
+	}
+
+	// 3. If the operator takes over during the settle delay before CR is sent,
+	//    the front door must abort Enter with 409 human_active + partial_delivery,
+	//    clear the agent badge, and never execute the command.
+	markerFile := filepath.Join(dir, "must_not_exist_takeover")
+	takeoverCmd := "touch " + markerFile
+	s.agentInputEnterDelay = 25 * time.Millisecond
+	s.agentInputAfterBodyHook = func() {
+		s.agentActivity.humanTakeover("main", "default", "work", 5*time.Minute)
+	}
+	abortRec := doSecuredFrontRequest(h, uid, http.MethodPost, "/api/agent/v1/sessions/main/default/work/input", map[string]any{
+		"text":           takeoverCmd,
+		"enter":          true,
+		"expect_command": "sh",
+		"agent_id":       "split-tester",
+	}, csrfCookieObj, csrf, nil)
+	s.agentInputAfterBodyHook = nil
+	if abortRec.Code != http.StatusConflict {
 		t.Fatalf("expected 409 human_active aborting Enter during settle delay, got %d %s", abortRec.Code, abortRec.Body.String())
 	}
-	time.Sleep(150 * time.Millisecond)
+	var partialErr struct {
+		Error           string `json:"error"`
+		Detail          string `json:"detail"`
+		PartialDelivery bool   `json:"partial_delivery"`
+		BytesSent       int    `json:"bytes_sent"`
+		RetryAfterMs    int64  `json:"retry_after_ms"`
+	}
+	if err := json.Unmarshal(abortRec.Body.Bytes(), &partialErr); err != nil {
+		t.Fatal(err)
+	}
+	if partialErr.Error != "human_active" || !partialErr.PartialDelivery || partialErr.BytesSent != len(takeoverCmd) || partialErr.RetryAfterMs <= 0 || !strings.Contains(partialErr.Detail, "input text was delivered") {
+		t.Fatalf("unexpected takeover partial-delivery error: %+v", partialErr)
+	}
+	if st := s.agentActivity.status("main", "default", "work"); st.AgentActive != nil {
+		t.Fatalf("expected agent badge cleared after human takeover, got %+v", st.AgentActive)
+	}
+	time.Sleep(100 * time.Millisecond)
 	if _, err := os.Stat(markerFile); !os.IsNotExist(err) {
 		out, _ := exec.Command("tmux", "-S", tmuxSrv.SocketPath, "capture-pane", "-p", "-t", "work").CombinedOutput()
 		t.Fatalf("command executed despite human takeover before Enter (pane=%q)", string(out))
+	}
+
+	// Resume agent access and clear the draft line before testing Protect.
+	if resumeRec := doSecuredFrontRequest(h, uid, http.MethodPost, "/api/agent-takeover", map[string]any{
+		"realm": "main", "server": "default", "name": "work", "resume": true,
+	}, csrfCookieObj, csrf, nil); resumeRec.Code != http.StatusOK {
+		t.Fatalf("resume failed: %d %s", resumeRec.Code, resumeRec.Body.String())
+	}
+	if clearRec := doSecuredFrontRequest(h, uid, http.MethodPost, "/api/agent/v1/sessions/main/default/work/input", map[string]any{
+		"keys":           []string{"Ctrl-C"},
+		"expect_command": "sh",
+	}, csrfCookieObj, csrf, nil); clearRec.Code != http.StatusOK {
+		t.Fatalf("clear line failed: %d %s", clearRec.Code, clearRec.Body.String())
+	}
+
+	// 4. If the operator protects the session during the settle delay via the
+	//    real browser Protect route, Protect waits cleanly without deadlock and
+	//    Enter is aborted with 403 session_protected + partial_delivery.
+	protectMarker := filepath.Join(dir, "must_not_exist_protect")
+	protectCmd := "touch " + protectMarker
+	protectDone := make(chan int, 1)
+	s.agentInputEnterDelay = 25 * time.Millisecond
+	s.agentInputAfterBodyHook = func() {
+		go func() {
+			rec := doSecuredFrontRequest(h, uid, http.MethodPut, "/api/session-metadata", map[string]any{
+				"realm": "main", "server": "default", "name": "work", "protected": true,
+			}, csrfCookieObj, csrf, nil)
+			protectDone <- rec.Code
+		}()
+		waitUntil := time.Now().Add(2 * time.Second)
+		for time.Now().Before(waitUntil) {
+			if meta, ok, err := s.sessionMetadata.lookup("main", "default", "work", nil); err == nil && ok && meta.Protected {
+				return
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+	protectAbortRec := doSecuredFrontRequest(h, uid, http.MethodPost, "/api/agent/v1/sessions/main/default/work/input", map[string]any{
+		"text":           protectCmd,
+		"enter":          true,
+		"expect_command": "sh",
+		"agent_id":       "split-tester",
+	}, csrfCookieObj, csrf, nil)
+	s.agentInputAfterBodyHook = nil
+	if code := <-protectDone; code != http.StatusOK {
+		t.Fatalf("browser Protect route failed during split-Enter settle: %d", code)
+	}
+	if protectAbortRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 session_protected aborting Enter during settle delay, got %d %s", protectAbortRec.Code, protectAbortRec.Body.String())
+	}
+	partialErr = struct {
+		Error           string `json:"error"`
+		Detail          string `json:"detail"`
+		PartialDelivery bool   `json:"partial_delivery"`
+		BytesSent       int    `json:"bytes_sent"`
+		RetryAfterMs    int64  `json:"retry_after_ms"`
+	}{}
+	if err := json.Unmarshal(protectAbortRec.Body.Bytes(), &partialErr); err != nil {
+		t.Fatal(err)
+	}
+	if partialErr.Error != "session_protected" || !partialErr.PartialDelivery || partialErr.BytesSent != len(protectCmd) || !strings.Contains(partialErr.Detail, "input text was delivered") {
+		t.Fatalf("unexpected protect partial-delivery error: %+v", partialErr)
+	}
+	if st := s.agentActivity.status("main", "default", "work"); st.AgentActive != nil {
+		t.Fatalf("expected agent badge cleared when session is protected, got %+v", st.AgentActive)
+	}
+	time.Sleep(100 * time.Millisecond)
+	if _, err := os.Stat(protectMarker); !os.IsNotExist(err) {
+		out, _ := exec.Command("tmux", "-S", tmuxSrv.SocketPath, "capture-pane", "-p", "-t", "work").CombinedOutput()
+		t.Fatalf("command executed despite session Protect before Enter (pane=%q)", string(out))
+	}
+
+	// Unlock before testing step-2 broker refusal partial delivery + badge tracking.
+	if unlockRec := doSecuredFrontRequest(h, uid, http.MethodPut, "/api/session-metadata", map[string]any{
+		"realm": "main", "server": "default", "name": "work", "protected": false,
+	}, csrfCookieObj, csrf, nil); unlockRec.Code != http.StatusOK {
+		t.Fatalf("unlock failed: %d %s", unlockRec.Code, unlockRec.Body.String())
+	}
+
+	// 5. If the session disappears between step 1 and step 2, the broker refuses
+	//    Enter with stale_target, the front door reports partial_delivery=true
+	//    with explicit detail and bytes_sent, and the step-1 agent badge remains
+	//    recorded so operators see that bytes were written.
+	staleCmd := "# partial-stale"
+	s.agentInputEnterDelay = 20 * time.Millisecond
+	s.agentInputAfterBodyHook = func() {
+		_ = exec.Command("tmux", "-S", tmuxSrv.SocketPath, "kill-session", "-t", "work").Run()
+	}
+	staleRec := doSecuredFrontRequest(h, uid, http.MethodPost, "/api/agent/v1/sessions/main/default/work/input", map[string]any{
+		"text":           staleCmd,
+		"enter":          true,
+		"expect_command": "sh",
+		"agent_id":       "partial-badge-agent",
+	}, csrfCookieObj, csrf, nil)
+	s.agentInputAfterBodyHook = nil
+	if staleRec.Code != http.StatusGone {
+		t.Fatalf("expected 410 stale_target when session dies before Enter, got %d %s", staleRec.Code, staleRec.Body.String())
+	}
+	partialErr = struct {
+		Error           string `json:"error"`
+		Detail          string `json:"detail"`
+		PartialDelivery bool   `json:"partial_delivery"`
+		BytesSent       int    `json:"bytes_sent"`
+		RetryAfterMs    int64  `json:"retry_after_ms"`
+	}{}
+	if err := json.Unmarshal(staleRec.Body.Bytes(), &partialErr); err != nil {
+		t.Fatal(err)
+	}
+	if partialErr.Error != "stale_target" || !partialErr.PartialDelivery || partialErr.BytesSent != len(staleCmd) || !strings.Contains(partialErr.Detail, "input text was delivered") {
+		t.Fatalf("unexpected stale_target partial-delivery error: %+v", partialErr)
+	}
+	if st := s.agentActivity.status("main", "default", "work"); st.AgentActive == nil || st.AgentActive.AgentID != "partial-badge-agent" {
+		t.Fatalf("expected step-1 agent write badge to be recorded on partial delivery, got %+v", st.AgentActive)
 	}
 }

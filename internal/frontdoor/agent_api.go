@@ -999,19 +999,22 @@ func (s *Server) agentInput(w http.ResponseWriter, r *http.Request) {
 		writeAgentError(w, http.StatusBadRequest, "invalid_input", err.Error())
 		return
 	}
-	// Split trailing Enter from preceding text/keys so TUI paste-burst
-	// detectors flush the text before CR arrives as a submit keystroke.
-	splitEnter := req.Enter && (req.Text != "" || len(req.Keys) > 0)
+	// Split a trailing CR ('\r') from preceding text/keys — whether appended via
+	// enter=true, keys=[..., "Enter"/"Return"], or a trailing CR in text — so
+	// interactive TUI paste-burst detectors flush the text before CR arrives as
+	// a submit keystroke. Single-byte CR payloads are sent immediately in one step.
+	splitEnter := len(payload) > 1 && payload[len(payload)-1] == '\r'
 	var bodyPayload []byte
 	if splitEnter {
-		bodyPayload, err = encodeAgentInputBytes(req.Text, req.Keys, false)
-		if err != nil {
-			writeAgentError(w, http.StatusBadRequest, "invalid_input", err.Error())
-			return
-		}
+		bodyPayload = payload[:len(payload)-1]
 	}
 	realmName, serverLabel, sessionName := r.PathValue("realm"), r.PathValue("server"), r.PathValue("name")
 	caller := agentCallerLabel(r)
+	agentID := req.AgentID
+	if agentID == "" {
+		agentID = caller
+	}
+	cleanAgentID := sanitizeAgentID(agentID)
 
 	// Fail closed whenever the session protection store is unavailable or faulted.
 	if s.sessionMetadataErr != nil || s.sessionMetadata == nil {
@@ -1031,6 +1034,11 @@ func (s *Server) agentInput(w http.ResponseWriter, r *http.Request) {
 	// and Protect wait for any earlier in-flight write to settle and never race.
 	releaseWrite, epoch := s.agentActivity.acquireSessionWrite("inc:" + authorityKey(a))
 	defer releaseWrite()
+
+	// Extend per-request HTTP write deadline after acquiring the write gate so
+	// queued split-Enter sends never lose their reply to the default 15s
+	// WriteTimeout on the main Tailscale HTTP server.
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(2*agentInputBrokerTimeout + 5*time.Second))
 
 	// Re-check protection by full incarnation under the write gate (survives
 	// tmux renames; fails closed if the store faulted).
@@ -1059,63 +1067,131 @@ func (s *Server) agentInput(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	sendStep := func(stepBytes []byte, detailOnTimeout string) (proto.Control, bool) {
+	writeStepError := func(status int, code, detail string, extra map[string]any, deliveredBytes int) {
+		body := map[string]any{"error": code}
+		if detail != "" {
+			body["detail"] = detail
+		}
+		if deliveredBytes > 0 {
+			body["partial_delivery"] = true
+			body["bytes_sent"] = deliveredBytes
+		}
+		for k, v := range extra {
+			body[k] = v
+		}
+		writeAgentJSON(w, status, body)
+	}
+	logStepOutcome := func(outcome string, deliveredBytes int) {
+		if deliveredBytes > 0 {
+			frontLogf("component=frontdoor event=agent_input peer=%q agent=%q realm=%q server=%q session=%q bytes=%d partial_delivery=true outcome=%q", caller, cleanAgentID, realmName, serverLabel, sessionName, deliveredBytes, outcome)
+			return
+		}
+		frontLogf("component=frontdoor event=agent_input peer=%q agent=%q realm=%q server=%q session=%q outcome=%q", caller, cleanAgentID, realmName, serverLabel, sessionName, outcome)
+	}
+
+	sendStep := func(stepBytes []byte, deliveredBytes int) (proto.Control, bool) {
+		partial := deliveredBytes > 0
 		// Use a broker deadline strictly greater than the broker's 3s tmux timeout
 		// so normal broker refusals never look like transport timeouts.
 		brokerCtx, cancel := context.WithTimeout(r.Context(), agentInputBrokerTimeout)
 		defer cancel()
+		expectCommand, expectNormalScreen := req.ExpectCommand, req.ExpectNormalScreen
+		if partial && bytes.ContainsAny(bodyPayload, "\r\n\x03\x04\x1a") {
+			// Step 1's body contained submit/interrupt bytes that may legitimately
+			// transition pane_current_command or alternate screen before the final
+			// CR arrives; incarnation, pane, copy-mode, and sync guards still run.
+			expectCommand, expectNormalScreen = "", false
+		}
 		c, dispatched, err := s.brokerRequestCtx(brokerCtx, a, proto.Control{
 			Type:               "agent_input",
 			Authority:          &a,
 			InputBytes:         stepBytes,
-			ExpectCommand:      req.ExpectCommand,
-			ExpectNormalScreen: req.ExpectNormalScreen,
+			ExpectCommand:      expectCommand,
+			ExpectNormalScreen: expectNormalScreen,
 		})
 		if err != nil {
 			if dispatched {
-				frontLogf("component=frontdoor event=agent_input peer=%q realm=%q server=%q session=%q outcome=delivery_unknown", caller, realmName, serverLabel, sessionName)
-				writeAgentError(w, http.StatusGatewayTimeout, "delivery_unknown", detailOnTimeout)
+				logStepOutcome("delivery_unknown", deliveredBytes)
+				detail := "input was dispatched to the broker but confirmation timed out; inspect session output before retrying"
+				if partial {
+					detail = "input text was delivered, but Enter confirmation timed out; inspect session output before retrying"
+				}
+				writeStepError(http.StatusGatewayTimeout, "delivery_unknown", detail, nil, deliveredBytes)
 				return proto.Control{}, false
 			}
-			writeAgentError(w, http.StatusServiceUnavailable, "broker_unavailable", "")
+			logStepOutcome("broker_unavailable", deliveredBytes)
+			detail := ""
+			if partial {
+				detail = "input text was delivered, but the broker was unavailable before Enter was sent; inspect session output before retrying"
+			}
+			writeStepError(http.StatusServiceUnavailable, "broker_unavailable", detail, nil, deliveredBytes)
 			return proto.Control{}, false
 		}
 		defer c.Close()
 
 		frame, err := readControlFrame(c)
 		if err != nil || frame.Type != proto.FrameControl {
-			frontLogf("component=frontdoor event=agent_input peer=%q realm=%q server=%q session=%q outcome=delivery_unknown", caller, realmName, serverLabel, sessionName)
-			writeAgentError(w, http.StatusGatewayTimeout, "delivery_unknown", detailOnTimeout)
+			logStepOutcome("delivery_unknown", deliveredBytes)
+			detail := "input was dispatched to the broker but acknowledgement was lost; inspect session output before retrying"
+			if partial {
+				detail = "input text was delivered, but Enter acknowledgement was lost; inspect session output before retrying"
+			}
+			writeStepError(http.StatusGatewayTimeout, "delivery_unknown", detail, nil, deliveredBytes)
 			return proto.Control{}, false
 		}
 		resp, err := proto.DecodeControl(frame.Payload)
 		if err != nil {
-			frontLogf("component=frontdoor event=agent_input peer=%q realm=%q server=%q session=%q outcome=delivery_unknown", caller, realmName, serverLabel, sessionName)
-			writeAgentError(w, http.StatusGatewayTimeout, "delivery_unknown", "broker confirmation could not be decoded; inspect session output before retrying")
+			logStepOutcome("delivery_unknown", deliveredBytes)
+			detail := "broker confirmation could not be decoded; inspect session output before retrying"
+			if partial {
+				detail = "input text was delivered, but Enter confirmation could not be decoded; inspect session output before retrying"
+			}
+			writeStepError(http.StatusGatewayTimeout, "delivery_unknown", detail, nil, deliveredBytes)
 			return proto.Control{}, false
 		}
 		switch resp.Type {
 		case "agent_input_ok":
 			return resp, true
 		case "agent_input_refused":
-			frontLogf("component=frontdoor event=agent_input peer=%q realm=%q server=%q session=%q outcome=%q", caller, realmName, serverLabel, sessionName, canonicalFailureCode(resp.Code))
+			outcome := canonicalFailureCode(resp.Code)
+			logStepOutcome(outcome, deliveredBytes)
 			switch resp.Code {
 			case "precondition_failed":
-				writeAgentJSON(w, http.StatusConflict, map[string]any{
-					"error":        "precondition_failed",
+				detail := ""
+				if partial {
+					detail = "input text was delivered, but Enter was refused because the session precondition changed; inspect session output before retrying"
+				}
+				writeStepError(http.StatusConflict, "precondition_failed", detail, map[string]any{
 					"pane_command": resp.PaneCommand,
 					"alternate_on": resp.Alternate,
-				})
+				}, deliveredBytes)
 			case "stale_target":
-				writeAgentError(w, http.StatusGone, "stale_target", "")
+				detail := ""
+				if partial {
+					detail = "input text was delivered, but the session target became stale before Enter was sent; inspect session output before retrying"
+				}
+				writeStepError(http.StatusGone, "stale_target", detail, nil, deliveredBytes)
 			case "bad_request":
-				writeAgentError(w, http.StatusBadRequest, "bad_request", "")
+				detail := ""
+				if partial {
+					detail = "input text was delivered, but Enter was rejected as a bad request; inspect session output before retrying"
+				}
+				writeStepError(http.StatusBadRequest, "bad_request", detail, nil, deliveredBytes)
 			default:
-				writeAgentError(w, http.StatusBadGateway, "input_failed", "")
+				detail := ""
+				if partial {
+					detail = "input text was delivered, but sending Enter failed; inspect session output before retrying"
+				}
+				writeStepError(http.StatusBadGateway, "input_failed", detail, nil, deliveredBytes)
 			}
 			return proto.Control{}, false
 		default:
-			writeAgentError(w, http.StatusGatewayTimeout, "delivery_unknown", "unexpected broker reply; inspect session output before retrying")
+			logStepOutcome("delivery_unknown", deliveredBytes)
+			detail := "unexpected broker reply; inspect session output before retrying"
+			if partial {
+				detail = "input text was delivered, but Enter returned an unexpected broker reply; inspect session output before retrying"
+			}
+			writeStepError(http.StatusGatewayTimeout, "delivery_unknown", detail, nil, deliveredBytes)
 			return proto.Control{}, false
 		}
 	}
@@ -1124,13 +1200,20 @@ func (s *Server) agentInput(w http.ResponseWriter, r *http.Request) {
 	if splitEnter {
 		firstPayload = bodyPayload
 	}
-	resp, okStep := sendStep(firstPayload, "input was dispatched to the broker but confirmation timed out; inspect session output before retrying")
+	resp, okStep := sendStep(firstPayload, 0)
 	if !okStep {
 		return
 	}
 	totalBytes := resp.Bytes
+	// Record the live agent write as soon as bytes reach the PTY so partial
+	// deliveries (text delivered, Enter later aborted/failed) still surface on
+	// the UI badge unless a human keystroke or takeover bumped humanEpoch.
+	s.agentActivity.recordAgentWriteIfUnchanged(actKeys, agentID, epoch)
 
 	if splitEnter {
+		if s.agentInputAfterBodyHook != nil {
+			s.agentInputAfterBodyHook()
+		}
 		delay := s.agentInputEnterDelay
 		if delay <= 0 {
 			delay = agentInputEnterSettle
@@ -1140,8 +1223,8 @@ func (s *Server) agentInput(w http.ResponseWriter, r *http.Request) {
 		case <-timer.C:
 		case <-r.Context().Done():
 			timer.Stop()
-			frontLogf("component=frontdoor event=agent_input peer=%q realm=%q server=%q session=%q outcome=delivery_unknown", caller, realmName, serverLabel, sessionName)
-			writeAgentError(w, http.StatusGatewayTimeout, "delivery_unknown", "input text was delivered, but Enter was canceled before dispatch; inspect session output before retrying")
+			logStepOutcome("enter_canceled", totalBytes)
+			writeStepError(http.StatusGatewayTimeout, "enter_canceled", "input text was delivered, but Enter was canceled before dispatch; inspect session output before retrying", nil, totalBytes)
 			return
 		}
 		// Re-check protection and human-wins gate before submitting Enter so an
@@ -1149,40 +1232,33 @@ func (s *Server) agentInput(w http.ResponseWriter, r *http.Request) {
 		// settle window never has their draft submitted.
 		meta2, ok2, lookupErr2 := s.sessionMetadata.lookup(realmName, serverLabel, sessionName, &a)
 		if lookupErr2 != nil {
-			frontLogf("component=frontdoor event=agent_input peer=%q realm=%q server=%q session=%q outcome=metadata_unavailable", caller, realmName, serverLabel, sessionName)
-			writeAgentError(w, http.StatusServiceUnavailable, "session_metadata_unavailable", "session protection store became unavailable before Enter; inspect session output")
+			logStepOutcome("metadata_unavailable", totalBytes)
+			writeStepError(http.StatusServiceUnavailable, "session_metadata_unavailable", "input text was delivered, but session protection store became unavailable before Enter; inspect session output before retrying", nil, totalBytes)
 			return
 		}
 		if ok2 && meta2.Protected {
-			frontLogf("component=frontdoor event=agent_input peer=%q realm=%q server=%q session=%q outcome=session_protected", caller, realmName, serverLabel, sessionName)
-			writeAgentError(w, http.StatusForbidden, "session_protected", "session was protected before Enter was sent; inspect session output")
+			logStepOutcome("session_protected", totalBytes)
+			writeStepError(http.StatusForbidden, "session_protected", "input text was delivered, but session was protected before Enter was sent; inspect session output before retrying", nil, totalBytes)
 			return
 		}
 		if allowed, retryMs := s.checkAgentWriteAllowedKeys(actKeys...); !allowed {
-			frontLogf("component=frontdoor event=agent_input peer=%q realm=%q server=%q session=%q outcome=human_active", caller, realmName, serverLabel, sessionName)
-			writeAgentJSON(w, http.StatusConflict, map[string]any{
-				"error":          "human_active",
-				"detail":         "operator became active before Enter was sent; inspect session output",
+			logStepOutcome("human_active", totalBytes)
+			writeStepError(http.StatusConflict, "human_active", "input text was delivered, but operator became active before Enter was sent; inspect session output before retrying", map[string]any{
 				"retry_after_ms": retryMs,
-			})
+			}, totalBytes)
 			return
 		}
-		enterResp, okEnter := sendStep([]byte{'\r'}, "input text was delivered, but Enter confirmation timed out; inspect session output before retrying")
+		enterResp, okEnter := sendStep([]byte{'\r'}, totalBytes)
 		if !okEnter {
 			return
 		}
 		resp = enterResp
 		totalBytes += enterResp.Bytes
+		// Refresh lease timestamp after Enter completes (still guarded by epoch).
+		s.agentActivity.recordAgentWriteIfUnchanged(actKeys, agentID, epoch)
 	}
 
-	agentID := req.AgentID
-	if agentID == "" {
-		agentID = caller
-	}
-	// Only show the live agent badge if no human keystroke or takeover
-	// occurred while the broker call was in flight.
-	s.agentActivity.recordAgentWriteIfUnchanged(actKeys, agentID, epoch)
-	frontLogf("component=frontdoor event=agent_input peer=%q agent=%q realm=%q server=%q session=%q bytes=%d outcome=ok", caller, sanitizeAgentID(agentID), realmName, serverLabel, sessionName, totalBytes)
+	frontLogf("component=frontdoor event=agent_input peer=%q agent=%q realm=%q server=%q session=%q bytes=%d outcome=ok", caller, cleanAgentID, realmName, serverLabel, sessionName, totalBytes)
 	writeAgentJSON(w, http.StatusOK, map[string]any{
 		"ok":           true,
 		"bytes_sent":   totalBytes,
@@ -1245,8 +1321,9 @@ func (s *Server) agentUpdateSessionMetadata(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	if req.Protected != nil && *req.Protected {
-		s.agentActivity.bumpHumanEpoch()
-		s.agentActivity.waitSessionWritesSettled(s.activityKeysForSession(realmName, serverLabel, sessionName, auth)...)
+		keys := s.activityKeysForSession(realmName, serverLabel, sessionName, auth)
+		s.agentActivity.invalidateAgentBadges(keys...)
+		s.agentActivity.waitSessionWritesSettled(keys...)
 	}
 	writeAgentJSON(w, http.StatusOK, rec)
 }
