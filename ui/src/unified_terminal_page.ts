@@ -1129,6 +1129,7 @@ export class UnifiedTerminalPage implements AttachmentTransportSink {
       onAgentPatched: (record) => {
         this.applyAgentPatchedToInventory(record);
       },
+      fallbackFocusTarget: () => this.identityTag,
     });
     identityInfoDrawer.append(aliasEditor, identityFacts, this.identityAgents.details);
     identityDetails.append(identityBar, this.identityAgents.strip, identityInfoDrawer, identitySessionList, identitySessionStatus, this.identityAgents.statusRegion);

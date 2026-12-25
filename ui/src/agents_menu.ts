@@ -925,11 +925,13 @@ export class AgentsMenu {
     return this.findRowHandleByAgentHandle(handle)?.editButton;
   }
 
-  private closeEditor(restoreFocus: boolean): void {
+  private closeEditor(restoreFocus: boolean, discardDraft = false): void {
     const prevHandle = this.editingHandle;
     if (!prevHandle) return;
     if (this.editingForm) {
-      if (this.editingForm.isDirty()) {
+      if (discardDraft) {
+        this.editDrafts.delete(prevHandle);
+      } else if (this.editingForm.isDirty()) {
         this.editDrafts.set(prevHandle, this.editingForm.currentDraft());
       } else {
         this.editDrafts.delete(prevHandle);
@@ -1016,7 +1018,7 @@ export class AgentsMenu {
         const btn = this.findEditButtonForHandle(handle);
         if (btn && btn.isConnected) btn.focus({ preventScroll: true });
       },
-      onCancel: () => this.closeEditor(true),
+      onCancel: () => this.closeEditor(true, true),
       doc: this.doc,
       win: this.win,
     });
@@ -1083,7 +1085,7 @@ export class AgentsMenu {
         const btn = this.findEditButtonForHandle(handle);
         if (btn && btn.isConnected) btn.focus({ preventScroll: true });
       },
-      onCancel: () => this.closeEditor(true),
+      onCancel: () => this.closeEditor(true, true),
       doc: this.doc,
       win: this.win,
     });

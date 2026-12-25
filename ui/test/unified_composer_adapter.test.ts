@@ -235,6 +235,10 @@ function gate(overrides: Partial<UnifiedComposerGate>): UnifiedComposerGate {
   assert.equal(insertInlineComposerText('see ""', "ref1", 5).next, 'see "ref1"');
   assert.equal(insertInlineComposerText("see ''", "ref1", 5).next, "see 'ref1'");
   assert.equal(insertInlineComposerText("see ``", "ref1", 5).next, "see `ref1`");
+  assert.equal(insertInlineComposerText('Fix "foo"', "ref1", 9).next, 'Fix "foo" ref1');
+  assert.equal(insertInlineComposerText("see `foo`", "ref1", 9).next, "see `foo` ref1");
+  assert.equal(insertInlineComposerText('"foo"', "ref1", 0).next, 'ref1 "foo"');
+  assert.equal(insertInlineComposerText('see "", thanks', "ref1", 5).next, 'see "ref1", thanks');
   assert.equal(insertInlineComposerText("open @", "/tmp/note.md", 6).next, "open @/tmp/note.md");
   assert.equal(insertInlineComposerText("ref=", "ag_1234", 4).next, "ref=ag_1234");
   assert.equal(insertInlineComposerText("check, thanks", "ref1", 5).next, "check ref1, thanks");

@@ -65,6 +65,7 @@ export type TerminalIdentityAgentsHost = Readonly<{
   ensureParentOptionsLoaded?(onLoaded: () => void): void;
   onEditorOpen?(): void;
   onAgentPatched?(record: AgentRegistryRecord): void;
+  fallbackFocusTarget?(): HTMLElement | null;
   fetcher?: typeof boundedFetch;
 }>;
 
@@ -630,8 +631,9 @@ export class TerminalIdentityAgents {
     if (restoreFocus && !this.disposed) {
       if (this.stripEditBtn.isConnected && !this.stripEditBtn.hidden && !this.strip.hidden) {
         this.stripEditBtn.focus({ preventScroll: true });
-      } else if (fallbackFocus?.isConnected) {
-        fallbackFocus.focus({ preventScroll: true });
+      } else {
+        const target = fallbackFocus ?? this.host.fallbackFocusTarget?.() ?? undefined;
+        if (target?.isConnected) target.focus({ preventScroll: true });
       }
     }
   }
@@ -892,7 +894,7 @@ export class TerminalIdentityAgents {
   private toggleEditor(): void {
     const live = this.visibleLiveOccupant();
     if (!live) {
-      if (this.editingHandle) this.closeEditor(false, false);
+      if (this.editingHandle) this.closeEditor(true, false);
       return;
     }
     const handle = validAgentHandle(live.agent.handle) ? live.agent.handle : "";
@@ -957,11 +959,15 @@ export class TerminalIdentityAgents {
         this.editDetailAbort = undefined;
         this.patchedRecords.set(saved.handle, saved);
         this.applyPatchedRecord(saved);
+        this.renderStrip();
         this.host.onAgentPatched?.(saved);
         this.flashEditSaved();
         this.announce("Saved agent details");
-        if (this.stripEditBtn.isConnected && !this.stripEditBtn.hidden) {
+        if (this.stripEditBtn.isConnected && !this.stripEditBtn.hidden && !this.strip.hidden) {
           this.stripEditBtn.focus({ preventScroll: true });
+        } else {
+          const fallback = this.host.fallbackFocusTarget?.();
+          if (fallback?.isConnected) fallback.focus({ preventScroll: true });
         }
       },
       onCancel: () => this.closeEditor(true, true),

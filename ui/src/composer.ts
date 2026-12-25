@@ -65,8 +65,8 @@ export type InlineComposerInsertResult = Readonly<{
   usedBlock: boolean;
 }>;
 
-const INLINE_SKIP_LEFT_SPACE_RE = /[\s([{"'`@=]$/;
-const INLINE_SKIP_RIGHT_SPACE_RE = /^[\s)\]}"'`.,;:!?]/;
+const INLINE_SKIP_LEFT_SPACE_RE = /(?:[\s([{@=]|(?:^|[\s([{=])["'`])$/;
+const INLINE_SKIP_RIGHT_SPACE_RE = /^(?:[\s)\]}.,;:!?]|["'`](?=$|[\s)\]}.,;:!?]))/;
 
 /**
  * Pure helper for inline cursor-position insertion into a Composer draft.
@@ -955,10 +955,13 @@ export class Composer {
       return "recovery_pending";
     }
     const existing = this.textValue;
+    const wasOpen = this.openState;
     const rawSelectionEnd = typeof this.textarea.selectionEnd === "number"
       ? this.textarea.selectionEnd
       : existing.length;
-    const prevScrollTop = this.textarea.scrollTop;
+    const prevScrollTop = wasOpen ? this.textarea.scrollTop : 0;
+    const wasNearBottom = wasOpen
+      && (this.textarea.scrollHeight - this.textarea.clientHeight - prevScrollTop <= 8);
     const computed = opts?.placement === "inline"
       ? insertInlineComposerText(existing, text, rawSelectionEnd)
       : (() => {
@@ -1014,7 +1017,17 @@ export class Composer {
       this.textarea.setSelectionRange(targetCaret, targetCaret);
     } catch { /* ignore */ }
     if (!computed.usedBlock) {
-      this.textarea.scrollTop = prevScrollTop;
+      if (targetCaret >= next.length) {
+        this.textarea.scrollTop = this.textarea.scrollHeight;
+      } else if (wasOpen && !wasNearBottom) {
+        this.textarea.scrollTop = prevScrollTop;
+      } else if (this.textarea.scrollHeight > this.textarea.clientHeight) {
+        const ratio = targetCaret / Math.max(1, next.length);
+        this.textarea.scrollTop = Math.max(
+          0,
+          Math.floor(ratio * this.textarea.scrollHeight - this.textarea.clientHeight / 2),
+        );
+      }
     }
     return persisted ? "staged_durable" : "staged_ephemeral";
   }
